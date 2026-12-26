@@ -1086,10 +1086,38 @@ func (c *Client) Watchlist(ctx context.Context, userID int64, limit int) ([]core
 	})
 }
 
+// watchlist reads pages until they hold limit titles or Trakt has no more.
+// Entries Ether leaves out (seasons, episodes, titles without a TMDB id) do
+// not count towards the limit.
 func (c *Client) watchlist(ctx context.Context, userID int64, limit int) ([]core.Title, error) {
-	items, _, err := c.watchlistPage(ctx, userID, "/sync/watchlist?sort=rank")
-	if err != nil {
-		return nil, err
+	const path = "/sync/watchlist?sort=rank"
+	const maxPages = 100
+	var items []watchlistItem
+	usable, pageSize := 0, 0
+	for page := 1; page <= maxPages; page++ {
+		pagePath := path
+		if page > 1 {
+			pagePath += "&page=" + strconv.Itoa(page)
+			if pageSize > 0 {
+				pagePath += "&limit=" + strconv.Itoa(pageSize)
+			}
+		}
+		batch, headers, err := c.watchlistPage(ctx, userID, pagePath)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, batch...)
+		for _, it := range batch {
+			if title, _ := it.title(); title != nil && title.IDs.TMDB != 0 {
+				usable++
+			}
+		}
+		// Without pagination headers the response is the whole watchlist.
+		pages, _ := strconv.Atoi(headers.Get("X-Pagination-Page-Count"))
+		if len(batch) == 0 || usable >= limit || page >= pages {
+			break
+		}
+		pageSize, _ = strconv.Atoi(headers.Get("X-Pagination-Limit"))
 	}
 	return c.watchlistTitles(ctx, items, limit, false)
 }

@@ -97,7 +97,7 @@ export function QualityOrderSection({ draft, patch }: { draft: QualityProfile; p
         "Higher in the list plays first, as in Radarr and Sonarr. Qualities in one row rank the same.",
       )}
     >
-      <div className="space-y-3 px-5 py-4">
+      <div className="space-y-3 px-4 py-4 sm:px-5">
         {order.length === 0 ? (
           <p className="text-sm text-fg-muted">
             {t("Every quality ranks the same. Custom formats decide.")}
@@ -110,10 +110,10 @@ export function QualityOrderSection({ draft, patch }: { draft: QualityProfile; p
                 <li
                   key={`${i}-${item.qualities.join(",")}`}
                   data-quality-item={i}
-                  className="flex items-start gap-3 px-3 py-2.5"
+                  className="flex flex-wrap items-start gap-x-3 gap-y-2 px-3 py-2.5 sm:flex-nowrap"
                 >
                   <span className="mt-1 w-5 text-xs tabular-nums text-fg-muted">{i + 1}</span>
-                  <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="min-w-0 flex-1 basis-40 space-y-1.5 sm:basis-0">
                     {name && item.qualities.length > 1 ? (
                       <p className="text-sm font-medium text-fg">{name}</p>
                     ) : null}
@@ -124,7 +124,7 @@ export function QualityOrderSection({ draft, patch }: { draft: QualityProfile; p
                           {item.qualities.length > 1 || order.length > 1 ? (
                             <button
                               type="button"
-                              className="text-fg-muted hover:text-fg"
+                              className="text-fg-muted hover:text-fg max-md:px-1.5 max-md:py-1"
                               aria-label={t("Remove {name}", { name: qualityName(q) })}
                               onClick={() => dropQuality(i, q)}
                             >
@@ -135,7 +135,7 @@ export function QualityOrderSection({ draft, patch }: { draft: QualityProfile; p
                       ))}
                     </span>
                   </div>
-                  <span className="flex shrink-0 items-center gap-1">
+                  <span className="ms-auto flex shrink-0 items-center gap-1">
                     {i > 0 ? (
                       <Button
                         variant="ghost"
@@ -359,27 +359,29 @@ function ScoreRow({
   onRemove?: () => void;
 }) {
   return (
-    <div className="flex items-center gap-2 px-3 py-2">
-      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-sm text-fg">
+    <div className="flex flex-wrap items-center gap-2 px-3 py-2 sm:flex-nowrap">
+      <span className="flex min-w-0 flex-1 basis-36 flex-wrap items-center gap-2 text-sm text-fg sm:basis-0">
         {help ? <QualityHelp summary={label} detail={help} /> : label}
         {badge}
       </span>
-      <NumberInput
-        aria-label={t("Score for {name}", { name: label })}
-        value={score}
-        className="w-28"
-        onChange={onScore}
-      />
-      {onRemove ? (
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t("Remove {name}", { name: label })}
-          onClick={onRemove}
-        >
-          <Trash2 size={14} />
-        </Button>
-      ) : null}
+      <span className="ms-auto flex shrink-0 items-center gap-2">
+        <NumberInput
+          aria-label={t("Score for {name}", { name: label })}
+          value={score}
+          className="w-28"
+          onChange={onScore}
+        />
+        {onRemove ? (
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label={t("Remove {name}", { name: label })}
+            onClick={onRemove}
+          >
+            <Trash2 size={14} />
+          </Button>
+        ) : null}
+      </span>
     </div>
   );
 }
@@ -512,7 +514,7 @@ export function CustomFormatsSection({
           </span>
         }
       />
-      <div className="space-y-5 px-5 py-4">
+      <div className="space-y-5 px-4 py-4 sm:px-5">
         {listedCustom.length ? (
           <ScoreGroup title={t("Imported and your own")}>
             {listedCustom.map((id) => (
@@ -694,8 +696,8 @@ function PluginScoreRow({ id, draft, patch }: { id: string; draft: QualityProfil
     : [];
   return (
     <div data-plugin-score={id} className="space-y-3 px-3 py-2.5">
-      <div className="flex items-center gap-2">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+        <div className="min-w-0 flex-1 basis-40 sm:basis-0">
           <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-fg">
             {title}
             {desc ? <PluginBadge owner={descriptorOwnerName(desc)} /> : null}
@@ -706,26 +708,28 @@ function PluginScoreRow({ id, draft, patch }: { id: string; draft: QualityProfil
             </p>
           )}
         </div>
-        {configurable ? (
+        <span className="ms-auto flex shrink-0 items-center gap-1">
+          {configurable ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-haspopup="dialog"
+              aria-label={t("Configure {name}", { name: title })}
+              onClick={() => setOpen(true)}
+            >
+              {t("Values")}
+              <ChevronRight size={13} />
+            </Button>
+          ) : null}
           <Button
             variant="ghost"
-            size="sm"
-            aria-haspopup="dialog"
-            aria-label={t("Configure {name}", { name: title })}
-            onClick={() => setOpen(true)}
+            size="icon"
+            aria-label={t("Remove {name}", { name: title })}
+            onClick={remove}
           >
-            {t("Values")}
-            <ChevronRight size={13} />
+            <Trash2 size={14} />
           </Button>
-        ) : null}
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t("Remove {name}", { name: title })}
-          onClick={remove}
-        >
-          <Trash2 size={14} />
-        </Button>
+        </span>
       </div>
       {configurable ? (
         <Drawer open={open} onClose={() => setOpen(false)} title={title} size="sm">

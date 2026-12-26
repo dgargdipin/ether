@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -64,11 +65,14 @@ type feedEnclosure struct {
 }
 
 type rawItem struct {
+	prowlarrLabel, prowlarrID, hydraLabel, originLabel, originID string
+
 	title, guid, guidAttr, link, pubDate string
 	enclosure                            feedEnclosure
 	size                                 int64
 	grabs                                int
 	subs                                 []string
+	audioLangs                           []string
 	password                             bool
 	private                              bool
 	category                             int
@@ -108,8 +112,46 @@ func (r *rawItem) addSize(value string) {
 	}
 }
 
+// maxGUIDAttr bounds a release identifier kept by bareGUID.
+const maxGUIDAttr = 256
+
+// plainGUIDBytes is bareGUID's cheap part: 1 to maxGUIDAttr ASCII letters,
+// digits and "-._~". Links, paths (plain or percent-encoded), key=value
+// credentials, spaces and control characters fail it.
+func plainGUIDBytes(guid string) bool {
+	if guid == "" || len(guid) > maxGUIDAttr {
+		return false
+	}
+	for i := range len(guid) {
+		c := guid[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~') {
+			return false
+		}
+	}
+	return true
+}
+
+// bareGUID returns guid when it is a bare release identifier, the id an
+// indexer answers t=get&id= for: plainGUIDBytes, then nothing a log redactor
+// would mask (a signed token, for one). Anything else gives "".
+func bareGUID(guid string) string {
+	guid = strings.TrimSpace(guid)
+	if !plainGUIDBytes(guid) || logredact.String(guid) != guid {
+		return ""
+	}
+	return guid
+}
+
 func (r rawItem) toRelease(indexer string) core.Release {
 	name := strings.TrimSpace(r.title)
+	// The refetch id is the guid attribute when it is bare, with or without
+	// a <guid> element; else the item's own <guid> element when it is bare;
+	// else none. An unsafe attribute with no <guid> element gives none, even
+	// though the fallback below still copies it into GUID.
+	refetch := bareGUID(r.guidAttr)
+	if refetch == "" && r.guid != "" {
+		refetch = bareGUID(r.guid)
+	}
 	if r.guid == "" {
 		r.guid = r.guidAttr
 	}
@@ -130,11 +172,12 @@ func (r rawItem) toRelease(indexer string) core.Release {
 		pub = usenetDate
 	}
 	rel := core.Release{
-		GUID: r.guid, Indexer: indexer, Name: name, NZBURL: nzbURL,
+		GUID: r.guid, GUIDAttr: refetch, Indexer: indexer, Name: name, NZBURL: nzbURL,
 		Size: r.size, EnclosureLength: length, PubDate: pub, UsenetDate: usenetDate, Poster: strings.TrimSpace(r.poster),
 		Grabs: r.grabs, Password: r.password, Category: r.category,
-		IndexerSubtitles: r.subs,
-		TitleIDs:         r.ids,
+		IndexerSubtitles:      r.subs,
+		IndexerAudioLanguages: r.audioLangs,
+		TitleIDs:              r.ids,
 	}
 	// The id keeps its original link-first input so stored releases, pins and
 	// cached NZBs keep their ids.
@@ -142,10 +185,14 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	if idURL == "" {
 		idURL = r.enclosure.url
 	}
+	rel.Origin = r.releaseOrigin()
 	rel.ID = releaseID(indexer, r.guid, idURL+name)
 	if name != "" {
 		rel.Info = releaseparse.Parse(name)
 	}
+	// The indexer's stated audio languages rank alongside languages the
+	// title names; probed tracks still replace both during selection.
+	rel.Info.Languages = releaseparse.MergeStatedAudio(rel.Info, r.audioLangs)
 	rel.Seeders, rel.Peers, rel.FileCount = r.seeders, r.peers, r.files
 	rel.DebridCached = r.debridCached
 	magnet := r.magnet
@@ -244,6 +291,11 @@ func parseXMLStream(reader io.Reader, indexer string, arrived func([]core.Releas
 				continue
 			}
 			if depth != itemDepth+1 {
+				if field == "prowlarrindexer" {
+					field = ""
+					value.Reset()
+					cur.prowlarrLabel = ""
+				}
 				continue
 			}
 			switch name {
@@ -255,6 +307,9 @@ func parseXMLStream(reader io.Reader, indexer string, arrived func([]core.Releas
 					val = xmlAttr(t, "number")
 				}
 				applyAttr(cur, strings.ToLower(xmlAttr(t, "name")), val)
+			case "prowlarrindexer":
+				cur.prowlarrID = xmlAttr(t, "id")
+				field = name
 			case "title", "guid", "link", "pubDate", "poster", "usenetDate", "usenetdate", "size", "category":
 				field = name
 			}
@@ -309,6 +364,8 @@ func xmlAttr(element xml.StartElement, name string) string {
 
 func (r *rawItem) applyElement(name, value string) {
 	switch name {
+	case "prowlarrindexer":
+		r.prowlarrLabel = value
 	case "title":
 		r.title += value
 	case "guid":
@@ -328,12 +385,12 @@ func (r *rawItem) applyElement(name, value string) {
 	}
 }
 
-// subtitleLanguages reads a Newznab "subs" value. Indexers separate the
-// languages with commas, semicolons, slashes or " - " and write names or ISO
-// codes ("English, French", "eng - spa"); anything that is not a language
-// ("None", "Yes") is dropped. ISO 639-2 codes are folded by releaseparse via
-// langtag.ParseBCP47.
-func subtitleLanguages(val string) []string {
+// attrLanguages reads a Newznab language list ("subs", "language").
+// Indexers separate the languages with commas, semicolons, slashes or " - "
+// and write names or ISO codes ("English, French", "eng - spa"); anything
+// that is not a language ("None", "Yes", "Multi") is dropped. ISO 639-2
+// codes ("ger", "deu") are folded by releaseparse via langtag.ParseBCP47.
+func attrLanguages(val string) []string {
 	fields := strings.FieldsFunc(strings.ReplaceAll(val, " - ", ","), func(r rune) bool {
 		return r == ',' || r == ';' || r == '/' || r == '|'
 	})
@@ -358,16 +415,17 @@ func subtitleLanguages(val string) []string {
 func applyAttr(r *rawItem, name, val string) {
 	// Some indexers pad attribute names ("subs ").
 	switch name = strings.TrimSpace(name); name {
+	case "hydraindexername":
+		r.hydraLabel = val
+	case "indexer":
+		r.originLabel = val
+	case "indexerid":
+		r.originID = val
 	case "subs", "subtitles":
-		for _, l := range subtitleLanguages(val) {
-			dup := false
-			for _, have := range r.subs {
-				dup = dup || have == l
-			}
-			if !dup {
-				r.subs = append(r.subs, l)
-			}
-		}
+		r.subs = appendLanguages(r.subs, attrLanguages(val))
+	case "language", "languages":
+		// Audio languages; an item repeats the attribute once per language.
+		r.audioLangs = appendLanguages(r.audioLangs, attrLanguages(val))
 	case "imdb", "imdbid":
 		v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(val)), "tt")
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && len(v) <= 10 {
@@ -430,6 +488,16 @@ func applyAttr(r *rawItem, name, val string) {
 	}
 }
 
+// appendLanguages adds the languages list does not already hold.
+func appendLanguages(list, langs []string) []string {
+	for _, l := range langs {
+		if !slices.Contains(list, l) {
+			list = append(list, l)
+		}
+	}
+	return list
+}
+
 // cachedOnKinds maps the Torznab cachedon codes to debrid kinds.
 var cachedOnKinds = map[string]string{
 	"rd": config.DebridRealDebrid,
@@ -474,9 +542,19 @@ func decodeJSONItem(it map[string]any, indexer string) core.Release {
 		if asString(value) == "" {
 			value = a["number"]
 		}
-		if name == "category" {
+		switch name {
+		case "category":
 			r.addJSONCategory(value)
-		} else {
+		case "hydraindexername", "indexer":
+			if label, ok := value.(string); ok {
+				applyAttr(&r, name, label)
+			}
+		case "indexerid":
+			switch value.(type) {
+			case string, json.Number:
+				applyAttr(&r, name, asString(value))
+			}
+		default:
 			applyAttr(&r, name, asString(value))
 		}
 	}

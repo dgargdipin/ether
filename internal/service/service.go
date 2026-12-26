@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/logfile"
 	ksvc "github.com/kardianos/service"
 )
 
@@ -71,7 +72,8 @@ type Options struct {
 	// Dependencies are service-manager dependency lines (systemd [Unit]).
 	Dependencies []string
 	// StopTimeout bounds how long Stop waits for RunFunc to return before
-	// giving up (the process is exiting anyway). Default 30s.
+	// giving up. Default 30s. A RunFunc using the shutdown watchdog owns
+	// its own shutdown deadline.
 	StopTimeout time.Duration
 	Logger      *slog.Logger
 }
@@ -259,10 +261,13 @@ func (s *Service) Run() error {
 	if s.prog.run == nil {
 		return ErrNoRunner
 	}
+	if err := waitForRestartParent(); err != nil {
+		return err
+	}
 	if Interactive() {
 		return s.runInteractive()
 	}
-	if err := s.svc.Run(); err != nil {
+	if err := s.runManaged(); err != nil {
 		return err
 	}
 	return s.prog.result()
@@ -271,6 +276,9 @@ func (s *Service) Run() error {
 func (s *Service) runInteractive() error {
 	ctx, stop := signalContext(context.Background())
 	defer stop()
+	// A second signal uses the platform default, even while a backup drains.
+	restoreSignal := context.AfterFunc(ctx, stop)
+	defer restoreSignal()
 	s.log.Info("ether running interactively; interrupt to stop", "service", s.cfg.Name)
 	err := s.prog.run(ctx)
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
@@ -410,11 +418,14 @@ type program struct {
 	// at once, a container keeps running). It returns only on failure.
 	inPlace func() error
 
-	mu       sync.Mutex
-	cancel   context.CancelFunc
-	done     chan struct{}
-	err      error
-	stopping bool
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	done         chan struct{}
+	err          error
+	stopping     bool
+	watchdog     bool
+	forcedStop   chan struct{}
+	stopProgress chan struct{}
 }
 
 // Exit codes used when the RunFunc ends without a stop request.
@@ -429,10 +440,12 @@ func (p *program) Start(ksvc.Service) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), watchdogKey{}, p))
 	p.cancel = cancel
 	p.done = make(chan struct{})
 	p.stopping = false
+	p.watchdog = false
+	p.forcedStop = make(chan struct{})
 	done := p.done
 	go p.serve(ctx, sync.OnceFunc(func() { close(done) }))
 	return nil
@@ -497,16 +510,65 @@ func (p *program) terminate(code int) {
 		p.exit(code)
 		return
 	}
+	logfile.Flush()
 	os.Exit(code)
+}
+
+type watchdogKey struct{}
+
+// WindowsService reports whether SCM is supervising this process.
+func WindowsService() bool { return runtime.GOOS == "windows" && !Interactive() }
+
+// UseShutdownWatchdog lets the application own the shutdown timeout. The
+// returned function can finish an SCM stop via the normal stop return.
+func UseShutdownWatchdog(ctx context.Context) func() bool {
+	p, _ := ctx.Value(watchdogKey{}).(*program)
+	if p == nil {
+		return func() bool { return false }
+	}
+	p.mu.Lock()
+	p.watchdog = true
+	p.mu.Unlock()
+	return func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if !WindowsService() || !p.stopping {
+			return false
+		}
+		close(p.forcedStop)
+		return true
+	}
+}
+
+// ReportShutdownProgress advances the service manager's checkpoint after an
+// application shutdown step starts. The SCM loop owns all status writes.
+func ReportShutdownProgress(ctx context.Context) {
+	p, _ := ctx.Value(watchdogKey{}).(*program)
+	if p == nil || p.stopProgress == nil {
+		return
+	}
+	select {
+	case p.stopProgress <- struct{}{}:
+	default:
+		// A queued checkpoint already wakes the status loop.
+	}
 }
 
 func (p *program) stopLocked() {
 	p.mu.Lock()
-	cancel, done := p.cancel, p.done
+	cancel, done, forcedStop := p.cancel, p.done, p.forcedStop
 	p.stopping = true
 	p.mu.Unlock()
 	if cancel == nil {
 		return
+	}
+	// The service backend consumed the first signal. On Unix a second
+	// interrupt or termination signal can force a stop during cleanup.
+	var secondSignal <-chan struct{}
+	if runtime.GOOS != "windows" {
+		ctx, stop := signalContext(context.Background())
+		defer stop()
+		secondSignal = ctx.Done()
 	}
 	cancel()
 	if done == nil {
@@ -518,7 +580,22 @@ func (p *program) stopLocked() {
 	}
 	select {
 	case <-done:
+	case <-forcedStop:
+	case <-secondSignal:
+		p.terminate(0)
 	case <-time.After(timeout):
+		p.mu.Lock()
+		watchdog := p.watchdog
+		p.mu.Unlock()
+		if watchdog {
+			select {
+			case <-done:
+			case <-forcedStop:
+			case <-secondSignal:
+				p.terminate(0)
+			}
+			return
+		}
 		if p.log != nil {
 			p.log.Warn("ether did not stop within timeout; exiting anyway", "timeout", timeout)
 		}
@@ -531,6 +608,11 @@ func (p *program) Shutdown(ksvc.Service) error { p.stopLocked(); return nil }
 func (p *program) result() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	select {
+	case <-p.forcedStop:
+		return nil
+	default:
+	}
 	if errors.Is(p.err, context.Canceled) {
 		return nil
 	}

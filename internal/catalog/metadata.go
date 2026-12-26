@@ -159,9 +159,9 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 				return nil, core.ErrMetadataIdentity
 			}
 			if (existing.Released.IsZero() && !record.Released.IsZero()) || (!existing.HomeReleaseChecked && releaseDates != nil) {
-				browsable := false
+				browsable, detail := false, false
 				if st, lerr := c.loadByKey(ctx, canonical); lerr == nil {
-					browsable = st.browsable
+					browsable, detail = st.browsable, st.detail
 				}
 				updated := *existing
 				if updated.Released.IsZero() && !record.Released.IsZero() {
@@ -170,7 +170,7 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 						updated.Year = record.Year
 					}
 				}
-				if uerr := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: true, releaseDates: releaseDates, checkIdentity: true}); uerr == nil {
+				if uerr := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: detail, releaseDates: releaseDates, checkIdentity: true}); uerr == nil {
 					if reloaded, rerr := c.StoredTitle(ctx, canonical); rerr == nil {
 						existing = reloaded
 					}
@@ -181,7 +181,9 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 			if !errors.Is(err, core.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
 				return nil, err
 			}
-			if err = c.upsert(ctx, record, upsertOpts{detail: true, releaseDates: releaseDates, checkIdentity: true}); err != nil {
+			// An add-on's record has no seasons, cast or extras. It is not
+			// complete while TMDB can still be asked for them.
+			if err = c.upsert(ctx, record, upsertOpts{detail: !c.TMDBConfigured(), releaseDates: releaseDates, checkIdentity: true}); err != nil {
 				return nil, err
 			}
 			if reloaded, rerr := c.StoredTitle(ctx, canonical); rerr == nil {
@@ -285,11 +287,11 @@ func (c *Catalog) hydrateMaterializedRelease(ctx context.Context, key core.Ratin
 	if releaseDates == nil && updated.Released.Equal(current.Released) {
 		return nil
 	}
-	browsable := false
+	browsable, detail := false, false
 	if st, err := c.loadByKey(ctx, key); err == nil {
-		browsable = st.browsable
+		browsable, detail = st.browsable, st.detail
 	}
-	if err := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: true, releaseDates: releaseDates, checkIdentity: true}); err != nil {
+	if err := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: detail, releaseDates: releaseDates, checkIdentity: true}); err != nil {
 		return nil
 	}
 	reloaded, err := c.StoredTitle(ctx, key)

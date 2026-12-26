@@ -130,6 +130,7 @@ type LiveTVGuideRefreshedPayload struct {
 	Channels   int    `json:"channels" event:"label=Channels;example=240"`
 	Programs   int    `json:"programs" event:"label=Programs;example=14800"`
 	DurationMS int64  `json:"durationMs" event:"label=Refresh duration;duration_ms;unit=ms;example=3250"`
+	Scheduled  bool   `json:"scheduled,omitempty" event:"label=Scheduled;desc=The refresh ran on its regular schedule"`
 }
 
 // LiveTVGuideFailedPayload is emitted when a Live TV guide/source refresh fails.

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // pinLive protects a release served by a live session. Pins are
@@ -69,6 +70,13 @@ func (m *Manager) pinLoop() {
 		case <-m.ctx.Done():
 			return
 		case <-t.C:
+			if m.pinsSettled() {
+				// Nothing changed and nothing falls due: an idle server
+				// reads no resume records. Dead incarnations' payloads
+				// still get their recovery pass.
+				m.resume.payload.scheduleRecovery()
+				continue
+			}
 		case <-m.pinKick:
 			// Debounce bursts of session ends. Cancellation ends the wait;
 			// a fired debounce must not start another reconcile after stop.
@@ -88,9 +96,53 @@ func (m *Manager) pinLoop() {
 func (m *Manager) reconcileAndLog() {
 	ctx, cancel := context.WithTimeout(m.ctx, time.Minute)
 	defer cancel()
-	if err := m.ReconcilePins(ctx); err != nil && m.ctx.Err() == nil {
+	// Pin maintenance queues behind requests and online upgrade work.
+	if err := m.ReconcilePins(store.WithBackgroundDB(ctx)); err != nil && m.ctx.Err() == nil {
 		m.log.Warn("pin reconcile failed", "err", err)
 	}
+}
+
+// pinSettledMax bounds how long the pin loop trusts a settled pass: watch
+// progress saved on another node is not in this node's state generation.
+const pinSettledMax = 6 * time.Hour
+
+// pinSchedule is what the last complete reconcile saw: the state generation
+// and resume mutations it read, and when its result next changes on its own
+// (a record to expire, a pin past its age, an orphan sweep owed).
+type pinSchedule struct {
+	known            bool
+	stateGen, writes uint64
+	next             time.Time
+}
+
+func (m *Manager) stateGeneration() uint64 {
+	if g, ok := m.deps.State.(interface{ Generation() uint64 }); ok {
+		return g.Generation()
+	}
+	return 0
+}
+
+// pinsSettled reports whether a periodic reconcile would change nothing:
+// no session here, no watch progress or resume write since the last pass,
+// and nothing due yet.
+func (m *Manager) pinsSettled() bool {
+	m.mu.Lock()
+	sessions := len(m.sessions)
+	m.mu.Unlock()
+	if sessions > 0 {
+		return false
+	}
+	m.pinSchedMu.Lock()
+	sched := m.pinSched
+	m.pinSchedMu.Unlock()
+	return sched.known && sched.stateGen == m.stateGeneration() && sched.writes == m.resume.mutations.Load() &&
+		m.now().Before(sched.next)
+}
+
+func (m *Manager) recordPinSchedule(sched pinSchedule) {
+	m.pinSchedMu.Lock()
+	m.pinSched = sched
+	m.pinSchedMu.Unlock()
 }
 
 // Defaults for the in-progress pin policy (config.Cache).
@@ -158,6 +210,13 @@ func (m *Manager) ReconcilePins(ctx context.Context) error {
 		return err
 	}
 	m.resume.payload.scheduleRecovery()
+	sched := pinSchedule{stateGen: m.stateGeneration(), writes: m.resume.mutations.Load()}
+	sched.next = m.now().Add(pinSettledMax)
+	due := func(at time.Time) {
+		if at.Before(sched.next) {
+			sched.next = at
+		}
+	}
 	recs, err := m.resume.all(ctx)
 	if err != nil {
 		return err
@@ -226,6 +285,13 @@ func (m *Manager) ReconcilePins(ctx context.Context) error {
 		}
 		if !live[resumeKey{rec.userID, rec.key}] && now.Sub(rec.updatedAt) > m.opts.ResumeRetention {
 			expired = append(expired, rec)
+		} else {
+			due(rec.updatedAt.Add(m.opts.ResumeRetention))
+		}
+	}
+	for _, c := range cands {
+		if c.active.Add(maxAge).After(now) {
+			due(c.active.Add(maxAge))
 		}
 	}
 
@@ -240,12 +306,22 @@ func (m *Manager) ReconcilePins(ctx context.Context) error {
 	}
 	// Index and probe rows of generations whose resume row never landed.
 	// The sweep reads every index key, so it runs hourly, not every pass.
+	// Until one has run after the last resume write, the loop keeps
+	// passing.
 	if !m.resume.claimOrphanSweep(now) {
+		if m.pinSweptWrites.Load() != sched.writes {
+			due(now)
+		}
+		m.recordPinSchedule(pinSchedule{known: true, stateGen: sched.stateGen, writes: sched.writes, next: sched.next})
 		return nil
 	}
 	n, err := m.resume.sweepOrphans(ctx, live)
 	if n > 0 {
 		m.log.Debug("dropped orphaned resume keyframe indexes and probes", "rows", n)
+	}
+	if err == nil {
+		m.pinSweptWrites.Store(sched.writes)
+		m.recordPinSchedule(pinSchedule{known: true, stateGen: sched.stateGen, writes: sched.writes, next: sched.next})
 	}
 	return err
 }

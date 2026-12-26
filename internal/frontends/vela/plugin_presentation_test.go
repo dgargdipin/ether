@@ -588,6 +588,15 @@ func TestVelaPluginLibraryPresentationFacetsCollectionsRowsAndScopedSearch(t *te
 			t.Fatalf("item[%d] expected first artwork kind=thumb on landscape library, got %v", idx, art)
 		}
 	}
+	// The library reads released newest first; a different sort without a
+	// direction takes that sort's own default, not the library's.
+	code, indexResp := doReq(http.MethodGet, "/vela/v0/libraries/77/items?sort=index", nil)
+	if code != 200 || indexResp["direction"] != "asc" || exp.lastQuery.Sort != frontend.SortIndex || exp.lastQuery.Desc {
+		t.Fatalf("sort=index without a direction: %d %v %+v", code, indexResp["direction"], exp.lastQuery)
+	}
+	if code, releasedResp := doReq(http.MethodGet, "/vela/v0/libraries/77/items?sort=released", nil); code != 200 || releasedResp["direction"] != "desc" || !exp.lastQuery.Desc {
+		t.Fatalf("default sort without a direction: %d %v", code, releasedResp["direction"])
+	}
 	if code, _ := doReq(http.MethodGet, "/vela/v0/libraries/23/items?facet.platforms=snes", nil); code != 400 {
 		t.Fatalf("catalogue facet.* status=%d, want 400", code)
 	}

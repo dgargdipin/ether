@@ -346,92 +346,70 @@ func TestDiscoveryResumesAfterReopen(t *testing.T) {
 // Release and acquire are lifecycle transitions on the same state: hammer
 // them concurrently (under -race) and the reused file must remain huntable.
 func TestDiscoverySurvivesConcurrentReleaseAcquire(t *testing.T) {
-	e, f, raw, failed, usable, src := rerouteWaveFixture(t, "race")
-	const off = int64(1 << 20)
-	d0 := newMediaServer(t, 4<<20)
-	degradedAdoption(t, e, f, raw, failed, usable, d0, off)
-	src.Close()
-	var wg, rd sync.WaitGroup
-	stop := make(chan struct{})
-	rd.Add(1)
-	go func() { // deliveries drive kicks AT the transitions: without this overlap, a -race pass says nothing about the revive stamp
-		defer rd.Done()
-		buf := make([]byte, 4096)
-		nextOff := int64(512 << 10)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			s, err := e.Open(context.Background(), f.id, raw)
-			if err != nil {
-				return // churn may reject a beat; the hammer below judges the outcome
-			}
-			readBlock(t, s.(readAtContexter), buf, nextOff)
-			if nextOff += 64 << 10; nextOff+4096 >= 4<<20 {
-				nextOff = 512 << 10
-			}
-			s.Close()
-		}
-	}()
+	e, f, raw, failed, _, src := rerouteWaveFixture(t, "race")
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.routeDegraded = true
+	f.degradedFrom = failed
+	f.discoverLeft = routeDiscoveryWaves
+	f.mu.Unlock()
+
+	// Keep another wave's slot occupied throughout the churn. Each
+	// contended kick must decline synchronously and leave the budget intact.
+	f.rerouteSem <- struct{}{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			<-start
 			for j := 0; j < 25; j++ {
 				s, err := e.Open(context.Background(), f.id, raw)
 				if err != nil {
 					t.Errorf("concurrent open: %v", err)
 					return
 				}
+				done := s.(*httpSource).f.kickDiscovery()
 				s.Close()
+				if done != nil {
+					t.Error("contended kick started a discovery wave")
+					return
+				}
 			}
 		}()
 	}
+	close(start)
 	wg.Wait()
-	close(stop)
-	rd.Wait()
-	// Everyone released legitimately: the last Close closed the retained
-	// file. The transition under test is the reuse side — reopening must
-	// finish what release started, under the same lock that serialises them.
+	<-f.rerouteSem
+
 	s, err := e.Open(context.Background(), f.id, raw)
 	if err != nil {
-		t.Fatalf("open after the race: %v", err)
+		t.Fatalf("open after concurrent releases: %v", err)
 	}
-	t.Cleanup(func() { s.Close() })
-	f.mu.Lock()
-	closed := f.closed
-	f.mu.Unlock()
-	if closed {
-		t.Fatal("the reused file kept the closed flag: acquireFile must finish the lifecycle transition it starts")
+	defer s.Close()
+	if s.(*httpSource).f != f {
+		t.Fatal("reopen replaced the retained file")
 	}
-	// The races legitimately spent hunt budget and may have refreshed or
-	// re-adopted the payload — each of which retires the degraded state by
-	// design; hand the file a fresh exploration so the assertion below is
-	// about huntable-ness, not about who consumed the budget. The kept-open
-	// stream stays open through the drive: a hunt must stay alive while a
-	// stream holds the file, and a Close here would end it legitimately.
 	f.mu.Lock()
-	f.routeDegraded, f.discoverLeft, f.discovered = true, routeDiscoveryWaves, map[string]bool{}
-	f.replayAt = time.Time{}
+	closed, discovering, paced, left := f.closed, f.discovering, !f.replayAt.IsZero(), f.discoverLeft
 	f.mu.Unlock()
-	tok := payloadToken(t, raw)
+	if closed || discovering || paced || left != routeDiscoveryWaves {
+		t.Fatalf("reopened file is ineligible: closed=%t discovering=%t paced=%t waves=%d", closed, discovering, paced, left)
+	}
+
 	healthy := newMediaServer(t, 4<<20)
-	healthy.issue(tok)
-	e.recent.record("torbox-0", strings.TrimPrefix(healthy.URL, "http://"), time.Now().Add(-time.Minute))
-	buf := make([]byte, 4096)
-	nextOff := int64(512 << 10)
-	deadline := time.Now().Add(12 * time.Second)
-	for urlHost(mustPayloadURL(f)) != edgeHost(t, healthy) && time.Now().Before(deadline) {
-		readBlock(t, s.(readAtContexter), buf, nextOff)
-		if nextOff += 64 << 10; nextOff+4096 >= 4<<20 {
-			nextOff = 512 << 10 // cycle, as in the paced test: survive the deadline, kick on fresh blocks first
-		}
-		time.Sleep(50 * time.Millisecond)
+	healthy.issue(payloadToken(t, raw))
+	e.recent.recordDelivery("torbox-0", strings.TrimPrefix(healthy.URL, "http://"), e.now(), true)
+	done := f.kickDiscovery()
+	if done == nil {
+		t.Fatal("first kick after contention did not start discovery")
 	}
+	<-done
 	if healthy.requests.Load() == 0 {
-		t.Fatal("no hunt after concurrent release/acquire churn: the cached file refused its kicks")
+		t.Fatal("the reopened file never probed the available edge")
 	}
 }
 

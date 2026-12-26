@@ -3,9 +3,11 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,9 +37,12 @@ func (c *Catalog) readShowOrders(ctx context.Context, keys []core.RatingKey) (ma
 	// same order. Fetch only misses, in a batch, and keep facts for this read.
 	key := fmt.Sprintf("catalog:show-orders:%p:%d:%d:%t:%t", c, c.writeGen.Load(),
 		core.CatalogViewerID(ctx), core.CatalogViewerRestricted(ctx), core.DiscoveryRulesWaived(ctx))
-	memo, _ := reqmemo.Do(ctx, key, func() (*requestShowOrders, error) {
+	memo, err := reqmemo.Do(ctx, key, func() (*requestShowOrders, error) {
 		return &requestShowOrders{byKey: make(map[core.RatingKey]showOrder)}, nil
 	})
+	if err != nil {
+		return nil, err
+	}
 	memo.mu.Lock()
 	defer memo.mu.Unlock()
 	out := make(map[core.RatingKey]showOrder, len(keys))
@@ -72,32 +77,31 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 	if len(keys) == 0 {
 		return out, nil
 	}
-	filter, args := c.keyMembership("t.key", false, keys)
-	rows, err := c.db.QueryContext(ctx, `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,'')
- FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key WHERE t.type='show' AND `+filter, args...)
+	gen := c.writeGen.Load()
+	rows, err := c.readShowOrderRows(ctx, gen, keys)
 	if err != nil {
 		return nil, err
 	}
-	var items []showOrder
-	for rows.Next() {
-		var override core.EpisodeOrder
-		st, err := scanTitle(extraScan{rows, []any{&override.Source, &override.Kind}})
-		if err != nil {
-			rows.Close()
-			return nil, err
+	if reqmemo.Active(ctx) && c.writeGen.Load() == gen {
+		// Point readers still resolve their own library default and provenance.
+		// Share only the stored row, including a confirmed absence for a show
+		// in the batch. Unreturned shows may exist only as summaries.
+		for _, item := range rows {
+			var override *core.EpisodeOrder
+			if item.hasOverride {
+				order := item.order
+				override = &order
+			}
+			_, _ = reqmemo.Do(ctx, c.episodeOrderOverrideKey(gen, item.title.Key), func() (*core.EpisodeOrder, error) {
+				return override, nil
+			})
 		}
-		items = append(items, showOrder{title: st.t, order: override})
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
 	}
 	var defaults map[core.RatingKey]EffectiveEpisodeOrder
 	batch := c.episodeOrderBatchDefault.Load()
 	if batch != nil && ctx.Value(resolvingEpisodeDefault{}) == nil {
 		var unresolved []core.Title
-		for _, item := range items {
+		for _, item := range rows {
 			if item.order.Source == "" && item.title.ManualType != "show" {
 				unresolved = append(unresolved, item.title)
 			}
@@ -110,7 +114,7 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 			}
 		}
 	}
-	for _, item := range items {
+	for _, item := range rows {
 		if item.title.ManualType == "show" {
 			item.order = manualAired
 		} else if item.order.Source == "" {
@@ -124,7 +128,7 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 				item.order = cfg.LibraryDefault
 			}
 		}
-		out[item.title.Key] = item
+		out[item.title.Key] = item.showOrder
 	}
 	return out, nil
 }
@@ -147,6 +151,14 @@ func uniqueRatingKeys(keys []core.RatingKey) []core.RatingKey {
 func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title) error {
 	if ctx.Value(resolvingEpisodeDefault{}) != nil {
 		return nil
+	}
+	for i := range titles {
+		t := &titles[i]
+		if t.Type == core.TypeEpisode && t.ShowKey == 0 && t.Key.Kind() == core.KindEpisode && !t.Key.Allocated() {
+			// A legacy packed episode still has a parent to authorize, even
+			// when its row lacks the explicit show key.
+			t.ShowKey = t.Key.Parent().Parent()
+		}
 	}
 	if !c.canProjectAlternateOrders() {
 		for i := range titles {
@@ -220,84 +232,104 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 			incoming[t.Key] = append(incoming[t.Key], i)
 		}
 	}
-	for part := range store.Chunks(alternates, 200) {
-		args := make([]any, 0, len(part)*3)
-		values := ""
-		for _, k := range part {
-			t := &titles[incoming[k][0]]
-			if values != "" {
-				values += ","
-			}
-			values += "(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT))"
-			args = append(args, k, t.EpisodeOrder.Source, t.EpisodeOrder.Kind)
+	if len(alternates) == 0 {
+		return nil
+	}
+	source := ""
+	var args []any
+	if len(alternates) <= inlineKeyLimit {
+		source = "VALUES " + strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT)),", len(alternates)), ",")
+		args = make([]any, 0, len(alternates)*3)
+		for _, key := range alternates {
+			order := titles[incoming[key][0]].EpisodeOrder
+			args = append(args, key, order.Source, order.Kind)
 		}
-		rows, err := c.db.QueryContext(ctx, episodeProjectionQuery(values), args...)
+	} else {
+		// Large static playlists and whole-show requests can cross any
+		// placeholder batch boundary. Bind the complete work list once.
+		plan := make([][3]any, 0, len(alternates))
+		for _, key := range alternates {
+			order := titles[incoming[key][0]].EpisodeOrder
+			plan = append(plan, [3]any{int64(key), order.Source, order.Kind})
+		}
+		encoded, err := json.Marshal(plan)
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			var e EpisodeCoordinate
-			var date, name, summary, poster, epTitle, epSummary, still, seasonID string
-			var count, isSeason, runtime, completeSum, maxAbs int
-			var dateLock, runtimeLock core.RatingKey
-			if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &date, &e.ParentKey, &name, &summary, &poster, &count, &isSeason, &epTitle, &epSummary, &still, &runtime, &seasonID, &dateLock, &runtimeLock, &completeSum, &maxAbs); err != nil {
-				rows.Close()
-				return err
-			}
-			e.AirDate = metadataDate(date)
-			for _, i := range incoming[e.Key] {
-				t := &titles[i]
-				if isSeason == 2 {
-					e.AirDate = t.EpisodeAirDate
-					applyEpisodeCoordinate(t, e)
-					t.SeasonTitle = name
-				} else if isSeason == 3 {
-					t.ChildCount, t.LeafCount = count, count
-				} else if isSeason == 1 {
-					t.Season, t.SeasonTitle, t.Title, t.Summary, t.PosterPath = e.Season, name, name, summary, poster
-					t.ChildCount, t.LeafCount, t.Released = max(count, 0), max(count, 0), e.AirDate
-					id, _ := strconv.ParseInt(seasonID, 10, 64)
-					switch t.EpisodeOrder.Source {
-					case core.MetadataTMDB:
-						if id > 0 {
-							t.IDs.TMDB = id
-						}
-					case core.MetadataTVDB:
-						if id > 0 {
-							t.IDs.TVDB = id
-						}
-					}
-				} else {
-					if dateLock != 0 {
-						e.AirDate = t.Released
-					}
-					applyEpisodeCoordinate(t, e)
-					t.SeasonTitle = name
-					if epTitle != "" {
-						t.Title = epTitle
-					}
-					t.Summary, t.StillPath = epSummary, still
-					if runtime > 0 || runtimeLock != 0 {
-						t.Runtime = time.Duration(runtime) * time.Minute
-					}
-				}
-				if isSeason == 0 || isSeason == 2 {
-					switch {
-					case completeSum > 0:
-						t.ShowEpisodeCount = max(t.ShowEpisodeCount, completeSum, maxAbs, t.AbsoluteEpisode)
-					case t.ShowEpisodeCount > 0:
-						t.ShowEpisodeCount = max(t.ShowEpisodeCount, maxAbs, t.AbsoluteEpisode)
-					case maxAbs >= 100:
-						t.ShowEpisodeCount = maxAbs
-					}
-				}
-			}
+		args = []any{string(encoded)}
+		source = `SELECT CAST(json_extract(value,'$[0]') AS BIGINT),
+			json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)`
+		if store.DialectOf(c.db) == store.Postgres {
+			source = `SELECT CAST(value->>0 AS BIGINT),value->>1,value->>2
+				FROM json_array_elements(CAST(? AS JSON))`
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+	}
+	rows, err := c.db.QueryContext(ctx, episodeProjectionQuery(source), args...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var e EpisodeCoordinate
+		var date, name, summary, poster, epTitle, epSummary, still, seasonID string
+		var count, isSeason, runtime, completeSum, maxAbs int
+		var dateLock, runtimeLock core.RatingKey
+		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &date, &e.ParentKey, &name, &summary, &poster, &count, &isSeason, &epTitle, &epSummary, &still, &runtime, &seasonID, &dateLock, &runtimeLock, &completeSum, &maxAbs); err != nil {
+			rows.Close()
 			return err
 		}
+		e.AirDate = metadataDate(date)
+		for _, i := range incoming[e.Key] {
+			t := &titles[i]
+			if isSeason == 2 {
+				e.AirDate = t.EpisodeAirDate
+				applyEpisodeCoordinate(t, e)
+				t.SeasonTitle = name
+			} else if isSeason == 3 {
+				t.ChildCount, t.LeafCount = count, count
+			} else if isSeason == 1 {
+				t.Season, t.SeasonTitle, t.Title, t.Summary, t.PosterPath = e.Season, name, name, summary, poster
+				t.ChildCount, t.LeafCount, t.Released = max(count, 0), max(count, 0), e.AirDate
+				id, _ := strconv.ParseInt(seasonID, 10, 64)
+				switch t.EpisodeOrder.Source {
+				case core.MetadataTMDB:
+					if id > 0 {
+						t.IDs.TMDB = id
+					}
+				case core.MetadataTVDB:
+					if id > 0 {
+						t.IDs.TVDB = id
+					}
+				}
+			} else {
+				if dateLock != 0 {
+					e.AirDate = t.Released
+				}
+				applyEpisodeCoordinate(t, e)
+				t.SeasonTitle = name
+				if epTitle != "" {
+					t.Title = epTitle
+				}
+				t.Summary, t.StillPath = epSummary, still
+				if runtime > 0 || runtimeLock != 0 {
+					t.Runtime = time.Duration(runtime) * time.Minute
+				}
+			}
+			if isSeason == 0 || isSeason == 2 {
+				switch {
+				case completeSum > 0:
+					t.ShowEpisodeCount = max(t.ShowEpisodeCount, completeSum, maxAbs, t.AbsoluteEpisode)
+				case t.ShowEpisodeCount > 0:
+					t.ShowEpisodeCount = max(t.ShowEpisodeCount, maxAbs, t.AbsoluteEpisode)
+				case maxAbs >= 100:
+					t.ShowEpisodeCount = maxAbs
+				}
+			}
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
 	}
 	return nil
 }
@@ -306,8 +338,8 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 // (key, provider, order kind) rows. Each branch starts at chosen and reaches the
 // catalogue by key: CROSS JOIN pins that order, because SQLite otherwise walks
 // every episode in catalog_titles by type and probes chosen for each one.
-func episodeProjectionQuery(values string) string {
-	return `WITH chosen(key,provider,order_kind) AS (VALUES ` + values + `),
+func episodeProjectionQuery(source string) string {
+	return `WITH chosen(key,provider,order_kind) AS (` + source + `),
  special_orders AS (
   SELECT DISTINCT e.show_key,x.provider,x.order_kind
   FROM chosen x CROSS JOIN catalog_titles e
@@ -448,7 +480,7 @@ func (c *Catalog) orderedEpisodePage(ctx context.Context, show *core.Title, orde
 	if scheduled {
 		dateFilter = scopedAirAfter
 	} else {
-		dateFilter = c.orPlaybackPin("t", dateFilter)
+		dateFilter = c.orPlaybackPin(ctx, "t", dateFilter)
 	}
 	q := scopedEpisodeTitles + ` WHERE t.key=e.key AND t.adult=0` + filter + ` AND ` + dateFilter
 	args = append(args, now.Unix(), date)

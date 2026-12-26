@@ -15,7 +15,7 @@ import (
 // must not become its own render and cache file.
 func TestCollectionPosterWidthsShareRenders(t *testing.T) {
 	dir := t.TempDir()
-	s := &Service{log: slog.Default(), now: time.Now, idx: &index{}, art: artwork.NewRenderer(nil, dir, slog.Default())}
+	s := &Service{log: slog.Default(), now: time.Now, art: artwork.NewRenderer(nil, dir, slog.Default())}
 	row := &specRow{id: 1, spec: core.CollectionSpec{Name: "Widths", MediaType: MediaMovie, Artwork: core.CollectionArtwork{Mode: "auto"}}}
 	for w := 301; w <= 340; w++ {
 		if _, _, _, err := s.artworkFor(context.Background(), row, nil, w); err != nil {
@@ -37,7 +37,7 @@ func TestCollectionPosterWidthsShareRenders(t *testing.T) {
 }
 
 func TestCustomCollectionArtworkAppliesToArtAndBackdrop(t *testing.T) {
-	c := (&Service{idx: &index{}}).collectionFor(context.Background(), &specRow{
+	c := (&Service{}).collectionFor(context.Background(), &specRow{
 		id:   7,
 		spec: core.CollectionSpec{Name: "Custom", MediaType: MediaMovie, Artwork: core.CollectionArtwork{Mode: "custom", URL: "https://example.com/custom.jpg"}},
 	}, nil, core.TypeMovie, []core.RatingKey{core.MovieKey(11)})

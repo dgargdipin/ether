@@ -36,7 +36,7 @@ func TestHistoryCompactionPreservesLegacyDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := compactStoredHistory(ctx, tx); err != nil {
+	if err := compactHistoryRange(ctx, tx, "1=1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {

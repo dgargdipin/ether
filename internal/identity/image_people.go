@@ -6,7 +6,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
 
@@ -30,24 +29,13 @@ func (s *ImageGrantService) authorizePersonGrant(ctx context.Context, viewer *co
 		if checked.UTC().Before(grantStarted.UTC()) {
 			return core.ErrUnauthorized
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
+		var generation int64
+		if err := s.db.QueryRowContext(ctx, `SELECT e.generation FROM viewer_policy_generation e
+			WHERE e.id=1 AND EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1)`, viewer.ID).Scan(&generation); err != nil {
 			return err
 		}
-		defer tx.Rollback()
-		if err := viewerpolicy.Fence(ctx, s.db, tx, epoch); err != nil {
-			return err
-		}
-		query := `SELECT 1 FROM auth_users WHERE id=? AND active=1`
-		if store.DialectOf(s.db) == store.Postgres {
-			query += ` FOR SHARE`
-		}
-		var active int
-		if err := tx.QueryRowContext(ctx, query, viewer.ID).Scan(&active); err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
+		if generation != epoch {
+			return viewerpolicy.ErrChanged
 		}
 		finished, elapsed := s.now(), time.Since(started)
 		if finished.UTC().Before(checked.UTC()) || elapsed < 0 || elapsed > 4*time.Second {

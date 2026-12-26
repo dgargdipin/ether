@@ -99,11 +99,12 @@ type SystemBackupFailedPayload struct {
 }
 
 type SystemDiskLowPayload struct {
-	Volume      string  `json:"volume" event:"label=Volume;desc=Logical Ether storage volume name;example=data"`
-	Path        string  `json:"path" event:"label=Path;desc=Filesystem path checked;example=/var/lib/ether"`
-	FreeBytes   int64   `json:"freeBytes" event:"label=Free Bytes;desc=Remaining free space in bytes;unit=bytes;example=536870912"`
-	TotalBytes  int64   `json:"totalBytes" event:"label=Total Bytes;desc=Total filesystem capacity in bytes;unit=bytes;example=107374182400"`
-	PercentUsed float64 `json:"percentUsed" event:"label=Percent Used;desc=Percentage of filesystem capacity currently used;unit=%;example=99.5"`
+	CacheBlocked bool    `json:"cacheBlocked,omitempty" event:"label=Cache Blocked;desc=Protected cache files prevent reclaiming enough space"`
+	Volume       string  `json:"volume" event:"label=Volume;desc=Logical Ether storage volume name;example=data"`
+	Path         string  `json:"path" event:"label=Path;desc=Filesystem path checked;example=/var/lib/ether"`
+	FreeBytes    int64   `json:"freeBytes" event:"label=Free Bytes;desc=Remaining free space in bytes;unit=bytes;example=536870912"`
+	TotalBytes   int64   `json:"totalBytes" event:"label=Total Bytes;desc=Total filesystem capacity in bytes;unit=bytes;example=107374182400"`
+	PercentUsed  float64 `json:"percentUsed" event:"label=Percent Used;desc=Percentage of filesystem capacity currently used;unit=%;example=99.5"`
 }
 
 func init() {
@@ -114,7 +115,7 @@ func init() {
 func RegisterSystemSchemas(r *Registry) {
 	mustRegisterBuiltin[SystemServerStartedPayload](r, EventSchema{
 		Type:        EventSystemServerStarted,
-		Label:       "Server Started",
+		Label:       "Server started",
 		Description: "Ether completed startup and began serving traffic.",
 		LegacyNames: []string{"server.started"},
 		Sample: SystemServerStartedPayload{

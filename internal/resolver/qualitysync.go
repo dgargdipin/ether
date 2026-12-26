@@ -393,6 +393,7 @@ func sameProfileDefinition(a, b core.QualityProfile) bool {
 	a.Import, b.Import = nil, nil
 	a.SelectionKey, b.SelectionKey = "", ""
 	a.ConfiguredMaxHeight, b.ConfiguredMaxHeight = 0, 0
+	a.ConfiguredMinHeight, b.ConfiguredMinHeight = 0, 0
 	aj, err := json.Marshal(a)
 	if err != nil {
 		return false

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -21,6 +22,7 @@ type Request struct {
 	Token            string
 	ClientID         string // X-Plex-Client-Identifier
 	Product          string // X-Plex-Product
+	AppName          string // X-Plex-App-Name
 	Version          string // X-Plex-Version
 	Platform         string // X-Plex-Platform
 	PlatformVersion  string // X-Plex-Platform-Version
@@ -52,6 +54,7 @@ type Request struct {
 	// so listing rows skip building it.
 	excludeMedia               bool
 	hideUnwatchedEpisodeCounts bool
+	wideCardOverlays           bool
 	RemoteIP                   netip.Addr
 	Remote                     bool // not on a private/loopback network
 	Secure                     bool // TLS directly or https via a trusted proxy
@@ -63,14 +66,18 @@ type Request struct {
 	detailRefillRequested bool
 	detailRefill          <-chan struct{}
 	detailTracksKnown     bool
+	detailTracksExternal  bool
 	detailWaitUntil       time.Time // shared Android TV detail probe/version wait budget
 
 	versionDiscoveryOnPlay bool
+	playbackMetadata       bool // metadata refresh during an admitted Play or queue
 	// Set on play-intent metadata/playQueue reads (Plezy and Bedrock) so
 	// VersionSlots for that title reads concrete search/probe state instead of
 	// falling back to cold placeholders.
 	playIntentVersionKey frontend.RatingKey
-	queueSourceFailed    bool // pre-roll preparation already found a source failure
+	queueSourceFailed    bool      // pre-roll preparation already found a source failure
+	sourceTrackRequestAt time.Time // start of the selected queue or decision request
+	sourceTrackSubtitles string    // selected queue's requested subtitle delivery
 
 	// Capability is set when authentication used a stream grant or other
 	// session-scoped credential, not a user token. Only transcode
@@ -84,12 +91,18 @@ type Request struct {
 	// the hop by pasting a grant-shaped parameter next to its own credential.
 	deliveryGrantHop bool
 
-	versionItemKey  frontend.RatingKey // single detail or selected queue item
-	versionFlowKey  frontend.RatingKey // selected pre-play/queue item only
-	configuredSlots bool               // configured identities, independent of discovery
-	versionErr      error
-	supportSession  string // diagnostics-only transcode session correlation
-	supportAttempt  string // diagnostics-only request correlation; never sent to clients
+	catalogueDetailKey   frontend.RatingKey // single-item metadata response
+	versionItemKey       frontend.RatingKey // single detail or selected queue item
+	versionFlowKey       frontend.RatingKey // selected pre-play/queue item only
+	configuredSlots      bool               // configured identities, independent of discovery
+	versionErr           error
+	episodeBrowse        bool
+	episodeBrowsePartial bool
+	path                 string
+	enrichment           *enrichmentReadStatus
+	enrichmentOptional   bool
+	supportSession       string // diagnostics-only transcode session correlation
+	supportAttempt       string // diagnostics-only request correlation; never sent to clients
 
 	// diag is the identity the client actually sent, captured at parse time and
 	// never rewritten by synthetic-device adoption. Support events attribute to
@@ -97,6 +110,11 @@ type Request struct {
 	// clientless native player's read as its viewer's (unattributed) traffic,
 	// rather than dropping it under a synthetic device the capture never saw.
 	diag *diagIdentity
+}
+
+type enrichmentReadStatus struct {
+	partial     atomic.Bool
+	unavailable atomic.Bool
 }
 
 type diagIdentity struct {
@@ -132,24 +150,34 @@ func withRequest(ctx context.Context, pr *Request) context.Context {
 // cards. Keep it away from the requested title's response status.
 func optionalDetailRequest(ctx context.Context, pr *Request) (context.Context, *Request, context.CancelFunc) {
 	ctx, cancel := frontend.WithDetailEnrichment(ctx)
+	ctx, pr = withOptionalDetailRequest(ctx, pr)
+	return ctx, pr, cancel
+}
+
+func withOptionalDetailRequest(ctx context.Context, pr *Request) (context.Context, *Request) {
 	copy := *pr
 	copy.versionErr = nil
-	return withRequest(ctx, &copy), &copy, cancel
+	copy.detailWaitUntil = time.Time{}
+	copy.episodeBrowsePartial = false
+	copy.enrichmentOptional = true
+	return withRequest(ctx, &copy), &copy
 }
 
 // plexParam reads an X-Plex-* value from the header or the query string.
 func plexParam(r *http.Request, name string) string {
-	if v := r.Header.Get(name); v != "" {
-		return strings.TrimSpace(v)
+	if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
+		return v
 	}
 	q := r.URL.Query()
-	if v := q.Get(name); v != "" {
-		return strings.TrimSpace(v)
+	if v := strings.TrimSpace(q.Get(name)); v != "" {
+		return v
 	}
 	// Some clients lower-case query parameter names.
 	for k, vs := range q {
 		if strings.EqualFold(k, name) && len(vs) > 0 {
-			return strings.TrimSpace(vs[0])
+			if value := strings.TrimSpace(vs[0]); value != "" {
+				return value
+			}
 		}
 	}
 	return ""
@@ -182,9 +210,12 @@ func ParseRequest(r *http.Request, trusted ...netip.Prefix) *Request {
 
 func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Request {
 	pr := &Request{
+		path:             r.URL.Path,
+		enrichment:       new(enrichmentReadStatus),
 		Token:            plexParam(r, "X-Plex-Token"),
 		ClientID:         plexParam(r, "X-Plex-Client-Identifier"),
 		Product:          plexParam(r, "X-Plex-Product"),
+		AppName:          plexParam(r, "X-Plex-App-Name"),
 		Version:          plexParam(r, "X-Plex-Version"),
 		Platform:         plexParam(r, "X-Plex-Platform"),
 		PlatformVersion:  plexParam(r, "X-Plex-Platform-Version"),

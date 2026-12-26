@@ -42,7 +42,7 @@ func reportPredicate(since, until time.Time, user int64, prefix string) (string,
 func (s *Service) Report(ctx context.Context, since, until time.Time, user int64) (ViewingReport, error) {
 	out := ViewingReport{Since: since.Truncate(time.Second), Until: until.Truncate(time.Second)}
 	predicate, args := reportPredicate(since, until, user, "")
-	where := ` FROM stats_plays WHERE ` + predicate
+	period, periodArgs := reportViewers.period(since, until, user, 3600)
 	pending := s.pendingPlays()
 	var db reportReader = s.db
 	var tx *sql.Tx
@@ -59,13 +59,13 @@ func (s *Service) Report(ctx context.Context, since, until time.Time, user int64
 		defer tx.Rollback()
 		db = tx
 	}
-	err := db.QueryRowContext(ctx, `SELECT COUNT(*),CAST(COALESCE(SUM(completed),0) AS BIGINT),
-		COUNT(DISTINCT user_id),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+where, args...).Scan(
+	err := db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT),CAST(COALESCE(SUM(completed),0) AS BIGINT),
+		COUNT(DISTINCT user_id),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+` FROM `+period, periodArgs...).Scan(
 		&out.Plays, &out.Completed, &out.UniqueViewers, &out.WatchedMS, &out.Bytes)
 	if err != nil {
 		return out, err
 	}
-	out.Titles, err = s.titleBuckets(ctx, db, where, args)
+	out.Titles, err = s.titleBuckets(ctx, db, since, until, user)
 	if err != nil || tx == nil {
 		return out, err
 	}
@@ -157,22 +157,20 @@ func reportTitleID(channel, key, label string) [3]string {
 	return [3]string{channel, key, label}
 }
 
-func (s *Service) titleBuckets(ctx context.Context, db historyReader, where string, args []any) ([]Bucket, error) {
-	// Distinguish channels, known catalogue keys, and old rows with only a
-	// title label. Use the latest nonempty name observed in the window.
-	rows, err := db.QueryContext(ctx, `WITH period AS (
-		SELECT channel_id, CASE WHEN channel_id='' AND rating_key>0 THEN rating_key ELSE 0 END AS title_key,
-			CASE WHEN channel_id='' AND rating_key<=0 THEN title ELSE '' END AS fallback,
-			CASE WHEN channel_id<>'' THEN COALESCE(NULLIF(channel_name,''),title) ELSE title END AS label,
-			started,id,watched_ms,bytes`+where+`
-	), ranked AS (
-		SELECT *,ROW_NUMBER() OVER (PARTITION BY channel_id,title_key,fallback
-			ORDER BY CASE WHEN label='' THEN 1 ELSE 0 END,started DESC,id DESC) AS label_rank FROM period
+func (s *Service) titleBuckets(ctx context.Context, db historyReader, since, until time.Time, user int64) ([]Bucket, error) {
+	period, args := reportTitles.period(since, until, user, 3600)
+	window, windowArgs := reportPredicate(since, until, user, "p.")
+	rows, err := db.QueryContext(ctx, `WITH totals AS (
+		SELECT channel_id,title_key,fallback,MIN(NULLIF(label,'')) AS first_label,MAX(NULLIF(label,'')) AS last_label,
+			CAST(SUM(plays) AS BIGINT) AS plays,CAST(SUM(watched_ms) AS BIGINT) AS watched_ms,CAST(SUM(bytes) AS BIGINT) AS bytes
+		FROM `+period+` GROUP BY channel_id,title_key,fallback
 	)
-	SELECT MAX(CASE WHEN label_rank=1 THEN label END),channel_id,title_key,COUNT(*),
-		CAST(SUM(watched_ms) AS BIGINT),CAST(SUM(bytes) AS BIGINT)
-	FROM ranked GROUP BY channel_id,title_key,fallback
-	ORDER BY 4 DESC,5 DESC,1,2,3 LIMIT 366`, args...)
+	SELECT CASE WHEN first_label=last_label OR first_label IS NULL THEN COALESCE(first_label,'')
+		ELSE (SELECT `+reportLabel+` FROM stats_plays p WHERE `+window+`
+			AND p.channel_id=t.channel_id AND (`+reportTitleKey+`)=t.title_key AND (`+reportFallback+`)=t.fallback
+			AND (`+reportLabel+`)<>''
+			ORDER BY p.started DESC,p.id DESC LIMIT 1) END AS label,
+		channel_id,title_key,plays,watched_ms,bytes FROM totals t ORDER BY 4 DESC,5 DESC,1,2,3 LIMIT 366`, append(args, windowArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -192,14 +190,18 @@ func (s *Service) titleBuckets(ctx context.Context, db historyReader, where stri
 	return out, rows.Err()
 }
 
-func (s *Service) viewerBuckets(ctx context.Context, where string, args []any) ([]Bucket, error) {
-	rows, err := s.db.QueryContext(ctx, `WITH ranked AS (
-		SELECT user_id,username,watched_ms,bytes,ROW_NUMBER() OVER (PARTITION BY user_id
-			ORDER BY CASE WHEN username='' THEN 1 ELSE 0 END,started DESC,id DESC) AS label_rank`+where+`
+func (s *Service) viewerBuckets(ctx context.Context, since, until time.Time, user int64) ([]Bucket, error) {
+	period, args := reportViewers.period(since, until, user, 3600)
+	window, windowArgs := reportPredicate(since, until, user, "p.")
+	rows, err := s.db.QueryContext(ctx, `WITH totals AS (
+		SELECT user_id,MIN(NULLIF(username,'')) AS first_name,MAX(NULLIF(username,'')) AS last_name,
+			CAST(SUM(plays) AS BIGINT) AS plays,CAST(SUM(watched_ms) AS BIGINT) AS watched_ms,CAST(SUM(bytes) AS BIGINT) AS bytes
+		FROM `+period+` GROUP BY user_id
 	)
-	SELECT user_id,MAX(CASE WHEN label_rank=1 THEN username END),COUNT(*),
-		CAST(SUM(watched_ms) AS BIGINT),CAST(SUM(bytes) AS BIGINT)
-	FROM ranked GROUP BY user_id ORDER BY 3 DESC,2,1 LIMIT 366`, args...)
+	SELECT user_id,CASE WHEN first_name=last_name OR first_name IS NULL THEN COALESCE(first_name,'')
+		ELSE (SELECT p.username FROM stats_plays p WHERE `+window+`
+			AND p.user_id=t.user_id AND p.username<>'' ORDER BY p.started DESC,p.id DESC LIMIT 1) END,
+		plays,watched_ms,bytes FROM totals t ORDER BY 3 DESC,2,1 LIMIT 366`, append(args, windowArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -217,38 +219,43 @@ func (s *Service) viewerBuckets(ctx context.Context, where string, args []any) (
 	return out, rows.Err()
 }
 
-// peakStreams measures interval overlap independently of the started-in-window
-// play count. The three disjoint ranges use the start, end, and open-play indexes.
+// peakStreams combines the opening balance with transitions inside the
+// requested window. Simultaneous ends and starts are summed before taking
+// the peak so adjacent streams never overlap.
 func (s *Service) peakStreams(ctx context.Context, out *Summary, user int64) error {
 	since, until := out.Since.Unix(), out.Until.Unix()
 	if since >= until {
 		return nil
 	}
 	openEnd := min(s.opts.Now().Unix(), until)
+	floor := floorReportBucket(since, 3600)
 	viewer := ""
-	args := []any{since, until, since, since, since, store.BoolInt(openEnd > since), since, until, openEnd}
+	var viewerArgs []any
 	if user != 0 {
-		viewer = ` AND user_id=?`
-		args = append(args, user)
+		viewer, viewerArgs = " AND user_id=?", []any{user}
 	}
-	// Group simultaneous edges before taking the running sum so adjacent
-	// streams do not overlap.
-	return s.db.QueryRowContext(ctx, `WITH candidates AS (
-		SELECT * FROM stats_plays WHERE started>=? AND started<?
+	args := []any{since, until, openEnd, floor, floor / 3600}
+	for range 3 {
+		args = append(args, viewerArgs...)
+	}
+	return s.db.QueryRowContext(ctx, `WITH bounds AS (
+		SELECT CAST(? AS BIGINT) AS first_at,CAST(? AS BIGINT) AS last_at,
+			CAST(? AS BIGINT) AS open_end,CAST(? AS BIGINT) AS floor_at,CAST(? AS BIGINT) AS floor_hour
+	), opening AS (
+		SELECT is_open,delta FROM stats_report_edge_hours CROSS JOIN bounds WHERE bucket<floor_hour`+viewer+`
 		UNION ALL
-		SELECT * FROM stats_plays WHERE ended<>0 AND ended>? AND started<?
-		UNION ALL
-		SELECT * FROM stats_plays WHERE ended=0 AND started<? AND ?=1
-	), bounds AS (
-		SELECT CAST(? AS BIGINT) AS window_start, CAST(? AS BIGINT) AS window_end, CAST(? AS BIGINT) AS open_end
-	), period AS (
-		SELECT CASE WHEN started<window_start THEN window_start ELSE started END AS begin_at,
-			CASE WHEN ended=0 THEN open_end WHEN ended>window_end THEN window_end ELSE ended END AS finish
-		FROM candidates CROSS JOIN bounds WHERE `+summaryPlayFilter+viewer+`
+		SELECT is_open,delta FROM stats_report_edges CROSS JOIN bounds WHERE bucket>=floor_at AND bucket<first_at`+viewer+`
+	), window_edges AS (
+		SELECT bucket,is_open,delta FROM stats_report_edges CROSS JOIN bounds
+		WHERE bucket>=first_at AND bucket<last_at AND (is_open=0 OR bucket<open_end)`+viewer+`
 	), edges AS (
-		SELECT begin_at AS at,1 AS delta FROM period WHERE finish>begin_at
+		SELECT first_at AS at,COALESCE(SUM(delta),0) AS delta FROM bounds LEFT JOIN opening
+			ON is_open=0 OR open_end>first_at GROUP BY first_at
+		UNION ALL SELECT bucket,delta FROM window_edges
 		UNION ALL
-		SELECT finish AS at,-1 AS delta FROM period WHERE finish>begin_at
+		SELECT open_end,-(COALESCE((SELECT SUM(delta) FROM opening WHERE is_open=1),0)+
+			COALESCE((SELECT SUM(delta) FROM window_edges WHERE is_open=1),0))
+		FROM bounds WHERE open_end>first_at AND open_end<last_at
 	), counts AS (
 		SELECT SUM(SUM(delta)) OVER (ORDER BY at) AS active FROM edges GROUP BY at
 	)

@@ -187,9 +187,9 @@ func mintCopy(ctx context.Context, dataDir string, max int) ([]perfharness.Viewe
 
 // migrateCopy starts the measured build on the copy once, so it applies its
 // own migrations, and stops it.
-func migrateCopy(ctx context.Context, bin, dataDir string, port int, dir string) (time.Duration, error) {
+func migrateCopy(ctx context.Context, bin, dataDir string, port int, dir string, readyTimeout time.Duration) (time.Duration, error) {
 	start := time.Now()
-	srv, err := startServer(ctx, bin, dataDir, port, filepath.Join(dir, "migrate-trace.jsonl"), filepath.Join(dir, "migrate.log"))
+	srv, err := startServer(ctx, bin, dataDir, port, filepath.Join(dir, "migrate-trace.jsonl"), filepath.Join(dir, "migrate.log"), readyTimeout)
 	if err != nil {
 		return 0, err
 	}

@@ -2,11 +2,22 @@ package transcode
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+const (
+	androidMatroskaIndexWait       = 1500 * time.Millisecond
+	androidMeasuredOpeningSegments = 3
+	androidMeasuredOpeningCut      = 2 * time.Second
+	androidMeasuredTarget          = 4 * time.Second
 )
 
 type matroskaCut struct {
@@ -14,27 +25,127 @@ type matroskaCut struct {
 }
 
 func (s *Session) measuredMatroskaAwaitOpeningLocked() bool {
-	if !s.measuredMKV || s.measuredMKVEOF {
+	if !s.measuredMKV || s.measuredMKVEOF || s.measuredMKVFull {
 		return false
 	}
 	n := len(s.measuredMKVCuts)
-	return n < max(1, s.startupSegments) || (s.measuredMKVStartAt > 0 && s.measuredMKVCuts[n-1].end <= s.measuredMKVStartAt)
+	required := max(1, s.startupSegments)
+	if s.androidMeasuredStartup() {
+		required = 1
+		if s.liveTarget > androidMeasuredTarget {
+			// An unusually long opening cut indicates sparse keyframes. Measure
+			// the rest of the opening before freezing its target.
+			required = androidMeasuredOpeningSegments
+		}
+	}
+	return n < required || (s.measuredMKVStartAt > 0 && s.measuredMKVCuts[n-1].end <= s.measuredMKVStartAt)
+}
+
+func (s *Session) androidMeasuredStartup() bool {
+	return s.androidMatroskaHLS && s.base == 0 && s.measuredMKVStartAt == 0
 }
 
 func (s *Session) measuredMatroskaPlaylistLocked() []byte {
+	if s.measuredMKVTarget == 0 && s.liveTarget > 0 {
+		s.measuredMKVTarget = int64(s.liveTarget / time.Second)
+	}
 	var b bytes.Buffer
 	b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n")
-	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(s.liveTarget/time.Second))
-	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n")
+	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", s.measuredMKVTarget)
+	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
+	if s.measuredMKVFull && !s.measuredMKVPublished {
+		b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
+	} else {
+		b.WriteString("#EXT-X-PLAYLIST-TYPE:EVENT\n")
+		s.measuredMKVPublished = true
+	}
 	b.WriteString("#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n")
 	fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initSegmentName(s.container))
 	for n, cut := range s.measuredMKVCuts {
 		fmt.Fprintf(&b, "#EXTINF:%.6f,\n%s\n", (cut.end - cut.start).Seconds(), s.segName(n))
 	}
-	if s.measuredMKVEOF {
+	if s.measuredMKVEOF || s.measuredMKVFull {
 		b.WriteString("#EXT-X-ENDLIST\n")
 	}
 	return b.Bytes()
+}
+
+// Keep the published segment numbers and times when a late index supplies
+// the rest of the map. The measured collector still validates each cut.
+func (s *Session) promoteMatroskaPlaylistLocked(ctx context.Context) {
+	if !s.measuredMKV || s.base != 0 ||
+		s.measuredMKVFull || s.measuredMKVEOF || len(s.measuredMKVCuts) == 0 ||
+		(s.cur != nil && !s.cur.finished && s.cur.measuredMKVPending) {
+		return
+	}
+	input, ok := s.inputLease.(core.IndexedEncoderInput)
+	if !ok || !s.decision.VideoCopy {
+		return
+	}
+	points := landedInputKeyframes(ctx, input, s.input)
+	if len(points) == 0 || s.info.Duration <= s.measuredMKVCuts[len(s.measuredMKVCuts)-1].end {
+		return
+	}
+	prefix := s.measuredMKVCuts
+	last := prefix[len(prefix)-1].end
+	// A measured source clock can differ from the container's cue clock.
+	// Keep measuring unless the last advertised boundary agrees with a Cue.
+	aligned := false
+	for _, point := range points {
+		if point.Time >= last-matroskaCutTolerance && point.Time <= last+matroskaCutTolerance {
+			aligned = true
+			break
+		}
+	}
+	if !aligned {
+		return
+	}
+	var remaining []matroskaCut
+	target := s.liveTarget
+	if s.measuredMKVTarget == 0 {
+		// The first playlist can advertise the target required by the
+		// indexed cuts. A previously advertised target is immutable.
+		target = s.info.Duration
+	}
+	var previous time.Duration
+	for _, point := range points {
+		if point.Time >= s.info.Duration-s.segDur/4 {
+			break
+		}
+		if point.Time <= last+matroskaCutTolerance {
+			continue
+		}
+		if !matroskaCutFits(point.Time-last, target) {
+			if previous <= last || !matroskaCutFits(point.Time-previous, target) {
+				return
+			}
+			remaining = append(remaining, matroskaCut{last, previous})
+			last = previous
+		}
+		if point.Time >= last+s.segDur-matroskaCutTolerance {
+			remaining = append(remaining, matroskaCut{last, point.Time})
+			last = point.Time
+		}
+		previous = point.Time
+	}
+	if !matroskaCutFits(s.info.Duration-last, target) {
+		if previous <= last || !matroskaCutFits(s.info.Duration-previous, target) {
+			return
+		}
+		remaining = append(remaining, matroskaCut{last, previous})
+		last = previous
+	}
+	remaining = append(remaining, matroskaCut{last, s.info.Duration})
+	s.measuredMKVCuts = append(prefix, remaining...)
+	if s.measuredMKVTarget == 0 {
+		for _, cut := range remaining {
+			target := time.Duration(math.Ceil((cut.end - cut.start).Seconds())) * time.Second
+			s.liveTarget = max(s.liveTarget, target)
+		}
+	}
+	s.measuredMKVFull = true
+	s.total = len(s.measuredMKVCuts)
+	s.log.Debug("promoted measured Matroska playlist", "prefix", len(prefix), "total", s.total)
 }
 
 func matroskaVideoStart(path string, track uint64) (time.Duration, error) {
@@ -147,6 +258,24 @@ func (s *Session) collectMeasuredMatroska(r *run, exited, eof bool) {
 
 const matroskaCutTolerance = 2 * time.Millisecond
 
+func matroskaCutFits(d, target time.Duration) bool {
+	return math.Round(d.Seconds()*1e6) <= float64(target/time.Microsecond)
+}
+
+// measuredMatroskaCutDuration is shared by source warming and the collector.
+func (s *Session) measuredMatroskaCutDuration(n int) time.Duration {
+	segDur := s.segDur
+	// Group fewer opening GOPs for Android. The collector still measures
+	// each cut at the next real keyframe and keeps the normal steady cadence.
+	if s.androidMatroskaHLS && s.base == 0 && s.measuredMKVStartAt == 0 && n < androidMeasuredOpeningSegments {
+		segDur = min(segDur, androidMeasuredOpeningCut)
+	}
+	if n == 0 && s.measuredMKVOpening > 0 {
+		segDur = s.measuredMKVOpening
+	}
+	return segDur
+}
+
 func (s *Session) addMeasuredMatroska(r *run, chunk fmp4Chunk, final bool) (bool, error) {
 	cr := r.chunks
 	s.mu.Lock()
@@ -155,17 +284,38 @@ func (s *Session) addMeasuredMatroska(r *run, chunk fmp4Chunk, final bool) (bool
 		return true, nil
 	}
 	n := r.next()
+	// Promotion can supply a new boundary only before this cut starts.
+	// Pending chunks may already span a candidate Cue.
+	r.measuredMKVPending = true
+	defer func() {
+		s.mu.Lock()
+		r.measuredMKVPending = len(cr.sl.pending) > 0
+		s.mu.Unlock()
+	}()
 	start := s.segStart(n)
-	segDur := s.segDur
-	if n == 0 && s.measuredMKVOpening > 0 {
-		segDur = s.measuredMKVOpening
-	}
+	segDur := s.measuredMatroskaCutDuration(n)
 	first := r.produced == 0
+	indexedTail := s.measuredMKVFull && n == s.total-1
 	var boundary time.Duration
 	if n < len(s.measuredMKVCuts) {
 		boundary = s.measuredMKVCuts[n].end
 	}
+	target := time.Duration(s.measuredMKVTarget) * time.Second
+	if target == 0 && s.androidMeasuredStartup() && s.liveTarget == androidMeasuredTarget {
+		// A normal opening may be listed while this cut is being assembled.
+		target = androidMeasuredTarget
+	}
 	s.mu.Unlock()
+
+	if s.androidMeasuredStartup() && boundary == 0 && target > 0 && len(cr.sl.pending) > 0 &&
+		!matroskaCutFits(chunk.end-cr.sl.pending[0].start, target) {
+		// Close at the last real keyframe before adding a chunk that would
+		// exceed the target. The new chunk opens the following segment.
+		if stop, err := s.flushMeasuredMatroska(r, n); stop || err != nil {
+			return stop, err
+		}
+		return s.addMeasuredMatroska(r, chunk, final)
+	}
 
 	if len(cr.sl.pending) == 0 {
 		if n > 0 && chunk.end <= start+matroskaCutTolerance && chunk.start < start-matroskaCutTolerance {
@@ -193,15 +343,20 @@ func (s *Session) addMeasuredMatroska(r *run, chunk fmp4Chunk, final bool) (bool
 	if boundary == 0 {
 		boundary = start + segDur
 	}
-	if !final && chunk.end < boundary-matroskaCutTolerance {
+	if !final && (indexedTail || chunk.end < boundary-matroskaCutTolerance) {
 		return false, nil
 	}
-	path := filepath.Join(cr.dir, fmt.Sprintf("seg-%05d.mkv", n))
-	if err := assembleChunks(path, ContainerMatroska, cr.sl.pending, s.removals.remove); err != nil {
+	return s.flushMeasuredMatroska(r, n)
+}
+
+func (s *Session) flushMeasuredMatroska(r *run, n int) (bool, error) {
+	pending := r.chunks.sl.pending
+	path := filepath.Join(r.chunks.dir, fmt.Sprintf("seg-%05d.mkv", n))
+	if err := assembleChunks(path, ContainerMatroska, pending, s.removals.remove); err != nil {
 		return false, err
 	}
-	cr.sl.pending = nil
-	return s.publishMeasuredMatroska(r, path, matroskaCut{start, chunk.end})
+	r.chunks.sl.pending = nil
+	return s.publishMeasuredMatroska(r, path, matroskaCut{pending[0].start, pending[len(pending)-1].end})
 }
 
 func (s *Session) publishMeasuredMatroska(r *run, path string, cut matroskaCut) (stop bool, err error) {
@@ -214,17 +369,25 @@ func (s *Session) publishMeasuredMatroska(r *run, path string, cut matroskaCut) 
 	if n < len(s.measuredMKVCuts) {
 		prev := s.measuredMKVCuts[n]
 		if cut.start < prev.start-matroskaCutTolerance || cut.start > prev.start+matroskaCutTolerance ||
-			cut.end < prev.end-matroskaCutTolerance || cut.end > prev.end+matroskaCutTolerance {
+			(n+1 != s.total || !s.measuredMKVFull) &&
+				(cut.end < prev.end-matroskaCutTolerance || cut.end > prev.end+matroskaCutTolerance) {
 			return false, fmt.Errorf("transcode: Matroska segment %d differs from the published cut", n)
 		}
 	}
-	if cut.end <= cut.start || n > len(s.measuredMKVCuts) {
+	if cut.end <= cut.start || n > len(s.measuredMKVCuts) ||
+		(n == len(s.measuredMKVCuts) && (s.measuredMKVFull || s.measuredMKVEOF)) {
 		return false, fmt.Errorf("transcode: invalid Matroska cut for segment %d", n)
 	}
-	if s.liveTarget == 0 {
-		// Allow variation in later GOP lengths without changing the target
-		// duration after a player has read the playlist.
-		s.establishLiveTargetLocked(max(12*time.Second, 2*(cut.end-cut.start)))
+	if s.androidMeasuredStartup() && s.measuredMKVTarget == 0 {
+		s.liveTarget = max(s.liveTarget, androidMeasuredTarget,
+			time.Duration(math.Ceil((cut.end-cut.start).Seconds()))*time.Second)
+	} else if s.liveTarget == 0 {
+		target := 12 * time.Second
+		s.liveTarget = time.Duration(math.Ceil(max(target, cut.end-cut.start).Seconds())) * time.Second
+	}
+	if s.androidMeasuredStartup() && n == len(s.measuredMKVCuts) && !matroskaCutFits(cut.end-cut.start, s.liveTarget) {
+		return false, fmt.Errorf("transcode: Matroska cut is outside the playlist target: %w",
+			&liveTargetError{segment: n, duration: cut.end - cut.start, target: s.liveTarget})
 	}
 	if err := s.validateLiveDurationLocked(n, cut.end-cut.start); err != nil {
 		return false, fmt.Errorf("transcode: Matroska cut is outside the playlist target: %w", err)
@@ -253,6 +416,10 @@ func (s *Session) publishMeasuredMatroska(r *run, path string, cut matroskaCut) 
 	s.preparationLocked("first-segment", 0)
 	r.produced++
 	r.maxDone = n
+	// The assembled segment has committed and no chunks are pending.
+	// Adopt here even if manifest reloads arrive during assembly.
+	r.measuredMKVPending = false
+	s.promoteMatroskaPlaylistLocked(context.Background())
 	s.progressedLocked(r)
 	return r.stopped, nil
 }

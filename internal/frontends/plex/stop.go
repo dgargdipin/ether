@@ -13,6 +13,8 @@ func (s *Server) NoteOwnerStop(id, reason string) {
 	if ltv := s.svc().liveTV; ltv != nil {
 		for _, v := range ltv.ViewingSessions() {
 			if v.ID == id {
+				s.setOwnerTermination(liveTerminationID(v.UserID, id), reason)
+				s.endLiveReport(id, 0, "")
 				return
 			}
 		}

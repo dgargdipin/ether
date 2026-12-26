@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -19,9 +20,34 @@ func TestColdHomeRowsSkipHiddenLibrariesAndCapThePage(t *testing.T) {
 		}
 		item := core.Title{Key: core.MovieKey(1), Type: q.Filter.Type, Title: "One"}
 		return core.Page{Items: []core.Title{item}}, nil
-	})
+	}, nil)
 	if err != nil || len(rows) != 1 || rows[0].ID != "library.recent.1" || rows[0].Purpose != frontend.RowRecentlyAdded || len(limits) != 1 || limits[0] == 0 {
 		t.Fatalf("rows %+v limits %v err %v", rows, limits, err)
+	}
+}
+
+func TestColdHomeRowsPropagateRecentReadErrors(t *testing.T) {
+	failure := errors.New("read failed")
+	viewer := &core.User{ID: 1, IsOwner: true}
+	for _, kind := range []core.MediaType{core.TypeHomeVideo, core.TypeMovie} {
+		t.Run(string(kind), func(t *testing.T) {
+			libs := []Library{{ID: 3, Type: kind}}
+			browse := func(context.Context, core.BrowseQuery) (core.Page, error) {
+				if kind == core.TypeHomeVideo {
+					t.Fatal("personal video library queried the catalogue")
+				}
+				return core.Page{}, failure
+			}
+			personal := func(context.Context, *core.User, core.LibraryID, int, []core.RatingKey) ([]core.Title, error) {
+				if kind == core.TypeMovie {
+					t.Fatal("catalogue library queried personal files")
+				}
+				return nil, failure
+			}
+			if _, err := ColdHomeRows(t.Context(), viewer, libs, Visibility{}, 20, nil, browse, personal); !errors.Is(err, failure) {
+				t.Fatalf("got %v, want %v", err, failure)
+			}
+		})
 	}
 }
 
@@ -42,10 +68,10 @@ func TestLibrarySectionMapsEpisodesToShows(t *testing.T) {
 		t.Fatalf("episode library %d %v", id, ok)
 	}
 	v := BindVisibility(nil, nil, nil, nil, libraries)
-	if !v.TitleAllowed(&core.User{AllowedLibraries: []core.LibraryID{2}}, &core.Title{Type: core.TypeShow}) {
+	if !v.TitleAllowedContext(context.Background(), &core.User{AllowedLibraries: []core.LibraryID{2}}, &core.Title{Type: core.TypeShow}) {
 		t.Fatal("show library hidden")
 	}
-	if v.TitleAllowed(&core.User{AllowedLibraries: []core.LibraryID{2}}, &core.Title{Type: core.TypeMovie}) {
+	if v.TitleAllowedContext(context.Background(), &core.User{AllowedLibraries: []core.LibraryID{2}}, &core.Title{Type: core.TypeMovie}) {
 		t.Fatal("movie library visible")
 	}
 }

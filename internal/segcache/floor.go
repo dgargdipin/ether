@@ -1,6 +1,9 @@
 package segcache
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // Free-space floor. The budget is the most the owner lets the cache use, but
 // the volume it lives on is shared with everything else (the system drive, a
@@ -50,13 +53,38 @@ func (c *Cache) SetDiskUsage(fn DiskUsageFunc) {
 	c.diskFn = fn
 	c.floor = floorStat{}
 	c.mu.Lock()
+	c.measuredFloor = diskLimit{}
+	c.floorFailed = false
+	if c.fileDiskFn == nil {
+		c.admissionFailed = false
+	}
 	c.floorEnabled = fn != nil
 	c.floorOKSnap = false
 	c.floorCapSnap = 0
 	c.floorAtNs = 0
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	c.floorMu.Unlock()
+	if c.shared != nil && c.shared.smb != nil {
+		c.shared.smbSpaceMu.Lock()
+		c.shared.smbSpace = smbDiskSample{}
+		c.shared.smbSpaceMu.Unlock()
+	}
 	c.evict()
+}
+
+// SetFileDiskUsage sets a separate volume for whole files when segments use SMB.
+func (c *Cache) SetFileDiskUsage(fn DiskUsageFunc) {
+	c.floorMu.Lock()
+	c.fileDiskFn = fn
+	c.mu.Lock()
+	c.admissionFailed = false
+	c.publishRoomLocked()
+	c.mu.Unlock()
+	c.floorMu.Unlock()
+	if c.shared != nil && c.shared.fallback != nil {
+		c.shared.fallback.SetDiskUsage(fn)
+	}
 }
 
 // FreeFloor reports the floor and the free space last measured (0, 0 while
@@ -71,11 +99,11 @@ func (c *Cache) FreeFloor() (floor, free int64) {
 }
 
 // floorCap returns the usage cap the floor imposes, measuring the volume at
-// most every floorStatEvery; ok is false while the floor is off or the volume
-// cannot be measured. used reads the usage the cap is expressed in (the
-// local index, or the shared pool plus bytes still being unlinked). Callers
-// hold evictMu.
-func (c *Cache) floorCap(used func() (int64, error)) (int64, bool) {
+// most every floorStatEvery unless force is true; ok is false while the floor
+// is off or the volume cannot be measured. used reads the usage the cap is
+// expressed in (the local index, or the shared pool plus bytes still being
+// unlinked). Callers hold evictMu.
+func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 	c.floorMu.Lock()
 	defer c.floorMu.Unlock()
 	if c.diskFn == nil {
@@ -84,11 +112,12 @@ func (c *Cache) floorCap(used func() (int64, error)) (int64, bool) {
 		c.floorOKSnap = false
 		c.floorCapSnap = 0
 		c.floorAtNs = 0
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return 0, false
 	}
 	now := c.now()
-	if c.floor.ok && now.Sub(c.floor.at) < floorStatEvery && !now.Before(c.floor.at) {
+	if !force && c.floor.ok && now.Sub(c.floor.at) < floorStatEvery && !now.Before(c.floor.at) {
 		return c.floor.cap, true
 	}
 	u, uerr := used()
@@ -102,10 +131,12 @@ func (c *Cache) floorCap(used func() (int64, error)) (int64, bool) {
 		}
 		c.floor = floorStat{failing: true}
 		c.mu.Lock()
+		c.floorFailed = true
 		c.floorEnabled = true
 		c.floorOKSnap = false
 		c.floorCapSnap = 0
 		c.floorAtNs = now.UnixNano()
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return 0, false
 	}
@@ -113,12 +144,30 @@ func (c *Cache) floorCap(used func() (int64, error)) (int64, bool) {
 	capBytes := max(u+free-floor, 0)
 	c.floor = floorStat{ok: true, at: now, cap: capBytes, floor: floor, free: free}
 	c.mu.Lock()
+	c.floorFailed = false
 	c.floorEnabled = true
 	c.floorOKSnap = true
 	c.floorCapSnap = capBytes
 	c.floorAtNs = now.UnixNano()
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	return c.floor.cap, true
+}
+
+func (c *Cache) trimFloor() error {
+	if c.shared != nil {
+		if c.shared.smb != nil {
+			if fallback := c.shared.localFallback(); fallback != nil {
+				return fallback.trimFloor()
+			}
+			return nil
+		}
+		return c.shared.trimFloor()
+	}
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
+	_, err := c.evictLocalTarget(false, true, -1, time.Time{})
+	return err
 }
 
 // localUsed is the local index's usage plus any dropped bytes still awaiting
@@ -140,4 +189,36 @@ func (s *sharedCache) sharedUsed() (int64, error) {
 	var used int64
 	err := s.db.QueryRowContext(ctx, `SELECT used + COALESCE((SELECT SUM(bytes) FROM segcache_reclaim WHERE at > `+s.nowSQL()+`-?),0) FROM segcache_pool WHERE id=1`, reclaimStale).Scan(&used)
 	return used, err
+}
+
+// SegmentSpace describes the resident segments on a single volume.
+type SegmentSpace struct {
+	Retained, Protected int64
+}
+
+// SegmentDiskSpace reports segments and their protection on the requested
+// backing volume. SMB fallback segments reside on the local filesystem.
+func (c *Cache) SegmentDiskSpace(remote bool) (space SegmentSpace, err error) {
+	if c.shared != nil && c.shared.smb != nil && !remote {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.SegmentDiskSpace(false)
+		}
+		return space, nil
+	}
+	if c.shared == nil && !c.passThrough && !c.indexed.Load() {
+		return space, errors.New("segment disk accounting is still loading")
+	}
+	prot, _ := c.protected()
+	if c.shared != nil {
+		return c.shared.segmentDiskSpace(prot)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	space.Retained = c.used
+	for id, r := range c.rels {
+		if c.pinnedLocked(id) || prot[id] {
+			space.Protected += r.bytes
+		}
+	}
+	return space, nil
 }

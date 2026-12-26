@@ -95,6 +95,13 @@ func TestRealCatalogPeopleSearchAcrossPlexEndpoints(t *testing.T) {
 	if movies[0].(map[string]any)["reason"] != "actor" || movies[0].(map[string]any)["reasonTitle"] != "Stellan Skarsgård" {
 		t.Fatalf("movie hub lost actor reason metadata: %#v", movies[0])
 	}
+	// A title the hub shows for a person is a list item like any other.
+	dune := movies[0].(map[string]any)
+	directors, _ := dune["Director"].([]any)
+	roles, _ := dune["Role"].([]any)
+	if len(directors) != 1 || directors[0].(map[string]any)["tag"] != "Denis Villeneuve" || len(roles) == 0 {
+		t.Fatalf("person-reasoned Dune lost its list facts: %#v", dune)
+	}
 
 	// 2. Crew credit ("Ludwig Goransson") surfaces Oppenheimer in /hubs/search, /library/search, and /search.
 	for _, path := range []string{

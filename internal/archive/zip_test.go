@@ -10,12 +10,17 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func buildStoreZIP(t *testing.T, files map[string][]byte, method uint16) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
+	zw.RegisterCompressor(ZIPMethodZstd, func(w io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(w)
+	})
 	for name, data := range files {
 		hdr := &zip.FileHeader{
 			Name:   name,
@@ -33,6 +38,59 @@ func buildStoreZIP(t *testing.T, files map[string][]byte, method uint16) []byte 
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+func TestZIPZstdMemberAndValidation(t *testing.T) {
+	const name = "movie.mkv"
+	data := bytes.Repeat([]byte("video from a method 93 ZIP"), 100)
+	raw := buildStoreZIP(t, map[string][]byte{name: data}, ZIPMethodZstd)
+	cut := len(raw) / 3
+	vols := []Volume{{R: bytes.NewReader(raw[:cut]), Size: int64(cut)}, {R: bytes.NewReader(raw[cut:]), Size: int64(len(raw) - cut)}}
+	rc, member, err := OpenZIPMember(vols, func(_ int, m Member) bool { return m.Name == name })
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || !bytes.Equal(got, data) || member.Stored || member.Method != "zstd" {
+		t.Fatalf("member = %+v, decoded %d bytes, err = %v", member, len(got), err)
+	}
+
+	entries, err := ReadZIPDirectory(vols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, offset, err := ResolveZIPEntry(vols, entries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := raw[offset : offset+entries[0].CompSize]
+	size, crc := int64(len(data)), crc32.ChecksumIEEE(data)
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		size int64
+		crc  uint32
+		want error
+	}{
+		{"overrun", packed, size - 1, crc, ErrCorrupt},
+		{"short output", packed, size + 1, crc, ErrCorrupt},
+		{"wrong ZIP checksum", packed, size, crc ^ 1, ErrCorrupt},
+		{"truncated frame", packed[:len(packed)-1], size, crc, io.ErrUnexpectedEOF},
+		{"missing frame", nil, 0, 0, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, err := OpenZIPDataReader(bytes.NewReader(tc.raw), name, ZIPMethodZstd, tc.size, tc.crc)
+			var got []byte
+			if err == nil {
+				defer rc.Close()
+				got, err = io.ReadAll(rc)
+			}
+			if !errors.Is(err, tc.want) || int64(len(got)) > tc.size {
+				t.Fatalf("decoded %d bytes with error %v, want at most %d bytes and %v", len(got), err, tc.size, tc.want)
+			}
+		})
+	}
 }
 
 func TestListZIPStoreAndSplit(t *testing.T) {

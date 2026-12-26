@@ -33,8 +33,8 @@ func Origin(r *http.Request, trusted ...netip.Prefix) (RequestOrigin, bool) {
 	prefix := ""
 	proxied := false
 	if TrustedPeer(r, trusted...) {
-		if fh := ForwardedHost(r); fh != "" {
-			host = fh
+		if len(r.Header.Values("X-Forwarded-Host")) > 0 {
+			host = ForwardedHost(r)
 			proxied = true
 		}
 		if fp := ForwardedProto(r); fp == "http" || fp == "https" {
@@ -123,17 +123,9 @@ func (o RequestOrigin) Port() int {
 	return n
 }
 
-// ForwardedProto returns the first X-Forwarded-Proto value if it is "http" or "https".
+// ForwardedProto returns the rightmost proxy's "http" or "https" value.
 func ForwardedProto(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	p := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if p == "" {
-		return ""
-	}
-	first, _, _ := strings.Cut(p, ",")
-	switch strings.ToLower(strings.TrimSpace(first)) {
+	switch strings.ToLower(lastForwardedValue(r, "X-Forwarded-Proto")) {
 	case "http":
 		return "http"
 	case "https":
@@ -143,30 +135,26 @@ func ForwardedProto(r *http.Request) string {
 	}
 }
 
-// ForwardedHost returns the sanitized first X-Forwarded-Host entry.
+// ForwardedHost returns the sanitized rightmost X-Forwarded-Host entry.
 func ForwardedHost(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	h := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if h == "" {
-		return ""
-	}
-	first, _, _ := strings.Cut(h, ",")
-	return SanitizeHost(first)
+	return SanitizeHost(lastForwardedValue(r, "X-Forwarded-Host"))
 }
 
-// ForwardedPrefix returns the sanitized first X-Forwarded-Prefix entry.
+// ForwardedPrefix returns the sanitized rightmost X-Forwarded-Prefix entry.
 func ForwardedPrefix(r *http.Request) string {
+	return SanitizePrefix(lastForwardedValue(r, "X-Forwarded-Prefix"))
+}
+
+func lastForwardedValue(r *http.Request, name string) string {
 	if r == nil {
 		return ""
 	}
-	raw := strings.TrimSpace(r.Header.Get("X-Forwarded-Prefix"))
-	if raw == "" {
+	values := r.Header.Values(name)
+	if len(values) == 0 {
 		return ""
 	}
-	first, _, _ := strings.Cut(raw, ",")
-	return SanitizePrefix(first)
+	value := values[len(values)-1]
+	return strings.TrimSpace(value[strings.LastIndexByte(value, ',')+1:])
 }
 
 // SanitizeHost validates and trims an HTTP Host or X-Forwarded-Host value.
@@ -175,30 +163,32 @@ func SanitizeHost(host string) string {
 	if host == "" || len(host) > 255 {
 		return ""
 	}
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if c <= 0x20 || c >= 0x7f {
-			return ""
-		}
-		switch c {
-		case '/', '@', '\\', '?', '#', '<', '>', '"', '\'', '(', ')', '|':
-			return ""
-		}
-	}
-	if strings.HasSuffix(host, ":") {
-		return ""
-	}
+	name := host
 	if h, p, err := net.SplitHostPort(host); err == nil {
-		if h == "" || p == "" {
+		port, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || port == 0 {
 			return ""
 		}
-		n, err := strconv.Atoi(p)
-		if err != nil || n <= 0 || n > 65535 {
-			return ""
-		}
-	} else if strings.Count(host, ":") > 0 && !(strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]")) {
-		// Reject bare unbracketed IPv6 or malformed host:port.
+		name = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		name = host[1 : len(host)-1]
+	} else if strings.Contains(host, ":") {
 		return ""
+	}
+	if strings.HasPrefix(host, "[") {
+		ip, err := netip.ParseAddr(name)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return ""
+		}
+		return host
+	}
+	if name == "" {
+		return ""
+	}
+	for _, c := range name {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '.' && c != '-' && c != '_' {
+			return ""
+		}
 	}
 	return host
 }

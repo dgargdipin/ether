@@ -16,6 +16,35 @@ import (
 	"github.com/braedonsaunders/ether/internal/usenet"
 )
 
+func TestHistoryUnreadableRows(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("fixture uses SQLite's flexible column types")
+	}
+	ctx := t.Context()
+	s := New(db, Options{})
+	since, until := time.Unix(5, 0), time.Unix(30, 0)
+	if rows, err := s.History(ctx, since, until, 0, 10); err != nil || len(rows) != 0 {
+		t.Fatalf("empty history = %+v, %v", rows, err)
+	}
+	insert := func(id string, key any, started int64) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `INSERT INTO stats_plays
+			(id,user_id,rating_key,username,title,platform,device,decision,started,updated,bytes)
+			VALUES (?,1,?,'viewer','film','','','',?,?,1)`, id, key, started, started); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("bad", "invalid rating key", 20)
+	if rows, err := s.History(ctx, since, until, 0, 10); err == nil || !strings.Contains(err.Error(), "rating_key") || len(rows) != 0 {
+		t.Fatalf("unreadable history = %+v, %v", rows, err)
+	}
+	insert("good", int64(1), 10)
+	if rows, err := s.History(ctx, since, until, 0, 10); err != nil || len(rows) != 1 || rows[0].ID != "good" {
+		t.Fatalf("mixed history = %+v, %v", rows, err)
+	}
+}
+
 func TestHistoryTimelineAggregation(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.OpenMemory(ctx)

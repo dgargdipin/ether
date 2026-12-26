@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -24,24 +25,31 @@ type decoderBuffer struct {
 }
 
 type continuousDecoder struct {
+	libraryRoute string // decoder used by the library conversion path
+	took         func() // notes that playout took a picture
 	*continuousProcess
-	frames           chan RawFrame
-	readErr          error
-	workers          sync.WaitGroup
-	reads            [2]atomic.Int64
-	closeOnce        sync.Once
-	releaseLookahead func()
-	videoPool        *rawVideoPool
-	videoRoute       core.HWAccel
-	hardwareFault    chan struct{}
-	faultOnce        sync.Once
-	faultReason      string // published by closing hardwareFault
-	videoStarved     atomic.Bool
+	frames            chan RawFrame
+	readErr           error
+	workers           sync.WaitGroup
+	reads             [2]atomic.Int64
+	closeOnce         sync.Once
+	releaseLookahead  func()
+	videoPool         *rawVideoPool
+	videoRoute        core.HWAccel
+	liveSpeedKey      liveDecodeSpeedKey
+	liveTrialExpiry   int64
+	hardwareFault     chan struct{}
+	faultOnce         sync.Once
+	faultReason       string // published by closing hardwareFault
+	decodeUnsupported atomic.Bool
+	decodeDeviceFault atomic.Bool
+	videoStarved      atomic.Bool
 	// waitingSince is when the assembler began waiting for one stream (unix
 	// ns, 0 while not waiting); other is the queue of the stream it is not
 	// waiting for. Together they tell a starving stream from a quiet input.
 	audioStart   atomic.Int64 // first audio frame's source PTS (ns), -1 until seen
 	waitingSince atomic.Int64
+	queuedSince  atomic.Int64 // one stream has a backlog while the other waits
 	otherStream  atomic.Int64 // reads index of the stream not waited for
 	otherAtWait  atomic.Int64 // its buffers read when the wait began
 	errorLines   atomic.Int64 // decoder error lines on stderr
@@ -63,7 +71,15 @@ type continuousDecoder struct {
 // during the wait: a codec change floods them, interleave jitter does not.
 func (d *continuousDecoder) StarvingErrors() (time.Duration, bool) {
 	starved := d.Starving()
-	return starved, starved > 0 && d.errorLines.Load() > d.errorsAtWait.Load()
+	if starved > 0 && d.errorLines.Load() > d.errorsAtWait.Load() {
+		return starved, true
+	}
+	// Without decoder errors, measure the sustained imbalance. Time spent
+	// waiting for both streams before a brief burst is ordinary TS jitter.
+	if since := d.queuedSince.Load(); starved > 0 && since != 0 {
+		return min(starved, time.Since(time.Unix(0, since))), false
+	}
+	return 0, false
 }
 
 // Starving reports how long one elementary stream has delivered nothing
@@ -125,6 +141,14 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	if st == nil {
 		st = m.hardware()
 	}
+	var library *libraryDecode
+	if r.Convert && !r.Live {
+		plan, err := planLibraryDecode(st, r)
+		if err != nil {
+			return nil, err
+		}
+		library = &plan
+	}
 	sockets := make([]*rawSocket, 0, 2)
 	for range 2 {
 		s, e := newRawSocket()
@@ -145,12 +169,15 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 		}
 	}()
 	f := r.Format
-	args := m.continuousDecoderArgsFor(st, r, u, hardware, sockets[0].url(), sockets[1].url())
+	args := m.continuousDecoderArgsFor(st, r, u, hardware, library, sockets[0].url(), sockets[1].url())
 	// One stamp per picture, parsed from showinfo. ffmpeg's filter thread runs
 	// ahead of the sockets by its own queues, so stamps may lead pictures by
 	// dozens; the queue holds far more than that.
 	pts := make(chan time.Duration, 4096)
 	d := &continuousDecoder{videoRoute: core.HWAccel{Name: AccelNone}}
+	if library != nil {
+		d.libraryRoute = library.route
+	}
 	if len(hardware.input) > 0 {
 		d.hardwareFault = make(chan struct{})
 		d.videoRoute = st.hw
@@ -160,14 +187,31 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	if len(hardware.input) != 0 {
 		cmd.hardwareBackend = st.hw.Name
 		cmd.hardwareDecodeOnly, cmd.hardwareTry = true, true
-		cmd.hardwareLoad.amdUHDDecode = amdVAAPIUHDHEVC(st.hw, r.InputVideo)
+		cmd.hardwareLoad.amdUHDDecode = st.feat.amdVAAPIUHDHEVC(st.hw, r.InputVideo)
+		cmd.hardwareRejectedParameters = d.unsupportedHardwareDecode
+	}
+	if library != nil && len(library.graph.input) > 0 && r.DecodeOwner != "" && st.feat.amdVAAPIUHDHEVC(st.hw, r.InputVideo) {
+		cmd.hardwareBackend = st.hw.Name
+		cmd.hardwareDecodeOnly, cmd.hardwareTry = true, true
+		cmd.hardwareLoad.amdUHDDecode = true
+		cmd.hardwareOwner = hardwareOwner{manager: m, session: r.DecodeOwner}
+		// A film that breaks off says nothing about the card.
+		cmd.hardwareRejectedParameters = func() bool { return true }
 	}
 	p, e := m.startContinuousCommand(ctx, cmd, true, sockets, nil, func(line string) {
 		if !r.Live {
 			return
 		}
 		if d.hardwareFault != nil {
-			if reason := liveHardwareFault(line); reason != "" {
+			reason := liveHardwareFault(line)
+			if (hardwareInitCheck{device: true}).failed(line) {
+				d.decodeDeviceFault.Store(true)
+			}
+			if unsupportedHardwareDecode(line) {
+				d.decodeUnsupported.Store(true)
+				reason = unsupportedDecodeReason
+			}
+			if reason != "" {
 				d.faultOnce.Do(func() {
 					d.faultReason = reason
 					close(d.hardwareFault)
@@ -178,12 +222,12 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			d.errorLines.Add(1)
 		}
 		if strings.Contains(line, "Parsed_ashowinfo") {
-			if at, ok := liveFramePTS(line); ok && at >= 0 {
+			if at, ok := liveFramePTS(line, 1, 48000); ok && at >= 0 {
 				d.audioStart.CompareAndSwap(-1, int64(at))
 			}
 			return
 		}
-		stamp, ok := liveFramePTS(line)
+		stamp, ok := liveFramePTS(line, f.FPSDen, f.FPSNum)
 		if !ok {
 			return
 		}
@@ -200,17 +244,19 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	if e != nil {
 		return nil, e
 	}
-	videoCapacity, releaseVideo := ReserveRawLookahead(f, 2, 8)
-	preferred := 8
-	if r.Live {
-		preferred = 0
-	}
-	capacity, releaseFrames := ReserveRawLookahead(f, 0, preferred)
+	reading, assembled := decoderLookahead(f, r.Live)
+	videoCapacity, releaseVideo := ReserveRawLookahead(f, 2, reading)
+	capacity, releaseFrames := ReserveRawLookahead(f, 0, assembled)
 	d.releaseLookahead = func() {
 		releaseVideo()
 		releaseFrames()
 	}
 	d.continuousProcess, d.frames = p, make(chan RawFrame, capacity)
+	if l := m.channels; l != nil {
+		charge := l.addDecoder(f)
+		d.took = func() { l.decoderTook(charge) }
+		go func() { <-p.done; l.removeDecoder(charge) }()
+	}
 	// Read both sockets independently: muxer scheduling may deliver many audio
 	// blocks before the next picture. Bounded queues propagate prewarm pressure.
 	vq := make(chan decoderBuffer, videoCapacity)
@@ -343,11 +389,15 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	return d, nil
 }
 
-func (m *Manager) continuousDecoderArgs(r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {
-	return m.continuousDecoderArgsFor(m.hardware(), r, u, hardware, videoURL, audioURL)
+func (d *continuousDecoder) unsupportedHardwareDecode() bool {
+	return d.decodeUnsupported.Load() && !d.decodeDeviceFault.Load()
 }
 
-func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {
+func (m *Manager) continuousDecoderArgs(r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {
+	return m.continuousDecoderArgsFor(m.hardware(), r, u, hardware, nil, videoURL, audioURL)
+}
+
+func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, u *url.URL, hardware liveDecodeGraph, library *libraryDecode, videoURL, audioURL string) []string {
 	if st == nil {
 		st = m.hardware()
 	}
@@ -358,7 +408,7 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 	// memory for the compositor; unsupported source codecs retain software decode.
 	if r.Live {
 		args = append(args, hardware.input...)
-	} else if st.hw.Name == AccelVideoToolbox {
+	} else if st.hw.Name == AccelVideoToolbox && library == nil {
 		args = append(args, "-hwaccel", "videotoolbox")
 	}
 	if r.Live {
@@ -373,7 +423,14 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 	if r.Seeked {
 		args = append(args, "-probesize", "262144", "-analyzeduration", "500000")
 	}
-	videoFilter := fmt.Sprintf("scale=%d:%d,fps=%d/%d,setsar=1,", f.Width, f.Height, f.FPSNum, f.FPSDen)
+	// Keep the film's shape: a wide or 4:3 source gets bars, never a stretch.
+	fitWidth, fitHeight := liveFit(f)
+	videoFilter := fmt.Sprintf("scale=w=%s:h=%s,setsar=1,%s:color=black,fps=%d/%d,", fitWidth, fitHeight, livePad("pad", f), f.FPSNum, f.FPSDen)
+	if library != nil {
+		var input []string
+		input, videoFilter = library.args(r)
+		args = append(args, input...)
+	}
 	if r.Live {
 		videoFilter = liveVideoJumps(f, liveForwardJump(r, u)) + liveDecoderVideoFilter(f, hardware) + ","
 	}
@@ -387,8 +444,9 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 		args = append(args, "-loglevel", "info")
 		videoFilter += "showinfo=checksum=0,"
 		// Audio keeps its source clock (no first_pts) so the assembler can lock
-		// it to the pictures; ashowinfo reports where it starts.
-		audioFilter = liveAudioJumps(liveForwardJump(r, u)) + "ashowinfo," + "aresample=48000:async=1"
+		// it to the pictures. Report the first resampled PCM block in
+		// a known time base, matching the samples sent to the assembler.
+		audioFilter = liveAudioJumps(liveForwardJump(r, u)) + "aresample=48000:async=1,asettb=1/48000,ashowinfo"
 	}
 	videoFilter += fmt.Sprintf("setpts=N*%d/(%d*TB)", f.FPSDen, f.FPSNum)
 	videoOut := []string{"-c:v", "rawvideo", "-threads:v", "1"}
@@ -447,6 +505,7 @@ func (d *continuousDecoder) receive(p *continuousProcess, ch, other chan decoder
 		d.errorsAtWait.Store(d.errorLines.Load())
 		d.waitingSince.Store(time.Now().UnixNano())
 		defer d.waitingSince.Store(0)
+		defer d.queuedSince.Store(0)
 	}
 	var since time.Time
 	for {
@@ -459,7 +518,13 @@ func (d *continuousDecoder) receive(p *continuousProcess, ch, other chan decoder
 		case <-p.ctx.Done():
 			return decoderBuffer{}, p.result()
 		case now := <-poll:
-			if len(other) < starved {
+			queued := len(other)
+			if queued >= min(starved, cap(other)) {
+				d.queuedSince.CompareAndSwap(0, now.UnixNano())
+			} else {
+				d.queuedSince.Store(0)
+			}
+			if queued < starved {
 				since = time.Time{}
 				continue
 			}
@@ -561,6 +626,9 @@ func (d *continuousDecoder) Next(ctx context.Context) (RawFrame, error) {
 		if !ok {
 			return RawFrame{}, d.readErr
 		}
+		if d.took != nil {
+			d.took()
+		}
 		return f, nil
 	}
 }
@@ -590,11 +658,11 @@ func (d *continuousDecoder) Diagnostics() string {
 		d.fillSkipped.Load(), time.Duration(d.lastPTS.Load()), d.processExited(), d.stderr.String())
 }
 
-func liveFramePTS(line string) (time.Duration, bool) {
+func liveFramePTS(line string, num, den int) (time.Duration, bool) {
 	if !strings.Contains(line, "showinfo") || !strings.Contains(line, " n:") {
 		return 0, false
 	}
-	_, tail, ok := strings.Cut(line, " pts_time:")
+	_, tail, ok := strings.Cut(line, " pts:")
 	if !ok {
 		return 0, false
 	}
@@ -602,11 +670,17 @@ func liveFramePTS(line string) (time.Duration, bool) {
 	if len(fields) == 0 {
 		return 0, false
 	}
-	value, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil || value < 0 || value > 1e12 {
+	ticks, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || ticks < 0 {
 		return -1, true
 	}
-	return time.Duration(value * float64(time.Second)), true
+	// FFmpeg prints pts_time with limited significant digits, which can
+	// round away whole ticks on channels with a long-running source clock.
+	ns := float64(ticks) * float64(time.Second) * float64(num) / float64(den)
+	if ns >= float64(math.MaxInt64) {
+		return -1, true
+	}
+	return time.Duration(math.Round(ns)), true
 }
 
 // liveFill skips media a live input never had. When both streams lose the
@@ -714,7 +788,7 @@ func (d *continuousDecoder) alignAudio(p *continuousProcess, aq, vq chan decoder
 		return true, nil
 	}
 	const bytesPerSample = 4 // s16le stereo
-	samples := int(offset.Seconds()*48000) * bytesPerSample
+	samples := int(math.Round(offset.Seconds()*48000)) * bytesPerSample
 	if samples > 0 {
 		// Sound starts within this picture: lead with that much silence.
 		*pcm = append(make([]byte, samples), *pcm...)

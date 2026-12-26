@@ -126,7 +126,7 @@ func TestPerViewerNoVideoTranscodeSkipsProbedAndReplacesHotSession(t *testing.T)
 	}
 
 	t.Run("skips probed HEVC and selects probed H264 with server switch on", func(t *testing.T) {
-		h := newHarness(t, []*fakeRelease{hevcRelease, lightH264}, []string{"HEVC", "LIGHT"}, func(h *harness, _ *Options) {
+		h := newHarness(t, []*fakeRelease{hevcRelease, lightH264}, []string{"HEVC", "LIGHT"}, withPlaybackDB, func(h *harness, _ *Options) {
 			h.cfg.Transcode.VideoTranscoding = "on"
 			h.testTranscode = realDecideTranscoder{fakeTranscoder: h.tr, videoOff: false}
 		})
@@ -140,7 +140,7 @@ func TestPerViewerNoVideoTranscodeSkipsProbedAndReplacesHotSession(t *testing.T)
 	})
 
 	t.Run("fails with ErrVideoTranscodingDisabled when every candidate needs encode", func(t *testing.T) {
-		h := newHarness(t, []*fakeRelease{hevcRelease}, []string{"HEVC"}, func(h *harness, _ *Options) {
+		h := newHarness(t, []*fakeRelease{hevcRelease}, []string{"HEVC"}, withPlaybackDB, func(h *harness, _ *Options) {
 			h.cfg.Transcode.VideoTranscoding = "on"
 			h.testTranscode = realDecideTranscoder{fakeTranscoder: h.tr, videoOff: false}
 		})
@@ -151,7 +151,7 @@ func TestPerViewerNoVideoTranscodeSkipsProbedAndReplacesHotSession(t *testing.T)
 	})
 
 	t.Run("replaces hot high-bitrate session when NoVideoTranscode is enabled", func(t *testing.T) {
-		h := newHarness(t, []*fakeRelease{heavyH264, lightH264}, []string{"HEAVY", "LIGHT"}, func(h *harness, _ *Options) {
+		h := newHarness(t, []*fakeRelease{heavyH264, lightH264}, []string{"HEAVY", "LIGHT"}, withPlaybackDB, func(h *harness, _ *Options) {
 			h.cfg.Transcode.VideoTranscoding = "on"
 			h.testTranscode = realDecideTranscoder{fakeTranscoder: h.tr, videoOff: false}
 		})
@@ -182,7 +182,7 @@ func TestPerViewerNoVideoTranscodeSkipsProbedAndReplacesHotSession(t *testing.T)
 	})
 
 	t.Run("NoVideoTranscode overrides AlwaysEncodeVideo so copyable H264 is accepted", func(t *testing.T) {
-		h := newHarness(t, []*fakeRelease{lightH264}, []string{"LIGHT"}, func(h *harness, _ *Options) {
+		h := newHarness(t, []*fakeRelease{lightH264}, []string{"LIGHT"}, withPlaybackDB, func(h *harness, _ *Options) {
 			h.cfg.Transcode.VideoTranscoding = "on"
 			h.testTranscode = realDecideTranscoder{fakeTranscoder: h.tr, videoOff: false}
 		})

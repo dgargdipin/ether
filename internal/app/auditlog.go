@@ -24,7 +24,7 @@ func (a *App) wireAuditLog() {
 	if store == nil {
 		return
 	}
-	store.Start()
+	store.StartSettling(a.settled)
 	a.closers = append(a.closers, store.Close)
 	if a.eventBus == nil {
 		return

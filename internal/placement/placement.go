@@ -153,9 +153,13 @@ func (s *Service) SetPool(ctx context.Context, scope string, role config.NodeRol
 	if !valid(scope) || !validRole(role) || capacity < 0 {
 		return ErrInvalid
 	}
+	// The runtime reconciles every second: an unchanged budget is only read.
+	if same, err := s.poolUnchanged(ctx, scope, role, capacity); err == nil && same {
+		return nil
+	}
 	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var used int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(units),0) FROM (SELECT scope,units FROM placement_claims UNION ALL SELECT scope,units FROM placement_displaced_claims) charged WHERE scope=?`, scope).Scan(&used); err != nil {
+		if err := tx.QueryRowContext(ctx, poolUsed, scope).Scan(&used); err != nil {
 			return err
 		}
 		if used > capacity {
@@ -172,6 +176,43 @@ func (s *Service) SetPool(ctx context.Context, scope string, role config.NodeRol
 		_, err = tx.ExecContext(ctx, `INSERT INTO placement_pools(scope,role,capacity) VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET role=excluded.role,capacity=excluded.capacity`, scope, string(role), capacity)
 		return err
 	})
+}
+
+const poolUsed = `SELECT COALESCE(SUM(units),0) FROM (SELECT scope,units FROM placement_claims UNION ALL SELECT scope,units FROM placement_displaced_claims) charged WHERE scope=?`
+
+// poolUnchanged reports, without a transaction, that SetPool would rewrite
+// the stored row as it is.
+func (s *Service) poolUnchanged(ctx context.Context, scope string, role config.NodeRole, capacity int64) (bool, error) {
+	var oldRole string
+	var oldCapacity int64
+	if err := s.db.QueryRowContext(ctx, `SELECT role,capacity FROM placement_pools WHERE scope=?`, scope).Scan(&oldRole, &oldCapacity); err != nil {
+		return false, err
+	}
+	if oldRole != string(role) || oldCapacity != capacity {
+		return false, nil
+	}
+	var used int64
+	if err := s.db.QueryRowContext(ctx, poolUsed, scope).Scan(&used); err != nil {
+		return false, err
+	}
+	return used <= capacity, nil
+}
+
+// targetUnchanged reports, without a transaction, that SetTarget would
+// rewrite the stored row as it is, or that the boot was removed.
+func (s *Service) targetUnchanged(ctx context.Context, target Target, roles, scopes string) (bool, error) {
+	var removed int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM placement_removed_targets WHERE node=? AND boot=?`, target.NodeID, target.Boot).Scan(&removed); err != nil {
+		return false, err
+	}
+	if removed != 0 {
+		return false, ErrFenced
+	}
+	var boot, oldRoles, oldScopes string
+	if err := s.db.QueryRowContext(ctx, `SELECT boot,roles,scopes FROM placement_targets WHERE node=?`, target.NodeID).Scan(&boot, &oldRoles, &oldScopes); err != nil {
+		return false, err
+	}
+	return boot == target.Boot && oldRoles == roles && oldScopes == scopes, nil
 }
 
 // SetTarget persists the currently admitted boot and explicit enabled roles.
@@ -202,6 +243,13 @@ func (s *Service) SetTarget(ctx context.Context, target Target, roles config.Nod
 	}
 	data, _ := json.Marshal(roles)
 	scopeData, _ := json.Marshal(policy)
+	same, err := s.targetUnchanged(ctx, target, string(data), string(scopeData))
+	if errors.Is(err, ErrFenced) {
+		return err
+	}
+	if err == nil && same {
+		return nil
+	}
 	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var removed int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM placement_removed_targets WHERE node=? AND boot=?`, target.NodeID, target.Boot).Scan(&removed); err != nil {
@@ -230,12 +278,21 @@ func normalize(r Request, max time.Duration) (Request, string, error) {
 	sum := sha256.Sum256(data)
 	return r, hex.EncodeToString(sum[:]), nil
 }
+
+const placementRecordColumns = "session,generation,operation,fingerprint,controller,controller_boot,node,boot,role,claims,initial_deadline,deadline,retired"
+
 func read(ctx context.Context, q store.Querier, session string) (Record, string, error) {
+	return scanPlacementRecord(q.QueryRowContext(ctx, "SELECT "+placementRecordColumns+" FROM placement_sessions WHERE session=?", session))
+}
+
+func scanPlacementRecord(row *sql.Row, extra ...any) (Record, string, error) {
 	var r Record
 	var hash, claimsJSON string
 	var deadline, initial int64
 	var retired int
-	err := q.QueryRowContext(ctx, `SELECT session,generation,operation,fingerprint,controller,controller_boot,node,boot,role,claims,initial_deadline,deadline,retired FROM placement_sessions WHERE session=?`, session).Scan(&r.Session, &r.Generation, &r.Operation, &hash, &r.Controller.ID, &r.Controller.Boot, &r.Target.NodeID, &r.Target.Boot, &r.Role, &claimsJSON, &initial, &deadline, &retired)
+	fields := []any{&r.Session, &r.Generation, &r.Operation, &hash, &r.Controller.ID, &r.Controller.Boot,
+		&r.Target.NodeID, &r.Target.Boot, &r.Role, &claimsJSON, &initial, &deadline, &retired}
+	err := row.Scan(append(fields, extra...)...)
 	if err != nil {
 		return r, "", err
 	}
@@ -248,27 +305,34 @@ func read(ctx context.Context, q store.Querier, session string) (Record, string,
 	return r, hash, nil
 }
 
-// Lookup reconciles unknown outcomes. Its snapshot and authority observation are
-// serialized with mutations, so a mixed old fence/new claims record is impossible.
+// Lookup reconciles unknown outcomes using one row and the database clock.
+// PostgreSQL locks just this session long enough to observe its authority
+// after any in-flight mutation of that row. SQLite uses a committed snapshot.
 func (s *Service) Lookup(ctx context.Context, session string) (Record, error) {
-	var r Record
 	if !valid(session) {
-		return r, ErrInvalid
+		return Record{}, ErrInvalid
 	}
-	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		r, _, err = read(ctx, tx, session)
-		if err == sql.ErrNoRows {
-			return ErrFenced
-		}
-		if err != nil {
-			return err
-		}
-		now, err := s.now(ctx, tx)
-		r.Authority = !r.Retired && r.Deadline.UnixMilli() > now
-		return err
-	})
-	return r, err
+	ctx, cancel := context.WithTimeout(ctx, s.options.LockTimeout)
+	defer cancel()
+	dialect := store.DialectOf(s.db)
+	project := "SELECT " + placementRecordColumns + ", retired=0 AND deadline>" + store.ClockMillisSQL(dialect)
+	query := project + " FROM placement_sessions WHERE session=?"
+	if dialect == store.Postgres {
+		// The clock is evaluated after the row lock, even if a writer made
+		// us wait until after the original lease expired.
+		query = "WITH placement_row AS MATERIALIZED (SELECT " + placementRecordColumns +
+			" FROM placement_sessions WHERE session=? FOR SHARE) " + project + " FROM placement_row"
+	}
+	var authority bool
+	r, _, err := scanPlacementRecord(s.db.QueryRowContext(ctx, query, session), &authority)
+	if err == sql.ErrNoRows {
+		return r, ErrFenced
+	}
+	if err != nil {
+		return r, &UnknownOutcome{err}
+	}
+	r.Authority = authority
+	return r, nil
 }
 
 // Reserve atomically admits all scopes or none. ExpectedGeneration=0 creates a

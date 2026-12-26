@@ -28,6 +28,8 @@ func TestOpenCLBitmapToneMapDeviceFailure(t *testing.T) {
 			fr := newFakeRunner()
 			fr.hwaccels += "opencl\n"
 			fr.filters += " .. tonemap_opencl V->V OpenCL tone mapping\n .. format V->V Pixel format\n .. hwupload V->V Upload\n .. hwdownload V->V Download\n"
+			// Keep QSV as the only available hardware encoder.
+			fr.failEncode = map[string]bool{"h264_videotoolbox": true}
 			var probes atomic.Int32
 			fr.runFunc = func(_ context.Context, cmd Command) error {
 				if argValue(cmd.Args, "-init_hw_device") != openCLDevice {
@@ -44,16 +46,17 @@ func TestOpenCLBitmapToneMapDeviceFailure(t *testing.T) {
 				return noOpenCLDeviceStderr, argValue(args, "-init_hw_device") == openCLDevice
 			}
 			failures := make(chan error, 1)
-			m := newTestManager(t, fr, config.Transcode{HWAccel: AccelNone},
+			m := newTestManager(t, fr, config.Transcode{HWAccel: AccelQSV},
 				WithInputFailureHandler(func(_, _ string, _ time.Duration, err error) {
 					select {
 					case failures <- err:
 					default:
 					}
 				}))
-			m.editTestState(func(st *hardwareState) {
-				st.hw = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
-			})
+			st := m.hardware()
+			if st.hw.Name != AccelQSV || !st.feat.listsOpenCLToneMap() {
+				t.Fatalf("fixture did not detect QSV with OpenCL listed: %s", st.hw.Name)
+			}
 			if got := probes.Load(); got != 0 {
 				t.Fatalf("OpenCL probes at startup = %d, want 0", got)
 			}

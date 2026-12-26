@@ -197,7 +197,7 @@ export function AddNzbDrawer({
         if (!busy) onClose();
       }}
       footer={
-        <div className="flex w-full justify-end gap-2">
+        <div className="flex w-full flex-wrap justify-end gap-2">
           <Button variant="outline" disabled={busy} onClick={onClose}>
             {t("Cancel")}
           </Button>

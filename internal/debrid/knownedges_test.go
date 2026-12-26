@@ -7,11 +7,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestKnownEdgesSurviveRestartWithoutSuccessfulPlayback(t *testing.T) {
+	t.Run("viewer", func(t *testing.T) { checkKnownEdgeRecovery(t, false) })
+	t.Run("background", func(t *testing.T) { checkKnownEdgeRecovery(t, true) })
+}
+
+func checkKnownEdgeRecovery(t *testing.T, background bool) {
+	t.Helper()
 	h := newHarness(t, 4<<20, "torbox")
 	h.cacheEverywhere(testHash)
 	raw, err := h.svc.Acquire(context.Background(), torrentRelease("known-edge"))
@@ -30,18 +37,24 @@ func TestKnownEdgesSurviveRestartWithoutSuccessfulPlayback(t *testing.T) {
 	h.svc.savePayload(context.Background(), witness)
 	restarted := NewService(h.svc.Config(), h.svc.opts)
 	restarted.entryByID(pl.Provider).p = fixtureTorBox("http://api.invalid")
-	e := newFixtureEngine(restarted, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	var down atomic.Bool
+	e := newFixtureEngine(restarted, EngineOptions{
+		BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log,
+		WrapMediaTransport: refuseMediaHost(pl.URL, &down),
+	})
 	defer e.Close()
 	src, err := e.Open(context.Background(), "known-edge", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer src.Close()
-	h.media.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
+	down.Store(true)
 	buf := make([]byte, 4096)
-	n, err := src.(readAtContexter).ReadAtContext(ctx, buf, 1<<20)
+	read := src.(readAtContexter).ReadAtContext
+	if background {
+		read = src.(*httpSource).ReadAtPrefetchContext
+	}
+	n, err := read(t.Context(), buf, 1<<20)
 	if err != nil || n != len(buf) || !bytes.Equal(buf, live.data[1<<20:(1<<20)+4096]) {
 		t.Fatalf("restart recovery n=%d err=%v", n, err)
 	}
@@ -59,9 +72,15 @@ func TestKnownEdgesSurviveRestartWithoutSuccessfulPlayback(t *testing.T) {
 
 func TestKnownEdgesBoundedExpiredAndAccountScoped(t *testing.T) {
 	h := newHarness(t, 4<<20, "torbox")
+	h.svc.opts.ProviderLinkKey = []byte("test installation key")
+	provider := newTorBox(h.svc.entryByID("torbox-0").config().APIKey, ProviderOptions{})
 	ctx := context.Background()
 	for i := 0; i < knownEdgeLimit+8; i++ {
-		h.svc.savePayload(ctx, Payload{Provider: "torbox-0", Kind: "torbox", URL: fmt.Sprintf("https://nexus-%03d.example.test/dld/a?token=secret", i)})
+		host := fmt.Sprintf("nexus-%03d.wnam.tb-cdn.io", i)
+		p := Payload{Provider: "torbox-0", Kind: "torbox", TorBoxTokenHost: host,
+			URL: "https://" + host + "/123/01234567-89ab-cdef-0123-456789abcdef?token="}
+		h.svc.attestProviderLink(provider, &p)
+		h.svc.savePayload(ctx, p)
 	}
 	got := h.svc.knownCDNHosts(ctx, "torbox-0")
 	if len(got) != knownEdgeLimit {

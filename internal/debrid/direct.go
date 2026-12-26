@@ -73,7 +73,9 @@ func (d *directClients) init() {
 			g = &safefetch.Guard{}
 		}
 		mk := func(acquisition bool) *http.Client {
-			tr := streamingTransport(nil, egress.CapStremio)
+			base := egress.Client(egress.CapStremio, 0)
+			tr := base.Transport.(*http.Transport)
+			configureStreamingTransport(tr, nil)
 			if acquisition {
 				// The request deadline bounds the add-on's preparation.
 				// A fresh connection also avoids HTTP retries on stale pooled connections.
@@ -83,12 +85,18 @@ func (d *directClients) init() {
 			// Xtream VOD shares these guarded stream pools with addon files.
 			tr.Proxy = func(req *http.Request) (*url.URL, error) {
 				cap := egress.CapStremio
-				if p, ok := req.Context().Value(directKey{}).(Payload); ok && p.StreamProvider != "" {
-					cap = egress.CapLiveTV
+				if p, ok := req.Context().Value(directKey{}).(Payload); ok {
+					if p.StreamProvider != "" {
+						cap = egress.CapLiveTV
+					} else if p.IsPluginProvider() {
+						ctx := egress.WithPluginSourceRoute(req.Context(), egress.CapDebrid)
+						req = req.WithContext(ctx)
+					}
 				}
 				return egress.ProxyFunc(cap)(req)
 			}
-			return g.Client(&http.Client{Transport: tr, CheckRedirect: dropHeadersAcrossOrigins})
+			base.CheckRedirect = dropHeadersAcrossOrigins
+			return g.Client(base)
 		}
 		d.primary, d.hedge, d.open = mk(false), mk(false), mk(true)
 	})
@@ -456,7 +464,7 @@ func directMediaError(p Payload, err error) error {
 func (s *Service) directRequest(hc *http.Client, req *http.Request, p Payload) (*http.Response, error) {
 	if p.PluginStream && s.opts.IsIndexerHost != nil {
 		check := func(u *url.URL) error {
-			if s.opts.IsIndexerHost(u.Hostname()) {
+			if s.opts.IsIndexerHost(u.Hostname(), safefetch.URLPort(u)) {
 				return fmt.Errorf("plugin streams must use the indexer host API (nzb_request): %w", core.ErrReleaseRejected)
 			}
 			return nil
@@ -482,6 +490,11 @@ func (s *Service) directRequest(hc *http.Client, req *http.Request, p Payload) (
 	}
 	release := func() {}
 	if p.StreamProvider != "" {
+		if s.opts.OpenPlacedProvider != nil {
+			if resp, placed, err := s.opts.OpenPlacedProvider(req, p.StreamProvider); placed {
+				return resp, err
+			}
+		}
 		if s.opts.AcquireStreamProvider == nil {
 			return nil, core.ErrSourceUnavailable
 		}

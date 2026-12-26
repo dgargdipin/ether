@@ -116,6 +116,31 @@ func TestVelaPlaybackOutputInvariants(t *testing.T) {
 			t.Fatal("unscoped output evidence")
 		}
 	})
+	t.Run("copy path does not offer fixed encodes as its renditions", func(t *testing.T) {
+		const master = "/sessions/media/id/grant/master.m3u8"
+		const encoded = "2160p40000k-h264-sdr"
+		const fixedID = "quality-" + encoded
+		output := &outputFixture{rungs: []core.HLSRung{
+			{ID: "base", VideoCopy: true, Width: 3840, Height: 2160, Bandwidth: 48_000_000, Codec: "hevc"},
+			{ID: encoded, Width: 3840, Height: 2160, Bandwidth: 40_000_000, Codec: "h264"},
+		}}
+		sessions := &frontendtest.Sessions{TranscodeForFunc: func(context.Context, string) (core.HLSSession, bool) { return output, true }}
+		i := &instance{host: frontend.Host{Sessions: sessions}}
+		copyPath := object{"id": "fallback-hls", "transport": "hls", "url": master}
+		fixedPath := object{"id": fixedID, "transport": "hls", "url": fixedQualityURL(master, encoded)}
+		s := &playSession{qualityRungs: map[string]string{fixedID: encoded}, plan: object{
+			"selectedPathId": "fallback-hls", "paths": []object{copyPath, fixedPath},
+		}}
+		i.refreshOutput(context.Background(), "id", s)
+		rungs := copyPath["qualities"].([]object)
+		if len(rungs) != 1 || rungs[0]["id"] != "base" || copyPath["initialRenditionId"] != "base" {
+			t.Fatalf("copy path advertised %v with initial rendition %v", rungs, copyPath["initialRenditionId"])
+		}
+		if fixedPath["url"] != master+"?rendition="+encoded || fixedPath["initialRenditionId"] != encoded {
+			t.Fatalf("fixed quality path lost its rendition: %v", fixedPath)
+		}
+	})
+
 	t.Run("track command and stale generation", func(t *testing.T) {
 		calls := 0
 		sessions := &trackFixture{}

@@ -191,7 +191,7 @@ func (p *relayProducer) overlapRenewal(ctx context.Context, ss *session, src Str
 	s := p.s
 	ss.mu.Lock()
 	next := &session{ctx: ss.ctx, info: ss.info, user: ss.user, caps: ss.caps, ephemeral: ss.ephemeral, direct: ss.direct,
-		inputURL: src.URL, inputSource: src, inputHeaders: headers.Clone()}
+		copyFirst: ss.copyFirst, inputURL: src.URL, inputSource: src, inputHeaders: headers.Clone()}
 	ss.mu.Unlock()
 	if err := s.grantInputForContext(ctx, next, src, headers, true, s.latencyPolicy().TargetLatency()); err != nil {
 		return err

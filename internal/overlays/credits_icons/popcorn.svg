@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#ffffff">
+  <circle cx="8" cy="7.5" r="2.6"/>
+  <circle cx="12" cy="5.5" r="2.9"/>
+  <circle cx="16" cy="7.5" r="2.6"/>
+  <circle cx="10.2" cy="8.8" r="2.3"/>
+  <circle cx="13.8" cy="8.8" r="2.3"/>
+  <path fill-rule="evenodd" d="M5.5 10h13l-1.6 10.6a1.6 1.6 0 0 1-1.58 1.4H8.68a1.6 1.6 0 0 1-1.58-1.4L5.5 10zm3.1 2l1 8h1.5l-.6-8H8.6zm4.9 0l-.6 8h1.5l1-8h-1.9z"/>
+</svg>

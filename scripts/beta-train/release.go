@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/updater"
 )
 
 const notesCommitPrefix = "Write release notes for "
@@ -218,6 +220,9 @@ func (t train) cut(head, base, candidate, name string) error {
 		t.explain("Would append to the existing draft %s.", notesPath)
 	} else {
 		t.explain("Would create %s.", notesPath)
+	}
+	if len(notes) > updater.MaxReleaseNotesBytes {
+		return fmt.Errorf("%s is %d bytes (limit %d); trim the beta notes before tagging", notesPath, len(notes), updater.MaxReleaseNotesBytes)
 	}
 	t.explain("Would leave uncovered fragments in %s and commit the notes on beta.", fragmentsPath)
 	t.explain("Would atomically push that notes commit and the annotated tag on %s.", candidate)

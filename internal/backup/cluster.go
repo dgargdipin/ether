@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,11 +20,19 @@ import (
 // wrote it, so the listing on any node shows the whole cluster's backups
 // and where each one is. A node reconciles the records of the locations it
 // can see (its own directory, and the current shared one) with the files there
-// whenever it creates or lists backups. Backups in retired shared directories
-// stay available on nodes that can still reach the recorded files.
+// at startup, during node housekeeping, and after settings changes. A backup job reconciles its own
+// destination. Backups in retired shared directories stay available on
+// nodes that can still reach the recorded files.
 // Retention applies per location:
 // each node keeps Retain bundles of its own, the shared directory keeps
 // Retain in total.
+
+func backupLocationLock(node Node, dir string, shared bool) string {
+	if shared {
+		return "backup:shared:" + filepath.Clean(dir)
+	}
+	return "backup:node:" + node.ID
+}
 
 // record reconciles the rows for the bundles in dir (this node's own
 // directory, or the shared one) with the files present.
@@ -33,16 +42,19 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 		return err
 	}
 	defer tx.Rollback()
-	lockKey := "backup:node:" + node.ID
-	if shared {
-		lockKey = "backup:shared:" + filepath.Clean(dir)
-	}
 	// Every node must agree which shared bundles are already recorded.
 	// Take the filesystem snapshot after the lock too, so a waiter cannot
 	// delete newer records based on a directory listing from before its wait.
-	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, lockKey); err != nil {
+	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, backupLocationLock(node, dir, shared)); err != nil {
 		return err
 	}
+	if err := recordBackupFiles(ctx, tx, node, dir, shared); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recordBackupFiles(ctx context.Context, tx *sql.Tx, node Node, dir string, shared bool) error {
 	snaps, err := listDir(dir)
 	if err != nil {
 		return err
@@ -51,9 +63,9 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 	for _, sn := range snaps {
 		present[sn.Name] = sn
 	}
-	q, args := `SELECT node_id, name, size FROM backup_files WHERE node_id=? AND shared=0`, []any{node.ID}
+	q, args := `SELECT node_id, name, size, ether_version FROM backup_files WHERE node_id=? AND shared=0`, []any{node.ID}
 	if shared {
-		q, args = `SELECT node_id, name, size FROM backup_files WHERE shared=1 AND dir=?`, []any{dir}
+		q, args = `SELECT node_id, name, size, ether_version FROM backup_files WHERE shared=1 AND dir=?`, []any{dir}
 	}
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -61,23 +73,24 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 	}
 	type key struct{ node, name string }
 	var stale []key
-	type sizeUpdate struct {
+	type fileUpdate struct {
 		key
-		size int64
+		snapshot Snapshot
 	}
-	var sizes []sizeUpdate
+	var updates []fileUpdate
 	known := map[string]bool{}
 	for rows.Next() {
 		var k key
 		var size int64
-		if err := rows.Scan(&k.node, &k.name, &size); err != nil {
+		var version string
+		if err := rows.Scan(&k.node, &k.name, &size, &version); err != nil {
 			rows.Close()
 			return err
 		}
 		if sn, ok := present[k.name]; ok {
 			known[k.name] = true
-			if size != sn.Size {
-				sizes = append(sizes, sizeUpdate{key: k, size: sn.Size})
+			if size != sn.Size || version != sn.EtherVersion {
+				updates = append(updates, fileUpdate{key: k, snapshot: sn})
 			}
 		} else {
 			stale = append(stale, k)
@@ -92,8 +105,8 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 			return err
 		}
 	}
-	for _, update := range sizes {
-		if _, err := tx.ExecContext(ctx, `UPDATE backup_files SET size=? WHERE node_id=? AND name=?`, update.size, update.node, update.name); err != nil {
+	for _, update := range updates {
+		if _, err := tx.ExecContext(ctx, `UPDATE backup_files SET size=?, ether_version=? WHERE node_id=? AND name=?`, update.snapshot.Size, update.snapshot.EtherVersion, update.node, update.name); err != nil {
 			return err
 		}
 	}
@@ -105,13 +118,37 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 		if known[name] {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO backup_files(node_id,name,node_name,dir,shared,size,created) VALUES(?,?,?,?,?,?,?)
-ON CONFLICT(node_id,name) DO UPDATE SET node_name=excluded.node_name, dir=excluded.dir, shared=excluded.shared, size=excluded.size, created=excluded.created`,
-			node.ID, name, node.Name, dir, flag, sn.Size, sn.Created.UnixMilli()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO backup_files(node_id,name,node_name,dir,shared,size,created,ether_version) VALUES(?,?,?,?,?,?,?,?)
+ON CONFLICT(node_id,name) DO UPDATE SET node_name=excluded.node_name, dir=excluded.dir, shared=excluded.shared, size=excluded.size, created=excluded.created, ether_version=excluded.ether_version`,
+			node.ID, name, node.Name, dir, flag, sn.Size, sn.Created.UnixMilli(), sn.EtherVersion); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+// ReconcileSnapshots publishes bundles in the locations this node can see.
+func (s *Service) ReconcileSnapshots(ctx context.Context) error {
+	node := s.clusterNode()
+	if node == nil {
+		return nil
+	}
+	if err := s.record(ctx, *node, s.dir, false); err != nil {
+		return err
+	}
+	if shared := s.reachableSharedDir(ctx); shared != "" {
+		return s.record(ctx, *node, shared, true)
+	}
+	return nil
+}
+
+func (s *Service) reachableSharedDir(ctx context.Context) string {
+	if st, err := s.Settings(ctx); err == nil && st.SharedDir != "" {
+		if fi, err := os.Stat(st.SharedDir); err == nil && fi.IsDir() {
+			return st.SharedDir
+		}
+	}
+	return ""
 }
 
 // Snapshots lists backups for the owner: this node's bundles on a
@@ -121,19 +158,8 @@ func (s *Service) Snapshots(ctx context.Context) ([]Snapshot, error) {
 	if node == nil {
 		return s.List()
 	}
-	if err := s.record(ctx, *node, s.dir, false); err != nil {
-		return nil, err
-	}
-	shared := ""
-	if st, err := s.Settings(ctx); err == nil && st.SharedDir != "" {
-		if fi, err := os.Stat(st.SharedDir); err == nil && fi.IsDir() {
-			shared = st.SharedDir
-			if err := s.record(ctx, *node, shared, true); err != nil {
-				return nil, err
-			}
-		}
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT node_id,name,node_name,dir,shared,size,created FROM backup_files ORDER BY created DESC, name DESC`)
+	shared := s.reachableSharedDir(ctx)
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id,name,node_name,dir,shared,size,created,ether_version FROM backup_files ORDER BY created DESC, name DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +172,7 @@ func (s *Service) Snapshots(ctx context.Context) ([]Snapshot, error) {
 			isShared int
 			created  int64
 		)
-		if err := rows.Scan(&sn.NodeID, &sn.Name, &sn.Node, &dir, &isShared, &sn.Size, &created); err != nil {
+		if err := rows.Scan(&sn.NodeID, &sn.Name, &sn.Node, &dir, &isShared, &sn.Size, &created, &sn.EtherVersion); err != nil {
 			return nil, err
 		}
 		sn.Created = time.UnixMilli(created).UTC()

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Button, Popover, Tooltip } from "@braedonsaunders/appkit-ui";
+import { Popover } from "@braedonsaunders/appkit-ui";
 import {
   MousePointer2,
   Type,
@@ -19,42 +19,15 @@ import {
   User,
   Text,
 } from "lucide-react";
+import { ToolButton } from "../../../../components/studio";
 import { t } from "../../../../i18n";
 import { LibraryPicker } from "../../library/LibraryPicker";
 import type { StyleScene, AssetKind } from "../studio-model";
 import type { Layer } from "../scene-renderer";
 import { insertLayer, newLayerId } from "./scene-edit";
-export function ToolButton(p: {
-  label: string;
-  shortcut?: string;
-  active?: boolean;
-  onClick?(): void;
-  children: ReactNode;
-  disabled?: boolean;
-}) {
-  return (
-    <Tooltip
-      content={
-        <span className="flex items-center gap-4">
-          {p.label}
-          {p.shortcut && <kbd className="text-[10px] opacity-60">{p.shortcut}</kbd>}
-        </span>
-      }
-    >
-      <Button
-        size="sm"
-        variant={p.active ? "secondary" : "ghost"}
-        className="h-8 min-w-8 px-2"
-        aria-label={p.label}
-        aria-pressed={p.active}
-        disabled={p.disabled}
-        onClick={p.onClick}
-      >
-        {p.children}
-      </Button>
-    </Tooltip>
-  );
-}
+
+export { ToolButton };
+
 export function InsertBar(p: {
   scene: StyleScene;
   onChange(scene: StyleScene): void;

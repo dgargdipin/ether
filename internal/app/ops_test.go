@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,11 @@ func freePort(t *testing.T) int {
 // serveInBackground runs Serve on dataDir at port until the test ends.
 func serveInBackground(t *testing.T, dataDir string, port int) (base string, stop func() error) {
 	t.Helper()
+	return serveInBackgroundWithLogger(t, dataDir, port, quietLog())
+}
+
+func serveInBackgroundWithLogger(t *testing.T, dataDir string, port int, logger *slog.Logger) (base string, stop func() error) {
+	t.Helper()
 	t.Setenv("ETHER_PORT", strconv.Itoa(port))
 	cfg, err := config.Open(dataDir)
 	if err != nil {
@@ -57,7 +63,7 @@ func serveInBackground(t *testing.T, dataDir string, port int) (base string, sto
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, Options{DataDir: dataDir, Logger: quietLog(), Version: "9.9.9"}) }()
+	go func() { done <- Serve(ctx, Options{DataDir: dataDir, Logger: logger, Version: "9.9.9"}) }()
 	stop = sync.OnceValue(func() error {
 		cancel()
 		select {
@@ -106,7 +112,7 @@ func TestServeShowsWaitingForTheDatabase(t *testing.T) {
 	t.Setenv(config.DatabaseURLEnv, fmt.Sprintf("postgres://ether:sup3r-secret-pw@127.0.0.1:%d/ether?sslmode=disable", dbPort))
 	base, stop := serveInBackground(t, t.TempDir(), freePort(t))
 	st, raw := waitPhase(t, base, startup.PhaseWaitingDatabase)
-	if st.Database == nil || st.Database.Kind != "postgres" || st.Database.Host != "" ||
+	if st.Database == nil || st.Database.Kind != "postgres" || st.Database.Host != fmt.Sprintf("127.0.0.1:%d", dbPort) ||
 		st.Attempt < 1 || st.RetryAt == nil || st.Ready || st.Version != "9.9.9" {
 		t.Fatalf("status = %s", raw)
 	}
@@ -148,7 +154,7 @@ func TestServeShowsWaitingForTheDatabase(t *testing.T) {
 
 // writeBundle makes a real backup bundle of a fresh standalone server in
 // dataDir/backups and returns its name.
-func writeBundle(t *testing.T, dataDir string, edit ...func(*config.Config)) string {
+func writeBundle(t *testing.T, dataDir string, fixtureSQL ...string) string {
 	t.Helper()
 	src := t.TempDir()
 	db, err := store.Open(context.Background(), src)
@@ -159,15 +165,17 @@ func writeBundle(t *testing.T, dataDir string, edit ...func(*config.Config)) str
 	if _, err := db.Exec(`UPDATE backup_settings SET retain=42 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
+	for _, statement := range fixtureSQL {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cfg, err := config.Open(src)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := cfg.Update(func(c *config.Config) error {
 		c.Server.FriendlyName = "From backup"
-		for _, fn := range edit {
-			fn(c)
-		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -179,19 +187,19 @@ func writeBundle(t *testing.T, dataDir string, edit ...func(*config.Config)) str
 	return sn.Name
 }
 
+func writeBundleWithFailingMigration(t *testing.T, dataDir string) string {
+	t.Helper()
+	// The database passes backup validation. Startup reruns the unrecorded
+	// migration and fails because libraries.show_specials already exists.
+	return writeBundle(t, dataDir, `DELETE FROM schema_migrations WHERE component='libraries' AND version=19`)
+}
+
 // A start that fails with a damaged database holds on a failed status page
 // (never a crash loop) and, on a standalone server, restores a backup from
 // it.
 func TestServeHoldsAFailedStartAndRestoresFromItsPage(t *testing.T) {
 	dataDir := t.TempDir()
-	// The restored server must not reach Run (which would start network
-	// services): its settings name a transcode folder that cannot be
-	// created, so the start after the restore fails again, on purpose.
-	blocker := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	name := writeBundle(t, dataDir, func(c *config.Config) { c.Transcode.TempDir = filepath.Join(blocker, "transcode") })
+	name := writeBundleWithFailingMigration(t, dataDir)
 	if err := os.WriteFile(filepath.Join(dataDir, "ether.db"), bytes.Repeat([]byte("not sqlite "), 2000), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +253,7 @@ func TestServeHoldsAFailedStartAndRestoresFromItsPage(t *testing.T) {
 		t.Fatalf("recovery restore: %d %s", resp.StatusCode, body)
 	}
 	// The retry swaps the bundle in at once instead of waiting out the
-	// backoff. Its start fails (the blocker), so finding 7: the original
+	// backoff. Its migration fails, so finding 7: the original
 	// data goes back automatically, the report says so, and the server
 	// starts again on the original data (which fails again, as before).
 	deadline := time.Now().Add(15 * time.Second)

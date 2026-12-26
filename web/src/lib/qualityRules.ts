@@ -34,11 +34,11 @@ export function deviceLabel(m: DeviceMatch): string {
 
 export const resolutionName = (height: number) => (height >= 2160 ? "4K" : `${height}p`);
 
-/** Kbps as Mbps with at most one decimal. */
-export const mbps = (kbps: number) => Math.round(kbps / 100) / 10;
+/** Kbps as Mbps, unrounded: a limit reads as it is saved. */
+export const mbps = (kbps: number) => kbps / 1000;
 
 /** Kbps as Mbps text with the active language's decimal separator: "4,9" in pt-BR. */
-export const mbpsText = (kbps: number) => formatNumber(mbps(kbps), 1);
+export const mbpsText = (kbps: number) => formatNumber(mbps(kbps), 3);
 
 export function ruleHasLimits(r: QualityLimits): boolean {
   return Boolean(r.maxHeight || r.maxBitrateKbps || r.stereoAudio);

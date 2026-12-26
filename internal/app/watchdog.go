@@ -10,6 +10,10 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/logfile"
+	"github.com/braedonsaunders/ether/internal/playback"
 )
 
 // ErrUnresponsive is returned by App.Run when the server stopped answering
@@ -42,25 +46,43 @@ type watchdog struct {
 	// watchdog fired. nil: os.Exit(1).
 	forceExit func()
 	exitGrace time.Duration
+	// progressingUnderPressure reports if media delivery advanced since the
+	// last sample while the memory guard currently reports pressure.
+	progressingUnderPressure func() bool
 }
 
 func newWatchdog(url string, log *slog.Logger) *watchdog {
-	return &watchdog{
+	w := &watchdog{
 		interval:  watchdogInterval,
 		threshold: watchdogThreshold,
 		probe:     httpProbe(url, watchdogProbeTimeout),
 		log:       log,
 		exitGrace: watchdogExitGrace,
 	}
+	if hoststat.SmallMemoryHost() {
+		last := playback.RangeBytesWritten()
+		w.progressingUnderPressure = func() bool {
+			current := playback.RangeBytesWritten()
+			advanced := current != last
+			last = current
+			return advanced && hoststat.MemoryPressure()
+		}
+	}
+	return w
 }
 
 // httpProbe GETs url; any HTTP response (even an error status) counts as
 // alive, only transport failures and timeouts count as down.
 func httpProbe(url string, timeout time.Duration) func(context.Context) error {
+	return httpProbeDial(url, timeout, nil)
+}
+
+// httpProbeDial is httpProbe over dial; nil dials the network.
+func httpProbeDial(url string, timeout time.Duration, dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(context.Context) error {
 	client := &http.Client{
 		Timeout: timeout,
 		// No proxy and no pooled connections: probe the listener itself.
-		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: dial},
 	}
 	return func(ctx context.Context) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -114,11 +136,18 @@ func (w *watchdog) run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		progressing := w.progressingUnderPressure != nil && w.progressingUnderPressure()
 		if err == nil {
 			if failures > 0 {
 				w.log.Info("watchdog: server responsive again", "after_failures", failures)
 			}
 			failures = 0
+			continue
+		}
+		var timeout net.Error
+		if progressing && errors.As(err, &timeout) && timeout.Timeout() {
+			failures = 0
+			w.log.Debug("watchdog: local health probe timed out while media delivery was progressing under memory pressure", "err", err)
 			continue
 		}
 		failures++
@@ -145,6 +174,7 @@ func (w *watchdog) armForceExit() {
 	}
 	time.AfterFunc(grace, func() {
 		w.log.Error("watchdog: shutdown did not finish; forcing exit", "grace", grace)
+		logfile.Flush()
 		exit()
 	})
 }

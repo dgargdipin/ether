@@ -1,6 +1,7 @@
 package usenet
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"regexp"
@@ -24,15 +25,16 @@ func (p *pool) recordAccountCooldown(err error) error {
 	switch reply.Code {
 	case http.StatusTooManyRequests:
 	case 400, 481, 482, 502:
-		message := strings.ToLower(reply.Msg)
-		if !strings.Contains(message, "too many") && !strings.Contains(message, "rate limit") && !strings.Contains(message, "throttl") {
+		msg := strings.ToLower(reply.Msg)
+		// Maintenance replies can give a retry time for the service outage.
+		if errors.Is(reply, ErrConnectionLimit) || strings.Contains(msg, "maintenance") || !isRateLimitReply(msg) {
 			return nil
 		}
 	default:
 		return nil
 	}
 	now := p.brk.now()
-	delay := 30 * time.Second
+	var delay time.Duration
 	if match := retryDelayPattern.FindStringSubmatch(reply.Msg); len(match) != 0 {
 		if parsed, ok := retryafter.Parse(match[1], now, maxAccountCooldown); ok {
 			switch unit := strings.ToLower(match[2]); {
@@ -43,29 +45,39 @@ func (p *pool) recordAccountCooldown(err error) error {
 			}
 			delay = max(time.Second, parsed)
 		}
-	} else if reply.Code != http.StatusTooManyRequests {
-		return nil
 	}
 	name := providerLabel(p.cfg)
-	cooldown, started := p.brk.pauseAccount(name, now.Add(delay))
+	cooldown, started := p.brk.pauseAccount(name, delay)
 	if started {
-		p.log.Warn("Usenet account asked Ether to slow down", "provider", name, "retry_at", cooldown.Until)
+		p.log.Warn("Usenet account asked Ether to slow down", "retry_at", cooldown.Until)
 		if p.o != nil && p.o.Events != nil {
 			_ = p.o.Events.PublishTyped(events.EventProviderQuotaExhausted, events.ProviderQuotaExhaustedPayload{
 				ProviderID: p.key, ProviderName: name, Kind: "usenet",
 				Metric: "rate_limit", ResetsAt: &cooldown.Until,
-			}, events.WithCorrelation(events.Correlation{SourceID: p.key}))
+			}, events.WithCorrelation(events.Correlation{SourceID: p.key}), events.WithOccurredAt(now))
 		}
 	}
 	return cooldown
 }
 
-func (b *breaker) pauseAccount(name string, until time.Time) (*core.SourceCooldownError, bool) {
+func (b *breaker) pauseAccount(name string, delay time.Duration) (*core.SourceCooldownError, bool) {
 	b.mu.Lock()
-	started := !b.now().Before(b.rateUntil)
-	if until.After(b.rateUntil) {
+	now := b.now()
+	started := !now.Before(b.rateUntil)
+	stated := delay > 0
+	// Concurrent refusals during one cooldown share the same backoff step.
+	if started {
+		b.rateBackoff = cappedDouble(b.rateBackoff, b.minBackoff, b.maxBackoff)
+		if delay == 0 {
+			delay = b.rateBackoff
+		}
+	}
+	// A server deadline supersedes the local estimate. If multiple replies
+	// specify a delay, keep the latest server deadline.
+	if until := now.Add(delay); delay > 0 && (until.After(b.rateUntil) || stated && !b.rateDelayStated) {
 		b.rateUntil = until
 		b.rateName = name
+		b.rateDelayStated = stated
 		b.signalLocked()
 	}
 	cooldown := b.accountCooldownLocked()
@@ -87,4 +99,13 @@ func (b *breaker) accountCooldown() error {
 
 func (b *breaker) accountCooldownLocked() *core.SourceCooldownError {
 	return &core.SourceCooldownError{Account: b.rateName, Until: b.rateUntil, Cause: ErrProviderBackoff}
+}
+
+func (p *pool) reportThrottleImpact(ctx context.Context, err error) {
+	var cooldown *core.SourceCooldownError
+	if p.o != nil && p.o.Events != nil && errors.As(err, &cooldown) {
+		p.o.Events.PublishThrottleImpact(ctx, events.SourceThrottlePayload{
+			SourceID: p.key, SourceName: providerLabel(p.cfg), SourceKind: "provider",
+		}, cooldown.Until)
+	}
 }

@@ -164,7 +164,7 @@ func TestPluginNZBConformance(t *testing.T) {
 			if rel.Indexer != "Test" || rel.IndexerID != "test-indexer" {
 				t.Fatalf("opaque reference did not retain its indexer: %+v", rel)
 			}
-			r.recordKindDecision(playCtx, "plugin.one", item, src, nil, false, nil)
+			r.recordKindDecision(playCtx, "plugin.one", item, src, nil, false, "", nil)
 		}
 		var rows []resolver.HistoryRecord
 		var err error
@@ -314,6 +314,7 @@ func TestPluginNZBConformance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(items.Close)
 		opener := NewKindResolver(KindResolverDeps{Items: items, Indexer: mgr, PluginNZBs: mgr, Engine: &keylessCheckEngine{}})
 		t.Cleanup(opener.Close)
 		item := core.KindItem{Ref: core.NewItemRef("plugin.one", "music", "track1")}

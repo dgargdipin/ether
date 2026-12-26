@@ -90,6 +90,7 @@ func SortRankingCandidates(candidates []RankingCandidate, profile core.QualityPr
 			slices.Contains(rel.Info.Seasons, title.Season)
 		converted[i] = candidate{
 			localFirst:      localFirst,
+			hybridDV:        (profile.AllowHDR || profile.AllowDolbyVision) && hasHybridDolbyVision(rel.Name, core.MediaInfo{}, false),
 			seasonEvidence:  seasonEvidence,
 			audioUnverified: audioUnverified,
 			belowScore:      belowScore,

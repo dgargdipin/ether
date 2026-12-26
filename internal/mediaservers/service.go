@@ -45,6 +45,9 @@ CREATE TABLE media_server_index (id INTEGER PRIMARY KEY, revision INTEGER NOT NU
 INSERT INTO media_server_index(id,revision) VALUES(1,0);`)
 	store.Register("media_servers", 2, `DELETE FROM media_server_hidden; UPDATE media_server_index SET revision=0; CREATE INDEX media_server_hidden_key ON media_server_hidden(key);`)
 	store.Register("media_servers", 3, `ALTER TABLE media_servers ADD COLUMN force_rematch INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("media_servers", 4, `
+ALTER TABLE media_servers ADD COLUMN unreachable_since INTEGER NOT NULL DEFAULT 0;
+`)
 }
 
 var (
@@ -53,16 +56,17 @@ var (
 	ErrCredential = errors.New("media server refused the credential")
 )
 
-const columns = "id, protocol, name, url, step_aside, checked_at, problem"
+const columns = "id, protocol, name, url, step_aside, checked_at, problem, unreachable_since"
 
 type Server struct {
-	ID        int64         `json:"id"`
-	Protocol  core.Protocol `json:"protocol"`
-	Name      string        `json:"name"`
-	URL       string        `json:"url"`
-	StepAside bool          `json:"stepAside"`
-	CheckedAt int64         `json:"checkedAt"`
-	Problem   string        `json:"problem"`
+	ID               int64         `json:"id"`
+	Protocol         core.Protocol `json:"protocol"`
+	Name             string        `json:"name"`
+	URL              string        `json:"url"`
+	StepAside        bool          `json:"stepAside"`
+	CheckedAt        int64         `json:"checkedAt"`
+	Problem          string        `json:"problem"`
+	unreachableSince int64
 }
 
 type Settings struct {
@@ -80,9 +84,11 @@ type Catalog interface {
 }
 
 type snapshot struct {
-	rev      int64
-	protocol core.Protocol
-	items    map[string]matched
+	rev              int64
+	protocol         core.Protocol
+	items            map[string]matched
+	unreachableSince int64
+	offline          bool
 }
 
 type Service struct {
@@ -122,7 +128,7 @@ type scanner interface{ Scan(...any) error }
 
 func scanServer(row scanner, extra ...any) (Server, error) {
 	var v Server
-	err := row.Scan(append([]any{&v.ID, &v.Protocol, &v.Name, &v.URL, &v.StepAside, &v.CheckedAt, &v.Problem}, extra...)...)
+	err := row.Scan(append([]any{&v.ID, &v.Protocol, &v.Name, &v.URL, &v.StepAside, &v.CheckedAt, &v.Problem, &v.unreachableSince}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = core.ErrNotFound
 	}
@@ -215,7 +221,7 @@ func (s *Service) Save(ctx context.Context, id int64, in Settings) (Server, erro
 			return Server{}, ErrInvalid
 		}
 	case changed:
-		err = s.mutate(ctx, `UPDATE media_servers SET name=?,url=?,secret=?,settings_rev=settings_rev+1,snapshot_rev=snapshot_rev+1,snapshot='{}',next_run=0,checked_at=0,problem='' WHERE id=? AND settings_rev=?`, in.Name, in.URL, sealed, id, settingsRev)
+		err = s.mutate(ctx, `UPDATE media_servers SET name=?,url=?,secret=?,settings_rev=settings_rev+1,snapshot_rev=snapshot_rev+1,snapshot='{}',next_run=0,checked_at=0,problem='',unreachable_since=0 WHERE id=? AND settings_rev=?`, in.Name, in.URL, sealed, id, settingsRev)
 	default:
 		err = s.mutate(ctx, `UPDATE media_servers SET name=? WHERE id=? AND settings_rev=?`, in.Name, id, settingsRev)
 	}
@@ -270,10 +276,13 @@ func (s *Service) signal() {
 
 // Poll keeps read snapshots current on every node. Library data is only read
 // when the active server set or a snapshot revision changes.
-func (s *Service) Poll(ctx context.Context) {
+func (s *Service) Poll(ctx context.Context, refreshPlex func(context.Context)) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
+		if refreshPlex != nil {
+			refreshPlex(ctx)
+		}
 		if err := s.Reload(ctx); err != nil && ctx.Err() == nil {
 			s.log.Warn("read media server snapshot", "error", err)
 		}
@@ -291,28 +300,31 @@ func (s *Service) Reload(ctx context.Context) error {
 	if err := s.reloadIndex(ctx); err != nil {
 		return err
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id,protocol,snapshot_rev FROM media_servers WHERE step_aside=1 AND snapshot_rev>0")
+	rows, err := s.db.QueryContext(ctx, "SELECT id,protocol,snapshot_rev,unreachable_since FROM media_servers WHERE step_aside=1 AND snapshot_rev>0")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	next := make(map[int64]snapshot)
+	cutoff := core.StepAsideOfflineCutoff(time.Now())
+	changed := false
 	for rows.Next() {
-		var id, rev int64
-		var protocol core.Protocol
-		if err := rows.Scan(&id, &protocol, &rev); err != nil {
+		var id int64
+		var v snapshot
+		if err := rows.Scan(&id, &v.protocol, &v.rev, &v.unreachableSince); err != nil {
 			return err
 		}
-		if old, ok := s.snapshots[id]; ok && old.rev == rev {
-			next[id] = old
-		} else {
-			next[id] = snapshot{rev: rev, protocol: protocol}
+		v.offline = v.unreachableSince > 0 && v.unreachableSince <= cutoff
+		if old, ok := s.snapshots[id]; ok && old.rev == v.rev {
+			v.items = old.items
+			changed = changed || old.offline != v.offline
 		}
+		next[id] = v
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	changed := len(next) != len(s.snapshots)
+	changed = changed || len(next) != len(s.snapshots)
 	for id, v := range next {
 		if v.items != nil {
 			continue
@@ -330,6 +342,7 @@ func (s *Service) Reload(ctx context.Context) error {
 		next[id] = v
 		changed = true
 	}
+	s.snapshots = next
 	if !changed {
 		return nil
 	}
@@ -338,6 +351,9 @@ func (s *Service) Reload(ctx context.Context) error {
 	views := make(map[core.Protocol]core.StepAsideHeld)
 	shows := make(map[core.Protocol]map[core.RatingKey]struct{})
 	for id, v := range next {
+		if v.offline {
+			continue
+		}
 		h, ok := views[v.protocol]
 		if !ok {
 			h = core.StepAsideHeld{Rev: s.revision, Movies: map[core.RatingKey]struct{}{}, Episodes: map[core.RatingKey]struct{}{}, EpisodeShows: map[core.RatingKey]core.RatingKey{}, ShowCopies: map[core.RatingKey]map[int64]core.StepAsideShowCopy{}}
@@ -370,7 +386,6 @@ func (s *Service) Reload(ctx context.Context) error {
 		}
 		views[protocol] = h
 	}
-	s.snapshots = next
 	s.held.Store(&views)
 	return nil
 }
@@ -437,14 +452,29 @@ func (s *Service) sync(ctx context.Context, id int64) error {
 		run, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		err = s.withCredential(run, v.Protocol, v.URL, token, func(access serverAccess) error {
 			var scanErr error
-			next, scanErr = s.scan(run, v, access, previous, forceRematch != 0)
+			next, scanErr = s.scan(run, v, access, previous, forceRematch != 0, func() error {
+				if v.unreachableSince == 0 {
+					return nil
+				}
+				if _, err := s.db.ExecContext(run, `UPDATE media_servers SET unreachable_since=0,checked_at=?,problem=''
+					WHERE id=? AND settings_rev=?`, time.Now().Unix(), id, rev); err != nil {
+					return err
+				}
+				return s.Reload(run)
+			})
 			return scanErr
 		})
 		cancel()
 	}
 	now := time.Now()
 	if err != nil {
-		_, saveErr := s.db.ExecContext(ctx, "UPDATE media_servers SET problem='sync_failed',next_run=? WHERE id=? AND settings_rev=?", now.Add(5*time.Minute).Unix(), id, rev)
+		var rejection *Rejection
+		offline := v.Protocol != "silo" && (errors.Is(err, errUnreachable) || (errors.As(err, &rejection) && rejection.Status >= 500))
+		_, saveErr := s.db.ExecContext(ctx, `UPDATE media_servers SET problem='sync_failed',next_run=?,
+			unreachable_since=CASE
+				WHEN ?<>0 AND unreachable_since=0 THEN ?
+				ELSE unreachable_since END
+			WHERE id=? AND settings_rev=?`, now.Add(5*time.Minute).Unix(), offline, now.Unix(), id, rev)
 		return errors.Join(err, saveErr)
 	}
 	encoded, err := json.Marshal(next)
@@ -452,10 +482,10 @@ func (s *Service) sync(ctx context.Context, id int64) error {
 		return err
 	}
 	if string(encoded) == raw {
-		_, err = s.db.ExecContext(ctx, "UPDATE media_servers SET checked_at=?,problem='',next_run=?,force_rematch=0 WHERE id=? AND settings_rev=?", now.Unix(), now.Add(30*time.Minute).Unix(), id, rev)
+		_, err = s.db.ExecContext(ctx, "UPDATE media_servers SET checked_at=?,problem='',unreachable_since=0,next_run=?,force_rematch=0 WHERE id=? AND settings_rev=?", now.Unix(), now.Add(30*time.Minute).Unix(), id, rev)
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, "UPDATE media_servers SET snapshot=?,snapshot_rev=snapshot_rev+1,checked_at=?,problem='',next_run=?,force_rematch=0 WHERE id=? AND settings_rev=?", string(encoded), now.Unix(), now.Add(30*time.Minute).Unix(), id, rev)
+	_, err = s.db.ExecContext(ctx, "UPDATE media_servers SET snapshot=?,snapshot_rev=snapshot_rev+1,checked_at=?,problem='',unreachable_since=0,next_run=?,force_rematch=0 WHERE id=? AND settings_rev=?", string(encoded), now.Unix(), now.Add(30*time.Minute).Unix(), id, rev)
 	if err != nil {
 		return err
 	}

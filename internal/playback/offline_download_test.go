@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -57,6 +59,56 @@ type grantSessions struct{ noSessions }
 type grantPolicy struct {
 	frontend.ViewerPolicy
 	frontend.OfflineDownloadQuota
+}
+
+type downloadOpeningEngine struct {
+	core.Engine
+	opened atomic.Bool
+	marked atomic.Bool
+}
+
+func (e *downloadOpeningEngine) Open(ctx context.Context, id string, payload []byte) (core.MediaSource, error) {
+	e.opened.Store(true)
+	// An ordinary stream.Open reapplies this marker while building its plan.
+	if core.IsStartupArticle(core.WithStartupArticle(ctx)) {
+		e.marked.Store(true)
+	}
+	return e.Engine.Open(ctx, id, payload)
+}
+
+func TestDownloadOpenSkipsStartupArticleRace(t *testing.T) {
+	for _, name := range []string{"original", "queued"} {
+		t.Run(name, func(t *testing.T) {
+			var engine *downloadOpeningEngine
+			h := newHarness(t, []*fakeRelease{mkv("a", 8<<20, time.Minute)}, []string{"a"}, func(h *harness, _ *Options) {
+				engine = &downloadOpeningEngine{Engine: h.engine}
+				h.testEngine = engine
+			})
+			ctx := core.WithStartupArticle(t.Context())
+			caps := defaultCaps("download")
+			if name == "original" {
+				decl := &frontend.OriginalPlaybackCapabilities{
+					Version: 1, Range: true, DemuxContainers: []string{"mkv"},
+					VideoDecoders: []string{"h264"}, AudioDecoders: []string{"aac", "eac3"},
+				}
+				src, err := h.m.OpenOriginalDownload(ctx, owner, h.catalog.titles[movieKey], caps, "", nil, decl)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer src.Closer.Close()
+			} else {
+				caps.Download = true
+				ps, err := h.m.Prepare(ctx, owner, movieKey, caps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer h.m.Stop(ps.ID)
+			}
+			if !engine.opened.Load() || engine.marked.Load() {
+				t.Fatalf("engine opened = %v, startup marker allowed = %v", engine.opened.Load(), engine.marked.Load())
+			}
+		})
+	}
 }
 
 // A Vela download grant through the real opener and receipt store: the

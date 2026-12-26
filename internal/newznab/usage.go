@@ -297,8 +297,14 @@ func (c *Client) startUsageWriterLocked() {
 	}
 }
 
-func playbackAccounting(ctx context.Context) bool {
-	return core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback
+func (c *Client) playbackAccounting(ctx context.Context) bool {
+	if core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback {
+		return true
+	}
+	// A cold capability lookup keeps its own reporting purpose, but a
+	// SQLite lookup on behalf of Play uses the same writer policy as Play.
+	caller, _, caps := capsRequest(ctx)
+	return caps && core.IndexerPurpose(caller) == core.IndexerPurposePlayback && c.db != nil && store.DialectOf(c.db) == store.SQLite
 }
 
 func (c *Client) queueUsageJob(job func(context.Context) error) {
@@ -317,7 +323,7 @@ func (c *Client) queueUsageJob(job func(context.Context) error) {
 }
 
 func (c *Client) saveOptional(ctx context.Context, write func(context.Context) error) {
-	if !playbackAccounting(ctx) {
+	if !c.playbackAccounting(ctx) {
 		if err := write(ctx); err != nil {
 			c.log.Debug("indexer cache write unfinished", "outcome", logredact.ErrorKind(err))
 		}
@@ -491,7 +497,7 @@ func (c *Client) recordUsage(ctx context.Context, kind, id, day string, at time.
 	} else if key.grab {
 		key.kind = "grab"
 	}
-	if !playbackAccounting(ctx) {
+	if !c.playbackAccounting(ctx) {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		err := c.flushUsage(wctx, nil, map[requestUsageKey]int64{key: 1})
 		cancel()

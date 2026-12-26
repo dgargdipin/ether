@@ -56,10 +56,23 @@ func (i *instance) Close(context.Context) error { return nil }
 // relays each request to the plugin.
 func (f *Frontend) proxyHandler(inst *instance) http.Handler {
 	mediaPrefix := f.decl.Meta.PathPrefix + AdapterMediaPath
+	artworkPrefix := f.decl.Meta.PathPrefix + AdapterArtworkPath
 	media, _ := f.mgr.(interface {
 		ServeAdapterTicket(http.ResponseWriter, *http.Request, string, string, string)
 	})
+	artwork, _ := f.mgr.(interface {
+		ServeAdapterArtwork(http.ResponseWriter, *http.Request, string, string, string, func(int64) bool)
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, artworkPrefix) {
+			if artwork == nil {
+				http.NotFound(w, r)
+			} else {
+				artwork.ServeAdapterArtwork(w, r, f.decl.PluginID, f.decl.Meta.Key, f.decl.Meta.PathPrefix,
+					func(viewerID int64) bool { return inst.limits.allow(viewerID, time.Now()) })
+			}
+			return
+		}
 		if media != nil && strings.HasPrefix(r.URL.Path, mediaPrefix) {
 			media.ServeAdapterTicket(w, r, mediaPrefix, f.decl.PluginID, f.decl.Meta.Key)
 			return

@@ -37,9 +37,11 @@ func TestSelectRunHardwareFailover(t *testing.T) {
 			}
 			gate := &hardwareCapacity{}
 			if tc.full {
-				gate.devices = map[string]*hardwareDeviceState{
-					"qsv:default": {used: integratedEncodeBudget},
+				res, err := gate.acquire(t.Context(), Command{Args: []string{"-c:v", "h264_qsv"}}, nil)
+				if err != nil {
+					t.Fatal(err)
 				}
+				defer res.release()
 			}
 			m := &Manager{runner: hardwareRunner{gate: gate}}
 			fallback := &hardwareFailover{}

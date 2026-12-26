@@ -6,6 +6,7 @@
 # CI secrets (all optional for local builds):
 #   SIGN_IDENTITY             "Developer ID Application: Name (TEAMID)"
 #   NOTARY_APPLE_ID, NOTARY_TEAM_ID, NOTARY_PASSWORD  (app-specific password)
+#   or NOTARY_KEYCHAIN_PROFILE, a notarytool keychain profile on this Mac
 # Uses hdiutil only — no create-dmg dependency.
 set -eu
 
@@ -19,6 +20,30 @@ DMG=${2:-"$ROOT/dist/Ether-$VERSION.dmg"}
 
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT INT TERM
+
+notarise() { # file to submit
+  if [ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]; then
+    xcrun notarytool submit "$1" --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait
+  else
+    xcrun notarytool submit "$1" \
+      --apple-id "$NOTARY_APPLE_ID" \
+      --team-id "$NOTARY_TEAM_ID" \
+      --password "$NOTARY_PASSWORD" \
+      --wait
+  fi
+}
+
+if [ -n "${NOTARY_APPLE_ID:-}${NOTARY_KEYCHAIN_PROFILE:-}" ]; then
+  # Staple the app itself too: a copy dragged out of the DMG then opens on a
+  # Mac that cannot reach Apple.
+  echo "==> notarising the app (this takes a few minutes)"
+  ditto -c -k --keepParent "$APP" "$STAGE/Ether.zip"
+  notarise "$STAGE/Ether.zip"
+  rm -f "$STAGE/Ether.zip"
+  xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
+fi
+
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 cp "$ROOT/LICENSE" "$STAGE/"
@@ -33,17 +58,15 @@ if [ -n "${SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
 fi
 
-if [ -n "${NOTARY_APPLE_ID:-}" ]; then
-  echo "==> notarising (this takes a few minutes)"
-  xcrun notarytool submit "$DMG" \
-    --apple-id "$NOTARY_APPLE_ID" \
-    --team-id "$NOTARY_TEAM_ID" \
-    --password "$NOTARY_PASSWORD" \
-    --wait
+if [ -n "${NOTARY_APPLE_ID:-}${NOTARY_KEYCHAIN_PROFILE:-}" ]; then
+  echo "==> notarising the DMG (this takes a few minutes)"
+  notarise "$DMG"
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+  spctl --assess --type execute --verbose=2 "$APP"
 else
-  echo "==> NOTARY_APPLE_ID unset: skipping notarisation (dev build)"
+  echo "==> no notary credentials: skipping notarisation (dev build)"
 fi
 
 echo "==> done: $DMG"

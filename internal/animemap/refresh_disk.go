@@ -58,7 +58,7 @@ func (s *Service) diskLimit() int64 {
 }
 
 func (s *Service) loadDiskLocked() {
-	if s.idx != nil || s.opts.CacheDir == "" || s.diskChecked {
+	if s.idx.Load() != nil || s.opts.CacheDir == "" || s.diskChecked {
 		return
 	}
 	s.diskChecked = true
@@ -86,7 +86,10 @@ func (s *Service) loadDiskLocked() {
 		for i := range s.feeds {
 			s.feeds[i].retryAt = time.Unix(snap.SavedAt, 0).Add(s.opts.TTL)
 		}
-		s.idx, s.legacy = idx, true
+		// Legacy snapshots cannot prove coverage of the configured feeds.
+		idx.buildTitleIDs()
+		s.idx.Store(idx)
+		s.legacy = true
 	case 2:
 		configs := s.feedConfigs()
 		if snap.Feeds == nil || snap.Feeds[primaryFeed].Source != sha256.Sum256([]byte(configs[primaryFeed].url)) ||
@@ -120,9 +123,10 @@ func (s *Service) loadDiskLocked() {
 			s.feeds[i] = state
 		}
 		idx := indexFromFeeds(s.feeds)
+		idx.asOf = snapshotDate(configs, s.feeds)
 		if hasMappings(idx) {
 			idx.generation = 1
-			s.idx = idx
+			s.idx.Store(idx)
 		} else {
 			s.feeds = [feedCount]feedState{}
 		}

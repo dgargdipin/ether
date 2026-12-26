@@ -100,7 +100,7 @@ func (m *Manager) MaxPluginItems(id string) int {
 	}
 	c := m.runtimeCeilings(id)
 	if m.store != nil && id != "" {
-		if rec, err := m.store.record(context.Background(), id); err == nil {
+		if rec, err := m.store.cachedRecord(context.Background(), id); err == nil {
 			return m.grantedMaxItems(rec.Manifest, c)
 		}
 	}
@@ -306,7 +306,7 @@ func withCallRecord(ctx context.Context, h Host) context.Context {
 	if !ok {
 		return ctx
 	}
-	rec, err := ph.m.store.record(ctx, ph.plugin)
+	rec, err := ph.m.store.cachedRecord(ctx, ph.plugin)
 	if err != nil {
 		return ctx
 	}
@@ -317,7 +317,7 @@ func (h *host) callRecord(ctx context.Context) (Record, error) {
 	if cached, ok := ctx.Value(callRecordKey{}).(cachedCallRecord); ok && cached.m == h.m && cached.plugin == h.plugin {
 		return cached.rec, nil
 	}
-	return h.m.store.record(ctx, h.plugin)
+	return h.m.store.cachedRecord(ctx, h.plugin)
 }
 
 // SourceDataLimits returns the same owner grants for a kind source download or

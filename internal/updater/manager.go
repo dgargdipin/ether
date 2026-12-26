@@ -60,6 +60,12 @@ const (
 	DefaultWindowEnd       = "06:00"
 	// DefaultMaxDrain bounds a clustered node's drain before an install.
 	DefaultMaxDrain = 30 * time.Minute
+	// DefaultDrainPropagationGrace bounds how long a draining node waits for
+	// peers, plex.tv, and load balancers to observe draining=true before
+	// restarting, even when active sessions are zero.
+	DefaultDrainPropagationGrace = 5 * time.Second
+	// drainPropagateTimeout bounds synchronous drain propagation.
+	drainPropagateTimeout = 3 * time.Second
 	// DefaultRecheckBefore: an automatic install first re-reads the feed
 	// when the last good check is older than this, so a release pulled
 	// meanwhile is never installed.
@@ -106,6 +112,12 @@ type Coordinator interface {
 	SetDraining(draining bool)
 }
 
+// DrainPropagator is an optional Coordinator extension that synchronously
+// publishes draining=true to the cluster before a node restarts.
+type DrainPropagator interface {
+	PropagateDrain(ctx context.Context) error
+}
+
 // Checker is the slice of *Client the Manager needs.
 type Checker interface {
 	Check(ctx context.Context) (*Update, error)
@@ -139,6 +151,8 @@ type ManagerOptions struct {
 	RequestRestart func(reason string)
 	// Boot is the result of ConfirmStartup for this process.
 	Boot StartupResult
+	// VersionRecordError blocks automatic installs if startup could not save version history.
+	VersionRecordError error
 	// Coordinator, when set (a clustered node that can self-apply),
 	// coordinates installs with the other nodes; nil keeps the standalone
 	// behaviour (install after the server has been idle for QuietPeriod).
@@ -178,6 +192,11 @@ type ManagerOptions struct {
 	HealthPeriod    time.Duration
 	Tick            time.Duration
 	RecheckBefore   time.Duration
+	// DrainPropagationGrace waits after entering drain before restarting, even
+	// at zero active sessions, so peers and load balancers observe draining=true.
+	// Negative disables; zero defaults to DefaultDrainPropagationGrace when
+	// Coordinator implements DrainPropagator (otherwise 0).
+	DrainPropagationGrace time.Duration
 	// Rand returns a uniform value in [0,1) for poll jitter (default
 	// math/rand/v2).
 	Rand func() float64
@@ -196,7 +215,11 @@ type Manager struct {
 	log  *slog.Logger
 	kick chan struct{}
 
-	mu             sync.Mutex
+	mu sync.Mutex
+
+	automatic         automaticState
+	automaticStateErr error
+
 	announced      map[string]struct{} // releases OnAvailable accepted in this process
 	client         Checker
 	clientKey      string
@@ -276,6 +299,14 @@ func NewManager(opts ManagerOptions) *Manager {
 	case opts.PollJitter < 0:
 		opts.PollJitter = 0
 	}
+	switch {
+	case opts.DrainPropagationGrace < 0:
+		opts.DrainPropagationGrace = 0
+	case opts.DrainPropagationGrace == 0:
+		if _, ok := opts.Coordinator.(DrainPropagator); ok {
+			opts.DrainPropagationGrace = DefaultDrainPropagationGrace
+		}
+	}
 	if opts.Rand == nil {
 		opts.Rand = rand.Float64
 	}
@@ -299,6 +330,11 @@ func NewManager(opts ManagerOptions) *Manager {
 	}
 	m := &Manager{opts: opts, log: opts.Logger, kick: make(chan struct{}, 1), state: StateIdle,
 		bucket: RolloutBucket(opts.InstallID)}
+	m.automatic, _, m.automaticStateErr = readAutomaticState(opts.Dir)
+	m.automaticStateErr = errors.Join(m.automaticStateErr, opts.VersionRecordError)
+	if m.automaticStateErr != nil {
+		m.log.Warn("could not load automatic update settings", "err", m.automaticStateErr)
+	}
 	if opts.Boot.Confirming == nil {
 		m.confirmed = true
 	}
@@ -373,9 +409,9 @@ func (m *Manager) statusSig() string {
 	if m.failed != nil {
 		fail = m.failed.Version + "|" + m.failed.Reason
 	}
-	return fmt.Sprintf("%s|%s|%t|%t|%t|%t|%t|%s|%s|%s|%s|%s",
+	return fmt.Sprintf("%s|%s|%t|%t|%t|%t|%t|%s|%s|%s|%s|%s|%t",
 		m.state, m.lastErr, m.checking, m.checkPending, m.confirmed, m.requested, m.force,
-		m.disabledReason, m.staged, avail, inst, fail)
+		m.disabledReason, m.staged, avail, inst, fail, m.automatic.Hold != nil)
 }
 
 func (m *Manager) notifyStatusChanged(prev string) {
@@ -466,8 +502,8 @@ func (m *Manager) step(ctx context.Context) {
 	defer func() { m.notifyStatusChanged(prev) }()
 	now := m.opts.Now().Round(0)
 	m.confirmIfHealthy(now)
-	m.announce()
 	m.coordinate(ctx)
+	m.announce()
 	cfg := m.opts.Config()
 	feedKey := clientKey(cfg)
 	now, active := m.samplePlayback()
@@ -532,7 +568,6 @@ func (m *Manager) confirmIfHealthy(now time.Time) {
 		m.mu.Unlock()
 		return
 	}
-	m.confirmed = true
 	p := m.opts.Boot.Confirming
 	// A newer release may already be staged (checks run while confirming);
 	// it must survive the cleanup of the confirmed update's download.
@@ -541,6 +576,7 @@ func (m *Manager) confirmIfHealthy(now time.Time) {
 
 	if err := removeIfExists(PendingPath(m.opts.Dir)); err != nil {
 		m.log.Warn("updater: remove update marker", "err", err)
+		return // Retry on the next step so the marker cannot count another start after confirmation.
 	}
 	target := p.Target
 	if target == "" {
@@ -560,6 +596,7 @@ func (m *Manager) confirmIfHealthy(now time.Time) {
 		m.log.Warn("updater: record the finished update", "err", err)
 	}
 	m.mu.Lock()
+	m.confirmed = true
 	if m.failed != nil && !Newer(m.failed.Version, m.opts.CurrentVersion) {
 		m.failed = nil
 	}
@@ -857,7 +894,8 @@ func (m *Manager) advance(ctx context.Context) {
 // offerStateLocked returns a waiting state if the selected offer cannot
 // proceed. An empty state permits staging and restart planning.
 func (m *Manager) offerStateLocked(now time.Time, cfg config.Updates, upd *Update) string {
-	if upd == nil || m.available != upd || !(cfg.AutoUpdate || m.requested) {
+	auto := cfg.AutoUpdate && m.automatic.Hold == nil && m.automaticStateErr == nil
+	if upd == nil || m.available != upd || !(auto || m.requested) {
 		return StateIdle
 	}
 	if ok, _ := m.selfApplicableLocked(upd); !ok {
@@ -905,11 +943,15 @@ func (m *Manager) restartStateLocked(now time.Time, cfg config.Updates, upd *Upd
 		return StateWaitingWindow
 	case !m.confirmed:
 		return StateWaitingIdle
+	case m.releasePending || m.reportFailed != "":
+		return StateStaged
 	case !force && (m.opts.Coordinator == nil || early) && !quiet:
 		return StateWaitingIdle
 	case now.Before(m.applyAfter):
 		return StateStaged
 	case m.draining && m.lastActive > 0 && !force && now.Sub(m.drainStart) < maxDrain(cfg):
+		return StateDraining
+	case m.draining && !force && m.opts.DrainPropagationGrace > 0 && now.Sub(m.drainStart) < m.opts.DrainPropagationGrace:
 		return StateDraining
 	case m.needsRecheckLocked(now):
 		if m.draining {
@@ -1039,10 +1081,21 @@ func (m *Manager) coordinate(ctx context.Context) {
 	}
 	switch {
 	case confirming:
-		// Keep the lease while the new version proves itself, so no other
-		// node restarts meanwhile.
-		if _, _, err := c.AcquireUpdate(ctx, m.opts.CurrentVersion); err != nil {
+		// Keep the lease for the original release tag while the new version
+		// proves itself. The running build can omit the tag's v prefix.
+		ok, holder, err := c.AcquireUpdate(ctx, m.opts.Boot.Confirming.To)
+		if err != nil {
 			m.log.Debug("updater: renew cluster update lease while confirming", "err", err)
+		} else if !ok {
+			m.log.Warn("updater: cluster update lease held by another node while confirming", "holder", holder, "version", m.opts.CurrentVersion)
+			m.mu.Lock()
+			m.leaseHeld = false
+			m.holder = holder
+			m.mu.Unlock()
+		} else {
+			m.mu.Lock()
+			m.holder = m.opts.NodeName
+			m.mu.Unlock()
 		}
 	case release:
 		if err := c.ReleaseUpdate(ctx); err != nil {
@@ -1051,6 +1104,9 @@ func (m *Manager) coordinate(ctx context.Context) {
 		}
 		m.mu.Lock()
 		m.releasePending = false
+		if m.holder == m.opts.NodeName {
+			m.holder = ""
+		}
 		m.mu.Unlock()
 	}
 }
@@ -1124,6 +1180,13 @@ func (m *Manager) acquireDrain(ctx context.Context, upd *Update) bool {
 	if start {
 		m.log.Info("updater: holding the cluster update lease; draining this node before installing", "version", upd.Version())
 		c.SetDraining(true)
+		if prop, ok := c.(DrainPropagator); ok {
+			pctx, cancel := context.WithTimeout(ctx, drainPropagateTimeout)
+			if err := prop.PropagateDrain(pctx); err != nil {
+				m.log.Warn("updater: propagate draining state to cluster", "err", err)
+			}
+			cancel()
+		}
 	}
 	return true
 }
@@ -1266,6 +1329,9 @@ type ManagerStatus struct {
 	FailedReason       string           `json:"failedReason,omitempty"`
 	Note               string           `json:"note,omitempty"`
 	Channel            string           `json:"channel"`
+
+	AutomaticUpdateHold             *AutomaticUpdateHold `json:"automaticUpdateHold,omitempty"`
+	AutomaticUpdateStateUnavailable bool                 `json:"automaticUpdateStateUnavailable,omitempty"`
 	// NotifyKind says how a notify-only install is updated (NotifyKind*
 	// constants), so the console can show the exact steps.
 	NotifyKind string `json:"notifyKind,omitempty"`
@@ -1319,6 +1385,9 @@ func (m *Manager) Status() ManagerStatus {
 		Note:               m.opts.Boot.Note,
 		Channel:            cfg.Channel,
 		Arch:               m.opts.GOARCH,
+
+		AutomaticUpdateHold:             m.automatic.Hold,
+		AutomaticUpdateStateUnavailable: m.automaticStateErr != nil,
 	}
 	if st.Channel == "" {
 		st.Channel = ChannelStable

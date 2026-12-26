@@ -1,6 +1,8 @@
 package vela
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -58,6 +60,10 @@ func mediaSummary(d frontend.ItemDetail) object {
 				video = append(video, entry)
 			}
 		case "audio":
+			entry["index"] = s.Index
+			if s.Title != "" {
+				entry["title"] = s.Title
+			}
 			if s.Channels > 0 {
 				entry["channels"] = s.Channels
 			}
@@ -162,6 +168,12 @@ func (i *instance) detailChildren(r *http.Request, v *frontend.Viewer, token str
 		out["episodes"] = converted
 		return nil
 	}
+	for n, season := range items {
+		// Without the count, Vela reads every season's episodes to show it.
+		if n < len(converted) {
+			applyRowEpisodeCount(frontend.RowPresentation{}, converted[n], season)
+		}
+	}
 	out["seasons"] = converted
 	for _, season := range items {
 		if season.Key.Kind() != frontend.KindSeason && season.Type != frontend.TypeSeason {
@@ -172,6 +184,14 @@ func (i *instance) detailChildren(r *http.Request, v *frontend.Viewer, token str
 		}
 		episodes, err := i.host.Experience.Children(r.Context(), v, requestDevice(r), season.Key, frontend.ItemQuery{Limit: 50, NoTotal: true})
 		if err != nil {
+			// The first season's episode preview can still be filling while
+			// the already authorized season list is ready to display.
+			if key.Kind() == frontend.KindShow && !key.IsPluginKey() &&
+				(errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrDetailPending) ||
+					errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, context.DeadlineExceeded)) {
+				frontend.ReportDetailPending(r.Context(), key, "episodes")
+				return nil
+			}
 			return err
 		}
 		converted, err = i.titles(r, v, token, episodes.Items)

@@ -32,9 +32,11 @@ import { errorMessage } from "../../../lib/api";
 import type { TitleDetail } from "../../../lib/contract";
 import { formatBytes } from "../../../lib/format";
 import { useAsync } from "../../../lib/hooks";
+import { explainPlexServerStepAside } from "../../../lib/plex-servers";
 import {
   MEDIA_MOVIE,
   MEDIA_TV,
+  NOT_MEDIA_FILE_REASON,
   PROFILE_DOWNLOAD,
   PROFILE_NONE,
   ageDays,
@@ -45,11 +47,13 @@ import {
   releaseConsole,
   type ConsoleRelease,
   releaseReasonLabel,
+  releaseIndexerLabel,
   type ConsoleSearch,
 } from "../../../lib/releases";
 import { localToday } from "../../calendar/model";
 import { ReleaseHealthBadge } from "../../releases/ReleaseHealthBadge";
 import { PinStatusBadge } from "../../releases/Pinned";
+import { OriginFilter } from "../../releases/OriginFilter";
 import { PinModeField, pinModeLabel } from "../../releases/pinMode";
 import { RecordDrawer } from "../../sources/form";
 import { evidenceLine, useReleaseEvidence } from "./TitleInspector";
@@ -66,6 +70,7 @@ export function TitleAvailability({
   schedule,
   episodeKey,
   onEpisodeKey,
+  onLibraryReload,
   revision = 0,
   arrDownloaded = false,
 }: {
@@ -73,6 +78,7 @@ export function TitleAvailability({
   schedule: ShowSchedule | null;
   episodeKey: string | null;
   onEpisodeKey: (key: string) => void;
+  onLibraryReload: () => Promise<void>;
   revision?: number;
   arrDownloaded?: boolean;
 }) {
@@ -100,19 +106,35 @@ export function TitleAvailability({
   const evidence = useReleaseEvidence(
     isShow ? searchKey : title.key,
     isShow ? "episode" : title.type,
+    true,
   );
+  const movieKey = title.type === "movie" ? Number(title.key) : 0;
+  const stepAside = useAsync(
+    (signal) =>
+      movieKey > 0 ? explainPlexServerStepAside(movieKey, signal) : Promise.resolve(undefined),
+    [revision],
+    title.key,
+  ).data;
   const movieUnreleased =
     title.type === "movie" && !arrDownloaded && !revision && !title.isReleased;
 
   const [searchEarly, setSearchEarly] = useState(false);
   const code = evidence.data?.code;
+  const rejections = evidence.data?.rejections ?? [];
   const visible =
     code === "release_date" || code === "search" || code === "playable" || code === "digital";
   const showEarlySearch = movieUnreleased && !searchEarly && !visible;
 
   return (
     <div className="catalog-tab">
-      {!isShow && !arrDownloaded ? <MovieVerdict code={code} title={title} /> : null}
+      {stepAside?.hidden ? (
+        <Notice icon={<ShieldAlert size={16} />}>
+          {t("Hidden on Plex apps: {server} holds this movie.", {
+            server: stepAside.servers.join(", ") || t("your server"),
+          })}
+        </Notice>
+      ) : null}
+      {!isShow && !arrDownloaded ? <MovieVerdict code={code} /> : null}
       {isShow ? (
         <div className="catalog-avail-pick">
           <label htmlFor="catalog-avail-episode">{t("Episode")}</label>
@@ -142,6 +164,19 @@ export function TitleAvailability({
           )}
         </div>
       ) : null}
+      {rejections.length > 0 ? (
+        <details className="rounded-md border border-border p-3 text-sm">
+          <summary className="cursor-pointer font-medium">{t("Rejected")}</summary>
+          <ul className="mt-2 space-y-2">
+            {rejections.map(({ release, reason }) => (
+              <li key={JSON.stringify([release, reason])} className="break-words">
+                <span className="block">{release}</span>
+                <span className="text-fg-muted">{releaseReasonLabel(reason)}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       {showEarlySearch ? (
         <Notice
           icon={<Clock size={16} />}
@@ -162,7 +197,9 @@ export function TitleAvailability({
           episode={picked}
           today={today}
           forceFresh={revision > 0}
-          onSearched={evidence.reload}
+          onSearched={async () => {
+            await Promise.all([evidence.reload(), onLibraryReload()]);
+          }}
         />
       ) : null}
     </div>
@@ -191,18 +228,9 @@ function Notice({
   );
 }
 
-function MovieVerdict({ code, title }: { code?: string; title: TitleDetail }) {
-  if (code === "theatrical")
-    return (
-      <Notice icon={<Clock size={16} />}>
-        {t(
-          "Hidden from viewers while {title} is only in theatres. It appears once a digital or disc release exists.",
-          {
-            title: title.title,
-          },
-        )}
-      </Notice>
-    );
+function MovieVerdict({ code }: { code?: string }) {
+  if (code === "theatrical" || code === "home_release_wait")
+    return <Notice icon={<Clock size={16} />}>{evidenceLine(code)}</Notice>;
   if (code === "quality")
     return (
       <Notice tone="warn" icon={<ShieldAlert size={16} />}>
@@ -243,6 +271,7 @@ function Sources({
   const [profile, setProfile] = useState("");
   const profiles = useAsync(() => releaseConsole.profiles(media), [media]);
   const [query, setQuery] = useState("");
+  const [origin, setOrigin] = useState("");
   const [sortBy, setSortBy] = useState<keyof typeof releaseSort>("rank");
   const [descending, setDescending] = useState(false);
   const [limit, setLimit] = useState(5);
@@ -330,9 +359,11 @@ function Sources({
     try {
       const h = await releaseConsole.checkHealth(releaseId, key);
       if (h.healthy) toast.success(t("Release is healthy"));
+      else if (h.source === "rejected")
+        toast.error(h.reason ? releaseReasonLabel(h.reason) : t("Rejected"));
       else
         toast.error(h.blocked ? t("Release failed and was blocked") : t("Health check failed"), {
-          description: h.reason,
+          description: h.reason && releaseReasonLabel(h.reason),
         });
       await result.reload();
     } catch (e) {
@@ -396,14 +427,17 @@ function Sources({
   const rejected = rows.filter((row) => row.rejected).length;
   const winner = rows.find((row) => row.winner && !row.rejected);
   const filter = query.trim().toLowerCase();
-  const matches = rows.filter((row) =>
-    [
-      row.release.name,
-      row.release.indexer,
-      row.release.info.group,
-      row.reason,
-      ...(row.customFormats ?? []).map((format) => format.name),
-    ].some((value) => value?.toLowerCase().includes(filter)),
+  const matches = rows.filter(
+    (row) =>
+      (!origin || row.origin?.id === origin) &&
+      [
+        row.release.name,
+        row.release.indexer,
+        row.origin?.label,
+        row.release.info.group,
+        row.reason,
+        ...(row.customFormats ?? []).map((format) => format.name),
+      ].some((value) => value?.toLowerCase().includes(filter)),
   );
   matches.sort((a, b) => {
     const left = releaseSort[sortBy](a);
@@ -414,7 +448,7 @@ function Sources({
         : String(left).localeCompare(String(right));
     return descending ? -comparison : comparison;
   });
-  const pin = result.data.pin;
+  const { pin, runtimeConsensus } = result.data;
 
   return (
     <section className="catalog-sources" aria-label={t("What Ether would play")}>
@@ -440,6 +474,14 @@ function Sources({
                 ? null
                 : t("No releases found on your indexers.")}
           </p>
+          {runtimeConsensus ? (
+            <p>
+              {t("Releases agree on {actual} min. Ether uses that instead of {expected} min.", {
+                actual: runtimeConsensus.releaseMinutes,
+                expected: runtimeConsensus.catalogueMinutes,
+              })}
+            </p>
+          ) : null}
         </div>
         <div className="catalog-sources-actions">
           <Button
@@ -531,8 +573,16 @@ function Sources({
             >
               <ArrowDownUp size={14} aria-hidden />
             </Button>
+            <OriginFilter
+              sources={rows.map((row) => ({ indexer: row.release.indexer, origin: row.origin }))}
+              value={origin}
+              onChange={(value) => {
+                setOrigin(value);
+                setLimit(5);
+              }}
+            />
             <Input
-              className="w-44"
+              className="w-full sm:w-44"
               type="search"
               aria-label={t("Filter releases")}
               placeholder={t("Filter releases")}
@@ -555,6 +605,11 @@ function Sources({
           <p className="catalog-release-name" title={pin.release.name}>
             {pin.release.name}
           </p>
+          {pin.origin ? (
+            <p className="text-sm text-fg-muted">
+              {releaseIndexerLabel(pin.release.indexer, pin.origin)}
+            </p>
+          ) : null}
           {pin.note ? <p className="text-sm text-fg-muted">{pin.note}</p> : null}
           {pin.lastReason ? (
             <p className="text-xs text-warning">{releaseReasonLabel(pin.lastReason)}</p>
@@ -596,6 +651,21 @@ function Sources({
               onRefresh={() => void result.reload()}
               label={t("Actions for {release}", { release: r.release.name })}
               items={[
+                ...(r.runtimeRejectionId
+                  ? [
+                      {
+                        key: "allow-runtime-release",
+                        label: t("Allow this release"),
+                        icon: Undo2,
+                        onSelect: () =>
+                          void act(
+                            () => releaseConsole.allowRuntimeRelease(key, r.runtimeRejectionId!),
+                            t("Release allowed"),
+                          ),
+                        disabled: busy || pinSaving || result.loading,
+                      },
+                    ]
+                  : []),
                 ...(r.titleBlocked
                   ? [
                       {
@@ -689,7 +759,7 @@ function Sources({
       {rejected > 0 && rejected === rows.length ? (
         <Notice tone="warn" icon={<ShieldAlert size={16} />}>
           {t("Every release was ruled out. The most common reason: {reason}", {
-            reason: commonReason(rows) || t("not stated"),
+            reason: releaseReasonLabel(commonReason(rows)) || t("not stated"),
           })}
         </Notice>
       ) : null}
@@ -709,7 +779,7 @@ function Sources({
               <p className="break-all font-mono text-xs text-fg">{pinning.release.name}</p>
               <p className="text-xs text-fg-muted">
                 {qualityLabel(pinning.release.info)} · {formatBytes(pinning.release.size)} ·{" "}
-                {pinning.release.indexer}
+                {releaseIndexerLabel(pinning.release.indexer, pinning.origin)}
               </p>
             </div>
             <PinModeField id={`${id}-mode`} fallback={fallback} onChange={setFallback} />
@@ -808,7 +878,10 @@ function ReleaseCard({
 }) {
   const range = rangeLabel(r.release.info);
   const age = ageDays(r.release.pubDate);
-  const indexerLabel = r.release.indexer === "Library" ? t("Library") : r.release.indexer;
+  const indexerLabel =
+    r.release.indexer === "Library" && !r.origin
+      ? t("Library")
+      : releaseIndexerLabel(r.release.indexer, r.origin);
   return (
     <article className={cn("catalog-release", primary && "is-primary")}>
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -817,7 +890,7 @@ function ReleaseCard({
           {r.pinned ? <Badge variant="outline">{t("Pinned")}</Badge> : null}
           {r.titleBlocked ? <Badge variant="destructive">{t("Bad release")}</Badge> : null}
           {r.blocked && r.health?.source !== "blocked" ? (
-            <Badge variant="destructive" title={r.blockReason}>
+            <Badge variant="destructive" title={r.blockReason && releaseReasonLabel(r.blockReason)}>
               {t("Blocked")}
             </Badge>
           ) : null}
@@ -859,7 +932,11 @@ function ReleaseCard({
           </span>
         ))}
       </p>
-      <ReleaseHealthBadge health={r.health} />
+      {r.rejected && r.reason === NOT_MEDIA_FILE_REASON ? null : (
+        <div className="max-w-full self-start">
+          <ReleaseHealthBadge health={r.health} />
+        </div>
+      )}
     </article>
   );
 }
@@ -894,7 +971,7 @@ function verdict(r: ConsoleRelease) {
           })}
         </span>
       ) : r.reason ? (
-        <span className="mt-1 block text-xs text-fg-muted">{r.reason}</span>
+        <span className="mt-1 block text-xs text-fg-muted">{releaseReasonLabel(r.reason)}</span>
       ) : null}
       {r.route ? <span className="mt-1 block text-[11px] text-fg-subtle">{r.route}</span> : null}
       {r.compatibility ? (

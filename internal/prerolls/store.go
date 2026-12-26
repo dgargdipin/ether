@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -105,6 +106,13 @@ ALTER TABLE prerolls ADD COLUMN thumb_ready INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE prerolls ADD COLUMN video_owner TEXT NOT NULL DEFAULT '';
 CREATE INDEX prerolls_conversion ON prerolls(video_state, video_owner, seq);
 `)
+	// The stream description of the converted file, written when it is
+	// published, so a play queue describes the clip from stored data (#1691).
+	// Clips published before it are described by online work after listen.
+	store.RegisterAfter("prerolls_media", "prerolls_conversion")
+	store.Register("prerolls_media", 1, `
+ALTER TABLE prerolls ADD COLUMN media_json TEXT NOT NULL DEFAULT '';
+`)
 	// A purged viewer's pre-roll plays go with them; a merged viewer keeps
 	// the frequency history of both.
 	store.RegisterViewerTable("prerolls", "prerolls_plays", "viewer_id", store.ViewerMergeUnion)
@@ -137,7 +145,7 @@ CREATE INDEX prerolls_seen_titles_title ON prerolls_seen_titles(rating_key);
 	})
 }
 
-const prerollCols = `seq,id,name,enabled,rules_json,frequency_json,priority,play_order,video_state,video_problem,video_source,source_path,duration_ms,width,height,bitrate_kbps,size_bytes,created_at,updated_at,video_generation,thumb_ready,video_owner`
+const prerollCols = `seq,id,name,enabled,rules_json,frequency_json,priority,play_order,video_state,video_problem,video_source,source_path,duration_ms,width,height,bitrate_kbps,size_bytes,created_at,updated_at,video_generation,thumb_ready,video_owner,media_json`
 
 type scanner interface{ Scan(...any) error }
 
@@ -148,7 +156,7 @@ func scanPreroll(row scanner) (Preroll, error) {
 	var created, updated int64
 	if err := row.Scan(&p.seq, &p.ID, &p.Name, &enabled, &rules, &freq, &p.Priority, &p.Order,
 		&p.Video.State, &p.Video.Problem, &p.Video.Source, &p.sourcePath, &p.Video.DurationMs,
-		&p.Video.Width, &p.Video.Height, &p.bitrate, &p.sizeBytes, &created, &updated, &p.generation, &thumbReady, &p.owner); err != nil {
+		&p.Video.Width, &p.Video.Height, &p.bitrate, &p.sizeBytes, &created, &updated, &p.generation, &thumbReady, &p.owner, &p.media); err != nil {
 		return Preroll{}, err
 	}
 	p.Enabled = enabled != 0
@@ -181,7 +189,15 @@ func newPublicID() string {
 }
 
 func (s *Service) loadAll(ctx context.Context) ([]Preroll, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+prerollCols+` FROM prerolls ORDER BY priority DESC, seq`)
+	return s.loadPrerolls(ctx, `SELECT `+prerollCols+` FROM prerolls ORDER BY priority DESC, seq`)
+}
+
+func (s *Service) loadReady(ctx context.Context) ([]Preroll, error) {
+	return s.loadPrerolls(ctx, `SELECT `+prerollCols+` FROM prerolls WHERE enabled<>0 AND video_state=? ORDER BY priority DESC, seq`, StateReady)
+}
+
+func (s *Service) loadPrerolls(ctx context.Context, query string, args ...any) ([]Preroll, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -259,12 +275,21 @@ type videoUpdate struct {
 	durationMs                         int64
 	width, height, bitrate             int
 	size                               int64
+	info                               *core.MediaInfo // probe of the converted file
+}
+
+// media is the stored stream description of a ready clip, "" otherwise.
+func (v videoUpdate) media() string {
+	if v.state != StateReady {
+		return ""
+	}
+	return encodeClipMedia(v.info)
 }
 
 func (s *Service) setVideo(ctx context.Context, seq int64, v videoUpdate) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE prerolls SET video_state=?,video_problem=?,video_source=?,source_path=?,
-		duration_ms=?,width=?,height=?,bitrate_kbps=?,size_bytes=?,updated_at=? WHERE seq=?`,
-		v.state, v.problem, v.source, v.sourcePath, v.durationMs, v.width, v.height, v.bitrate, v.size, s.now().UnixNano(), seq)
+		duration_ms=?,width=?,height=?,bitrate_kbps=?,size_bytes=?,media_json=?,updated_at=? WHERE seq=?`,
+		v.state, v.problem, v.source, v.sourcePath, v.durationMs, v.width, v.height, v.bitrate, v.size, v.media(), s.now().UnixNano(), seq)
 	s.invalidate()
 	return err
 }

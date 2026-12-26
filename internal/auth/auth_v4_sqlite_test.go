@@ -21,7 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// Frozen delivered registry from thr_42ixw28kzm commit afdcb3f7.
+// Frozen delivered registry from commit afdcb3f7.
 // schema.sql is that commit's extracted 9503 migrations, not a database this binary wrote.
 const delivered9503SchemaSHA = "a7448e985f863e8ea98668764568645786cd849c6d021a7b7edce27c0faf3346"
 const delivered9503Commit = "9503ece9d544e5f111f2afa531e87a2c3ad0e6c1"
@@ -59,8 +59,10 @@ func TestSQLiteAuthV4PreservesDeliveredSessions(t *testing.T) {
 	if after.token != 1 || after.delegation != 1 {
 		t.Fatalf("token %d delegation %d", after.token, after.delegation)
 	}
-	if after.authVersion != 13 || after.sessionVersion != 1 {
-		t.Fatalf("versions auth=%d sessions=%d", after.authVersion, after.sessionVersion)
+	// Opening the historical fixture applies every currently shipped auth migration.
+	wantAuth := store.KnownMigrations()["auth"]
+	if after.authVersion != wantAuth || after.sessionVersion != 1 {
+		t.Fatalf("versions auth=%d (want %d) sessions=%d (want 1)", after.authVersion, wantAuth, after.sessionVersion)
 	}
 	var fkParent, onDelete string
 	if err := db.QueryRowContext(ctx, `SELECT "table", on_delete FROM pragma_foreign_key_list('auth_sessions')`).Scan(&fkParent, &onDelete); err != nil {

@@ -39,31 +39,25 @@ func (i *instance) collectionCatalogs(r *http.Request, viewer *frontend.Viewer, 
 }
 
 func (i *instance) readCollectionCatalogs(r *http.Request, viewer *frontend.Viewer, device frontend.Device) ([]any, error) {
-	const limit = 100
-	var catalogs []any
-	query := frontend.CollectionQuery{AuthoredOnly: true, ServerOnly: true, NoTotal: true, Limit: limit}
-	for {
-		page, err := i.host.Experience.Collections(r.Context(), viewer, device, query)
-		if err != nil {
-			return nil, err
-		}
-		for _, col := range page.Items {
-			if col.Key.Kind() != frontend.KindSmart || col.Key.IsEphemeral() || col.OwnerUserID != 0 {
-				continue
-			}
-			typ := "movie"
-			if col.Type == frontend.TypeShow {
-				typ = "series"
-			}
-			catalogs = append(catalogs, map[string]any{
-				"type": typ, "id": collectionCatalogPrefix + col.Key.String(), "name": col.Title,
-				"extra": []any{map[string]any{"name": "skip"}},
-			})
-		}
-		query.Offset += len(page.Items)
-		if len(page.Items) < limit || query.Offset > page.Total {
-			return catalogs, nil
-		}
-		query.Revision = page.Revision
+	// The manifest lists every collection: one pass over them all, so its
+	// reads do not grow with how many collections the server has.
+	page, err := i.host.Experience.Collections(r.Context(), viewer, device, frontend.CollectionQuery{AuthoredOnly: true, ServerOnly: true, All: true, NamesOnly: true})
+	if err != nil {
+		return nil, err
 	}
+	catalogs := make([]any, 0, len(page.Items))
+	for _, col := range page.Items {
+		if col.Key.Kind() != frontend.KindSmart || col.Key.IsEphemeral() || col.OwnerUserID != 0 {
+			continue
+		}
+		typ := "movie"
+		if col.Type == frontend.TypeShow {
+			typ = "series"
+		}
+		catalogs = append(catalogs, map[string]any{
+			"type": typ, "id": collectionCatalogPrefix + col.Key.String(), "name": col.Title,
+			"extra": []any{map[string]any{"name": "skip"}},
+		})
+	}
+	return catalogs, nil
 }

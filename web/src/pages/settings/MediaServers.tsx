@@ -43,12 +43,22 @@ interface Explanation {
   cause: string;
   held: number;
   aired: number;
+  unreachableSince?: number;
+  serverName?: string;
 }
 
 function explanationText(answer: Explanation, app: string) {
   switch (answer.cause) {
     case "held":
-      return t("Hidden from {app} apps. Viewers can finish titles they started on Ether.", { app });
+      return t("Hidden from {app} apps. Viewers can finish what they are watching now.", { app });
+    case "server_offline":
+      return t(
+        "Ether has been unable to reach {server} since {time}. Ether’s copy is available again.",
+        {
+          server: answer.serverName || t("your server"),
+          time: formatDateTime(new Date((answer.unreachableSince ?? 0) * 1000)),
+        },
+      );
     case "missing_episodes":
       return t("Still showing. This server has {held} of {aired} aired episodes.", {
         held: answer.held,

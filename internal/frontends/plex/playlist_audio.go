@@ -166,7 +166,7 @@ func (s *Server) writePluginPlaylistItems(w http.ResponseWriter, r *http.Request
 		writeHTTPError(w, status)
 		return
 	}
-	tracks, err := s.pluginPlaylistTracks(ctx, pr, parent.Key)
+	tracks, err := s.pluginPlaylistTracks(frontend.WithExactListingTotal(ctx), pr, parent.Key)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return

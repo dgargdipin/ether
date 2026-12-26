@@ -18,10 +18,12 @@ import uuid
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--container-id', required=True)
 p.add_argument('--fault', choices=['pause', 'stop'], required=True)
-p.add_argument('--machine', default='gpu-workstation', choices=['gpu-workstation'])
+p.add_argument('--machine', default=os.environ.get('ETHER_LAB_REMOTE_MACHINE'),
+               help='BB machine that runs the node (default: ETHER_LAB_REMOTE_MACHINE)')
 p.add_argument('--output', type=Path)
 p.add_argument('verifier', nargs=argparse.REMAINDER)
 a = p.parse_args()
+if not a.machine: p.error('--machine or ETHER_LAB_REMOTE_MACHINE required')
 if not re.fullmatch('[a-f0-9]{64}', a.container_id): p.error('exact captured ID required')
 if a.verifier[:1] == ['--']: a.verifier.pop(0)
 if not a.verifier: p.error('local verifier argv required')

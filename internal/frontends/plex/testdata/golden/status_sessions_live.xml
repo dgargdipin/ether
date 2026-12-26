@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer size="1">
+<Video ratingKey="LIVE-SESSION" key="/livetv/sessions/LIVE-SESSION" guid="plex://livetv/session/LIVE-SESSION" type="clip" title="Owner programme" summary="Owner-supplied guide" viewOffset="5000" thumb="/tv.plex.providers.epg.xmltv:1/artwork/CHANNEL-1792321200000/still" art="/livetv/channels/CHANNEL/logo.png" sessionKey="LIVE-KEY" live="1" genuineMediaAnalysis="1">
+<Media uuid="LIVE-SESSION" origin="livetv" beginsAt="1792324800" channelIdentifier="CHANNEL" channelTitle="Owner channel" channelCallSign="Owner channel" channelVcn="7" channelThumb="/livetv/channels/CHANNEL/logo.png" channelArt="/livetv/channels/CHANNEL/logo.png" onAir="1" id="ID" bitrate="7600" width="1920" height="1080" aspectRatio="1.78" audioChannels="6" audioCodec="eac3" videoCodec="h264" videoResolution="1080" container="mpegts" videoFrameRate="24p" videoProfile="high" protocol="hls" hasVoiceActivity="0">
+<Part id="ID" key="/livetv/sessions/LIVE-SESSION/0/index.m3u8" container="mpegts" protocol="hls" decision="transcode">
+<Stream id="ID" streamType="1" codec="h264" index="0" bitrate="7000" bitDepth="8" chromaSubsampling="4:2:0" codedHeight="1088" frameRate="23.976" height="1080" profile="high" width="1920" displayTitle="1080p (H.264)" extendedDisplayTitle="1080p (H.264)" />
+<Stream id="ID" streamType="2" canNormalizeLoudness="0" selected="1" default="1" codec="eac3" index="1" channels="6" bitrate="640" language="English" languageTag="en" languageCode="eng" audioChannelLayout="5.1(side)" samplingRate="48000" displayTitle="English (EAC3 5.1)" extendedDisplayTitle="English (EAC3 5.1)" />
+<Stream id="ID" streamType="2" canNormalizeLoudness="0" codec="aac" index="2" channels="2" bitrate="128" language="Français" languageTag="fr" languageCode="fra" samplingRate="48000" displayTitle="Français (AAC Stereo)" extendedDisplayTitle="Français (AAC Stereo)" />
+<Stream id="ID" streamType="3" canAutoSync="0" codec="srt" index="3" language="English" languageTag="en" languageCode="eng" displayTitle="English (SRT)" extendedDisplayTitle="English (SRT)" />
+<Stream id="ID" streamType="3" canAutoSync="0" codec="srt" key="/library/streams/1726900505" language="Español" languageTag="es" languageCode="spa" format="srt" displayTitle="Español (SRT External)" extendedDisplayTitle="Español (SRT External)" external="1" transient="0" />
+</Part>
+</Media>
+<User id="ID" title="Owner" />
+<Player address="192.168.1.50" device="Apple TV" machineIdentifier="client-1" platform="tvOS" product="Plex for Apple TV" profile="tvOS" state="playing" title="Living Room" version="2026.20.0" local="1" relayed="0" secure="0" userID="1" />
+<Session id="LIVE-SESSION" bandwidth="7980" location="lan" />
+<TranscodeSession key="/transcode/sessions/LIVE-SESSION" throttled="0" complete="0" progress="0" context="streaming" sourceVideoCodec="h264" sourceAudioCodec="eac3" videoDecision="copy" audioDecision="copy" protocol="hls" container="mpegts" videoCodec="h264" audioCodec="eac3" audioChannels="6" width="1920" height="1080" transcodeHwRequested="0" />
+</Video>
+</MediaContainer>

@@ -12,7 +12,7 @@ import (
 
 func TestSurfaceLibraryActivityUsesCatalogAndWatchState(t *testing.T) {
 	ctx := context.Background()
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true})
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 831, Username: "owner"}, "owner-token"); err != nil {
 		t.Fatal(err)
 	}
@@ -41,9 +41,7 @@ func TestSurfaceLibraryActivityUsesCatalogAndWatchState(t *testing.T) {
 	if err = a.state.Progress(ctx, viewer.ID, tooEarly.Key, 30*time.Second, 97*time.Minute, "paused"); err != nil {
 		t.Fatal(err)
 	}
-	availability := a.availability
-	a.availability = nil
-	t.Cleanup(func() { a.availability = availability })
+
 	experience, err := a.newSurfaceExperience("jellyfin")
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +69,7 @@ func TestSurfaceLibraryActivityUsesCatalogAndWatchState(t *testing.T) {
 
 func TestSurfaceLatestTVUsesAiredEpisodeDates(t *testing.T) {
 	ctx := context.Background()
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true})
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 832, Username: "owner"}, "owner-token"); err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +86,7 @@ func TestSurfaceLatestTVUsesAiredEpisodeDates(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	availability := a.availability
-	a.availability = nil
-	t.Cleanup(func() { a.availability = availability })
+
 	experience, err := a.newSurfaceExperience("jellyfin")
 	if err != nil {
 		t.Fatal(err)

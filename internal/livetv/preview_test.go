@@ -12,6 +12,55 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestBroadcastOpeningReadsCommittedChannelBeforeLineupRefresh(t *testing.T) {
+	ctx := t.Context()
+	s := testService(t, Options{})
+	channel, err := s.SaveChannel(ctx, testChannel())
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := core.User{ID: 1, IsOwner: true}
+	ss := &session{info: SessionInfo{Channel: channel}, user: viewer}
+
+	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	tags := []any{(*broadcastPolicyTag)(nil)}
+	opening, err := s.readBroadcastPolicy(ctx, ss, &viewer, true)
+	if err != nil || !s.broadcastTagsAllowed(opening, ss, tags) {
+		t.Fatalf("a lineup revision alone blocked an enabled channel: %v", err)
+	}
+
+	// Another node can commit a channel edit without publishing this node's
+	// in-memory lineup. Keep that gap open while the new tune reads policy.
+	channel.Enabled = false
+	raw, err := marshalStoredChannel(channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=?`, raw, channel.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	opening, err = s.readBroadcastPolicy(ctx, ss, &viewer, true)
+	if err != nil {
+		t.Fatalf("cold tune could not check the committed channel: %v", err)
+	}
+	if s.broadcastTagsAllowed(opening, ss, tags) {
+		t.Fatal("cold tune used the stale enabled channel")
+	}
+}
+
 func TestOwnerPreviewPlaysThroughTheOwnerAPI(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -77,5 +126,44 @@ func TestOwnerPreviewPlaysThroughTheOwnerAPI(t *testing.T) {
 	}
 	if rec := get("/" + p.Playlist); rec.Code == 200 {
 		t.Fatal("stopped preview still serves its playlist")
+	}
+}
+
+func TestOwnerPreviewExplainsDisabledChannel(t *testing.T) {
+	s := testService(t, Options{})
+	c, err := s.SaveChannel(context.Background(), Channel{Name: "Disabled", Number: "1", Kind: "iptv", StreamURL: "https://example.invalid/live.ts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		language, want string
+	}{
+		{"en", "This channel is off air. Enable “On air”"},
+		{"fr-CA,fr;q=0.9,en;q=0.8", "Cette chaîne n’est pas à l’antenne. Activez « À l’antenne »"},
+	} {
+		req := httptest.NewRequest("POST", "/channels/"+c.ID+"/play", nil)
+		req.Header.Set("Accept-Language", tc.language)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) || strings.Contains(rec.Body.String(), "example.invalid") {
+			t.Fatalf("disabled preview for %s: %d %s", tc.language, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestPreviewProbeErrorsDescribeStageWithoutProviderData(t *testing.T) {
+	for _, tc := range []struct {
+		stage string
+		err   error
+		want  string
+	}{
+		{"input_sniff", context.DeadlineExceeded, "start of the stream"},
+		{"probe", context.DeadlineExceeded, "took too long"},
+		{"probe", fmt.Errorf("secret-provider-url"), "could not identify"},
+	} {
+		msg := Diagnose(tc.stage, tc.err).Error()
+		if !strings.Contains(msg, tc.want) || strings.Contains(msg, "secret") {
+			t.Fatalf("unexpected message: %s", msg)
+		}
 	}
 }

@@ -35,16 +35,12 @@ vi.mock("./CodeStudio", () => ({
     source,
     onChange,
     onFile,
-    onSave,
-    saving,
   }: {
     preview: ReactNode;
     file: string;
     source: string;
     onChange: (value: string) => void;
     onFile: (file: string) => void;
-    onSave: () => void;
-    saving: boolean;
   }) => (
     <div>
       Code editor
@@ -55,9 +51,6 @@ vi.mock("./CodeStudio", () => ({
         value={source}
         onChange={(e) => onChange(e.currentTarget.value)}
       />
-      <button disabled={saving} onClick={onSave}>
-        Save draft
-      </button>
       {preview}
     </div>
   ),
@@ -341,7 +334,7 @@ it("keeps unsaved files and carries a Live search toggle into the next editor sa
     JSON.parse(manifest("Saved name", true)),
   );
 
-  fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save and run" }));
   await waitFor(() => expect(writes).toHaveLength(2));
   expect(writes[1]!["src/plugin.ts"]).toBe("unsaved plugin code");
   expect(JSON.parse(writes[1]!["manifest.json"]!)).toEqual(

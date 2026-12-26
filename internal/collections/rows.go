@@ -2,6 +2,9 @@ package collections
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -50,10 +53,6 @@ func rowPageKeys(keys []core.RatingKey, mediaType string) ([]core.RatingKey, boo
 	return out, dropped
 }
 
-// homeIndexWait bounds how long a page waits for the catalogue index's
-// first build before it serves a live row from its last build.
-const homeIndexWait = 300 * time.Millisecond
-
 // homeRowWait bounds how long a single collection row may block a page's
 // row assembly before its build finishes in the background.
 const homeRowWait = 500 * time.Millisecond
@@ -71,28 +70,61 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 	if err != nil {
 		return nil, err
 	}
+	return s.layoutStoredRow(ctx, user, row)
+}
+
+// LayoutMaterializedRow serves complete, scheduled membership directly. Live
+// and partial collections still use the placed-row refresh path, which can
+// do source work that a client read cannot do.
+func (s *Service) LayoutMaterializedRow(ctx context.Context, user *core.User, id string) (*core.CollectionRow, bool) {
+	if strings.HasPrefix(id, "plugin:") {
+		return nil, false
+	}
+	row, err := s.rowByID(ctx, id)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, true
+	}
+	if err != nil || row.spec.Refresh == RefreshLive || row.partialBuild || row.lastBuilt.IsZero() || row.buildHash == "" {
+		return nil, false
+	}
+	if _, dynamic := etherSource(row.spec); dynamic || rowNeedsPluginServing(row.spec) {
+		return nil, false
+	}
+	if !visible(row, user) {
+		return nil, true
+	}
+	out, err := s.layoutStoredRow(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), user, row)
+	return out, err == nil
+}
+
+func (s *Service) layoutStoredRow(ctx context.Context, user *core.User, row *specRow) (*core.CollectionRow, error) {
 	if !visible(row, user) {
 		return nil, core.ErrNotFound
 	}
-	rctx, rcancel := context.WithTimeout(ctx, homeRowWait)
-	// A live row is evaluated on request, but a page does not wait out the
-	// catalogue index's first build (it reads the whole catalogue): past
-	// homeIndexWait it serves the row's last build until the index is ready.
-	live := true
-	if row.spec.Refresh == RefreshLive {
-		live = s.idx.readyWithin(ctx, homeIndexWait) != nil
-	}
-	keys, err := s.serve(rctx, row, user, live)
-	rcancel()
+	keys, err := s.layoutRowKeys(ctx, user, row, false)
 	if err != nil {
 		return nil, err
 	}
+	return buildLayoutRow(ctx, row, keys, func(ctx context.Context, keys []core.RatingKey) ([]core.Title, error) {
+		return s.memberTitles(ctx, keys, false)
+	})
+}
+
+func (s *Service) layoutRowKeys(ctx context.Context, user *core.User, row *specRow, wholePool bool) ([]core.RatingKey, error) {
+	rctx, rcancel := context.WithTimeout(ctx, homeRowWait)
+	defer rcancel()
+	_, hasScopes := core.CollectionRowScopesFrom(ctx)
+	if !wholePool && core.PublishedCollectionReads(ctx) && !hasScopes && s.plainMemberViewer(user) && s.plainPersistedMembers(row) {
+		return s.mirror.CollectionMemberPrefix(rctx, row.id, rowItems+1)
+	}
+	return s.serve(rctx, row, user, !core.PublishedCollectionReads(ctx))
+}
+
+func buildLayoutRow(ctx context.Context, row *specRow, keys []core.RatingKey, load func(context.Context, []core.RatingKey) ([]core.Title, error)) (*core.CollectionRow, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	items, scoped, more, err := layoutRowTitles(ctx, keys, row.spec.MediaType, func(ctx context.Context, keys []core.RatingKey) ([]core.Title, error) {
-		return s.memberTitles(ctx, keys, false)
-	})
+	items, scoped, more, err := layoutRowTitles(ctx, keys, row.spec.MediaType, load)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +140,64 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 		}
 	}
 	return &core.CollectionRow{Hub: hub, CollectionID: row.publicID(), Scoped: scoped}, nil
+}
+
+// LayoutUnwatchedHomeRow selects a curated Home row from its published pool
+// before applying the shelf window. The second return value distinguishes a
+// fully watched row from one that should keep its ordinary layout.
+func (s *Service) LayoutUnwatchedHomeRow(ctx context.Context, user *core.User, id string, watched core.TitleWatchLookup) (*core.CollectionRow, bool, error) {
+	if user == nil || user.ID <= 0 || watched == nil || strings.HasPrefix(id, "plugin:") {
+		return nil, false, nil
+	}
+	row, err := s.rowByID(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	template := homeQualityDraft(row.spec.TemplateID)
+	if !visible(row, user) || template == nil || row.spec.MediaType != template.MediaType || row.lastBuilt.IsZero() {
+		return nil, false, nil
+	}
+	ctx, cancel := context.WithTimeout(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), homeRowWait)
+	defer cancel()
+	keys, err := s.layoutRowKeys(ctx, user, row, true)
+	if err != nil || len(keys) == 0 {
+		return nil, false, err
+	}
+	_, scoped := core.CollectionRowScopesFrom(ctx)
+	const watchBatch = 2 * rowItems
+	unwatched := make([]core.RatingKey, 0, min(len(keys), watchBatch))
+	selected := make(map[core.RatingKey]core.Title, cap(unwatched))
+	for from := 0; from < len(keys); from += watchBatch {
+		// The common case needs one batch. Keep walking when the viewer
+		// has watched its leading titles or a library may match later keys.
+		titles, err := s.memberTitles(ctx, keys[from:min(from+watchBatch, len(keys))], false)
+		if err != nil {
+			return nil, false, err
+		}
+		seen, err := watched(ctx, user, titles)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, title := range titles {
+			if !seen[title.Key] {
+				unwatched = append(unwatched, title.Key)
+				selected[title.Key] = title
+			}
+		}
+		if !scoped && len(unwatched) > rowItems {
+			break
+		}
+	}
+	out, err := buildLayoutRow(ctx, row, unwatched, func(_ context.Context, keys []core.RatingKey) ([]core.Title, error) {
+		return titlesForRowKeys(keys, selected), nil
+	})
+	return out, err == nil, err
+}
+
+// LayoutPublishedRow reads an already materialized collection without
+// waiting for the collection index or starting its refresh.
+func (s *Service) LayoutPublishedRow(ctx context.Context, user *core.User, hc core.HubContext, id string) (*core.CollectionRow, error) {
+	return s.LayoutRow(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), user, hc, id)
 }
 
 // layoutRowTitles hydrates the union of the windows requested by the page.
@@ -164,4 +254,20 @@ func titlesForRowKeys(keys []core.RatingKey, byKey map[core.RatingKey]core.Title
 		}
 	}
 	return out
+}
+
+// LayoutRowInputRevision identifies the saved definition and its access
+// policy. It does not evaluate rules or open a source.
+func (s *Service) LayoutRowInputRevision(ctx context.Context, user *core.User, id string) (string, error) {
+	if strings.HasPrefix(id, "plugin:") {
+		return id, nil
+	}
+	row, err := s.rowByID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !visible(row, user) {
+		return "", core.ErrNotFound
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(row.rawSpec))), nil
 }

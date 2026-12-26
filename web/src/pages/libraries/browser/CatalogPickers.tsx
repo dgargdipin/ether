@@ -146,7 +146,7 @@ export function CatalogPickers({
         setting="language"
         title={t("Language")}
         control={
-          <div className="w-56">
+          <div className="w-full sm:w-56">
             <SearchSelect
               value={lang}
               onChange={(v) => onChange("language", v)}
@@ -162,7 +162,7 @@ export function CatalogPickers({
         setting="region"
         title={t("Region")}
         control={
-          <div className="w-56">
+          <div className="w-full sm:w-56">
             <SearchSelect
               value={regionCode}
               onChange={(v) => onChange("region", v)}
@@ -178,7 +178,7 @@ export function CatalogPickers({
         setting="refreshInterval"
         title={t("Refresh every")}
         control={
-          <div className="w-48">
+          <div className="w-full sm:w-48">
             <SearchSelect
               value={refreshValue}
               onChange={(v) => onChange("refreshInterval", v)}

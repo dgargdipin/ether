@@ -3,6 +3,7 @@ package plex
 import (
 	"bytes"
 	"context"
+	"errors"
 	"html"
 	"net/http"
 	"regexp"
@@ -70,7 +71,7 @@ func (s *Server) refuseCapability(w http.ResponseWriter, r *http.Request) bool {
 	if !FromContext(r.Context()).Capability {
 		return false
 	}
-	writeHTTPError(w, http.StatusUnauthorized)
+	refusePlexSignIn(w, r)
 	return true
 }
 
@@ -84,6 +85,33 @@ func (s *Server) activeViewer(ctx context.Context, id int64) *frontend.User {
 		return u
 	}
 	return nil
+}
+
+func (s *Server) confirmMediaViewer(ctx context.Context, u *frontend.User, remote bool) *frontend.User {
+	policy := s.policy()
+	if source, ok := policy.(frontend.UserPolicySource); ok {
+		u = source.UserPolicy(u)
+	}
+	if u == nil {
+		return nil
+	}
+	now := s.now()
+	if fresh, ok := policy.(frontend.PlaybackConfirmationPolicy); ok {
+		confirmed, err := fresh.ConfirmPlayback(ctx, u, remote, now)
+		if err == nil {
+			if confirmed == nil || confirmed.ID != u.ID {
+				return nil
+			}
+			return confirmed
+		}
+		if !errors.Is(err, frontend.ErrPolicyUnconfirmed) {
+			return nil
+		}
+	}
+	if access, ok := policy.(frontend.PlaybackAccessPolicy); ok && !access.CanPlay(u, remote, now) {
+		return nil
+	}
+	return u
 }
 
 // Native media loaders often discard Plex headers. An independent, random
@@ -100,7 +128,7 @@ func (s *Server) authenticateStreamGrant(r *http.Request, pr *Request) bool {
 	if id == "" {
 		return false
 	}
-	e, ok := s.transcodes.get(id)
+	e, ok := s.readRestartableTranscode(r, id)
 	if !ok || e.localOnly {
 		return false
 	}
@@ -108,10 +136,8 @@ func (s *Server) authenticateStreamGrant(r *http.Request, pr *Request) bool {
 	if !ok {
 		return false
 	}
-	if policy, ok := s.policy().(frontend.UserPolicySource); ok {
-		u = policy.UserPolicy(u)
-	}
-	if policy, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !policy.CanPlay(u, pr.ClientCaps(0).Remote, s.now()) {
+	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	if u == nil {
 		return false
 	}
 
@@ -132,7 +158,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 		return false
 	}
 	if id := transcodeSessionID(r.URL.Path); id != "" {
-		_, _ = s.transcodes.get(id)
+		_, _ = s.readRestartableTranscode(r, id)
 	}
 	cap, ok := s.readCaps.lookup(readCapFrom(r))
 	if !ok {
@@ -145,7 +171,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 	if pr.ClientID == "" || cap.clientID == "" || pr.ClientID != cap.clientID {
 		return false
 	}
-	e, ok := s.transcodes.get(cap.sessionID)
+	e, ok := s.readRestartableTranscode(r, cap.sessionID)
 	if !ok || e.localOnly || !e.started || e.userID != cap.userID || e.clientID != cap.clientID || e.key != cap.key {
 		return false
 	}
@@ -153,10 +179,8 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 	if u == nil {
 		return false
 	}
-	if policy, ok := s.policy().(frontend.UserPolicySource); ok {
-		u = policy.UserPolicy(u)
-	}
-	if policy, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !policy.CanPlay(u, pr.ClientCaps(0).Remote, s.now()) {
+	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	if u == nil {
 		return false
 	}
 	pr.User = u
@@ -288,10 +312,8 @@ func (s *Server) authenticateManifestRefetch(r *http.Request, pr *Request) (*htt
 	if u == nil {
 		return nil, false
 	}
-	if policy, ok := s.policy().(frontend.UserPolicySource); ok {
-		u = policy.UserPolicy(u)
-	}
-	if policy, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !policy.CanPlay(u, pr.ClientCaps(0).Remote, s.now()) {
+	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	if u == nil {
 		return nil, false
 	}
 	pr.User = u

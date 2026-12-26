@@ -24,9 +24,8 @@ non-private callers with zero retain existing config-driven behavior.
 Validation combines fake-runner all-index resume/playlist/command invariants with
 configuration drift, bounded request rejection, negotiated wire transport,
 durable admission round-trip and a fake cluster encoder-loss replacement case.
-The existing 36/36 local SIGKILL media proof is archived at
-`/data/bb/thread-storage/thr_i22bncjuty/{REPORT.md,final-matrix.json}`; it is not a
-cluster acceptance result for this change.
+The 36/36 local SIGKILL media proof is not a cluster acceptance result for this
+change.
 
 After the next coordinated build, the smallest cluster gate is one immutable
 local HTTP-range fixture (at least 29 seconds, CFR H264 + AAC), software H264

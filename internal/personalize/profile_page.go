@@ -77,6 +77,9 @@ func (e *Engine) ViewerRowTitle(ctx context.Context, viewer *core.User, id strin
 	if title != "" {
 		return kind, title
 	}
+	if strings.HasPrefix(kind, "plugin:") {
+		return kind, e.pluginListTitle(kind, "")
+	}
 	if source, ok := e.sourceInfo(kind); ok {
 		return kind, source.Title
 	}

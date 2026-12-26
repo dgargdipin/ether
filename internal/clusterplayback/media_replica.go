@@ -25,6 +25,13 @@ func readOperation(op string) bool {
 // Media replicas observe execution authority only. They never elect, renew,
 // reserve, stop or manufacture ownership to read an already admitted encoder.
 func (r *Runtime) NeutralMediaCurrent(ctx context.Context, id string) bool {
+	if r.hasActiveLocalFallback(id) {
+		if r.o.DB == nil {
+			return true
+		}
+		var stopped int
+		return r.o.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusterplayback_neutral_stops WHERE session=?`, id).Scan(&stopped) == nil && stopped == 0
+	}
 	route, err := r.route(ctx, id)
 	if err != nil || r.deliveryAuthority(ctx, route) != nil {
 		return false

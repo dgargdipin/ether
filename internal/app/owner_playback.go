@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // Owner status presents one row per viewer, including passthrough IPTV.
@@ -17,25 +18,51 @@ type ownerPlayback struct {
 	app *App
 }
 
-func (p ownerPlayback) Sessions() []*core.PlaySession {
-	out := p.localSessions()
+// Sessions lists every node's visible sessions for a request.
+func (p ownerPlayback) Sessions(ctx context.Context) []*core.PlaySession {
+	return p.sessionsWhere(ctx, core.SessionVisible)
+}
+
+// frontendActivitySessions shares one source snapshot across the native and
+// projected protocol views of the same request.
+func (a *App) frontendActivitySessions(ctx context.Context) []*core.PlaySession {
+	rows, _ := reqmemo.Do(ctx, "frontend:activity-sessions", func() ([]*core.PlaySession, error) {
+		return (ownerPlayback{Playback: a.playback, app: a}).Sessions(ctx), nil
+	})
+	return rows
+}
+
+func (p ownerPlayback) consoleSessions(ctx context.Context) []*core.PlaySession {
+	return p.sessionsWhere(ctx, core.SessionConsoleVisible)
+}
+
+// sessionsWhere is this node's sessions plus the other nodes' ones. The
+// shared session registry is the one source for other nodes, a placed Live
+// TV node included: that node writes each viewing unit there under its own
+// node ID. Asking the Live TV node for its viewers as well listed every
+// placed stream twice and doubled every count built on this list (#1740).
+func (p ownerPlayback) sessionsWhere(ctx context.Context, keep func(*core.PlaySession) bool) []*core.PlaySession {
+	out := p.localSessionsWhere(keep)
 	// Other cluster nodes' streams (nil on a standalone server).
 	if p.app != nil && p.app.playback != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 		for _, s := range p.app.playback.RemoteSessions(ctx) {
-			if core.SessionVisible(s) {
+			if keep(s) {
 				out = append(out, s)
 			}
 		}
-		cancel()
 	}
 	return out
 }
 
 // activeSessions returns only actively playing sessions under the shared
-// liveness rule (excluding paused, starting/abandoned, idle, and stopped).
-func (p ownerPlayback) activeSessions() []*core.PlaySession {
-	all := p.Sessions()
+// liveness rule (excluding paused, away, starting/abandoned, idle, and stopped).
+func (p ownerPlayback) activeSessions(ctx context.Context) []*core.PlaySession {
+	all := p.Sessions(ctx)
 	out := make([]*core.PlaySession, 0, len(all))
 	for _, s := range all {
 		if core.SessionActiveStream(s) && !liveProgrammeSource(s) {
@@ -58,9 +85,18 @@ func (p ownerPlayback) activeLocalSessions() []*core.PlaySession {
 }
 
 // localSessions is this node's share of Sessions: in-memory snapshots only,
-// no cluster calls, so the console stream can watch it cheaply. Both Overview
-// and Activity use the same liveness filter.
+// no cluster calls, excluding away sessions.
 func (p ownerPlayback) localSessions() []*core.PlaySession {
+	return p.localSessionsWhere(core.SessionVisible)
+}
+
+// localConsoleSessions includes non-expired away sessions so Overview and
+// Activity can render them outside the active Now Playing list.
+func (p ownerPlayback) localConsoleSessions() []*core.PlaySession {
+	return p.localSessionsWhere(core.SessionConsoleVisible)
+}
+
+func (p ownerPlayback) localSessionsWhere(keep func(*core.PlaySession) bool) []*core.PlaySession {
 	var live []*core.PlaySession
 	backends := []core.Playback{p.Playback}
 	if p.app != nil {
@@ -123,9 +159,30 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 				}
 				continue
 			}
+			if s != nil && liveProgrammeSource(s) {
+				continue // Ether reads for a channel: nobody pressed this
+			}
 			add(s)
 		}
 	}
+	if p.app != nil && p.app.stats != nil {
+		for _, resumed := range p.app.stats.RestartedSessions() {
+			matched := false
+			for _, row := range rows {
+				if row.UserID == resumed.UserID && row.Key == resumed.Key &&
+					row.Client.Protocol == resumed.Client.Protocol &&
+					(row.ClientID == resumed.ClientID || row.Client.ClientID == resumed.ClientID) &&
+					keep(row) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				add(resumed)
+			}
+		}
+	}
+
 	if p.app != nil && p.app.transcoder != nil {
 		for _, enc := range p.app.transcoder.ActiveMediaSessions() {
 			id := enc.ID
@@ -140,7 +197,7 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 			}
 			if i, ok := seen[id]; ok {
 				source := rows[i]
-				if !core.SessionPaused(source) && !core.SessionActiveStream(source) {
+				if !core.SessionPaused(source) && !core.SessionAway(source) && !core.SessionActiveStream(source) {
 					row := *source
 					row.PreparedOnly = false
 					row.Liveness = core.SessionLivenessPlaying
@@ -160,21 +217,21 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 	}
 	out := make([]*core.PlaySession, 0, len(rows))
 	for _, s := range rows {
-		if core.SessionVisible(s) {
+		if keep(s) {
 			out = append(out, s)
 		}
 	}
 	return out
 }
 
-// The programme's input is visible when it holds a slot of its own, but
-// restart gating tracks viewers rather than the broadcast decoder.
+// liveProgrammeSource reports Ether's own reading of a film for a channel. The
+// channel's viewers are listed; this is not one of them.
 func liveProgrammeSource(s *core.PlaySession) bool {
-	return strings.HasPrefix(s.ClientID, "channel-input/") || strings.HasPrefix(s.Client.ClientID, "channel-input/")
+	return core.IsChannelInput(s.ClientID) || core.IsChannelInput(s.Client.ClientID)
 }
 
-func (p ownerPlayback) Session(id string) (*core.PlaySession, bool) {
-	for _, s := range p.Sessions() {
+func (p ownerPlayback) Session(ctx context.Context, id string) (*core.PlaySession, bool) {
+	for _, s := range p.consoleSessions(ctx) {
 		if s.ID == id {
 			return s, true
 		}
@@ -204,7 +261,7 @@ func (a *App) terminateSession(ctx context.Context, id, actor, reason, message s
 		ctx = context.Background()
 	}
 	var viewerID int64
-	if ps, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(id); ok && ps != nil {
+	if ps, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(ctx, id); ok && ps != nil {
 		viewerID = ps.UserID
 	}
 	if a.frontends != nil {
@@ -215,7 +272,16 @@ func (a *App) terminateSession(ctx context.Context, id, actor, reason, message s
 	}
 	var stopErr error
 	stoppedLive := false
-	if a.livetv != nil {
+	if a.liveTVRemote() {
+		for _, s := range a.placedViewingSessions() {
+			if s.ID == id {
+				_, stopErr = callLiveTVWorker[any](ctx, a, "owner-stop", liveTVWorkRequest{ID: id})
+				stoppedLive = true
+				break
+			}
+		}
+	}
+	if a.livetv != nil && !stoppedLive {
 		for _, s := range a.livetv.ViewingSessions() {
 			if s.ID == id {
 				stopErr = a.livetv.Stop(ctx, id, &core.User{IsOwner: true})

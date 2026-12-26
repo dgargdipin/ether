@@ -162,7 +162,7 @@ func liveChannelEntries(channels []livetv.Channel, programmes []livetv.Programme
 		}
 		pair := byChannel[c.ID]
 		if p := pair.current; p != nil {
-			item := &frontend.RowProgramme{ID: p.ID, Title: p.Item.Title, Rating: p.Item.Rating, Start: p.Start, End: p.End, Item: p.Item.Key}
+			item := &frontend.RowProgramme{ID: p.ID, Title: p.Item.Title, Rating: p.Item.Rating, Summary: p.Item.Summary, Start: p.Start, End: p.End, Item: p.Item.Key}
 			if art != nil {
 				item.Images = art.ProgrammeImages(viewer, *p)
 				if len(item.Images) == 0 && c.Logo == "" && c.GuideID == "" && p.Item.Title != "" {
@@ -177,54 +177,4 @@ func liveChannelEntries(channels []livetv.Channel, programmes []livetv.Programme
 		out = append(out, frontend.RowEntry{Kind: frontend.RowEntryLiveChannel, LiveChannel: channel})
 	}
 	return out
-}
-
-// RecentPlaylists preserves source records for adapters that render item counts.
-func RecentPlaylists(ctx context.Context, viewer *core.User, source PlaylistRowSource, limit int) ([]core.Playlist, bool, error) {
-	ctx = core.WithCatalogViewer(ctx, viewer)
-	if viewer == nil || source == nil {
-		return nil, false, nil
-	}
-	list := source.List
-	if headers, ok := source.(interface {
-		ListHeaders(context.Context, int64) ([]core.Playlist, error)
-	}); ok {
-		// The cards never read the items.
-		list = headers.ListHeaders
-	}
-	playlists, err := list(ctx, viewer.ID)
-	if err != nil {
-		return nil, false, err
-	}
-	if len(playlists) == 0 {
-		return playlists, false, nil
-	}
-	sort.SliceStable(playlists, func(i, j int) bool { return playlists[i].UpdatedAt.After(playlists[j].UpdatedAt) })
-	more := len(playlists) > limit
-	if more {
-		playlists = playlists[:limit]
-	}
-	return playlists, more, nil
-}
-
-// PlaylistDuration uses cached runtimes and visits every member so a cache can
-// schedule missing titles. The total stays unknown until every runtime is known.
-func PlaylistDuration(items []core.RatingKey, get func(core.RatingKey) *core.Title) time.Duration {
-	if get == nil || len(items) == 0 || len(items) > 200 {
-		return 0
-	}
-	var total time.Duration
-	known := true
-	for _, key := range items {
-		title := get(key)
-		if title == nil || title.Runtime <= 0 {
-			known = false
-			continue
-		}
-		total += title.Runtime
-	}
-	if !known {
-		return 0
-	}
-	return total
 }

@@ -59,6 +59,21 @@ const script = fs.readFileSync(0, 'utf8');
   assert.equal(storage.has('jellyfin_credentials'), succeeds);
   if (!succeeds) assert.match(status.textContent, /could not finish/);
  }
+ for (const [hash, want] of [
+  ['#code=token&item=0123456789abcdef0123456789ABCDEF', 'https://player.example/jellyfin/web/#/details?id=0123456789abcdef0123456789ABCDEF&serverId=server'],
+  ['#code=token&item=../../evil', 'https://player.example/jellyfin/web/#/home.html'],
+ ]) {
+  let redirect;
+  await vm.runInNewContext(script, {
+   URL, URLSearchParams, TextEncoder, crypto: webcrypto,
+   localStorage: {getItem: () => undefined, setItem() {}},
+   document: {getElementById: () => ({})},
+   history: {replaceState() {}},
+   location: {origin: 'https://player.example', pathname: '/jellyfin/web/ether-signin', hash, replace: url => { redirect = url; }},
+   fetch: async () => ({ok: true, json: async () => ({Id: 'server', AccessToken: 'token'})}),
+  });
+  assert.equal(redirect, want);
+ }
 })().catch(err => { console.error(err); process.exitCode = 1; });
 `)
 	cmd.Stdin = strings.NewReader(script)

@@ -75,7 +75,7 @@ func (i *instance) catchUpCard(r *http.Request, token string, item frontend.Catc
 			}
 		}
 		i.paintCardArtwork(r, grants, card)
-		if still, ok := card["still_url"]; ok {
+		if still, ok := card["still_url"]; ok && card["poster_url"] == nil {
 			card["poster_url"] = still
 		}
 	}

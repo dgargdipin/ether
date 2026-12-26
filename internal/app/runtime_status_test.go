@@ -3,11 +3,15 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/clusterconfig"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/placement"
 )
@@ -146,18 +150,81 @@ func TestFullServerClusterNodePublishesReadiness(t *testing.T) {
 
 	member.clock = cluster.ClockStatus{Ready: false, Reason: "clock_skew", ClockSkew: 5 * time.Second, SampledAt: clockSampledAt}
 	d = a.nodeDiagnostics()
-	if !d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != "clock_skew" || d.Clock == nil || d.Clock.ClockSkew != 5*time.Second {
+	if !d.ReadyExisting || !d.AcceptingNew || d.ReadinessReason != "clock_skew" || d.Clock == nil || d.Clock.ClockSkew != 5*time.Second {
 		t.Fatalf("clock skew not reported: %+v", d)
 	}
 
 	member.clock = cluster.ClockStatus{Ready: false, Reason: "clock_skew", ClockSkew: -5 * time.Second, SampledAt: clockSampledAt}
 	d = a.nodeDiagnostics()
-	if !d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != "clock_skew" {
+	if !d.ReadyExisting || !d.AcceptingNew || d.ReadinessReason != "clock_skew" {
 		t.Fatalf("negative clock skew not reported: %+v", d)
 	}
 
 	a.serving.Store(false)
 	if d = a.nodeDiagnostics(); d.ReadyExisting || d.AcceptingNew {
 		t.Fatalf("stopped listener still reported ready: %+v", d)
+	}
+}
+
+// An auto-managed specialist never opens the full server's public listener,
+// so its Cluster status comes from its private runtime (#1726).
+func TestAutoManagedLiveTVSpecialistReportsPrivateReadiness(t *testing.T) {
+	solo := cluster.NewSolo(cluster.Local{Identity: cluster.Identity{NodeID: "livetv-node"}}, nil)
+	member := &clockedCluster{
+		Cluster: solo,
+		clock:   cluster.ClockStatus{Ready: true, BoundKnown: true, Bound: 2 * time.Second, ClockSkew: 5 * time.Millisecond, SampledAt: time.Now().UTC()},
+	}
+	p := &deploymentRuntime{autoManaged: true, settings: clusterconfig.Deployment{Roles: config.NodeRoles{config.RoleLiveTV}}}
+	a := &App{cluster: member, deployment: p, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	self := member.Self()
+
+	a.recordPrivateReadiness(privateReadinessSnapshot{reason: readinessPublication})
+	d := a.nodeDiagnostics()
+	if d == nil || d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != string(readinessPublication) {
+		t.Fatalf("specialist reported ready before its private runtime was: %+v", d)
+	}
+	if st := a.selfRuntimeSnapshot(self); st == nil || st.ReadyExisting || st.AcceptingNew {
+		t.Fatalf("specialist runtime snapshot reported ready before its private runtime was: %+v", st)
+	}
+
+	// Private readiness restored; the public listener stays closed.
+	p.ready.Store(true)
+	p.quotaOpen.Store(true)
+	a.recordPrivateReadiness(privateReadinessSnapshot{})
+	d = a.nodeDiagnostics()
+	if d == nil || !d.ReadyExisting || !d.AcceptingNew || d.Draining || d.ReadinessReason != "" || d.Clock == nil || !d.Clock.Ready {
+		t.Fatalf("ready specialist still shows a problem: %+v", d)
+	}
+	if st := a.selfRuntimeSnapshot(self); st == nil || !st.ReadyExisting || !st.AcceptingNew {
+		t.Fatalf("ready specialist runtime snapshot not ready: %+v", st)
+	}
+
+	a.draining.Store(true)
+	if d = a.nodeDiagnostics(); !d.ReadyExisting || d.AcceptingNew || !d.Draining {
+		t.Fatalf("drain confused reachability and admission: %+v", d)
+	}
+	a.draining.Store(false)
+
+	member.clock = cluster.ClockStatus{Ready: false, BoundKnown: true, Bound: 2 * time.Second, ClockSkew: 5 * time.Second, SampledAt: time.Now().UTC()}
+	if d = a.nodeDiagnostics(); !d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != "clock_skew" {
+		t.Fatalf("specialist clock gate not reported: %+v", d)
+	}
+
+	// An auto-managed full server still reports its public listener, whatever
+	// its optional private offload runtime says.
+	full := &deploymentRuntime{autoManaged: true, settings: clusterconfig.Deployment{Roles: config.NodeRoles{config.RoleServer, config.RoleSource, config.RoleTranscode, config.RoleDelivery, config.RoleBackground}}}
+	full.ready.Store(true)
+	full.quotaOpen.Store(true)
+	member.clock = cluster.ClockStatus{Ready: true, BoundKnown: true, Bound: 2 * time.Second, SampledAt: time.Now().UTC()}
+	b := &App{cluster: member, deployment: full}
+	if d = b.nodeDiagnostics(); d.ReadyExisting || d.AcceptingNew {
+		t.Fatalf("full server reported ready before its listener opened: %+v", d)
+	}
+	if b.selfRuntimeSnapshot(self) != nil {
+		t.Fatal("full server published its offload runtime as the node runtime")
+	}
+	b.serving.Store(true)
+	if d = b.nodeDiagnostics(); !d.ReadyExisting || !d.AcceptingNew {
+		t.Fatalf("serving full server not ready: %+v", d)
 	}
 }

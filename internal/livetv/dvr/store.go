@@ -33,6 +33,10 @@ CREATE TABLE livetv_dvr_leases(job_id TEXT PRIMARY KEY, holder TEXT NOT NULL, un
 	// Serialize recording requests from the same viewer across nodes.
 	store.Register(component, 5, `CREATE TABLE livetv_dvr_requests(user_id BIGINT PRIMARY KEY);`)
 	store.Register(component, 6, `ALTER TABLE livetv_dvr_leases ADD COLUMN generation TEXT NOT NULL DEFAULT '';`)
+	store.Register(component, 10, `CREATE TABLE livetv_dvr_removed (
+		kind TEXT NOT NULL, id TEXT NOT NULL, user_id BIGINT NOT NULL, PRIMARY KEY(kind,id));
+		CREATE INDEX livetv_dvr_removed_user ON livetv_dvr_removed(user_id);`)
+	store.RegisterViewerTable(component, "livetv_dvr_removed", "user_id", store.ViewerMergeUnion)
 	store.RegisterViewerTable(component, "livetv_dvr_requests", "user_id", store.ViewerMergeDrop)
 	// DVR IDs are unique across viewers. Keep both viewers' rows and update
 	// the owner in the stored payload as well as the indexed column.
@@ -285,11 +289,55 @@ func (s *Store) DeleteRule(ctx context.Context, id string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_dvr_jobs WHERE rule_id=? AND status IN (?,?,?)
-AND NOT EXISTS (SELECT 1 FROM livetv_dvr_leases WHERE job_id=livetv_dvr_jobs.id AND until_ms>?)`, id, JobScheduled, JobConflict, JobSkipped, s.now().UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_dvr_removed(kind,id,user_id) VALUES('rule',?,?)`, id, rule.UserID); err != nil {
+		return err
+	}
+	if err := rememberRemovedJobs(ctx, tx, id, s.now()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// rememberRemovedJobs records ownership of exactly the rows deleted with a rule.
+func rememberRemovedJobs(ctx context.Context, tx *sql.Tx, ruleID string, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `DELETE FROM livetv_dvr_jobs WHERE rule_id=? AND status IN (?,?,?)
+AND NOT EXISTS (SELECT 1 FROM livetv_dvr_leases WHERE job_id=livetv_dvr_jobs.id AND until_ms>?)
+RETURNING id,user_id`, ruleID, JobScheduled, JobConflict, JobSkipped, now.UnixMilli())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type removedJob struct {
+		id     string
+		userID int64
+	}
+	var removed []removedJob
+	for rows.Next() {
+		var job removedJob
+		if err := rows.Scan(&job.id, &job.userID); err != nil {
+			return err
+		}
+		removed = append(removed, job)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, job := range removed {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_dvr_removed(kind,id,user_id) VALUES('job',?,?)`, job.id, job.userID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RemovedOwner returns the owner of a deleted DVR resource.
+func (s *Store) RemovedOwner(ctx context.Context, kind, id string) (int64, error) {
+	var userID int64
+	err := s.db.QueryRowContext(ctx, `SELECT user_id FROM livetv_dvr_removed WHERE kind=? AND id=?`, kind, id).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, core.ErrNotFound
+	}
+	return userID, err
 }
 
 // JobQuery filters jobs. Zero fields match everything. From and Until
@@ -302,6 +350,9 @@ type JobQuery struct {
 	From, Until time.Time
 	Limit       int
 	After       *Job
+	// Returning adds one-offs from then on that were skipped because their
+	// programme had left the guide.
+	Returning time.Time
 }
 
 func (s *Store) Jobs(ctx context.Context, q JobQuery) ([]Job, error) {
@@ -330,7 +381,11 @@ func queryJobs(ctx context.Context, db interface {
 		}
 		where = append(where, "status IN ("+strings.Join(marks, ",")+")")
 	}
-	if !q.From.IsZero() {
+	switch {
+	case !q.From.IsZero() && !q.Returning.IsZero():
+		where = append(where, "(end_ms>? OR (rule_id='' AND status=? AND end_ms>?))")
+		args = append(args, q.From.UnixMilli(), string(JobSkipped), q.Returning.UnixMilli())
+	case !q.From.IsZero():
 		where, args = append(where, "end_ms>?"), append(args, q.From.UnixMilli())
 	}
 	if !q.Until.IsZero() {

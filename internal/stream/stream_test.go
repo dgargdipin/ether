@@ -501,6 +501,16 @@ func TestSegmentEncoding(t *testing.T) {
 	if _, ok := decodeSegment([]byte("nope")); ok {
 		t.Fatal("decoded garbage")
 	}
+	s.tag("<part1@example>")
+	b := encodeSegment(s)
+	got, ok = decodeSegment(b)
+	if string(b[:4]) != taggedSegMagic || !ok || got.article != s.article || got.article == 0 || !bytes.Equal(got.data, s.data) || got.name != s.name {
+		t.Fatalf("tagged round trip = %q %+v %v", b[:4], got, ok)
+	}
+	s.repairedSpan = true // a span covers several articles: never tagged
+	if b := encodeSegment(s); string(b[:4]) != repairedSegMagic {
+		t.Fatalf("repaired span magic = %q", b[:4])
+	}
 }
 
 func TestHotBufferBounded(t *testing.T) {
@@ -520,6 +530,35 @@ func TestHotBufferBounded(t *testing.T) {
 	h.dropRelease("r")
 	if h.usage() != 0 {
 		t.Fatal("drop")
+	}
+}
+
+func TestHotBufferDuplicateAndRejectedPutsLeaveResidentsUntouched(t *testing.T) {
+	h := newHotBuffer(200)
+	firstKey, secondKey := segKey{"r", 1}, segKey{"r", 2}
+	first := &segData{data: make([]byte, 100)}
+	second := &segData{data: make([]byte, 100)}
+	h.put(firstKey, first)
+	h.put(secondKey, second)
+
+	// A fitting duplicate must preserve both the copy and its recency.
+	h.put(firstKey, &segData{data: make([]byte, 100)})
+	if entry := h.ll.Back().Value.(*hotEntry); entry.key != firstKey || entry.seg != first {
+		t.Fatal("duplicate changed the oldest entry")
+	}
+
+	// A budget shrink is enforced by the trimmer, even if all puts since
+	// the shrink are rejected.
+	h.limit = 100
+	oversized := &segData{data: make([]byte, 100, 101)}
+	h.put(firstKey, oversized)
+	h.put(segKey{"r", 3}, oversized)
+	if h.usage() != 200 || h.items[firstKey] != h.ll.Back() || h.items[secondKey] != h.ll.Front() {
+		t.Fatal("rejected put changed hot buffer residency or order")
+	}
+	h.trim()
+	if got, ok := h.get(secondKey); !ok || got != second || h.has(firstKey) {
+		t.Fatal("trim did not keep the newest resident")
 	}
 }
 

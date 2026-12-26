@@ -13,7 +13,7 @@ import (
 // filtering. Plex does not call it. Ordering follows date added: a movie or
 // episode uses its own release or air date, and a series or season uses its
 // latest aired episode. The page defaults to 50 and never exceeds 100.
-func ColdHomeRows(ctx context.Context, viewer *core.User, libraries []Library, visibility Visibility, limit int, excluded []core.RatingKey, browse func(context.Context, core.BrowseQuery) (core.Page, error)) ([]frontend.Row, error) {
+func ColdHomeRows(ctx context.Context, viewer *core.User, libraries []Library, visibility Visibility, limit int, excluded []core.RatingKey, browse func(context.Context, core.BrowseQuery) (core.Page, error), personalRecent func(context.Context, *core.User, core.LibraryID, int, []core.RatingKey) ([]core.Title, error)) ([]frontend.Row, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if viewer == nil || browse == nil {
 		return nil, core.ErrNotAvailable
@@ -31,7 +31,22 @@ func ColdHomeRows(ctx context.Context, viewer *core.User, libraries []Library, v
 		if !SectionAllowed(viewer, library.ID) {
 			continue
 		}
-		items, more, err := RecentlyAdded(ctx, viewer, library.Type, limit, visibility, filtered)
+		var items []core.Title
+		var more bool
+		var err error
+		switch library.Type {
+		case core.TypeHomeVideo:
+			if personalRecent == nil {
+				continue
+			}
+			items, err = personalRecent(ctx, viewer, core.LibraryID(library.ID), limit+1, excluded)
+			more = len(items) > limit
+			items = items[:min(len(items), limit)]
+		case "", core.TypeMovie, core.TypeShow:
+			items, more, err = RecentlyAdded(ctx, viewer, library.Type, limit, visibility, filtered)
+		default:
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

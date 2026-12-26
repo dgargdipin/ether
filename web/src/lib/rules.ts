@@ -59,6 +59,29 @@ const libraryField = (): FieldMeta => ({
   hint: "",
 });
 
+/** Library season rules only: they judge a show's seasons, not titles. */
+const seasonNumberField = (): FieldMeta => ({
+  field: "seasonNumber",
+  label: t("Season number"),
+  group: t("Seasons"),
+  kind: "number",
+  ops: ["is", "isNot", "gte", "lte"],
+  defaultOp: "is",
+  min: 0,
+  step: 1,
+  hint: t("0 is the specials season"),
+});
+
+const seasonTitleField = (): FieldMeta => ({
+  field: "seasonTitle",
+  label: t("Season name"),
+  group: t("Seasons"),
+  kind: "text",
+  ops: ["is", "isNot"],
+  defaultOp: "is",
+  hint: t("Ignores capitals and spaces around the name"),
+});
+
 /** Library rules only: the owner's own tags on a title (an episode reads its show's). */
 const tagField = (): FieldMeta => ({
   field: "tag",
@@ -334,13 +357,16 @@ export const FIELD_BY_NAME: Record<RuleField, FieldMeta> = localized(
 );
 
 export function fieldMeta(field: string): FieldMeta | undefined {
-  return field === "addedAt"
-    ? FIELD_BY_NAME.etherAdded
-    : field === "library"
-      ? libraryField()
-      : field === "tag"
-        ? tagField()
-        : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
+  if (field === "addedAt") return FIELD_BY_NAME.etherAdded;
+  return field === "library"
+    ? libraryField()
+    : field === "tag"
+      ? tagField()
+      : field === "seasonNumber"
+        ? seasonNumberField()
+        : field === "seasonTitle"
+          ? seasonTitleField()
+          : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
 }
 
 const OP_LABELS = localized<Record<RuleOp, string>>(() => ({
@@ -559,6 +585,10 @@ const isNonEmptyScalar = (x: unknown): boolean =>
 
 /** Incomplete rules (no values picked yet) are left out of previews. */
 export function isRuleComplete(rule: Rule): boolean {
+  if (rule.field === "seasonTitle")
+    return typeof rule.value === "string" && rule.value.trim() !== "";
+  if (rule.field === "seasonNumber")
+    return typeof rule.value === "number" && Number.isSafeInteger(rule.value) && rule.value >= 0;
   if (rule.field === "library")
     return typeof rule.value === "number" && Number.isSafeInteger(rule.value) && rule.value > 0;
   if (rule.field === "group")

@@ -11,8 +11,10 @@ import (
 func TestCatalogReleaseMigration(t *testing.T) {
 	for _, mode := range []string{ModePlayable, ModeDigital, ModeImmediate} {
 		for _, gate := range []bool{false, true} {
+			dir := t.TempDir()
+			defaults := Defaults(dir)
 			raw, _ := json.Marshal(map[string]any{"catalog": map[string]any{"gateMoviesByHomeRelease": gate, "showUpcomingEpisodes": true}, "availability": map[string]any{"mode": mode}})
-			cfg, changed, err := decodeStartupConfig(Defaults(t.TempDir()), raw)
+			cfg, changed, err := decodeStartupConfig(defaults, raw, nil)
 			want := mode
 			if gate && mode == ModeImmediate {
 				want = ModeDigital
@@ -20,13 +22,27 @@ func TestCatalogReleaseMigration(t *testing.T) {
 			if err != nil || !changed || cfg.Availability.EffectiveMode() != want || cfg.Catalog.ReleaseMode != want || !cfg.Catalog.ShowUpcomingEpisodes || cfg.Catalog.ShowUpcomingMovies {
 				t.Fatalf("migration: %+v %v", cfg, err)
 			}
-			encoded, _ := json.Marshal(cfg)
+			// Round-trip the actual settings file. The runtime config marshals
+			// Automatic as -1, which startup deliberately rewrites on disk.
+			store := &Store{path: filepath.Join(dir, "config.json"), credentialKey: make([]byte, 32)}
+			if err := store.saveCfg(cfg); err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := os.ReadFile(store.path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if strings.Contains(string(encoded), "gateMoviesByHomeRelease") {
 				t.Fatal("legacy field persisted")
 			}
-			again, changed, err := decodeStartupConfig(Defaults(t.TempDir()), encoded)
+			plain, _, err := openDocument(encoded, store.credentialKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, changed, err := decodeStartupConfig(defaults, plain, nil)
 			if err != nil || changed || again.Availability.EffectiveMode() != want {
-				t.Fatal("not idempotent")
+				t.Fatalf("mode %s, legacy gate %t: reopened as %s (rewrite=%t, err=%v), want %s without a rewrite",
+					mode, gate, again.Availability.EffectiveMode(), changed, err, want)
 			}
 		}
 	}

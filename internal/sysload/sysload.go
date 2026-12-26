@@ -51,11 +51,12 @@ type GPU struct {
 
 // Snapshot is what the Overview shows.
 type Snapshot struct {
-	Cores     int       `json:"cores"`
-	MemTotal  uint64    `json:"memTotal"`
-	SwapUsed  uint64    `json:"swapUsed"`
-	SwapTotal uint64    `json:"swapTotal"`
-	Load      []float64 `json:"load,omitempty"` // 1, 5 and 15 minutes; not on Windows
+	MemoryTargetBytes int64     `json:"memoryTargetBytes,omitempty"`
+	Cores             int       `json:"cores"`
+	MemTotal          uint64    `json:"memTotal"`
+	SwapUsed          uint64    `json:"swapUsed"`
+	SwapTotal         uint64    `json:"swapTotal"`
+	Load              []float64 `json:"load,omitempty"` // 1, 5 and 15 minutes; not on Windows
 	// IntervalSeconds is the spacing of History.
 	IntervalSeconds float64  `json:"intervalSeconds"`
 	Current         *Sample  `json:"current,omitempty"`

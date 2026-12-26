@@ -69,14 +69,15 @@ func (s *Service) backfillConsoleEvidence(ctx context.Context) {
 		id, source, generation, raw string
 		key                         core.RatingKey
 	}
+	input := s.discoverySnapshot()
 	generations := map[string]string{}
-	for _, feed := range s.d.Feeds.FeedSources() {
+	for _, feed := range input.sources.byID {
 		generations[feed.ID] = feed.Generation
 	}
 	lastID, lastSource := "", ""
 	var lastKey int64
 	for scanned := 0; scanned < 30000 && ctx.Err() == nil; scanned += 500 {
-		rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id,generation,payload FROM availability_releases WHERE (id,rating_key,source_id)>(?,?,?) AND state='verified' AND policy=? AND verified_at>? ORDER BY id,rating_key,source_id LIMIT 500`, lastID, lastKey, lastSource, s.policy(), s.now().Unix()-21600)
+		rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id,generation,payload FROM availability_releases WHERE (id,rating_key,source_id)>(?,?,?) AND state='verified' AND policy=? AND verified_at>? ORDER BY id,rating_key,source_id LIMIT 500`, lastID, lastKey, lastSource, input.policy, s.now().Unix()-21600)
 		if err != nil {
 			return
 		}
@@ -107,7 +108,7 @@ func (s *Service) backfillConsoleEvidence(ctx context.Context) {
 				continue
 			}
 			r.ID = o.id
-			s.publishConsoleEvidence(ctx, o.key, r, o.source, s.policy(), -1)
+			s.publishConsoleEvidence(ctx, o.key, r, o.source, input.policy, -1)
 		}
 		if len(batch) < 500 {
 			return

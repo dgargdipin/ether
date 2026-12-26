@@ -25,6 +25,16 @@ func (embyFacetAllocator) Compact(_ context.Context, surface, kind, ref string) 
 	}
 	return 0, errors.New("unknown")
 }
+func (a embyFacetAllocator) LookupBatch(ctx context.Context, surface, kind string, refs []string) (map[string]int32, error) {
+	out := make(map[string]int32)
+	for _, ref := range refs {
+		if n, err := a.Compact(ctx, surface, kind, ref); err == nil {
+			out[ref] = n
+		}
+	}
+	return out, nil
+}
+
 func (embyFacetAllocator) Resolve(_ context.Context, surface, kind string, id int32) (string, error) {
 	if surface == "emby" && kind == "facet-named" && id == 7 {
 		return "genre:Drama", nil

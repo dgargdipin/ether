@@ -60,8 +60,17 @@ var _ config.SharedBackend = (*Shared)(nil)
 
 // LoadShared implements config.SharedBackend.
 func (s *Shared) LoadShared(ctx context.Context) (config.SharedDoc, bool, error) {
+	return loadShared(ctx, s.db)
+}
+
+// LoadSharedTx reads the complete document in the enclosing settings update.
+func (s *Shared) LoadSharedTx(ctx context.Context, tx *sql.Tx) (config.SharedDoc, bool, error) {
+	return loadShared(ctx, tx)
+}
+
+func loadShared(ctx context.Context, db store.Querier) (config.SharedDoc, bool, error) {
 	var d config.SharedDoc
-	err := s.db.QueryRowContext(ctx, `SELECT version, doc, key_fingerprint FROM clusterconfig_shared WHERE id=1`).Scan(&d.Version, &d.Doc, &d.KeyFingerprint)
+	err := db.QueryRowContext(ctx, `SELECT version, doc, key_fingerprint FROM clusterconfig_shared WHERE id=1`).Scan(&d.Version, &d.Doc, &d.KeyFingerprint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return config.SharedDoc{}, false, nil
 	}

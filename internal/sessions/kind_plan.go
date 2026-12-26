@@ -31,6 +31,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		return frontend.PlayPlan{}, &core.UnreleasedError{Title: in.Title.Title, Date: in.Title.Released}
 	}
 	b.applyTitleRuleLimits(ctx, &req, &clientCap, v, in.Title)
+	ctx = core.WithKindStereoPolicy(ctx, core.KindStereoPolicy{Client: req.Caps})
 	if req.Intent.Estimate && (req.Intent.AudioOrdinal != nil || req.Intent.SubtitleOrdinal != nil) {
 		return frontend.PlayPlan{}, frontend.ErrTrackSourceUnavailable
 	}
@@ -66,13 +67,11 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		if req.Version == "" || b.deps.DB == nil || len(req.ResolvedRelease) > 512 {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
-		item, release, verr := h.lookupRow(ctx, frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}, req.Version)
-		if verr != nil {
-			return frontend.PlayPlan{}, verr
-		}
-		if item != req.Item || release != req.ResolvedRelease {
-			return frontend.PlayPlan{}, core.ErrNotFound
+		h := b.versionHandles(req.Protocol)
+		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
+		release := req.ResolvedRelease
+		if err := h.verifyResolvedVersion(ctx, scope, req.Item, req.Version, release); err != nil {
+			return frontend.PlayPlan{}, err
 		}
 		versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 		chosen = &core.ReleaseVariant{ID: release, Auto: release == core.KindAutoVersionID}
@@ -80,9 +79,9 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		if req.Version == "" || b.deps.DB == nil {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+		h := b.versionHandles(req.Protocol)
 		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
-		item, release, verr := h.resolveRecord(ctx, scope, req.Version)
+		item, release, verr := h.resolveItemVersion(ctx, scope, req.Item, req.Version, false)
 		if errors.Is(verr, core.ErrNotFound) {
 			if parent, _, lerr := h.lookupRow(ctx, scope, req.Version); lerr == nil && parent == req.Item {
 				return frontend.PlayPlan{}, core.ErrVersionUnavailable
@@ -96,9 +95,9 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 		versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 	} else if req.Version != "" && b.deps.DB != nil {
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+		h := b.versionHandles(req.Protocol)
 		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
-		if item, release, verr := h.resolveRecord(ctx, scope, req.Version); verr == nil && item == req.Item {
+		if item, release, verr := h.resolveItemVersion(ctx, scope, req.Item, req.Version, false); verr == nil && item == req.Item {
 			versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 		}
 	}
@@ -134,7 +133,9 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 	}
 
+	viewportWidth, viewportHeight := req.Intent.Options.SDRViewportMaxWidth, req.Intent.Options.SDRViewportMaxHeight
 	if req.Intent.ExactVersion && !core.IsAutoVersionSelector(req.Version) {
+		clearSDRViewport(&req.Intent.Options)
 		offered := b.shownVersionOffer(req.Protocol, v.ID, req.Device.ID, versionHandle)
 		offered = versionDeliveryFacts(chosen, offered)
 		if _, err := b.checkVersionDelivery(req, offered, clientCap); err != nil {
@@ -170,6 +171,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	}
 
 	release := ""
+	rememberedRelease := ""
 	prepareExact := req.Intent.ExactVersion
 	if chosen != nil {
 		if req.Version == core.KindAutoVersionID || (chosen.Auto && chosen.ID == req.Version) {
@@ -182,7 +184,8 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	if release == "" && req.Version == "" && b.deps.KindRememberedRelease != nil {
 		// Play/resume without a version: the viewer's remembered version,
 		// as a preference (an unavailable source still falls back).
-		release = b.deps.KindRememberedRelease(v.ID, req.Item)
+		rememberedRelease = b.deps.KindRememberedRelease(v.ID, req.Item)
+		release = rememberedRelease
 	}
 	if release != "" {
 		in.PreferSourceID = release
@@ -198,6 +201,10 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		previous, existed = kindPlayback.SessionForKind(v.ID, req.Caps.ClientID, req.Item)
 	}
 
+	if req.Protocol == "vela" && req.Intent.Options.DirectPlay && !req.Intent.Queued &&
+		!req.Intent.AudioSet && !req.Intent.SubtitleSet && req.Intent.AudioOrdinal == nil && req.Intent.SubtitleOrdinal == nil {
+		ctx = b.withKindAudioDecision(ctx, req, v, in.Title, clientCap)
+	}
 	ps, err := kindPlayback.PrepareKind(ctx, v, *in, req.Caps)
 	if err != nil {
 		if prepareExact {
@@ -224,7 +231,14 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 	}()
 
+	if rememberedRelease != "" && ps.SourceReleaseID() == rememberedRelease {
+		clearSDRViewport(&req.Intent.Options)
+	}
+	b.clearRememberedSDRViewport(ctx, &req.Intent.Options, ps.Resolution, in.Title, v.ID)
 	admission := versionAdmission{caps: req.Caps, opts: req.Intent.Options}
+	// A later switch to Auto uses the viewport declared on the original request.
+	admission.opts.SDRViewportMaxWidth = viewportWidth
+	admission.opts.SDRViewportMaxHeight = viewportHeight
 	ps, pinned, err = b.pinRequestedTracks(ctx, &req, ps)
 	if err != nil {
 		return frontend.PlayPlan{}, err
@@ -233,20 +247,10 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		return frontend.PlayPlan{}, err
 	}
 
-	if b.deps.SelectScopedTracks != nil || b.deps.SelectTracks != nil {
-		var selected core.DecideOptions
-		var terr error
-		if b.deps.SelectScopedTracks != nil {
-			selected, terr = b.deps.SelectScopedTracks(ctx, v, req.Device, in.Title, ps.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)
-		} else {
-			selected, terr = b.deps.SelectTracks(ctx, v, in.Title, ps.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)
-		}
-		if terr != nil {
-			return frontend.PlayPlan{}, terr
-		}
-		req.Intent.Options = selected
+	if err := b.selectKindTracks(ctx, &req, v, in.Title, ps.Info); err != nil {
+		return frontend.PlayPlan{}, err
 	}
-	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx))
+	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx, nil))
 	if err != nil {
 		if req.Protocol == "vela" && req.Intent.ExactVersion {
 			if refusal := versionIneligibility(err); refusal != nil {
@@ -275,11 +279,48 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	stored = true
 	b.mu.Unlock()
 	direct, remux, transcoding := b.planAlternatives(ps, req)
-	hls, hlsContainer := b.hlsPlanOutput(ps, req, dec)
+	hls, hlsContainer, hlsEncode := b.hlsPlanDelivery(ps, req, dec)
 	httpOK, httpContainer := b.httpPlanOutput(ps, req, dec)
 	var relID string
 	if ps.Resolution != nil {
 		relID = ps.Resolution.Release.ID
 	}
-	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(ps), SourceOrigin: frontend.PlayingSourceOrigin(ps), OriginalOverClientCap: originalChoice}, nil
+	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HLSEncodesVideo: hlsEncode, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(ps), SourceOrigin: frontend.PlayingSourceOrigin(ps), OriginalOverClientCap: originalChoice}, nil
+}
+
+// Use the same track rules and delivery admission as the real plan before
+// accepting the range header as sufficient for original-file playback.
+func (b *Broker) withKindAudioDecision(ctx context.Context, req frontend.PlanRequest, viewer *core.Viewer, title *core.Title, clientCap clientCapPolicy) context.Context {
+	return core.WithSourceDecision(ctx, core.SourceDecision{
+		Options: req.Intent.Options,
+		Decide: func(info core.MediaInfo, res *core.Resolution) core.Decision {
+			if info.Estimated || len(info.Streams) != 1 || !info.AudioOnly() {
+				return core.Decision{}
+			}
+			candidate := copyRequest(req)
+			if err := b.selectKindTracks(ctx, &candidate, viewer, title, info); err != nil {
+				return core.Decision{}
+			}
+			ps := &core.PlaySession{Info: info, Resolution: res}
+			dec, _, err := b.admitWithClientCap(ps, &candidate, clientCap, b.startupAdmission(ctx, nil))
+			if err != nil || (dec.Reason == "original_runtime" &&
+				!candidate.Intent.OriginalPlayback.SupportsAudio(info.Streams[0].Codec)) {
+				return core.Decision{}
+			}
+			return dec
+		},
+	})
+}
+
+func (b *Broker) selectKindTracks(ctx context.Context, req *frontend.PlanRequest, viewer *core.Viewer, title *core.Title, info core.MediaInfo) error {
+	return selectInPickedLanguage(&req.Intent, info, req.Intent.AudioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
+		switch {
+		case b.deps.SelectScopedTracks != nil:
+			return b.deps.SelectScopedTracks(ctx, viewer, req.Device, title, info, opts, audioSet, req.Intent.SubtitleSet)
+		case b.deps.SelectTracks != nil:
+			return b.deps.SelectTracks(ctx, viewer, title, info, opts, audioSet, req.Intent.SubtitleSet)
+		default:
+			return opts, nil
+		}
+	})
 }

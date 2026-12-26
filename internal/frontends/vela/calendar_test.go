@@ -38,6 +38,10 @@ func (m velaCalendarMirror) CalendarWindowSelected(_ context.Context, _, _ time.
 	return selectEntries(entries)
 }
 
+func (m velaCalendarMirror) CalendarRootsWindow(ctx context.Context, from, until time.Time, limit int, movieFallback bool, _ []frontend.RatingKey, selectTitles func([]frontend.Title) ([]frontend.Title, error), selectEntries func([]catalog.ScheduleEntry) ([]catalog.ScheduleEntry, error)) ([]catalog.ScheduleEntry, error) {
+	return m.CalendarWindowSelected(ctx, from, until, limit, movieFallback, selectTitles, selectEntries)
+}
+
 func (velaCalendarMirror) CalendarTrendingKeys(context.Context) ([]frontend.RatingKey, error) {
 	return nil, nil
 }
@@ -74,6 +78,9 @@ func TestVelaCalendar(t *testing.T) {
 			t.Fatalf("viewer=%v query=%+v", v, q)
 		}
 		return service.ViewerWindow(ctx, q, map[frontend.RatingKey]bool{show: true, movie: true, other: true, hidden: true},
+			func() ([]frontend.RatingKey, error) {
+				return h.state.CalendarInterests(ctx, v.ID, !q.ExcludeFavorites)
+			},
 			func([]frontend.Title) (map[frontend.RatingKey]bool, error) {
 				return map[frontend.RatingKey]bool{episode: true, movie: true, other: true}, nil
 			},

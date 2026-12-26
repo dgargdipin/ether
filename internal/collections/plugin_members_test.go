@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -151,7 +152,7 @@ func (f *fakePluginCatalog) SearchTitles(_ context.Context, query string, mediaT
 	return out, nil
 }
 
-func setupWithPlugins(t *testing.T) (*sql.DB, *collections.Service, *fakePluginCatalog) {
+func setupWithPlugins(t *testing.T, opts ...collections.Option) (*sql.DB, *collections.Service, *fakePluginCatalog) {
 	t.Helper()
 	ctx := context.Background()
 	db, err := store.OpenMemory(ctx)
@@ -243,21 +244,130 @@ func setupWithPlugins(t *testing.T) (*sql.DB, *collections.Service, *fakePluginC
 		return core.Filter{Type: typ}, true, nil
 	}
 
-	svc, err := collections.New(
-		db,
-		cat,
-		slog.Default(),
-		collections.WithIndexTTL(0),
+	defaults := []collections.Option{
 		collections.WithLiveTTL(0),
 		collections.WithPluginCatalog(pc),
 		collections.WithLibrarySections(sections),
 		collections.WithScopeMembers(scopeMembers),
 		collections.WithCollectionCardFilter(cardFilter),
-	)
+	}
+	svc, err := collections.New(db, cat, slog.Default(), append(defaults, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return db, svc, pc
+}
+
+func TestScheduledEmptyPluginPicksCheckDeadlineWithoutWriting(t *testing.T) {
+	ctx := perftrace.WithOrigin(t.Context(), "scheduled collection test")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	const ttl = 2 * time.Minute
+	db, svc, pc := setupWithPlugins(t, collections.WithNow(func() time.Time { return now }), collections.WithLiveTTL(ttl))
+	ref := core.NewItemRef("subsonic", "music", "not-yet-published")
+	key := core.PluginKey(91)
+	live, err := svc.CreateSpec(ctx, core.CollectionSpec{
+		Name: "Hand-picked albums", MediaType: "mixed", ContentScope: []string{"all"},
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{key.String()}}},
+		Sort:    "source", Refresh: collections.RefreshLive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.LastBuiltAt == nil || live.ItemCount != 0 {
+		t.Fatalf("first empty build = %+v", live)
+	}
+	if _, err := svc.CreateSpec(ctx, core.CollectionSpec{
+		Name: "Weekly movie", MediaType: "movie", Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{core.MovieKey(101).String()}}},
+		Sort: "source", Refresh: collections.RefreshWeekly,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if built := svc.RunDueRebuilds(ctx); built != 0 {
+		t.Fatalf("warm schedule rebuilt %d collections", built)
+	}
+
+	now = now.Add(ttl)
+	census := store.StartCensus()
+	defer census.Stop()
+	built := svc.RunDueRebuilds(ctx)
+	census.Stop()
+	if built != 0 {
+		t.Fatalf("unchanged check published %d builds", built)
+	}
+	checked := false
+	for _, origin := range census.Origins() {
+		if origin.Origin != "scheduled collection test" {
+			continue
+		}
+		if origin.Writes != 0 || origin.Transactions() != 0 {
+			t.Fatalf("unchanged check wrote to the database: %+v", origin)
+		}
+		for _, stmt := range origin.SQL {
+			if strings.Contains(stmt.SQL, "ORDER BY builtin ASC, id ASC") {
+				t.Fatalf("a single due collection scanned all specs: %s", stmt.SQL)
+			}
+			checked = checked || strings.Contains(stmt.SQL, "s.member_count=0")
+		}
+	}
+	if !checked {
+		t.Fatal("live collection did not check its existing build at its deadline")
+	}
+	current, err := svc.GetSpec(ctx, live.ID)
+	if err != nil || current.LastBuiltAt == nil || !current.LastBuiltAt.Equal(*live.LastBuiltAt) {
+		t.Fatalf("unchanged check replaced the published build: %+v, %v", current, err)
+	}
+
+	pc.upsert(core.Title{Key: key, ItemRef: ref, Title: "Published album", Type: core.TypeShow,
+		ContentKind: core.PluginMediaType("subsonic", "music"), LibraryID: 10})
+	now = now.Add(ttl - time.Second)
+	if built := svc.RunDueRebuilds(ctx); built != 0 {
+		t.Fatalf("rebuilt before the next live deadline: %d", built)
+	}
+	_, tabBefore, err := svc.CollectionTabState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	if built := svc.RunDueRebuilds(ctx); built != 1 {
+		t.Fatalf("published %d builds at the next live deadline, want 1", built)
+	}
+	var storedRef string
+	if err := db.QueryRowContext(ctx, `SELECT item_ref FROM collections_plugin_members WHERE spec_id=?`,
+		mustInt(t, live.ID)).Scan(&storedRef); err != nil || storedRef != string(ref) {
+		t.Fatalf("published reference = %q, %v", storedRef, err)
+	}
+	if _, tabAfter, err := svc.CollectionTabState(ctx); err != nil || tabAfter == tabBefore {
+		t.Fatalf("publishing membership did not advance the tab revision: %q, %v", tabAfter, err)
+	}
+
+	census = store.StartCensus()
+	defer census.Stop()
+	built = svc.RunDueRebuilds(ctx)
+	census.Stop()
+	if built != 0 {
+		t.Fatalf("idle pass after the published build rebuilt %d collections", built)
+	}
+	for _, origin := range census.Origins() {
+		for _, stmt := range origin.SQL {
+			if strings.Contains(stmt.SQL, "ORDER BY builtin ASC, id ASC") {
+				t.Fatalf("publishing membership invalidated the whole schedule: %s", stmt.SQL)
+			}
+		}
+	}
+
+	if results := svc.BulkAction(ctx, []string{live.ID}, "rebuild"); results[0] != nil {
+		t.Fatal(results[0])
+	}
+	if built := svc.RunDueRebuilds(ctx); built != 1 {
+		t.Fatalf("explicit rebuild did not run ahead of the deadline: %d", built)
+	}
+	// Reset the stored build outside the service so no in-process cache is notified.
+	if _, err := db.ExecContext(ctx, `UPDATE collections_specs SET last_built_at=0 WHERE id=?`, mustInt(t, live.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if built := svc.RunDueRebuilds(ctx); built != 1 {
+		t.Fatalf("stored deadline change did not trigger a build: %d", built)
+	}
 }
 
 func TestPluginCollectionMembersPersistAndReresolve(t *testing.T) {

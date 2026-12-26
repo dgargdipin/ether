@@ -19,6 +19,7 @@ func init() {
 			d := Diagnose(stage, err)
 			return frontend.LiveTVTuneDiagnosis{
 				BlockedHost:    d.BlockedHost,
+				PlaybackCDN:    d.PlaybackCDN,
 				Code:           d.Code,
 				Stage:          d.Stage,
 				UpstreamStatus: d.UpstreamStatus,
@@ -162,6 +163,8 @@ func toFrontendSessionInfo(info SessionInfo) frontend.LiveTVSessionInfo {
 type liveTVHost struct {
 	s *Service
 }
+
+func (h liveTVHost) MovedProgrammeID(id string) string { return h.s.MovedProgrammeID(id) }
 
 func (h liveTVHost) Enabled() bool                  { return h.s.Enabled() }
 func (h liveTVHost) LiveGuideWindowAvailable() bool { return h.s != nil }
@@ -399,6 +402,40 @@ func (h liveTVHost) GuideForChannels(ctx context.Context, u *frontend.User, from
 	return toFrontendProgrammes(ps), nil
 }
 
+func (h liveTVHost) GuideForChannelBatches(ctx context.Context, u *frontend.User, from, until time.Time, batches [][]string) ([][]frontend.LiveTVProgramme, error) {
+	var count int
+	for _, batch := range batches {
+		count += len(batch)
+		if count > frontend.MaxLiveGuideBatchChannels {
+			return nil, frontend.ErrLiveGuideQuery
+		}
+	}
+	ids := make([]string, 0, count)
+	positions := make(map[string]int, count)
+	for i, batch := range batches {
+		for _, id := range batch {
+			if _, exists := positions[id]; exists {
+				return nil, frontend.ErrLiveGuideQuery
+			}
+			ids = append(ids, id)
+			positions[id] = i
+		}
+	}
+	out := make([][]frontend.LiveTVProgramme, len(batches))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	programmes, err := h.s.GuideForChannels(ctx, u, from, until, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range programmes {
+		i := positions[p.ChannelID]
+		out[i] = append(out[i], toFrontendProgramme(p))
+	}
+	return out, nil
+}
+
 func (h liveTVHost) GuideWindow(ctx context.Context, u *frontend.User, from, until time.Time) ([]frontend.LiveTVProgramme, error) {
 	ps, err := h.s.Guide(ctx, u, from, until)
 	if err != nil {
@@ -448,6 +485,14 @@ func (h liveTVHost) Session(ctx context.Context, id string, u *frontend.User) (f
 	return toFrontendSessionInfo(info), nil
 }
 
+func (h liveTVHost) SessionWithQuality(ctx context.Context, id string, u *frontend.User, quality frontend.LiveTVPlaybackQuality) (frontend.LiveTVSessionInfo, error) {
+	info, err := h.s.SessionWithQuality(ctx, id, u, quality)
+	if err != nil {
+		return frontend.LiveTVSessionInfo{}, err
+	}
+	return toFrontendSessionInfo(info), nil
+}
+
 func (h liveTVHost) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) error {
 	return h.s.ServeDASH(w, r, id, u)
 }
@@ -470,6 +515,14 @@ func (h liveTVHost) AuthenticateMediaGrant(r *http.Request, active func(context.
 
 func (h liveTVHost) LogoKey() []byte {
 	return nil
+}
+
+func (h liveTVHost) SampleOnNow(ctx context.Context, u *frontend.User, now time.Time, limit int) ([]frontend.LiveTVChannel, []frontend.LiveTVProgramme, error) {
+	cs, ps, err := h.s.OnNowSample(ctx, u, now, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	return toFrontendChannels(cs), toFrontendProgrammes(ps), nil
 }
 
 func (h liveTVHost) FilterDiscovery(ctx context.Context, u *frontend.User, ps []frontend.LiveTVProgramme) ([]frontend.LiveTVProgramme, []frontend.LiveTVChannel, error) {
@@ -550,4 +603,9 @@ func (h liveTVHost) CatchUpLiveWindow(ctx context.Context, id string) (frontend.
 }
 func (h liveTVHost) ServeCatchUpTS(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) {
 	h.s.ServeCatchUpTS(w, r, id, u)
+}
+
+// ToFrontendProgrammes projects the guide values without upstream stream data.
+func ToFrontendProgrammes(ps []Programme) []frontend.LiveTVProgramme {
+	return toFrontendProgrammes(ps)
 }

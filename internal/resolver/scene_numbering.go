@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -12,6 +13,8 @@ func applyReleaseNumbering(req core.SearchRequest, numbering core.ReleaseNumberi
 	candidate := req
 	candidate.AltSeason, candidate.AltEpisode = 0, 0
 	candidate.ReleaseAliases = numbering.Aliases
+	candidate.EpisodeCrosswalk = numbering.Crosswalk
+	req.EpisodeCrosswalk = numbering.Crosswalk
 	aliases := core.EpisodeAliases(candidate)
 	if len(aliases) > 0 || numbering.PackTargetsKnown {
 		req.ReleaseAliases = aliases
@@ -29,13 +32,32 @@ func numberedShow(req core.SearchRequest) bool {
 	return req.IDs.TMDB > 0 || (req.EpisodeSource == core.MetadataTVDB && req.ArrTitleKey.Kind() == core.KindShow)
 }
 
+func (s *Service) crosswalkRequest(ctx context.Context, req core.SearchRequest, cachedOnly bool) core.SearchRequest {
+	if s.episodeCrosswalk == nil || req.Type != core.TypeEpisode || req.EpisodeCrosswalk != nil {
+		return req
+	}
+	if numbering, err := s.episodeCrosswalk(ctx, req, cachedOnly); err == nil && numbering.Crosswalk != nil {
+		req = applyReleaseNumbering(req, numbering)
+		if len(numbering.Crosswalk.Safe) == 0 && numbering.Crosswalk.AirDate != "" && req.CanSearchByAirDate() {
+			req.Daily = true
+		}
+	}
+	return req
+}
+
 func (s *Service) numberedRequest(ctx context.Context, req core.SearchRequest, cachedOnly bool) core.SearchRequest {
+	req = s.crosswalkRequest(ctx, req, true)
+	if req.EpisodeCrosswalk != nil {
+		return req
+	}
 	if s.episodeNumbering == nil || req.Type != core.TypeEpisode || !numberedShow(req) {
 		return req
 	}
 	numbering, err := s.episodeNumbering(ctx, req, cachedOnly)
 	req.DisableSeasonSplits = req.DisableSeasonSplits || numbering.Explicit || numbering.CanonicalOnly
-	if err == nil && req.EpisodeSource != core.MetadataTVDB {
+	if err != nil {
+		core.NoteKeepEvidenceGap(ctx)
+	} else if req.EpisodeSource != core.MetadataTVDB {
 		req = applyReleaseNumbering(req, numbering)
 	}
 	return req
@@ -46,6 +68,9 @@ func (s *Service) numberedRequest(ctx context.Context, req core.SearchRequest, c
 // Automatic XEM discovery remains lazy unless canonical season-numbered
 // discovery fails to settle the episode.
 func (s *Service) explicitNumberedRequest(ctx context.Context, req core.SearchRequest) core.SearchRequest {
+	cacheOnly := core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.CachedIndexerSearch(ctx)
+	req = s.crosswalkRequest(ctx, req, cacheOnly)
+
 	if s.episodeNumbering == nil || req.Type != core.TypeEpisode || !numberedShow(req) || req.ReleaseNumberingKnown ||
 		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
 		return req
@@ -87,8 +112,23 @@ func (s *Service) searchWithNumbering(ctx context.Context, req *core.SearchReque
 
 func (s *Service) searchNumbered(ctx context.Context, req *core.SearchRequest, fresh bool) ([]core.Release, bool, error) {
 	*req = s.explicitNumberedRequest(ctx, *req)
+	req.Daily = req.Daily || s.dailyShows.known(*req, s.now)
 	results, cached, err := s.searchCached(ctx, *req, fresh)
-	if err != nil || ctx.Err() != nil || req.Type != core.TypeEpisode || req.ReleaseNumberingKnown || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
+	if err == nil && ctx.Err() == nil && !req.Daily && s.dailyShows.known(*req, s.now) {
+		req.Daily = true
+		// The numbered answer established the broadcast naming pattern.
+		// Run the dated search even on the first discovery of the show.
+		dateCtx := context.WithValue(ctx, searchPreparationKey{}, (*searchPreparation)(nil))
+		dateCtx = context.WithValue(dateCtx, liveSearchContextKey{}, (*liveSearch)(nil))
+		extra, extraCached, extraErr := s.searchCached(dateCtx, *req, fresh)
+		if extraErr != nil {
+			core.NoteSearchIncomplete(ctx)
+			return results, cached, nil
+		}
+		results, cached = append(results, novelReleases(results, extra)...), cached && extraCached
+	}
+	if err != nil || ctx.Err() != nil || req.Type != core.TypeEpisode || req.ReleaseNumberingKnown ||
+		core.SpeculativeIndexerWork(ctx) && !core.CompleteDetailSearch(ctx) || core.IsBackgroundCheck(ctx) {
 		return results, cached, err
 	}
 	for _, r := range results {
@@ -144,7 +184,7 @@ func numberingTitleMatches(rel core.Release, req core.SearchRequest) bool {
 // and season-less absolute releases ("Show - 750") leave season numbering
 // undecided so XEM/TVDB aliases can still be discovered and matched.
 func canonicalNumberingMatch(rel core.Release, req core.SearchRequest) bool {
-	if !numberingTitleMatches(rel, req) || len(rel.Info.Seasons) == 0 {
+	if len(rel.Info.Seasons) == 0 || !numberingTitleMatches(rel, req) {
 		return false
 	}
 	if rel.Info.FullSeason {
@@ -154,7 +194,7 @@ func canonicalNumberingMatch(rel core.Release, req core.SearchRequest) bool {
 }
 
 func aliasNumberingMatch(rel core.Release, req core.SearchRequest) bool {
-	if !numberingTitleMatches(rel, req) || len(rel.Info.Seasons) == 0 {
+	if len(rel.Info.Seasons) == 0 || !numberingTitleMatches(rel, req) {
 		return false
 	}
 	if rel.Info.FullSeason {
@@ -167,4 +207,64 @@ func aliasNumberingMatch(rel core.Release, req core.SearchRequest) bool {
 		}
 	}
 	return false
+}
+
+func crosswalkEpisodeMatches(rel core.Release, req core.SearchRequest) bool {
+	rules := req.EpisodeCrosswalk
+	info := rel.Info
+	if info.AirDate == "" {
+		info.AirDate = releaseparse.Parse(rel.Name).AirDate
+	}
+	if releaseparse.AbsoluteConflict(info, rules.Absolute) {
+		return false
+	}
+	if rules.Title != "" && !releaseparse.EpisodeTitleMatches(rel.Name, rules.Title) {
+		return false
+	}
+	return releaseparse.EpisodeMatchesRequest(info, req) ||
+		releaseparse.CrosswalkEpisodeEvidence(info, rel.Name, rules)
+}
+
+func exactRequestedEpisode(rel core.Release, req core.SearchRequest) bool {
+	if req.EpisodeCrosswalk != nil {
+		return crosswalkEpisodeMatches(rel, req)
+	}
+	return releaseparse.ExactNumberedEpisode(rel.Name, rel.Info, req.Season, req.Episode)
+}
+
+// A season label shared by both layouts cannot settle a file coordinate.
+// Keep such packs eligible only if the file picker has independent evidence
+// it can require from the contents.
+func crosswalkPackNumbers(info core.ReleaseInfo, req core.SearchRequest) ([]core.EpisodeNumber, bool) {
+	if info.Cour != 0 {
+		return nil, false
+	}
+	covers := func(n core.EpisodeNumber) bool {
+		return packCoversSeason(info, n.Season) && (len(info.Episodes) == 0 || slices.Contains(info.Episodes, n.Episode))
+	}
+	var possible []core.EpisodeNumber
+	for _, n := range req.EpisodeCrosswalk.Possible {
+		if covers(n) {
+			possible = append(possible, n)
+		}
+	}
+	if len(possible) == 1 && slices.Contains(req.ReleasePackTargets, possible[0]) {
+		return possible, false
+	}
+	if req.EpisodeCrosswalk.Title != "" || req.EpisodeCrosswalk.AirDate != "" {
+		return possible, len(possible) > 0
+	}
+	return nil, false
+}
+
+// File rules in remembered packs must still match the current metadata.
+func sameCrosswalkPack(rel core.Release, req core.SearchRequest) bool {
+	numbers, needsEvidence := crosswalkPackNumbers(rel.Info, req)
+	current := rel.Target.CrosswalkPack
+	if !needsEvidence {
+		return current == nil
+	}
+	return current != nil && slices.Equal(current.Possible, numbers) &&
+		current.Title == req.EpisodeCrosswalk.Title && current.AirDate == req.EpisodeCrosswalk.AirDate &&
+		current.ExpectedDate == req.EpisodeCrosswalk.ExpectedDate
 }

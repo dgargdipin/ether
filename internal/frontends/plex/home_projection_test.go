@@ -45,6 +45,9 @@ func TestLiveHomeProjectionPreservesHub(t *testing.T) {
 	if len(h.Metadata) != 1 || h.Metadata[0].Thumb == "" {
 		t.Fatalf("Live TV shelf missing its tile image: %+v", h)
 	}
+	if card := h.Metadata[0]; card.Title != "Owner programme · "+channel.Name || card.GrandparentTitle != "Owner programme" {
+		t.Fatalf("live card labels = %q / %q", card.Title, card.GrandparentTitle)
+	}
 	provider := *legacy
 	provider.HubIdentifier = h.HubIdentifier
 	if !reflect.DeepEqual(*h, provider) || len(row.Entries) != 1 {

@@ -6,17 +6,21 @@ import (
 	"net"
 	"reflect"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 // A server in resources without these Directory siblings cannot be selected
 // for library sharing. Merely asserting successful /servers.xml HTTP status
 // missed this: plex.tv accepts a server with no libraries.
 func TestRegistrarPublishesLocalLibraries(t *testing.T) {
+	t.Setenv(config.PublicURLEnv, "")
 	f := newFakePlexTV(t, testMachineID)
 	f.addUser("server-token-42", owner())
 	cfg := testConfig()
 	cfg.Plex.Token, cfg.Plex.Claimed = "server-token-42", true
 	cfg.Plex.RemoteAccess = false
+	cfg.Plex.PublicPort = 32450
 	r, err := NewRegistrar(RegistrarOptions{
 		Config: &memConfig{cfg: cfg}, Client: newServerClient(t, f),
 		Mapper: &fakeMapper{}, WAN: &fakeWAN{},
@@ -35,6 +39,9 @@ func TestRegistrarPublishesLocalLibraries(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		if err := r.PublishNow(context.Background()); err != nil {
 			t.Fatal(err)
+		}
+		if err := r.Status().RegisterError; err != "" {
+			t.Fatalf("unexpected registration error: %s", err)
 		}
 		var body struct {
 			Size   int `xml:"size,attr"`

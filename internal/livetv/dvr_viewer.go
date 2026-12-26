@@ -140,6 +140,10 @@ func (s *Service) DVRCreateSeries(ctx context.Context, u *core.User, programmeID
 	if err != nil {
 		return dvr.Rule{}, false, err
 	}
+	return s.dvrCreateSeries(ctx, u, p, options)
+}
+
+func (s *Service) dvrCreateSeries(ctx context.Context, u *core.User, p dvr.Programme, options frontend.LiveRecordingOptions) (dvr.Rule, bool, error) {
 	if p.IsMovie() {
 		return dvr.Rule{}, false, dvrInvalidError("a film has no series to record")
 	}
@@ -166,6 +170,57 @@ func (s *Service) DVRCreateSeries(ctx context.Context, u *core.User, programmeID
 		d.Replan()
 	}
 	return saved, created, err
+}
+
+// DVRCreateSeriesForAiring creates or reuses a series rule and reports the
+// planner's persisted job for the exact selected airing, if it chose one.
+func (s *Service) DVRCreateSeriesForAiring(ctx context.Context, u *core.User, programmeID string) (dvr.Rule, dvr.Job, string, error) {
+	if err := s.DVRRecordAccess(ctx, u); err != nil {
+		return dvr.Rule{}, dvr.Job{}, "", err
+	}
+	p, err := s.dvrFindProgramme(ctx, u, programmeID)
+	if err != nil {
+		return dvr.Rule{}, dvr.Job{}, "", err
+	}
+	if !p.End.After(s.o.Now()) {
+		return dvr.Rule{}, dvr.Job{}, "", frontend.ErrLiveProgrammeEnded
+	}
+	rule, _, err := s.dvrCreateSeries(ctx, u, p, frontend.LiveRecordingOptions{})
+	if err != nil {
+		return dvr.Rule{}, dvr.Job{}, "", err
+	}
+
+	d := s.recorder
+	if err := d.planner.RunViewer(ctx, u.ID); err != nil {
+		return dvr.Rule{}, dvr.Job{}, "", err
+	}
+	d.Wake()
+	jobs, err := d.store.Jobs(ctx, dvr.JobQuery{UserID: u.ID, RuleID: rule.ID, ChannelID: p.ChannelID, From: p.Start, Until: p.End})
+	if err != nil {
+		return dvr.Rule{}, dvr.Job{}, "", err
+	}
+	for _, job := range jobs {
+		if job.Programme.ID == p.ID {
+			switch {
+			case job.Status != dvr.JobSkipped && job.Status != dvr.JobCancelled:
+				return rule, job, "", nil
+			case job.Reason == dvr.ReasonAlreadyRecorded:
+				return rule, dvr.Job{}, "already_recorded", nil
+			case job.Reason == dvr.ReasonCancelled || job.Status == dvr.JobCancelled:
+				return rule, dvr.Job{}, "cancelled", nil
+			}
+		}
+	}
+	if !rule.RecordAgain {
+		recorded, err := d.store.HasProgrammeRecording(ctx, u.ID, p)
+		if err != nil {
+			return dvr.Rule{}, dvr.Job{}, "", err
+		}
+		if recorded {
+			return rule, dvr.Job{}, "already_recorded", nil
+		}
+	}
+	return rule, dvr.Job{}, "not_selected", nil
 }
 
 func recordingPadding(pre, post time.Duration, opt frontend.LiveRecordingOptions) (time.Duration, time.Duration) {
@@ -270,7 +325,7 @@ func (s *Service) DVRCancelJob(ctx context.Context, u *core.User, id string) (dv
 	d := s.recorder
 	j, err := d.store.Job(ctx, id)
 	if err != nil {
-		return dvr.Job{}, err
+		return dvr.Job{}, dvrRemovedAccess(ctx, d.store, u, "job", id, err)
 	}
 	if !u.IsOwner && j.UserID != u.ID {
 		return dvr.Job{}, core.ErrNotFound
@@ -282,7 +337,7 @@ func (s *Service) DVRCancelJob(ctx context.Context, u *core.User, id string) (dv
 		}
 		return j, ErrDVRRecordingElsewhere
 	}
-	return j, err
+	return j, dvrRemovedAccess(ctx, d.store, u, "job", id, err)
 }
 
 // DVRDeleteRule removes a rule and its airings that have not started. Finished
@@ -295,14 +350,28 @@ func (s *Service) DVRDeleteRule(ctx context.Context, u *core.User, id string) er
 	d := s.recorder
 	r, err := d.store.Rule(ctx, id)
 	if err != nil {
-		return err
+		return dvrRemovedAccess(ctx, d.store, u, "rule", id, err)
 	}
 	if !u.IsOwner && r.UserID != u.ID {
 		return core.ErrNotFound
 	}
 	if err := d.store.DeleteRule(ctx, id); err != nil {
-		return err
+		return dvrRemovedAccess(ctx, d.store, u, "rule", id, err)
 	}
 	d.Replan()
+	return nil
+}
+
+func dvrRemovedAccess(ctx context.Context, store *dvr.Store, u *core.User, kind, id string, err error) error {
+	if !errors.Is(err, core.ErrNotFound) {
+		return err
+	}
+	ownerID, err := store.RemovedOwner(ctx, kind, id)
+	if err != nil {
+		return err
+	}
+	if !u.IsOwner && u.ID != ownerID {
+		return core.ErrNotFound
+	}
 	return nil
 }

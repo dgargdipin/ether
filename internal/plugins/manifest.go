@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -126,7 +127,7 @@ func LintCopy(s string, max int) string {
 
 // capabilityKinds is the SPEC §5.1.3 table. A nil set means any kind.
 var capabilityKinds = map[Capability]map[Kind]bool{
-	CapStreamSource:    {KindSource: true},
+	CapStreamSource:    {KindSource: true, KindContent: true},
 	CapOnAirContent:    {KindExtension: true},
 	CapLiveTVPack:      {KindExtension: true},
 	CapDebridProvider:  {KindSource: true},
@@ -251,8 +252,11 @@ func (m Manifest) Validate() error {
 	if e.Icon != "" && !strings.HasSuffix(strings.ToLower(e.Icon), ".svg") && !strings.HasPrefix(e.Icon, "http") {
 		add("ether.icon", "must be an SVG file")
 	}
-	if m.HasCapability(CapSignIn) && e.Runtime.Kind != "remote" {
-		add("ether.runtime.kind", "sign-in providers require a remote runtime")
+	if e.Permissions.TCP != nil && e.Runtime.Kind != "hosted" {
+		add("ether.permissions.tcp", "requires a hosted runtime")
+	}
+	if m.HasCapability(CapSignIn) && e.Runtime.Kind != "remote" && e.Runtime.Kind != "hosted" {
+		add("ether.runtime.kind", "sign-in providers require a hosted or remote runtime")
 	}
 	if len(e.Contributes.Looks) > 0 && !m.HasCapability(CapLiveTVPack) {
 		add("ether.capabilities", "livetv_pack is required for style contributions")
@@ -350,8 +354,8 @@ func (m Manifest) Validate() error {
 		}
 	}
 	validatePermissions(e.Permissions, add)
-	if normLevel(e.Permissions.Sources) != "none" && !m.HasCapability(CapKindResolver) {
-		add("ether.permissions.sources", "needs the kind_resolver capability")
+	if normLevel(e.Permissions.Sources) != "none" && !m.HasCapability(CapKindResolver) && !m.HasCapability(CapStreamSource) {
+		add("ether.permissions.sources", "needs kind_resolver or stream_source")
 	}
 	validateSettings(e.Settings, add)
 	if search := e.Search; search != nil {
@@ -433,6 +437,19 @@ func isHTTPSURL(s string) bool {
 }
 
 func validatePermissions(p Permissions, add func(string, string)) {
+	if p.TCP != nil {
+		if p.TCP.Playback && !slices.Contains(p.TCP.Destinations, OperatorNetworkEntry) {
+			add("ether.permissions.tcp.playback", "requires addresses approved by the owner")
+		}
+		if len(p.TCP.Destinations) < 1 || len(p.TCP.Destinations) > 32 {
+			add("ether.permissions.tcp.destinations", "list between 1 and 32 addresses")
+		}
+		for _, address := range p.TCP.Destinations {
+			if address != OperatorNetworkEntry && manifestTCPAddress(address) == "" {
+				add("ether.permissions.tcp.destinations", "list a public server name with a port, or let the owner enter addresses")
+			}
+		}
+	}
 	for i, h := range p.Network {
 		if !isValidManifestNetworkEntry(h) {
 			add(fmt.Sprintf("ether.permissions.network[%d]", i), "must be a host name, \"operator\", or a wildcard only as *.example.com")
@@ -784,6 +801,13 @@ func validateContributes(m Manifest, add func(string, string)) {
 			add("ether.contributes.source.class", "must be debrid, usenet, indexer or direct")
 		}
 	}
+	if c.Source != nil && c.Source.Scope != "" {
+		if !m.HasCapability(CapStreamSource) {
+			add("ether.contributes.source.scope", "needs the stream_source capability")
+		} else if c.Source.Scope != "shared" && (c.Source.Scope != "own" || !m.AllowsOwnSource()) {
+			add("ether.contributes.source.scope", "use shared, or own for a content plugin with a library and source search")
+		}
+	}
 	if c.Source != nil && c.Source.Search != nil {
 		validateSourceSearch(c.Source.Search, m.HasCapability(CapStreamSource), e.Stremio, add)
 	}
@@ -1084,6 +1108,12 @@ func validateContributes(m Manifest, add func(string, string)) {
 	}
 	seenBadgeSets := map[string]bool{}
 	for i, pb := range c.PosterBadges {
+		if pb.RatingIconSVG != "" && (pb.RatingMark == "" || !validRatingIconSVG(pb.RatingIconSVG)) {
+			add(fmt.Sprintf("ether.contributes.posterBadges[%d].ratingIconSvg", i), "needs a source label and a static SVG up to 8192 bytes")
+		}
+		if pb.RatingMark != "" && !ratingMarkRe.MatchString(pb.RatingMark) {
+			add(fmt.Sprintf("ether.contributes.posterBadges[%d].ratingMark", i), "must be a short source mark")
+		}
 		base := fmt.Sprintf("ether.contributes.posterBadges[%d]", i)
 		if !posterBadgeKeyRe.MatchString(pb.Key) || seenBadgeSets[pb.Key] {
 			add(base+".key", "must be a unique key matching ^[a-z][a-z0-9_]{0,31}$")

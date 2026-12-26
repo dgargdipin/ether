@@ -157,7 +157,7 @@ func TestSlotRecoveryCooldownAcrossPlays(t *testing.T) {
 		{"unclassified encoder exit", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, nil, false},
 	} {
 		t.Run(recovery.name, func(t *testing.T) {
-			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"})
+			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"}, withPlaybackDB)
 			slot := core.VersionSelectorPrefix + "eyJrIjoidGllciIsImgiOjEwODB9"
 			h.m.deps.Resolver = slotTestResolver{Resolver: h.resolver, selector: slot, release: "A"}
 			caps := defaultCaps("slot-client")

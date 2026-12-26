@@ -12,6 +12,12 @@ import (
 // ErrSourceChanged signals an absent or different source revision.
 var ErrSourceChanged = errors.New("playback: source revision changed")
 
+// PlaybackFileError identifies a deterministic error opening or copying a file.
+type PlaybackFileError struct{ Cause error }
+
+func (e *PlaybackFileError) Error() string { return e.Cause.Error() }
+func (e *PlaybackFileError) Unwrap() error { return e.Cause }
+
 // LocalFileSource exposes the opened file for change detection. The path and
 // inode must still identify the same regular file when a revision is checked.
 type LocalFileSource interface{ LocalFile() *os.File }

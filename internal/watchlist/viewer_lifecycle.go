@@ -16,6 +16,9 @@ func init() {
 	// Runs after watchlist_items, whose triggers advance the destination's
 	// revision during a merge.
 	store.RegisterViewerTable("watchlist", "watchlist_revisions", "user_id", store.ViewerMergeDrop)
+	// Runs after watchlist_items, whose triggers refresh the destination's
+	// Home saved-title rows during a merge.
+	store.RegisterViewerTable("watchlist_home_page", "watchlist_home_items", "user_id", store.ViewerMergeMove, "item_key")
 	store.RegisterViewerTable("watchlist", "watchlist_episodes", "user_id", store.ViewerMergeMove, "item_key", "episode_key")
 	store.RegisterViewerTable("watchlist", "watchlist_community_jobs", "user_id", store.ViewerMergeDrop)
 	// Community locks use text keys because the writer also accepts external IDs.

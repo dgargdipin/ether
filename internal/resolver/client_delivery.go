@@ -32,27 +32,38 @@ type clientDeliveryState struct {
 }
 
 type clientDeliveryEvidence struct {
-	rates   [clientSampleCount]clientDeliverySample
-	stallAt time.Time
+	rates     [clientSampleCount]clientDeliverySample
+	stallAt   time.Time
+	copyLimit clientDeliverySample
 }
 
 func clientDeliveryIdentity(viewerID int64, caps core.ClientCaps) (clientDeliveryKey, bool) {
-	return clientDeliveryKey{viewerID, caps.ClientID, caps.ClientIP},
-		caps.Protocol == "vela" && !caps.NoPlaybackTelemetry && !caps.Download &&
+	return clientDeliveryKey{viewerID, string(caps.Protocol) + ":" + caps.ClientID, caps.ClientIP},
+		!caps.NoPlaybackTelemetry && !caps.Download &&
 			viewerID > 0 && caps.ClientID != "" && caps.ClientIP != ""
 }
 
 func (s *Service) ObserveClientThroughput(viewerID int64, caps core.ClientCaps, bps float64) {
 	if core.ValidClientThroughput(bps) {
-		s.observeClientDelivery(viewerID, caps, bps)
+		s.observeClientDelivery(viewerID, caps, bps, false)
 	}
 }
 
 func (s *Service) ObserveClientStall(viewerID int64, caps core.ClientCaps) {
-	s.observeClientDelivery(viewerID, caps, 0)
+	s.observeClientDelivery(viewerID, caps, 0, false)
 }
 
-func (s *Service) observeClientDelivery(viewerID int64, caps core.ClientCaps, bps float64) {
+// ObserveHLSCopyLimit receives a completed window of consecutive video segments.
+func (s *Service) ObserveHLSCopyLimit(viewerID int64, caps core.ClientCaps, bps float64) {
+	if core.ValidClientThroughput(bps) {
+		s.observeClientDelivery(viewerID, caps, bps, true)
+	}
+}
+
+func (s *Service) observeClientDelivery(viewerID int64, caps core.ClientCaps, bps float64, copyLimit bool) {
+	if !copyLimit && caps.Protocol != "vela" {
+		return
+	}
 	key, ok := clientDeliveryIdentity(viewerID, caps)
 	if !ok {
 		return
@@ -62,12 +73,12 @@ func (s *Service) observeClientDelivery(viewerID int64, caps core.ClientCaps, bp
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	recent, exists := state.samples[key]
-	if bps > 0 && now.Sub(recent.rates[0].at) < clientSampleInterval {
+	if !copyLimit && bps > 0 && now.Sub(recent.rates[0].at) < clientSampleInterval {
 		return
 	}
 	if !exists && len(state.samples) >= maxClientEstimates {
 		for k, v := range state.samples {
-			if now.Sub(v.rates[0].at) >= clientSampleLifetime && now.Sub(v.stallAt) >= clientSampleLifetime {
+			if now.Sub(v.rates[0].at) >= clientSampleLifetime && now.Sub(v.stallAt) >= clientSampleLifetime && now.Sub(v.copyLimit.at) >= clientSampleLifetime {
 				delete(state.samples, k)
 			}
 		}
@@ -78,7 +89,9 @@ func (s *Service) observeClientDelivery(viewerID int64, caps core.ClientCaps, bp
 	if state.samples == nil {
 		state.samples = make(map[clientDeliveryKey]clientDeliveryEvidence)
 	}
-	if bps > 0 {
+	if copyLimit {
+		recent.copyLimit = clientDeliverySample{at: now, bps: bps}
+	} else if bps > 0 {
 		copy(recent.rates[1:], recent.rates[:len(recent.rates)-1])
 		recent.rates[0] = clientDeliverySample{at: now, bps: bps}
 	} else {
@@ -105,6 +118,15 @@ func (s *Service) ClientDeliveryBudgetKbps(viewerID int64, caps core.ClientCaps)
 // selected release and its original output remain available.
 func (s *Service) ClientOpeningBudgetKbps(viewerID int64, caps core.ClientCaps) int {
 	rate, _ := s.recentClientDelivery(viewerID, caps)
+	if key, ok := clientDeliveryIdentity(viewerID, caps); ok {
+		state := &s.clientDelivery
+		state.mu.Lock()
+		limit := state.samples[key].copyLimit
+		state.mu.Unlock()
+		if s.now().Sub(limit.at) < clientSampleLifetime && (rate == 0 || limit.bps < rate) {
+			rate = limit.bps
+		}
+	}
 	return int(rate * .75 / 1000)
 }
 

@@ -22,10 +22,8 @@ type rdLists struct {
 	mu     sync.Mutex
 	recent rdList
 	full   rdList
-	// unsettled is the last whole-list read that did not add up, returned
-	// to misses until unsettledUntil instead of reading again.
-	unsettled      error
-	unsettledUntil time.Time
+	// A failed whole-list read briefly suppresses retries by its lane.
+	unsettled, keepUnsettled listFailure
 	// published, when set, runs after a read is kept and before its
 	// waiters wake (tests only).
 	published func()
@@ -45,8 +43,22 @@ type rdList struct {
 	flight *rdRead
 }
 
+type listFailure struct {
+	err   error
+	until time.Time
+}
+
+// Keep its retry hold private even after the list flight has completed.
+func (c *rdLists) failure(ctx context.Context) *listFailure {
+	if core.KeepWork(ctx) {
+		return &c.keepUnsettled
+	}
+	return &c.unsettled
+}
+
 // rdRead is a list read in flight.
 type rdRead struct {
+	cancelKeep context.CancelFunc
 	done       chan struct{}
 	err        error
 	reported   bool              // a caller has already returned err
@@ -115,6 +127,32 @@ func (c *rdLists) known(now time.Time, hash string) (string, error) {
 	return "", errRDListUnknown
 }
 
+// Play can proceed after a bounded scan. Keep must never treat a miss
+// from that cached prefix as evidence that another add is safe.
+func (l *rdList) missError(ctx context.Context, id string) error {
+	if id == "" && l.more && core.KeepWork(ctx) {
+		return errRDListUnknown
+	}
+	return nil
+}
+
+// warmRecentForPlay starts the same bounded inventory read Find uses. Take
+// a free account slot before publishing the shared flight so a Find holding
+// the last available slot can never wait on a warm-up queued behind it.
+func (p *realDebrid) warmRecentForPlay(ctx context.Context, e *entry) {
+	now := p.opts.Now()
+	c := &p.list
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.recent.fresh(now) || c.recent.flight != nil || !e.sem.tryAcquire(0) {
+		return
+	}
+	c.read(ctx, p.opts.Now, now, &c.recent, func(ctx context.Context) (rdList, error) {
+		defer e.release()
+		return p.loadRecent(ctx)
+	})
+}
+
 // find looks in the recent page and, when the account holds more than it
 // showed, in the whole list, reading each when it is not fresh.
 func (c *rdLists) find(ctx context.Context, clock func() time.Time, hash string, recent, all func(context.Context) (rdList, error)) (string, error) {
@@ -132,11 +170,12 @@ func (c *rdLists) find(ctx context.Context, clock func() time.Time, hash string,
 			l, load = &c.full, all
 			if l.fresh(now) {
 				id := l.byHash[hash]
+				err := l.missError(ctx, id)
 				c.mu.Unlock()
-				return id, nil
+				return id, err
 			}
-			if l.flight == nil && now.Before(c.unsettledUntil) {
-				err := c.unsettled
+			if l.flight == nil && now.Before(c.failure(ctx).until) {
+				err := c.failure(ctx).err
 				c.mu.Unlock()
 				return "", err
 			}
@@ -168,11 +207,12 @@ func (c *rdLists) findSince(ctx context.Context, clock func() time.Time, hash st
 		l := &c.full
 		if l.fresh(now) && !l.at.Before(after) {
 			id := l.byHash[hash]
+			err := l.missError(ctx, id)
 			c.mu.Unlock()
-			return id, nil
+			return id, err
 		}
-		if l.flight == nil && now.Before(c.unsettledUntil) {
-			err := c.unsettled
+		if l.flight == nil && now.Before(c.failure(ctx).until) {
+			err := c.failure(ctx).err
 			c.mu.Unlock()
 			return "", err
 		}
@@ -205,11 +245,12 @@ func (c *rdLists) findOther(ctx context.Context, clock func() time.Time, hash, s
 			l, load = &c.full, all
 			if l.fresh(now) && !l.at.Before(now) {
 				id, inFull := l.other(hash, stale)
+				err = l.missError(ctx, id)
 				c.mu.Unlock()
-				return id, listed || inFull, nil
+				return id, listed || inFull, err
 			}
-			if l.flight == nil && now.Before(c.unsettledUntil) {
-				err := c.unsettled
+			if l.flight == nil && now.Before(c.failure(ctx).until) {
+				err := c.failure(ctx).err
 				c.mu.Unlock()
 				return "", listed, err
 			}
@@ -242,7 +283,7 @@ func (c *rdLists) await(ctx context.Context, f *rdRead) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if f.dropped || f.err != nil && f.background && !lowPriority(ctx) {
+	if f.dropped || f.err != nil && f.background && !yieldsToPlay(ctx) {
 		return nil
 	}
 	if err := f.err; err != nil {
@@ -257,24 +298,38 @@ func (c *rdLists) await(ctx context.Context, f *rdRead) error {
 
 // read joins the read of l in flight or starts one. c.mu is held.
 func (c *rdLists) read(ctx context.Context, clock func() time.Time, now time.Time, l *rdList, load func(context.Context) (rdList, error)) *rdRead {
-	if l.flight != nil {
-		return l.flight
+	if active := l.flight; active != nil {
+		if active.cancelKeep == nil || yieldsToPlay(ctx) {
+			return active
+		}
+		// Foreground work starts its own read. The old result must never
+		// replace a newer listing, even if the transport ignores cancellation.
+		active.cancelKeep()
 	}
-	f := &rdRead{done: make(chan struct{}), background: lowPriority(ctx)}
+	f := &rdRead{done: make(chan struct{}), background: yieldsToPlay(ctx)}
 	l.flight = f
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerOpTimeout)
+	if f.background && (core.KeepAdd(ctx) || core.KeptBackground(ctx)) {
+		f.cancelKeep = cancel
+	}
 	go func() {
 		defer cancel()
 		got, err := load(ctx)
 		c.mu.Lock()
+		if l.flight != f {
+			f.err = core.ErrBudgetExhausted
+			c.mu.Unlock()
+			close(f.done)
+			return
+		}
 		l.flight = nil
 		switch {
 		case errors.Is(err, errRDListBudget):
 			err = notCountedError{err}
-			c.unsettled, c.unsettledUntil = err, clock().Add(listTTL)
+			*c.failure(ctx) = listFailure{err, clock().Add(listTTL)}
 		case errors.Is(err, errListUnsettled):
 			err = notCountedError{err}
-			c.unsettled, c.unsettledUntil = err, clock().Add(rdUnsettledHold)
+			*c.failure(ctx) = listFailure{err, clock().Add(rdUnsettledHold)}
 		case err == nil && (f.dropped || names(got.byHash, f.removed)):
 			f.dropped = true
 		case err == nil:

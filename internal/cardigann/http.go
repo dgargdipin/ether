@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 
 	"golang.org/x/text/encoding"
@@ -69,9 +71,10 @@ type httpSession struct {
 	publicClient *http.Client
 	origin       *url.URL
 
-	mu   sync.Mutex
-	ua   string
-	last time.Time
+	mu      sync.Mutex
+	ua      string
+	last    time.Time
+	playing int // active Play searches
 }
 
 func newHTTPSession(def *Definition, origin *url.URL, hc *http.Client, flare func() string, log *slog.Logger) *httpSession {
@@ -80,20 +83,17 @@ func newHTTPSession(def *Definition, origin *url.URL, hc *http.Client, flare fun
 	if base == nil {
 		base = egress.Client(egress.CapIndexers, defaultHTTPTimeout)
 	}
-	c := &http.Client{
-		Transport: base.Transport,
-		Timeout:   base.Timeout,
-		Jar:       jar,
-		// Redirects are followed by hand so magnet redirects, login
-		// detection and POST→GET semantics are under our control.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	c := *base
+	c.Jar = jar
+	// Redirects are followed by hand so magnet redirects, login
+	// detection and POST→GET semantics are under our control.
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if c.Timeout == 0 {
 		c.Timeout = defaultHTTPTimeout
 	}
-	public := (&safefetch.Guard{}).Client(c)
+	public := (&safefetch.Guard{}).Client(&c)
 	public.Jar = nil
-	s := &httpSession{client: c, publicClient: public, origin: origin, jar: jar, flare: flare, log: log, ua: defaultUserAgent, site: def.Name, flareHC: egress.Client(egress.CapDirect, flareMaxTimeout+30*time.Second)}
+	s := &httpSession{client: &c, publicClient: public, origin: origin, jar: jar, flare: flare, log: log, ua: defaultUserAgent, site: def.Name, flareHC: egress.Client(egress.CapDirect, flareMaxTimeout+30*time.Second)}
 	if def.RequestDelay > 0 {
 		// Bounded before converting: an absurd value (1e30, .inf) would
 		// overflow the Duration and stall or skip pacing.
@@ -109,13 +109,16 @@ func newHTTPSession(def *Definition, origin *url.URL, hc *http.Client, flare fun
 
 // request is one HTTP request a definition issues.
 type request struct {
-	method    string
-	url       string
-	form      []KV   // encoded in the site charset
-	raw       string // pre-encoded query appended as is ($raw inputs)
-	headers   http.Header
-	follow    bool
-	anonymous bool
+	chargeHit   func() error
+	hit         *newznab.PendingHit
+	nzbDownload bool
+	method      string
+	url         string
+	form        []KV   // encoded in the site charset
+	raw         string // pre-encoded query appended as is ($raw inputs)
+	headers     http.Header
+	follow      bool
+	anonymous   bool
 }
 
 // response is a fully read HTTP response.
@@ -175,28 +178,89 @@ func (s *httpSession) userAgent() string {
 	return s.ua
 }
 
-// pace waits out the definition's request delay.
-func (s *httpSession) pace(ctx context.Context) error {
-	if s.delay <= 0 {
-		return nil
+// pace returns the departure it claimed after waiting out the site delay.
+func (s *httpSession) pace(ctx context.Context) (time.Time, error) {
+	if s.delay <= 0 && !core.KeepWork(ctx) {
+		return time.Time{}, nil
 	}
 	s.mu.Lock()
 	wait := time.Until(s.last.Add(s.delay))
+	if core.KeepWork(ctx) {
+		// Keep never takes a future departure. Recheck Play after host
+		// admission, just before handing the request to the HTTP client.
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return time.Time{}, err
+		}
+		if s.playing != 0 || wait > 0 {
+			s.mu.Unlock()
+			return time.Time{}, core.ErrIndexerHostBusy
+		}
+	}
+	if s.delay <= 0 {
+		s.mu.Unlock()
+		return time.Time{}, nil
+	}
 	if wait < 0 {
 		wait = 0
 	}
-	s.last = time.Now().Add(wait)
+	departure := time.Now().Add(wait)
+	s.last = departure
 	s.mu.Unlock()
 	if wait == 0 {
-		return nil
+		return departure, nil
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case <-t.C:
-		return nil
+		return departure, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return time.Time{}, ctx.Err()
+	}
+}
+
+// Keep waits out the site delay without holding a host slot or reserving
+// a departure. Play can overtake a waiting fallback at any time.
+func (s *httpSession) acquireHost(ctx context.Context, target string, chargeHit func() error) (func(), error) {
+	if !core.KeepWork(ctx) {
+		return s.hosts.Acquire(ctx, target, s.site)
+	}
+	for {
+		s.mu.Lock()
+		playing, last := s.playing > 0, s.last
+		wait := time.Until(last.Add(s.delay))
+		s.mu.Unlock()
+		if playing {
+			return nil, core.ErrIndexerHostBusy
+		}
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(wait):
+				continue
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if chargeHit != nil {
+			if err := chargeHit(); err != nil {
+				return nil, err
+			}
+		}
+		release, err := s.hosts.Acquire(ctx, target, s.site)
+		if err != nil {
+			return nil, err
+		}
+		// Play may have overtaken us during budget I/O. Return the
+		// reservation now instead of carrying it into another wait.
+		if _, err := s.pace(ctx); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
 	}
 }
 
@@ -242,6 +306,43 @@ func (s *httpSession) do(ctx context.Context, req request) (*response, error) {
 	return resp, nil
 }
 
+// Send session cookies only to the site. A rejected search may set
+// anonymous cookies, so never let its response rewrite the shared jar.
+func (s *httpSession) readSession(req *http.Request, row sessionRow) *http.Client {
+	client := *s.client
+	client.Jar = nil
+	live := s.jar.Cookies(req.URL)
+	if len(row.Cookies) == 0 {
+		for _, c := range live {
+			req.AddCookie(c)
+		}
+		return &client
+	}
+	// A challenge retry uses the fresh clearance and browser identity.
+	renewed := false
+	for _, c := range live {
+		if clearanceCookie(c.Name) {
+			renewed = true
+		} else if slices.ContainsFunc(row.Cookies, func(saved savedCookie) bool { return saved.Name == c.Name }) {
+			continue
+		}
+		req.AddCookie(c)
+	}
+	for _, c := range row.Cookies {
+		if c.Name != "" && !(clearanceCookie(c.Name) && hasCookie(live, c.Name)) {
+			req.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
+		}
+	}
+	if !renewed && row.UserAgent != "" && req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", row.UserAgent)
+	}
+	return &client
+}
+
+func hasCookie(cookies []*http.Cookie, name string) bool {
+	return slices.ContainsFunc(cookies, func(c *http.Cookie) bool { return c.Name == name })
+}
+
 func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, error) {
 	method := strings.ToUpper(req.method)
 	if method == "" {
@@ -280,8 +381,10 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 	}
 	hopHeaders := req.headers
 	for hop := 0; ; hop++ {
-		if err := s.pace(ctx); err != nil {
-			return nil, err
+		if !core.KeepWork(ctx) {
+			if _, err := s.pace(ctx); err != nil {
+				return nil, err
+			}
 		}
 		var rd io.Reader
 		if method == http.MethodPost {
@@ -309,6 +412,9 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 				hreq.Header.Add(k, v)
 			}
 		}
+		if row, ok := ctx.Value(keepSessionKey{}).(sessionRow); ok && !anonymous {
+			client = s.readSession(hreq, row)
+		}
 		if hreq.Header.Get("User-Agent") == "" {
 			hreq.Header.Set("User-Agent", s.userAgent())
 		}
@@ -321,9 +427,12 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		if s.log != nil {
 			s.log.Debug("cardigann request", "site", s.site, "method", method, "host", target.Host, "path", target.Path)
 		}
-		releaseHost, err := s.hosts.Acquire(ctx, target.String(), s.site)
+		releaseHost, err := s.acquireHost(ctx, target.String(), req.chargeHit)
 		if err != nil {
 			return nil, err
+		}
+		if req.hit != nil {
+			req.hit.Sent = true
 		}
 		hresp, err := client.Do(hreq)
 		if err != nil {
@@ -363,12 +472,22 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 				}
 			}
 		}
-		data, err := io.ReadAll(io.LimitReader(bodyReader, maxResponseBytes+1))
+		var observe func(string, time.Time, bool)
+		if req.nzbDownload && hresp.StatusCode/100 == 2 {
+			observe = core.NZBSegmentObserver(ctx)
+		}
+		data, err := nzb.ReadWithOpeningObserver(io.LimitReader(bodyReader, maxResponseBytes+1), observe)
 		if bodyReader != hresp.Body {
 			bodyReader.Close()
 		}
 		hresp.Body.Close()
 		releaseHost()
+		if req.hit != nil {
+			// Settle before another hop or a challenge retry can wait.
+			if settleErr := req.hit.Settle(); settleErr != nil {
+				return nil, settleErr
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: read response: %w", s.site, err)
 		}
@@ -455,6 +574,34 @@ type flareSolution struct {
 	} `json:"cookies"`
 }
 
+// Ordinary solves register before waiting for a host slot. Keep yields
+// to them across all sites using the same solver.
+var solverActivity = struct {
+	sync.Mutex
+	active map[string]int
+}{active: make(map[string]int)}
+
+func enterSolver(u *url.URL, keep bool) (func(), error) {
+	key := siteOrigin(u)
+	if (u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") {
+		key = strings.TrimSuffix(key, ":"+u.Port())
+	}
+	solverActivity.Lock()
+	defer solverActivity.Unlock()
+	if keep && solverActivity.active[key] != 0 {
+		return nil, core.ErrIndexerHostBusy
+	}
+	solverActivity.active[key]++
+	return func() {
+		solverActivity.Lock()
+		defer solverActivity.Unlock()
+		solverActivity.active[key]--
+		if solverActivity.active[key] == 0 {
+			delete(solverActivity.active, key)
+		}
+	}, nil
+}
+
 // solve asks FlareSolverr to load target in its browser, then adopts the
 // clearance cookies and user agent so direct requests pass.
 func (s *httpSession) solve(ctx context.Context, flare, target string) (*flareSolution, error) {
@@ -471,11 +618,22 @@ func (s *httpSession) solve(ctx context.Context, flare, target string) (*flareSo
 	if s.log != nil {
 		s.log.Info("cardigann: solving browser challenge through FlareSolverr", "site", s.site)
 	}
+	if !core.KeepWork(ctx) {
+		leave, _ := enterSolver(req.URL, false)
+		defer leave()
+	}
 	releaseHost, err := s.hosts.Acquire(ctx, endpoint, s.site)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseHost()
+	if core.KeepWork(ctx) {
+		leave, err := enterSolver(req.URL, true)
+		if err != nil {
+			return nil, err
+		}
+		defer leave()
+	}
 	resp, err := s.flareHC.Do(req)
 	if err != nil {
 		var ue *url.Error
@@ -519,7 +677,8 @@ func (s *httpSession) solve(ctx context.Context, flare, target string) (*flareSo
 		}
 		cookies = append(cookies, ck)
 	}
-	s.jar.SetCookies(u, cookies)
+	row, _ := ctx.Value(keepSessionKey{}).(sessionRow)
+	s.jar.mergeSolution(u, cookies, row.Cookies)
 	if ua := strings.TrimSpace(out.Solution.UserAgent); ua != "" {
 		s.mu.Lock()
 		s.ua = ua
@@ -573,13 +732,17 @@ func (s *httpSession) setCookieString(site *url.URL, raw string) int {
 	return len(list)
 }
 
+func clearanceCookie(name string) bool {
+	n := strings.ToLower(name)
+	return strings.HasPrefix(n, "cf_") || strings.HasPrefix(n, "__cf") || strings.HasPrefix(n, "__ddg")
+}
+
 // clearCookies drops the session's cookies before a fresh login, keeping
 // browser-challenge clearance cookies (cf_*, __cf*, __ddg*) for the site.
 func (s *httpSession) clearCookies(site *url.URL) {
 	var keep []*http.Cookie
 	for _, c := range s.jar.Cookies(site) {
-		n := strings.ToLower(c.Name)
-		if strings.HasPrefix(n, "cf_") || strings.HasPrefix(n, "__cf") || strings.HasPrefix(n, "__ddg") {
+		if clearanceCookie(c.Name) {
 			keep = append(keep, &http.Cookie{Name: c.Name, Value: c.Value, Path: "/"})
 		}
 	}
@@ -591,19 +754,96 @@ func (s *httpSession) clearCookies(site *url.URL) {
 
 // resettableJar is a cookie jar that can be emptied while requests run.
 type resettableJar struct {
-	mu  sync.RWMutex
-	jar *cookiejar.Jar
+	mu      sync.RWMutex
+	jar     *cookiejar.Jar
+	session func() (bool, int64)
+	// Cookies returns only names and values. Keep the scopes, without
+	// cookie values, so a solve can distinguish same-name cookies.
+	scopes map[cookieScope]struct{}
 }
 
 func newResettableJar() *resettableJar {
-	j, _ := cookiejar.New(nil)
-	return &resettableJar{jar: j}
+	j := &resettableJar{}
+	j.reset()
+	return j
+}
+
+// hostOnly marks a cookie set without a Domain attribute: only its own host
+// sees it, never a subdomain.
+type cookieScope struct {
+	name, domain, path string
+	hostOnly           bool
+}
+
+func scopeOf(u *url.URL, c *http.Cookie) cookieScope {
+	domain := strings.TrimPrefix(c.Domain, ".")
+	hostOnly := domain == ""
+	if hostOnly {
+		domain = u.Hostname()
+	}
+	path := c.Path
+	if !strings.HasPrefix(path, "/") {
+		path = "/"
+		if end := strings.LastIndexByte(u.Path, '/'); end > 0 {
+			path = u.Path[:end]
+		}
+	}
+	return cookieScope{c.Name, strings.ToLower(domain), path, hostOnly}
 }
 
 func (j *resettableJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.setLocked(u, cookies)
+}
+
+func (j *resettableJar) setLocked(u *url.URL, cookies []*http.Cookie) {
 	j.jar.SetCookies(u, cookies)
+	for _, c := range cookies {
+		scope := scopeOf(u, c)
+		if c.MaxAge < 0 {
+			delete(j.scopes, scope)
+		} else {
+			j.scopes[scope] = struct{}{}
+		}
+	}
+}
+
+func (j *resettableJar) mergeSolution(u *url.URL, cookies []*http.Cookie, restored []savedCookie) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	logged := false
+	if j.session != nil {
+		logged, _ = j.session()
+	}
+	protected := map[string]bool{}
+	for _, c := range restored {
+		protected[c.Name] = true
+	}
+	// The jar filters by path and drops expired cookies. Check the original
+	// scopes, even if the challenge and its reply each use a different path.
+	// A scope this host cannot see belongs to another host: leave it alone.
+	host := strings.ToLower(u.Hostname())
+	for scope := range j.scopes {
+		if host != scope.domain && (scope.hostOnly || !strings.HasSuffix(host, "."+scope.domain)) {
+			continue
+		}
+		target := url.URL{Scheme: "https", Host: u.Host, Path: scope.path}
+		if !hasCookie(j.jar.Cookies(&target), scope.name) {
+			delete(j.scopes, scope)
+			continue
+		}
+		if clearanceCookie(scope.name) {
+			if hasCookie(cookies, scope.name) {
+				j.jar.SetCookies(u, []*http.Cookie{{Name: scope.name, Domain: scope.domain, Path: scope.path, MaxAge: -1}})
+				delete(j.scopes, scope)
+			}
+		} else if logged || len(restored) > 0 {
+			protected[scope.name] = true
+		}
+	}
+	cookies = slices.DeleteFunc(cookies, func(c *http.Cookie) bool { return !clearanceCookie(c.Name) && protected[c.Name] })
+	j.setLocked(u, cookies)
 }
 
 func (j *resettableJar) Cookies(u *url.URL) []*http.Cookie {
@@ -616,5 +856,6 @@ func (j *resettableJar) reset() {
 	fresh, _ := cookiejar.New(nil)
 	j.mu.Lock()
 	j.jar = fresh
+	j.scopes = make(map[cookieScope]struct{})
 	j.mu.Unlock()
 }

@@ -17,7 +17,7 @@ func TestEpisodeProjectionQueryPlanSeeksByKey(t *testing.T) {
 	if store.DialectOf(c.db) != store.SQLite {
 		t.Skip("SQLite query plan")
 	}
-	rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+episodeProjectionQuery("(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT))"),
+	rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+episodeProjectionQuery("VALUES (CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT))"),
 		int64(4000000010010001), "tvdb", "absolute")
 	if err != nil {
 		t.Fatal(err)

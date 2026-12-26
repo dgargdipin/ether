@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/par2"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
@@ -428,7 +429,7 @@ func TestRepairedSpanStoredOnce(t *testing.T) {
 		}
 		if !unique[seg] {
 			unique[seg] = true
-			charged += int64(len(seg.data))
+			charged += int64(cap(seg.data))
 		}
 	}
 	used := e.hot.used
@@ -540,5 +541,29 @@ func TestRepairedGrownTailDoesNotOverlapNextFile(t *testing.T) {
 	}
 	if got, ok := e2.cachedSegment(context.Background(), cacheID, 25, next, 0); !ok || !bytes.Equal(got.data, nextHead.data) {
 		t.Fatal("repair changed the next file's original disk key")
+	}
+}
+
+func TestExactFileSelectionUsesHiddenRecoveryVolume(t *testing.T) {
+	f, doc, want := repairPost(t)
+	f.setMissing(postID("repair.mkv", 7))
+	target, err := debrid.EpisodeNZB(doc, &core.ReleaseTarget{ExactFile: "repair.mkv", AllowNonVideo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTestEngine(t, f, nil, repairOpts())
+	files, err := e.ListFiles(t.Context(), "exact", target)
+	if err != nil || len(files) != 2 || files[0].Path != "repair.mkv" || files[1].Path != "stream.par2" {
+		t.Fatalf("selection listed %+v: %v", files, err)
+	}
+	if _, err := debrid.EpisodeNZB(target, &core.ReleaseTarget{ExactFile: "stream.vol0+4.par2", AllowNonVideo: true}); err == nil {
+		t.Fatal("selected a repair-only file for playback")
+	}
+	src := openSource(t, e, "exact", target)
+	defer src.Close()
+	got := make([]byte, len(want))
+	n, err := src.ReadAt(got, 0)
+	if err != nil || n != len(want) || !bytes.Equal(got, want) || e.Stats().RepairSuccesses != 1 {
+		t.Fatalf("read %d bytes, exact=%v, err=%v, stats=%+v", n, bytes.Equal(got, want), err, e.Stats())
 	}
 }

@@ -70,12 +70,13 @@ type PlaybackViewerContext struct {
 
 // PlaybackClientContext describes the playback client device and protocol.
 type PlaybackClientContext struct {
-	ID       string `json:"id,omitempty" event:"label=Client ID;example=appletv-living-room"`
-	Name     string `json:"name,omitempty" event:"label=Client name;example=Living Room Apple TV"`
-	Platform string `json:"platform,omitempty" event:"label=Client platform;example=tvOS"`
-	Product  string `json:"product,omitempty" event:"label=Client product;example=Vela"`
-	Version  string `json:"version,omitempty" event:"label=Client version;example=1.8.0"`
-	Protocol string `json:"protocol,omitempty" event:"label=Client protocol;enum=vela|plex|jellyfin|emby|dlna|webdav|silo;example=vela"`
+	AttemptID string `json:"attemptId,omitempty" event:"label=Client playback attempt ID"`
+	ID        string `json:"id,omitempty" event:"label=Client ID;example=appletv-living-room"`
+	Name      string `json:"name,omitempty" event:"label=Client name;example=Living Room Apple TV"`
+	Platform  string `json:"platform,omitempty" event:"label=Client platform;example=tvOS"`
+	Product   string `json:"product,omitempty" event:"label=Client product;example=Vela"`
+	Version   string `json:"version,omitempty" event:"label=Client version;example=1.8.0"`
+	Protocol  string `json:"protocol,omitempty" event:"label=Client protocol;enum=vela|plex|jellyfin|emby|dlna|webdav|silo;example=vela"`
 }
 
 // PlaybackNetworkContext describes network locality for a playback session.
@@ -172,10 +173,12 @@ type PlaybackSessionCompletedPayload struct {
 
 // PlaybackSessionFailedPayload is emitted when playback fails to start or continue.
 type PlaybackSessionFailedPayload struct {
+	ReasonSubject    string `json:"reasonSubject,omitempty" event:"label=Name in reason;pii"`
 	OtherCopiesTried bool   `json:"otherCopiesTried,omitempty" event:"label=Other copies tried"`
 	Pictured         bool   `json:"pictured,omitempty" event:"label=Playback showed a picture"`
 	QualityProfile   string `json:"qualityProfile,omitempty" event:"label=Quality profile"`
 	RequestedAtMS    int64  `json:"requestedAtMs,omitempty" event:"label=Playback requested at;unit=ms"`
+	ConsoleReason    string `json:"consoleReason,omitempty" event:"label=Console playback reason;secret"`
 	ReasonCode       string `json:"reasonCode,omitempty" event:"label=Reason code;example=unreleased"`
 	Reason           string `json:"reason,omitempty" event:"label=Reason;example=not released until 12 Dec 2026"`
 	ReleaseDate      string `json:"releaseDate,omitempty" event:"label=Release date;example=2026-12-12"`
@@ -311,6 +314,9 @@ type PlaybackTranscodeFallbackPayload struct {
 	ToHWAccel        string `json:"toHWAccel,omitempty" event:"label=Replacement hardware accelerator;example=NVIDIA NVENC"`
 	Reason           string `json:"reason" event:"label=Fallback reason;example=hardware encoder session init failed"`
 	ActiveTranscodes int    `json:"activeTranscodes,omitempty" event:"label=Active transcodes;example=2"`
+	SourceVideo      string `json:"sourceVideo,omitempty" event:"label=Source video;example=hevc Main 10, 10-bit, yuv420p10le, HDR10, 3840x2160, 23.976 fps"`
+	FFmpegArgs       string `json:"ffmpegArgs,omitempty" event:"label=Failed conversion command;example=-hwaccel qsv -i [redacted] -c:v h264_qsv"`
+	FFmpegError      string `json:"ffmpegError,omitempty" event:"label=Conversion error;example=[h264_qsv] Error during encoding: device failed (-17)"`
 }
 
 // registerMediaSchema registers a media/delivery schema via the shared

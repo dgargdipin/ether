@@ -48,7 +48,7 @@ func (h *Handler) handleProfileGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	id := r.PathValue("id")
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		groups, err := g.ProfileGroups(ctx)
 		if err != nil {
 			writeProfileGroupError(w, r, err)

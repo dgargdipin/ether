@@ -45,3 +45,28 @@ func TestSearchCandidateTypesRespectLibraryAccess(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchKeepsSharedTitlesAfterCollectionLibraryIsHidden(t *testing.T) {
+	viewer := &core.User{ID: 1, AllowedLibraries: []core.LibraryID{1, 9}}
+	movie := core.Title{Key: core.MovieKey(123), Title: "Star", Type: core.TypeMovie}
+	libs := fakeCollectionLibraries{
+		{ID: 8, Source: core.LibraryCollection, MediaType: core.TypeMovie, CollectionID: 21, Hidden: true},
+		{ID: 1, Source: core.LibraryBuiltin, MediaType: core.TypeMovie},
+	}
+	// The first media section is a different custom collection, which is
+	// not shared with this viewer.
+	visibility := Visibility{SectionFor: func(core.MediaType) (int, bool) { return 11, true }}
+	s := &Service{d: ServiceDeps{
+		Protocol:        "jellyfin",
+		Active:          func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		PluginLibraries: libs,
+		Visibility:      visibility,
+		Search: Search{Visibility: visibility, Catalog: func(context.Context, string, []core.MediaType, int) ([]core.Title, error) {
+			return []core.Title{movie}, nil
+		}},
+	}}
+	page, err := s.Search(t.Context(), viewer, core.Device{}, "Star", frontend.ItemQuery{Types: []core.MediaType{core.TypeMovie}})
+	if err != nil || len(page.Page.Items) != 1 || page.Page.Items[0].Key != movie.Key {
+		t.Fatalf("search after hiding a collection: %+v, %v", page, err)
+	}
+}

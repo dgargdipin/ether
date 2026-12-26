@@ -69,7 +69,7 @@ func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Dec
 	}
 	tc := s.transcoder()
 	caps := relayCaps(ss.caps)
-	opts := core.DecideOptions{AudioStream: -1, SubtitleStream: -1}
+	opts := liveAudioOptions(info, caps)
 	next := tc.Decide(info, caps, opts)
 	if ss.caps.Protocol == "vela" && next.EncodesVideo(info) && next.VideoCodec == "hevc" &&
 		transcode.OutputDynamicRange(info, next) == "sdr" && caps.SupportsVideo("h264") &&

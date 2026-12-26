@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -94,14 +95,12 @@ func TestFTSFoldMatchesTrigger(t *testing.T) {
 func TestPersonNamesFoldMatchesTrigger(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
-	if store.DialectOf(db) == store.Postgres {
-		t.Skip("PostgreSQL keeps person names with its row trigger")
-	}
+	postgres := store.DialectOf(db) == store.Postgres
 	c, err := New(db, nil, config.Catalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.personFold {
+	if !postgres && !c.personFold {
 		t.Fatal("the person-name triggers do not honour the bulk marker")
 	}
 	// Person 1 is known before through the trigger path (a credit written
@@ -114,10 +113,15 @@ func TestPersonNamesFoldMatchesTrigger(t *testing.T) {
 			Released: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC), Cast: cast}
 	}
 	p := func(id int64, name, role string) core.Person { return core.Person{TMDB: id, Name: name, Role: role} }
+	withdrawn := title(4, p(2, "Bo", "d"), p(3, "Before Cy", "e"), p(4, "", "f"))
+	show := core.ShowKey(8004)
+	withdrawn.Key, withdrawn.Type, withdrawn.ShowKey = core.EpisodeKey(8004, 1, 1), core.TypeEpisode, show
+	withdrawn.Season, withdrawn.Episode = 1, 1
 	batch := []core.Title{
 		title(1, p(1, "Ann New", "a"), p(2, "", "b"), p(3, "Cy", "c")),
-		title(2, p(2, "Bo", "d"), p(3, "Cy", "e"), p(4, "", "f")),
+		withdrawn,
 		title(3, p(1, "", "g"), p(5, "Di", "h")),
+		title(2, p(3, "Cy", "i")),
 	}
 	if err := c.upsertMany(ctx, batch, upsertOpts{browsable: true, detail: true}); err != nil {
 		t.Fatal(err)
@@ -125,7 +129,7 @@ func TestPersonNamesFoldMatchesTrigger(t *testing.T) {
 	want := map[int64]struct {
 		name    string
 		credits int
-	}{1: {"Ann New", 3}, 2: {"Bo", 2}, 3: {"Cy", 2}, 4: {"", 1}, 5: {"Di", 1}}
+	}{1: {"Ann New", 3}, 2: {"Bo", 2}, 3: {"Cy", 3}, 4: {"", 1}, 5: {"Di", 1}}
 	rows, err := db.QueryContext(ctx, `SELECT person_tmdb, name, credits FROM catalog_person_names ORDER BY person_tmdb`)
 	if err != nil {
 		t.Fatal(err)
@@ -146,8 +150,38 @@ func TestPersonNamesFoldMatchesTrigger(t *testing.T) {
 		t.Fatalf("%d people, want %d", got, len(want))
 	}
 	var counted int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_credits c JOIN catalog_person_names p ON p.person_tmdb=c.person_tmdb`).Scan(&counted); err != nil || counted != 9 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_credits c JOIN catalog_person_names p ON p.person_tmdb=c.person_tmdb`).Scan(&counted); err != nil || counted != 10 {
 		t.Fatalf("credits joined to people: %d %v", counted, err)
+	}
+	// A conflicting insert never changed the credits table. A rename changes
+	// only the display name, and removing one of several credits keeps it.
+	for _, q := range []string{
+		`INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord) VALUES (1,1,'Wrong','r','cast',0) ON CONFLICT DO NOTHING`,
+		`UPDATE catalog_credits SET name='Ann Renamed' WHERE key=1 AND person_tmdb=1`,
+		`DELETE FROM catalog_credits WHERE key=1 AND person_tmdb=1`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var name string
+	if err := db.QueryRowContext(ctx, `SELECT name,credits FROM catalog_person_names WHERE person_tmdb=1`).Scan(&name, &counted); err != nil || name != "Ann Renamed" || counted != 2 {
+		t.Fatalf("person 1 after rename and removal: %q, %d, %v", name, counted, err)
+	}
+	season := 1
+	if err := c.upsertItems(ctx, nil, func(ctx context.Context, tx *sql.Tx) error {
+		return c.removeMissingChildren(ctx, tx, show, &season, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_person_names WHERE person_tmdb=4`).Scan(&counted); err != nil || counted != 0 {
+		t.Fatalf("person 4 after final credit removed: %d %v", counted, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT name,credits FROM catalog_person_names WHERE person_tmdb=3`).Scan(&name, &counted); err != nil || name != "Cy" || counted != 2 {
+		t.Fatalf("person 3 after episode removal: %q, %d, %v", name, counted, err)
+	}
+	if postgres {
+		return
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('integrity-check')`); err != nil {
 		t.Fatalf("person search index differs from catalog_person_names: %v", err)

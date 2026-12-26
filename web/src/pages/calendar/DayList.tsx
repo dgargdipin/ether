@@ -50,12 +50,12 @@ export function DayList({
                 variant={landscape ? "wide" : "poster"}
                 className={
                   landscape
-                    ? "aspect-[4/3] w-28 shrink-0 rounded-lg sm:aspect-video sm:w-44"
+                    ? "aspect-[4/3] w-24 shrink-0 rounded-lg sm:aspect-video sm:w-44"
                     : "aspect-[2/3] w-[4.5rem] shrink-0 rounded-lg sm:w-[5.5rem]"
                 }
               />
               <span className="min-w-0 flex-1">
-                <span className="block text-xl leading-tight font-semibold tracking-tight text-fg [overflow-wrap:anywhere]">
+                <span className="block text-base leading-tight font-semibold tracking-tight text-fg [overflow-wrap:anywhere] sm:text-xl">
                   {e.title}
                 </span>
                 <span className="mt-1 block text-xs text-fg-muted [overflow-wrap:anywhere] sm:text-sm">

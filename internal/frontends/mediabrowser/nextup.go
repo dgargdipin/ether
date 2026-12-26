@@ -5,7 +5,6 @@ import (
 	"reflect"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 func (i *instance) nextUpSeries(r *http.Request, viewer *frontend.Viewer) (frontend.RatingKey, bool) {
@@ -14,7 +13,7 @@ func (i *instance) nextUpSeries(r *http.Request, viewer *frontend.Viewer) (front
 	if !explicit {
 		raw = firstLibraryParent(r)
 	}
-	key, err := ids.ParseRatingKeyGUID(raw)
+	key, err := i.resolveItemKey(r, viewer, raw)
 	if err != nil {
 		return 0, explicit
 	}
@@ -58,7 +57,7 @@ func (i *instance) seriesNextUp(r *http.Request, v *frontend.Viewer, series fron
 
 // watchOrderNextUp lets a player ask about the exact item that just played.
 func (i *instance) watchOrderNextUp(r *http.Request, v *frontend.Viewer) ([]frontend.Title, bool) {
-	key, err := ids.ParseRatingKeyGUID(firstQuery(r, "fromItemId"))
+	key, err := i.resolveItemKey(r, v, firstQuery(r, "fromItemId"))
 	if err != nil {
 		return nil, false
 	}
@@ -94,4 +93,50 @@ func (i *instance) watchOrderEpisodePage(r *http.Request, v *frontend.Viewer, sh
 		end = start + min(q.Limit, end-start)
 	}
 	return frontend.Page{Items: items[start:end], Total: len(items), TotalExact: true}, true
+}
+
+// Refresh the authorized episode metadata together. An omitted title retains
+// the metadata Next Up already selected, including scheduled episodes.
+func (i *instance) refreshNextUpEpisodes(r *http.Request, viewer *frontend.Viewer, page []frontend.Title, seriesScoped bool) {
+	var keys []frontend.RatingKey
+	for _, title := range page {
+		if title.Type == frontend.TypeEpisode {
+			keys = append(keys, title.Key)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	stored := make(map[frontend.RatingKey]frontend.Title, len(keys))
+	if batch, ok := i.host.Experience.(frontend.TitleBatchReader); ok {
+		ctx := frontend.WithLocalResponse(r.Context())
+		titles, err := batch.BatchTitles(ctx, viewer, keys)
+		if err != nil {
+			return
+		}
+		for _, title := range titles {
+			stored[title.Key] = title
+		}
+	} else {
+		for _, key := range keys {
+			if title, ok := i.storedListTitle(r, viewer, key); ok {
+				stored[key] = title
+			}
+		}
+	}
+	for n, title := range page {
+		fresh := stored[title.Key]
+		if title.Type != frontend.TypeEpisode || fresh.Type != frontend.TypeEpisode {
+			continue
+		}
+		if seriesScoped {
+			// The series lookup already projected the viewer's episode order.
+			fresh.ShowKey, fresh.ParentKey = title.ShowKey, title.ParentKey
+			fresh.Season, fresh.SeasonTitle, fresh.Episode = title.Season, title.SeasonTitle, title.Episode
+		}
+		if fresh.ShowTitle == "" {
+			fresh.ShowTitle = title.ShowTitle
+		}
+		page[n] = fresh
+	}
 }

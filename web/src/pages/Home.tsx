@@ -43,13 +43,22 @@ import {
   type HealthVerdict,
 } from "../components/HealthPill";
 import { ServerPanel } from "../components/ServerPanel";
-import { StatusDot } from "../components/status";
+import { StatusDot, UpgradeStepLine } from "../components/status";
 import { getLocale, localized, t, tn } from "../i18n";
 import { api } from "../lib/api";
 import type { ActivityDay, RowInsight, Viewer } from "../lib/contract";
-import { fixed, formatNumber, formatPercent, formatRate, relativeTime } from "../lib/format";
+import {
+  fixed,
+  formatClockTime,
+  formatNumber,
+  formatPercent,
+  formatRate,
+  relativeTime,
+} from "../lib/format";
 import {
   channelLabel,
+  hasOwnMedia,
+  isAwaySession,
   isPausedSession,
   isPlayingSession,
   reservationLabel,
@@ -68,7 +77,7 @@ import type { EtherConfig } from "../lib/types";
 import { useLocale } from "../i18n/react";
 import { streamNodeName } from "./activity/cluster";
 import { PlayDrawer, usePlayParam } from "./activity/PlayDrawer";
-import { hoursOf } from "./activity/types";
+import { hoursOf, streamDeliveryReasonLabel } from "./activity/types";
 import { connectDevicePath } from "./setup/connect-path";
 
 const GETTING_STARTED_KEY = "ether.getting-started.dismissed";
@@ -98,8 +107,15 @@ function GettingStarted({ sessions }: { sessions: NowPlaying[] }) {
     .filter(([, row]) => row?.enabled)
     .map(([id]) => id);
   const profile = cfg.quality?.default?.trim() || "4K";
+  const nothingToPlay = !sourceReady(cfg) && !hasOwnMedia(dashboard?.sections?.["own-media"]);
   const steps = [
-    { id: "source", todo: !sourceReady(cfg), label: t("Add a source"), to: "/sources" },
+    {
+      id: "folder",
+      todo: nothingToPlay,
+      label: t("Add local files"),
+      to: "/libraries?new=folder",
+    },
+    { id: "source", todo: nothingToPlay, label: t("Add a streaming source"), to: "/sources" },
     {
       id: "plex",
       todo: apps.includes("plex") && !(cfg.plex?.claimed || cfg.plex?.token),
@@ -230,7 +246,7 @@ export default function Home() {
                 The setup steps above can change when playback starts or stops. */}
             <div className="grid items-start gap-4 @3xl:grid-cols-2 @3xl:items-stretch @5xl:h-[calc(100cqh-3rem)] @5xl:min-h-[38rem] @5xl:grid-cols-12 @5xl:grid-rows-[minmax(0,max-content)_minmax(18rem,1fr)]">
               <div className="flex min-h-0 min-w-0 flex-col gap-4 @3xl:col-span-2 @5xl:col-span-5 @5xl:row-span-2 @5xl:grid @5xl:grid-rows-subgrid">
-                {/* Health sizes the shared row. Now playing scrolls within it. */}
+                {/* The taller of Now playing and Health sizes the shared row; Now playing scrolls only once Activity reaches its minimum. */}
                 <NowPlayingPanel
                   loading={!live.data && !live.error}
                   error={live.data ? null : live.error}
@@ -278,15 +294,17 @@ function NowPlayingPanel({
   nodeName?: (s: NowPlaying) => string | undefined;
   onSelect: (id: string) => void;
 }) {
-  const activeSessions = sessions.filter(isPlayingSession);
-  const pausedCount = sessions.filter(isPausedSession).length;
+  const visibleSessions = sessions.filter((s) => !isAwaySession(s));
+  const awaySessions = sessions.filter(isAwaySession);
+  const activeSessions = visibleSessions.filter(isPlayingSession);
+  const pausedCount = visibleSessions.filter(isPausedSession).length;
   const total = activeSessions.reduce((n, s) => n + s.speedBps, 0);
   return (
     <DashboardPanel
       title={t("Now playing")}
       icon={<PlayCircle size={16} />}
-      className="max-h-[min(24rem,65dvh)] @5xl:h-full @5xl:max-h-none @5xl:[contain:size] [&>header]:flex-wrap [&>header]:gap-y-1 [&>header]:py-2"
-      bodyClassName="app-scroll overflow-y-auto [scrollbar-gutter:stable]"
+      className="@5xl:h-full [&>header]:flex-wrap [&>header]:gap-y-1 [&>header]:py-2"
+      bodyClassName="app-scroll @5xl:overflow-y-auto @5xl:[scrollbar-gutter:stable]"
       actions={
         <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
           {activeSessions.length ? (
@@ -308,23 +326,47 @@ function NowPlayingPanel({
         <LoadingRows rows={2} />
       ) : error ? (
         <ErrorPanel error={error} onRetry={onRetry} />
-      ) : sessions.length === 0 ? (
-        <EmptyState
-          icon={<MonitorPlay />}
-          title={t("Nothing playing")}
-          className="min-h-full rounded-none border-0 bg-transparent px-0 py-6"
-        />
       ) : (
-        <ul className="space-y-3">
-          {sessions.map((s) => (
-            <SessionCard
-              key={s.id || s.key}
-              s={s}
-              node={nodeName?.(s)}
-              onOpen={() => onSelect(s.id || s.key)}
+        <>
+          {visibleSessions.length === 0 ? (
+            <EmptyState
+              icon={<MonitorPlay />}
+              title={t("Nothing playing")}
+              className={cn(
+                "rounded-none border-0 bg-transparent px-0 py-6",
+                awaySessions.length === 0 && "min-h-full",
+              )}
             />
-          ))}
-        </ul>
+          ) : (
+            <ul className="space-y-3">
+              {visibleSessions.map((s) => (
+                <SessionCard
+                  key={s.id || s.key}
+                  s={s}
+                  node={nodeName?.(s)}
+                  onOpen={() => onSelect(s.id || s.key)}
+                />
+              ))}
+            </ul>
+          )}
+          {awaySessions.length > 0 ? (
+            <ul
+              className={cn(
+                "divide-y divide-border/60 border-t border-border pt-2",
+                visibleSessions.length > 0 && "mt-3",
+              )}
+            >
+              {awaySessions.map((s) => (
+                <SessionCard
+                  key={s.id || s.key}
+                  s={s}
+                  node={nodeName?.(s)}
+                  onOpen={() => onSelect(s.id || s.key)}
+                />
+              ))}
+            </ul>
+          ) : null}
+        </>
       )}
     </DashboardPanel>
   );
@@ -333,6 +375,30 @@ function NowPlayingPanel({
 function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen: () => void }) {
   const title = useTitle(s.key);
   const displayTitle = title?.title ?? s.title;
+  if (isAwaySession(s)) {
+    const since = formatClockTime(s.pausedAt ?? s.startedAt);
+    return (
+      <li
+        onClick={(e) => {
+          if ((e.target as Element | null)?.closest?.("button, a")) return;
+          onOpen();
+        }}
+        className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 text-xs text-fg-muted transition hover:bg-surface-hover"
+      >
+        <button
+          type="button"
+          data-stream-open
+          onClick={onOpen}
+          className="min-w-0 truncate text-left font-medium text-fg hover:underline focus-visible:outline-none"
+        >
+          {displayTitle}
+        </button>
+        <span className="shrink-0 truncate">
+          {t("Paused on {device} since {time}", { device: s.device, time: since })}
+        </span>
+      </li>
+    );
+  }
   const channel = channelLabel(s);
   const playbackLabel = s.isLive
     ? t("Live")
@@ -394,7 +460,7 @@ function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen
             {isPausedSession(s) ? <Badge variant="warning">{t("Paused")}</Badge> : null}
             <Badge
               variant={s.decision === "transcode" ? "warning" : "success"}
-              title={s.decisionReason || undefined}
+              title={s.decisionReason ? streamDeliveryReasonLabel(s.decisionReason) : undefined}
             >
               {reservationLabel(s) ||
                 (s.decision === "transcode"
@@ -465,7 +531,6 @@ export function HealthPanel({
 }) {
   const problems = healthProblems(items);
   const rest = items.filter((h) => !problems.includes(h));
-  const severe = problems.some((h) => h.level === "error");
   return (
     <DashboardPanel
       title={t("Health")}
@@ -484,10 +549,7 @@ export function HealthPanel({
             <section
               role="region"
               aria-label={t("Needs attention")}
-              className={cn(
-                "mb-1.5 rounded-lg p-1",
-                severe ? "bg-danger-subtle" : "bg-warning-subtle",
-              )}
+              className={rest.length ? "mb-1.5 border-b border-border pb-1.5" : undefined}
             >
               <ul className="space-y-0.5">
                 {problems.map((h) => (
@@ -528,18 +590,19 @@ const LEVEL_TONE: Record<HealthItem["level"], string> = {
  * why. The whole row leads to the page that manages it.
  */
 function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
-  const explain = fix || (h.level !== "ok" && h.level !== "off");
+  const statusText = h.statusLabel ?? LEVEL_TEXT[h.level];
+  const summary = h.summary && h.summary !== statusText ? h.summary : "";
+  const explain = (fix || (h.level !== "ok" && h.level !== "off")) && Boolean(summary);
   const showDetails = h.id === "artwork";
-  const more = showDetails
-    ? ""
-    : [explain ? "" : h.summary, ...h.details].filter(Boolean).join("\n");
+  const more = showDetails ? "" : [explain ? "" : summary, ...h.details].filter(Boolean).join("\n");
   return (
     <li className="relative rounded-md px-2 py-1 hover:bg-surface-hover" title={more || undefined}>
-      <span className="flex items-center gap-2.5">
+      {/* A status too long to sit beside the label wraps onto its own line, on the right. */}
+      <span className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
         <StatusDot level={h.level} pulse={fix} />
         <Link
           to={h.href}
-          className="shrink-0 text-sm font-medium text-fg after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring/50"
+          className="min-w-0 text-sm font-medium text-fg [overflow-wrap:anywhere] after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring/50"
         >
           {h.label}
         </Link>
@@ -551,24 +614,21 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
             />
           ) : null}
         </span>
-        {fix ? (
-          <Link
-            to={h.href}
-            className="relative z-10 shrink-0 text-xs font-medium text-primary hover:underline"
-          >
-            {t("Fix")}
-          </Link>
-        ) : (
-          <span className={cn("shrink-0 text-xs font-medium", LEVEL_TONE[h.level])}>
-            {h.statusLabel ?? LEVEL_TEXT[h.level]}
-          </span>
-        )}
+        <span
+          className={cn(
+            "ml-auto max-w-full shrink-0 text-right text-xs font-medium",
+            LEVEL_TONE[h.level],
+          )}
+        >
+          {statusText}
+        </span>
       </span>
       {explain ? (
         <span className="block text-pretty pl-5 text-xs text-fg-muted [overflow-wrap:anywhere]">
-          {h.summary}
+          {summary}
         </span>
       ) : null}
+      {h.step ? <UpgradeStepLine step={h.step} className="pl-5" /> : null}
       {showDetails &&
         h.details.map((detail, i) => (
           <span
@@ -586,11 +646,11 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
 function Readout({ label, value, detail }: { label: string; value: ReactNode; detail: ReactNode }) {
   return (
     <div className="min-w-0 border-l border-border-subtle pl-3 first:border-l-0 first:pl-0">
-      <dt className="truncate text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
+      <dt className="wrap-anywhere text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
         {label}
       </dt>
-      <dd className="truncate text-xl font-semibold text-fg">{value}</dd>
-      <dd className="truncate text-xs text-fg-muted">{detail}</dd>
+      <dd className="wrap-anywhere text-xl font-semibold text-fg">{value}</dd>
+      <dd className="wrap-anywhere text-xs text-fg-muted">{detail}</dd>
     </div>
   );
 }
@@ -606,9 +666,13 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
       ? hoursOf(days.reduce((n, x) => n + (x.watchedMs ?? 0), 0))
       : days.reduce((n, x) => n + x.hours, 0);
     const peakViewers = days.reduce((n, x) => Math.max(n, x.uniqueViewers), 0);
-    const half = Math.floor(days.length / 2);
-    const recent = days.slice(half).reduce((n, x) => n + x.plays, 0);
-    const earlier = days.slice(0, half).reduce((n, x) => n + x.plays, 0);
+    // The rolling window can cut through its first and last calendar days.
+    // Compare equal groups of complete days, dropping an extra oldest day if needed.
+    const complete = days.slice(1, -1);
+    const half = Math.floor(complete.length / 2);
+    const split = complete.length - half;
+    const recent = complete.slice(split).reduce((n, x) => n + x.plays, 0);
+    const earlier = complete.slice(split - half, split).reduce((n, x) => n + x.plays, 0);
     return { plays, hours, peakViewers, change: earlier > 0 ? (recent - earlier) / earlier : null };
   }, [days]);
   const data = days.map((d) => ({
@@ -628,12 +692,15 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
   const na = error ? "—" : undefined;
   return (
     <DashboardPanel
-      title={t("Activity · last 30 days")}
+      title={<span className="whitespace-normal">{t("Activity · last 30 days")}</span>}
       icon={<BarChart3 size={16} />}
-      className={asTable ? "overflow-clip" : undefined}
+      className={cn(
+        "@container [&>header>h3>span:first-child]:shrink-0",
+        asTable && "overflow-clip",
+      )}
       bodyClassName="flex flex-col gap-3 @5xl:overflow-y-auto"
       actions={
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <div
             role="radiogroup"
             aria-label={t("Metric")}
@@ -670,7 +737,7 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
         <Skeleton className="h-44 w-full" />
       ) : (
         <>
-          <dl className="grid shrink-0 grid-cols-3 gap-3">
+          <dl className="grid shrink-0 grid-cols-2 gap-3 @sm:grid-cols-3">
             <Readout
               label={t("Plays · 30 days")}
               value={na ?? formatNumber(totals.plays, 0)}

@@ -24,6 +24,10 @@ func LanguageCode(v string) string {
 	switch name {
 	case "", LanguageMulti, LanguageDual:
 		return ""
+	case LanguageFrenchFrance:
+		return "FR-FR"
+	case LanguageFrenchCanada:
+		return "FR-CA"
 	case LanguagePortugueseBrazil:
 		return "PT-BR"
 	case LanguagePortuguesePortugal:

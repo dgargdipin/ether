@@ -31,7 +31,7 @@ func (t *Thumbnails) generateSeekSheet(ctx context.Context, src core.TrickplaySo
 	if len(targets) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, min(t.frameTimeout, 1350*time.Millisecond))
+	ctx, cancel := context.WithTimeout(ctx, min(t.frameTimeout, t.seekSheetTimeout))
 	defer cancel()
 	if t.waitForPlayback != nil {
 		ready, release, err := t.waitForPlayback(ctx)

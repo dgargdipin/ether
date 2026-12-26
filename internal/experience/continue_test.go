@@ -150,7 +150,8 @@ func TestContinueBackfillsPastHiddenCandidates(t *testing.T) {
 	if len(got) != 1 || got[0].Key != core.MovieKey(13) || len(statuses) != 1 {
 		t.Fatalf("missing older visible item: %+v %+v", got, statuses)
 	}
-	if len(state.limits) != 2 || state.limits[0] != 12 || state.limits[1] != 24 {
+	// The first slice, then the whole window once: never a reread per doubling.
+	if len(state.limits) != 2 || state.limits[0] != 12 || state.limits[1] != 1000 {
 		t.Fatalf("unexpected backfill requests: %v", state.limits)
 	}
 }
@@ -168,7 +169,7 @@ func TestContinueBackfillStopsAtBound(t *testing.T) {
 		return out
 	}, Visible: func(context.Context, *core.User, *core.Title) bool { return false }, SectionAllowed: func(*core.User, core.MediaType) bool { return true }}
 	got, _ := c.InProgress(context.Background(), &core.User{ID: 1}, core.TypeMovie, 1)
-	if len(got) != 0 || len(state.limits) == 0 || state.limits[len(state.limits)-1] != 1000 {
+	if len(got) != 0 || len(state.limits) > 2 || state.limits[len(state.limits)-1] != 1000 {
 		t.Fatalf("backfill exceeded its bound: %d %v", len(got), state.limits)
 	}
 }
@@ -210,7 +211,7 @@ func TestContinueFavoriteShowPrecedesNewerProgressAndRetainsGroupOrder(t *testin
 			t.Fatalf("baseline %+v", base)
 		}
 	}
-	svc.FavoriteShows = func(context.Context, *core.User) (map[core.RatingKey]bool, error) {
+	svc.FavoriteShowsFor = func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) {
 		return map[core.RatingKey]bool{core.ShowKey(2): true, core.ShowKey(4): true}, nil
 	}
 	got, _ := svc.InProgress(context.Background(), &core.User{ID: 1}, core.TypeShow, 3)

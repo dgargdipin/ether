@@ -26,6 +26,9 @@ const pruneYield = 5 * time.Millisecond
 //
 // Multi-column keys use a row value: (a,b) IN (SELECT a,b ...).
 func PruneBatched(ctx context.Context, db *sql.DB, del string, args ...any) (int64, error) {
+	if SQLiteBackgroundWriter(ctx) {
+		ctx = BulkMaintenanceWrite(ctx)
+	}
 	args = append(args[:len(args):len(args)], PruneBatch)
 	var total int64
 	for {
@@ -52,4 +55,50 @@ func PruneBatched(ctx context.Context, db *sql.DB, del string, args ...any) (int
 			return total, err
 		}
 	}
+}
+
+// HasWork reports whether rows, a query for the rows a maintenance write
+// would change ("SELECT 1 FROM t WHERE expires<=?"), finds one. Maintenance
+// runs its write only when it does, so an idle server takes no writer turn.
+func HasWork(ctx context.Context, db *sql.DB, rows string, args ...any) (bool, error) {
+	var found bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS(`+rows+`)`, args...).Scan(&found)
+	return found, err
+}
+
+// MaintenanceWrite runs a maintenance write that has work as a background
+// turn: request writers waiting for the SQLite writer go first, and on
+// PostgreSQL work routed through WorkDB uses the background pool.
+func MaintenanceWrite(ctx context.Context) context.Context {
+	return WithBackgroundDB(ctx)
+}
+
+type bulkMaintenanceWriterKey struct{}
+
+// BulkMaintenanceWrite marks independent retention and cleanup jobs. Their
+// writer turns can pause while an upgrade snapshot prevents checkpoints.
+func BulkMaintenanceWrite(ctx context.Context) context.Context {
+	return MaintenanceWrite(context.WithValue(ctx, bulkMaintenanceWriterKey{}, true))
+}
+
+// PruneBatchedIfAny is PruneBatched for idle maintenance: it deletes only
+// when rows (see HasWork) finds one, and then as a background turn.
+func PruneBatchedIfAny(ctx context.Context, db *sql.DB, rows string, rowArgs []any, del string, args ...any) (int64, error) {
+	if found, err := HasWork(ctx, db, rows, rowArgs...); err != nil || !found {
+		return 0, err
+	}
+	return PruneBatched(MaintenanceWrite(ctx), db, del, args...)
+}
+
+// ExecIfAny runs one maintenance statement only when rows (see HasWork)
+// finds one, as a background turn, and reports the rows it changed.
+func ExecIfAny(ctx context.Context, db *sql.DB, rows string, rowArgs []any, write string, args ...any) (int64, error) {
+	if found, err := HasWork(ctx, db, rows, rowArgs...); err != nil || !found {
+		return 0, err
+	}
+	res, err := db.ExecContext(MaintenanceWrite(ctx), write, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

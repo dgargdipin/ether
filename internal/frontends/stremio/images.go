@@ -68,6 +68,7 @@ func (i *instance) artwork(r *http.Request, credential string, viewer *frontend.
 		return result
 	}
 	fallback := func(window []frontend.Title) {
+		i.host.PreloadGeneratedPosterPolicy(r.Context(), viewer, window)
 		for _, title := range window {
 			if poster := i.directPoster(r, viewer, device, title); poster != "" {
 				result[title.Key] = poster
@@ -80,20 +81,15 @@ func (i *instance) artwork(r *http.Request, credential string, viewer *frontend.
 		fallback(titles)
 		return result
 	}
-	for start := 0; start < len(titles); start += 50 {
-		end := start + 50
-		if end > len(titles) {
-			end = len(titles)
-		}
-		keys := make([]frontend.RatingKey, 0, end-start)
-		for _, title := range titles[start:end] {
+	ctx := frontend.WithoutArtworkMetadata(r.Context())
+	request := func(window []frontend.Title) frontend.ImageBatchRequest {
+		keys := make([]frontend.RatingKey, 0, len(window))
+		for _, title := range window {
 			keys = append(keys, title.Key)
 		}
-		items, err := batch.IssueBatch(frontend.WithoutArtworkMetadata(r.Context()), frontend.ImageBatchRequest{Credential: credential, Device: device, Items: keys, Kinds: []string{frontend.ImagePoster}})
-		if err != nil {
-			fallback(titles[start:end])
-			continue
-		}
+		return frontend.ImageBatchRequest{Credential: credential, Device: device, Items: keys, Kinds: []string{frontend.ImagePoster}}
+	}
+	add := func(items []frontend.ImageBatchItem) {
 		for _, item := range items {
 			if item.Authoritative && len(item.Images) != 0 {
 				u := *base
@@ -102,23 +98,27 @@ func (i *instance) artwork(r *http.Request, credential string, viewer *frontend.
 			}
 		}
 	}
+	if page, ok := i.host.ImageGrants.(frontend.ImageGrantCatalogPage); ok {
+		if items, err := page.IssueCatalogPage(ctx, request(titles)); err == nil {
+			add(items)
+			return result
+		}
+	}
+	for start := 0; start < len(titles); start += 50 {
+		window := titles[start:min(start+50, len(titles))]
+		items, err := batch.IssueBatch(ctx, request(window))
+		if err != nil {
+			fallback(window)
+			continue
+		}
+		add(items)
+	}
 	return result
 }
 
 // tmdbPosterBase serves TMDB's own poster files (~30 KB at w342, inside
 // Stremio's 100 KB poster limit).
 const tmdbPosterBase = "https://image.tmdb.org/t/p/w342"
-
-func directMetadataArtwork(path, tmdbBase string) string {
-	if frontend.ValidArtworkPath(path) {
-		return tmdbBase + path
-	}
-	u, err := url.Parse(path)
-	if err == nil && u.Scheme == "https" && u.Host == "artworks.thetvdb.com" && u.User == nil && u.Path != "" {
-		return u.String()
-	}
-	return ""
-}
 
 // generatedPosterWidth keeps Ether's generated poster at about 11 KB
 // (15 KB as a data URI), under Stremio's recommended 50 KB.
@@ -132,7 +132,7 @@ const generatedPosterWidth = 200
 // experience already returned to this viewer; the generated one is read
 // through the same artwork authorization as every other frontend.
 func (i *instance) directPoster(r *http.Request, viewer *frontend.Viewer, device frontend.Device, title frontend.Title) string {
-	if url := directMetadataArtwork(title.PosterPath, tmdbPosterBase); url != "" {
+	if url := frontend.DirectMetadataArtworkURL(title.PosterPath, tmdbPosterBase); url != "" {
 		return url
 	}
 	if !frontend.NeedsGeneratedPoster(&title) || i.host.Artwork == nil || viewer == nil {
@@ -158,7 +158,7 @@ func (i *instance) directPoster(r *http.Request, viewer *frontend.Viewer, device
 
 // backdropArtwork issues only bounded, already-selected row artwork; it never
 // discovers extras or starts media resolution.
-func (i *instance) backdropArtwork(r *http.Request, credential string, viewer *frontend.Viewer, device frontend.Device, titles []frontend.Title) map[frontend.RatingKey]string {
+func (i *instance) backdropArtwork(r *http.Request, credential string, device frontend.Device, titles []frontend.Title) map[frontend.RatingKey]string {
 	out := map[frontend.RatingKey]string{}
 	if len(titles) == 0 {
 		return out
@@ -167,7 +167,7 @@ func (i *instance) backdropArtwork(r *http.Request, credential string, viewer *f
 	base := i.imageBase(r)
 	if !ok || base == nil {
 		for _, title := range titles {
-			if url := directMetadataArtwork(title.BackdropPath, "https://image.tmdb.org/t/p/w780"); url != "" {
+			if url := frontend.DirectMetadataArtworkURL(title.BackdropPath, "https://image.tmdb.org/t/p/w780"); url != "" {
 				out[title.Key] = url
 			}
 		}

@@ -26,19 +26,20 @@ func TestStatLimiterStepDownNeedsRepeatedStalls(t *testing.T) {
 	}
 }
 
-func TestStatLimiterRecoversAfterCooldown(t *testing.T) {
-	now := time.Unix(1000, 0)
-	l := &statLimiter{now: func() time.Time { return now }, learned: 1, changedAt: now}
+func TestStatLimiterRecoversAfterCleanBatches(t *testing.T) {
+	l := &statLimiter{learned: 1}
 	if batch := l.begin(16); batch.probe || batch.limit != 1 {
-		t.Fatalf("before cooldown: %+v", batch)
+		t.Fatalf("before clean batches: %+v", batch)
 	}
-	now = now.Add(statRecoveryCooldown)
+	for range statCleanBatchesToProbe {
+		l.finish(l.begin(1), true, false)
+	}
 	if batch := l.begin(1); batch.probe {
 		t.Fatalf("one STAT cannot prove a pipeline: %+v", batch)
 	}
 	probe := l.begin(16)
 	if !probe.probe || probe.limit != 16 {
-		t.Fatalf("after cooldown: %+v", probe)
+		t.Fatalf("after clean batches: %+v", probe)
 	}
 	if other := l.begin(16); other.probe || other.limit != 1 {
 		t.Fatalf("another batch ran at the unproven limit: %+v", other)
@@ -47,11 +48,13 @@ func TestStatLimiterRecoversAfterCooldown(t *testing.T) {
 		t.Fatalf("failed probe left limit at %d", got)
 	}
 	if next := l.begin(16); next.probe {
-		t.Fatalf("failed probe did not restart cooldown: %+v", next)
+		t.Fatalf("failed probe did not require new evidence: %+v", next)
 	}
 
 	for _, want := range []int{16, 64} {
-		now = now.Add(statRecoveryCooldown)
+		for range statCleanBatchesToProbe {
+			l.finish(l.begin(1), true, false)
+		}
 		probe := l.begin(16)
 		old := l.begin(16)
 		if !probe.probe || probe.limit != want {
@@ -60,7 +63,6 @@ func TestStatLimiterRecoversAfterCooldown(t *testing.T) {
 		if _, got := l.finish(probe, true, false); got != want {
 			t.Fatalf("clean probe left limit at %d, want %d", got, want)
 		}
-		// An older generation's stalls must not undo the successful probe.
 		for range statStallsToSequential {
 			if _, got := l.finish(old, false, true); got != want {
 				t.Fatalf("stale stall changed limit to %d, want %d", got, want)
@@ -69,32 +71,31 @@ func TestStatLimiterRecoversAfterCooldown(t *testing.T) {
 	}
 }
 
-func TestStatManyRecoversPipelineLimitAfterCooldown(t *testing.T) {
+func TestStatManyRecoversPipelineLimitAfterCleanBatches(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
-	ids := make([]string, 8)
+	ids := make([]string, liveStatPipelineLimit)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("rec-%02d@x", i)
 		addSeg(t, s, ids[i], []byte("x"))
 	}
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{MinIdle: -1})
 	p := f.pools[0]
-	now := time.Unix(1000, 0)
-	p.statLimiter.now = func() time.Time { return now }
 	p.statLimiter.learned = 1
-	p.statLimiter.changedAt = now
-
-	if _, err := p.statMany(context.Background(), ids); err != nil {
-		t.Fatal(err)
-	}
-	if got := p.statLimiter.limit(); got != 1 {
-		t.Fatalf("limit changed before cooldown: %d", got)
-	}
-	now = now.Add(statRecoveryCooldown)
-	if _, err := p.statMany(context.Background(), ids); err != nil {
-		t.Fatal(err)
-	}
-	if got := p.statLimiter.limit(); got != 16 {
-		t.Fatalf("limit after cooldown = %d, want 16", got)
+	for _, want := range []int{16, 64} {
+		for range statCleanBatchesToProbe {
+			if _, err := p.statMany(t.Context(), ids); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := p.statLimiter.limit(); got == want {
+			t.Fatalf("limit recovered before the larger probe ran: %d", got)
+		}
+		if _, err := p.statMany(t.Context(), ids); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.statLimiter.limit(); got != want {
+			t.Fatalf("limit after successful probe = %d, want %d", got, want)
+		}
 	}
 }
 

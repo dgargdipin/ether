@@ -1,10 +1,10 @@
 package resolver
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +24,7 @@ import (
 //     margin. Until then, popular titles prefer cached debrid: a cached
 //     torrent is one HTTPS range read from a CDN, while Usenet needs an NZB
 //     grab, an article health check and archive parsing.
-//   - "usenet" and "debrid" always prefer that source.
+//   - "usenet", "debrid" and "iptv" prefer that source within the group.
 //
 // Only torrents known to be cached on a debrid service count as fast; an
 // uncached torrent would cost a provider round trip just to be skipped.
@@ -41,6 +41,7 @@ const (
 	PreferAuto   = "auto"
 	PreferUsenet = "usenet"
 	PreferDebrid = "debrid"
+	PreferIPTV   = "iptv"
 
 	defaultSourceScoreMargin = 25
 	// minStartupSamples per source before measurements decide.
@@ -177,10 +178,14 @@ func protocolOf(rel core.Release) string {
 }
 
 func sourceName(protocol string) string {
-	if protocol == core.ProtocolTorrent {
+	switch protocol {
+	case PreferIPTV:
+		return "IPTV"
+	case core.ProtocolTorrent:
 		return "debrid"
+	default:
+		return "usenet"
 	}
-	return "usenet"
 }
 
 // ObserveSourceStartup records one completed source open duration into the
@@ -221,6 +226,13 @@ func (s *Service) startupOf(p string) (time.Duration, bool) {
 	return st.Average, true
 }
 
+func (s *Service) torrentPlaybackAvailable() bool {
+	s.route.mu.Lock()
+	signals, _ := s.route.signals.(interface{ TorrentPlaybackAvailable() bool })
+	s.route.mu.Unlock()
+	return signals != nil && signals.TorrentPlaybackAvailable()
+}
+
 func (s *Service) knownCached(rel core.Release) bool {
 	if rel.Protocol != core.ProtocolTorrent || rel.InfoHash == "" {
 		return false
@@ -238,6 +250,13 @@ func (s *Service) knownCached(rel core.Release) bool {
 	return sig != nil && sig.KnownCached(rel.InfoHash)
 }
 
+func (s *Service) knownUncached(hash string) bool {
+	s.route.mu.Lock()
+	signals, ok := s.route.signals.(interface{ KnownUncached(string) bool })
+	s.route.mu.Unlock()
+	return ok && signals.KnownUncached(hash)
+}
+
 func (s *Service) candidateKnownCached(c candidate) bool {
 	return c.knownCachedHint || s.knownCached(c.rel)
 }
@@ -253,14 +272,26 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 		cands = s.demoteBackingOffUsenet(cands, trace)
 	}
 	rcfg := s.resolverCfg()
-	mode := strings.ToLower(strings.TrimSpace(rcfg.SourcePreference))
+	mode := preferredSource(rcfg.SourcePreference)
 	if usenetBackoff && mode == PreferUsenet {
 		mode = PreferAuto
 	}
-	explicit := mode == PreferDebrid || mode == PreferUsenet
+	return s.routeSourceMode(cands, t, trace, mode, rcfg.SourceScoreMargin, rcfg.SourceAlwaysFirst, usenetBackoff)
+}
+
+func (s *Service) routeSourceMode(cands []candidate, t *core.Title, trace *Trace, mode string, margin float64, alwaysFirst, usenetBackoff bool) []candidate {
+	explicit := mode == PreferUsenet || mode == PreferDebrid || mode == PreferIPTV
 	preferredProtocol := core.ProtocolUsenet
 	if mode == PreferDebrid {
 		preferredProtocol = core.ProtocolTorrent
+	} else if mode == PreferIPTV {
+		preferredProtocol = PreferIPTV
+	}
+	sourceClassOf := func(rel core.Release) string {
+		if mode == PreferIPTV && rel.IsIPTVVOD() {
+			return PreferIPTV
+		}
+		return protocolOf(rel)
 	}
 	if len(cands) > 0 && cands[0].keys.addonOrder > 0 && trace != nil && trace.Routing == "" {
 		if cands[0].rel.Indexer != "" {
@@ -269,7 +300,7 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 			trace.Routing = "first compatible result (add-on order)"
 		}
 	}
-	if explicit && rcfg.SourceAlwaysFirst {
+	if explicit && mode != PreferIPTV && alwaysFirst {
 		return s.sourceAlwaysFirst(cands, preferredProtocol, trace)
 	}
 	if len(cands) > 0 && cands[0].keys.addonOrder > 0 {
@@ -277,10 +308,9 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 	}
 	// Automatic routing reuses a verified source. An explicit owner change
 	// still takes effect for equal-quality releases, even after prior plays.
-	if cands[0].verified && (!explicit || protocolOf(cands[0].rel) == preferredProtocol) {
+	if cands[0].verified && (!explicit || sourceClassOf(cands[0].rel) == preferredProtocol) {
 		return cands
 	}
-	margin := rcfg.SourceScoreMargin
 	if margin <= 0 {
 		margin = defaultSourceScoreMargin
 	}
@@ -293,7 +323,7 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 	var indexes []int
 	for i, c := range cands {
 		eligible := !(c.verified && c.rel.Score < lead.rel.Score) && pluginKeysEqual(c, lead) && c.bandwidth >= lead.bandwidth && (explicit || c.delivery >= lead.delivery) && (!c.verified || explicit) && sameQuality(c, lead) && c.rel.Score >= lead.rel.Score-margin
-		if !eligible {
+		if !eligible || mode == PreferIPTV && !sameIPTVQuality(lead, c) {
 			if !explicit {
 				break
 			}
@@ -302,15 +332,23 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 		group = append(group, c)
 		indexes = append(indexes, i)
 	}
-	hasUsenet, hasTorrent := false, false
+	var hasUsenet, hasTorrent, hasIPTV bool
 	for _, c := range group {
-		if protocolOf(c.rel) == core.ProtocolTorrent {
+		switch sourceClassOf(c.rel) {
+		case core.ProtocolTorrent:
 			hasTorrent = true
-		} else {
+		case core.ProtocolUsenet:
 			hasUsenet = true
+		case PreferIPTV:
+			hasIPTV = true
 		}
 	}
-	if hasTorrent && !hasUsenet {
+	if mode == PreferIPTV && !hasIPTV {
+		// Keep automatic startup and cached debrid behavior when IPTV has
+		// no copy in the leading quality band.
+		return s.routeSourceMode(cands, t, trace, PreferAuto, margin, false, usenetBackoff)
+	}
+	if hasTorrent && !hasUsenet && !hasIPTV {
 		// Availability still matters when only torrents are eligible. The
 		// search cache check may already know a ready equivalent, while a
 		// slightly higher-scored descriptor has no hash yet. Promote the
@@ -334,7 +372,7 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 		}
 		return cands
 	}
-	if !hasTorrent {
+	if !hasTorrent && !hasIPTV {
 		return cands
 	}
 
@@ -345,6 +383,8 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 		want, why, hasWant = core.ProtocolUsenet, "owner prefers usenet", true
 	case PreferDebrid:
 		want, why, hasWant = core.ProtocolTorrent, "owner prefers debrid", true
+	case PreferIPTV:
+		want, why, hasWant = PreferIPTV, "owner prefers IPTV", true
 	default:
 		want, why, hasWant = s.autoSource(group, t)
 	}
@@ -352,7 +392,7 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 		return cands
 	}
 	fast := func(c candidate) bool {
-		if protocolOf(c.rel) != want {
+		if sourceClassOf(c.rel) != want {
 			return false
 		}
 		// Under auto, only a known-cached torrent is fast; an owner who
@@ -387,7 +427,7 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 	// checks both sources at once.
 	other := -1
 	for i, c := range group {
-		if indexes[i] != first && protocolOf(c.rel) != want {
+		if indexes[i] != first && sourceClassOf(c.rel) != want {
 			other = indexes[i]
 			break
 		}
@@ -409,7 +449,7 @@ func (s *Service) routeSources(cands []candidate, t *core.Title, trace *Trace) [
 			trace.Candidates[out[0].trace].Route = note
 		}
 		if other >= 0 && out[1].trace >= 0 && out[1].trace < len(trace.Candidates) {
-			trace.Candidates[out[1].trace].Route = "hedge: checked alongside on " + sourceName(protocolOf(out[1].rel))
+			trace.Candidates[out[1].trace].Route = "hedge: checked alongside on " + sourceName(sourceClassOf(out[1].rel))
 		}
 		trace.Routing = sourceName(want) + " first: " + why
 	}
@@ -472,7 +512,9 @@ func (s *Service) sourceAlwaysFirst(cands []candidate, want string, trace *Trace
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		// The explicit source override spans quality groups. Preserve their
-		// order within each source preference.
+		// order within each source preference. A hybrid tie-break does not
+		// supersede this explicit source override.
+		a.hybridDV, b.hybridDV = false, false
 		if !samePreferenceTier(a, b) {
 			return compareCandidates(a, b)
 		}
@@ -524,6 +566,10 @@ type PlayableRouteCandidate struct {
 // stall demotion (delivery.go) and source routing (routing.go: auto/usenet/
 // debrid, measured startup, known-cached debrid, and Usenet backoff).
 func (s *Service) RoutePlayableTier(items []PlayableRouteCandidate, title *core.Title) []int {
+	return s.RoutePlayableTierContext(context.Background(), items, title)
+}
+
+func (s *Service) RoutePlayableTierContext(ctx context.Context, items []PlayableRouteCandidate, title *core.Title) []int {
 	if len(items) < 2 {
 		out := make([]int, len(items))
 		for i := range items {
@@ -531,12 +577,21 @@ func (s *Service) RoutePlayableTier(items []PlayableRouteCandidate, title *core.
 		}
 		return out
 	}
+	var history slowPlaybackHistory
+	if title != nil {
+		releases := make([]core.Release, len(items))
+		for i, item := range items {
+			releases[i] = item.Release
+		}
+		history = s.slowPlaybackHistory(ctx, title.Key, releases, s.now())
+	}
 	cands := make([]candidate, len(items))
 	for i, item := range items {
 		bw, deliv, _ := s.deliveryFitReason(item.Release, core.ClientCaps{}, title)
 		if bw == 0 && deliv == 0 && (item.Release.Size <= 0 || title == nil || title.Runtime <= 0) && s.hasRecentStall(item.Release) {
 			bw, deliv = -1, -1
 		}
+		slowness := history.penalty(item.Release)
 		// Within one plugin tier the plugin has already declared all items
 		// interchangeable; zero movie/TV-specific quality/score fields so
 		// routeSources treats every item in the tier as same-quality while
@@ -545,20 +600,25 @@ func (s *Service) RoutePlayableTier(items []PlayableRouteCandidate, title *core.
 		rel.Info = core.ReleaseInfo{}
 		rel.Score = 0
 		cands[i] = candidate{
-			rel:             rel,
-			trace:           i,
-			bandwidth:       bw,
-			delivery:        deliv,
-			knownCachedHint: item.KnownCached && rel.Protocol == core.ProtocolTorrent,
+			rel:              rel,
+			playbackSlowness: slowness,
+			trace:            i,
+			bandwidth:        bw,
+			delivery:         deliv,
+			knownCachedHint:  item.KnownCached && rel.Protocol == core.ProtocolTorrent,
 		}
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].playbackSlowness != cands[j].playbackSlowness {
+			return cands[i].playbackSlowness < cands[j].playbackSlowness
+		}
 		if cands[i].bandwidth != cands[j].bandwidth {
 			return cands[i].bandwidth > cands[j].bandwidth
 		}
 		return cands[i].delivery > cands[j].delivery
 	})
 	routed := s.routeSources(cands, title, nil)
+	keepAudioFallbacksLast(routed)
 	order := make([]int, len(routed))
 	for i, c := range routed {
 		order[i] = c.trace

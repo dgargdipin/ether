@@ -18,7 +18,7 @@ func (s surfaceLiveTV) ExportGuide(ctx context.Context, v *frontend.Viewer, devi
 	if err != nil {
 		return nil, nil, err
 	}
-	s.app.livetv.NoteClientActivity()
+	s.NoteClientActivity()
 	var logos map[string]bool
 	if s.surface == "m3u" && s.channelArtwork != nil {
 		logos = make(map[string]bool)

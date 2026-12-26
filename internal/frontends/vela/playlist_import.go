@@ -33,6 +33,12 @@ func (i *instance) playlistImportFeature(ctx context.Context, settings map[strin
 	return object{"available": true, "links": links, "files": []string{"m3u", "csv"}, "maxTracks": frontend.MaxPlaylistImportTracks}
 }
 
+const maxPlaylistImportText = 4 << 20
+
+// Allow the JSON escape of a single byte as six bytes, plus the metadata
+// envelope. The handler applies the same file limit to the decoded text.
+const maxPlaylistImportBody = 6*maxPlaylistImportText + (64 << 10)
+
 // startPlaylistImport serves POST /vela/v0/playlists/import.
 func (i *instance) startPlaylistImport(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
@@ -66,7 +72,7 @@ func (i *instance) startPlaylistImport(w http.ResponseWriter, r *http.Request) {
 	}
 	req := frontend.PlaylistImportRequest{Library: frontend.LibraryID(lib), URL: b.URL}
 	if b.File != nil {
-		if len(b.File.Text) > 4<<20 {
+		if len(b.File.Text) > maxPlaylistImportText {
 			problem(w, 400, "request", "file_too_large")
 			return
 		}

@@ -39,70 +39,15 @@ type dvSample struct {
 	units [][]byte // nil for the original RPU, to be filled in after conversion
 }
 
-var errDVLayout = errors.New("unsupported Dolby Vision fMP4 fragment layout")
+var errFMP4FragmentLayout = errors.New("unsupported fMP4 fragment layout")
 
 func parseDVFragment(data []byte, moof, mdat mp4Box, init dv81Init, input *bytes.Buffer) (dvFragment, int, error) {
-	f := dvFragment{moof: moof, mdat: mdat}
-	children, err := readBoxes(data, moof.start+moof.hdr, moof.end)
+	f, err := parseFMP4FragmentLayout(data, moof, mdat, init.track)
 	if err != nil {
 		return f, 0, err
 	}
-	for _, box := range children {
-		if box.typ != "traf" {
-			continue
-		}
-		traf := dvTraf{box: box}
-		tfhd, ok := child(data, box, "tfhd")
-		if !ok {
-			return f, 0, errDVLayout
-		}
-		header := tfhd.payload(data)
-		if len(header) < 8 || binary.BigEndian.Uint32(header)&1 != 0 {
-			return f, 0, errDVLayout // no absolute base_data_offset
-		}
-		flags := binary.BigEndian.Uint32(header)
-		video := binary.BigEndian.Uint32(header[4:]) == init.track
-		var defaultSize uint32
-		if flags&0x10 != 0 {
-			at := 8
-			if flags&2 != 0 {
-				at += 4
-			}
-			if flags&8 != 0 {
-				at += 4
-			}
-			if len(header) < at+4 {
-				return f, 0, errShortBox
-			}
-			defaultSize = binary.BigEndian.Uint32(header[at:])
-		}
-		kids, err := readBoxes(data, box.start+box.hdr, box.end)
-		if err != nil {
-			return f, 0, err
-		}
-		for _, trun := range kids {
-			switch trun.typ {
-			case "trun":
-				r, err := parseDVTrun(data, moof, mdat, trun, video, defaultSize)
-				if err != nil {
-					return f, 0, err
-				}
-				traf.runs = append(traf.runs, r)
-				f.runs = append(f.runs, r)
-			case "saio", "saiz", "senc":
-				return f, 0, errDVLayout // encrypted samples or auxiliary offsets
-			}
-		}
-		f.tracks = append(f.tracks, traf)
-	}
-	sort.SliceStable(f.runs, func(i, j int) bool { return f.runs[i].start < f.runs[j].start })
-	end := mdat.start + mdat.hdr
 	count := 0
 	for _, r := range f.runs {
-		if r.start < end {
-			return f, 0, errDVLayout
-		}
-		end = r.end
 		at := r.start
 		for i, sample := range r.samples {
 			parsed, err := extractDVSample(data[at:at+sample.size], init.nalLength, input)
@@ -117,10 +62,75 @@ func parseDVFragment(data []byte, moof, mdat mp4Box, init dv81Init, input *bytes
 	return f, count, nil
 }
 
+func parseFMP4FragmentLayout(data []byte, moof, mdat mp4Box, videoTrack uint32) (dvFragment, error) {
+	f := dvFragment{moof: moof, mdat: mdat}
+	children, err := readBoxes(data, moof.start+moof.hdr, moof.end)
+	if err != nil {
+		return f, err
+	}
+	for _, box := range children {
+		if box.typ != "traf" {
+			continue
+		}
+		traf := dvTraf{box: box}
+		tfhd, ok := child(data, box, "tfhd")
+		if !ok {
+			return f, errFMP4FragmentLayout
+		}
+		header := tfhd.payload(data)
+		if len(header) < 8 || binary.BigEndian.Uint32(header)&1 != 0 {
+			return f, errFMP4FragmentLayout // no absolute base_data_offset
+		}
+		flags := binary.BigEndian.Uint32(header)
+		video := binary.BigEndian.Uint32(header[4:]) == videoTrack
+		var defaultSize uint32
+		if flags&0x10 != 0 {
+			at := 8
+			if flags&2 != 0 {
+				at += 4
+			}
+			if flags&8 != 0 {
+				at += 4
+			}
+			if len(header) < at+4 {
+				return f, errShortBox
+			}
+			defaultSize = binary.BigEndian.Uint32(header[at:])
+		}
+		kids, err := readBoxes(data, box.start+box.hdr, box.end)
+		if err != nil {
+			return f, err
+		}
+		for _, trun := range kids {
+			switch trun.typ {
+			case "trun":
+				r, err := parseDVTrun(data, moof, mdat, trun, video, defaultSize)
+				if err != nil {
+					return f, err
+				}
+				traf.runs = append(traf.runs, r)
+				f.runs = append(f.runs, r)
+			case "saio", "saiz", "senc":
+				return f, errFMP4FragmentLayout // encrypted samples or auxiliary offsets
+			}
+		}
+		f.tracks = append(f.tracks, traf)
+	}
+	sort.SliceStable(f.runs, func(i, j int) bool { return f.runs[i].start < f.runs[j].start })
+	end := mdat.start + mdat.hdr
+	for _, r := range f.runs {
+		if r.start < end {
+			return f, errFMP4FragmentLayout
+		}
+		end = r.end
+	}
+	return f, nil
+}
+
 func parseDVTrun(data []byte, moof, mdat, box mp4Box, video bool, defaultSize uint32) (*dvTrun, error) {
 	p := box.payload(data)
 	if len(p) < 12 || p[3]&1 == 0 {
-		return nil, errDVLayout
+		return nil, errFMP4FragmentLayout
 	}
 	start := moof.start + int(int32(binary.BigEndian.Uint32(p[8:])))
 	n := int(binary.BigEndian.Uint32(p[4:]))
@@ -135,7 +145,7 @@ func parseDVTrun(data []byte, moof, mdat, box mp4Box, video bool, defaultSize ui
 		}
 	}
 	if start < mdat.start+mdat.hdr || start > mdat.end || n > min(1<<20, mdat.end-start) || fields+n*stride != len(p) {
-		return nil, errDVLayout
+		return nil, errFMP4FragmentLayout
 	}
 	sizeAt := fields
 	if flags&0x100 != 0 {
@@ -148,7 +158,7 @@ func parseDVTrun(data []byte, moof, mdat, box mp4Box, video bool, defaultSize ui
 			size = int(binary.BigEndian.Uint32(p[sizeAt+i*stride:]))
 		}
 		if size < 1 || size > mdat.end-r.end {
-			return nil, errDVLayout
+			return nil, errFMP4FragmentLayout
 		}
 		if video {
 			r.samples = append(r.samples, dvSample{size: size})
@@ -167,7 +177,7 @@ func extractDVSample(data []byte, nalLength int, input *bytes.Buffer) (dvSample,
 			size = size<<8 | int(b)
 		}
 		if size < 2 || size > len(data)-nalLength {
-			return sample, errDVLayout
+			return sample, errFMP4FragmentLayout
 		}
 		nal := data[nalLength : nalLength+size]
 		switch nal[0] >> 1 & 63 {
@@ -200,7 +210,7 @@ func writeDVSample(out *bytes.Buffer, sample *dvSample, n int, rpu []byte) error
 		}
 		binary.BigEndian.PutUint32(length[:], uint32(len(unit)))
 		if uint64(len(unit)) >= uint64(1)<<(n*8) {
-			return errDVLayout
+			return errFMP4FragmentLayout
 		}
 		out.Write(length[4-n:])
 		out.Write(unit)
@@ -277,7 +287,7 @@ func rewriteDVFragment(out io.Writer, data []byte, f dvFragment, n int, rpus [][
 	}
 	moof.Write(data[at:f.moof.end])
 	if moof.Len()+8 != moofSize {
-		return nil, errDVLayout
+		return nil, errFMP4FragmentLayout
 	}
 	if _, err := out.Write(makeMP4Box("moof", moof.Bytes())); err != nil {
 		return nil, err
@@ -316,7 +326,7 @@ func convertDV81Segment(ctx context.Context, runner Runner, tool, path string, i
 		case "styp", "sidx":
 		case "moof":
 			if i+1 == len(boxes) || boxes[i+1].typ != "mdat" {
-				return errDVLayout
+				return errFMP4FragmentLayout
 			}
 			f, n, err := parseDVFragment(data, boxes[i], boxes[i+1], init, &input)
 			if err != nil {
@@ -326,11 +336,11 @@ func convertDV81Segment(ctx context.Context, runner Runner, tool, path string, i
 			count += n
 			i++
 		default:
-			return fmt.Errorf("%w: %s", errDVLayout, boxes[i].typ)
+			return fmt.Errorf("%w: %s", errFMP4FragmentLayout, boxes[i].typ)
 		}
 	}
 	if len(fragments) == 0 {
-		return errDVLayout
+		return errFMP4FragmentLayout
 	}
 	if count == 0 {
 		return nil // audio-only lead-in or tail

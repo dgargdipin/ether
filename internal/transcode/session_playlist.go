@@ -14,6 +14,72 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// ResumeHLSStart reuses a published seek opening and wakes its run if the
+// encoder was throttled before the client reached the first fragment.
+func (s *Session) ResumeHLSStart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.cur
+	// SwapInput can change the encoder's source before playback publishes it.
+	if !s.followsHLSRequestsLocked() || s.closed || s.PlaybackStopped() || s.startupFailed || s.inputFailed ||
+		s.inputRecoveryPending || s.replacementInput || r == nil || r.finished || r.stopped ||
+		!s.segmentPublishedLocked(r.track, r.startSeg) {
+		return false
+	}
+	playhead := s.encoderPlayheadLocked()
+	if !r.paused {
+		// A canceled seek GET can leave the encoder running. Its published
+		// opening can also answer the retry without reopening the source.
+		return r.startSeg == playhead && r.startSeg != s.startupSegment
+	}
+	if r.startSeg < playhead {
+		return false
+	}
+	s.reqSeq++
+	s.movedBy = s.reqSeq
+	s.confirmPlayheadLocked(r.startSeg, s.reqSeq, true)
+	s.throttleLocked()
+	s.broadcastLocked()
+	return true
+}
+
+// WaitHLSHeaderRecovery lets the master route reuse the active encoder
+// instead of opening another source while its rendition is being replaced.
+func (s *Session) WaitHLSHeaderRecovery(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.inputRecoveryPending {
+		return false, nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, s.mediaPublicationWaitLocked())
+	defer cancel()
+	return true, s.waitHLSHeaderRecoveryLocked(waitCtx)
+}
+
+// waitHLSHeaderRecoveryLocked waits with the caller's deadline and returns
+// with the session lock held, so publication cannot race another failed swap.
+func (s *Session) waitHLSHeaderRecoveryLocked(ctx context.Context) error {
+	for s.inputRecoveryPending {
+		if s.closed && !s.startupFailed && s.fixedVelaQuality() {
+			return errStartInterrupted
+		}
+		if s.closed || s.startupFailed {
+			return errInputExhausted
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ServePlaylist implements core.HLSSession: the full-length VOD playlist
 // (the MPD for DASH sessions).
 func (s *Session) ServePlaylist(w http.ResponseWriter, r *http.Request) {
@@ -32,9 +98,16 @@ func (s *Session) ServeArchiveEventPlaylist(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing bool) error {
+	if s.rejectRetiredRepresentation(w) {
+		return core.ErrSourceChanged
+	}
 	if s.isDASH() {
 		s.ServeManifest(w, r)
 		return nil
+	}
+	if !s.allowsFixedVelaTrack(0) {
+		s.writeMediaStartError(w, "playlist", 0, InitSegment, errStartInterrupted)
+		return errStartInterrupted
 	}
 	started := time.Now()
 	s.TouchPlaylist()
@@ -47,11 +120,28 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		return err
 	}
 	s.mu.Lock()
+	if s.inputRecoveryPending {
+		waitCtx, cancel := context.WithTimeout(r.Context(), s.mediaPublicationWaitLocked())
+		err := s.waitHLSHeaderRecoveryLocked(waitCtx)
+		cancel()
+		if err != nil {
+			s.mu.Unlock()
+			s.writeMediaWaitError(w, "playlist", 0, InitSegment, err)
+			return err
+		}
+	}
 	if s.closed {
 		s.mu.Unlock()
+		if s.fixedVelaQuality() {
+			// The broker can resolve the same playlist URL against the
+			// replacement on the next request.
+			s.writeMediaStartError(w, "playlist", 0, InitSegment, errStartInterrupted)
+			return errStartInterrupted
+		}
 		http.Error(w, "session closed", http.StatusGone)
 		return nil
 	}
+	s.promoteMatroskaPlaylistLocked(r.Context())
 	var body []byte
 	if s.measuredArchive {
 		if s.inputFailed {
@@ -62,7 +152,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = s.archivePlaylistLocked()
 	} else if growing && s.archiveInput && s.plan != nil {
 		listed := s.listedLocked(0)
-		body = planPlaylist(s.plan, s.container, s.segName, s.playlistBoundaryLocked(0), true, listed == s.total, listed, false)
+		body = planPlaylist(s.plan, s.plan.TargetDuration(), s.container, s.segName, s.playlistBoundaryLocked(0), true, listed == s.total, listed, false)
 	} else {
 		body = s.renderPlaylistLocked(0)
 	}
@@ -75,6 +165,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = bytes.Replace(body, []byte("#EXT-X-MEDIA-SEQUENCE:"), []byte("#EXT-X-ALLOW-CACHE:NO\n#EXT-X-MEDIA-SEQUENCE:"), 1)
 	}
 	if r.Method == http.MethodGet {
+		s.noteAdvertisedSegmentsLocked(0, body)
 		s.noteStartupManifestLocked("hls", started, len(body))
 	}
 	s.mu.Unlock()
@@ -85,6 +176,16 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 	}
 	_, _ = w.Write(body)
 	return nil
+}
+
+func (s *Session) noteAdvertisedSegmentsLocked(track int, body []byte) {
+	if s.liveInput && !s.measuredArchive {
+		return // a sliding live playlist does not start at segment zero
+	}
+	for len(s.advertisedEnds) <= track {
+		s.advertisedEnds = append(s.advertisedEnds, 0)
+	}
+	s.advertisedEnds[track] = max(s.advertisedEnds[track], bytes.Count(body, []byte("#EXTINF:")))
 }
 
 func (s *Session) span() time.Duration {
@@ -129,14 +230,29 @@ func (s *Session) renderPlaylistLocked(t int) []byte {
 	if s.total > 0 {
 		if t == 0 {
 			if s.playlist == nil {
-				s.playlist = planPlaylist(s.plan, s.container, s.segName, boundary, false, true, 0, independent)
+				s.playlist = planPlaylist(s.plan, s.vodTargetDurationLocked(), s.container, s.segName, boundary, false, true, 0, independent)
 			}
 			return s.playlist
 		}
-		return planPlaylist(s.plan, s.container, s.segName, boundary, false, true, 0, independent)
+		return planPlaylist(s.plan, s.vodTargetDurationLocked(), s.container, s.segName, boundary, false, true, 0, independent)
 	}
 	// Unknown duration: list the contiguous completed prefix.
-	return planPlaylist(s.plan, s.container, s.segName, boundary, true, s.endSeg >= 0, s.listedLocked(t), independent)
+	return planPlaylist(s.plan, s.plan.TargetDuration(), s.container, s.segName, boundary, true, s.endSeg >= 0, s.listedLocked(t), independent)
+}
+
+func (s *Session) vodTargetDurationLocked() time.Duration {
+	if s.vodTarget != 0 {
+		return s.vodTarget
+	}
+	target := s.plan.TargetDuration()
+	if s.adaptiveHLS && len(s.rungs) > 1 && s.container == ContainerFMP4 {
+		// AVPlayer can cancel a request with no data after one target duration.
+		// Allow time for a cold encoder even for init and byte-range requests,
+		// where HTTP must wait for the published file before sending a body.
+		target = max(target, 10*time.Second)
+	}
+	s.vodTarget = target
+	return target
 }
 
 func (s *Session) playlistBoundaryLocked(t int) playlistBoundary {
@@ -282,7 +398,7 @@ func (s *Session) rampTranscodesLocked() bool {
 // TS discontinuities appear at the same media sequence on every rung so
 // the discontinuity sequence still locates the same media after a switch.
 func (s *Session) discontBeforeLocked(t, n int) bool {
-	if s.fmp4Inits[clockScope{t, n}].reset || s.rtxDiscontinuities[n] || s.liveDiscontinuities[n] || (t == 0 && s.copyDiscontinuities[n]) {
+	if s.inputDiscontinuities[n] || s.fmp4Inits[clockScope{t, n}].reset || s.rtxDiscontinuities[n] || s.liveDiscontinuities[n] || (t == 0 && s.copyDiscontinuities[n]) {
 		return true
 	}
 	if s.plan == nil || n <= 0 || (t != 0 && s.container != ContainerMPEGTS) {
@@ -469,6 +585,18 @@ func (s *Session) trackRatePlanLocked(t int, fallback core.Decision, capKbps, bu
 	if !allowVBV || !s.adapt.VBV || plan.decision.VideoCopy || peak <= 0 {
 		return plan
 	}
+	if s.adaptiveHLS {
+		// Keep the goodput limit and allow a configured shorter reservoir.
+		// The adaptive rate planner also reserves audio and mux overhead.
+		plan.rate.Quality = true
+		if gp := s.goodput.Kbps(); gp > 0 {
+			plan.rate.MaxrateKbps = max(gp*9/10, core.MinUploadBudgetKbps)
+		}
+		if s.adapt.VBVBufSeconds == 1 {
+			plan.rate.BufsizeKbps = videoBitrate(s.info, plan.decision)
+		}
+		return plan
+	}
 	if gp := s.goodput.Kbps(); gp > 0 {
 		// Leave a modest delivery margin while allowing the reservoir to
 		// spend bits on complex scenes.
@@ -593,6 +721,15 @@ func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for s.liveTarget == 0 || (s.measuredArchive && len(s.archiveEnds) == 0) || s.measuredMatroskaAwaitOpeningLocked() {
+		if s.inputRecoveryPending {
+			waitCtx, cancel := context.WithTimeout(ctx, s.mediaPublicationWaitLocked())
+			err := s.waitHLSHeaderRecoveryLocked(waitCtx)
+			cancel()
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -604,7 +741,7 @@ func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 		}
 		// Live lazy/ladder sessions cannot wait for a segment GET: there is no
 		// media URL to request until this first playlist can be published.
-		if s.cur == nil && (!s.measuredArchive || !s.pendingStart) {
+		if s.cur == nil && !s.pendingStart {
 			s.wantTrack = track
 			if err := s.startRunForLocked(0, false, "live playlist startup"); err != nil {
 				return err
@@ -625,6 +762,7 @@ func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 			return err
 		}
 	}
+
 	return ctx.Err()
 }
 

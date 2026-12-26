@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -50,6 +51,36 @@ func TestArtworkPageKeepsSettingsAndPinnedVariant(t *testing.T) {
 	art, err := s.Artwork(page, key)
 	if err != nil || art.PinnedPoster != "/pinned.jpg" {
 		t.Fatalf("page artwork = %+v, %v", art, err)
+	}
+}
+
+func TestArtworkManyReadsEachDistinctKeyOnce(t *testing.T) {
+	ctx := t.Context()
+	s := New(store.OpenTest(t), Options{})
+	saved, absent := core.MovieKey(1), core.MovieKey(2)
+	want := Artwork{PinnedPoster: "/pinned.jpg", PinnedBackdrop: "/backdrop.jpg"}
+	if err := s.SaveArtwork(ctx, saved, want); err != nil {
+		t.Fatal(err)
+	}
+
+	request, stats := store.WithQueryStats(ctx)
+	store.CaptureStatementArgs(true)
+	defer store.CaptureStatementArgs(false)
+	got, err := s.ArtworkMany(request, []core.RatingKey{saved, absent, saved, absent, saved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := map[core.RatingKey]Artwork{saved: want, absent: {}}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("artwork = %+v, want %+v", got, expected)
+	}
+	statements := stats.Statements()
+	if len(statements) != 1 || statements[0].Count != 1 || len(statements[0].Args) != 1 {
+		t.Fatalf("expected one batch read, got %+v", statements)
+	}
+	wantArgs := []any{fmt.Sprintf("[%d,%d]", saved, absent)}
+	if args := statements[0].Args[0]; !reflect.DeepEqual(args, wantArgs) {
+		t.Fatalf("batch arguments = %v, want %v", args, wantArgs)
 	}
 }
 
@@ -278,5 +309,52 @@ func TestBadgesRespectPositionAndPreserveSource(t *testing.T) {
 	}
 	if img.RGBAAt(250, 700) != original {
 		t.Fatal("top position altered bottom artwork")
+	}
+}
+
+func TestFanartPosterAndBackdropPinsRoundTrip(t *testing.T) {
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	s := New(db, Options{})
+	key := core.MovieKey(603)
+	poster := "https://assets.fanart.tv/fanart/movies/603/movieposter/matrix.jpg"
+	backdrop := "https://assets.fanart.tv/fanart/movies/603/moviebackground/matrix.jpg"
+	art := Artwork{
+		PinnedPoster:   poster,
+		PinnedBackdrop: backdrop,
+		Posters:        []Variant{{Path: poster, Language: "en", Tags: []string{"favorite"}}},
+		Backdrops:      []Variant{{Path: backdrop, Tags: []string{"textless"}}},
+	}
+	if err := s.SaveArtwork(t.Context(), key, art); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Artwork(t.Context(), key)
+	if err != nil || !reflect.DeepEqual(got, art) {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+	title := &core.Title{Key: key, Type: core.TypeMovie, Language: "en", LogoPath: "/logo.png", PosterPath: "/poster.jpg", BackdropPath: "/backdrop.jpg"}
+	cfg := Settings{Enabled: true, Localize: true, ArtworkMode: ArtworkModeTextless}
+	resolved := s.resolveArtwork(t.Context(), nil, title, cfg, "en", false, artworkTargetBoth)
+	if resolved.Poster != poster || resolved.Backdrop != backdrop || !resolved.BackdropTextless {
+		t.Fatalf("pin ignored saved variant metadata: %+v", resolved)
+	}
+	art.PinnedPoster, art.PinnedBackdrop = "", ""
+	if err := s.SaveArtwork(t.Context(), key, art); err != nil {
+		t.Fatal(err)
+	}
+	resolved = s.resolveArtwork(t.Context(), nil, title, cfg, "en", false, artworkTargetBoth)
+	if resolved.Poster != title.PosterPath || resolved.Backdrop != title.BackdropPath || resolved.BackdropTextless {
+		t.Fatalf("cleared pin still won automatic selection: %+v", resolved)
+	}
+	got, err = s.Artwork(t.Context(), key)
+	if err != nil || !reflect.DeepEqual(got, art) {
+		t.Fatalf("cleared pin lost saved variant tags: %+v, %v", got, err)
+	}
+	art.PinnedPoster = poster + "?api_key=private"
+	if err := s.SaveArtwork(t.Context(), key, art); err == nil {
+		t.Fatal("accepted a poster URL containing a credential")
 	}
 }

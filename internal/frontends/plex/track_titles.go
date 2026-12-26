@@ -120,6 +120,27 @@ var trackWordTranslations = map[string][4]string{
 	"ro": {"Necunoscut", "Forțat", "SDH", "Extern"},
 }
 
+// machineTranslatedWords names an AI or machine translation in a subtitle
+// label. PMS has no such word; other locales fall back to English.
+var machineTranslatedWords = map[string]string{
+	"en": "Machine translated", "de": "Maschinell übersetzt", "fr": "Traduction automatique",
+	"es": "Traducción automática", "it": "Traduzione automatica", "pt": "Tradução automática",
+	"nl": "Machinevertaling", "pl": "Tłumaczenie maszynowe", "cs": "Strojový překlad",
+	"sk": "Strojový preklad", "sv": "Maskinöversatt", "da": "Maskinoversat",
+	"nb": "Maskinoversatt", "nn": "Maskinoversatt", "no": "Maskinoversatt", "fi": "Konekäännös",
+	"ru": "Машинный перевод", "uk": "Машинний переклад", "hu": "Gépi fordítás",
+	"ro": "Traducere automată", "ja": "機械翻訳", "ko": "기계 번역", "zh": "机器翻译",
+}
+
+func machineTranslatedWord(locale string) string {
+	if !traditionalChinese(locale) {
+		if w, ok := machineTranslatedWords[primaryLang(locale)]; ok {
+			return w
+		}
+	}
+	return machineTranslatedWords["en"]
+}
+
 func trackWords(locale string) [4]string {
 	if traditionalChinese(locale) {
 		return [4]string{"Unknown", "Forced", "SDH", "External"}
@@ -136,11 +157,19 @@ func codecInPlainTitle(product string) bool {
 	}
 	return false
 }
-func projectStreamTitles(out []model.Stream, src []int, info frontend.MediaInfo, pr *Request) {
+func projectStreamTitles(out []model.Stream, src []int, info frontend.MediaInfo, pr *Request, anonymousAudio bool) {
 	for i := range out {
 		st := info.Streams[src[i]]
+		if anonymousAudio && st.Type == "audio" {
+			st.Language, st.ImplicitLanguage, st.Title = "", "", ""
+		}
 		st.Language = cmp.Or(st.Language, st.ImplicitLanguage)
 		out[i].Language = trackLanguage(st.Language, pr.Language)
+		if info.Estimated && st.Title == "" && st.Codec == "" && (st.Type == "audio" && st.Language == "" || st.Type == "video" && st.Height == 0) {
+			out[i].DisplayTitle = trackWords(pr.Language)[0]
+			out[i].ExtendedDisplayTitle = out[i].DisplayTitle
+			continue
+		}
 		out[i].ExtendedDisplayTitle = composeTrackTitle(st, pr.Language, true)
 		out[i].DisplayTitle = untitledTrack(st, pr.Language, st.Type == "audio")
 		if st.Type != "audio" && codecInPlainTitle(pr.Product) {
@@ -176,7 +205,9 @@ func trackParts(st frontend.StreamInfo, locale string) []string {
 	}
 	parts := []string{lang}
 	if st.Type == "audio" {
-		parts = append(parts, trackCodec(st))
+		if codec := trackCodec(st); codec != "" {
+			parts = append(parts, codec)
+		}
 		if ch := channelsLabel(st.Channels, st.ChannelLayout); ch != "" {
 			parts = append(parts, ch)
 		}
@@ -186,6 +217,9 @@ func trackParts(st frontend.StreamInfo, locale string) []string {
 		}
 		if st.HearingImpaired != nil && *st.HearingImpaired {
 			parts = append(parts, words[2])
+		}
+		if st.MachineTranslated {
+			parts = append(parts, machineTranslatedWord(locale))
 		}
 		parts = append(parts, trackCodec(st))
 		if st.External {
@@ -209,6 +243,9 @@ func untitledTrack(st frontend.StreamInfo, locale string, withCodec bool) string
 	}
 	p := trackParts(st, locale)
 	if st.Type == "audio" {
+		if len(p) == 1 {
+			return p[0]
+		}
 		return p[0] + " (" + strings.Join(p[1:], " ") + ")"
 	}
 	split := len(p) - 1
@@ -231,8 +268,11 @@ func composeTrackTitle(st frontend.StreamInfo, locale string, extended bool) str
 	parts := trackParts(st, locale)
 	if st.Type == "video" {
 		plain := videoDisplayTitle(st)
-		a, b, _ := strings.Cut(plain, " (")
-		parts = []string{a, strings.TrimSuffix(b, ")")}
+		a, b, hasCodec := strings.Cut(plain, " (")
+		parts = []string{a}
+		if hasCodec {
+			parts = append(parts, strings.TrimSuffix(b, ")"))
+		}
 	}
 	tokens := titleTokens(st.Title)
 	has := func(v string) bool {

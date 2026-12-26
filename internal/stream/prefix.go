@@ -246,14 +246,16 @@ func (s *source) ReadAtProvisional(parent context.Context, p []byte, off int64) 
 		// would join the article's fetch and keep it running for the
 		// source after this response is gone.
 		var c *cursor
-		if !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent) {
-			c, _ = s.readAheadPast(off, int64(len(p)), headEnd)
+		if !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent) && !s.isTailProbe(off, int64(len(p)), s.plan.size) {
+			tally := s.sessions.of(core.PlaybackReadFrom(parent).PlayID)
+			c, _ = s.readAheadPast(off, int64(len(p)), headEnd, tally)
 		}
 		return got, func(cctx context.Context) ([]byte, error) {
 			defer end()
 			rest, err := fetch.confirmRest(cctx)
 			if err == nil {
 				s.noteDelivered(c, off, int64(got))
+				s.growDeliveryWindow(c, int64(len(p)))
 			}
 			if err != nil && cctx.Err() == nil && parent.Err() == nil {
 				// A player resuming inside this article must not be sent

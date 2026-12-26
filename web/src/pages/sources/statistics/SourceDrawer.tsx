@@ -796,6 +796,9 @@ function IptvDetail({ row, data }: { row: SourceRow; data: StatsData }) {
           {s.skippedVod ? (
             <Fact label={t("Movies and series left out")}>{count(s.skippedVod)}</Fact>
           ) : null}
+          {s.keptChannelCount ? (
+            <Fact label={t("Channels not updated")}>{count(s.keptChannelCount)}</Fact>
+          ) : null}
         </Facts>
       </Block>
       <Button asChild variant="outline" size="sm">

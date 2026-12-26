@@ -213,7 +213,7 @@ export function SiteSettingsFields({
                 key={s.name}
                 title={label}
                 control={
-                  <div className="w-56">
+                  <div className="w-full sm:w-56">
                     <SearchSelect
                       value={value}
                       onChange={(v) => setSetting(s.name, v)}
@@ -263,6 +263,7 @@ export function SitePicker({
   onPick,
   onInstalled,
   onUpload,
+  onOpenDefinitions,
   inUse,
 }: {
   definitions: SiteDefinition[];
@@ -272,6 +273,8 @@ export function SitePicker({
   onInstalled: () => void;
   /** Upload a definition file, then add it. */
   onUpload: () => void;
+  /** Leave the picker for the Site definitions settings. */
+  onOpenDefinitions?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("installed");
@@ -296,6 +299,27 @@ export function SitePicker({
   useEffect(() => {
     void loadCatalog();
   }, []);
+  // With nothing installed, the source's sites are the only ones to pick.
+  const startOnSource = definitions.length === 0 && (catalog?.length ?? 0) > 0;
+  useEffect(() => {
+    if (startOnSource) setTab("source");
+  }, [startOnSource]);
+  const noSiteList = definitions.length === 0 && catalogState === "none" && (
+    <Alert>
+      <AlertDescription className="space-y-3">
+        <p>
+          {t(
+            "No site list yet. Ether doesn't come with one: add a definitions source you trust in Site definitions, and its sites appear here.",
+          )}
+        </p>
+        {onOpenDefinitions ? (
+          <Button size="sm" variant="outline" onClick={onOpenDefinitions}>
+            {t("Open site definitions")}
+          </Button>
+        ) : null}
+      </AlertDescription>
+    </Alert>
+  );
 
   const q = query.trim().toLowerCase();
   const installed = definitions.filter(
@@ -326,10 +350,11 @@ export function SitePicker({
 
   return (
     <div className="space-y-4">
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <Input
           aria-label={t("Search sites")}
           placeholder={t("Search sites")}
+          className="min-w-0 flex-1 basis-40"
           value={query}
           onChange={(e) => setQuery(e.currentTarget.value)}
         />
@@ -347,7 +372,9 @@ export function SitePicker({
         ]}
       />
       <section hidden={tab !== "installed"} aria-label={t("Installed sites")} className="space-y-2">
-        {definitions.length === 0 ? (
+        {noSiteList ? (
+          noSiteList
+        ) : definitions.length === 0 ? (
           <p className="text-sm text-fg-muted">
             {tn(0, "{count} definition installed.", "{count} definitions installed.")}
           </p>
@@ -357,7 +384,7 @@ export function SitePicker({
           <ul className="divide-y divide-border rounded-xl border border-border">
             {installed.map((d) => (
               <li key={d.id} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
-                <div className="min-w-0 flex-1 basis-48">
+                <div className="min-w-0 flex-1 basis-40 sm:basis-48">
                   <p className="text-sm font-medium text-fg">{d.name}</p>
                   {d.description ? (
                     <p className="truncate text-xs text-fg-muted">{d.description}</p>
@@ -396,7 +423,7 @@ export function SitePicker({
           ) : null}
         </div>
         {catalogState === "none" ? (
-          <p className="text-sm text-fg-muted">{t("Not configured")}</p>
+          noSiteList || <p className="text-sm text-fg-muted">{t("Not configured")}</p>
         ) : catalogState === "error" ? (
           <MutationError error={catalogError} />
         ) : catalogState === "loading" ? (
@@ -408,7 +435,7 @@ export function SitePicker({
               : t("Everything the source offers is installed.")}
           </p>
         ) : (
-          <ul className="max-h-80 divide-y divide-border overflow-y-auto rounded-xl border border-border">
+          <ul className="divide-y divide-border rounded-xl border border-border md:max-h-80 md:overflow-y-auto">
             {offered.map((e) => (
               <li key={e.id} className="flex items-center gap-3 px-4 py-2">
                 <span className="min-w-0 flex-1 truncate text-sm text-fg">{e.id}</span>
@@ -469,7 +496,7 @@ export function UploadDrawer({
       )}
       size="lg"
       footer={
-        <div className="flex w-full justify-end gap-2">
+        <div className="flex w-full flex-wrap justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>
             {t("Cancel")}
           </Button>
@@ -486,7 +513,7 @@ export function UploadDrawer({
             type="file"
             accept=".yml,.yaml,text/yaml"
             aria-label={t("Definition file")}
-            className="text-sm text-fg-muted"
+            className="max-w-full text-sm text-fg-muted"
             onChange={(e) => {
               const file = e.currentTarget.files?.[0];
               if (file) void file.text().then(setYaml);
@@ -516,6 +543,10 @@ export function UploadDrawer({
  * an indexer uses is shown in that indexer's drawer instead, so a site is
  * never listed twice on the page.
  */
+/** Prowlarr's public site list, in the definition format Ether reads. Named as an
+ *  example only: the owner chooses whether to use it. */
+const PROWLARR_DEFINITIONS = "https://github.com/Prowlarr/Indexers/tree/master/definitions/v11";
+
 const SITE_CONNECTIONS: FieldGroup[] = localized(() => [
   {
     title: t("Connections"),
@@ -523,6 +554,10 @@ const SITE_CONNECTIONS: FieldGroup[] = localized(() => [
       {
         key: "definitionsUrl",
         label: t("Definitions source"),
+        help: t(
+          "Where Ether downloads site definitions from. Ether doesn't come with any; Prowlarr's public list works: {url}",
+          { url: PROWLARR_DEFINITIONS },
+        ),
         kind: "url",
         placeholder: "https://…/definitions/",
       },
@@ -642,7 +677,7 @@ export function SiteDefinitions({
             >
               {unused.map((d) => (
                 <li key={d.id} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
-                  <div className="min-w-0 flex-1 basis-48">
+                  <div className="min-w-0 flex-1 basis-40 sm:basis-48">
                     <p className="truncate text-sm font-medium text-fg">{d.name}</p>
                     <p className="text-xs text-fg-muted">
                       {[d.id, definitionOrigin(d), d.login ? t("Needs an account") : ""]
@@ -654,7 +689,7 @@ export function SiteDefinitions({
                   <span className="flex flex-wrap items-center gap-2">
                     <DefinitionBadges def={d} />
                   </span>
-                  <span className="flex items-center gap-1">
+                  <span className="flex flex-wrap items-center gap-1">
                     <Button
                       size="sm"
                       variant="outline"

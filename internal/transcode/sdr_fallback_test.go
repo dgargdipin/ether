@@ -100,7 +100,7 @@ func TestAdaptiveHEVCCodecsFollowEncoder(t *testing.T) {
 	v := info.Video()
 	for encoder, want := range map[string]string{"hevc_vaapi": ".B0", "hevc_videotoolbox": ".B0", "libx265": ".90"} {
 		r := rung{decision: core.Decision{VideoCodec: "hevc"}, width: 3840, height: 2160, peakKbps: 29030, codecs: "hvc1.2.4.L150.90,mp4a.40.2"}
-		setAdaptiveRungCodecs(info, &r, v, encoder)
+		setAdaptiveRungCodecs(info, &r, v, encoder, false)
 		if video, _, _ := strings.Cut(r.codecs, ","); !strings.HasPrefix(video, "hvc1.2.4.L") || !strings.HasSuffix(video, want) {
 			t.Fatalf("%s: codecs %q, want constraint %s", encoder, r.codecs, want)
 		}

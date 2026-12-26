@@ -19,3 +19,6 @@ type CredentialAcceptor interface {
 	Accept(context.Context, string) (*Viewer, CredentialAcceptance, error)
 	ReceiptCurrent(context.Context, CredentialAcceptance) error
 }
+
+// WithDelegationDevice supplies the casting sender identity to the issuer.
+var WithDelegationDevice = auth.WithDelegationDevice

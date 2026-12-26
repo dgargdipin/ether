@@ -56,7 +56,7 @@ func TestPlexTimelinePlayLatches(t *testing.T) {
 		struct {
 			name  string
 			steps []beat
-		}{"progress survives stop", []beat{{a, 70000, "playing", "progress", 70000, 0}, {a, 75000, "stopped", "progress", 75000, 0}, {a, 3000, "playing", "progress", 0, 0}}},
+		}{"progress survives a short restart", []beat{{a, 70000, "playing", "progress", 70000, 0}, {a, 75000, "stopped", "progress", 75000, 0}, {a, 3000, "playing", "progress", 75000, 0}, {a, 5000, "stopped", "progress", 75000, 0}}},
 		struct {
 			name  string
 			steps []beat
@@ -96,6 +96,41 @@ func TestPlexTimelinePlayLatches(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPlexContinueWatchingKeepsNewerEpisodeAfterEarlyStop(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	now := fixedNow
+	watch := state.New(store.OpenTest(t), state.Options{Now: func() time.Time { return now }})
+	ctx := t.Context()
+	defer watch.Close(ctx)
+	f.srv.setState(watch)
+
+	first := state.WithOrigin(ctx, state.Origin{Surface: "vela", SessionID: "first"})
+	second := state.WithOrigin(ctx, state.Origin{Surface: "vela", SessionID: "second"})
+	if err := watch.Progress(first, ownerUser.ID, bbE1.Key, 5*time.Minute, time.Hour, "playing"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if err := watch.Progress(second, ownerUser.ID, bbE2.Key, 5*time.Minute, time.Hour, "playing"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if err := watch.Progress(first, ownerUser.ID, bbE1.Key, 0, time.Hour, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := watch.Get(ctx, ownerUser.ID, bbE1.Key)
+	if err != nil || saved.ViewOffset != 5*time.Minute {
+		t.Fatalf("first episode resume = %s, err = %v", saved.ViewOffset, err)
+	}
+	for _, path := range []string{"/hubs/home/continueWatching", "/library/onDeck"} {
+		mc := decodeJSON(t, f.get(t, path, jsonAccept...))
+		items, _ := mc["Metadata"].([]any)
+		if len(items) != 1 || items[0].(map[string]any)["ratingKey"] != bbE2.Key.String() {
+			t.Fatalf("%s membership: %v", path, mc)
+		}
 	}
 }
 

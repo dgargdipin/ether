@@ -2,6 +2,7 @@ package hoststat
 
 import (
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -25,11 +26,6 @@ const (
 	// This is a planning allowance. FFmpeg usage varies with the workload.
 	containerMinReserve  = 2 << 30
 	containerSwapReserve = 512 << 20
-	// ramFloor keeps a tiny machine from GC-thrashing: the soft limit
-	// only paces collection, so a floor above half of a very small
-	// RAM avoids pathological collection when the live heap alone
-	// approaches it. The physical bound still applies.
-	ramFloor = 1 << 30
 	// ramReserve is left for the OS and everything else on the box.
 	ramReserve = 1 << 30
 	// unlimitedSentinel: cgroup v1 reports an unlimited limit as a
@@ -59,19 +55,9 @@ func memoryLimit(goMemLimitEnv string, cgroupLimit, physicalRAM uint64, cgroupSo
 		return containerMemoryLimit(cgroupLimit, swap), cgroupSource
 	}
 	if physicalRAM > 0 {
-		// Half of RAM, but never so much that the OS is starved, and
-		// never below the floor. On a big box (128 GiB) this is far
-		// above Ether's steady heap, so behaviour there is unchanged;
-		// on an 8 GiB box it caps the heap target at 4 GiB instead of
-		// letting it drift to the machine's edge.
-		limit := physicalRAM / 2
-		if physicalRAM > ramReserve && physicalRAM-ramReserve < limit {
-			limit = physicalRAM - ramReserve
-		}
-		if limit < ramFloor {
-			limit = ramFloor
-		}
-		return int64(min(limit, physicalRAM)), LimitSourceRAM
+		// Reserve half the RAM for FFmpeg, file cache, the OS, and other
+		// processes. A floor could leave no headroom on a very small host.
+		return int64(physicalRAM / 2), LimitSourceRAM
 	}
 	return 0, LimitSourceNone
 }
@@ -96,7 +82,7 @@ func containerMemoryLimit(cgroupLimit uint64, swap swapAvailability) int64 {
 
 // cgroupSwap reports how the cap can use swap. An unreadable or malformed
 // value calls for the same reserve as an explicitly permitted swap budget.
-func cgroupSwap(groups []cacheMemoryGroup, cgroupSource string) swapAvailability {
+func cgroupSwap(groups []cacheMemoryGroup, cgroupSource string, hostSwap swapAvailability) swapAvailability {
 	if cgroupSource == LimitSourceCgroupV2 {
 		allowed := false
 		for _, group := range groups {
@@ -120,7 +106,7 @@ func cgroupSwap(groups []cacheMemoryGroup, cgroupSource string) swapAvailability
 		}
 		if allowed {
 			// A cgroup swap allowance means nothing on a host with no swap.
-			if hostSwap() == swapDisabled {
+			if hostSwap == swapDisabled {
 				return swapDisabled
 			}
 			return swapAllowed
@@ -128,13 +114,12 @@ func cgroupSwap(groups []cacheMemoryGroup, cgroupSource string) swapAvailability
 	}
 	// The v1 memory+swap limit is a combined budget, not a swap allowance.
 	// Use swap availability on the host when no explicit v2 budget is known.
-	return hostSwap()
+	return hostSwap
 }
 
-// hostSwap reports whether the host has any swap configured.
-func hostSwap() swapAvailability {
-	data, _ := os.ReadFile("/proc/meminfo")
-	for line := range strings.SplitSeq(string(data), "\n") {
+// parseHostSwap reports whether the host has any swap configured.
+func parseHostSwap(meminfo string) swapAvailability {
+	for line := range strings.SplitSeq(meminfo, "\n") {
 		if rest, ok := strings.CutPrefix(line, "SwapTotal:"); ok {
 			fields := strings.Fields(rest)
 			if len(fields) == 2 && fields[1] == "kB" {
@@ -176,6 +161,7 @@ func parseCgroupBytes(s string) (uint64, bool) {
 
 // CgroupLimit returns the tightest finite limit in the process's memory
 // hierarchy under root. An empty root selects the live filesystem.
+// A zero result means no finite limit was found.
 func CgroupLimit(root string) (uint64, string) {
 	return cgroupLimit(memoryGroups(root))
 }
@@ -221,6 +207,7 @@ func ResolveMemoryCapacity(root string, physical uint64) MemoryCapacity {
 	return MemoryCapacity{Physical: physical, Cgroup: cgroup, CgroupSource: source}
 }
 
+// Effective returns the tightest known bound, or zero when capacity is unknown.
 func (c MemoryCapacity) Effective() uint64 {
 	if c.Cgroup >= unlimitedSentinel {
 		return c.Physical
@@ -261,17 +248,25 @@ func ParseMemTotal(meminfo string) uint64 {
 
 var applyMemoryLimitOnce sync.Once
 
+// MemoryTargetBytes reports the current Go memory target, or zero when unset.
+func MemoryTargetBytes() int64 {
+	limit := debug.SetMemoryLimit(-1)
+	if limit == math.MaxInt64 {
+		return 0
+	}
+	return limit
+}
+
 // ApplyMemoryLimit installs the soft limit once per process and logs the
-// choice. Explicit GOMEMLIMIT or GOGC settings take precedence.
+// choice. Explicit GOMEMLIMIT settings take precedence.
 func ApplyMemoryLimit(log *slog.Logger) {
 	applyMemoryLimitOnce.Do(func() {
 		if log == nil {
 			log = slog.Default()
 		}
-		env := os.Getenv("GOMEMLIMIT")
-		if gc := os.Getenv("GOGC"); strings.TrimSpace(env) == "" && strings.TrimSpace(gc) != "" {
-			// A soft memory limit can force collection even with GOGC=off.
-			log.Info("memory limit: GOGC from the environment is in effect; leaving the Go memory limit unchanged", "gogc", gc)
+		if env := os.Getenv("GOMEMLIMIT"); env != "" {
+			log.Info("Go memory limit set by GOMEMLIMIT", "limit_bytes", debug.SetMemoryLimit(-1))
+			go watchMemoryLimit(log, false, 0)
 			return
 		}
 		groups := memoryGroups("")
@@ -279,13 +274,11 @@ func ApplyMemoryLimit(log *slog.Logger) {
 		ram := PhysicalMemory()
 		swap := swapUnknown
 		if cgroup > 0 {
-			swap = cgroupSwap(groups, cgroupSource)
+			meminfo, _ := os.ReadFile("/proc/meminfo")
+			swap = cgroupSwap(groups, cgroupSource, parseHostSwap(string(meminfo)))
 		}
-		limit, source := memoryLimit(env, cgroup, ram, cgroupSource, swap)
+		limit, source := memoryLimit("", cgroup, ram, cgroupSource, swap)
 		switch {
-		case source == LimitSourceEnv:
-			log.Info("memory limit: GOMEMLIMIT from the environment is in effect; not overriding", "gomemlimit", env)
-			go watchMemoryLimit(log, false, 0)
 		case limit <= 0:
 			log.Warn("memory limit: could not determine container limit or physical RAM; leaving the Go default (set GOMEMLIMIT to bound the heap)")
 		default:
@@ -300,7 +293,8 @@ func ApplyMemoryLimit(log *slog.Logger) {
 				log.Info("memory limit set", "limit_bytes", limit, "limit_mib", limit>>20, "source", source,
 					"cgroup_limit_bytes", cgroup, "physical_ram_bytes", ram)
 			}
-			go watchMemoryLimit(log, true, memoryCeiling(cgroup, ram, swap))
+			// Preserve the host and video processing reserve under GC pressure.
+			go watchMemoryLimit(log, true, min(limit, memoryCeiling(cgroup, ram, swap)))
 		}
 	})
 }

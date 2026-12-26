@@ -159,11 +159,12 @@ type acquisitionFailure struct {
 }
 
 func (s *Service) emitAcquisitionFailures(ctx context.Context, rel core.Release, hash string, failures []acquisitionFailure) {
-	if ctx.Err() != nil || lowPriority(ctx) || core.IsPlaybackProbe(ctx) {
+	if ctx.Err() != nil || yieldsToPlay(ctx) || core.IsPlaybackProbe(ctx) {
 		return
 	}
 	for _, failed := range failures {
-		if errors.Is(failed.err, ErrUnsupported) || errors.Is(failed.err, core.ErrNotCached) ||
+		if errors.Is(failed.err, core.ErrBudgetExhausted) || errors.Is(failed.err, errClaimBusy) ||
+			errors.Is(failed.err, ErrUnsupported) || errors.Is(failed.err, core.ErrNotCached) ||
 			errors.Is(failed.err, core.ErrDownloadLimit) || errors.Is(failed.err, core.ErrDebridThrottled) ||
 			errors.Is(failed.err, core.ErrDebridAuth) || errors.Is(failed.err, errAddNameSkipped) {
 			continue
@@ -176,7 +177,7 @@ func (s *Service) emitRateLimited(cfg config.DebridProvider, until time.Time) {
 	s.publishEvent(events.EventProviderQuotaExhausted, events.ProviderQuotaExhaustedPayload{
 		ProviderID: cfg.ID, ProviderName: displayName(cfg), Kind: cfg.Kind,
 		Metric: "rate_limit", ResetsAt: &until,
-	})
+	}, events.WithCorrelation(events.Correlation{SourceID: cfg.ID}), events.WithOccurredAt(s.now()))
 }
 
 func (s *Service) emitQuotaExhausted(cfg config.DebridProvider, metric string, used, limit int64) {
@@ -226,5 +227,26 @@ func (s *Service) emitAccountQuotaEvents(cfg config.DebridProvider, acc Account)
 			Limit:        premiumWarnWindowDays,
 			PercentUsed:  pct,
 		}, events.WithCorrelation(events.Correlation{SourceID: cfg.ID}))
+	}
+}
+
+func (s *Service) publishAccountRecovered(p *accountPacer, at time.Time) {
+	if account := s.pacedAccount(p); account != nil {
+		cfg := account.config()
+		s.publishEvent(events.EventSourceThrottleRecovered, events.SourceThrottlePayload{
+			SourceID: cfg.ID, SourceName: displayName(cfg), SourceKind: "provider",
+		}, events.WithCorrelation(events.Correlation{SourceID: cfg.ID}), events.WithOccurredAt(at))
+	}
+}
+
+func (s *Service) publishAccountThrottleImpact(ctx context.Context, p *accountPacer, until time.Time) {
+	if core.PlaybackReadFrom(ctx).PlayID == "" {
+		return
+	}
+	if account := s.pacedAccount(p); account != nil {
+		cfg := account.config()
+		s.opts.Events.PublishThrottleImpact(ctx, events.SourceThrottlePayload{
+			SourceID: cfg.ID, SourceName: displayName(cfg), SourceKind: "provider",
+		}, until)
 	}
 }

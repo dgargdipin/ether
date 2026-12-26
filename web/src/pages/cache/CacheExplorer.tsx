@@ -13,6 +13,7 @@ import {
 import { ChevronLeft, ChevronRight, File, Film, Pin, Search } from "lucide-react";
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { Drawer } from "../../components/Drawer";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { getLocale, localized, t, tn } from "../../i18n";
 import { formatBytes, formatPercent } from "../../lib/format";
@@ -55,7 +56,7 @@ function matchesFilter(r: CacheSnapshot["releases"][number], filter: string): bo
     case "files":
       return false;
     case "watching":
-      return codes.has("playing") || pins.has("playback:live");
+      return codes.has("playing");
     case "paused":
       return codes.has("paused");
     case "unfinished":
@@ -123,20 +124,28 @@ function LibraryFileRow({
   compact,
   busy,
   onClearFile,
+  onSelectFile,
 }: {
   file: LibraryFile;
   compact: boolean;
   busy: boolean;
   onClearFile: ClearFile;
+  onSelectFile?: (file: LibraryFile) => void;
 }) {
   const title = file.name || file.ref;
   const library = file.library || file.libraryKey;
   const identity = (
     <div className="min-w-0">
-      <p className="truncate text-sm font-medium" title={title}>
+      <p
+        className="text-sm font-medium max-md:whitespace-normal max-md:break-words md:truncate"
+        title={title}
+      >
         {title}
       </p>
-      <p className="truncate text-xs text-fg-subtle" title={library}>
+      <p
+        className="text-xs text-fg-subtle max-md:whitespace-normal max-md:break-words md:truncate"
+        title={library}
+      >
         {library}
       </p>
     </div>
@@ -159,21 +168,30 @@ function LibraryFileRow({
   );
   if (compact)
     return (
-      <div role="listitem" className="space-y-2 p-4">
+      <div
+        role="listitem"
+        tabIndex={0}
+        className="cursor-pointer space-y-2 p-4 transition-colors hover:bg-bg-subtle/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        onClick={() => onSelectFile?.(file)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelectFile?.(file);
+          }
+        }}
+      >
         {identity}
         <div className="flex items-center justify-between text-xs">
           <span className="font-medium tabular-nums">{formatBytes(file.size)}</span>
           <span className="text-fg-muted">{dateLabel(file.lastOpen)}</span>
         </div>
-        <div className="flex items-center justify-between">
-          <div className="flex flex-wrap gap-1">
-            {states.map((state) => (
-              <Badge key={state} variant="secondary">
-                {state}
-              </Badge>
-            ))}
-          </div>
-          {action}
+        <div className="flex flex-wrap gap-1">
+          {states.map((state) => (
+            <Badge key={state} variant="secondary">
+              {state}
+            </Badge>
+          ))}
         </div>
       </div>
     );
@@ -203,6 +221,7 @@ function LibraryFileRow({
 
 export function CacheExplorer({
   snapshot,
+  readingDrive,
   policyName = "",
   busy,
   onPin,
@@ -210,6 +229,7 @@ export function CacheExplorer({
   onClearFile,
 }: {
   snapshot?: CacheSnapshot;
+  readingDrive: boolean;
   policyName?: string;
   busy: boolean;
   onPin: (id: string, pinned: boolean) => void;
@@ -220,8 +240,11 @@ export function CacheExplorer({
   const [filter, setFilter] = useState("all");
   const [page, setPage] = useState(0);
   const [params, setParams] = useSearchParams();
-  const compact = useMediaQuery("(max-width: 639px)");
+  const isPhone = useMediaQuery("(max-width: 767px)");
+  const isNarrow = useMediaQuery("(max-width: 639px)");
+  const compact = isPhone || isNarrow;
   const selectedId = params.get("release");
+  const [selectedFile, setSelectedFile] = useState<LibraryFile | null>(null);
 
   const openRelease = (id: string | null) =>
     setParams(
@@ -267,18 +290,18 @@ export function CacheExplorer({
     <>
       <section
         aria-label={t("Cache explorer")}
-        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-surface"
+        className="flex flex-1 flex-col rounded-xl border border-border bg-surface lg:min-h-0 lg:overflow-hidden"
       >
         <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border p-4">
-          <div className="relative min-w-48 flex-1">
+          <div className="relative min-w-0 basis-full flex-1 sm:basis-auto sm:min-w-48">
             <Search
               size={14}
-              className="pointer-events-none absolute left-3 top-3 text-fg-subtle"
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
             />
             <Input
               aria-label={t("Search cached media")}
               placeholder={t("Search titles, files, libraries, or IDs…")}
-              className="pl-9"
+              className="pl-9 max-md:h-10"
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
@@ -299,11 +322,19 @@ export function CacheExplorer({
             menuClassName="w-52"
           />
           <span className="text-xs text-fg-muted">
-            {tn(rows.length, "{count} item", "{count} items")}
+            {readingDrive && !rows.length ? "—" : tn(rows.length, "{count} item", "{count} items")}
           </span>
         </div>
-        <div className="app-scroll min-h-0 flex-1 overflow-auto">
-          {compact ? (
+        {readingDrive ? (
+          <p
+            role="status"
+            className="shrink-0 border-b border-border bg-bg-subtle px-4 py-2 text-sm text-fg-muted"
+          >
+            {t("Still reading this drive")}
+          </p>
+        ) : null}
+        <div className="app-scroll flex-1 lg:min-h-0 lg:overflow-auto">
+          {!rows.length && readingDrive ? null : compact ? (
             pageRows.length ? (
               <div role="list" className="divide-y divide-border">
                 {pageRows.map((entry) => {
@@ -315,6 +346,7 @@ export function CacheExplorer({
                         compact={compact}
                         busy={busy}
                         onClearFile={onClearFile}
+                        onSelectFile={setSelectedFile}
                       />
                     );
                   const r = entry.release;
@@ -344,10 +376,16 @@ export function CacheExplorer({
                       }}
                     >
                       <div className="min-w-0">
-                        <p className="truncate text-sm font-medium text-fg" title={name}>
+                        <p
+                          className="text-sm font-medium text-fg max-md:whitespace-normal max-md:break-words md:truncate"
+                          title={name}
+                        >
                           {name}
                         </p>
-                        <p className="mt-0.5 truncate text-xs text-fg-subtle" title={subtitle}>
+                        <p
+                          className="mt-0.5 text-xs text-fg-subtle max-md:whitespace-normal max-md:break-words md:truncate"
+                          title={subtitle}
+                        >
                           {subtitle}
                         </p>
                       </div>
@@ -374,54 +412,15 @@ export function CacheExplorer({
                           </div>
                         )}
                       </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                        <div className="flex flex-wrap gap-1">
+                      {pills.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
                           {pills.map((pill) => (
                             <Badge key={pill.label} variant={pill.active ? "default" : "secondary"}>
                               {pill.label}
                             </Badge>
                           ))}
                         </div>
-                        <div
-                          className="ml-auto flex items-center gap-1 whitespace-nowrap"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            aria-label={
-                              r.Pins?.includes("owner")
-                                ? t("Unpin {title}", { title: name })
-                                : t("Pin {title}", { title: name })
-                            }
-                            disabled={busy}
-                            onClick={() => onPin(r.ReleaseID, !r.Pins?.includes("owner"))}
-                          >
-                            <Pin
-                              size={14}
-                              className={
-                                r.Pins?.includes("owner") ? "fill-primary text-primary" : ""
-                              }
-                            />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => void onClear(r.ReleaseID, name, false)}
-                          >
-                            {t("Clear")}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => void onClear(r.ReleaseID, name, true)}
-                          >
-                            {t("Clear & block")}
-                          </Button>
-                        </div>
-                      </div>
+                      )}
                     </div>
                   );
                 })}
@@ -592,7 +591,7 @@ export function CacheExplorer({
               </TableBody>
             </Table>
           )}
-          {!rows.length && (
+          {!rows.length && !readingDrive && (
             <div className="px-5 py-16 text-center">
               <Film size={24} className="mx-auto mb-3 text-fg-subtle" />
               <p className="text-sm font-medium">
@@ -618,7 +617,9 @@ export function CacheExplorer({
                   end: Math.min((current + 1) * 20, rows.length),
                   total: rows.length,
                 })
-              : tn(0, "{count} item", "{count} items")}{" "}
+              : readingDrive
+                ? "—"
+                : tn(0, "{count} item", "{count} items")}{" "}
             · {t("Pins protect data from eviction")}
           </p>
           <div className="flex items-center gap-1">
@@ -632,7 +633,7 @@ export function CacheExplorer({
               <ChevronLeft size={15} />
             </Button>
             <span className="px-1 text-xs">
-              {current + 1} / {pages}
+              {readingDrive && !rows.length ? "—" : `${current + 1} / ${pages}`}
             </span>
             <Button
               variant="ghost"
@@ -658,6 +659,66 @@ export function CacheExplorer({
         onPin={onPin}
         onClear={onClear}
       />
+      <Drawer
+        open={selectedFile !== null}
+        onClose={() => setSelectedFile(null)}
+        size="sm"
+        title={selectedFile ? selectedFile.name || selectedFile.ref : undefined}
+        description={selectedFile ? selectedFile.library || selectedFile.libraryKey : undefined}
+        footer={
+          selectedFile ? (
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy || selectedFile.inUse || selectedFile.retained}
+                onClick={() => {
+                  const file = selectedFile;
+                  onClearFile(file.libraryKey, file.ref, file.name || file.ref);
+                  setSelectedFile(null);
+                }}
+              >
+                {t("Clear")}
+              </Button>
+            </div>
+          ) : undefined
+        }
+      >
+        {selectedFile ? (
+          <dl className="divide-y divide-border text-sm">
+            <div className="flex items-center justify-between gap-4 py-2.5">
+              <dt className="text-fg-muted">{t("Library")}</dt>
+              <dd className="min-w-0 break-words text-right text-fg">
+                {selectedFile.library || selectedFile.libraryKey}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 py-2.5">
+              <dt className="text-fg-muted">{t("Size")}</dt>
+              <dd className="tabular-nums text-fg">{formatBytes(selectedFile.size)}</dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 py-2.5">
+              <dt className="text-fg-muted">{t("Last used")}</dt>
+              <dd className="text-fg">{dateLabel(selectedFile.lastOpen)}</dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 py-2.5">
+              <dt className="text-fg-muted">{t("Status")}</dt>
+              <dd className="flex flex-wrap justify-end gap-1">
+                {(selectedFile.retained || selectedFile.inUse
+                  ? [
+                      ...(selectedFile.retained ? [t("Kept for the library")] : []),
+                      ...(selectedFile.inUse ? [t("In use")] : []),
+                    ]
+                  : [t("Reclaimable")]
+                ).map((state) => (
+                  <Badge key={state} variant="secondary">
+                    {state}
+                  </Badge>
+                ))}
+              </dd>
+            </div>
+          </dl>
+        ) : null}
+      </Drawer>
     </>
   );
 }

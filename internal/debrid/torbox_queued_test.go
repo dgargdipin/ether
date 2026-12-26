@@ -362,8 +362,9 @@ func TestTorBoxCachedOnlyUnexpectedQueuedIsCleanedUp(t *testing.T) {
 	if _, isQueued := pendingQueue(err); isQueued {
 		t.Fatalf("cached-only check must not return queuedPending: %v", err)
 	}
-	if len(f.controlQueuedDeletes) != 1 || f.controlQueuedDeletes[0] != "456" {
-		t.Fatalf("expected queued_id 456 to be deleted on cached-only cleanup, got %v", f.controlQueuedDeletes)
+	// The removal rule keeps a queued entry: nothing proves the add made it.
+	if len(f.controlQueuedDeletes) != 0 {
+		t.Fatalf("expected queued_id 456 to be kept on cached-only cleanup, got %v", f.controlQueuedDeletes)
 	}
 }
 

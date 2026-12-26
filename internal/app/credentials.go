@@ -45,6 +45,7 @@ var sealedTables = []struct{ table, column string }{
 	{"ratings_settings", "value"},
 	{"watchlist_settings", "value"},
 	{"clusterconfig_secrets", "value"},
+	{"cluster_private_ca", "sealed_key"},
 	{"availability_releases", "payload"},
 	{"availability_feed_items", "payload"},
 }
@@ -93,13 +94,13 @@ func (a *App) checkCredentialKey(ctx context.Context) error {
 		return nil
 	}
 	for _, t := range sealedTables {
-		var n int
-		err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+t.table+` WHERE `+t.column+` LIKE '%ether-sealed:%'`).Scan(&n)
+		var sealed bool
+		err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+t.table+` WHERE `+t.column+` LIKE '%ether-sealed:%')`).Scan(&sealed)
 		if err != nil {
 			a.log.Warn("credentials: could not check for values sealed with another key", "table", t.table, "err", err)
 			continue
 		}
-		if n > 0 {
+		if sealed {
 			if err := os.WriteFile(marker, []byte(fp+"\n"), 0o600); err != nil {
 				return fmt.Errorf("%w (and recording the refusal failed: %v)", errCredentialKeyLost, err)
 			}
@@ -108,6 +109,8 @@ func (a *App) checkCredentialKey(ctx context.Context) error {
 	}
 	return nil
 }
+
+const legacySearchCacheUpgrade = "purged-legacy-search-cache-v2"
 
 // migrateCredentials converts old stored secrets once before background work
 // and listeners start. An interrupted pass resumes safely at the next startup.
@@ -119,33 +122,52 @@ func (a *App) migrateCredentials(ctx context.Context) error {
 	if err := a.cfg.UpgradeCredentials(ctx); err != nil {
 		return err
 	}
-	n, err := a.migrateStoredSecrets(ctx)
+	n, _ := a.migrateStoredSecrets(ctx)
+	if a.indexers != nil {
+		purged, err := a.purgeLegacySearchCache(ctx)
+		n += purged
+		if err != nil {
+			return err
+		}
+	}
 	if n > 0 {
 		a.log.Info("credentials: sealed stored secrets", "rows", n)
 	}
-	return err
+	return ctx.Err()
 }
 
 // recordCredentialFormat records the v2 upgrade and the fingerprint of the
 // key the database is sealed with (the first node to upgrade sets it; all
 // nodes share the key).
 func (a *App) recordCredentialFormat(ctx context.Context) error {
-	_, err := a.db.ExecContext(ctx, `INSERT INTO credentials_format(id, version, upgraded_at, key_fingerprint) VALUES(1, 2, ?, ?)
+	// Recorded once: a row that already has its fingerprint (or has
+	// nothing to gain from this key's) is left alone.
+	var fingerprint string
+	err := a.db.QueryRowContext(ctx, `SELECT key_fingerprint FROM credentials_format WHERE id=1`).Scan(&fingerprint)
+	if err == nil && (fingerprint != "" || a.cfg.KeyFingerprint() == "") {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = a.db.ExecContext(ctx, `INSERT INTO credentials_format(id, version, upgraded_at, key_fingerprint) VALUES(1, 2, ?, ?)
 ON CONFLICT(id) DO UPDATE SET key_fingerprint=excluded.key_fingerprint WHERE credentials_format.key_fingerprint=''`,
 		time.Now().Unix(), a.cfg.KeyFingerprint())
 	return err
 }
 
-// migrateStoredSecrets runs every component's MigrateSecrets and purges
-// search-cache rows that still hold indexer API keys. It returns the
-// number of rows changed and the errors joined.
+// migrateStoredSecrets reports individual integration upgrades. The
+// credential readers still reject rows their own key cannot open.
 func (a *App) migrateStoredSecrets(ctx context.Context) (int, error) {
 	total := 0
 	var errs []error
 	run := func(name string, fn func(context.Context) (int, error)) {
+		done := a.startupStep("stored credentials: " + name)
+		defer done()
 		store.WorkProgress(ctx, name, 0, 0)
 		n, err := fn(ctx)
 		total += n
+		a.optionalStartup(ctx, "credential-upgrade-"+name, name, err)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
@@ -169,13 +191,26 @@ func (a *App) migrateStoredSecrets(ctx context.Context) (int, error) {
 		indexers := a.cfg.Get().Indexers
 		run("indexer sites", func(ctx context.Context) (int, error) { return a.sites.MigrateSecrets(ctx, indexers) })
 	}
-	if a.indexers != nil {
-		run("search cache", func(ctx context.Context) (int, error) {
-			n, err := a.indexers.PurgeLegacyCache(ctx)
-			return int(n), err
-		})
-	}
 	return total, errors.Join(errs...)
+}
+
+func (a *App) purgeLegacySearchCache(ctx context.Context) (int, error) {
+	// Cluster peers still on older releases may write legacy entries during
+	// a rollout. A standalone database can remember a completed purge.
+	standalone := store.DialectOf(a.db) == store.SQLite
+	if standalone {
+		var done bool
+		if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credentials_upgrades WHERE name=?)`,
+			legacySearchCacheUpgrade).Scan(&done); err != nil || done {
+			return 0, err
+		}
+	}
+	n, err := a.indexers.PurgeLegacyCache(ctx)
+	if err == nil && standalone {
+		_, err = a.db.ExecContext(ctx, `INSERT INTO credentials_upgrades(name) VALUES(?) ON CONFLICT(name) DO NOTHING`,
+			legacySearchCacheUpgrade)
+	}
+	return int(n), err
 }
 
 // migrateCredentialBlobs converts old identity blobs and cached releases in

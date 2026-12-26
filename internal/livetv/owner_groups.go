@@ -813,7 +813,7 @@ func decodeOwnerGroupsRaw(raw string) ([]OwnerGroup, error) {
 }
 
 func (s *Service) sourceNamesMap(ctx context.Context) (map[string]string, error) {
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT id, data FROM livetv_sources`)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), `SELECT id, data FROM livetv_sources`)
 	if err != nil {
 		return nil, err
 	}
@@ -855,7 +855,7 @@ func (s *Service) ruleTargetsForGeneration(ctx context.Context, rev int64) ([]ch
 	}
 	s.chanSnap.mu.Unlock()
 
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_channels`)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), `SELECT data FROM livetv_channels`)
 	if err != nil {
 		return nil, err
 	}
@@ -1074,6 +1074,17 @@ func (x *ownerGroupIndex) groupMemberships(sourceID, group, channelID string, in
 	return out
 }
 
+// sameMembership reports that a renamed or renumbered channel stays in exactly
+// the groups it was in. Groups decide who may watch.
+func (x *ownerGroupIndex) sameMembership(old, saved Channel) bool {
+	for _, g := range x.byID {
+		if g.compiled.matchesChannel(old) != g.compiled.matchesChannel(saved) {
+			return false
+		}
+	}
+	return true
+}
+
 func (x *ownerGroupIndex) inGroup(groupID, sourceID, group, channelID string) bool {
 	if x == nil {
 		return false
@@ -1149,10 +1160,10 @@ func (s *Service) cachedOwnerGroupIndex(ctx context.Context) (*ownerGroupIndex, 
 	prevRev, prevIdx := s.getOwnerGroupCacheState()
 	var rev int64
 	var raw string
-	err := s.o.DB.QueryRowContext(ctx,
+	err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.o.DB),
 		`SELECT generation, CASE WHEN generation=? THEN '' ELSE COALESCE((SELECT data FROM livetv_owner_groups WHERE id=1),'[]') END FROM livetv_channel_epoch WHERE id=1`,
-		prevRev,
-	).Scan(&rev, &raw)
+		[]any{prevRev}, &rev, &raw,
+	)
 	if err != nil {
 		return nil, err
 	}

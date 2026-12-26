@@ -2,8 +2,9 @@ package playback
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type ownerReleaseSwitchKey struct{}
@@ -23,10 +24,23 @@ func (m *Manager) failoverPreferenceGate(ctx context.Context, s *session, tried 
 // SwitchOffRelease attempts recovery on live sessions using the blocked release.
 // A session keeps playing if its client cannot switch or no replacement opens.
 func (m *Manager) SwitchOffRelease(ctx context.Context, releaseID string) {
+	m.switchOffRelease(ctx, 0, releaseID)
+}
+
+// SwitchOffTitleRelease limits owner-requested recovery to one title.
+func (m *Manager) SwitchOffTitleRelease(ctx context.Context, key core.RatingKey, releaseID string) {
+	if key != 0 {
+		m.switchOffRelease(ctx, key, releaseID)
+	}
+}
+
+func (m *Manager) switchOffRelease(ctx context.Context, key core.RatingKey, releaseID string) {
 	m.mu.Lock()
 	targets := make([]*session, 0, len(m.sessions))
 	for _, s := range m.sessions {
-		targets = append(targets, s)
+		if key == 0 || s.ident.key == key {
+			targets = append(targets, s)
+		}
 	}
 	m.mu.Unlock()
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -237,7 +238,7 @@ func TestProviderSourceIDCoversMultiInputAndPluginSources(t *testing.T) {
 	}
 }
 
-func TestMergeImportedStreamsBackfillsAuthSourceID(t *testing.T) {
+func TestMergeImportedInputsBackfillsAuthSourceID(t *testing.T) {
 	t.Parallel()
 
 	chID := "ch-plugin"
@@ -260,7 +261,7 @@ func TestMergeImportedStreamsBackfillsAuthSourceID(t *testing.T) {
 		},
 	}
 
-	got := mergeImportedStreams(imported, previous)
+	got := mergeImportedInputs(imported, previous, importedPluginStreams)
 	if len(got) != 3 {
 		t.Fatalf("len = %d, want 3", len(got))
 	}
@@ -273,12 +274,12 @@ func TestMergeImportedStreamsBackfillsAuthSourceID(t *testing.T) {
 }
 
 func TestActivityProviderShowsConfiguredSourceNameEndToEnd(t *testing.T) {
-	var baseURL string
+	t.Parallel()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/playlist.m3u":
 			w.Header().Set("Content-Type", "audio/x-mpegurl")
-			fmt.Fprintf(w, "#EXTM3U\n#EXTINF:-1 tvg-id=\"esp\",ESPN\n%s/live/1/stream.m3u8?type=m3u&output=ts\n", baseURL)
+			fmt.Fprintf(w, "#EXTM3U\n#EXTINF:-1 tvg-id=\"esp\",ESPN\nhttp://%s/live/1/stream.m3u8?type=m3u&output=ts\n", r.Host)
 		case "/live/1/stream.m3u8", "/standalone.m3u8":
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n")
@@ -289,7 +290,6 @@ func TestActivityProviderShowsConfiguredSourceNameEndToEnd(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	baseURL = up.URL
 	defer up.Close()
 
 	ctx := context.Background()
@@ -363,5 +363,32 @@ func TestActivityProviderShowsConfiguredSourceNameEndToEnd(t *testing.T) {
 	defer s.Stop(ctx, soloInfo.ID, owner)
 	if soloInfo.Provider == nil || soloInfo.Provider.SourceName != "127.0.0.1" {
 		t.Fatalf("standalone Provider = %+v, want host fallback 127.0.0.1", soloInfo.Provider)
+	}
+}
+
+// Add-on input IDs are positions, so an input's owner state follows its
+// address when the add-on lists its streams in another order.
+func TestMergeImportedInputsAddonStateFollowsAddress(t *testing.T) {
+	t.Parallel()
+	chID := "addon-ch"
+	in := func(n int, url string, enabled bool) StreamSource {
+		return StreamSource{ID: AddonInputID(chID, n), Name: url, URL: url, Enabled: enabled}
+	}
+	previous := Channel{ID: chID, StreamSources: []StreamSource{
+		in(0, "https://a.example/1", true), in(1, "https://b.example/1", false),
+		{ID: "mine", Name: "Mine", URL: "https://mine.example/1", Enabled: true},
+	}}
+	previous.ImportedInputs = recordImportedInputs(Channel{ID: chID, StreamSources: previous.StreamSources[:2]})
+	imported := Channel{ID: chID, StreamSources: []StreamSource{
+		in(0, "https://b.example/1", true), in(1, "https://c.example/1", true),
+	}}
+	got := mergeImportedInputs(imported, previous, importedAddonInputs)
+	var urls []string
+	for _, src := range got {
+		urls = append(urls, fmt.Sprintf("%s %v", src.URL, src.Enabled))
+	}
+	want := []string{"https://b.example/1 false", "https://c.example/1 true", "https://mine.example/1 true"}
+	if !slices.Equal(urls, want) {
+		t.Fatalf("inputs %q, want %q", urls, want)
 	}
 }

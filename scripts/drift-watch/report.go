@@ -152,7 +152,7 @@ func recordNote(recorded bool) string {
 	if recorded {
 		return "Corpus re-recorded under drift-watch-out/, which is gitignored. Blocking rows are the endpoint diffs. Fixtures stay out of the pull request unless DRIFT_WATCH_COMMIT_FIXTURES=1."
 	}
-	return "This run did not re-record the corpus. On bb-worker-server or gpu-workstation, during a Lab Keeper window, run DRIFT_WATCH_APPLY=1 DRIFT_WATCH_OPEN_PR=1 scripts/drift-watch.sh run. Keep scripts/lab/lab.env mode 600 and do not commit it."
+	return "This run did not re-record the corpus. On a lab host, run DRIFT_WATCH_APPLY=1 DRIFT_WATCH_OPEN_PR=1 scripts/drift-watch.sh run. Keep scripts/lab/lab.env mode 600 and do not commit it."
 }
 
 func shouldOpen(doc reportDoc) bool {
@@ -204,7 +204,7 @@ func renderPRBody(doc reportDoc, now time.Time) string {
 		b.WriteString("\n")
 	}
 	fmt.Fprintf(&b, "%s\n\n", doc.RecordNote)
-	b.WriteString("Re-record from the lab checkout on bb-worker-server or gpu-workstation. Do not run the reference stack on the Mac or on 10.0.0.43.\n\n```sh\nDRIFT_WATCH_APPLY=1 DRIFT_WATCH_OPEN_PR=1 scripts/drift-watch.sh run\n```\n")
+	b.WriteString("Re-record from the checkout on a lab host. Do not run the reference stack on a workstation or a production server.\n\n```sh\nDRIFT_WATCH_APPLY=1 DRIFT_WATCH_OPEN_PR=1 scripts/drift-watch.sh run\n```\n")
 	return b.String()
 }
 

@@ -31,7 +31,7 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 	m.mu.Lock()
 	recordEpoch := m.runtimeEpoch[id]
 	m.mu.Unlock()
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return Response{}, err
 	}
@@ -39,7 +39,7 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 		return Response{}, ErrDisabled
 	}
 	if u, err := url.Parse(rec.SourceURL); err == nil {
-		if err := m.CheckIndexerNetwork(u.Hostname()); err != nil {
+		if err := m.CheckIndexerURL(u); err != nil {
 			return Response{}, err
 		}
 	}
@@ -126,7 +126,7 @@ func AddonResult(resp Response) (json.RawMessage, error) { return addonResult(re
 // AddonLink returns the sealed add-on link behind a plugin, for carrying it
 // to a Studio-built replacement or copy. Never send it to a client.
 func (m *Manager) AddonLink(ctx context.Context, id string) (string, error) {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return "", err
 	}
@@ -139,7 +139,7 @@ func (m *Manager) AddonLink(ctx context.Context, id string) (string, error) {
 // PackageFiles returns an installed plugin's own files for its current
 // version, so Studio can open it for editing.
 func (m *Manager) PackageFiles(ctx context.Context, id string) (map[string][]byte, error) {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return nil, err
 	}

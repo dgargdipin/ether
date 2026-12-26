@@ -22,7 +22,7 @@ func TestLibraryJumpCountsReadOnlyTheTally(t *testing.T) {
 		{ID: 22, Source: core.LibraryCatalog, MediaType: core.TypeMovie, VisibilityDefault: "hide"},
 		{ID: 23, Source: core.LibraryCatalog, MediaType: core.TypeMovie, Sources: []string{core.ArrCatalogueSourcePrefix + "radarr"}},
 		{ID: 24, Source: core.LibraryCatalog, MediaType: core.TypeMovie, Sources: []string{"list:imdb:ls1"}},
-		{ID: 25, Source: core.LibraryLocalFolders, MediaType: core.TypeMovie},
+		{ID: 25, Source: core.LibraryCatalog, Sources: []string{core.FolderSource(1)}, MediaType: core.TypeMovie},
 		{ID: 26, Source: core.LibraryCollection, CollectionID: 5, MediaType: core.TypeMovie},
 		{ID: 27, Source: core.LibraryPlugin, PluginID: "books", KindKey: "book"},
 	}

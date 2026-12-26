@@ -47,7 +47,7 @@ export function MarkerCoverage() {
   return (
     <Section title={t("Intro & credits coverage")}>
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-64 flex-1">
+        <div className="min-w-0 basis-full flex-1 sm:basis-auto sm:min-w-64">
           <TitleSearch
             type="show"
             placeholder={t("Find a show…")}

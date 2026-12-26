@@ -21,7 +21,7 @@ func (s *Service) HomeHub(ctx context.Context, u *core.User, limit int) (core.Hu
 // HomeHubAt previews programme cards for the chosen moment.
 func (s *Service) HomeHubAt(ctx context.Context, u *core.User, at time.Time, limit int) (core.Hub, error) {
 	hub := core.Hub{ID: "live", Title: "On Now", Context: "hub.livetv.onnow", Style: "shelf", Promoted: true, Items: []core.Title{}}
-	if !s.enabled(ctx) {
+	if !s.Enabled() {
 		return hub, nil
 	}
 	if limit <= 0 {

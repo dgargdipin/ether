@@ -9,7 +9,7 @@ import { IntegrationTab } from "../../components/IntegrationTab";
 import { ContentIntegrationCards, type ContentService } from "./ContentIntegrations";
 import { IntegrationAppCard } from "../../components/IntegrationAppCard";
 import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
-import { t, tn } from "../../i18n";
+import { getLocale, t, tn } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { usePublicUrlEnvironment } from "../apps/AwayFromHome";
@@ -51,6 +51,11 @@ interface Connection {
   downloadStatus?: {
     registered: boolean;
     lastGrab?: number;
+    lastSuccessfulGrabAt?: number;
+    lastGrabErrorAt?: number;
+    grabError?: string;
+    grabErrorAction?: "retry" | "failed_history";
+    registrationError?: string;
     lastError?: string;
     etherUrl?: string;
     folderPath?: string;
@@ -76,8 +81,59 @@ type ArrDraft = Omit<
 const endpoint = "/arr-integrations";
 const brands = { radarr: "Radarr", sonarr: "Sonarr" } as const;
 
+type ArrRemovalOutcome = "done" | "manual" | "not_configured";
+interface ArrRemovalResult {
+  webhook: ArrRemovalOutcome;
+  downloadClient: ArrRemovalOutcome;
+}
+type ArrRemoval = ArrRemovalResult & { name: string; kind: ArrKind };
+
+export function ArrRemovalNotice({
+  removal,
+  onDismiss,
+}: {
+  removal: ArrRemoval;
+  onDismiss: () => void;
+}) {
+  const app = brands[removal.kind];
+  const followUp = removal.webhook === "manual" || removal.downloadClient === "manual";
+  const webhook =
+    removal.webhook === "manual"
+      ? t(
+          "Ether couldn't remove its connection from {app}. In {app}, open Settings › Connect and delete the entry whose name starts with Ether.",
+          { app },
+        )
+      : removal.webhook === "done"
+        ? t("Removed live updates from {app}.", { app })
+        : t("Live updates weren't set up.");
+  const downloads =
+    removal.downloadClient === "manual"
+      ? t(
+          "Ether couldn't remove its download clients from {app}. In {app}, open Settings › Download Clients and delete the Ether clients for this connection.",
+          { app },
+        )
+      : removal.downloadClient === "done"
+        ? t("Removed Ether's download clients from {app}.", { app })
+        : t("Download clients weren't set up.");
+  return (
+    <section
+      className={`flex items-start justify-between gap-4 rounded-lg border p-4 ${followUp ? "border-warning/40 bg-warning/10" : "border-border"}`}
+    >
+      <div role="status" className="space-y-1">
+        <p className="font-semibold">{t("Removed {name}", { name: removal.name })}</p>
+        <p className="text-sm">{webhook}</p>
+        <p className="text-sm">{downloads}</p>
+      </div>
+      <Button type="button" size="sm" variant="ghost" onClick={onDismiss}>
+        {t("Dismiss")}
+      </Button>
+    </section>
+  );
+}
+
 export function useArrIntegrations() {
   const connections = useAsync((signal) => apiFetch<Connection[]>(endpoint, { signal }), []);
+  const [removal, setRemoval] = useState<ArrRemoval | null>(null);
   useInterval(
     () => void connections.reload(),
     connections.data?.some(
@@ -92,6 +148,8 @@ export function useArrIntegrations() {
   );
   return {
     connections,
+    removal,
+    setRemoval,
     enabled: {
       radarr: connections.data?.some((row) => row.kind === "radarr" && !row.disabled),
       sonarr: connections.data?.some((row) => row.kind === "sonarr" && !row.disabled),
@@ -103,6 +161,7 @@ export function ArrIntegrations({
   tab,
   connections,
   enabled,
+  setRemoval,
   playbackSources,
 }: ReturnType<typeof useArrIntegrations> & {
   tab: ArrKind | "overview";
@@ -204,11 +263,16 @@ export function ArrIntegrations({
       </>
     );
   }
+  const downloadWarning = rowsOf(tab).some(
+    (row) => !row.disabled && hasCurrentGrabError(row.downloadStatus),
+  );
   return (
     <IntegrationTab
       id={tab}
       name={brands[tab]}
       enabled={!!enabled[tab]}
+      statusVariant={downloadWarning ? "warning" : undefined}
+      statusLabel={downloadWarning ? t("Needs attention") : undefined}
       onToggle={(next) => void toggle(tab, next)}
       disabled={busy || isLocked(tab)}
       toggleHelp={isLocked(tab) ? t("From the server configuration") : undefined}
@@ -220,6 +284,7 @@ export function ArrIntegrations({
           connection={row}
           initialSetup={false}
           onChanged={reload}
+          onRemoved={(result) => setRemoval({ ...result, kind: row.kind, name: row.name })}
           publicUrl={publicUrl}
         />
       ))}
@@ -265,6 +330,7 @@ function ArrConnectionEditor({
   publicUrl,
   onClose,
   onChanged,
+  onRemoved,
 }: {
   kind: ArrKind;
   connection?: Connection;
@@ -272,6 +338,7 @@ function ArrConnectionEditor({
   publicUrl?: string;
   onClose?: () => void;
   onChanged: () => Promise<void>;
+  onRemoved?: (result: ArrRemovalResult) => void;
 }) {
   const [draft, setDraft] = useState(() => connectionDraft(kind, connection));
   const [test, setTest] = useState<TestState>({ status: "idle" });
@@ -312,24 +379,21 @@ function ArrConnectionEditor({
     try {
       const path = connection ? `${endpoint}/${encodeURIComponent(connection.id)}` : endpoint;
       if (remove) {
-        await apiFetch(path, { method: "DELETE" });
+        const result = await apiFetch<ArrRemovalResult>(`${path}/remove`, { method: "POST" });
+        onRemoved?.(result);
         await onChanged();
-      } else {
-        const saved = await apiFetch<Connection>(path, {
-          method: connection ? "PUT" : "POST",
-          body: JSON.stringify(draft),
-        });
-        if (connection) {
-          setDraft(connectionDraft(kind, saved));
-          setTest({ status: "idle" });
-        }
-        await onChanged();
+        return;
       }
-      toast.success(
-        remove
-          ? t("Removed {name}", { name: draft.name })
-          : t("Saved {name}", { name: draft.name }),
-      );
+      const saved = await apiFetch<Connection>(path, {
+        method: connection ? "PUT" : "POST",
+        body: JSON.stringify(draft),
+      });
+      if (connection) {
+        setDraft(connectionDraft(kind, saved));
+        setTest({ status: "idle" });
+      }
+      await onChanged();
+      toast.success(t("Saved {name}", { name: draft.name }));
     } catch (e) {
       setError(e);
     } finally {
@@ -431,8 +495,10 @@ function ArrConnectionEditor({
           onToggle={(handleDownloads) => setDraft((prev) => ({ ...prev, handleDownloads }))}
           onChange={updateDownload}
         />
-      ) : connection?.downloadStatus?.registered || connection?.downloadStatus?.lastError ? (
-        <DownloadClientStatus status={connection.downloadStatus} />
+      ) : downloadStatus?.registered ||
+        downloadStatus?.lastError ||
+        hasCurrentGrabError(downloadStatus) ? (
+        <DownloadClientStatus status={downloadStatus} kind={kind} />
       ) : null}
       <TestButton
         state={test}
@@ -890,7 +956,7 @@ function DownloadClientFields({
           onChange={(e) => onToggle(e.currentTarget.checked)}
         />
       </div>
-      {connection ? <DownloadClientStatus status={status} /> : null}
+      {connection ? <DownloadClientStatus status={status} kind={kind} /> : null}
       {enabled ? (
         <>
           <ArrOverride
@@ -1039,14 +1105,80 @@ function ArrConnectionStatus({ connection: row }: { connection: Connection }) {
   );
 }
 
-function DownloadClientStatus({ status }: { status: Connection["downloadStatus"] }) {
+function downloadErrorText(message: string, hasNextStep = false): string {
+  switch (message) {
+    case "Ether ran out of time checking the download.":
+      return t("Ether ran out of time checking the download.");
+    case "Ether ran out of time checking the download. Try again.":
+      return hasNextStep
+        ? t("Ether ran out of time checking the download.")
+        : t("Ether ran out of time checking the download. Try again.");
+    case "Ether could not check a video file in the download":
+      return t("Ether could not check a video file in the download");
+    case "The download has too many missing pieces":
+      return t("The download has too many missing pieces");
+    default:
+      return message;
+  }
+}
+
+function hasCurrentGrabError(status: Connection["downloadStatus"]): boolean {
+  return !!status?.grabError && (status.lastGrabErrorAt ?? 0) > (status.lastSuccessfulGrabAt ?? 0);
+}
+
+function formatDownloadTime(time: number): string {
+  return new Date(time).toLocaleString(getLocale(), {
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function DownloadClientStatus({
+  status,
+  kind,
+}: {
+  status: Connection["downloadStatus"];
+  kind: ArrKind;
+}) {
+  const lastGrab = status?.lastSuccessfulGrabAt
+    ? status.lastSuccessfulGrabAt / 1000
+    : !status?.lastGrabErrorAt && status?.lastGrab
+      ? status.lastGrab * 1000
+      : undefined;
+  const registrationError =
+    status?.registrationError ?? (status?.lastGrabErrorAt ? undefined : status?.lastError);
+  const warning =
+    hasCurrentGrabError(status) && status?.lastGrabErrorAt && status.grabError
+      ? t("Last error {time}: {error}", {
+          time: formatDownloadTime(status.lastGrabErrorAt / 1000),
+          error: downloadErrorText(status.grabError, true),
+        })
+      : null;
+  const app = brands[kind];
+  const nextStep = warning
+    ? status?.grabErrorAction === "failed_history"
+      ? t("{app} can try another release.", { app })
+      : status?.grabErrorAction === "retry"
+        ? t("Ether will check again if {app} retries.", { app })
+        : t("Try another release in {app}.", { app })
+    : null;
   return (
-    <p className="text-sm text-fg-muted" role="status">
-      {status?.registered ? t("Download client registered") : t("Download client not registered")}
-      {status?.lastGrab
-        ? ` · ${t("Last grab {time}", { time: new Date(status.lastGrab * 1000).toLocaleString() })}`
-        : null}
-      {status?.lastError ? ` · ${t("Last error")} — ${status.lastError}` : null}
-    </p>
+    <div className="space-y-1 text-sm [overflow-wrap:anywhere]" role="status">
+      <p className="text-fg-muted">
+        {status?.registered ? t("Download client registered") : t("Download client not registered")}
+        {lastGrab ? ` · ${t("Last grab {time}", { time: formatDownloadTime(lastGrab) })}` : null}
+        {registrationError
+          ? ` · ${t("Last error")} — ${downloadErrorText(registrationError)}`
+          : null}
+      </p>
+      {warning ? (
+        <div className="text-warning">
+          <p>{warning}</p>
+          <p>{nextStep}</p>
+        </div>
+      ) : null}
+    </div>
   );
 }

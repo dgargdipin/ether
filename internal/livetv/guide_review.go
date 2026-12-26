@@ -88,6 +88,10 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 			return res, e
 		}
 	} else {
+		form, e := s.guideForm(ctx)
+		if e != nil {
+			return res, e
+		}
 		seen := map[string]bool{}
 		for _, v := range req.Selections {
 			if seen[v.ChannelID] {
@@ -98,7 +102,7 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 				return res, fmt.Errorf("choose a guide channel")
 			}
 			var exists int
-			e = tx.QueryRowContext(ctx, guideChannelsCTE+`SELECT COUNT(*) FROM gc WHERE source_id=? AND guide_id=?`, v.GuideSourceID, v.GuideID).Scan(&exists)
+			e = tx.QueryRowContext(ctx, guideChannelsCTE(form)+`SELECT COUNT(*) FROM gc WHERE source_id=? AND guide_id=?`, v.GuideSourceID, v.GuideID).Scan(&exists)
 			if e != nil {
 				return res, e
 			}
@@ -152,7 +156,10 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 		if req.AI == "commit" {
 			entries[i].AfterSource = c.GuideSourceID
 		}
-		b, _ := json.Marshal(c)
+		b, e := marshalStoredChannel(c)
+		if e != nil {
+			return res, e
+		}
 		result, e := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(b), c.ID, string(raw))
 		if e != nil {
 			return res, e

@@ -102,8 +102,8 @@ export function SeasonalThemes({ token }: { token: string }) {
     <SettingsSection title={t("Seasonal themes")}>
       <SettingsRow
         setting="me-seasonal-themes"
+        className="max-sm:flex-row max-sm:items-center"
         title={t("Show seasonal themes")}
-        description={t("Holiday and birthday decorations on this page. Only you see this choice.")}
         control={
           <Switch
             aria-label={t("Show seasonal themes")}
@@ -114,32 +114,34 @@ export function SeasonalThemes({ token }: { token: string }) {
         }
       />
       {listed.length > 0 ? (
-        <fieldset className="space-y-2 px-1 py-2" disabled={busy}>
-          <legend className="text-sm font-medium text-fg">{t("Occasions")}</legend>
-          <div className="grid gap-2 sm:grid-cols-2">
-            {listed.map((c) => (
-              <label key={c.key} className="flex items-center gap-2 text-sm text-fg">
-                <input
-                  type="checkbox"
-                  checked={c.locked === true || !off.has(c.key)}
-                  disabled={c.locked === true}
-                  title={c.locked ? t("Always on") : undefined}
-                  onChange={(e) => toggle(c.key, e.currentTarget.checked)}
-                />
-                {c.accent ? (
-                  <span
-                    aria-hidden="true"
-                    className="inline-block h-2.5 w-2.5 rounded-full"
-                    style={{ background: c.accent }}
+        <div className="px-5 py-4">
+          <fieldset className="min-w-0 space-y-2" disabled={busy}>
+            <legend className="text-sm font-medium text-fg">{t("Occasions")}</legend>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {listed.map((c) => (
+                <label key={c.key} className="flex items-center gap-2 text-sm text-fg">
+                  <input
+                    type="checkbox"
+                    checked={c.locked === true || !off.has(c.key)}
+                    disabled={c.locked === true}
+                    title={c.locked ? t("Always on") : undefined}
+                    onChange={(e) => toggle(c.key, e.currentTarget.checked)}
                   />
-                ) : null}
-                <span>{c.name}</span>
-                {c.active ? <Badge variant="success">{t("Now")}</Badge> : null}
-                {c.locked ? <Badge variant="secondary">{t("Always on")}</Badge> : null}
-              </label>
-            ))}
-          </div>
-        </fieldset>
+                  {c.accent ? (
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-2.5 w-2.5 rounded-full"
+                      style={{ background: c.accent }}
+                    />
+                  ) : null}
+                  <span>{c.name}</span>
+                  {c.active ? <Badge variant="success">{t("Now")}</Badge> : null}
+                  {c.locked ? <Badge variant="secondary">{t("Always on")}</Badge> : null}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        </div>
       ) : null}
       {error ? <p role="alert">{t("The request could not be completed. Try again.")}</p> : null}
     </SettingsSection>

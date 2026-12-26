@@ -11,6 +11,7 @@ const (
 	encoderRecoveryProbeBudget = 3 * time.Second
 	encoderRecoveryBaseDelay   = 30 * time.Second
 	maxEncoderRecoveryAttempts = 3
+	replacementRecoveryRunway  = 4 * time.Second
 )
 
 type encoderStatusSource interface{ EncoderStatus() *core.EncoderStatus }
@@ -95,7 +96,13 @@ func (m *Manager) checkEncoderSpeed(s *session, g *generation, hls core.HLSSessi
 	}
 	exhausted := s.encoderMisses >= maxEncoderRecoveryAttempts
 	inFlight := g.backgroundFailover.Load()
-	trigger := slow && copyRecoverable && !exhausted && !inFlight && s.encoderSlowChecks >= 2 && runway <= 30*time.Second && !now.Before(s.encoderRetryAt)
+	runwayLimit := 30 * time.Second
+	if g.historyFailover {
+		// Give the replacement and its quality controller the remaining
+		// buffer. Search again only once it is about to run out.
+		runwayLimit = replacementRecoveryRunway
+	}
+	trigger := slow && copyRecoverable && !exhausted && !inFlight && s.encoderSlowChecks >= 2 && runway <= runwayLimit && !now.Before(s.encoderRetryAt)
 	if trigger {
 		s.encoderSlowChecks = 0
 		s.encoderRetryAt = now.Add(encoderRecoveryBaseDelay << s.encoderMisses)
@@ -149,6 +156,7 @@ func (m *Manager) backgroundEncoderFailover(s *session, g *generation, at time.D
 			}
 			s.mu.Lock()
 			playing := s.viewerState == "playing"
+			viewerAt, position := s.viewerAt, s.viewerPosition
 			s.mu.Unlock()
 			if !playing {
 				return false
@@ -163,7 +171,21 @@ func (m *Manager) backgroundEncoderFailover(s *session, g *generation, at time.D
 			}
 			status := source.EncoderStatus()
 			audioOnly := g != nil && g.videoAbsent()
-			return status != nil && !audioOnly && !status.Decision.VideoCopy && status.Phase == "running" && status.Speed > 0 && status.Speed < 0.95 && !status.UpdatedAt.IsZero() && time.Since(status.UpdatedAt) <= 8*time.Second
+			now := m.now()
+			if status == nil || audioOnly || status.Decision.VideoCopy || status.Phase != "running" || status.Speed <= 0 || status.Speed >= 0.95 ||
+				status.UpdatedAt.IsZero() || now.Sub(status.UpdatedAt) > 8*time.Second {
+				return false
+			}
+			if !g.historyFailover {
+				return true
+			}
+			buffer, ok := hls.(core.RecoveryBufferSource)
+			if !ok || viewerAt.IsZero() || now.Before(viewerAt) || now.Sub(viewerAt) > 30*time.Second {
+				return false
+			}
+			b := buffer.RecoveryBuffer()
+			lead := max(time.Duration(0), b.ReadyUntil-position-now.Sub(viewerAt))
+			return viewerAt.After(b.SeekAt) && b.ReadyUntil > 0 && float64(lead) <= float64(replacementRecoveryRunway)*(1-status.Speed)
 		}
 		next, err := m.failoverWith(ctx, s, g, at, failoverOpts{encoder: true, reason: "encoder output slower than playback", followPlayer: true, preserveBuffer: true, quietFailure: true, stillNeeded: stillSlow})
 		if err == nil && next != nil && next != g {

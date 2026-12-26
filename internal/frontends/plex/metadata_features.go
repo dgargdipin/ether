@@ -2,38 +2,102 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
-func (s *Server) metadataTitle(ctx context.Context, pr *Request, k frontend.RatingKey) (*frontend.Title, error) {
-	if t, ok := shelfMember(ctx, k); ok {
+func (s *Server) metadataTitle(ctx context.Context, pr *Request, key frontend.RatingKey) (*frontend.Title, error) {
+	if t, ok := shelfMember(ctx, key); ok {
 		return &t, nil
 	}
-	if _, _, ok := k.PluginArtist(); ok {
-		return s.spokenAuthorTitle(ctx, pr, k)
+	if _, _, ok := key.PluginArtist(); ok {
+		return s.spokenAuthorTitle(ctx, pr, key)
 	}
-	if s.isExpKindKey(k) {
-		return s.kindItem(ctx, pr, k)
+	if s.isExpKindKey(key) {
+		return s.kindItem(ctx, pr, key)
 	}
-	if s.episodeOrder() != nil {
-		return s.episodeOrder().Get(ctx, pr.User, k)
+	// Only virtual seasons need an alternate lookup. Movies must use the same
+	// catalogue port as downloads, subtitles and playback.
+	if key.Kind() != frontend.KindMovie && s.episodeOrder() != nil {
+		return s.episodeOrder().Get(ctx, pr.User, key)
 	}
-	return s.catalog().Get(ctx, k)
+	return s.catalogueOrLocalTitle(ctx, pr, key)
 }
+
+func (s *Server) localMetadataTitle(ctx context.Context, pr *Request, key frontend.RatingKey) (*frontend.Title, error) {
+	if key.Kind() != frontend.KindMovie {
+		return nil, nil
+	}
+	reader, ok := s.exp().(frontend.LocalMovieReader)
+	if !ok {
+		return nil, nil
+	}
+	titles, err := reader.ReadLocalMovieTitles(ctx, pr.User, []frontend.RatingKey{key})
+	if title, ok := titles[key]; ok {
+		return &title, nil
+	}
+	return nil, err
+}
+
+// catalogueOrLocalTitle binds the request viewer for callers using a context
+// before authentication has attached it to the catalogue port.
+func (s *Server) catalogueOrLocalTitle(ctx context.Context, pr *Request, key frontend.RatingKey) (*frontend.Title, error) {
+	return s.catalog().Get(frontend.WithCatalogViewer(ctx, pr.User), key)
+}
+
+func (s *Server) ownedChildren(ctx context.Context, pr *Request, k frontend.RatingKey, recursive bool) ([]frontend.Title, bool, error) {
+	if pr == nil || pr.User == nil || s.isExpKindKey(k) || s.exp() == nil {
+		return nil, false, nil
+	}
+	reader, ok := s.exp().(frontend.OwnedChildrenReader)
+	if !ok {
+		return nil, false, nil
+	}
+	var parent *frontend.Title
+	switch k.Kind() {
+	case frontend.KindShow:
+		parent = &frontend.Title{Key: k, Type: frontend.TypeShow}
+	case frontend.KindSeason:
+		if !k.Allocated() {
+			parent = &frontend.Title{Key: k, Type: frontend.TypeSeason, ShowKey: k.Parent(), Season: k.Season()}
+		} else if s.catalog() != nil {
+			t, err := s.catalog().Get(ctx, k)
+			if err != nil || t == nil {
+				return nil, false, nil
+			}
+			parent = t
+		}
+	default:
+		return nil, false, nil
+	}
+	if parent == nil {
+		return nil, false, nil
+	}
+	return reader.OwnedChildren(ctx, pr.User, parent, recursive)
+}
+
 func (s *Server) metadataChildren(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, error) {
 	if s.isExpKindKey(k) {
 		return s.kindChildren(ctx, pr, k)
 	}
 	load := func() ([]frontend.Title, error) {
-		if s.episodeOrder() != nil {
-			return s.episodeOrder().Children(ctx, pr.User, k)
+		if items, handled, err := s.ownedChildren(ctx, pr, k, false); handled {
+			return items, err
 		}
-		return s.catalog().Children(ctx, k)
+		var items []frontend.Title
+		var err error
+		if s.episodeOrder() != nil {
+			items, err = s.episodeOrder().Children(ctx, pr.User, k)
+		} else {
+			items, err = s.catalog().Children(ctx, k)
+		}
+		return (frontend.Visibility{Policy: s.policy()}).Listed(frontend.WithCatalogViewer(ctx, pr.User), items), err
 	}
 	if !reqmemo.Active(ctx) {
 		return load()
@@ -42,13 +106,23 @@ func (s *Server) metadataChildren(ctx context.Context, pr *Request, k frontend.R
 	if pr != nil && pr.User != nil {
 		uid = pr.User.ID
 	}
-	items, err := reqmemo.Do(ctx, fmt.Sprintf("plex:children:%p:%d:%d:%t", s, uid, k, frontend.ColdDetail(ctx, k)), load)
+	ownedScope, _ := ownedLibrarySource(ctx)
+	items, err := reqmemo.Do(ctx, fmt.Sprintf("plex:children:%p:%d:%d:%t:%s", s, uid, k, frontend.ColdDetail(ctx, k), ownedScope), load)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]frontend.Title, len(items))
 	copy(out, items)
 	return out, nil
+}
+
+func (s *Server) childrenForDisplay(ctx context.Context, pr *Request, key frontend.RatingKey) ([]frontend.Title, error) {
+	if key.Kind() == frontend.KindSeason && s.episodeOrder() == nil {
+		if source, ok := s.catalog().(frontend.SeasonChildrenDisplaySource); ok {
+			return source.SeasonChildrenForDisplay(ctx, key)
+		}
+	}
+	return s.metadataChildren(ctx, pr, key)
 }
 
 // maxGrandchildAlbumExpands caps how many empty child containers (e.g.
@@ -59,29 +133,49 @@ const (
 	maxPluginExpandDepth      = 4
 )
 
-func (s *Server) metadataGrandchildren(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, error) {
+type grandchildResult struct {
+	items []frontend.Title
+	owned bool
+}
+
+func (s *Server) metadataGrandchildrenScoped(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, bool, error) {
 	if s.isExpKindKey(k) {
 		parent, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return s.metadataGrandchildrenOf(ctx, pr, parent)
+		items, err := s.metadataGrandchildrenOf(ctx, pr, parent)
+		return items, false, err
 	}
-	load := func() ([]frontend.Title, error) {
-		if s.episodeOrder() != nil {
-			return s.episodeOrder().Grandchildren(ctx, pr.User, k)
+	load := func() (grandchildResult, error) {
+		if items, handled, err := s.ownedChildren(ctx, pr, k, true); handled {
+			return grandchildResult{items: items, owned: true}, err
 		}
-		return s.catalog().Grandchildren(ctx, k)
+		var items []frontend.Title
+		var err error
+		if s.episodeOrder() != nil {
+			items, err = s.episodeOrder().Grandchildren(ctx, pr.User, k)
+		} else {
+			items, err = s.catalog().Grandchildren(ctx, k)
+		}
+		return grandchildResult{items: (frontend.Visibility{Policy: s.policy()}).Listed(frontend.WithCatalogViewer(ctx, pr.User), items)}, err
 	}
 	if !reqmemo.Active(ctx) {
-		return load()
+		res, err := load()
+		return res.items, res.owned, err
 	}
 	var uid int64
 	if pr != nil && pr.User != nil {
 		uid = pr.User.ID
 	}
-	items, err := reqmemo.Do(ctx, fmt.Sprintf("plex:grandchildren:%p:%d:%d:%t", s, uid, k, frontend.CompleteEpisodeList(ctx, k)), load)
-	return append([]frontend.Title(nil), items...), err
+	ownedScope, _ := ownedLibrarySource(ctx)
+	res, err := reqmemo.Do(ctx, fmt.Sprintf("plex:grandchildren:%p:%d:%d:%t:%s", s, uid, k, frontend.CompleteEpisodeList(ctx, k), ownedScope), load)
+	return append([]frontend.Title(nil), res.items...), res.owned, err
+}
+
+func (s *Server) metadataGrandchildren(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, error) {
+	items, _, err := s.metadataGrandchildrenScoped(ctx, pr, k)
+	return items, err
 }
 
 // metadataGrandchildrenOf expands a plugin container (e.g. artist -> albums ->
@@ -190,8 +284,9 @@ func (s *Server) metadataGrandchildrenOf(ctx context.Context, pr *Request, paren
 type showEpisodes map[frontend.RatingKey]showEpisodeList
 
 type showEpisodeList struct {
-	eps []frontend.Title
-	err error
+	eps   []frontend.Title
+	owned bool
+	err   error
 }
 
 // episodesOfShow is metadataGrandchildren through memo (nil: not memoised).
@@ -199,9 +294,9 @@ func (s *Server) episodesOfShow(ctx context.Context, pr *Request, memo showEpiso
 	if l, ok := memo[show]; ok {
 		return l.eps, l.err
 	}
-	eps, err := s.metadataGrandchildren(ctx, pr, show)
+	eps, owned, err := s.metadataGrandchildrenScoped(ctx, pr, show)
 	if memo != nil {
-		memo[show] = showEpisodeList{eps, err}
+		memo[show] = showEpisodeList{eps: eps, owned: owned, err: err}
 	}
 	return eps, err
 }
@@ -229,10 +324,31 @@ func (s *Server) presentedSeasons(ctx context.Context, pr *Request, show fronten
 	return out
 }
 
+type seasonLeafCount struct{ aired, played int }
+
+// showSeasonLeafCounts counts aired, visible episodes using the viewer's
+// season layout and the same watch-state snapshot for every season.
+func (s *Server) showSeasonLeafCounts(ctx context.Context, pr *Request, show frontend.RatingKey, episodes []frontend.Title) map[int]seasonLeafCount {
+	episodes = s.visibleTitles(ctx, pr.User, episodes)
+	states := s.stateFor(ctx, pr, episodes)
+	counts := map[int]seasonLeafCount{}
+	for season, episodes := range s.presentedSeasons(ctx, pr, show, episodes) {
+		count := seasonLeafCount{aired: len(episodes)}
+		for _, ep := range episodes {
+			if states[ep.Key].ViewCount > 0 {
+				count.played++
+			}
+		}
+		counts[season] = count
+	}
+	return counts
+}
+
 // episodeOrderView is a list's episode-order presentation, resolved before
-// its items render. If preferences cannot be read, grouped is nil and each
-// title consults the service itself. Detail pages still resolve show counts.
+// its items render. A failed preference batch can supply known grouped shows.
+// Detail pages still resolve show counts after a successful batch.
 type episodeOrderView struct {
+	homeGroups    map[frontend.RatingKey]frontend.HomeEpisodeGroup
 	detailedShows bool                        // detail pages still resolve canonical visible season counts
 	grouped       map[frontend.RatingKey]bool // shows with an alternate episode group
 	children      map[frontend.RatingKey]int  // visible children of those shows
@@ -249,31 +365,113 @@ func (s *Server) episodeOrderList(ctx context.Context, pr *Request, ts []fronten
 		return v
 	}
 	var shows []frontend.RatingKey
+	showCards := make(map[frontend.RatingKey]bool)
 	seen := map[frontend.RatingKey]bool{}
 	for i := range ts {
 		t := &ts[i]
-		if (t.Type != frontend.TypeShow && t.Type != frontend.TypeEpisode) || !viewerEpisodeOrder(t) {
+		episodeCard := t.Type == frontend.TypeEpisode || buildingHomeScreen(ctx) && t.Type == frontend.TypeSeason
+		if (t.Type != frontend.TypeShow && !episodeCard) || !viewerEpisodeOrder(t) {
 			continue
+		}
+		if t.Type == frontend.TypeShow {
+			showCards[t.Key] = true
 		}
 		if k := titleShow(t); k != 0 && !seen[k] {
 			seen[k] = true
 			shows = append(shows, k)
 		}
 	}
+	if reader, ok := s.episodeOrder().(frontend.HomeEpisodeOrder); ok && buildingHomeScreen(ctx) {
+		ctx = reqmemo.WithPageSnapshot(ctx)
+		start := time.Now()
+		grouped, err := reader.HomeGrouped(ctx, pr.User, shows)
+		if err != nil {
+			s.warnEnrichment(ctx, pr, "load episode orders", start, err)
+		}
+		v.grouped = grouped
+		if v.grouped == nil {
+			v.grouped = map[frontend.RatingKey]bool{}
+		}
+		if len(grouped) == 0 {
+			v.homeGroups = map[frontend.RatingKey]frontend.HomeEpisodeGroup{}
+			return v
+		}
+		var keys []frontend.RatingKey
+		for key := range grouped {
+			keys = append(keys, key)
+		}
+		if indexed, ok := reader.(frontend.HomeEpisodeCardOrder); ok {
+			var episodes []frontend.RatingKey
+			for _, title := range ts {
+				if title.Type == frontend.TypeEpisode && grouped[titleShow(&title)] {
+					episodes = append(episodes, title.Key)
+				}
+			}
+			if source, owned := ownedLibrarySource(ctx); owned {
+				if scoped, ok := reader.(frontend.OwnedHomeEpisodeCardOrder); ok {
+					v.homeGroups, err = scoped.HomeOwnedCardOrder(ctx, pr.User, keys, episodes, source)
+				}
+			} else {
+				v.homeGroups, err = indexed.HomeCardOrder(ctx, pr.User, keys, episodes)
+			}
+			if err != nil {
+				s.warnEnrichment(ctx, pr, "read saved episode positions", start, err)
+				v.homeGroups = map[frontend.RatingKey]frontend.HomeEpisodeGroup{}
+			}
+			v.children = make(map[frontend.RatingKey]int, len(showCards))
+			for show := range showCards {
+				if layout, ok := v.homeGroups[show]; ok {
+					v.children[show] = len(layout.Counts)
+				}
+			}
+			return v
+		}
+		groups, err := reader.HomeGroups(ctx, pr.User, keys)
+		if !errors.Is(err, frontend.ErrUnsupported) {
+			v.homeGroups = groups
+			if v.homeGroups == nil {
+				v.homeGroups = map[frontend.RatingKey]frontend.HomeEpisodeGroup{}
+			}
+			v.children = make(map[frontend.RatingKey]int, len(showCards))
+			var seasons []frontend.Title
+			for key := range showCards {
+				seasons = append(seasons, v.homeGroups[key].Seasons...)
+			}
+			for _, season := range s.visibleTitles(ctx, pr.User, seasons) {
+				v.children[titleShow(&season)]++
+			}
+			return v
+		}
+		// A catalogue without the batch interface can still present grouped
+		// episodes through the ordinary children and position readers.
+	}
+	start := time.Now()
 	grouped, err := s.episodeOrder().Grouped(ctx, pr.User, shows)
 	if err != nil {
-		s.log.Warn("load episode orders", "err", err)
-		return v
+		s.warnEnrichment(ctx, pr, "load episode orders", start, err)
+		if grouped == nil {
+			grouped = map[frontend.RatingKey]bool{}
+		}
+		for i := range ts {
+			t := &ts[i]
+			if (t.Type == frontend.TypeShow || t.Type == frontend.TypeEpisode) && viewerEpisodeOrder(t) &&
+				titleShow(t) != 0 && !grouped[titleShow(t)] {
+				pr.requireEnrichment(t.Key)
+			}
+		}
 	}
 	v.grouped, v.children = grouped, map[frontend.RatingKey]int{}
-	if detail {
+	if detail && err == nil {
 		v.detailedShows = true
 		return v
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
-	for k := range grouped {
+	for k := range showCards {
+		if !grouped[k] {
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -332,7 +530,16 @@ func (s *Server) applyEpisodeOrder(ctx context.Context, pr *Request, t *frontend
 	if t.Type != frontend.TypeEpisode || v.grouped != nil && !v.grouped[titleShow(t)] {
 		return
 	}
-	season, index, name, ok := s.episodeOrder().Position(ctx, pr.User, t.Key)
+	var season, index int
+	var name string
+	var ok bool
+	if v.homeGroups != nil {
+		var pos frontend.HomeEpisodePosition
+		pos, ok = v.homeGroups[titleShow(t)].Positions[t.Key]
+		season, index, name = pos.Season, pos.Episode, pos.Name
+	} else {
+		season, index, name, ok = s.episodeOrder().Position(ctx, pr.User, t.Key)
+	}
 	if !ok {
 		return
 	}

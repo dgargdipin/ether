@@ -26,7 +26,7 @@ func (s *Service) SetOwnerEnabled(ctx context.Context, viewerID int64, enabled b
 	if n != 1 {
 		return core.ErrUnauthorized
 	}
-	if err = s.reload(ctx); err != nil {
+	if err = s.refreshViewer(ctx, viewerID); err != nil {
 		return err
 	}
 	s.notify("")
@@ -85,10 +85,10 @@ func (s *Service) SetViewerHidden(ctx context.Context, viewerID int64, hidden bo
 	if n == 0 {
 		return core.ErrNotFound
 	}
-	if err := s.reload(ctx); err != nil {
+	if err := s.refreshViewer(ctx, viewerID); err != nil {
 		return err
 	}
-	s.gen.Add(1)
+	s.accessChanged()
 	s.notify("")
 	return nil
 }

@@ -317,7 +317,8 @@ function sourceTarget(address?: string) {
       .trim()
       .replace(/ \(saved\)$/, "")
       .replace(/^stremio:\/\//i, "https://");
-    target = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    const authority = /^[\da-f:.]*:[\da-f:.]*:[\da-f:.]*$/i.test(raw) ? `[${raw}]` : raw;
+    target = new URL(raw.includes("://") ? raw : `https://${authority}`);
   } catch {
     return null;
   }
@@ -375,7 +376,9 @@ export function PluginConnections({
   if (!plugin) return null;
   const endpoint = plugin.connectionEndpoint || (plugin.stremioOnly ? plugin.host : "");
   const hosts = new Set([
-    ...(plugin.privacy?.declaredHosts ?? []),
+    ...(plugin.privacy?.declaredHosts ?? []).filter(
+      (host) => host.trim().toLowerCase() !== "operator",
+    ),
     ...Object.keys(plugin.privacy?.observedHosts ?? {}),
   ]);
   const otherHosts = [...hosts].filter(
@@ -397,7 +400,7 @@ export function PluginConnections({
           key={host}
           address={host}
           route="plugins"
-          showHost={showHost}
+          showHost={showHost || plugin.permissions?.needsOperatorHosts}
           flat={flat}
         />
       ))}

@@ -433,3 +433,18 @@ func TestOverrideMatchesDeviceOrDeviceName(t *testing.T) {
 		t.Fatalf("MatchingOverrides for phone named TV = %v, want [1]", got)
 	}
 }
+
+func TestVelaIsAnEditableApp(t *testing.T) {
+	for _, a := range Apps() {
+		if a.Protocol == "vela" && a.Name == "Vela" {
+			if got := a.AllProducts(); len(got) == 0 || got[0] != "Vela" {
+				t.Fatalf("Vela products = %v", got)
+			}
+			if a.DirectPlay != "reported" || len(a.VideoCodecs) != 0 || len(a.Subtitles) != 0 {
+				t.Fatalf("Vela should use client-reported capabilities: %+v", a)
+			}
+			return
+		}
+	}
+	t.Fatal("the app catalogue has no Vela row, so the console cannot edit its codecs")
+}

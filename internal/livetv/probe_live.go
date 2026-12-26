@@ -42,6 +42,9 @@ func (s *Service) probeSessionInput(ctx context.Context, ss *session) (*core.Med
 	if g := s.sessionGrant(ss); g != nil && g.copyInput != nil {
 		key = stableID("copy-first", g.copyInput.key.upstream, variantClass(g.variantCaps))
 	}
+	ss.mu.Lock()
+	channelID, src := ss.info.Channel.ID, ss.inputSource
+	ss.mu.Unlock()
 	started := time.Now()
 	s.probeMu.Lock()
 	entry, found := s.probeCache[key]
@@ -56,6 +59,7 @@ func (s *Service) probeSessionInput(ctx context.Context, ss *session) (*core.Med
 		if info != nil {
 			if video := info.Video(); video != nil {
 				attrs = append(attrs, "video_codec", video.Codec, "width", video.Width, "height", video.Height)
+				s.noteSourceHeight(channelID, src, video.Height)
 			}
 		}
 		s.sessionLog(ss).Debug("live probe ready", attrs...)

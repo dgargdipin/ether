@@ -432,6 +432,97 @@ func hvcCSets(p []byte) (have map[byte]bool, nals int, ok bool) {
 	return have, nals, true
 }
 
+// clearHEVCNonPackedAssertion makes the optional general constraint bit
+// independent of the encoder route in authored hvc1. Runs may also have
+// in-band copies of the VPS and SPS, which need the same change. Clearing
+// the flag leaves the profile, tier and level intact.
+func clearHEVCNonPackedAssertion(init []byte) (sampleEntry, int, bool) {
+	entries, err := initSampleEntries(init)
+	if err != nil {
+		return sampleEntry{}, 0, false
+	}
+	for _, e := range entries {
+		if e.box.typ != "hvc1" {
+			continue
+		}
+		hvcc, ok := e.child(init, "hvcC")
+		if ok && clearHVCCNonPackedAssertion(hvcc.payload(init)) {
+			return e, int(hvcc.payload(init)[21]&3) + 1, true
+		}
+	}
+	return sampleEntry{}, 0, false
+}
+
+func clearHVCCNonPackedAssertion(p []byte) bool {
+	if !hvcCComplete(p) {
+		return false
+	}
+	// hvcCComplete checked array and NAL lengths. Collect the offsets first
+	// so that malformed or incomplete parameter sets leave the init intact.
+	var constraints []int
+	i := 23
+	for range int(p[22]) {
+		array := p[i]
+		count := int(binary.BigEndian.Uint16(p[i+1:]))
+		i += 3
+		for range count {
+			n := int(binary.BigEndian.Uint16(p[i:]))
+			i += 2
+			switch array & 0x3f {
+			case 32, 33:
+				if n < 3 || array&0x80 == 0 {
+					return false
+				}
+				offset := hevcConstraintOffset(p[i+2:i+n], array&0x3f)
+				if offset < 0 {
+					return false
+				}
+				at := i + 2 + offset
+				if p[at]&0x20 != 0 {
+					constraints = append(constraints, at)
+				}
+			}
+			i += n
+		}
+	}
+	changed := len(constraints) > 0 || p[6]&0x20 != 0
+	for _, offset := range constraints {
+		p[offset] &^= 0x20
+	}
+	p[6] &^= 0x20
+	return changed
+}
+
+func hevcConstraintOffset(escaped []byte, nalType byte) int {
+	// ProfileTierLevel follows 4 RBSP bytes in VPS and 1 in SPS.
+	index := 6
+	if nalType == 32 {
+		index = 9
+	}
+	zeros := 0
+	for i, b := range escaped {
+		if zeros >= 2 && b == 3 {
+			zeros = 0
+			continue
+		}
+		if index == 0 {
+			// Clearing the bit must leave the byte above 0x03 to avoid
+			// requiring an emulation-prevention byte in this NAL.
+			if b&0x20 != 0 && b&^0x20 <= 3 {
+				return -1
+			}
+			return i
+		}
+		index--
+		if b == 0 {
+			zeros++
+		} else {
+			zeros = 0
+		}
+	}
+	return -1
+}
+
 // initCodecConfigLocked holds run r's fMP4 init, and with it the run's
 // segments, until it carries every track's decoder configuration. An AAC
 // configuration the HLS muxer could not know yet is built from the run's

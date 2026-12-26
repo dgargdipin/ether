@@ -3,11 +3,18 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/favorites"
+	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestFavoriteTitlesCachedInheritedPolicy(t *testing.T) {
@@ -245,5 +252,85 @@ func TestResolveBrowseParentsPreservesGetOutcomes(t *testing.T) {
 	}
 	if _, ok := got[missing]; ok || calls[missing] != 1 {
 		t.Fatal("missing parent not denied")
+	}
+}
+
+func TestFavoriteListBatchesAvailabilityStatements(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	a := &App{catalog: cat}
+	u := &core.User{ID: 1, IsOwner: true}
+	unavailable := core.ShowKey(1)
+	vis := experience.Visibility{GetTitle: cat.Get, FilterAvailable: func(ctx context.Context, titles []core.Title) []core.Title {
+		var keys []core.RatingKey
+		for _, title := range titles {
+			if title.Key != unavailable {
+				keys = append(keys, title.Key)
+			}
+		}
+		allowed, err := cat.PublishedDiscoveryShows(ctx, keys, core.Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []core.Title
+		for _, title := range titles {
+			if allowed[title.Key] {
+				out = append(out, title)
+			}
+		}
+		return out
+	}}
+	svc, err := favorites.New(favorites.Options{
+		DB: db, Marked: state.New(db, state.Options{}).Playlists().(core.TransactionalMarkedPlaylists),
+		Active: func(context.Context, int64) (*core.User, error) { return u, nil },
+		Allowed: func(ctx context.Context, viewer *core.User, subject favorites.Subject) bool {
+			return a.favoriteAllowed(ctx, viewer, subject, vis)
+		},
+		AllowedTitles: func(ctx context.Context, viewer *core.User, keys []core.RatingKey) map[core.RatingKey]bool {
+			return a.favoriteListTitleKeys(ctx, viewer, keys, vis)
+		},
+		Changed: func(context.Context, int64, favorites.Subject) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seeded int64
+	for _, size := range []int64{2, 24} {
+		for ; seeded < size; seeded++ {
+			id := seeded + 1
+			title := core.Title{Key: core.ShowKey(id), IDs: core.IDs{TMDB: id}, Type: core.TypeShow,
+				Title: fmt.Sprintf("Series %d", id), Released: time.Date(2012, 1, 1, 0, 0, 0, 0, time.UTC)}
+			if err := cat.UpsertDetailedTitle(ctx, title); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order)
+				VALUES(?,?,?,?,?)`, u.ID, string(favorites.KindTitle), title.Key.String(), id, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		measured, stats := store.WithQueryStats(ctx)
+		entries, err := svc.List(measured, u, favorites.KindTitle, int(size)-1)
+		if err != nil || len(entries) != int(size)-1 {
+			t.Fatalf("%d favorites: got %d visible, err %v", size, len(entries), err)
+		}
+		for i, entry := range entries {
+			if want := core.ShowKey(int64(i) + 2).String(); entry.Subject.ID != want {
+				t.Fatalf("%d favorites: entry %d = %s, want %s", size, i, entry.Subject.ID, want)
+			}
+		}
+		var statements int64
+		for _, stmt := range stats.Statements() {
+			if strings.Contains(stmt.SQL, "/* published discovery shows */") {
+				statements += stmt.Count
+			}
+		}
+		if statements != 1 {
+			t.Fatalf("%d favorites: got %d availability statements, want 1", size, statements)
+		}
 	}
 }

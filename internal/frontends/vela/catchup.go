@@ -164,7 +164,8 @@ func (i *instance) startCatchUp(w http.ResponseWriter, r *http.Request, v *front
 	// replaces the channel it is watching instead of competing with it for
 	// the provider's connections.
 	caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
-	info, err := host.StartCatchUp(r.Context(), v, req, caps, dev.ID)
+	ctx := frontend.WithVelaLivePlayback(r.Context(), frontend.VelaLivePlayback{DeviceID: dev.ID})
+	info, err := host.StartCatchUp(ctx, v, req, caps, dev.ID)
 	if err != nil {
 		i.failCatchUp(w, r, v, err)
 		return
@@ -179,6 +180,7 @@ func (i *instance) startCatchUp(w http.ResponseWriter, r *http.Request, v *front
 	plan := object{"sessionId": info.ID, "title": info.Title, "revision": uint64(1), "sourceGeneration": uint64(1), "seekGeneration": uint64(1),
 		"state": "ready", "positionSeconds": float64(0), "paths": []object{path}, "selectedPathId": "primary",
 		"audioTracks": []object{}, "subtitleTracks": []object{}, "chapters": []object{}, "fallback": object{"state": "unsupported"}}
+	plan["audioDefaults"] = i.audioDefaults(r.Context(), v)
 	s := &playSession{id: info.ID, client: c, declaredCaps: caps, scope: scope, viewer: v.ID, device: dev.ID,
 		accessViewer: v, accessDevice: dev, plan: plan, source: 1, seek: 1, revision: 1, cursor: 1, signal: make(chan struct{}),
 		archive: &catchUpPlayback{info: info, tuneID: info.ID, mediaKey: key}}
@@ -430,7 +432,8 @@ func (i *instance) catchUpCommand(w http.ResponseWriter, r *http.Request, v *fro
 		s.goingLive = true
 		defer func() { s.goingLive = false }()
 		if !s.port(w, func() {
-			live, err = i.host.LiveTV.TuneWithSession(r.Context(), v, channel, caps, device)
+			ctx := frontend.WithVelaLivePlayback(r.Context(), frontend.VelaLivePlayback{SessionID: s.id, DeviceID: device})
+			live, err = i.host.LiveTV.TuneWithSession(ctx, v, channel, caps, device)
 			if err == nil {
 				next.archive.tuneID = live.ID
 				i.refreshLiveWindow(r.Context(), live.ID, next)

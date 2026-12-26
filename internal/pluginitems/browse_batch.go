@@ -30,7 +30,7 @@ type browseBatchEntry struct {
 // probes, batched UNION ALL item_ref selection, deduplicated plugin_items row
 // fetches, and a single batched plugin_item_art hydration. Queries that do not
 // qualify for batching (cursor pagination, total counts, last_viewed, hidden,
-// or mixed libraries) fall back transparently to Browse.
+// collections, or mixed libraries) fall back transparently to Browse.
 func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]BrowsePage, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("pluginitems: nil service")
@@ -38,14 +38,17 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 	if len(queries) == 0 {
 		return nil, nil
 	}
-	if len(queries) == 1 {
-		p, err := s.Browse(ctx, queries[0])
+
+	if queries[0].ShelfPolicy != nil {
+		var done func()
+		var err error
+		ctx, done, err = s.beginCatalogueReadWithGenreReceipt(ctx, true)
 		if err != nil {
 			return nil, err
 		}
-		return []BrowsePage{p}, nil
+		defer done()
+		ctx = context.WithValue(ctx, shelfAdmissionMemoKey{}, make(map[string]*shelfIndexRead))
 	}
-
 	out := make([]BrowsePage, len(queries))
 	libID := queries[0].LibraryID
 	if libID <= 0 {
@@ -62,7 +65,7 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 			continue
 		}
 		col, kind, desc, defaultDesc := parseBrowseSort(q)
-		if col == "seq" || col == "rating_key" || (col == "released" && q.CollectionID > 0) || !q.NoTotal || q.CheapTotal || strings.TrimSpace(q.Cursor) != "" || q.Hidden || (kind == "last_viewed" || kind == "field") {
+		if col == "seq" || col == "rating_key" || q.CollectionID > 0 || !q.NoTotal || q.CheapTotal || strings.TrimSpace(q.Cursor) != "" || q.Hidden || (kind == "last_viewed" || kind == "field") {
 			fallbacks = append(fallbacks, i)
 			continue
 		}
@@ -115,7 +118,7 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 			}
 			if plan.empty {
 				e.empty = true
-				out[e.idx] = BrowsePage{Items: []core.KindItem{}}
+				out[e.idx] = BrowsePage{Items: []core.KindItem{}, admissionPending: plan.admissionPending}
 				continue
 			}
 			e.plan = plan
@@ -128,108 +131,47 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 			seenRef := make(map[core.ItemRef]struct{}, len(active)*8)
 			isPG := store.DialectOf(s.db) == store.Postgres
 
-			const maxUnionArms = 40
-			for start := 0; start < len(active); start += maxUnionArms {
-				chunk := active[start:min(start+maxUnionArms, len(active))]
-				arms := make([]string, len(chunk))
-				var cteDefs []string
-				var cteArgs []any
-				var armArgs []any
-				for armIdx, ei := range chunk {
-					e := &eligible[ei]
-					dir := "ASC"
-					if e.desc {
-						dir = "DESC"
-					}
-					tie := "ASC"
-					if e.col == "track_order" {
-						tie = dir
-					}
-					if e.col == "released" {
-						var segments []string
-						armArgs = append(armArgs, ei)
-						for _, span := range releaseBrowseRanges(e.plan, browseCursor{}, e.desc) {
-							query, args := e.plan.pageSQLAndArgs(isPG, "i.item_ref,i.released", span.where, span.args, browseOrderBy(e.col, e.desc), e.limit+1)
-							segments = append(segments, "SELECT * FROM ("+query+") release_segment")
-							armArgs = append(armArgs, args...)
-						}
-						// Only the three bounded index pages reach the window.
-						arms[armIdx] = "SELECT * FROM (SELECT CAST(? AS INTEGER) AS shelf_idx, sub.item_ref, ROW_NUMBER() OVER (ORDER BY " +
-							core.ReleaseDateOrderSQL("sub.released", e.desc) + ", sub.item_ref ASC) AS pos FROM (" +
-							strings.Join(segments, " UNION ALL ") + ") sub ORDER BY pos LIMIT ?) release_arm"
-						armArgs = append(armArgs, e.limit+1)
-						continue
-					}
-					var subSQL string
-					if e.plan.matchSort != "" {
-						subSQL = e.plan.matchFirstPageSQL("WITH ", "i.item_ref, i."+e.col+" AS sort_col", e.plan.baseWhere,
-							browseOrderBy(e.col, e.desc))
-					} else if e.plan.driver == nil {
-						subSQL = fmt.Sprintf(
-							`SELECT i.item_ref, i.%s AS sort_col FROM plugin_items i WHERE %s ORDER BY i.%s %s, i.item_ref %s LIMIT ?`,
-							e.col, e.plan.baseWhere, e.col, dir, tie,
-						)
-					} else {
-						drvName := fmt.Sprintf("_drv_%d", armIdx)
-						if isPG {
-							cteDefs = append(cteDefs, fmt.Sprintf("%s AS MATERIALIZED (\n\t%s\n)", drvName, e.plan.driver.cteSQL))
-							subSQL = fmt.Sprintf(
-								`SELECT i.item_ref, i.%s AS sort_col FROM %s _d CROSS JOIN LATERAL (SELECT i.item_ref, i.%s FROM plugin_items i WHERE i.item_ref = _d.item_ref AND %s LIMIT 1) i ORDER BY i.%s %s, i.item_ref %s LIMIT ?`,
-								e.col, drvName, e.col, e.plan.baseWhere, e.col, dir, tie,
-							)
-						} else {
-							cteDefs = append(cteDefs, fmt.Sprintf("%s(item_ref) AS (\n\t%s\n)", drvName, e.plan.driver.cteSQL))
-							subSQL = fmt.Sprintf(
-								`SELECT i.item_ref, i.%s AS sort_col FROM %s _d CROSS JOIN plugin_items i WHERE i.item_ref = _d.item_ref AND %s ORDER BY i.%s %s, i.item_ref %s LIMIT ?`,
-								e.col, drvName, e.plan.baseWhere, e.col, dir, tie,
-							)
-						}
-						cteArgs = append(cteArgs, e.plan.driver.cteArgs...)
-					}
-					arms[armIdx] = fmt.Sprintf(
-						`SELECT * FROM (SELECT CAST(? AS INTEGER) AS shelf_idx, sub.item_ref, ROW_NUMBER() OVER (ORDER BY sub.sort_col %s, sub.item_ref %s) AS pos FROM (%s) sub) arm%d`,
-						dir, tie, subSQL, armIdx,
-					)
-					armArgs = append(armArgs, ei)
-					armArgs = append(armArgs, e.plan.baseArgs...)
-					armArgs = append(armArgs, e.limit+1)
+			if err := func() error {
+				var query string
+				var args []any
+				if isPG {
+					query, args = postgresBrowseBatchSQL(eligible, active)
+				} else {
+					query, args = sqliteBrowseBatchSQL(eligible, active)
 				}
-				cteDefs = append(cteDefs, "batch AS (\n\t"+strings.Join(arms, "\n\tUNION ALL\n\t")+"\n)")
-				querySQL := "WITH " + strings.Join(cteDefs, ",\n") + `
-SELECT shelf_idx, item_ref, pos
-FROM batch
-ORDER BY shelf_idx ASC, pos ASC`
-				args := make([]any, 0, len(cteArgs)+len(armArgs))
-				args = append(args, cteArgs...)
-				args = append(args, armArgs...)
-
-				rows, err := store.CatalogueReader(ctx, s.db).QueryContext(ctx, querySQL, args...)
+				rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, args...)
 				if err != nil {
-					return nil, err
+					return err
+				}
+				defer rows.Close()
+				var ei int
+				var ref core.ItemRef
+				var ignored [4]any
+				dest := []any{&ei, &ref, &ignored[0]}
+				if !isPG {
+					dest = append(dest, &ignored[1], &ignored[2], &ignored[3])
 				}
 				for rows.Next() {
-					var ei int
-					var refStr string
-					var pos int
-					if err := rows.Scan(&ei, &refStr, &pos); err != nil {
-						rows.Close()
-						return nil, err
+					if err := rows.Scan(dest...); err != nil {
+						return err
 					}
-					if ei < 0 || ei >= len(eligible) {
+					if len(refsByEntry[ei]) == eligible[ei].limit+1 {
 						continue
 					}
-					ref := core.ItemRef(refStr)
 					refsByEntry[ei] = append(refsByEntry[ei], ref)
+					// The extra key only tells us there is another page.
+					// The cursor uses the last item on the requested page.
+					if len(refsByEntry[ei]) > eligible[ei].limit {
+						continue
+					}
 					if _, ok := seenRef[ref]; !ok {
 						seenRef[ref] = struct{}{}
 						uniqueRefs = append(uniqueRefs, ref)
 					}
 				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				rows.Close()
+				return rows.Err()
+			}(); err != nil {
+				return nil, err
 			}
 
 			itemsByRef, err := s.fetchItemsByRefsWithArt(ctx, uniqueRefs)
@@ -294,6 +236,110 @@ ORDER BY shelf_idx ASC, pos ASC`
 		out[i] = p
 	}
 	return out, nil
+}
+
+// Each SQLite compound member reads one bounded shelf page.
+func sqliteBrowseBatchSQL(entries []browseBatchEntry, active []int) (string, []any) {
+	var arms []string
+	var args []any
+	for _, ei := range active {
+		e := &entries[ei]
+		plan := e.plan
+		// The batch already selects only refs and sort keys, so it can order
+		// the matches directly without a CTE and a second item lookup.
+		plan.matchSort = ""
+		ranges := []browseRange{{where: plan.baseWhere, args: plan.baseArgs}}
+		if e.col == "released" {
+			ranges = releaseBrowseRanges(plan, browseCursor{}, e.desc)
+		}
+		// Qualify the sort keys with the page alias, distinct from the
+		// item alias used inside the page.
+		sortAsc, sortDesc, refDesc := "arm."+e.col, "NULL", "NULL"
+		if e.desc {
+			sortAsc, sortDesc = "NULL", sortAsc
+			if e.col == "track_order" {
+				refDesc = "arm.item_ref"
+			}
+		}
+		args = append(args, ei)
+		pages := make([]string, 0, len(ranges))
+		for ri, span := range ranges {
+			page, pageArgs := plan.pageSQLAndArgs(false, "i.item_ref,i."+e.col, span.where, span.args,
+				browseOrderBy(e.col, e.desc), e.limit+1)
+			if len(ranges) > 1 {
+				page = "SELECT dates.*, ? AS range_idx FROM (" + page + ") dates"
+				args = append(args, ri)
+			}
+			pages = append(pages, page)
+			args = append(args, pageArgs...)
+		}
+		page, rangeIdx := pages[0], "0"
+		if len(pages) > 1 {
+			// SQLite streams UNION ALL in arm order when it has no ORDER BY.
+			// One shared limit skips later ranges when the page fills. OFFSET
+			// 0 keeps the outer ORDER BY from flattening into this compound.
+			// Each range appears once, avoiding repeated CTE expansion.
+			page = strings.Join(pages, " UNION ALL ") + " LIMIT ? OFFSET 0"
+			args = append(args, e.limit+1)
+			rangeIdx = "arm.range_idx"
+		}
+		arms = append(arms, "SELECT ? AS shelf_idx, arm.item_ref, "+rangeIdx+" AS range_idx, "+sortAsc+
+			" AS sort_asc, "+sortDesc+" AS sort_desc, "+refDesc+" AS ref_desc FROM ("+page+") arm")
+	}
+	return strings.Join(arms, "\nUNION ALL\n") +
+		"\nORDER BY shelf_idx, range_idx, sort_asc, sort_desc DESC, ref_desc DESC, item_ref", args
+}
+
+func postgresBrowseBatchSQL(entries []browseBatchEntry, active []int) (string, []any) {
+	var ctes, arms []string
+	var cteArgs, armArgs []any
+	for _, ei := range active {
+		e := &entries[ei]
+		name := fmt.Sprintf("shelf%d", ei)
+		order := browseOrderBy(e.col, e.desc)
+		if e.col == "released" {
+			var args []any
+			ctes, args = e.appendPostgresReleaseBatchPage(ctes, name, e.limit+1)
+			cteArgs = append(cteArgs, args...)
+			order = core.ReleaseDateOrderSQL("i.released", e.desc) + ", i.item_ref ASC"
+		} else {
+			query, args := e.plan.pageSQLAndArgs(true, "i.item_ref,i."+e.col, e.plan.baseWhere,
+				e.plan.baseArgs, order, e.limit+1)
+			ctes = append(ctes, name+" AS MATERIALIZED ("+query+")")
+			cteArgs = append(cteArgs, args...)
+		}
+		arms = append(arms, "SELECT CAST(? AS INTEGER) AS shelf_idx, i.item_ref, ROW_NUMBER() OVER (ORDER BY "+
+			order+") AS pos FROM "+name+" i")
+		armArgs = append(armArgs, ei)
+	}
+	return "WITH " + strings.Join(ctes, ",\n") + "\n" +
+		strings.Join(arms, "\nUNION ALL\n") + "\nORDER BY shelf_idx, pos", append(cteArgs, armArgs...)
+}
+
+// Release dates are read in three index ranges so undated items sort last.
+func (e *browseBatchEntry) appendPostgresReleaseBatchPage(ctes []string, shelf string, limit int) ([]string, []any) {
+	plan := e.plan
+	// Keep the release predicate and limit on the ordered item scan.
+	plan.matchSort = ""
+	var pages []string
+	var counts []string
+	var args []any
+	for i, span := range releaseBrowseRanges(plan, browseCursor{}, e.desc) {
+		name := fmt.Sprintf("%s_dates%d", shelf, i)
+		query, pageArgs := plan.pageSQLAndArgs(true, "i.item_ref,i.released", span.where, span.args, browseOrderBy(e.col, e.desc), limit)
+		args = append(args, pageArgs...)
+		if len(counts) > 0 {
+			// Dated entries have priority. Once the previous ranges fill
+			// the shelf this LIMIT becomes zero and no later range is read.
+			query = "SELECT * FROM (" + query + ") dates LIMIT (? - " + strings.Join(counts, " - ") + ")"
+			args = append(args, limit)
+		}
+		ctes = append(ctes, name+" AS MATERIALIZED ("+query+")")
+		pages = append(pages, "SELECT item_ref,released FROM "+name)
+		counts = append(counts, "(SELECT COUNT(*) FROM "+name+")")
+	}
+	ctes = append(ctes, shelf+" AS ("+strings.Join(pages, " UNION ALL ")+")")
+	return ctes, args
 }
 
 // resolveBrowseBatchTallies computes browseTallyInfo for every eligible batch
@@ -380,7 +426,7 @@ func (s *Service) resolveBrowseBatchTallies(ctx context.Context, libraryID core.
 		if e.parentRef != "" || len(q.Empty) > 0 || hasActiveExcludeQuery(q.ExcludeQuery) {
 			continue
 		}
-		noExtraFilters := q.Policy.Passive() && q.TabPolicy.Passive() && !q.Hidden && q.PersonID <= 0 && q.Watched == nil && q.MaxContentRating == "" && len(q.ExcludeKeys) == 0
+		noExtraFilters := q.Policy.Passive() && q.TabPolicy.Passive() && !q.Hidden && q.PersonID <= 0 && q.Watched == nil && q.MaxContentRating == "" && len(q.ExcludeKeys) == 0 && q.ShelfPolicy == nil && q.ProjectedVisibility == "" && q.ProjectedReleaseOldest.IsZero()
 
 		var (
 			levels        []string
@@ -551,7 +597,7 @@ func (s *Service) resolveBrowseBatchTallies(ctx context.Context, libraryID core.
 					}
 					qSQL.WriteString(` AND v_text IN (` + strings.Join(ph, ",") + `)`)
 				}
-				rows, err := s.db.QueryContext(ctx, qSQL.String(), args...)
+				rows, err := s.catalogueReader(ctx).QueryContext(ctx, qSQL.String(), args...)
 				if err != nil {
 					return err
 				}
@@ -610,7 +656,7 @@ func (s *Service) resolveBrowseBatchTallies(ctx context.Context, libraryID core.
 					ph[i] = "?"
 					args = append(args, pid)
 				}
-				rows, err := s.db.QueryContext(ctx,
+				rows, err := s.catalogueReader(ctx).QueryContext(ctx,
 					`SELECT v_int, cnt FROM plugin_item_person_tally WHERE library_id = ? AND level = ? AND field = ? AND v_int IN (`+strings.Join(ph, ",")+`)`,
 					args...)
 				if err != nil {
@@ -751,47 +797,13 @@ func (s *Service) resolveBrowseBatchTallies(ctx context.Context, libraryID core.
 }
 
 func (s *Service) fetchItemsByRefsWithArt(ctx context.Context, refs []core.ItemRef) (map[core.ItemRef]core.KindItem, error) {
-	if len(refs) == 0 {
-		return map[core.ItemRef]core.KindItem{}, nil
+	entries, err := s.GetByRefs(ctx, refs)
+	if err != nil {
+		return nil, err
 	}
-	items := make([]core.KindItem, 0, len(refs))
-	const chunkSize = 250
-	for start := 0; start < len(refs); start += chunkSize {
-		chunk := refs[start:min(start+chunkSize, len(refs))]
-		ph := make([]string, len(chunk))
-		args := make([]any, len(chunk))
-		for i, r := range chunk {
-			ph[i] = "?"
-			args[i] = string(r)
-		}
-		rows, err := s.db.QueryContext(ctx,
-			`SELECT `+itemCols+` FROM plugin_items WHERE item_ref IN (`+strings.Join(ph, ",")+`)`,
-			args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			it, _, _, err := scanItemRow(rows)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			items = append(items, it)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-	}
-	if len(items) > 0 {
-		if err := s.hydrateArtSlice(ctx, items); err != nil {
-			return nil, err
-		}
-	}
-	byRef := make(map[core.ItemRef]core.KindItem, len(items))
-	for _, it := range items {
-		byRef[it.Ref] = it
+	byRef := make(map[core.ItemRef]core.KindItem, len(entries))
+	for ref, entry := range entries {
+		byRef[ref] = entry.Item
 	}
 	return byRef, nil
 }

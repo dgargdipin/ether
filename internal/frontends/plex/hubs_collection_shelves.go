@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"context"
 	"hash/fnv"
 	"net/http"
 	"net/url"
@@ -33,8 +34,8 @@ func (s *Server) wantsCollectionShelves(pr *Request) bool {
 // none would have pinned: every library the viewer can open, in order. A
 // client that asks library by library then sees the Home rows once (with
 // the first library), as Plex's own Home does, instead of once per library.
-func (s *Server) defaultPinnedDirectories(u *frontend.User) string {
-	secs := s.userSections(u)
+func (s *Server) defaultPinnedDirectories(ctx context.Context, u *frontend.User) string {
+	secs := s.userSectionsCtx(ctx, u)
 	ids := make([]string, 0, len(secs))
 	for _, sec := range secs {
 		ids = append(ids, strconv.Itoa(sec.ID))

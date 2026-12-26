@@ -126,6 +126,60 @@ describe("Catalog title drawer", () => {
     await waitFor(() => expect(within(drawer).getByText(/Cannes/)).toBeInTheDocument());
   });
 
+  it("checks a waiting movie now and shows it once a release matches", async () => {
+    const path = `/availability/title/${movie.key}`;
+    const libraryPath = `/catalog/title/${movie.key}/library`;
+    let searched = false;
+    const { fake } = renderAppWith(
+      `/catalog?title=${movie.key}`,
+      (method, request, body, query) => {
+        if (method === "POST" && request === "/releases/search") {
+          searched = true;
+          return { titleKey: movie.key, releases: [] };
+        }
+        if (request === path && !query.get("view"))
+          return { code: searched ? "search" : "waiting" };
+        if (request === libraryPath)
+          return { browsable: searched, included: false, releaseGated: !searched };
+        return respond(method, request, body, query);
+      },
+    );
+    const drawer = within(await screen.findByRole("dialog", { name: "Glass Orchard" }));
+    expect(await drawer.findByText("Waiting for a playable release")).toBeInTheDocument();
+    await drawer.findByRole("region", { name: "Not in your library" });
+
+    fireEvent.click(drawer.getByRole("button", { name: "Check now" }));
+    expect(
+      await drawer.findByText("Viewers can see this title because Ether found a matching release."),
+    ).toBeInTheDocument();
+    expect(drawer.queryByRole("button", { name: "Check now" })).not.toBeInTheDocument();
+    expect(calls(fake, "POST", `/releases/search?key=${movie.key}&fresh=1`)).toHaveLength(1);
+    await waitFor(() =>
+      expect(drawer.queryByRole("region", { name: "Not in your library" })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps the waiting state and reports a failed online search with local results", async () => {
+    renderAppWith(`/catalog?title=${movie.key}`, (method, request, body, query) => {
+      if (method === "POST" && request === "/releases/search")
+        return {
+          titleKey: movie.key,
+          indexerStatus: "failed",
+          releases: [{ title: "Glass.Orchard.Local" }],
+        };
+      if (request === `/availability/title/${movie.key}` && !query.get("view"))
+        return { code: "waiting" };
+      return respond(method, request, body, query);
+    });
+    const drawer = within(await screen.findByRole("dialog", { name: "Glass Orchard" }));
+    fireEvent.click(await drawer.findByRole("button", { name: "Check now" }));
+
+    expect(await screen.findByText("Search failed")).toBeInTheDocument();
+    expect(screen.queryByText("No playable release found yet")).not.toBeInTheDocument();
+    expect(drawer.getByText("Waiting for a playable release")).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: "Check now" })).toBeEnabled();
+  });
+
   it("shows recorded spending and loads older entries for the same title", async () => {
     const path = `/availability/title/${movie.key}`;
     const recent = {
@@ -154,7 +208,7 @@ describe("Catalog title drawer", () => {
     );
 
     const drawer = within(await screen.findByRole("dialog", { name: "Glass Orchard" }));
-    fireEvent.click(await drawer.findByRole("tab", { name: "Spending history" }));
+    fireEvent.click(await drawer.findByRole("tab", { name: "Release searches" }));
     expect(drawer.getByText(recent.release)).toBeInTheDocument();
     expect(calls(fake, "GET", `${path}?view=spending`)).toHaveLength(1);
 
@@ -170,8 +224,8 @@ describe("Catalog title drawer", () => {
   it("keeps both spending pages and removes Load more when history runs out", async () => {
     const { fake } = renderAppWith("/catalog?title=1000001", () => undefined);
     const drawer = within(await screen.findByRole("dialog", { name: "Midnight Verdict" }));
-    fireEvent.click(await drawer.findByRole("tab", { name: "Spending history" }));
-    const history = within(drawer.getByRole("region", { name: "Spending history" }));
+    fireEvent.click(await drawer.findByRole("tab", { name: "Release searches" }));
+    const history = within(drawer.getByRole("region", { name: "Release searches" }));
     const loadMore = await drawer.findByRole("button", { name: "Load more" });
     expect(history.getAllByRole("listitem")).toHaveLength(2);
     fireEvent.click(loadMore);
@@ -235,7 +289,7 @@ describe("Catalog title drawer", () => {
 
     const episodeDrawer = await screen.findByRole("dialog", { name: "Part 2" });
     fireEvent.click(within(episodeDrawer).getByRole("button", { name: "More actions" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add NZB" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Add NZB" }));
 
     const addDrawer = await screen.findByRole("dialog", { name: "Add NZB" });
     expect(episodeDrawer).not.toBeInTheDocument();

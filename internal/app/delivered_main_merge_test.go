@@ -9,15 +9,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// TestDeliveredMainMigrationBoundary records bounded handle adoption on b69.
-// That candidate includes experience_receipts v5, frontend_tickets v2,
-// frontend_image_grants v8, and capability_headers v3. Account sync is
-// plexwatch v7, state_plexwatch v6, and watchsend v2. rules and watchsync stay
-// unregistered. auth_sessions still applies after auth.
+// TestDeliveredMainMigrationBoundary checks the current migration heads and
+// dependency order for the delivered upgrade path.
 func TestDeliveredMainMigrationBoundary(t *testing.T) {
 	known := store.KnownMigrations()
 	want := map[string]int{
-		"auth":                   13,
 		"auth_sessions":          1,
 		"experience_receipts":    5,
 		"experience_row_views":   3,
@@ -36,6 +32,14 @@ func TestDeliveredMainMigrationBoundary(t *testing.T) {
 		"plexwatch":              8,
 		"state_plexwatch":        6,
 		"watchsend":              2,
+	}
+	db := store.OpenTest(t)
+	if got, want := maxMigration(t, db, "auth"), known["auth"]; got == 0 || got != want {
+		t.Errorf("applied auth version = %d, want registered head %d", got, want)
+	}
+	var epoch int64
+	if err := db.QueryRow(`SELECT epoch FROM auth_plex_epoch WHERE id=1`).Scan(&epoch); err != nil {
+		t.Errorf("missing Plex credential revocation epoch: %v", err)
 	}
 	for component, version := range want {
 		if known[component] != version {

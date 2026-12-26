@@ -24,6 +24,10 @@ type recoveryState struct {
 var _ core.PlaybackTimeline = (*Manager)(nil)
 
 func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.RatingKey, position time.Duration, state string) {
+	m.PlaybackProgressAction(userID, clientID, key, position, state, false)
+}
+
+func (m *Manager) PlaybackProgressAction(userID int64, clientID string, key core.RatingKey, position time.Duration, state string, userAction bool) {
 	m.mu.Lock()
 	if state == "stopped" {
 		for k, f := range m.flights {
@@ -41,31 +45,51 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 	m.mu.Unlock()
 	watching := viewingSession(sessions)
 	if state == "stopped" {
-		m.applyPlaybackProgress(sessions, watching, position, state, false)
+		m.applyPlaybackProgressWithAction(sessions, watching, position, state, false, userAction, false, nil)
 	} else if watching != nil {
 		// An item report has no source identity. Give it to the current
 		// delivery only, so an older release or a plan cannot inherit its lease.
-		m.applyPlaybackProgress([]*session{watching}, watching, position, state, false)
+		m.applyPlaybackProgressWithAction([]*session{watching}, watching, position, state, false, userAction, false, nil)
 	}
 }
 
 // PlaybackSessionProgress applies a broker report only to its bound source.
 // The item-level fallback is for clients without a session binding.
 func (m *Manager) PlaybackSessionProgress(id string, position time.Duration, state string) {
+	m.PlaybackSessionProgressAction(id, position, state, false)
+}
+
+func (m *Manager) PlaybackSessionProgressAction(id string, position time.Duration, state string, userAction bool) {
 	if s := m.lookup(id); s != nil {
-		m.applyPlaybackProgress([]*session{s}, s, position, state, false)
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, false, userAction, false, nil)
+	}
+}
+
+// PlexSessionProgress keeps rejected playheads out of the startup estimate
+// while handling the report's playback state as usual.
+func (m *Manager) PlexSessionProgress(id string, position time.Duration, state string, userAction, rejectStartProgress bool) {
+	if s := m.lookup(id); s != nil {
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, false, userAction, rejectStartProgress, nil)
 	}
 }
 
 // JellyfinSessionProgress preserves the player's explicit start report for
 // the bound source, including when its playhead is still at zero.
 func (m *Manager) JellyfinSessionProgress(id string, position time.Duration, state string, started bool) {
+	m.JellyfinSessionProgressAction(id, position, state, started, false)
+}
+
+func (m *Manager) JellyfinSessionProgressAction(id string, position time.Duration, state string, started bool, userAction bool) {
 	if s := m.lookup(id); s != nil {
-		m.applyPlaybackProgress([]*session{s}, s, position, state, started)
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, started, userAction, false, nil)
 	}
 }
 
-func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, position time.Duration, state string, started bool) {
+func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, position time.Duration, state string, started bool, adapter *adapterTimelineReport) {
+	m.applyPlaybackProgressWithAction(sessions, watching, position, state, started, false, false, adapter)
+}
+
+func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching *session, position time.Duration, state string, started, userAction, rejectStartProgress bool, adapter *adapterTimelineReport) {
 	now := m.now()
 	for _, s := range sessions {
 		s.mu.Lock()
@@ -77,22 +101,50 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		prevPausedAt := s.pausedAt
 		prevPos := s.viewerPosition
 		prevProgressAt := s.lastProgressAt
-		stateChanged := s.viewerAt.IsZero() || s.viewerState != state
+		hasPrevPos := !s.viewerAt.IsZero()
+		stateChanged := !hasPrevPos || s.viewerState != state
 		newPos := max(0, position)
 		if s.caps.Protocol == "jellyfin" && state == "stopped" && position == 0 {
 			newPos = prevPos // a bare stop carries no playhead
 		}
-		if !s.caps.NoPlaybackTelemetry {
-			if s.caps.Protocol == "jellyfin" {
-				s.exp.observeJellyfinStart(now, newPos, state, started, s.mediaBytes.Load() > 0, prevState == "playing")
+		acted := core.ViewerReportIsAction(prevState, hasPrevPos, prevPos, state, newPos, started || userAction)
+		if adapter != nil {
+			s.adapterReported = true
+			if adapter.deviceName != "" {
+				s.adapterDeviceName = adapter.deviceName
 			}
+			if adapter.duration > 0 {
+				s.adapterDuration = adapter.duration
+			}
+			// A positive position also lets a first pause/stop establish that
+			// playback happened. No elapsed viewing time is inferred from it.
+			if newPos > 0 && s.exp.pictureAt.IsZero() && state != "playing" {
+				s.exp.pictureAt, s.exp.failure = now, ""
+			}
+		}
+		redirectGen := m.confirmRedirect(s, newPos, state, now)
+		if !s.caps.NoPlaybackTelemetry || s.adapterReported {
+			if s.caps.Protocol == "jellyfin" {
+				s.exp.observeJellyfinStart(now, newPos, state, started, s.startupMediaDeliveredLocked(), prevState == "playing")
+			}
+			s.observeRedirectPictureLocked(now)
+			if s.exp.pictureAt.IsZero() && rejectStartProgress {
+				s.exp.plexStartUncertain = true
+			}
+			s.exp.earlyPlaying = s.caps.Protocol == "plex"
 			s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", newPos, state)
 		}
 		s.observeViewing(now, newPos, state, s == watching)
-		m.confirmRedirect(s, newPos, state, now)
+		if adapter != nil && !s.exp.pictureAt.IsZero() {
+			s.viewing.reached = max(s.viewing.reached, newPos)
+		}
 		s.viewerPosition = newPos
 		s.viewerAt = now
 		s.lastProgressAt = now
+		if acted {
+			s.lastActionAt = now
+			s.awayReleased = false
+		}
 		s.setViewerStateLocked(state, now)
 		if state == "paused" || state == "stopped" {
 			s.invalidateDirectRetryLocked()
@@ -110,7 +162,11 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		if state == "paused" && s.cur != nil {
 			pausedRelease = s.cur.releaseID()
 		}
+		reserve := s.reserveRequestLocked(position, state)
 		s.mu.Unlock()
+		if redirectGen != nil {
+			m.recordDeliveredRelease(context.Background(), s, redirectGen)
+		}
 		if s == watching && prevState == "playing" && newPos > prevPos && (state == "playing" || state == "stopped") {
 			m.queueVideoLoudness(s, prevPos, newPos)
 		}
@@ -118,12 +174,15 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		m.observeProgressDomainEvents(s, prevState, prevPausedAt, prevPos, prevProgressAt, state, newPos, now)
 		m.noteTimelineStall(s, now)
 		m.observeTimelineStall(s, now, nil, playbackSpeedEvidence{})
-		if stateChanged {
+		if stateChanged && s.caps.Protocol == "vela" && state == "playing" {
+			m.reg.poke()
+		}
+		if stateChanged || adapter != nil {
 			m.emitEvent("progress", s, nil)
 		}
 		m.startSubtitleCheck(s)
 		m.noteCause(pausedRelease, core.CacheCausePaused)
-		m.maintainReserve(s, position, state)
+		m.maintainReserve(s, reserve)
 	}
 	if (state == "stopped" || state == "paused") && len(sessions) > 0 {
 		m.reg.poke()

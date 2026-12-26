@@ -517,3 +517,59 @@ func TestMediaHandlerRangeReplicas(t *testing.T) {
 		})
 	}
 }
+
+func TestRawTicketCountsOnlyDeliveredBodyBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, byteRange, source string
+		wait                            time.Duration
+		status, bytes                   int
+	}{
+		{name: "strict source", method: http.MethodGet, byteRange: "bytes=1-3", source: "selected", status: 206, bytes: 3},
+		{name: "wait ticket", method: http.MethodGet, wait: time.Second, status: 200, bytes: 5},
+		{name: "HEAD", method: http.MethodHead, source: "selected", status: 200},
+		{name: "invalid range", method: http.MethodGet, byteRange: "bytes=10-11", source: "selected", status: 416},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := NewTicketIssuer()
+			token, err := issuer.Issue(StreamGrant{ViewerID: 7, ItemID: "pk:fixture:video:one", Adapter: "fixture", Source: tc.source, Wait: tc.wait})
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := func(context.Context, *core.Viewer, string, []string) (*frontend.KindMedia, error) {
+				return &frontend.KindMedia{ReaderAt: strings.NewReader("media"), Closer: io.NopCloser(strings.NewReader("")), Size: 5}, nil
+			}
+			var bytes, closes int
+			h := NewMediaHandler(MediaDeps{
+				Tickets: issuer,
+				Viewer:  func(context.Context, int64) (*core.Viewer, error) { return &core.Viewer{ID: 7}, nil },
+				Open:    open,
+				OpenSource: func(ctx context.Context, v *core.Viewer, item string, _ *int, source string, fallback bool, accept []string) (*frontend.KindMedia, error) {
+					if source != tc.source || fallback {
+						t.Fatalf("strict source changed: %q, fallback %v", source, fallback)
+					}
+					return open(ctx, v, item, accept)
+				},
+				PrepareTicket: func(context.Context, *core.Viewer, StreamGrant, string, []string) (*PreparedTicket, error) {
+					t.Fatal("raw request unexpectedly entered shared range playback")
+					return nil, nil
+				},
+				TrackRawTicket: func(context.Context, *core.Viewer, StreamGrant, string, []string, *frontend.KindMedia) func() *RawTicketDelivery {
+					return func() *RawTicketDelivery {
+						return &RawTicketDelivery{
+							Bytes: func(n int) { bytes += n },
+							Close: func() { closes++ },
+							Live:  func() bool { return true },
+						}
+					}
+				},
+			})
+			req := httptest.NewRequest(tc.method, KindMediaPath+token, nil)
+			req.Header.Set("Range", tc.byteRange)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.status || bytes != tc.bytes || (closes == 1) != (bytes > 0) {
+				t.Fatalf("status=%d, delivered=%d, closes=%d", rec.Code, bytes, closes)
+			}
+		})
+	}
+}

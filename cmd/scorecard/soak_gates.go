@@ -42,18 +42,19 @@ type SoakFault struct {
 
 // SoakManifest is the evidence a soak run hands to the gates.
 type SoakManifest struct {
-	FinalSampleError string       `json:"final_sample_error,omitempty"`
-	Profile          string       `json:"profile"`
-	Build            string       `json:"build"`
-	Started          time.Time    `json:"started"`
-	FaultEnd         time.Time    `json:"fault_end"`
-	FollowupEnd      time.Time    `json:"followup_end"`
-	LoadStopped      time.Time    `json:"load_stopped"`
-	Baseline         SoakSample   `json:"baseline"`
-	Samples          []SoakSample `json:"samples"`
-	Ops              []SoakOp     `json:"ops"`
-	Faults           []SoakFault  `json:"faults"`
-	GPU              string       `json:"gpu"`
+	FinalSampleError string          `json:"final_sample_error,omitempty"`
+	Profile          string          `json:"profile"`
+	Build            string          `json:"build"`
+	Started          time.Time       `json:"started"`
+	FaultEnd         time.Time       `json:"fault_end"`
+	FollowupEnd      time.Time       `json:"followup_end"`
+	LoadStopped      time.Time       `json:"load_stopped"`
+	Baseline         SoakSample      `json:"baseline"`
+	EmptyIdle        *resourceSample `json:"empty_idle,omitempty"`
+	Samples          []SoakSample    `json:"samples"`
+	Ops              []SoakOp        `json:"ops"`
+	Faults           []SoakFault     `json:"faults"`
+	GPU              string          `json:"gpu"`
 }
 
 // SoakGate is one executable pass, fail, inconclusive or not-run result.
@@ -74,6 +75,50 @@ type SoakReport struct {
 	Failed           int        `json:"failed"`
 	ExpectedFailures int        `json:"expected_failures"`
 	SustainedClaimed bool       `json:"sustained_claimed"`
+	Memory           soakMemory `json:"memory"`
+}
+
+// Memory readings use existing checkpoints and do not participate in the
+// soak gates. Empty idle is collected on a separate, fresh server.
+type soakMemory struct {
+	EmptyIdle     *resourceSample `json:"empty_idle"`
+	CatalogueIdle *SoakSample     `json:"catalogue_idle"`
+	AfterStreams  *SoakSample     `json:"after_streams"`
+}
+
+func parseEmptyIdleResources(data []byte) (*resourceSample, error) {
+	var report resourceReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		return nil, err
+	}
+	if report.CgroupVersion != 2 || !report.Complete || report.RequestedSamples != 1 || len(report.Samples) != 1 {
+		return nil, fmt.Errorf("empty idle memory requires one complete scorecard resources sample")
+	}
+	sample := &report.Samples[0]
+	if sample.Time.IsZero() || sample.ProcessCount == 0 || sample.ChildCount != 0 || sample.ProcessReadErrors != 0 ||
+		sample.RSSSum == 0 || sample.MemoryCurrent == 0 {
+		return nil, fmt.Errorf("empty idle memory requires RSS and cgroup memory with no child processes")
+	}
+	return sample, nil
+}
+
+func soakMemoryReadings(m SoakManifest) soakMemory {
+	readings := soakMemory{EmptyIdle: m.EmptyIdle}
+	if usableRSS(m.Baseline) && !m.Baseline.At.IsZero() && m.Baseline.Sessions == 0 && m.Baseline.FFmpeg == 0 {
+		readings.CatalogueIdle = &m.Baseline
+	}
+	if m.LoadStopped.IsZero() {
+		return readings
+	}
+	for _, sample := range m.Samples {
+		if !usableRSS(sample) || sample.At.Before(m.LoadStopped) || sample.Sessions != 0 || sample.FFmpeg != 0 {
+			continue
+		}
+		if readings.AfterStreams == nil || sample.At.After(readings.AfterStreams.At) {
+			readings.AfterStreams = &sample
+		}
+	}
+	return readings
 }
 
 func soakEval(args []string) error {
@@ -108,7 +153,7 @@ func soakEval(args []string) error {
 // EvaluateSoak applies the sustained-pressure gates. A shakedown run leaves
 // the two-hour RSS gate not_run; it does not count as a sustained pass.
 func EvaluateSoak(m SoakManifest) SoakReport {
-	report := SoakReport{Profile: m.Profile, Build: m.Build, Status: "pass"}
+	report := SoakReport{Profile: m.Profile, Build: m.Build, Status: "pass", Memory: soakMemoryReadings(m)}
 	for _, op := range m.Ops {
 		report.Offered++
 		if op.Success {

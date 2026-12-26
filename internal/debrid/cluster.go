@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -90,6 +93,13 @@ func (s *Service) SetCluster(node clusterbus.Node) {
 		}
 	}
 	s.clusterMu.Unlock()
+	if node != nil && s.opts.InstallID == "" {
+		// Without an installation id the stale sweep keys on the node.
+		s.claims.markStale("", node.NodeID(), s.claimsStart)
+	}
+	if node != nil && s.opts.KeepRemovalNotifyTx == nil {
+		s.startClaimCleanup(node.NodeID())
+	}
 	old.Close()
 	for _, u := range unsubs {
 		u()
@@ -265,17 +275,20 @@ func (s *Service) observe(e *entry, err error) {
 	s.publishBackoff(*ev)
 }
 
-func (s *Service) publishAccountPause(p *accountPacer, until time.Time, started bool) {
-	s.notifyChange()
+func (s *Service) pacedAccount(p *accountPacer) *entry {
 	s.mu.RLock()
-	var account *entry
+	defer s.mu.RUnlock()
 	for _, e := range s.entries {
 		if e.api == p {
-			account = e
-			break
+			return e
 		}
 	}
-	s.mu.RUnlock()
+	return nil
+}
+
+func (s *Service) publishAccountPause(p *accountPacer, until time.Time, started bool) {
+	s.notifyChange()
+	account := s.pacedAccount(p)
 	if account == nil {
 		return
 	}
@@ -474,6 +487,9 @@ func (s *Service) reloadKnown(ctx context.Context, providerID, hash string) {
 // claimWait (a transient failure: the release is tried again later).
 var errClaimBusy = errors.New("debrid: another node is still adding this torrent")
 
+// A dispatched Keep add is unresolved. Let playback try another route.
+var errKeepUnconfirmed = fmt.Errorf("%w: %w", errClaimBusy, core.ErrSourceUnavailable)
+
 // errNotCachedElsewhere is another node's add finding the torrent uncached.
 var errNotCachedElsewhere = fmt.Errorf("torrent is not cached (checked by another node): %w", core.ErrNotCached)
 
@@ -481,8 +497,8 @@ var errNotCachedElsewhere = fmt.Errorf("torrent is not cached (checked by anothe
 // one of e's slots (released while waiting). It returns the
 // torrent id another node added meanwhile (use it; nothing to add), or ""
 // with release (call it when done) when this node won the claim. Without a
-// cluster it returns at once. A database error lets the add proceed
-// unclaimed: a duplicate torrent is better than no playback.
+// cluster it returns at once. A claim database failure leaves playback
+// free to proceed unclaimed. Keep still needs a claim.
 func (s *Service) claimAdd(ctx context.Context, e *entry, hash string) (string, func(), error) {
 	noop := func() {}
 	node := s.clusterNode()
@@ -490,6 +506,9 @@ func (s *Service) claimAdd(ctx context.Context, e *entry, hash string) (string, 
 		return "", noop, nil
 	}
 	token := node.NodeID() + "/" + clusterbus.NewOrigin()
+	if core.KeepWork(ctx) {
+		token = "keep/" + token
+	}
 	deadline := s.now().Add(claimWait)
 	for {
 		tid, won, recentUncached, err := s.tryClaim(ctx, e.config().ID, hash, token)
@@ -498,15 +517,24 @@ func (s *Service) claimAdd(ctx context.Context, e *entry, hash string) (string, 
 			if ctx.Err() != nil {
 				return "", noop, ctx.Err()
 			}
+			if core.KeepWork(ctx) || errors.Is(err, errKeepUnconfirmed) {
+				return "", noop, err
+			}
 			s.log.Warn("debrid: claim torrent add", "provider", displayName(e.config()), "err", err)
 			return "", noop, nil
+		case won:
+			g := clusterGuard(ctx)
+			return tid, func() { s.releaseClaim(e.config().ID, hash, token, g != nil && g.settled) }, nil
 		case tid != "":
 			return tid, noop, nil
-		case won:
-			return "", func() { s.releaseClaim(e.config().ID, hash, token) }, nil
 		case recentUncached:
 			// Another node's add just found the torrent uncached.
 			return "", noop, fmt.Errorf("debrid: %s: %w", displayName(e.config()), errNotCachedElsewhere)
+		}
+		// Keep parks at the first contested claim. Its caller still owns
+		// the original slot and releases it on return.
+		if core.KeepWork(ctx) {
+			return "", noop, fmt.Errorf("%w: %w", errClaimBusy, core.ErrBudgetExhausted)
 		}
 		if !s.now().Before(deadline) {
 			return "", noop, errClaimBusy
@@ -535,6 +563,12 @@ func (s *Service) reclaimAdd(ctx context.Context, e *entry, hash, stale string) 
 		e.config().ID, hash, stale); err != nil {
 		s.log.Debug("debrid: forget stale torrent", "err", err)
 	}
+	if g := clusterGuard(ctx); g.reconciling() || g != nil && g.handedBack {
+		// This request already owns reconciliation, or the claim it took
+		// over to reconcile was handed back to it. Recheck the hash under
+		// the same claim after discarding the stale ID.
+		return "", func() {}, nil
+	}
 	id, release, err := s.claimAdd(ctx, e, hash)
 	if id == stale {
 		id = "" // nobody re-added it after all
@@ -562,45 +596,78 @@ func (s *Service) reclaimOrFind(ctx context.Context, e *entry, hash, stale strin
 	return id, release, nil
 }
 
-// tryClaim takes the add claim when nobody recorded a torrent id, no fresh
-// claim is held and the torrent was not just found uncached; otherwise it reports the recorded torrent id and
-// whether the row says the torrent was recently found uncached.
+// tryClaim preserves recorded IDs and recent negative answers. Playback
+// can replace a Keep owner without waiting for its lease to expire.
 func (s *Service) tryClaim(ctx context.Context, providerID, hash, token string) (tid string, won, recentUncached bool, err error) {
 	now := s.now()
 	// checked_at 0 on a new row: a claim is not an availability answer.
-	res, err := s.db.ExecContext(ctx, `INSERT INTO debrid_torrents (provider_id, info_hash, torrent_id, cached, checked_at, claimed_by, claimed_at)
+	// Keep the original dispatch time across takeovers. A crashed
+	// reconciler cannot restart the window or discard a recent send.
+	const pending = `(debrid_torrents.claimed_by LIKE 'sent/keep/%' OR debrid_torrents.claimed_by LIKE 'reconcile/%')
+ AND debrid_torrents.claimed_at >= ?`
+	cutoff := now.Add(-keepSendWindow).Unix()
+	g := clusterGuard(ctx)
+	provision := g != nil && g.provision
+	var holder string
+	err = s.db.QueryRowContext(ctx, `INSERT INTO debrid_torrents (provider_id, info_hash, torrent_id, cached, checked_at, claimed_by, claimed_at)
 VALUES (?, ?, '', 0, 0, ?, ?)
-ON CONFLICT (provider_id, info_hash) DO UPDATE SET claimed_by = excluded.claimed_by, claimed_at = excluded.claimed_at
-WHERE debrid_torrents.torrent_id = '' AND (debrid_torrents.claimed_by = '' OR debrid_torrents.claimed_at < ?)
-  AND NOT (debrid_torrents.cached = 0 AND debrid_torrents.checked_at > ?)`,
-		providerID, hash, token, now.Unix(), now.Add(-claimStale).Unix(), now.Add(-s.opts.UncachedTTL).Unix())
-	if err != nil {
-		return "", false, false, err
+ON CONFLICT (provider_id, info_hash) DO UPDATE SET claimed_by = CASE
+ WHEN `+pending+` THEN 'reconcile/' || excluded.claimed_by ELSE excluded.claimed_by END,
+ claimed_at = CASE WHEN `+pending+` THEN debrid_torrents.claimed_at ELSE excluded.claimed_at END
+WHERE (debrid_torrents.torrent_id = '' OR ?=1 OR (`+pending+`)) AND (debrid_torrents.claimed_by = '' OR debrid_torrents.claimed_at < ?
+  OR debrid_torrents.claimed_by LIKE 'sent/keep/%'
+  OR ((debrid_torrents.claimed_by LIKE 'keep/%' OR debrid_torrents.claimed_by LIKE 'reconcile/keep/%') AND excluded.claimed_by NOT LIKE 'keep/%'))
+  AND NOT (debrid_torrents.torrent_id='' AND debrid_torrents.cached = 0 AND debrid_torrents.checked_at > ?)
+RETURNING claimed_by, torrent_id`,
+		providerID, hash, token, now.Unix(), cutoff, cutoff, boolInt(provision), cutoff, now.Add(-claimStale).Unix(), now.Add(-s.opts.UncachedTTL).Unix()).Scan(&holder, &tid)
+	if err == nil {
+		if g != nil {
+			g.fresh = holder == token
+			if !g.fresh || core.KeepWork(ctx) {
+				g.token, g.now = holder, s.now
+			}
+		} else if holder != token {
+			s.releaseClaim(providerID, hash, token, false)
+			return "", false, false, errKeepUnconfirmed
+		}
+		return tid, true, false, nil
 	}
-	if n, err := res.RowsAffected(); err != nil {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return "", false, false, err
-	} else if n == 1 {
-		return "", true, false, nil
 	}
 	var cached int
-	var at int64
-	err = s.db.QueryRowContext(ctx, `SELECT torrent_id, cached, checked_at FROM debrid_torrents WHERE provider_id = ? AND info_hash = ?`,
-		providerID, hash).Scan(&tid, &cached, &at)
+	var at, claimed int64
+	err = s.db.QueryRowContext(ctx, `SELECT torrent_id, cached, checked_at, claimed_by, claimed_at FROM debrid_torrents WHERE provider_id = ? AND info_hash = ?`,
+		providerID, hash).Scan(&tid, &cached, &at, &holder, &claimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, false, nil // deleted meanwhile: claim again
 	}
 	if err != nil {
 		return "", false, false, err
 	}
-	recentUncached = cached == 0 && at > 0 && now.Sub(time.Unix(at, 0)) < s.opts.UncachedTTL && tid == ""
-	return tid, false, recentUncached, nil
+	if tid == "" && cached == 0 && at > 0 && now.Sub(time.Unix(at, 0)) < s.opts.UncachedTTL {
+		return "", false, true, nil
+	}
+	if claimed >= cutoff && strings.HasPrefix(holder, "reconcile/") {
+		return "", false, false, errKeepUnconfirmed
+	}
+	if provision {
+		// An existing ID does not settle an active stream or transfer claim.
+		return "", false, false, nil
+	}
+	return tid, false, false, nil
 }
 
-func (s *Service) releaseClaim(providerID, hash, token string) {
+// A pending download may have an ID and an unresolved dispatch at the
+// same time. Releasing ownership never restarts the dispatch window.
+func (s *Service) releaseClaim(providerID, hash, token string, settled bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by = '', claimed_at = 0 WHERE provider_id = ? AND info_hash = ? AND claimed_by = ?`,
-		providerID, hash, token); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by = CASE
+ WHEN ?=0 AND claimed_by<>? THEN 'sent/keep/pending' ELSE '' END,
+ claimed_at = CASE WHEN ?=0 AND claimed_by<>? THEN claimed_at ELSE 0 END
+WHERE provider_id = ? AND info_hash = ? AND claimed_by IN (?,?,?)`,
+		boolInt(settled), token, boolInt(settled), token, providerID, hash, token, "sent/"+token, "reconcile/"+token); err != nil {
 		s.log.Debug("debrid: release torrent add claim", "err", err)
 	}
 }
@@ -728,6 +795,213 @@ ON CONFLICT (provider_id, torrent_id, node_id) DO UPDATE SET expires_at = exclud
 	for _, k := range stale {
 		if _, err := db.ExecContext(ctx, `DELETE FROM debrid_leases WHERE provider_id = ? AND torrent_id = ? AND node_id = ?`, k.provider, k.torrent, self); err != nil {
 			e.log.Debug("debrid: delete stale streaming lease", "err", err)
+		}
+	}
+}
+
+type keepGuardKey struct{}
+
+// A Keep reservation can be taken over until the add leaves. After that
+// point the other node must use the item or reconcile the outstanding send.
+type keepGuard struct {
+	db                    *sql.DB
+	provider, hash, token string
+	now                   func() time.Time
+	provision             bool
+	fresh, settled        bool
+	handedBack            bool // a claim taken over to reconcile was handed back (unreconcile): this request holds it
+	log                   *slog.Logger
+	// sentAt is the claimed_at (Unix seconds) the send recorded, 0 before
+	// it left; it names this send when a deferred delete settles it.
+	sentAt atomic.Int64
+}
+
+func clusterGuard(ctx context.Context) *keepGuard {
+	g, _ := ctx.Value(keepGuardKey{}).(*keepGuard)
+	return g
+}
+
+func (g *keepGuard) current(ctx context.Context) bool {
+	if g == nil || g.token == "" {
+		return true
+	}
+	var one int
+	return g.db.QueryRowContext(ctx, `SELECT 1 FROM debrid_torrents WHERE provider_id=? AND info_hash=? AND claimed_by IN (?,?)`, g.provider, g.hash, g.token, "sent/"+g.token).Scan(&one) == nil
+}
+
+func (g *keepGuard) reconciling() bool {
+	return g != nil && strings.HasPrefix(g.token, "reconcile/")
+}
+
+// A remembered ID can bypass the ordinary add claim. If a previous
+// dispatch is still unresolved, take over its evidence even on this path.
+// Debridge streams and Premiumize transfers can provision despite an ID.
+func (s *Service) claimReuse(ctx context.Context, e *entry, hash string) (func(), error) {
+	g := clusterGuard(ctx)
+	if g == nil {
+		return func() {}, nil
+	}
+	if !g.provision {
+		var holder string
+		err := g.db.QueryRowContext(ctx, `SELECT claimed_by FROM debrid_torrents WHERE provider_id=? AND info_hash=?
+ AND (claimed_by LIKE 'keep/%' OR claimed_by LIKE 'sent/keep/%' OR claimed_by LIKE 'reconcile/%') AND claimed_at>=?`,
+			g.provider, hash, s.now().Add(-keepSendWindow).Unix()).Scan(&holder)
+		if errors.Is(err, sql.ErrNoRows) {
+			return func() {}, nil
+		}
+		if err != nil {
+			if core.KeepWork(ctx) || ctx.Err() != nil {
+				return nil, err
+			}
+			s.log.Warn("debrid: check existing claim", "provider", displayName(e.config()), "err", err)
+			return func() {}, nil
+		}
+		if strings.HasPrefix(holder, "keep/") {
+			// A stream refresh can replace even an unsent Keep claim.
+			if e.config().Kind != config.DebridDebridge && e.config().Kind != config.DebridPremiumize {
+				return func() {}, nil
+			}
+			g.provision = true
+		}
+	}
+	_, release, err := s.claimAdd(ctx, e, hash)
+	return release, err
+}
+
+func guardDispatch(ctx context.Context) error {
+	// An admitted Keep add takes its ticket's one add slot before any claim
+	// write: a second add, or a context that is no longer the admitted
+	// add's, is refused and the first send's evidence stays as it is.
+	t := keepTicketOf(ctx)
+	if t != nil {
+		if err := t.claimAdd(ctx); err != nil {
+			return err
+		}
+	}
+	g := clusterGuard(ctx)
+	if g.reconciling() && !g.unreconcile(ctx) {
+		if t != nil {
+			t.releaseAdd()
+		}
+		return errKeepUnconfirmed
+	}
+	if t != nil && g != nil && !strings.HasPrefix(g.token, "keep/") {
+		// In a cluster an admitted add leaves only under its own add claim
+		// (a remembered id, a plugin's included): never with none.
+		t.releaseAdd()
+		return t.deny(errKeepNoClaim)
+	}
+	if t != nil {
+		// The checks first, so Authorize is not spent on an add that cannot
+		// leave; Authorize before the sent claim, so no claim says sent
+		// while the caller decides. The sent claim's write is conditional
+		// on this node's own claim, so it is also the last database
+		// ownership check: keepLastCheck after it reads memory only, and
+		// beginDispatch is the commit.
+		if err := t.localChecks(ctx); err != nil {
+			t.releaseAdd()
+			return err
+		}
+		if err := t.authorizeAdd(ctx, t.dispatch(ctx)); err != nil {
+			return err
+		}
+	}
+	if err := guardClaim(ctx, g); err != nil {
+		return err
+	}
+	if err := keepLastCheck(ctx); err != nil {
+		g.withdrawSend(ctx)
+		return err
+	}
+	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
+		if err := o.beginDispatch(); err != nil {
+			g.withdrawSend(ctx)
+			return err
+		}
+	}
+	keepDispatched(ctx)
+	return nil
+}
+
+// withdrawSend undoes a sent claim whose add never left. A request that
+// took the claim over meanwhile (to reconcile it, or that already released
+// it as sent/keep/pending) holds the same claim time: it gets the claim
+// back as an ordinary one, or the pending mark is cleared, so nothing holds
+// the hash as if it had been sent.
+func (g *keepGuard) withdrawSend(ctx context.Context) {
+	if g == nil || !strings.HasPrefix(g.token, "keep/") {
+		return
+	}
+	// The request's context may be cancelled already (a Play on this node
+	// took the hash from Keep); the withdrawal must still happen.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := g.db.ExecContext(ctx, `UPDATE debrid_torrents SET
+ claimed_by = CASE WHEN claimed_by=? THEN ? WHEN claimed_by LIKE 'reconcile/%' THEN substr(claimed_by, 11) ELSE '' END,
+ claimed_at = CASE WHEN claimed_by=? THEN claimed_at WHEN claimed_by LIKE 'reconcile/%' THEN ? ELSE 0 END
+WHERE provider_id=? AND info_hash=? AND (claimed_by=? OR (claimed_at=? AND (claimed_by LIKE 'reconcile/%' OR claimed_by='sent/keep/pending')))`,
+		"sent/"+g.token, g.token, "sent/"+g.token, g.clock().Unix(), g.provider, g.hash, "sent/"+g.token, g.sentAt.Load())
+	if err != nil && g.log != nil {
+		g.log.Debug("debrid: withdraw unsent Keep add claim", "err", err)
+	}
+}
+
+// unreconcile reports whether the send this request took over to reconcile
+// was withdrawn before it left (withdrawSend handed the claim back as an
+// ordinary one); if so the request goes on as that ordinary claim.
+func (g *keepGuard) unreconcile(ctx context.Context) bool {
+	plain := strings.TrimPrefix(g.token, "reconcile/")
+	var one int
+	if g.db.QueryRowContext(ctx, `SELECT 1 FROM debrid_torrents WHERE provider_id=? AND info_hash=? AND claimed_by=?`, g.provider, g.hash, plain).Scan(&one) != nil {
+		return false
+	}
+	g.token, g.handedBack = plain, true
+	return true
+}
+
+func (g *keepGuard) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func guardClaim(ctx context.Context, g *keepGuard) error {
+	if g == nil || !strings.HasPrefix(g.token, "keep/") {
+		return nil
+	}
+	at := g.clock().Unix()
+	res, err := g.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by=?, claimed_at=? WHERE provider_id=? AND info_hash=? AND claimed_by=? AND (torrent_id='' OR ?=1)`, "sent/"+g.token, at, g.provider, g.hash, g.token, boolInt(g.provision))
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return core.ErrBudgetExhausted
+	}
+	g.sentAt.Store(at)
+	return nil
+}
+
+// settleDeleted settles this node's Keep send once a deferred delete of
+// the item it may have made succeeded: nothing is left to reconcile. Only
+// the evidence of this send is cleared, here or in the shared row (sent,
+// or left pending at release), never another node's reconciliation.
+func settleDeleted(ctx context.Context) {
+	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
+		o.p.mu.Lock()
+		if at, ok := o.p.keepSends[o.hash]; ok && o.sent && at.Equal(o.sentAt) {
+			delete(o.p.keepSends, o.hash)
+		}
+		o.p.mu.Unlock()
+	}
+	if g := clusterGuard(ctx); g != nil && g.db != nil {
+		if at := g.sentAt.Load(); at != 0 {
+			_, _ = g.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by='', claimed_at=0 WHERE provider_id=? AND info_hash=? AND claimed_by IN (?,?) AND claimed_at=?`,
+				g.provider, g.hash, "sent/"+g.token, "sent/keep/pending", at)
 		}
 	}
 }

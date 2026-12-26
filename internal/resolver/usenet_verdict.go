@@ -378,6 +378,15 @@ func (c *UsenetVerdictCache) PlaybackFailed(now time.Time, releaseKey, nzbHash, 
 
 // Delete removes any entries matching the given release URLs, hashes, or content IDs.
 func (c *UsenetVerdictCache) Delete(keys ...string) {
+	c.deleteMatching(false, keys...)
+}
+
+// forgetAvailable withdraws cached passes and retains known source failures.
+func (c *UsenetVerdictCache) forgetAvailable(keys ...string) {
+	c.deleteMatching(true, keys...)
+}
+
+func (c *UsenetVerdictCache) deleteMatching(availableOnly bool, keys ...string) {
 	if c == nil || len(keys) == 0 {
 		return
 	}
@@ -388,14 +397,10 @@ func (c *UsenetVerdictCache) Delete(keys ...string) {
 		if k == "" {
 			continue
 		}
-		if e := c.byRelease[k]; e != nil {
-			c.deleteEntryLocked(e)
-		}
-		if e := c.byHash[k]; e != nil {
-			c.deleteEntryLocked(e)
-		}
-		if e := c.byContent[k]; e != nil {
-			c.deleteEntryLocked(e)
+		for _, e := range []*usenetVerdictEntry{c.byRelease[k], c.byHash[k], c.byContent[k]} {
+			if e != nil && (!availableOnly || e.result.Available) {
+				c.deleteEntryLocked(e)
+			}
 		}
 	}
 }

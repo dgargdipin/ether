@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -86,6 +88,19 @@ type fakeSource struct {
 func (f *fakeSource) Watchlist(context.Context, int64, int) ([]core.Title, error) {
 	return f.titles, f.err
 }
+
+// onFakeClock runs f in a synctest bubble, so the service's spacing between
+// availability checks passes on the bubble's clock instead of in real time.
+// PostgreSQL connections cannot live in a bubble; there f runs as before.
+func onFakeClock(t *testing.T, f func(*testing.T)) {
+	t.Helper()
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		f(t)
+		return
+	}
+	synctest.Test(t, f)
+}
+
 func setup(t *testing.T) (*Service, *fakeResolver, *fakeEngine, *fakeNotifier, *fakeSource, *time.Time) {
 	t.Helper()
 	ctx := context.Background()
@@ -121,105 +136,109 @@ func TestPrewarmRecordsWatchlistCause(t *testing.T) {
 }
 
 func TestAvailableEventFiresOnceWhenATitleBecomesPlayable(t *testing.T) {
-	s, _, eng, _, _, now := setup(t)
-	var got []core.RatingKey
-	s.o.OnAvailable = func(_ context.Context, userID int64, key core.RatingKey) {
-		if userID != 1 {
-			t.Fatalf("user %d", userID)
+	onFakeClock(t, func(t *testing.T) {
+		s, _, eng, _, _, now := setup(t)
+		var got []core.RatingKey
+		s.o.OnAvailable = func(_ context.Context, userID int64, key core.RatingKey) {
+			if userID != 1 {
+				t.Fatalf("user %d", userID)
+			}
+			got = append(got, key)
 		}
-		got = append(got, key)
-	}
-	ctx := t.Context()
-	u := &core.User{ID: 1, MaxContentRating: "PG"}
-	s.o.User = func(context.Context, int64) (*core.User, error) { return u, nil }
-	if err := s.SaveSettings(ctx, Settings{Enabled: true, CheckHours: 6}); err != nil {
-		t.Fatal(err)
-	}
-	key := core.MovieKey(1)
-	for range 2 {
-		if err := s.Remind(ctx, u, key); err != nil {
+		ctx := t.Context()
+		u := &core.User{ID: 1, MaxContentRating: "PG"}
+		s.o.User = func(context.Context, int64) (*core.User, error) { return u, nil }
+		if err := s.SaveSettings(ctx, Settings{Enabled: true, CheckHours: 6}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if len(s.addQueue) != 1 || s.addQueue[0] != (addedTitle{u.ID, key}) {
-		t.Fatalf("duplicate membership queued extra work: %v", s.addQueue)
-	}
-	s.checkAdded(ctx, s.addQueue[0])
-	if len(got) != 1 || got[0] != key || eng.calls != 0 {
-		t.Fatalf("available events %v, prewarms %d", got, eng.calls)
-	}
-	*now = now.Add(7 * time.Hour)
-	if err := s.Check(ctx, u); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("repeat %v", got)
-	}
+		key := core.MovieKey(1)
+		for range 2 {
+			if err := s.Remind(ctx, u, key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(s.addQueue) != 1 || s.addQueue[0] != (addedTitle{u.ID, key}) {
+			t.Fatalf("duplicate membership queued extra work: %v", s.addQueue)
+		}
+		s.checkAdded(ctx, s.addQueue[0])
+		if len(got) != 1 || got[0] != key || eng.calls != 0 {
+			t.Fatalf("available events %v, prewarms %d", got, eng.calls)
+		}
+		*now = now.Add(7 * time.Hour)
+		if err := s.Check(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("repeat %v", got)
+		}
+	})
 }
 func TestAvailabilityIsHealthyReleasedViewerScopedAndOnce(t *testing.T) {
-	s, res, eng, note, _, now := setup(t)
-	ctx := context.Background()
-	u := &core.User{ID: 1, MaxContentRating: "PG"}
-	if e := s.Sync(ctx, u); e != nil {
-		t.Fatal(e)
-	}
-	if e := s.Check(ctx, u); e != nil {
-		t.Fatal(e)
-	}
-	if res.calls != 1 || eng.calls != 1 || note.calls != 1 {
-		t.Fatalf("resolve/warm/notify %d/%d/%d", res.calls, eng.calls, note.calls)
-	}
-	h, e := s.Hubs(ctx, u, 12, "en")
-	if e != nil || len(h) != 1 || h[0].Title != "Watchlist" || len(h[0].Items) != 2 {
-		t.Fatalf("hubs %#v %v", h, e)
-	}
-	future := core.Title{Key: core.MovieKey(20), Title: "Future film", Type: core.TypeMovie, ContentRating: "PG", Released: now.Add(24 * time.Hour)}
-	*now = now.Add(time.Second)
-	if err := s.upsert(ctx, u.ID, "manual", future); err != nil {
-		t.Fatal(err)
-	}
-	row := core.Row{ID: "rwatchlist", Name: "Family picks"}
-	s.o.Rows = func(context.Context, *core.User) []core.Row { return []core.Row{row} }
-	h, e = s.Hubs(ctx, u, 12, "en")
-	if e != nil || len(h) != 1 || h[0].Title != row.Name || len(h[0].Items) != 3 || h[0].Items[0].Key != future.Key || h[0].ItemBadges[future.Key] != "Not yet available" {
-		t.Fatalf("combined watchlist %#v %v", h, e)
-	}
-	row.Source.Params = map[string]string{core.WatchlistSplitParam: "true"}
-	h, e = s.Hubs(ctx, u, 12, "en")
-	if e != nil || len(h) != 2 || h[0].Title != "Family picks: Now available" || h[1].Title != "Family picks: Waiting for a stream" || len(h[1].Items) != 2 || h[1].Items[0].Key != future.Key {
-		t.Fatalf("split watchlist %#v %v", h, e)
-	}
+	onFakeClock(t, func(t *testing.T) {
+		s, res, eng, note, _, now := setup(t)
+		ctx := context.Background()
+		u := &core.User{ID: 1, MaxContentRating: "PG"}
+		if e := s.Sync(ctx, u); e != nil {
+			t.Fatal(e)
+		}
+		if e := s.Check(ctx, u); e != nil {
+			t.Fatal(e)
+		}
+		if res.calls != 1 || eng.calls != 1 || note.calls != 1 {
+			t.Fatalf("resolve/warm/notify %d/%d/%d", res.calls, eng.calls, note.calls)
+		}
+		h, e := s.Hubs(ctx, u, 12, "en")
+		if e != nil || len(h) != 1 || h[0].Title != "Watchlist" || len(h[0].Items) != 2 {
+			t.Fatalf("hubs %#v %v", h, e)
+		}
+		future := core.Title{Key: core.MovieKey(20), Title: "Future film", Type: core.TypeMovie, ContentRating: "PG", Released: now.Add(24 * time.Hour)}
+		*now = now.Add(time.Second)
+		if err := s.upsert(ctx, u.ID, "manual", future); err != nil {
+			t.Fatal(err)
+		}
+		row := core.Row{ID: "rwatchlist", Name: "Family picks"}
+		s.o.Rows = func(context.Context, *core.User) []core.Row { return []core.Row{row} }
+		h, e = s.Hubs(ctx, u, 12, "en")
+		if e != nil || len(h) != 1 || h[0].Title != row.Name || len(h[0].Items) != 3 || h[0].Items[0].Key != future.Key || h[0].ItemBadges[future.Key] != "Not yet available" {
+			t.Fatalf("combined watchlist %#v %v", h, e)
+		}
+		row.Source.Params = map[string]string{core.WatchlistSplitParam: "true"}
+		h, e = s.Hubs(ctx, u, 12, "en")
+		if e != nil || len(h) != 2 || h[0].Title != "Family picks: Now available" || h[1].Title != "Family picks: Waiting for a stream" || len(h[1].Items) != 2 || h[1].Items[0].Key != future.Key {
+			t.Fatalf("split watchlist %#v %v", h, e)
+		}
 
-	row.Name = "Saved {library}"
-	row.Scope.PerLibrary = true
-	s.o.HomeScopes = func(context.Context, *core.User, core.Row) []RowScope {
-		return []RowScope{{Library: 7, Name: "Classics", Filter: func(items []core.Title) []core.Title {
-			var out []core.Title
-			for _, item := range items {
-				if item.Key != future.Key {
-					out = append(out, item)
+		row.Name = "Saved {library}"
+		row.Scope.PerLibrary = true
+		s.o.HomeScopes = func(context.Context, *core.User, core.Row) []RowScope {
+			return []RowScope{{Library: 7, Name: "Classics", Filter: func(items []core.Title) []core.Title {
+				var out []core.Title
+				for _, item := range items {
+					if item.Key != future.Key {
+						out = append(out, item)
+					}
 				}
-			}
-			return out
-		}}}
-	}
-	h, e = s.Hubs(ctx, u, 1, "en")
-	if e != nil || len(h) != 2 || h[0].ID != "watchlist.rwatchlist@7.available" ||
-		h[1].Title != "Saved Classics: Waiting for a stream" || h[1].Items[0].Key == future.Key {
-		t.Fatalf("scoped split watchlist %#v %v", h, e)
-	}
+				return out
+			}}}
+		}
+		h, e = s.Hubs(ctx, u, 1, "en")
+		if e != nil || len(h) != 2 || h[0].ID != "watchlist.rwatchlist@7.available" ||
+			h[1].Title != "Saved Classics: Waiting for a stream" || h[1].Items[0].Key == future.Key {
+			t.Fatalf("scoped split watchlist %#v %v", h, e)
+		}
 
-	other, e := s.Items(ctx, &core.User{ID: 2})
-	if e != nil || len(other) != 0 {
-		t.Fatalf("viewer leak %v %v", other, e)
-	}
-	*now = now.Add(7 * time.Hour)
-	if e = s.Check(ctx, u); e != nil {
-		t.Fatal(e)
-	}
-	if note.calls != 1 || eng.calls != 1 {
-		t.Fatal("duplicate side effects")
-	}
+		other, e := s.Items(ctx, &core.User{ID: 2})
+		if e != nil || len(other) != 0 {
+			t.Fatalf("viewer leak %v %v", other, e)
+		}
+		*now = now.Add(7 * time.Hour)
+		if e = s.Check(ctx, u); e != nil {
+			t.Fatal(e)
+		}
+		if note.calls != 1 || eng.calls != 1 {
+			t.Fatal("duplicate side effects")
+		}
+	})
 }
 func TestUnavailableDoesNotNotifyAndUpstreamFailurePreservesSnapshot(t *testing.T) {
 	s, res, eng, note, src, _ := setup(t)
@@ -396,37 +415,39 @@ func TestRunLogsSyncCheckAndRecordPassFailures(t *testing.T) {
 }
 
 func TestAvailabilityRetractsAfterConfirmedMissingRelease(t *testing.T) {
-	s, res, _, note, _, now := setup(t)
-	ctx := context.Background()
-	u := &core.User{ID: 1}
-	if e := s.Sync(ctx, u); e != nil {
-		t.Fatal(e)
-	}
-	if e := s.Check(ctx, u); e != nil {
-		t.Fatal(e)
-	}
-	res.fail = true
-	*now = now.Add(7 * time.Hour)
-	if e := s.Check(ctx, u); e != nil {
-		t.Fatal(e)
-	}
-	items, e := s.Items(ctx, u)
-	if e != nil {
-		t.Fatal(e)
-	}
-	for _, it := range items {
-		if it.Title.Key == core.MovieKey(1) && !it.AvailableAt.IsZero() {
-			t.Fatal("missing release still advertised available")
+	onFakeClock(t, func(t *testing.T) {
+		s, res, _, note, _, now := setup(t)
+		ctx := context.Background()
+		u := &core.User{ID: 1}
+		if e := s.Sync(ctx, u); e != nil {
+			t.Fatal(e)
 		}
-	}
-	res.fail = false
-	*now = now.Add(7 * time.Hour)
-	if e := s.Check(ctx, u); e != nil {
-		t.Fatal(e)
-	}
-	if note.calls != 2 {
-		t.Fatal("new availability transition not notified")
-	}
+		if e := s.Check(ctx, u); e != nil {
+			t.Fatal(e)
+		}
+		res.fail = true
+		*now = now.Add(7 * time.Hour)
+		if e := s.Check(ctx, u); e != nil {
+			t.Fatal(e)
+		}
+		items, e := s.Items(ctx, u)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, it := range items {
+			if it.Title.Key == core.MovieKey(1) && !it.AvailableAt.IsZero() {
+				t.Fatal("missing release still advertised available")
+			}
+		}
+		res.fail = false
+		*now = now.Add(7 * time.Hour)
+		if e := s.Check(ctx, u); e != nil {
+			t.Fatal(e)
+		}
+		if note.calls != 2 {
+			t.Fatal("new availability transition not notified")
+		}
+	})
 }
 
 func TestContainsViewerAndMutation(t *testing.T) {

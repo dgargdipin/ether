@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/safety"
-	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
 
@@ -32,7 +34,7 @@ func (p peoplePolicy) Allowed(viewer *core.User, title *core.Title) bool {
 // beginPeopleRead takes no joint locks and does not hold the policy lock while
 // reading metadata. The snapshot is a copy. The final epoch fence validates
 // epoch-covered membership and visibility inputs alongside the shared config
-// version. On SQLite the final statement provides the read's snapshot.
+// version in a single statement snapshot.
 // Playback hours do not restrict metadata navigation: this uses Allowed's rule
 // body, not CanPlay. Release/home-release gates use one captured time and only
 // become more permissive as time advances; a backwards clock fails closed.
@@ -57,20 +59,29 @@ func (a *App) beginPeopleRead(ctx context.Context, viewer *core.User) (experienc
 	if !matches {
 		return experience.PeopleRead{}, viewerpolicy.ErrChanged
 	}
-	epoch, err := viewerpolicy.Read(ctx, a.db)
-	if err != nil {
-		return experience.PeopleRead{}, err
+	// Artwork grants issued during a GET can share the durable restrictions
+	// already read by playback previews on the same detail page. A final
+	// epoch fence still protects the result, including on a retry.
+	page := reqmemo.PageSnapshot(ctx) && frontend.QuietIdentity(ctx)
+	var epoch int64
+	var owned *core.User
+	var policy safety.Policy
+	if page {
+		owned, policy, epoch, err = a.safety.PageViewerPolicy(ctx, viewer)
+	} else {
+		epoch, err = viewerpolicy.Read(ctx, a.db)
+		if err == nil {
+			owned, err = a.users.PolicyUser(ctx, viewer.ID)
+		}
+		if err == nil && owned != nil {
+			policy, err = a.safety.FreshPolicy(ctx, owned.ID)
+		}
 	}
-	owned, err := a.users.PolicyUser(ctx, viewer.ID)
 	if err != nil {
 		return experience.PeopleRead{}, err
 	}
 	if owned == nil || owned.ID != viewer.ID {
 		return experience.PeopleRead{}, core.ErrUnauthorized
-	}
-	policy, err := a.safety.FreshPolicy(ctx, owned.ID)
-	if err != nil {
-		return experience.PeopleRead{}, err
 	}
 	var facts core.TitleFacts
 	if len(policy.BlockedGenres) > 0 {
@@ -86,9 +97,27 @@ func (a *App) beginPeopleRead(ctx context.Context, viewer *core.User) (experienc
 	started := time.Now()
 	now := started.UTC()
 	version, clustered := lease.SharedVersion()
+	var portraitParents map[core.RatingKey]core.Title
+	readPortraits := func(ctx context.Context, refs []experience.PersonCreditRef, recheck bool) (map[core.RatingKey]core.Title, error) {
+		subjects := make(map[core.RatingKey][]int64)
+		for _, ref := range refs {
+			subjects[ref.Item] = append(subjects[ref.Item], ref.TMDB)
+		}
+		if page {
+			// Each proof pass reads fresh child and parent policy together.
+			// Some catalogue visibility inputs are outside the epoch fence.
+			titles, parents, err := a.catalog.PagePortraitTitles(ctx, subjects, cfg.Catalog, now, facts, needsAvailabilityFacts, recheck)
+			portraitParents = parents
+			return titles, err
+		}
+		if recheck {
+			return a.catalog.RecheckPortraitTitles(ctx, subjects, cfg.Catalog, now, facts, needsAvailabilityFacts)
+		}
+		return a.catalog.CachedPortraitTitles(ctx, subjects, cfg.Catalog, now, facts, needsAvailabilityFacts)
+	}
 	access := experience.PeopleRead{
 		Viewer:     owned,
-		SectionFor: experienceVisibility(nil, nil, nil, nil, serverLibraries(cfg)).SectionFor,
+		SectionFor: experienceVisibility(nil, nil, nil, nil, serverLibraries(a.spikeLibrary != nil)).SectionFor,
 		Policy:     peoplePolicy{viewerID: owned.ID, policy: policy, tags: a.safety.OwnerTags()},
 		Titles: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 			return a.catalog.CachedCreditTitles(ctx, keys, cfg.Catalog, now)
@@ -97,28 +126,42 @@ func (a *App) beginPeopleRead(ctx context.Context, viewer *core.User) (experienc
 			return a.catalog.CachedVisibleTitles(ctx, keys, cfg.Catalog, now, facts, needsAvailabilityFacts)
 		},
 		ParentTitles: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
-			return a.catalog.CachedPeopleParents(ctx, keys, cfg.Catalog, now, facts, needsAvailabilityFacts)
+			if len(portraitParents) == 0 {
+				return a.catalog.CachedPeopleParents(ctx, keys, cfg.Catalog, now, facts, needsAvailabilityFacts)
+			}
+			out := make(map[core.RatingKey]core.Title, len(keys))
+			var missing []core.RatingKey
+			for _, key := range keys {
+				if title, covered := portraitParents[key]; !covered {
+					missing = append(missing, key)
+				} else if title.Key != 0 {
+					out[key] = title
+				}
+			}
+			if len(missing) != 0 {
+				rows, err := a.catalog.CachedPeopleParents(ctx, missing, cfg.Catalog, now, facts, needsAvailabilityFacts)
+				if err != nil {
+					return nil, err
+				}
+				maps.Copy(out, rows)
+			}
+			return out, nil
 		},
 		PortraitTitles: func(ctx context.Context, refs []experience.PersonCreditRef) (map[core.RatingKey]core.Title, error) {
-			subjects := make(map[core.RatingKey][]int64)
-			for _, ref := range refs {
-				subjects[ref.Item] = append(subjects[ref.Item], ref.TMDB)
-			}
-			return a.catalog.CachedPortraitTitles(ctx, subjects, cfg.Catalog, now, facts, needsAvailabilityFacts)
+			return readPortraits(ctx, refs, false)
 		},
 		RecheckPortraitTitles: func(ctx context.Context, refs []experience.PersonCreditRef) (map[core.RatingKey]core.Title, error) {
-			subjects := make(map[core.RatingKey][]int64)
-			for _, ref := range refs {
-				subjects[ref.Item] = append(subjects[ref.Item], ref.TMDB)
-			}
-			return a.catalog.RecheckPortraitTitles(ctx, subjects, cfg.Catalog, now, facts, needsAvailabilityFacts)
+			return readPortraits(ctx, refs, true)
 		},
 		Close: lease.Close,
 		Finish: func(ctx context.Context) error {
 			if !validPeopleReadTimes(started, time.Now()) || !evidence.Current() {
 				return viewerpolicy.ErrChanged
 			}
-			if err := a.finishPeopleRead(ctx, epoch, version, clustered, evidence.Current); err != nil {
+			if err := viewerpolicy.CheckReadSnapshot(ctx, a.db, epoch, version, clustered); err != nil {
+				if page {
+					a.safety.ForgetPageViewerPolicy(ctx, viewer.ID)
+				}
 				return err
 			}
 			if !validPeopleReadTimes(started, time.Now()) || !evidence.Current() {
@@ -132,29 +175,4 @@ func (a *App) beginPeopleRead(ctx context.Context, viewer *core.User) (experienc
 	}
 	failed = false
 	return access, nil
-}
-
-// finishPeopleRead uses a WAL snapshot on SQLite. A write transaction here
-// would acquire the single writer just to validate an epoch before a response.
-func (a *App) finishPeopleRead(ctx context.Context, epoch, version int64, clustered bool, current func() bool) error {
-	if store.DialectOf(a.db) != store.Postgres {
-		return viewerpolicy.CheckReadSnapshot(ctx, a.db, epoch, version, clustered)
-	}
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := viewerpolicy.Fence(ctx, a.db, tx, epoch); err != nil {
-		return err
-	}
-	if clustered {
-		if err := viewerpolicy.CheckSharedConfigVersion(ctx, tx, version); err != nil {
-			return err
-		}
-	}
-	if !current() {
-		return viewerpolicy.ErrChanged
-	}
-	return tx.Commit()
 }

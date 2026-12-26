@@ -1,5 +1,5 @@
 import { Button, Input, Select, Textarea } from "@braedonsaunders/appkit-ui";
-import { useId } from "react";
+import { useId, useState } from "react";
 import { LockKeyhole } from "lucide-react";
 import { t } from "../../../i18n";
 import { TrackLanguageSelect } from "../../viewers/shared";
@@ -70,11 +70,17 @@ export function ManualTitleFields({
 }) {
   const labels = fieldLabels();
   const id = useId();
+  const [genreInput, setGenreInput] = useState<{ text: string; genres: string[] }>();
   const change = (key: keyof Fields, value: string) => {
     if (key === "year" || key === "runtimeMinutes" || key === "season" || key === "episode") {
       onChange(key, Number(value));
     } else if (key === "genres") {
-      onChange(key, value.split(","));
+      const genres = value
+        .split(",")
+        .map((genre) => genre.trim())
+        .filter(Boolean);
+      setGenreInput({ text: value, genres });
+      onChange(key, genres);
     } else {
       onChange(key, value);
     }
@@ -149,12 +155,15 @@ export function ManualTitleFields({
                   maxLength={key === "contentRating" ? 64 : key === "genres" ? undefined : 300}
                   placeholder={key === "genres" ? t("Separate with commas") : undefined}
                   value={
-                    Array.isArray(value)
-                      ? value.join(",")
+                    key === "genres"
+                      ? genreInput && genreInput.genres === fields.genres
+                        ? genreInput.text
+                        : (fields.genres ?? []).join(", ")
                       : key === "season"
                         ? (value ?? 0)
                         : value || ""
                   }
+                  onBlur={key === "genres" ? () => setGenreInput(undefined) : undefined}
                   onChange={(event) => change(key, event.target.value)}
                 />
               )}

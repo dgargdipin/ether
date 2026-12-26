@@ -133,10 +133,14 @@ func discoverMatrixVelaMovie(vars map[string]string, body []byte) {
 	}
 }
 
+// VelaCollectionPageRow is the seeded Home row with a custom collection page.
+const VelaCollectionPageRow = "rmatcoll0"
+
 func discoverMatrixVelaRows(vars map[string]string, body []byte) {
 	var result struct {
 		Items []struct {
 			ID    string `json:"id"`
+			Key   string `json:"key"`
 			Items []struct {
 				Kind    string `json:"kind"`
 				ID      string `json:"id"`
@@ -148,13 +152,19 @@ func discoverMatrixVelaRows(vars map[string]string, body []byte) {
 		return
 	}
 	for _, row := range result.Items {
-		setOnce(vars, "velaHomeRow", url.PathEscape(row.ID))
 		for _, item := range row.Items {
-			if item.Kind == "title" {
+			// Open a populated title row with a receipt from this visit.
+			// Plugin surface stubs have IDs but no row-detail endpoint.
+			if item.Kind == "title" && item.Receipt != "" {
+				setOnce(vars, "velaHomeRow", url.PathEscape(row.ID))
 				setOnce(vars, "velaRowReceipt", item.Receipt)
 			}
 			if item.Kind == "collection" {
 				setOnce(vars, "velaCollection", url.PathEscape(item.ID))
+				if strings.TrimPrefix(row.Key, "home.") == VelaCollectionPageRow {
+					setOnce(vars, "velaPageCollection", url.PathEscape(item.ID))
+					setOnce(vars, "velaCollectionRow", url.QueryEscape(row.Key))
+				}
 			}
 		}
 	}

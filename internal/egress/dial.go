@@ -11,32 +11,54 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"golang.org/x/net/proxy"
 )
 
-// Dial opens an NNTP connection. With the proxy off, or with Usenet left
-// on the normal route, it dials addr directly. Otherwise it dials through
-// the proxy and returns the proxy's error unchanged in kind: a failed
-// gateway is never followed by a direct dial.
+// DialContext opens a socket with cancellation.
+type DialContext = func(context.Context, string, string) (net.Conn, error)
+
+// TCPDialer constructs the socket dial hook used by HTTP transports and
+// direct NNTP address racing. Route selection happens before calling it.
+func TCPDialer(timeout, keepAlive time.Duration) DialContext {
+	d := &net.Dialer{Timeout: timeout, KeepAlive: keepAlive}
+	return d.DialContext
+}
+
+// Dial opens an NNTP connection using the live route.
 func Dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	p := Current()
-	proxy, err := p.nntpProxy(addr)
+	return DialUsenet(ctx, network, addr, TCPDialer(0, 30*time.Second), nil)
+}
+
+// DialUsenet selects the proxy before the direct dialer can resolve addr.
+// wrapProxy applies the pool's socket budget to its proxy connection;
+// direct already budgets the individual sockets in its address race.
+func DialUsenet(ctx context.Context, network, addr string, direct DialContext, wrapProxy func(DialContext) DialContext) (net.Conn, error) {
+	proxy, err := Current().nntpProxy(addr)
 	if err != nil {
 		return nil, err
 	}
 	if proxy == nil {
-		var d net.Dialer
-		return d.DialContext(ctx, network, addr)
+		return direct(ctx, network, addr)
 	}
-	switch proxy.Scheme {
-	case "socks5", "socks5h":
-		return dialSOCKS(ctx, proxy, addr)
-	case "http", "https":
-		return dialHTTPConnect(ctx, proxy, addr)
-	default:
-		return nil, ErrNotConfigured
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		LogProxyDNS(CapUsenet, host)
 	}
+	var dial DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		switch proxy.Scheme {
+		case "socks5", "socks5h":
+			return dialSOCKS(ctx, proxy, addr)
+		case "http", "https":
+			return dialHTTPConnect(ctx, proxy, addr)
+		default:
+			return nil, ErrNotConfigured
+		}
+	}
+	if wrapProxy != nil {
+		dial = wrapProxy(dial)
+	}
+	return dial(ctx, network, addr)
 }
 
 func dialSOCKS(ctx context.Context, proxyURL *url.URL, addr string) (net.Conn, error) {
@@ -143,4 +165,25 @@ func scrub(err error, proxyURL *url.URL) error {
 		return err
 	}
 	return errors.New(msg)
+}
+
+// DialPluginTCP selects the plugin proxy using the approved address, then
+// passes only the already checked numeric destination to the dialer or proxy.
+func DialPluginTCP(ctx context.Context, address, pinned string) (net.Conn, error) {
+	target := &url.URL{Scheme: "https", Host: address}
+	gateway, err := ProxyFunc(CapPlugins)((&http.Request{URL: target}).WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if gateway == nil {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", pinned)
+	}
+	switch gateway.Scheme {
+	case "socks5", "socks5h":
+		return dialSOCKS(ctx, gateway, pinned)
+	case "http", "https":
+		return dialHTTPConnect(ctx, gateway, pinned)
+	default:
+		return nil, ErrNotConfigured
+	}
 }

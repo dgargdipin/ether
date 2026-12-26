@@ -8,7 +8,10 @@ import { localized, t, tc } from "../i18n";
 import type { AdminsSession } from "./admins";
 import { API_BASE, apiBlob, apiFetch } from "./api";
 import type { HealthLevel } from "./health";
+import { translateConfigMessage } from "./config-fields";
+import { formatNumber } from "./format";
 import { PROBLEM_TEXT } from "./problemText";
+import { differentTitleReason } from "./quality-fallback";
 import { useStreamEvent } from "./stream";
 
 export type ProblemSeverity = "critical" | "warning" | "info";
@@ -18,6 +21,7 @@ export interface ProblemSummary {
   id: string;
   /** Short reference shown in the console ("P-12"); never sent to players. */
   ref?: string;
+  client?: { reportId: string; viewer: string; device: string; appVersion: string };
   type: string;
   severity: ProblemSeverity;
   status: ProblemStatus;
@@ -122,6 +126,23 @@ export const problemsApi = {
   summary: (signal?: AbortSignal) => apiFetch<ProblemCounts>("/problems/summary", { signal }),
   resolve: (id: string) =>
     apiFetch<Pick<Problem, "status">>(`/problems/${enc(id)}/resolve`, { method: "POST" }),
+  /** Resolves every open problem that matches the filters; answers how many. */
+  resolveAll: (params: { q?: string; type?: string; severity?: string; area?: string }) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== "") query.set(key, String(value));
+    }
+    const qs = query.toString();
+    return apiFetch<{ resolved: number }>(`/problems/resolve-all${qs ? `?${qs}` : ""}`, {
+      method: "POST",
+    });
+  },
+  /** Resolves the selected problems that are still open; answers how many. */
+  resolveSelected: (ids: string[]) =>
+    apiFetch<{ resolved: number }>("/problems/resolve-all", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
   reopen: (id: string) =>
     apiFetch<Pick<Problem, "status">>(`/problems/${enc(id)}/reopen`, { method: "POST" }),
   mute: (id: string) =>
@@ -157,7 +178,23 @@ export function normalizeProblem(p: Problem): Problem {
 const NO_COPY_FOUND = "No copy was found";
 
 export function problemReason(reason: string): string {
-  return reason === NO_COPY_FOUND ? t("No copy was found") : reason;
+  return reason === NO_COPY_FOUND ? t("No copy was found") : differentTitleReason(reason) || reason;
+}
+
+/** Timeline lines the server stores in English, in the active language. */
+export function timelineText(text: string): string {
+  if (text === "It happened again, so Ether reopened this problem")
+    return t("It happened again, so Ether reopened this problem");
+  const paused = /^(.+?) paused to buffer during (.+?)(?: \((\d+) times in a short while\))?$/.exec(
+    text,
+  );
+  if (!paused) return text;
+  const [, name, title, times] = paused;
+  const line =
+    title === "a title"
+      ? t("{name} paused to buffer", { name })
+      : t("{name} paused to buffer during {title}", { name, title });
+  return times ? `${line} ×${formatNumber(Number(times))}` : line;
 }
 
 /** Problem copy in the active language; the server's English when the key is unknown. */
@@ -168,13 +205,30 @@ export function problemText(
 ): string {
   if (!key || !Object.hasOwn(PROBLEM_TEXT, key)) return english;
   const reason = params?.reason;
-  return PROBLEM_TEXT[key]!(
-    typeof reason === "string" ? { ...params, reason: problemReason(reason) } : (params ?? {}),
+  const localizedReason =
+    typeof reason === "string"
+      ? key.startsWith("problems.cache.folder_unavailable.")
+        ? translateConfigMessage(reason)
+        : problemReason(reason)
+      : undefined;
+  const summary = PROBLEM_TEXT[key]!(
+    localizedReason !== undefined ? { ...params, reason: localizedReason } : (params ?? {}),
   );
+  const advice = params?.adviceKey;
+  if (
+    typeof advice === "string" &&
+    advice.startsWith("problems.server.forced_stop.advice_") &&
+    Object.hasOwn(PROBLEM_TEXT, advice)
+  ) {
+    return summary + " " + PROBLEM_TEXT[advice]!({});
+  }
+  return summary;
 }
 
 export const problemHeadline = (p: ProblemSummary) =>
-  problemText(p.headlineKey, p.headlineParams, p.headline);
+  p.client
+    ? t("Diagnostics from this device")
+    : problemText(p.headlineKey, p.headlineParams, p.headline);
 
 export const problemLine = (line: ProblemLine) =>
   problemText(line.labelKey, line.labelParams, line.label);

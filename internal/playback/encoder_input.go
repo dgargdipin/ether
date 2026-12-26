@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,13 +16,18 @@ import (
 
 const maxEncoderInputs = 128
 
-var encoderInputSlots = make(chan struct{}, maxEncoderInputs)
-
 type encoderInputKey struct{}
+
+type encoderInputRequestScope struct {
+	scope *encoderInputScope
+	reads context.Context
+}
 
 type encoderInputScope struct {
 	lastWrite                atomic.Int64
+	written                  atomic.Int64
 	pendingWrites            atomic.Int32
+	waitingForData           atomic.Int32
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -82,9 +88,9 @@ func (m *Manager) ReserveEncoderInput(ctx context.Context, id string, expected c
 	if _, exists := m.encoderInputs[scope.id]; exists {
 		return nil, core.ErrNotAvailable
 	}
-	select {
-	case encoderInputSlots <- struct{}{}:
-	default:
+	// The registry counts reservations until their producers have drained.
+	// Capacity belongs to the manager that serves these inputs.
+	if len(m.encoderInputs) >= maxEncoderInputs {
 		return nil, core.ErrNotAvailable
 	}
 	scope.session = s
@@ -93,6 +99,12 @@ func (m *Manager) ReserveEncoderInput(ctx context.Context, id string, expected c
 	}
 	m.encoderInputs[scope.id] = scope
 	return scope, nil
+}
+
+// ReserveSiblingInput gives a speculative encoder an independent reader scope
+// over the same source lifetime.
+func (s *encoderInputScope) ReserveSiblingInput(ctx context.Context) (core.EncoderInputLease, error) {
+	return s.manager.ReserveEncoderInput(ctx, s.session.id, s.source)
 }
 
 func (s *encoderInputScope) ClaimInput(callback func(error)) error {
@@ -117,6 +129,16 @@ func (s *encoderInputScope) EncoderInputFlowingSince(since time.Time) bool {
 // reading, so it proves the encoder is still consuming its input.
 func (s *encoderInputScope) EncoderInputWroteSince(since time.Time) bool {
 	return s.lastWrite.Load() > since.UnixNano()
+}
+
+// EncoderInputWritten is the number of source bytes delivered to the encoder
+// over the life of this input, across its runs.
+func (s *encoderInputScope) EncoderInputWritten() int64 { return s.written.Load() }
+
+// EncoderInputWaitingForData reports a scoped response waiting for its
+// producer. A concurrent response blocked on writing still has bytes ready.
+func (s *encoderInputScope) EncoderInputWaitingForData() bool {
+	return s.waitingForData.Load() > 0 && s.pendingWrites.Load() == 0
 }
 
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
@@ -145,13 +167,47 @@ func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, er
 	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
 }
 
+// SubtitleInputCooldown preserves the provider error when FFmpeg can only
+// report a failed or truncated HTTP read. The lease must match the exact input.
+func (s *encoderInputScope) SubtitleInputCooldown(input string) func() error {
+	g, err := s.inputGeneration(input)
+	if err != nil {
+		return nil
+	}
+	previous := g.subtitleCooldown.Load()
+	return func() error {
+		if failure := g.subtitleCooldown.Load(); failure != nil && failure != previous && core.SourceRetryAt(*failure).After(s.manager.now()) {
+			return *failure
+		}
+		return nil
+	}
+}
+
+func (s *encoderInputScope) ZeroSeekInput(ctx context.Context, input string) (string, bool) {
+	if _, err := s.inputGeneration(input); err != nil {
+		return "", false
+	}
+	return s.manager.ZeroSeekInput(ctx, input)
+}
+
 func (s *encoderInputScope) AwaitInputKeyframes(ctx context.Context, input string) []core.KeyframePoint {
 	g, err := s.inputGeneration(input)
 	if err != nil {
 		return nil
 	}
-	if points := g.infoSnapshot().Keyframes; len(points) > 0 {
-		return points
+	g.mu.Lock()
+	points, deadline := g.info.Keyframes, g.admissionIndexDeadline
+	longAdmission := g.admissionIndexExtended
+	g.mu.Unlock()
+	if len(points) > 0 {
+		return g.infoSnapshot().Keyframes
+	}
+	if longAdmission {
+		// Decision and start may follow each other for the same generation.
+		// Give the manifest the remainder of the shared admission window.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
 	select {
 	case <-ctx.Done():
@@ -168,8 +224,23 @@ func (s *encoderInputScope) inputGeneration(input string) (*generation, error) {
 		return nil, core.ErrNotAvailable
 	}
 	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil || len(q) > 1 || (len(q) == 1 && (len(q["background"]) != 1 || q.Get("background") != "1")) {
+	if err != nil || len(q) > 1 {
 		return nil, core.ErrNotAvailable
+	}
+	var wantCluster int64
+	if len(q) == 1 {
+		switch {
+		case len(q["background"]) == 1 && q.Get("background") == "1":
+		case len(q["cluster"]) == 1:
+			raw := q.Get("cluster")
+			c, parseErr := strconv.ParseInt(raw, 10, 64)
+			if parseErr != nil || c <= 0 || strconv.FormatInt(c, 10) != raw {
+				return nil, core.ErrNotAvailable
+			}
+			wantCluster = c
+		default:
+			return nil, core.ErrNotAvailable
+		}
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
 	if len(parts) != 3 || parts[0] != "src" {
@@ -187,6 +258,11 @@ func (s *encoderInputScope) inputGeneration(input string) (*generation, error) {
 	s.mu.Unlock()
 	if !valid {
 		return nil, core.ErrNotAvailable
+	}
+	if wantCluster > 0 {
+		if _, ok := g.validIndexedCluster(wantCluster); !ok {
+			return nil, core.ErrNotAvailable
+		}
 	}
 	return g, nil
 }
@@ -239,6 +315,9 @@ func (s *encoderInputScope) ResumeInput() {
 func (s *encoderInputScope) SealInput() {
 	s.mu.Lock()
 	s.sealed = true
+	if s.cancelReads != nil {
+		s.cancelReads()
+	}
 	s.mu.Unlock()
 	s.drain()
 }
@@ -257,7 +336,6 @@ func (s *encoderInputScope) drain() {
 		delete(m.encoderInputs, s.id)
 	}
 	m.mu.Unlock()
-	<-encoderInputSlots
 	// Ownership is released and the immutable result is visible before either
 	// the completion channel or the trusted reentrant callback can be observed.
 	close(s.done)
@@ -281,15 +359,17 @@ func (m *Manager) encoderInputRequest(r *http.Request, g *generation) (*http.Req
 	scope := m.encoderInputs[values[0]]
 	valid := scope != nil && !m.closed && m.tokens[g.sess.id+"/"+g.token] == g && scope.matches(g) && scope.sourceActive()
 	m.mu.Unlock()
-	if valid {
-		scope.mu.Lock()
-		valid = scope.claimed && !scope.sealed
-		scope.mu.Unlock()
-	}
 	if !valid {
 		return nil, errors.New("playback: unverified encoder input")
 	}
-	return r.WithContext(context.WithValue(r.Context(), encoderInputKey{}, scope)), nil
+	scope.mu.Lock()
+	valid = scope.claimed && !scope.sealed && scope.pauseDone == nil
+	reads := scope.readCtx
+	scope.mu.Unlock()
+	if !valid {
+		return nil, errors.New("playback: unverified encoder input")
+	}
+	return r.WithContext(context.WithValue(r.Context(), encoderInputKey{}, encoderInputRequestScope{scope, reads})), nil
 }
 
 var _ core.PlaybackEncoderInputs = (*Manager)(nil)

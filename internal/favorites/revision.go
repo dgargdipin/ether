@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -27,6 +28,7 @@ const advanceTitleRevision = `ON CONFLICT(viewer_id) DO UPDATE SET
 
 func advanceRevision(ctx context.Context, tx *sql.Tx, viewerID int64, kind Kind, now time.Time) error {
 	if kind == KindTitle {
+		reqmemo.ForgetPrefix(ctx, updatedAtMemoPrefix)
 		_, err := tx.ExecContext(ctx, `INSERT INTO favorites_mirror(viewer_id,disabled,updated_at) VALUES(?,0,?)
 			`+advanceTitleRevision, viewerID, now.UnixNano())
 		return err

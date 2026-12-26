@@ -156,3 +156,16 @@ describe("remoteHealth", () => {
     );
   });
 });
+
+it("says when Ether only knows its container's address", () => {
+  const status = {
+    claimed: true,
+    presence: { connected: true },
+    lanAddresses: ["10.42.3.33"],
+    remoteAccess: false,
+  };
+  const health = remoteHealth({ ...status, containerOnly: true });
+  expect(health.level).toBe("warn");
+  expect(health.details.join(" ")).toContain("10.42.3.33");
+  expect(remoteHealth(status).level).not.toBe("warn");
+});

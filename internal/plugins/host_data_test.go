@@ -17,10 +17,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/klauspost/compress/zstd"
 	"io"
 	"strings"
 	"testing"
@@ -50,6 +52,9 @@ func dataZIP(t *testing.T, name string, method uint16, body []byte) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	w := zip.NewWriter(&b)
+	w.RegisterCompressor(archive.ZIPMethodZstd, func(w io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(w)
+	})
 	f, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 	if err != nil {
 		t.Fatal(err)

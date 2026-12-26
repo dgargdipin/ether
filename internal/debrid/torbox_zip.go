@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 const (
@@ -99,11 +101,11 @@ func (p *torBox) acquireFromZip(
 	outer tbFile,
 	outerFiles []File,
 	added bool,
-	cleanup func() bool,
+	cleanup func(claimReason) bool,
 ) (*Acquired, error) {
 	zipErr := func(detail string, cause error) error {
-		cleanup()
-		if errors.Is(cause, ErrTransport) || errors.Is(cause, ErrRateLimited) || errors.Is(cause, ErrTransient) || errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, context.Canceled) {
+		cleanup(reasonFailedTrial)
+		if errors.Is(cause, ErrProviderMediaRefused) || errors.Is(cause, ErrTransport) || errors.Is(cause, ErrRateLimited) || errors.Is(cause, ErrTransient) || errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, context.Canceled) {
 			return cause
 		}
 		if cause != nil {
@@ -127,7 +129,29 @@ func (p *torBox) acquireFromZip(
 		return nil, zipErr("could not link zip", err)
 	}
 
-	zr, err := newHTTPZipReaderAt(withMediaOrigin(inspectCtx, p.mediaOrigin, dl.URL), p.opts.MediaHTTPClient, dl.URL, outer.Size)
+	mediaCtx := withMediaOrigin(inspectCtx, p.mediaOrigin, dl.URL)
+	mediaCtx = withProviderProxyDNS(mediaCtx, providerIssuedURL(p, dl.URL), dl.URL)
+	hc := p.opts.MediaHTTPClient
+	budget, now := &p.mediaBudget, p.opts.Now
+	var sent func(*http.Request)
+	atConnection := p.defaultMediaClient
+	if req.mediaEngine != nil {
+		budget, now = &req.mediaEngine.torBoxMedia, req.mediaEngine.now
+		sent = req.mediaEngine.noteMediaRequest
+	}
+	if req.mediaEngine != nil && p.defaultMediaClient {
+		mediaCtx = context.WithValue(req.mediaEngine.providerMediaContext(mediaCtx, req.mediaAccount, dl.URL), archiveMediaEngineKey{}, req.mediaEngine)
+		hc = req.mediaEngine.hc
+		atConnection = req.mediaEngine.ownedPrimary
+	}
+	mediaCtx = context.WithValue(core.WithPlaybackProbe(mediaCtx), fetchModeKey{}, fetchEdgeProbe)
+	var tokenTarget string
+	if dl.torBoxTokenHost != "" {
+		tokenTarget = dl.URL
+	}
+	mediaCtx = context.WithValue(mediaCtx, providerMediaCredentialKey{}, p.key)
+	client := providerMediaClient(budget.client(hc, now, atConnection, sent), p.key, tokenTarget)
+	zr, err := newHTTPZipReaderAt(mediaCtx, client, dl.URL, outer.Size)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -184,7 +208,7 @@ func (p *torBox) acquireFromZip(
 			}
 		}
 		if cerr != nil {
-			cleanup()
+			cleanup(reasonFailedTrial)
 			return archive.ZIPEntry{}, File{}, cerr
 		}
 		idx, perr := strconv.Atoi(chosen.ID)
@@ -205,9 +229,9 @@ func (p *torBox) acquireFromZip(
 		}
 		switch e.MethodCode {
 		case archive.ZIPMethodStore:
-		case archive.ZIPMethodDeflate:
+		case archive.ZIPMethodDeflate, archive.ZIPMethodZstd:
 			if !req.AllowCompressedZip {
-				return zipErr(fmt.Sprintf("member %q is deflate-compressed", e.Name), nil)
+				return zipErr(fmt.Sprintf("member %q is %s-compressed", e.Name, e.Method), nil)
 			}
 		default:
 			return zipErr(fmt.Sprintf("member %q uses unsupported method %s", e.Name, e.Method), nil)
@@ -250,7 +274,7 @@ func (p *torBox) acquireFromZip(
 		return nil, zipErr(fmt.Sprintf("unreadable local header for %q", entry.Name), err)
 	}
 
-	p.recent.put(id, outerID, dl.URL, p.opts.Now())
+	p.recent.putLink(id, outerID, dl, p.opts.Now())
 	p.rememberKnown(req.InfoHash, id)
 
 	chosen.ID = outerID
@@ -281,7 +305,7 @@ type httpZipReaderAt struct {
 
 func newHTTPZipReaderAt(ctx context.Context, hc *http.Client, rawURL string, declaredSize int64) (*httpZipReaderAt, error) {
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = (&safefetch.Guard{RequireProxyDNSOrigin: true}).Client(newDebridClient(0))
 	}
 	r := &httpZipReaderAt{ctx: ctx, hc: hc, rawURL: rawURL}
 
@@ -365,17 +389,36 @@ func newHTTPZipReaderAt(ctx context.Context, hc *http.Client, rawURL string, dec
 	return r, nil
 }
 
-func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, error) {
+type archiveMediaEngineKey struct{}
+
+func (r *httpZipReaderAt) fetchRange(start, end int64) (_ int, _ string, _ []byte, retErr error) {
 	if start < 0 || end < start {
 		return 0, "", nil, fmt.Errorf("invalid range %d-%d", start, end)
 	}
-	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.rawURL, nil)
+	ctx := r.ctx
+	key, _ := ctx.Value(providerMediaCredentialKey{}).(string)
+	defer scrubProviderError(ctx, &retErr, key)
+	if engine, _ := ctx.Value(archiveMediaEngineKey{}).(*Engine); engine != nil {
+		done, err := engine.admitProviderRequest(ctx)
+		if err != nil {
+			return 0, "", nil, err
+		}
+		defer done()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.rawURL, nil)
 	if err != nil {
 		return 0, "", nil, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	req.Header.Set("User-Agent", httpclient.UserAgent())
 	resp, err := r.hc.Do(req)
+	var hostThrottle *torBoxHostThrottle
+	if errors.As(err, &hostThrottle) {
+		return http.StatusTooManyRequests, "", nil, hostThrottle
+	}
+	if errors.Is(err, ErrProviderMediaRefused) {
+		return 0, "", nil, err
+	}
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}

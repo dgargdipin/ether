@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -355,7 +357,19 @@ func (i *instance) serverCollections(w http.ResponseWriter, r *http.Request) {
 		i.collectionUnavailable(w, r, err)
 		return
 	}
-	out := []map[string]any{}
+	// Each library is read on its own and the reads do not depend on one
+	// another, so list them side by side (bounded) and keep the view order.
+	// A server with many filtered or collection libraries otherwise answers
+	// one library after the other, long enough for clients to give up.
+	type libraryEntry struct {
+		id    string
+		view  frontend.View
+		cards []map[string]any
+		total int
+		more  bool
+		err   error
+	}
+	var entries []*libraryEntry
 	for _, view := range views {
 		if view.PluginID != "" || (view.Type != frontend.TypeMovie && view.Type != frontend.TypeShow) {
 			continue
@@ -368,17 +382,32 @@ func (i *instance) serverCollections(w http.ResponseWriter, r *http.Request) {
 		if library != "" && id != library {
 			continue
 		}
-		_, cards, total, more, err := i.libraryCollectionCards(r, v, token, id, view, limit, cursor)
-		if err != nil {
-			i.collectionUnavailable(w, r, err)
+		entries = append(entries, &libraryEntry{id: id, view: view})
+	}
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for _, e := range entries {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(e *libraryEntry) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			_, e.cards, e.total, e.more, e.err = i.libraryCollectionCards(r, v, token, e.id, e.view, limit, cursor)
+		}(e)
+	}
+	wg.Wait()
+	out := []map[string]any{}
+	for _, e := range entries {
+		if e.err != nil {
+			i.collectionUnavailable(w, r, e.err)
 			return
 		}
 		pageCursor := cursor
 		query := r.URL.Query()
-		query.Set("library_id", id)
+		query.Set("library_id", e.id)
 		query.Set("collection_list_path", r.URL.Path)
 		pageCursor.Scope = catalogWindowScope(query, v)
-		out = append(out, map[string]any{"library_id": id, "library_name": view.Name, "total_count": total, "collections": cards, "page": collectionListPage(cards, pageCursor, more)})
+		out = append(out, map[string]any{"library_id": e.id, "library_name": e.view.Name, "total_count": e.total, "collections": e.cards, "page": collectionListPage(e.cards, pageCursor, e.more)})
 	}
 	if library != "" && len(out) == 0 {
 		notFound(w)
@@ -478,7 +507,7 @@ func (i *instance) collectionItems(w http.ResponseWriter, r *http.Request) {
 			i.collectionUnavailable(w, r, err)
 			return
 		}
-		if view.PluginID != "" || (view.Type != frontend.TypeMovie && view.Type != frontend.TypeShow) {
+		if view.PluginID != "" || (!key.IsHomeNetwork() && view.Type != frontend.TypeMovie && view.Type != frontend.TypeShow) {
 			notFound(w)
 			return
 		}
@@ -492,7 +521,7 @@ func (i *instance) collectionItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	scope := fmt.Sprintf("%d:%t:%s:%s:%t", v.ID, personal, viewID, key, catalog)
+	scope := fmt.Sprintf("%d:%t:%s:%s:%t:%s:%s:%s", v.ID, personal, viewID, key, catalog, q.Get("sort"), q.Get("order"), q.Get("type"))
 	cursor := collectionCursor{Scope: scope, After: -1}
 	if raw := q.Get("cursor"); raw != "" {
 		b, err := base64.RawURLEncoding.DecodeString(raw)
@@ -505,7 +534,37 @@ func (i *instance) collectionItems(w http.ResponseWriter, r *http.Request) {
 	var col frontend.Collection
 	var titles []frontend.Title
 	var more bool
-	for remaining := limit; remaining > 0; remaining -= 100 {
+	sorted := catalog && (q.Get("sort") != "" || q.Get("type") != "")
+	sortedTotal := 0
+	if sorted {
+		want, err := collectionTypeFilter(q.Get("type"))
+		if err != nil {
+			invalidQuery(w, "type", err.Error())
+			return
+		}
+		all, c, revision, err := i.allCollectionTitles(r, v, reader, key, personal, viewID, want)
+		if err != nil {
+			i.collectionUnavailable(w, r, err)
+			return
+		}
+		if cursor.Offset > 0 && cursor.Revision != revision {
+			invalidQuery(w, "cursor", "collection changed; restart paging")
+			return
+		}
+		all, err = sortCollectionTitles(all, q.Get("sort"), q.Get("order"))
+		if err != nil {
+			invalidQuery(w, "sort", err.Error())
+			return
+		}
+		col, sortedTotal = c, len(all)
+		end := min(len(all), start+limit)
+		if start < end {
+			titles = all[start:end]
+		}
+		more = end < len(all)
+		cursor.Offset, cursor.After, cursor.Revision = end, -1, revision
+	}
+	for remaining := limit; !sorted && remaining > 0; remaining -= 100 {
 		size := min(100, remaining)
 		page, err := reader.CollectionReadItems(r.Context(), v, key, personal, cursor.After, cursor.Offset, size)
 		if err != nil {
@@ -518,7 +577,7 @@ func (i *instance) collectionItems(w http.ResponseWriter, r *http.Request) {
 		}
 		col, more = page.Collection, page.More
 		window := page.Titles
-		if viewID != "" {
+		if viewID != "" && !key.IsHomeNetwork() {
 			visibility, ok := i.host.Experience.(interface {
 				ScheduledVisibility(context.Context, *frontend.Viewer, string, []frontend.Title) (map[frontend.RatingKey]bool, error)
 			})
@@ -577,7 +636,9 @@ func (i *instance) collectionItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := map[string]any{"items": items, "page": info}
-	if catalog {
+	if catalog && sorted {
+		out["window_cursor"], out["total_exact"], out["total"] = "", true, sortedTotal
+	} else if catalog {
 		out["window_cursor"], out["total_exact"] = "", !more && start == 0
 		out["total"] = max(col.ChildCount, start+len(items))
 		if !more && start == 0 {
@@ -585,4 +646,114 @@ func (i *instance) collectionItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reply(w, 200, out)
+}
+
+// allCollectionTitles reads a collection to its end, keeping the titles of the
+// wanted type, so it can be filtered and sorted, which the paged member order
+// cannot do. A partial read is an error: its total and first page would be wrong.
+func (i *instance) allCollectionTitles(r *http.Request, v *frontend.Viewer, reader frontend.CollectionReads, key frontend.RatingKey, personal bool, viewID string, want frontend.MediaType) ([]frontend.Title, frontend.Collection, string, error) {
+	var out []frontend.Title
+	var col frontend.Collection
+	after, offset, revision := int64(-1), 0, ""
+	for {
+		page, err := reader.CollectionReadItems(r.Context(), v, key, personal, after, offset, 100)
+		if err != nil {
+			return nil, col, "", err
+		}
+		if offset > 0 && page.Revision != revision {
+			return nil, col, "", frontend.ErrNotAvailable
+		}
+		col, revision = page.Collection, page.Revision
+		window := page.Titles
+		if want != "" {
+			window = slices.DeleteFunc(slices.Clone(window), func(t frontend.Title) bool { return t.Type != want })
+		}
+		if viewID != "" && len(window) > 0 {
+			visibility, ok := i.host.Experience.(interface {
+				ScheduledVisibility(context.Context, *frontend.Viewer, string, []frontend.Title) (map[frontend.RatingKey]bool, error)
+			})
+			if !ok {
+				return nil, col, "", frontend.ErrNotAvailable
+			}
+			visible, err := visibility.ScheduledVisibility(r.Context(), v, viewID, window)
+			if err != nil {
+				return nil, col, "", err
+			}
+			for _, title := range window {
+				if visible[title.Key] {
+					out = append(out, title)
+				}
+			}
+		} else {
+			out = append(out, window...)
+		}
+		offset += page.Consumed
+		after = page.Next
+		if !page.More {
+			return out, col, revision, nil
+		}
+		if page.Consumed == 0 {
+			return nil, col, "", frontend.ErrNotAvailable
+		}
+	}
+}
+
+// collectionTypeFilter maps a catalog type filter to a media type; empty keeps
+// every type.
+func collectionTypeFilter(kind string) (frontend.MediaType, error) {
+	switch kind {
+	case "":
+		return "", nil
+	case "movie":
+		return frontend.TypeMovie, nil
+	case "series", "show":
+		return frontend.TypeShow, nil
+	}
+	return "", errors.New("unknown catalog media type")
+}
+
+// sortCollectionTitles applies a catalog sort to a collection's members. An
+// empty sort keeps the collection's own order.
+func sortCollectionTitles(titles []frontend.Title, sortKey, order string) ([]frontend.Title, error) {
+	desc := strings.HasPrefix(sortKey, "-")
+	sortKey = strings.TrimPrefix(sortKey, "-")
+	switch order {
+	case "asc":
+		desc = false
+	case "desc":
+		desc = true
+	}
+	var less func(a, b frontend.Title) int
+	switch sortKey {
+	case "":
+		return titles, nil
+	case "title":
+		less = func(a, b frontend.Title) int {
+			return strings.Compare(strings.ToLower(cmpOr(a.SortTitle, a.Title)), strings.ToLower(cmpOr(b.SortTitle, b.Title)))
+		}
+	case "year":
+		less = func(a, b frontend.Title) int { return a.Year - b.Year }
+	case "release_date":
+		less = func(a, b frontend.Title) int { return a.Released.Compare(b.Released) }
+	case "added_at":
+		less = func(a, b frontend.Title) int { return int(a.CatalogAddedAt - b.CatalogAddedAt) }
+	case "runtime":
+		less = func(a, b frontend.Title) int { return int(a.Runtime - b.Runtime) }
+	default:
+		return nil, errors.New("unsupported catalog sort")
+	}
+	slices.SortStableFunc(titles, func(a, b frontend.Title) int {
+		if desc {
+			return less(b, a)
+		}
+		return less(a, b)
+	})
+	return titles, nil
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

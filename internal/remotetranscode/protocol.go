@@ -58,6 +58,7 @@ type Identity struct {
 type Start struct {
 	QualityPinned      bool                 `json:",omitempty"`
 	PMSDASH            bool                 `json:",omitempty"`
+	JoinAudioFragments bool                 `json:",omitempty"`
 	MediaGeneration    string               `json:",omitempty"`
 	Ramp               core.HLSRamp         `json:",omitzero"`
 	Resume             *core.HLSResume      `json:",omitempty"`
@@ -199,73 +200,96 @@ func gatewayURL(raw string) bool {
 func supported(r core.HLSRequest) bool { return SupportsRequest(r, Supported()) }
 
 // SupportsRequest is side-effect-free and shared with placement preflight.
-func SupportsRequest(r core.HLSRequest, c Capabilities) bool {
+func SupportsRequest(r core.HLSRequest, c Capabilities) bool { return UnsupportedReason(r, c) == "" }
+
+// UnsupportedReason names the first rule that keeps r from a remote encoder
+// with capabilities c, or returns "" when r is supported. The names are
+// short, stable log values.
+func UnsupportedReason(r core.HLSRequest, c Capabilities) string {
 	if !transcode.ValidDistributedRamp(r) {
-		return false
+		return "startup ramp"
 	}
 	if r.Resume != nil && (r.Resume.FirstSegment < 0 || r.Resume.FirstSegment > 10000000 || r.Resume.Generation == 0 || r.StartOffset != 0 || r.RecoveryStart != nil || (r.Decision.VideoCopy && !transcode.ValidCopyTimeline(r)) || r.LiveInput || r.Protocol != core.ProtocolHLS && r.Protocol != "") {
-		return false
+		return "resume shape"
 	}
 	var err error
 	c, err = NormalizeCapabilities(c)
 	if err != nil {
-		return false
+		return "remote capabilities"
 	}
 	if r.Info.CopyTimeline != nil && r.Decision.VideoCopy && (!c.CopyTimeline || !transcode.ValidCopyTimeline(r)) {
-		return false
+		return "copy timeline"
 	}
 	if r.Ramp.Version != 0 && !c.AuthoredRamp {
-		return false
+		return "authored ramp"
 	}
 	if r.RecoveryStart != nil && (!c.RecoveryStart || !transcode.ValidRecoveryStartShape(r)) {
-		return false
+		return "recovery start"
 	}
 	if (r.Protocol == core.ProtocolDASH && !c.DASH) || (r.Protocol == core.ProtocolHTTP && !c.HTTP) || (r.Protocol != "" && r.Protocol != core.ProtocolHLS && r.Protocol != core.ProtocolDASH && r.Protocol != core.ProtocolHTTP) {
-		return false
+		return "protocol"
 	}
 	if r.ManifestSessionID != "" || len(r.ReleaseID) > 512 {
-		return false
+		return "session identity"
 	}
-	if r.InputLease != nil || len(r.InputHeaders) > 0 || r.LiveInput || r.CopyTimestamps || len(r.SlateText) > 0 {
-		return false
+	if r.InputLease != nil || len(r.InputHeaders) > 0 {
+		return "local input"
+	}
+	if r.LiveInput {
+		return "live input"
+	}
+	if r.CopyTimestamps {
+		return "copied timestamps"
+	}
+	if len(r.SlateText) > 0 {
+		return "slate"
 	}
 	if !ValidateKeyframes(r.Info) || (len(r.Info.Keyframes) > 0 && !c.Keyframes) {
-		return false
+		return "keyframe index"
 	}
 	if r.SoftSubtitleStream != nil {
 		if !c.SoftSubtitles || r.Protocol == core.ProtocolHTTP || !softSubtitle(r.Info, *r.SoftSubtitleStream) {
-			return false
+			return "soft subtitles"
 		}
 	}
-	b, err := json.Marshal(Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: r.Info.Keyframes, ReleaseID: r.ReleaseID, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, IndependentProof: r.RequireIndependentProof})
+	b, err := json.Marshal(Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: r.Info.Keyframes, ReleaseID: r.ReleaseID, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, JoinAudioFragments: r.JoinAudioFragments, IndependentProof: r.RequireIndependentProof})
 	if err != nil || len(b) > MaxMessage-8192 {
-		return false
+		return "start message size"
 	}
 	decision := r.Decision
 	if decision.SubtitleStream >= 0 {
 		if r.SoftSubtitleStream == nil || *r.SoftSubtitleStream != decision.SubtitleStream {
-			return false
+			return "subtitle selection"
 		}
 		decision.SubtitleStream = -1 // Selection is validated above; retain original DTO on wire/backend.
 	}
-	return validPlan(r.Info, decision, r.StartOffset, r.SegmentDuration)
+	return planReason(r.Info, decision, r.StartOffset, r.SegmentDuration)
 }
-func validPlan(info core.MediaInfo, d core.Decision, offset, segment time.Duration) bool {
+func planReason(info core.MediaInfo, d core.Decision, offset, segment time.Duration) string {
 	if len(info.Streams) > 64 || len(info.Chapters) > 128 || offset < 0 || segment < 0 || segment > time.Minute || info.Duration < 0 {
-		return false
+		return "media shape"
 	}
 	if d.Kind != core.DecisionRemux && d.Kind != core.DecisionTranscode {
-		return false
+		return "decision kind"
 	}
-	if d.BurnSubtitles || d.SubtitleStream >= 0 || len(d.AudioFilters) > 0 || !transcode.SupportsDistributedEnhancement(d.Enhancement) {
-		return false
+	if d.BurnSubtitles {
+		return "burned subtitles"
+	}
+	if d.SubtitleStream >= 0 {
+		return "subtitle selection"
+	}
+	if len(d.AudioFilters) > 0 {
+		return "audio filters"
+	}
+	if !transcode.SupportsDistributedEnhancement(d.Enhancement) {
+		return "video enhancement"
 	}
 	for _, s := range info.Streams {
 		if s.External || s.ExternalURL != "" {
-			return false
+			return "external stream"
 		}
 	}
-	return true
+	return ""
 }
 
 func sameRenewal(a, b Renewal) bool {

@@ -1,10 +1,11 @@
 import { Button, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { ConfigSection } from "../../components/ConfigSection";
 import { SettingsRow } from "../../components/SettingsRow";
 import { ErrorPanel } from "../../components/feedback";
-import { t } from "../../i18n";
-import { api } from "../../lib/api";
+import { t, tx } from "../../i18n";
+import { api, type MaintenanceTask } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { formatDateTime } from "../../lib/format";
 import { MAINTENANCE_WINDOW } from "./schema";
@@ -25,17 +26,45 @@ export function MaintenanceSchedule() {
   );
 }
 
-export function DatabaseMaintenanceTask() {
+export function DatabaseMaintenanceTask({ deferred }: { deferred: boolean }) {
   const status = useAsync(api.maintenanceStatus, []);
-  return <MaintenanceTasks status={status} databaseOnly />;
+  return <MaintenanceTasks status={status} databaseOnly databaseDeferred={deferred} />;
+}
+
+function taskFailure(task: MaintenanceTask) {
+  const provider = task.failureProvider;
+  if (!provider) return task.failure;
+  switch (task.failureCode) {
+    case "key_rejected":
+      return tx("{provider} rejected the key. Check the key in {settings}.", {
+        provider,
+        settings: (
+          <Link to="/metadata/ratings" className="underline">
+            {t("Metadata")} › {t("Ratings")}
+          </Link>
+        ),
+      });
+    case "daily_limit":
+      return t("Daily limit for {provider} reached. Ratings continue at the next run.", {
+        provider,
+      });
+    case "slow_down":
+      return t("{provider} asked Ether to slow down. Ether will try again later.", { provider });
+    case "unavailable":
+      return t("Couldn't get ratings from {provider}. Ether will try again later.", { provider });
+    default:
+      return task.failure;
+  }
 }
 
 function MaintenanceTasks({
   status,
   databaseOnly = false,
+  databaseDeferred = false,
 }: {
   status: ReturnType<typeof useAsync<Awaited<ReturnType<typeof api.maintenanceStatus>>>>;
   databaseOnly?: boolean;
+  databaseDeferred?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   useInterval(() => void status.reload(), 5000);
@@ -94,11 +123,13 @@ function MaintenanceTasks({
               <span className="block">
                 {task.running
                   ? t("Running…")
-                  : task.nextRun
-                    ? t("Next run: {time}", { time: formatDateTime(task.nextRun) })
-                    : t("Schedule off")}
+                  : task.queued
+                    ? t("Waiting")
+                    : task.nextRun
+                      ? t("Next run: {time}", { time: formatDateTime(task.nextRun) })
+                      : t("Schedule off")}
               </span>
-              {task.failure ? <span className="block text-danger">{task.failure}</span> : null}
+              {task.failure ? <span className="block text-danger">{taskFailure(task)}</span> : null}
             </>
           }
           control={
@@ -106,7 +137,10 @@ function MaintenanceTasks({
               size="sm"
               variant="outline"
               disabled={
-                busy || !status.data?.canRun || status.data.tasks.some((row) => row.running)
+                databaseDeferred ||
+                busy ||
+                !status.data?.canRun ||
+                status.data.tasks.some((row) => row.running || row.queued)
               }
               onClick={() => void run(task.id)}
             >

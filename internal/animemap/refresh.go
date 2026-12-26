@@ -7,6 +7,8 @@ import (
 	"maps"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 var feedNames = [feedCount]string{"Fribb", "Anime-Lists XML", "anime-offline-database"}
@@ -48,6 +50,19 @@ func (s *Service) feedConfigs() [feedCount]feedConfig {
 // load refreshes due feeds on demand. One lookup owns the refresh, while
 // concurrent callers wait and cached lookups continue to use the old index.
 func (s *Service) load(ctx context.Context) (*index, error) {
+	if core.KeepWork(ctx) {
+		idx := s.idx.Load()
+		// A current map without primary mappings cannot answer Keep. It
+		// is refreshed under Keep's own retry hour, not left for the TTL.
+		if idx == nil || s.expired(idx) || !keepUsable(idx) {
+			var err error
+			idx, err = s.refreshKeep(ctx, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return s.checkForKeep(ctx, idx)
+	}
 	configs := s.feedConfigs()
 	for {
 		s.mu.Lock()
@@ -60,7 +75,7 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 			anyDue = anyDue || due[i]
 		}
 		if !anyDue {
-			idx := s.idx
+			idx := s.idx.Load()
 			s.mu.Unlock()
 			if idx == nil {
 				return nil, ErrUnavailable
@@ -78,10 +93,10 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 		}
 		done := make(chan struct{})
 		s.loading = done
-		previous, oldIndex, legacy := s.feeds, s.idx, s.legacy
+		previous, oldIndex, legacy := s.feeds, s.idx.Load(), s.legacy
 		s.mu.Unlock()
 
-		next, idx := s.refresh(configs, due, previous, oldIndex, legacy)
+		next, idx := s.refresh(context.Background(), configs, due, previous, oldIndex, legacy)
 		if s.opts.CacheDir != "" && (idx != nil || (oldIndex != nil && !legacy)) {
 			if err := s.writeDiskCache(next); err != nil {
 				s.opts.Logger.Warn("anime id mapping cache write failed", "err", err)
@@ -95,9 +110,10 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 			if oldIndex != nil {
 				idx.generation = oldIndex.generation + 1
 			}
-			s.idx, s.legacy = idx, false
+			s.idx.Store(idx)
+			s.legacy = false
 		}
-		idx = s.idx
+		idx = s.idx.Load()
 		s.loading = nil
 		close(done)
 		s.mu.Unlock()
@@ -108,9 +124,112 @@ func (s *Service) load(ctx context.Context) (*index, error) {
 	}
 }
 
-func (s *Service) refresh(configs [feedCount]feedConfig, due [feedCount]bool, previous [feedCount]feedState, oldIndex *index, legacy bool) ([feedCount]feedState, *index) {
+// checkForKeep marks a current, usable snapshot as checked by Keep. An
+// expired one stays a hint and records a gap.
+func (s *Service) checkForKeep(ctx context.Context, idx *index) (*index, error) {
+	if s.expired(idx) {
+		core.NoteKeepEvidenceGap(ctx)
+	} else if !idx.keepChecked.Load() {
+		if !keepUsable(idx) {
+			core.NoteKeepEvidenceGap(ctx)
+			return nil, ErrUnavailable
+		}
+		idx.keepChecked.Store(true)
+	}
+	return idx, nil
+}
+
+// Cached hits remain usable. A miss is authoritative only on a current map.
+func (s *Service) expired(idx *index) bool {
+	return !s.opts.Now().Before(idx.asOf.Add(s.opts.TTL))
+}
+
+func (s *Service) refreshKeep(ctx context.Context, allowStale bool) (*index, error) {
+	idx, err := s.keepLoad.DoDetached(ctx, struct{}{}, s.loadForKeep)
+	if err != nil {
+		// A cold load may have restored an expired snapshot before the
+		// refresh failed. Only a hit can use it, never a second miss.
+		if allowStale && ctx.Err() == nil {
+			if cached := s.idx.Load(); cached != nil {
+				return cached, nil
+			}
+		}
+		core.NoteKeepEvidenceGap(ctx)
+	}
+	return idx, err
+}
+
+// A Keep fetch must not own the ordinary loading channel or publish
+// per-feed failure deadlines. A concurrent ordinary refresh wins publication.
+func (s *Service) loadForKeep(ctx context.Context) (*index, error) {
+	old := s.idx.Load()
+	if old != nil && !s.expired(old) && keepUsable(old) {
+		return old, nil
+	}
+	// Decode on private state. A Play must never take a lock behind a
+	// Keep disk read, even if the startup warm-up has not yet run.
+	if old == nil && s.opts.CacheDir != "" && !s.keepDiskChecked {
+		s.keepDiskChecked = true
+		disk := &Service{opts: s.opts}
+		disk.loadDiskLocked()
+		if idx := disk.idx.Load(); idx != nil {
+			s.mu.Lock()
+			if s.idx.Load() == nil && s.loading == nil && !s.diskChecked {
+				s.feeds, s.legacy, s.diskChecked = disk.feeds, disk.legacy, true
+				s.idx.Store(idx)
+				old = idx
+			}
+			current := s.idx.Load()
+			s.mu.Unlock()
+			if current != nil && !s.expired(current) && keepUsable(current) {
+				return current, nil
+			}
+			if !s.expired(idx) && keepUsable(idx) {
+				return idx, nil
+			}
+		}
+	}
+	if s.opts.Now().Before(s.keepRetry) {
+		return nil, ErrUnavailable
+	}
+	configs := s.feedConfigs()
+	var due [feedCount]bool
+	for i, c := range configs {
+		due[i] = c.url != ""
+	}
+	next, idx := s.refresh(ctx, configs, due, [feedCount]feedState{}, nil, false)
+	if idx == nil || !keepUsable(idx) || ctx.Err() != nil {
+		s.keepRetry = s.opts.Now().Add(failureBackoff)
+		return nil, ErrUnavailable
+	}
+	s.mu.Lock()
+	if current := s.idx.Load(); current != old || s.loading != nil {
+		s.mu.Unlock()
+		if current != nil && !s.expired(current) && keepUsable(current) {
+			return current, nil
+		}
+		return idx, nil
+	}
+	idx.generation = 1
+	if old != nil {
+		idx.generation = old.generation + 1
+	}
+	s.legacy = false
+	s.feeds = next
+	s.diskChecked = true
+	s.idx.Store(idx)
+	s.mu.Unlock()
+	if s.opts.CacheDir != "" {
+		if err := s.writeDiskCache(next); err != nil {
+			s.opts.Logger.Warn("anime id mapping cache write failed", "err", err)
+		}
+	}
+	return idx, nil
+}
+
+func (s *Service) refresh(parent context.Context, configs [feedCount]feedConfig, due [feedCount]bool, previous [feedCount]feedState, oldIndex *index, legacy bool) ([feedCount]feedState, *index) {
 	// The refresh deadline is shared and independent of the initiating caller.
-	ctx, cancel := context.WithTimeout(context.Background(), s.opts.Timeout)
+	ctx, cancel := context.WithTimeout(parent, s.opts.Timeout)
 	defer cancel()
 	next := previous
 	var (
@@ -176,6 +295,9 @@ func (s *Service) refresh(configs [feedCount]feedConfig, due [feedCount]bool, pr
 			idx = nil
 		}
 	}
+	if idx != nil {
+		idx.asOf = snapshotDate(configs, next)
+	}
 	return next, idx
 }
 
@@ -186,6 +308,24 @@ func feedsChanged(due [feedCount]bool, states [feedCount]feedState) bool {
 		}
 	}
 	return false
+}
+
+// Only a complete snapshot can date a Keep miss. Play can still use
+// the available records when a configured source is missing or failed.
+func snapshotDate(configs [feedCount]feedConfig, feeds [feedCount]feedState) time.Time {
+	asOf := feeds[primaryFeed].lastSuccess
+	for i, feed := range feeds {
+		if configs[i].url == "" {
+			continue
+		}
+		if feed.err != nil || len(feed.records) == 0 {
+			return time.Time{}
+		}
+		if feed.lastSuccess.Before(asOf) {
+			asOf = feed.lastSuccess
+		}
+	}
+	return asOf
 }
 
 func indexFromFeeds(feeds [feedCount]feedState) *index {
@@ -200,11 +340,32 @@ func indexFromFeeds(feeds [feedCount]feedState) *index {
 		}
 		return out
 	}
-	return buildIndex(copyRecords(feeds[primaryFeed].records), copyRecords(feeds[xmlFeed].records), feeds[offlineFeed].records)
+	idx := buildIndex(copyRecords(feeds[primaryFeed].records), copyRecords(feeds[xmlFeed].records), feeds[offlineFeed].records)
+	idx.buildTitleIDs()
+	return idx
 }
 
 func hasMappings(idx *index) bool {
 	return idx != nil && len(idx.shows)+len(idx.movies)+len(idx.tvdbShows)+len(idx.imdbMovies) > 0
+}
+
+// keepUsable reports a dated snapshot with primary mappings, which Keep
+// needs before it trusts a miss. An index never changes, so the scan
+// runs once per index, whatever the answer.
+func keepUsable(idx *index) bool {
+	switch idx.usableState.Load() {
+	case 1:
+		return true
+	case 2:
+		return false
+	}
+	ok := !idx.asOf.IsZero() && hasPrimaryMappings(idx)
+	state := int32(2)
+	if ok {
+		state = 1
+	}
+	idx.usableState.Store(state)
+	return ok
 }
 
 func hasPrimaryMappings(idx *index) bool {

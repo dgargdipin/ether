@@ -606,6 +606,10 @@ func (h *memHost) CacheOpen(context.Context, string) (io.ReadSeekCloser, error) 
 func (h *memHost) CacheDelete(context.Context, string) error {
 	return ErrUnavailable
 }
+func (h *memHost) ReportPlayback(context.Context, FrontendPlaybackReport) error {
+	return ErrUnavailable
+}
+
 func (h *memHost) StreamURL(context.Context, string) (string, error) { return "", ErrUnavailable }
 func (h *memHost) StreamPartURL(context.Context, string, *int) (string, error) {
 	return "", ErrUnavailable

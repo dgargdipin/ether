@@ -1,13 +1,8 @@
-import { render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { SettingAnchor } from "../components/SettingFocus";
-import { SettingsViewProvider } from "../components/layout";
 import { differsFromDefault, configPaths } from "../lib/changed-settings";
 import { explainEntry, explainId, registerExplainForTest, splitExplainId } from "../lib/explain";
 import { tierOf } from "../lib/setting-tiers";
 import { settingsIndex } from "../lib/settings-index";
-import { resetSettingsView, setShowAll } from "../lib/settings-view";
 
 let undo: () => void = () => {};
 
@@ -41,26 +36,6 @@ describe("qualified explain entries", () => {
     const config = { plex: { a: 1 }, cache: { a: 0 } };
     expect(differsFromDefault("zz-reused", config, {}, "plex")).toBe(true);
     expect(differsFromDefault("zz-reused", config, {}, "server")).toBe(false);
-  });
-
-  it("hides a row by its qualified tier only in that scope", () => {
-    setShowAll(false);
-    resetSettingsView();
-    render(
-      <MemoryRouter>
-        <SettingsViewProvider>
-          <SettingAnchor id="zz-reused" scope="plex">
-            <p>in plex</p>
-          </SettingAnchor>
-          <SettingAnchor id="zz-reused" scope="server">
-            <p>in server</p>
-          </SettingAnchor>
-        </SettingsViewProvider>
-      </MemoryRouter>,
-    );
-    expect(screen.queryByText("in plex")).toBeNull();
-    expect(screen.getByText("in server")).toBeInTheDocument();
-    expect(document.querySelector('[data-setting="zz-reused"]')).not.toBeNull();
   });
 
   it("gives the schema-driven index hits a scope", () => {

@@ -10,7 +10,7 @@ import { PluginBrowse } from "../PluginBrowse";
 import { librariesApi, type Library as PluginLibrary, type MediaKind } from "../api";
 import { Link } from "react-router-dom";
 import { CatalogBrowser } from "./Catalog";
-import { Button, Input, Select, cn } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Select, Switch, cn } from "@braedonsaunders/appkit-ui";
 import {
   CheckCircle2,
   Library,
@@ -25,6 +25,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { ActionMenu } from "../../../components/ActionMenu";
 import { Drawer } from "../../../components/Drawer";
 import { Artwork } from "../../../components/Artwork";
 import { Segmented } from "../../../components/fields";
@@ -92,6 +93,8 @@ function previewableVisibilityRules(rules: VisibilityRule[]): {
   const out: VisibilityRule[] = [];
   const indexMap = new Map<number, number>();
   rules.forEach((g, i) => {
+    // Season rules judge seasons, not titles, so they never change the title preview.
+    if (isSeasonRule(g)) return;
     const kept = g.rules.map(pruneIncompleteCondition).filter((c): c is Rule => c !== null);
     if (kept.length > 0) {
       indexMap.set(i, out.length);
@@ -122,6 +125,7 @@ function metaFor(field: RuleField): FieldMeta | undefined {
   if (!base) return undefined;
   if (field === "title") return { ...base, label: t("Specific titles") };
   if (field === "tag") return base;
+  if (field === "seasonNumber" || field === "seasonTitle") return base;
   const extra = [...base.ops, "unknown" as const, "known" as const];
   if (field === "keyword")
     return { ...base, kind: "facet", facet: "keyword", ops: extra, defaultOp: "in" };
@@ -141,16 +145,24 @@ function metaFor(field: RuleField): FieldMeta | undefined {
 
 const blank = (): Rule => ({ field: "genre", op: "in", value: [] });
 
+const SEASON_FIELDS: RuleField[] = ["seasonNumber", "seasonTitle"];
+
+/** Season rules (mediaType "season") hide a show's matching seasons, not titles. */
+export function isSeasonRule(rule: VisibilityRule): boolean {
+  return rule.mediaType === "season";
+}
+
 function actionOf(rule: VisibilityRule) {
   return rule.action === "show" ? "show" : "hide";
 }
 
 export function isShowOnlyRules(rules: VisibilityRule[]): boolean {
-  return rules.length > 0 && rules.every((rule) => actionOf(rule) === "show");
+  const titleRules = rules.filter((rule) => !isSeasonRule(rule));
+  return titleRules.length > 0 && titleRules.every((rule) => actionOf(rule) === "show");
 }
 
 function hideScopeOf(rule: VisibilityRule): "everywhere" | "discovery" | "library" {
-  if (actionOf(rule) !== "hide") return "everywhere";
+  if (actionOf(rule) !== "hide" || isSeasonRule(rule)) return "everywhere";
   if (rule.scope === "discovery") return "discovery";
   if (rule.scope === "library") return "library";
   return "everywhere";
@@ -198,7 +210,9 @@ export function ruleLabel(
         ? t("Movies")
         : rule.mediaType === "show"
           ? t("TV")
-          : "";
+          : rule.mediaType === "season"
+            ? t("Seasons")
+            : "";
   const hideScope = hideScopeOf(rule);
   const scope =
     hideScope === "discovery"
@@ -219,7 +233,9 @@ export function RulesPanel({
   mediaType,
   pluginLibrary,
   sources,
+  specials,
 }: {
+  specials?: { shown: boolean; onChange: (shown: boolean) => void };
   sources?: string[];
   pluginLibrary?: PluginLibrary;
   rules: VisibilityRule[];
@@ -289,7 +305,11 @@ export function RulesPanel({
       )
     : ([...FIELDS, "library"] satisfies RuleField[]);
   const newCondition = (): Rule =>
-    pluginLibrary ? newBrowseCondition("year", pluginLibrary.kind) : blank();
+    pluginLibrary
+      ? newBrowseCondition("year", pluginLibrary.kind)
+      : editingSeason
+        ? { field: "seasonNumber", op: "is", value: 0 }
+        : blank();
   const [browse, setBrowse] = useState<"hidden" | "shown" | null>(null);
   const [browseParams, setBrowseParams] = useState(new URLSearchParams());
   // i18n: memo holds no copy
@@ -341,6 +361,24 @@ export function RulesPanel({
   const commitRules = (next: VisibilityRule[], before = rules, beforeFallback = fallback) => {
     onRules(next, !isShowOnlyRules(before) && isShowOnlyRules(next) ? "hide" : beforeFallback);
   };
+  const addRule = (season: boolean) => {
+    const initial: VisibilityRule = {
+      name: "",
+      action: "hide",
+      mediaType: season ? "season" : (mediaType ?? "mixed"),
+      match: "all",
+      rules: [season ? { field: "seasonNumber", op: "is", value: 0 } : newCondition()],
+    };
+    commitRules([...rules, initial]);
+    setFresh(0);
+    setOpenState({
+      index: rules.length,
+      isNew: true,
+      initial,
+      before: rules,
+      beforeFallback: fallback,
+    });
+  };
   const openExistingRule = (i: number) => {
     const target = rules[i];
     if (!target) return;
@@ -373,6 +411,7 @@ export function RulesPanel({
       openState?.beforeFallback,
     );
   const editing = open != null ? rules[open] : undefined;
+  const editingSeason = editing ? isSeasonRule(editing) : false;
   const closeRuleDrawer = () => {
     if (
       openState?.isNew &&
@@ -424,9 +463,11 @@ export function RulesPanel({
         mediaType={mediaType ?? editing?.mediaType ?? "mixed"}
         region={region}
         allowedFields={
-          hiddenPluginFields.has(pluginFields[rule.field] ?? "")
-            ? [...allowedFields, rule.field]
-            : allowedFields
+          editingSeason
+            ? SEASON_FIELDS
+            : hiddenPluginFields.has(pluginFields[rule.field] ?? "")
+              ? [...allowedFields, rule.field]
+              : allowedFields
         }
         facetLibraryId={pluginLibrary?.id}
         facetFields={pluginFields}
@@ -448,26 +489,6 @@ export function RulesPanel({
     <div className="@container">
       <div className="grid grid-cols-1 gap-6 @3xl:grid-cols-[minmax(0,1fr)_300px]">
         <div className="space-y-4">
-          {inheritedPolicy &&
-          (inheritedRules.length > 0 || inheritedPolicy.visibilityDefault === "hide") ? (
-            <section className="space-y-2 rounded-xl border border-border bg-surface p-4">
-              <div className="flex items-center justify-between">
-                <p className="font-medium">
-                  {inheritedPolicy.name} · {t("Rules")}
-                </p>
-                <Link to={`/libraries/${canonicalId}/rules`}>{t("Edit")}</Link>
-              </div>
-              <ul className="space-y-1 text-sm">
-                {inheritedRules.map((rule, i) => (
-                  <li key={i}>{ruleLabel(rule, mediaType, pluginLibrary?.kind)}</li>
-                ))}
-              </ul>
-              <p className="text-sm text-fg-muted">
-                {t("Titles not matched above")} ·{" "}
-                {inheritedPolicy.visibilityDefault === "hide" ? t("Hide") : t("Show")}
-              </p>
-            </section>
-          ) : null}
           <div
             className={cn(
               "flex items-center rounded-xl border border-border bg-surface px-5 font-semibold",
@@ -489,7 +510,32 @@ export function RulesPanel({
                     "{count} titles in your catalog",
                   )}
           </div>
-          <div className="ml-6 border-l-2 border-border pl-5 space-y-4">
+          {inheritedPolicy &&
+          (inheritedRules.length > 0 || inheritedPolicy.visibilityDefault === "hide") ? (
+            <section className="space-y-2 rounded-xl border border-border bg-surface p-4">
+              <div className="flex items-center justify-between">
+                <p className="font-medium">
+                  {inheritedPolicy.name} · {t("Rules")}
+                </p>
+                <Link
+                  to={`/libraries/${canonicalId}/rules`}
+                  className="max-md:inline-flex max-md:min-h-10 max-md:items-center"
+                >
+                  {t("Edit")}
+                </Link>
+              </div>
+              <ul className="space-y-1 text-sm">
+                {inheritedRules.map((rule, i) => (
+                  <li key={i}>{ruleLabel(rule, mediaType, pluginLibrary?.kind)}</li>
+                ))}
+              </ul>
+              <p className="text-sm text-fg-muted">
+                {t("Titles not matched above")} ·{" "}
+                {inheritedPolicy.visibilityDefault === "hide" ? t("Hide") : t("Show")}
+              </p>
+            </section>
+          ) : null}
+          <div className="ml-2 border-l-2 border-border pl-3 space-y-4 sm:ml-6 sm:pl-5">
             <ArrowDown className="text-fg-muted" size={20} aria-hidden />
             {!pluginLibrary ? (
               <p className="text-sm text-fg-muted">
@@ -533,7 +579,7 @@ export function RulesPanel({
                     </button>
                     <button
                       type="button"
-                      className="col-span-5 min-w-0 flex-1 text-left"
+                      className="col-span-5 min-w-0 flex-1 text-left max-md:min-h-10"
                       onClick={() => openExistingRule(i)}
                     >
                       <span className="block text-sm font-medium sm:truncate">
@@ -583,44 +629,56 @@ export function RulesPanel({
                     >
                       <Pencil size={16} />
                     </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={t("Delete rule {n}", { n: i + 1 })}
-                      onClick={() => {
-                        commitRules(rules.filter((_, n) => n !== i));
-                        setFresh(null);
-                        setOpenState(null);
-                      }}
-                    >
-                      <Trash2 size={16} />
-                    </Button>
+                    <ActionMenu
+                      items={[
+                        {
+                          key: "delete",
+                          label: t("Delete rule {n}", { n: i + 1 }),
+                          icon: Trash2,
+                          danger: true,
+                          onSelect: () => {
+                            commitRules(rules.filter((_, n) => n !== i));
+                            setFresh(null);
+                            setOpenState(null);
+                          },
+                        },
+                      ]}
+                    />
                   </li>
                 );
               })}
             </ol>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={rules.length >= 32}
-              onClick={() => {
-                const initial: VisibilityRule = {
-                  name: "",
-                  action: "hide",
-                  mediaType: mediaType ?? "mixed",
-                  match: "all",
-                  rules: [newCondition()],
-                };
-                const before = rules;
-                const beforeFallback = fallback;
-                commitRules([...rules, initial]);
-                setFresh(0);
-                setOpenState({ index: rules.length, isNew: true, initial, before, beforeFallback });
-              }}
-            >
-              <Plus size={14} />
-              {t("Add rule")}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={rules.length >= 32}
+                onClick={() => addRule(false)}
+              >
+                <Plus size={14} />
+                {t("Add rule")}
+              </Button>
+              {specials ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={rules.length >= 32}
+                  onClick={() => addRule(true)}
+                >
+                  <Plus size={14} />
+                  {t("Add season rule")}
+                </Button>
+              ) : null}
+            </div>
+            {specials ? (
+              <label className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3.5 py-3 text-sm font-medium">
+                {t("Show specials")}
+                <Switch
+                  checked={specials.shown}
+                  onChange={(e) => specials.onChange(e.currentTarget.checked)}
+                />
+              </label>
+            ) : null}
             <div
               className={cn(
                 "space-y-1.5 rounded-xl border border-border px-3.5 py-3",
@@ -771,7 +829,7 @@ export function RulesPanel({
           }
           size="lg"
           footer={
-            <div className="flex w-full justify-end gap-2">
+            <div className="flex w-full flex-wrap justify-end gap-2">
               <Button type="button" variant="outline" size="sm" onClick={cancelRuleDrawer}>
                 {t("Cancel")}
               </Button>
@@ -801,7 +859,7 @@ export function RulesPanel({
                     { value: "hide", label: t("Hide") },
                   ]}
                 />
-                {!mediaType && !pluginLibrary ? (
+                {!editingSeason && !mediaType && !pluginLibrary ? (
                   <Segmented
                     ariaLabel={t("Rule media")}
                     value={editing.mediaType}
@@ -823,7 +881,7 @@ export function RulesPanel({
                   ]}
                 />
               </div>
-              {actionOf(editing) === "hide" ? (
+              {actionOf(editing) === "hide" && !isSeasonRule(editing) ? (
                 <div className="space-y-1">
                   <Select
                     aria-label={t("Where to hide")}
@@ -876,28 +934,30 @@ export function RulesPanel({
                   () => update(open, { rules: editing.rules.filter((_, k) => k !== j) }),
                 ),
               )}
-              <Select
-                aria-label={t("Add condition")}
-                value=""
-                onChange={(e) => {
-                  if (e.target.value)
-                    update(open, {
-                      rules: putRule(
-                        editing.rules,
-                        editing.rules.length,
-                        newBrowseCondition(e.target.value, pluginLibrary?.kind),
-                        editing.match,
-                      ),
-                    });
-                }}
-              >
-                <option value="">{t("More conditions")}</option>
-                {browseFields(pluginLibrary?.kind).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ))}
-              </Select>
+              {!isSeasonRule(editing) ? (
+                <Select
+                  aria-label={t("Add condition")}
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value)
+                      update(open, {
+                        rules: putRule(
+                          editing.rules,
+                          editing.rules.length,
+                          newBrowseCondition(e.target.value, pluginLibrary?.kind),
+                          editing.match,
+                        ),
+                      });
+                  }}
+                >
+                  <option value="">{t("More conditions")}</option>
+                  {browseFields(pluginLibrary?.kind).map(([key, label]) => (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  ))}
+                </Select>
+              ) : null}
               <Button
                 size="sm"
                 variant="outline"

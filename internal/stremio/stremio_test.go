@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -712,4 +713,47 @@ func TestIMDbEpisodeStreamIdentity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKeepLookupOutcomes(t *testing.T) {
+	req := core.SearchRequest{Type: core.TypeEpisode, IDs: core.IDs{IMDB: "tt2560140", TMDB: 1429}, Title: "Attack on Titan", Season: 3, Episode: 15, AbsoluteEpisode: 52, Anime: true, Fresh: true}
+	var failed atomic.Bool
+	failed.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/manifest.json") {
+			fmt.Fprint(w, manifestJSON)
+			return
+		}
+		if failed.Load() {
+			http.Error(w, "unavailable", 500)
+			return
+		}
+		fmt.Fprint(w, `{"streams":[{"title":"Attack on Titan S03E15 1080p WEB-DL","infoHash":"`+hashA+`"}]}`)
+	}))
+	defer srv.Close()
+	svc := NewService(srv.Client())
+	now := time.Unix(1800000000, 0)
+	cfg := config.Indexer{ID: "ad", Name: "Addon", Kind: config.IndexerKindStremio, Protocol: "torrent", URL: srv.URL + "/manifest.json", Enabled: true, UnlimitedDailyLimit: true}
+	c := newznab.New(cfg, nil, newznab.Options{Backend: svc.Backend, Now: func() time.Time { return now }})
+	keep := core.WithKeptBackground(t.Context())
+	// Each anime search tries the season and absolute numbers. Three
+	// searches can reach the default five consecutive failures.
+	for range 3 {
+		if rows, err := c.Search(keep, req); err == nil || len(rows) != 0 {
+			t.Fatal("expected failed lookup", rows, err)
+		}
+	}
+	failed.Store(false)
+	if rows, err := c.Search(keep, req); !errors.Is(err, newznab.ErrIndexerPaused) || len(rows) != 0 {
+		t.Errorf("missed failed lookup: rows=%d err=%v", len(rows), err)
+	}
+	verify := func(ctx context.Context) {
+		t.Helper()
+		if rows, err := c.Search(ctx, req); err != nil || len(rows) != 1 || rows[0].InfoHash != hashA {
+			t.Fatalf("recovery: %v %v", rows, err)
+		}
+	}
+	verify(core.WithExplicitPlay(t.Context()))
+	now = now.Add(2 * time.Minute)
+	verify(keep)
 }

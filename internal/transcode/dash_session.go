@@ -18,13 +18,16 @@ import (
 // dashState is what a DASH session adds to Session: its representations
 // and their current init segments. Guarded by Session.mu.
 type dashState struct {
-	pms      bool // Plex TV manifest shape and buffer requirements
-	reps     []dashRep
-	initURL  string
-	mediaURL string
-	inits    []string // per track: current init segment file in the session dir
-	codecs   []string // per track: codecs read from that init segment
-	mpd      []byte   // cached once every track's codecs are known
+	pms    bool // Plex TV manifest shape and buffer requirements
+	played bool // client has reported playing at least once
+	// joinAudio writes each audio segment as one fragment. Set at creation.
+	joinAudio bool
+	reps      []dashRep
+	initURL   string
+	mediaURL  string
+	inits     []string // per track: current init segment file in the session dir
+	codecs    []string // per track: codecs read from that init segment
+	mpd       []byte   // cached once every track's codecs are known
 }
 
 func newDASHState(reps []dashRep, urls DASHURLs, sessionID string) *dashState {
@@ -118,6 +121,9 @@ func dashDecision(info core.MediaInfo, d core.Decision) core.Decision {
 // The first request waits (bounded) for ffmpeg's init segments so the MPD
 // carries exact codecs strings; until then they are estimated.
 func (s *Session) ServeManifest(w http.ResponseWriter, r *http.Request) {
+	if s.rejectRetiredRepresentation(w) {
+		return
+	}
 	if !s.isDASH() {
 		http.NotFound(w, r)
 		return
@@ -154,16 +160,20 @@ func (s *Session) ServeManifest(w http.ResponseWriter, r *http.Request) {
 			idle := (s.cur == nil || s.cur.finished) && !s.pendingStart && !s.headerRecovering && !s.retryRecovering && !s.skipProbing
 			if idle && !restarted && !complete && (len(s.rungs) <= 1 || s.info.Duration <= 0 || s.liveInput) {
 				restarted = true
-				if err := s.startRunForContextLocked(r.Context(), s.lastReq, s.failures > 0, "dash manifest"); err == nil {
-					idle = false
+				err := s.startRunForContextLocked(r.Context(), s.lastReq, s.failures > 0, "dash manifest")
+				if errors.Is(err, errSoftwareEncoderBusy) {
+					s.mu.Unlock()
+					s.writeMediaStartError(w, "dash manifest", 0, -1, err)
+					return
 				}
+				idle = err != nil
 			}
 			if s.info.Duration <= 0 {
 				complete = complete && s.commonDoneLocked() >= 0
 			}
 			if complete || timedOut || (idle && s.info.Duration > 0) {
 				body = s.renderMPDLocked()
-				if complete && s.info.Duration > 0 {
+				if complete && s.info.Duration > 0 && (!s.velaRungSwitch || len(s.rungs) <= 1) {
 					s.dash.mpd = body
 				}
 			}
@@ -230,11 +240,33 @@ func (s *Session) commonDoneLocked() int {
 
 // renderMPDLocked renders the MPD with the best codecs known.
 func (s *Session) renderMPDLocked() []byte {
-	reps := append([]dashRep(nil), s.dash.reps...)
-	for i := range reps {
-		if c := s.dash.codecs[i]; c != "" {
-			reps[i].Codecs = c
+	filter := s.velaRungSwitch && len(s.rungs) > 1 && !s.liveInput
+	var eligible map[string]bool
+	if filter {
+		eligible = make(map[string]bool)
+		rungs := s.rungsLocked()
+		candidates := rungs[:0]
+		for track, r := range rungs {
+			if !s.failedRungs[s.videoTrackForRung(track)] && s.adaptiveRungAdmittedLocked(track) && s.ladderSpeedAdmittedLocked(track) {
+				candidates = append(candidates, r)
+			}
 		}
+		for _, r := range core.OneEncodePerResolution(candidates) {
+			eligible[r.ID] = true
+		}
+	}
+	reps := make([]dashRep, 0, len(s.dash.reps))
+	for i, rep := range s.dash.reps {
+		if filter && rep.Kind == "video" {
+			track := rungForDashTrack(rep.ID)
+			if track < 0 || track >= len(s.rungs) || !eligible[s.rungs[track].id] {
+				continue
+			}
+		}
+		if c := s.dash.codecs[i]; c != "" {
+			rep.Codecs = c
+		}
+		reps = append(reps, rep)
 	}
 	dur := s.info.Duration
 	if s.plan != nil && s.plan.span > 0 {
@@ -473,9 +505,11 @@ func (s *Session) collectDASH(r *run, exited bool) {
 			continue
 		}
 		file := filepath.Join(dr.dir, fmt.Sprintf("seg-%d-%05d.m4s", sp.t, sp.out.n))
-		if err := writeSegmentFile(file, dr.tracks[sp.mt].init, sp.out.chunks); err != nil {
-			s.log.Warn("assemble DASH segment", "segment", sp.out.n, "rep", sp.t, "err", err)
-			continue
+		if err := s.writeDASHSegment(file, dr.tracks[sp.mt], sp.out.chunks); err != nil {
+			// The slotter already advanced. An assembly failure must enter
+			// run recovery instead of leaving a permanent hole in the MPD.
+			s.failDASHRun(r, fmt.Errorf("assemble DASH segment %d rep %d: %w", sp.out.n, sp.t, err))
+			return
 		}
 		sp.file = file
 		for _, c := range sp.out.chunks {
@@ -692,13 +726,30 @@ func (s *Session) failDASHRun(r *run, err error) {
 	p.Stop()
 }
 
-// writeSegmentFile writes a self-initializing segment to path.
-func writeSegmentFile(path string, init []byte, chunks []fmp4Chunk) error {
+// writeDASHSegment writes a track's self-initializing segment to path, with
+// audio joined into one fragment when the player needs that. Audio that
+// cannot be joined keeps its fragments.
+func (s *Session) writeDASHSegment(path string, tr *dashTrack, chunks []fmp4Chunk) error {
+	if s.dash.joinAudio && tr.info.Handler == "soun" && (len(chunks) > 1 || (len(chunks) == 1 && len(chunks[0].parts) > 2)) {
+		header, media, err := joinFragments(chunks, tr.info)
+		if err == nil {
+			return writeSegmentFile(path, func(w io.Writer) error { return writeJoinedSegment(w, tr.init, header, media) })
+		}
+		if !errors.Is(err, errNotJoinable) {
+			return err
+		}
+		s.log.Debug("audio segment keeps its fragments", "segment", filepath.Base(path), "err", err)
+	}
+	return writeSegmentFile(path, func(w io.Writer) error { return writeSegment(w, tr.init, chunks) })
+}
+
+// writeSegmentFile creates path with what write produces, or not at all.
+func writeSegmentFile(path string, write func(io.Writer) error) error {
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
-	if err := writeSegment(f, init, chunks); err != nil {
+	if err := write(f); err != nil {
 		f.Close()
 		_ = os.Remove(path)
 		return err

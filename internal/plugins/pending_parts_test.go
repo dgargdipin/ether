@@ -159,6 +159,33 @@ func TestHostStreamPartURL(t *testing.T) {
 	if _, err := h.StreamURLWithOptions(viewerCtx, "pk:recording:trk-1", StreamURLOptions{Source: "pdf"}); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("StreamURLWithOptions without options backend = %v, want ErrUnavailable", err)
 	}
+
+	env.m.SetKindBackends(KindBackends{
+		ReportPlayback: func(ctx context.Context, pluginID string, viewerID int64, report FrontendPlaybackReport) error {
+			key, _ := AdapterKeyFromContext(ctx)
+			if pluginID != rec.ID || viewerID != 9 || key != "feed" || report.DeviceName != "Sample player" {
+				t.Fatalf("report scope: plugin=%q viewer=%d adapter=%q device=%q", pluginID, viewerID, key, report.DeviceName)
+			}
+			return nil
+		},
+	})
+	position := int64(0)
+	report := FrontendPlaybackReport{StreamURL: u, ItemRef: gotItem, State: "playing", PositionMS: &position, DeviceName: " Sample player "}
+	for _, ctx := range []context.Context{viewerCtx, WithCallContext(ctx, "/ether/v1/frontend/feed/progress", ""), WithCallContext(viewerCtx, "/ether/v1/screens/hub/source", "")} {
+		if err := h.ReportPlayback(ctx, report); !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("report outside viewer adapter route: %v", err)
+		}
+	}
+	reportCtx := WithCallContext(viewerCtx, "/ether/v1/frontend/feed/progress", "")
+	if err := h.ReportPlayback(reportCtx, report); err != nil {
+		t.Fatal(err)
+	}
+	report.PositionMS = nil
+	var invalid *ValidationError
+	if err := h.ReportPlayback(reportCtx, report); !errors.As(err, &invalid) {
+		t.Fatalf("missing position: %v", err)
+	}
+
 }
 
 func TestPendingSourceJobIdentityAndHostedStreamURLOptions(t *testing.T) {
@@ -267,7 +294,7 @@ func TestPendingSourceJobIdentityAndHostedStreamURLOptions(t *testing.T) {
     var a = ether.frontend.streamURL("pk:recording:book-1").url;
     var b = ether.frontend.streamURL("pk:recording:book-1", 1).url;
     var c = ether.frontend.streamURL("pk:recording:book-1", { source: "pdf" }).url;
-    var d = ether.frontend.streamURL("pk:recording:book-1", { partIndex: 2, source: "epub", fallback: true, wait: { maxSeconds: 1200 } }).url;
+    var d = ether.frontend.streamURL("pk:recording:book-1", { partIndex: 2, source: "epub", fallback: true, deviceName: "Sample player", wait: { maxSeconds: 1200 } }).url;
     return { status: 200, body: { a: a, b: b, c: c, d: d } };
   }
   if (req.path === "/ether/v1/frontend/feed/bad-unknown") {
@@ -307,7 +334,7 @@ func TestPendingSourceJobIdentityAndHostedStreamURLOptions(t *testing.T) {
 	if gotCalls[2].PartIndex != nil || gotCalls[2].Source != "pdf" {
 		t.Fatalf("call 2 = %+v, want source=pdf", gotCalls[2])
 	}
-	if gotCalls[3].PartIndex == nil || *gotCalls[3].PartIndex != 2 || gotCalls[3].Source != "epub" || !gotCalls[3].Fallback || gotCalls[3].Wait == nil || gotCalls[3].Wait.MaxSeconds != 1200 {
+	if gotCalls[3].PartIndex == nil || *gotCalls[3].PartIndex != 2 || gotCalls[3].Source != "epub" || !gotCalls[3].Fallback || gotCalls[3].Wait == nil || gotCalls[3].Wait.MaxSeconds != 1200 || gotCalls[3].DeviceName != "Sample player" {
 		t.Fatalf("call 3 = %+v, want partIndex=2 source=epub wait=1200", gotCalls[3])
 	}
 	for _, badPath := range []string{"/ether/v1/frontend/feed/bad-unknown", "/ether/v1/frontend/feed/bad-blank"} {

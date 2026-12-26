@@ -191,7 +191,10 @@ function stubDrawerApi(detail: PluginDetail, overview: PluginLiveEventsOverview)
     }
     if (url.includes("/ether/api/plugins/org.example.events/live-events")) {
       if (!url.includes("stream=1")) overviewCalls += 1;
-      return jsonResp(overview);
+      const params = new URL(url, "http://localhost").searchParams;
+      const limit = Number(params.get("limit") ?? 12);
+      const shown = params.get("allLive") === "1" ? Math.max(limit, overview.liveCount) : limit;
+      return jsonResp({ ...overview, events: overview.events.slice(0, shown) });
     }
     if (url.includes("/ether/api/plugins/org.example.events/calls")) {
       return jsonResp({ calls: [] });
@@ -274,6 +277,50 @@ describe("Plugin Overview for live events and screens", () => {
 
     // Contribution tab for live_events is present.
     expect(screen.getByRole("tab", { name: "Live events" })).toBeInTheDocument();
+  });
+
+  it("shows all live events and opens the watch target after the first twelve", async () => {
+    const detail = makeLiveEventsDetail();
+    const events: PluginLiveEventsOverview["events"] = Array.from({ length: 22 }, (_, i) => ({
+      id: `ev-live-${i + 1}`,
+      feed: "main",
+      title: `Live game ${i + 1}`,
+      league: { id: "alpha", name: "Alpha Circuit" },
+      status: { state: "in" },
+      start: new Date().toISOString(),
+      competitors: [],
+      watchCount: 0,
+    }));
+    const playable = events[21]!;
+    playable.watchCount = 1;
+    playable.watch = [{ kind: "channel", name: "Live Sports", live: true, available: true }];
+    const api = stubDrawerApi(
+      detail,
+      makeOverviewResponse({ events, totalEvents: 22, liveCount: 22, upcomingCount: 0 }),
+    );
+
+    render(
+      <MemoryRouter>
+        <InstalledPluginDrawer
+          pluginId={detail.id}
+          onClose={() => {}}
+          onChanged={() => {}}
+          onRemoved={() => {}}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("22 live")).toBeInTheDocument();
+    const lastGame = screen.getByText("Live game 22").closest("li")!;
+    const list = lastGame.parentElement!;
+    expect(within(list).getAllByRole("listitem")).toHaveLength(22);
+    expect(within(list).getAllByText("0 watch targets")).toHaveLength(21);
+    fireEvent.click(within(lastGame).getByRole("button", { name: "1 watch target" }));
+    expect(within(lastGame).getByText("Live Sports")).toBeInTheDocument();
+    expect(api.spy).toHaveBeenCalledWith(
+      "/ether/api/plugins/org.example.events/live-events?allLive=1",
+      expect.objectContaining({ method: "POST" }),
+    );
   });
 
   it("shows feed health through the existing ProblemCard when polling fails and updates on retry", async () => {

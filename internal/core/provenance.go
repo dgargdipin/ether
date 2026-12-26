@@ -7,6 +7,7 @@ import "time"
 const (
 	CacheCausePlaying      = "playing"
 	CacheCausePaused       = "paused"
+	CacheCausePlayed       = "played"
 	CacheCauseUnfinished   = "unfinished"
 	CacheCauseOwnerPin     = "owner-pin"
 	CacheCauseShelf        = "shelf"

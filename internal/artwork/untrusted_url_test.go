@@ -75,4 +75,18 @@ func TestBlockedArtworkIsLoggedOnceAndNotNegativeCached(t *testing.T) {
 	if requests.Load() != 1 {
 		t.Fatalf("trusted artwork requests = %d, want 1", requests.Load())
 	}
+
+	// A listed host works too. What it loaded is not for anybody without the grant.
+	listed := safefetch.WithTrustedHosts(context.Background(), []string{strings.TrimPrefix(srv.URL, "http://")})
+	if _, _, err := images.GetUntrustedURL(listed, second); err != nil {
+		t.Fatalf("artwork from a listed host: %v", err)
+	}
+	if _, _, err := images.GetUntrustedURL(context.Background(), second); err == nil {
+		t.Fatal("artwork from a listed host was served without the grant")
+	}
+	if ctx, ok := safefetch.CopyTrustFor(context.Background(), listed, second); !ok {
+		t.Fatal("a later refresh in the background loses the grant")
+	} else if _, ok := safefetch.CopyTrustFor(context.Background(), ctx, "http://192.168.1.71/two.svg"); ok {
+		t.Fatal("the grant covers another host")
+	}
 }

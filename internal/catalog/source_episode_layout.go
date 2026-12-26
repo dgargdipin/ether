@@ -76,7 +76,8 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 	 FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
  LEFT JOIN catalog_episode_release evidence ON evidence.key=t.key
- WHERE t.show_key=? AND t.type='episode' AND t.key<5000000000000000 ORDER BY t.season,t.episode,t.key`, show.Key)
+ WHERE t.show_key=? AND t.type='episode' AND t.key<5000000000000000 AND `+c.canonicalEpisodeMembership("t", "?")+
+			` ORDER BY t.season,t.episode,t.key`, show.Key, show.Key)
 		if err != nil {
 			return out, false, err
 		}
@@ -280,6 +281,10 @@ func (c *Catalog) EpisodeMatchRanges(ctx context.Context, from, to core.RatingKe
 	if err != nil {
 		return nil, err
 	}
+	return appendEpisodeMatchRanges(out, old, next), nil
+}
+
+func appendEpisodeMatchRanges(out []core.TitleKeyRange, old, next EpisodeLayout) []core.TitleKeyRange {
 	appendPair := func(a, b core.RatingKey) {
 		if a != 0 && b != 0 && a != b {
 			out = append(out, core.TitleKeyRange{First: int64(a), Last: int64(a), Delta: int64(b - a)})
@@ -317,7 +322,7 @@ func (c *Catalog) EpisodeMatchRanges(ctx context.Context, from, to core.RatingKe
 		}
 	}
 	sort.Slice(out[1:], func(i, j int) bool { return out[i+1].First < out[j+1].First })
-	return out, nil
+	return out
 }
 
 // HydrateEpisodeLayout loads the selected layout on explicit use, including
@@ -339,7 +344,7 @@ func (c *Catalog) HydrateEpisodeLayout(ctx context.Context, show core.RatingKey)
 		if err != nil {
 			return EpisodeLayout{}, err
 		}
-		if err := c.loadSeasons(ctx, t.IDs.TMDB, seasons); err != nil {
+		if _, err := c.loadSeasons(ctx, t.IDs.TMDB, seasons); err != nil {
 			return EpisodeLayout{}, err
 		}
 	} else {
@@ -402,4 +407,73 @@ func (c *Catalog) ResolveEpisodeAt(ctx context.Context, show core.RatingKey, sea
 		return EpisodeCoordinate{}, err
 	}
 	return EpisodeCoordinate{Key: t.Key, ParentKey: t.ParentKey, IDs: t.IDs, Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, AirDate: t.EpisodeAirDate}, nil
+}
+
+// BroadcastEpisodes reads the selected order's local schedule within two days
+// of the requested episode, covering both neighbouring windows of a dated release.
+func (c *Catalog) BroadcastEpisodes(ctx context.Context, req core.SearchRequest) map[string][]core.EpisodeNumber {
+	day := req.Released.UTC()
+	start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
+	lo, hi := start.AddDate(0, 0, -2), start.AddDate(0, 0, 3)
+	show, err := c.storedTitle(ctx, req.ArrTitleKey)
+	if err != nil || req.ArrTitleKey.Kind() != core.KindShow {
+		return nil
+	}
+	effective, err := c.effectiveEpisodeOrder(ctx, show)
+	if err != nil {
+		return nil
+	}
+	if !providerLayout(show, effective.Order) {
+		dates, err := c.canonicalBroadcastWindow(ctx, show.Key, lo, hi)
+		if err != nil {
+			return nil
+		}
+		if len(dates) > 0 {
+			return dates
+		}
+		// Keep the distinction between an empty date window and an absent
+		// schedule. Only the latter returns nil and disallows date drift.
+	}
+	layout, ok, err := c.readEpisodeLayout(ctx, show, effective.Order)
+	if err != nil || !ok {
+		return nil
+	}
+	dates := make(map[string][]core.EpisodeNumber)
+	for _, ep := range layout.Episodes {
+		if ep.AirDate.Before(lo) || !ep.AirDate.Before(hi) {
+			continue
+		}
+		date := ep.AirDate.UTC().Format(time.DateOnly)
+		dates[date] = append(dates[date], core.EpisodeNumber{Season: ep.Season, Episode: ep.Episode})
+	}
+	return dates
+}
+
+// canonicalBroadcastWindow reads only the dates and coordinates considered
+// by broadcast matching. It avoids computing absolute numbers and reading
+// the rest of the show's episode history on the play path.
+func (c *Catalog) canonicalBroadcastWindow(ctx context.Context, show core.RatingKey, lo, hi time.Time) (map[string][]core.EpisodeNumber, error) {
+	rows, err := c.db.QueryContext(ctx, `SELECT t.season,t.episode,`+episodeAirStampSQL+`
+ FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
+ LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
+ LEFT JOIN catalog_episode_release e ON e.key=t.key
+ WHERE t.show_key=? AND t.type='episode' AND t.key<5000000000000000
+ AND `+episodeAirStampSQL+`>=? AND `+episodeAirStampSQL+`<? ORDER BY t.season,t.episode,t.key`, show, lo.Unix(), hi.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	dates := make(map[string][]core.EpisodeNumber)
+	for rows.Next() {
+		var number core.EpisodeNumber
+		var stamp int64
+		if err := rows.Scan(&number.Season, &number.Episode, &stamp); err != nil {
+			return nil, err
+		}
+		if stamp != 0 {
+			date := time.Unix(stamp, 0).UTC().Format(time.DateOnly)
+			dates[date] = append(dates[date], number)
+		}
+	}
+	return dates, rows.Err()
 }

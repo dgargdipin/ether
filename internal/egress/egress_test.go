@@ -258,3 +258,52 @@ func TestOperatorCredentialProxySelection(t *testing.T) {
 		t.Fatalf("operator inherited ambient proxy with owner policy disabled: %v, %v", proxy, err)
 	}
 }
+
+func TestPluginSourceRouteSelection(t *testing.T) {
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	proxyURL := &url.URL{Scheme: "socks5h", Host: "proxy.example:1080"}
+	for _, tc := range []struct {
+		name    string
+		source  Capability
+		policy  Policy
+		proxied bool
+		fails   bool
+	}{
+		{name: "debrid cache hint", source: CapDebrid, policy: Policy{Debrid: true}, proxied: true},
+		{name: "plugin indexer", source: CapIndexers, policy: Policy{Indexers: true}, proxied: true},
+		{name: "Usenet source", source: CapUsenet, policy: Policy{Usenet: true}, proxied: true},
+		{name: "existing Stremio route", source: CapDebrid, policy: Policy{Stremio: true}, proxied: true},
+		{name: "unrelated source", source: CapIndexers, policy: Policy{Debrid: true}},
+		{name: "explicit bypass", source: CapDebrid, policy: Policy{Debrid: true, Bypass: []string{"source.example"}}},
+		{name: "missing proxy", source: CapDebrid, policy: Policy{Debrid: true}, fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.policy
+			p.Enabled = true
+			if !tc.fails {
+				p.Proxy = proxyURL
+			}
+			req := httptest.NewRequest(http.MethodPost, "https://source.example/cache", nil)
+			req = req.WithContext(WithPluginSourceRoute(req.Context(), tc.source))
+			for _, selectProxy := range []func(Capability, *http.Request) (*url.URL, error){
+				func(cap Capability, req *http.Request) (*url.URL, error) {
+					return p.selectProxy(req, cap)
+				},
+				p.ExplicitProxy,
+			} {
+				got, err := selectProxy(CapPlugins, req)
+				if errors.Is(err, ErrNotConfigured) != tc.fails || (err != nil && !tc.fails) {
+					t.Fatalf("proxy route error = %v, want missing proxy %v", err, tc.fails)
+				}
+				var want *url.URL
+				if tc.proxied {
+					want = proxyURL
+				}
+				if got != want {
+					t.Fatalf("proxy = %v, want %v", got, want)
+				}
+			}
+		})
+	}
+}

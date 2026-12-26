@@ -20,6 +20,7 @@ func TestSearchNamesakeIdentity(t *testing.T) {
 	for i, k := range keys {
 		title := fightClub
 		title.Key, title.Title, title.Year = k, "The Mummy", years[i]
+		title.IDs = core.IDs{TMDB: k.TMDB()}
 		f.catalog.titles[k] = title
 		if err := storeVerifiedGUID(f.srv.runtimeDB(), k, guids[i], int64(k.TMDB()), title.Title, years[i]); err != nil {
 			t.Fatal(err)

@@ -195,3 +195,24 @@ func TestSteadyAllocationFavoursFlakySources(t *testing.T) {
 		t.Fatalf("clean source refused with two free slots: %q", got)
 	}
 }
+
+func TestSteadyLadderResumesParkedSourceAtLiveEdge(t *testing.T) {
+	l := newSteadyLadder()
+	now := time.Unix(100, 0)
+	l.opened("primary", now)
+	l.failed("primary", errSteadyChangeStorm, false, true, []string{"primary"}, now)
+	if !l.resume("primary", now, true) {
+		t.Fatal("recovered input stayed parked")
+	}
+	if id, edge, ok, _ := l.choose([]string{"primary"}, now); !ok || id != "primary" || !edge {
+		t.Fatalf("resumed source = %q live edge = %v usable = %v", id, edge, ok)
+	}
+	l.failed("primary", errSteadyChangeStorm, false, true, []string{"primary"}, now)
+	if l.resume("primary", now, true) {
+		t.Fatal("connected tap got a second immediate probe without evidence of recovery")
+	}
+	l.resume("primary", now, false)
+	if !l.resume("primary", now, true) {
+		t.Fatal("reconnected input stayed parked")
+	}
+}

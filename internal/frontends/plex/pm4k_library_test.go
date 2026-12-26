@@ -3,6 +3,7 @@ package plex
 import (
 	"encoding/xml"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -55,5 +56,94 @@ func TestPM4KLibrarySlashCompatibility(t *testing.T) {
 	}
 	if rec := f.get(t, "/library/sections/2/all", "X-Plex-Token", friendToken); rec.Code != http.StatusNotFound {
 		t.Errorf("restricted section: got %d, want 404", rec.Code)
+	}
+}
+
+func TestPM4KCollectionReloadPreservesHubURL(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	key := core.SmartKey(156)
+	f.cols.cols[key] = core.Collection{Key: key, Title: "Dramas", Kind: "smart", Type: core.TypeMovie, ChildCount: 1}
+	f.cols.items[key] = []core.Title{fightClub}
+	path := "/library/collections/" + key.String() + "/children?X-Plex-Container-Start=0&X-Plex-Container-Size=10"
+	for _, product := range []string{"PM4K", "Plex for Kodi", "Plex Web"} {
+		t.Run(product, func(t *testing.T) {
+			rec := f.get(t, path, "X-Plex-Product", product)
+			var page struct {
+				Key   *string `xml:"key,attr"`
+				Video []struct {
+					Key string `xml:"ratingKey,attr"`
+				} `xml:"Video"`
+			}
+			if err := xml.Unmarshal(rec.Body.Bytes(), &page); err != nil || rec.Code != 200 || len(page.Video) != 1 || page.Video[0].Key != fightClub.Key.String() {
+				t.Fatalf("collection reload: %v %d %s", err, rec.Code, rec.Body.String())
+			}
+			if product == "Plex Web" {
+				if page.Key == nil || *page.Key != key.String() {
+					t.Fatal("expected numeric collection key")
+				}
+			} else if page.Key != nil {
+				t.Fatalf("reload would overwrite the hub URL with %q", *page.Key)
+			}
+		})
+	}
+}
+
+func TestPM4KHomeCollectionPaging(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	var rows []core.Hub
+	for _, n := range []int64{155, 156} {
+		key := core.SmartKey(n)
+		id := "collection." + strconv.FormatInt(n, 10)
+		f.cols.cols[key] = core.Collection{Key: key, Title: id, Type: core.TypeMovie, Kind: "smart", ChildCount: 2}
+		f.cols.items[key] = []core.Title{fightClub, alien}
+		rows = append(rows, core.Hub{ID: id, Title: id, Key: key, Type: core.TypeMovie, Items: f.cols.items[key]})
+	}
+	f.srv.setRecommender(&fakeRecommender{home: rows})
+	get := func(path string) []byte {
+		t.Helper()
+		rec := f.get(t, path, "X-Plex-Product", "PM4K")
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d", path, rec.Code)
+		}
+		return rec.Body.Bytes()
+	}
+	var home struct {
+		Hubs []struct {
+			ID    string `xml:"hubIdentifier,attr"`
+			Key   string `xml:"key,attr"`
+			Size  int    `xml:"size,attr"`
+			Total int    `xml:"totalSize,attr"`
+			More  bool   `xml:"more,attr"`
+		} `xml:"Hub"`
+	}
+	if err := xml.Unmarshal(get("/hubs?count=1"), &home); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, h := range home.Hubs {
+		if !strings.HasPrefix(h.ID, "collection.") {
+			continue
+		}
+		seen[h.ID[:strings.LastIndexByte(h.ID, '.')]] = true
+		if h.Size != 1 || h.Total != 2 || !h.More || !strings.Contains(h.Key, "?etherShelf=") {
+			t.Fatalf("bad collection window: %+v", h)
+		}
+		for i, want := range []core.Title{fightClub, alien} {
+			var page struct {
+				Key   *string `xml:"key,attr"`
+				Video []struct {
+					Key string `xml:"ratingKey,attr"`
+				} `xml:"Video"`
+			}
+			body := get(h.Key + "&X-Plex-Container-Size=1&X-Plex-Container-Start=" + strconv.Itoa(i))
+			if err := xml.Unmarshal(body, &page); err != nil || page.Key != nil || len(page.Video) != 1 || page.Video[0].Key != want.Key.String() {
+				t.Fatalf("page %d: %v %s", i, err, body)
+			}
+		}
+	}
+	if !seen["collection.155"] || !seen["collection.156"] {
+		t.Fatalf("PM4K refresh identifiers: %v", seen)
 	}
 }

@@ -20,6 +20,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	_ "github.com/braedonsaunders/ether/internal/libraries" // registers libraries_catalogue_members
+	"github.com/braedonsaunders/ether/internal/livestat"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -1131,7 +1132,7 @@ func (s *heapSampler) Stop() int64 {
 }
 
 func fileSize(path string) int64 {
-	fi, err := os.Stat(path)
+	fi, err := livestat.Stat(path)
 	if err != nil {
 		return 0
 	}

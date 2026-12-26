@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -101,12 +102,20 @@ func TestVelaDetailBoundedQueries(t *testing.T) {
 			}
 			// The HTTP fixture has no editions port. Exercise background ranking
 			// separately without exposing the offline resolver to app startup's
-			// asynchronous add-on config reapply.
+			// asynchronous add-on config reapply. The bubble gets its own
+			// database: the running App's workers write a.db from outside the
+			// bubble, and a writer outside a synctest bubble must never hand the
+			// SQLite write gate to a waiter inside it.
+			rankDB := store.OpenTest(t)
+			if store.DialectOf(rankDB) == store.Postgres {
+				// A driver timer created under virtual time must also close there.
+				rankDB.SetMaxIdleConns(0)
+			}
 			synctest.Test(t, func(t *testing.T) {
 				ctx := t.Context()
 				cfg := a.cfg.Read()
 				cfg.Resolver.HardSubtitles = "exclude"
-				svc := resolver.New(detailQueryIndexer{releases}, nil, a.db, cfg, resolver.Options{})
+				svc := resolver.New(detailQueryIndexer{releases}, nil, rankDB, cfg, resolver.Options{})
 				defer svc.Close()
 				if err := svc.RememberSubtitleVerdict(ctx, "blocked", true); err != nil {
 					t.Fatal(err)

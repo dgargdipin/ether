@@ -259,8 +259,10 @@ export function LiveFields({
         const changed: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(next)) {
           if (JSON.stringify(v) === JSON.stringify(value[k])) continue;
-          changed[k] = v;
-          if (v !== REDACTED) form.set(k, v);
+          // A relay field is edited live, so its presence marker cannot restore an overwritten input.
+          const draft = v === REDACTED ? "" : v;
+          changed[k] = draft;
+          form.set(k, draft);
         }
         if (Object.keys(changed).length) onTouched({ ...touched, ...changed });
       }}

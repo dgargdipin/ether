@@ -204,25 +204,21 @@ func NewSource(cacheDir string, settings func() (key, language string)) *Client 
 
 // NewConfigSource resolves key provenance with the key on every request.
 func NewConfigSource(cacheDir string, settings func() (savedKey, language string)) *Client {
-	return NewSwitchableSource(cacheDir, func() (string, string, bool) {
+	return NewCatalogSource(cacheDir, func() config.Catalog {
 		saved, language := settings()
-		return saved, language, true
+		return config.Catalog{TVDBKey: saved, Language: language}
 	})
 }
 
-// NewSwitchableSource supports pausing the source while retaining its key.
-func NewSwitchableSource(cacheDir string, settings func() (savedKey, language string, enabled bool)) *Client {
+// NewCatalogSource reads the owner's catalogue settings on every request, so
+// turning TheTVDB off pauses it while keeping the saved key, and the key a
+// build carries applies only once the owner has turned TheTVDB on.
+func NewCatalogSource(cacheDir string, settings func() config.Catalog) *Client {
 	c := NewSource(cacheDir, func() (string, string) {
-		key, language, _ := settings()
-		return key, language
+		cfg := settings()
+		return cfg.TVDBKey, cfg.Language
 	})
-	c.resolve = func() (string, bool) {
-		saved, _, enabled := settings()
-		if !enabled && EnvKey() == "" {
-			return "", false
-		}
-		return ResolveCredential(saved)
-	}
+	c.resolve = func() (string, bool) { return ResolveCredential(settings()) }
 	return c
 }
 

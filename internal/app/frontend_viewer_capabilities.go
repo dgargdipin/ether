@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	experiencepkg "github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safety"
@@ -37,8 +39,21 @@ func (a *App) viewerCapabilities(local *identity.Local, experience frontend.Expe
 			remote := !a.playbackLAN(ip)
 			out.PeerRemote = &remote
 		}
+		page, _ := ctx.Value(managedViewerPoliciesKey{}).(managedViewerPolicies)
+		row, batched := page.rows[v.ID]
 		if a.safety != nil {
-			p, err := a.safety.FreshPolicy(ctx, v.ID)
+			var p safety.Policy
+			var err error
+			if batched {
+				if row.safety.Valid {
+					err = json.Unmarshal([]byte(row.safety.String), &p)
+					if err == nil {
+						err = p.Validate()
+					}
+				}
+			} else {
+				p, err = a.safety.FreshPolicy(ctx, v.ID)
+			}
 			if err != nil {
 				return out, err
 			}
@@ -47,9 +62,12 @@ func (a *App) viewerCapabilities(local *identity.Local, experience frontend.Expe
 			out.Bedtime = safety.PolicyBedtime(p)
 			state := safety.PlaybackTimeState(v, p, time.Now())
 			out.BedtimeState = &state
-			revision, err := viewerpolicy.Read(ctx, a.db)
-			if err != nil {
-				return out, err
+			revision := page.revision
+			if !batched {
+				revision, err = viewerpolicy.Read(ctx, a.db)
+				if err != nil {
+					return out, err
+				}
 			}
 			out.PolicyRevision = revision
 			can := a.safety.CanPlay(v, true, time.Now())
@@ -78,17 +96,25 @@ func (a *App) viewerCapabilities(local *identity.Local, experience frontend.Expe
 
 		if a.livetv != nil {
 			out.CanManageLiveTV = &owner
-			if p, e := a.livetv.Policy(ctx, v.ID); e == nil {
+			if batched {
+				var p livetv.Policy
+				if !row.liveTV.Valid || json.Unmarshal([]byte(row.liveTV.String), &p) == nil {
+					allowed := page.hasTV && !p.Disabled
+					out.CanUseLiveTV = &allowed
+				}
+			} else if p, e := a.livetv.Policy(ctx, v.ID); e == nil {
 				allowed := a.livetv.Enabled() && !p.Disabled
 				out.CanUseLiveTV = &allowed
 			}
 		}
 		if local != nil {
-			if has, e := local.HasPassword(ctx, v.ID); e == nil {
+			if batched {
+				out.HasLocalPassword = &row.password
+			} else if has, e := local.HasPassword(ctx, v.ID); e == nil {
 				out.HasLocalPassword = &has
 			}
 		}
-		if experience != nil {
+		if experience != nil && !batched {
 			if views, e := experience.Views(ctx, v); e == nil {
 				if views == nil {
 					views = []frontend.View{}

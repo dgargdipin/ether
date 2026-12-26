@@ -33,14 +33,17 @@ export function ActivitySearch({
   return (
     <div className={cn("relative", className)}>
       <Search
-        className="pointer-events-none absolute start-2.5 top-2 text-fg-subtle"
+        className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-fg-subtle"
         size={16}
         aria-hidden
       />
       <Input
         ref={input}
         type="search"
-        className={cn("h-8 ps-9 [&::-webkit-search-cancel-button]:hidden", draft ? "pe-9" : "pe-3")}
+        className={cn(
+          "h-8 ps-9 max-md:h-10 [&::-webkit-search-cancel-button]:hidden",
+          draft ? "pe-9 max-md:pe-10" : "pe-3",
+        )}
         aria-label={label}
         placeholder={placeholder}
         value={draft}
@@ -52,7 +55,7 @@ export function ActivitySearch({
       {draft && (
         <button
           type="button"
-          className="absolute end-0 top-0 grid size-8 place-items-center rounded text-fg-subtle hover:text-fg-muted"
+          className="absolute end-0 top-1/2 grid size-8 -translate-y-1/2 place-items-center rounded text-fg-subtle hover:text-fg-muted"
           aria-label={t("Clear search")}
           onClick={() => {
             setDraft("", true);

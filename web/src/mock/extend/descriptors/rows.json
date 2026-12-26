@@ -829,6 +829,198 @@
   },
   {
     "kind": "rowSource",
+    "id": "live-favourites",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · My favourites"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 470,
+    "meta": {
+      "hubId": "live-favourites",
+      "rowKind": "live-favourites",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-for-you",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · For you"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 480,
+    "meta": {
+      "hubId": "live-for-you",
+      "rowKind": "live-for-you",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-trending",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Trending"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 490,
+    "meta": {
+      "hubId": "live-trending",
+      "rowKind": "live-trending",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-popular",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Popular"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 500,
+    "meta": {
+      "hubId": "live-popular",
+      "rowKind": "live-popular",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-top-rated",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Top rated"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 510,
+    "meta": {
+      "hubId": "live-top-rated",
+      "rowKind": "live-top-rated",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-new",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · New"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 520,
+    "meta": {
+      "hubId": "live-new",
+      "rowKind": "live-new",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-news",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · News"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 530,
+    "meta": {
+      "hubId": "live-news",
+      "rowKind": "live-news",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-events",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Events"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 540,
+    "meta": {
+      "hubId": "live-events",
+      "rowKind": "live-events",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-sports",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Sports \u0026 PPV"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 550,
+    "meta": {
+      "hubId": "live-sports",
+      "rowKind": "live-sports",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-kids",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Kids"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 560,
+    "meta": {
+      "hubId": "live-kids",
+      "rowKind": "live-kids",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-music",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Music"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 570,
+    "meta": {
+      "hubId": "live-music",
+      "rowKind": "live-music",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "live-talk",
+    "owner": "builtin",
+    "label": {
+      "source": "Live now · Talk shows"
+    },
+    "hint": {},
+    "group": "live",
+    "order": 580,
+    "meta": {
+      "hubId": "live-talk",
+      "rowKind": "live-talk",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
     "id": "picked-by-ether",
     "owner": "builtin",
     "label": {
@@ -838,7 +1030,7 @@
       "source": "Ether chooses a row here for each viewer"
     },
     "group": "picked-by-ether",
-    "order": 470,
+    "order": 590,
     "meta": {
       "hubId": "picked-by-ether",
       "rowKind": "picked-by-ether",
@@ -856,7 +1048,7 @@
       "source": "Featured titles above the rows on Vela Home."
     },
     "group": "foryou",
-    "order": 480,
+    "order": 600,
     "meta": {
       "hubId": "featured-banner",
       "rowKind": "featured-banner",
@@ -874,7 +1066,7 @@
       "source": "Movies coming to cinemas or streaming in the next few months, if any match your filters."
     },
     "group": "new",
-    "order": 490,
+    "order": 610,
     "meta": {
       "hubId": "upcoming",
       "rowKind": "upcoming",
@@ -892,7 +1084,7 @@
       "source": "What's on your Live TV channels right now."
     },
     "group": "live",
-    "order": 500,
+    "order": 620,
     "meta": {
       "hubId": "live",
       "rowKind": "live",
@@ -910,7 +1102,7 @@
       "source": "Titles on the viewer’s watchlist."
     },
     "group": "keep",
-    "order": 510,
+    "order": 630,
     "meta": {
       "hubId": "watchlist",
       "rowKind": "watchlist",
@@ -928,7 +1120,7 @@
       "source": "Movies that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 520,
+    "order": 640,
     "meta": {
       "hubId": "newly-available-movies",
       "rowKind": "newly-available-movies",
@@ -946,7 +1138,7 @@
       "source": "Episodes that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 530,
+    "order": 650,
     "meta": {
       "hubId": "newly-available-episodes",
       "rowKind": "newly-available-episodes",
@@ -964,7 +1156,7 @@
       "source": "Favourites the viewer hasn't returned to in a long while."
     },
     "group": "foryou",
-    "order": 540,
+    "order": 660,
     "meta": {
       "hubId": "rediscover",
       "rowKind": "rediscover",
@@ -982,7 +1174,7 @@
       "source": "The viewer's year in titles."
     },
     "group": "foryou",
-    "order": 550,
+    "order": 670,
     "meta": {
       "hubId": "year-in-review",
       "rowKind": "year-in-review",
@@ -1000,10 +1192,26 @@
       "source": "A collection on this server."
     },
     "group": "collections",
-    "order": 560,
+    "order": 680,
     "meta": {
       "hubId": "collection",
       "rowKind": "collection",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "networks",
+    "owner": "builtin",
+    "label": {
+      "source": "Networks"
+    },
+    "hint": {},
+    "group": "collections",
+    "order": 690,
+    "meta": {
+      "hubId": "networks",
+      "rowKind": "networks",
       "source": "engine"
     }
   },
@@ -1018,7 +1226,7 @@
       "source": "Show collections as clickable cards."
     },
     "group": "collections",
-    "order": 570,
+    "order": 700,
     "meta": {
       "hubId": "collection-cards",
       "rowKind": "collection-cards",
@@ -1036,7 +1244,7 @@
       "source": "A row a plugin draws in Vela (Sports Tonight). Only in Vela."
     },
     "group": "plugins",
-    "order": 580,
+    "order": 710,
     "meta": {
       "hubId": "surface",
       "rowKind": "surface",
@@ -1054,7 +1262,7 @@
       "source": "A shelf this library's plugin declares."
     },
     "group": "plugins",
-    "order": 590,
+    "order": 720,
     "meta": {
       "hubId": "shelf",
       "rowKind": "shelf",
@@ -1072,7 +1280,7 @@
       "source": "The library's playlists."
     },
     "group": "keep",
-    "order": 600,
+    "order": 730,
     "meta": {
       "hubId": "library-playlists",
       "rowKind": "library-playlists",
@@ -1090,7 +1298,7 @@
       "source": "Movies and shows for the current holiday."
     },
     "group": "collections",
-    "order": 610,
+    "order": 740,
     "meta": {
       "hubId": "seasonal",
       "rowKind": "seasonal",

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // Plex section bases beyond the built-in movie/show (spec §6.4). The value
@@ -162,12 +163,16 @@ func (s *Server) sectionForLibrary(id frontend.LibraryID) (Section, bool) {
 }
 
 func (s *Server) sectionForLibraryCtx(ctx context.Context, id frontend.LibraryID) (Section, bool) {
-	for _, sec := range s.withLibraryTitles(s.getSectionsCtx(ctx)) {
-		if sec.LibraryID == id || frontend.LibraryID(sec.ID) == id {
-			return sec, true
+	if !reqmemo.Active(ctx) {
+		for _, sec := range s.withLibraryTitles(s.getSectionsCtx(ctx)) {
+			if sec.LibraryID == id || frontend.LibraryID(sec.ID) == id {
+				return sec, true
+			}
 		}
+		return Section{}, false
 	}
-	return Section{}, false
+	sec, ok := s.sectionsByID(ctx).byLibrary[id]
+	return sec, ok
 }
 
 // isKindSection reports whether sec is a non-builtin library section (either a

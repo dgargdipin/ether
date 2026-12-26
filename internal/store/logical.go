@@ -89,11 +89,11 @@ func listLogicalTables(ctx context.Context, q queryer, d Dialect, liveCopy bool)
 	// Ordinary tables only: a virtual table (a full-text index) and its
 	// shadow tables are derived from the tables they index; a restore
 	// rebuilds them by replaying their triggers (restore.go).
-	query := `SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`
 	if d == Postgres {
-		query = `SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE' ORDER BY table_name`
+		tables, err := schemaTables(ctx, q)
+		return slices.DeleteFunc(tables, func(name string) bool { return omitLogicalTable(name, liveCopy) }), err
 	}
-	rows, err := q.QueryContext(ctx, query)
+	rows, err := q.QueryContext(ctx, `SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +170,44 @@ func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`)
 
 // ExportLogical writes a consistent logical dump of every table in db to w.
 func ExportLogical(ctx context.Context, db *sql.DB, w io.Writer) error {
+	write, closeSnapshot, err := PrepareLogicalExport(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer closeSnapshot()
+	return write(ctx, w)
+}
+
+// PrepareLogicalExport opens a database snapshot before a backup captures
+// files referenced by the database. The caller closes it after writing the
+// dump, or if backup creation fails first.
+func PrepareLogicalExport(ctx context.Context, db *sql.DB) (write func(context.Context, io.Writer) error, closeSnapshot func(), err error) {
 	d := DialectOf(db)
+	endRead := BeginLongRead(db, "a database export")
+	tx, err := beginLogicalSnapshot(ctx, db, d)
+	if err != nil {
+		endRead()
+		return nil, nil, err
+	}
+	tables, err := listTables(ctx, tx, d)
+	if err != nil {
+		tx.Rollback()
+		endRead()
+		return nil, nil, err
+	}
+	return func(ctx context.Context, w io.Writer) error {
+			return writeLogicalSnapshot(ctx, tx, d, tables, w, nil)
+		}, func() {
+			_ = tx.Rollback()
+			endRead()
+		}, nil
+}
+
+// ExportSelectedLogical writes only the requested tables. prepare runs in
+// the same read snapshot and can collect data needed to interpret the rows.
+func ExportSelectedLogical(ctx context.Context, db *sql.DB, w io.Writer, keep map[string]bool, prepare func(*sql.Tx) error) error {
+	d := DialectOf(db)
+	defer BeginLongRead(db, "a database export")()
 	tx, err := beginLogicalSnapshot(ctx, db, d)
 	if err != nil {
 		return err
@@ -180,7 +217,11 @@ func ExportLogical(ctx context.Context, db *sql.DB, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return writeLogicalSnapshot(ctx, tx, d, tables, w)
+	tables = slices.DeleteFunc(tables, func(table string) bool { return !keep[table] })
+	if err := prepare(tx); err != nil {
+		return err
+	}
+	return writeLogicalSnapshot(ctx, tx, d, tables, w, nil)
 }
 
 func beginLogicalSnapshot(ctx context.Context, db *sql.DB, d Dialect) (*sql.Tx, error) {
@@ -191,7 +232,14 @@ func beginLogicalSnapshot(ctx context.Context, db *sql.DB, d Dialect) (*sql.Tx, 
 	return db.BeginTx(ctx, opts)
 }
 
-func writeLogicalSnapshot(ctx context.Context, tx *sql.Tx, d Dialect, tables []string, w io.Writer) error {
+// writeLogicalSnapshot writes the dump. Text values are cleaned on the way
+// (exportValue); a copy passes its own repairs so the import side learns
+// which rows changed, otherwise the changes are logged here.
+func writeLogicalSnapshot(ctx context.Context, tx *sql.Tx, d Dialect, tables []string, w io.Writer, repairs *moveRepairs) error {
+	if repairs == nil {
+		repairs = newMoveRepairs(false)
+		defer repairs.log("export")
+	}
 	ordered, err := orderedTables(ctx, tx, d, tables)
 	if err != nil {
 		return err
@@ -224,7 +272,12 @@ func writeLogicalSnapshot(ctx context.Context, tx *sql.Tx, d Dialect, tables []s
 	}
 	var total int64
 	for _, t := range ordered {
-		n, err := exportTable(ctx, tx, enc, d, t)
+		source := t
+		if d == Postgres && t == "viewer_policy_epoch" && h.Migrations["viewer_policy"] >= 14 {
+			// Export the visible epoch with its committed markers folded in.
+			source = "viewer_policy_generation"
+		}
+		n, err := exportTable(ctx, tx, enc, d, t, source, repairs)
 		if err != nil {
 			return fmt.Errorf("export %s: %w", t, err)
 		}
@@ -260,12 +313,12 @@ func generatedColumns(ctx context.Context, q queryer, d Dialect, table string) (
 	return out, rows.Err()
 }
 
-func exportTable(ctx context.Context, tx *sql.Tx, enc *json.Encoder, d Dialect, table string) (int64, error) {
+func exportTable(ctx context.Context, tx *sql.Tx, enc *json.Encoder, d Dialect, table, source string, repairs *moveRepairs) (int64, error) {
 	generated, err := generatedColumns(ctx, tx, d, table)
 	if err != nil {
 		return 0, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT * FROM `+quoteIdent(table))
+	rows, err := tx.QueryContext(ctx, `SELECT * FROM `+quoteIdent(source))
 	if err != nil {
 		return 0, err
 	}
@@ -303,7 +356,12 @@ func exportTable(ctx context.Context, tx *sql.Tx, enc *json.Encoder, d Dialect, 
 			return n, err
 		}
 		for i, src := range keep {
-			out[i] = encodeValue(vals[src], head.Types[i])
+			var r valueRepair
+			out[i], r = exportValue(vals[src], head.Types[i])
+			if r != 0 {
+				repairs.note(table, head.Columns[i], r)
+				repairs.mark(table, n, head.Columns[i])
+			}
 		}
 		if err := enc.Encode(out); err != nil {
 			return n, err
@@ -339,19 +397,46 @@ func encodeValue(v any, kind string) any {
 	}
 }
 
+// checkBackupMigrations refuses a backup whose schema this server cannot
+// hold: one updated past this server, or by a build of Ether that ran
+// database updates this one never had. A component the code retired is
+// skipped; its successors carry its work.
+func checkBackupMigrations(backup, have map[string]int) error {
+	known := KnownMigrations()
+	components := make([]string, 0, len(backup))
+	for c := range backup {
+		components = append(components, c)
+	}
+	slices.Sort(components)
+	for _, c := range components {
+		v := backup[c]
+		if have[c] >= v || retiredComponent(c, known) {
+			continue
+		}
+		if known[c] == 0 {
+			return fmt.Errorf("store: the backup comes from a different build of Ether: it has database updates (%s version %d) that this build doesn't have; restore it with the build that made it, or with a release that includes them", c, v)
+		}
+		return fmt.Errorf("store: backup has %s schema version %d but this server has %d; restore with a newer Ether", c, v, have[c])
+	}
+	return nil
+}
+
 // ErrNotEmpty means a logical restore target already holds data.
 var ErrNotEmpty = errors.New("store: restore target database is not empty")
 
 // ImportLogical loads a logical dump into db, which must be migrated and
-// hold no rows in any table the dump contains. It runs in one transaction.
-// The target's triggers are suspended while rows are written; see
-// restore.go.
+// hold no rows in any table the dump contains. On SQLite it runs in one
+// transaction; on PostgreSQL it commits in steps behind a record that keeps
+// the server off the database until the last step, and an error resets the
+// target to its state before the restore (restore_steps.go). The target's
+// triggers are suspended while rows are written; see restore.go.
 func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) error {
 	return importLogical(ctx, db, r, "", nil)
 }
 
-// ImportLogicalOnce records a pending dump's SHA-256 in the same transaction
-// as its rows. A retry with that digest succeeds without importing again.
+// ImportLogicalOnce records a pending dump's SHA-256 in the transaction that
+// finishes the restore: the only one on SQLite, the last step on
+// PostgreSQL. A retry with that digest succeeds without importing again.
 func ImportLogicalOnce(ctx context.Context, db *sql.DB, r io.Reader, digest string) error {
 	return importLogical(ctx, db, r, digest, nil)
 }
@@ -362,21 +447,32 @@ func init() {
 	RegisterLocalTable(logicalImportReceipts)
 }
 
-// CopyProgress reports rows inserted in the current table and completed tables.
+// CopyProgress reports rows inserted in the current table and completed
+// tables. From the first Verifying report it also carries the totals of
+// text values cleaned because the destination cannot hold them, and of rows
+// merged into an equal row after cleaning (move_values.go).
 type CopyProgress struct {
-	Tables, Total int
-	Rows          int64
-	Verifying     bool
+	Tables, Total   int
+	Rows            int64
+	Verifying       bool
+	Cleaned, Merged int64
 }
 
 type logicalCopy struct {
-	tables []string
-	report func(CopyProgress)
+	tables  []string
+	report  func(CopyProgress)
+	fixture *sqliteFixtureCopy
+	// repairs is shared by both sides of the copy (move_values.go).
+	repairs *moveRepairs
 }
 
 func (c logicalCopy) emit(tables int, rows int64, verifying bool) {
 	if c.report != nil {
-		c.report(CopyProgress{Tables: tables, Total: len(c.tables), Rows: rows, Verifying: verifying})
+		p := CopyProgress{Tables: tables, Total: len(c.tables), Rows: rows, Verifying: verifying}
+		if verifying {
+			p.Cleaned, p.Merged = c.repairs.totals()
+		}
+		c.report(p)
 	}
 }
 
@@ -395,13 +491,21 @@ func CopyLogical(ctx context.Context, src, dst *sql.DB, report func(CopyProgress
 	if err != nil {
 		return err
 	}
-	move := logicalCopy{tables: tables, report: report}
+	move := logicalCopy{tables: tables, report: report, repairs: newMoveRepairs(true)}
 	move.emit(0, 0, false)
+	if d == SQLite && DialectOf(dst) == Postgres && ctx.Value(disposablePostgresCopyKey{}) == true {
+		ordered, err := orderedTables(ctx, tx, d, tables)
+		if err != nil {
+			return err
+		}
+		move.fixture = &sqliteFixtureCopy{tx: tx, tables: ordered}
+		return importLogical(ctx, dst, nil, "", &move)
+	}
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = pw.CloseWithError(writeLogicalSnapshot(ctx, tx, d, tables, pw))
+		_ = pw.CloseWithError(writeLogicalSnapshot(ctx, tx, d, tables, pw, move.repairs))
 	}()
 	defer func() {
 		cancel()
@@ -433,41 +537,122 @@ func verifyCopyTables(source, target []string) error {
 	return nil
 }
 
-func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, move *logicalCopy) error {
+type disposablePostgresCopyKey struct{}
+
+// WithDisposablePostgresCopy streams a SQLite snapshot into a disposable
+// PostgreSQL fixture with COPY and skips the commit WAL flush.
+func WithDisposablePostgresCopy(ctx context.Context) context.Context {
+	return context.WithValue(ctx, disposablePostgresCopyKey{}, true)
+}
+
+func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, move *logicalCopy) (result error) {
 	d := DialectOf(db)
-	dec := newLogicalDecoder(r)
-	h, err := dec.header()
+	var dec *logicalDecoder
+	var fixture *sqliteFixtureCopy
+	repairs, op := newMoveRepairs(false), "restore"
+	if move != nil {
+		fixture = move.fixture
+		repairs, op = move.repairs, "move"
+	}
+	var versions map[string]int
+	var err error
+	sourceDialect := SQLite
+	if fixture != nil {
+		versions, err = appliedMigrations(ctx, fixture.tx)
+	} else {
+		dec = newLogicalDecoder(r)
+		var header LogicalHeader
+		header, err = dec.header()
+		sourceDialect, versions = header.Dialect, header.Migrations
+	}
 	if err != nil {
 		return err
+	}
+	if d == Postgres {
+		if _, err := checkPostgresTransferTarget(ctx, db); err != nil {
+			return err
+		}
 	}
 	have, err := AppliedMigrations(ctx, db)
 	if err != nil {
 		return err
 	}
-	for c, v := range h.Migrations {
-		if have[c] < v {
-			return fmt.Errorf("store: backup has %s schema version %d but this server has %d; restore with a newer Ether", c, v, have[c])
-		}
+	if err := checkBackupMigrations(versions, have); err != nil {
+		return err
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	// PostgreSQL restores commit in steps on one session; see
+	// restore_steps.go. SQLite restores in one transaction.
+	run := &restoreRun{db: db, split: d == Postgres}
+	if d == Postgres {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		run.conn = conn
+		unlock, err := run.lockRestore(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		// The last step commits durably; a crash before it loses at most
+		// steps of a restore that is still marked unfinished. work_mem stays
+		// as the server has it: set-returning SQL functions in the rebuilds
+		// size a hash table from it on every call.
+		if _, err := conn.ExecContext(ctx, "SET synchronous_commit = off; SET maintenance_work_mem = '256MB'"); err != nil {
+			return err
+		}
+		defer conn.ExecContext(context.WithoutCancel(ctx), "RESET synchronous_commit; RESET maintenance_work_mem")
+	}
+	bulkConn := run.conn
+	if fixture == nil {
+		bulkConn = nil
+	}
+	tx, err := run.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer run.rollback()
+	if run.split {
+		if _, err := checkPostgresTransferTarget(ctx, tx); err != nil {
+			return err
+		}
+		marked, err := restoreMarked(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if marked {
+			if err := resetRestore(ctx, run); err != nil {
+				return fmt.Errorf("store: undo the unfinished restore: %w", err)
+			}
+			tx = run.tx
+		}
+	}
 	if digest != "" {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+logicalImportReceipts+` (digest TEXT PRIMARY KEY)`); err != nil {
 			return err
 		}
-		receipt, err := tx.ExecContext(ctx, `INSERT INTO `+logicalImportReceipts+`(digest) VALUES (?) ON CONFLICT(digest) DO NOTHING`, digest)
-		if err != nil {
-			return err
-		}
-		n, err := receipt.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return nil
+		if run.split {
+			// The last step writes the receipt.
+			var done bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+logicalImportReceipts+` WHERE digest=?)`, digest).Scan(&done); err != nil {
+				return err
+			}
+			if done {
+				return nil
+			}
+		} else {
+			receipt, err := tx.ExecContext(ctx, `INSERT INTO `+logicalImportReceipts+`(digest) VALUES (?) ON CONFLICT(digest) DO NOTHING`, digest)
+			if err != nil {
+				return err
+			}
+			n, err := receipt.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return nil
+			}
 		}
 	}
 	targetTables, err := listLogicalTables(ctx, tx, d, move != nil)
@@ -480,37 +665,102 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 			return err
 		}
 	}
-	seeded := seededTables()
-	for _, t := range targetTables {
-		var any int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM `+quoteIdent(t)+` LIMIT 1) x`).Scan(&any); err != nil {
-			return err
-		}
-		if any > 0 && !seeded[t] {
-			return fmt.Errorf("%w (table %s has rows)", ErrNotEmpty, t)
-		}
-	}
 	history := migrationHistory()
 	known := map[string]bool{}
 	for _, t := range targetTables {
 		known[t] = true
 	}
-	rctx := context.WithValue(withRestoreDialect(ctx, d), restoreMigrationsKey{}, h.Migrations)
-	finish, err := beginRestoreHooks(rctx, tx)
+	seeded := seededTables()
+	var occupied []string
+	if run.split {
+		all, err := schemaTables(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if occupied, err = occupiedTables(ctx, run, all); err != nil {
+			return err
+		}
+		tx = run.tx
+		for _, t := range occupied {
+			if known[t] && !seeded[t] {
+				return fmt.Errorf("%w (table %s has rows)", ErrNotEmpty, t)
+			}
+		}
+	} else {
+		for _, t := range targetTables {
+			var any int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM `+quoteIdent(t)+` LIMIT 1) x`).Scan(&any); err != nil {
+				return err
+			}
+			if any > 0 && !seeded[t] {
+				return fmt.Errorf("%w (table %s has rows)", ErrNotEmpty, t)
+			}
+		}
+	}
+	var seeds []restoreSeed
+	if run.split {
+		// Record the target's rows before a hook or the restore writes.
+		if seeds, err = snapshotRows(ctx, tx, occupied); err != nil {
+			return err
+		}
+	}
+	rctx := context.WithValue(withRestoreDialect(ctx, d), restoreMigrationsKey{}, versions)
+	rctx = context.WithValue(rctx, restoreSourceDialectKey{}, sourceDialect)
+	if run.split {
+		rctx = context.WithValue(rctx, restoreSessionKey{}, run)
+	}
+	start := time.Now()
+	finish, err := beginRestoreHooks(rctx, tx, move == nil)
 	if err != nil {
 		return err
 	}
+	restorePhase(ctx, "hooks_before", "", start)
 	// See restore.go: the dump already holds what triggers derive.
-	suspended, err := suspendTriggers(ctx, tx, d)
-	if err != nil {
+	start = time.Now()
+	var suspended []suspendedTrigger
+	if run.split {
+		// Mark the restore with everything a reset needs, then turn the
+		// triggers off a few tables per step.
+		if suspended, err = postgresTriggers(ctx, tx); err != nil {
+			return err
+		}
+		if err := markRestore(ctx, tx, seeds, suspended); err != nil {
+			return err
+		}
+		if _, err := run.step(ctx); err != nil {
+			return err
+		}
+		// From here an error resets the target before the restore lock is
+		// released (deferred earlier, so it runs later) and after the index
+		// builders stop (deferred below, so they stop first).
+		defer func() {
+			if result != nil {
+				result = undoFailedRestore(ctx, run, result)
+			}
+		}()
+		if err := disableEach(ctx, run, suspended); err != nil {
+			return err
+		}
+		tx = run.tx
+		if run.builders = startIndexBuilders(ctx, db); run.builders != nil {
+			defer run.builders.close()
+		}
+	} else if suspended, err = suspendTriggers(ctx, tx, d); err != nil {
 		return err
 	}
+	restorePhase(ctx, "suspend_triggers", "", start)
 	restored := map[string]bool{}
 	var tables int
 	var total int64
-	counts := map[string]int64{}
 	for {
-		head, end, err := dec.next()
+		var head *logicalTable
+		var end *logicalEnd
+		var err error
+		if fixture != nil {
+			head, err = fixture.next(ctx)
+		} else {
+			head, end, err = dec.next()
+		}
 		if err != nil {
 			return err
 		}
@@ -519,6 +769,9 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 				return fmt.Errorf("store: dump trailer mismatch (tables %d/%d, rows %d/%d)", tables, end.Tables, total, end.Rows)
 			}
 			break
+		}
+		if head == nil {
+			break // all fixture snapshot tables have been read
 		}
 		if move == nil && !known[head.Table] && history.tables[strings.ToLower(head.Table)] {
 			// Dropped by a later migration: a backup from before it
@@ -538,67 +791,30 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 			return fmt.Errorf("store: backup holds table %s twice", head.Table)
 		}
 		restored[head.Table] = true
-		server, err := serverColumns(ctx, tx, head.Table)
-		if err != nil {
-			return err
-		}
-		// Columns a later migration dropped are skipped; renamed ones
-		// load under their new name.
-		mapped := make([]int, 0, len(head.Columns))
-		mappedCols := make([]string, 0, len(head.Columns))
-		for i, name := range head.Columns {
-			to, ok := history.column(head.Table, name, server)
-			if !ok {
-				return fmt.Errorf("store: backup column %s.%s does not exist on this server", head.Table, name)
-			}
-			if to != "" {
-				mapped = append(mapped, i)
-				mappedCols = append(mappedCols, to)
-			}
-		}
-		kinds, err := targetKinds(ctx, tx, head.Table, mappedCols)
-		if err != nil {
-			return err
-		}
-		generated, err := generatedColumns(ctx, tx, d, head.Table)
-		if err != nil {
-			return err
-		}
-		keep := make([]int, 0, len(mapped))
-		keptCols := make([]string, 0, len(mapped))
-		keptKinds := make([]string, 0, len(kinds))
-		for j, name := range mappedCols {
-			if generated[name] {
-				continue
-			}
-			keep = append(keep, mapped[j])
-			keptCols = append(keptCols, name)
-			keptKinds = append(keptKinds, kinds[j])
-		}
-		width := len(head.Columns)
-		head.Columns = keptCols
-		// Seed rows written by migrations (singleton settings) are replaced.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+quoteIdent(head.Table)); err != nil {
-			return err
-		}
-		var onRows func(int64)
-		if move != nil && move.report != nil {
-			onRows = func(rows int64) { move.emit(tables, rows, false) }
-		}
-		n, err := importRows(ctx, tx, dec, head, keptKinds, width, keep, d, onRows)
+		n, merged, err := restoreTable(ctx, run, d, head, dec, fixture, bulkConn, move, tables, history, repairs)
 		if err != nil {
 			return fmt.Errorf("restore %s: %w", head.Table, err)
 		}
+		repairs.mergedRows(head.Table, merged)
+		tx = run.tx
 		tables++
 		total += n
 		if move != nil {
-			counts[head.Table] = n
 			move.emit(tables, 0, false)
 		}
 	}
-	if move != nil {
-		if _, err := io.Copy(io.Discard, r); err != nil {
+	if run.builders != nil {
+		// Trigger replays and restore hooks read the tables through their
+		// indexes, and resuming a trigger waits for a build on its table.
+		if err := run.builders.wait(); err != nil {
 			return err
+		}
+	}
+	if move != nil {
+		if fixture == nil {
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				return err
+			}
 		}
 		move.emit(tables, 0, true)
 		verifiedTables, err := listLogicalTables(ctx, tx, d, true)
@@ -611,40 +827,173 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 		if len(restored) != len(verifiedTables) {
 			return fmt.Errorf("%w (copied %d of %d tables)", ErrCopyTableMismatch, len(restored), len(verifiedTables))
 		}
-		for table, expected := range counts {
-			var actual int64
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(table)).Scan(&actual); err != nil {
-				return fmt.Errorf("verify %s: %w", table, err)
-			}
-			if actual != expected {
-				return fmt.Errorf("verify %s: got %d rows, expected %d", table, actual, expected)
-			}
-		}
 	}
-	if d == Postgres {
-		// The target was empty when the transaction began. Collect stats
-		// now so trigger replays and restore hooks plan against the load.
-		for _, table := range targetTables {
-			if restored[table] {
-				if _, err := tx.ExecContext(ctx, "ANALYZE "+quoteIdent(table)); err != nil {
-					return fmt.Errorf("analyze restored table %s: %w", table, err)
-				}
-			}
-		}
+	if move == nil {
+		WorkProgress(ctx, "restore_indexes", 0, 0)
 	}
-	if err := resumeTriggers(ctx, tx, d, suspended, restored); err != nil {
+	start = time.Now()
+	if err := resumeTriggers(ctx, run, d, suspended, restored); err != nil {
 		return err
 	}
+	tx = run.tx
+	restorePhase(ctx, "resume_triggers", "", start)
 	if d == Postgres {
+		start = time.Now()
 		if err := resetIdentities(ctx, tx); err != nil {
 			return err
 		}
+		if _, err := run.step(ctx); err != nil {
+			return err
+		}
+		restorePhase(ctx, "identities", "", start)
 		rctx = context.WithValue(rctx, restoreTriggersKey{}, suspended)
+		rctx = context.WithValue(rctx, restoreRunKey{}, run)
 	}
-	if err := finish(rctx, tx); err != nil {
+	rctx = context.WithValue(rctx, restoreTablesKey{}, restored)
+	start = time.Now()
+	if err := finish(rctx, run); err != nil {
 		return err
 	}
-	return tx.Commit()
+	tx = run.tx
+	restorePhase(ctx, "hooks_after", "", start)
+	if run.split {
+		if digest != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO `+logicalImportReceipts+`(digest) VALUES (?) ON CONFLICT(digest) DO NOTHING`, digest); err != nil {
+				return err
+			}
+		}
+		if err := finishRestore(ctx, tx); err != nil {
+			return err
+		}
+		if ctx.Value(disposablePostgresCopyKey{}) != true {
+			if _, err := tx.ExecContext(ctx, "SET LOCAL synchronous_commit = on"); err != nil {
+				return err
+			}
+		}
+	}
+	start = time.Now()
+	run.tx = nil
+	err = tx.Commit()
+	restorePhase(ctx, "commit", "", start)
+	if err != nil {
+		return err
+	}
+	// Only a restore that committed reports what it repaired.
+	repairs.log(op)
+	return nil
+}
+
+// restoreTable writes one table's rows, converting values PostgreSQL
+// cannot store as repairs records (move_values.go). It returns the rows
+// read and how many of them merged into an equal row. On PostgreSQL the
+// table's secondary indexes are built after its rows, its row count is
+// checked and its statistics collected, and the step commits.
+func restoreTable(ctx context.Context, run *restoreRun, d Dialect, head *logicalTable, dec *logicalDecoder, fixture *sqliteFixtureCopy,
+	bulkConn *sql.Conn, move *logicalCopy, done int, history schemaHistory, repairs *moveRepairs) (n, merged int64, err error) {
+	tx := run.tx
+	server, err := serverColumns(ctx, tx, head.Table)
+	if err != nil {
+		return 0, 0, err
+	}
+	// Columns a later migration dropped are skipped; renamed ones
+	// load under their new name.
+	mapped := make([]int, 0, len(head.Columns))
+	mappedCols := make([]string, 0, len(head.Columns))
+	for i, name := range head.Columns {
+		to, ok := history.column(head.Table, name, server)
+		if !ok {
+			return 0, 0, fmt.Errorf("store: backup column %s.%s does not exist on this server", head.Table, name)
+		}
+		if to != "" {
+			mapped = append(mapped, i)
+			mappedCols = append(mappedCols, to)
+		}
+	}
+	columns, err := targetColumns(ctx, tx, d, head.Table, mappedCols)
+	if err != nil {
+		return 0, 0, err
+	}
+	generated, err := generatedColumns(ctx, tx, d, head.Table)
+	if err != nil {
+		return 0, 0, err
+	}
+	keep := make([]int, 0, len(mapped))
+	keptCols := make([]string, 0, len(mapped))
+	keptColumns := make([]restoreColumn, 0, len(columns))
+	for j, name := range mappedCols {
+		if generated[name] {
+			continue
+		}
+		keep = append(keep, mapped[j])
+		keptCols = append(keptCols, name)
+		keptColumns = append(keptColumns, columns[j])
+	}
+	width := len(head.Columns)
+	sourceCols := head.Columns
+	head.Columns = keptCols
+	// Seed rows written by migrations (singleton settings) are replaced.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM `+quoteIdent(head.Table)); err != nil {
+		return 0, 0, err
+	}
+	var indexes []deferredIndex
+	if run.split {
+		// Build the secondary indexes once over the loaded rows.
+		if indexes, err = setAsideIndexes(ctx, tx, head.Table); err != nil {
+			return 0, 0, err
+		}
+	}
+	var onRows func(int64)
+	if move != nil && move.report != nil {
+		onRows = func(rows int64) { move.emit(done, rows, false) }
+	}
+	start := time.Now()
+	load := tableLoad{tx: tx, d: d, head: head, columns: keptColumns, sourceCols: sourceCols, keep: keep, repairs: repairs, onRows: onRows}
+	if bulkConn != nil {
+		n, merged, err = fixture.copyRows(ctx, bulkConn, load)
+	} else {
+		n, merged, err = importRows(ctx, dec, load, width)
+	}
+	if err != nil {
+		return n, merged, err
+	}
+	restorePhase(ctx, "rows", head.Table, start)
+	if run.builders == nil {
+		for _, ix := range indexes {
+			if err := buildRecordedIndex(ctx, tx, ix); err != nil {
+				return n, merged, err
+			}
+		}
+	}
+	if move != nil {
+		var actual int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(head.Table)).Scan(&actual); err != nil {
+			return n, merged, fmt.Errorf("verify: %w", err)
+		}
+		// Rows the conversion made equal to another row merged into it.
+		if actual != n-merged {
+			return n, merged, fmt.Errorf("verify: got %d rows, expected %d", actual, n-merged)
+		}
+	}
+	if !run.split {
+		return n, merged, nil
+	}
+	if run.builders != nil && len(indexes) > 0 {
+		// The builders see the rows once they commit, and analyze the
+		// table after its last index.
+		if _, err := run.step(ctx); err != nil {
+			return n, merged, err
+		}
+		return n, merged, run.builders.add(head.Table, indexes)
+	}
+	// The target was empty. Collect stats now so trigger replays and
+	// restore hooks plan against the load.
+	start = time.Now()
+	if _, err := tx.ExecContext(ctx, "ANALYZE "+quoteIdent(head.Table)); err != nil {
+		return n, merged, fmt.Errorf("analyze: %w", err)
+	}
+	restorePhase(ctx, "analyze", head.Table, start)
+	_, err = run.step(ctx)
+	return n, merged, err
 }
 
 var reSeedInsert = regexp.MustCompile(`(?i)\bINSERT\s+INTO\s+"?([A-Za-z_][A-Za-z0-9_]*)`)
@@ -690,35 +1039,6 @@ func serverColumns(ctx context.Context, tx *sql.Tx, table string) (map[string]bo
 	return out, nil
 }
 
-func targetKinds(ctx context.Context, tx *sql.Tx, table string, cols []string) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT * FROM `+quoteIdent(table)+` WHERE 1=0`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	names, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	cts, err := rows.ColumnTypes()
-	if err != nil {
-		return nil, err
-	}
-	byName := map[string]string{}
-	for i, n := range names {
-		byName[n] = columnKind(cts[i].DatabaseTypeName())
-	}
-	out := make([]string, len(cols))
-	for i, c := range cols {
-		k, ok := byName[c]
-		if !ok {
-			return nil, fmt.Errorf("store: backup column %s.%s does not exist on this server", table, c)
-		}
-		out[i] = k
-	}
-	return out, nil
-}
-
 // restoreBatchParams bounds one multi-row INSERT: below SQLite's 32766
 // variable limit and PostgreSQL's 65535 parameters, and small enough that a
 // batch's arguments stay a few hundred kilobytes.
@@ -727,31 +1047,105 @@ const (
 	restoreBatchRows   = 500
 )
 
-// importRows inserts a table's rows in multi-row batches. One statement per
-// row costs a round trip and an executor start per row, which dominates a
-// restore of a large library.
-func importRows(ctx context.Context, tx *sql.Tx, dec *logicalDecoder, head *logicalTable, kinds []string, width int, keep []int, d Dialect, onRows func(int64)) (int64, error) {
-	cols := len(head.Columns)
-	if cols == 0 {
-		return 0, errors.New("no restorable columns")
+// tableLoad is one table being restored.
+type tableLoad struct {
+	tx         *sql.Tx
+	d          Dialect
+	head       *logicalTable // destination columns (head.Columns) in load order
+	columns    []restoreColumn
+	sourceCols []string // the dump's columns; keep indexes into them
+	keep       []int
+	repairs    *moveRepairs
+	onRows     func(int64)
+}
+
+// fitRow converts one row's values in place and reports whether cleaning
+// touched a primary key or unique column. row is the 0-based position of
+// the row in the dump. A value that cannot be stored unchanged stops the
+// load with an error naming it.
+func (l tableLoad) fitRow(values []any, row int64) (bool, error) {
+	collides := false
+	for _, column := range l.repairs.marked(l.head.Table, row) {
+		for i, src := range l.keep {
+			if l.sourceCols[src] == column && l.columns[i].unique {
+				collides = true
+			}
+		}
 	}
-	quoted := make([]string, cols)
-	for i, c := range head.Columns {
+	for i, c := range l.columns {
+		v, r, err := fitValue(values[i], c)
+		if err != nil {
+			return false, &CopyValueError{Table: l.head.Table, Column: c.name, Row: rowKey(l.columns, values, row+1), Err: err}
+		}
+		if r != 0 {
+			l.repairs.note(l.head.Table, c.name, r)
+			collides = collides || c.unique
+		}
+		if b, ok := v.(bool); ok && l.d == Postgres {
+			// A Go bool binds as 0/1 (pgdriver.go); a boolean column takes text.
+			v = strconv.FormatBool(b)
+		}
+		values[i] = v
+	}
+	return collides, nil
+}
+
+// insertStatement builds a multi-row INSERT for the load's columns.
+func (l tableLoad) insertStatement(rows int, merge bool) string {
+	quoted := make([]string, len(l.head.Columns))
+	for i, c := range l.head.Columns {
 		quoted[i] = quoteIdent(c)
 	}
-	tuple := "(" + strings.TrimSuffix(strings.Repeat("?,", cols), ",") + ")"
+	tuple := "(" + strings.TrimSuffix(strings.Repeat("?,", len(quoted)), ",") + ")"
 	// A GENERATED ALWAYS identity column rejects an explicit id (428C9).
 	// The dump carries the ids the rest of the backup points at, so the
 	// restore supplies them. OVERRIDING SYSTEM VALUE is a no-op for columns
 	// that are not generated that way.
-	prefix := `INSERT INTO ` + quoteIdent(head.Table) + `(` + strings.Join(quoted, ",") + `) `
-	if d == Postgres {
-		prefix += `OVERRIDING SYSTEM VALUE `
+	q := `INSERT INTO ` + quoteIdent(l.head.Table) + `(` + strings.Join(quoted, ",") + `) `
+	if l.d == Postgres {
+		q += `OVERRIDING SYSTEM VALUE `
 	}
-	prefix += `VALUES`
-	insert := func(rows int) string {
-		return prefix + strings.TrimSuffix(strings.Repeat(tuple+",", rows), ",")
+	q += `VALUES` + strings.TrimSuffix(strings.Repeat(tuple+",", rows), ",")
+	if merge {
+		q += ` ON CONFLICT DO NOTHING`
 	}
+	return q
+}
+
+// insertCollisions inserts rows whose key or unique values were converted,
+// after every unconverted row of the table. A row that now equals one
+// already stored is merged into it (the stored row wins, then the earlier
+// row). Rows are flattened, with their 1-based dump positions in ordinals.
+func (l tableLoad) insertCollisions(ctx context.Context, args []any, ordinals []int64) (int64, error) {
+	cols := len(l.columns)
+	batch := min(restoreBatchRows, max(1, restoreBatchParams/cols))
+	var merged int64
+	for start := 0; start < len(ordinals); start += batch {
+		end := min(start+batch, len(ordinals))
+		part := args[start*cols : end*cols]
+		res, err := l.tx.ExecContext(ctx, l.insertStatement(end-start, true), part...)
+		if err != nil {
+			return merged, attributeBatchError(err, l.head.Table, l.columns, part, ordinals[start])
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return merged, err
+		}
+		merged += int64(end-start) - n
+	}
+	return merged, nil
+}
+
+// importRows inserts a table's rows in multi-row batches. One statement per
+// row costs a round trip and an executor start per row, which dominates a
+// restore of a large library. It returns the rows read and how many of them
+// were merged into an equal row.
+func importRows(ctx context.Context, dec *logicalDecoder, l tableLoad, width int) (int64, int64, error) {
+	cols := len(l.head.Columns)
+	if cols == 0 {
+		return 0, 0, errors.New("no restorable columns")
+	}
+	tx := l.tx
 	batch := min(restoreBatchRows, max(1, restoreBatchParams/cols))
 	var full *sql.Stmt
 	defer func() {
@@ -760,6 +1154,9 @@ func importRows(ctx context.Context, tx *sql.Tx, dec *logicalDecoder, head *logi
 		}
 	}()
 	args := make([]any, 0, batch*cols)
+	var first int64 // 1-based dump position of the batch's first row
+	var held []any
+	var heldOrdinals []int64
 	flush := func() error {
 		rows := len(args) / cols
 		if rows == 0 {
@@ -768,46 +1165,94 @@ func importRows(ctx context.Context, tx *sql.Tx, dec *logicalDecoder, head *logi
 		var err error
 		if rows == batch {
 			if full == nil {
-				if full, err = tx.PrepareContext(ctx, insert(batch)); err != nil {
+				if full, err = tx.PrepareContext(ctx, l.insertStatement(batch, false)); err != nil {
 					return err
 				}
 			}
 			_, err = full.ExecContext(ctx, args...)
 		} else {
-			_, err = tx.ExecContext(ctx, insert(rows), args...)
+			_, err = tx.ExecContext(ctx, l.insertStatement(rows, false), args...)
+		}
+		if err != nil {
+			err = attributeBatchError(err, l.head.Table, l.columns, args, first)
 		}
 		args = args[:0]
 		return err
 	}
 	var n int64
+	values := make([]any, cols)
 	for {
 		row, ok, err := dec.row()
 		if err != nil {
-			return n, err
+			return n, 0, err
 		}
 		if !ok {
-			return n, flush()
+			if err := flush(); err != nil {
+				return n, 0, err
+			}
+			merged, err := l.insertCollisions(ctx, held, heldOrdinals)
+			return n, merged, err
 		}
 		if len(row) != width {
-			return n, fmt.Errorf("row %d has %d values, want %d", n+1, len(row), width)
+			return n, 0, fmt.Errorf("row %d has %d values, want %d", n+1, len(row), width)
 		}
-		for i, src := range keep {
-			v, err := decodeValue(row[src], kinds[i])
+		for i, src := range l.keep {
+			v, err := decodeValue(row[src], l.columns[i].kind)
 			if err != nil {
-				return n, fmt.Errorf("row %d column %s: %w", n+1, head.Columns[i], err)
+				return n, 0, &CopyValueError{Table: l.head.Table, Column: l.head.Columns[i], Row: fmt.Sprintf("row %d", n+1), Err: err}
 			}
-			args = append(args, v)
+			values[i] = v
 		}
+		collides, err := l.fitRow(values, n)
+		if err != nil {
+			return n, 0, err
+		}
+		if collides {
+			held = append(held, values...)
+			heldOrdinals = append(heldOrdinals, n+1)
+			n++
+			continue
+		}
+		if len(args) == 0 {
+			first = n + 1
+		}
+		args = append(args, values...)
 		n++
 		if len(args) == batch*cols {
 			if err := flush(); err != nil {
-				return n, fmt.Errorf("rows up to %d: %w", n, err)
+				return n, 0, err
 			}
-			if onRows != nil {
-				onRows(n)
+			if l.onRows != nil {
+				l.onRows(n)
 			}
 		}
 	}
+}
+
+// deferSecondaryIndexes drops the tables' secondary indexes and returns the
+// function that builds them again, once, over the bulk-loaded rows, inside
+// the same transaction. Constraint, unique and replica identity indexes stay
+// in place.
+func deferSecondaryIndexes(ctx context.Context, tx *sql.Tx, tables []string) (func() error, error) {
+	indexes, err := secondaryIndexes(ctx, tx, tables)
+	if err != nil {
+		return nil, err
+	}
+	for _, ix := range indexes {
+		if _, err := tx.ExecContext(ctx, "DROP INDEX "+quoteIdent(ix.name)); err != nil {
+			return nil, fmt.Errorf("set aside index %s: %w", ix.name, err)
+		}
+	}
+	return func() error {
+		for _, ix := range indexes {
+			start := time.Now()
+			if _, err := tx.ExecContext(ctx, ix.definition); err != nil {
+				return fmt.Errorf("rebuild index %s: %w", ix.name, err)
+			}
+			restorePhase(ctx, "index", ix.name, start)
+		}
+		return nil
+	}, nil
 }
 
 func decodeValue(raw json.RawMessage, kind string) (any, error) {
@@ -821,7 +1266,11 @@ func decodeValue(raw json.RawMessage, kind string) (any, error) {
 		}
 		switch kind {
 		case kindBlob:
-			return base64.StdEncoding.DecodeString(s)
+			if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+				return b, nil
+			}
+			// An older dump wrote text stored in a BLOB column as text.
+			return []byte(s), nil
 		case kindInteger:
 			if v, err := strconv.ParseInt(s, 10, 64); err == nil {
 				return v, nil
@@ -864,7 +1313,7 @@ func resetIdentities(ctx context.Context, tx *sql.Tx) error {
 // when selected is non-nil. Table locks serialize ordinary inserts with the
 // MAX/MIN check; sequences themselves are only moved forward. This matters
 // because setval is not rolled back with the surrounding transaction.
-func advanceIdentities(ctx context.Context, tx *sql.Tx, selected map[string]bool) error {
+func advanceIdentities(ctx context.Context, tx queryer, selected map[string]bool) error {
 	rows, err := tx.QueryContext(ctx, `SELECT table_name, column_name FROM information_schema.columns
 		WHERE table_schema=current_schema() AND is_identity='YES' ORDER BY table_name, column_name`)
 	if err != nil {
@@ -924,6 +1373,11 @@ func advanceIdentities(ctx context.Context, tx *sql.Tx, selected map[string]bool
 		}
 	}
 	return nil
+}
+
+// ReadLogicalHeader reads the format and migration inventory of a logical dump.
+func ReadLogicalHeader(r io.Reader) (LogicalHeader, error) {
+	return newLogicalDecoder(r).header()
 }
 
 // ValidateLogical reads a whole dump and checks its structure and trailer

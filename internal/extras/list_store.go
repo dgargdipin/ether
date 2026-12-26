@@ -51,6 +51,10 @@ type storedExtra struct {
 	Size              int            `json:"sz,omitempty"`
 	DurationMs        int64          `json:"dm,omitempty"`
 	Source            string         `json:"src"`
+	Container         string         `json:"ct,omitempty"`
+	VideoCodec        string         `json:"vc,omitempty"`
+	AudioCodec        string         `json:"ac,omitempty"`
+	BitrateKbps       int            `json:"br,omitempty"`
 	Partial           bool           `json:"partial,omitempty"`
 	Identity          string         `json:"id"`
 }
@@ -77,6 +81,10 @@ func toStoredExtra(e Extra) storedExtra {
 		Size:        e.Size,
 		DurationMs:  e.Duration.Milliseconds(),
 		Source:      e.Source,
+		Container:   e.Container,
+		VideoCodec:  e.VideoCodec,
+		AudioCodec:  e.AudioCodec,
+		BitrateKbps: e.BitrateKbps,
 		Identity:    e.identity,
 		Partial:     e.partial,
 	}
@@ -113,6 +121,10 @@ func (se storedExtra) toExtra() Extra {
 		Size:        se.Size,
 		Duration:    time.Duration(se.DurationMs) * time.Millisecond,
 		Source:      se.Source,
+		Container:   se.Container,
+		VideoCodec:  se.VideoCodec,
+		AudioCodec:  se.AudioCodec,
+		BitrateKbps: se.BitrateKbps,
 		identity:    id,
 		partial:     se.Partial,
 	}
@@ -128,6 +140,85 @@ func (s *Service) loadListDB(ctx context.Context, cacheKey string) ([]Extra, tim
 	if err != nil {
 		return nil, time.Time{}, false
 	}
+	return s.decodeList(payload, expiresAt)
+}
+
+// PrepareCinemaLists batches stored list reads for an already bounded candidate
+// set. Opening a list keeps the usual memory cache and cold refresh behavior.
+func (s *Service) PrepareCinemaLists(ctx context.Context, parents []core.Title, lang string) func(core.Title) ([]Extra, error) {
+	requests := make(map[core.RatingKey]listRequest, len(parents))
+	var guids map[core.RatingKey]string
+	if discover, ok := s.discover.(*PlexDiscover); ok && s.DiscoverAvailable() && discover.cachedGUID != nil && discover.cachedGUIDs != nil {
+		keys := make([]core.RatingKey, len(parents))
+		for i, parent := range parents {
+			keys[i] = parent.Key
+		}
+		guids = discover.cachedGUIDs(ctx, keys)
+		if guids == nil {
+			guids = map[core.RatingKey]string{}
+		}
+	}
+	args := make([]any, 0, len(parents))
+	for i := range parents {
+		parent := &parents[i]
+		req := s.listRequest(ctx, parent, lang, false, guids)
+		if req.cacheKey != "" {
+			requests[parent.Key] = req
+		}
+	}
+	now := s.now()
+	stored := make(map[string]listEntry, len(requests))
+	s.mu.Lock()
+	for _, req := range requests {
+		if entry, ok := s.lists[req.cacheKey]; ok && now.Before(entry.expires) {
+			stored[req.cacheKey] = entry
+		} else {
+			args = append(args, req.cacheKey)
+		}
+	}
+	s.mu.Unlock()
+	if disk := s.loadListsDB(ctx, args); disk == nil {
+		stored = nil
+	} else {
+		for key, entry := range disk {
+			stored[key] = entry
+		}
+	}
+	return func(parent core.Title) ([]Extra, error) {
+		listCtx, cancel := core.WithDetailEnrichment(ctx)
+		defer cancel()
+		return s.list(listCtx, &parent, lang, requests[parent.Key], stored)
+	}
+}
+
+func (s *Service) loadListsDB(ctx context.Context, args []any) map[string]listEntry {
+	out := make(map[string]listEntry, len(args))
+	if s.db == nil || len(args) == 0 {
+		return out
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+	rows, err := s.db.QueryContext(ctx, `SELECT cache_key, payload, expires_at FROM extras_lists WHERE cache_key IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil // Let the existing individual lookup retry if needed.
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, payload string
+		var expiresAt int64
+		if err := rows.Scan(&key, &payload, &expiresAt); err != nil {
+			return nil
+		}
+		if items, expires, ok := s.decodeList(payload, expiresAt); ok {
+			out[key] = listEntry{extras: items, expires: expires}
+		}
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return out
+}
+
+func (s *Service) decodeList(payload string, expiresAt int64) ([]Extra, time.Time, bool) {
 	expires := time.Unix(expiresAt, 0).UTC()
 	if !s.now().Before(expires) {
 		return nil, time.Time{}, false

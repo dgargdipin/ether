@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/support"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // anonymousStreamKey marks a request the middleware admitted without a
@@ -149,8 +150,12 @@ func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handl
 			// The viewer's policy is then fixed for this one request.
 			r = r.WithContext(frontend.WithRequestMemo(r.Context()))
 		}
-		if (r.Method == http.MethodGet || r.Method == http.MethodHead || rt.Pattern == "/Items/{id}/PlaybackInfo") && !reqmemo.Active(r.Context()) {
+		if rt.Pattern == "/Items/{id}/PlaybackInfo" {
+			r = r.WithContext(reqmemo.WithPageSnapshot(r.Context()))
+		} else if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !reqmemo.Active(r.Context()) {
 			r = r.WithContext(reqmemo.With(r.Context()))
+			w = reqmemo.Writer(r.Context(), w)
+			defer reqmemo.End(r.Context())
 		}
 		if trace := playbackRequestTrace(rt, r); trace != "" {
 			r = r.WithContext(frontend.WithPlaybackRequestTrace(r.Context(), trace))
@@ -161,8 +166,9 @@ func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handl
 
 func isSensitiveAuthRoute(pattern string) bool {
 	switch pattern {
-	case "/Ether/WebExtras", "/Auth/Keys", "/Auth/Keys/{key}", "/Auth/Keys/{key}/Delete",
-		"/Users/New", "/Users/{userId}/Password", "/Users/Password":
+	case "/QuickConnect/Connect", "/Ether/WebExtras", "/Auth/Keys", "/Auth/Keys/{key}", "/Auth/Keys/{key}/Delete",
+		"/Users/New", "/Users/{userId}/Password", "/Users/Password",
+		"/Library/Media/Updated", "/Library/MediaFolders", "/Library/VirtualFolders", "/Library/PhysicalPaths":
 		return true
 	}
 	return false
@@ -174,29 +180,48 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 		return next
 	}
 	sensitive := isSensitiveAuthRoute(rt.Pattern)
-	if !sensitive && i.pages != nil && i.host.PageFreshness != nil {
+	switch rt.Pattern {
+	case "/UserViews", "/Users/{userId}/Views", "/Items/Latest", "/Users/{userId}/Items/Latest":
 		original := next
-		cached := i.pages.wrap(next, i.host.PageFreshness, i.warmCachedDetail)
-		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if i.protocol == "jellyfin" {
-				if _, ok := i.host.SkipMarkers.(frontend.RemoteMarkerWarmer); ok {
-					detail := rt.Pattern == "/Items/{id}" || rt.Pattern == "/Users/{userId}/Items/{id}"
-					preroll := rt.Pattern == "/Items/{id}/Intros" || rt.Pattern == "/Users/{userId}/Items/{id}/Intros"
-					if (detail && rokuSegmentDetail(r)) || (preroll && isJellyfinRoku(device(r))) {
-						// These requests must stage the current source or mark a fresh play.
+		next = i.homeRoute(next.ServeHTTP, strings.HasSuffix(rt.Pattern, "/Latest"))
+		// The Home worker owns body publication for bounded requests.
+		if i.pages != nil {
+			home := next
+			cached := i.pages.wrap(original, i.host, i.warmCachedDetail)
+			next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r = r.WithContext(frontend.WithHomeSourceReporter(r.Context(), i.host.ReportHomeSourceFailure))
+				if frontend.HasHomeResponseBudget(r.Context()) {
+					home.ServeHTTP(w, r)
+				} else {
+					cached.ServeHTTP(w, r)
+				}
+			})
+		}
+	default:
+		if !sensitive && i.pages != nil && i.host.PageFreshness != nil {
+			original := next
+			cached := i.pages.wrap(next, i.host, i.warmCachedDetail)
+			next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if i.protocol == "jellyfin" {
+					if _, ok := i.host.SkipMarkers.(frontend.RemoteMarkerWarmer); ok {
+						detail := rt.Pattern == "/Items/{id}" || rt.Pattern == "/Users/{userId}/Items/{id}"
+						preroll := rt.Pattern == "/Items/{id}/Intros" || rt.Pattern == "/Users/{userId}/Items/{id}/Intros"
+						if (detail && rokuSegmentDetail(r)) || (preroll && isJellyfinRoku(device(r))) {
+							// These requests must stage the current source or mark a fresh play.
+							original.ServeHTTP(w, r)
+							return
+						}
+					}
+				}
+				if !publicRoutesAllowlist[rt] {
+					if _, _, err := i.viewer(r); err != nil {
 						original.ServeHTTP(w, r)
 						return
 					}
 				}
-			}
-			if !publicRoutesAllowlist[rt] {
-				if _, _, err := i.viewer(r); err != nil {
-					original.ServeHTTP(w, r)
-					return
-				}
-			}
-			cached.ServeHTTP(w, r)
-		})
+				cached.ServeHTTP(w, r)
+			})
+		}
 	}
 	var grantHLS http.Handler
 	if !sensitive {
@@ -237,6 +262,7 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 			mediaBrowserError(w, r, http.StatusNotFound)
 			return
 		}
+		perftrace.CataloguePhase(r.Context(), "authentication")
 		v, token, err := i.authenticate(r)
 		if temporaryIdentityFailure(err) {
 			w.Header().Set("Retry-After", "2")
@@ -272,6 +298,9 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 				}
 			}
 		}
-		next.ServeHTTP(w, r)
+		frontend.ServeCatalogueViewer(w, r, v.ID, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			perftrace.CataloguePhase(r.Context(), "handler")
+			next.ServeHTTP(w, r)
+		}))
 	})
 }

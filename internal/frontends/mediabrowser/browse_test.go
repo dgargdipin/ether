@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 func TestItemDetailPassesVerifiedPeer(t *testing.T) {
@@ -208,6 +211,67 @@ func TestSearchHintsUsesExperience(t *testing.T) {
 	}
 }
 
+func TestSearchHintsRequiresCompletedTitleRead(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	for _, surface := range []frontend.Protocol{"emby", "jellyfin"} {
+		for _, tc := range []struct {
+			name   string
+			status int
+			read   func(context.CancelFunc) error
+		}{
+			{name: "empty", status: http.StatusOK, read: func(context.CancelFunc) error { return nil }},
+			{name: "deadline", status: http.StatusServiceUnavailable, read: func(context.CancelFunc) error { return context.DeadlineExceeded }},
+			{name: "no result", status: http.StatusServiceUnavailable, read: func(context.CancelFunc) error {
+				runtime.Goexit()
+				return nil
+			}},
+			{name: "canceled", status: http.StatusServiceUnavailable, read: func(cancel context.CancelFunc) error {
+				cancel()
+				return context.Canceled
+			}},
+		} {
+			t.Run(string(surface)+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ctx, timing := perftrace.WithCatalogueTiming(ctx)
+				experience := frontendtest.Experience{SearchFunc: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, _ string, _ frontend.ItemQuery) (frontend.SearchPage, error) {
+					perftrace.CatalogueBranchPhase(ctx, "exact_total")
+					return frontend.SearchPage{}, tc.read(cancel)
+				}}
+				inst, err := mount(t.Context(), frontend.Host{Identity: identity, Experience: experience}, "test", surface)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer inst.Close(t.Context())
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/Search/Hints?SearchTerm=star&Limit=24", nil)
+				req.Header.Set("X-Emby-Token", "grant")
+				rec := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(rec, req)
+				if rec.Code != tc.status {
+					t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+				}
+				phase, phases := timing.Snapshot()
+				wantPhase := "search_hints_wait_titles"
+				if tc.status == http.StatusOK {
+					wantPhase = "search_hints_response"
+					if !strings.Contains(rec.Body.String(), `"SearchHints":[]`) || !strings.Contains(rec.Body.String(), `"TotalRecordCount":0`) {
+						t.Fatalf("completed empty read returned %s", rec.Body.String())
+					}
+				} else if strings.Contains(rec.Body.String(), "SearchHints") {
+					t.Fatalf("failed read returned a hint page: %s", rec.Body.String())
+				}
+				if phase != wantPhase {
+					t.Errorf("phase = %q, want %q", phase, wantPhase)
+				}
+				if _, ok := phases["search_hints_titles_exact_total"]; !ok {
+					t.Errorf("title branch phase is missing: %v", phases)
+				}
+			})
+		}
+	}
+}
+
 func TestLibraryQueriesUseNeutralFilters(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 2}
 	called := false
@@ -291,14 +355,14 @@ func TestLikesUseAtomicExperienceMutation(t *testing.T) {
 
 func TestOnlyPresentedRowsReportImpressions(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 1}
-	var handles []string
+	var mu sync.Mutex
+	var impressions []frontend.RowInteraction
 	exp := frontendtest.Experience{RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
 		return []frontend.Row{{Purpose: frontend.RowNextUp, Handle: "first", Items: []frontend.Title{{Key: 1, Type: "movie"}}}, {Purpose: frontend.RowNextUp, Handle: "second", Items: []frontend.Title{{Key: 2, Type: "movie"}}}}, nil
 	}, ReportRowInteractionFunc: func(_ context.Context, r frontend.RowInteraction) error {
-		if r.Viewer != viewer || r.Protocol != "jellyfin" || r.Kind != frontend.RowImpression {
-			t.Fatal(r)
-		}
-		handles = append(handles, r.Handle)
+		mu.Lock()
+		defer mu.Unlock()
+		impressions = append(impressions, r)
 		return nil
 	}}
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
@@ -306,12 +370,20 @@ func TestOnlyPresentedRowsReportImpressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/Shows/NextUp?StartIndex=1&Limit=1", nil)
 	r.Header.Set("X-Emby-Token", "grant")
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || len(handles) != 1 || handles[0] != "second" {
-		t.Fatal(w.Code, handles)
+	inst.(*instance).flushBackground()
+	mu.Lock()
+	defer mu.Unlock()
+	if w.Code != 200 || len(impressions) != 1 {
+		t.Fatalf("status=%d impressions=%+v", w.Code, impressions)
+	}
+	got := impressions[0]
+	if got.Viewer == nil || got.Viewer.ID != viewer.ID || got.Protocol != "jellyfin" || got.Kind != frontend.RowImpression || got.Handle != "second" {
+		t.Fatalf("unexpected impression: %+v", got)
 	}
 }
 

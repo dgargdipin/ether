@@ -18,7 +18,6 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
@@ -49,10 +48,12 @@ const (
 )
 
 type torBox struct {
-	api         *accountPacer
-	key         string
-	opts        ProviderOptions
-	mediaOrigin string
+	api                *accountPacer
+	key                string
+	opts               ProviderOptions
+	mediaOrigin        string
+	defaultMediaClient bool
+	mediaBudget        torBoxMediaBudget
 	// edgeApproval, when set (tests), aliases fixture hosts as CDN edges of
 	// each other; production approval runs without it.
 	edgeApproval func(raw, candidate string) bool
@@ -65,11 +66,12 @@ type torBox struct {
 }
 
 func newTorBox(key string, opts ProviderOptions) *torBox {
-	if opts.MediaHTTPClient == nil {
-		base := egress.Client(egress.CapDebrid, 20*time.Second)
-		opts.MediaHTTPClient = (&safefetch.Guard{}).Client(base)
+	defaultMediaClient := opts.MediaHTTPClient == nil
+	if defaultMediaClient {
+		base := newDebridClient(20 * time.Second)
+		opts.MediaHTTPClient = (&safefetch.Guard{RequireProxyDNSOrigin: true}).Client(base)
 	}
-	return &torBox{api: opts.paces.forAccount("torbox", key, opts.Now), key: key, opts: opts.withDefaults(torBoxBase), mediaOrigin: opts.BaseURL, known: make(map[string]string)}
+	return &torBox{api: opts.paces.forAccount("torbox", key, opts.Now), key: key, opts: opts.withDefaults(torBoxBase), mediaOrigin: opts.BaseURL, defaultMediaClient: defaultMediaClient, known: make(map[string]string)}
 }
 
 func (p *torBox) apiAccount() *accountPacer { return p.api }
@@ -236,6 +238,13 @@ func (p *torBox) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retEr
 		}
 		return nil, err
 	}
+	if core.KeepWork(ctx) && r.path == "/queued/getqueued" && status/100 == 2 {
+		if raw := bytes.TrimSpace(body); len(raw) == 0 || bytes.Equal(raw, []byte("null")) || bytes.Equal(raw, []byte("[]")) {
+			// An explicit empty queue; nil is kept for an envelope that
+			// carries no data field.
+			return json.RawMessage("[]"), nil
+		}
+	}
 	var env tbEnvelope
 	derr := decodeJSON("torbox", body, &env)
 	if status >= 200 && status < 300 && derr == nil && env.Success {
@@ -250,7 +259,7 @@ func (p *torBox) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retEr
 	logProviderResponse(ctx, p.key, status, env.Error, env.Detail)
 	err = p.classify(status, env)
 	if errors.Is(err, ErrRateLimited) {
-		p.api.pauseRefusal(retryDelay)
+		p.api.pauseRead(ctx, retryDelay)
 	}
 	return nil, err
 }
@@ -289,13 +298,29 @@ func (p *torBox) classify(status int, env tbEnvelope) error {
 }
 
 func (p *torBox) CheckCached(ctx context.Context, hashes []string) (map[string]bool, error) {
-	out := make(map[string]bool, len(hashes))
+	verdicts, err := p.cacheVerdicts(ctx, hashes, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(verdicts))
+	for hash, verdict := range verdicts {
+		out[hash] = verdict.State == CacheCached
+	}
+	return out, nil
+}
+
+func (p *torBox) checkCachedFiles(ctx context.Context, hashes []string) (map[string]CacheVerdict, error) {
+	return p.cacheVerdicts(ctx, hashes, true)
+}
+
+func (p *torBox) cacheVerdicts(ctx context.Context, hashes []string, listFiles bool) (map[string]CacheVerdict, error) {
+	out := make(map[string]CacheVerdict, len(hashes))
 	// TorBox documents approximately 100 hashes per GET (URL-size bound).
 	// V1 hashes are fixed 40-byte strings: this stays below a 4.2 KiB URL
 	// and avoids serial availability round trips for ordinary search sets.
 	for start := 0; start < len(hashes); start += 100 {
 		batch := hashes[start:min(start+100, len(hashes))]
-		q := url.Values{"hash": {strings.Join(batch, ",")}, "format": {"object"}, "list_files": {"false"}}
+		q := url.Values{"hash": {strings.Join(batch, ",")}, "format": {"object"}, "list_files": {strconv.FormatBool(listFiles)}}
 		data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/checkcached", query: q})
 		if err != nil {
 			return nil, err
@@ -313,9 +338,21 @@ func (p *torBox) CheckCached(ctx context.Context, hashes []string) (map[string]b
 			value := bytes.TrimSpace(values[h])
 			switch {
 			case len(value) == 0, bytes.Equal(value, []byte("false")):
-				out[h] = false
+				out[h] = CacheVerdict{State: CacheNotCached, TTL: -1}
 			case value[0] == '{', bytes.Equal(value, []byte("true")):
-				out[h] = true
+				verdict := CacheVerdict{State: CacheCached, TTL: -1}
+				if listFiles && value[0] == '{' {
+					var item struct {
+						Files []tbFile `json:"files"`
+					}
+					if json.Unmarshal(value, &item) == nil && item.Files != nil {
+						verdict.Files = make([]File, 0, len(item.Files))
+						for _, file := range item.Files {
+							verdict.Files = append(verdict.Files, File{Path: file.Name, Size: file.Size, MIMEType: file.MIMEType})
+						}
+					}
+				}
+				out[h] = verdict
 			}
 		}
 	}
@@ -497,7 +534,36 @@ func (t *tbTorrent) createdSince(answered time.Time) bool {
 	return err == nil && !c.Before(answered.Add(-torBoxCreateWindow)) && !c.After(answered)
 }
 
-func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+// createdProof is what an added item's created_at proves about who made
+// it, by the same rule as removal: the add made it only when createdSince
+// holds and the last account listing did not show the hash (held). That
+// is partial proof: another add of the same hash inside the window cannot
+// be told apart. A listing that showed the hash, or a created_at older
+// than the window, means the item was already on the account. A created_at
+// after the answer, a missing Date or an unreadable time proves nothing.
+func (t *tbTorrent) createdProof(answered time.Time, held bool) (origin, proof string, evidence map[string]string) {
+	created, err := time.Parse(time.RFC3339, t.CreatedAt)
+	if err != nil {
+		return originUnknown, proofNone, nil
+	}
+	evidence = map[string]string{"created_at": t.CreatedAt}
+	if held {
+		evidence["listed"] = "true"
+	}
+	switch {
+	case answered.IsZero():
+		return originUnknown, proofNone, evidence
+	case held:
+		return originReused, proofPartial, evidence
+	case t.createdSince(answered):
+		return originCreated, proofPartial, evidence
+	case created.Before(answered.Add(-torBoxCreateWindow)):
+		return originReused, proofStrong, evidence
+	}
+	return originUnknown, proofNone, evidence
+}
+
+func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, err error) {
 	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
@@ -507,13 +573,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 		}
 	}
 	id, added := req.TorrentID, false
-	// The add's answer does not say whether it made a new item or found
-	// the hash already on the account (another app's, say). Only an item
-	// whose created_at shows this add made it is this call's to remove, and
-	// never one the last account listing held.
+	// The add's answer and creation time can suggest a new item, but
+	// neither can exclude an add by another app.
 	created := false
 	var createdBy time.Time // TorBox's clock at the create answer
 	vetoed := p.list.showedHeld(req.InfoHash)
+	var att *claimAttempt
 	if id == "" {
 		// createtorrent enforces add_only_if_cached atomically. An extra
 		// checkcached here repeats the shortlist's bulk query, adds a network
@@ -531,11 +596,14 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 		// individual files itself (#667).
 		_ = mw.WriteField("allow_zip", "false")
 		if req.CachedOnly {
+			// as_queued overrides this guard. Explicit downloads leave the
+			// guard off and can follow a queue entry if TorBox returns one.
 			_ = mw.WriteField("add_only_if_cached", "true")
 		}
 		_ = mw.Close()
+		att = req.claims.begin()
 		var reply apiReply
-		data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/createtorrent", body: &body, ctype: mw.FormDataContentType(), reply: &reply})
+		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/torrents/createtorrent", body: &body, ctype: mw.FormDataContentType(), reply: &reply})
 		createdBy = torBoxCreateAnswered(reply.header)
 		if errors.Is(err, errDuplicateTorrent) {
 			// The account may contain an item added by another app/node.
@@ -543,6 +611,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 			// never identify it by a similar title or delete the existing item.
 			var active int
 			id, active, err = p.findDuplicate(ctx, req.InfoHash)
+			if id != "" && err == nil {
+				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originReconciled, proof: proofWeak,
+					evidence: map[string]string{"answer": "duplicate"}})
+			} else {
+				att.fail(errDuplicateTorrent)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -562,6 +636,8 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 			}
 		} else {
 			if err != nil {
+				keepAddRejected(ctx, err)
+				att.fail(err)
 				return nil, err
 			}
 			var out struct {
@@ -572,11 +648,23 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 				ActiveLimit            json.Number `json:"active_limit"`
 			}
 			if err := json.Unmarshal(data, &out); err != nil {
-				return nil, errors.New("torbox: createtorrent returned no torrent id")
+				att.ack(claimAnswer{})
+				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
-			if tid := tbID(out.TorrentID); tid != "" {
+			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
+			switch {
+			case (tid == "") == (qid == ""):
+				att.ack(claimAnswer{})
+				return nil, fmt.Errorf("torbox: create answer did not identify one item: %w", ErrTransport)
+			case tid != "":
 				id, added = tid, true
-			} else if qid := tbID(out.QueuedID); qid != "" {
+				// The add of a held hash can answer with its existing id.
+				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
+			default:
+				// A queued id in this add's own answer is taken as this add's
+				// entry, provisionally: that is not measured.
+				att.ack(claimAnswer{itemKind: itemQueued, altID: qid, origin: originUnknown, proof: proofPartial,
+					evidence: map[string]string{"answer": "queued"}})
 				qhash := strings.ToLower(strings.TrimSpace(out.Hash))
 				if qhash == "" {
 					qhash = strings.ToLower(strings.TrimSpace(req.InfoHash))
@@ -584,24 +672,22 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 				active := tbCount(out.CurrentActiveDownloads)
 				qerr := fmt.Errorf("torbox: torrent queued: %w", core.ErrNotCached)
 				if req.CachedOnly {
-					if req.RemoveUncached {
-						rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-						defer cancel()
-						if req.mayRemove(rctx, qid) {
-							_ = p.removeQueued(rctx, qid)
-						}
-					}
+					rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removalTimeout)
+					defer cancel()
+					req.removeTrial(rctx, att, reasonQueuedTrial, qid, req.mayRemove, p.removeQueued)
 					return nil, qerr
 				}
 				return nil, queued(qid, qhash, active, qerr)
-			} else {
-				return nil, errors.New("torbox: createtorrent returned no torrent id")
 			}
 		}
 	}
-	cleanup := func() bool { return req.cleanupAdded(ctx, created, id, p.Remove) }
+	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, created, id, p.Remove) }
 	var t *tbTorrent
-	var err error
+	defer func() {
+		ready := t != nil && (t.DownloadPresent || t.DownloadFinished)
+		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
+	}()
+	proved := !added
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		if t, err = p.torrent(ctx, id); err != nil {
 			if errors.Is(err, ErrGone) {
@@ -612,6 +698,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 			}
 		} else {
 			created = created || added && !vetoed && t.createdSince(createdBy)
+			// Only the item the add answered with proves anything about this
+			// add: a listing of another id records no proof.
+			if !proved && tbID(t.ID) == id {
+				proved = true
+				att.prove(t.createdProof(createdBy, vetoed))
+			}
 			if t.DownloadPresent || t.DownloadFinished {
 				break
 			}
@@ -622,7 +714,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 	}
 	if t == nil || !(t.DownloadPresent || t.DownloadFinished) {
 		err := fmt.Errorf("torbox: torrent is not ready: %w", core.ErrNotCached)
-		if req.CachedOnly && cleanup() {
+		if req.CachedOnly && cleanup(reasonUncachedTrial) {
 			return nil, err
 		}
 		return nil, pending(id, err)
@@ -645,7 +737,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup()
+		cleanup(reasonFailedTrial)
 		return nil, err
 	}
 	p.rememberKnown(req.InfoHash, id)
@@ -656,8 +748,9 @@ func (p *torBox) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if h.TorrentID == "" || h.FileID == "" {
 		return DirectLink{}, ErrGone
 	}
-	if u := p.recent.take(h.TorrentID, h.FileID, p.opts.Now()); u != "" {
-		return DirectLink{URL: u, Size: h.Size, Expires: p.opts.Now().Add(torBoxLinkTTL)}, nil
+	if dl := p.recent.takeLink(h.TorrentID, h.FileID, p.opts.Now()); dl.URL != "" {
+		dl.Size = h.Size
+		return dl, nil
 	}
 	return p.requestDL(ctx, h.TorrentID, h.FileID, h.Size)
 }
@@ -682,7 +775,17 @@ func (p *torBox) requestDL(ctx context.Context, torrentID, fileID string, size i
 		p.forgetKnown(torrentID)
 		return DirectLink{}, fmt.Errorf("torbox: requestdl returned no link: %w", ErrGone)
 	}
-	return DirectLink{URL: link, Size: size, Expires: p.opts.Now().Add(torBoxLinkTTL)}, nil
+	dl := DirectLink{URL: link, Size: size, Expires: p.opts.Now().Add(torBoxLinkTTL)}
+	if providerCredentialEcho(p.key, link) && fixedAPIHost(p.opts.BaseURL) == fixedAPIHost(torBoxBase) {
+		if stripped, ok := torBoxTokenSlot(link, p.key, ""); ok && guardProviderURL(p.key, stripped, true) == nil {
+			u, _ := url.Parse(stripped)
+			dl.URL, dl.torBoxTokenHost = stripped, u.Hostname()
+		}
+	}
+	if err := guardProviderURL(p.key, dl.URL, true); err != nil {
+		return DirectLink{}, err
+	}
+	return dl, nil
 }
 
 func (p *torBox) Remove(ctx context.Context, torrentID string) error {

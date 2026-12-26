@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
+
+// A policy refusal is specific to this channel request, not source health.
+var errChannelSourceLimit = errors.New("source outside channel policy")
 
 // PrepareChannel is an internal playout operation. One viewing session may
 // overlap at most three programme sources for continuity. The server and user
@@ -22,6 +26,24 @@ func (m *Manager) PrepareChannel(ctx context.Context, u *core.User, key core.Rat
 func (m *Manager) PrepareChannelRelease(ctx context.Context, u *core.User, key core.RatingKey, caps core.ClientCaps, group, release string) (*core.PlaySession, error) {
 	return m.prepareChannelRelease(ctx, u, key, caps, group, release)
 }
+
+func channelSourceCaps(caps core.ClientCaps) core.ClientCaps {
+	if height := caps.ChannelPreloadMaxHeight(); height > 0 {
+		caps.MaxHeight = height
+		caps.MaxBitrateKbps = 0
+		if height == 2160 {
+			// These describe the source decoder. Viewer output is negotiated
+			// by the fixed channel ladder.
+			caps.VideoCodecs = []string{"h264", "hevc"}
+			caps.HDR10, caps.DolbyVision = true, true
+			caps.DVProfiles = []int{7, 8}
+		} else {
+			caps.BroadcastReadyRelease = ""
+		}
+	}
+	return caps
+}
+
 func (m *Manager) prepareChannelRelease(ctx context.Context, u *core.User, key core.RatingKey, caps core.ClientCaps, group, release string) (*core.PlaySession, error) {
 	if u == nil {
 		return nil, core.ErrUnauthorized
@@ -29,6 +51,7 @@ func (m *Manager) prepareChannelRelease(ctx context.Context, u *core.User, key c
 	if len(group) < 16 || len(group) > 128 || strings.ContainsAny(group, "/\\\x00\r\n") {
 		return nil, fmt.Errorf("invalid channel session")
 	}
+	caps = channelSourceCaps(caps)
 	id := m.prepareIdentity(u.ID, key, caps, release, release != "", release != "")
 	m.mu.Lock()
 	if m.channelGroups == nil {
@@ -145,7 +168,9 @@ func (m *Manager) reservationCountsForMultiviewLocked(id identity, mvGroup strin
 		add(s.ident, "session/"+sid)
 	}
 	for other := range m.reservations {
-		add(other, pendingID("", other))
+		if !other.decisionHead {
+			add(other, pendingID("", other))
+		}
 	}
 	for k, uid := range units {
 		total++
@@ -260,6 +285,12 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 	}
 	return nil
 }
+
+// RefreshLiveActivity schedules a cluster snapshot for an existing tune.
+func (m *Manager) RefreshLiveActivity(ctx context.Context) {
+	m.reg.pokeContext(ctx)
+}
+
 func (m *Manager) EndChannel(group string) {
 	m.mu.Lock()
 	delete(m.externalGroups, group)
@@ -267,20 +298,23 @@ func (m *Manager) EndChannel(group string) {
 	m.reg.poke()
 }
 
-func (m *Manager) channelSourceAllowed(s *session, r core.Release) bool {
+func (m *Manager) channelSourceAllowed(ctx context.Context, s *session, r core.Release) bool {
 	if s.caps.BroadcastBitrateKbps <= 0 {
 		return true
+	}
+	if s.caps.OpensReadyUHDChannelSource() && r.ID != s.caps.BroadcastReadyRelease {
+		return false
 	}
 	if r.Info.FullSeason {
 		r.Size = 0
 	}
-	if s.title == nil || !releasepolicy.ChannelSourceAllowed(r, s.title.Runtime, s.caps.BroadcastBitrateKbps) {
+	if s.title == nil || !releasepolicy.ChannelSourceAllowed(r, s.title.Runtime, s.caps) {
 		return false
 	}
 	if policy, ok := m.deps.Resolver.(interface {
-		ChannelSourceAllowed(core.Release, core.ClientCaps, *core.Title) bool
+		ChannelSourceAllowed(context.Context, core.Release, core.ClientCaps, *core.Title) bool
 	}); ok {
-		return policy.ChannelSourceAllowed(r, s.caps, s.title)
+		return policy.ChannelSourceAllowed(ctx, r, s.caps, s.title)
 	}
 	return true
 }
@@ -301,6 +335,7 @@ func (m *Manager) ChannelReadyRelease(ctx context.Context, u *core.User, key cor
 	if err != nil || title == nil {
 		return "", false
 	}
+	caps = channelSourceCaps(caps)
 	req := core.ResolveRequest{Title: title, Client: caps, User: u, Exclude: caps.BroadcastExclude}
 	r, ok := ready.ReadyChannelRelease(ctx, req)
 	if ok {
@@ -312,7 +347,7 @@ func (m *Manager) ChannelReadyRelease(ctx context.Context, u *core.User, key cor
 		return "", false
 	}
 	rec, err := m.resume.get(ctx, u.ID, key)
-	if err != nil || rec == nil || rec.size <= 0 || rec.duration <= 0 || m.now().Before(rec.updatedAt) || m.now().Sub(rec.updatedAt) > 5*time.Minute || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.BroadcastBitrateKbps) {
+	if err != nil || rec == nil || rec.size <= 0 || rec.duration <= 0 || m.now().Before(rec.updatedAt) || m.now().Sub(rec.updatedAt) > 5*time.Minute || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.ChannelSourceBitrateLimit()) {
 		return "", false
 	}
 	remembered, ok := m.deps.Resolver.(interface {

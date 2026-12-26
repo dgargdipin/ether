@@ -45,7 +45,6 @@ import {
 } from "lucide-react";
 import {
   forwardRef,
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -69,13 +68,15 @@ import {
 } from "react-router-dom";
 import { AppProvider, useApp } from "./app-context";
 import { useMediaQuery } from "./lib/hooks";
+import { lazyComponent } from "./lib/lazy";
 import { t, tn } from "./i18n";
 import { I18nProvider, LanguagePicker } from "./i18n/react";
 import { Brand, BrandSplash, EtherMark } from "./components/brand";
+import { prefersReducedMotion } from "./components/ContinuumAssembly";
 import { CommandSearch } from "./components/CommandSearch";
 import { HeaderServerName } from "./components/HeaderServerName";
 import { ExplainProvider } from "./components/Explain";
-import { WatchButton } from "./components/WatchButton";
+import { WatchButton, WebPlayerAvailability } from "./components/WatchButton";
 import { AskEther } from "./components/agent/AskEther";
 import { Drawer } from "./components/Drawer";
 import { ErrorPanel } from "./components/feedback";
@@ -110,40 +111,41 @@ import { theme } from "./theme";
 import Home from "./pages/Home";
 import Login from "./pages/Login";
 import { SetupCode } from "./pages/SetupCode";
-import Startup, { isStarting } from "./pages/Startup";
+import { useServerReconnect } from "./components/ServerProgress";
+import Startup, { DatabaseUnavailable, isStarting } from "./pages/Startup";
 import { studioBackLink } from "./pages/collections/links";
 
 const loadRecommendations = () => import("./pages/recommendations/Recommendations");
-const CollectionsGallery = lazy(() => import("./pages/collections/Gallery"));
-const CollectionTemplates = lazy(() => import("./pages/collections/Templates"));
-const CollectionEditor = lazy(() => import("./pages/collections/Editor"));
-const Recommendations = lazy(loadRecommendations);
-const ViewersList = lazy(() => import("./pages/viewers/ViewersList"));
-const ViewerProfile = lazy(() => import("./pages/viewers/ViewerProfile"));
+const CollectionsGallery = lazyComponent(() => import("./pages/collections/Gallery"));
+const CollectionTemplates = lazyComponent(() => import("./pages/collections/Templates"));
+const CollectionEditor = lazyComponent(() => import("./pages/collections/Editor"));
+const Recommendations = lazyComponent(loadRecommendations);
+const ViewersList = lazyComponent(() => import("./pages/viewers/ViewersList"));
+const ViewerProfile = lazyComponent(() => import("./pages/viewers/ViewerProfile"));
 const settingsPage = <K extends keyof typeof import("./pages/settings/pages")>(name: K) =>
-  lazy(() => import("./pages/settings/pages").then((m) => ({ default: m[name] })));
+  lazyComponent(() => import("./pages/settings/pages").then((m) => ({ default: m[name] })));
 const GeneralPage = settingsPage("GeneralPage");
-const Apps = lazy(() => import("./pages/apps/Apps"));
+const Apps = lazyComponent(() => import("./pages/apps/Apps"));
 const ServicesPage = settingsPage("ServicesPage");
 const MaintenancePage = settingsPage("MaintenancePage");
 const ClusterPage = settingsPage("ClusterPage");
-const Setup = lazy(() => import("./pages/Setup"));
-const Activity = lazy(() => import("./pages/activity/Activity"));
-const Notifications = lazy(() => import("./pages/notifications/Notifications"));
-const Flows = lazy(() => import("./pages/flows/Flows"));
-const LiveTV = lazy(() => import("./pages/livetv/LiveTV"));
-const Calendar = lazy(() => import("./pages/calendar/Calendar"));
-const Libraries = lazy(() => import("./pages/libraries/Libraries"));
-const Metadata = lazy(() => import("./pages/metadata/Metadata"));
-const Sources = lazy(() => import("./pages/sources/Sources"));
-const Releases = lazy(() => import("./pages/releases/Releases"));
-const Cache = lazy(() => import("./pages/cache/Cache"));
-const Playback = lazy(() => import("./pages/playback/Playback"));
-const DeveloperReference = lazy(() => import("./pages/plugins/DeveloperReference"));
-const Plugins = lazy(() => import("./pages/plugins/Plugins"));
-const Studio = lazy(() => import("./pages/plugins/Studio"));
-const PluginPage = lazy(() => import("./viewspec/PluginPage"));
-const Problems = lazy(() => import("./pages/problems/Problems"));
+const Setup = lazyComponent(() => import("./pages/Setup"));
+const Activity = lazyComponent(() => import("./pages/activity/Activity"));
+const Notifications = lazyComponent(() => import("./pages/notifications/Notifications"));
+const Flows = lazyComponent(() => import("./pages/flows/Flows"));
+const LiveTV = lazyComponent(() => import("./pages/livetv/LiveTV"));
+const Calendar = lazyComponent(() => import("./pages/calendar/Calendar"));
+const Libraries = lazyComponent(() => import("./pages/libraries/Libraries"));
+const Metadata = lazyComponent(() => import("./pages/metadata/Metadata"));
+const Sources = lazyComponent(() => import("./pages/sources/Sources"));
+const Releases = lazyComponent(() => import("./pages/releases/Releases"));
+const Cache = lazyComponent(() => import("./pages/cache/Cache"));
+const Playback = lazyComponent(() => import("./pages/playback/Playback"));
+const DeveloperReference = lazyComponent(() => import("./pages/plugins/DeveloperReference"));
+const Plugins = lazyComponent(() => import("./pages/plugins/Plugins"));
+const Studio = lazyComponent(() => import("./pages/plugins/Studio"));
+const PluginPage = lazyComponent(() => import("./viewspec/PluginPage"));
+const Problems = lazyComponent(() => import("./pages/problems/Problems"));
 
 /** react-router links for every AppKit navigation primitive. */
 const RouterAnchor = forwardRef<
@@ -292,15 +294,11 @@ function closeMobileDrawer(el: HTMLElement | null) {
 /**
  * The server's health pill on every page. It opens Problems; with problems
  * open it turns amber and counts them, otherwise it shows the same health
- * verdict as the Overview.
+ * verdict as the Overview and opens the items that verdict counts.
  */
 function HealthIndicator({ mobile = false }: { mobile?: boolean } = {}) {
-  const { boot } = useApp();
-  const verdict = useServerVerdict();
-  const counts = useProblemCounts(canReadProblems(boot.admins));
+  const verdict = useServerVerdict({ prioritizeOpenProblems: true });
   const ref = useRef<HTMLSpanElement>(null);
-  const open = counts?.open ?? 0;
-  const label = open ? tn(open, "{count} problem", "{count} problems") : verdict.label;
   return (
     <span
       ref={ref}
@@ -309,13 +307,13 @@ function HealthIndicator({ mobile = false }: { mobile?: boolean } = {}) {
       }
     >
       <Link
-        to="/problems"
-        aria-label={t("Server health: {status}", { status: label })}
-        data-problems-open={open || undefined}
+        to={verdict.countsItems ? "/problems?health=1" : "/problems"}
+        aria-label={t("Server health: {status}", { status: verdict.label })}
+        data-problems-open={verdict.openProblems}
         onClick={mobile ? () => closeMobileDrawer(ref.current) : undefined}
-        className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        className="inline-flex min-h-10 shrink-0 items-center whitespace-nowrap rounded-full transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:min-h-0"
       >
-        <LevelBadge level={open ? "warn" : verdict.level} label={label} />
+        <LevelBadge level={verdict.level} label={verdict.label} />
       </Link>
     </span>
   );
@@ -966,28 +964,55 @@ function Gate({ onReady }: { onReady: (animation?: boolean, version?: string) =>
     );
   }
   if (boot.setupCodeRequired) {
-    return <SetupCode error={setupCodeError} onReady={loadBoot} />;
+    return (
+      <DatabaseGate>
+        <SetupCode error={setupCodeError} onReady={loadBoot} />
+      </DatabaseGate>
+    );
   }
   if (boot.authRequired && !boot.authenticated && !unlocked) {
     return (
-      <Login
-        boot={boot}
-        onReady={() => {
-          setUnlocked(true);
-          void loadBoot();
-        }}
-      />
+      <DatabaseGate>
+        <Login
+          boot={boot}
+          onReady={() => {
+            setUnlocked(true);
+            void loadBoot();
+          }}
+        />
+      </DatabaseGate>
     );
   }
+  // Setup access can authenticate the console without an owner session.
+  const canDiscoverWebPlayers =
+    boot.authenticated && (boot.authRequired || boot.setupComplete) && !boot.admins;
   return (
-    <AppProvider boot={boot} reloadBoot={loadBoot}>
-      <Shell />
-      {(boot.authenticated || !boot.authRequired) && boot.hasSeasons ? <SeasonLayer /> : null}
-      {boot.setupComplete && boot.authenticated && boot.version && boot.version !== "dev" ? (
-        <AutomaticWhatsNew key={boot.version} version={boot.version} />
-      ) : null}
-    </AppProvider>
+    <DatabaseGate>
+      <AppProvider boot={boot} reloadBoot={loadBoot}>
+        <WebPlayerAvailability enabled={canDiscoverWebPlayers}>
+          <Shell />
+        </WebPlayerAvailability>
+        {(boot.authenticated || !boot.authRequired) && boot.hasSeasons ? <SeasonLayer /> : null}
+        {boot.setupComplete && boot.authenticated && boot.version && boot.version !== "dev" ? (
+          <AutomaticWhatsNew key={boot.version} version={boot.version} />
+        ) : null}
+      </AppProvider>
+    </DatabaseGate>
   );
+}
+
+/**
+ * Shows the database-unavailable page while the running server waits for its
+ * database. It follows the server's startup status every second; keeping that
+ * state here, not in Gate, means a poll re-renders only this component, never
+ * the console it wraps. A root re-render every second also restarted any route
+ * change still rendering, so a slow render could hold a navigation back.
+ */
+function DatabaseGate({ children }: { children: ReactNode }) {
+  const { status } = useServerReconnect({ baseline: null, stopWhenReady: false });
+  if (status?.phase === "waiting_database" && !status.databaseMove)
+    return <DatabaseUnavailable host={status.database?.host} />;
+  return children;
 }
 
 /** AppKit's shared dialogs and drawers, labelled in the active language. */
@@ -1014,10 +1039,9 @@ function Chrome({ children }: { children: ReactNode }) {
   );
 }
 
-const Me = lazy(() => import("./pages/me/Me"));
+const Me = lazyComponent(() => import("./pages/me/Me"));
 
 function MeScreen() {
-  useRouteDocumentTitle({ matched: true, parts: [t("Approve a TV")] });
   return (
     <Suspense fallback={<PageFallback />}>
       <Me />
@@ -1027,12 +1051,24 @@ function MeScreen() {
 
 export default function App() {
   const location = useLocation();
+  useEffect(() => {
+    try {
+      const prefix = "ether.childSetup.pending";
+      for (let index = localStorage.length - 1; index >= 0; index--) {
+        const key = localStorage.key(index);
+        if (key && (key === prefix || key.startsWith(prefix + ":"))) localStorage.removeItem(key);
+      }
+    } catch {
+      /* Storage is optional. */
+    }
+  }, []);
+  const portal = /^\/me(?:\/(?:apps|account|help))?$/.test(location.pathname);
   const [ready, setReady] = useState(false);
   const [bootVersion, setBootVersion] = useState<string | null>(null);
-  // Decided at page open from the last known server value, so the splash's
-  // minimum time runs from load (not from bootstrap) and never flashes on a
-  // server that turned it off. The server's answer can only hide it.
+  // Decide at page open using the device preference and last known server
+  // setting. The server's answer can only hide the splash.
   const [animation, setAnimation] = useState<boolean>(() => {
+    if (prefersReducedMotion()) return false;
     try {
       return localStorage.getItem("ether.startupAnimation") !== "false";
     } catch {
@@ -1063,11 +1099,9 @@ export default function App() {
           <ThemeProvider {...theme}>
             <UiLinkProvider link={RouterAnchor}>
               <ExplainProvider>
-                <Chrome>
-                  {location.pathname === "/me" ? <MeScreen /> : <Gate onReady={onReady} />}
-                </Chrome>
+                <Chrome>{portal ? <MeScreen /> : <Gate onReady={onReady} />}</Chrome>
               </ExplainProvider>
-              {location.pathname !== "/me" && animation ? <BrandSplash ready={ready} /> : null}
+              {!portal && animation ? <BrandSplash ready={ready} /> : null}
               <UpdateReady bootVersion={bootVersion} />
               <Toaster richColors closeButton position="bottom-right" />
             </UiLinkProvider>

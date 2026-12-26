@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,9 +90,13 @@ func TestPreProbeBaitAndNonVideoRejection(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing trace candidate for %s", bad.ID)
 		}
-		if !ct.Rejected || ct.Reason != ReasonNotAVideoFile || ct.HealthChecked {
+		want := ReasonNotAVideoFile
+		if strings.HasPrefix(bad.ID, "bait-") {
+			want = core.ReasonNotMediaFile
+		}
+		if !ct.Rejected || ct.Reason != want || ct.HealthChecked {
 			t.Errorf("%s (%q): Rejected=%v Reason=%q HealthChecked=%v; want Rejected=true Reason=%q HealthChecked=false",
-				bad.ID, bad.Name, ct.Rejected, ct.Reason, ct.HealthChecked, ReasonNotAVideoFile)
+				bad.ID, bad.Name, ct.Rejected, ct.Reason, ct.HealthChecked, want)
 		}
 	}
 
@@ -111,5 +116,65 @@ func TestPreProbeBaitAndNonVideoRejection(t *testing.T) {
 		if releaseparse.IsNonVideoRelease(tc.name, "", tc.titles...) {
 			t.Errorf("IsNonVideoRelease(%q) = true, want false", tc.name)
 		}
+	}
+}
+
+// Only a final executable extension rejects a release: a title or folder that
+// merely contains "Bat" stays playable.
+func TestExecutableRuleAppliesOnlyToFinalExtension(t *testing.T) {
+	now := time.Now().Add(-24 * time.Hour)
+	title := &core.Title{
+		Key: core.MovieKey(41107), Type: core.TypeMovie,
+		IDs:   core.IDs{TMDB: 41107, IMDB: "tt0052602"},
+		Title: "The Bat", Year: 1959, Runtime: 80 * time.Minute,
+		Released: time.Date(1959, 8, 1, 0, 0, 0, 0, time.UTC),
+	}
+	mk := func(id, name, fileName string, sizeMB int64) core.Release {
+		return core.Release{
+			ID: id, GUID: id, Indexer: "fake", Name: name, FileName: fileName,
+			NZBURL: "http://fake/" + id, Size: sizeMB << 20, PubDate: now, Grabs: 25,
+			Info: releaseparse.Parse(name),
+		}
+	}
+	folder := mk("bat-folder", "The.Bat.1959.1080p.BluRay.x264-GRP", "The.Bat.1959.1080p.BluRay.mkv", 6000)
+	bait := mk("bat-bait", "The.Bat.1959.1080p.BluRay.x264-GRP.bat", "", 6500)
+	for _, name := range []string{folder.Name, folder.FileName, "The.Bat.1959.1080p.BluRay.mkv"} {
+		if releaseparse.IsNonVideoRelease(name, "", title.Title) {
+			t.Errorf("IsNonVideoRelease(%q) = true, want false", name)
+		}
+	}
+
+	idx := &countingFetchIndexer{fakeIndexer: &fakeIndexer{releases: []core.Release{bait, folder}}}
+	var healthChecks atomic.Int64
+	svc := New(idx, fakeHealth{checks: &healthChecks}, nil, testCfg(), Options{})
+	t.Cleanup(func() { _ = svc.Close() })
+	res, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: appleTVCaps()})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if res.Release.ID != folder.ID {
+		t.Fatalf("winner = %q, want %s", res.Release.ID, folder.ID)
+	}
+	traces := svc.Traces()
+	if len(traces) != 1 {
+		t.Fatalf("traces = %d, want 1", len(traces))
+	}
+	seen := 0
+	for _, c := range traces[0].Candidates {
+		switch c.ReleaseID {
+		case bait.ID:
+			seen++
+			if !c.Rejected || c.Reason != core.ReasonNotMediaFile {
+				t.Errorf("%s: Rejected=%v Reason=%q, want rejected as %q", c.ReleaseID, c.Rejected, c.Reason, core.ReasonNotMediaFile)
+			}
+		case folder.ID:
+			seen++
+			if c.Rejected {
+				t.Errorf("%s rejected: %q", c.ReleaseID, c.Reason)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("traced %d of the 2 candidates: %+v", seen, traces[0].Candidates)
 	}
 }

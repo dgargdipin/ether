@@ -2,6 +2,8 @@ package livetv
 
 import (
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -9,7 +11,14 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// A slow machine finds as much as a quick one.
+func init() {
+	catchUpSearchWait, catchUpScanWait, liveSearchWait = time.Minute, time.Minute, time.Minute
+}
 
 func TestCatchUpLibraryWindowAndAccess(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
@@ -35,7 +44,7 @@ func TestCatchUpLibraryWindowAndAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.o.DB.ExecContext(t.Context(), "INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)", guideSource(ch), ch.GuideID, start.UnixMilli(), p.End.UnixMilli(), raw); err != nil {
+		if _, err = livetvtest.InsertAiring(t.Context(), s.o.DB, guideSource(ch), ch.GuideID, start.UnixMilli(), p.End.UnixMilli(), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -95,7 +104,7 @@ func TestCatchUpLibrarySort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.o.DB.ExecContext(t.Context(), "INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)", guideSource(ch), ch.GuideID, start.UnixMilli(), prog.End.UnixMilli(), raw); err != nil {
+		if _, err = livetvtest.InsertAiring(t.Context(), s.o.DB, guideSource(ch), ch.GuideID, start.UnixMilli(), prog.End.UnixMilli(), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -152,7 +161,7 @@ func TestCatchUpLibrarySearch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.o.DB.ExecContext(t.Context(), "INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)", guideSource(ch), ch.GuideID, start.UnixMilli(), prog.End.UnixMilli(), raw); err != nil {
+		if _, err = livetvtest.InsertAiring(t.Context(), s.o.DB, guideSource(ch), ch.GuideID, start.UnixMilli(), prog.End.UnixMilli(), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -166,5 +175,104 @@ func TestCatchUpLibrarySearch(t *testing.T) {
 	}
 	if page, err := h.CatchUpItems(t.Context(), &core.User{ID: 2}, frontend.CatchUpQuery{Search: "world"}); err != nil || len(page.Items) != 0 {
 		t.Fatalf("restricted viewer finds airings: %d, %v", len(page.Items), err)
+	}
+}
+
+func TestCatchUpLibraryVisiblePagesByStoredKey(t *testing.T) {
+	s := testService(t, Options{})
+	ctx := t.Context()
+	// A stale ID at the page boundary sorts beyond the one visible
+	// channel. The private channels on page one must remain private.
+	for i := 0; i <= 16; i++ {
+		id := "ch-" + strconv.Itoa(100+i)
+		ch := Channel{ID: id, Kind: "iptv", Enabled: true, Private: i < 16, Archive: &ChannelArchive{Days: 2, Mode: "xtream"}}
+		if i == 15 {
+			ch.ID = "zz-stale"
+		}
+		raw, err := json.Marshal(ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.o.DB.ExecContext(ctx, "INSERT INTO livetv_channels(id,data) VALUES(?,?)", id, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := s.Frontend().(frontend.CatchUpLibrary)
+	if visible, err := h.CatchUpLibraryVisible(ctx, &core.User{ID: 2}); err != nil || !visible {
+		t.Fatalf("missed visible channel on second page: visible=%v err=%v", visible, err)
+	}
+}
+
+// A search has the same questions for the archive of 20 channels as for that of 400, and
+// one word of a description, or an airing still to come, is no hit.
+func TestCatchUpSearchDoesNotReadTheArchive(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	ask := func(channels int) (int64, int) {
+		s := testService(t, Options{DB: store.OpenTest(t), Now: func() time.Time { return now }})
+		tx, err := s.o.DB.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		for i := range channels {
+			ch := Channel{ID: fmt.Sprintf("archive-%04d", i), Name: fmt.Sprint("Archive ", i), Number: strconv.Itoa(i + 1), Kind: "iptv", Enabled: true,
+				GuideID: fmt.Sprint("guide-", i), GuideSourceID: "guide", StreamURL: "https://example.invalid/live.ts", Archive: &ChannelArchive{Days: 7, Mode: "xtream"}}
+			data, err := json.Marshal(ch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(t.Context(), "INSERT INTO livetv_channels(id,data) VALUES(?,?)", ch.ID, data); err != nil {
+				t.Fatal(err)
+			}
+			for hour, item := range []Item{{Title: "The Evening Show"}, {Title: "Weather"}, {Title: "Travel", Summary: "A matrix of roads"}, {Title: "Sports Desk"}} {
+				if hour == 0 && i%10 == 0 {
+					item.Title = fmt.Sprintf("The Matrix Files %d", i)
+				}
+				start := now.Add(-time.Duration(hour*30+2) * time.Hour)
+				if hour == 3 && i == 1 {
+					item.Title, start = "The Matrix Tomorrow", now.Add(time.Hour)
+				}
+				raw, err := json.Marshal(Programme{Start: start, End: start.Add(time.Hour), Item: item})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := livetvtest.InsertAiring(t.Context(), tx, guideSource(ch), ch.GuideID, start.UnixMilli(), start.Add(time.Hour).UnixMilli(), raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		s.enabled(t.Context())
+		h := s.Frontend().(frontend.CatchUpLibrary)
+		viewer := &core.User{ID: 1, IsOwner: true}
+		// The channels, their groups and the state of the index are read once and kept.
+		if _, err := h.CatchUpItems(t.Context(), viewer, frontend.CatchUpQuery{Search: "matrix"}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stats := store.WithQueryStats(t.Context())
+		stats.TrackAllStatements()
+		page, err := h.CatchUpItems(ctx, viewer, frontend.CatchUpQuery{Search: "matrix", Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, statement := range stats.Statements() {
+			if strings.Contains(statement.SQL, "archive(id, source, guide, earliest)") {
+				t.Errorf("%d channels: the archive itself was read %d times", channels, statement.Count)
+			}
+		}
+		return stats.Queries(), len(page.Items)
+	}
+	few, found := ask(20)
+	if found != 2 {
+		t.Errorf("%d shows found among 20 channels, want 2", found)
+	}
+	many, found := ask(400)
+	if found != 40 {
+		t.Errorf("%d shows found among 400 channels, want 40", found)
+	}
+	if many > few {
+		t.Errorf("%d questions with 400 channels, %d with 20", many, few)
 	}
 }

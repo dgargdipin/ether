@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"slices"
 	"sort"
@@ -339,7 +340,7 @@ func foldProgrammeTitle(raw string) string {
 	return b.String()
 }
 
-func loadAutoBackupSchedules(ctx context.Context, q queryer, keys []guideKey, from, until time.Time) (map[guideKey][]autoProgSlot, error) {
+func loadAutoBackupSchedules(ctx context.Context, q queryer, form guideForm, keys []guideKey, from, until time.Time) (map[guideKey][]autoProgSlot, error) {
 	out := make(map[guideKey][]autoProgSlot, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -360,7 +361,10 @@ func loadAutoBackupSchedules(ctx context.Context, q queryer, keys []guideKey, fr
 		}
 		args = append(args, fromMS, untilMS)
 		rows, err := q.QueryContext(ctx,
-			`SELECT source_id, channel_id, start_ms, data FROM livetv_programmes WHERE (source_id,channel_id) IN (`+strings.Join(marks, ",")+`) AND end_ms>? AND start_ms<? ORDER BY source_id, channel_id, start_ms`,
+			`WITH ch(source_id, channel_id) AS (VALUES `+strings.Join(marks, ",")+`)
+			SELECT ch.source_id, ch.channel_id, p.start_ms, p.data FROM ch CROSS JOIN `+form.rows("ch.source_id", "ch.channel_id")+`
+			AND `+form.endsAfter(fmt.Sprintf("?%d", 2*len(batch)+1))+` AND p.start_ms<?
+			ORDER BY ch.source_id, ch.channel_id, p.start_ms`,
 			args...,
 		)
 		if err != nil {
@@ -491,6 +495,7 @@ func donorPrimaryStream(donor Channel) (StreamSource, bool) {
 func syncAutoDonorInput(donor Channel, donorSrc StreamSource, prevByDonor map[string]StreamSource, ownerEdited bool) StreamSource {
 	id := autoBackupInputID(donor, donorSrc)
 	defaultName := defaultAutoBackupName(donor)
+	archive := donor.archiveForInput(donorSrc)
 	if existing, ok := prevByDonor[donor.ID]; ok {
 		name := existing.Name
 		if !ownerEdited || name == "" {
@@ -501,6 +506,8 @@ func syncAutoDonorInput(donor Channel, donorSrc StreamSource, prevByDonor map[st
 			Name:         name,
 			URL:          donorSrc.URL,
 			Enabled:      existing.Enabled,
+			archive:      archive,
+			ArchiveDays:  archive.days(),
 			AuthSourceID: donor.SourceID,
 			AutoFrom:     donor.ID,
 			AutoNumber:   donor.Number,
@@ -512,6 +519,8 @@ func syncAutoDonorInput(donor Channel, donorSrc StreamSource, prevByDonor map[st
 		Name:         defaultName,
 		URL:          donorSrc.URL,
 		Enabled:      true,
+		archive:      archive,
+		ArchiveDays:  archive.days(),
 		AuthSourceID: donor.SourceID,
 		AutoFrom:     donor.ID,
 		AutoNumber:   donor.Number,
@@ -564,7 +573,7 @@ func channelResolutionStep(s *Service, c Channel, src StreamSource) (step int, k
 	if h := s.cachedStreamHeight(src.URL, src.Headers); h > 0 {
 		return heightToStep(h), true
 	}
-	tier, _ := streamQualityTier(c.Name, c.TvgName, c.Group, src.Name)
+	tier, _ := streamQualityTier(c.sourceName(), c.TvgName, c.Group, src.Name)
 	switch tier {
 	case qualityTier4K:
 		return 6, true
@@ -810,8 +819,14 @@ func (s *Service) compareRuntimeAutoBackups(c Channel, a, b StreamSource) int {
 func reconcileSavedAutoBackups(c *Channel, old Channel, hasOld bool) {
 	if c.Kind != "iptv" {
 		c.SuppressedAutoBackups = nil
-		c.OwnerStreamSources = false
+		c.OwnerStreamSources, c.OwnerInputOrder = false, nil
 		return
+	}
+	switch {
+	case !hasInputMergeRules(*c):
+		c.OwnerInputOrder = nil
+	case hasOld:
+		c.OwnerInputOrder = keepInputPlaces(c.OwnerInputOrder, old.OwnerInputOrder)
 	}
 	suppressed := make(map[string]bool, len(c.SuppressedAutoBackups)+len(old.SuppressedAutoBackups))
 	for _, id := range old.SuppressedAutoBackups {
@@ -939,7 +954,7 @@ func pruneAutoSourcesFromChannel(c *Channel) {
 func (s *Service) reconcileAutoBackups(cs []Channel, srcs []Source, schedules map[guideKey][]autoProgSlot) []int {
 	before := make([][]byte, len(cs))
 	for i := range cs {
-		before[i], _ = json.Marshal(cs[i])
+		before[i], _ = marshalStoredChannel(cs[i])
 	}
 
 	disabledSources := make(map[string]bool, len(srcs))
@@ -962,7 +977,7 @@ func (s *Service) reconcileAutoBackups(cs []Channel, srcs []Source, schedules ma
 			}
 			continue
 		}
-		folded := foldDuplicateChannelName(c.Name)
+		folded := foldDuplicateChannelName(c.sourceName())
 		if folded == "" {
 			pruneAutoSourcesFromChannel(c)
 			continue
@@ -1108,7 +1123,7 @@ func (s *Service) reconcileAutoBackups(cs []Channel, srcs []Source, schedules ma
 
 	var changed []int
 	for i := range cs {
-		after, err := json.Marshal(cs[i])
+		after, err := marshalStoredChannel(cs[i])
 		if err != nil || !bytes.Equal(before[i], after) {
 			changed = append(changed, i)
 		}
@@ -1144,12 +1159,29 @@ func iptvOnly(cs []Channel) []Channel {
 // channels as tx holds them (in channels() order), which it may change in
 // place.
 func (s *Service) reconcileAutoBackupsIn(ctx context.Context, tx *sql.Tx, writeBatch int, inPlace []Channel, all []Channel) (bool, []string, error) {
-	if len(all) == 0 {
-		return false, nil, nil
-	}
-	srcs, err := s.sourcesTx(ctx, tx)
+	updates, invalidated, err := s.planAutoBackups(ctx, tx, all)
 	if err != nil {
 		return false, nil, err
+	}
+	if err := writeAutoBackupUpdates(ctx, tx, writeBatch, updates); err != nil {
+		return false, nil, err
+	}
+	applyAutoBackupUpdates(inPlace, updates)
+	return len(updates) > 0, invalidated, nil
+}
+
+type autoBackupUpdate struct {
+	channel Channel
+	data    string
+}
+
+func (s *Service) planAutoBackups(ctx context.Context, read queryer, all []Channel) ([]autoBackupUpdate, []string, error) {
+	if len(all) == 0 {
+		return nil, nil, nil
+	}
+	srcs, err := s.sourcesTx(ctx, read)
+	if err != nil {
+		return nil, nil, err
 	}
 	disabledSources := make(map[string]bool, len(srcs))
 	for _, src := range srcs {
@@ -1165,9 +1197,19 @@ func (s *Service) reconcileAutoBackupsIn(ctx context.Context, tx *sql.Tx, writeB
 		if c.Kind != "iptv" || !c.Enabled || c.MergedInto != "" || hasInputMergeRules(c) || disabledSources[c.SourceID] {
 			continue
 		}
-		if folded := foldDuplicateChannelName(c.Name); folded != "" {
+		if folded := foldDuplicateChannelName(c.sourceName()); folded != "" {
 			buckets[folded] = append(buckets[folded], c)
 		}
+	}
+	hasCandidates := false
+	for _, bucket := range buckets {
+		if len(bucket) > 1 {
+			hasCandidates = true
+			break
+		}
+	}
+	if !hasCandidates && !slices.ContainsFunc(all, hasAutoStreamSources) {
+		return nil, nil, nil
 	}
 	wantedKeys := map[guideKey]bool{}
 	var keyList []guideKey
@@ -1201,9 +1243,13 @@ func (s *Service) reconcileAutoBackupsIn(ctx context.Context, tx *sql.Tx, writeB
 	}
 
 	now := s.o.Now()
-	schedules, err := loadAutoBackupSchedules(ctx, tx, keyList, now, now.Add(autoBackupWindow))
+	form, err := s.guideForm(ctx)
 	if err != nil {
-		return false, nil, err
+		return nil, nil, err
+	}
+	schedules, err := loadAutoBackupSchedules(ctx, read, form, keyList, now, now.Add(autoBackupWindow))
+	if err != nil {
+		return nil, nil, err
 	}
 
 	prevStreamURL := make(map[string]string, len(all))
@@ -1213,42 +1259,56 @@ func (s *Service) reconcileAutoBackupsIn(ctx context.Context, tx *sql.Tx, writeB
 
 	changedIdx := s.reconcileAutoBackups(all, srcs, schedules)
 	if len(changedIdx) == 0 {
-		return false, nil, nil
+		return nil, nil, nil
 	}
 
-	if writeBatch <= 0 {
-		writeBatch = autoBackupWriteBatch
-	}
-	updatedByID := make(map[string]Channel, len(changedIdx))
+	updates := make([]autoBackupUpdate, 0, len(changedIdx))
 	var invalidated []string
-	for start := 0; start < len(changedIdx); start += writeBatch {
-		chunk := changedIdx[start:min(start+writeBatch, len(changedIdx))]
-		marks := make([]string, len(chunk))
+	for _, idx := range changedIdx {
+		updated := all[idx]
+		b, err := marshalStoredChannel(updated)
+		if err != nil {
+			return nil, nil, err
+		}
+		updates = append(updates, autoBackupUpdate{channel: updated, data: string(b)})
+		if prevStreamURL[updated.ID] != updated.StreamURL {
+			invalidated = append(invalidated, updated.ID)
+		}
+	}
+	return updates, invalidated, nil
+}
+
+func writeAutoBackupUpdates(ctx context.Context, tx *sql.Tx, batch int, updates []autoBackupUpdate) error {
+	if batch <= 0 {
+		batch = autoBackupWriteBatch
+	}
+	for chunk := range slices.Chunk(updates, batch) {
+		marks := strings.TrimSuffix(strings.Repeat("(?,?),", len(chunk)), ",")
 		args := make([]any, 0, len(chunk)*2)
-		for i, idx := range chunk {
-			updated := all[idx]
-			b, err := json.Marshal(updated)
-			if err != nil {
-				return false, nil, err
-			}
-			marks[i] = "(?,?)"
-			args = append(args, updated.ID, string(b))
-			updatedByID[updated.ID] = updated
-			if prevStreamURL[updated.ID] != updated.StreamURL {
-				invalidated = append(invalidated, updated.ID)
-			}
+		for _, u := range chunk {
+			args = append(args, u.channel.ID, u.data)
 		}
-		q := `INSERT INTO livetv_channels(id,data) VALUES ` + strings.Join(marks, ",") + ` ON CONFLICT(id) DO UPDATE SET data=excluded.data`
+		q := `INSERT INTO livetv_channels(id,data) VALUES ` + marks + ` ON CONFLICT(id) DO UPDATE SET data=excluded.data`
 		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
-			return false, nil, err
+			return err
 		}
 	}
-	for i := range inPlace {
-		if u, ok := updatedByID[inPlace[i].ID]; ok {
-			inPlace[i] = u
+	return nil
+}
+
+func applyAutoBackupUpdates(channels []Channel, updates []autoBackupUpdate) {
+	if len(updates) == 0 || len(channels) == 0 {
+		return
+	}
+	byID := make(map[string]Channel, len(updates))
+	for _, u := range updates {
+		byID[u.channel.ID] = u.channel
+	}
+	for i := range channels {
+		if u, ok := byID[channels[i].ID]; ok {
+			channels[i] = u
 		}
 	}
-	return true, invalidated, nil
 }
 
 func (s *Service) cachedChannelByID(id string) (Channel, bool) {

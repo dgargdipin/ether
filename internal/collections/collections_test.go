@@ -49,7 +49,7 @@ func setup(t *testing.T, opts ...collections.Option) (*collections.Service, *cat
 			t.Fatal(err)
 		}
 	}
-	opts = append([]collections.Option{collections.WithIndexTTL(0), collections.WithLiveTTL(0)}, opts...)
+	opts = append([]collections.Option{collections.WithLiveTTL(0)}, opts...)
 	svc, err := collections.New(db, cat, slog.Default(), opts...)
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +275,7 @@ func TestDamagedStoredRuleSkipsAndWarnsWithoutBreakingHomeRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	svc, err := collections.New(db, cat, slog.Default(), collections.WithIndexTTL(0), collections.WithLiveTTL(time.Minute))
+	svc, err := collections.New(db, cat, slog.Default(), collections.WithLiveTTL(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}

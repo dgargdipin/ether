@@ -19,6 +19,11 @@ const defaultBudgetLeaseTimeout = config.MaxIndexerTimeoutSeconds * time.Second
 func reapBudgetLeases(ctx context.Context, db *sql.DB, now time.Time) error {
 	// The matching provisional charges are excluded from completed usage.
 	// Dropping an expired lease is enough to stop it holding capacity.
+	// Look first: most runs find nothing expired and should not write.
+	var expired bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM newznab_budget_leases WHERE expires_at<=?)`, now.UnixNano()).Scan(&expired); err != nil || !expired {
+		return err
+	}
 	_, err := db.ExecContext(ctx, `DELETE FROM newznab_budget_leases WHERE expires_at<=?`, now.UnixNano())
 	return err
 }
@@ -67,13 +72,19 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 	if err := writeBudgetCharge(ctx, tx, ep.id, day, kind, feed, 1, store.BoolInt(pending)); err != nil {
 		return nil, err
 	}
+	keep := keepFlight(ctx) && kind == "hit"
 	if !pending {
+		if keep {
+			if _, err := tx.ExecContext(ctx, `UPDATE newznab_budget SET keep_hits=keep_hits+1 WHERE indexer_id=? AND day=?`, ep.id, day); err != nil {
+				return nil, err
+			}
+		}
 		return func(sent bool) (bool, error) { return sent, nil }, tx.Commit()
 	}
 	lease := rand.Text()
 	expires := now.Add(max(timeout, defaultBudgetLeaseTimeout) + budgetLeaseGrace)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO newznab_budget_leases(id, indexer_id, day, kind, feed, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?)`, lease, ep.id, day, kind, store.BoolInt(feed), expires.UnixNano()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO newznab_budget_leases(id, indexer_id, day, kind, feed, expires_at,keep_hit)
+		VALUES (?, ?, ?, ?, ?, ?,?)`, lease, ep.id, day, kind, store.BoolInt(feed), expires.UnixNano(), store.BoolInt(keep)); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -83,19 +94,35 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 		settle := func(parent context.Context, timeout time.Duration) (bool, error) {
 			wctx, cancel := context.WithTimeout(parent, timeout)
 			defer cancel()
-			return c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
+			billed, err := c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
+			return billed, withDeadline(wctx, err)
 		}
-		if !playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
+		// A viewer waiting for this answer does not wait for its accounting:
+		// the reservation already counts against the budget.
+		if !c.playbackAccounting(ctx) {
 			return settle(context.WithoutCancel(ctx), 2*time.Second)
 		}
 		// Use a fresh context. The immediate admission policy must not be
 		// inherited by the background settlement retry.
-		billed, err := settle(context.Background(), 250*time.Millisecond)
+		parent := context.Background()
+		if store.DialectOf(c.db) != store.SQLite {
+			parent = context.WithoutCancel(ctx) // no such policy; keep the request's query accounting
+		}
+		billed, err := settle(parent, 250*time.Millisecond)
 		if store.IsWriteContention(err) {
 			c.queueUsageJob(func(ctx context.Context) error { _, err := settle(ctx, 2*time.Second); return err })
 		}
 		return billed, err
 	}, nil
+}
+
+// withDeadline names an ended deadline as the cause of err. Between the last
+// statement and the commit database/sql reports only sql.ErrTxDone for it.
+func withDeadline(ctx context.Context, err error) error {
+	if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return err
+	}
+	return errors.Join(err, context.DeadlineExceeded)
 }
 
 func (c *Client) settleBudgetLease(ctx context.Context, lease, id, day, kind string, feed, sent bool) (bool, error) {
@@ -108,13 +135,18 @@ func (c *Client) settleBudgetLease(ctx context.Context, lease, id, day, kind str
 	if _, err := tx.ExecContext(ctx, `UPDATE newznab_budget SET day=day WHERE indexer_id=? AND day=?`, id, day); err != nil {
 		return false, err
 	}
-	var removed string
-	err = tx.QueryRowContext(ctx, `DELETE FROM newznab_budget_leases WHERE id=? RETURNING id`, lease).Scan(&removed)
+	var keep int
+	err = tx.QueryRowContext(ctx, `DELETE FROM newznab_budget_leases WHERE id=? RETURNING keep_hit`, lease).Scan(&keep)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if keep != 0 && sent {
+		if _, err := tx.ExecContext(ctx, `UPDATE newznab_budget SET keep_hits=keep_hits+1 WHERE indexer_id=? AND day=?`, id, day); err != nil {
+			return false, err
+		}
 	}
 	// A sent request keeps the charge. An unsent request returns it along
 	// with its provisional offset.

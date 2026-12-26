@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/libpath"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 func notFound(w http.ResponseWriter) {
@@ -66,15 +68,10 @@ func titleDTO(t frontend.Title, state frontend.WatchStatus) map[string]any {
 
 func (i *instance) titleDTO(r *http.Request, t frontend.Title, state frontend.WatchStatus) map[string]any {
 	out := titleDTO(t, state)
-	summary, future := i.host.ReleaseSummary(r.Context(), t, time.Now(), r.Header.Get("Accept-Language"))
+	summary, _ := i.host.ReleaseSummary(r.Context(), t, i.host.BrowseClock(), r.Header.Get("Accept-Language"))
 	out["overview"] = summary
-	if !future.IsZero() {
-		out["release_date"] = future.Format("2006-01-02")
-	}
 	return out
 }
-
-const liveChannelFileBit int64 = 1 << 30
 
 const liveCardCap = 4096
 
@@ -86,21 +83,35 @@ type liveChannelCardMeta struct {
 
 func isLiveChannelFileID(fileID string) bool {
 	n, err := ids.ParseDecimal(fileID)
-	return err == nil && n > liveChannelFileBit && n <= 1<<31-1
+	return err == nil && n > compactSplit && n <= 1<<31-1
 }
 
-func (i *instance) liveChannelFileID(ctx context.Context, channelGUID string) (string, error) {
+func (i *instance) liveChannelFileID(ctx context.Context, channelGUID, channelID string) (string, error) {
 	if _, err := ids.ParseGUID(ids.Channel, channelGUID); err != nil {
 		return "", err
 	}
-	n, err := i.host.IDs.Compact(ctx, "silo", "live-channel", channelGUID)
+	if wire, err := i.legacyWireID(ctx, "live-channel", channelGUID); wire != "" || err != nil {
+		return wire, err
+	}
+	// Channel publication already assigns a unique numeric identity for the
+	// Xtream lineup. Reuse that existing identity in Silo's live file range.
+	published, err := i.host.IDs.LookupCompactBatch(ctx, "xtream", "channel", []string{channelID})
 	if err != nil {
 		return "", err
 	}
-	if n <= 0 || int64(n) >= liveChannelFileBit {
-		return "", errors.New("silo: live channel ID capacity exhausted")
+	id := int64(published[channelID])
+	if id <= 0 || id > (1<<31)-1-derivedStart {
+		return "", ids.ErrInvalid
 	}
-	return strconv.FormatInt(liveChannelFileBit+int64(n), 10), nil
+	wire := derivedStart + id
+	legacy, err := i.host.IDs.Resolve(ctx, "silo", "live-channel", int32(wire-compactSplit))
+	if err == nil && legacy != channelGUID {
+		return "", ids.ErrInvalid
+	}
+	if err != nil && !errors.Is(err, frontend.ErrNotFound) {
+		return "", err
+	}
+	return ids.Decimal(wire), nil
 }
 
 func (i *instance) rememberLiveCard(channelGUID string, meta liveChannelCardMeta) {
@@ -187,7 +198,18 @@ func (i *instance) paintLiveCardArtwork(r *http.Request, credential string, row 
 	}
 }
 
-func (i *instance) buildLiveChannelCards(row frontend.Row) []any {
+// viewerZone is the time zone a request names with ?timezone=, or nil. The
+// server's own zone says nothing about where the viewer watches.
+func viewerZone(r *http.Request) *time.Location {
+	if zone := r.URL.Query().Get("timezone"); zone != "" {
+		if loc, err := time.LoadLocation(zone); err == nil {
+			return loc
+		}
+	}
+	return nil
+}
+
+func (i *instance) buildLiveChannelCards(row frontend.Row, zone *time.Location) []any {
 	items := make([]any, 0, len(row.Entries))
 	for _, entry := range row.Entries {
 		if entry.Kind != frontend.RowEntryLiveChannel || entry.LiveChannel == nil {
@@ -213,11 +235,25 @@ func (i *instance) buildLiveChannelCards(row frontend.Row) []any {
 			}
 		}
 		i.rememberLiveCard(id, liveChannelCardMeta{title: title, overview: channel, runtime: runtime})
+		// The card names the channel once. The programme on air, its times and
+		// the guide synopsis go in the overview, which the hero shows.
+		onAir := ""
+		if ch.Current != nil && ch.Current.Title != "" {
+			onAir = ch.Current.Title
+			// Airtimes only in a zone the viewer named: the server's zone
+			// would show a viewer elsewhere the wrong hour.
+			if zone != nil && ch.Current.End.After(ch.Current.Start) {
+				onAir += " · " + ch.Current.Start.In(zone).Format("15:04") + "–" + ch.Current.End.In(zone).Format("15:04")
+			}
+			if summary := strings.TrimSpace(ch.Current.Summary); summary != "" {
+				onAir += "\n" + summary
+			}
+		}
 		items = append(items, map[string]any{
-			"content_id": id, "play_content_id": id, "title": title, "type": "episode",
-			"overview": channel, "year": 0, "runtime": runtime,
+			"content_id": id, "play_content_id": id, "title": ch.Name, "type": "movie",
+			"overview": onAir, "year": 0, "runtime": runtime,
 			"genres": []string{}, "keywords": []string{}, "studios": []string{},
-			"rating_tmdb": float64(0), "status": "matched", "series_title": channel,
+			"rating_tmdb": float64(0), "status": "matched", "series_title": "",
 			"item_source": "live",
 			"user_state":  map[string]any{"played": false, "is_favorite": false, "in_watchlist": false, "not_interested": false},
 		})
@@ -244,6 +280,19 @@ func siloAudioLanguage(language string) string {
 		return "und"
 	}
 	return language
+}
+
+// estimatedAudioStreams stands in for an unprobed version's tracks. Each entry
+// carries only a language, at the position the offer resolves on playback.
+func estimatedAudioStreams(target frontend.SourceOfferTarget) []frontend.StreamInfo {
+	if target.EstimatedAudio == "" {
+		return nil
+	}
+	var out []frontend.StreamInfo
+	for _, language := range strings.Split(target.EstimatedAudio, ",") {
+		out = append(out, frontend.StreamInfo{Type: "audio", Language: language})
+	}
+	return out
 }
 
 // audioPreference is the shared no-choice chain: the viewer's saved
@@ -352,7 +401,7 @@ func (i *instance) pluginLibraryRows(r *http.Request, v *frontend.Viewer, placem
 	if !plugin {
 		return frontend.PluginShelfRows{}, false, nil
 	}
-	result, err := reader.PluginLibraryRows(r.Context(), v, device(r), view, "")
+	result, err := reader.PluginLibraryRows(frontend.WithPluginLibraryOpen(r.Context()), v, device(r), view, "")
 	if err != nil {
 		return frontend.PluginShelfRows{}, true, err
 	}
@@ -467,6 +516,8 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 			i.recordDeliveredRows(v, cached.impressions)
 			return
 		}
+		ctx, _, _ := i.host.TrackBrowseExpiry(r.Context())
+		r = r.WithContext(ctx)
 		// Coalesce concurrent or retried cold builds for the same page key so
 		// a client retry joins the in-flight build instead of restarting it.
 		fl, leader := i.joinSectionFlight(cacheKey)
@@ -475,6 +526,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 				buildReq := r.Clone(context.WithoutCancel(r.Context()))
 				bgCtx, cancel := context.WithTimeout(reqmemo.With(frontend.WithRequestMemo(buildReq.Context())), 25*time.Second)
 				defer cancel()
+				bgCtx, bgExpiry, bgCanCache := i.host.TrackBrowseExpiry(bgCtx)
 				bgReq := buildReq.WithContext(bgCtx)
 				bgGen := i.sectionsGeneration(v.ID)
 				bgWatch := watchStamp
@@ -485,8 +537,8 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 				var raw, gz []byte
 				if ok && err == nil {
 					raw, gz = encodeSectionPayload(sections)
-					if !partial {
-						i.storeSectionsEncoded(cacheKey, v.ID, bgGen, bgWatch, sections, impressions, raw, gz)
+					if !partial && bgCanCache && !bgExpiry.Partial() {
+						i.storeSectionsEncoded(cacheKey, v.ID, bgGen, bgWatch, sections, impressions, raw, gz, bgExpiry.Until())
 					}
 				}
 				fl.sections, fl.rawJSON, fl.gzipJSON, fl.impressions = sections, raw, gz, impressions
@@ -540,13 +592,26 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	var later []projectedSection
+	if layout {
+		n := min(include, len(projected))
+		projected, later = projected[:n], projected[n:]
+	}
+	if view == "" && rowID == "" {
+		projected, err = i.fillNextUp(r, v, projected, limit)
+		if err != nil {
+			i.logSectionError("next-up", placement, native, "", err)
+			partial = true
+		}
+	}
 	var entries []any
 	if layout {
-		entries = make([]any, 0, len(projected))
-		for _, section := range projected {
-			entries = append(entries, section.metadata)
+		entries = make([]any, 0, len(projected)+len(later))
+		for _, list := range [][]projectedSection{projected, later} {
+			for _, section := range list {
+				entries = append(entries, section.metadata)
+			}
 		}
-		projected = projected[:min(include, len(projected))]
 	}
 	sections, impressions, buildPartial, ok := i.renderProjectedSections(r, v, credential, placement, native, view, limit, layout, rowID, projected, views)
 	if !ok {
@@ -610,6 +675,14 @@ func (i *instance) buildSectionPageErr(r *http.Request, v *frontend.Viewer, cred
 	if viewsFailed {
 		partial = true
 	}
+	if view == "" && rowID == "" {
+		var fillErr error
+		projected, fillErr = i.fillNextUp(r, v, projected, limit)
+		if fillErr != nil {
+			i.logSectionError("next-up", placement, native, "", fillErr)
+			partial = true
+		}
+	}
 	sections, impressions, buildPartial, ok := i.renderProjectedSections(r, v, credential, placement, native, view, limit, layout, rowID, projected, views)
 	return sections, impressions, partial || buildPartial, ok, nil
 }
@@ -655,17 +728,29 @@ func (i *instance) renderProjectedSections(r *http.Request, v *frontend.Viewer, 
 			section.trim(limit)
 		}
 	}
-	var pageTitles []frontend.Title
-	for _, section := range projected {
-		pageTitles = append(pageTitles, rowTitles(section.row)...)
-	}
-	pageKeys := make([]frontend.RatingKey, 0, len(pageTitles))
+	var pageTitles, collectionTitles []frontend.Title
 	seenKey := map[frontend.RatingKey]bool{}
-	for _, title := range pageTitles {
-		if !seenKey[title.Key] {
-			seenKey[title.Key] = true
-			pageKeys = append(pageKeys, title.Key)
+	for _, section := range projected {
+		if section.collection {
+			for _, entry := range section.row.Entries {
+				if c := entry.Collection; entry.Kind == frontend.RowEntryCollection && c != nil && !seenKey[c.Key] {
+					seenKey[c.Key] = true
+					collectionTitles = append(collectionTitles, frontend.Title{Key: c.Key, Type: "boxset"})
+				}
+			}
+			continue
 		}
+		for _, title := range rowTitles(section.row) {
+			if !seenKey[title.Key] {
+				seenKey[title.Key] = true
+				pageTitles = append(pageTitles, title)
+			}
+		}
+	}
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), pageTitles, i.host.BrowseClock()))
+	pageKeys := make([]frontend.RatingKey, 0, len(pageTitles))
+	for _, title := range pageTitles {
+		pageKeys = append(pageKeys, title.Key)
 	}
 	if len(pageKeys) > 0 {
 		if states, e := i.host.Experience.UserData(r.Context(), v, pageKeys); e != nil {
@@ -676,12 +761,13 @@ func (i *instance) renderProjectedSections(r *http.Request, v *frontend.Viewer, 
 			r = r.WithContext(context.WithValue(r.Context(), sectionPrepKey{}, sectionPrep{states: states, artwork: artwork, overlays: overlays, batched: batched}))
 		}
 	}
+	collectionArt := i.sectionArtwork(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, credential, collectionTitles)
 	sections := make([]any, 0, len(projected))
 	var impressions []frontend.NeutralImpression
 	for _, projectedSection := range projected {
 		row := projectedSection.row
 		if projectedSection.collection {
-			if section := i.collectionSection(r, v, credential, row, views); section != nil {
+			if section := i.collectionSection(r, v, credential, row, views, collectionArt); section != nil {
 				for key, value := range projectedSection.metadata {
 					if key != "item_limit" {
 						section[key] = value
@@ -695,7 +781,7 @@ func (i *instance) renderProjectedSections(r *http.Request, v *frontend.Viewer, 
 		var items []any
 		var e error
 		if row.Purpose == frontend.RowLive {
-			items = i.buildLiveChannelCards(row)
+			items = i.buildLiveChannelCards(row, viewerZone(r))
 			i.paintLiveCardArtwork(r, credential, row, items)
 			if len(items) == 0 {
 				continue
@@ -736,6 +822,7 @@ func (i *instance) renderProjectedSections(r *http.Request, v *frontend.Viewer, 
 
 type siloSectionPage struct {
 	at            time.Time
+	until         time.Time
 	watchStamp    frontend.PageFreshness
 	continueDirty bool
 	sections      []any
@@ -896,7 +983,7 @@ func (i *instance) cachedSectionsSWR(key string) (siloSectionPage, bool, bool) {
 	i.sectionsMu.Lock()
 	defer i.sectionsMu.Unlock()
 	page, ok := i.sectionsCache[key]
-	if !ok {
+	if !ok || (!page.until.IsZero() && !responseexpiry.Valid(page.until, i.host.BrowseClock())) {
 		return siloSectionPage{}, false, false
 	}
 	age := time.Since(page.at)
@@ -933,13 +1020,17 @@ func (i *instance) endSectionRefresh(key string) {
 
 // storeSections keeps a page built from the viewer's state at generation
 // gen; a page built across one of the viewer's own changes is not kept.
-func (i *instance) storeSections(key string, viewerID int64, gen uint64, watchStamp frontend.PageFreshness, sections []any, impressions []frontend.NeutralImpression) {
+func (i *instance) storeSections(key string, viewerID int64, gen uint64, watchStamp frontend.PageFreshness, sections []any, impressions []frontend.NeutralImpression, until ...time.Time) {
 	raw, gz := encodeSectionPayload(sections)
-	i.storeSectionsEncoded(key, viewerID, gen, watchStamp, sections, impressions, raw, gz)
+	i.storeSectionsEncoded(key, viewerID, gen, watchStamp, sections, impressions, raw, gz, until...)
 }
 
-func (i *instance) storeSectionsEncoded(key string, viewerID int64, gen uint64, watchStamp frontend.PageFreshness, sections []any, impressions []frontend.NeutralImpression, raw, gz []byte) {
-	if i == nil {
+func (i *instance) storeSectionsEncoded(key string, viewerID int64, gen uint64, watchStamp frontend.PageFreshness, sections []any, impressions []frontend.NeutralImpression, raw, gz []byte, until ...time.Time) {
+	var exp time.Time
+	if len(until) > 0 {
+		exp = until[0]
+	}
+	if i == nil || (!exp.IsZero() && !responseexpiry.Valid(exp, i.host.BrowseClock())) {
 		return
 	}
 	i.sectionsMu.Lock()
@@ -965,7 +1056,7 @@ func (i *instance) storeSectionsEncoded(key string, viewerID int64, gen uint64, 
 			delete(i.sectionsCache, oldest)
 		}
 	}
-	i.sectionsCache[key] = siloSectionPage{at: time.Now(), watchStamp: watchStamp, sections: sections, rawJSON: raw, gzipJSON: gz, impressions: impressions}
+	i.sectionsCache[key] = siloSectionPage{at: time.Now(), until: exp, watchStamp: watchStamp, sections: sections, rawJSON: raw, gzipJSON: gz, impressions: impressions}
 }
 
 func (i *instance) updateSectionsSplice(key string, watchStamp frontend.PageFreshness, sections []any, raw, gz []byte) {
@@ -1061,7 +1152,7 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	fileID, err := i.liveChannelFileID(r.Context(), channelGUID)
+	fileID, err := i.liveChannelFileID(r.Context(), channelGUID, ch.ID)
 	if err != nil {
 		notFound(w)
 		return
@@ -1212,6 +1303,7 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 }
 
 func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Add("Vary", "X-Silo-Source-Offers")
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
 		http.Error(w, "Unauthorized", 401)
@@ -1336,6 +1428,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if (d.Title.Type == "movie" || d.Title.Type == "episode") && i.host.Sessions != nil && i.host.Capabilities != nil {
 		dev := device(r)
 		liveVersions := versionsOnly && r.URL.Query().Get("live") == "1"
+		if !liveVersions {
+			frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, dev.ID, d.Title)
+		}
 		capability, e := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, Version: dev.Version, DeviceName: dev.DeviceName}, UserAgent: r.UserAgent()})
 		if liveVersions && i.host.Editions != nil && !d.Title.Key.IsPluginKey() {
 			t := d.Title
@@ -1398,7 +1493,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				d.Versions = nil
 			}
 		} else {
-			frontend.RefillDetailSearch(i.host.Editions, v.ID, dev.ID, d.Title)
+			frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, dev.ID, d.Title)
 		}
 		if warmer, ok := i.host.Sessions.(frontend.DetailWarmer); ok && e == nil {
 			// The broker warms with this device's last declared play caps,
@@ -1442,6 +1537,13 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 			usedLabels := make(map[string]bool, len(versions))
 			for n, version := range versions {
 				id := offers[n].ID
+				if n == 0 && (d.CanPlay == nil || *d.CanPlay) && offers[n].Target.DetailSource == "" {
+					version.Media = frontend.ProjectSourceTracks(r.Context(), i.host.Subtitles, frontend.SourceTrackRequest{
+						Access: frontend.SessionAccess{Viewer: v, Device: dev, Protocol: "silo"},
+						Title:  &d.Title, Media: version.Media,
+						ReleaseID: version.ReleaseID, ReleaseName: version.Display.ReleaseName, SourceRevision: version.ETag,
+					})
+				}
 				if watch {
 					singleFile := probedFiles == 1
 					if offers[n].Target.DetailSource != "" {
@@ -1459,11 +1561,12 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				chosenLanguage := ""
 				choseDefault := false
 				// Track details require a probe. Release facts can still
-				// describe the version before playback.
+				// describe the version before playback, and its known audio
+				// languages can be offered by name alone.
 				estimated := version.Media.Estimated
 				streams := version.Media.Streams
 				if estimated {
-					streams = nil
+					streams = estimatedAudioStreams(offers[n].Target)
 				}
 				wantedAudio := -1
 				if ordered && i.host.PickAudio != nil {
@@ -1476,6 +1579,13 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					if pos := frontend.AudioPositionForLanguage(frontend.MediaInfo{Streams: streams}, lang); pos >= 0 {
 						wantedAudio, slotAudio, ordered = pos, pos, true
 					}
+				}
+				if estimated && slotAudio < 0 && (wantedAudio < 0 || !slices.ContainsFunc(langs, func(lang string) bool {
+					return frontend.LanguageMatchTier(lang, streams[wantedAudio].Language) > 0
+				})) {
+					// The first listed language is no default: with none of the
+					// viewer's languages listed, the opened file decides.
+					wantedAudio, ordered = -1, true
 				}
 				for si, stream := range streams {
 					if stream.Type == "video" {
@@ -1598,15 +1708,18 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 								chosenAudio = audioOrdinal
 								chosenLanguage = siloAudioLanguage(stream.Language)
 							}
-						} else if chosenAudio < 0 || (stream.Default && !choseDefault) {
+						} else if !estimated && (chosenAudio < 0 || (stream.Default && !choseDefault)) {
 							chosenAudio = audioOrdinal
 							chosenLanguage = siloAudioLanguage(stream.Language)
 							choseDefault = stream.Default
 						}
 						audioOrdinal++
-						track := map[string]any{"default": stream.Default}
-						if slotAudio >= 0 {
-							track["default"] = si == slotAudio
+						track := map[string]any{}
+						if !estimated {
+							track["default"] = stream.Default
+							if slotAudio >= 0 {
+								track["default"] = si == slotAudio
+							}
 						}
 						if stream.Codec != "" {
 							track["codec"] = stream.Codec

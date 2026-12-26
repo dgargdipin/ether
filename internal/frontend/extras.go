@@ -32,6 +32,12 @@ type ExtraClip struct {
 	Size        int
 	Duration    time.Duration
 	Source      string
+	// What the trailer source reports about the media; "" or 0 when it
+	// does not.
+	Container   string
+	VideoCodec  string
+	AudioCodec  string
+	BitrateKbps int
 }
 
 // IsTrailer reports whether the extra can serve as a Cinema Trailer.

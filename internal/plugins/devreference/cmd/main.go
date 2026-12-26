@@ -28,7 +28,7 @@ func main() {
 	if err = os.WriteFile(filepath.Join(root, "web/src/pages/plugins/developer-reference.json"), append(b, '\n'), 0644); err != nil {
 		panic(err)
 	}
-	short, full, err := devreference.MachineReference(root, b)
+	index, err := devreference.MachineIndex(root, b)
 	if err != nil {
 		panic(err)
 	}
@@ -36,9 +36,7 @@ func main() {
 	if err := os.MkdirAll(dest, 0755); err != nil {
 		panic(err)
 	}
-	for name, content := range map[string][]byte{"llms.txt": short, "llms-full.txt": full} {
-		if err := os.WriteFile(filepath.Join(dest, name), content, 0644); err != nil {
-			panic(err)
-		}
+	if err := os.WriteFile(filepath.Join(dest, "llms.txt"), index, 0644); err != nil {
+		panic(err)
 	}
 }

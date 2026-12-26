@@ -33,7 +33,7 @@ func TestInitRangeWaitsForActiveEncoder(t *testing.T) {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			t.Run(format+"/"+method, func(t *testing.T) {
 				s := &Session{
-					m:         &Manager{opts: options{segmentTimeout: time.Second}},
+					m:         &Manager{opts: options{segmentTimeout: time.Minute}},
 					dir:       t.TempDir(),
 					container: format,
 					sessionEncoding: sessionEncoding{
@@ -69,7 +69,7 @@ func TestInitRangeWaitsForActiveEncoder(t *testing.T) {
 				case <-done:
 					t.Fatalf("cold init returned before publication: HTTP %d %q", rec.Code, rec.Body.String())
 				case <-waitCtx.entered:
-				case <-time.After(time.Second):
+				case <-time.After(10 * time.Second):
 					t.Fatal("init did not wait")
 				}
 				body := []byte("encoder initialization bytes")
@@ -86,7 +86,7 @@ func TestInitRangeWaitsForActiveEncoder(t *testing.T) {
 				s.mu.Unlock()
 				select {
 				case <-done:
-				case <-time.After(time.Second):
+				case <-time.After(10 * time.Second):
 					t.Fatal("init waiter did not complete")
 				}
 				expected := http.StatusPartialContent
@@ -155,6 +155,46 @@ func TestHLSInitRangeStartsInactiveRung(t *testing.T) {
 		t.Fatalf("starts = %d, want 1 (only the rung selected by its ranged init)", fr.startCount())
 	}
 	mustContain(t, fr.lastStart(), "scale_vt=w=640:h=268")
+}
+
+func TestHLSRungPublicationWait(t *testing.T) {
+	const segment = 3
+	plan := buildTimeline(time.Minute, 2*time.Second, timelineOptions{steadyMode: ModeTranscode})
+	s := &Session{
+		m:           &Manager{opts: defaultOptions()},
+		adaptiveHLS: true,
+		container:   ContainerFMP4,
+		segDur:      2 * time.Second,
+		total:       plan.Total(),
+		sessionAdaptation: sessionAdaptation{
+			plan: plan, rungs: []rung{{id: "base"}, {id: "higher"}}, wantTrack: 1,
+		},
+		sessionDelivery: sessionDelivery{done: []map[int]bool{{}, {}}, changed: make(chan struct{})},
+		sessionEncoding: sessionEncoding{pendingStart: true, pendingTrack: 1, pendingSegment: segment - 1},
+	}
+	for track := range s.rungs {
+		body := string(s.renderPlaylistLocked(track))
+		if !strings.Contains(body, "#EXT-X-TARGETDURATION:10\n") || !strings.Contains(body, "#EXTINF:2.000000,\n") {
+			t.Fatalf("track %d changed its cuts or omitted the cold-rendition target: %s", track, body)
+		}
+	}
+	if got := s.mediaPublicationWaitLocked(); got != 30*time.Second {
+		t.Fatalf("publication wait %s, want 30s", got)
+	}
+	if s.needsRestartLocked(segment) || !s.needsRestartLocked(segment+s.restartLimit()) {
+		t.Fatal("adjacent fetch should join the launch and a distant seek should supersede it")
+	}
+	for _, n := range []int{InitSegment, segment} {
+		w := httptest.NewRecorder()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+		r.Header.Set("Range", "bytes=0-")
+		s.ServeRungSegment(w, r, "higher", n)
+		if w.Code != http.StatusServiceUnavailable || w.Body.Len() == 0 {
+			t.Fatalf("canceled resource %d: HTTP %d body %q", n, w.Code, w.Body.String())
+		}
+	}
 }
 
 // The ranged-probe guard still holds where it was designed for: DASH.

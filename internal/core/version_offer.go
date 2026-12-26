@@ -25,7 +25,7 @@ type versionOffer struct {
 }
 
 // ErrVersionLanguageMissing reports that a language slot has no matching release.
-var ErrVersionLanguageMissing = fmt.Errorf("no release matches the version's audio language: %w", ErrNotAvailable)
+var ErrVersionLanguageMissing = fmt.Errorf("no release matches the version's audio language: %w", ErrVersionUnavailable)
 
 // WithVersionOffer carries the concrete release shown for a logical slot.
 // The resolver still checks current policy and availability before opening it.
@@ -34,13 +34,17 @@ func WithVersionOffer(ctx context.Context, selector string, release Release) con
 }
 
 func WithVersionVariantOffer(ctx context.Context, selector string, variant ReleaseVariant, audioLanguage string) context.Context {
+	info := variant.PlaybackFacts()
 	return WithPlaybackVersionOffer(ctx, selector, VersionOffer{
 		Release: variant.Release, Label: variant.Label, AudioLanguage: audioLanguage,
-		Info: MediaInfo{Streams: slices.Clone(variant.Info.Streams), Estimated: variant.Info.Estimated},
+		Info: MediaInfo{Streams: slices.Clone(info.Streams), Estimated: info.Estimated},
 	})
 }
 
 func WithPlaybackVersionOffer(ctx context.Context, selector string, offer VersionOffer) context.Context {
+	if offer.Info.ExternalProbe {
+		offer.Info = MediaInfo{Estimated: true}
+	}
 	id := offer.Release.ID
 	if id == "" || IsExplicitVersionSlotSelector(id) || IsAutoVersionSelector(id) ||
 		(!IsExplicitVersionSlotSelector(selector) && !(offer.ExactChoice && selector == id)) {
@@ -103,8 +107,9 @@ const MoreVersionsSelector = VersionSelectorPrefix + "eyJrIjoic3RyZWFtIn0"
 // RetryVersionCopy opens another copy of a listed version after its particular
 // release fails. Pending acquisition still owns the original attempt.
 func RetryVersionCopy(ctx context.Context, variant ReleaseVariant, audio string, failure error, open func(context.Context, string) (*PlaySession, error)) (*PlaySession, error) {
+	fallbackInfo := variant.PlaybackFacts()
 	if IsAutoVersionSelector(variant.Release.ID) || IsExplicitVersionSlotSelector(variant.Release.ID) ||
-		(variant.Release.Info.Height <= 0 && variant.Release.Name == "" && variant.Info.Video() == nil) ||
+		(variant.Release.Info.Height <= 0 && variant.Release.Name == "" && fallbackInfo.Video() == nil) ||
 		failure == nil || ctx.Err() != nil ||
 		errors.Is(failure, ErrPreparing) || errors.Is(failure, ErrPrepareSlow) || errors.Is(failure, ErrDownloadQueued) ||
 		errors.Is(failure, ErrReleaseIdentity) {
@@ -128,7 +133,7 @@ func RetryVersionCopy(ctx context.Context, variant ReleaseVariant, audio string,
 	if audio == "" {
 		audio = VersionSlotLanguage(selector)
 	}
-	offer := VersionOffer{Release: variant.Release, Info: variant.Info, Label: variant.Label, AudioLanguage: audio, SameTier: true}
+	offer := VersionOffer{Release: variant.Release, Info: fallbackInfo, Label: variant.Label, AudioLanguage: audio, SameTier: true}
 	ps, err := open(WithPlaybackVersionOffer(ctx, selector, offer), selector)
 	if err == nil && ps != nil && ps.Resolution != nil && ps.Resolution.VersionSelector == selector &&
 		!IsAutoVersionSelector(ps.Resolution.Release.ID) && !IsExplicitVersionSlotSelector(ps.Resolution.Release.ID) &&

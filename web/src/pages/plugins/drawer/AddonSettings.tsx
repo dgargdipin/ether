@@ -430,12 +430,11 @@ export function AddonSettingsPage({
       if (e.source !== frame.current?.contentWindow) return;
       const d = e.data as { source?: string; type?: string; url?: string };
       if (d?.source !== "ether-addon-relay" || typeof d.url !== "string") return;
-      if (d.type === "link") void take(d.url);
-      else if (d.type === "candidate") setCandidate(d.url);
+      if (d.type === "link" || d.type === "candidate") setCandidate(d.url);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [open, take]);
+  }, [open]);
 
   return (
     <Dialog

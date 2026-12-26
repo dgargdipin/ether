@@ -1,0 +1,26 @@
+# file:function treatment rule and reason
+resolver/scene_numbering:numberedRequest cached R3 Cached-only argument, no automatic discovery. Errors withhold ranking.
+episodeorder/release:ReleasePreference cached R4 Stored preference only.
+episodeorder/service:SearchNumbering cached R3 Reads existing episode group without fetching it.
+scenenumbering/scenenumbering:LookupCached cached R3 Copies the existing mapping, builds a local layout only.
+catalog/release_numbering:ReleaseEpisodeLayout cached R4 Indexed local rows, no metadata refresh.
+resolver/vault:libraryCandidates cached R4 Bypass returns vault metadata and records global private hashes before validation.
+resolver/plugin_ranking:rankingSession lane R5 Per-resolve keys and conditions, no health report.
+resolver/content_id:verifiedReleases shared R2 Same durable verification, generation and freshness rules.
+resolver/healthcache:verifiedAmongAt shared R2 Successful reads only, failed reads cannot rank.
+resolver/hardsub:subtitleVerdicts shared R2 Same durable subtitle facts, no failed reads cached.
+app/series_year:seriesYearConflict lane R1 Local release names and separate TMDB flight, own year verdicts.
+catalog/lists:SearchAll outside R1 No catalogue search from a Keep year check.
+catalog/store:hydrateSlice outside R1 No result hydration from catalogue search.
+catalog/posters:FillPosters outside R1 No poster work from catalogue search.
+catalog/namesakes:SeriesNamesake cached R3 Local SQL, missing answers fail closed.
+resolver/movie_identity:movieTitleCheck cached R4 Local catalogue SQL without Play's latency budget, errors withhold ranking.
+resolver/title_ids:prepareTitleIDVerifications lane R3 Independent TMDB and TVmaze flights, complete verdicts only.
+animemap/animemap:LookupCour lane R3 Cold load on own interval, validated snapshots only.
+resolver/seadex:seaDexForRank lane D2 Separate queues, complete stale answers remain usable.
+stremio/special_mapping:LookupSpecial cached R3 No metadata flight, only independent prefixes can answer.
+plugins/wasm/hot:RankBatch lane R5 Dedicated lazy instance, bypass shared release and config keys.
+plugins/wasm/hot:CondMatch lane R5 Keep cannot reuse or publish a predicate across different client facts.
+plugins/wasm/wasm:CallDetailed lane R1 Independent service instance and admission.
+plugins/manager:callOnce lane R5 Diagnostic history only, no runtime eviction or health changes.
+plugins/remote/tunnel:Call outside R1 Refuse the single serialized tunnel writer.

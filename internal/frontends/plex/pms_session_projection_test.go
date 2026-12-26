@@ -88,7 +88,7 @@ func TestPMSSessionProjectionNestedTypes(t *testing.T) {
 }
 
 // PMS lets a player open start without a decision: start decides for itself.
-// A start for a delivery its player has stopped stays refused; a new
+// A start for a delivery its player has stopped ends quietly; a new
 // session= value, or a fresh decision, plays again.
 func TestPMSStartDecidesImplicitlyButNotAfterStop(t *testing.T) {
 	f := newFixture()
@@ -102,8 +102,8 @@ func TestPMSStartDecidesImplicitlyButNotAfterStop(t *testing.T) {
 		t.Fatal("another player's start was refused for want of a decision")
 	}
 	f.get(t, "/:/timeline?ratingKey=1000000000000550&state=stopped&time=1000&duration=10000&session=arm", "X-Plex-Session-Identifier", "first")
-	if got := f.get(t, start, "X-Plex-Session-Identifier", "first"); got.Code != 400 {
-		t.Fatalf("stopped delivery reopened: %d", got.Code)
+	if got := f.get(t, start, "X-Plex-Session-Identifier", "first"); got.Code != 200 || !strings.Contains(got.Body.String(), "#EXT-X-ENDLIST") {
+		t.Fatalf("stopped delivery did not end quietly: %d %s", got.Code, got.Body.String())
 	}
 	if got := f.get(t, strings.Replace(start, "session=arm", "session=arm2", 1), "X-Plex-Session-Identifier", "first"); got.Code != 200 {
 		t.Fatalf("new delivery after stop: %d %s", got.Code, got.Body.String())
@@ -218,17 +218,22 @@ func TestPMSDecisionArmsAreProcessScoped(t *testing.T) {
 	f := newFixture(func(d *testServerDeps) { d.DB = db })
 	defer f.srv.Close()
 	pr := &Request{User: &ownerUser, ClientID: "client", SessionID: "play"}
-	f.srv.armDecision(pr, fightClub.Key)
-	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM plex_decision_arms WHERE node_id='standalone'`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("arm not durable: %d %v", n, err)
-	}
 	if _, err := db.Exec(`INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id) VALUES(1,'remote','remote',?,?,'other-node')`, fightClub.Key, time.Now().Add(time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
+	f.srv.armDecision(pr, fightClub.Key)
+	if !f.srv.decisionArmed(pr, fightClub.Key) {
+		t.Fatal("standalone arm not kept in memory")
+	}
+	var n int
+	// A standalone server has no peer to read an arm: deciding writes
+	// nothing, and closing leaves another node's rows alone.
+	if err := db.QueryRow(`SELECT count(*) FROM plex_decision_arms WHERE node_id='standalone'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("standalone arm written: %d %v", n, err)
+	}
 	f.srv.Close()
 	if err := db.QueryRow(`SELECT count(*) FROM plex_decision_arms`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("process cleanup removed another node or left own arms: %d %v", n, err)
+		t.Fatalf("process cleanup removed another node's arms: %d %v", n, err)
 	}
 }
 

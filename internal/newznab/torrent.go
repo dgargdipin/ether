@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
@@ -521,6 +522,9 @@ func (c *Client) ResolveTorrent(ctx context.Context, r core.Release) (core.Relea
 }
 
 func (c *Client) resolveTorrentCached(ctx context.Context, r core.Release) (out core.Release, cached bool, err error) {
+	if releaseparse.HasExecutableName(r) {
+		return r, false, core.ErrNotMediaFile
+	}
 	defer func() {
 		if err == nil {
 			// A .torrent can show that a release is private.
@@ -547,8 +551,16 @@ func (c *Client) resolveTorrentCached(ctx context.Context, r core.Release) (out 
 	if err := ctx.Err(); err != nil {
 		return r, false, err
 	}
+	if core.WarmingUsesKnownSources(ctx) && !core.NextEpisodeDownload(ctx) {
+		return r, false, core.ErrForegroundOnly
+	}
+	settle, err := takeNextEpisodeDownload(ctx)
+	if err != nil {
+		return r, false, err
+	}
 	started := time.Now()
 	out, reserved, err := c.resolveTorrent(ctx, r)
+	settle(reserved, err)
 	if err == nil && out.InfoHash != "" {
 		c.torrents.put(key, out, c.now())
 	}
@@ -643,6 +655,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 	if hc.Timeout == 0 {
 		hc.Timeout = defaultHTTPTimeout
 	}
+	began := c.now()
 	resp, sent, err := c.budgetedDo(&hc, req, "grab")
 	if resp != nil && resp.StatusCode/100 == 3 && strings.HasPrefix(strings.ToLower(resp.Header.Get("Location")), "magnet:") {
 		redirected = true
@@ -663,6 +676,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		if h := InfoHashFromMagnet(loc); h != "" {
 			r.InfoHash = h
 			r.SetTorrentSource(loc, nil)
+			c.throttleRecovered(hctx, began)
 			return r, true, nil
 		}
 		return r, true, fmt.Errorf("newznab: torrent %q redirected to a magnet without an info hash: %w", r.Name, core.ErrReleaseRejected)
@@ -691,6 +705,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 			applyHint()
 			r.InfoHash = h
 			r.SetTorrentSource(string(trimmed), nil)
+			c.throttleRecovered(hctx, began)
 			return r, true, nil
 		}
 	}
@@ -710,6 +725,7 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		name = r.Name
 	}
 	r.SetTorrentSource(MagnetFor(meta.InfoHash, name, meta.Trackers), body)
+	c.throttleRecovered(hctx, began)
 	return r, true, nil
 }
 
@@ -725,6 +741,9 @@ func (c *Client) torrentResponseError(ctx context.Context, resp *http.Response, 
 // ResolveTorrent implements the debrid indexer's torrent resolution by
 // routing to the release's originating indexer.
 func (m *Manager) ResolveTorrent(ctx context.Context, r core.Release) (core.Release, error) {
+	if releaseparse.HasExecutableName(r) {
+		return r, core.ErrNotMediaFile
+	}
 	if known, ok := knownTorrent(r); ok {
 		return known, nil
 	}

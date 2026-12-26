@@ -22,20 +22,41 @@ const maxCursors = 4
 // backSlack tolerates small backwards steps of a sequential reader.
 const backSlack = 1 << 20
 
+const (
+	// tailProbeMinSize limits tail-probe read-ahead suppression and opening
+	// window boost to large media files (leaving small seek fixtures intact).
+	tailProbeMinSize = 32 << 20
+	// tailProbeWindow is the distance from EOF where container indexes
+	// (Matroska Cues, MP4 moov, trailing tags) live.
+	tailProbeWindow = 4 << 20
+	// tailProbeMaxRead bounds the read size treated as a tail metadata probe.
+	tailProbeMaxRead = 2 << 20
+	// openingReadAheadCap bounds the cold-start offset-0 window boost before
+	// playback bitrate is known.
+	openingReadAheadCap = 16 << 20
+)
+
 // cursor follows one sequential reader.
 type cursor struct {
-	requestBegin   int64 // foreground start; next includes bytes still being read
-	next           int64 // offset after the last byte read
+	requestBegin   int64 // foreground start
+	next           int64 // end of foreground demand, including bytes still being read
 	window         int64 // current read-ahead window
-	frontier       int64 // read-ahead scheduled up to here
+	windowCap      int64 // budget for the latest demand read
+	frontier       int64 // scheduler frontier, including its current claim
+	scheduled      int64 // confirmed frontier after the scheduler returns
 	used           time.Time
 	verifying      bool // one archive-layout verification per cursor
 	blocked        bool // failed verification waits for a new foreground read
 	backoffBlocked bool // paused during provider backoff; resumes once active read succeeds
 
 	// Playback read-ahead (playahead.go).
-	consumed int64 // sequential bytes this reader has read
-	playNext int64 // playback read-ahead covered up to here
+	consumed  int64  // sequential bytes requested by this reader
+	playNext  int64  // playback read-ahead covered up to here
+	playLogID uint64 // assigned only by the play-ahead loop with debug enabled
+
+	// tally is the playback session whose reads last moved this cursor; its
+	// read-ahead fetches are counted for that session (session_tally.go).
+	tally atomic.Pointer[sessionTally]
 
 	// Of consumed, bytes whose reads completed, each counted once; spans are
 	// those reads, sorted and disjoint.
@@ -49,13 +70,14 @@ type source struct {
 	healthyOnce             sync.Once
 	liveStart, missingStart uint64
 
-	recovery  repairObserver
-	bulk      *bulkReader
-	e         *Engine
-	rel       *release
-	plan      *plan
-	releaseID string
-	fo        fetchOpts
+	recovery             repairObserver
+	bulk                 *bulkReader
+	e                    *Engine
+	rel                  *release
+	plan                 *plan
+	releaseID            string
+	fo                   fetchOpts
+	reportResolvedLayout func()
 
 	// prefixFailed is set once early bytes of this source failed their
 	// confirmation: its reads then take the ordinary path only.
@@ -80,12 +102,20 @@ type source struct {
 	// log what this stream's requests saved.
 	retentionBase [][2]int64
 
-	playRate    atomic.Int64  // playback bytes per second; 0 = unknown
-	lastRead    atomic.Int64  // UnixNano of the last demand read
-	playWake    chan struct{} // coalesced wakeups of the playback read-ahead loop
-	playRunning bool          // protected by mu
+	playRate        atomic.Int64       // playback bytes per second; 0 = unknown
+	lastRead        atomic.Int64       // UnixNano of the last demand read
+	playPaused      atomic.Bool        // true while viewer playback is paused
+	playWaiting     atomic.Bool        // loop waits for new work, outside provider backoff
+	playPauseCancel context.CancelFunc // cancels in-flight play-ahead batch/run on pause; protected by mu
+	playWake        chan struct{}      // coalesced wakeups of the playback read-ahead loop
+	playRunning     bool               // protected by mu
 
-	meter deliveryMeter // network delivery for this source (delivery.go)
+	playLog  *playLog                      // owned by the play-ahead loop
+	playLead atomic.Pointer[readAheadLead] // position and length from one playback report
+
+	meter      deliveryMeter  // network delivery for this source (delivery.go)
+	sessions   sessionTallies // per playback session: bytes served and fetched (session_tally.go)
+	throughput playbackThroughput
 }
 
 // probeSource confines even plain ReaderAt calls (for example, archive
@@ -100,7 +130,17 @@ func (s *probeSource) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (s *probeSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if core.IsAwaitedProbe(s.ctx) {
+		// Behind bytes that are playing now, ahead of all background work.
+		return s.readAtPriority(ctx, p, off, core.PriorityReadahead)
+	}
 	return s.ReadAtPrefetchContext(ctx, p, off)
+}
+
+// ReadAdmissionIndexAtContext uses idle connection capacity for exact index
+// reads of the candidate that admission may wait on.
+func (s *probeSource) ReadAdmissionIndexAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	return s.readAtPriority(ctx, p, off, core.PriorityReadahead)
 }
 
 // ReadViewsAtContext keeps a probe on its own lane: it copies, never lends.
@@ -196,6 +236,18 @@ func (a *archiveVolumesSource) ArchiveVolumes() ([]core.MediaSource, string, str
 	return out, a.format, a.member
 }
 
+func (a *archiveVolumesSource) SetPlaybackPaused(paused bool) {
+	for _, v := range a.vols {
+		v.SetPlaybackPaused(paused)
+	}
+}
+
+func (a *archiveVolumesSource) ReleasePausedBuffers() {
+	for _, v := range a.vols {
+		v.ReleasePausedBuffers()
+	}
+}
+
 func (a *archiveVolumesSource) Close() error {
 	var first error
 	a.closeOnce.Do(func() {
@@ -275,7 +327,7 @@ func (s *source) BufferedAhead() int64 {
 // ReadAtPrefetchContext reads without speculative read-ahead and yields to
 // live playback by assigning missing articles interruptible background priority.
 func (s *source) ReadAtPrefetchContext(ctx context.Context, p []byte, off int64) (int, error) {
-	if core.IsSubtitleWindowRead(ctx) {
+	if core.IsEncoderWarm(ctx) || core.IsSubtitleWindowRead(ctx) {
 		// These bytes are needed by a waiting viewer. Allow the exact range
 		// to use idle connections while retaining the live lane's reserve.
 		return s.readAtPriority(ctx, p, off, core.PriorityReadahead)
@@ -328,11 +380,12 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 	if rem := size - off; int64(len(want)) > rem {
 		want = want[:rem]
 	}
-	ahead = ahead && !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent)
+	ahead = ahead && !core.EncoderWarmPending(parent) && !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent) && !s.isTailProbe(off, int64(len(want)), size)
 	var cur *cursor
 	var afterJump bool
+	tally := s.sessions.of(core.PlaybackReadFrom(parent).PlayID)
 	if ahead {
-		cur, afterJump = s.readAheadPast(off, int64(len(want)), aheadPast)
+		cur, afterJump = s.readAheadPast(off, int64(len(want)), aheadPast, tally)
 	}
 
 	baseCtx := core.WithStreamKey(parent, s)
@@ -344,9 +397,17 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 	defer stop()
 	defer cancel()
 	fo := s.fo
+	fo.tally, fo.reader = tally, tally
+	if cur != nil && prio == core.PriorityLive && core.UsenetPlaybackDemandFrom(parent).Report != nil {
+		s.observeThroughputRead(parent, cur, afterJump)
+		fo.throughputCursor = cur
+	}
 	fo.prefixFailure = failure
 	fo.afterJump = afterJump
 	fo.views = views
+	if cur != nil && !afterJump && prio == core.PriorityLive {
+		fo.windowRead = windowRead{source: s, cursor: cur, ctx: ctx, offset: off}
+	}
 	n, err := s.read(ctx, want, off, prio, fo)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
@@ -357,6 +418,9 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 			err = fmt.Errorf("%w: %w", core.ErrReleaseRejected, err)
 		}
 		return n, err
+	}
+	if s.reportResolvedLayout != nil && !s.plan.hasRARGap() {
+		s.reportResolvedLayout()
 	}
 	if cb := s.e.opts.OnHealthy; cb != nil && prio == core.PriorityLive && n > 0 && s.rel.liveArticles.Load() > s.liveStart && !core.IsBackgroundCheck(parent) {
 		s.healthyOnce.Do(func() {
@@ -378,11 +442,7 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 	if ahead && n > 0 {
 		s.noteDelivered(cur, off, int64(n))
 		s.clearBackoffBlocked(off, int64(n))
-		if s.playRate.Load() > 0 {
-			// The first foreground read teaches perFetchBps; widen the cursor
-			// window and schedule additional adaptive concurrency immediately.
-			s.growPlayingWindow(off, int64(n))
-		}
+		s.growDeliveryWindow(cur, int64(len(want)))
 	}
 	if n < len(p) {
 		return n, io.EOF
@@ -428,8 +488,12 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 	}
 	v := verifier{e: e, prio: prio, fo: fo}
 	v.fo.views = nil // volume checks read headers into their own buffers
+	v.fo.windowRead = windowRead{}
 	for attempt := 0; ; attempt++ {
 		lay := p.layout()
+		if lay == nil {
+			return 0, fmt.Errorf("stream: %s has no layout: %w", p.name, ErrCorrupt)
+		}
 		pcs := lay.pieces(off, int64(len(buf)))
 		var unverified []int
 		for _, pc := range pcs {
@@ -445,9 +509,13 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 			// headers are checked; they are usually right. The read below
 			// joins the same flights, so these waiters are canceled and
 			// joined before returning, and never enter repair themselves.
-			stop := speculate(ctx, e, rel, p, pcs, prio, fo)
+			stop := func() {}
+			if !p.uniformRAR {
+				stop = speculate(ctx, e, rel, p, pcs, prio, fo)
+			}
 			err := p.ensure(ctx, v, unverified)
-			if err != nil || p.layout().version != lay.version {
+			next := p.layout()
+			if err != nil || next == nil || next.version != lay.version {
 				stop()
 				if err != nil {
 					return 0, err
@@ -455,6 +523,9 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 				continue
 			}
 			defer stop()
+		}
+		if p.layout() != lay {
+			continue
 		}
 		var n int
 		for _, pc := range pcs {
@@ -480,6 +551,7 @@ func speculate(ctx context.Context, e *Engine, rel *release, p *plan, pcs []piec
 	ctx, cancel := context.WithCancel(ctx)
 	fo.noRepair = true
 	fo.views = nil
+	fo.windowRead = windowRead{}
 	var wg sync.WaitGroup
 	for _, pc := range pcs {
 		pf := p.vols[pc.vol]
@@ -490,12 +562,29 @@ func speculate(ctx context.Context, e *Engine, rel *release, p *plan, pcs []piec
 	return func() { cancel(); wg.Wait() }
 }
 
-// Keep enough decoded bytes ahead to cover ordinary article retries. The
-// hot buffer and configured read-ahead limit still cap the window in bytes.
-const nearPlaybackSeconds = 5
+// playbackTargetBytes caps five seconds of playback without rounding down the
+// cap or overflowing when the bitrate is large.
+func playbackTargetBytes(rate, limit int64) int64 {
+	if rate > limit/5 {
+		return limit
+	}
+	return 5 * rate
+}
 
-func (s *source) playbackWindow(rate, partSize int64, slots int) int64 {
-	return max(min(rate, s.e.opts.ReadAheadMax/nearPlaybackSeconds)*nearPlaybackSeconds, 2*int64(slots)*partSize)
+// Size the near window for three waves of articles or four seconds of
+// measured delivery, with the existing five-second playback target as a
+// floor when a bitrate is available.
+func (s *source) deliveryWindow(partSize, cap int64, slots int) int64 {
+	articles := 3 * int64(slots)
+	articleBytes := cap
+	if partSize <= cap/articles {
+		articleBytes = partSize * articles
+	}
+	// Per-fetch delivery includes pool wait, so this estimates usable
+	// throughput at the current speculative concurrency.
+	measured := int64(min(float64(cap), 4*s.meter.perFetchBps()*float64(slots)))
+	playback := playbackTargetBytes(s.playRate.Load(), cap)
+	return max(articleBytes, measured, playback)
 }
 
 func (s *source) windowBudget(n int64) (partSize, windowCap int64) {
@@ -509,13 +598,70 @@ func (s *source) windowBudget(n int64) (partSize, windowCap int64) {
 	return partSize, windowCap
 }
 
+// readAheadShare divides the speculative half of the hot buffer among active
+// cursors. It is evaluated independently of the desired window so a peer
+// joining can shrink scheduling without discarding the cursor's delivery
+// target. The other half remains available for foreground reads and work
+// already in flight.
+func (s *source) readAheadShare(now time.Time) (cutoff time.Time, limit int64) {
+	cutoff = now.Add(-activeStreamWindow)
+	limit = s.e.hot.budget() / 2
+	// There is no peer share to scan on the common single-cursor path.
+	if s.e.active.Load() == 1 {
+		s.mu.Lock()
+		single := len(s.cursors) <= 1
+		s.mu.Unlock()
+		if single {
+			return cutoff, limit
+		}
+	}
+	cutoffNanos := cutoff.UnixNano()
+	var readers int64
+	s.e.sources.Range(func(k, _ any) bool {
+		src := k.(*source)
+		if src.lastRead.Load() <= cutoffNanos {
+			return true
+		}
+		src.mu.Lock()
+		if !src.closed {
+			for _, c := range src.cursors {
+				if c.used.After(cutoff) {
+					readers++
+				}
+			}
+		}
+		src.mu.Unlock()
+		return true
+	})
+	return cutoff, limit / max(1, readers)
+}
+
+// isTailProbe reports whether a small read near the end of a large media file
+// looks like a container index probe (e.g. Matroska Cues or MP4 moov) rather
+// than sequential playback covered by an existing cursor. Skipping speculative
+// read-ahead for these probes avoids creating a competing tail cursor,
+// evicting the offset-0 cursor, or burning connections prefetching to EOF.
+func (s *source) isTailProbe(off, n, size int64) bool {
+	if size < tailProbeMinSize || off < size-tailProbeWindow || n > tailProbeMaxRead {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cur := range s.cursors {
+		if off >= cur.next-backSlack && off <= cur.next+cur.window {
+			return false
+		}
+	}
+	return true
+}
+
 // readAhead updates the reader cursors and schedules background fetches
 // ahead of a sequential reader.
-func (s *source) readAhead(off, n int64) { s.readAheadPast(off, n, 0) }
+func (s *source) readAhead(off, n int64) { s.readAheadPast(off, n, 0, nil) }
 
 // readAheadPast is readAhead with read-ahead starting no earlier than past
 // (0: off+n). Bytes up to past are skipped, not consumed.
-func (s *source) readAheadPast(off, n, past int64) (*cursor, bool) {
+func (s *source) readAheadPast(off, n, past int64, tally *sessionTally) (*cursor, bool) {
 	now := time.Now()
 	end := off + n
 	opts := s.e.opts
@@ -546,7 +692,12 @@ func (s *source) readAheadPast(off, n, past int64) (*cursor, bool) {
 			initial = max(initial, 32<<20)
 		}
 		if rate > 0 {
-			initial = max(initial, s.playbackWindow(rate, partSize, targetLimit))
+			initial = max(initial, s.deliveryWindow(partSize, windowCap, targetLimit))
+		} else if off == 0 && s.plan.size >= tailProbeMinSize {
+			// Fill every read-ahead worker twice over on the opening read of a
+			// large media file even before playback bitrate is reported, capped
+			// to avoid speculative excess on low-bitrate opens.
+			initial = max(initial, min(2*int64(targetLimit)*partSize, openingReadAheadCap))
 		}
 		c = &cursor{next: end, window: min(initial, windowCap), frontier: end, consumed: n}
 		if len(s.cursors) < maxCursors {
@@ -571,9 +722,7 @@ func (s *source) readAheadPast(off, n, past int64) (*cursor, bool) {
 			c.window = min(windowCap, c.window+2*(end-c.next))
 			c.consumed += end - c.next
 			if rate > 0 || c.consumed >= playMinConsumed {
-				// A playing reader's window must hold every fetch the
-				// adaptive concurrency allows, twice over.
-				c.window = max(c.window, min(windowCap, s.playbackWindow(rate, partSize, targetLimit)))
+				c.window = max(c.window, s.deliveryWindow(partSize, windowCap, targetLimit))
 			}
 		}
 		c.next = max(c.next, end)
@@ -583,9 +732,15 @@ func (s *source) readAheadPast(off, n, past int64) (*cursor, bool) {
 	}
 	c.requestBegin = off
 	c.window = min(c.window, windowCap)
+	c.windowCap = windowCap
 	c.used = now
 	c.blocked = false // a new demand read permits retrying a failed layout check
 	c.backoffBlocked = false
+	// A read behind the cursor may wake the planner but still belongs to
+	// a different viewer, so it cannot claim the cursor's future bytes.
+	if end == c.next {
+		c.tally.Store(tally)
+	}
 	afterJump := c.raisedAfter > c.delivered
 	s.mu.Unlock()
 	s.kickReadAhead()
@@ -654,23 +809,60 @@ func (s *source) clearBackoffBlocked(off, n int64) {
 	}
 }
 
-// growPlayingWindow expands an active cursor's window once completed fetches
-// raise raLimit, so adaptive read-ahead fans out without waiting for the next
-// foreground ReadAt.
-func (s *source) growPlayingWindow(off, n int64) {
+// growDeliveryWindow uses the latest delivery sample to refill the cursor
+// immediately after a foreground read, including reads without a bitrate.
+func (s *source) growDeliveryWindow(c *cursor, n int64) {
+	if c == nil {
+		return
+	}
 	partSize, windowCap := s.windowBudget(n)
-	wantWindow := min(windowCap, s.playbackWindow(s.playRate.Load(), partSize, s.raQueueLimit()))
-	end := off + n
+	wantWindow := s.deliveryWindow(partSize, windowCap, s.raQueueLimit())
+	grew := false
+	s.mu.Lock()
+	wantWindow = min(wantWindow, c.windowCap)
+	// Keep the bounded opening window until bitrate or subsequent sequential
+	// reads arrive. A fast header fetch alone must not expand it into the
+	// tail-probe region before the demuxer has checked the container index.
+	opening := c.requestBegin == 0 && s.plan.size >= tailProbeMinSize &&
+		c.consumed < playMinConsumed && s.playRate.Load() == 0
+	if !s.closed && !opening && slices.Contains(s.cursors, c) && wantWindow > c.window {
+		c.window = wantWindow
+		grew = true
+	}
+	s.mu.Unlock()
+	if grew {
+		s.kickReadAhead()
+	}
+}
+
+// growAllPlayingWindows widens existing cursors once SetPlaybackRate learns
+// (or raises) the media bitrate, so opening read-ahead scales immediately
+// without waiting for the next foreground ReadAt.
+func (s *source) growAllPlayingWindows() {
+	if s.e == nil || s.rel == nil || s.plan == nil {
+		return
+	}
+	rate := s.playRate.Load()
+	if rate <= 0 {
+		return
+	}
+	s.mu.Lock()
+	hasCursors := !s.closed && len(s.cursors) > 0
+	s.mu.Unlock()
+	if !hasCursors {
+		return
+	}
+	partSize, windowCap := s.windowBudget(0)
+	// Keep the opening bitrate update's two-wave floor. Foreground reads
+	// then use deliveryWindow with their measured article throughput.
+	wantWindow := min(windowCap, max(playbackTargetBytes(rate, windowCap), 2*int64(s.raQueueLimit())*partSize))
 	grew := false
 	s.mu.Lock()
 	if !s.closed {
 		for _, cur := range s.cursors {
-			if cur.requestBegin == off || (end >= cur.next-backSlack && end <= cur.next+cur.window) {
-				if wantWindow > cur.window {
-					cur.window = wantWindow
-					grew = true
-				}
-				break
+			if wantWindow := min(wantWindow, cur.windowCap); wantWindow > cur.window {
+				cur.window = wantWindow
+				grew = true
 			}
 		}
 	}
@@ -683,38 +875,53 @@ func (s *source) growPlayingWindow(off, n int64) {
 // kickReadAhead coalesces wakeups into one source-local scheduler. Workers add
 // its reference before dropping their own, so Close/Wait cannot miss a refill.
 func (s *source) kickReadAhead() {
+	if s.playPaused.Load() {
+		return
+	}
 	s.mu.Lock()
-	if s.closed || s.ctx.Err() != nil {
+	if s.closed || s.ctx.Err() != nil || s.playPaused.Load() {
 		s.mu.Unlock()
 		return
 	}
-	s.raPending = true
 	if s.raPumping {
+		s.raPending = true
 		s.mu.Unlock()
 		return
 	}
-	s.raPumping = true
-	s.raWG.Add(1)
+	// A cursor already scheduled through its full desired window (or EOF)
+	// cannot add work even if its share grows.
+	for _, c := range s.cursors {
+		if max(c.frontier, c.next) < min(c.next+c.window, s.plan.size) {
+			s.raPending = true
+			s.raPumping = true
+			s.raWG.Add(1)
+			s.mu.Unlock()
+			go s.pumpReadAhead()
+			return
+		}
+	}
 	s.mu.Unlock()
-	go s.pumpReadAhead()
 }
 
 func (s *source) pumpReadAhead() {
 	defer s.raWG.Done()
 	for {
 		s.mu.Lock()
-		if s.closed || s.ctx.Err() != nil || !s.raPending {
+		if s.closed || s.ctx.Err() != nil || !s.raPending || s.playPaused.Load() {
+			s.raPending = false
 			s.raPumping = false
 			s.mu.Unlock()
 			return
 		}
 		s.raPending = false
-		cursors := slices.Clone(s.cursors)
+		var snapshot [maxCursors]*cursor
+		cursors := snapshot[:copy(snapshot[:], s.cursors)]
 		// After a seek the new demand cursor gets the next available slot.
 		// An old cursor may still serve another active reader, so leave its
 		// in-flight reads alone and service it when the new window is filled.
 		slices.SortStableFunc(cursors, func(a, b *cursor) int { return b.used.Compare(a.used) })
 		s.mu.Unlock()
+		cutoff, share := s.readAheadShare(time.Now())
 		for _, c := range cursors {
 			s.mu.Lock()
 			present := false
@@ -724,12 +931,12 @@ func (s *source) pumpReadAhead() {
 					break
 				}
 			}
-			if !present || s.closed || c.blocked || c.backoffBlocked || c.verifying {
+			if !present || s.closed || !c.used.After(cutoff) || c.blocked || c.backoffBlocked || c.verifying {
 				s.mu.Unlock()
 				continue
 			}
 			from := max(c.frontier, c.next)
-			to := min(c.next+c.window, s.plan.size)
+			to := min(c.next+min(c.window, share), s.plan.size)
 			if from >= to {
 				s.mu.Unlock()
 				continue
@@ -741,9 +948,22 @@ func (s *source) pumpReadAhead() {
 			if c.frontier == to && scheduled < to {
 				c.frontier = scheduled
 			}
+			c.scheduled = min(c.frontier, scheduled)
 			s.mu.Unlock()
 		}
 	}
+}
+
+// readAheadFull checks that the current read has scheduled its whole near
+// window. The pump's provisional frontier does not count.
+func (s *source) readAheadFull(c *cursor, off int64) bool {
+	cutoff, share := s.readAheadShare(time.Now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	end := min(c.next+min(c.window, share), s.plan.size)
+	return !s.closed && c.used.After(cutoff) && c.requestBegin == off && end > c.next &&
+		!c.blocked && !c.backoffBlocked && !c.verifying &&
+		min(c.frontier, c.scheduled) >= end && slices.Contains(s.cursors, c)
 }
 
 // cursorWindow rejects work from evicted seek cursors and rechecks a window
@@ -753,9 +973,12 @@ func (s *source) cursorWindow(c *cursor) (int64, int64, bool) {
 	if c == nil {
 		return 0, s.plan.size, true
 	}
+	if s.playPaused.Load() {
+		return 0, 0, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || c.blocked || c.backoffBlocked {
+	if s.closed || s.playPaused.Load() || c.blocked || c.backoffBlocked {
 		return 0, 0, false
 	}
 	for _, current := range s.cursors {
@@ -792,7 +1015,11 @@ func (s *source) scheduleCursor(from, to int64, c *cursor) int64 {
 		if _, limit, valid := s.cursorWindow(c); !valid || from+pc.bufOff >= limit {
 			return from + pc.bufOff
 		}
-		if !s.plan.isVerified(pc.vol) {
+		verified := s.plan.isVerified(pc.vol)
+		if s.plan.layout() != lay || (!verified && s.plan.hasRARGap()) {
+			return from + pc.bufOff
+		}
+		if !verified {
 			// A failed verification must not become a self-sustaining retry
 			// loop. Non-backoff failures wait for a new foreground demand
 			// read; provider backoff pauses read-ahead without poisoning the
@@ -851,6 +1078,10 @@ func (s *source) scheduleCursor(from, to int64, c *cursor) int64 {
 				}
 				fo.repairValid = func() bool {
 					return s.repairNeeded(c, inner, innerEnd)
+				}
+				fo.throughputCursor = c
+				if c != nil {
+					fo.tally = c.tally.Load()
 				}
 				fo.onMissing = func() bool {
 					return s.reportReadAheadGap(s.ctx, c, inner, innerEnd)
@@ -924,6 +1155,7 @@ func (e *Engine) prefetchRange(ctx context.Context, rel *release, p *plan, relea
 type rangeOpts struct {
 	parallel int            // concurrent fetches
 	meter    *deliveryMeter // when set, accounts the fetches to a playing source
+	tally    *sessionTally  // when set, the playback session the fetches are for
 	// drain: a fetch canceled while it runs is waited out, its cache write
 	// included, before prefetchRangeN returns, so canceled work stays inside
 	// the caller's own limit (the playback read-ahead's slots).
@@ -938,17 +1170,23 @@ type rangeOpts struct {
 
 // prefetchRangeN is prefetchRange as o says.
 func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, releaseID string, offset, length int64, o rangeOpts) error {
-	ctx = core.WithInterruptiblePrefetch(ctx)
+	yield := core.PlaybackReserveYield(ctx)
+	if yield != nil && yield() {
+		return context.Canceled
+	}
+	ctx = core.WithUsenetCacheFill(core.WithInterruptiblePrefetch(ctx))
 	if offset < 0 {
 		offset = 0
 	}
 	if offset >= p.size || length <= 0 {
 		return nil
 	}
-	if length > p.size-offset {
-		length = p.size - offset
+	end := p.beforeRARGap(offset, offset+min(length, p.size-offset))
+	if end <= offset {
+		return nil
 	}
-	fo := fetchOpts{cacheID: releaseID, noHot: e.cache != nil && releaseID != "", meter: o.meter, drain: o.drain}
+	length = end - offset
+	fo := fetchOpts{cacheID: releaseID, noHot: e.cache != nil && releaseID != "", meter: o.meter, tally: o.tally, drain: o.drain}
 	if err := p.ensure(ctx, verifier{e: e, prio: core.PriorityPrefetch, fo: fo}, volsOf(p.fetchPieces(offset, length))); err != nil {
 		return err
 	}
@@ -959,6 +1197,14 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 	}
 	var jobs []job
 	hc, _ := e.cache.(hasCache)
+	// Articles another listing of the same posting holds on disk are
+	// already covered: readers of this listing find them there. Only a
+	// managed preload, which pins and verifies its own copy, stores them
+	// again.
+	ownCopy := ctx.Value(durablePrefetchKey{}) == true
+	covered := func(pf *postedFile, i int) bool {
+		return fo.noHot && hc != nil && !ownCopy && e.coveredByOtherListing(pf, i, releaseID)
+	}
 	pieces, base := p.fetchPiecesAt(offset, length)
 	for _, pc := range pieces {
 		if err := ctx.Err(); err != nil {
@@ -970,6 +1216,9 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 				continue
 			}
 			if e.hot.has(segKey{rel.digest, pf.cacheSlot(i)}) && !fo.noHot {
+				continue
+			}
+			if covered(pf, i) {
 				continue
 			}
 			jobs = append(jobs, job{pf, i, pc})
@@ -991,6 +1240,12 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 		}
 		if rctx.Err() != nil {
 			break
+		}
+		// A reader can appear while waiting for a slot, before playback
+		// reports its next position. Only the old reserve yields.
+		if yield != nil && yield() {
+			wg.Wait()
+			return context.Canceled
 		}
 		wg.Add(1)
 		go func(j job) {
@@ -1034,7 +1289,9 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			// reader started may not be on disk yet; prefetch exists to put
 			// it there, so finish that before reporting success.
 			global := j.pf.cacheSlot(j.i)
-			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) {
+			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) && !covered(j.pf, j.i) &&
+				e.beginCacheWrite(rel, releaseID) {
+				defer e.endCacheWrite(rel, releaseID)
 				if perr := e.putSegment(releaseID, global, seg); perr != nil {
 					if debuggate.Enabled(rctx, e.log) {
 						e.log.Debug("prefetch cache put failed", "release_ref", logredact.Fingerprint(releaseID), "segment", global, "outcome", logredact.ErrorKind(perr))

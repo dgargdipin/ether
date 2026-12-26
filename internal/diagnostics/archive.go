@@ -162,6 +162,7 @@ func (r *Recorder) Archive(token, id string) ([]byte, error) {
 }
 
 type finishSnap struct {
+	clientJSON         []byte
 	id                 string
 	started            time.Time
 	finished           time.Time
@@ -202,6 +203,9 @@ func buildZip(snap finishSnap, extra []archived, coverage []Gap, uses []secretUs
 		files = append(files, archived{name: name, body: body})
 	}
 	add("README.md", readme)
+	if len(snap.clientJSON) > 0 {
+		add("client.json", snap.clientJSON)
+	}
 	eventsBody, skipped, truncated := eventsJSONL(snap.events, snap.flags, snap.id, uses)
 	if truncated > 0 {
 		pre = append(pre, Gap{Collector: "events.jsonl", Status: "truncated", Detail: fmt.Sprintf("Omitted %d events to stay within the journal byte budget; newest events are preferred.", truncated)})

@@ -14,6 +14,10 @@ import (
 )
 
 func capacityError(err error) error {
+	var delivery interface{ PlaybackDeliveryDetail() string }
+	if errors.As(err, &delivery) && !errors.Is(err, core.ErrNotAvailable) {
+		return &frontend.TranscodeCapacityError{RetryAfter: 5 * time.Second, Cause: err}
+	}
 	if errors.Is(err, transcode.ErrEncoderCapacity) {
 		return &frontend.TranscodeCapacityError{RetryAfter: time.Second, Cause: err}
 	}
@@ -32,7 +36,10 @@ func capacityError(err error) error {
 
 func admissionRefusalReason(err error) string {
 	var capacity *transcode.EncoderCapacityError
+	var delivery interface{ PlaybackDeliveryDetail() string }
 	switch {
+	case errors.As(err, &delivery):
+		return delivery.PlaybackDeliveryDetail()
 	case errors.As(err, &capacity):
 		msg := "the only video conversion slot is in use"
 		if capacity.Running != 1 {
@@ -62,7 +69,7 @@ func (b *Broker) recordEncoderFailure(playID string, err error) error {
 	return capacityError(err)
 }
 
-func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanRequest) context.Context {
+func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanRequest, title *core.Title) context.Context {
 	candidate := copyRequest(req)
 	var decoderProfiles core.ClientCapabilityProfiles
 	if p := candidate.Caps.Profiles; p != nil {
@@ -78,6 +85,7 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 		},
 		Compatibility: func(info core.MediaInfo, res *core.Resolution, caps core.ClientCaps) core.Decision {
 			request := candidate
+			b.clearRememberedSDRViewport(ctx, &request.Intent.Options, res, title, candidate.Viewer.ID)
 			request.Caps = caps
 			request.Intent.Options.MaxWidth = 0
 			request.Intent.Options.MaxHeight = 0
@@ -87,11 +95,12 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 		},
 		Decide: func(info core.MediaInfo, res *core.Resolution) core.Decision {
 			probe := &core.PlaySession{Info: info, Resolution: res}
+			request := candidate
+			b.clearRememberedSDRViewport(ctx, &request.Intent.Options, res, title, candidate.Viewer.ID)
 			if info.Estimated {
-				d, _ := b.decideProfile(probe, candidate)
+				d, _ := b.decideProfile(probe, request)
 				return d
 			}
-			request := candidate
 			d, err := b.admitPlanDecision(probe, &request)
 			if err != nil {
 				// A forbidden video encode still qualifies the source for
@@ -105,13 +114,30 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 	})
 }
 
-func (b *Broker) withOriginalSource(ctx context.Context, req frontend.PlanRequest) context.Context {
+func (b *Broker) withVideoCopyAdmission(ctx context.Context, req frontend.PlanRequest, title *core.Title, cap clientCapPolicy) context.Context {
+	selection, _ := core.PlaybackSourceDecision(ctx)
+	candidate := copyRequest(req)
+	selection.CheckVideoCopy = func(ctx context.Context, ps *core.PlaySession) error {
+		request := copyRequest(candidate)
+		b.clearRememberedSDRViewport(ctx, &request.Intent.Options, ps.Resolution, title, candidate.Viewer.ID)
+		request.Caps.NoVideoTranscode = true
+		if err := b.selectPlanTracks(ctx, &request, title, ps); err != nil {
+			return err
+		}
+		_, _, err := b.admitWithClientCap(ps, &request, cap, b.admitPlanDecision)
+		return err
+	}
+	return core.WithSourceDecision(ctx, selection)
+}
+
+func (b *Broker) withOriginalSource(ctx context.Context, req frontend.PlanRequest, title *core.Title) context.Context {
 	selection, ok := core.PlaybackSourceDecision(ctx)
 	if !ok {
 		selection.Options = req.Intent.Options
 	}
-	selection.DirectPlayCheck = func(info core.MediaInfo, caps core.ClientCaps) (string, bool) {
+	selection.DirectPlayCheck = func(info core.MediaInfo, release core.Release, caps core.ClientCaps) (string, bool) {
 		request := req
+		b.clearRememberedSDRViewport(ctx, &request.Intent.Options, &core.Resolution{Release: release}, title, req.Viewer.ID)
 		request.Caps = caps
 		if err := bindSourceTracks(&request.Intent, info); err != nil {
 			return "", false

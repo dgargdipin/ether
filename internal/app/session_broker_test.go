@@ -29,32 +29,39 @@ func TestSessionStateEventsCrossProtocolsWithoutPlexDuplicate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jf, err := events.Subscribe(ctx, frontend.EventScope{Viewer: &core.Viewer{ID: 2}, Protocol: "jellyfin"})
-	if err != nil {
-		t.Fatal(err)
+	subscribeJellyfin := func(deviceID string) <-chan frontend.Event {
+		t.Helper()
+		ch, err := events.Subscribe(ctx, frontend.EventScope{
+			Viewer: &core.Viewer{ID: 2}, Protocol: "jellyfin", Device: frontend.Device{ID: deviceID}, EchoDeviceID: deviceID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ch
 	}
+	jf := subscribeJellyfin("j")
+	otherJellyfin := subscribeJellyfin("j-tablet")
 	unsub := subscribeSessionState(watch, events, nil)
 	defer unsub()
 	key := core.MovieKey(5)
 	if err := watch.Scrobble(state.WithOrigin(ctx, state.Origin{Surface: "plex", ClientID: "p"}), 2, key); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case ev := <-jf:
-		if ev.Item != key || ev.OriginProtocol != "plex" {
-			t.Fatalf("jellyfin event %+v", ev)
+	checkEvents := func(ch <-chan frontend.Event, protocol frontend.Protocol, deviceID string) {
+		t.Helper()
+		for _, eventType := range []string{"UserDataChanged", "WatchStateChanged"} {
+			select {
+			case ev := <-ch:
+				if ev.Item != key || ev.Type != eventType || ev.OriginProtocol != protocol || ev.OriginClientID != deviceID {
+					t.Fatalf("event %+v, want %s from %s device %s", ev, eventType, protocol, deviceID)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("missing %s from %s device %s", eventType, protocol, deviceID)
+			}
 		}
-	case <-time.After(time.Second):
-		t.Fatal("missing Plex event")
 	}
-	select {
-	case ev := <-jf:
-		if ev.Type != "WatchStateChanged" {
-			t.Fatalf("watch event %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missing Plex watch event")
-	}
+	checkEvents(jf, "plex", "p")
+	checkEvents(otherJellyfin, "plex", "p")
 	select {
 	case ev := <-plex:
 		t.Fatalf("Plex received its own event: %+v", ev)
@@ -63,27 +70,14 @@ func TestSessionStateEventsCrossProtocolsWithoutPlexDuplicate(t *testing.T) {
 	if err := watch.Unscrobble(state.WithOrigin(ctx, state.Origin{Surface: "jellyfin", ClientID: "j"}), 2, key); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case ev := <-plex:
-		if ev.Item != key || ev.OriginProtocol != "jellyfin" {
-			t.Fatalf("plex event %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missing Jellyfin event")
+	checkEvents(plex, "jellyfin", "j")
+	checkEvents(otherJellyfin, "jellyfin", "j")
+	// A later event from another protocol must be the origin's next event.
+	// This detects an echo without relying on a quiet period.
+	if err := watch.Scrobble(state.WithOrigin(ctx, state.Origin{Surface: "plex", ClientID: "p"}), 2, key); err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case ev := <-plex:
-		if ev.Type != "WatchStateChanged" {
-			t.Fatalf("watch event %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missing Jellyfin watch event")
-	}
-	select {
-	case ev := <-jf:
-		t.Fatalf("Jellyfin received its own event: %+v", ev)
-	case <-time.After(25 * time.Millisecond):
-	}
+	checkEvents(jf, "plex", "p")
 }
 
 type activityPlayback struct {
@@ -96,8 +90,9 @@ func TestOwnerActivityHidesPreparedSources(t *testing.T) {
 	p := &activityPlayback{entries: map[string]*core.PlaySession{
 		"prepared": {ID: "prepared", PreparedOnly: true},
 		"playing":  {ID: "playing"},
+		"channel":  {ID: "channel", ClientID: core.ChannelInputClientID("airing", 1), Liveness: core.SessionLivenessPlaying},
 	}}
-	rows := (ownerPlayback{Playback: p, app: &App{}}).Sessions()
+	rows := (ownerPlayback{Playback: p, app: &App{}}).Sessions(context.Background())
 	if len(rows) != 1 || rows[0].ID != "playing" {
 		t.Fatalf("unexpected Activity rows: %+v", rows)
 	}
@@ -233,7 +228,7 @@ func TestOwnerActivityIncludesAndStopsLegacyAndBrokerSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &App{frontends: &frontendRuntime{registry: reg, broker: broker}}
-	activity := (ownerPlayback{Playback: p, app: a}).Sessions()
+	activity := (ownerPlayback{Playback: p, app: a}).Sessions(context.Background())
 	if len(activity) != 2 {
 		t.Fatalf("activity has %d rows", len(activity))
 	}
@@ -252,7 +247,7 @@ func TestOwnerActivityIncludesAndStopsLegacyAndBrokerSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := (ownerPlayback{Playback: p, app: a}).Sessions(); len(got) != 0 {
+	if got := (ownerPlayback{Playback: p, app: a}).Sessions(context.Background()); len(got) != 0 {
 		t.Fatalf("sessions remain: %+v", got)
 	}
 }

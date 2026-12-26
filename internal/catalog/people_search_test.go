@@ -9,8 +9,51 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestPostgresPersonSearchTermsMatchOriginal(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.Postgres {
+		t.Skip("PostgreSQL generated search terms")
+	}
+	original := strings.Replace(namematch.PostgresIndexFunction(),
+		"catalog_person_index_text(", "catalog_person_index_text_original(", 1)
+	if _, err := db.ExecContext(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, `
+WITH inputs(name) AS (
+ SELECT 'Ab' || chr(n) || 'Cd 42' FROM generate_series(1, 127) AS chars(n)
+ UNION ALL VALUES
+  (NULL), (''), ('  '), ('.-'), ('Jean-Luc'), ('D''Angelo'), ('J. R. Smith'),
+  ('D’Angelo'), ('Jean‑Luc'), ('Stellan Skarsgård'), ('José'), ('ŁŁ Ø Đ Ð ẞ Æ Œ'),
+  ('李 小龍'), ('شبنم'), ('١ ① 𝟛'), ('😀'), (U&'A\E000B')
+)
+SELECT name FROM inputs
+WHERE convert_to(catalog_person_index_text(name), 'UTF8')
+ IS DISTINCT FROM convert_to(catalog_person_index_text_original(name), 'UTF8')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name *string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		if name == nil {
+			t.Error("search terms for NULL changed")
+		} else {
+			t.Errorf("search terms for %q changed", *name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestPeopleSearchMigrationBackfillAndDiacritics(t *testing.T) {
 	ctx := context.Background()

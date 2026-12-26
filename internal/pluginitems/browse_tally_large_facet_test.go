@@ -498,18 +498,24 @@ WHERE library_id = ?`, int64(libID))
 	// Persist decl2 before interleaved upserts (matching real UpsertKind order,
 	// where the new decl commits before the background chunked reindexer runs).
 	decl2JSON, _ := json.Marshal(decl2)
-	if _, err := db.ExecContext(ctx, `UPDATE plugin_kinds SET decl = ? WHERE plugin_id = ? AND kind_key = ?`, string(decl2JSON), "test.works", "works"); err != nil {
+	active := kindReindexVersion{declJSON: string(decl2JSON)}
+	if err := db.QueryRowContext(ctx, `UPDATE plugin_kinds SET decl = ?, fts_version = 0, reindex_after_ref = ''
+		WHERE plugin_id = ? AND kind_key = ? RETURNING schema_version`, active.declJSON, "test.works", "works").Scan(&active.schemaVersion); err != nil {
 		t.Fatal(err)
 	}
 
 	// Simulate partial reindex (chunk 1 only), concurrent upsert + delete, and
-	// restart from cursor="" (crash recovery) to verify zero tally drift.
-	n1, nextCursor, done1, wrote1, err := s.reindexKindOneChunkLocked(ctx, store.DialectOf(db) == store.Postgres, true, "test.works", "works", libID, decl2, "")
+	// restart using the saved cursor to verify zero tally drift.
+	isPG := store.DialectOf(db) == store.Postgres
+	n1, nextCursor, done1, wrote1, err := s.reindexKindOneChunkLocked(ctx, isPG, true, "test.works", "works", libID, decl2, "", active)
 	if err != nil {
 		t.Fatalf("chunk 1: %v", err)
 	}
 	if n1 != upsertChunkSize || done1 || !wrote1 || nextCursor == "" {
 		t.Fatalf("chunk 1 = (n=%d, next=%q, done=%v, wrote=%v)", n1, nextCursor, done1, wrote1)
+	}
+	if saved, err := active.readCursor(ctx, db, false, "test.works", "works", libID, true); err != nil || saved != nextCursor {
+		t.Fatalf("saved cursor = %q, want %q: %v", saved, nextCursor, err)
 	}
 	assertTalliesMatchFields("after chunk 1")
 
@@ -544,9 +550,15 @@ WHERE library_id = ?`, int64(libID))
 	}
 	assertTalliesMatchFields("after interleaved upsert+delete")
 
-	// Restart chunked reindex from scratch (simulating crash recovery).
-	if err := s.reindexKindChunked(ctx, store.DialectOf(db) == store.Postgres, "test.works", "works", libID, decl2); err != nil {
+	// Restart chunked reindex (simulating crash recovery).
+	if err := s.reindexKindChunked(ctx, isPG, "test.works", "works", libID, decl2); err != nil {
 		t.Fatalf("reindexKindChunked: %v", err)
+	}
+	var finalVersion int64
+	var finalCursor string
+	if err := db.QueryRowContext(ctx, `SELECT fts_version, reindex_after_ref FROM plugin_kinds
+		WHERE plugin_id = ? AND kind_key = ?`, "test.works", "works").Scan(&finalVersion, &finalCursor); err != nil || finalVersion != currentFTSVersion || finalCursor != "" {
+		t.Fatalf("completed reindex version = %d, cursor = %q: %v", finalVersion, finalCursor, err)
 	}
 	assertTalliesMatchFields("after full chunked reindex")
 
@@ -567,11 +579,11 @@ WHERE library_id = ?`, int64(libID))
 	}
 
 	// Re-running one chunk on an already-reindexed kind must perform zero writes.
-	_, _, _, wroteAgain, err := s.reindexKindOneChunkLocked(ctx, store.DialectOf(db) == store.Postgres, true, "test.works", "works", libID, decl2, "")
+	_, _, _, wroteAgain, err := s.reindexKindOneChunkLocked(ctx, isPG, true, "test.works", "works", libID, decl2, "")
 	if err != nil {
 		t.Fatalf("second pass chunk 1: %v", err)
 	}
-	if store.DialectOf(db) == store.SQLite && wroteAgain {
-		t.Fatal("expected already-reindexed chunk to skip opening a write transaction (wrote=false)")
+	if wroteAgain {
+		t.Fatal("expected already-reindexed chunk to skip projection writes")
 	}
 }

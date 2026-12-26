@@ -58,7 +58,7 @@ func nzbStream(name string) map[string]any {
 	return map[string]any{"name": "Fixture", "title": name + "\n💾 9 GB", "nzbUrl": "https://nzb.example/" + name + ".nzb"}
 }
 
-func (f *seasonSource) handle(_ context.Context, req plugins.Request) (plugins.Response, error) {
+func (f *seasonSource) handle(ctx context.Context, req plugins.Request) (plugins.Response, error) {
 	season, episode := req.Query["season"], req.Query["episode"]
 	f.mu.Lock()
 	f.calls = append(f.calls, req.Path+"?season="+season+"&episode="+episode)
@@ -68,22 +68,28 @@ func (f *seasonSource) handle(_ context.Context, req plugins.Request) (plugins.R
 		f.heldEpisode = true
 	}
 	f.mu.Unlock()
-	if hold {
-		entered <- req.Path
-		<-release
-	}
 	if !strings.HasPrefix(req.Path, "/stream/series/") {
 		return plugins.Response{Status: 404}, nil
+	}
+	if hold || episode == "" {
+		if entered != nil {
+			select {
+			case entered <- req.Path:
+			case <-ctx.Done():
+				return plugins.Response{}, ctx.Err()
+			}
+		}
+		if release != nil {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return plugins.Response{}, ctx.Err()
+			}
+		}
 	}
 	g := f.group
 	var streams []map[string]any
 	if episode == "" {
-		if entered != nil {
-			entered <- req.Path
-		}
-		if release != nil {
-			<-release
-		}
 		if f.failErr != nil {
 			return plugins.Response{}, f.failErr
 		}
@@ -735,6 +741,16 @@ func pausedSeasonSource(t *testing.T, flagged *seasonSource) (*streamTestEnv, *a
 	return env, &searches
 }
 
+func waitForSeasonSource(t *testing.T, entered <-chan string) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case <-entered:
+	default:
+		t.Fatal("expected the season source to receive the query")
+	}
+}
+
 // openDrawerOnProbe opens the drawer and holds its season lookup (the
 // probe) until every other search of the drawer has reached the source.
 func openDrawerOnProbe(t *testing.T, env *streamTestEnv, flagged *seasonSource) (*resolver.ConsoleSeasonSearch, error) {
@@ -752,8 +768,7 @@ func openDrawerOnProbe(t *testing.T, env *streamTestEnv, flagged *seasonSource) 
 		out, err := env.res.SeasonReleases(t.Context(), season, eps, resolver.SearchOptions{})
 		done <- result{out, err}
 	}()
-	<-flagged.entered
-	synctest.Wait()
+	waitForSeasonSource(t, flagged.entered)
 	close(flagged.release)
 	r := <-done
 	return r.out, r.err
@@ -926,7 +941,7 @@ func TestSeasonSourceTwoRoutesShareTheProbe(t *testing.T) {
 			rels, err := env.debIdx.SearchRescue(lookup, packReq)
 			done <- result{0, rels, err}
 		}()
-		<-flagged.entered
+		waitForSeasonSource(t, flagged.entered)
 		for n := 1; n <= 3; n++ {
 			go func() {
 				req := base
@@ -1014,7 +1029,7 @@ func TestSeasonSourceRateLimitBeforeTheNextRoute(t *testing.T) {
 			_, err := env.debIdx.Search(lookup, req)
 			second <- err
 		}()
-		<-flagged.entered
+		waitForSeasonSource(t, flagged.entered)
 		first := make(chan error, 1)
 		go func() {
 			req := base
@@ -1062,8 +1077,7 @@ func TestSeasonSourceStremioRateLimitReachesEveryEpisode(t *testing.T) {
 				errs <- err
 			}()
 		}
-		<-flagged.entered
-		synctest.Wait()
+		waitForSeasonSource(t, flagged.entered)
 		close(flagged.release)
 		for range 3 {
 			if err := <-errs; !errors.Is(err, core.ErrBudgetExhausted) {

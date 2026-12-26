@@ -92,6 +92,7 @@ func mergeGuideSlot(previous, next Programme) Programme {
 	b.Year = cmp.Or(b.Year, a.Year)
 	b.ReleasedMS = cmp.Or(b.ReleasedMS, a.ReleasedMS)
 	b.DurationMS = cmp.Or(b.DurationMS, a.DurationMS)
+	b.Live = b.Live || a.Live
 	if b.Episode == 0 {
 		b.Season, b.Episode = a.Season, a.Episode
 	}
@@ -110,6 +111,7 @@ func mergeXMLTVFacts(previous, next *xmlProgrammeFacts) *xmlProgrammeFacts {
 	}
 	out := *next
 	out.Date = cmp.Or(next.Date, previous.Date)
+	out.Live = cmp.Or(next.Live, previous.Live)
 	if next.New == nil && next.Premiere == nil && next.PreviouslyShown == nil {
 		out.New, out.Premiere, out.PreviouslyShown = previous.New, previous.Premiere, previous.PreviouslyShown
 	}

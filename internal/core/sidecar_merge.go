@@ -16,6 +16,10 @@ func NewSidecarMerge(existing []StreamInfo) *SidecarMerge {
 			if _, ok := m.present[st.ExternalURL]; !ok {
 				m.present[st.ExternalURL] = st
 			}
+			// Once fetched, an offered track is also listed as a cached file.
+			if _, ok := m.present[st.PreparedSubtitleCacheURL]; !ok && st.PreparedSubtitleCacheURL != "" {
+				m.present[st.PreparedSubtitleCacheURL] = st
+			}
 		}
 	}
 	return m

@@ -102,6 +102,8 @@ type PublicImageServer interface {
 type ImagePageRequest struct {
 	Ranked     map[core.RatingKey]int
 	RankedWide bool
+	// WideCard signs movie/show backdrops as server-composited wide cards (backdrop + logo or title fallback).
+	WideCard bool
 	// IncludeVariants preserves each authorized image of the requested kinds.
 	// The default signs only the primary image of each kind.
 	IncludeVariants bool
@@ -117,20 +119,6 @@ type ImagePageSigner interface {
 	SignPage(context.Context, ImagePageRequest) ([]ImageBatchItem, error)
 }
 
-// ImagePageRenewal re-arms images SignPage sealed earlier, for Credential.
-// Items are SignPage results, unchanged.
-type ImagePageRenewal struct {
-	Credential string
-	Device     core.Device
-	Items      []ImageBatchItem
-}
-
-// ImagePageRenewer is an optional listing-cache extension for implementations
-// whose page image tokens require periodic renewal.
-type ImagePageRenewer interface {
-	RenewPage(context.Context, ImagePageRenewal) error
-}
-
 // ItemArtwork is an optional cache-only authorization path for issuing grid
 // artwork without computing playback versions or tracks.
 type ItemArtwork interface {
@@ -140,6 +128,71 @@ type ItemArtwork interface {
 // PageArtwork lists artwork for titles the caller already loaded.
 type PageArtwork interface {
 	ListPage(context.Context, *core.Viewer, core.Device, []core.Title) (map[core.RatingKey][]Image, error)
+}
+
+// ImageGrantCatalogPage signs primary artwork for a page selected by a
+// frontend handler. Its input comes from the server's catalogue page.
+type ImageGrantCatalogPage interface {
+	IssueCatalogPage(context.Context, ImageBatchRequest) ([]ImageBatchItem, error)
+}
+
+// DirectMetadataArtworkURL resolves a provider artwork path to a public URL.
+func DirectMetadataArtworkURL(path, tmdbBase string) string {
+	if ValidArtworkPath(path) {
+		return tmdbBase + path
+	}
+	u, err := url.Parse(path)
+	if err == nil && u.Scheme == "https" && (u.Host == "artworks.thetvdb.com" || u.Host == "assets.fanart.tv") && u.User == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == "" && u.Path != "" {
+		return u.String()
+	}
+	return ""
+}
+
+// CatalogArtwork shares authorization and title hydration for the poster
+// and preview treatments on this page. Only preview cards use backdrops.
+func (h *Host) CatalogArtwork(ctx context.Context, base *url.URL, credential string, device Device, titles, previews []Title) (map[RatingKey]string, map[RatingKey]string, bool) {
+	source, ok := h.ImageGrants.(ImageGrantCatalogPage)
+	if !ok || base == nil || len(previews) == 0 {
+		return nil, nil, false
+	}
+	keys := make([]RatingKey, 0, len(titles))
+	for _, title := range titles {
+		keys = append(keys, title.Key)
+	}
+	useBackdrop := make(map[RatingKey]bool, len(previews))
+	for _, title := range previews {
+		useBackdrop[title.Key] = true
+	}
+	items, err := source.IssueCatalogPage(WithoutArtworkMetadata(ctx), ImageBatchRequest{
+		Credential: credential, Device: device, Items: keys, Kinds: []string{ImagePoster, ImageBackdrop},
+	})
+	if err != nil {
+		return nil, nil, false
+	}
+	posters, backdrops := map[RatingKey]string{}, map[RatingKey]string{}
+	for _, item := range items {
+		if !item.Authoritative {
+			continue
+		}
+		for _, image := range item.Images {
+			if image.Secret == "" {
+				continue
+			}
+			u := *base
+			u.Path += image.Secret
+			switch image.Image.Kind {
+			case ImagePoster:
+				if posters[item.Item] == "" {
+					posters[item.Item] = u.String()
+				}
+			case ImageBackdrop:
+				if useBackdrop[item.Item] && backdrops[item.Item] == "" {
+					backdrops[item.Item] = u.String()
+				}
+			}
+		}
+	}
+	return posters, backdrops, true
 }
 
 // ItemArtworkPage authorizes and lists artwork for one grid in a batch.
@@ -204,8 +257,9 @@ func ArtworkCollection(ctx context.Context, key core.RatingKey) (*core.Collectio
 // title's own images: poster, art, logo...) reads titles this way; its
 // authorization and its image read then share them (ArtworkRows).
 type ArtworkRows struct {
-	mu     sync.Mutex
-	titles map[core.RatingKey]core.Title
+	mu          sync.Mutex
+	titles      map[core.RatingKey]core.Title
+	localMovies map[core.RatingKey]int64
 }
 
 // Put records a title the request judged.
@@ -232,6 +286,58 @@ func (r *ArtworkRows) Get(key core.RatingKey) (core.Title, bool) {
 	return t, ok
 }
 
+// AdmitLocalMovie records a viewer's local-library authorization for this artwork request.
+func (r *ArtworkRows) AdmitLocalMovie(viewerID int64, title core.Title) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.titles == nil {
+		r.titles = make(map[core.RatingKey]core.Title)
+	}
+	if r.localMovies == nil {
+		r.localMovies = make(map[core.RatingKey]int64)
+	}
+	r.titles[title.Key] = title
+	r.localMovies[title.Key] = viewerID
+}
+
+// LocalMovieArtworkAllowed shares the current request's authorization with
+// descriptor listing and image reads. A grant alone does not supply this proof.
+func LocalMovieArtworkAllowed(ctx context.Context, viewer *core.User, key core.RatingKey) bool {
+	r := ArtworkRowsFrom(ctx)
+	if r == nil || viewer == nil || viewer.ID <= 0 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.localMovies[key] == viewer.ID
+}
+
+// PreloadGeneratedPosterPolicy batches availability for generated posters
+// before the individual artwork list and read calls recheck it.
+func (h *Host) PreloadGeneratedPosterPolicy(ctx context.Context, viewer *Viewer, titles []Title) {
+	if !PublishedAvailability(ctx) {
+		return
+	}
+	page, ok := h.Experience.(interface {
+		PageArtworkTitles(context.Context, *Viewer, []RatingKey) ([]Title, error)
+	})
+	if !ok {
+		return
+	}
+	var keys []RatingKey
+	for _, title := range titles {
+		if NeedsGeneratedPoster(&title) {
+			keys = append(keys, title.Key)
+		}
+	}
+	if len(keys) > 0 {
+		_, _ = page.PageArtworkTitles(WithArtworkRows(ctx), viewer, keys)
+	}
+}
+
 type artworkRowsKey struct{}
 
 // WithArtworkRows marks ctx as an artwork request that lists no credited
@@ -240,6 +346,13 @@ func WithArtworkRows(ctx context.Context) context.Context {
 	if ArtworkRowsFrom(ctx) != nil {
 		return ctx
 	}
+	return context.WithValue(ctx, artworkRowsKey{}, &ArtworkRows{})
+}
+
+// WithFreshArtworkRows drops the title and local-library admissions from an
+// earlier authorization pass before checking the same request again.
+func WithFreshArtworkRows(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, artworkTitleKey{}, (*core.Title)(nil))
 	return context.WithValue(ctx, artworkRowsKey{}, &ArtworkRows{})
 }
 

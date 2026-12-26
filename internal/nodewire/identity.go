@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/hex"
 	"errors"
 	"math/big"
 	"net"
@@ -40,16 +39,6 @@ func token(s string) bool {
 func (i Identity) valid() bool { return token(i.Cluster) && token(i.NodeID) && token(i.Boot) }
 func (i Identity) uri() *url.URL {
 	return &url.URL{Scheme: "ether-node", Host: "identity", Path: "/v1/" + i.Cluster + "/" + i.NodeID + "/" + i.Boot}
-}
-
-// NewBoot is available for runtimes without an incarnation generator. Existing
-// cluster runtimes must supply their already-generated membership incarnation.
-func NewBoot() (string, error) {
-	var b [16]byte
-	if _, e := rand.Read(b[:]); e != nil {
-		return "", ErrInvalid
-	}
-	return hex.EncodeToString(b[:]), nil
 }
 
 // CertificateIdentity rejects all extra URI identities and noncanonical aliases.

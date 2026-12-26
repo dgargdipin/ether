@@ -139,3 +139,52 @@ func TestAMDVAAPIUHDDecodeReservationFollowsInputAndProcess(t *testing.T) {
 	}
 	res.release()
 }
+
+func TestHardwareCapacitySharesRetiringPlaybackSlot(t *testing.T) {
+	gate := &hardwareCapacity{}
+	owner := hardwareOwner{&Manager{}, "viewer"}
+	opening := Command{
+		Args:          []string{"-hwaccel", "vaapi", "-c:v", "h264_vaapi"},
+		hardwareLoad:  hardwareLoad{width: 426, height: 240, amdUHDDecode: true},
+		hardwareOwner: owner,
+		hardwareTry:   true,
+	}
+	log := slog.New(slog.DiscardHandler)
+	ctx := t.Context()
+	res, err := gate.acquire(ctx, opening, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opening.hardwareReservation = res
+	if err := res.borrow(opening); err != nil {
+		t.Fatal(err)
+	}
+	res.release() // Retirement requested; the process still owns its claim.
+	defer res.returnBorrowed()
+
+	replacement := opening
+	replacement.hardwareReservation = nil
+	replacement.hardwareLoad.width, replacement.hardwareLoad.height = 1920, 1080
+	replacement.hardwareLoad.speed = 1.5 // This route needs the full budget.
+	if available, _ := gate.availability(replacement, log); !available {
+		t.Fatal("outgoing rung blocked the replacement's route")
+	}
+	next, err := gate.acquire(ctx, replacement, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, _, _ := hardwareCommand(replacement)
+	usage := next.state.usage(next.key)
+	if usage.ownSlots != 1 || usage.ownWeight != integratedEncodeBudget || usage.otherSlots != 0 {
+		t.Fatalf("overlapping claims must occupy one slot: %+v", usage)
+	}
+	other := replacement
+	other.hardwareOwner.manager = &Manager{} // Another viewer can reuse the same session ID.
+	if _, err := gate.acquire(ctx, other, log); !errors.Is(err, errVAAPIUHDDecodeBusy) {
+		t.Fatalf("another viewer must still contend for UHD decode: %v", err)
+	}
+	next.release()
+	if used := gate.otherLoad(device, other); used != 1 {
+		t.Fatalf("retiring opening should retain its own weight after replacement release: %d", used)
+	}
+}

@@ -12,6 +12,38 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestPausedOpenHistoryDoesNotInferAStartFailure(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Unix(1000, 0)
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+	p := &core.PlaySession{
+		ID: "paused", UserID: 1, Key: 5, ClientID: "plex-web", StartedAt: now, BytesServed: 34 << 20,
+		Experience: &core.PlayExperience{Requested: true, RequestedAt: now, StartTime: -1},
+	}
+	if err := svc.Record(t.Context(), p, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Minute)
+	p.ViewerState = "paused"
+	p.Experience.PausedOpen = true
+	if err := svc.Record(t.Context(), p, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	history, err := svc.History(t.Context(), p.StartedAt.Add(-time.Second), now.Add(time.Second), p.UserID, 10)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("History = %+v, error %v", history, err)
+	}
+	row := history[0]
+	if row.FailedStart || row.Error != "" || row.WatchedMS != 0 || row.AttemptOutcome.Code != "opened_while_paused" {
+		t.Fatalf("paused open = %+v", row)
+	}
+	var failed bool
+	if err := db.QueryRow("SELECT "+experienceFailedStart+" FROM stats_plays WHERE id=?", p.ID).Scan(&failed); err != nil || failed {
+		t.Fatalf("experience failure = %t, error %v", failed, err)
+	}
+}
+
 // One press of Play is one history row whatever the client sends: probes,
 // a prepared source nobody read, and the open/stop/reopen churn of a
 // direct-play client (the v0.3.2 production trace: eight sessions in six
@@ -335,8 +367,10 @@ func TestAdmissionFailuresAppearInActivityWithoutAPlaybackSession(t *testing.T) 
 }
 
 func TestRefusalAndFailedSessionShareHistoryEntry(t *testing.T) {
-	for _, refusalFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("refusal-first-%t", refusalFirst), func(t *testing.T) {
+	for _, tc := range []struct {
+		refusalFirst, differentCause bool
+	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("refusal-first-%t/different-cause-%t", tc.refusalFirst, tc.differentCause), func(t *testing.T) {
 			db := store.OpenTest(t)
 			now := time.Date(2026, 12, 10, 20, 27, 50, 0, time.UTC)
 			ctx := t.Context()
@@ -352,33 +386,560 @@ func TestRefusalAndFailedSessionShareHistoryEntry(t *testing.T) {
 			refusal := play
 			refusal.ID, refusal.TitleName = "refusal", "Ambag"
 			refusal.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: "video_conversion_off", Stage: "admission", Detail: reason}
+			refusalReason := reason
+			if tc.differentCause {
+				refusalReason = "The local folder is offline"
+				refusal.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: "local_root_offline", Stage: "admission", Detail: refusalReason}
+				play.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: "video_conversion_off", Stage: "playback", Detail: reason}
+			}
 			refusal.StartedAt = now.Add(10 * time.Second)
 			at := now.Add(21 * time.Second)
 			elapsed := at.Sub(refusal.StartedAt).Milliseconds()
-			refusal.Experience = &core.PlayExperience{AttemptMS: &elapsed, StartFailure: reason}
+			refusal.Experience = &core.PlayExperience{AttemptMS: &elapsed, StartFailure: refusalReason}
 			recordRefusal := func() {
 				t.Helper()
-				if err := svc.recordRefusal(ctx, refusal, at, reason); err != nil {
+				if err := svc.recordRefusal(ctx, refusal, at, refusalReason); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if refusalFirst {
+			if tc.refusalFirst {
 				recordRefusal()
 			}
 			now = now.Add(14 * time.Second)
 			if err := svc.Record(ctx, &play, true, reason); err != nil {
 				t.Fatal(err)
 			}
-			if !refusalFirst {
+			if !tc.refusalFirst {
 				recordRefusal()
 			}
+			wantReason, wantOutcome := reason, refusal.AttemptOutcome
+			if tc.differentCause {
+				if tc.refusalFirst {
+					wantReason = refusalReason
+				} else {
+					wantOutcome = play.AttemptOutcome
+				}
+			}
 			rows, err := svc.History(ctx, now.Add(-time.Minute), now.Add(time.Minute), 7, 10)
-			if err != nil || len(rows) != 1 || !rows[0].FailedStart || rows[0].Title != play.TitleName || rows[0].Error != reason {
+			if err != nil || len(rows) != 1 || !rows[0].FailedStart || rows[0].Title != play.TitleName || rows[0].Error != wantReason {
 				t.Fatalf("history=%+v, err=%v", rows, err)
 			}
-			if got := rows[0].AttemptOutcome; got != refusal.AttemptOutcome {
-				t.Fatalf("attempt outcome = %+v, want %+v", got, refusal.AttemptOutcome)
+			if got := rows[0].AttemptOutcome; got != wantOutcome {
+				t.Fatalf("attempt outcome = %+v, want %+v", got, wantOutcome)
 			}
 		})
+	}
+}
+
+func TestAdapterTicketHistoryMeasuresOnlyReportedPlayback(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	play := &core.PlaySession{
+		ID: "ticket-play", ClientID: "ticket-client", UserID: 7, Key: core.PluginKey(1), TitleName: "Sample video",
+		Decision: core.DecisionDirectPlay, StartedAt: now, BytesServed: 8, Info: core.MediaInfo{Duration: time.Minute},
+		Client: core.ClientCaps{Protocol: "plugin:fixture", DeviceName: "Living room", NoPlaybackTelemetry: true},
+	}
+	check := func(measured bool, watched int64, completed bool) {
+		t.Helper()
+		rows, err := svc.experienceRowsFilter(ctx, "1=1", realPlay, 10)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("experience rows = %+v, err = %v", rows, err)
+		}
+		if p := rows[0]; p.Measured != measured || p.Failed || p.WatchedMS != watched || p.Device != "Living room" {
+			t.Fatalf("experience = %+v", p)
+		}
+		history, err := svc.History(ctx, now.Add(-time.Hour), now.Add(time.Hour), 7, 10)
+		if err != nil || len(history) != 1 || history[0].FailedStart || history[0].WatchedMS != watched || history[0].Completed != completed {
+			t.Fatalf("history = %+v, err = %v", history, err)
+		}
+	}
+	if err := svc.Record(ctx, play, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(false, 0, false)
+	play.Client.NoPlaybackTelemetry = false
+	play.Experience = &core.PlayExperience{Requested: true, Pictured: true, RequestedAt: now, PicturedAt: now}
+	play.Watched, play.PlayedTo, play.ViewerState = 30*time.Second, time.Minute, "stopped"
+	if err := svc.Record(ctx, play, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(true, 30000, true)
+}
+
+func TestHistoryKeepsPlaybackAndRefusalOutcomes(t *testing.T) {
+	const offline = "The local folder is offline"
+	const stall = "stalled"
+	failure := core.AttemptOutcome{State: core.AttemptFailed, Stage: "admission", Code: "local_root_offline", Detail: offline}
+	type observation struct {
+		id, device, kind string
+		at               time.Duration
+		watched          time.Duration
+	}
+	type historyRow struct {
+		device    string
+		watchedMS int64
+		failed    bool
+		stall     bool
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []observation
+		want  map[string]historyRow
+	}{
+		{
+			name: "successful plays surround a rate-limited refusal burst",
+			steps: []observation{
+				{"first", "tv", "success", 0, 4 * time.Second},
+				{"offline", "tv", "refusal", 10 * time.Second, 0},
+				{"offline-retry", "tv", "refusal", 20 * time.Second, 0},
+				{"restored", "tv", "success", 30 * time.Second, 8 * time.Second},
+			},
+			want: map[string]historyRow{
+				"first": {"tv", 4000, false, false}, "refusal-offline": {"tv", 0, true, false}, "restored": {"tv", 8000, false, false},
+			},
+		},
+		{
+			name: "immediate successful retry recovers a failed start",
+			steps: []observation{
+				{"failed-start", "tv", "silent-stall", 0, 0},
+				{"retry", "tv", "playing", 10 * time.Second, 0},
+				{"retry", "tv", "success", 18 * time.Second, 8 * time.Second},
+			},
+			want: map[string]historyRow{"failed-start": {"tv", 8000, false, false}},
+		},
+		{
+			name: "two devices have independent views and refusal bursts",
+			steps: []observation{
+				{"first", "tv", "success", 0, 4 * time.Second},
+				{"tv-offline", "tv", "refusal", 10 * time.Second, 0},
+				{"tablet-offline", "tablet", "refusal", 11 * time.Second, 0},
+				{"tablet-restored", "tablet", "success", 30 * time.Second, 8 * time.Second},
+			},
+			want: map[string]historyRow{
+				"first": {"tv", 4000, false, false}, "refusal-tv-offline": {"tv", 0, true, false},
+				"refusal-tablet-offline": {"tablet", 0, true, false}, "tablet-restored": {"tablet", 8000, false, false},
+			},
+		},
+		{
+			name: "picture then stall retains its reason beside a refusal burst",
+			steps: []observation{
+				{"picture", "tv", "stall", time.Second, 0},
+				{"offline", "tv", "refusal", 10 * time.Second, 0},
+				{"offline-retry", "tv", "refusal", 20 * time.Second, 0},
+				{"restored", "tv", "success", 30 * time.Second, 8 * time.Second},
+			},
+			want: map[string]historyRow{
+				"picture": {"tv", 0, true, true}, "refusal-offline": {"tv", 0, true, false}, "restored": {"tv", 8000, false, false},
+			},
+		},
+		{
+			name: "watched progress proves delivery without a picture signal",
+			steps: []observation{
+				{"watched", "tv", "progress-only", 0, 4 * time.Second},
+				{"offline", "tv", "refusal", 10 * time.Second, 0},
+				{"restored", "tv", "success", 20 * time.Second, 8 * time.Second},
+			},
+			want: map[string]historyRow{
+				"watched": {"tv", 4000, false, false}, "refusal-offline": {"tv", 0, true, false}, "restored": {"tv", 8000, false, false},
+			},
+		},
+		{
+			name: "refusal bursts expire from the first refusal",
+			steps: []observation{
+				{"first", "tv", "success", 0, 4 * time.Second},
+				{"offline", "tv", "refusal", 10 * time.Second, 0},
+				{"offline-retry", "tv", "refusal", 50 * time.Second, 0},
+				{"offline-later", "tv", "refusal", 55 * time.Second, 0},
+			},
+			want: map[string]historyRow{
+				"first": {"tv", 4000, false, false}, "refusal-offline": {"tv", 0, true, false}, "refusal-offline-later": {"tv", 0, true, false},
+			},
+		},
+		{
+			name: "a continuous session keeps its row across a refusal",
+			steps: []observation{
+				{"playing", "tv", "playing", 0, 4 * time.Second},
+				{"offline", "tv", "refusal", 10 * time.Second, 0},
+				{"playing", "tv", "success", 20 * time.Second, 8 * time.Second},
+			},
+			want: map[string]historyRow{"playing": {"tv", 8000, false, false}, "refusal-offline": {"tv", 0, true, false}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			start := time.Date(2026, 12, 10, 20, 27, 50, 0, time.UTC)
+			now := start
+			svc := New(store.OpenTest(t), Options{Now: func() time.Time { return now }})
+			t.Cleanup(func() { _ = svc.Close(context.Background()) })
+			started := make(map[string]time.Time)
+			for _, step := range tc.steps {
+				now = start.Add(step.at)
+				if started[step.id].IsZero() {
+					started[step.id] = now
+				}
+				p := &core.PlaySession{
+					ID: step.id, UserID: 7, Key: core.MovieKey(61), StartedAt: started[step.id],
+					Client:     core.ClientCaps{ClientID: step.device, DeviceName: step.device, Protocol: "jellyfin"},
+					Experience: &core.PlayExperience{Requested: true, RequestedAt: started[step.id]},
+				}
+				problem := ""
+				switch step.kind {
+				case "success", "playing", "progress-only":
+					p.Decision, p.Watched = core.DecisionDirectPlay, step.watched
+					if step.kind != "progress-only" {
+						p.Experience.Pictured, p.Experience.PicturedAt = true, now
+					}
+				case "stall", "silent-stall":
+					p.Decision = core.DecisionDirectPlay
+					p.Experience.RequestedAt = now.Add(-time.Second)
+					p.Experience.Pictured, p.Experience.PicturedAt = true, now
+					p.Experience.StartupStalled = true
+					if step.kind == "stall" {
+						p.Experience.StartFailure = stall
+					}
+				case "refusal", "failed-start":
+					p.Experience.StartFailure, p.AttemptOutcome, problem = offline, failure, offline
+				}
+				if step.kind == "refusal" {
+					p.Experience.AttemptMS = new(int64)
+					svc.ObservePlayback(playback.Event{Kind: "refusal", Session: p, Error: problem, At: now})
+				} else if err := svc.Record(ctx, p, step.kind != "playing" && step.kind != "prepared", problem); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows, err := svc.History(ctx, start, now.Add(time.Second), 7, 10)
+			if err != nil || len(rows) != len(tc.want) {
+				t.Fatalf("history = %+v, err = %v, want %+v", rows, err, tc.want)
+			}
+			for _, row := range rows {
+				want, ok := tc.want[row.ID]
+				if !ok || row.Device != want.device || row.WatchedMS != want.watchedMS || row.FailedStart != want.failed {
+					t.Fatalf("unexpected row %+v, want %+v", row, want)
+				}
+				if want.stall {
+					if row.Error != stall || row.AttemptOutcome.State != core.AttemptFailed || row.StartMS == nil || *row.StartMS != 1000 {
+						t.Fatalf("stalled row = %+v, want failed with reason %q", row, stall)
+					}
+				} else if want.failed {
+					if row.Error != offline || row.AttemptOutcome != failure {
+						t.Fatalf("failure row = %+v, want %q and %+v", row, offline, failure)
+					}
+				} else if row.Error != "" || row.AttemptOutcome.State != core.AttemptSucceeded || row.AttemptOutcome.Code != "" {
+					t.Fatalf("successful row retained failure: %+v", row)
+				}
+			}
+		})
+	}
+}
+
+func TestHistoryFailedStartRetryBoundary(t *testing.T) {
+	const offline = "The local folder is offline"
+	playbackFailure := core.AttemptOutcome{State: core.AttemptFailed, Stage: "playback", Code: "local_root_offline", Detail: offline}
+	codeOnly := playbackFailure
+	codeOnly.Detail = ""
+	for _, tc := range []struct {
+		name       string
+		failure    core.AttemptOutcome
+		retryAt    time.Duration
+		addRefusal bool
+		wantOldRow bool
+	}{
+		{"session errors form a burst and preserve the successful play's own time", playbackFailure, 30 * time.Second, false, true},
+		{"a code without text is a recorded cause", codeOnly, 30 * time.Second, false, true},
+		{"an unexplained stall can recover within the retry window", core.AttemptOutcome{}, 30 * time.Second, false, false},
+		{"an unexplained stall remains after the retry window", core.AttemptOutcome{}, 49 * time.Second, false, true},
+		{"a refusal leaves an unexplained stall's reason and end time intact", core.AttemptOutcome{}, 30 * time.Second, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			start := time.Date(2026, 12, 10, 20, 27, 50, 0, time.UTC)
+			now := start
+			svc := New(store.OpenTest(t), Options{Now: func() time.Time { return now }})
+			t.Cleanup(func() { _ = svc.Close(context.Background()) })
+			play := func(id string, begin time.Time) core.PlaySession {
+				return core.PlaySession{
+					ID: id, UserID: 7, Key: core.MovieKey(61), StartedAt: begin,
+					Client:     core.ClientCaps{ClientID: "tv", Protocol: "jellyfin"},
+					Experience: &core.PlayExperience{Requested: true, RequestedAt: begin},
+				}
+			}
+
+			first := play("first", start)
+			first.AttemptOutcome = tc.failure
+			first.Experience.Pictured = tc.failure.IsZero()
+			first.Experience.StartupStalled = first.Experience.Pictured
+			now = start.Add(3 * time.Second)
+			first.Experience.PicturedAt = start
+			if err := svc.Record(ctx, &first, true, tc.failure.Detail); err != nil {
+				t.Fatal(err)
+			}
+			wantFirstEnd := now.Unix()
+			if !tc.failure.IsZero() {
+				for i := range 2 {
+					now = start.Add(time.Duration(i+1) * 10 * time.Second)
+					retry := play(fmt.Sprintf("offline-%d", i), now)
+					retry.AttemptOutcome = tc.failure
+					if err := svc.Record(ctx, &retry, true, tc.failure.Detail); err != nil {
+						t.Fatal(err)
+					}
+					wantFirstEnd = now.Unix()
+				}
+			}
+			if tc.addRefusal {
+				now = start.Add(10 * time.Second)
+				refusal := play("offline", now)
+				refusal.AttemptOutcome = playbackFailure
+				refusal.Experience.AttemptMS = new(int64)
+				svc.ObservePlayback(playback.Event{Kind: "refusal", At: now, Session: &refusal, Error: offline})
+			}
+			retryStart := start.Add(tc.retryAt)
+			retry := play("restored", retryStart)
+			now = retryStart
+			if err := svc.Record(ctx, &retry, false, ""); err != nil {
+				t.Fatal(err)
+			}
+			now = retryStart.Add(2 * time.Second)
+			retry.Experience.Pictured, retry.Experience.PicturedAt = true, now
+			if err := svc.Record(ctx, &retry, false, ""); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(8 * time.Second)
+			retry.Watched = 8 * time.Second
+			if err := svc.Record(ctx, &retry, true, ""); err != nil {
+				t.Fatal(err)
+			}
+
+			rows, err := svc.History(ctx, start, now.Add(time.Second), 7, 10)
+			wantCount := 1
+			if tc.wantOldRow {
+				wantCount++
+			}
+			if tc.addRefusal {
+				wantCount++
+			}
+			if err != nil || len(rows) != wantCount {
+				t.Fatalf("history = %+v, err = %v, want %d rows", rows, err, wantCount)
+			}
+			got := rows[0]
+			wantID := first.ID
+			if tc.wantOldRow {
+				wantID = retry.ID
+				if got.Started != retryStart.Unix() || got.StartMS == nil || *got.StartMS != 2000 {
+					t.Fatalf("successful retry inherited startup timing: %+v", got)
+				}
+				old := rows[len(rows)-1]
+				wantError, wantCode := tc.failure.Detail, tc.failure.Code
+				if tc.failure.IsZero() {
+					wantError, wantCode = stalledPictureReason, stalledPictureCode
+				}
+				if old.ID != first.ID || !old.FailedStart || old.Ended != wantFirstEnd || old.Error != wantError || old.AttemptOutcome.Code != wantCode || old.AttemptOutcome.State != core.AttemptFailed {
+					t.Fatalf("failed start row = %+v, want original cause and end time %d", old, wantFirstEnd)
+				}
+			}
+			if got.ID != wantID || got.FailedStart || got.WatchedMS != 8000 || got.AttemptOutcome.State != core.AttemptSucceeded {
+				t.Fatalf("successful retry = %+v, want successful row %q", got, wantID)
+			}
+			if tc.addRefusal && (rows[1].ID != "refusal-offline" || !rows[1].FailedStart || rows[1].Error != offline) {
+				t.Fatalf("refusal row = %+v", rows[1])
+			}
+		})
+	}
+}
+
+func TestHistoryRecoversCancellationOnlyAfterPromptPlayback(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		retryAt     time.Duration
+		retryDevice string
+		wantCancel  bool
+		failedOpen  bool
+		lateReport  bool
+	}{
+		{"no retry", 0, "", true, false, false},
+		{"same device retries", 10 * time.Second, "tv", false, false, false},
+		{"same device retries a canceled admission", 10 * time.Second, "tv", false, true, false},
+		{"cancellation is reported after playback advances", 10 * time.Second, "tv", false, true, true},
+		{"other device retries", 10 * time.Second, "tablet", true, false, false},
+		{"retry starts outside the window", 46 * time.Second, "tv", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			start := time.Date(2026, 12, 10, 20, 27, 50, 0, time.UTC)
+			now := start
+			svc := New(store.OpenTest(t), Options{Now: func() time.Time { return now }})
+			t.Cleanup(func() { _ = svc.Close(context.Background()) })
+			newPlay := func(id, device string, requested time.Time) core.PlaySession {
+				return core.PlaySession{
+					ID: id, UserID: 7, Key: core.MovieKey(61), StartedAt: requested,
+					Client:     core.ClientCaps{ClientID: device, Protocol: "jellyfin"},
+					Experience: &core.PlayExperience{Requested: true, RequestedAt: requested},
+				}
+			}
+			first := newPlay("backed-out", "tv", start)
+			if tc.failedOpen {
+				first.Experience.AttemptMS = new(int64)
+			} else if err := svc.Record(ctx, &first, false, ""); err != nil {
+				t.Fatal(err)
+			}
+			now = start.Add(time.Second)
+			first.Experience.StartFailure = core.AppStoppedWaiting
+			if !tc.lateReport {
+				if err := svc.Record(ctx, &first, true, core.AppStoppedWaiting); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.retryAt != 0 {
+				now = start.Add(tc.retryAt)
+				retry := newPlay("retry", tc.retryDevice, now)
+				if err := svc.Record(ctx, &retry, false, ""); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(2 * time.Second)
+				retry.Experience.Pictured, retry.Experience.PicturedAt = true, now
+				if err := svc.Record(ctx, &retry, false, ""); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Minute) // The retry started inside the window.
+				retry.Watched = 8 * time.Second
+				if err := svc.Record(ctx, &retry, true, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.lateReport {
+				svc.ObservePlayback(playback.Event{Kind: "attempt", At: start.Add(time.Second), Session: &first, Error: core.AppStoppedWaiting})
+			}
+			rows, err := svc.History(ctx, start, now.Add(time.Second), 7, 10)
+			wantCount := 1
+			if tc.wantCancel && tc.retryAt != 0 {
+				wantCount++
+			}
+			if err != nil || len(rows) != wantCount {
+				t.Fatalf("history = %+v, err = %v, want %d rows", rows, err, wantCount)
+			}
+			if tc.retryAt != 0 {
+				got := rows[0]
+				if got.ID != "retry" || got.Started != start.Add(tc.retryAt).Unix() || got.StartMS == nil || *got.StartMS != 2000 ||
+					got.Error != "" || got.AttemptOutcome.State != core.AttemptSucceeded {
+					t.Fatalf("retry inherited cancellation data: %+v", got)
+				}
+			}
+			if tc.wantCancel {
+				cancel := rows[len(rows)-1]
+				if !cancel.FailedStart || cancel.Error != core.AppStoppedWaiting || cancel.AttemptOutcome.State != core.AttemptCanceled {
+					t.Fatalf("cancellation row = %+v", cancel)
+				}
+			}
+		})
+	}
+}
+
+func TestHistoryLatePlexStartRefusalReplacesCancellation(t *testing.T) {
+	for _, refusalFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refusal-first-%t", refusalFirst), func(t *testing.T) {
+			viewings := newViewings()
+			now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+			device := core.ClientCaps{ClientID: "plex-player", Protocol: "plex", ClientAttemptID: "delivery"}
+			canceled := core.PlaySession{
+				ID: "refusal-canceled", UserID: 1, Key: core.MovieKey(61), Client: device, StartedAt: now,
+				Experience:     &core.PlayExperience{StartFailure: core.AppStoppedWaiting, AttemptMS: new(int64)},
+				AttemptOutcome: core.AttemptOutcome{State: core.AttemptCanceled, Code: "canceled"},
+			}
+			reason := core.ErrPlaybackAlreadyStopped.Error()
+			refused := canceled
+			refused.ID = "refusal-late-start"
+			refused.Experience = &core.PlayExperience{StartFailure: reason, AttemptMS: new(int64)}
+			refused.AttemptOutcome = core.AttemptOutcome{State: core.AttemptRejected, Code: core.PlaybackAlreadyStoppedCode}
+			if refusalFirst {
+				viewings.observe(refused, now.Add(time.Second), true, reason, true)
+				if _, _, _, ok := viewings.observe(canceled, now, true, core.AppStoppedWaiting, true); ok {
+					t.Fatal("cancellation wrote a second row after the refusal")
+				}
+				return
+			}
+			viewings.observe(canceled, now, true, core.AppStoppedWaiting, true)
+			snapshot, row, _, ok := viewings.observe(refused, now.Add(time.Second), true, reason, true)
+			if !ok || row != canceled.ID || snapshot.problem != reason || snapshot.p.AttemptOutcome.Code != core.PlaybackAlreadyStoppedCode {
+				t.Fatalf("late start did not update the canceled row: %q, %q, %+v", row, snapshot.problem, snapshot.p.AttemptOutcome)
+			}
+		})
+	}
+}
+
+func TestStaticOpenReportsKeepSpecificAdmissionReason(t *testing.T) {
+	for _, refusalFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refusal-first-%t", refusalFirst), func(t *testing.T) {
+			ctx := t.Context()
+			start := time.Date(2026, 12, 10, 20, 27, 50, 0, time.UTC)
+			now := start
+			svc := New(store.OpenTest(t), Options{Now: func() time.Time { return now }})
+			t.Cleanup(func() { _ = svc.Close(context.Background()) })
+			bus := events.NewBus(events.BusOptions{Now: func() time.Time { return now }})
+			defer bus.Close()
+			sub := bus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventPlaybackSessionFailed}})
+			viewer := &core.User{ID: 7}
+			title := &core.Title{Key: core.MovieKey(61), Title: "Test film"}
+			play := &core.PlaySession{
+				ID: "static-open", UserID: viewer.ID, Key: title.Key, TitleName: title.Title, StartedAt: start,
+				Client:     core.ClientCaps{ClientID: "tv", Protocol: "jellyfin"},
+				Experience: &core.PlayExperience{Requested: true, RequestedAt: start},
+			}
+			if err := svc.Record(ctx, play, false, ""); err != nil {
+				t.Fatal(err)
+			}
+			refuse := func() {
+				t.Helper()
+				bus.PublishPlaybackAttemptFailure(ctx, "admission", viewer, title.Key, title,
+					core.ClientCaps{ClientID: "tv"}, core.ErrNotAvailable, "", now)
+				select {
+				case ev := <-sub.C():
+					svc.ObservePlaybackFailure(ctx, ev)
+				default:
+					t.Fatal("admission failure did not publish")
+				}
+			}
+			if refusalFirst {
+				now = start.Add(100 * time.Millisecond)
+				refuse()
+				play.Experience.RequestedAt = start.Add(200 * time.Millisecond)
+			}
+			now = start.Add(300 * time.Millisecond)
+			play.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Stage: "playback"}
+			if err := svc.Record(ctx, play, true, "Playback failed"); err != nil {
+				t.Fatal(err)
+			}
+			if !refusalFirst {
+				now = start.Add(400 * time.Millisecond)
+				refuse()
+			}
+			rows, err := svc.History(ctx, start, start.Add(time.Second), viewer.ID, 10)
+			if err != nil || len(rows) != 1 || !rows[0].FailedStart ||
+				rows[0].AttemptOutcome.Code != "no_release" || rows[0].Error != "no release found yet" {
+				t.Fatalf("history = %+v, err = %v, want one no_release row", rows, err)
+			}
+		})
+	}
+}
+
+// A History row folds every session of a viewing. When the viewer pressed
+// Play again after an attempt that never showed a picture, the row's start
+// is measured from that Play, and a late sample of the abandoned attempt
+// cannot pull it back to the first request half an hour earlier.
+func TestViewingStartCountsFromTheNewPlay(t *testing.T) {
+	first := time.Unix(1000, 0)
+	replay := first.Add(30 * time.Minute)
+	abandoned := &core.PlayExperience{Requested: true, StartTime: -1, RequestedAt: first}
+	var s viewingStart
+	s.observe(abandoned, core.AttemptOutcome{})
+	s.observe(&core.PlayExperience{Requested: true, Pictured: true, StartTime: 4 * time.Second,
+		RequestedAt: replay, NewPlayAt: replay, PicturedAt: replay.Add(4 * time.Second)}, core.AttemptOutcome{})
+	s.observe(abandoned, core.AttemptOutcome{})
+	if e := s.experience(viewingPart{}); e == nil || !e.Pictured || e.StartTime != 4*time.Second {
+		t.Fatalf("row start = %+v, want 4 s from the new Play", e)
 	}
 }

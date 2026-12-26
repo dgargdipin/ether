@@ -26,7 +26,8 @@ func TestPolicyChangeReachesOtherNode(t *testing.T) {
 	b.SetBus(hub.Node("b"))
 	defer a.Close()
 	defer b.Close()
-	if err := a.Put(ctx, 7, Policy{MaxBitrateKbps: 2000, RemoteDisabled: true}); err != nil {
+	before := b.Generation()
+	if err := a.Put(ctx, 7, Policy{MaxBitrateKbps: 2000, RemoteDisabled: true, BlockedGenres: []string{"Horror"}}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -38,5 +39,15 @@ func TestPolicyChangeReachesOtherNode(t *testing.T) {
 	}
 	if !b.Get(7).RemoteDisabled {
 		t.Fatalf("policy %+v", b.Get(7))
+	}
+	if b.Generation() == before {
+		t.Fatal("follower policy changed without advancing the cache generation")
+	}
+	current := b.Generation()
+	if err := b.reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b.Generation() != current {
+		t.Fatal("unchanged policy advanced the cache generation")
 	}
 }

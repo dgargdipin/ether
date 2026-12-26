@@ -51,6 +51,7 @@ type lazyStreams struct {
 	playbackLAN          func(netip.Addr) bool
 	newHeartbeat         func(time.Duration) (<-chan time.Time, func())
 	directTickets        cipher.AEAD
+	statelessLinks       bool
 	listedTicketVersions frontend.ListedVersionHandles
 }
 
@@ -164,7 +165,7 @@ func (s *lazyStreams) issueOutput(ctx context.Context, credential string, req fr
 	// Validate policy and item without resolving a release or consuming a stream.
 	req.Viewer = viewer
 	if lineup {
-		if _, err = s.broker.confirm(ctx, viewer, req.Caps); err != nil || s.broker.deps.Live == nil {
+		if _, err = s.broker.confirmPreview(ctx, viewer, req.Caps, true); err != nil || s.broker.deps.Live == nil {
 			return "", core.ErrUnauthorized
 		}
 	} else if !stable {
@@ -207,7 +208,13 @@ func (s *lazyStreams) issueOutput(ctx context.Context, credential string, req fr
 		if s.broker.deps.MediaLookup == nil {
 			return "", core.ErrUnauthorized
 		}
-		if viewer, err = s.broker.confirm(ctx, viewer, req.Caps); err != nil {
+		confirm := s.broker.confirm
+		if s.statelessLinks {
+			confirm = func(ctx context.Context, v *core.Viewer, caps core.ClientCaps) (*core.Viewer, error) {
+				return s.broker.confirmPreview(ctx, v, caps, true)
+			}
+		}
+		if viewer, err = confirm(ctx, viewer, req.Caps); err != nil {
 			return "", core.ErrUnauthorized
 		}
 		lookup := s.broker.deps.MediaLookup
@@ -238,15 +245,32 @@ func (s *lazyStreams) issueOutput(ctx context.Context, credential string, req fr
 	if !expires.After(now) {
 		return "", core.ErrUnauthorized
 	}
+	path := lazyStreamPath(token, req, output, lineup)
+	if s.statelessLinks {
+		claims := lazyDirectTicket{Viewer: viewer.ID, Reference: ref, Request: data, Expires: expires.UnixMilli()}
+		if stable {
+			claims.Binding = lazyHash(token)
+		}
+		if s.protocol == "xtream" {
+			if ip, ok := frontend.ClientIP(ctx); ok {
+				claims.Peer = lazyHash(ip.String())
+			}
+		}
+		link, err := s.sealDirectTicket(lazyLinkPrefix, claims)
+		if err != nil {
+			return "", err
+		}
+		return lazyStreamPath(link, req, output, lineup), nil
+	}
 	if s.directTickets != nil && !stable && !lineup && output == nil && req.Channel == "" &&
 		(s.listedTicketVersions == nil || frontend.QuietIdentity(ctx)) {
-		ticket, err := s.sealDirectTicket(lazyDirectTicket{
+		ticket, err := s.sealDirectTicket(lazyDirectPrefix, lazyDirectTicket{
 			Viewer: viewer.ID, Reference: ref, Request: data, Expires: expires.UnixMilli(),
 		})
 		if err != nil {
 			return "", err
 		}
-		return "/sessions/lazy/" + ticket + "/file", nil
+		return lazyStreamPath(ticket, req, output, lineup), nil
 	}
 	if s.queuesLazy() {
 		err = s.queueLazy(ctx, lazyWrite{surface: s, token: token, reference: ref, viewer: viewer.ID, request: req, raw: string(data), at: now, expires: expires, stable: stable, activeReuse: activeReuse})
@@ -264,16 +288,20 @@ func (s *lazyStreams) issueOutput(ctx context.Context, credential string, req fr
 		}
 		s.broker.mu.Unlock()
 	}
+	return path, nil
+}
+
+func lazyStreamPath(token string, req frontend.PlanRequest, output *frontend.StreamRequest, lineup bool) string {
 	if lineup {
-		return "/sessions/lineup/" + token + "/", nil
+		return "/sessions/lineup/" + token + "/"
 	}
 	if req.Channel != "" {
-		return "/sessions/lazy/" + token + "/live/index.m3u8", nil
+		return frontend.LazyStreamPathPrefix + token + "/live/index.m3u8"
 	}
 	if output != nil {
-		return "/sessions/lazy/" + token + "/hls/master.m3u8", nil
+		return frontend.LazyStreamPathPrefix + token + "/hls/master.m3u8"
 	}
-	return "/sessions/lazy/" + token + "/file", nil
+	return frontend.LazyStreamPathPrefix + token + "/file"
 }
 
 // persistLazy reserves capability capacity on issuance or first redemption.
@@ -532,7 +560,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	rest, ok := strings.CutPrefix(r.URL.Path, "/sessions/lazy/")
+	rest, ok := strings.CutPrefix(r.URL.Path, frontend.LazyStreamPathPrefix)
 	lineup := false
 	if !ok {
 		rest, ok = strings.CutPrefix(r.URL.Path, "/sessions/lineup/")
@@ -560,9 +588,10 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hash := lazyHash(token)
 	ctx := r.Context()
 	var viewerID, expires int64
-	var reference, raw string
+	var reference, raw, tokenPeer string
 	var err error
 	redeem := false
+	stateless := s.statelessLinks && strings.HasPrefix(token, lazyLinkPrefix)
 	ticketed := s.directTickets != nil && !lineup && tail == "file" && strings.HasPrefix(token, lazyDirectPrefix)
 	var queued lazyWrite
 	var pending bool
@@ -570,15 +599,23 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		queued, pending = s.broker.lazyWrites.Pending(hash)
 		pending = pending && queued.surface.protocol == s.protocol && s.broker.deps.Now().Before(queued.expires)
 	}
-	if pending {
+	if stateless {
+		ticket, openErr := s.openDirectTicket(lazyLinkPrefix, token)
+		viewerID, reference, raw, expires = ticket.Viewer, ticket.Reference, string(ticket.Request), ticket.Expires
+		err = openErr
+		tokenPeer = ticket.Peer
+		if ticket.Binding != "" {
+			hash = ticket.Binding
+		}
+	} else if pending {
 		viewerID, reference, raw, expires = queued.viewer, queued.reference, queued.raw, queued.expires.UnixMilli()
 	} else if ticketed {
-		ticket, openErr := s.openDirectTicket(token)
+		ticket, openErr := s.openDirectTicket(lazyDirectPrefix, token)
 		if openErr == nil {
 			viewerID, reference, raw, expires = ticket.Viewer, ticket.Reference, string(ticket.Request), ticket.Expires
 			err = s.db.QueryRowContext(ctx, `SELECT expires FROM sessions_lazy_streams WHERE hash=? AND protocol=? AND viewer_id=? AND grant_reference=?`, hash, string(s.protocol), viewerID, reference).Scan(&expires)
 			if errors.Is(err, sql.ErrNoRows) {
-				expires, redeem, err = ticket.Expires, true, nil
+				expires, redeem, err = ticket.Expires, !s.statelessLinks, nil
 			}
 		} else {
 			err = openErr
@@ -589,6 +626,13 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil || expires <= s.broker.deps.Now().UnixMilli() || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if tokenPeer != "" {
+		peer, _, err := xtreamBinding(r, "")
+		if err != nil || peer != tokenPeer {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	viewer, err := s.broker.deps.ActiveViewer(ctx, viewerID)
 	if err != nil || viewer == nil {
@@ -632,7 +676,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Caps.Remote = s.remote(r)
 	}
 	confirm := s.broker.confirmCurrent
-	if ticketed && r.Method == http.MethodHead {
+	if (s.statelessLinks || ticketed) && r.Method == http.MethodHead {
 		confirm = func(ctx context.Context, u *core.Viewer, caps core.ClientCaps) (*core.Viewer, error) {
 			return s.broker.confirmPreview(ctx, u, caps, false)
 		}
@@ -771,7 +815,14 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if s.protocol == "xtream" {
-		streamCtx, release, err := s.acquireXtreamConnection(r, reference, viewerID, strconv.FormatInt(int64(req.Item), 10)+"/"+req.Channel)
+		target := strconv.FormatInt(int64(req.Item), 10) + "/" + req.Channel
+		if stateless && (tail == "file" || tail == "hls/master.m3u8" || liveEntryTail(tail)) {
+			if err := s.prepareXtreamConnection(r, reference, viewerID, target, req.Device.ID); err != nil {
+				frontend.WriteAppConnectionError(w, r, err)
+				return
+			}
+		}
+		streamCtx, release, err := s.acquireXtreamConnection(r, reference, viewerID, target)
 		if err != nil {
 			http.Error(w, "Connection limit reached", http.StatusTooManyRequests)
 			return
@@ -945,6 +996,9 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		renewBinding = s.renewBindingIfDue
 	}
 	renew := func(ctx context.Context) error {
+		if s.statelessLinks {
+			return nil // New links have no row. Legacy links use their recorded expiry.
+		}
 		return renewBinding(ctx, hash, binding, reference, viewerID, id)
 	}
 	if expires <= s.broker.deps.Now().UnixMilli() || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil || renew(ctx) != nil {
@@ -981,9 +1035,13 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveFileHead(w, r.WithContext(streamCtx), path)
 		return
 	}
-	sourceHeader := capability.Header{HeaderScope: capability.HeaderScope{Namespace: "lazy-stream", ViewerID: viewerID, Surface: string(s.protocol)}, Digest: hash, ExpiresMillis: expires}
-	targetHeader := capability.Header{HeaderScope: capability.HeaderScope{Namespace: brokerTransferNamespace, ViewerID: viewerID, Surface: string(s.protocol), DeviceID: req.Device.ID}, Digest: lazyHash(hash + "\x00" + id + "\x00" + rand.Text()), ExpiresMillis: s.broker.deps.Now().Add(2 * time.Hour).UnixMilli()}
-	endFlight, flightErr := s.broker.beginLazyFlight(ctx, id, s.db, sourceHeader, targetHeader)
+	endFlight := func() {}
+	var flightErr error
+	if !s.statelessLinks {
+		sourceHeader := capability.Header{HeaderScope: capability.HeaderScope{Namespace: "lazy-stream", ViewerID: viewerID, Surface: string(s.protocol)}, Digest: hash, ExpiresMillis: expires}
+		targetHeader := capability.Header{HeaderScope: capability.HeaderScope{Namespace: brokerTransferNamespace, ViewerID: viewerID, Surface: string(s.protocol), DeviceID: req.Device.ID}, Digest: lazyHash(hash + "\x00" + id + "\x00" + rand.Text()), ExpiresMillis: s.broker.deps.Now().Add(2 * time.Hour).UnixMilli()}
+		endFlight, flightErr = s.broker.beginLazyFlight(ctx, id, s.db, sourceHeader, targetHeader)
+	}
 	if flightErr != nil {
 		cancelStream()
 		if !errors.Is(flightErr, errTransferCommitUnknown) {

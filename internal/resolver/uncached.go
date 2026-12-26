@@ -194,12 +194,17 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 
 // Preparation delays describe the attempt without ruling out the release.
 func rejectsCandidate(err error) bool {
-	return !errors.Is(err, core.ErrPreparing) && !store.IsDatabaseWriteContention(err)
+	return !errors.Is(err, core.ErrPreparing) && !store.IsDatabaseWriteContention(err) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, core.ErrPlaybackSourceTimeout)
 }
 
 func candidateErrorReason(err error) string {
 	if errors.Is(err, core.ErrDebridAddPaced) {
 		return core.CopyCheckTimeoutMessage
+	}
+	if errors.Is(err, core.ErrNotMediaFile) {
+		return core.ReasonNotMediaFile
 	}
 	if errors.Is(err, core.ErrPrivateUncached) {
 		return core.PrivateTorrentReason

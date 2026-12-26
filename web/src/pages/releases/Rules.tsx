@@ -241,7 +241,7 @@ export function RulesTab() {
         ) : (
           <Outcome profile={outcome.profile ?? ""} limits={ruleLimits(outcome)} />
         )}
-        <span className="flex items-center gap-1">
+        <span className="flex items-center gap-1 max-sm:ml-auto">
           <Button
             variant="outline"
             size="sm"
@@ -274,7 +274,7 @@ export function RulesTab() {
             type="button"
             aria-label={t("Dismiss")}
             onClick={dismissMigratedNote}
-            className="shrink-0 rounded p-1 text-fg-muted hover:text-fg"
+            className="shrink-0 rounded p-1 text-fg-muted hover:text-fg max-md:flex max-md:size-10 max-md:items-center max-md:justify-center"
           >
             <X size={14} />
           </button>
@@ -303,7 +303,7 @@ export function RulesTab() {
         bodyClassName=""
       >
         {rules.length === 0 ? (
-          <p className="border-b border-border px-5 py-4 text-sm text-fg-muted">
+          <p className="border-b border-border px-4 py-4 text-sm text-fg-muted sm:px-5">
             {t("No rules yet. Everything uses the two rows below.")}
           </p>
         ) : (
@@ -320,7 +320,7 @@ export function RulesTab() {
               const never = neverPicksProfile(rules, i, devices.data ?? null);
               return (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-surface px-3 py-3 sm:px-5">
-                  <span className="flex w-10 shrink-0 items-center gap-1">
+                  <span className="flex min-w-10 shrink-0 items-center gap-1 sm:w-10">
                     <DragHandle handle={handle} label={t("Reorder {name}", { name: label })} />
                     <span className="w-5 text-right text-sm tabular-nums text-fg-muted">
                       {i + 1}
@@ -353,7 +353,7 @@ export function RulesTab() {
                     <Outcome profile={r.profile ?? ""} limits={ruleLimits(r)} />
                     {never ? <Badge variant="warning">{t("Never picks a profile")}</Badge> : null}
                   </span>
-                  <span className="flex items-center gap-1">
+                  <span className="flex flex-wrap items-center gap-1 max-sm:w-full max-sm:justify-between">
                     <span className="flex">
                       <Button
                         variant="ghost"
@@ -407,7 +407,7 @@ export function RulesTab() {
       <p className="text-sm text-fg-muted">
         {t("What a device can play is set in")}{" "}
         <Link className="text-primary underline" to="/playback/devices">
-          {t("Playback › Devices")}
+          {t("Playback")} › {t("App compatibility")}
         </Link>
       </p>
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/remote"
 )
 
 // A snapshot is refreshed by the active registrar. Its epoch prevents a
@@ -17,7 +18,15 @@ func (a *App) activePlexLeader() bool {
 	return epoch != 0 && epoch == a.plexRegistrarEpoch.Load()
 }
 
-func (a *App) writeRemoteSnapshot(ctx context.Context, epoch int64) {
+// remoteSnapshot is the last status writeRemoteSnapshot stored, so an
+// unchanged status is rewritten only to keep it inside remoteSnapshotTTL.
+type remoteSnapshot struct {
+	data  string
+	epoch int64
+	at    time.Time
+}
+
+func (a *App) writeRemoteSnapshot(ctx context.Context, epoch int64, last *remoteSnapshot) {
 	st := a.registrar.Status()
 	shared := plextv.Status{
 		Presence: st.Presence, Listed: st.Listed, PublishedURIs: st.PublishedURIs,
@@ -31,18 +40,35 @@ func (a *App) writeRemoteSnapshot(ctx context.Context, epoch int64) {
 	if err != nil {
 		return
 	}
+	// The status is sampled every 2 s; it is written when it changes, and
+	// otherwise a third of the TTL after the last write, which keeps it
+	// fresh for readers without a write per sample.
+	now := time.Now()
+	if last != nil && last.epoch == epoch && last.data == string(data) && now.Sub(last.at) < remoteSnapshotTTL/3 {
+		return
+	}
 	_, err = a.db.ExecContext(ctx, `INSERT INTO cluster_plex_status(id, epoch, seen_at, status)
 SELECT id, epoch, CURRENT_TIMESTAMP, ? FROM cluster_leader WHERE id=1 AND epoch=?
 ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch, seen_at=excluded.seen_at, status=excluded.status
 WHERE cluster_plex_status.epoch <= excluded.epoch`, string(data), epoch)
-	if err != nil && ctx.Err() == nil {
-		a.log.Debug("cluster: write Plex status", "err", err)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.log.Debug("cluster: write Plex status", "err", err)
+		}
+		return
+	}
+	if last != nil {
+		*last = remoteSnapshot{data: string(data), epoch: epoch, at: now}
 	}
 }
 
 func (a *App) remoteStatus(ctx context.Context) plextv.Status {
 	if !a.clustered() {
-		return a.registrar.Status()
+		st := a.registrar.Status()
+		st.ContainerOnly = remote.ContainerOnly(st.Connections)
+		check := a.registrar.HealthCheck(st, false, true)
+		st.HealthWAN = &check
+		return st
 	}
 	var epoch int64
 	var data []byte
@@ -51,7 +77,8 @@ func (a *App) remoteStatus(ctx context.Context) plextv.Status {
 	err := a.db.QueryRowContext(ctx, `SELECT s.epoch, s.status FROM cluster_plex_status s
 JOIN cluster_leader l ON l.id=s.id AND l.epoch=s.epoch
 WHERE s.id=1 AND s.seen_at >= CURRENT_TIMESTAMP - (? * INTERVAL '1 second')`, int64(remoteSnapshotTTL/time.Second)).Scan(&epoch, &data)
-	st := a.registrar.NodeStatus(epoch == a.plexRegistrarEpoch.Load() && a.activePlexLeader())
+	leader := a.activePlexLeader()
+	st := a.registrar.NodeStatus(leader && epoch == a.plexRegistrarEpoch.Load())
 	st.ClusterStatus = "waiting"
 	st.Presence = plextv.PresenceStatus{}
 	st.Listed, st.PlexPass, st.TokenRejected, st.ServerTokenRequired = false, false, false, false
@@ -70,6 +97,9 @@ WHERE s.id=1 AND s.seen_at >= CURRENT_TIMESTAMP - (? * INTERVAL '1 second')`, in
 		st.PlexReachable, st.PlexReachableCheckedAt = shared.PlexReachable, shared.PlexReachableCheckedAt
 	}
 	st.PublicAddress = st.NodeWAN.Address
+	st.ContainerOnly = remote.ContainerOnly(st.Connections)
+	check := a.registrar.HealthCheck(st, true, leader)
+	st.HealthWAN = &check
 	return st
 }
 

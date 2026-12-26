@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -66,10 +67,11 @@ type docPlugin struct {
 
 // DocRegistry indexes every installed plugin's document screens and surfaces.
 type DocRegistry struct {
-	opts DocRegistryOptions
-	mu   sync.RWMutex
-	byID map[string]*docPlugin
-	gen  atomic.Uint64
+	opts   DocRegistryOptions
+	mu     sync.RWMutex
+	byID   map[string]*docPlugin
+	failed map[string]bool
+	gen    atomic.Uint64
 
 	servedMu sync.Mutex
 	served   map[string][]byte
@@ -96,6 +98,31 @@ func (r *DocRegistry) Bump() {
 	if r != nil {
 		r.gen.Add(1)
 	}
+}
+
+// SetDocumentFailure invalidates listings when a plugin's document
+// publication fails or recovers. The plugin's other data is independent.
+func (r *DocRegistry) SetDocumentFailure(pluginID string, failed bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failed[pluginID] == failed {
+		return
+	}
+	if failed {
+		if r.failed == nil {
+			r.failed = make(map[string]bool)
+		}
+		r.failed[pluginID] = true
+	} else {
+		delete(r.failed, pluginID)
+	}
+	r.gen.Add(1)
+}
+
+func (r *DocRegistry) DocumentFailures() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Collect(maps.Keys(r.failed))
 }
 
 // Sync compiles rec's documents from its package files and indexes them. A

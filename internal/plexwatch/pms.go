@@ -420,7 +420,7 @@ func (s *Servers) Update(ctx context.Context, id int64, name, baseURL, token str
 	if sealed, err = s.seal(token, machine); err != nil {
 		return PMSServer{}, err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET name=?,base_url=?,token=?,version=?,owner_name=?,checked_at=?,problem='',held_failures=0,held_next_allowed=0 WHERE id=?`,
+	_, err = s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET name=?,base_url=?,token=?,version=?,owner_name=?,checked_at=?,problem='',unreachable_since=0,held_failures=0,held_next_allowed=0 WHERE id=?`,
 		name, u.String(), sealed, version, owner, s.now().Unix(), id)
 	if err != nil {
 		return PMSServer{}, err

@@ -48,13 +48,11 @@ func (s *Service) ExactKey(ctx context.Context, guid string) (core.RatingKey, er
 	if n != 1 || !found.Valid() || found.Kind() != kind {
 		return 0, ErrAmbiguous
 	}
-	// A legacy row on a namesake title is not a usable identity: withhold it
-	// and let the priority repair prove or drop it.
+	// A row not proved under the current rule is not a usable identity:
+	// withhold it, and re-verify this title the client asked for.
 	if s.withheldLegacy(ctx, found) {
 		return 0, core.ErrNotFound
 	}
-	// A served identity predating the credit check is re-verified soon.
-	s.recheckStaleCredits(ctx, found)
 	return found, nil
 }
 
@@ -152,6 +150,9 @@ func (s *Service) Lookup(ctx context.Context, guid string) (core.RatingKey, erro
 	li := s.localIdentity(ctx, found)
 	if li.year <= 0 && s.o.EnsureTitle != nil {
 		err := s.o.EnsureTitle(ctx, found)
+		if errors.Is(err, core.ErrDetailPending) {
+			return 0, err
+		}
 		if err == nil || errors.Is(err, core.ErrNotFound) {
 			li = s.localIdentity(ctx, found)
 		} else {
@@ -243,13 +244,11 @@ func (s *Service) verifiedPage(ctx context.Context, filter string, args []any, l
 	}
 	out := make([]Verified, 0, len(cands))
 	for _, c := range cands {
-		// A legacy row on a namesake title must not be imported as this
-		// title's identity: the guid may name the other work. Withhold it and
-		// enqueue it for priority repair like the other read paths. (Credit-
-		// unchecked rows are queued below; a per-row namesake check here would
-		// make the range scale with the library.)
+		// A row not proved under the current rule must not be imported as
+		// this title's identity: the guid may name another work. Withhold it;
+		// a range read never queues re-verification (that scales with the
+		// library), a use of the title does.
 		if !c.hasIdentity || c.staleCredits {
-			s.enqueuePriority(c.key)
 			continue
 		}
 		if kind, ok := guidKind(c.guid); ok && kind == c.key.Kind() {

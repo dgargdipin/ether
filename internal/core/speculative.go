@@ -34,8 +34,27 @@ type explicitPlayKey struct{}
 // playMark is one explicit-Play flag. A mark made for shared work (a
 // preparation flight) also reads as set when the work it runs inside is.
 type playMark struct {
-	set    atomic.Bool
-	parent *playMark
+	set       atomic.Bool
+	parent    *playMark
+	downloads atomic.Int64
+}
+
+// SharedPlayDownloads is how many NZBs one press of Play may fetch before the
+// next ones wait for each other. Indexers count every download, and a title
+// with many damaged copies must not use up a day's allowance at once.
+const SharedPlayDownloads = 14
+
+// PlayDownloads counts the NZBs fetched for the press of Play that ctx
+// belongs to, across every search for a copy it makes. It is nil without one.
+func PlayDownloads(ctx context.Context) *atomic.Int64 {
+	m := playMarkFrom(ctx)
+	if m == nil {
+		return nil
+	}
+	for m.parent != nil {
+		m = m.parent
+	}
+	return &m.downloads
 }
 
 func (m *playMark) isSet() bool {
@@ -61,6 +80,13 @@ func WithExplicitPlay(ctx context.Context) context.Context {
 func WithExplicitPlayLatch(ctx context.Context) (context.Context, func()) {
 	m := &playMark{parent: playMarkFrom(ctx)}
 	return context.WithValue(ctx, explicitPlayKey{}, m), func() { m.set.Store(true) }
+}
+
+// WithoutExplicitPlay detaches ctx from every explicit-Play mark: work on
+// it reads ExplicitPlay as false, whatever the marks ctx was made from do
+// later (a latch fired after it).
+func WithoutExplicitPlay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, explicitPlayKey{}, (*playMark)(nil))
 }
 
 // ExplicitPlay reports whether ctx is a viewer's explicit Play, or work an

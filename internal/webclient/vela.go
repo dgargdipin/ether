@@ -90,11 +90,6 @@ func VelaReady(dir string) bool {
 	return launchFileReady(dir)
 }
 
-// ServeVela serves the installed build with SPA deep-link fallback and default branding.
-func ServeVela(w http.ResponseWriter, r *http.Request, dir string) {
-	ServeVelaWithBrand(w, r, dir, VelaBrand{})
-}
-
 // ServeVelaBrand serves the installed build with SPA deep-link fallback, patching
 // the root HTML <title> and web manifest name/short_name when appName is set.
 func ServeVelaBrand(w http.ResponseWriter, r *http.Request, dir, appName string) {

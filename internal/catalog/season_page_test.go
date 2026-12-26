@@ -33,7 +33,7 @@ func TestSeasonEpisodePageUsesTheShowIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	if store.DialectOf(db) != store.Postgres {
-		rows, err := db.Query(`EXPLAIN QUERY PLAN SELECT key FROM catalog_titles INDEXED BY catalog_titles_show WHERE type='episode' AND show_key=? AND season=? AND adult=0 AND release_known=1 AND released_ts<=? ORDER BY episode ASC LIMIT ? OFFSET ?`, int64(showKey), 1, now.Unix(), 50, 0)
+		rows, err := db.Query(`EXPLAIN QUERY PLAN SELECT key FROM catalog_titles INDEXED BY catalog_titles_children WHERE type='episode' AND show_key=? AND season=? AND adult=0 AND release_known=1 AND released_ts<=? ORDER BY episode ASC LIMIT ? OFFSET ?`, int64(showKey), 1, now.Unix(), 50, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,7 +50,7 @@ func TestSeasonEpisodePageUsesTheShowIndex(t *testing.T) {
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(plan, "catalog_titles_show") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "SCAN catalog_titles") {
+		if !strings.Contains(plan, "catalog_titles_children") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "SCAN catalog_titles") {
 			t.Fatalf("plan %s", plan)
 		}
 	}

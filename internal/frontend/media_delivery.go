@@ -1,10 +1,25 @@
 package frontend
 
-import "net/http"
+import (
+	"context"
+	"net/http"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+type HLSCopyDelivery = core.HLSCopyDelivery
+
+var WithHLSCopyDelivery = core.WithHLSCopyDelivery
 
 // TrackEncodedResponse meters the media response against its source playback ID.
 func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playback, playID string) (http.ResponseWriter, func()) {
 	if r.Method == http.MethodGet && playID != "" {
+		if tracker, ok := playback.(interface {
+			TrackEncodedDeliveryContext(context.Context, string) (func(int), func())
+		}); ok {
+			record, finish := tracker.TrackEncodedDeliveryContext(r.Context(), playID)
+			return MeterMediaResponse(w, record), finish
+		}
 		if tracker, ok := playback.(interface {
 			TrackEncodedDelivery(string) (func(int), func())
 		}); ok {
@@ -13,6 +28,16 @@ func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playb
 		}
 	}
 	return w, func() {}
+}
+
+// ObserveStartupSegment binds a video segment response to its source playback.
+func ObserveStartupSegment(r *http.Request, playback Playback, playID string, videoSegment bool) *http.Request {
+	if r.Method == http.MethodGet && videoSegment {
+		if tracker, ok := playback.(interface{ TrackStartupSegment(string) func() }); ok {
+			return r.WithContext(core.WithStartupSegment(r.Context(), tracker.TrackStartupSegment(playID)))
+		}
+	}
+	return r
 }
 
 // TrackExtraResponse meters an authenticated clip when the host supports it.

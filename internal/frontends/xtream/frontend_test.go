@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,16 +72,33 @@ func mountInstance(t *testing.T, h frontend.Host) *instance {
 	return i.(*instance)
 }
 
-// The wire API no longer exposes VOD listings. These tests exercise their
-// internal encoders directly to retain pagination and visibility coverage.
-func catalogueRequest(t *testing.T, i *instance, w http.ResponseWriter, path string) {
+// vodLineup returns the movie and episode part of a viewer's M3U playlist.
+func vodLineup(t *testing.T, i *instance, category string) (string, error) {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodGet, "/xtream"+path, nil)
+	r := httptest.NewRequest(http.MethodGet, "/xtream/get.php?"+authQuery()+"&category_id="+category, nil)
 	l, err := i.authenticate(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	i.catalog(w, r, l, r.URL.Query().Get("action"))
+	var out strings.Builder
+	err = i.writeLineup(r, l, &out, "http://ether.test/xtream")
+	return out.String(), err
+}
+
+// lineupIDs returns the item IDs of a playlist's movie or series addresses.
+func lineupIDs(t *testing.T, body, kind string) []int32 {
+	t.Helper()
+	var ids []int32
+	for _, line := range strings.Split(body, "\n") {
+		if _, file, ok := strings.Cut(line, "/"+kind+"/"+frontend.XtreamUsername("eg1_test")+"/eg1_test/"); ok {
+			id, err := parseCompactID(strings.TrimSuffix(file, ".mkv"))
+			if err != nil {
+				t.Fatalf("%s: %v", line, err)
+			}
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 func request(h http.Handler, path string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
@@ -228,7 +244,7 @@ func TestUnsupportedCatalogueActionsReturnEmptyArrays(t *testing.T) {
 func TestCatalogueUsesNeutralPagesAndCompactIDs(t *testing.T) {
 	host, _ := testHost(t)
 	calls := 0
-	movie := frontend.Title{Key: core.MovieKey(12), Type: core.TypeMovie, Title: "Film", Summary: "Plot", Runtime: 90 * time.Minute, Year: 2026, Rating: 8}
+	movie := frontend.Title{Key: core.MovieKey(12), Type: core.TypeMovie, Title: "Film"}
 	host.Experience = frontendtest.Experience{ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
 		return []frontend.View{{ID: "1", Type: core.TypeMovie, Name: "Movies"}, {ID: "2", Type: core.TypeMovie, Name: "Other"}}, nil
 	}, LibraryItemsFunc: func(_ context.Context, v *core.Viewer, d core.Device, view string, q frontend.ItemQuery) (core.Page, error) {
@@ -237,30 +253,17 @@ func TestCatalogueUsesNeutralPagesAndCompactIDs(t *testing.T) {
 			t.Fatal("wrong category or unbounded page")
 		}
 		return core.Page{Items: []core.Title{movie}, Total: 1}, nil
-	}, ItemFunc: func(_ context.Context, r frontend.ItemRequest) (frontend.ItemDetail, error) {
-		if r.Viewer.ID != 1 || r.Key != movie.Key {
-			t.Fatal("wrong catalogue identity")
-		}
-		return frontend.ItemDetail{Title: movie}, nil
 	}}
-	i := mountInstance(t, host)
-	w := httptest.NewRecorder()
-	catalogueRequest(t, i, w, "/player_api.php?"+authQuery()+"&action=get_vod_streams&category_id=1")
-	if w.Code != 200 {
-		t.Fatal(w.Body.String())
+	body, err := vodLineup(t, mountInstance(t, host), "1")
+	if err != nil {
+		t.Fatal(err)
 	}
-	var rows []map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil || len(rows) != 1 {
-		t.Fatalf("movie export: %s: %v", w.Body, err)
+	ids := lineupIDs(t, body, "movie")
+	if len(ids) != 1 || calls != 1 {
+		t.Fatalf("ids=%v calls=%d lineup:\n%s", ids, calls, body)
 	}
-	id := rows[0]["stream_id"].(float64)
-	if id <= 0 || id > 2147483647 || calls != 1 {
-		t.Fatalf("id=%v calls=%d", id, calls)
-	}
-	w = httptest.NewRecorder()
-	catalogueRequest(t, i, w, fmt.Sprintf("/player_api.php?%s&action=get_vod_info&vod_id=%.0f", authQuery(), id))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"duration_secs":5400`) {
-		t.Fatal(w.Body.String())
+	if ref, err := host.IDs.Resolve(context.Background(), "xtream", "item", ids[0]); err != nil || ref != movie.Key.String() {
+		t.Fatalf("movie identity %q: %v", ref, err)
 	}
 }
 func TestCredentialRedaction(t *testing.T) {
@@ -294,17 +297,6 @@ func (s *syntheticExport) ExportLibraryPage(_ context.Context, _ *frontend.Viewe
 	return frontend.LibraryExportPage{Items: items, Next: core.MovieKey(int64(end)), Done: end == s.size}, nil
 }
 
-type discardResponse struct {
-	h     http.Header
-	bytes int
-}
-
-func (w *discardResponse) Header() http.Header         { return w.h }
-func (w *discardResponse) WriteHeader(int)             {}
-func (w *discardResponse) Write(b []byte) (int, error) { w.bytes += len(b); return len(b), nil }
-
-var _ io.Writer = (*discardResponse)(nil)
-
 func TestLargeCatalogueExport(t *testing.T) {
 	host, _ := testHost(t)
 	s := &syntheticExport{size: 100001}
@@ -316,15 +308,13 @@ func TestLargeCatalogueExport(t *testing.T) {
 		return core.Page{}, nil
 	}
 	host.Experience = s
-	i := mountInstance(t, host)
-	w := &discardResponse{h: make(http.Header)}
-	start := time.Now()
-	catalogueRequest(t, i, w, "/player_api.php?"+authQuery()+"&action=get_vod_streams&category_id=1")
-	elapsed := time.Since(start)
-	if s.calls != 401 || w.bytes < 1000000 {
-		t.Fatalf("calls=%d bytes=%d", s.calls, w.bytes)
+	body, err := vodLineup(t, mountInstance(t, host), "1")
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("100001 titles: %v, %d bounded pages, %d bytes", elapsed, s.calls, w.bytes)
+	if ids := lineupIDs(t, body, "movie"); s.calls != 401 || len(ids) != s.size {
+		t.Fatalf("calls=%d titles=%d", s.calls, len(ids))
+	}
 }
 
 type testLazy struct {
@@ -403,8 +393,10 @@ func TestXtreamSeriesSeasonsAndEpisodeIdentity(t *testing.T) {
 		firstSeason: {Key: firstEpisode, Type: core.TypeEpisode, ShowKey: showKey, ParentKey: firstSeason, Season: 1, Episode: 1, Title: "Episode"},
 		yearSeason:  {Key: yearEpisode, Type: core.TypeEpisode, ShowKey: showKey, ParentKey: yearSeason, Season: 2026, Episode: 123, Title: "Daily Episode"},
 	}
-	host.Experience = frontendtest.Experience{ItemFunc: func(_ context.Context, r frontend.ItemRequest) (frontend.ItemDetail, error) {
-		return frontend.ItemDetail{Title: show}, nil
+	host.Experience = frontendtest.Experience{ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+		return []frontend.View{{ID: "2", Type: core.TypeShow}}, nil
+	}, LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (core.Page, error) {
+		return core.Page{Items: []core.Title{show}, Total: 1}, nil
 	}, ChildrenFunc: func(_ context.Context, v *frontend.Viewer, d frontend.Device, k core.RatingKey, q frontend.ItemQuery) (core.Page, error) {
 		if v.ID != 1 || q.Limit != pageSize {
 			t.Fatal("unscoped/unbounded series")
@@ -417,49 +409,25 @@ func TestXtreamSeriesSeasonsAndEpisodeIdentity(t *testing.T) {
 		}
 		return core.Page{}, core.ErrNotFound
 	}}
-	id, err := host.IDs.Compact(context.Background(), "xtream", "item", fmt.Sprint(show.Key))
+	body, err := vodLineup(t, mountInstance(t, host), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := mountInstance(t, host)
-	w := httptest.NewRecorder()
-	catalogueRequest(t, i, w, fmt.Sprintf("/player_api.php?%s&action=get_series_info&series_id=%d", authQuery(), id))
-	if w.Code != 200 {
-		t.Fatal(w.Body.String())
+	if !strings.Contains(body, "Show S01E01 Episode") || !strings.Contains(body, "Show S2026E123 Daily Episode") {
+		t.Fatal(body)
 	}
-	var result struct {
-		Seasons []struct {
-			ID int32 `json:"id"`
-		}
-		Episodes map[string][]struct {
-			ID     string `json:"id"`
-			Number int    `json:"episode_num"`
+	ids := lineupIDs(t, body, "series")
+	if len(ids) != 2 {
+		t.Fatalf("ids=%v lineup:\n%s", ids, body)
+	}
+	for n, want := range []core.RatingKey{firstEpisode, yearEpisode} {
+		if ref, err := host.IDs.Resolve(context.Background(), "xtream", "item", ids[n]); err != nil || ref != want.String() {
+			t.Fatalf("episode identity %q, want %s: %v", ref, want, err)
 		}
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Seasons) != 2 || result.Seasons[0].ID == 0 || result.Seasons[1].ID == 0 || len(result.Episodes["1"]) != 1 || len(result.Episodes["2026"]) != 1 {
-		t.Fatal(w.Body.String())
-	}
-	for _, episode := range episodes {
-		wire := result.Episodes[strconv.Itoa(episode.Season)][0]
-		ref, err := host.IDs.Resolve(context.Background(), "xtream", "item", int32(mustInt(t, wire.ID)))
-		if err != nil || ref != episode.Key.String() || wire.Number != episode.Episode {
-			t.Fatalf("episode identity %s, number %d: %v", ref, wire.Number, err)
-		}
-	}
-}
-func mustInt(t *testing.T, s string) int64 {
-	t.Helper()
-	var n int64
-	if _, err := fmt.Sscan(s, &n); err != nil {
-		t.Fatal(err)
-	}
-	return n
 }
 
-func TestXtreamCatalogueFailureResponses(t *testing.T) {
+func TestLineupReportsCatalogueFailure(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		t.Run(fmt.Sprint(late), func(t *testing.T) {
 			host, _ := testHost(t)
@@ -474,26 +442,9 @@ func TestXtreamCatalogueFailureResponses(t *testing.T) {
 				}
 				return core.Page{Items: []core.Title{{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "First"}}, Total: 2}, nil
 			}}
-			i := mountInstance(t, host)
-			w := httptest.NewRecorder()
-			aborted := false
-			func() {
-				defer func() {
-					if p := recover(); p != nil {
-						if p != http.ErrAbortHandler {
-							panic(p)
-						}
-						aborted = true
-					}
-				}()
-				catalogueRequest(t, i, w, "/player_api.php?"+authQuery()+"&action=get_vod_streams")
-			}()
-			if late {
-				if !aborted || json.Valid(w.Body.Bytes()) {
-					t.Fatal("partial response reported success")
-				}
-			} else if w.Code != 503 || aborted {
-				t.Fatalf("early failure %d abort=%v", w.Code, aborted)
+			body, err := vodLineup(t, mountInstance(t, host), "")
+			if err == nil || strings.Contains(body, "First") != late {
+				t.Fatalf("incomplete lineup reported success: %v\n%s", err, body)
 			}
 		})
 	}
@@ -640,19 +591,6 @@ func TestXtreamLiveEPGIdentifiersMatchXMLTV(t *testing.T) {
 	guide := request(h, "/xmltv.php?"+authQuery())
 	if guide.Code != http.StatusOK || !strings.Contains(guide.Body.String(), `channel id="`+epgChannelID+`"`) || !strings.Contains(guide.Body.String(), `programme channel="`+epgChannelID+`"`) {
 		t.Fatalf("EPG identifier mismatch: stream=%q guide=%s", epgChannelID, guide.Body)
-	}
-}
-
-func TestXtreamYouTubeTrailer(t *testing.T) {
-	got := xtreamYouTubeTrailer([]frontend.Extra{
-		{Kind: "featurette", Source: "YouTube", SourceID: "feat1"},
-		{Kind: "trailer", Source: "YouTube", SourceID: "trl1"},
-	})
-	if got != "trl1" {
-		t.Fatalf("got %q, want trl1", got)
-	}
-	if empty := xtreamYouTubeTrailer([]frontend.Extra{{Kind: "trailer"}}); empty != "" {
-		t.Fatalf("got %q, want empty", empty)
 	}
 }
 

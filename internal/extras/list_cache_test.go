@@ -213,9 +213,24 @@ func TestColdDetailBoundedWaitAndFallback(t *testing.T) {
 		t.Fatalf("expected extras pending, got %v", fields)
 	}
 	<-bv.started
+	done := s2.PendingList()
+	if done == nil {
+		t.Fatal("detached fetch missing from pending lists")
+	}
 	close(bv.release)
 	<-bv.finished
-	s2.listWG.Wait()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("detached list did not finish")
+	}
+	if s2.PendingList() != nil {
+		t.Fatal("completed list still pending")
+	}
+	var stored int
+	if err := s2.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM extras_lists WHERE parent_key=?", int64(movie().Key)).Scan(&stored); err != nil || stored != 1 {
+		t.Fatalf("durable lists after completion = %d, err = %v", stored, err)
+	}
 
 	second, err := s2.List(core.WithColdDetail(core.WithLocalResponse(context.Background()), movie().Key), movie(), "en")
 	if err != nil || len(second) != 1 || second[0].SiteKey != "trlSlow0001" {

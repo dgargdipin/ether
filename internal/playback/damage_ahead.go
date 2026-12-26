@@ -15,7 +15,7 @@ import (
 func (m *Manager) prepareReadAheadAlternate(g *generation, offset int64) bool {
 	s, d := g.sess, &g.damage
 	s.mu.Lock()
-	playing := s.viewerState == "playing" || (s.viewerState == "" && s.mediaBytes.Load() > 0)
+	playing := s.viewerState == "playing" || (s.viewerState == "" && s.mediaDeliveredLocked())
 	if !playing || s.closed || s.cur != g || s.preparedOnly || s.stoppedBySurface || !s.stopAt.IsZero() ||
 		s.failingOver.Load() || g.ctx.Err() != nil {
 		s.mu.Unlock()

@@ -8,11 +8,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// ParseScreenResolution accepts a display size or Plex's comma-separated
-// window and display sizes. A supplied pixel ratio scales logical pixels.
 // ScreenSize is the host screen model, re-exported for frontends.
 type ScreenSize = core.ScreenSize
 
+// ParseScreenResolution accepts a display size or Plex's comma-separated
+// window and display sizes. A supplied pixel ratio converts logical
+// dimensions to physical pixels. Without a ratio, the units are unknown.
 func ParseScreenResolution(raw, pixelRatio string) core.ScreenSize {
 	ratio := 1.0
 	if pixelRatio != "" {
@@ -34,7 +35,7 @@ func ParseScreenResolution(raw, pixelRatio string) core.ScreenSize {
 			continue
 		}
 		if width*height > screen.Width*screen.Height {
-			screen = core.ScreenSize{Width: width, Height: height}
+			screen = core.ScreenSize{Width: width, Height: height, Physical: pixelRatio != ""}
 		}
 	}
 	screen.Width = int(math.Round(float64(screen.Width) * ratio))

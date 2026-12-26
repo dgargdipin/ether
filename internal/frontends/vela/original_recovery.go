@@ -85,6 +85,7 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 	if selectedAudio != "" {
 		s.plan["selectedAudioTrackId"] = selectedAudio
 	}
+	i.setVideoLoudness(s.plan, item, state.Media, state.Decision.AudioStream)
 	s.setSubtitleSelection(state.Decision.SubtitleStream, selectedSub)
 	s.plan["chapters"], s.plan["durationSeconds"] = chapters(state.Media), state.Media.Duration.Seconds()
 	s.plan["fallback"] = object{"state": "unsupported"}

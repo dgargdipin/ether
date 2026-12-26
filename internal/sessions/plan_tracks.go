@@ -8,6 +8,27 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+func (b *Broker) selectPlanTracks(ctx context.Context, req *frontend.PlanRequest, title *core.Title, ps *core.PlaySession) error {
+	audioSet, subtitleSet := req.Intent.AudioSet, req.Intent.SubtitleSet
+	opts := &req.Intent.Options
+	if defaults := ps.AudioFallback; defaults != nil {
+		if !audioSet && defaults.Audio >= 0 && pickedLanguageTrack(req.Intent, ps.Info) < 0 {
+			opts.AudioStream, audioSet = defaults.Audio, true
+		}
+		if !subtitleSet && defaults.Subtitle >= 0 {
+			opts.SubtitleStream, subtitleSet = defaults.Subtitle, true
+		}
+	}
+	return selectInPickedLanguage(&req.Intent, ps.Info, audioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
+		if b.deps.SelectScopedTracks != nil {
+			return b.deps.SelectScopedTracks(ctx, req.Viewer, req.Device, title, ps.Info, opts, audioSet, subtitleSet)
+		} else if b.deps.SelectTracks != nil {
+			return b.deps.SelectTracks(ctx, req.Viewer, title, ps.Info, opts, audioSet, subtitleSet)
+		}
+		return opts, nil
+	})
+}
+
 // pinRequestedTracks binds a plan to the exact source revision when the
 // client asked for a specific audio or subtitle stream, and pins that
 // revision so the source cannot silently fail over under the client's track

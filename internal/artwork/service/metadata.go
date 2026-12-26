@@ -3,12 +3,10 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"image"
 	"strconv"
@@ -20,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -46,10 +45,13 @@ type MetadataQueue struct {
 	active         func(context.Context, int64) (*core.User, error)
 	read           func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error)
 	jobs           chan artworkMetadataJob
+	visibility     *Source // optional availability prewarm, guarded by mu
 	mu             sync.Mutex
 	cache          map[string]artworkMetadata
 	pending        map[string]*artworkMetadataCompletion
-	retry          map[string]time.Time
+	// idle is open while metadata is pending (Idle).
+	idle  chan struct{}
+	retry *lru.Cache[string, artworkMetadataRetry] // guarded by mu
 	// touches carries keys whose used_at is a day old (see touch).
 	touches chan string
 	// persist reports whether an item's metadata may be written; nil
@@ -137,6 +139,7 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 		return ctx
 	}
 	now := time.Now().Unix()
+	storedOnly := frontend.StoredArtwork(ctx)
 	touchWindow := int64(metadataTouchEvery / time.Second)
 	type staleEntry struct {
 		key string
@@ -162,7 +165,7 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 		}
 		seen[key] = true
 		if cached, ok := q.cache[key]; ok && cached.complete() {
-			if now-cached.usedAt >= touchWindow {
+			if !storedOnly && now-cached.usedAt >= touchWindow {
 				staleCached = append(staleCached, staleEntry{key: key, req: item.request, md: cached})
 			}
 			continue
@@ -214,12 +217,18 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 		for i, m := range dbMisses {
 			keys[i] = m.key
 		}
-		payload, _ := json.Marshal(keys)
-		keySource := "SELECT value FROM json_each(?)"
-		if store.DialectOf(q.db) == store.Postgres {
-			keySource = "SELECT value FROM json_array_elements_text(CAST(? AS JSON))"
+		query, payload, err := store.TextKeyLookup(store.DialectOf(q.db), keys, "artwork_image_metadata", "image_key", "image_key,width,height,blurhash,thumbhash,used_at")
+		var rows *sql.Rows
+		if err == nil {
+			rows, err = q.db.QueryContext(loadCtx, query, payload)
 		}
-		rows, err := q.db.QueryContext(loadCtx, `SELECT image_key,width,height,blurhash,thumbhash,used_at FROM artwork_image_metadata WHERE image_key IN (`+keySource+`)`, string(payload))
+		// Keep the batch authoritative for this page even if its read expires.
+		// Retrying each cold key separately turns a busy database into one
+		// timeout per image. A later page can retry the batch.
+		for _, m := range dbMisses {
+			preloaded[m.key] = artworkMetadata{}
+		}
+
 		if err == nil {
 			found := make(map[string]artworkMetadata, len(dbMisses))
 			for rows.Next() {
@@ -255,6 +264,9 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 			}
 		}
 		cancel()
+	}
+	if storedOnly {
+		return context.WithValue(ctx, preloadedMetadataKey{}, preloaded)
 	}
 
 	var needPersist []core.RatingKey
@@ -391,6 +403,9 @@ type artworkMetadataJob struct {
 	key     string
 	request frontend.ArtworkRequest
 	image   frontend.Image
+	// evidence carries the viewer's visibility evidence, read once for the
+	// whole batch the job arrived in (warmMetadataVisibility); nil reads its own.
+	evidence context.Context
 }
 
 // result is published before done closes and is immutable afterwards.
@@ -400,15 +415,26 @@ type artworkMetadataCompletion struct {
 }
 
 func NewMetadataQueue(ctx context.Context, db *sql.DB, active func(context.Context, int64) (*core.User, error), read func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error)) *MetadataQueue {
-	q := &MetadataQueue{ctx: ctx, db: db, active: active, read: read, jobs: make(chan artworkMetadataJob, 128), cache: map[string]artworkMetadata{}, pending: map[string]*artworkMetadataCompletion{}, retry: map[string]time.Time{}, touches: make(chan string, 2048),
+	ctx = perftrace.WithOrigin(ctx, "artwork metadata")
+	q := &MetadataQueue{ctx: ctx, db: db, active: active, read: read, jobs: make(chan artworkMetadataJob, 128), cache: map[string]artworkMetadata{}, pending: map[string]*artworkMetadataCompletion{}, retry: lru.New(lru.Options[string, artworkMetadataRetry]{MaxEntries: metadataCacheMax}), touches: make(chan string, 2048),
 		memory: lru.New(lru.Options[string, artworkMetadata]{MaxEntries: memoryMetadataEntries}),
 		misses: lru.New(lru.Options[string, int64]{MaxEntries: 4096})}
-	for i := 0; i < 2; i++ {
+	ready := make(chan artworkMetadataJob)
+	writes := make(chan artworkMetadataResult, cap(q.jobs))
+	if !store.HasBookkeeping(db) {
 		q.workers.Add(1)
-		go q.run()
+		go q.runWrites(writes)
 	}
 	q.workers.Add(1)
-	go q.runTouches()
+	go q.prepareJobs(ready)
+	for i := 0; i < 2; i++ {
+		q.workers.Add(1)
+		go q.run(ready, writes)
+	}
+	if !store.HasBookkeeping(db) {
+		q.workers.Add(1)
+		go q.runTouches()
+	}
 	return q
 }
 
@@ -446,7 +472,9 @@ func (q *MetadataQueue) Get(ctx context.Context, req frontend.ArtworkRequest, im
 	if stored.complete() || frontend.StoredArtwork(ctx) {
 		return img
 	}
-	pending, ready := q.enqueue(req, img, key)
+	// A listing never starts hashing: it waits briefly only for a hash a
+	// client's own image read already started (Observe).
+	pending, ready := q.inflight(key)
 	if ready.complete() {
 		return applyArtworkMetadata(img, ready)
 	}
@@ -471,6 +499,42 @@ func (q *MetadataQueue) Get(ctx context.Context, req frontend.ArtworkRequest, im
 	return img
 }
 
+// Observe is told when a client was served img: it is the one use that
+// hashes an image, so a listing never computes metadata for artwork nobody
+// loaded. A stored or already computed result queues nothing.
+func (q *MetadataQueue) Observe(ctx context.Context, req frontend.ArtworkRequest, img frontend.Image) {
+	if q == nil || q.db == nil || q.active == nil || q.read == nil || req.Viewer == nil || q.ctx.Err() != nil || metadataRead(ctx) {
+		return
+	}
+	key := artworkMetadataKey(req, img)
+	if stored, _ := q.stored(ctx, req, key); stored.complete() {
+		return
+	}
+	q.enqueue(req, img, key)
+}
+
+// inflight returns a hash that is computed or being computed for key,
+// starting none.
+func (q *MetadataQueue) inflight(key string) (*artworkMetadataCompletion, artworkMetadata) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if cached := q.cache[key]; cached.complete() {
+		return nil, cached
+	}
+	if held, ok := q.memory.Get(key); ok && held.complete() {
+		return nil, held
+	}
+	return q.pending[key], artworkMetadata{}
+}
+
+type metadataReadKey struct{}
+
+// metadataRead marks the hashing worker's own image read: it is not a
+// client's use of the image (Observe) and needs no keep decision (Source.Read).
+func metadataRead(ctx context.Context) bool {
+	return ctx.Value(metadataReadKey{}) != nil
+}
+
 func applyArtworkMetadata(img frontend.Image, metadata artworkMetadata) frontend.Image {
 	img.Width, img.Height, img.BlurHash, img.ThumbHash = metadata.width, metadata.height, metadata.blurhash, metadata.thumbhash
 	return img
@@ -480,7 +544,7 @@ func (q *MetadataQueue) stored(ctx context.Context, req frontend.ArtworkRequest,
 	q.mu.Lock()
 	if cached, ok := q.cache[key]; ok && cached.complete() {
 		q.mu.Unlock()
-		if time.Now().Unix()-cached.usedAt >= int64(metadataTouchEvery/time.Second) {
+		if !frontend.StoredArtwork(ctx) && time.Now().Unix()-cached.usedAt >= int64(metadataTouchEvery/time.Second) {
 			cached = q.remember(ctx, req, key, cached)
 		}
 		return cached, true
@@ -520,6 +584,9 @@ func (q *MetadataQueue) stored(ctx context.Context, req frontend.ArtworkRequest,
 		q.mu.Lock()
 		q.misses.Remove(key)
 		q.mu.Unlock()
+	}
+	if frontend.StoredArtwork(ctx) {
+		return metadata, true
 	}
 	return q.remember(ctx, req, key, metadata), true
 }
@@ -575,7 +642,8 @@ func (q *MetadataQueue) enqueue(req frontend.ArtworkRequest, img frontend.Image,
 	if pending := q.pending[key]; pending != nil {
 		return pending, artworkMetadata{}
 	}
-	if q.ctx.Err() != nil || time.Now().Before(q.retry[key]) || len(q.pending) >= cap(q.jobs) {
+	retry, _ := q.retry.Get(key)
+	if q.ctx.Err() != nil || time.Now().Unix() < retry.until || len(q.pending) >= cap(q.jobs) {
 		return nil, artworkMetadata{}
 	}
 	pending := &artworkMetadataCompletion{done: make(chan struct{})}
@@ -585,6 +653,9 @@ func (q *MetadataQueue) enqueue(req frontend.ArtworkRequest, img frontend.Image,
 	select {
 	case q.jobs <- artworkMetadataJob{key: key, request: req, image: img}:
 		q.pending[key] = pending
+		if q.idle == nil {
+			q.idle = make(chan struct{})
+		}
 		return pending, artworkMetadata{}
 	default:
 		return nil, artworkMetadata{}
@@ -628,65 +699,95 @@ func synchronousArtworkWait(ctx context.Context) (time.Duration, bool) {
 	return remaining, true
 }
 
-func (q *MetadataQueue) run() {
+func (q *MetadataQueue) run(ready <-chan artworkMetadataJob, writes chan<- artworkMetadataResult) {
 	defer q.workers.Done()
 	for {
 		select {
 		case <-q.ctx.Done():
 			return
-		case job := <-q.jobs:
-			ctx, cancel := context.WithTimeout(q.ctx, 30*time.Second)
-			var metadata artworkMetadata
-			var err, loadErr error
-			persist := q.persistable(ctx, job.request)
-			if persist {
-				err = q.compute(ctx, job)
-				if errors.Is(err, errTemporaryArtwork) {
-					loadErr = err
-				} else {
-					metadata, loadErr = q.load(ctx, job.key)
-				}
-				if err == nil {
-					err = loadErr
-				}
-			} else {
-				metadata, err = q.hash(ctx, job)
-				loadErr = err
-			}
+		case job := <-ready:
+			ctx, cancel := q.jobContext(job)
+			result := q.compute(ctx, job)
 			cancel()
-			q.mu.Lock()
-			if loadErr == nil && !persist {
-				q.memory.Add(job.key, metadata)
+			if !result.write {
+				q.complete(result)
+				continue
 			}
-			if err != nil && !errors.Is(err, errTemporaryArtwork) && q.ctx.Err() == nil {
-				if len(q.retry) >= 1024 {
-					for key, until := range q.retry {
-						if !time.Now().Before(until) {
-							delete(q.retry, key)
-						}
-					}
+			if store.HasBookkeeping(q.db) {
+				saved := result
+				if !store.QueueBookkeeping(q.db, store.BookkeepingKey{Kind: "artwork metadata result", ID: result.key}, store.BookkeepingWrite{
+					ObservedAt: result.attemptedAt,
+					Apply: func(ctx context.Context, tx *sql.Tx) error {
+						return saveArtworkMetadataResult(ctx, tx, &saved)
+					},
+				}) {
+					result.persist = false
 				}
-				if len(q.retry) < 1024 {
-					q.retry[job.key] = time.Now().Add(time.Minute)
-				}
-			} else {
-				delete(q.retry, job.key)
+				// The image hash can be returned as soon as the worker computes it.
+				q.complete(result)
+				continue
 			}
-			if loadErr == nil && persist && metadata.complete() {
-				if len(q.cache) >= 4096 {
-					q.cache = map[string]artworkMetadata{}
-				}
-				q.cache[job.key] = metadata
+			select {
+			case <-q.ctx.Done():
+				return
+			case writes <- result:
 			}
-			pending := q.pending[job.key]
-			if loadErr == nil {
-				pending.result = metadata
-			}
-			close(pending.done)
-			delete(q.pending, job.key)
-			q.mu.Unlock()
 		}
 	}
+}
+
+// jobContext bounds one job. A job carrying its batch's visibility evidence
+// keeps those values and the queue's cancellation, not the batch's deadline.
+func (q *MetadataQueue) jobContext(job artworkMetadataJob) (context.Context, context.CancelFunc) {
+	if job.evidence == nil {
+		return context.WithTimeout(q.ctx, 30*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(job.evidence), 30*time.Second)
+	stop := context.AfterFunc(q.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (q *MetadataQueue) complete(result artworkMetadataResult) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	key := result.key
+	if result.retry.until != 0 {
+		q.retry.Add(key, result.retry)
+	} else {
+		q.retry.Remove(key)
+	}
+	if result.metadata.complete() {
+		if result.persist {
+			if len(q.cache) >= metadataCacheMax {
+				q.cache = map[string]artworkMetadata{}
+			}
+			q.cache[key] = result.metadata
+		} else {
+			q.memory.Add(key, result.metadata)
+		}
+	}
+	pending := q.pending[key]
+	pending.result = result.metadata
+	close(pending.done)
+	delete(q.pending, key)
+	if len(q.pending) == 0 && q.idle != nil {
+		close(q.idle)
+		q.idle = nil
+	}
+}
+
+// Idle returns nil when no image's metadata is queued or being computed,
+// or a signal closed when the last one completes.
+func (q *MetadataQueue) Idle() <-chan struct{} {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.idle
 }
 
 func (q *MetadataQueue) load(ctx context.Context, key string) (artworkMetadata, error) {
@@ -695,68 +796,62 @@ func (q *MetadataQueue) load(ctx context.Context, key string) (artworkMetadata, 
 	return m, err
 }
 
-func (q *MetadataQueue) compute(ctx context.Context, job artworkMetadataJob) error {
+// compute runs with the per-image claim held in pending until complete publishes
+// the result. Shared databases may see concurrent work from different processes.
+func (q *MetadataQueue) compute(ctx context.Context, job artworkMetadataJob) artworkMetadataResult {
+	result := artworkMetadataResult{key: job.key, persist: q.persistable(ctx, job.request)}
 	viewer, err := q.active(ctx, job.request.Viewer.ID)
 	if err != nil || viewer == nil || viewer.ID != job.request.Viewer.ID {
-		return core.ErrUnauthorized
+		// Viewer lookup failures are local to this queue and may recover.
+		result.retry = nextArtworkMetadataRetry(artworkMetadataRetry{}, core.ErrUnauthorized)
+		return result
 	}
 	job.request.Viewer = viewer
-	if metadata, err := q.load(ctx, job.key); err == nil && metadata.complete() {
-		return nil
-	} else if err != nil && err != sql.ErrNoRows {
-		return err
-	}
-	// A shared lease prevents two nodes warming the same variant concurrently.
-	// It outlives the bounded job timeout and recovers after a crashed worker.
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
-	}
-	token := hex.EncodeToString(nonce[:])
 	now := time.Now().Unix()
-	claim, err := q.db.ExecContext(ctx, `INSERT INTO artwork_image_metadata_claims(image_key,token,expires_at) VALUES(?,?,?) ON CONFLICT(image_key) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at WHERE artwork_image_metadata_claims.expires_at<?`, job.key, token, now+60, now)
-	if err != nil {
-		return err
+	var prior artworkMetadataRetry
+	if result.persist {
+		metadata, err := q.load(ctx, job.key)
+		if err == nil && metadata.complete() {
+			result.metadata = metadata
+			return result
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			result.retry = nextArtworkMetadataRetry(prior, err)
+			return result
+		}
+		prior, err = q.loadRetry(ctx, job.key)
+		if err != nil {
+			result.retry = nextArtworkMetadataRetry(prior, err)
+			return result
+		}
+	} else {
+		q.mu.Lock()
+		prior, _ = q.retry.Get(job.key)
+		q.mu.Unlock()
 	}
-	claimed, err := claim.RowsAffected()
-	if err != nil {
-		return err
+	if now < prior.until {
+		result.retry = prior
+		return result
 	}
-	if claimed == 0 {
-		return core.ErrNotAvailable
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _ = q.db.ExecContext(cleanup, `DELETE FROM artwork_image_metadata_claims WHERE image_key=? AND token=?`, job.key, token)
-	}()
-	if metadata, err := q.load(ctx, job.key); err == nil && metadata.complete() {
-		return nil
-	} else if err != nil && err != sql.ErrNoRows {
-		return err
-	}
-	m, err := q.hashImage(ctx, job)
-	if err != nil {
-		return err
-	}
-	_, err = q.db.ExecContext(ctx, `INSERT INTO artwork_image_metadata(image_key,width,height,blurhash,thumbhash,used_at) VALUES(?,?,?,?,?,?) ON CONFLICT(image_key) DO UPDATE SET width=excluded.width,height=excluded.height,blurhash=excluded.blurhash,thumbhash=excluded.thumbhash,used_at=excluded.used_at
-WHERE artwork_image_metadata.width<=0 OR artwork_image_metadata.height<=0 OR artwork_image_metadata.blurhash='' OR artwork_image_metadata.thumbhash=''`, job.key, m.width, m.height, m.blurhash, m.thumbhash, time.Now().Unix())
-	return err
-}
 
-// hash computes an unpersisted item's metadata: the same viewer check and
-// image read, no lease and no write.
-func (q *MetadataQueue) hash(ctx context.Context, job artworkMetadataJob) (artworkMetadata, error) {
-	viewer, err := q.active(ctx, job.request.Viewer.ID)
-	if err != nil || viewer == nil || viewer.ID != job.request.Viewer.ID {
-		return artworkMetadata{}, core.ErrUnauthorized
+	result.attemptedAt = now
+	metadata, err := q.hashImage(ctx, job)
+	if err != nil {
+		if q.ctx.Err() == nil {
+			result.retry = nextArtworkMetadataRetry(prior, err)
+			result.write = result.persist
+		}
+		return result
 	}
-	job.request.Viewer = viewer
-	return q.hashImage(ctx, job)
+	metadata.usedAt = time.Now().Unix()
+	result.metadata = metadata
+	result.write = result.persist
+	result.clearRetry = prior.failures != 0
+	return result
 }
 
 func (q *MetadataQueue) hashImage(ctx context.Context, job artworkMetadataJob) (artworkMetadata, error) {
-	ctx = kitimages.TrackCachePolicy(ctx)
+	ctx = kitimages.TrackCachePolicy(context.WithValue(ctx, metadataReadKey{}, true))
 	data, _, err := q.read(ctx, job.request, job.image, frontend.ArtworkTransform{})
 	if err != nil {
 		return artworkMetadata{}, err
@@ -784,7 +879,7 @@ func (q *MetadataQueue) hashImage(ctx context.Context, job artworkMetadataJob) (
 		return artworkMetadata{}, err
 	}
 	thumbhash := base64.StdEncoding.EncodeToString(thumb)
-	if q.RememberHashes != nil {
+	if q.RememberHashes != nil && !job.request.Item.IsPluginKey() {
 		q.RememberHashes(ctx, data, hash, thumbhash)
 	}
 	return artworkMetadata{width: decoded.Bounds().Dx(), height: decoded.Bounds().Dy(), blurhash: hash, thumbhash: thumbhash}, nil

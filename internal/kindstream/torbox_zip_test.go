@@ -9,22 +9,28 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/klauspost/compress/zstd"
 )
 
 func makeInnerZIP(t *testing.T, name string, data []byte, method uint16) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
+	zw.RegisterCompressor(archive.ZIPMethodZstd, func(w io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(w)
+	})
 	w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 	if err != nil {
 		t.Fatal(err)
@@ -40,24 +46,27 @@ func makeInnerZIP(t *testing.T, name string, data []byte, method uint16) []byte 
 
 // End-to-end test for #709 and #667: TorBox holds a 150-file ROM pack only as a
 // single server-side zip, checkcached misses it, createtorrent returns the zip,
-// and kindstream reads both stored and deflate named members (including
+// and kindstream reads stored, deflate and zstd named members (including
 // member-inside-a-member archives) and verifies declared digests against the
 // final served bytes.
-func TestTorBoxZipStoredAndDeflateMemberInsideMemberEndToEnd(t *testing.T) {
+func TestTorBoxZipStoredAndCompressedMemberInsideMemberEndToEnd(t *testing.T) {
 	const packHash = "abcdef0123456789abcdef0123456789abcdef01"
 
 	marioNES := append([]byte("NES\x1a"), bytes.Repeat([]byte("mario-prg-rom-data-"), 512)...)
 	marioInnerZIP := makeInnerZIP(t, "Super Mario Bros. (World).nes", marioNES, zip.Deflate)
 
 	zeldaNES := append([]byte("NES\x1a"), bytes.Repeat([]byte("zelda-prg-rom-data-"), 512)...)
-	zeldaInnerZIP := makeInnerZIP(t, "Zelda (USA).nes", zeldaNES, zip.Deflate)
+	zeldaInnerZIP := makeInnerZIP(t, "Zelda (USA).nes", zeldaNES, archive.ZIPMethodZstd)
 
 	manualPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("instruction booklet page\n"), 512)...)
 
-	// Build outer TorBox server-side zip containing both stored and deflate members
+	// Build the outer TorBox server-side ZIP with stored and compressed members
 	// (including archives-inside-the-zip) plus filler files.
 	var outerBuf bytes.Buffer
 	zw := zip.NewWriter(&outerBuf)
+	zw.RegisterCompressor(archive.ZIPMethodZstd, func(w io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(w)
+	})
 	addOuter := func(name string, data []byte, method uint16) {
 		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 		if err != nil {
@@ -71,7 +80,7 @@ func TestTorBoxZipStoredAndDeflateMemberInsideMemberEndToEnd(t *testing.T) {
 		addOuter(fmt.Sprintf("Pack/Filler %03d.zip", i), []byte("filler"), zip.Store)
 	}
 	addOuter("Pack/Super Mario Bros. (World).zip", marioInnerZIP, zip.Store)
-	addOuter("Pack/Zelda (USA).zip", zeldaInnerZIP, zip.Deflate)
+	addOuter("Pack/Zelda (USA).zip", zeldaInnerZIP, archive.ZIPMethodZstd)
 	addOuter("Pack/Manual.pdf", manualPDF, zip.Deflate)
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
@@ -210,9 +219,9 @@ func TestTorBoxZipStoredAndDeflateMemberInsideMemberEndToEnd(t *testing.T) {
 	}
 	_ = bsMario.Close()
 
-	// 2. Deflate outer member (zip) + inner container member (.nes) + matching SHA256 & CRC32.
+	// 2. Zstd outer member (zip) + zstd inner member (.nes) + matching SHA256 & CRC32.
 	bsZelda, err := Open(ctx, core.PlayableSource{
-		ID:      "zelda-deflate-nested",
+		ID:      "zelda-zstd-nested",
 		Pattern: PatternRelease,
 		MIME:    "application/octet-stream",
 		SHA256:  hex.EncodeToString(zeldaSum[:]),
@@ -227,7 +236,7 @@ func TestTorBoxZipStoredAndDeflateMemberInsideMemberEndToEnd(t *testing.T) {
 		},
 	}, deps)
 	if err != nil {
-		t.Fatalf("Open deflate nested ROM: %v", err)
+		t.Fatalf("Open zstd nested ROM: %v", err)
 	}
 	if bsZelda.Name() != "Zelda (USA).nes" {
 		_ = bsZelda.Close()

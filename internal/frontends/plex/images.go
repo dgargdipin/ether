@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -179,7 +180,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		s.handleUnknown(w, r)
 		return
 	}
-	if strings.HasPrefix(r.URL.Path, "/library/metadata/") && !r.URL.Query().Has("ranked") {
+	if strings.HasPrefix(r.URL.Path, "/library/metadata/") && !r.URL.Query().Has("ranked") && r.URL.Query().Get(wideCardImageParam) != "1" {
 		if _, kind, lang, ok := decodeDiscoveryArtworkToken(chi.URLParam(r, "ts")); ok && discoveryElementMatchesKind(element, kind) {
 			s.serveDiscoveryPoster(w, r, key, kind, lang)
 			return
@@ -217,7 +218,13 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			r = r.Clone(r.Context())
 			q := r.URL.Query()
 			q.Set("collection", original.Query().Get("collection"))
+			q.Set("studio", original.Query().Get("studio"))
 			r.URL.RawQuery = q.Encode()
+		}
+	}
+	if r.URL.Query().Get(wideCardImageParam) == "1" {
+		if s.serveWideCardArtwork(w, r, key, requestedWidth) {
+			return
 		}
 	}
 	if element == "thumb" || element == "poster" {
@@ -238,11 +245,11 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		}
 		pluginTitle = title
 		musicCover = s.isMusicCover(r.Context(), title, element)
-		if musicCover {
+		if musicCover || (element == "art" || element == "background") && s.isMusicCover(r.Context(), title, "thumb") {
 			r = r.WithContext(context.WithValue(r.Context(), musicCoverPhotoKey{}, true))
 		}
 	}
-	if tag, ok := strings.CutPrefix(stamp, artworkChoicePrefix); ok && (element == "thumb" || element == "art") {
+	if tag, ok := strings.CutPrefix(stamp, artworkChoicePrefix); ok && (element == "thumb" || element == "art" || element == "clearLogo") {
 		s.serveArtworkChoice(w, r, key, element, tag)
 		return
 	}
@@ -256,18 +263,46 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		switch element {
 		case "poster", "thumb":
 			kind = frontend.ImagePoster
+			if key.Kind() == frontend.KindEpisode {
+				kind = frontend.ImageStill
+			}
 		case "art", "background":
 			kind = frontend.ImageBackdrop
+		case "clearLogo", "logo":
+			kind = frontend.ImageLogo
 		}
 		if kind != "" {
 			ctx := r.Context()
-			if key.IsTitleKey() {
+			var title *frontend.Title
+			if key.IsTitleKey() || key.Kind() == frontend.KindSeason || key.Kind() == frontend.KindEpisode {
 				t, err := catalog.StoredTitle(ctx, key)
 				if err == nil && t != nil && t.Key == key {
+					title = t
 					ctx = frontend.WithArtworkTitle(ctx, t)
 				}
 			}
-			if data, ct, err := reader.OwnerArtwork(ctx, frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: key}, kind); err == nil {
+			pr := FromContext(ctx)
+			req := frontend.ArtworkRequest{Viewer: pr.User, Item: key}
+			d := s.discovery()
+			if policy, ok := reader.(frontend.ArtworkPosterOrdering); ok && policy.UsesOrderedPosters() &&
+				kind == frontend.ImagePoster && title != nil && !key.IsPluginKey() &&
+				(title.Type == frontend.TypeMovie || title.Type == frontend.TypeShow) && d != nil &&
+				d.SelectArtwork(ctx, pr.User, title, pr.Language).PosterVersion != "" {
+				s.serveDiscoveryPoster(w, r, key, "poster", pr.Language)
+				return
+			}
+			data, ct, err := reader.OwnerArtwork(ctx, req, kind)
+			if err != nil && kind == frontend.ImageStill {
+				data, ct, err = reader.OwnerArtwork(ctx, req, frontend.ImagePoster)
+			}
+			if err == nil {
+				if d != nil && (kind == frontend.ImagePoster || kind == frontend.ImageStill) &&
+					d.SelectArtwork(ctx, req.Viewer, title, pr.Language).Enabled {
+					sourceWidth := photoSourceWidth(r, kind == frontend.ImageStill)
+					if rendered, renderedType, renderErr := d.RenderArtworkSized(ctx, req.Viewer, title, "poster", pr.Language, sourceWidth); renderErr == nil {
+						data, ct = rendered, renderedType
+					}
+				}
 				data, ct, err = s.transformPhoto(r, data, ct)
 				if err == nil && len(data) != 0 {
 					w.Header().Add("Vary", "X-Plex-Product")
@@ -275,7 +310,7 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 					writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
 					return
 				}
-				if !musicCover {
+				if err != nil && !musicCover {
 					writeHTTPError(w, http.StatusBadGateway)
 					return
 				}
@@ -302,6 +337,24 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		return
 	}
 	path, defWidth, err := s.artPath(r.Context(), key, element, catalog)
+	if (key.Kind() == frontend.KindSeason || key.Kind() == frontend.KindEpisode) && (element == "thumb" || element == "poster") {
+		d := s.discovery()
+		t := catalog.title
+		pr := FromContext(r.Context())
+		if d != nil && t != nil && t.Key == key && !t.IsFutureRelease(s.now()) && s.visibleTitle(r.Context(), pr.User, t) {
+			if pin := d.SelectArtwork(r.Context(), pr.User, t, pr.Language).PinnedChildPath; pin != "" {
+				path, err = pin, nil
+			}
+		}
+	}
+	if err == nil && path != "" && (element == "art" || element == "background") {
+		// A client loading the backdrop shows its UltraBlur colours next:
+		// compute them now if they are not known (the title read is the
+		// one artPath made).
+		if t, terr := catalog.StoredTitle(r.Context(), key); terr == nil && t != nil && t.Key == key && ultraBlurType(t.Type) {
+			s.ultraBlurFor(key, t.BackdropPath, t.ItemRef.Plugin(), true)
+		}
+	}
 	if raw != "" || err != nil || path == "" {
 		t, _, e := s.lookupPlaceholder(r.Context(), FromContext(r.Context()), key, raw)
 		if e != nil && raw == "" {
@@ -326,6 +379,16 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			}
 			writeHTTPError(w, http.StatusNotFound)
 			return
+		}
+		if raw != "" && r.URL.Query().Get("studio") != "" && (element == "thumb" || element == "poster") {
+			if data, ct, err := s.renderPlaceholderStudio(r, t, width); err == nil {
+				data, ct, err = s.transformPhoto(r, data, ct)
+				if err == nil {
+					w.Header().Set("Vary", "X-Plex-Token, X-Plex-Language, X-Plex-Product")
+					writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
+					return
+				}
+			}
 		}
 		path := t.PosterPath
 		if t.Type == frontend.TypeEpisode {
@@ -431,7 +494,7 @@ func (s *Server) servePlexOverlayImage(w http.ResponseWriter, r *http.Request, k
 
 func (s *Server) serveRemoteImage(w http.ResponseWriter, r *http.Request, u string) {
 	if err := s.writeRemoteImage(w, r, u); err != nil {
-		if s.svc().images != nil && s.svc().images.IsNotFound(err) {
+		if errors.Is(err, frontend.ErrNotFound) || s.svc().images != nil && s.svc().images.IsNotFound(err) {
 			writeHTTPError(w, http.StatusNotFound)
 			return
 		}
@@ -463,6 +526,9 @@ func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 		if err != nil {
 			return err
 		}
+	}
+	if img == nil || len(img.Data) == 0 {
+		return frontend.ErrNotFound
 	}
 	// When the sharper original was wanted but could not be fetched, the
 	// smaller image is a stand-in: it must keep revalidating, whatever
@@ -643,7 +709,11 @@ func (s *Server) servePersonImage(w http.ResponseWriter, r *http.Request, key fr
 		return
 	}
 	if key.IsPluginKey() && (strings.HasPrefix(imagePath, "https://") || strings.HasPrefix(imagePath, "http://")) {
-		s.servePluginPersonImage(w, r, key, matchedPerson.TMDB, imagePath, width)
+		pluginID := ""
+		if matchedPerson.ThumbPath != "" {
+			pluginID = t.ItemRef.Plugin()
+		}
+		s.servePluginPersonImage(w, r, key, matchedPerson.TMDB, pluginID, imagePath, width)
 		return
 	}
 	if plexImageURL(imagePath) {
@@ -669,7 +739,20 @@ func (s *Server) handlePersonImage(w http.ResponseWriter, r *http.Request) {
 var personImageRe = regexp.MustCompile(`^/library/metadata/(\d+)/person/(actor|director|writer|producer)/([A-Za-z0-9_-]+)$`)
 
 var metadataImageRe = regexp.MustCompile(`^/library/(?:metadata|collections)/(\d+)/(thumb|art|poster|banner|clearLogo|logo|background|composite|squareArt)(?:/([A-Za-z0-9_-]+))?$`)
-var playlistImageRe = regexp.MustCompile(`^/playlists/(\d+)/(composite|thumb|art)(?:/\d+)?$`)
+
+func pluginMetadataImagePath(path string) bool {
+	if !strings.HasPrefix(path, "/library/metadata/") {
+		return false
+	}
+	m := metadataImageRe.FindStringSubmatch(path)
+	if m == nil {
+		return false
+	}
+	key, err := frontend.ParseRatingKey(m[1])
+	return err == nil && key.IsPluginKey()
+}
+
+var playlistImageRe = regexp.MustCompile(`^/playlists/(\d+)/(composite|thumb|art|background|poster|squareArt)(?:/([A-Za-z0-9_-]+))?$`)
 var discoveryImageRe = regexp.MustCompile(`^/library/metadata/(\d+)/discoveryPoster/[^/]+$`)
 var partIndexFrameRe = regexp.MustCompile(`^/library/parts/(\d+)/indexes/([^/]+)/(\d+)$`)
 
@@ -752,7 +835,10 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 	// viewer; never dial that hostname or use credentials from the nested URL.
 	androidLocal := plexAndroidClient(FromContext(r.Context())) && (u.Scheme == "http" || u.Scheme == "https") &&
 		(metadataImageRe.MatchString(u.Path) || discoveryImageRe.MatchString(u.Path) || personImageRe.MatchString(u.Path) || playlistImageRe.MatchString(u.Path) || liveChannelLogoRe.MatchString(u.Path))
-	if !u.IsAbs() || s.isSelfHost(r, u.Scheme, u.Host) || androidLocal {
+	// Plexamp and iOS can also keep plugin artwork URLs across connection
+	// changes. Only resolve a recognized plugin key, under the current viewer.
+	pluginLocal := httpURL && u.User == nil && pluginMetadataImagePath(u.Path)
+	if !u.IsAbs() || s.isSelfHost(r, u.Scheme, u.Host) || androidLocal || pluginLocal {
 		path := u.Path
 		if m := liveChannelLogoRe.FindStringSubmatch(path); m != nil {
 			s.serveLiveLogo(w, r, m[1], true)
@@ -789,7 +875,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 			}
 			r = r.WithContext(ctx)
 			inner := u.Query()
-			if strings.HasPrefix(path, "/library/metadata/") && !inner.Has("ranked") {
+			if strings.HasPrefix(path, "/library/metadata/") && !inner.Has("ranked") && !inner.Has(wideCardImageParam) {
 				if _, kind, lang, ok := decodeDiscoveryArtworkToken(m[3]); ok && discoveryElementMatchesKind(m[2], kind) {
 					s.serveDiscoveryPoster(w, r, key, kind, lang)
 					return
@@ -798,10 +884,10 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 			// The inner URL carries the variant (collection scope, Top 10 rank
 			// and shape). Clients such as Plex for Apple TV fetch every poster
 			// through this transcoder, so the variant must survive the hop.
-			if inner.Has("collection") || inner.Has("ranked") || inner.Has("collectionCard") {
+			if inner.Has("collection") || inner.Has("ranked") || inner.Has("collectionCard") || inner.Has("studio") || inner.Has(wideCardImageParam) {
 				r = r.Clone(r.Context())
 				q := r.URL.Query()
-				for _, name := range []string{"collection", "ranked", "rankshape", "rv", "collectionCard"} {
+				for _, name := range []string{"collection", "ranked", "rankshape", rankedStyleParam, "rv", "collectionCard", "studio", wideCardImageParam} {
 					if v := inner.Get(name); v != "" {
 						q.Set(name, v)
 					}
@@ -817,7 +903,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
-			s.serveItemImage(w, r, key, m[2], "")
+			s.serveItemImage(w, r, key, m[2], m[3])
 			return
 		}
 		if m := partIndexFrameRe.FindStringSubmatch(path); m != nil {

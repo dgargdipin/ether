@@ -3,6 +3,7 @@ package mediabrowser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,268 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+type creditTestExperience struct {
+	frontendtest.Experience
+	issue          func(context.Context, frontend.RowRequest, []frontend.Row) ([]frontend.Row, error)
+	issueDelivered func(context.Context, frontend.RowRequest, []frontend.Row) ([]frontend.Row, error)
+}
+
+func (e creditTestExperience) IssueRowReceipts(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+	return e.issue(ctx, req, rows)
+}
+
+func (e creditTestExperience) IssueDeliveredRowReceipts(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+	if e.issueDelivered == nil {
+		return nil, frontend.ErrNotAvailable
+	}
+	return e.issueDelivered(ctx, req, rows)
+}
+
+func TestPersonalDeliveryKeepsDeferredSQLOnItsRequest(t *testing.T) {
+	type requestValue struct{}
+	db := store.OpenTest(t)
+	read := func(ctx context.Context) error {
+		if ctx.Value(requestValue{}) != nil {
+			t.Error("delivery inherited request-local values")
+		}
+		var one int
+		return db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+	}
+	exp := creditTestExperience{
+		Experience: frontendtest.Experience{ReportRowInteractionFunc: func(ctx context.Context, _ frontend.RowInteraction) error {
+			return read(ctx)
+		}},
+		issue: func(ctx context.Context, _ frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+			if err := read(ctx); err != nil {
+				return nil, err
+			}
+			for n := range rows {
+				rows[n].Handle = rows[n].ID
+			}
+			return rows, nil
+		},
+	}
+	life, cancel := context.WithCancel(t.Context())
+	i := &instance{life: life, cancel: cancel, protocol: "emby", host: frontend.Host{Experience: exp}}
+	t.Cleanup(func() { _ = i.Close(context.Background()) })
+
+	request := func() (*http.Request, *store.QueryStats, *lifecycle.Activity) {
+		work := &lifecycle.Activity{}
+		ctx, cancel := context.WithCancel(context.WithValue(t.Context(), requestValue{}, true))
+		ctx, stats := store.WithQueryStats(perftrace.WithBackgroundWork(ctx, work))
+		r := httptest.NewRequest(http.MethodGet, "/Movies/Recommendations", nil).WithContext(ctx)
+		r.Header.Set("X-Emby-Device-Id", "tv")
+		cancel()
+		return r, stats, work
+	}
+	viewer := &frontend.Viewer{ID: 1}
+	titles := []frontend.Title{{Key: core.MovieKey(1), Type: frontend.TypeMovie}}
+	first, firstStats, firstWork := request()
+	second, secondStats, secondWork := request()
+	for _, delivery := range []struct {
+		request    *http.Request
+		id, handle string
+	}{
+		{first, "one", ""},
+		{first, "two", ""},
+		{second, "three", ""},
+		{second, "four", "existing-receipt"},
+	} {
+		i.notePersonalDelivery(delivery.request, viewer, personalShelf{
+			placement: frontend.PlacementLibrary, viewID: "1",
+			row: frontend.Row{ID: delivery.id, Handle: delivery.handle},
+		}, titles)
+	}
+
+	for _, activity := range []*lifecycle.Activity{firstWork, secondWork} {
+		if idle := activity.Idle(); idle != nil {
+			select {
+			case <-idle:
+			case <-time.After(5 * time.Second):
+				t.Fatal("delivery did not settle")
+			}
+		}
+	}
+	if firstStats.Queries() != 3 || secondStats.Queries() != 3 {
+		t.Fatalf("request query counts = %d, %d; want 3 each", firstStats.Queries(), secondStats.Queries())
+	}
+}
+
+func TestRecommendationsRecordDeliveredRowsWithoutReceiptWrites(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	now := time.Unix(1000, 0)
+	generation := int64(1)
+	impressions := map[int64][]core.NeutralImpression{}
+	policy := experience.RowInteractionPolicy{Impression: func(viewer *core.User, imp core.NeutralImpression) {
+		impressions[viewer.ID] = append(impressions[viewer.ID], imp)
+	}}
+	opts := experience.ReceiptOptions{
+		DB: db, VelaTokenKey: make([]byte, 32), TTL: time.Minute, MaxPerDevice: 10,
+		Now: func() time.Time { return now },
+		Active: func(_ context.Context, id int64) (*core.User, error) {
+			return &core.User{ID: id}, nil
+		},
+		Allowed: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject) bool {
+			return true
+		},
+		Generation: func(context.Context, *core.User, core.Device, core.Protocol) (int64, error) {
+			return generation, nil
+		},
+		AllowedAction: func(_ context.Context, _ *core.User, _ core.Device, _ core.Protocol, subject experience.ReceiptSubject, kind frontend.RowInteractionKind) bool {
+			return policy.AllowedAction(subject, kind)
+		},
+		Record: func(ctx context.Context, viewer *core.User, _ core.Device, _ core.Protocol, subject experience.ReceiptSubject, kind frontend.RowInteractionKind) error {
+			return policy.Record(ctx, viewer, subject, kind)
+		},
+	}
+	receipts, err := experience.NewReceipts(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := experience.NewReceipts(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []frontend.Row
+	for n := range 7 {
+		rows = append(rows, frontend.Row{
+			ID: fmt.Sprintf("shelf-%d", n), Kind: "picks", Title: "Movie Picks",
+			Purpose: frontend.RowRecommendation, Rank: n,
+			Items: []frontend.Title{
+				{Key: core.MovieKey(int64(n + 1)), Type: core.TypeMovie, Title: "Delivered"},
+				{Key: core.MovieKey(int64(n + 100)), Type: core.TypeMovie, Title: "Outside window"},
+			},
+		})
+	}
+	var batches []int
+	base := frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+			return []frontend.View{{ID: "1", LibraryID: frontend.LibraryMovies, Type: core.TypeMovie}}, nil
+		},
+		RowsFunc:                 func(context.Context, frontend.RowRequest) ([]frontend.Row, error) { return rows, nil },
+		ReportRowInteractionFunc: peer.Report,
+	}
+	rowService, err := experience.NewRowsService(experience.RowServiceDeps{
+		Source: base, Receipts: receipts,
+		Active:     func(context.Context, *core.User) bool { return true },
+		AllowRow:   func(context.Context, *core.User, frontend.Row) bool { return true },
+		AllowEntry: func(context.Context, *core.User, frontend.RowEntry) bool { return true },
+		Situation: func(context.Context, frontend.RowRequest) (core.HomeSituation, error) {
+			return core.HomeSituation{}, nil
+		},
+		Visibility: experience.Visibility{
+			GetTitle:   func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
+			SectionFor: func(core.MediaType) (int, bool) { return 0, false },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := creditTestExperience{
+		Experience: base,
+		issue: func(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+			return rowService.IssueRowReceipts(ctx, req, "jellyfin", rows)
+		},
+		issueDelivered: func(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+			batches = append(batches, len(rows))
+			return rowService.IssueDeliveredRowReceipts(ctx, req, "jellyfin", rows)
+		},
+	}
+	first, second := &frontend.Viewer{ID: 1}, &frontend.Viewer{ID: 2}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(ctx, frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
+			if token == "second" {
+				return second, nil
+			}
+			return first, nil
+		}},
+		Experience: exp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	i := inst.(*instance)
+	for n, token := range []string{"first", "second"} {
+		work := &lifecycle.Activity{}
+		request, stats := store.WithQueryStats(perftrace.WithBackgroundWork(ctx, work))
+		stats.TrackAllStatements()
+		r := httptest.NewRequest(http.MethodGet, "/Movies/Recommendations?categoryLimit=6&itemLimit=1", nil).WithContext(request)
+		r.Header.Set("X-Emby-Token", token)
+		r.Header.Set("X-Emby-Device-Id", "tv")
+		r.Header.Set("X-Emby-Client", "Infuse")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		var categories []struct{ Items []json.RawMessage }
+		if err := json.Unmarshal(w.Body.Bytes(), &categories); err != nil || w.Code != http.StatusOK || len(categories) != 6 {
+			t.Fatalf("status=%d body=%s err=%v", w.Code, w.Body, err)
+		}
+		if idle := work.Idle(); idle != nil {
+			select {
+			case <-idle:
+			case <-time.After(5 * time.Second):
+				t.Fatal("recommendation delivery did not settle")
+			}
+		}
+		viewerID := int64(n + 1)
+		if len(batches) != n+1 || batches[n] != 6 || len(impressions[viewerID]) != 6 {
+			t.Fatalf("viewer %d batches=%v impressions=%d", viewerID, batches, len(impressions[viewerID]))
+		}
+		for row, imp := range impressions[viewerID] {
+			if len(categories[row].Items) != 1 || !slices.Equal(imp.Items, []core.RatingKey{core.MovieKey(int64(row + 1))}) || imp.ViewID != "1" || imp.Placement != "library" || imp.Surface != "jellyfin" || !imp.ObservedAt.Equal(now) {
+				t.Fatalf("viewer %d category %d impression=%+v", viewerID, row, imp)
+			}
+		}
+		if stats.Queries() == 0 || stats.Writes() != 0 {
+			t.Fatalf("viewer %d queries=%d writes=%d statements=%+v", viewerID, stats.Queries(), stats.Writes(), stats.Statements())
+		}
+	}
+
+	item := ids.RatingKeyGUID(core.MovieKey(1))
+	handle := i.credits.receipt(first.ID, "tv", item)
+	other := i.credits.receipt(second.ID, "tv", item)
+	if handle == "" || other == "" || handle == other || i.credits.receipt(first.ID, "tv", ids.RatingKeyGUID(core.MovieKey(100))) != "" {
+		t.Fatal("play credits were not scoped to the viewer and the delivered items")
+	}
+	report := frontend.RowInteraction{Viewer: first, Device: core.Device{ID: "tv"}, Protocol: "jellyfin", Handle: handle, Kind: frontend.RowImpression}
+	if err := peer.Report(ctx, report); err != nil || len(impressions[first.ID]) != 6 {
+		t.Fatalf("impression replay: %v, recorded %d", err, len(impressions[first.ID]))
+	}
+	report.Viewer = second
+	if err := peer.Report(ctx, report); !errors.Is(err, frontend.ErrInteractionReceipt) {
+		t.Fatalf("another viewer's impression: %v", err)
+	}
+	play := httptest.NewRequest(http.MethodPost, "/Sessions/Playing", nil).WithContext(ctx)
+	play.Header.Set("X-Emby-Device-Id", "tv")
+	i.creditPlay(play, first, item)
+	i.creditPlay(play, first, item)
+	report.Viewer, report.Kind = first, frontend.RowPlay
+	if err := receipts.Report(ctx, report); err != nil {
+		t.Fatalf("play replay on issuing node: %v", err)
+	}
+	generation++
+	i.creditPlay(play, second, item)
+	if i.credits.receipt(second.ID, "tv", item) != "" {
+		t.Fatal("stale play credit was retained")
+	}
+	var exposures, plays int
+	if err := db.QueryRowContext(ctx, `SELECT
+		COUNT(CASE WHEN action='impression' THEN 1 END),
+		COUNT(CASE WHEN action='play' THEN 1 END)
+		FROM experience_receipt_token_claims`).Scan(&exposures, &plays); err != nil || exposures != 0 || plays != 1 {
+		t.Fatalf("durable claims: impressions=%d plays=%d err=%v", exposures, plays, err)
+	}
+}
 
 func TestHomePlaylistViewAdvertisesPlaylistCollectionType(t *testing.T) {
 	for _, dialect := range []string{"jellyfin", "emby"} {
@@ -59,8 +318,14 @@ func TestHomePlaylistViewAdvertisesPlaylistCollectionType(t *testing.T) {
 
 func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	played := map[frontend.RatingKey]bool{2: true}
-	hidden := map[int64]bool{}
+	var interactionsMu sync.Mutex
 	var interactions []frontend.RowInteraction
+	snapshotInteractions := func() []frontend.RowInteraction {
+		interactionsMu.Lock()
+		defer interactionsMu.Unlock()
+		return slices.Clone(interactions)
+	}
+	var hideSecond atomic.Bool
 	exp := frontendtest.Experience{
 		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
 			return []frontend.View{{ID: "1", Name: "Movies", Type: "movie"}, {ID: "2", Name: "TV Shows", Type: "show"}}, nil
@@ -75,7 +340,7 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 			first := frontend.Title{Key: 2, Type: "movie", Title: "Zebra"}
 			second := frontend.Title{Key: 3, Type: "movie", Title: "Apple"}
 			third := frontend.Title{Key: 4, Type: "show", Title: "Shown"}
-			if hidden[req.Viewer.ID] {
+			if req.Viewer.ID == 2 && hideSecond.Load() {
 				second = frontend.Title{}
 			}
 			because := frontend.Row{ID: "home.because.dune", Title: "Because you watched Dune", Kind: "because-you-watched", Purpose: frontend.RowRecommendation, Handle: "because", Rank: 1, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &first}, {Kind: frontend.RowEntryTitle, Title: &second}}}
@@ -109,6 +374,8 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 			return frontend.ItemDetail{Title: frontend.Title{Key: 3, Type: "movie", Title: "Apple"}}, nil
 		},
 		ReportRowInteractionFunc: func(_ context.Context, interaction frontend.RowInteraction) error {
+			interactionsMu.Lock()
+			defer interactionsMu.Unlock()
 			interactions = append(interactions, interaction)
 			return nil
 		},
@@ -137,6 +404,7 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = inst.Close(context.Background()) })
 		return inst
 	}
 	call := func(inst frontend.Instance, method, path, body string) *httptest.ResponseRecorder {
@@ -201,8 +469,9 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	if folder.Code != 200 || json.Unmarshal(folder.Body.Bytes(), &folderItem) != nil || folderItem["Name"] != "Because you watched Dune" || folderItem["ChildCount"] != float64(2) {
 		t.Fatal(folder.Code, folder.Body.String())
 	}
-	sawImpression, sawPlay := false, false
-	for _, interaction := range interactions {
+	owner.(*instance).flushBackground()
+	sawImpression := false
+	for _, interaction := range snapshotInteractions() {
 		if interaction.Handle == "because" && interaction.Kind == frontend.RowImpression && interaction.Protocol == "jellyfin" {
 			sawImpression = true
 		}
@@ -211,21 +480,23 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	if playing.Code != 204 {
 		t.Fatal(playing.Code, playing.Body.String())
 	}
-	for _, interaction := range interactions {
-		if interaction.Handle == "because" && interaction.Kind == frontend.RowPlay {
-			sawPlay = true
-		}
+	reported := snapshotInteractions()
+	plays := func(events []frontend.RowInteraction) []frontend.RowInteraction {
+		return slices.DeleteFunc(slices.Clone(events), func(event frontend.RowInteraction) bool {
+			return event.Kind != frontend.RowPlay
+		})
 	}
-	if !sawImpression || !sawPlay {
-		t.Fatal(interactions)
+	firstPlays := plays(reported)
+	if !sawImpression || len(firstPlays) != 1 || firstPlays[0].Handle != "because" {
+		t.Fatal(reported)
 	}
 	retry := call(owner, http.MethodPost, "/Sessions/Playing", `{"PlaySessionId":"s","ItemId":"`+browsed.Items[1]["Id"].(string)+`"}`)
-	if retry.Code != 204 || interactions[len(interactions)-1].Handle != "because" ||
-		interactions[len(interactions)-2].Handle != interactions[len(interactions)-1].Handle ||
-		interactions[len(interactions)-1].Kind != frontend.RowPlay {
-		t.Fatalf("retry did not report the same play receipt: %d %v", retry.Code, interactions)
+	reported = snapshotInteractions()
+	retriedPlays := plays(reported)
+	if retry.Code != 204 || len(retriedPlays) != 2 || retriedPlays[1].Handle != firstPlays[0].Handle {
+		t.Fatalf("retry did not report the same play receipt: %d %v", retry.Code, reported)
 	}
-	hidden[2] = true
+	hideSecond.Store(true)
 	restricted := mount(2, nil)
 	// Another viewer's shelf id yields nothing: an empty list, the same as a
 	// shelf of this viewer's that has since gone, never the other's titles.
@@ -659,11 +930,14 @@ func TestSavedDesignerHomeProjectsActivityInOrder(t *testing.T) {
 				t.Fatalf("views = %v, want %v", names, want)
 			}
 			var user struct {
-				Configuration struct{ OrderedViews, LatestItemsExcludes []string }
+				Configuration struct{ OrderedViews, LatestItemsExcludes, MyMediaExcludes []string }
 			}
 			get("/Users/"+userID, "Infuse-Direct", &user)
 			if !slices.Equal(user.Configuration.OrderedViews, order) || !slices.Equal(user.Configuration.LatestItemsExcludes, []string{movieView}) {
 				t.Errorf("home configuration = %+v, want order %v and excludes %s", user.Configuration, order, movieView)
+			}
+			if !slices.Equal(user.Configuration.MyMediaExcludes, order[:2]) {
+				t.Errorf("My Media excludes = %v, want only Home rows %v", user.Configuration.MyMediaExcludes, order[:2])
 			}
 			latestPath := "/Items/Latest?userId=" + userID + "&parentId="
 			var latest []struct{ Name string }

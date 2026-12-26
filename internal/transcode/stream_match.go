@@ -3,6 +3,7 @@ package transcode
 import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/trackmatch"
 )
 
@@ -48,6 +49,9 @@ func matchReplacementStream(info core.MediaInfo, prev *core.StreamInfo, typ stri
 		if typ == "subtitle" {
 			return nil
 		}
+		if pos := releasepolicy.AudioPositionForLanguage(info, info.PreferredAudioLanguage); pos >= 0 {
+			return &info.Streams[pos]
+		}
 		if defMain != nil {
 			return defMain
 		}
@@ -73,10 +77,43 @@ func matchReplacementStream(info core.MediaInfo, prev *core.StreamInfo, typ stri
 	if trackmatch.AudioRole(*prev) != langtag.RoleMain {
 		return nil
 	}
+	if pos := releasepolicy.AudioPositionForLanguage(info, info.PreferredAudioLanguage); pos >= 0 &&
+		trackmatch.AudioRole(info.Streams[pos]) == langtag.RoleMain {
+		return &info.Streams[pos]
+	}
 	// For main dialogue, fall back only to a main-dialogue default/first track,
 	// never to commentary or audio description.
 	if defMain != nil {
 		return defMain
 	}
 	return firstMain
+}
+
+// CheckStalledInputTracks requires a real match for each selected track before
+// recovering a stalled revision-pinned encoder. Normal automatic replacement
+// can fall back to a different main audio track; a pinned selection cannot.
+func (s *Session) CheckStalledInputTracks(info core.MediaInfo) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	type selectedTrack struct {
+		index int
+		kind  string
+	}
+	tracks := []selectedTrack{
+		{s.audioMatchBaseDecision().AudioStream, "audio"},
+		{s.decision.SubtitleStream, "subtitle"},
+	}
+	if s.softSubtitleStream != nil {
+		tracks = append(tracks, selectedTrack{s.softSubtitleInputIndex, "subtitle"})
+	}
+	for _, track := range tracks {
+		if track.index < 0 {
+			continue
+		}
+		prev := findStream(s.info, track.index, track.kind)
+		if info.Estimated || prev == nil || trackmatch.Best(info.Streams, *prev, trackmatch.Options{Position: -1, EmbeddedOnly: true}).Position < 0 {
+			return core.ErrNotAvailable
+		}
+	}
+	return nil
 }

@@ -240,6 +240,9 @@ func ValidateItem(decl plugins.MediaKindMeta, it core.KindItem, parentLevel stri
 			if err != nil {
 				return ValidatedItem{}, fmt.Errorf("%w: item %q field %q: %v", ErrInvalidItem, it.ID, k, err)
 			}
+			if fdecl.Presence && len(vals) == 0 {
+				continue
+			}
 			cleanedFields[k] = raw
 			indexed = append(indexed, vals...)
 			if isPeopleIndexedField(fdecl) {
@@ -362,6 +365,9 @@ func validateFieldValue(f plugins.KindField, raw json.RawMessage) ([]IndexedFiel
 		var b bool
 		if err := json.Unmarshal(trimmed, &b); err != nil {
 			return nil, nil, errors.New("must be a boolean")
+		}
+		if f.Presence && !b {
+			return nil, nil, nil
 		}
 		var iv int64
 		txt := "false"

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
@@ -29,6 +30,8 @@ import (
 const Redacted = "[configured]"
 
 func init() {
+	store.Register("ratings", 2, "")
+	store.RegisterDialect("ratings", 2, store.Postgres, store.PostgresCacheInvalidationSQL("ratings_settings", "invalidate:ratings-settings"))
 	store.Register("ratings", 1, `CREATE TABLE ratings_settings(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);CREATE TABLE ratings_cache(item_key INTEGER NOT NULL,provider TEXT NOT NULL,value TEXT NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(item_key,provider));`)
 }
 
@@ -57,6 +60,8 @@ type Options struct {
 	// a provider reports with a fresh fetch, so the catalogue can rate
 	// titles TMDB leaves unrated. Nil ignores it.
 	Certification func(ctx context.Context, key core.RatingKey, label, provider string) error
+	// PosterSources is consulted only during a provider refresh.
+	PosterSources func(context.Context) []string
 	// Unrated lists catalogue titles without a rating, by key after the
 	// given one; Run looks a few of them up each cycle (Backfill). Nil
 	// disables the backfill.
@@ -64,8 +69,9 @@ type Options struct {
 }
 
 type Service struct {
-	db *sql.DB
-	o  Options
+	settingsCache *clusterbus.Snapshot[Settings]
+	db            *sql.DB
+	o             Options
 
 	flights flight.Group[refreshKey, lookupResult]
 	// Publication serializes cache and catalogue writes with settings saves.
@@ -74,7 +80,7 @@ type Service struct {
 	qmu         sync.Mutex
 	generation  uint64
 	active      map[core.RatingKey]*refreshState
-	cooldown    map[string]time.Time
+	cooldown    map[string]*ProviderError
 	queue       chan core.Title
 	queued      map[core.RatingKey]core.Title
 	retryAt     map[core.RatingKey]queueRetry
@@ -100,28 +106,51 @@ func New(db *sql.DB, o Options) *Service {
 	return &Service{
 		db: db, o: o, queue: make(chan core.Title, 128),
 		queued: make(map[core.RatingKey]core.Title), retryAt: make(map[core.RatingKey]queueRetry),
-		active: make(map[core.RatingKey]*refreshState), cooldown: make(map[string]time.Time),
+		active: make(map[core.RatingKey]*refreshState), cooldown: make(map[string]*ProviderError),
 	}
 }
+
+// CacheSettings enables process-wide settings reads for the running service.
+func (s *Service) CacheSettings(bus clusterbus.Bus) func() {
+	var ttl time.Duration
+	if store.DialectOf(s.db) == store.Postgres {
+		ttl = 5 * time.Second
+	}
+	s.settingsCache = clusterbus.NewSnapshot[Settings](bus, "ratings-settings", ttl)
+	return s.settingsCache.Close
+}
+
 func (s *Service) settings(ctx context.Context) (Settings, error) {
 	if snap, ok := ctx.Value(settingsSnapshotKey{s}).(settingsSnapshot); ok {
 		return snap.value, snap.err
 	}
-	return readSettings(ctx, s.db, s.o.Sealer)
+	if s.settingsCache == nil {
+		return readSettings(ctx, s.db, s.o.Sealer)
+	}
+	return s.settingsCache.Read(ctx, func() (Settings, error) {
+		row, err := loadSettings(ctx, s.db)
+		return decodeSettings(row, err, s.o.Sealer)
+	})
+}
+
+func loadSettings(ctx context.Context, db *sql.DB) (storedSettings, error) {
+	var raw string
+	err := db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storedSettings{}, nil
+	}
+	return storedSettings{raw: raw, ok: err == nil}, err
 }
 
 func readSettings(ctx context.Context, db *sql.DB, sealer config.FieldSealer) (Settings, error) {
-	v := Settings{Provider: "omdb", Critic: "tomatoes", Audience: "imdb", Missing: "tmdb", CacheHours: 168}
-	// Rendering a list asks for the settings once per item; read the row
-	// once per request.
-	row, e := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", db), func() (storedSettings, error) {
-		var raw string
-		err := db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return storedSettings{}, nil
-		}
-		return storedSettings{raw: raw, ok: err == nil}, err
+	row, err := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", db), func() (storedSettings, error) {
+		return loadSettings(ctx, db)
 	})
+	return decodeSettings(row, err, sealer)
+}
+
+func decodeSettings(row storedSettings, e error, sealer config.FieldSealer) (Settings, error) {
+	v := Settings{Provider: "omdb", Critic: "tomatoes", Audience: "imdb", Missing: "tmdb", CacheHours: 168}
 	if e != nil {
 		return v, e
 	}
@@ -214,6 +243,9 @@ func (s *Service) MigrateSecrets(ctx context.Context) (int, error) {
 		return 0, e
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 && s.settingsCache != nil {
+		s.settingsCache.Changed()
+	}
 	return int(n), nil
 }
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
@@ -312,6 +344,10 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 		clear(s.cooldown)
 		clear(s.retryAt)
 		s.qmu.Unlock()
+		reqmemo.Forget(ctx, fmt.Sprintf("ratings:settings:%p", s.db))
+		if s.settingsCache != nil {
+			s.settingsCache.Changed()
+		}
 	}
 	return e
 }
@@ -330,15 +366,15 @@ func (s *Service) Cached(ctx context.Context, t *core.Title) ([]Badge, error) {
 		return nil, e
 	}
 	if snap, ok := ctx.Value(pageSnapshotKey{s}).(pageSnapshot); ok && snap.provider == cacheProvider(cfg) {
-		if source, checked := snap.checked[t.Key]; checked && source == sourceOf(t) {
-			if bs, hit := snap.badges[t.Key]; hit {
-				return append([]Badge{}, bs...), nil
+		if row, checked := snap.rows[t.Key]; checked {
+			if row.servable(cfg, sourceOf(t), s.o.Now()) {
+				return append([]Badge{}, row.entry.Badges...), nil
 			}
 			return nil, nil
 		}
 	}
 	row, err := s.readCache(ctx, t.Key, cacheProvider(cfg))
-	if err != nil || !row.fresh(cfg, sourceOf(t), s.o.Now()) {
+	if err != nil || !row.servable(cfg, sourceOf(t), s.o.Now()) {
 		return nil, err
 	}
 	return row.entry.Badges, nil
@@ -366,43 +402,41 @@ func (s *Service) CachedMany(ctx context.Context, titles []core.Title) (map[core
 		}
 		seen[title.Key] = sourceOf(&title)
 	}
+	rows, err := s.readCachePage(ctx, keys, cacheProvider(cfg))
+	if err != nil {
+		return nil, err
+	}
 	now := s.o.Now()
-	if len(keys) > 0 {
-		numeric := make([]int64, len(keys))
-		for n, k := range keys {
-			numeric[n] = int64(k)
-		}
-		data, err := json.Marshal(numeric)
-		if err != nil {
-			return nil, err
-		}
-		source := "SELECT value FROM json_each(?)"
-		if store.DialectOf(s.db) == store.Postgres {
-			source = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT item_key,value,updated FROM ratings_cache WHERE provider=? AND item_key IN (`+source+`)`, cacheProvider(cfg), string(data))
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var key, updated int64
-			var raw string
-			if err = rows.Scan(&key, &raw, &updated); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			row := decodeCache(raw, updated)
-			if row.fresh(cfg, seen[core.RatingKey(key)], now) {
-				out[core.RatingKey(key)] = row.entry.Badges
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
+	for key, row := range rows {
+		if row.servable(cfg, seen[key], now) {
+			out[key] = row.entry.Badges
 		}
 	}
 	return out, nil
+}
+
+func (s *Service) readCachePage(ctx context.Context, keys []core.RatingKey, provider string) (map[core.RatingKey]cacheRow, error) {
+	out := make(map[core.RatingKey]cacheRow, len(keys))
+	if s.db == nil || len(keys) == 0 {
+		return out, nil
+	}
+	source, arg := store.IntegerKeyRows(store.DialectOf(s.db), keys)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db),
+		`SELECT item_key,value,updated FROM ratings_cache WHERE provider=? AND item_key IN (`+source+`)`, provider, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var updated int64
+		var raw string
+		if err := rows.Scan(&key, &raw, &updated); err != nil {
+			return nil, err
+		}
+		out[key] = decodeCache(raw, updated)
+	}
+	return out, rows.Err()
 }
 
 // parseOMDb returns the badges and OMDb's "Rated" (IMDb's US certificate;
@@ -422,13 +456,13 @@ func parseOMDb(data []byte) ([]Badge, string, error) {
 	}
 	if response.Response == "False" {
 		// A title OMDb does not have is a definite answer (no ratings),
-		// cached like one; key and quota refusals pause all lookups.
+		// cached like one; key and quota errors pause lookups.
 		msg := strings.ToLower(response.Error)
 		if strings.Contains(msg, "not found") || strings.Contains(msg, "incorrect imdb id") {
 			return []Badge{}, "", nil
 		}
-		if strings.Contains(msg, "limit") || strings.Contains(msg, "invalid api key") {
-			return nil, "", fmt.Errorf("%w: %s", errProviderRefused, response.Error)
+		if code := providerMessage("omdb", msg); code != "" {
+			return nil, "", &ProviderError{Provider: "omdb", Code: code}
 		}
 		return nil, "", errors.New("OMDb lookup failed")
 	}
@@ -463,6 +497,7 @@ func valid(v, scale float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) &
 // parseMDBList returns the badges and MDBList's US certification.
 func parseMDBList(data []byte) ([]Badge, string, error) {
 	var response struct {
+		Error         json.RawMessage   `json:"error"`
 		Certification string            `json:"certification"`
 		Keywords      []json.RawMessage `json:"keywords"`
 		Ratings       []struct {
@@ -471,7 +506,7 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 			Votes  int64           `json:"votes"`
 		}
 	}
-	if json.Unmarshal(data, &response) != nil {
+	if json.Unmarshal(data, &response) != nil || (len(response.Error) > 0 && string(response.Error) != "null") {
 		return nil, "", errors.New("invalid MDBList response")
 	}
 	certifiedFresh := false
@@ -511,29 +546,31 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 	return CanonicalBadges(out), response.Certification, nil
 }
 
-// errProviderRefused is a rejected key or a spent quota: asking again for
-// another title gets the same answer.
-var errProviderRefused = errors.New("rating provider refused the request")
+type providerReply struct {
+	badges        []Badge
+	certification string
+	dailyPause    *ProviderError
+}
 
-func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, apiKey string) ([]Badge, string, error) {
+func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, apiKey string) (providerReply, error) {
 	base := s.o.OMDbBaseURL
 	if provider == "mdblist" {
 		if t.IDs.TMDB <= 0 {
-			return nil, "", nil
+			return providerReply{}, nil
 		}
 		typ := "movie"
 		if t.Type == core.TypeShow {
 			typ = "show"
 		} else if t.Type != core.TypeMovie {
-			return nil, "", nil
+			return providerReply{}, nil
 		}
 		base = strings.TrimRight(s.o.MDBListBaseURL, "/") + "/tmdb/" + typ + "/" + strconv.FormatInt(t.IDs.TMDB, 10) + "/"
 	} else if t.IDs.IMDB == "" {
-		return nil, "", nil
+		return providerReply{}, nil
 	}
 	u, e := url.Parse(base)
 	if e != nil {
-		return nil, "", errors.New("rating provider URL invalid")
+		return providerReply{}, errors.New("rating provider URL invalid")
 	}
 	q := u.Query()
 	q.Set("apikey", apiKey)
@@ -547,37 +584,45 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 	u.RawQuery = q.Encode()
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if e != nil {
-		return nil, "", errors.New("rating request invalid")
+		return providerReply{}, errors.New("rating request invalid")
 	}
 	resp, e := s.o.Client.Do(req)
 	if e != nil {
-		return nil, "", errors.New("rating provider unavailable")
+		if ctx.Err() != nil {
+			return providerReply{}, ctx.Err()
+		}
+		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
 	}
 	defer resp.Body.Close()
-	var badges []Badge
-	var certification string
-	switch {
-	case resp.StatusCode == http.StatusNotFound && provider == "mdblist":
-		// MDBList does not know the title: a definite answer, cached like
-		// one so the owner's quota is not spent asking again every retry.
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests:
-		// OMDb answers 401 once the daily limit is spent, MDBList 429.
-		return nil, "", fmt.Errorf("%w: HTTP %d", errProviderRefused, resp.StatusCode)
-	case resp.StatusCode != 200:
-		return nil, "", fmt.Errorf("rating provider: HTTP %d", resp.StatusCode)
-	default:
-		data, e := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		if e != nil {
-			return nil, "", errors.New("rating response unreadable")
-		}
-		if provider == "omdb" {
-			badges, certification, e = parseOMDb(data)
-		} else {
-			badges, certification, e = parseMDBList(data)
-		}
-		if e != nil {
-			return nil, "", e
-		}
+	if resp.StatusCode >= 500 {
+		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
 	}
-	return badges, certification, nil
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil && resp.StatusCode != http.StatusTooManyRequests {
+		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+	}
+	now := s.o.Now()
+	if err := providerResponseError(provider, resp, data, now); err != nil {
+		return providerReply{}, err
+	}
+	var reply providerReply
+	if provider == "mdblist" && resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		reply.dailyPause = &ProviderError{Provider: provider, Code: ProviderDailyLimit, RetryAt: dailyLimitRetryAt(resp.Header, now)}
+	}
+	if resp.StatusCode == http.StatusNotFound && provider == "mdblist" {
+		reply.badges = []Badge{}
+		return reply, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+	}
+	if provider == "omdb" {
+		reply.badges, reply.certification, e = parseOMDb(data)
+	} else {
+		reply.badges, reply.certification, e = parseMDBList(data)
+	}
+	if e != nil {
+		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+	}
+	return reply, nil
 }

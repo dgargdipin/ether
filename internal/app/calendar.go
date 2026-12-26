@@ -4,6 +4,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/state"
+
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/calendar"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -16,6 +19,7 @@ import (
 func (a *App) buildCalendar() {
 	a.calendar = calendar.New(calendar.Options{
 		Catalog: a.catalog,
+		DB:      a.db,
 		Viewers: a.users.Users,
 		Followed: func(ctx context.Context, since time.Time) ([]calendar.Activity, error) {
 			acts, err := a.state.FollowedShows(ctx, since)
@@ -28,7 +32,7 @@ func (a *App) buildCalendar() {
 			}
 			return out, nil
 		},
-		Watched:     a.state.GetMany,
+		WatchedPage: a.state.CalendarWatched,
 		Watchlisted: a.watchlist.Watchlisted,
 		LookAheads: func(ctx context.Context, from, until time.Time, tasteLimit int) ([]calendar.LookAhead, error) {
 			las, err := a.collections.LookAheads(ctx, from, until, tasteLimit)
@@ -42,7 +46,7 @@ func (a *App) buildCalendar() {
 			return out, nil
 		},
 		Allowed: func(ctx context.Context, u *core.User, t *core.Title) bool {
-			return experienceVisibility(a.safety, a.catalog.StoredTitle, nil, nil, serverLibraries(a.cfg.Read())).Playable(ctx, u, t)
+			return experienceVisibility(a.safety, a.catalog.StoredTitle, nil, nil, serverLibraries(a.spikeLibrary != nil)).Playable(ctx, u, t)
 		},
 		UpcomingMovies: func(ctx context.Context) error {
 			_, err := a.catalog.List(ctx, "upcoming", core.TypeMovie, 100)
@@ -51,6 +55,18 @@ func (a *App) buildCalendar() {
 		Image:  admin.ImageURL,
 		Logger: a.log.With("component", "calendar"),
 	})
+	// The database records every follow as it is written (calendar_follow);
+	// these only wake the leader, so a new follow is mirrored now rather
+	// than at the next scheduled check.
+	a.closers = append(a.closers, a.state.Subscribe(func(ev state.Event) {
+		switch ev.Kind {
+		case state.EventProgress, state.EventCompleted, state.EventScrobble:
+			if ev.Key.Kind() == core.KindEpisode {
+				a.calendar.Wake()
+			}
+		}
+	}))
+	a.cfg.Subscribe(func(config.Config) { a.calendar.SourcesChanged() })
 }
 
 func (a *App) viewerReleaseCalendar(exp frontend.Experience) frontend.ReleaseCalendar {
@@ -71,7 +87,10 @@ func (a *App) viewerReleaseCalendar(exp frontend.Experience) frontend.ReleaseCal
 				picks = a.llm.CachedHomePickKeys(viewer.ID)
 			}
 		}
-		return a.calendar.ViewerWindow(ctx, q, picks, func(titles []core.Title) (map[core.RatingKey]bool, error) {
+		interests := func() ([]core.RatingKey, error) {
+			return a.state.CalendarInterests(ctx, viewer.ID, !q.ExcludeFavorites)
+		}
+		return a.calendar.ViewerWindow(ctx, q, picks, interests, func(titles []core.Title) (map[core.RatingKey]bool, error) {
 			return visibility.ScheduledVisibility(ctx, viewer, q.LibraryID, titles)
 		}, func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 			if q.Personal {

@@ -34,6 +34,12 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 	feed := kind != verifyCheck
 	// Feed polls are re-tagged as feed by the indexer manager.
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeAvailability)
+	if kind == verifyCheck {
+		ctx = core.WithMeteredUsenetBody(core.WithUnattendedMedia(ctx))
+		if s.d.Active != nil && s.d.Active() {
+			ctx = core.WithPlaybackUsenetCheck(ctx)
+		}
+	}
 	if (kind == verifyCheck && s.checksEnabled(cfg)) || (kind == channelSearch && cfg.Verify) {
 		ctx = core.WithSpeculativeGrabs(ctx)
 	}
@@ -49,8 +55,8 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			return nil
 		}
 		live := s.cfg().Availability
-		if s.d.Active != nil && s.d.Active() && !feed {
-			return context.Canceled
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if (feed && kind != channelSearch && !live.Monitor) || (!feed && !s.checksEnabled(live)) {
 			return context.Canceled
@@ -76,7 +82,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			}
 		}
 		budgets := s.budgets()
-		sources := s.d.Feeds.FeedSources()
+		sources := s.feedSources()
 		receipt := core.BackgroundReceiptFrom(ctx)
 		if f, ok := sourceByID(sources, source); ok && resource == "hit" {
 			// Stage hand-backs locally until every allowance and the pacing
@@ -97,7 +103,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 						return err
 					}
 				}
-				return s.paceOrRefund(ctx, f.ID)
+				return s.pace(ctx, f.ID)
 			}
 			limit := int64(budgets.IndexerAllowance(f.DailyLimit))
 			var headRoom int64
@@ -119,7 +125,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			if err := s.spendTotal(ctx, &pending, kind, budgets, sources, n); err != nil {
 				return err
 			}
-			return s.paceOrRefund(ctx, f.ID)
+			return s.pace(ctx, f.ID)
 		}
 		return s.spendTotal(ctx, receipt, kind, budgets, sources, n)
 	})
@@ -237,7 +243,7 @@ func (s *Service) pageRoom(ctx context.Context, f core.ReleaseFeed, budgets conf
 		}
 	}
 	var feeds []core.ReleaseFeed
-	for _, src := range s.d.Feeds.FeedSources() {
+	for _, src := range s.feedSources() {
 		if !src.UnlimitedDailyLimit || budgets.CustomBudgets() {
 			feeds = append(feeds, src)
 		}
@@ -334,18 +340,6 @@ func (s *Service) pace(ctx context.Context, id string) error {
 			}
 		}
 		s.paceMu.Unlock()
-		return err
-	}
-	return nil
-}
-
-// paceOrRefund is pace for an admitted request: if the wait is cancelled
-// the request is never sent, so what its reservation charged goes back.
-func (s *Service) paceOrRefund(ctx context.Context, id string) error {
-	if err := s.pace(ctx, id); err != nil {
-		for _, undo := range core.BackgroundReceiptFrom(ctx).TakeUnused() {
-			undo()
-		}
 		return err
 	}
 	return nil

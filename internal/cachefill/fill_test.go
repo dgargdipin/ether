@@ -97,7 +97,7 @@ func harness(t *testing.T) (*Manager, *config.Cache, *engineFake, *resolverFake)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	cfg := &config.Cache{Mode: "adaptive", BudgetBytes: 1 << 30, PreloadEnabled: true, PreloadBudgetBytes: 256 << 20, PreloadMaxTitles: 2}
+	cfg := &config.Cache{Mode: "adaptive", BudgetBytes: 1 << 30, PreloadEnabled: true, PreloadBudgetBytes: 256 << 20, PreloadMaxTitles: 2, PreloadSource: "popular"}
 	cat := catalogFake{items: []core.Title{{Key: core.MovieKey(1), Title: "One", Type: core.TypeMovie, Released: time.Now().Add(-time.Hour)}, {Key: core.MovieKey(2), Title: "Two", Type: core.TypeMovie, Released: time.Now().Add(-time.Hour)}}}
 	eng := &engineFake{cache: c}
 	res := &resolverFake{}
@@ -232,13 +232,11 @@ func TestFailedDurableWritesNeverBecomeReady(t *testing.T) {
 	if s.Ready != 0 || s.Failed != 2 {
 		t.Fatalf("false completion: %+v", s)
 	}
-	if len(s.Items) != 2 {
-		t.Fatalf("failed titles missing from manifest: %+v", s.Items)
+	if len(s.Items) != 0 || s.Allocated != 0 || len(eng.cache.Pins()) != 0 {
+		t.Fatalf("failed fills kept a reservation: %+v", s)
 	}
-	for _, it := range s.Items {
-		if it.State != "failed" {
-			t.Fatalf("item state = %q", it.State)
-		}
+	if s.FailureSummary["read"] != 2 {
+		t.Fatalf("failure summary = %+v", s.FailureSummary)
 	}
 	for _, sel := range s.Selection {
 		if sel.State != "failed" {
@@ -272,8 +270,7 @@ func TestAllocationAndTitleLimits(t *testing.T) {
 	}
 }
 
-// Failed titles that never got a source reserve nothing, so they must not
-// use up preload title slots, and they leave the manifest once no longer selected.
+// Legacy failed titles are removed even when still selected, without clearing backoff.
 func TestFailedTitlesWithoutSourceDoNotFillTitleCap(t *testing.T) {
 	m, cfg, _, res := harness(t)
 	cfg.PreloadMaxTitles = 2
@@ -300,15 +297,8 @@ func TestFailedTitlesWithoutSourceDoNotFillTitleCap(t *testing.T) {
 	if s.Ready != 1 || res.calls.Load() != 1 {
 		t.Fatalf("fillable title blocked by failed titles: ready %d, resolves %d, items %+v", s.Ready, res.calls.Load(), s.Items)
 	}
-	states := map[core.RatingKey]string{}
-	for _, it := range s.Items {
-		states[it.Key] = it.State
-	}
-	if states[core.MovieKey(4)] != "cached" || states[core.MovieKey(1)] != "failed" {
+	if len(s.Items) != 1 || s.Items[0].Key != core.MovieKey(4) || s.Items[0].State != "cached" {
 		t.Fatalf("items = %+v", s.Items)
-	}
-	if _, ok := states[core.MovieKey(50)]; ok {
-		t.Fatal("failed title that is no longer selected stayed in the manifest")
 	}
 }
 
@@ -326,7 +316,7 @@ func TestFullShelfSkipsLowerRankedTitlesBeforeResolving(t *testing.T) {
 	if res.calls.Load() != 1 || eng.opens != 1 {
 		t.Fatalf("lower-ranked title resolved %d times, opened %d times for a full shelf", res.calls.Load(), eng.opens)
 	}
-	m.deps.Catalog = catalogFake{items: []core.Title{{Key: core.MovieKey(3), Title: "Three", Type: core.TypeMovie, Released: time.Now().Add(-time.Hour)}, {Key: core.MovieKey(1), Title: "One", Type: core.TypeMovie, Released: time.Now().Add(-time.Hour)}}}
+	m.deps.Catalog = catalogFake{items: []core.Title{{Key: core.MovieKey(3), Title: "Three", Type: core.TypeMovie, Popularity: 1, Released: time.Now().Add(-time.Hour)}, {Key: core.MovieKey(1), Title: "One", Type: core.TypeMovie, Released: time.Now().Add(-time.Hour)}}}
 	if err := m.pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +394,13 @@ func TestFutureTitlesNeverResolve(t *testing.T) {
 
 func TestShelfRotatesToNewHigherRankedTitles(t *testing.T) {
 	m, cfg, eng, _ := harness(t)
+	cfg.PreloadSource = "smart"
 	cfg.PreloadMaxTitles = 1
+	now := time.Now()
+	w := &watchFake{history: map[int64][]core.HistoryEntry{}}
+	completed(w, 1, core.MovieKey(1), now)
+	completed(w, 1, core.MovieKey(3), now)
+	m.deps.State = w
 	if err := m.pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}

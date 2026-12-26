@@ -121,6 +121,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 	type showLayout struct {
 		title  *core.Title
 		layout EpisodeLayout
+		dates  map[string][]EpisodeCoordinate
 	}
 	shows := map[core.RatingKey]showLayout{}
 	out := make([][]core.Title, len(releases))
@@ -152,7 +153,22 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			entry = showLayout{title: show, layout: layout}
 			shows[key] = entry
 		}
-		coords := releaseCoordinates(entry.layout, r.Info)
+		var coords []EpisodeCoordinate
+		if date, dated := releaseparse.SingleBroadcastDate(r.Info); dated && !entry.title.IsAnime() {
+			if entry.dates == nil {
+				entry.dates = make(map[string][]EpisodeCoordinate)
+				for _, ep := range entry.layout.Episodes {
+					if !ep.AirDate.IsZero() {
+						day := ep.AirDate.UTC().Format(time.DateOnly)
+						entry.dates[day] = append(entry.dates[day], ep)
+					}
+				}
+				shows[key] = entry
+			}
+			coords = broadcastCoordinates(entry.dates, date, r.Info)
+		} else {
+			coords = releaseCoordinates(entry.layout, r.Info)
+		}
 		if len(coords) == 0 && !hasRegularEpisode(entry.layout) && entry.layout.Order == tmdbAired &&
 			entry.title.IDs.TMDB > 0 && !entry.title.Adult && entry.title.IsReleased(c.now()) &&
 			(releaseparse.EpisodeMatches(r.Info, 1, 1) || releaseSeasonPack(r.Info, 1)) {
@@ -208,6 +224,36 @@ func releaseSeasonPack(info core.ReleaseInfo, season int) bool {
 
 func hasRegularEpisode(layout EpisodeLayout) bool {
 	return len(layout.Episodes) > 0 && layout.Episodes[len(layout.Episodes)-1].Season > 0
+}
+
+// Use an exact date, then a unique adjacent-date episode. Numbering can
+// disambiguate multiple episodes on the exact date, as it did before.
+func broadcastCoordinates(dates map[string][]EpisodeCoordinate, date time.Time, info core.ReleaseInfo) []EpisodeCoordinate {
+	exact := dates[date.Format(time.DateOnly)]
+	switch len(exact) {
+	case 0:
+		before := dates[date.AddDate(0, 0, -1).Format(time.DateOnly)]
+		after := dates[date.AddDate(0, 0, 1).Format(time.DateOnly)]
+		if len(before)+len(after) == 1 {
+			if len(before) == 1 && before[0].Season > 0 {
+				return before
+			}
+			if len(after) == 1 && after[0].Season > 0 {
+				return after
+			}
+		}
+	case 1:
+		if exact[0].Season > 0 || len(info.Episodes) == 0 || releaseparse.EpisodeMatches(info, exact[0].Season, exact[0].Episode) {
+			return exact
+		}
+	default:
+		for _, ep := range exact {
+			if releaseparse.EpisodeMatches(info, ep.Season, ep.Episode) {
+				return []EpisodeCoordinate{ep}
+			}
+		}
+	}
+	return nil
 }
 
 func releaseCoordinates(layout EpisodeLayout, info core.ReleaseInfo) []EpisodeCoordinate {

@@ -24,16 +24,17 @@ const (
 // pages as needed. The producer stops at reader demand and cannot overwrite
 // bytes a reader still needs.
 type progressiveMux struct {
-	etag   string
-	ctx    context.Context
-	cancel context.CancelFunc
+	etag    string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	encoder *core.EncoderStatus
 
 	mu      sync.Mutex
 	changed chan struct{}
 	pages   [progressiveWindow / progressiveReadSize][]byte
 	written int64
 	want    int64
-	readers map[*int64]struct{}
+	readers map[*int64]context.Context // non-nil after an open-ended reader writes media
 	done    bool
 	err     error
 }
@@ -230,6 +231,14 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 	// Reject speculative forward seeks, but allow a replacement mux to
 	// regenerate an offset that belonged to the previous representation.
 	if !replay && start > written && (done || start >= progressiveProbeAhead) {
+		if !done && p.ctx.Err() == nil {
+			for _, ctx := range p.readers {
+				if ctx != nil && ctx.Err() == nil {
+					w.Header().Set("X-Ether-Media-Error", "range_while_streaming")
+					break
+				}
+			}
+		}
 		p.mu.Unlock()
 		s.mu.Unlock()
 		s.rejectProgressiveRange(w, start, written, done)
@@ -238,8 +247,9 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 	if end > 0 {
 		end = min(end, max(written, start+progressiveProbeAhead))
 	}
+	paced := !done && (!ranged || end == 0 || end > written)
 	cursor := start
-	p.readers[&cursor] = struct{}{}
+	p.readers[&cursor] = nil
 	p.mu.Unlock()
 	s.lastAccess = s.m.now()
 	s.mu.Unlock()
@@ -274,6 +284,11 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	if done && err != nil {
+		if errors.Is(err, errSoftwareEncoderBusy) {
+			status, message, retryAfter := mediaStartErrorResponse(err)
+			writeMediaStartResponse(w, status, message, retryAfter)
+			return true
+		}
 		http.Error(w, "transcode failed", http.StatusBadGateway)
 		return true
 	}
@@ -282,6 +297,7 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 		return true
 	}
 
+	core.SetMediaPaced(w, paced)
 	h := w.Header()
 	h.Set("ETag", p.etag)
 	h.Set("Accept-Ranges", "none")
@@ -318,8 +334,9 @@ func (s *httpSession) rejectProgressiveRange(w http.ResponseWriter, start, writt
 }
 
 func (s *httpSession) writeProgressiveMux(w http.ResponseWriter, r *http.Request, p *progressiveMux, cursor *int64, end int64, status int) {
-	fw := flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout, method: r.Method, status: status}
+	fw := flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout, method: r.Method, status: status, encoder: p.encoder}
 	buf := make([]byte, progressiveReadSize)
+	started := false
 	for off := *cursor; end == 0 || off < end; {
 		index, offset := progressivePage(off)
 		demand := off + int64(len(buf)) - offset
@@ -350,21 +367,28 @@ func (s *httpSession) writeProgressiveMux(w http.ResponseWriter, r *http.Request
 		if _, err := fw.Write(buf[:n]); err != nil {
 			return
 		}
+		if end == 0 && n > 0 && !started {
+			p.mu.Lock()
+			p.readers[cursor] = r.Context()
+			p.mu.Unlock()
+			started = true
+		}
 	}
 }
 
 func (s *httpSession) startProgressiveMuxLocked() (*progressiveMux, error) {
 	ctx, cancel := context.WithCancel(context.Background())
+	req := s.req
 	p := &progressiveMux{
 		etag: `"mkv-` + randomHex(16) + `"`, ctx: ctx, cancel: cancel,
-		changed: make(chan struct{}), readers: make(map[*int64]struct{}),
+		changed: make(chan struct{}), readers: make(map[*int64]context.Context),
+		encoder: deliveredEncoderStatus(req.Decision, req.Info, false),
 	}
 	work, err := s.life.reserve(1)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	req := s.req
 	if s.muxes == nil {
 		s.muxes = make(map[*progressiveMux]struct{})
 	}
@@ -396,6 +420,9 @@ func (s *httpSession) runProgressiveMux(p *progressiveMux, req core.HLSRequest) 
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		err = s.runProgressiveMuxAttempt(p, spec)
+		if errors.Is(err, errSoftwareEncoderBusy) {
+			return err
+		}
 		p.mu.Lock()
 		produced := p.written > 0
 		p.mu.Unlock()
@@ -432,7 +459,7 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
 	proc, err := startHardwareCommand(ctx, s.m.runner, Command{
-		Path: s.hardware().ffmpeg, Args: buildArgs(spec), hardwareLoad: spec.hardwareLoad(), hardwareDevice: spec.Accel.Device, Stdout: progressiveMuxWriter{p, ctx}, Background: true,
+		Path: s.hardware().ffmpeg, Args: buildArgs(spec), hardwareLoad: spec.hardwareLoad(), hardwareOwner: hardwareOwner{s.m, s.id}, hardwareDevice: spec.Accel.Device, Stdout: progressiveMuxWriter{p, ctx}, Background: true,
 	})
 	if err != nil {
 		work[2].finish()

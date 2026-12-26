@@ -150,6 +150,11 @@ func (s *source) raBudget() (limit int, share int) {
 	base := s.e.readAheadParallel()
 	want := s.wantedParallel()
 	allowance, known := s.e.readAheadAllowance()
+	if s.throughput.borrowing.Load() {
+		if f, ok := s.e.fetcher.(interface{ PlaybackAssistConnections() int }); ok {
+			allowance, known = max(allowance, f.PlaybackAssistConnections()), true
+		}
+	}
 	if !known {
 		return min(max(1, max(base, want)), maxAdaptiveParallel), 0
 	}

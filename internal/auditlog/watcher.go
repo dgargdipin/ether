@@ -8,11 +8,14 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
-// noisy are events that fire per playback tick, per title or per search.
-// They would bury the changes the log is for, so they stay out.
+// noisy are routine events that would bury the changes the log is for.
 var noisy = []string{
+	events.EventSystemServerStarted,
+	events.EventPlaybackSessionStarted,
+	events.EventPlaybackSessionCompleted,
 	"playback.session.paused", "playback.session.resumed",
 	"playback.stream.", "playback.marker.", "playback.release.outcome",
 	"viewer.watch.progress", "viewer.watch.scrobbled", "viewer.watch.watched", "viewer.watch.unwatched",
@@ -72,8 +75,8 @@ func Watch(bus *events.Bus, registry *events.Registry, store *Store, opts WatchO
 	}
 }
 
-// EventEntry turns an event into a log entry. It reports false for noisy and
-// test-run events.
+// EventEntry turns an event into a log entry. It skips routine events, test
+// runs and successful collection rebuilds that did not change membership.
 func EventEntry(ev events.Envelope, registry *events.Registry) (Entry, bool) {
 	if ev.Type == "" || ev.Meta.DryRun || Noisy(ev.Type) {
 		return Entry{}, false
@@ -83,6 +86,26 @@ func EventEntry(ev events.Envelope, registry *events.Registry) (Entry, bool) {
 		decoder := json.NewDecoder(bytes.NewReader(ev.Payload))
 		decoder.UseNumber()
 		_ = decoder.Decode(&payload)
+	}
+	switch ev.Type {
+	case events.EventPlaybackSessionStopped:
+		if payload["stopReason"] != "failed_start" {
+			return Entry{}, false
+		}
+	case events.EventLiveTVGuideRefreshed:
+		if payload["scheduled"] == true {
+			return Entry{}, false
+		}
+	}
+	isRebuild := ev.Type == events.EventLibraryCollectionRebuilt
+	var rebuildFailed bool
+	if isRebuild {
+		rebuildFailed = payload["error"] != nil && payload["error"] != ""
+		// Older nodes publish both counts without the unchanged marker.
+		if !rebuildFailed && (payload["unchanged"] == true ||
+			payload["added"] == json.Number("0") && payload["removed"] == json.Number("0")) {
+			return Entry{}, false
+		}
 	}
 	entry := Entry{
 		At:       ev.OccurredAt,
@@ -102,6 +125,9 @@ func EventEntry(ev events.Envelope, registry *events.Registry) (Entry, bool) {
 		if schema.Domain != "" && !events.IsPluginType(ev.Type) {
 			entry.Category = schema.Domain
 		}
+	}
+	if ev.Type == events.EventPlaybackSessionStopped {
+		entry.Label = "Playback didn't start"
 	}
 	if id := ev.Correlation.ViewerID; id > 0 {
 		entry.ActorID = id
@@ -124,6 +150,14 @@ func EventEntry(ev events.Envelope, registry *events.Registry) (Entry, bool) {
 				safe[f.Name] = v
 			case string:
 				switch f.Name {
+				case "stopReason":
+					if ev.Type == events.EventPlaybackSessionStopped && v == "failed_start" {
+						safe[f.Name] = v
+					}
+				case "collectionName":
+					if isRebuild {
+						safe[f.Name] = clip(logredact.String(v), maxText)
+					}
 				case "title", "name", "pluginId", "version", "channelName", "library", "method":
 					if !strings.ContainsAny(v, "/?&=@%") && len(v) <= maxText {
 						safe[f.Name] = v
@@ -132,6 +166,26 @@ func EventEntry(ev events.Envelope, registry *events.Registry) (Entry, bool) {
 			}
 		}
 		entry.Target = eventTarget(safe)
+		if isRebuild {
+			entry.Target, _ = safe["collectionName"].(string)
+			name := entry.Target
+			if name == "" {
+				name = "Collection"
+			}
+			if rebuildFailed {
+				safe["failed"] = true
+				entry.Label = clip(name, maxText-len(" rebuild failed")) + " rebuild failed"
+			} else {
+				added, _ := safe["added"].(json.Number)
+				removed, _ := safe["removed"].(json.Number)
+				a, addErr := added.Int64()
+				r, removeErr := removed.Int64()
+				if addErr == nil && removeErr == nil {
+					suffix := fmt.Sprintf(" rebuilt: %d added, %d removed", a, r)
+					entry.Label = clip(name, maxText-len(suffix)) + suffix
+				}
+			}
+		}
 		if raw, err := json.Marshal(safe); len(safe) > 0 && err == nil && len(raw) <= MaxDetailsBytes {
 			entry.Details = raw
 		}

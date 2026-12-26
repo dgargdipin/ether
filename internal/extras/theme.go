@@ -89,6 +89,15 @@ func (s *Service) observeThemeInputs(inputs themeInputs) {
 // joins one bounded fetch, and show/season opens wait up to themeFirstOpenWait
 // for it. Nothing here scans directories or prefetches unopened shows.
 func (s *Service) Theme(t core.Title, schedule bool) string {
+	return s.theme(t, schedule, true)
+}
+
+// ThemeForDetail starts the same fetch while the response uses the cached theme.
+func (s *Service) ThemeForDetail(t core.Title) string {
+	return s.theme(t, true, false)
+}
+
+func (s *Service) theme(t core.Title, schedule, wait bool) string {
 	if !s.ThemeEnabled() {
 		return ""
 	}
@@ -105,7 +114,7 @@ func (s *Service) Theme(t core.Title, schedule bool) string {
 		f = s.startThemeLocked(inputs, c, cached == ThemeM4A)
 	}
 	s.themeMu.Unlock()
-	if cached != "" {
+	if cached != "" || !wait {
 		return cached
 	}
 	if f == nil || s.themeWait <= 0 {
@@ -187,12 +196,6 @@ func themeTVDB(t core.Title) int64 {
 	return t.ShowIDs.TVDB
 }
 
-// ThemeShowKey is the show whose theme t plays (0 when t has none).
-func ThemeShowKey(t core.Title) core.RatingKey {
-	id, _ := themeShow(t)
-	return id
-}
-
 func (s *Service) ThemeEnabled() bool {
 	c := s.cfg()
 	return s.themeCtx.Err() == nil && c.Enabled && (c.ThemeMusic == nil || *c.ThemeMusic) && s.cacheDir != ""
@@ -267,6 +270,7 @@ func (s *Service) ServeTheme(w http.ResponseWriter, r *http.Request, t core.Titl
 	// distinguish sources published within the same second.
 	etag := sha256.Sum256(fmt.Appendf(nil, "%s:%d:%d", filepath.Base(path), info.Size(), info.ModTime().UnixNano()))
 	w.Header().Set("ETag", `"`+hex.EncodeToString(etag[:])+`"`)
+	core.SetMediaPaced(w, false)
 	http.ServeContent(w, r, "theme."+container, time.Time{}, f)
 }
 

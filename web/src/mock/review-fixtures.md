@@ -12,6 +12,3 @@ changes. This is a visual fixture, not a persistence or backend conformance test
 
 The mock agent recognizes “Create a family movie channel” and presents a draft and
 approval. Approval records the choice without creating a channel.
-
-The v0.3.10 image index lives in coordinator thread storage:
-`thr_daerp5pbp7/shots-0310/INDEX.md`.

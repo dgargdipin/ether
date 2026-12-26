@@ -61,20 +61,48 @@ func (c *Catalog) stepAsideAiredEpisodes(ctx context.Context, shows []core.Ratin
 			return nil, err
 		}
 		scope, args := episodeScope(part, orders)
-		rows, err := c.db.QueryContext(ctx, scope+`SELECT e.show_key,e.key,e.season,e.episode,e.air_ts,e.air_date,e.uses_layout`+scopedEpisodeTitles+`
- WHERE t.key=e.key AND t.adult=0 AND e.season>=0 AND e.episode>0`, args...)
+		// Read summaries and their episode mirrors from the same snapshot.
+		// A season header marked detailed is the publication boundary for the
+		// canonical mirror. Legacy episodes without a header remain readable.
+		rows, err := c.db.QueryContext(ctx, scope+`SELECT e.show_key,e.key,e.season,e.episode,e.air_ts,e.air_date,e.uses_layout,0`+scopedEpisodeTitles+`
+ JOIN chosen_orders o ON o.show_key=e.show_key
+ LEFT JOIN catalog_titles season ON season.key=e.season_key AND season.type='season' AND o.uses_layout=0
+ WHERE t.key=e.key AND t.adult=0 AND e.season>=0 AND e.episode>0
+ AND (season.key IS NULL OR season.detail=1 )
+ UNION ALL
+ SELECT s.show_key,0,s.season,0,s.released_ts,'',0,s.child_count
+ FROM chosen_orders o CROSS JOIN catalog_titles s`+c.indexedBy("catalog_titles_show_seasons")+`
+ WHERE o.uses_layout=0 AND s.show_key=o.show_key AND s.type='season' AND s.key<3900000000000000
+ AND s.detail=0 AND s.season>0 AND s.season<1000 AND s.child_count>0 AND s.release_known=1`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var showKey, epKey, airTS int64
-			var season, episode, usesLayout int
+			var season, episode, usesLayout, summaryCount int
 			var airDate string
-			if err := rows.Scan(&showKey, &epKey, &season, &episode, &airTS, &airDate, &usesLayout); err != nil {
+			if err := rows.Scan(&showKey, &epKey, &season, &episode, &airTS, &airDate, &usesLayout, &summaryCount); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			sk := core.RatingKey(showKey)
+			if summaryCount > 0 {
+				// A premiere proves the first episode aired. The legacy tally also
+				// includes the announced count until the full mirror is published.
+				total := 1
+				if summaryCount > 1 && airTS != 0 && airTS <= now {
+					schedule := out[sk]
+					schedule.Provisional = true
+					out[sk] = schedule
+				}
+				if summaryTotal {
+					total = min(summaryCount, 2000)
+				}
+				for ep := 1; ep <= total; ep++ {
+					recordStepAsideAir(out, sk, core.EpisodeKey(sk.TMDB(), season, ep), core.EpisodeCoordinate{Season: season, Episode: ep}, airTS, now)
+				}
+				continue
+			}
 			if usesLayout != 0 {
 				airTS = 0
 				if date, err := time.Parse(time.DateOnly, airDate); err == nil {
@@ -91,69 +119,6 @@ func (c *Catalog) stepAsideAiredEpisodes(ctx context.Context, shows []core.Ratin
 				out[sk] = schedule
 			}
 			recordStepAsideAir(out, sk, key, core.EpisodeCoordinate{Season: season, Episode: episode}, airTS, now)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		// Seasons with no stored episodes count their summary's episode
-		// total. Two show_key-indexed reads joined here: a correlated
-		// NOT EXISTS let SQLite scan every season row (2 minutes on a
-		// 50k-title library).
-		var keyArgs []any
-		for _, key := range part {
-			choice := orders[key]
-			if choice.order.Source == "" || !providerLayout(&choice.title, choice.order) {
-				keyArgs = append(keyArgs, key)
-			}
-		}
-		if len(keyArgs) == 0 {
-			continue
-		}
-		stored := map[[2]int64]bool{}
-		rows, err = c.db.QueryContext(ctx, `SELECT DISTINCT show_key, season FROM catalog_titles`+c.indexedBy("catalog_titles_show")+`
-WHERE type='episode' AND key<5000000000000000 AND show_key IN (`+placeholders(len(keyArgs))+`)`, keyArgs...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var sk, season int64
-			if err := rows.Scan(&sk, &season); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			stored[[2]int64{sk, season}] = true
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		rows, err = c.db.QueryContext(ctx, `SELECT show_key, season, child_count, release_known, released_ts FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+`
-WHERE type='season' AND key<3900000000000000 AND show_key IN (`+placeholders(len(keyArgs))+`)`, keyArgs...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var showKey, season, count, known, released int64
-			if err := rows.Scan(&showKey, &season, &count, &known, &released); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if season <= 0 || season >= 1000 || count <= 0 || known != 1 || stored[[2]int64{showKey, season}] {
-				continue
-			}
-			sk := core.RatingKey(showKey)
-			// The premiere proves only that the first episode aired.
-			// Step Aside needs an air date before counting further episodes.
-			total := 1
-			if summaryTotal {
-				total = int(min(count, 2000))
-			}
-			for ep := 1; ep <= total; ep++ {
-				recordStepAsideAir(out, sk, core.EpisodeKey(sk.TMDB(), int(season), ep), core.EpisodeCoordinate{Season: int(season), Episode: ep}, released, now)
-			}
 		}
 		err = rows.Err()
 		rows.Close()

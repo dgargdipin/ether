@@ -309,9 +309,16 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	}
 
 	nextCaps := snap.caps
-	nextCaps.MaxHeight = nextHeight
-	nextCaps.ExplicitMaxHeight = nextHeight > 0
+	if requestedHeight == nil {
+		nextHeight = snap.caps.MaxHeight
+	} else {
+		nextCaps.MaxHeight = nextHeight
+		nextCaps.ExplicitMaxHeight = nextHeight > 0
+	}
 	if recoverVideo {
+		if snap.caps.NoVideoTranscode || (snap.allowTranscoding != nil && !*snap.allowTranscoding) {
+			return "", core.ErrVideoTranscodingDisabled
+		}
 		if snap.caps.LiveRecoveryEncode {
 			return oldPath, nil
 		}
@@ -339,13 +346,22 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	if err != nil {
 		return "", capacityError(err)
 	}
+	stopTune := func(id string) {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(liveCtx), 5*time.Second)
+		defer cancel()
+		_ = b.deps.Live.Stop(cleanup, viewer, id)
+	}
+	if err := ctx.Err(); err != nil {
+		stopTune(newLiveID)
+		return "", err
+	}
 
 	newHeight := liveVideoHeight(tunedMedia)
 	if !recoverVideo && snap.knownVideoHeight > 0 && newHeight > 0 {
 		noUpgrade := upgrading && newHeight <= snap.knownVideoHeight
 		noDowngrade := !upgrading && nextHeight > 0 && (snap.caps.MaxHeight == 0 || nextHeight < snap.caps.MaxHeight) && newHeight >= snap.knownVideoHeight
 		if noUpgrade || noDowngrade {
-			_ = b.deps.Live.Stop(liveCtx, viewer, newLiveID)
+			stopTune(newLiveID)
 			b.mu.Lock()
 			b.touchMultiviewLocked(snap.multiviewGroup, b.deps.Now())
 			b.mu.Unlock()
@@ -365,7 +381,7 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	live := b.sessions[snap.public.ID]
 	if b.closed || live == nil || live.playID != snap.playID {
 		b.mu.Unlock()
-		_ = b.deps.Live.Stop(liveCtx, viewer, newLiveID)
+		stopTune(newLiveID)
 		return "", core.ErrNotFound
 	}
 	oldPlayID := live.playID
@@ -386,7 +402,7 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	b.mu.Unlock()
 
 	if oldPlayID != "" && oldPlayID != newLiveID {
-		_ = b.deps.Live.Stop(liveCtx, viewer, oldPlayID)
+		stopTune(oldPlayID)
 	}
 	if b.cluster != nil && !b.policy(updatedPublic.Protocol).ExternalAdmission {
 		if err := b.cluster.store.updateSource(ctx, updatedPublic, newLiveID, *viewer, now); err != nil && b.deps.OnEventError != nil {

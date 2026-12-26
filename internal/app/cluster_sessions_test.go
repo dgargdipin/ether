@@ -194,7 +194,7 @@ func TestClusterOwnerStatusAndLimitsSpanNodesPostgres(t *testing.T) {
 	}
 	var mine []*core.PlaySession
 	until(t, "A lists B's stream", func() bool {
-		mine = (ownerPlayback{Playback: a.playback, app: a}).Sessions()
+		mine = (ownerPlayback{Playback: a.playback, app: a}).Sessions(context.Background())
 		return len(mine) == 1
 	})
 	if mine[0].ID != group || mine[0].Node != b.clusterNodeID() || mine[0].UserID != 9 {
@@ -207,4 +207,53 @@ func TestClusterOwnerStatusAndLimitsSpanNodesPostgres(t *testing.T) {
 	until(t, "slot frees cluster-wide", func() bool {
 		return a.playback.BeginChannel(&core.User{ID: 10}, core.ClientCaps{ClientID: "x"}, "fedcba9876543210fedcba9876543210") == nil
 	})
+}
+
+// A Live TV stream placed on another node is one session on this node,
+// attributed to that node, in every list and count built on the owner's
+// session list (#1740).
+func TestPlacedLiveTVStreamListedOnceAcrossNodesPostgres(t *testing.T) {
+	a, b := twoClusterApps(t)
+	ctx := context.Background()
+	if err := a.cfg.Update(func(c *config.Config) error { c.LiveTV.NodeID = b.clusterNodeID(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !a.liveTVRemote() {
+		t.Fatal("node A does not place Live TV on node B")
+	}
+	// The placed node reserves each Live TV viewer under the viewing
+	// session's ID, as a tune does, and publishes it under its own node ID.
+	const id = "0123456789abcdef0123456789abcdef"
+	viewer := &core.User{ID: 2, Username: "fixture-viewer"}
+	if err := b.playback.BeginChannel(viewer, core.ClientCaps{ClientID: "fixture-client", Platform: "Fixture", Protocol: "jellyfin"}, id); err != nil {
+		t.Fatal(err)
+	}
+	defer b.playback.EndChannel(id)
+
+	owner := ownerPlayback{Playback: a.playback, app: a}
+	var sessions []*core.PlaySession
+	until(t, "A lists B's live stream", func() bool {
+		sessions = owner.Sessions(ctx)
+		return len(sessions) > 0
+	})
+	if len(sessions) != 1 || sessions[0].ID != id || sessions[0].Node != b.clusterNodeID() {
+		t.Fatalf("one placed stream listed as %d sessions, first %+v", len(sessions), sessions[0])
+	}
+	if got := a.ownerSessionStatusesWithBudget(owner.consoleSessions(ctx)); len(got) != 1 || got[0].Node != b.clusterNodeID() {
+		t.Fatalf("Now Playing rows = %d", len(got))
+	}
+	total := 0
+	for _, n := range countFrontendStreams(owner.Sessions(ctx)) {
+		total += n
+	}
+	if total != 1 {
+		t.Fatalf("frontend stream count = %d", total)
+	}
+	flowRows, err := appFlowPlayback{app: a}.ListSessions(ctx)
+	if err != nil || len(flowRows) != 1 {
+		t.Fatalf("flow sessions = %d, %v", len(flowRows), err)
+	}
+	if got, ok := owner.Session(ctx, id); !ok || got.Node != b.clusterNodeID() {
+		t.Fatalf("session lookup = %+v, %t", got, ok)
+	}
 }

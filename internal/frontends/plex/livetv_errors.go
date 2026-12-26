@@ -15,13 +15,19 @@ func (s *Server) writeLiveTuneError(w http.ResponseWriter, r *http.Request, err 
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 		return
 	}
-	detail := frontend.DiagnoseLiveTV("tune", err, r.Header.Get("Accept-Language"))
+	language := requestLanguage(r)
+	detail := frontend.DiagnoseLiveTV("tune", err, language)
 	status := http.StatusServiceUnavailable
 	if errors.Is(err, frontend.ErrNotFound) {
 		status = http.StatusNotFound
 	}
 	if errors.Is(err, frontend.ErrUnauthorized) {
 		status = http.StatusUnauthorized
+	}
+	if detail.UpstreamStatus >= 300 || detail.Code == "source_cooldown" {
+		status = http.StatusConflict
+		detail.Code = "channel_unavailable"
+		detail.Message = frontend.LiveTVChannelUnavailableMessage(language)
 	}
 	w.Header().Set("X-Ether-LiveTV-Error", detail.Code)
 	if detail.RetryAfter > 0 {

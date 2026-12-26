@@ -21,7 +21,7 @@ func (b *Broker) checkVersionDelivery(req frontend.PlanRequest, variant core.Rel
 
 func (b *Broker) checkReplacementVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant, cap clientCapPolicy, replacing string) (bool, *core.VersionIneligibleError) {
 	info := variant.Info
-	if info.Estimated || !info.HasPlayableMedia() || variant.DiscFormat != "" {
+	if info.Estimated || info.ExternalProbe || !info.HasPlayableMedia() || variant.DiscFormat != "" {
 		return false, nil
 	}
 	b.stampViewerTranscoding(req.Viewer, &req.Caps)
@@ -52,7 +52,7 @@ func (b *Broker) checkReplacementVersionDelivery(req frontend.PlanRequest, varia
 
 func versionDeliveryFacts(chosen *core.ReleaseVariant, offered core.ReleaseVariant) core.ReleaseVariant {
 	if chosen != nil && (offered.Release.ID == "" ||
-		(chosen.Release.ID == offered.Release.ID && !chosen.Info.Estimated && chosen.Info.HasPlayableMedia())) {
+		(chosen.Release.ID == offered.Release.ID && !chosen.Info.Estimated && !chosen.Info.ExternalProbe && chosen.Info.HasPlayableMedia())) {
 		return *chosen
 	}
 	return offered

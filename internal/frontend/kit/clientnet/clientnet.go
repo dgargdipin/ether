@@ -217,7 +217,8 @@ func LocalityReason(ipStr string, remote bool, home ...string) string {
 	return fmt.Sprintf("Home network (source %s)", ip)
 }
 
-func peerAddr(r *http.Request) (netip.Addr, bool) {
+// PeerAddr returns the direct connecting IP without consulting forwarding headers.
+func PeerAddr(r *http.Request) (netip.Addr, bool) {
 	if r == nil {
 		return netip.Addr{}, false
 	}
@@ -250,7 +251,7 @@ func isTrustedAddr(ip netip.Addr, trusted []netip.Prefix) bool {
 // TrustedPeer reports whether r's direct connecting peer is loopback or within
 // one of the explicitly trusted proxy prefixes.
 func TrustedPeer(r *http.Request, trusted ...netip.Prefix) bool {
-	peer, ok := peerAddr(r)
+	peer, ok := PeerAddr(r)
 	return ok && isTrustedAddr(peer, trusted)
 }
 
@@ -259,76 +260,36 @@ func TrustedPeer(r *http.Request, trusted ...netip.Prefix) bool {
 // Malformed chains and untrusted local forwarders have no resolved client
 // address. A public hop cannot be hidden by a preceding private address.
 func ClientNet(r *http.Request, trusted ...netip.Prefix) (netip.Addr, bool) {
-	peer, ok := peerAddr(r)
+	return clientNet(r, false, trusted)
+}
+
+// LocalClientNet classifies an address for a local-only listener. A public hop
+// in a forwarded address chain also makes the request non-local.
+func LocalClientNet(r *http.Request, trusted ...netip.Prefix) (netip.Addr, bool) {
+	return clientNet(r, true, trusted)
+}
+
+func clientNet(r *http.Request, localOnly bool, trusted []netip.Prefix) (netip.Addr, bool) {
+	peer, ok := PeerAddr(r)
 	if !ok {
 		return netip.Addr{}, false
 	}
 	if !isTrustedAddr(peer, trusted) {
 		local := LAN(peer)
-		if local && (len(r.Header.Values("X-Forwarded-For")) > 0 ||
-			len(r.Header.Values("Forwarded")) > 0 || len(r.Header.Values("X-Real-IP")) > 0) {
+		if local && hasForwardingAddresses(r) {
 			noteUntrustedForwarder(r, peer)
-			// The local socket belongs to a suspected forwarder. Returning
-			// it as the client address would also mislead IP-only callers.
 			return netip.Addr{}, false
 		}
 		return peer, local
 	}
-	var hops []string
-	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
-		hops = strings.Split(strings.Join(values, ","), ",")
-	} else if values := r.Header.Values("Forwarded"); len(values) > 0 {
-		for _, element := range strings.Split(strings.Join(values, ","), ",") {
-			found := false
-			for _, param := range strings.Split(element, ";") {
-				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
-				if ok && strings.EqualFold(k, "for") {
-					if found {
-						return netip.Addr{}, false
-					}
-					found = true
-					v = strings.Trim(strings.TrimSpace(v), "\"")
-					if h, _, e := net.SplitHostPort(v); e == nil {
-						v = h
-					}
-					hops = append(hops, strings.Trim(v, "[]"))
-				}
-			}
-			if !found {
-				return netip.Addr{}, false
-			}
-		}
-	} else if values := r.Header.Values("X-Real-IP"); len(values) > 0 {
-		if len(values) != 1 {
-			return netip.Addr{}, false
-		}
-		hops = values
+	client, allLocal, valid := forwardedClient(r, trusted)
+	if !valid {
+		return netip.Addr{}, false
 	}
-	if len(hops) == 0 {
+	if !client.IsValid() {
 		return peer, LAN(peer)
 	}
-	var nearest, lastTrusted netip.Addr
-	for i := len(hops) - 1; i >= 0; i-- {
-		ip, e := netip.ParseAddr(strings.TrimSpace(hops[i]))
-		if e != nil {
-			return netip.Addr{}, false
-		}
-		ip = ip.Unmap().WithZone("")
-		if isTrustedAddr(ip, trusted) {
-			lastTrusted = ip
-			continue
-		}
-		if !LAN(ip) {
-			return ip, false
-		}
-		if !nearest.IsValid() {
-			nearest = ip
-		}
-	}
-	if nearest.IsValid() {
-		return nearest, LAN(nearest)
-	}
-	return lastTrusted, LAN(lastTrusted)
+	return client, LAN(client) && (!localOnly || allLocal)
 }
 
 // ParseProxyEntry parses one trusted proxy IP address (treated as /32 or /128)

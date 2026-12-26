@@ -43,6 +43,8 @@ type release struct {
 	partSize atomic.Int64 // first learned uniform part size, shared default
 
 	refs    int                 // guarded by e.mu
+	unused  time.Time           // when refs last fell to zero, guarded by e.mu
+	trimmed bool                // guarded by e.mu; this instance can never publish again
 	aliases map[string]struct{} // external IDs, guarded by e.mu
 
 	// infoMu guards the nzb files' Name, Info and Obfuscated: identifying
@@ -52,6 +54,8 @@ type release struct {
 
 	discRecovery   atomic.Pointer[disc] // analysed layout recovered from a legacy vault plan
 	planGate       chan struct{}
+	planViewers    atomic.Int32                       // viewers waiting at planGate
+	planYield      atomic.Pointer[context.CancelFunc] // ends the background build that holds planGate
 	plan           *plan
 	planErr        error       // permanent rejection, cached
 	invalidatePlan atomic.Bool // a persistent layout failed; rebuild on the next open
@@ -118,6 +122,18 @@ func (r *release) hasRenamedFilesLocked() bool {
 	return false
 }
 
+// hasReusablePlan checks for an already settled layout without waiting
+// behind a running build. A cached layout can use the ordinary health budget.
+func (r *release) hasReusablePlan() bool {
+	select {
+	case r.planGate <- struct{}{}:
+		defer func() { <-r.planGate }()
+		return !r.invalidatePlan.Load() && (r.plan != nil || r.planErr != nil)
+	default:
+		return false
+	}
+}
+
 // ensurePlan builds the plan once. Rejections (compressed, encrypted, no
 // playable file ...) are cached; transient errors are retried by the next
 // caller.
@@ -129,12 +145,54 @@ func (r *release) ensurePlan(ctx context.Context, prio core.Priority, cacheID st
 // reading its archive layout. Health checks can inspect its articles while
 // planning continues. The callback must not block or call back into planning.
 func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priority, cacheID string, ready func([]*postedFile)) (*plan, error) {
+	// Opening reads headers too: let them find another listing's copy.
+	r.e.registerHomes(ctx, r, cacheID)
+	if prio == core.PriorityLive {
+		return r.buildPlan(ctx, prio, cacheID, ready, nil)
+	}
+	for {
+		// Background work gives way to a viewer who needs the same plan. The
+		// viewer goes on with the articles read so far; this caller then
+		// takes the viewer's plan.
+		build, yield := context.WithCancel(ctx)
+		p, err := r.buildPlan(build, prio, cacheID, ready, yield)
+		yielded := build.Err() != nil && ctx.Err() == nil
+		yield()
+		if err == nil || !yielded {
+			return p, err
+		}
+	}
+}
+
+// buildPlan builds the plan, or takes the one built meanwhile. yield ends a
+// background build (nil for a viewer).
+func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID string, ready func([]*postedFile), yield context.CancelFunc) (*plan, error) {
+	if yield == nil {
+		r.planViewers.Add(1)
+		if running := r.planYield.Load(); running != nil {
+			(*running)()
+		}
+	}
+	var err error
 	select {
 	case r.planGate <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		err = ctx.Err()
+	}
+	if yield == nil {
+		r.planViewers.Add(-1)
+	}
+	if err != nil {
+		return nil, err
 	}
 	defer func() { <-r.planGate }()
+	if yield != nil {
+		r.planYield.Store(&yield)
+		defer r.planYield.Store(nil)
+		if r.planViewers.Load() > 0 {
+			yield()
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -142,6 +200,9 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 		r.plan, r.planErr = nil, nil
 	}
 	if r.plan != nil {
+		if r.plan.layout() == nil {
+			return nil, fmt.Errorf("stream: %s has no layout: %w", r.plan.name, ErrCorrupt)
+		}
 		if ready != nil {
 			ready(r.plan.vols)
 		}
@@ -157,7 +218,7 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 		if err != nil {
 			return nil, err
 		}
-		if p != nil {
+		if p != nil && p.layout() != nil {
 			// Layouts learned before disc feature planning remember the one ISO,
 			// VOB or M2TS member that used to be exposed as ordinary playback.
 			// Restoring that member bypasses build, so neither the image nor its
@@ -183,6 +244,9 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 	p, err := b.build(ctx)
 	if probeOnly && ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if err == nil && (p == nil || p.layout() == nil) {
+		err = fmt.Errorf("stream: planner returned no layout: %w", ErrCorrupt)
 	}
 	if err != nil {
 		if IsRejection(err) && ctx.Err() == nil && !probeOnly {
@@ -386,9 +450,6 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 			return p, nil
 		}
 		if ctx.Err() != nil {
-			if IsRejection(err) {
-				return nil, err
-			}
 			return nil, ctx.Err()
 		}
 		if !regrouped && c.kind == nzb.KindRAR && len(c.files) == 1 && errors.Is(err, archive.ErrMissingVolume) {
@@ -454,14 +515,23 @@ func (b *builder) candidates(files []*postedFile) []candidate {
 	}
 	b.rel.infoMu.RLock()
 	defer b.rel.infoMu.RUnlock()
-	var out []candidate
+	var out, possible []candidate
+	add := func(c candidate, info nzb.FileInfo) {
+		switch {
+		case info.Sample || info.Extra:
+		case info.PossibleExtra:
+			possible = append(possible, c)
+		default:
+			out = append(out, c)
+		}
+	}
 	for _, pf := range files {
 		if b.rel.targetFiles != nil && !b.rel.targetFiles[pf] {
 			continue
 		}
 		f := pf.file
-		if (f.Info.Kind == nzb.KindVideo || f.Info.Kind == nzb.KindISO) && !f.Info.Sample && !f.Info.Extra {
-			out = append(out, candidate{kind: f.Info.Kind, files: []*postedFile{pf}, bytes: f.Bytes()})
+		if f.Info.Kind == nzb.KindVideo || f.Info.Kind == nzb.KindISO {
+			add(candidate{kind: f.Info.Kind, files: []*postedFile{pf}, bytes: f.Bytes()}, f.Info)
 		}
 	}
 	archives := b.rel.playbackArchivePlanLocked()
@@ -473,11 +543,12 @@ func (b *builder) candidates(files []*postedFile) []candidate {
 				continue // e.g. a split .iso; "name.2024.001" stays (sniffed)
 			}
 		}
-		if len(s.Volumes) > 0 && s.Volumes[0].Info.Sample {
-			continue
+		if len(s.Volumes) > 0 {
+			add(candidate{kind: s.Kind, set: s.Set, bytes: s.Bytes(), files: s.files}, s.Volumes[0].Info)
 		}
-		c := candidate{kind: s.Kind, set: s.Set, bytes: s.Bytes(), files: s.files}
-		out = append(out, c)
+	}
+	if len(out) == 0 && len(possible) == 1 {
+		out = possible
 	}
 	for i := range out {
 		out[i].stereo = releaseparse.IsStereo(releaseparse.StereoName(out[i].files[0].Name()))
@@ -518,25 +589,31 @@ func (b *builder) nonVideoCandidates(files []*postedFile, hint nzb.NonVideoHint)
 	defer b.rel.infoMu.RUnlock()
 
 	if hint.ExplicitFile && hint.RawFile {
+		var selectable []*postedFile
+		for _, pf := range files {
+			if !pf.file.RepairOnly && (b.rel.targetFiles == nil || b.rel.targetFiles[pf]) {
+				selectable = append(selectable, pf)
+			}
+		}
 		if hint.ExactFile != "" {
-			names := make([]string, len(files))
-			for i, pf := range files {
+			names := make([]string, len(selectable))
+			for i, pf := range selectable {
 				names[i] = pf.file.Name
 			}
 			if idx, ok, _ := nzb.MatchPathIndex(names, hint.ExactFile); ok {
-				pf := files[idx]
+				pf := selectable[idx]
 				return []candidate{{kind: pf.file.Info.Kind, files: []*postedFile{pf}, bytes: pf.file.Bytes(), rawNonVideo: true, matchRank: 3}}
 			}
-			origNames := make([]string, len(files))
-			for i, pf := range files {
+			origNames := make([]string, len(selectable))
+			for i, pf := range selectable {
 				origNames[i] = pf.file.OriginalName()
 			}
 			if idx, ok, _ := nzb.MatchPathIndex(origNames, hint.ExactFile); ok {
-				pf := files[idx]
+				pf := selectable[idx]
 				return []candidate{{kind: pf.file.Info.Kind, files: []*postedFile{pf}, bytes: pf.file.Bytes(), rawNonVideo: true, matchRank: 3}}
 			}
 		}
-		for _, pf := range files {
+		for _, pf := range selectable {
 			if pf.file.Info.Kind == nzb.KindPar2 {
 				continue
 			}
@@ -865,6 +942,7 @@ func (r *fileReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 	}
 	n, err := r.b.e.readFile(r.ctx, r.b.rel, r.pf, want, off, r.prio, r.b.fo)
+	core.NoteSourceBytesRead(r.ctx, n)
 	if err == nil && n < len(p) {
 		err = io.EOF
 	}

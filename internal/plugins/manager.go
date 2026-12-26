@@ -40,12 +40,13 @@ import (
 // Backends are the Ether services host calls end in. Any may be nil; the
 // matching host call then returns ErrUnavailable. App wiring fills them.
 type Backends struct {
-	CatalogSearch  func(ctx context.Context, query string, limit, offset int) (json.RawMessage, error)
-	LocalNFOMatch  func(ctx context.Context, r io.Reader, kind string, showID int64) (*LocalNFOMatch, error)
-	CatalogGet     func(ctx context.Context, id string) (json.RawMessage, error)
-	ViewerHistory  func(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error)
-	OwnItemHistory func(ctx context.Context, pluginID string, viewerID int64, limit, offset int) (json.RawMessage, error)
-	ViewerNames    func(ctx context.Context, ids []int64) (json.RawMessage, error)
+	CatalogSearch   func(ctx context.Context, query string, limit, offset int) (json.RawMessage, error)
+	LocalNFOMatch   func(ctx context.Context, r io.Reader, kind string, showID int64) (*LocalNFOMatch, error)
+	CatalogGet      func(ctx context.Context, id string) (json.RawMessage, error)
+	IdentifyListing func(context.Context, string, []ListedMediaFile, []string) (any, error)
+	ViewerHistory   func(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error)
+	OwnItemHistory  func(ctx context.Context, pluginID string, viewerID int64, limit, offset int) (json.RawMessage, error)
+	ViewerNames     func(ctx context.Context, ids []int64) (json.RawMessage, error)
 	// SetWatchState applies a watch-state write and returns its inverse
 	// (the previous state) for the journal.
 	SetWatchState func(ctx context.Context, pluginID string, viewerID int64, titleID string, watched bool) (previous bool, err error)
@@ -92,7 +93,9 @@ type Backends struct {
 	// items for one viewer and returns the Ether stream URL (spec §6.5).
 	StreamURL        func(ctx context.Context, pluginID string, viewerID int64, itemRef string) (string, error)
 	StreamPartURL    func(ctx context.Context, pluginID string, viewerID int64, itemRef string, partIndex *int) (string, error)
+	ReportPlayback   func(ctx context.Context, pluginID string, viewerID int64, report FrontendPlaybackReport) error
 	StreamURLOptions func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts StreamURLOptions) (string, error)
+	ArtURL           func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts ArtURLOptions) (string, error)
 	// ResolveBadgeTitles maps (type, tmdb, imdb) refs to local canonical rating keys (#594).
 	ResolveBadgeTitles func(ctx context.Context, refs []BadgeTitleRef) ([]string, error)
 	// AIComplete runs one completion on the owner's configured language model (#669).
@@ -137,7 +140,7 @@ type Deps struct {
 	// FetchClient fetches manifests and artifacts; nil builds one from
 	// safefetch and egress CapPlugins. Tests inject an httptest client.
 	FetchClient   *http.Client
-	IsIndexerHost func(string) bool
+	IsIndexerHost func(host, port string) bool
 	// CheckPackage runs the conformance kit during install previews.
 	CheckPackage func(context.Context, []byte, map[string][]byte) error
 	Backends     Backends
@@ -146,7 +149,9 @@ type Deps struct {
 
 // Manager is the plugin host. It is safe for concurrent use.
 type Manager struct {
-	shareRequests shareRequestLimiter
+	tcpConnections map[string]int        // guarded by mu
+	tcpBudgets     map[string]*tcpBudget // guarded by mu
+	shareRequests  shareRequestLimiter
 
 	globalSearch        sync.Map     // plugin ID to globalSearchDecision
 	storageMu           sync.RWMutex // coordinates durable writes with uninstall
@@ -164,30 +169,32 @@ type Manager struct {
 	remoteHashMu       sync.Mutex
 	remoteHashes       map[string]*remoteHashWork
 	// relay holds the add-on settings pages open in the console.
-	relay          *addonRelay
-	relayOnce      sync.Once
-	iconRaster     *artwork.SVGRasterizer
-	store          *storage
-	deps           Deps
-	log            *slog.Logger
-	now            func() time.Time
-	client         *http.Client
-	fetchHosts     *fetchHostLimiter
-	mu             sync.Mutex
-	sidecarState   SidecarState
-	catalogue      Catalogue
-	fatories       map[string]RuntimeFactory
-	busOrigin      string
-	runtimes       map[string]Runtime
-	runtimeRecords map[string]runtimeRecord
-	installed      installedState
-	installHooks   []func(ctx context.Context, r Record)
-	removeHooks    []func(context.Context, string)
-	uninstallHooks []func(context.Context, string)
-	syncHooks      []func(ctx context.Context, r Record)
-	eventSubs      map[string]map[string]Record
-	feedLogs       sync.Map // feed key -> *faillog.Tracker
-	notifyLocks    sync.Map // plugin id -> *sync.Mutex
+	relay            *addonRelay
+	relayOnce        sync.Once
+	iconRaster       *artwork.SVGRasterizer
+	store            *storage
+	deps             Deps
+	log              *slog.Logger
+	now              func() time.Time
+	client           *http.Client
+	fetchHosts       *fetchHostLimiter
+	sourceNZBPlugins fetchHostLimiter
+	sourceNZBGlobal  chan struct{}
+	mu               sync.Mutex
+	sidecarState     SidecarState
+	catalogue        Catalogue
+	fatories         map[string]RuntimeFactory
+	busOrigin        string
+	runtimes         map[string]Runtime
+	runtimeRecords   map[string]runtimeRecord
+	installed        installedState
+	installHooks     []func(ctx context.Context, r Record)
+	removeHooks      []func(context.Context, string)
+	uninstallHooks   []func(context.Context, string)
+	syncHooks        []func(ctx context.Context, r Record)
+	eventSubs        map[string]map[string]Record
+	feedLogs         sync.Map // feed key -> *faillog.Tracker
+	notifyLocks      sync.Map // plugin id -> *sync.Mutex
 
 	connectionEndpoint func(Record) string
 
@@ -320,8 +327,10 @@ func New(deps Deps) (*Manager, error) {
 		iconRaster:   artwork.NewSVGRasterizer(),
 		store:        &storage{db: deps.DB, sealer: deps.Sealer, now: now}, deps: deps,
 		log: log, now: now, client: client,
-		fetchHosts: newFetchHostLimiter(DefaultMaxFetchPerHost),
-		fatories:   map[string]RuntimeFactory{}, runtimes: map[string]Runtime{}, runtimeRecords: map[string]runtimeRecord{}, warming: map[string]bool{}, shadow: map[string]bool{},
+		fetchHosts:       newFetchHostLimiter(DefaultMaxFetchPerHost),
+		sourceNZBPlugins: fetchHostLimiter{limit: maxSourceNZBsPerPlugin},
+		sourceNZBGlobal:  make(chan struct{}, maxSourceNZBsGlobal),
+		fatories:         map[string]RuntimeFactory{}, runtimes: map[string]Runtime{}, runtimeRecords: map[string]runtimeRecord{}, warming: map[string]bool{}, shadow: map[string]bool{},
 		eventSubs:         map[string]map[string]Record{},
 		nextRun:           map[string]time.Time{},
 		scheduleInFlight:  map[string]*scheduleFlight{},
@@ -337,12 +346,16 @@ func New(deps Deps) (*Manager, error) {
 		aiSearchCache:     map[string]map[string]aiSearchCacheEntry{},
 		aiSearchInflight:  map[string]*aiSearchFlight{},
 	}
-	// Bound staleness if a shared database write comes from an older node or
-	// its notification is lost. A healthy cluster invalidates immediately.
-	if deps.Bus != nil || store.DialectOf(deps.DB) == store.Postgres {
+	// PostgreSQL commits notify readers of registry and settings changes,
+	// including writes from older nodes. The bus also invalidates on reconnect.
+	// Other shared buses keep the expiry fallback for missed notifications.
+	if deps.Bus != nil && store.DialectOf(deps.DB) != store.Postgres {
 		m.store.settingsCacheTTL = 5 * time.Second
-		m.store.hostAccessCacheTTL = m.store.settingsCacheTTL
 	}
+	if deps.Bus != nil || store.DialectOf(deps.DB) == store.Postgres {
+		m.store.hostAccessCacheTTL = 5 * time.Second
+	}
+	m.store.installed = clusterbus.NewSnapshot[installedRows](nil, "", m.store.settingsCacheTTL)
 	if deps.Bus != nil {
 		m.store.publishHostAccessChange = func(ctx context.Context) {
 			if err := publishHostAccessChange(ctx, deps.Bus, m.busOrigin); err != nil {
@@ -437,11 +450,18 @@ func (m *Manager) isLeader() bool {
 	return m.deps.IsLeader()
 }
 
-const pluginSettingsInvalidation = "invalidate:plugin-settings"
+const (
+	pluginSettingsInvalidation      = "invalidate:plugin-settings"
+	pluginSettingsStoreInvalidation = "invalidate:plugin-settings-store"
+)
 
 // List returns every installed plugin.
 func (m *Manager) List(ctx context.Context) ([]Record, error) {
-	records, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:list:%p", m), func() ([]Record, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	revision := m.store.hostAccessRevision.Load()
+	records, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:list:%p:%d", m, revision), func() ([]Record, error) {
 		return m.store.list(ctx)
 	})
 	records = slices.Clone(records)
@@ -453,15 +473,45 @@ func (m *Manager) List(ctx context.Context) ([]Record, error) {
 
 // Get returns one installed plugin.
 func (m *Manager) Get(ctx context.Context, id string) (Record, error) {
-	r, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:record:%p:%s", m, id), func() (Record, error) {
-		return m.store.record(ctx, id)
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	revision := m.store.hostAccessRevision.Load()
+	r, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:record:%p:%d:%s", m, revision, id), func() (Record, error) {
+		return m.store.cachedRecord(ctx, id)
 	})
 	return m.effectiveRecord(r), err
 }
 
+// IndexerActivityName returns the name used by the daily indexer stats.
+// Read only the public fields so this lookup never migrates stored credentials.
+func (m *Manager) IndexerActivityName(ctx context.Context, id string) (string, error) {
+	var name string
+	var raw []byte
+	err := m.store.db.QueryRowContext(ctx, `SELECT name, manifest FROM plugins_installed WHERE id=?`, id).Scan(&name, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	var manifest Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return "", err
+	}
+	if manifest.Ether == nil || manifest.Ether.Contributes.Source == nil ||
+		manifest.Ether.Contributes.Source.Class != "indexer" || manifest.HasResource("stream") {
+		return "", ErrNotFound
+	}
+	if name == "" {
+		name = config.PluginIndexerID(id)
+	}
+	return name, nil
+}
+
 // HealthOf returns one plugin's health record.
 func (m *Manager) HealthOf(ctx context.Context, id string) (Health, error) {
-	r, err := m.store.record(ctx, id)
+	r, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return Health{}, err
 	}
@@ -474,7 +524,7 @@ func (m *Manager) HealthOf(ctx context.Context, id string) (Health, error) {
 
 // GrantsOf returns one plugin's grants.
 func (m *Manager) GrantsOf(ctx context.Context, id string) (Grants, error) {
-	if _, err := m.store.record(ctx, id); err != nil {
+	if _, err := m.store.cachedRecord(ctx, id); err != nil {
 		return Grants{}, err
 	}
 	return m.store.grants(ctx, id)
@@ -543,6 +593,29 @@ func (m *Manager) ResolveText(ctx context.Context, plugin, key, locale string) (
 	return "", false
 }
 
+// EnglishTextByPlugin loads only the English strings for the requested plugins.
+func (m *Manager) EnglishTextByPlugin(ctx context.Context, ids []string) (map[string]map[string]string, error) {
+	out := make(map[string]map[string]string)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	docs, err := m.store.settingsSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		doc, ok := docs[id]
+		if !ok {
+			continue
+		}
+		var text map[string]map[string]string
+		if json.Unmarshal([]byte(doc.strings), &text) == nil {
+			out[id] = text["en"]
+		}
+	}
+	return out, nil
+}
+
 // --- runtime plumbing ---
 
 func (m *Manager) runtimeFor(ctx context.Context, r Record) (Runtime, error) {
@@ -551,6 +624,9 @@ func (m *Manager) runtimeFor(ctx context.Context, r Record) (Runtime, error) {
 }
 
 func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, uint64, error) {
+	if core.KeepWork(ctx) && m.UsesTunnel(r) {
+		return nil, 0, core.ErrSourceUnavailable
+	}
 	if err := m.requireRuntimeAllowed(r.Manifest); err != nil {
 		return nil, 0, err
 	}
@@ -580,6 +656,26 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 	if err != nil {
 		return nil, 0, err
 	}
+	if hosted, ok := rt.(*hostedRuntime); ok {
+		hosted.p.SetKeepSettings(func(ctx context.Context, leased bool) (wasm.Request, error) {
+			// An emptied document still replaces what an earlier lease saw.
+			settings, err := m.mergedSettings(ctx, r.ID)
+			if err != nil || len(settings) == 0 && !leased {
+				return wasm.Request{}, err
+			}
+			req, err := settingsDeliveryRequest(r.ID, settings)
+			return wasm.Request{HostAPIVersion: HostedAPIVersion, Method: req.Method, Path: req.Path, Body: req.Body}, err
+		}, func(resp wasm.Response) error {
+			return configureAccepted(Response{Status: resp.Status, Body: resp.Body})
+		})
+	}
+	// Never publish a Keep-opened runtime with only its background
+	// instance configured. Play can still open its own runtime concurrently.
+	if core.KeepWork(ctx) {
+		initCtx, cancel := context.WithTimeout(context.Background(), DeadlineFor("/ether/configure"))
+		m.deliverSettings(withSourceEgress(initCtx, r.Manifest), r.ID, rt)
+		cancel()
+	}
 	m.mu.Lock()
 	if epoch != m.runtimeEpoch[r.ID] || m.runtimeReplacing[r.ID] {
 		m.mu.Unlock()
@@ -598,7 +694,9 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 	}
 	m.runtimeManifests[r.ID] = r.Manifest
 	m.mu.Unlock()
-	m.deliverSettings(ctx, r.ID, rt)
+	if !core.KeepWork(ctx) {
+		m.deliverSettings(withSourceEgress(ctx, r.Manifest), r.ID, rt)
+	}
 	return rt, epoch, nil
 }
 
@@ -623,11 +721,7 @@ func (m *Manager) deliverSettings(ctx context.Context, pluginID string, rt Runti
 	defer cancel()
 	resp, err := rt.Call(cctx, req)
 	if err == nil {
-		var fields map[string]string
-		fields, err = configureResponse(resp)
-		if len(fields) != 0 {
-			err = errors.New("plugin rejected stored settings")
-		}
+		err = configureAccepted(resp)
 	}
 	if err != nil {
 		m.log.Warn("plugins: deliver settings to new runtime", "plugin", pluginID)
@@ -661,11 +755,11 @@ func (m *Manager) CallStream(ctx context.Context, pluginID string, req Request) 
 	if req.Path == "/ether/subtitles/download" || strings.HasPrefix(req.Path, signInPrefix) {
 		return Response{Status: http.StatusForbidden}, nil, ErrPermissionDenied
 	}
-	r, err := m.store.record(ctx, pluginID)
+	r, err := m.store.cachedRecord(ctx, pluginID)
 	if err != nil {
 		return Response{}, nil, err
 	}
-	if !m.effectiveRecord(r).Enabled {
+	if !m.effectiveRecord(r).Enabled || !r.Manifest.roleAllowsCall(req.Path) {
 		return Response{}, nil, ErrDisabled
 	}
 	rt, err := m.runtimeFor(ctx, r)
@@ -728,23 +822,25 @@ func (m *Manager) beginRuntimeReplacement(id string) bool {
 	return true
 }
 
-func (m *Manager) finishRuntimeReplacement(ctx context.Context, id string, committed bool) {
+func (m *Manager) finishRuntimeReplacement(ctx context.Context, id string, committed bool, replacement *Record) []string {
 	m.mu.Lock()
 	if !committed {
 		delete(m.runtimeReplacing, id)
 		m.mu.Unlock()
-		return
+		return nil
 	}
 	m.store.invalidateSettings()
 	runtimes := m.detachRuntimesLocked(id)
 	m.mu.Unlock()
+	retry := m.stopActionJobs(id, replacement)
 	if m.store.publishSettingsChange != nil {
 		m.store.publishSettingsChange(ctx)
 	}
-	m.finishRuntimeClose(id, runtimes)
+	m.closeDetachedRuntimes(id, runtimes)
 	m.mu.Lock()
 	delete(m.runtimeReplacing, id)
 	m.mu.Unlock()
+	return retry
 }
 
 func (m *Manager) closeRuntime(id string) {
@@ -770,6 +866,10 @@ func (m *Manager) detachRuntimesLocked(id string) [2]Runtime {
 
 func (m *Manager) finishRuntimeClose(id string, runtimes [2]Runtime) {
 	m.cancelActionJobs(id)
+	m.closeDetachedRuntimes(id, runtimes)
+}
+
+func (m *Manager) closeDetachedRuntimes(id string, runtimes [2]Runtime) {
 	m.cancelRemoteHashes(id)
 	for _, r := range runtimes {
 		if r != nil {
@@ -840,10 +940,33 @@ func (m *Manager) RedactDiagnostic(ctx context.Context, pluginID, text string) s
 	return m.store.redactKnown(ctx, pluginID, text)
 }
 
+func withSourceEgress(ctx context.Context, man Manifest) context.Context {
+	e := man.EffectiveEther()
+	if man.Ether == nil || e.Contributes.Source == nil {
+		return ctx
+	}
+	switch e.Contributes.Source.Class {
+	case "debrid":
+		return egress.WithPluginSourceRoute(ctx, egress.CapDebrid)
+	case "usenet":
+		return egress.WithPluginSourceRoute(ctx, egress.CapUsenet)
+	case "indexer":
+		return egress.WithPluginSourceRoute(ctx, egress.CapIndexers)
+	default:
+		return ctx
+	}
+}
+
 // callOnce makes one call to a plugin through its runtime, records it in the
 // inspector ring (secrets redacted) and feeds failures into health.
 // Adapters (WS9) call plugins only through here.
 func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (Response, error) {
+	if req.Path == byteSourceReadPath {
+		session, _ := ctx.Value(byteSourceContextKey{}).(*byteSourceSession)
+		if session == nil || session.plugin != pluginID || req.Method != "POST" || localLaunchPrefetch(ctx) {
+			return Response{}, ErrPermissionDenied
+		}
+	}
 	privateSignIn := strings.HasPrefix(req.Path, signInPrefix)
 	if privateSignIn && (ctx.Value(signInCallKey{}) != true || req.Method != http.MethodPost) {
 		return Response{}, ErrPermissionDenied
@@ -867,12 +990,22 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	m.mu.Lock()
 	recordEpoch := m.runtimeEpoch[pluginID]
 	m.mu.Unlock()
-	r, err := m.store.record(ctx, pluginID)
+	r, err := m.store.cachedRecord(ctx, pluginID)
 	if err != nil {
 		return Response{}, err
 	}
+	if core.KeepWork(ctx) && m.UsesTunnel(r) {
+		return Response{}, core.ErrSourceUnavailable
+	}
 	if !m.effectiveRecord(r).Enabled {
 		return Response{}, ErrDisabled
+	}
+	if !r.Manifest.roleAllowsCall(req.Path) {
+		return Response{}, ErrDisabled
+	}
+	if r.Manifest.Ether != nil && r.Manifest.Ether.Kind == KindContent &&
+		SourceCallbackPath(req.Path) && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
+		ctx = WithDeferredCallRecords(ctx)
 	}
 	if privateSignIn && (r.Shadow || !r.Manifest.HasCapability(CapSignIn)) {
 		return Response{}, ErrPermissionDenied
@@ -963,7 +1096,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			Body: truncate(cleanRouteDiagnostic(message, nil), 2048)}
 		m.recordCall(ctx, CallRecord{Plugin: pluginID, Route: failure.Route, Method: req.Method,
 			MS: m.now().Sub(start).Milliseconds(), Error: failure.Error(), Failure: failure})
-		m.recordFailure(ctx, pluginID, "runtime unavailable: "+message, false)
+		if !core.KeepWork(ctx) {
+			m.recordFailure(ctx, pluginID, "runtime unavailable: "+message, false)
+		}
 		if message != err.Error() {
 			err = errors.New(message)
 		}
@@ -987,15 +1122,42 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	if _, hosted := rt.(*hostedRuntime); hosted && wasm.ResolvePoolPath(req.Path) {
 		callTimeout = 2 * deadline
 	}
+	path, _, _ := strings.Cut(req.Path, "?")
+	switch {
+	case strings.HasPrefix(path, "/ether/debrid/"):
+		vctx = egress.WithPluginSourceRoute(vctx, egress.CapDebrid)
+	case strings.HasPrefix(path, "/ether/metadata/"), strings.HasPrefix(path, "/ether/subtitles/"), strings.HasPrefix(path, "/ether/markers/"):
+		vctx = egress.WithPluginSourceRoute(vctx, egress.CapMetadata)
+	case r.Manifest.Ether != nil && r.Manifest.Ether.Kind == KindContent && !SourceCallbackPath(path) && path != "/ether/source/file-coverage":
+		// The source role does not change the catalogue's network policy.
+	default:
+		// Source plugins may contact their providers from health and
+		// scheduled maintenance handlers as well as from playback routes.
+		vctx = withSourceEgress(vctx, r.Manifest)
+	}
 	cctx, cancel := context.WithTimeout(withCallSearchQuery(withCallPath(vctx, req.Path), searchQuery), callTimeout)
 	defer cancel()
 	releaseClient := m.trackRemoteClientCall(r.Manifest, req.Path)
 	defer releaseClient()
+	req.SourceConsumer = r.Manifest.Ether != nil && r.Manifest.HasCapability(CapStreamSource) &&
+		normLevel(r.Manifest.Ether.Permissions.Sources) != "none"
+	if req.SourceConsumer {
+		attach := ResolveCallback(cctx)
+		cctx = WithResolveCallback(cctx, func(callbackCtx context.Context) context.Context {
+			if attach != nil {
+				callbackCtx = attach(callbackCtx)
+			}
+			return WithCallContext(callbackCtx, path, "")
+		})
+	}
 	resp, err := rt.Call(cctx, req)
 	if sensitiveCallErr != nil {
 		// Plugins may echo input in a diagnostic. Keep only status and timing.
 		m.recordCall(ctx, CallRecord{Plugin: pluginID, Route: req.Path, Method: req.Method, Status: resp.Status, MS: m.now().Sub(start).Milliseconds()})
-		if err != nil || cctx.Err() != nil {
+		m.mu.Lock()
+		current := m.runtimeEpoch[pluginID] == epoch && !m.runtimeReplacing[pluginID]
+		m.mu.Unlock()
+		if err != nil || cctx.Err() != nil || !current {
 			return Response{}, sensitiveCallErr
 		}
 		return Response{Status: resp.Status, Body: resp.Body}, nil
@@ -1010,7 +1172,8 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	ms := m.now().Sub(start).Milliseconds()
 	rec := CallRecord{Plugin: pluginID, Route: req.Path, Method: req.Method, Status: resp.Status, MS: ms}
-	private := req.Path == "/ether/source/file-coverage" || req.Path == "/ether/notify" || req.Path == "/ether/configure" || strings.HasPrefix(req.Path, "/subtitles/") || strings.HasPrefix(req.Path, "/ether/nzb/")
+	byteRead := req.Path == byteSourceReadPath
+	private := byteRead || req.Path == "/ether/source/file-coverage" || req.Path == "/ether/notify" || req.Path == "/ether/configure" || strings.HasPrefix(req.Path, "/subtitles/") || strings.HasPrefix(req.Path, "/ether/nzb/")
 	if !private {
 		rec.Request = redact(redactJSON(req.Body))
 		if len(rec.Request) > diagnosticBodyLimit {
@@ -1066,7 +1229,7 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		}
 		rec.Error = m.store.redactKnown(ctx, pluginID, err.Error())
 		m.recordCall(ctx, rec)
-		if !wasm.OptionalCallPath(req.Path) {
+		if !core.KeepWork(ctx) && !wasm.OptionalCallPath(req.Path) {
 			m.recordTimeout(ctx, pluginID, rec.Error)
 		}
 		if rec.Error != err.Error() {
@@ -1097,8 +1260,10 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		m.recordCall(ctx, rec)
 		// Crash policy: drop the runtime for this epoch so the next call
 		// restarts it without disturbing a newer runtime.
-		m.closeRuntimeAtEpoch(pluginID, epoch)
-		m.recordFailure(ctx, pluginID, rec.Error, true)
+		if !core.KeepWork(ctx) {
+			m.closeRuntimeAtEpoch(pluginID, epoch)
+			m.recordFailure(ctx, pluginID, rec.Error, true)
+		}
 		if rec.Error != err.Error() {
 			err = errors.New(rec.Error)
 		}
@@ -1108,7 +1273,13 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		resp.Status = http.StatusOK
 		rec.Status = resp.Status
 	}
-	rec.Failure = DiagnoseRouteResponse(req.Path, resp, m.now(), redact)
+	if byteRead {
+		diagnostic := resp
+		diagnostic.Body = nil
+		rec.Failure = DiagnoseRouteResponse(req.Path, diagnostic, m.now(), nil)
+	} else {
+		rec.Failure = DiagnoseRouteResponse(req.Path, resp, m.now(), redact)
+	}
 	if private && rec.Failure != nil {
 		rec.Failure.Body = ""
 		rec.Failure.Message = ""
@@ -1129,6 +1300,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	resp.Failure = rec.Failure
 	m.recordCall(ctx, rec)
+	if core.KeepWork(ctx) {
+		return resp, nil
+	}
 	if rec.Failure.IsRetryable() {
 		m.recordUnhealthy(ctx, pluginID, rec.Failure.Error(), false, max(time.Second, rec.Failure.RetryAfter()))
 	}
@@ -1413,6 +1587,19 @@ func (m *Manager) SetSidecarState(f SidecarState) {
 	m.mu.Unlock()
 }
 
+// UsesTunnel uses the remote factory's endpoint selection even when the
+// sidecar is disconnected.
+func (m *Manager) UsesTunnel(r Record) bool {
+	m.mu.Lock()
+	f := m.sidecarState
+	m.mu.Unlock()
+	if f == nil {
+		return false
+	}
+	needs, _ := f(r)
+	return needs
+}
+
 // SetConnectionEndpoint installs the remote runtime's display origin lookup.
 func (m *Manager) SetConnectionEndpoint(f func(Record) string) {
 	m.mu.Lock()
@@ -1549,13 +1736,18 @@ func (m *Manager) recordOK(ctx context.Context, pluginID string) {
 	}
 	wasDegraded := h.Status == "error" || h.Status == "attention"
 	now := m.now()
+	stored := h
 	okUnlessSkipping(&h)
 	h.LastOK = now
 	// A successful call is recovery: failures must be consecutive to count
 	// toward auto-disable, and the backoff restarts from its base.
 	h.Failures = nil
 	h.NextRetry = time.Time{}
-	_ = m.store.putHealth(ctx, pluginID, h)
+	// Every successful call lands here: store only a change, or a last
+	// good time grown older than healthOKRefresh.
+	if !sameHealth(stored, h) || stored.LastOK.IsZero() || now.Sub(stored.LastOK) >= healthOKRefresh {
+		_ = m.store.putHealth(ctx, pluginID, h)
+	}
 	if m.failing == nil {
 		m.failing = map[string]bool{}
 	}
@@ -1575,12 +1767,21 @@ func (m *Manager) recordOK(ctx context.Context, pluginID string) {
 // notice (SPEC WS12, §10). It returns true when an installed plugin was
 // newly disabled or updated with the revocation reason.
 func (m *Manager) Revoke(ctx context.Context, id, reason string) (bool, error) {
+	return m.RevokeMarketplace(ctx, id, reason, nil)
+}
+
+// RevokeMarketplace applies a revocation only while the installed record
+// belongs to its publisher.
+func (m *Manager) RevokeMarketplace(ctx context.Context, id, reason string, applies func(Record) bool) (bool, error) {
 	r, err := m.store.record(ctx, id)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if applies != nil && !applies(r) {
+		return false, nil
 	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -1589,12 +1790,19 @@ func (m *Manager) Revoke(ctx context.Context, id, reason string) (bool, error) {
 	healthReason := "Revoked: " + reason
 	h, _ := m.store.health(ctx, id)
 	if !r.Enabled && h.Status == "disabled" && h.Reason == healthReason {
+		m.closeRuntime(id)
 		return false, nil
 	}
-	r.Enabled = false
-	if err := m.store.upsert(ctx, r); err != nil {
+	res, err := m.store.db.ExecContext(ctx, `UPDATE plugins_installed SET enabled=0, updated_at=?
+ WHERE id=? AND package_revision=? AND marketplace_id=?`, m.now().Unix(), id, r.packageRevision, r.MarketplaceID)
+	if err != nil {
 		return false, err
 	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	m.store.hostAccessChanged(ctx)
+	m.closeRuntime(id)
 	h.Status = "disabled"
 	h.Reason = healthReason
 	h.LastError = reason
@@ -1624,7 +1832,7 @@ func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error
 			return err
 		}
 		if cat := m.getCatalogue(); cat != nil {
-			if _, cerr := cat.Resolve(ctx, id, ""); errors.Is(cerr, ErrRevoked) {
+			if _, cerr := resolveMarketplace(ctx, cat, id, "", r.MarketplaceID, true); errors.Is(cerr, ErrRevoked) {
 				return cerr
 			}
 		}
@@ -1647,6 +1855,9 @@ func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error
 		}
 		m.failing[id] = h.Status == "error"
 		m.healthMu.Unlock()
+	}
+	if !enabled {
+		m.closeRuntime(id)
 	}
 	m.broadcast(ctx)
 	if enabled {
@@ -1672,6 +1883,9 @@ func (m *Manager) SetRoles(ctx context.Context, id string, off []Capability) (Re
 	r, err := m.store.record(ctx, id)
 	if err != nil {
 		return Record{}, err
+	}
+	if r.rolesManaged {
+		return Record{}, &ValidationError{[]FieldError{{"roles", "Roles are set by the server environment."}}}
 	}
 	offered := map[Capability]bool{}
 	for _, c := range r.Manifest.AddonRoles() {
@@ -1702,8 +1916,8 @@ func (m *Manager) SetRoles(ctx context.Context, id string, off []Capability) (Re
 	if err != nil {
 		return Record{}, err
 	}
-	m.broadcast(ctx)
-	return saved, nil
+	m.broadcast(ctx, id)
+	return m.effectiveRecord(saved), nil
 }
 
 // SetShadow turns shadow mode on or off.
@@ -1715,6 +1929,9 @@ func (m *Manager) SetShadow(ctx context.Context, id string, shadow bool) error {
 	r.Shadow = shadow
 	if err := m.store.upsert(ctx, r); err != nil {
 		return err
+	}
+	if shadow {
+		m.closeHostedTCPScopes(id)
 	}
 	m.broadcast(ctx)
 	return nil

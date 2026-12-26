@@ -125,7 +125,11 @@ export function SourceEditor({
       {source.kind === "titles" && pickedSort && (
         <p className="mt-2 text-xs text-fg-muted">
           {t("Shown sorted by {sort}. Choose Your order to keep this order.", { sort: pickedSort })}{" "}
-          <button type="button" className="text-primary underline" onClick={onUsePickedOrder}>
+          <button
+            type="button"
+            className="text-primary underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
+            onClick={onUsePickedOrder}
+          >
             {t("Your order")}
           </button>
         </p>
@@ -204,7 +208,7 @@ function SourceBody({
               }))}
             />
           ) : null}
-          <div className="min-w-48 flex-1">
+          <div className="w-full min-w-0 sm:w-auto sm:min-w-48 sm:flex-1">
             <SearchSelect
               value={String(source.list ?? "")}
               onChange={(v) => v && set({ list: v })}
@@ -418,7 +422,7 @@ function ParamInput({
   }
   if (field.kind === "bool") {
     return (
-      <label className="flex items-center gap-2 text-sm text-fg">
+      <label className="flex items-center gap-2 text-sm text-fg max-md:min-h-10">
         <input
           type="checkbox"
           checked={value === true || value === "true"}
@@ -497,7 +501,7 @@ function DiscoverParams({
                   delete n[key];
                   onChange(n);
                 }}
-                className="rounded-full p-0.5 hover:bg-surface-hover"
+                className="rounded-full p-0.5 hover:bg-surface-hover max-md:inline-flex max-md:size-10 max-md:items-center max-md:justify-center"
               >
                 <X size={11} />
               </button>
@@ -513,7 +517,7 @@ function DiscoverParams({
         </p>
       )}
       <form
-        className="flex gap-2"
+        className="flex flex-wrap gap-2 sm:flex-nowrap"
         onSubmit={(e) => {
           e.preventDefault();
           if (k.trim() && v.trim()) {
@@ -528,14 +532,14 @@ function DiscoverParams({
           onChange={(e) => setK(e.currentTarget.value)}
           placeholder={t("parameter")}
           aria-label={t("{label} parameter name", { label })}
-          className="font-mono text-xs"
+          className="min-w-0 flex-1 font-mono text-xs"
         />
         <Input
           value={v}
           onChange={(e) => setV(e.currentTarget.value)}
           placeholder={t("value")}
           aria-label={t("{label} parameter value", { label })}
-          className="font-mono text-xs"
+          className="min-w-0 flex-1 font-mono text-xs"
         />
         <Button
           type="submit"
@@ -633,7 +637,7 @@ function PickedRow({
   const card = hint ?? loaded;
   const name = card?.title ?? t("Title {id}", { id: keyId });
   return (
-    <div className="flex items-center gap-2 rounded-md border border-border-subtle bg-bg-subtle p-1.5">
+    <div className="flex flex-wrap items-center gap-2 rounded-md border border-border-subtle bg-bg-subtle p-1.5 sm:flex-nowrap">
       <DragHandle handle={handle} label={t("Reorder {name}", { name })} />
       <span className="w-5 text-right text-xs tabular-nums text-fg-subtle">{index + 1}</span>
       <Artwork
@@ -649,38 +653,40 @@ function PickedRow({
           <span className="block truncate text-xs text-fg-muted">{titleSubtitle(card)}</span>
         ) : null}
       </span>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        className="size-7"
-        onClick={onUp}
-        disabled={first}
-        aria-label={t("Move {name} up", { name })}
-      >
-        <ArrowUp size={14} />
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        className="size-7"
-        onClick={onDown}
-        disabled={last}
-        aria-label={t("Move {name} down", { name })}
-      >
-        <ArrowDown size={14} />
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        className="size-7 hover:text-danger"
-        onClick={onRemove}
-        aria-label={t("Remove {name}", { name })}
-      >
-        <X size={14} />
-      </Button>
+      <div className="flex items-center gap-1 max-sm:w-full max-sm:justify-end sm:contents">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7"
+          onClick={onUp}
+          disabled={first}
+          aria-label={t("Move {name} up", { name })}
+        >
+          <ArrowUp size={14} />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7"
+          onClick={onDown}
+          disabled={last}
+          aria-label={t("Move {name} down", { name })}
+        >
+          <ArrowDown size={14} />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7 hover:text-danger"
+          onClick={onRemove}
+          aria-label={t("Remove {name}", { name })}
+        >
+          <X size={14} />
+        </Button>
+      </div>
     </div>
   );
 }

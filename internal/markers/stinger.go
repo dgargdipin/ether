@@ -1,6 +1,7 @@
 package markers
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"time"
@@ -236,4 +237,77 @@ func finalizeCredits(markers []Marker, stingers []Stinger, duration time.Duratio
 		markers[last].Final = true
 	}
 	return markers
+}
+
+// ChapterCreditsScene distinguishes named scenes and uses a generic indicator
+// for a structural match where the timing within the credits is uncertain.
+func ChapterCreditsScene(info core.MediaInfo) string {
+	if info.Estimated || info.Duration <= 0 {
+		return ""
+	}
+	scenes := StingersFromChapters(info)
+	if len(scenes) == 0 {
+		return ""
+	}
+	mid, post := false, false
+	for _, chapter := range info.Chapters {
+		c, ok := chapter.OnTimeline(info.Duration)
+		if !ok || c.Start < info.Duration/2 || !isStingerName(c.Title) {
+			continue
+		}
+		name := strings.ReplaceAll(normChapter(c.Title), " ", "")
+		mid = mid || strings.Contains(name, "midcredit")
+		post = post || strings.Contains(name, "postcredit") || strings.Contains(name, "aftercredit")
+	}
+	switch {
+	case mid && post:
+		return "both"
+	case mid:
+		return "mid"
+	case post:
+		return "post"
+	default:
+		return "unknown"
+	}
+}
+
+// CachedCreditsStart reads unsplit ranges without consulting remote providers
+// or applying playback skip preferences.
+func (s *Service) CachedCreditsStart(ctx context.Context, key core.RatingKey, info core.MediaInfo) (time.Duration, bool) {
+	ranges := chapterMarkers(info)
+	if enabled, _, _, _ := s.lookup(); enabled {
+		cached, _, _ := s.cached(ctx, key, info.Duration)
+		ranges = append(ranges, cached...)
+	}
+	start := info.Duration
+	for _, m := range ranges {
+		if at := time.Duration(m.StartMS) * time.Millisecond; m.Type == "credits" && at > 0 && at < start {
+			start = at
+		}
+	}
+	return start, start < info.Duration
+}
+
+// WarmPlayedCredits runs bounded detection for a movie that entered playback.
+func (s *Service) WarmPlayedCredits(key core.RatingKey, info core.MediaInfo, enabled func(context.Context) bool, streams func(context.Context) []core.StreamInfo, record func(context.Context, string)) {
+	if info.Estimated || info.Duration <= 0 || info.UnmappedEpisodeTimeline {
+		return
+	}
+	s.warm(key, info.Duration, "played-credits", func(ctx context.Context) {
+		if !enabled(ctx) {
+			return
+		}
+		if scene := ChapterCreditsScene(info); scene != "" {
+			record(ctx, scene)
+			return
+		}
+		start, ok := s.CachedCreditsStart(ctx, key, info)
+		if !ok || s.o.Dialogue == nil {
+			return
+		}
+		info.Streams = streams(ctx)
+		if cues, ok := s.o.Dialogue(ctx, key, info); ok && len(StingersFromDialogue(cues, start, info.Duration)) > 0 {
+			record(ctx, "unknown")
+		}
+	})
 }

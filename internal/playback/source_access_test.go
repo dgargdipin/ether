@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	_ "github.com/braedonsaunders/ether/internal/libraries"
+	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type accessTestSource struct {
@@ -325,5 +331,108 @@ func TestSourceHandleActiveBarrier(t *testing.T) {
 	var zero *SourceHandle
 	if zero.Active() || new(SourceHandle).Active() {
 		t.Fatal("zero handle active")
+	}
+}
+
+func TestSourceAccessCapturesLocalMediaSource(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := store.OpenTest(t)
+	svc, err := localmedia.New(db, localmedia.Options{
+		Now:   func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+		Yield: func(context.Context) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := svc.CreateRoot(ctx, 7, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := "Movies/Offload.2024.1080p.mkv"
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("local-folders-offload-bytes")
+	if err := os.WriteFile(full, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyChanges(ctx, root.ID, []localmedia.Change{{
+		Op:    localmedia.OpAdded,
+		Entry: localmedia.Entry{RelPath: rel, Size: int64(len(payload)), ModTime: time.Unix(10, 0), Kind: localmedia.KindVideo},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{{
+		RelPath:    rel,
+		Kind:       "movie",
+		Source:     "arr",
+		Candidates: []localmedia.Candidate{{TMDB: 603, Title: "The Matrix", Year: 1999, Kind: "movie"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	files, err := svc.ListFilesInDir(ctx, root.ID, "Movies")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("ListFilesInDir = %v %v", files, err)
+	}
+	guid := files[0].ReleaseGUID()
+	src, err := svc.OpenSourceGUID(ctx, guid, localmedia.ReleaseIDFor(guid))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := &Manager{}
+	life := newSourceLifetime(9, "plex", "device")
+	s := &session{id: "local-offload-id", ident: identity{userID: 9, key: core.MovieKey(603)}, sources: life}
+	rev := core.SourceRevision(&core.PlaySession{Key: s.ident.key, Source: src})
+	if rev == "" {
+		_ = src.Close()
+		t.Fatal("local-folders source returned empty SourceRevision")
+	}
+	g := &generation{
+		sess:        s,
+		src:         src,
+		token:       "local-token",
+		observation: core.PlaybackSourceObservation{Revision: rev},
+		tmap:        TimeMap{Size: src.Size()},
+	}
+	s.cur = g
+	m.sessions = map[string]*session{s.id: s}
+	a, err := NewSourceAccess(m, 2, 2)
+	if err != nil {
+		_ = src.Close()
+		t.Fatal(err)
+	}
+	ticket, err := m.reserveSourceOpen(life)
+	if err != nil {
+		_ = src.Close()
+		t.Fatal(err)
+	}
+	g.finishSource = func(err error) { ticket.physical(err); ticket.settle(err) }
+
+	h, err := a.Capture(ctx, 9, s.id, life, m.urlFor(g), rev)
+	if err != nil {
+		accessSeal(a, &SourceHandle{access: a, session: s, lifetime: life, generation: g})
+		t.Fatalf("Capture(local-folders source) failed: %v", err)
+	}
+	hold, _ := accessAcquire(t, h)
+	defer func() {
+		accessSeal(a, h)
+		hold.Release()
+		if n := a.Reconcile(); n != 0 {
+			t.Errorf("Reconcile() = %d, want 0", n)
+		}
+	}()
+
+	got := make([]byte, len(payload))
+	n, err := hold.Source.(core.ContextReaderAt).ReadAtContext(ctx, got, 0)
+	if err != nil || n != len(payload) || string(got) != string(payload) {
+		t.Fatalf("ReadAtContext = (%d, %q, %v), want (%d, %q, nil)", n, got, err, len(payload), payload)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if n, err := hold.Source.(core.ContextReaderAt).ReadAtContext(canceled, make([]byte, 4), 0); !errors.Is(err, context.Canceled) || n != 0 {
+		t.Fatalf("canceled ReadAtContext = (%d, %v), want (0, context.Canceled)", n, err)
 	}
 }

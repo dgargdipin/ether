@@ -212,3 +212,34 @@ func TestTitlePlaylistsMatchesAuthorizedDescendants(t *testing.T) {
 		}
 	}
 }
+
+func TestPlaylistAddRejectsExplicitPendingShowBeforeMutation(t *testing.T) {
+	v := &core.User{ID: 1}
+	ready, pending := core.ShowKey(601), core.ShowKey(602)
+	pk := core.PlaylistKey(4)
+	store := &storedPlaylists{list: core.Playlist{Key: pk, UserID: v.ID, Title: "Mine"}, removed: -1}
+	s := &Service{d: ServiceDeps{
+		Active: func(context.Context, int64) (*core.User, error) { return v, nil },
+		Get: func(_ context.Context, _ *core.User, key core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key, Type: core.TypeShow}, nil
+		},
+		Grandchildren: func(ctx context.Context, _ *core.User, key core.RatingKey) ([]core.Title, error) {
+			if !core.CompleteEpisodeList(ctx, key) {
+				t.Fatal("explicit show did not request a complete list")
+			}
+			if key == pending {
+				return nil, errors.Join(core.ErrNotAvailable, core.ErrDetailPending)
+			}
+			return []core.Title{{Key: core.EpisodeKey(key.TMDB(), 1, 1), ShowKey: key, Type: core.TypeEpisode}}, nil
+		},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 1, true }},
+		Playlists:  store,
+	}}
+	err := s.AddPlaylistItems(t.Context(), v, pk, []core.RatingKey{ready, pending})
+	if !errors.Is(err, core.ErrDetailPending) || !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("add returned %v, want retryable pending error", err)
+	}
+	if store.removed != -1 {
+		t.Fatal("playlist mutation ran after a pending show")
+	}
+}

@@ -274,6 +274,14 @@ globalThis.ether = (() => {
     secret: { get: (n) => call("secret.get", [n]),
               set: (n, v, ttlSec) => call("secret.set", ttlSec === undefined ? [n, v] : [n, v, ttlSec]),
               delete: (n) => call("secret.delete", [n]) },
+    tcp: {
+      dial: (address, tls) => call("tcp.dial", [address, tls === true]),
+      startTLS: (id) => call("tcp.startTLS", [id]),
+      read: (id, size) => call("tcp.read", [id, size]),
+      write: (id, base64) => call("tcp.write", [id, base64]),
+      deadlines: (id, readMs, writeMs) => call("tcp.deadlines", [id, readMs, writeMs]),
+      close: (id) => call("tcp.close", [id]),
+    },
     http: { hash: (req) => call("http.hash", [req]),
             fetch: (req) => call("http.fetch", [req]),
             fetchMany: (reqs, opts) => call("http.fetchMany", opts == null ? [reqs == null ? [] : reqs] : [reqs == null ? [] : reqs, opts]),
@@ -304,6 +312,8 @@ globalThis.ether = (() => {
              playlistCreate: (kind, title, ids) => call("kinds.playlistCreate", [kind, title, ids == null ? [] : ids]),
              playlistUpdate: (kind, id, update) => call("kinds.playlistUpdate", [kind, id, update == null ? {} : update]),
              playlistDelete: (kind, id) => call("kinds.playlistDelete", [kind, id]) },
+    crypto: { run: (operation, ...args) => call("crypto." + operation, args) },
+    byteSource: { state: (...args) => call("byteSource.state", args) },
     sources: { resolve: (q) => call("sources.resolve", [q == null ? {} : q]) },
     cache: { put: (lib, name, data, opts) => call("cache.put", [lib, name ?? "", data ?? null, opts ?? null]),
              open: (blobRef) => call("cache.open", [blobRef]), read: (blobRef, range) => call("cache.read", [blobRef, range]),
@@ -313,7 +323,9 @@ globalThis.ether = (() => {
              delete: (blobRef) => call("cache.delete", [blobRef]) },
     archive: { list: (blobRef) => call("archive.list", [blobRef]), open: (blobRef, member, range) => call("archive.open", [blobRef, member, range]), read: (blobRef, reads) => call("archive.read", [blobRef, reads]), extract: (blobRef, member, opts) => call("archive.extract", opts == null ? [blobRef, member] : [blobRef, member, opts]) },
     frontend: {
+        reportPlayback: (report) => call("frontend.reportPlayback", [report]),
         streamURL: (itemRef, opts) => call("frontend.streamURL", opts == null ? [itemRef] : [itemRef, opts]),
+        artURL: (itemRef, opts) => call("frontend.artURL", opts == null ? [itemRef] : [itemRef, opts]),
         quickConnect: {
             initiate: (device) => call("frontend.quickConnect.initiate", [device]),
             poll: (secret) => call("frontend.quickConnect.poll", [secret]),
@@ -331,7 +343,7 @@ globalThis.ether = (() => {
                stat: (root, path) => call("folders.stat", [root, path]) },
     events: { publish: (key, payload, correlation) => call("events.publish", correlation == null ? [key, payload == null ? {} : payload] : [key, payload == null ? {} : payload, correlation]) },
     ai: { complete: (req) => call("ai.complete", [req == null ? {} : req]) },
-    media: { probe: (source) => call("media.probe", [source == null ? {} : source]) },
+    media: { identifyListing: (arrFolder, files, selected) => call("media.identifyListing", [arrFolder, files, selected]), probe: (source) => call("media.probe", [source == null ? {} : source]) },
     notify: { owner: (text) => call("notify.owner", [text]) },
     calendar: { active: (when) => call("calendar.active", [when == null ? {} : when]) },
   };
@@ -730,6 +742,7 @@ func newJSInstance(ctx context.Context, source string, lim *Limits, hot bool, lo
 			in, err = nil, &Error{Status: StatusError, Message: fmt.Sprintf("create JS instance: %v", r), Trap: true}
 		}
 	}()
+	ensureQJS()
 	swap := newSwapCtx()
 	initCtx, cancel := context.WithTimeout(ctx, lim.Deadline)
 	defer cancel()

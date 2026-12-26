@@ -63,3 +63,82 @@ func (s *Server) endVersionFlow(ctx context.Context, k playIdentityKey) {
 		}
 	}
 }
+
+// liveOtherVersion returns the play ID of a live session this client already
+// admitted for p.key on a different Media than the one p asked for, or "".
+// Plex apps can send a decision for each listed Media of the title they are
+// starting. A failed decision for one version answers that request only: it
+// must not record the failure for, terminate, or thaw the session already
+// admitted on another version.
+func (s *Server) liveOtherVersion(pr *Request, p *playRequest) string {
+	if pr == nil || pr.User == nil || p == nil || p.key == 0 || s.playback() == nil {
+		return ""
+	}
+	admittedMedia, playID := s.playIDs.admitted(s.playIdentityFor(pr, p.key))
+	if playID == "" || admittedMedia == 0 {
+		return ""
+	}
+	requested := p.mediaID
+	if requested == 0 {
+		switch {
+		case p.mediaIndex == 0 && p.requestedPart == 0:
+			requested = int64(p.key) // Auto
+		case p.mediaIndex > 0 && admittedMedia == int64(p.key):
+			// A listed version other than the admitted Auto row.
+		default:
+			return ""
+		}
+	}
+	if requested == admittedMedia {
+		return ""
+	}
+	ps, ok := s.playback().Session(playID)
+	if !ok || ps == nil || ps.Liveness == frontend.SessionLivenessStopped {
+		return ""
+	}
+	return playID
+}
+
+// startQuestionsTime is how long after a version was admitted a decision for
+// another one can belong to the same press of Play.
+const startQuestionsTime = 5 * time.Second
+
+// asksAboutEmptyRow reports a question that belongs to the start of another
+// version: Plex for Android asks about every listed Media when a viewer
+// presses Play on one of them. Looking up a row that no file fills yet means
+// a search at the indexers and an NZB download, which only a viewer who picks
+// that row should cause.
+//
+// A pick must never be refused, also not while the other version hangs. A
+// request in a new playback session, one that comes later than the questions
+// of a start, and one after the other version played or stopped is a pick.
+func (s *Server) asksAboutEmptyRow(pr *Request, p *playRequest) bool {
+	if !frontend.IsExplicitVersionSlotSelector(p.variantRelease) {
+		return false
+	}
+	row, issued := s.issuedVersion(s.playIdentityFor(pr, p.key), p.variantRelease)
+	if !issued || !placeholderSlot(row) {
+		return false
+	}
+	playID := s.liveOtherVersion(pr, p)
+	if playID == "" {
+		return false
+	}
+	ps, ok := s.playback().Session(playID)
+	if !ok || ps == nil || ps.StartupMediaDelivered() || ps.MediaDelivered() {
+		return false
+	}
+	at, session := s.playIDs.admittedDecision(s.playIdentityFor(pr, p.key))
+	return session == pr.SessionID && s.now().Sub(at) < startQuestionsTime
+}
+
+// endFailedVersionFlow ends the version flow after a failed admission,
+// unless another version of the title is already live for this client.
+func (s *Server) endFailedVersionFlow(ctx context.Context, pr *Request, p *playRequest) {
+	if playID := s.liveOtherVersion(pr, p); playID != "" {
+		s.log.Info("plex version admission failed; kept the admitted version", "key", p.key, "client", pr.ClientID,
+			"mediaIndex", p.mediaIndex, "mediaID", p.mediaID, "admitted", playID)
+		return
+	}
+	s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
+}

@@ -456,9 +456,9 @@ func TestDeclaredPlexCeilingAppliesToDelivery(t *testing.T) {
 			caps: (&Request{
 				Product:      "Plezy",
 				Platform:     "tvOS",
-				ProfileExtra: "add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=1080)",
+				ProfileExtra: "add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=1080)",
 			}).ClientCaps(0),
-			wantSubs: []string{"X-Plex-Client-Profile-Extra add-limitation(scope=videoCodec, scopeName=hevc, video.height=1080)"},
+			wantSubs: []string{"X-Plex-Client-Profile-Extra add-limitation(scope=videoCodec, scopeName=*, video.height=1080)"},
 		},
 		{
 			name: "legacy client capabilities",

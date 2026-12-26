@@ -13,9 +13,11 @@ func (s *Server) SelectAutomaticSubtitle(access frontend.SessionAccess, key fron
 	if s.Closed() || access.Viewer == nil || !track.External || track.Type != "subtitle" {
 		return frontend.ErrNotAvailable
 	}
-	s.selections.update(access.Viewer.ID, int64(key), func(sel *selection) {
-		sel.subtitle, sel.subtitleSet, sel.subtitleStream = -1, true, &track
-	})
+	if !frontend.IsPreparedSourceTrack(track.ExternalURL) {
+		s.selections.update(access.Viewer.ID, int64(key), func(sel *selection) {
+			sel.subtitle, sel.subtitleSet, sel.subtitleStream = -1, true, &track
+		})
+	}
 	s.playIDs.pickSubtitle(playIdentityKey{userID: access.Viewer.ID, clientID: access.Device.ID, key: key}, &track, s.now())
 	return nil
 }

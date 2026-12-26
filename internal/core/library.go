@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,21 @@ const ArrCatalogueSourcePrefix = "arr:"
 
 func IsArrCatalogueSource(id string) bool { return strings.HasPrefix(id, ArrCatalogueSourcePrefix) }
 
+// IPTVCatalogueSourcePrefix identifies catalogue membership from an Xtream
+// IPTV provider with VOD enabled ("iptv:<provider id>").
+const IPTVCatalogueSourcePrefix = "iptv:"
+
+func IPTVCatalogueSource(providerID string) string { return IPTVCatalogueSourcePrefix + providerID }
+
+func IsIPTVCatalogueSource(id string) bool {
+	return strings.HasPrefix(id, IPTVCatalogueSourcePrefix)
+}
+
+func IPTVCatalogueProviderID(id string) (string, bool) {
+	providerID, ok := strings.CutPrefix(id, IPTVCatalogueSourcePrefix)
+	return providerID, ok && providerID != ""
+}
+
 // LocalCatalogueSourcePrefix identifies catalogue membership from native
 // local files, one source per Local folders library: "local:<library id>".
 // internal/localmedia maintains these rows in libraries_catalogue_members,
@@ -41,10 +57,69 @@ func LocalCatalogueSource(id LibraryID) string {
 	return LocalCatalogueSourcePrefix + strconv.FormatInt(int64(id), 10)
 }
 
+// A local membership row also carries its title's type and date added, in
+// date order per library (internal/localmix). Readers walk that order once
+// the migration LocalCatalogueLatestComponent/LocalCatalogueLatestVersion,
+// its online backfill, is recorded.
+const (
+	LocalCatalogueLatestComponent = "local_catalogue_latest"
+	LocalCatalogueLatestVersion   = 3
+)
+
+const FolderSourcePrefix = "folder:"
+const TypeHomeVideo MediaType = "home-video"
+
+func FolderSource(id int64) string { return FolderSourcePrefix + strconv.FormatInt(id, 10) }
+
+func IsFolderSource(id string) bool { return strings.HasPrefix(id, FolderSourcePrefix) }
+
+func (l Library) HasFolderSources() bool {
+	return slices.ContainsFunc(l.Sources, IsFolderSource)
+}
+
+// FolderOnly enables the dedicated indexed catalogue read for owned titles.
+func (l Library) FolderOnly() bool {
+	return (l.HasFolderSources() || l.Source == LibraryCatalog && (l.MediaType == "" || l.MediaType == TypeHomeVideo)) && !slices.ContainsFunc(l.Sources, func(id string) bool {
+		return !IsFolderSource(id) && !IsLocalCatalogueSource(id)
+	})
+}
+
+// BrowseSources maps folder declarations to the existing indexed membership
+// union, maintained transactionally by the scanner for each library.
+func (l Library) BrowseSources() []string {
+	if !l.HasFolderSources() {
+		// An explicitly empty declaration still scopes reads to this library.
+		if l.Source == LibraryCatalog && l.Sources != nil && len(l.Sources) == 0 {
+			return []string{LocalCatalogueSource(l.ID)}
+		}
+		return l.Sources
+	}
+	sources := make([]string, 0, len(l.Sources)+1)
+	for _, id := range l.Sources {
+		if !IsFolderSource(id) && !IsLocalCatalogueSource(id) {
+			sources = append(sources, id)
+		}
+	}
+	return append(sources, LocalCatalogueSource(l.ID))
+}
+
 // ArrBacked reports whether the library takes its membership from a named
 // Radarr or Sonarr connection.
 func (l Library) ArrBacked() bool {
 	return len(l.Sources) == 1 && IsArrCatalogueSource(l.Sources[0])
+}
+
+// ManualMembershipSource scopes picked titles to one library.
+func ManualMembershipSource(id LibraryID) string {
+	return "manual:" + strconv.FormatInt(int64(id), 10)
+}
+
+func (l Library) AcceptsPickedTitles() bool {
+	if l.IsPluginBacked() {
+		return false
+	}
+	return l.Source == LibraryCollection && l.CollectionID > 0 ||
+		l.Source == LibraryCatalog && slices.Contains(l.Sources, string(MetadataManual))
 }
 
 // ListCatalogueSourcePrefix identifies a configured collection kind used
@@ -69,11 +144,6 @@ const (
 	LibraryPlugin     LibrarySource = "plugin"     // items owned by one plugin MediaKind instance
 	LibraryCatalog    LibrarySource = "catalogue"  // owner-selected catalogue sources
 	LibraryCollection LibrarySource = "collection" // exactly the titles of one owner collection
-	// LibraryLocalFolders is a native local-files library (0.4): its items
-	// are the catalogue titles matched from the owner's folders (roots in
-	// internal/localmedia), plus personal items. MediaType is empty: a
-	// local library mixes movies, shows and personal video.
-	LibraryLocalFolders LibrarySource = "local-folders"
 )
 
 // Library card shapes.
@@ -99,11 +169,6 @@ const (
 	DateDisplayYear = "year"
 	DateDisplayDate = "date"
 )
-
-// ValidDateDisplay reports whether s is a valid library dateDisplay value.
-func ValidDateDisplay(s string) bool {
-	return s == "" || s == DateDisplayYear || s == DateDisplayDate
-}
 
 // Library tab view layouts (used on kind: "view" tabs).
 const (
@@ -143,6 +208,7 @@ type TabFilter struct {
 	Exclude           []CollectionRule   `json:"exclude,omitempty"` // negative conditions (any match hides)
 	Groups            []LibraryExclusion `json:"groups,omitempty"`  // ordered show/hide groups (custom-library style)
 	VisibilityDefault string             `json:"visibilityDefault,omitempty"`
+	ShowSpecials      bool               `json:"showSpecials"`
 }
 
 // UnmarshalJSON accepts either a TabFilter object or a bare []LibraryExclusion
@@ -532,6 +598,8 @@ type Library struct {
 	RulesBroken       bool               `json:"rulesBroken,omitempty"`
 	Rules             []LibraryExclusion `json:"rules,omitempty"`
 	VisibilityDefault string             `json:"visibilityDefault,omitempty"`
+	ShowSpecials      bool               `json:"showSpecials"`
+	ShowSpecialsSet   bool               `json:"-"`
 	// Owner-defined Vela tabs. Empty when TabsCustomized is false, in which
 	// case effective tabs come from the plugin declaration or DefaultCatalogueTabs.
 	Tabs           []LibraryTab `json:"tabs,omitempty"`
@@ -563,6 +631,11 @@ type Library struct {
 // plugin library or a collection library pinned to one plugin content kind).
 func (l Library) IsPluginBacked() bool {
 	return l.Source == LibraryPlugin || (l.Source == LibraryCollection && l.PluginID != "" && l.KindKey != "")
+}
+
+// SupportsSeasonRules reports whether the library holds catalogue TV shows.
+func (l Library) SupportsSeasonRules() bool {
+	return (l.MediaType == "" || l.MediaType == TypeShow) && !l.IsPluginBacked() && !l.FolderOnly()
 }
 
 // ContentKind returns the canonical content kind of l ("movie", "show", or
@@ -676,18 +749,6 @@ const (
 	// other items, such as an editorial playlist.
 	MediaRolePlaylist MediaRole = "playlist"
 )
-
-// ValidMediaRole reports whether s is a supported content kind level role.
-func ValidMediaRole(s string) bool {
-	switch MediaRole(s) {
-	case MediaRoleItem, MediaRoleArtist, MediaRoleAlbum, MediaRoleTrack,
-		MediaRoleSeries, MediaRoleBook, MediaRoleAudiobook, MediaRolePart,
-		MediaRoleShow, MediaRoleEpisode, MediaRoleCollection, MediaRolePlaylist:
-		return true
-	default:
-		return false
-	}
-}
 
 // VelaPresentation describes how Vela sees a library.
 type VelaPresentation struct {
@@ -846,12 +907,13 @@ type ResolvedAppPresentation struct {
 // library, separating HOW each app sees the library (Available) from WHETHER
 // each app currently publishes it (Effective / Apps).
 type ResolvedPresentations struct {
-	MediaClass  MediaClass                `json:"mediaClass"`
-	LevelRoles  map[string]MediaRole      `json:"levelRoles,omitempty"`
-	AdapterOnly bool                      `json:"adapterOnly,omitempty"`
-	Effective   Presentations             `json:"effective"`
-	Available   Presentations             `json:"available"`
-	Apps        []ResolvedAppPresentation `json:"apps"`
+	MediaClass   MediaClass                `json:"mediaClass"`
+	LevelRoles   map[string]MediaRole      `json:"levelRoles,omitempty"`
+	MetadataOnly bool                      `json:"metadataOnly,omitempty"`
+	AdapterOnly  bool                      `json:"adapterOnly,omitempty"`
+	Effective    Presentations             `json:"effective"`
+	Available    Presentations             `json:"available"`
+	Apps         []ResolvedAppPresentation `json:"apps"`
 }
 
 // CanonicalLibraryForTitle returns the one canonical library of a TMDB

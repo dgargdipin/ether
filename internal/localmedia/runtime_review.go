@@ -60,7 +60,7 @@ func (r *Runner) reviewStoredMatch(ctx context.Context, root Root, f File) (bool
 func (s *Service) filesForRuntimeReview(ctx context.Context, rootID, first, last int64) ([]File, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+fileCols+` FROM local_files f
 		WHERE f.root_id=? AND f.id BETWEEN ? AND ? AND f.runtime_reviewed=0
-		AND f.match_state='matched' AND f.manual=0 AND f.match_source<>'arr'
+		AND f.match_state='matched' AND f.manual=0 AND f.match_source NOT IN ('arr','owner','manual')
 		AND f.missing_since=0 AND f.unreadable=0 AND f.kind=? AND f.tmdb>0
 		AND f.match_kind IN ('movie','episode') AND substr(f.probe,1,7)='{"v":1,'
 		AND NOT EXISTS (SELECT 1 FROM local_file_parts p WHERE p.file_id=f.id AND p.ord>0)

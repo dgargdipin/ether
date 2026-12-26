@@ -31,7 +31,7 @@ func TestMinimumResolutionIsAPreference(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := withParsed(rel("candidate", tc.release, 8000))
 			r.Info.Height = tc.height
-			got := s.rejectReason(r, matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), appleTVCaps(), nil, tc.preferred)
+			got := s.rejectReason(t.Context(), r, matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), appleTVCaps(), nil, tc.preferred)
 			if got != tc.want {
 				t.Fatalf("reason=%q want=%q", got, tc.want)
 			}

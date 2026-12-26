@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // DASHTrack describes a separately addressable track of a shared broadcast.
@@ -152,15 +154,20 @@ type DASHSegmentIndex interface {
 var _ DASHSegmentIndex = (*continuousSegmentIndex)(nil)
 
 func (s *continuousSegmentIndex) DASHTracks() ([]DASHTrack, error) {
-	b, ok := s.enc.store.read("init.mp4")
-	if !ok {
+	s.mu.Lock()
+	b, videoBW := s.newestInitLocked()
+	s.mu.Unlock()
+	return s.dashTracks(b, videoBW)
+}
+
+func (s *continuousSegmentIndex) dashTracks(b []byte, videoBW int) ([]DASHTrack, error) {
+	if len(b) == 0 {
 		return nil, fmt.Errorf("DASH init unavailable")
 	}
 	out, err := ParseDASHInit(b)
 	if err != nil {
 		return nil, err
 	}
-	_, _, _, videoBW := s.Format()
 	audioBW := max(s.enc.req.Decision.AudioBitrateKbps, 128) * 1000
 	for i := range out {
 		if out[i].Kind == "audio" {
@@ -173,26 +180,40 @@ func (s *continuousSegmentIndex) DASHTracks() ([]DASHTrack, error) {
 }
 
 func (s *continuousSegmentIndex) ServeDASHTrack(w http.ResponseWriter, r *http.Request, rep int, seq int64, init bool) {
-	tracks, err := s.DASHTracks()
-	if err != nil || rep < 0 || rep >= len(tracks) {
+	generation := s.generationOf(seq)
+	if init {
+		s.mu.Lock()
+		if n := len(s.generations); n > 0 {
+			generation = s.generations[n-1].id
+		}
+		s.mu.Unlock()
+	}
+	s.serveDASHGeneration(w, r, generation, rep, seq, init)
+}
+
+func (s *continuousSegmentIndex) serveDASHGeneration(w http.ResponseWriter, r *http.Request, generation uint64, rep int, seq int64, init bool) {
+	b, bandwidth, ok := s.generationInit(generation)
+	tracks, err := s.dashTracks(b, bandwidth)
+	if !ok || err != nil || rep < 0 || rep >= len(tracks) {
 		http.NotFound(w, r)
 		return
 	}
-	name := "init.mp4"
+	name := InitSegmentName
 	if !init {
 		name = s.mp4(seq)
-	}
-	b, ok := s.enc.store.read(name)
-	if !ok {
-		http.NotFound(w, r)
-		return
+		if b, ok = s.enc.store.read(name); !ok {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	b, err = isolateDASHTrack(b, tracks[rep].ID)
 	if err != nil {
 		http.Error(w, "invalid DASH segment", http.StatusInternalServerError)
 		return
 	}
+	core.SetMediaPaced(w, false)
 	w.Header().Set("Content-Type", tracks[rep].Kind+"/mp4")
+	armSegmentDeadline(w)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
 }
 

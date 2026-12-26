@@ -27,6 +27,7 @@ const (
 	PhaseBackingUp         Phase = "backing_up"         // safety copy before migrating
 	PhaseMigrating         Phase = "migrating"          // applying database updates
 	PhaseImporting         Phase = "importing"          // importing a restored dump
+	PhaseRebuilding        Phase = "rebuilding"         // restoring derived database data
 	PhaseCheckingIntegrity Phase = "checking_integrity" // checking a restored database
 	PhaseStartingServices  Phase = "starting_services"
 	PhaseReady             Phase = "ready"
@@ -42,8 +43,14 @@ const (
 	FailMigration           = "migration_failed"
 	FailCredentialKey       = "credential_key"
 	FailRestore             = "restore_failed" // originals could not be put back
-	FailConfig              = "config"
-	FailUnknown             = "unknown"
+	// A restore into the PostgreSQL database stopped part way; restoring
+	// the backup again finishes it.
+	FailRestoreUnfinished = "restore_unfinished"
+	// As FailRestoreUnfinished, and Ether was updated since: only a new,
+	// empty database can take the backup.
+	FailRestoreUnfinishedUpdated = "restore_unfinished_updated"
+	FailConfig                   = "config"
+	FailUnknown                  = "unknown"
 )
 
 // Database names the database a server is opening, without credentials.
@@ -59,7 +66,8 @@ type Failure struct {
 	Code string `json:"code"`
 	// Detail is the error, with credentials scrubbed. Only the owner,
 	// signed in on the startup page, reads it (see Public).
-	Detail string `json:"detail,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+	Setting string `json:"setting,omitempty"` // allowlisted setting for owner recovery
 	// Recoverable is set when the start page may restore a backup (a
 	// standalone server, whose database is a file it can replace).
 	Recoverable bool `json:"recoverable,omitempty"`
@@ -72,6 +80,13 @@ type DatabaseMove struct {
 	Tables int    `json:"tables,omitempty"`
 	Total  int    `json:"total,omitempty"`
 	Rows   int64  `json:"rows,omitempty"`
+	// FirstRun is a switch chosen in the setup wizard: it has no backup stage.
+	FirstRun bool `json:"firstRun,omitempty"`
+}
+
+// StopWork is the credential-free component currently being stopped.
+type StopWork struct {
+	Kind string `json:"kind"`
 }
 
 // Status is the startup status endpoint's document. It carries no
@@ -90,9 +105,11 @@ type Status struct {
 	Step      int    `json:"step,omitempty"`
 	Steps     int    `json:"steps,omitempty"`
 	// Started is when this start began; Since when the phase did.
-	Started time.Time `json:"started"`
-	Since   time.Time `json:"since"`
-	Elapsed float64   `json:"elapsedSeconds"`
+	Started         time.Time  `json:"started"`
+	Since           time.Time  `json:"since"`
+	Elapsed         float64    `json:"elapsedSeconds"`
+	StoppingStarted *time.Time `json:"stoppingStarted,omitempty"`
+	StopWork        *StopWork  `json:"stopWork,omitempty"`
 	// Attempt and RetryAt while waiting for the database or after a
 	// failure (the server retries by itself).
 	Attempt  int        `json:"attempt,omitempty"`
@@ -100,8 +117,17 @@ type Status struct {
 	Database *Database  `json:"database,omitempty"`
 	Failure  *Failure   `json:"failure,omitempty"`
 	// Restoring names the backup being restored.
-	Restoring string `json:"restoring,omitempty"`
-	Version   string `json:"version,omitempty"`
+	Restoring     string       `json:"restoring,omitempty"`
+	BackupCheck   *BackupCheck `json:"backupCheck,omitempty"`
+	RestoreFailed bool         `json:"restoreFailed,omitempty"`
+	Version       string       `json:"version,omitempty"`
+}
+
+// BackupCheck measures compressed bytes read while opening a saved backup.
+// Total is zero when the remaining verification work cannot be counted.
+type BackupCheck struct {
+	Completed int64 `json:"completed"`
+	Total     int64 `json:"total"`
 }
 
 // Tracker holds a start's status. It is safe for concurrent use.
@@ -128,6 +154,7 @@ var messages = map[Phase]string{
 	PhaseBackingUp:         "Saving a safety copy of the database before updating it",
 	PhaseMigrating:         "Updating the database",
 	PhaseImporting:         "Importing the restored data",
+	PhaseRebuilding:        "Rebuilding indexes",
 	PhaseCheckingIntegrity: "Checking the restored database",
 	PhaseStartingServices:  "Starting services",
 	PhaseReady:             "Ether is ready",
@@ -145,11 +172,29 @@ func (t *Tracker) Begin() {
 	t.st = Status{Phase: PhaseStarting, Message: messages[PhaseStarting], Started: now, Since: now, Database: db, Version: version, DatabaseMove: t.st.DatabaseMove}
 }
 
+// CheckBackup reports compressed bytes read while verifying a saved backup.
+func (t *Tracker) CheckBackup(done, total int64) {
+	t.update(func(s *Status) { s.BackupCheck = &BackupCheck{Completed: done, Total: total} })
+}
+
+// EndBackupCheck clears active backup verification progress.
+func (t *Tracker) EndBackupCheck() {
+	t.update(func(s *Status) { s.BackupCheck = nil })
+}
+
+// RestoreFailed records whether the latest restore attempt ended in failure.
+func (t *Tracker) RestoreFailed(failed bool) {
+	t.update(func(s *Status) { s.RestoreFailed = failed })
+}
+
 // Set moves to phase, clearing the previous phase's details.
 func (t *Tracker) Set(phase Phase) {
 	t.update(func(s *Status) {
 		if s.Phase != phase {
 			s.Since = t.now().UTC()
+		}
+		if phase != PhaseStopping {
+			s.StopWork = nil
 		}
 		s.Phase, s.Message, s.Ready = phase, messages[phase], phase == PhaseReady
 		s.Task, s.Completed, s.Total = "", 0, 0
@@ -158,6 +203,11 @@ func (t *Tracker) Set(phase Phase) {
 			s.Restoring = ""
 		}
 	})
+}
+
+// SetStopWork records the component currently being stopped.
+func (t *Tracker) SetStopWork(work StopWork) {
+	t.update(func(s *Status) { s.StopWork = &work })
 }
 
 // SetDatabaseMove records progress across the stop and subsequent start.
@@ -200,6 +250,9 @@ func (t *Tracker) Waiting(phase Phase, attempt int, retry time.Duration, err err
 		if s.Phase != phase {
 			s.Since = t.now().UTC()
 		}
+		if phase != PhaseStopping {
+			s.StopWork = nil
+		}
 		s.Phase, s.Message, s.Ready = phase, messages[phase], false
 		s.Task, s.Completed, s.Total = "", 0, 0
 		s.Step, s.Steps, s.Failure = 0, 0, nil
@@ -224,6 +277,7 @@ func (t *Tracker) Fail(f Failure, attempt int, retry time.Duration) {
 			at := t.now().UTC().Add(retry)
 			s.RetryAt = &at
 		}
+
 	})
 }
 
@@ -243,7 +297,16 @@ func (t *Tracker) Snapshot() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.st
-	s.Elapsed = t.now().Sub(s.Started).Seconds()
+	start := s.Started
+	if s.Phase == PhaseStopping {
+		start = s.Since
+		s.StoppingStarted = &start
+		if s.StopWork != nil {
+			work := *s.StopWork
+			s.StopWork = &work
+		}
+	}
+	s.Elapsed = t.now().Sub(start).Seconds()
 	if s.Database != nil {
 		db := *s.Database
 		s.Database = &db
@@ -266,7 +329,7 @@ const MigrationTask = "migration"
 func (s Status) Public() Status {
 	if s.Failure != nil {
 		f := *s.Failure
-		f.Detail = ""
+		f.Detail, f.Setting = "", ""
 		s.Failure = &f
 	}
 	if s.Database != nil {

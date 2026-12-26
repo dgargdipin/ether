@@ -414,7 +414,7 @@ func ApplyClientRulesForTitle(q config.Quality, caps core.ClientCaps, user *core
 
 // mobileAuto reports a phone or tablet streaming playback request.
 func mobileAuto(caps core.ClientCaps) bool {
-	return !caps.Download && caps.BroadcastBitrateKbps <= 0 && clientreg.Mobile(caps)
+	return !caps.NoDeviceFit && !caps.Download && caps.BroadcastBitrateKbps <= 0 && clientreg.Mobile(caps)
 }
 
 // mobileSourceCeiling separates source eligibility from the app's output
@@ -565,9 +565,6 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 		caps.MaxHeight = caps.DownloadSourceMaxHeight
 	}
 	caps, eff := applyClientRules(q, caps, user, target)
-	if eff.choice.source == ProfileFromRule || caps.QualityRuleMaxHeight > 0 || caps.QualityRuleMaxBitrateKbps > 0 {
-		caps.Screen = core.ScreenSize{}
-	}
 	prof := eff.choice.profile
 	// Deep-copy slices so callers cannot mutate config.
 	prof.PreferredLanguages = append([]string(nil), prof.PreferredLanguages...)
@@ -736,6 +733,7 @@ const configuredUnlimited = -1
 // snapshotConfiguredMaxHeight records the owner's ceiling on p before
 // any reshape or clamp lowers MaxHeight.
 func snapshotConfiguredMaxHeight(p core.QualityProfile) core.QualityProfile {
+	p.ConfiguredMinHeight = p.MinHeight
 	if p.MaxHeight == 0 {
 		p.ConfiguredMaxHeight = configuredUnlimited
 	} else {

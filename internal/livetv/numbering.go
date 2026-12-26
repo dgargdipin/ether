@@ -108,12 +108,10 @@ func numberEditChannels(ctx context.Context, tx *sql.Tx, ids []string) (map[stri
 	return out, nil
 }
 
-func readNumberReservations(ctx context.Context, tx *sql.Tx, now time.Time) ([]numberReservation, error) {
+func readNumberReservations(ctx context.Context, q store.Querier, now time.Time) ([]numberReservation, error) {
 	cutoff := now.Add(-numberReserve - numberSeenRefresh).UnixMilli()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_numbers WHERE seen_ms < ?`, cutoff); err != nil {
-		return nil, err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT source_id,channel_id,group_name,number,seen_ms,number_origin,owner_number,playlist_identity FROM livetv_numbers`)
+	rows, err := q.QueryContext(ctx, `SELECT source_id,channel_id,group_name,number,seen_ms,number_origin,owner_number,playlist_identity
+		FROM livetv_numbers WHERE seen_ms>=?`, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -150,9 +148,34 @@ func assignImportedNumbers(ctx context.Context, tx *sql.Tx, source string, cs []
 	if len(cs) == 0 {
 		return nil
 	}
-	reservations, err := readNumberReservations(ctx, tx, now)
+	reservations, err := planImportedNumbers(ctx, tx, source, cs, old, all, now, lineupUnique)
 	if err != nil {
 		return err
+	}
+	return saveImportedNumbers(ctx, tx, now, reservations)
+}
+
+func saveImportedNumbers(ctx context.Context, tx *sql.Tx, now time.Time, reservations []numberReservation) error {
+	cutoff := now.Add(-numberReserve - numberSeenRefresh).UnixMilli()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_numbers WHERE seen_ms < ?`, cutoff); err != nil {
+		return err
+	}
+	return writeNumberReservations(ctx, tx, reservations)
+}
+
+func (s *Service) pruneImportedNumbers(ctx context.Context, now time.Time) error {
+	cutoff := now.Add(-numberReserve - numberSeenRefresh).UnixMilli()
+	_, err := deleteGuideImportBatches(ctx, s.o.DB, "livetv_numbers", "seen_ms<?", cutoff)
+	return err
+}
+
+func planImportedNumbers(ctx context.Context, q store.Querier, source string, cs []Channel, old map[string]Channel, all []Channel, now time.Time, lineupUnique bool) ([]numberReservation, error) {
+	if len(cs) == 0 {
+		return nil, nil
+	}
+	reservations, err := readNumberReservations(ctx, q, now)
+	if err != nil {
+		return nil, err
 	}
 	bucket := func(group string) string {
 		if lineupUnique {
@@ -169,7 +192,7 @@ func assignImportedNumbers(ctx context.Context, tx *sql.Tx, source string, cs []
 			if r.identity != "" && cs[0].playlistFresh {
 				var identity playlistIdentity
 				if err := json.Unmarshal([]byte(r.identity), &identity); err != nil {
-					return err
+					return nil, err
 				}
 				history[r.id] = &identity
 			}
@@ -284,5 +307,5 @@ func assignImportedNumbers(ctx context.Context, tx *sql.Tx, source string, cs []
 			writes = append(writes, r)
 		}
 	}
-	return writeNumberReservations(ctx, tx, writes)
+	return writes, nil
 }

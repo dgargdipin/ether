@@ -51,7 +51,13 @@ func (b *Broker) ReportSample(ctx context.Context, a frontend.SessionAccess, id 
 	if sample.Stop {
 		status = "stopped"
 	}
-	err = b.Report(context.WithValue(ctx, sampleReportKey{}, report), a, id, frontend.Timeline{PlaybackID: id, ClientSessionID: sample.InstallationID, Position: time.Duration(sample.PositionSeconds * float64(time.Second)), State: status})
+	err = b.Report(context.WithValue(ctx, sampleReportKey{}, report), a, id, frontend.Timeline{
+		PlaybackID:      id,
+		ClientSessionID: sample.InstallationID,
+		Position:        time.Duration(sample.PositionSeconds * float64(time.Second)),
+		State:           status,
+		UserAction:      sample.Stop,
+	})
 	if errors.Is(err, errSampleNotApplied) {
 		return report.outcome, nil
 	}

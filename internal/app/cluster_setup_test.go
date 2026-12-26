@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,9 +16,12 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/backup"
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
 	"github.com/braedonsaunders/ether/internal/config"
 )
@@ -62,7 +66,13 @@ func setupTestAppWith(t *testing.T, complete bool, opts Options) *App {
 
 func setupTestAppConfigured(t *testing.T, complete bool, opts Options, configure func(*config.Config)) *App {
 	t.Helper()
-	dir := t.TempDir()
+	return setupTestAppIn(t, t.TempDir(), complete, opts, configure)
+}
+
+// setupTestAppIn opens the data directory dir, which may already hold a
+// database, as setupTestAppConfigured opens a new one.
+func setupTestAppIn(t *testing.T, dir string, complete bool, opts Options, configure func(*config.Config)) *App {
+	t.Helper()
 	cfg, err := config.Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +90,9 @@ func setupTestAppConfigured(t *testing.T, complete bool, opts Options, configure
 	}
 	s := &clusterSetup{state: "idle", stop: make(chan struct{}, 1), check: func(context.Context, clusterconfig.SetupRequest) error { return nil }}
 	opts.DataDir = dir
-	opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	opts.clusterSetup = s
 	if opts.plextvHTTP == nil {
 		opts.plextvHTTP = &http.Client{Transport: fakePlexTVTransport{}}
@@ -94,7 +106,15 @@ func setupTestAppConfigured(t *testing.T, complete bool, opts Options, configure
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkpointCtx, stopCheckpoint := context.WithCancel(context.Background())
+	checkpointDone := make(chan struct{})
+	go func() {
+		defer close(checkpointDone)
+		a.checkpointWAL(checkpointCtx)
+	}()
 	t.Cleanup(func() {
+		stopCheckpoint()
+		<-checkpointDone
 		a.Close()
 		if stats := a.db.Stats(); stats.OpenConnections != 0 {
 			var stacks bytes.Buffer
@@ -158,6 +178,117 @@ func TestSetupQueuesOnlyAfterBackupWithoutSwitchingLiveConfig(t *testing.T) {
 	a.clusterSetupHandler().ServeHTTP(w, req)
 	if w.Code != 409 {
 		t.Fatal("duplicate setup not rejected")
+	}
+}
+
+func TestSetupBackupFailureIsLoggedAndRetrySurvivesDisconnect(t *testing.T) {
+	var logs lockedBuffer
+	a := setupTestAppWith(t, true, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	s := a.opts.clusterSetup
+	dir := a.opts.DataDir
+	backupDir := filepath.Join(dir, "backups")
+	// A regular file at the backup path gives Create a real filesystem error.
+	if err := os.WriteFile(backupDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(ctx context.Context) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/setup/apply",
+			strings.NewReader(`{"mode":"create","databaseUrl":"postgres://db/ether"}`))
+		w := httptest.NewRecorder()
+		a.clusterSetupHandler().ServeHTTP(w, req)
+		return w
+	}
+
+	w := apply(t.Context())
+	if w.Code != http.StatusInternalServerError ||
+		!strings.Contains(w.Body.String(), "Ether cannot write to the backup folder.") ||
+		strings.Contains(w.Body.String(), "mkdir") {
+		t.Fatalf("backup failure response: %d %s", w.Code, w.Body)
+	}
+	if got := logs.String(); !strings.Contains(got, "cluster setup: automatic backup failed") ||
+		!strings.Contains(got, "err=\"mkdir") || !strings.Contains(got, "backups") {
+		t.Fatalf("no underlying backup error in the log: %s", got)
+	}
+	if s.checking || s.request != nil || len(s.stop) != 0 || a.nodeDraining() {
+		t.Fatal("failed backup left cluster setup queued or playback draining")
+	}
+	if _, err := os.Stat(filepath.Join(dir, clusterSetupFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed backup left a setup marker: %v", err)
+	}
+	if err := os.Remove(backupDir); err != nil {
+		t.Fatal(err)
+	}
+
+	fullDiskRequest, disconnectOnFullDisk := context.WithCancel(t.Context())
+	defer disconnectOnFullDisk()
+	a.backups.SetOnAirMedia(backup.OnAirMedia{List: func(context.Context, *sql.DB) ([]string, error) {
+		disconnectOnFullDisk()
+		return nil, &os.PathError{Op: "write", Path: "fixture-backup-volume", Err: syscall.ENOSPC}
+	}})
+	w = apply(fullDiskRequest)
+	if w.Code != http.StatusInternalServerError ||
+		!strings.Contains(w.Body.String(), "There is not enough free space for the automatic backup.") ||
+		a.nodeDraining() || s.request != nil || len(s.stop) != 0 {
+		t.Fatalf("full disk must release playback and explain the failure: %d %s", w.Code, w.Body)
+	}
+	if !strings.Contains(logs.String(), "fixture-backup-volume") {
+		t.Fatal("underlying full-disk error was not logged")
+	}
+	failed := httptest.NewRecorder()
+	a.clusterSetupHandler().ServeHTTP(failed, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	if !strings.Contains(failed.Body.String(), `"state":"failed"`) ||
+		!strings.Contains(failed.Body.String(), "There is not enough free space for the automatic backup.") {
+		t.Fatalf("setup status lost the full-disk reason after disconnect: %s", failed.Body)
+	}
+
+	ctx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+	copying, finish, response := make(chan struct{}), make(chan struct{}), make(chan *httptest.ResponseRecorder, 1)
+	release := sync.OnceFunc(func() { close(finish) })
+	complete := false
+	defer func() {
+		release()
+		if !complete {
+			<-response
+		}
+	}()
+	a.backups.SetOnAirMedia(backup.OnAirMedia{List: func(backupCtx context.Context, _ *sql.DB) ([]string, error) {
+		close(copying)
+		<-finish
+		if _, limited := backupCtx.Deadline(); limited {
+			return nil, errors.New("database-change backup unexpectedly has a deadline")
+		}
+		return nil, backupCtx.Err()
+	}})
+	go func() { response <- apply(ctx) }()
+	select {
+	case <-copying:
+	case w := <-response:
+		complete = true
+		t.Fatalf("setup finished before the slow part of the backup: %d %s", w.Code, w.Body)
+	case <-time.After(10 * time.Second):
+		t.Fatal("automatic backup never reached the slow copy")
+	}
+
+	disconnect()
+	if _, err := a.backups.CreateForDatabaseChange(t.Context(), nil); !errors.Is(err, backup.ErrInProgress) {
+		t.Fatalf("backup running should be reported immediately: %v", err)
+	}
+	status := httptest.NewRecorder()
+	a.clusterSetupHandler().ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	if !strings.Contains(status.Body.String(), `"state":"backing_up"`) || !a.nodeDraining() || len(s.stop) != 0 {
+		t.Fatalf("setup should show progress and wait for the backup: %s", status.Body)
+	}
+
+	release()
+	w = <-response
+	complete = true
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("apply after disconnect: %d %s", w.Code, w.Body)
+	}
+	snaps, err := a.backups.List()
+	if err != nil || len(snaps) != 1 || s.request == nil || len(s.stop) != 1 {
+		t.Fatalf("retry did not snapshot and then queue setup: %d snapshots, err=%v", len(snaps), err)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/markers"
@@ -51,9 +52,23 @@ func (a *App) buildAdmin() http.Handler {
 	a.wireIdentityLimiter(pollLimiter, "poll")
 	a.wireIdentityQuickConnect(quick)
 	a.wireIdentityInvite(invites)
+	var frontends admin.FrontendAdmin
+	if a.frontends.control != nil {
+		frontends = a.frontends.control
+	}
 	deps := admin.Deps{
+		SeedInitialHome: a.seedInitialHome,
+		DiskUsage: func(path string) (int64, int64, error) {
+			if a.cache != nil && path == a.cache.Directory() {
+				if usage := a.cache.NASDiskUsage(); usage != nil {
+					return usage()
+				}
+			}
+			return admin.DiskUsage(path)
+		},
 		SignInPlugins:    a.signInPluginChoices,
-		SQLiteHealth:     a.sqliteHealth,
+		SQLiteHealth:     a.sqliteLiveness,
+		ReadyCheck:       a.readyCheck,
 		EventBus:         a.eventBus,
 		AuditLog:         a.auditLog(),
 		Problems:         a.problemsHandler(),
@@ -68,7 +83,7 @@ func (a *App) buildAdmin() http.Handler {
 		NotInterested:    notInterestedPortal{a},
 		ViewerContacts:   contactinfo.Store{DB: a.db},
 		ViewerAlerts:     &notify.ViewerAlerts{DB: a.db, Active: a.users.ActiveUser},
-		ActiveViewer:     a.users.ActiveUser,
+		ActiveViewer:     a.users.PolicyUser,
 		AppAddress:       a.frontends.appAddress,
 		ConsoleListener:  a.consoleListenerStatus,
 		ViewerPortalURL:  a.frontends.viewerPortalURL,
@@ -87,26 +102,21 @@ func (a *App) buildAdmin() http.Handler {
 		CreateDLNAGuest:     a.createDLNAGuest,
 		Invites:             invites,
 		Lifecycle:           a.users,
+		OwnMedia:            a.ownMedia,
 		LocalOwnerConfigured: func(ctx context.Context) bool {
 			owner, err := a.users.Owner(ctx)
 			if err != nil {
 				return false
 			}
-			links, err := local.Links(ctx, owner.ID)
-			if err != nil {
-				return true
-			} // fail closed if identity storage is unavailable
-			for _, link := range links {
-				if link.Provider == "local" {
-					return true
-				}
-			}
-			return false
+			configured, err := local.HasLocalLink(ctx, owner.ID)
+			// Preserve the last available setup behavior if identity storage is unavailable.
+			return err != nil || configured
 		},
 		AuthenticatePlex: a.users.Authenticate, LinkPlex: a.users.LinkPlex, LocalIdentity: local, IdentityGrants: grants, IdentityLimiter: limiter, OwnerCredentialChanged: a.syncOwnerRecovery, PollLimiter: pollLimiter, QuickConnect: quick, RefreshViewers: a.users.RefreshViewers, OwnerConfigured: func(ctx context.Context) bool { _, err := a.users.Owner(ctx); return err == nil },
 		Config:           a.cfg,
 		OwnerAPIReady:    a.ownerAPIUnderstood,
-		Frontends:        a.frontends.control,
+		Frontends:        frontends,
+		PeerWebPlayers:   a.peerWebPlayers,
 		FrontendAPIKeys:  a.mustAPIKeyStore(),
 		Vela:             a.velaManager(),
 		VelaSkins:        a.velaSkinsAdmin(),
@@ -128,14 +138,10 @@ func (a *App) buildAdmin() http.Handler {
 			viewer := a.users.ActivePlexUserByPlexID(a.users.OwnerPlexID())
 			return viewer != nil && viewer.IsOwner
 		},
-		ResolveOwnerToken: func(ctx context.Context, token string) (*core.User, error) {
-			if auth.IsOwnerSession(token) {
-				return a.users.OwnerSession(ctx, token)
-			}
-			return a.users.Authenticate(ctx, token)
-		},
-		Sessions:          a.users,
-		TestProviderSpeed: a.testProviderSpeed,
+		ResolveOwnerToken:        a.users.ReadOwner,
+		ResolveHistoryOwnerToken: a.users.ReadOwner,
+		Sessions:                 a.users,
+		TestProviderSpeed:        a.testProviderSpeed,
 		TestUsenet: func(ctx context.Context, p config.UsenetProvider) error {
 			if a.fetcher != nil {
 				return a.fetcher.TestProvider(ctx, p)
@@ -144,9 +150,15 @@ func (a *App) buildAdmin() http.Handler {
 		},
 		TestIndexer: func(ctx context.Context, ix config.Indexer) error {
 			if ix.IsStremio() {
+				if a.addons == nil {
+					return core.ErrNotAvailable
+				}
 				return a.addons.Test(ctx, ix)
 			}
 			if ix.IsBuiltin() {
+				if a.sites == nil {
+					return core.ErrNotAvailable
+				}
 				if res := a.sites.Test(ctx, ix, false); !res.OK {
 					return errors.New(res.Error)
 				}
@@ -166,9 +178,15 @@ func (a *App) buildAdmin() http.Handler {
 		},
 		TestIndexerDetailed: func(ctx context.Context, ix config.Indexer) (admin.IndexerTestReport, error) {
 			if ix.IsStremio() {
+				if a.addons == nil {
+					return admin.IndexerTestReport{}, core.ErrNotAvailable
+				}
 				return admin.IndexerTestReport{}, a.addons.Test(ctx, ix)
 			}
 			if ix.IsBuiltin() {
+				if a.sites == nil {
+					return admin.IndexerTestReport{}, core.ErrNotAvailable
+				}
 				if res := a.sites.Test(ctx, ix, false); !res.OK {
 					return admin.IndexerTestReport{}, errors.New(res.Error)
 				}
@@ -210,6 +228,9 @@ func (a *App) buildAdmin() http.Handler {
 			})
 		},
 		TestDebrid: func(ctx context.Context, p config.DebridProvider) error {
+			if a.debrid == nil {
+				return core.ErrNotAvailable
+			}
 			return a.debrid.Test(ctx, p)
 		},
 		TestTMDB: func(ctx context.Context, key string) error {
@@ -221,6 +242,8 @@ func (a *App) buildAdmin() http.Handler {
 		TestOpenSubtitles: subtitles.Test,
 		TestSubDL:         subtitles.TestSubDL,
 		TestSubSource:     subtitles.TestSubSource,
+		TestNapisy24:      subtitles.TestNapisy24,
+		TestNapiProjekt:   subtitles.TestNapiProjekt,
 		TestTrakt:         trakt.Test,
 		TestIntroDB: func(ctx context.Context, apiKey string) error {
 			return markers.Probe(ctx, "", apiKey)
@@ -243,16 +266,27 @@ func (a *App) buildAdmin() http.Handler {
 			}
 			return out, err
 		},
-		SessionsStatus: func(context.Context) any {
-			return a.ownerSessionStatusesWithBudget((ownerPlayback{Playback: a.playback, app: a}).Sessions())
+		SessionsStatus: func(ctx context.Context) any {
+			return a.ownerSessionStatusesWithBudget((ownerPlayback{Playback: a.playback, app: a}).consoleSessions(ctx))
 		},
 		CacheStatus:          a.cacheStatus,
 		CacheRestartRequired: a.cacheRestartRequired,
-		ProvidersStatus:      func(context.Context) any { return a.fetcher.Stats() },
+		ProvidersStatus: func(context.Context) any {
+			if a.fetcher == nil {
+				return nil
+			}
+			return a.fetcher.Stats()
+		},
 		IndexersStatus: func(ctx context.Context) any {
+			if a.indexers == nil {
+				return nil
+			}
 			r, err := a.indexers.Remaining(ctx)
 			if err != nil {
 				return map[string]string{"error": err.Error()}
+			}
+			if len(r) == 0 {
+				return []any{} // reported, and none is set up
 			}
 			return r
 		},
@@ -271,19 +305,16 @@ func (a *App) buildAdmin() http.Handler {
 		},
 		CheckPlexRemote: func(ctx context.Context) (any, error) { return a.checkRemoteAccess(ctx) },
 		RemoteStatus:    func(ctx context.Context) any { return a.remoteStatus(ctx) },
-		SystemLoad:      func(context.Context) any { return a.load.Snapshot() },
-		RetestHardware: func() {
-			a.transcoder.RetestHardware()
-			if a.deployment != nil && a.deployment.encoder != nil {
-				a.deployment.encoder.RetestHardware()
-			}
-		},
+		SystemLoad:      a.systemLoadStatus,
+		RetestHardware:  a.retestHardware,
 		HWAccelStatus: func(context.Context) any {
 			if a.transcoder == nil {
 				return map[string]string{"error": "ffmpeg not found"}
 			}
-			accel := a.transcoder.HWAccel()
-			hw := map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "hwaccel": accel, "ffmpeg": a.transcoder.Version(), "enhancement": a.transcoder.EnhancementStatus(), "videoEncoderLimit": a.transcoder.VideoEncoderLimit()}
+			accel := a.transcoder.CurrentHWAccel()
+			limit := a.transcoder.EncoderLimitStatus()
+			hw := map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "hwaccel": accel, "ffmpeg": a.transcoder.Version(), "enhancement": a.transcoder.EnhancementStatus(),
+				"videoEncoderLimit": limit.Effective, "videoEncoderLimitAutomatic": limit.Automatic, "videoEncoderLimitMeasured": limit.Measured}
 			if vendor := transcode.GPUVendor(accel.Device); vendor != "" {
 				hw["vendor"] = vendor
 			}
@@ -323,12 +354,27 @@ func (a *App) buildAdmin() http.Handler {
 		RunMaintenance:        a.requestMaintenance,
 		DatabaseCompact:       a.startCompaction,
 		ExtraStatus: map[string]admin.StatusFunc{
-			"catalog-jobs":  a.catalog.JobsStatus,
-			"stream":        func(context.Context) any { return a.engine.Stats() },
-			"widget":        a.widgetStatus,
-			"prefetch":      func(context.Context) any { return a.prefetch.Stats() },
-			"debrid":        a.debridStatus,
-			"sources":       func(context.Context) any { return map[string]any{"startup": a.resolver.SourceStartups()} },
+			"catalog-jobs": a.catalog.JobsStatus,
+			"stream": func(context.Context) any {
+				if a.engine == nil {
+					return nil
+				}
+				return a.engine.Stats()
+			},
+			"widget": a.widgetStatus,
+			"prefetch": func(context.Context) any {
+				if a.prefetch == nil {
+					return nil
+				}
+				return a.prefetch.Stats()
+			},
+			"debrid": a.debridStatus,
+			"sources": func(context.Context) any {
+				if a.resolver == nil {
+					return nil
+				}
+				return map[string]any{"startup": a.resolver.SourceStartups()}
+			},
 			"database":      a.databaseStatus,
 			"upload-budget": a.uploadBudgetStatus,
 			"updates":       a.updateStatus,
@@ -336,11 +382,17 @@ func (a *App) buildAdmin() http.Handler {
 			"clients":       a.clientsStatus,
 			"artwork":       a.artworkStatus,
 		},
-		ResolverTraces:  func(context.Context) (any, error) { return a.resolver.Traces(), nil },
-		Users:           a.users,
-		ViewerDirectory: a.viewerDirectory,
-		Personalization: a.personalize,
-		Collections:     a.collections,
+		ResolverTraces: func(context.Context) (any, error) {
+			if a.resolver == nil {
+				return nil, nil
+			}
+			return a.resolver.ConsoleTraces(), nil
+		},
+		Users:            a.users,
+		ViewerDirectory:  a.viewerDirectory,
+		ViewerRecordByID: a.viewerRecordByID,
+		Personalization:  a.personalize,
+		Collections:      a.collections,
 		CollectionViewerCount: func(ctx context.Context, viewer *core.User, library core.LibraryID, sp core.CollectionSpec) (int, error) {
 			if a.frontends == nil || a.frontends.velaExperience == nil {
 				return 0, core.ErrNotAvailable
@@ -358,6 +410,7 @@ func (a *App) buildAdmin() http.Handler {
 		TitleManagement:    a,
 		MetadataSources:    a.metadataSources,
 		PluginTitleDetail:  a.pluginTitleDetail,
+		PluginArtwork:      a.readPluginArtworkForPlugin,
 		ViewerCatalogRules: a.catalog,
 		TitleSchedules:     a.catalog,
 		WaitingReleaseKeys: func(ctx context.Context) []core.RatingKey {
@@ -395,7 +448,7 @@ func (a *App) buildAdmin() http.Handler {
 		},
 		Images: a.images,
 		CatalogPoster: func(ctx context.Context, key core.RatingKey, width int) ([]byte, string, error) {
-			title, err := a.catalog.StoredTitle(ctx, key)
+			title, err := a.catalog.StoredPosterTitle(ctx, key)
 			if err != nil || title == nil || title.PosterPath == "" || key.IsPluginKey() ||
 				(title.Type != core.TypeMovie && title.Type != core.TypeShow) {
 				return nil, "", core.ErrNotFound
@@ -403,6 +456,7 @@ func (a *App) buildAdmin() http.Handler {
 			return a.images.GetCatalogPoster(ctx, title, title.PosterPath, title.Language, width)
 		},
 		TitlePosters:          a.titlePosters(),
+		MediUX:                a.mediuxArtwork(),
 		OwnerArtwork:          a.artwork,
 		PlexWatch:             a.plexWatchAPI(),
 		Trakt:                 a.traktAPI(),
@@ -468,8 +522,15 @@ func (a *App) buildAdmin() http.Handler {
 		deps.OwnerReset = reset.serve
 	}
 	cfg := a.cfg.Read()
-	deps.SetupCode = admin.NewSetupCode(a.opts.DataDir, a.log,
-		a.proxyAuth == nil && !cfg.SetupComplete && !cfg.Plex.Claimed && !deps.OwnerConfigured(context.Background()))
+	if carry := a.opts.setupCode; carry != nil && carry.code != nil && a.proxyAuth == nil && !cfg.SetupComplete {
+		deps.SetupCode = carry.code
+	} else {
+		deps.SetupCode = admin.NewSetupCode(a.opts.DataDir, a.log,
+			a.proxyAuth == nil && !cfg.SetupComplete && !cfg.Plex.Claimed && !deps.OwnerConfigured(context.Background()))
+		if carry != nil {
+			carry.code = deps.SetupCode
+		}
+	}
 	if a.streamRT != nil {
 		deps.ConsoleStream = a.streamRT.hub
 	}
@@ -486,11 +547,11 @@ func (a *App) buildAdmin() http.Handler {
 	a.startCatalogStatus()
 	// A preview can wait for a fresh personalization model. Reserve the
 	// client catalogue slots for interactive pages even while previews run.
-	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1))
+	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1), nil, nil, nil)
 	if a.proxyAuth != nil {
 		return console
 	}
-	return lanOnly(console, a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole, h.RemoteSetupAccess)
+	return lanOnly(a.log, a.lanRefusalLimiter(), console, a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole, h.RemoteSetupAccess)
 }
 
 func (a *App) plexWatchAPI() admin.PlexWatch {
@@ -700,14 +761,56 @@ func (a *App) artworkStatus(context.Context) any {
 	return status
 }
 
+func (a *App) readyCheck(context.Context) (bool, string) {
+	if a.nodeDraining() {
+		return false, "draining"
+	}
+	if a.dbAvail != nil && a.dbAvail.Down() {
+		return false, "database_unavailable"
+	}
+	if p := a.deployment; p != nil && !p.settings.Roles.FullServer() && !p.ready.Load() {
+		if loss := p.readinessLoss.Load(); loss != nil && loss.reason != "" {
+			return false, string(loss.reason)
+		}
+		return false, "not_ready"
+	}
+	return true, ""
+}
+
+func (a *App) systemLoadStatus(context.Context) any {
+	if a.load == nil {
+		return nil
+	}
+	snapshot := a.load.Snapshot()
+	snapshot.MemoryTargetBytes = hoststat.MemoryTargetBytes()
+	return snapshot
+}
+
+func (a *App) retestHardware() {
+	if a.transcoder != nil {
+		a.transcoder.RetestHardware()
+	}
+	if a.deployment != nil && a.deployment.encoder != nil {
+		a.deployment.encoder.RetestHardware()
+	}
+}
+
 func (a *App) debridStatus(context.Context) any {
+	if a.debrid == nil {
+		return nil
+	}
 	st := a.debrid.Status()
-	es := a.media.Stats()
-	st.Engine = &es
+	if a.media != nil {
+		es := a.media.Stats()
+		st.Engine = &es
+	}
 	return st
 }
 
 func (a *App) cacheStatus(context.Context) any {
+	if a.cache == nil {
+		return nil
+	}
 	used, budget := a.cache.Usage()
 	return map[string]any{"used": used, "budget": budget, "mode": a.cfg.Read().Cache.Mode}
 }
@@ -899,9 +1002,22 @@ func (a *App) viewerDirectory(ctx context.Context) ([]admin.ViewerRecord, error)
 	}
 	out := make([]admin.ViewerRecord, 0, len(stored))
 	for _, u := range stored {
-		out = append(out, admin.ViewerRecord{User: u.User, Active: u.Active, Origin: u.Origin, Home: u.Home, OwnerEnabled: u.OwnerEnabled, PlexShared: u.PlexShared, HasPlex: u.HasPlex})
+		out = append(out, ownerViewerRecord(u))
 	}
 	return out, nil
+}
+
+func (a *App) viewerRecordByID(id int64) (admin.ViewerRecord, error) {
+	u, err := a.users.UserInfoByID(id)
+	if err != nil {
+		return admin.ViewerRecord{}, err
+	}
+	return ownerViewerRecord(u), nil
+}
+
+func ownerViewerRecord(u auth.UserInfo) admin.ViewerRecord {
+	return admin.ViewerRecord{User: u.User, Active: u.Active, Origin: u.Origin, Home: u.Home,
+		OwnerEnabled: u.OwnerEnabled, PlexShared: u.PlexShared, HasPlex: u.HasPlex}
 }
 
 // pluginTitleDetail resolves a plugin-library rating key for the console's
@@ -1037,4 +1153,14 @@ func toAdminTestReport(rep newznab.TestReport) admin.IndexerTestReport {
 		Route:       rep.Route,
 		Note:        rep.Note,
 	}
+}
+
+// ownMedia reports whether the server has folders of the owner's or Live TV.
+func (a *App) ownMedia(ctx context.Context) admin.OwnMedia {
+	var own admin.OwnMedia
+	if a.localMedia != nil {
+		own.Folders = a.localMedia.HasFolders(ctx)
+	}
+	own.LiveTV = a.livetv != nil && a.livetv.Enabled()
+	return own
 }

@@ -32,6 +32,7 @@ func TestMetadataSourcesReportCustomEndpoints(t *testing.T) {
 
 	t.Setenv(config.TMDBBaseURLEnv, "")
 	t.Setenv(config.TVDBBaseURLEnv, "")
+	t.Setenv(config.FanartBaseURLEnv, "")
 	t.Setenv(config.MDBListBaseURLEnv, "")
 	t.Setenv(config.CinemetaURLEnv, "")
 	if got := fetch(); len(got) != 0 {

@@ -21,11 +21,9 @@ func retryPlayPlan() frontend.PlayPlan {
 	}
 }
 
-// A refusal with Retry-After on POST /playback asks the client to try again,
-// and the client retries with the same idempotency key. The answer must
-// therefore not be kept as that key's stored reply, or every retry gets the
-// old refusal back without Plan running again.
-func TestVelaPlaybackRetryAfterIsNotReplayed(t *testing.T) {
+// Retryable refusals on POST /playback must free the idempotency key so
+// the next attempt reaches Plan again.
+func TestVelaPlaybackRetryableRefusalIsNotReplayed(t *testing.T) {
 	movieKey := frontend.MovieKey(603)
 	movieGUID := ids.RatingKeyGUID(movieKey)
 
@@ -37,8 +35,9 @@ func TestVelaPlaybackRetryAfterIsNotReplayed(t *testing.T) {
 		code       string
 	}{
 		{"preparing", &frontend.PreparingError{RetryAfter: 5 * time.Second}, 503, "5", `"preparing"`},
-		{"prepare slow", frontend.ErrPrepareSlow, 503, "1", `"code":"preparation_pending"`},
+		{"prepare slow", frontend.ErrPrepareSlow, 503, "", `"code":"preparation_pending"`},
 		{"session busy", &frontend.SessionBusyError{RetryAfter: 3 * time.Second}, 503, "3", `"playback_capacity"`},
+		{"time limit of the checks", frontend.ErrPlaybackSourceTimeout, 503, "1", `"playback_unavailable"`},
 		{"track source unavailable", frontend.ErrTrackSourceUnavailable, 502, "2", `"track_source_unavailable"`},
 	}
 	for _, tc := range cases {
@@ -67,8 +66,12 @@ func TestVelaPlaybackRetryAfterIsNotReplayed(t *testing.T) {
 				t.Fatalf("first attempt = %d Retry-After=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
 			}
 
-			if tc.err == frontend.ErrPrepareSlow && !strings.Contains(w.Body.String(), "Getting playback ready…") {
-				t.Fatalf("pending preparation message = %s", w.Body.String())
+			if tc.err == frontend.ErrPrepareSlow {
+				if len(w.Header().Values("Retry-After")) != 0 || w.Header().Get("X-Ether-Media-Error") != preparationPendingCode ||
+					w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), "Getting playback ready…") ||
+					!strings.Contains(w.Body.String(), `"afterSeconds":0`) || !strings.Contains(w.Body.String(), `"maxAttempts":105`) {
+					t.Fatalf("pending preparation headers=%v body=%s", w.Header(), w.Body.String())
+				}
 			}
 
 			// The same key once the source is ready reaches Plan again and plays.
@@ -135,7 +138,7 @@ func TestVelaPlaybackStartStreamBusyIsNotReplayed(t *testing.T) {
 	}
 }
 
-// A 503 without Retry-After is not a retry invitation and stays stored.
+// A terminal playback refusal stays stored.
 func TestVelaPlaybackUnavailableWithoutRetryAfterIsReplayed(t *testing.T) {
 	movieKey := frontend.MovieKey(603)
 	movieGUID := ids.RatingKeyGUID(movieKey)

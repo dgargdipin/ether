@@ -21,7 +21,7 @@ export function useOwnerApiSpec(enabled: boolean) {
   );
 }
 
-function downloadSpec(spec: OpenAPI) {
+export function downloadSpec(spec: OpenAPI) {
   const blob = new Blob([JSON.stringify(spec, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -29,20 +29,6 @@ function downloadSpec(spec: OpenAPI) {
   link.download = "ether-openapi.json";
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-export function DownloadOpenAPIFile({ spec }: { spec: OpenAPI | undefined }) {
-  return (
-    <Button
-      size="sm"
-      variant="outline"
-      className="shrink-0"
-      disabled={!spec}
-      onClick={() => spec && downloadSpec(spec)}
-    >
-      {t("Download OpenAPI file")}
-    </Button>
-  );
 }
 
 export default function OwnerApiReference({

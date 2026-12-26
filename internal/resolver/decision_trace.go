@@ -28,7 +28,7 @@ func noteChooser(trace *Trace, req core.ResolveRequest) {
 	if trace == nil || trace.Winner == "" {
 		return
 	}
-	if req.Prefer != "" && trace.Winner == req.Prefer {
+	if req.Prefer != "" && trace.Winner == req.Prefer && trace.Winner != trace.Pinned {
 		trace.Chooser = chooserViewer
 		for _, c := range trace.Candidates {
 			if c.ReleaseID == trace.Winner {
@@ -67,7 +67,7 @@ func decisionFromTrace(tr Trace) core.DecisionTrace {
 	}
 	if tr.Limits != nil {
 		d.ClientMaxHeight = tr.Limits.ClientMaxHeight
-		d.EffectiveMaxHeight = tr.Limits.ProfileMaxHeight
+		d.EffectiveMaxHeight = tr.Limits.effectiveSourceMaxHeight()
 		d.AllowHDR = tr.Limits.AllowHDR
 		d.AllowDolbyVision = tr.Limits.AllowDolbyVision
 		if tr.Limits.ProfileConfiguredMaxHeight != nil {
@@ -148,10 +148,11 @@ func (s *Service) logPlayDecision(ctx context.Context, tr *Trace) {
 		return
 	}
 	type readiness struct {
-		ID     string  `json:"id"`
-		State  string  `json:"readiness"`
-		Reason string  `json:"reason,omitempty"`
-		Score  float64 `json:"score"`
+		ID              string  `json:"id"`
+		State           string  `json:"readiness"`
+		Reason          string  `json:"reason,omitempty"`
+		Score           float64 `json:"score"`
+		RejectionReason string  `json:"rejection_reason,omitempty"`
 	}
 	candidates := make([]readiness, 0, len(tr.Candidates))
 	why := ""
@@ -176,7 +177,11 @@ func (s *Service) logPlayDecision(ctx context.Context, tr *Trace) {
 		if c.Reason != "" {
 			reason = rejectionBucket(c)
 		}
-		candidates = append(candidates, readiness{logredact.Fingerprint(c.ReleaseID), state, reason, c.Score})
+		candidate := readiness{ID: logredact.Fingerprint(c.ReleaseID), State: state, Reason: reason, Score: c.Score}
+		if c.Rejected {
+			candidate.RejectionReason = logredact.Source(c.Reason)
+		}
+		candidates = append(candidates, candidate)
 		videoEncodeRejected = videoEncodeRejected || (c.Rejected && c.Reason == ReasonNeedsVideoTranscode)
 		if c.ReleaseID == tr.Winner {
 			devicePreference = c.DevicePreference
@@ -270,9 +275,13 @@ func summarizeDiscovery(discovery []DiscoveryTrace) []string {
 func rejectionBucket(c CandidateTrace) string {
 	r := strings.ToLower(c.Reason)
 	switch {
+	case c.Reason == ReasonSetAsideSlow:
+		return "delivery"
 	case strings.Contains(r, "marked bad"),
 		strings.Contains(r, "excluded"),
 		strings.Contains(r, "release rejected for this title"),
+		strings.HasPrefix(r, "runtime "),
+		r == "blocked for this title by the owner",
 		strings.Contains(r, "blocked term"),
 		strings.Contains(r, "blocked group"),
 		strings.Contains(r, "passworded"),
@@ -296,6 +305,7 @@ func rejectionBucket(c CandidateTrace) string {
 	case strings.Contains(r, "resolution"),
 		strings.Contains(r, "transcode"),
 		strings.Contains(r, "not a video file"),
+		c.Reason == core.ReasonNotMediaFile,
 		strings.Contains(r, "score"),
 		strings.Contains(r, "quality"),
 		strings.Contains(r, "cam"),

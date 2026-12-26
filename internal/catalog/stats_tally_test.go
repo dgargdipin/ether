@@ -172,7 +172,7 @@ func TestDashboardCountsMatchTitles(t *testing.T) {
 	check("a day later")
 	exec(`UPDATE catalog_titles SET browsable=1 WHERE key=?`, keys[30])
 	exec(`DELETE FROM catalog_collections WHERE tmdb_id=6`)
-	if err := RebuildLibraryCounts(ctx, db); err != nil {
+	if err := RebuildLibraryCounts(ctx, db, now); err != nil {
 		t.Fatal(err)
 	}
 	check("after a rebuild")

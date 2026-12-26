@@ -168,7 +168,7 @@ func TestExplainBrowsabilityAndOwnerIncludes(t *testing.T) {
 	if _, err := c.IncludeTitle(ctx, french.Key); err != nil {
 		t.Fatal(err)
 	}
-	if !c.Visible(&french) || !c.SearchVisible(&french) {
+	if !c.Visible(context.Background(), &french) || !c.SearchVisibleInScope(context.Background(), &french) {
 		t.Fatal("owner-included title remained hidden from global Visible/SearchVisible")
 	}
 	if !c.VisibleForViewer(inheritedViewer, &french) || !c.DiscoveryVisibleForViewer(inheritedViewer, &french) {
@@ -233,7 +233,7 @@ func TestOwnerIncludesRespectHardGates(t *testing.T) {
 	}
 	safeSvc.SetCatalogPolicy(c.VisibleForViewer, c.DiscoveryVisibleForViewer)
 	c.SetOwnerContentPolicy(func(_ context.Context, title *core.Title) bool {
-		return safeSvc.PolicyAllowed(owner, title)
+		return safeSvc.PolicyAllowedContext(context.Background(), owner, title)
 	})
 
 	gatedKey := core.MovieKey(404)
@@ -289,12 +289,7 @@ func TestOwnerIncludesRespectHardGates(t *testing.T) {
 	assertRejected("digital-gated", core.Title{
 		Key: core.MovieKey(403), Type: core.TypeMovie, Title: "In Theatres Now",
 		VoteCount: 10, Released: now.Add(-10 * 24 * time.Hour), HomeReleaseChecked: true,
-	}, "Waiting for a playable release (new movie)", true)
-
-	assertRejected("availability-gated", core.Title{
-		Key: gatedKey, Type: core.TypeMovie, Title: "Unplayable New Movie",
-		VoteCount: 10, Released: now.Add(-200 * 24 * time.Hour),
-	}, "Waiting for a playable release (new movie)", true)
+	}, "Waiting for a home release", true)
 
 	assertRejected("owner-content-policy-genre", core.Title{
 		Key: core.MovieKey(405), Type: core.TypeMovie, Title: "Blocked Horror",
@@ -324,6 +319,13 @@ func TestOwnerIncludesRespectHardGates(t *testing.T) {
 	if safeSvc.Allowed(kid, &pg13) {
 		t.Fatal("viewer MaxContentRating=PG was bypassed by owner include")
 	}
+
+	cfg.ReleaseMode = config.ModePlayable
+	c.UpdateConfig(cfg)
+	assertRejected("availability-gated", core.Title{
+		Key: gatedKey, Type: core.TypeMovie, Title: "Unplayable New Movie",
+		VoteCount: 10, Released: now.Add(-10 * 24 * time.Hour),
+	}, "Waiting for a playable release (new movie)", true)
 }
 
 func TestOwnerIncludesPostgresDDLAndBrowsePlan(t *testing.T) {
@@ -346,14 +348,14 @@ func TestOwnerIncludesPostgresDDLAndBrowsePlan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	whereBefore, _, err := c.browseWhere(core.Filter{Type: core.TypeMovie, LocalOnly: true})
+	whereBefore, _, err := c.browseWhere(ctx, core.Filter{Type: core.TypeMovie, LocalOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.IncludeTitle(ctx, movie.Key); err != nil {
 		t.Fatal(err)
 	}
-	whereAfter, _, err := c.browseWhere(core.Filter{Type: core.TypeMovie, LocalOnly: true})
+	whereAfter, _, err := c.browseWhere(ctx, core.Filter{Type: core.TypeMovie, LocalOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

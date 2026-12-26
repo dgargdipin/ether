@@ -447,3 +447,39 @@ func TestPluginByteSourceDirectPlayRangesSuffixAndParallel(t *testing.T) {
 		})
 	}
 }
+
+type leadTakingSource struct{ position, lead int64 }
+
+func (s *leadTakingSource) DrivingReadAhead(playID string, position, n int64) bool {
+	return playID == "viewer-play" && s.lead > 0 && s.position == position && s.lead == n
+}
+
+func (s *leadTakingSource) SetReadAheadLead(position, n int64) bool {
+	s.position, s.lead = position, n
+	return true
+}
+
+func TestKindMediaSourceForwardsTheReadAheadLead(t *testing.T) {
+	inner := &leadTakingSource{}
+	if !(&kindMediaSource{inner: inner}).SetReadAheadLead(90, 9) || inner.position != 90 || inner.lead != 9 {
+		t.Fatalf("lead not forwarded: position %d, lead %d", inner.position, inner.lead)
+	}
+	if (&kindMediaSource{inner: struct{}{}}).SetReadAheadLead(90, 9) {
+		t.Fatal("a source without a read-ahead lead reported taking one")
+	}
+	if !(&kindMediaSource{inner: inner}).DrivingReadAhead("viewer-play", 90, 9) {
+		t.Fatal("read-ahead reader not forwarded")
+	}
+	inner.lead = 0
+	if (&kindMediaSource{inner: inner}).DrivingReadAhead("viewer-play", 90, 9) {
+		t.Fatal("reported an absent reader")
+	}
+	// Pause is not forwarded: a wrapped debrid source sees no new call.
+	var k any = &kindMediaSource{inner: inner}
+	if _, ok := k.(interface{ SetPlaybackPaused(bool) }); ok {
+		t.Fatal("the wrapper forwards pause")
+	}
+	if _, ok := k.(interface{ ReleasePausedBuffers() }); ok {
+		t.Fatal("the wrapper forwards the release of paused buffers")
+	}
+}

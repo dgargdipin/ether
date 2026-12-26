@@ -3,18 +3,22 @@ package sessions
 import (
 	"context"
 	"database/sql"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/store"
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const decisionDBTimeout = 5 * time.Second
 
-// DecisionArms owns per-player decision authorization and durable publication.
-// The host cancels ctx and joins wg before clearing its durable rows on shutdown.
+// DecisionArms owns per-player decision authorization and, in a cluster, its
+// publication to the peers. db is the cluster's shared database, or nil on a
+// standalone server: there no other process ever reads an arm, so arms live
+// in memory only. The host cancels ctx and
+// joins wg before clearing its durable rows on shutdown.
 type DecisionArms struct {
 	ctx                context.Context
 	db                 *sql.DB
@@ -26,41 +30,10 @@ type DecisionArms struct {
 	decisionArms       map[string]decisionArm
 	decisionWriterOnce sync.Once
 	decisionWriter     chan decisionArmWrite
-	localWrites        *store.Outbox[decisionArmKey, decisionArmWrite]
 }
 
 func NewDecisionArms(ctx context.Context, db *sql.DB, now func() time.Time, node string, log *slog.Logger, wg *sync.WaitGroup) *DecisionArms {
 	return &DecisionArms{ctx: ctx, db: db, now: now, node: node, log: log, wg: wg}
-}
-
-func (s *DecisionArms) enableLocalPersistence() {
-	s.localWrites = store.NewOutbox(store.OutboxOptions[decisionArmKey, decisionArmWrite]{
-		Name: "Plex decision arms", Logger: s.log, Cap: 4096, Timeout: time.Second,
-		MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
-		Merge: func(old, next decisionArmWrite) decisionArmWrite {
-			if next.disarm && next.generation != "" && old.generation != "" && old.generation != next.generation {
-				return old
-			}
-			if next.disarm && next.generation == "" {
-				next.generation = old.generation
-			}
-			return next
-		},
-		Apply: func(ctx context.Context, _ decisionArmKey, cmd decisionArmWrite) error {
-			active := 1
-			if cmd.disarm {
-				active = 0
-			}
-			_, err := s.db.ExecContext(ctx, `INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id,active,generation)
- VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,client_id,session_id,title_key) DO UPDATE SET
- active=excluded.active,generation=CASE WHEN excluded.active=0 AND excluded.generation='' THEN plex_decision_arms.generation ELSE excluded.generation END,
- expires=CASE WHEN plex_decision_arms.expires>excluded.expires THEN plex_decision_arms.expires ELSE excluded.expires END,
- node_id=excluded.node_id
- WHERE excluded.active=1 OR excluded.generation='' OR plex_decision_arms.generation IN ('',excluded.generation)`,
-				cmd.user, cmd.client, cmd.session, cmd.key, cmd.expires, s.node, active, cmd.generation)
-			return err
-		},
-	})
 }
 
 func (s *DecisionArms) Expire(now time.Time) {
@@ -86,12 +59,13 @@ type decisionArm struct {
 	client, session string
 	items           map[core.RatingKey]bool
 	generations     map[core.RatingKey]string
+	probes          map[core.RatingKey]bool
 	at              time.Time
 }
 
 // The public player session owns its decision state; the encoder's session=
 // value is an independent delivery handle and cannot authorize another player.
-func (s *DecisionArms) Arm(pr DecisionOwner, key core.RatingKey) {
+func (s *DecisionArms) Arm(ctx context.Context, pr DecisionOwner, key core.RatingKey) {
 	if pr.ID == "" || key == 0 {
 		return
 	}
@@ -101,6 +75,10 @@ func (s *DecisionArms) Arm(pr DecisionOwner, key core.RatingKey) {
 	}
 	id := pr.ID
 	a := s.decisionArms[id]
+	if _, seen := a.items[key]; pr.Probe && seen && s.now().Sub(a.at) <= 3*time.Minute {
+		s.mu.Unlock()
+		return
+	}
 	if a.items == nil {
 		a.items = make(map[core.RatingKey]bool)
 	}
@@ -110,16 +88,43 @@ func (s *DecisionArms) Arm(pr DecisionOwner, key core.RatingKey) {
 		a.generations = make(map[core.RatingKey]string)
 	}
 	a.generations[key] = pr.Generation
+	if pr.Probe {
+		if a.probes == nil {
+			a.probes = make(map[core.RatingKey]bool)
+		}
+		a.probes[key] = true
+	} else {
+		delete(a.probes, key)
+	}
 	a.at = s.now()
 	s.decisionArms[id] = a
-	if s.localWrites != nil {
-		s.enqueueLocal(pr, key, false, a.at)
-		s.mu.Unlock()
+	s.mu.Unlock()
+	if pr.Probe {
+		// A HEAD skips immediate arm publication. Refresh shares it with peers.
 		return
 	}
-	s.mu.Unlock()
-	s.persistDecisionChange(pr, key, false)
+	s.persistDecisionChange(ctx, pr, key, false)
 }
+
+// Rearm lets a completed decision recover its own stopped delivery. A newer
+// decision may have committed on another node since the start read the stop.
+func (s *DecisionArms) Rearm(ctx context.Context, pr DecisionOwner, key core.RatingKey) bool {
+	if s.db == nil {
+		s.Arm(ctx, pr, key)
+		return true
+	}
+	ctx, cancel := context.WithTimeout(store.CaptureQueryAttribution(ctx).WithContext(s.ctx), decisionDBTimeout)
+	defer cancel()
+	now := s.now()
+	result, err := s.db.ExecContext(ctx, `UPDATE plex_decision_arms SET active=1,expires=? WHERE user_id=? AND client_id=? AND session_id=? AND title_key=? AND generation=? AND active=0 AND expires>=?`, now.Add(3*time.Minute).UnixMilli(), pr.UserID, pr.ClientID, pr.SessionID, key, pr.Generation, now.UnixMilli())
+	if err != nil {
+		s.log.Warn("re-arm playback decision", "err", err)
+		return false
+	}
+	n, err := result.RowsAffected()
+	return err == nil && n == 1
+}
+
 func (s *DecisionArms) Armed(pr DecisionOwner, key core.RatingKey) bool {
 	if pr.ID == "" {
 		return false
@@ -129,12 +134,13 @@ func (s *DecisionArms) Armed(pr DecisionOwner, key core.RatingKey) bool {
 	a, ok := s.decisionArms[id]
 	if ok && s.now().Sub(a.at) <= 3*time.Minute {
 		active, known := a.items[key]
-		armed := key == 0 || active
+		generation := a.generations[key]
+		armed := key == 0 || active && (pr.Generation == "" || generation == "" || generation == pr.Generation)
 		if armed {
 			a.at = s.now()
 			s.decisionArms[id] = a
 		}
-		if (s.db == nil || s.localWrites != nil) && (key == 0 || known) {
+		if s.db == nil && (key == 0 || known) {
 			s.mu.Unlock()
 			return armed
 		}
@@ -150,6 +156,10 @@ func (s *DecisionArms) Armed(pr DecisionOwner, key core.RatingKey) bool {
 	if key != 0 {
 		query += ` AND title_key=? AND active=1`
 		args = append(args, key)
+		if pr.Generation != "" {
+			query += ` AND (generation=? OR generation='')`
+			args = append(args, pr.Generation)
+		}
 	}
 	query += ` LIMIT 1`
 	var found int
@@ -162,11 +172,6 @@ func (s *DecisionArms) Armed(pr DecisionOwner, key core.RatingKey) bool {
 func (s *DecisionArms) Current(pr DecisionOwner, key core.RatingKey) bool {
 	if pr.Generation == "" {
 		return true
-	}
-	if s.localWrites != nil {
-		if _, generation, known := s.localItem(pr.ID, key); known {
-			return generation == "" || generation == pr.Generation
-		}
 	}
 	if s.db != nil {
 		ctx, cancel := context.WithTimeout(s.ctx, decisionDBTimeout)
@@ -185,17 +190,12 @@ func (s *DecisionArms) Current(pr DecisionOwner, key core.RatingKey) bool {
 // the player's own stop. A start carrying that generation is a stale request
 // from a finished playback, not a new one: it must not reopen it. Without a
 // generation there is nothing to compare, so nothing is stale.
-func (s *DecisionArms) Stopped(pr DecisionOwner, key core.RatingKey) bool {
+func (s *DecisionArms) Stopped(request context.Context, pr DecisionOwner, key core.RatingKey) bool {
 	if pr.ID == "" || pr.Generation == "" || key == 0 {
 		return false
 	}
-	if s.localWrites != nil {
-		if active, generation, known := s.localItem(pr.ID, key); known {
-			return !active && generation == pr.Generation
-		}
-	}
 	if s.db != nil {
-		ctx, cancel := context.WithTimeout(s.ctx, decisionDBTimeout)
+		ctx, cancel := context.WithTimeout(store.CaptureQueryAttribution(request).WithContext(s.ctx), decisionDBTimeout)
 		defer cancel()
 		var found int
 		return s.db.QueryRowContext(ctx, `SELECT 1 FROM plex_decision_arms WHERE user_id=? AND client_id=? AND session_id=? AND title_key=? AND active=0 AND generation=? AND expires>=? LIMIT 1`, pr.UserID, pr.ClientID, pr.SessionID, key, pr.Generation, s.now().UnixMilli()).Scan(&found) == nil
@@ -210,20 +210,9 @@ func (s *DecisionArms) Stopped(pr DecisionOwner, key core.RatingKey) bool {
 	return seen && !active && a.generations[key] == pr.Generation
 }
 
-func (s *DecisionArms) localItem(id string, key core.RatingKey) (bool, string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	arm, ok := s.decisionArms[id]
-	if !ok || s.now().Sub(arm.at) > 3*time.Minute {
-		return false, "", false
-	}
-	active, seen := arm.items[key]
-	return active, arm.generations[key], seen
-}
-
 // Stopping one item clears its start/bandwidth authorization while retaining
 // the session's history of having made a decision.
-func (s *DecisionArms) Disarm(pr DecisionOwner, key core.RatingKey) {
+func (s *DecisionArms) Disarm(ctx context.Context, pr DecisionOwner, key core.RatingKey) {
 	if pr.ID == "" {
 		return
 	}
@@ -232,47 +221,28 @@ func (s *DecisionArms) Disarm(pr DecisionOwner, key core.RatingKey) {
 	if a, ok := s.decisionArms[id]; ok {
 		if _, seen := a.items[key]; seen && (pr.Generation == "" || a.generations[key] == "" || a.generations[key] == pr.Generation) {
 			a.items[key] = false
-			if s.localWrites != nil && pr.Generation == "" {
-				pr.Generation = a.generations[key]
-			}
 			s.decisionArms[id] = a
 		}
 	}
-	if s.localWrites != nil {
-		s.enqueueLocal(pr, key, true, s.now())
-		s.mu.Unlock()
-		return
-	}
 	s.mu.Unlock()
-	s.persistDecisionChange(pr, key, true)
-}
-
-type decisionArmKey struct {
-	user            int64
-	client, session string
-	item            core.RatingKey
-}
-
-// Called inside the same lock as the local mutation, so an older arm or
-// generation-aware disarm cannot overtake a later one.
-func (s *DecisionArms) enqueueLocal(pr DecisionOwner, key core.RatingKey, disarm bool, now time.Time) {
-	cmd := decisionArmWrite{disarm: disarm, user: pr.UserID, client: pr.ClientID, session: pr.SessionID, generation: pr.Generation, key: key, expires: now.Add(3 * time.Minute).UnixMilli()}
-	s.localWrites.Enqueue(decisionArmKey{pr.UserID, pr.ClientID, pr.SessionID, key}, cmd)
+	s.persistDecisionChange(ctx, pr, key, true)
 }
 
 type decisionArmWrite struct {
 	disarm          bool
+	probe           bool
 	user            int64
 	client, session string
 	generation      string
 	key             core.RatingKey
 	expires         int64
 	done            chan struct{}
+	attribution     store.QueryAttribution
 }
 
 // Shared runtimes acknowledge publication before the request returns, so
 // another node can serve the start without relying on this process's memory.
-func (s *DecisionArms) persistDecisionChange(pr DecisionOwner, key core.RatingKey, disarm bool) {
+func (s *DecisionArms) persistDecisionChange(ctx context.Context, pr DecisionOwner, key core.RatingKey, disarm bool) {
 	if s.db == nil {
 		return
 	}
@@ -281,7 +251,7 @@ func (s *DecisionArms) persistDecisionChange(pr DecisionOwner, key core.RatingKe
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.writeDecisionArms() }()
 	})
-	cmd := decisionArmWrite{disarm: disarm, user: pr.UserID, client: pr.ClientID, session: pr.SessionID, generation: pr.Generation, key: key, expires: s.now().Add(3 * time.Minute).UnixMilli(), done: make(chan struct{})}
+	cmd := decisionArmWrite{disarm: disarm, user: pr.UserID, client: pr.ClientID, session: pr.SessionID, generation: pr.Generation, key: key, expires: s.now().Add(3 * time.Minute).UnixMilli(), done: make(chan struct{}), attribution: store.CaptureQueryAttribution(ctx)}
 	select {
 	case s.decisionWriter <- cmd:
 	case <-s.ctx.Done():
@@ -310,9 +280,10 @@ func (s *DecisionArms) writeDecisionArms() {
 				}
 			}
 			ctx, cancel := context.WithTimeout(s.ctx, decisionDBTimeout)
-			tx, err := s.db.BeginTx(ctx, nil)
+			tx, err := s.db.BeginTx(first.attribution.WithContext(ctx), nil)
 			if err == nil {
 				for _, cmd := range batch {
+					stmtCtx := cmd.attribution.WithContext(ctx)
 					if cmd.disarm {
 						query := `UPDATE plex_decision_arms SET active=0 WHERE user_id=? AND client_id=? AND session_id=? AND title_key=?`
 						args := []any{cmd.user, cmd.client, cmd.session, cmd.key}
@@ -320,20 +291,25 @@ func (s *DecisionArms) writeDecisionArms() {
 							query += ` AND (generation=? OR generation='')`
 							args = append(args, cmd.generation)
 						}
-						_, err = tx.ExecContext(ctx, query, args...)
+						_, err = tx.ExecContext(stmtCtx, query, args...)
 						if err != nil {
 							break
 						}
 						continue
 					}
-					_, err = tx.ExecContext(ctx, `INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id,active,generation) VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(user_id,client_id,session_id,title_key) DO UPDATE SET active=1,generation=excluded.generation,expires=CASE WHEN plex_decision_arms.expires>excluded.expires THEN plex_decision_arms.expires ELSE excluded.expires END,node_id=CASE WHEN plex_decision_arms.expires>excluded.expires THEN plex_decision_arms.node_id ELSE excluded.node_id END`, cmd.user, cmd.client, cmd.session, cmd.key, cmd.expires, s.node, cmd.generation)
+					_, err = tx.ExecContext(stmtCtx, `INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id,active,generation)
+VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(user_id,client_id,session_id,title_key) DO UPDATE SET
+active=1,generation=excluded.generation,
+expires=CASE WHEN plex_decision_arms.expires>excluded.expires THEN plex_decision_arms.expires ELSE excluded.expires END,
+node_id=CASE WHEN plex_decision_arms.expires>excluded.expires THEN plex_decision_arms.node_id ELSE excluded.node_id END
+WHERE plex_decision_arms.active<>1 OR plex_decision_arms.generation<>excluded.generation OR plex_decision_arms.expires<excluded.expires
+OR (plex_decision_arms.expires=excluded.expires AND plex_decision_arms.node_id<>excluded.node_id)`, cmd.user, cmd.client, cmd.session, cmd.key, cmd.expires, s.node, cmd.generation)
 					if err != nil {
 						break
 					}
 				}
-				if err == nil {
-					_, err = tx.ExecContext(ctx, `DELETE FROM plex_decision_arms WHERE expires<?`, s.now().UnixMilli())
-				}
+				// All readers check expiry. The session janitors prune
+				// those rows independently of publishing a decision.
 				if err == nil {
 					err = tx.Commit()
 				} else {
@@ -352,7 +328,6 @@ func (s *DecisionArms) writeDecisionArms() {
 }
 
 // The session janitor refreshes live arms and removes expired durable entries.
-// Timeline and read handlers update only memory; SQLite writes stay here.
 func (s *DecisionArms) Refresh(now time.Time) {
 	if s.db == nil {
 		return
@@ -364,10 +339,16 @@ func (s *DecisionArms) Refresh(now time.Time) {
 			continue
 		}
 		for key, active := range arm.items {
-			rows = append(rows, decisionArmWrite{disarm: !active, user: arm.user, client: arm.client, session: arm.session, generation: arm.generations[key], key: key, expires: arm.at.Add(3 * time.Minute).UnixMilli()})
+			rows = append(rows, decisionArmWrite{disarm: !active, probe: arm.probes[key], user: arm.user, client: arm.client, session: arm.session, generation: arm.generations[key], key: key, expires: arm.at.Add(3 * time.Minute).UnixMilli()})
 		}
 	}
 	s.mu.Unlock()
+	if len(rows) == 0 {
+		// Nothing live to extend. Expired rows are invisible to every
+		// read (expires>=now) and the broker's prune removes them, so an
+		// idle cluster node begins no transaction here.
+		return
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, decisionDBTimeout)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -380,7 +361,15 @@ func (s *DecisionArms) Refresh(now time.Time) {
 		if row.disarm {
 			active = 0
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id,active,generation) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,client_id,session_id,title_key) DO UPDATE SET expires=CASE WHEN plex_decision_arms.expires>excluded.expires THEN plex_decision_arms.expires ELSE excluded.expires END,node_id=CASE WHEN plex_decision_arms.expires>excluded.expires THEN plex_decision_arms.node_id ELSE excluded.node_id END WHERE plex_decision_arms.generation=excluded.generation`, row.user, row.client, row.session, row.key, row.expires, s.node, active, row.generation); err != nil {
+		// A HEAD may seed a missing arm, but its refresh may not change a
+		// durable decision or tombstone, even if the generation matches.
+		query := `INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id,active,generation) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,client_id,session_id,title_key) `
+		if row.probe {
+			query += `DO NOTHING`
+		} else {
+			query += `DO UPDATE SET expires=excluded.expires,node_id=excluded.node_id WHERE plex_decision_arms.generation=excluded.generation AND plex_decision_arms.expires<excluded.expires`
+		}
+		if _, err = tx.ExecContext(ctx, query, row.user, row.client, row.session, row.key, row.expires, s.node, active, row.generation); err != nil {
 			return
 		}
 	}
@@ -389,6 +378,7 @@ func (s *DecisionArms) Refresh(now time.Time) {
 	}
 	if err = tx.Commit(); err != nil {
 		s.log.Warn("refresh playback decision arms", "err", err)
+		return
 	}
 }
 
@@ -398,10 +388,14 @@ func (s *DecisionArms) ClearOwn() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), decisionDBTimeout)
 	defer cancel()
-	if s.localWrites != nil && s.ctx.Err() != nil {
-		if err := s.localWrites.Close(ctx); err != nil {
-			s.log.Warn("Plex decision arms still pending at shutdown", "err", err)
+	// A node that published nothing has nothing to clear: look before
+	// deleting, so starting or stopping an idle node writes nothing.
+	var own int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM plex_decision_arms WHERE node_id=? LIMIT 1`, s.node).Scan(&own); err != nil {
+		if err != sql.ErrNoRows {
+			s.log.Warn("clear playback decision arms", "err", err)
 		}
+		return
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM plex_decision_arms WHERE node_id=?`, s.node); err != nil {
 		s.log.Warn("clear playback decision arms", "err", err)

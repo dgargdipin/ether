@@ -269,7 +269,7 @@ const MaxPlaylistSummary = 1000
 // description and returns it with visible item keys.
 func (s *Service) EditViewerPlaylist(ctx context.Context, viewer *core.Viewer, key core.RatingKey, name, summary *string) (*core.Playlist, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	v, playlist, err := s.mutablePlaylist(ctx, viewer, key)
+	v, playlist, err := s.mutablePlaylist(ctx, viewer, key, true)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +333,7 @@ func (s *Service) AddViewerPlaylistEntries(ctx context.Context, viewer *core.Vie
 
 func (s *Service) appendPlaylistItems(ctx context.Context, viewer *core.Viewer, key core.RatingKey, items []core.RatingKey, maxItems int) (*core.Playlist, *core.User, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	v, playlist, err := s.mutablePlaylist(ctx, viewer, key)
+	v, playlist, err := s.mutablePlaylist(ctx, viewer, key, maxItems > 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -346,7 +346,7 @@ func (s *Service) appendPlaylistItems(ctx context.Context, viewer *core.Viewer, 
 	}
 	if len(expanded) > 0 {
 		playlist, err = s.mutatePlaylist(ctx, v.ID, playlist.Key, core.PlaylistMutation{
-			Operation: "add", Items: expanded, MaxItems: maxItems,
+			Operation: "add", Items: expanded, MaxItems: maxItems, SkipSnapshot: maxItems == 0,
 		})
 	}
 	return playlist, v, err
@@ -365,7 +365,7 @@ func (s *Service) RemovePlaylistItem(ctx context.Context, viewer *core.Viewer, k
 // mutation. No catalog access is needed while holding the playlist write lock.
 func (s *Service) EditPlaylistEntries(ctx context.Context, viewer *core.Viewer, key core.RatingKey, resolve func([]frontend.PlaylistEntry) (core.PlaylistMutation, error)) error {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	v, playlist, err := s.mutablePlaylist(ctx, viewer, key)
+	v, playlist, err := s.mutablePlaylist(ctx, viewer, key, true)
 	if err != nil {
 		return err
 	}
@@ -377,6 +377,7 @@ func (s *Service) EditPlaylistEntries(ctx context.Context, viewer *core.Viewer, 
 	if err != nil || edit.Operation == "" {
 		return err
 	}
+	edit.SkipSnapshot = true
 	_, err = s.mutatePlaylist(ctx, v.ID, key, edit)
 	return err
 }
@@ -451,7 +452,7 @@ func (s *Service) MoveViewerPlaylistEntry(ctx context.Context, viewer *core.View
 
 func (s *Service) DeletePlaylist(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	v, playlist, err := s.mutablePlaylist(ctx, viewer, key)
+	v, playlist, err := s.mutablePlaylist(ctx, viewer, key, true)
 	if err != nil {
 		return err
 	}
@@ -480,14 +481,23 @@ func (s *Service) TitlePlaylists(ctx context.Context, viewer *core.Viewer, title
 	if err != nil {
 		return nil, err
 	}
-	lists, err := s.d.Playlists.List(ctx, v.ID)
+	list := s.d.Playlists.List
+	container := target.Type == core.TypeShow || target.Type == core.TypeSeason
+	if direct, ok := s.d.Playlists.(interface {
+		ListTitleMembership(context.Context, int64, core.RatingKey) ([]core.Playlist, error)
+	}); ok && !container {
+		list = func(ctx context.Context, userID int64) ([]core.Playlist, error) {
+			return direct.ListTitleMembership(ctx, userID, titleKey)
+		}
+	}
+	lists, err := list(ctx, v.ID)
 	if err != nil {
 		return nil, err
 	}
 	// Match only entries in the viewer's playlists. A series' total number of
 	// descendants has no bearing on the membership lookup.
 	members := map[core.RatingKey]bool{titleKey: true}
-	if target.Type == core.TypeShow || target.Type == core.TypeSeason {
+	if container {
 		plugin := titleKey.IsPluginKey()
 		var candidates []core.RatingKey
 		seen := make(map[core.RatingKey]bool)
@@ -562,13 +572,13 @@ func playlistDescendant(title core.Title, target *core.Title) bool {
 	return !title.Key.Allocated() && core.SeasonKey(title.Key.TMDB(), title.Key.Season()) == target.Key
 }
 
-func (s *Service) mutablePlaylist(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.User, *core.Playlist, error) {
+func (s *Service) mutablePlaylist(ctx context.Context, viewer *core.Viewer, key core.RatingKey, withMembers bool) (*core.User, *core.Playlist, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
 		return nil, nil, err
 	}
-	playlist, err := s.ownedPlaylist(ctx, v, key)
+	playlist, err := s.readOwnedPlaylist(ctx, v, key, withMembers)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -579,10 +589,18 @@ func (s *Service) mutablePlaylist(ctx context.Context, viewer *core.Viewer, key 
 }
 
 func (s *Service) ownedPlaylist(ctx context.Context, v *core.User, key core.RatingKey) (*core.Playlist, error) {
+	return s.readOwnedPlaylist(ctx, v, key, true)
+}
+
+func (s *Service) readOwnedPlaylist(ctx context.Context, v *core.User, key core.RatingKey, withMembers bool) (*core.Playlist, error) {
 	if s.d.Playlists == nil || key.Kind() != core.KindPlaylist {
 		return nil, core.ErrNotFound
 	}
-	playlist, err := s.d.Playlists.Get(ctx, v.ID, key)
+	load := s.d.Playlists.Get
+	if reader, ok := s.d.Playlists.(frontend.PlaylistHeaderReader); ok && !withMembers {
+		load = reader.GetHeader
+	}
+	playlist, err := load(ctx, v.ID, key)
 	if err != nil {
 		return nil, err
 	}
@@ -679,13 +697,14 @@ func (s *Service) expandPlaylistKeys(ctx context.Context, v *core.User, keys []c
 		}
 		switch key.Kind() {
 		case core.KindShow:
-			if _, err := s.item(ctx, v, key); err != nil {
+			expansionCtx := core.WithCompleteEpisodeList(core.WithColdDetail(ctx, key), key)
+			if _, err := s.item(expansionCtx, v, key); err != nil {
 				return nil, false, err
 			}
 			var eps []core.Title
 			if s.d.Grandchildren != nil {
 				var err error
-				eps, err = s.d.Grandchildren(ctx, v, key)
+				eps, err = s.d.Grandchildren(expansionCtx, v, key)
 				if err != nil {
 					return nil, false, err
 				}
@@ -774,7 +793,7 @@ func (s *Service) loadPlaylistTitles(ctx context.Context, v *core.User, keys []c
 	if len(pluginKeys) > 0 && s.d.PluginLibraries != nil {
 		for start := 0; start < len(pluginKeys); start += playlistTitleBatchSize {
 			chunk := pluginKeys[start:min(start+playlistTitleBatchSize, len(pluginKeys))]
-			views, err := s.d.PluginLibraries.ItemsMany(ctx, chunk)
+			views, err := s.d.PluginLibraries.ItemsMany(core.WithPluginDiscovery(ctx), chunk)
 			if err != nil {
 				return nil, err
 			}
@@ -803,25 +822,24 @@ func (s *Service) loadPlaylistTitles(ctx context.Context, v *core.User, keys []c
 	}
 	if len(catalogKeys) > 0 {
 		if s.d.CachedGetMany != nil {
-			for start := 0; start < len(catalogKeys); start += playlistTitleBatchSize {
-				chunk := catalogKeys[start:min(start+playlistTitleBatchSize, len(catalogKeys))]
-				titles, err := s.d.CachedGetMany(ctx, chunk)
-				if err != nil {
-					return nil, err
+			// The catalogue binds the whole key set and batches the facts it
+			// needs. Splitting here repeated those reads for long playlists.
+			titles, err := s.d.CachedGetMany(ctx, catalogKeys)
+			if err != nil {
+				return nil, err
+			}
+			loaded := make([]core.Title, 0, len(titles))
+			for _, k := range catalogKeys {
+				if t, ok := titles[k]; ok && t.Key == k {
+					loaded = append(loaded, t)
 				}
-				loaded := make([]core.Title, 0, len(titles))
-				for _, k := range chunk {
-					if t, ok := titles[k]; ok && t.Key == k {
-						loaded = append(loaded, t)
-					}
-				}
-				allowed, err := s.allowTitles(ctx, v, loaded)
-				if err != nil {
-					return nil, err
-				}
-				for _, t := range allowed {
-					out[t.Key] = t
-				}
+			}
+			allowed, err := s.allowTitles(ctx, v, loaded)
+			if err != nil {
+				return nil, err
+			}
+			for _, t := range allowed {
+				out[t.Key] = t
 			}
 		} else {
 			for _, k := range catalogKeys {

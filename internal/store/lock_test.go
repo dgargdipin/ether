@@ -2,10 +2,14 @@ package store
 
 import (
 	"context"
+	"net/url"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // LockKey makes "read, then write" atomic across connections: concurrent
@@ -121,4 +125,82 @@ func TestSessionLockExcludesUntilUnlock(t *testing.T) {
 	if _, err := SessionLock(cctx, db, "site:a"); err == nil {
 		t.Fatal("waiting past the deadline should fail")
 	}
+}
+
+func TestPostgresWorkerLeaseLeavesShortLockPoolAvailable(t *testing.T) {
+	dsn := pgURL(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fixture := OpenTest(t)
+	var schema string
+	if err := fixture.QueryRowContext(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	uri, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := uri.Query()
+	query.Set("search_path", schema)
+	uri.RawQuery = query.Encode()
+	db, _, err := OpenWith(ctx, Options{Driver: "postgres", URL: uri.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// Use the test's schema in the key because advisory locks are scoped
+	// to the database, not to the test schema.
+	key := schema + ":placement"
+	long, acquired, err := TryWorkerSessionLock(ctx, db, key, true)
+	if err != nil || !acquired {
+		t.Fatalf("worker lease: acquired=%v, err=%v", acquired, err)
+	}
+	t.Cleanup(long)
+	var short []func()
+	for i := range 4 {
+		u, acquired, err := TrySessionLock(ctx, db, schema+":short:"+strconv.Itoa(i))
+		if err != nil || !acquired {
+			t.Fatalf("short lock %d with worker active: acquired=%v, err=%v", i, acquired, err)
+		}
+		u = sync.OnceFunc(u)
+		short = append(short, u)
+		t.Cleanup(u)
+	}
+	short[0]()
+	if u, acquired, err := TrySessionLock(ctx, db, key); err != nil || acquired {
+		if u != nil {
+			u()
+		}
+		t.Fatalf("exclusive contender while shared worker holds lease: acquired=%v, err=%v", acquired, err)
+	}
+}
+
+func TestSessionUnlockKeepsAccountingAfterCancellation(t *testing.T) {
+	db := OpenTest(t)
+	census := StartCensus()
+	defer census.Stop()
+	ctx, stats := WithQueryStats(perftrace.WithOrigin(t.Context(), "lock holder"))
+	ctx, cancel := context.WithCancel(ctx)
+	unlock, err := SessionLock(ctx, db, "test:session-accounting")
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if DialectOf(db) != Postgres {
+		if unlock != nil || stats.Queries() != 0 {
+			t.Fatal("SQLite should take no session lock")
+		}
+		return
+	}
+	unlock()
+	if stats.Queries() != 2 {
+		t.Fatalf("expected acquire and release, got %+v", stats.Statements())
+	}
+	for _, origin := range census.Origins() {
+		if origin.Origin == "lock holder" && !origin.Unattributed && origin.Statements == 2 {
+			return
+		}
+	}
+	t.Fatalf("lock holder census: %+v", census.Origins())
 }

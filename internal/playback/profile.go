@@ -1,10 +1,12 @@
 package playback
 
 import (
+	"context"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // ratingMedia scopes a profile choice to the title kind. A key with no
@@ -25,6 +27,13 @@ func (m *Manager) selectProfile(caps core.ClientCaps, user *core.User, key core.
 		return m.deps.SelectTitleProfile(caps, user, key)
 	}
 	return m.deps.SelectProfile(caps, user, ratingMedia(key))
+}
+
+func (m *Manager) selectReadProfile(ctx context.Context, caps core.ClientCaps, user *core.User, key core.RatingKey) core.QualityProfile {
+	if ctx != nil && reqmemo.PageSnapshot(ctx) && m.deps.SelectTitleProfileContext != nil {
+		return m.deps.SelectTitleProfileContext(ctx, caps, user, key)
+	}
+	return m.selectProfile(caps, user, key)
 }
 
 func (m *Manager) profileAudioLanguage(profile core.QualityProfile, title *core.Title) string {

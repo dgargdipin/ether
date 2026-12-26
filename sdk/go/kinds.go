@@ -41,6 +41,8 @@ type KindItem struct {
 	Released    int64                      `json:"released,omitempty"` // unix seconds
 	Rating      float64                    `json:"rating,omitempty"`
 	Playable    bool                       `json:"playable,omitempty"`
+	AllowStereo bool                       `json:"allowStereo,omitempty"`
+	Hidden      bool                       `json:"hidden,omitempty"`
 	ChildCount  int                        `json:"childCount,omitempty"`
 	LeafCount   int                        `json:"leafCount,omitempty"`
 	Art         []KindArtRef               `json:"art,omitempty"`
@@ -70,10 +72,11 @@ type KindItemPart struct {
 
 // KindArtRef is one artwork reference on a KindItem.
 type KindArtRef struct {
-	Role   string `json:"role"`
-	URL    string `json:"url"`
-	Width  int    `json:"width,omitempty"`
-	Height int    `json:"height,omitempty"`
+	Role    string `json:"role"`
+	URL     string `json:"url,omitempty"`
+	BlobRef string `json:"blobRef,omitempty"`
+	Width   int    `json:"width,omitempty"`
+	Height  int    `json:"height,omitempty"`
 }
 
 // KindPage is one page of kind items; an empty NextCursor ends the walk.
@@ -172,15 +175,19 @@ type KindChangePage struct {
 
 // KindChangesRequest is Ether's delta-feed request.
 type KindChangesRequest struct {
-	Kind   string `json:"-"`
-	Cursor string `json:"cursor,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
+	Kind     string `json:"-"`
+	Cursor   string `json:"cursor,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+	OnDemand bool   `json:"onDemand,omitempty"`
 }
 
 // SourceQuery asks Ether to find sources (Host.ResolveSources).
 type SourceQuery struct {
-	Kind  string `json:"kind"` // indexer_search|indexer_search_results|indexer_search_cancel|indexers|debrid|debrid_check|debrid_acquire|release_files|usenet_check|nzb_request
-	Query string `json:"query,omitempty"`
+	// MediaKind names the caller's kind to use its declared search categories.
+	// Use it in place of Category to include the library's own source.
+	MediaKind string `json:"mediaKind,omitempty"`
+	Kind      string `json:"kind"` // indexer_search|indexer_search_results|indexer_search_cancel|indexers|debrid|debrid_check|debrid_acquire|release_files|usenet_check|nzb_request
+	Query     string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names;
 	// when set with an empty Query, indexer_search requests recent releases.
 	// Source plugins that declared the category answer it too.
@@ -295,7 +302,7 @@ type IndexerSearchStatus struct {
 	Status    string `json:"status,omitempty"` // answered|pending|timed_out|skipped|error
 	Results   int    `json:"results,omitempty"`
 	MS        int64  `json:"ms"`
-	Reason    string `json:"reason,omitempty"` // populated on automatic skips (for example paused_backoff)
+	Reason    string `json:"reason,omitempty"` // plain explanation for skips, or paused_backoff during circuit-breaker backoff
 	Error     string `json:"error,omitempty"`
 	Kind      string `json:"kind,omitempty"` // newznab|torznab|builtin|stremio|zilean|addon
 	MedianMS  *int64 `json:"medianMs,omitempty"`
@@ -582,11 +589,25 @@ type HTTPBasicAuth struct {
 	PasswordSecret  string `json:"passwordSecret"`
 }
 
+// PlayableAudioFacts supplies optional facts about the audio file selected
+// by a kind resolve result. Ether checks supplied facts against the opened bytes
+// before using them for direct play. Zero and empty fields are omitted.
+type PlayableAudioFacts struct {
+	Container   string `json:"container,omitempty"`
+	Codec       string `json:"codec,omitempty"`
+	BitrateKbps int    `json:"bitrateKbps,omitempty"` // Average bitrate for the whole file, in kilobits per second.
+	SampleRate  int    `json:"sampleRate,omitempty"`  // Samples per second (Hz).
+	BitDepth    int    `json:"bitDepth,omitempty"`
+	Channels    int    `json:"channels,omitempty"`
+}
+
 // PlayableSource is one candidate way to acquire an item's bytes. URL may
 // carry {itemIndex}, {pageNumber}, {byteStart}, {byteEnd} and {byteRange}
 // placeholders that Ether substitutes.
 type PlayableSource struct {
-	HTTPBasicAuth *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	ByteSourceRef  string         `json:"byteSourceRef,omitempty"`
+	ByteSourceName string         `json:"byteSourceName,omitempty"`
+	HTTPBasicAuth  *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
 	// Connections requests up to six parallel reads. Zero uses one for ordinary
 	// range sources. Authenticated shares default to two.
 	Connections int    `json:"connections,omitempty"`
@@ -604,8 +625,9 @@ type PlayableSource struct {
 	Size int64 `json:"size,omitempty"`
 	// SizeApproximate marks Size as an approximate hint (for example from a
 	// Usenet release_files estimate) rather than an exact byte count.
-	SizeApproximate bool    `json:"sizeApproximate,omitempty"`
-	DurationSec     float64 `json:"durationSec,omitempty"`
+	SizeApproximate bool                `json:"sizeApproximate,omitempty"`
+	DurationSec     float64             `json:"durationSec,omitempty"`
+	MediaFacts      *PlayableAudioFacts `json:"mediaFacts,omitempty"`
 	// DurationToleranceSec opts into open-time container duration verification
 	// when DurationSec > 0: Ether reads the container duration (reusing the
 	// durable release_probes cache) and refuses the source as wrong content
@@ -630,6 +652,18 @@ type PlayableSource struct {
 	Container *ContainerRef  `json:"container,omitempty"`
 	Release   *ReleaseHint   `json:"release,omitempty"`
 	Parts     []KindItemPart `json:"parts,omitempty"`
+	// Subtitles lists external subtitle files (SubRip or WebVTT) offered with
+	// this source. Each URL must be inside the plugin's network grants.
+	Subtitles []SourceSubtitle `json:"subtitles,omitempty"`
+}
+
+// SourceSubtitle is one external subtitle file of a PlayableSource. Language
+// is a BCP 47 or ISO 639 tag, empty when unknown; Label is the track name.
+type SourceSubtitle struct {
+	URL      string `json:"url"`
+	Language string `json:"language"`
+	Label    string `json:"label,omitempty"`
+	Forced   bool   `json:"forced,omitempty"`
 }
 
 // MediaProbeResult is the container metadata summary returned by media.probe.
@@ -722,16 +756,24 @@ func (r KindResolveRequest) HostRefused() []string {
 	}
 }
 
+// ArtURLOptions selects a stored artwork role and optional absolute URL.
+type ArtURLOptions struct {
+	BlobRef  string `json:"blobRef,omitempty"` // Directory image. Pass an empty itemRef.
+	Role     string `json:"role,omitempty"`
+	Absolute bool   `json:"absolute,omitempty"`
+}
+
 // StreamURLOptions scopes a frontend adapter stream ticket to a specific
 // zero-based item part and/or resolver PlayableSource.ID (#576, #661) and
 // optionally asks Ether to return an absolute URL using the client-visible
 // request origin or the adapter's first published address (#772).
 type StreamURLOptions struct {
-	Fallback  bool              `json:"fallback,omitempty"` // Try remaining sources when the named source cannot open.
-	PartIndex *int              `json:"partIndex,omitempty"`
-	Source    string            `json:"source,omitempty"`
-	Absolute  bool              `json:"absolute,omitempty"`
-	Wait      *StreamWaitPolicy `json:"wait,omitempty"`
+	DeviceName string            `json:"deviceName,omitempty"`
+	Fallback   bool              `json:"fallback,omitempty"` // Try remaining sources when the named source cannot open.
+	PartIndex  *int              `json:"partIndex,omitempty"`
+	Source     string            `json:"source,omitempty"`
+	Absolute   bool              `json:"absolute,omitempty"`
+	Wait       *StreamWaitPolicy `json:"wait,omitempty"`
 }
 
 // StreamWaitPolicy opts a download ticket into holding the media response
@@ -742,6 +784,7 @@ type StreamWaitPolicy struct {
 
 // KindResolveResponse is a resolver's ordered sources.
 type KindResolveResponse struct {
+	AllowStereo bool `json:"allowStereo,omitempty"`
 	// With sources, Pending is a fallback if cache policy blocks every source.
 	Pending   bool             `json:"pending,omitempty"`
 	RetryInMS int64            `json:"retryInMs,omitempty"`
@@ -1063,6 +1106,21 @@ func (p *Plugin) OnSetupTest(t SetupTester) { p.kinds().setup = t }
 // OnSetupPairing registers the handler for declared setup pairing routes.
 func (p *Plugin) OnSetupPairing(provider SetupPairingProvider) { p.kinds().pairing = provider }
 
+// ArtURL mints a scoped URL for one stored image on an authenticated adapter.
+func (c *Context) ArtURL(itemRef string, options ArtURLOptions) (string, error) {
+	host, ok := c.Ether.(interface {
+		ArtURL(context.Context, string, ArtURLOptions) (string, error)
+	})
+	if !ok {
+		return "", errors.New("art URL host service is unavailable")
+	}
+	ctx := c.Context
+	if tok := c.viewerToken(); tok != "" {
+		ctx = WithViewerToken(ctx, tok)
+	}
+	return host.ArtURL(ctx, itemRef, options)
+}
+
 // StreamURL mints a short-lived, scoped ticket for one of this plugin's own
 // kind items and returns the Ether stream URL to embed in a frontend adapter
 // response (spec §6.5). The viewer is taken from the request's X-Ether-Viewer
@@ -1128,6 +1186,9 @@ func (c *Context) StreamURLWithOptions(itemRef string, opts StreamURLOptions) (s
 	}
 	if opts.Wait != nil {
 		return "", errors.New("stream url: host does not support preparation waits")
+	}
+	if opts.DeviceName != "" {
+		return "", errors.New("stream url: host does not support device names")
 	}
 	if opts.PartIndex != nil {
 		if ph, ok := c.Ether.(PartStreamHost); ok {
@@ -1666,4 +1727,30 @@ func encodeQuery(query map[string]string) string {
 		parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(query[k]))
 	}
 	return strings.Join(parts, "&")
+}
+
+// FrontendPlaybackReport reports a client position in milliseconds on a
+// stream URL issued to the same viewer, adapter and item.
+type FrontendPlaybackReport struct {
+	StreamURL  string `json:"streamUrl"`
+	ItemRef    string `json:"itemRef"`
+	State      string `json:"state"`
+	PositionMS int64  `json:"positionMs"`
+	DurationMS int64  `json:"durationMs,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+}
+
+// ReportPlayback submits the client's timeline from an authenticated adapter request.
+func (c *Context) ReportPlayback(report FrontendPlaybackReport) error {
+	host, ok := c.Ether.(interface {
+		ReportPlayback(context.Context, FrontendPlaybackReport) error
+	})
+	if !ok {
+		return errors.New("playback reports are unavailable")
+	}
+	token := c.viewerToken()
+	if token == "" {
+		return errors.New("playback report needs an authenticated adapter request")
+	}
+	return host.ReportPlayback(WithViewerToken(c.Context, token), report)
 }

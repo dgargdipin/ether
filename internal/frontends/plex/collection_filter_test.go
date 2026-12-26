@@ -1,6 +1,8 @@
 package plex
 
 import (
+	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"testing"
@@ -75,5 +77,33 @@ func TestAllSectionsCollectionPages(t *testing.T) {
 	if mc["offset"] != float64(1) || mc["totalSize"] != float64(2) || len(rows) != 1 ||
 		rows[0].(map[string]any)["title"] != "Second Collection" {
 		t.Fatalf("second page: %s", rec.Body.String())
+	}
+}
+
+func TestGlobalCollectionKeys(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d_movie_sections", n), func(t *testing.T) {
+			f := newFixture(func(d *testServerDeps) {
+				d.Deps.Sections = []Section{
+					{ID: 1, Type: core.TypeMovie, Title: "Movies"},
+					{ID: 3, Type: core.TypeMovie, Title: "Other movies", LibraryID: 3},
+				}[:n]
+			})
+			defer f.srv.Close()
+			rec := f.get(t, "/library/collections", jsonAccept...)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /library/collections returned %d: %s", rec.Code, rec.Body.String())
+			}
+			mc := decodeJSON(t, rec)
+			rows, _ := mc["Metadata"].([]any)
+			var keys []any
+			for _, row := range rows {
+				keys = append(keys, row.(map[string]any)["ratingKey"])
+			}
+			want := core.CollectionKey(8091).String()
+			if len(keys) != 1 || keys[0] != want || mc["totalSize"] != float64(1) {
+				t.Fatalf("ratingKeys=%v totalSize=%v, want [%s] and totalSize=1", keys, mc["totalSize"], want)
+			}
+		})
 	}
 }

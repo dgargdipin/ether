@@ -11,8 +11,15 @@ import {
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { getLocale, localized, t, tn } from "../../i18n";
+import { translateConfigMessage } from "../../lib/config-fields";
 import { formatNumber } from "../../lib/format";
-import { problemReason, type ProblemLogLine, type TimelineEntry } from "../../lib/problems";
+import {
+  problemReason,
+  problemText,
+  timelineText,
+  type ProblemLogLine,
+  type TimelineEntry,
+} from "../../lib/problems";
 
 import { supportEvidenceText, supportOutcomeText } from "./supportEvidence";
 
@@ -47,6 +54,8 @@ const DETAIL_LABELS = localized<Record<string, string>>(() => ({
   error: t("Error"),
   event: t("Event"),
   exitReason: t("Why Ether stopped"),
+  ffmpegArgs: t("Conversion command"),
+  ffmpegError: t("Conversion error"),
   freeBytes: t("Free space (bytes)"),
   fromHWAccel: t("Previous hardware acceleration"),
   fromIndexer: t("Previous indexer"),
@@ -86,6 +95,7 @@ const DETAIL_LABELS = localized<Record<string, string>>(() => ({
   runId: t("Run ID"),
   sourceId: t("Source ID"),
   sourceKind: t("Source type"),
+  sourceVideo: t("Source video"),
   stage: t("Stage"),
   staleHours: t("Hours since last update"),
   stallCount: t("Playback stalls"),
@@ -108,6 +118,9 @@ const DETAIL_LABELS = localized<Record<string, string>>(() => ({
   waitedSeconds: t("Wait time (seconds)"),
   waitingReaders: t("Readers waiting"),
 }));
+
+/** Raw FFmpeg text: kept verbatim and monospaced so it can be copied. */
+const TECHNICAL_DETAIL = new Set(["ffmpegArgs", "ffmpegError"]);
 
 function detailLabel(key: string): string {
   const play = /^Play (\d+)$/.exec(key)?.[1];
@@ -180,7 +193,20 @@ function TimelineStep({
   // A step about one Play links to it in Activity › History.
   const playId = entry.detail?.playId || entry.detail?.sessionId;
   const reason = entry.detail?.reportReason;
-  let message = entry.textKey ? t(entry.textKey) : supportEvidenceText(entry.text);
+  let message = entry.textKey
+    ? t(entry.textKey)
+    : timelineText(translateConfigMessage(supportEvidenceText(entry.text)));
+  if (entry.kind === "recovery" && !entry.text) message = t("Resolved");
+  else if (entry.kind === "occurrence" && entry.detail?.cacheBlocked === "true")
+    message = problemText("problems.system.disk_low.cache.headline", {}, entry.text);
+  else if (entry.kind === "occurrence" && entry.detail?.volume === "data")
+    message = problemText("problems.system.disk_low.data.headline", {}, entry.text);
+  else if (entry.kind === "occurrence" && entry.detail?.volume?.startsWith("cache"))
+    message = problemText("problems.system.disk_low.headline", {}, entry.text);
+  else if (entry.text === "The account is answering again")
+    message = t("The account is answering again");
+  else if (entry.text === "This play was affected by the account pause")
+    message = t("This play was affected by the account pause");
   if (entry.count) message += ` ×${formatNumber(entry.count)}`;
   if (reason) message = reportReasonLabel(reason);
   else if (entry.detail?.reasonCode === "no_release" && entry.detail.reason) {
@@ -198,7 +224,7 @@ function TimelineStep({
     message = t("The shared folder is no longer used for the database");
   const beforeRecording = entry.detail?.beforeRecording === "true";
   const detail = Object.entries(entry.detail ?? {}).filter(([key, value]) => {
-    if (key === "beforeRecording") return false;
+    if (key === "beforeRecording" || key === "volume" || key === "cacheBlocked") return false;
     if (reason) return Boolean(value) && (key === "viewer" || key === "note");
     return !playId || (key !== "playId" && key !== "sessionId");
   });
@@ -225,13 +251,13 @@ function TimelineStep({
         {playId ? (
           <Link
             to={`/activity/history?play=${encodeURIComponent(playId)}`}
-            className="inline-flex items-center gap-0.5 text-xs font-medium text-primary hover:underline"
+            className="inline-flex items-center gap-0.5 text-xs font-medium text-primary hover:underline max-md:min-h-10"
           >
             {t("Open this play")} <ArrowUpRight size={12} />
           </Link>
         ) : null}
         {detail.length ? (
-          <dl className="grid grid-cols-[minmax(0,8rem)_1fr] gap-x-3 gap-y-0.5 text-xs">
+          <dl className="grid grid-cols-1 gap-x-3 gap-y-0.5 text-xs sm:grid-cols-[minmax(0,8rem)_1fr]">
             {detail.map(([key, value]) => {
               const unknownDevice = key === "device" && value === "Device not identified.";
               const earlierDuration = beforeRecording && key === "durationMs";
@@ -240,14 +266,26 @@ function TimelineStep({
                   <dt className="break-words text-fg-muted">
                     {earlierDuration ? t("Duration") : detailLabel(key)}
                   </dt>
-                  <dd className="min-w-0 break-words text-fg">
+                  <dd
+                    className={cn(
+                      "min-w-0 break-words text-fg",
+                      TECHNICAL_DETAIL.has(key) &&
+                        "whitespace-pre-wrap font-mono text-[11px] leading-snug",
+                    )}
+                  >
                     {unknownDevice
                       ? t("Device not identified.")
                       : earlierDuration
                         ? t("{value} ms", { value })
                         : key === "outcome"
                           ? supportOutcomeText(value)
-                          : value}
+                          : key === "network.location"
+                            ? value === "lan"
+                              ? t("At home")
+                              : value === "wan"
+                                ? t("Away from home")
+                                : t("Unknown")
+                            : value}
                   </dd>
                 </div>
               );
@@ -260,7 +298,7 @@ function TimelineStep({
               type="button"
               aria-expanded={open}
               onClick={() => setOpen((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-md py-0.5 text-xs font-medium text-fg-muted transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="inline-flex items-center gap-1 rounded-md py-0.5 text-xs font-medium text-fg-muted transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
             >
               <ChevronRight
                 size={13}
@@ -282,7 +320,7 @@ function LogLines({ lines }: { lines: ProblemLogLine[] }) {
     <div
       role="log"
       aria-label={t("Saved log lines")}
-      className="mt-1.5 max-h-72 overflow-auto rounded-lg border border-border bg-bg-subtle font-mono text-xs"
+      className="mt-1.5 overflow-x-auto rounded-lg border border-border bg-bg-subtle font-mono text-xs md:max-h-72 md:overflow-auto"
     >
       {lines.map((line, i) => (
         <div

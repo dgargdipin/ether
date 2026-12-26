@@ -130,7 +130,7 @@ func TestCatalogSmartViewViewerStateTabRulesAndIsolation(t *testing.T) {
 	var tf core.TabFilter
 	_ = json.Unmarshal([]byte(`{"match":"all","rules":[{"field":"viewer","op":"is","value":{"favorite":true}}]}`), &tf)
 	rules, fallback := tf.ToPolicy(core.TypeMovie)
-	pol, err := c.compileLibraryRulesModeForViewer(rules, fallback, false, 1)
+	pol, err := c.compileLibraryRulesModeForViewer(ctx, rules, fallback, false, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

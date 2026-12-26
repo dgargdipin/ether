@@ -2,11 +2,15 @@ package scan
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"time"
 )
@@ -32,7 +36,7 @@ func readDirOS(abs string) ([]os.DirEntry, error) {
 
 // listAndDiff reads one directory, diffs it, records its fingerprint, and
 // returns its subdirectories.
-func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, dirInfo os.FileInfo, priorFP DirFingerprint, haveFP bool, knownSubs []string, childAncestors []FileKey) ([]subDir, error) {
+func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, dirInfo os.FileInfo, priorFP DirFingerprint, haveFP, canSkip bool, knownSubs []string, childAncestors []FileKey) ([]subDir, error) {
 	s := run.s
 	run.pendingInDir = 0
 	release := s.acquire(run.device, run.class)
@@ -48,15 +52,34 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 				return nil, oerr
 			}
 		}
-		return nil, nil // unreadable or interrupted read: skip, lose nothing
+		run.sum.Incomplete = true
+		return nil, nil // leave the directory inventory alone
 	}
 	sort.Slice(raw, func(i, j int) bool { return raw[i].Name() < raw[j].Name() })
 
+	fp := DirFingerprint{ModTime: dirInfo.ModTime(), EntryCount: len(raw)}
+	if runtime.GOOS == "windows" {
+		// A case-only rename can leave the parent mtime unchanged, and
+		// statting the old spelling can still succeed. Compare the exact
+		// names from the sorted listing before skipping the per-file work.
+		hash := sha256.New()
+		for _, entry := range raw {
+			_, _ = io.WriteString(hash, entry.Name())
+			// NUL separates names and cannot occur in a directory entry.
+			_, _ = io.WriteString(hash, "\x00")
+		}
+		fp.NamesHash = hex.EncodeToString(hash.Sum(nil))
+		if canSkip && fp.EntryCount == priorFP.EntryCount && fp.NamesHash == priorFP.NamesHash {
+			return run.skipDirectory(knownSubs, childAncestors), nil
+		}
+	}
+
 	// A full walk that finds differences under an unmoved fingerprint
 	// proves directory times unreliable on this root.
-	fingerprintMoved := !haveFP || !priorFP.ModTime.Equal(dirInfo.ModTime()) || priorFP.EntryCount != len(raw)
+	fingerprintMoved := !haveFP || !priorFP.ModTime.Equal(fp.ModTime) || priorFP.EntryCount != fp.EntryCount || priorFP.NamesHash != fp.NamesHash
 
 	ign := run.ignoresFor(rel, diskRel)
+	indexed := run.indexedDirs[rel]
 
 	prior, err := s.State.Files(run.root.ID, rel)
 	if err != nil {
@@ -83,13 +106,30 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 		childRel := joinRel(rel, normName(name))
 		childDiskRel := joinRel(diskRel, name)
 		childAbs := filepath.Join(abs, name)
+		if _, ok := indexed[childRel]; ok && run.managed {
+			seen[childRel] = true // already compared with the manager's list
+			continue
+		}
 		isDir := de.IsDir()
 		var linkTarget string
 		if IsLink(de.Type()) {
 			hasLinks = true
-			resolved, err := run.links.Resolve(childAbs)
+			if e, ok := run.unchangedLink(childRel, childDiskRel, childAbs, priorByKey); ok && !ign.ignored(childRel, false) {
+				currentFiles++
+				if err := run.noteSeen(e, priorByKey, seen, &dirChanged, &changedHere); err != nil || run.offline {
+					return nil, err
+				}
+				continue
+			}
+			run.sum.linksFollowed++
+			resolved, err := run.links.ResolveForScan(childAbs)
 			if err != nil {
-				run.sum.SkippedLinks = append(run.sum.SkippedLinks, childRel)
+				run.skipLink(childRel, resolved, err)
+				if !errors.Is(err, ErrLinkOutside) {
+					dirIncomplete = true
+				}
+				_, managed := indexed[childRel]
+				seen[childRel], presentSubs[childRel] = !managed, true
 				continue
 			}
 			linkTarget = resolved
@@ -109,10 +149,8 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 			if isDisc {
 				e, serr := run.entryFor(childRel, childDiskRel, statAbs, Disc)
 				if serr != nil {
-					if !errors.Is(serr, fs.ErrNotExist) {
-						seen[childRel] = true
-						dirIncomplete = true
-					}
+					dirIncomplete = true
+					seen[childRel] = true
 					continue
 				}
 				if err := run.noteSeen(e, priorByKey, seen, &dirChanged, &changedHere); err != nil || run.offline {
@@ -147,11 +185,17 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 		if linkTarget != "" {
 			childAbs = linkTarget
 		}
+		if own, err := run.unlisted(ctx, childRel, childDiskRel, kind); err != nil {
+			return nil, err
+		} else if !own {
+			continue
+		}
 		e, serr := run.entryFor(childRel, childDiskRel, childAbs, kind)
 		if serr != nil {
+			dirIncomplete = true
+			_, managed := indexed[childRel]
+			seen[childRel] = !managed
 			if !errors.Is(serr, fs.ErrNotExist) {
-				seen[childRel] = true
-				dirIncomplete = true
 				if !errors.Is(serr, fs.ErrPermission) {
 					if offline, oerr := run.checkOffline(); oerr != nil || offline {
 						return nil, oerr
@@ -161,6 +205,29 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 			continue
 		}
 		currentFiles++
+		if err := run.noteSeen(e, priorByKey, seen, &dirChanged, &changedHere); err != nil || run.offline {
+			return nil, err
+		}
+	}
+	for rel, file := range indexed {
+		if run.managed {
+			seen[rel] = true
+		}
+		if seen[rel] || ign.ignored(rel, false) {
+			continue
+		}
+		kind := kindOf(path.Base(rel))
+		if kind != Video && kind != Disc && kind != Strm {
+			continue
+		}
+		disk := joinRel(diskRel, path.Base(rel))
+		e := Entry{RootID: run.root.ID, RelPath: rel, DiskRelPath: disk, Kind: kind, Size: file.IndexedSize, Unreadable: true}
+		if old, ok := priorByKey[rel]; ok {
+			e.DiskRelPath = entryDiskPath(old)
+			if old.IndexKey == file.IndexKey && old.Size > 0 && (e.Size == 0 || e.Size == old.Size) {
+				e.Size, e.Key, e.ModTime = old.Size, old.Key, old.ModTime
+			}
+		}
 		if err := run.noteSeen(e, priorByKey, seen, &dirChanged, &changedHere); err != nil || run.offline {
 			return nil, err
 		}
@@ -203,10 +270,10 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 		run.force = true
 	}
 	run.sum.FilesSeen += int64(currentFiles)
+	run.sum.Incomplete = run.sum.Incomplete || dirIncomplete
 	// While anything here is still settling or unreadable, keep the old
 	// fingerprint so the next scan lists this directory again.
 	if run.pendingInDir == 0 && !dirIncomplete {
-		fp := DirFingerprint{ModTime: dirInfo.ModTime(), EntryCount: len(raw)}
 		// A link can change on its mount without touching this directory.
 		if hasLinks {
 			fp.ModTime = time.Time{}
@@ -221,35 +288,152 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 	return subs, nil
 }
 
+// unchangedLink reads the file behind a link on every scan and returns its
+// entry when it is still the recorded one: same file key, size and time.
+// Following every folder of an unchanged link again made up most of a poll.
+// Anything else, a link that cannot be read included, takes the full check.
+func (run *scanRun) unchangedLink(rel, diskRel, abs string, prior map[string]Entry) (Entry, bool) {
+	p, known := prior[rel]
+	if !run.linksChecked || !known || p.Kind == Disc || p.Key.IsZero() || p.Kind != kindOf(path.Base(diskRel)) {
+		return Entry{}, false
+	}
+	e, err := run.entryFor(rel, diskRel, abs, p.Kind)
+	if err != nil || e.Key != p.Key || e.Size != p.Size || !e.ModTime.Equal(p.ModTime) || e.DiskRelPath != p.DiskRelPath {
+		return Entry{}, false
+	}
+	return e, true
+}
+
 // noteSeen compares a current entry with its prior record.
 func (run *scanRun) noteSeen(e Entry, priorByKey map[string]Entry, seen map[string]bool, dirChanged *bool, changed *[]Entry) error {
 	seen[e.RelPath] = true
-	if p, ok := priorByKey[e.RelPath]; ok {
-		if !p.version().Changed(e.version()) {
-			return nil
-		}
-		if run.sum.Status.SameStorage && !e.VerifiedRootVolume && p.Key.SameIndexOnDifferentVolume(e.Key) {
-			// The root may have remounted after the scan started. Verify the
-			// new volume before applying the same-index exception.
-			if offline, err := run.checkOffline(); offline || err != nil {
-				return err
-			}
-			e.VerifiedRootVolume = e.Key.Volume == run.sum.Status.FileKeyVolume
-		}
-		if e.volumeOnlyChangeFrom(p) {
-			// A different OS volume alone needs no quiet period or mtime fallback.
-			*changed = append(*changed, e)
-			return nil
-		}
+	p, known := priorByKey[e.RelPath]
+	e.IndexedFile = run.indexedDirs[slashClean(path.Dir(e.RelPath))][e.RelPath]
+	sameListing := known && !p.version().Changed(e.version()) && p.Kind == e.Kind && p.DiskRelPath == e.DiskRelPath
+	// The file on disk counts, also when Arr reports another size: a tool may
+	// have converted it. It is held back only while it is still being written.
+	if e.DiffersFromIndex() && !e.Unreadable && (!sameListing || p.Unreadable) && !run.settled(e) {
+		e.Unreadable = true
+		run.pendingInDir++
+		run.sum.Pending = append(run.sum.Pending, e)
 	}
-	*dirChanged = true
-	if run.settled(e) {
+	if sameListing && p.IndexRevision == e.IndexRevision && (e.IndexRevision == "" || p.Unreadable == e.Unreadable) {
+		return nil
+	}
+	if known && run.sum.Status.SameStorage && !e.VerifiedRootVolume && p.Key.SameIndexOnDifferentVolume(e.Key) {
+		// The root may have remounted after the scan started. Verify the
+		// new volume before applying the same-index exception.
+		if offline, err := run.checkOffline(); offline || err != nil {
+			return err
+		}
+		e.VerifiedRootVolume = e.Key.Volume == run.sum.Status.FileKeyVolume
+	}
+	if known && e.volumeOnlyChangeFrom(p) && p.IndexRevision == e.IndexRevision && p.Unreadable == e.Unreadable {
+		*changed = append(*changed, e)
+		return nil
+	}
+	*dirChanged = *dirChanged || !sameListing && (e.IndexRevision == "" || !e.Unreadable && !e.DiffersFromIndex())
+	if e.IndexRevision != "" || run.settled(e) {
+		// Save a baseline on local storage while the source still exists.
+		// A later copy has a different file key and may outlive this path.
+		if _, ok := run.s.State.(contentIdentityState); ok && e.IndexRevision == "" && !run.sum.Status.DeferMediaProbe && e.canSample() {
+			run.sampleEntry(&e, false)
+		}
 		*changed = append(*changed, e)
 	} else {
 		run.pendingInDir++
 		run.sum.Pending = append(run.sum.Pending, e)
 	}
 	return nil
+}
+
+// sampleEntry gathers optional evidence for a move. An unreadable sample
+// leaves reconciliation free to use the listing and file key.
+func (run *scanRun) sampleEntry(e *Entry, plausibleMove bool) {
+	abs := filepath.Join(run.root.Path, filepath.FromSlash(entryDiskPath(*e)))
+	release := run.s.acquire(run.device, run.class)
+	defer release()
+	f, err := run.links.Open(abs)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if !plausibleMove {
+		// A local root can contain a nested mount or link to deferred storage.
+		info, err := f.Stat()
+		if err != nil || !run.localSampleVolume(f, fileKeyOf(abs, info).Volume) {
+			return
+		}
+	}
+	sample, err := sampleContent(f, abs, *e)
+	if err != nil {
+		return
+	}
+	e.ContentSample = sample
+}
+
+// DiffersFromIndex reports a file that is no longer the one Arr described, so
+// Arr's media facts don't apply to it.
+func (e Entry) DiffersFromIndex() bool {
+	return e.IndexedSize > 0 && e.IndexedSize != e.Size && e.Kind != Disc
+}
+
+func (e Entry) canSample() bool {
+	return e.Size > 0 && (e.Kind == Video || e.Kind == Strm || e.Kind == Disc)
+}
+
+func (run *scanRun) localSampleVolume(f *os.File, volume uint64) bool {
+	if local, ok := run.sampleVolumes[volume]; ok {
+		return local
+	}
+	local := !storageFor(f).volatile
+	if volume != 0 {
+		if run.sampleVolumes == nil {
+			run.sampleVolumes = make(map[uint64]bool)
+		}
+		run.sampleVolumes[volume] = local
+	}
+	return local
+}
+
+// Sample the start, middle and end. Including size in the lookup keeps
+// short, identical headers from matching files of different lengths.
+func sampleContent(f *os.File, abs string, e Entry) (string, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() || st.Size() != e.Size || !st.ModTime().Equal(e.ModTime) || e.Key.ReplacedBy(fileKeyOf(abs, st)) {
+		return "", errors.New("file changed before sampling")
+	}
+	const span = 16 * 1024
+	length := min(e.Size, span)
+	buf := make([]byte, int(length))
+	hash := sha256.New()
+	if e.Size <= 3*span {
+		if _, err := io.CopyN(hash, f, e.Size); err != nil {
+			return "", err
+		}
+	} else {
+		for _, offset := range []int64{0, (e.Size - length) / 2, e.Size - length} {
+			if _, err := f.ReadAt(buf, offset); err != nil {
+				return "", err
+			}
+			_, _ = hash.Write(buf)
+		}
+	}
+	after, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(st, after) || st.Size() != after.Size() || !st.ModTime().Equal(after.ModTime()) {
+		return "", errors.New("file changed while sampling")
+	}
+	return "sha256-v1:" + hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func sameContent(a, b Entry) bool {
+	return a.Kind == b.Kind && a.Size == b.Size && a.ContentSample != "" && a.ContentSample == b.ContentSample
 }
 
 func (e Entry) rekeys(p Entry) bool {
@@ -318,6 +502,8 @@ func (run *scanRun) entryFor(rel, diskRel, abs string, kind Kind) (Entry, error)
 		RootID: run.root.ID, RelPath: rel, DiskRelPath: diskRel,
 		Size: size, ModTime: mod, Kind: kind,
 		Key: key, VerifiedRootVolume: run.sum.Status.SameStorage && key.Volume != 0 && key.Volume == run.sum.Status.FileKeyVolume,
+		Unreadable: run.indexedDirs[slashClean(path.Dir(rel))][rel].IndexRevision != "" &&
+			(st.Mode().Perm()&0444 == 0 || !st.Mode().IsRegular() && !(kind == Disc && st.IsDir())),
 	}, nil
 }
 

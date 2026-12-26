@@ -241,27 +241,6 @@ func (s *Service) StudioRoutes(r chi.Router) {
 	})
 }
 
-// ImportStyleFiles applies a style package within its own transaction.
-func (s *Service) ImportStyleFiles(ctx context.Context, packID string, files map[string][]byte) (Look, error) {
-	stage, err := s.prepareStylePack(ctx, packID, files)
-	if err != nil {
-		return Look{}, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Look{}, err
-	}
-	defer tx.Rollback()
-	if err := stage.write(ctx, tx); err != nil {
-		return Look{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return Look{}, err
-	}
-	stage.publish(ctx)
-	return stage.saved, nil
-}
-
 func zipStyleFiles(files map[string][]byte) ([]byte, error) {
 	var buf bytes.Buffer
 	z := zip.NewWriter(&buf)

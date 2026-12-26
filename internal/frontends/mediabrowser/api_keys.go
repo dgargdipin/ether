@@ -177,6 +177,9 @@ func (i *instance) adminRoutes() error {
 		{"DELETE", "/Users/{userId}", i.deleteUser},
 		{"POST", "/Users/{userId}/Delete", i.deleteUser},
 		{"GET", "/Library/MediaFolders", i.mediaFolders},
+		{"POST", "/Library/Refresh", i.refreshLibrary},
+		{"POST", "/Notifications/Admin", i.adminNotification},
+		{"POST", "/Library/Media/Updated", i.mediaUpdated},
 	}
 	for _, rt := range routes {
 		if err := i.router.Handle(rt.method, rt.path, rt.h); err != nil {

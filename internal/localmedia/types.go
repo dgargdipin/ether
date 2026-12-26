@@ -61,6 +61,10 @@ type Entry struct {
 	Unreadable bool
 	// Verified by the scanner against the root's stable storage identity.
 	verifiedRootVolume bool
+	contentSample      string
+	indexed            scan.IndexedFile
+	arrProbe           string
+	ownFacts           bool // Arr describes another version of this file
 }
 
 // Op is what happened to an entry. Missing is one strike, never "deleted".
@@ -115,12 +119,13 @@ type ScanSummary struct {
 	Changes   int64
 }
 
-// DirFingerprint is the remembered shape of one directory, so a rescan only
-// walks directories whose mtime or entry count moved.
+// DirFingerprint records the last observed shape of one directory for incremental scans.
 type DirFingerprint struct {
-	RelPath    string
-	ModTime    time.Time
-	EntryCount int64
+	RelPath     string
+	DiskRelPath string
+	ModTime     time.Time
+	EntryCount  int64
+	NamesHash   string
 }
 
 // Candidate is one possible title for a file.
@@ -176,6 +181,7 @@ type Proposal struct {
 	retryMatch                           bool
 	companionsOnly                       bool
 	scannedID, scannedMtime, scannedSize int64
+	preserveParts                        bool
 }
 
 // Scanner runs roots. It mirrors internal/localmedia/scan.Scanner's
@@ -212,12 +218,22 @@ const (
 	StateIgnored   = "ignored"
 )
 
+// SkippedLinks describes links excluded from the last whole-folder scan.
+type SkippedLinks struct {
+	Count       int    `json:"count"`
+	Target      string `json:"target"`
+	TargetCount int    `json:"targetCount,omitempty"`
+	BrokenCount int    `json:"brokenCount,omitempty"`
+}
+
 // Root is one owner folder under a Local folders library.
 type Root struct {
 	generation         int64
 	ID                 int64          `json:"id"`
 	LibraryID          core.LibraryID `json:"libraryId"`
 	Path               string         `json:"path"` // as entered by the owner
+	LinkMount          string         `json:"linkMount,omitempty"`
+	SkippedLinks       SkippedLinks   `json:"skippedLinks"`
 	DeviceID           string         `json:"deviceId,omitempty"`
 	Network            bool           `json:"network,omitempty"`
 	Online             bool           `json:"online"`
@@ -242,36 +258,39 @@ type ScanProgress struct {
 
 // File is one stored file row.
 type File struct {
-	ID           int64
-	RootID       int64
-	RelPath      string
-	DiskRelPath  string
-	Dir          string
-	Size         int64
-	ModTime      time.Time
-	Key          FileKey
-	Kind         Kind
-	Probe        string // raw probe JSON; "" until wave 2 fills it
-	MatchState   string
-	MatchSource  string
-	Confidence   float64
-	MatchKind    string
-	TitleKey     core.RatingKey
-	TMDB         int64
-	IMDB         string
-	TVDB         int64
-	AniDB        int64
-	Season       int // -1 when not an episode
-	Edition      string
-	VersionGroup string
-	ExtraType    string
-	ExtraOf      string
-	MissingSince time.Time
-	Strikes      int
-	Manual       bool
-	Unreadable   bool
-	probeFailed  bool
-	Episodes     []EpisodeRef
+	ID              int64
+	RootID          int64
+	RelPath         string
+	DiskRelPath     string
+	Dir             string
+	Size            int64
+	ModTime         time.Time
+	Key             FileKey
+	Kind            Kind
+	Probe           string // raw probe JSON; "" until wave 2 fills it
+	MatchState      string
+	MatchSource     string
+	Confidence      float64
+	MatchKind       string
+	TitleKey        core.RatingKey
+	TMDB            int64
+	IMDB            string
+	TVDB            int64
+	AniDB           int64
+	Season          int // -1 when not an episode
+	Edition         string
+	VersionGroup    string
+	ExtraType       string
+	ExtraOf         string
+	MissingSince    time.Time
+	Strikes         int
+	Manual          bool
+	Unreadable      bool
+	probeFailed     bool
+	Episodes        []EpisodeRef
+	contentSample   string
+	indexed         scan.IndexedFile
+	identityVersion scan.FileVersion
 }
 
 // EpisodeRef is one season/episode a file carries (multi-episode files
@@ -281,6 +300,9 @@ type EpisodeRef struct {
 	Episode  int
 	Absolute int
 }
+
+// ArrManaged reports whether the last folder listing mapped this file to an Arr record.
+func (f File) ArrManaged() bool { return f.indexed.IndexRevision != "" }
 
 // TitleIdentity is a title in the catalogue's own identity terms: the
 // rating key when known, else external IDs.
@@ -322,23 +344,40 @@ type NeedsLookItem struct {
 
 // PersonalItem is an unmatched file browsed by its folder chain.
 type PersonalItem struct {
-	FileID         int64            `json:"fileId"`
-	RootID         int64            `json:"rootId"`
-	LibraryID      core.LibraryID   `json:"libraryId"`
-	ParentFolderID int64            `json:"parentFolderId,omitempty"`
-	ParentPath     string           `json:"parentPath,omitempty"`
-	RelPath        string           `json:"relPath"`
-	FolderChain    []string         `json:"folderChain"`
-	Title          string           `json:"title"`
-	Size           int64            `json:"size"`
-	ModTime        time.Time        `json:"modTime,omitempty"`
-	Duration       time.Duration    `json:"duration,omitempty"`
-	Version        scan.FileVersion `json:"-"`
+	FileID          int64            `json:"fileId"`
+	RootID          int64            `json:"rootId"`
+	LibraryID       core.LibraryID   `json:"libraryId"`
+	ParentFolderID  int64            `json:"parentFolderId,omitempty"`
+	ParentPath      string           `json:"parentPath,omitempty"`
+	RelPath         string           `json:"relPath"`
+	FolderChain     []string         `json:"folderChain"`
+	Title           string           `json:"title"`
+	Size            int64            `json:"size"`
+	ModTime         time.Time        `json:"modTime,omitempty"`
+	Duration        time.Duration    `json:"duration,omitempty"`
+	Version         scan.FileVersion `json:"-"`
+	identityVersion scan.FileVersion
 }
 
 // Version returns the scanner's evidence for this stored file.
 func (f File) Version() scan.FileVersion {
 	return scan.FileVersion{Size: f.Size, ModTime: f.ModTime, Key: scan.FileKey(f.Key)}
+}
+
+// IdentityVersion keeps release and artwork keys stable after a verified
+// move or filesystem metadata change.
+func (f File) IdentityVersion() scan.FileVersion {
+	if f.identityVersion != (scan.FileVersion{}) {
+		return f.identityVersion
+	}
+	return f.Version()
+}
+
+func (it PersonalItem) ArtworkVersion() scan.FileVersion {
+	if it.identityVersion != (scan.FileVersion{}) {
+		return it.identityVersion
+	}
+	return it.Version
 }
 
 // PersonalFolder is one virtual folder node in a library's personal-items tree.

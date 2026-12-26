@@ -6,6 +6,7 @@ import { invalidateRegistry } from "../lib/extend";
 import { createFakeServer } from "../mock/server";
 import { SetupWizard } from "../pages/libraries/SetupWizard";
 import Plugins from "../pages/plugins/Plugins";
+import { InstalledPluginDrawer } from "../pages/plugins/InstalledPluginDrawer";
 
 let fakeServer = createFakeServer({ latencyMs: 0 });
 let customIntercept:
@@ -130,9 +131,7 @@ describe("Server › Plugins (WS10a)", () => {
     // Setup: settings with validation and Test.
     fireEvent.click(within(tabs).getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("Region")).toBeTruthy();
-    expect(
-      screen.getByText("Saved. Leave as is to keep it, or type a new value to replace it."),
-    ).toBeTruthy();
+    expect(screen.getByText("Saved. Type a new one to replace it.")).toBeTruthy();
     customIntercept = (url, init) => {
       if (
         url.pathname === "/ether/api/plugins/community.plutotv.ether/test" &&
@@ -606,6 +605,137 @@ describe("Server › Plugins (WS10a)", () => {
     expect(screen.queryByText("HA")).toBeNull();
   });
 
+  it("routes inline setup links inside the console basename", async () => {
+    customIntercept = (url) =>
+      url.pathname === "/ether/api/plugins-setup/example.setup"
+        ? Response.json({
+            pluginId: "example.setup",
+            settings: {},
+            blockers: [],
+            steps: [
+              {
+                key: "apps",
+                label: "Apps",
+                body: "[Open Apps](/ether/apps?target=vela#setup) · [Help](https://example.com/help)",
+              },
+            ],
+          })
+        : null;
+    render(
+      <MemoryRouter basename="/ether" initialEntries={["/ether/setup"]}>
+        <Routes>
+          <Route
+            path="/setup"
+            element={<SetupWizard pluginId="example.setup" onClose={() => {}} />}
+          />
+          <Route path="/apps" element={<h1>Apps route</h1>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const link = await screen.findByRole("link", { name: "Open Apps" });
+    expect(link).toHaveAttribute("href", "/ether/apps?target=vela#setup");
+    expect(screen.getByRole("link", { name: "Help" })).toHaveAttribute(
+      "href",
+      "https://example.com/help",
+    );
+    fireEvent.click(link);
+    expect(await screen.findByRole("heading", { name: "Apps route" })).toBeVisible();
+  });
+
+  it("saves what was entered before an inline setup link leaves the wizard", async () => {
+    const saved = vi.fn();
+    let fieldErrors: Record<string, string> | null = { region: "Not a region" };
+    customIntercept = (url, init) => {
+      if (url.pathname === "/ether/api/plugins-setup/example.setup/settings") {
+        saved(url.searchParams.get("step"), JSON.parse(String(init?.body)));
+        return Response.json({ fieldErrors });
+      }
+      return url.pathname === "/ether/api/plugins-setup/example.setup"
+        ? Response.json({
+            pluginId: "example.setup",
+            settings: { region: "US" },
+            schema: { fields: [{ key: "region", kind: "text", label: "Region" }] },
+            blockers: [],
+            steps: [
+              {
+                key: "region",
+                label: "Region",
+                fields: ["region"],
+                body: "[Open Apps](/ether/apps)",
+              },
+            ],
+          })
+        : null;
+    };
+    render(
+      <MemoryRouter basename="/ether" initialEntries={["/ether/setup"]}>
+        <Routes>
+          <Route
+            path="/setup"
+            element={<SetupWizard pluginId="example.setup" onClose={() => {}} />}
+          />
+          <Route path="/apps" element={<h1>Apps route</h1>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    fireEvent.change(await screen.findByDisplayValue("US"), { target: { value: "CA" } });
+    // Refused values stay on screen, where they can be corrected.
+    fireEvent.click(screen.getByRole("link", { name: "Open Apps" }));
+    expect(await screen.findByText("Not a region")).toBeVisible();
+    expect(screen.getByDisplayValue("CA")).toBeVisible();
+    fieldErrors = null;
+    fireEvent.click(screen.getByRole("link", { name: "Open Apps" }));
+    expect(await screen.findByRole("heading", { name: "Apps route" })).toBeVisible();
+    expect(saved).toHaveBeenLastCalledWith("region", { region: "CA" });
+  });
+
+  it("uses integration presence in Settings without including it in saved values", async () => {
+    const saved = vi.fn();
+    customIntercept = (url, init) => {
+      if (url.pathname !== "/ether/api/plugins/community.plutotv.ether/settings") return null;
+      if (init?.method === "PUT") {
+        saved(JSON.parse(String(init.body)));
+        return Response.json({});
+      }
+      return Response.json({
+        settings: { region: "US" },
+        integrationSettingPresence: { token: true, otherToken: false },
+        schema: {
+          fields: [
+            {
+              key: "region",
+              kind: "text",
+              label: "Region",
+              visibleWhen: { key: "token", equals: true },
+            },
+            {
+              key: "missing",
+              kind: "text",
+              label: "Missing source",
+              visibleWhen: { key: "otherToken", equals: true },
+            },
+          ],
+        },
+      });
+    };
+    render(
+      <MemoryRouter>
+        <InstalledPluginDrawer
+          pluginId="community.plutotv.ether"
+          initialTab="setup"
+          onClose={() => {}}
+          onChanged={() => {}}
+          onRemoved={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    const region = await screen.findByLabelText("Region");
+    expect(screen.queryByText("Missing source")).toBeNull();
+    fireEvent.change(region, { target: { value: "CA" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    expect(saved).toHaveBeenCalledWith({ settings: { region: "CA" } });
+  });
+
   it("preserves passing setup step details per step in SetupWizard", async () => {
     let stepStatus: "pending" | "ok" = "pending";
     let stepDetail = "";
@@ -631,10 +761,17 @@ describe("Server › Plugins (WS10a)", () => {
                   label: "Book formats",
                   options: [{ value: "ebook", label: "E-books" }],
                 },
-                { key: "region", kind: "select", search: true, label: "Region" },
+                {
+                  key: "region",
+                  kind: "select",
+                  search: true,
+                  label: "Region",
+                  visibleWhen: { key: "externalToken", equals: true },
+                },
               ],
             },
             settings: { refresh: true, formats: ["ebook"] },
+            integrationSettingPresence: { externalToken: true },
             blockers: stepStatus === "ok" ? [] : ["account"],
             steps: [
               {

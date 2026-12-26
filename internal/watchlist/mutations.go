@@ -63,6 +63,10 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	if u == nil {
 		return result, core.ErrUnauthorized
 	}
+	// A native personal video has no catalogue identity to put on a watchlist.
+	if key.IsLocalFileKey() {
+		return result, core.ErrNotFound
+	}
 
 	writer, canPush := s.o.Trakt.(traktWriter)
 	var title *core.Title
@@ -78,7 +82,7 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		if err != nil {
 			return result, fmt.Errorf("%w: %w", errWatchlistLookup, err)
 		}
-		if !s.allowed(u, title) {
+		if !s.allowed(ctx, u, title) {
 			return result, core.ErrNotFound
 		}
 		if source == CatalogWrite && !traktTitle(title) {
@@ -230,6 +234,38 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 	_, releaseErr := s.db.ExecContext(finishCtx, `UPDATE watchlist_trakt_writes SET lease='',lease_until=0 WHERE user_id=? AND item_key=? AND lease=?`,
 		uid, key, lease)
 	return linked, true, errors.Join(err, releaseErr)
+}
+
+// retryDueTraktWrites retries the manual Trakt writes that are due, for
+// the viewers that have any: a pass with watchlist sync off reads nothing
+// per viewer.
+func (s *Service) retryDueTraktWrites(ctx context.Context) {
+	if _, ok := s.o.Trakt.(traktWriter); !ok {
+		return
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT user_id FROM watchlist_trakt_writes WHERE source=? AND lease_until<=? ORDER BY user_id`, manualWrite, s.o.Now().Unix())
+	if err != nil {
+		s.o.Logger.Warn("watchlist could not read pending Trakt writes", "err", err)
+		return
+	}
+	var users []int64
+	for rows.Next() {
+		var uid int64
+		if err = rows.Scan(&uid); err != nil {
+			break
+		}
+		users = append(users, uid)
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		s.o.Logger.Warn("watchlist could not read pending Trakt writes", "err", err)
+		return
+	}
+	for _, uid := range users {
+		if ctx.Err() != nil {
+			return
+		}
+		s.retryTraktWrites(ctx, uid, manualWrite)
+	}
 }
 
 func (s *Service) retryTraktWrites(ctx context.Context, uid int64, source string) {

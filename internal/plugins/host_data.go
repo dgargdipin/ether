@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
@@ -81,6 +82,7 @@ type FetchCacheRequest struct {
 	FetchRequest
 	LibraryKey string `json:"libraryKey"`
 	Name       string `json:"name"`
+	Member     string `json:"member,omitempty"`
 	// Resume continues a partial cached download with Range: bytes=<cached>-
 	// when the server supports ranges and ETag / Last-Modified validators match.
 	Resume bool `json:"resume,omitempty"`
@@ -320,12 +322,25 @@ func (h *host) HTTPFetchToCache(ctx context.Context, req FetchCacheRequest) (Fet
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fetchLimit := h.DataLimits(ctx).FetchBytes
+	limits := h.DataLimits(ctx)
+	fetchLimit := limits.FetchBytes
 	cacheQuota := h.m.kindBackends().libraryLimit(h.plugin, req.LibraryKey, decl.Cache)
-	maxBytes := min(fetchLimit, cacheQuota)
 
 	connections := h.fetchCacheConnections(ctx, req)
+	if req.Member != "" {
+		if !h.allowsLongFetchToCache(ctx) {
+			return FetchCacheResult{}, fmt.Errorf("%w: ZIP member downloads require a job or background call", ErrPermissionDenied)
+		}
+		if fetchCacheHeader(req.Headers, "Range") != "" || fetchCacheHeader(req.Headers, "If-Range") != "" {
+			return FetchCacheResult{}, fmt.Errorf("plugins: a ZIP member download manages its own byte ranges")
+		}
+		result, err := h.fetchCacheZIPMember(fetchCtx, req, limits, cacheQuota, connections)
+		return result, wrapFetchCacheError(fetchCtx, req.URL, err)
+	}
 	if req.Resume || connections > 1 {
+		if rawRange := fetchCacheHeader(req.Headers, "Range"); rawRange != "" {
+			return h.fetchCacheExplicitRange(fetchCtx, req, rawRange, connections, fetchLimit, cacheQuota)
+		}
 		if openPartial := h.m.kindBackends().CachePartial; openPartial != nil {
 			return h.httpFetchToCacheResumable(ctx, fetchCtx, req, connections, fetchLimit, cacheQuota, openPartial)
 		}
@@ -336,6 +351,11 @@ func (h *host) HTTPFetchToCache(ctx context.Context, req FetchCacheRequest) (Fet
 		return FetchCacheResult{}, err
 	}
 	defer resp.Body.Close()
+	return h.storeFetchCacheResponse(fetchCtx, req, resp, fetchLimit, cacheQuota)
+}
+
+func (h *host) storeFetchCacheResponse(fetchCtx context.Context, req FetchCacheRequest, resp *http.Response, fetchLimit, cacheQuota int64) (FetchCacheResult, error) {
+	maxBytes := min(fetchLimit, cacheQuota)
 	if !fetchCacheBodyStatus(resp.StatusCode) {
 		return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache HTTP %d", resp.StatusCode)
 	}
@@ -499,12 +519,6 @@ func (h *host) httpFetchToCacheResumable(
 	fetchLimit, cacheQuota int64,
 	openPartial func(ctx context.Context, pluginID, libraryKey, key string) (*blobcache.Partial, error),
 ) (FetchCacheResult, error) {
-	for k := range req.Headers {
-		if strings.EqualFold(k, "Range") {
-			return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache resume cannot be combined with an explicit Range header")
-		}
-	}
-
 	maxBytes := min(fetchLimit, cacheQuota)
 	partialKey := req.URL + "\x00" + req.Name
 	if !req.Resume {
@@ -638,7 +652,7 @@ func (h *host) httpFetchToCacheResumable(
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, err
 			}
-			if err := partial.Reserve(span.total); err != nil {
+			if err := partial.Reserve(fetchCtx, span.total); err != nil {
 				_ = resp.Body.Close()
 				if errors.Is(err, blobcache.ErrTooLarge) && !errors.Is(err, blobcache.ErrQuotaFull) {
 					_ = partial.Discard()
@@ -648,7 +662,7 @@ func (h *host) httpFetchToCacheResumable(
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 
-			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial, resp.Body, span.end-cached, buf)
+			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial.Writer(fetchCtx), resp.Body, span.end-cached, buf)
 			totalTransferred += transferred
 			_ = resp.Body.Close()
 			if copyErr != nil {
@@ -724,14 +738,14 @@ func (h *host) httpFetchToCacheResumable(
 			return FetchCacheResult{}, err
 		}
 		if expectedTotal > 0 {
-			if err := partial.Reserve(expectedTotal); err != nil {
+			if err := partial.Reserve(fetchCtx, expectedTotal); err != nil {
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 		}
 
 		reader := &boundedDataReader{ctx: fetchCtx, r: resp.Body, left: maxBytes}
-		_, copyErr := io.CopyBuffer(partial, reader, buf)
+		_, copyErr := io.CopyBuffer(partial.Writer(fetchCtx), reader, buf)
 		totalTransferred += reader.size
 		_ = resp.Body.Close()
 		if copyErr != nil {
@@ -991,8 +1005,6 @@ func (r *zipDirectoryReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (*zip.Reader, error) {
-	directoryCap := archiveDirectoryCap(limits)
-
 	size, err := rc.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, err
@@ -1000,14 +1012,24 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 	if size < 22 || size > limits.FetchBytes {
 		return nil, fmt.Errorf("plugins: ZIP size outside limit")
 	}
-	tailSize := min(size, int64(65557))
+	reader := &zipDirectoryReader{source: ra}
+	z, err := parseDataZIPDirectory(reader, limits, size, min(size, 65557))
+	if err != nil {
+		return nil, err
+	}
+	return z, validateDataZIPMembers(z, size, limits)
+}
+
+// parseDataZIPDirectory reads only the end records and central directory.
+// The source stays available to zip.File for later local-header reads.
+func parseDataZIPDirectory(reader *zipDirectoryReader, limits RuntimeLimits, size, tailSize int64) (*zip.Reader, error) {
+	directoryCap := archiveDirectoryCap(limits)
 	tail := make([]byte, tailSize)
-	if _, err := ra.ReadAt(tail, size-tailSize); err != nil {
+	if _, err := reader.source.ReadAt(tail, size-tailSize); err != nil {
 		return nil, err
 	}
 	// Inspect classic/ZIP64 EOCD before zip.NewReader allocates the directory.
 	// Split archives are refused; counts and bytes use owner ceilings.
-	reader := &zipDirectoryReader{source: ra}
 	var comment string
 	for i := len(tail) - 22; i >= 0; i-- {
 		if binary.LittleEndian.Uint32(tail[i:]) != 0x06054b50 || i+22+int(binary.LittleEndian.Uint16(tail[i+20:])) != len(tail) {
@@ -1022,12 +1044,14 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 		if binary.LittleEndian.Uint16(e[4:]) != 0 || binary.LittleEndian.Uint16(e[6:]) != 0 || uint64(binary.LittleEndian.Uint16(e[8:])) != count {
 			return nil, fmt.Errorf("plugins: split ZIP archives are unsupported")
 		}
-		if count == 65535 || directory == 0xffffffff || offset == 0xffffffff {
+		// Some writers include ZIP64 records even when the classic
+		// fields fit. The gap before EOCD can only contain those records.
+		if count == 65535 || directory == 0xffffffff || offset == 0xffffffff || offset+directory < uint64(directoryEnd) {
 			locator := make([]byte, 20)
 			if directoryEnd < 20 {
 				return nil, fmt.Errorf("plugins: invalid ZIP64 locator")
 			}
-			if _, err := ra.ReadAt(locator, directoryEnd-20); err != nil {
+			if _, err := reader.source.ReadAt(locator, directoryEnd-20); err != nil {
 				return nil, err
 			}
 			if binary.LittleEndian.Uint32(locator) != 0x07064b50 || binary.LittleEndian.Uint32(locator[4:]) != 0 || binary.LittleEndian.Uint32(locator[16:]) != 1 {
@@ -1038,7 +1062,7 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 				return nil, fmt.Errorf("plugins: invalid ZIP64 directory offset")
 			}
 			record := make([]byte, 56)
-			if _, err := ra.ReadAt(record, int64(recordAt)); err != nil {
+			if _, err := reader.source.ReadAt(record, int64(recordAt)); err != nil {
 				return nil, err
 			}
 			recordLength := binary.LittleEndian.Uint64(record[4:])
@@ -1057,7 +1081,7 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 			return nil, fmt.Errorf("plugins: ZIP directory exceeds owner limits or has unsupported layout")
 		}
 		raw := make([]byte, int(directory), int(directory)+len(zip64End)+22)
-		if _, err := ra.ReadAt(raw, int64(offset)); err != nil {
+		if _, err := reader.source.ReadAt(raw, int64(offset)); err != nil {
 			return nil, err
 		}
 		pos := 0
@@ -1080,6 +1104,11 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 		raw = append(raw, zip64End...)
 		raw = append(raw, e[:20]...)
 		raw = append(raw, 0, 0)
+		if len(zip64End) != 0 {
+			// Tell archive/zip to consult the ZIP64 end records even
+			// when the original classic values were not sentinels.
+			binary.LittleEndian.PutUint16(raw[len(raw)-12:], 0xffff)
+		}
 		reader.directory, reader.offset = raw, int64(offset)
 		break
 	}
@@ -1097,28 +1126,33 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 	if len(z.File) > limits.ArchiveMembers {
 		return nil, fmt.Errorf("plugins: ZIP has too many members")
 	}
+	return z, nil
+}
+
+func validateDataZIPMembers(z *zip.Reader, size int64, limits RuntimeLimits) error {
+	directoryCap := archiveDirectoryCap(limits)
 	var total uint64
 	names := 0
 	for _, f := range z.File {
 		names += len(f.Name)
 		if int64(names) > directoryCap {
-			return nil, fmt.Errorf("plugins: ZIP member names exceed directory grant")
+			return fmt.Errorf("plugins: ZIP member names exceed directory grant")
 		}
 		if !f.FileInfo().IsDir() && !f.Mode().IsRegular() {
-			return nil, fmt.Errorf("plugins: unsupported ZIP member type")
+			return fmt.Errorf("plugins: unsupported ZIP member type")
 		}
-		if f.Flags&1 != 0 || (f.Method != zip.Store && f.Method != zip.Deflate) {
-			return nil, fmt.Errorf("plugins: encrypted or unsupported ZIP member")
+		if f.Flags&1 != 0 || !archive.ZIPMethodSupported(f.Method) {
+			return fmt.Errorf("plugins: encrypted or unsupported ZIP member")
 		}
 		if f.CompressedSize64 > uint64(size) || f.UncompressedSize64 > uint64(limits.ArchiveMemberBytes) || (f.UncompressedSize64 > 0 && (f.CompressedSize64 == 0 || (f.CompressedSize64 <= ^uint64(0)/maxArchiveRatio && f.UncompressedSize64 > f.CompressedSize64*maxArchiveRatio))) {
-			return nil, fmt.Errorf("plugins: ZIP member exceeds size or compression-ratio limit")
+			return fmt.Errorf("plugins: ZIP member exceeds size or compression-ratio limit")
 		}
 		if f.UncompressedSize64 > uint64(limits.ArchiveExpandedBytes)-total {
-			return nil, fmt.Errorf("plugins: ZIP expanded size exceeds limit")
+			return fmt.Errorf("plugins: ZIP expanded size exceeds limit")
 		}
 		total += f.UncompressedSize64
 	}
-	return z, nil
+	return nil
 }
 
 // CallDataHost is the shared hosted/remote data-service funnel. Only named
@@ -1192,6 +1226,7 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 			KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect"`
 			LibraryKey            string            `json:"libraryKey"`
 			Name                  string            `json:"name"`
+			Member                string            `json:"member"`
 			Resume                bool              `json:"resume"`
 			Connections           int               `json:"connections"`
 		}
@@ -1220,6 +1255,7 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 			},
 			LibraryKey:  req.LibraryKey,
 			Name:        req.Name,
+			Member:      req.Member,
 			Resume:      req.Resume,
 			Connections: req.Connections,
 		})

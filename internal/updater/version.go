@@ -14,7 +14,7 @@ import (
 var (
 	Version = "dev"
 	Commit  = ""
-	Date    = ""
+	Date    = "" // date of the commit the binary was built from, not the build time
 
 	// PublicKeyB64 is the base64 (std encoding) ed25519 public key that
 	// release manifests are signed with. Injected at release build time;

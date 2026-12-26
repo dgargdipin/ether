@@ -108,7 +108,7 @@ export function SourceCard({
   return (
     <article
       className={cn(
-        "grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2.5 gap-y-2 p-3.5 sm:gap-x-3 sm:gap-y-1 sm:p-4",
+        "grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-2 p-3.5 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:gap-x-3 sm:gap-y-1 sm:p-4",
         !grouped && "rounded-xl border border-border bg-surface",
       )}
     >
@@ -124,14 +124,6 @@ export function SourceCard({
         ) : null}
         <h3 className="font-semibold text-fg">{name}</h3>
         {meta}
-      </div>
-      <div className="col-start-3 row-start-1 flex shrink-0 items-center gap-1 self-center sm:row-span-2 sm:self-start">
-        {order}
-        <Button variant="outline" size="sm" onClick={onEdit} aria-label={editLabel}>
-          {fileLocked ? <Eye size={13} /> : <Pencil size={13} />}
-          <span className="hidden sm:inline">{fileLocked ? t("View") : t("Edit")}</span>
-        </Button>
-        {actions}
       </div>
       {hasDetails ? (
         <div className="col-span-full row-start-2 min-w-0 sm:col-span-1 sm:col-start-2">
@@ -154,6 +146,14 @@ export function SourceCard({
           ) : null}
         </div>
       ) : null}
+      <div className="col-span-full flex flex-wrap items-center justify-end gap-1 border-t border-border/60 pt-2 sm:col-span-1 sm:col-start-3 sm:row-span-2 sm:row-start-1 sm:flex-nowrap sm:self-start sm:border-t-0 sm:pt-0">
+        {order}
+        <Button variant="outline" size="sm" onClick={onEdit} aria-label={editLabel}>
+          {fileLocked ? <Eye size={13} /> : <Pencil size={13} />}
+          <span>{fileLocked ? t("View") : t("Edit")}</span>
+        </Button>
+        {actions}
+      </div>
     </article>
   );
 }
@@ -182,7 +182,7 @@ function GalleryButton({
     <button
       type="button"
       onClick={onClick}
-      className="flex h-full flex-col rounded-xl border border-border bg-surface p-5 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      className="flex h-full flex-col rounded-xl border border-border bg-surface p-4 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:p-5"
     >
       <span className="flex items-start gap-3">
         <SourceMark name={name} logo={logo} />

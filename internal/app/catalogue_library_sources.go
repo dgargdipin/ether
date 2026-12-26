@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const maxLibrarySourceIDBytes = 16384
@@ -63,7 +64,7 @@ func libraryCatalogueSources(libs []core.Library, picker bool) []catalogueSource
 }
 
 func scheduledCatalogueSource(id string) bool {
-	return core.IsArrCatalogueSource(id) || strings.HasPrefix(id, core.ListCatalogueSourcePrefix)
+	return core.IsArrCatalogueSource(id) || core.IsIPTVCatalogueSource(id) || strings.HasPrefix(id, core.ListCatalogueSourcePrefix)
 }
 
 // Mark the source due. Membership stays readable while the scheduler works.
@@ -71,6 +72,9 @@ func (a *App) queueCatalogueSync(ctx context.Context, id string) error {
 	key := core.CatalogueSourceStorageKey(id)
 	var err error
 	if core.IsArrCatalogueSource(id) {
+		if roots := a.arrReportedRoots.Load(); roots != nil {
+			roots.request(key)
+		}
 		_, err = a.db.ExecContext(ctx, `INSERT INTO libraries_catalogue_state(source_id,refreshed) VALUES(?,?)
 			ON CONFLICT(source_id) DO UPDATE SET refreshed=excluded.refreshed,listed=0,last_error=''
 			WHERE libraries_catalogue_state.refreshed<>excluded.refreshed`, key, arrCatalogueSyncing)
@@ -96,6 +100,18 @@ func (a *App) runCatalogueSync(ctx context.Context) {
 	}
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
+	// Beside the copy from before an upgrade only what somebody asks for is
+	// read. What is due again waits for it.
+	for copying := store.UpgradeSnapshotGone(ctx, a.db); copying != nil; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-copying:
+			copying = nil
+		case <-a.catalogueWake:
+			a.refreshCatalogueSources(ctx, true)
+		}
+	}
 	a.reconcileArrWebhooks(ctx, true)
 	for ctx.Err() == nil {
 		a.refreshArrDownloadClients(ctx)
@@ -110,7 +126,11 @@ func (a *App) runCatalogueSync(ctx context.Context) {
 	}
 }
 
-func (a *App) refreshDueCatalogueSources(ctx context.Context) {
+func (a *App) refreshDueCatalogueSources(ctx context.Context) { a.refreshCatalogueSources(ctx, false) }
+
+// refreshCatalogueSources reads the sources that are due; with askedOnly those
+// somebody asked for and those never read.
+func (a *App) refreshCatalogueSources(ctx context.Context, askedOnly bool) {
 	if a.libraries == nil {
 		return
 	}
@@ -136,12 +156,20 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 			delete(seen, id)
 			return
 		}
+		if askedOnly && refreshed != 0 && refreshed != arrCatalogueSyncing {
+			return
+		}
 		if time.Since(time.Unix(refreshed, 0)) >= time.Hour {
 			due = append(due, id)
 		}
 	}
 	for _, row := range a.cfg.Read().ArrIntegrations {
 		consider(core.ArrCatalogueSourcePrefix+row.ID, row.Mode != "full" && row.ArrPath == "")
+	}
+	if vodSources, err := a.iptvVODSources(ctx, false); err == nil {
+		for _, src := range vodSources {
+			consider(core.IPTVCatalogueSource(src.ID), false)
+		}
 	}
 	for _, lib := range libs {
 		for _, id := range lib.Sources {
@@ -153,5 +181,15 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 			return
 		}
 		_ = a.catalog.BrowseSourceLibrary(withForceCatalogueSync(ctx), batch)
+	}
+	if askedOnly {
+		return
+	}
+	// A connection that no library lists and whose files Ether can't reach only
+	// says what Radarr or Sonarr has.
+	for _, row := range a.cfg.Read().ArrIntegrations {
+		if !row.Disabled && !seen[core.ArrCatalogueSourcePrefix+row.ID] {
+			a.refreshArrStates(ctx, row)
+		}
 	}
 }

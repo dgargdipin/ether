@@ -8,13 +8,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/langtag"
 )
 
-// Compatibility returns the language match rank and whether the tracks have
-// incompatible types or roles. A zero rank with a compatible role lets callers
-// decide whether a fallback in another language is appropriate.
-func Compatibility(want, candidate core.StreamInfo) (confidence int, incompatible bool) {
-	return compatibility(want, candidate, Describe(want), Describe(candidate))
-}
-
 func compatibility(want, candidate core.StreamInfo, from, to EffectiveTrack) (int, bool) {
 	if want.Type != candidate.Type ||
 		(want.Type == "audio" && from.Role != to.Role) ||

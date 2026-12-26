@@ -2,7 +2,7 @@ import { Link } from "react-router-dom";
 import { textOf, useRegistry } from "../../../lib/extend";
 import { Button, Input, Select } from "@braedonsaunders/appkit-ui";
 import { Plus, Trash2, CloudSun } from "lucide-react";
-import { Field } from "../../../components/fields";
+import { Field, NumberInput } from "../../../components/fields";
 import { t } from "../../../i18n";
 import { timeOfDay, minutesOfDay } from "../model";
 import type { ClockSlot } from "./model";
@@ -87,15 +87,12 @@ export function ClockRows({
                 </Link>
               ) : null}
               <Field label={t("Minute")}>
-                <Input
-                  type="number"
+                <NumberInput
                   min={0}
                   max={59}
                   className="w-20"
                   value={slot.minute}
-                  onChange={(e) =>
-                    set({ minute: Math.max(0, Math.min(59, Number(e.currentTarget.value))) })
-                  }
+                  onChange={(n) => set({ minute: Math.max(0, Math.min(59, n)) })}
                 />
               </Field>
               <Field label={t("From")}>

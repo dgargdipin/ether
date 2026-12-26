@@ -46,7 +46,7 @@ func TestImplausiblySmallRejectedWithRuntime(t *testing.T) {
 	defer s.Close()
 	r := rel("tiny", "The.Signal.1999.1080p.WEB-DL.H264-GRP", 1)
 	profile := s.ProfileFor(appleTVCaps(), nil)
-	reason := s.rejectReason(withParsed(r), matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), appleTVCaps(), nil, false)
+	reason := s.rejectReason(t.Context(), withParsed(r), matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), appleTVCaps(), nil, false)
 	if reason != "implausibly small" {
 		t.Fatalf("reason %q", reason)
 	}

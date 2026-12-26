@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	_ "github.com/braedonsaunders/ether/internal/favorites"
+	_ "github.com/braedonsaunders/ether/internal/libraries"
 	_ "github.com/braedonsaunders/ether/internal/state" // Personal watch ranks share the watch-state transaction.
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -28,6 +29,18 @@ const (
 )
 
 func init() {
+	store.Register("localmedia", 35, "")
+	store.RegisterDialect("localmedia", 35, store.Postgres,
+		store.PostgresCacheInvalidationSQL("local_roots", "invalidate:"+onlineRootsInvalidation, "path", "online")+
+			store.PostgresCacheInvalidationSQL("local_node_roots", "invalidate:"+onlineRootsInvalidation, "path", "online"))
+	// Preserve the default relpath order for root identity samples and stack repair.
+	// IndexedFilePage uses plain dir equality and bytewise relpath order.
+	store.Register("localmedia", 36, "")
+	store.RegisterDialect("localmedia", 36, store.Postgres, `
+DROP INDEX IF EXISTS local_files_arr_dirs;
+CREATE INDEX local_files_arr_dirs ON local_files(root_id, dir COLLATE "C") WHERE arr_revision <> '';
+CREATE INDEX IF NOT EXISTS local_files_root_dir_rel_c ON local_files(root_id, dir, relpath COLLATE "C");
+`)
 	store.RegisterAfter("localmedia", "libraries", "state", "favorites")
 	store.Register("localmedia", 1, schemaSQLite)
 	store.RegisterDialect("localmedia", 1, store.Postgres, schemaPostgres)
@@ -49,7 +62,9 @@ CREATE TABLE local_import_state (
 );
 `
 	store.Register("localmedia", 3, v3)
-	store.RegisterDialect("localmedia", 3, store.Postgres, v3)
+	// PostgreSQL INTEGER is 32-bit: a root id (BIGINT identity), a TMDB id
+	// and Unix seconds (past 2038) need BIGINT, as SQLite's INTEGER is.
+	store.RegisterDialect("localmedia", 3, store.Postgres, store.TranslateDDL(v3))
 	store.Register("localmedia", 4, schemaV4SQLite)
 	store.RegisterDialect("localmedia", 4, store.Postgres, schemaV4Postgres)
 	store.Register("localmedia", 5, personalIndexMigration(store.SQLite))
@@ -178,6 +193,72 @@ CREATE TABLE local_node_roots (
 	const rootFileKeyVolume = `ALTER TABLE local_roots ADD COLUMN file_key_volume BIGINT NOT NULL DEFAULT 0;`
 	store.Register("localmedia", 23, rootFileKeyVolume)
 	store.RegisterDialect("localmedia", 23, store.Postgres, rootFileKeyVolume)
+	// Version 24 is localAddedSchemaVersion in local_added_schema.go.
+	const v25 = `ALTER TABLE local_roots ADD COLUMN link_mount TEXT NOT NULL DEFAULT '';
+CREATE INDEX local_personal_library_file ON local_personal(library_id, file_id);
+CREATE INDEX local_files_root_match_kind ON local_files(root_id, match_kind) WHERE match_state='matched';`
+	store.Register("localmedia", 25, v25)
+	store.RegisterDialect("localmedia", 25, store.Postgres, v25)
+	store.Register("localmedia", 26, `UPDATE libraries SET source='catalogue', sources=COALESCE((
+  SELECT json_group_array(folder) FROM (
+   SELECT 'folder:' || CAST(r.id AS TEXT) AS folder FROM local_roots r WHERE r.library_id=libraries.id ORDER BY r.id
+  )
+ ), '[]') WHERE source='local-folders';
+ UPDATE libraries SET sources=CASE WHEN media_type='show' THEN '["tmdb-tv"]' ELSE '["tmdb-movies"]' END
+ WHERE source IN ('builtin','catalogue') AND media_type IN ('movie','show') AND sources='[]';
+ CREATE INDEX local_needs_look_by_root ON local_files(root_id, updated_at DESC, id) WHERE match_state='needs_look';`)
+	store.RegisterDialect("localmedia", 26, store.Postgres, `UPDATE libraries SET source='catalogue', sources=COALESCE((
+  SELECT CAST(json_agg('folder:' || CAST(r.id AS TEXT) ORDER BY r.id) AS TEXT)
+  FROM local_roots r WHERE r.library_id=libraries.id
+ ), '[]') WHERE source='local-folders';
+ UPDATE libraries SET sources=CASE WHEN media_type='show' THEN '["tmdb-tv"]' ELSE '["tmdb-movies"]' END
+ WHERE source IN ('builtin','catalogue') AND media_type IN ('movie','show') AND sources='[]';
+ CREATE INDEX local_needs_look_by_root ON local_files(root_id, updated_at DESC, id) WHERE match_state='needs_look';`)
+	// Version 27 is localAddedMemberUpdatesVersion in local_added_schema.go.
+	const dirNamesHash = `ALTER TABLE local_dirs ADD COLUMN names_hash TEXT NOT NULL DEFAULT '';`
+	store.Register("localmedia", 28, dirNamesHash)
+	store.RegisterDialect("localmedia", 28, store.Postgres, dirNamesHash)
+	const skippedLinks = `ALTER TABLE local_roots ADD COLUMN skipped_link_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE local_roots ADD COLUMN skipped_link_target TEXT NOT NULL DEFAULT '';
+ALTER TABLE local_roots ADD COLUMN skipped_link_target_count BIGINT NOT NULL DEFAULT 0;`
+	store.Register("localmedia", 29, skippedLinks)
+	store.RegisterDialect("localmedia", 29, store.Postgres, skippedLinks)
+	const dirDiskPath = `ALTER TABLE local_dirs ADD COLUMN disk_relpath TEXT NOT NULL DEFAULT '';`
+	store.Register("localmedia", 30, dirDiskPath)
+	store.RegisterDialect("localmedia", 30, store.Postgres, dirDiskPath)
+	contentIdentity := `
+ALTER TABLE local_files ADD COLUMN content_sample TEXT NOT NULL DEFAULT '';
+CREATE INDEX local_files_content_sample ON local_files(root_id, kind, size, content_sample)
+	WHERE content_sample<>'';
+ALTER TABLE local_dirs ADD COLUMN sample_backfill INTEGER NOT NULL DEFAULT 1;
+` + store.BackfillPending(ownerMatchBackfill)
+	store.Register("localmedia", 31, contentIdentity)
+	store.RegisterDialect("localmedia", 31, store.Postgres, contentIdentity)
+	// Owner matches of older releases are marked manual after the server
+	// listens, a range of files at a time. Every reader of manual=0 also
+	// leaves out owner and manual match sources, so a file not yet marked
+	// is already treated as manual.
+	store.RegisterRangeBackfill(ownerMatchBackfill, "localmedia", 31, "local_files", "id", 2000,
+		[]string{`UPDATE local_files SET manual=1 WHERE manual=0 AND match_source IN ('owner','manual') AND $range`}, nil)
+	const versionIdentity = `
+ALTER TABLE local_files ADD COLUMN identity_mtime BIGINT;
+ALTER TABLE local_files ADD COLUMN identity_volume BIGINT;
+ALTER TABLE local_files ADD COLUMN identity_index BIGINT;
+CREATE INDEX local_file_parts_path ON local_file_parts(relpath);
+`
+	store.Register("localmedia", 32, versionIdentity)
+	store.RegisterDialect("localmedia", 32, store.Postgres, versionIdentity)
+	const arrFileIndex = `
+ALTER TABLE local_files ADD COLUMN arr_file_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE local_files ADD COLUMN arr_revision TEXT NOT NULL DEFAULT '';
+CREATE INDEX local_files_arr_key ON local_files(root_id, arr_file_key) WHERE arr_file_key<>'';
+CREATE INDEX local_files_arr_dirs ON local_files(root_id, dir) WHERE arr_revision<>'';
+`
+	store.Register("localmedia", 33, arrFileIndex)
+	store.RegisterDialect("localmedia", 33, store.Postgres, arrFileIndex)
+	const brokenLinkCount = `ALTER TABLE local_roots ADD COLUMN broken_link_count BIGINT NOT NULL DEFAULT 0;`
+	store.Register("localmedia", 34, brokenLinkCount)
+	store.RegisterDialect("localmedia", 34, store.Postgres, brokenLinkCount)
 	// The guard only coordinates SQLite scan writes within one transaction.
 	store.RegisterLocalTable(personalScanRankGuard)
 }
@@ -472,3 +553,5 @@ CREATE TABLE local_personal (
 );
 CREATE INDEX local_personal_title ON local_personal(title);
 `
+
+const ownerMatchBackfill = "localmedia_owner_match_backfill"

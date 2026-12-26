@@ -1,11 +1,14 @@
 package vela
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,16 +34,49 @@ func (detailColdState) GetMany(context.Context, int64, []core.RatingKey) (map[co
 	return nil, nil
 }
 
-func detailColdService(t *testing.T, d experience.ServiceDeps) *experience.Service {
+func detailColdService(t *testing.T, db *sql.DB, d experience.ServiceDeps) *experience.Service {
 	t.Helper()
 	d.Active = func(context.Context, int64) (*core.User, error) { return &core.User{ID: 1, IsOwner: true}, nil }
 	d.State = detailColdState{}
-	d.Rows = &experience.RowsService{}
 	d.Protocol = "vela"
 	d.Search.Catalog = func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return nil, nil }
 	d.Visibility = experience.Visibility{GetTitle: func(ctx context.Context, key core.RatingKey) (*core.Title, error) { return d.Get(ctx, nil, key) }, SectionFor: func(core.MediaType) (int, bool) { return 1, true }}
 	if d.CachedGet != nil {
 		d.Visibility.GetTitle = d.CachedGet
+	}
+	receipts, err := experience.NewReceipts(experience.ReceiptOptions{
+		DB:           db,
+		Active:       d.Active,
+		TTL:          time.Minute,
+		MaxPerDevice: 1,
+		Allowed: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject) bool {
+			return false
+		},
+		AllowedAction: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject, frontend.RowInteractionKind) bool {
+			return false
+		},
+		Record: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject, frontend.RowInteractionKind) error {
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Rows, err = experience.NewRowsService(experience.RowServiceDeps{
+		Source: experience.CandidateRowSource{Load: func(context.Context, frontend.RowRequest) ([]experience.RankedCandidate, error) {
+			return nil, nil
+		}},
+		Visibility: d.Visibility,
+		Receipts:   receipts,
+		Active:     func(context.Context, *core.User) bool { return true },
+		AllowRow:   func(context.Context, *core.User, frontend.Row) bool { return false },
+		AllowEntry: func(context.Context, *core.User, frontend.RowEntry) bool { return false },
+		Situation: func(context.Context, frontend.RowRequest) (core.HomeSituation, error) {
+			return core.HomeSituation{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	d.NoProviderWait = func(ctx context.Context) context.Context {
 		return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
@@ -59,7 +95,7 @@ func detailColdRead(t *testing.T, i *instance, key core.RatingKey, suffix, etag 
 	r.Header.Set("Authorization", "Bearer token")
 	r.Header.Set("X-Vela-Device-Id", "device")
 	r.Header.Set("If-None-Match", etag)
-	// Attach QueryStats so detailColdProvider can detect foreground reads.
+	// Attach request statistics as the frontend middleware does.
 	ctx, _ := store.WithQueryStats(frontend.WithRequestMemo(reqmemo.With(r.Context())))
 	r = r.WithContext(ctx)
 	w := httptest.NewRecorder()
@@ -80,14 +116,13 @@ func detailColdRead(t *testing.T, i *instance, key core.RatingKey, suffix, etag 
 
 type detailColdProvider struct {
 	catalog.TMDB
-	release    chan struct{}
-	foreground atomic.Int64
+	release         chan struct{}
+	showCalls       atomic.Int64
+	lastSeasonCalls atomic.Int64
 }
 
 func (p *detailColdProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVDetails, error) {
-	if store.QueryStatsFrom(ctx) != nil {
-		p.foreground.Add(1)
-	}
+	p.showCalls.Add(1)
 	d := &tmdb.TVDetails{TVShow: tmdb.TVShow{ID: id, Name: "Cold show", FirstAirDate: "2000-01-01"}, NumberOfSeasons: 30, NumberOfEpisodes: 30, Status: "Ended"}
 	for n := 1; n <= 30; n++ {
 		d.Seasons = append(d.Seasons, tmdb.SeasonSummary{SeasonNumber: n, Name: fmt.Sprint("Season ", n), AirDate: "2000-01-01", EpisodeCount: 1})
@@ -95,8 +130,8 @@ func (p *detailColdProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVD
 	return d, nil
 }
 func (p *detailColdProvider) SeasonDetails(ctx context.Context, id int64, season int) (*tmdb.SeasonDetails, error) {
-	if store.QueryStatsFrom(ctx) != nil {
-		p.foreground.Add(1)
+	if season == 30 {
+		p.lastSeasonCalls.Add(1)
 	} else {
 		select {
 		case <-p.release:
@@ -121,7 +156,7 @@ func TestVelaDetailFillContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { close(p.release); c.WaitRefreshes() }()
-			s := detailColdService(t, experience.ServiceDeps{
+			s := detailColdService(t, db, experience.ServiceDeps{
 				CachedGet: c.CachedGet,
 				Get:       func(ctx context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) { return c.Get(ctx, k) },
 				Children: func(ctx context.Context, _ *core.User, k core.RatingKey) ([]core.Title, error) {
@@ -130,6 +165,9 @@ func TestVelaDetailFillContract(t *testing.T) {
 			})
 			i := &instance{host: frontend.Host{Identity: identityFake{}, Experience: s}}
 			w, out := detailColdRead(t, i, core.ShowKey(7331), suffix, "")
+			if _, ok := out["related"]; ok {
+				t.Fatal("empty row source produced related shelves")
+			}
 			field := "seasons"
 			if suffix != "" {
 				field = "items"
@@ -138,8 +176,11 @@ func TestVelaDetailFillContract(t *testing.T) {
 			if err := json.Unmarshal(out[field], &seasons); err != nil {
 				t.Fatal(err)
 			}
-			if len(seasons) != 30 || p.foreground.Load() != 1 {
-				t.Fatalf("seasons=%d foreground=%d", len(seasons), p.foreground.Load())
+			if len(seasons) != 30 || p.showCalls.Load() != 1 || p.lastSeasonCalls.Load() != 0 {
+				t.Fatalf("seasons=%d show provider calls=%d last season calls=%d", len(seasons), p.showCalls.Load(), p.lastSeasonCalls.Load())
+			}
+			if suffix == "" && bytes.Count(out[field], []byte(`"episodeCount":1`)) != len(seasons) {
+				t.Fatalf("seasons without their episode count: %s", out[field])
 			}
 			if w.Header().Get("Cache-Control") != "private, no-store" || len(out["pending"]) == 0 {
 				t.Fatalf("missing partial signal: %s %s", w.Header(), w.Body)
@@ -154,21 +195,38 @@ func TestVelaDetailFillContract(t *testing.T) {
 			if len(out["pending"]) != 0 {
 				t.Fatalf("completed season inherited another season fill: %s", out["pending"])
 			}
-			if len(episodes) != 1 || p.foreground.Load() != 2 {
-				t.Fatalf("episodes=%d foreground=%d", len(episodes), p.foreground.Load())
+			if len(episodes) != 1 || p.lastSeasonCalls.Load() != 1 {
+				t.Fatalf("episodes=%d season provider calls=%d", len(episodes), p.lastSeasonCalls.Load())
 			}
 			detailColdRead(t, i, core.SeasonKey(7331, 30), "/children", "")
-			if p.foreground.Load() != 2 {
-				t.Fatal("stored season fetched again")
+			if p.lastSeasonCalls.Load() != 1 || p.showCalls.Load() != 1 {
+				t.Fatalf("repeat season open: show calls=%d season calls=%d", p.showCalls.Load(), p.lastSeasonCalls.Load())
 			}
 		})
 	}
 	t.Run("extras snapshots", func(t *testing.T) {
 		p := &detailColdVideos{release: make(chan struct{}), finished: make(chan struct{})}
-		x := extras.New(extras.Options{Videos: p, Config: func() config.Extras { return config.Extras{Enabled: true, ResolverCommand: "fake"} }, LookPath: func(string) (string, error) { return "/fake", nil }})
+		committing := make(chan struct{})
+		notifyCommit := sync.OnceFunc(func() { close(committing) })
+		x := extras.New(extras.Options{
+			Videos:   p,
+			Config:   func() config.Extras { return config.Extras{Enabled: true, ResolverCommand: "fake"} },
+			LookPath: func(string) (string, error) { return "/fake", nil },
+			ColdWait: -1,
+			Now: func() time.Time {
+				// The list worker reads the clock under its cache lock just
+				// before committing. The next read must acquire that lock.
+				select {
+				case <-p.finished:
+					notifyCommit()
+				default:
+				}
+				return time.Unix(1900000000, 0)
+			},
+		})
 		defer x.Close()
 		title := core.Title{Key: core.MovieKey(42), Type: core.TypeMovie, Title: "Movie", IDs: core.IDs{TMDB: 42}}
-		s := detailColdService(t, experience.ServiceDeps{
+		s := detailColdService(t, store.OpenTest(t), experience.ServiceDeps{
 			Get:      func(context.Context, *core.User, core.RatingKey) (*core.Title, error) { return &title, nil },
 			Children: func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) { return nil, nil },
 			Enrich: func(ctx context.Context, _ *core.User, _ frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
@@ -188,22 +246,9 @@ func TestVelaDetailFillContract(t *testing.T) {
 		detailColdRead(t, i, title.Key, "/extras", w.Header().Get("ETag"))
 		close(p.release)
 		select {
-		case <-p.finished:
-		case <-time.After(5 * time.Second):
-			t.Fatal("extras fill did not finish")
-		}
-		// Completion of the provider happens before the cache commit. Wait only
-		// for the public cache to become available, without scheduling more work.
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			_, out = detailColdRead(t, i, title.Key, "", w.Header().Get("ETag"))
-			if len(out["pending"]) == 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("extras cache did not settle")
-			}
-			time.Sleep(time.Millisecond)
+		case <-committing:
+		case <-t.Context().Done():
+			t.Fatal("extras fill did not reach publication")
 		}
 		complete, out := detailColdRead(t, i, title.Key, "", w.Header().Get("ETag"))
 		var clips []json.RawMessage

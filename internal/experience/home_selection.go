@@ -2,6 +2,8 @@ package experience
 
 import (
 	"context"
+	"reflect"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -21,10 +23,11 @@ func (s HomeSelection) Rows(ctx context.Context, viewer *core.User, hc core.HubC
 	var hubs []core.Hub
 	var err error
 	if source, ok := s.Source.(core.PolicyHomeCandidateSource); ok && s.Restricted {
+		ctx, allow := CandidateVisibility(ctx, s.Visibility)
 		if typ == "" {
-			hubs, err = source.HomeCandidatesWithPolicy(ctx, viewer, hc, count, s.Visibility.Visible)
+			hubs, err = source.HomeCandidatesWithPolicy(ctx, viewer, hc, count, allow)
 		} else {
-			hubs, err = source.SectionCandidatesWithPolicy(ctx, viewer, typ, hc, count, s.Visibility.Visible)
+			hubs, err = source.SectionCandidatesWithPolicy(ctx, viewer, typ, hc, count, allow)
 		}
 
 		if err != nil {
@@ -52,14 +55,69 @@ func (s HomeSelection) Rows(ctx context.Context, viewer *core.User, hc core.HubC
 	}
 	return s.Filter(ctx, viewer, hubs), nil
 }
+
+type homeVisibilityKey struct{}
+
+type homeVisibility struct {
+	viewer  *core.User
+	known   map[core.RatingKey][]core.Title
+	allowed map[core.RatingKey][]core.Title
+}
+
+// CandidateVisibility prepares visibility before ranking, then answers the
+// ranker's point checks from the results for that exact candidate batch.
+func CandidateVisibility(ctx context.Context, vis Visibility) (context.Context, func(context.Context, *core.User, *core.Title) bool) {
+	prepare := func(ctx context.Context, viewer *core.User, pool []core.Title) context.Context {
+		batch := homeVisibility{
+			viewer:  viewer,
+			known:   make(map[core.RatingKey][]core.Title, len(pool)),
+			allowed: make(map[core.RatingKey][]core.Title, len(pool)),
+		}
+		var unique []core.Title
+		for _, title := range pool {
+			if !containsTitleProjection(batch.known[title.Key], &title) {
+				batch.known[title.Key] = append(batch.known[title.Key], title)
+				unique = append(unique, title)
+			}
+		}
+		for _, title := range vis.VisibleTitles(ctx, viewer, unique) {
+			batch.allowed[title.Key] = append(batch.allowed[title.Key], title)
+		}
+		return context.WithValue(ctx, homeVisibilityKey{}, batch)
+	}
+	allow := func(ctx context.Context, viewer *core.User, title *core.Title) bool {
+		if batch, ok := ctx.Value(homeVisibilityKey{}).(homeVisibility); ok && batch.viewer == viewer && title != nil {
+			if containsTitleProjection(batch.known[title.Key], title) {
+				return containsTitleProjection(batch.allowed[title.Key], title)
+			}
+		}
+		return vis.Visible(ctx, viewer, title)
+	}
+	return core.WithCandidateTitlePreparation(ctx, prepare), allow
+}
+
+func containsTitleProjection(titles []core.Title, target *core.Title) bool {
+	for i := range titles {
+		if reflect.DeepEqual(&titles[i], target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s HomeSelection) Filter(ctx context.Context, viewer *core.User, hubs []core.Hub) []core.Hub {
-	ctx = core.WithCatalogViewer(ctx, viewer)
+	ctx, allow := CandidateVisibility(core.WithCatalogViewer(ctx, viewer), s.Visibility)
+	var titles []core.Title
+	for _, h := range hubs {
+		titles = append(titles, h.Items...)
+	}
+	ctx = core.CandidateTitlePreparation(ctx)(ctx, viewer, titles)
 	out := make([]core.Hub, len(hubs))
 	copy(out, hubs)
 	for i := range out {
 		items := make([]core.Title, 0, len(out[i].Items))
 		for _, item := range out[i].Items {
-			if s.Visibility.Visible(ctx, viewer, &item) {
+			if allow(ctx, viewer, &item) {
 				items = append(items, item)
 			}
 		}

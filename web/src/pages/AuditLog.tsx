@@ -14,14 +14,17 @@ import { RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Drawer } from "../components/Drawer";
+import { ResponsiveTable } from "../components/PagedTable";
 import { ToolbarMultiPicker } from "../components/ToolbarPicker";
 import { ErrorPanel, LoadingRows } from "../components/feedback";
 import { getLocale, t, tn } from "../i18n";
 import { api } from "../lib/api";
+import { useMediaQuery } from "../lib/hooks";
 import type { AuditLogEntry, AuditLogPage } from "../lib/types";
 import { useUrlSearchDraft } from "../lib/useUrlSearchDraft";
 
 const PAGE = 50;
+const COLLECTION_REBUILT = "library.collection.rebuilt";
 
 type AuditPageState = {
   key: string;
@@ -67,6 +70,7 @@ function methodVariant(action: string): "destructive" | "warning" | "info" | "se
  * stored, and event payloads have their secret fields masked.
  */
 export default function AuditLog() {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [params, setParams] = useSearchParams();
   const urlQuery = params.get("q") ?? "";
   const query = urlQuery.trim();
@@ -133,16 +137,16 @@ export default function AuditLog() {
   return (
     <section aria-label={t("Audit log")} className="mx-auto w-full max-w-7xl space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-40 flex-1 sm:max-w-sm">
+        <div className="relative min-w-0 basis-full flex-1 sm:basis-auto sm:min-w-40 sm:max-w-sm">
           <Search
-            className="pointer-events-none absolute left-2.5 top-2 text-fg-subtle"
+            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-subtle"
             size={16}
             aria-hidden
           />
           <Input
             type="search"
-            className="h-8 pl-9 pr-9 [&::-webkit-search-cancel-button]:hidden"
-            placeholder={t("Search the audit log…")}
+            className="h-8 pl-9 pr-9 max-md:h-10 [&::-webkit-search-cancel-button]:hidden"
+            placeholder={t("Search…")}
             aria-label={t("Search the audit log")}
             value={searchDraft}
             onChange={(event) => setSearchDraft(event.currentTarget.value)}
@@ -150,7 +154,7 @@ export default function AuditLog() {
           {searchDraft && (
             <button
               type="button"
-              className="absolute right-2.5 top-2 text-fg-subtle hover:text-fg-muted"
+              className="absolute right-1.5 top-1/2 grid size-7 -translate-y-1/2 place-items-center text-fg-subtle hover:text-fg-muted max-md:size-9"
               aria-label={t("Clear search")}
               onClick={() => setSearchDraft("")}
             >
@@ -158,7 +162,7 @@ export default function AuditLog() {
             </button>
           )}
         </div>
-        <div className="ms-auto flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 max-sm:w-full max-sm:justify-between sm:ms-auto">
           <ToolbarMultiPicker
             label={t("Category")}
             value={categories}
@@ -176,7 +180,7 @@ export default function AuditLog() {
           <Button
             variant="outline"
             size="icon"
-            className="size-8"
+            className="size-8 max-md:size-10"
             aria-label={t("Reload")}
             title={t("Reload")}
             onClick={() => void load()}
@@ -194,6 +198,51 @@ export default function AuditLog() {
         )
       ) : page.entries.length === 0 ? (
         <EmptyState icon={<ShieldCheck />} title={t("Nothing in the audit log matches")} />
+      ) : isPhone ? (
+        <ResponsiveTable<AuditLogEntry>
+          ariaLabel={t("Audit log")}
+          rows={page.entries}
+          rowKey={(entry) => String(entry.id)}
+          onRowClick={(entry) => setOpen(entry)}
+          columns={[
+            {
+              key: "event",
+              header: t("Event"),
+              mobileRole: "primary",
+              cell: (entry) => (
+                <span className="block min-w-0">
+                  <span className="font-medium text-fg">{entryLabel(entry)}</span>
+                  {entry.target ? (
+                    <span className="break-words text-fg-muted"> · {entry.target}</span>
+                  ) : null}
+                  {entry.category === "console" ? (
+                    <Badge variant={methodVariant(entry.action)} className="ml-2 align-middle">
+                      {entry.action.startsWith("DELETE ") ? t("Removed") : t("Changed")}
+                    </Badge>
+                  ) : null}
+                </span>
+              ),
+            },
+            {
+              key: "category",
+              header: t("Category"),
+              mobileRole: "badge",
+              cell: (entry) => <Badge variant="secondary">{categoryLabel(entry.category)}</Badge>,
+            },
+            {
+              key: "time",
+              header: t("Time"),
+              mobileRole: "meta",
+              cell: (entry) => <EntryTime entry={entry} />,
+            },
+            {
+              key: "actor",
+              header: t("Actor"),
+              mobileRole: "meta",
+              cell: (entry) => <span className="break-words">{entry.actor ?? "—"}</span>,
+            },
+          ]}
+        />
       ) : (
         <Table>
           <TableHeader>
@@ -231,7 +280,7 @@ export default function AuditLog() {
         title={open ? entryLabel(open) : undefined}
         description={open ? categoryLabel(open.category) : undefined}
         documentTitle={open ? entryLabel(open) : undefined}
-        panelClassName="[&>header]:ps-[max(1.5rem,calc((100%-48rem)/2))]"
+        panelClassName="md:[&>header]:ps-[max(1.5rem,calc((100%-48rem)/2))]"
       >
         {open ? (
           <div className="mx-auto w-full max-w-3xl space-y-5">
@@ -288,6 +337,29 @@ function EntryTime({ entry, full }: { entry: AuditLogEntry; full?: boolean }) {
 
 function entryLabel(entry: AuditLogEntry) {
   switch (entry.action) {
+    case "playback.session.stopped": {
+      const details = entry.details as { stopReason?: string } | null;
+      return details?.stopReason === "failed_start" ? t("Playback didn't start") : entry.label;
+    }
+    case "system.server.started":
+      return t("Server started");
+    case COLLECTION_REBUILT: {
+      const details = entry.details as {
+        added?: number;
+        removed?: number;
+        failed?: boolean;
+      } | null;
+      const name = entry.target || t("Collection");
+      if (details?.failed === true) return t("{name} rebuild failed", { name });
+      if (typeof details?.added === "number" && typeof details.removed === "number") {
+        return t("{name} rebuilt: {added} added, {removed} removed", {
+          name,
+          added: details.added.toLocaleString(getLocale()),
+          removed: details.removed.toLocaleString(getLocale()),
+        });
+      }
+      return entry.label;
+    }
     case "PUT viewers/directory-account":
       return t("Linked a directory account");
     case "DELETE viewers/directory-account":
@@ -314,7 +386,9 @@ function AuditRow({ entry, onOpen }: { entry: AuditLogEntry; onOpen: () => void 
         >
           {entryLabel(entry)}
         </button>
-        {entry.target ? <span className="break-words text-fg-muted"> · {entry.target}</span> : null}
+        {entry.target && entry.action !== COLLECTION_REBUILT ? (
+          <span className="break-words text-fg-muted"> · {entry.target}</span>
+        ) : null}
         {entry.category === "console" ? (
           <Badge variant={methodVariant(entry.action)} className="ml-2 align-middle">
             {entry.action.startsWith("DELETE ") ? t("Removed") : t("Changed")}

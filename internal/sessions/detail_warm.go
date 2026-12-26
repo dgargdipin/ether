@@ -18,10 +18,12 @@ const playCapsTTL = 7 * 24 * time.Hour
 const maxRememberedPlayCaps = 4096
 
 type rememberedPlayCaps struct {
-	failedVideo map[string]startupVideoFailure
-	caps        core.ClientCaps
-	at          time.Time
-	stored      time.Time // when this declaration was last written to the database
+	failedVideo     map[string]startupVideoFailure
+	failureIdentity string
+	changed         time.Time
+	caps            core.ClientCaps
+	at              time.Time
+	stored          time.Time // when this declaration was last written to the database
 }
 
 var _ frontend.DetailWarmer = (*Broker)(nil)
@@ -59,38 +61,11 @@ type warmDiscarder interface {
 }
 
 // capsWiden reports whether a new declaration allows something the earlier
-// one did not: a warm pick made under the earlier caps may then be lower than
-// what Play would select now (a raised bitrate or resolution limit, HDR or
-// Dolby Vision turned on, another codec). Narrower caps are safe: Prepare's
-// own acceptance check rejects a warm release the device cannot play.
-func capsWiden(next, prev core.ClientCaps) bool {
-	if prev.NoVideoTranscode && !next.NoVideoTranscode {
-		return true
-	}
-	if prev.MaxBitrateKbps > 0 && (next.MaxBitrateKbps == 0 || next.MaxBitrateKbps > prev.MaxBitrateKbps) {
-		return true
-	}
-	if prev.MaxHeight > 0 && (next.MaxHeight == 0 || next.MaxHeight > prev.MaxHeight) {
-		return true
-	}
-	if (next.HDR10 && !prev.HDR10) || (next.DolbyVision && !prev.DolbyVision) {
-		return true
-	}
-	if next.OriginalPlayback.Valid() && !reflect.DeepEqual(next.OriginalPlayback, prev.OriginalPlayback) {
-		return true
-	}
-	if len(prev.VideoCodecs) > 0 {
-		if len(next.VideoCodecs) == 0 {
-			return true
-		}
-		for _, c := range next.VideoCodecs {
-			if !prev.SupportsVideo(c) {
-				return true
-			}
-		}
-	}
-	return false
-}
+// one did not (core.ClientCaps.Widens). A warm pick made under the earlier
+// caps may then be lower than what Play would select now. Narrower caps are
+// safe: Prepare's own acceptance check rejects a warm release the device
+// cannot play.
+func capsWiden(next, prev core.ClientCaps) bool { return next.Widens(prev) }
 
 // rememberPlayCaps keeps the latest declared caps (before owner limits) of
 // one viewer's device on one surface. When the declaration widened since the
@@ -107,13 +82,25 @@ func (b *Broker) rememberPlayCaps(ctx context.Context, viewer *core.Viewer, prot
 	b.storePlayCaps(ctx, viewer.ID, protocol, device.ID, caps)
 }
 
+// A new app version can arrive on a play without a fresh profile declaration.
+func (b *Broker) refreshStartupClientVersion(ctx context.Context, viewer int64, protocol frontend.Protocol, device, version string) {
+	if device == "" || len(device) > 1024 {
+		return
+	}
+	if caps, ok := b.rememberedPlayCaps(ctx, viewer, protocol, device); ok && caps.Version != version {
+		caps.Version = version
+		b.storePlayCaps(ctx, viewer, protocol, device, caps)
+	}
+}
+
 // storePlayCaps remembers a declaration and writes it to the database when
 // it changed or its stored time is older than playCapsRewrite.
 func (b *Broker) storePlayCaps(ctx context.Context, viewer int64, protocol frontend.Protocol, device string, caps core.ClientCaps) {
 	caps = copyRequest(frontend.PlanRequest{Caps: caps}).Caps
-	now := b.deps.Now()
+	identity := startupCapsIdentity(caps)
 	key := deviceKey{viewer: viewer, protocol: protocol, device: device}
 	b.mu.Lock()
+	now := b.deps.Now()
 	if b.playCapsByDevice == nil {
 		b.playCapsByDevice = make(map[deviceKey]rememberedPlayCaps)
 	}
@@ -129,11 +116,17 @@ func (b *Broker) storePlayCaps(ctx context.Context, viewer int64, protocol front
 		delete(b.playCapsByDevice, oldest)
 	}
 	stored := prev.stored
-	write := !had || stored.IsZero() || now.Sub(stored) >= playCapsRewrite || !reflect.DeepEqual(prev.caps, caps)
+	write := !had || stored.IsZero() || now.Sub(stored) >= playCapsRewrite ||
+		prev.failureIdentity != identity || !reflect.DeepEqual(prev.caps, caps)
 	if write {
 		stored = now
 	}
-	b.playCapsByDevice[key] = rememberedPlayCaps{caps: caps, at: now, stored: stored, failedVideo: prev.failedVideo}
+	if prev.failureIdentity != identity {
+		prev.failedVideo = nil
+		prev.changed = now
+	}
+	b.playCapsByDevice[key] = rememberedPlayCaps{caps: caps, at: now, stored: stored,
+		failedVideo: prev.failedVideo, failureIdentity: identity, changed: prev.changed}
 	b.mu.Unlock()
 	if write {
 		b.persistPlayCaps(ctx, key, caps, now)
@@ -163,7 +156,7 @@ func (b *Broker) rememberedPlayCaps(ctx context.Context, viewer int64, protocol 
 			b.mu.Unlock()
 			return copyRequest(frontend.PlanRequest{Caps: caps}).Caps, true
 		}
-		b.playCapsByDevice[key] = rememberedPlayCaps{caps: copyRequest(frontend.PlanRequest{Caps: caps}).Caps, at: at, stored: at}
+		b.playCapsByDevice[key] = rememberedPlayCaps{caps: copyRequest(frontend.PlanRequest{Caps: caps}).Caps, at: at, stored: at, failureIdentity: startupCapsIdentity(caps)}
 	}
 	b.mu.Unlock()
 	return caps, true
@@ -237,10 +230,22 @@ func (b *Broker) WarmDetail(ctx context.Context, req frontend.PlanRequest) bool 
 // for a slot shown before any release filled it, the slot's current local
 // pick, recovered exactly as Plan recovers it.
 func (b *Broker) precheckVersion(ctx context.Context, pre core.VersionPrechecker, v *core.Viewer, title *core.Title, req frontend.PlanRequest, caps core.ClientCaps) bool {
-	h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+	h := b.versionHandles(req.Protocol)
 	scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
-	item, release, err := h.lookupRow(frontend.WithQuietIdentity(ctx), scope, req.Version)
-	if err != nil || item != req.Item || release == "" || (req.ResolvedRelease != "" && release != req.ResolvedRelease) || core.IsAutoVersionSelector(release) {
+	ctx = frontend.WithQuietIdentity(ctx)
+	release := req.ResolvedRelease
+	if release != "" {
+		if len(release) > 512 || h.verifyResolvedVersion(ctx, scope, req.Item, req.Version, release) != nil {
+			return false
+		}
+	} else {
+		item, selector, err := h.resolveItemVersion(ctx, scope, req.Item, req.Version, true)
+		if err != nil || item != req.Item {
+			return false
+		}
+		release = selector
+	}
+	if release == "" || core.IsAutoVersionSelector(release) {
 		return false
 	}
 	shown := b.shownVersionOffer(req.Protocol, v.ID, req.Device.ID, normalizeVersionHandle(req.Version))

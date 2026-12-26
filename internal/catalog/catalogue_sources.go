@@ -47,3 +47,13 @@ func (c *Catalog) BrowseSourceLibrary(ctx context.Context, ids []string) error {
 	}
 	return c.catalogueSourceLoader(ctx, ids)
 }
+
+// SetAnimeTitleIDs is startup wiring for anime database ids in search
+// (AniList, MyAnimeList, AniDB, Kitsu). It must not touch the network.
+func (c *Catalog) SetAnimeTitleIDs(lookup func(db string, id int64) (core.IDs, core.MediaType, bool)) {
+	if lookup == nil {
+		c.animeTitleIDs.Store(nil)
+		return
+	}
+	c.animeTitleIDs.Store(&lookup)
+}

@@ -49,7 +49,7 @@ func TestViewerVersionChoiceExactSourceBinding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const release = "rel-720p"
-			h := newHarness(t, []*fakeRelease{mkv(release, 10000, time.Minute)}, []string{release})
+			h := newHarness(t, []*fakeRelease{mkv(release, 10000, time.Minute)}, []string{release}, withPlaybackDB)
 			rec := &recordingChoiceResolver{Resolver: h.resolver}
 			h.m.deps.Resolver = rec
 			caps := defaultCaps("phone")

@@ -218,35 +218,75 @@ func TestTailBuildAndSwap(t *testing.T) {
 	c.installTail(nil)
 }
 
-// The names walk gives every dated title its display title and date, and
-// the build's lean fetches cover what the walk cannot see (undated titles,
-// video releases), so no entry is left "date unknown".
+// A tail build uses public exports and local metadata. Any provider API
+// call through the embedded interface fails this test.
+type tailExportOnlyTMDB struct{ TMDB }
+
 func TestTailNamesWalk(t *testing.T) {
-	ctx := context.Background()
-	u := newUniverse()
-	dir := t.TempDir()
+	ctx := core.WithSearchLocalOnly(t.Context())
+	u := &universeTMDB{movies: []uMovie{{id: 1}, {id: 2}, {id: 3}, {id: 4}, {id: 5}}}
 	c := universeCatalog(t, u, config.Catalog{}, true)
-	c.tail.dir = dir
-	if err := c.namesWalk(ctx, dir, TMDBDemand{Movies: true, Shows: true}); err != nil {
+	c.tail.dir = t.TempDir()
+	c.SetTMDB(tailExportOnlyTMDB{})
+	t.Cleanup(func() { c.installTail(nil) })
+
+	retained := gzLines(t,
+		fmt.Sprintf(`{"k":%d,"t":"Retained title","d":"2019-12-31","p":"/retained.jpg"}`, core.MovieKey(1)),
+		fmt.Sprintf(`{"k":%d,"t":"Old title","d":"2020-01-01"}`, core.MovieKey(2)),
+		fmt.Sprintf(`{"k":%d,"n":2}`, core.MovieKey(4)),
+		fmt.Sprintf(`{"k":%d,"d":"2022-01-01"}`, core.MovieKey(5)),
+	)
+	if err := os.WriteFile(filepath.Join(c.tail.dir, tailNamesFile), retained.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.buildTail(ctx); err != nil {
+	for _, title := range []core.Title{
+		{Key: core.MovieKey(2), Type: core.TypeMovie, IDs: core.IDs{TMDB: 2}, Title: "Stored title", Released: tmdb.ParseDate("2021-02-03")},
+		{Key: core.MovieKey(5), Type: core.TypeMovie, IDs: core.IDs{TMDB: 5}, Title: "Stored summary"},
+	} {
+		if err := c.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.refreshTail(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range u.movies {
-		e, ok := c.tailEntry(core.MovieKey(m.id))
-		if m.adult {
-			continue
+
+	for _, want := range []struct {
+		id      int64
+		title   string
+		date    string
+		unknown bool
+	}{
+		{1, "Retained title", "2019-12-31", false},
+		{2, "Stored title", "2021-02-03", false},
+		{3, "Movie 3", "", true},
+		{4, "Movie 4", "", false},
+		{5, "Stored summary", "2022-01-01", false},
+	} {
+		e, ok := c.tailEntry(core.MovieKey(want.id))
+		date := tmdb.ParseDate(want.date)
+		if !ok || e.Title.Title != want.title || !e.Title.Released.Equal(date) || e.DateUnknown != want.unknown {
+			t.Fatalf("tail movie %d = %+v, want %+v", want.id, e, want)
 		}
-		if !ok {
-			t.Fatalf("movie %d not in the tail", m.id)
+		year := 0
+		if !date.IsZero() {
+			year = date.Year()
 		}
-		if e.DateUnknown {
-			t.Fatalf("movie %d left date-unknown", m.id)
-		}
-		if m.date != "" && e.Title.Released.Format("2006-01-02") != m.date || m.date == "" && !e.Title.Released.IsZero() {
-			t.Fatalf("movie %d (%q): %+v", m.id, m.date, e.Title.Released)
+		if e.Title.Year != year {
+			t.Fatalf("tail movie %d year = %d, want %d", want.id, e.Title.Year, year)
 		}
 	}
-	c.installTail(nil)
+	hits, err := c.Search(ctx, "Movie 3", []core.MediaType{core.TypeMovie}, 10)
+	if err != nil || len(hits) == 0 || hits[0].Key != core.MovieKey(3) || !hits[0].Released.IsZero() {
+		t.Fatalf("date-unknown export title search = %+v, %v", hits, err)
+	}
+	hits, err = c.Search(ctx, "Movie 4", []core.MediaType{core.TypeMovie}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hit := range hits {
+		if hit.Key == core.MovieKey(4) {
+			t.Fatal("confirmed undated movie appeared in release-filtered search")
+		}
+	}
 }

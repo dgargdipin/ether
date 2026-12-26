@@ -18,7 +18,7 @@ import (
 // their channels' inputs, which carry AddonInputPrefix in their ids:
 //
 //   - a refresh replaces them, keeping the owner's enabled flags and any
-//     input the owner added to the channel;
+//     input the owner added to the channel (mergeImportedInputs);
 //   - channels new to the source are matched to guides after the import;
 //   - their URLs and request headers can repeat the add-on's configuration
 //     (often a debrid key), so the owner API never returns them.
@@ -45,37 +45,17 @@ func addonSource(src Source) bool {
 	return src.Kind == legacyStremioKind || strings.HasPrefix(src.Kind, "plugin:")
 }
 
-// mergeAddonStreams refreshes add-on inputs while preserving their owner
-// enablement and separately added inputs.
-func mergeAddonStreams(fresh, previous []StreamSource) []StreamSource {
-	old := make(map[string]StreamSource, len(previous))
-	for _, input := range previous {
-		old[input.ID] = input
-	}
-	out := make([]StreamSource, 0, len(fresh)+len(previous))
-	for _, input := range fresh {
-		if prior, ok := old[input.ID]; ok {
-			input.Enabled = prior.Enabled
-		}
-		out = append(out, input)
-	}
-	for _, input := range previous {
-		if !isAddonInput(input.ID) || input.AutoFrom != "" || input.MergedFrom != "" {
-			out = append(out, input)
-		}
-	}
-	return out
-}
-
 // redactAddonChannels hides add-on input URLs and header values. The owner
-// can still reorder and switch the inputs off.
+// can still reorder and switch the inputs off. The import's input record is
+// bookkeeping that saves restore from storage, so it is not sent either.
 func (s *Service) redactAddonChannels(_ context.Context, channels []Channel) {
 	for i := range channels {
 		c := &channels[i]
 		// Channel snapshots share their nested inputs with request copies.
 		// Redaction owns its slice so an owner read cannot overwrite playback
-		// URLs/headers or turn a later health sweep into failed probes.
+		// URLs/headers.
 		c.StreamSources = slices.Clone(c.StreamSources)
+		c.ImportedInputs = nil
 		for j := range c.StreamSources {
 			input := &c.StreamSources[j]
 			if !isAddonInput(input.ID) {

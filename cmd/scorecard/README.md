@@ -185,6 +185,17 @@ claim the two-hour run. Profiles: `-profile shakedown` (about 22 minutes plus
 cleanup) and `-profile sustained` (two hours of steady load before the same
 fault and recovery sequence). The manifest and report contain no credentials.
 
+The soak report's `memory` section records the catalogue idle reading after
+discovery and the last reading after load stops with no sessions or FFmpeg
+processes. Use the large-library manifest for the standing comparison. Capture
+empty idle separately on the same build and host limits after a fresh server
+with an empty library reaches readiness and settles. Run
+`scorecard resources -cgroup /absolute/path -samples 1 > empty-idle.json`
+from outside the server's isolated cgroup and supply `-empty-idle-resources empty-idle.json`
+to the soak. The empty reading includes cgroup memory and process RSS. The
+loaded readings include Ether RSS, process-tree RSS and Go heap counters.
+Missing readings are JSON null and have no effect on the existing soak gates.
+
 When each quantile has enough tail observations (n·p·(1−p) >= 10), the
 collector emits approximate 95% binomial order-statistic intervals for
 successful-response and first-byte percentiles. These intervals assume

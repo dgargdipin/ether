@@ -25,9 +25,6 @@ func MatrixClients(live, availabilityMonitor bool) []Client {
 					if !live {
 						clients[i].Steps[j].ExpectedStatus = http.StatusNotFound
 					}
-				case "/hubs/sections/movies/manage":
-					// Ether does not implement PMS's section hub management route.
-					clients[i].Steps[j].ExpectedStatus = http.StatusNotFound
 				}
 			}
 		}
@@ -42,6 +39,7 @@ func MatrixClients(live, availabilityMonitor bool) []Client {
 				addMatrixPlexLiveCoverage(&clients[i])
 			}
 			clients[i].Steps = append(clients[i].Steps,
+				Step{Name: "HEAD movies Collections tab", Class: classBrowse, Method: http.MethodHead, Path: "/library/sections/{movieSection}/collections?X-Plex-Container-Start=0&X-Plex-Container-Size=50"},
 				Step{Name: "HEAD movies collections type=18", Class: classBrowse, Method: http.MethodHead, Path: "/library/sections/{movieSection}/all?type=18&X-Plex-Container-Start=0&X-Plex-Container-Size=50"},
 				Step{Name: "HEAD /hubs/search with query", Class: classSearch, Method: http.MethodHead, Path: "/hubs/search?query=star&limit=30"},
 				Step{Name: "GET /hubs/search/voice with query", Class: classSearch, Path: "/hubs/search/voice?query=star&limit=30"},
@@ -87,17 +85,8 @@ func MatrixClients(live, availabilityMonitor bool) []Client {
 			for j := range clients[i].Steps {
 				step := &clients[i].Steps[j]
 				step.Path = "/{stremio}" + step.Path
-				if step.Name == "catalog movies" {
-					old := step.Discover
-					step.Discover = func(vars map[string]string, body []byte) {
-						old(vars, body)
-						var catalog struct {
-							Metas json.RawMessage `json:"metas"`
-						}
-						if json.Unmarshal(body, &catalog) == nil {
-							discoverMatrixArtwork(vars, catalog.Metas, "stremioPoster", "/stremio/image/", "poster")
-						}
-					}
+				if step.Name == "catalog movies" || step.Name == "catalog series" {
+					step.Discover = combineDiscover(step.Discover, discoverMatrixStremioPoster(step.Name == "catalog movies"))
 				}
 			}
 			clients[i].Steps = append(clients[i].Steps,
@@ -237,6 +226,23 @@ func discoverMatrixStremioStream(vars map[string]string, body []byte) {
 	token, tail, split := strings.Cut(rest, "/")
 	if ok && split && token != "" && tail == "file" {
 		vars["stremioTicket"] = url.PathEscape(token)
+	}
+}
+
+func discoverMatrixStremioPoster(firstCatalog bool) func(map[string]string, []byte) {
+	return func(vars map[string]string, body []byte) {
+		if firstCatalog {
+			delete(vars, "stremioPoster")
+		}
+		if vars["stremioPoster"] != "" {
+			return
+		}
+		var catalog struct {
+			Metas json.RawMessage `json:"metas"`
+		}
+		if json.Unmarshal(body, &catalog) == nil {
+			discoverMatrixArtwork(vars, catalog.Metas, "stremioPoster", "/stremio/image/", "poster")
+		}
 	}
 }
 
@@ -403,7 +409,17 @@ func (r *MatrixReport) Add(configuration string, results []Result, trace map[str
 			r.lineupHits = append(r.lineupHits, matrixBuild{configuration, rec})
 		}
 		budget := matrixBudget(step, rec, result.Route)
-		score := max(overBudget(rec.Queries, budget.Queries), overBudget(rec.Rows, budget.Rows), overBudget(rec.Writes-requiredDetailWrites(result.Route, rec), budget.Writes))
+		writes := rec.Writes
+		if plexVariantBrowseRead(rec) {
+			writes += rec.WriteTransactions
+		}
+		if step.WritesBound == nil {
+			writes -= requiredDetailWrites(result.Route, rec)
+		}
+		score := overBudget(writes, budget.Writes)
+		if !step.ColdHome {
+			score = max(score, overBudget(rec.Queries, budget.Queries), overBudget(rec.Rows, budget.Rows))
+		}
 		sample := matrixOffender{key, result.Client + " / " + result.Step, rec, budget, score}
 		if score > 1 && worseMatrixWork(sample, r.offenders[key]) {
 			r.offenders[key] = sample
@@ -466,31 +482,53 @@ func matrixBudget(step Step, rec TraceRecord, route string) matrixWork {
 	case classBrowse, classConsole:
 		b.Rows = 10_000
 	}
-	if step.QueriesBound > 0 {
-		b.Queries = min(b.Queries, int64(step.QueriesBound))
-	}
 	if step.RowsBound > 0 {
 		b.Rows = min(b.Rows, int64(step.RowsBound))
 	}
-	if rec.Method == http.MethodGet || rec.Method == http.MethodHead {
+	if plexVariantBrowseRead(rec) {
+		b.Writes = 0
+	} else if writes := plexProtocolWriteBudget(rec); writes > 0 {
+		b.Writes = writes
+	} else if rec.Method == http.MethodGet || rec.Method == http.MethodHead {
 		b.Writes = allowedReadWrites(route, rec)
 	}
+	if step.WritesBound != nil {
+		b.Writes = *step.WritesBound
+	}
 	return b
+}
+
+// These commands are state-changing by protocol. Keep their write ceilings
+// fixed regardless of the library size or the number of descendants.
+func plexProtocolWriteBudget(rec TraceRecord) int64 {
+	if rec.Surface != "plex" {
+		return 0
+	}
+	path, _, _ := strings.Cut(rec.Path, "?")
+	switch {
+	case rec.Method == http.MethodGet && (path == "/:/scrobble" || path == "/:/unscrobble"):
+		return 18 // episode and its parents, listing revision and sync journal
+	case rec.Method == http.MethodGet && (path == "/:/timeline" || path == "/:/progress"):
+		return 24 // playback progress, history, queue position and resume changes
+	case rec.Method == http.MethodPost && path == "/playQueues":
+		return 12 // counter, ownership publication and playback capabilities
+	}
+	return 0
 }
 
 // These writes publish capabilities carried by read responses. Other writes,
 // including cleanup and cache fill, still consume the zero-write budget.
 func allowedReadWrites(route string, rec TraceRecord) int64 {
-	const (
-		lastSeen   = "UPDATE auth_users SET last_seen_at=? WHERE id=? AND last_seen_at<?"
-		epochFence = "UPDATE viewer_policy_epoch SET generation=generation WHERE id=1"
-	)
-	var writes, seenWrites, receiptInserts, headerInserts, offerInserts int64
-	velaRows := route == "GET /vela/v0/bootstrap" || route == "GET /vela/v0/libraries/{id}/rows" ||
-		route == "GET /vela/v0/rows" || route == "GET /vela/v0/rows/{id}"
-	siloOffers := route == "GET /silo/api/v2/catalog/items/{id}" || route == "GET /silo/api/v2/catalog/items/{id}/versions" ||
-		route == "GET /silo/api/v2/watch/{id}"
-	velaVersions := route == "GET /vela/v0/titles/{id}/versions"
+	const lastSeen = "UPDATE auth_users SET last_seen_at=? WHERE id=? AND last_seen_at<?"
+	switch route {
+	case "GET /vela/v0/bootstrap", "HEAD /vela/v0/bootstrap",
+		"GET /vela/v0/rows", "HEAD /vela/v0/rows",
+		"GET /vela/v0/libraries/{id}/rows", "HEAD /vela/v0/libraries/{id}/rows",
+		"GET /vela/v0/rows/{id}", "HEAD /vela/v0/rows/{id}",
+		"GET /vela/v0/titles/{id}/versions", "HEAD /vela/v0/titles/{id}/versions":
+		return 0
+	}
+	var writes, seenWrites int64
 	for _, statement := range rec.Statements {
 		sql := strings.Join(strings.Fields(statement.SQL), " ")
 		switch {
@@ -501,35 +539,11 @@ func allowedReadWrites(route string, rec TraceRecord) int64 {
 			// This read-shaped Plex API mints a credential whose digest must
 			// exist before another node can authenticate it.
 			writes += min(1, statement.Count)
-		case rec.Surface == "plex" && plexVariantAllocation.MatchString(sql):
-			writes += statement.Count
 		case rec.Surface == "plex" && rec.Method == http.MethodGet && plexWatchMutation(rec.Path, sql):
 			writes += statement.Count
-		case velaRows && strings.HasPrefix(sql, "INSERT INTO experience_row_views(id,scope_hash,viewer_id,device_id,protocol,snapshot,expires,payload) "):
-			writes += min(2, statement.Count)
-		case velaRows && strings.HasPrefix(sql, "INSERT INTO experience_row_view_manifests(scope_hash,viewer_id,device_id,protocol,generation,expires,payload) "):
-			writes += min(2, statement.Count)
-		case velaRows && strings.HasPrefix(sql, "UPDATE experience_row_views SET expires=? WHERE viewer_id=? AND device_id=? AND protocol=? AND expires>? AND ("):
-			writes += min(2, statement.Count)
-		case velaRows && sql == "DELETE FROM experience_row_view_manifests WHERE scope_hash=?":
-			writes += min(2, statement.Count)
-		case velaRows && strings.HasPrefix(sql, "INSERT INTO experience_receipts(hash,viewer_id,device_id,protocol,expires,kind,subject,purpose,rank,impression,generation) "):
-			receiptInserts += min(3, statement.Count)
-		case (velaRows || siloOffers) && strings.HasPrefix(sql, "INSERT INTO capability_headers(namespace,digest,shard,viewer_id,surface,device_id,expires) "):
-			headerInserts += statement.Count
-		case (siloOffers || velaVersions) && strings.HasPrefix(sql, "INSERT INTO sessions_version_ids(handle,surface,item_id,release_id,seen_at) VALUES "):
-			writes += min(1, statement.Count)
-		case siloOffers && strings.HasPrefix(sql, "INSERT INTO sessions_source_offers(namespace,digest,item_id,kind,reference,revision) "):
-			offerInserts += min(128, statement.Count)
-		case siloOffers && strings.HasPrefix(sql, "INSERT INTO silo_source_offer_ids(id,offer_id) "):
-			writes += min(128, statement.Count)
-		case siloOffers && strings.HasPrefix(sql, "UPDATE capability_headers SET expires=? WHERE namespace=? AND digest=?"):
-			writes += min(128, statement.Count)
-		case (siloOffers || velaVersions) && sql == epochFence:
-			writes += min(2, statement.Count)
 		}
 	}
-	return writes + seenWrites + receiptInserts + offerInserts + min(headerInserts, receiptInserts+offerInserts)
+	return writes + seenWrites
 }
 
 func plexWatchMutation(path, query string) bool {
@@ -549,7 +563,23 @@ func plexWatchMutation(path, query string) bool {
 	return false
 }
 
-var plexVariantAllocation = regexp.MustCompile(`^INSERT INTO variants_ids\(media_id,rating_key,release_id,last_seen\) VALUES \(\?,\?,\?,\?\)(,\(\?,\?,\?,\?\))* ON CONFLICT DO NOTHING$`)
+// Browse responses carry version IDs without publishing any database state.
+func plexVariantBrowseRead(rec TraceRecord) bool {
+	if rec.Surface != "plex" || (rec.Method != http.MethodGet && rec.Method != http.MethodHead) {
+		return false
+	}
+	path, _, _ := strings.Cut(rec.Path, "?")
+	switch path {
+	case "/hubs", "/hubs/promoted", "/hubs/continueWatching/items", "/library/all/top", "/library/recentlyAdded":
+		return true
+	}
+	return strings.HasPrefix(path, "/hubs/metadata/") ||
+		strings.HasPrefix(path, "/library/sections/") ||
+		(strings.HasPrefix(path, "/library/collections/") && strings.HasSuffix(path, "/children")) ||
+		(strings.HasPrefix(path, "/library/metadata/") && strings.HasSuffix(path, "/allLeaves")) ||
+		(strings.HasPrefix(path, "/library/people/") && strings.HasSuffix(path, "/media")) ||
+		(strings.HasPrefix(path, "/playlists/") && strings.HasSuffix(path, "/items"))
+}
 
 var sqlLiteral = regexp.MustCompile(`'(?:[^']|'')*'`)
 

@@ -219,12 +219,15 @@ export const MAX_BULK_COLLECTIONS = 500;
 export type CollectionBulkResult =
   { id: string; ok: true } | { id: string; ok: false; reason: string };
 
+export const CONFIG_SAVED = "ether:config-saved";
+export const WEB_PLAYER_CHANGED = "ether:web-player-changed";
 export const CONFIG_SAVE_FAILURE = "ether:config-save-failure";
 
 export class ApiError extends Error {
   status: number;
   code: string;
   fields?: FieldError[];
+  configSaveFailure = false;
   phase?: string;
   /** The parsed error response, for endpoints that explain more (e.g. flow validation). */
   body?: unknown;
@@ -304,6 +307,7 @@ export async function apiFetch<T>(
   try {
     const headers = authHeaders(init);
     if (!headers.has("Accept")) headers.set("Accept", API_CALL_HEADERS.Accept);
+    headers.set("X-Ether-Scoped-Artwork", "1");
     res = await fetch(API_BASE + path, { redirect: "manual", ...init, headers });
   } catch (e) {
     if (isAbort(e)) throw e;
@@ -335,6 +339,7 @@ export async function apiFetch<T>(
             fields?: FieldError[];
             phase?: string;
             minEther?: string;
+            params?: Record<string, string>;
           };
     } | null;
     const rawErr = body?.error;
@@ -364,7 +369,14 @@ export async function apiFetch<T>(
             }
           : field,
     );
-    const error = new ApiError(res.status, errCode, errMsg, fields);
+    const setupParams =
+      errCode === "database_move" || errCode === "cluster_setup" ? errObj?.params : undefined;
+    const error = new ApiError(
+      res.status,
+      errCode,
+      setupParams ? t(errMsg, setupParams) : errMsg,
+      fields,
+    );
     error.phase = errObj?.phase;
     error.body = data;
     if (
@@ -372,9 +384,19 @@ export async function apiFetch<T>(
       /^(PUT|PATCH)$/.test(init.method ?? "") &&
       /^\/config(?:\/|$)/.test(path)
     ) {
+      error.configSaveFailure = true;
       window.dispatchEvent(new CustomEvent(CONFIG_SAVE_FAILURE, { detail: error }));
     }
     throw error;
+  }
+  if (/^(PUT|PATCH)$/.test(init.method ?? "") && /^\/config(?:\/|$)/.test(path)) {
+    window.dispatchEvent(new Event(CONFIG_SAVED));
+  }
+  if (
+    /^(PUT|PATCH)$/.test(init.method ?? "") &&
+    /^\/frontends\/(?:vela|jellyfin)\/(?:enabled|settings)$/.test(path)
+  ) {
+    window.dispatchEvent(new Event(WEB_PLAYER_CHANGED));
   }
   return data as T;
 }
@@ -432,8 +454,18 @@ function remoteArtworkSource(src: string, includeTMDB = false): string | undefin
   }
 }
 
+const remoteArtworkProxy = API_BASE + "/image/remote";
+
+function scopedArtworkRequest(src: string) {
+  if (!src.startsWith(remoteArtworkProxy + "?")) return;
+  const query = new URLSearchParams(src.slice(remoteArtworkProxy.length + 1));
+  return { url: query.get("url"), plugin: query.get("plugin"), proof: query.get("proof") };
+}
+
 export function consoleImageNeedsFetch(src: string | null | undefined): boolean {
-  return Boolean(src && (remoteArtworkSource(src) || imageNeedsFetch(src)));
+  return Boolean(
+    src && (scopedArtworkRequest(src) || remoteArtworkSource(src) || imageNeedsFetch(src)),
+  );
 }
 
 /** Load remote artwork through Ether, with the same session and CSRF headers as JSON calls. */
@@ -443,13 +475,14 @@ export async function consoleImage(
   resourceToken?: string,
 ): Promise<Response> {
   const remote = remoteArtworkSource(src, resourceToken !== undefined);
-  if (!remote && !resourceToken) return apiImage(src, signal);
-  const withSession = Boolean(remote) || isConsoleApiUrl(src);
+  const proxyBody = scopedArtworkRequest(src) ?? (remote ? { url: remote } : undefined);
+  if (!proxyBody && !resourceToken) return apiImage(src, signal);
+  const withSession = Boolean(proxyBody) || isConsoleApiUrl(src);
   const headers = resourceToken && withSession ? { [SESSION_HEADER]: resourceToken } : undefined;
-  const request: RequestInit = remote
-    ? { method: "POST", body: JSON.stringify({ url: remote }), headers, signal }
+  const request: RequestInit = proxyBody
+    ? { method: "POST", body: JSON.stringify(proxyBody), headers, signal }
     : { headers, signal };
-  const res = await fetch(remote ? API_BASE + "/image/remote" : src, {
+  const res = await fetch(proxyBody ? remoteArtworkProxy : src, {
     ...request,
     redirect: "error",
     headers: authHeaders(request, withSession),
@@ -577,6 +610,8 @@ export const api = {
   // ---- Config ---------------------------------------------------------------
   getConfig: async () => (await apiFetch<ConfigResponse>("/config")).config,
   getConfigDefaults: async () => (await apiFetch<ConfigResponse>("/config/defaults")).config,
+  getConfigComparison: () =>
+    apiFetch<{ config: EtherConfig; defaults: EtherConfig }>("/config?include=defaults"),
   getConfigResponse: (includeStreamLimit: boolean) =>
     apiFetch<ConfigResponse>(includeStreamLimit ? "/config?include=streamLimit" : "/config"),
   putConfig: async (config: EtherConfig) =>
@@ -651,12 +686,15 @@ export const api = {
     }).then(withIndexerTestNote),
   testDebrid: (p: DebridProvider) => post<TestResult>("/test/debrid", p),
   testTVDB: (key: string) => post<TestResult>("/test/tvdb", { key }),
+  testFanart: (key: string) => post<TestResult>("/test/fanart", { key }),
   testTMDB: (key: string) => post<TestResult>("/test/tmdb", { key }),
   testIntroDB: (apiKey: string) => post<TestResult>("/test/introdb", { apiKey }),
   testOpenSubtitles: (cfg: EtherConfig["openSubtitles"]) =>
     post<TestResult>("/test/opensubtitles", cfg),
   testSubDL: (cfg: EtherConfig["subdl"]) => post<TestResult>("/test/subdl", cfg),
   testSubSource: (cfg: EtherConfig["subsource"]) => post<TestResult>("/test/subsource", cfg),
+  testNapisy24: () => post<TestResult>("/test/napisy24", {}),
+  testNapiProjekt: () => post<TestResult>("/test/napiprojekt", {}),
   testLLM: (cfg: EtherConfig["llm"]) => post<TestResult>("/test/llm", cfg),
   llmProviders: async () =>
     (await apiFetch<{ providers: LLMProvider[] }>("/llm/providers")).providers,
@@ -779,6 +817,7 @@ export const api = {
     }),
 
   // ---- Updates -----------------------------------------------------------------
+  resumeAutomaticUpdates: () => post<UpdateStatus>("/updates/resume-automatic", {}),
   checkUpdates: () => post<UpdateStatus>("/updates/check", {}),
   updateStatus: () => apiFetch<UpdateStatus>("/updates/"),
   updateNow: (force = false) => post<UpdateStatus>("/updates/apply", { force }),
@@ -795,11 +834,12 @@ export const api = {
     post<{ ok: boolean }>("/cluster/setup/check", request),
   applyClusterSetup: (request: ClusterSetupRequest) =>
     post<{ state: string }>("/cluster/setup/apply", request),
+  setClusterLiveTVNode: (nodeId: string) => send<void>("PATCH", "/cluster/live-tv", { nodeId }),
   updateClusterNode: (body: { weight?: number; draining?: boolean }) =>
     send<{ weight: number; draining: boolean }>("PATCH", "/cluster/node", body),
-  clusterRolePreflight: (id: string, boot: string, signal?: AbortSignal) =>
+  clusterRolePreflight: (id: string, boot: string, signal?: AbortSignal, roles?: string) =>
     apiFetch<ClusterRolePreflight>(
-      `/cluster/nodes/${encodeURIComponent(id)}/role-preflight?boot=${encodeURIComponent(boot)}`,
+      `/cluster/nodes/${encodeURIComponent(id)}/role-preflight${qs({ boot, roles })}`,
       { signal },
     ),
   clusterControl: (id: string, boot: string, signal?: AbortSignal) =>
@@ -809,6 +849,8 @@ export const api = {
     ),
   updateClusterControl: (id: string, request: ClusterControlRequest) =>
     post<ClusterControl>(`/cluster/nodes/${encodeURIComponent(id)}/control`, request),
+  removeClusterNode: (id: string) =>
+    apiFetch<null>(`/cluster/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
   clusterConsole: (signal?: AbortSignal) =>
     apiFetch<import("./types").ClusterConsole>("/cluster/console", { signal }),
   clusterStatus: (signal?: AbortSignal) => apiFetch<ClusterStatus>("/cluster/", { signal }),
@@ -899,7 +941,7 @@ export const api = {
       availableAddons: res?.availableAddons ?? [],
     };
   },
-  previewAddonCatalogImport: (req: { url?: string; addonId?: string }) =>
+  previewAddonCatalogImport: (req: { url?: string; addonId?: string; lan?: boolean }) =>
     post<AddonCatalogPreview>("/collections/addon-imports/preview", req),
   applyAddonCatalogImport: (req: AddonCatalogImportRequest) =>
     post<AddonCatalogImportResult>("/collections/addon-imports", req),
@@ -921,6 +963,7 @@ export const api = {
       libraryId?: number;
       noTotal?: string;
       cursor?: string;
+      lexical?: string;
       after?: string;
       filter?: string;
       secondarySort?: string;
@@ -946,6 +989,7 @@ export const api = {
       totalExact?: boolean;
       hasMore?: boolean;
       nextCursor?: string;
+      titleQuery?: boolean;
     }>(`/catalog/browse${qs(params)}`, { method: "POST", signal }),
   searchCatalog: async (
     q: string,
@@ -953,10 +997,11 @@ export const api = {
     limit = 24,
     signal?: AbortSignal,
     all?: boolean,
+    includeEpisodes?: boolean,
   ) =>
     (
       await apiFetch<{ items: TitleCard[] | null }>(
-        `/catalog/search${qs({ q, type, limit, all: all ? 1 : undefined })}`,
+        `/catalog/search${qs({ q, type, limit, all: all ? 1 : undefined, includeEpisodes: includeEpisodes ? 1 : undefined })}`,
         { method: "POST", signal },
       )
     ).items ?? [],
@@ -973,8 +1018,8 @@ export const api = {
         { signal },
       )
     ).results ?? [],
-  title: (key: string) =>
-    apiFetch<TitleDetail>(`/catalog/title/${encodeURIComponent(key)}`, { method: "POST" }),
+  title: (key: string, signal?: AbortSignal) =>
+    apiFetch<TitleDetail>(`/catalog/title/${encodeURIComponent(key)}`, { method: "POST", signal }),
   titleLibrary: (key: string, signal?: AbortSignal) =>
     apiFetch<TitleLibraryStatus>(`/catalog/title/${encodeURIComponent(key)}/library`, { signal }),
   includeTitle: (key: string) =>
@@ -1094,12 +1139,57 @@ export function errorMessage(err: unknown): string {
       return t("This file is being played or cached right now. Try again when it is finished.");
     if (err.code === "cache_resume_warming_disabled") return t("Enable resume warming first.");
     if (err.code === "playback_active") return t("Stop playback before clearing the cache.");
+    if (err.code === "unsafe_link_folder")
+      return t("Choose a folder that leaves out Ether’s data folder and the drive’s top level.");
     if (err.code === "self_library_rule") return t("A library cannot use itself in a rule.");
     if (err.code === "plugin_review_changed")
       return t("Review this plugin again before installing it.");
+    if (
+      err.code?.startsWith("marketplace_") ||
+      err.code === "signature_invalid" ||
+      err.code === "refresh_failed"
+    ) {
+      switch (err.message) {
+        case "Enter a marketplace link that ends in index.json.":
+          return t("Enter a marketplace link that ends in index.json.");
+        case "Enter the signing key in the link or in the signing key field.":
+          return t("Enter the signing key in the link or in the signing key field.");
+        case "Enter a valid marketplace signing key.":
+          return t("Enter a valid marketplace signing key.");
+        case "The official signing key only works with the official marketplace.":
+          return t("The official signing key only works with the official marketplace.");
+        case "This marketplace is already in the list.":
+          return t("This marketplace is already in the list.");
+        case "This setting is managed outside the console.":
+          return t("This setting is managed outside the console.");
+        case "Choose whether to show adult content.":
+          return t("Choose whether to show adult content.");
+        case "Could not verify the marketplace signature.":
+          return t("Could not verify the marketplace signature.");
+        case "Could not refresh one or more marketplaces.":
+          return t("Could not refresh one or more marketplaces.");
+        case "Could not load the marketplace.":
+          return t("Could not load the marketplace.");
+        case "Marketplace not found.":
+          return t("Marketplace not found.");
+        case "Plugin not found.":
+          return t("Plugin not found.");
+        case "Could not save marketplace settings.":
+          return t("Could not save marketplace settings.");
+      }
+    }
+    if (err.code === "marketplace_file_update")
+      return t(
+        "This plugin was installed from the Marketplace. To use this file, remove the plugin first, then install the file.",
+      );
     if (err.code === "operator_policy") return t("Disabled by operator policy");
     if (err.code === "plex_required")
       return t("Create an owner account, or connect Plex, before finishing.");
+    if (err.code === "node_still_live")
+      return t("This node is still online. Stop it before removing it from the cluster.");
+    if (err.code === "cannot_remove_self")
+      return t("You cannot remove the node you are currently connected to.");
+    if (err.code === "node_not_found") return t("This node has already been removed.");
     return err.message;
   }
   if (err instanceof Error) return err.message;
@@ -1111,5 +1201,8 @@ export interface MaintenanceTask {
   lastRun?: string;
   nextRun?: string;
   running: boolean;
+  queued?: boolean;
   failure?: string;
+  failureCode?: string;
+  failureProvider?: string;
 }

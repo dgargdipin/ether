@@ -2,11 +2,81 @@ package experience
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+func TestJellyfinRootFavoriteEpisodesUseScopedLocalIndex(t *testing.T) {
+	viewer := &core.User{ID: 7, AllowedLibraries: []core.LibraryID{9}}
+	show := core.Title{Key: core.ShowKey(10), Type: core.TypeShow}
+	first := core.Title{Key: core.EpisodeKey(10, 1, 2), ShowKey: show.Key, Type: core.TypeEpisode, SortTitle: "alpha"}
+	second := core.Title{Key: core.EpisodeKey(10, 1, 1), ShowKey: show.Key, Type: core.TypeEpisode, SortTitle: "beta"}
+	localSource := []string{core.LocalCatalogueSource(9)}
+	favoriteKeys := []core.RatingKey{core.MovieKey(1), second.Key, first.Key, core.EpisodeKey(20, 1, 1)}
+	reads := 0
+	svc := &Service{d: ServiceDeps{
+		Protocol: "jellyfin",
+		Active:   func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		PluginLibraries: fakeCollectionLibraries{
+			{ID: 9, Source: core.LibraryCatalog, Sources: []string{core.FolderSource(1)}},
+			{ID: 10, Source: core.LibraryCatalog, Sources: []string{core.FolderSource(2)}},
+		},
+		LibraryPresentation: func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+			return mt, "", true
+		},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 2, true }},
+		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{AvailabilityInSQL: true}
+		},
+		StoredEpisodes: StoredEpisodeDeps{
+			Page:           func(context.Context, core.Filter, core.RatingKey, int) ([]core.Title, error) { return nil, nil },
+			Count:          func(context.Context, core.Filter) (int, error) { return 0, nil },
+			Unranked:       func(context.Context) (bool, error) { return true, nil },
+			Customized:     func(context.Context, *core.User) (bool, error) { return false, nil },
+			HiddenSpecials: func(context.Context, *core.User) ([]core.RatingKey, error) { return nil, nil },
+		},
+		FavoriteTitleKeys: func(_ context.Context, v *core.User, _ int) ([]core.RatingKey, bool, error) {
+			if v.ID != viewer.ID {
+				t.Fatalf("favorite lookup for viewer %d, want %d", v.ID, viewer.ID)
+			}
+			return favoriteKeys, true, nil
+		},
+		Browse: func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
+			reads++
+			if q.Filter.Type != core.TypeEpisode || !slices.Equal(q.Filter.CatalogueSources, localSource) ||
+				!slices.Equal(q.Filter.IncludeKeys, favoriteKeys) || q.Sort != core.SortTitle || q.Desc || q.NoTotal {
+				t.Fatalf("unexpected local episode query: %+v", q)
+			}
+			return core.Page{Items: []core.Title{first, second}[q.Offset:min(q.Offset+q.Limit, 2)], Total: 2, TotalExact: true}, nil
+		},
+		ParentTitles: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			scope, scoped := core.LibraryVisibilityScope(ctx)
+			if !scoped || !slices.Equal(scope.CatalogueSources, localSource) || !slices.Equal(keys, []core.RatingKey{show.Key}) {
+				t.Fatalf("parent lookup with scope %+v for %v", scope, keys)
+			}
+			return map[core.RatingKey]core.Title{show.Key: show}, nil
+		},
+		IsFavoriteMany: func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) {
+			t.Fatal("local episodes were sent through the general favorites policy")
+			return nil, nil
+		},
+	}}
+	yes := true
+	q := frontend.ItemQuery{MediaBrowserTypes: true, Recursive: true, Types: []core.MediaType{core.TypeEpisode}, Sort: core.SortTitle, Limit: 1, Favorite: &yes}
+	for offset, want := range []core.RatingKey{first.Key, second.Key} {
+		q.Offset = offset
+		page, err := svc.LibraryItems(t.Context(), viewer, core.Device{}, "", q)
+		if err != nil || page.Total != 2 || !slices.Equal(keysOf(page.Items), []core.RatingKey{want}) {
+			t.Fatalf("offset %d: items=%v total=%d err=%v", offset, keysOf(page.Items), page.Total, err)
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("local episode browse calls = %d, want 2", reads)
+	}
+}
 
 // TestFavoriteEpisodePageNeverWalksTheLibrary proves the Moonfin Favorites
 // query for Episode (#405) answers from the viewer's favorites: no series is

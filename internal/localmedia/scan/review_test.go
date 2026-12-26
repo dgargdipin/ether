@@ -143,6 +143,15 @@ func TestCaseOnlyFileAndDirRename(t *testing.T) {
 	root := t.TempDir()
 	writeOld(t, filepath.Join(root, "Movie.mkv"), "movie")
 	writeOld(t, filepath.Join(root, "Show", "Ep1.mkv"), "ep1")
+	initialDirTime := testNow.Add(-time.Hour)
+	setDirTime := func(dir string, stamp time.Time) {
+		t.Helper()
+		if err := os.Chtimes(dir, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setDirTime(root, initialDirTime)
+	setDirTime(filepath.Join(root, "Show"), initialDirTime)
 
 	st := newMemState()
 	s := newScanner(st, root)
@@ -158,6 +167,13 @@ func TestCaseOnlyFileAndDirRename(t *testing.T) {
 	if err := os.Rename(filepath.Join(root, "Show"), filepath.Join(root, "show")); err != nil {
 		t.Fatal(err)
 	}
+	// On Windows, reproduce the flake by keeping the parent mtime fixed.
+	// Elsewhere, explicitly exercise the normal changed-mtime scan path.
+	renamedDirTime := initialDirTime
+	if runtime.GOOS != "windows" {
+		renamedDirTime = initialDirTime.Add(time.Minute)
+	}
+	setDirTime(root, renamedDirTime)
 
 	if _, err := s.ScanRoot(context.Background(), "r1"); err != nil {
 		t.Fatal(err)
@@ -176,6 +192,7 @@ func TestCaseOnlyFileAndDirRename(t *testing.T) {
 	// Adding a new file under the renamed dir on a later scan must not
 	// resurrect ghost entries under the old casing ("Show").
 	writeOld(t, filepath.Join(root, "show", "Ep2.mkv"), "ep2")
+	setDirTime(filepath.Join(root, "show"), initialDirTime.Add(2*time.Minute))
 	if _, err := s.ScanRoot(context.Background(), "r1"); err != nil {
 		t.Fatal(err)
 	}

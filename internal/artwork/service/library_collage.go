@@ -46,8 +46,9 @@ type libraryCollageMeta struct {
 }
 
 type libraryPoster struct {
-	key  core.RatingKey
-	path string
+	key      core.RatingKey
+	path     string
+	pluginID string
 }
 
 // LibraryCollage builds a square tile of the first few visible child posters.
@@ -77,7 +78,7 @@ func (a Source) LibraryCollage(ctx context.Context, viewer *core.User, _ core.De
 	}
 	posters := make([]image.Image, 0, len(selected))
 	for _, poster := range selected {
-		decoded, err := a.decodePoster(ctx, poster.path)
+		decoded, err := a.decodePoster(ctx, poster)
 		if err != nil {
 			return frontend.Image{}, err
 		}
@@ -111,7 +112,7 @@ func (a Source) libraryPosters(ctx context.Context, viewer *core.User, children 
 		if !validRemoteArtwork(title.PosterPath) || !a.visible(ctx, viewer, title) {
 			continue
 		}
-		out = append(out, libraryPoster{key: title.Key, path: title.PosterPath})
+		out = append(out, libraryPoster{key: title.Key, path: title.PosterPath, pluginID: title.ItemRef.Plugin()})
 		if len(out) == 4 {
 			break
 		}
@@ -268,8 +269,11 @@ func libraryCollageFile(dir, ref string) (string, bool) {
 	return filepath.Join(dir, id), true
 }
 
-func (a Source) decodePoster(ctx context.Context, path string) (image.Image, error) {
-	data, _, err := a.remote(ctx, path, 500)
+func (a Source) decodePoster(ctx context.Context, poster libraryPoster) (image.Image, error) {
+	data, _, err := a.readEntry(ctx, frontend.ArtworkRequest{Item: poster.key}, frontendArtworkEntry{
+		remotePath: poster.path,
+		pluginID:   poster.pluginID,
+	}, 500)
 	if err != nil {
 		return nil, err
 	}

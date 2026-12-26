@@ -58,6 +58,8 @@ func (s Source) playlistArtworkKeys(ctx context.Context, viewer int64, key core.
 	})
 }
 
+type artworkParentPageKey struct{}
+
 func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, element string) (path string, defWidth int, err error) {
 	key := req.Item
 	switch key.Kind() {
@@ -65,6 +67,9 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 		if pre, ok := frontend.ArtworkCollection(ctx, key); ok {
 			if element == "art" {
 				return pre.BackdropPath, 1280, nil
+			}
+			if pre.LogoPath != "" && (element == "clearLogo" || element == "logo") {
+				return pre.LogoPath, 500, nil
 			}
 			return pre.PosterPath, 500, nil
 		}
@@ -77,6 +82,9 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 		}
 		if element == "art" {
 			return c.BackdropPath, 1280, nil
+		}
+		if c.LogoPath != "" && (element == "clearLogo" || element == "logo") {
+			return c.LogoPath, 500, nil
 		}
 		if c.PosterPath == "" {
 			// Fall back to the first item's poster the viewer may see:
@@ -96,35 +104,33 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 		if s.Playlists == nil || u == nil {
 			return "", 0, core.ErrNotFound
 		}
+		// The cover comes from the first members, as a collection's comes
+		// from its first items. Walking on through a long playlist whose
+		// first members have no artwork read every member on every visit.
 		const window = 16
-		for offset := 0; ; offset += window {
-			keys, err := s.playlistArtworkKeys(ctx, u.ID, key, offset, window)
-			if err != nil {
-				return "", 0, err
+		keys, err := s.playlistArtworkKeys(ctx, u.ID, key, 0, window)
+		if err != nil {
+			return "", 0, err
+		}
+		for _, k := range keys {
+			if k == 0 || k.Kind() == core.KindPlaylist || k.Kind() == core.KindCollection || k.Kind() == core.KindSmart {
+				continue
 			}
-			for _, k := range keys {
-				if k == 0 || k.Kind() == core.KindPlaylist || k.Kind() == core.KindCollection || k.Kind() == core.KindSmart {
-					continue
-				}
-				member := req
-				member.Item = k
-				// Episodes often only have a still of their own. Use the
-				// normal title selection to inherit the show's poster.
-				want := "poster"
-				if element == "art" {
-					want = "art"
-				}
-				if path, width, err := s.ArtPath(ctx, member, want); err == nil && path != "" {
+			member := req
+			member.Item = k
+			// Episodes often only have a still of their own. Use the
+			// normal title selection to inherit the show's poster.
+			want := "poster"
+			if element == "art" {
+				want = "art"
+			}
+			if path, width, err := s.ArtPath(ctx, member, want); err == nil && path != "" {
+				return path, width, nil
+			}
+			if want == "art" {
+				if path, width, err := s.ArtPath(ctx, member, "poster"); err == nil && path != "" {
 					return path, width, nil
 				}
-				if want == "art" {
-					if path, width, err := s.ArtPath(ctx, member, "poster"); err == nil && path != "" {
-						return path, width, nil
-					}
-				}
-			}
-			if len(keys) < window {
-				break
 			}
 		}
 		return "", 0, core.ErrNotFound
@@ -133,7 +139,8 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 	if err != nil {
 		return "", 0, err
 	}
-	if t.IsFutureRelease(s.now()) || !s.visible(ctx, req.Viewer, t) {
+	future := t.IsFutureRelease(s.now()) && !frontend.CalendarArtwork(ctx) && !frontend.LocalMovieArtworkAllowed(ctx, req.Viewer, key)
+	if future || !s.visible(ctx, req.Viewer, t) {
 		return "", 0, core.ErrNotFound
 	}
 	parent := func() *core.Title {
@@ -146,6 +153,11 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 		}
 		if pk == 0 {
 			return nil
+		}
+		if parents, _ := ctx.Value(artworkParentPageKey{}).(map[core.RatingKey]core.Title); parents != nil {
+			if p, loaded := parents[pk]; loaded {
+				return &p
+			}
 		}
 		p, err := s.title(ctx, pk)
 		if err != nil {

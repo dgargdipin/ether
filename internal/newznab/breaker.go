@@ -247,7 +247,7 @@ func (b *breaker) neutral(tk breakerTicket) {
 // API errors, budget refusals and auth failures are answers.
 func transientFailure(err error) bool {
 	switch {
-	case err == nil, errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, core.ErrIndexerHostBusy), errors.Is(err, core.ErrUnauthorized), errors.Is(err, context.Canceled):
+	case err == nil, errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, core.ErrIndexerHostBusy), errors.Is(err, core.ErrUnauthorized), errors.Is(err, core.ErrSourceAuth), errors.Is(err, context.Canceled):
 		return false
 	case errors.Is(err, core.ErrSourceUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF):
 		return true
@@ -269,12 +269,15 @@ func callerLeft(ctx context.Context) bool {
 }
 
 func backgroundSearch(ctx context.Context) bool {
-	return core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
+	if core.KeepPlay(ctx) {
+		return false
+	}
+	return core.KeptBackground(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
 		core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
 }
 
 func (c *Client) searchBreaker(ctx context.Context) *breaker {
-	if backgroundSearch(ctx) {
+	if backgroundFlight(ctx) {
 		return &c.backgroundBR
 	}
 	return &c.br
@@ -298,6 +301,8 @@ func (c *Client) adaptiveFloor() time.Duration {
 	return adaptiveFloor
 }
 
+var errKeepNotDispatched = errors.New("search skipped before dispatch")
+
 // guardSearch runs one search request through the pacer, the breaker and
 // the per-host concurrency limiter. The request takes its pacer turn before
 // the breaker admits it, so a paced wait never holds a breaker slot (which
@@ -313,7 +318,15 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 		return nil, err
 	}
 	pKey := c.paceKey(hostURL)
-	if err := c.waitForPacer(ctx, pKey); err != nil {
+	var releaseHost func()
+	var err error
+	if keepFlight(ctx) && hostURL != "" {
+		ctx, releaseHost, err = c.keepAdmission(ctx, hostURL, "hit")
+		if err != nil {
+			return nil, err
+		}
+		defer releaseHost()
+	} else if err := c.paceBeforeHost(ctx, pKey); err != nil {
 		return nil, err
 	}
 	br := c.searchBreaker(ctx)
@@ -328,7 +341,10 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 		}
 	}()
 	hostStarted := time.Now()
-	hctx, releaseHost, err := c.acquireHostPaced(ctx, hostURL, pKey, true)
+	hctx := ctx
+	if releaseHost == nil {
+		hctx, releaseHost, err = c.acquireHostPaced(ctx, hostURL, pKey, true)
+	}
 	noteLocalWait(ctx, time.Since(hostStarted))
 	if err != nil {
 		settled = true
@@ -349,6 +365,10 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 	res, err := do(rctx)
 	elapsed := time.Since(started)
 	releaseHost()
+	if errors.Is(err, errKeepNotDispatched) {
+		// The deferred neutral settlement also releases a half-open ticket.
+		return res, nil
+	}
 	var releaseRefusal *GrabRefusal
 	if err != nil && (errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) || errors.As(err, &releaseRefusal) || callerLeft(ctx)) {
 		// The caller went away, or a budget or rate-limit pause (which
@@ -435,7 +455,7 @@ func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, st
 // every caller until a known time is a gap (searchGapError).
 func (c *Client) searchPaused(ctx context.Context) error {
 	now := c.now()
-	if c.br.blocked(now) || (backgroundSearch(ctx) && c.backgroundBR.blocked(now)) {
+	if c.br.blocked(now) || (backgroundFlight(ctx) && c.backgroundBR.blocked(now)) {
 		err := fmt.Errorf("indexer %q: %w", c.Name(), ErrIndexerPaused)
 		if at := c.br.pausedUntil(now); at > 0 {
 			return &searchGapError{until: time.Unix(at, 0), err: err}
@@ -443,4 +463,15 @@ func (c *Client) searchPaused(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// backgroundFlight selects the background breaker and host admission.
+func backgroundFlight(ctx context.Context) bool {
+	return backgroundSearch(ctx) || keepFlight(ctx)
+}
+
+// Keep flights stay separate across every departure. Admission for one
+// request says nothing about a later fallback's turn at the pacer.
+func keepFlight(ctx context.Context) bool {
+	return core.KeepWork(ctx)
 }

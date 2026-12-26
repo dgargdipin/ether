@@ -123,22 +123,50 @@ func (s *Service) IssueOwnerSession(ctx context.Context, credential string) (str
 // core.ErrUnauthorized once the session expired, was revoked, or its user is
 // no longer the active owner.
 func (s *Service) OwnerSession(ctx context.Context, token string) (*core.User, error) {
+	return s.ownerSession(ctx, token, false)
+}
+
+func (s *Service) newSessionRenewals() *store.Outbox[string, int64] {
+	return store.NewOutbox(store.OutboxOptions[string, int64]{
+		SQLiteDB: s.db,
+		Name:     "owner session renewals", Logger: s.log, Cap: s.o.MaxCacheEntries,
+		Merge: func(old, next int64) int64 { return max(old, next) },
+		Apply: s.renewOwnerSession,
+	})
+}
+
+func (s *Service) renewOwnerSession(ctx context.Context, hash string, expires int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE auth_sessions SET expires_at=? WHERE token_hash=? AND expires_at<?`, expires, hash, expires)
+	return err
+}
+
+func (s *Service) ownerSession(ctx context.Context, token string, deferredRenewal bool) (*core.User, error) {
 	token = strings.TrimSpace(token)
 	if !IsOwnerSession(token) {
 		return nil, core.ErrUnauthorized
 	}
 	now := s.o.Now()
 	h := HashToken(token)
+	// Read the queue first so an entry removed after commit is visible in SQL.
+	pending, _ := s.sessionRenewals.Pending(h)
+	key := store.BookkeepingKey{Kind: "owner session renewal", ID: h}
+	if value, ok := store.PendingBookkeeping(s.db, key); ok {
+		pending = max(pending, value.(int64))
+	}
 	var id, created, expires int64
 	err := s.db.QueryRowContext(ctx, `SELECT s.user_id, s.created_at, s.expires_at FROM auth_sessions s
  JOIN auth_users u ON u.id=s.user_id
- WHERE s.token_hash=? AND s.expires_at>? AND s.created_at>? AND u.is_owner=1 AND u.active=1`,
-		h, now.Unix(), now.Add(-OwnerSessionMaxAge).Unix()).Scan(&id, &created, &expires)
+ WHERE s.token_hash=? AND s.created_at>? AND u.is_owner=1 AND u.active=1`,
+		h, now.Add(-OwnerSessionMaxAge).Unix()).Scan(&id, &created, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrUnauthorized
 	}
 	if err != nil {
 		return nil, err
+	}
+	expires = max(expires, pending)
+	if expires <= now.Unix() {
+		return nil, core.ErrUnauthorized
 	}
 	renewed := now.Add(OwnerSessionTTL)
 	if limit := time.Unix(created, 0).Add(OwnerSessionMaxAge); renewed.After(limit) {
@@ -146,12 +174,22 @@ func (s *Service) OwnerSession(ctx context.Context, token string) (*core.User, e
 	}
 	if renewed.Unix()-expires >= int64(ownerSessionRenewGap/time.Second) {
 		// Best effort: a failed renewal only shortens the session.
-		if _, err := s.db.ExecContext(ctx, `UPDATE auth_sessions SET expires_at=? WHERE token_hash=? AND expires_at<?`,
-			renewed.Unix(), h, renewed.Unix()); err != nil {
+		if store.HasBookkeeping(s.db) {
+			until := renewed.Unix()
+			store.QueueBookkeeping(s.db, key, store.BookkeepingWrite{
+				Value: until, ObservedAt: until,
+				Apply: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET expires_at=? WHERE token_hash=? AND expires_at<?`, until, h, until)
+					return err
+				},
+			})
+		} else if deferredRenewal {
+			s.sessionRenewals.Enqueue(h, renewed.Unix())
+		} else if err := s.renewOwnerSession(ctx, h, renewed.Unix()); err != nil {
 			s.log.Warn("owner session renewal", "err", err)
 		}
 	}
-	r, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=? AND is_owner=1 AND active=1`, id))
+	r, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users WHERE id=? AND is_owner=1 AND active=1`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrUnauthorized
 	}

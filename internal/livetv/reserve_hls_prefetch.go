@@ -176,7 +176,7 @@ func (h *hlsInput) extraSlot(s *Service) func() {
 		return nil
 	}
 	if h.g.source != "" {
-		if limit := s.sourceConnectionLimit(h.g.source); limit > 0 {
+		if limit := s.sourceConnectionLimit(h.g.ctx, h.g.source); limit > 0 {
 			release, err := s.reserveVODProvider(h.g.ctx, h.g.source, limit, false)
 			if err != nil {
 				return nil

@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { TasteOverride } from "../lib/contract";
 import type { FakeServer } from "../mock/server";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 
 const WAIT = { timeout: 4000 };
 
@@ -24,6 +24,7 @@ function extraRoutes(route: Route) {
       const out = route(method, path, body);
       if (out !== undefined) {
         fake.state.calls.push({ method, path, body });
+        if (out instanceof Response) return out;
         return new Response(JSON.stringify(out), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -118,7 +119,8 @@ describe("Viewers", () => {
 
   it("corrects taste from the genre chart and saves overrides", async () => {
     const { fake } = renderApp("/viewers/2/taste");
-    fireEvent.click(await screen.findByRole("tab", { name: "Genres" }));
+    await screen.findByText("What Ether has learned", {}, WAIT);
+    await openSection("Genres", "Taste details");
     const genres = await screen.findByRole("list", { name: /Genre affinity/ }, WAIT);
     fireEvent.click(within(genres).getByRole("button", { name: /Horror/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Not into it" }));
@@ -164,14 +166,15 @@ describe("Viewers", () => {
       };
     });
 
-    fireEvent.click(await screen.findByRole("tab", { name: "Genres" }, WAIT));
+    await screen.findByText("What Ether has learned", {}, WAIT);
+    await openSection("Genres", "Taste details");
     const genres = await screen.findByRole("list", { name: /Genre affinity/ }, WAIT);
     expect(within(genres).getByText("Loves")).toBeInTheDocument();
     expect(within(genres).getByText("Dislikes")).toBeInTheDocument();
     expect(within(genres).queryByText("+0.82")).toBeNull();
     expect(within(genres).queryByText("-0.35")).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Themes & languages" }));
+    await openSection("Themes & languages", "Taste details");
     expect(await screen.findByText("time travel", {}, WAIT)).toBeInTheDocument();
     expect(screen.queryByText("rape")).toBeNull();
     expect(screen.queryByText("suicide")).toBeNull();
@@ -179,7 +182,7 @@ describe("Viewers", () => {
     expect(screen.getByText("Likes")).toBeInTheDocument();
     expect(screen.queryByText("+0.45")).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Corrections" }));
+    await openSection("Corrections", "Taste details");
     expect(
       await screen.findByText(
         "“Not into it” hides it from recommendations. “Loves it” pushes it higher.",
@@ -191,7 +194,8 @@ describe("Viewers", () => {
 
   it("adds a person correction through search", async () => {
     const { fake } = renderApp("/viewers/1/taste");
-    fireEvent.click(await screen.findByRole("tab", { name: "Corrections" }));
+    await screen.findByText("What Ether has learned", {}, WAIT);
+    await openSection("Corrections", "Taste details");
     await screen.findByText("Your corrections", {}, WAIT);
     fireEvent.click(screen.getByRole("radio", { name: "Person" }));
     fireEvent.click(screen.getByRole("radio", { name: "Loves it" }));
@@ -269,15 +273,14 @@ describe("Viewers", () => {
 
     // Sign-in & devices omits the new-viewer Invite card and houses Connected accounts.
     fireEvent.click(screen.getByRole("tab", { name: "Sign-in & devices" }));
-    const signInTabs = await screen.findByRole(
-      "tablist",
-      { name: "Sign-in and devices sections" },
-      WAIT,
-    );
+    await screen.findByRole("tab", { name: /^Sign-in & devices · / }, WAIT);
     expect(screen.queryByRole("heading", { name: "Invite" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Create invite link" })).toBeNull();
 
-    fireEvent.click(within(signInTabs).getByRole("tab", { name: "Connected accounts" }));
+    await openSection("Connected accounts", "Sign-in and devices sections");
+    expect(
+      await screen.findByRole("heading", { name: "Plex account sync" }, WAIT),
+    ).toBeInTheDocument();
     const simklSection = (await screen.findByText("Simkl", { selector: "h2" }, WAIT)).closest(
       "section",
     )!;
@@ -287,6 +290,39 @@ describe("Viewers", () => {
       "/services/simkl",
     );
   });
+
+  it.each([false, true])(
+    "skips Plex account sync when Plex is disabled (bootstrap enabled: %s)",
+    async (plexEnabled) => {
+      const watchPath = "/viewers/1/plex-watch";
+      const { fake } = renderApp(
+        "/viewers/1/sign-in?signin=sync",
+        { bootstrap: { plexEnabled } },
+        (server) => {
+          server.state.config.frontends = { plex: { enabled: false } };
+          extraRoutes((method, path) => {
+            if (method === "GET" && path === watchPath) {
+              return Response.json(
+                {
+                  error: {
+                    code: "not_found",
+                    message: "plex account watch state is not available",
+                  },
+                },
+                { status: 404 },
+              );
+            }
+          })(server);
+        },
+      );
+      expect(await screen.findByText("Living room PMS", {}, WAIT)).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: "Simkl" }, WAIT)).toBeInTheDocument();
+      expect(calls(fake, "GET", "/viewers/1/plex-servers")).toHaveLength(1);
+      expect(calls(fake, "GET", watchPath)).toHaveLength(0);
+      expect(screen.queryByRole("heading", { name: "Plex account sync" })).toBeNull();
+      expect(screen.queryByText("plex account watch state is not available")).toBeNull();
+    },
+  );
 
   it("saves a viewer's parental controls from their Access tab", async () => {
     const { fake } = renderApp(
@@ -595,6 +631,7 @@ it("adds a local viewer through the guided flow and shows how to connect", async
   expect(await within(drawer).findByText("How to connect", {}, WAIT)).toBeInTheDocument();
   await waitFor(() => expect(calls(fake, "POST", "/users/local")).toHaveLength(1), WAIT);
   expect(calls(fake, "POST", "/users/local")[0]!.body).toEqual({
+    name: "Riley",
     username: "riley",
     password: "a-very-long-password",
   });
@@ -638,7 +675,10 @@ it("hides server-only sections for a viewer kept for imported history", async ()
   const tabs = await screen.findByRole("tablist", { name: "Viewer sections" }, WAIT);
   expect(within(tabs).queryByRole("tab", { name: "Watchlist" })).toBeNull();
   expect(within(tabs).queryByRole("tab", { name: "Alerts" })).toBeNull();
-  expect(within(tabs).getByRole("tab", { name: "Taste" })).toHaveAttribute("aria-selected", "true");
+  expect(within(tabs).getByRole("tab", { name: /^Taste/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   // The watchlist and alerts sections inside Taste need server access.
   await screen.findByText("What Ether has learned", {}, WAIT);
   expect(screen.queryByText("New episodes from favourite shows")).toBeNull();
@@ -674,11 +714,7 @@ it("shows an unbounded responsive dashboard and ordered viewer sections", async 
 
 it("deep-links to list sub-tabs and restores hidden recommendations", async () => {
   const { fake } = renderApp("/viewers/4/lists?list=hidden");
-  const tabs = await screen.findByRole("tablist", { name: "Lists and alerts sections" }, WAIT);
-  expect(within(tabs).getByRole("tab", { name: "Not interested" })).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
+  await screen.findByRole("tab", { name: "Lists & alerts · Not interested", selected: true }, WAIT);
   const restore = await screen.findAllByRole(
     "button",
     { name: /Show .* in recommendations/ },
@@ -688,10 +724,10 @@ it("deep-links to list sub-tabs and restores hidden recommendations", async () =
   await waitFor(() =>
     expect(calls(fake, "POST", "/viewers/4/not-interested/restore")).toHaveLength(1),
   );
-  fireEvent.click(within(tabs).getByRole("tab", { name: "Alerts" }));
+  await openSection("Alerts", "Lists and alerts sections");
   expect(await screen.findByText("New episodes from favourite shows")).toBeInTheDocument();
   expect(screen.queryByRole("switch")).toBeNull();
-  fireEvent.click(within(tabs).getByRole("tab", { name: "Watchlist" }));
+  await openSection("Watchlist", "Lists and alerts sections");
   expect(
     await screen.findByRole("switch", { name: "Show my favourites as a playlist in Plex." }),
   ).toBeInTheDocument();
@@ -746,11 +782,7 @@ it("imports viewers from connected Plex servers via drawer", async () => {
   const importBtn = await screen.findByRole("button", { name: /Import from Plex/i }, WAIT);
   fireEvent.click(importBtn);
 
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
   expect(drawer).toBeInTheDocument();
   expect(await within(drawer).findByText("Old Plex Server", {}, WAIT)).toBeInTheDocument();
   expect(within(drawer).getByText("PlexFriend")).toBeInTheDocument();
@@ -771,9 +803,7 @@ it("imports viewers from connected Plex servers via drawer", async () => {
   expect(await within(drawer).findByText(/\/invite\/test-token/, {}, WAIT)).toBeInTheDocument();
 
   // Test search filtering by Plex username
-  const searchInput = within(drawer).getByPlaceholderText(
-    /Search by account name or Plex username/i,
-  );
+  const searchInput = within(drawer).getByLabelText(/Search by account name or Plex username/i);
   fireEvent.change(searchInput, { target: { value: "NonExistent" } });
   expect(within(drawer).queryByText("PlexFriend")).toBeNull();
   expect(within(drawer).getByText(/No accounts match "NonExistent"/i)).toBeInTheDocument();
@@ -826,11 +856,7 @@ it("keeps suggested match selectable from Match existing dropdown", async () => 
   );
 
   fireEvent.click(await screen.findByRole("button", { name: /Import from Plex/i }, WAIT));
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
   expect(
     await within(drawer).findByText("Suggested match: Sam Rivera", {}, WAIT),
   ).toBeInTheDocument();
@@ -943,11 +969,7 @@ it("splits Plex import drawer by Plex.tv relationship and history", async () => 
   );
 
   fireEvent.click(await screen.findByRole("button", { name: /Import from Plex/i }, WAIT));
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
 
   expect(
     await within(drawer).findByText("Plex.tv matched: 5 (65 in directory)", {}, WAIT),
@@ -1005,9 +1027,7 @@ it("splits Plex import drawer by Plex.tv relationship and history", async () => 
 
   // Switch back to All and search by plexUsername.
   fireEvent.click(within(filterGroup).getByRole("button", { name: "All (6)" }));
-  const searchInput = within(drawer).getByPlaceholderText(
-    /Search by account name or Plex username/i,
-  );
+  const searchInput = within(drawer).getByLabelText(/Search by account name or Plex username/i);
   fireEvent.change(searchInput, { target: { value: "alice99" } });
   expect(within(drawer).getByText("Alice Shared")).toBeInTheDocument();
   expect(within(drawer).queryByText("Patricson Poliard")).toBeNull();
@@ -1034,11 +1054,7 @@ it("keeps filtered-out notice visible when all accounts on a connected Plex serv
   );
 
   fireEvent.click(await screen.findByRole("button", { name: /Import from Plex/i }, WAIT));
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
   expect(await within(drawer).findByText("12 Plex accounts hidden", {}, WAIT)).toBeInTheDocument();
   expect(within(drawer).queryByText(/No connected Plex Media Servers found/i)).toBeNull();
 });

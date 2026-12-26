@@ -43,6 +43,20 @@ export const FALLBACK_DEBRID_KINDS: DebridKindInfo[] = [
     allowed: true,
   },
   { kind: "debridge", label: "Debridge", needsBaseUrl: true, allowed: true },
+  {
+    kind: "easydebrid",
+    label: "EasyDebrid",
+    tokenUrl: "https://easydebrid.com/dashboard",
+    capabilities: { cachedPlaybackOnly: true },
+    allowed: true,
+  },
+  {
+    kind: "debrider",
+    label: "Debrider",
+    tokenUrl: "https://debrider.app/auth/login",
+    capabilities: { cachedPlaybackOnly: true },
+    allowed: true,
+  },
 ];
 
 /** Server kinds win; an absent or empty list falls back. */
@@ -84,11 +98,19 @@ export function kindOptions(
   return list.map((k) => ({ value: k.kind, label: k.label }));
 }
 
+export function debridPlaybackNote(info?: DebridKindInfo): string | undefined {
+  return info?.capabilities?.cachedPlaybackOnly
+    ? t("Plays cached torrents only. Uncached downloads are unavailable.")
+    : undefined;
+}
+
 /**
  * One-line gallery copy. Kinds the console ships translations for use
  * them; a kind only the server knows shows its server blurb.
  */
 export function debridBlurb(info: DebridKindInfo): string {
+  const playbackNote = debridPlaybackNote(info);
+  if (playbackNote) return playbackNote;
   switch (info.kind) {
     case "realdebrid":
       return t("Stream torrents Real-Debrid already has.");

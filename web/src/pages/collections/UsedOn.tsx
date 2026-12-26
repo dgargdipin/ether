@@ -121,7 +121,7 @@ export function AddToPageButton({
             aria-haspopup="menu"
             aria-expanded={open}
             onClick={() => setOpen((o) => !o)}
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 max-md:min-h-10"
           >
             <Plus size={14} aria-hidden /> {t("Add to a page…")}
           </button>
@@ -133,7 +133,7 @@ export function AddToPageButton({
           {t("Which page should the row go on?")}
         </p>
         {origin ? (
-          <label className="flex items-center justify-between gap-2 px-2.5 py-1 text-xs">
+          <label className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 text-xs">
             {t("Who sees this row?")}
             <Select
               aria-label={t("Who sees this row?")}
@@ -167,7 +167,7 @@ export function AddToPageButton({
                       : `${designerAddCollectionHref(p.key, collectionId)}&${new URLSearchParams({ editing })}`
                   }
                   onClick={() => setOpen(false)}
-                  className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-sm text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-sm text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
                 >
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-medium">{p.name}</span>
@@ -272,7 +272,7 @@ export function UsedOn({
                   row: u.rowName || collectionName,
                   page: u.pageName,
                 })}
-                className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-sm hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+                className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-sm hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 max-md:min-h-10"
               >
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium text-fg">{u.pageName}</span>
@@ -287,6 +287,7 @@ export function UsedOn({
                 type="button"
                 variant="ghost"
                 size="icon"
+                className="max-md:size-10"
                 disabled={removing}
                 aria-label={t("Remove row from {page}", { page: u.pageName })}
                 title={t("Remove row from {page}", { page: u.pageName })}
@@ -299,7 +300,7 @@ export function UsedOn({
           {originUse ? (
             <li>
               <Link
-                className="block px-3 py-2.5 text-sm text-primary underline"
+                className="block px-3 py-2.5 text-sm text-primary underline max-md:flex max-md:min-h-10 max-md:items-center"
                 to={originUse.href}
               >
                 {originUseLabel(originUse)}

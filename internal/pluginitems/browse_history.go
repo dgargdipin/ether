@@ -30,6 +30,7 @@ func (s *Service) browseLastViewed(
 	if len(offsets) > 0 {
 		offset = max(0, offsets[0])
 	}
+	firstPage := offset == 0
 	viewerID := plan.viewerID
 	var cur browseCursor
 	hasCursor := strings.TrimSpace(q.Cursor) != ""
@@ -56,6 +57,10 @@ func (s *Service) browseLastViewed(
 	}
 
 	rolledCTE := rolledBrowseHistoryCTE(partHistory)
+
+	if q.ViewerHistoryOnly && !hasCursor && offset == 0 {
+		return s.browseViewerHistoryShelf(ctx, q, plan, watchArgs, rolledCTE, desc, limit)
+	}
 
 	var items []core.KindItem
 	var viewedAts []int64
@@ -287,7 +292,7 @@ LIMIT ?`
 	if items == nil {
 		items = []core.KindItem{}
 	}
-	total, totalExact, err := s.resolveBrowseTotal(ctx, q, plan, hasFacets, parentRef, tally, !hasCursor && nextCursor == "", len(items))
+	total, totalExact, err := s.resolveBrowseTotal(ctx, q, plan, hasFacets, parentRef, tally, firstPage && !hasCursor && nextCursor == "", len(items))
 	if err != nil {
 		return BrowsePage{}, err
 	}
@@ -297,6 +302,62 @@ LIMIT ?`
 		TotalExact: totalExact,
 		NextCursor: nextCursor,
 	}, nil
+}
+
+// A recent shelf whose policy requires activity has no unplayed tail.
+// Include legacy rows with progress or play counts but no recording date.
+func (s *Service) browseViewerHistoryShelf(ctx context.Context, q BrowseQuery, plan browseQueryPlan, watchArgs []any, rolled string, desc bool, limit int) (BrowsePage, error) {
+	if plan.viewerID <= 0 {
+		return BrowsePage{}, nil
+	}
+	rolled = strings.NewReplacer(
+		"w.user_id = ? AND w.last_viewed_at > 0", "w.user_id = ? AND (w.last_viewed_at > 0 OR w.view_count > 0 OR w.view_offset_ns > 0)",
+		"w.user_id=? AND w.last_viewed_at>0", "w.user_id=? AND (w.last_viewed_at>0 OR w.view_count>0 OR w.view_offset_ns>0)",
+	).Replace(rolled)
+	cols := prefixedItemCols("i.")
+	from := "rolled h CROSS JOIN plugin_items i"
+	where, args := plan.fullWhereAndArgs()
+	where = "i.item_ref=h.item_ref AND (" + where + ")"
+	member, title := "i.item_ref", "i.sort_title"
+	if q.CollectionID > 0 {
+		from = collectionEntryJoin(store.DialectOf(s.db) == store.Postgres,
+			"rolled h JOIN plugin_collection_items r ON r.collection_id=? AND r.item_ref=h.item_ref AND r.live=1")
+		cols, where, args = collectionProjectedCols(cols), plan.baseWhere, plan.baseArgs
+		watchArgs = append(watchArgs, q.CollectionID)
+		member, title = "r.item_ref", "r.sort_title"
+	}
+	dir := "ASC"
+	if desc {
+		dir = "DESC"
+	}
+	query := rolled + "SELECT " + cols + ",h.last_viewed_at FROM " + from + " WHERE " + where +
+		" ORDER BY CASE WHEN h.last_viewed_at>0 THEN 0 ELSE 1 END,h.last_viewed_at " + dir +
+		",CASE WHEN h.last_viewed_at=0 THEN " + title + " END," + member + " LIMIT ?"
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, append(append(watchArgs, args...), limit)...)
+	if err != nil {
+		return BrowsePage{}, err
+	}
+	defer rows.Close()
+	var items []core.KindItem
+	for rows.Next() {
+		var viewedAt int64
+		item, _, _, err := scanItemRowExtra(rows, &viewedAt)
+		if err != nil {
+			return BrowsePage{}, err
+		}
+		item.LastViewedSortAt = viewedAt
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return BrowsePage{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return BrowsePage{}, err
+	}
+	if err := s.hydrateArtSlice(ctx, items); err != nil {
+		return BrowsePage{}, err
+	}
+	return BrowsePage{Items: items, Total: len(items)}, nil
 }
 
 func rolledBrowseHistoryCTE(partHistory string) string {

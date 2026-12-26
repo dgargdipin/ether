@@ -7,11 +7,13 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -36,6 +38,7 @@ type InviteEvent struct {
 	Label     string
 	MaxUses   int
 	ExpiresAt time.Time
+	Settings  ViewerSettings // set only for viewer_created
 }
 
 func invitePublicID(hash string) string {
@@ -168,7 +171,17 @@ var (
 // hex. Retrying the same request recovers its result without storing the link
 // secret. Keep the request record even if the invite or viewer is removed.
 func (i *Invite) CreateViewerForRequest(ctx context.Context, display, key string) (int64, string, error) {
-	if len(display) == 0 || len(display) > 128 || strings.TrimSpace(display) != display {
+	return i.CreateViewerWithSettings(ctx, display, key, ViewerSettings{})
+}
+
+func ValidInviteDisplay(display string) bool {
+	return len(display) > 0 && len(display) <= 128 && strings.TrimSpace(display) == display
+}
+
+// CreateViewerWithSettings creates the first invite and applies settings in
+// the same transaction as membership.
+func (i *Invite) CreateViewerWithSettings(ctx context.Context, display, key string, settings ViewerSettings) (int64, string, error) {
+	if !ValidInviteDisplay(display) {
 		return 0, "", ErrInvalidInviteRequest
 	}
 	var raw [32]byte
@@ -185,7 +198,15 @@ func (i *Invite) CreateViewerForRequest(ctx context.Context, display, key string
 		seed := string(keyBytes)
 		requestID := sha256.Sum256([]byte("ether invite request:" + seed))
 		requestHash = hex.EncodeToString(requestID[:])
-		raw = sha256.Sum256([]byte("ether invite secret:" + seed + display))
+		material := "ether invite secret:" + seed + display
+		if settings.HasOverrides() {
+			data, err := json.Marshal(settings)
+			if err != nil {
+				return 0, "", err
+			}
+			material += "\x00" + string(data)
+		}
+		raw = sha256.Sum256([]byte(material))
 	}
 	secret := base64.RawURLEncoding.EncodeToString(raw[:])
 	hash, _ := secretHash(secret)
@@ -221,7 +242,7 @@ func (i *Invite) CreateViewerForRequest(ctx context.Context, display, key string
 	now := i.now().Unix()
 	expires := i.now().Add(i.ttl)
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO auth_users(plex_id,username,title,is_owner,active,origin,created_at,updated_at) VALUES(NULL,'',?,0,1,'invite',?,?) RETURNING id`, display, now, now).Scan(&id)
+	err = tx.QueryRowContext(ctx, auth.InsertAccountSQL(`plex_id,username,title,is_owner,active,origin,created_at,updated_at`, `NULL,'',?,0,1,'invite',?,?`, `RETURNING id`), display, now, now).Scan(&id)
 	if err != nil {
 		return 0, "", err
 	}
@@ -229,6 +250,10 @@ func (i *Invite) CreateViewerForRequest(ctx context.Context, display, key string
 	if err != nil {
 		return 0, "", err
 	}
+	if err = settings.write(ctx, tx, id); err != nil {
+		return 0, "", err
+	}
+
 	if requestHash != "" {
 		if _, err := tx.ExecContext(ctx, `UPDATE identity_invite_requests SET viewer_id=? WHERE request_hash=?`, id, requestHash); err != nil {
 			return 0, "", err
@@ -251,6 +276,7 @@ func (i *Invite) CreateViewerForRequest(ctx context.Context, display, key string
 		InviteID: pubID,
 		ViewerID: id,
 		Label:    display,
+		Settings: settings,
 	})
 	return id, secret, nil
 }

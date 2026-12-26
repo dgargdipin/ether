@@ -174,7 +174,7 @@ func TestLifecycleForwardedStaleStop(t *testing.T) {
 			f.get(t, "/:/timeline?ratingKey=1000000000000550&state=playing&time=1", h(id)...)
 		}
 	}
-	f.srv.endLocalSession(trackID(ownerUser.ID, "phone", "old"), time.Second)
+	f.srv.endLocalSession(trackID(ownerUser.ID, "phone", "old"), time.Second, 0)
 	if _, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key); !ok {
 		t.Fatal("forwarded old stop killed current source")
 	}

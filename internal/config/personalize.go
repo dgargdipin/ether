@@ -5,6 +5,7 @@ package config
 // config written before this section existed keeps those defaults because
 // loading unmarshals over them.
 type Personalize struct {
+	HomeNetworkCollections []string `json:"homeNetworkCollections"`
 	// PostPlay ranks the post-play "hook queue" per viewer instead of
 	// returning generic related rows (#30). The ranked endpoint itself is
 	// cheap; the switch exists for owners who prefer plain PMS behaviour.

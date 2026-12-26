@@ -21,13 +21,16 @@ func TestOpenGateNotifiesCatalogOnlyOnNewRow(t *testing.T) {
 	x.s.d.Catalog = cat
 	gp := x.s.currentGatePolicy()
 	before := x.s.gateRev.Load()
-	for range 3 {
-		if err := x.s.openGate(t.Context(), gp, core.MovieKey(1), "f", x.now.Unix()); err != nil {
+	for _, source := range []string{searchEvidenceSource, "f", "f"} {
+		if err := x.s.openGate(t.Context(), gp, core.MovieKey(1), source, x.now.Unix()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if cat.changed != 1 || x.s.gateRev.Load() != before+1 {
 		t.Fatalf("duplicate openGate changed=%d rev=%d->%d", cat.changed, before, x.s.gateRev.Load())
+	}
+	if !x.s.isGateOpenFor(t.Context(), gp, core.MovieKey(1), true) {
+		t.Fatal("health check did not upgrade the existing search admission")
 	}
 }
 

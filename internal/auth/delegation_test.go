@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestDelegationExpiryRevocationAndScope(t *testing.T) {
@@ -80,17 +82,48 @@ func TestDelegationWorksAcrossNodesWithoutUpstreamValidation(t *testing.T) {
 	if v.calls.Load() != before {
 		t.Fatal("server-local token sent to plex.tv")
 	}
-	var stored string
-	if err := s.db.QueryRow(`SELECT token_hash FROM auth_delegations WHERE user_id=?`, alice.ID).Scan(&stored); err != nil {
+	var stored int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM auth_delegations WHERE user_id=?`, alice.ID).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored == token || stored != HashToken(token) {
-		t.Fatal("casting credential not stored as hash")
+	if stored != 0 {
+		t.Fatal("casting credential has a durable row")
 	}
 	if err := s.SyncFriends(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := peer.Authenticate(ctx, token); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatalf("peer accepted revoked viewer: %v", err)
+	}
+}
+
+func TestDelegationSurvivesLogicalRestore(t *testing.T) {
+	ctx := context.Background()
+	source, _, clock := setup(t)
+	alice, err := source.Authenticate(ctx, "alice-access")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := source.IssueDelegation(ctx, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dump bytes.Buffer
+	if err := store.ExportLogical(ctx, source.db, &dump); err != nil {
+		t.Fatal(err)
+	}
+	target := store.OpenTest(t)
+	if err := store.ImportLogical(ctx, target, &dump); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := New(ctx, target, Options{Now: clock.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	got, err := restored.Authenticate(ctx, token)
+	if err != nil || got.ID != alice.ID || !got.Delegated || got.IsOwner {
+		t.Fatalf("restored delegation: %+v %v", got, err)
 	}
 }

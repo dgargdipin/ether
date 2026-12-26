@@ -25,11 +25,41 @@ type subject struct {
 	device frontend.Device
 }
 type bag struct {
-	mu      sync.Mutex
-	value   subject
-	receipt diagnostics.Event
+	mu        sync.Mutex
+	value     subject
+	receipt   diagnostics.Event
+	sessionID string
 }
 type bagKey struct{}
+
+// SeenRequest binds an authenticated device only when Wrap is observing the request.
+func SeenRequest(r *http.Request, rec *diagnostics.Recorder, protocol string, user *frontend.Viewer, device frontend.Device) {
+	if _, ok := r.Context().Value(bagKey{}).(*bag); ok {
+		Seen(r, rec, protocol, user, device)
+	}
+}
+
+// BindSession links the request evidence to a session the adapter has already
+// opened or verified belongs to the authenticated device.
+func BindSession(r *http.Request, id string) {
+	if b, ok := r.Context().Value(bagKey{}).(*bag); ok {
+		b.mu.Lock()
+		b.sessionID = id
+		b.mu.Unlock()
+	}
+}
+
+// RequestDeviceKey returns the support key only for a verified viewer and device.
+func RequestDeviceKey(r *http.Request, protocol frontend.Protocol) string {
+	if b, ok := r.Context().Value(bagKey{}).(*bag); ok {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.value.user != nil && b.value.device.ID != "" {
+			return frontend.PlaybackClientID(protocol, b.value.device.ID)
+		}
+	}
+	return ""
+}
 
 // Sighting feeds the owner device picker without retaining request data.
 func Sighting(rec *diagnostics.Recorder, protocol string, device frontend.Device) {
@@ -157,6 +187,7 @@ func Wrap(rec *diagnostics.Recorder, protocol string, authenticate func(*http.Re
 		b.mu.Lock()
 		subject := b.value
 		pending := b.receipt
+		sessionID := b.sessionID
 		b.mu.Unlock()
 		if pending.Kind != "" {
 			rec.ObservePlayback(pending)
@@ -174,6 +205,7 @@ func Wrap(rec *diagnostics.Recorder, protocol string, authenticate func(*http.Re
 			d := subject.device
 			ev.DeviceKey = frontend.PlaybackClientID(frontend.Protocol(protocol), d.ID)
 			if recording {
+				ev.SessionKey = sessionID
 				ev.Product, ev.Platform, ev.DeviceName, ev.Device, ev.AppVersion = d.Product, d.Platform, d.DeviceName, d.Client, d.Version
 				ev.Username = subject.user.Username
 				ev.Query = diagnostics.SafeQuery(r.URL.Query())
@@ -208,6 +240,9 @@ func Wrap(rec *diagnostics.Recorder, protocol string, authenticate func(*http.Re
 
 func sampleable(protocol string, r *http.Request) bool {
 	p := strings.ToLower(r.URL.Path)
+	if protocol == "vela" {
+		return r.Method == http.MethodPost && p == "/vela/v0/playback"
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		return false
 	}

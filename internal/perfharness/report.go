@@ -35,23 +35,28 @@ var Budgets = map[string]Budget{
 
 // traceRecord mirrors app.PerfTraceRecord (one line of ETHER_PERF_TRACE).
 type TraceRecord struct {
-	Work       string          `json:"work,omitempty"`
-	ParentTag  string          `json:"parentTag,omitempty"`
-	MaxRows    int64           `json:"maxRows,omitempty"`
-	Tag        string          `json:"tag"`
-	Surface    string          `json:"surface"`
-	Method     string          `json:"method"`
-	Path       string          `json:"path"`
-	Status     int             `json:"status"`
-	Duration   time.Duration   `json:"duration"`
-	Queries    int64           `json:"queries"`
-	Writes     int64           `json:"writes"`
-	Rows       int64           `json:"rows"`
-	DBTime     time.Duration   `json:"dbTime"`
-	LockWait   time.Duration   `json:"lockWait"`
-	AllocBytes uint64          `json:"allocBytes"`
-	Allocs     uint64          `json:"allocs"`
-	Statements []statementStat `json:"statements"`
+	Registration      string              `json:"registration,omitempty"`
+	Unsettled         bool                `json:"unsettled,omitempty"`
+	Work              string              `json:"work,omitempty"`
+	ParentTag         string              `json:"parentTag,omitempty"`
+	MaxRows           int64               `json:"maxRows,omitempty"`
+	Tag               string              `json:"tag"`
+	Surface           string              `json:"surface"`
+	Method            string              `json:"method"`
+	Path              string              `json:"path"`
+	Status            int                 `json:"status"`
+	FailureTiming     *sweepFailureTiming `json:"failureTiming,omitempty"`
+	Duration          time.Duration       `json:"duration"`
+	Queries           int64               `json:"queries"`
+	Writes            int64               `json:"writes"`
+	Reads             int64               `json:"reads"`
+	WriteTransactions int64               `json:"writeTransactions"`
+	Rows              int64               `json:"rows"`
+	DBTime            time.Duration       `json:"dbTime"`
+	LockWait          time.Duration       `json:"lockWait"`
+	AllocBytes        uint64              `json:"allocBytes"`
+	Allocs            uint64              `json:"allocs"`
+	Statements        []statementStat     `json:"statements"`
 }
 
 type statementStat struct {
@@ -135,8 +140,10 @@ func ReadTrace(path string) (map[string]TraceRecord, []TraceRecord, error) {
 
 // row is one endpoint's line in the report.
 type Row struct {
-	Client, Step, Class     string
-	RowsBound, QueriesBound int
+	Client, Step, Class string
+	RowsBound           int
+	WritesBound         *int64
+	ColdHome            bool
 	// Export and Bytes (the median response size): an export step's work
 	// is compared per response byte (Step.Export).
 	Export bool
@@ -155,6 +162,7 @@ type Row struct {
 	// viewer's first pass (that viewer's caches cold, the server's warm);
 	// the most work one request of each took.
 	ColdWork, FirstWork Work
+	StatementSamples    []StatementSample `json:"-"`
 	// The page bound of a listing (ApplyPageBound): its worst request's
 	// rows, the rows its rendered titles account for, and their number.
 	PageCounted               bool
@@ -170,6 +178,12 @@ type Row struct {
 	allocBytes, allocs        []int64
 	bytes                     []int64
 	dbTimes, lockWaits        []time.Duration
+}
+
+// StatementSample retains the trace for one measured pass.
+type StatementSample struct {
+	Phase string
+	Trace TraceRecord
 }
 
 // Work is the database work of one request.
@@ -235,7 +249,7 @@ func Summarize(results []Result, trace map[string]TraceRecord, order []Client) [
 		for _, st := range steps {
 			k := c.Name + "\x00" + st.Name
 			if rows[k] == nil {
-				rows[k] = &Row{Client: c.Name, Step: st.Name, Class: st.Class, RowsBound: st.RowsBound, QueriesBound: st.QueriesBound, Export: st.Export, samples: map[string][]time.Duration{}}
+				rows[k] = &Row{Client: c.Name, Step: st.Name, Class: st.Class, RowsBound: st.RowsBound, WritesBound: st.WritesBound, ColdHome: st.ColdHome, Export: st.Export, samples: map[string][]time.Duration{}}
 				keys = append(keys, k)
 			}
 		}
@@ -250,6 +264,9 @@ func Summarize(results []Result, trace map[string]TraceRecord, order []Client) [
 			r.SkipCount++
 			r.Skipped = res.Skipped
 			continue
+		}
+		if tr, ok := trace[res.Tag]; ok {
+			r.StatementSamples = append(r.StatementSamples, StatementSample{Phase: res.Phase, Trace: tr})
 		}
 		if !verdict.success() {
 			if len(r.Errors) < 3 {
@@ -299,6 +316,14 @@ func Summarize(results []Result, trace map[string]TraceRecord, order []Client) [
 		check := func(name string, got, limit time.Duration, n int) {
 			if n > 0 && got > limit {
 				r.Fails = append(r.Fails, fmt.Sprintf("%s %s>%s", name, ms(got), ms(limit)))
+			}
+		}
+		if r.WritesBound != nil {
+			for _, sample := range r.StatementSamples {
+				if sample.Trace.Writes > *r.WritesBound {
+					r.Fails = append(r.Fails, fmt.Sprintf("%s writes %d>%d", sample.Phase, sample.Trace.Writes, *r.WritesBound))
+					break
+				}
 			}
 		}
 		check("cold", r.Cold, b.Cold, len(r.samples["cold"]))

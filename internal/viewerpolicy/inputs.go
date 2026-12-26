@@ -185,7 +185,12 @@ type Rebuild struct {
 
 // RebuildInputs compares each source to durable state and publishes changed
 // dependencies together. Once all sources are known, remove the migration seed.
+// When nothing would change, as on a start with the same settings, it writes
+// nothing.
 func RebuildInputs(ctx context.Context, db *sql.DB, sources ...Rebuild) error {
+	if current, err := inputsCurrent(ctx, db, sources); err != nil || current {
+		return err
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -232,6 +237,45 @@ func RebuildInputs(ctx context.Context, db *sql.DB, sources ...Rebuild) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// inputsCurrent reports, from a read-only transaction, that RebuildInputs
+// would change nothing: every source read matches its stored rows, and the
+// migration seed is gone or stays because not every source is known.
+func inputsCurrent(ctx context.Context, db *sql.DB, sources []Rebuild) (bool, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	complete := map[string]bool{}
+	for _, s := range sources {
+		if s.Read == nil {
+			continue
+		}
+		in, err := s.Read(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		stored, err := readInputs(ctx, tx, s.Source)
+		if err != nil {
+			return false, err
+		}
+		if !maps.Equal(stored, in) {
+			return false, nil
+		}
+		complete[s.Source] = true
+	}
+	if complete[SourceConfig] && complete[SourceSafety] && complete[SourceRules] {
+		var seeded int
+		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS(SELECT 1 FROM viewer_policy_inputs WHERE source=?) THEN 1 ELSE 0 END`, sourceSeed).Scan(&seeded); err != nil {
+			return false, err
+		}
+		if seeded != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func readInputs(ctx context.Context, tx *sql.Tx, source string) (Inputs, error) {

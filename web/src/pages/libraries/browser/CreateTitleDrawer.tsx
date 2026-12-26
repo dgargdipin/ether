@@ -322,7 +322,7 @@ export function CreateTitleDrawer({
         <SubtabNav ariaLabel={t("Title sections")} tabs={tabs} active={tab} onSelect={setTab} />
       }
       footer={
-        <div className="flex w-full justify-end gap-2">
+        <div className="flex w-full flex-wrap justify-end gap-2">
           <Button
             variant="outline"
             disabled={busy}
@@ -487,11 +487,11 @@ export function CreateTitleDrawer({
               {collectionOptions.length ? (
                 <fieldset className="grid gap-1 text-sm sm:col-span-2">
                   <legend className="pb-1">{t("Collections")}</legend>
-                  <div className="grid max-h-32 gap-1 overflow-auto rounded border border-border p-2 sm:grid-cols-2">
+                  <div className="grid gap-1 rounded border border-border p-2 sm:grid-cols-2 md:max-h-32 md:overflow-auto">
                     {collectionOptions.map((item) => {
                       const id = item.id!;
                       return (
-                        <label key={id} className="flex min-w-0 items-center gap-2">
+                        <label key={id} className="flex min-w-0 items-center gap-2 max-md:min-h-10">
                           <input
                             type="checkbox"
                             checked={collectionIds.includes(id)}

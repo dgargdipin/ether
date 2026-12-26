@@ -135,3 +135,24 @@ func TestAddonSubtitlesAskByTheIDsTheAddonTakes(t *testing.T) {
 		t.Fatalf("tmdb-only title: %+v %v, calls %v", cands, err, a.rt.paths())
 	}
 }
+
+// A plugin's aiTranslated flag reaches the candidate, so Ether labels the
+// file and keeps it out of automatic subtitles.
+func TestAddonSubtitlesCarryAITranslated(t *testing.T) {
+	a := newSubtitleAddon(t, func(_ plugins.Request, files string) string {
+		return fmt.Sprintf(`{"subtitles":[
+			{"id":"human","url":"%[1]s/files/Human.en.srt","lang":"eng"},
+			{"id":"ai","url":"%[1]s/files/Machine.en.srt","lang":"eng","aiTranslated":true}
+		]}`, files)
+	})
+	title := &core.Title{Key: core.MovieKey(551), Type: core.TypeMovie, Title: "My Movie", IDs: core.IDs{IMDB: "tt0137524", TMDB: 551}}
+	cands, err := a.svc.SearchOnDemand(context.Background(), title, "en", "")
+	if err != nil || len(cands) != 2 {
+		t.Fatalf("candidates = %+v, err %v", cands, err)
+	}
+	for _, c := range cands {
+		if want := c.PluginSubtitleID == "ai"; c.AITranslated != want || c.Machine() != want {
+			t.Fatalf("offer %s aiTranslated = %v, want %v", c.PluginSubtitleID, c.AITranslated, want)
+		}
+	}
+}

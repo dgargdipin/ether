@@ -68,14 +68,20 @@ function approvalUrl(raw?: string): string {
 }
 
 /**
- * One viewer's Plex watch-sync area on their Limits tab: their own Plex
- * account on plex.tv (when they have a Plex account id) and a read-only view
- * of their owner-run Plex Media Server mappings.
+ * One viewer's Plex account sync and their independent Plex Media Server mappings.
  */
-export function PlexWatchSync({ viewerId, plexId }: { viewerId: number; plexId: number }) {
+export function PlexWatchSync({
+  viewerId,
+  plexId,
+  plexEnabled,
+}: {
+  viewerId: number;
+  plexId: number;
+  plexEnabled: boolean;
+}) {
   return (
     <>
-      {plexId > 0 ? <PlexAccountSync viewerId={viewerId} /> : null}
+      {plexEnabled && plexId > 0 ? <PlexAccountSync viewerId={viewerId} /> : null}
       <ViewerPlexServers viewerId={viewerId} />
     </>
   );
@@ -406,7 +412,11 @@ function SyncStatus({ st, date }: { st: PlexWatchStatus; date: (s: number) => st
                   { when: date(st.lastFullImport) },
                 )}
               >
-                <button type="button" aria-label={t("About Plex checks")} className="text-fg-muted">
+                <button
+                  type="button"
+                  aria-label={t("About Plex checks")}
+                  className="text-fg-muted max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center"
+                >
                   ?
                 </button>
               </Tooltip>

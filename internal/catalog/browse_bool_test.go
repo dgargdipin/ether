@@ -16,7 +16,7 @@ func TestBrowseWhereBindsFlagsNumerically(t *testing.T) {
 		{Type: core.TypeShow},
 		{Type: core.TypeMovie, DigitalDiscovery: true, DigitalDateEvidence: true},
 	} {
-		q, args, err := c.browseWhere(f)
+		q, args, err := c.browseWhere(t.Context(), f)
 		if err != nil {
 			t.Fatal(err)
 		}

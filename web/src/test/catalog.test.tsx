@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { renderAppWith } from "./routes";
 import { calls, renderApp } from "./harness";
 
@@ -13,6 +13,34 @@ const title = {
 };
 
 describe("Catalog workspace", () => {
+  it("credits the applied poster beside its year in the grid and inspector", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const poster = `/catalog/title/${title.key}/manual-artwork/poster`;
+    const item = { ...title, poster: "/ether/api" + poster };
+    renderAppWith("/catalog", (_method, path) => {
+      if (path === "/catalog/browse") return { items: [item], total: 1, hasMore: false };
+      if (path === `/catalog/title/${title.key}`) return item;
+      if (path === poster) {
+        return new Response("image", {
+          headers: { "Content-Type": "image/png", "X-Ether-Mediux-Creator": "RuviLev" },
+        });
+      }
+    });
+    const card = await screen.findByRole("button", { name: "Inspect Seven" });
+    const credit = await within(card).findByText("· by RuviLev");
+    expect(credit.parentElement).toHaveTextContent("1995 · by RuviLev");
+    const gridImage = card.querySelector("img")!;
+    expect(gridImage).toHaveClass("size-full", "object-contain");
+    expect(gridImage).not.toHaveClass("flex-1");
+
+    fireEvent.click(card);
+    const inspector = await screen.findByRole("dialog", { name: "Seven" });
+    expect(await within(inspector).findByText("1995 · by RuviLev")).toBeVisible();
+    const titleImage = within(inspector).getByRole("img", { name: "Seven poster" });
+    expect(titleImage).toHaveClass("size-full", "object-contain");
+    expect(titleImage).not.toHaveClass("flex-1");
+  });
+
   it("browses pages, filters, views and title details", async () => {
     const { fake } = renderAppWith("/catalog", (_method, path, _body, query) => {
       if (path === "/catalog/browse")
@@ -165,18 +193,25 @@ describe("Catalog workspace", () => {
     expect(latest).not.toContain("offset=");
   });
 
-  it("reloads visible-card membership after adding a selected set to the watchlist", async () => {
+  it("shows updated watchlist membership in title details after adding a selected set", async () => {
     const { fake } = renderAppWith("/catalog", (_method, path) => {
       if (path === "/catalog/browse") return { items: [title], total: 1 };
+      if (path === `/catalog/title/${title.key}`) return title;
     });
     await screen.findByRole("button", { name: "Inspect Seven" });
-    const selectLoaded = await screen.findByRole("button", { name: "Select loaded titles" });
-    const toolbar = selectLoaded.parentElement!;
-    fireEvent.click(selectLoaded);
-    fireEvent.click(within(toolbar).getByRole("button", { name: "1 selected" }));
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Select loaded titles" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 selected" }));
     const selection = await screen.findByRole("menu", { name: "1 selected" });
     fireEvent.click(within(selection).getByRole("menuitem", { name: "Add to Watchlist" }));
-    await screen.findByRole("button", { name: "Remove from Watchlist" });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "1 selected" })).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Seven" }));
+    const detail = await screen.findByRole("dialog", { name: "Seven" });
+    fireEvent.click(within(detail).getByRole("button", { name: "Metadata" }));
+    const actions = await screen.findByRole("dialog", { name: "Metadata" });
+    expect(within(actions).getByRole("button", { name: "Remove from Watchlist" })).toBeEnabled();
     expect(calls(fake, "PUT", `/discovery/users/1/catalog/${title.key}`)).toHaveLength(1);
   });
 
@@ -196,8 +231,11 @@ describe("Catalog workspace", () => {
     expect(last().get("secondaryDesc")).toBe("1");
     fireEvent.click(screen.getByRole("button", { name: "Reverse sort direction" }));
     await waitFor(() => expect(last().get("desc")).toBe("1"));
-    fireEvent.click(screen.getByRole("button", { name: "Reverse secondary sort" }));
+    const moreOptions = screen.getByRole("button", { name: "More options" });
+    fireEvent.click(moreOptions);
+    fireEvent.click(await screen.findByRole("button", { name: "Reverse secondary sort" }));
     await waitFor(() => expect(last().get("secondaryDesc")).toBe("0"));
+    fireEvent.click(moreOptions);
     fireEvent.click(screen.getByRole("button", { name: "Sort titles" }));
     expect(await screen.findByRole("menuitemradio", { name: "Year" })).toBeInTheDocument();
     expect(screen.getByRole("menuitemradio", { name: "Runtime" })).toBeInTheDocument();

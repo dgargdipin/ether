@@ -498,6 +498,36 @@ func TestStartupConfirmAfterHealthPeriod(t *testing.T) {
 	}
 }
 
+func TestConfirmationRetriesPendingMarkerRemoval(t *testing.T) {
+	h := newHarness(t, func(o *ManagerOptions) {
+		o.CurrentVersion = "0.4.2-beta.6"
+		o.Boot.Confirming = &Pending{From: "0.4.2-beta.5", To: "v0.4.2-beta.6"}
+		o.NewClient = nil
+	})
+	marker := PendingPath(h.dir)
+	if err := os.MkdirAll(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(marker, "blocker")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(DefaultHealthPeriod)
+	h.m.step(context.Background())
+	if st := h.m.Status(); !st.Confirming || st.Installed != nil {
+		t.Fatalf("confirmation succeeded without removing the marker: %+v", st)
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(DefaultTick)
+	h.m.step(context.Background())
+	if st := h.m.Status(); st.Confirming || st.Installed == nil || st.Installed.To != "v0.4.2-beta.6" {
+		t.Fatalf("confirmation did not recover: %+v", st)
+	}
+}
+
 // A newer release staged while the current update is still confirming must
 // survive the confirmation's cleanup of old downloads.
 func TestConfirmationKeepsNewerStagedRelease(t *testing.T) {

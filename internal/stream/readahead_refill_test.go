@@ -1,7 +1,9 @@
 package stream
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -192,4 +194,55 @@ func TestReadAheadRefillCloseCancelsAndJoinsScheduler(t *testing.T) {
 	if base.calls(postID("close-refill.mkv", 3)) != 0 {
 		t.Fatal("closed source refilled another article")
 	}
+}
+
+type fullWindowFetcher struct {
+	*refillFetcher
+	armed atomic.Bool
+}
+
+func (f *fullWindowFetcher) BodyPart(ctx context.Context, id string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
+	if !f.armed.Load() {
+		return f.fakeFetcher.BodyPart(ctx, id, groups, prio)
+	}
+	if id == f.gateID && prio == core.PriorityLive {
+		blocked := core.UsenetWindowHead(ctx)
+		if blocked == nil {
+			return nil, core.ArticlePart{}, errors.New("missing window head predicate")
+		}
+		poll := time.NewTicker(time.Millisecond)
+		defer poll.Stop()
+		for !blocked() {
+			select {
+			case <-ctx.Done():
+				return nil, core.ArticlePart{}, ctx.Err()
+			case <-poll.C:
+			}
+		}
+	}
+	return f.refillFetcher.BodyPart(ctx, id, groups, prio)
+}
+
+func TestReadAheadFullWindowSettlesStalledHead(t *testing.T) {
+	const part = 64 << 10
+	base := newFakeFetcher()
+	want := mkvBytes(19, 32*part)
+	f := &fullWindowFetcher{refillFetcher: &refillFetcher{
+		fakeFetcher: base, gateID: postID("window.mkv", 9), gatePriority: core.PriorityReadahead,
+		gate: make(chan struct{}), started: make(chan struct{}), cancelled: make(chan struct{}),
+	}}
+	doc := post(t, base, part, postFile{name: "window.mkv", data: want})
+	e := newTestEngine(t, f, nil, Options{ReadAheadMin: 2 * part, ReadAheadMax: 2 * part, ReadAheadParallel: 2})
+	src := openSource(t, e, "window", doc).(*source)
+	f.armed.Store(true)
+	src.readAhead(7*part, part)
+	waitRefillSignal(t, f.started, "read-ahead did not start the stalled article")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	got := make([]byte, part)
+	if n, err := src.ReadAtContext(ctx, got, 8*part); n != part || err != nil || !bytes.Equal(got, want[8*part:9*part]) {
+		t.Fatalf("blocked read: n=%d err=%v", n, err)
+	}
+	waitRefillSignal(t, f.cancelled, "the losing read-ahead transfer was not canceled")
 }

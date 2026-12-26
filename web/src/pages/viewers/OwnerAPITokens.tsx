@@ -17,10 +17,11 @@ import { Plus } from "lucide-react";
 import { useId, useState } from "react";
 import { CopyButton } from "../../components/CopyButton";
 import { Drawer } from "../../components/Drawer";
+import { ResponsiveTable } from "../../components/PagedTable";
 import { t } from "../../i18n";
 import { ApiError, apiFetch } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 
 export type OwnerAPIToken = {
   id: string;
@@ -56,6 +57,7 @@ export function CreateOwnerAPITokenButton({ onCreated }: { onCreated: () => void
 }
 
 export function OwnerAPITokens({ revision }: { revision: number }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const list = useAsync(
     (signal) => apiFetch<{ tokens: OwnerAPIToken[] }>(endpoint, { signal }),
     [revision],
@@ -79,39 +81,76 @@ export function OwnerAPITokens({ revision }: { revision: number }) {
       ) : list.data?.tokens.length === 0 ? (
         <p className="text-sm text-fg-muted">{t("No API tokens yet.")}</p>
       ) : list.data ? (
-        <Table aria-label={t("API tokens")}>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t("Name")}</TableHead>
-              <TableHead>{t("Access level")}</TableHead>
-              <TableHead>{t("Expiry date")}</TableHead>
-              <TableHead>{t("Last used")}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {list.data.tokens.map((token) => (
-              <TableRow
-                key={token.id}
-                tabIndex={0}
-                aria-haspopup="dialog"
-                className="cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-                data-state={selected?.id === token.id ? "selected" : undefined}
-                onClick={() => setSelected(token)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    setSelected(token);
-                  }
-                }}
-              >
-                <TableCell className="font-medium">{token.name}</TableCell>
-                <TableCell>{scopeLabel(token.scope)}</TableCell>
-                <TableCell>{tokenDate(token.expiresAt)}</TableCell>
-                <TableCell>{tokenDate(token.lastUsed)}</TableCell>
+        isPhone ? (
+          <ResponsiveTable
+            ariaLabel={t("API tokens")}
+            rows={list.data.tokens}
+            rowKey={(token) => token.id}
+            onRowClick={(token) => setSelected(token)}
+            columns={[
+              {
+                key: "name",
+                header: t("Name"),
+                mobileRole: "primary",
+                cell: (token) => <span className="font-medium text-fg">{token.name}</span>,
+              },
+              {
+                key: "scope",
+                header: t("Access level"),
+                mobileRole: "badge",
+                cell: (token) => (
+                  <span className="text-xs text-fg-muted">{scopeLabel(token.scope)}</span>
+                ),
+              },
+              {
+                key: "expiresAt",
+                header: t("Expiry date"),
+                mobileRole: "meta",
+                cell: (token) => tokenDate(token.expiresAt),
+              },
+              {
+                key: "lastUsed",
+                header: t("Last used"),
+                mobileRole: "meta",
+                cell: (token) => tokenDate(token.lastUsed),
+              },
+            ]}
+          />
+        ) : (
+          <Table aria-label={t("API tokens")}>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t("Name")}</TableHead>
+                <TableHead>{t("Access level")}</TableHead>
+                <TableHead>{t("Expiry date")}</TableHead>
+                <TableHead>{t("Last used")}</TableHead>
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
+            </TableHeader>
+            <TableBody>
+              {list.data.tokens.map((token) => (
+                <TableRow
+                  key={token.id}
+                  tabIndex={0}
+                  aria-haspopup="dialog"
+                  className="cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                  data-state={selected?.id === token.id ? "selected" : undefined}
+                  onClick={() => setSelected(token)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      setSelected(token);
+                    }
+                  }}
+                >
+                  <TableCell className="font-medium">{token.name}</TableCell>
+                  <TableCell>{scopeLabel(token.scope)}</TableCell>
+                  <TableCell>{tokenDate(token.expiresAt)}</TableCell>
+                  <TableCell>{tokenDate(token.lastUsed)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )
       ) : null}
       {selected ? (
         <TokenDrawer
@@ -171,7 +210,7 @@ function TokenDrawer({
         if (!revoking) onClose();
       }}
       footer={
-        <div className="flex w-full justify-end gap-2">
+        <div className="flex w-full flex-wrap justify-end gap-2">
           <Button variant="outline" disabled={revoking} onClick={onClose}>
             {t("Close")}
           </Button>
@@ -187,7 +226,7 @@ function TokenDrawer({
           [t("Expiry date"), tokenDate(token.expiresAt)],
           [t("Last used"), tokenDate(token.lastUsed)],
         ].map(([label, value]) => (
-          <div key={label} className="flex justify-between gap-4 py-3">
+          <div key={label} className="flex flex-wrap justify-between gap-x-4 gap-y-1 py-3">
             <dt className="text-fg-muted">{label}</dt>
             <dd>{value}</dd>
           </div>
@@ -256,7 +295,7 @@ function CreateTokenDrawer({ onClose, onCreated }: { onClose: () => void; onCrea
         if (!creating) onClose();
       }}
       footer={
-        <div className="flex w-full justify-end gap-2">
+        <div className="flex w-full flex-wrap justify-end gap-2">
           {secret ? (
             <>
               <CopyButton value={secret} label={t("Copy token")} />

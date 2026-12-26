@@ -271,7 +271,7 @@ func TestSourceOffersMarkOnlyUnresolvedAutoSlotAsLogicalAuto(t *testing.T) {
 	_, offers, err := i.issueListedSourceOffers(
 		httptest.NewRequest("GET", "/api/v2/catalog/items/"+ids.RatingKeyGUID(key), nil),
 		frontend.VersionScope{Viewer: &frontend.Viewer{ID: 7}, Device: frontend.Device{ID: "tv"}},
-		frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie"}},
+		key,
 		versions)
 	if err != nil || len(offers) != 3 {
 		t.Fatalf("offers: %d %+v err=%v", len(offers), offers, err)
@@ -287,10 +287,20 @@ func TestSourceOffersMarkOnlyUnresolvedAutoSlotAsLogicalAuto(t *testing.T) {
 	}
 }
 
+type siloDetailSubtitleCatalog struct {
+	frontend.SubtitleCatalog
+	project func(frontend.SourceTrackRequest)
+}
+
+func (s siloDetailSubtitleCatalog) ProjectSourceTracks(_ context.Context, req frontend.SourceTrackRequest) frontend.MediaInfo {
+	s.project(req)
+	return req.Media
+}
+
 func TestVersionsRouteProbesOneSource(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7}
 	key := frontend.RatingKey(1000000000000001)
-	calls := 0
+	calls, prepared := 0, 0
 	known, progressive := true, false
 	media := frontend.MediaInfo{Container: "mp4", Duration: time.Minute, Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264", Height: 1080, Width: 1920, ProbedInterlaced: &progressive, DolbyVisionConfigurationPresent: &known, DolbyVisionBLCompatibilityIDPresent: &known, ColorTransfer: "bt709", HDR10Plus: &progressive}, {Type: "audio", Codec: "aac", Language: "eng", Channels: 2, Default: true}}}
 	sessions := testDetailSessions{embeddedDetailSessions: frontendtest.Sessions{}, detail: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
@@ -298,12 +308,26 @@ func TestVersionsRouteProbesOneSource(t *testing.T) {
 		if req.Intent.Estimate || req.Item != key {
 			t.Fatal(req)
 		}
-		return frontend.PlayPlan{Media: media, DetailSource: "detail", ETag: "generation"}, nil
+		return frontend.PlayPlan{Media: media, DetailSource: "detail", ETag: "generation", ReleaseID: "release", ReleaseName: "Film.2026.1080p"}, nil
 	}}
 	exp := frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
 		return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie", Title: "Film"}}, nil
 	}}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: testDeviceIdentity(frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}, viewer), Experience: exp, Sessions: sessions, SourceOffers: testSourceOffers{}, Capabilities: frontendtest.Capabilities{}})
+	subtitles := siloDetailSubtitleCatalog{project: func(req frontend.SourceTrackRequest) {
+		prepared++
+		if req.Title == nil || req.Title.Key != key || req.Access.Viewer != viewer || req.Access.Device.ID != "tv" ||
+			req.Access.Protocol != "silo" || req.Media.Video() == nil || req.ReleaseID != "release" ||
+			req.ReleaseName != "Film.2026.1080p" || req.SourceRevision != "generation" ||
+			!req.RequestedAt.IsZero() || !req.SourceOpenedAt.IsZero() || !req.BackgroundUntil.IsZero() {
+			t.Fatalf("detail must prepare the authorized offer without waiting: %+v", req)
+		}
+	}}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{
+		Identity: testDeviceIdentity(frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return viewer, nil
+		}}, viewer), Experience: exp, Sessions: sessions,
+		SourceOffers: testSourceOffers{}, Capabilities: frontendtest.Capabilities{}, Subtitles: subtitles,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,15 +340,15 @@ func TestVersionsRouteProbesOneSource(t *testing.T) {
 		return w
 	}
 	item := call("/api/v2/catalog/items/" + ids.RatingKeyGUID(key))
-	if item.Code != 200 || calls != 0 || !strings.Contains(item.Body.String(), `"versions":[]`) {
+	if item.Code != 200 || calls != 0 || prepared != 0 || !strings.Contains(item.Body.String(), `"versions":[]`) {
 		t.Fatalf("item browse probed: %d calls=%d %s", item.Code, calls, item.Body.String())
 	}
 	versions := call("/api/v2/catalog/items/" + ids.RatingKeyGUID(key) + "/versions")
-	if versions.Code != 200 || calls != 1 || !strings.Contains(versions.Body.String(), `"file_id"`) || !strings.Contains(versions.Body.String(), `"interlaced":false`) || !strings.Contains(versions.Body.String(), `"audio_tracks"`) || strings.Contains(versions.Body.String(), `"file_name"`) {
+	if versions.Code != 200 || calls != 1 || prepared != 1 || !strings.Contains(versions.Body.String(), `"file_id"`) || !strings.Contains(versions.Body.String(), `"interlaced":false`) || !strings.Contains(versions.Body.String(), `"audio_tracks"`) || strings.Contains(versions.Body.String(), `"file_name"`) {
 		t.Fatalf("versions probe: %d calls=%d %s", versions.Code, calls, versions.Body.String())
 	}
 	watch := call("/api/v2/watch/" + ids.RatingKeyGUID(key))
-	if watch.Code != 200 || calls != 2 || !strings.Contains(watch.Body.String(), `"file_id"`) || !strings.Contains(watch.Body.String(), `"audio_tracks"`) || !strings.Contains(watch.Body.String(), `"duration_seconds"`) || strings.Contains(watch.Body.String(), `"versions":[]`) {
+	if watch.Code != 200 || calls != 2 || prepared != 2 || !strings.Contains(watch.Body.String(), `"file_id"`) || !strings.Contains(watch.Body.String(), `"audio_tracks"`) || !strings.Contains(watch.Body.String(), `"duration_seconds"`) || strings.Contains(watch.Body.String(), `"versions":[]`) {
 		t.Fatalf("watch probe: %d calls=%d %s", watch.Code, calls, watch.Body.String())
 	}
 }

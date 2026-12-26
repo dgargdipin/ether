@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 )
 
 type recordingFailoverHLS struct {
@@ -91,6 +92,42 @@ func TestExhaustedEncoderRecoveryClosesPlayback(t *testing.T) {
 	// Retirement cancels background index/read work, but the source closes
 	// only after those readers release their generation references.
 	eventually(t, "exhausted source closed", func() bool { return h.engine.sources[0].closed.Load() })
+}
+
+func TestEncoderFailoverRetainsSourceCooldownAfterExhaustingVersion(t *testing.T) {
+	for _, recover := range []bool{false, true} {
+		t.Run(map[bool]string{false: "exhausted", true: "healthy alternate"}[recover], func(t *testing.T) {
+			primary, alternate := mkv("A", 100_000, time.Minute), mkv("B", 100_000, time.Minute)
+			if !recover {
+				alternate.OpenErr = core.ErrNotAvailable
+			}
+			h := newHarness(t, []*fakeRelease{primary, alternate}, []string{"A", "B"})
+			ps := h.prepare(owner, movieKey, "cooling-source")
+			h.tr.addHLS(ps.ID)
+			s := h.m.lookup(ps.ID)
+			s.mu.Lock()
+			s.offer = core.VersionOffer{Release: ps.Resolution.Release}
+			s.mu.Unlock()
+			g := s.current()
+			until := h.m.now().Add(4 * time.Minute)
+			g.noteReadFailure(&core.SourceCooldownError{Account: "fixture", Until: until, Cause: debrid.ErrRateLimited})
+			err := h.m.FailoverInput(t.Context(), ps.ID, h.m.urlFor(g), 0)
+			if recover {
+				current, ok := h.m.Session(ps.ID)
+				if err != nil || !ok || current.Resolution.Release.ID != "B" {
+					t.Fatalf("healthy alternate was not adopted: %v, %v", current, err)
+				}
+				return
+			}
+			var profile *core.PickedVersionError
+			if !errors.Is(err, debrid.ErrRateLimited) || !core.SourceRetryAt(err).Equal(until) || errors.As(err, &profile) {
+				t.Fatalf("failover error = %v, want provider cooldown through %v", err, until)
+			}
+			if h.engine.openCount() < 2 {
+				t.Fatal("the alternate was not tried")
+			}
+		})
+	}
 }
 
 // Issue #694: when FailoverInput tries an alternate that also fails

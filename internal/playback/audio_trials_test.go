@@ -69,7 +69,9 @@ func (e audioTrialEngine) Open(ctx context.Context, id string, payload []byte) (
 	return e.fakeEngine.Open(ctx, id, []byte("nzb-"+id))
 }
 
-func TestAudioSearchKeepsOneReadyTorrentAndCleansRejectedTrials(t *testing.T) {
+// Rejected ready trials stay on the account: the removal rule deletes only
+// a just-failed uncached trial the add's record proves is its own.
+func TestAudioSearchKeepsOneReadyTorrentAndRejectedTrials(t *testing.T) {
 	const unrelated = "existing-account-item"
 	var ids []string
 	var releases []*fakeRelease
@@ -117,7 +119,7 @@ func TestAudioSearchKeepsOneReadyTorrentAndCleansRejectedTrials(t *testing.T) {
 	if !slices.Equal(account.added, []string{candidates[0].InfoHash, candidates[4].InfoHash, candidates[3].InfoHash}) {
 		t.Fatalf("added %v, want the first release followed by Dublado and then DUAL", account.added)
 	}
-	if !maps.Equal(account.torrents, map[string]bool{unrelated: true, candidates[0].InfoHash: true}) {
+	if !maps.Equal(account.torrents, map[string]bool{unrelated: true, candidates[0].InfoHash: true, candidates[3].InfoHash: true, candidates[4].InfoHash: true}) {
 		t.Fatalf("remaining torrents: %v", account.torrents)
 	}
 	for _, candidate := range []core.Release{candidates[3], candidates[4]} {

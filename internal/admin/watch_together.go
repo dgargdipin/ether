@@ -23,8 +23,8 @@ type watchTogetherReply struct {
 	Rooms     []WatchTogetherRoom `json:"rooms"`
 }
 
-// WatchTogetherRooms lists the rooms visible to a viewer. It returns nil when the
-// shared room engine is not running.
+// WatchTogetherRooms lists the rooms visible to a viewer. It returns nil when
+// browser watch together is unavailable and an empty list when no rooms are open.
 type WatchTogetherRooms func(context.Context, *core.Viewer) []frontend.PartyView
 
 // handleMeWatchTogether tells a viewer where to watch with others: the
@@ -43,7 +43,7 @@ func (h *Handler) handleMeWatchTogether(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	u, err := h.resolveAppAddress(r.Context(), r, "jellyfin", "/jellyfin", false)
-	if err != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		writeJSON(w, 200, out)
 		return
 	}

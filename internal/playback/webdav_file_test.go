@@ -86,3 +86,53 @@ func TestWebDAVETagRequiresConcreteFileRevision(t *testing.T) {
 		t.Fatalf("validators for original, revised, resized file = %q, %q, %q", original, newRevision, newSize)
 	}
 }
+
+func TestWebDAVArticlePrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		fail    error
+		want    int
+		calls   int32
+	}{
+		{"verified", true, nil, 9000, 1},
+		{"abort on corruption", true, core.ErrArticleCorrupt, 100, 1},
+		{"disabled", false, nil, 9000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, []*fakeRelease{mkv("A", 1<<20, time.Minute)}, []string{"A"})
+			src := &provisionalSource{early: 100, release: make(chan struct{}), fail: tc.fail}
+			close(src.release)
+			h.m.deps.Engine = &provisionalEngine{Engine: h.engine, source: src}
+			cfg := h.m.config()
+			cfg.Usenet.ServeArticlePrefix = tc.enabled
+			h.m.SetConfig(cfg)
+			caps := defaultCaps("mount")
+			caps.Protocol = "webdav"
+			ps, err := h.m.PrepareSurface(context.Background(), friend, movieKey, caps, "A", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !h.m.MarkSurfaceOpened(ps.ID) {
+				t.Fatal("source did not open")
+			}
+			req := httptest.NewRequest(http.MethodGet, "/webdav/file", nil)
+			req.Header.Set("Range", "bytes=1000-9999")
+			rec := httptest.NewRecorder()
+			var aborted any
+			func() {
+				defer func() { aborted = recover() }()
+				h.m.ServeRange(rec, req, ps.ID)
+			}()
+			if (tc.fail != nil && aborted != http.ErrAbortHandler) || (tc.fail == nil && aborted != nil) {
+				t.Fatalf("abort = %v, confirmation error: %v", aborted, tc.fail)
+			}
+			if rec.Code != http.StatusPartialContent || rec.Body.Len() != tc.want || src.calls.Load() != tc.calls {
+				t.Fatalf("status %d, bytes %d, provisional reads %d", rec.Code, rec.Body.Len(), src.calls.Load())
+			}
+			if got, want := rec.Body.String(), string(expected("A", 1000, int64(tc.want))); got != want {
+				t.Fatal("WebDAV served unexpected bytes")
+			}
+		})
+	}
+}

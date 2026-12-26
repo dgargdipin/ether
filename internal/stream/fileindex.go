@@ -41,6 +41,11 @@ type postedFile struct {
 	// misses tells the fetcher which providers keep lacking this file's
 	// articles, so a tier peer is asked first (usenet/misshint.go).
 	misses core.ProviderMissHint
+
+	// ident is the file's article-list identity (shared_homes.go).
+	identOnce sync.Once
+	ident     fileIdentity
+	identOK   bool
 }
 
 // maxTailGrowth permits a few missing parts in addition to twice the listed

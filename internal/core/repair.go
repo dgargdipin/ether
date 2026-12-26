@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// ErrReplacementNeedsHardware rejects an individual replacement candidate.
+var ErrReplacementNeedsHardware = errors.New("4K HEVC recovery needs an available hardware encoder")
+
 // RepairEvent reports verified damage and bounded recovery work. Offset is in
 // the selected media file, never an NNTP article or archive-volume coordinate.
 // Estimate is conservative, not a guarantee; zero means not yet known.

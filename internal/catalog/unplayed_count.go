@@ -31,7 +31,7 @@ func (c *Catalog) CountUnplayedAired(ctx context.Context, userID int64, keys []c
 	}
 	if len(seasons) > 0 {
 		filter, args := c.keyMembership("key", false, uniqueRatingKeys(seasons))
-		rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT show_key FROM catalog_titles WHERE type='season' AND `+filter, args...)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT DISTINCT show_key FROM catalog_titles WHERE type='season' AND `+filter, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -86,10 +86,10 @@ func (c *Catalog) CountUnplayedAired(ctx context.Context, userID int64, keys []c
 				args = append(args, overlayArgs...)
 			}
 		}
-		rows, err := c.db.QueryContext(ctx, scope+`SELECT e.show_key,e.season_key,COUNT(*)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), scope+`SELECT e.show_key,e.season_key,COUNT(*)
 `+scopedEpisodeTitles+`
  WHERE t.key=e.key AND t.adult=0 AND `+scopedAired+`
- AND NOT EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=e.key AND w.view_count>0)`+ratingSQL+`
+ AND NOT EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=e.key AND w.view_count>0 LIMIT 1 OFFSET 0)`+ratingSQL+`
  GROUP BY e.show_key,e.season_key`, args...)
 		if err != nil {
 			return nil, err

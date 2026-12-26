@@ -575,7 +575,9 @@ func TestLimitsClamp(t *testing.T) {
 		path     string
 		deadline time.Duration
 	}{
-		{"/stream/movie/tt0133093.json", 3 * time.Second},
+		{"/stream/movie/tt0133093.json", 10 * time.Second},
+		{"/stream/tv/scifi.json", 10 * time.Second},
+		{"/ether/search", 10 * time.Second},
 		{"/ether/open/abc", 3 * time.Second},
 		{"/subtitles/movie/tt0133093.json", 5 * time.Second},
 		{"/ether/v1/kinds/games/resolve", 12 * time.Second},
@@ -616,11 +618,6 @@ func TestLimitsClamp(t *testing.T) {
 	} {
 		if sync := limitsForRequest(lim, path); sync.UnitBudget != lim.UnitBudget || sync.Deadline != lim.Deadline {
 			t.Fatalf("%s: background sync was not given the granted limits: %+v", path, sync)
-		}
-	}
-	for _, path := range []string{"/stream/tv/scifi.json", "/ether/open/scifi"} {
-		if viewer := limitsForRequest(lim, path); viewer.Deadline != 3*time.Second || viewer.UnitBudget != 30000 {
-			t.Fatalf("%s: viewer stream route lost its 3s/30000 budget: %+v", path, viewer)
 		}
 	}
 	if health := limitsForRequest(lim, "/ether/health"); health.Deadline != 5*time.Second || health.UnitBudget != lim.UnitBudget {

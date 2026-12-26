@@ -4,10 +4,12 @@ import { SubtabNav } from "../../components/layout";
 import { parseDuration, formatDuration, type DurationUnit } from "./duration";
 import { SettingAnchor } from "../../components/SettingFocus";
 import { SettingsRow } from "../../components/SettingsRow";
+import { NativeColorPicker } from "../../components/ColorPicker";
 import { explainEntry } from "../../lib/explain";
 import {
   Badge,
   Button,
+  cn,
   Input,
   Select,
   MultiSelect,
@@ -17,7 +19,7 @@ import {
   Textarea,
 } from "@braedonsaunders/appkit-ui";
 import { ChevronDown, Plus, Search, X } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ListInput, MapInput, NumberInput, SecretInput } from "../../components/fields";
 import { TitleSearch, viewerName } from "../../components/pickers";
 import { DragHandle, SortableList } from "../../components/Sortable";
@@ -27,7 +29,6 @@ import { api, errorMessage, isAbort } from "../../lib/api";
 import { textOf, useRegistry, type ExtendText } from "../../lib/extend";
 import { humanizeKey, isPlainObject } from "../../lib/format";
 import { useAsync, useDebouncedValue } from "../../lib/hooks";
-import { InsideMoreOptionsContext } from "../../lib/settings-view";
 import { REDACTED } from "../../lib/types";
 import { LANGUAGE_TAGS } from "../libraries/browser/CatalogPickers";
 
@@ -56,6 +57,10 @@ export type FieldDef = { environmentLock?: string; visibleWhen?: FieldVisibility
       max?: number;
       step?: number;
       unit?: string;
+      automaticValue?: number;
+      automaticLabel?: string;
+      /** Shown in the empty field, which stands for zero. */
+      emptyLabel?: string;
     }
   | {
       key: string;
@@ -203,6 +208,7 @@ interface ServedField {
   max?: number;
   step?: number;
   unit?: ExtendText;
+  automaticValue?: number;
   numeric?: boolean;
   required?: boolean;
   options?: { value: string; label: ExtendText }[];
@@ -247,6 +253,7 @@ function fieldDefFromServed(f: ServedField): FieldDef {
         max: f.max,
         step: f.step,
         unit: f.unit ? textOf(f.unit) : undefined,
+        automaticValue: f.automaticValue,
       };
     case "bytes": {
       const unit = f.unit ? textOf(f.unit) : "GiB";
@@ -479,7 +486,7 @@ export function SchemaField(props: {
         <fieldset disabled aria-label={environmentLockNote(variable)}>
           <SchemaFieldBody
             {...props}
-            def={props.def.kind === "secret" ? { ...props.def, kind: "readonly" } : props.def}
+            value={props.def.kind === "secret" && props.value ? REDACTED : props.value}
             disabled
             onChange={() => {}}
           />
@@ -500,6 +507,69 @@ export function SchemaField(props: {
 /** The config section a field edits: the first segment of its path ("server.port" -> "server"). */
 function scopeOfPath(path: string): string | undefined {
   return path.split(".")[0] || undefined;
+}
+
+function NumberLimitControl({
+  id,
+  label,
+  value,
+  automaticValue,
+  automaticLabel,
+  disabled,
+  invalid,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: number;
+  automaticValue: number;
+  automaticLabel?: string;
+  disabled: boolean;
+  invalid: boolean;
+  onChange: (value: number) => void;
+}) {
+  const manual = useRef(2);
+  const mode = value === automaticValue ? "automatic" : value === 0 ? "unlimited" : "manual";
+  return (
+    <span className="flex items-center gap-2">
+      <Select
+        id={id}
+        aria-label={t("{label} mode", { label })}
+        value={mode}
+        disabled={disabled}
+        onChange={(e) => {
+          if (mode === "manual") manual.current = value;
+          switch (e.currentTarget.value) {
+            case "automatic":
+              onChange(automaticValue);
+              break;
+            case "unlimited":
+              onChange(0);
+              break;
+            case "manual":
+              onChange(manual.current);
+              break;
+          }
+        }}
+      >
+        <option value="automatic">{automaticLabel ?? t("Automatic")}</option>
+        <option value="manual">{t("Manual")}</option>
+        <option value="unlimited">{t("No limit")}</option>
+      </Select>
+      {mode === "manual" ? (
+        <NumberInput
+          aria-label={label}
+          aria-invalid={invalid || undefined}
+          className="w-24"
+          value={value}
+          min={1}
+          step={1}
+          disabled={disabled}
+          onChange={onChange}
+        />
+      ) : null}
+    </span>
+  );
 }
 
 function SchemaFieldBody({
@@ -648,21 +718,52 @@ function SchemaFieldBody({
           title={<label htmlFor={id}>{def.label}</label>}
           description={description}
           control={
-            <span className="flex items-center gap-2">
-              <NumberInput
+            def.automaticValue !== undefined ? (
+              <NumberLimitControl
                 id={id}
-                aria-label={def.label}
-                aria-invalid={resolvedError ? true : undefined}
-                className="w-28"
-                value={Number(value ?? 0)}
-                min={def.min}
-                max={def.max}
-                step={def.step ?? "any"}
+                label={def.label}
+                value={Number(value ?? def.automaticValue)}
+                automaticValue={def.automaticValue}
+                automaticLabel={def.automaticLabel}
                 disabled={isDisabled}
+                invalid={Boolean(resolvedError)}
                 onChange={onChange}
               />
-              {def.unit ? <span className="text-sm text-fg-muted">{def.unit}</span> : null}
-            </span>
+            ) : def.emptyLabel !== undefined ? (
+              <span className="flex items-center gap-2">
+                <Input
+                  id={id}
+                  type="number"
+                  inputMode="numeric"
+                  aria-invalid={resolvedError ? true : undefined}
+                  className="w-32 tabular-nums"
+                  value={Number(value ?? 0) || ""}
+                  placeholder={def.emptyLabel}
+                  min={def.min}
+                  max={def.max}
+                  step={def.step ?? 1}
+                  disabled={isDisabled}
+                  onChange={(e) => onChange(e.currentTarget.valueAsNumber || 0)}
+                />
+                {def.unit ? <span className="text-sm text-fg-muted">{def.unit}</span> : null}
+              </span>
+            ) : (
+              <span className="flex items-center gap-2">
+                <NumberInput
+                  id={id}
+                  aria-label={def.label}
+                  aria-invalid={resolvedError ? true : undefined}
+                  className="w-28"
+                  value={Number(value ?? 0)}
+                  min={def.min}
+                  max={def.max}
+                  step={def.step ?? "any"}
+                  disabled={isDisabled}
+                  onChange={onChange}
+                />
+                {def.unit ? <span className="text-sm text-fg-muted">{def.unit}</span> : null}
+              </span>
+            )
           }
         />
       );
@@ -813,23 +914,6 @@ function SchemaFieldBody({
           />
         </SettingsRow>
       );
-    case "secret":
-      return (
-        <SettingsRow
-          stacked
-          title={<label htmlFor={id}>{def.label}</label>}
-          description={description}
-        >
-          <SecretInput
-            id={id}
-            ariaLabel={def.label}
-            value={String(value ?? "")}
-            onChange={onChange}
-            placeholder={def.placeholder}
-            invalid={Boolean(resolvedError)}
-          />
-        </SettingsRow>
-      );
     case "duration":
       return (
         <SettingsRow
@@ -860,36 +944,42 @@ function SchemaFieldBody({
           }
         />
       );
-    default: {
-      const input = (
-        <Input
-          id={id}
-          aria-label={def.label}
-          aria-invalid={resolvedError ? true : undefined}
-          value={String(value ?? "")}
-          placeholder={def.placeholder}
-          disabled={isDisabled}
-          onChange={(e) => onChange(e.currentTarget.value)}
-          className={def.wide ? undefined : "sm:w-72"}
-          spellCheck={false}
-        />
-      );
-      return def.wide ? (
+    case "secret":
+    case "text": {
+      const stacked = def.wide ?? def.kind === "secret";
+      const input =
+        def.kind === "secret" ? (
+          <SecretInput
+            maskStored
+            id={id}
+            ariaLabel={def.label}
+            value={String(value ?? "")}
+            onChange={onChange}
+            placeholder={def.placeholder}
+            invalid={Boolean(resolvedError)}
+            disabled={isDisabled}
+          />
+        ) : (
+          <Input
+            id={id}
+            aria-label={def.label}
+            aria-invalid={resolvedError ? true : undefined}
+            value={String(value ?? "")}
+            placeholder={def.placeholder}
+            disabled={isDisabled}
+            onChange={(e) => onChange(e.currentTarget.value)}
+            spellCheck={false}
+          />
+        );
+      return (
         <SettingsRow
-          stacked
-          className={rowClassName}
+          stacked={stacked}
+          className={cn(rowClassName, def.wide === false && "max-sm:flex-col max-sm:items-stretch")}
           title={<label htmlFor={id}>{def.label}</label>}
           description={description}
         >
-          {input}
+          {stacked ? input : <div className="sm:w-72">{input}</div>}
         </SettingsRow>
-      ) : (
-        <SettingsRow
-          className={rowClassName}
-          title={<label htmlFor={id}>{def.label}</label>}
-          description={description}
-          control={input}
-        />
       );
     }
   }
@@ -968,7 +1058,7 @@ function SelectRow({
         </>
       }
       control={
-        <div className="w-48">
+        <div className="w-full sm:w-48">
           <SearchSelect
             value={String(raw)}
             onChange={(v) => onChange(def.numeric ? Number(v) : v)}
@@ -1224,7 +1314,7 @@ function SearchMultiSelectRow({
                     type="button"
                     aria-label={t("Remove {name}", { name: label })}
                     onClick={() => remove(v)}
-                    className="ml-0.5 rounded-full p-0.5 text-fg-subtle hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    className="ml-0.5 rounded-full p-0.5 text-fg-subtle hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center"
                   >
                     <X size={12} aria-hidden />
                   </button>
@@ -1268,7 +1358,7 @@ function SearchMultiSelectRow({
               type="button"
               aria-label={t("Clear")}
               onClick={clearQuery}
-              className="absolute inset-y-0 right-0 flex w-8 items-center justify-center rounded-r-md text-fg-subtle hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-md text-fg-subtle hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:w-8"
             >
               <X size={14} aria-hidden />
             </button>
@@ -1285,7 +1375,7 @@ function SearchMultiSelectRow({
           <ul
             role="listbox"
             aria-label={t("Search results")}
-            className="max-h-60 space-y-0.5 overflow-auto rounded-lg border border-border bg-bg-subtle p-1"
+            className="space-y-0.5 rounded-lg border border-border bg-bg-subtle p-1 md:max-h-60 md:overflow-auto"
           >
             {results.map((opt) => {
               const picked = selectedSet.has(opt.value);
@@ -1376,7 +1466,7 @@ function OrderedListRow({
           <p className="text-sm text-fg-muted">{t("Nothing chosen yet.")}</p>
         )}
         {available.length ? (
-          <div className="w-64">
+          <div className="w-full sm:w-64">
             <SearchSelect
               value=""
               onChange={(v) => {
@@ -1435,7 +1525,7 @@ function LanguageRow({
       title={def.label}
       description={description}
       control={
-        <div className="w-56">
+        <div className="w-full sm:w-56">
           <SearchSelect
             value={current}
             onChange={onChange}
@@ -1479,7 +1569,7 @@ function ViewerRow({
         </>
       }
       control={
-        <div className="w-56">
+        <div className="w-full sm:w-56">
           <SearchSelect
             value={value === null || value === undefined ? "" : String(value)}
             onChange={(v) => onChange(v === "" ? "" : Number(v))}
@@ -1522,7 +1612,7 @@ function CollectionRow({
         </>
       }
       control={
-        <div className="w-56">
+        <div className="w-full sm:w-56">
           <SearchSelect
             value={String(value ?? "")}
             onChange={onChange}
@@ -1609,11 +1699,7 @@ function MoreFields({
       >
         {t("More options")}
       </button>
-      {open ? (
-        <InsideMoreOptionsContext.Provider value={true}>
-          {children}
-        </InsideMoreOptionsContext.Provider>
-      ) : null}
+      {open ? children : null}
     </div>
   );
 }
@@ -1622,6 +1708,7 @@ function MoreFields({
 export function CollapsibleGroup({
   group,
   value,
+  conditionValues = value,
   onChange,
   errors,
   prefix,
@@ -1630,6 +1717,7 @@ export function CollapsibleGroup({
 }: {
   group: FieldGroup;
   value: Obj;
+  conditionValues?: Obj;
   onChange: (v: Obj) => void;
   errors: Record<string, string>;
   prefix: string;
@@ -1669,24 +1757,22 @@ export function CollapsibleGroup({
         />
       </button>
       {open ? (
-        <InsideMoreOptionsContext.Provider value={true}>
-          <div className="divide-y divide-border border-t border-border">
-            {group.fields.map((f) => (
-              <SchemaField
-                key={f.key}
-                def={f}
-                formValues={value}
-                value={value[f.key]}
-                path={`${prefix}.${f.key}`}
-                error={errorForPath(errors, `${prefix}.${f.key}`)}
-                errors={errors}
-                loadOptions={loadOptions}
-                searchOptions={searchOptions}
-                onChange={(v) => onChange({ ...value, [f.key]: v })}
-              />
-            ))}
-          </div>
-        </InsideMoreOptionsContext.Provider>
+        <div className="divide-y divide-border border-t border-border">
+          {group.fields.map((f) => (
+            <SchemaField
+              key={f.key}
+              def={f}
+              formValues={conditionValues}
+              value={value[f.key]}
+              path={`${prefix}.${f.key}`}
+              error={errorForPath(errors, `${prefix}.${f.key}`)}
+              errors={errors}
+              loadOptions={loadOptions}
+              searchOptions={searchOptions}
+              onChange={(v) => onChange({ ...value, [f.key]: v })}
+            />
+          ))}
+        </div>
       ) : null}
     </section>
   );
@@ -1695,6 +1781,7 @@ export function CollapsibleGroup({
 export function SchemaGroups({
   groups,
   value,
+  conditionValues = value,
   onChange,
   errors,
   prefix,
@@ -1705,6 +1792,7 @@ export function SchemaGroups({
 }: {
   groups: FieldGroup[];
   value: Obj;
+  conditionValues?: Obj;
   onChange: (v: Obj) => void;
   errors: Record<string, string>;
   prefix: string;
@@ -1752,7 +1840,7 @@ export function SchemaGroups({
               <SchemaField
                 key={f.key}
                 def={f}
-                formValues={value}
+                formValues={conditionValues}
                 value={value[f.key]}
                 path={`${prefix}.${f.key}`}
                 error={errorForPath(errors, `${prefix}.${f.key}`)}
@@ -1772,7 +1860,7 @@ export function SchemaGroups({
                   <SchemaField
                     key={`more-${f.key}`}
                     def={f}
-                    formValues={value}
+                    formValues={conditionValues}
                     value={value[f.key]}
                     path={`${prefix}.${f.key}`}
                     error={errors[`${prefix}.${f.key}`]}
@@ -1806,6 +1894,7 @@ export function SchemaGroups({
           key={g.id ?? g.title ?? `advanced-${idx}`}
           group={g}
           value={value}
+          conditionValues={conditionValues}
           onChange={onChange}
           errors={errors}
           prefix={prefix}
@@ -1959,18 +2048,18 @@ function ColorControl({
   const [draft, setDraft] = useState(text);
   useEffect(() => setDraft(text), [text]);
   return (
-    <span className="flex items-center gap-2">
-      <input
-        type="color"
-        aria-label={label}
+    <div className="flex min-w-0 items-center gap-2">
+      <NativeColorPicker
+        label={t("Colour")}
+        ariaLabel={label}
         disabled={disabled}
-        className="h-8 w-10 cursor-pointer rounded border border-border bg-transparent p-0.5 disabled:cursor-not-allowed disabled:opacity-50"
+        className="h-10 shrink-0"
         value={HEX_COLOR.test(text) ? text : "#000000"}
-        onChange={(e) => onChange(e.currentTarget.value)}
+        onChange={onChange}
       />
       <Input
         id={id}
-        className="w-28 font-mono"
+        className="w-28 min-w-0 font-mono"
         aria-label={t("{label} hex code", { label })}
         disabled={disabled}
         placeholder="#e3424f"
@@ -1981,7 +2070,7 @@ function ColorControl({
           if (next === "" || HEX_COLOR.test(next)) onChange(next);
         }}
       />
-    </span>
+    </div>
   );
 }
 
@@ -2046,7 +2135,7 @@ function RowsControl({
             <div className="flex items-center justify-between gap-2 px-3 py-1.5">
               <button
                 type="button"
-                className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium text-fg"
+                className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium text-fg max-md:min-h-10"
                 aria-expanded={expanded}
                 disabled={!named}
                 onClick={toggle}

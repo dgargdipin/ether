@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -10,7 +11,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type localPersonalAdapter struct {
@@ -33,9 +37,6 @@ func (l localPersonalAdapter) withApp(ctx context.Context) context.Context {
 }
 
 func personalQueryKinds(q frontend.ItemQuery) (includeFolders, includeVideos bool) {
-	if strings.EqualFold(q.Level, "video") {
-		return false, true
-	}
 	folderExcluded := false
 	videoExcluded := false
 	for _, ex := range q.ExcludedTypes {
@@ -53,6 +54,9 @@ func personalQueryKinds(q frontend.ItemQuery) (includeFolders, includeVideos boo
 				videoExcluded = true
 			}
 		}
+	}
+	if strings.EqualFold(q.Level, "video") {
+		return false, !videoExcluded
 	}
 	if strings.EqualFold(q.Level, "folder") {
 		return !folderExcluded, !videoExcluded
@@ -84,7 +88,7 @@ func personalQueryKinds(q frontend.ItemQuery) (includeFolders, includeVideos boo
 }
 
 func (l localPersonalAdapter) BrowseFolder(ctx context.Context, viewer *core.User, lib core.Library, folderKey core.RatingKey, q frontend.ItemQuery) (core.Page, error) {
-	if l.app == nil || viewer == nil || lib.Source != core.LibraryLocalFolders {
+	if l.app == nil || viewer == nil || !lib.HasFolderSources() {
 		return core.Page{Items: []core.Title{}, TotalExact: true}, nil
 	}
 	svc := l.app.localMediaService()
@@ -115,13 +119,14 @@ func (l localPersonalAdapter) BrowseFolder(ctx context.Context, viewer *core.Use
 	// Personal titles carry no rating, genre or label. The share policy
 	// applies uniformly to the items of each kind, so a denied kind can
 	// be excluded before its index is read.
-	if incFolders {
+	exact := core.ExactListingTotal(ctx)
+	if !exact && incFolders {
 		t := personalFolderTitle(localmedia.PersonalFolder{ID: 1, LibraryID: lib.ID})
-		incFolders = experience.TitleAllowed(surfaceViewerPolicy{app: l.app}, active, &t)
+		incFolders = experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &t)
 	}
-	if incVideos {
+	if !exact && incVideos {
 		t := personalItemTitle(localmedia.PersonalItem{FileID: 1, LibraryID: lib.ID})
-		incVideos = experience.TitleAllowed(surfaceViewerPolicy{app: l.app}, active, &t)
+		incVideos = experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &t)
 	}
 	if !incFolders && !incVideos {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
@@ -145,6 +150,46 @@ func (l localPersonalAdapter) BrowseFolder(ctx context.Context, viewer *core.Use
 	}
 	if q.Watched == nil {
 		read.Favorite = q.Favorite
+	}
+	if exact {
+		read.Query, read.TitleFilters, read.Favorite = q.Filter.Query, q.Filter.TitleFilters, q.Favorite
+		read.Secondary = localmedia.PersonalSecondarySort(q.Sort, q.Desc)
+		if q.Sort == core.SortAdded && q.Desc {
+			read.Secondary = 0
+		}
+		read.Resumable = q.Resumable
+		for kind, typ := range []core.MediaType{core.TypeShow, core.TypeMovie} {
+			base := core.LocalFolderKey(1) - 1
+			if kind == 1 {
+				base = core.LocalKey(1) - 1
+			}
+			key := fmt.Sprintf("(%d+r.entry_id)", base)
+			predicate, bind := l.personalAccessPredicate(active, typ, key)
+			if q.Filter.Type != "" && q.Filter.Type != typ || q.Filter.MaxContentRating != "" || q.Filter.MinContentRating != "" {
+				predicate, bind = "0=1", nil
+			}
+			for _, excluded := range q.Filter.ExcludeKeys {
+				predicate += " AND " + key + "<>?"
+				bind = append(bind, excluded)
+			}
+			runtime := "0"
+			if kind == 1 {
+				runtime = "COALESCE((SELECT f.personal_runtime FROM local_files f WHERE f.id=r.entry_id),0)"
+			}
+			if q.Filter.MinRuntime > 0 {
+				predicate += " AND " + runtime + ">=?"
+				bind = append(bind, q.Filter.MinRuntime.Nanoseconds())
+			}
+			if q.Filter.MaxRuntime > 0 {
+				predicate += " AND " + runtime + "<=?"
+				bind = append(bind, q.Filter.MaxRuntime.Nanoseconds())
+			}
+			for _, excluded := range q.Filter.ExcludeRuntimes {
+				predicate += " AND " + runtime + "<>?"
+				bind = append(bind, excluded.Nanoseconds())
+			}
+			read.Visibility[kind], read.VisibilityArgs[kind] = predicate, bind
+		}
 	}
 	if q.Watched != nil {
 		var keys []core.RatingKey
@@ -369,8 +414,120 @@ func (l localPersonalAdapter) PlayableChildKeys(ctx context.Context, viewer *cor
 	return keys, nil
 }
 
+// PersonalRecentlyAddedRank uses the same personal video membership and
+// modification times as Recent, with viewer restrictions before paging.
+func (l localPersonalAdapter) PersonalRecentlyAddedRank(ctx context.Context, viewer *core.User, lib core.Library) (core.TitleBrowseRank, error) {
+	if l.app.localMediaService() == nil {
+		return core.TitleBrowseRank{}, nil
+	}
+	active, _, err := l.app.authorizePersonalLibrary(l.withApp(ctx), viewer, lib.ID, false, false)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return core.TitleBrowseRank{}, nil
+		}
+		return core.TitleBrowseRank{}, err
+	}
+	key := fmt.Sprintf("(%d+p.file_id)", int64(core.LocalKey(1))-1)
+	predicate, bind := l.personalAccessPredicate(active, core.TypeMovie, key)
+	from := " FROM local_personal p JOIN local_files f ON f.id=p.file_id WHERE p.library_id=? AND (" + predicate + ")"
+	args := append([]any{lib.ID}, bind...)
+	return core.TitleBrowseRank{
+		SQL:  "SELECT " + key + " AS rating_key, NULLIF(p.mtime,0)/1000000000 AS sort_value, lower(p.title) AS sort_title" + from,
+		Args: args, CountSQL: "SELECT COUNT(*)" + from, CountArgs: args,
+	}, nil
+}
+
+func (l localPersonalAdapter) personalAccessPredicate(active *core.User, typ core.MediaType, key string) (string, []any) {
+	// A personal projection has no certification, genre, keyword or
+	// catalogue collection name. Its key can still carry owner labels.
+	if active.MaxContentRating != "" {
+		return "0=1", nil
+	}
+	where := "1=1"
+	var args []any
+	if s := l.app.safety; s != nil {
+		policy := s.ForUser(active)
+		useOwnerTags, useCollections := s.LabelSources()
+		if !useOwnerTags && len(policy.AllowedTags)+len(policy.ExcludedTags) > 0 {
+			return "0=1", nil
+		}
+		share := s.BrowseShareFilter(active, typ)
+		if share.MaxContentRating != "" || share.MinContentRating != "" ||
+			len(share.ContentRatings) > 0 && !slices.ContainsFunc(share.ContentRatings, unratedPersonalShare) ||
+			slices.ContainsFunc(share.ExcludeContentRatings, unratedPersonalShare) {
+			return "0=1", nil
+		}
+		for _, tags := range []struct {
+			values []string
+			deny   bool
+		}{{policy.AllowedTags, false}, {policy.ExcludedTags, true}} {
+			if len(tags.values) == 0 {
+				continue
+			}
+			predicate, bind := sharefilter.OwnerTagMatchSQL([]string{key}, tags.values)
+			if tags.deny {
+				predicate = "NOT (" + predicate + ")"
+			}
+			where += " AND (" + predicate + ")"
+			args = append(args, bind...)
+		}
+		for _, labels := range []struct {
+			values []string
+			deny   bool
+		}{{share.IncludeCollectionNames, false}, {share.ExcludeCollectionNames, true}} {
+			if len(labels.values) == 0 {
+				continue
+			}
+			ownerKey := ""
+			if useCollections {
+				ownerKey = key
+			}
+			var tagKeys []string
+			if useOwnerTags {
+				tagKeys = []string{key}
+			}
+			predicate, bind := sharefilter.CollectionLabelPredicateSQL(store.DialectOf(l.app.db), "''", ownerKey, labels.values, labels.deny, tagKeys...)
+			where += " AND (" + predicate + ")"
+			args = append(args, bind...)
+		}
+	}
+	return where, args
+}
+
+func (l localPersonalAdapter) PersonalRecentTitles(ctx context.Context, viewer *core.User, lib core.Library, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	svc := l.app.localMediaService()
+	if svc == nil {
+		return nil, core.ErrNotAvailable
+	}
+	ctx = l.withApp(ctx)
+	active, _, err := l.app.authorizePersonalLibrary(ctx, viewer, lib.ID, false, false)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		if id, ok := key.LocalFileID(); ok {
+			ids = append(ids, id)
+		}
+	}
+	items, err := svc.PersonalRecentByIDs(core.WithCatalogViewer(ctx, active), lib.ID, ids)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[core.RatingKey]core.Title, len(items))
+	for _, item := range items {
+		title := personalItemTitle(item)
+		result[title.Key] = title
+	}
+	return result, nil
+}
+
+func unratedPersonalShare(value string) bool {
+	return strings.EqualFold(value, "nr") || strings.EqualFold(value, "none")
+}
+
 func (l localPersonalAdapter) Recent(ctx context.Context, viewer *core.User, lib core.Library, limit int) ([]frontend.LatestItem, error) {
-	if l.app == nil || viewer == nil || lib.Source != core.LibraryLocalFolders {
+	if l.app == nil || viewer == nil || !lib.HasFolderSources() {
 		return nil, nil
 	}
 	svc := l.app.localMediaService()
@@ -400,7 +557,7 @@ func (l localPersonalAdapter) Recent(ctx context.Context, viewer *core.User, lib
 }
 
 func (l localPersonalAdapter) Count(ctx context.Context, viewer *core.User, lib core.Library) (int, error) {
-	if l.app == nil || viewer == nil || lib.Source != core.LibraryLocalFolders {
+	if l.app == nil || viewer == nil || !lib.HasFolderSources() {
 		return 0, nil
 	}
 	svc := l.app.localMediaService()
@@ -422,7 +579,23 @@ func (a *App) cachedOrLocalPersonalGet(ctx context.Context, key core.RatingKey) 
 	if a == nil || a.catalog == nil {
 		return nil, core.ErrNotAvailable
 	}
-	return a.catalog.CachedGet(ctx, key)
+	if key.Kind() != core.KindMovie {
+		return a.catalog.CachedGet(ctx, key)
+	}
+	viewer, err := a.cachedTitleViewer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return a.cachedViewerTitle(ctx, viewer, key)
+}
+
+func (a *App) cachedTitleViewer(ctx context.Context) (*core.User, error) {
+	if id := core.CatalogViewerID(ctx); id > 0 && a.users != nil {
+		return reqmemo.Do(ctx, fmt.Sprintf("app:cached-title-viewer:%d", id), func() (*core.User, error) {
+			return a.experienceViewer(ctx, id)
+		})
+	}
+	return nil, nil
 }
 
 func (a *App) cachedOrLocalPersonalGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
@@ -436,8 +609,15 @@ func (a *App) cachedOrLocalPersonalGetMany(ctx context.Context, keys []core.Rati
 	}
 	var out map[core.RatingKey]core.Title
 	if len(catKeys) > 0 && a != nil && a.catalog != nil {
+		var viewer *core.User
 		var err error
-		out, err = a.catalog.CachedGetMany(ctx, catKeys)
+		if slices.ContainsFunc(catKeys, func(key core.RatingKey) bool { return key.Kind() == core.KindMovie }) {
+			viewer, err = a.cachedTitleViewer(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out, err = a.cachedViewerTitles(ctx, viewer, catKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -457,6 +637,10 @@ func (a *App) cachedOrLocalPersonalGetMany(ctx context.Context, keys []core.Rati
 }
 
 func (a *App) personalRecentTitles(ctx context.Context, viewer *core.User, libID core.LibraryID, limit int) ([]core.Title, error) {
+	return a.personalRecentTitlesExcluding(ctx, viewer, libID, limit, nil)
+}
+
+func (a *App) personalRecentTitlesExcluding(ctx context.Context, viewer *core.User, libID core.LibraryID, limit int, excluded []core.RatingKey) ([]core.Title, error) {
 	if a == nil || viewer == nil || libID <= 0 || a.spikeLibrary != nil {
 		return nil, nil
 	}
@@ -465,19 +649,48 @@ func (a *App) personalRecentTitles(ctx context.Context, viewer *core.User, libID
 		return nil, nil
 	}
 	active, _, err := a.authorizePersonalLibrary(ctx, viewer, libID, false, false)
-	if err != nil {
+	if errors.Is(err, core.ErrNotFound) {
 		return nil, nil
 	}
-	items, err := svc.ListRecentPersonal(core.WithCatalogViewer(ctx, active), libID, limit)
+	if err != nil {
+		return nil, err
+	}
+	items, err := svc.ListRecentPersonal(core.WithCatalogViewer(ctx, active), libID, limit, excluded...)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]core.Title, 0, len(items))
 	for i := range items {
 		t := personalItemTitle(items[i])
-		if experience.TitleAllowed(a.safety, active, &t) {
+		if experience.TitleAllowedContext(ctx, a.safety, active, &t) {
 			out = append(out, t)
 		}
+	}
+	return out, nil
+}
+
+func (l localPersonalAdapter) ExportVideos(ctx context.Context, viewer *core.User, lib core.Library, after core.RatingKey, limit int) ([]core.Title, error) {
+	svc := l.app.localMediaService()
+	if svc == nil {
+		return nil, nil
+	}
+	ctx = l.withApp(ctx)
+	active, _, err := l.app.authorizePersonalLibrary(ctx, viewer, lib.ID, false, false)
+	if err != nil {
+		return nil, err
+	}
+	sample := personalItemTitle(localmedia.PersonalItem{FileID: 1, LibraryID: lib.ID})
+	if !experience.TitleAllowedContext(ctx, surfaceViewerPolicy{app: l.app}, active, &sample) {
+		return nil, nil
+	}
+	fileID, _ := after.LocalFileID()
+	items, err := svc.PersonalByFileID(core.WithCatalogViewer(ctx, active), lib.ID, fileID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Title, 0, len(items))
+	for _, item := range items {
+		out = append(out, personalItemTitle(item))
 	}
 	return out, nil
 }

@@ -9,6 +9,17 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
+// RetryPostgresDeadlock reruns a whole transaction once when PostgreSQL
+// confirms it aborted with SQLSTATE 40P01. Each attempt must start its own
+// transaction and finish it before returning. Keep post-commit work outside.
+func RetryPostgresDeadlock(ctx context.Context, apply func(context.Context) error) error {
+	err := apply(ctx)
+	if ctx.Err() != nil || !postgresDeadlock(err) {
+		return err
+	}
+	return apply(ctx)
+}
+
 // RetryWrite runs an idempotent background write until it succeeds, the
 // database rejects it, or its owner ends the drain. Each attempt has its own
 // deadline so an unavailable writer does not hold a connection indefinitely.

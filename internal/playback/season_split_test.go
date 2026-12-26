@@ -192,7 +192,7 @@ func TestManualPickIdentityRejectionDoesNotPoisonRetry(t *testing.T) {
 	if len(h.resolver.excludes) != callsBeforeRetry {
 		t.Fatalf("RetryVersionCopy ran SameTier retry after identity rejection (resolves=%d, want %d)", len(h.resolver.excludes), callsBeforeRetry)
 	}
-	if h.m.isReleaseStale(epKey, "remux-pick") {
+	if h.m.isReleaseStale(t.Context(), epKey, "remux-pick") {
 		t.Fatal("exact manual pick identity rejection marked release stale")
 	}
 
@@ -202,7 +202,7 @@ func TestManualPickIdentityRejectionDoesNotPoisonRetry(t *testing.T) {
 		t.Fatalf("non-exact slot fallback: ps=%+v err=%v", fallbackPS, err)
 	}
 	h.m.Stop(fallbackPS.ID)
-	if h.m.isReleaseStale(epKey, "remux-pick") {
+	if h.m.isReleaseStale(t.Context(), epKey, "remux-pick") {
 		t.Fatal("non-exact slot identity rejection marked release stale (poisoning later tries)")
 	}
 

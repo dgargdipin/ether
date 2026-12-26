@@ -4,14 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/blobcache"
-	"github.com/braedonsaunders/ether/internal/config"
-	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
-	"github.com/braedonsaunders/ether/internal/identity"
+	"image"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,7 +20,13 @@ import (
 	"testing"
 	"time"
 
+	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
+	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/frontendadapter"
@@ -166,6 +170,63 @@ func TestAdapterStreamURLOptionsSourceAndBoundedPartIndex(t *testing.T) {
 	if _, err := fn(ctx, pluginID, viewerID, multiRef, plugins.StreamURLOptions{PartIndex: &two, Source: "epub"}); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("out-of-range partIndex err = %v, want ErrNotFound", err)
 	}
+
+	t.Run("Playback report validates ticket scope and saves resume", func(t *testing.T) {
+		if a.playback == nil || a.state == nil || a.pluginsRT.adapterTickets == nil {
+			t.Skip("playback is unavailable in this fixture")
+		}
+		reportCtx := plugins.WithCallContext(ctx, "/ether/v1/frontend/feed/progress", "")
+		reportURL, err := a.adapterStreamURLOptions(a.pluginsRT.adapterTickets)(reportCtx, pluginID, viewerID, soloRef, plugins.StreamURLOptions{DeviceName: "Sample player"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := core.ParseItemRef(soloRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item, _, err := a.pluginsRT.pluginitems.GetByRef(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		viewer, err := a.users.PolicyUser(ctx, viewerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := reportURL[strings.LastIndex(reportURL, "/")+1:]
+		grant, err := a.pluginsRT.adapterTickets.Redeem(token)
+		if err != nil || grant.DeviceName != "Sample player" {
+			t.Fatalf("grant = %+v, err = %v", grant, err)
+		}
+		track := a.trackRawAdapterTicket(ctx, viewer, grant, token, nil, &frontend.KindMedia{Duration: 40 * time.Minute})
+		if track == nil {
+			t.Fatal("raw ticket was not trackable")
+		}
+		delivery := track()
+		if delivery == nil {
+			t.Fatal("raw session was not available")
+		}
+		delivery.Bytes(50)
+		delivery.Close()
+
+		position := int64(120000)
+		report := plugins.FrontendPlaybackReport{StreamURL: reportURL, ItemRef: multiRef, State: "paused", PositionMS: &position}
+		if err := a.reportAdapterPlayback(reportCtx, pluginID, viewerID, report); !errors.Is(err, plugins.ErrNotFound) {
+			t.Fatalf("report on a different item: %v", err)
+		}
+		report.ItemRef = soloRef
+		otherAdapter := plugins.WithCallContext(ctx, "/ether/v1/frontend/other/progress", "")
+		if err := a.reportAdapterPlayback(otherAdapter, pluginID, viewerID, report); !errors.Is(err, plugins.ErrNotFound) {
+			t.Fatalf("report from a different adapter: %v", err)
+		}
+		if err := a.reportAdapterPlayback(reportCtx, pluginID, viewerID, report); err != nil {
+			t.Fatal(err)
+		}
+		status, err := a.state.Get(ctx, viewerID, item.Key)
+		if err != nil || status.ViewOffset != 2*time.Minute {
+			t.Fatalf("resume = %+v, err = %v", status, err)
+		}
+	})
+
 }
 
 // Exercise the real controller, registry, listener owner and HTTP mux across
@@ -780,6 +841,7 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 			Enabled:            true,
 			PublishedAddresses: []string{"https://pub.example.com/ether/"},
 		}
+		c.Frontends[string(frontendadapter.AdapterID(pluginID, "logos"))] = config.Frontend{Enabled: true}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -796,6 +858,7 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	    "summary": "Origin and absolute stream URL test",
 	    "runtime": { "kind": "hosted", "entry": "dist/plugin.js" },
 	    "capabilities": ["catalog_provider", "frontend_adapter"],
+	    "permissions": { "storage": "durable" },
 	    "contributes": {
 	      "mediaKinds": [{
 	        "key": "video",
@@ -812,11 +875,22 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	        "protocolHint": "custom",
 	        "auth": "none_lan",
 	        "libraries": ["video"]
+	      }, {
+	        "key": "logos",
+	        "label": "Logos",
+	        "pathPrefix": "/logos",
+	        "protocolHint": "custom",
+	        "auth": "none_lan"
 	      }]
 	    }
 	  }
 	}`)
 	itemRef := core.NewItemRef(pluginID, "video", "clip-1").String()
+	var directoryPNG bytes.Buffer
+	if err := png.Encode(&directoryPNG, image.NewRGBA(image.Rect(0, 0, 3, 3))); err != nil {
+		t.Fatal(err)
+	}
+	directoryRef := fmt.Sprintf("blob:%x", sha256.Sum256(directoryPNG.Bytes()))
 	script := []byte(fmt.Sprintf(`function handle(req) {
 	  if (req.path === "/ether/health") return { status: 200, body: { status: "ok" } };
 	  if (req.path === "/ether/configure") return { status: 200, body: { errors: {} } };
@@ -826,13 +900,16 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	      headers: { "Content-Type": "application/json" },
 	      body: {
 	        origin: (req.headers && req.headers["X-Ether-Origin"]) || "",
+	        revision: req.hostApiVersion,
 	        rel: ether.frontend.streamURL(%q).url,
-	        abs: ether.frontend.streamURL(%q, { absolute: true }).url
+	        abs: ether.frontend.streamURL(%q, { absolute: true }).url,
+	        artwork: ether.frontend.artURL(%q, { role: "poster", absolute: true }).url,
+	        directory: ether.frontend.artURL({ blobRef: %q, absolute: true }).url
 	      }
 	    };
 	  }
 	  return { status: 404, body: { error: { code: "not_found", message: "not found" } } };
-	}`, itemRef, itemRef))
+	}`, itemRef, itemRef, itemRef, directoryRef))
 
 	preview, err := a.pluginsRT.mgr.PreviewInstall(ctx, plugins.Source{
 		Kind:     "studio",
@@ -853,10 +930,52 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	if _, err := a.pluginsRT.pluginitems.UpsertKind(ctx, pluginID, lib.ID, rec.Manifest.Ether.Contributes.MediaKinds[0], false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, pluginID, "video", []core.KindItem{
-		{ID: "clip-1", Level: "video", Title: "Clip 1", Playable: true},
-	}); err != nil {
+	var artworkPNG bytes.Buffer
+	if err := png.Encode(&artworkPNG, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 		t.Fatal(err)
+	}
+	blob, err := a.pluginsRT.mgr.HostFor(pluginID).CachePut(ctx, lib.Key, "cover", bytes.NewReader(artworkPNG.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref, err := a.pluginsRT.mgr.HostFor(pluginID).CachePut(ctx, lib.Key, "directory", bytes.NewReader(directoryPNG.Bytes())); err != nil || ref != directoryRef {
+		t.Fatalf("cache directory artwork: ref=%q err=%v", ref, err)
+	}
+	item := core.KindItem{ID: "clip-1", Level: "video", Title: "Clip 1", Playable: true,
+		Art: []core.KindArtRef{{Role: "poster", BlobRef: blob, Width: 2, Height: 2}},
+	}
+	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, pluginID, "video", []core.KindItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	stored, _, err := a.pluginsRT.pluginitems.GetByExternal(ctx, pluginID, "video", item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := a.users.PolicyUser(ctx, viewerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artSource := artworkservice.Source{
+		PluginItem: a.sharedPluginArtworkItem, PluginArtworkURL: a.readPluginArtworkURL,
+	}
+	artReq := frontend.ArtworkRequest{Viewer: viewer, Item: stored.Key}
+	descriptors, _, err := artSource.List(ctx, artReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poster := slices.IndexFunc(descriptors, func(img frontend.Image) bool { return img.Kind == frontend.ImagePoster })
+	if poster < 0 {
+		t.Fatal("shared plugin artwork did not project a poster")
+	}
+	for _, img := range []frontend.Image{descriptors[poster], {Kind: frontend.ImagePoster, Path: stored.Art[0].ProjectedPath()}} {
+		data, ct, err := artSource.Read(ctx, artReq, img, frontend.ArtworkTransform{})
+		if err != nil || ct != "image/png" || !bytes.Equal(data, artworkPNG.Bytes()) {
+			t.Fatalf("shared poster bytes=%d type=%q error=%v", len(data), ct, err)
+		}
+	}
+	foreign := frontend.Image{Kind: frontend.ImagePoster, Path: core.KindArtworkBlobPrefix + "blob:" + strings.Repeat("1", 64)}
+	if _, _, err := artSource.Read(ctx, artReq, foreign, frontend.ArtworkTransform{}); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("non-member art reference: %v", err)
 	}
 
 	mgr := adapterManager{Manager: a.pluginsRT.mgr, app: a}
@@ -882,9 +1001,12 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	}
 
 	type playReply struct {
-		Origin string `json:"origin"`
-		Rel    string `json:"rel"`
-		Abs    string `json:"abs"`
+		Origin    string `json:"origin"`
+		Revision  int    `json:"revision"`
+		Rel       string `json:"rel"`
+		Abs       string `json:"abs"`
+		Artwork   string `json:"artwork"`
+		Directory string `json:"directory"`
 	}
 	call := func(req *http.Request) playReply {
 		t.Helper()
@@ -923,6 +1045,134 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 		t.Fatalf("redeem trusted ticket = %+v, err = %v", grant, err)
 	}
 
+	artPrefix := "/kodi" + frontendadapter.AdapterArtworkPath
+	artPath := strings.TrimPrefix(got.Artwork, "https://media.example.com/sub")
+	if !strings.HasPrefix(artPath, artPrefix) {
+		t.Fatal("artwork URL did not preserve trusted origin")
+	}
+	if got.Revision != 3 {
+		t.Fatalf("host API revision = %d, want 3", got.Revision)
+	}
+	if route := traceRoute("kodi", artPath); strings.Contains(route, "ea1_") {
+		t.Fatal("trace route exposed the artwork ticket")
+	}
+	if route := routeShape(artPrefix + strings.Repeat("a", 48)); route != "/:adapter/.ether-art/:ticket" {
+		t.Fatal("performance log route exposed artwork credentials")
+	}
+	getArt := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.RemoteAddr = "203.0.113.20:1234"
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, req)
+		return w
+	}
+	directoryPath := strings.TrimPrefix(got.Directory, "https://media.example.com/sub")
+	if w := getArt(http.MethodGet, directoryPath); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), directoryPNG.Bytes()) {
+		t.Fatalf("directory artwork: code=%d headers=%v", w.Code, w.Header())
+	}
+	args, err := json.Marshal([]any{"", "directory", map[string]any{"bodyBase64": directoryPNG.Bytes()}, map[string]any{"durable": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	durableJSON, err := plugins.CallDataHost(ctx, a.pluginsRT.mgr.HostFor(pluginID), "cache.put", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var durable struct {
+		Blob string `json:"blob"`
+	}
+	if err := json.Unmarshal(durableJSON, &durable); err != nil || !strings.HasPrefix(durable.Blob, blobcache.DurableRefPrefix) {
+		t.Fatalf("durable directory fixture = %s, %v", durableJSON, err)
+	}
+	adapterCtx := plugins.WithCallContext(ctx, "/ether/v1/frontend/kodi/play", "")
+	durablePath, err := a.adapterArtURL(a.pluginsRT.adapterTickets)(adapterCtx, pluginID, viewerID, "", plugins.ArtURLOptions{BlobRef: durable.Blob})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := getArt(http.MethodGet, durablePath); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), directoryPNG.Bytes()) {
+		t.Fatalf("durable directory artwork: code=%d headers=%v", w.Code, w.Header())
+	}
+	if err := a.libraries.SetPresentAndOverrides(ctx, lib.ID, lib.Present, core.PresentationOverrides{
+		Adapters: map[string]bool{adapterID: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := getArt(http.MethodGet, durablePath); w.Code != http.StatusNotFound {
+		t.Fatalf("durable artwork after last-library loss: %d", w.Code)
+	}
+	if _, err := a.adapterArtURL(a.pluginsRT.adapterTickets)(adapterCtx, pluginID, viewerID, "", plugins.ArtURLOptions{BlobRef: durable.Blob}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("mint after last-library loss: %v", err)
+	}
+	logosCtx := plugins.WithCallContext(ctx, "/ether/v1/frontend/logos/header", "")
+	logoPath, err := a.adapterArtURL(a.pluginsRT.adapterTickets)(logosCtx, pluginID, viewerID, "", plugins.ArtURLOptions{BlobRef: durable.Blob})
+	if err != nil {
+		t.Fatalf("mint in adapter without declared libraries: %v", err)
+	}
+	logoRecorder := httptest.NewRecorder()
+	mgr.ServeAdapterArtwork(logoRecorder, httptest.NewRequest(http.MethodGet, logoPath, nil), pluginID, "logos", "/logos", nil)
+	if logoRecorder.Code != http.StatusOK || !bytes.Equal(logoRecorder.Body.Bytes(), directoryPNG.Bytes()) {
+		t.Fatalf("durable artwork in adapter without declared libraries: %d", logoRecorder.Code)
+	}
+	if err := a.libraries.SetPresentAndOverrides(ctx, lib.ID, lib.Present, core.PresentationOverrides{}); err != nil {
+		t.Fatal(err)
+	}
+	if w := getArt(http.MethodGet, durablePath); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), directoryPNG.Bytes()) {
+		t.Fatalf("durable artwork after access was restored: %d", w.Code)
+	}
+	if err := a.pluginsRT.mgr.HostFor(pluginID).CacheDelete(ctx, durable.Blob); err != nil {
+		t.Fatal(err)
+	}
+	if w := getArt(http.MethodGet, durablePath); w.Code != http.StatusNotFound {
+		t.Fatalf("deleted durable artwork: %d", w.Code)
+	}
+	var foreignPNG bytes.Buffer
+	if err := png.Encode(&foreignPNG, image.NewRGBA(image.Rect(0, 0, 4, 4))); err != nil {
+		t.Fatal(err)
+	}
+	foreignNS := a.pluginsRT.blobcache.Namespace("foreign-directory-art", blobcache.Quota{})
+	foreignRef, err := foreignNS.Put(ctx, "foreign", bytes.NewReader(foreignPNG.Bytes()), int64(foreignPNG.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.adapterDirectoryArtwork(ctx, pluginID, adapterKey, "/kodi", viewerID, string(foreignRef)); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("directory artwork from foreign namespace accepted: %v", err)
+	}
+	grant, err := a.pluginsRT.adapterTickets.RedeemArtwork(strings.TrimPrefix(directoryPath, artPrefix), pluginID, adapterKey, "/kodi")
+	if err != nil || grant.ItemRef != "" || grant.Artwork.BlobRef != directoryRef || grant.ViewerID != viewerID || grant.LibraryID != lib.ID {
+		t.Fatalf("directory grant = %+v, %v", grant, err)
+	}
+	grant.Artwork.Revision = strings.Repeat("0", 64)
+	token, err := a.pluginsRT.adapterTickets.IssueArtwork(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := getArt(http.MethodGet, artPrefix+token); w.Code != http.StatusNotFound {
+		t.Fatalf("directory artwork with a changed revision: %d", w.Code)
+	}
+	imageResp := getArt(http.MethodGet, artPath)
+	if imageResp.Code != http.StatusOK || !bytes.Equal(imageResp.Body.Bytes(), artworkPNG.Bytes()) ||
+		imageResp.Header().Get("Content-Type") != "image/png" || imageResp.Header().Get("Cache-Control") != "private, no-store" ||
+		imageResp.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("artwork response: code=%d headers=%v", imageResp.Code, imageResp.Header())
+	}
+	if w := getArt(http.MethodHead, artPath); w.Code != http.StatusOK || w.Body.Len() != 0 {
+		t.Fatalf("artwork HEAD: code=%d body=%d", w.Code, w.Body.Len())
+	}
+	if w := getArt(http.MethodGet, artPath+"?role=thumb"); w.Code != http.StatusNotFound {
+		t.Fatalf("artwork accepted caller-specified arguments: %d", w.Code)
+	}
+	item.Art[0].Width = 3
+	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, pluginID, "video", []core.KindItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	item.Art[0].Width = 2
+	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, pluginID, "video", []core.KindItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	if w := getArt(http.MethodGet, artPath); w.Code != http.StatusNotFound {
+		t.Fatalf("artwork accepted a replaced and restored entry: %d", w.Code)
+	}
+
 	// 2. Untrusted spoof: ignores X-Forwarded-* and strips inbound X-Ether-Origin.
 	spoofReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.20:32450/kodi/play", nil)
 	spoofReq.RemoteAddr = "203.0.113.9:55000"
@@ -949,5 +1199,17 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	}
 	if wantPrefix := "https://pub.example.com/ether" + mediaPrefix; !strings.HasPrefix(got.Abs, wantPrefix) {
 		t.Fatalf("published fallback streamURL = %q, want prefix %q", got.Abs, wantPrefix)
+	}
+	artPath = strings.TrimPrefix(got.Artwork, "https://pub.example.com/ether")
+	if err := a.libraries.SetPresentAndOverrides(ctx, lib.ID, lib.Present, core.PresentationOverrides{
+		Adapters: map[string]bool{adapterID: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := getArt(http.MethodGet, artPath); w.Code != http.StatusNotFound {
+		t.Fatalf("revoked adapter library artwork: %d", w.Code)
+	}
+	if w := getArt(http.MethodGet, directoryPath); w.Code != http.StatusNotFound {
+		t.Fatalf("revoked adapter library directory artwork: %d", w.Code)
 	}
 }

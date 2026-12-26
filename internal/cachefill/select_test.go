@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,19 @@ func (c *selectionCatalog) Browse(_ context.Context, q core.BrowseQuery) (core.P
 	for _, t := range c.items {
 		if t.Type == q.Filter.Type {
 			v = append(v, t)
+		}
+	}
+	if q.AfterKey != 0 {
+		found := false
+		for i, t := range v {
+			if t.Key == q.AfterKey {
+				q.Offset = i + 1
+				found = true
+				break
+			}
+		}
+		if !found {
+			return core.Page{}, core.ErrSeekUnavailable
 		}
 	}
 	if q.Offset >= len(v) {
@@ -94,10 +108,11 @@ func series(cat *selectionCatalog, id int64, pop float64, now time.Time) core.Ti
 func completed(w *watchFake, user int64, k core.RatingKey, at time.Time) {
 	w.history[user] = append(w.history[user], core.HistoryEntry{Key: k, ViewedAt: at, Completed: true})
 }
-func TestBlendBalancesPopularityWithRecentHouseholdFrequency(t *testing.T) {
+func TestCatalogueModesRankHouseholdFirstAtAnyInfluence(t *testing.T) {
 	m, c, cat, w, now := selectionHarness(t)
 	popular, favourite := movie(1, 1000, now), movie(2, 3, now)
 	cat.items = []core.Title{popular, favourite}
+	c.PreloadSource = "popular"
 	for u := int64(1); u <= 2; u++ {
 		for d := 0; d < 8; d++ {
 			completed(w, u, favourite.Key, now.Add(-time.Duration(d)*24*time.Hour))
@@ -113,15 +128,15 @@ func TestBlendBalancesPopularityWithRecentHouseholdFrequency(t *testing.T) {
 	zero := 0
 	c.PreloadHouseholdWeight = &zero
 	plan, err = m.selectCandidates(context.Background(), *c, 10)
-	if err != nil || plan.Candidates[0].Title.Key != popular.Key {
-		t.Fatal("zero household weight ignored", err, plan)
+	if err != nil || plan.Candidates[0].Title.Key != favourite.Key {
+		t.Fatal("zero influence displaced a household title", err, plan)
 	}
 	hundred := 100
 	c.PreloadHouseholdWeight = &hundred
-	c.PreloadSource = "popular"
-	plan, _ = m.selectCandidates(context.Background(), *c, 10)
-	if plan.Candidates[0].Title.Key != popular.Key {
-		t.Fatal("explicit popularity mode ignored")
+	c.PreloadSource = "recent"
+	plan, err = m.selectCandidates(context.Background(), *c, 10)
+	if err != nil || len(plan.Candidates) != 2 || plan.Candidates[0].Title.Key != favourite.Key {
+		t.Fatalf("recent releases displaced a household title: %+v %v", plan, err)
 	}
 }
 func TestFrequencyCountsCompletionsOnceAndDecaysOldViewing(t *testing.T) {
@@ -158,21 +173,35 @@ func TestFrequencyCountsCompletionsOnceAndDecaysOldViewing(t *testing.T) {
 		t.Fatal("household breadth missing")
 	}
 }
-func TestNoHistoryFallsBackToCatalogueAndGenreAffinityFindsUnseenTitles(t *testing.T) {
+func TestHouseholdDefaultExcludesUnseenTitlesEvenWithGenreAffinity(t *testing.T) {
 	m, c, cat, w, now := selectionHarness(t)
 	a, b, d := movie(1, 100, now), movie(2, 20, now), movie(3, 20, now)
 	a.Genres = []string{"Drama"}
 	b.Genres = []string{"Drama"}
 	d.Genres = []string{"Horror"}
 	cat.items = []core.Title{a, b, d}
+	c.PreloadSource = ""
+	w.history = nil
 	plan, err := m.selectCandidates(context.Background(), *c, 10)
-	if err != nil || plan.Candidates[0].Title.Key != a.Key {
-		t.Fatal("cold household broke catalogue fallback", err)
+	if err != nil || len(plan.Candidates) != 0 {
+		t.Fatalf("fresh household selected catalogue titles: %+v %v", plan, err)
 	}
-	completed(w, 1, a.Key, now.Add(-time.Hour))
-	plan, _ = m.selectCandidates(context.Background(), *c, 10)
-	if plan.Candidates[1].Title.Key != b.Key || !strings.Contains(plan.Candidates[1].Reason, "genre") {
-		t.Fatal("unseen affinity missing", plan)
+	c.KeepWarmTitles = []core.RatingKey{d.Key}
+	plan, err = m.selectCandidates(context.Background(), *c, 10)
+	if err != nil || len(plan.Candidates) != 1 || plan.Candidates[0].Key != d.Key {
+		t.Fatalf("fresh household lost owner pin: %+v %v", plan, err)
+	}
+	c.KeepWarmTitles = nil
+	w.history = map[int64][]core.HistoryEntry{1: {{Key: a.Key, ViewedAt: now}}}
+	completed(w, 1, d.Key, now.Add(-time.Hour))
+	plan, err = m.selectCandidates(context.Background(), *c, 10)
+	if err != nil || len(plan.Candidates) != 2 || plan.Candidates[0].Key != d.Key || plan.Candidates[1].Key != a.Key {
+		t.Fatalf("household mode did not select just the watched and started titles: %+v %v", plan, err)
+	}
+	c.PreloadSource = "popular"
+	plan, err = m.selectCandidates(context.Background(), *c, 10)
+	if err != nil || len(plan.Candidates) != 3 || plan.Candidates[2].Key != b.Key {
+		t.Fatalf("catalogue mode did not include unseen titles: %+v %v", plan, err)
 	}
 }
 func TestTVWindowMergesViewersResumesAndCrossesSeasonBoundary(t *testing.T) {
@@ -208,6 +237,7 @@ func TestPopularNewShowPreloadsOpeningAndTVOnlyExcludesMovies(t *testing.T) {
 	m, c, cat, _, now := selectionHarness(t)
 	series(cat, 10, 100, now)
 	cat.items = append(cat.items, movie(1, 1000, now))
+	c.PreloadSource = "popular"
 	c.PreloadContent = "tv"
 	c.PreloadMaxTitles = 2
 	if err := m.pass(context.Background()); err != nil {
@@ -234,6 +264,7 @@ func TestPopularNewShowPreloadsOpeningAndTVOnlyExcludesMovies(t *testing.T) {
 func TestEpisodeShelfSlidesWithoutDeletingOldBytes(t *testing.T) {
 	m, c, cat, w, now := selectionHarness(t)
 	series(cat, 10, 100, now)
+	c.PreloadSource = "popular"
 	c.PreloadContent = "tv"
 	c.PreloadMaxTitles = 10
 	c.PreloadEpisodesAhead = 2
@@ -270,6 +301,7 @@ func TestEpisodeShelfSlidesWithoutDeletingOldBytes(t *testing.T) {
 func TestHouseholdFailureDoesNotRotateExistingShelf(t *testing.T) {
 	m, c, cat, w, now := selectionHarness(t)
 	cat.items = []core.Title{movie(1, 100, now)}
+	completed(w, 1, cat.items[0].Key, now)
 	if err := m.pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +317,7 @@ func TestHouseholdFailureDoesNotRotateExistingShelf(t *testing.T) {
 
 // Priority is lexicographic, including eviction under a tight byte allocation:
 // neither an owner blend weight of zero nor extreme popularity can outrank
-// continuation or a pin, and idle viewers never start catalogue work.
+// continuation or a pin, and the household mode never starts catalogue work.
 func TestWarmPriorityUnderTightBudget(t *testing.T) {
 	m, c, cat, w, now := selectionHarness(t)
 	show := series(cat, 10, 0.01, now)
@@ -379,6 +411,7 @@ func TestWarmPriorityUnderTightBudget(t *testing.T) {
 	}
 	w.history = nil
 	w.progress = nil
+	c.PreloadSource = ""
 	c.SpeculativeWarming = "on"
 	plan, err = m.selectCandidates(context.Background(), *c, 10)
 	if err != nil || len(plan.Candidates) != 1 || plan.Candidates[0].Key != pinned.Key {
@@ -388,5 +421,33 @@ func TestWarmPriorityUnderTightBudget(t *testing.T) {
 	plan, err = m.selectCandidates(context.Background(), *c, 10)
 	if err != nil || len(plan.Candidates) != 0 {
 		t.Fatalf("empty household did work: %+v %v", plan, err)
+	}
+}
+
+func TestCataloguePagesGrowShelfAcrossRestart(t *testing.T) {
+	m, c, cat, w, now := selectionHarness(t)
+	c.PreloadSource = "popular"
+	c.PreloadContent = "movies"
+	c.PreloadMaxTitles = 20
+	c.PreloadBudgetBytes = 768 << 20
+	w.history = nil
+	for i := int64(1); i <= 17; i++ {
+		cat.items = append(cat.items, movie(i, float64(20-i), now))
+	}
+	if err := m.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Status().Ready; got != 12 {
+		t.Fatalf("initial page filled %d titles, want 12", got)
+	}
+	reopened, err := New(filepath.Dir(m.path), m.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.Status().Ready; got != 17 {
+		t.Fatalf("second page filled %d total titles, want 17", got)
 	}
 }

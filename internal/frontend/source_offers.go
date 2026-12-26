@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -18,6 +19,20 @@ type SourceOfferTarget struct {
 	LogicalAuto  bool
 	DetailSource string
 	ETag         string
+	// EstimatedAudio lists the audio languages shown for an unprobed version,
+	// comma-separated in the order shown (EstimatedAudioLanguages). A client's
+	// audio position on this offer indexes this list, never the file's tracks.
+	// It is a string so targets stay comparable.
+	EstimatedAudio string `json:",omitempty"`
+}
+
+// AudioLanguageAt returns the language shown at a zero-based position of an
+// unprobed version's audio list, or "" when the position names none.
+func (t SourceOfferTarget) AudioLanguageAt(position int) string {
+	if languages := strings.Split(t.EstimatedAudio, ","); position >= 0 && position < len(languages) {
+		return languages[position]
+	}
+	return ""
 }
 
 type SourceOffer struct {
@@ -26,11 +41,30 @@ type SourceOffer struct {
 	Target    SourceOfferTarget
 }
 
-// SourceOffers maps scoped selectors to bounded, expiring numeric protocol IDs.
+// SourceOffers maps scoped selectors to opaque, expiring protocol IDs.
 // IDs are never credentials and must be resolved under current viewer policy.
 type SourceOffers interface {
 	Issue(context.Context, VersionScope, SourceOfferTarget) (SourceOffer, error)
 	IssueBatch(context.Context, VersionScope, []SourceOfferTarget) ([]SourceOffer, error)
 	Resolve(context.Context, VersionScope, string) (SourceOffer, error)
 	Revoke(context.Context, VersionScope, string) error
+}
+
+// ListedSourceOffers filters one published version menu and issues offers
+// using the same authorization result for both operations.
+type ListedSourceOffers interface {
+	IssueListedSourceOffers(context.Context, VersionScope, RatingKey, []Version) ([]Version, []SourceOffer, error)
+}
+
+type legacySourceOffersKey struct{}
+
+// WithLegacySourceOffers preserves numeric IDs for clients that cannot send
+// an opaque file ID back when starting playback.
+func WithLegacySourceOffers(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacySourceOffersKey{}, true)
+}
+
+func LegacySourceOffers(ctx context.Context) bool {
+	legacy, _ := ctx.Value(legacySourceOffersKey{}).(bool)
+	return legacy
 }

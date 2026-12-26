@@ -20,7 +20,7 @@ func TestCanonicalOriginalSeriesNameWithoutReportedIDs(t *testing.T) {
 	} {
 		r := rel("r", tt.name, 1500)
 		r.Info = releaseparse.Parse(r.Name)
-		if got := s.rejectReason(r, title, searchRequestFor(title), profile, cfg.Resolver, webCaps(), nil, false); got != tt.want {
+		if got := s.rejectReason(t.Context(), r, title, searchRequestFor(title), profile, cfg.Resolver, webCaps(), nil, false); got != tt.want {
 			t.Fatalf("%s: %q, want %q", tt.name, got, tt.want)
 		}
 	}

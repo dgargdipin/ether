@@ -83,11 +83,20 @@ func TestTrimDropsHotSegmentsBeforeReacquire(t *testing.T) {
 	srcA := openSource(t, e, "a", docA)
 	digestA := srcA.(*source).rel.digest
 	_ = srcA.Close()
+	// Open can return as soon as the article is decoded. Join its flight,
+	// which still owns a release reference through cache publication.
+	e.wg.Wait()
 	relB, err := e.acquire(docB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.release(relB)
+	e.mu.Lock()
+	stillRetained := e.releases[digestA] != nil
+	e.mu.Unlock()
+	if stillRetained {
+		t.Fatal("release A was not trimmed")
+	}
 	e.hot.mu.Lock()
 	defer e.hot.mu.Unlock()
 	for k := range e.hot.items {
@@ -95,6 +104,55 @@ func TestTrimDropsHotSegmentsBeforeReacquire(t *testing.T) {
 			t.Fatalf("hot segment %d of the trimmed release still cached after acquire returned", k.seg)
 		}
 	}
+}
+
+func TestTrimClosesCachePublicationForOldRelease(t *testing.T) {
+	f := newFakeFetcher()
+	cache := &memSegmentCache{}
+	e := newTestEngine(t, f, cache, Options{MaxReleases: 1})
+	docA := post(t, f, 1000, postFile{name: "a.mkv", data: mkvBytes(41, 5000)})
+	docB := post(t, f, 1000, postFile{name: "b.mkv", data: mkvBytes(42, 5000)})
+	acquire := func(doc []byte, id string) *release {
+		t.Helper()
+		rel, err := e.acquire(doc, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rel
+	}
+
+	old := acquire(docA, "a")
+	other := func() *release {
+		if !e.beginCacheWrite(old, "a") {
+			t.Fatal("disk write refused for the current release")
+		}
+		defer e.endCacheWrite(old, "a")
+		e.release(old)
+
+		rel := acquire(docB, "b")
+		e.mu.Lock()
+		retained := e.releases[old.digest] != nil
+		e.mu.Unlock()
+		if !retained {
+			t.Fatal("release trimmed with a disk write in progress")
+		}
+		return rel
+	}()
+	e.release(other)
+
+	fresh := acquire(docA, "a")
+	defer e.release(fresh)
+	if fresh == old {
+		t.Fatal("release was not rebuilt after the writer finished")
+	}
+	if e.beginCacheWrite(old, "a") {
+		e.endCacheWrite(old, "a")
+		t.Fatal("disk write admitted for a trimmed release")
+	}
+	if !e.beginCacheWrite(fresh, "a") {
+		t.Fatal("disk write refused for the rebuilt release")
+	}
+	e.endCacheWrite(fresh, "a")
 }
 
 // TestHotHitTeachesFreshReleaseIndex checks that a rebuilt release learns

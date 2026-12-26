@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 )
 
 // Silo's pinned upstream spec predates Ether's additive live playback policy.
@@ -14,6 +15,9 @@ var siloLivePolicy json.RawMessage
 
 // Extend adds Ether's protocol fields after the upstream checksum is verified.
 func Extend(protocol string, data []byte) ([]byte, error) {
+	if protocol == "jellyfin" {
+		return extendJellyfinMediaFolders(data)
+	}
 	if protocol != "silo" {
 		return data, nil
 	}
@@ -66,4 +70,47 @@ func Extend(protocol string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(doc)
+}
+
+// MediaFolders exposes the same roots as VirtualFolders in Ether. Keep the
+// extra field scoped to this response; other BaseItemDto responses are strict.
+func extendJellyfinMediaFolders(data []byte) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	schemas := specObject(doc, "components", "schemas")
+	itemProperties := specObject(schemas, "BaseItemDto", "properties")
+	resultProperties := specObject(schemas, "BaseItemDtoQueryResult", "properties")
+	resultItems := specObject(resultProperties, "Items")
+	content := specObject(doc, "paths", "/Library/MediaFolders", "get", "responses", "200", "content")
+	if itemProperties == nil || resultItems == nil || len(content) == 0 {
+		return nil, fmt.Errorf("missing Jellyfin MediaFolders response schema")
+	}
+	itemProperties = maps.Clone(itemProperties)
+	itemProperties["Locations"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+	item := maps.Clone(specObject(schemas, "BaseItemDto"))
+	item["properties"] = itemProperties
+
+	resultItems = maps.Clone(resultItems)
+	resultItems["items"] = item
+	resultProperties = maps.Clone(resultProperties)
+	resultProperties["Items"] = resultItems
+	result := maps.Clone(specObject(schemas, "BaseItemDtoQueryResult"))
+	result["properties"] = resultProperties
+	for mediaType := range content {
+		media := specObject(content, mediaType)
+		if media == nil {
+			return nil, fmt.Errorf("invalid Jellyfin MediaFolders response for %q", mediaType)
+		}
+		media["schema"] = result
+	}
+	return json.Marshal(doc)
+}
+
+func specObject(object map[string]any, keys ...string) map[string]any {
+	for _, key := range keys {
+		object, _ = object[key].(map[string]any)
+	}
+	return object
 }

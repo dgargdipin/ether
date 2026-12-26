@@ -116,7 +116,7 @@ func (a *App) pluginKindVersions(ctx context.Context, viewer *core.Viewer, key c
 // kindAccept lists the retrieval patterns the transcode bridge can turn into
 // bytes. "direct" is excluded: a redirect cannot be probed or encoded, so a
 // kind source must be a real stream.
-var kindAccept = []string{"range", "download", "container", "release"}
+var kindAccept = []string{"range", "download", "container", "release", "file"}
 
 // kindSourceFunc is the broker's KindSource dep: it authorizes and projects a
 // plugin kind item or personal local-file item and hands back an opener for its
@@ -344,6 +344,23 @@ type kindMediaSource struct {
 
 func (k *kindMediaSource) StoredMedia() *core.MediaInfo { return k.media.StoredMedia }
 
+func (k *kindMediaSource) VerifiedPluginAudio() *core.MediaInfo {
+	if src, ok := k.inner.(interface{ VerifiedPluginAudio() *core.MediaInfo }); ok {
+		return src.VerifiedPluginAudio()
+	}
+	if src, ok := k.media.ReaderAt.(kindstream.ByteSource); ok {
+		return kindstream.VerifiedPluginAudio(src)
+	}
+	return nil
+}
+
+func (k *kindMediaSource) ProbePluginFLAC(ctx context.Context) *core.MediaInfo {
+	if src, ok := k.media.ReaderAt.(kindstream.ByteSource); ok {
+		return kindstream.ProbePluginFLAC(ctx, src, k.media.Duration)
+	}
+	return nil
+}
+
 func (k *kindMediaSource) ReadAt(p []byte, off int64) (int, error) { return k.media.ReadAt(p, off) }
 func (k *kindMediaSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if cr, ok := k.inner.(core.ContextReaderAt); ok {
@@ -351,6 +368,11 @@ func (k *kindMediaSource) ReadAtContext(ctx context.Context, p []byte, off int64
 	}
 	if cr, ok := k.media.ReaderAt.(core.ContextReaderAt); ok {
 		return cr.ReadAtContext(ctx, p, off)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
 	return k.media.ReadAt(p, off)
 }
@@ -360,6 +382,11 @@ func (k *kindMediaSource) ReadMetadataAtContext(ctx context.Context, p []byte, o
 	}
 	return k.ReadAtContext(ctx, p, off)
 }
+func (k *kindMediaSource) NeedsEncoderWarmBuffer() bool {
+	_, prefetchedBySource := k.inner.(core.PrefetchReaderAt)
+	return !prefetchedBySource
+}
+
 func (k *kindMediaSource) ReadAtPrefetchContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if pr, ok := k.inner.(core.PrefetchReaderAt); ok {
 		return pr.ReadAtPrefetchContext(ctx, p, off)
@@ -388,6 +415,15 @@ func (k *kindMediaSource) SetPlaybackRate(bytesPerSecond int64) {
 		ps.SetPlaybackRate(bytesPerSecond)
 	}
 }
+func (k *kindMediaSource) SetReadAheadLead(position, n int64) bool {
+	ls, ok := k.inner.(core.ReadAheadLeadSetter)
+	return ok && ls.SetReadAheadLead(position, n)
+}
+func (k *kindMediaSource) DrivingReadAhead(playID string, position, n int64) bool {
+	ls, ok := k.inner.(core.ReadAheadLeadSetter)
+	return ok && ls.DrivingReadAhead(playID, position, n)
+}
+
 func (k *kindMediaSource) SetDamageHandler(handler func(int64, int64) bool) {
 	if dr, ok := k.inner.(core.DamageReporter); ok {
 		dr.SetDamageHandler(handler)

@@ -10,14 +10,30 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Public IP literals used to be covered by the manifest alone. They now need
 // an exact local-host entry. Migrate only public literals: declarations never
 // conferred permission to dial a private address without a separate grant.
-func migrateDeclaredPublicIPGrants(ctx context.Context, tx *sql.Tx) error {
+const publicIPGrantsBackfill = "plugins_public_ip_grants_backfill"
+
+func publicIPGrantsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	r, err := store.NextKeyRange(ctx, tx, "plugins_installed", "i", "id", cursor, 64)
+	if err != nil {
+		return "", false, err
+	}
+	if err := migrateDeclaredPublicIPGrants(ctx, tx, r.Where, r.Args); err != nil {
+		return "", false, err
+	}
+	return r.Next, r.Last, nil
+}
+
+// migrateDeclaredPublicIPGrants keeps the public IP literals declared by the
+// installed plugins i that match where.
+func migrateDeclaredPublicIPGrants(ctx context.Context, tx *sql.Tx, where string, args []any) error {
 	rows, err := tx.QueryContext(ctx, `SELECT i.id, i.manifest, COALESCE(g.grants,'{}')
-		FROM plugins_installed i LEFT JOIN plugins_grants g ON g.plugin=i.id`)
+		FROM plugins_installed i LEFT JOIN plugins_grants g ON g.plugin=i.id WHERE `+where, args...)
 	if err != nil {
 		return err
 	}

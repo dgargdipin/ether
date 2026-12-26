@@ -27,13 +27,14 @@ func (a *App) velaPreparedDownloads(playback core.Playback) *velaPreparedDownloa
 		return nil
 	}
 	writable := a.mediaFiles.ProbeWritable()
+	sharedMedia := a.cache.Shared() && a.cache.NASDiskUsage() == nil
 	return &velaPreparedDownloadDeps{
 		Pool: a.mediaFiles, PoolReady: func() bool {
 			c := a.cfg.Read()
 			return writable && c.OperatorPolicy().Allows(operatorpolicy.PersistentCache) && c.EffectiveCache().Mode != "off" &&
-				a.cache.CheckVolume() == nil && a.mediaFiles.Writable()
+				a.cache.HasDiskBackend() && (!sharedMedia || a.cache.CheckVolume() == nil) && a.mediaFiles.Writable()
 		},
-		Node: a.cacheNodeID(), PoolID: a.cache.MediaPoolID(), SharedPool: a.cache.Shared(),
+		Node: a.cacheNodeID(), PoolID: a.cache.MediaPoolID(), SharedPool: sharedMedia,
 		Encoder: remuxer, WithSource: (sessions.DownloadJob{Playback: playback}).WithExactSource, KindSource: a.kindSourceFunc(),
 		Viewer: func(ctx context.Context, id int64) (*core.Viewer, error) {
 			return (surfaceIdentity{users: a.users}).ActiveUser(ctx, id)
@@ -61,7 +62,7 @@ func (a *App) velaPreparedDownloads(playback core.Playback) *velaPreparedDownloa
 }
 
 func (a *App) velaDownloadPeer(ctx context.Context, node string) (nodewire.Identity, string, bool) {
-	if a.deployment == nil || a.deployment.guard == nil || a.cluster == nil {
+	if a.deployment == nil || a.deployment.getGuard() == nil || a.cluster == nil {
 		return nodewire.Identity{}, "", false
 	}
 	peers, err := a.cluster.Nodes(ctx)
@@ -90,7 +91,10 @@ func (a *App) forwardVelaDownload(w http.ResponseWriter, r *http.Request, node s
 		return false
 	}
 	hostname := origin.Hostname()
-	guard := a.deployment.guard
+	guard := a.deployment.getGuard()
+	if guard == nil {
+		return false
+	}
 	conf, err := guard.ClientTLS(peer, hostname)
 	if err != nil {
 		return false

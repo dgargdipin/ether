@@ -45,7 +45,7 @@ func TestOwnerRowStyleAndHideWatchedReachPlexHubs(t *testing.T) {
 		}},
 		{HubIdentifier: "row.lead", Style: "shelf", Size: 2, Metadata: []model.Metadata{watched, art("2")}},
 	}
-	got := heroReadyHomeHubs(stableHomeHubs(nil, f.srv.finalizeHomeRows(context.Background(), &Request{User: &ownerUser}, core.HubContext{Now: fixedNow}, "home", rows)))
+	got := heroReadyHomeHubs(stableHomeHubs(&Request{Product: "Plex for Apple TV", Platform: "tvOS"}, f.srv.finalizeHomeRows(context.Background(), &Request{User: &ownerUser}, core.HubContext{Now: fixedNow}, "home", rows)))
 	byID := map[string]model.Hub{}
 	order := []string{}
 	for _, h := range got {
@@ -88,6 +88,8 @@ func TestOwnerRowStyleGoldens(t *testing.T) {
 			wide.ID: {Layout: core.RowStyleWide},
 		},
 	})
+	// The rows carry the colours of titles a client has focused.
+	f.loadBackdrops(t, fightClub.Key)
 	for _, format := range []string{"application/json", "application/xml"} {
 		t.Run(format, func(t *testing.T) {
 			rec := f.getWarm(t, "/hubs?excludeContinueWatching=1", "Accept", format, "X-Plex-Product", "Plex for Apple TV")

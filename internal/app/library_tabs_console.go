@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
@@ -67,14 +68,14 @@ type tabPreviewPersonDTO struct {
 }
 
 func (c *librariesConsole) pluginKindDecl(ctx context.Context, lib core.Library) (plugins.MediaKindMeta, bool) {
-	if lib.Source != core.LibraryPlugin {
+	if !lib.IsPluginBacked() {
 		return plugins.MediaKindMeta{}, false
 	}
 	items, _, err := c.services()
 	if err != nil || items == nil {
 		return plugins.MediaKindMeta{}, false
 	}
-	rec, err := items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := items.GetKind(ctx, lib.PluginID, lib.KindKey)
 	if err != nil {
 		return plugins.MediaKindMeta{}, false
 	}
@@ -176,7 +177,7 @@ func (c *librariesConsole) defaultTabsForLibrary(ctx context.Context, lib core.L
 			return out
 		}
 	}
-	if lib.Source == core.LibraryLocalFolders {
+	if lib.FolderOnly() {
 		return core.DefaultLocalFoldersTabs()
 	}
 	return core.DefaultCatalogueTabs()
@@ -604,7 +605,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 					"sort":      effSort,
 					"direction": effDir,
 					"total":     page.Total,
-					"items":     kindDTOs(page.Items),
+					"items":     c.kindDTOs(page.Items, lib.ID),
 				})
 				return
 			}
@@ -630,7 +631,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 				"sort":      effSort,
 				"direction": effDir,
 				"total":     page.Total,
-				"items":     kindDTOs(page.Items),
+				"items":     c.kindDTOs(page.Items, lib.ID),
 			})
 			return
 		}
@@ -709,6 +710,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 				libError(w, http.StatusInternalServerError, "Could not preview collections tab")
 				return
 			}
+			artworkKey := c.app.cfg.DerivedKey(admin.PluginArtworkProxyKey)
 			cols := make([]map[string]any, len(page.Items))
 			for i, col := range page.Items {
 				entry := map[string]any{
@@ -722,7 +724,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 				}
 				if col.NewestItem != nil {
 					it := *col.NewestItem
-					entry["newestItem"] = kindItemDTO{KindItem: it, Ref: string(it.Ref), Key: int64(it.Key)}
+					entry["newestItem"] = consoleKindItem(it, artworkKey, lib.ID)
 				}
 				cols[i] = entry
 			}

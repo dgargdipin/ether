@@ -62,3 +62,43 @@ func TestSyncPageContinuationSurvivesNewCatalog(t *testing.T) {
 		}
 	}
 }
+
+// pagedFailure serves five pages of one popularity walk and fails the page
+// failAt names.
+type pagedFailure struct {
+	TMDB
+	calls  []int
+	failAt int
+}
+
+func (f *pagedFailure) DiscoverMovies(ctx context.Context, p tmdb.DiscoverParams) (*tmdb.Paged[tmdb.Movie], error) {
+	f.calls = append(f.calls, p.Page)
+	if p.Page == f.failAt {
+		return nil, errors.New("injected discovery failure")
+	}
+	return &tmdb.Paged[tmdb.Movie]{TotalPages: 5, Results: []tmdb.Movie{{ID: int64(p.Page), Title: fmt.Sprintf("Movie %d", p.Page), ReleaseDate: "2000-01-01", Popularity: 50}}}, nil
+}
+
+// An owner's sync after a failed one continues the failed pass from its
+// last stored batch, as a scheduled one does: the reporter's manual syncs
+// started over at page 1 each time and lost what the failures had read.
+func TestManualSyncContinuesAFailedPass(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	c.SetTMDBDemand(func() TMDBDemand { return TMDBDemand{Movies: true} })
+	f := &pagedFailure{failAt: 3}
+	c.SetTMDB(f)
+	run := func(trigger string) error {
+		c.setProgress(func(p *SyncProgress) { *p = SyncProgress{Trigger: trigger, Running: true} })
+		return c.runSync(t.Context(), nil)
+	}
+	if err := run("scheduled"); err == nil {
+		t.Fatal("expected the page 3 failure")
+	}
+	f.calls, f.failAt = nil, 5
+	if err := run("manual"); err == nil {
+		t.Fatal("expected the page 5 failure")
+	}
+	if fmt.Sprint(f.calls) != "[3 4 5]" {
+		t.Fatalf("manual sync read pages %v, want the failed pass continued at page 3", f.calls)
+	}
+}

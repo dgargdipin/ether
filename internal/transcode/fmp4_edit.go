@@ -114,6 +114,22 @@ func prepareRunEditsForPath(r *run, retained map[string]trackEdit, path string) 
 	if err != nil {
 		return err
 	}
+	if r.spec.AdaptiveHLS && r.spec.AdaptiveHEVCLevel > 0 &&
+		!r.spec.Decision.VideoCopy && r.spec.Decision.VideoCodec == "hevc" {
+		entry, nalLength, changed := clearHEVCNonPackedAssertion(b)
+		if changed {
+			track, err := parseTrak(b, entry.path[0], entry.path[1])
+			if err != nil || track.TrackID == 0 {
+				return errors.New("fmp4: normalize HEVC init: invalid video track")
+			}
+			if err := writeFileAtomic(initPath, b); err != nil {
+				return fmt.Errorf("fmp4: normalize HEVC init: %w", err)
+			}
+			if r.spec.InBandHeaders {
+				r.hevcInBand = hevcInBandTrack{id: track.TrackID, nalLength: nalLength}
+			}
+		}
+	}
 	own, tracks, err := initEdits(b)
 	if err != nil {
 		return err
@@ -530,6 +546,7 @@ type fmp4Init struct {
 	seq         int
 	height      int
 	reset       bool // a replacement required a new clock
+	toneMapLift bool
 }
 
 func (s *Session) canChangeClockLocked(r *run, c clockScope) bool {
@@ -549,7 +566,7 @@ func (s *Session) canChangeClockLocked(r *run, c clockScope) bool {
 
 func (s *Session) capacityClockChangeLocked(r *run, c clockScope) bool {
 	init := s.fmp4Inits[c]
-	return init.path != "" && init.height > 0 && autoQualityChanged(r.spec.Decision.Reason) &&
+	return init.path != "" && init.height > 0 && (autoQualityChanged(r.spec.Decision.Reason) || r.spec.toneMapQualityLift || init.toneMapLift) &&
 		init.height != r.spec.hardwareLoad().height
 }
 
@@ -656,7 +673,7 @@ func (s *Session) moveOntoRetained(r *run, path string) error {
 			return err
 		}
 	}
-	return r.edits.shift(path)
+	return r.shiftFMP4Fragment(path)
 }
 
 // moveOntoRetainedLocked is moveOntoRetained for collectors holding s.mu.
@@ -670,7 +687,7 @@ func (s *Session) moveOntoRetainedLocked(r *run, t int, path string) error {
 			return err
 		}
 	}
-	return r.edits.shift(path)
+	return r.shiftFMP4Fragment(path)
 }
 
 // shift moves path's decode times by the run's correction unless it has
@@ -738,7 +755,7 @@ func (s *Session) holdInitEditsLocked(r *run, t int, rel string) error {
 		s.fmp4Inits = map[clockScope]fmp4Init{}
 	}
 	if s.fmp4Inits[c].path == "" || newClock {
-		s.fmp4Inits[c] = fmp4Init{path: rel, input: r.spec.Input, seq: r.seq, height: r.spec.hardwareLoad().height, reset: newClock}
+		s.fmp4Inits[c] = fmp4Init{path: rel, input: r.spec.Input, seq: r.seq, height: r.spec.hardwareLoad().height, reset: newClock, toneMapLift: r.spec.toneMapQualityLift}
 		if s.fmp4InitVersions == nil {
 			s.fmp4InitVersions = map[clockScope]string{}
 		}

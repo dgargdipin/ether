@@ -2,21 +2,132 @@ package plex
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+type watchRefreshExperience struct {
+	splitShowsExperience
+	db      *sql.DB
+	release <-chan struct{}
+}
+
+const watchRefreshViewsSQL = "SELECT 42"
+
+func (e watchRefreshExperience) PublishedViews(ctx context.Context) ([]frontend.View, error) {
+	if store.QueryStatsFrom(ctx) != nil {
+		<-e.release
+	}
+	var value int
+	if err := e.db.QueryRowContext(ctx, watchRefreshViewsSQL).Scan(&value); err != nil {
+		return nil, err
+	}
+	return e.splitShowsExperience.PublishedViews(ctx)
+}
+
+func TestSeriesWatchRefreshSharesReadsAndKeepsEpisodeNotifications(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	watch := state.New(db, state.Options{})
+	defer watch.Close(ctx)
+	var membershipReads atomic.Int32
+	release := make(chan struct{})
+	exp := watchRefreshExperience{
+		splitShowsExperience: splitShowsExperience{Experience: f.srv.exp(), split: breakingBad.Key, queries: &membershipReads},
+		db:                   db, release: release,
+	}
+	adapter := Frontend{Server: f.srv, WatchRefresh: experience.BindWatchRefresh(watch)}
+	instance, err := adapter.Mount(ctx, frontend.Host{Experience: exp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close(ctx)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	subscribe := func(viewer *core.User) *subscriber {
+		sub, ok := f.srv.notifier.subscribe([]string{"timeline"}, viewer)
+		if !ok {
+			t.Fatal("notification subscription failed")
+		}
+		return sub
+	}
+	owner, friend := subscribe(&ownerUser), subscribe(&friendUser)
+	defer f.srv.notifier.unsubscribe(owner)
+	defer f.srv.notifier.unsubscribe(friend)
+
+	request, cancel := context.WithCancel(ctx)
+	var queued lifecycle.Activity
+	measured, stats := store.WithQueryStats(perftrace.WithBackgroundWork(request, &queued))
+	stats.TrackAllStatements()
+	keys := []core.RatingKey{bbE1.Key, bbE2.Key}
+	err = watch.UnscrobbleMany(state.WithOrigin(measured, state.Origin{Surface: "jellyfin"}), ownerUser.ID, keys)
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued.Idle() == nil {
+		t.Fatal("committed notification work is missing from the request")
+	}
+	unblock()
+	if err := watch.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if queued.Idle() != nil {
+		t.Fatal("notification work did not release the request")
+	}
+	for _, key := range keys {
+		select {
+		case msg := <-owner.ch:
+			var body struct{ NotificationContainer model.NotificationContainer }
+			if err := json.Unmarshal(msg.data, &body); err != nil {
+				t.Fatal(err)
+			}
+			entries := body.NotificationContainer.TimelineEntry
+			if len(entries) != 1 || entries[0].ItemID != key.String() || entries[0].SectionID != "11" ||
+				entries[0].ParentItemID != bbS1.Key.String() || entries[0].RootItemID != breakingBad.Key.String() {
+				t.Fatalf("notification for %s: %s", key, msg.data)
+			}
+		default:
+			t.Fatalf("missing notification for %s", key)
+		}
+	}
+	select {
+	case <-owner.ch:
+		t.Fatal("duplicate watch notification")
+	case <-friend.ch:
+		t.Fatal("another viewer received the watch notification")
+	default:
+	}
+	var views int64
+	for _, stmt := range stats.Statements() {
+		if stmt.SQL == watchRefreshViewsSQL {
+			views += stmt.Count
+		}
+	}
+	if views != 1 || membershipReads.Load() != 2 {
+		t.Fatalf("request recorded %d view reads and %d membership reads, want 1 and 2", views, membershipReads.Load())
+	}
+}
 
 func TestFrontendWatchSubscriptionFollowsMount(t *testing.T) {
 	f := newFixture()

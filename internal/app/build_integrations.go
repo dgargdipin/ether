@@ -21,13 +21,14 @@ import (
 
 func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	var err error
+	step := a.startupStep("managed cache")
 	var sharedShelf *cachefill.SharedStore
 	if a.cache.Shared() {
 		sharedShelf = cachefill.NewSharedStore(a.db, a.cacheNodeID())
 	}
 	a.cachefill, err = cachefill.New(a.cache.Directory(), cachefill.Deps{
 		Shared:            sharedShelf,
-		Allowed:           a.safety.Allowed,
+		Allowed:           a.safety.ScheduledAllowedInContext,
 		WatchlistPosition: a.cacheWatchlistPosition,
 		WatchlistIntents:  a.cacheWatchlistIntents,
 		WatchlistDone:     a.cacheWatchlistDone,
@@ -46,43 +47,48 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			}
 			return false
 		},
-		FreeBytes: func() (int64, error) { return admin.DiskFree(a.cache.Directory()) },
-		Remember:  a.playback.Remember, Logger: a.log.With("component", "managed-cache"),
+		FreeBytes: func() (int64, error) {
+			if usage := a.cache.NASDiskUsage(); usage != nil {
+				_, free, err := usage()
+				return free, err
+			}
+			return admin.DiskFree(a.cache.Directory())
+		},
+		Remember: a.playback.Remember, Logger: a.log.With("component", "managed-cache"),
 	})
-	if err != nil {
-		return fmt.Errorf("managed cache: %w", err)
-	}
+	a.optionalStartup(ctx, "managed-cache", "Cache warming", err)
+	step()
+	step = a.startupStep("notifications and insights")
 	a.buildInsights()
-	if err := a.notifications.InitializePush(ctx); err != nil {
-		a.log.Warn("notifications: push identity unavailable", "err", err)
-	}
+	a.optionalStartup(ctx, "push", "Push notifications", a.notifications.InitializePush(ctx))
 	a.buildDiscovery()
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
+	a.closers = append(a.closers, a.episodeorder.StartGroupWrites(a.log))
 	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
 	a.buildUploadBudget()
-	if err := a.buildLiveTV(); err != nil {
-		return fmt.Errorf("live TV: %w", err)
-	}
+	step()
+	step = a.startupStep("live TV and calendar")
+	a.optionalStartup(ctx, "live-tv", "Live TV", a.buildLiveTV())
 	a.buildCalendar()
 	a.cfg.Subscribe(a.applyConfig)
 
-	if err := a.buildAvailability(); err != nil {
-		return err
-	}
+	step()
+	step = a.startupStep("availability and previews")
 	a.buildExtras()
-	if err := a.buildPrerolls(); err != nil {
-		return fmt.Errorf("pre-rolls: %w", err)
-	}
-	if err := a.buildExtensibility(ctx, cfg); err != nil {
+	a.optionalStartup(ctx, "prerolls", "Pre-rolls", a.buildPrerolls())
+	step()
+	step = a.startupStep("plugins and extensibility")
+	err = a.buildExtensibility(ctx, cfg)
+	step()
+	if err != nil {
 		return err
 	}
-	if err := a.personalize.MigrateEtherRowOptions(ctx); err != nil {
-		return fmt.Errorf("built-in row options: %w", err)
-	}
-	if err := a.collections.PruneEtherRowPlugins(ctx); err != nil {
-		return fmt.Errorf("plugin row collections: %w", err)
-	}
+	step = a.startupStep("row options and DVR library")
+	a.optionalStartup(ctx, "row-options", "Home screen row settings", a.personalize.MigrateEtherRowOptions(ctx))
+	a.optionalStartup(ctx, "plugin-rows", "Add-on rows", a.collections.PruneEtherRowPlugins(ctx))
 	a.buildDVRLibrary(ctx)
+	step()
+	step = a.startupStep("seek previews and local playback")
 	if a.transcoder != nil {
 		if a.subtitles != nil {
 			a.subtitles.SetFFmpeg(a.transcoder.FFmpegPath())
@@ -93,6 +99,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
 			WaitForPlayback: a.waitForPreviewCapacity,
 			PreviewInput:    a.previewInput,
+			StoredPreview:   a.storedPreview,
 			IndexedPreviewInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 				return a.playback.IndexedPreviewInput(ctx, input, at)
 			},
@@ -105,11 +112,15 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	}
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)
-	if cfg.Spike.Enabled {
-		a.spikeLibrary, err = spike.New(ctx, a.cfg.Read, spike.Options{Logger: a.log.With("component", "spike")})
-		if err != nil {
-			return fmt.Errorf("local library: %w", err)
-		}
+	_, envFilesSet, testFilesErr := config.EnvSpikeLocalFiles()
+	if len(cfg.Spike.LocalFiles) == 0 && cfg.Spike.Enabled && !envFilesSet {
+		a.log.Warn("No test files were added. Ether will start with its usual library.")
+	}
+	if len(cfg.Spike.LocalFiles) > 0 {
+		a.spikeLibrary, testFilesErr = spike.New(ctx, a.cfg.Read, spike.Options{Logger: a.log.With("component", "spike")})
+	}
+	a.optionalStartup(ctx, "test-files", "Test files", testFilesErr)
+	if a.spikeLibrary != nil {
 		if mgr, ok := a.spikeLibrary.Playback().(*playback.Manager); ok && mgr != nil {
 			mgr.Subscribe(func(playback.Event) {
 				a.notifySessionsChanged()
@@ -117,22 +128,30 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		}
 		a.closers = append(a.closers, func() { _ = a.spikeLibrary.Close() })
 	}
-	if a.transcoder != nil && !cfg.Spike.Enabled {
-		if download, e := a.transcoder.NewDownloadRemuxer(cfg.Downloads); e == nil {
+	if a.transcoder != nil && a.spikeLibrary == nil {
+		download, err := a.transcoder.NewDownloadRemuxer(cfg.Downloads)
+		a.optionalStartup(ctx, "offline-downloads", "Offline downloads", err)
+		if err == nil {
 			a.downloadRemuxer = download
-		} else {
-			a.log.Warn("offline downloads unavailable", "err", e)
 		}
 	}
+	step()
+	step = a.startupStep("client adapters")
 	a.frontends, err = newFrontendRuntime(a, cfg)
 	if err != nil {
 		return fmt.Errorf("front-end registry: %w", err)
 	}
 	a.closers = append(a.closers, a.frontends.close)
 	a.cfg.Subscribe(a.frontends.reconcile)
+	step()
+	step = a.startupStep("console and media routes")
 	consoleMux := http.NewServeMux()
 	consoleMux.HandleFunc("POST "+arrWebhookRoute+"{connection}", a.receiveArrEvent)
-	consoleMux.Handle("/ether/", a.perf.wrap("console", a.buildAdmin()))
+	console := a.buildAdmin()
+	if a.clustered() && a.catalog != nil {
+		console = withCatalogueRevision(console, a.catalog.PrepareCatalogueRequest)
+	}
+	consoleMux.Handle("/ether/", a.perf.wrap("console", console))
 	a.mountExtensibility(consoleMux)
 	consoleRedirect := a.consoleRedirect()
 	consoleMux.Handle("/ether", consoleRedirect)
@@ -147,7 +166,12 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 
 	a.arrDownloads = &arrdownload.Service{DB: a.db, Lookup: a.downloadConnection, Source: arrDownloadSource{a}}
 	mux := http.NewServeMux()
-	mux.Handle(arrdownload.Prefix, arrdownload.Handler{Backend: a.arrDownloads})
+	mux.Handle(arrdownload.Prefix, arrdownload.Handler{
+		Backend: a.arrDownloads,
+		ArticlePrefixEnabled: func() bool {
+			return a.cfg.Get().Usenet.ServeArticlePrefix
+		},
+	})
 	a.mountAdapterMedia(mux)
 	gateConsole := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,6 +201,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		}
 		mux.ServeHTTP(w, r)
 	})
+	step()
 	return nil
 }
 

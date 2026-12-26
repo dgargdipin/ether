@@ -39,6 +39,10 @@ CREATE INDEX artwork_entries_digest ON artwork_entries(node,digest,kept);
 CREATE TABLE artwork_home_titles (key BIGINT PRIMARY KEY);
 CREATE TABLE artwork_budget (node TEXT PRIMARY KEY, bytes BIGINT NOT NULL);
 `)
+	// Home membership is held in memory. Retain the table for older nodes.
+	store.Register("artwork_vault", 2, `SELECT 1;`)
+	// Repair databases that already ran the original version 2.
+	store.Register("artwork_vault", 3, `CREATE TABLE IF NOT EXISTS artwork_home_titles (key BIGINT PRIMARY KEY);`)
 }
 
 type ArtworkStorage struct {
@@ -72,10 +76,16 @@ type packStore struct {
 	files         map[string]*os.File
 	ready         atomic.Bool
 	wake          chan struct{}
-	touches       chan string
-	initialized   chan struct{}
-	syncPack      func(*os.File) error
-	queue         packQueue
+	// dirty marks a change the maintenance pass has not seen: a write, a
+	// use or keep, a budget or clear action, left-over eviction, or less
+	// free disk. An idle vault runs no pass and reads nothing.
+	dirty       atomic.Bool
+	lastFree    atomic.Int64
+	touches     chan string
+	keeps       chan string // kept promotions; written by run, never by a request
+	initialized chan struct{}
+	syncPack    func(*os.File) error
+	queue       packQueue
 }
 
 func (v *packStore) run(ctx context.Context, legacy string) {
@@ -110,7 +120,17 @@ func (v *packStore) run(ctx context.Context, legacy string) {
 	defer func() { <-writerDone }()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	v.noteFree()
 	for ctx.Err() == nil {
+		if !v.dirty.Swap(false) && legacy == "" {
+			select {
+			case <-ctx.Done():
+			case <-v.wake:
+			case <-ticker.C:
+				v.checkDisk()
+			}
+			continue
+		}
 		if legacy != "" {
 			if err := v.migrate(ctx, legacy); err == nil {
 				legacy = ""
@@ -118,17 +138,39 @@ func (v *packStore) run(ctx context.Context, legacy string) {
 				v.log.Warn("artwork cache import paused", "error", err)
 			}
 		}
+		// Before maintain, so a promotion still waiting here is written
+		// before eviction looks at working entries. A failed flush put its
+		// keys back, so this pass evicts nothing that may still be kept.
+		kept := v.flushKeeps(ctx)
 		v.flushTouches(ctx)
 		v.updateBudget(ctx)
-		if err := v.maintain(ctx); err != nil && ctx.Err() == nil {
+		if kept != nil {
+			if ctx.Err() == nil {
+				v.log.Debug("artwork vault maintenance deferred: kept promotions not written", "error", kept)
+			}
+		} else if err := v.maintain(ctx); err != nil && ctx.Err() == nil {
 			v.log.Warn("artwork vault maintenance failed", "error", err)
+		}
+		v.noteFree()
+		if kept != nil {
+			v.markDirty()
 		}
 		select {
 		case <-ctx.Done():
 		case <-v.wake:
 		case <-ticker.C:
+			v.checkDisk()
 		}
 	}
+	// Promotions queued after the last pass still belong in the index. The
+	// writer finishes first, so this flush neither competes with it for the
+	// SQLite writer nor runs ahead of entries it is still committing.
+	<-writerDone
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	if err := v.flushKeeps(flushCtx); err != nil {
+		v.log.Debug("could not keep artwork at shutdown", "error", err)
+	}
+	cancel()
 }
 
 func (v *packStore) recover(ctx context.Context) error {
@@ -252,15 +294,17 @@ func (v *packStore) putBatch(ctx context.Context, writes []*packWrite, onlyMissi
 		return nil
 	}
 	var bytesNeeded int64
+	var removing bool
 	for _, w := range writes {
 		if !w.discarded.Load() {
 			bytesNeeded += int64(len(w.raw))
+			removing = removing || w.remove
 		}
 	}
-	if bytesNeeded == 0 {
+	if bytesNeeded == 0 && !removing {
 		return nil
 	}
-	if v.diskUsage != nil {
+	if bytesNeeded > 0 && v.diskUsage != nil {
 		total, free, err := v.diskUsage()
 		if err == nil && free-bytesNeeded < segcache.MinFreeBytes(total) {
 			return errArtworkDiskReserve
@@ -269,7 +313,14 @@ func (v *packStore) putBatch(ctx context.Context, writes []*packWrite, onlyMissi
 	packs := make(map[string]int64)
 	index := make([]indexedArtwork, 0, len(writes))
 	for _, w := range writes {
-		if len(w.raw) == 0 || w.discarded.Load() {
+		if w.discarded.Load() {
+			continue
+		}
+		if w.remove {
+			index = append(index, indexedArtwork{write: w})
+			continue
+		}
+		if len(w.raw) == 0 {
 			continue
 		}
 		if onlyMissing {
@@ -321,8 +372,10 @@ func (v *packStore) putBatch(ctx context.Context, writes []*packWrite, onlyMissi
 		return nil
 	}
 	// All offsets become visible together, after syncing each affected pack.
-	if err := v.syncActivePack(); err != nil {
-		return err
+	if len(packs) > 0 {
+		if err := v.syncActivePack(); err != nil {
+			return err
+		}
 	}
 	return v.publishBatch(ctx, packs, index)
 }
@@ -348,6 +401,12 @@ ON CONFLICT(node,pack) DO UPDATE SET bytes=excluded.bytes`, v.node, pack, end); 
 	}
 	for _, e := range index {
 		w := e.write
+		if w.remove {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM artwork_entries WHERE node=? AND key=?`, v.node, w.key); err != nil {
+				return err
+			}
+			continue
+		}
 		w.indexedKept = w.kept.Load()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO artwork_entries(node,key,pack,off,bytes,content_type,width,height,digest,kept,used)
 VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node,key) DO UPDATE SET pack=excluded.pack,off=excluded.off,bytes=excluded.bytes,
@@ -389,7 +448,7 @@ func artworkPayload(raw []byte) []byte {
 
 func (v *packStore) read(ctx context.Context, key string) ([]byte, string, time.Time, bool) {
 	if w := v.queue.lookup(key); w != nil {
-		return w.raw, w.ct, w.used, true
+		return w.raw, w.ct, w.used, !w.remove
 	}
 	select {
 	case <-v.initialized:
@@ -413,7 +472,7 @@ func (v *packStore) read(ctx context.Context, key string) ([]byte, string, time.
 		}
 	}
 	if w := v.queue.lookup(key); w != nil {
-		return w.raw, w.ct, w.used, true
+		return w.raw, w.ct, w.used, !w.remove
 	}
 	return nil, "", time.Time{}, false
 }
@@ -483,7 +542,33 @@ func (v *packStore) updateBudget(ctx context.Context) {
 	v.limit.Store(target)
 }
 
+func (v *packStore) markDirty() { v.dirty.Store(true) }
+
+// noteFree records the free disk space the last pass budgeted against.
+func (v *packStore) noteFree() {
+	if v.diskUsage == nil {
+		return
+	}
+	if _, free, err := v.diskUsage(); err == nil {
+		v.lastFree.Store(free)
+	}
+}
+
+// checkDisk marks the vault dirty when free disk space has dropped by more
+// than 1% of the volume since the last pass, so the budget shrinks with the
+// disk without a pass on every tick.
+func (v *packStore) checkDisk() {
+	if v.diskUsage == nil {
+		return
+	}
+	total, free, err := v.diskUsage()
+	if err == nil && v.lastFree.Load()-free > total/100 {
+		v.markDirty()
+	}
+}
+
 func (v *packStore) signal() {
+	v.markDirty()
 	select {
 	case v.wake <- struct{}{}:
 	default:
@@ -502,6 +587,63 @@ func (v *packStore) flushTouches(ctx context.Context) {
 		}
 	}
 	v.updateTouches(ctx, seen)
+}
+
+// flushKeeps writes the kept promotions requests queued (recordVaultUse).
+// A request never waits on the SQLite writer to keep an image: behind a
+// long catalogue write chunk that wait held each Plex poster for seconds and
+// the request's pool connection with it.
+//
+// A batch that fails (shutdown, or a write-gate timeout during a long
+// writer burst) puts its keys and every unwritten one back on the queue and
+// returns the error, so the caller can hold off eviction for that pass.
+func (v *packStore) flushKeeps(ctx context.Context) error {
+	seen := make(map[string]bool)
+	var keys []string
+	for range cap(v.keeps) {
+		select {
+		case key := <-v.keeps:
+			if !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+			continue
+		default:
+		}
+		break
+	}
+	const batch = 200
+	for start := 0; start < len(keys); start += batch {
+		part := keys[start:min(start+batch, len(keys))]
+		if err := v.keepBatch(ctx, part); err != nil {
+			v.requeueKeeps(keys[start:])
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *packStore) keepBatch(ctx context.Context, keys []string) error {
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, v.node)
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	_, err := v.db.ExecContext(ctx, `UPDATE artwork_entries SET kept=1 WHERE node=? AND kept=0 AND key IN (`+
+		strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+")", args...)
+	return err
+}
+
+// requeueKeeps puts unwritten promotions back without blocking; a full
+// queue drops the rest, and the next request for those images asks again.
+func (v *packStore) requeueKeeps(keys []string) {
+	for _, key := range keys {
+		select {
+		case v.keeps <- key:
+		default:
+			return
+		}
+	}
 }
 
 func (v *packStore) updateTouches(ctx context.Context, seen map[string]bool) {
@@ -538,11 +680,14 @@ func (v *packStore) maintain(ctx context.Context) error {
 	excess := stats.KeptBytes + stats.WorkingBytes - v.limit.Load()
 	if excess > 0 && stats.WorkingBytes > 0 {
 		// Limit the index transaction and let the next pass continue.
-		_, err = v.db.ExecContext(ctx, `DELETE FROM artwork_entries WHERE node=? AND kept=0 AND key IN (
+		res, err := v.db.ExecContext(ctx, `DELETE FROM artwork_entries WHERE node=? AND kept=0 AND key IN (
 SELECT key FROM (SELECT key, SUM(bytes) OVER (ORDER BY used,key ROWS UNBOUNDED PRECEDING)-bytes AS prior
 FROM artwork_entries WHERE node=? AND kept=0) ranked WHERE prior<? LIMIT 512)`, v.node, v.node, excess)
 		if err != nil {
 			return err
+		}
+		if n, err := res.RowsAffected(); err == nil && n >= 512 {
+			v.markDirty() // the next pass evicts the rest
 		}
 	}
 	return v.compactOne(ctx)
@@ -653,6 +798,7 @@ ORDER BY COALESCE(SUM(e.bytes),0) LIMIT 1`, v.node, active).Scan(&pack, &live)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	v.markDirty() // another pack may be sparse too
 	v.filesMu.Lock()
 	defer v.filesMu.Unlock()
 	if file := v.files[pack]; file != nil {

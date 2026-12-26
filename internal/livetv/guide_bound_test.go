@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 )
 
 func TestCurrentProgrammeDoesNotScanTheGuide(t *testing.T) {
@@ -21,11 +22,6 @@ func TestCurrentProgrammeDoesNotScanTheGuide(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stmt.Close()
 	encodedBySlot := make([][]byte, history)
 	startMSBySlot := make([]int64, history)
 	endMSBySlot := make([]int64, history)
@@ -56,16 +52,17 @@ func TestCurrentProgrammeDoesNotScanTheGuide(t *testing.T) {
 				t.Fatal(err)
 			}
 			for n := 0; n < history; n++ {
-				if _, err = stmt.ExecContext(ctx, sourceID, id, startMSBySlot[n], endMSBySlot[n], encodedBySlot[n]); err != nil {
+				if _, err = livetvtest.InsertAiring(ctx, tx, sourceID, id, startMSBySlot[n], endMSBySlot[n], encodedBySlot[n]); err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
 	}
-	stmt.Close()
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	// Direct SQL bypasses the lineup commit path; read channel existence as a commit would.
+	s.enabled(ctx)
 	owner := &core.User{ID: 1, IsOwner: true}
 	channels, err := s.AllowedChannels(ctx, owner)
 	if err != nil || len(channels) != sourcesN*channelsN {

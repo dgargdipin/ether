@@ -21,6 +21,7 @@ type packWrite struct {
 	used            time.Time
 	kept, discarded atomic.Bool
 	indexedKept     bool
+	remove          bool
 }
 
 type packQueue struct {
@@ -168,10 +169,24 @@ func (v *packStore) writeQueuedBatch(ctx context.Context, batch []*packWrite) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	err := v.putBatch(ctx, batch, false)
-	latePromotions := v.queue.complete(batch)
+	v.markDirty()
 	if err != nil {
 		v.log.Debug("could not persist queued artwork", "error", err)
+		// A disk-full or pack error can block an append without making a
+		// provider's no-store invalidation impossible.
+		var invalidations []*packWrite
+		for _, entry := range batch {
+			if entry.remove {
+				invalidations = append(invalidations, entry)
+			}
+		}
+		if len(invalidations) > 0 && ctx.Err() == nil {
+			if err := v.putBatch(ctx, invalidations, false); err != nil {
+				v.log.Debug("could not invalidate queued artwork", "error", err)
+			}
+		}
 	}
+	latePromotions := v.queue.complete(batch)
 	for _, key := range latePromotions {
 		if err := v.promote(ctx, key); err != nil {
 			v.log.Debug("could not keep queued artwork", "error", err)

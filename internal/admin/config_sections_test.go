@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -14,7 +16,7 @@ func TestConsoleConfigSections(t *testing.T) {
 	sections := []string{
 		"availability", "cache", "catalog", "clientIdentity", "clients",
 		"debrid", "indexerSites", "indexers", "livetv", "llm", "markers",
-		"mdblist", "opensubtitles", "outbound", "plex", "plexservers",
+		"mdblist", "mediux", "napiprojekt", "napisy24", "opensubtitles", "outbound", "plex", "plexservers",
 		"quality", "remuxdb", "resolver", "server", "simkl", "spike", "subdl",
 		"subsource", "telemetry", "trakt", "transcode", "updates", "usenet",
 	}
@@ -22,6 +24,54 @@ func TestConsoleConfigSections(t *testing.T) {
 		if field, ok := configSections[section]; !ok || field == "" {
 			t.Errorf("console section %q is missing from configSections", section)
 		}
+	}
+}
+
+func TestConfigFieldAPIInventory(t *testing.T) {
+	// These fields are saved through the dedicated Console workflows listed in
+	// docs/settings-api-parity.md. The rest have generic section endpoints.
+	dedicated := map[string]string{
+		"arrIntegrations": "/arr-integrations/",
+		"database":        "database setup and migration",
+		"discMenus":       "/playback/disc-menus",
+		"frontendPorts":   "/frontends/{id}/settings",
+		"frontends":       "/frontends/{id}/settings",
+		"pluginIndexers":  "/indexer-order",
+		"plugins":         "/plugins and /config",
+		"setupComplete":   "/setup/complete and /setup/reopen",
+		"sharedCache":     "/config/cache",
+		"signInProviders": "/viewers/sign-in-providers",
+	}
+	fields := make(map[string]bool)
+	for f := range reflect.TypeFor[config.Config]().Fields() {
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = true
+	}
+	for _, name := range configSections {
+		if !fields[name] {
+			t.Errorf("section points to missing config field %q", name)
+		}
+	}
+	for name := range dedicated {
+		if !fields[name] {
+			t.Errorf("dedicated route inventory points to missing config field %q", name)
+		}
+		delete(fields, name)
+	}
+	for _, name := range configSections {
+		delete(fields, name)
+	}
+	for name := range fields {
+		t.Errorf("config field %q is missing from the section and dedicated route inventories", name)
 	}
 }
 

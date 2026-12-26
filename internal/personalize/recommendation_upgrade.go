@@ -138,6 +138,15 @@ func (o Options) UpgradeRecommendationHistory(ctx context.Context) error {
 // those are the only timestamps we can restore. Historical devices with
 // no identifiable app stay in the report's unknown bucket.
 func (s *sqlStore) restoreRecentRecommendationEvidence(ctx context.Context, now time.Time) error {
+	// Done once: every later start only reads the marker.
+	var done string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM personalize_recommendation_upgrades WHERE name=?`, recommendationEvidenceUpgrade).Scan(&done)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	return recommendationHistoryTransaction(ctx, s.db, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_upgrades(name) VALUES (?)
 			ON CONFLICT(name) DO NOTHING`, recommendationEvidenceUpgrade)

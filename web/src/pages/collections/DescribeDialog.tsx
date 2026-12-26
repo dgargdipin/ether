@@ -1,4 +1,4 @@
-import { AgentPanel, type AgentMessage } from "@braedonsaunders/appkit-ai/react";
+import type { AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Alert, AlertDescription, AlertTitle, Button, toast } from "@braedonsaunders/appkit-ui";
 import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
@@ -12,6 +12,7 @@ import {
   fetchAgentMessages,
   fetchAgentStatus,
 } from "../../components/agent/agentApi";
+import EtherAgentPanel from "../../components/agent/EtherAgentPanel";
 import { localized, t, tx } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { api, ApiError, apiStream, errorMessage } from "../../lib/api";
@@ -387,10 +388,10 @@ export function DescribeDialog({
             </span>
           ) : null}
           {spec ? (
-            <label className="mr-auto flex min-w-48 flex-1 flex-col gap-1 text-xs font-medium text-fg">
+            <label className="mr-auto flex min-w-0 basis-full flex-1 flex-col gap-1 text-xs font-medium text-fg sm:min-w-48 sm:basis-0">
               {t("Name your collection")}
               <input
-                className="h-9 rounded-md border border-border bg-elevated px-3 text-sm"
+                className="h-9 rounded-md border border-border bg-elevated px-3 text-sm max-md:h-10"
                 value={collectionName}
                 onChange={(event) => (nameField?.onChange ?? setName)(event.currentTarget.value)}
                 disabled={saving}
@@ -457,7 +458,7 @@ export function DescribeDialog({
       roomyChat
     >
       <div ref={prefillComposer} className="describe-collection-chat contents">
-        <AgentPanel
+        <EtherAgentPanel
           enabled={enabled !== false}
           initialMessages={messages}
           labels={labels}

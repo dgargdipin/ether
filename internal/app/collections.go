@@ -40,11 +40,15 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		Database: a.db, PackDir: filepath.Join(dataDir, "artwork", "vault"),
 		LegacyDir: filepath.Join(dataDir, "cache", "images"),
 		Node:      a.cacheNodeID(), LockedBudget: lockedBudget,
-		DiskUsage:  func() (int64, int64, error) { return datafs.Usage(dataDir) },
-		HTTPClient: testImagesHTTP,
-		ImageURL:   a.tmdb.ImageURLFunc(),
-		Logger:     a.log.With("component", "images"),
-		Posters:    func() config.Posters { return a.cfg.Read().Posters },
+		DiskUsage:              func() (int64, int64, error) { return datafs.Usage(dataDir) },
+		HTTPClient:             testImagesHTTP,
+		MediUXFixtureTransport: a.opts.fixtureMediUXTransport,
+		ImageURL:               a.tmdb.ImageURLFunc(),
+		Logger:                 a.log.With("component", "images"),
+		Posters:                func() config.Posters { return a.cfg.Read().Posters },
+		GeneratedPoster:        a.generatedPosterFallback,
+		OtherPoster:            a.readRegisteredPoster,
+		PluginItemArtwork:      a.readPluginArtworkForPlugin,
 		PosterVariants: func(ctx context.Context, title *core.Title, language string) (*core.ArtworkImages, error) {
 			if !a.catalog.TMDBConfigured() || !hasTMDBArtwork(title) {
 				return nil, nil
@@ -53,7 +57,7 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		},
 		Now: parityClock(),
 	})
-	a.closers = append(a.closers, a.images.Close, func() { fallbackPluginItemsMap.Delete(a) })
+	a.closers = append(a.closers, a.images.Close)
 	memberArt := collectionMemberArtwork{app: a}
 	renderer := artwork.NewRenderer(memberArt, filepath.Join(dataDir, "cache", "posters"), a.log.With("component", "artwork"))
 	chat := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: cfg.LLM, Logger: a.log.With("component", "llm")})
@@ -63,6 +67,7 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		collections.WithArtwork(renderer, a.images),
 		collections.WithPluginCatalog(appPluginCatalog{app: a}),
 		collections.WithPluginMemberAccess(a.collectionPluginMemberAccess),
+		collections.WithPluginCardPolicy(a.collectionCardPluginPolicy),
 		collections.WithPluginMemberPoster(func(ctx context.Context, key core.RatingKey) string {
 			_, _, img, err := memberArt.pluginPoster(ctx, key)
 			if err != nil {
@@ -91,7 +96,7 @@ func (a *App) collectionPluginMemberAccess(ctx context.Context, user *core.User,
 		return nil, err
 	}
 	for key, view := range views {
-		if !experience.TitleAllowed(a.safety, user, &view.Title) {
+		if !experience.TitleAllowedContext(ctx, a.safety, user, &view.Title) {
 			delete(views, key)
 		}
 	}
@@ -161,11 +166,84 @@ func (a *App) collectionScopeMembers(ctx context.Context, id core.LibraryID, key
 	if lib.IsPluginBacked() {
 		return a.pluginTitlesInLibrary(core.WithoutCatalogViewer(ctx), lib, keys, false)
 	}
-	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
+	if lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
 		return nil, nil
 	}
 	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
 		return nil, nil
 	}
 	return a.catalog.TitlesInFilter(core.WithoutCatalogViewer(ctx), libraryScopeFilter(lib, core.Filter{}), keys)
+}
+
+func (a *App) collectionCardPluginPolicy(ctx context.Context, viewer *core.User) (string, []any, error) {
+	if a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil {
+		return "0=1", nil, nil
+	}
+	adapter := a.pluginsRT.kindCatalog
+	libs, err := adapter.Libraries(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	published := func(lib core.Library) bool {
+		if app := core.LiveApp(ctx); app != "" {
+			_, _, ok := presentLibraryForProtocol(lib.Present, core.Protocol(app), adapter.RootMediaType(ctx, lib))
+			return ok
+		}
+		return true
+	}
+	policy := (surfaceViewerPolicy{app: a}).PluginTitleCataloguePolicy(viewer)
+	policy.RatingCap = viewer.MaxContentRating
+	if a.safety != nil {
+		policy.BlockedGenres, _ = a.safety.BrowseBlocks(viewer)
+		policy.Movie = a.safety.BrowseShareFilter(viewer, core.TypeMovie)
+		policy.Show = a.safety.BrowseShareFilter(viewer, core.TypeShow)
+	}
+	var clauses []string
+	var args []any
+	for _, lib := range libs {
+		if lib.Source != core.LibraryPlugin || lib.Hidden || !adapter.IsPluginLibraryActive(ctx, lib) {
+			continue
+		}
+		libraryVisible, visibilityArgs, err := adapter.CollectionCardLibraryPolicy(ctx, lib)
+		if err != nil {
+			return "", nil, err
+		}
+		var grants []string
+		var grantArgs []any
+		if viewer.IsOwner || viewer.AllowsLibrary(lib.ID) && published(lib) {
+			grants = append(grants, "1=1")
+		} else {
+			for _, grant := range libs {
+				if grant.Source != core.LibraryCollection || grant.CollectionID <= 0 || grant.Hidden ||
+					grant.PluginID != lib.PluginID || grant.KindKey != lib.KindKey ||
+					!viewer.AllowsLibrary(grant.ID) || !published(grant) {
+					continue
+				}
+				grantVisible, bind, err := adapter.CollectionCardLibraryPolicy(core.WithDiscoverabilityRules(ctx), grant)
+				if err != nil {
+					return "", nil, err
+				}
+				grantMember, grantArg := a.collections.SharedPluginGrantMemberExists(grant.CollectionID, "i", "p")
+				grants = append(grants, "("+grantVisible+" AND "+grantMember+")")
+				grantArgs = append(grantArgs, bind...)
+				grantArgs = append(grantArgs, grantArg)
+			}
+		}
+		if len(grants) == 0 {
+			continue
+		}
+		rank, bind, err := adapter.CollectionCardRank(ctx, lib, policy)
+		if err != nil {
+			return "", nil, err
+		}
+		clauses = append(clauses, "(i.library_id=? AND ("+libraryVisible+") AND ("+strings.Join(grants, " OR ")+") AND ("+rank+"))")
+		args = append(args, lib.ID)
+		args = append(args, visibilityArgs...)
+		args = append(args, grantArgs...)
+		args = append(args, bind...)
+	}
+	if len(clauses) == 0 {
+		return "0=1", nil, nil
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args, nil
 }

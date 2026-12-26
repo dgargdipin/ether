@@ -22,6 +22,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
+func init() {
+	// Fix match rekeys moved from one app-level migration component into
+	// the packages that own the rows; databases a build from before that
+	// move updated still record it.
+	store.RegisterRetiredComponent("title_match",
+		"availability_title_match", "collections_title_match", "favorites_title_match",
+		"playback_title_match", "state_title_match", "trakt_title_match", "watchlist_title_match")
+}
+
 var _ frontend.TitleMatcher = (*App)(nil)
 
 func (a *App) SearchTitleMatches(ctx context.Context, typ core.MediaType, query string, year int, refs []core.ProviderRef) ([]frontend.TitleMatchCandidate, error) {
@@ -259,6 +268,11 @@ func (a *App) moveTitleBindings(ctx context.Context, old, next *core.Title, rang
 			return err
 		}
 	}
+	if old.Type == core.TypeShow && dialect == store.Postgres {
+		if _, err := store.LockCatalogueShows(ctx, tx, []int64{int64(old.Key), int64(next.Key)}, nil); err != nil {
+			return err
+		}
+	}
 
 	afterCommit, err := a.rekeyTitleBindings(ctx, tx, old, next, ranges, true)
 	if err != nil {
@@ -284,7 +298,7 @@ func (a *App) moveTitleBindings(ctx context.Context, old, next *core.Title, rang
 // rekeyTitleBindings is shared by explicit rematches and catalogue alias
 // reconciliation. The caller owns the transaction and post-commit callback.
 func (a *App) rekeyTitleBindings(ctx context.Context, tx *sql.Tx, old, next *core.Title, ranges []core.TitleKeyRange, explicit bool) (func(), error) {
-	changedCollections, err := collections.RekeyTitle(ctx, tx, old.Key, next.Key, ranges)
+	changedCollections, err := collections.RekeyTitle(ctx, tx, store.DialectOf(a.db), old.Key, next.Key, ranges)
 	if err != nil {
 		return nil, err
 	}

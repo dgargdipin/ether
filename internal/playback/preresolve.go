@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -31,6 +33,12 @@ const (
 	maxWarmMisses = 1024
 	// Bound Play's wait for a joined opening and leave time for its own resolve.
 	takeWarmOpeningWait = 10 * time.Second
+	// Reuse the search answer across adjacent play-time requests. Older
+	// warm entries still go through ordinary discovery on admission.
+	playProbeReuseWindow = 30 * time.Second
+	// playHandoffWait is how long a file opened for the queue's tracks stays
+	// open for the stream request that follows.
+	playHandoffWait = 10 * time.Second
 )
 
 // parityRetainWarm is nil in production, so warm-up eviction is unchanged.
@@ -49,6 +57,13 @@ const (
 )
 
 type warmEntry struct {
+	detailPreparation   bool
+	detailProbeObserved bool // guarded by Manager.mu
+	plexTap             bool // guarded by Manager.mu
+	headers             plexHeaderProbe
+	tapHeaders          *plexTapHeaders
+	missingUsenet       *missingUsenetChecks
+
 	nextEpisode    bool
 	offset         time.Duration
 	windowAt       time.Time
@@ -76,6 +91,11 @@ type warmEntry struct {
 	runtime        time.Duration // title runtime, for size rules without a probe
 	res            *core.Resolution
 	opening        *core.Resolution // mu; the current candidate, published before opening
+	openingPinned  bool             // mu; whether opening is covered by an owner pin
+	openingTitle   *core.Title      // mu; title metadata for opening
+	openingUpdate  chan struct{}    // mu; signals a change in candidate or probe ownership
+	probing        bool             // mu; this entry owns the current candidate's probe
+	playOpenRacers int              // mu; Play selections taking over the pending open
 	sourceReady    bool             // mu; a warm source is resolved before its probe completes
 	// sourced is closed when sourceReady is first set, so a play-intent
 	// wait can tell a source search from a probe of a
@@ -98,13 +118,21 @@ type warmEntry struct {
 	// detail page's tracks only: it is never prefetched and Play never
 	// opens it.
 	detailOnly bool
+	// stored marks a source taken from the viewer's last playback; mu.
+	stored bool
+	// successor is the page's entry that took this one's place because its
+	// source stayed. It is set before done closes; mu.
+	successor *warmEntry
 	// Protected by Manager.mu. The normal warm or a successful upgrade has
 	// requested opening bytes; headUpgrade tracks an upgrade still in flight.
 	openingPrefetch bool
 	headUpgrade     bool
 	// playProbe marks a warm-up started directly for explicit play-time
 	// metadata probing (foreground playback rules, zero prefetch).
-	playProbe bool
+	playProbe            bool
+	resolvedAt           time.Time // mu; publication time of the current resolution
+	sourceTracksOpenedAt time.Time // mu; wall clock for the queue's provider allowance
+	resolveViewer        core.User // mu; effective viewer preferences used to select it
 	// promoted is closed when a play-intent wait promotes an already
 	// in-flight speculative warm-up without tying its lifetime to the
 	// metadata request.
@@ -345,6 +373,11 @@ type probeCache struct {
 	fileScope string
 	// Set on a Play snapshot when the warm opening prefetch is still pending.
 	confirmOpening bool
+	// A read-only warm probe can pass its independently corroborated episode
+	// runtime to Play. The original runtime prevents reusing the decision
+	// after a metadata or owner edit.
+	consensusRuntime  time.Duration
+	consensusExpected time.Duration
 }
 
 // Prewarm implements core.Prewarmer: it resolves, opens, probes (including
@@ -356,7 +389,7 @@ type probeCache struct {
 //
 // Budgets: two warm-ups in flight server-wide, one per user, thirty detail
 // (or six speculative) requests/minute/user. A detail warm-up runs at most 45s,
-// prefetches up to 40s of source media (256 MiB cap) and is skipped while
+// prefetches about 25s of source media (256 MiB cap) or the size the owner chose and is skipped while
 // anything is playing. Trailer/post-play warm-ups may run during playback
 // (DuringPlayback), prefetch 48 MiB by default (hard cap 64 MiB) and get 45s.
 // Prefetch goes through Engine.Prefetch, which runs at core.PriorityPrefetch
@@ -370,12 +403,18 @@ func (m *Manager) PrewarmWithOutcome(ctx context.Context, user *core.User, key c
 	return m.prewarm(ctx, user, key, caps, opts, opts.MetadataOnly, false, report)
 }
 
+// DetailBurst shares the same admission history between HTTP detail reads
+// and the warm-up they may request from this manager.
+func (m *Manager) DetailBurst(userID int64, clientID string, key core.RatingKey) bool {
+	return m.detailBursts.DetailBurst(userID, clientID, key)
+}
+
 // RevealDetail looks for cached season evidence on a non-burst detail open.
 func (m *Manager) RevealDetail(user *core.User, clientID string, key core.RatingKey) {
 	if m == nil || m.deps.SeasonRevealer == nil || user == nil || !isTVDetailKey(key) {
 		return
 	}
-	if core.DetailBurst(user.ID, clientID, key) {
+	if m.DetailBurst(user.ID, clientID, key) {
 		return
 	}
 	m.deps.SeasonRevealer(key)
@@ -393,6 +432,163 @@ func isTVDetailKey(key core.RatingKey) bool {
 	}
 }
 
+// plexHeaderProbe tracks one opened candidate. Waiters stop when selection
+// advances to another candidate, before any further discovery or validation.
+type plexHeaderProbe struct {
+	mu      sync.Mutex
+	retried chan struct{}
+}
+
+type plexHeaderProbeKey struct{}
+
+func (p *plexHeaderProbe) started() {
+	p.mu.Lock()
+	if p.retried == nil {
+		p.retried = make(chan struct{})
+	}
+	p.mu.Unlock()
+}
+
+func resetPlexHeaderProbe(ctx context.Context) {
+	if p, ok := ctx.Value(plexHeaderProbeKey{}).(*plexHeaderProbe); ok {
+		p.mu.Lock()
+		if p.retried != nil {
+			close(p.retried)
+			p.retried = nil
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *plexHeaderProbe) wait(ctx context.Context, published <-chan struct{}) error {
+	p.mu.Lock()
+	retried := p.retried
+	p.mu.Unlock()
+	select {
+	case <-published:
+		return nil
+	default:
+	}
+	if retried == nil {
+		return core.ErrPrepareSlow
+	}
+	select {
+	case <-published:
+		return nil
+	case <-retried:
+		return core.ErrPrepareSlow
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ProbePlexPlayHeaders optionally admits service-owned preparation. Queue
+// reads can wait for the accepted source within their shared deadline.
+func (m *Manager) ProbePlexPlayHeaders(ctx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, exactVersion string, schedule bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if user == nil || caps.ClientID == "" {
+		return core.ErrPrepareSlow
+	}
+	sharedTracks := core.QueuePlayProbe(ctx)
+	// Queue creation already supplies the client's play deadline. Keep
+	// that allowance when waiting for its accepted source.
+	if _, bounded := ctx.Deadline(); (!schedule && !sharedTracks) || !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, maxPlayProbeMetadataWait)
+		defer cancel()
+	}
+	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol)), variant: exactVersion, exact: exactVersion != ""}
+	sharedAuto := sharedTracks && exactVersion == ""
+	if sharedAuto {
+		m.mu.Lock()
+		active := m.byIdent[id]
+		replacing := m.activeFlightLocked(id) != nil
+		m.mu.Unlock()
+		if active != nil && !replacing {
+			if g := active.current(); g != nil {
+				g.mu.Lock()
+				pending := g.info.StreamListIncomplete && g.trackProbeDone != nil
+				g.mu.Unlock()
+				if pending {
+					return active.waitPlexTracks(ctx)
+				}
+			}
+		}
+	}
+	if schedule {
+		m.prewarm(ctx, user, key, caps, core.PrewarmOptions{
+			Reason: core.PrewarmDetail, PlayIntent: true, MetadataOnly: true, ExactVersion: exactVersion,
+		}, true, true, nil)
+	}
+
+	m.mu.Lock()
+	flight := m.activeFlightLocked(id)
+	entry := m.warm[id]
+	if entry != nil && !m.now().Before(entry.expires) {
+		entry = nil
+	}
+	tap := entry != nil && entry.plexTap
+	m.mu.Unlock()
+
+	if entry != nil && (!sharedAuto || flight == nil) {
+		if entry.tapHeaders != nil || (sharedTracks && tap) {
+			// The lead's early header read is useful inside preparation.
+			// A queue row must describe the accepted source, which can
+			// change after validation or when the first source fails.
+			select {
+			case <-entry.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		} else if err := entry.headers.wait(ctx, entry.done); err == nil && !sharedAuto {
+			return nil
+		}
+		m.mu.Lock()
+		ready := entry.hasExactProbe()
+		if sharedAuto {
+			// A retained tap can still have valid tracks for a source the
+			// decision has moved past. Use the flight if Play took over
+			// while we were waiting for the tap to publish.
+			flight = m.activeFlightLocked(id)
+			ready = ready && flight == nil && m.warm[id] == entry
+		}
+		m.mu.Unlock()
+		if ready {
+			return nil
+		}
+	}
+	if sharedTracks && flight == nil {
+		// Play may have taken over while a warm candidate was settling.
+		m.mu.Lock()
+		flight = m.activeFlightLocked(id)
+		m.mu.Unlock()
+	}
+	if flight != nil {
+		if sharedTracks {
+			// A play-intent row supplies the subtitle picker. Wait for the
+			// accepted source even when foreground discovery is still running.
+			deadline, _ := ctx.Deadline()
+			if err := waitFlightDone(ctx, flight.done, deadline); err != nil {
+				return err
+			}
+			if sharedAuto {
+				if flight.err == nil && flight.sess != nil {
+					return flight.sess.waitPlexTracks(ctx)
+				}
+				return core.ErrPrepareSlow
+			}
+		} else if err := flight.headers.wait(ctx, flight.done); err != nil {
+			return err
+		}
+	}
+	if exactVersion == "" && m.hasExactPlayMetadata(ctx, id, user, key, caps) {
+		return nil
+	}
+	return core.ErrPrepareSlow
+}
+
 // ProbeMetadata resolves and probes the detail page's source without creating a
 // playback session or prefetching video. Owner cache/warm-up settings and
 // admission limits apply. Slow probes finish in the background; the caller
@@ -405,15 +601,15 @@ func (m *Manager) ProbeMetadata(ctx context.Context, user *core.User, key core.R
 	}
 	if _, _, ok := m.ResumedTracks(ctx, user, key, caps); ok {
 		m.RevealDetail(user, caps.ClientID, key)
-		m.scheduleVersionProbes(user, key, caps)
+		m.scheduleVersionProbes(ctx, user, key, caps)
 		return nil
 	}
 	if _, ok := m.WarmProbeInfo(user, caps, key); ok {
 		m.RevealDetail(user, caps.ClientID, key)
-		m.scheduleVersionProbes(user, key, caps)
+		m.scheduleVersionProbes(ctx, user, key, caps)
 		return nil
 	}
-	if user != nil && core.DetailBurst(user.ID, caps.ClientID, key) {
+	if user != nil && m.DetailBurst(user.ID, caps.ClientID, key) {
 		return core.ErrPrepareSlow
 	}
 	if user != nil && m.deps.SeasonRevealer != nil && isTVDetailKey(key) {
@@ -424,7 +620,7 @@ func (m *Manager) ProbeMetadata(ctx context.Context, user *core.User, key core.R
 			return core.ErrPrepareSlow
 		}
 		m.mu.Lock()
-		entry := m.findWarmEntryLocked(user, caps, key, m.now())
+		entry := m.findWarmEntryLocked(context.Background(), user, caps, key, m.now())
 		ready := entry != nil && (entry.sourceReady || entry.res != nil)
 		m.mu.Unlock()
 		if !ready {
@@ -461,6 +657,10 @@ const maxPlayProbeMetadataWait = maxProbeMetadataWait
 // playProbeSearchWait is the shorter source-pick cap for play-intent reads
 // outside a queue deadline. The flight can still finish in the background.
 const playProbeSearchWait = time.Second
+
+// queueLanguageWait is how much longer a Plex queue looks for a file with the
+// viewer's language after the first one turned out not to have it.
+const queueLanguageWait = 2 * time.Second
 
 // probeMetadataWait is how long ProbeMetadata holds the caller for the probe.
 // A caller that declares a deadline owns the allowance: Plex Android and iOS
@@ -546,6 +746,9 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 		}
 		if e == nil && previous == 0 {
 			_, e = m.compatibleWarmLocked(id, m.selectProfile(caps, user, key), caps, now, true)
+		}
+		if e != nil && e.detailOnly {
+			e = nil // prewarm replaces what only the page shows
 		}
 		var inFlight bool
 		var wasSpeculative bool
@@ -665,8 +868,8 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 	return core.ErrPrepareSlow
 }
 
-// HasActivePrepare reports whether a foreground Prepare flight is currently
-// running for this viewer, client, title, and surface.
+// HasActivePrepare reports whether this viewer, client, title and surface
+// already have a foreground flight or a retained Plex tap preparation.
 func (m *Manager) HasActivePrepare(user *core.User, key core.RatingKey, caps core.ClientCaps) bool {
 	if user == nil || caps.ClientID == "" {
 		return false
@@ -674,7 +877,19 @@ func (m *Manager) HasActivePrepare(user *core.User, key core.RatingKey, caps cor
 	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return !m.closed && m.activeFlightLocked(id) != nil
+	if m.closed {
+		return false
+	}
+	if m.activeFlightLocked(id) != nil {
+		return true
+	}
+	for owner, e := range m.warm {
+		if e.plexTap && owner.userID == id.userID && owner.clientID == id.clientID &&
+			owner.key == id.key && owner.surface == id.surface && m.now().Before(e.expires) {
+			return true
+		}
+	}
+	return false
 }
 
 // waitActivePrepare joins a foreground Prepare until it publishes the probed
@@ -711,13 +926,15 @@ func (m *Manager) hasExactPlayMetadata(ctx context.Context, id identity, user *c
 			return true
 		}
 	}
-	if _, _, ok := m.ResumedTracks(ctx, user, key, caps); ok {
-		return true
+	if caps.Protocol != "plex" || !m.PlayReweighs(ctx, user, key) {
+		if _, _, ok := m.ResumedTracks(ctx, user, key, caps); ok {
+			return true
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e := m.findWarmEntryLocked(user, caps, key, m.now())
-	if e == nil || !e.hasExactProbe() {
+	e := m.findWarmEntryLocked(context.Background(), user, caps, key, m.now())
+	if e == nil || e.detailOnly || !e.hasExactProbe() {
 		return false
 	}
 	if previous, _ := core.NextEpisodePreparation(ctx); previous == 0 && m.warm[id] == e {
@@ -784,6 +1001,12 @@ func waitFlightDone(ctx context.Context, done <-chan struct{}, deadline time.Tim
 	}
 }
 
+// nextEpisodeSearcher is a resolver that can search for an episode ahead of
+// Play, within core.NextEpisodeAllowance.
+type nextEpisodeSearcher interface {
+	SearchNextEpisode(ctx context.Context, title *core.Title) bool
+}
+
 func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, opts core.PrewarmOptions, metadata, playProbe bool, report func(core.PrefetchResult)) core.PrewarmAdmission {
 	requested := time.Now()
 	if key.IsPluginKey() {
@@ -800,7 +1023,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		reason = core.PrewarmDetail
 	}
 	if !playProbe && reason == core.PrewarmDetail && !opts.DuringPlayback {
-		if core.DetailBurst(user.ID, caps.ClientID, key) {
+		if m.DetailBurst(user.ID, caps.ClientID, key) {
 			return core.PrewarmDeferred
 		}
 		if m.deps.SeasonRevealer != nil && isTVDetailKey(key) {
@@ -835,7 +1058,13 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		prefetchBytes = maxWarmPrefetchBytes
 	}
 	timeout := 45 * time.Second
+	tap := playProbe && opts.MetadataOnly && caps.Protocol == "plex"
 	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}
+	if tap {
+		id.variant, id.exact = opts.ExactVersion, opts.ExactVersion != ""
+	}
+	offer := core.PlaybackVersionOfferDetails(requestCtx, id.variant)
+	reweigh := tap && !id.exact && m.PlayReweighs(requestCtx, user, key)
 	now := m.now()
 	m.mu.Lock()
 	if m.closed {
@@ -885,6 +1114,11 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			}
 		}
 		for owner, e := range m.warm {
+			if e.plexTap && owner.userID == id.userID && owner.clientID == id.clientID &&
+				owner.key == id.key && owner.surface == id.surface && now.Before(e.expires) {
+				m.mu.Unlock()
+				return core.PrewarmDeferred
+			}
 			if (e.playProbe || e.isPromoted()) && owner.userID == id.userID && owner.clientID == id.clientID &&
 				owner.key != id.key && !opts.DuringPlayback {
 				select {
@@ -904,6 +1138,33 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	existing := m.warm[id]
 	upgrade := existing != nil && reason == core.PrewarmNextEpisode && !metadata && !playProbe &&
 		!existing.openingPrefetch && !existing.headUpgrade
+	if playProbe && existing != nil && existing.detailOnly && previous == 0 {
+		// The page shows the file played last. Play selects for itself, and
+		// its app needs the tracks of that selection.
+		m.removeWarmLocked(id)
+		existing = nil
+	}
+	var page *warmEntry
+	if tap && existing != nil && previous == 0 && !existing.pickedByPlay(now) {
+		select {
+		case <-existing.done:
+			if reweigh && !existing.playProbe && existing.res != nil {
+				// Play weighs the page's source against the offers of today.
+				// Do that now, and keep it at hand in case it stays.
+				page, existing = existing, nil
+			}
+			// Otherwise keep any finished warm facts for the stream request.
+		default:
+			if existing.sourceReady && !(reweigh && existing.stored) && warmSelectionMatches(existing, m.selectProfile(caps, user, key), caps) {
+				existing.plexTap = true
+				existing.markPlay(requestCtx)
+				existing.markPromoted()
+			} else {
+				m.removeWarmLocked(id)
+				existing = nil
+			}
+		}
+	}
 	if existing != nil && !upgrade {
 		accepted := report == nil && !existing.headUpgrade && m.scheduleChannelWindowLocked(existing, opts.StartOffset)
 		ready := false
@@ -913,8 +1174,8 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		default:
 		}
 		m.mu.Unlock()
-		if reason == core.PrewarmDetail && !opts.DuringPlayback {
-			m.scheduleVersionProbes(user, key, caps)
+		if !tap && reason == core.PrewarmDetail && !opts.DuringPlayback {
+			m.scheduleVersionProbes(requestCtx, user, key, caps)
 			if !playProbe && !cachedMetadata {
 				m.scheduleVersionPrechecks(user, key, caps, "", core.Release{}, detailVersionPrechecks)
 			}
@@ -1054,20 +1315,59 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	if playProbe && previous == 0 && core.ExplicitPlay(requestCtx) {
 		markPlay()
 	}
-	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), finished: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, play: markPlay, playProbe: playProbe, promoted: promoted, openingPrefetch: prefetchBytes > 0, started: now, expires: now.Add(preResolveTTL)}
+	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), finished: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, play: markPlay, playProbe: playProbe, plexTap: tap, promoted: promoted, openingPrefetch: prefetchBytes > 0, started: now, expires: now.Add(preResolveTTL)}
+	if tap {
+		// The queue can stop waiting before we publish the source for Play.
+		// Its deadline only limits the extra wait for Matroska track headers.
+		if deadline, ok := requestCtx.Deadline(); ok && core.QueuePlayProbe(requestCtx) {
+			warmParent = context.WithValue(warmParent, queueTrackDeadline{}, deadline)
+		}
+		e.missingUsenet = &missingUsenetChecks{}
+		e.tapHeaders = &plexTapHeaders{payloads: make(map[string]tapHeaderPayload), changed: make(chan struct{})}
+	}
+	e.detailPreparation = reason == core.PrewarmDetail && !playProbe && !opts.DuringPlayback
+	if e.detailPreparation && caps.Protocol == "jellyfin" {
+		e.openingUpdate = make(chan struct{})
+	}
 	wallStarted := time.Now()
 	e.extrasOwner, e.extrasCancel = context.WithCancel(core.WithWarmExtras(core.WithUnattendedSearch(m.ctx)))
 	e.extrasUntil = wallStarted.Add(timeout)
 	if playProbe && previous == 0 {
 		e.revokeExtras()
 	}
+	// Register the preparation before starting the worker. Play can join
+	// this entry during discovery, opening, or probe publication.
 	m.warm[id] = e
 	u := *user
 	m.wg.Add(1)
 	m.mu.Unlock()
+	// A Home response can finish while its browse warm is still reading
+	// the catalogue. Let the measurement follow the admitted job through
+	// cleanup, without changing the worker lifetime or waiting on playback.
+	var browseDone func()
+	if reason == core.PrewarmBrowse {
+		browseDone = perftrace.BeginBackgroundWork(requestCtx)
+	}
+	menuRequest := m.ctx
+	var finishMenuHandoff func()
+	if reason == core.PrewarmDetail && !opts.DuringPlayback && m.supportsVersionProbes() {
+		// Keep the request's measurement active until this warm-up either
+		// admits the menu read or exits without one.
+		menuRequest = episodeVersionMenuContext(m.ctx, requestCtx, key, caps)
+		finishMenuHandoff = perftrace.BeginBackgroundWork(menuRequest)
+	}
 	go func() {
 		defer m.wg.Done()
+		if browseDone != nil {
+			defer browseDone()
+		}
+		if finishMenuHandoff != nil {
+			defer finishMenuHandoff()
+		}
 		defer close(e.finished)
+		if page != nil {
+			defer m.dropReplacedPage(id, e, page)
+		}
 		var result core.PrefetchResult
 		defer func() {
 			if report != nil {
@@ -1093,9 +1393,8 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		var ctx context.Context
 		var cancel context.CancelFunc
 		if playProbe {
-			// Explicit play intent (e.g. Plezy's play-time metadata re-ask):
-			// resolve under foreground playback rules so the immediately
-			// following stream request adopts the same source and probe.
+			// Resolve play-time metadata under playback rules so the
+			// following stream request can adopt the same source and probe.
 			ctx, cancel = context.WithDeadline(core.WithIndexerPurpose(warmParent, core.IndexerPurposePlayback), e.extrasUntil)
 		} else {
 			parent := core.WithCachedIndexerSearch(core.WithIndexerPurpose(warmParent, core.IndexerPurposeWarmup))
@@ -1104,9 +1403,16 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				ctx = core.WithSpeculativeGrabs(ctx)
 			}
 		}
+		if tap {
+			ctx = core.WithPlexTapPreparation(ctx)
+			ctx = core.WithPlaybackVersionOffer(ctx, id.variant, offer)
+		}
 		if e.nextEpisode {
-			if !playProbe || !core.QueuePlayProbe(requestCtx) {
+			// Timeline prefetch stays unattended. A client waiting for
+			// successor tracks gets a playback probe without explicit Play.
+			if !playProbe {
 				ctx = core.WithUnattendedSearch(ctx)
+				ctx = core.WithNextEpisodeAllowance(ctx, core.NextEpisodeAllowanceFrom(requestCtx))
 			}
 			probeCtx := ctx
 			isSuccessor := sync.OnceValue(func() bool {
@@ -1127,6 +1433,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		}
 		e.setCancel(cancel)
 		ctx = context.WithValue(ctx, warmOpenOwnerKey{}, e)
+		if caps.Protocol == "plex" {
+			ctx = context.WithValue(ctx, plexHeaderProbeKey{}, &e.headers)
+		}
 		defer cancel()
 		if ctx.Err() != nil || e.openingAborted() {
 			return
@@ -1155,15 +1464,22 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		if err != nil || title == nil || (title.IsFutureRelease(m.now()) && !m.HasPlaybackPin(key)) || title.Type == core.TypeShow || title.Type == core.TypeSeason {
 			return
 		}
+		// Detail and track preparation may originate from a page read.
+		// The probes can still select a source for tracks without saving
+		// runtime verdicts. A background verify sweep can persist them.
+		if core.LocalResponse(requestCtx) || (reason == core.PrewarmDetail && report == nil && !opts.DuringPlayback) {
+			ctx = context.WithValue(ctx, runtimeVerdictsReadOnlyKey{}, true)
+		}
+		ctx = withEpisodeRuntimeReprobe(ctx, m.titleWithEffectiveRuntime(title))
 		if reason == core.PrewarmDetail && !opts.DuringPlayback {
 			defer func() {
-				if e.extrasOwner.Err() == nil && time.Now().Before(e.extrasUntil) {
-					m.scheduleVersionProbes(&u, key, caps)
+				if ctx.Err() == nil && (tap || e.extrasOwner.Err() == nil && time.Now().Before(e.extrasUntil)) {
+					m.scheduleVersionProbes(menuRequest, &u, key, caps)
 				}
 			}()
 			if !playProbe && !cachedMetadata && e.extrasOwner.Err() == nil {
-				// The page's filled version slots get their source check
-				// now, beside Auto's warm-up; a picked slot's Play reuses it.
+				// Queue the filled-slot checks behind Auto's preparation.
+				// A picked slot's Play can reuse its check.
 				m.scheduleVersionPrechecks(&u, key, caps, "", core.Release{}, detailVersionPrechecks)
 			}
 		}
@@ -1173,22 +1489,32 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			return
 		}
 		profile := e.profileObj
-		res := m.resumeResolution(ctx, u.ID, key, profile, caps, strings.TrimSpace(title.Language))
+		var res *core.Resolution
+		if !id.exact {
+			res = m.resumeResolution(ctx, u.ID, key, profile, caps, strings.TrimSpace(title.Language))
+		}
 		if releasepolicy.UsesOriginalAudio(profile.ReleaseRules) {
 			e.originalAudio = true
 			e.originalLanguage = strings.TrimSpace(title.Language)
 		}
 		u = m.effectiveResolveUser(ctx, u)
+		m.mu.Lock()
+		e.resolveViewer = u
+		m.mu.Unlock()
 		session := newSession(randomID(16), id, &u, caps, title, e.profileKey, m.now())
+		session.prefer, session.exact, session.offer = id.variant, id.exact, offer
 		session.profileAudioLanguage = m.profileAudioLanguage(profile, title)
 		session.threeDMode = profile.ThreeDMode
 		defer session.stopCancel()
 		defer session.sources.seal()
+		auto := !id.exact && isAutoVersionSelector(id.variant)
 		fromResume := false
 		detailOnly := false
 		// Warm an eligible preference before reusing a different resume release.
 		if res != nil && m.rememberedReleaseMatchesTitle(ctx, res.Release, title) && payloadMatchesTitle(res.NZB, title) &&
-			m.ownerPinAllows(session, res.Release.ID) && m.preferenceAllows(session, res.Release.ID, nil) {
+			m.ownerPinAllows(session, res.Release.ID) && m.preferenceAllows(session, res.Release.ID, nil) &&
+			(cachedMetadata || m.ownerChoiceCovers(session, res.Release.ID) ||
+				!m.preparedSourceCoolingDown(ctx, key, id.variant, res) || auto && m.ResumeInProgress(ctx, u.ID, key)) {
 			fromResume = true
 			if reason == core.PrewarmDetail && !cachedMetadata {
 				// Reusing the remembered source skips Resolve/search. Recover only
@@ -1207,7 +1533,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		if maxAttempts <= 0 {
 			maxAttempts = 4
 		}
-		if cachedMetadata {
+		if cachedMetadata || id.exact {
 			maxAttempts = 1
 		}
 		var (
@@ -1237,7 +1563,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				if video := info.Video(); video != nil {
 					file.Info.Height = max(file.Info.Height, core.ResolutionTier(video.Width, video.Height))
 				}
-				if !m.channelSourceAllowed(session, file) {
+				if !m.channelSourceAllowed(ctx, session, file) {
 					return false
 				}
 			}
@@ -1257,21 +1583,81 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		resolveCtx := ctx
 		if playProbe {
 			resolveCtx = core.WithPlaybackProbe(ctx)
+			if caps.Protocol == "plex" {
+				if wanted, preferOriginal, catalogDefault := m.wantedAudioPolicy(session, profile); len(wanted) > 0 {
+					var search *core.AudioSearch
+					resolveCtx, search = core.WithAudioSearch(resolveCtx, nil)
+					setPlexAudioEvidence(search, wanted, m.titleOriginalLanguage(title), preferOriginal, catalogDefault)
+				}
+			}
+		}
+		var tapHooks core.PlexTapCandidateHooks
+		if e.tapHeaders != nil {
+			defer e.tapHeaders.stop()
+			tapHooks = e.tapHeaders.hooks(core.WithCatalogViewer(ctx, &u), m, key)
+			resolveCtx = core.WithPlexTapCandidateHooks(resolveCtx, tapHooks)
+			resolveCtx = core.WithMissingUsenetCheck(resolveCtx, e.missingUsenet.note)
+		}
+		if page != nil {
+			prepared := *page.res
+			if next := m.reweighPrepared(resolveCtx, session, &prepared, key); next != nil {
+				res, fromResume, alternates = next, false, next.Alternates
+			} else if m.adoptPagePick(id, e, page, u) {
+				return
+			}
+		} else if reweigh && fromResume {
+			if next := m.reweighPrepared(resolveCtx, session, res, key); next != nil {
+				res, fromResume, alternates = next, false, next.Alternates
+			}
+		}
+		// A queue's search for the language ends after queueLanguageWait. It is
+		// canceled, not timed out, so that the file it was at gets no bad mark.
+		wholeCtx := ctx
+		var searchLimit *time.Timer
+		searchEnded := func() bool {
+			return fallbackGen != nil && ctx.Err() != nil && wholeCtx.Err() == nil && !e.openingAborted()
 		}
 		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if attempt > 0 {
+				resetPlexHeaderProbe(ctx)
+			}
+			if searchEnded() {
+				break
+			}
 			if ctx.Err() != nil || e.openingAborted() {
 				return
 			}
 			if attempt > 0 {
 				m.mu.Lock()
-				e.opening = nil
+				e.opening, e.openingPinned, e.openingTitle = nil, false, nil
+				e.probing = false
+				e.notifyCandidateChangedLocked()
 				m.mu.Unlock()
 			}
 			if res == nil {
 				fromResume = false
 				if len(tried) == 0 {
-					res, err = m.deps.Resolver.Resolve(resolveCtx, core.ResolveRequest{Title: title, Client: caps, User: &u})
-					if (err != nil || res == nil) && reason == core.PrewarmDetail && caps.BroadcastBitrateKbps == 0 {
+					req := core.ResolveRequest{Title: title, Client: caps, User: &u, Prefer: id.variant, PreferredOnly: id.exact}
+					var retryReq core.ResolveRequest
+					var hadTransient bool
+					if !id.exact {
+						pref, _ := m.preferredRelease(session)
+						req, retryReq, hadTransient = m.sourceSelectionExclusions(ctx, req, key, pref)
+					}
+					res, err = m.deps.Resolver.Resolve(resolveCtx, req)
+					if err != nil && resolveCtx.Err() == nil && hadTransient &&
+						(errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNoSources)) {
+						// The only copy must remain playable.
+						res, err = m.deps.Resolver.Resolve(resolveCtx, retryReq)
+					}
+					if res == nil && reason == core.PrewarmNextEpisode && ctx.Err() == nil {
+						// Nothing Ether knows could be prepared. Look for the
+						// episode once instead of leaving it to Play.
+						if searcher, ok := m.deps.Resolver.(nextEpisodeSearcher); ok && searcher.SearchNextEpisode(ctx, title) {
+							res, err = m.deps.Resolver.Resolve(resolveCtx, req)
+						}
+					}
+					if (err != nil || res == nil) && !id.exact && !playProbe && reason == core.PrewarmDetail && caps.BroadcastBitrateKbps == 0 {
 						// A detail page for a title the viewer played keeps that
 						// file's stored tracks while no search can answer. The
 						// entry serves the page only; Play selects its own source.
@@ -1284,19 +1670,34 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				} else {
 					res, err = m.nextWarmResolution(ctx, session, &tried, audioRejected, alternates)
 				}
-				if err != nil || res == nil {
+				if err != nil || res == nil || id.exact && !res.AcceptsVersion(id.variant) {
 					// Keep lastErr paired with lastRel so replacement can reject
 					// the failed source when no cached alternate is available.
 					break
+				}
+				if tap {
+					for _, id := range res.FailedReleases {
+						if !slices.Contains(tried, id) {
+							tried = append(tried, id)
+						}
+					}
 				}
 				if id := res.PreferenceFailed; id != "" && !slices.Contains(tried, id) {
 					tried = append(tried, id) // the warm-up does not return to a failed preference
 				}
 			}
 			m.mu.Lock()
-			e.sourceReady = true
+			e.sourceReady, e.detailOnly, e.stored = true, detailOnly, fromResume
 			m.mu.Unlock()
 			e.markSourced()
+			if tapHooks.Choose != nil {
+				if res.Release.OpensOnDemand() || res.Release.GrantedLocalFile() || len(res.NZB) == 0 {
+					e.tapHeaders.skip(res.Release.ID)
+				} else {
+					tapHooks.Choose(res.Release)
+					tapHooks.Payload(res.Release, res.NZB)
+				}
+			}
 			if len(res.NZB) > 0 {
 				res.Release.SourceHash = fmt.Sprintf("%x", sha256.Sum256(res.NZB))
 			}
@@ -1340,6 +1741,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			if pinned {
 				openCtx = core.WithOwnerPinnedRelease(openCtx, res.Release.ID)
 			}
+			if searchEnded() {
+				break
+			}
 			if ctx.Err() != nil || e.openingAborted() {
 				return
 			}
@@ -1347,12 +1751,33 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				candidate := *res
 				m.mu.Lock()
 				e.opening = &candidate
+				e.openingPinned = pinned
+				e.openingTitle = title
+				e.notifyCandidateChangedLocked()
 				m.mu.Unlock()
 			}
 			src, finish, err := m.openSource(openCtx, session.sources, res)
+			if tap && waitTransientSourceOpen(openCtx, err) && !e.openingAborted() {
+				// A recent checkFiles read can be retiring this payload.
+				// Give the selected source the same bounded retry as Play.
+				src, finish, err = m.openSource(openCtx, session.sources, res)
+			}
 			if err != nil {
+				if searchEnded() {
+					break
+				}
 				if ctx.Err() != nil {
+					// The attempt deadline firing on this candidate is the
+					// remembering event, however long the open ran.
+					if auto && !pinned && !detailOnly && !cachedMetadata &&
+						playbackAttemptTimedOut(ctx) && m.ctx.Err() == nil && !e.openingAborted() {
+						m.noteTransientAttemptFailure(key, title, res, err)
+					}
 					return
+				}
+				m.rememberOpenFailure(session, res.Release, err)
+				if auto && !pinned && !detailOnly && !cachedMetadata && !e.openingAborted() && shouldRememberTransientOpenFailure(err, fromResume) {
+					m.noteTransientAttemptFailure(key, title, res, err)
 				}
 				lastRel, lastErr = res.Release, err
 				if pinned && res.PreferenceUsed == "" {
@@ -1373,22 +1798,47 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				res = nil
 				continue
 			}
+			if e.detailPreparation && caps.Protocol == "jellyfin" && !detailOnly && !m.claimWarmProbe(ctx, id, e) {
+				finish(src.Close())
+				return
+			}
 			m.noteWarmCause(res, src, reason, cacheTitle(*title))
 			probeCtx := withDeferredGenerationFills(ctx)
 			if !cachedMetadata && !detailOnly {
 				probeCtx = withRuntimeTracker(probeCtx, rt)
 			}
-			generation, err := m.probeGeneration(probeCtx, session, res, src, finish, fallbackInfo, m.persistedProbe(ctx, u.ID, key, res.Release.ID, res.NZB))
+			cached := m.persistedProbe(ctx, u.ID, key, res.Release.ID, res.NZB)
+			if cached == nil && e.tapHeaders != nil {
+				// probeGeneration checks release, payload, file scope and
+				// size again against the actual playback open.
+				cached = e.tapHeaders.probeFor(probeCtx, res.Release.ID)
+			}
+			generation, err := m.probeGeneration(probeCtx, session, res, src, finish, fallbackInfo, cached)
 			if err != nil {
+				if searchEnded() {
+					break
+				}
 				if ctx.Err() != nil {
+					// The attempt deadline firing on this candidate is the
+					// remembering event, however long the probe ran.
+					if auto && !pinned && !detailOnly && !cachedMetadata &&
+						playbackAttemptTimedOut(ctx) && m.ctx.Err() == nil && !e.openingAborted() {
+						m.noteTransientAttemptFailure(key, title, res, err)
+					}
 					return
+				}
+				if !errors.Is(err, errRuntimeMismatchDeferred) {
+					m.rememberOpenFailure(session, res.Release, err)
+					if auto && !pinned && !detailOnly && !cachedMetadata && !e.openingAborted() && shouldRememberTransientOpenFailure(err, fromResume) {
+						m.noteTransientAttemptFailure(key, title, res, err)
+					}
 				}
 				lastRel, lastErr = res.Release, err
 				if pinned && res.PreferenceUsed == "" {
 					lastErr = pinnedOpenError(res.Release, err)
 					break
 				}
-				if fromResume && reason == core.PrewarmNextEpisode && permanentSourceFailure(err) && !e.isAborted() {
+				if fromResume && reason == core.PrewarmNextEpisode && !errors.Is(err, errRuntimeMismatchDeferred) && permanentSourceFailure(err) && !e.isAborted() {
 					_ = m.ReplaceWarmSource(ctx, &u, key, caps, res.Release, opts.StartOffset, title.Runtime, err)
 					return
 				}
@@ -1453,8 +1903,16 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 							m.dropGeneration(fallbackGen)
 						}
 						fallbackGen, fallbackRes, fallbackBurned = generation, res, burned
-						if !audioOK && (e.nextEpisode || playProbe) {
+						if !audioOK && (e.nextEpisode || playProbe && !tap) {
 							break
+						}
+						if !audioOK && tap && searchLimit == nil {
+							var stopSearch, stopResolve context.CancelFunc
+							ctx, stopSearch = context.WithCancel(ctx)
+							resolveCtx, stopResolve = context.WithCancel(resolveCtx)
+							defer stopSearch()
+							defer stopResolve()
+							searchLimit = time.AfterFunc(queueLanguageWait, func() { stopSearch(); stopResolve() })
 						}
 					} else {
 						m.dropGeneration(generation)
@@ -1476,7 +1934,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				if video := generation.infoSnapshot().Video(); video != nil {
 					file.Info.Height = max(file.Info.Height, core.ResolutionTier(video.Width, video.Height))
 				}
-				if !m.channelSourceAllowed(session, file) {
+				if !m.channelSourceAllowed(ctx, session, file) {
 					m.dropGeneration(generation)
 					if cachedMetadata || detailOnly {
 						break
@@ -1492,18 +1950,35 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			chosenGen, chosenRes = generation, res
 			break
 		}
+		if searchLimit != nil {
+			searchLimit.Stop()
+		}
+		cut := chosenGen == nil && searchEnded()
+		ctx = wholeCtx
+		if cut {
+			m.mu.Lock()
+			e.opening, e.openingPinned, e.openingTitle = nil, false, nil
+			e.notifyCandidateChangedLocked()
+			m.mu.Unlock()
+		}
 		if chosenGen == nil && fallbackGen != nil {
+			if tap && !cut && ctx.Err() == nil {
+				// The app keeps the tracks of its queue, so Play must not go
+				// on to other files after the queue has listed this one.
+				settled := *fallbackRes
+				settled.AudioSettled = true
+				fallbackRes = &settled
+			}
 			chosenGen, chosenRes = fallbackGen, fallbackRes
 			fallbackGen = nil
 		}
 		if chosenGen == nil && !cachedMetadata && !detailOnly && ctx.Err() == nil {
 			if g, fRes, med, disagree, ok := rt.takeFallback(); ok {
-				m.recordConsensusRuntime(m.ctx, title, med)
+				m.recordConsensusRuntime(ctx, title, med, true)
 				for _, r := range disagree {
-					if err := m.RejectRelease(m.ctx, title.Key, r); err != nil {
+					if err := m.rejectRuntimeRelease(ctx, session, r); err != nil {
 						m.log.Debug("persist runtime rejection failed", "key", title.Key, "release", r.ID, "err", err)
 					}
-					m.rememberOpenFailure(session, r, core.ErrReleaseRejected)
 				}
 				m.log.Info("probed runtime consensus overrides catalogue runtime",
 					"key", key, "release", fRes.Release.Name, "consensus", med, "catalogue", title.Runtime, "fallback", true)
@@ -1511,7 +1986,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			}
 		}
 		if ctx.Err() == nil {
-			rt.commitPendingRejections(m.ctx, m, session)
+			rt.commitPendingRejections(ctx, m, session)
 		}
 		if chosenGen == nil {
 			result.Err = lastErr
@@ -1555,10 +2030,21 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			facts.points = generation.timeMapSnapshot().Points
 			facts.pointsSource = ""
 		}
+		if runtimeVerdictsReadOnly(ctx) && title.Type == core.TypeEpisode {
+			agreed := rt.agreedRuntime()
+			if shortEpisodeRuntime(title, agreed) && durationsAgree(agreed, infoSnap.Duration) {
+				facts.consensusRuntime = agreed
+				facts.consensusExpected = title.Runtime
+				if len(res.NZB) > 0 {
+					facts.nzbHash = nzbHash(res.NZB)
+				}
+				facts.fileScope = encodeFileScope(res.Release.SelectedFileScope())
+			}
+		}
 		if facts.info.Estimated || facts.info.StreamListIncomplete {
 			facts = nil
 		}
-		if !metadata && (automaticReserve || reason == core.PrewarmDetail || reason == core.PrewarmNextEpisode) {
+		if !metadata && (automaticReserve || reason == core.PrewarmDetail && cfg.DetailBytes <= 0 || reason == core.PrewarmNextEpisode) {
 			prefetchBytes = openingPrefetchBytes(prefetchBytes, generation.src.Size(), generation.infoSnapshot().Duration)
 		}
 
@@ -1570,18 +2056,31 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			return
 		}
 		e.res, e.probe, e.runtime, e.detailOnly = res, facts, title.Runtime, detailOnly
+		e.resolvedAt = m.now()
+		e.sourceTracksOpenedAt = time.Now()
 		e.activeSource, _ = generation.share.(*sharedSource)
 		e.openingPrefetch = prefetchBytes > 0 && !detailOnly
 		if !usenetWarm(res) || !e.openingPrefetch {
 			e.markOpeningReady()
 		}
 		e.ready.Do(func() { close(e.done) })
+		played := e.plexTap
 		m.mu.Unlock()
+		if facts != nil && e.detailPreparation && m.deps.OnDetailTracks != nil {
+			m.deps.OnDetailTracks(title, &u, caps, res.Release, facts.info)
+		} else if facts != nil && played && m.deps.OnPlayTracks != nil {
+			m.deps.OnPlayTracks(title, &u, caps, res.Release, facts.info)
+		}
 		if facts != nil && !facts.info.Estimated {
 			m.RecordReleaseProbe(ctx, res.Release, res.NZB, facts.info)
 		}
 		m.log.Debug("prewarm ready", "key", key, "reason", reason, "release", res.Release.Name, "prefetch", prefetchBytes, "detailOnly", detailOnly)
 		if prefetchBytes <= 0 || detailOnly {
+			if source, ok := generation.share.(*sharedSource); ok && tap {
+				// The app asks for its stream as soon as it has the queue.
+				// Keep the file open for it instead of opening it twice.
+				source.awaitJoin(ctx, playHandoffWait)
+			}
 			return
 		}
 		resumeOffset := opts.StartOffset
@@ -1808,17 +2307,14 @@ func (m *Manager) nextWarmResolution(ctx context.Context, s *session, tried *[]s
 	if m.deps.Vault == nil || len(alternates) == 0 {
 		return nil, core.ErrNotAvailable
 	}
-	exclude := append(slices.Clone(*tried), s.caps.BroadcastExclude...)
-	m.mu.Lock()
-	for id := range m.openFailures[s.ident.key] {
-		if !slices.Contains(exclude, id) {
-			exclude = append(exclude, id)
-		}
-	}
-	m.mu.Unlock()
-	gate := m.preferenceGate(s, exclude)
+	pref, _ := m.preferredRelease(s)
+	req, _, _ := m.sourceSelectionExclusions(ctx, core.ResolveRequest{
+		Prefer: s.prefer, PreferredOnly: s.exact, Exclude: append(slices.Clone(*tried), s.caps.BroadcastExclude...), ExcludeReleases: audioRejected,
+	}, s.ident.key, pref)
+	exclusions := req.ReleaseExclusions()
+	gate := m.preferenceGate(s, req.Exclude)
 	for i, alt := range alternates {
-		if alt.ID == "" || !m.sourceAllowedByAlwaysUsenet(alt) || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) || m.releaseNamesakeRejected(ctx, s, alt) || slices.Contains(exclude, alt.ID) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(ctx, alt, s.title) {
+		if alt.ID == "" || !m.sourceAllowedByAlwaysUsenet(alt) || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(ctx, s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) || m.releaseNamesakeRejected(ctx, s, alt) || exclusions.Match(alt) != core.ReleaseNotExcluded || !m.releaseMatchesTitle(ctx, alt, s.title) {
 			continue
 		}
 		vk := vault.KeyOf(alt)
@@ -1835,13 +2331,16 @@ func (m *Manager) nextWarmResolution(ctx context.Context, s *session, tried *[]s
 			}
 			continue
 		}
-		return &core.Resolution{
+		res := &core.Resolution{
 			Title:      s.ident.key,
 			Release:    alt,
 			NZB:        rec.XML,
 			Alternates: slices.Clone(alternates[i+1:]),
 			ResolvedAt: m.now(),
-		}, nil
+		}
+		if !excludedResolution(exclusions, res) {
+			return res, nil
+		}
 	}
 	return nil, core.ErrNotAvailable
 }
@@ -2060,7 +2559,7 @@ func (e *warmEntry) hasExactProbe() bool {
 	}
 }
 
-func (m *Manager) findWarmEntryLocked(user *core.User, caps core.ClientCaps, key core.RatingKey, now time.Time) *warmEntry {
+func (m *Manager) findWarmEntryLocked(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey, now time.Time) *warmEntry {
 	if caps.ClientID != "" {
 		if surf := m.playbackSurface(string(caps.Protocol)); surf != "" {
 			if e := m.warm[identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: surf}]; e != nil && now.Before(e.expires) {
@@ -2071,12 +2570,25 @@ func (m *Manager) findWarmEntryLocked(user *core.User, caps core.ClientCaps, key
 			return e
 		}
 	}
+	// A profile match alone cannot identify the file in this Plex queue.
+	// Another device's tap or an explicit pick can have different tracks.
+	if caps.Protocol == "plex" {
+		return nil
+	}
 	if m.deps.SelectProfile == nil {
 		return nil
 	}
-	pk := profileKey(m.selectProfile(caps, user, key))
+	var pk string
+	var selected bool
 	for ident, e := range m.warm {
-		if ident.userID == user.ID && ident.key == key && now.Before(e.expires) && e.profileKey == pk {
+		if ident.userID != user.ID || ident.key != key || !now.Before(e.expires) {
+			continue
+		}
+		if !selected {
+			pk = profileKey(m.selectReadProfile(ctx, caps, user, key))
+			selected = true
+		}
+		if e.profileKey == pk {
 			return e
 		}
 	}
@@ -2092,7 +2604,9 @@ func (m *Manager) DiscardWarm(user *core.User, caps core.ClientCaps, key core.Ra
 	}
 	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}
 	m.mu.Lock()
-	m.removeWarmLocked(id)
+	if e := m.warm[id]; e != nil && !e.plexTap {
+		m.removeWarmLocked(id)
+	}
 	m.mu.Unlock()
 }
 
@@ -2105,14 +2619,128 @@ func (m *Manager) WarmProbeInfo(user *core.User, caps core.ClientCaps, key core.
 	return info, ok
 }
 
+// PlayPick returns the tracks of the file that a pressed Play has picked for
+// this device. pending is set while it is still picking. A playback saved since
+// then tells more than the pick.
+func (m *Manager) PlayPick(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey) (info core.MediaInfo, pending, ok bool) {
+	if user == nil || caps.ClientID == "" {
+		return core.MediaInfo{}, false, false
+	}
+	m.mu.Lock()
+	e := m.findWarmEntryLocked(ctx, user, caps, key, m.now())
+	var picked time.Time
+	if e != nil && e.plexTap {
+		select {
+		case <-e.done:
+			if !e.detailOnly && e.hasExactProbe() {
+				info, picked = e.probe.info, e.resolvedAt
+			}
+		default:
+			pending = true
+		}
+	}
+	m.mu.Unlock()
+	if picked.IsZero() {
+		return core.MediaInfo{}, pending, false
+	}
+	if saved, err := m.resumePointForTitle(ctx, user.ID, key, nil, false); err == nil && saved != nil && !saved.UpdatedAt.Before(picked) {
+		return core.MediaInfo{}, false, false
+	}
+	return info, false, true
+}
+
+// PlayReweighs reports whether Auto weighs a stored or prepared source against
+// the offers of today when Play is pressed (preparedAutoRechecker). A title the
+// viewer is in the middle of keeps its source.
+func (m *Manager) PlayReweighs(ctx context.Context, user *core.User, key core.RatingKey) bool {
+	_, rechecks := m.deps.Resolver.(preparedAutoRechecker)
+	return rechecks && user != nil && !key.IsPluginKey() && !m.ResumeInProgress(ctx, user.ID, key)
+}
+
+// pickedByPlay reports a source that Play takes without weighing it again.
+func (e *warmEntry) pickedByPlay(now time.Time) bool {
+	if !e.plexTap && !e.playProbe {
+		return false
+	}
+	select {
+	case <-e.done:
+		return now.Sub(e.resolvedAt) < playProbeReuseWindow
+	default:
+		return true
+	}
+}
+
+// reweighPrepared weighs prepared as an Auto Play does and returns the source
+// that replaces it, or nil when it stays.
+func (m *Manager) reweighPrepared(ctx context.Context, s *session, prepared *core.Resolution, key core.RatingKey) *core.Resolution {
+	checker, ok := m.deps.Resolver.(preparedAutoRechecker)
+	if !ok || m.ownerChoiceCovers(s, prepared.Release.ID) {
+		return nil
+	}
+	req, _, _ := m.sourceSelectionExclusions(ctx, core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.prefer, Exclude: slices.Clone(prepared.FailedReleases)}, key, "")
+	next, err := checker.RecheckPreparedAuto(ctx, req, prepared)
+	if err != nil || next == nil || next.Release.ID == prepared.Release.ID && bytes.Equal(next.NZB, prepared.NZB) {
+		return nil
+	}
+	return next
+}
+
+// adoptPagePick makes the page's prepared source the one Play picked, in place
+// of the entry e that weighed it.
+func (m *Manager) adoptPagePick(id identity, e, page *warmEntry, viewer core.User) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.warm[id] != e || page.isAborted() {
+		return false
+	}
+	page.plexTap, page.resolvedAt, page.resolveViewer = true, m.now(), viewer
+	page.expires = m.now().Add(preResolveTTL)
+	m.warm[id], e.successor = page, page
+	e.ready.Do(func() { close(e.done) })
+	return true
+}
+
+// dropReplacedPage ends the page's entry unless Play kept its source.
+func (m *Manager) dropReplacedPage(id identity, e, page *warmEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.warm[id] != page && e.successor != page {
+		page.abort()
+	}
+}
+
+// WarmProbeInfoForPage uses preloaded title policy when checking another
+// device's warm probe against the current profile.
+func (m *Manager) WarmProbeInfoForPage(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey) (core.MediaInfo, bool) {
+	info, _, ok := m.warmProbeRelease(ctx, user, caps, key)
+	return info, ok
+}
+
 // WarmProbeRelease pairs the probe with the release it describes.
 func (m *Manager) WarmProbeRelease(user *core.User, caps core.ClientCaps, key core.RatingKey) (core.MediaInfo, string, bool) {
+	return m.warmProbeRelease(context.Background(), user, caps, key)
+}
+
+func (m *Manager) WarmSourceTrackFacts(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey) (core.Release, time.Time, bool) {
+	if user == nil || caps.ClientID == "" {
+		return core.Release{}, time.Time{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.findWarmEntryLocked(ctx, user, caps, key, m.now())
+	if e == nil || e.probe == nil || e.res == nil || e.probe.releaseID != e.res.Release.ID || e.probe.info.Estimated || e.probe.info.StreamListIncomplete {
+		return core.Release{}, time.Time{}, false
+	}
+	return e.res.Release, e.sourceTracksOpenedAt, true
+}
+
+func (m *Manager) warmProbeRelease(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey) (core.MediaInfo, string, bool) {
 	if user == nil || caps.ClientID == "" {
 		return core.MediaInfo{}, "", false
 	}
 	now := m.now()
 	m.mu.Lock()
-	e := m.findWarmEntryLocked(user, caps, key, now)
+	e := m.findWarmEntryLocked(ctx, user, caps, key, now)
 	m.mu.Unlock()
 	if e == nil {
 		return core.MediaInfo{}, "", false
@@ -2131,6 +2759,36 @@ func (m *Manager) WarmProbeRelease(user *core.User, caps core.ClientCaps, key co
 	return probe.info, probe.releaseID, true
 }
 
+// ObserveDetailProbe observes only the detail preparation for this exact
+// account, device, surface and item. It also handles a probe that finished
+// between rendering the placeholders and claiming the completion.
+func (m *Manager) ObserveDetailProbe(user *core.User, caps core.ClientCaps, key core.RatingKey) func(context.Context) bool {
+	if user == nil || caps.ClientID == "" {
+		return nil
+	}
+	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}
+	m.mu.Lock()
+	e := m.warm[id]
+	if e == nil || (!e.detailPreparation && !e.plexTap) || e.detailProbeObserved || !m.now().Before(e.expires) {
+		m.mu.Unlock()
+		return nil
+	}
+	e.detailProbeObserved = true
+	m.mu.Unlock()
+
+	return func(ctx context.Context) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-e.done:
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return ctx.Err() == nil && m.warm[id] == e && m.now().Before(e.expires) &&
+			e.probe != nil && !e.probe.info.Estimated && e.probe.info.HasPlayableMedia()
+	}
+}
+
 // WaitWarmProbe waits up to budget for an already-scheduled warm-up for this
 // user/client/key to finish probing, returning its probed media info when
 // ready (core.WarmProbeWaiter). It never cancels the background warm-up when
@@ -2144,18 +2802,25 @@ func (m *Manager) WaitWarmProbe(ctx context.Context, user *core.User, caps core.
 	}
 	now := m.now()
 	m.mu.Lock()
-	e := m.findWarmEntryLocked(user, caps, key, now)
+	e := m.findWarmEntryLocked(context.Background(), user, caps, key, now)
 	m.mu.Unlock()
 	if e == nil {
 		return core.MediaInfo{}, false
 	}
-	timer := time.NewTimer(budget)
-	defer timer.Stop()
+	var timeout <-chan time.Time
+	var stop func()
+	if m.warmProbeTimer != nil {
+		timeout, stop = m.warmProbeTimer(budget)
+	} else {
+		timer := time.NewTimer(budget)
+		timeout, stop = timer.C, func() { timer.Stop() }
+	}
+	defer stop()
 	select {
 	case <-e.done:
 	case <-ctx.Done():
 		return core.MediaInfo{}, false
-	case <-timer.C:
+	case <-timeout:
 		return core.MediaInfo{}, false
 	}
 	return m.WarmProbeInfo(user, caps, key)
@@ -2163,13 +2828,28 @@ func (m *Manager) WaitWarmProbe(ctx context.Context, user *core.User, caps core.
 
 func warmSelectionMatches(e *warmEntry, profile core.QualityProfile, caps core.ClientCaps) bool {
 	return e.profileKey == profileKey(profile) &&
+		e.caps.ChannelPreloadMaxHeight() == caps.ChannelPreloadMaxHeight() &&
 		releaseparse.EffectiveThreeDMode(profile.ThreeDMode, e.caps) == releaseparse.EffectiveThreeDMode(profile.ThreeDMode, caps) &&
 		slices.Equal(e.caps.VideoCodecs, caps.VideoCodecs) &&
 		reflect.DeepEqual(e.caps.OriginalPlayback, caps.OriginalPlayback) &&
 		e.caps.MaxHeight == caps.MaxHeight && e.caps.MaxBitrateKbps == caps.MaxBitrateKbps &&
+		e.caps.QualityRuleMaxHeight == caps.QualityRuleMaxHeight && e.caps.QualityRuleMaxBitrateKbps == caps.QualityRuleMaxBitrateKbps &&
+		e.caps.PreferredSourceHeight == caps.PreferredSourceHeight && e.caps.NoVideoTranscode == caps.NoVideoTranscode &&
 		e.caps.ExplicitMaxBitrate == caps.ExplicitMaxBitrate &&
-		e.caps.Screen.ReleaseCeiling() == caps.Screen.ReleaseCeiling() &&
 		e.caps.HDR10 == caps.HDR10 && e.caps.DolbyVision == caps.DolbyVision
+}
+
+// warmSelectionWidened reports whether a Play's profile or device caps allow
+// a better pick than the ones a warm-up selected with.
+func warmSelectionWidened(e *warmEntry, profile core.QualityProfile, caps core.ClientCaps) bool {
+	w, prev := e.profileObj, e.caps
+	if prev.UploadBudgetCapKbps > 0 || caps.UploadBudgetCapKbps > 0 {
+		// The shared upload budget moves with other streams, not the device.
+		prev.MaxBitrateKbps, caps.MaxBitrateKbps = 0, 0
+	}
+	return caps.Widens(prev) ||
+		w.MaxHeight > 0 && (profile.MaxHeight == 0 || profile.MaxHeight > w.MaxHeight) ||
+		profile.AllowHDR && !w.AllowHDR || profile.AllowDolbyVision && !w.AllowDolbyVision
 }
 
 // compatibleWarmLocked shares an opening that already has play intent.
@@ -2181,7 +2861,7 @@ func (m *Manager) compatibleWarmLocked(id identity, profile core.QualityProfile,
 	var matchSelection bool
 	for owner, e := range m.warm {
 		if (!e.playProbe && !e.isPromoted()) || owner == id || owner.userID != id.userID ||
-			owner.key != id.key || owner.surface != id.surface || !now.Before(e.expires) {
+			owner.key != id.key || owner.surface != id.surface || owner.variant != id.variant || !now.Before(e.expires) {
 			continue
 		}
 		same := warmSelectionMatches(e, profile, caps)
@@ -2206,15 +2886,22 @@ func (m *Manager) compatibleWarmLocked(id identity, profile core.QualityProfile,
 // acceptable for the Play-time profile and caps (and, for a variant,
 // is the picked release); an unacceptable entry is discarded.
 func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile core.QualityProfile, caps core.ClientCaps, prefer, originalLanguage string, holds *[]func()) *warmEntry {
-	// Warm facts are keyed by viewer/device/title, then checked against the
-	// selected release below; a plan's variant identity is not a warm key.
+	// A tap with an explicit selection gets its own entry. Older warm-ups
+	// are keyed by title and can still supply a matching completed release.
 	id = identity{userID: id.userID, clientID: id.clientID, key: id.key, surface: id.surface}
 	now := m.now()
 	m.mu.Lock()
 	warmID := id
-	e := m.warm[id]
+	var e *warmEntry
+	if !isAutoVersionSelector(prefer) && caps.Protocol == "plex" {
+		warmID.variant, warmID.exact = prefer, true
+		e = m.warm[warmID]
+	}
+	if e == nil {
+		warmID, e = id, m.warm[id]
+	}
 	if e != nil && !now.Before(e.expires) {
-		m.removeWarmLocked(id)
+		m.removeWarmLocked(warmID)
 		e = nil
 	}
 	if e == nil {
@@ -2230,11 +2917,22 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		if race.resolution != nil && isAutoVersionSelector(prefer) &&
 			(!e.originalAudio || e.originalLanguage == strings.TrimSpace(originalLanguage)) &&
 			!m.releaseBlocked(ctx, race.resolution.Release.ID) {
-			return &warmEntry{res: race.resolution}
+			return &warmEntry{res: race.resolution, detailPreparation: e.detailPreparation && caps.Protocol == "jellyfin", resolveViewer: race.viewer}
 		}
 		return nil
 	}
 	sameSelection := warmSelectionMatches(e, profile, caps)
+	if e.nextEpisode && !sameSelection && warmSelectionWidened(e, profile, caps) {
+		// The next-episode warm-up chose its release with the caps of the
+		// episode that was playing. This Play allows more (the app asked
+		// for a reduced conversion of that episode and direct play of this
+		// one), so it selects as a start from the episode list does.
+		if warmID == id {
+			m.removeWarmLocked(warmID)
+		}
+		m.mu.Unlock()
+		return nil
+	}
 	if caps.Protocol == "jellyfin" && core.IsPlaybackDelivery(ctx) && !e.playProbe && !sameSelection {
 		m.mu.Unlock()
 		return nil
@@ -2244,17 +2942,25 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 	case <-e.done:
 	default:
 		joining = true
-		if !sameSelection || !isAutoVersionSelector(prefer) || core.CachedIndexerSearch(ctx) ||
+		if !e.plexTap && (ctx.Value(localSourceRecheckKey{}) != nil || !sameSelection) || (!isAutoVersionSelector(prefer) && !warmID.exact) || core.CachedIndexerSearch(ctx) ||
 			core.IndexerPurpose(ctx) == core.IndexerPurposeDetail {
 			m.mu.Unlock()
 			return nil
 		}
-		if isWarmPlay(ctx) {
+		if isWarmPlay(ctx) && !e.plexTap && (!e.playProbe || e.nextEpisode) {
 			// Foreground selection races the warm's publication separately.
 			m.mu.Unlock()
 			return nil
 		}
-		if !e.sourceReady && !e.playProbe {
+		if !warmID.exact && e.opening != nil && !e.openingPinned && m.preparedSourceCoolingDownLocked(ctx, id.key, prefer, e.opening, now) {
+			if warmID == id {
+				m.removeWarmLocked(warmID)
+				e.cancelOpening()
+			}
+			m.mu.Unlock()
+			return nil
+		}
+		if !e.sourceReady && !e.playProbe && !e.isPromoted() {
 			// A passive decision can bypass a speculative lookup that has
 			// yet to find a source.
 			if warmID == id && !e.isPromoted() {
@@ -2282,10 +2988,15 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		}
 	}
 	if joining {
+		tap := e.plexTap
 		m.mu.Unlock()
 		started := time.Now()
 		budget := takeWarmOpeningWait
-		if deadline, ok := ctx.Deadline(); ok {
+		if tap {
+			// The play-intent worker has its own deadline. Give it ownership
+			// of this attempt until it settles or the play request ends.
+			budget = max(0, time.Until(e.extrasUntil))
+		} else if deadline, ok := ctx.Deadline(); ok {
 			budget = min(budget, deadline.Sub(started)/2)
 		}
 		waitErr := waitFlightDone(ctx, e.done, started.Add(budget))
@@ -2296,14 +3007,37 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 			select {
 			case <-e.done:
 			default:
-				if m.warm[warmID] == e {
+				var stalled *core.Resolution
+				var stalledTitle *core.Title
+				// The joining attempt's deadline expiring while this
+				// candidate is still opening is the remembering event.
+				// Requiring a wall-clock share of the warm entry's life
+				// made the note depend on scheduling, so a press that
+				// timed out on a tap could repeat the same stall.
+				if m.ctx.Err() == nil && (playbackAttemptTimedOut(ctx) || tap && ctx.Err() == nil) &&
+					!warmID.exact && isAutoVersionSelector(prefer) && e.opening != nil && !e.openingPinned {
+					cand := *e.opening
+					stalled = &cand
+					stalledTitle = e.openingTitle
+				}
+				if (ctx.Err() == nil || stalled != nil) && m.warm[warmID] == e {
 					m.removeWarmLocked(warmID)
 					e.cancelOpening()
 				}
 				m.mu.Unlock()
+				if stalled != nil {
+					m.noteTransientAttemptFailure(id.key, stalledTitle, stalled, waitErr)
+				}
 				return nil
 			}
 		}
+	}
+	if next := e.successor; next != nil && m.warm[warmID] == next && next.claimOpening() {
+		// The queue weighed the page's source while this Play waited, and it
+		// stays. Go on with it.
+		defer release()
+		release, e = next.releaseOpeningClaim, next
+		sameSelection = warmSelectionMatches(e, profile, caps)
 	}
 	defer m.mu.Unlock()
 	if m.warm[warmID] != e || ctx.Err() != nil {
@@ -2328,7 +3062,7 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		}
 		return nil
 	}
-	if !isAutoVersionSelector(prefer) && (e.res == nil || !e.res.MatchesVersion(prefer)) {
+	if !isAutoVersionSelector(prefer) && (e.res == nil || !e.res.AcceptsVersion(prefer)) {
 		return nil // keep it: a plain Prepare may still use it
 	}
 	blocked := e.res != nil && m.releaseBlocked(ctx, e.res.Release.ID)
@@ -2358,7 +3092,12 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		*holds = append(*holds, release)
 		release = nil
 	}
-	return &warmEntry{res: &res, probe: probe}
+	return &warmEntry{
+		res: &res, probe: probe, resolvedAt: e.resolvedAt, sourceTracksOpenedAt: e.sourceTracksOpenedAt, resolveViewer: e.resolveViewer, missingUsenet: e.missingUsenet,
+		detailPreparation: sameSelection && e.detailPreparation && caps.Protocol == "jellyfin",
+		plexTap:           e.plexTap && e.profileKey == profileKey(profile),
+		playProbe:         sameSelection && e.playProbe && !e.nextEpisode,
+	}
 }
 
 // InvalidateTitle drops the warm (pre-resolved) entries for a title, from
@@ -2374,6 +3113,11 @@ func (m *Manager) InvalidateTitle(key core.RatingKey) int {
 		return 0
 	}
 	n := m.invalidateWarmAndPreferences(key)
+	m.throughputMu.Lock()
+	m.throughputSamples = slices.DeleteFunc(m.throughputSamples, func(sample throughputSample) bool {
+		return sample.release != "" && titleIncludes(key, sample.key)
+	})
+	m.throughputMu.Unlock()
 	if m.resume != nil {
 		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
 		defer cancel()
@@ -2442,13 +3186,15 @@ func (m *Manager) releaseBlocked(ctx context.Context, id string) bool {
 	return false
 }
 
+// hasActivePlaybackLocked reports whether anybody is watching or about to. A
+// download can run for hours and nobody watches it.
 func (m *Manager) hasActivePlaybackLocked() bool {
 	if m.pendingN > 0 {
 		return true
 	}
 	for _, s := range m.sessions {
 		s.mu.Lock()
-		active := s.stopAt.IsZero() && s.viewerState != "paused"
+		active := s.stopAt.IsZero() && s.viewerState != "paused" && !s.caps.Download
 		s.mu.Unlock()
 		if active {
 			return true
@@ -2458,7 +3204,7 @@ func (m *Manager) hasActivePlaybackLocked() bool {
 }
 
 // userPlaybackActiveLocked reports a playback of userID that is starting
-// or playing (not paused or stopped).
+// or playing (not paused or stopped, and not a download).
 func (m *Manager) userPlaybackActiveLocked(userID int64) bool {
 	if m.pending[userID] > 0 {
 		return true
@@ -2468,7 +3214,7 @@ func (m *Manager) userPlaybackActiveLocked(userID int64) bool {
 			continue
 		}
 		s.mu.Lock()
-		active := s.stopAt.IsZero() && s.viewerState != "paused"
+		active := s.stopAt.IsZero() && s.viewerState != "paused" && !s.caps.Download
 		s.mu.Unlock()
 		if active {
 			return true

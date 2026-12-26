@@ -45,7 +45,7 @@ func (c *Client) ImageURL(path, size string) string {
 	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
 		return path
 	}
-	if size == "" {
+	if size == "" || strings.HasSuffix(path, ".svg") {
 		size = "original"
 	}
 	base := defaultImageBase
@@ -172,9 +172,14 @@ func (c *Client) DiscoverTV(ctx context.Context, p DiscoverParams) (*Paged[TVSho
 
 // MovieDetails fetches full movie details.
 func (c *Client) MovieDetails(ctx context.Context, id int64) (*MovieDetails, error) {
-	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations")
+	includeLang := c.defaultImageLanguages()
+	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations", "include_image_language", includeLang)
 	var out MovieDetails
-	err := c.getJSON(ctx, fmt.Sprintf("/movie/%d", id), q, &out)
+	path := fmt.Sprintf("/movie/%d", id)
+	err := c.getJSON(ctx, path, q, &out)
+	if err == nil && out.Images != nil {
+		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
+	}
 	return &out, err
 }
 
@@ -195,9 +200,14 @@ func (c *Client) TVContentRatings(ctx context.Context, id int64) (*ContentRating
 
 // TVDetails fetches full TV details.
 func (c *Client) TVDetails(ctx context.Context, id int64) (*TVDetails, error) {
-	q := values("append_to_response", "content_ratings,external_ids,credits,aggregate_credits,keywords,alternative_titles,translations,images,similar,recommendations")
+	includeLang := c.defaultImageLanguages()
+	q := values("append_to_response", "content_ratings,external_ids,credits,aggregate_credits,keywords,alternative_titles,translations,images,similar,recommendations", "include_image_language", includeLang)
 	var out TVDetails
-	err := c.getJSON(ctx, fmt.Sprintf("/tv/%d", id), q, &out)
+	path := fmt.Sprintf("/tv/%d", id)
+	err := c.getJSON(ctx, path, q, &out)
+	if err == nil && out.Images != nil {
+		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
+	}
 	return &out, err
 }
 
@@ -212,13 +222,6 @@ func (c *Client) SeasonDetails(ctx context.Context, tvID int64, season int) (*Se
 func (c *Client) SeasonDetailsFresh(ctx context.Context, tvID int64, season int) (*SeasonDetails, error) {
 	var out SeasonDetails
 	err := c.getFreshJSON(ctx, fmt.Sprintf("/tv/%d/season/%d", tvID, season), url.Values{}, &out)
-	return &out, err
-}
-
-// EpisodeDetails fetches one episode.
-func (c *Client) EpisodeDetails(ctx context.Context, tvID int64, season, episode int) (*Episode, error) {
-	var out Episode
-	err := c.getJSON(ctx, fmt.Sprintf("/tv/%d/season/%d/episode/%d", tvID, season, episode), url.Values{}, &out)
 	return &out, err
 }
 
@@ -421,16 +424,26 @@ func cloneValues(q url.Values) url.Values {
 // MovieDetailsFresh and TVDetailsFresh bypass the response cache for callers
 // that must verify current release dates. They never serve a stale response.
 func (c *Client) MovieDetailsFresh(ctx context.Context, id int64) (*MovieDetails, error) {
-	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations")
+	includeLang := c.defaultImageLanguages()
+	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations", "include_image_language", includeLang)
 	var out MovieDetails
-	err := c.getFreshJSON(ctx, fmt.Sprintf("/movie/%d", id), q, &out)
+	path := fmt.Sprintf("/movie/%d", id)
+	err := c.getFreshJSON(ctx, path, q, &out)
+	if err == nil && out.Images != nil {
+		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
+	}
 	return &out, err
 }
 
 func (c *Client) TVDetailsFresh(ctx context.Context, id int64) (*TVDetails, error) {
-	q := values("append_to_response", "content_ratings,external_ids,credits,aggregate_credits,keywords,alternative_titles,translations,images,similar,recommendations")
+	includeLang := c.defaultImageLanguages()
+	q := values("append_to_response", "content_ratings,external_ids,credits,aggregate_credits,keywords,alternative_titles,translations,images,similar,recommendations", "include_image_language", includeLang)
 	var out TVDetails
-	err := c.getFreshJSON(ctx, fmt.Sprintf("/tv/%d", id), q, &out)
+	path := fmt.Sprintf("/tv/%d", id)
+	err := c.getFreshJSON(ctx, path, q, &out)
+	if err == nil && out.Images != nil {
+		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
+	}
 	return &out, err
 }
 
@@ -446,11 +459,6 @@ type UserListPage struct {
 type UserListItem struct {
 	ID        int64  `json:"id"`
 	MediaType string `json:"media_type"`
-}
-
-// UserList retrieves one page using the configured TMDB credentials and cache.
-func (c *Client) UserList(ctx context.Context, id int64, page int) (UserListPage, error) {
-	return GetUserListPage(ctx, c, id, page)
 }
 
 // GetUserListPage retrieves a page through a rate-limited TMDB JSON client.

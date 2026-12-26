@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/auditlog"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -42,6 +43,7 @@ func (h *Handler) manualTitleRoutes(api func(string, http.HandlerFunc)) {
 	api("PATCH /api/catalog/title/{key}/edits", h.handleTitleEdits)
 	api("GET /api/catalog/title/{key}/manual-artwork/{kind}", h.handleManualArtwork)
 	api("POST /api/catalog/title/{key}/manual-artwork/{kind}", h.handleManualArtwork)
+	api("DELETE /api/catalog/title/{key}/manual-artwork/{kind}", h.handleManualArtwork)
 }
 
 func (h *Handler) ownerTitles(w http.ResponseWriter, r *http.Request) (ownerTitles, bool) {
@@ -214,15 +216,32 @@ func (h *Handler) handleManualArtwork(w http.ResponseWriter, r *http.Request) {
 		writeTitleManagementError(w, core.ErrNotFound)
 		return
 	}
-	title, err := svc.EditableTitle(r.Context(), key)
-	if err != nil || title.Key != key || (kind == frontend.ImageStill && title.Type != core.TypeEpisode) || (kind != frontend.ImageStill && title.ManualType == "" && (r.Method == http.MethodPost || title.ManualArtwork == 0)) {
-		writeTitleManagementError(w, core.ErrNotFound)
-		return
+	if key.Kind() != core.KindCollection && key.Kind() != core.KindSmart {
+		title, err := svc.EditableTitle(r.Context(), key)
+		if err != nil || title == nil || title.Key != key || kind == frontend.ImageStill && title.Type != core.TypeEpisode {
+			writeTitleManagementError(w, core.ErrNotFound)
+			return
+		}
 	}
 	access, _ := RequestAccess(r.Context())
 	viewer := &core.Viewer{ID: access.OwnerID, IsOwner: true}
 	if r.Method == http.MethodPost {
 		if err := a.UploadManualArtwork(w, r, viewer, key, kind); err != nil {
+			writeTitleManagementError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		clearer, ok := a.(interface {
+			ClearManualArtwork(context.Context, *core.Viewer, core.RatingKey, string) error
+		})
+		if !ok {
+			writeTitleManagementError(w, core.ErrNotAvailable)
+			return
+		}
+		if err := clearer.ClearManualArtwork(r.Context(), viewer, key, kind); err != nil {
 			writeTitleManagementError(w, err)
 			return
 		}
@@ -238,6 +257,20 @@ func (h *Handler) handleManualArtwork(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	if source, ok := a.(interface {
+		MediuxAttribution(context.Context, *core.Title, string, []byte) *artwork.MediuxAttribution
+	}); ok {
+		if credit := source.MediuxAttribution(r.Context(), &core.Title{Key: key}, kind, data); credit != nil {
+			if credit.Revision != "" {
+				w.Header().Set("X-Ether-Mediux-Artwork", "1")
+			}
+			if credit.CreatorURL != "" {
+				// Credits with a profile URL have a validated ASCII username.
+				w.Header().Set("X-Ether-Mediux-Creator", credit.CreatorUsername)
+				w.Header().Set("X-Ether-Mediux-Creator-URL", credit.CreatorURL)
+			}
+		}
+	}
 	_, _ = w.Write(data)
 }
 

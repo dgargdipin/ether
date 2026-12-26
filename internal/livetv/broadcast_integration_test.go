@@ -111,6 +111,7 @@ func (w continuityResponse) Write(p []byte) (int, error) {
 // The broadcast clock, not a hand-fed encoder, owns this outage and recovery.
 // Decode both viewer transports straight through, including the screen cut.
 func TestBroadcastRealContinuity(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real ffmpeg continuity")
 	}

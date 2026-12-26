@@ -24,6 +24,34 @@ type CacheVerdict struct {
 	// the provider gave no TTL (Service defaults apply); zero means no
 	// caching guarantee, so the verdict is used now and not remembered.
 	TTL time.Duration
+	// A nil file list means the provider supplied no file information.
+	Files []File
+}
+
+type fileCacheChecker interface {
+	checkCachedFiles(context.Context, []string) (map[string]CacheVerdict, error)
+}
+
+type cachedFileLister interface {
+	cachedFiles(context.Context, string) ([]File, error)
+}
+
+func cachedPlaybackOnly(kind string) bool {
+	info, _ := LookupKind(kind)
+	return info.Capabilities.CachedPlaybackOnly
+}
+
+// Bound the total attempt, including slot waits and any follow-up link call.
+// Leave most of a caller's remaining time for other accounts.
+func (e *entry) cachedPlaybackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !cachedPlaybackOnly(e.config().Kind) {
+		return ctx, func() {}
+	}
+	timeout := 2 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)/3)
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // VerdictOf reads the tri-state CheckCached result for one hash.

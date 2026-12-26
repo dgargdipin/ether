@@ -12,7 +12,18 @@ import (
 
 type countingShowCatalog struct {
 	*fakeCatalog
-	gets, batches int
+	gets, batches, storedBatches int
+}
+
+func (c *countingShowCatalog) ResolveStoredShowParents(_ context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	c.storedBatches++
+	out := map[core.RatingKey]core.Title{}
+	for _, key := range keys {
+		if title, ok := c.titles[key]; ok {
+			out[key] = title
+		}
+	}
+	return out, nil
 }
 
 func (c *countingShowCatalog) Get(ctx context.Context, k core.RatingKey) (*core.Title, error) {
@@ -64,6 +75,12 @@ func TestRenderResolvesEpisodeShowLanguagesInOneBatch(t *testing.T) {
 	f.srv.preloadShowLanguages(reqmemo.With(context.Background()), pr, eps, renderOpts{media: true})
 	if cat.batches != 1 {
 		t.Fatal("a stream-less render resolved shows")
+	}
+	// Even one probed row uses the stored reader on a section page.
+	ctx = reqmemo.With(context.Background())
+	f.srv.preloadShowLanguages(ctx, pr, eps[:1], renderOpts{media: true, storedOnly: true}, eps[0].Key)
+	if got := f.srv.showLanguage(ctx, eps[0].ShowKey); got != "ja" || cat.storedBatches != 1 || cat.batches != 1 || cat.gets != 0 {
+		t.Fatalf("stored list language %q after %d stored batches, %d detail batches and %d single reads", got, cat.storedBatches, cat.batches, cat.gets)
 	}
 	// Outside a read request each lookup is a plain Get.
 	if got := f.srv.showLanguage(context.Background(), core.ShowKey(9100)); got != "ja" || cat.gets != 1 {

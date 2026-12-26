@@ -24,13 +24,13 @@ type Local struct {
 	external        *SignInProviders
 	db              *sql.DB
 	verify          func(string, string) bool
-	onViewerCreated atomic.Pointer[func(viewerID int64, username, role, source string)]
+	onViewerCreated atomic.Pointer[func(viewerID int64, username, role, source string, settings ViewerSettings)]
 	background      *backgroundWrites
 }
 
 // SetOnViewerCreated installs an optional observer invoked after a local viewer
 // or owner account is created or activated.
-func (l *Local) SetOnViewerCreated(fn func(viewerID int64, username, role, source string)) {
+func (l *Local) SetOnViewerCreated(fn func(viewerID int64, username, role, source string, settings ViewerSettings)) {
 	if l == nil {
 		return
 	}
@@ -41,12 +41,12 @@ func (l *Local) SetOnViewerCreated(fn func(viewerID int64, username, role, sourc
 	l.onViewerCreated.Store(&fn)
 }
 
-func (l *Local) emitViewerCreated(viewerID int64, username, role, source string) {
+func (l *Local) emitViewerCreated(viewerID int64, username, role, source string, settings ViewerSettings) {
 	if l == nil {
 		return
 	}
 	if fn := l.onViewerCreated.Load(); fn != nil && *fn != nil {
-		(*fn)(viewerID, username, role, source)
+		(*fn)(viewerID, username, role, source, settings)
 	}
 }
 
@@ -215,7 +215,7 @@ func (l *Local) Authenticate(ctx context.Context, username, password string) (vi
 	err = l.db.QueryRowContext(ctx, `SELECT l.viewer_id,l.id,l.password_hash FROM identity_links l JOIN auth_users u ON u.id=l.viewer_id WHERE l.provider='local' AND l.subject=? AND u.active=1 AND u.origin NOT IN ('dlna_guest','sign_in')`, username).Scan(&viewerID, &identityID, &hash)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
-		return 0, 0, err
+		return 0, 0, notJudged(err)
 	}
 	if missing {
 		hash = dummyPasswordHash

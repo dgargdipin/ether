@@ -930,40 +930,45 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 		return b.rarFullScan(ctx, vols)
 	}
 
-	read := func(k int) (*archive.RARFile, error) {
+	read := func(k int) (*archive.RARFile, int, error) {
 		maxFiles := 1
 		if hasMovieHint && k == n-1 {
 			maxFiles = 0
 		}
 		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], maxFiles))
 		if err != nil {
-			return nil, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
+			return nil, -1, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
 		}
 		if err := b.checkRARVolume(v); err != nil {
-			return nil, err
+			return nil, -1, err
 		}
 		if hasMovieHint && rarVideoFileCount(v.Files) > 1 {
-			return nil, nil
+			return nil, -1, nil
 		}
 		if (k > 0 && rarVolumeClaimsFirst(v)) || (v.Number >= 0 && v.Number != k) {
-			return nil, nil
+			return nil, -1, nil
 		}
-		if len(v.Files) == 0 || v.Files[0].Name != main.Name || !v.Files[0].SplitBefore {
-			return nil, nil
+		if v.Format != v0.Format || len(v.Files) == 0 {
+			return nil, -1, nil
 		}
-		return &v.Files[0], nil
+		f := &v.Files[0]
+		if f.Name != main.Name || !f.SplitBefore || !f.Stored || f.Encrypted || f.Solid || f.Dir || f.NonRegular {
+			return nil, -1, nil
+		}
+		return f, v.Number, nil
 	}
-	f1, err := read(1)
+	f1, num1, err := read(1)
 	if err != nil {
 		return nil, err
 	}
-	fl := f1
+	fl, numLast := f1, num1
 	if n > 2 {
-		if fl, err = read(n - 1); err != nil {
+		if fl, numLast, err = read(n - 1); err != nil {
 			return nil, err
 		}
 	}
-	if f1 == nil || fl == nil || fl.SplitAfter {
+	if f1 == nil || fl == nil || fl.SplitAfter || f1.SplitAfter != (n > 2) ||
+		!main.Stored || main.Solid || main.Dir || main.NonRegular {
 		return b.rarFullScan(ctx, vols)
 	}
 
@@ -985,13 +990,27 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 	}
 	p := newPlan(b.rel, kindRAR, path.Base(main.Name), main.UnpackedSize, vols, info, verified)
 	p.member = main.Name
+	p.uniformRAR = true
+	p.rarFormat = v0.Format
+	p.rarTail = n
+	p.extendRARAnchors()
 	if err := p.init(); err != nil {
-		// The uniform model does not add up: learn every volume.
-		if debuggate.Enabled(ctx, b.e.log) {
-			b.e.log.Debug("rar uniform layout rejected; reading all volume headers", "outcome", logredact.ErrorKind(err))
+		if core.DiscNavigation(ctx) || isISOName(p.name) {
+			return b.rarFullScan(ctx, vols)
 		}
-		if err := p.rebuildExact(ctx, verifier{e: b.e, prio: b.prio, fo: b.fo}); err != nil {
-			return nil, err
+		// Archive headers must prove the positions of both continuation
+		// anchors. Filenames and regrouped ordering cannot prove adjacency.
+		if v0.Number != 0 || num1 != 1 || numLast != n-1 {
+			if err := p.rebuildExact(ctx, verifier{e: b.e, prio: b.prio, fo: b.fo}); err != nil {
+				return nil, err
+			}
+			return p, nil
+		}
+		// Even when the middle does not fit the model, the header-proven
+		// head and tail are enough to open an ordinary video and probe it.
+		// Resolve the middle only if a read actually needs it.
+		if !p.initRARAnchors() {
+			return b.rarFullScan(ctx, vols)
 		}
 	}
 	return p, nil
@@ -1097,11 +1116,14 @@ func (b *builder) rarFullScan(ctx context.Context, vols []*postedFile) (*plan, e
 		}); err != nil {
 			return nil, err
 		}
-	} else if err := b.heads(ctx, vols); err != nil {
-		return nil, err
 	}
 	parsed := make([]*archive.RARVolume, len(vols))
 	err := b.parallel(ctx, len(vols), func(ctx context.Context, k int) error {
+		// Parse while the first article is hot. Warming the entire set
+		// before parsing evicts the earliest articles on large archives.
+		if _, err := b.e.segment(ctx, b.rel, vols[k], 0, b.prio, b.fo); err != nil {
+			return err
+		}
 		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], 0))
 		if err != nil {
 			return fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
@@ -1513,7 +1535,7 @@ func (b *builder) chooseMember(members []archive.Member) *archive.Member {
 		var maxSize int64
 		for _, m := range members {
 			info := nzb.Classify(m.Name)
-			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra {
+			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra && !info.PossibleExtra {
 				features = append(features, m)
 				if m.Size > maxSize {
 					maxSize = m.Size
@@ -1585,7 +1607,7 @@ func archiveEpisodeSizeGate(members []archive.Member, h nzb.EpisodeHint) release
 	sized := make([]releaseparse.PackSizedFile, 0, len(members))
 	for _, m := range members {
 		info := nzb.Classify(m.Name)
-		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra {
+		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && !info.PossibleExtra {
 			sized = append(sized, releaseparse.PackSizedFile{Path: m.Name, Size: m.Size})
 		}
 	}
@@ -1665,7 +1687,7 @@ func singleUnnamedMember(h nzb.EpisodeHint, members []archive.Member) *archive.M
 		}
 		info := nzb.Classify(m.Name)
 		switch {
-		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && (!info.PossibleExtra || m.Name == chosen.Name):
 			playable++
 		case info.Kind == nzb.KindISO:
 			playable++
@@ -1803,8 +1825,16 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 		return nil
 	}
 	for _, pf := range c.files {
-		seg, ok := b.e.hot.get(segKey{b.rel.digest, pf.segBase})
-		if !ok || seg == nil || seg.begin != 0 {
+		seg, _ := b.e.hot.get(segKey{b.rel.digest, pf.segBase})
+		if seg == nil {
+			// A cold Play may already have the first article from the
+			// descriptor download. Inspect it before planning more volumes.
+			id := pf.msgID(0)
+			if head := openingArticleFor(ctx, id); head != nil {
+				seg = b.e.completedOpeningSegment(pf, 0, head)
+			}
+		}
+		if seg == nil || seg.begin != 0 {
 			continue
 		}
 		v, err := b.readCachedRARVolume(ctx, pf, seg.data)
@@ -1825,7 +1855,8 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 // is not a sample or extra; failing that (obfuscated inner names), the
 // largest file without a known non-video type if it dominates the archive.
 func chooseMember(members []archive.Member) *archive.Member {
-	var best, disc, anon *archive.Member
+	var best, disc, anon, possible *archive.Member
+	possibleCount := 0
 	better := func(candidate, current *archive.Member) bool {
 		if current == nil {
 			return true
@@ -1846,7 +1877,10 @@ func chooseMember(members []archive.Member) *archive.Member {
 		total += max(m.Size, 0)
 		info := nzb.Classify(m.Name)
 		switch {
-		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+		case info.Sample || info.Extra:
+		case info.PossibleExtra && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO):
+			possible, possibleCount = m, possibleCount+1
+		case info.Kind == nzb.KindVideo:
 			if better(m, best) {
 				best = m
 			}
@@ -1868,6 +1902,9 @@ func chooseMember(members []archive.Member) *archive.Member {
 	}
 	if anon != nil && (anon.Size*2 >= total || (anon.Size < 0 && total == 0)) {
 		return anon
+	}
+	if possibleCount == 1 {
+		return possible
 	}
 	return nil
 }

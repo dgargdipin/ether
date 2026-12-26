@@ -17,13 +17,18 @@ var openCLProbes sync.Map // FFmpeg path and version to *openCLProbe
 type openCLProbe struct {
 	check       func() bool
 	once        sync.Once
+	ready       atomic.Bool
 	unavailable atomic.Bool
 }
 
 func newOpenCLProbe(d hwDetector) *openCLProbe {
+	return newOpenCLProbeFor(context.Background(), d)
+}
+
+func newOpenCLProbeFor(ctx context.Context, d hwDetector) *openCLProbe {
 	d.background = true
 	return &openCLProbe{check: func() bool {
-		return d.testRun(context.Background(), []string{
+		return d.testRun(ctx, []string{
 			"-hide_banner", "-nostdin", "-loglevel", "error",
 			"-init_hw_device", openCLDevice,
 			"-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1", "-f", "null", "-",
@@ -44,6 +49,7 @@ func (f features) canOpenCLToneMap() bool {
 		if !p.check() {
 			p.unavailable.Store(true)
 		}
+		p.ready.Store(true)
 	})
 	return !p.unavailable.Load()
 }
@@ -51,16 +57,30 @@ func (f features) canOpenCLToneMap() bool {
 // Classify failures using the arguments that actually ran. A source error
 // from an ordinary software graph must still reach input recovery.
 type hardwareInitCheck struct {
-	device bool
-	openCL bool
+	device         bool
+	openCL         bool
+	vaapiDirectMap bool
 }
 
 func hardwareInitCheckFor(args []string) hardwareInitCheck {
+	graph := filterGraph(args)
 	return hardwareInitCheck{
 		device: contains(args, "-init_hw_device") || contains(args, "-vaapi_device") ||
 			contains(args, "-qsv_device") || hasHardwareDecode(args),
-		openCL: strings.Contains(filterGraph(args), "tonemap_opencl="),
+		openCL:         strings.Contains(graph, "tonemap_opencl="),
+		vaapiDirectMap: strings.Contains(graph, vaapiVulkanImport),
 	}
+}
+
+func (c hardwareInitCheck) vaapiMapFailed(stderr string) bool {
+	if !c.vaapiDirectMap || c.failed(stderr) {
+		return false
+	}
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "failed to map frame") ||
+		strings.Contains(lower, "failed to map hwframe") ||
+		strings.Contains(lower, "failed to derive device") ||
+		strings.Contains(lower, "failed to create derived frames context")
 }
 
 func (c hardwareInitCheck) failed(stderr string) bool {

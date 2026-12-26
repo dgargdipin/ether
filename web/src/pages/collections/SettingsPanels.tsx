@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useMemo, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
+import { NativeColorPicker } from "../../components/ColorPicker";
 import { Field, NumberInput } from "../../components/fields";
 import { TitleSearch } from "../../components/pickers";
 import type { ArtworkMode, CollectionSpec, TitleCard } from "../../lib/contract";
@@ -56,7 +57,7 @@ export function SchedulePanel({ spec, update }: { spec: CollectionSpec; update: 
         />
       </label>
       {rotate ? (
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <label className="flex items-center gap-2">
             {t("Titles shown")}
             <NumberInput
@@ -288,7 +289,7 @@ export function ArtworkPanel({
           }}
         />
         {preview.some((title) => artworkSource(title.poster)) ? (
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
             {preview
               .filter((title) => artworkSource(title.poster))
               .slice(0, 8)
@@ -384,21 +385,12 @@ export function ArtworkPanel({
               />
             ))}
             {swatches.length ? (
-              <label className="flex items-center gap-1.5 text-xs text-fg-muted">
-                <input
-                  type="color"
-                  value={/^#[0-9a-f]{6}$/i.test(accent) ? accent : swatches[0]!.hex}
-                  onChange={(e) =>
-                    update(
-                      { artwork: { ...spec.artwork, accent: e.currentTarget.value } },
-                      "accent",
-                    )
-                  }
-                  className="size-8 cursor-pointer rounded-full border border-border bg-transparent p-0"
-                  aria-label={t("Custom accent colour")}
-                />
-                {t("Custom")}
-              </label>
+              <NativeColorPicker
+                label={t("Custom")}
+                ariaLabel={t("Custom accent colour")}
+                value={/^#[0-9a-f]{6}$/i.test(accent) ? accent : swatches[0]!.hex}
+                onChange={(accent) => update({ artwork: { ...spec.artwork, accent } }, "accent")}
+              />
             ) : null}
           </div>
         </Field>

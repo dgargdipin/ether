@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -99,10 +100,13 @@ func (s *Server) handleHistoryTop(w http.ResponseWriter, r *http.Request) {
 		keys[i] = h.Key
 		counts[h.Key] = h
 	}
-	titles := s.getTitles(r.Context(), keys)
+	titles := s.rankedHistoryTitles(r.Context(), keys)
 	ctx := s.withRatingBatch(r.Context(), pr.User, titles)
 	vis := s.visibilityCtx(ctx)
-	// Fetch is batched; retain the rank selected by the statistics index.
+	// Prepare local movie admission and library membership for the whole rank
+	// window before the point checks start.
+	ctx = vis.PrepareTitles(ctx, pr.User, titles)
+	// Retain the rank selected by the statistics index.
 	byKey := map[frontend.RatingKey]frontend.Title{}
 	for _, t := range titles {
 		byKey[t.Key] = t
@@ -114,7 +118,7 @@ func (s *Server) handleHistoryTop(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	full, _ := r.Context().Value(historyPopularKey{}).(bool)
-	mc.Metadata = s.renderTitles(r.Context(), pr, titles, renderOpts{media: true, storedOnly: true, detail: full, guids: full, detailEpisodes: full})
+	mc.Metadata = s.renderTitles(ctx, pr, titles, renderOpts{media: true, storedOnly: true, detail: full, guids: full, detailEpisodes: full})
 	for i := range mc.Metadata {
 		md := &mc.Metadata[i]
 		key, _ := frontend.ParseRatingKey(md.RatingKey)
@@ -140,6 +144,14 @@ func (s *Server) handleHistoryTop(w http.ResponseWriter, r *http.Request) {
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
 }
+
+func (s *Server) rankedHistoryTitles(ctx context.Context, keys []frontend.RatingKey) []frontend.Title {
+	if catalog, ok := s.catalog().(frontend.RankedHistoryTitleReader); ok && len(keys) > 0 && !slices.ContainsFunc(keys, s.isExpKindKey) {
+		return catalog.RankedHistoryTitles(ctx, keys)
+	}
+	return s.getTitles(ctx, keys)
+}
+
 func (s *Server) handleHistoryTopUsers(w http.ResponseWriter, r *http.Request) {
 	pr := FromContext(r.Context())
 	key, err := frontend.ParseRatingKey(chi.URLParam(r, "key"))

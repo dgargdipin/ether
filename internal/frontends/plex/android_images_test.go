@@ -44,7 +44,7 @@ func TestAndroidPhotoConnectionAndFormat(t *testing.T) {
 					if art == "" || !strings.HasPrefix(art, "/") || strings.Contains(art, ownerToken) {
 						t.Fatalf("art URL: %q", art)
 					}
-					for _, base := range []string{"", "http://127.0.0.1:32400", "https://10-0-0-43.server.plex.direct:32450", "https://previous-connection.invalid:443"} {
+					for _, base := range []string{"", "http://127.0.0.1:32400", "https://10-20-30-40.server.plex.direct:32450", "https://previous-connection.invalid:443"} {
 						q := url.Values{"url": {base + art}, "width": {"300"}, "height": {"450"}, "minSize": {"1"}, "upscale": {"1"}, "format": {"jpeg"}}
 						target := "/photo/:/transcode?" + q.Encode()
 						rec := f.get(t, target, "X-Plex-Product", product, "X-Plex-Platform", "Android")

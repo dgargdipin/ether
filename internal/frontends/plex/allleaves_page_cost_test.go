@@ -101,4 +101,49 @@ func TestSectionAllLeavesPageCostCeiling(t *testing.T) {
 	// The total probe must not walk the section either.
 	measure("size-1 total", "/library/sections/2/allLeaves?includeGuids=1&X-Plex-Container-Start=0&X-Plex-Container-Size=1", 1)
 	measure("updatedAt page", "/library/sections/2/allLeaves?includeGuids=1&sort=updatedAt:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=200", 200)
+	measure("typed episode grid", "/library/sections/2/all?type=4&X-Plex-Container-Start=0&X-Plex-Container-Size=50", 50)
+}
+
+// Exercise the typed /all path with more matches than the old count cap,
+// including an untallied predicate and a page beyond NowSeen's second page.
+func TestSectionFilteredTotalsAcrossPages(t *testing.T) {
+	db := store.OpenTest(t)
+	c, err := catalog.New(db, nil, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return fixedNow }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 1200
+	_, err = db.Exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?)
+		INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,year)
+		SELECT CAST(? AS BIGINT)+n,'movie','Movie','movie',?,1,CASE WHEN n=1 THEN 2021 ELSE 2020 END FROM seq`,
+		total+1, int64(core.MovieKey(1))-1, fixedNow.Add(-24*time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(func(d *testServerDeps) { d.Catalog = c; d.DB = db })
+	defer f.srv.Close()
+	for _, tc := range []struct {
+		query string
+		total int
+	}{
+		{total: total + 1},
+		{query: "&year!=2021", total: total},
+	} {
+		for _, start := range []int{0, 500, 1000, tc.total} {
+			path := fmt.Sprintf("/library/sections/1/all?type=1&sort=titleSort&X-Plex-Container-Start=%d&X-Plex-Container-Size=500%s", start, tc.query)
+			rec := f.get(t, path, "Accept", "application/json")
+			var body struct{ MediaContainer model.MediaContainer }
+			if rec.Code != 200 {
+				t.Fatalf("%s: HTTP %d %s", path, rec.Code, rec.Body.String())
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			mc := body.MediaContainer
+			wantSize := min(500, tc.total-start)
+			if mc.TotalSize == nil || *mc.TotalSize != tc.total || mc.Size != wantSize {
+				t.Fatalf("%s: totalSize=%v size=%d, want %d/%d", path, mc.TotalSize, mc.Size, tc.total, wantSize)
+			}
+		}
+	}
 }

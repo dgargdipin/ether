@@ -32,7 +32,7 @@ func TestStoredEpisodeTotalBySeriesMatchesDirectCount(t *testing.T) {
 	}
 	direct := func(f core.Filter) int {
 		t.Helper()
-		where, args, err := c.storedEpisodesWhere(f)
+		where, args, err := c.storedEpisodesWhere(ctx, f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -105,6 +105,21 @@ func TestStoredEpisodeTotalBySeriesMatchesDirectCount(t *testing.T) {
 		}
 		if want := direct(f); got != want || want == 0 {
 			t.Fatalf("hidden set %+v: by series %d, direct %d", f, got, want)
+		}
+	}
+	futurePin, unknownPin, hiddenPin := core.EpisodeKey(5, 1, 5), core.EpisodeKey(2, 1, 2), core.EpisodeKey(5, 1, 1)
+	c.SetPlaybackPins(func(k core.RatingKey) bool { return k == futurePin || k == unknownPin || k == hiddenPin })
+	c.pinVisibility.Store(&pinVisibility{
+		gen: c.pinGen.Load(), at: time.Now(),
+		keys: []int64{int64(futurePin), int64(unknownPin), int64(hiddenPin)},
+	})
+	cap := core.Filter{MaxContentRating: "TV-MA"}
+	f = core.Filter{Type: core.TypeShow, ChildVisibility: &cap, HiddenEpisodeSeq: 7}
+	want := direct(f)
+	for i := 0; i < 3; i++ {
+		got, err := c.CountStoredEpisodes(ctx, f)
+		if err != nil || got != want {
+			t.Fatalf("count %d with pins: got %d, want %d: %v", i, got, want, err)
 		}
 	}
 }

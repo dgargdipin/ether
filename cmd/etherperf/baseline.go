@@ -407,7 +407,11 @@ func runBaselineFixture(ctx context.Context, args []string) error {
 	port := f.Int("port", 32400, "Plex port inside the container")
 	bin := f.String("bin", "", "ether binary that migrates the new database (default: build ./cmd/ether)")
 	from := f.String("from", "", "copy this existing fixture data directory (e.g. the shared 1.3M one) instead of generating")
+	readyTimeout := f.Duration("ready-timeout", defaultReadyTimeout, "maximum time to wait for Ether to be ready")
 	_ = f.Parse(args)
+	if *readyTimeout <= 0 {
+		return fmt.Errorf("-ready-timeout must be positive")
+	}
 	scale := map[string]perfharness.Scale{"small": perfharness.SmallScale, "large": perfharness.LargeScale}[*scaleName]
 	if (scale.Movies == 0 && *from == "") || *out == "" {
 		return errors.New("-scale small|large (or -from DATA_DIR) and -out are required")
@@ -455,7 +459,7 @@ func runBaselineFixture(ctx context.Context, args []string) error {
 	if err := setServer(filepath.Join(dir, "config.json"), "127.0.0.1", *port+100); err != nil {
 		return err
 	}
-	if _, err := migrateCopy(ctx, server, dir, *port+100, absPath(*out)); err != nil {
+	if _, err := migrateCopy(ctx, server, dir, *port+100, absPath(*out), *readyTimeout); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	// The migrating start saved its loopback listener; serve on the

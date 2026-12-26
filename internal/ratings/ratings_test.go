@@ -179,11 +179,15 @@ func TestCertificationHandOffAndBackfill(t *testing.T) {
 }
 
 func TestOMDbRefusalPausesBackfillWithoutAdvancingCursor(t *testing.T) {
-	if _, _, err := parseOMDb([]byte(`{"Response":"False","Error":"Request limit reached!"}`)); !errors.Is(err, errProviderRefused) {
-		t.Fatalf("expected errProviderRefused for OMDb 200 quota error, got %v", err)
-	}
-	if _, _, err := parseOMDb([]byte(`{"Response":"False","Error":"Invalid API key!"}`)); !errors.Is(err, errProviderRefused) {
-		t.Fatalf("expected errProviderRefused for OMDb 200 key error, got %v", err)
+	for body, code := range map[string]ProviderErrorCode{
+		`{"Response":"False","Error":"Request limit reached!"}`: ProviderDailyLimit,
+		`{"Response":"False","Error":"Invalid API key!"}`:       ProviderKeyRejected,
+	} {
+		_, _, err := parseOMDb([]byte(body))
+		var failure *ProviderError
+		if !errors.As(err, &failure) || failure.Code != code {
+			t.Fatalf("expected %s for %s, got %v", code, body, err)
+		}
 	}
 
 	ctx := context.Background()
@@ -205,10 +209,11 @@ func TestOMDbRefusalPausesBackfillWithoutAdvancingCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.qmu.Lock()
-	s.cooldown["omdb"] = now.Add(time.Hour)
+	pause := &ProviderError{Provider: "omdb", Code: ProviderSlowDown, RetryAt: now.Add(time.Hour)}
+	s.cooldown["omdb"] = pause
 	s.qmu.Unlock()
 	err = s.RefreshMissing(ctx)
-	if !errors.Is(err, errProviderRefused) || scanned != 1 || s.backfillAfter != 0 {
-		t.Fatalf("paused backfill err=%v scanned=%d cursor=%d, want provider refusal and 1/0", err, scanned, s.backfillAfter)
+	if !errors.Is(err, pause) || scanned != 1 || s.backfillAfter != 0 {
+		t.Fatalf("paused backfill err=%v scanned=%d cursor=%d, want provider cooldown and 1/0", err, scanned, s.backfillAfter)
 	}
 }

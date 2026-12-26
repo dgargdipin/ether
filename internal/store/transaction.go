@@ -5,10 +5,16 @@ import (
 	"database/sql"
 )
 
+const postgresReadWithoutJIT = `SET LOCAL jit = off`
+
 // CustomPlanReader keeps PostgreSQL reads sensitive to their bound values.
 // The cleanup ends the read-only transaction and resets its local setting.
 // Defer it before querying, and close any rows before it runs.
 func CustomPlanReader(ctx context.Context, db *sql.DB) (Querier, func(), error) {
+	return localPostgresRead(ctx, db, `SET LOCAL plan_cache_mode = force_custom_plan`)
+}
+
+func localPostgresRead(ctx context.Context, db *sql.DB, setting string) (Querier, func(), error) {
 	if DialectOf(db) != Postgres {
 		return db, func() {}, nil
 	}
@@ -16,7 +22,7 @@ func CustomPlanReader(ctx context.Context, db *sql.DB) (Querier, func(), error) 
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`); err != nil {
+	if _, err := tx.ExecContext(ctx, setting); err != nil {
 		_ = tx.Rollback()
 		return nil, nil, err
 	}

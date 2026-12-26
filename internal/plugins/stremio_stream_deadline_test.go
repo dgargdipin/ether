@@ -107,7 +107,7 @@ func okJSON(r *http.Request, body string) *http.Response {
 		Body: io.NopCloser(strings.NewReader(body)), Request: r}
 }
 
-func TestStremioStreamRouteGetsSixtySecondsOthersUnchanged(t *testing.T) {
+func TestStreamRouteDeadlinesByPluginType(t *testing.T) {
 	s := newStremioDeadlineEnv(t, func(r *http.Request) (*http.Response, error) { return okJSON(r, `{"streams":[]}`), nil })
 	addon := s.install(t, "community.example.stremio", true)
 	plain := s.install(t, "community.example.plain", false)
@@ -124,13 +124,11 @@ func TestStremioStreamRouteGetsSixtySecondsOthersUnchanged(t *testing.T) {
 		units    int64
 		advert   time.Duration
 	}{
-		// The stream route is the only one that changed.
 		{addon.ID, "/stream/movie/tt0000001.json", "1m0s", 600000, 60 * time.Second},
 		{addon.ID, "/stream/series/tt0000001:1:1.json", "1m0s", 600000, 60 * time.Second},
 		{addon.ID, "/catalog/movie/top.json", "20s", 200000, 20 * time.Second},
 		{addon.ID, "/meta/movie/tt0000001.json", "10s", 100000, 10 * time.Second},
-		// An ordinary plugin keeps its 3 s viewer stream slice.
-		{plain.ID, "/stream/movie/tt0000001.json", "3s", 30000, 3 * time.Second},
+		{plain.ID, "/stream/movie/tt0000001.json", "10s", 100000, 10 * time.Second},
 		{plain.ID, "/ether/open/x", "3s", 30000, 3 * time.Second},
 	} {
 		before := time.Now().UTC().Truncate(time.Second)

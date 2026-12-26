@@ -2,7 +2,6 @@ package plex
 
 import (
 	"context"
-	"errors"
 	"net/url"
 	"strings"
 	"sync"
@@ -26,24 +25,12 @@ import (
 //     PMS without a file check, so Plezy rejects its cached row at Play
 //     and re-fetches. Missing flags still read as playable in Plezy
 //     (isPlayable is accessible != false && exists != false).
-//   - That re-fetch is play intent. The detail-screen fetch and the
-//     play-time fetch are identical on the wire (same endpoint, same
-//     includeChapters/includeMarkers/checkFiles/includeStreams), so the
-//     only reliable signal is state: this client was already served an
-//     incomplete row for this title and is asking again. Then the
-//     request waits, bounded, on the shared resolve+probe flight — the
-//     same warm entry the following file request opens — and answers
-//     with the real streams and the viewer's rule-selected subtitle.
-//
-// The first (browsing) fetch never waits and starts nothing beyond the
-// detail warm-up scheduleDetailWarm already runs for every client.
+//   - A re-fetch at Play admits preparation under the same identity the
+//     file request will use and can wait for the selected file’s headers.
 
 const (
-	// plezyPlayProbeWait bounds the play-time re-fetch's wait for the
-	// shared resolve+probe flight. The playback manager stops waiting
-	// early while the source is still being searched; the following
-	// file.mkv joins the same flight.
-	plezyPlayProbeWait = playIntentProbeWait
+	// plezyPlayProbeWait bounds the preparation call on older playback hosts.
+	plezyPlayProbeWait = 4 * time.Second
 	// plezyVersionProbeWait bounds parallel header probes on free-source
 	// non-Auto versions during a Plezy play-time metadata read (#678).
 	plezyVersionProbeWait = 4 * time.Second
@@ -166,11 +153,7 @@ func (st *plezyReaskStore) forget(k plezyReaskKey) {
 
 // plezyFirstPlay runs on a single-item metadata read for a playable
 // title. Nothing happens unless the client is Plezy asking with file
-// checks (its detail and playback fetches both do). On browsing reads it
-// never waits; on a play-intent fetch (Plezy's getVideoPlaybackData query
-// shape or an armed re-ask after plezyReaskMinAge) it waits, bounded, for
-// Auto's resolve+probe flight when needed and for parallel header probes
-// on unprobed free-source non-Auto versions (#618, #678).
+// checks. A play-time re-ask can wait for headers from an opened source.
 func (s *Server) plezyFirstPlay(ctx, reqCtx context.Context, pr *Request, t *frontend.Title, q url.Values, rawQuery string) {
 	if pr == nil || pr.User == nil || t == nil || !plezyClient(pr) || libraryToolClient(pr) {
 		return
@@ -188,6 +171,9 @@ func (s *Server) plezyFirstPlay(ctx, reqCtx context.Context, pr *Request, t *fro
 	// play-time fetch is that title's first. That shape is play intent on
 	// its own, with no arming fetch before it.
 	play := plezyPlaybackFetch(rawQuery)
+	if play && exact {
+		exact = s.playTracksKnown(ctx, pr, t)
+	}
 	if exact && !play {
 		if !s.plezyReasks.isArmedReady(k, s.now()) {
 			return
@@ -204,115 +190,74 @@ func (s *Server) plezyFirstPlay(ctx, reqCtx context.Context, pr *Request, t *fro
 	if reqCtx == nil {
 		reqCtx = ctx
 	}
+	caps := s.clientCapsForKey(pr, t.Key)
 	var autoProbe func(context.Context) error
 	if !exact {
-		autoProbe = func(c context.Context) error { return s.probePlezyPlay(c, pr, t) }
+		autoProbe = func(c context.Context) error {
+			switch prober := s.playback().(type) {
+			case plexPlayHeaderProber:
+				return prober.ProbePlexPlayHeaders(frontend.WithExplicitPlay(c), pr.User, t.Key, caps, "", true)
+			case frontend.PlayMetadataProber:
+				return prober.ProbePlayMetadata(c, pr.User, t.Key, caps)
+			case frontend.MetadataProber:
+				return prober.ProbeMetadata(c, pr.User, t.Key, caps)
+			}
+			return nil
+		}
 	}
 	probeCtx, cancel := context.WithTimeout(reqCtx, plezyPlayProbeWait)
 	defer cancel()
-	s.runPlayIntentProbes(probeCtx, pr, t, exact, plezyPlayProbeWait, plezyVersionProbeWait, autoProbe)
-	if _, _, exactNow := s.mediaInfoWithSource(ctx, pr, t); exactNow {
+	s.runPlayIntentProbes(probeCtx, pr, t, autoProbe, plezyPlayProbeWait, plezyVersionProbeWait)
+	if _, _, exact := s.mediaInfoWithSource(ctx, pr, t); exact {
 		s.plezyReasks.forget(k)
 	}
 }
 
-// runPlayIntentProbes joins (or starts) the foreground Auto resolve+probe
-// flight (when !exact) and runs bounded header probes on free-source non-Auto
-// offered versions concurrently (#618, #670, #678, #715). The caller's
-// deadline bounds Auto. The version work has its own shorter limit for
-// queue requests and can wait at most versionTail after Auto finishes.
-func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *frontend.Title, exact bool, versionWait, versionTail time.Duration, autoProbe func(context.Context) error) {
-	if pr == nil || pr.User == nil || t == nil || s.playback() == nil {
-		return
-	}
-	versionCtx, cancel := context.WithTimeout(ctx, versionWait)
-	defer cancel()
-
+// Version headers run in parallel from ready offers. The response waits
+// for them only when the selected source already has tracks to render.
+func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *frontend.Title, autoProbe func(context.Context) error, versionWait, versionTail time.Duration) {
 	vhp, hasVersionProber := s.playback().(frontend.VersionHeaderProber)
-	caps := s.clientCapsForKey(pr, t.Key)
-
-	probeVersions := func(ctx context.Context) {
-		if err := vhp.ProbeVersionHeaders(ctx, pr.User, t.Key, caps); err != nil &&
-			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			s.log.Debug("version header discovery failed", "key", t.Key, "err", err)
-		}
-	}
-
-	// playIntentVersionKey lets this title's version menu read beyond the
-	// local caches. It is set only once the source is known, so rendering
-	// never waits on a cold search either.
-	if exact || autoProbe == nil {
-		pr.playIntentVersionKey = t.Key
-		if hasVersionProber {
-			vCtx, vCancel := context.WithTimeout(versionCtx, versionTail)
-			probeVersions(vCtx)
-			vCancel()
-		}
-		return
-	}
 	if !hasVersionProber {
-		if autoProbe(ctx) == nil && versionCtx.Err() == nil {
+		if autoProbe == nil || autoProbe(ctx) == nil {
 			pr.playIntentVersionKey = t.Key
 		}
 		return
 	}
-
-	autoDone := make(chan struct{})
-	versionsDone := make(chan struct{})
-	vCtx, vCancel := context.WithCancel(frontend.WithVersionProbeSearchWait(versionCtx, autoDone))
-	// Cancelling ends the version probes; the response never waits for
-	// them to wind down.
-	defer vCancel()
-
-	go func() {
-		defer close(versionsDone)
-		probeVersions(vCtx)
-	}()
-
-	var autoErr error
-	func() {
-		defer close(autoDone)
-		autoErr = autoProbe(ctx)
-	}()
-	if autoErr != nil {
-		// Auto's source is still being searched (or failed): the version
-		// probes would wait on the same search. Answer now; the playback
-		// decision waits for the flight instead.
+	versionCtx, cancel := context.WithTimeout(ctx, versionWait)
+	defer cancel()
+	user, caps := pr.User, s.clientCapsForKey(pr, t.Key)
+	if autoProbe == nil {
+		pr.playIntentVersionKey = t.Key
+		tailCtx, cancelTail := context.WithTimeout(versionCtx, versionTail)
+		defer cancelTail()
+		_ = vhp.ProbeVersionHeaders(frontend.WithoutLocalResponse(tailCtx), user, t.Key, caps)
 		return
 	}
-	if versionCtx.Err() != nil {
+	autoDone := make(chan struct{})
+	versionDone := make(chan struct{})
+	go func() {
+		defer close(versionDone)
+		// Reuse the Auto search's published candidates while the selected
+		// file is being probed. The version prober only opens ready sources.
+		searchCtx := frontend.WithVersionProbeSearchWait(frontend.WithoutLocalResponse(versionCtx), autoDone)
+		_ = vhp.ProbeVersionHeaders(searchCtx, user, t.Key, caps)
+	}()
+	err := autoProbe(ctx)
+	close(autoDone)
+	if err != nil || ctx.Err() != nil {
 		return
 	}
 	pr.playIntentVersionKey = t.Key
-
-	select {
-	case <-versionsDone:
+	if versionCtx.Err() != nil {
 		return
-	case <-versionCtx.Done():
-		return
-	default:
 	}
 	timer := time.NewTimer(versionTail)
 	defer timer.Stop()
 	select {
-	case <-versionsDone:
+	case <-versionDone:
 	case <-versionCtx.Done():
 	case <-timer.C:
 	}
-}
-
-func (s *Server) probePlezyPlay(ctx context.Context, pr *Request, t *frontend.Title) error {
-	if pr == nil || pr.User == nil || s.playback() == nil {
-		return nil
-	}
-	caps := s.clientCapsForKey(pr, t.Key)
-	if prober, ok := s.playback().(frontend.PlayMetadataProber); ok {
-		return prober.ProbePlayMetadata(ctx, pr.User, t.Key, caps)
-	}
-	if prober, ok := s.playback().(frontend.MetadataProber); ok {
-		return prober.ProbeMetadata(ctx, pr.User, t.Key, caps)
-	}
-	return nil
 }
 
 // plezyPartProbed reports whether a rendered Part's streams come from a

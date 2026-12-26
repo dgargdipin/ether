@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 func TestManifestRequiresSurfaceGrantAndProvidesCORS(t *testing.T) {
@@ -130,6 +131,46 @@ func TestCatalogPassesViewerPaginationAndGenreToExperience(t *testing.T) {
 	inst.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stremio/valid/catalog/movie/ether-movies/skip=20&genre=Drama.json", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"id":"tmdb:42"`) {
 		t.Fatalf("catalog: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCatalogUsesSeparateRegistrationsForPathExtras(t *testing.T) {
+	const catalog = "/{credential}/catalog/{type}/{id}"
+	var query frontend.ItemQuery
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return &frontend.Viewer{ID: 7}, nil
+		}},
+		Experience: frontendtest.Experience{
+			ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+				return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+			},
+			LibraryItemsFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, _ string, q frontend.ItemQuery) (frontend.Page, error) {
+				query = q
+				return frontend.Page{}, nil
+			},
+		},
+		Sessions: frontendtest.Sessions{},
+	}
+	inst, err := (Frontend{}).Mount(t.Context(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path, pattern string
+		genre         []string
+	}{
+		{"/ether-movies.json", catalog, nil},
+		{"/ether-movies.json?genre=Drama", catalog, []string{"Drama"}},
+		{"/ether-movies/genre=Action%2FAdventure.json", catalog + "/{extra...}", []string{"Action/Adventure"}},
+	} {
+		trace := &perftrace.Request{}
+		r := httptest.NewRequestWithContext(perftrace.WithRequest(t.Context(), trace), http.MethodGet, "/stremio/grant/catalog/movie"+tc.path, nil)
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK || trace.Registration != "GET "+tc.pattern || !slices.Equal(query.Filter.Genres, tc.genre) {
+			t.Errorf("%s: status %d, registration %q, genres %v", tc.path, w.Code, trace.Registration, query.Filter.Genres)
+		}
 	}
 }
 

@@ -15,24 +15,16 @@ package plex
 //   - Movie editions use `editionTitle` on the <Video> item — Ether sets
 //     it to the Auto variant's cut when the default pick is a cut.
 //
-// Ids: rating keys already sit near 10^15 with kind digits 1-9 at 10^15.
-// Variant ids are issued from 9*10^15 and stay below 2^53 for JavaScript
-// clients (the block older notes called 8*10^15). That range overlaps
-// KindLocal rating keys. The registry is the authority for a variant;
-// a subtitle choice whose part id is in the block but not in the registry
-// follows the stream's title instead of that guessed key. The id is a
-// hash of (ratingKey, release ID) with
-// linear collision probing; mappings are persisted in the variants_ids
-// table so old part keys keep working across restarts (without a DB they
-// are recomputed deterministically, the same way a Plex stream id is).
-// The Auto variant keeps Media.ID == Part.ID == ratingKey, exactly as
-// before variants existed.
-// Ids unseen for 90 days are pruned (variants_retention.go).
+// Auto retains the title's rating key. Configured variants can derive their
+// IDs from a shared title anchor and a fixed selector ordinal. Concrete
+// variants and previously issued Parts resolve through their stored binding.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,14 +56,159 @@ func (s *Server) partTitle(partID int64) (key frontend.RatingKey, releaseID stri
 	// handlePartSelect keeps the stream's own title when the part id is in
 	// the variant block and the registry did not claim it.
 	k := frontend.RatingKey(partID)
-	if k.Valid() && isPlayableKey(k) {
+	if !isUnboundVariantPart(partID) && k.Valid() && isPlayableKey(k) {
 		return k, "", true
 	}
 	return 0, "", false
 }
 
+// Reserve IDs above the allocated movie keys and below the next key kind.
+const unboundVariantPartBase int64 = 1_950_000_000_000_000
+const unboundVariantPartSpan int64 = 50_000_000_000_000
+
+func unboundVariantPartID(ref frontend.VariantRef) int64 {
+	return unboundVariantPartBase + (frontend.VariantHash(ref.Key, ref.ReleaseID)-frontend.VariantIDBase)%unboundVariantPartSpan
+}
+
+func isUnboundVariantPart(id int64) bool {
+	return id >= unboundVariantPartBase && id < unboundVariantPartBase+unboundVariantPartSpan
+}
+
+func isVersionPartID(id int64) bool {
+	return isUnboundVariantPart(id) || frontend.IsStoredVersionPartID(id) ||
+		id >= releaseHandlePartBase && id < 2*releaseHandlePartBase
+}
+
+func partItemHint(q url.Values) frontend.RatingKey {
+	for _, name := range []string{"etherItem", "ratingKey", "key"} {
+		key := keyFromPath(q.Get(name))
+		if key.Valid() && isPlayableKey(key) && !isVersionPartID(int64(key)) {
+			return key
+		}
+	}
+	return 0
+}
+
+// An unbound ID can still select a version in a menu issued to this client.
+func (s *Server) unboundPartSelector(ctx context.Context, pr *Request, key frontend.RatingKey, id int64) string {
+	if pr.User == nil || !isUnboundVariantPart(id) {
+		return ""
+	}
+	now := s.now()
+	ik := s.playIdentityFor(pr, key)
+	match := func(versions []frontend.ReleaseVariant) string {
+		for _, v := range versions {
+			ref := versionPartIdentity(v)
+			if !v.Auto && unboundVariantPartID(frontend.VariantRef{Key: key, ReleaseID: ref}) == id {
+				return ref
+			}
+		}
+		return ""
+	}
+	selector := match(s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants)
+	if selector != "" {
+		return selector
+	}
+	// A row's Part id names its file (versionPartIdentity), and the menu is
+	// a function of the title's release set, so the ids can be reproduced
+	// locally after a restart, or on a node that did not render the menu,
+	// for every kind of item.
+	source, ok := s.svc().variants.(frontend.VersionSlots)
+	if !ok {
+		return ""
+	}
+	title, err := s.metadataTitle(ctx, pr, key)
+	if err != nil || title == nil || !s.pluginAwarePlayable(ctx, pr.User, title) {
+		return ""
+	}
+	ctx = frontend.WithColdDetail(frontend.WithLocalResponse(ctx), key)
+	req := frontend.ResolveRequest{Title: title, User: pr.User, Client: s.clientCapsForKey(pr, key)}
+	versions, err := source.VersionSlots(ctx, req, frontend.MaxVariants, true)
+	if err != nil {
+		return ""
+	}
+	if selector = match(versions); selector != "" || s.isExpKindKey(key) {
+		return selector
+	}
+	// An exact-release row of the same list.
+	return match(s.appendReleaseChoices(ctx, pr, title, req, versions))
+}
+
+func (s *Server) logMissingVersionPart(ctx context.Context, key frontend.RatingKey, id int64) {
+	if s.log != nil && (s.variantIDs == nil || s.variantIDs.noteMissingPart(key, id)) {
+		s.log.InfoContext(ctx, "Plex version Part unavailable, playing Auto", "key", key, "part", id)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
+
+// playbackVersionRows retains the exact source and menu order without
+// carrying external facts into Plex's pinned playback flow.
+func playbackVersionRows(versions []frontend.ReleaseVariant) []frontend.ReleaseVariant {
+	if !slices.ContainsFunc(versions, func(v frontend.ReleaseVariant) bool { return v.Info.ExternalProbe }) {
+		return versions
+	}
+	out := slices.Clone(versions)
+	for i := range out {
+		if out[i].Info.ExternalProbe {
+			out[i].Info, out[i].SourceEstimate = out[i].PlaybackFacts(), nil
+		}
+	}
+	return out
+}
+
+const (
+	detailTracksEstimated = iota
+	detailTracksExternal
+	detailTracksVerified
+)
+
+// detailTrackRank keeps Ether probes ahead of external facts and estimates.
+// Versions with no playable track facts rank alongside estimates.
+func detailTrackRank(info frontend.MediaInfo) int {
+	if info.Estimated || !info.HasPlayableMedia() {
+		return detailTracksEstimated
+	}
+	if info.ExternalProbe {
+		return detailTracksExternal
+	}
+	return detailTracksVerified
+}
+
+func (pr *Request) noteDetailTracks(info frontend.MediaInfo) {
+	switch detailTrackRank(info) {
+	case detailTracksVerified:
+		pr.detailTracksKnown, pr.detailTracksExternal = true, false
+	case detailTracksExternal:
+		if !pr.detailTracksKnown {
+			pr.detailTracksKnown, pr.detailTracksExternal = true, true
+		}
+	}
+}
+
+// refreshDetailVersionFacts overlays facts without changing the issued menu,
+// release order, or playback identities.
+func (s *Server) refreshDetailVersionFacts(ctx context.Context, pr *Request, t *frontend.Title, versions []frontend.ReleaseVariant, refreshAuto bool) []frontend.ReleaseVariant {
+	cache, ok := s.playback().(frontend.CachedVariantPlayback)
+	if !ok {
+		return versions
+	}
+	fresh := cache.WithCachedVariantInfo(ctx, pr.User, t, versions)
+	if len(fresh) != len(versions) {
+		return versions
+	}
+	out := slices.Clone(versions)
+	for i, v := range fresh {
+		prior := versions[i]
+		before, after := detailTrackRank(prior.Info), detailTrackRank(v.Info)
+		if (prior.Info.ExternalProbe || v.Info.ExternalProbe) && before != detailTracksVerified ||
+			(!prior.Auto || refreshAuto) && after > before {
+			out[i].Info, out[i].SourceEstimate = v.Info, v.SourceEstimate
+		}
+	}
+	return out
+}
 
 // mediaForVariants renders versions on detail pages and queues only. It returns (nil, "") to fall back to the single virtual Media:
 // no variant resolver wired, nothing cached yet, or only Auto exists.
@@ -113,6 +250,13 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 	var vs []frontend.ReleaseVariant
 	if (pin.frozen || pr.versionFlowKey == t.Key) && pin.resolved {
 		if len(pin.variants) < 2 {
+			if len(pin.variants) == 1 && frontend.IsTitleTrackDetail(ctx, t.Key) {
+				fresh := s.refreshDetailVersionFacts(ctx, pr, t, pin.variants, true)[0]
+				if fresh.Auto && detailTrackRank(fresh.Info) > detailTrackRank(probed) {
+					*cachedAuto = fresh.Info
+					pr.noteDetailTracks(fresh.Info)
+				}
+			}
 			if !live {
 				s.watchVariants(pr, t)
 			}
@@ -164,7 +308,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 			if pr.versionFlowKey == t.Key {
 				mode = versionFreeze
 			}
-			snap, err := s.versionFlows.call(ctx, ik, resolved, mode, now, versionPreplayTTL)
+			snap, err := s.versionFlows.call(ctx, ik, playbackVersionRows(resolved), mode, now, versionPreplayTTL)
 			if err != nil {
 				pr.versionErr = err
 				return nil, ""
@@ -176,7 +320,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 				resolved = snap.variants
 			}
 		} else if pr.versionFlowKey == t.Key {
-			s.playIDs.installVersionFlow(ik, resolved, now.Add(versionPreplayTTL), now)
+			s.playIDs.installVersionFlow(ik, playbackVersionRows(resolved), now.Add(versionPreplayTTL), now)
 		}
 		s.playIDs.issueList(ik, resolved, live, now)
 		// Read back the winner: a hub/detail render may have issued its
@@ -185,9 +329,12 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		if pin.resolved {
 			resolved = pin.variants
 		}
-		if pr.versionItemKey == t.Key && len(resolved) > 0 && resolved[0].Auto && !resolved[0].Info.Estimated && resolved[0].Info.HasPlayableMedia() {
-			pr.detailTracksKnown = true
-			if len(resolved) == 1 && (probed.Estimated || !probed.HasPlayableMedia()) {
+		if frontend.IsTitleTrackDetail(ctx, t.Key) && pin.resolved {
+			resolved = s.refreshDetailVersionFacts(ctx, pr, t, resolved, true)
+		}
+		if pr.versionItemKey == t.Key && len(resolved) > 0 && resolved[0].Auto && detailTrackRank(resolved[0].Info) > detailTracksEstimated {
+			pr.noteDetailTracks(resolved[0].Info)
+			if len(resolved) == 1 && detailTrackRank(resolved[0].Info) > detailTrackRank(probed) {
 				*cachedAuto = resolved[0].Info
 			}
 		}
@@ -200,11 +347,18 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		vs = cloneVariants(resolved)
 	}
 
+	if frontend.IsTitleTrackDetail(ctx, t.Key) && (pin.frozen || pr.versionFlowKey == t.Key) {
+		vs = s.refreshDetailVersionFacts(ctx, pr, t, vs, true)
+		if vs[0].Auto {
+			pr.noteDetailTracks(vs[0].Info)
+		}
+	}
+
 	// A retired Auto session's probe belongs to its own release. Once the
 	// resolver has probed a different Auto pick, render that pick's tracks.
 	if !live && !pin.frozen && frontend.IsAutoVersionSelector(playedSelector) &&
 		probedRelease != "" && vs[0].Release.ID != probedRelease &&
-		!vs[0].Info.Estimated && vs[0].Info.HasPlayableMedia() {
+		detailTrackRank(vs[0].Info) == detailTracksVerified {
 		probed, probedRelease = frontend.MediaInfo{Estimated: true}, ""
 	}
 	alignRelease := probedRelease
@@ -214,12 +368,11 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 	if !(pin.frozen && pin.selected != 0 && pin.selected != int64(t.Key)) && frontend.IsAutoVersionSelector(playedSelector) {
 		alignPlayedAutoVariant(vs, alignRelease)
 	}
-	ids, err := s.variantIDsFor(ctx, s.variantRefs(t, vs))
+	ids, err := s.renderVariantIDs(ctx, pr, s.variantRefs(t, vs))
 	if err != nil {
-		pr.versionErr = err
 		return nil, ""
 	}
-	probedReady := !probed.Estimated && probed.HasPlayableMedia()
+	probedReady := detailTrackRank(probed) == detailTracksVerified
 	// playedIdx is the Media the session plays: the one it was admitted on
 	// when known, otherwise the version whose release is playing (Auto
 	// when the playing release is not one of the explicit non-Auto picks,
@@ -248,16 +401,17 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		}
 	}
 	matchedNonAuto := playedIdx > 0
-	autoDuplicatesRow := false
-	for _, v := range vs[1:] {
-		if sameVariantRelease(v.Release, vs[0].Release) {
-			autoDuplicatesRow = true
-			break
-		}
-	}
 	stored := s.selections.get(pr.User.ID, int64(t.Key))
 	out := make([]model.Media, 0, len(vs))
 	usedLabels := make(map[string]bool, len(vs))
+	compactMenu := !s.isPluginMusicTitle(ctx, t.Key, t) && t.MediaClass != frontend.MediaClassMusic &&
+		compactPlexVersionMenu(pr) && slices.ContainsFunc(vs, hasVersionAvailability)
+	labelPicker := !compactMenu && pr.versionItemKey == t.Key
+	var compactEntries []compactPlexMenuEntry
+	var bareMKVRows []bareMKVVersion
+	if compactMenu {
+		compactEntries = make([]compactPlexMenuEntry, 0, len(vs))
+	}
 	usedFiles := make(map[string]bool, len(vs))
 	htmlTV := plexSmartTVClient(pr)
 	for i, v := range vs {
@@ -266,28 +420,39 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		// otherwise its estimate. A probe is drawn on the played version
 		// only, never on a different explicit pick.
 		played := probedReady && i == playedIdx
-		warmAuto := playedIdx < 0 && probedReady && v.Auto && (v.Info.Estimated || !v.Info.HasPlayableMedia())
+		warmAuto := playedIdx < 0 && probedReady && v.Auto && detailTrackRank(v.Info) < detailTracksVerified
 		variant := v
 		if played || warmAuto {
-			keepReleaseBitrate := probed.Video() != nil && !probeDisagrees(v.Info, probed) && v.Info.BitrateKbps > 0 && (probedRelease != "" || autoDuplicatesRow || probed.BitrateKbps <= 0)
-			variant.Info = mergeProbedVariantInfo(v.Info, probed, keepReleaseBitrate)
+			variant.Info = probed
 		} else if !v.Auto && sameVariantRelease(v.Release, vs[0].Release) && probedReady && !matchedNonAuto && !probeDisagrees(v.Info, probed) {
-			variant.Info = mergeProbedVariantInfo(v.Info, probed, probed.Video() != nil && v.Info.BitrateKbps > 0)
+			variant.Info = probed
 		}
 		file := libpath.DistinctMediaFile(displayPartFile(t, library, variant), usedFiles)
+		catalogueDetail := pr.catalogueDetailKey == t.Key && v.Auto
+		firstPlaceholderIndex := -1
+		if catalogueDetail {
+			variant.Info, firstPlaceholderIndex = catalogueDetailEstimate(t, variant.Info, variant.Release.Info)
+		}
+		labelFacts := variant
 		variant.Info = variantInfoForClient(variant.Info, caps)
+		raw := variant.Info
 		// Plex apps choose a Media by its file facts and ignore selected,
 		// and an automatic choice arrives exactly like a Play Version pick.
 		// Listed release choices and versions that cannot start now keep
 		// their picker label and rate. Withhold dimensions and codecs so the
 		// app's own choice stays on Auto while a viewer can still pick them.
+		variant.Info = plexVersionDisplayMedia(variant, t.Runtime)
+		externalFacts := variant.Info
+		manualOffer := !htmlTV && !v.Auto && !played && i != admittedIdx && manualOnlyOffer(v, variant.PlaybackFacts())
 		if htmlTV {
-			variant.Info = s.tvVersionInfo(ctx, t, caps, variant.Info)
-		} else if !v.Auto && !played && i != admittedIdx && manualOnlyOffer(v, variant.Info) {
-			variant.Info = frontend.MediaInfo{Estimated: true, Duration: variant.Info.Duration, BitrateKbps: variant.DisplayBitrateKbps(t.Runtime)}
+			variant.Info = s.tvVersionInfo(ctx, t, caps, variant.Info, variant.Release.Info.Height, !v.Auto)
+		} else if manualOffer {
+			variant.Info = frontend.MediaInfo{Estimated: true, Duration: variant.Info.Duration, BitrateKbps: variant.Info.BitrateKbps}
 		}
-		m := buildMediaVariant(t, variant, stamp, s.variantMediaID(t, variant, ids), file)
-		s.fillVersionBitrate(ctx, t, variant, &m)
+		m := buildMediaVariant(t, variant, stamp, s.variantMediaID(t, variant, ids), file, quality.VariantLabel(variant))
+		if externalFacts.ExternalProbe {
+			m.Part[0].Size = externalFacts.FileSize
+		}
 		m.Part[0].Key = s.playIDs.partKey(ik, m.ID, m.Part[0].Key, now)
 		var previewSession *frontend.PlaySession
 		if ps != nil && ps.Resolution != nil && (i == playedIdx || v.Release.ID == ps.Resolution.Release.ID) {
@@ -303,7 +468,11 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		// subtitle track, and its player settings panel then reads the id
 		// of an undefined selected subtitle and ends playback (#267).
 		{
-			info := s.withCachedSidecars(ctx, pr.User, t, variant.Info, &variant.Release)
+			facts := variant.Info
+			if externalFacts.ExternalProbe {
+				facts = externalFacts
+			}
+			info := s.withCachedSidecars(ctx, pr.User, t, facts, &variant.Release)
 			info, partSelection := subtitleInfoForPart(info, stored, m.Part[0].ID)
 			var active *frontend.PlaySession
 			if played {
@@ -311,8 +480,13 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 			}
 			sel := s.mediaTrackSelection(ctx, pr, t, active, info, partSelection)
 			sel = languageVersionSelection(sel, info, v.ID)
-			m.Part[0].Stream = s.issuedStreams(t.Key, ik, m.ID, info, sel, pr.User, pr)
-			projectSelectedAudio(&m, info, sel, s.audioLanguages(pr.User), pr)
+			if pr.versionItemKey == t.Key && (v.Auto && admittedIdx < 0 || i == admittedIdx || live && played) {
+				info, sel = s.projectSourceTrackRow(ctx, pr, t, info, variant.Release, active, sel, partSelection.subtitleSet)
+			}
+			m.Part[0].Stream = s.metadataStreams(t, ik, m.ID, info, sel, pr, catalogueDetail, firstPlaceholderIndex, false)
+			if !externalFacts.ExternalProbe || !manualOffer {
+				projectSelectedAudio(&m, info, sel, s.audioLanguages(pr.User), pr)
+			}
 		}
 		// The admitted version stays selected while its probe is pending,
 		// so the selection does not move from Auto to it once probed.
@@ -327,8 +501,31 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		if v.Auto && (played || warmAuto) && probeDisagrees(v.Info, probed) {
 			m.Extra = []model.Attr{model.A("title", probedAutoTitle(v.Release, v.Info, probed))}
 		}
-		reserveMediaTitle(&m, usedLabels)
+		if labelPicker && isBareMKVVersion(&m, labelFacts) {
+			bareMKVRows = append(bareMKVRows, bareMKVVersion{len(out), labelFacts})
+		} else {
+			reserveMediaTitle(&m, usedLabels)
+		}
+		applyMediaEdition(&m, quality.VariantLabel(v), v.MenuEdition)
+		if compactMenu {
+			labelVariant := v
+			if played || warmAuto {
+				labelVariant.Info = probed
+				labelVariant.Release.Info = probedReleaseInfo(v.Release, v.Info, probed)
+			}
+			compactEntries = append(compactEntries, compactPlexMenuEntry{
+				variant: labelVariant,
+				raw:     raw,
+			})
+		} else {
+			omitUnknownVersionStreamRates(&m)
+		}
 		out = append(out, m)
+	}
+	if compactMenu {
+		applyCompactPlexVersionMenu(pr, t.Key, out, compactEntries)
+	} else if labelPicker {
+		distinguishBareMKVVersions(out, bareMKVRows)
 	}
 	// A recorded PMS movie has one Media and does not set Media@selected
 	// (testdata/conform/plex/web movie metadata). A recorded Plex Web
@@ -348,6 +545,12 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		edition = vs[0].Edition
 	}
 	return out, edition
+}
+
+// Older version providers supply authored names and ordering without
+// availability data. Their menus retain that presentation contract.
+func hasVersionAvailability(v frontend.ReleaseVariant) bool {
+	return v.Availability != ""
 }
 
 func anyMediaSelected(media []model.Media) bool {
@@ -390,37 +593,90 @@ func variantInfoForClient(info frontend.MediaInfo, caps frontend.ClientCaps) fro
 	return info
 }
 
+// Only an explicit rate with a unit in the release name is evidence.
+var versionBitratePattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([0-9]+(?:\.[0-9]+)?)\s*([km])bps(?:$|[^a-z0-9])`)
+
+func plexVersionDisplayMedia(v frontend.ReleaseVariant, runtime time.Duration) frontend.MediaInfo {
+	cold := v.Info.Estimated && placeholderSlot(v)
+	discardStreamRates := v.Info.Estimated && v.Info.SyntheticBitrate
+	if cold {
+		v.Info.BitrateKbps = 0
+		v.Info.FileSize = 0
+		v.Release.Size = 0
+	}
+	info := v.DisplayMedia(runtime)
+	if cold || discardStreamRates {
+		info.Streams = slices.Clone(info.Streams)
+		for i := range info.Streams {
+			info.Streams[i].BitrateKbps = 0
+		}
+	}
+	if info.BitrateKbps == 0 {
+		info.BitrateKbps = v.CachedDisplayBitrateKbps
+	}
+	if info.BitrateKbps == 0 && v.Release.ID != "" && !placeholderSlot(v) {
+		if match := versionBitratePattern.FindStringSubmatch(v.Release.Name); match != nil {
+			rate, err := strconv.ParseFloat(match[1], 64)
+			if strings.EqualFold(match[2], "m") {
+				rate *= 1000
+			}
+			if err == nil && rate > 0 && rate <= float64(1<<31-1) {
+				info.BitrateKbps = max(1, int(rate))
+			}
+		}
+	}
+	return info
+}
+
+// Estimated tracks can carry planning rates even when the selected payload's
+// rate is unknown. Omit those stream attributes along with Media and Part.
+func omitUnknownVersionStreamRates(m *model.Media) {
+	if m.Bitrate > 0 {
+		return
+	}
+	for i := range m.Part {
+		for j := range m.Part[i].Stream {
+			m.Part[i].Stream[j].Bitrate = 0
+		}
+	}
+}
+
 // buildMediaVariant attaches the issued Part ID and the label for Play Version.
-func buildMediaVariant(t *frontend.Title, v frontend.ReleaseVariant, stamp, id int64, file string) model.Media {
-	v.Info.BitrateKbps = v.DisplayBitrateKbps(t.Runtime)
+func buildMediaVariant(t *frontend.Title, v frontend.ReleaseVariant, stamp, id int64, file, label string) model.Media {
 	m := buildFileMedia(t, v.Info, stamp, file)
+	m.Part[0].Bitrate = m.Bitrate
 	if id != int64(t.Key) {
 		m.ID = id
 		m.Part[0].ID = id
-		m.Part[0].Key = mediaPartKey(id, stamp, v.Info)
+		m.Part[0].Key = versionPartKey(t.Key, id, stamp, v.Info)
 	}
-	if label := quality.VariantLabel(v); label != "" {
+	if label != "" {
 		m.Extra = []model.Attr{model.A("title", label)}
 	}
 	return m
 }
 
-// fillVersionBitrate supplies only the picker rate. A cold slot's release
-// describes its search target, with no size or verified file facts.
-func (s *Server) fillVersionBitrate(ctx context.Context, t *frontend.Title, v frontend.ReleaseVariant, m *model.Media) {
-	if m.Bitrate > 0 || len(m.Part) == 0 {
+func versionPartKey(key frontend.RatingKey, id, stamp int64, info frontend.MediaInfo) string {
+	path := mediaPartKey(id, stamp, info)
+	if isUnboundVariantPart(id) {
+		path += "?etherItem=" + key.String()
+	}
+	return path
+}
+
+func applyMediaEdition(m *model.Media, label, edition string) {
+	if edition == "" {
 		return
 	}
-	rate := v.DisplayBitrateKbps(t.Runtime)
-	if rate <= 0 {
-		if estimator, ok := s.svc().variants.(frontend.ReleaseMediaEstimator); ok {
-			rate = estimator.EstimateReleaseMedia(t, v.Release, nil).BitrateKbps
-		} else if playback := s.playback(); playback != nil {
-			rate = playback.Estimate(ctx, t, frontend.ClientCaps{MaxHeight: v.Release.Info.Height}).BitrateKbps
+	for i := range m.Extra {
+		if m.Extra[i].Name == "title" {
+			title, _ := m.Extra[i].Value.(string)
+			label = quality.EditionMenuLabel(title, edition)
+			m.Extra[i].Value = label
+			break
 		}
 	}
-	// Plex renders an omitted rate as zero, even when the estimate rounds below 1 Kbps.
-	m.Bitrate = max(1, rate)
+	m.Extra = append(m.Extra, model.A("displayTitle", label), model.A("editionTitle", edition))
 }
 
 // applyEditionTitle sets the item's editionTitle (PMS's edition label for
@@ -456,6 +712,13 @@ func partIDFromPath(p string) (int64, bool) {
 // identifies its explicit release even when the positional list is gone.
 func (s *Server) resolveVariantSelection(ctx context.Context, pr *Request, p *playRequest) string {
 	if p.requestedPart != 0 || p.partReleaseID != "" {
+		if pr.User != nil {
+			// A Part keyed by its file names the configured row that lists
+			// that file in the issued list: open it as that row's slot.
+			if row, ok := s.issuedVersion(s.playIdentityFor(pr, p.key), p.partReleaseID); ok && versionIdentity(row) != p.partReleaseID {
+				return row.ID
+			}
+		}
 		return p.partReleaseID
 	}
 	if p.mediaIndex <= 0 || pr.User == nil {
@@ -475,8 +738,6 @@ func (s *Server) resolveVariantSelection(ctx context.Context, pr *Request, p *pl
 			}
 			return selector
 		}
-		s.log.Info("variant mediaIndex out of range; playing auto version",
-			"key", p.key, "mediaIndex", p.mediaIndex, "rendered", len(ids))
 		return ""
 	}
 	// A position without its issued list is ambiguous (restart, idle expiry
@@ -525,20 +786,6 @@ func sameVariantRelease(a, b frontend.Release) bool {
 	na := strings.TrimSpace(a.Name)
 	nb := strings.TrimSpace(b.Name)
 	return na != "" && strings.EqualFold(na, nb)
-}
-
-func mergeProbedVariantInfo(claimed, probed frontend.MediaInfo, keepReleaseBitrate bool) frontend.MediaInfo {
-	out := probed
-	if keepReleaseBitrate && claimed.BitrateKbps > 0 {
-		out.BitrateKbps = claimed.BitrateKbps
-	}
-	if out.Size <= 0 && claimed.Size > 0 {
-		out.Size = claimed.Size
-	}
-	if out.Duration <= 0 && claimed.Duration > 0 {
-		out.Duration = claimed.Duration
-	}
-	return out
 }
 
 func hasDolbyVision(info frontend.MediaInfo) bool {
@@ -647,10 +894,7 @@ func probedVariantTitle(auto bool, rel frontend.Release, claimed, probed fronten
 	if auto {
 		return "Auto · " + quality.VersionLabel(rel, 0)
 	}
-	size := probed.Size
-	if size <= 0 {
-		size = rel.Size
-	}
+	size := quality.VersionPayloadSize(rel.Size, probed)
 	return quality.VersionLabel(rel, size)
 }
 
@@ -667,10 +911,46 @@ func reserveMediaTitle(media *model.Media, used map[string]bool) {
 // preparePlayback prepares a play session, honouring a "Play Version"
 // pick when the playback manager supports it.
 func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playRequest) (*frontend.PlaySession, error) {
+	if prior := p.fallbackEntry; prior != nil {
+		if isReleaseChoice(prior.requested.variantRelease) && !s.canChooseRelease(pr.User) {
+			return nil, frontend.ErrUnauthorized
+		}
+		ps, _ := s.playback().Session(prior.playID)
+		if ps != nil && ps.Liveness == frontend.SessionLivenessStopped {
+			ps = nil
+		}
+		if ps == nil && prior.requested.sourceRelease != "" {
+			var err error
+			ps, err = s.prepareForRelease(p.sourceDecisionContext(ctx), pr.User, p.key, p.sourceSelectionCaps(), prior.requested.sourceRelease, true)
+			if err != nil && (ctx.Err() != nil || !versionSourceUnavailable(err)) {
+				return nil, err
+			}
+		}
+		p.directPlayFallback = ps != nil
+		if ps != nil {
+			bound := prior.requested
+			p.mediaIndex, p.partReleaseID, p.requestedPart = bound.mediaIndex, bound.partReleaseID, bound.requestedPart
+			p.variantRelease, p.mediaID = bound.variantRelease, bound.mediaID
+			if p.mediaID == 0 {
+				var err error
+				p.mediaID, err = s.admittedMedia(ctx, pr, p)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return ps, nil
+		}
+	}
 	configured := false
 	source, hasSlots := s.svc().variants.(frontend.VersionSlots)
 	if hasSlots {
-		if titles := s.getTitles(withRequest(ctx, pr), []frontend.RatingKey{p.key}); len(titles) == 1 {
+		title := preparedMusicTitle(ctx, p.key)
+		if title == nil {
+			if titles := s.getTitles(withRequest(ctx, pr), []frontend.RatingKey{p.key}); len(titles) == 1 {
+				title = &titles[0]
+			}
+		}
+		if title != nil {
 			// Plugin items populate their version menu on detail/play intent
 			// (labels=true), never on cold list renders. Tag explicit Play so
 			// playback resolves are never gated by discovery shares or LocalResponse.
@@ -678,7 +958,7 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 			if s.isExpKindKey(p.key) {
 				vctx = frontend.WithoutLocalResponse(frontend.WithIndexerPurpose(vctx, frontend.IndexerPurposePlayback))
 			}
-			plan, err := source.VersionSlots(vctx, frontend.ResolveRequest{Title: &titles[0], Client: s.clientCapsForKey(pr, p.key), User: pr.User}, frontend.MaxVariants, s.isExpKindKey(p.key))
+			plan, err := source.VersionSlots(vctx, frontend.ResolveRequest{Title: title, Client: s.clientCapsForKey(pr, p.key), User: pr.User}, frontend.MaxVariants, s.isExpKindKey(p.key))
 			if err != nil {
 				return nil, err
 			}
@@ -689,8 +969,16 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 				_, issued := s.playIDs.releases(ik, s.now())
 				// Plugin sources can publish a cold menu at play intent.
 				// Catalogue positions need a list the client already saw.
-				if s.isExpKindKey(p.key) || (!issued && (p.requestedPart != 0 || p.mediaIndex == 0)) {
-					s.playIDs.issueConfiguredSlots(ik, plan, s.now())
+				// Keep any issued menu so a later lookup cannot remap its indices.
+				menu := orderPlexVersionMenu(plan)
+				if !issued && (s.isExpKindKey(p.key) || p.requestedPart != 0 || p.mediaIndex == 0 || fixedMenuPosition(menu, p.mediaIndex)) {
+					// The plan is the detail snapshot (or the menu's certain
+					// rows): the same layout and positions the detail list
+					// opens with. Exact-release rows follow those rows and
+					// are not needed to read this request (Auto, or a Part
+					// that names its own file), so the play path ranks
+					// nothing: its work does not grow with the release count.
+					s.playIDs.issueConfiguredSlots(ik, menu, s.now())
 				}
 			}
 		}
@@ -712,20 +1000,30 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 		s.playIDs.installVersionFlow(ik, snap.variants, snap.until, s.now())
 	}
 	if p.requestedPart == 0 && p.mediaIndex > 0 {
-		if releases, issued := s.playIDs.releases(s.playIdentityFor(pr, p.key), s.now()); !issued || p.mediaIndex >= len(releases) {
+		releases, issued := s.playIDs.releases(s.playIdentityFor(pr, p.key), s.now())
+		if !issued {
 			return nil, errDecisionMediaIndex
+		}
+		if p.mediaIndex >= len(releases) {
+			s.log.Info("variant mediaIndex out of range; playing auto version",
+				"key", p.key, "mediaIndex", p.mediaIndex, "rendered", len(releases))
+			p.mediaIndex = 0
 		}
 	}
 	p.variantRelease = s.resolveVariantSelection(ctx, pr, p)
-	s.log.Debug("playback version selection", "key", p.key, "session", p.sessionID,
+	s.log.DebugContext(ctx, "playback version selection", "key", p.key, "session", p.sessionID,
 		"mediaIndex", p.mediaIndex, "partID", p.requestedPart, "auto", frontend.IsAutoVersionSelector(p.variantRelease))
 	s.logVariantChoice(pr, p)
-	mediaID, err := s.admittedMedia(ctx, p)
+	mediaID, err := s.admittedMedia(ctx, pr, p)
 	if err != nil {
-		s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
+		s.endFailedVersionFlow(ctx, pr, p)
 		return nil, err
 	}
 	p.mediaID = mediaID
+	if s.asksAboutEmptyRow(pr, p) {
+		s.log.Info("plex version not looked up while another version starts", "key", p.key, "client", pr.ClientID, "mediaIndex", p.mediaIndex)
+		return nil, frontend.ErrVersionUnavailable
+	}
 	// A restart after a track change keeps the release being watched.
 	caps := p.sourceSelectionCaps()
 	if p.variantRelease == "" {
@@ -738,7 +1036,7 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 			ps, err := s.prepareForRelease(p.sourceDecisionContext(ctx), pr.User, p.key, stripped, prev, true)
 			if err == nil || ctx.Err() != nil {
 				if err != nil {
-					s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
+					s.endFailedVersionFlow(ctx, pr, p)
 				}
 				return ps, err
 			}
@@ -747,21 +1045,24 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 	}
 	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, caps, p.variantRelease, true, true)
 	if err != nil {
-		s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
+		s.endFailedVersionFlow(ctx, pr, p)
 	}
 	return ps, err
 }
 
 // issuedVersion reads the offer that gave this client's logical slot its
 // label and stream list. A cold slot can be issued before it has a release.
+// A file's release that keys a configured row's Part (versionPartIdentity)
+// finds that row, so the Part opens as the row's slot.
 func (s *Server) issuedVersion(ik playIdentityKey, selector string) (frontend.ReleaseVariant, bool) {
 	now := s.now()
-	for _, v := range s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants {
+	versions := s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants
+	for _, v := range versions {
 		if versionIdentity(v) == selector {
 			return v, true
 		}
 	}
-	return frontend.ReleaseVariant{}, false
+	return filePartRow(versions, selector)
 }
 
 func versionSourceUnavailable(err error) bool {
@@ -784,6 +1085,11 @@ func withPluginMusicFallback(ctx context.Context, allow bool) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, partPluginMusicFallbackCtxKey{}, true)
+}
+
+func etherMusicTrack(t *frontend.Title) bool {
+	return t != nil && t.ItemRef.Plugin() == "ether.music" && isPlayable(t.Type) &&
+		t.MediaClass != frontend.MediaClassVideo
 }
 
 // isPluginMusicTitle reports whether key/t is a plugin music track rather than
@@ -822,11 +1128,42 @@ func partKeepsAdmittedRelease(download, pluginMusic bool) bool {
 
 func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, allowSlotDiscovery, allowVersionCopy bool) (*frontend.PlaySession, error) {
 	if isReleaseChoice(selector) {
-		return s.prepareReleaseChoice(ctx, pr, key, caps, selector)
+		allowFallback := allowSlotDiscovery && (allowVersionCopy || frontend.PrerollPreparation(ctx))
+		return s.prepareReleaseChoice(ctx, pr, key, caps, selector, allowFallback)
 	}
 	ik := s.playIdentityFor(pr, key)
 	slot := frontend.IsExplicitVersionSlotSelector(selector)
 	offer, issued := s.issuedVersion(ik, selector)
+	// A Part keyed by a file (versionPartIdentity) can name a configured row.
+	filePart := !slot && selector != "" && !frontend.IsAutoVersionSelector(selector)
+	if (slot || filePart) && !issued && !s.isExpKindKey(key) {
+		// A bare Part ID can arrive at a node that did not render the menu,
+		// or after a restart. Recheck the logical slot, or the row that
+		// lists this file, for this viewer against the current menu.
+		if source, ok := s.svc().variants.(frontend.VersionSlots); ok {
+			if title, err := s.metadataTitle(ctx, pr, key); err == nil && title != nil {
+				req := frontend.ResolveRequest{Title: title, User: pr.User, Client: caps}
+				local := frontend.WithColdDetail(frontend.WithLocalResponse(ctx), key)
+				if versions, err := source.VersionSlots(local, req, frontend.MaxVariants, true); err == nil {
+					for _, version := range versions {
+						if !version.Auto && versionIdentity(version) == selector {
+							offer, issued = version, true
+							break
+						}
+					}
+					if !issued && filePart {
+						offer, issued = filePartRow(versions, selector)
+					}
+				}
+			}
+		}
+	}
+	if issued && filePart && versionIdentity(offer) != selector {
+		// The configured row still lists this Part's file: open it as that
+		// row's slot. A row that now lists another file is not this Part's
+		// row; the Part then opens its own file below.
+		selector, slot = offer.ID, true
+	}
 	release := frontend.ExactVersionRelease(selector, offer)
 	restart, pinned := s.restartRelease(ik, selector)
 	open := func(openCtx context.Context, release string) (*frontend.PlaySession, error) {
@@ -916,8 +1253,11 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 
 // admittedMedia is the Media id a prepared request plays: the Part it
 // addressed, the Play Version it picked by position, or Auto.
-func (s *Server) admittedMedia(ctx context.Context, p *playRequest) (int64, error) {
+func (s *Server) admittedMedia(ctx context.Context, pr *Request, p *playRequest) (int64, error) {
 	if p.requestedPart != 0 {
+		if isUnboundVariantPart(p.requestedPart) && p.partReleaseID != "" {
+			return p.requestedPart, nil
+		}
 		if k, rel, ok := s.partTitle(p.requestedPart); ok && k == p.key {
 			if rel == "" {
 				return int64(p.key), nil
@@ -927,6 +1267,13 @@ func (s *Server) admittedMedia(ctx context.Context, p *playRequest) (int64, erro
 	}
 	if p.variantRelease != "" && p.mediaIndex > 0 && s.variantIDs != nil {
 		ref := frontend.VariantRef{Key: p.key, ReleaseID: p.variantRelease}
+		if pr != nil && pr.User != nil {
+			// The Media id the issued row was listed with: a configured
+			// row is keyed by its file (versionPartIdentity).
+			if row, ok := s.issuedVersion(s.playIdentityFor(pr, p.key), p.variantRelease); ok {
+				ref.ReleaseID = versionPartIdentity(row)
+			}
+		}
 		ids, err := s.variantIDsFor(ctx, []frontend.VariantRef{ref})
 		return ids[ref], err
 	}
@@ -1049,7 +1396,7 @@ func (s *Server) watchVariantMenu(pr *Request, req frontend.ResolveRequest, plac
 					return v.Availability != frontend.VersionUnavailable
 				})
 			} else {
-				vs, err := s.svc().variants.Variants(vctx, req, frontend.MaxVariants)
+				vs, err := s.svc().variants.Variants(frontend.WithLocalResponse(vctx), req, frontend.MaxVariants)
 				updated = err == nil && len(vs) >= 2
 			}
 			cancel()
@@ -1068,6 +1415,18 @@ func (s *Server) watchVariantMenu(pr *Request, req frontend.ResolveRequest, plac
 	}()
 }
 
+// fixedMenuPosition reports a position that means the same row in every list of
+// this title: Auto and the profile's resolutions lead them all. An app can
+// still pick one from a page that it read long ago or before a restart.
+func fixedMenuPosition(menu []frontend.ReleaseVariant, index int) bool {
+	if index < 1 || index >= len(menu) || !menu[0].Auto {
+		return false
+	}
+	return !slices.ContainsFunc(menu[1:index+1], func(v frontend.ReleaseVariant) bool {
+		return !frontend.NamesResolutionRow(v.ID)
+	})
+}
+
 var errDecisionMediaIndex = errors.New("mediaIndex outside issued media list")
 
 // Foreground version discovery shares the TV detail probe's wait allowance.
@@ -1077,15 +1436,14 @@ func detailVariantContext(ctx context.Context, pr *Request) (context.Context, co
 	if pr != nil && !pr.detailWaitUntil.IsZero() {
 		budget = min(budget, time.Until(pr.detailWaitUntil))
 	}
-	return context.WithTimeout(ctx, budget)
+	return context.WithTimeout(frontend.WithLocalResponse(ctx), min(budget, outsideJoinWait))
 }
 
 // tvVersionInfo fills the video fields HTML TV apps need to build
 // MediaVersion. A cold slot or a local filename can lack even a video
-// height. Use the low end of the usual playback estimate for missing
-// fields so an unknown source doesn't advertise a higher quality tier.
-// Keep the result local to the response.
-func (s *Server) tvVersionInfo(ctx context.Context, t *frontend.Title, caps frontend.ClientCaps, info frontend.MediaInfo) frontend.MediaInfo {
+// height in its streams. Keep the advertised resolution when available
+// and use the low playback estimate for unknown fields.
+func (s *Server) tvVersionInfo(ctx context.Context, t *frontend.Title, caps frontend.ClientCaps, info frontend.MediaInfo, advertisedHeight int, allowCodecFallback bool) frontend.MediaInfo {
 	if !info.Estimated || (t.Type != frontend.TypeMovie && t.Type != frontend.TypeEpisode) || s.playback() == nil {
 		return info
 	}
@@ -1099,17 +1457,25 @@ func (s *Server) tvVersionInfo(ctx context.Context, t *frontend.Title, caps fron
 	if fallback == nil {
 		return info
 	}
+	width, height := fallback.Width, fallback.Height
+	if advertisedHeight > 0 {
+		height = advertisedHeight
+		width = height * 16 / 9
+	}
 	info.Streams = slices.Clone(info.Streams)
 	if video = info.Video(); video != nil {
 		if video.Height <= 0 {
-			video.Height, video.Width = fallback.Height, fallback.Width
+			video.Height, video.Width = height, width
 		}
-		if video.Codec == "" {
+		if video.Codec == "" && allowCodecFallback {
 			video.Codec = fallback.Codec
 		}
 		return info
 	}
-	videoOnly := frontend.StreamInfo{Type: "video", Codec: fallback.Codec, Width: fallback.Width, Height: fallback.Height}
+	videoOnly := frontend.StreamInfo{Type: "video", Width: width, Height: height}
+	if allowCodecFallback {
+		videoOnly.Codec = fallback.Codec
+	}
 	for _, stream := range info.Streams {
 		videoOnly.Index = max(videoOnly.Index, stream.Index+1)
 	}

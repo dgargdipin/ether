@@ -51,8 +51,8 @@ const (
 // A fixed cutoff keeps the fallback policy the same on subsequent pages.
 const searchFullMatchCutoff = 10
 
-func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Title {
-	items := mergeRankedSearchTitles(titles, pluginHits)
+func mergeKeywordSearch(ctx context.Context, query string, titles, pluginHits []core.Title) []core.Title {
+	items := mergeRankedSearchTitles(ctx, titles, pluginHits)
 	matchTitle := catalog.MultiTermTitleMatch(query)
 	if matchTitle == nil || len(items) == 0 {
 		return items
@@ -61,6 +61,7 @@ func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Ti
 	// Rank with title coverage before comparing the sources' scores.
 	// Preserve named franchises, aliases and people whose displayed title
 	// need not contain the query. Only matching titles count for the cutoff.
+	matchName := catalog.TitleNameMatcher(query)
 	matched := make([]core.Title, 0, len(items))
 	var fallback []core.Title
 	full := 0
@@ -68,7 +69,7 @@ func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Ti
 		if matchTitle(t) {
 			matched = append(matched, t)
 			full++
-		} else if t.Key.IsPluginKey() && t.SearchScore >= unscopedPluginScore(pluginNamedScore) ||
+		} else if matchName(t) != catalog.UnmatchedTitleName || t.Key.IsPluginKey() && t.SearchScore >= unscopedPluginScore(pluginNamedScore) ||
 			!t.Key.IsPluginKey() && t.SearchScore >= unifiedNamedScore {
 			matched = append(matched, t)
 		} else {
@@ -87,8 +88,9 @@ func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Ti
 // "breaking bad". A description's words are rarely all in one title.
 func namesTitle(query string, items []core.Title) bool {
 	words := foldWords(query)
+	matchName := catalog.TitleNameMatcher(query)
 	for i := range items {
-		if items[i].SearchScore >= unifiedNamedScore {
+		if items[i].SearchScore >= unifiedNamedScore || matchName(items[i]) != catalog.UnmatchedTitleName {
 			return true
 		}
 		if len(words) > 0 && (holdsWords(foldWords(items[i].Title), words) || holdsWords(foldWords(items[i].OriginalTitle), words)) {
@@ -172,7 +174,7 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 	}
 	if viewer != nil {
 		var leave func()
-		ctx, leave = core.EnterSearch(ctx, viewer.ID, core.SearchClientFrom(ctx), query)
+		ctx, leave = s.searchTurns.EnterSearch(ctx, viewer.ID, core.SearchClientFrom(ctx), query)
 		defer leave()
 	}
 	page, confident, err := s.search(ctx, viewer, device, query, q, true)
@@ -184,7 +186,9 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		return frontend.UnifiedSearchPage{SearchPage: page, Match: frontend.SearchMatchNone}, nil
 	}
 	out := frontend.UnifiedSearchPage{SearchPage: page, Match: frontend.SearchMatchTitle}
-	if confident && page.Pending && namesExactTitle(query, page.Page.Items) {
+	matchName := catalog.TitleNameMatcher(query)
+	if confident && page.Pending && ((len(page.Rank) > 0 && page.Rank[0].ExactTitle) ||
+		(len(page.Page.Items) > 0 && matchName(page.Page.Items[0]) != catalog.UnmatchedTitleName)) {
 		// The completed local answer is sufficient. Supplemental catalogue
 		// lookups can finish in the background without replacing this list.
 		out.Pending = false
@@ -200,7 +204,7 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 	client := core.SearchClientFrom(ctx)
 	s.ensureSearchGate().supersede(ctx, viewer, query)
 	// A one- or two-letter prefix is still being typed: never AI.
-	if confident || core.IsShortSearch(query) || source == nil || !source.DescriptiveSearchAvailable() || max(q.Offset, 0) > 0 {
+	if confident || catalog.IsExternalTitleSearch(query) || core.IsShortSearch(query) || source == nil || !source.DescriptiveSearchAvailable() || max(q.Offset, 0) > 0 {
 		return out, nil
 	}
 	if len(strings.Fields(query)) < 2 && len(page.Page.Items) > 0 {
@@ -217,9 +221,16 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		out.Descriptive = &frontend.DescriptiveSearchStatus{State: frontend.DescriptivePending, RetryAfterSeconds: unifiedRetrySeconds}
 		return out, nil
 	}
-	described, err := s.DescriptiveSearch(ctx, viewer, device, query, q)
-	if err != nil {
-		// No description match: the title results stand.
+	read := frontend.StartSearchRead(ctx, func(ctx context.Context) frontend.SearchPage {
+		page, _ := s.readDescriptiveSearch(ctx, viewer, device, query, q)
+		return page
+	})
+	described := frontend.ReadSearchResult(ctx, read)
+	if described.Descriptive == nil {
+		if ctx.Err() != nil {
+			out.Pending = true
+			out.RetryAfterSeconds = unifiedRetrySeconds
+		}
 		return out, nil
 	}
 	out.Descriptive = described.Descriptive

@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/identity"
 	qrcode "github.com/skip2/go-qrcode"
 )
 
@@ -64,7 +65,7 @@ func (m *Manager) setupPairingStep(ctx context.Context, plugin, key string) (Rec
 		return Record{}, SetupStep{}, err
 	}
 	step, ok := setupStepOf(record, key)
-	if !ok || step.Pairing == nil || !record.Enabled || m.store.sealer == nil {
+	if !ok || step.Pairing == nil || step.Pairing.Adapter != "" || !record.Enabled || m.store.sealer == nil {
 		return Record{}, SetupStep{}, fmt.Errorf("%w: device pairing is unavailable", ErrUnavailable)
 	}
 	return record, step, nil
@@ -174,4 +175,26 @@ func (m *Manager) callSetupPairing(ctx context.Context, plugin, locale, path str
 		return fmt.Errorf("invalid pairing reply")
 	}
 	return nil
+}
+
+// CompleteAdapterSetupPairing records success only for a live pairing grant
+// on the surface declared by the installed step.
+func (m *Manager) CompleteAdapterSetupPairing(ctx context.Context, plugin, key string, viewerID int64) (bool, error) {
+	record, err := m.Get(ctx, plugin)
+	if err != nil {
+		return false, err
+	}
+	step, ok := setupStepOf(record, key)
+	if !ok || step.Pairing == nil || step.Pairing.Adapter == "" || !record.Enabled {
+		return false, ErrUnavailable
+	}
+	surface := "plugin:" + record.ID + ":" + step.Pairing.Adapter
+	paired, err := identity.HasAdapterPairing(ctx, m.store.db, surface, viewerID, m.store.now())
+	if err != nil || !paired {
+		return false, err
+	}
+	if err := m.recordSetupResult(ctx, record, key, SetupOK, ""); err != nil {
+		return false, err
+	}
+	return true, nil
 }

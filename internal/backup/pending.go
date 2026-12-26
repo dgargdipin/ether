@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/updater"
 )
 
 // A guided restore runs in three steps. The running server validates a
@@ -62,13 +63,13 @@ var liveFiles = []string{
 	LogicalDumpFile,
 }
 
-// stagedFiles are the files a staging (or rollback) folder may provide;
-// an undo puts back everything the restore moved aside, a hot journal
-// included.
-var stagedFiles = liveFiles
-
 // Pending is a restore waiting for (or in the middle of) a start.
 type Pending struct {
+	// Fresh also marks undo/redo of a fresh start so server-owned directories
+	// move together with their corresponding settings and catalogue.
+	Fresh            bool `json:"fresh,omitempty"`
+	ExternalDatabase bool `json:"externalDatabase,omitempty"`
+
 	// Staged is the staging folder, relative to the data directory.
 	Staged string `json:"staged"`
 	// Kind is "snapshot" (a bundle kept on this server), "upload" (a
@@ -108,6 +109,9 @@ type Pending struct {
 // Report is the outcome of the last restore, shown in the console until the
 // owner dismisses it.
 type Report struct {
+	Fresh            bool `json:"fresh,omitempty"`
+	ExternalDatabase bool `json:"externalDatabase,omitempty"`
+
 	// Status is "restored", or "failed" when the original files are back
 	// (the restore could not be applied, or the restored server could not
 	// start: RolledBack).
@@ -134,11 +138,15 @@ type Report struct {
 	// Integrity is the restored database's check.
 	Integrity *store.Integrity `json:"integrity,omitempty"`
 	Error     string           `json:"error,omitempty"`
+	ErrorCode string           `json:"errorCode,omitempty"`
 }
 
 // undoTarget identifies the last confirmed restore independently of the
 // latest attempt's outcome.
 type undoTarget struct {
+	Fresh            bool `json:"fresh,omitempty"`
+	ExternalDatabase bool `json:"externalDatabase,omitempty"`
+
 	Rollback   string    `json:"rollback"`
 	Source     string    `json:"source"`
 	RestoredAt time.Time `json:"restoredAt"`
@@ -184,10 +192,10 @@ func RequestRestore(dataDir string, p Pending) error {
 	if !validStagedName(p.Staged) {
 		return ErrNoStaged
 	}
-	if err := checkStaged(filepath.Join(dataDir, filepath.FromSlash(p.Staged))); err != nil {
+	if err := checkPendingStaged(filepath.Join(dataDir, filepath.FromSlash(p.Staged)), p); err != nil {
 		return err
 	}
-	if cur, err := ReadPending(dataDir); err != nil || (cur != nil && cur.Rollback != "") {
+	if cur, err := ReadPending(dataDir); err != nil || (cur != nil && (cur.Rollback != "" || cur.Fresh)) {
 		return ErrRestoreInProgress
 	}
 	p.Rollback, p.Moved, p.Installed, p.Step, p.Applied, p.Failure = "", nil, nil, "", false, ""
@@ -236,6 +244,16 @@ func checkStaged(dir string) error {
 	return errors.New("the prepared backup has no database")
 }
 
+func checkPendingStaged(dir string, p Pending) error {
+	if p.Kind != "start_fresh" && !p.ExternalDatabase {
+		return checkStaged(dir)
+	}
+	if st, ok := statOK(filepath.Join(dir, "config.json")); !ok || !st.Mode().IsRegular() {
+		return ErrNoStaged
+	}
+	return nil
+}
+
 // ApplyPending applies a requested restore, or finishes undoing one a
 // previous start left behind. It must run before anything opens the
 // settings or the database. It returns nil when nothing was pending, a
@@ -258,7 +276,7 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 		return nil, nil
 	}
 	j := journal{dataDir: dataDir, p: p, ops: ops}
-	rep := &Report{
+	rep := &Report{Fresh: p.Fresh, ExternalDatabase: p.ExternalDatabase,
 		Kind: p.Kind, Source: p.Source, BackupCreated: p.BackupCreated, RestoredAt: now().UTC(),
 		OnAirSkipped: p.OnAirSkipped, OnAirMissing: p.OnAirMissing,
 	}
@@ -288,7 +306,7 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 	if !validStagedName(p.Staged) {
 		return fail(ErrNoStaged.Error())
 	}
-	if err := checkStaged(j.staged()); err != nil {
+	if err := checkPendingStaged(j.staged(), Pending{ExternalDatabase: p.ExternalDatabase}); err != nil {
 		return fail(err.Error())
 	}
 	raw, err := os.ReadFile(filepath.Join(j.staged(), "config.json"))
@@ -329,7 +347,11 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 		return rep, saveReport(dataDir, rep)
 	}
 	p.Applied = true
-	if err := j.save(); err != nil {
+	err = j.save()
+	if err == nil && p.Kind != "start_fresh" {
+		err = updater.HoldAfterRestore(dataDir, rep.RestoredAt)
+	}
+	if err != nil {
 		if uerr := j.undo(); uerr != nil {
 			return rep, fmt.Errorf("could not record the restore (%v) and the original files could not be put back; they are in %s: %w", err, j.rollback(), uerr)
 		}
@@ -485,8 +507,15 @@ func (j *journal) move(step, from, to string, done func()) error {
 
 // swap moves the current files into the rollback folder, then the staged
 // ones into the data directory.
+func (j *journal) files() []string {
+	if !j.p.Fresh {
+		return liveFiles
+	}
+	return append(slices.Clone(liveFiles), freshDirectories...)
+}
+
 func (j *journal) swap() error {
-	for _, f := range liveFiles {
+	for _, f := range j.files() {
 		if _, ok := statOK(filepath.Join(j.dataDir, f)); !ok {
 			continue
 		}
@@ -496,7 +525,7 @@ func (j *journal) swap() error {
 			return fmt.Errorf("move %s aside: %w", f, err)
 		}
 	}
-	for _, f := range stagedFiles {
+	for _, f := range j.files() {
 		if _, ok := statOK(filepath.Join(j.staged(), f)); !ok {
 			continue
 		}
@@ -513,7 +542,7 @@ func (j *journal) swap() error {
 func (j *journal) settle() {
 	op, f, ok := strings.Cut(j.p.Step, ":")
 	j.p.Step = ""
-	if !ok || !slices.Contains(liveFiles, f) {
+	if !ok || !slices.Contains(j.files(), f) {
 		return
 	}
 	_, inLive := statOK(filepath.Join(j.dataDir, f))
@@ -551,7 +580,7 @@ func (j *journal) undo() error {
 		// with the restored files: a foreign WAL must never sit next to
 		// the original database. This sweep happens once: the record says
 		// so before any file moves, and later retries trust the journal.
-		for _, f := range liveFiles {
+		for _, f := range j.files() {
 			if _, ok := statOK(filepath.Join(j.dataDir, f)); ok && !slices.Contains(j.p.Installed, f) {
 				j.p.Installed = append(j.p.Installed, f)
 			}
@@ -645,7 +674,7 @@ func readReportRecord(dataDir string) (*reportRecord, error) {
 	}
 	// Older reports stored the target as part of the successful outcome.
 	if r.Undo == nil && r.Status == "restored" && r.Rollback != "" {
-		r.Undo = &undoTarget{Rollback: r.Rollback, Source: r.Source, RestoredAt: r.RestoredAt}
+		r.Undo = &undoTarget{Fresh: r.Fresh, ExternalDatabase: r.ExternalDatabase, Rollback: r.Rollback, Source: r.Source, RestoredAt: r.RestoredAt}
 	}
 	return &r, nil
 }
@@ -658,10 +687,10 @@ func (r *reportRecord) undoRequest(dataDir string) (Pending, error) {
 	if !validStagedName(staged) {
 		return Pending{}, ErrNoStaged
 	}
-	if err := checkStaged(filepath.Join(dataDir, filepath.FromSlash(staged))); err != nil {
+	if err := checkPendingStaged(filepath.Join(dataDir, filepath.FromSlash(staged)), Pending{ExternalDatabase: r.Undo.ExternalDatabase}); err != nil {
 		return Pending{}, err
 	}
-	return Pending{Staged: staged, Kind: "undo", Source: r.Undo.Source, BackupCreated: r.Undo.RestoredAt}, nil
+	return Pending{Fresh: r.Undo.Fresh, ExternalDatabase: r.Undo.ExternalDatabase, Staged: staged, Kind: "undo", Source: r.Undo.Source, BackupCreated: r.Undo.RestoredAt}, nil
 }
 
 // DismissReport removes the report; the rollback folder stays.
@@ -687,7 +716,7 @@ func RequestUndo(dataDir string) error {
 func saveReport(dataDir string, r *Report) error {
 	record := reportRecord{Report: *r}
 	if r.Status == "restored" {
-		record.Undo = &undoTarget{Rollback: r.Rollback, Source: r.Source, RestoredAt: r.RestoredAt}
+		record.Undo = &undoTarget{Fresh: r.Fresh, ExternalDatabase: r.ExternalDatabase, Rollback: r.Rollback, Source: r.Source, RestoredAt: r.RestoredAt}
 	} else if previous, _ := readReportRecord(dataDir); previous != nil {
 		record.Undo = previous.Undo
 	}

@@ -185,7 +185,7 @@ func TestAuthCacheRejectsStaleConcurrentFill(t *testing.T) {
 	}
 	s.authCache.mu.Unlock()
 
-	if got := s.sourceConnectionLimit("provider"); got != 1 {
+	if got := s.sourceConnectionLimit(t.Context(), "provider"); got != 1 {
 		t.Fatalf("stale background fill overwrote connection limit: got %d, want 1", got)
 	}
 }
@@ -397,5 +397,49 @@ func TestTapBurstPauseRecovery(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestConcurrentTapReadersDoNotSharePaceAnchor(t *testing.T) {
+	tap := &upstreamTap{
+		active: map[*tapReader]struct{}{},
+		ring:   make([]byte, 8192),
+		ts:     &tsSplicer{clock: 4 * tsClockHz},
+		marks: []tsMark{
+			{off: 0, entry: 0, clock: 0, key: true},
+			{off: 1880, entry: 1880, clock: 2 * tsClockHz, key: true},
+			{off: 3760, entry: 3760, clock: 4 * tsClockHz, key: true},
+		},
+		written: 5640,
+	}
+	tap.cond = sync.NewCond(&tap.mu)
+	g := &inputGrant{reserve: 12 * time.Second, tap: tap, ctx: context.Background()}
+	tap.mu.Lock()
+	rd1 := tap.addReaderLocked(g, 0)
+	rd2 := tap.addReaderLocked(g, 1880)
+	joinOff := tap.joinLocked(g, "keyframe")
+	tap.mu.Unlock()
+
+	if rd1.pace == nil || rd2.pace == nil {
+		t.Fatalf("expected paced readers: rd1=%v rd2=%v", rd1.pace, rd2.pace)
+	}
+	if rd1.pace == rd2.pace {
+		t.Fatal("concurrent readers on the same grant aliased the same tapPace anchor")
+	}
+	if joinOff != 1880 {
+		t.Fatalf("join=keyframe picked offset %d, want 1880 (2s behind 4s head)", joinOff)
+	}
+
+	// Only the isolated reader is at the end of its current allowance.
+	now := time.Now().Add(time.Minute)
+	*rd1.pace = tapPace{anchored: true, wall: now}
+	*rd2.pace = tapPace{anchored: true, wall: now, clock: -2 * tsClockHz}
+	s := &Service{}
+	ss := &session{}
+	s.inputRelay.health.Store(ss, g)
+	s.refillSteadyInput(ss)
+
+	if rd2.pace.anchored || !rd1.pace.anchored {
+		t.Fatalf("after refill, first reader anchored = %v, isolated reader anchored = %v", rd1.pace.anchored, rd2.pace.anchored)
 	}
 }

@@ -17,7 +17,7 @@ import (
 // candidate id; broker issuance replaces it before a client-facing handle.
 func frontendVersion(title *core.Title, version core.ReleaseVariant) frontend.Version {
 	offer := experience.VersionOfferFrom(title, version)
-	out := frontend.Version{ID: offer.ID, ReleaseID: version.Release.ID, Name: offer.Name, Edition: offer.Edition, Media: offer.Media, PreferredAudioStream: version.PreferredAudioStream, AddedAt: offer.AddedAt, PublishedAt: offer.Publication, DisplayFacts: version.DisplayFacts}
+	out := frontend.Version{ID: offer.ID, ReleaseID: version.Release.ID, Name: offer.Name, Edition: offer.Edition, MenuEdition: version.MenuEdition, Media: offer.Media, PreferredAudioStream: version.PreferredAudioStream, AddedAt: offer.AddedAt, PublishedAt: offer.Publication, DisplayFacts: version.DisplayFacts}
 	// A populated slot (explicit or Auto slot0) names its displayed concrete
 	// representative internally so the offer boundary can bind playback to
 	// that file instead of re-resolving the logical slot at start time. A

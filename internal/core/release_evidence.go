@@ -59,6 +59,17 @@ func (e *ReleaseEvidence) ConfirmMissing(id string) {
 	e.failed = e.misses[strings.Trim(id, "<>")]
 }
 
+// HasConfirmedAbsence reports whether all configured providers explicitly
+// rejected this message ID during the check.
+func (e *ReleaseEvidence) HasConfirmedAbsence(id string) bool {
+	if e == nil || id == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.misses[strings.Trim(id, "<>")]) != 0
+}
+
 func (e *ReleaseEvidence) Hosts() (success, missing []string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

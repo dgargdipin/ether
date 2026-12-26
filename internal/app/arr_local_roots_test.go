@@ -227,7 +227,7 @@ func TestDiscoverArrLocalRootsFakeArr(t *testing.T) {
 	}
 	found := false
 	for _, lib := range libs {
-		if lib.Name == "Movies on disk" && lib.Source == core.LibraryLocalFolders {
+		if lib.Name == "Movies on disk" && lib.FolderOnly() {
 			found = true
 		}
 	}
@@ -776,6 +776,75 @@ func TestLocalArrFileLinkMapping(t *testing.T) {
 				t.Fatalf("Arr path %q mapped to %q, want %q", tt.arrPath, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestArrManagedScanUsesFolderLinkMountAndReportsSkippedLinks(t *testing.T) {
+	ctx := context.Background()
+	a := arrRootsTestApp(t)
+	root, mount, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	conn := config.ArrIntegration{
+		ID: "radarr", Kind: "radarr", Name: "Radarr", URL: "http://radarr.test", APIKey: "test",
+		ArrPath: "/movies", EtherPath: root,
+	}
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.ArrIntegrations = []config.ArrIntegration{conn}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	files := []struct {
+		name, target string
+	}{
+		{"approved.mkv", writeBackdated(t, mount, "film.mkv", "approved")},
+		{"broken.mkv", filepath.Join(mount, "missing.mkv")},
+		{"outside.mkv", writeBackdated(t, outside, "film.mkv", "unapproved")},
+	}
+	for i, file := range files {
+		if err := os.Symlink(file.target, filepath.Join(root, file.name)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		id := int64(i + 1)
+		seedArrSnapshot(t, a, conn, collections.ArrItem{
+			ID: int(id), TMDB: id, HasFile: true,
+			MovieFile: collections.ArrFile{Path: "/movies/" + file.name},
+		}, core.MovieKey(id))
+	}
+
+	svc := a.localMediaService()
+	lib, err := a.libraries.CreateLocalFolders(ctx, "Movies", core.Presentations{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRoot, err := svc.CreateRoot(ctx, lib.ID, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetLinkMount(ctx, localRoot.ID, mount); err != nil {
+		t.Fatal(err)
+	}
+	runner := localmedia.NewRunner(svc, localmedia.RunnerOptions{
+		ArrForRoot: a.localArrForRoot, ArrForScan: a.localArrForScan, ArrManagesRoot: a.arrManagesLocalRoot,
+		SettleAge: time.Millisecond,
+	})
+	t.Cleanup(runner.Close)
+	if _, err := runner.ScanRoot(ctx, strconv.FormatInt(localRoot.ID, 10)); err != nil {
+		t.Fatal(err)
+	}
+	indexed, err := svc.RecordedFilePaths(ctx, localRoot.ID)
+	if err != nil || len(indexed) != 1 || indexed[0].RelPath != "approved.mkv" {
+		t.Fatalf("recorded files = %+v, %v; want only approved.mkv", indexed, err)
+	}
+	updated, err := svc.GetRoot(ctx, localRoot.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report := updated.SkippedLinks; report.Count != 2 || report.BrokenCount != 1 {
+		t.Fatalf("skipped links = %+v; want two skipped, including one missing target", report)
+	}
+	if updated.SkippedLinks.Target == "" || updated.SkippedLinks.TargetCount != 1 {
+		t.Fatalf("skipped links = %+v; want a suggested folder for the unapproved link", updated.SkippedLinks)
 	}
 }
 

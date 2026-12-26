@@ -101,12 +101,12 @@ func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title
 	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
 		return
 	}
-	if s.verifyTitleIDs == nil || t == nil || sreq.IDs == (core.IDs{}) {
+	if (s.verifyTitleIDs == nil && !core.KeepWork(ctx)) || t == nil || sreq.IDs == (core.IDs{}) {
 		return
 	}
 	ctx = withAlternateTVDBLookupBudget(ctx)
 	kind := titleIDMediaKind(sreq)
-	acceptYear := func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }
+	acceptYear := func(y int) bool { return s.seriesYearAcceptedFor(core.KeepWork(ctx), t.ShowKey, y) }
 	seenKeys := map[titleIDCacheKey]core.IDs{}
 	var order []titleIDCacheKey
 	for _, rel := range results {
@@ -131,12 +131,18 @@ func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title
 		return
 	}
 	now := s.now()
+	cache := s.titleIDCache(core.KeepWork(ctx))
 	lookups := 0
 	for _, key := range order {
-		if _, ok := s.cachedTitleIDVerdict(key, now); ok {
+		if _, ok := cache.cachedTitleIDVerdict(key, now); ok {
 			continue
 		}
+		if s.verifyTitleIDs == nil {
+			// Without the lookup every resolve keeps the ID rejection.
+			break
+		}
 		if lookups >= maxTitleIDLookups {
+			core.NoteKeepEvidenceGap(ctx) // later passes ask the rest
 			break
 		}
 		lookups++
@@ -144,48 +150,62 @@ func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title
 		verdict, err := s.verifyTitleIDs(lctx, kind, seenKeys[key], sreq.IDs)
 		cancel()
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			if debuggate.Enabled(ctx, s.log) {
 				s.log.Debug("title ID verification failed; keeping ID mismatch rejection", "outcome", logredact.ErrorKind(err))
 			}
 			continue
 		}
-		s.storeTitleIDVerdict(key, verdict, now)
+		cache.storeTitleIDVerdict(key, verdict, now)
 	}
 }
 
-func (s *Service) cachedTitleIDVerdict(key titleIDCacheKey, now time.Time) (TitleIDVerdict, bool) {
-	s.titleIDs.mu.Lock()
-	defer s.titleIDs.mu.Unlock()
-	e, ok := s.titleIDs.seen[key]
+// A Keep conflict must not extend a viewer's alias retry window or mask
+// verification through a newly configured official source.
+func (s *Service) titleIDCache(keep bool) *titleIDVerifications {
+	if keep {
+		return &s.keepTitleIDs
+	}
+	return &s.titleIDs
+}
+
+func (cache *titleIDVerifications) cachedTitleIDVerdict(key titleIDCacheKey, now time.Time) (TitleIDVerdict, bool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	e, ok := cache.seen[key]
 	if !ok || now.Sub(e.at) >= titleIDTTL {
 		return TitleIDConflict, false
 	}
 	return e.verdict, true
 }
 
-func (s *Service) storeTitleIDVerdict(key titleIDCacheKey, verdict TitleIDVerdict, now time.Time) {
-	s.titleIDs.mu.Lock()
-	defer s.titleIDs.mu.Unlock()
-	if s.titleIDs.seen == nil {
-		s.titleIDs.seen = map[titleIDCacheKey]titleIDCacheEntry{}
+func (cache *titleIDVerifications) storeTitleIDVerdict(key titleIDCacheKey, verdict TitleIDVerdict, now time.Time) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.seen == nil {
+		cache.seen = map[titleIDCacheKey]titleIDCacheEntry{}
 	}
-	if len(s.titleIDs.seen) >= maxTitleIDEntries {
-		for k, old := range s.titleIDs.seen {
+	if len(cache.seen) >= maxTitleIDEntries {
+		for k, old := range cache.seen {
 			if now.Sub(old.at) >= titleIDTTL {
-				delete(s.titleIDs.seen, k)
+				delete(cache.seen, k)
 			}
 		}
-		if len(s.titleIDs.seen) >= maxTitleIDEntries {
-			clear(s.titleIDs.seen)
+		if len(cache.seen) >= maxTitleIDEntries {
+			clear(cache.seen)
 		}
 	}
-	s.titleIDs.seen[key] = titleIDCacheEntry{verdict: verdict, at: now}
+	cache.seen[key] = titleIDCacheEntry{verdict: verdict, at: now}
 }
 
 // applyVerifiedTitleIDs updates rel's reported IDs when independent metadata
 // verification has already confirmed the mapping (or proved a TV episode was
 // mis-tagged with a movie-only ID while strongly matching on title + episode).
 func (s *Service) applyVerifiedTitleIDs(rel core.Release, t *core.Title, sreq core.SearchRequest) core.Release {
+	return s.applyVerifiedTitleIDsFor(false, rel, t, sreq)
+}
+
+func (s *Service) applyVerifiedTitleIDsFor(keep bool, rel core.Release, t *core.Title, sreq core.SearchRequest) core.Release {
 	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
 		return rel
 	}
@@ -197,7 +217,7 @@ func (s *Service) applyVerifiedTitleIDs(rel core.Release, t *core.Title, sreq co
 	if !conflict {
 		return rel
 	}
-	verdict, ok := s.cachedTitleIDVerdict(makeTitleIDCacheKey(titleIDMediaKind(sreq), reported, sreq.IDs), s.now())
+	verdict, ok := s.titleIDCache(keep).cachedTitleIDVerdict(makeTitleIDCacheKey(titleIDMediaKind(sreq), reported, sreq.IDs), s.now())
 	if !ok {
 		return rel
 	}
@@ -223,7 +243,7 @@ func strongEpisodeCorroboration(rel core.Release, t *core.Title, sreq core.Searc
 	if releaseparse.EpisodeMatchesAirDate(rel.Info, sreq.Released) {
 		return true
 	}
-	if year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year); year > 0 && sreq.Year > 0 && releaseparse.SeriesYearMatches(year, sreq.Year) {
+	if year := episodeSeriesYearFor(rel, t, sreq); year > 0 && sreq.Year > 0 && releaseparse.SeriesYearMatches(year, sreq.Year) {
 		return true
 	}
 	if matchesDistinctNonPrimaryTitle(rel.Info, t, sreq) && (sreq.Episode >= 2 || sreq.Season >= 2 || rel.Info.AirDate != "") {

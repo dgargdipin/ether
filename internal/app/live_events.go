@@ -20,14 +20,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
-// LiveEventsHub returns Ether's live events hub (nil if plugins are not wired).
-func (a *App) LiveEventsHub() *liveevents.Hub {
-	if a == nil {
-		return nil
-	}
-	return a.liveEvents
-}
-
 // buildLiveEvents constructs the live events hub, A5/A6 watch matcher and
 // ticker, and A7 favourite-entity alert engine/scheduler bound to the plugin
 // host and (when clustered) the cluster runtime. Safe to call multiple times.

@@ -15,12 +15,36 @@ import (
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 )
 
-type fallbackPluginItemsEntry struct {
-	once sync.Once
-	svc  *pluginitems.Service
+// lateClosers stops services an App builds on first use, after its
+// startup closers are fixed. App.Close runs them before the database
+// closes; a service built after Close is closed at once instead.
+type lateClosers struct {
+	mu     sync.Mutex
+	closed bool
+	fns    []func()
 }
 
-var fallbackPluginItemsMap sync.Map
+// add registers fn, or reports false when the App has already closed.
+func (l *lateClosers) add(fn func()) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return false
+	}
+	l.fns = append(l.fns, fn)
+	return true
+}
+
+func (l *lateClosers) close() {
+	l.mu.Lock()
+	l.closed = true
+	fns := l.fns
+	l.fns = nil
+	l.mu.Unlock()
+	for i := len(fns) - 1; i >= 0; i-- {
+		fns[i]()
+	}
+}
 
 func (a *App) pluginItemsStore() *pluginitems.Service {
 	if a == nil || a.db == nil {
@@ -29,15 +53,18 @@ func (a *App) pluginItemsStore() *pluginitems.Service {
 	if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
 		return a.pluginsRT.pluginitems
 	}
-	actual, _ := fallbackPluginItemsMap.LoadOrStore(a, &fallbackPluginItemsEntry{})
-	entry := actual.(*fallbackPluginItemsEntry)
-	entry.once.Do(func() {
+	a.fallbackItemsOnce.Do(func() {
 		svc, err := pluginitems.New(context.Background(), a.db, pluginitems.Options{Logger: a.log})
-		if err == nil {
-			entry.svc = svc
+		if err != nil {
+			return
 		}
+		if !a.lateClosers.add(svc.Close) {
+			svc.Close()
+			return
+		}
+		a.fallbackItems = svc
 	})
-	return entry.svc
+	return a.fallbackItems
 }
 
 func (a *App) isPluginLibraryActiveForCollections(ctx context.Context, lib core.Library) bool {
@@ -68,7 +95,7 @@ func (p appPluginCatalog) LegacyKindSections(ctx context.Context) (map[int]core.
 
 func (p appPluginCatalog) ReplaceCollectionPicksTx(ctx context.Context, tx *sql.Tx, id int64, picks []core.CollectionItemPick) error {
 	if items := p.app.pluginItemsStore(); items != nil {
-		return items.ReplaceCollectionPicksTx(ctx, tx, id, picks)
+		return items.StageCollectionPicksTx(ctx, tx, id, picks)
 	}
 	return nil
 }
@@ -130,8 +157,9 @@ func (p appPluginCatalog) ResolveTokens(ctx context.Context, tokens []string) (m
 		}
 	}
 
+	// Token resolution reads only each item's key, never its artwork.
 	if len(refs) > 0 {
-		byRef, err := items.GetByRefs(ctx, refs)
+		byRef, err := items.GetByRefsWithoutArt(ctx, refs)
 		if err != nil {
 			return nil, err
 		}
@@ -146,7 +174,7 @@ func (p appPluginCatalog) ResolveTokens(ctx context.Context, tokens []string) (m
 	}
 
 	if len(keys) > 0 {
-		byKey, err := items.GetByKeys(ctx, keys)
+		byKey, err := items.GetByKeysWithoutArt(ctx, keys)
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +237,9 @@ func (p appPluginCatalog) Identities(ctx context.Context, keys []core.RatingKey)
 	if len(fetchKeys) == 0 {
 		return out, nil
 	}
-	byKey, err := items.GetByKeys(ctx, fetchKeys)
+	// Identities describe where an item lives (plugin, kind, library and
+	// part), never how it looks: skip the artwork read.
+	byKey, err := items.GetByKeysWithoutArt(ctx, fetchKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +281,7 @@ func (p appPluginCatalog) Identities(ctx context.Context, keys []core.RatingKey)
 			for _, part := range parts {
 				refs = append(refs, part.ItemRef)
 			}
-			if parents, rerr := items.GetByRefs(ctx, refs); rerr == nil {
+			if parents, rerr := items.GetByRefsWithoutArt(ctx, refs); rerr == nil {
 				for rk, part := range parts {
 					parent, ok := parents[part.ItemRef]
 					if !ok {
@@ -651,11 +681,15 @@ func (p appPluginCatalog) SearchTitles(ctx context.Context, query string, mediaT
 
 	if p.app.pluginsRT != nil && p.app.pluginsRT.kindCatalog != nil {
 		kc := p.app.pluginsRT.kindCatalog
-		for _, lib := range libs {
-			hits, serr := kc.Search(lookupCtx, lib, query, frontend.ItemQuery{}, limit)
-			if serr != nil {
-				continue
-			}
+		reads := make([]<-chan []core.Title, len(libs))
+		for i, lib := range libs {
+			reads[i] = frontend.StartSearchRead(lookupCtx, func(ctx context.Context) []core.Title {
+				items, _ := kc.Search(ctx, lib, query, frontend.ItemQuery{}, limit)
+				return items
+			})
+		}
+		for i, lib := range libs {
+			hits := frontend.ReadSearchResult(lookupCtx, reads[i])
 			for _, t := range hits {
 				if t.Key == 0 || seen[t.Key] {
 					continue

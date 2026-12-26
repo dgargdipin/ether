@@ -33,7 +33,11 @@ func (s *source) reportRepair(pf *postedFile, slot int, event core.RepairEvent) 
 	event.Approximate = !exact
 	event.Offset = -1
 	if s.plan.encrypted == nil {
-		for _, x := range s.plan.layout().ext {
+		lay := s.plan.layout()
+		for _, x := range lay.ext {
+			if s.plan.uniformRAR && (!s.plan.isVerified(x.vol) || s.plan.layout() != lay) {
+				continue
+			}
 			if s.plan.vols[x.vol] == pf && end > x.off && begin < x.off+x.size {
 				event.Offset = x.inner + max(int64(0), begin-x.off)
 				break

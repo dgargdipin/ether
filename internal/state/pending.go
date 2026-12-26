@@ -2,12 +2,14 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -33,6 +35,7 @@ type pendingWrites struct {
 	retired map[int64]struct{}
 	mu      sync.Mutex
 	entries map[progressKey]pendingWrite
+	work    lifecycle.Activity
 	seq     uint64
 	closed  bool
 	wake    chan struct{}
@@ -82,6 +85,12 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 	}
 	p.seq++
 	w.seq = p.seq
+	if w.progress.manual() {
+		w.progress.membershipSeq = p.seq
+	}
+	if !ok {
+		p.work.Add()
+	}
 	p.entries[k] = w
 	p.s.gen.Add(1)
 	select {
@@ -168,6 +177,14 @@ func (p *pendingWrites) snapshot(user int64, keys []core.RatingKey) map[core.Rat
 	}
 	return out
 }
+
+// room reports whether n more writes fit.
+func (p *pendingWrites) room(n int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && len(p.entries)+n <= pendingCapacity
+}
+
 func (p *pendingWrites) userKeys(user int64) []core.RatingKey {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -193,13 +210,20 @@ func (p *pendingWrites) next() (progressKey, pendingWrite, bool) {
 	return key, w, found
 }
 func (p *pendingWrites) apply(ctx context.Context, k progressKey, w pendingWrite) error {
-	return p.s.applyWatchChain(ctx, k, w.progress, true)
+	err := p.s.applyWatchChain(ctx, k, w.progress, true)
+	// database/sql can roll back on its own when the attempt expires. If
+	// that rollback wins the race with Commit, Commit returns ErrTxDone.
+	if errors.Is(err, sql.ErrTxDone) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return ctx.Err()
+	}
+	return err
 }
 func (p *pendingWrites) remove(k progressKey, seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if w, ok := p.entries[k]; ok && w.seq == seq {
 		delete(p.entries, k)
+		p.work.Done()
 		p.acknowledgeFenceLocked(k.user)
 	}
 }
@@ -215,6 +239,7 @@ func (p *pendingWrites) acknowledge(k progressKey, applied pendingWrite) {
 	}
 	if w.seq == applied.seq {
 		delete(p.entries, k)
+		p.work.Done()
 		p.acknowledgeFenceLocked(k.user)
 		return
 	}
@@ -264,6 +289,7 @@ func (p *pendingWrites) run() {
 				}
 			} else if current.seq == w.seq {
 				delete(p.entries, k)
+				p.work.Done()
 			}
 			p.mu.Unlock()
 			if fence == nil {
@@ -287,11 +313,18 @@ func (p *pendingWrites) close(ctx context.Context) error {
 		close(p.stop)
 	}
 	p.mu.Unlock()
+	// App shutdown can seal and drain before State.Close runs. If the
+	// worker already stopped, an expired deadline still permits an empty
+	// queue to close successfully.
 	select {
 	case <-p.done:
-	case <-ctx.Done():
-		p.s.log.Warn("state: pending watch writes could not be flushed", "err", ctx.Err())
-		return ctx.Err()
+	default:
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			p.s.log.Warn("state: pending watch writes could not be flushed", "err", ctx.Err())
+			return ctx.Err()
+		}
 	}
 	for {
 		k, w, ok := p.next()

@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,191 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestTorBoxMidPlayLinkRejectionRecovery(t *testing.T) {
+	for _, alternate := range []bool{false, true} {
+		name := "temporary hold after two rejected renewals"
+		if alternate {
+			name = "fresh link recovers on one approved edge"
+		}
+		t.Run(name, func(t *testing.T) {
+			const size = 4 << 20
+			var advance atomic.Int64
+			now := func() time.Time { return time.Now().Add(time.Duration(advance.Load())) }
+			h := newHarnessWithClock(t, size, now, "torbox")
+			h.cacheEverywhere(testHash)
+			cfg := h.svc.Config()
+			cfg.ReadAheadChunks = -1
+			h.svc.UpdateConfig(cfg)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			raw, err := h.svc.Acquire(ctx, torrentRelease("renewal"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := newFixtureEngine(h.svc, EngineOptions{Now: now, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+			defer e.Close()
+			source, err := e.Open(ctx, "renewal", raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			src := source.(*httpSource)
+			if _, err := src.ReadAtContext(ctx, make([]byte, 4096), 0); err != nil || !src.f.hasMedia.Load() {
+				t.Fatalf("initial media read did not start playback: %v", err)
+			}
+			h.media.revokeAll()
+			edge := newMediaServer(t, size)
+			if alternate {
+				e.recent.recordDelivery("torbox-0", urlHost(edge.URL), now(), true)
+			}
+			var calls atomic.Int32
+			var times [3]atomic.Int64
+			begin := time.Now()
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/torrents/requestdl" {
+					t.Errorf("unexpected API path: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				call := calls.Add(1)
+				if call <= int32(len(times)) {
+					times[call-1].Store(int64(time.Since(begin)))
+				}
+				token := fmt.Sprintf("renewed-%d", call)
+				link := h.media.URL + "/m/" + token
+				if alternate {
+					edge.issue(token)
+				} else if call > 2 {
+					h.media.issue(token)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": link})
+			}))
+			defer api.Close()
+			h.svc.entryByID("torbox-0").p = fixtureTorBox(api.URL)
+			read := func() (servedBy, error) {
+				body, _, served, err := src.f.rangeGet(ctx, 1<<20, 1<<20+testBlock-1, true)
+				if err != nil {
+					return served, err
+				}
+				n, err := io.Copy(io.Discard, body)
+				body.Close()
+				if err == nil && n != testBlock {
+					t.Errorf("read %d bytes, want %d", n, testBlock)
+				}
+				return served, err
+			}
+			served, err := read()
+			if first := time.Duration(times[0].Load()); first < torBoxRenewalDelay {
+				t.Errorf("first link renewal after %v, expected at least %v", first, torBoxRenewalDelay)
+			}
+			if alternate {
+				if err != nil || served.host != urlHost(edge.URL) || calls.Load() != 1 || edge.requests.Load() != 2 {
+					t.Fatalf("alternate edge = %+v, %v; API calls %d, edge probe plus read %d", served, err, calls.Load(), edge.requests.Load())
+				}
+				return
+			}
+			retry := core.SourceRetryAt(err)
+			if retry.IsZero() || errors.Is(err, core.ErrArticleMissing) || calls.Load() != 2 {
+				t.Fatalf("expected a temporary hold after two renewals: %v, deadline %v, calls %d", err, retry, calls.Load())
+			}
+			if gap := time.Duration(times[1].Load() - times[0].Load()); gap < 2*torBoxRenewalDelay {
+				t.Errorf("second renewal followed after %v, expected at least %v", gap, 2*torBoxRenewalDelay)
+			}
+			if _, err := read(); !core.SourceRetryAt(err).Equal(retry) || calls.Load() != 2 {
+				t.Fatalf("another read spent a renewal during the hold: %v, calls %d", err, calls.Load())
+			}
+			advance.Store(int64(retry.Sub(now()) + time.Millisecond))
+			if _, err := read(); err != nil || calls.Load() != 3 {
+				t.Fatalf("source did not recover after the hold: %v, calls %d", err, calls.Load())
+			}
+		})
+	}
+}
+
+type failedRenewalProvider struct {
+	Provider
+	err   error
+	calls int
+}
+
+func (p *failedRenewalProvider) Link(context.Context, Handle) (DirectLink, error) {
+	p.calls++
+	return DirectLink{}, p.err
+}
+
+func TestTorBoxPermanentRenewalFailureDoesNotHoldFollowup(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider error
+		want     error
+	}{
+		{"original lost", core.ErrNotCached, core.ErrOriginalLost},
+		{"article missing", errFileMissing, core.ErrArticleMissing},
+		{"replacement size mismatch", nil, core.ErrSourceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 4 << 20
+			ctx := t.Context()
+			clock := newClock()
+			h := newHarnessWithClock(t, size, clock.now, "torbox")
+			h.cacheEverywhere(testHash)
+			cfg := h.svc.Config()
+			cfg.ReadAheadChunks = -1
+			h.svc.UpdateConfig(cfg)
+			raw, err := h.svc.Acquire(ctx, torrentRelease("renewal"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := newFixtureEngine(h.svc, EngineOptions{Now: clock.now, BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+			defer e.Close()
+			source, err := e.Open(ctx, "renewal", raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			src := source.(*httpSource)
+			if _, err := src.ReadAtContext(ctx, make([]byte, 4096), 0); err != nil || !src.f.hasMedia.Load() {
+				t.Fatalf("initial read: %v", err)
+			}
+			entry := h.svc.entryByID("torbox-0")
+			failed := &failedRenewalProvider{Provider: entry.p, err: tc.provider}
+			if tc.provider != nil {
+				entry.p = failed
+			} else {
+				// Model a renewed payload whose file size disagrees with the
+				// size the reader committed to when playback began.
+				src.f.mu.Lock()
+				src.f.pl.Size--
+				src.f.mu.Unlock()
+			}
+			_, gen := src.f.payload()
+			src.f.markLinkExpired(gen)
+			clock.add(torBoxRenewalDelay)
+			_, _, err = src.f.link(ctx, false)
+			if !errors.Is(err, tc.want) || !core.SourceRetryAt(err).IsZero() {
+				t.Fatalf("first reader = %v, retry at %v, want %v with no retry time", err, core.SourceRetryAt(err), tc.want)
+			}
+			if tc.provider == nil && !strings.Contains(err.Error(), "different file size") {
+				t.Fatalf("did not exercise size mismatch: %v", err)
+			}
+			fake := h.provs["torbox-0"]
+			fake.mu.Lock()
+			calls := fake.calls["link"] + failed.calls
+			fake.mu.Unlock()
+			_, _, err = src.f.link(ctx, false)
+			if !errors.Is(err, core.ErrSourceUnavailable) || !core.SourceRetryAt(err).IsZero() {
+				t.Fatalf("follow-up reader = %v, retry at %v, want permanent suppression", err, core.SourceRetryAt(err))
+			}
+			fake.mu.Lock()
+			callsAfter := fake.calls["link"] + failed.calls
+			fake.mu.Unlock()
+			if callsAfter != calls {
+				t.Fatalf("follow-up reader issued another link request (%d -> %d)", calls, callsAfter)
+			}
+		})
+	}
+}
 
 // debridgeRig serves /v1/streams with the given ttl_seconds field and links
 // into a media server (or from link), on a settable clock.
@@ -386,10 +572,10 @@ func TestDebridgeRelinksAfterHostBackoff(t *testing.T) {
 	}
 }
 
-// A replacement for a link without a host is admitted on its own host.
+// A payload from an earlier release can renew even when its old URL has no host.
 func TestDebridgeRelinkFromHostlessLink(t *testing.T) {
 	var r *debridgeRig
-	var gated atomic.Bool
+	var gated, malformed atomic.Bool
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		r.eng.gate.mu.Lock()
@@ -401,18 +587,39 @@ func TestDebridgeRelinkFromHostlessLink(t *testing.T) {
 		w.Write(make([]byte, testBlock))
 	}))
 	defer srv.Close()
-	var moved atomic.Bool
 	r = newDebridgeRig(t, `,"ttl_seconds":60`, func(int64) string {
-		if moved.Load() {
-			return srv.URL + "/b"
+		if malformed.Load() {
+			return "http:///a"
 		}
-		return "http:///a"
+		return srv.URL + "/b"
 	})
-	if err := r.readAfterWait(t, 35*time.Second, func() { moved.Store(true) }); err != nil {
+	old, _ := r.f.payload()
+	old.Key, old.URL = "legacy-hostless-link", "http:///a"
+	before := r.requests.Load()
+	src, err := r.eng.Open(t.Context(), "legacy", old.Encode())
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer src.Close()
+	body, _, _, err := src.(*httpSource).f.rangeGet(t.Context(), 0, testBlock-1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := io.Copy(io.Discard, body)
+	body.Close()
+	if err != nil || n != testBlock {
+		t.Fatalf("replacement read = %d, %v", n, err)
+	}
+	if got := r.requests.Load() - before; got != 1 {
+		t.Fatalf("provider requests = %d, want one relink", got)
 	}
 	if !gated.Load() {
 		t.Fatal("replacement link sent without admission on its host")
+	}
+	malformed.Store(true)
+	raw, err := r.svc.Acquire(t.Context(), core.Release{ID: "fresh", InfoHash: otherHash, MagnetURL: otherHash})
+	if len(raw) != 0 || !errors.Is(err, errMalformedProviderLink) {
+		t.Fatalf("fresh malformed link: returned payload=%t error=%v", len(raw) != 0, err)
 	}
 }
 
@@ -660,8 +867,8 @@ func TestDebridgeLongLinkRelinksAfterAdmission(t *testing.T) {
 // Another provider's link that expires while waiting for a connection is
 // sent as before.
 func TestOtherProviderExpiryAfterAdmissionUnchanged(t *testing.T) {
-	h := newHarness(t, testBlock, config.DebridTorBox)
 	clock := newClock()
+	h := newHarnessWithClock(t, testBlock, clock.now, config.DebridTorBox)
 	fp := h.provs[config.DebridTorBox+"-0"]
 	fp.ttl, fp.now = 10*time.Minute, clock.now
 	h.cacheEverywhere(testHash)
@@ -679,35 +886,35 @@ func TestOtherProviderExpiryAfterAdmissionUnchanged(t *testing.T) {
 	}
 	defer source.Close()
 	f := source.(*httpSource).f
-	for len(f.conns) < cap(f.conns) {
-		f.conns <- struct{}{}
+	initial, _ := f.payload()
+	if initial.Expires.IsZero() || !h.svc.fresh(initial) {
+		t.Fatal("the original link must be fresh before admission and have an expiry")
 	}
-	picked := make(chan struct{}, 1)
-	h.svc.now = func() time.Time {
-		select {
-		case picked <- struct{}{}:
-		default:
+	// Host admission runs after the range has picked its link and before
+	// the post-admission expiry check.
+	gate := eng.gate
+	gate.mu.Lock()
+	limit := gate.limit
+	var admitted atomic.Bool
+	gate.limit = func(addr string) (int, time.Time) {
+		if admitted.CompareAndSwap(false, true) {
+			clock.add(time.Hour)
 		}
-		return clock.now()
+		return limit(addr)
 	}
+	gate.mu.Unlock()
 	links, media := fp.callCount("link"), h.media.requests.Load()
-	done := make(chan error, 1)
-	go func() {
-		body, _, _, err := f.rangeGet(ctx, 0, testBlock-1, false)
-		if err == nil {
-			io.Copy(io.Discard, body)
-			body.Close()
-		}
-		done <- err
-	}()
-	<-picked
-	clock.add(time.Hour) // the link expires while the request waits
-	<-f.conns
-	if err := <-done; err != nil {
+	body, _, _, err := f.rangeGet(ctx, 0, testBlock-1, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for len(f.conns) > 0 {
-		<-f.conns
+	_, err = io.Copy(io.Discard, body)
+	body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !admitted.Load() || !h.svc.expired(initial) {
+		t.Fatal("the original link must expire during admission")
 	}
 	if got, m := fp.callCount("link")-links, h.media.requests.Load()-media; got != 0 || m != 1 {
 		t.Fatalf("%d links, %d media requests; want 0 and 1", got, m)

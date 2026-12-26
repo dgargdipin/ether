@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -119,15 +121,18 @@ func (b *joinBatch) flush(ctx context.Context, tx *sql.Tx, now int64) error {
 			delete(changed, k)
 		}
 	}
+	if b.postgres {
+		slices.SortFunc(keys, func(a, b any) int { return cmp.Compare(a.(int64), b.(int64)) })
+	}
 	for start := 0; start < len(keys); start += joinChunk {
 		part := keys[start:min(start+joinChunk, len(keys))]
 		if !b.postgres && len(part) > 1 {
-			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE key IN (SELECT value FROM json_each(?))`, now, anyKeyJSON(part)); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE fetched_at<>? AND key IN (SELECT value FROM json_each(?))`, now, now, anyKeyJSON(part)); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE key IN (`+placeholders(len(part))+`)`, append([]any{now}, part...)...); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE fetched_at<>? AND key IN (`+placeholders(len(part))+`)`, append([]any{now, now}, part...)...); err != nil {
 			return err
 		}
 	}
@@ -191,13 +196,16 @@ func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed m
 		}
 	}
 	for i, f := range facetTables {
-		var stale, added []any
+		var stale, added, altKeys []any
 		for ti := range titles {
 			vals := titleFacets(&titles[ti])[i]
 			if vals == nil {
 				continue
 			}
 			k := int64(titles[ti].Key)
+			if !postgres && f.table == "catalog_alt_titles" {
+				altKeys = append(altKeys, k)
+			}
 			want := make(map[string]bool, len(vals))
 			for _, v := range vals {
 				if v != "" {
@@ -219,6 +227,18 @@ func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed m
 				have[v] = true
 				added = append(added, k, v)
 				changed[k] = true
+			}
+		}
+		if postgres && f.table == "catalog_studios" && len(stale)+len(added) > 0 {
+			var studios []string
+			for _, rows := range [][]any{stale, added} {
+				for j := 1; j < len(rows); j += 2 {
+					studios = append(studios, rows[j].(string))
+				}
+			}
+			slices.Sort(studios)
+			if err := holdCounterRows(ctx, tx, "catalog_studio_names", "studio", "titles", "text", slices.Compact(studios)); err != nil {
+				return err
 			}
 		}
 		for start := 0; start < len(stale); start += joinChunk * 2 {
@@ -246,6 +266,11 @@ func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed m
 				if _, err := tx.ExecContext(ctx, `INSERT INTO `+f.table+`(key,`+f.col+`) VALUES `+valueRows(len(part)/2, 2)+` ON CONFLICT DO NOTHING`, part...); err != nil {
 					return err
 				}
+			}
+		}
+		for start := 0; start < len(altKeys); start += joinChunk {
+			if err := shortLiteralAlt.indexKeys(ctx, tx, altKeys[start:min(start+joinChunk, len(altKeys))]...); err != nil {
+				return err
 			}
 		}
 	}
@@ -350,6 +375,26 @@ func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed 
 			return err
 		}
 	}
+	if postgres {
+		var people []int64
+		for i := 1; i < len(stale); i += 4 {
+			people = append(people, stale[i].(int64))
+		}
+		for _, tc := range batch {
+			for _, k := range tc.order {
+				if w := tc.want[k]; w.inserted || w.update {
+					people = append(people, k.person)
+				}
+			}
+		}
+		people = slices.DeleteFunc(people, func(p int64) bool { return p <= 0 })
+		if len(people) > 0 {
+			slices.Sort(people)
+			if err := holdCounterRows(ctx, tx, "catalog_person_names", "person_tmdb", "credits", "bigint", slices.Compact(people)); err != nil {
+				return err
+			}
+		}
+	}
 	for start := 0; start < len(stale); start += joinChunk * 4 {
 		part := stale[start:min(start+joinChunk*4, len(stale))]
 		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_credits WHERE `+orRows(len(part)/4, "key", "person_tmdb", "kind", "role"), part...); err != nil {
@@ -379,8 +424,14 @@ func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed 
 			return err
 		}
 	}
-	for start := 0; start < len(added); start += joinChunk * 8 {
-		part := added[start:min(start+joinChunk*8, len(added))]
+	creditChunk := joinChunk
+	if postgres {
+		// The statement trigger folds credits for a person within this
+		// chunk. PostgreSQL can bind all 8,000 parameters in one insert.
+		creditChunk = 1000
+	}
+	for start := 0; start < len(added); start += creditChunk * 8 {
+		part := added[start:min(start+creditChunk*8, len(added))]
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb,provider_id) VALUES `+valueRows(len(part)/8, 8)+` ON CONFLICT DO NOTHING`, part...); err != nil {
 			return err
 		}
@@ -442,6 +493,9 @@ func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed 
 				imdb[k.person] = w.imdb
 			}
 		}
+	}
+	if postgres {
+		slices.Sort(people)
 	}
 	var args []any
 	for _, p := range people {

@@ -7,9 +7,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// durablePrefetchKey marks a managed preload: it stores its own copy of
+// articles another listing of the same posting already holds, because its
+// pins and its retention checks are by its own release ID.
+type durablePrefetchKey struct{}
+
 // DurablePrefetch is for managed preloading: unlike best-effort startup warming,
 // success requires every segment covering the requested span to remain on disk.
 func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte, off, n int64) error {
+	ctx = context.WithValue(core.WithUsenetCacheFill(ctx), durablePrefetchKey{}, true)
 	off = max(off, 0) // match Prefetch normalization before checking retained spans
 	hc, ok := e.cache.(hasCache)
 	if !ok {
@@ -26,6 +32,12 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 	p, err := rel.ensurePlan(ctx, core.PriorityPrefetch, id)
 	if err != nil {
 		return err
+	}
+	if off < p.size && n > 0 {
+		end := off + min(n, p.size-off)
+		if p.beforeRARGap(off, end) < end {
+			return core.ErrSourceUnavailable
+		}
 	}
 	for _, pc := range p.fetchPieces(off, n) {
 		pf := p.vols[pc.vol]

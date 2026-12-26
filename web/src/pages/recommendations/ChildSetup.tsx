@@ -1,12 +1,12 @@
-import { Button, Input, Spinner, Switch, toast } from "@braedonsaunders/appkit-ui";
-import { useRef, useState } from "react";
+import { Button, Input, Spinner, Switch } from "@braedonsaunders/appkit-ui";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Drawer } from "../../components/Drawer";
-import { ErrorPanel } from "../../components/feedback";
+import { ErrorPanel, MutationError } from "../../components/feedback";
 import { viewerName } from "../../components/pickers";
 import { RatingLimitRow } from "../../components/UserLimits";
 import { t } from "../../i18n";
-import { api, apiFetch, errorMessage } from "../../lib/api";
+import { api, apiFetch } from "../../lib/api";
 import type { TitleCard, Viewer } from "../../lib/contract";
 import { canonicalRating, RATING_LEVELS } from "../../lib/contentRatings";
 import { useAsync } from "../../lib/hooks";
@@ -111,7 +111,8 @@ export function ChildSetup({
     rating: string,
     onlyFixed: boolean,
     selectedRows: string[],
-    libraryRows?: LibraryRowChoice,
+    libraryRows: LibraryRowChoice | undefined,
+    recordSave: () => void,
   ) => Promise<void>;
 }) {
   const setup = useAsync(
@@ -190,6 +191,29 @@ export function ChildSetup({
   const [libraryOnlyFixed, setLibraryOnlyFixed] = useState<boolean>();
   const [saving, setSaving] = useState(false);
   const inFlight = useRef(false);
+  const savedChanges = useRef(false);
+  const savedUser = useRef(false);
+  const [saveError, setSaveError] = useState<{ error: unknown; partial: boolean }>();
+  const closeRef = useRef(onClose);
+  useLayoutEffect(() => {
+    closeRef.current = onClose;
+  }, [onClose]);
+  useLayoutEffect(() => {
+    // The screen picker can still be animating out when this drawer opens.
+    const previousOverlays = new Set(document.querySelectorAll("[data-ui-overlay]"));
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (
+        [...document.querySelectorAll("[data-ui-overlay]")].some((el) => !previousOverlays.has(el))
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!inFlight.current) closeRef.current();
+    };
+    window.addEventListener("keydown", onEscape, true);
+    return () => window.removeEventListener("keydown", onEscape, true);
+  }, []);
   const [accessSaved, setAccessSaved] = useState(false);
   const selected =
     setup.data?.libraries.filter(
@@ -249,13 +273,21 @@ export function ChildSetup({
     if (inFlight.current || !limits || !setup.data || !selected.length || !choices) return;
     inFlight.current = true;
     setSaving(true);
+    setSaveError(undefined);
+    const recordSave = () => {
+      savedChanges.current = true;
+    };
     try {
       if (!accessSaved && current) {
         const userChanges = {
           ...(limits.rating !== current.rating ? { maxContentRating: limits.rating } : {}),
           ...(libraryChanges.length ? { allowedLibraries: allLibraries ? [] : selectedIds } : {}),
         };
-        if (Object.keys(userChanges).length) await api.updateUser(viewer.id, userChanges);
+        if (!savedUser.current && Object.keys(userChanges).length) {
+          await api.updateUser(viewer.id, userChanges);
+          savedUser.current = true;
+          recordSave();
+        }
         if (!equalValue(limits.policy, current.policy)) {
           const url = `/safety/policies/${viewer.id}`;
           const latest = normalizePolicy(await apiFetch<Partial<SafetyPolicy>>(url));
@@ -270,8 +302,10 @@ export function ChildSetup({
           }
           if (!equalValue(current.policy.bedtime, limits.policy.bedtime))
             next.bedtime = limits.policy.bedtime ?? null;
-          if (!equalValue(latest, next))
+          if (!equalValue(latest, next)) {
             await apiFetch(url, { method: "PUT", body: JSON.stringify(next) });
+            recordSave();
+          }
         }
         setAccessSaved(true);
       }
@@ -282,12 +316,11 @@ export function ChildSetup({
         libraryOnlyFixed === undefined
           ? undefined
           : { keys: libraryKeys, onlyFixed: libraryOnlyFixed },
+        recordSave,
       );
       onComplete();
     } catch (error) {
-      toast.error(t("Couldn’t finish setup. You can try again."), {
-        description: errorMessage(error),
-      });
+      setSaveError({ error, partial: savedChanges.current });
     } finally {
       inFlight.current = false;
       setSaving(false);
@@ -302,37 +335,52 @@ export function ChildSetup({
       title={t("Set up {viewer} as a child", { viewer: viewerName(viewer) })}
       size="md"
       footer={
-        <>
-          <Button variant="ghost" disabled={saving} onClick={onClose}>
-            {t("Cancel")}
-          </Button>
-          {step > 0 ? (
-            <Button
-              variant="outline"
-              disabled={saving || accessSaved}
-              onClick={() => setStep(step - 1)}
-            >
-              {t("Back")}
-            </Button>
-          ) : null}
-          {step < steps.length - 1 ? (
-            <Button
-              disabled={
-                !setup.data ||
-                !ready ||
-                Boolean(bedtime && (!times.time || !times.wakeTime)) ||
-                (step === 1 && (!choices || !selected.length))
+        <div className="w-full space-y-3">
+          {saveError ? (
+            <MutationError
+              error={saveError.error}
+              title={
+                saveError.partial
+                  ? t("Some child settings were saved. Try again to finish setup.")
+                  : t("Couldn’t finish setup. You can try again.")
               }
-              onClick={() => setStep(step + 1)}
-            >
-              {t("Next")}
+            />
+          ) : null}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="ghost" disabled={saving} onClick={onClose}>
+              {t("Cancel")}
             </Button>
-          ) : (
-            <Button disabled={saving || !selected.length} onClick={() => void save()}>
-              {saving ? t("Saving…") : t("Save")}
-            </Button>
-          )}
-        </>
+            {step > 0 ? (
+              <Button
+                variant="outline"
+                disabled={saving || accessSaved || saveError?.partial}
+                onClick={() => {
+                  setSaveError(undefined);
+                  setStep(step - 1);
+                }}
+              >
+                {t("Back")}
+              </Button>
+            ) : null}
+            {step < steps.length - 1 ? (
+              <Button
+                disabled={
+                  !setup.data ||
+                  !ready ||
+                  Boolean(bedtime && (!times.time || !times.wakeTime)) ||
+                  (step === 1 && (!choices || !selected.length))
+                }
+                onClick={() => setStep(step + 1)}
+              >
+                {t("Next")}
+              </Button>
+            ) : (
+              <Button disabled={saving || !selected.length} onClick={() => void save()}>
+                {saving ? t("Saving…") : saveError ? t("Try again") : t("Save")}
+              </Button>
+            )}
+          </div>
+        </div>
       }
     >
       {setup.error ? (
@@ -341,11 +389,9 @@ export function ChildSetup({
         <Spinner size={20} label={t("Loading…")} />
       ) : (
         <div className="space-y-5">
-          <p className="text-sm text-warning">
-            {accessSaved
-              ? t("Viewer limits saved. Save again to finish setting up their pages.")
-              : t("Suggested, not applied yet")}
-          </p>
+          {!saveError && !saving ? (
+            <p className="text-sm text-warning">{t("Suggested, not applied yet")}</p>
+          ) : null}
           <h3 className="text-lg font-semibold">
             {step + 1} / {steps.length} · {steps[step]}
           </h3>
@@ -359,7 +405,7 @@ export function ChildSetup({
                   (option) => (
                     <label
                       key={option.value}
-                      className="flex items-center gap-2 rounded-lg border border-border p-2 text-sm"
+                      className="flex items-center gap-2 rounded-lg border border-border p-2 text-sm max-md:min-h-10"
                     >
                       <Input
                         type="radio"
@@ -383,7 +429,7 @@ export function ChildSetup({
               ) : (
                 <div className="space-y-3 rounded-xl border border-border p-3">
                   <RatingLimitRow value={limits.rating} onChange={setEditedRating} />
-                  <label className="flex items-center gap-2 text-sm font-medium">
+                  <label className="flex items-center gap-2 text-sm font-medium max-md:min-h-10">
                     <Switch
                       checked={Boolean(bedtime)}
                       onChange={(event) => {
@@ -415,7 +461,7 @@ export function ChildSetup({
                     ))}
                   </div>
                   {preset !== "saved" && suggestion ? (
-                    <label className="flex items-start gap-2 text-sm">
+                    <label className="flex items-start gap-2 text-sm max-md:min-h-10">
                       <Input
                         type="checkbox"
                         className="mt-0.5 size-4"
@@ -494,7 +540,7 @@ export function ChildSetup({
                 {setup.data.libraries.map((library) => (
                   <label
                     key={library.id}
-                    className="flex items-start gap-2 rounded-lg border border-border p-2 text-sm"
+                    className="flex items-start gap-2 rounded-lg border border-border p-2 text-sm max-md:min-h-10"
                   >
                     <Input
                       type="checkbox"
@@ -534,7 +580,7 @@ export function ChildSetup({
           ) : null}
           {step === 2 ? (
             <div className="space-y-4 text-sm">
-              <label className="flex items-center gap-3">
+              <label className="flex items-center gap-3 max-md:min-h-10">
                 <Switch
                   checked={onlyFixed}
                   onChange={(event) => setOnlyFixed(event.currentTarget.checked)}
@@ -549,7 +595,7 @@ export function ChildSetup({
                   {homeRows.map((row) => (
                     <label
                       key={row.id}
-                      className="flex items-start gap-2 rounded-lg border border-border p-2"
+                      className="flex items-start gap-2 rounded-lg border border-border p-2 max-md:min-h-10"
                     >
                       <Input
                         type="checkbox"
@@ -582,7 +628,7 @@ export function ChildSetup({
                       <legend className="mb-1 text-fg-muted">
                         {libraryPages.map((page) => page.name).join(", ")}
                       </legend>
-                      <label className="flex items-start gap-2 rounded-lg border border-border p-2">
+                      <label className="flex items-start gap-2 rounded-lg border border-border p-2 max-md:min-h-10">
                         <Input
                           type="radio"
                           name="library-rows"
@@ -599,7 +645,7 @@ export function ChildSetup({
                             : t("Same row suggestions as everyone")}
                         </span>
                       </label>
-                      <label className="flex items-start gap-2 rounded-lg border border-border p-2">
+                      <label className="flex items-start gap-2 rounded-lg border border-border p-2 max-md:min-h-10">
                         <Input
                           type="radio"
                           name="library-rows"

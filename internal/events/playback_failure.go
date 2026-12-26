@@ -21,6 +21,25 @@ func ReportablePlaybackFailure(ctx context.Context, caps core.ClientCaps, err er
 		!errors.Is(err, core.ErrDownloadQueued) && !errors.Is(err, core.ErrJobsBusy)
 }
 
+// PlaybackConsoleReason reads a diagnostic kept separate from the public error.
+func PlaybackConsoleReason(err error) string {
+	var failure interface{ PlaybackConsoleReason() string }
+	if errors.As(err, &failure) {
+		return logredact.Source(failure.PlaybackConsoleReason())
+	}
+	return ""
+}
+
+// PlaybackHistoryOutcome adds the diagnostic only when writing owner history.
+func PlaybackHistoryOutcome(outcome core.AttemptOutcome, consoleReason string) core.AttemptOutcome {
+	if consoleReason != "" {
+		outcome.State = core.AttemptFailed
+		outcome.Code = "plugin_source_open_failed"
+		outcome.Detail = consoleReason
+	}
+	return outcome
+}
+
 // SetPlaybackFailureReason describes the failure without exposing provider URLs or credentials.
 func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title *core.Title) {
 	var picked *core.PickedVersionError
@@ -35,20 +54,45 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	var providerLimit *core.ProviderConnectionCapError
 	var audio *core.RequiredAudioLanguageError
 	var indexers *core.IndexersPausedError
+	var sourceAuth *core.SourceAuthError
+	var refusal core.PlaybackRefusal
 	var throttled *core.DebridThrottleError
 	var profile *core.NoProfileReleaseError
+	var differentTitles *core.OnlyDifferentTitlesError
 	var copies interface{ OtherCopiesTried() bool }
 	p.OtherCopiesTried = errors.As(err, &copies) && copies.OtherCopiesTried()
 	var ownerReason interface{ PlaybackOwnerReason() string }
+	var delivery interface{ PlaybackDeliveryDetail() string }
 	indexerBudget := core.IndexerBudgetDetail(err)
 	p.ReasonCode, p.Reason = "playback_failed", cmp.Or(p.Error, "playback stopped unexpectedly")
 	switch {
+	case errors.Is(err, core.ErrSourceAuth):
+		name := ""
+		if errors.As(err, &sourceAuth) {
+			name = logredact.Source(core.IndexerDisplayLabel(sourceAuth.Indexer))
+		}
+		p.Indexer = name
+		p.ReasonSubject = name
+		p.ReasonCode = "indexer_login_rejected"
+		p.Reason = cmp.Or(p.Indexer, "An indexer") + " rejected Ether's login — check its API key in Sources > Indexers"
 	case errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow), errors.Is(err, core.ErrJobsBusy), store.IsDatabaseWriteContention(err):
 		p.ReasonCode, p.Reason = "preparing", "The source is still getting ready"
 	case errors.Is(err, core.ErrDownloadQueued):
 		p.ReasonCode, p.Reason = "download_queued", "The download is queued"
 	case !core.SourceRetryAt(err).IsZero():
 		p.ReasonCode, p.Reason = "source_cooldown", p.Error
+		var cooldown core.EarliestSourceCooldown
+		cooldown.Add(err)
+		if failure := cooldown.Failure(); failure != nil {
+			if name := core.IndexerDisplayLabel(failure.Account); name != "" {
+				failure.Account = name
+			} else {
+				failure.Account = "Download service"
+			}
+			p.Reason = failure.Error()
+		}
+	case errors.Is(err, core.ErrLocalRootOffline), errors.As(err, &pin) && errors.Is(pin.Cause, core.ErrLocalRootOffline):
+		p.ReasonCode, p.Reason = "local_root_offline", core.LocalRootOfflineMessage
 	case errors.As(err, &pin):
 		p.ReasonCode, p.Reason = "pinned_release_failed", "pinned release couldn't play: "+logredact.Source(cmp.Or(pin.Reason, "the source could not be opened"))
 	case errors.As(err, &unreleased):
@@ -82,6 +126,42 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		default:
 			p.ReasonCode, p.Reason = "bedtime", "playback is blocked by this viewer's bedtime settings"
 		}
+	case errors.As(err, &refusal):
+		p.ReasonCode = string(refusal)
+		p.ReasonSubject = logredact.Source(cmp.Or(p.Viewer.DisplayName, p.Viewer.Username))
+		viewer := cmp.Or(p.ReasonSubject, "this viewer")
+		switch refusal {
+		case core.PlaybackViewerMissing:
+			p.Reason = "Ether could not find the viewer for this request"
+		case core.PlaybackViewerInactive:
+			p.Reason = viewer + " is inactive"
+		case core.PlaybackRemoteDisabled:
+			p.Reason = "Remote streaming is off for " + viewer
+		case core.PlaybackPolicyUnavailable:
+			p.Reason = "Ether could not read the playback rules for " + viewer
+		case core.PlaybackPolicyDenied:
+			p.Reason = "The playback rules for " + viewer + " refused this request"
+		case core.PlaybackClientMissing:
+			p.Reason = "The device sent no client ID"
+		case core.PlaybackSessionViewerClash:
+			p.Reason = "Another viewer's session is using this ID"
+		case core.PlaybackSessionClientClash:
+			p.Reason = "Another device's session is using this ID"
+		case core.PlaybackSessionProtocolClash:
+			p.Reason = "Another app's session is using this ID"
+		case core.PlaybackSessionIDInvalid:
+			p.Reason = "The app sent an invalid session ID"
+		case core.PlaybackRequestInvalid:
+			p.Reason = "The app sent an invalid playback request"
+		case core.PlaybackPlanExpired:
+			p.Reason = "The app waited too long to start playback"
+		case core.PlaybackBitrateChanged:
+			p.Reason = "The stream would exceed the current quality limit"
+		default:
+			p.Reason = "This viewer isn't allowed to play here"
+		}
+	case errors.Is(err, core.ErrPlexSignInRejected):
+		p.ReasonCode, p.Reason = "plex_sign_in_rejected", core.ErrPlexSignInRejected.Error()
 	case errors.Is(err, core.ErrUnauthorized):
 		p.ReasonCode, p.Reason = "access_denied", "this viewer isn't allowed to play here"
 	case errors.As(err, &providerLimit):
@@ -93,6 +173,8 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "stream_limit", fmt.Sprintf("stream limit reached (%d of %d in use)", viewerLimit.InUse, viewerLimit.Limit)
 	case errors.As(err, &limit) && limit.Limit > 0:
 		p.ReasonCode, p.Reason = "stream_limit", fmt.Sprintf("server stream limit reached (%d of %d in use)", limit.Limit, limit.Limit)
+	case errors.As(err, &delivery):
+		p.ReasonCode, p.Reason = "playback_capacity", logredact.Source(delivery.PlaybackDeliveryDetail())
 	case errors.Is(err, core.ErrStreamLimit):
 		p.ReasonCode, p.Reason = "stream_limit", "stream limit reached"
 	case errors.Is(err, core.ErrVersionUnavailable):
@@ -139,8 +221,12 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "source_damaged", "part of the release is damaged"
 	case errors.Is(err, core.ErrDebridAuth):
 		p.ReasonCode, p.Reason = "provider_sign_in_failed", "the download provider rejected the server's sign-in"
+	case errors.Is(err, core.ErrPlaybackAlreadyStopped):
+		p.ReasonCode, p.Reason = core.PlaybackAlreadyStoppedCode, core.ErrPlaybackAlreadyStopped.Error()
 	case errors.Is(err, context.Canceled) && (p.Error == "" || p.Error == core.AppStoppedWaiting):
 		p.ReasonCode, p.Reason = "canceled", core.AppStoppedWaiting
+	case errors.Is(err, core.ErrPlaybackSourceTimeout):
+		p.ReasonCode, p.Reason = "timeout", core.CopyCheckTimeoutMessage
 	case errors.Is(err, context.DeadlineExceeded):
 		p.ReasonCode, p.Reason = "timeout", "the source took too long to respond"
 	case errors.Is(err, core.ErrNoSources), errors.Is(err, core.ErrNoTorrentSources):
@@ -168,6 +254,9 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		}
 	case errors.Is(err, core.ErrNoCopyFound):
 		p.ReasonCode, p.Reason = "no_release", core.ErrNoCopyFound.Error()
+		if errors.As(err, &differentTitles) {
+			p.Reason = logredact.Source(differentTitles.Error())
+		}
 	case errors.As(err, &profile):
 		p.QualityProfile = profile.Profile
 		p.ReasonCode, p.Reason = "release_unavailable", logredact.Source(profile.Error())
@@ -183,16 +272,18 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 
 // PublishPlaybackAttemptFailure reports failures that occur before a session exists.
 func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, detail string, requested time.Time) {
-	if b == nil || user == nil || !ReportablePlaybackFailure(ctx, caps, err) {
+	if b == nil || (user == nil && !errors.Is(err, core.ErrPlexSignInRejected)) || !ReportablePlaybackFailure(ctx, caps, err) {
 		return
 	}
-	p := PlaybackSessionFailedPayload{Stage: stage, Error: strings.TrimSpace(logredact.Source(detail))}
+	p := PlaybackSessionFailedPayload{Stage: stage, Error: strings.TrimSpace(logredact.Source(detail)), ConsoleReason: PlaybackConsoleReason(err)}
 	if !requested.IsZero() {
 		p.RequestedAtMS = requested.UnixMilli()
 	}
-	p.Viewer = PlaybackViewerContext{ID: user.ID, Username: user.Username, DisplayName: user.Title}
+	if user != nil {
+		p.Viewer = PlaybackViewerContext{ID: user.ID, Username: user.Username, DisplayName: user.Title}
+	}
 	p.Client = PlaybackClientContext{
-		ID: caps.ClientID, Name: cmp.Or(caps.DeviceName, caps.Device), Product: caps.Product,
+		AttemptID: caps.ClientAttemptID, ID: caps.ClientID, Name: cmp.Or(caps.DeviceName, caps.Device), Product: caps.Product,
 		Platform: caps.Platform, Protocol: string(caps.Protocol), Version: caps.Version,
 	}
 	if key != 0 {
@@ -209,8 +300,8 @@ func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, u
 	}
 	p.SetPlaybackFailureReason(err, title)
 	_ = b.PublishTyped(EventPlaybackSessionFailed, p, WithCorrelation(Correlation{
-		ViewerID: user.ID, TitleID: p.TitleKey, DeviceID: caps.ClientID,
-	}))
+		ViewerID: p.Viewer.ID, TitleID: p.TitleKey, DeviceID: caps.ClientID,
+	}), WithPlaybackQueryStats(ctx))
 }
 
 // AttemptOutcome exposes the same reason already sent to event subscribers.
@@ -221,16 +312,36 @@ func (p PlaybackSessionFailedPayload) AttemptOutcome() core.AttemptOutcome {
 		state = core.AttemptCanceled
 	case "source_cooldown", "indexer_budget_exhausted", "source_budget_exhausted", "search_paused", "download_service_busy", "preparing", "download_queued", "more_candidates":
 		state = core.AttemptDeferred
-	case "content_rating", "content_policy", "bedtime", "access_denied", "release_identity_rejected", "wrong_content", "release_rejected":
+	case "content_rating", "content_policy", "bedtime", "access_denied", "plex_sign_in_rejected", core.PlaybackAlreadyStoppedCode,
+		string(core.PlaybackViewerMissing), string(core.PlaybackViewerInactive), string(core.PlaybackRemoteDisabled),
+		string(core.PlaybackPolicyUnavailable), string(core.PlaybackPolicyDenied), string(core.PlaybackClientMissing),
+		string(core.PlaybackSessionViewerClash), string(core.PlaybackSessionClientClash), string(core.PlaybackSessionProtocolClash),
+		string(core.PlaybackSessionIDInvalid), string(core.PlaybackRequestInvalid), string(core.PlaybackPlanExpired), string(core.PlaybackBitrateChanged),
+		"release_identity_rejected", "wrong_content", "release_rejected":
 		state = core.AttemptRejected
 	case "no_release", "no_matching_version":
 		state = core.AttemptEmpty
 	}
 	return core.AttemptOutcome{
 		State: state, Code: p.ReasonCode, Stage: p.Stage,
-		Detail: logredact.Source(cmp.Or(p.Reason, p.Error)), ReleaseDate: p.ReleaseDate,
+		Detail: logredact.Source(cmp.Or(p.Reason, p.Error)), Subject: p.ReasonSubject, ReleaseDate: p.ReleaseDate,
 		Profile: p.QualityProfile, OtherCopies: p.OtherCopiesTried,
 	}
+}
+
+// DetailedPlaybackFailure identifies start failures with an owner-only reason.
+func DetailedPlaybackFailure(err error) bool {
+	var refusal core.PlaybackRefusal
+	return errors.As(err, &refusal) || errors.Is(err, core.ErrSourceAuth)
+}
+
+func PlaybackStartOutcome(stage string, err error, title *core.Title, detail string, user *core.User) core.AttemptOutcome {
+	p := PlaybackSessionFailedPayload{Stage: stage, Error: detail}
+	if user != nil {
+		p.Viewer = PlaybackViewerContext{DisplayName: user.Title, Username: user.Username}
+	}
+	p.SetPlaybackFailureReason(err, title)
+	return p.AttemptOutcome()
 }
 
 // ClassifyAttempt uses the playback failure vocabulary for resolver searches

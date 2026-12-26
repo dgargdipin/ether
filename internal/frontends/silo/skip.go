@@ -188,6 +188,11 @@ func (i *instance) skipIntroAtStart(r *http.Request, viewer *frontend.Viewer, sc
 		return position
 	}
 	target, err := i.host.VersionHandles.Resolve(r.Context(), scope, versionHandle)
+	if err != nil {
+		if listed, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
+			target, err = listed.ResolveListed(r.Context(), scope, key, versionHandle)
+		}
+	}
 	if err != nil || target.Item != key || target.Release == "" {
 		return position
 	}

@@ -6,8 +6,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type gateCarryReview struct {
@@ -28,14 +26,12 @@ func (s *Service) discoveryGateKeys(ctx context.Context, input discoverySnapshot
 		}
 	}
 	rejected := map[core.RatingKey]bool{}
-	for batch := range store.Chunks(carried, 500) {
-		_, closed, err := s.evaluateCarriedGates(ctx, input, batch, titles)
-		if err != nil {
-			continue
-		}
-		for _, key := range closed {
-			delete(open, key)
-			rejected[key] = true
+	if len(carried) > 0 {
+		if _, closed, err := s.evaluateCarriedGates(ctx, input, carried, titles); err == nil {
+			for _, key := range closed {
+				delete(open, key)
+				rejected[key] = true
+			}
 		}
 	}
 	return open, rejected
@@ -111,7 +107,7 @@ func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapsho
 	if err := s.recordPlayableEpisodes(ctx, keys, input.now); err != nil {
 		return false, err
 	}
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, input.gatePolicy)
 	if err != nil {
 		return false, err
 	}
@@ -142,13 +138,9 @@ func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapsho
 
 func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnapshot, keys []core.RatingKey, titles map[core.RatingKey]*core.Title) ([]gateOpening, []core.RatingKey, error) {
 	feeds := input.sources.byID
-	args := make([]any, 0, len(keys)+1)
-	args = append(args, input.retentionCutoff().Unix())
-	for _, key := range keys {
-		args = append(args, int64(key))
-	}
+	source, encoded := s.discoveryKeys(keys)
 	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,reason FROM availability_releases
- WHERE last_seen>=? AND rating_key IN (`+store.Placeholders(len(keys))+`)`, args...)
+ WHERE last_seen>=? AND rating_key IN (`+source+`)`, input.retentionCutoff().Unix(), encoded)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -167,9 +159,14 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		if t == nil || t.Adult || !input.needsEvidence(*t) {
 			continue
 		}
-		seen[key] = true
 		f := feeds[source]
-		if source != "probe" && (f.ID == "" || f.Generation != generation || !selected(input.availability.IndexerIDs, source)) {
+		if source != "probe" && (f.ID == "" || !selected(input.availability.IndexerIDs, source)) {
+			// A removed, disabled or unselected source says nothing about
+			// the title: its evidence is missing, so the admission stays carried.
+			continue
+		}
+		seen[key] = true
+		if source != "probe" && f.Generation != generation {
 			continue
 		}
 		r, err := s.decode(payload)
@@ -186,9 +183,6 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		// admissions and should not undo real playback.
 		if unverifiableHTTPStream(r, r.Protocol) && (state != "verified" || reason != playbackEvidenceReason) {
 			continue
-		}
-		if r.Info.Title == "" && r.Name != "" {
-			r.Info = releaseparse.Parse(r.Name)
 		}
 		pairs = append(pairs, feedPair{t: t, r: r})
 		verifiedSource := ""

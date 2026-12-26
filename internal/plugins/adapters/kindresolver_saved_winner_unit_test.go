@@ -43,6 +43,7 @@ func TestReopenableSavedWinnerRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(items.Close)
 	r := NewKindResolver(KindResolverDeps{Items: items, PluginNZBs: savedWinnerNZBStub{}})
 	t.Cleanup(r.Close)
 

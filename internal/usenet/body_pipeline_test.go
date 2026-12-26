@@ -456,18 +456,19 @@ func TestBodyRecoveryPersistentTruncationIsBounded(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
 	addSeg(t, s, "bad@test", bytes.Repeat([]byte("bad"), 4096))
 	s.SetFault(func(cmd, id string) nntptest.Fault { return nntptest.Fault{Truncate: cmd == "BODY"} })
-	// One socket and a single retry: the first BODY opens the breaker, the
-	// retry observes backoff, and recovery then uses its fixed pass budget.
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{FailThreshold: 1, BackoffMin: 20 * time.Millisecond, BackoffMax: 20 * time.Millisecond, Retries: 1})
+	// Three failed sockets establish a transport outage and let us check
+	// that recovery spends only its fixed number of passes.
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{
+		FailThreshold: 1, BackoffMin: 20 * time.Millisecond, BackoffMax: 20 * time.Millisecond, Retries: 2,
+	})
 	_, err := f.Body(context.Background(), "bad@test", nil, core.PriorityLive)
 	if err == nil || errors.Is(err, core.ErrArticleMissing) {
 		t.Fatalf("wrong error %v", err)
 	}
-	// The opening BODY trips the breaker. Recovery then allows eight passes
-	// (see Fetcher.each), so a persistent truncation is exactly nine BODY
-	// commands and finishes inside the recovery deadline.
+	// Recovery allows eight passes after the initial attempts establish
+	// the outage, and it finishes inside the recovery deadline.
 	requests := s.BodyRequests("bad@test")
-	if requests != 9 {
+	if requests != minCommandSocketFailures+8 {
 		t.Fatalf("recovery request bound: %d", requests)
 	}
 }
@@ -1114,5 +1115,239 @@ func TestBodyWorkerLeavesQueuedFlightsForPendingSiblings(t *testing.T) {
 				t.Fatalf("batches %d pipelined %d, want %d and %d", st.BODYBatches, st.BODYPipelined, tc.wantBatches, tc.wantPipelined)
 			}
 		})
+	}
+}
+
+func TestCancelledBodyDrainBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cause    error
+		size     int
+		reusable bool
+	}{
+		{"seek", context.Canceled, 64 << 10, true},
+		{"hedge", errBodyRaceSettled, 64 << 10, true},
+		{"large remainder", context.Canceled, 2 << 20, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body, _ := strings.Cut(pipelineReply(t, strings.Repeat("a", tc.size)), "\r\n")
+			c, err := Dial(context.Background(), DialOptions{
+				Host: "test", DialContext: pipelineDial(t, 1, []string{status + "\r\n", body}, nil),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			c.wireConn.onRead = func(int) {
+				if c.inBody {
+					cancel(tc.cause)
+				}
+			}
+			if tc.cause == errBodyRaceSettled {
+				// The independent hedge uses BodyDecode, outside the flight pipeline.
+				if _, err := c.BodyDecode(ctx, "article@test", nil); !errors.Is(err, context.Canceled) {
+					t.Fatalf("hedge BODY error = %v", err)
+				}
+			} else {
+				c.bodyPipeline(ctx, []string{"article@test"}, nil, func(_ int, _ *yenc.Part, err error) {
+					if tc.reusable && err != nil || !tc.reusable && !errors.Is(err, context.Canceled) {
+						t.Fatalf("BODY error = %v", err)
+					}
+				})
+			}
+			if c.Broken() == tc.reusable {
+				t.Fatalf("broken = %v, reusable expected = %v", c.Broken(), tc.reusable)
+			}
+			if tc.reusable {
+				if ok, err := c.Stat(context.Background(), "after@test"); !ok || err != nil {
+					t.Fatalf("STAT after drain = %v, %v", ok, err)
+				}
+			}
+		})
+	}
+}
+
+func TestBodyPipelineRefillsBeforeReadingTail(t *testing.T) {
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		done := make(chan struct{})
+		t.Cleanup(func() {
+			client.Close()
+			server.Close()
+			<-done
+		})
+		go func() {
+			defer close(done)
+			defer server.Close()
+			_, _ = io.WriteString(server, "200 ready\r\n")
+			r := bufio.NewReader(server)
+			for i, want := range []string{"BODY <first@test>\r\n", "BODY <second@test>\r\n", "BODY <third@test>\r\n"} {
+				got, err := r.ReadString('\n')
+				if err != nil || got != want {
+					t.Errorf("command %d = %q, %v, want %q", i, got, err, want)
+					return
+				}
+				// Release the first reply after the initial two commands.
+				// The second reply waits for the command that refills its window.
+				if i > 0 {
+					_, _ = io.WriteString(server, strings.Repeat("430 missing\r\n", i))
+				}
+			}
+		}()
+		return client, nil
+	}
+	c, err := Dial(t.Context(), DialOptions{Host: "test", DialContext: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var delivered, sent int
+	c.bodyPipelineStarted(t.Context(), []string{"first@test", "second@test"}, nil, nil, nil, 2, func(outstanding int) (string, func(error)) {
+		if sent > 0 {
+			return "", nil
+		}
+		if delivered != 1 || outstanding != 1 {
+			t.Errorf("refill after %d replies with %d outstanding", delivered, outstanding)
+		}
+		return "third@test", func(err error) {
+			if err != nil {
+				t.Errorf("send refill: %v", err)
+			}
+			sent++
+		}
+	}, nil, nil, func(i int, _ *yenc.Part, err error) {
+		if i != delivered || !errors.Is(err, ErrNoSuchArticle) {
+			t.Errorf("reply %d after %d deliveries = %v", i, delivered, err)
+		}
+		delivered++
+	})
+	if delivered != 3 || sent != 1 {
+		t.Fatalf("delivered %d replies, sent %d refills", delivered, sent)
+	}
+}
+
+// The initial flight retains its readahead key after a live-promoted replay.
+func TestBodyRefillUsesWorkerPriority(t *testing.T) {
+	reply := pipelineReply(t, "payload")
+	wire := make(chan []string, 1)
+	p, c := refillTestPool(t, pipelineDial(t, 2, []string{reply, reply}, wire))
+	initial := refillTestFlight(t, p, "promoted@test", core.PriorityReadahead)
+	readahead := refillTestFlight(t, p, "read@test", core.PriorityReadahead)
+	live := refillTestFlight(t, p, "live@test", core.PriorityLive)
+	p.bodyQueue[core.PriorityReadahead] = []*bodyFlight{readahead}
+	p.bodyQueue[core.PriorityLive] = []*bodyFlight{live}
+	p.runBodyBatchContext(t.Context(), c, []*bodyFlight{initial}, core.PriorityLive, 2)
+	if initial.err != nil || live.err != nil || live.part == nil {
+		t.Fatalf("promoted reply = %v, live reply = %v, %v", initial.err, live.part, live.err)
+	}
+	if got := <-wire; fmt.Sprint(got) != "[BODY <promoted@test> BODY <live@test>]" {
+		t.Fatalf("commands = %v", got)
+	}
+	if q := p.bodyQueue[core.PriorityReadahead]; len(q) != 1 || q[0] != readahead {
+		t.Fatal("the live worker consumed the readahead queue")
+	}
+	p.bodyQueue[core.PriorityReadahead] = nil
+	p.completeBody(readahead, nil, context.Canceled)
+}
+
+func TestInvalidRefillLeavesPendingBodyIntact(t *testing.T) {
+	reply := pipelineReply(t, "payload")
+	p, c := refillTestPool(t, pipelineDial(t, 1, []string{reply}, nil))
+	initial := refillTestFlight(t, p, "good@test", core.PriorityLive)
+	bad := refillTestFlight(t, p, "bad id@test", core.PriorityLive)
+	p.bodyQueue[core.PriorityLive] = []*bodyFlight{bad}
+	p.runBodyBatchContext(t.Context(), c, []*bodyFlight{initial}, core.PriorityLive, 2)
+	if initial.err != nil || initial.part == nil || string(initial.part.Data) != "payload" || c.Broken() {
+		t.Fatalf("pending BODY was affected: part = %v, error = %v, broken = %v", initial.part, initial.err, c.Broken())
+	}
+	if !errors.Is(bad.err, ErrInvalidMessageID) {
+		t.Fatalf("invalid refill = %v", bad.err)
+	}
+}
+
+func refillTestPool(t *testing.T, dial func(context.Context, string, string) (net.Conn, error)) (*pool, *Conn) {
+	t.Helper()
+	o := Options{MinIdle: -1, KeepAlive: -1, DialContext: dial}
+	o.withDefaults()
+	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &o, o.Logger, -1, nil)
+	t.Cleanup(p.close)
+	c, err := p.get(t.Context(), core.PriorityLive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, c
+}
+
+func refillTestFlight(t *testing.T, p *pool, id string, prio core.Priority) *bodyFlight {
+	t.Helper()
+	if !p.bodyAdmission.TryAcquire(prio) {
+		t.Fatal("could not reserve BODY admission")
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	f := &bodyFlight{key: bodyKey{id: id, prio: prio}, ctx: ctx, cancel: cancel, done: make(chan struct{}), waiters: 1}
+	p.bodyFlights[f.key] = f
+	return f
+}
+
+func TestCancelledBodySkipsDrainWithLiveWaiter(t *testing.T) {
+	status, body, _ := strings.Cut(pipelineReply(t, strings.Repeat("a", 64<<10)), "\r\n")
+	p, c := refillTestPool(t, pipelineDial(t, 1, []string{status + "\r\n", body}, nil))
+	current := refillTestFlight(t, p, "current@test", core.PriorityLive)
+	waiter := refillTestFlight(t, p, "waiting@test", core.PriorityLive)
+	// The sole socket is checked out. The next viewer has queued for it.
+	p.bodyQueue[core.PriorityLive] = []*bodyFlight{waiter}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.wireConn.onRead = func(int) {
+		if c.inBody {
+			cancel()
+		}
+	}
+	c.bodyPipelineStarted(ctx, []string{current.key.id}, nil, nil, nil, 1, nil, nil, p.canDrainBody, func(_ int, _ *yenc.Part, err error) {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("abandoned BODY = %v", err)
+		}
+	})
+	if !c.Broken() {
+		t.Fatal("the cancelled BODY held the waiting viewer's socket for a drain")
+	}
+	p.put(c, core.PriorityLive)
+	p.bodyQueue[core.PriorityLive] = nil
+	p.completeBody(current, nil, context.Canceled)
+	p.completeBody(waiter, nil, context.Canceled)
+}
+
+func TestAbandonedBodyWithBufferedTerminatorKeepsSocket(t *testing.T) {
+	status, body, _ := strings.Cut(pipelineReply(t, "payload"), "\r\n")
+	c, err := Dial(t.Context(), DialOptions{
+		Host: "test", DialContext: pipelineDial(t, 1, []string{status + "\r\n", body}, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// The waiter's cancellation and the next viewer's arrival are noticed
+	// during the read that also returns the BODY terminator.
+	abandoned := false
+	c.wireConn.onRead = func(int) {
+		if c.inBody {
+			if !c.lastBodyReply.IsZero() {
+				t.Error("the 222 status recorded completion before the BODY terminator")
+			}
+			abandoned = true
+		}
+	}
+	part, err := c.bodyDecode(t.Context(), "article@test", nil, func() bool { return abandoned }, func() bool { return false })
+	if !abandoned || err != nil || part == nil || string(part.Data) != "payload" || c.Broken() {
+		t.Fatalf("abandoned = %v, BODY = %v, %v, broken = %v", abandoned, part, err, c.Broken())
+	}
+	if c.lastBodyReply.IsZero() {
+		t.Fatal("the BODY terminator did not record reply completion")
+	}
+	if present, err := c.Stat(t.Context(), "next@test"); err != nil || !present {
+		t.Fatalf("STAT on the same socket = %v, %v", present, err)
 	}
 }

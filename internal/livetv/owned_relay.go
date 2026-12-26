@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -175,9 +176,6 @@ func (s *Service) newRelayProducer(ss *session, info core.MediaInfo, caps core.C
 	// a dropped opening cut or a restarted producer must not leave the
 	// first published segment's media seconds away from its playlist place.
 	tl.rebaseMedia = true
-	tl.guardOutputDeadline = caps.Protocol == "vela" && dec.EncodesVideo(info) && !browserRelayStartup(caps)
-	tl.copyOutputDeadline = dec.VideoCopy
-	tl.holdCopyCut = dec.VideoCopy && dec.Container == transcode.ContainerFMP4 && !ss.copyFirst
 	output := liveRelayInfo(info, dec)
 	container := "ts"
 	if dec.Container == transcode.ContainerFMP4 {
@@ -219,6 +217,7 @@ func (s *Service) newRelayProducer(ss *session, info core.MediaInfo, caps core.C
 		}
 	}
 	p := &relayProducer{s: s, tl: tl, log: log, caps: caps, info: info, dec: dec, cut: cut, copyFirst: ss.copyFirst}
+	p.updateOutputDeadline(info, dec, false)
 	p.bind(ss)
 	tl.producing = p.producing.Load
 	tl.inputHealth = func() (UpstreamHealth, bool) { return p.s.inputHealth(p.sess.Load()) }
@@ -238,6 +237,12 @@ func keyframeRelayOpening(info core.MediaInfo) bool {
 
 func browserRelayStartup(caps core.ClientCaps) bool {
 	return caps.NativeBrowserLiveHLS || strings.EqualFold(caps.Product, "Plex Web")
+}
+
+func (p *relayProducer) updateOutputDeadline(info core.MediaInfo, dec core.Decision, retainCopyInput bool) {
+	guardEncoded := p.caps.Protocol == "vela" && dec.EncodesVideo(info) && !browserRelayStartup(p.caps)
+	holdCopyCut := dec.Container == transcode.ContainerFMP4 && !p.copyFirst && (dec.VideoCopy || retainCopyInput)
+	p.tl.setRelayOutputDeadline(guardEncoded, dec.VideoCopy, holdCopyCut)
 }
 
 // runRelay starts publishing; the lease's release stops the producer.
@@ -402,7 +407,7 @@ func (p *relayProducer) adoptRelay(id string, hls core.HLSSession, cancel contex
 	p.openedMedia, p.droppedSkewed = false, 0
 	p.startedAt = time.Now()
 	p.tl.producerStarted(p.startedAt)
-	p.tl.setCopyOutputDeadline(dec.VideoCopy, dec.Container == transcode.ContainerFMP4 && !p.copyFirst && (dec.VideoCopy || retainCopyInput))
+	p.updateOutputDeadline(info, dec, retainCopyInput)
 	origin := &localRelayOrigin{hls: hls, name: id}
 	if p.ingest.origin == nil {
 		p.ingest.origin = origin
@@ -415,13 +420,33 @@ func (p *relayProducer) adoptRelay(id string, hls core.HLSSession, cancel contex
 	p.mu.Unlock()
 	if old != nil && !retainCopyInput {
 		oldCancel()
-		old.Close()
+		closeReplaced(old)
 	}
 	if steady != nil {
 		steady.Close()
 	}
 	p.log.Info("owned relay producer started", "producer", id, "video_copy", dec.VideoCopy, "audio_copy", dec.AudioCopy, "container", dec.Container, "video_codec", dec.VideoCodec)
 	return nil
+}
+
+// replacedCloseWait is how long a new producer waits for the end of the old one.
+const replacedCloseWait = 250 * time.Millisecond
+
+// closeReplaced ends a producer whose place is taken. Its ffmpeg can hang for seconds
+// in a write to a disk that stands still, and can't be ended before that is through;
+// a viewer who waits for the first picture of the new one doesn't wait for it.
+func closeReplaced(old core.HLSSession) {
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		_ = old.Close()
+	}()
+	timer := time.NewTimer(replacedCloseWait)
+	defer timer.Stop()
+	select {
+	case <-ended:
+	case <-timer.C:
+	}
 }
 
 func (p *relayProducer) close() {
@@ -987,7 +1012,7 @@ func (p *relayProducer) reencodeDecision() (core.Decision, bool) {
 	p.mu.Lock()
 	info, dec := p.info, p.dec
 	p.mu.Unlock()
-	next := p.s.transcoder().Decide(info, p.caps, core.DecideOptions{DirectStream: false, AudioStream: -1, SubtitleStream: -1})
+	next := p.s.transcoder().Decide(info, p.caps, liveAudioOptions(info, p.caps))
 	if next.VideoCopy {
 		return next, false
 	}
@@ -1161,7 +1186,7 @@ func (p *relayProducer) reopenPlan(f mediaFormat) (core.MediaInfo, core.Decision
 		// play stays surround through the ordinary decision.
 		caps := p.caps
 		caps.AudioCodecs = []string{"aac"}
-		next := p.s.transcoder().Decide(info, caps, core.DecideOptions{DirectStream: false, AudioStream: -1, SubtitleStream: -1})
+		next := p.s.transcoder().Decide(info, caps, liveAudioOptions(info, caps))
 		if !next.AudioCopy && !next.VideoCopy {
 			next.Container = prev.Container
 			dec = next
@@ -1285,7 +1310,7 @@ func (s *Service) segmentDamaged(data []byte) (bool, string) {
 	}
 	ctx, cancel := context.WithTimeout(s.serviceContext(), 700*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-v", "error", "-threads", "1", "-f", "mpegts", "-i", "pipe:0", "-f", "null", "-")
+	cmd := encguard.Guard(exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-v", "error", "-threads", "1", "-f", "mpegts", "-i", "pipe:0", "-f", "null", "-"))
 	cmd.Stdin = bytes.NewReader(data)
 	var scan segmentDamageScanner
 	cmd.Stderr = &scan

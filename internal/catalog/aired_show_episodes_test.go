@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestAiredShowEpisodes(t *testing.T) {
@@ -18,9 +21,15 @@ func TestAiredShowEpisodes(t *testing.T) {
 	ctx := context.Background()
 
 	showKey := core.ShowKey(700)
+	// Publish the show and season summaries before exercising the episode read.
+	if _, err := cat.RefreshTitle(ctx, showKey, true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cat.Grandchildren(ctx, showKey); err != nil {
 		t.Fatal(err)
 	}
+	// Grandchildren can return stored summaries while episode fills finish.
+	cat.WaitRefreshes()
 
 	gotEarly, err := cat.AiredShowEpisodes(ctx, []core.RatingKey{showKey, core.ShowKey(999999)})
 	if err != nil {
@@ -86,4 +95,53 @@ func TestAiredShowEpisodes(t *testing.T) {
 	held.ShowCopies = copies
 	checkHidden(true)
 
+}
+
+func TestAiredEpisodesWaitForSeasonPublication(t *testing.T) {
+	now := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC)
+	db := store.OpenTest(t)
+	c, err := catalog.New(db, nil, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := t.Context()
+	show := core.ShowKey(700)
+	season := core.SeasonKey(700, 1)
+	first := core.EpisodeKey(700, 1, 1)
+	second := core.EpisodeKey(700, 1, 2)
+	started := now.AddDate(0, 0, -1)
+	for _, title := range []core.Title{
+		{Key: show, Type: core.TypeShow, IDs: core.IDs{TMDB: 700}, Title: "Show", Released: started},
+		{Key: season, Type: core.TypeSeason, ShowKey: show, ShowIDs: core.IDs{TMDB: 700}, Season: 1, Title: "Season", Released: started, ChildCount: 2},
+		{Key: first, Type: core.TypeEpisode, ShowKey: show, ShowIDs: core.IDs{TMDB: 700}, Season: 1, Episode: 1, Title: "Episode", Released: started},
+	} {
+		if err := c.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	versions, err := c.StepAsideEpisodeVersions(ctx, []core.RatingKey{show})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aired, err := c.AiredShowEpisodes(ctx, []core.RatingKey{show})
+	if err != nil || !slices.Equal(aired[show], []core.RatingKey{first, second}) {
+		t.Fatalf("undetailed season must use its summary: %v, %v", aired, err)
+	}
+	schedules, err := c.StepAsideAiredEpisodes(ctx, []core.RatingKey{show})
+	copy := core.StepAsideShowCopy{Episodes: map[core.RatingKey]struct{}{first: {}}}
+	if err != nil || !schedules[show].Provisional || schedules[show].Counts(copy).Complete() {
+		t.Fatalf("partial mirror claimed complete: %v, %v", schedules, err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE catalog_titles SET detail=1 WHERE key=?", season); err != nil {
+		t.Fatal(err)
+	}
+	published, err := c.StepAsideEpisodeVersions(ctx, []core.RatingKey{show})
+	if err != nil || published[show] <= versions[show] {
+		t.Fatalf("season publication did not invalidate Step Aside: %v -> %v, %v", versions, published, err)
+	}
+	aired, err = c.AiredShowEpisodes(ctx, []core.RatingKey{show})
+	if err != nil || !slices.Equal(aired[show], []core.RatingKey{first}) {
+		t.Fatalf("detailed season must use its mirror: %v, %v", aired, err)
+	}
 }

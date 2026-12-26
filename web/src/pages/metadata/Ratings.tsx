@@ -8,6 +8,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { RefreshCw, X } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel, MutationError } from "../../components/feedback";
 import { NumberInput, PasswordInput } from "../../components/fields";
@@ -20,7 +21,7 @@ import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { apiFetch, errorMessage } from "../../lib/api";
 import type { TitleCard } from "../../lib/contract";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 import type { MetadataEndpointOverride } from "../../lib/metadataSources";
 import { MetadataWorkspace } from "./MetadataWorkspace";
 
@@ -46,6 +47,9 @@ const SCORE_CHOICES = localized(() => [
   { value: "tomatoes", label: t("Rotten Tomatoes critics") },
   { value: "popcorn", label: t("Rotten Tomatoes audience (MDBList)") },
 ]);
+
+const RATINGS_SELECT_TRIGGER_CLASS =
+  "h-auto min-h-10 py-2 [&>span]:overflow-visible [&>span]:whitespace-normal [&>span]:break-words [&>span]:text-clip";
 
 /**
  * Field-level draft. A saved document adopts only fields the user has not
@@ -115,6 +119,7 @@ export function RatingSources({
   mdblistEndpoint?: MetadataEndpointOverride;
   setup?: boolean;
 } = {}) {
+  const compact = useMediaQuery("(max-width: 767px)");
   const controlled = saved !== undefined;
   const doc = useAsync(() => apiFetch<RatingSettings>("/discovery/ratings/settings"), []);
   const external = useFieldDraft(controlled ? (saved ?? null) : null);
@@ -130,7 +135,7 @@ export function RatingSources({
   const [savedRevision, setSavedRevision] = useState(0);
   const [error, setError] = useState<unknown>(null);
 
-  // The metadata page shares its workspace with Artwork and Episode order.
+  // The metadata page shares its workspace with Posters and Episode order.
   // A bare spinner here unmounts that chrome and the tab switch flickers.
   const hold = (node: ReactNode) =>
     accountOnIntegrations ? (
@@ -357,6 +362,22 @@ export function RatingSources({
       </>
     );
 
+  const availableScores: [string, string, string][] = [
+    ["IMDb", t("Yes"), t("Yes")],
+    [t("Rotten Tomatoes critics"), t("Yes"), t("Yes")],
+    [t("Rotten Tomatoes audience"), "—", t("Yes")],
+    ["Metacritic", t("Yes"), t("Yes")],
+    ["Letterboxd", "—", t("Yes")],
+  ];
+  const persistedRatings = controlled ? saved : doc.data;
+  const ratingsConnected = Boolean(persistedRatings?.enabled);
+  const missingOptions = [
+    { value: "tmdb", label: t("Use catalogue rating") },
+    { value: "none", label: t("Show no rating") },
+  ];
+  const missingValue = draft.missing || "tmdb";
+  const missingSelectedLabel = missingOptions.find((o) => o.value === missingValue)?.label;
+
   return (
     <>
       <MetadataWorkspace
@@ -364,6 +385,14 @@ export function RatingSources({
         aside={null}
         main={
           <div className="mx-auto w-full max-w-(--breakpoint-2xl) space-y-6 p-4 sm:p-6">
+            {accountOnIntegrations && !ratingsConnected ? (
+              <p className="text-sm text-fg-muted">
+                {t("External rating providers are off.")}{" "}
+                <Link to="/services" className="font-medium text-primary hover:underline">
+                  {t("Connect OMDb or MDBList in Integrations")}
+                </Link>
+              </p>
+            ) : null}
             <SettingsSection
               title={t("Rating sources")}
               description={t(
@@ -375,44 +404,47 @@ export function RatingSources({
                   ["critic", t("Plex rating"), t("The main score on a title's page.")],
                   ["audience", t("Plex audience rating"), t("The second score beside it.")],
                 ] as const
-              ).map(([key, label, hint]) => (
-                <SettingsRow
-                  key={key}
-                  setting={
-                    key === "critic" ? "ratings-plex-rating" : "ratings-plex-audience-rating"
-                  }
-                  title={<label htmlFor={`ratings-${key}`}>{label}</label>}
-                  description={hint}
-                  control={
-                    <div className="w-full sm:w-72">
-                      <SearchSelect
-                        id={`ratings-${key}`}
-                        ariaLabel={label}
-                        value={draft[key]}
-                        options={[
-                          ...(key === "audience" ? [{ value: "none", label: t("None") }] : []),
-                          ...SCORE_CHOICES,
-                        ]}
-                        onChange={(value) => set({ [key]: value })}
-                        {...searchSelectLabels()}
-                      />
-                    </div>
-                  }
-                />
-              ))}
+              ).map(([key, label, hint]) => {
+                const options = [
+                  ...(key === "audience" ? [{ value: "none", label: t("None") }] : []),
+                  ...SCORE_CHOICES,
+                ];
+                const selectedLabel = options.find((o) => o.value === draft[key])?.label;
+                return (
+                  <SettingsRow
+                    key={key}
+                    setting={
+                      key === "critic" ? "ratings-plex-rating" : "ratings-plex-audience-rating"
+                    }
+                    title={<label htmlFor={`ratings-${key}`}>{label}</label>}
+                    description={hint}
+                    control={
+                      <div className="w-full sm:w-[22rem]" title={selectedLabel}>
+                        <SearchSelect
+                          id={`ratings-${key}`}
+                          ariaLabel={label}
+                          value={draft[key]}
+                          options={options}
+                          triggerClassName={RATINGS_SELECT_TRIGGER_CLASS}
+                          onChange={(value) => set({ [key]: value })}
+                          {...searchSelectLabels()}
+                        />
+                      </div>
+                    }
+                  />
+                );
+              })}
               <SettingsRow
                 setting="ratings-when-missing"
                 title={<label htmlFor="ratings-missing">{t("When a rating is missing")}</label>}
                 control={
-                  <div className="w-full sm:w-72">
+                  <div className="w-full sm:w-[22rem]" title={missingSelectedLabel}>
                     <SearchSelect
                       id="ratings-missing"
                       ariaLabel={t("When a rating is missing")}
-                      value={draft.missing || "tmdb"}
-                      options={[
-                        { value: "tmdb", label: t("Use catalogue rating") },
-                        { value: "none", label: t("Show no rating") },
-                      ]}
+                      value={missingValue}
+                      options={missingOptions}
+                      triggerClassName={RATINGS_SELECT_TRIGGER_CLASS}
                       onChange={(missing) => set({ missing })}
                       {...searchSelectLabels()}
                     />
@@ -424,7 +456,7 @@ export function RatingSources({
                 title={<label htmlFor="ratings-cache">{t("Keep scores for")}</label>}
                 description={t("Hours before a title's scores are looked up again.")}
                 control={
-                  <span className="flex w-full items-center gap-2 sm:w-72">
+                  <span className="flex w-full items-center gap-2 sm:w-[22rem]">
                     <NumberInput
                       id="ratings-cache"
                       className="w-24"
@@ -441,35 +473,51 @@ export function RatingSources({
               />
             </SettingsSection>
             <BadgePreview
-              enabled={Boolean((controlled ? saved : doc.data)?.enabled)}
+              enabled={ratingsConnected}
               dirty={dirty}
-              sourcesKey={JSON.stringify([savedRevision, controlled ? saved : doc.data])}
+              sourcesKey={JSON.stringify([savedRevision, persistedRatings])}
             />
             <Section title={t("Available scores")}>
-              <table className="metadata-table">
-                <thead>
-                  <tr>
-                    <th>{t("Score")}</th>
-                    <th>OMDb</th>
-                    <th>MDBList</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[
-                    ["IMDb", t("Yes"), t("Yes")],
-                    [t("Rotten Tomatoes critics"), t("Yes"), t("Yes")],
-                    [t("Rotten Tomatoes audience"), "—", t("Yes")],
-                    ["Metacritic", t("Yes"), t("Yes")],
-                    ["Letterboxd", "—", t("Yes")],
-                  ].map((row) => (
-                    <tr key={row[0]}>
-                      {row.map((cell, i) => (
-                        <td key={i}>{cell}</td>
-                      ))}
-                    </tr>
+              {compact ? (
+                <ul className="divide-y divide-border rounded-lg border border-border bg-surface">
+                  {availableScores.map(([score, omdb, mdblist]) => (
+                    <li key={score} className="space-y-1.5 p-3 text-sm">
+                      <p className="font-medium text-fg">{score}</p>
+                      <dl className="grid grid-cols-2 gap-2 text-xs">
+                        <div>
+                          <dt className="text-fg-subtle">OMDb</dt>
+                          <dd className="text-fg">{omdb}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-fg-subtle">MDBList</dt>
+                          <dd className="text-fg">{mdblist}</dd>
+                        </div>
+                      </dl>
+                    </li>
                   ))}
-                </tbody>
-              </table>
+                </ul>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="metadata-table">
+                    <thead>
+                      <tr>
+                        <th>{t("Score")}</th>
+                        <th>OMDb</th>
+                        <th>MDBList</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {availableScores.map((row) => (
+                        <tr key={row[0]}>
+                          {row.map((cell, i) => (
+                            <td key={i}>{cell}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </Section>
           </div>
         }

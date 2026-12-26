@@ -63,6 +63,25 @@ func (f *liveRecorderFake) RecordLiveSeries(_ context.Context, _ *frontend.Viewe
 	f.rules = append(f.rules, rule)
 	return rule, nil
 }
+func (f *liveRecorderFake) CreateLiveRecordingRule(ctx context.Context, v *frontend.Viewer, id string) (frontend.LiveRecordingRuleResult, error) {
+	if id == "ended" {
+		return frontend.LiveRecordingRuleResult{}, frontend.ErrLiveProgrammeEnded
+	}
+	rule, err := f.RecordLiveSeries(ctx, v, id)
+	if err != nil {
+		return frontend.LiveRecordingRuleResult{}, err
+	}
+	result := frontend.LiveRecordingRuleResult{Rule: rule}
+	if id == "already-recorded" {
+		result.Outcome = "already_recorded"
+		return result, err
+	}
+	rec, err := f.RecordLiveProgramme(ctx, v, id)
+	rec.RuleID, rec.Status = rule.ID, "conflict"
+	result.Recording = &rec
+	return result, err
+}
+
 func (f *liveRecorderFake) CancelLiveRecording(_ context.Context, _ *frontend.Viewer, id string) error {
 	if f.access != nil {
 		return f.access
@@ -117,7 +136,7 @@ func TestLiveRecordingRoutes(t *testing.T) {
 	}
 
 	feature, ok := i.liveRecordingFeature(httptest.NewRequest(http.MethodGet, "/", nil), &frontend.Viewer{ID: 1}, true)
-	if !ok || feature["available"] != true || feature["series"] != true {
+	if !ok || feature["available"] != true || feature["series"] != true || feature["version"] != 2 || feature["rules"] != true || feature["bodylessDelete"] != true {
 		t.Fatalf("feature for an allowed viewer = %v", feature)
 	}
 
@@ -215,9 +234,14 @@ func TestLiveRecordingReplayRefusedAfterRevocation(t *testing.T) {
 	t.Cleanup(func() { _ = mounted.Close(context.Background()) })
 	h := mounted.Handler()
 
-	send := func(method, target, body string) *httptest.ResponseRecorder {
+	send := func(method, target, body string, headerKey ...string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if len(headerKey) > 0 {
+			req.Header.Set("Idempotency-Key", headerKey[0])
+		}
 		req.Header.Set("Authorization", "Bearer tok-viewer")
 		req.Header.Set("X-Vela-Device-Id", "dev-alice")
 		w := httptest.NewRecorder()
@@ -241,10 +265,49 @@ func TestLiveRecordingReplayRefusedAfterRevocation(t *testing.T) {
 		t.Fatalf("initial delete rule: %d %s", w.Code, w.Body.String())
 	}
 
+	const rulesPath = "/vela/v0/live/recording-rules"
+	const ruleBody = `{"idempotencyKey":"rule-1","programmeId":"news-1"}`
+	first := send(http.MethodPost, rulesPath, ruleBody)
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"ruleId":"rule-1"`) ||
+		!strings.Contains(first.Body.String(), `"status":"conflict"`) {
+		t.Fatalf("create rule with selected airing: %d %s", first.Code, first.Body.String())
+	}
+	if replay := send(http.MethodPost, rulesPath, ruleBody); replay.Code != first.Code ||
+		replay.Body.String() != first.Body.String() || len(fake.rules) != 1 {
+		t.Fatalf("create rule replay: %d %s (rules: %d)", replay.Code, replay.Body.String(), len(fake.rules))
+	}
+	if omitted := send(http.MethodPost, rulesPath, `{"idempotencyKey":"rule-2","programmeId":"already-recorded"}`); omitted.Code != http.StatusOK ||
+		!strings.Contains(omitted.Body.String(), `"outcome":"already_recorded"`) || strings.Contains(omitted.Body.String(), `"recording"`) {
+		t.Fatalf("create rule with omitted airing: %d %s", omitted.Code, omitted.Body.String())
+	}
+	if ended := send(http.MethodPost, rulesPath, `{"idempotencyKey":"rule-3","programmeId":"ended"}`); ended.Code != http.StatusBadRequest ||
+		!strings.Contains(ended.Body.String(), `"programme_ended"`) {
+		t.Fatalf("ended programme: %d %s", ended.Code, ended.Body.String())
+	}
+	deletePaths := []string{"/vela/v0/live/recordings/job-1", rulesPath + "/rule-1"}
+	for _, path := range deletePaths {
+		calls := len(fake.cancelled)
+		for range 2 {
+			w := send(http.MethodDelete, path, "", "bodyless-1")
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"accepted":true`) {
+				t.Fatalf("bodyless delete %s: %d %s", path, w.Code, w.Body.String())
+			}
+		}
+		if len(fake.cancelled) != calls+1 {
+			t.Fatalf("bodyless delete %s dispatched %d times", path, len(fake.cancelled)-calls)
+		}
+	}
+
 	// Revoke Can record: replaying the exact same idempotency keys must be refused with 403.
 	fake.access = frontend.ErrLiveRecordingNotAllowed
+	for _, path := range deletePaths {
+		if w := send(http.MethodDelete, path, "", "bodyless-1"); w.Code != http.StatusForbidden {
+			t.Errorf("replay bodyless delete %s after revocation: %d %s", path, w.Code, w.Body.String())
+		}
+	}
 	for _, tc := range []struct{ method, target, body string }{
 		{http.MethodPost, "/vela/v0/live/recordings", postBody},
+		{http.MethodPost, rulesPath, ruleBody},
 		{http.MethodDelete, "/vela/v0/live/recordings/job-1", delJob},
 		{http.MethodDelete, "/vela/v0/live/recording-rules/rule-1", delRule},
 	} {

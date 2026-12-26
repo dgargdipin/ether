@@ -19,6 +19,11 @@ type Profile struct {
 	PINRequired bool
 }
 
+// ProfileAvatarIssuer returns artwork for an eligible switch target.
+type ProfileAvatarIssuer interface {
+	IssueProfileAvatar(context.Context, string, Device, int64) (Image, string, error)
+}
+
 type ProfileSwitchRequest struct {
 	Credential, Key, PIN string
 	Device               Device

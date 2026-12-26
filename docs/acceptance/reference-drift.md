@@ -63,7 +63,7 @@ lists endpoint changes Ether implements and any blocking conformance diffs.
 It does not merge itself, and it does not commit lab credentials.
 
 That workflow cannot reach the reference lab. Re-record and, when a Lab Keeper
-window is open, roll the containers from bb-worker-server or gpu-workstation:
+window is open, roll the containers from a Linux machine that can reach it:
 
 ```sh
 # scripts/lab/lab.env mode 600, then scripts/lab/discover.sh

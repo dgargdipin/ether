@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 func gzipSize(b []byte) int {
@@ -355,7 +356,7 @@ func TestRokuShortPrefixSearchFanoutAndContract(t *testing.T) {
 				for _, s := range stats.Statements() {
 					t.Logf("  x%d %s", s.Count, s.SQL)
 				}
-				t.Errorf("queries=%d exceeded budget 40", stats.Queries())
+				perfbudget.Exceeded(t, "queries=%d exceeded budget 40", stats.Queries())
 			}
 		})
 
@@ -394,10 +395,10 @@ func TestRokuShortPrefixSearchFanoutAndContract(t *testing.T) {
 				for _, s := range stats.Statements() {
 					t.Logf("  x%d %s", s.Count, s.SQL)
 				}
-				t.Errorf("queries=%d exceeded budget 30", stats.Queries())
+				perfbudget.Exceeded(t, "queries=%d exceeded budget 30", stats.Queries())
 			}
 			if stats.Rows() > 2500 {
-				t.Errorf("rows=%d exceeded budget 2500", stats.Rows())
+				perfbudget.Exceeded(t, "rows=%d exceeded budget 2500", stats.Rows())
 			}
 		})
 

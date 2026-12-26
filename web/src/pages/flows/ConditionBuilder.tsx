@@ -88,7 +88,7 @@ function ValueEditor({
                 onChange([...next]);
               }}
               className={cn(
-                "rounded-full border px-2 py-0.5 text-xs transition-colors",
+                "rounded-full border px-2 py-0.5 text-xs transition-colors max-md:min-h-10 max-md:px-3",
                 selected.has(opt.value)
                   ? "border-primary bg-primary-subtle text-primary"
                   : "border-border text-fg-muted hover:text-fg",

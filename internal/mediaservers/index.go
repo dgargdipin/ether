@@ -83,6 +83,19 @@ func (s *Service) RunIndex(ctx context.Context, plex func() core.StepAsideHeld) 
 		}
 		held["plex"] = plex()
 		next, err := s.compileIndex(ctx, held, tv)
+		if err == nil && last == nil {
+			// A restart usually compiles what is already stored, so it
+			// adopts that set instead of rewriting it.
+			var stored bool
+			if stored, err = s.storedIndexMatches(ctx, next); err == nil && stored {
+				last = next
+				s.mu.Lock()
+				if err := s.reloadIndex(ctx); err != nil && ctx.Err() == nil {
+					s.log.Warn("read step-aside index", "error", err)
+				}
+				s.mu.Unlock()
+			}
+		}
 		if err == nil && !sameIndex(last, next) {
 			err = s.updateIndex(ctx, last, next)
 		}
@@ -97,6 +110,36 @@ func (s *Service) RunIndex(ctx context.Context, plex func() core.StepAsideHeld) 
 		case <-tick.C:
 		}
 	}
+}
+
+// storedIndexMatches reports whether the persisted lookup table already
+// holds exactly next.
+func (s *Service) storedIndexMatches(ctx context.Context, next map[core.Protocol]map[core.RatingKey]struct{}) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT protocol,key FROM media_server_hidden")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	stored := 0
+	for rows.Next() {
+		var protocol string
+		var key int64
+		if err := rows.Scan(&protocol, &key); err != nil {
+			return false, err
+		}
+		if _, ok := next[core.Protocol(protocol)][core.RatingKey(key)]; !ok {
+			return false, rows.Err()
+		}
+		stored++
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	want := 0
+	for _, keys := range next {
+		want += len(keys)
+	}
+	return stored == want, nil
 }
 
 func sameIndex(a, b map[core.Protocol]map[core.RatingKey]struct{}) bool {

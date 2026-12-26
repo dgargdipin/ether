@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Status classifies a finished call, following appkit-sandbox.
@@ -173,15 +175,19 @@ type HostFunc func(ctx context.Context, name string, args json.RawMessage) (json
 // additionally charges ArchiveExtractUnitsPerMiB per started MiB streamed.
 var DefaultCosts = map[string]int64{
 	"log": 1, "runtime.limits": 1, "kv.get": 5, "kv.put": 10, "kv.delete": 5, "kv.list": 10, "kv.usage": 5, "badges.set": 20, "badges.clear": 10, "badges.usage": 5,
+	"crypto.random": 10, "crypto.sha256": 10, "crypto.hmac256": 10, "crypto.verifyHmac256": 10,
+	"crypto.aesCTR": 10, "crypto.x25519Public": 20, "crypto.x25519Shared": 20, "crypto.ed25519Verify": 20,
+	"crypto.rsa256Verify": 100, "crypto.rsa256Sign": 500, "crypto.ed25519Public": 20, "crypto.ed25519Sign": 20, "crypto.bcryptPBKDF": 2000,
+	"byteSource.state": 5, "tcp.dial": 100, "tcp.startTLS": 100, "tcp.read": 5, "tcp.write": 5, "tcp.deadlines": 5, "tcp.close": 5,
 	"secret.get": 5, "secret.set": 10, "secret.delete": 5, "http.fetch": 100, "http.fetchMany": 100, "http.fetchToCache": 100, "http.hash": 100, "cache.read": 20, "cache.stat": 20, "cache.usage": 5, "cache.rasterize": 50, "archive.list": 50, "archive.open": 50, "archive.read": 50, "archive.extract": 50, "addon.get": 100, "catalog.search": 50, "catalog.get": 20,
 	"viewers.history": 50, "viewers.setWatchState": 50, "collections.upsert": 50,
 	"kinds.upsert": 50, "kinds.delete": 50, "kinds.items": 20, "kinds.visible": 15, "kinds.browse": 20,
 	"kinds.get": 15, "kinds.state": 15, "kinds.favorite": 20, "kinds.played": 20, "kinds.rate": 20, "kinds.favorites": 20,
 	"kinds.playlists": 20, "kinds.playlist": 20, "kinds.playlistCreate": 50, "kinds.playlistUpdate": 50, "kinds.playlistDelete": 20, "kinds.expand": 50, "kinds.search": 50,
-	"sources.resolve": 100, "cache.put": 50, "cache.open": 20, "cache.delete": 10, "frontend.streamURL": 5,
+	"sources.resolve": 100, "cache.put": 50, "cache.open": 20, "cache.delete": 10, "frontend.streamURL": 5, "frontend.artURL": 5, "frontend.reportPlayback": 5,
 	"frontend.quickConnect.initiate": 20, "frontend.quickConnect.poll": 20, "frontend.exchangeCode": 20,
 	"folders.matchNFO": 20, "folders.frame": 20, "folders.hashStart": 20, "folders.hashPoll": 20, "folders.hashCancel": 20, "folders.hash": 20, "folders.roots": 20, "folders.list": 20, "folders.stat": 20, "events.publish": 20, "notify.owner": 20, "settings.get": 5, "calendar.active": 1,
-	"ai.complete": 200, "media.probe": 100, "screens.invalidate": 10, "screens.putRecords": 20,
+	"ai.complete": 200, "media.probe": 100, "media.identifyListing": 100, "screens.invalidate": 10, "screens.putRecords": 20,
 }
 
 const (
@@ -393,12 +399,13 @@ func ChargeUnits(ctx context.Context, units int64) error {
 
 // Limits bound one plugin. Zero fields take the defaults in normalize.
 type Limits struct {
-	MemoryBytes uint64        // per instance; default 32 MiB, max wasm32 4 GiB
-	Deadline    time.Duration // per handle call; default 30s
-	UnitBudget  int64         // per handle call; default UnitsForDeadline(Deadline)
-	Stremio     bool          // plugin answers Stremio add-on routes (uses StremioDeadline)
-	Busy        func() bool   // background work yields while playback or host load is high
-	PoolSize    int           // instances per pool; default DefaultPoolSize (2), default ceiling DefaultPoolCeiling (4), max MaxPoolSize (16)
+	MemoryBytes         uint64        // per instance; default 32 MiB, max wasm32 4 GiB
+	Deadline            time.Duration // per handle call; default 30s
+	UnitBudget          int64         // per handle call; default UnitsForDeadline(Deadline)
+	IsolateSourceSearch bool          // Give a library plugin its own source search lane.
+	Stremio             bool          // plugin answers Stremio add-on routes (uses StremioDeadline)
+	Busy                func() bool   // background work yields while playback or host load is high
+	PoolSize            int           // instances per pool; default DefaultPoolSize (2), default ceiling DefaultPoolCeiling (4), max MaxPoolSize (16)
 	// Hot-path budgets. A manifest may lower these, never raise them:
 	// normalize clamps to the defaults below.
 	RankPerCandidate time.Duration // default (and max) 2ms
@@ -852,7 +859,7 @@ type pool struct {
 	makeFn       func(context.Context) (instance, error)
 	size         int
 	warm         bool
-	mu           sync.Mutex // guards done, idle, live, inUse, building, waiting, waiters, holders and exhaustions
+	mu           sync.Mutex // guards done, idle, live, inUse, building, waiting, waiters, holders, exhaustions and retryAt
 	done         bool
 	idle         []instance
 	live         int // idle + lent + building + in-flight waiter handoffs (<= size)
@@ -865,6 +872,12 @@ type pool struct {
 	onExhaustion func(route string, stats PoolStats, handoffs int)
 	nextLease    uint64
 	holders      map[uint64]poolLeaseInfo
+	// retry, when set, is how long a failed background build waits before
+	// the next one; retryAt is when it may start. Only Keep's ranking pool
+	// sets it.
+	retry   time.Duration
+	retryAt time.Time
+	clock   func() time.Time
 }
 
 func newPool(size int, makeFn func(context.Context) (instance, error)) *pool {
@@ -880,6 +893,13 @@ func newWarmPool(size int, makeFn func(context.Context) (instance, error)) *pool
 	p := newPool(size, makeFn)
 	p.warm = true
 	return p
+}
+
+func (p *pool) now() time.Time {
+	if p.clock != nil {
+		return p.clock()
+	}
+	return time.Now()
 }
 
 func (p *pool) isClosed() bool {
@@ -1226,10 +1246,11 @@ func (p *pool) fill() {
 	}
 }
 
-// refillLocked builds one replacement in the background if a slot is free.
+// refillLocked builds one replacement in the background if a slot is free
+// and no failed build is still waiting out its retry time.
 // Caller must hold p.mu.
 func (p *pool) refillLocked() {
-	if p.done || p.live >= p.size {
+	if p.done || p.live >= p.size || p.retry > 0 && p.now().Before(p.retryAt) {
 		return
 	}
 	p.live++
@@ -1240,6 +1261,9 @@ func (p *pool) refillLocked() {
 			p.mu.Lock()
 			p.building--
 			p.live--
+			if p.retry > 0 {
+				p.retryAt = p.now().Add(p.retry)
+			}
 			p.mu.Unlock()
 			return
 		}
@@ -1291,7 +1315,8 @@ func NewEngine(logger *slog.Logger) *Engine {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	ensureQJS()
+	// QuickJS compiles on the first JavaScript instance (newJSInstance),
+	// not here: building an engine runs no plugin and compiles nothing.
 	return &Engine{logger: logger, raw: map[uint32]*rawRuntime{}}
 }
 
@@ -1309,21 +1334,30 @@ func (e *Engine) Close() error {
 // Plugin is one loaded hosted plugin. Call serves the request ABI;
 // RankBatch and CondMatch serve the hot path. Safe for concurrent use.
 type Plugin struct {
-	id, version     string
-	eng             *Engine
-	host            Host
-	lim             Limits
-	caps            caps
-	svc             *pool
-	hot             *pool
-	jobSlots        chan struct{} // PoolSize>=3: sized PoolSize-2 so background jobs leave interactive + resolve slots
-	nonResolveSlots chan struct{} // PoolSize>=3: sized PoolSize-1 so playback resolves always keep >= 1 reserved instance
-	sharedWorkSlots chan struct{} // PoolSize==2: sized 1 for background jobs + frontend adapters so resolves/health keep 1 instance
-	closeCh         chan struct{}
-	stats           counters
-	memo            *memo
-	source          string // JS source (rebuild counts / cold start), raw: ""
-	closed          atomic.Bool
+	id, version      string
+	eng              *Engine
+	host             Host
+	lim              Limits
+	caps             caps
+	svc              *pool
+	keepSvc, keepHot *pool
+	sourceSvc        *pool
+	sourceVersion    uint64 // Owned by the single source search lease.
+	jobSvc           *pool  // PoolSize==2: background calls run on an instance of their own
+	jobVersion       uint64 // Owned by the single background lease.
+	keepSettings     func(context.Context, bool) (Request, error)
+	keepAccept       func(Response) error
+	settingsVersion  atomic.Uint64
+	keepVersion      uint64 // owned by the single Keep service lease
+	hot              *pool
+	jobSlots         chan struct{} // PoolSize>=3: sized PoolSize-2 so background jobs leave interactive + resolve slots
+	nonResolveSlots  chan struct{} // PoolSize>=3: sized PoolSize-1 so playback resolves always keep >= 1 reserved instance
+	adapterSlots     chan struct{} // PoolSize==2: sized 1 for frontend adapters so resolves/health keep 1 instance
+	closeCh          chan struct{}
+	stats            counters
+	memo             *memo
+	source           string // JS source (rebuild counts / cold start), raw: ""
+	closed           atomic.Bool
 }
 
 func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, error)) {
@@ -1333,11 +1367,85 @@ func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, err
 		p.nonResolveSlots = make(chan struct{}, p.lim.PoolSize-1)
 		p.jobSlots = make(chan struct{}, p.lim.PoolSize-2)
 	case p.lim.PoolSize == 2:
-		p.sharedWorkSlots = make(chan struct{}, 1)
+		// Neither an app's request nor a resolve can wait for a job, which may
+		// run for hours, and two instances have none to spare for it.
+		p.adapterSlots = make(chan struct{}, 1)
+		p.jobSvc = newPool(1, func(ctx context.Context) (instance, error) {
+			p.jobVersion = 0
+			return makeSvc(ctx)
+		})
 	}
+	// One lazy instance per path keeps background work out of the
+	// foreground admission queues and the prewarmed ranking pool.
+	p.keepSvc = newPool(1, func(ctx context.Context) (instance, error) {
+		p.keepVersion = 0
+		return makeSvc(ctx)
+	})
+	if p.lim.IsolateSourceSearch {
+		p.sourceSvc = newPool(1, func(ctx context.Context) (instance, error) {
+			p.sourceVersion = 0
+			return makeSvc(ctx)
+		})
+	}
+	p.keepHot = newWarmPool(1, makeHot)
+	p.keepHot.retry = keepHotRetry
 	p.svc = newPool(p.lim.PoolSize, makeSvc)
 	p.svc.onExhaustion = p.logPoolExhaustion
 	p.hot = newWarmPool(p.lim.PoolSize, makeHot)
+}
+
+// SetKeepSettings installs the settings reader before publishing the runtime.
+// Read settings on the first lease and after edits, without retaining secrets.
+// The reader is told whether the instance was leased before: a new instance
+// with no settings stays unconfigured, as a new runtime does, but once leased
+// it is given every committed document, an empty one too. accept is the
+// host's test of a configure answer; an answer it refuses disposes of the
+// instance and leaves the document undelivered.
+func (p *Plugin) SetKeepSettings(read func(ctx context.Context, leased bool) (Request, error), accept func(Response) error) {
+	p.keepSettings = read
+	p.keepAccept = accept
+	p.settingsVersion.Store(1)
+}
+
+// SettingsCommitted invalidates the private instance only once its
+// reader can see the accepted edit.
+func (p *Plugin) SettingsCommitted() {
+	p.settingsVersion.Add(1)
+}
+
+func (p *Plugin) configureIsolated(ctx context.Context, in instance, current *uint64) error {
+	version := p.settingsVersion.Load()
+	if p.keepSettings == nil || version == *current {
+		return nil
+	}
+	req, err := p.keepSettings(ctx, *current > 0)
+	if err != nil {
+		return err
+	}
+	if req.Path != "" {
+		body, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		lim := limitsForRequest(p.lim, req.Path)
+		ctx, cancel := context.WithTimeout(ctx, lim.Deadline)
+		defer cancel()
+		now := time.Now()
+		cs := &callState{ctx: ctx, host: p.host, lim: &lim, path: req.Path, start: now, last: now, units: BaseCallUnits, logger: p.eng.logger, pluginID: p.id}
+		raw, callErr := in.handle(ctx, cs, body)
+		if callErr != nil {
+			return callErr
+		}
+		var resp Response
+		if len(raw) > MaxResponseBytes || json.Unmarshal(raw, &resp) != nil {
+			return ErrMalformedResponse
+		}
+		if err := p.keepAccept(resp); err != nil {
+			return err
+		}
+	}
+	*current = version
+	return nil
 }
 
 // ID and Version identify the plugin for memo keys and logs.
@@ -1401,6 +1509,16 @@ func (p *Plugin) Close() error {
 	if p.closeCh != nil {
 		close(p.closeCh)
 	}
+	if p.keepSvc != nil {
+		p.keepSvc.close()
+		p.keepHot.close()
+	}
+	if p.sourceSvc != nil {
+		p.sourceSvc.close()
+	}
+	if p.jobSvc != nil {
+		p.jobSvc.close()
+	}
 	if p.svc != nil {
 		p.svc.close()
 	}
@@ -1446,11 +1564,27 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait boo
 
 // CallDetailed is Call plus the Outcome (units, duration, trap flag).
 func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, out Outcome, callRetErr error) {
+	keep := core.KeepWork(ctx)
+	route, _, _ := strings.Cut(req.Path, "?")
+	backgroundExpand := IsBackgroundCall(ctx) && strings.HasPrefix(route, "/ether/v1/kinds/") && strings.HasSuffix(route, "/expand")
+	viewerExpansion := ctx.Value(viewerExpansionKey{}) == true
+	backgroundLane := (BackgroundPoolPath(req.Path) && !viewerExpansion) || backgroundExpand
+	svc := p.svc
+	var configVersion *uint64
+	if keep {
+		svc, configVersion = p.keepSvc, &p.keepVersion
+	} else if p.sourceSvc != nil && IsSourceSearchPath(req.Path) {
+		svc, configVersion = p.sourceSvc, &p.sourceVersion
+	} else if p.jobSvc != nil && backgroundLane {
+		svc, configVersion = p.jobSvc, &p.jobVersion
+	}
 	start := time.Now()
 	out = Outcome{Status: StatusOK}
 	defer func() {
 		out.Duration = time.Since(start)
-		p.stats.record(out)
+		if !keep {
+			p.stats.record(out)
+		}
 	}()
 	if p.closed.Load() {
 		out.Status = StatusError
@@ -1478,10 +1612,6 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 
 	isResolve := ResolvePoolPath(req.Path)
 	background := strings.HasPrefix(req.Path, "/ether/job/") && !req.Foreground
-	route, _, _ := strings.Cut(req.Path, "?")
-	backgroundExpand := IsBackgroundCall(ctx) && strings.HasPrefix(route, "/ether/v1/kinds/") && strings.HasSuffix(route, "/expand")
-	viewerExpansion := ctx.Value(viewerExpansionKey{}) == true
-	backgroundLane := (BackgroundPoolPath(req.Path) && !viewerExpansion) || backgroundExpand
 
 	var (
 		callCtx context.Context
@@ -1494,7 +1624,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		// Playback resolves bound queue waiting separately from execution so a
 		// brief pool wait never eats into the resolve's execution deadline.
 		waitCtx, waitCancel := context.WithTimeout(ctx, lim.Deadline)
-		in, leaseID, err = p.svc.getForRoutePriority(waitCtx, req.Path, true)
+		in, leaseID, err = svc.getForRoutePriority(waitCtx, req.Path, true)
 		waitCancel()
 		if err != nil {
 			out.Status = StatusTimeout
@@ -1544,29 +1674,29 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 				return Response{}, out, &Error{Status: StatusTimeout, Message: err.Error(), Err: err}
 			}
 		}
-		// Strict semaphore order (jobSlots -> nonResolveSlots, or sharedWorkSlots -> svc)
+		// Strict semaphore order (jobSlots -> nonResolveSlots, or adapterSlots -> svc)
 		// with LIFO defer release guarantees putLease returns the instance before
 		// freeing lane slots and prevents deadlocks.
-		if backgroundLane && p.jobSlots != nil {
+		if !keep && backgroundLane && p.jobSlots != nil {
 			if laneErr := p.acquireLane(callCtx, p.jobSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.jobSlots }()
 		}
-		if p.nonResolveSlots != nil {
+		if !keep && p.nonResolveSlots != nil {
 			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.nonResolveSlots }()
 		}
-		if p.sharedWorkSlots != nil && (backgroundLane || FrontendAdapterPath(req.Path)) {
-			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, hintSearch); laneErr != nil {
+		if !keep && p.adapterSlots != nil && FrontendAdapterPath(req.Path) {
+			if laneErr := p.acquireLane(callCtx, p.adapterSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
-			defer func() { <-p.sharedWorkSlots }()
+			defer func() { <-p.adapterSlots }()
 		}
 		cs = &callState{
 			ctx:            callCtx,
@@ -1582,9 +1712,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			pluginID:       p.id,
 		}
 		if hintSearch {
-			in, leaseID, err = p.svc.getForRouteNow(callCtx, req.Path)
+			in, leaseID, err = svc.getForRouteNow(callCtx, req.Path)
 		} else {
-			in, leaseID, err = p.svc.getForRoutePriority(callCtx, req.Path, false)
+			in, leaseID, err = svc.getForRoutePriority(callCtx, req.Path, false)
 		}
 		if err != nil {
 			out.Status = StatusTimeout
@@ -1603,8 +1733,14 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			out.Trap = true
 			callRetErr = &Error{Status: StatusError, Message: fmt.Sprintf("plugin call panic: %v", r), Trap: true}
 		}
-		p.svc.putLease(in, leaseID, healthy)
+		svc.putLease(in, leaseID, healthy)
 	}()
+	if configVersion != nil {
+		if err := p.configureIsolated(callCtx, in, configVersion); err != nil {
+			out.Status = StatusError
+			return Response{}, out, err
+		}
+	}
 	// Waiting for a free instance is the host's queue, not the plugin's
 	// work: concurrent calls (a metadata sweep) must not spend the budget
 	// of the call at the back of the line.

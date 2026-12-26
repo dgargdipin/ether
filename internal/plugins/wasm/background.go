@@ -10,6 +10,9 @@ import (
 // Administrative actions, setup, catalogue sync and background jobs use
 // owner-granted limits.
 func ViewerRequestPath(path string) bool {
+	if path == "/ether/v1/bytes/read" {
+		return true
+	}
 	for _, prefix := range []string{"/stream/", "/catalog/", "/meta/", "/subtitles/", "/ether/open", "/ether/search", "/ether/files/", "/ether/nzb/", "/ether/metadata/", "/ether/subtitles/", "/ether/markers", "/ether/debrid/hints"} {
 		if strings.HasPrefix(path, prefix) {
 			return true
@@ -32,6 +35,8 @@ func OptionalCallPath(path string) bool {
 // CacheHintSearchDeadline bounds a search-time /ether/debrid/hints ask, within
 // the plugin's granted deadline and the caller's remaining time.
 const CacheHintSearchDeadline = 2 * time.Second
+
+const sourceSearchDeadline = 10 * time.Second
 
 // IsSourceSearchPath identifies a stream_source plugin's category search,
 // release file listing and NZB retrieval routes.
@@ -90,7 +95,7 @@ func BackgroundPoolPath(path string) bool {
 // frontend-adapter requests or background jobs cannot starve playback.
 func ResolvePoolPath(path string) bool {
 	p, _, _ := strings.Cut(path, "?")
-	if strings.HasPrefix(p, "/ether/open") || strings.HasPrefix(p, "/stream/") || IsSourceSearchPath(p) {
+	if p == "/ether/v1/bytes/read" || strings.HasPrefix(p, "/ether/open") || strings.HasPrefix(p, "/stream/") || IsSourceSearchPath(p) {
 		return true
 	}
 	return strings.HasPrefix(p, "/ether/v1/kinds/") &&
@@ -150,18 +155,23 @@ func DeadlineFor(path string) time.Duration {
 		return 15 * time.Second
 	case strings.HasPrefix(p, "/ether/options"), strings.HasPrefix(p, "/ether/view"):
 		return 2 * time.Second
+	case p == "/ether/v1/bytes/read":
+		return 5 * time.Second
 	case p == "/ether/debrid/hints":
 		// Asked while a viewer waits on Play. Ether's own 500 ms deadline
 		// starts before the call, so it ends first; a timeout here has no
 		// health effect (OptionalCallPath). A search-time ask may take up
 		// to CacheHintSearchDeadline (Request.CacheHintSearch).
 		return 500 * time.Millisecond
-	case strings.HasPrefix(p, "/ether/open"), strings.HasPrefix(p, "/stream/"):
+	case strings.HasPrefix(p, "/ether/open"):
 		return 3 * time.Second
+	case strings.HasPrefix(p, "/stream/"):
+		// Stream lookups can search providers live within the caller's deadline.
+		return sourceSearchDeadline
 	case IsSourceSearchPath(p):
 		// A category search, file listing or NZB retrieval may ask the plugin's tracker
 		// or engine live; the caller's search deadline still bounds it.
-		return 10 * time.Second
+		return sourceSearchDeadline
 	case strings.HasPrefix(p, "/ether/tool"):
 		return 15 * time.Second
 	case strings.HasPrefix(p, "/ether/job"):

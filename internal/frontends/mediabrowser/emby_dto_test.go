@@ -10,7 +10,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 func TestEmbyItemDetailUsesKnownSourceFacts(t *testing.T) {
@@ -86,12 +85,19 @@ func TestEmbyInfuseListFileIncludesUncachedMovie(t *testing.T) {
 	i.shapeJellyfinItem(r, &frontend.Viewer{ID: 1}, item, title)
 	i.embyListFields(r, item)
 	sources, ok := item["MediaSources"].([]any)
-	if !ok || len(sources) != 1 || item["Etag"] == nil || item["Path"] != "/Videos/"+ids.RatingKeyGUID(title.Key)+"/stream?Static=true" {
+	if !ok || len(sources) != 1 || item["Etag"] == nil || item["Path"] != "/Movies/Sintel (2010)/Sintel (2010).mkv" {
 		t.Fatalf("uncached browse row: %#v", item)
 	}
 	source := sources[0].(map[string]any)
 	if source["ItemId"] != item["Id"] || source["Path"] != item["Path"] || source["SupportsDirectPlay"] != false {
 		t.Fatalf("uncached browse source: %#v", source)
+	}
+	pathOnly := withJellyfinListFiles(httptest.NewRequest("GET", "/Users/1/Items?Fields=Path", nil))
+	pathOnly.Header.Set("X-Emby-Client", "Infuse-Direct")
+	row := i.itemDTO(pathOnly, title, frontend.WatchStatus{})
+	i.shapeJellyfinItem(pathOnly, &frontend.Viewer{ID: 1}, row, title)
+	if row["Path"] != "/Movies/Sintel (2010)/Sintel (2010).mkv" {
+		t.Fatalf("path-only browse row: %#v", row)
 	}
 	placeholder := map[string]any{"Id": item["Id"], "IsPlaceHolder": true}
 	i.embyInfuseListFile(r, placeholder, title)

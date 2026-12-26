@@ -56,6 +56,7 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 		}
 	}
 	show := scopedShowFilter(q.Filter, v)
+	show.HideSpecialsInIndex, _ = s.d.Visibility.IndexedSeasonPolicy(ctx)
 	var availabilityInSQL bool
 	if s.d.PageExclusions != nil {
 		ex := s.d.PageExclusions(ctx, v, core.TypeEpisode)
@@ -85,12 +86,17 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 	if s.d.ParentTitles == nil {
 		return core.Page{}, false, nil
 	}
-	total, err := d.Count(ctx, show, v.ID, showKey)
-	if err != nil {
-		return core.Page{}, false, err
+	total := maxPlayedEpisodeBatches * playedEpisodeBatch
+	if !q.NoTotal {
+		var err error
+		total, err = d.Count(ctx, show, v.ID, showKey)
+		if err != nil {
+			return core.Page{}, false, err
+		}
 	}
 	offset := max(q.Offset, 0)
-	if total == 0 || offset >= total {
+	cappedTotal := core.BoundedItemTotals(ctx) && total == core.ItemTotalMatchLimit
+	if !q.NoTotal && !cappedTotal && (total == 0 || offset >= total) {
 		return core.Page{Items: []core.Title{}, Total: total}, true, nil
 	}
 	// The SQL already carries the viewer's exclusions, so the in-process
@@ -100,7 +106,11 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 	// The page runs in the requested direction: DatePlayed descends from the
 	// most recent play, ascending from the least recent.
 	desc := q.Desc
-	_, want := paging.Bounds(min(total, maxPlayedEpisodeBatches*playedEpisodeBatch), offset, q.Limit)
+	readTotal := total
+	if cappedTotal {
+		readTotal = maxPlayedEpisodeBatches * playedEpisodeBatch
+	}
+	_, want := paging.Bounds(min(readTotal, maxPlayedEpisodeBatches*playedEpisodeBatch), offset, q.Limit)
 	kept := make([]core.Title, 0, min(want, playedEpisodeBatch))
 	// The played set already comes from the viewer's watch state, so the
 	// per-item watched re-check here would read state again for nothing.
@@ -136,7 +146,14 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 			break
 		}
 	}
-	return core.Page{Items: paging.Slice(kept, offset, q.Limit), Total: total}, true, nil
+	items := paging.Slice(kept, offset, q.Limit)
+	if cappedTotal && len(items) == q.Limit {
+		total = max(total, offset+len(items)+1)
+	}
+	if q.NoTotal {
+		total = offset + len(items)
+	}
+	return core.Page{Items: items, Total: total}, true, nil
 }
 
 // playedEpisodeBatch is the played episodes read per step.

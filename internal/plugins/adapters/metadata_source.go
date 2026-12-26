@@ -821,6 +821,7 @@ type wireArtwork struct {
 	Posters   []wireArtworkFile `json:"posters"`
 	Logos     []wireArtworkFile `json:"logos"`
 	Stills    []wireArtworkFile `json:"stills"`
+	Thumbs    []wireArtworkFile `json:"thumbs"`
 }
 
 func (w wireArtwork) toArtwork() core.Artwork {
@@ -839,5 +840,6 @@ func (w wireArtwork) toArtwork() core.Artwork {
 		Posters:   convert(w.Posters),
 		Logos:     convert(w.Logos),
 		Still:     convert(w.Stills),
+		Thumbs:    convert(w.Thumbs),
 	}
 }

@@ -61,3 +61,23 @@
 .describe-collection-chat .app-scroll .reveal + div {
   margin-top: 0.5rem;
 }
+
+/* Phones: keep scope chips and textarea+send cleanly stacked inside the composer
+ * without clipping or squeezing the prompt box. Desktop (>= 768px) is untouched. */
+@media (max-width: 47.99rem) {
+  .describe-collection-chat .rounded-2xl:has(> textarea) {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .describe-collection-chat .rounded-2xl:has(> textarea) > :first-child:not(textarea) {
+    flex: 1 0 100%;
+  }
+
+  .describe-collection-chat .rounded-2xl:has(> textarea) > textarea {
+    height: auto;
+    min-height: 4rem;
+    line-height: 1.35;
+    resize: none;
+  }
+}

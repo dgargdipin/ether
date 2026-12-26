@@ -15,45 +15,54 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
+	"github.com/braedonsaunders/ether/internal/auditlog"
+	"github.com/braedonsaunders/ether/internal/backup"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/problems"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/textclip"
+	"github.com/braedonsaunders/ether/internal/updater"
 )
 
 // Deps are the services the built-in tools call. The app adapts its real
 // services to these interfaces; tests use fakes. Plugins and Approvals may
 // be nil until WS7 and WS4 land.
 type Deps struct {
-	BlockBadRelease       func(context.Context, resolver.BlockRequest, string) (resolver.BlockEntry, error)
-	Problems              *problems.Service
-	SetViewerTags         func(context.Context, int64, safety.ViewerTags) (safety.Policy, error)
-	OnAir                 OnAirService
-	Status                StatusService
-	Playback              PlaybackService
-	Resolver              ResolverService
-	Logs                  LogService
-	Catalog               CatalogService
-	Collections           CollectionService
-	LiveTV                LiveTVService // optional when disabled by operator policy
-	Sources               SourceService
-	Plugins               PluginService // optional (WS7)
-	Approvals             ApprovalReader
-	Profiles              ProfileService
-	QualityRules          QualityRulesService // optional
-	Frontends             FrontendService
-	UsenetStagedHealth    func() (enabled bool, lockedBy string)
-	SetUsenetStagedHealth func(bool) error
-	CheckPlexRemote       func(context.Context) (map[string]any, error)
-	Server                ServerService
-	Flows                 FlowsService  // optional
-	Viewers               ViewerService // optional
-	Pages                 PageService   // optional
-	OwnerUser             func(ctx context.Context) (*core.User, error)
-	Routes                func() []RouteInfo
-	Now                   func() time.Time
+	PlexBoostDialog        func(context.Context, int64) (string, error)
+	SetPlexBoostDialog     func(context.Context, int64, string) error
+	BlockBadRelease        func(context.Context, resolver.BlockRequest, string) (resolver.BlockEntry, error)
+	Problems               *problems.Service
+	SetViewerTags          func(context.Context, int64, safety.ViewerTags) (safety.Policy, error)
+	OnAir                  OnAirService
+	Status                 StatusService
+	Playback               PlaybackService
+	Resolver               ResolverService
+	Logs                   LogService
+	AuditLog               *auditlog.Store
+	ListBackups            func(context.Context) ([]backup.Snapshot, error)
+	ResumeAutomaticUpdates func() error
+	Catalog                CatalogService
+	Collections            CollectionService
+	DescribePageCollection func(ctx context.Context, query, mediaType string) (*core.CollectionSpec, error)
+	LiveTV                 LiveTVService // optional when disabled by operator policy
+	Sources                SourceService
+	Plugins                PluginService // optional (WS7)
+	Approvals              ApprovalReader
+	Profiles               ProfileService
+	QualityRules           QualityRulesService // optional
+	Frontends              FrontendService
+	UsenetStagedHealth     func() (enabled bool, lockedBy string)
+	SetUsenetStagedHealth  func(bool) error
+	CheckPlexRemote        func(context.Context) (map[string]any, error)
+	Server                 ServerService
+	Flows                  FlowsService  // optional
+	Viewers                ViewerService // optional
+	Pages                  PageService   // optional
+	OwnerUser              func(ctx context.Context) (*core.User, error)
+	Routes                 func() []RouteInfo
+	Now                    func() time.Time
 }
 
 func (d Deps) now() time.Time {
@@ -73,6 +82,9 @@ type ServerStatus struct {
 	IndexersEnabled int
 	IndexersTotal   int
 	LiveChannels    int
+
+	AutomaticUpdateHold             *updater.AutomaticUpdateHold
+	AutomaticUpdateStateUnavailable bool
 }
 
 // HealthCheck is one health_details row. Status is ok, attention or error.
@@ -110,6 +122,10 @@ type ResolverService interface {
 	HistoryEntry(ctx context.Context, id int64) (resolver.HistoryRecord, error)
 	ReleaseHealth(ctx context.Context, releaseID string, titleKey core.RatingKey) (ReleaseHealth, error)
 	LookupRelease(id string) (core.Release, bool)
+	// PinnableRelease finds a complete release among recent search results.
+	// Unlike LookupRelease it has no history fallback: a history entry is a
+	// display stub without protocol or transport fields and cannot be pinned.
+	PinnableRelease(id string) (core.Release, bool)
 	Block(ctx context.Context, req resolver.BlockRequest, reason string) (resolver.BlockEntry, error)
 	PinRelease(ctx context.Context, titleKey core.RatingKey, releaseID, note string) error
 }
@@ -169,13 +185,19 @@ type SourceService interface {
 
 // PluginInfo is one installed plugin (WS7).
 type PluginInfo struct {
-	ID      string
-	Name    string
-	Version string
-	Kind    string
-	Enabled bool
-	Health  string
-	Detail  string
+	ID           string
+	Name         string
+	Version      string
+	Kind         string
+	Enabled      bool
+	Health       string
+	Detail       string
+	RoleSettings any
+}
+
+type pluginRoleService interface {
+	SetPluginRoles(context.Context, string, []string) (any, error)
+	SetPluginSourceScope(context.Context, string, string) (any, error)
 }
 
 type PluginService interface {
@@ -269,9 +291,18 @@ func All(d Deps) []tools.Tool {
 	}
 	out := []tools.Tool{}
 	out = append(out, readTools(d)...)
+	if d.ListBackups != nil {
+		out = append(out, backupsTool(d))
+	}
+	if d.AuditLog != nil {
+		out = append(out, auditLogTool(d.AuditLog))
+	}
 	out = append(out, qualityProfilesTool(d), qualityOrderTool(d))
 	out = append(out, qualityRulesTools(d)...)
 	out = append(out, writeTools(d)...)
+	if d.ResumeAutomaticUpdates != nil {
+		out = append(out, resumeAutomaticUpdatesTool(d))
+	}
 	if d.Problems != nil {
 		out = append(out, viewerReportTools(d.Problems)...)
 	}
@@ -279,6 +310,9 @@ func All(d Deps) []tools.Tool {
 		out = append(out, usenetStagedHealthTool(d))
 	}
 	out = append(out, memberEditTools(d)...)
+	if d.PlexBoostDialog != nil && d.SetPlexBoostDialog != nil {
+		out = append(out, plexBoostDialogTools(d)...)
+	}
 	if d.CheckPlexRemote != nil {
 		out = append(out, plexRemoteCheckTool(d))
 	}

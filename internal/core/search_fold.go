@@ -7,6 +7,15 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// TitleNameRank distinguishes whole-title matches from partial or related hits.
+type TitleNameRank uint8
+
+const (
+	UnmatchedTitleName TitleNameRank = iota
+	NearTitleName
+	ExactTitleName
+)
+
 // FoldSearchText is s as search compares it: lower case, accents and other
 // combining marks removed ("Amélie" is "amelie"), runs of spaces collapsed.
 // Every layer that scores a title against a query folds both sides with

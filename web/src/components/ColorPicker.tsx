@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Input, Popover } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Popover, cn } from "@braedonsaunders/appkit-ui";
 import { Pipette } from "lucide-react";
 import { t } from "../i18n";
 function hsv(h: number, s: number, v: number) {
@@ -11,17 +11,69 @@ function hsv(h: number, s: number, v: number) {
   };
   return "#" + f(5) + f(3) + f(1);
 }
-/** AppKit-style reusable colour control, ready to upstream. */
+const colorFieldClass =
+  "flex h-8 min-w-0 items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-1.5 text-left text-xs text-fg-muted hover:bg-surface-hover focus-within:border-primary max-sm:h-10";
+
+function ColorFieldContents({ value, label }: { value: string; label: string }) {
+  return (
+    <>
+      <span
+        aria-hidden="true"
+        className="size-4 shrink-0 rounded-sm border border-border-strong"
+        style={{ background: value }}
+      />
+      <span className="truncate">{label}</span>
+    </>
+  );
+}
+
+/** Compact field that opens the browser's color picker. */
+export function NativeColorPicker({
+  value,
+  label,
+  ariaLabel = label,
+  onChange,
+  className,
+  disabled,
+}: {
+  value: string;
+  label: string;
+  ariaLabel?: string;
+  onChange: (value: string) => void;
+  className?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <label
+      className={cn(colorFieldClass, "relative has-disabled:opacity-50", className)}
+      title={label}
+    >
+      <ColorFieldContents value={value} label={label} />
+      <input
+        type="color"
+        aria-label={ariaLabel}
+        disabled={disabled}
+        className="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+        value={value}
+        onChange={(e) => onChange(e.currentTarget.value)}
+      />
+    </label>
+  );
+}
+
+/** Compact field with swatches, a color editor and an optional eyedropper. */
 export function ColorPicker({
   value,
   onChange,
   label,
   swatches = [],
+  disabled,
 }: {
   value: string;
   onChange: (v: string) => void;
   label: string;
   swatches?: string[];
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<{ align: "start" | "end"; side: "top" | "bottom" }>({
@@ -43,7 +95,13 @@ export function ColorPicker({
       className="max-h-[calc(100dvh-2rem)] w-64 max-w-[calc(100vw-1rem)] space-y-3 overflow-y-auto p-3"
       trigger={
         <button
-          className="flex flex-1 flex-col items-center gap-2 rounded-lg border border-border bg-surface p-2 hover:bg-surface-hover"
+          type="button"
+          className={cn(
+            colorFieldClass,
+            "w-full flex-1 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+          )}
+          disabled={disabled}
+          title={label}
           onClick={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             const below = window.innerHeight - rect.bottom;
@@ -51,15 +109,14 @@ export function ColorPicker({
               align: rect.left + 256 > window.innerWidth - 8 ? "end" : "start",
               side: below < 400 && rect.top > below ? "top" : "bottom",
             });
+            if (!open) setHex(value);
             setOpen(!open);
           }}
           aria-label={label}
+          aria-haspopup="dialog"
+          aria-expanded={open}
         >
-          <span
-            className="h-9 w-full rounded-md border border-border"
-            style={{ background: value }}
-          />
-          <span className="text-xs text-fg-muted">{label}</span>
+          <ColorFieldContents value={value} label={label} />
         </button>
       }
     >
@@ -141,6 +198,7 @@ export function ColorPicker({
       <div className="flex gap-2">
         {swatches.map((s, i) => (
           <button
+            type="button"
             key={i}
             className="size-7 rounded-full border border-border"
             style={{ background: s }}

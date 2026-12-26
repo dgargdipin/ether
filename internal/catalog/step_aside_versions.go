@@ -52,6 +52,17 @@ func init() {
 	store.RegisterAfter("catalog_step_aside", "catalog")
 	store.Register("catalog_step_aside", 1, sqlite.String())
 	store.RegisterDialect("catalog_step_aside", 1, store.Postgres, postgres.String())
+	// Initial episode chunks and the final detail flag can commit separately.
+	// Invalidate the schedule even when publication leaves the counts unchanged.
+	detailChanged := "OLD.detail IS DISTINCT FROM NEW.detail AND NEW.type='season'"
+	store.Register("catalog_step_aside", 2,
+		"CREATE TRIGGER catalog_season_detail_step_aside AFTER UPDATE OF detail ON catalog_titles WHEN "+
+			detailChanged+" BEGIN "+bump("NEW.show_key")+" END;")
+	store.RegisterDialect("catalog_step_aside", 2, store.Postgres,
+		"CREATE FUNCTION catalog_season_detail_step_aside() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "+
+			bump("NEW.show_key")+" RETURN NULL; END; $$;"+
+			"CREATE TRIGGER catalog_season_detail_step_aside AFTER UPDATE OF detail ON catalog_titles "+
+			"FOR EACH ROW WHEN ("+detailChanged+") EXECUTE FUNCTION catalog_season_detail_step_aside();")
 }
 
 func (c *Catalog) StepAsideEpisodeVersions(ctx context.Context, shows []core.RatingKey) (map[core.RatingKey]uint64, error) {

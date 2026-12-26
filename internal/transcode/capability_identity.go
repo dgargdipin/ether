@@ -3,13 +3,13 @@ package transcode
 import (
 	"bytes"
 	"context"
-	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // Collect the selected VA driver and OS hardware identity off the request path.
@@ -19,7 +19,7 @@ func capabilityDeviceIdentity(ctx context.Context, r Runner, ffmpeg string, hw c
 	switch runtime.GOOS {
 	case "linux":
 		if hw.Name == AccelNVENC {
-			out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=uuid,pci.device_id,driver_version", "--format=csv,noheader").Output()
+			out, err := encguard.Guard(exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=uuid,pci.device_id,driver_version", "--format=csv,noheader")).Output()
 			if err == nil {
 				return hw.Name + ":" + hw.Device + ":" + strings.TrimSpace(string(out))
 			}
@@ -29,10 +29,7 @@ func capabilityDeviceIdentity(ctx context.Context, r Runner, ffmpeg string, hw c
 			return ""
 		}
 		device := vaapiDevice(hw)
-		if driver := capabilityVAAPIDriver(ctx, r, ffmpeg, device); driver != "" {
-			boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
-			return qsvDeviceDriverFingerprint(device) + ":" + driver + ":" + strings.TrimSpace(string(boot))
-		}
+		return identifyCapabilityVAAPI(ctx, r, ffmpeg, device).key()
 	case "windows":
 		out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
 			"Get-CimInstance Win32_VideoController | Sort-Object PNPDeviceID | ForEach-Object { $_.PNPDeviceID + ':' + $_.DriverVersion }").Output()
@@ -46,6 +43,25 @@ func capabilityDeviceIdentity(ctx context.Context, r Runner, ffmpeg string, hw c
 		}
 	}
 	return ""
+}
+
+type capabilityVAAPIIdentity struct {
+	fingerprint string
+	driver      string
+}
+
+func identifyCapabilityVAAPI(ctx context.Context, r Runner, ffmpeg, device string) capabilityVAAPIIdentity {
+	return capabilityVAAPIIdentity{
+		fingerprint: qsvDeviceDriverFingerprint(device),
+		driver:      capabilityVAAPIDriver(ctx, r, ffmpeg, device),
+	}
+}
+
+func (id capabilityVAAPIIdentity) key() string {
+	if id.driver == "" {
+		return ""
+	}
+	return id.fingerprint + ":" + id.driver
 }
 
 func capabilityVAAPIDriver(ctx context.Context, r Runner, ffmpeg, device string) string {

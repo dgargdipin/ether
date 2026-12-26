@@ -118,6 +118,9 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 	shield := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "SHIELD Android TV", "X-Plex-Model", "mdarcy"}
 	chromecast := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "Chromecast", "X-Plex-Model", "sabrina"}
 	onn := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "onn. 4K Plus"}
+	googleTV := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "Google TV Streamer", "X-Plex-Model", "kirkwood"}
+	googleTVOutput := "add-transcode-target(type=videoProfile&context=all&protocol=hls&container=mkv&videoCodec=h264,hevc&audioCodec=aac,eac3,flac)"
+	googleTVFile := "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=h264,hevc&audioCodec=aac,eac3"
 	appended := "add-transcode-target(type=videoProfile&context=all&protocol=hls&container=mkv&videoCodec=h264&audioCodec=aac,ac3)"
 	appended += "+append-transcode-target-audio-codec(type=videoProfile&context=streaming&protocol=hls&container=mkv&audioCodec=eac3-joc)"
 	usenet := &core.Resolution{Release: core.Release{ID: "nzb-123", Protocol: "usenet"}}
@@ -128,6 +131,7 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 		extra      string
 		channels   int
 		layout     string
+		uhd        bool
 		source     *core.Resolution
 		convert    bool // owner rule "Convert Dolby and DTS to AAC"
 		stalled    bool // this client's last stream stalled on copied surround
@@ -143,6 +147,11 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 		{name: "Chromecast keeps appended Dolby 5.1", client: chromecast, audio: "eac3", extra: appended, channels: 6, layout: "5.1(side)", source: usenet, wantAudio: "copy"},
 		{name: "onn keeps appended Dolby 7.1", client: onn, audio: "eac3", extra: appended, channels: 8, layout: "7.1", source: usenet, wantAudio: "copy"},
 		{name: "Chromecast stream converts DTS to E-AC-3", client: chromecast, audio: "dts", source: usenet, wantAudio: "eac3"},
+		{name: "Google TV first decision converts undeclared FLAC 7.1", client: googleTV, audio: "flac", extra: googleTVFile + ")+" + googleTVOutput, channels: 8, layout: "7.1", uhd: true, wantAudio: "eac3"},
+		{name: "Google TV converts FLAC 7.1 with only a streaming target", client: googleTV, audio: "flac", extra: googleTVOutput, channels: 8, layout: "7.1", uhd: true, wantAudio: "eac3"},
+		{name: "Google TV converts another undeclared file codec", client: googleTV, audio: "opus", extra: googleTVFile + ")+" + googleTVOutput, wantAudio: "eac3"},
+		{name: "Google TV preserves explicitly declared file FLAC", client: googleTV, audio: "flac", extra: googleTVFile + ",flac)+" + googleTVOutput, channels: 8, layout: "7.1", uhd: true, wantDirect: true},
+		{name: "Google TV preserves stereo FLAC without a file declaration", client: googleTV, audio: "flac", extra: googleTVOutput, channels: 2, wantDirect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := config.DefaultQuality()
@@ -167,8 +176,12 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 			if channels == 0 {
 				channels = 6
 			}
+			videoStream := core.StreamInfo{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080}
+			if tc.uhd {
+				videoStream.Codec, videoStream.Width, videoStream.Height = "hevc", 3840, 2160
+			}
 			f.playback.info = core.MediaInfo{Container: "mkv", BitrateKbps: 5000, Streams: []core.StreamInfo{
-				{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+				videoStream,
 				{Index: 1, Type: "audio", Codec: tc.audio, Channels: channels, ChannelLayout: tc.layout, Default: true},
 			}}
 			profileExtra := tc.extra
@@ -188,6 +201,9 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 					t.Fatalf("want MDE direct play, got %v / part %v", mc, part)
 				}
 				return
+			}
+			if mc["mdeDecisionCode"] == float64(1000) || part["decision"] == "directplay" {
+				t.Fatalf("unexpected direct play: %v / part %v", mc, part)
 			}
 			var video, audio map[string]any
 			for _, raw := range part["Stream"].([]any) {
@@ -210,6 +226,9 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 			}
 			if audio["decision"] != "transcode" || audio["codec"] != tc.wantAudio {
 				t.Fatalf("want %s -> %s, got %v", tc.audio, tc.wantAudio, audio)
+			}
+			if tc.uhd && tc.wantAudio == "eac3" && audio["channels"] != float64(6) {
+				t.Fatalf("want E-AC-3 5.1, got %v", audio)
 			}
 		})
 	}

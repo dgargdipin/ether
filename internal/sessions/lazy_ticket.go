@@ -43,27 +43,46 @@ func EnableMediaBrowserDirectTickets(issuer frontend.LazyStreams, versions front
 	return nil
 }
 
+// EnableStatelessLazyLinks issues capabilities whose lifetime needs no row.
+func EnableStatelessLazyLinks(issuer frontend.LazyStreams, key []byte) error {
+	if err := EnableLazyDirectTickets(issuer, key); err != nil {
+		return err
+	}
+	issuer.(*lazyStreams).statelessLinks = true
+	return nil
+}
+
 const lazyDirectPrefix = "lt1_"
+const lazyLinkPrefix = "ll1_"
+
+func (s *lazyStreams) ticketBinding(prefix string) []byte {
+	if prefix == lazyLinkPrefix {
+		return []byte(prefix + string(s.protocol))
+	}
+	return []byte(s.protocol)
+}
 
 type lazyDirectTicket struct {
 	Viewer    int64
 	Reference string
+	Binding   string `json:",omitempty"`
+	Peer      string `json:",omitempty"`
 	Request   json.RawMessage
 	Expires   int64
 }
 
-func (s *lazyStreams) sealDirectTicket(ticket lazyDirectTicket) (string, error) {
+func (s *lazyStreams) sealDirectTicket(prefix string, ticket lazyDirectTicket) (string, error) {
 	raw, err := json.Marshal(ticket)
 	if err != nil || len(raw) > 80<<10 {
 		return "", core.ErrNotAvailable
 	}
-	sealed := s.directTickets.Seal(nil, nil, raw, []byte(s.protocol))
-	return lazyDirectPrefix + base64.RawURLEncoding.EncodeToString(sealed), nil
+	sealed := s.directTickets.Seal(nil, nil, raw, s.ticketBinding(prefix))
+	return prefix + base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
-func (s *lazyStreams) openDirectTicket(token string) (lazyDirectTicket, error) {
+func (s *lazyStreams) openDirectTicket(prefix, token string) (lazyDirectTicket, error) {
 	var ticket lazyDirectTicket
-	token = strings.TrimPrefix(token, lazyDirectPrefix)
+	token = strings.TrimPrefix(token, prefix)
 	if len(token) > base64.RawURLEncoding.EncodedLen((80<<10)+s.directTickets.Overhead()) {
 		return ticket, core.ErrNotFound
 	}
@@ -71,7 +90,7 @@ func (s *lazyStreams) openDirectTicket(token string) (lazyDirectTicket, error) {
 	if err != nil || base64.RawURLEncoding.EncodeToString(sealed) != token {
 		return ticket, core.ErrNotFound
 	}
-	raw, err := s.directTickets.Open(nil, nil, sealed, []byte(s.protocol))
+	raw, err := s.directTickets.Open(nil, nil, sealed, s.ticketBinding(prefix))
 	if err != nil || json.Unmarshal(raw, &ticket) != nil || ticket.Viewer <= 0 || ticket.Reference == "" {
 		return lazyDirectTicket{}, core.ErrNotFound
 	}

@@ -43,6 +43,9 @@ func TestDisabledLayoutCollectionDoesNotLogUnavailable(t *testing.T) {
 	if _, err := h.e.HomeHubsFor(ctx, &u, hubContext(testNow, core.DeviceDesktop), 12); err != nil {
 		t.Fatal(err)
 	}
+	if idle := h.e.BackgroundIdle(); idle != nil {
+		<-idle
+	}
 	logs := buf.String()
 	if strings.Contains(logs, "id=289") {
 		t.Fatalf("disabled/missing collection ErrNotFound should not log unavailable: %s", logs)

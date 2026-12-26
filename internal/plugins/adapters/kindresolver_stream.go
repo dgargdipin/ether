@@ -381,6 +381,16 @@ func (r *KindResolver) folderFileRefs(ctx context.Context, rels []core.Release) 
 	return refs
 }
 
+func (r *KindResolver) indexerMediaReleases(rels []core.Release) []core.Release {
+	kept := rels[:0:0]
+	for _, rel := range rels {
+		if !r.resolver.ExecutableRelease(rel) {
+			kept = append(kept, rel)
+		}
+	}
+	return kept
+}
+
 func (r *KindResolver) scoreIndexerReleases(ctx context.Context, query, profile string, rels []core.Release) ([]core.SourceCandidate, error) {
 	if len(rels) == 0 {
 		return []core.SourceCandidate{}, nil
@@ -442,6 +452,13 @@ func (r *KindResolver) scoreIndexerReleases(ctx context.Context, query, profile 
 	return scored, nil
 }
 
+func initialIndexerSkipReason(budgetPaused bool) string {
+	if budgetPaused {
+		return core.IndexerSkipReasonBudget
+	}
+	return core.IndexerSkipReasonFiltered
+}
+
 func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID string, q core.SourceQuery) (core.SourceResolveResult, error) {
 	query, category, err := r.validateIndexerSearchQuery(ctx, q)
 	if err != nil {
@@ -472,6 +489,7 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 					(len(onlySet) > 0 && !filterMatchesIndexer(onlySet, st.IndexerID, st.Indexer))
 				if skipped {
 					st.Status = core.IndexerStatusSkipped
+					st.Reason = initialIndexerSkipReason(paused)
 					st.MS = 0
 					skipIDs[st.IndexerID] = true
 				} else {
@@ -488,6 +506,7 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 					IndexerID: name,
 					Indexer:   name,
 					Status:    core.IndexerStatusSkipped,
+					Reason:    initialIndexerSkipReason(paused),
 					MS:        0,
 				}}
 				skipIDs[name] = true
@@ -587,10 +606,11 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 
 	if active > 0 {
 		searchReq := core.SearchRequest{
-			Title:       query,
-			Category:    category,
-			CategoryKey: q.CategoryKey,
-			Lookup:      q.Lookup,
+			Title:         query,
+			Category:      category,
+			CategoryKey:   q.CategoryKey,
+			SourceLibrary: q.SourceLibrary,
+			Lookup:        q.Lookup,
 		}
 		onArrived := func(batch []core.Release) {
 			if len(batch) == 0 {
@@ -603,6 +623,9 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 			}
 			added := 0
 			for _, rel := range batch {
+				if r.resolver.ExecutableRelease(rel) {
+					continue
+				}
 				key := streamReleaseDedupeKey(rel)
 				if _, dup := sess.seenKeys[key]; dup {
 					continue

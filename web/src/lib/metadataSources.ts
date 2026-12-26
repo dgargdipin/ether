@@ -6,6 +6,8 @@ export interface MetadataSource {
   name: string;
   configured: boolean;
   hasDefault?: boolean;
+  /** This build carries a key the owner can turn on (TheTVDB). */
+  bundled?: boolean;
   enabled: boolean;
   keySource: "environment" | "owner" | "built-in" | "none";
   movies: boolean;
@@ -19,7 +21,7 @@ export interface MetadataEndpointOverride {
 }
 
 export type MetadataEndpoints = Partial<
-  Record<"tmdb" | "tvdb" | "mdblist" | "cinemeta", MetadataEndpointOverride>
+  Record<"tmdb" | "tvdb" | "fanart" | "mdblist" | "cinemeta", MetadataEndpointOverride>
 >;
 
 export interface MetadataSourcesResponse {
@@ -63,6 +65,15 @@ export const builtinMetadataSources = {
     description: () => t("Movie and TV details, artwork and people."),
     keyURL: "https://www.thetvdb.com/api-information/signup",
     test: api.testTVDB,
+  },
+  fanart: {
+    name: "Fanart.tv",
+    key: "fanartKey",
+    environment: "ETHER_FANART_API_KEY",
+    label: () => t("API key"),
+    description: () => t("Movie and TV posters and backdrops."),
+    keyURL: "https://fanart.tv/get-an-api-key/",
+    test: api.testFanart,
   },
 } as const;
 

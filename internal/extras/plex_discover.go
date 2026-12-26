@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/plexextra"
 )
 
@@ -32,16 +31,18 @@ type DiscoverProvider interface {
 
 // PlexDiscoverOptions configures the Plex Discover extras provider.
 type PlexDiscoverOptions struct {
-	BaseURL     string
+	BaseURL string
+	// HTTP optionally supplies a client for tests. A nil Transport uses extras egress.
 	HTTP        *http.Client
 	GUID        func(ctx context.Context, key core.RatingKey) string
 	ResolveGUID func(ctx context.Context, key core.RatingKey) (string, error)
 	// CachedGUID reads the current mapping without resolving or scheduling work.
-	CachedGUID func(ctx context.Context, key core.RatingKey) string
-	Token      func() string
-	ClientID   func() string
-	Now        func() time.Time
-	Logger     *slog.Logger
+	CachedGUID  func(ctx context.Context, key core.RatingKey) string
+	CachedGUIDs func(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]string
+	Token       func() string
+	ClientID    func() string
+	Now         func() time.Time
+	Logger      *slog.Logger
 }
 
 // PlexDiscover fetches direct-MP4 trailers and extras from Plex Discover using
@@ -53,6 +54,7 @@ type PlexDiscover struct {
 	guid        func(ctx context.Context, key core.RatingKey) string
 	resolveGUID func(ctx context.Context, key core.RatingKey) (string, error)
 	cachedGUID  func(ctx context.Context, key core.RatingKey) string
+	cachedGUIDs func(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]string
 	token       func() string
 	clientID    func() string
 	now         func() time.Time
@@ -65,11 +67,13 @@ func NewPlexDiscover(o PlexDiscoverOptions) *PlexDiscover {
 	if base == "" {
 		base = DefaultDiscoverBaseURL
 	}
-	var hc http.Client
+	hc := newExtrasClient(8 * time.Second)
 	if o.HTTP != nil {
-		hc = *o.HTTP
-	} else {
-		hc = *egress.Client(egress.CapDirect, 8*time.Second)
+		injected := *o.HTTP
+		if injected.Transport == nil {
+			injected.Transport = hc.Transport
+		}
+		hc = &injected
 	}
 	// Never forward X-Plex-Token across redirects, and capture Part.key 302s
 	// server-side without following them with auth headers.
@@ -84,10 +88,11 @@ func NewPlexDiscover(o PlexDiscoverOptions) *PlexDiscover {
 	}
 	return &PlexDiscover{
 		baseURL:     base,
-		http:        &hc,
+		http:        hc,
 		guid:        o.GUID,
 		resolveGUID: o.ResolveGUID,
 		cachedGUID:  o.CachedGUID,
+		cachedGUIDs: o.CachedGUIDs,
 		token:       o.Token,
 		clientID:    o.ClientID,
 		now:         o.Now,
@@ -168,6 +173,10 @@ func (p *PlexDiscover) list(ctx context.Context, parent *core.Title, parentHex s
 			Size:        media.height,
 			Duration:    time.Duration(durMs) * time.Millisecond,
 			Source:      SourcePlexDiscover,
+			Container:   media.container,
+			VideoCodec:  media.videoCodec,
+			AudioCodec:  media.audioCodec,
+			BitrateKbps: max(media.bitrate, 0),
 			identity:    fmt.Sprintf("%d|d|%s", int64(parent.Key), discoverKey),
 		})
 	}

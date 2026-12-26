@@ -16,6 +16,8 @@ func NormalizeRuleMediaType(s string) string {
 		return "show"
 	case "mixed":
 		return "mixed"
+	case "season", "seasons":
+		return "season"
 	}
 	return s
 }

@@ -19,6 +19,13 @@ func (p *pool) wireEvents() {
 	}
 	provID := p.key
 	provName := providerLabel(p.cfg)
+	p.brk.onThrottleRecovered = func(at time.Time) {
+		if p.o != nil && p.o.Events != nil {
+			_ = p.o.Events.PublishTyped(events.EventSourceThrottleRecovered, events.SourceThrottlePayload{
+				SourceID: provID, SourceName: provName, SourceKind: "provider",
+			}, events.WithCorrelation(events.Correlation{SourceID: provID}), events.WithOccurredAt(at))
+		}
+	}
 
 	p.brk.onTransition = func(prevState, curState string, backoff, outageDur time.Duration, err error) {
 		errText := ""

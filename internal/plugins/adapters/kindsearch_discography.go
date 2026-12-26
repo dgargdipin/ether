@@ -2,8 +2,6 @@ package adapters
 
 import (
 	"context"
-	"strings"
-	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
@@ -51,18 +49,6 @@ func (c *KindCatalog) storedNamedDiscography(ctx context.Context, rec pluginitem
 	return items, named.Key, discography
 }
 
-// searchName folds a name for "is this exactly what was searched": case,
-// punctuation, spacing and a leading "the" do not matter.
-func searchName(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			b.WriteRune(r)
-		case r == '&':
-			b.WriteString("and")
-		}
-	}
-	out := b.String()
-	return strings.TrimPrefix(out, "the")
+func searchName(value string) string {
+	return pluginitems.SearchContainerName(value)
 }

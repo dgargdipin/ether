@@ -224,6 +224,7 @@ func isBodyDownloadFailure(err error, bodyStarted bool, callerCtx context.Contex
 	case errors.Is(err, context.Canceled),
 		errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, errPipelineUnanswered),
+		isBodyDrainError(err),
 		errors.Is(err, errStaleReuse),
 		errors.Is(err, ErrPoolClosed),
 		errors.Is(err, ErrProviderDisabled),
@@ -272,42 +273,39 @@ func demoteUntrustedStatPools(pools []*pool) []*pool {
 }
 
 func (p *pool) verifyBodyHeader(ctx context.Context, id string, groups []string, prio core.Priority) error {
+	return p.checkBodyHeader(ctx, id, groups, prio, core.ArticlePart{})
+}
+
+func (p *pool) checkBodyHeader(ctx context.Context, id string, groups []string, prio core.Priority, want core.ArticlePart) error {
 	if core.IsBackgroundCheck(ctx) {
 		prio = core.PriorityPrefetch
 	}
-	settle, err := p.reserveBackgroundBody(ctx)
-	if err != nil {
-		return err
-	}
 	var bodyStarted bool
-	var used int64
-	defer func() { settle(used) }()
-	err = p.withConn(ctx, prio, func(c *Conn) (err error) {
-		before := c.wireBytes()
-		defer func() { used += c.wireBytes() - before }()
+	err := p.withConn(ctx, prio, false, 2, func(ctx context.Context, c *Conn) error {
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
 			if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
 				return err
 			}
 		}
-		wire := newBodyWire(c)
-		span := beginBodySpan(ctx, p, prio, false)
-		defer func() { span.end(ctx, &wire, nil, 0, err) }()
-		reader, err := c.Body(ctx, id)
-		bodyStarted = c.bodyStarted
-		if err == nil {
-			var unread int64
-			unread, err = probeBodyHeader(c, reader, p.o.MaxArticleSize, core.ArticlePart{})
-			used += unread
-		}
-		if errors.Is(err, ErrNoSuchArticle) {
-			p.bodyMisses.Add(1)
-			var pe *ProtocolError
-			if errors.As(err, &pe) && pe.Code == 451 {
-				p.bodyTakedowns.Add(1)
+		bodyStarted = false
+		return p.readCheckBody(ctx, c, func() (err error) {
+			wire := newBodyWire(c)
+			span := beginBodySpan(ctx, p, prio, false)
+			defer func() { span.end(ctx, &wire, nil, 0, err) }()
+			reader, err := c.Body(ctx, id)
+			bodyStarted = c.bodyStarted
+			if err == nil {
+				err = probeBodyHeader(c, reader, p.o.MaxArticleSize, want, core.PlaybackUsenetCheckSlot(ctx) != nil)
 			}
-		}
-		return err
+			if errors.Is(err, ErrNoSuchArticle) {
+				p.bodyMisses.Add(1)
+				var pe *ProtocolError
+				if errors.As(err, &pe) && pe.Code == 451 {
+					p.bodyTakedowns.Add(1)
+				}
+			}
+			return err
+		})
 	})
 	p.statTrust.noteBodyResult(id, err, bodyStarted, ctx)
 	if err != nil {
@@ -321,44 +319,33 @@ func (p *pool) verifyFullBody(ctx context.Context, id string, groups []string, p
 	if core.IsBackgroundCheck(ctx) {
 		prio = core.PriorityPrefetch
 	}
-	settle, err := p.reserveBackgroundBody(ctx)
-	if err != nil {
-		return err
-	}
-	var (
-		bodyStarted bool
-		rtt, took   time.Duration
-		used        int64
-	)
-	defer func() { settle(used) }()
-	err = p.withConn(ctx, prio, func(c *Conn) (err error) {
-		before := c.wireBytes()
-		defer func() { used += c.wireBytes() - before }()
+	var bodyStarted bool
+	var rtt, took time.Duration
+	err := p.withConn(ctx, prio, false, 2, func(ctx context.Context, c *Conn) error {
 		start := time.Now()
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
 			if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
 				return err
 			}
 		}
-		wire := newBodyWire(c)
-		span := beginBodySpan(ctx, p, prio, false)
-		part, err := c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize})
-		span.end(ctx, &wire, part, 0, err)
-		bodyStarted = c.bodyStarted
-		if err != nil && bodyStarted {
-			// An abandoned body's unread remainder is unknown: keep the reservation.
-			used += maxEncodedBody(p.o.MaxArticleSize)
-		}
-		rtt = c.lastRTT
-		took = time.Since(start)
-		if errors.Is(err, ErrNoSuchArticle) {
-			p.bodyMisses.Add(1)
-			var pe *ProtocolError
-			if errors.As(err, &pe) && pe.Code == 451 {
-				p.bodyTakedowns.Add(1)
+		bodyStarted = false
+		return p.readCheckBody(ctx, c, func() (err error) {
+			wire := newBodyWire(c)
+			span := beginBodySpan(ctx, p, prio, false)
+			part, err := c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize})
+			span.end(ctx, &wire, part, 0, err)
+			bodyStarted = c.bodyStarted
+			rtt = c.lastRTT
+			took = time.Since(start)
+			if errors.Is(err, ErrNoSuchArticle) {
+				p.bodyMisses.Add(1)
+				var pe *ProtocolError
+				if errors.As(err, &pe) && pe.Code == 451 {
+					p.bodyTakedowns.Add(1)
+				}
 			}
-		}
-		return err
+			return err
+		})
 	})
 	p.statTrust.noteBodyResult(id, err, bodyStarted, ctx)
 	if err != nil {

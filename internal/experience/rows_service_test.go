@@ -11,6 +11,21 @@ import (
 
 type testRowSource struct{}
 
+func TestSnapshotRowsWithoutDependencies(t *testing.T) {
+	req := frontend.RowRequest{
+		Viewer:    &core.User{ID: 1},
+		Device:    core.Device{ID: "tv"},
+		Placement: frontend.PlacementDetail,
+		Item:      core.ShowKey(1),
+	}
+	for _, s := range []*RowsService{nil, {}} {
+		rows, err := s.SnapshotRows(context.Background(), req, "vela")
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("snapshot without row dependencies: rows=%+v err=%v", rows, err)
+		}
+	}
+}
+
 func (testRowSource) Rows(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
 	return []frontend.Row{{ID: "row", Purpose: "recommendation", Entries: []frontend.RowEntry{
 		{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.MovieKey(1), Adult: true}},

@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -39,6 +41,93 @@ func byName(snaps []Snapshot, name string) (Snapshot, bool) {
 		}
 	}
 	return Snapshot{}, false
+}
+
+func TestClusterSharedRetentionSerializesPublication(t *testing.T) {
+	a, b := clusterNodes(t)
+	if store.DialectOf(a.db) != store.Postgres {
+		t.Skip("shared publication uses a PostgreSQL advisory lock")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	if err := a.Configure(ctx, Settings{IntervalHours: 24, Retain: 1, SharedDir: dir, SkipVault: true}); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := a.Create(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		_ = holder.Rollback()
+		workers.Wait()
+	}()
+	key := backupLocationLock(*a.clusterNode(), dir, true)
+	if err := store.LockKey(ctx, store.Postgres, holder, key); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan error, 2)
+	start := func(s *Service) *store.QueryStats {
+		job, stats := store.WithQueryStats(ctx)
+		stats.TrackAllStatements()
+		workers.Go(func() {
+			_, err := s.Create(job)
+			finished <- err
+		})
+		return stats
+	}
+	waitForPublisher := func(stats *store.QueryStats) {
+		t.Helper()
+		for {
+			for _, statement := range stats.Statements() {
+				if strings.Contains(statement.SQL, "pg_try_advisory_lock") {
+					return
+				}
+			}
+			select {
+			case err := <-finished:
+				t.Fatalf("publisher finished before taking the shared lock: %v", err)
+			case <-ctx.Done():
+				t.Fatalf("waiting for a publisher to take the shared lock: %v", ctx.Err())
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	waitForPublisher(start(a))
+	// The existing archive must still be present until publishing and
+	// pruning can hold the same cluster-wide lock as record reconciliation.
+	stillThere, err := listArchives(dir)
+	if err != nil || len(stillThere) != 1 || stillThere[0].Name != previous.Name {
+		t.Errorf("waiting publisher changed the existing archive: %+v, err=%v", stillThere, err)
+	}
+	waitForPublisher(start(b))
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		select {
+		case err := <-finished:
+			if err != nil {
+				t.Errorf("shared backup: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	listed, err := a.Snapshots(ctx)
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("shared backup records: %+v, err=%v", listed, err)
+	}
+	files, err := listArchives(dir)
+	if err != nil || len(files) != 1 || files[0].Name != listed[0].Name || files[0].Name == previous.Name {
+		t.Fatalf("shared backup files: %+v, want the recorded replacement %+v, err=%v", files, listed, err)
+	}
 }
 
 func TestClusterBackupsListEveryNode(t *testing.T) {
@@ -80,14 +169,25 @@ func TestClusterBackupsListEveryNode(t *testing.T) {
 		t.Fatalf("export of a's own bundle: %d", w.Code)
 	}
 
-	// A bundle removed from b's disk drops out of the list once b looks.
+	// Listing reads the published records. The node that owns the file
+	// publishes the removal during reconciliation.
 	if err := os.Remove(filepath.Join(b.dir, sb.Name)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Snapshots(ctx); err != nil {
+	list, err = b.Snapshots(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	list, _ = a.Snapshots(ctx)
+	if _, ok := byName(list, sb.Name); !ok {
+		t.Fatalf("listing reconciled a removed bundle: %+v", list)
+	}
+	if err := b.ReconcileSnapshots(ctx); err != nil {
+		t.Fatal(err)
+	}
+	list, err = a.Snapshots(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := byName(list, sb.Name); ok || len(list) != 1 {
 		t.Fatalf("removed bundle still listed: %+v", list)
 	}

@@ -13,11 +13,81 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/veladist"
 )
+
+func TestVelaLegacyGuideTuneKeepsOneBrokerSession(t *testing.T) {
+	live := newMVBrokerLiveFake()
+	var tuned []core.ClientCaps
+	live.onTune = func(_, _ string, c core.ClientCaps) { tuned = append(tuned, c) }
+	h, _ := newVelaLiveHarnessWithCapabilities(t, live, mvLiveGuideFake{}, frontendtest.Capabilities{
+		BuildFunc: func(ctx context.Context, req frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
+			c, err := (caps.Builder{}).Build(ctx, req.Device, req.Profile, req.ProtocolInfo, req.UserAgent)
+			return frontend.CapabilityResult{Client: c}, err
+		},
+	})
+	type planIdentity struct {
+		SessionID        string
+		ChannelID        string
+		SourceGeneration int
+		SeekGeneration   int
+	}
+	request := func(method, path, body string) planIdentity {
+		t.Helper()
+		r := httptest.NewRequest(method, "/vela/v0"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer tok-1")
+		r.Header.Set("X-Vela-Device-Id", "fire-tv")
+		r.Header.Set("X-Vela-Version", "0.3.21")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s %s got %d: %s", method, path, w.Code, w.Body)
+		}
+		var out planIdentity
+		target := any(&out)
+		if method == http.MethodGet {
+			target = &struct{ Plan *planIdentity }{Plan: &out}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), target); err != nil {
+			t.Fatalf("%s %s returned an invalid plan: %v", method, path, err)
+		}
+		return out
+	}
+	const client = `{"device":{"id":"fire-tv","name":"Android TV","platform":"androidtv","appVersion":"0.3.21"},` +
+		`"maxHeight":2160,"maxWidth":3840,"hls":true,` +
+		`"videoCodecs":["h264","hevc","av1","vp9","vp8","mpeg2video","mpeg4","h263"],` +
+		`"containers":["mp4","mp3","aac","m4a","m4b","flac","ogg","webm","wav"],"audioCodecs":["aac"]}`
+	// Vela 0.3.21 puts its preview marker in the body and reuses the
+	// returned plan when the viewer opens the same channel in full screen.
+	first := request(http.MethodPost, "/playback", `{"channelId":"one","idempotencyKey":"tune-first","client":`+client+`}`)
+	if first.SessionID == "" || first.ChannelID != "one" || len(tuned) != 1 || live.count() != 1 {
+		t.Fatalf("unexpected first tune: plan=%+v, tune calls=%d, active=%d", first, len(tuned), live.count())
+	}
+	c := tuned[0]
+	if !c.GuidePreview || c.MaxHeight != 2160 || c.MaxBitrateKbps != 0 || !c.SupportsVideo("hevc") || !reflect.DeepEqual(c.HLSContainers, []string{"fmp4"}) {
+		t.Fatalf("guide tune lost its preview or decoder declaration: %+v", c)
+	}
+	if got := request(http.MethodGet, "/sessions/"+first.SessionID, ""); got != first || len(tuned) != 1 || live.count() != 1 {
+		t.Fatalf("existing live plan changed: first=%+v, current=%+v, tune calls=%d, active=%d", first, got, len(tuned), live.count())
+	}
+	stop, err := json.Marshal(object{"kind": "stop", "idempotencyKey": "stop-first", "sourceGeneration": first.SourceGeneration, "seekGeneration": first.SeekGeneration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(http.MethodPost, "/sessions/"+first.SessionID+"/commands", string(stop))
+	if live.count() != 0 {
+		t.Fatalf("stopping the guide tune left %d live sessions", live.count())
+	}
+	second := request(http.MethodPost, "/playback", `{"channelId":"two","idempotencyKey":"tune-second","client":`+client+`}`)
+	if second.SessionID == "" || second.SessionID == first.SessionID || second.ChannelID != "two" || len(tuned) != 2 || !tuned[1].GuidePreview || live.count() != 1 {
+		t.Fatalf("guide channel switch: first=%+v, second=%+v, tune calls=%d, active=%d", first, second, len(tuned), live.count())
+	}
+}
 
 type livePreviewRevisionExperience struct {
 	frontendtest.Experience

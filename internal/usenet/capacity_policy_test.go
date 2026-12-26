@@ -17,32 +17,141 @@ import (
 func TestProviderCapacityPolicy(t *testing.T) {
 	t.Run("reply vocabulary", func(t *testing.T) {
 		for _, tc := range []struct {
-			provider, msg string
-			limit         bool
+			code int
+			msg  string
+			want error
 		}{
-			{"Giganews", "(remote) gn;gn1296806: max number of simultaneous connections", true},
-			{"Giganews IP", "(remote) gn;gn1296806: max number of simultaneous IP addresses reached", true},
-			{"Newshosting", "Too many connections", true},
-			{"Eweka", "Maximum number of connections exceeded", true},
-			{"UsenetServer", "Connection limit reached", true},
-			{"Frugal", "Too many simultaneous connections", true},
-			{"session", "Account ALREADY LOGGED IN", true},
-			{"session", "Account in use", true},
-			{"capacity", "Maximum sessions exceeded", true},
-			{"capacity", "Simultaneous sessions exceeded", true},
-			{"password", "Authentication failed", false},
-			{"password", "Invalid username or password", false},
-			{"sequence", "Authentication commands issued out of sequence", false},
+			{481, "Authentication failed: too many connections", ErrConnectionLimit},
+			{481, "Authentication failed: connection limit (10) reached", ErrConnectionLimit},
+			{481, "Authentication rejected: max connections exceeded", ErrConnectionLimit},
+			{481, "Login failed: account already in use", ErrConnectionLimit},
+			{481, "Too many connections for this password", ErrConnectionLimit},
+			{502, "Authentication failed: max 20 connections", ErrConnectionLimit},
+			{481, "Simultaneous connections limit reached", ErrConnectionLimit},
+			{481, "Max allowed connections reached", ErrConnectionLimit},
+			{481, "Connection slots are full", ErrConnectionLimit},
+			{481, "No more connections allowed", ErrConnectionLimit},
+			{481, "Too many active connections", ErrConnectionLimit},
+			{482, "Too many open connections", ErrConnectionLimit},
+			{481, "Too many user connections", ErrConnectionLimit},
+			{482, "No available connections", ErrConnectionLimit},
+			{481, "Already connected from another IP address", ErrConnectionLimit},
+			{481, "Multiple IP addresses not allowed", ErrConnectionLimit},
+			{481, "Maximum IP addresses reached", ErrConnectionLimit},
+			{482, "IP address limit exceeded", ErrConnectionLimit},
+			{481, "Already connected from a different IP address", ErrConnectionLimit},
+			{502, "Connection rate limit: max 10 connections", ErrConnectionLimit},
+			{502, "Throttled: connection limit (10) reached", ErrConnectionLimit},
+			{502, "Throttled: max 10 connections, retry in 60 seconds", ErrConnectionLimit},
+			{400, "Throttled: too many connections", ErrConnectionLimit},
+			{481, "Connection rate limit exceeded", ErrServiceUnavailable},
+			{502, "Connection limit (10) reached, closing connection", ErrConnectionLimit},
+			{502, "Too many connections, closing connection", ErrConnectionLimit},
+			{481, "Too many connections, closing connection", ErrConnectionLimit},
+			{481, "Authentication failed: connection limit (10) reached, closing connection", ErrConnectionLimit},
+			{481, "Account already in use, closing connection", ErrConnectionLimit},
+			{481, "Too many login attempts, retry in 60 seconds", ErrServiceUnavailable},
+			{502, "Rate limit exceeded", ErrServiceUnavailable},
+			{502, "Rate limit exceeded for this credential", ErrServiceUnavailable},
+			{481, "Authentication failed: rate limit exceeded", ErrServiceUnavailable},
+			{481, "Authentication failed, too many login attempts, retry in 60 seconds", ErrServiceUnavailable},
+			{502, "Authentication failed: throttled", ErrServiceUnavailable},
+			{481, "Too many connection attempts, retry in 60 seconds", ErrServiceUnavailable},
+			{481, "Authentication failed", ErrAuthFailed},
+			{502, "Invalid username or password", ErrAuthFailed},
+			{481, "Authentication failed, closing connection", ErrAuthFailed},
+			{481, "Authentication failed: max 3 attempts per connection", ErrAuthFailed},
+			{481, "Too many failed login attempts", ErrAuthFailed},
+			{502, "Server busy", ErrServiceUnavailable},
+			{502, "Access denied", ErrServiceUnavailable},
+			{502, "Temporarily offline", ErrServiceUnavailable},
+			{502, "", ErrServiceUnavailable},
+			{429, "Too many requests", nil},
+			{481, "max number of simultaneous connections", ErrConnectionLimit},
+			{481, "max number of simultaneous IP addresses reached", ErrConnectionLimit},
+			{481, "Too many connections", ErrConnectionLimit},
+			{481, "Maximum number of connections exceeded", ErrConnectionLimit},
+			{481, "Connection limit reached", ErrConnectionLimit},
+			{481, "Too many simultaneous connections", ErrConnectionLimit},
+			{481, "Account ALREADY LOGGED IN", ErrConnectionLimit},
+			{481, "Account in use", ErrConnectionLimit},
+			{481, "Maximum sessions exceeded", ErrConnectionLimit},
+			{481, "Simultaneous sessions exceeded", ErrConnectionLimit},
+			{481, "Invalid username or password", ErrAuthFailed},
+			{481, "Authentication commands issued out of sequence", ErrAuthFailed},
+			{482, "max number of simultaneous connections", ErrConnectionLimit},
+			{482, "max number of simultaneous IP addresses reached", ErrConnectionLimit},
+			{482, "Too many connections", ErrConnectionLimit},
+			{482, "Maximum number of connections exceeded", ErrConnectionLimit},
+			{482, "Connection limit reached", ErrConnectionLimit},
+			{482, "Too many simultaneous connections", ErrConnectionLimit},
+			{482, "Account ALREADY LOGGED IN", ErrConnectionLimit},
+			{482, "Account in use", ErrConnectionLimit},
+			{482, "Maximum sessions exceeded", ErrConnectionLimit},
+			{482, "Simultaneous sessions exceeded", ErrConnectionLimit},
+			{482, "Authentication failed", ErrAuthFailed},
+			{482, "Invalid username or password", ErrAuthFailed},
+			{482, "Authentication commands issued out of sequence", ErrAuthFailed},
+			{502, "max number of simultaneous connections", ErrConnectionLimit},
+			{502, "max number of simultaneous IP addresses reached", ErrConnectionLimit},
+			{502, "Too many connections", ErrConnectionLimit},
+			{502, "Maximum number of connections exceeded", ErrConnectionLimit},
+			{502, "Connection limit reached", ErrConnectionLimit},
+			{502, "Too many simultaneous connections", ErrConnectionLimit},
+			{502, "Account ALREADY LOGGED IN", ErrConnectionLimit},
+			{502, "Account in use", ErrConnectionLimit},
+			{502, "Maximum sessions exceeded", ErrConnectionLimit},
+			{502, "Simultaneous sessions exceeded", ErrConnectionLimit},
+			{502, "Authentication failed", ErrAuthFailed},
+			{502, "Authentication commands issued out of sequence", ErrServiceUnavailable},
+			{400, "Service temporarily unavailable", ErrServiceUnavailable},
+			{400, "Too busy", ErrServiceUnavailable},
+			{400, "Try again later", ErrServiceUnavailable},
+			{502, "maintenance", ErrServiceUnavailable},
+			{502, "disabled", ErrServiceUnavailable},
+			{502, "unavailable", ErrServiceUnavailable},
+			{502, "shutting down", ErrServiceUnavailable},
+			{502, "offline", ErrServiceUnavailable},
+			{502, "Server temporarily offline", ErrServiceUnavailable},
+			{502, "Permission denied", ErrServiceUnavailable},
+			{502, "Overloaded", ErrServiceUnavailable},
+			{502, "Too busy", ErrServiceUnavailable},
+			{502, "Account expired", ErrServiceUnavailable},
+			{502, "Credential required", ErrServiceUnavailable},
+			{502, "Maintenance: retry in 60 seconds", ErrServiceUnavailable},
+			{481, "All connections are in use", ErrConnectionLimit},
+			{481, "All 50 connections are in use", ErrConnectionLimit},
+			{481, "All available connections are in use", ErrConnectionLimit},
+			{481, "Concurrent connections exceeded", ErrConnectionLimit},
+			{481, "Connections exceeded", ErrConnectionLimit},
+			{481, "Connection slots full", ErrConnectionLimit},
+			{481, "No connections available", ErrConnectionLimit},
+			{481, "Connection quota exceeded", ErrConnectionLimit},
+			{481, "User already in use", ErrConnectionLimit},
+			{481, "Login in use", ErrConnectionLimit},
+			{481, "Too many logins", ErrConnectionLimit},
+			{481, "Too many users", ErrConnectionLimit},
+			{481, "Too many clients", ErrConnectionLimit},
+			{481, "Max logins exceeded", ErrConnectionLimit},
+			{481, "Max connections exceeded for username/password", ErrConnectionLimit},
+			{481, "Authentication failed: max number of simultaneous IP addresses reached", ErrConnectionLimit},
+			{481, "Connections limit reached", ErrConnectionLimit},
+			{481, "Max active connections", ErrConnectionLimit},
+			{481, "Max user connections", ErrConnectionLimit},
+			{481, "You have reached your limit of simultaneous connections", ErrConnectionLimit},
+			{481, "Connection quota reached", ErrConnectionLimit},
+			{481, "Too many IP addresses", ErrConnectionLimit},
+			{482, "Already connected from another IP address", ErrConnectionLimit},
+			{502, "Service unavailable: too many connections", ErrConnectionLimit},
+			{400, "Service temporarily unavailable - connection limit (20) reached", ErrConnectionLimit},
+			{502, "Maintenance: too many connections", ErrConnectionLimit},
+			{481, "Retry in 60 seconds", ErrServiceUnavailable},
+			{481, "Too many connection attempts", ErrServiceUnavailable},
+			{502, "Connection closed", ErrServiceUnavailable},
 		} {
-			for _, code := range []int{481, 482, 502} {
-				err := &ProtocolError{Cmd: "AUTHINFO PASS", Code: code, Msg: tc.msg}
-				if errors.Is(err, ErrConnectionLimit) != tc.limit {
-					t.Errorf("%s %v: wrong capacity classification", tc.provider, err)
-				}
-				wantAuth := !tc.limit && code != 502
-				if errors.Is(err, ErrAuthFailed) != wantAuth {
-					t.Errorf("%s %v: wrong credential classification", tc.provider, err)
-				}
+			err := &ProtocolError{Cmd: "AUTHINFO PASS", Code: tc.code, Msg: tc.msg}
+			if got := err.Unwrap(); got != tc.want {
+				t.Errorf("%v: got %v, want %v", err, got, tc.want)
 			}
 		}
 	})
@@ -50,7 +159,7 @@ func TestProviderCapacityPolicy(t *testing.T) {
 		s := nntptest.Start(t, nntptest.Options{Username: "user", Password: "pass"})
 		s.SetFault(func(cmd, arg string) nntptest.Fault {
 			if cmd == "AUTHINFO" && arg == "PASS pass" {
-				return nntptest.Fault{Code: 481, Text: "(remote) gn;gn1296806: max number of simultaneous IP addresses reached"}
+				return nntptest.Fault{Code: 481, Text: "max number of simultaneous IP addresses reached"}
 			}
 			return nntptest.Fault{}
 		})
@@ -73,7 +182,7 @@ func TestProviderCapacityPolicy(t *testing.T) {
 		s := nntptest.Start(t, nntptest.Options{Username: "user", Password: "pass"})
 		s.SetFault(func(cmd, arg string) nntptest.Fault {
 			if cmd == "AUTHINFO" && arg == "PASS pass" {
-				return nntptest.Fault{Code: 481, Text: "(remote) gn;gn1296806: max number of simultaneous connections"}
+				return nntptest.Fault{Code: 481, Text: "max number of simultaneous connections"}
 			}
 			return nntptest.Fault{}
 		})
@@ -104,7 +213,7 @@ func TestProviderCapacityPolicy(t *testing.T) {
 		}
 		s.SetFault(func(cmd, arg string) nntptest.Fault {
 			if cmd == "AUTHINFO" && arg == "PASS pass" {
-				return nntptest.Fault{Code: 481, Text: "(remote) gn;gn1296806: max number of simultaneous connections"}
+				return nntptest.Fault{Code: 481, Text: "max number of simultaneous connections"}
 			}
 			return nntptest.Fault{}
 		})

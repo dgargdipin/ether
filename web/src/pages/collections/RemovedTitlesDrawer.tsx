@@ -36,7 +36,7 @@ export function RemovedTitlesDrawer({
         <p>{t("No removed titles")}</p>
       )}
       {keys.length > PAGE_SIZE ? (
-        <div className="mt-3 flex justify-between">
+        <div className="mt-3 flex flex-wrap justify-between gap-2">
           <Button
             variant="outline"
             size="sm"
@@ -71,7 +71,7 @@ function RemovedTitle({
   const title = useTitle(titleKey);
   return (
     <li className="flex items-center justify-between gap-2 py-2">
-      <span>{title?.title ?? titleKey}</span>
+      <span className="min-w-0 flex-1 break-words">{title?.title ?? titleKey}</span>
       <Button size="sm" variant="outline" disabled={disabled} onClick={onRestore}>
         {t("Restore")}
       </Button>

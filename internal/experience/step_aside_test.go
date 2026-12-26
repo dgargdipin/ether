@@ -158,7 +158,6 @@ func (f *stepAsideFixture) buildStepAside() *StepAside {
 		IndexedShows: func() (map[core.RatingKey]struct{}, uint64) {
 			return map[core.RatingKey]struct{}{f.fullShow.Key: {}}, 1
 		},
-		State:    f.state,
 		Sessions: func() []*core.PlaySession { return f.sessions },
 	})
 }
@@ -325,15 +324,16 @@ func TestStepAsideMoviesAndFullShowsHiddenOnPlex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := slices.Sorted(slices.Values(titleKeys(searchRes.Page.Items))), []core.RatingKey{f.heldMovie.Key, f.freeMovie.Key, f.fullShow.Key, f.partialShow.Key}; !slices.Equal(got, want) {
+	if got, want := slices.Sorted(slices.Values(titleKeys(searchRes.Page.Items))), []core.RatingKey{f.freeMovie.Key, f.partialShow.Key}; !slices.Equal(got, want) {
 		t.Fatalf("plex search = %v, want %v", got, want)
 	}
 
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.heldMovie.Key}); err != nil {
-		t.Fatalf("held movie Item err = %v, want nil", err)
+	// Direct lookups step aside too: no live session protects these titles.
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.heldMovie.Key}); err == nil {
+		t.Fatal("held movie Item succeeded, want not found")
 	}
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.fullShow.Key}); err != nil {
-		t.Fatalf("fully held show Item err = %v, want nil", err)
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.fullShow.Key}); err == nil {
+		t.Fatal("fully held show Item succeeded, want not found")
 	}
 
 	recentMovies, _, err := RecentlyAdded(ctx, viewer, core.TypeMovie, 10, plexVis, func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
@@ -470,7 +470,7 @@ func TestStepAsideJellyfinUnaffected(t *testing.T) {
 	}
 }
 
-func TestStepAsideInProgressTitleRemainsVisibleAndPlayable(t *testing.T) {
+func TestStepAsideOnlyALiveSessionKeepsItsTitle(t *testing.T) {
 	f := newStepAsideFixture()
 	resumingViewer := &core.User{ID: 1, Username: "alex"}
 	liveSessionViewer := &core.User{ID: 2, Username: "sam"}
@@ -490,8 +490,8 @@ func TestStepAsideInProgressTitleRemainsVisibleAndPlayable(t *testing.T) {
 	plexSvc, plexVis := f.buildService(t, "plex", sa)
 	ctx := context.Background()
 
-	// Viewer 1: heldMovie and fullS1E1 stay in Continue Watching and remain openable/playable,
-	// along with fullS1E1's parent season and show.
+	// Progress alone protects nothing: both titles leave Continue Watching
+	// and step aside on direct lookups.
 	cont := Continue{
 		State:   f.state,
 		Now:     func() time.Time { return f.now },
@@ -509,34 +509,27 @@ func TestStepAsideInProgressTitleRemainsVisibleAndPlayable(t *testing.T) {
 		SectionAllowed:     func(*core.User, core.MediaType) bool { return true },
 	}
 	deck, _ := cont.InProgress(ctx, resumingViewer, "", 10)
-	if got, want := titleKeys(deck), []core.RatingKey{f.fullS1E1.Key, f.heldMovie.Key}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("resuming viewer Continue = %v, want %v", got, want)
+	if got := titleKeys(deck); len(got) != 0 {
+		t.Fatalf("resuming viewer Continue = %v, want none", got)
 	}
-
 	for _, key := range []core.RatingKey{f.heldMovie.Key, f.fullShow.Key, f.fullS1.Key, f.fullS1E1.Key} {
-		if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: resumingViewer, Key: key}); err != nil {
-			t.Fatalf("resuming viewer Item(%v) err = %v, want nil", key, err)
+		if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: resumingViewer, Key: key}); err == nil {
+			t.Fatalf("resuming viewer Item(%v) succeeded, want not found", key)
 		}
 	}
-	s1Eps, err := plexSvc.Children(ctx, resumingViewer, core.Device{}, f.fullS1.Key, frontend.ItemQuery{Limit: 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The whole season remains visible for the viewer resuming the show.
-	if got, want := titleKeys(s1Eps.Items), []core.RatingKey{f.fullS1E1.Key, f.fullS1E2.Key}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("resuming viewer season children = %v, want %v", got, want)
-	}
 
-	// Viewer 2 (active PlaySession on Ether): heldMovie remains openable/playable.
+	// Viewer 2's live session keeps heldMovie, and only heldMovie.
 	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: liveSessionViewer, Key: f.heldMovie.Key}); err != nil {
 		t.Fatalf("live session viewer Item(heldMovie) err = %v, want nil", err)
 	}
-
-	// Viewer 3 can open both titles by key without prior playback on Ether.
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: idleViewer, Key: f.heldMovie.Key}); err != nil {
-		t.Fatalf("idle viewer Item(heldMovie) err = %v, want nil", err)
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: liveSessionViewer, Key: f.fullShow.Key}); err == nil {
+		t.Fatal("live session viewer Item(fullShow) succeeded, want not found")
 	}
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: idleViewer, Key: f.fullShow.Key}); err != nil {
-		t.Fatalf("idle viewer Item(fullShow) err = %v, want nil", err)
+
+	// Viewer 3 has neither progress nor a session.
+	for _, key := range []core.RatingKey{f.heldMovie.Key, f.fullShow.Key} {
+		if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: idleViewer, Key: key}); err == nil {
+			t.Fatalf("idle viewer Item(%v) succeeded, want not found", key)
+		}
 	}
 }

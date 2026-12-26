@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // TorrentResolver fills a torrent release's info hash and magnet (by
@@ -161,6 +162,11 @@ func (x *Indexer) MayHaveLocalFile(ctx context.Context, req core.SearchRequest) 
 }
 
 func (x *Indexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	// Keep reads inventory once across searches. Skip playback cache probes,
+	// list warmups and follow-up pack queries. The resolver owns FinishSearch.
+	if core.KeptBackground(ctx) && core.IndexerPurpose(ctx) == core.IndexerPurposeKeep {
+		return x.inner.Search(ctx, req)
+	}
 	return x.SearchWith(ctx, req, nil)
 }
 
@@ -302,8 +308,31 @@ func (x *Indexer) warmAccountLists(ctx context.Context, req core.SearchRequest) 
 	if !shadowed(ctx, lane.SiteListWarm, lane.ListWarm, lane.CacheChecked, warm) {
 		return
 	}
-	for _, e := range x.svc.active() {
-		if finder, ok := e.p.(backgroundTorrentFinder); ok && e.blocked(x.svc.now()) == nil {
+	entries := x.svc.active()
+	play := explicitPlay(ctx) && core.IndexerPurpose(ctx) == core.IndexerPurposePlayback
+	foreground := 0
+	for _, e := range entries {
+		now := x.svc.now()
+		if e.blocked(now) != nil {
+			continue
+		}
+		if play && foreground < 2 {
+			switch p := e.p.(type) {
+			case *realDebrid:
+				// The normal Find joins this account's recent page. Only
+				// Find knows the hash and whether a full scan is needed.
+				p.warmRecentForPlay(ctx, e)
+				foreground++
+				continue
+			case *torBox:
+				if len(entries) > 1 {
+					p.list.warmForPlay(ctx, e, p.opts.Now(), p.loadList)
+					foreground++
+					continue
+				}
+			}
+		}
+		if finder, ok := e.p.(backgroundTorrentFinder); ok {
 			finder.findBackground(ctx, "")
 		}
 	}
@@ -448,7 +477,7 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			break
 		}
 	}
-	if enabled && !anyCached && !hasPack && len(torrents) > 0 && shadowed(ctx, lane.SiteSeasonPack, lane.SeasonPacks, lane.CacheChecked, !core.SpeculativeIndexerWork(ctx)) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
+	if enabled && !anyCached && !hasPack && len(torrents) > 0 && (core.CompleteDetailSearch(ctx) || shadowed(ctx, lane.SiteSeasonPack, lane.SeasonPacks, lane.CacheChecked, !core.SpeculativeIndexerWork(ctx))) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
 		packCached, packs := x.searchSeasonPacks(ctx, req)
 		for h, ok := range packCached {
 			if ok {
@@ -803,6 +832,9 @@ func WithOriginalUsenetCheck(ctx context.Context, check func(context.Context, co
 // payload of the release's main video file (or the wanted episode of a
 // season pack); for anything else, the inner indexer's NZB.
 func (x *Indexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
+	if r.ExecutablePayload || releaseparse.HasExecutableName(r) {
+		return nil, core.ErrNotMediaFile
+	}
 	if r.Protocol == core.ProtocolHTTP {
 		return x.svc.DirectPayload(ctx, r)
 	}
@@ -859,7 +891,7 @@ func (x *Indexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 // SourceCooldown checks account admission without fetching a release.
 func (x *Indexer) SourceCooldown(ctx context.Context, r core.Release) error {
 	if r.Protocol == core.ProtocolTorrent {
-		return allAccountsCoolingDown(x.svc.active())
+		return allAccountsCoolingDown(ctx, x.svc.active())
 	}
 	if inspector, ok := x.inner.(interface {
 		SourceCooldown(context.Context, core.Release) error
@@ -879,11 +911,14 @@ func (x *Indexer) fetchTorrentOnce(ctx context.Context, r core.Release) (data []
 				"descriptor", descriptor, "provider", provider, "took", time.Since(started), "success", err == nil)
 		}
 	}()
+	if err := x.svc.UnreachableRelease(r); err != nil {
+		return nil, err
+	}
 	if p, ok := x.svc.reusablePayload(ctx, r); ok {
 		reused = true
 		return p.Encode(), nil
 	}
-	if err := allAccountsCoolingDown(x.svc.active()); err != nil {
+	if err := allAccountsCoolingDown(ctx, x.svc.active()); err != nil {
 		return nil, err
 	}
 	if r.InfoHash == "" {

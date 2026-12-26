@@ -10,10 +10,14 @@ import (
 // so the caller can choose a protocol-specific default or reject the request.
 func Order(value string) (core.SortOrder, bool) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "sortname", "name", "title":
+	case "sortname", "name", "title", "seriessortname":
 		return core.SortTitle, true
-	case "datecreated", "dateadded":
+	case "datecreated", "dateadded", "datelastcontentadded":
+		// Series "added" is their latest aired episode, which is what
+		// DateLastContentAdded orders show libraries by.
 		return core.SortAdded, true
+	case "officialrating":
+		return core.SortContentRating, true
 	case "premieredate", "productionyear":
 		return core.SortReleased, true
 	case "communityrating", "criticrating":

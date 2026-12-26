@@ -34,16 +34,9 @@ const (
 	maxVersionPrechecksPerTitle = maxVersionPrechecks + 1
 	// maxVersionPrecheckEntries bounds the table across titles and viewers.
 	maxVersionPrecheckEntries = 64
-	// versionPrecheckSearchStart is how long a pre-check waits for the
-	// detail page's release search to start before it gives up.
-	versionPrecheckSearchStart = 3 * time.Second
-	// versionPrecheckSearchWait bounds a pre-check's whole wait for the
-	// title's release search, including a search that starts after a
-	// partial answer (the detail page's own refill).
+	// versionPrecheckSearchWait bounds the background watch of an active
+	// search or the cache refill requested by the precheck.
 	versionPrecheckSearchWait = 30 * time.Second
-	// maxVersionPrecheckSearchRounds bounds the searches one pre-check
-	// follows: the first answer, then the next search of the title.
-	maxVersionPrecheckSearchRounds = 3
 )
 
 type versionPrecheckKey struct {
@@ -71,8 +64,8 @@ type versionPrecheckState struct {
 // filling). offer, when set, is the release the viewer's menu showed for that
 // pick. Only Usenet releases whose health is not already known are checked,
 // at most limit of them (capped at maxVersionPrechecks). It never starts an
-// indexer search: it waits for the search the detail page started, then uses
-// its final answer (precheckVersionSlots). It returns the number of checks started and does not
+// live indexer search. It can use a running search or request a cache-only
+// refill. It returns the number of checks started and does not
 // wait for them. A pick it does not check is logged with the reason.
 func (s *Service) PrecheckVersions(ctx context.Context, req core.ResolveRequest, selector string, offer core.Release, limit int) int {
 	if s == nil || s.health == nil || req.Title == nil || req.Title.Key.IsPluginKey() || ctx.Err() != nil {
@@ -146,57 +139,51 @@ func (s *Service) PrecheckVersions(ctx context.Context, req core.ResolveRequest,
 	return n
 }
 
-// precheckVersionSlots returns req's version slots from the title's release
-// search. It never starts a search. A running search is followed to its end,
-// as before. When the answer it gives is partial and leaves the pick's slot
-// empty (a Play that handed off early and was canceled, or no answer yet),
-// it waits for the title's next search, such as the detail page's own
-// refill, and reads that one: at most maxVersionPrecheckSearchRounds
-// searches within versionPrecheckSearchWait. Callers run it in the
-// background; no page or Play waits on it.
+// precheckVersionSlots follows the current search, then uses the same
+// cache-only refill flight as the detail page if the search leaves the
+// slot empty. A cold title can request that refill immediately.
 func (s *Service) precheckVersionSlots(ctx context.Context, req core.ResolveRequest, selector string) ([]core.ReleaseVariant, error) {
 	key := searchCacheKey(s.titleSearchRequest(req.Title))
-	complete := func() bool {
-		entry, ok := s.searchEntry(key)
-		return ok && entry.completeForVersionSlots()
+	active := s.activeLiveSearch(key) != nil
+	begin := time.Now()
+	waitCtx, cancel := context.WithTimeout(ctx, versionPrecheckSearchWait)
+	defer cancel()
+	var final []core.ReleaseVariant
+	watch := func(refill <-chan struct{}) error {
+		err := s.WatchVersionSlots(waitCtx, req, core.MaxVariants, refill, func(vs []core.ReleaseVariant) {
+			final = vs
+		})
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if waitCtx.Err() != nil {
+			return nil // Keep slots already received within the budget.
+		}
+		return err
 	}
-	filled := func(vs []core.ReleaseVariant) int {
+	filled := func() int {
 		n := 0
-		for _, v := range vs {
+		for _, v := range final {
 			if filledVersionSlot(v, selector) {
 				n++
 			}
 		}
 		return n
 	}
-	begin := time.Now()
-	waited := !complete()
-	waitCtx, cancel := context.WithTimeout(ctx, versionPrecheckSearchWait)
-	defer cancel()
-	var final []core.ReleaseVariant
-	rounds := 0
-	for rounds < maxVersionPrecheckSearchRounds {
-		rounds++
-		started := make(chan struct{})
-		timer := time.AfterFunc(versionPrecheckSearchStart, func() { close(started) })
-		err := s.WatchVersionSlots(waitCtx, req, core.MaxVariants, started, func(vs []core.ReleaseVariant) {
-			final = vs
-		})
-		timer.Stop()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if err != nil || filled(final) > 0 || complete() {
-			break // err: the wait's bound passed; use what the search gave
-		}
-		if rounds > 1 && s.activeLiveSearch(key) == nil {
-			break // no other search started for the title
+
+	if err := watch(nil); err != nil {
+		return nil, err
+	}
+	var refill <-chan struct{}
+	if entry, cached := s.searchEntry(key); (!cached || !entry.completeForVersionSlots()) && filled() == 0 && waitCtx.Err() == nil {
+		refill = s.startSearchRefill(req.Title, s.cachedSearchRequest(req.Title), core.IndexerPurposeDetail)
+		if err := watch(refill); err != nil {
+			return nil, err
 		}
 	}
-	if waited {
+	if active || refill != nil {
 		s.logger().Info("picked version warm waited for search", "title_key", req.Title.Key,
-			"waited_ms", time.Since(begin).Milliseconds(), "searches", rounds, "complete", complete(),
-			"slots", len(final), "filled", filled(final))
+			"waited_ms", time.Since(begin).Milliseconds(), "slots", len(final), "filled", filled())
 	}
 	return final, nil
 }
@@ -285,7 +272,7 @@ func (s *Service) startVersionPrecheck(title *core.Title, rel core.Release) bool
 	s.bgWG.Add(1)
 	s.bgMu.Unlock()
 	ctx := core.WithIndexerPurpose(core.WithSpeculativeGrabs(core.WithUnattendedSearch(s.bgCtx)), core.IndexerPurposeWarmup)
-	ctx = context.WithValue(ctx, observationTitleKey{}, title)
+	ctx = context.WithValue(core.WithFetchTitle(ctx, title), observationTitleKey{}, title)
 	ctx = context.WithValue(ctx, speculativeHealthKey{}, true)
 	var owner candidateChecks // the table owns it; cancelled on expiry, eviction or Close
 	check := owner.start(ctx, s, rel)
@@ -305,12 +292,18 @@ func (s *Service) startVersionPrecheck(title *core.Title, rel core.Release) bool
 }
 
 func (s *Service) clearVersionPrechecks() {
+	s.invalidateVersionPrechecks(0)
+}
+
+func (s *Service) invalidateVersionPrechecks(title core.RatingKey) {
 	st := &s.versionPrechecks
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	for k, e := range st.entries {
-		e.check.cancel()
-		delete(st.entries, k)
+		if title == 0 || k.title == title {
+			e.check.cancel()
+			delete(st.entries, k)
+		}
 	}
 }
 

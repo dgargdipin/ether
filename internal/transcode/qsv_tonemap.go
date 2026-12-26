@@ -39,6 +39,7 @@ type qsvToneMapKey struct {
 	opencl  bool
 	d3d11   bool
 	upload  bool
+	height  int
 }
 
 // qsvToneMapGraph builds the QSV hardware HDR-to-SDR input and filter arguments
@@ -177,8 +178,12 @@ type qsvToneMapCache struct {
 }
 
 func (k qsvToneMapKey) capabilityKey() decodeKey {
-	return decodeKey{operation: "hdr-to-sdr", accel: AccelQSV, device: k.device,
+	key := decodeKey{operation: "hdr-to-sdr", accel: AccelQSV, device: k.device,
 		codec: k.encoder, variant: fmt.Sprintf("vpp=%t,opencl=%t,d3d11=%t,upload=%t", k.vpp, k.opencl, k.d3d11, k.upload)}
+	if k.height != 0 {
+		key.variant += fmt.Sprintf(":%dp", k.height)
+	}
+	return key
 }
 
 func (c *qsvToneMapCache) status(hw core.HWAccel, f features) (bool, bool) {
@@ -188,11 +193,29 @@ func (c *qsvToneMapCache) status(hw core.HWAccel, f features) (bool, bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	supported, known := c.results[k.capabilityKey()]
+	legacy := k.capabilityKey()
+	if c.nonblocking {
+		k.height = 1080
+		if supported, known := c.results[k.capabilityKey()]; known {
+			return supported, true
+		}
+	}
+	supported, known := c.results[legacy]
 	return supported, known
 }
 
 func (c *qsvToneMapCache) method(hw core.HWAccel, f features, wait bool) qsvToneMapMethod {
+	return c.methodAt(hw, f, wait, 1080)
+}
+
+func qsvToneMethodAt(f features, hw core.HWAccel, wait bool, height int) qsvToneMapMethod {
+	if sized, ok := f.qsvToneMap.(*qsvToneMapCache); ok {
+		return sized.methodAt(hw, f, wait, height)
+	}
+	return f.qsvToneMap.method(hw, f, wait)
+}
+
+func (c *qsvToneMapCache) methodAt(hw core.HWAccel, f features, wait bool, height int) qsvToneMapMethod {
 	k, ok := sourceQSVToneMapKey(hw, f)
 	if ok && (k.opencl || k.upload) && !f.canOpenCLToneMap() {
 		k, ok = sourceQSVToneMapKey(hw, f)
@@ -204,8 +227,12 @@ func (c *qsvToneMapCache) method(hw core.HWAccel, f features, wait bool) qsvTone
 	if wait {
 		budget = qsvToneMapAdmissionBudget
 	}
-	supported, reason := c.request(k.capabilityKey(), func() (bool, string) {
-		method, reason := c.probe(k)
+	legacy := k.capabilityKey()
+	if c.nonblocking {
+		k.height = capabilitySampleHeight(height)
+	}
+	supported, reason := c.requestWithLegacy(k.capabilityKey(), legacy, func(ctx context.Context) (bool, string) {
+		method, reason := c.probe(ctx, k)
 		return method != qsvToneMapNone, reason
 	}, budget)
 	if !supported {
@@ -214,7 +241,7 @@ func (c *qsvToneMapCache) method(hw core.HWAccel, f features, wait bool) qsvTone
 	return qsvToneMapMethod(capabilityMethod(reason))
 }
 
-func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
+func (c *qsvToneMapCache) probe(ctx context.Context, k qsvToneMapKey) (qsvToneMapMethod, string) {
 	sampleEnc := ""
 	switch {
 	case c.encoders["libx265"]:
@@ -231,7 +258,7 @@ func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
 	}
 	defer os.RemoveAll(dir)
 
-	ctx, cancel := context.WithTimeout(c.ctx, qsvToneMapProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, qsvToneMapProbeTimeout)
 	defer cancel()
 
 	runFFmpeg := func(args []string) (string, bool) {
@@ -256,7 +283,12 @@ func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
 	}
 
 	sample := filepath.Join(dir, "sample-hdr10.mkv")
-	srcFilter := "color=c=gray:size=160x90:rate=4:duration=1,format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+	width, height, rate := 160, 90, 4
+	if k.height != 0 {
+		width, height = k.height*16/9, k.height
+		rate = 2
+	}
+	srcFilter := fmt.Sprintf("color=c=gray:size=%dx%d:rate=%d:duration=1,format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc", width, height, rate)
 	sampleArgs := []string{"-f", "lavfi", "-i", srcFilter, "-an"}
 	if sampleEnc == "libx265" {
 		sampleArgs = append(sampleArgs,
@@ -304,7 +336,7 @@ func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
 
 	var failures []string
 	for _, candidate := range candidates {
-		input, filters, ok := qsvToneMapGraph(candidate, k.device, 160, 90)
+		input, filters, ok := qsvToneMapGraph(candidate, k.device, width, height)
 		if !ok {
 			continue
 		}

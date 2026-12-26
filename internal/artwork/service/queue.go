@@ -16,6 +16,8 @@ type Queue struct {
 
 	mu      sync.Mutex
 	pending map[string]bool // queued or running
+	// idle is open while a job is queued or running (Idle).
+	idle chan struct{}
 }
 
 type bgJob struct {
@@ -46,6 +48,9 @@ func (q *Queue) Submit(key string, run func(ctx context.Context)) bool {
 		return false
 	}
 	q.pending[key] = true
+	if q.idle == nil {
+		q.idle = make(chan struct{})
+	}
 	q.mu.Unlock()
 	select {
 	case q.jobs <- bgJob{key: key, run: run}:
@@ -75,5 +80,20 @@ func (q *Queue) worker(wg *sync.WaitGroup) {
 func (q *Queue) done(key string) {
 	q.mu.Lock()
 	delete(q.pending, key)
+	if len(q.pending) == 0 && q.idle != nil {
+		close(q.idle)
+		q.idle = nil
+	}
 	q.mu.Unlock()
+}
+
+// Idle returns nil when no job is queued or running, or a signal closed
+// when the last one finishes.
+func (q *Queue) Idle() <-chan struct{} {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.idle
 }

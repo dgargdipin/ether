@@ -45,15 +45,17 @@ export function Kpi({
           <div
             className={cn(
               "text-xs font-semibold uppercase tracking-wider text-fg-subtle",
-              wrap ? "hyphens-auto wrap-normal" : "truncate",
+              wrap ? "break-words" : "truncate",
             )}
           >
             {label}
           </div>
           <div
             className={cn(
-              "mt-3 text-2xl font-semibold tabular-nums text-fg",
-              wrap ? "hyphens-auto wrap-normal" : "truncate",
+              "mt-3 font-semibold tabular-nums text-fg",
+              wrap
+                ? "text-lg leading-tight break-words sm:text-2xl sm:leading-none"
+                : "truncate text-2xl",
             )}
           >
             {value}

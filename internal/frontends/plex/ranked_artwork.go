@@ -10,11 +10,14 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rankedstyle"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 // Carry the row's rank presentation when Plex refreshes a hub by its item links.
 const rankedShelfParam = "etherRanked"
+
+const rankedStyleParam = rankedstyle.QueryParam
 
 func shelfRanked(query url.Values, sourceRanked bool) bool {
 	switch query.Get(rankedShelfParam) {
@@ -69,7 +72,11 @@ func rankedMetadataOffset(pr *Request, items []model.Metadata, offset int, wide 
 	coverArt := wide && rankedCoverArt(pr)
 	for n := range items {
 		m := &items[n]
-		q := url.Values{"ranked": {strconv.Itoa(offset + n + 1)}, "rv": {heroPosterURL(*m)}}
+		q := url.Values{
+			"ranked":         {strconv.Itoa(offset + n + 1)},
+			"rv":             {heroPosterURL(*m)},
+			rankedStyleParam: {rankedstyle.Version},
+		}
 		portrait := "/library/metadata/" + m.RatingKey + "/thumb?" + q.Encode()
 		m.Thumb = portrait
 		images := make([]model.Image, 0, len(m.Image)+2)
@@ -108,6 +115,9 @@ func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key 
 		writeHTTPError(w, 404)
 		return true
 	}
+	if !wide {
+		r = r.WithContext(portraitPhotoCanvas(r))
+	}
 	width := min(4000, photoCanvasWidth(r, wide))
 	if width == 0 && !wide {
 		width = unsizedImageWidth(r, "poster", 500)
@@ -144,14 +154,18 @@ func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key 
 		}
 	}
 	source := frontend.ArtworkTransform{}
-	if width > 500 {
+	sourceCtx := r.Context()
+	if !wide && width > 0 {
+		sourceCtx = kitimages.WithPosterRenderSource(sourceCtx)
+		source = frontend.ArtworkTransform{Width: kitimages.PortraitCanvasWidth(sourceCtx, width)}
+	} else if width > 500 {
 		source = frontend.ArtworkTransform{Width: kitimages.PosterWidthBucket(width), Fit: true}
 	}
 	for _, img := range images {
 		if img.Kind != frontend.ImagePoster {
 			continue
 		}
-		data, _, err := art.Read(r.Context(), req, img, source)
+		data, _, err := art.Read(sourceCtx, req, img, source)
 		if err != nil {
 			continue
 		}
@@ -194,20 +208,15 @@ func rankedDisplayImageMeta(pr *Request, items []model.Metadata, wide bool) *mod
 }
 
 func paintRankedCollection(pr *Request, mc *model.MediaContainer, offset int, wide bool) {
-	if offset >= frontend.RankedRowSize {
-		mc.Metadata = nil
-	} else {
-		mc.Metadata = mc.Metadata[:min(len(mc.Metadata), frontend.RankedRowSize-offset)]
+	// The Home preview and its numbered artwork stop at ten. The collection
+	// or hub has already paged its full membership and set the wire total.
+	if offset < 0 || offset >= frontend.RankedRowSize || plainRankedArtwork(pr) {
+		return
 	}
-	if !plainRankedArtwork(pr) && rankedMetadataOffset(pr, mc.Metadata, offset, wide) {
-		mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata, wide)
+	ranked := mc.Metadata[:min(len(mc.Metadata), frontend.RankedRowSize-offset)]
+	if rankedMetadataOffset(pr, ranked, offset, wide) {
+		mc.Meta = rankedDisplayImageMeta(pr, ranked, wide)
 	}
-	total := frontend.RankedRowSize
-	if mc.TotalSize != nil {
-		total = min(total, *mc.TotalSize)
-	}
-	mc.Size = len(mc.Metadata)
-	mc.SetPage(min(offset, total), total)
 }
 
 // serveRankedPlaceholder preserves the existing upcoming-collection artwork
@@ -234,13 +243,21 @@ func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	var data []byte
-	if title.PosterPath != "" && s.svc().images != nil {
-		image, err := s.svc().images.Get(r.Context(), s.svc().imageURL(title.PosterPath, tmdbSize(kitimages.PosterWidthBucket(width))), s.now())
+	if original.Query().Get("studio") != "" {
+		data, _, _ = s.renderPlaceholderStudio(r, title, width)
+	}
+	if len(data) == 0 && title.PosterPath != "" && s.svc().images != nil {
+		sourceCtx, sourceWidth := r.Context(), kitimages.PosterWidthBucket(width)
+		if !wide {
+			sourceCtx = kitimages.WithPosterRenderSource(sourceCtx)
+			sourceWidth = kitimages.PortraitCanvasWidth(sourceCtx, sourceWidth)
+		}
+		image, err := s.svc().images.Get(sourceCtx, s.svc().imageURL(title.PosterPath, tmdbSize(sourceWidth)), s.now())
 		if err != nil {
 			return false
 		}
 		data = image.Data
-	} else {
+	} else if len(data) == 0 {
 		generated, _, ok, err := frontend.RenderTitlePoster(r.Context(), s.svc().generatedPosters, title, kitimages.PosterWidthBucket(width))
 		if err != nil || !ok {
 			return false

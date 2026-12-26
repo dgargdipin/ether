@@ -191,9 +191,13 @@ func (a *App) adapterStreamURLOptions(issuer *frontendadapter.TicketIssuer) func
 		if issuer == nil {
 			return "", plugins.ErrUnavailable
 		}
-		ref, _, _, err := a.adapterItemAccess(ctx, pluginID, viewerID, itemRef, opts.PartIndex)
+		ref, _, libID, err := a.adapterItemAccess(ctx, pluginID, viewerID, itemRef, opts.PartIndex)
 		if err != nil {
 			return "", err
+		}
+		kind, err := a.pluginsRT.pluginitems.GetKindByLibrary(ctx, libID)
+		if err != nil || kind.Decl.MetadataOnly {
+			return "", core.ErrNotFound
 		}
 		adapterKey, _ := plugins.AdapterKeyFromContext(ctx)
 		grant := frontendadapter.StreamGrant{
@@ -205,6 +209,7 @@ func (a *App) adapterStreamURLOptions(issuer *frontendadapter.TicketIssuer) func
 			Source:     opts.Source,
 			Fallback:   opts.Fallback,
 			Wait:       frontendadapter.DownloadWait(opts.Wait),
+			DeviceName: opts.DeviceName,
 		}
 		u, err := a.adapterTicketURL(issuer, grant)
 		if err != nil || !opts.Absolute {
@@ -391,7 +396,7 @@ func (a *App) adapterKindVisibleIDs(ctx context.Context, pluginID, kindKey strin
 	allowed := make(map[string]bool, len(loaded))
 	for _, it := range loaded {
 		t := pluginitems.Project(it, rec.Decl, lib.Present)
-		if a.safety.PolicyAllowed(viewer, &t) {
+		if a.safety.PolicyAllowedContext(ctx, viewer, &t) {
 			allowed[it.ID] = true
 		}
 	}
@@ -468,17 +473,25 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			noTotal, cheapTotal = false, false
 		}
 		items := a.pluginsRT.pluginitems
+		if viewer.IsOwner && q.Cursor == "" && q.ParentID == "" && q.Query == "" && a.pluginsRT.kindCatalog != nil {
+			a.pluginsRT.kindCatalog.QueueLibraryOpen(ctx, lib)
+		}
 		policy, err := items.LibraryPolicy(ctx, lib)
 		if err != nil {
 			return core.KindPage{}, err
 		}
 		filterSafety := a.viewerHasPluginContentFilter(viewer)
-		var kindRec pluginitems.KindRecord
-		if filterSafety {
-			kindRec, err = items.GetKindByLibrary(ctx, lib.ID)
-			if err != nil {
-				return core.KindPage{}, err
+		kindRec, err := items.GetKindByLibrary(ctx, lib.ID)
+		if err != nil {
+			return core.KindPage{}, err
+		}
+		applyKindPlayback := func(page []core.KindItem) []core.KindItem {
+			if kindRec.Decl.MetadataOnly {
+				for i := range page {
+					page[i].Playable = false
+				}
 			}
+			return page
 		}
 		limit := q.Limit
 		if limit <= 0 {
@@ -526,7 +539,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 				filtered := make([]core.KindItem, 0, len(outItems))
 				for _, it := range outItems {
 					t := pluginitems.Project(it, kindRec.Decl, lib.Present)
-					if a.safety.PolicyAllowed(viewer, &t) {
+					if a.safety.PolicyAllowedContext(ctx, viewer, &t) {
 						filtered = append(filtered, it)
 					}
 				}
@@ -542,7 +555,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			if outItems == nil {
 				outItems = []core.KindItem{}
 			}
-			return core.KindPage{Items: outItems, NextCursor: page.NextCursor, Total: totalPtr}, nil
+			return core.KindPage{Items: applyKindPlayback(outItems), NextCursor: page.NextCursor, Total: totalPtr}, nil
 		}
 		var parentRef core.ItemRef
 		if q.ParentID != "" {
@@ -579,7 +592,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 				total := page.Total
 				totalPtr = &total
 			}
-			return core.KindPage{Items: outItems, NextCursor: page.NextCursor, Total: totalPtr}, nil
+			return core.KindPage{Items: applyKindPlayback(outItems), NextCursor: page.NextCursor, Total: totalPtr}, nil
 		}
 		const maxSafetyWalkPages = 20
 		kept := make([]core.KindItem, 0, limit)
@@ -609,7 +622,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			}
 			for _, it := range page.Items {
 				t := pluginitems.Project(it, kindRec.Decl, lib.Present)
-				if a.safety.PolicyAllowed(viewer, &t) {
+				if a.safety.PolicyAllowedContext(ctx, viewer, &t) {
 					kept = append(kept, it)
 				}
 			}
@@ -619,7 +632,7 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 			}
 			cursor = nextCursor
 		}
-		return core.KindPage{Items: kept, NextCursor: nextCursor}, nil
+		return core.KindPage{Items: applyKindPlayback(kept), NextCursor: nextCursor}, nil
 	}
 }
 
@@ -647,10 +660,11 @@ func (a *App) adapterMediaHandler() *frontendadapter.MediaHandler {
 	items := a.pluginsRT.pluginitems
 	resolver := a.pluginsRT.kindResolver
 	return frontendadapter.NewMediaHandler(frontendadapter.MediaDeps{
-		Tickets:       issuer,
-		PrepareTicket: a.prepareAdapterTicket,
-		Log:           a.log.With("component", "kind-media"),
-		TrackWait:     a.pluginsRT.mgr.TrackFrontendPreparationWait,
+		Tickets:        issuer,
+		PrepareTicket:  a.prepareAdapterTicket,
+		TrackRawTicket: a.trackRawAdapterTicket,
+		Log:            a.log.With("component", "kind-media"),
+		TrackWait:      a.pluginsRT.mgr.TrackFrontendPreparationWait,
 		ReportOpenFailure: func(ctx context.Context, viewer *core.Viewer, grant frontendadapter.StreamGrant, failure error) {
 			if a.playback == nil {
 				return
@@ -771,20 +785,20 @@ func (a *App) prepareAdapterTicket(ctx context.Context, viewer *core.Viewer, gra
 		src, rel := kindMediaCandidate(media, item.Key)
 		return src, rel, nil
 	}
-	play, err := a.prepareAdapterTicketRange(ctx, viewer, grant.Adapter, token, part, accept, in)
+	play, err := a.prepareAdapterTicketRange(ctx, viewer, grant.Adapter, token, part, accept, in, grant.DeviceName)
 	if errors.Is(err, errAdapterUnknownSize) {
 		return nil, nil
 	}
 	return play, err
 }
 
-func (a *App) prepareAdapterTicketRange(ctx context.Context, viewer *core.Viewer, adapter, token string, part int, accept []string, in core.KindInput) (*frontendadapter.PreparedTicket, error) {
+func (a *App) prepareAdapterTicketRange(ctx context.Context, viewer *core.Viewer, adapter, token string, part int, accept []string, in core.KindInput, deviceName string) (*frontendadapter.PreparedTicket, error) {
 	// Keep part and Accept variants isolated. Never put the bearer token in
 	// playback IDs, logs, or Activity.
 	clientPrefix := frontendadapter.TicketPlaybackClientPrefix(token)
 	scope := fmt.Sprintf("%d/%s", part, strings.Join(accept, ","))
 	client := fmt.Sprintf("%s%x", clientPrefix, sha256.Sum256([]byte(scope)))
-	caps := core.ClientCaps{Protocol: core.Protocol("plugin:" + adapter), ClientID: client, Product: adapter}
+	caps := adapterTicketCaps(adapter, client, deviceName)
 	ps, ok := a.playback.SessionForSurfaceClient(string(caps.Protocol), viewer.ID, client, in.Title.Key)
 	if !ok {
 		var err error
@@ -1043,31 +1057,27 @@ func (m adapterManager) ServeFrontendArt(ctx context.Context, w http.ResponseWri
 	}
 	rawURL := ""
 	for _, art := range item.Art {
-		if strings.TrimSpace(art.URL) == "" {
+		if strings.TrimSpace(art.Source()) == "" {
 			continue
 		}
 		if spec.Role == "" || strings.EqualFold(art.Role, spec.Role) {
-			rawURL = art.URL
+			rawURL = art.ProjectedPath()
 			break
 		}
 	}
 	if rawURL == "" && spec.Role != "" {
 		for _, art := range item.Art {
-			if strings.TrimSpace(art.URL) != "" {
-				rawURL = art.URL
+			if strings.TrimSpace(art.Source()) != "" {
+				rawURL = art.ProjectedPath()
 				break
 			}
 		}
 	}
-	fetch := m.app.opts.urlImages
-	if fetch == nil && m.app.images != nil {
-		fetch = m.app.images
-	}
-	if rawURL == "" || fetch == nil {
+	if rawURL == "" {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	data, _, err := fetch.GetUntrustedURL(ctx, rawURL)
+	data, _, err := m.app.readPluginArtworkURL(ctx, libID, rawURL)
 	frontendadapter.SetSandboxHeaders(w.Header())
 	if err != nil || len(data) == 0 {
 		http.Error(w, "not found", http.StatusNotFound)

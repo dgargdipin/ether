@@ -65,7 +65,8 @@ func TestNodeSettingsRejectBeforeWork(t *testing.T) {
 		roles         config.NodeRoles
 		address, want string
 	}{
-		{"specialist", config.NodeRoles{config.RoleTranscode}, "https://worker.internal:8443", "specialist runtime is not yet enabled"},
+		{"background only", config.NodeRoles{config.RoleBackground}, "https://worker.internal:8443", "specialist runtime is not yet enabled"},
+		{"unsupported specialist subset", config.NodeRoles{config.RoleSource, config.RoleTranscode}, "https://worker.internal:8443", "specialist runtime is not yet enabled"},
 		{"invalid roles", config.NodeRoles{"unknown"}, "", "unknown role"},
 		{"invalid address", nil, "http://worker.internal", "HTTPS origin"},
 	} {

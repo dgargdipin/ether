@@ -81,6 +81,28 @@ func ArtworkMetadataWanted(ctx context.Context) bool {
 	return !skip
 }
 
+type noGeneratedArtworkKey struct{}
+
+// WithoutGeneratedArtwork suppresses generated fallback posters during an
+// artwork read so callers can prefer real artwork from related items (for
+// example an artist's top album cover) before falling back to a placeholder.
+func WithoutGeneratedArtwork(ctx context.Context) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, noGeneratedArtworkKey{}, true)
+}
+
+// GeneratedArtworkSuppressed reports whether generated fallback posters are
+// suppressed for this read.
+func GeneratedArtworkSuppressed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(noGeneratedArtworkKey{}).(bool)
+	return skip
+}
+
 type artworkKindsKey struct{}
 
 // WithArtworkKinds marks a read that signs only these image kinds (a page
@@ -134,4 +156,16 @@ type storedArtworkKey struct{}
 func StoredArtwork(ctx context.Context) bool {
 	stored, _ := ctx.Value(storedArtworkKey{}).(bool)
 	return stored
+}
+
+// WithCalendarArtwork allows artwork for dated titles the release calendar can show.
+func WithCalendarArtwork(ctx context.Context) context.Context {
+	return context.WithValue(ctx, calendarArtworkKey{}, true)
+}
+
+type calendarArtworkKey struct{}
+
+func CalendarArtwork(ctx context.Context) bool {
+	enabled, _ := ctx.Value(calendarArtworkKey{}).(bool)
+	return enabled
 }

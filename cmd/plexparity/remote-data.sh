@@ -54,7 +54,7 @@ for volume in prism-gomod prism-gobuild; do
  [ "$mount" = "/data/docker/volumes/$volume/_data" ] || { echo "unapproved cache volume $volume" >&2; exit 1; }
 done
 for binary in ffmpeg ffprobe; do
- path="/home/braedon/prism-test/.cache/ffmpeg/linux-amd64/$binary"
+ path="$HOME/prism-test/.cache/ffmpeg/linux-amd64/$binary"
  [ -x "$path" ] && [ "$(realpath -e "$path")" = "$path" ] || { echo "missing or redirected pinned $binary" >&2; exit 1; }
  version=$("$path" -version)
  case "$version" in "$binary version 8.1.3-Jellyfin"*) ;; *) echo "unexpected $binary version" >&2; exit 1;; esac

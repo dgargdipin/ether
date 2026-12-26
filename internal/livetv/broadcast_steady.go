@@ -70,6 +70,11 @@ func steadyRate(v *core.StreamInfo) (int, int) {
 	return best[0], best[1]
 }
 
+// steadyBitrateFloor is the full-quality bitrate ceiling at up to 30 fps.
+func steadyBitrateFloor(height int) int {
+	return map[int]int{1080: 8000, 720: 5000, 576: 3000}[height]
+}
+
 // steadyShapeFor follows the source: its frame rate, its resolution up to
 // 1080p, and a bitrate ceiling at or above its own. Rate control stays
 // quality-targeted under that ceiling; there is no server-side cap.
@@ -93,10 +98,9 @@ func steadyShapeFor(info *core.MediaInfo) steadyShape {
 	width := height * 16 / 9
 	width -= width % 2
 	fast := float64(num)/float64(den) > 31
-	floor := map[int][2]int{1080: {8000, 12000}, 720: {5000, 7500}, 576: {3000, 4500}}[height]
-	bitrate := floor[0]
+	bitrate := steadyBitrateFloor(height)
 	if fast {
-		bitrate = floor[1]
+		bitrate = bitrate * 3 / 2
 	}
 	source := 0
 	if v != nil && v.BitrateKbps > 0 {
@@ -219,14 +223,6 @@ func (r *broadcastRegistry) running(key broadcastKey) *broadcast {
 	return b
 }
 
-func (s *Service) steadyHardware() bool {
-	if s.transcoder() == nil {
-		return false
-	}
-	hw := s.transcoder().HWAccel()
-	return hw.Name != "" && hw.Name != "none"
-}
-
 // broadcastPixelFormat returns "nv12" when the active hardware encoder accepts
 // NV12 directly without a software format conversion, and "yuv420p" for
 // software encoders or backends whose raw NV12 input is unprobed.
@@ -315,6 +311,8 @@ type steadyAdmission struct {
 	class       string        // allocation class of its source
 	startBudget time.Duration // post-probe output startup window
 	outage      bool          // every candidate returned a confirmed source failure
+
+	sourceOpenElapsed, probeElapsed, pictureElapsed time.Duration
 }
 
 func confirmedSteadyOutage(candidates int, failures []TuneInputFailure) bool {
@@ -451,7 +449,7 @@ func (s *Service) probeSteadyLink(ctx context.Context, sniffBudget time.Duration
 		defer stopSniff()
 	}
 	if _, _, err := s.sniffInput(sniffCtx, probe, 1); err != nil {
-		return nil, err
+		return nil, Diagnose("input_sniff", err)
 	}
 	if direct != nil {
 		dURL, dRawHdrs, dHdrs, _, dGen, _, _ := direct.current()

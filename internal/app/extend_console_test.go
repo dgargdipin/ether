@@ -121,8 +121,8 @@ func TestConsoleDescriptorsRegister(t *testing.T) {
 		t.Errorf("commands: actions=%d suggestions=%d, want 8 and 4", actions, suggestions)
 	}
 	integrations := r.List(extend.KindIntegration)
-	if len(integrations) != 11 {
-		t.Fatalf("integrations = %d, want 11", len(integrations))
+	if len(integrations) != 13 {
+		t.Fatalf("integrations = %d, want 13", len(integrations))
 	}
 	for _, d := range integrations {
 		meta, err := extend.MetaOf[extend.IntegrationMeta](d)

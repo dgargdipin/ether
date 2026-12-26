@@ -106,6 +106,65 @@ func (s *recoveryTestSession) ServeSegment(w http.ResponseWriter, q *http.Reques
 	_, _ = w.Write(s.data)
 }
 
+func TestBufferedProbeIgnoresSupersededExecution(t *testing.T) {
+	const id = "probe-session"
+	probed := &execution{route: Route{Fence: placement.Fence{Session: id, Generation: 1}}, epoch: 1}
+	newGeneration, newCoordinator, stopped, retired := *probed, *probed, *probed, *probed
+	newGeneration.route.Fence.Generation++
+	newCoordinator.epoch++
+	stopped.stopping = true
+	retired.retired = true
+
+	for _, tc := range []struct {
+		name    string
+		current *execution
+	}{
+		{"removed", nil},
+		{"new generation", &newGeneration},
+		{"new coordinator", &newCoordinator},
+		{"stopped", &stopped},
+		{"retired", &retired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runtime{executions: map[string]*execution{}}
+			if tc.current != nil {
+				r.executions[id] = tc.current
+			}
+			got, current := r.recordBufferedProbe(probed, "encoder-retired", ErrPending)
+			if current || got.recoverNow {
+				t.Fatal("probe for an inactive execution was considered for recovery")
+			}
+			if tc.current != nil && (tc.current.failedProbes != 0 || !tc.current.failedSince.IsZero()) {
+				t.Fatal("late probe changed the current execution's failure history")
+			}
+		})
+	}
+}
+
+func TestBufferedProbePreservesRecoveryThresholds(t *testing.T) {
+	const id = "probe-session"
+	ex := &execution{route: Route{Fence: placement.Fence{Session: id, Generation: 1}}}
+	r := &Runtime{o: Options{EncoderFailureGrace: time.Minute}, executions: map[string]*execution{id: ex}}
+	probed := *ex
+	first, current := r.recordBufferedProbe(&probed, "status-timeout", context.DeadlineExceeded)
+	if !current || !first.firstFailure || first.recoverNow || first.failedProbes != 1 || first.failedSince.IsZero() {
+		t.Fatalf("first transient failure: %+v", first)
+	}
+	immediate, current := r.recordBufferedProbe(&probed, "encoder-retired", ErrPending)
+	if !current || immediate.firstFailure || !immediate.recoverNow || immediate.failedProbes != 2 {
+		t.Fatalf("positive loss evidence: %+v", immediate)
+	}
+	ex.failedSince = time.Now().Add(-2 * time.Minute)
+	third, current := r.recordBufferedProbe(&probed, "status-timeout", context.DeadlineExceeded)
+	if !current || !third.recoverNow || third.failedProbes != 3 {
+		t.Fatalf("third failure after grace: %+v", third)
+	}
+	healthy, current := r.recordBufferedProbe(&probed, "healthy", nil)
+	if !current || healthy.recoverNow || healthy.failedProbes != 0 || !healthy.failedSince.IsZero() {
+		t.Fatalf("healthy probe: %+v", healthy)
+	}
+}
+
 // This invariant uses real mTLS RPC, SQLite placement and source gateway input.
 // The encoded bytes are a recorded offline TS fixture: it tests ownership and
 // complete/unique delivery, not real decoder or audio splice continuity.

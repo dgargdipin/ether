@@ -74,6 +74,9 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			}
 		}
 	}
+	episodePage := key == core.PageHome || slices.ContainsFunc(pageLibs, func(l core.PageLibrary) bool {
+		return l.MediaType == core.TypeShow || slices.Contains(l.Caps, core.CapEpisodes)
+	})
 	p, _ := e.Page(ctx, key)
 	used := map[string]int{}
 	for _, r := range p.Rows {
@@ -116,6 +119,11 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			s.Description = sourceDescriptionFor(s, pageLibs[0].MediaType)
 		}
 		ps := core.PageSource{RowSourceInfo: s, Used: used[s.Kind]}
+		// The designer needs the usual card even when no viewer's items are loaded.
+		// Serving still checks the row for episodes before inheriting landscape.
+		if ps.Look.Card == "" && (s.Kind == KindUpNext || s.Kind == KindContinue && episodePage) {
+			ps.Look.Card = core.CardLandscape
+		}
 		if id := etherRowCollectionID(s.Kind); etherNames[id] != "" {
 			ps.CollectionID, ps.CollectionName = id, etherNames[id]
 		}

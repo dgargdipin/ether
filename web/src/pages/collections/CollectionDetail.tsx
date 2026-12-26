@@ -199,7 +199,7 @@ export function CollectionDetail({
       open={template ? true : undefined}
       className="group rounded-lg border border-border bg-surface"
     >
-      <summary className="flex cursor-pointer items-center gap-2 p-3 text-xs font-medium text-fg marker:content-none">
+      <summary className="flex cursor-pointer items-center gap-2 p-3 text-xs font-medium text-fg marker:content-none max-md:min-h-10">
         <Filter size={13} className="text-fg-muted" /> {t("How titles are selected")}{" "}
         <span className="ml-auto text-fg-subtle group-open:hidden">{t("View rules ↓")}</span>
       </summary>
@@ -292,7 +292,7 @@ export function CollectionDetail({
             <div className="pointer-events-none absolute inset-0 -z-10 bg-gradient-to-t from-surface via-surface/80 to-surface/40" />
           </>
         ) : null}
-        <div className="flex items-start gap-5 p-5 sm:gap-5 sm:p-6">
+        <div className="flex items-start gap-5 p-4 sm:gap-5 sm:p-6">
           <div className="hidden w-28 shrink-0 sm:block">
             {!template && spec.id ? (
               <Artwork
@@ -412,7 +412,7 @@ export function CollectionDetail({
             <div className="mt-5 flex flex-wrap items-center gap-1.5">{actions}</div>
           </div>
         </div>
-        <dl className="grid grid-cols-3 border-t border-border bg-surface/60 px-5 py-4 sm:px-6">
+        <dl className="grid grid-cols-1 gap-3 border-t border-border bg-surface/60 px-4 py-4 sm:grid-cols-3 sm:gap-0 sm:px-6">
           <Readout
             icon={<LayoutList size={13} />}
             label={t("Used on")}
@@ -436,7 +436,7 @@ export function CollectionDetail({
           />
         </dl>
       </section>
-      <div className="space-y-6 p-5 sm:p-6">
+      <div className="space-y-6 p-4 sm:p-6">
         {template ? rules : null}
         {!template && spec.addonSync?.removed ? (
           <Alert variant="warning">
@@ -596,7 +596,7 @@ function Readout({
   detail?: string;
 }) {
   return (
-    <div className="min-w-0 border-l border-border px-3 first:border-l-0 first:pl-0 sm:px-5">
+    <div className="min-w-0 border-t border-border pt-3 first:border-t-0 first:pt-0 sm:border-l sm:border-t-0 sm:px-5 sm:pt-0 sm:first:border-l-0 sm:first:pl-0">
       <dt className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wide text-fg-subtle">
         <span className="hidden sm:inline">{icon}</span>
         {label}

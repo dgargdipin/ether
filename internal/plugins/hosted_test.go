@@ -340,8 +340,8 @@ globalThis.handle = function(req) {
 		units    int64
 		headSec  time.Duration
 	}{
-		{"/stream/movie/tt0133093.json", "3s", 30000, 3 * time.Second},
-		{"/stream/tv/sports-1.json", "3s", 30000, 3 * time.Second},
+		{"/stream/movie/tt0133093.json", "10s", 100000, 10 * time.Second},
+		{"/stream/tv/sports-1.json", "10s", 100000, 10 * time.Second},
 		{"/ether/open/sports-1", "3s", 30000, 3 * time.Second},
 		{"/ether/health", "5s", 1 << 60, 5 * time.Second},
 		{"/ether/v1/kinds/games/resolve", "12s", 120000, 12 * time.Second},

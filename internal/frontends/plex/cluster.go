@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/faillog"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // Clustering. A clustered node (Deps.Cluster set) shares with the others:
@@ -33,8 +35,9 @@ import (
 
 // Cluster topics.
 const (
-	topicNotify    = "plex:notify"
-	topicTerminate = "session:terminate"
+	topicNotify       = "plex:notify"
+	topicViewerNotify = "plex:notify-viewer"
+	topicTerminate    = "session:terminate"
 )
 
 const (
@@ -55,9 +58,11 @@ type clusterState struct {
 	heartbeat time.Duration
 	ttl       time.Duration
 
-	kick chan struct{}
-	stop chan struct{}
-	done chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+	kickMu sync.Mutex // orders wake registration with shutdown's discard
+	kick   chan sessionSyncWake
+	done   chan struct{}
 
 	liveMu sync.Mutex
 	liveAt time.Time
@@ -72,10 +77,16 @@ type clusterState struct {
 	expireFail *faillog.Tracker
 }
 
+type sessionSyncWake struct {
+	request context.Context
+	finish  func()
+}
+
 func newClusterState(s *Server, db *sql.DB, node frontend.ClusterNode) *clusterState {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &clusterState{s: s, db: db, node: node, self: node.NodeID(), origin: frontend.NewClusterOrigin(),
 		heartbeat: cmp.Or(s.sessionHeartbeat(), sessionHeartbeat), ttl: sessionTTL,
-		kick: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
+		ctx: ctx, cancel: cancel, kick: make(chan sessionSyncWake, 1), done: make(chan struct{}),
 		syncFail:   faillog.New(s.log, "plex: cluster: heartbeat sessions"),
 		expireFail: faillog.New(s.log, "plex: cluster: expire play queues")}
 }
@@ -88,18 +99,23 @@ func (c *clusterState) start() {
 	cancel()
 	c.unsubs = []func(){
 		c.node.Subscribe(topicNotify, c.onNotify),
+		c.node.Subscribe(topicViewerNotify, c.onViewerNotify),
 		c.node.Subscribe(topicTerminate, c.onTerminate),
 		c.node.Subscribe("invalidate:playqueue", c.onQueueChanged),
 		c.node.Subscribe(frontend.ClusterTopicResync, func([]byte) { c.s.queues.DropCache() }),
 	}
-	go c.loop()
+	go func() {
+		t := time.NewTicker(c.heartbeat)
+		defer t.Stop()
+		c.loop(t.C)
+	}()
 }
 
 func (c *clusterState) close() {
 	for _, u := range c.unsubs {
 		u()
 	}
-	close(c.stop)
+	c.cancel()
 	<-c.done
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
@@ -194,6 +210,7 @@ type sharedEntry struct {
 	Transcode    *model.TranscodeSess `json:"transcode,omitempty"`
 	StartedAt    time.Time            `json:"startedAt"`
 	UpdatedAt    time.Time            `json:"updatedAt"`
+	LastActionAt time.Time            `json:"lastActionAt,omitzero"`
 }
 
 type sharedClient struct {
@@ -216,7 +233,7 @@ type sharedClient struct {
 func (s *Server) toShared(e playEntry) sharedEntry {
 	se := sharedEntry{ID: e.id, SessionKey: e.sessionKey, DecisionSeen: e.decisionSeen, PlayingSeen: e.playingSeen, User: e.user, Key: e.key, State: e.state,
 		OffsetMS: e.offset.Milliseconds(), DurationMS: e.duration.Milliseconds(), PQItemID: e.playQueueItemID,
-		TranscodeID: e.transcodeID, StartedAt: e.startedAt, UpdatedAt: e.updatedAt,
+		TranscodeID: e.transcodeID, StartedAt: e.startedAt, UpdatedAt: e.updatedAt, LastActionAt: e.lastActionAt,
 		Client: sharedClient{ClientID: e.client.ClientID, Product: e.client.Product, Version: e.client.Version,
 			Platform: e.client.Platform, PlatformVersion: e.client.PlatformVersion, Device: e.client.Device,
 			DeviceName: e.client.DeviceName, Model: e.client.Model, Vendor: e.client.Vendor, ProfileName: e.client.ProfileName,
@@ -237,7 +254,7 @@ func (s *Server) toShared(e playEntry) sharedEntry {
 func (se sharedEntry) entry(node string) playEntry {
 	e := playEntry{id: se.ID, sessionKey: se.SessionKey, decisionSeen: se.DecisionSeen, playingSeen: se.PlayingSeen, user: se.User, key: se.Key, state: se.State,
 		offset: time.Duration(se.OffsetMS) * time.Millisecond, duration: time.Duration(se.DurationMS) * time.Millisecond,
-		playQueueItemID: se.PQItemID, transcodeID: se.TranscodeID, startedAt: se.StartedAt, updatedAt: se.UpdatedAt,
+		playQueueItemID: se.PQItemID, transcodeID: se.TranscodeID, startedAt: se.StartedAt, updatedAt: se.UpdatedAt, lastActionAt: se.LastActionAt,
 		node: node, remoteTS: se.Transcode,
 		client: Request{ClientID: se.Client.ClientID, Product: se.Client.Product, Version: se.Client.Version,
 			Platform: se.Client.Platform, PlatformVersion: se.Client.PlatformVersion, Device: se.Client.Device,
@@ -249,33 +266,66 @@ func (se sharedEntry) entry(node string) playEntry {
 
 // poke schedules a session sync soon.
 func (c *clusterState) poke() {
+	c.pokeContext(context.Background())
+}
+
+// The first wake in the queue owns the sync. Retain its accounting after the
+// response while letting the cluster worker own cancellation and deadlines.
+func (c *clusterState) pokeContext(request context.Context) {
 	if c == nil {
 		return
 	}
+	c.kickMu.Lock()
+	defer c.kickMu.Unlock()
+	if c.ctx.Err() != nil {
+		return
+	}
+	wake := sessionSyncWake{
+		request: frontend.CarryQueryStats(perftrace.WithOrigin(c.ctx, perftrace.Origin(request)), request),
+		finish:  perftrace.BeginBackgroundWork(request),
+	}
 	select {
-	case c.kick <- struct{}{}:
+	case c.kick <- wake:
 	default:
+		wake.finish()
 	}
 }
 
-func (c *clusterState) loop() {
+func (c *clusterState) loop(ticks <-chan time.Time) {
 	defer close(c.done)
-	t := time.NewTicker(c.heartbeat)
-	defer t.Stop()
-	for {
+	stop := context.AfterFunc(c.s.ctx, c.cancel)
+	defer stop()
+	defer func() {
+		c.kickMu.Lock()
+		defer c.kickMu.Unlock()
 		select {
-		case <-c.stop:
-			return
-		case <-t.C:
-		case <-c.kick:
+		case wake := <-c.kick:
+			wake.finish()
+		default:
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if err := c.syncSessions(ctx); err != nil {
+	}()
+	reconcile := perftrace.WithOrigin(c.ctx, "plex session reconciliation")
+	for {
+		base := reconcile
+		var finish func()
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticks:
+		case wake := <-c.kick:
+			base, finish = wake.request, wake.finish
+		}
+		ctx, cancel := context.WithTimeout(base, 15*time.Second)
+		err := c.syncSessions(ctx)
+		cancel()
+		if finish != nil {
+			finish()
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
 			c.syncFail.Fail(err)
-		} else {
+		} else if err == nil {
 			c.syncFail.OK()
 		}
-		cancel()
 	}
 }
 
@@ -283,6 +333,15 @@ func (c *clusterState) loop() {
 func (c *clusterState) syncSessions(ctx context.Context) error {
 	entries := c.s.sessions.list()
 	now := c.s.now().UnixMilli()
+	if len(entries) == 0 {
+		// Read before write: with no sessions here, the heartbeat only
+		// deletes, and an idle cluster has nothing to delete.
+		var stored bool
+		if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plex_sessions WHERE node_id=? AND surface IS NULL AND (protocol IS NULL OR protocol='plex'))
+			OR EXISTS(SELECT 1 FROM plex_sessions WHERE surface IS NULL AND (protocol IS NULL OR protocol='plex') AND updated_at<?)`, c.self, now-(10*time.Minute).Milliseconds()).Scan(&stored); err != nil || !stored {
+			return err
+		}
+	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -297,7 +356,8 @@ func (c *clusterState) syncSessions(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO plex_sessions(id, node_id, user_id, session_key, data, updated_at, protocol) VALUES (?, ?, ?, ?, ?, ?, 'plex')
 ON CONFLICT(id) DO UPDATE SET node_id=excluded.node_id, user_id=excluded.user_id, session_key=excluded.session_key,
-	data=excluded.data, updated_at=excluded.updated_at, protocol='plex'`, e.id, c.self, e.user.ID, e.sessionKey, string(b), now); err != nil {
+	data=excluded.data, updated_at=excluded.updated_at, protocol='plex'
+WHERE plex_sessions.surface IS NULL AND (plex_sessions.protocol IS NULL OR plex_sessions.protocol='plex')`, e.id, c.self, e.user.ID, e.sessionKey, string(b), now); err != nil {
 			return err
 		}
 		args = append(args, e.id)
@@ -387,7 +447,7 @@ func (s *Server) sessionEntries(ctx context.Context) []playEntry {
 
 // endLocalSession applies a "stopped" timeline another node received for a
 // session this node serves, as handleTimeline does for a local one.
-func (s *Server) endLocalSession(tid string, offset time.Duration) {
+func (s *Server) endLocalSession(tid string, offset time.Duration, item frontend.RatingKey) {
 	var snapshot *playEntry
 	for _, e := range s.sessions.list() {
 		if e.id == tid {
@@ -403,7 +463,7 @@ func (s *Server) endLocalSession(tid string, offset time.Duration) {
 		return
 	}
 	defer unlockOwner()
-	e, ok := s.sessions.remove(tid)
+	e, ok := s.sessions.removeItem(tid, item)
 	if !ok {
 		return
 	}
@@ -504,15 +564,16 @@ type terminateEvent struct {
 	Reason string `json:"reason"`
 	Node   string `json:"node,omitempty"` // the node believed to serve it (informational)
 	// OffsetMS is the final position of a "stopped" forward.
-	OffsetMS int64 `json:"offset,omitempty"`
+	OffsetMS int64              `json:"offset,omitempty"`
+	Item     frontend.RatingKey `json:"item,omitempty"`
 }
 
 // forwardStop hands a client's "stopped" timeline to the node that serves
 // its session (the client reached this node instead).
-func (c *clusterState) forwardStop(ctx context.Context, tid string, offset time.Duration) {
+func (c *clusterState) forwardStop(ctx context.Context, tid string, offset time.Duration, item frontend.RatingKey) {
 	for _, e := range c.remoteEntries(ctx) {
-		if e.id == tid {
-			c.publish(topicTerminate, terminateEvent{Scope: "stopped", ID: tid, Node: e.node, OffsetMS: offset.Milliseconds()})
+		if e.id == tid && e.key == item {
+			c.publish(topicTerminate, terminateEvent{Scope: "stopped", ID: tid, Node: e.node, OffsetMS: offset.Milliseconds(), Item: item})
 			return
 		}
 	}
@@ -535,7 +596,7 @@ func (c *clusterState) onTerminate(msg []byte) {
 				c.s.log.Info("ended stream at another node's request", "session", ev.ID)
 			}
 		case "stopped":
-			c.s.endLocalSession(ev.ID, time.Duration(ev.OffsetMS)*time.Millisecond)
+			c.s.endLocalSession(ev.ID, time.Duration(ev.OffsetMS)*time.Millisecond, ev.Item)
 		}
 	}()
 }
@@ -565,6 +626,16 @@ func (c *clusterState) onNotify(msg []byte) {
 		}
 	}
 	c.s.notifier.deliver(newNotification(ev.Type, []byte(ev.Data)), ev.UserID)
+}
+
+// A separate topic keeps viewer-only frames away from peers that still
+// interpret the general notification topic as also visible to the owner.
+func (c *clusterState) onViewerNotify(msg []byte) {
+	var ev notifyEvent
+	if !c.remote(msg, &ev) || ev.Type != "timeline" || ev.UserID == 0 {
+		return
+	}
+	c.s.notifier.deliverScoped(newNotification(ev.Type, []byte(ev.Data)), ev.UserID, true)
 }
 
 // ---------------------------------------------------------------------------

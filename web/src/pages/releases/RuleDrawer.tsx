@@ -395,7 +395,12 @@ export function RuleEditor({
   const lockedChip = (label: string, widen: string, onWiden: () => void) => (
     <Badge variant="info" className="gap-1 py-1">
       {label}
-      <button type="button" aria-label={widen} onClick={onWiden} className="rounded-full">
+      <button
+        type="button"
+        aria-label={widen}
+        onClick={onWiden}
+        className="rounded-full max-md:inline-flex max-md:size-6 max-md:items-center max-md:justify-center"
+      >
         <X size={12} />
       </button>
     </Badge>
@@ -442,7 +447,7 @@ export function RuleEditor({
     <span className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
       <button
         type="button"
-        className="text-xs font-medium text-primary underline"
+        className="text-xs font-medium text-primary underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
         onClick={() => setAt(i)}
       >
         {isNew
@@ -452,7 +457,7 @@ export function RuleEditor({
       {open && onOpenRule ? (
         <button
           type="button"
-          className="text-xs font-medium text-primary underline"
+          className="text-xs font-medium text-primary underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
           onClick={() => onOpenRule(rules.indexOf(others[i]!))}
         >
           {t("Open rule {n}", { n: numberOf(i) })}
@@ -543,7 +548,7 @@ export function RuleEditor({
         <>
           {fallback ? (
             <SettingsSection title={t("When")}>
-              <div className="flex items-start gap-3 px-5 py-4">
+              <div className="flex items-start gap-3 px-4 py-4 sm:px-5">
                 <Lock aria-hidden size={16} className="mt-0.5 shrink-0 text-fg-muted" />
                 <div className="space-y-1">
                   <p className="text-sm font-medium text-fg">
@@ -576,7 +581,7 @@ export function RuleEditor({
                     title={t("Position")}
 
                     control={
-                      <div className="w-72 max-w-full">
+                      <div className="w-full max-w-full sm:w-72">
                         <SearchSelect
                           {...searchSelectLabels()}
                           value={String(at)}
@@ -796,7 +801,7 @@ export function RuleEditor({
                     )
                   }
                   control={
-                    <div className="w-72 max-w-full">
+                    <div className="w-full max-w-full sm:w-72">
                       <SearchSelect
                         {...searchSelectLabels()}
                         value={draft.profile ?? NO_CHANGE}

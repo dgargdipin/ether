@@ -77,7 +77,9 @@ func (i *instance) versions(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	proj, err := i.titleVersionsProjection(r.Context(), v, dev, d.Title, declared.Client, activeVersion{intent: versionDeliveryIntent(c, negotiated)})
+	ctx := frontend.WithTitleTrackDetail(r.Context(), d.Title.Key)
+	ctx = frontend.WithVersionPicker(ctx, d.Title.Key)
+	proj, err := i.titleVersionsProjection(ctx, v, dev, d.Title, declared.Client, activeVersion{intent: versionDeliveryIntent(c, negotiated)})
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -97,7 +99,7 @@ func (i *instance) versions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) versionItem(ctx context.Context, viewer *frontend.Viewer, dev frontend.Device, key frontend.RatingKey) (frontend.ItemDetail, error) {
-	req := frontend.ItemRequest{Viewer: viewer, Device: dev, Key: key}
+	req := frontend.ItemRequest{Viewer: viewer, Device: dev, Key: key, IntroOnly: true}
 	if stored, ok := i.host.Experience.(interface {
 		StoredItem(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error)
 	}); ok && !key.IsPluginKey() && !key.IsLocalPersonalKey() {
@@ -144,7 +146,7 @@ func (i *instance) clearVersionChoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev := requestDevice(r)
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), k), frontend.ItemRequest{Viewer: v, Device: dev, Key: k})
+	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), k), frontend.ItemRequest{Viewer: v, Device: dev, Key: k, IntroOnly: true})
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -252,8 +254,6 @@ func (i *instance) attachActivePlaybackVersion(ctx context.Context, v *frontend.
 		caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
 	}
 	scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "vela", Caps: caps}
-	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
 	handles := i.issueVersionHandles(ctx, scope, item, []frontend.ReleaseVariant{variant})
 	if handle := handles[active.release.ID]; handle != "" {
 		plan["selectedVersionId"], plan["playingVersionId"] = handle, handle
@@ -337,7 +337,14 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 	if activeHandle == "" {
 		req.PresentedAudioLanguages = language.ProbedAudioLanguages(active.media)
 	}
-	ctx = frontend.WithLocalResponse(frontend.WithColdDetail(ctx, title.Key))
+	ctx = frontend.WithColdDetail(ctx, title.Key)
+	pluginVideo := title.Key.IsPluginKey() && (title.MediaClass == frontend.MediaClassVideo ||
+		title.MediaClass == "" && (title.Type == frontend.TypeMovie || title.Type == frontend.TypeEpisode))
+	// Explicitly opening the video version picker can refresh its offers.
+	// Session snapshots and other detail projections read the saved menu.
+	if !pluginVideo || !frontend.IsVersionPicker(ctx, title.Key) {
+		ctx = frontend.WithLocalResponse(ctx)
+	}
 	var variants []frontend.ReleaseVariant
 	var err error
 	if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {
@@ -362,7 +369,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 	autoID := ""
 	autoIdx := -1
 	anyRemembered := false
-	cold := false
+	cold := pluginVideo && len(variants) == 0
 	usedLabels := make(map[string]bool, len(variants))
 	for _, variant := range variants {
 		selector := variantSelectorID(variant)
@@ -518,7 +525,7 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 		case !pickListed(listed, autoIdx):
 			// Catalogue menus give Auto's pick no row of its own; name it
 			// as Auto's pick rather than hide it.
-			label = "Auto · " + pickLabel
+			label = "Auto · " + strings.TrimPrefix(pickLabel, "Auto · ")
 		}
 		if selectedID == autoID && playingLabel != "" {
 			// Auto is playing: its facts are the release it plays now,
@@ -546,6 +553,16 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 			label = listed[autoIdx].Label
 		}
 		auto["label"] = label
+		if activeReleaseID == "" {
+			variant := listed[autoIdx]
+			if frontend.IsVersionPicker(ctx, title.Key) {
+				variant.Info = frontend.ProjectSourceTracks(ctx, i.host.Subtitles, frontend.SourceTrackRequest{
+					Access: frontend.SessionAccess{Viewer: v, Device: dev, Protocol: "vela"},
+					Title:  &title, Media: variant.Info, ReleaseID: variant.Release.ID, ReleaseName: variant.Release.Name,
+				})
+			}
+			addVersionTracks(auto, variant)
+		}
 	}
 
 	autoPlaying := autoID != "" && selectedID == autoID && activeReleaseID != ""
@@ -764,20 +781,19 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 
 	res := versionResolution(v, placeholder, probed)
 	dr := versionDynamicRange(v, placeholder, probed)
-	vcodec := versionVideoCodec(v, placeholder, probed)
+	vcodec := versionVideoCodec(v, placeholder)
 	audio := versionAudio(v, placeholder, probed)
 	source := versionSource(v, placeholder)
 	edition := quality.VersionEditionLabel(v.Edition)
+	if v.MenuEdition != "" {
+		edition = v.MenuEdition
+	}
 	if edition == "" && !placeholder {
 		edition = quality.VersionEditionLabel(v.Release.Info.Edition)
 	}
 	var sizeBytes int64
 	if !placeholder {
-		if probed && v.Info.Size > 0 {
-			sizeBytes = v.Info.Size
-		} else if v.Release.Size > 0 {
-			sizeBytes = v.Release.Size
-		}
+		sizeBytes = quality.VersionPayloadSize(v.Release.Size, v.Info)
 	}
 	langs := versionLanguages(v, placeholder)
 	avail := v.Availability
@@ -790,10 +806,16 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 		label = quality.MoreVersionsLabel(languages)
 	}
 	sharedLabel := ""
-	if !placeholder {
+	if !placeholder && (!probed || v.FixedLabel) {
 		sharedLabel = quality.VerifiedVariantLabel(v)
 		if sharedLabel != "" {
 			label = strings.TrimPrefix(sharedLabel, "Auto · ")
+		}
+	}
+	if v.MenuEdition != "" {
+		label = quality.EditionMenuLabel(label, v.MenuEdition)
+		if v.Auto {
+			label = "Auto · " + label
 		}
 	}
 	item := object{
@@ -832,6 +854,11 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 	}
 	if audio != nil {
 		item["audio"] = audio
+	}
+	if probed {
+		if summary := mediaSummary(frontend.ItemDetail{Tracks: v.Info.Streams}); summary != nil {
+			item["mediaSummary"] = summary
+		}
 	}
 	if source != "" {
 		item["source"] = source
@@ -940,13 +967,13 @@ func versionDynamicRange(v frontend.ReleaseVariant, placeholder, probed bool) st
 	}
 }
 
-func versionVideoCodec(v frontend.ReleaseVariant, placeholder, probed bool) string {
+func versionVideoCodec(v frontend.ReleaseVariant, placeholder bool) string {
 	if placeholder {
 		return ""
 	}
 	raw := ""
-	if probed {
-		if vid := v.Info.Video(); vid != nil && vid.Codec != "" {
+	if !v.Info.SyntheticVideoCodec {
+		if vid := v.Info.Video(); vid != nil {
 			raw = vid.Codec
 		}
 	}

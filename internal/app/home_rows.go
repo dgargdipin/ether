@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/personalize"
+	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 func (a *App) extraHomeRows(ctx context.Context, u *core.User, hc core.HubContext, section string, limit int) []core.Hub {
@@ -130,7 +131,7 @@ func (a *App) tvDiscoveryRows(ctx context.Context, viewer *core.User, hc core.Hu
 		return out
 	}
 	var windows []availability.HomeWindow
-	var watchlist []core.Row
+	var savedRows []core.Row
 	for _, row := range rows {
 		switch row.Source.Kind {
 		case personalize.KindNewlyAvailEpisodes:
@@ -138,7 +139,7 @@ func (a *App) tvDiscoveryRows(ctx context.Context, viewer *core.User, hc core.Hu
 				Media: core.TypeEpisode, Window: row.Source.Param("window", "2-months"), RowID: row.ID,
 			})
 		case personalize.KindWatchlist:
-			watchlist = append(watchlist, row)
+			savedRows = append(savedRows, row)
 		}
 	}
 	var hubs []core.Hub
@@ -149,8 +150,8 @@ func (a *App) tvDiscoveryRows(ctx context.Context, viewer *core.User, hc core.Hu
 			}))
 		}, a.personalize.FilterRecommendations)
 	}
-	if a.watchlist != nil && len(watchlist) != 0 {
-		saved, _ := a.watchlist.ScopedHubs(ctx, viewer, limit, hc.Language, watchlist, func(items []core.Title) []core.Title {
+	if a.watchlist != nil && len(savedRows) != 0 {
+		saved, _ := a.watchlist.ScopedHubs(watchlist.WithHomeLibrary(watchlist.WithHomeMedia(ctx, core.TypeShow), library), viewer, limit, hc.Language, savedRows, func(items []core.Title) []core.Title {
 			return scope(items, core.TypeShow)
 		})
 		hubs = append(hubs, saved...)

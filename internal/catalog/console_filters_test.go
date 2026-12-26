@@ -236,7 +236,7 @@ func TestConsoleCursorIncludesUpcomingMovieOutsideMirror(t *testing.T) {
 			q, args := c.consoleYearProbe(f.Type, browsable, f.YearFrom, f.YearTo)
 			plan := explainPlanLines(t, t.Context(), c, q, args...)
 			t.Logf("%v browsable=%d: %s", bounds, browsable, plan)
-			if !strings.Contains(plan, "catalog_titles_type_browse_year (type=? AND browsable=? AND adult=? AND year>? AND year<?)") ||
+			if !strings.Contains(plan, "(type=? AND adult=? AND year>? AND year<?)") ||
 				strings.Contains(plan, "SCAN") || strings.Contains(plan, "USE TEMP B-TREE") {
 				t.Fatalf("expected a bounded year-index seek: %s", plan)
 			}

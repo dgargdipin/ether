@@ -101,12 +101,14 @@ type personCountRepair struct {
 }
 
 func (s *Service) repairPersonTallyBatch(ctx context.Context, kind KindRecord, isPG bool) (bool, error) {
-	mu := s.kindLock(kind.PluginID, kind.KindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, kind.PluginID, kind.KindKey)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	var cursor personTallyKey
 	var ready int
-	err := s.catalogueReader(ctx).QueryRowContext(ctx, `
+	err = s.catalogueReader(ctx).QueryRowContext(ctx, `
 SELECT person_tally_ready, person_tally_level, person_tally_field, person_tally_id
 FROM plugin_kinds WHERE plugin_id=? AND kind_key=? AND library_id=?`,
 		kind.PluginID, kind.KindKey, int64(kind.LibraryID)).Scan(&ready, &cursor.level, &cursor.field, &cursor.vInt)

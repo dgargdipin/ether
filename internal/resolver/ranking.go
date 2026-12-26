@@ -18,10 +18,9 @@ import (
 //
 //	gates       Only-play fallback tier, accepted audio language, fits the connection
 //	standard    quality position, revision, custom format score, preferred
-//	            protocol, soft source-delivery hint, indexer priority, seeders
-//	            and peers (torrents) or age (Usenet), size
-//	tie-breaks  played fine recently, indexer reliability, a single episode
-//	            over a season pack
+//	            protocol, audio-language rank, source-delivery hint, indexer priority
+//	tie-breaks  identity, single episode over season pack, source class,
+//	            seeders/peers or age, size, recent playback, indexer reliability
 //
 // Sonarr's season-pack, episode-count and first-episode keys are left out:
 // Sonarr prefers packs because it downloads whole seasons, while Ether
@@ -52,6 +51,15 @@ type rankKeys struct {
 	chapters    int
 }
 
+// Plex compares positive audio evidence only after picture quality.
+// An established language mismatch can still move a release into fallback.
+func (c candidate) audioEvidenceRank() core.AudioEvidence {
+	if c.audioWithinQuality {
+		return min(core.AudioUnknown, c.audioEvidence)
+	}
+	return c.audioEvidence
+}
+
 // compareCandidates reports whether a ranks before b.
 func compareCandidates(a, b candidate) bool {
 	return compareCandidateRanks(a, b, false)
@@ -76,8 +84,8 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if a.audioUnverified != b.audioUnverified {
 		return !a.audioUnverified
 	}
-	if a.audioEvidence != b.audioEvidence {
-		return a.audioEvidence > b.audioEvidence
+	if ae, be := a.audioEvidenceRank(), b.audioEvidenceRank(); ae != be {
+		return ae > be
 	}
 	if a.trackPreference != b.trackPreference {
 		return a.trackPreference > b.trackPreference
@@ -87,6 +95,9 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	}
 	if a.langOK != b.langOK {
 		return a.langOK
+	}
+	if a.playbackSlowness != b.playbackSlowness {
+		return a.playbackSlowness < b.playbackSlowness
 	}
 	if a.bandwidth != b.bandwidth {
 		return a.bandwidth > b.bandwidth
@@ -98,7 +109,10 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if x.sourceBand != y.sourceBand {
 		return x.sourceBand < y.sourceBand
 	}
-	if x.addonOrder > 0 && y.addonOrder > 0 {
+	if x.addonOrder > 0 || y.addonOrder > 0 {
+		if (x.addonOrder > 0) != (y.addonOrder > 0) {
+			return x.addonOrder > 0
+		}
 		if x.addonOrder != y.addonOrder {
 			return x.addonOrder < y.addonOrder
 		}
@@ -110,13 +124,28 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if order := compareQualityRanks(a, b); order != 0 {
 		return order < 0
 	}
+	if order := compareAudioQualityHeight(a, b); order != 0 {
+		return order < 0
+	}
 	if a.rangeFit != b.rangeFit {
 		return a.rangeFit > b.rangeFit
+	}
+	if a.hybridDV != b.hybridDV {
+		return a.hybridDV
+	}
+	if a.audioEvidence != b.audioEvidence {
+		return a.audioEvidence > b.audioEvidence
 	}
 	if x.protocol != y.protocol {
 		return x.protocol
 	}
-	if a.langRank == b.langRank && a.delivery != b.delivery {
+	if a.langRank != b.langRank {
+		if (a.langRank > 0) != (b.langRank > 0) {
+			return a.langRank > 0
+		}
+		return a.langRank < b.langRank
+	}
+	if a.delivery != b.delivery {
 		return a.delivery > b.delivery
 	}
 	// Within the same quality, format, and delivery tier, prefer torrent
@@ -128,7 +157,30 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if x.priority != y.priority {
 		return x.priority < y.priority
 	}
-	if x.torrent && y.torrent {
+	if a.identityConflict != b.identityConflict {
+		return !a.identityConflict
+	}
+	// Fix the source and shape before comparing their measurements.
+	// Switching keys based on the other candidate creates cycles.
+	if x.pack != y.pack {
+		return !x.pack
+	}
+	// Use reported swarm activity to break an otherwise equal source
+	// match. Group the remaining entries by source before comparing
+	// measurements specific to that source.
+	activeTorrent := func(c candidate) bool {
+		return c.keys.torrent && (c.rel.Seeders > 0 || c.rel.Peers > 0)
+	}
+	if aa, ba := activeTorrent(a), activeTorrent(b); aa != ba {
+		return aa
+	}
+	if x.usenet != y.usenet {
+		return x.usenet
+	}
+	if x.torrent != y.torrent {
+		return x.torrent
+	}
+	if x.torrent {
 		if x.seeders != y.seeders {
 			return x.seeders > y.seeders
 		}
@@ -136,18 +188,20 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 			return x.peers > y.peers
 		}
 	}
-	if x.usenet && y.usenet && x.hasAge && y.hasAge && x.age != y.age {
-		return x.age > y.age
+	if x.usenet {
+		if x.hasAge != y.hasAge {
+			return x.hasAge
+		}
+		if x.age != y.age {
+			return x.age > y.age
+		}
 	}
-	// A pack's size is the whole season's, so it compares with no
-	// single-episode release.
-	if x.pack == y.pack && x.size != y.size {
+	// Sizes compare only within the same source and release shape.
+	if x.size != y.size {
 		return x.size > y.size
 	}
-	// Tie-breaks.
-	if a.identityConflict != b.identityConflict {
-		return !a.identityConflict
-	}
+	// Remembered playback only breaks a tie among candidates with the
+	// same rank. A higher-ranked source still gets its first attempt.
 	if a.verified != b.verified {
 		return a.verified
 	}
@@ -159,7 +213,10 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if x.pack != y.pack {
 		return x.pack
 	}
-	return chapterTiebreak && x.chapters > y.chapters
+	if chapterTiebreak && x.chapters != y.chapters {
+		return x.chapters > y.chapters
+	}
+	return false
 }
 
 // compareFallbackRanks orders the profile gates shared by playback and plugin scoring.
@@ -180,21 +237,54 @@ func compareFallbackRanks(a, b candidate) int {
 	return cmp.Compare(a.policy.Fallback, b.policy.Fallback)
 }
 
+// qualityRank holds the quality keys compared within startup bands.
+type qualityRank struct {
+	preferredStereo, stereo bool
+	position, revision      int
+	formats                 int
+}
+
+func qualityRankOf(c candidate) qualityRank {
+	return qualityRank{
+		preferredStereo: c.preferredStereo,
+		stereo:          releaseparse.IsStereo(c.rel.Info.Stereo3D),
+		position:        c.keys.position,
+		revision:        c.keys.revision,
+		formats:         c.cf,
+	}
+}
+
 func compareQualityRanks(a, b candidate) int {
+	return compareQualityRank(qualityRankOf(a), qualityRankOf(b))
+}
+
+func compareQualityRank(a, b qualityRank) int {
 	// Preferred 3D leads. Otherwise 2D wins within a quality tier.
 	if order := comparePreferred(a.preferredStereo, b.preferredStereo); order != 0 {
 		return order
 	}
-	if a.keys.position != b.keys.position {
-		return cmp.Compare(b.keys.position, a.keys.position)
+	if a.position != b.position {
+		return cmp.Compare(b.position, a.position)
 	}
-	if order := comparePreferred(!releaseparse.IsStereo(a.rel.Info.Stereo3D), !releaseparse.IsStereo(b.rel.Info.Stereo3D)); order != 0 {
+	if order := comparePreferred(!a.stereo, !b.stereo); order != 0 {
 		return order
 	}
-	if a.keys.revision != b.keys.revision {
-		return cmp.Compare(b.keys.revision, a.keys.revision)
+	if a.revision != b.revision {
+		return cmp.Compare(b.revision, a.revision)
 	}
-	return cmp.Compare(b.cf, a.cf)
+	return cmp.Compare(b.formats, a.formats)
+}
+
+// Profiles can group several heights together, and unlisted qualities all
+// have position zero. Keep those different heights out of the same audio tie.
+func compareAudioQualityHeight(a, b candidate) int {
+	height := func(c candidate) int {
+		if c.audioWithinQuality {
+			return c.rel.Info.ResolutionTier()
+		}
+		return 0
+	}
+	return cmp.Compare(height(b), height(a))
 }
 
 func comparePreferred(a, b bool) int {
@@ -213,7 +303,7 @@ type rankContext struct {
 	profile           core.QualityProfile
 	title             *core.Title
 	now               time.Time
-	preferSource      string // the owner's source preference: PreferUsenet, PreferDebrid or "" for none
+	preferSource      string // the owner's explicit source preference
 	preferRevision    bool
 	priority          map[string]int  // indexer id → priority
 	addonOrder        map[string]bool // indexer id → keep add-on result order
@@ -319,7 +409,8 @@ func keysFor(rel core.Release, starved bool, rc rankContext) rankKeys {
 	if rc.preferRevision {
 		k.revision = revisionRank(info)
 	}
-	if rc.preferSource != "" {
+	// IPTV is applied by routeSources after comparing the full quality band.
+	if rc.preferSource != "" && rc.preferSource != PreferIPTV {
 		k.protocol = sourceName(protocolOf(rel)) == rc.preferSource
 	}
 	if rc.title != nil && (rc.title.Type == core.TypeEpisode || rc.title.Key.Kind() == core.KindEpisode) {
@@ -398,10 +489,10 @@ func log10Rounded(n int) float64 {
 
 // preferredSource is the owner's explicit source preference, which stands
 // in for a Radarr/Sonarr delay profile's preferred protocol: PreferUsenet,
-// PreferDebrid, or "" for automatic.
+// PreferDebrid, PreferIPTV, or "" for automatic.
 func preferredSource(mode string) string {
 	switch m := strings.ToLower(strings.TrimSpace(mode)); m {
-	case PreferUsenet, PreferDebrid:
+	case PreferUsenet, PreferDebrid, PreferIPTV:
 		return m
 	}
 	return ""
@@ -410,6 +501,50 @@ func preferredSource(mode string) string {
 // prioritizeOwnerTracks restores audio preference after soft quality and
 // delivery promotions, keeping identity and required-audio checks first.
 func prioritizeOwnerTracks(cands []candidate) { prioritizeOwnerTracksAt(cands, 0) }
+
+// keepAudioFallbacksLast restores audio and measured playback demotions
+// after quality, device and provider promotions.
+func keepAudioFallbacksLast(cands []candidate) {
+	tier := func(c candidate) core.AudioEvidence { return min(core.AudioUnknown, c.audioEvidence) }
+	hasSlowness := slices.ContainsFunc(cands, func(c candidate) bool { return c.playbackSlowness > 0 })
+	if len(cands) < 2 || !hasSlowness && !slices.ContainsFunc(cands, func(c candidate) bool { return tier(c) < core.AudioUnknown }) {
+		return
+	}
+	slices.SortStableFunc(cands, func(a, b candidate) int {
+		if a.identityWeak != b.identityWeak {
+			if a.identityWeak {
+				return 1
+			}
+			return -1
+		}
+		if order := cmp.Compare(tier(b), tier(a)); order != 0 {
+			return order
+		}
+		if !hasSlowness {
+			return 0
+		}
+		// Keep existing title, track and policy gates ahead of delivery.
+		if order := comparePreferred(a.localFirst, b.localFirst); order != 0 {
+			return order
+		}
+		if order := comparePreferred(!a.audioUnverified, !b.audioUnverified); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(b.audioEvidenceRank(), a.audioEvidenceRank()); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(b.trackPreference, a.trackPreference); order != 0 {
+			return order
+		}
+		if order := compareFallbackRanks(a, b); order != 0 {
+			return order
+		}
+		if order := comparePreferred(a.langOK, b.langOK); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.playbackSlowness, b.playbackSlowness)
+	})
+}
 
 // prioritizeOwnerTracksAt is prioritizeOwnerTracks for a request that declared
 // an explicitly declared height cap (preferred >= 720, see declaredHeight): a
@@ -461,7 +596,7 @@ func prioritizeOwnerTracksAt(cands []candidate, preferred int) {
 }
 
 // weakerPlaybackPreference reports when playback history would undo a local
-// file or audio track preference.
+// file, picture range or audio track preference.
 func weakerPlaybackPreference(played, lead candidate) bool {
 	if lead.localFirst && !played.localFirst {
 		return true
@@ -472,12 +607,27 @@ func weakerPlaybackPreference(played, lead candidate) bool {
 	if cachedUsenetPrecedes(lead, played) {
 		return true
 	}
-	return played.trackPreference < lead.trackPreference
+	return played.trackPreference < lead.trackPreference || hybridRangeDecides(lead, played)
 }
 
 func samePreferenceTier(a, b candidate) bool {
-	return a.autoVideo == b.autoVideo && a.preferredStereo == b.preferredStereo && a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
+	return a.rangeFit == b.rangeFit && a.hybridDV == b.hybridDV && sameHealthRacePreferenceTier(a, b)
+}
+
+// A health-check wave can sample different picture ranges. The startup rank
+// band still uses the full preference tier to decide which result can win.
+func sameHealthRacePreferenceTier(a, b candidate) bool {
+	return a.sizeFit == b.sizeFit && a.playbackSlowness == b.playbackSlowness && a.autoVideo == b.autoVideo && a.preferredStereo == b.preferredStereo && a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
 		(!a.belowScore || a.counted == b.counted) && (!a.fallback || a.keys.height == b.keys.height)
+}
+
+// hybridRangeDecides reports whether the candidates reach the hybrid comparison.
+func hybridRangeDecides(lead, peer candidate) bool {
+	if !lead.hybridDV || peer.hybridDV || lead.videoPenalty != peer.videoPenalty || !compareCandidates(lead, peer) {
+		return false
+	}
+	lead.hybridDV, peer.hybridDV = false, true
+	return compareCandidates(peer, lead)
 }
 
 // declaredHeight is the height cap the client explicitly declared, 0 when the

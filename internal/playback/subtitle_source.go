@@ -56,7 +56,9 @@ func (m *Manager) leaseSubtitleSource(ctx context.Context, id, revision, allowed
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.cur
-	if s.closed || (s.viewerState != "playing" && s.viewerState != allowedState) || g == nil || !g.acquire() {
+	stateOK := s.viewerState == "playing" || s.viewerState == allowedState ||
+		(allowedState == "" && s.viewerState == "buffering")
+	if s.closed || !stateOK || g == nil || !g.acquire() {
 		return nil, core.ErrSourceChanged
 	}
 	if err := ctx.Err(); err != nil {
@@ -179,6 +181,7 @@ func (l *SubtitleSource) ReadSearchAt(ctx context.Context, p []byte, off int64) 
 		return 0, core.ErrSourceChanged
 	}
 	src := sharedInner(l.generation.src)
+	ctx = core.WithReadOrigin(ctx, "playback.subtitle_search", "file hash")
 	if r, ok := src.(core.PrefetchReaderAt); ok {
 		return r.ReadAtPrefetchContext(ctx, p, off)
 	}

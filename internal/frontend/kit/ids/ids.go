@@ -269,3 +269,13 @@ func (c Codecs) CompactBatch(ctx context.Context, surface, kind string, refs []s
 	}
 	return out, nil
 }
+
+// LookupCompactBatch reads IDs that the host has already published.
+func (c Codecs) LookupCompactBatch(ctx context.Context, surface, kind string, refs []string) (map[string]int32, error) {
+	if a, ok := c.Allocator.(interface {
+		LookupBatch(context.Context, string, string, []string) (map[string]int32, error)
+	}); ok {
+		return a.LookupBatch(ctx, surface, kind, refs)
+	}
+	return nil, ErrInvalid
+}

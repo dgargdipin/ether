@@ -259,3 +259,123 @@ func TestRankingPassesValidatedStepConfig(t *testing.T) {
 		t.Fatal("invalid config reached plugin")
 	}
 }
+
+func TestKeepRankingParity(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		m := fixtureRanking(t)
+		ctx := t.Context()
+		if keep {
+			ctx = core.WithKeptBackground(ctx)
+		}
+		session := (Ranking{Manager: m, Registry: m.registry}).NewResolve(ctx, core.ClientCaps{})
+		keys := session.Rank("plugin:test.dub/dub", nil, []core.Release{{ID: "a", Name: "film.1080p"}, {ID: "b", Name: "film.DUB.1080p"}}, nil)
+		session.Close()
+		if len(keys) != 2 || keys[0] != 0 || keys[1] != 10 || keep != (m.report.Ranked == 0) {
+			t.Fatalf("keep=%v keys=%v report=%+v", keep, keys, m.report)
+		}
+	}
+}
+
+// countingHot counts calls. Unavailable answers as the runtime does when no
+// instance could be leased: no error, a timeout and every candidate slow.
+type countingHot struct {
+	plugins.HotRuntime
+	calls       int
+	unavailable bool
+}
+
+func (h *countingHot) HasRankKey() bool   { return true }
+func (h *countingHot) HasCondMatch() bool { return true }
+func (h *countingHot) Budgets() plugins.HotBudgets {
+	return plugins.HotBudgets{PerCandidate: time.Second, PerBatch: time.Minute}
+}
+func (h *countingHot) RankBatch(_ context.Context, facts []plugins.CandidateFacts, _ json.RawMessage) ([]int64, plugins.HotOutcome, error) {
+	h.calls++
+	if h.unavailable {
+		return make([]int64, len(facts)), plugins.HotOutcome{Status: "timeout", Slow: len(facts)}, nil
+	}
+	return make([]int64, len(facts)), plugins.HotOutcome{Status: "ok"}, nil
+}
+func (h *countingHot) CondMatch(context.Context, plugins.CandidateFacts, string, json.RawMessage) (bool, plugins.HotOutcome, error) {
+	h.calls++
+	if h.unavailable {
+		return false, plugins.HotOutcome{Status: "timeout", Slow: 1}, nil
+	}
+	return true, plugins.HotOutcome{Status: "ok"}, nil
+}
+
+type twoHotManager struct{ hot map[string]plugins.HotRuntime }
+
+func (m twoHotManager) HotReady(id string) (plugins.HotRuntime, bool) {
+	rt, ok := m.hot[id]
+	return rt, ok
+}
+func (twoHotManager) RecordRanking(context.Context, string, plugins.RankingReport) {}
+
+// Once a plugin leaves Keep's resolve without its answer, the resolve cannot
+// settle, so Keep asks that plugin nothing more in it. Other plugins, later
+// resolves and Play are asked as before.
+func TestKeepRankingStopsFailedPlugin(t *testing.T) {
+	reg := extend.New()
+	for _, id := range []string{"test.down", "test.up"} {
+		man := plugins.Manifest{ID: id, Version: "1", Ether: &plugins.EtherBlock{Contributes: plugins.Contributes{RankingSteps: []plugins.RankingStepMeta{{Key: "k", Label: "K"}}, RuleConditions: []plugins.RuleConditionMeta{{Key: "k", Label: "K"}}}}}
+		if err := reg.Register(plugins.DescriptorsFor(man)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rels := []core.Release{{ID: "a", Name: "film.1080p"}, {ID: "b", Name: "film.2160p"}}
+	for _, who := range []struct {
+		name string
+		ctx  func(context.Context) context.Context
+		keep bool
+	}{
+		{"Keep press", core.WithKeepAdd, true},
+		{"kept title", core.WithKeptBackground, true},
+		{"Play", core.WithExplicitPlay, false},
+		{"Play with a Keep hint", func(ctx context.Context) context.Context { return core.WithExplicitPlay(core.WithKeptBackground(ctx)) }, false},
+	} {
+		for _, order := range []string{"rank first", "condition first"} {
+			t.Run(who.name+"/"+order, func(t *testing.T) {
+				down, up := &countingHot{unavailable: true}, &countingHot{}
+				m := twoHotManager{hot: map[string]plugins.HotRuntime{"test.down": down, "test.up": up}}
+				ctx, coverage := core.WithSearchCoverage(who.ctx(t.Context()))
+				s := (Ranking{Manager: m, Registry: reg}).NewResolve(ctx, core.ClientCaps{})
+				ask := func(id string) {
+					step := "plugin:" + id + "/k"
+					cond := core.ReleaseCondition{Field: step, Operator: "equals", Value: "yes"}
+					rank := func() { s.Rank(step, nil, rels, nil) }
+					match := func() {
+						for _, r := range rels {
+							s.Match(r, cond, false)
+						}
+					}
+					if order == "rank first" {
+						rank()
+						match()
+					} else {
+						match()
+						rank()
+					}
+				}
+				ask("test.down")
+				ask("test.up")
+				s.Close()
+				wantDown := 3
+				if who.keep {
+					wantDown = 1
+				}
+				if down.calls != wantDown || up.calls != 3 || coverage.MissingEvidence() != who.keep {
+					t.Fatalf("failed plugin asked %d times (want %d), other %d (want 3), evidence missing %t",
+						down.calls, wantDown, up.calls, coverage.MissingEvidence())
+				}
+				// A new resolve asks again.
+				s = (Ranking{Manager: m, Registry: reg}).NewResolve(ctx, core.ClientCaps{})
+				s.Rank("plugin:test.down/k", nil, rels, nil)
+				s.Close()
+				if down.calls != wantDown+1 {
+					t.Fatalf("next resolve did not ask the plugin: %d calls", down.calls)
+				}
+			})
+		}
+	}
+}

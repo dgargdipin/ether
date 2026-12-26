@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/livetv/dvr"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -37,6 +38,13 @@ var (
 	sqliteCompactNewNumberExpr = sqliteCompactExpr(`json_extract(new.data,'$.number')`)
 )
 
+const emptyGuideSearch = "livetv_empty_guide_search"
+
+const activateEmptyGuideSearch = `
+UPDATE livetv_search_state SET active=1,ready=1 WHERE id=1
+ AND NOT EXISTS (SELECT 1 FROM livetv_channels)
+ AND NOT EXISTS (SELECT 1 FROM livetv_programmes);`
+
 func init() {
 	// FTS docids and readiness are disposable engine-local metadata. Keeping
 	// readiness in a dump without its FTS tables would skip the next backfill.
@@ -44,11 +52,28 @@ func init() {
 		store.RegisterLocalTable(table)
 	}
 	store.RegisterRestore("livetv_search", func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		// Keep the migration seed for active: SQLite starts idle; PostgreSQL
-		// maintains GIN indexes unconditionally and starts active.
-		_, err := tx.ExecContext(ctx, `UPDATE livetv_search_state SET ready=0 WHERE id=1`)
-		return nil, err
+		if store.RestoreDialect(ctx) == store.Postgres {
+			// PostgreSQL maintains GIN indexes unconditionally.
+			_, err := tx.ExecContext(ctx, `UPDATE livetv_search_state SET active=1,ready=0 WHERE id=1`)
+			return nil, err
+		}
+		// Restore populated guides without building FTS. An empty guide
+		// can start ready, just as it does after migration.
+		if _, err := tx.ExecContext(ctx, `UPDATE livetv_search_state SET active=0,ready=0 WHERE id=1`); err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, activateEmptyGuideSearch)
+			return err
+		}, nil
 	}, "livetv_search_channel_keys", "livetv_search_programme_keys", "livetv_search_channels", "livetv_search_channels_compact", "livetv_search_programmes")
+
+	// An empty guide already has a complete index. Activate its import
+	// triggers before the first lineup arrives so sports reads never start
+	// a size-dependent backfill for newly imported guides.
+	store.RegisterAfter(emptyGuideSearch, "livetv")
+	store.Register(emptyGuideSearch, 1, activateEmptyGuideSearch)
+	store.RegisterDialect(emptyGuideSearch, 1, store.Postgres, "")
 
 	// Index changes happen in the import transaction, without a worker or polling.
 	store.Register("livetv", 21, `
@@ -402,15 +427,45 @@ func (s *Service) allowedProgrammeWithLookup(ctx context.Context, u *core.User, 
 	return s.allowedWithLookup(ctx, u, c, p, lookup, false)
 }
 
+// liveSearchWait is how long the coming programmes of a search are waited for.
+var liveSearchWait = time.Second
+
+// searchMatch is the full-text query for airings that have every word, or all of them
+// written as one.
+func searchMatch(plainWords []string, pg bool) string {
+	compact := strings.Join(plainWords, "")
+	words := make([]string, len(plainWords))
+	for i, w := range plainWords {
+		if pg {
+			words[i] = w + ":*"
+		} else {
+			words[i] = "\"" + w + "\"*"
+		}
+	}
+	and, or, one := " AND ", " OR ", "\""+compact+"\"*"
+	if pg {
+		and, or, one = " & ", " | ", compact+":*"
+	}
+	match := strings.Join(words, and)
+	if len(plainWords) > 1 && compact != "" {
+		match = "(" + match + ")" + or + one
+	}
+	return match
+}
+
 // SearchLiveTV searches identities once, regardless of group overlap. Only a
 // bounded candidate window is decoded and checked by the normal viewer policy.
 func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query string, limit int) (frontend.LiveSearchResults, error) {
+	return h.searchLiveTV(ctx, viewer, query, limit, false)
+}
+
+func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query string, limit int, groupAirings bool) (frontend.LiveSearchResults, error) {
 	out := frontend.LiveSearchResults{Channels: []frontend.LiveTVChannel{}, Programmes: []frontend.LiveTVProgramme{}}
 	plainWords := searchWords(query)
 	if len(plainWords) == 0 || len(query) > 1024 {
 		return out, nil
 	}
-	if !h.s.enabled(ctx) {
+	if !h.s.Enabled() {
 		return out, ctx.Err()
 	}
 	ctx, policy, err := h.s.withPolicy(ctx, viewer)
@@ -432,35 +487,74 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	h.s.searchMu.Lock()
 	out.Partial = !h.s.searchReady
 	h.s.searchMu.Unlock()
-	words := make([]string, len(plainWords))
-	for i, w := range plainWords {
-		if pg {
-			words[i] = w + ":*"
-		} else {
-			words[i] = "\"" + w + "\"*"
-		}
-	}
-	var match string
-	if pg {
-		match = strings.Join(words, " & ")
-		if len(plainWords) > 1 && compactQ != "" {
-			match = "(" + match + ") | " + compactQ + ":*"
-		}
-	} else {
-		match = strings.Join(words, " AND ")
-		if len(plainWords) > 1 && compactQ != "" {
-			match = "(" + match + ") OR \"" + compactQ + "\"*"
-		}
-	}
+	match := searchMatch(plainWords, pg)
 	// The unary + strips p's column affinity so SQLite probes
 	// livetv_search_channel_guide for each match. Without it every matched
 	// programme scans the whole channel table (25 s for "office" on a large
 	// lineup).
 	cq := `SELECT id FROM livetv_search_channels WHERE livetv_search_channels MATCH ? ORDER BY rank LIMIT 400`
-	pq := `SELECT c.id,p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
+	form, err := h.s.guideForm(ctx)
+	if err != nil {
+		return out, err
+	}
+	found, ties := form.searched(false)
+	pq := `SELECT c.id,` + form.data() + ` FROM ` + found + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,` + ties + ` LIMIT 400`
 	if pg {
 		cq = `SELECT id FROM livetv_channels WHERE to_tsvector('simple', livetv_channel_search_text(data::jsonb->>'name', data::jsonb->>'number', data::jsonb->>'guideId')) @@ to_tsquery('simple',?) ORDER BY id LIMIT 400`
-		pq = `SELECT c.id,p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND c.data::jsonb->>'guideId'=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
+		// Resolve the active storage once per channel. Read the earliest matches
+		// in start-time order so broad terms can stop via the time index. Keep
+		// the whole last timestamp for the channel ID tie-break. OFFSET 0 keeps
+		// the lookup lateral so it doesn't undo the programme index order.
+		pq = `WITH channel_guides AS MATERIALIZED (
+			SELECT c.id, c.data::jsonb->>'guideId' AS guide_id,
+			       COALESCE(active.storage_id, source.id) AS storage_id
+			FROM livetv_channels c
+			CROSS JOIN LATERAL (
+				SELECT COALESCE(NULLIF(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId') AS id
+			) source
+			LEFT JOIN livetv_guide_generations active ON active.source_id=source.id AND active.active=1
+			WHERE active.storage_id IS NOT NULL OR NOT EXISTS (
+				SELECT 1 FROM livetv_guide_generations reserved WHERE reserved.storage_id=source.id
+			)
+		), first_start_times AS (
+			SELECT c.id,p.data,p.start_ms,p.source_id,p.channel_id
+			FROM livetv_programmes p
+			JOIN LATERAL (
+				SELECT c.id FROM channel_guides c
+				WHERE c.storage_id=p.source_id AND c.guide_id=p.channel_id
+				OFFSET 0
+			) c ON TRUE
+			WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?)
+			AND p.end_ms>? AND p.start_ms<?
+			ORDER BY p.start_ms
+			FETCH FIRST 400 ROWS WITH TIES
+		)
+		SELECT id,data FROM first_start_times
+		ORDER BY start_ms,id,source_id,channel_id
+		LIMIT 400`
+		if form.lean {
+			// The hits come first, from the text index. Ordered in one step,
+			// PostgreSQL walks a common word's airings by time instead and works
+			// out the words of every one it passes, at half a millisecond each.
+			pq = `WITH hits AS MATERIALIZED (
+			SELECT p.id,p.channel,p.start_ms FROM livetv_airings p
+			WHERE to_tsvector('simple', livetv_airing_search_text(p.data)) @@ to_tsquery('simple',?)
+			AND p.end_ms>? AND p.start_ms<?
+		), channel_guides AS MATERIALIZED (
+			SELECT c.id, k.id AS channel, k.source_id, k.guide_id
+			FROM livetv_channels c
+			JOIN livetv_airing_channels k ON k.source_id=COALESCE(NULLIF(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')
+				AND k.guide_id=c.data::jsonb->>'guideId'
+		), first_start_times AS (
+			SELECT c.id,h.id AS airing,h.start_ms,c.source_id,c.guide_id
+			FROM hits h JOIN channel_guides c ON c.channel=h.channel
+			ORDER BY h.start_ms
+			FETCH FIRST 400 ROWS WITH TIES
+		)
+		SELECT f.id,` + form.data() + ` FROM first_start_times f JOIN livetv_airings p ON p.id=f.airing
+		ORDER BY f.start_ms,f.id,f.source_id,f.guide_id
+		LIMIT 400`
+		}
 	}
 	channelCandIDs := []string{}
 	seenCand := map[string]bool{}
@@ -486,11 +580,16 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		}
 		return re
 	}
-	if err := collectChannelIDs(cq, match); err != nil {
-		return out, err
+	// An incomplete imported index is never read: what it would return
+	// depends on how far its backfill has come. The fallbacks below read
+	// every imported channel instead, and programmes wait for the index.
+	if !out.Partial {
+		if err := collectChannelIDs(cq, match); err != nil {
+			return out, err
+		}
 	}
 	if !pg {
-		if utf8.RuneCountInString(compactQ) >= 3 {
+		if utf8.RuneCountInString(compactQ) >= 3 && !out.Partial {
 			compactSQL := `SELECT id FROM livetv_search_channels_compact WHERE livetv_search_channels_compact MATCH ? ORDER BY rank LIMIT 400`
 			if err := collectChannelIDs(compactSQL, `"`+compactQ+`"`); err != nil {
 				return out, err
@@ -512,34 +611,47 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		}
 	}
 	now := h.s.o.Now()
-	rows, err := h.s.o.DB.QueryContext(ctx, pq, match, now.UnixMilli(), now.Add(7*24*time.Hour).UnixMilli())
-	if err != nil {
-		return out, err
-	}
 	ps := []Programme{}
 	progChannelIDs := []string{}
-	for rows.Next() {
-		var id string
-		var raw []byte
-		if err = rows.Scan(&id, &raw); err != nil {
-			break
+	readProgrammes := func(ctx context.Context) error {
+		rows, err := h.s.o.DB.QueryContext(ctx, pq, match, now.UnixMilli(), now.Add(7*24*time.Hour).UnixMilli())
+		if err != nil {
+			return err
 		}
-		var p Programme
-		if err = json.Unmarshal(raw, &p); err != nil {
-			break
+		for rows.Next() {
+			var id string
+			var raw []byte
+			if err = rows.Scan(&id, &raw); err != nil {
+				break
+			}
+			var p Programme
+			if err = decodeAiring(raw, &p); err != nil {
+				break
+			}
+			p.ChannelID = id
+			p.ID = fmt.Sprintf("%s-%d", id, p.Start.UnixMilli())
+			ps = append(ps, p)
+			progChannelIDs = append(progChannelIDs, id)
 		}
-		p.ChannelID = id
-		p.ID = fmt.Sprintf("%s-%d", id, p.Start.UnixMilli())
-		ps = append(ps, p)
-		progChannelIDs = append(progChannelIDs, id)
+		re := rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		return re
 	}
-	re := rows.Err()
-	rows.Close()
-	if err != nil {
-		return out, err
-	}
-	if re != nil {
-		return out, re
+	if !out.Partial {
+		// What the words of an airing are costs PostgreSQL half a millisecond, and
+		// "the" is in nearly every description: that took 13 seconds. Apps that search
+		// with every letter send it on the way to a title. The films, shows and channels
+		// go out without the coming programmes then.
+		wait, cancel := context.WithTimeout(ctx, liveSearchWait)
+		err := readProgrammes(wait)
+		late := wait.Err() != nil && ctx.Err() == nil
+		cancel()
+		if err != nil && !late {
+			return out, err
+		}
 	}
 	viewID := int64(0)
 	if viewer != nil {
@@ -567,7 +679,7 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		ps = append(ps, p)
 		progChannelIDs = append(progChannelIDs, id)
 	}
-	re = vr.Err()
+	re := vr.Err()
 	vr.Close()
 	if e != nil {
 		return out, e
@@ -628,6 +740,8 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	})
 	channelIDs := map[string]bool{}
 	seen := map[string]bool{}
+	seenSlots := map[string]bool{}
+	seenProgrammes := map[string]bool{}
 	for i := 0; i < len(ps) && len(out.Programmes) < limit; {
 		if err := ctx.Err(); err != nil {
 			return out, err
@@ -638,10 +752,12 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		for i < len(ps) && len(batch) < batchSize {
 			p := ps[i]
 			i++
-			if _, ok := allowed[p.ChannelID]; !ok || seen[p.ID] {
+			if _, ok := allowed[p.ChannelID]; !ok || (!groupAirings && seen[p.ID]) {
 				continue
 			}
-			seen[p.ID] = true
+			if !groupAirings {
+				seen[p.ID] = true
+			}
 			batch = append(batch, p)
 			if p.policyTag == nil && p.Item.Key != 0 {
 				preloadKeys = append(preloadKeys, p.Item.Key)
@@ -662,6 +778,16 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 			p := batch[j]
 			c := allowed[p.ChannelID]
 			if h.s.allowedProgrammeWithLookup(ctx, viewer, c, &p, policyCache.lookup(c)) {
+				if groupAirings {
+					programme := dvrProgramme(p, c.Name)
+					slot := dvr.AiringKey(programme)
+					identity := consoleProgrammeIdentity(p, programme, slot)
+					if seenSlots[slot] || seenProgrammes[identity] {
+						continue
+					}
+					seenSlots[slot] = true
+					seenProgrammes[identity] = true
+				}
 				out.Programmes = append(out.Programmes, toFrontendProgramme(p))
 				if !channelIDs[c.ID] {
 					channelIDs[c.ID] = true
@@ -673,8 +799,31 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	return out, nil
 }
 
+func consoleProgrammeIdentity(p Programme, programme dvr.Programme, slot string) string {
+	if p.Item.Key != 0 {
+		return "item:" + p.Item.Key.String()
+	}
+	if identity := dvr.EpisodeKey(programme); identity != slot {
+		return identity
+	}
+	// Some guides publish only a title and a description for a repeat.
+	// Keep separate slots when there is no description to identify it by.
+	if summary := dvr.NormTitle(p.Item.Summary); summary != "" && !p.Item.Live {
+		return "description:" + dvr.NormTitle(p.Item.Title) + ":" + summary
+	}
+	return slot
+}
+
 // First use asks for preparation and returns immediately; never walk a large
 // lineup in a search request. Backfill yields between small write transactions.
+//
+// Whether a search reads the imported guide's index is decided by the
+// index's recorded state alone (livetv_search_state.ready), read once: a
+// complete index is used from the first request, and an incomplete one (a
+// restored or upgraded guide whose backfill has not finished) is not read
+// at all, so no request reads differently because the build is part-way.
+// Personal and virtual schedules index into their own table in the same
+// background build and never change which statements a search runs.
 func (s *Service) demandSearchIndex(ctx context.Context) error {
 	s.searchDemanded.Store(true)
 	s.searchMu.Lock()
@@ -682,42 +831,45 @@ func (s *Service) demandSearchIndex(ctx context.Context) error {
 	if s.searchClosed {
 		return core.ErrNotAvailable
 	}
-	if s.searchReady {
+	if s.searchBuilt || s.searchBuilding {
 		return nil
 	}
 	if store.DialectOf(s.o.DB) == store.Postgres {
 		// PostgreSQL maintains GIN indexes unconditionally.
-		s.searchReady = true
+		s.searchReady, s.searchBuilt = true, true
 		return nil
 	}
 	var ready int
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT ready FROM livetv_search_state WHERE id=1`).Scan(&ready); err != nil {
 		return err
 	}
-	if !s.searchBuilding {
-		s.searchBuilding = true
-		done := make(chan struct{})
-		s.searchDone = done
-		s.wg.Add(1)
-		s.ctxMu.Lock()
-		workerCtx := s.ctx
-		s.ctxMu.Unlock()
-		go func() {
-			defer s.wg.Done()
-			err := s.buildSearchIndex(workerCtx, ready == 0)
-			s.searchMu.Lock()
-			s.searchBuilding = false
-			s.searchReady = err == nil
-			if s.searchDone == done {
-				s.searchDone = nil
-			}
-			close(done)
-			s.searchMu.Unlock()
-			if err != nil && !errors.Is(err, context.Canceled) {
-				s.o.Logger.Warn("live search index preparation failed", "error", err)
-			}
-		}()
+	if ready == 1 {
+		s.searchReady = true
 	}
+	s.searchBuilding = true
+	done := make(chan struct{})
+	s.searchDone = done
+	s.wg.Add(1)
+	s.ctxMu.Lock()
+	workerCtx := s.ctx
+	s.ctxMu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		err := s.buildSearchIndex(workerCtx, ready == 0)
+		s.searchMu.Lock()
+		s.searchBuilding = false
+		if err == nil {
+			s.searchReady, s.searchBuilt = true, true
+		}
+		if s.searchDone == done {
+			s.searchDone = nil
+		}
+		close(done)
+		s.searchMu.Unlock()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			s.o.Logger.Warn("live search index preparation failed", "error", err)
+		}
+	}()
 	return nil
 }
 
@@ -738,15 +890,28 @@ func (s *Service) isSearchReady() bool {
 // waits briefly for small lineups to finish indexing without blocking on
 // tens-of-thousands-of-channel backfills.
 func (s *Service) prepareWatchSearchIndex(ctx context.Context) (bool, error) {
+	if s.isSearchReady() {
+		return true, nil
+	}
+	// The sports matcher only reads the channel and guide index. Personal
+	// and virtual search initialization can proceed independently when
+	// those search surfaces are used.
+	var ready int
+	if err := s.o.DB.QueryRowContext(ctx, `SELECT ready FROM livetv_search_state WHERE id=1`).Scan(&ready); err != nil {
+		return false, err
+	}
+	if ready == 1 {
+		return true, nil
+	}
 	if err := s.demandSearchIndex(ctx); err != nil {
 		return false, err
 	}
 	s.searchMu.Lock()
-	ready := s.searchReady
+	active := s.searchReady
 	done := s.searchDone
 	s.searchMu.Unlock()
-	if ready || done == nil {
-		return ready, nil
+	if active || done == nil {
+		return active, nil
 	}
 	timer := time.NewTimer(100 * time.Millisecond)
 	defer timer.Stop()
@@ -759,118 +924,22 @@ func (s *Service) prepareWatchSearchIndex(ctx context.Context) (bool, error) {
 	return s.isSearchReady(), nil
 }
 func (s *Service) buildSearchIndex(ctx context.Context, backfill bool) error {
+	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_search_state SET active=1 WHERE id=1`); err != nil {
 		return err
 	}
-	tables := []string{}
 	if backfill && store.DialectOf(s.o.DB) != store.Postgres {
-		tables = []string{"livetv_channels", "livetv_programmes"}
-	}
-	for _, table := range tables {
-		var last int64
-		for {
-			var end int64
-			err := s.o.DB.QueryRowContext(ctx, `SELECT coalesce(max(rowid),0) FROM (SELECT rowid FROM `+table+` WHERE rowid>? ORDER BY rowid LIMIT 500)`, last).Scan(&end)
-			if err != nil {
+		form, err := s.guideForm(ctx)
+		if err != nil {
+			return err
+		}
+		works := []importedSearchBackfill{channelSearchBackfill, programmeSearchBackfill}
+		if form.lean {
+			works = works[:1] // every airing is indexed as it is stored
+		}
+		for _, work := range works {
+			if err := s.backfillImportedSearch(ctx, work); err != nil {
 				return err
-			}
-			if end == 0 {
-				break
-			}
-			keyQuery := `INSERT INTO livetv_search_channel_keys(id) SELECT id FROM livetv_channels WHERE rowid>? AND rowid<=? ON CONFLICT DO NOTHING`
-			if table == "livetv_programmes" {
-				keyQuery = `INSERT INTO livetv_search_programme_keys(source,channel,start) SELECT source_id,channel_id,start_ms FROM livetv_programmes WHERE rowid>? AND rowid<=? ON CONFLICT DO NOTHING`
-			}
-			batch, err := s.o.DB.BeginTx(ctx, nil)
-			if err != nil {
-				return err
-			}
-			if _, err = batch.ExecContext(ctx, keyQuery, last, end); err != nil {
-				batch.Rollback()
-				return err
-			}
-			var batchCount int
-			if table == "livetv_channels" {
-				type chanIndexRow struct {
-					docid   int64
-					id      string
-					name    string
-					number  string
-					guideID string
-				}
-				rs, qerr := batch.QueryContext(ctx, `SELECT k.docid,c.id,coalesce(json_extract(c.data,'$.name'),''),coalesce(json_extract(c.data,'$.number'),''),coalesce(json_extract(c.data,'$.guideId'),'') FROM livetv_channels c JOIN livetv_search_channel_keys k ON k.id=c.id WHERE c.rowid>? AND c.rowid<=?`, last, end)
-				if qerr != nil {
-					batch.Rollback()
-					return qerr
-				}
-				buf := make([]chanIndexRow, 0, 500)
-				for rs.Next() {
-					var r chanIndexRow
-					if qerr = rs.Scan(&r.docid, &r.id, &r.name, &r.number, &r.guideID); qerr != nil {
-						break
-					}
-					buf = append(buf, r)
-				}
-				re := rs.Err()
-				rs.Close()
-				if qerr != nil {
-					batch.Rollback()
-					return qerr
-				}
-				if re != nil {
-					batch.Rollback()
-					return re
-				}
-				batchCount = len(buf)
-				mainStmt, serr := batch.PrepareContext(ctx, `INSERT OR REPLACE INTO livetv_search_channels(rowid,id,body) VALUES(?,?,?)`)
-				if serr != nil {
-					batch.Rollback()
-					return serr
-				}
-				compactStmt, cerr := batch.PrepareContext(ctx, `INSERT OR REPLACE INTO livetv_search_channels_compact(rowid,id,body) VALUES(?,?,?)`)
-				if cerr != nil {
-					mainStmt.Close()
-					batch.Rollback()
-					return cerr
-				}
-				for _, r := range buf {
-					if _, err = mainStmt.ExecContext(ctx, r.docid, r.id, channelSearchBody(r.name, r.number, r.guideID)); err != nil {
-						break
-					}
-					if _, err = compactStmt.ExecContext(ctx, r.docid, r.id, compactSearchText(r.name)+" "+compactSearchText(r.number)); err != nil {
-						break
-					}
-				}
-				mainStmt.Close()
-				compactStmt.Close()
-				if err != nil {
-					batch.Rollback()
-					return err
-				}
-			} else {
-				query := `INSERT OR REPLACE INTO livetv_search_programmes(rowid,source,channel,start,body) SELECT (SELECT docid FROM livetv_search_programme_keys k WHERE k.source=livetv_programmes.source_id AND k.channel=livetv_programmes.channel_id AND k.start=livetv_programmes.start_ms),source_id,channel_id,start_ms,livetv_search_fold(coalesce(json_extract(data,'$.item.title'),'') || ' ' || coalesce(json_extract(data,'$.item.episodeTitle'),'') || ' ' || coalesce(json_extract(data,'$.item.summary'),'')) FROM livetv_programmes WHERE rowid>? AND rowid<=?`
-				res, qerr := batch.ExecContext(ctx, query, last, end)
-				if qerr != nil {
-					batch.Rollback()
-					return qerr
-				}
-				if n, rerr := res.RowsAffected(); rerr == nil {
-					batchCount = int(n)
-				}
-			}
-			if err = batch.Commit(); err != nil {
-				return err
-			}
-			last = end
-			if batchCount < 500 {
-				continue
-			}
-			timer := time.NewTimer(10 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
 			}
 		}
 	}
@@ -893,7 +962,7 @@ func (s *Service) buildSearchIndex(ctx context.Context, backfill bool) error {
 }
 
 func (s *Service) ownerSearchRoute(w http.ResponseWriter, r *http.Request) {
-	result, err := (liveTVHost{s: s}).SearchLiveTV(r.Context(), &core.User{IsOwner: true}, r.URL.Query().Get("q"), 8)
+	result, err := (liveTVHost{s: s}).searchLiveTV(r.Context(), &core.User{IsOwner: true}, r.URL.Query().Get("q"), 8, true)
 	channels := []map[string]any{}
 	programmes := []map[string]any{}
 	for _, c := range result.Channels {
@@ -1017,7 +1086,7 @@ func (s *Service) searchAllowedChannelsWithPolicy(ctx context.Context, viewer *c
 			copy := a
 			p = &copy
 		}
-		if p == nil && c.Kind == "virtual" && viewer != nil && (viewer.MaxContentRating != "" || policy.MaxRating != "") {
+		if p == nil && c.Kind == "virtual" && viewer != nil && policy.needsProgramme(viewer) {
 			continue
 		}
 		if p != nil && p.policyTag == nil && p.Item.Key != 0 {

@@ -28,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -1192,6 +1193,92 @@ func TestLocalFoldersClientsEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("home_videos_web", func(t *testing.T) {
+		for _, legacy := range []bool{true, false} {
+			name := "New Home Videos"
+			present := libraries.DefaultCataloguePresentations(core.TypeHomeVideo)
+			if legacy {
+				name = "Existing Home Videos"
+				present.MediaBrowser.CollectionType = "movies"
+			} else if present.MediaBrowser.CollectionType != "homevideos" {
+				t.Fatalf("new library default = %q", present.MediaBrowser.CollectionType)
+			}
+			lib, err := a.libraries.Create(ctx, name, core.TypeHomeVideo, nil, "", present, libraries.WithCatalogueSources([]string{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rootDir := t.TempDir()
+			clip := writeTimedFixtureFile(t, rootDir, "Birthday.mp4", personalMP4Bytes, settledOld)
+			probesByPath[filepath.Clean(clip)] = probesByPath[filepath.Clean(birthdayPath)]
+			root, err := svc.CreateRoot(ctx, lib.ID, rootDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ingestProbeAllowed.Store(true)
+			_, err = runner.ScanRoot(ctx, strconv.FormatInt(root.ID, 10))
+			ingestProbeAllowed.Store(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			libGUID, err := ids.GUID(ids.View, int64(lib.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, client := range []struct {
+				prefix, views string
+				headers       map[string]string
+			}{
+				{"/jellyfin", "/UserViews?userId=" + userGUID, jfHeaders},
+				{"/emby", "/Users/" + userGUID + "/Views", emHeaders},
+			} {
+				type item struct{ ID, Name, Type, CollectionType string }
+				get := func(path string) []item {
+					t.Helper()
+					code, _, raw := doReq(http.MethodGet, client.prefix+path, "", client.headers)
+					var page struct{ Items []item }
+					if err := json.Unmarshal(raw, &page); code != http.StatusOK || err != nil {
+						t.Fatalf("%s %s got %d: %s (decode %v)", client.prefix, path, code, raw, err)
+					}
+					return page.Items
+				}
+				views := get(client.views)
+				if !slices.ContainsFunc(views, func(it item) bool { return it.ID == libGUID && it.Name == name && it.CollectionType == "homevideos" }) {
+					t.Fatalf("%s %s lacks the Home Videos collection: %+v", client.prefix, name, views)
+				}
+				itemsPath := "/Items"
+				if client.prefix == "/emby" {
+					itemsPath = "/Users/" + userGUID + itemsPath
+				}
+				query := url.Values{
+					"userId": {userGUID}, "parentId": {libGUID},
+					"enableImageTypes": {"Primary", "Backdrop"},
+					"fields":           {"MediaSourceCount", "PrimaryImageAspectRatio"},
+					"imageTypeLimit":   {"1"}, "limit": {"100"}, "startIndex": {"0"},
+					"sortBy": {"SortName"}, "sortOrder": {"Ascending"},
+				}
+				// Jellyfin Web 12.4 sends repeated item types for its
+				// nonrecursive Folders tab. Videos and Movies recurse.
+				for _, tab := range []struct {
+					types     []string
+					recursive string
+				}{
+					{[]string{"Folder", "Photo", "PhotoAlbum", "Video"}, "false"},
+					{[]string{"Video"}, "true"},
+				} {
+					query["includeItemTypes"] = tab.types
+					query.Set("recursive", tab.recursive)
+					if items := get(itemsPath + "?" + query.Encode()); len(items) != 1 || items[0].Name != "Birthday" || items[0].Type != "Video" {
+						t.Fatalf("%s %s (%v) got %+v, want one Video", client.prefix, name, tab.types, items)
+					}
+				}
+				query.Set("includeItemTypes", "Movie")
+				if movies := get(itemsPath + "?" + query.Encode()); len(movies) != 0 {
+					t.Fatalf("%s %s returned personal files as Movies: %+v", client.prefix, name, movies)
+				}
+			}
+		}
+	})
+
 	t.Run("jellyfin_emby", func(t *testing.T) {
 		// 1. /Users/{u}/Views exposes CollectionType "unknown" in Jellyfin and "mixed" in Emby.
 		checkViews := func(prefix string, hdr map[string]string, wantCollectionType string) {
@@ -1734,6 +1821,8 @@ func TestLocalFoldersClientsEndToEnd(t *testing.T) {
 		}{
 			{"plex-home-hubs", "/hubs", plexHeaders},
 			{"vela-home-rows", "/vela/v0/rows", velaHeaders},
+			{"jellyfin-global-latest", "/jellyfin/Items/Latest?userId=" + userGUID, jfHeaders},
+			{"emby-global-latest", "/emby/Users/" + userGUID + "/Items/Latest", emHeaders},
 		} {
 			gCode, _, gRaw := doReq(http.MethodGet, globalCheck.path, "", globalCheck.hdr)
 			if gCode != http.StatusOK {
@@ -1958,4 +2047,303 @@ func TestLocalFoldersClientsEndToEnd(t *testing.T) {
 	if got := transcoder.probes.Load(); got != 0 {
 		t.Fatalf("request-time transcoder probes = %d, want 0", got)
 	}
+}
+
+func setupSplitEpisodeFolders(t *testing.T) (*App, *core.User, core.Library, core.Library) {
+	t.Helper()
+	a := setupTestApp(t, true)
+	ctx := context.Background()
+	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "test-owner"); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := a.users.Owner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed Breaking Bad with 2 seasons and 3 episodes in the canonical catalogue.
+	showKey := core.ShowKey(1396)
+	s1Key := core.SeasonKey(1396, 1)
+	s2Key := core.SeasonKey(1396, 2)
+	e11Key := core.EpisodeKey(1396, 1, 1)
+	e12Key := core.EpisodeKey(1396, 1, 2)
+	e21Key := core.EpisodeKey(1396, 2, 1)
+	rel := time.Date(2008, 1, 20, 0, 0, 0, 0, time.UTC)
+	for _, title := range []core.Title{
+		{Key: showKey, Type: core.TypeShow, Title: "Breaking Bad", Year: 2008, Released: rel, LeafCount: 3, ChildCount: 2, IDs: core.IDs{TMDB: 1396}},
+		{Key: s1Key, Type: core.TypeSeason, Title: "Season 1", Season: 1, ShowKey: showKey, ParentTitle: "Breaking Bad", ShowIDs: core.IDs{TMDB: 1396}, LeafCount: 2},
+		{Key: s2Key, Type: core.TypeSeason, Title: "Season 2", Season: 2, ShowKey: showKey, ParentTitle: "Breaking Bad", ShowIDs: core.IDs{TMDB: 1396}, LeafCount: 1},
+		{Key: e11Key, Type: core.TypeEpisode, Title: "Pilot", Season: 1, Episode: 1, ShowKey: showKey, ParentTitle: "Season 1", ShowTitle: "Breaking Bad", ShowIDs: core.IDs{TMDB: 1396}, Released: rel},
+		{Key: e12Key, Type: core.TypeEpisode, Title: "Cat's in the Bag", Season: 1, Episode: 2, ShowKey: showKey, ParentTitle: "Season 1", ShowTitle: "Breaking Bad", ShowIDs: core.IDs{TMDB: 1396}, Released: rel.AddDate(0, 0, 7)},
+		{Key: e21Key, Type: core.TypeEpisode, Title: "Seven Thirty-Seven", Season: 2, Episode: 1, ShowKey: showKey, ParentTitle: "Season 2", ShowTitle: "Breaking Bad", ShowIDs: core.IDs{TMDB: 1396}, Released: rel.AddDate(1, 0, 0)},
+	} {
+		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := a.localMediaService()
+	libA, err := a.libraries.CreateLocalFolders(ctx, "Folder A", core.Presentations{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	libB, err := a.libraries.CreateLocalFolders(ctx, "Folder B", core.Presentations{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootA, err := svc.CreateRoot(ctx, libA.ID, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := svc.CreateRoot(ctx, libB.ID, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	attachEpisode := func(rootID int64, relPath string, season, episode int) {
+		t.Helper()
+		if err := svc.ApplyChanges(ctx, rootID, []localmedia.Change{{
+			Op: localmedia.OpAdded,
+			Entry: localmedia.Entry{
+				RelPath: relPath, Size: 8 << 20, ModTime: time.Unix(1700000000, 0), Kind: localmedia.KindVideo,
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ApplyProposals(ctx, rootID, []localmedia.Proposal{{
+			RelPath:    relPath,
+			Kind:       "episode",
+			Candidates: []localmedia.Candidate{{TMDB: 1396, Title: "Breaking Bad", Year: 2008, Kind: "episode", Score: 1}},
+			Confidence: 1,
+			Source:     "parse+search",
+			Season:     season,
+			Episodes:   []int{episode},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Folder A owns only S01E01; Folder B owns S01E02 and S02E01.
+	attachEpisode(rootA.ID, "Breaking Bad/S01E01.mkv", 1, 1)
+	attachEpisode(rootB.ID, "Breaking Bad/S01E02.mkv", 1, 2)
+	attachEpisode(rootB.ID, "Breaking Bad/S02E01.mkv", 2, 1)
+	a.publishLibrarySections()
+
+	return a, owner, libA, libB
+}
+
+func TestPlexFolderLibraryShowAllLeavesAndLeafCountScoped(t *testing.T) {
+	a, owner, libA, libB := setupSplitEpisodeFolders(t)
+	ctx := context.Background()
+	showKey := core.ShowKey(1396)
+	s1Key := core.SeasonKey(1396, 1)
+	e11Key := core.EpisodeKey(1396, 1, 1)
+	e12Key := core.EpisodeKey(1396, 1, 2)
+
+	// Mark S01E02 (in Folder B) watched; Folder A must still report viewedLeafCount=0.
+	if err := a.state.ScrobbleMany(ctx, owner.ID, []core.RatingKey{e12Key}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(a.Handler())
+	t.Cleanup(srv.Close)
+	a.frontends.start(ctx, srv.Listener.Addr())
+	t.Cleanup(a.frontends.stop)
+
+	plexGet := func(path string) struct {
+		MediaContainer struct {
+			Directory []struct {
+				Key             string `json:"key"`
+				LeafCount       int    `json:"leafCount"`
+				ViewedLeafCount int    `json:"viewedLeafCount"`
+			} `json:"Directory"`
+			Metadata []struct {
+				RatingKey       string `json:"ratingKey"`
+				Type            string `json:"type"`
+				LeafCount       int    `json:"leafCount"`
+				ChildCount      int    `json:"childCount"`
+				ViewedLeafCount int    `json:"viewedLeafCount"`
+			} `json:"Metadata"`
+		} `json:"MediaContainer"`
+	} {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Plex-Token", "test-owner")
+		req.Header.Set("X-Plex-Client-Identifier", "plex-folder-scope-test")
+		req.Header.Set("Accept", "application/json")
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", path, res.StatusCode, raw)
+		}
+		var out struct {
+			MediaContainer struct {
+				Directory []struct {
+					Key             string `json:"key"`
+					LeafCount       int    `json:"leafCount"`
+					ViewedLeafCount int    `json:"viewedLeafCount"`
+				} `json:"Directory"`
+				Metadata []struct {
+					RatingKey       string `json:"ratingKey"`
+					Type            string `json:"type"`
+					LeafCount       int    `json:"leafCount"`
+					ChildCount      int    `json:"childCount"`
+					ViewedLeafCount int    `json:"viewedLeafCount"`
+				} `json:"Metadata"`
+			} `json:"MediaContainer"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode %s: %v (%s)", path, err, raw)
+		}
+		return out
+	}
+
+	secA := strconv.FormatInt(int64(libA.ID), 10)
+	// Section listings inside Folder A scope leafCount/childCount/viewedLeafCount strictly to Folder A.
+	for _, path := range []string{"/library/sections/" + secA + "/all", "/library/sections/" + secA + "/all?type=2"} {
+		mc := plexGet(path).MediaContainer
+		if len(mc.Metadata) != 1 || mc.Metadata[0].RatingKey != showKey.String() ||
+			mc.Metadata[0].LeafCount != 1 || mc.Metadata[0].ChildCount != 1 || mc.Metadata[0].ViewedLeafCount != 0 {
+			t.Fatalf("%s metadata = %+v, want show with leafCount=1 childCount=1 viewedLeafCount=0", path, mc.Metadata)
+		}
+	}
+	seasonsMC := plexGet("/library/sections/" + secA + "/all?type=3").MediaContainer
+	if len(seasonsMC.Metadata) != 1 || seasonsMC.Metadata[0].RatingKey != s1Key.String() ||
+		seasonsMC.Metadata[0].LeafCount != 1 || seasonsMC.Metadata[0].ViewedLeafCount != 0 {
+		t.Fatalf("section A seasons = %+v, want only S1 with leafCount=1 viewedLeafCount=0", seasonsMC.Metadata)
+	}
+	sectionLeaves := plexGet("/library/sections/" + secA + "/allLeaves").MediaContainer
+	if len(sectionLeaves.Metadata) != 1 || sectionLeaves.Metadata[0].RatingKey != e11Key.String() {
+		t.Fatalf("section A allLeaves = %+v, want only S01E01 (%s)", sectionLeaves.Metadata, e11Key)
+	}
+
+	// When only Folder A exposes the show (built-in TV Shows & Folder B hidden),
+	// direct /library/metadata/{show}, /children, and /allLeaves also scope strictly to Folder A.
+	if err := a.libraries.SetHidden(ctx, core.LibraryShows, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.libraries.SetHidden(ctx, libB.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	a.publishLibrarySections()
+
+	showDetail := plexGet("/library/metadata/" + showKey.String()).MediaContainer
+	if len(showDetail.Metadata) != 1 || showDetail.Metadata[0].LeafCount != 1 ||
+		showDetail.Metadata[0].ChildCount != 1 || showDetail.Metadata[0].ViewedLeafCount != 0 {
+		t.Fatalf("show detail = %+v, want leafCount=1 childCount=1 viewedLeafCount=0", showDetail.Metadata)
+	}
+	showChildren := plexGet("/library/metadata/" + showKey.String() + "/children").MediaContainer
+	if len(showChildren.Metadata) != 1 || showChildren.Metadata[0].RatingKey != s1Key.String() ||
+		showChildren.Metadata[0].LeafCount != 1 || showChildren.Metadata[0].ViewedLeafCount != 0 {
+		t.Fatalf("show children = %+v, want only S1 with leafCount=1", showChildren.Metadata)
+	}
+	if len(showChildren.Directory) != 1 || showChildren.Directory[0].LeafCount != 1 || showChildren.Directory[0].ViewedLeafCount != 0 {
+		t.Fatalf("show children allLeaves directory = %+v, want leafCount=1 viewedLeafCount=0", showChildren.Directory)
+	}
+	showLeaves := plexGet("/library/metadata/" + showKey.String() + "/allLeaves").MediaContainer
+	if len(showLeaves.Metadata) != 1 || showLeaves.Metadata[0].RatingKey != e11Key.String() {
+		t.Fatalf("show allLeaves = %+v, want only S01E01 (%s)", showLeaves.Metadata, e11Key)
+	}
+}
+
+// Moonfin asks at the server root. A favorite in a folder that is no longer
+// shared must not fill a page or contribute to its total, even when another
+// episode of the same show is still visible.
+func TestMoonfinLocalEpisodeFavoritesHTTP(t *testing.T) {
+	a, owner, _, libB := setupSplitEpisodeFolders(t)
+	ctx := t.Context()
+	local, err := identity.NewLocal(a.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerID, err := local.CreateViewer(ctx, "moonfin", "password-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.users.RefreshViewers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := a.users.ActiveUser(ctx, viewerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer.AllowedLibraries = []core.LibraryID{libB.ID}
+	if err := a.users.UpdateUser(ctx, *viewer); err != nil {
+		t.Fatal(err)
+	}
+	// Seed existing favorites directly so access changes cannot prune the
+	// test input. Only the owner has favorited the final episode.
+	first, second, last := core.EpisodeKey(1396, 1, 1), core.EpisodeKey(1396, 1, 2), core.EpisodeKey(1396, 2, 1)
+	for id, keys := range map[int64][]core.RatingKey{
+		owner.ID: {last, second},
+		viewerID: {first, second},
+	} {
+		for i, key := range keys {
+			if _, err := a.db.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,role,added_at,sort_order)
+				VALUES(?,'title',?,'episode',1,?)`, id, key.String(), i); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Both folders remain available to the owner. Remove the built-in
+	// catalogue so it cannot supply a second path to the same episodes.
+	if err := a.libraries.SetHidden(ctx, core.LibraryShows, true); err != nil {
+		t.Fatal(err)
+	}
+	a.publishLibrarySections()
+	inst, err := a.frontends.registry.Mount(ctx, "jellyfin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.frontends.registry.Unmount(ctx, "jellyfin")
+	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(id int64, want ...core.RatingKey) {
+		t.Helper()
+		uid, err := ids.GUID(ids.User, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := grants.Issue(ctx, id, nil, "jellyfin", core.Device{ID: uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for offset := 0; offset <= len(want); offset++ {
+			path := "/jellyfin/Items?userId=" + uid + "&Recursive=true&Filters=IsFavorite&IncludeItemTypes=Episode&SortBy=SortName&SortOrder=Ascending&StartIndex=" + strconv.Itoa(offset) + "&Limit=1&EnableTotalRecordCount=true&Fields=UserData"
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			r.Header.Set("Authorization", `MediaBrowser Client="Moonfin", DeviceId="`+uid+`", Token="`+token+`"`)
+			w := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(w, r)
+			var page struct {
+				TotalRecordCount int
+				Items            []struct {
+					ID       string `json:"Id"`
+					UserData struct{ IsFavorite bool }
+				}
+			}
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.TotalRecordCount != len(want) {
+				t.Fatalf("viewer %d offset %d want total %d, got HTTP %d %s", id, offset, len(want), w.Code, w.Body)
+			}
+			if offset == len(want) {
+				if len(page.Items) != 0 {
+					t.Fatalf("viewer %d past end: %+v", id, page)
+				}
+			} else if len(page.Items) != 1 || page.Items[0].ID != ids.RatingKeyGUID(want[offset]) || !page.Items[0].UserData.IsFavorite {
+				t.Fatalf("viewer %d offset %d want favorite %s, got %+v", id, offset, want[offset], page)
+			}
+		}
+	}
+	check(owner.ID, second, last)
+	check(viewerID, second)
 }

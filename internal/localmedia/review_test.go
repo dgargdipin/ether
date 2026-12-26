@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	_ "github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -171,8 +173,8 @@ func TestOfflineInterruptBlocksConfirmMissingUntilFreshOnlineScan(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Scan 2 starts at T+1h, then drops offline mid-walk.
-	now = now.Add(time.Hour)
+	// Scan 2 starts after the grace period, then drops offline mid-walk.
+	now = now.Add(25 * time.Hour)
 	if err := svc.MarkScanStarted(ctx, root.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +261,7 @@ func TestConfirmMissingDirPrefixNormalizationAndMidBatchOffline(t *testing.T) {
 		}
 	}
 
-	now = now.Add(time.Hour)
+	now = now.Add(25 * time.Hour)
 	if err := svc.MarkScanStarted(ctx, root.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1115,6 +1117,36 @@ func TestMultiEpisodeNoDuplicatesAndVersionGroups(t *testing.T) {
 	if err != nil || len(mrels) != 2 || mrels[0].Size != 40_000 || mrels[1].Size != 10_000 {
 		t.Fatalf("version group releases = %+v, %v", mrels, err)
 	}
+
+	// A single page can mix movies, episodes sharing the same file, and
+	// known misses without changing release order or version identity.
+	for _, viewer := range []*core.Viewer{nil, {ID: 1, AllowedLibraries: []core.LibraryID{8}}} {
+		page := svc.WithReleasePage(ctx, viewer, []core.SearchRequest{
+			{Type: core.TypeMovie, IDs: core.IDs{TMDB: 603}},
+			{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 100}, Season: 1, Episode: 2},
+			{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 100}, Season: 1, Episode: 3},
+			{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 100}, Season: 1, Episode: 4},
+		})
+		for _, slot := range []struct {
+			id              localmedia.TitleIdentity
+			season, episode int
+		}{
+			{movieID, -1, 0}, {showID, 1, 2}, {showID, 1, 3}, {showID, 1, 4},
+		} {
+			want, err := svc.LocalReleases(core.WithCatalogViewer(ctx, viewer), slot.id, slot.season, slot.episode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readCtx, stats := store.WithQueryStats(core.WithCatalogViewer(page, viewer))
+			got, err := svc.LocalReleases(readCtx, slot.id, slot.season, slot.episode)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("slot %v versions = %+v (%v), want %+v", slot, got, err, want)
+			}
+			if stats.Queries() > 0 {
+				t.Fatalf("slot %v reread the database after preparation", slot)
+			}
+		}
+	}
 }
 
 func TestResolveNeedsLookSameTitleKeepsMembershipAndClearsStaleFields(t *testing.T) {
@@ -1213,5 +1245,44 @@ func TestOpMissingIdempotentBatchYieldingAndRemoveRootPreservesDisk(t *testing.T
 	b, err := os.ReadFile(diskFile)
 	if err != nil || string(b) != "keep-me" {
 		t.Fatalf("RemoveRoot touched disk file: %q, %v", string(b), err)
+	}
+}
+
+func TestMemoizedLocalReleasesUsesCurrentNodeRootStatus(t *testing.T) {
+	ctx := t.Context()
+	db, online := openSvcDB(t, localmedia.Options{NodeID: "online-node"})
+	offline, err := localmedia.New(db, localmedia.Options{NodeID: "offline-node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	root, err := online.CreateRoot(ctx, 7, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootID := strconv.FormatInt(root.ID, 10)
+	legacy, err := localmedia.New(db, localmedia.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.ApplyRootStatus(ctx, localmedia.RootStatus{RootID: rootID, Reason: "offline"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := online.ApplyRootStatus(ctx, localmedia.RootStatus{RootID: rootID, Online: true}); err != nil {
+		t.Fatal(err)
+	}
+	const name = "movie.mkv"
+	addFile(t, online, root.ID, name, 100, localmedia.KindVideo)
+	matchMovie(t, online, root.ID, name, localmedia.Proposal{Confidence: 1})
+
+	// An offline node's negative result must not hide a title on an
+	// online node, even when both readers use the same request memo.
+	ctx = reqmemo.With(ctx)
+	id := localmedia.IdentityFromIDs(core.IDs{TMDB: 603}, "movie")
+	if releases, err := offline.LocalReleases(ctx, id, -1, 0); err != nil || len(releases) != 0 {
+		t.Fatalf("offline node offered releases: %v, %v", releases, err)
+	}
+	if releases, err := online.LocalReleases(ctx, id, -1, 0); err != nil || len(releases) != 1 {
+		t.Fatalf("online node did not offer its release: %v, %v", releases, err)
 	}
 }

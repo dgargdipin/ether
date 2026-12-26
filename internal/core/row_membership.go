@@ -2,6 +2,19 @@ package core
 
 import "context"
 
+type collectionRowPresentedMoviesKey struct{}
+
+// WithCollectionRowPresentedMovies lets a frontend include its movie
+// presentations in the Movies scope of a generated row.
+func WithCollectionRowPresentedMovies(ctx context.Context, keys map[RatingKey]bool) context.Context {
+	return context.WithValue(ctx, collectionRowPresentedMoviesKey{}, keys)
+}
+
+func CollectionRowPresentedMovies(ctx context.Context) map[RatingKey]bool {
+	keys, _ := ctx.Value(collectionRowPresentedMoviesKey{}).(map[RatingKey]bool)
+	return keys
+}
+
 // RowKeyScope accepts titles in source order. A zero limit keeps all matches.
 type RowKeyScope struct {
 	Limit int

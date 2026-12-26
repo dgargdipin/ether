@@ -28,13 +28,13 @@ func (d *rateLiveDecoder) Next(ctx context.Context) (transcode.RawFrame, error) 
 	case <-timer.C:
 	}
 	frame, err := d.broadcastFakeDecoder.Next(ctx)
-	frame.SourcePTS = d.start.Sub(d.ptsOrigin) + tick
+	frame.SourcePTS = d.start.Sub(d.ptsOrigin).Round(d.format.FrameTime(1)) + tick
 	frame.SourcePTSValid = true
 	return frame, err
 }
 
-func (d *rateLiveDecoder) RetrySlowLiveVideo() bool {
-	return d.requestCPU != nil && d.requestCPU()
+func (d *rateLiveDecoder) RetrySlowLiveVideo() (bool, bool) {
+	return d.requestCPU != nil && d.requestCPU(), false
 }
 
 func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
@@ -83,11 +83,18 @@ func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
 				return UpstreamHealth{Kind: "ts", LiveSocket: true, ReserveDepth: time.Second, PaceAhead: 2 * time.Second}
 			},
 			reopen: func() (transcode.Decoder, error) {
+				return nil, errors.New("slow video recovery reopened at the live edge")
+			},
+			reopenSlow: func(at time.Duration) (transcode.Decoder, error) {
 				opens.Add(1)
 				if !requested.Load() {
 					return nil, errors.New("decoder reopened without a CPU request")
 				}
-				return makeDecoder(time.Now().Add(200*time.Millisecond), 125, 100), nil
+				// Start with a future source tick even though no replacement
+				// output has aired yet. Hardware must play up to the join.
+				cpu := makeDecoder(time.Now().Add(200*time.Millisecond), 125, 100)
+				cpu.ptsOrigin = cpu.start.Add(-at - 5*format.FrameTime(1))
+				return cpu, nil
 			},
 		}
 		input := newBroadcastInput(b.ctx, plan, decoder, nil, format)
@@ -100,6 +107,7 @@ func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
 		watch, stop := context.WithTimeout(t.Context(), 21*time.Second)
 		defer stop()
 		sawRepeat, sawCPU := false, false
+		var lastPTS time.Duration
 		for tick := int64(0); format.FrameTime(tick) < 20*time.Second; tick++ {
 			frame, ok := queue.pop(watch)
 			want := origin.Add(format.FrameTime(tick))
@@ -107,7 +115,7 @@ func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
 				frame.ReleaseVideo()
 				t.Fatalf("tick %d was due at %v, received at %v with output time %v", tick, want, time.Now(), frame.OutputTime)
 			}
-			picture, hasPTS := frame.Video[0], frame.SourcePTSValid
+			picture, hasPTS, pts := frame.Video[0], frame.SourcePTSValid, frame.SourcePTS
 			hasPCM := len(frame.PCM) == tickSamples(format, tick)*format.Channels*2 && frame.PCM[len(frame.PCM)-1] != 0
 			frame.ReleaseVideo()
 			if !hasPCM || (picture != 80 && picture != 100) {
@@ -115,6 +123,12 @@ func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
 			}
 			if sawCPU && (picture != 100 || !hasPTS) {
 				t.Fatalf("tick %d lost the fast CPU decoder", tick)
+			}
+			if picture == 100 && !sawCPU && pts-lastPTS != format.FrameTime(1) {
+				t.Fatalf("CPU splice skipped sound: previous source PTS %v, incoming %v", lastPTS, pts)
+			}
+			if hasPTS {
+				lastPTS = pts
 			}
 			sawRepeat = sawRepeat || !hasPTS
 			sawCPU = sawCPU || picture == 100
@@ -127,10 +141,14 @@ func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
 
 type changingLiveDecoder struct {
 	picture bool
+	once    bool
 }
 
 func (d *changingLiveDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
 	if d.picture {
+		if d.once {
+			d.picture = false
+		}
 		return transcode.RawFrame{Video: []byte{1}, SourcePTS: time.Second, SourcePTSValid: true}, nil
 	}
 	return transcode.RawFrame{}, transcode.ErrInputChanged
@@ -216,4 +234,28 @@ func TestLiveChangeStormFailsOver(t *testing.T) {
 	if firstStorm || secondStorm || before != p.ladder.state("healed").changes {
 		t.Fatal("duplicate change signature counted as a storm")
 	}
+}
+
+// Only complete new pictures count, but they don't need to have reached the
+// playout clock before a short-lived decoder is replaced.
+func TestLiveChangeStormAllowsRepeatedProductiveSplices(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		p := &providerBroadcastPlanner{ladder: newSteadyLadder(), s: &Service{o: Options{Now: time.Now}}}
+		open := func() (transcode.Decoder, error) {
+			return &changingLiveDecoder{picture: true, once: true}, nil
+		}
+		first, _ := open()
+		d := &providerBroadcastDecoder{decoder: first, reopen: open, planner: p, sourceID: "primary",
+			life: ctx, frame: time.Second / 30, ready: func() {}}
+		defer d.Close()
+		for i := range steadyChangeLimit + 1 {
+			frame, err := d.Next(ctx)
+			if err != nil || !frame.SourcePTSValid {
+				t.Fatalf("picture %d: valid timestamp = %v, error = %v", i, frame.SourcePTSValid, err)
+			}
+			frame.ReleaseVideo()
+		}
+	})
 }

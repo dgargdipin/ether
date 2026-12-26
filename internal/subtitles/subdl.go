@@ -132,6 +132,7 @@ type subdlResponse struct {
 		LanguageCode string   `json:"language_code"`
 		Releases     []string `json:"releases"`
 		HI           bool     `json:"hi"`
+		AITranslated bool     `json:"ai_translated"`
 		FullSeason   bool     `json:"full_season"`
 	} `json:"subtitles"`
 }
@@ -237,6 +238,8 @@ func (s *Service) searchSubDL(ctx context.Context, title *core.Title, lang, rele
 			Release:    release,
 			Releases:   d.Releases,
 			HearingImp: d.HI,
+			// ai_translated marks SubDL's AI translations.
+			AITranslated: d.AITranslated,
 			// SubDL has no uploader-rank or download-count signal; the
 			// release-name token overlap and HI penalty in Rank carry
 			// the ordering.
@@ -303,7 +306,7 @@ func (s *Service) downloadSubDL(ctx context.Context, c Candidate) ([]byte, error
 		return nil, logredact.TransportError(err, "subdl", nil)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("subdl download: HTTP %d", resp.StatusCode)
+		return nil, refusedResponse(fmt.Errorf("subdl download: HTTP %d", resp.StatusCode), resp, s.now())
 	}
 	if len(raw) > maxSubtitleBytes {
 		return nil, fmt.Errorf("subtitle download too large")

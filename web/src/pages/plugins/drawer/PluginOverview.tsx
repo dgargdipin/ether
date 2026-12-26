@@ -6,6 +6,7 @@ import { Badge, Button, Skeleton, Switch, cn, toast } from "@braedonsaunders/app
 import {
   AlertTriangle,
   ArrowUpRight,
+  ChevronDown,
   Film,
   LayoutGrid,
   Library,
@@ -52,10 +53,12 @@ import {
   type PluginFeedOverview,
   type PluginLiveEventSummary,
   type PluginLiveEventsOverview,
+  type PluginLiveWatchTarget,
   type PluginScreenOverview,
 } from "../types";
 import { callImdb, resolveTitles, resultCount, type PluginCall, type TitleCardLite } from "./calls";
 import { formatPollInterval, healthSummary, type HealthSummary } from "./health";
+import { IndexerActivity, isIndexerSource, type IndexerActivityState } from "./IndexerActivity";
 import { liveTVKind, primaryContribution } from "./kinds";
 
 /**
@@ -66,6 +69,7 @@ import { liveTVKind, primaryContribution } from "./kinds";
 export function PluginOverview({
   detail,
   calls,
+  indexerActivity,
   onClose,
   onRetry,
   onFresh,
@@ -74,6 +78,7 @@ export function PluginOverview({
 }: {
   detail: PluginDetail;
   calls: PluginCall[] | null;
+  indexerActivity: IndexerActivityState;
   onClose: () => void;
   onRetry: () => Promise<void>;
   /** Reload the plugin quietly after a live call, so its health is current. */
@@ -121,6 +126,7 @@ export function PluginOverview({
       <LiveNow
         detail={detail}
         calls={calls}
+        indexerActivity={indexerActivity}
         liveEvents={liveEvents}
         onClose={onClose}
         onFresh={onFresh}
@@ -150,8 +156,6 @@ interface PluginLiveEventsState {
   error: string;
   reload: () => void;
 }
-
-const LIVE_EVENTS_LIMIT = 12;
 
 function usePluginLiveEvents(
   detail: PluginDetail,
@@ -186,7 +190,7 @@ function usePluginLiveEvents(
     setLoading(true);
     setError("");
 
-    const path = `/plugins/${encodeURIComponent(detail.id)}/live-events?limit=${LIVE_EVENTS_LIMIT}`;
+    const path = `/plugins/${encodeURIComponent(detail.id)}/live-events?allLive=1`;
 
     void (async () => {
       try {
@@ -503,12 +507,14 @@ function LibrarySyncNow({
 function LiveNow({
   detail,
   calls,
+  indexerActivity,
   liveEvents,
   onClose,
   onFresh,
 }: {
   detail: PluginDetail;
   calls: PluginCall[] | null;
+  indexerActivity: IndexerActivityState;
   liveEvents: PluginLiveEventsState;
   onClose: () => void;
   onFresh?: () => void;
@@ -521,6 +527,14 @@ function LiveNow({
     case "list_source":
       return <CatalogueNow detail={detail} onClose={onClose} onFresh={onFresh} />;
     case "stream_source":
+      if (isIndexerSource(detail)) {
+        return (
+          <DashboardPanel title={t("Searches and downloads")} icon={<Film size={16} />}>
+            <p className="mb-3 text-sm text-fg-muted">{t("This month")}</p>
+            <IndexerActivity state={indexerActivity} />
+          </DashboardPanel>
+        );
+      }
       return (
         <LookupsNow
           detail={detail}
@@ -598,6 +612,13 @@ function LiveEventsNow({
 }) {
   useLocale();
   const { data, loading, error } = state;
+  const [openWatch, setOpenWatch] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleWatch = (id: string) =>
+    setOpenWatch((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
   const hasVelaScreen = Boolean(
     (data?.screens ?? []).some((s) => s.frontends.some((fe) => fe.id === "vela")) ||
     (detail.manifest.ether?.contributes?.screens ?? []).some(
@@ -668,6 +689,9 @@ function LiveEventsNow({
           const leagueLabel = ev.league?.abbr || ev.league?.name || "";
           const leagueTitle = ev.league?.name || ev.league?.abbr || "";
           const leader = ev.ranking?.[0];
+          const watch = ev.watch ?? [];
+          const watchOpen = watch.length > 0 && openWatch.has(ev.id);
+          const watchLabel = tn(ev.watchCount, "{count} watch target", "{count} watch targets");
           return (
             <li
               key={ev.id}
@@ -691,15 +715,33 @@ function LiveEventsNow({
                     <span className="text-xs text-fg-muted">{formatUpcomingWhen(ev)}</span>
                   )}
                 </div>
-                <span
-                  className={cn(
-                    "inline-flex shrink-0 items-center gap-1 text-xs",
-                    ev.watchCount > 0 ? "font-medium text-fg-muted" : "text-fg-subtle",
-                  )}
-                >
-                  <Tv size={12} aria-hidden />
-                  {tn(ev.watchCount, "{count} watch target", "{count} watch targets")}
-                </span>
+                {watch.length > 0 ? (
+                  <button
+                    type="button"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md text-xs font-medium text-fg-muted hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    aria-expanded={watchOpen}
+                    aria-controls={`watch-${ev.id}`}
+                    onClick={() => toggleWatch(ev.id)}
+                  >
+                    <Tv size={12} aria-hidden />
+                    {watchLabel}
+                    <ChevronDown
+                      size={12}
+                      aria-hidden
+                      className={cn("transition-transform", watchOpen && "rotate-180")}
+                    />
+                  </button>
+                ) : (
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0 items-center gap-1 text-xs",
+                      ev.watchCount > 0 ? "font-medium text-fg-muted" : "text-fg-subtle",
+                    )}
+                  >
+                    <Tv size={12} aria-hidden />
+                    {watchLabel}
+                  </span>
+                )}
               </div>
               <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
                 {pair && hasScore ? (
@@ -740,6 +782,7 @@ function LiveEventsNow({
                   </span>
                 ) : null}
               </div>
+              {watchOpen ? <WatchTargetList id={`watch-${ev.id}`} targets={watch} /> : null}
             </li>
           );
         })}
@@ -751,6 +794,53 @@ function LiveEventsNow({
     <DashboardPanel title={t("Live now")} icon={<Radio size={16} />} actions={actions}>
       {body}
     </DashboardPanel>
+  );
+}
+
+function WatchTargetList({ id, targets }: { id: string; targets: PluginLiveWatchTarget[] }) {
+  return (
+    <ul id={id} className="mt-2 divide-y divide-border/50 border-t border-border/50">
+      {targets.map((target, index) => {
+        const others = target.alternates?.length ?? 0;
+        const kind =
+          target.kind === "channel" ? null : target.kind === "addon" ? t("Add-on") : t("Plugin");
+        const details = [target.sourceName, kind].filter(Boolean).join(" · ");
+        return (
+          <li
+            key={`${target.kind}:${target.channelId || target.name}:${index}`}
+            className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {target.number ? (
+                <span className="w-8 shrink-0 tabular-nums text-fg-subtle">{target.number}</span>
+              ) : null}
+              <span className="truncate font-medium text-fg">{target.name}</span>
+              {details ? <span className="truncate text-fg-subtle">{details}</span> : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-2 text-fg-muted">
+              {others > 0 ? (
+                <span title={target.alternates?.map((alt) => alt.name).join(", ")}>
+                  {tn(others, "{count} other feed", "{count} other feeds")}
+                </span>
+              ) : null}
+              {target.confidence && target.confidence < 1 ? (
+                <span className="tabular-nums">
+                  {t("{percent}% match", { percent: formatNumber(target.confidence * 100, 0) })}
+                </span>
+              ) : null}
+              {!target.available ? (
+                <Badge variant="warning">{t("Unavailable right now")}</Badge>
+              ) : target.live ? (
+                <span className="inline-flex items-center gap-1 font-medium text-success">
+                  <span className="size-1.5 rounded-full bg-success" aria-hidden />
+                  {t("On now")}
+                </span>
+              ) : null}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

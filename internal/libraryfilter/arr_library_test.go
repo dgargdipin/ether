@@ -1,6 +1,7 @@
 package libraryfilter
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -21,12 +22,12 @@ func groupRule(op string, children ...core.CollectionRule) core.CollectionRule {
 
 func bindAllMembers(t *testing.T, f *Filter, memberKeys map[core.RatingKey]bool) *Filter {
 	t.Helper()
-	bound, err := f.BindCatalogue(nil, nil, func(id core.LibraryID, op string) (string, []any, func(*core.Title) bool) {
+	bound, err := f.BindCatalogue(nil, nil, func(id core.LibraryID, op string) (string, []any, func(context.Context, *core.Title) bool) {
 		sql := "EXISTS (SELECT 1 FROM arr_downloaded_titles d WHERE d.key=t.key)"
 		if op == "isNot" {
 			sql = "NOT " + sql
 		}
-		return sql, nil, func(title *core.Title) bool {
+		return sql, nil, func(_ context.Context, title *core.Title) bool {
 			in := title != nil && memberKeys[title.Key]
 			if op == "isNot" {
 				return !in
@@ -85,10 +86,10 @@ func TestForArrLibraryHandlesMixedConditionsAndGroups(t *testing.T) {
 		if len(indices) != 0 {
 			t.Fatalf("indices = %v, want empty", indices)
 		}
-		if !f.Hidden(inArrHorror) {
+		if !f.Hidden(context.Background(), inArrHorror) {
 			t.Fatal("original policy should still hide in-Arr horror")
 		}
-		if arr.Hidden(inArrHorror) {
+		if arr.Hidden(context.Background(), inArrHorror) {
 			t.Fatal("ForArrLibrary widened AND rule to hide genre Horror")
 		}
 		if q, _ := arr.SQLHidden(); q != "0=1" {
@@ -112,14 +113,14 @@ func TestForArrLibraryHandlesMixedConditionsAndGroups(t *testing.T) {
 		if !slices.Equal(indices, []int{1}) {
 			t.Fatalf("indices = %v, want [1]", indices)
 		}
-		if arr.Hidden(inArrDrama) {
+		if arr.Hidden(context.Background(), inArrDrama) {
 			t.Fatal("non-Horror in-Arr title should be visible")
 		}
-		if hidden, idx, _ := arr.MatchedHideRule(inArrHorror); !hidden || idx != 0 {
+		if hidden, idx, _ := arr.MatchedHideRule(context.Background(), inArrHorror); !hidden || idx != 0 {
 			t.Fatalf("Horror title matched (%v, %d), want (true, 0)", hidden, idx)
 		}
 		// Original filter must not be mutated.
-		if !f.Hidden(inArrDrama) {
+		if !f.Hidden(context.Background(), inArrDrama) {
 			t.Fatal("original filter was mutated")
 		}
 		q, _ := arr.SQLHidden()
@@ -151,10 +152,10 @@ func TestForArrLibraryHandlesMixedConditionsAndGroups(t *testing.T) {
 		if arr == f || !slices.Equal(indices, []int{0}) {
 			t.Fatalf("got (%p==%p, %v), want distinct pointer and [0]", arr, f, indices)
 		}
-		if arr.Hidden(inArrComedy) {
+		if arr.Hidden(context.Background(), inArrComedy) {
 			t.Fatal("AND group (In Arr AND Comedy) must not widen to Comedy")
 		}
-		if !arr.Hidden(inArrRatedR) {
+		if !arr.Hidden(context.Background(), inArrRatedR) {
 			t.Fatal("R-rated sibling branch in OR rule must still hide")
 		}
 	})
@@ -180,13 +181,13 @@ func TestForArrLibraryHandlesMixedConditionsAndGroups(t *testing.T) {
 			t.Fatalf("got (%p==%p, %v), want distinct pointer and [0]", arr, f, indices)
 		}
 		oldDrama := &core.Title{Key: 106, Type: core.TypeMovie, Genres: []string{"Drama"}, Year: 1995}
-		if arr.Hidden(oldDrama) {
+		if arr.Hidden(context.Background(), oldDrama) {
 			t.Fatal("old non-Horror title must be visible after stripping In Arr from OR group")
 		}
-		if arr.Hidden(inArrHorror) {
+		if arr.Hidden(context.Background(), inArrHorror) {
 			t.Fatal("new Horror title must be visible because year < 2000 is false")
 		}
-		if !arr.Hidden(inArrOldHorror) {
+		if !arr.Hidden(context.Background(), inArrOldHorror) {
 			t.Fatal("old Horror title must remain hidden")
 		}
 	})
@@ -212,7 +213,7 @@ func TestForArrLibraryHandlesMixedConditionsAndGroups(t *testing.T) {
 		if allArr == allF || len(allIdx) != 0 {
 			t.Fatalf("all isNot: got indices %v, want empty", allIdx)
 		}
-		if allArr.Hidden(inArrDrama) {
+		if allArr.Hidden(context.Background(), inArrDrama) {
 			t.Fatal("isNot group in AND rule must not invert or widen to Drama")
 		}
 
@@ -236,10 +237,10 @@ func TestForArrLibraryHandlesMixedConditionsAndGroups(t *testing.T) {
 		if anyArr == anyF || !slices.Equal(anyIdx, []int{0}) {
 			t.Fatalf("any isNot: got indices %v, want [0]", anyIdx)
 		}
-		if anyArr.Hidden(inArrDrama) {
+		if anyArr.Hidden(context.Background(), inArrDrama) {
 			t.Fatal("isNot group in OR rule must not invert to hide Drama")
 		}
-		if !anyArr.Hidden(inArrHorror) {
+		if !anyArr.Hidden(context.Background(), inArrHorror) {
 			t.Fatal("Horror sibling in OR rule must remain hidden")
 		}
 	})

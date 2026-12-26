@@ -78,15 +78,45 @@ func (b *Broker) collectSupersededLocked(replacement *brokerSession) []*brokerSe
 				continue
 			}
 		}
-		delete(b.sessions, id)
-		b.rememberRetiredLocked(s)
-		if r, ok := b.retired[id]; ok {
-			r.grant, r.replacedAt = s.grant, b.deps.Now()
-			b.retired[id] = r
-		}
+		b.markSupersededLocked(id, s)
 		old = append(old, s)
 	}
 	return old
+}
+
+// retireAppleTVPredecessors runs at encoder start under the broker owner
+// gate. A decision alone can be speculative, but a native Apple TV encoder
+// start replaces the device's preceding delivery of the same title.
+func (b *Broker) retireAppleTVPredecessors(ctx context.Context, current *brokerSession, playID string) error {
+	b.mu.Lock()
+	if b.closed || b.sessions[current.public.ID] != current || current.playID != playID {
+		b.mu.Unlock()
+		return core.ErrNotAvailable
+	}
+	var old []*brokerSession
+	if current.public.Device.ID != "" && !current.live && !current.discAuthored && !current.public.StaticRead {
+		for id, s := range b.sessions {
+			if s == current || s.public.ViewerID != current.public.ViewerID || s.clientID != current.clientID ||
+				s.public.Device.ID != current.public.Device.ID || s.public.Item != current.public.Item ||
+				s.live || s.discAuthored || s.public.StaticRead || s.public.StartedAt.After(current.public.StartedAt) ||
+				!plexAppleTVClient(string(s.public.Protocol), s.caps) {
+				continue
+			}
+			b.markSupersededLocked(id, s)
+			old = append(old, s)
+		}
+	}
+	b.mu.Unlock()
+	b.finishSuperseded(ctx, old, playID)
+	return ctx.Err()
+}
+
+func (b *Broker) markSupersededLocked(id string, s *brokerSession) {
+	delete(b.sessions, id)
+	b.rememberRetiredLocked(s)
+	r := b.retired[id]
+	r.grant, r.replacedAt = s.grant, b.deps.Now()
+	b.retired[id] = r
 }
 
 // retireAbandonedSources closes delivery attempts that have no remaining
@@ -104,7 +134,7 @@ func (b *Broker) retireAbandonedSources(current *brokerSession, opened time.Time
 		if s == nil || s.ID == current.playID || s.UserID != current.public.ViewerID ||
 			s.ClientID != current.clientID || s.Key != current.public.Item || s.Client.Protocol != current.public.Protocol ||
 			s.IndependentRead || s.Client.StaticRead || s.PlaybackGroup != "" || s.LiveChannel != nil ||
-			(s.PreparedOnly && s.BytesServed == 0 && s.ViewerState == "") ||
+			(s.PreparedOnly && !s.MediaDelivered() && s.ViewerState == "") ||
 			s.StartedAt.After(opened) || s.Watched > 0 || s.ViewerState == "playing" {
 			continue
 		}
@@ -190,7 +220,7 @@ func (b *Broker) finishSuperseded(ctx context.Context, entries []*brokerSession,
 				b.deps.OnEventError(err)
 			}
 		}
-		b.publish(ctx, sessionEvent("SessionStopped", old.public, nil))
+		b.publish(ctx, activePlaybackEvent("SessionStopped", old, nil))
 	}
 }
 

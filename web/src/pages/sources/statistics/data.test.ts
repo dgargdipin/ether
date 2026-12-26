@@ -169,8 +169,8 @@ describe("indexer statistics helpers", () => {
             days: null,
           },
           {
-            id: "dognzb",
-            name: "DOGnzb",
+            id: "example-indexer",
+            name: "Example Indexer",
             enabled: true,
             torrent: false,
             pausedUntil: future,
@@ -192,7 +192,7 @@ describe("indexer statistics helpers", () => {
     expect(rows.map((r) => [r.name, r.health, r.healthLabel])).toEqual([
       ["Giganews", "warning", "Needs attention"],
       ["TorrentGalaxy", "danger", "Definition missing"],
-      ["DOGnzb", "warning", "Needs attention"],
+      ["Example Indexer", "warning", "Needs attention"],
     ]);
   });
 });

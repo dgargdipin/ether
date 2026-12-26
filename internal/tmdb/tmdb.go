@@ -44,8 +44,20 @@ var ErrNoKey = errors.New("tmdb: no API key configured")
 // HTTPError is a non-2xx TMDB response.
 type HTTPError struct {
 	StatusCode int
-	StatusMsg  string
-	Body       string
+	// TMDBCode is the API's status_code, distinct from the HTTP status.
+	TMDBCode  int
+	StatusMsg string
+	Body      string
+}
+
+// IsInvalidPage identifies TMDB error 22. Some proxies return the message
+// without the numeric code. Never treat an unrelated HTTP 400 as end of data.
+func IsInvalidPage(err error) bool {
+	var e *HTTPError
+	if !errors.As(err, &e) || e.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	return e.TMDBCode == 22 || (e.TMDBCode == 0 && strings.HasPrefix(e.StatusMsg, "Invalid page: Pages start at 1 and max at "))
 }
 
 func (e *HTTPError) Error() string {
@@ -161,15 +173,16 @@ type Client struct {
 	log      *slog.Logger
 	opts     options
 
-	lim *rateLimiter
-	brk breaker
+	lim          *rateLimiter
+	brk, keepBrk breaker
 
-	mu         sync.Mutex
-	cache      *respCache
-	disk       *diskCache
-	flights    flight.Group[string, []byte]
-	generation uint64
-	cacheEpoch uint64 // advances when an authoritative fetch updates the cache
+	mu          sync.Mutex
+	cache       *respCache
+	disk        *diskCache
+	flights     flight.Group[string, []byte]
+	wireFlights flight.Group[string, wireResponse]
+	generation  uint64
+	cacheEpoch  uint64 // advances when an authoritative fetch updates the cache
 
 	cfgMu sync.RWMutex
 	img   *Configuration
@@ -179,6 +192,7 @@ type cacheEntry struct {
 	body    []byte
 	etag    string
 	expires time.Time
+	miss    error
 }
 
 // New creates a client with an explicit key (v3 api_key or v4 bearer).

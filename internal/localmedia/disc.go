@@ -34,12 +34,6 @@ func DiscRootOf(abs string) string {
 	return abs
 }
 
-// IsDiscFolderPath reports whether abs is a disc root (or its
-// BDMV/VIDEO_TS child) rather than a file.
-func IsDiscFolderPath(abs string) bool {
-	return isDiscFolderPath(abs, os.Open)
-}
-
 func isDiscFolderPath(abs string, open func(string) (*os.File, error)) bool {
 	root := DiscRootOf(abs)
 	for _, sub := range []string{"BDMV", "VIDEO_TS"} {

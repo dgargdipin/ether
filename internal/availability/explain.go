@@ -2,8 +2,10 @@ package availability
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -12,34 +14,91 @@ import (
 // TitleEvidence is why a title is shown or hidden. Codes are for the owner
 // console; they are not sentences.
 type TitleEvidence struct {
-	Code      string `json:"code"`
-	CheckedAt int64  `json:"checkedAt,omitempty"`
-	NextCheck int64  `json:"nextCheck,omitempty"`
-	Reason    string `json:"reason,omitempty"`
+	Code       string                 `json:"code"`
+	Rejections []observationRejection `json:"rejections,omitempty"`
+}
+
+type observationRejection struct {
+	Release string `json:"release"`
+	Reason  string `json:"reason"`
 }
 
 func (s *Service) Explain(ctx context.Context, key core.RatingKey) (TitleEvidence, error) {
+	return s.explain(ctx, key, false)
+}
+
+func (s *Service) explain(ctx context.Context, key core.RatingKey, withRejections bool) (TitleEvidence, error) {
 	t, err := s.d.Catalog.CachedTitle(ctx, key)
 	if err != nil || t == nil {
 		return TitleEvidence{Code: "unknown"}, err
 	}
 	ctx = WithDiscoveryMemo(ctx)
 	input := s.snapshotFor(ctx)
+	out, err := s.explainTitle(ctx, t, input)
+	if err == nil && withRejections {
+		out.Rejections, err = s.observationRejections(ctx, t.Key, input)
+	}
+	return out, err
+}
+
+func (s *Service) observationRejections(ctx context.Context, key core.RatingKey, input discoverySnapshot) ([]observationRejection, error) {
+	args := []any{key, input.policy}
+	for _, f := range input.sources.all {
+		if selected(input.availability.IndexerIDs, f.ID) {
+			args = append(args, f.ID)
+		}
+	}
+	if len(input.availability.IndexerIDs) == 0 {
+		args = append(args, "probe")
+	}
+	if len(args) == 2 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT name,reason FROM availability_releases
+ WHERE rating_key=? AND policy=? AND state='policy' AND reason<>'' AND source_id IN (`+store.Placeholders(len(args)-2)+`)
+ GROUP BY name,reason ORDER BY MAX(last_seen) DESC,name,reason LIMIT 12`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var rejections []observationRejection
+	for rows.Next() {
+		var r observationRejection
+		if err := rows.Scan(&r.Release, &r.Reason); err != nil {
+			return nil, err
+		}
+		rejections = append(rejections, r)
+	}
+	return rejections, rows.Err()
+}
+
+func (s *Service) explainTitle(ctx context.Context, t *core.Title, input discoverySnapshot) (TitleEvidence, error) {
+	key := t.Key
 	if input.usesReleaseDate(t.Type) && t.IsReleased(input.now) && input.evidenceEligible(*t) {
 		return TitleEvidence{Code: "release_date"}, nil
 	}
-	if !input.needsEvidence(*t) {
+	needsEvidence := input.needsEvidence(*t)
+	var holdCode string
+	if c, ok := s.d.Catalog.(interface {
+		MovieReleaseHold(context.Context, core.Title) catalog.BrowsabilityReason
+	}); ok && t.Type == core.TypeMovie {
+		if !t.IsReleased(input.now) && !s.hasPlaybackPin(t.Key) {
+			return TitleEvidence{Code: "outside"}, nil
+		}
+		holdCode = c.MovieReleaseHold(ctx, *t).Code
+	}
+	if holdCode == "release_gate_home" {
+		if !catalog.HomeReleaseAgeAdmitted(t, input.now) && s.theatricalOnlyMovies(ctx, []core.RatingKey{key})[key] {
+			return TitleEvidence{Code: "theatrical"}, nil
+		}
+		return TitleEvidence{Code: "home_release_wait"}, nil
+	}
+	ageAdmitted := input.availability.ModeFor(hiddenMovies) == config.ModeDigital && t.HomeReleased.IsZero() && catalog.HomeReleaseAgeAdmitted(t, input.now)
+	if holdCode == "" && (!needsEvidence || ageAdmitted) {
 		return TitleEvidence{Code: "outside"}, nil
 	}
-	visible := len(s.FilterDiscovery(ctx, []core.Title{*t})) == 1
-	check, err := s.readTitleCheck(ctx, key, input.gatePolicy)
-	if err != nil {
-		return TitleEvidence{}, err
-	}
-	out := TitleEvidence{Reason: check.reason}
-	if !check.checked.IsZero() {
-		out.CheckedAt = check.checked.Unix()
-	}
+	visible := holdCode == "" && len(s.FilterDiscovery(ctx, []core.Title{*t})) == 1
+	var out TitleEvidence
 	if visible {
 		if s.isGateOpenFor(ctx, input.gatePolicy, key, true) || s.hasPlayableObservation(ctx, key) {
 			out.Code = "playable"
@@ -48,18 +107,17 @@ func (s *Service) Explain(ctx context.Context, key core.RatingKey) (TitleEvidenc
 		if s.isGateOpen(ctx, input.gatePolicy, key) {
 			return TitleEvidence{Code: "search"}, nil
 		}
-		if check.state == "found" {
-			out.Code = "playable"
-			return out, nil
+		if t.Type == core.TypeMovie && input.availability.ModeFor(hiddenMovies) == config.ModeDigital {
+			observed := map[core.RatingKey]bool{}
+			s.acceptObservedHomeReleases(ctx, []core.RatingKey{key}, observed)
+			if observed[key] {
+				return TitleEvidence{Code: "search"}, nil
+			}
 		}
 		out.Code = "digital"
 		return out, nil
 	}
-	if check.state == "quality" {
-		out.Code = "quality"
-		return out, nil
-	}
-	if input.availability.ModeFor(hiddenMovies) == config.ModeDigital && s.theatricalOnlyMovies(ctx, []core.RatingKey{key})[key] {
+	if input.availability.ModeFor(hiddenMovies) == config.ModeDigital && !catalog.HomeReleaseAgeAdmitted(t, input.now) && s.theatricalOnlyMovies(ctx, []core.RatingKey{key})[key] {
 		out.Code = "theatrical"
 		return out, nil
 	}
@@ -93,6 +151,13 @@ func (s *Service) AwaitingDigitalRelease(ctx context.Context, t core.Title) bool
 	if !needsDigitalReleaseNotice(t, cfg, s.now()) {
 		return false
 	}
+	if cfg.ModeFor(hiddenMovies) == config.ModeDigital {
+		observed := map[core.RatingKey]bool{}
+		s.acceptObservedHomeReleases(ctx, []core.RatingKey{t.Key}, observed)
+		if observed[t.Key] {
+			return false
+		}
+	}
 	if s.hasGateTable && s.visibleGateKeys(ctx, s.currentGatePolicy(), []core.RatingKey{t.Key})[t.Key] {
 		return false
 	}
@@ -110,29 +175,33 @@ func (s *Service) AwaitingDigitalReleases(ctx context.Context, titles []core.Tit
 	}
 	_, cfg := s.discoverySnap()
 	now := s.now()
-	var keys []core.RatingKey
+	var keys []int64
 	for _, title := range titles {
 		if needsDigitalReleaseNotice(title, cfg, now) {
-			keys = append(keys, title.Key)
-			out[title.Key] = true
+			keys = append(keys, int64(title.Key))
 		}
 	}
 	if len(keys) == 0 {
 		return out, nil
 	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	query := `WITH wanted(rating_key) AS (` + ratingKeyJSONSet(store.DialectOf(s.db)) + `)
+		SELECT w.rating_key FROM wanted w
+		WHERE NOT EXISTS (SELECT 1 FROM availability_releases v WHERE v.rating_key=w.rating_key AND v.state='verified')`
+	args := []any{string(raw)}
+	if cfg.ModeFor(hiddenMovies) == config.ModeDigital {
+		query += ` AND NOT EXISTS (SELECT 1 FROM catalog_home_release_sources h WHERE h.key=w.rating_key)`
+	}
 	if s.hasGateTable {
-		for key := range s.visibleGateKeys(ctx, s.currentGatePolicy(), keys) {
-			delete(out, key)
+		if policy := s.currentGatePolicy(); policy != "" {
+			query += ` AND NOT ` + store.AvailabilityGateVisibleSQL("w.rating_key")
+			args = append(args, policy)
 		}
 	}
-	if len(out) == 0 {
-		return out, nil
-	}
-	args := make([]any, 0, len(out))
-	for key := range out {
-		args = append(args, int64(key))
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT rating_key FROM availability_releases WHERE rating_key IN (`+store.Placeholders(len(args))+`) AND state='verified'`, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +211,7 @@ func (s *Service) AwaitingDigitalReleases(ctx context.Context, titles []core.Tit
 		if err := rows.Scan(&key); err != nil {
 			return nil, err
 		}
-		delete(out, key)
+		out[key] = true
 	}
 	return out, rows.Err()
 }
@@ -153,6 +222,7 @@ func needsDigitalReleaseNotice(t core.Title, cfg config.Availability, now time.T
 	}
 	futureHomeDate := t.HomeReleaseChecked && t.HomeReleased.After(now)
 	recentDigital := cfg.ModeFor(hiddenMovies) == config.ModeDigital && evidenceWindow(t, now, cfg) &&
+		!catalog.HomeReleaseAgeAdmitted(&t, now) &&
 		now.Sub(t.Released) < time.Duration(cfg.EffectiveMovieEvidenceDays())*24*time.Hour
 	return futureHomeDate || recentDigital
 }

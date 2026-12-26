@@ -15,6 +15,8 @@ func TestCachePolicyValidation(t *testing.T) {
 		{"bad content", func(c *config.Cache) { c.PreloadContent = "all-files" }, "cache.preloadContent"},
 		{"bad blend", func(c *config.Cache) { v := 101; c.PreloadHouseholdWeight = &v }, "cache.preloadHouseholdWeight"},
 		{"bad household", func(c *config.Cache) { c.PreloadHouseholdScope = "everybody" }, "cache.preloadHouseholdScope"},
+		{"no chosen viewers", func(c *config.Cache) { c.PreloadEnabled = true; c.PreloadHouseholdScope = "viewers" }, "cache.preloadHouseholdViewers"},
+		{"too many chosen viewers", func(c *config.Cache) { c.PreloadHouseholdViewers = make([]int64, 65) }, "cache.preloadHouseholdViewers"},
 		{"oversized episode window", func(c *config.Cache) { c.PreloadEpisodesAhead = 25 }, "cache.preloadEpisodesAhead"},
 		{"unbounded history", func(c *config.Cache) { c.PreloadHistoryDays = 731 }, "cache.preloadHistoryDays"},
 		{"bad mode", func(c *config.Cache) { c.Mode = "infinite-magic" }, "cache.mode"},

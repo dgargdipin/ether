@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ const sourceSearchRoute = "/ether/search"
 const maxCategoryStreams = 1000
 
 var _ newznab.CategoryBackend = (*addonBackend)(nil)
+var _ newznab.BackgroundCategoryBackend = (*addonBackend)(nil)
 
 // AnswersCategories implements newznab.CategoryBackend.
 func (b *addonBackend) AnswersCategories(ctx context.Context, cats []int) (bool, error) {
@@ -40,6 +42,15 @@ func (b *addonBackend) AnswersCategories(ctx context.Context, cats []int) (bool,
 		return false, err
 	}
 	return rec.Enabled && rec.Manifest.SourceSearch().AnswersCategories(cats), nil
+}
+
+func (b *addonBackend) AllowsBackgroundCategorySearch(ctx context.Context) bool {
+	_, rec, err := b.record(ctx)
+	if err != nil || !rec.Enabled {
+		return false
+	}
+	decl := rec.Manifest.SourceSearch()
+	return decl != nil && decl.Background
 }
 
 // categorySearch asks the plugin's search route once.
@@ -53,10 +64,15 @@ func (b *addonBackend) categorySearch(ctx context.Context, mgr *plugins.Manager,
 	if len(cats) == 0 {
 		return nil, fmt.Errorf("indexer %q: %w", rec.Name, newznab.ErrCategoryUnsupported)
 	}
-	if err := reserve(ctx, "hit"); err != nil {
-		return nil, err
+	if core.UnattendedIndexerSearch(ctx) {
+		if !decl.Background {
+			return nil, newznab.ErrBackgroundSourcePluginSearch
+		}
+		if core.IndexerPurpose(ctx) == core.IndexerPurposeOther {
+			ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup)
+		}
 	}
-	if err := b.s.spendSearch(ctx, rec); err != nil {
+	if err := b.s.spendSearch(ctx, rec, reserve); err != nil {
 		return nil, err
 	}
 	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: sourceSearchRoute, Query: sourceSearchQuery(ctx, req, cats, decl), SearchPurpose: hostedSearchPurpose(ctx, rec)})
@@ -221,7 +237,7 @@ func (b *addonBackend) pluginCategoryNZB(ctx context.Context, plugin string, st 
 
 func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager, rec plugins.Record, r core.Release, reserve func(context.Context, string) error) ([]byte, error) {
 	indexers, ok := b.s.inner.(*newznab.Manager)
-	if !ok || !rec.Enabled || rec.Manifest.SourceSearch() == nil {
+	if !ok || !rec.Enabled || rec.Shadow || rec.Manifest.SourceSearch() == nil {
 		return nil, core.ErrSourceUnavailable
 	}
 	id, password, err := indexers.PluginSearchNZBRoute(ctx, rec.ID, r.GUID)
@@ -246,6 +262,22 @@ func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager,
 		return nil, core.ErrSourceUnavailable
 	}
 	body := []byte(resp.Body)
+	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		var download struct {
+			URL      string `json:"url"`
+			Password string `json:"password"`
+		}
+		if err := json.Unmarshal(body, &download); err != nil || download.URL == "" ||
+			len(download.Password) > newznab.MaxPluginSearchNZBPasswordBytes {
+			return nil, core.ErrSourceUnavailable
+		}
+		if strings.TrimSpace(download.Password) != "" {
+			password = download.Password
+		}
+		return mgr.DownloadSourceNZB(ctx, rec.ID, download.URL, newznab.MaxPluginSearchNZBDownloadBytes, func(body []byte) ([]byte, error) {
+			return newznab.PreparePluginSearchNZBDownload(body, password)
+		})
+	}
 	if rec.Manifest.RuntimeKind() == "hosted" {
 		// The hosted ABI wraps XML text in a JSON response envelope.
 		var xml string

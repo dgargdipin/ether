@@ -187,6 +187,15 @@ type PlaybackDurationSetter interface{ SetPlaybackDuration(time.Duration) }
 // media facts. Sources can use it to size playback read-ahead.
 type PlaybackRateSetter interface{ SetPlaybackRate(bytesPerSecond int64) }
 
+// ReadAheadLeadSetter accepts the reported playhead byte offset and the
+// number of bytes to fill ahead of the reader. A nonpositive lead withdraws
+// it. Playback keeps its reserve until the source both accepts the lead
+// and selects a reader that can cover this playback session's demand.
+type ReadAheadLeadSetter interface {
+	SetReadAheadLead(position, n int64) bool
+	DrivingReadAhead(playID string, position, n int64) bool
+}
+
 // PlaybackPosition exposes the optional RequestedPosition capability.
 type PlaybackPosition interface{ RequestedPosition() time.Duration }
 
@@ -251,6 +260,11 @@ type SectionCandidateSource interface {
 // segment cache may hold right now, the budget or the free-space floor's cap
 // when lower. -1 means unbounded and 0 means media bytes are not retained.
 type SegmentCacheLimit interface{ UsageLimit() int64 }
+
+// SegmentCacheRoom estimates room below the cache's eviction point and
+// within the measured free space. The read takes no lock. Zero means full
+// or unknown. Writes still go through the cache's own admission.
+type SegmentCacheRoom interface{ AdmissibleRoom() int64 }
 
 // SegmentPresence exposes the optional Has capability.
 type SegmentPresence interface{ Has(string, int) bool }
@@ -380,6 +394,13 @@ type ViewerInvalidator interface{ Invalidate(userID int64) }
 type SourceDeliveryObserver interface {
 	ObserveSourceDelivery(Release, float64)
 	ObserveSourceStall(Release, float64)
+}
+
+// PlaybackSourceSpeedObserver tracks delivery evidence for a release during
+// a real play, scoped to the selected title so episode rates stay separate.
+type PlaybackSourceSpeedObserver interface {
+	ObserveSlowPlaybackSource(RatingKey, Release)
+	ObserveRecoveredPlaybackSource(RatingKey, Release)
 }
 
 // ConcurrentRangeReaderAt keeps active demuxer range requests independent.

@@ -488,11 +488,19 @@ func EpisodeSeriesYear(name string, parsedYear int) int {
 	return parsedYear
 }
 
+// EpisodeSeriesYearIsTitle reports whether the series year is the only token
+// before the episode boundary. A caller with a matching catalogue title can
+// use that token as the title and leave the premiere year unspecified.
+func EpisodeSeriesYearIsTitle(name string) bool {
+	return memoized(seriesYears, name, episodeSeriesYear).yearIsTitle
+}
+
 // seriesYear is the year before a TV name's episode boundary, when the
 // name has a boundary (cut).
 type seriesYear struct {
-	year int
-	cut  bool
+	year        int
+	cut         bool
+	yearIsTitle bool
 }
 
 var seriesYears = newMemo[seriesYear]()
@@ -531,8 +539,9 @@ func episodeSeriesYear(name string) seriesYear {
 	if cut < 0 {
 		return seriesYear{}
 	}
-	info := core.ReleaseInfo{}
-	return seriesYear{year: parseYear(spaced[:cut], &info), cut: true}
+	prefix := spaced[:cut]
+	year, _ := parseYearAt(prefix)
+	return seriesYear{year: year, cut: true, yearIsTitle: year != 0 && len(strings.TrimSpace(prefix)) == 4}
 }
 
 // Scene separators can split apostrophes ("I.ll"), while catalogue titles

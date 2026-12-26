@@ -156,7 +156,7 @@ export function AddViewerDrawer({
       if (method === "local") {
         await apiFetch("/users/local", {
           method: "POST",
-          body: JSON.stringify({ username, password }),
+          body: JSON.stringify({ name, username, password }),
         });
         toast.success(t("Viewer added"));
       } else {

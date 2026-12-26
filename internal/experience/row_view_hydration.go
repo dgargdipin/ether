@@ -160,27 +160,61 @@ func RowViewHydrateEntries(ctx context.Context, viewer *core.User, refs []core.N
 		for _, key := range keys {
 			if t, ok := titles[key]; ok && t.ShowKey != 0 && !seen[t.ShowKey] {
 				seen[t.ShowKey] = true
-				parents = append(parents, t.ShowKey)
+				if _, found := titles[t.ShowKey]; !found {
+					parents = append(parents, t.ShowKey)
+				}
 			}
 		}
-		inherited, err := batch(ctx, parents)
-		if err != nil {
-			return RowViewHydrateLegacy(ctx, viewer, refs, one, cached)
+		var inherited map[core.RatingKey]core.Title
+		if len(parents) > 0 {
+			inherited, err = batch(ctx, parents)
+			if err != nil {
+				return RowViewHydrateLegacy(ctx, viewer, refs, one, cached)
+			}
 		}
 		vis := visibility
 		vis.GetTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
-			t, ok := inherited[key]
+			if !seen[key] {
+				return nil, core.ErrNotFound
+			}
+			t, ok := titles[key]
+			if !ok {
+				t, ok = inherited[key]
+			}
 			if !ok {
 				return nil, core.ErrNotFound
 			}
-			if t.Type == core.TypeMovie && t.HomeReleaseChecked && t.HomeReleased.IsZero() && !t.HomeReleaseFallbackAdmitted {
+			if !frontend.QuietIdentity(ctx) && t.Type == core.TypeMovie && t.HomeReleaseChecked && t.HomeReleased.IsZero() && !t.HomeReleaseFallbackAdmitted {
 				return read(ctx, key)
 			}
 			return &t, nil
 		}
+		movies := make([]core.Title, 0, len(keys))
+		for _, key := range keys {
+			if t, ok := titles[key]; ok && t.Type == core.TypeMovie {
+				movies = append(movies, t)
+			}
+		}
+		ctx = vis.PrepareLocalMovies(ctx, viewer, movies)
+		if preparer, ok := vis.Policy.(frontend.VisibilityEvidencePreparer); ok {
+			// The policy reads its stored evidence for the page and the
+			// parents it inherits from once; each check below reads none.
+			evidence := make([]core.Title, 0, len(titles)+len(inherited))
+			for _, t := range titles {
+				evidence = append(evidence, t)
+			}
+			for _, t := range inherited {
+				evidence = append(evidence, t)
+			}
+			if len(evidence) != 0 {
+				ctx = preparer.PrepareVisibilityEvidence(ctx, viewer, evidence)
+			}
+		}
 		var otherRefs []core.NeutralEntryRef
 		var otherIndexes []int
 		var discoveryTitles []core.Title
+		var scopedTitles []core.Title
+		scoped := vis.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer)
 		for i, ref := range part {
 			if ref.Kind != string(frontend.RowEntryTitle) {
 				otherRefs = append(otherRefs, ref)
@@ -197,25 +231,36 @@ func RowViewHydrateEntries(ctx context.Context, viewer *core.User, refs []core.N
 			if !ok || t.Key != key {
 				return nil, core.ErrNotFound
 			}
-			// CachedGet may persist an eligible home-release admission. Preserve that
-			// existing behavior instead of exposing the batch's unpersisted decision.
-			if t.Type == core.TypeMovie && t.HomeReleaseChecked && t.HomeReleased.IsZero() && !t.HomeReleaseFallbackAdmitted {
+			// Read-only pages use the release facts the batch has already checked.
+			// Other callers can still ask their single-item adapter to admit a fallback.
+			if !ref.DetailCollectionMember && !frontend.QuietIdentity(ctx) && t.Type == core.TypeMovie && t.HomeReleaseChecked && t.HomeReleased.IsZero() && !t.HomeReleaseFallbackAdmitted {
 				resolved, e := read(ctx, key)
 				if e != nil || resolved == nil {
 					return nil, core.ErrNotFound
 				}
 				t = *resolved
 			}
-			if !vis.Playable(ctx, viewer, &t) {
+			if scoped {
+				scopedTitles = append(scopedTitles, t)
+			} else if !vis.Playable(ctx, viewer, &t) {
 				return nil, core.ErrNotFound
 			}
-			if !ref.Watchlist {
+			if !ref.Watchlist && !ref.DetailCollectionMember {
 				discoveryTitles = append(discoveryTitles, t)
 			}
 			copy := t
 			out[i] = frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &copy}
 		}
-		if len(discoveryTitles) > 0 && len(vis.Available(ctx, viewer, discoveryTitles)) != len(discoveryTitles) {
+		admissionCtx := ctx
+		if len(scopedTitles) > 0 {
+			admissionCtx = vis.PrepareTitleScope(ctx, viewer, scopedTitles)
+			for i := range scopedTitles {
+				if !vis.Playable(admissionCtx, viewer, &scopedTitles[i]) {
+					return nil, core.ErrNotFound
+				}
+			}
+		}
+		if len(discoveryTitles) > 0 && len(vis.Available(admissionCtx, viewer, discoveryTitles)) != len(discoveryTitles) {
 			return nil, core.ErrNotFound
 		}
 		if len(otherRefs) > 0 {

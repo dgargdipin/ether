@@ -13,6 +13,7 @@ type target struct {
 	value   Observed
 	calls   int
 	failure string
+	onApply func()
 }
 
 func (t *target) Observe() (Observed, []Capability) {
@@ -20,6 +21,9 @@ func (t *target) Observe() (Observed, []Capability) {
 }
 func (t *target) Apply(_ context.Context, p Patch) string {
 	t.calls++
+	if t.onApply != nil {
+		t.onApply()
+	}
 	if t.failure != "" {
 		return t.failure
 	}
@@ -28,6 +32,41 @@ func (t *target) Apply(_ context.Context, p Patch) string {
 	}
 	return ""
 }
+
+func TestReceiptConflictDoesNotApplyNodeCommandTwice(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	local := &target{value: Observed{Weight: 1}}
+	s := &Service{Store: clusterconfig.NewNodeControls(db), NodeID: "n", Boot: "boot", Target: local}
+	s.reconcile(ctx)
+	weight := 3
+	request := Request{Boot: s.Boot, RequestID: "change", Patch: Patch{Weight: &weight}}
+	if _, err := s.Submit(ctx, s.NodeID, request); err != nil {
+		t.Fatal(err)
+	}
+	local.onApply = func() {
+		row, err := s.Store.Load(ctx, s.NodeID, s.Boot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Advance the DB revision without consuming the command.
+		if err := s.Store.CompareAndSwap(ctx, s.NodeID, s.Boot, row.Version, row.Document); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.reconcile(ctx)
+	got, err := s.Get(ctx, s.NodeID, s.Boot)
+	if err != nil || got.State != "pending" || local.calls != 1 {
+		t.Fatalf("after receipt conflict: control=%+v, calls=%d, err=%v", got, local.calls, err)
+	}
+	local.onApply = nil
+	s.reconcile(ctx)
+	got, err = s.Get(ctx, s.NodeID, s.Boot)
+	if err != nil || got.State != "applied" || got.AppliedVersion != 1 || got.Observed.Weight != 3 || local.calls != 1 {
+		t.Fatalf("after receipt retry: control=%+v, calls=%d, err=%v", got, local.calls, err)
+	}
+}
+
 func TestExactTargetAcknowledgementAndCAS(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)

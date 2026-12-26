@@ -66,3 +66,53 @@ func TestPruneKeepsTorrentIDsAndLiveClaims(t *testing.T) {
 		t.Fatalf("payload survivor %q, %v", key, err)
 	}
 }
+
+func TestPruneRechecksClaim(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.Postgres {
+		t.Skip("requires concurrent row updates")
+	}
+	s := NewService(config.Debrid{}, Options{DB: db})
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, `INSERT INTO debrid_torrents(provider_id,info_hash,torrent_id,cached,checked_at) VALUES('p','old','',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by='sent/keep/live',claimed_at=? WHERE info_hash='old'`, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := s.Prune(ctx); done <- err }()
+	// The old snapshot selected our row. Commit its new claim only once the
+	// delete is blocked on our transaction, forcing a predicate recheck.
+	for {
+		var blocked bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatal("prune missed the locked row", err)
+		default:
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var token string
+	if err := db.QueryRowContext(ctx, `SELECT claimed_by FROM debrid_torrents WHERE info_hash='old'`).Scan(&token); err != nil || token != "sent/keep/live" {
+		t.Fatal("deleted fresh claim", token, err)
+	}
+}

@@ -20,6 +20,11 @@ func (i *instance) serveSessionMedia(w http.ResponseWriter, r *http.Request) {
 		i.serveHLSPlaylist(w, r, nil)
 		return
 	}
+	if path := i.introMediaPath(r, "", parts[3], parts[4], parts[5]); path != "" {
+		r = r.Clone(r.Context())
+		r.URL.Path, r.URL.RawPath = path, ""
+		parts = strings.SplitN(path, "/", 6)
+	}
 	prefix := requestRedirectPrefix(r, i.host.Origin)
 	base := url.URL{Path: clientnet.RedirectPath(prefix, "", r.URL.Path)}
 	scope := clientnet.RedirectPath(prefix, "", strings.Join(parts[:5], "/")+"/")

@@ -266,6 +266,29 @@ func BenchmarkCachedArtwork(b *testing.B) {
 	})
 }
 
+func TestLoadedTMDBPosterRetainsPixelsAfterVaultRestart(t *testing.T) {
+	var poster bytes.Buffer
+	if err := jpeg.Encode(&poster, image.NewRGBA(image.Rect(0, 0, 10, 16)), nil); err != nil {
+		t.Fatal(err)
+	}
+	opts := ImagesOptions{Database: artworkTestDB(t), PackDir: t.TempDir(), Node: "test"}
+	im := NewImages(opts)
+	_, _, err := im.GetLoaded(t.Context(), "w780/p.jpg", func(context.Context) ([]byte, string, error) {
+		return poster.Bytes(), "image/jpeg", nil
+	})
+	im.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	im = NewImages(opts)
+	t.Cleanup(im.Close)
+	ctx := WithArtworkRole(CachedArtworkOnly(t.Context()), "poster")
+	data, contentType, err := im.Get(ctx, "/p.jpg", 500)
+	if err != nil || contentType != "image/jpeg" || !bytes.Equal(data, poster.Bytes()) {
+		t.Fatalf("reopened poster = %d bytes, %q, %v", len(data), contentType, err)
+	}
+}
+
 func TestArtworkRequestsServeWhilePackSyncIsBlocked(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

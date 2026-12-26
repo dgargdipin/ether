@@ -34,6 +34,9 @@ func browseCacheCost(key string, entry cachedBrowse) int64 {
 		} {
 			cost += int64(len(s))
 		}
+		if brand := t.PosterBrand; brand != nil {
+			cost += int64(unsafe.Sizeof(*brand)) + int64(len(brand.Name)+len(brand.LogoPath))
+		}
 		for _, values := range [...][]string{
 			t.Genres, t.Keywords, t.AlternativeTitles, t.ShowAlternativeTitles, t.Studios, t.Countries,
 		} {

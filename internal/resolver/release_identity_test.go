@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -83,6 +84,43 @@ func (h *identityTestHealth) checkedIDs() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]string(nil), h.checks...)
+}
+
+func TestCanceledPlaybackPersistsConfirmedMissingNZB(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	play, cancel := context.WithCancel(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback))
+	defer cancel()
+	health := preparedHealthFunc(func(context.Context, []byte) (bool, error) {
+		cancel()
+		return false, core.ErrSampledArticlesAbsent
+	})
+	svc := New(nil, health, db, testCfg(), Options{})
+	defer svc.Close()
+	data := sampleNZBXML("poster", 1600000000, "missing@example.com")
+	release := core.Release{ID: "routed", Protocol: core.ProtocolUsenet}
+	res := &core.Resolution{Release: release, NZB: data}
+	if err := svc.VerifyPlaybackResolution(play, res); !errors.Is(err, core.ErrArticleMissing) {
+		t.Fatalf("playback check = %v, want missing", err)
+	}
+	if err := svc.flushBookkeeping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cid := nzb.ContentID(data)
+	var got string
+	if err := db.QueryRowContext(ctx, "SELECT content_id FROM resolver_bad WHERE release_id=?", release.ID).Scan(&got); err != nil || got != cid || cid == "" {
+		t.Fatalf("bad release content ID = %q, %v, want %q", got, err, cid)
+	}
+	reloaded := New(nil, nil, db, testCfg(), Options{})
+	defer reloaded.Close()
+	other := core.Release{ID: "direct", Protocol: core.ProtocolUsenet, ContentID: cid}
+	if !reloaded.isBadRelease(other) || !reloaded.recentlyFailedRelease(other) {
+		t.Fatal("both durable marks must apply to the same NZB on another route")
+	}
 }
 
 func sampleNZBXML(poster string, unixSec int64, msgIDs ...string) []byte {
@@ -500,5 +538,346 @@ func TestRaisingDionLegacyTVDBReleaseIdentity(t *testing.T) {
 	req.Episode = 8
 	if got := rejectIdentity(rel, episode, req, "en-US"); got == "" {
 		t.Fatal("S01E09 release also accepted for S01E08")
+	}
+}
+
+func TestRejectIdentityBroadcastDate(t *testing.T) {
+	title := &core.Title{
+		Type: core.TypeEpisode, ShowTitle: "Friday Night Showcase", Season: 28, Episode: 50,
+		EpisodeAirDate: time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+	}
+	req := searchRequestFor(title)
+	req.Daily = true
+	req.BroadcastEpisodes = map[string][]core.EpisodeNumber{}
+	for _, tc := range []struct {
+		name, reason string
+	}{
+		{"Friday.Night.Showcase.S28E19.2026-12-11.1080p", ""},
+		{"Friday.Night.Showcase.S28E19.2026-12-10.1080p", ""},
+		{"Friday.Night.Showcase.S28E19.2026.12.12.1080p", ""},
+		{"Friday.Night.Showcase.S28E50.2026-05-08.1080p", releaseparse.ReasonAirDateMismatch},
+		{"Friday.Night.Showcase.S28E19.1080p", "season/episode mismatch"},
+		{"Friday.Night.Showcase.S28E50.1080p", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := withParsed(core.Release{Name: tc.name, Protocol: core.ProtocolUsenet})
+			if got := rejectIdentity(rel, title, req, "en-US"); got != tc.reason {
+				t.Fatalf("rejectIdentity = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}
+
+func TestBroadcastPinAndSavedChoiceRejectWrongDate(t *testing.T) {
+	airDate := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	title := &core.Title{
+		Key: core.EpisodeKey(42, 28, 50), Type: core.TypeEpisode, ShowTitle: "Friday Night Showcase",
+		Season: 28, Episode: 50, Released: airDate,
+	}
+	// An older pin can have parsed numbers but no saved parsed date.
+	wrong := core.Release{
+		ID: "wrong-day", Name: "Friday.Night.Showcase.S28E50.2026-05-08.1080p",
+		Protocol: core.ProtocolUsenet, Info: core.ReleaseInfo{Title: title.ShowTitle, Seasons: []int{28}, Episodes: []int{50}},
+	}
+	idx := &identityTestIndexer{}
+	s := New(idx, fakeHealth{}, nil, testCfg(), Options{Now: func() time.Time { return airDate.Add(time.Hour) }})
+	if reason := s.rememberedChoiceRejectReason(wrong, searchRequestFor(title), nil); reason != releaseparse.ReasonAirDateMismatch {
+		t.Fatalf("saved choice rejection = %q", reason)
+	}
+	if _, err := s.Pin(t.Context(), title.Key, title.ShowTitle, wrong, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()})
+	var pinErr *core.PinnedReleaseError
+	if res != nil || !errors.As(err, &pinErr) || pinErr.Reason != releaseparse.ReasonAirDateMismatch || len(idx.grabs) != 0 {
+		t.Fatalf("wrong dated pin reached playback: res=%+v err=%v grabs=%v", res, err, idx.grabs)
+	}
+}
+
+type broadcastSearchIndexer struct {
+	fakeIndexer
+	queries []core.SearchRequest
+}
+
+func (i *broadcastSearchIndexer) Search(_ context.Context, req core.SearchRequest) ([]core.Release, error) {
+	i.queries = append(i.queries, req)
+	if req.Daily {
+		return []core.Release{{ID: "wanted", Name: "Friday.Night.Showcase.S28E48.2026-12-11.1080p", Protocol: core.ProtocolUsenet}}, nil
+	}
+	return []core.Release{{ID: "old", Name: "Friday.Night.Showcase.S28E50.2026-05-08.1080p", Protocol: core.ProtocolUsenet}}, nil
+}
+
+func TestNumberedSearchLearnsAndQueriesDateOnFirstDiscovery(t *testing.T) {
+	airDate := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	title := &core.Title{
+		Key: core.EpisodeKey(42, 28, 50), Type: core.TypeEpisode, ShowTitle: "Friday Night Showcase",
+		Season: 28, Episode: 50, Released: airDate,
+	}
+	idx := &broadcastSearchIndexer{}
+	s := New(idx, fakeHealth{}, nil, testCfg(), Options{Now: func() time.Time { return airDate.Add(time.Hour) }})
+	req := s.searchRequest(t.Context(), title)
+	rows, _, err := s.searchWithNumbering(t.Context(), &req, false)
+	if err != nil || len(idx.queries) != 2 || idx.queries[0].Daily || !idx.queries[1].Daily ||
+		idx.queries[1].EffectiveEpisodeOrder().Source != core.MetadataTMDB {
+		t.Fatalf("searches = %+v, err = %v", idx.queries, err)
+	}
+	if got := s.SearchEvidenceCandidate(t.Context(), title, rows); got < 0 || rows[got].ID != "wanted" {
+		t.Fatalf("availability evidence did not select the date match: index=%d rows=%+v", got, rows)
+	}
+}
+
+func TestBroadcastTargetKeepsReleaseNumberAsAlias(t *testing.T) {
+	title := &core.Title{
+		Type: core.TypeEpisode, ShowTitle: "Normal Show", Genres: []string{"Talk"}, Season: 2, Episode: 5,
+		EpisodeAirDate: time.Date(2024, 5, 8, 0, 0, 0, 0, time.UTC),
+	}
+	req := searchRequestFor(title)
+	rel := withParsed(core.Release{Name: "Normal.Show.S02E06.2024.05.08.1080p", Protocol: core.ProtocolUsenet})
+	if got := rejectIdentity(rel, title, req, "en-US"); got != "" {
+		t.Fatalf("a matching date was rejected: %s", got)
+	}
+	if target := withTarget(rel, req).Target; target == nil || target.BroadcastDate != "2024-05-08" ||
+		len(target.Aliases) != 1 || target.Aliases[0] != (core.EpisodeNumber{Season: 2, Episode: 6}) {
+		t.Fatalf("target did not retain the date and release number: %+v", target)
+	}
+}
+
+func TestNoteChooserKeepsStrictPinAttribution(t *testing.T) {
+	tr := Trace{Winner: "pinned", Pinned: "pinned"}
+	noteChooser(&tr, core.ResolveRequest{Prefer: "pinned"})
+	if tr.Chooser != chooserAuto || tr.ChosenVersion != "" {
+		t.Fatalf("chooser = %q, chosen version = %q", tr.Chooser, tr.ChosenVersion)
+	}
+}
+
+func TestDailyShowSearchLearnsFromSameShowReleasesAcrossOrders(t *testing.T) {
+	clock := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+	req := core.SearchRequest{
+		Type: core.TypeEpisode, ArrTitleKey: core.ShowKey(42), Title: "Friday Night Showcase",
+		Season: 28, Episode: 50, Released: clock,
+	}
+	var cache dailyShowCache
+	dateOne := withParsed(core.Release{Name: "Friday.Night.Showcase.S28E19.2026-05-08.1080p"})
+	numbered := withParsed(core.Release{Name: "Friday.Night.Showcase.S28E50.1080p"})
+	unrelated := withParsed(core.Release{Name: "Unrelated.Series.2026-12-11.1080p"})
+	cache.observe(req, []core.Release{numbered, unrelated}, now)
+	if cache.known(req, now) {
+		t.Fatal("an unrelated date established a daily naming pattern")
+	}
+	cache.observe(req, []core.Release{dateOne, numbered}, now)
+	next := req
+	next.Episode++
+	next.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	next.Released = next.Released.AddDate(0, 0, 7)
+	if !cache.known(next, now) {
+		t.Fatal("the next episode did not inherit the series' daily naming pattern")
+	}
+	next.ArrTitleKey = core.ShowKey(43)
+	if cache.known(next, now) {
+		t.Fatal("daily search hint leaked to another series")
+	}
+	clock = clock.Add(dailyShowTTL)
+	if cache.known(req, now) {
+		t.Fatal("old naming evidence did not expire")
+	}
+}
+
+// A release titled "1992" carried the TVDB ID of the 1992 Bastard!! OVA.
+// A reported ID cannot resolve this title mismatch. Distinct alternate titles
+// can still recover through reported IDs.
+func TestBareYearReleaseTitleNeedsMoreThanReportedIDs(t *testing.T) {
+	req := core.SearchRequest{
+		Type: core.TypeEpisode, Title: "Bastard!!", Year: 1992, Season: 1, Episode: 1,
+		IDs: core.IDs{TMDB: 43798, IMDB: "tt0103775", TVDB: 78922},
+	}
+	episode := &core.Title{Type: core.TypeEpisode, ShowTitle: req.Title, ShowIDs: req.IDs}
+	rel := parsedEpisodeRel("1992", "1992.S01E01.Remember.Curro.1080p.NF.WEB-DL.DDP5.1.Atmos.HEVC-Saon", 1900)
+	rel.TitleIDs = core.IDs{TVDB: 78922}
+	if got := rejectIdentity(rel, episode, req, "en-US"); got == "" {
+		t.Fatal("a release named only by a year was accepted on a reported ID alone")
+	}
+
+	alias := parsedEpisodeRel("alias", "Basutado.Ankoku.no.Hakaishin.S01E01.1080p.BluRay.x264-GRP", 1900)
+	alias.TitleIDs = core.IDs{TVDB: 78922}
+	if got := rejectIdentity(alias, episode, req, "en-US"); got != "" {
+		t.Fatalf("an alternate name with a matching reported ID was rejected: %q", got)
+	}
+}
+
+func TestBareYearSeriesTitleAndPremiereYear(t *testing.T) {
+	for _, tc := range []struct {
+		title, name, want string
+		year              int
+	}{
+		{"1923", "1923.S01E01", "", 2022},
+		{"1992", "1992.S01E01.1080p.WEB-DL", "", 2024},
+		{"1883", "1883.S01E01.1080p.WEB-DL", "", 2021},
+		{"1923", "1923.2022.S01E01.1080p.WEB-DL", "", 2022},
+		{"1923", "1923.2019.S01E01.1080p.WEB-DL", "series year mismatch", 2022},
+		{"1923", "1923.1923.S01E01.1080p.WEB-DL", "series year mismatch", 2022},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := core.SearchRequest{Type: core.TypeEpisode, Title: tc.title, Year: tc.year, Season: 1, Episode: 1}
+			episode := &core.Title{Type: core.TypeEpisode, ShowTitle: tc.title}
+			rel := parsedEpisodeRel(tc.title, tc.name, 1900)
+			if got := rejectIdentity(rel, episode, req, "en-US"); got != tc.want {
+				t.Fatalf("rejectIdentity = %q, want %q", got, tc.want)
+			}
+			if got := seriesYearGuessed(rel, episode, req); got != (tc.want != "") {
+				t.Fatalf("seriesYearGuessed = %v for a release with rejection %q", got, tc.want)
+			}
+		})
+	}
+}
+func TestIdentityKeepsExplicitEpisodeNumberOnSameAirDate(t *testing.T) {
+	title := &core.Title{
+		Type: core.TypeEpisode, ShowTitle: "Normal Show", Season: 2, Episode: 5,
+		EpisodeAirDate: time.Date(2024, 5, 8, 0, 0, 0, 0, time.UTC),
+	}
+	req := searchRequestFor(title)
+	rel := withParsed(core.Release{Name: "Normal.Show.S02E06.2024.05.08.1080p", Protocol: core.ProtocolUsenet})
+	if got := rejectIdentity(rel, title, req, "en-US"); got == "" {
+		t.Fatal("a matching date overrode an explicit episode number")
+	}
+	if target := withTarget(rel, req).Target; target != nil {
+		t.Fatalf("the conflicting number acquired a playback target: %+v", target)
+	}
+}
+
+func TestDatedScriptedReleaseKeepsItsSeason(t *testing.T) {
+	title := &core.Title{
+		Key: core.EpisodeKey(42, 3, 1), Type: core.TypeEpisode, ShowTitle: "Normal Show",
+		Season: 3, Episode: 1, EpisodeAirDate: time.Date(2024, 10, 6, 0, 0, 0, 0, time.UTC),
+	}
+	req := searchRequestFor(title)
+	wrong := withParsed(core.Release{Name: "Normal.Show.S01E01.2024.10.06.1080p", Protocol: core.ProtocolUsenet})
+	var cache dailyShowCache
+	cache.observe(req, []core.Release{wrong}, time.Now)
+	if cache.known(req, time.Now) {
+		t.Fatal("a dated scripted release marked its show as a dated broadcast")
+	}
+	if got := rejectIdentity(wrong, title, req, "en-US"); got != "season/episode mismatch" {
+		t.Fatalf("rejection = %q, want season/episode mismatch", got)
+	}
+}
+
+func TestBroadcastIdentityUsesLocalSchedule(t *testing.T) {
+	airDate := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	title := &core.Title{
+		Key: core.EpisodeKey(42, 1, 6), Type: core.TypeEpisode, ShowTitle: "Evening News",
+		Genres: []string{"Talk"}, Season: 1, Episode: 6, EpisodeAirDate: airDate,
+	}
+	schedule := map[string][]core.EpisodeNumber{
+		"2026-12-07": {{Season: 1, Episode: 4}},
+		"2026-12-08": {{Season: 1, Episode: 5}, {Season: 1, Episode: 6}},
+		"2026-12-09": {{Season: 1, Episode: 7}},
+	}
+	s := New(&identityTestIndexer{}, fakeHealth{}, nil, testCfg(), Options{
+		BroadcastEpisodes: func(context.Context, core.SearchRequest) map[string][]core.EpisodeNumber {
+			return schedule
+		},
+	})
+	for _, tc := range []struct {
+		name, reason string
+	}{
+		{"Evening.News.2026.12.07.1080p", releaseparse.ReasonAirDateMismatch},
+		{"Evening.News.2026.12.09.1080p", releaseparse.ReasonAirDateMismatch},
+		{"Evening.News.S01E05.2026.12.08.1080p", releaseparse.ReasonAirDateMismatch},
+		{"Evening.News.S01E06.2026.12.08.1080p", ""},
+		{"Evening.News.S01E06.2026.12.09.1080p", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := withParsed(core.Release{Name: tc.name, Protocol: core.ProtocolUsenet})
+			req := s.withBroadcastEpisodes(t.Context(), searchRequestFor(title), []core.Release{rel})
+			if got := rejectIdentity(rel, title, req, "en-US"); got != tc.reason {
+				t.Fatalf("rejection = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}
+
+// Episodes that one poster uploads on one day are nearly alike in size. What Ether
+// has found out about one of them says nothing about the others, nor about another
+// film, and marks that an older version stored for all of them count for none.
+func TestBadUploadDoesNotShutOutItsNeighbours(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 11, 19, 15, 0, 0, 0, time.UTC)
+	post := func(id, name string) core.Release {
+		return core.Release{ID: id, GUID: id, Name: name, Info: releaseparse.Parse(name), Protocol: core.ProtocolUsenet,
+			Size: 2 << 30, Poster: "bot@usenet.example", UsenetDate: now.Add(-time.Hour)}
+	}
+	dead := post("dead", "Boundary.Bay.S01E01.1080p.WEB-DL.H264-GRP")
+	pack := post("pack", "Boundary.Bay.S01.1080p.WEB-DL.H264-GRP")
+	unnamed := post("unnamed", "Boundary.Bay.1080p.WEB-DL.H264-GRP")
+	same := post("same", "boundary bay S01E01 1080p WEB-DL h264-GRP-xpost") // the same upload, seen by another indexer
+	neighbours := []core.Release{
+		post("next", "Boundary.Bay.S01E02.1080p.WEB-DL.H264-GRP"),
+		post("special", "Boundary.Bay.S01E01E02.1080p.WEB-DL.H264-GRP"),
+		post("film", "The.Signal.1999.1080p.WEB-DL.H264-GRP"),
+		post("pack2", "Boundary.Bay.S02.1080p.WEB-DL.H264-GRP"),
+		post("unnamed2", "Boundary.Bay.1080p.WEB-DL.H264-GRP2"),
+	}
+	for _, tc := range []struct {
+		name string
+		bad  core.Release
+		old  bool // marked by an older version
+		same bool // the other indexer's copy is shut out as well
+	}{
+		{name: "episode", bad: dead, same: true},
+		{name: "season pack", bad: pack},
+		{name: "no episode in the name", bad: unnamed},
+		{name: "marked before the update", bad: dead, old: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openResolverTestDB(t)
+			opts := Options{Now: func() time.Time { return now }}
+			s := New(nil, nil, db, testCfg(), opts)
+			if tc.old {
+				rough := tc.bad.PreFetchContentID()
+				for _, q := range []string{
+					`INSERT INTO resolver_content_links(release_id, content_id, prefetch_id, updated_at) VALUES (?, '', ?, ?)`,
+					`INSERT INTO resolver_bad(release_id, reason, content_id, created_at, updated_at) VALUES (?, 'missing', ?, 1, ?)`,
+				} {
+					if _, err := db.Exec(q, tc.bad.ID, rough, now.Unix()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, r := range neighbours { // each had such a link of its own
+					if _, err := db.Exec(`INSERT INTO resolver_content_links(release_id, content_id, prefetch_id, updated_at) VALUES (?, '', ?, ?)`, r.ID, rough, now.Unix()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := db.Exec(`INSERT INTO resolver_failed_grabs(content_id, reason, updated_at) VALUES (?, 'missing', ?)`, rough, now.Unix()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				bad, keys := s.learnReleaseContent(ctx, 0, tc.bad, sampleNZBXML(tc.bad.Poster, tc.bad.UsenetDate.Unix(), "gone@usenet.example"))
+				s.recordFailedValidation(ctx, bad, validation{rel: bad, err: core.ErrArticleMissing, extraContentKeys: keys, healthChecked: true})
+				if err := s.MarkBad(ctx, bad.ID, "missing"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.flushBookkeeping(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = s.Close()
+			s = New(nil, nil, db, testCfg(), opts)
+			defer s.Close()
+			if !s.isBadRelease(tc.bad) {
+				t.Error("the dead copy itself is not marked")
+			}
+			if s.isBadRelease(same) != tc.same || s.recentlyFailedRelease(same) != tc.same {
+				t.Errorf("the same upload at another indexer: shut out %v, want %v", !tc.same, tc.same)
+			}
+			for _, r := range neighbours {
+				blocked, err := s.ReleaseBlocked(ctx, r.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if blocked || s.isBadRelease(r) || s.recentlyFailedRelease(r) || s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(r)) {
+					t.Errorf("%s is shut out", r.Name)
+				}
+			}
+		})
 	}
 }

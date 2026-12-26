@@ -53,31 +53,39 @@ func (b *Broker) planAlternatives(source *core.PlaySession, req frontend.PlanReq
 // containers preserved by the transcoder are authoritative here; an unknown
 // value may be normalized later and must not become a guessed DTO claim.
 func (b *Broker) hlsPlanOutput(source *core.PlaySession, req frontend.PlanRequest, decision core.Decision) (bool, string) {
+	eligible, container, _ := b.hlsPlanDelivery(source, req, decision)
+	return eligible, container
+}
+
+func (b *Broker) hlsPlanDelivery(source *core.PlaySession, req frontend.PlanRequest, decision core.Decision) (bool, string, bool) {
 	if decision.Reason == "original_runtime" {
 		req.Intent.OriginalPlayback = nil
+		req.Intent.Options.ServerHLS = req.Intent.Options.DirectPlay
 		req.Intent.Options.DirectPlay = false
 		var err error
 		decision, err = b.decideProfile(source, req)
 		if err != nil {
-			return false, ""
+			return false, "", false
 		}
 	}
 	output, eligible := b.hlsOutputDecision(source, req.Caps, req.Intent.Options, req.Intent.AllowTranscoding, decision)
 	if !eligible && decision.Kind == core.DecisionDirectPlay {
 		req.Intent.OriginalPlayback = nil
+		req.Intent.Options.ServerHLS = req.Intent.Options.DirectPlay
 		req.Intent.Options.DirectPlay = false
 		if d, err := b.decideProfile(source, req); err == nil {
 			output, eligible = b.hlsOutputDecision(source, req.Caps, req.Intent.Options, req.Intent.AllowTranscoding, d)
 		}
 	}
 	if !eligible || source == nil || !knownHLSStream(source.Info) {
-		return false, ""
+		return false, "", false
 	}
+	encodesVideo := output.EncodesVideo(source.Info)
 	switch output.Container {
 	case "mpegts", "fmp4", "mkv":
-		return true, output.Container
+		return true, output.Container, encodesVideo
 	default:
-		return true, ""
+		return true, "", encodesVideo
 	}
 }
 

@@ -215,8 +215,7 @@ func TestRealDebridSkipAddNamesKeepsTorrentOnAccount(t *testing.T) {
 }
 
 // A skipped add is not a decline: the next real decline on the account is
-// still the first of a streak, so it records its verdict and does not
-// pause adds.
+// still the first of a streak, so it records its verdict and starts a short wait.
 func TestRealDebridSkipAddNamesDoesNotAdvanceDeclineStreak(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	hSkip, hDeclined, hNext := hashN(46), hashN(47), hashN(48)
@@ -225,6 +224,7 @@ func TestRealDebridSkipAddNamesDoesNotAdvanceDeclineStreak(t *testing.T) {
 	tb.cached[hSkip], tb.cached[hDeclined], tb.cached[hNext] = true, true, true
 	svc := skipNamesService(t, rd, tb, true, []string{"web-dl"}, &now)
 	rd.pace.configureRDAdds(time.Millisecond, []time.Duration{time.Hour})
+	clock := newRDTestClock(rd.pace)
 
 	play := func(id, name, hash, want string) {
 		t.Helper()
@@ -235,6 +235,7 @@ func TestRealDebridSkipAddNamesDoesNotAdvanceDeclineStreak(t *testing.T) {
 	}
 	play("skipped", "Movie.2024.1080p.WEB-DL-GRP", hSkip, "tb")
 	play("declined", "Movie.2024.1080p.BluRay.x265-GRP", hDeclined, "tb")
+	clock.set(clock.now().Add(time.Hour))
 	play("next", "Other.2024.1080p.BluRay.x265-GRP", hNext, "rd")
 	if f.addCount(hSkip) != 0 || f.addCount(hDeclined) != 1 || f.addCount(hNext) != 1 {
 		t.Fatalf("Real-Debrid adds skip=%d declined=%d next=%d", f.addCount(hSkip), f.addCount(hDeclined), f.addCount(hNext))

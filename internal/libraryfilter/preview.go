@@ -48,6 +48,10 @@ func PreviewableRules(specs []core.LibraryExclusion) (kept []core.LibraryExclusi
 	kept = make([]core.LibraryExclusion, 0, len(normalized))
 	indices = make([]int, 0, len(normalized))
 	for i, s := range normalized {
+		if core.IsSeasonRule(s) {
+			// Season rules never change which titles show; previews count titles.
+			continue
+		}
 		if !ruleEnvelopeValid(s) {
 			kept = append(kept, s)
 			indices = append(indices, i)

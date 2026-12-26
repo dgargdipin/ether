@@ -3,10 +3,9 @@ package stats
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
-	"github.com/braedonsaunders/ether/internal/store"
-	"github.com/braedonsaunders/ether/internal/textclip"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,6 +15,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Activity › Experience: what each viewer actually saw. Aggregation reads
@@ -34,6 +36,7 @@ const (
 // playMeasure is the experience columns of one play record.
 type playMeasure struct {
 	played, pictured, startFailed int
+	unmeasured                    bool
 	ttffMS                        int64
 	bufferEvents                  int
 	bufferMS                      int64
@@ -45,7 +48,7 @@ type playMeasure struct {
 }
 
 func measure(p *core.PlaySession, release string) playMeasure {
-	q := playMeasure{ttffMS: -1, remote: store.BoolInt(p.Client.Remote)}
+	q := playMeasure{unmeasured: p.Client.NoPlaybackTelemetry, ttffMS: -1, remote: store.BoolInt(p.Client.Remote)}
 	if e := p.Experience; e != nil {
 		q.played = store.BoolInt(e.Requested && e.AttemptMS == nil)
 		q.pictured = store.BoolInt(e.Pictured)
@@ -65,6 +68,9 @@ func measure(p *core.PlaySession, release string) playMeasure {
 	if q.sourceKbps <= 0 && p.Info.Size > 0 && p.Info.Duration > 0 {
 		q.sourceKbps = int(float64(p.Info.Size) * 8 / 1000 / p.Info.Duration.Seconds())
 	}
+	if p.Decision == core.DecisionRemux || p.Decision == core.DecisionTranscode {
+		q.reasonKind, q.reasonDetail = classifySessionReason(p)
+	}
 	if q.sourceKbps <= 0 {
 		return q
 	}
@@ -73,9 +79,6 @@ func measure(p *core.PlaySession, release string) playMeasure {
 		q.uhd = store.BoolInt(v.Height >= 1600 || v.Width >= 3200)
 		q.hdr = store.BoolInt(v.DolbyVision || v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67")
 	}
-	if p.Decision == core.DecisionRemux || p.Decision == core.DecisionTranscode {
-		q.reasonKind, q.reasonDetail = classifyReason(p.DecisionReason)
-	}
 	return q
 }
 
@@ -83,11 +86,51 @@ func measure(p *core.PlaySession, release string) playMeasure {
 // kind and its subject (a codec, container or limit) for translated copy.
 // The decision text lists its causes after the action, comma separated.
 func classifyReason(reason string) (kind, detail string) {
+	return classifyConversionReason(reason, false)
+}
+
+func classifySessionReason(p *core.PlaySession) (kind, detail string) {
+	if p.DeliveryDecision != nil && p.DeliveryDecision.StartupAVC {
+		return "startup_recovery", ""
+	}
+	if p.DecisionVideoCopy && !p.DecisionAudioCopy {
+		return classifyConversionReason(p.DecisionReason, true)
+	}
+	return classifyReason(p.DecisionReason)
+}
+
+func classifyTimelineReason(message, reason string) (kind, detail string) {
+	return classifyConversionReason(reason, message == "Delivery: Direct stream (audio transcode)")
+}
+
+func classifyConversionReason(reason string, audioOnly bool) (kind, detail string) {
+	if reason == core.StartupRecoveryReason || strings.HasPrefix(reason, core.StartupRecoveryReason+". ") {
+		return "startup_recovery", ""
+	}
+	if !audioOnly && strings.Contains(reason, core.MP4InterleaveRemuxReason) {
+		return "mp4_interleave", ""
+	}
 	parts := strings.Split(reason, "; ")
-	if len(parts) < 2 {
+	causes := strings.Split(strings.Join(parts[1:], ", "), ", ")
+	// A copied HDR10 base layer can be mentioned before the audio codec
+	// that actually forced encoding. Read only audio causes for that output.
+	if !audioOnly {
+		videoCopied, audioEncoded := false, false
+		for _, why := range causes {
+			videoCopied = videoCopied || strings.HasPrefix(why, "video ") && strings.HasSuffix(why, " copied")
+			audioEncoded = audioEncoded || strings.HasPrefix(why, "audio ") &&
+				(strings.Contains(why, " -> ") || strings.HasPrefix(why, "audio converted to "))
+		}
+		audioOnly = videoCopied && audioEncoded
+	}
+	if len(parts) < 2 && !audioOnly {
 		return "", ""
 	}
-	for _, why := range strings.Split(parts[1], ", ") {
+	hls := false
+	for _, why := range causes {
+		if audioOnly && !strings.HasPrefix(why, "audio ") && !strings.HasPrefix(why, "audio.") {
+			continue
+		}
 		f := strings.Fields(why)
 		word := func(i int) string {
 			if i < len(f) {
@@ -98,6 +141,14 @@ func classifyReason(reason string) (kind, detail string) {
 		switch {
 		case strings.HasPrefix(why, "audio codec "):
 			return "audio_codec", word(2)
+		case strings.HasPrefix(why, "audio ") && strings.Contains(why, " -> "):
+			return "audio_codec", word(1)
+		case strings.HasPrefix(why, "audio converted to "):
+			return "audio_limit", ""
+		case why == "audio must be encoded to match the output profile":
+			return "client_setting", ""
+		case why == "Ether chose HLS delivery":
+			hls = true
 		case strings.HasPrefix(why, "audio processing"):
 			return "audio_processing", ""
 		case strings.HasPrefix(why, "audio."):
@@ -108,17 +159,25 @@ func classifyReason(reason string) (kind, detail string) {
 			return "video_profile", word(2)
 		case strings.HasPrefix(why, "bitrate "):
 			return "bitrate", ""
+		case strings.HasPrefix(why, "burning in ") && strings.HasSuffix(why, " subtitles"):
+			return "subtitles", word(2)
 		case strings.HasSuffix(why, "subtitles must be burned in"):
 			return "subtitles", word(0)
 		case strings.HasPrefix(why, "container "):
 			return "container", word(1)
-		case strings.HasPrefix(why, "client lacks"), strings.Contains(why, "Dolby Vision"):
+		case strings.HasPrefix(why, "client lacks"), strings.Contains(why, "Dolby Vision"), strings.HasPrefix(why, "tone-mapping "):
 			return "hdr", ""
 		case strings.HasSuffix(why, "not allowed by client"):
 			return "client_setting", ""
 		case len(f) >= 3 && f[1] == "exceeds" && strings.HasSuffix(f[0], "p"):
 			return "resolution", strings.TrimSuffix(word(2), "p")
 		}
+	}
+	if audioOnly {
+		return "audio_codec", ""
+	}
+	if hls {
+		return "server_delivery", ""
 	}
 	return "other", ""
 }
@@ -171,37 +230,39 @@ type TranscodeReason struct {
 
 // ExperiencePlay is one recorded play with its experience.
 type ExperiencePlay struct {
-	ID              string `json:"id"`
-	UserID          int64  `json:"userId"`
-	Username        string `json:"-"`
-	Title           string `json:"title"`
-	ChannelID       string `json:"channelId,omitempty"`
-	ChannelName     string `json:"channelName,omitempty"`
-	ChannelNumber   string `json:"channelNumber,omitempty"`
-	Device          string `json:"device"`
-	Platform        string `json:"platform"`
-	Started         int64  `json:"started"`
-	Ended           int64  `json:"-"`
-	Measured        bool   `json:"measured"`
-	StartMS         *int64 `json:"startMs"`
-	BufferEvents    *int   `json:"bufferEvents"`
-	BufferMS        *int64 `json:"bufferMs"`
-	Failed          bool   `json:"failed"`
-	Error           string `json:"error"`
-	Decision        string `json:"decision"`
-	DeliveryKind    string `json:"deliveryKind"`
-	ReasonKind      string `json:"reasonKind"`
-	ReasonDetail    string `json:"reasonDetail"`
-	QualityFallback string `json:"qualityFallback,omitempty"`
-	Origin          string `json:"origin"`
-	AttemptMS       *int64 `json:"attemptMs,omitempty"`
-	SourceIndexer   string `json:"sourceIndexer,omitempty"`
-	Release         string `json:"release"`
-	Remote          bool   `json:"remote"`
-	WatchedMS       int64  `json:"watchedMs"`
-	DurationMS      int64  `json:"durationMs"`
-	Switches        int    `json:"switches"`
-	Completed       bool   `json:"-"`
+	ID                string `json:"id"`
+	UserID            int64  `json:"userId"`
+	Username          string `json:"-"`
+	Title             string `json:"title"`
+	ChannelID         string `json:"channelId,omitempty"`
+	ChannelName       string `json:"channelName,omitempty"`
+	ChannelNumber     string `json:"channelNumber,omitempty"`
+	Device            string `json:"device"`
+	Platform          string `json:"platform"`
+	Started           int64  `json:"started"`
+	Ended             int64  `json:"-"`
+	Measured          bool   `json:"measured"`
+	StartMS           *int64 `json:"startMs"`
+	BufferEvents      *int   `json:"bufferEvents"`
+	BufferMS          *int64 `json:"bufferMs"`
+	Failed            bool   `json:"failed"`
+	Error             string `json:"error"`
+	Decision          string `json:"decision"`
+	DeliveryKind      string `json:"deliveryKind"`
+	TranscodeNodeID   string `json:"transcodeNodeId,omitempty"`
+	TranscodeNodeName string `json:"transcodeNodeName,omitempty"`
+	ReasonKind        string `json:"reasonKind"`
+	ReasonDetail      string `json:"reasonDetail"`
+	QualityFallback   string `json:"qualityFallback,omitempty"`
+	Origin            string `json:"origin"`
+	AttemptMS         *int64 `json:"attemptMs,omitempty"`
+	SourceIndexer     string `json:"sourceIndexer,omitempty"`
+	Release           string `json:"release"`
+	Remote            bool   `json:"remote"`
+	WatchedMS         int64  `json:"watchedMs"`
+	DurationMS        int64  `json:"durationMs"`
+	Switches          int    `json:"switches"`
+	Completed         bool   `json:"-"`
 
 	downSwitches, sourceKbps, deliveredKbps int // delivered: bytes over watched time
 	uhd, hdr, pictured                      bool
@@ -258,9 +319,9 @@ type ExperienceViewer struct {
 // Older rows, pre-session attempts, and clients that don't report timelines
 // have no start measurement. A measured zero is valid.
 const experienceMeasured = `(attempt_ms IS NULL AND measured=1 AND played=1)`
-const measuredStartMS = `CASE WHEN ` + experienceMeasured + ` AND pictured=1 AND start_failed=0 AND ttff_ms>=0 THEN ttff_ms END`
+const measuredStartMS = `CASE WHEN ` + experienceMeasured + ` AND pictured=1 AND ttff_ms>=0 THEN ttff_ms END`
 
-var experienceColumns = `id,user_id,username,title,channel_id,channel_name,channel_number,platform,device,decision,started,ended,bytes,watched_ms,duration_ms,completed,failovers,error,` + experienceMeasured + `,pictured,` + measuredStartMS + `,` + experienceFailedStart + `,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,source_indexer,attempt_ms` + `,` + deliveryKind
+var experienceColumns = `id,user_id,username,title,channel_id,channel_name,channel_number,platform,device,decision,started,ended,bytes,watched_ms,duration_ms,completed,failovers,error,` + experienceMeasured + `,pictured,` + measuredStartMS + `,` + experienceFailedStart + `,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,source_indexer,attempt_ms` + `,` + deliveryKind + `,transcode_node_id`
 
 // realPlay includes delivered media and measured session starts.
 const realPlay = `(attempt_ms IS NULL AND (` + confirmedDelivery + ` OR ` + advancedPlayback + ` OR ` + failedStart + ` OR (measured=1 AND played=1)))`
@@ -280,10 +341,11 @@ func (s *Service) experienceRowsFilter(ctx context.Context, where, filter string
 		var pictured, events, uhd, hdr, remote int
 		var bufferMS, bytes int64
 		if err := rows.Scan(&p.ID, &p.UserID, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.Platform, &p.Device, &p.Decision, &p.Started, &p.Ended, &bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Switches, &p.Error,
-			&p.Measured, &pictured, &p.StartMS, &p.Failed, &events, &bufferMS, &p.downSwitches, &p.sourceKbps, &uhd, &hdr, &remote, &p.Origin, &p.Release, &p.ReasonKind, &p.ReasonDetail, &p.QualityFallback, &p.SourceIndexer, &p.AttemptMS, &p.DeliveryKind); err != nil {
+			&p.Measured, &pictured, &p.StartMS, &p.Failed, &events, &bufferMS, &p.downSwitches, &p.sourceKbps, &uhd, &hdr, &remote, &p.Origin, &p.Release, &p.ReasonKind, &p.ReasonDetail, &p.QualityFallback, &p.SourceIndexer, &p.AttemptMS, &p.DeliveryKind, &p.TranscodeNodeID); err != nil {
 			return nil, err
 		}
 		p.Error = clampTimelineText(p.Error)
+		p.TranscodeNodeName = s.resolveNodeName(p.TranscodeNodeID)
 		p.uhd, p.hdr, p.Remote = uhd == 1, hdr == 1, remote == 1
 		if bytes > 0 && p.WatchedMS >= abandonWindow.Milliseconds() {
 			// Delivered bitrate is the viewing's bytes over its watched
@@ -699,13 +761,14 @@ func (s *Service) PlayByID(ctx context.Context, id string) (map[string]any, erro
 	}
 	var p Play
 	var outcome string
-	err = s.db.QueryRowContext(ctx, `SELECT id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,client_protocol,started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,`+historyFailedStart+`,`+deliveryKind+`,attempt_outcome FROM stats_plays WHERE id=?`, rowID).
-		Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.ClientProtocol, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP, &p.FailedStart, &p.DeliveryKind, &outcome)
+	err = s.db.QueryRowContext(ctx, `SELECT id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,client_protocol,started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,`+historyFailedStart+`,`+deliveryKind+`,attempt_outcome,transcode_node_id FROM stats_plays WHERE id=?`, rowID).
+		Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.ClientProtocol, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP, &p.FailedStart, &p.DeliveryKind, &outcome, &p.TranscodeNodeID)
 	if err != nil {
 		return nil, err
 	}
 	p.Error = clampTimelineText(p.Error)
 	p.AttemptOutcome = decodeAttemptOutcome(outcome)
+	p.TranscodeNodeName = s.resolveNodeName(p.TranscodeNodeID)
 	out := map[string]any{}
 	for _, v := range []any{p, exp[0]} {
 		b, err := json.Marshal(v)
@@ -732,14 +795,26 @@ func (s *Service) PlayByID(ctx context.Context, id string) (map[string]any, erro
 	out["chapterCount"] = chapterCount
 	out["releaseId"] = releaseID
 	out["ttffMs"] = exp[0].StartMS
-	out["avgBitrateKbps"] = float64(0)
+	out["avgBitrateKbps"] = playDetailBitrate(p.Bytes, sourceKbps)
 	var ipStr string
 	if p.IP != nil {
 		ipStr = *p.IP
 	}
 	out["networkReason"] = s.localityReason(ipStr, exp[0].Remote)
-	if p.WatchedMS > 0 {
-		out["avgBitrateKbps"] = float64(p.Bytes) * 8 / float64(p.WatchedMS)
+	// Older history classified only the first clause of the decision.
+	if (p.Decision == string(core.DecisionRemux) || p.Decision == string(core.DecisionTranscode)) &&
+		(exp[0].ReasonKind == "" || exp[0].ReasonKind == "other" || exp[0].ReasonKind == "hdr") {
+		var message, reason string
+		err := s.db.QueryRowContext(ctx, `SELECT message, detail FROM stats_play_timeline
+			WHERE play_id=? AND entry_type='event' AND kind IN ('decision', 'quality')
+			ORDER BY at_ms DESC, seq DESC LIMIT 1`, rowID).Scan(&message, &reason)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if kind, detail := classifyTimelineReason(message, reason); kind != "" && kind != "other" &&
+			(exp[0].ReasonKind != "hdr" || strings.HasPrefix(kind, "audio_")) {
+			out["reasonKind"], out["reasonDetail"] = kind, detail
+		}
 	}
 	if isLive && live != nil {
 		s.overlayLivePlay(out, live, lv, hasViewing, p.Bytes, p.Failovers, p.WatchedMS, now)
@@ -747,11 +822,24 @@ func (s *Service) PlayByID(ctx context.Context, id string) (map[string]any, erro
 	return out, nil
 }
 
+// Delivered bytes can include read-ahead and retries, while watched time only
+// counts credited playback. Without a delivered media duration, use the
+// release's average bitrate when media was actually transferred.
+func playDetailBitrate(bytes int64, sourceKbps int) float64 {
+	if bytes <= 0 || sourceKbps <= 0 {
+		return 0
+	}
+	return float64(sourceKbps)
+}
+
 func liveRelease(p *core.PlaySession) string {
-	if p == nil || p.Resolution == nil {
+	if p == nil {
 		return ""
 	}
 	r := frontend.PlayingReleaseName(p)
+	if p.Resolution == nil && p.PlaybackSource != nil {
+		r = p.PlaybackSource.ReleaseName
+	}
 	if len(r) > maxReleaseName {
 		r = r[:maxReleaseName]
 	}
@@ -775,9 +863,6 @@ func (s *Service) localityReason(ip string, remote bool) string {
 func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewing, hasViewing bool, now time.Time) map[string]any {
 	rel := liveRelease(live)
 	q := measure(live, rel)
-	if (live.Decision == core.DecisionRemux || live.Decision == core.DecisionTranscode) && q.reasonKind == "" {
-		q.reasonKind, q.reasonDetail = classifyReason(live.DecisionReason)
-	}
 	started := live.StartedAt
 	if hasViewing && !lv.started.IsZero() {
 		started = lv.started
@@ -819,10 +904,7 @@ func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewi
 		ratingKey = 0
 		durationMS = 0
 	}
-	avgBitrateKbps := float64(0)
-	if watchedMS > 0 {
-		avgBitrateKbps = float64(bytes) * 8 / float64(watchedMS)
-	}
+	avgBitrateKbps := playDetailBitrate(bytes, q.sourceKbps)
 	out := map[string]any{
 		"id":             id,
 		"userId":         live.UserID,
@@ -883,6 +965,10 @@ func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewi
 	if live.QualityFallback != "" {
 		out["qualityFallback"] = live.QualityFallback
 	}
+	if tcNode := s.effectiveTranscodeNodeID(live); tcNode != "" {
+		out["transcodeNodeId"] = tcNode
+		out["transcodeNodeName"] = s.resolveNodeName(tcNode)
+	}
 	return out
 }
 
@@ -906,9 +992,11 @@ func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv
 	out["watchedMs"] = watchedMS
 	out["failovers"] = failovers
 	out["switches"] = failovers
-	if watchedMS > 0 {
-		out["avgBitrateKbps"] = float64(bytes) * 8 / float64(watchedMS)
+	if sourceKbps := measure(live, "").sourceKbps; sourceKbps > 0 {
+		out["sourceKbps"] = sourceKbps
 	}
+	sourceKbps, _ := out["sourceKbps"].(int)
+	out["avgBitrateKbps"] = playDetailBitrate(bytes, sourceKbps)
 	if live.LiveChannel != nil {
 		if cid := cmp.Or(live.LiveChannel.ID, live.LiveChannel.Name); cid != "" {
 			out["channelId"] = cid
@@ -929,7 +1017,7 @@ func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv
 		out["decision"] = string(live.Decision)
 		out["deliveryKind"] = sessionDeliveryKind(live)
 		if live.Decision == core.DecisionRemux || live.Decision == core.DecisionTranscode {
-			kind, detail := classifyReason(live.DecisionReason)
+			kind, detail := classifySessionReason(live)
 			out["reasonKind"], out["reasonDetail"] = kind, detail
 		} else {
 			out["reasonKind"], out["reasonDetail"] = "", ""
@@ -937,6 +1025,10 @@ func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv
 	}
 	if live.QualityFallback != "" {
 		out["qualityFallback"] = live.QualityFallback
+	}
+	if tcNode := s.effectiveTranscodeNodeID(live); tcNode != "" {
+		out["transcodeNodeId"] = tcNode
+		out["transcodeNodeName"] = s.resolveNodeName(tcNode)
 	}
 	if live.Resolution != nil {
 		rel := liveRelease(live)

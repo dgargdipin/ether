@@ -376,14 +376,14 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 			var server struct {
 				Version     string `json:"version"`
 				Commit      string `json:"commit"`
-				BuildDate   string `json:"buildDate"`
+				CommitDate  string `json:"commitDate"`
 				Platform    string `json:"platform"`
 				Container   string `json:"container"`
 				InstallType string `json:"installType"`
 				Uptime      int64  `json:"uptimeSeconds"`
 			}
 			if json.Unmarshal(file.body, &server) == nil {
-				fmt.Fprintf(&b, "\n## Server\n\nVersion %s, commit %s, build date %s, platform %s, install type %s, container %s, uptime %s. Empty values were not available.\n", strconv.Quote(server.Version), strconv.Quote(server.Commit), strconv.Quote(server.BuildDate), strconv.Quote(server.Platform), strconv.Quote(server.InstallType), strconv.Quote(server.Container), reportUptime(server.Uptime))
+				fmt.Fprintf(&b, "\n## Server\n\nVersion %s, commit %s, commit date %s, platform %s, install type %s, container %s, uptime %s. Empty values were not available.\n", strconv.Quote(server.Version), strconv.Quote(server.Commit), strconv.Quote(server.CommitDate), strconv.Quote(server.Platform), strconv.Quote(server.InstallType), strconv.Quote(server.Container), reportUptime(server.Uptime))
 			}
 		case "storage.json":
 			var storage StorageFact
@@ -430,6 +430,12 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 				}
 				if entry.Dur != "" {
 					fmt.Fprintf(&b, " (%s)", strconv.Quote(entry.Dur))
+				}
+				if entry.Region != "" {
+					fmt.Fprintf(&b, " in region %s", entry.Region)
+				}
+				if entry.Requests != "" {
+					fmt.Fprintf(&b, ", requests in the last minute: %s", entry.Requests)
 				}
 				fmt.Fprintf(&b, " (logs/capture.log line %d).\n", i+1)
 				printed++

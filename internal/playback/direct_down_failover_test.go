@@ -118,7 +118,7 @@ func TestDirectPlayDownFailoverStopsSweepAndKeepsNonRestartableRepresentation(t 
 		got, err := h.m.failoverWith(context.Background(), s, s.current(), 44*time.Second, failoverOpts{
 			reason:         "source slower than playback",
 			down:           true,
-			sourceBps:      3_600_000, // 0.8 * 3.6 MB/s = 2.88 MB/s >= B1 (2.8 MB/s)
+			sourceBps:      4_100_000, // 0.7 * 4.1 MB/s = 2.87 MB/s >= B1 (2.8 MB/s)
 			sourceMeasured: true,
 		})
 		if !errors.Is(err, errRequireRemux) || got == nil || got.releaseID() != "B1" {

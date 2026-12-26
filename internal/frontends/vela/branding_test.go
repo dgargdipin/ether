@@ -204,7 +204,7 @@ func TestVelaWordmarkUploadAndPublicServing(t *testing.T) {
 	// Apply owner branding (with HTML-sensitive characters in name) and bump revision.
 	settings := frontend.Settings{
 		"defaultSkinId": "cinematic",
-		"appName":       "  Rassaun & Co  ",
+		"appName":       "  Nilsen & Co  ",
 		"wordmark": map[string]any{
 			"url":    lightWM.URL,
 			"width":  lightWM.Width,
@@ -218,7 +218,7 @@ func TestVelaWordmarkUploadAndPublicServing(t *testing.T) {
 	cfg.Frontends["vela"] = config.Frontend{AppearanceRevision: 1, Settings: NormalizeSettings(settings)}
 
 	wantBranding := map[string]any{
-		"name": "Rassaun & Co",
+		"name": "Nilsen & Co",
 		"wordmark": map[string]any{
 			"url":    lightWM.URL,
 			"width":  float64(lightWM.Width),
@@ -242,7 +242,7 @@ func TestVelaWordmarkUploadAndPublicServing(t *testing.T) {
 	for _, route := range []string{"/vela", "/vela/titles/42"} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<title>Rassaun &amp; Co</title>") {
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<title>Nilsen &amp; Co</title>") {
 			t.Fatalf("%s shell: %d %s", route, rec.Code, rec.Body.String())
 		}
 		if rec.Header().Get("ETag") == shell0.Header().Get("ETag") {
@@ -255,7 +255,7 @@ func TestVelaWordmarkUploadAndPublicServing(t *testing.T) {
 	if err := json.Unmarshal(man1.Body.Bytes(), &manDoc1); err != nil {
 		t.Fatal(err)
 	}
-	if manDoc1["name"] != "Rassaun & Co" || manDoc1["short_name"] != "Rassaun & Co" || manDoc1["start_url"] != "/vela" {
+	if manDoc1["name"] != "Nilsen & Co" || manDoc1["short_name"] != "Nilsen & Co" || manDoc1["start_url"] != "/vela" {
 		t.Fatalf("branded manifest: %#v", manDoc1)
 	}
 	installer := httptest.NewRecorder()

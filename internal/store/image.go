@@ -15,8 +15,10 @@ import (
 // process that creates many databases (a test package: OpenMemory, or a
 // server started on an empty data directory) paid that again for each.
 // The copy is the same database: migrations are only ever applied by the
-// process that registered them (from init), and the image is rebuilt
-// whenever the migrations that would apply differ from the ones it holds.
+// process that registered them (from init), and each set of migrations that
+// would apply (see sqliteRegistryKey) has an image of its own, built once.
+// A test package that opens databases with and without a migration ceiling
+// would otherwise rebuild the image each time it switches between them.
 
 // sqliteImage is the part of the modernc.org/sqlite connection that copies
 // a whole database in and out of memory.
@@ -36,17 +38,27 @@ func withSQLiteConn(ctx context.Context, db *sql.DB, fn func(sqliteImage) error)
 		if !ok {
 			return fmt.Errorf("unexpected driver connection %T", dc)
 		}
-		img, ok := sc.inner.(sqliteImage)
+		native, err := sc.native(ctx)
+		if err != nil {
+			return err
+		}
+		img, ok := native.inner.(sqliteImage)
 		if !ok {
-			return fmt.Errorf("driver connection %T cannot serialize", sc.inner)
+			return fmt.Errorf("driver connection %T cannot serialize", native.inner)
 		}
 		return fn(img)
 	})
 }
 
-var memoryTemplate struct {
+var memoryTemplates struct {
 	sync.Mutex
-	key   [sha256.Size]byte
+	byKey map[[sha256.Size]byte]*memoryTemplate
+}
+
+// memoryTemplate is the image of one set of migrations. Its lock is held
+// while the image is built, so opens for other sets do not wait on it.
+type memoryTemplate struct {
+	sync.Mutex
 	image []byte
 }
 
@@ -55,10 +67,20 @@ var memoryTemplate struct {
 // progress hears the migrations when the image has to be built.
 func migratedImage(ctx context.Context, progress func(Progress)) ([]byte, error) {
 	key := sqliteRegistryKey(ctx)
-	memoryTemplate.Lock()
-	defer memoryTemplate.Unlock()
-	if memoryTemplate.image != nil && memoryTemplate.key == key {
-		return memoryTemplate.image, nil
+	memoryTemplates.Lock()
+	tpl := memoryTemplates.byKey[key]
+	if tpl == nil {
+		if memoryTemplates.byKey == nil {
+			memoryTemplates.byKey = make(map[[sha256.Size]byte]*memoryTemplate)
+		}
+		tpl = &memoryTemplate{}
+		memoryTemplates.byKey[key] = tpl
+	}
+	memoryTemplates.Unlock()
+	tpl.Lock()
+	defer tpl.Unlock()
+	if tpl.image != nil {
+		return tpl.image, nil
 	}
 	db, err := openSQLite(ctx, ":memory:", nil, progress)
 	if err != nil {
@@ -72,7 +94,7 @@ func migratedImage(ctx context.Context, progress func(Progress)) ([]byte, error)
 	}); err != nil {
 		return nil, fmt.Errorf("store: serialize migrated database: %w", err)
 	}
-	memoryTemplate.key, memoryTemplate.image = key, image
+	tpl.image = image
 	return image, nil
 }
 
@@ -81,11 +103,16 @@ func migratedImage(ctx context.Context, progress func(Progress)) ([]byte, error)
 func sqliteRegistryKey(ctx context.Context) [sha256.Size]byte {
 	h := sha256.New()
 	for _, m := range pendingFor(ctx) {
-		var apply uintptr
+		var apply, chunk uintptr
 		if m.sqliteApply != nil {
 			apply = reflect.ValueOf(m.sqliteApply).Pointer()
+		} else if m.sqliteChunk != nil {
+			apply = reflect.ValueOf(m.sqliteChunk).Pointer()
 		}
-		fmt.Fprintf(h, "%s\x00%d\x00%d\x00%x\x00%s\x00", m.component, m.version, len(m.sqlFor(SQLite)), apply, m.sqlFor(SQLite))
+		if m.sqliteChunk != nil {
+			chunk = reflect.ValueOf(m.sqliteChunk).Pointer()
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00%d\x00%x\x00%x\x00%s\x00", m.component, m.version, len(m.sqlFor(SQLite)), apply, chunk, m.sqlFor(SQLite))
 	}
 	var key [sha256.Size]byte
 	h.Sum(key[:0])

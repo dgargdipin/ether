@@ -14,6 +14,12 @@ func TestAudioAndSubtitleLanguagesStaySeparate(t *testing.T) {
 		{"Movie.2019.MULTi.VOSTFR.1080p.WEB.x264-GRP", []string{"multi"}, []string{"french"}},
 		{"Movie.2019.FRENCH.1080p.WEB.x264-GRP", []string{"french"}, nil},
 		{"Movie.2019.TRUEFRENCH.1080p.BluRay.x264-GRP", []string{"french"}, nil},
+		{"Movie.2019.VFF.1080p.WEB.x264-GRP", []string{LanguageFrenchFrance}, nil},
+		{"Movie.2019.VFQ.1080p.WEB.x264-GRP", []string{LanguageFrenchCanada}, nil},
+		{"Movie.2019.1080p.WEB-DL.FR-FR", []string{LanguageFrenchFrance}, nil},
+		{"Movie.2019.1080p.WEB-DL.FR-CA-GRP", []string{LanguageFrenchCanada}, nil},
+		{"Movie.2019.1080p.WEB-DL.FR-CA.SUBS-GRP", nil, []string{LanguageFrenchCanada}},
+		{"Movie.2019.MULTi.VFF-VFQ.VOSTFR.1080p.WEB.x264-GRP", []string{LanguageMulti, LanguageFrenchFrance, LanguageFrenchCanada}, []string{"french"}},
 		{"Pelicula.2019.VOSE.1080p.WEB-DL-GRP", nil, []string{"spanish"}},
 		{"Filme.2019.1080p.WEB-DL.LEGENDADO-GRP", nil, []string{"portuguese-brazil"}},
 		{"Filme.2019.1080p.WEB-DL.LEGENDADA-GRP", nil, []string{"portuguese-brazil"}},
@@ -84,6 +90,8 @@ func TestFlagLanguages(t *testing.T) {
 func TestLanguageName(t *testing.T) {
 	for in, want := range map[string]string{
 		"fr": "french", "fra": "french", "FRE": "french", "French": "french",
+		"VFF": LanguageFrenchFrance, "fr-FR": LanguageFrenchFrance, "French (France)": LanguageFrenchFrance,
+		"VFQ": LanguageFrenchCanada, "fr-CA": LanguageFrenchCanada, "Canadian French": LanguageFrenchCanada,
 		"es": "spanish", "es-ES": "spanish-spain", "es-419": "spanish-latino", "es-MX": "spanish-latino",
 		"es_AR": "spanish-latino", "Latino": "spanish-latino", "castellano": "spanish-spain",
 		"pt": "portuguese", "pt-PT": "portuguese-portugal", "pt-BR": "portuguese-brazil", "pob": "portuguese-brazil",
@@ -102,6 +110,9 @@ func TestLanguageMatch(t *testing.T) {
 		match         int
 	}{
 		{"french", "fr", LanguageExactMatch},
+		{"VFQ", "fr-CA", LanguageExactMatch},
+		{"VFF", "fr-CA", LanguageBaseMatch},
+		{"VFQ", "fr", LanguageExactMatch},
 		{"spanish-spain", "es-ES", LanguageExactMatch},
 		{"spanish-latino", "es-ES", LanguageBaseMatch},
 		{"spanish", "es-ES", LanguageBaseMatch},

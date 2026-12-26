@@ -9,7 +9,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type requestRowFacts struct {
@@ -18,8 +17,8 @@ type requestRowFacts struct {
 }
 
 // LoadRowFacts is a bounded read at row assembly, never a visibility predicate.
-// Warm canonical titles reuse the catalogue cache. Each cold chunk reads release,
-// home-release and mandatory safety facts together with indexed key lookups.
+// Canonical titles read for the response supply those facts. For other keys,
+// one batch reads release, home-release and mandatory safety facts together.
 // Missing remote summaries remain in memory until background mirroring succeeds.
 func (c *Catalog) LoadRowFacts(ctx context.Context, titles []core.Title) []core.Title {
 	if len(titles) == 0 {
@@ -39,7 +38,7 @@ func (c *Catalog) LoadRowFacts(ctx context.Context, titles []core.Title) []core.
 			continue
 		}
 		seen[t.Key] = true
-		if cached, ok := c.cachedStored(t.Key, gen, minute); ok {
+		if cached, ok := c.snapshotTitle(ctx, t.Key, gen, minute); ok {
 			facts[t.Key] = cached
 		} else if fact, ok := memo.byKey[t.Key]; !ok {
 			need = append(need, t)
@@ -51,15 +50,12 @@ func (c *Catalog) LoadRowFacts(ctx context.Context, titles []core.Title) []core.
 	}
 	enfCol := `CASE WHEN t.enforcement_rating<>'' THEN t.enforcement_rating WHEN t.content_rating='' AND (` + adultKeywordsExistsSQL("t.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
 	if len(need) > 0 {
-		needKeys := make([]core.RatingKey, len(need))
-		for i, t := range need {
-			needKeys[i] = t.Key
+		keys := make([]core.RatingKey, len(need))
+		for i, title := range need {
+			keys[i] = title.Key
 		}
-		keySource := `SELECT value FROM json_each(?)`
-		if store.DialectOf(c.db) == store.Postgres {
-			keySource = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT t.key,t.released_ts,t.year,t.adult,t.content_rating,`+enfCol+`,COALESCE(h.checked,0),COALESCE(h.earliest_ts,0),COALESCE(h.fallback_admitted,0) FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key WHERE t.key IN (`+keySource+`)`, ratingKeyJSON(needKeys))
+		where, args := c.keyMembership("t.key", false, keys)
+		rows, err := c.db.QueryContext(ctx, `SELECT t.key,t.released_ts,t.year,t.adult,t.content_rating,`+enfCol+`,COALESCE(h.checked,0),COALESCE(h.earliest_ts,0),COALESCE(h.fallback_admitted,0) FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key WHERE `+where, args...)
 		if err != nil {
 			memo.mu.Unlock()
 			return nil

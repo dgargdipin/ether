@@ -3,21 +3,26 @@ package livetv
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
-	"github.com/braedonsaunders/ether/internal/transcode"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
+	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/go-chi/chi/v5"
 )
+
+var errChannelOffAir = errors.New(extend.T("This channel is off air. Enable “On air” and save the channel before playing it.").Source)
 
 // previewCaps describes the owner's browser player (hls.js over Media Source
 // Extensions): H.264/AAC in MPEG-TS segments, which is what both the
 // virtual-channel transcoder and typical IPTV HLS deliver.
 var previewCaps = core.ClientCaps{
+	GuidePreview:  true,
 	Product:       "Ether Preview",
 	Platform:      "Web",
 	Device:        "Browser",
@@ -131,6 +136,13 @@ func (s *Service) previewRoutes(r chi.Router, owner *core.User) {
 		}
 		info, err := s.TuneWithSession(core.WithLivePIN(r.Context(), request), viewer, chi.URLParam(r, "id"), caps, caps.ClientID)
 		if err != nil {
+			// Watch uses the saved channel, even when the editor has
+			// unsaved changes. Explain an off-air channel to its owner.
+			if errors.Is(err, core.ErrUnauthorized) {
+				if saved, loadErr := s.Channel(r.Context(), chi.URLParam(r, "id")); loadErr == nil && !saved.Enabled {
+					err = errChannelOffAir
+				}
+			}
 			ownerResult(w, nil, err, r.Header.Get("Accept-Language"))
 			return
 		}

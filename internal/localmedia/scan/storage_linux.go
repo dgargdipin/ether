@@ -15,6 +15,7 @@ func storageFor(dir *os.File) storage {
 	}
 	s := storage{network: info.Class == datafs.Network}
 	s.volatile = s.network || virtualFilesystem(info.Type)
+	s.hostShared = !s.network && hostSharedFilesystem(info.Type)
 	if s.volatile && m.Source != "" {
 		s.id = storageID("mount", m.Type, m.Source, m.Root)
 	} else if uuid := filesystemUUID(m.Source); uuid != "" {

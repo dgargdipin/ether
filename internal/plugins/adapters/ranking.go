@@ -24,18 +24,55 @@ type Ranking struct {
 }
 
 func (a Ranking) NewResolve(ctx context.Context, caps core.ClientCaps) resolver.RankingSession {
-	return &rankingSession{ctx: ctx, manager: a.Manager, registry: a.Registry, caps: caps, runtimes: map[string]*rankingRuntime{}, matches: map[string]bool{}, reports: map[string]*plugins.RankingReport{}}
+	return &rankingSession{ctx: ctx, manager: a.Manager, registry: a.Registry, caps: caps, presence: map[string]rankingPresence{}, runtimes: map[string]*rankingRuntime{}, matches: map[string]bool{}, reports: map[string]*plugins.RankingReport{}}
 }
 
 type rankingRuntime struct {
 	hot           plugins.HotRuntime
 	conditionTime time.Duration
+	// stopped is set once the plugin left a Keep resolve without its
+	// answer. The resolve cannot settle after that, so it is not asked
+	// again in this resolve.
+	stopped bool
 }
+
+// rankingPresence is how a resolve finds a ranking plugin. For Keep a
+// plugin that cannot run for this resolve and will not later (absent,
+// shadow, no such hook) is not applicable; one still loading is a gap that
+// closes; a tunnel plugin is never run (Keep opens no tunnels).
+type rankingPresence uint8
+
+const (
+	rankingReady rankingPresence = iota
+	rankingAbsent
+	rankingLoading
+	rankingTunnel
+)
+
+// rankingModes is the optional part of a RankingManager that tells why a
+// runtime is not offered.
+type rankingModes interface {
+	HotShadow(string) bool
+	HotTunnel(context.Context, string) (bool, error)
+}
+
+var _ rankingModes = (*plugins.Manager)(nil)
+
+// stop leaves the plugin out of the rest of a Keep resolve. Play keeps
+// asking: each answer still orders what it plays.
+func (s *rankingSession) stop(rt *rankingRuntime) {
+	core.NoteKeepEvidenceGap(s.ctx)
+	if core.KeepWork(s.ctx) {
+		rt.stopped = true
+	}
+}
+
 type rankingSession struct {
 	ctx      context.Context
 	manager  RankingManager
 	registry *extend.Registry
 	caps     core.ClientCaps
+	presence map[string]rankingPresence
 	runtimes map[string]*rankingRuntime
 	matches  map[string]bool
 	reports  map[string]*plugins.RankingReport
@@ -53,6 +90,9 @@ func (s *rankingSession) report(id string) *plugins.RankingReport {
 // Close hands each plugin's outcome to its health: a ranking step left out
 // for running past its budget is shown to the owner, not dropped silently.
 func (s *rankingSession) Close() {
+	if core.KeepWork(s.ctx) {
+		return
+	}
 	for id, r := range s.reports {
 		s.manager.RecordRanking(context.WithoutCancel(s.ctx), id, *r)
 	}
@@ -66,21 +106,41 @@ func splitHotID(id string) (string, string, bool) {
 	p, k, ok := strings.Cut(s, "/")
 	return p, k, ok && p != "" && k != "" && !strings.Contains(k, "/")
 }
-func (s *rankingSession) runtime(id string) *rankingRuntime {
-	if rt, ok := s.runtimes[id]; ok {
-		return rt
+func (s *rankingSession) runtime(id string) (*rankingRuntime, rankingPresence) {
+	if p, ok := s.presence[id]; ok {
+		return s.runtimes[id], p
 	}
-	s.runtimes[id] = nil
+	rt, p := s.load(id)
+	s.runtimes[id], s.presence[id] = rt, p
+	return rt, p
+}
+
+func (s *rankingSession) load(id string) (*rankingRuntime, rankingPresence) {
 	if s.manager == nil {
-		return nil
+		return nil, rankingAbsent
+	}
+	// Only Keep tells apart why a runtime is not offered. Playback ranks
+	// without it whatever the reason, so it skips the lookups.
+	modes, _ := s.manager.(rankingModes)
+	if !core.KeepWork(s.ctx) {
+		modes = nil
+	}
+	if modes != nil && modes.HotShadow(id) {
+		return nil, rankingAbsent // never offered, so never run
+	}
+	if modes != nil {
+		switch tunnel, err := modes.HotTunnel(s.ctx, id); {
+		case err != nil:
+			return nil, rankingLoading // unknown for now; a later pass asks again
+		case tunnel:
+			return nil, rankingTunnel
+		}
 	}
 	hot, ok := s.manager.HotReady(id)
 	if !ok {
-		return nil
+		return nil, rankingLoading
 	}
-	rt := &rankingRuntime{hot: hot}
-	s.runtimes[id] = rt
-	return rt
+	return &rankingRuntime{hot: hot}, rankingReady
 }
 func (s *rankingSession) declared(kind extend.Kind, step, owner string) bool {
 	if s.registry == nil {
@@ -90,6 +150,8 @@ func (s *rankingSession) declared(kind extend.Kind, step, owner string) bool {
 	return ok && d.Owner == owner
 }
 func (s *rankingSession) Rank(step string, config json.RawMessage, releases []core.Release, verified []bool) []int64 {
+	// A step that is not declared, not validly configured or has no
+	// ranking hook never runs: every resolve ranks without it.
 	id, _, ok := splitHotID(step)
 	if !ok || !s.declared(extend.KindRankingStep, step, id) {
 		return nil
@@ -101,8 +163,18 @@ func (s *rankingSession) Rank(step string, config json.RawMessage, releases []co
 	if len(config) == 0 {
 		config = json.RawMessage(`{}`)
 	}
-	rt := s.runtime(id)
-	if rt == nil || !rt.hot.HasRankKey() {
+	rt, presence := s.runtime(id)
+	switch {
+	case presence == rankingTunnel:
+		core.NoteKeepPolicy(s.ctx, core.KeepCoverageTunnelRanking)
+		return nil
+	case presence == rankingLoading:
+		core.NoteKeepEvidenceGap(s.ctx)
+		return nil
+	case rt == nil || !rt.hot.HasRankKey():
+		return nil
+	case rt.stopped:
+		core.NoteKeepEvidenceGap(s.ctx)
 		return nil
 	}
 	facts := make([]plugins.CandidateFacts, len(releases))
@@ -125,18 +197,34 @@ func (s *rankingSession) Rank(step string, config json.RawMessage, releases []co
 		if slow > 0 && (err == nil || out.Timeout()) {
 			r.Skipped++
 		}
+		s.stop(rt)
 		return nil
 	}
 	r.Ranked++
 	return keys
 }
 func (s *rankingSession) Match(rel core.Release, cond core.ReleaseCondition, verified bool) (bool, bool) {
+	// An undeclared field is unknown and a plugin without a condition hook
+	// does not match, for every resolve alike.
 	id, key, ok := splitHotID(cond.Field)
 	if !ok || !s.declared(extend.KindRuleField, cond.Field, id) {
 		return false, false
 	}
-	rt := s.runtime(id)
-	if rt == nil || !rt.hot.HasCondMatch() {
+	rt, presence := s.runtime(id)
+	switch {
+	case presence == rankingTunnel:
+		// Unknown fails safe: rules that require or reject on it both
+		// refuse the release, so Keep never admits one that the condition
+		// could exclude for playback.
+		core.NoteKeepPolicy(s.ctx, core.KeepCoverageTunnelCondition)
+		return false, false
+	case presence == rankingLoading:
+		core.NoteKeepEvidenceGap(s.ctx)
+		return false, true
+	case rt == nil || !rt.hot.HasCondMatch():
+		return false, true
+	case rt.stopped:
+		core.NoteKeepEvidenceGap(s.ctx)
 		return false, true
 	}
 	value, _ := json.Marshal(cond.Value)
@@ -150,6 +238,7 @@ func (s *rankingSession) Match(rel core.Release, cond core.ReleaseCondition, ver
 	remain := rt.hot.Budgets().PerBatch - rt.conditionTime
 	if remain <= 0 {
 		s.report(id).Slow++
+		s.stop(rt)
 		return false, true
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, remain)
@@ -159,6 +248,7 @@ func (s *rankingSession) Match(rel core.Release, cond core.ReleaseCondition, ver
 	rt.conditionTime += time.Since(start)
 	if err != nil || (out.Status != "" && out.Status != "ok") || out.Slow > 0 {
 		s.report(id).Slow += max(1, out.Slow)
+		s.stop(rt)
 		return false, true
 	}
 	s.matches[memo] = matched

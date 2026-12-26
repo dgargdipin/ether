@@ -159,23 +159,30 @@ func TestAuthenticateValidationAndCaching(t *testing.T) {
 	if err != nil || u.PlexID != 300 || u.Title != "Kid" {
 		t.Fatal(u, err)
 	}
-	// A stranger is rejected and negatively cached.
+	// A real account without a share is negatively cached.
 	if _, err := s.Authenticate(ctx, "stranger"); !errors.Is(err, core.ErrUnauthorized) {
-		t.Fatal(err)
-	}
-	if _, err := s.Authenticate(ctx, "garbage"); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatal(err)
 	}
 	n := v.calls.Load()
 	s.Authenticate(ctx, "stranger")
-	s.Authenticate(ctx, "garbage")
 	if v.calls.Load() != n {
 		t.Fatal("negative cache missed")
 	}
 	c.add(2 * time.Minute)
-	s.Authenticate(ctx, "garbage")
+	s.Authenticate(ctx, "stranger")
 	if v.calls.Load() != n+1 {
 		t.Fatal("negative cache did not expire")
+	}
+
+	// A Plex.tv 401 applies to that call. The same token can validate on the next one.
+	if _, err := s.Authenticate(ctx, "garbage"); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatal(err)
+	}
+	v.mu.Lock()
+	v.accounts["garbage"] = v.accounts["owner-device"]
+	v.mu.Unlock()
+	if u, err := s.Authenticate(ctx, "garbage"); err != nil || !u.IsOwner {
+		t.Fatalf("credential did not recover after plex.tv accepted it: %v, %v", u, err)
 	}
 
 	// Positive cache expiry triggers re-validation; plex.tv down -> stale entry served.

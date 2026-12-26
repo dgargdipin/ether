@@ -173,7 +173,7 @@ function DescriptionTranslation({ titleKey }: { titleKey: string }) {
     <div className="grid gap-3 border-t border-border pt-4">
       <h2 className="text-base font-semibold">{t("Translate descriptions")}</h2>
       <div className="flex flex-wrap items-end gap-3">
-        <div className="grid min-w-48 gap-1 text-sm">
+        <div className="grid min-w-0 flex-1 gap-1 text-sm sm:min-w-48 sm:flex-none">
           <span>{t("Language")}</span>
           <TrackLanguageSelect
             ariaLabel={t("Language")}

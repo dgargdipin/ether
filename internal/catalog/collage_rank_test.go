@@ -160,9 +160,6 @@ func TestLibraryPostersFollowRank(t *testing.T) {
 	// instead of probing catalog_titles_browse_warm before ANALYZE.
 	checkPlan("pre-swap")
 	// The state this read is for: popularity has left the title indexes.
-	if err := c.ReplacePopularityIndexes(ctx); err != nil {
-		t.Fatal(err)
-	}
 	// Distinct popularity, fresh rank: the same top 16 as today's order,
 	// without the adult, hidden or posterless titles or the show.
 	check("fresh rank", top)

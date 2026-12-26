@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/sockerr"
 )
 
@@ -56,7 +57,7 @@ func (f *Fetcher) TestProvider(ctx context.Context, p config.UsenetProvider) err
 
 // TestProvider is the setup wizard's check with default options.
 func TestProvider(ctx context.Context, p config.UsenetProvider) error {
-	var o Options
+	o := Options{DialContext: egress.Dial}
 	o.withDefaults()
 	return testProvider(ctx, p, &o)
 }

@@ -75,7 +75,7 @@ func (s *Service) reuseCheck(ctx context.Context, q queued, r core.Release, inpu
 	if expiry <= input.now.Unix() {
 		return false, nil
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE availability_releases
+	res, err := s.execPolicyWrite(ctx, input.policy, `UPDATE availability_releases
  SET state=?,reason=?,verified_at=?,policy=?,next_check=?,
  first_verified=CASE WHEN first_verified=0 AND ?>0 THEN ? ELSE first_verified END
  WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=? AND check_at=? AND check_result=? AND check_scope=?`,

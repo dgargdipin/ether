@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/arrdownload"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -42,6 +43,7 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &App{cfg: cfg, db: db, catalog: cat, collections: cols, log: slog.New(slog.NewTextHandler(os.Stderr, nil))}
+	a.arrDownloads = &arrdownload.Service{DB: db, Lookup: a.downloadConnection, Source: arrDownloadSource{a}}
 	incoming := http.NewServeMux()
 	incoming.HandleFunc("POST "+arrWebhookRoute+"{connection}", a.receiveArrEvent)
 	callback := httptest.NewServer(incoming)
@@ -49,7 +51,9 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 	var callsMu sync.Mutex
 	var calls []string
 	var notification map[string]any
+	downloadClients := []collections.ArrDownloadClient{}
 	var registeredSecret string
+	completed := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callsMu.Lock()
 		defer callsMu.Unlock()
@@ -112,6 +116,42 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 			_, _ = fmt.Fprint(w, `[{"id":1,"path":"/movies"}]`)
 		case "GET /api/v3/movie/17":
 			_, _ = fmt.Fprint(w, `{"id":17,"tmdbId":101,"monitored":false,"hasFile":true,"path":"/movies/Sample Movie","movieFile":{"relativePath":"movie.mkv"}}`)
+		case "GET /api/v3/filesystem":
+			folder := r.URL.Query().Get("path")
+			if filepath.Dir(folder) != completed || r.URL.Query().Get("includeFiles") != "true" {
+				t.Errorf("unexpected completed folder lookup: %s", r.URL.RawQuery)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			entries, err := os.ReadDir(folder)
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			files := make([]map[string]string, 0, len(entries))
+			for _, entry := range entries {
+				files = append(files, map[string]string{"name": entry.Name()})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": files})
+		case "GET /api/v3/downloadclient":
+			_ = json.NewEncoder(w).Encode(downloadClients)
+		case "POST /api/v3/downloadclient/test":
+			w.WriteHeader(http.StatusOK)
+		case "POST /api/v3/downloadclient":
+			var client collections.ArrDownloadClient
+			if err := json.NewDecoder(r.Body).Decode(&client); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			client.ID = 8
+			downloadClients = append(downloadClients, client)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(client)
+		case "DELETE /api/v3/downloadclient/8":
+			downloadClients = nil
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected Arr request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(404)
@@ -127,6 +167,7 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 	}
 	body := config.ArrIntegration{Kind: "radarr", Name: "Movies", URL: server.URL, APIKey: "test-key",
 		ArrSyncSettings: config.ArrSyncSettings{WebhookBaseURL: callback.URL, ArrPath: "/movies", EtherPath: root},
+		DownloadClient:  config.ArrDownloadClient{EtherURL: callback.URL, CompletedPath: completed},
 	}
 	handler := (&librariesConsole{app: a}).arrIntegrationsHandler()
 	save := func(method, path string, status int) arrIntegrationDTO {
@@ -163,6 +204,16 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 	callsMu.Unlock()
 	if !saved.Live || secret == "" || secret == body.APIKey || strings.Contains(saved.APIKey, secret) {
 		t.Fatal("missing isolated webhook registration")
+	}
+	row, ok := a.downloadConnection(saved.ID)
+	if !ok {
+		t.Fatal("missing saved Arr download connection")
+	}
+	if err := a.syncArrDownloadClient(ctx, row, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if status := a.arrDownloads.Status(ctx, saved.ID); !status.Registered {
+		t.Fatalf("missing Arr download client registration: %+v", status)
 	}
 	event := func(payload, password string, status int) {
 		t.Helper()
@@ -215,10 +266,39 @@ func TestArrLiveModeWebhookAndLocalFile(t *testing.T) {
 	body.Mode = "readonly"
 	_ = save("PUT", path, 200)
 	event(`{"eventType":"Download","movie":{"id":17}}`, secret, 404)
-	_ = save("DELETE", path, 204)
-	want := []string{"GET /api/v3/notification", "POST /api/v3/notification", "GET /api/v3/movie/17", "GET /api/v3/notification", "DELETE /api/v3/notification/7"}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, path, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete %d: %s", w.Code, w.Body.String())
+	}
+	var result arrDeleteResult
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Webhook != "done" || result.DownloadClient != "done" {
+		t.Fatalf("cleanup outcomes: %+v", result)
+	}
+	var webhook, download bool
+	if err := db.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM arr_webhooks WHERE connection_id=?),
+		EXISTS (SELECT 1 FROM arr_download_connections WHERE connection_id=?)`, saved.ID, saved.ID).Scan(&webhook, &download); err != nil {
+		t.Fatal(err)
+	}
+	if webhook || download {
+		t.Fatalf("local registrations still present: webhook=%t download=%t", webhook, download)
+	}
+	want := []string{
+		"GET /api/v3/notification", "POST /api/v3/notification",
+		"GET /api/v3/filesystem", "GET /api/v3/downloadclient", "POST /api/v3/downloadclient/test",
+		"GET /api/v3/downloadclient", "POST /api/v3/downloadclient",
+		"GET /api/v3/movie/17", "GET /api/v3/notification", "DELETE /api/v3/notification/7",
+		"GET /api/v3/downloadclient", "DELETE /api/v3/downloadclient/8",
+	}
 	callsMu.Lock()
 	defer callsMu.Unlock()
+	if notification != nil || len(downloadClients) != 0 {
+		t.Fatal("remote registrations still present")
+	}
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		t.Fatalf("got %v, want %v", calls, want)
 	}

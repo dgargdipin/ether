@@ -3,12 +3,15 @@ package experience
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -16,14 +19,13 @@ import (
 const (
 	// DescriptiveSearchWaitBound caps how long a live search request waits for
 	// AI descriptive results before returning partial AI or keyword results.
-	DescriptiveSearchWaitBound = 10 * time.Second
+	DescriptiveSearchWaitBound = 750 * time.Millisecond
 	// DescriptiveSearchSettleDelay holds an uncached descriptive query briefly
 	// so search-as-you-type prefixes are superseded before starting an AI job.
 	DescriptiveSearchSettleDelay = 200 * time.Millisecond
 )
 
-// Search resolves discovery-first keyword searches for the viewer's libraries.
-// Natural is optional; false falls back to the catalogue.
+// Search resolves title, people and optional discovery searches for the viewer's libraries.
 type Search struct {
 	Visibility   Visibility
 	Vibe         VibeSearch
@@ -50,7 +52,9 @@ type Search struct {
 	// SettleDelay overrides DescriptiveSearchSettleDelay when > 0; negative disables settle delay.
 	SettleDelay time.Duration
 
-	gate *descriptiveGate
+	indexedTitles func(context.Context, *core.User, string, []core.MediaType, int) ([]core.Title, error)
+	indexedReady  func(context.Context) (bool, error) // whether indexedTitles can answer yet; nil means yes
+	gate          *descriptiveGate
 }
 
 type descriptiveFlightKey struct {
@@ -219,7 +223,7 @@ func (s Search) withViewer(ctx context.Context, viewer *core.User) context.Conte
 
 // mergeRankedSearchTitles keeps the entire winning row for each scoped key.
 // Source order breaks ties between otherwise equally ranked rows for one key.
-func mergeRankedSearchTitles(groups ...[]core.Title) []core.Title {
+func mergeRankedSearchTitles(ctx context.Context, groups ...[]core.Title) []core.Title {
 	var out []core.Title
 	at := make(map[core.RatingKey]int)
 	for _, group := range groups {
@@ -235,6 +239,7 @@ func mergeRankedSearchTitles(groups ...[]core.Title) []core.Title {
 		}
 	}
 	slices.SortFunc(out, compareRankedSearchTitles)
+	out, _ = frontend.MergeSearchTitleIdentities(nil, out)
 	return out
 }
 
@@ -265,7 +270,7 @@ func (s Search) peopleTitlesFor(ctx context.Context, viewer *core.User, query st
 		return nil, err
 	}
 	if !restricted {
-		return s.filterCandidates(viewer, raw, allowed, len(allowed) > 0), nil
+		return s.filterCandidates(ctx, viewer, raw, allowed, len(allowed) > 0), nil
 	}
 	return s.visibleCandidates(ctx, viewer, raw, allowed), nil
 }
@@ -273,13 +278,11 @@ func (s Search) peopleTitlesFor(ctx context.Context, viewer *core.User, query st
 // visibleCandidates checks a ranking window in one availability read. The
 // playback and inherited series policy still apply to each surviving title.
 func (s Search) visibleCandidates(ctx context.Context, viewer *core.User, raw []core.Title, types map[core.MediaType]bool) []core.Title {
-	var eligible []core.Title
-	for i := range raw {
-		title := &raw[i]
-		if (len(types) == 0 || types[title.Type]) && s.Visibility.TitleAllowedContext(ctx, viewer, title) {
-			eligible = append(eligible, *title)
-		}
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	if len(types) > 0 {
+		raw = slices.DeleteFunc(slices.Clone(raw), func(t core.Title) bool { return !types[t.Type] })
 	}
+	ctx, eligible := s.Visibility.AdmitTitles(ctx, viewer, raw)
 	available := s.Visibility.Available(ctx, viewer, eligible)
 	vis := s.Visibility
 	var parents []core.RatingKey
@@ -318,11 +321,69 @@ func (s Search) visibleCandidates(ctx context.Context, viewer *core.User, raw []
 // Find is an explicit search: catalogue rules the owner limited to browsing
 // do not apply, so those titles can still be found.
 func (s Search) Find(ctx context.Context, viewer *core.User, query string, types []core.MediaType, limit int) ([]core.Title, error) {
+	// Local catalogue reads run to completion under the caller's context:
+	// a slow search must answer with its real results or fail, never with
+	// an empty page. Only the supplemental natural-language read keeps
+	// the short budget, since keyword results already answer without it.
+	items, err := s.findTitles(ctx, viewer, query, types, limit)
+	if frontend.IsIncompleteSearchRead(err) || s.Natural == nil || len(types) == 0 || strings.TrimSpace(query) == "" ||
+		catalog.IsExternalTitleSearch(query) || catalog.IsPersonIDSearch(query) || HasPersonOrTitleMatch(items) || namesTitle(query, items) {
+		return items, err
+	}
+	suppCtx, cancel := frontend.SearchBudget(ctx)
+	defer cancel()
+	natural := frontend.StartSearchRead(suppCtx, func(ctx context.Context) []core.Title {
+		return s.naturalTitles(ctx, viewer, query, types, limit)
+	})
+	found := frontend.ReadSearchResult(suppCtx, natural)
+	if len(found) == 0 && err != nil {
+		return items, err
+	}
+	items, _ = frontend.MergeSearchTitleIdentities(found, items)
+	if limit > 0 {
+		items = items[:min(len(items), limit)]
+	}
+	return items, nil
+}
+
+func (s Search) naturalTitles(ctx context.Context, viewer *core.User, query string, types []core.MediaType, limit int) []core.Title {
+	ctx = s.withViewer(core.WithExplicitSearch(core.WithCatalogViewer(fullSearch(ctx), viewer)), viewer)
+	items, ok := s.Natural(ctx, viewer, query, limit)
+	if !ok {
+		return nil
+	}
+	allowed := make(map[core.MediaType]bool, len(types))
+	for _, typ := range types {
+		allowed[typ] = true
+	}
+	if s.Unrestricted != nil && s.Unrestricted(viewer) {
+		return s.filterCandidates(ctx, viewer, items, allowed, len(allowed) > 0)
+	}
+	return s.visibleCandidates(ctx, viewer, items, allowed)
+}
+
+func (s Search) findTitles(ctx context.Context, viewer *core.User, query string, types []core.MediaType, limit int) ([]core.Title, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if strings.TrimSpace(query) == "" || len(types) == 0 {
 		return nil, nil
 	}
+	if s.indexedTitles != nil {
+		if s.indexedReady == nil {
+			return s.indexedTitles(ctx, viewer, query, types, limit)
+		}
+		ready, err := s.indexedReady(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			return s.indexedTitles(ctx, viewer, query, types, limit)
+		}
+	}
+	if s.Catalog == nil {
+		return nil, nil
+	}
 	ctx = s.withViewer(core.WithExplicitSearch(ctx), viewer)
+	externalID := catalog.IsExternalTitleSearch(query)
 	allowed := make(map[core.MediaType]bool, len(types))
 	for _, typ := range types {
 		allowed[typ] = true
@@ -331,65 +392,97 @@ func (s Search) Find(ctx context.Context, viewer *core.User, query string, types
 	if want <= 0 {
 		want = 20
 	}
-	if s.Unrestricted != nil && s.Unrestricted(viewer) {
-		var items []core.Title
-		var natural bool
-		if s.Natural != nil {
-			items, natural = s.Natural(fullSearch(ctx), viewer, query, limit)
-		}
-		if !natural {
-			var err error
-			items, err = s.Catalog(ctx, query, types, limit)
-			if err != nil {
-				return nil, err
-			}
-		}
-		filtered := s.filterCandidates(viewer, items, allowed, natural)
-		if !natural && s.PeopleTitles != nil {
-			pItems, pErr := s.peopleTitlesFor(ctx, viewer, query, types, want, filtered, false, allowed)
-			if pErr != nil && len(filtered) == 0 {
-				return nil, pErr
-			}
-			filtered = mergeRankedSearchTitles(filtered, pItems)
-			if limit > 0 && len(filtered) > limit {
-				filtered = filtered[:limit]
-			}
-		}
-		return filtered, nil
-	}
-	// The catalogue and natural-search APIs limit candidates, not permitted
-	// results. Expand only when policy removed candidates and the source may
-	// have more; cap work for sources which never exhaust.
-	fetch := want
-	for {
-		var items []core.Title
-		var ok bool
-		if s.Natural != nil {
-			items, ok = s.Natural(fullSearch(ctx), viewer, query, fetch)
-		}
-		if !ok {
-			var err error
-			items, err = s.Catalog(ctx, query, types, fetch)
-			if err != nil {
-				return nil, err
-			}
+	if catalog.IsPersonIDSearch(query) {
+		items, err := s.Catalog(catalog.WithPersonSearchCandidates(ctx), query, types, catalog.PersonSearchCandidateLimit)
+		if err != nil {
+			return nil, err
 		}
 		filtered := s.visibleCandidates(ctx, viewer, items, allowed)
-		if !ok && s.PeopleTitles != nil {
-			pItems, pErr := s.peopleTitlesFor(ctx, viewer, query, types, fetch, filtered, true, allowed)
-			if pErr != nil && len(filtered) == 0 {
-				return nil, pErr
-			}
-			filtered = mergeRankedSearchTitles(filtered, pItems)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if len(filtered) >= want {
-			return filtered[:want], nil
+		if !catalog.PersonSearchCandidatesRequested(ctx) {
+			want = min(want, catalog.PersonSearchLimit)
 		}
-		if len(items) < fetch || fetch >= 1000 || ctx.Err() != nil {
-			return filtered, nil
-		}
-		fetch = min(fetch*2, 1000)
+		return filtered[:min(want, len(filtered))], nil
 	}
+	unrestricted := s.Unrestricted != nil && s.Unrestricted(viewer)
+	shortOwnerCards := core.SearchLocalOnly(ctx) && core.SearchSummaryFacts(ctx) && viewer != nil && viewer.IsOwner && core.IsShortSearch(query)
+	type titleRead struct {
+		items []core.Title
+		err   error
+	}
+	catalogue := frontend.StartSearchRead(ctx, func(ctx context.Context) titleRead {
+		fetch := want
+		if !unrestricted && !externalID && !shortOwnerCards && want <= math.MaxInt/3 {
+			fetch = want * 3
+		}
+		for retry := false; ; retry = true {
+			if err := ctx.Err(); err != nil {
+				return titleRead{err: err}
+			}
+			raw, err := s.Catalog(ctx, query, types, fetch)
+			if err != nil {
+				if retry {
+					err = fmt.Errorf("%w: title backfill: %w", frontend.ErrIncompleteSearchRead, err)
+				}
+				return titleRead{err: err}
+			}
+			var visible []core.Title
+			if unrestricted {
+				visible = s.filterCandidates(ctx, viewer, raw, allowed, false)
+			} else {
+				visible = s.visibleCandidates(ctx, viewer, raw, allowed)
+			}
+			if err := ctx.Err(); err != nil {
+				return titleRead{err: err}
+			}
+			// Only the unfiltered response tells us whether the reader
+			// exhausted its prefix. A full but mostly hidden prefix needs
+			// another read, including for local-only cards.
+			if externalID || len(raw) < fetch || len(mergeRankedSearchTitles(ctx, visible)) >= want || fetch == math.MaxInt {
+				return titleRead{items: visible}
+			}
+			fetch += min(fetch, math.MaxInt-fetch)
+		}
+	})
+	var people <-chan titleRead
+	if !externalID && s.PeopleTitles != nil {
+		people = frontend.StartSearchRead(ctx, func(ctx context.Context) titleRead {
+			items, err := s.peopleTitlesFor(ctx, viewer, query, types, want, nil, !unrestricted, allowed)
+			return titleRead{items, err}
+		})
+	}
+	local, localErr := frontend.AwaitSearchRead(ctx, catalogue)
+	// A cancelled search or a failed backfill cannot be replaced by a
+	// supplemental result. An absent worker result is handled at the merge.
+	if err := cmp.Or(ctx.Err(), local.err); frontend.IsIncompleteSearchRead(err) {
+		return nil, err
+	}
+	var credited titleRead
+	var creditedErr error
+	if people != nil {
+		credited, creditedErr = frontend.AwaitSearchRead(ctx, people)
+		if err := cmp.Or(ctx.Err(), credited.err); frontend.IsIncompleteSearchRead(err) {
+			return nil, err
+		}
+		if titleWindowCoversWeakPeople(local.items, want) {
+			credited.items = slices.DeleteFunc(slices.Clone(credited.items), func(t core.Title) bool {
+				return t.SearchScore < PersonMatchScore
+			})
+		}
+	}
+	items := mergeRankedSearchTitles(ctx, local.items, credited.items)
+	if !externalID {
+		catalog.RankTitleNames(query, items)
+	}
+	if len(items) == 0 {
+		// An incomplete or failed read is not evidence that nothing matches.
+		if err := cmp.Or(local.err, credited.err, localErr, creditedErr, ctx.Err()); err != nil {
+			return nil, err
+		}
+	}
+	return items[:min(want, len(items))], nil
 }
 
 // fullSearch is ctx for a search that keeps its results: natural search
@@ -411,14 +504,6 @@ const TitleMatchScore = 0.96
 // person match in PeopleTitles: a viewer typing "brad pitt" gets that person's
 // filmography immediately rather than waiting on descriptive AI search.
 const PersonMatchScore = 0.935
-
-// HasTitleMatch reports whether keyword results contain a title matching the
-// query at or above TitleMatchScore.
-func HasTitleMatch(keyword []core.Title) bool {
-	return slices.ContainsFunc(keyword, func(t core.Title) bool {
-		return t.SearchScore >= TitleMatchScore
-	})
-}
 
 // HasPersonOrTitleMatch reports whether keyword results contain an exact or
 // near-exact title or person match.
@@ -442,54 +527,98 @@ func IsDescriptiveQuery(query string, keyword []core.Title, aiAvailable bool) bo
 // Title searches return immediately without starting AI work; descriptive
 // queries wait up to DescriptiveSearchWaitBound and lead with AI items.
 func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, types []core.MediaType, limit int, collections bool) (SearchResults, error) {
+	// Keyword search runs under the caller's context to completion (see
+	// Find); descriptive, natural and static-collection reads are
+	// supplemental and keep the short budget below.
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	if ds, ok := s.Vibe.Source.(core.DescriptiveSearcher); ok {
-		keyword, err := s.Find(ctx, viewer, query, types, limit)
+	suppCtx, suppCancel := frontend.SearchBudget(ctx)
+	defer suppCancel()
+	if catalog.IsExternalTitleSearch(query) {
+		s.flightGate().supersede(ctx, viewer, query)
+		items, err := s.findTitles(ctx, viewer, query, types, limit)
+		return SearchResults{Items: items}, err
+	}
+	ds, hasDescriptive := s.Vibe.Source.(core.DescriptiveSearcher)
+	if hasDescriptive || s.Natural != nil {
+		keyword, err := s.findTitles(ctx, viewer, query, types, limit)
 		if err != nil {
 			return SearchResults{}, err
 		}
-		if !IsDescriptiveQuery(query, keyword, ds.DescriptiveSearchAvailable()) {
+		out := SearchResults{Items: keyword}
+		if !IsDescriptiveQuery(query, keyword, s.Natural != nil || ds.DescriptiveSearchAvailable()) || frontend.SearchSupplementNamesTitle(ctx) {
 			s.flightGate().supersede(ctx, viewer, query)
-			return SearchResults{Items: keyword}, nil
+			return out, nil
 		}
-		collection, aiItems, handled, err := s.resolveDescriptive(ctx, viewer, query, types, collections, true)
-		if err != nil {
-			return SearchResults{}, err
+		var natural <-chan []core.Title
+		if s.Natural != nil {
+			natural = frontend.StartSearchRead(suppCtx, func(ctx context.Context) []core.Title {
+				return s.naturalTitles(ctx, viewer, query, types, limit)
+			})
 		}
-		if !handled {
-			return SearchResults{Items: keyword}, nil
+		if hasDescriptive {
+			type describedRead struct {
+				collection *core.Collection
+				items      []core.Title
+				handled    bool
+			}
+			described := frontend.StartSearchRead(suppCtx, func(ctx context.Context) describedRead {
+				collection, items, handled, _ := s.resolveDescriptive(ctx, viewer, query, types, collections, true)
+				return describedRead{collection, items, handled}
+			})
+			ai := frontend.ReadSearchResult(suppCtx, described)
+			if ai.handled {
+				out.Collection = ai.collection
+				out.CollectionSearch = true
+				out.Items, out.AIItems = frontend.MergeSearchTitleIdentities(ai.items, keyword)
+			}
 		}
-		items := mergeAIAndKeyword(aiItems, keyword)
-		return SearchResults{
-			Collection:       collection,
-			Items:            items,
-			CollectionSearch: true,
-			AIItems:          len(aiItems),
-		}, nil
+		if natural != nil {
+			items := frontend.ReadSearchResult(suppCtx, natural)
+			out.Items, _ = frontend.MergeSearchTitleIdentities(out.Items, items)
+		}
+		return out, nil
 	}
 
-	// Non-AI VibeSource path (static/test collection sources).
-	if collections {
-		collection, items, handled, err := s.Vibe.Find(ctx, viewer, query)
-		if err != nil {
-			return SearchResults{}, err
+	// Static collection sources retain their existing precedence.
+	type vibeRead struct {
+		collection *core.Collection
+		items      []core.Title
+		handled    bool
+		err        error
+	}
+	readVibe := func() vibeRead {
+		ch := frontend.StartSearchRead(suppCtx, func(ctx context.Context) vibeRead {
+			collection, items, handled, err := s.Vibe.Find(ctx, viewer, query)
+			return vibeRead{collection, items, handled, err}
+		})
+		return frontend.ReadSearchResult(suppCtx, ch)
+	}
+	if collections && s.Vibe.Source != nil {
+		vibe := readVibe()
+		if vibe.err != nil {
+			return SearchResults{}, vibe.err
 		}
-		if handled {
-			keyword, err := s.Find(ctx, viewer, query, types, limit)
-			if err == nil && HasTitleMatch(keyword) {
-				items = keyword
+		if vibe.handled {
+			items, err := s.findTitles(ctx, viewer, query, types, limit)
+			if frontend.IsIncompleteSearchRead(err) {
+				return SearchResults{}, err
 			}
-			return SearchResults{Collection: collection, Items: items, CollectionSearch: true}, nil
+			if err == nil && namesExactTitle(query, items) {
+				vibe.items = items
+			}
+			vibe.items, _ = frontend.MergeSearchTitleIdentities(nil, vibe.items)
+			return SearchResults{Collection: vibe.collection, Items: vibe.items, CollectionSearch: true}, nil
 		}
 	}
-	items, err := s.Find(ctx, viewer, query, types, limit)
-	if err == nil && len(items) == 0 && !collections {
-		collection, members, handled, vibeErr := s.Vibe.Find(ctx, viewer, query)
-		if vibeErr != nil {
-			return SearchResults{}, vibeErr
+	items, err := s.findTitles(ctx, viewer, query, types, limit)
+	if err == nil && len(items) == 0 && !collections && s.Vibe.Source != nil {
+		vibe := readVibe()
+		if vibe.err != nil {
+			return SearchResults{}, vibe.err
 		}
-		if handled {
-			return SearchResults{Collection: collection, Items: members, CollectionSearch: true}, nil
+		if vibe.handled {
+			vibe.items, _ = frontend.MergeSearchTitleIdentities(nil, vibe.items)
+			return SearchResults{Collection: vibe.collection, Items: vibe.items, CollectionSearch: true}, nil
 		}
 	}
 	return SearchResults{Items: items}, err
@@ -503,32 +632,12 @@ func (s Search) Keyword(ctx context.Context, viewer *core.User, query string, ty
 	if strings.TrimSpace(query) == "" {
 		return nil, nil
 	}
-	searchCtx := s.withViewer(core.WithExplicitSearch(ctx), viewer)
-	items, err := s.Catalog(searchCtx, query, types, limit)
+	if len(types) == 0 {
+		types = []core.MediaType{core.TypeMovie, core.TypeShow}
+	}
+	keyword, err := s.findTitles(ctx, viewer, query, types, limit)
 	if err != nil {
 		return nil, err
-	}
-	keyword := s.filterCandidates(viewer, items, nil, false)
-	if s.PeopleTitles != nil {
-		want := limit
-		if want <= 0 {
-			want = 20
-		}
-		var allowed map[core.MediaType]bool
-		if len(types) > 0 {
-			allowed = make(map[core.MediaType]bool, len(types))
-			for _, t := range types {
-				allowed[t] = true
-			}
-		}
-		pItems, pErr := s.peopleTitlesFor(searchCtx, viewer, query, types, want, keyword, false, allowed)
-		if pErr != nil && len(keyword) == 0 {
-			return nil, pErr
-		}
-		keyword = mergeRankedSearchTitles(keyword, pItems)
-		if limit > 0 && len(keyword) > limit {
-			keyword = keyword[:limit]
-		}
 	}
 	ds, ok := s.Vibe.Source.(core.DescriptiveSearcher)
 	if !ok {
@@ -538,13 +647,17 @@ func (s Search) Keyword(ctx context.Context, viewer *core.User, query string, ty
 		s.flightGate().supersede(ctx, viewer, query)
 		return keyword, nil
 	}
-	_, aiItems, handled, err := s.resolveDescriptive(ctx, viewer, query, types, false, true)
-	if err != nil {
-		return nil, err
-	}
-	if !handled || len(aiItems) == 0 {
+	suppCtx, suppCancel := frontend.SearchBudget(ctx)
+	defer suppCancel()
+	described := frontend.StartSearchRead(suppCtx, func(ctx context.Context) []core.Title {
+		_, items, _, _ := s.resolveDescriptive(ctx, viewer, query, types, false, true)
+		return items
+	})
+	aiItems := frontend.ReadSearchResult(suppCtx, described)
+	if len(aiItems) == 0 {
 		return keyword, nil
 	}
+
 	merged := mergeAIAndKeyword(aiItems, keyword)
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
@@ -604,16 +717,26 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 		if bound <= 0 {
 			bound = DescriptiveSearchWaitBound
 		}
-		waitCtx, cancelWait := context.WithTimeout(baseCtx, bound)
-		stop := context.AfterFunc(slotCtx, cancelWait)
-		result, _ = ds.DescribeSearch(waitCtx, viewer, query, true)
-		stop()
-		waitExpired := waitCtx.Err() != nil
-		cancelWait()
-		if waitExpired && slotCtx.Err() == nil && ctx.Err() == nil {
-			// Read any partial answer. The job can finish in the background.
+		// Subscribe before waiting so a timed-out HTTP request leaves
+		// the shared job alive for the next request for this query.
+		if ctrl != nil {
 			result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
 		}
+		if ctrl == nil || describePending(result.State) {
+			core.SearchPendingFrom(ctx).Mark()
+			waitCtx, cancelWait := context.WithTimeout(baseCtx, bound)
+			stop := context.AfterFunc(slotCtx, cancelWait)
+			waited, _ := ds.DescribeSearch(waitCtx, viewer, query, true)
+			stop()
+			cancelWait()
+			if waited.State != "" {
+				result = waited
+			} else if slotCtx.Err() == nil && ctx.Err() == nil {
+				// A provisional answer may have been published during the wait.
+				result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
+			}
+		}
+
 	}
 	if slotCtx.Err() != nil {
 		return nil, nil, false, nil
@@ -683,36 +806,15 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 }
 
 func mergeAIAndKeyword(ai, keyword []core.Title) []core.Title {
-	if len(ai) == 0 {
-		return keyword
-	}
-	if len(keyword) == 0 {
-		return ai
-	}
-	seen := make(map[core.RatingKey]bool, len(ai))
-	out := make([]core.Title, 0, len(ai)+len(keyword))
-	for _, t := range ai {
-		if !seen[t.Key] {
-			seen[t.Key] = true
-			out = append(out, t)
-		}
-	}
-	for _, t := range keyword {
-		if !seen[t.Key] {
-			seen[t.Key] = true
-			out = append(out, t)
-		}
-	}
+	out, _ := frontend.MergeSearchTitleIdentities(ai, keyword)
 	return out
 }
 
-func (s Search) filterCandidates(viewer *core.User, items []core.Title, allowed map[core.MediaType]bool, filterTypes bool) []core.Title {
-	filtered := make([]core.Title, 0, len(items))
-	for i := range items {
-		if s.Visibility.TitleAllowed(viewer, &items[i]) && (!filterTypes || allowed[items[i].Type]) {
-			filtered = append(filtered, items[i])
-		}
+func (s Search) filterCandidates(ctx context.Context, viewer *core.User, items []core.Title, allowed map[core.MediaType]bool, filterTypes bool) []core.Title {
+	if filterTypes {
+		items = slices.DeleteFunc(slices.Clone(items), func(t core.Title) bool { return !allowed[t.Type] })
 	}
+	_, filtered := s.Visibility.AdmitTitles(ctx, viewer, items)
 	return filtered
 }
 

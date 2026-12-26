@@ -363,36 +363,6 @@ func (e *Estimator) clearSmoothLocked(sessionKey, rawSessionID string, at time.T
 	}
 }
 
-// IsSessionSmooth reports whether sessionID has recently sustained smooth,
-// non-starved delivery in the estimator.
-func (e *Estimator) IsSessionSmooth(sessionID string, now time.Time) bool {
-	if e == nil || sessionID == "" {
-		return false
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	ss, ok := e.smoothSessions[sessionID]
-	if !ok || !ss.proven {
-		return false
-	}
-	return !now.Before(ss.lastAt) && now.Sub(ss.lastAt) <= smoothSessionGap
-}
-
-// IsSessionStarved reports whether sessionID recently experienced delivery
-// starvation in the estimator.
-func (e *Estimator) IsSessionStarved(sessionID string, now time.Time) bool {
-	if e == nil || sessionID == "" {
-		return false
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	at, ok := e.starvedSessions[sessionID]
-	if !ok {
-		return false
-	}
-	return !now.Before(at) && now.Sub(at) <= starvedSessionTTL
-}
-
 func (e *Estimator) pruneLocked(now time.Time) {
 	cutoff := now.Add(-estimatorSampleMaxAge)
 	kept := e.samples[:0]

@@ -74,11 +74,8 @@ type rdInfo struct {
 	Links  []string `json:"links"`
 }
 
-func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) (retErr error) {
-	defer scrubProviderError(ctx, &retErr, p.key)
-	_, err := pacedCall(ctx, p.pace, r, endpointClass(r) == "add", func(ctx context.Context, r apiRequest) (struct{}, error) {
-		return struct{}{}, p.request(ctx, r, out)
-	})
+func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) error {
+	err := p.send(ctx, r, out)
 	if rest, ok := strings.CutPrefix(r.path, "/torrents/"); ok && errors.Is(err, ErrGone) {
 		// A torrent reported gone is dropped from the lists held: they
 		// may still name it, and it may hide another copy.
@@ -88,6 +85,15 @@ func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) (retErr erro
 			}
 		}
 	}
+	return err
+}
+
+// send is do without its forget of a torrent reported gone.
+func (p *realDebrid) send(ctx context.Context, r apiRequest, out any) (retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
+	_, err := pacedCall(ctx, p.pace, r, endpointClass(r) == "add", func(ctx context.Context, r apiRequest) (struct{}, error) {
+		return struct{}{}, p.request(ctx, r, out)
+	})
 	return err
 }
 
@@ -108,8 +114,8 @@ func (p *realDebrid) request(ctx context.Context, r apiRequest, out any) error {
 		return err
 	}
 	if status >= 200 && status < 300 {
-		if endpointClass(r) == "add" {
-			if err := p.pace.noteRDAddSuccess(ctx); err != nil {
+		if endpointClass(r) == "add" && !keepSent(ctx) {
+			if err := p.pace.noteRDAddSuccess(ctx, r.slot.waitUntil); err != nil {
 				if d, ok := ctx.Value(diagnosticKey{}).(providerDiagnostic); ok {
 					d.log.Warn("reset Real-Debrid add decline history", "provider", cleanDiagnostic(d.provider, p.key), "err", err)
 				}
@@ -124,18 +130,22 @@ func (p *realDebrid) request(ctx context.Context, r apiRequest, out any) error {
 	}
 	var e rdError
 	_ = decodeJSON("real-debrid", body, &e)
-	if endpointClass(r) == "add" && !lowPriority(ctx) && (status == http.StatusUnavailableForLegalReasons || e.ErrorCode == 35) {
-		held, until, err := p.pace.noteRDAddDecline(ctx, time.Now(), r.hash)
+	if endpointClass(r) == "add" && (status == http.StatusUnavailableForLegalReasons || e.ErrorCode == 35) {
+		if keepSent(ctx) {
+			// Keep's own wait and mark; Play's add pacing row is untouched.
+			return errKeepRDDeclined
+		}
+		marked, started, until, err := p.pace.noteRDAddDecline(ctx, p.pace.rdClock(), r.hash, r.slot)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransient, err)
 		}
-		if held {
-			if !until.IsZero() && p.pace.onAddPause != nil {
-				p.pace.onAddPause()
-			}
-			return errRDAddPaused
+		if started && p.pace.onAddPause != nil {
+			p.pace.onAddPause()
 		}
-		return errRDAddBlockedRecorded
+		if marked {
+			return errRDAddBlockedRecorded
+		}
+		return p.pace.rdAddWaiting(until)
 	}
 	code := ""
 	if e.ErrorCode != 0 {
@@ -188,9 +198,22 @@ func (p *realDebrid) classify(status int, e rdError) error {
 	return statusError("real-debrid", status, msg)
 }
 
+// info is Play's detail read: readInfo, then the forget of a torrent
+// reported gone that do applies to every torrent path.
 func (p *realDebrid) info(ctx context.Context, id string) (*rdInfo, error) {
+	info, err := p.readInfo(ctx, id, nil)
+	if errors.Is(err, ErrGone) && id != "" {
+		p.list.forget(id)
+	}
+	return info, err
+}
+
+// readInfo is the detail request and decode Play's info and Keep share. It
+// forgets nothing, so Keep's reads leave Play's list cache as it was.
+// reply, when set, receives the answer.
+func (p *realDebrid) readInfo(ctx context.Context, id string, reply *apiReply) (*rdInfo, error) {
 	var info rdInfo
-	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id)}, &info); err != nil {
+	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply}, &info); err != nil {
 		return nil, err
 	}
 	return &info, nil
@@ -234,6 +257,13 @@ var errRDListCountMissing = fmt.Errorf("%w: missing X-Total-Count", errListUnset
 // whether a torrent is held, so playback must defer any add on this account.
 func IsListLookupDeferred(err error) bool {
 	return errors.Is(err, errRDListBudget) || errors.Is(err, errListUnsettled)
+}
+
+// IsListBudgetStop reports that a Real-Debrid list read stopped at its read
+// budget after validated pages: the rows read are the newest part of the
+// list, and nothing older was read.
+func IsListBudgetStop(err error) bool {
+	return errors.Is(err, errRDListBudget)
 }
 
 // listAll reads the account's whole torrent list (newest first), one page
@@ -374,6 +404,9 @@ func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining 
 		return nil, total, err
 	}
 	*remaining -= reply.size
+	if p.listHasCredentialEcho(page) {
+		return nil, 0, errProviderCredentialEcho
+	}
 	if len(page) > limit || (page == nil && reply.status != http.StatusNoContent) {
 		return nil, total, fmt.Errorf("%w: response rows do not match the request (HTTP %d)", errListUnsettled, reply.status)
 	}
@@ -409,7 +442,7 @@ func rdTotalCount(header http.Header) (int, bool) {
 // budget, playback can use a miss from a bounded scan. Low-priority work
 // that cannot add only uses positively known matches or complete lists.
 func (p *realDebrid) Find(ctx context.Context, hash string) (string, error) {
-	if lowPriority(ctx) {
+	if yieldsToPlay(ctx) {
 		id, err := p.list.known(p.opts.Now(), hash)
 		if err == nil || !listReadAllowed(ctx, lane.SiteRDFind) {
 			return id, err
@@ -444,7 +477,7 @@ func (p *realDebrid) findOther(ctx context.Context, hash, stale string, cause er
 	}
 	id, listed, err := p.list.findOther(ctx, p.opts.Now, hash, stale, p.loadRecent, p.loadAll)
 	switch {
-	case err != nil && lowPriority(ctx) && (errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, errListUnsettled) || errors.Is(err, errRDListBudget) || ctx.Err() != nil):
+	case err != nil && yieldsToPlay(ctx) && (errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, errListUnsettled) || errors.Is(err, errRDListBudget) || ctx.Err() != nil):
 		return "", fmt.Errorf("%w: %w", errRDListUnknown, err)
 	case err != nil:
 		return "", err
@@ -458,6 +491,9 @@ func (p *realDebrid) findOther(ctx context.Context, hash, stale string, cause er
 func (p *realDebrid) loadAll(ctx context.Context) (rdList, error) {
 	items, total, err := p.listPages(ctx, true)
 	if errors.Is(err, errRDListBudget) && len(items) > 0 {
+		if core.KeepWork(ctx) {
+			return rdList{}, errRDListUnknown
+		}
 		// Recent additions are the most likely duplicates. A match outside
 		// this prefix may be added again, but a large account can still play.
 		log := slog.Default()
@@ -485,9 +521,16 @@ func (p *realDebrid) loadRecent(ctx context.Context) (rdList, error) {
 	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: url.Values{"limit": {"100"}}, reply: &reply}, &items); err != nil {
 		return rdList{}, err
 	}
+	if p.listHasCredentialEcho(items) {
+		return rdList{}, errProviderCredentialEcho
+	}
 	l := rdListOf(items)
 	l.more = rdMore(items, reply)
 	return l, nil
+}
+
+func (p *realDebrid) listHasCredentialEcho(items []rdListItem) bool {
+	return slices.ContainsFunc(items, func(item rdListItem) bool { return providerCredentialEcho(p.key, item.ID) })
 }
 
 // rdMore reports whether an account holds more than the rows a recent page
@@ -562,8 +605,7 @@ func rdListOf(items []rdListItem) rdList {
 var errRDAddBlockedRecorded = fmt.Errorf("real-debrid: recorded add decline: %w", ErrBlockedHash)
 
 var errRDAddUnconfirmed = fmt.Errorf("real-debrid: torrent add could not be confirmed: %w", core.ErrSourceUnavailable)
-var errRDAddPaused = fmt.Errorf("real-debrid: adds may be temporarily paused for this account: %w: %w",
-	ErrTransient, &core.DebridThrottleError{Provider: "Real-Debrid"})
+var errRDAddPaused = fmt.Errorf("real-debrid: adds may be temporarily paused for this account: %w", ErrTransient)
 
 // reconcileAdd bypasses the list snapshot and considers pending torrents as
 // well as downloaded ones; both can be the result of a committed POST. A
@@ -575,6 +617,9 @@ func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.T
 	var reply apiReply
 	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: url.Values{"limit": {"100"}}, reply: &reply}, &items); err != nil {
 		return "", err
+	}
+	if p.listHasCredentialEcho(items) {
+		return "", errProviderCredentialEcho
 	}
 	id := ""
 	for _, it := range items {
@@ -588,6 +633,9 @@ func (p *realDebrid) reconcileAdd(ctx context.Context, hash string, since time.T
 		if id, err = p.list.findSince(ctx, p.opts.Now, hash, since, p.loadAll); err != nil {
 			return "", err
 		}
+	}
+	if providerCredentialEcho(p.key, id) {
+		return "", errProviderCredentialEcho
 	}
 	if id == "" {
 		return "", errRDAddUnconfirmed
@@ -667,7 +715,20 @@ func rdLinkFor(info *rdInfo, fileID string) string {
 	return ""
 }
 
+// rdUnconfirmedAnswer names why an add's id came from the account list.
+func rdUnconfirmedAnswer(err error) string {
+	switch {
+	case err == nil:
+		return "no id"
+	case errors.Is(err, errDuplicateTorrent):
+		return "duplicate"
+	}
+	return "transport"
+}
+
 func (p *realDebrid) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	req.provider = p
+	ctx = context.WithValue(ctx, providerResponseCredentialKey{}, p.key)
 	return p.pace.acquireRemembered(ctx, req, p.opts.Now, p.acquire)
 }
 
@@ -713,11 +774,28 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				add = apiRequest{method: http.MethodPut, path: "/torrents/addTorrent", body: bytes.NewReader(req.torrentData), ctype: "application/x-bittorrent"}
 			}
 			add.hash = req.InfoHash
-			err := p.do(ctx, add, &out)
+			att := req.claims.begin()
+			err := p.do(att.bind(ctx), add, &out)
 			switch {
+			case err == nil && providerCredentialEcho(p.key, out.ID):
+				// The add may have committed but its receipt names no safe
+				// item. Keep only the reconciliation marker.
+				att.ack(claimAnswer{})
+				at := p.opts.Now()
+				p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerReconcile}, at)
+				return nil, errProviderCredentialEcho
 			case err == nil && out.ID != "":
 				id, added = out.ID, true
+				// A Real-Debrid add answered 201 made a new item: the id is
+				// this add's own. Another success status proves nothing.
+				ans := claimAnswer{itemID: id, itemKind: itemTorrent, origin: originCreated, proof: proofStrong}
+				if status := att.answerStatus(); status != http.StatusCreated {
+					ans.origin, ans.proof = originUnknown, proofNone
+					ans.evidence = map[string]string{"status": strconv.Itoa(status)}
+				}
+				att.ack(ans)
 			case err == nil, errors.Is(err, ErrTransport), errors.Is(err, errDuplicateTorrent):
+				answer := rdUnconfirmedAnswer(err)
 				unconfirmedAt := p.opts.Now()
 				unconfirmed := learnedAnswer{verdict: answerReconcile, expires: unconfirmedAt.Add(answerHoldTTL)}
 				p.pace.writeAnswer(ctx, key, unconfirmed, unconfirmedAt)
@@ -732,10 +810,19 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 					p.pace.writeAnswer(ctx, key, unconfirmed, retry)
 					return nil, err
 				}
+				if id != "" {
+					att.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originReconciled, proof: proofWeak,
+						evidence: map[string]string{"answer": answer}})
+				}
 			default:
+				keepAddRejected(ctx, err)
+				att.fail(err)
 				return nil, err
 			}
 		}
+	}
+	if providerCredentialEcho(p.key, id) {
+		return nil, errProviderCredentialEcho
 	}
 	defer func() {
 		if err == nil {
@@ -743,11 +830,16 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		}
 	}()
 	removed := false
-	cleanup := func() bool {
-		removed = req.cleanupAdded(ctx, added, id, p.Remove)
+	cleanup := func(reason claimReason) bool {
+		removed = req.cleanupAdded(ctx, reason, added, id, p.Remove)
 		return removed
 	}
+	ready := false
 	defer func() {
+		if added && !ready && acquireCancelled(ctx, err) {
+			err = req.finishCancelledTrial(ctx, err, id, true, cleanup)
+			return
+		}
 		if err != nil && added && !removed && pendingTorrent(err) == "" && !errors.Is(err, ErrBlockedHash) {
 			p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, p.opts.Now())
 		}
@@ -759,8 +851,8 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		}
 	}
 	if err != nil {
-		if added && !errors.Is(err, context.Canceled) {
-			cleanup()
+		if added && !errors.Is(err, context.Canceled) && !acquireCancelled(ctx, err) {
+			cleanup(reasonFailedTrial)
 		}
 		return nil, err
 	}
@@ -774,7 +866,9 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	switch info.Status {
 	case "waiting_files_selection":
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
-			cleanup()
+			if !acquireCancelled(ctx, err) {
+				cleanup(reasonFailedTrial)
+			}
 			return nil, err
 		}
 		selection := rdSelection(rdFiles(info), chosen)
@@ -788,14 +882,16 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {
-			if !errors.Is(err, ErrBlockedFile) {
-				cleanup()
+			if !errors.Is(err, ErrBlockedFile) && !acquireCancelled(ctx, err) {
+				cleanup(reasonFailedTrial)
 			}
 			return nil, err
 		}
 		for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 			if info, err = p.info(ctx, id); err != nil {
-				cleanup()
+				if !acquireCancelled(ctx, err) {
+					cleanup(reasonFailedTrial)
+				}
 				return nil, err
 			}
 			if info.Status != "magnet_conversion" && info.Status != "waiting_files_selection" && info.Status != "queued" {
@@ -808,13 +904,14 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	switch info.Status {
 	case "downloaded":
+		ready = true
 	case "magnet_error", "error", "virus", "dead":
 		logProviderResponse(ctx, p.key, http.StatusOK, info.Status, "torrent ended in "+info.Status)
-		cleanup()
+		cleanup(reasonFailedTrial)
 		return nil, fmt.Errorf("real-debrid: torrent %s: %w", info.Status, core.ErrNotCached)
 	default: // queued, downloading, compressing, uploading: not cached
 		err := fmt.Errorf("real-debrid: torrent is %s: %w", info.Status, core.ErrNotCached)
-		if req.CachedOnly && cleanup() {
+		if req.CachedOnly && cleanup(reasonUncachedTrial) {
 			return nil, err
 		}
 		return nil, pending(id, err)
@@ -899,7 +996,11 @@ func (p *realDebrid) Remove(ctx context.Context, torrentID string) error {
 	if torrentID == "" {
 		return nil
 	}
-	err := p.do(ctx, apiRequest{method: http.MethodDelete, path: "/torrents/delete/" + url.PathEscape(torrentID)}, nil)
+	var reply apiReply
+	err := p.do(ctx, apiRequest{method: http.MethodDelete, path: "/torrents/delete/" + url.PathEscape(torrentID), reply: &reply}, nil)
+	if err == nil && reply.status != http.StatusNoContent {
+		return fmt.Errorf("real-debrid: removal not confirmed (HTTP %d): %w", reply.status, ErrTransport)
+	}
 	if err == nil || errors.Is(err, ErrGone) {
 		p.list.forget(torrentID)
 	}
@@ -907,7 +1008,9 @@ func (p *realDebrid) Remove(ctx context.Context, torrentID string) error {
 }
 
 func (p *realDebrid) Account(ctx context.Context) (Account, error) {
-	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
+	if !core.KeepWork(ctx) {
+		ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
+	}
 	var out struct {
 		Username   string `json:"username"`
 		Type       string `json:"type"`

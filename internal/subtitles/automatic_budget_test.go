@@ -49,8 +49,19 @@ func TestAutomaticBudgetConcurrentRestartAndEpisodeIsolation(t *testing.T) {
 		t.Fatalf("downloads=%d", winners.Load())
 	}
 	b := NewAutomaticBudget(db)
-	if _, ok, err := b.Begin(ctx, 1, key, "de", now.Add(365*24*time.Hour)); err != nil || ok {
+	// The file may have been counted: one more request a day later, then none.
+	if _, ok, err := b.Begin(ctx, 1, key, "de", now.Add(23*time.Hour)); err != nil || ok {
 		t.Fatalf("restart/failover refunded: %v %v", ok, err)
+	}
+	last, ok, err := b.Begin(ctx, 1, key, "de", now.Add(24*time.Hour))
+	if err != nil || !ok {
+		t.Fatalf("no further attempt after a day: %v %v", ok, err)
+	}
+	if ok, err := b.Spend(ctx, last, now.Add(24*time.Hour), true); err != nil || !ok {
+		t.Fatalf("further request: %v %v", ok, err)
+	}
+	if _, ok, err := b.Begin(ctx, 1, key, "de", now.Add(365*24*time.Hour)); err != nil || ok {
+		t.Fatalf("a third request: %v %v", ok, err)
 	}
 	for _, pair := range []struct {
 		viewer int64

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -28,6 +29,9 @@ type pageArtKey struct {
 	sections string
 }
 
+// The prefix is inside the authenticated grant and is removed before artwork lookup.
+const calendarImageGrantPrefix = "calendar:"
+
 type imageClaims struct {
 	Viewer   int64
 	Item     int64
@@ -37,6 +41,10 @@ type imageClaims struct {
 	Tag      string
 	Subject  string
 	Language string
+	// Profile avatar grants carry the issuing access hash and device so
+	// serving the URL can recheck the same switch eligibility as discovery.
+	ProfileSource string
+	ProfileDevice string
 }
 
 // SetImageKey installs the server image key for stateless grants. An empty key
@@ -116,8 +124,23 @@ func validateImageClaims(c imageClaims) bool {
 	if c.Kind == "" || len(c.Kind) > 128 || c.Path == "" || len(c.Path) > 1024 {
 		return false
 	}
-	if len(c.Tag) > 256 || len(c.Subject) > 256 || len(c.Language) > 128 {
+	if len(c.Subject) > 256 || len(c.Language) > 128 {
 		return false
+	}
+	if len(c.Tag) > 256 {
+		// Allow the ranked version prefix without shrinking the previous
+		// budget for the rank, shape and underlying artwork tag.
+		path := strings.TrimPrefix(c.Path, calendarImageGrantPrefix)
+		base, rank, _, err := frontend.UnrankArtwork(frontend.Image{Kind: c.Kind, Path: path, Tag: c.Tag})
+		if err != nil || rank == 0 || len(base.Tag)+len(path)-len(base.Path) > 256 {
+			return false
+		}
+	}
+	if c.ProfileSource != "" || c.ProfileDevice != "" {
+		if !strings.HasPrefix(c.Path, frontend.ViewerAvatarPrefix) ||
+			len(c.ProfileSource) != sha256.Size*2 || c.ProfileDevice == "" || len(c.ProfileDevice) > 256 {
+			return false
+		}
 	}
 	return true
 }
@@ -130,6 +153,12 @@ func encodeImageClaims(c imageClaims) []byte {
 	for _, field := range []string{c.Channel, c.Kind, c.Path, c.Tag, c.Subject, c.Language} {
 		out = binary.AppendUvarint(out, uint64(len(field)))
 		out = append(out, field...)
+	}
+	if c.ProfileSource != "" {
+		for _, field := range []string{c.ProfileSource, c.ProfileDevice} {
+			out = binary.AppendUvarint(out, uint64(len(field)))
+			out = append(out, field...)
+		}
 	}
 	return out
 }
@@ -150,10 +179,13 @@ func decodeImageClaims(plain []byte) (imageClaims, bool) {
 	c.Item = int64(item)
 	pos += n
 
-	fields := []*string{&c.Channel, &c.Kind, &c.Path, &c.Tag, &c.Subject, &c.Language}
-	for _, dst := range fields {
+	fields := []*string{&c.Channel, &c.Kind, &c.Path, &c.Tag, &c.Subject, &c.Language, &c.ProfileSource, &c.ProfileDevice}
+	for i, dst := range fields {
+		if i == 6 && pos == len(plain) {
+			break
+		}
 		length, m := binary.Uvarint(plain[pos:])
-		if m <= 0 || length > 1024 || pos+m+int(length) > len(plain) {
+		if m <= 0 || length > 1024 || pos+m+int(length) > len(plain) || (i >= 6 && length == 0) {
 			return imageClaims{}, false
 		}
 		pos += m
@@ -232,7 +264,16 @@ func (s *ImageGrantService) openClaims(secret string) (imageClaims, error) {
 // stateless image grant scheme, writing zero rows. Serve rechecks viewer
 // activation and current artwork policy before returning bytes.
 func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePageRequest) ([]frontend.ImageBatchItem, error) {
-	if len(req.Titles) > frontend.MaxImagePageTitles || len(req.Kinds) > 6 {
+	if len(req.Titles) > frontend.MaxImagePageTitles {
+		return nil, frontend.ErrImageBatchLimit
+	}
+	return s.SignArtworkSet(ctx, req)
+}
+
+// SignArtworkSet reads the distinct keys from server-assembled shelves in
+// one policy pass, even when the response contains several client pages.
+func (s *ImageGrantService) SignArtworkSet(ctx context.Context, req frontend.ImagePageRequest) ([]frontend.ImageBatchItem, error) {
+	if len(req.Kinds) > 6 {
 		return nil, frontend.ErrImageBatchLimit
 	}
 	kinds := req.Kinds
@@ -248,13 +289,19 @@ func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePage
 			return nil, frontend.ErrImageBatchLimit
 		}
 	}
-	viewer, _, err := s.resolveCredential(ctx, req.Credential)
+	var viewer *core.Viewer
+	var err error
+	if frontend.CalendarArtwork(ctx) && string(s.surface) == "vela" {
+		viewer, _, err = s.grants.ResolveDevice(ctx, string(s.surface), req.Credential, req.Device)
+	} else {
+		viewer, _, err = s.resolveCredential(ctx, req.Credential)
+	}
 	if err != nil {
 		return nil, err
 	}
 	macKey, encBlock, err := s.grantKeys()
 	if err != nil {
-		return nil, core.ErrNotAvailable
+		return nil, fmt.Errorf("%w: %v", frontend.ErrImageGrantSigning, err)
 	}
 	ctx = frontend.WithArtworkRows(ctx)
 	if !req.IncludeVariants {
@@ -303,7 +350,11 @@ func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePage
 			}
 			continue
 		}
-		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, rankedPageImages(images, ranks[key], req.RankedWide), true, wanted, req.IncludeVariants)
+		pageImages := rankedPageImages(images, ranks[key], req.RankedWide)
+		if req.WideCard && ranks[key] == 0 && (key.Kind() == core.KindMovie || key.Kind() == core.KindShow) {
+			pageImages = wideCardPageImages(pageImages)
+		}
+		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, pageImages, true, wanted, req.IncludeVariants, frontend.CalendarArtwork(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -337,7 +388,7 @@ func (s *ImageGrantService) listImagePage(ctx context.Context, viewer *core.View
 	return listed, unavailable, nil
 }
 
-func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, viewer int64, language string, key core.RatingKey, images []frontend.Image, complete bool, wanted map[string]bool, includeVariants bool) (frontend.ImageBatchItem, error) {
+func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, viewer int64, language string, key core.RatingKey, images []frontend.Image, complete bool, wanted map[string]bool, includeVariants bool, calendar bool) (frontend.ImageBatchItem, error) {
 	item := frontend.ImageBatchItem{Item: key, Authoritative: complete}
 	if !complete {
 		return item, nil
@@ -356,12 +407,15 @@ func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, vi
 			Subject:  image.Subject,
 			Language: language,
 		}
+		if calendar {
+			claims.Path = calendarImageGrantPrefix + claims.Path
+		}
 		if !validateImageClaims(claims) {
-			return frontend.ImageBatchItem{}, core.ErrNotAvailable
+			return frontend.ImageBatchItem{}, frontend.ErrImageGrantSigning
 		}
 		secret, err := sealImageGrant(macKey, encBlock, surface, claims)
 		if err != nil {
-			return frontend.ImageBatchItem{}, err
+			return frontend.ImageBatchItem{}, fmt.Errorf("%w: %v", frontend.ErrImageGrantSigning, err)
 		}
 		chosen[image.Kind] = true
 		item.Images = append(item.Images, frontend.GrantedImage{Image: image, Secret: secret})
@@ -587,6 +641,20 @@ func rankedPageImages(images []frontend.Image, rank int, wide bool) []frontend.I
 		if img.Kind == frontend.ImagePoster {
 			out = append(out, frontend.RankedCardThumb(img, rank))
 		}
+	}
+	return out
+}
+
+func wideCardPageImages(images []frontend.Image) []frontend.Image {
+	if len(images) == 0 {
+		return images
+	}
+	out := make([]frontend.Image, len(images))
+	for i, img := range images {
+		if img.Kind == frontend.ImageBackdrop {
+			img = frontend.WideCardArtwork(img)
+		}
+		out[i] = img
 	}
 	return out
 }

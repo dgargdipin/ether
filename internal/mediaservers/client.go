@@ -20,6 +20,8 @@ const pageSize = 100
 
 var errMissingEndpoint = errors.New("media server endpoint unavailable")
 
+var authTokenEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 type providerIDs [3]string
 
 var providers = [3]string{"tmdb", "imdb", "tvdb"}
@@ -74,6 +76,10 @@ type itemPage struct {
 	cursor string
 }
 
+// Keep the existing connection error for callers while identifying transport
+// failures separately from malformed inventories and other scan failures.
+var errUnreachable = fmt.Errorf("%w: server did not respond", ErrConnection)
+
 func (s *Service) read(ctx context.Context, protocol core.Protocol, base string, access serverAccess, path string, params url.Values, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
 	if err != nil {
@@ -81,17 +87,20 @@ func (s *Service) read(ctx context.Context, protocol core.Protocol, base string,
 	}
 	req.URL.RawQuery = params.Encode()
 	req.Header.Set("Accept", "application/json, application/problem+json")
-	if protocol == "silo" {
+	switch protocol {
+	case "silo":
 		req.Header.Set("Authorization", "Bearer "+access.token)
 		if access.profileID != "" {
 			req.Header.Set("X-Profile-Id", access.profileID)
 		}
-	} else {
+	case "jellyfin":
+		req.Header.Set("Authorization", `MediaBrowser Token="`+authTokenEscaper.Replace(access.token)+`"`)
+	default:
 		req.Header.Set("X-Emby-Token", access.token)
 	}
 	res, err := s.client.Do(req)
 	if err != nil {
-		return ErrConnection
+		return errUnreachable
 	}
 	defer res.Body.Close()
 	if err := checkResponse(res); err != nil {
@@ -168,7 +177,7 @@ func (s *Service) page(ctx context.Context, protocol core.Protocol, base string,
 		}
 		return out, nil
 	}
-	q := url.Values{"Recursive": {"true"}, "IncludeItemTypes": {"Movie,Series,Episode"}, "Fields": {"ProviderIds"},
+	q := url.Values{"Recursive": {"true"}, "IncludeItemTypes": {"Movie,Series,Episode"}, "CollapseBoxSetItems": {"false"}, "Fields": {"ProviderIds"},
 		"StartIndex": {number(offset)}, "Limit": {number(limit)}, "EnableImages": {"false"}, "EnableUserData": {"false"},
 		"EnableTotalRecordCount": {"true"}, "SortBy": {"DateCreated,SortName"}, "SortOrder": {"Ascending"}}
 	var response struct {
@@ -196,7 +205,8 @@ func (s *Service) page(ctx context.Context, protocol core.Protocol, base string,
 			return itemPage{}, ErrConnection
 		}
 		out.rawIDs = append(out.rawIDs, v.ID)
-		if strings.EqualFold(v.LocationType, "Virtual") {
+		// Skipped entries still count toward the server's paging offsets.
+		if strings.EqualFold(v.Type, "BoxSet") || strings.EqualFold(v.LocationType, "Virtual") {
 			continue
 		}
 		item := remoteItem{ID: v.ID, Kind: strings.ToLower(v.Type), Series: v.SeriesID, Season: coordinate(v.ParentIndexNumber), Episode: coordinate(v.IndexNumber), End: coordinate(v.IndexNumberEnd)}

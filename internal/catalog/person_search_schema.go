@@ -59,4 +59,6 @@ ALTER TABLE catalog_person_names ADD COLUMN search_terms TEXT
  GENERATED ALWAYS AS (catalog_person_index_text(name)) STORED;
 CREATE INDEX catalog_person_names_search_joined ON catalog_person_names (`+postgresPersonJoined+`, credits DESC, person_tmdb) WHERE credits>0;
 CREATE INDEX catalog_person_names_search_tokens ON catalog_person_names USING gin ((`+postgresPersonLexemes+`)) WHERE credits>0;`)
+	store.Register("catalog_bulk", 4, "SELECT 1;")
+	store.RegisterDialect("catalog_bulk", 4, store.Postgres, namematch.PostgresFastIndexFunction())
 }

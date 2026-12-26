@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -23,7 +24,8 @@ type restartState struct {
 	mu     sync.Mutex
 	ctx    context.Context    // Run's context
 	cancel context.CancelFunc // cancels Run
-	reason string             // set once a restart was requested
+	// The watchdog reads the requested reason without taking mu.
+	reason atomic.Value // string
 	// waiting is a restart held until nobody is watching.
 	waiting *restartWait
 	// active overrides activeSessionCount (tests).
@@ -53,12 +55,30 @@ func (a *App) bindRestart(ctx context.Context, cancel context.CancelFunc) {
 	a.restart.mu.Lock()
 	a.restart.ctx, a.restart.cancel = ctx, cancel
 	a.restart.mu.Unlock()
+	if s := a.shutdown; s != nil {
+		context.AfterFunc(ctx, func() {
+			if a.serving.Load() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.beginLocked()
+			}
+		})
+	}
 }
 
 // requestRestart stops Run now so the server restarts.
 func (a *App) requestRestart(reason string) {
+	a.requestRestartIfHeld(reason, nil)
+}
+
+// A held restart can be replaced or cancelled while its playback check runs.
+func (a *App) requestRestartIfHeld(reason string, held *restartWait) {
 	a.restart.mu.Lock()
-	a.restart.reason = reason
+	if held != nil && a.restart.waiting != held {
+		a.restart.mu.Unlock()
+		return
+	}
+	a.restart.reason.Store(reason)
 	cancel := a.restart.cancel
 	if w := a.restart.waiting; w != nil {
 		close(w.stop)
@@ -82,6 +102,9 @@ func (a *App) scheduleRestart(reason string, whenIdle bool) error {
 	defer a.restart.mu.Unlock()
 	if a.restart.ctx == nil {
 		return fmt.Errorf("the server is not running")
+	}
+	if a.restartRequested() {
+		return nil // Already stopping.
 	}
 	if w := a.restart.waiting; w != nil {
 		close(w.stop)
@@ -107,12 +130,7 @@ func (a *App) restartWhenIdle(ctx context.Context, w *restartWait) {
 			if a.restartActive() > 0 {
 				continue
 			}
-			a.restart.mu.Lock()
-			current := a.restart.waiting == w
-			a.restart.mu.Unlock()
-			if current {
-				a.requestRestart(w.Reason)
-			}
+			a.requestRestartIfHeld(w.Reason, w)
 			return
 		}
 	}
@@ -125,7 +143,7 @@ func (a *App) cancelRestart() bool {
 	a.restart.mu.Lock()
 	w := a.restart.waiting
 	a.restart.waiting = nil
-	restarting := a.restart.reason != ""
+	restarting := a.restartRequested()
 	a.restart.mu.Unlock()
 	if w != nil {
 		close(w.stop)
@@ -139,12 +157,17 @@ func (a *App) cancelRestart() bool {
 	return w != nil || pending != nil
 }
 
+func (a *App) restartReason() string {
+	reason, _ := a.restart.reason.Load().(string)
+	return reason
+}
+
+func (a *App) restartRequested() bool { return a.restartReason() != "" }
+
 // runResult is Run's return value after a graceful shutdown.
 func (a *App) runResult() error {
-	a.restart.mu.Lock()
-	defer a.restart.mu.Unlock()
-	if a.restart.reason != "" {
-		return fmt.Errorf("%s: %w", a.restart.reason, service.ErrRestartRequested)
+	if reason := a.restartReason(); reason != "" {
+		return fmt.Errorf("%s: %w", reason, service.ErrRestartRequested)
 	}
 	return nil
 }

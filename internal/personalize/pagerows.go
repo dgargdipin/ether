@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
@@ -62,12 +63,34 @@ func (e *Engine) metadataRowAvailable(kind string, typ core.MediaType) bool {
 
 // pageRows builds the page's derived rows for this viewer. owner holds the
 // placed collections and lists, m the viewer's model rows.
-func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner []*candRow, user *core.User, section core.MediaType, scopedLibrary ...core.LibraryID) []*candRow {
-	if pl == nil || len(pl.derived) == 0 {
+func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner []*candRow, user *core.User, section core.MediaType, scopedLibrary ...core.LibraryID) (out []*candRow) {
+	if pl == nil {
 		return nil
 	}
-	var out []*candRow
 	plugin := e.pluginRowsMemo(user)
+	// Recently Added rows browse each library on its own. Their series'
+	// episode and season counts are read once for the whole page, after
+	// every such row is built, instead of once for each library that brings
+	// a series the request has not counted yet.
+	addedCtx, completeAddedCounts := e.deferShowCounts(ctx)
+	var library core.LibraryID
+	if len(scopedLibrary) > 0 {
+		library = scopedLibrary[0]
+	}
+	batchRecent := ctx.Value(libraryRowFactBatchKey{}) == true || core.LiveApp(ctx) == "vela" || core.LiveApp(ctx) == "plex"
+	var recent map[*rule][]homeRecentWindow
+	var addedRows []*candRow
+	defer func() {
+		out = e.completeShowCounts(completeAddedCounts, out, addedRows)
+	}()
+	// Scoped Plex Home already supplies the plugin library's own painted
+	// rows. A bare Home or the Designer preview needs their placed picks
+	// from the same candidate producer.
+	if pl.key == core.PageHome && (len(scopedLibrary) == 0 || scopedLibrary[0] == 0) {
+		out = append(out, homePluginFacetPicks(pl, user, func(id core.LibraryID) []core.HomeRow {
+			return plugin(ctx, id)
+		})...)
+	}
 	for _, r := range pl.derived {
 		if r.Status == "off" || r.Gate != "" || r.row == nil {
 			continue
@@ -81,11 +104,19 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			continue
 		}
 		if pl.key == core.PageHome && row.Source.Kind == KindRecentlyAdded {
-			var library core.LibraryID
-			if len(scopedLibrary) > 0 {
-				library = scopedLibrary[0]
+			readCtx := core.WithLocalResponse(core.WithCatalogViewer(addedCtx, user))
+			var windows []homeRecentWindow
+			if batchRecent {
+				if recent == nil {
+					recent = e.prepareHomeRecentlyAdded(readCtx, pl, user, library)
+				}
+				windows = recent[r]
+			} else {
+				windows = e.homeRecentWindows(readCtx, pl, r, user, library)
 			}
-			out = append(out, e.homeRecentlyAdded(ctx, pl, r, user, library, plugin)...)
+			rows := e.homeRecentlyAdded(core.WithLocalResponse(core.WithCatalogViewer(ctx, user)), r, windows, plugin)
+			addedRows = append(addedRows, rows...)
+			out = append(out, rows...)
 			continue
 		}
 		fill := row
@@ -97,7 +128,7 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			resolved.Source = core.RowSource{Kind: SourceCollection, Params: map[string]string{"collection": r.seasonalCollection}}
 			fill = &resolved
 		}
-		base := e.pageRowBase(ctx, fill, m, owner)
+		base := e.pageRowBase(ctx, fill, m, owner, r.Look.HideWatched)
 		if base == nil {
 			continue
 		}
@@ -161,39 +192,117 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 	return out
 }
 
-// homeRecentlyAdded uses each eligible library's own newest titles.
-func (e *Engine) homeRecentlyAdded(ctx context.Context, pl *pagePlan, r *rule, user *core.User, library core.LibraryID, plugin func(context.Context, core.LibraryID) []core.HomeRow) []*candRow {
-	base := &pageRowBase{kind: KindRecentlyAdded, keepOrder: true}
-	title := e.sourceTitle(base.kind)
-	ctx = core.WithLocalResponse(core.WithCatalogViewer(ctx, user))
-	libs := pl.scopeLibraries(r.row, user, e.sourceNeeds(base.kind))
-	if r.row.Scope.PerLibrary {
+type libraryRowFactBatchKey struct{}
+
+// WithLibraryRowFactBatch lets a library visit batch the native Recently
+// Added windows it reads while applying Home overlap rules.
+func WithLibraryRowFactBatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, libraryRowFactBatchKey{}, true)
+}
+
+type homeRecentWindow struct {
+	library core.PageLibrary
+	titles  []core.Title
+}
+
+// prepareHomeRecentlyAdded gathers the native windows before any rule merges
+// or ranks them. Each rule keeps its original library selection and order.
+func (e *Engine) prepareHomeRecentlyAdded(browseCtx context.Context, pl *pagePlan, user *core.User, library core.LibraryID) map[*rule][]homeRecentWindow {
+	load := func(readCtx context.Context) (map[*rule][]homeRecentWindow, [][]core.Title) {
+		windows := make(map[*rule][]homeRecentWindow)
+		var pages [][]core.Title
+		for _, r := range pl.derived {
+			if r.Status == "off" || r.Gate != "" || r.row == nil || r.row.Source.Kind != KindRecentlyAdded {
+				continue
+			}
+			windows[r] = e.homeRecentWindows(readCtx, pl, r, user, library)
+			for _, window := range windows[r] {
+				if len(window.titles) != 0 {
+					pages = append(pages, window.titles)
+				}
+			}
+		}
+		return windows, pages
+	}
+	readCtx := browseCtx
+	var complete func([][]core.Title) error
+	if batch, ok := e.catalog.(interface {
+		DeferLibraryRowFacts(context.Context) (context.Context, func([][]core.Title) error)
+	}); ok {
+		readCtx, complete = batch.DeferLibraryRowFacts(browseCtx)
+	}
+	windows, pages := load(readCtx)
+	if complete != nil && complete(pages) != nil {
+		// The separate reads preserve any windows that can still load.
+		windows, _ = load(browseCtx)
+	}
+	return windows
+}
+
+func (e *Engine) homeRecentWindows(ctx context.Context, pl *pagePlan, r *rule, user *core.User, library core.LibraryID) []homeRecentWindow {
+	libs := pl.scopeLibraries(r.row, user, e.sourceNeeds(KindRecentlyAdded))
+	scope := r.row.Scope
+	if scope.PerLibrary {
 		libs = libs[:min(len(libs), core.MaxRowsPerLibraryRow)]
 	}
-	var rows []*candRow
-	var merged []candItem
-	seen := map[core.RatingKey]bool{}
+	dedicated := scope.PerLibrary || len(scope.Libraries) == 1
+	var windows []homeRecentWindow
 	for _, lib := range libs {
 		if library != 0 && library != lib.ID {
 			continue
 		}
+		window := homeRecentWindow{library: lib}
+		if lib.MediaType == core.TypeHomeVideo && lib.Plugin == "" {
+			// Decide from the row's configuration. A shared row can appear
+			// to have one library left after applying the viewer's grants.
+			if !dedicated || e.opts.PersonalRecent == nil {
+				continue
+			}
+			titles, err := e.opts.PersonalRecent(ctx, user, lib.ID, pageRowListLen)
+			if err != nil {
+				if e.log != nil {
+					e.log.WarnContext(ctx, "read personal recently added shelf", "library_id", lib.ID, "err", err)
+				}
+				continue
+			}
+			window.titles = titles
+		} else if lib.Plugin == "" {
+			window.titles = e.browseHomeRecentlyAdded(ctx, lib)
+		}
+		windows = append(windows, window)
+	}
+	return windows
+}
+
+func (e *Engine) browseHomeRecentlyAdded(ctx context.Context, lib core.PageLibrary) []core.Title {
+	q := core.BrowseQuery{Filter: core.Filter{Type: lib.MediaType, KnownAddedDate: true, LocalOnly: true}, Sort: core.SortAdded, Desc: true, Limit: pageRowListLen, NoTotal: true}
+	var page core.Page
+	var err error
+	if e.opts.BrowsePageLibrary != nil {
+		page, err = e.opts.BrowsePageLibrary(ctx, lib.ID, q)
+	} else {
+		page, err = e.catalog.Browse(ctx, q)
+	}
+	if err != nil {
+		return nil
+	}
+	return page.Items
+}
+
+func (e *Engine) homeRecentlyAdded(ctx context.Context, r *rule, windows []homeRecentWindow, plugin func(context.Context, core.LibraryID) []core.HomeRow) []*candRow {
+	base := &pageRowBase{kind: KindRecentlyAdded, keepOrder: true}
+	title := e.sourceTitle(base.kind)
+	var rows []*candRow
+	var merged []candItem
+	seen := map[core.RatingKey]bool{}
+	for _, window := range windows {
+		lib := window.library
 		var items []candItem
 		if lib.Plugin != "" {
 			items = e.libraryItems(ctx, base, lib, base.kind, plugin)
-		} else {
-			q := core.BrowseQuery{Filter: core.Filter{Type: lib.MediaType, KnownAddedDate: true, LocalOnly: true}, Sort: core.SortAdded, Desc: true, Limit: pageRowListLen, NoTotal: true, ListDisplayFacts: true}
-			var page core.Page
-			var err error
-			if e.opts.BrowsePageLibrary != nil {
-				page, err = e.opts.BrowsePageLibrary(ctx, lib.ID, q)
-			} else {
-				page, err = e.catalog.Browse(ctx, q)
-			}
-			if err == nil {
-				for _, item := range page.Items {
-					items = append(items, candItem{t: item})
-				}
-			}
+		}
+		for _, t := range window.titles {
+			items = append(items, candItem{t: t})
 		}
 		if len(items) == 0 {
 			continue
@@ -225,9 +334,13 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 		// placeholder shows, not by its source kind ("Collection Movies").
 		sourceTitle = base.title
 	}
+	nameLibrary := library
+	if nameLibrary == "" {
+		nameLibrary = r.libraryName
+	}
 	title := sourceTitle
 	if r.Name != "" {
-		title = core.FillRowLibraryName(r.Name, library)
+		title = core.FillRowLibraryName(r.Name, nameLibrary)
 	} else if library != "" {
 		title = sourceTitle + " " + library
 	}
@@ -364,7 +477,7 @@ func (e *Engine) libraryItems(ctx context.Context, base *pageRowBase, lib core.P
 }
 
 // pageRowBase finds or builds the pool for a page row's source and options.
-func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, owner []*candRow) *pageRowBase {
+func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, owner []*candRow, hideWatched bool) *pageRowBase {
 	src := row.Source
 	genre := src.Param("genre", "")
 	fromModel := func(kind string) *pageRowBase {
@@ -454,6 +567,9 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		want := KindCollectionPrefix + src.Param("collection", "")
 		for _, c := range owner {
 			if c.kind == want {
+				if hideWatched && c.unwatched != nil {
+					c = c.unwatched
+				}
 				base = &pageRowBase{kind: c.kind, title: c.title, reason: c.reason, items: c.items, typed: splitTyped(c.items, 200), keepOrder: true, source: core.RowSourceOwner, hub: c.hub, scoped: c.scoped}
 			}
 		}
@@ -510,10 +626,22 @@ func genreMatches(t *core.Title, genre string) bool {
 }
 
 func (e *Engine) sourceTitle(kind string) string {
+	if strings.HasPrefix(kind, "plugin:") {
+		return e.pluginListTitle(kind, "")
+	}
 	if s, ok := e.sourceInfo(kind); ok {
 		return s.Title
 	}
 	return kind
+}
+
+// pluginListTitle prefers the live declaration over a cached collection hub.
+func (e *Engine) pluginListTitle(id, cachedTitle string) string {
+	kind, _, _ := strings.Cut(id, "?")
+	if s, ok := e.sourceInfo(kind); ok {
+		return extend.ResolvePluginRowTitle(kind, s.Title, nil)
+	}
+	return extend.ResolvePluginRowTitle(kind, cachedTitle, nil)
 }
 
 func (e *Engine) sourceNeeds(kind string) []string {
@@ -538,6 +666,43 @@ func (e *Engine) pluginRowsMemo(user *core.User) func(context.Context, core.Libr
 		}
 		return rows
 	}
+}
+
+func homePluginFacetPicks(pl *pagePlan, user *core.User, plugin func(core.LibraryID) []core.HomeRow) []*candRow {
+	var out []*candRow
+	for _, r := range pl.rules {
+		if r.Source != KindPluginFacet || r.Status == "off" || r.Gate != "" || r.row == nil {
+			continue
+		}
+		hubID := r.row.PickedHub
+		if !pluginFacetHub(hubID) {
+			continue
+		}
+		viewID, _, _ := strings.Cut(strings.TrimPrefix(hubID, "plugin:"), ":")
+		id, _ := strconv.ParseInt(viewID, 10, 64)
+		library := core.LibraryID(id)
+		if !user.AllowsLibrary(library) {
+			continue
+		}
+		for _, cand := range plugin(library) {
+			if cand.HubID != hubID || len(cand.Items) == 0 {
+				continue
+			}
+			items := make([]candItem, 0, len(cand.Items))
+			for _, title := range cand.Items {
+				items = append(items, candItem{t: title, base: 1})
+			}
+			base := &pageRowBase{
+				kind: KindPluginFacet, reason: cand.Title, keepOrder: true,
+				source: core.RowSourceOwner,
+			}
+			row := pageCandRow(r, base, items, "", r.RowID, cand.Title)
+			row.hub = &cand.Hub
+			out = append(out, row)
+			break
+		}
+	}
+	return out
 }
 
 // homeShelfRows builds a plugin shelf placed on Home from its library's
@@ -633,6 +798,44 @@ func (e *Engine) HomeTitleScopes(ctx context.Context, viewer *core.User, row cor
 	out := make([]HomeTitleScope, 0, len(libs))
 	for _, lib := range libs {
 		out = append(out, HomeTitleScope{Library: lib.ID, Name: lib.Name, Filter: filter([]core.PageLibrary{lib})})
+	}
+	return out
+}
+
+type showCountDeferral interface {
+	DeferSearchShowCounts(context.Context) (context.Context, func([]core.Title) error)
+}
+
+// deferShowCounts lets several browses share one series count read.
+func (e *Engine) deferShowCounts(ctx context.Context) (context.Context, func([]core.Title) error) {
+	if catalog, ok := e.catalog.(showCountDeferral); ok {
+		return catalog.DeferSearchShowCounts(ctx)
+	}
+	return ctx, nil
+}
+
+// completeShowCounts fills the deferred counts of the given rows' titles in
+// one read. If that read fails the rows are left out, as a failed browse
+// leaves its row out.
+func (e *Engine) completeShowCounts(complete func([]core.Title) error, out, rows []*candRow) []*candRow {
+	if complete == nil || len(rows) == 0 {
+		return out
+	}
+	var titles []core.Title
+	for _, row := range rows {
+		for _, item := range row.items {
+			titles = append(titles, item.t)
+		}
+	}
+	if err := complete(titles); err != nil {
+		return slices.DeleteFunc(out, func(row *candRow) bool { return slices.Contains(rows, row) })
+	}
+	n := 0
+	for _, row := range rows {
+		for i := range row.items {
+			row.items[i].t = titles[n]
+			n++
+		}
 	}
 	return out
 }

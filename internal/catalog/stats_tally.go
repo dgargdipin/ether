@@ -27,11 +27,10 @@ import (
 //   - year_pending is 1 for a movie whose year is still to correct
 //     (year_source='').
 //
-// Like catalog_browse_tally, writers append signed deltas to
-// catalog_stats_tally_delta from triggers in the writing transaction, never
-// updating the shared rows in place, and the catalogue's background loop
-// folds them in. A read sums the few tally rows and the pending deltas in
-// one statement, so it is exact whatever has been folded.
+// Writers emit signed deltas in the writing transaction. SQLite folds
+// them immediately; PostgreSQL appends them for the background fold to
+// avoid contention on the shared tally rows. A read sums the tally and
+// any pending deltas in one statement.
 //
 // Only the home-release split reads the clock (a movie counts once it is
 // released by now). The tally holds every known release; the read takes
@@ -57,6 +56,61 @@ func statsHomeSQL(a string) string {
 // statsYearSQL is a title's year_pending dimension.
 func statsYearSQL(a string) string {
 	return `CASE WHEN ` + a + `type='movie' AND ` + a + `year_source='' THEN 1 ELSE 0 END`
+}
+
+// SQLite already serializes writers, so fold every committed delta in its
+// originating transaction. PostgreSQL keeps its append-only write path to
+// avoid having unrelated catalogue writers contend on a handful of rows.
+func init() {
+	const component = "catalog_stats_sqlite_fold"
+	store.RegisterAfter(component, "catalog")
+	const fold = `
+CREATE TRIGGER catalog_stats_tally_sqlite_fold AFTER INSERT ON catalog_stats_tally_delta BEGIN
+ INSERT INTO catalog_stats_tally(kind,browsable,home,year_pending,n)
+ VALUES(NEW.kind,NEW.browsable,NEW.home,NEW.year_pending,NEW.d)
+ ON CONFLICT(kind,browsable,home,year_pending) DO UPDATE SET n=catalog_stats_tally.n+excluded.n;
+ DELETE FROM catalog_stats_tally
+ WHERE kind=NEW.kind AND browsable=NEW.browsable AND home=NEW.home AND year_pending=NEW.year_pending AND n=0;
+ DELETE FROM catalog_stats_tally_delta WHERE id=NEW.id;
+END;`
+	// Deltas written before the fold trigger are folded after the server
+	// listens, in chunks. Readers sum the tally and the deltas, so they read
+	// the same numbers before, during and after.
+	store.Register(component, 1, fold+store.BackfillPending(component+"_backfill"))
+	store.RegisterDialect(component, 1, store.Postgres, "")
+	store.RegisterBackfill(component+"_backfill", component, 1, foldStatsDeltas, nil)
+	// Existing SQLite databases can have empty buckets but no pending
+	// deltas, so the background fold would never visit those buckets.
+	store.Register(component, 2, `
+DELETE FROM catalog_stats_tally WHERE n=0;
+DROP TRIGGER catalog_stats_tally_sqlite_fold;
+`+fold)
+	store.RegisterDialect(component, 2, store.Postgres, "")
+}
+
+// statsDeltaRows is the most deltas one chunk folds.
+const statsDeltaRows = 5000
+
+func foldStatsDeltas(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	r, err := store.NextKeyRange(ctx, tx, "catalog_stats_tally_delta", "", "id", cursor, statsDeltaRows)
+	if err != nil {
+		return "", false, err
+	}
+	for _, statement := range []string{
+		`INSERT INTO catalog_stats_tally(kind,browsable,home,year_pending,n)
+ SELECT kind,browsable,home,year_pending,SUM(d) FROM catalog_stats_tally_delta WHERE ` + r.Where + `
+ GROUP BY kind,browsable,home,year_pending
+ ON CONFLICT(kind,browsable,home,year_pending) DO UPDATE SET n=catalog_stats_tally.n+excluded.n`,
+		`DELETE FROM catalog_stats_tally_delta WHERE ` + r.Where,
+	} {
+		if _, err := tx.ExecContext(ctx, statement, r.Args...); err != nil {
+			return "", false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_stats_tally WHERE n=0`); err != nil {
+		return "", false, err
+	}
+	return r.Next, r.Last, nil
 }
 
 func statsBackfill(d store.Dialect) string {
@@ -98,10 +152,11 @@ WHEN OLD.key IS NOT NEW.key OR OLD.checked IS NOT NEW.checked BEGIN `+statsHomeD
 	store.RegisterDialect(component, 1, store.Postgres, "SELECT 1;")
 }
 
+func statsTitleDelta(alias, sign string) string {
+	return `INSERT INTO catalog_stats_tally_delta(kind,browsable,home,year_pending,d) VALUES(` + alias + `type,` + alias + `browsable,` + statsHomeSQL(alias) + `,` + statsYearSQL(alias) + `,` + sign + `);`
+}
+
 func init() {
-	titleDelta := func(alias, sign string) string {
-		return `INSERT INTO catalog_stats_tally_delta(kind,browsable,home,year_pending,d) VALUES(` + alias + `type,` + alias + `browsable,` + statsHomeSQL(alias) + `,` + statsYearSQL(alias) + `,` + sign + `);`
-	}
 	collectionDelta := func(sign string) string {
 		return `INSERT INTO catalog_stats_tally_delta(kind,browsable,home,year_pending,d) VALUES('` + statsCollectionsKind + `',0,-1,0,` + sign + `);`
 	}
@@ -110,10 +165,10 @@ func init() {
 	homeChanged := `OLD.key IS NOT NEW.key OR OLD.checked IS NOT NEW.checked`
 	store.Register("catalog", 46, `CREATE TABLE catalog_stats_tally(kind TEXT NOT NULL, browsable INTEGER NOT NULL, home INTEGER NOT NULL, year_pending INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(kind,browsable,home,year_pending));
 CREATE TABLE catalog_stats_tally_delta(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, browsable INTEGER NOT NULL, home INTEGER NOT NULL, year_pending INTEGER NOT NULL, d INTEGER NOT NULL);`+statsTallyBackfill+`
-CREATE TRIGGER catalog_stats_tally_title_insert AFTER INSERT ON catalog_titles BEGIN `+titleDelta("NEW.", "1")+` END;
-CREATE TRIGGER catalog_stats_tally_title_delete AFTER DELETE ON catalog_titles BEGIN `+titleDelta("OLD.", "-1")+` END;
+CREATE TRIGGER catalog_stats_tally_title_insert AFTER INSERT ON catalog_titles BEGIN `+statsTitleDelta("NEW.", "1")+` END;
+CREATE TRIGGER catalog_stats_tally_title_delete AFTER DELETE ON catalog_titles BEGIN `+statsTitleDelta("OLD.", "-1")+` END;
 CREATE TRIGGER catalog_stats_tally_title_update AFTER UPDATE OF `+titleColumns+` ON catalog_titles
-WHEN `+titleChanged+` BEGIN `+titleDelta("OLD.", "-1")+` `+titleDelta("NEW.", "1")+` END;
+WHEN `+titleChanged+` BEGIN `+statsTitleDelta("OLD.", "-1")+` `+statsTitleDelta("NEW.", "1")+` END;
 CREATE TRIGGER catalog_stats_tally_home_insert AFTER INSERT ON catalog_home_release WHEN NEW.checked<>0 BEGIN `+statsHomeDelta("NEW.", "1")+` END;
 CREATE TRIGGER catalog_stats_tally_home_delete AFTER DELETE ON catalog_home_release WHEN OLD.checked<>0 BEGIN `+statsHomeDelta("OLD.", "-1")+` END;
 CREATE TRIGGER catalog_stats_tally_home_update AFTER UPDATE OF key,checked ON catalog_home_release
@@ -132,8 +187,8 @@ CREATE TRIGGER catalog_stats_tally_collection_delete AFTER DELETE ON catalog_col
 CREATE TABLE catalog_stats_tally(kind TEXT NOT NULL, browsable BIGINT NOT NULL, home BIGINT NOT NULL, year_pending BIGINT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY(kind,browsable,home,year_pending));
 CREATE TABLE catalog_stats_tally_delta(id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, kind TEXT NOT NULL, browsable BIGINT NOT NULL, home BIGINT NOT NULL, year_pending BIGINT NOT NULL, d BIGINT NOT NULL);`+statsTallyBackfill+`
 CREATE FUNCTION catalog_stats_tally_title() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-IF TG_OP<>'INSERT' THEN `+titleDelta("OLD.", "-1")+` END IF;
-IF TG_OP<>'DELETE' THEN `+titleDelta("NEW.", "1")+` END IF;
+IF TG_OP<>'INSERT' THEN `+statsTitleDelta("OLD.", "-1")+` END IF;
+IF TG_OP<>'DELETE' THEN `+statsTitleDelta("NEW.", "1")+` END IF;
 RETURN NULL; END $$;
 CREATE FUNCTION catalog_stats_tally_home() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 IF TG_OP<>'INSERT' AND OLD.checked<>0 THEN PERFORM 1 FROM catalog_titles WHERE key=OLD.key FOR SHARE; `+statsHomeDelta("OLD.", "-1")+` END IF;
@@ -153,15 +208,28 @@ CREATE TRIGGER catalog_stats_tally_collection AFTER INSERT OR DELETE ON catalog_
 	// does catalog_browse_tally.
 	store.RegisterLocalTable("catalog_stats_tally")
 	store.RegisterLocalTable("catalog_stats_tally_delta")
-	store.RegisterRestore("catalog_stats_tally", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	store.RegisterRestore("catalog_stats_tally", func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		var revision int64
+		if store.RestoreDialect(ctx) == store.SQLite {
+			if err := tx.QueryRowContext(ctx, "SELECT revision FROM catalog_stats_revision WHERE id=1").Scan(&revision); err != nil {
+				return nil, err
+			}
+		}
 		return func(ctx context.Context, tx *sql.Tx) error {
 			if store.RestoreDialect(ctx) == store.Postgres {
+				// The catalogue commit restore hook publishes the invalidation.
 				_, err := tx.ExecContext(ctx, "TRUNCATE catalog_stats_tally, catalog_stats_tally_delta;"+statsBackfill(store.Postgres))
 				return err
 			}
-			return rebuildStatsTally(ctx, tx)
+			if err := rebuildStatsTally(ctx, tx); err != nil {
+				return err
+			}
+			// The rebuild runs with triggers enabled. Publish one revision
+			// advance from the pre-restore value when the transaction commits.
+			_, err := tx.ExecContext(ctx, "UPDATE catalog_stats_revision SET revision=? WHERE id=1", revision+1)
+			return err
 		}, nil
-	}, "catalog_stats_tally", "catalog_stats_tally_delta")
+	}, "catalog_stats_tally", "catalog_stats_tally_delta", "catalog_stats_revision")
 }
 
 func rebuildStatsTally(ctx context.Context, db execer) error {
@@ -184,27 +252,91 @@ func rebuildStatsTally(ctx context.Context, db execer) error {
 // statsSumSQL sums the tally and its pending deltas per dimension.
 const statsSumSQL = `SELECT kind,browsable,home,year_pending,CAST(SUM(n) AS BIGINT) AS n FROM (SELECT kind,browsable,home,year_pending,n FROM catalog_stats_tally UNION ALL SELECT kind,browsable,home,year_pending,d FROM catalog_stats_tally_delta) s GROUP BY kind,browsable,home,year_pending`
 
-// tallyStats fills s's library counts and returns the movies whose year is
-// still to correct, in one statement: the tally plus the correction for
-// movies not released by now.
-func (c *Catalog) tallyStats(ctx context.Context, s *Stats) (yearPending int, err error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT 0,kind,browsable,home,year_pending,n FROM (`+statsSumSQL+`) tally
-UNION ALL
-SELECT 1,'movie',0,COALESCE(h.checked,0),0,COUNT(*) FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key
- WHERE t.type='movie' AND t.released_ts>? AND t.adult=0 GROUP BY COALESCE(h.checked,0)`, c.now().Unix())
+// BrowsableSourceCounts reads the stored counts used by the catalogue source
+// picker without reading sync state or inspecting upcoming release dates.
+func (c *Catalog) BrowsableSourceCounts(ctx context.Context) (movies, shows int, err error) {
+	query := `SELECT CAST(COALESCE(SUM(CASE WHEN kind='movie' THEN n ELSE 0 END),0) AS BIGINT),
+		CAST(COALESCE(SUM(CASE WHEN kind='show' THEN n ELSE 0 END),0) AS BIGINT)
+		FROM catalog_stats_tally WHERE browsable=1 AND kind IN ('movie','show')`
+	if store.DialectOf(c.db) == store.Postgres {
+		query = `SELECT CAST(COALESCE(SUM(CASE WHEN kind='movie' THEN n ELSE 0 END),0) AS BIGINT),
+			CAST(COALESCE(SUM(CASE WHEN kind='show' THEN n ELSE 0 END),0) AS BIGINT)
+			FROM (
+				SELECT kind,n FROM catalog_stats_tally WHERE browsable=1 AND kind IN ('movie','show')
+				UNION ALL
+				SELECT kind,d FROM catalog_stats_tally_delta WHERE browsable=1 AND kind IN ('movie','show')
+			) AS counts`
+	}
+	err = c.db.QueryRowContext(ctx, query).Scan(&movies, &shows)
+	if err == nil {
+		return movies, shows, nil
+	}
+	c.cacheMu.RLock()
+	fallback := c.statsCache
+	c.cacheMu.RUnlock()
+	if fallback.ready {
+		return fallback.stats.BrowsableMovies, fallback.stats.BrowsableShows, nil
+	}
+	return 0, 0, err
+}
+
+type dashboardTallies struct {
+	stats       Stats
+	generation  tallySnapshotGeneration
+	from, next  int64
+	yearPending int
+	ready       bool
+}
+
+// tallyStats holds dashboard counts until the next committed generation or
+// the next stored movie release, whichever comes first.
+func (c *Catalog) tallyStats(ctx context.Context, s *Stats) (int, error) {
+	now := c.now().Unix()
+	generation, cacheable, err := c.readTallySnapshotGeneration(ctx)
 	if err != nil {
 		return 0, err
+	}
+	c.cacheMu.RLock()
+	cached := c.dashboardTallies
+	c.cacheMu.RUnlock()
+	if cacheable && cached.ready && cached.generation == generation && now >= cached.from && (cached.next == 0 || now < cached.next) {
+		*s = cached.stats
+		return cached.yearPending, nil
+	}
+	stats, pending, next, err := c.readDashboardTallies(ctx, now)
+	if err != nil {
+		return 0, err
+	}
+	c.cacheMu.Lock()
+	if cacheable && c.writeGen.Load() == generation.local {
+		c.dashboardTallies = dashboardTallies{stats, generation, now, next, pending, true}
+	}
+	c.cacheMu.Unlock()
+	*s = stats
+	return pending, nil
+}
+
+func (c *Catalog) readDashboardTallies(ctx context.Context, now int64) (s Stats, yearPending int, next int64, err error) {
+	rows, err := c.db.QueryContext(ctx, `SELECT 0,kind,browsable,home,year_pending,n,CAST(0 AS BIGINT) FROM (`+statsSumSQL+`) tally
+UNION ALL
+SELECT 1,'movie',0,COALESCE(h.checked,0),0,COUNT(*),MIN(t.released_ts) FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key
+ WHERE t.type='movie' AND t.released_ts>? AND t.adult=0 GROUP BY COALESCE(h.checked,0)`, now)
+	if err != nil {
+		return s, 0, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var unreleased int
 		var kind string
-		var browsable, home, pending, n int64
-		if err := rows.Scan(&unreleased, &kind, &browsable, &home, &pending, &n); err != nil {
-			return 0, err
+		var browsable, home, pending, n, nextRelease int64
+		if err := rows.Scan(&unreleased, &kind, &browsable, &home, &pending, &n, &nextRelease); err != nil {
+			return s, 0, 0, err
 		}
 		count := int(n)
 		if unreleased == 1 {
+			if next == 0 || nextRelease < next {
+				next = nextRelease
+			}
 			// Counted in the tally's home split, not yet released.
 			switch home {
 			case 1:
@@ -242,32 +374,12 @@ SELECT 1,'movie',0,COALESCE(h.checked,0),0,COUNT(*) FROM catalog_titles t LEFT J
 			yearPending += count
 		}
 	}
-	return yearPending, rows.Err()
+	return s, yearPending, next, rows.Err()
 }
 
 // MirrorCounts reads the indexed episode and franchise totals from
 // catalog_stats_tally without scanning catalog_titles.
 func (c *Catalog) MirrorCounts(ctx context.Context) (episodes, collections int, err error) {
-	if c == nil || c.db == nil {
-		return 0, 0, nil
-	}
-	rows, err := c.db.QueryContext(ctx, `SELECT kind, CAST(COALESCE(SUM(n),0) AS BIGINT) FROM (SELECT kind, n FROM catalog_stats_tally WHERE kind IN ('episode', ?) UNION ALL SELECT kind, d FROM catalog_stats_tally_delta WHERE kind IN ('episode', ?)) s GROUP BY kind`, statsCollectionsKind, statsCollectionsKind)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var kind string
-		var n int64
-		if err := rows.Scan(&kind, &n); err != nil {
-			return 0, 0, err
-		}
-		switch kind {
-		case "episode":
-			episodes = max(int(n), 0)
-		case statsCollectionsKind:
-			collections = max(int(n), 0)
-		}
-	}
-	return episodes, collections, rows.Err()
+	kinds, err := c.tallyKinds(ctx)
+	return kinds["episode"], kinds[statsCollectionsKind], err
 }

@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Input, toast } from "@braedonsaunders/appkit-ui";
+import {
+  StudioSelectionOverlay,
+  StudioViewport,
+  computePointSnap,
+  type StudioSnapGuides,
+} from "../../../../components/studio";
 import { t } from "../../../../i18n";
 import {
   renderDocument,
@@ -79,19 +85,7 @@ function boxFor(ids: string[], geometry: Geometry): SelectionBox | undefined {
   };
 }
 export function Canvas(p: CanvasProps) {
-  const viewport = useRef<HTMLDivElement>(null);
   const [fitWidth, setFitWidth] = useState(960);
-  useEffect(() => {
-    if (!p.fit || !viewport.current) return;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry)
-        setFitWidth(
-          Math.max(120, Math.min(entry.contentRect.width, (entry.contentRect.height * 16) / 9)),
-        );
-    });
-    observer.observe(viewport.current);
-    return () => observer.disconnect();
-  }, [p.fit]);
   const canvas = useRef<HTMLCanvasElement>(null),
     host = useRef<HTMLDivElement>(null);
   const [scope, setScope] = useState<string>();
@@ -108,7 +102,7 @@ export function Canvas(p: CanvasProps) {
   const [hover, setHover] = useState<string>(),
     [editing, setEditing] = useState<string>(),
     [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number }>(),
-    [guides, setGuides] = useState<{ x?: number; y?: number }>({});
+    [guides, setGuides] = useState<StudioSnapGuides>({});
   const geometry = useMemo(
     () => layerBounds(p.document, p.bindings, p.time),
     [p.document, p.bindings, p.selected.length ? p.time : 0],
@@ -151,6 +145,17 @@ export function Canvas(p: CanvasProps) {
         .some((l) => p.selected.includes(l.id)),
   );
   const selectionBox = boxFor(selectedRoots, geometry);
+  const hoverGeo =
+    hover && !p.selected.includes(hover) ? geometry.find((b) => b.id === hover) : undefined;
+  const hoverBox = hoverGeo
+    ? {
+        x: hoverGeo.x,
+        y: hoverGeo.y,
+        w: Math.abs(hoverGeo.w * hoverGeo.scaleX),
+        h: Math.abs(hoverGeo.h * hoverGeo.scaleY),
+        rotate: hoverGeo.rotate,
+      }
+    : undefined;
   const frameWidth = p.fit ? fitWidth * (p.zoom ?? 1) : (host.current?.clientWidth ?? 960);
   const screenUnit = 1920 / Math.max(120, frameWidth),
     touch = frameWidth < 600;
@@ -219,7 +224,7 @@ export function Canvas(p: CanvasProps) {
       return;
     }
     let doc = g.doc;
-    const nextGuides: { x?: number; y?: number } = {};
+    const nextGuides: StudioSnapGuides = {};
     for (const id of g.ids) {
       const l = findLayer(g.doc, id);
       if (!l || l.locked) continue;
@@ -302,8 +307,6 @@ export function Canvas(p: CanvasProps) {
           ...editValue(l, "y", local.y, p.time),
         };
       } else {
-        let x = n("x") + dx,
-          y = n("y") + dy;
         const xs = [
             0,
             960,
@@ -320,17 +323,13 @@ export function Canvas(p: CanvasProps) {
               .filter((b) => !g.ids.includes(b.id))
               .flatMap((b) => [b.y, b.y + b.h / 2, b.y + b.h]),
           ];
-        const snapX = xs.find((v) => Math.abs(v - x) < 8),
-          snapY = ys.find((v) => Math.abs(v - y) < 8);
-        if (snapX !== undefined) {
-          x = snapX;
-          nextGuides.x = x;
-        }
-        if (snapY !== undefined) {
-          y = snapY;
-          nextGuides.y = y;
-        }
-        const delta = inverseParent.transformPoint({ x: x - n("x"), y: y - n("y") }),
+        const snapped = computePointSnap(n("x") + dx, n("y") + dy, xs, ys, 8);
+        if (snapped.guides.x !== undefined) nextGuides.x = snapped.guides.x;
+        if (snapped.guides.y !== undefined) nextGuides.y = snapped.guides.y;
+        const delta = inverseParent.transformPoint({
+            x: snapped.x - n("x"),
+            y: snapped.y - n("y"),
+          }),
           zero = inverseParent.transformPoint({ x: 0, y: 0 });
         patch = {
           ...editValue(l, "x", n("x") + delta.x - zero.x, p.time),
@@ -343,19 +342,7 @@ export function Canvas(p: CanvasProps) {
     p.onChange(doc);
   };
   return (
-    <div
-      ref={viewport}
-      className={
-        p.fit
-          ? "relative flex h-full min-h-0 items-center justify-center overflow-auto p-6"
-          : "overflow-auto p-4"
-      }
-      style={{
-        backgroundImage:
-          "radial-gradient(color-mix(in srgb, var(--color-border, #ffffff12) 35%, transparent) 1px, transparent 1px)",
-        backgroundSize: "12px 12px",
-      }}
-    >
+    <StudioViewport aspectRatio={16 / 9} fit={p.fit} zoom={p.zoom} onFitWidth={setFitWidth}>
       {p.pen && (
         <p className="mb-2 text-sm text-fg-muted">
           {t("Click to add corners, drag to curve, and double-click to close the path.")}
@@ -569,97 +556,19 @@ export function Canvas(p: CanvasProps) {
         )}
         {p.video}
         <canvas ref={canvas} width={960} height={540} className="h-full w-full" />
-        <svg
-          viewBox="0 0 1920 1080"
-          className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-          aria-hidden="true"
+        <StudioSelectionOverlay
+          width={1920}
+          height={1080}
+          screenUnit={screenUnit}
+          touch={touch}
+          safe={p.safe}
+          hoverBox={hoverBox}
+          selectionBox={selectionBox}
+          rotatable
+          marquee={marquee}
+          guides={guides}
         >
           {penPreview && <path d={penPreview} fill="none" stroke="#76a9ff" strokeWidth="3" />}
-          {p.safe && (
-            <g fill="none" stroke="#ffffff88" strokeWidth="2" strokeDasharray="12 8">
-              <rect x="96" y="54" width="1728" height="972" />
-              <rect x="192" y="108" width="1536" height="864" />
-            </g>
-          )}
-          {geometry
-            .filter((b) => b.id === hover && !p.selected.includes(b.id))
-            .map((b) => (
-              <g
-                key={b.id}
-                transform={`translate(${b.x} ${b.y}) rotate(${(b.rotate * 180) / Math.PI})`}
-                fill="none"
-                stroke="#76a9ff"
-                strokeWidth={screenUnit}
-              >
-                <rect width={b.w * b.scaleX} height={b.h * b.scaleY} />
-              </g>
-            ))}
-          {selectionBox && (
-            <g
-              transform={`translate(${selectionBox.x} ${selectionBox.y}) rotate(${(selectionBox.rotate * 180) / Math.PI})`}
-              fill="none"
-              stroke="#76a9ff"
-              strokeWidth={screenUnit}
-            >
-              <rect width={selectionBox.w} height={selectionBox.h} />
-              {(
-                [
-                  ["nw", 0, 0],
-                  ["n", 0.5, 0],
-                  ["ne", 1, 0],
-                  ["e", 1, 0.5],
-                  ["se", 1, 1],
-                  ["s", 0.5, 1],
-                  ["sw", 0, 1],
-                  ["w", 0, 0.5],
-                ] as const
-              ).map(([side, x, y]) => {
-                const cx = x * selectionBox.w,
-                  cy = y * selectionBox.h,
-                  size = (touch ? 11 : 7) * screenUnit,
-                  target = (touch ? 30 : 18) * screenUnit;
-                return (
-                  <g key={side}>
-                    <rect
-                      data-mode={`resize:${side}`}
-                      className={`pointer-events-auto ${side === "n" || side === "s" ? "cursor-ns-resize" : side === "e" || side === "w" ? "cursor-ew-resize" : side === "nw" || side === "se" ? "cursor-nwse-resize" : "cursor-nesw-resize"}`}
-                      x={cx - target / 2}
-                      y={cy - target / 2}
-                      width={target}
-                      height={target}
-                      fill="transparent"
-                      stroke="none"
-                    />
-                    <rect
-                      className="pointer-events-none"
-                      x={cx - size / 2}
-                      y={cy - size / 2}
-                      width={size}
-                      height={size}
-                      fill="white"
-                    />
-                  </g>
-                );
-              })}
-              <line x1={selectionBox.w / 2} x2={selectionBox.w / 2} y1="0" y2={-30 * screenUnit} />
-              <circle
-                data-mode="rotate"
-                className="pointer-events-auto cursor-grab"
-                cx={selectionBox.w / 2}
-                cy={-30 * screenUnit}
-                r={(touch ? 16 : 10) * screenUnit}
-                fill="transparent"
-                stroke="none"
-              />
-              <circle
-                className="pointer-events-none"
-                cx={selectionBox.w / 2}
-                cy={-30 * screenUnit}
-                r={(touch ? 6 : 4) * screenUnit}
-                fill="white"
-              />
-            </g>
-          )}
           {geometry
             .filter((b) => p.selected.includes(b.id))
             .map((b) => (
@@ -669,14 +578,7 @@ export function Canvas(p: CanvasProps) {
                 matrix={b.matrix}
               />
             ))}
-          {marquee && <rect {...marquee} fill="#76a9ff33" stroke="#76a9ff" />}
-          {guides.x !== undefined && (
-            <line x1={guides.x} x2={guides.x} y1="0" y2="1080" stroke="#ff77d4" />
-          )}
-          {guides.y !== undefined && (
-            <line y1={guides.y} y2={guides.y} x1="0" x2="1920" stroke="#ff77d4" />
-          )}
-        </svg>
+        </StudioSelectionOverlay>
         {editing && (
           <Input
             autoFocus
@@ -711,6 +613,6 @@ export function Canvas(p: CanvasProps) {
           />
         )}
       </div>
-    </div>
+    </StudioViewport>
   );
 }

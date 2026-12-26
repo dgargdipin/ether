@@ -167,7 +167,7 @@ func TestItemsPagingFiltersInvalidMembersBeforeSlicing(t *testing.T) {
 	}
 }
 
-func TestBuiltCollectionServesWhileIndexIsBuilding(t *testing.T) {
+func TestBuiltCollectionServesFromItsOwnMembers(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -199,11 +199,6 @@ func TestBuiltCollectionServesWhileIndexIsBuilding(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate cold start / post-tier-migration rebuild blocking full-catalogue index load.
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	s.idx = newIndex(db, s.now, time.Minute)
-	s.idx.beforeLoad = func() { <-release }
 	s.mu.Lock()
 	s.members = map[int64]*memberSet{}
 	s.mu.Unlock()
@@ -211,14 +206,14 @@ func TestBuiltCollectionServesWhileIndexIsBuilding(t *testing.T) {
 	owner := &core.User{ID: 1, IsOwner: true}
 	lr, err := s.LayoutRow(ctx, owner, core.HubContext{}, sp.ID)
 	if err != nil || lr == nil || len(lr.Hub.Items) != 1 || lr.Hub.Items[0].Key != mk {
-		t.Fatalf("LayoutRow while index building: row=%+v err=%v", lr, err)
+		t.Fatalf("LayoutRow: row=%+v err=%v", lr, err)
 	}
 	var smartID int64
 	fmt.Sscan(sp.ID, &smartID)
 	ck := core.SmartKey(smartID)
 	col, err := s.Get(ctx, owner, ck)
 	if err != nil || col == nil || col.ChildCount != 1 || col.PosterPath != "/p.jpg" {
-		t.Fatalf("Get while index building: col=%+v err=%v", col, err)
+		t.Fatalf("Get: col=%+v err=%v", col, err)
 	}
 }
 

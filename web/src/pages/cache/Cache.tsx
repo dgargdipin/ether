@@ -17,33 +17,32 @@ import {
   Network,
   Settings2,
   Sparkles,
+  Upload,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
+import { useInlineConfigError } from "../../components/ConfigProblems";
 import { MoreOptions } from "../../components/ConfigSection";
+import { useViewers, viewerName } from "../../components/pickers";
 import { Drawer } from "../../components/Drawer";
+import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { RestartButton } from "../../components/RestartDrawer";
 import { SaveBar, useDraft, useUnsavedGuard } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { ErrorPanel } from "../../components/feedback";
-import { Field, NumberInput } from "../../components/fields";
-import {
-  PageTabBar,
-  SettingsViewBar,
-  SettingsViewProvider,
-  SubtabNav,
-  pageGutters,
-  useRouteTab,
-} from "../../components/layout";
+import { Field, NumberInput, SecretInput } from "../../components/fields";
+import { useRouteTab } from "../../components/layout";
+import { PageSections, pageGutters } from "../../components/PageHeader";
 import { Workspace } from "../../components/workspace";
 import { localized, t, tn, tx } from "../../i18n";
 import { api, apiFetch, ApiError } from "../../lib/api";
-import { formatBytes, formatNumber } from "../../lib/format";
+import { configFieldMessage, translateConfigMessage } from "../../lib/config-fields";
+import { formatBytes, formatNumber, relativeTime } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import type { ReleaseInfo } from "../../lib/releases";
-import type { EtherConfig } from "../../lib/types";
+import { REDACTED, type EtherConfig } from "../../lib/types";
 import { LibraryCaches } from "../libraries/LibraryCache";
 import { formatDuration, parseDuration, type DurationUnit } from "../settings/duration";
 import { useDiscoverySettings } from "../viewers/sections/WatchlistDefaults";
@@ -51,9 +50,9 @@ import { CacheArtwork, useArtworkStorage } from "./CacheArtwork";
 import { CacheLibrary } from "./CacheLibrary";
 import { CacheExplorer } from "./CacheExplorer";
 import { CacheOverview } from "./CacheOverview";
-import { WarmingPolicy } from "./WarmingControls";
+import { saveWarmingPin, WarmingPolicy } from "./WarmingControls";
 import { CACHE_PRESETS, CachePresetCards, cachePresetKey } from "./presets";
-import { selectionReason, shelfStateLabel } from "./reasons";
+import { preloadModeLabel, selectionReason, shelfStateLabel } from "./reasons";
 
 const CACHE_TABS = localized(
   () =>
@@ -127,6 +126,10 @@ type PreloadStatus = {
   failed: number;
   paused: boolean;
   viewers?: number;
+  lastSelectedAt?: string;
+  emptySelectionReason?: string;
+  deferredReason?: string;
+  failureSummary?: Record<string, number>;
   selection?: {
     key: number;
     title: string;
@@ -148,17 +151,75 @@ type PreloadStatus = {
     state?: string;
   }[];
 };
+
+function preloadWaitMessage(preload?: PreloadStatus) {
+  if (preload?.paused) return t("Preloading is paused");
+  switch (preload?.deferredReason) {
+    case "playback":
+      return t("Paused while someone is watching. The next check can run after playback stops.");
+    case "disk-reserve":
+      return t("Waiting for more free disk space");
+    case "disk-unknown":
+      return t("Could not check free disk space");
+    case "owner":
+      return t("Waiting for the server owner to sign in");
+    case "disabled":
+      return t("Preloading is turned off by the cache settings");
+    case "retry":
+      return t("Preloading will try again at the next check");
+    default:
+      return preload?.state === "disabled"
+        ? t("Preloading is turned off by the cache settings")
+        : "";
+  }
+}
+
+function emptyPreloadSelection(source: string | undefined, preload?: PreloadStatus) {
+  if (
+    source !== "popular" &&
+    source !== "recent" &&
+    preload?.emptySelectionReason !== "no-requested-titles"
+  ) {
+    return t("Nothing to preload yet: Ether fills this from what your household watches");
+  }
+  if (!preload?.lastSelectedAt) return t("Waiting for the first selection");
+  switch (preload.emptySelectionReason) {
+    case "no-requested-titles":
+      return t(
+        "No titles selected. Only requested titles and titles already being watched can be chosen with these settings.",
+      );
+    default:
+      return t("No titles selected. No available titles matched your preload settings.");
+  }
+}
+
+function preloadFailureReasons(summary: PreloadStatus["failureSummary"]) {
+  return [
+    { count: summary?.quality, label: t("No release met the quality rules") },
+    { count: summary?.source, label: t("The source failed") },
+    { count: summary?.unavailable, label: t("No matching source was available") },
+    { count: summary?.unplayable, label: t("The source contained no playable file") },
+    { count: summary?.service, label: t("Could not find or open a source") },
+    { count: summary?.read, label: t("Could not finish fetching the file") },
+    { count: summary?.storage, label: t("The file did not stay in the cache") },
+    { count: summary?.space, label: t("The source did not fit in the preload allocation") },
+  ];
+}
+
 export type CacheSnapshot = {
-  files?: {
-    libraryKey: string;
-    library: string;
-    ref: string;
-    name: string;
-    size: number;
-    lastOpen: string;
-    inUse: boolean;
-    retained?: boolean;
-  }[];
+  readingDrive?: boolean;
+  files?:
+    | {
+        libraryKey: string;
+        library: string;
+        ref: string;
+        name: string;
+        size: number;
+        lastOpen: string;
+        inUse: boolean;
+        retained?: boolean;
+      }[]
+    | null;
   policy?: Policy;
   shared?: boolean;
   clustered?: boolean;
@@ -168,6 +229,7 @@ export type CacheSnapshot = {
   used: number;
   budget: number;
   memory?: { requestedBytes: number; limitBytes: number; usedBytes: number };
+  posters?: { bytes: number; count: number };
   directory: string;
   protectedBytes: number;
   releases: Release[];
@@ -285,21 +347,56 @@ function ArtworkClearMenu({
   );
 }
 
-/** Cache page: the provider lets Preloading rows report to the essentials bar. */
-export default function Cache() {
-  return (
-    <SettingsViewProvider>
-      <CachePage />
-    </SettingsViewProvider>
-  );
+async function loadCacheSnapshot(path: string, signal: AbortSignal): Promise<CacheSnapshot | null> {
+  try {
+    const snapshot = await apiFetch<CacheSnapshot | { pending: true }>(path, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    return "pending" in snapshot ? null : snapshot;
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.code === "cache_snapshot_pending") return null;
+      if (error.status === 401 || error.status === 403) throw error;
+      const detail = (error.body as { error?: string | { message?: unknown } } | null)?.error;
+      const message = typeof detail === "string" ? detail : detail?.message;
+      if (typeof message === "string" && message.trim()) throw new Error(message);
+    }
+    throw new Error(t("Could not load cache information."));
+  }
 }
 
-function CachePage() {
+function retainKnownCacheValues(snapshot: CacheSnapshot, previous?: CacheSnapshot): CacheSnapshot {
+  if (!snapshot.readingDrive || !previous || snapshot.directory !== previous.directory)
+    return snapshot;
+  return {
+    ...snapshot,
+    used: snapshot.used || previous.used,
+    protectedBytes: snapshot.protectedBytes || previous.protectedBytes,
+    posters:
+      snapshot.posters?.count || snapshot.posters?.bytes ? snapshot.posters : previous.posters,
+    files: snapshot.files ?? previous.files,
+    releases: snapshot.releases.length ? snapshot.releases : previous.releases,
+  };
+}
+
+export default function Cache() {
   const { boot, health } = useApp();
   const persistent = boot.capabilities?.["cache.persistent"] !== false;
   const policyEditable =
     persistent &&
-    !boot.locked?.some((path) => path.startsWith("cache.") && path !== "cache.memoryBytes");
+    !boot.locked?.some(
+      (path) =>
+        path.startsWith("cache.") &&
+        ![
+          "cache.memoryBytes",
+          "cache.nasShare",
+          "cache.username",
+          "cache.password",
+          "cache.preloadSource",
+        ].includes(path) &&
+        !(path === "cache.storage" && boot.environmentLocks?.["cache.nasShare"]),
+    );
+  const env = boot.environmentLocks ?? {};
   const tabs = CACHE_TABS.filter((item) => {
     if (item.key === "preloading") return policyEditable;
     if (item.key === "explorer") return persistent;
@@ -313,10 +410,23 @@ function CachePage() {
 
   const explorer = tab === "explorer";
   const artwork = useArtworkStorage(tab === "artwork");
+  const snapshotKind = explorer ? "files" : "summary";
+  const previousSnapshots = useRef<Partial<Record<"files" | "summary", CacheSnapshot>>>({});
   const live = useAsync(
-    (signal) => apiFetch<CacheSnapshot>(explorer ? "/cache/?files=1" : "/cache/", { signal }),
-    [explorer],
+    async (signal) => {
+      const result = await loadCacheSnapshot(explorer ? "/cache/?files=1" : "/cache/", signal);
+      signal.throwIfAborted();
+      const previous = previousSnapshots.current[snapshotKind] ?? previousSnapshots.current.summary;
+      if (!result) return { snapshot: previous, readingDrive: true, pending: true };
+      const snapshot = retainKnownCacheValues(result, previous);
+      previousSnapshots.current[snapshotKind] = snapshot;
+      return { snapshot, readingDrive: result.readingDrive === true, pending: false };
+    },
+    [],
+    snapshotKind,
   );
+  const snap = live.data?.snapshot;
+  const readingDrive = live.data?.readingDrive === true;
   const discovery = useDiscoverySettings();
 
   // Keep the explorer live, and back off after failures.
@@ -329,12 +439,17 @@ function CachePage() {
     () => {
       if (!live.loading) void live.reload();
     },
-    Math.min(5000 * 2 ** pollFailures, 60_000),
+    live.data?.pending ? 1_000 : Math.min(5000 * 2 ** pollFailures, 60_000),
   );
-  const { draft, setDraft, dirty, reset } = useDraft<Policy>(config.data?.cache);
+  const { draft, setDraft, dirty, reset, rebase } = useDraft<Policy>(config.data?.cache);
   useUnsavedGuard(dirty);
   const [saving, setSaving] = useState(false),
     [error, setError] = useState<unknown>(null);
+  const [pinningKey, setPinningKey] = useState<string | null>(null);
+  const [libraryImportOpen, setLibraryImportOpen] = useState(false);
+  useEffect(() => {
+    if (tab !== "library") setLibraryImportOpen(false);
+  }, [tab]);
   const [editor, setEditor] = useState<"profiles" | "policy" | null>(null);
   const [profileChoice, setProfileChoice] = useState<{
     key: string;
@@ -345,13 +460,60 @@ function CachePage() {
   const [unit, setUnit] = useState<"GiB" | "TiB">("GiB");
   const [busy, setBusy] = useState<string | null>(null);
   const cacheConflict = error instanceof ApiError && error.status === 409;
-  const activeDirectory = live.data?.directory ?? config.data?.cache.dir ?? "";
+  const fields = error instanceof ApiError ? error.fields : undefined;
+  const dirProblems =
+    editor === "policy"
+      ? fields?.filter(({ field }) =>
+          ["cache.dir", "cache.nasShare", "cache.password"].includes(field),
+        )
+      : undefined;
+  const dirProblem = dirProblems?.find(({ field }) => field !== "cache.password");
+  const passwordProblem = dirProblems?.find(({ field }) => field === "cache.password");
+  const passwordError = passwordProblem && configFieldMessage(passwordProblem);
+  const dirError = dirProblem && configFieldMessage(dirProblem);
+  useInlineConfigError(error, dirProblems);
+  const activeDirectory = snap?.directory ?? config.data?.cache.dir ?? "";
   const disk = useAsync(() => api.disk(activeDirectory), [activeDirectory]);
-  const patch = (v: Partial<Policy>) => setDraft((d) => (d ? { ...d, ...v } : d));
+  const draftUsesActiveDisk =
+    draft?.storage === "shared" && draft.nasShare
+      ? draft.nasShare === snap?.policy?.nasShare
+      : draft?.dir === activeDirectory;
+  const patch = (v: Partial<Policy>) => {
+    if (
+      dirProblems?.length &&
+      ["dir", "nasShare", "storage", "username", "password"].some((key) => key in v)
+    ) {
+      setError(null);
+    }
+    setDraft((d) =>
+      d
+        ? { ...d, ...v, ...(env["cache.preloadSource"] ? { preloadSource: d.preloadSource } : {}) }
+        : d,
+    );
+  };
+
+  async function pinTitle(titleKey: string) {
+    const current = config.data;
+    if (!current || saving || pinningKey !== null) return;
+    const key = Number(titleKey);
+    const withPin = (policy: Policy): Policy => ({
+      ...policy,
+      keepWarmTitles: [...new Set([...(policy.keepWarmTitles ?? []), key])],
+    });
+    setPinningKey(titleKey);
+    try {
+      await saveWarmingPin(key, true);
+      const cache = withPin(current.cache);
+      config.setData({ ...current, cache });
+      rebase(cache, withPin);
+    } finally {
+      setPinningKey(null);
+    }
+  }
 
   async function save() {
     const saved = config.data?.cache;
-    if (!draft || !saved) return;
+    if (!draft || !saved || saving || pinningKey !== null) return;
     setSaving(true);
     setError(null);
     try {
@@ -359,7 +521,10 @@ function CachePage() {
         (Object.keys(draft) as (keyof Policy)[])
           .filter(
             (key) =>
-              key !== "memoryBytes" && JSON.stringify(draft[key]) !== JSON.stringify(saved[key]),
+              key !== "memoryBytes" &&
+              !(key === "preloadSource" && env["cache.preloadSource"]) &&
+              !(key === "dir" && draft.storage === "shared" && draft.nasShare) &&
+              JSON.stringify(draft[key]) !== JSON.stringify(saved[key]),
           )
           .map((key) => [key, draft[key]]),
       );
@@ -465,7 +630,9 @@ function CachePage() {
       </Workspace>
     );
 
-  const snap = live.data;
+  const preloadStatusTab = tab === "preloading" && !showPreloadSettings;
+  const showSnapshotError = tab === "overview" || explorer || preloadStatusTab;
+  const snapshotLoading = !snap && !live.error;
   const storage = health.find((h) => h.id === "storage");
   const used = snap?.used ?? 0;
   const saved = config.data!.cache;
@@ -499,45 +666,118 @@ function CachePage() {
       : presetLineName === t("Custom policy")
         ? t("Your saved settings do not match one of the presets.")
         : (savedPreset?.description ?? "");
+  const preloadSource = env["cache.preloadSource"] ? saved.preloadSource : draft.preloadSource;
+  const cataloguePreload = preloadSource === "popular" || preloadSource === "recent";
   const enabled = draft.mode !== "off",
     speculate = enabled && !draft.disableSpeculation,
     shelfEnabled = enabled && Boolean(draft.preloadEnabled);
+  const openingWindowMode = draft.detailBytes ? "fixed" : "automatic";
+
+  const preloadWait = preloadWaitMessage(snap?.preload);
+  const preloadActivityMessage =
+    preloadWait ||
+    (snap?.preload.state === "selecting"
+      ? t("Choosing titles to preload")
+      : snap?.preload.state === "ready"
+        ? t("Preload check finished")
+        : snap?.preload.message) ||
+    (saved.preloadEnabled ? "" : t("Enable movie and TV preloading to build a local shelf."));
+  const preloadFailures = preloadFailureReasons(snap?.preload.failureSummary).filter(
+    (reason) => reason.count,
+  );
+  const storageScope = snap?.shared
+    ? snap.clustered
+      ? { label: t("Shared cluster pool"), compact: t("Cluster") }
+      : { label: t("NAS storage"), compact: "NAS" }
+    : { label: t("This node"), compact: t("Local") };
 
   return (
     <Workspace
       title={t("Cache")}
+      showTitleBadgesOnPhone
+      titleBadges={
+        <Badge variant="secondary" title={storageScope.label} className="max-sm:px-1.5">
+          <span className="max-sm:sr-only">{storageScope.label}</span>
+          <span className="max-w-8 truncate sm:hidden" aria-hidden>
+            {storageScope.compact}
+          </span>
+        </Badge>
+      }
       actions={
         <>
           {dirty && <Badge variant="warning">{t("Unsaved policy")}</Badge>}
-          <Badge variant="secondary">
-            {snap?.shared
-              ? snap.clustered
-                ? t("Shared cluster pool")
-                : t("NAS storage")
-              : t("This node")}
-          </Badge>
-          {tab === "artwork" ? (
-            <ArtworkClearMenu artwork={artwork} mediaBusy={busy !== null} onClearMedia={clearAll} />
-          ) : (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy !== null}
-              onClick={() => void clearAll()}
-            >
-              {t("Clear cache")}
-            </Button>
-          )}
-          {policyEditable ? (
-            <Button size="sm" onClick={() => setEditor("policy")}>
-              <Settings2 size={14} /> {t("Edit policy")}
-            </Button>
-          ) : (
-            <span className="text-xs text-fg-muted">{t("Fixed by operator policy")}</span>
-          )}
+          <ResponsiveActions
+            secondary={
+              tab === "artwork" ? (
+                <ArtworkClearMenu
+                  artwork={artwork}
+                  mediaBusy={busy !== null}
+                  onClearMedia={clearAll}
+                />
+              ) : (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => void clearAll()}
+                >
+                  {t("Clear cache")}
+                </Button>
+              )
+            }
+            menuItems={
+              tab === "artwork"
+                ? [
+                    {
+                      key: "clear-working-artwork",
+                      label: t("Working artwork"),
+                      disabled:
+                        busy !== null || artwork.busy || !artwork.storage.data?.workingBytes,
+                      onSelect: () => {
+                        if (window.confirm(t("Clear working artwork? Kept images will stay."))) {
+                          void artwork.change("/cache/artwork/clear-working", { method: "POST" });
+                        }
+                      },
+                    },
+                    {
+                      key: "clear-playback-cache",
+                      label: t("Playback cache"),
+                      disabled: busy !== null || artwork.busy,
+                      onSelect: () => void clearAll(),
+                    },
+                  ]
+                : [
+                    ...(tab === "library"
+                      ? [
+                          {
+                            key: "import-existing-setup",
+                            label: t("Import an existing setup"),
+                            icon: Upload,
+                            onSelect: () => setLibraryImportOpen(true),
+                          },
+                        ]
+                      : []),
+                    {
+                      key: "clear-cache",
+                      label: t("Clear cache"),
+                      disabled: busy !== null,
+                      onSelect: () => void clearAll(),
+                    },
+                  ]
+            }
+            primary={
+              policyEditable ? (
+                <Button size="sm" onClick={() => setEditor("policy")}>
+                  <Settings2 size={14} /> {t("Edit policy")}
+                </Button>
+              ) : (
+                <span className="text-xs text-fg-muted">{t("Fixed by operator policy")}</span>
+              )
+            }
+          />
         </>
       }
-      status={
+      notices={
         <>
           {storage && (
             <div
@@ -575,29 +815,25 @@ function CachePage() {
               {t(
                 "{error}. Cache writes are suspended until the mount and database are available.",
                 {
-                  error: snap.storageError,
+                  error: translateConfigMessage(snap.storageError),
                 },
               )}
             </div>
           )}
         </>
       }
-      tabs={
-        <PageTabBar
-          overflow
-          ariaLabel={t("Cache sections")}
-          active={tab}
-          onSelect={(key) => navigate(`/cache/${key}`)}
-          tabs={tabs.map((tabDef) =>
-            tabDef.key === "explorer" && snap?.releases.length
-              ? { ...tabDef, count: snap.releases.length }
-              : tabDef,
-          )}
-        />
-      }
+      tabs={{
+        ariaLabel: t("Cache sections"),
+        active: tab,
+        onSelect: (key) => navigate(`/cache/${key}`),
+        tabs: tabs.map((tabDef) =>
+          tabDef.key === "explorer" && snap?.releases.length
+            ? { ...tabDef, count: snap.releases.length }
+            : tabDef,
+        ),
+      }}
     >
-      <div className="@container flex min-h-0 flex-1 flex-col">
-        <SettingsViewBar />
+      <div className="workspace-scroll-pane @container flex flex-1 flex-col lg:min-h-0">
         <main
           aria-label={
             tab === "overview"
@@ -613,12 +849,12 @@ function CachePage() {
                       : t("Cache preloading")
           }
           className={cn(
-            "app-scroll flex min-h-0 flex-1 flex-col",
-            tab === "explorer" || tab === "library"
-              ? "overflow-hidden"
+            "app-scroll flex flex-1 flex-col lg:min-h-0",
+            tab === "explorer"
+              ? "lg:overflow-hidden"
               : tab === "overview"
-                ? "overflow-y-auto cockpit:overflow-hidden"
-                : "overflow-y-auto",
+                ? "lg:overflow-y-auto cockpit:overflow-hidden"
+                : "lg:overflow-y-auto",
           )}
         >
           {error && editor === null ? (
@@ -626,15 +862,20 @@ function CachePage() {
               <ErrorPanel error={error} messageAsTitle={cacheConflict} />
             </div>
           ) : null}
-          {live.error ? (
+          {showSnapshotError && live.error ? (
             <div className="shrink-0 px-4 pt-3">
-              <ErrorPanel error={live.error} onRetry={() => void live.reload()} />
+              <ErrorPanel
+                error={live.error}
+                messageAsTitle={!(live.error instanceof ApiError)}
+                onRetry={live.reloadIfIdle}
+              />
             </div>
           ) : null}
           {tab === "overview" ? (
             <div className={cn(pageGutters, "py-4 sm:py-6 cockpit:min-h-0 cockpit:flex-1")}>
               <CacheOverview
                 snapshot={snap}
+                readingDrive={readingDrive}
                 policy={snap?.policy ?? saved}
                 name={activePolicyName}
                 freeBytes={disk.data?.freeBytes}
@@ -661,22 +902,32 @@ function CachePage() {
               />
             </div>
           ) : tab === "explorer" ? (
-            <div className={cn(pageGutters, "flex min-h-0 flex-1 flex-col py-4 sm:py-6")}>
-              <CacheExplorer
-                snapshot={snap ? { ...snap, policy: snap.policy ?? saved } : undefined}
-                policyName={activePolicyName}
-                busy={busy !== null}
-                onPin={(releaseId, pinned) => void action("pin", { releaseId, pinned })}
-                onClearFile={(libraryKey, ref, name) => {
-                  if (window.confirm(t("Clear {name}?", { name })))
-                    void action("clear-file", { libraryKey, ref });
-                }}
-                onClear={(id, title, block) => clearRelease(id, title, block)}
-              />
-            </div>
+            snap || readingDrive ? (
+              <div className={cn(pageGutters, "flex flex-1 flex-col py-4 sm:py-6 lg:min-h-0")}>
+                <CacheExplorer
+                  snapshot={snap ? { ...snap, policy: snap.policy ?? saved } : undefined}
+                  readingDrive={readingDrive}
+                  policyName={activePolicyName}
+                  busy={busy !== null}
+                  onPin={(releaseId, pinned) => void action("pin", { releaseId, pinned })}
+                  onClearFile={(libraryKey, ref, name) => {
+                    if (window.confirm(t("Clear {name}?", { name })))
+                      void action("clear-file", { libraryKey, ref });
+                  }}
+                  onClear={(id, title, block) => clearRelease(id, title, block)}
+                />
+              </div>
+            ) : snapshotLoading ? (
+              <div className="grid flex-1 place-items-center">
+                <Spinner label={t("Loading cache")} />
+              </div>
+            ) : null
           ) : tab === "library" ? (
-            <div className={cn(pageGutters, "flex min-h-0 flex-1 flex-col py-4 sm:py-6")}>
-              <CacheLibrary />
+            <div className={cn(pageGutters, "py-4 sm:py-6")}>
+              <CacheLibrary
+                importOpen={libraryImportOpen}
+                onImportOpenChange={setLibraryImportOpen}
+              />
             </div>
           ) : tab === "artwork" ? (
             <CacheArtwork artwork={artwork} />
@@ -686,7 +937,7 @@ function CachePage() {
             </div>
           ) : (
             <div className={cn(pageGutters, "space-y-5 py-4 sm:py-6")}>
-              <SubtabNav
+              <PageSections
                 ariaLabel={t("Preloading")}
                 active={showPreloadSettings ? "settings" : preloadSection!}
                 onSelect={(key) => setParams(key === "settings" ? {} : { section: key })}
@@ -709,7 +960,7 @@ function CachePage() {
                   {policyEditable && (
                     <button
                       type="button"
-                      className="ml-auto rounded font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      className="ml-auto rounded font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary max-md:min-h-10"
                       onClick={() => {
                         setProfileChoice(null);
                         setEditor("profiles");
@@ -792,7 +1043,9 @@ function CachePage() {
                     title={
                       <label htmlFor="cache-resume-warm">{t("Keep resume points warm")}</label>
                     }
-
+                    description={t(
+                      "When on, Ether automatically gets your place in unfinished movies and episodes ready to resume.",
+                    )}
                     control={
                       <Switch
                         id="cache-resume-warm"
@@ -862,7 +1115,7 @@ function CachePage() {
                         value={String(draft.playbackReadAheadMinutes ?? 5)}
                         onChange={(v) => patch({ playbackReadAheadMinutes: Number(v) })}
                         searchable={false}
-                        className="h-9 min-w-48 justify-between px-3"
+                        className="h-9 w-full justify-between px-3 sm:w-auto sm:min-w-48"
                         options={[...new Set([0, 2, 5, 10, draft.playbackReadAheadMinutes ?? 5])]
                           .sort((a, b) => a - b)
                           .map((minutes) => ({
@@ -884,22 +1137,44 @@ function CachePage() {
                     <SettingsRow
                       setting="opening-window"
                       title={<label htmlFor="cache-opening">{t("Opening window")}</label>}
-                      description={t(
-                        "2–64 MiB for detail pages. Larger windows use more bandwidth; startup still depends on the source and client.",
-                      )}
+                      description={
+                        draft.detailBytes
+                          ? t(
+                              "2–64 MiB for detail pages. Larger windows use more bandwidth; startup still depends on the source and client.",
+                            )
+                          : t("Automatic: about 25 seconds of the source, capped at 256 MiB.")
+                      }
                       control={
-                        <span className="flex items-center gap-2">
-                          <NumberInput
+                        <span className="flex flex-wrap items-center gap-2">
+                          <ToolbarPicker
                             id="cache-opening"
-                            aria-label={t("Opening window")}
-                            className="w-28"
-                            min={2}
-                            max={64}
+                            ariaLabel={t("Opening window")}
                             disabled={!speculate}
-                            value={(draft.detailBytes || 2 * MiB) / MiB}
-                            onChange={(n) => patch({ detailBytes: Math.round(n * MiB) })}
+                            searchable={false}
+                            value={openingWindowMode}
+                            onChange={(mode) => {
+                              if (mode !== openingWindowMode)
+                                patch({ detailBytes: mode === "automatic" ? 0 : 32 * MiB });
+                            }}
+                            options={[
+                              { value: "automatic", label: t("Automatic") },
+                              { value: "fixed", label: t("Fixed size") },
+                            ]}
                           />
-                          <span className="text-sm text-fg-muted">MiB</span>
+                          {draft.detailBytes ? (
+                            <span className="flex items-center gap-2">
+                              <NumberInput
+                                aria-label={t("Fixed size")}
+                                className="w-28"
+                                min={2}
+                                max={64}
+                                disabled={!speculate}
+                                value={draft.detailBytes / MiB}
+                                onChange={(n) => patch({ detailBytes: Math.round(n * MiB) })}
+                              />
+                              <span className="text-sm text-fg-muted">MiB</span>
+                            </span>
+                          ) : null}
                         </span>
                       }
                     />
@@ -930,7 +1205,7 @@ function CachePage() {
                       setting="prepare-next-episode-at"
                       title={<label htmlFor="cache-trigger">{t("Prepare next episode at")}</label>}
                       description={t(
-                        "Percentage of the current episode watched before warming the next one.",
+                        "When next-episode preparation is on, Ether automatically gets the next episode ready at this point in the current one.",
                       )}
                       control={
                         <span className="flex items-center gap-2">
@@ -986,7 +1261,9 @@ function CachePage() {
                   <WarmingPolicy
                     keys={draft.keepWarmTitles ?? []}
                     speculative={draft.speculativeWarming !== "off"}
-                    disabled={!enabled || saving}
+                    disabled={!enabled || saving || pinningKey !== null}
+                    pinningKey={pinningKey}
+                    onPin={pinTitle}
                     onRemove={(key) =>
                       patch({
                         keepWarmTitles: (draft.keepWarmTitles ?? []).filter((k) => k !== key),
@@ -1037,7 +1314,7 @@ function CachePage() {
                         value={draft.preloadContent || "mixed"}
                         onChange={(v) => patch({ preloadContent: v })}
                         searchable={false}
-                        className="h-9 min-w-48 justify-between px-3"
+                        className="h-9 w-full justify-between px-3 sm:w-auto sm:min-w-48"
                         options={[
                           { value: "mixed", label: t("Movies & TV episodes") },
                           { value: "movies", label: t("Movies only") },
@@ -1049,50 +1326,51 @@ function CachePage() {
                   <SettingsRow
                     setting="selection-strategy"
                     title={<label htmlFor="preload-source">{t("Selection strategy")}</label>}
+                    description={
+                      env["cache.preloadSource"] ? t("Set by the environment") : undefined
+                    }
                     control={
                       <ToolbarPicker
                         id="preload-source"
                         ariaLabel={t("Selection strategy")}
-                        disabled={!shelfEnabled}
-                        value={draft.preloadSource || "smart"}
+                        disabled={!shelfEnabled || !!env["cache.preloadSource"]}
+                        value={preloadSource || "smart"}
                         onChange={(v) => patch({ preloadSource: v })}
                         searchable={false}
-                        className="h-9 min-w-48 justify-between px-3"
+                        className="h-9 w-full justify-between px-3 sm:w-auto sm:min-w-48"
                         options={[
-                          { value: "smart", label: t("Smart household blend") },
-                          { value: "popular", label: t("Catalogue popularity") },
-                          { value: "recent", label: t("Newest releases") },
+                          { value: "smart", label: preloadModeLabel("smart") },
+                          { value: "popular", label: preloadModeLabel("popular") },
+                          { value: "recent", label: preloadModeLabel("recent") },
                         ]}
                       />
                     }
                   />
-                  {(!draft.preloadSource || draft.preloadSource === "smart") && (
-                    <SettingsRow
-                      setting="household-influence"
-                      title={<label htmlFor="household-weight">{t("Household influence")}</label>}
-                      description={t(
-                        "Recent repeat viewing, shared favourites and genre interests guide the shelf. Older viewing fades; no history falls back to catalogue popularity.",
-                      )}
-                      control={
-                        <span className="flex items-center gap-2">
-                          <NumberInput
-                            id="household-weight"
-                            aria-label={t("Household influence")}
-                            className="w-28"
-                            min={0}
-                            max={100}
-                            step={5}
-                            disabled={!shelfEnabled}
-                            value={draft.preloadHouseholdWeight ?? 65}
-                            onChange={(n) =>
-                              patch({ preloadHouseholdWeight: Math.max(0, Math.min(100, n)) })
-                            }
-                          />
-                          <span className="text-sm text-fg-muted">%</span>
-                        </span>
-                      }
-                    />
-                  )}
+                  <SettingsRow
+                    setting="household-influence"
+                    title={<label htmlFor="household-weight">{t("Household influence")}</label>}
+                    description={t(
+                      "In catalogue modes, this controls how much familiar genres influence the extra picks.",
+                    )}
+                    control={
+                      <span className="flex items-center gap-2">
+                        <NumberInput
+                          id="household-weight"
+                          aria-label={t("Household influence")}
+                          className="w-28"
+                          min={0}
+                          max={100}
+                          step={5}
+                          disabled={!shelfEnabled || !cataloguePreload}
+                          value={draft.preloadHouseholdWeight ?? 65}
+                          onChange={(n) =>
+                            patch({ preloadHouseholdWeight: Math.max(0, Math.min(100, n)) })
+                          }
+                        />
+                        <span className="text-sm text-fg-muted">%</span>
+                      </span>
+                    }
+                  />
                   <SettingsRow
                     setting="learn-from"
                     title={<label htmlFor="household-scope">{t("Learn from")}</label>}
@@ -1105,14 +1383,22 @@ function CachePage() {
                         value={draft.preloadHouseholdScope || "home"}
                         onChange={(v) => patch({ preloadHouseholdScope: v })}
                         searchable={false}
-                        className="h-9 min-w-48 justify-between px-3"
+                        className="h-9 w-full justify-between px-3 sm:w-auto sm:min-w-48"
                         options={[
                           { value: "home", label: t("Owner & Plex Home members") },
                           { value: "all", label: t("All active shared viewers") },
+                          { value: "viewers", label: t("Specific viewers") },
                         ]}
                       />
                     }
                   />
+                  {draft.preloadHouseholdScope === "viewers" && (
+                    <PreloadViewerChoice
+                      disabled={!shelfEnabled}
+                      value={draft.preloadHouseholdViewers ?? []}
+                      onChange={(ids) => patch({ preloadHouseholdViewers: ids })}
+                    />
+                  )}
                   {draft.preloadContent !== "movies" && (
                     <SettingsRow
                       setting="episode-window-per-show"
@@ -1164,14 +1450,30 @@ function CachePage() {
                     />
                     <SettingsRow
                       setting="maximum-preloaded-titles"
-                      title={<label htmlFor="preload-count">{t("Maximum preloaded titles")}</label>}
-                      description={t("Up to {max}. The allocation still limits how many fit.", {
-                        max: formatNumber(5000),
-                      })}
+                      title={
+                        <label htmlFor="preload-count">
+                          {cataloguePreload
+                            ? t("Maximum titles per check")
+                            : t("Maximum preloaded titles")}
+                        </label>
+                      }
+                      description={
+                        cataloguePreload
+                          ? t(
+                              "The space you set aside controls how many titles the shelf can hold.",
+                            )
+                          : t("Up to {max}. The allocation still limits how many fit.", {
+                              max: formatNumber(5000),
+                            })
+                      }
                       control={
                         <NumberInput
                           id="preload-count"
-                          aria-label={t("Maximum preloaded titles")}
+                          aria-label={
+                            cataloguePreload
+                              ? t("Maximum titles per check")
+                              : t("Maximum preloaded titles")
+                          }
                           className="w-28"
                           min={1}
                           max={5000}
@@ -1251,7 +1553,12 @@ function CachePage() {
                   </MoreOptions>
                 </SettingsSection>
               </div>
-              {preloadSection === "activity" ? (
+              {preloadStatusTab && snapshotLoading && (
+                <div className="grid place-items-center py-8">
+                  <Spinner label={t("Loading cache")} />
+                </div>
+              )}
+              {preloadSection === "activity" && snap ? (
                 <section className="rounded-xl border border-border bg-surface">
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
                     <div>
@@ -1267,7 +1574,7 @@ function CachePage() {
                     </Button>
                   </div>
                   <div className="space-y-4 p-5">
-                    <div className="grid grid-cols-3 gap-3">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                       <div>
                         <p className="text-2xl font-semibold tabular-nums">
                           {snap?.preload.ready ?? 0}
@@ -1303,10 +1610,9 @@ function CachePage() {
                                     ? t("Selection pass complete")
                                     : t("Waiting for the next pass")}
                       </p>
-                      <p className="mt-1 text-xs text-fg-muted">
-                        {snap?.preload.message ||
-                          t("Enable movie and TV preloading to build a local shelf.")}
-                      </p>
+                      {preloadActivityMessage && (
+                        <p className="mt-1 text-xs text-fg-muted">{preloadActivityMessage}</p>
+                      )}
                       {snap?.preload.state === "filling" && (
                         <>
                           <div
@@ -1340,14 +1646,18 @@ function CachePage() {
                           : t("No bandwidth cap")}
                       </p>
                     </div>
-                    {(snap?.preload.failed ?? 0) > 0 && (
-                      <p className="text-xs text-fg-muted">
-                        {tn(
-                          snap?.preload.failed ?? 0,
-                          "{count} attempt skipped or interrupted this run. Unavailable or oversized titles do not stop the shelf.",
-                          "{count} attempts skipped or interrupted this run. Unavailable or oversized titles do not stop the shelf.",
-                        )}
-                      </p>
+                    {preloadFailures.length > 0 && (
+                      <div className="border-t border-border pt-3">
+                        <h3 className="text-sm font-medium">{t("Recent preload problems")}</h3>
+                        <ul className="mt-2 space-y-1 text-xs text-fg-muted">
+                          {preloadFailures.map(({ count, label }) => (
+                            <li key={label} className="flex justify-between gap-2">
+                              <span>{label}</span>
+                              <span>{formatNumber(count ?? 0)}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                     {!!snap?.preload.items?.length && (
                       <div className="border-t border-border pt-3">
@@ -1378,7 +1688,7 @@ function CachePage() {
                   </div>
                 </section>
               ) : null}
-              {preloadSection === "selection" ? (
+              {preloadSection === "selection" && snap ? (
                 <section className="rounded-xl border border-border bg-surface">
                   <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
                     <div>
@@ -1386,12 +1696,21 @@ function CachePage() {
                         <Sparkles size={16} className="text-primary" /> {t("Preload selection")}
                       </h2>
                       <p className="mt-1 text-xs text-fg-muted">
-                        {tn(
-                          snap?.preload.viewers ?? 0,
-                          "Titles chosen for the local shelf from the last pass · {count} active viewer considered",
-                          "Titles chosen for the local shelf from the last pass · {count} active viewers considered",
-                        )}
+                        {preloadModeLabel(saved.preloadSource)}
                       </p>
+                      {snap?.preload.lastSelectedAt && (
+                        <p className="mt-1 text-xs text-fg-muted">
+                          {tn(
+                            snap.preload.viewers ?? 0,
+                            "Selected {time} · {count} viewer considered",
+                            "Selected {time} · {count} viewers considered",
+                            { time: relativeTime(snap.preload.lastSelectedAt) },
+                          )}
+                        </p>
+                      )}
+                      {saved.preloadEnabled && preloadWait && (
+                        <p className="mt-1 text-xs text-fg-muted">{preloadWait}</p>
+                      )}
                     </div>
                   </div>
                   {snap?.preload.selection?.length ? (
@@ -1402,15 +1721,15 @@ function CachePage() {
                             {String(i + 1).padStart(2, "0")}
                           </span>
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="truncate text-sm font-medium">{item.title}</span>
                               <span className="shrink-0 text-[10px] uppercase text-fg-subtle">
                                 {item.type === "episode" ? t("TV") : t("Film")}
                               </span>
                               {(() => {
                                 const state =
-                                  snap.preload.items.find((it) => it.key === item.key)?.state ??
-                                  item.state;
+                                  item.state ??
+                                  snap.preload.items.find((it) => it.key === item.key)?.state;
                                 return (
                                   <Badge
                                     variant={
@@ -1451,9 +1770,9 @@ function CachePage() {
                     </div>
                   ) : (
                     <p className="px-5 py-4 text-sm leading-relaxed text-fg-muted">
-                      {t(
-                        "Enable preloading and save to build your first selection. Movies blend discovery with household favourites; TV keeps a rolling window of episodes ready. Scores appear after the next selection pass.",
-                      )}
+                      {saved.preloadEnabled
+                        ? emptyPreloadSelection(saved.preloadSource, snap?.preload)
+                        : t("Turn on preloading and save to see which titles Ether picks.")}
                     </p>
                   )}
                 </section>
@@ -1465,6 +1784,7 @@ function CachePage() {
       <SaveBar
         dirty={dirty && editor === null}
         saving={saving}
+        disabled={pinningKey !== null}
         error={editor === null && !cacheConflict ? error : null}
         onSave={save}
         onDiscard={() => {
@@ -1482,7 +1802,10 @@ function CachePage() {
       />
       <Drawer
         open={editor !== null}
-        onClose={() => setEditor(null)}
+        onClose={() => {
+          setError(null);
+          setEditor(null);
+        }}
         title={
           editor === "profiles"
             ? t("Choose a cache profile")
@@ -1512,6 +1835,7 @@ function CachePage() {
                 variant="ghost"
                 onClick={() => {
                   reset();
+                  setError(null);
                   setEditor(null);
                   setProfileChoice(null);
                 }}
@@ -1519,7 +1843,10 @@ function CachePage() {
               >
                 {t("Discard changes")}
               </Button>
-              <Button onClick={() => void save()} disabled={!dirty || saving}>
+              <Button
+                onClick={() => void save()}
+                disabled={!dirty || saving || pinningKey !== null}
+              >
                 {saving ? t("Saving…") : t("Save policy")}
               </Button>
             </div>
@@ -1533,7 +1860,7 @@ function CachePage() {
         ) : (
           <div className="space-y-6">
             <div className="rounded-xl border border-primary/20 bg-primary/5 p-4">
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-[10px] font-semibold uppercase tracking-[.16em] text-primary">
                     {profileChoice ? t("Review your preset") : t("Your starting point")}
@@ -1556,7 +1883,7 @@ function CachePage() {
                 </Badge>
               </div>
               <div
-                className="grid grid-cols-2 gap-3"
+                className="grid grid-cols-1 gap-3 sm:grid-cols-2"
                 role="radiogroup"
                 aria-label={t("Storage backend")}
               >
@@ -1564,6 +1891,7 @@ function CachePage() {
                   type="button"
                   role="radio"
                   aria-checked={draft.storage !== "shared"}
+                  disabled={!!env["cache.storage"]}
                   onClick={() => patch({ storage: "local" })}
                   className={cn(
                     "rounded-xl border p-3 text-left transition",
@@ -1597,7 +1925,7 @@ function CachePage() {
                   <span className="mt-1 block text-xs text-fg-muted">
                     {snap?.clustered
                       ? t("One library and budget across your cluster.")
-                      : t("Keep your cache on a mounted network share.")}
+                      : t("Keep your cache on a network share.")}
                   </span>
                 </button>
               </div>
@@ -1605,31 +1933,94 @@ function CachePage() {
                 <p className="rounded-lg bg-primary/5 p-3 text-xs leading-relaxed text-fg-muted">
                   {snap?.clustered
                     ? t(
-                        "Mount the same NAS share on every participating node. Each node may use a different mount path. Budgets, retention, pins, and preloading are shared; saving this policy updates all members of the pool.",
+                        "Use the same NAS share across your cluster. If you mounted it yourself, each server can use its own folder path.",
                       )
-                    : t(
-                        "Mount your NAS share on this server and choose a dedicated folder. Your media cache lives on the NAS; its database stays on this server. No cluster is required. To let multiple Ether servers use the same cache folder, connect them in a cluster first.",
-                      )}
+                    : t("Enter a NAS share or choose a folder you already mounted.")}
                 </p>
               )}
               <Field
-                label={
-                  draft.storage === "shared"
-                    ? t("NAS mount path on this node")
-                    : t("Cache directory")
-                }
+                label={draft.storage === "shared" ? t("Share") : t("Cache directory")}
                 htmlFor="cache-dir"
-                hint={t(
-                  "Changing storage or its folder requires a node restart. Existing cache bytes stay in their original folder.",
-                )}
+                error={dirError}
+                hint={
+                  env["cache.nasShare"] && draft.storage === "shared"
+                    ? t("Set by the environment")
+                    : undefined
+                }
               >
                 <Input
                   id="cache-dir"
-                  value={draft.dir}
-                  onChange={(e) => patch({ dir: e.target.value })}
-                  placeholder={draft.storage === "shared" ? "/mnt/media-cache" : undefined}
+                  aria-invalid={dirError ? true : undefined}
+                  aria-describedby={dirError ? "cache-dir-error" : undefined}
+                  disabled={draft.storage === "shared" && !!env["cache.nasShare"]}
+                  value={draft.storage === "shared" ? draft.nasShare || draft.dir : draft.dir}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    if (draft.storage !== "shared") {
+                      patch({ dir: value });
+                    } else if (/^(smb:|\/\/|\\\\)/i.test(value.trim())) {
+                      patch({ nasShare: value });
+                    } else {
+                      patch({ dir: value, nasShare: "" });
+                    }
+                  }}
+                  placeholder={draft.storage === "shared" ? "smb://nas/share/folder" : undefined}
                 />
               </Field>
+              {draft.storage === "shared" && draft.nasShare && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field
+                    label={t("Username (optional)")}
+                    htmlFor="nas-username"
+                    hint={env["cache.username"] ? t("Set by the environment") : undefined}
+                  >
+                    <Input
+                      id="nas-username"
+                      autoComplete="off"
+                      disabled={!!env["cache.username"]}
+                      value={draft.username ?? ""}
+                      onChange={(e) => patch({ username: e.target.value })}
+                    />
+                  </Field>
+                  <Field
+                    label={t("Password (optional)")}
+                    htmlFor="nas-password"
+                    error={passwordError}
+                    hint={env["cache.password"] ? t("Set by the environment") : undefined}
+                  >
+                    {draft.password === REDACTED ? (
+                      <div className="flex min-h-9 items-center justify-between gap-2">
+                        <span className="text-sm text-fg-muted">{t("Saved")}</span>
+                        <Button
+                          id="nas-password"
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={!!env["cache.password"]}
+                          onClick={() => patch({ password: "" })}
+                        >
+                          {t("Change password")}
+                        </Button>
+                      </div>
+                    ) : (
+                      <SecretInput
+                        id="nas-password"
+                        disabled={!!env["cache.password"]}
+                        invalid={!!passwordError}
+                        value={draft.password ?? ""}
+                        onChange={(password) => patch({ password })}
+                      />
+                    )}
+                  </Field>
+                </div>
+              )}
+              {draft.storage !== "shared" && (
+                <p className="text-xs text-fg-muted">
+                  {t(
+                    "Changing storage or its folder requires a node restart. Existing cache bytes stay in their original folder.",
+                  )}
+                </p>
+              )}
             </section>
 
             <SettingsSection title={t("Budget & retention")}>
@@ -1641,14 +2032,14 @@ function CachePage() {
                     {t(
                       "A disk budget of 0 allows unlimited space. Choose No disk cache under Back to presets to turn it off.",
                     )}
-                    {disk.data && draft.dir === activeDirectory && (
+                    {disk.data && draftUsesActiveDisk && (
                       <span className="mt-1.5 flex items-center gap-1.5 text-xs text-fg-muted">
                         <HardDrive size={12} aria-hidden />
                         {t("{size} currently free", { size: formatBytes(disk.data.freeBytes) })}
                       </span>
                     )}
                     {disk.data &&
-                      draft.dir === activeDirectory &&
+                      draftUsesActiveDisk &&
                       enabled &&
                       draft.budgetBytes > 0 &&
                       draft.budgetBytes - used > disk.data.freeBytes && (
@@ -1743,7 +2134,7 @@ function CachePage() {
                       })
                     }
                     searchable={false}
-                    className="h-9 min-w-48 justify-between px-3"
+                    className="h-9 w-full justify-between px-3 sm:w-auto sm:min-w-48"
                     options={[
                       { value: "off", label: t("No disk cache") },
                       { value: "demand", label: t("Keep what is streamed") },
@@ -1845,5 +2236,49 @@ function CachePage() {
         )}
       </Drawer>
     </Workspace>
+  );
+}
+
+/** Chooses the viewers whose history guides the preload shelf. */
+function PreloadViewerChoice({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: number[];
+  onChange: (ids: number[]) => void;
+  disabled: boolean;
+}) {
+  const { viewers } = useViewers();
+  const active = (viewers ?? []).filter((v) => v.accessStatus !== "inactive");
+  return (
+    <SettingsRow
+      setting="learn-from-viewers"
+      title={t("Viewers to learn from")}
+      description={t(
+        "Only these viewers' watching guides the shelf. Inactive viewers are skipped.",
+      )}
+      control={
+        <div
+          role="group"
+          aria-label={t("Viewers to learn from")}
+          className="grid max-h-56 gap-1 overflow-y-auto text-sm sm:min-w-48"
+        >
+          {active.map((v) => (
+            <label key={v.id} className="flex items-center gap-2 max-md:min-h-10">
+              <input
+                type="checkbox"
+                disabled={disabled}
+                checked={value.includes(v.id)}
+                onChange={(e) =>
+                  onChange(e.target.checked ? [...value, v.id] : value.filter((id) => id !== v.id))
+                }
+              />
+              <span className="min-w-0 break-words">{viewerName(v)}</span>
+            </label>
+          ))}
+        </div>
+      }
+    />
   );
 }

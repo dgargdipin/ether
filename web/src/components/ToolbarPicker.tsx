@@ -1,6 +1,14 @@
 import { Input, Popover, cn } from "@braedonsaunders/appkit-ui";
 import { Check, ChevronDown, Filter, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { getLocale, t } from "../i18n";
 
 export interface ToolbarOption<T extends string> {
@@ -13,6 +21,47 @@ export interface ToolbarOption<T extends string> {
   meta?: ReactNode;
   /** Section header; consecutive options sharing it are grouped. */
   group?: string;
+}
+
+const toolbarMenuPosition =
+  "left-[var(--toolbar-picker-left)]! right-auto! min-w-[min(12rem,var(--toolbar-picker-max-width))] max-w-[var(--toolbar-picker-max-width)]";
+
+function useToolbarMenuPosition(trigger: RefObject<HTMLButtonElement | null>, matchWidth = false) {
+  return useCallback(
+    (menu: HTMLDivElement | null) => {
+      const button = trigger.current;
+      const panel = menu?.parentElement;
+      if (!button || !panel) return;
+
+      const place = () => {
+        const gutter = 8;
+        const viewport = document.documentElement.clientWidth;
+        const rect = button.getBoundingClientRect();
+        panel.style.setProperty("--toolbar-picker-max-width", `${viewport - 2 * gutter}px`);
+        if (matchWidth) panel.style.setProperty("--toolbar-picker-width", `${rect.width}px`);
+
+        // Read the actual width because some pickers override the default menu size.
+        const width = panel.offsetWidth;
+        const rightmostLeft = viewport - gutter - width;
+        const alignedLeft = rect.left <= rightmostLeft ? rect.left : rect.right - width;
+        const left = Math.max(gutter, Math.min(alignedLeft, rightmostLeft));
+        panel.style.setProperty("--toolbar-picker-left", `${left}px`);
+      };
+
+      place();
+      const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+      observer?.observe(button);
+      observer?.observe(panel);
+      window.addEventListener("resize", place);
+      window.addEventListener("scroll", place, true);
+      return () => {
+        observer?.disconnect();
+        window.removeEventListener("resize", place);
+        window.removeEventListener("scroll", place, true);
+      };
+    },
+    [trigger, matchWidth],
+  );
 }
 
 /**
@@ -33,6 +82,7 @@ export function ToolbarPicker<T extends string>({
   searchPlaceholder = t("Search…"),
   searchable,
   className,
+  chevronClassName,
   menuClassName,
   footer,
   side,
@@ -52,6 +102,7 @@ export function ToolbarPicker<T extends string>({
   searchPlaceholder?: string;
   searchable?: boolean;
   className?: string;
+  chevronClassName?: string;
   menuClassName?: string;
   footer?: ReactNode | ((close: () => void) => ReactNode);
   /** Open the menu above the trigger, e.g. in a sidebar footer. */
@@ -64,38 +115,24 @@ export function ToolbarPicker<T extends string>({
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useToolbarMenuPosition(triggerRef, matchWidth);
   const [placement, setPlacement] = useState<{
-    align: "start" | "end";
     side: "top" | "bottom";
     height: number;
-  }>({ align: "start", side: side ?? "bottom", height: maxHeight });
-  // The menu is portalled to <body>, so a full-width trigger hands its width
-  // over as a custom property the menu's width class reads.
+  }>({ side: side ?? "bottom", height: maxHeight });
   const measure = () => {
     if (triggerRef.current) {
       const rect = triggerRef.current.getBoundingClientRect();
-      const width = matchWidth ? rect.width : Math.min(288, window.innerWidth - 16);
       const above = rect.top - 12;
       const below = window.innerHeight - rect.bottom - 12;
       const expected = Math.min(maxHeight, options.length * 44 + (showSearch ? 44 : 0));
       const nextSide = side ?? (below < expected && above > below ? "top" : "bottom");
       const next = {
-        align: rect.left + width > window.innerWidth - 8 ? ("end" as const) : ("start" as const),
         side: nextSide,
         height: Math.max(48, Math.min(maxHeight, nextSide === "top" ? above : below)),
       };
       setPlacement((previous) =>
-        previous.align === next.align &&
-        previous.side === next.side &&
-        previous.height === next.height
-          ? previous
-          : next,
-      );
-    }
-    if (matchWidth && triggerRef.current) {
-      document.documentElement.style.setProperty(
-        "--toolbar-picker-width",
-        `${triggerRef.current.offsetWidth}px`,
+        previous.side === next.side && previous.height === next.height ? previous : next,
       );
     }
   };
@@ -112,7 +149,7 @@ export function ToolbarPicker<T extends string>({
       window.removeEventListener("resize", measure);
       window.removeEventListener("scroll", measure, true);
     };
-  }, [open, side, matchWidth, maxHeight, options.length, showSearch]);
+  }, [open, side, maxHeight, options.length, showSearch]);
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
     if (!needle) return options;
@@ -135,10 +172,10 @@ export function ToolbarPicker<T extends string>({
         setOpen(o);
         if (!o) setQ("");
       }}
-      align={placement.align}
+      align="start"
       side={placement.side}
       className={cn(
-        "max-w-[calc(100vw-1rem)]",
+        toolbarMenuPosition,
         matchWidth ? "w-[var(--toolbar-picker-width)] p-1" : "w-72 p-1",
         menuClassName,
       )}
@@ -158,7 +195,7 @@ export function ToolbarPicker<T extends string>({
             setOpen((o) => !o);
           }}
           className={cn(
-            "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-sm font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
+            "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-sm font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 max-md:min-h-10",
             open && "border-primary/40 bg-primary-subtle",
             className,
           )}
@@ -173,11 +210,16 @@ export function ToolbarPicker<T extends string>({
               {iconOnly ? null : <span className="min-w-0 truncate">{current?.label}</span>}
             </>
           )}
-          <ChevronDown size={13} className="shrink-0 text-fg-subtle" aria-hidden />
+          <ChevronDown
+            size={13}
+            className={cn("shrink-0 text-fg-subtle", chevronClassName)}
+            aria-hidden
+          />
         </button>
       }
     >
       <div
+        ref={menuRef}
         role="menu"
         aria-label={ariaLabel}
         className="overflow-y-auto"
@@ -225,7 +267,7 @@ export function ToolbarPicker<T extends string>({
                 aria-checked={on}
                 onClick={() => pick(o.value)}
                 className={cn(
-                  "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                  "flex min-h-10 w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:min-h-0",
                   on ? "bg-primary-subtle text-primary" : "text-fg hover:bg-surface-hover",
                 )}
               >
@@ -233,7 +275,9 @@ export function ToolbarPicker<T extends string>({
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">{o.label}</span>
                   {o.hint ? (
-                    <span className="block truncate text-xs text-fg-muted">{o.hint}</span>
+                    <span className="block [overflow-wrap:anywhere] text-xs text-fg-muted">
+                      {o.hint}
+                    </span>
                   ) : null}
                 </span>
                 {o.meta}
@@ -278,8 +322,8 @@ export function ToolbarMultiPicker<T extends string>({
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
-  const [align, setAlign] = useState<"start" | "end">("start");
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useToolbarMenuPosition(triggerRef);
   const showSearch = options.length > 8;
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -303,8 +347,8 @@ export function ToolbarMultiPicker<T extends string>({
         setOpen(o);
         if (!o) setQ("");
       }}
-      align={align}
-      className="w-72 max-w-[calc(100vw-1rem)] p-1"
+      align="start"
+      className={cn(toolbarMenuPosition, "w-72 p-1")}
       trigger={
         <button
           ref={triggerRef}
@@ -312,13 +356,9 @@ export function ToolbarMultiPicker<T extends string>({
           aria-label={label}
           aria-haspopup="menu"
           aria-expanded={open}
-          onClick={() => {
-            const rect = triggerRef.current?.getBoundingClientRect();
-            if (rect) setAlign(rect.left + 288 > window.innerWidth - 8 ? "end" : "start");
-            setOpen((o) => !o);
-          }}
+          onClick={() => setOpen((o) => !o)}
           className={cn(
-            "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-sm font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-sm font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10",
             (open || picked.length > 0) && "border-primary/40 bg-primary-subtle",
             className,
           )}
@@ -329,7 +369,7 @@ export function ToolbarMultiPicker<T extends string>({
         </button>
       }
     >
-      <div role="menu" aria-label={label} className="max-h-[352px] overflow-y-auto">
+      <div ref={menuRef} role="menu" aria-label={label} className="max-h-[352px] overflow-y-auto">
         {showSearch ? (
           <div className="sticky top-0 z-10 bg-elevated p-1">
             <div className="relative">
@@ -361,7 +401,7 @@ export function ToolbarMultiPicker<T extends string>({
               aria-checked={on}
               onClick={() => toggle(o.value)}
               className={cn(
-                "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                "flex min-h-10 w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:min-h-0",
                 on ? "bg-primary-subtle text-primary" : "text-fg hover:bg-surface-hover",
               )}
             >

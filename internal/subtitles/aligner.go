@@ -17,7 +17,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
-	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/lru"
 )
 
@@ -371,23 +370,6 @@ func (a *Aligner) timelines(ctx context.Context, bs *buildState, title *core.Tit
 		})
 	}
 	return out
-}
-
-// DialogueTimeline returns the best dialogue timeline for one release
-// (cached sidecar first, then OpenSubtitles), without downloading video.
-func (s *Service) DialogueTimeline(ctx context.Context, title *core.Title, lang, releaseName string, dur time.Duration) ([]Cue, bool) {
-	if !s.Enabled() || title == nil {
-		return nil, false
-	}
-	if lang == "" {
-		lang = s.alignLanguages[0]
-	}
-	bs := &buildState{searches: map[string][]Candidate{}}
-	tls := s.TimelineAligner().timelines(ctx, bs, title, langtag.Normalize(lang), releaseName, dur)
-	if len(tls) == 0 {
-		return nil, false
-	}
-	return tls[0].cues, true
 }
 
 // CuesForInfo returns dialogue cues for the release described by info when

@@ -52,10 +52,10 @@ func TestLibrariesConsoleRulesPreviewAndPluginsSetup(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("patch movies rules %d %s", w.Code, w.Body)
 	}
-	if a.catalog.Visible(&core.Title{Key: core.MovieKey(202), Type: core.TypeMovie, Language: "fr", Released: rel}) {
+	if a.catalog.Visible(context.Background(), &core.Title{Key: core.MovieKey(202), Type: core.TypeMovie, Language: "fr", Released: rel}) {
 		t.Fatal("canonical Movies rule did not apply to catalog visibility")
 	}
-	if !a.catalog.Visible(&core.Title{Key: core.ShowKey(301), Type: core.TypeShow, Language: "fr", Released: rel}) {
+	if !a.catalog.Visible(context.Background(), &core.Title{Key: core.ShowKey(301), Type: core.TypeShow, Language: "fr", Released: rel}) {
 		t.Fatal("Movies rule leaked onto TV Shows")
 	}
 

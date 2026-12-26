@@ -19,6 +19,7 @@ type CatchUpLibrary interface {
 }
 
 type CatchUpQuery struct {
+	Home   bool // first shelf page from the indexed archive and resume windows
 	Parent string
 	Offset int
 	// Limit is zero for the default, or -1 for all matching episodes of a parent.

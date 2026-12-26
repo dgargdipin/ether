@@ -30,6 +30,8 @@ type catalogueSource struct {
 	// was cut off at the plugin's "Titles per list" limit.
 	Listed           int                               `json:"listed,omitempty"`
 	Limit            int                               `json:"limit,omitempty"`
+	Unmatched        int                               `json:"unmatched,omitempty"`
+	KindCounts       map[string]catalogueKindCounts    `json:"kindCounts,omitempty"`
 	Health           string                            `json:"health"`
 	Enabled          bool                              `json:"enabled"`
 	PluginID         string                            `json:"pluginId,omitempty"`
@@ -54,10 +56,11 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 		{ID: libraries.TMDBMoviesSource, Name: "TMDB Movies", Owner: "Built in", Group: "builtin", MediaTypes: []string{"movie"}, Enabled: !cfg.TMDBDisabled, Health: "ok", Libraries: []catalogueLibrary{}},
 		{ID: libraries.TMDBShowsSource, Name: "TMDB TV shows", Owner: "Built in", Group: "builtin", MediaTypes: []string{"show"}, Enabled: !cfg.TMDBDisabled, Health: "ok", Libraries: []catalogueLibrary{}},
 		{ID: "manual", Name: "Manual titles", Owner: "Built in", Group: "builtin", MediaTypes: []string{"movie"}, Enabled: true, Health: "ok", Libraries: []catalogueLibrary{}},
-		{ID: "tvdb", Name: "TheTVDB", Owner: "TheTVDB", Group: "builtin", MediaTypes: []string{"show"}, Enabled: (!cfg.TVDBDisabled || tvdb.EnvKey() != "") && tvdb.ResolveKey(cfg.TVDBKey) != "", Health: "unknown", Libraries: []catalogueLibrary{}},
+		{ID: "tvdb", Name: "TheTVDB", Owner: "TheTVDB", Group: "builtin", MediaTypes: []string{"show"}, Enabled: tvdb.Enabled(cfg), Health: "unknown", Libraries: []catalogueLibrary{}},
 	}
+	includeDisabled := r.URL.Query().Get("includeDisabled") == "true"
 	for _, connection := range config.ArrIntegrations {
-		if connection.Disabled && r.URL.Query().Get("includeDisabled") != "true" {
+		if connection.Disabled && !includeDisabled {
 			continue
 		}
 		out = append(out, catalogueSource{
@@ -66,10 +69,26 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 			MediaTypes: []string{connection.MediaType()}, Enabled: !connection.Disabled, Health: "unknown", Libraries: []catalogueLibrary{},
 		})
 	}
+	if vodSources, err := c.app.iptvVODSources(r.Context(), includeDisabled); err == nil {
+		for _, src := range vodSources {
+			out = append(out, catalogueSource{
+				ID:            core.IPTVCatalogueSource(src.ID),
+				IntegrationID: src.ID,
+				Name:          src.Name,
+				Owner:         "IPTV",
+				Group:         "iptv",
+				MediaTypes:    []string{"movie", "show"},
+				Enabled:       src.Enabled,
+				Health:        "unknown",
+				LastError:     src.Error,
+				Libraries:     []catalogueLibrary{},
+			})
+		}
+	}
 	if c.app.catalog != nil {
-		if stats, err := c.app.catalog.Stats(r.Context()); err == nil {
-			out[0].ItemCount = &stats.BrowsableMovies
-			out[1].ItemCount = &stats.BrowsableShows
+		if movies, shows, err := c.app.catalog.BrowsableSourceCounts(r.Context()); err == nil {
+			out[0].ItemCount = &movies
+			out[1].ItemCount = &shows
 		}
 	}
 	picker := r.URL.Query().Get("picker") == "true"
@@ -100,8 +119,18 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 		}
 	}
 	out = append(out, libraryCatalogueSources(libs, picker)...)
+	if !picker {
+		out = append(out, c.app.iptvAttachedSources(r.Context(), libs, out)...)
+	}
+	if local := c.app.localMediaService(); local != nil {
+		if roots, err := local.ListRoots(r.Context(), 0); err == nil {
+			for _, root := range roots {
+				out = append(out, catalogueSource{ID: core.FolderSource(root.ID), Name: root.Path, Group: "folder",
+					MediaTypes: []string{"movie", "show", string(core.TypeHomeVideo)}, Enabled: true, Health: "ok", Libraries: []catalogueLibrary{}})
+			}
+		}
+	}
 	if c.app.pluginsRT != nil && c.app.pluginsRT.mgr != nil {
-		includeDisabled := r.URL.Query().Get("includeDisabled") == "true"
 		librarySources := r.URL.Query().Get("librarySources") == "true"
 		recs, err := c.app.pluginsRT.mgr.List(r.Context())
 		if err != nil {
@@ -252,7 +281,15 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 		if materializedCatalogueSource(out[i].ID) {
 			var count int
 			var refreshed int64
-			if err := c.app.db.QueryRowContext(r.Context(), `SELECT item_count,refreshed,last_error,listed,item_limit FROM libraries_catalogue_state WHERE source_id=?`, core.CatalogueSourceStorageKey(out[i].ID)).Scan(&count, &refreshed, &out[i].LastError, &out[i].Listed, &out[i].Limit); err == nil {
+			var stateErr, kindCountsRaw string
+			if err := c.app.db.QueryRowContext(r.Context(), `SELECT item_count,refreshed,last_error,listed,item_limit,kind_counts FROM libraries_catalogue_state WHERE source_id=?`, core.CatalogueSourceStorageKey(out[i].ID)).Scan(&count, &refreshed, &stateErr, &out[i].Listed, &out[i].Limit, &kindCountsRaw); err == nil {
+				if stateErr != "" || !core.IsIPTVCatalogueSource(out[i].ID) || out[i].Enabled {
+					out[i].LastError = stateErr
+				}
+				if counts, unmatched := parseCatalogueKindCounts(kindCountsRaw); len(counts) > 0 {
+					out[i].KindCounts = counts
+					out[i].Unmatched = unmatched
+				}
 				if refreshed == arrCatalogueSyncing && core.IsArrCatalogueSource(out[i].ID) {
 					out[i].Health = "loading"
 					if out[i].Listed > 0 {
@@ -267,6 +304,8 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 				if out[i].LastError != "" {
 					out[i].Health = "error"
 				}
+			} else if out[i].LastError != "" {
+				out[i].Health = "error"
 			}
 		}
 		if out[i].ID == "tvdb" && !out[i].Enabled {
@@ -293,6 +332,10 @@ func (c *librariesConsole) handleCatalogueSourceSync(w http.ResponseWriter, r *h
 	id := r.PathValue("source")
 	if core.IsArrCatalogueSource(id) {
 		c.app.requestArrSync(w, r, id)
+		return
+	}
+	if core.IsIPTVCatalogueSource(id) {
+		c.app.requestIPTVSync(w, r, id)
 		return
 	}
 	if strings.HasPrefix(id, core.ListCatalogueSourcePrefix) {

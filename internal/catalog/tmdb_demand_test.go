@@ -97,10 +97,9 @@ func TestChangeFeedInheritsTheSharedDay(t *testing.T) {
 	}
 }
 
-// With one type wanted, the undetailed-by-popularity read must seek that
-// type's own queue: the shared queue cannot seek by type and is walked past
-// every undetailed title of the other one (533 -> 40,121 SQLite steps as the
-// unwanted type grew from 100 to 10,000 rows).
+// The undetailed-by-popularity read seeks the queue of each wanted type and
+// of no other: a queue of both would be walked past every undetailed title of
+// a type nobody wants.
 func TestWarmQueueSeeksByType(t *testing.T) {
 	ctx := context.Background()
 	c := universeCatalog(t, newUniverse(), config.Catalog{}, false)
@@ -112,7 +111,8 @@ func TestWarmQueueSeeksByType(t *testing.T) {
 		{TMDBDemand{Shows: true}, "catalog_titles_warm_queue_show"},
 	} {
 		eligible := ` browsable=1 AND adult=0 AND type='` + demandMediaType(tc.demand.Shows) + `' AND release_known=1 AND released_ts<=?`
-		plan := explainPlanLines(t, ctx, c, c.warmQueueSQL(tc.demand, eligible), time.Now().Unix(), 10)
+		queue := c.warmQueue(tc.demand, eligible, time.Now(), 10)
+		plan := explainPlanLines(t, ctx, c, queue.sql, append(queue.args, 10)...)
 		if !strings.Contains(plan, tc.index) {
 			t.Fatalf("demand %+v does not seek %s:\n%s", tc.demand, tc.index, plan)
 		}
@@ -134,8 +134,9 @@ func TestWarmDetailsReadsOnlyDemandedTypes(t *testing.T) {
 	}
 	queue := func(demand TMDBDemand) []core.RatingKey {
 		var keys []core.RatingKey
-		eligible := ` browsable=1 AND adult=0 AND type='` + demandMediaType(demand.Shows) + `' AND release_known=1 AND released_ts<=?`
-		rows, err := c.db.QueryContext(ctx, c.warmQueueSQL(demand, eligible), time.Now().Unix(), 10)
+		eligible := ` browsable=1 AND adult=0 AND type IN ('movie','show') AND release_known=1 AND released_ts<=?`
+		read := c.warmQueue(demand, eligible, time.Now(), 10)
+		rows, err := c.db.QueryContext(ctx, read.sql, append(read.args, 10)...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,6 +156,9 @@ func TestWarmDetailsReadsOnlyDemandedTypes(t *testing.T) {
 	if got := queue(TMDBDemand{Shows: true}); len(got) != 1 || got[0] != core.ShowKey(900002) {
 		t.Fatalf("shows-only queue = %v", got)
 	}
+	if got := queue(TMDBDemand{Movies: true, Shows: true}); len(got) != 2 {
+		t.Fatalf("queue of both types = %v", got)
+	}
 	c.SetTMDBDemand(func() TMDBDemand { return TMDBDemand{} })
 	if n, err := c.WarmDetails(ctx, 10); err != nil || n != 0 {
 		t.Fatalf("WarmDetails with no library = %d, %v", n, err)
@@ -166,19 +170,19 @@ func TestWarmDetailsReadsOnlyDemandedTypes(t *testing.T) {
 func TestRatingSweepIsPerType(t *testing.T) {
 	ctx := context.Background()
 	c := universeCatalog(t, newUniverse(), config.Catalog{}, false)
-	if !c.ratingsPending(ctx) || c.ratingsDone(ctx, false) || c.ratingsDone(ctx, true) {
+	if c.ratingsDone(ctx, false) || c.ratingsDone(ctx, true) {
 		t.Fatal("a fresh catalogue has no rating sweep done")
 	}
 	if err := c.setMeta(ctx, ratingModelTypeKey(false), ratingModel); err != nil {
 		t.Fatal(err)
 	}
-	if !c.ratingsDone(ctx, false) || c.ratingsDone(ctx, true) || !c.ratingsPending(ctx) {
+	if !c.ratingsDone(ctx, false) || c.ratingsDone(ctx, true) {
 		t.Fatal("finishing movies finished shows")
 	}
 	if err := c.setMeta(ctx, ratingModelKey, ratingModel); err != nil {
 		t.Fatal(err)
 	}
-	if !c.ratingsDone(ctx, true) || c.ratingsPending(ctx) {
+	if !c.ratingsDone(ctx, false) || !c.ratingsDone(ctx, true) {
 		t.Fatal("the shared flag older versions set covers both types")
 	}
 }
@@ -191,7 +195,7 @@ func TestTailRebuildsWhenTypesChangeOnTheSameDay(t *testing.T) {
 	u := newUniverse()
 	c := universeCatalog(t, u, config.Catalog{}, true)
 	c.tail.dir = t.TempDir()
-	c.SetTMDB(u)
+	c.SetTMDB(tailExportOnlyTMDB{})
 	c.exports = u
 	t.Cleanup(func() { c.installTail(nil) })
 	key := core.MovieKey(u.movies[0].id)
@@ -220,6 +224,8 @@ func TestTailRebuildsWhenTypesChangeOnTheSameDay(t *testing.T) {
 	}
 
 	// And one is added back the same day: movies return.
+	readdedAt := c.now().Add(time.Minute)
+	c.SetNow(func() time.Time { return readdedAt })
 	c.SetTMDBDemand(func() TMDBDemand { return TMDBDemand{Movies: true, Shows: true} })
 	if err := c.refreshTail(ctx); err != nil {
 		t.Fatal(err)
@@ -227,8 +233,8 @@ func TestTailRebuildsWhenTypesChangeOnTheSameDay(t *testing.T) {
 	if _, ok := c.tailEntry(key); !ok {
 		t.Fatal("same-day re-add left a stale index without movies")
 	}
-	if c.getMeta(ctx, namesWalkedKey(false)) == "" {
-		t.Fatal("the movie names were not walked after the type came back")
+	if got := c.getMeta(ctx, tailNamesBuiltKey(false)); got != readdedAt.UTC().Format(time.RFC3339) {
+		t.Fatalf("returning movies recorded export names build at %q", got)
 	}
 }
 

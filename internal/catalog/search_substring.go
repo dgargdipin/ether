@@ -8,10 +8,11 @@ import (
 )
 
 // appendSubstringKeys retains library search's literal matching for names
-// written without spaces. Probe a bounded posting list, then keep the normal
-// title, alias and fuzzy matches ahead of literal fallback matches.
+// written without spaces. The gram finds matching words even when a query
+// starts in the middle of a title word. A zero limit returns the complete
+// key set for callers that apply library eligibility and paging in SQL.
 func (ix *titleIndex) appendSubstringKeys(q searchQuery, movie, show bool, keys []core.RatingKey, scores map[core.RatingKey]float64, visible func(uint32) bool, limit int) []core.RatingKey {
-	if len(keys) >= limit || len(q.words) != 1 || len(q.runes) == 0 || !slices.ContainsFunc(q.runes, isUnspacedSearchRune) {
+	if limit > 0 && len(keys) >= limit || len(q.words) != 1 || len(q.runes) == 0 || !slices.ContainsFunc(q.runes, isUnspacedSearchRune) {
 		return keys
 	}
 	var gram uint64
@@ -29,7 +30,10 @@ func (ix *titleIndex) appendSubstringKeys(q searchQuery, movie, show bool, keys 
 	}
 	var postings searchPostingGroup
 	var previous uint32
-	for i, word := range words[:min(len(words), searchPrefixWords)] {
+	if limit > 0 {
+		words = words[:min(len(words), searchPrefixWords)]
+	}
+	for i, word := range words {
 		if i > 0 && word == previous {
 			continue
 		}
@@ -39,7 +43,15 @@ func (ix *titleIndex) appendSubstringKeys(q searchQuery, movie, show bool, keys 
 		}
 	}
 	matches := make(map[uint32]struct{})
-	collectSearchPostings([]searchPostingGroup{postings}, matches)
+	if limit > 0 {
+		collectSearchPostings([]searchPostingGroup{postings}, matches)
+	} else {
+		for _, posting := range postings {
+			for _, title := range posting {
+				matches[title] = struct{}{}
+			}
+		}
+	}
 	for title := range matches {
 		if !visible(title) {
 			continue
@@ -51,7 +63,7 @@ func (ix *titleIndex) appendSubstringKeys(q searchQuery, movie, show bool, keys 
 		if _, seen := scores[key]; !seen {
 			keys = append(keys, key)
 			scores[key] = 0.50 + popularityPrior(float64(ix.pops[title]), int(ix.votes[title]))
-			if len(keys) == limit {
+			if limit > 0 && len(keys) == limit {
 				break
 			}
 		}

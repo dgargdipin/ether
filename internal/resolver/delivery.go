@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sync"
@@ -21,6 +22,58 @@ type deliverySample struct {
 type deliveryState struct {
 	mu      sync.Mutex
 	samples map[string]deliverySample
+	slow    map[playbackSourceKey]int64
+}
+
+func (s *Service) ObserveSlowPlaybackSource(title core.RatingKey, r core.Release) {
+	path := s.playbackPaths(r).observedPath()
+	if r.ID == "" || path == "" {
+		return
+	}
+	s.rememberSlowPlayback(playbackSourceKey{title, slowPlaybackPath{r.ID, path}}, s.now())
+}
+
+func (s *Service) ObserveRecoveredPlaybackSource(title core.RatingKey, r core.Release) {
+	path := s.playbackPaths(r).observedPath()
+	if r.ID == "" || path == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.clearSlowPlayback(ctx, playbackSourceKey{title, slowPlaybackPath{r.ID, path}}); err != nil {
+		s.logger().Warn("could not clear slow playback", "error", err)
+	}
+	if r.Protocol == core.ProtocolTorrent || r.Protocol == core.ProtocolHTTP {
+		s.delivery.mu.Lock()
+		s.clearReleaseStallLocked(deliveryKey(r))
+		s.delivery.mu.Unlock()
+	}
+}
+
+func (s *Service) clearReleaseStallLocked(key string) {
+	if e, ok := s.delivery.samples[key]; ok {
+		e.stallRate, e.stallAt = 0, time.Time{}
+		s.delivery.samples[key] = e
+	}
+}
+
+func (s *Service) forgetSlowPlaybackSources(ctx context.Context, title core.RatingKey, releases map[string]core.Release) error {
+	s.delivery.mu.Lock()
+	for id := range releases {
+		s.clearReleaseStallLocked(core.ProtocolTorrent + ":" + id)
+		s.clearReleaseStallLocked(core.ProtocolHTTP + ":" + id)
+	}
+	for k := range s.delivery.slow {
+		if k.title == title {
+			delete(s.delivery.slow, k)
+		}
+	}
+	s.delivery.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM resolver_slow_playback WHERE rating_key=?`, int64(title))
+	return err
 }
 
 // Measured delivery is a short-lived routing hint, never a permanent rejection.
@@ -140,6 +193,10 @@ func (s *Service) hasRecentStall(r core.Release) bool {
 // honest source-history reason when a hard limit demotes the release: the
 // client's declared bitrate or stall-backed source read speed.
 func (s *Service) deliveryFitReason(r core.Release, caps core.ClientCaps, title *core.Title) (int, int, string) {
+	if caps.NoDeviceFit {
+		// Keep the owner's bitrate rule, independent of device and delivery speed.
+		return sourceBandwidthFit(r, core.ClientCaps{MaxBitrateKbps: caps.QualityRuleMaxBitrateKbps}, title), 0, ""
+	}
 	fit := sourceBandwidthFit(r, caps, title)
 	reason := ""
 	if fit < 0 {
@@ -192,20 +249,23 @@ func mbps(bitsPerSecond float64) string {
 
 // ChannelSourceAllowed applies the hard channel source envelope first.
 // Recent source stalls can reject an encode inside the envelope.
-func (s *Service) ChannelSourceAllowed(r core.Release, caps core.ClientCaps, title *core.Title) bool {
+func (s *Service) ChannelSourceAllowed(ctx context.Context, r core.Release, caps core.ClientCaps, title *core.Title) bool {
 	if caps.BroadcastBitrateKbps <= 0 {
 		return true
 	}
-	if probe, ok := s.probedMediaFor(r); ok {
+	if probe, ok := s.probedMediaIn(ctx, r); ok {
+		if caps.PreloadsChannelSource() && probe.Video() != nil && !releasepolicy.ChannelPreloadMediaAllowed(r, "", probe, caps) {
+			return false
+		}
 		r.Info.Stereo3D = releaseparse.StereoLayout(r, "", probe)
 	}
-	if title == nil || title.Runtime <= 0 || !releasepolicy.ChannelSourceAllowed(r, title.Runtime, caps.BroadcastBitrateKbps) {
+	if title == nil || !releasepolicy.ChannelSourceAllowed(r, title.Runtime, caps) {
 		return false
 	}
 	// Pack and direct-link listings may not have an individual file size.
 	// Playback rechecks this gate with the selected file before admission.
-	if r.Size <= 0 {
-		return true
+	if r.Size <= 0 || title.Runtime <= 0 {
+		return caps.PreloadsChannelSource() || caps.BroadcastLastResort || title.Runtime > 0
 	}
 	required := float64(r.Size) / title.Runtime.Seconds()
 	now := s.now()

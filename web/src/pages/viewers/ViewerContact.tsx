@@ -45,7 +45,7 @@ export function ViewerContactDrawer({
       title={t("Contact · {name}", { name: viewerName })}
       onClose={onClose}
       footer={
-        <div className="flex w-full items-center justify-between gap-2">
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <Button type="button" variant="outline" onClick={onClose}>
             {t("Close")}
           </Button>

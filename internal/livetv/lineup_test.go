@@ -108,7 +108,7 @@ func TestAllowedChannelsBatchesCurrentProgramme(t *testing.T) {
 	}
 	// Once the latest-starting overlap ends, both listing and tune see no
 	// current programme, rather than resurrecting the older long programme.
-	clock.now = guideTestNow.Add(time.Hour)
+	clock.Set(guideTestNow.Add(time.Hour))
 	listed, err := s.AllowedChannels(ctx, viewer)
 	if err != nil {
 		t.Fatal(err)
@@ -265,6 +265,13 @@ func TestChannelPageInvalidatesAcrossServices(t *testing.T) {
 	if _, err := first.ImportSource(ctx, src); err != nil {
 		t.Fatal(err)
 	}
+	look := func() {
+		t.Helper()
+		if _, err := second.readGuideEnds(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look()
 	before, err := second.ChannelPage(ctx, ChannelPageQuery{Filter: "missing"})
 	if err != nil || before.Total != 1 || before.Channels[0].Name != "Before" {
 		t.Fatalf("initial page: %+v %v", before, err)
@@ -274,6 +281,7 @@ func TestChannelPageInvalidatesAcrossServices(t *testing.T) {
 	if _, err := first.ImportSource(ctx, src); err != nil {
 		t.Fatal(err)
 	}
+	look()
 	after, err := second.ChannelPage(ctx, ChannelPageQuery{})
 	if err != nil || after.Total != 2 || after.Channels[0].Name != "After" || after.Counts.Missing != 0 {
 		t.Fatalf("stale page after remote import: %+v %v", after, err)
@@ -297,7 +305,7 @@ func TestSummaryGuideRetainsUnavailableChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.healthMu.Lock()
-	s.channelHealth = map[string]sweepResult{c.ID: {signature: sweepSignature(c), available: false}}
+	s.goneChannels = map[string]string{c.ID: inputsSignature(c)}
 	s.healthMu.Unlock()
 	viewer := &core.User{ID: 7}
 	for _, u := range []*core.User{viewer, ownerUser()} {
@@ -363,6 +371,13 @@ func TestGuideOnlyImportInvalidatesRemoteCoverage(t *testing.T) {
 	if _, err := first.SaveChannel(ctx, c); err != nil {
 		t.Fatal(err)
 	}
+	look := func() {
+		t.Helper()
+		if _, err := second.readGuideEnds(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look()
 	before, err := second.ChannelPage(ctx, ChannelPageQuery{Filter: "missing"})
 	if err != nil || before.Total != 1 {
 		t.Fatal(before, err)
@@ -370,6 +385,7 @@ func TestGuideOnlyImportInvalidatesRemoteCoverage(t *testing.T) {
 	if _, err = first.ImportSource(ctx, Source{ID: "epg", Name: "Guide", Guide: xmltvFixture(3, "a")}); err != nil {
 		t.Fatal(err)
 	}
+	look()
 	after, err := second.ChannelPage(ctx, ChannelPageQuery{Filter: "missing"})
 	if err != nil || after.Total != 0 {
 		t.Fatal(after, err)
@@ -403,40 +419,165 @@ func TestChannelPageOffMatchesDisabled(t *testing.T) {
 	}
 }
 
-// A cold virtual guide may be building when Jellyfin asks for the lineup.
-// A viewer still gets the IPTV channels whose airing policy can be checked.
+// A cold virtual guide may be building when any client (a Plex DVR refresh
+// right after a channel is added, a paged Jellyfin listing, Vela's channel
+// list) asks for the lineup. The lineup never waits for it. Until the schedule
+// shows what is airing, the channel is hidden from every viewer a restriction
+// could hide it from (rating, library, their own title rules, a PIN on some
+// of its titles) and shown at once to everyone else. A rating limit reads the
+// channel's schedule rating bound from its saved programming instead, so a
+// viewer whose limit admits every title the channel can air sees it cold and
+// warm alike. The build starts either way.
 func TestAllowedChannelsSkipsColdVirtualGuide(t *testing.T) {
-	ctx := core.WithLiveApp(t.Context(), "jellyfin")
-	s := testService(t, Options{Now: func() time.Time { return guideTestNow }})
-	guide := strings.ReplaceAll(xmltvFixture(3, "a=A"), "</programme>", "<rating><value>G</value></rating></programme>")
-	if _, err := s.ImportSource(ctx, Source{ID: "src", Name: "IPTV", Playlist: m3uFixture("a=A"), Guide: guide}); err != nil {
-		t.Fatal(err)
+	const (
+		openID     = 8
+		ratedID    = 7
+		libraryID  = 9
+		filteredID = 10
+		boundID    = 11
+	)
+	viewers := map[string]*core.User{
+		"unrestricted":     {ID: openID},
+		"rating limit":     {ID: ratedID, MaxContentRating: "G"},
+		"limit admits all": {ID: boundID, MaxContentRating: "PG"},
+		"library limit":    {ID: libraryID, AllowedLibraries: []core.LibraryID{core.LibraryShows}},
+		"adult title rule": {ID: filteredID},
 	}
-	virtual := testChannel()
-	if _, err := s.SaveChannel(ctx, virtual); err != nil {
-		t.Fatal(err)
-	}
-	flight := &virtualGuideFlight{done: make(chan struct{})}
-	s.virtualGuide.mu.Lock()
-	delete(s.virtualGuide.entries, virtual.ID)
-	s.virtualGuide.inflight = map[string]*virtualGuideFlight{virtual.ID: flight}
-	s.virtualGuide.mu.Unlock()
-	defer func() {
-		s.virtualGuide.mu.Lock()
-		delete(s.virtualGuide.inflight, virtual.ID)
-		close(flight.done)
-		s.virtualGuide.mu.Unlock()
-	}()
+	for _, app := range []string{"plex", "jellyfin", "vela"} {
+		t.Run(app, func(t *testing.T) {
+			ctx := core.WithLiveApp(t.Context(), app)
+			s := testService(t, Options{
+				Now:              func() time.Time { return guideTestNow },
+				Allowed:          func(context.Context, *core.User, *core.Title) bool { return true },
+				TitlesRestricted: func(u *core.User) bool { return u.ID == filteredID },
+			})
+			list := func(u *core.User) map[string]bool {
+				t.Helper()
+				var channels []Channel
+				var err error
+				if app == "vela" {
+					channels, err = s.VelaChannels(ctx, u, nil)
+				} else {
+					channels, err = s.AllowedChannels(ctx, u)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := map[string]bool{}
+				for _, c := range channels {
+					out[c.ID] = true
+				}
+				return out
+			}
+			guide := strings.ReplaceAll(xmltvFixture(3, "a=A"), "</programme>", "<rating><value>G</value></rating></programme>")
+			if _, err := s.ImportSource(ctx, Source{ID: "src", Name: "IPTV", Playlist: m3uFixture("a=A"), Guide: guide}); err != nil {
+				t.Fatal(err)
+			}
+			virtual := testChannel()
+			pinned := testChannel()
+			pinned.ID, pinned.Number, pinned.Name = "pinned", "2", "Late channel"
+			pinned.PINLockedTitles = []string{"Late film"}
+			for _, c := range []Channel{virtual, pinned} {
+				if _, err := s.SaveChannel(ctx, c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			iptv := ""
+			for id := range list(viewers["unrestricted"]) {
+				if id != virtual.ID && id != pinned.ID {
+					iptv = id
+				}
+			}
+			// Listing the lineup above started both channels' builds. Let them
+			// finish before the guide is made cold: one publishing afterwards
+			// would warm its channel again, with a current schedule.
+			flight := &virtualGuideFlight{done: make(chan struct{})}
+			for {
+				s.waitVirtualGuideInflight()
+				s.virtualGuide.mu.Lock()
+				if len(s.virtualGuide.inflight) == 0 {
+					break
+				}
+				s.virtualGuide.mu.Unlock()
+			}
+			delete(s.virtualGuide.entries, virtual.ID)
+			delete(s.virtualGuide.entries, pinned.ID)
+			s.virtualGuide.inflight = map[string]*virtualGuideFlight{virtual.ID: flight, pinned.ID: flight}
+			clear(s.virtualGuide.channelDemand)
+			s.virtualGuide.ratingBounds = nil
+			s.virtualGuide.mu.Unlock()
+			released := false
+			release := func() {
+				if released {
+					return
+				}
+				released = true
+				s.virtualGuide.mu.Lock()
+				delete(s.virtualGuide.inflight, virtual.ID)
+				delete(s.virtualGuide.inflight, pinned.ID)
+				close(flight.done)
+				s.virtualGuide.mu.Unlock()
+			}
+			defer release()
 
-	viewer := &core.User{ID: 7, MaxContentRating: "G"}
-	channels, err := s.AllowedChannels(ctx, viewer)
-	if err != nil || len(channels) != 1 || channels[0].GuideID != "a" {
-		t.Fatalf("lineup with a virtual guide in flight: %+v, %v", channels, err)
-	}
-	s.virtualGuide.mu.RLock()
-	_, requested := s.virtualGuide.channelDemand[virtual.ID]
-	s.virtualGuide.mu.RUnlock()
-	if !requested {
-		t.Fatal("cold virtual guide was not requested")
+			// The bound takes the rating of every title the channels can air.
+			// Without an age limit nothing reads it.
+			for name, u := range viewers {
+				if u.MaxContentRating != "" {
+					continue
+				}
+				list(u)
+				if _, err := s.PermittedChannels(ctx, u, []string{virtual.ID}); err != nil {
+					t.Fatal(err)
+				}
+				s.virtualGuide.mu.RLock()
+				bounds := s.virtualGuide.ratingBounds
+				s.virtualGuide.mu.RUnlock()
+				if bounds != nil {
+					t.Fatalf("%s: the ratings of the channels' titles were read", name)
+				}
+			}
+			for name, u := range viewers {
+				got := list(u)
+				if iptv == "" || !got[iptv] {
+					t.Fatalf("%s: IPTV channel missing while a virtual guide builds: %v", name, got)
+				}
+				if got[pinned.ID] {
+					t.Fatalf("%s: cold channel with PIN-locked titles listed: %v", name, got)
+				}
+				if want := name == "unrestricted" || name == "limit admits all"; got[virtual.ID] != want {
+					t.Fatalf("%s: cold virtual channel listed = %v, want %v", name, got[virtual.ID], want)
+				}
+				permitted, err := s.PermittedChannels(ctx, u, []string{virtual.ID, pinned.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := permitted[pinned.ID]; ok {
+					t.Fatalf("%s: cold PIN-locked channel permitted", name)
+				}
+				if _, ok := permitted[virtual.ID]; ok != (name == "unrestricted" || name == "limit admits all") {
+					t.Fatalf("%s: cold virtual channel permitted = %v", name, ok)
+				}
+			}
+			s.virtualGuide.mu.RLock()
+			_, requested := s.virtualGuide.channelDemand[virtual.ID]
+			_, pinnedRequested := s.virtualGuide.channelDemand[pinned.ID]
+			s.virtualGuide.mu.RUnlock()
+			if !requested || !pinnedRequested {
+				t.Fatal("cold virtual guides were not requested")
+			}
+
+			// Once the schedules show what is airing, the same viewers see
+			// both channels again: nothing airing now is restricted.
+			release()
+			if err := s.refreshVirtualGuide(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"unrestricted", "limit admits all", "library limit", "adult title rule"} {
+				if got := list(viewers[name]); !got[virtual.ID] || !got[pinned.ID] {
+					t.Fatalf("%s: warm lineup %v", name, got)
+				}
+			}
+		})
 	}
 }

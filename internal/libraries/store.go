@@ -13,24 +13,27 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
-const libraryCols = `sources, id, key, name, source, media_type, plugin_id, kind_key, collection_id, rules, visibility_default, tabs, card_shape, quality_profile, present, present_overrides, sort, hidden, created_at, updated_at, metadata_source`
+const libraryCols = `sources, id, key, name, source, media_type, plugin_id, kind_key, collection_id, rules, visibility_default, tabs, card_shape, quality_profile, present, present_overrides, sort, hidden, created_at, updated_at, metadata_source, show_specials`
 
 type scanner interface{ Scan(...any) error }
 
-func scanLibrary(sc scanner) (core.Library, error) {
+func (s *Service) scanLibrary(sc scanner) (core.Library, error) {
 	var lib core.Library
 	var id, sort, created, updated int64
 	var source, mediaType, rulesJSON, visDefault, tabsJSON, presentJSON, overridesJSON string
 	var hidden int
+	var showSpecials sql.NullInt64
 	var sourcesJSON string
 	if err := sc.Scan(&sourcesJSON, &id, &lib.Key, &lib.Name, &source, &mediaType, &lib.PluginID, &lib.KindKey,
-		&lib.CollectionID, &rulesJSON, &visDefault, &tabsJSON, &lib.CardShape, &lib.QualityProfile, &presentJSON, &overridesJSON, &sort, &hidden, &created, &updated, &lib.MetadataSource); err != nil {
+		&lib.CollectionID, &rulesJSON, &visDefault, &tabsJSON, &lib.CardShape, &lib.QualityProfile, &presentJSON, &overridesJSON, &sort, &hidden, &created, &updated, &lib.MetadataSource, &showSpecials); err != nil {
 		return core.Library{}, err
 	}
 	lib.ID = core.LibraryID(id)
 	lib.Source = core.LibrarySource(source)
 	lib.MediaType = core.MediaType(core.NormalizeRuleMediaType(mediaType))
 	lib.VisibilityDefault = visDefault
+	lib.ShowSpecialsSet = lib.SupportsSeasonRules() && showSpecials.Valid
+	lib.ShowSpecials = lib.SupportsSeasonRules() && ((!showSpecials.Valid && s.showSpecialsDefault) || showSpecials.Int64 != 0)
 	lib.Sort = int(sort)
 	lib.Hidden = hidden != 0
 	if created > 0 {
@@ -119,7 +122,8 @@ func (s *Service) insert(ctx context.Context, tx *sql.Tx, lib core.Library) (cor
 	}
 	sourceData, _ := json.Marshal(defaultSources(lib))
 	lib.Sources = defaultSources(lib)
-	_, err = tx.ExecContext(ctx, `INSERT INTO libraries(`+libraryCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	lib.ShowSpecials = lib.SupportsSeasonRules() && s.showSpecialsDefault
+	_, err = tx.ExecContext(ctx, `INSERT INTO libraries(`+libraryCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
 		string(sourceData), int64(lib.ID), lib.Key, lib.Name, string(lib.Source), string(lib.MediaType), lib.PluginID, lib.KindKey,
 		lib.CollectionID, rulesJSON, lib.VisibilityDefault, tabsJSON, lib.CardShape, lib.QualityProfile, string(presentJSON), overridesJSON, lib.Sort, hidden, lib.CreatedAt.Unix(), lib.UpdatedAt.Unix(), lib.MetadataSource)
 	if err != nil {

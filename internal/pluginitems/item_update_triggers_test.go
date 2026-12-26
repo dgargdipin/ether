@@ -128,16 +128,9 @@ func TestSQLiteReleaseSecondMembersMatchRebuildAfterUpgrade(t *testing.T) {
 	}
 	t.Cleanup(func() { s.Close() })
 
-	const pluginID = "test.sqlite-release-metadata"
+	const pluginID, libraryID = "test.sqlite-release-metadata", 86
 	decl := sampleBookDecl()
-	if _, err := s.UpsertKind(ctx, pluginID, 86, decl, false); err != nil {
-		t.Fatal(err)
-	}
-	var items []core.KindItem
-	for _, id := range []string{"stale", "direct", "release", "batch-a", "batch-b"} {
-		items = append(items, core.KindItem{ID: id, Level: "series", Title: id, Year: 2024, Released: 1704067200})
-	}
-	if _, err := s.UpsertItems(ctx, pluginID, decl.Key, items); err != nil {
+	if _, err := s.UpsertKind(ctx, pluginID, libraryID, decl, false); err != nil {
 		t.Fatal(err)
 	}
 	ref := func(id string) core.ItemRef { return core.NewItemRef(pluginID, decl.Key, id) }
@@ -147,6 +140,16 @@ func TestSQLiteReleaseSecondMembersMatchRebuildAfterUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Seed the old schema with the columns available before the browse projection.
+	var items []core.KindItem
+	for n, id := range []string{"stale", "direct", "release", "batch-a", "batch-b"} {
+		item := core.KindItem{ID: id, Level: "series", Title: id, Year: 2024, Released: 1704067200}
+		exec(`INSERT INTO plugin_items(item_ref,seq,plugin_id,kind_key,library_id,external_id,level,title,sort_title,
+			year,released,added_at,updated_at,seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,1,1)`,
+			ref(id), n+1, pluginID, decl.Key, libraryID, item.ID, item.Level, item.Title, item.Title, item.Year, item.Released)
+		items = append(items, item)
+	}
+	exec(`UPDATE plugin_items_seq SET next=? WHERE id=1`, len(items)+1)
 	// Recreate the stale metadata a pre-upgrade year and added-time edit left.
 	exec(`UPDATE plugin_items SET year=2025,added_at=2 WHERE item_ref=?`, ref("stale"))
 	exec(`UPDATE plugin_facet_number_member SET year=2024,added_at=1 WHERE item_ref=? AND kind='release-second'`, ref("stale"))

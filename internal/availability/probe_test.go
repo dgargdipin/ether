@@ -18,7 +18,7 @@ func (x *fixture) cycleFor(t *testing.T, d time.Duration) {
 	}
 }
 
-func TestPlayableDiscoveryIgnoresPreviouslyScheduledTitleSearches(t *testing.T) {
+func TestPlayableDiscoveryDoesNotSearchForTitles(t *testing.T) {
 	x := setup(t)
 	ctx := t.Context()
 	x.c.Availability.Mode = config.ModePlayable
@@ -31,14 +31,6 @@ func TestPlayableDiscoveryIgnoresPreviouslyScheduledTitleSearches(t *testing.T) 
 	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
 		t.Fatal("playable discovery searched for a title")
 		return nil, nil
-	}
-	gp := x.s.currentGatePolicy()
-	for _, title := range []core.Title{movie, episode} {
-		_, err := x.s.db.ExecContext(ctx, `INSERT INTO availability_title_checks(rating_key,kind,next_check,anchor_ts,gate_policy) VALUES(?,?,?,?,?)`,
-			int64(title.Key), string(title.Type), x.now.Unix(), title.Released.Unix(), gp)
-		if err != nil {
-			t.Fatal(err)
-		}
 	}
 	if _, err := x.s.PagingFilter(ctx, core.Filter{Type: core.TypeMovie}); err != nil {
 		t.Fatal(err)

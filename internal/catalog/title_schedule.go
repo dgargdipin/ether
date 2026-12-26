@@ -209,7 +209,7 @@ func (c *Catalog) TitleShowSchedule(ctx context.Context, show core.RatingKey, si
 
 	// RefreshSchedule skips settled shows; a drawer must still see the
 	// newest season of one nobody follows, so mirror it once if missing.
-	if err := c.RefreshSchedule(ctx, show); err != nil && ctx.Err() != nil {
+	if _, err := c.RefreshSchedule(ctx, show); err != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	out := &ShowSchedule{}

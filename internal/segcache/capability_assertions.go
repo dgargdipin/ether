@@ -9,5 +9,6 @@ var (
 	_ core.ReleaseSizeSource  = (*Cache)(nil)
 	_ core.CachePlayRecorder  = (*Cache)(nil)
 	_ core.SegmentCacheLimit  = (*Cache)(nil)
+	_ core.SegmentCacheRoom   = (*Cache)(nil)
 	_ core.SegmentPartsWriter = (*Cache)(nil)
 )

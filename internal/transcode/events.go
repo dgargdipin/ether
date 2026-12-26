@@ -17,10 +17,10 @@ func (s *Session) emitTranscodeFallback(fromHWAccel, toEncoder, reason string) {
 }
 
 func (m *Manager) emitTranscodeFallback(sessionID, fromHWAccel, toEncoder, reason string) {
-	m.publishTranscodeFallback(sessionID, fromHWAccel, toEncoder, "", reason)
+	m.publishTranscodeFallback(sessionID, fromHWAccel, toEncoder, "", reason, fallbackDiagnostics{})
 }
 
-func (m *Manager) publishTranscodeFallback(sessionID, fromHWAccel, toEncoder, toHWAccel, reason string) {
+func (m *Manager) publishTranscodeFallback(sessionID, fromHWAccel, toEncoder, toHWAccel, reason string, diag fallbackDiagnostics) {
 	if m == nil || m.opts.events == nil {
 		return
 	}
@@ -43,6 +43,9 @@ func (m *Manager) publishTranscodeFallback(sessionID, fromHWAccel, toEncoder, to
 			ToHWAccel:        toHWAccel,
 			Reason:           reason,
 			ActiveTranscodes: active,
+			SourceVideo:      diag.sourceVideo,
+			FFmpegArgs:       diag.ffmpegArgs,
+			FFmpegError:      diag.ffmpegError,
 		},
 		events.WithCorrelation(events.Correlation{SessionID: sessionID}),
 	)

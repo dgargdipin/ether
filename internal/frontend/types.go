@@ -1,12 +1,18 @@
 package frontend
 
-import "github.com/braedonsaunders/ether/internal/core"
+import (
+	"context"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
 
 // Protocol adapters use these aliases to exchange host values without importing
 // domain packages directly. Their implementations remain owned by core.
 type Viewer = core.Viewer
 type Device = core.Device
 type Title = core.Title
+type KindTitlePresentation = core.KindTitlePresentation
 type Collection = core.Collection
 type Person = core.Person
 type RatingKey = core.RatingKey
@@ -90,6 +96,50 @@ type HomeSituation = core.HomeSituation
 // observe and render them through these aliases.
 type PlaySession = core.PlaySession
 
+// SessionLivenessStopped identifies a playback session that is no longer reusable.
+const SessionLivenessStopped = core.SessionLivenessStopped
+
+// SessionLivenessAway identifies a paused session with no viewer action for AwaySessionThreshold.
+const SessionLivenessAway = core.SessionLivenessAway
+
+// AwaySessionThreshold is the idle-pause duration after which a session becomes "away".
+const AwaySessionThreshold = core.AwaySessionThreshold
+
+// AwayResourceReleaser stops encoders and releases buffered media for an away session.
+type AwayResourceReleaser = core.AwayResourceReleaser
+
+// PausedSessionAway reports whether a paused session has had no viewer action for AwaySessionThreshold.
+func PausedSessionAway(state string, lastActionAt, now time.Time) bool {
+	return core.PausedSessionAway(state, lastActionAt, now)
+}
+
+// SessionVisible reports whether ps belongs in protocol session lists.
+func SessionVisible(ps *PlaySession) bool { return core.SessionVisible(ps) }
+
+// IsChannelInput reports whether a client ID is an own channel reading the film it airs.
+func IsChannelInput(clientID string) bool { return core.IsChannelInput(clientID) }
+
+// SessionPaused reports whether ps is explicitly paused (and not yet away).
+func SessionPaused(ps *PlaySession) bool { return core.SessionPaused(ps) }
+
+// ViewerReportIsAction distinguishes a viewer control action or advancing playhead from a paused heartbeat.
+func ViewerReportIsAction(prevState string, hasPrevPos bool, prevPos time.Duration, newState string, newPos time.Duration, explicitAction bool) bool {
+	return core.ViewerReportIsAction(prevState, hasPrevPos, prevPos, newState, newPos, explicitAction)
+}
+
+// EffectivePauseRetention returns the paused-stream limit under the shared core
+// liveness rule (configured duration, defaulting to 30m, floored at the
+// abandoned-session window).
+func EffectivePauseRetention(configured time.Duration) time.Duration {
+	return core.EffectivePauseRetention(configured, core.AbandonedSessionTimeout)
+}
+
+// PausedPastRetention reports whether an unbroken pause starting at pausedAt
+// has passed retention at now under the shared core liveness rule.
+func PausedPastRetention(pausedAt, now time.Time, retention time.Duration) bool {
+	return core.PausedPastRetention(pausedAt, now, retention)
+}
+
 // PlaybackSourceRevision identifies the active source file for reuse of
 // derived media after the host admits another play.
 func PlaybackSourceRevision(s *PlaySession) string {
@@ -122,6 +172,8 @@ const (
 	DecisionDirectPlay = core.DecisionDirectPlay
 	DecisionRemux      = core.DecisionRemux
 	DecisionTranscode  = core.DecisionTranscode
+
+	MP4InterleaveRemuxReason = core.MP4InterleaveRemuxReason
 )
 
 func IsLastViewedSort(raw string) bool { return core.IsLastViewedSort(raw) }
@@ -185,6 +237,7 @@ const (
 	SortIndex              = core.SortIndex
 	SortRandom             = core.SortRandom
 	SortUpdated            = core.SortUpdated
+	SortContentRating      = core.SortContentRating
 	SortYear               = core.SortYear
 )
 
@@ -270,4 +323,35 @@ type VersionIneligibleError = core.VersionIneligibleError
 // OutputGeometry returns the encoded square-pixel size at the height cap.
 func OutputGeometry(video *StreamInfo, maxHeight int) (int, int) {
 	return core.VideoOutputGeometry(video, maxHeight)
+}
+
+// WithMovieResumeCutoff applies the client's movie recency window to watch reads.
+func WithMovieResumeCutoff(ctx context.Context, since time.Time) context.Context {
+	return core.WithMovieResumeCutoff(ctx, since)
+}
+
+// WithCollectionRowPresentedMovies applies the frontend's movie presentation
+// when filtering an edited row.
+func WithCollectionRowPresentedMovies(ctx context.Context, keys map[RatingKey]bool) context.Context {
+	return core.WithCollectionRowPresentedMovies(ctx, keys)
+}
+
+func WithTitleTrackDetail(ctx context.Context, key RatingKey) context.Context {
+	return core.WithTitleTrackDetail(ctx, key)
+}
+
+func IsTitleTrackDetail(ctx context.Context, key RatingKey) bool {
+	return core.IsTitleTrackDetail(ctx, key)
+}
+
+func WithVersionPicker(ctx context.Context, key RatingKey) context.Context {
+	return core.WithVersionPicker(ctx, key)
+}
+
+func IsVersionPicker(ctx context.Context, key RatingKey) bool {
+	return core.IsVersionPicker(ctx, key)
+}
+
+func WithCachedTitleTracks(ctx context.Context, key RatingKey) context.Context {
+	return core.WithCachedTitleTracks(ctx, key)
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http/httptest"
@@ -66,6 +65,10 @@ func plansRestrictedSteps(base []perfharness.Step) []perfharness.Step {
 		"shows all titleSort p1":  4,
 		"shows allLeaves p1":      6,
 		"show children":           2,
+		// The restricted label filter on a deep key-ordered episode
+		// window and on the season count (gate run 50449805835).
+		"shows allLeaves deep": 0,
+		"shows all type=3 p1":  0,
 	}
 	var out []perfharness.Step
 	for _, st := range base {
@@ -144,8 +147,24 @@ const plansFullMirror = 1_300_000
 // household of a few heavy viewers.
 const plansHousehold = 200_000
 
-// plansWatched are the tables a plan must never read whole.
-var plansWatched = regexp.MustCompile(`^(catalog_(titles|credits|genres|keywords|studios|countries|alt_titles|genre_pairs|person_names|people|crowd|home_release|home_release_dates|release_names|studio_names)|state_(watch|history|history_events|history_rank|playlist_items))$`)
+// plansCatalogueTables grow with the library: the catalogue and every table
+// holding a row per title, credit, search posting, plugin item, collection
+// member or local file. The route sweep's 1x and 10x fixtures grow each of
+// them about tenfold.
+var plansCatalogueTables = regexp.MustCompile(`^(catalog_\w+|collections_(members|title_refs|specs|release_projection|release_totals)|network_index_(counts|facets|links|members)|plugin_(items|item_art|item_fields|projected_text_facts|title_genres|facet_number_member)|libraries_catalogue_members|local_(files|file_episodes|file_parts|file_plex_releases)|plex_release_parts|plex_shelf_members|frontend_compact_ids)$`)
+
+// plansFixed are tables of those families whose size does not follow the
+// library or the history: per-facet totals, revisions, progress markers,
+// commit queues and each viewer's few playlists.
+var plansFixed = regexp.MustCompile(`(tally|^catalog_meta|_revision$|_progress$|_pending$|_generations?$|_state$|^catalog_browsable_counts$|^catalog_step_aside_versions$|^catalog_person_search_fold$|^state_playlists$)`)
+
+// plansHistoryTables grow with each viewer's history and lists.
+var plansHistoryTables = regexp.MustCompile(`^(state_\w+|favorites_items|personalize_recommendation_(days|starts|titles))$`)
+
+// plansWatched reports a table a plan must never read whole.
+func plansWatched(table string) bool {
+	return (plansCatalogueTables.MatchString(table) || plansHistoryTables.MatchString(table)) && !plansFixed.MatchString(table)
+}
 
 type planTracedStmt struct {
 	sites map[string]bool
@@ -174,6 +193,7 @@ func TestPostgresHotPlans(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Close()
 	db, err := store.Open(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +225,17 @@ func TestPostgresHotPlans(t *testing.T) {
 	defer perfGatePostgres(t, ctx, dir, "plans", pgURL)()
 	pg, schema := plansConn(t, dir)
 	defer pg.Close()
+	// A server that has synced has a row here for every series whose episodes ever
+	// changed. The generated library has only the table's own, and one row, however
+	// often it is multiplied below, is read as a whole.
+	for _, q := range []string{
+		`INSERT INTO catalog_show_version(key,version) SELECT key,1 FROM catalog_titles WHERE type='show' ON CONFLICT(key) DO NOTHING`,
+		`ANALYZE catalog_show_version`,
+	} {
+		if _, err := pg.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	batchDiscover := map[string]int{
 		"movies all titleSort p1": 4,
@@ -217,16 +248,23 @@ func TestPostgresHotPlans(t *testing.T) {
 	// home-release gate adds its own predicates to listings and rows.
 	byTag := map[string]perfharness.TraceRecord{}
 	for _, mode := range []string{config.ModePlayable, config.ModeDigital} {
-		if err := cfg.Update(func(c *config.Config) error {
-			c.Availability.Mode = mode
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
 		trace := filepath.Join(dir, "trace-"+mode+".jsonl")
 		t.Setenv(PerfTraceEnv, trace)
 		a, err := New(ctx, Options{DataDir: dir, Logger: slog.New(slog.DiscardHandler)})
 		if err != nil {
+			t.Fatal(err)
+		}
+		// Use the app's attached config store. The seed config still has the
+		// SQLite settings and saving it would undo the PostgreSQL cutover.
+		if store.DialectOf(a.db) != store.Postgres {
+			a.Close()
+			t.Fatal("hot plan replay must run on PostgreSQL")
+		}
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.Availability.Mode = mode
+			return nil
+		}); err != nil {
+			a.Close()
 			t.Fatal(err)
 		}
 		server := httptest.NewServer(a.Handler())
@@ -281,6 +319,7 @@ func TestPostgresHotPlans(t *testing.T) {
 			continue
 		}
 		for _, st := range rec.Statements {
+			st.SQL = strings.ReplaceAll(st.SQL, store.GiveWayCondition(store.SQLite), store.GiveWayCondition(store.Postgres))
 			e := stmts[st.SQL]
 			if e == nil {
 				e = &planTracedStmt{sites: map[string]bool{}, steps: map[string]bool{}}
@@ -295,13 +334,20 @@ func TestPostgresHotPlans(t *testing.T) {
 	}
 	keys := make([]string, 0, len(stmts))
 	for q := range stmts {
+		if strings.HasPrefix(strings.TrimSpace(q), store.SQLiteOnly) {
+			continue
+		}
+		upper := strings.ToUpper(strings.TrimSpace(q))
+		if !strings.HasPrefix(upper, "SELECT") && !strings.HasPrefix(upper, "WITH") {
+			continue
+		}
 		keys = append(keys, q)
 	}
 	sort.Strings(keys)
 	// Two statistics states: as ANALYZE leaves this small library (a
 	// catalogue small next to a heavy viewer's history, where PostgreSQL
 	// hashes a whole catalogue subquery), and scaled to a full mirror.
-	checked, skipped := 0, 0
+	checked := 0
 	fullMirrorPlans := map[string][]string{}
 	for _, state := range []string{"analysed", "full mirror"} {
 		if state == "full mirror" {
@@ -310,10 +356,8 @@ func TestPostgresHotPlans(t *testing.T) {
 		for _, q := range keys {
 			plan, err := plansExplain(ctx, pg, schema, q)
 			if err != nil {
-				if state == "analysed" {
-					skipped++
-					t.Logf("not checked (%v): %.120s", err, q)
-				}
+				e := stmts[q]
+				t.Errorf("PostgreSQL could not explain hot statement (statistics %s): %v\n  steps: %s\n  sites: %s\n  sql: %s", state, err, keysOf(e.steps), keysOf(e.sites), q)
 				continue
 			}
 			if state == "full mirror" {
@@ -326,7 +370,7 @@ func TestPostgresHotPlans(t *testing.T) {
 			}
 		}
 	}
-	plansCheckCatalog598(t, stmts, fullMirrorPlans)
+	plansCheckCatalog598(t, pg, stmts, fullMirrorPlans)
 	covered := map[string]bool{}
 	for _, e := range stmts {
 		for site := range e.sites {
@@ -334,14 +378,14 @@ func TestPostgresHotPlans(t *testing.T) {
 		}
 	}
 	t.Logf("call sites covered: %s", keysOf(covered))
-	t.Logf("checked %d statements of %d steps' requests, %d not explainable", checked, len(byTag), skipped)
+	t.Logf("checked %d plans across %d steps' requests", checked, len(byTag))
 }
 
 // plansCheckCatalog598 asserts plan properties (index use and no sequential
 // scan or whole-table hash on catalog_titles) for the three #598 paths:
 // restricted artwork lookup, episode release join and count, and metadata
 // detail batch. It checks plans only — never query counts or timings.
-func plansCheckCatalog598(t *testing.T, stmts map[string]*planTracedStmt, plans map[string][]string) {
+func plansCheckCatalog598(t *testing.T, pg *sql.DB, stmts map[string]*planTracedStmt, plans map[string][]string) {
 	t.Helper()
 	tracedSteps := map[string]bool{}
 	for _, e := range stmts {
@@ -362,9 +406,30 @@ func plansCheckCatalog598(t *testing.T, stmts map[string]*planTracedStmt, plans 
 		}
 	}
 
-	hasShowKeyProbe := func(joined string) bool {
-		return strings.Contains(joined, "key = e.show_key") &&
-			(strings.Contains(joined, "catalog_titles_pkey") || strings.Contains(joined, "catalog_titles_type_key_page"))
+	// The planner can choose any covering index. Check its physical first
+	// column and tie the equality to the parent scan in this term.
+	rows, err := pg.QueryContext(t.Context(), `SELECT idx.relname FROM pg_catalog.pg_index i
+ JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
+ JOIN pg_catalog.pg_am am ON am.oid=idx.relam
+ JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+ WHERE i.indrelid='catalog_titles'::regclass AND am.amname='btree' AND a.attname='key'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	keyIndexes := map[string]bool{}
+	for rows.Next() {
+		var index string
+		if err := rows.Scan(&index); err != nil {
+			t.Fatal(err)
+		}
+		keyIndexes[index] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	hasShowKeyProbe := func(plan string) bool {
+		return plansParentKeySeek(plan, keyIndexes)
 	}
 
 	var artworkChecked, episodeCountChecked, episodeJoinChecked, batchTitlesChecked int
@@ -392,28 +457,32 @@ func plansCheckCatalog598(t *testing.T, stmts map[string]*planTracedStmt, plans 
 		}
 
 		// 2a. Episode release subtraction counts (unaired and availability gate
-		// cutoff): seek a partial episode-release index on e and probe show by
+		// cutoff): seek the episode release range on e and probe show by
 		// key, no Hash Join or Seq Scan on catalog_titles.
-		if strings.HasPrefix(q, "SELECT COUNT(*) FROM catalog_titles e") && strings.Contains(q, "e.released_ts>?") {
+		if ranges := episodeReleaseCountRanges(q); ranges > 0 {
 			episodeCountChecked++
-			if !(strings.Contains(joined, "catalog_titles_episode_release") || strings.Contains(joined, "catalog_titles_episode_recent")) {
-				t.Errorf("episode release count plan missing partial episode release index:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", keysOf(e.steps), q, joined)
+			indexedRanges := 0
+			for _, term := range plansCountTerms.Split(joined, -1) {
+				if !plansEpisodeReleaseSeek(term, false) {
+					continue
+				}
+				indexedRanges++
+				if !hasShowKeyProbe(term) || strings.Contains(term, "Hash Join") || strings.Contains(term, "Seq Scan on catalog_titles") {
+					t.Errorf("episode release subtraction must probe the show by key without hashing or scanning catalog_titles:\n  steps: %s\n  sql: %.400s\n  term:\n%s", keysOf(e.steps), q, term)
+				}
 			}
-			if !hasShowKeyProbe(joined) {
-				t.Errorf("episode release count plan missing indexed show key probe:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", keysOf(e.steps), q, joined)
-			}
-			if strings.Contains(joined, "Hash Join") || strings.Contains(joined, "Seq Scan on catalog_titles") {
-				t.Errorf("episode release count plan hashes or sequentially scans catalog_titles:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", keysOf(e.steps), q, joined)
+			if indexedRanges != ranges {
+				t.Errorf("episode release count plan has %d indexed release ranges, want %d:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", indexedRanges, ranges, keysOf(e.steps), q, joined)
 			}
 		}
 
 		// 2b. Episode release-ordered browse and RecentPage: walk
-		// catalog_titles_episode_release on e and probe show by key, never Hash
+		// catalog_titles_released on e and probe show by key, never Hash
 		// Join, Seq Scan, or full-type catalog_plex_shelf_order on episodes.
 		if strings.Contains(q, "ORDER BY e.released_ts DESC, e.key ASC") || strings.Contains(q, "recent_ep") {
 			episodeJoinChecked++
-			if !strings.Contains(joined, "catalog_titles_episode_release on catalog_titles e") {
-				t.Errorf("episode release page plan missing catalog_titles_episode_release on e:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", keysOf(e.steps), q, joined)
+			if !plansEpisodeReleaseSeek(joined, true) {
+				t.Errorf("episode release page plan missing an ordered release range on e using catalog_titles_released:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", keysOf(e.steps), q, joined)
 			}
 			if !hasShowKeyProbe(joined) {
 				t.Errorf("episode release page plan missing indexed show key probe:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", keysOf(e.steps), q, joined)
@@ -447,6 +516,108 @@ func plansCheckCatalog598(t *testing.T, stmts map[string]*planTracedStmt, plans 
 	}
 	if batchTitlesChecked == 0 {
 		t.Error("metadata detail batch catalog_titles SQL was not plan-checked")
+	}
+}
+
+// episodeReleaseCountRanges counts the release-range subtractions in an
+// episode count statement. Its known term is either the per-show histogram
+// or the maintained library total, so key on the subtractions themselves.
+func episodeReleaseCountRanges(q string) int {
+	if !strings.HasPrefix(q, "SELECT (") {
+		return 0
+	}
+	return len(plansEpisodeCountRange.FindAllStringIndex(q, -1))
+}
+
+var (
+	plansCountTerms           = regexp.MustCompile(`(?m)^  InitPlan .*$`)
+	plansEpisodeCountRange    = regexp.MustCompile(`\(SELECT COUNT\(\*\) FROM catalog_titles e\s+WHERE e\.release_known=1 AND e\.released_ts>\?`)
+	plansEpisodeReleaseIndex  = regexp.MustCompile(`(?m)^[ \t]*(?:->[ \t]+)?Index(?: Only)? Scan using catalog_titles_released on catalog_titles e(?:_\d+)?[ \t].*\n[ \t]+Index Cond: (.+)$`)
+	plansEpisodeReleaseBitmap = regexp.MustCompile(`(?m)^[ \t]*(?:->[ \t]+)?Bitmap Heap Scan on catalog_titles e(?:_\d+)?[ \t].*\n[ \t]+Recheck Cond: .*\n(?:[ \t]+Filter: .*\n)?[ \t]+->[ \t]+Bitmap Index Scan on catalog_titles_released[ \t].*\n[ \t]+Index Cond: (.+)$`)
+	plansShowKeyProbe         = regexp.MustCompile(`(?m)^[ \t]*(?:->[ \t]+)?Index(?: Only)? Scan using (\w+) on catalog_titles episode_parent(?:_\d+)?[ \t].*\n[ \t]+Index Cond: \((?:episode_parent(?:_\d+)?\.)?key = e(?:_\d+)?\.show_key\)$`)
+)
+
+// The replacement release index starts with type, released_ts DESC, key.
+// Require both the episode type and the release cutoff in the same index
+// condition on e. Only a plain index walk supplies the page's order.
+func plansEpisodeReleaseSeek(plan string, ordered bool) bool {
+	cutoff := "released_ts > $"
+	matches := plansEpisodeReleaseIndex.FindAllStringSubmatch(plan, -1)
+	if ordered {
+		cutoff = "released_ts <= $"
+	} else {
+		matches = append(matches, plansEpisodeReleaseBitmap.FindAllStringSubmatch(plan, -1)...)
+	}
+	for _, match := range matches {
+		if strings.Contains(match[1], "(type = 'episode'::text)") && strings.Contains(match[1], cutoff) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPlansEpisodeReleaseSeek(t *testing.T) {
+	const ordered = `  ->  Index Scan using catalog_titles_released on catalog_titles e  (cost=0.30..63.07 rows=22 width=16)
+        Index Cond: ((type = 'episode'::text) AND (released_ts <= $1) AND (adult = 0))`
+	const bitmap = `  ->  Bitmap Heap Scan on catalog_titles e  (cost=5.09..43.61 rows=7 width=0)
+        Recheck Cond: ((type = 'episode'::text) AND (released_ts > $2))
+        ->  Bitmap Index Scan on catalog_titles_released  (cost=0.00..5.09 rows=45 width=0)
+              Index Cond: ((type = 'episode'::text) AND (released_ts > $2))`
+	for _, test := range []struct {
+		name  string
+		plan  string
+		count bool
+		page  bool
+	}{
+		{name: "ordered episode page", plan: ordered, page: true},
+		{name: "index-only episode page", plan: strings.Replace(ordered, "Index Scan", "Index Only Scan", 1), page: true},
+		{name: "episode bitmap count", plan: bitmap, count: true},
+		{name: "episode index count", plan: strings.Replace(ordered, "released_ts <=", "released_ts >", 1), count: true},
+		{name: "other bitmap alias", plan: strings.Replace(bitmap, "catalog_titles e", "catalog_titles t_1", 1)},
+		{name: "other page alias", plan: strings.Replace(ordered, "catalog_titles e", "catalog_titles t_1", 1)},
+		{name: "show type", plan: strings.ReplaceAll(bitmap, "'episode'", "'show'")},
+		{name: "date only in heap recheck", plan: strings.Replace(bitmap, "Index Cond: ((type = 'episode'::text) AND (released_ts > $2))", "Index Cond: (type = 'episode'::text)", 1)},
+		{name: "page cutoff only a filter", plan: strings.Replace(ordered, "Index Cond:", "Filter:", 1)},
+		{name: "bitmap is unordered", plan: strings.ReplaceAll(bitmap, "released_ts >", "released_ts <=")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := plansEpisodeReleaseSeek(test.plan, false); got != test.count {
+				t.Errorf("count seek = %t, want %t", got, test.count)
+			}
+			if got := plansEpisodeReleaseSeek(test.plan, true); got != test.page {
+				t.Errorf("ordered seek = %t, want %t", got, test.page)
+			}
+		})
+	}
+}
+
+func plansParentKeySeek(plan string, keyIndexes map[string]bool) bool {
+	for _, match := range plansShowKeyProbe.FindAllStringSubmatch(plan, -1) {
+		if keyIndexes[match[1]] {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPlansParentKeySeek(t *testing.T) {
+	indexes := map[string]bool{"covering": true}
+	const scan = "  ->  Index Scan using covering on catalog_titles episode_parent  (cost=0.3..8.32 rows=1 width=1147)"
+	const cond = "\n        Index Cond: (key = e.show_key)"
+	for _, plan := range []string{scan + cond, strings.Replace(scan, "Index Scan", "Index Only Scan", 1) + cond} {
+		if !plansParentKeySeek(plan, indexes) {
+			t.Errorf("missed a keyed parent lookup: %s", plan)
+		}
+	}
+	for _, plan := range []string{
+		strings.Replace(scan, "covering", "rating_first", 1) + cond,
+		strings.Replace(scan, "episode_parent", "e", 1) + cond,
+		scan + "\n        Filter: (key = e.show_key)",
+		scan + "\n        ->  Index Scan using other on another_table" + cond,
+	} {
+		if plansParentKeySeek(plan, indexes) {
+			t.Errorf("accepted unrelated scan or condition: %s", plan)
+		}
 	}
 }
 
@@ -517,9 +688,10 @@ func plansSeedStatistics(t *testing.T, ctx context.Context, db *sql.DB, s perfha
 		}
 		var factor float64
 		switch {
-		case strings.HasPrefix(table, "catalog_") && !strings.Contains(table, "tally") && !strings.HasPrefix(table, "catalog_meta"):
+		case strings.HasPrefix(table, "catalog_") && !strings.Contains(table, "tally") && !strings.HasPrefix(table, "catalog_meta"),
+			plansCatalogueTables.MatchString(table) && !plansFixed.MatchString(table):
 			factor = catalogue
-		case strings.HasPrefix(table, "state_"):
+		case strings.HasPrefix(table, "state_"), plansHistoryTables.MatchString(table) && !plansFixed.MatchString(table):
 			factor = history
 		default:
 			continue
@@ -543,13 +715,6 @@ func plansSeedStatistics(t *testing.T, ctx context.Context, db *sql.DB, s perfha
 // on PostgreSQL 14 (EXPLAIN (GENERIC_PLAN) needs 16): no parameter value
 // steers it.
 func plansExplain(ctx context.Context, db *sql.DB, schema, q string) ([]string, error) {
-	if strings.HasPrefix(q, store.SQLiteOnly) {
-		return nil, fmt.Errorf("SQLite-only statement")
-	}
-	upper := strings.ToUpper(strings.TrimSpace(q))
-	if !(strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH")) {
-		return nil, fmt.Errorf("not a read")
-	}
 	bound, n := store.Rebind(q)
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -643,7 +808,7 @@ func plansIssues(plan []string, atScale bool) []string {
 			inHashed = ""
 		}
 		m := plansNode.FindStringSubmatch(l)
-		if m == nil || !plansWatched.MatchString(m[3]) || plansEmpty[m[3]] {
+		if m == nil || !plansWatched(m[3]) || plansEmpty[m[3]] {
 			continue
 		}
 		node, table := strings.TrimSpace(m[2]), m[3]

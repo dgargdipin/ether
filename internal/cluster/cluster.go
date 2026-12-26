@@ -13,6 +13,7 @@ package cluster
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"sort"
@@ -38,6 +39,8 @@ const (
 	// have been missed, so caches that rely on bus invalidations should drop
 	// everything.
 	TopicResync = "bus:resync"
+	// TopicDisconnected is delivered locally when the LISTEN connection drops.
+	TopicDisconnected = "bus:disconnected"
 )
 
 // MaxPayload is the largest event payload Publish accepts. PostgreSQL
@@ -59,7 +62,14 @@ var (
 
 // Caps are a node's capabilities.
 type Caps struct {
-	Diagnostics *Diagnostics `json:"diagnostics,omitempty"`
+	LiveTVPlacement  bool `json:"liveTVPlacement,omitempty"`
+	LiveTVRecordings int  `json:"liveTVRecordings,omitempty"`
+	LiveTVWorker     bool `json:"liveTVWorker,omitempty"`
+	LiveTVSessions   int  `json:"liveTVSessions,omitempty"`
+	// LiveTVWaiting reports a node that should serve Live TV but cannot yet
+	// take the placement lock because another node still holds it.
+	LiveTVWaiting bool         `json:"liveTVWaiting,omitempty"`
+	Diagnostics   *Diagnostics `json:"diagnostics,omitempty"`
 	// Roles describes configured responsibilities. Empty means full server.
 	// Local.Roles is the sole source of truth for locally published roles.
 	Roles config.NodeRoles `json:"roles,omitempty"`
@@ -72,6 +82,12 @@ type Caps struct {
 	// empty or "none" for software only.
 	HWAccel         string         `json:"hwAccel,omitempty"`
 	HardwareDevices []core.HWAccel `json:"hardwareDevices,omitempty"`
+	// AcceptRemoteTranscodes reports whether this full-server node is opted in
+	// to accept video transcodes from other cluster nodes.
+	AcceptRemoteTranscodes bool `json:"acceptRemoteTranscodes,omitempty"`
+	// HardwareEncoderWorking reports whether this node currently has a detected,
+	// working hardware encoder available for video transcoding.
+	HardwareEncoderWorking bool `json:"hardwareEncoderWorking,omitempty"`
 	// Weight is the node's share weight for account-wide budgets such as
 	// Usenet connections (config server.clusterWeight; 0 means 1).
 	Weight int `json:"weight,omitempty"`
@@ -82,6 +98,8 @@ type Caps struct {
 	// (onair.AssetFilesVersion); 0 means it reads asset bytes from the
 	// database only.
 	OnAirAssets int `json:"onairAssets,omitempty"`
+	// WebPlayers contains browser-facing launch URLs for locally mounted players.
+	WebPlayers map[string]string `json:"webPlayers,omitempty"`
 }
 
 // Node is one cluster member.
@@ -170,14 +188,25 @@ type Cluster interface {
 	Close() error
 }
 
+// TxPublisher is a cluster whose bus can send an event as part of a
+// database transaction on its shared database: other nodes receive it
+// once the transaction commits, and never when it rolls back. Local
+// subscribers are not called; the caller delivers locally after its commit.
+// A writer whose event must not be lost uses it, since a separate
+// publication after the commit can fail once the change is committed.
+type TxPublisher interface {
+	PublishTx(ctx context.Context, tx *sql.Tx, topic string, payload []byte) error
+}
+
 // Local describes this node to the runtime. Addrs, Caps and Load are
 // optional and read on every heartbeat.
 type Local struct {
 	// Roles is an immutable process snapshot, authoritative for both election
 	// and heartbeated Caps.Roles. Caps callbacks cannot override it.
-	Roles           config.NodeRoles
-	InternalAddress string
-	ProtocolVersion uint32
+	Roles               config.NodeRoles
+	InternalAddress     string
+	InternalAddressFunc func() string
+	ProtocolVersion     uint32
 	// Protocol reports currently usable private services; called outside runtime locks.
 	// Nil preserves the fixed ProtocolVersion behavior.
 	Protocol func() uint32
@@ -193,6 +222,15 @@ type Local struct {
 	// (store.KnownMigrations), heartbeated for the schema compatibility
 	// check.
 	Migrations map[string]int
+}
+
+func (l Local) internalAddress() string {
+	if l.InternalAddressFunc != nil {
+		if addr := l.InternalAddressFunc(); addr != "" {
+			return addr
+		}
+	}
+	return l.InternalAddress
 }
 
 func (l Local) protocol() uint32 {
@@ -262,6 +300,17 @@ func (n Node) ServerEligible() bool {
 // drain state and operation-specific capabilities before dispatching any work.
 func (n Node) RemoteCompatible(version uint32) bool {
 	return version != 0 && n.ProtocolVersion == version
+}
+
+// RemoteCompatibleRange reports whether this node's nonzero private wire
+// version falls within the inclusive [minVersion, maxVersion] range. Future
+// private wire upgrades must accept an N/N-1 window during rolling upgrades so
+// upgraded and not-yet-upgraded nodes can continue interoperating until the
+// rollout completes. Callers must still check authenticated identity,
+// incarnation, role, freshness, drain state and operation-specific capabilities
+// before dispatching any work.
+func (n Node) RemoteCompatibleRange(minVersion, maxVersion uint32) bool {
+	return minVersion != 0 && maxVersion >= minVersion && n.ProtocolVersion >= minVersion && n.ProtocolVersion <= maxVersion
 }
 
 func (l Local) serverEligible() bool {

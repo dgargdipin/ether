@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/arrdownload"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -45,6 +47,9 @@ func (s arrDownloadSource) Prepare(ctx context.Context, grab arrdownload.Grab) (
 		submitted, data = resolved, fetched
 	}
 	doc, err := nzb.Parse(data)
+	if errors.Is(err, nzb.ErrTooManyMissingPieces) {
+		return arrdownload.Prepared{}, nzb.ErrTooManyMissingPieces
+	}
 	if err != nil {
 		return arrdownload.Prepared{}, errors.New("The submitted NZB is invalid")
 	}
@@ -75,7 +80,7 @@ func (s arrDownloadSource) Prepare(ctx context.Context, grab arrdownload.Grab) (
 	stored.Name, stored.Info = rel.Name, rel.Info
 	stored.TitleIDs, stored.TitleIDsEchoed, stored.Private = rel.TitleIDs, rel.TitleIDsEchoed, entry.Private || rel.Private
 	rel = stored
-	return arrdownload.Prepared{ID: rel.ID, Name: name, Release: rel, ReleaseHold: releaseHold}, nil
+	return arrdownload.Prepared{ID: rel.ID, Name: name, Release: rel, ReleaseHold: releaseHold, SparseUsenetFiles: doc.SparseFiles}, nil
 }
 
 func (s arrDownloadSource) prepareTorrent(ctx context.Context, grab arrdownload.Grab) (arrdownload.Prepared, error) {
@@ -127,7 +132,7 @@ func (s arrDownloadSource) Resolve(ctx context.Context, _ string, grab arrdownlo
 	if grab.Release.Protocol == core.ProtocolTorrent {
 		return s.torrentFiles(ctx, grab.Release)
 	}
-	return s.usenetFiles(ctx, grab.Release)
+	return s.usenetFiles(ctx, grab.Release, grab.SparseUsenetFiles)
 }
 
 func (s arrDownloadSource) torrentFiles(ctx context.Context, rel core.Release) ([]arrdownload.File, error) {
@@ -190,7 +195,7 @@ func arrTarget(rel core.Release, file int, target *core.ReleaseTarget) core.Rele
 	return rel
 }
 
-func (s arrDownloadSource) usenetFiles(ctx context.Context, rel core.Release) ([]arrdownload.File, error) {
+func (s arrDownloadSource) usenetFiles(ctx context.Context, rel core.Release, sparseFiles []string) ([]arrdownload.File, error) {
 	rec, err := s.app.vault.Get(ctx, vault.KeyOf(rel))
 	if err != nil || rec == nil {
 		return nil, errors.New("Ether could not read the NZB from its vault")
@@ -239,17 +244,55 @@ func (s arrDownloadSource) usenetFiles(ctx context.Context, rel core.Release) ([
 			}
 		}
 	}
-	for _, f := range out {
-		selection, err := debrid.EpisodeNZB(rec.XML, f.Release.Target)
-		if err != nil {
-			return nil, errors.New("Ether could not select a video file from the NZB")
-		}
-		healthy, err := s.app.engine.CheckRelease(ctx, f.Release.ID, selection)
-		if err != nil || !healthy {
-			return nil, arrReadError{"The NZB is missing playable Usenet articles", err}
+	if len(out) == 0 {
+		for _, name := range sparseFiles {
+			info := nzb.Classify(name)
+			if arrVideo(name) || (info.Kind.IsArchive() && !arrBonus(name, info.SetName)) || (info.Kind == nzb.KindUnknown && nzb.IsObfuscated(name)) {
+				return nil, nzb.ErrTooManyMissingPieces
+			}
 		}
 	}
+	if err := checkArrUsenetFiles(ctx, rec.XML, out, s.app.engine.CheckRelease); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+func checkArrUsenetFiles(ctx context.Context, data []byte, files []arrdownload.File, check func(context.Context, string, []byte) (bool, error)) error {
+	// Each check already probes multiple articles. Bound the number of files
+	// in flight so large packs cannot flood the shared article pool.
+	checks, checkCtx := errgroup.WithContext(ctx)
+	checks.SetLimit(4)
+	for _, file := range files {
+		if checkCtx.Err() != nil {
+			break
+		}
+		checks.Go(func() error {
+			if err := checkCtx.Err(); err != nil {
+				return err
+			}
+			selection, err := debrid.EpisodeNZB(data, file.Release.Target)
+			if err != nil {
+				return errors.New("Ether could not select a video file from the NZB")
+			}
+			healthy, err := check(checkCtx, file.Release.ID, selection)
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				return err
+			case errors.Is(err, core.ErrArticleMissing), errors.Is(err, archive.ErrMissingVolume):
+				return arrReadError{"The NZB is missing playable Usenet articles", err}
+			case err != nil || !healthy:
+				return arrReadError{"Ether could not check a video file in the download", err}
+			default:
+				return nil
+			}
+		})
+	}
+	err := checks.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func (s arrDownloadSource) Pin(ctx context.Context, connection string, files []arrdownload.File) error {

@@ -49,12 +49,12 @@ func (s *Service) loadTitleBlocks(ctx context.Context) {
 	}
 }
 
-func (s *Service) setTitleBlock(ctx context.Context, title *core.Title, id, name string, blocked bool) error {
+func (s *Service) setTitleBlock(ctx context.Context, title *core.Title, id, name string, blocked bool, switchNodes []string) error {
 	key := title.Key
 	if s.db != nil {
 		var err error
 		if blocked {
-			_, err = s.db.ExecContext(ctx, `INSERT INTO resolver_title_blocks(rating_key,release_id,name) VALUES (?,?,?) ON CONFLICT(rating_key,release_id) DO NOTHING`, int64(key), id, name)
+			err = s.persistTitleBlock(ctx, key, id, name, switchNodes)
 		} else {
 			_, err = s.db.ExecContext(ctx, `DELETE FROM resolver_title_blocks WHERE rating_key=? AND release_id=?`, int64(key), id)
 		}
@@ -121,10 +121,22 @@ func (h *consoleAPI) titleBlock(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.s.setTitleBlock(r.Context(), title, in.ReleaseID, in.Name, in.Blocked); err != nil {
+	var switchNodes []string
+	if in.Blocked && h.deps.TitleBlockSwitchNodes != nil {
+		var err error
+		switchNodes, err = h.deps.TitleBlockSwitchNodes(r.Context())
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+	}
+	if err := h.s.setTitleBlock(r.Context(), title, in.ReleaseID, in.Name, in.Blocked, switchNodes); err != nil {
 		h.fail(w, err)
 		return
 	}
 	h.invalidate(key)
+	if len(switchNodes) > 0 && h.deps.WakeTitleBlockSwitches != nil {
+		h.deps.WakeTitleBlockSwitches()
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

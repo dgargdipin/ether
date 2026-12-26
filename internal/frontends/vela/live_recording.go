@@ -13,7 +13,10 @@ import (
 // scoped to the signed-in viewer: the owner can always record, another
 // viewer only when the owner turned on "Can record" for them.
 
-const maxLiveRecordingWindow = 7 * 24 * time.Hour
+const (
+	maxLiveRecordingWindow     = 7 * 24 * time.Hour
+	liveRecordingMutationBound = 30 * time.Second
+)
 
 func (i *instance) liveRecorder() (frontend.LiveRecorder, bool) {
 	if i.host.LiveTV == nil {
@@ -31,17 +34,20 @@ func (i *instance) liveRecordingFeature(r *http.Request, v *frontend.Viewer, liv
 	if !ok {
 		return nil, false
 	}
-	if !live || v == nil {
-		return object{"available": false, "reason": "not_allowed", "series": false}, true
+	out := object{"version": 2, "bodylessDelete": true, "available": false, "series": false}
+	_, rules := rec.(frontend.LiveRecordingRuleCreator)
+	out["rules"] = rules
+	out["reason"] = "not_allowed"
+	if live && v != nil {
+		switch err := rec.LiveRecordAccess(r.Context(), v); {
+		case err == nil:
+			delete(out, "reason")
+			out["available"], out["series"] = true, true
+		case errors.Is(err, frontend.ErrLiveRecordingOff):
+			out["reason"] = "dvr_off"
+		}
 	}
-	switch err := rec.LiveRecordAccess(r.Context(), v); {
-	case err == nil:
-		return object{"available": true, "series": true}, true
-	case errors.Is(err, frontend.ErrLiveRecordingOff):
-		return object{"available": false, "reason": "dvr_off", "series": false}, true
-	default:
-		return object{"available": false, "reason": "not_allowed", "series": false}, true
-	}
+	return out, true
 }
 
 func (i *instance) liveRecordingViewer(w http.ResponseWriter, r *http.Request) (frontend.LiveRecorder, *frontend.Viewer, bool) {
@@ -162,6 +168,42 @@ func (i *instance) recordLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	send(w, http.StatusOK, object{"recording": liveRecordingWire(job)})
+}
+
+// POST /live/recording-rules {programmeId}
+func (i *instance) createLiveRecordingRule(w http.ResponseWriter, r *http.Request) {
+	rec, v, ok := i.liveRecordingViewer(w, r)
+	if !ok {
+		return
+	}
+	creator, ok := rec.(frontend.LiveRecordingRuleCreator)
+	if !ok {
+		i.unavailable(w, r)
+		return
+	}
+	var b struct {
+		ProgrammeID string `json:"programmeId"`
+	}
+	if body(r, &b) != nil || strings.TrimSpace(b.ProgrammeID) == "" {
+		problem(w, http.StatusBadRequest, "request", "invalid_request")
+		return
+	}
+	result, err := creator.CreateLiveRecordingRule(r.Context(), v, b.ProgrammeID)
+	if errors.Is(err, frontend.ErrLiveProgrammeEnded) {
+		problemMessage(w, http.StatusBadRequest, "request", "programme_ended", err.Error())
+		return
+	}
+	if err != nil {
+		liveRecordingFail(w, r, err)
+		return
+	}
+	out := object{"rule": liveRecordingRuleWire(result.Rule)}
+	if result.Recording != nil {
+		out["recording"] = liveRecordingWire(*result.Recording)
+	} else {
+		out["outcome"] = result.Outcome
+	}
+	send(w, http.StatusOK, out)
 }
 
 // DELETE /live/recordings/{id}

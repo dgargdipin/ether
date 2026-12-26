@@ -75,6 +75,7 @@ func outputResponse(data []byte) func(http.ResponseWriter, *http.Request) remote
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("ETag", `"original"`)
+		w.Header().Set(core.EncoderPacedHeader, "0")
 		w.WriteHeader(200)
 		n, err := w.Write(data)
 		return remotetranscode.RepresentationCompletion{StatusCode: 200, ContentLength: int64(len(data)), ReadBytes: int64(len(data)), WrittenBytes: int64(n), BodyPresent: true, EOF: true, Closed: true, WriteError: err != nil || n != len(data)}

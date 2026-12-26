@@ -12,7 +12,7 @@ func TestBrokerCanonicalSectionsAcrossSpike(t *testing.T) {
 	for _, spike := range []bool{false, true} {
 		cfg := config.Config{}
 		cfg.Spike.Enabled = spike
-		v := experienceVisibility(nil, nil, nil, nil, serverLibraries(cfg))
+		v := experienceVisibility(nil, nil, nil, nil, serverLibraries(cfg.Spike.Enabled))
 		v.SectionFor = brokerSectionFor(v.SectionFor)
 		for _, tc := range []struct {
 			kind     core.MediaType

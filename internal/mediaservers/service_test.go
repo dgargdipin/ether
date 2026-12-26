@@ -61,18 +61,26 @@ func testService(t *testing.T, server fakeTransport) *Service {
 }
 
 func TestMediaBrowserSync(t *testing.T) {
-	for _, protocol := range []core.Protocol{"jellyfin", "emby"} {
+	for _, tc := range []struct {
+		protocol                     core.Protocol
+		token, authorization, legacy string
+	}{
+		{"jellyfin", `secret"with\escapes`, `MediaBrowser Token="secret\"with\\escapes"`, ""},
+		{"emby", "secret", "", "secret"},
+	} {
+		protocol := tc.protocol
 		t.Run(string(protocol), func(t *testing.T) {
 			var empty, fail bool
 			s := testService(t, func(r *http.Request) (int, string) {
+				if r.Header.Get("Authorization") != tc.authorization || r.Header.Get("X-Emby-Token") != tc.legacy ||
+					r.URL.Query().Get("Fields") != "ProviderIds" {
+					return 401, ""
+				}
 				if protocol == "emby" && r.URL.Path == "/Items" {
 					return 404, ""
 				}
 				if fail {
 					return 503, ""
-				}
-				if r.Header.Get("X-Emby-Token") != "secret" || r.URL.Query().Get("Fields") != "ProviderIds" {
-					return 401, ""
 				}
 				if empty {
 					return 200, `{"Items":[],"TotalRecordCount":0}`
@@ -85,7 +93,7 @@ func TestMediaBrowserSync(t *testing.T) {
 				return 200, fmt.Sprintf(`{"Items":[%s],"TotalRecordCount":3}`, item)
 			})
 			ctx := t.Context()
-			v, err := s.Save(ctx, 0, Settings{Protocol: protocol, URL: "https://test.invalid", Token: "secret"})
+			v, err := s.Save(ctx, 0, Settings{Protocol: protocol, URL: "https://test.invalid", Token: tc.token})
 			if err != nil {
 				t.Fatal(err)
 			}

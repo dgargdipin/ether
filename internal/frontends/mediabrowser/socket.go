@@ -56,7 +56,8 @@ func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 	}
 	var events <-chan frontend.Event
 	if i.host.Events != nil {
-		events, _ = i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: viewer, Protocol: i.protocol, Device: device(r)})
+		dev := device(r)
+		events, _ = i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: viewer, Protocol: i.protocol, Device: dev, EchoDeviceID: dev.ID})
 	}
 	var keepAlive any = 60
 	if i.protocol == "emby" {
@@ -228,6 +229,10 @@ func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 			if event.Type == "LibraryChanged" && event.Item != 0 {
 				id := ids.RatingKeyGUID(event.Item)
 				data := map[string]any{"ItemsAdded": []string{id}, "ItemsUpdated": []string{}, "ItemsRemoved": []string{}, "FoldersAddedTo": []string{}, "FoldersRemovedFrom": []string{}, "CollectionFolders": []string{}}
+				if event.Cause == frontend.EventCauseItemUpdated {
+					data["ItemsAdded"] = []string{}
+					data["ItemsUpdated"] = []string{id}
+				}
 				if len(event.RowIDs) > 0 {
 					folders := make([]string, 0, len(event.RowIDs))
 					for _, rowID := range event.RowIDs {
@@ -238,7 +243,7 @@ func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 					data["ItemsAdded"] = []string{}
 					data["ItemsUpdated"] = []string{id}
 					data["CollectionFolders"] = folders
-					i.expirePersonalShelves(event.ViewerID)
+					i.InvalidatePersonalHome(event.ViewerID)
 				}
 				if write(map[string]any{"MessageType": "LibraryChanged", "Data": data}) != nil {
 					return

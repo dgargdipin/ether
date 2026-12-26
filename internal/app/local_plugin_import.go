@@ -276,7 +276,7 @@ func (a *App) ensureImportedRoot(ctx context.Context, svc *localmedia.Service, f
 	}
 	var libID core.LibraryID
 	for _, lib := range libs {
-		if lib.Source == core.LibraryLocalFolders && lib.Name == "Local folders" {
+		if lib.FolderOnly() && lib.Name == "Local folders" {
 			libID = lib.ID
 			break
 		}

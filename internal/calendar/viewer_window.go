@@ -12,16 +12,39 @@ import (
 
 // ViewerWindow serves a dated client calendar from the same mirror and
 // watch-state sources as the owner's calendar, under the current viewer policy.
-func (s *Service) ViewerWindow(ctx context.Context, q frontend.ReleaseCalendarQuery, picks map[core.RatingKey]bool, allowed func([]core.Title) (map[core.RatingKey]bool, error), followed func([]core.RatingKey) (map[core.RatingKey]bool, error), userData func([]core.RatingKey) (map[core.RatingKey]core.WatchStatus, error)) ([]frontend.ReleaseEvent, error) {
+//
+// A personal calendar reads only the dated window of the titles the viewer
+// follows (interests) and their cached picks. Other filters read the
+// catalogue's dated window and narrow it afterwards.
+func (s *Service) ViewerWindow(ctx context.Context, q frontend.ReleaseCalendarQuery, picks map[core.RatingKey]bool, interests func() ([]core.RatingKey, error), allowed func([]core.Title) (map[core.RatingKey]bool, error), followed func([]core.RatingKey) (map[core.RatingKey]bool, error), userData func([]core.RatingKey) (map[core.RatingKey]core.WatchStatus, error)) ([]frontend.ReleaseEvent, error) {
+	s.WakeUpcoming()
 	if q.Personal && q.Filter == "picks" && len(picks) == 0 {
 		return nil, nil
 	}
 	mirror, ok := s.o.Catalog.(interface {
 		CalendarWindowSelected(context.Context, time.Time, time.Time, int, bool, func([]core.Title) ([]core.Title, error), func([]catalog.ScheduleEntry) ([]catalog.ScheduleEntry, error)) ([]catalog.ScheduleEntry, error)
+		CalendarRootsWindow(context.Context, time.Time, time.Time, int, bool, []core.RatingKey, func([]core.Title) ([]core.Title, error), func([]catalog.ScheduleEntry) ([]catalog.ScheduleEntry, error)) ([]catalog.ScheduleEntry, error)
 		CalendarTrendingKeys(context.Context) ([]core.RatingKey, error)
 	})
 	if !ok {
 		return nil, core.ErrNotAvailable
+	}
+	var roots []core.RatingKey
+	if q.Personal {
+		if q.Filter != "picks" && interests != nil {
+			done := core.MeasureSearch(ctx, "interest")
+			followedRoots, err := interests()
+			done()
+			if err != nil {
+				return nil, err
+			}
+			roots = append(roots, followedRoots...)
+		}
+		if q.Filter != "mine" {
+			for key := range picks {
+				roots = append(roots, key)
+			}
+		}
 	}
 	location := q.Location
 	if location == nil {
@@ -53,7 +76,13 @@ func (s *Service) ViewerWindow(ctx context.Context, q frontend.ReleaseCalendarQu
 	firstDate, lastDate := q.Start.Format(time.DateOnly), q.End.Format(time.DateOnly)
 	var out []frontend.ReleaseEvent
 	checkedVisibility := false
-	_, err := mirror.CalendarWindowSelected(ctx, start, end, maxEntries, q.Personal, func(candidates []core.Title) ([]core.Title, error) {
+	window := mirror.CalendarWindowSelected
+	if q.Personal {
+		window = func(ctx context.Context, from, until time.Time, limit int, movieFallback bool, selectTitles func([]core.Title) ([]core.Title, error), selectEntries func([]catalog.ScheduleEntry) ([]catalog.ScheduleEntry, error)) ([]catalog.ScheduleEntry, error) {
+			return mirror.CalendarRootsWindow(ctx, from, until, limit, movieFallback, roots, selectTitles, selectEntries)
+		}
+	}
+	_, err := window(ctx, start, end, maxEntries, q.Personal, func(candidates []core.Title) ([]core.Title, error) {
 		if len(candidates) == 0 {
 			return nil, nil
 		}

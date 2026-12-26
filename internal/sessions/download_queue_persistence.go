@@ -1,14 +1,19 @@
 package sessions
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -69,10 +74,10 @@ func (p DownloadQueuePersistence) Retain(path string, ready time.Time) {
 		}
 	}
 }
-func (p DownloadQueuePersistence) Save() error {
-	if p.DB == nil {
-		return nil
-	}
+
+// snapshot encodes the queue state the database keeps. Queues are ordered by
+// ID so that unchanged state always encodes to the same bytes.
+func (p DownloadQueuePersistence) snapshot() ([]byte, error) {
 	st := p.Queue
 	st.Mu.Lock()
 	snap := savedDownloads{NextQueue: st.NextQueue, NextItem: st.NextItem, NextRun: st.NextRun}
@@ -87,21 +92,57 @@ func (p DownloadQueuePersistence) Save() error {
 		snap.Queues = append(snap.Queues, sq)
 	}
 	st.Mu.Unlock()
-	data, err := json.Marshal(snap)
+	slices.SortFunc(snap.Queues, func(a, b savedDownloadQueue) int { return cmp.Compare(a.ID, b.ID) })
+	return json.Marshal(snap)
+}
+
+// Save writes the queue snapshot only when it differs from the one the
+// database holds: waking the writer for unchanged state writes nothing.
+func (p DownloadQueuePersistence) Save() error {
+	return p.save(perftrace.WithOrigin(context.Background(), "plex downloads"))
+}
+
+// save is Save under ctx's census origin; ctx's cancellation does not stop
+// it, so the last change still lands while the server closes.
+func (p DownloadQueuePersistence) save(ctx context.Context) error {
+	if p.DB == nil {
+		return nil
+	}
+	st := p.Queue
+	st.storeMu.Lock()
+	defer st.storeMu.Unlock()
+	data, err := p.snapshot()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if st.storedKnown && bytes.Equal(st.stored, data) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, err = p.DB.ExecContext(ctx, `INSERT INTO plex_downloads(server_id,snapshot) VALUES(?,?) ON CONFLICT(server_id) DO UPDATE SET snapshot=excluded.snapshot`, p.StorageID(), string(data))
-	return err
+	if _, err = p.DB.ExecContext(ctx, `INSERT INTO plex_downloads(server_id,snapshot) VALUES(?,?) ON CONFLICT(server_id) DO UPDATE SET snapshot=excluded.snapshot WHERE plex_downloads.snapshot<>excluded.snapshot`, p.StorageID(), string(data)); err != nil {
+		return err
+	}
+	st.stored, st.storedKnown = data, true
+	return nil
 }
 func (p DownloadQueuePersistence) Load(ctx context.Context) {
-	if p.DB == nil || p.Users == nil {
+	if p.DB == nil {
 		return
 	}
 	var data string
 	if err := p.DB.QueryRowContext(ctx, `SELECT snapshot FROM plex_downloads WHERE server_id=?`, p.StorageID()).Scan(&data); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// Nothing stored is what an empty queue saves: remember that,
+			// so a server without downloads never writes one.
+			if empty, err := p.snapshot(); err == nil {
+				p.rememberStored(empty)
+			}
+		}
+		return
+	}
+	p.rememberStored([]byte(data))
+	if p.Users == nil {
 		return
 	}
 	var snap savedDownloads
@@ -151,6 +192,12 @@ func (p DownloadQueuePersistence) Load(ctx context.Context) {
 		st.ByClient[downloadClientKey(q.UserID, q.ClientID)] = q.ID
 	}
 }
+func (p DownloadQueuePersistence) rememberStored(data []byte) {
+	p.Queue.storeMu.Lock()
+	p.Queue.stored, p.Queue.storedKnown = data, true
+	p.Queue.storeMu.Unlock()
+}
+
 func (p DownloadQueuePersistence) Run(ctx context.Context) {
 	for {
 		select {
@@ -165,7 +212,7 @@ func (p DownloadQueuePersistence) Run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		if err := p.Save(); err != nil {
+		if err := p.save(ctx); err != nil {
 			p.Log.Warn("persist downloads", "err", err)
 		}
 	}

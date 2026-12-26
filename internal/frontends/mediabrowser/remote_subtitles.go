@@ -160,7 +160,7 @@ func (i *instance) subtitleDownloadTarget(r *http.Request, viewer *frontend.View
 }
 
 func (i *instance) subtitleItem(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer) (frontend.RatingKey, bool) {
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.resolveItemKey(r, viewer, r.PathValue("id"))
 	if err != nil || !i.authorizeSubtitleItem(r, viewer, key) {
 		http.NotFound(w, r)
 		return 0, false
@@ -195,7 +195,7 @@ func (i *instance) remoteSubtitleDTO(requested, normalized string, offer fronten
 			"Id": offer.ID, "ProviderName": offer.Provider, "Name": name, "Format": offer.Format,
 			"ThreeLetterISOLanguageName": iso3, "IsHashMatch": offer.HashMatch,
 			"Forced": offer.Forced, "HearingImpaired": offer.HearingImpaired,
-			"AiTranslated": offer.AITranslated, "MachineTranslated": false,
+			"AiTranslated": offer.AITranslated, "MachineTranslated": offer.MachineTranslated,
 		}
 		if offer.Author != "" {
 			item["Author"] = offer.Author

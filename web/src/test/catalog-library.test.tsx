@@ -23,6 +23,117 @@ const gatedMovie = {
 };
 
 describe("Catalog library explanations, overrides, and search affordances", () => {
+  it("opens artwork on the exact movie and restores the metadata button focus", async () => {
+    const { fake } = renderAppWith(`/libraries?title=${hiddenMovie.key}`, (_method, path) => {
+      if (path === `/catalog/title/${hiddenMovie.key}`) return hiddenMovie;
+      if (path === "/artwork/mediux/sets") return { sets: [] };
+    });
+    const inspector = await screen.findByRole("dialog", { name: hiddenMovie.title });
+    const metadata = within(inspector).getByRole("button", { name: "Metadata" });
+    fireEvent.click(metadata);
+    fireEvent.click(await screen.findByRole("button", { name: "Change artwork…" }));
+    const artwork = await screen.findByRole("dialog", { name: "Title artwork" });
+    expect(
+      await within(artwork).findByRole("tab", { name: "MediUX Sets", selected: true }),
+    ).toBeVisible();
+    expect(within(artwork).getByText(hiddenMovie.title)).toBeVisible();
+    expect(within(artwork).queryByRole("button", { name: /^Change title/ })).toBeNull();
+    await waitFor(() =>
+      expect(calls(fake, "GET", `/artwork/mediux/sets?targetKey=${hiddenMovie.key}&`)).toHaveLength(
+        1,
+      ),
+    );
+    fireEvent.keyDown(artwork, { key: "Escape" });
+    await waitFor(() => expect(metadata).toHaveFocus());
+    expect(inspector).toBeVisible();
+  });
+
+  it("passes the show, season and episode rating keys to their artwork drawers", async () => {
+    const show = { key: "21001", title: "Weekend Mystery", type: "show" };
+    const season = { key: "31001", season: 1, title: "Season One", episodes: 1, aired: 1 };
+    const episode = { key: "41001", season: 1, episode: 1, title: "The First Clue", aired: true };
+    const { fake } = renderAppWith(`/libraries?title=${show.key}`, (_method, path) => {
+      if (path === `/catalog/title/${show.key}`) return show;
+      if (path === `/catalog/title/${show.key}/schedule`) return { seasons: [season] };
+      if (path === `/catalog/title/${show.key}/season/1`) return { episodes: [episode] };
+      if (path === "/artwork/mediux/sets") return { sets: [] };
+    });
+    const inspector = await screen.findByRole("dialog", { name: show.title });
+    const expectArtwork = async (key: string, label: string) => {
+      const artwork = await screen.findByRole("dialog", { name: "Title artwork" });
+      expect(within(artwork).getByText(label)).toBeVisible();
+      await waitFor(() =>
+        expect(calls(fake, "GET", `/artwork/mediux/sets?targetKey=${key}&`)).toHaveLength(1),
+      );
+      fireEvent.keyDown(artwork, { key: "Escape" });
+      await waitFor(() => expect(artwork).not.toBeVisible());
+    };
+    fireEvent.click(within(inspector).getByRole("button", { name: "Metadata" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Change artwork…" }));
+    await expectArtwork(show.key, show.title);
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Episodes" }));
+    const seasonActions = await within(inspector).findByRole("button", { name: "More actions" });
+    expect(within(inspector).queryByRole("button", { name: "Change artwork…" })).toBeNull();
+    fireEvent.click(seasonActions);
+    const seasonMenu = await screen.findByRole("menu");
+    fireEvent.click(within(seasonMenu).getByRole("menuitem", { name: "Change artwork…" }));
+    await expectArtwork(season.key, `${show.title} · ${season.title}`);
+    await waitFor(() => expect(seasonActions).toHaveFocus());
+
+    fireEvent.click(await within(inspector).findByRole("button", { name: /The First Clue/ }));
+    const episodeInspector = await screen.findByRole("dialog", { name: episode.title });
+    const episodeActions = within(episodeInspector).getByRole("button", { name: "More actions" });
+    expect(within(episodeInspector).queryByRole("button", { name: "Change artwork…" })).toBeNull();
+    fireEvent.click(episodeActions);
+    const episodeMenu = await screen.findByRole("menu");
+    expect(within(episodeMenu).getByRole("menuitem", { name: "Add NZB" })).toBeVisible();
+    fireEvent.click(within(episodeMenu).getByRole("menuitem", { name: "Change artwork…" }));
+    await expectArtwork(episode.key, `S1 · E1 · ${episode.title}`);
+    await waitFor(() => expect(episodeActions).toHaveFocus());
+    expect(episodeInspector).toBeVisible();
+  });
+
+  it("uses the collection rating key from its library rather than the collection ID", async () => {
+    const { fake } = renderAppWith("/libraries/5", (_method, path) => {
+      if (path === "/collections/31") return { id: "31", name: "Friday Picks", key: "60031" };
+      if (path === "/artwork/mediux/sets") return { sets: [] };
+    });
+    const collectionActions = await screen.findByRole("button", { name: "Collection actions" });
+    expect(screen.queryByRole("button", { name: "Change artwork…" })).toBeNull();
+    fireEvent.click(collectionActions);
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Change artwork…" }));
+    const artwork = await screen.findByRole("dialog", { name: "Title artwork" });
+    expect(within(artwork).getByText("Friday Picks")).toBeVisible();
+    await waitFor(() =>
+      expect(calls(fake, "GET", "/artwork/mediux/sets?targetKey=60031&")).toHaveLength(1),
+    );
+    fireEvent.keyDown(artwork, { key: "Escape" });
+    await waitFor(() => expect(collectionActions).toHaveFocus());
+  });
+
+  it("keeps Change artwork out of a delegated administrator's Libraries actions", async () => {
+    const { fake } = renderAppWith(
+      `/libraries?title=${hiddenMovie.key}`,
+      (_method, path) => (path === `/catalog/title/${hiddenMovie.key}` ? hiddenMovie : undefined),
+      {
+        bootstrap: {
+          admins: {
+            id: 2,
+            name: "Delegate",
+            role: { id: 1, name: "Admin", permissions: [], fullAccess: true, members: 1 },
+          },
+        },
+      },
+    );
+    const inspector = await screen.findByRole("dialog", { name: hiddenMovie.title });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Metadata" }));
+    const metadata = await screen.findByRole("dialog", { name: "Metadata" });
+    expect(within(metadata).queryByRole("button", { name: "Change artwork…" })).toBeNull();
+    expect(calls(fake, "GET", "/artwork/mediux/")).toHaveLength(0);
+  });
+
   it("labels Find on TMDB results as Open, explains why a title is excluded, and adds/removes it", async () => {
     let included = false;
     const { fake } = renderAppWith("/catalog", (method, path, _body, query) => {
@@ -111,6 +222,9 @@ describe("Catalog library explanations, overrides, and search affordances", () =
     expect(
       within(detail).getByText("Excluded by your catalogue rule “No Slow Cinema”"),
     ).toBeInTheDocument();
+    expect(
+      within(detail).queryByRole("button", { name: "Show in catalogue" }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(within(detail).getByRole("button", { name: "Add to library" }));
     expect(await within(detail).findByText("Added to library")).toBeInTheDocument();
@@ -162,6 +276,67 @@ describe("Catalog library explanations, overrides, and search affordances", () =
     expect(
       within(detail).queryByRole("button", { name: "Add to library" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("adds and removes a title in a matching curated library from TitleInspector", async () => {
+    const { fake } = renderAppWith(`/libraries?title=${hiddenMovie.key}`, (method, path) => {
+      if (path === `/catalog/title/${hiddenMovie.key}`) {
+        return { ...hiddenMovie, tmdbId: 501, status: "Released" };
+      }
+      if (path === `/catalog/title/${hiddenMovie.key}/library`) {
+        return {
+          browsable: true,
+          included: false,
+          inLibraryTier: true,
+          canInclude: false,
+          releaseGated: false,
+          reasons: [],
+          items: [],
+        };
+      }
+      if (path === "/libraries/pickable" && method === "GET") {
+        return [
+          { id: 42, name: "Friday Movies", mediaType: "movie", itemCount: 3 },
+          { id: 43, name: "Weekend Shows", mediaType: "show", itemCount: 5 },
+        ];
+      }
+      if (
+        path === `/libraries/42/titles/${hiddenMovie.key}` &&
+        (method === "PUT" || method === "DELETE")
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
+    });
+
+    const detail = await screen.findByRole("dialog", { name: "Quiet Harbor" }, { timeout: 15000 });
+    const addButton = await within(detail).findByRole("button", { name: "Add to library" });
+    fireEvent.click(addButton);
+
+    const picker = await screen.findByRole("dialog", { name: "Add to library" });
+    const fridayBtn = within(picker).getByRole("button", { name: /Friday Movies/ });
+    expect(fridayBtn).toBeInTheDocument();
+    expect(within(fridayBtn).getByText("Movies · 3 titles")).toBeInTheDocument();
+    expect(within(picker).queryByRole("button", { name: /Weekend Shows/ })).not.toBeInTheDocument();
+    expect(within(picker).getByRole("button", { name: "Done" })).toBeInTheDocument();
+
+    fireEvent.click(fridayBtn);
+    await waitFor(() =>
+      expect(calls(fake, "PUT", `/libraries/42/titles/${hiddenMovie.key}`)).toHaveLength(1),
+    );
+    expect(await within(fridayBtn).findByText("Added")).toBeInTheDocument();
+    expect(within(fridayBtn).getByText("Movies · 4 titles")).toBeInTheDocument();
+
+    fireEvent.click(fridayBtn);
+    await waitFor(() =>
+      expect(calls(fake, "DELETE", `/libraries/42/titles/${hiddenMovie.key}`)).toHaveLength(1),
+    );
+    expect(within(fridayBtn).getByText("Movies · 3 titles")).toBeInTheDocument();
+
+    fireEvent.click(within(picker).getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add to library" })).not.toBeInTheDocument(),
+    );
   });
 
   it("distinguishes Add vs Select affordances in TitleSearch", async () => {

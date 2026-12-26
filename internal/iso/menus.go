@@ -66,12 +66,6 @@ func IsBluRayJavaFile(name string) bool {
 		(strings.HasPrefix(name, "BDMV/JAR/") && strings.HasSuffix(name, ".JAR"))
 }
 
-// DetectBluRayMenus reads only the index header and its two entry points.
-// ig is the presence of interactive graphics in the analysed playlist tables.
-func DetectBluRayMenus(read func([]byte, int64) (int, error), ig bool) Menus {
-	return DetectBluRayMenusWithNavigation(context.Background(), read, nil, ig)
-}
-
 // DetectBluRayMenusWithNavigation classifies every title reachable from the
 // insertion and top-menu HDMV movie objects. A reachable BD-J object makes the
 // whole menu offer BD-J: an HDMV session cannot safely stop at that boundary.

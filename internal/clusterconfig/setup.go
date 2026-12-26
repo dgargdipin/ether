@@ -53,7 +53,7 @@ type setupNotice string
 func (notice setupNotice) Error() string { return string(notice) }
 
 var (
-	errSetupCopyData         = setupNotice(extend.T("PostgreSQL rejected text in the SQLite database. Check the Ether logs to see which table needs attention.").Source)
+	errSetupCopyData         = setupNotice(extend.T("PostgreSQL rejected a value from the SQLite database. Your server is still running on SQLite and nothing was changed. Report this on GitHub so the next update can move it, then try again with a fresh empty database.").Source)
 	errSetupCopyConnection   = setupNotice(extend.T("The connection to PostgreSQL dropped while copying. Check the connection and use a fresh empty database to try again.").Source)
 	errSetupVerify           = setupNotice(extend.T("Ether could not verify the copied data. Check the Ether logs and use a fresh empty database to try again.").Source)
 	errSetupExistingCluster  = setupNotice(extend.T("This database already contains cluster settings. Join that cluster with a token.").Source)
@@ -67,13 +67,70 @@ var (
 	errSetupMigration        = setupNotice(extend.T("Ether could not prepare the PostgreSQL database. Check the PostgreSQL logs for the failed update before trying again.").Source)
 	errSetupMigrationTimeout = setupNotice(extend.T("Preparing PostgreSQL took too long. Close other connections that are blocking changes to the database, then try again.").Source)
 	errSetupSource           = setupNotice(extend.T("Ether could not open its SQLite database to copy your data. Check the data folder and the Ether logs.").Source)
+	errSetupCopyUpdated      = setupNotice(extend.T("Ether was updated after an earlier copy into this database stopped. Choose a new, empty database.").Source)
 	errSetupCopy             = setupNotice(extend.T("Ether could not copy your data to PostgreSQL. Check the Ether logs, then use a fresh empty database to try again.").Source)
 	errSetupCopyTimeout      = setupNotice(extend.T("Copying data to PostgreSQL took too long. Check for slow storage or another connection blocking writes, then try with a fresh empty database.").Source)
 	errSetupSettings         = setupNotice(extend.T("Ether could not save the cluster settings. Check the Ether logs and the database connection before trying again.").Source)
 	errSetupSave             = setupNotice(extend.T("Ether could not save the PostgreSQL connection in its data folder. Check that the folder is writable and has free space.").Source)
+	errMoveUpgrade           = setupNotice(extend.T("Ether could not finish a database update on SQLite, so the move could not start. Check the Ether logs before trying again.").Source)
+	errMoveTierStaged        = setupNotice(extend.T("An earlier database change is still paused. Let it finish first, then start the move.").Source)
+	errMoveCaptureLost       = setupNotice(extend.T("Ether stopped recording changes during the move, so it stopped the copy. Your server still runs on SQLite. Start the move again.").Source)
+	errMoveUpdated           = setupNotice(extend.T("Ether was updated during the move. Start the move again. It copies everything again.").Source)
+	errMoveDiverged          = setupNotice(extend.T("The copy did not match SQLite when Ether checked it. Check the Ether logs before trying again.").Source)
+	errMoveNoKey             = setupNotice(extend.T("A table in this database cannot be copied while Ether runs. Check the Ether logs before trying again.").Source)
+	errMoveConnection        = setupNotice(extend.T("The connection to PostgreSQL dropped during the move. Check the connection and try again.").Source)
+	errMoveCopy              = setupNotice(extend.T("Ether could not copy your data to PostgreSQL. Check the Ether logs before trying again.").Source)
+	errTransferConflict      = setupNotice(extend.T("Another program uses or is linked to {name} in this database. Remove that link or choose a separate database.").Source)
 	// ErrSetupLocalRead reports unreadable settings or credentials before setup.
 	ErrSetupLocalRead = setupNotice(extend.T("Ether could not read the settings or credential key in its data folder. Check that both files are readable.").Source)
 )
+
+func transferConflictName(err error) string {
+	var conflict *store.PostgresTransferConflict
+	if errors.As(err, &conflict) {
+		return conflict.Name
+	}
+	return ""
+}
+
+// setupValueNotice names the table, column and row PostgreSQL would not
+// store, so the owner can report exactly that. The message is a template;
+// SetupErrorParams fills it.
+type setupValueNotice struct{ table, column, row string }
+
+var (
+	setupValueMessage    = extend.T("PostgreSQL could not store a value from the {table} table ({column} column, {row}). Your server is still running on SQLite and nothing was changed. Report this message on GitHub so the next update can move it, then try again with a fresh empty database.").Source
+	setupValueRowMessage = extend.T("PostgreSQL could not store a row of the {table} table ({row}). Your server is still running on SQLite and nothing was changed. Report this message on GitHub so the next update can move it, then try again with a fresh empty database.").Source
+)
+
+func (n setupValueNotice) Error() string {
+	if n.column == "" {
+		return setupValueRowMessage
+	}
+	return setupValueMessage
+}
+
+func (n setupValueNotice) params() map[string]string {
+	row := n.row
+	if row == "" {
+		row = "?"
+	}
+	return map[string]string{"table": n.table, "column": n.column, "row": row}
+}
+
+// copyValueError reports a row the copy could not store, unless the cause
+// was the connection or the database rather than the value.
+func copyValueError(err error) (error, bool) {
+	var value *store.CopyValueError
+	if !errors.As(err, &value) {
+		return nil, false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && !strings.HasPrefix(pgErr.Code, "22") && !strings.HasPrefix(pgErr.Code, "23") {
+		return nil, false
+	}
+	return fmt.Errorf("%w: %w", setupValueNotice{table: value.Table, column: value.Column, row: value.Row}, err), true
+}
 
 // setupStage keeps the diagnostic for logs and a safe, actionable message for the console.
 func setupStage(stage, cause error) error {
@@ -99,7 +156,7 @@ func setupPostgresError(err, fallback error) error {
 		case "25006":
 			return setupStage(errSetupReadOnly, err)
 		case "22021", "22P05":
-			if fallback == errSetupCopy {
+			if fallback == errSetupCopy || fallback == errMoveCopy {
 				return setupStage(errSetupCopyData, err)
 			}
 		}
@@ -157,8 +214,15 @@ func checkDestination(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
+	if err := store.CheckPostgresTransferDestination(ctx, db); err != nil {
+		return err
+	}
 	if tables != 0 {
-		return setupNotice(extend.T("This database schema already contains data. Choose an empty database or join its existing cluster.").Source)
+		// An earlier move or setup that failed leaves Ether's empty tables
+		// behind; copying into them again is safe.
+		if empty, err := store.EmptyEtherSchema(ctx, db); err != nil || !empty {
+			return setupNotice(extend.T("This database schema already contains data. Choose an empty database or join its existing cluster.").Source)
+		}
 	}
 	return checkCreatePermissions(ctx, db)
 }
@@ -175,8 +239,8 @@ func inspectDestination(ctx context.Context, db *sql.DB) (int, error) {
 	if v < 140000 {
 		return 0, setupNotice(extend.T("Use PostgreSQL 14 or newer.").Source)
 	}
-	var tables int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')`).Scan(&tables); err != nil {
+	tables, err := store.CountPostgresTransferTables(ctx, db)
+	if err != nil {
 		return 0, setupNotice(extend.T("Ether could not inspect the PostgreSQL schema. Check the connection and permissions.").Source)
 	}
 	return tables, nil
@@ -231,10 +295,102 @@ func checkJoin(ctx context.Context, db *sql.DB, tok JoinToken, now time.Time) er
 	return nil
 }
 
+// MoveError is the console's message for an online move that stopped.
+func MoveError(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	}
+	if transferConflictName(err) != "" {
+		return errTransferConflict.Error()
+	}
+	if value, ok := copyValueError(err); ok {
+		return SetupError(value)
+	}
+	switch {
+	case errors.Is(err, store.ErrMoveTierStaged):
+		return errMoveTierStaged.Error()
+	case errors.Is(err, store.ErrMoveUpgradePending):
+		return errMoveUpgrade.Error()
+	case errors.Is(err, store.ErrMoveCaptureLost):
+		return errMoveCaptureLost.Error()
+	case errors.Is(err, store.ErrMoveSchemaChanged), errors.Is(err, store.ErrRestoreSchemaChanged):
+		return errMoveUpdated.Error()
+	case errors.Is(err, store.ErrMoveDiverged):
+		return errMoveDiverged.Error()
+	case errors.Is(err, store.ErrMoveNoKey):
+		return errMoveNoKey.Error()
+	case errors.Is(err, store.ErrNotEmpty), errors.Is(err, errSetupBusy), errors.Is(err, errSetupSave):
+		return SetupError(err)
+	}
+	var notice setupNotice
+	if errors.As(err, &notice) {
+		return notice.Error()
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) && store.IsUnavailable(err) {
+		return errMoveConnection.Error()
+	}
+	return SetupError(setupPostgresError(err, errMoveCopy))
+}
+
+// MoveErrorParams fills the placeholders of MoveError's message, or is nil
+// when it has none.
+func MoveErrorParams(err error) map[string]string {
+	if params := SetupErrorParams(err); params != nil {
+		return params
+	}
+	if value, ok := copyValueError(err); ok {
+		return SetupErrorParams(value)
+	}
+	return nil
+}
+
+// SwitchToPostgres points a stopped standalone server's settings at the
+// PostgreSQL database an online move cut over to. beforeSwitch runs first
+// (the move saves the settings it replaces).
+func SwitchToPostgres(dir, databaseURL string, beforeSwitch func() error) error {
+	cfg, err := config.Open(dir)
+	if err != nil {
+		return setupStage(ErrSetupLocalRead, err)
+	}
+	defer cfg.Close()
+	if err := beforeSwitch(); err != nil {
+		return setupStage(errSetupSave, err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.Database = config.Database{Driver: config.DatabasePostgres, URL: databaseURL, Mode: config.DatabaseModeStandalone}
+		return nil
+	}); err != nil {
+		return setupStage(errSetupSave, err)
+	}
+	return nil
+}
+
+// SetupErrorParams fills the placeholders of SetupError's message, or is
+// nil when it has none.
+func SetupErrorParams(err error) map[string]string {
+	if name := transferConflictName(err); name != "" {
+		return map[string]string{"name": name}
+	}
+	var value setupValueNotice
+	if errors.As(err, &value) {
+		return value.params()
+	}
+	return nil
+}
+
 // SetupError never includes connection strings or join-token material.
 func SetupError(err error) string {
 	if err == nil {
 		return ""
+	}
+	if transferConflictName(err) != "" {
+		return errTransferConflict.Error()
+	}
+	var value setupValueNotice
+	if errors.As(err, &value) {
+		return value.Error()
 	}
 	var notice setupNotice
 	if errors.As(err, &notice) {

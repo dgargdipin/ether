@@ -10,6 +10,32 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestScheduledBackupDefersUntilUpgradeStopsMakingProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status store.OnlineUpgradeStatus
+		want   bool
+	}{
+		{"snapshot", store.OnlineUpgradeStatus{Snapshot: true}, true},
+		{"pending", store.OnlineUpgradeStatus{Steps: 2, Done: 1}, true},
+		{"recent failure", store.OnlineUpgradeStatus{Failed: []string{"fixture/1"}}, true},
+		{"slow step", store.OnlineUpgradeStatus{Steps: 1, Working: "fixture/1", Stalled: 11 * time.Minute}, true},
+		{"idle queue", store.OnlineUpgradeStatus{Steps: 1, QueueIdle: true, Stalled: 11 * time.Minute}, false},
+		{"WAL hold", store.OnlineUpgradeStatus{Steps: 1, Working: "fixture/1", WALHeld: true, Stalled: 11 * time.Minute}, false},
+		{"24 hour fallback", store.OnlineUpgradeStatus{Steps: 1, Working: "fixture/1", Stalled: 24 * time.Hour}, false},
+		{"ongoing manual backup", store.OnlineUpgradeStatus{Steps: 1, WaitingRead: store.BackupRead, Stalled: 24 * time.Hour}, true},
+		{"way-back copy", store.OnlineUpgradeStatus{Steps: 1, Snapshot: true, Stalled: 24 * time.Hour}, true},
+		{"failed and stalled", store.OnlineUpgradeStatus{Failed: []string{"fixture/1"}, Stalled: 11 * time.Minute}, false},
+		{"finished", store.OnlineUpgradeStatus{Steps: 2, Done: 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scheduledUpgradeDeferred(tc.status); got != tc.want {
+				t.Fatalf("deferred = %v, want %v: %+v", got, tc.want, tc.status)
+			}
+		})
+	}
+}
+
 // A failing scheduled backup backs off instead of retrying every minute,
 // reports each attempt, and resumes the normal schedule once it succeeds.
 func TestScheduledBackupBacksOffAfterFailure(t *testing.T) {

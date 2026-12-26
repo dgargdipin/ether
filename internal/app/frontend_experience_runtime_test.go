@@ -165,7 +165,7 @@ func (*artworkProbe) Read(context.Context, frontend.ArtworkRequest, frontend.Ima
 }
 
 func TestSurfaceExperienceArtworkFollowsItemAuthorization(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true})
 	ctx := context.Background()
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
 		t.Fatal(err)
@@ -182,9 +182,7 @@ func TestSurfaceExperienceArtworkFollowsItemAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe := &artworkProbe{}
-	availability := a.availability
-	a.availability = nil
-	t.Cleanup(func() { a.availability = availability })
+
 	experience, err := a.newSurfaceExperience("jellyfin", probe)
 	if err != nil {
 		t.Fatal(err)
@@ -276,7 +274,7 @@ func TestRuntimeSuppliesSurfaceExperienceAndRejectsUnknownViewer(t *testing.T) {
 
 func TestSurfaceHomeRowsEnforceRestrictedCandidatePolicy(t *testing.T) {
 	ctx := context.Background()
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true})
 	if err := a.users.SyncFriends(ctx, []plextv.Friend{{PlexID: 77221, Username: "home-viewer", AllLibs: true}}); err != nil {
 		t.Fatal(err)
 	}
@@ -316,9 +314,7 @@ func TestSurfaceHomeRowsEnforceRestrictedCandidatePolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	oldAvailability := a.availability
-	a.availability = nil
-	t.Cleanup(func() { a.availability = oldAvailability })
+
 	service, err := a.newSurfaceExperience("jellyfin")
 	if err != nil {
 		t.Fatal(err)

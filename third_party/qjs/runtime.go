@@ -127,6 +127,13 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		option.Context,
 		runtimeConfig,
 	)
+	// A runtime that does not start must not stay in the shared cache.
+	started, wrt := false, runtime.wrt
+	defer func() {
+		if !started {
+			_ = wrt.Close(context.Background())
+		}
+	}()
 
 	compiled, err := runtime.wrt.CompileModule(option.Context, qjsBytes)
 	if err != nil {
@@ -162,6 +169,7 @@ func New(options ...Option) (runtime *Runtime, err error) {
 	}
 
 	runtime.initializeRuntime()
+	started = true
 
 	return runtime, nil
 }
@@ -198,32 +206,37 @@ func (r *Runtime) Close() {
 		return
 	}
 
+	// The module of a call that was killed at its deadline is closed already,
+	// and freeing its QJS runtime panics. The rest has to go all the same.
+	defer func() {
+		r.handle = nil
+
+		// Closing the wazero runtime closes the QJS module and the host
+		// modules. The compilation cache is shared by all runtimes: it kept
+		// the host modules, and through them this runtime with its memory.
+		if r.wrt != nil {
+			_ = r.wrt.Close(context.Background())
+			r.wrt = nil
+		}
+		r.module = nil
+
+		r.context = nil
+
+		if r.registry != nil {
+			r.registry.Clear()
+			r.registry = nil
+		}
+
+		// Clear function references
+		r.malloc = nil
+		r.free = nil
+		r.mem = nil
+	}()
+
 	// Free QJS runtime handle
 	if r.handle != nil {
 		r.FreeQJSRuntime()
-		r.handle = nil
 	}
-
-	// Close WASM module
-	if r.module != nil {
-		r.module.Close(r.context)
-		r.module = nil
-	}
-
-	// Clear references
-	if r.context != nil {
-		r.context = nil
-	}
-
-	if r.registry != nil {
-		r.registry.Clear()
-		r.registry = nil
-	}
-
-	// Clear function references
-	r.malloc = nil
-	r.free = nil
-	r.mem = nil
 }
 
 // Load executes a JavaScript file in the runtime's context.

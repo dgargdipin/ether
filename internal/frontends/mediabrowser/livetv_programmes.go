@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -395,7 +396,13 @@ func (i *instance) readProgrammePages(r *http.Request, viewer *frontend.Viewer, 
 	}
 	var rows []programmeRow
 	total, skip, remaining := 0, offset, limit
-	for from := q.From; from.Before(q.Until) && (count || remaining != 0); {
+	countLimit := 0
+	if count && limit >= 0 && limit <= fetchSize {
+		// The count covers the requested page even beyond the first count
+		// window. Ask for one extra match so clients can continue.
+		countLimit = max(1025, min(offset, math.MaxInt-limit-1)+limit+1)
+	}
+	for from := q.From; from.Before(q.Until) && (remaining != 0 || count && (countLimit == 0 || total < countLimit)); {
 		window := q
 		window.From, window.Until = from, minTime(q.Until, from.Add(frontend.MaxLiveGuideSpan))
 		if from.After(q.From) && from.After(window.Filter.MinStart) {
@@ -404,6 +411,9 @@ func (i *instance) readProgrammePages(r *http.Request, viewer *frontend.Viewer, 
 		}
 		window.Offset = skip
 		window.CountOnly = remaining == 0
+		if countLimit > 0 {
+			window.CountLimit = countLimit - total
+		}
 		for {
 			window.Limit = fetchSize
 			if remaining > 0 {

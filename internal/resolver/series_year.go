@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,13 @@ type seriesYears struct {
 	seen map[string]seriesYearVerdict
 }
 
+func (s *Service) yearCache(keep bool) *seriesYears {
+	if keep {
+		return &s.keepYears
+	}
+	return &s.years
+}
+
 func seriesYearKey(show core.RatingKey, year int) string {
 	return strconv.FormatInt(int64(show), 10) + "/" + strconv.Itoa(year)
 }
@@ -44,12 +52,13 @@ func seriesYearKey(show core.RatingKey, year int) string {
 // year among the results names another show. Lookups run once per show and
 // year (cached), never per release; failures stay unanswered and reject.
 func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq core.SearchRequest, results []core.Release) {
-	if s.seriesYearConflict == nil || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 || sreq.ManualQuery != "" {
+	if (s.seriesYearConflict == nil && !core.KeepWork(ctx)) || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 || sreq.ManualQuery != "" {
 		return
 	}
+	cache := s.yearCache(core.KeepWork(ctx))
 	years := map[int]bool{}
 	for _, rel := range results {
-		y := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+		y := episodeSeriesYearFor(rel, t, sreq)
 		if !releaseparse.SeriesYearMatches(y, sreq.Year) && !longRunningEpisodeYear(rel, t, sreq, y) {
 			years[y] = true
 		}
@@ -58,13 +67,18 @@ func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq co
 	lookups := 0
 	for y := range years {
 		key := seriesYearKey(t.ShowKey, y)
-		s.years.mu.Lock()
-		v, ok := s.years.seen[key]
-		s.years.mu.Unlock()
+		cache.mu.Lock()
+		v, ok := cache.seen[key]
+		cache.mu.Unlock()
 		if ok && now.Sub(v.at) < seriesYearTTL {
 			continue
 		}
+		if s.seriesYearConflict == nil {
+			// Without the lookup every resolve keeps the year check.
+			break
+		}
 		if lookups == maxSeriesYearLookups {
+			core.NoteKeepEvidenceGap(ctx) // later passes ask the rest
 			break
 		}
 		lookups++
@@ -75,33 +89,36 @@ func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq co
 		}
 		cancel()
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			if debuggate.Enabled(ctx, s.log) {
 				s.log.Debug("series year lookup failed; keeping the year check", "show", t.ShowKey, "year", y, "outcome", logredact.ErrorKind(err))
 			}
 			continue
 		}
-		s.years.mu.Lock()
-		if s.years.seen == nil {
-			s.years.seen = map[string]seriesYearVerdict{}
+		cache.mu.Lock()
+		if cache.seen == nil {
+			cache.seen = map[string]seriesYearVerdict{}
 		}
-		if len(s.years.seen) > 4096 {
-			for k, old := range s.years.seen {
+		if len(cache.seen) > 4096 {
+			for k, old := range cache.seen {
 				if now.Sub(old.at) >= seriesYearTTL {
-					delete(s.years.seen, k)
+					delete(cache.seen, k)
 				}
 			}
 		}
-		s.years.seen[key] = seriesYearVerdict{conflict: conflict, at: now}
-		s.years.mu.Unlock()
+		cache.seen[key] = seriesYearVerdict{conflict: conflict, at: now}
+		cache.mu.Unlock()
 	}
 }
 
-// seriesYearAccepted reports a differing series year the catalogue showed
-// names no other show. Unknown answers keep the year check.
-func (s *Service) seriesYearAccepted(show core.RatingKey, year int) bool {
-	s.years.mu.Lock()
-	defer s.years.mu.Unlock()
-	v, ok := s.years.seen[seriesYearKey(show, year)]
+// seriesYearAcceptedFor reports a differing series year the catalogue
+// showed names no other show, from the asking lane's answers. Unknown
+// answers keep the year check.
+func (s *Service) seriesYearAcceptedFor(keep bool, show core.RatingKey, year int) bool {
+	cache := s.yearCache(keep)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	v, ok := cache.seen[seriesYearKey(show, year)]
 	return ok && !v.conflict && s.now().Sub(v.at) < seriesYearTTL
 }
 
@@ -133,13 +150,29 @@ func longRunningEpisodeYear(rel core.Release, t *core.Title, req core.SearchRequ
 
 // seriesYearGuessed reports an episode release accepted despite a series
 // year that differs from the show's.
-func seriesYearGuessed(rel core.Release, sreq core.SearchRequest) bool {
-	return sreq.Type == core.TypeEpisode && !releaseparse.SeriesYearMatches(releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year), sreq.Year)
+func seriesYearGuessed(rel core.Release, t *core.Title, sreq core.SearchRequest) bool {
+	return sreq.Type == core.TypeEpisode && !releaseparse.SeriesYearMatches(episodeSeriesYearFor(rel, t, sreq), sreq.Year)
+}
+
+func episodeSeriesYearFor(rel core.Release, t *core.Title, req core.SearchRequest) int {
+	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	parsedTitle := strings.TrimSpace(rel.Info.Title)
+	if year == 0 || len(parsedTitle) != 4 || parsedTitle != strconv.Itoa(year) ||
+		!releaseparse.EpisodeSeriesYearIsTitle(rel.Name) {
+		return year
+	}
+	for _, title := range expectedTitlesFor(t, req) {
+		if releaseparse.TitlesMatch(parsedTitle, title) {
+			return 0
+		}
+	}
+	return year
 }
 
 // hasSeriesNamesake asks only on use and caches bounded catalogue answers.
 func (s *Service) hasSeriesNamesake(ctx context.Context, t *core.Title, req core.SearchRequest) bool {
 	if s.seriesNamesake == nil || t == nil {
+		// Nothing to ask: every resolve ranks without a namesake.
 		return false
 	}
 	if s.hasSeriesNamesakeTitle(ctx, t.ShowKey, req.Title, req.Year) {
@@ -155,11 +188,12 @@ func (s *Service) hasSeriesNamesakeTitle(ctx context.Context, showKey core.Ratin
 	if title == "" {
 		return false
 	}
+	cache := s.yearCache(core.KeepWork(ctx))
 	key := "namesake/" + seriesYearKey(showKey, year) + "/" + title
 	now := s.now()
-	s.years.mu.Lock()
-	v, ok := s.years.seen[key]
-	s.years.mu.Unlock()
+	cache.mu.Lock()
+	v, ok := cache.seen[key]
+	cache.mu.Unlock()
 	if ok && now.Sub(v.at) < seriesYearTTL {
 		return v.conflict
 	}
@@ -170,16 +204,17 @@ func (s *Service) hasSeriesNamesakeTitle(ctx context.Context, showKey core.Ratin
 	defer cancel()
 	found, err := s.seriesNamesake(lookup, showKey, title, year)
 	if err != nil {
-		return false
+		core.NoteKeepEvidenceGap(ctx)
+		return core.KeepWork(ctx)
 	}
-	s.years.mu.Lock()
-	if s.years.seen == nil {
-		s.years.seen = map[string]seriesYearVerdict{}
+	cache.mu.Lock()
+	if cache.seen == nil {
+		cache.seen = map[string]seriesYearVerdict{}
 	}
-	if len(s.years.seen) >= 4096 {
-		clear(s.years.seen)
+	if len(cache.seen) >= 4096 {
+		clear(cache.seen)
 	}
-	s.years.seen[key] = seriesYearVerdict{conflict: found, at: now}
-	s.years.mu.Unlock()
+	cache.seen[key] = seriesYearVerdict{conflict: found, at: now}
+	cache.mu.Unlock()
 	return found
 }

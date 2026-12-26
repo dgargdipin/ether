@@ -97,17 +97,17 @@ func TestContinueWatchingMixedHomeMembership(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.srv.setRecommender(&onDeckLayoutRecommender{always: true})
-	mc := decodeJSON(t, f.get(t, "/hubs?identifier=home.continue,home.ondeck", jsonAccept...))
-	hubs := mc["Hub"].([]any)
-	if len(hubs) != 2 {
-		t.Fatalf("Home shelves: %v", mc)
-	}
-	for i, wantID := range []string{"home.continue", "home.ondeck"} {
-		hub := hubs[i].(map[string]any)
-		if hub["hubIdentifier"] != wantID {
-			t.Fatalf("custom placement: %v", mc)
+	f.srv.setRecommender(&onDeckLayoutRecommender{})
+	// Continue Watching holds the film and both episodes, so On Deck would
+	// only repeat the episodes: it is left out unless it is asked for alone.
+	for i, query := range []string{"home.continue,home.ondeck", "home.ondeck"} {
+		wantID := []string{"home.continue", "home.ondeck"}[i]
+		mc := decodeJSON(t, f.get(t, "/hubs?identifier="+query, jsonAccept...))
+		hubs := mc["Hub"].([]any)
+		if len(hubs) != 1 || hubs[0].(map[string]any)["hubIdentifier"] != wantID {
+			t.Fatalf("Home shelves %q: %v", query, mc)
 		}
+		hub := hubs[0].(map[string]any)
 		want := map[string]bool{ep.Key.String(): true, bbE2.Key.String(): true}
 		if i == 0 {
 			want[fightClub.Key.String()] = true
@@ -132,8 +132,8 @@ func TestContinueWatchingMixedHomeMembership(t *testing.T) {
 	if err := st.Progress(ctx, ownerUser.ID, fightClub.Key, 0, time.Hour, "stopped"); err != nil {
 		t.Fatal(err)
 	}
-	mc = decodeJSON(t, f.get(t, "/hubs?identifier=home.continue,home.ondeck", jsonAccept...))
-	hubs = mc["Hub"].([]any)
+	mc := decodeJSON(t, f.get(t, "/hubs?identifier=home.continue,home.ondeck", jsonAccept...))
+	hubs := mc["Hub"].([]any)
 	if len(hubs) != 1 || hubs[0].(map[string]any)["hubIdentifier"] != "home.continue" {
 		t.Fatalf("duplicate series shelf: %v", mc)
 	}

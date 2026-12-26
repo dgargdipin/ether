@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -49,6 +50,7 @@ type device struct {
 }
 
 type capture struct {
+	fromClient         bool
 	id                 string
 	owner              [32]byte
 	deviceKey          string
@@ -61,6 +63,7 @@ type capture struct {
 	started            time.Time
 	deadline           time.Time
 	finished           time.Time
+	retainUntil        time.Time
 	state              string
 	discover           []DeviceInfo
 	discoveryRingStart uint64
@@ -227,6 +230,9 @@ func (r *Recorder) touchDeviceLocked(e Event, now time.Time) {
 		if len(r.devices) >= maxDevices {
 			for i, key := range r.devOrder {
 				if !r.capturingDeviceLocked(key, now) {
+					if e.Time.Before(r.devices[key].info.LastSeen) {
+						return
+					}
 					r.devOrder = slices.Delete(r.devOrder, i, i+1)
 					r.dropDeviceLocked(key)
 					break
@@ -239,6 +245,12 @@ func (r *Recorder) touchDeviceLocked(e Event, now time.Time) {
 	if !e.Time.Before(d.info.LastSeen) {
 		d.info.LastSeen = e.Time
 		r.devOrder = refreshRecency(r.devOrder, e.DeviceKey)
+		// Persisted sightings may arrive after more recent in-memory traffic.
+		if n := len(r.devOrder); n > 1 && e.Time.Before(r.devices[r.devOrder[n-2]].info.LastSeen) {
+			slices.SortStableFunc(r.devOrder, func(a, b string) int {
+				return r.devices[a].info.LastSeen.Compare(r.devices[b].info.LastSeen)
+			})
+		}
 	}
 	updateDeviceField(&d.viewerID, &d.viewerAt, e.ViewerID, e.Time)
 	updateDeviceField(&d.info.Name, &d.nameAt, e.DeviceName, e.Time)
@@ -383,6 +395,30 @@ func (r *Recorder) eachLocked(fn func(Event)) {
 	for i := 0; i < r.n; i++ {
 		fn(r.ring[(start+i)%maxEvents])
 	}
+}
+
+// RefreshDevices restores recent playback sightings without replaying them as
+// capture events or refreshing their original timestamps.
+func (r *Recorder) RefreshDevices(ctx context.Context) error {
+	if r.deps.RecentPlaybackDevices == nil {
+		return nil
+	}
+	events, err := r.deps.RecentPlaybackDevices(ctx, r.now().Add(-deviceRecent), maxDevices)
+	if err != nil || len(events) == 0 {
+		return err
+	}
+	uses := r.secretUses()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	r.pruneDevicesLocked(now)
+	for _, e := range events {
+		e = boundEvent(e, uses)
+		if e.DeviceKey != "" && e.Time.Add(deviceRecent).After(now) {
+			r.touchDeviceLocked(e, now)
+		}
+	}
+	return nil
 }
 
 // Devices returns device cards seen within deviceRecent. Ids are opaque.
@@ -554,24 +590,30 @@ func (r *Recorder) Expire() {
 func (r *Recorder) expireLocked() {
 	now := r.now()
 	r.history.expire(now)
-	for _, c := range r.captures {
+	for id, c := range r.captures {
+		if c.state == "finished" && !c.building && !now.Before(c.retainUntil) {
+			delete(r.captures, id)
+			continue
+		}
 		if c.state == "recording" && !now.Before(c.deadline) {
-			r.finishLocked(c, c.deadline)
+			r.finishLocked(c, now)
 			c.autoFinished = true
 		}
 	}
 	r.pruneDevicesLocked(now)
 }
 
-func (r *Recorder) finishLocked(c *capture, at time.Time) {
+func (r *Recorder) finishLocked(c *capture, now time.Time) {
 	if c.state != "recording" || c.frozen {
 		return
 	}
-	if at.After(c.deadline) {
-		at = c.deadline
-	}
 	c.state = "finished"
-	c.finished = at
+	c.finished = now
+	if now.After(c.deadline) {
+		c.finished = c.deadline
+	}
+	// A delayed finish still gets a full retention window after the state transition.
+	c.retainUntil = now.Add(15 * time.Minute)
 	c.frozen = true
 	c.coal = nil
 	r.rememberDeviceSnap(c)
@@ -630,7 +672,7 @@ func (r *Recorder) rememberDeviceSnap(c *capture) {
 	if c == nil || c.deviceKey == "" {
 		return
 	}
-	if d := r.devices[c.deviceKey]; d != nil {
+	if d := r.devices[c.deviceKey]; d != nil && !c.fromClient {
 		c.deviceSnap = d.info
 		c.viewerID = d.viewerID
 	}
@@ -778,8 +820,16 @@ func (r *Recorder) subjectLocked(c *capture, e Event) bool {
 	if c.deviceKey == "" {
 		return false
 	}
+	if c.fromClient && e.ViewerID != 0 && e.ViewerID != c.viewerID {
+		return false
+	}
 	if e.DeviceKey == c.deviceKey {
 		return true
+	}
+	if c.fromClient {
+		return e.DeviceKey == "" && !e.Uncorrelated && e.SessionKey != "" &&
+			(e.Kind == KindEncoderStarted || e.Kind == KindEncoderFailed) &&
+			r.sessions[e.SessionKey] == c.deviceKey
 	}
 	// Image and media loaders may send only the viewer token, without the app's device
 	// headers. Keep those requests as explicitly unattributed viewer traffic.

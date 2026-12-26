@@ -16,6 +16,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -26,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,8 +39,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
-	_ "github.com/braedonsaunders/ether/internal/identity/schema"
+	identityschema "github.com/braedonsaunders/ether/internal/identity/schema"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -139,7 +142,15 @@ CREATE TABLE auth_users_new (
 	updated_at         INTEGER NOT NULL,
 	last_seen_at       INTEGER NOT NULL DEFAULT 0
 );
-INSERT INTO auth_users_new SELECT * FROM auth_users;
+INSERT INTO auth_users_new (
+	id, plex_id, uuid, username, title, email, thumb, is_owner, is_home,
+	restricted, active, origin, plex_sections, stream_limit, max_content_rating,
+	subtitle_languages, audio_languages, allowed_sections, created_at, updated_at, last_seen_at
+)
+SELECT id, plex_id, uuid, username, title, email, thumb, is_owner, is_home,
+	restricted, active, origin, plex_sections, stream_limit, max_content_rating,
+	subtitle_languages, audio_languages, allowed_sections, created_at, updated_at, last_seen_at
+FROM auth_users;
 DROP TABLE auth_users;
 ALTER TABLE auth_users_new RENAME TO auth_users;
 CREATE UNIQUE INDEX auth_users_one_owner ON auth_users(is_owner) WHERE is_owner=1;
@@ -372,10 +383,11 @@ type cacheEntry struct {
 
 // Service implements core.Auth and plextv.UserSync.
 type Service struct {
-	profileWrites *store.Outbox[int64, func(context.Context) error]
-	db            *sql.DB
-	o             Options
-	log           *slog.Logger
+	profileWrites   *store.Outbox[int64, func(context.Context) error]
+	sessionRenewals *store.Outbox[string, int64]
+	db              *sql.DB
+	o               Options
+	log             *slog.Logger
 
 	mu           sync.RWMutex
 	users        map[int64]*row  // by local id
@@ -388,6 +400,8 @@ type Service struct {
 	ownerPlexID  int64
 	plexDefaults map[int64]PlexViewerDefaults
 	gen          atomic.Uint64
+	access       atomic.Uint64 // without pictures and languages
+	plexEpoch    atomic.Int64
 
 	activeHomeProfiles int // protected by mu and published with users
 	hasCachedHome      bool
@@ -431,6 +445,9 @@ type ViewerEvent struct {
 	StreamLimit      int
 	MaxContentRating string
 	AllowedLibraries []core.LibraryID
+	PreferredQuality string
+	MaxHeight        int
+	MaxBitrateKbps   int
 	GrantKind        string
 }
 
@@ -470,12 +487,26 @@ func (s *Service) unknownTokenRefresher() func(context.Context) error {
 	return fn
 }
 
-// Generation changes when a household member loses access.
+// Generation changes when cached household access or viewer settings change.
 func (s *Service) Generation() uint64 {
 	if s == nil {
 		return 0
 	}
 	return s.gen.Load()
+}
+
+// AccessGeneration changes when what a viewer may see may have changed, and not
+// for a new picture or the languages somebody chose.
+func (s *Service) AccessGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.access.Load()
+}
+
+func (s *Service) accessChanged() {
+	s.access.Add(1)
+	s.gen.Add(1)
 }
 
 type row struct {
@@ -489,9 +520,10 @@ type row struct {
 	// OwnerEnabled is the owner's pause decision (owner_enabled);
 	// PlexShared is whether plex.tv still shares the server with this
 	// viewer (plex_shared); HasPlex is plex_id IS NOT NULL.
-	OwnerEnabled bool
-	PlexShared   bool
-	HasPlex      bool
+	OwnerEnabled      bool
+	PlexShared        bool
+	HasPlex           bool
+	inheritsLanguages bool
 }
 
 var (
@@ -541,16 +573,21 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	if err := backfillPlexLinks(ctx, db); err != nil {
 		return nil, err
 	}
+	if err := seedDelegationSigningKey(ctx, db); err != nil {
+		return nil, err
+	}
 	if err := s.reload(ctx); err != nil {
 		return nil, err
 	}
-	if o.AsyncProfileRefresh {
+	if o.AsyncProfileRefresh && !store.HasBookkeeping(db) {
 		s.profileWrites = store.NewOutbox(store.OutboxOptions[int64, func(context.Context) error]{
-			Name: "Plex viewer profiles", Logger: s.log, Cap: o.MaxCacheEntries, Timeout: time.Second,
+			SQLiteDB: db,
+			Name:     "Plex viewer profiles", Logger: s.log, Cap: o.MaxCacheEntries, Timeout: time.Second,
 			MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
 			Apply: func(ctx context.Context, _ int64, write func(context.Context) error) error { return write(ctx) },
 		})
 	}
+	s.sessionRenewals = s.newSessionRenewals()
 	return s, nil
 }
 
@@ -560,8 +597,29 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-const userCols = `id, COALESCE(plex_id, 0), uuid, username, COALESCE(NULLIF(profile_name, ''),title), email, CASE WHEN profile_photo_tag<>'' THEN '/ether/api/profile-photo/' || id || '/' || profile_photo_tag ELSE thumb END, is_owner, is_home, restricted, active, origin,
-	plex_sections, stream_limit, max_content_rating, subtitle_languages, audio_languages, allowed_libraries, last_seen_at, CASE WHEN created_at>0 THEN created_at ELSE COALESCE((SELECT MIN(event_time) FROM (SELECT verified_at AS event_time FROM identity_links WHERE viewer_id=auth_users.id AND verified_at>0 UNION ALL SELECT created_at AS event_time FROM auth_tokens WHERE user_id=auth_users.id AND created_at>0 UNION ALL SELECT last_seen_at AS event_time WHERE last_seen_at>0) AS known_times),0) END, updated_at, COALESCE(owner_enabled, 1), COALESCE(plex_shared, 1), plex_id, COALESCE(hidden, 0), profile_name`
+// userColumns are the columns scanRow reads. Until auth_legacy_created/1 has
+// stored every old account's creation time, an account without one derives
+// it; afterwards created_at is read as stored.
+func userColumns(ctx context.Context, db *sql.DB) string {
+	if applied, err := store.Applied(ctx, db, identityschema.LegacyCreatedComponent, identityschema.LegacyCreatedVersion); err == nil && applied {
+		return userColsStored
+	}
+	return userColsLegacy
+}
+
+const (
+	userColsHead = `id, COALESCE(plex_id, 0), uuid, username, COALESCE(NULLIF(profile_name, ''),title), email, CASE WHEN profile_photo_tag<>'' THEN '/ether/api/profile-photo/' || id || '/' || profile_photo_tag ELSE thumb END, is_owner, is_home, restricted, active, origin,
+	plex_sections, stream_limit, max_content_rating,
+	subtitle_languages, audio_languages,
+	allowed_libraries, last_seen_at, `
+	userColsTail = `, updated_at, COALESCE(owner_enabled, 1), COALESCE(plex_shared, 1), plex_id, COALESCE(hidden, 0), profile_name,
+	CASE WHEN inherits_languages=1 AND audio_languages='[]' AND subtitle_languages='[]'
+		AND NOT EXISTS (SELECT 1 FROM trackprefs_rules WHERE user_id=auth_users.id)
+		THEN (SELECT languages FROM auth_language_defaults) END,
+	(SELECT rules FROM trackprefs_rules WHERE user_id=0), default_vela_skin_id`
+	userColsStored = userColsHead + `CASE WHEN created_at>0 THEN created_at ELSE 0 END` + userColsTail
+	userColsLegacy = userColsHead + `CASE WHEN created_at>0 THEN created_at ELSE ` + identityschema.LegacyCreatedAt + ` END` + userColsTail
+)
 
 func scanRow(sc interface{ Scan(...any) error }) (*row, error) {
 	var r row
@@ -569,16 +627,21 @@ func scanRow(sc interface{ Scan(...any) error }) (*row, error) {
 	var plexSecs, subs, auds, secs string
 	var lastSeen, created, updated int64
 	var rawPlexID sql.NullInt64
+	var languageFallback, sharedRules sql.NullString
 	if err := sc.Scan(&r.ID, &r.PlexID, &r.UUID, &r.Username, &r.Title, &r.Email, &r.Thumb, &isOwner, &home,
-		&restricted, &active, &r.Origin, &plexSecs, &r.StreamLimit, &r.MaxContentRating, &subs, &auds, &secs, &lastSeen, &created, &updated, &ownerEnabled, &plexShared, &rawPlexID, &hidden, &r.ProfileName); err != nil {
+		&restricted, &active, &r.Origin, &plexSecs, &r.StreamLimit, &r.MaxContentRating, &subs, &auds, &secs, &lastSeen, &created, &updated, &ownerEnabled, &plexShared, &rawPlexID, &hidden, &r.ProfileName, &languageFallback, &sharedRules, &r.DefaultVelaSkinID); err != nil {
 		return nil, err
 	}
 	r.IsOwner, r.Home, r.Restricted, r.Active = isOwner == 1, home == 1, restricted == 1, active == 1
 	r.PlexRestricted = r.Restricted
+	r.inheritsLanguages = languageFallback.Valid
 	r.OwnerEnabled, r.PlexShared, r.HasPlex, r.Hidden = ownerEnabled == 1, plexShared == 1, rawPlexID.Valid, hidden == 1
 	_ = json.Unmarshal([]byte(plexSecs), &r.PlexSections)
 	_ = json.Unmarshal([]byte(subs), &r.SubtitleLanguages)
 	_ = json.Unmarshal([]byte(auds), &r.AudioLanguages)
+	if r.inheritsLanguages {
+		r.AudioLanguages, r.SubtitleLanguages = inheritedViewerLanguages(languageFallback.String, sharedRules.String)
+	}
 	_ = json.Unmarshal([]byte(secs), &r.AllowedLibraries)
 	if created > 0 {
 		r.CreatedAt = time.Unix(created, 0).UTC()
@@ -616,6 +679,9 @@ func (s *Service) Close() {
 		if err := s.profileWrites.Close(ctx); err != nil {
 			s.log.Warn("Plex profile writes still pending", "err", err)
 		}
+	}
+	if err := s.sessionRenewals.Close(ctx); err != nil {
+		s.log.Warn("owner session renewals still pending", "err", err)
 	}
 	if err := store.RetryWrite(ctx, time.Second, s.FlushSeen); err != nil {
 		s.log.Warn("Plex activity writes still pending", "err", err)
@@ -668,7 +734,13 @@ func (s *Service) reload(ctx context.Context) error {
 	// has already published their removal and returned successfully.
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT `+userCols+` FROM auth_users`)
+	// Read the epoch before taking the snapshot. If a peer commits during
+	// reload, the next request will observe its newer epoch.
+	var plexEpoch int64
+	if err := s.db.QueryRowContext(ctx, `SELECT epoch FROM auth_plex_epoch WHERE id=1`).Scan(&plexEpoch); err != nil {
+		return err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users`)
 	if err != nil {
 		return fmt.Errorf("auth: load users: %w", err)
 	}
@@ -745,6 +817,7 @@ func (s *Service) reload(ctx context.Context) error {
 		oldActive := oldUsers[id] != nil && oldUsers[id].Active
 		newActive := users[id] != nil && users[id].Active
 		if tokens[h] != id || (oldActive && !newActive) {
+			delete(s.pos, h)
 			s.retireHashLocked(h)
 			s.tokenGen[h]++
 		}
@@ -753,6 +826,8 @@ func (s *Service) reload(ctx context.Context) error {
 		if _, ok := oldTokens[h]; ok {
 			continue
 		}
+		delete(s.pos, h)
+		s.retireCacheLocked(h)
 		if s.tokenGen[h] == 0 {
 			s.tokenGen[h] = 1
 		} else {
@@ -760,10 +835,15 @@ func (s *Service) reload(ctx context.Context) error {
 			s.tokenGen[h]++
 		}
 	}
-	changed := !plexDefaultsEqual(s.plexDefaults, defaults) || userThumbsChanged(oldUsers, users) || userActiveChanged(oldUsers, users)
+	access := !plexDefaultsEqual(s.plexDefaults, defaults) || userAccessChanged(oldUsers, users)
+	changed := access || userThumbsChanged(oldUsers, users) || userLanguagesChanged(oldUsers, users)
 	s.users, s.byPlex, s.tokens, s.serverTokens, s.ownerPlexID, s.plexDefaults = users, byPlex, tokens, serverTokens, owner, defaults
 	s.activeHomeProfiles = activeHomeProfiles
 	s.hasCachedHome = hasCachedHome
+	s.plexEpoch.Store(plexEpoch)
+	if access {
+		s.access.Add(1)
+	}
 	if changed {
 		s.gen.Add(1)
 	}
@@ -804,10 +884,17 @@ func userThumbsChanged(prev, next map[int64]*row) bool {
 	return false
 }
 
-func userActiveChanged(prev, next map[int64]*row) bool {
-	if len(prev) == 0 {
-		return false
+func userLanguagesChanged(prev, next map[int64]*row) bool {
+	for id, r := range next {
+		if old := prev[id]; old != nil && (old.inheritsLanguages != r.inheritsLanguages ||
+			!slices.Equal(old.AudioLanguages, r.AudioLanguages) || !slices.Equal(old.SubtitleLanguages, r.SubtitleLanguages)) {
+			return true
+		}
 	}
+	return false
+}
+
+func userAccessChanged(prev, next map[int64]*row) bool {
 	for id, cur := range next {
 		old := prev[id]
 		if old == nil {
@@ -816,7 +903,11 @@ func userActiveChanged(prev, next map[int64]*row) bool {
 			}
 			continue
 		}
-		if old.Active != cur.Active {
+		if old.Active != cur.Active || old.IsOwner != cur.IsOwner || old.OwnerEnabled != cur.OwnerEnabled ||
+			old.Home != cur.Home || old.Restricted != cur.Restricted || old.PlexShared != cur.PlexShared ||
+			old.PlexID != cur.PlexID || old.Hidden != cur.Hidden || old.StreamLimit != cur.StreamLimit ||
+			old.MaxContentRating != cur.MaxContentRating || !slices.Equal(old.AllowedLibraries, cur.AllowedLibraries) ||
+			!slices.Equal(old.PlexSections, cur.PlexSections) {
 			return true
 		}
 	}
@@ -903,18 +994,39 @@ func (s *Service) Authenticate(ctx context.Context, token string) (*core.User, e
 // Callers must keep the receipt from this call. Reconstructing one from the
 // request does not establish which branch accepted it.
 func (s *Service) Accept(ctx context.Context, token string) (*core.User, Acceptance, error) {
+	return s.accept(ctx, token, false)
+}
+
+// ReadOwner verifies an existing owner credential without reconciling Plex
+// shares, provisioning viewers, or writing session renewals on the request.
+func (s *Service) ReadOwner(ctx context.Context, token string) (*core.User, error) {
+	if IsOwnerSession(token) {
+		return s.ownerSession(ctx, token, true)
+	}
+	u, _, err := s.accept(ctx, token, true)
+	if err == nil && (u == nil || !u.IsOwner) {
+		return nil, core.ErrUnauthorized
+	}
+	return u, err
+}
+
+func (s *Service) accept(ctx context.Context, token string, ownerRead bool) (*core.User, Acceptance, error) {
 	token = strings.TrimSpace(token)
 	if token == "" || core.IsGrantCredential(token) || core.IsAPIKeyCredential(token) {
 		return nil, Acceptance{}, core.ErrUnauthorized
 	}
 	if strings.HasPrefix(token, delegationPrefix) {
-		u, expires, err := s.authenticateDelegation(ctx, token)
+		u, expires, generation, err := s.authenticateDelegation(ctx, token)
 		if err != nil {
 			return nil, Acceptance{}, err
 		}
 		h := HashToken(token)
 		s.mu.Lock()
-		acc := s.mintLocked(h, originDelegation, u.ID, uint64(expires.Unix()), expires)
+		origin := originDelegation
+		if strings.HasPrefix(token, signedDelegationPrefix) {
+			origin = originSignedDelegation
+		}
+		acc := s.mintLocked(h, origin, u.ID, generation, expires)
 		s.mu.Unlock()
 		return u, acc, nil
 	}
@@ -924,6 +1036,9 @@ func (s *Service) Accept(ctx context.Context, token string) (*core.User, Accepta
 		return nil, Acceptance{}, core.ErrUnauthorized
 	}
 	h := HashToken(token)
+	if err := s.syncPlexCredential(ctx); err != nil {
+		return nil, Acceptance{}, err
+	}
 	now := s.o.Now()
 
 	s.mu.RLock()
@@ -986,6 +1101,10 @@ func (s *Service) Accept(ctx context.Context, token string) (*core.User, Accepta
 	if s.o.Validator == nil && s.unknownTokenRefresher() == nil {
 		return nil, Acceptance{}, core.ErrUnauthorized
 	}
+	if ownerRead {
+		out, err := s.validateResultMode(ctx, token, h, true)
+		return out.user, out.acc, err
+	}
 	return s.validate(ctx, token, h)
 }
 
@@ -1047,10 +1166,23 @@ func (s *Service) validate(ctx context.Context, token, h string) (*core.User, Ac
 	return out.user, out.acc, err
 }
 
-func (s *Service) validateOnce(ctx context.Context, token, h string) (validation, error) {
+func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead bool) (validation, error) {
 	// Prefer the owner-side share sync so newly learned friends retain the
 	// library limits and profile supplied by the server's share list.
-	if refresh := s.unknownTokenRefresher(); refresh != nil {
+	s.mu.RLock()
+	_, previouslyAccepted := s.pos[h]
+	_, previouslyRejected := s.neg[h]
+	s.mu.RUnlock()
+	refresh := s.unknownTokenRefresher()
+	firstCheck := !ownerRead && refresh != nil && !previouslyAccepted && !previouslyRejected
+	if firstCheck {
+		var known bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth_checked_plex_tokens WHERE token_hash=?)`, h).Scan(&known); err != nil {
+			return validation{}, err
+		}
+		firstCheck = !known
+	}
+	if firstCheck {
 		_ = refresh(ctx)
 		if u, acc, matched, err := s.acceptDurable(h, s.o.Now()); matched {
 			var plexID int64
@@ -1074,7 +1206,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 	acct, err := s.o.Validator.Account(ctx, token)
 	if err != nil {
 		if errors.Is(err, core.ErrUnauthorized) {
-			s.reject(h)
+			s.discardPositivePlexValidation(h)
 			return validation{}, core.ErrUnauthorized
 		}
 		u, acc, staleErr := s.stale(h, err)
@@ -1087,6 +1219,9 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 	if acct == nil || acct.ID <= 0 {
 		s.reject(h)
 		return validation{}, core.ErrUnauthorized
+	}
+	if err := s.syncPlexCredential(ctx); err != nil {
+		return validation{}, err
 	}
 	// Membership changes must remain available while plex.tv is slow. Only
 	// local membership decisions and writes hold this lock, never network I/O.
@@ -1102,6 +1237,15 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 	}
 	s.mu.RUnlock()
 
+	if ownerRead && acct.ID != owner {
+		// This credential may still belong to a valid viewer. Drop older
+		// positive evidence without rejecting its use on viewer routes.
+		s.mu.Lock()
+		delete(s.pos, h)
+		s.retireCacheLocked(h)
+		s.mu.Unlock()
+		return validation{}, core.ErrUnauthorized
+	}
 	if revoked {
 		s.rejectNotShared(h, acct.ID)
 		return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
@@ -1118,6 +1262,9 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		s.membershipMu.Unlock()
 		ok, err := s.o.Validator.HasServer(ctx, token, acct.ID, owner)
 		s.membershipMu.Lock()
+		if epochErr := s.syncPlexCredential(ctx); epochErr != nil {
+			return validation{}, epochErr
+		}
 		if s.OwnerPlexID() != owner {
 			return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
 		}
@@ -1127,14 +1274,19 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		currentID := s.byPlex[acct.ID]
 		current := s.users[currentID]
 		synced := current != nil && current.Active && current.Origin == originFriend
+		inactive := current != nil && !current.Active
 		s.mu.RUnlock()
+		if inactive {
+			s.rejectNotShared(h, acct.ID)
+			return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
+		}
 		if synced {
 			localID = currentID
 			break
 		}
 		if err != nil {
 			if errors.Is(err, core.ErrUnauthorized) {
-				s.reject(h)
+				s.discardPositivePlexValidation(h)
 				return validation{}, core.ErrUnauthorized
 			}
 			u, acc, staleErr := s.stale(h, err)
@@ -1146,10 +1298,10 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		}
 		if !ok {
 			if known {
-				if _, err := s.db.ExecContext(ctx, `UPDATE auth_users SET active=0, plex_shared=0 WHERE id=? AND origin=? AND is_owner=0`, localID, originValidated); err != nil {
+				if _, err := s.db.ExecContext(ctx, `UPDATE auth_users SET active=0, plex_shared=0 WHERE id=? AND origin=? AND is_owner=0 AND active=1`, localID, originValidated); err != nil {
 					return validation{}, err
 				}
-				s.gen.Add(1)
+				s.accessChanged()
 				if err := s.reload(ctx); err != nil {
 					return validation{}, err
 				}
@@ -1161,7 +1313,23 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		}
 		// A sync may have revoked this account during HasServer. The upsert
 		// preserves active=0 on existing rows; activeUser below then refuses it.
-		if currentID > 0 && s.profileWrites != nil {
+		if currentID > 0 && store.HasBookkeeping(s.db) {
+			localID = currentID
+			at := s.o.Now().Unix()
+			profile := *acct
+			store.QueueBookkeeping(s.db, store.BookkeepingKey{Kind: "Plex viewer profile", ID: strconv.FormatInt(currentID, 10)}, store.BookkeepingWrite{
+				ObservedAt: at,
+				Apply: func(ctx context.Context, tx *sql.Tx) error {
+					err := saveValidatedProfile(ctx, tx, &profile, owner, at, currentID)
+					if errors.Is(err, core.ErrUnauthorized) {
+						// A membership change made the observation obsolete.
+						return nil
+					}
+					return err
+				},
+				Committed: s.reloadAfterProfileWrite, CommitGroup: "Plex profile refresh",
+			})
+		} else if currentID > 0 && s.profileWrites != nil {
 			localID = currentID
 			at := s.o.Now().Unix()
 			profile := *acct
@@ -1182,7 +1350,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		localID = s.byPlex[owner]
 		s.mu.RUnlock()
 	}
-	if localID > 0 && acct.Thumb != "" {
+	if !ownerRead && localID > 0 && acct.Thumb != "" {
 		s.mu.RLock()
 		cur := s.users[localID]
 		thumbDiffers := cur != nil && cur.Active && cur.Thumb != acct.Thumb
@@ -1190,12 +1358,21 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 		if thumbDiffers {
 			viewer, plexID, thumb, at := localID, acct.ID, acct.Thumb, s.o.Now().Unix()
 			write := func(ctx context.Context) error {
-				if _, err := s.db.ExecContext(ctx, `UPDATE auth_users SET thumb=?, updated_at=? WHERE id=? AND plex_id=? AND active=1 AND updated_at<=?`, thumb, at, viewer, plexID, at); err != nil {
+				if _, err := s.db.ExecContext(ctx, plexThumbUpdate, thumb, at, viewer, plexID, at); err != nil {
 					return err
 				}
 				return s.reload(ctx)
 			}
-			if s.profileWrites != nil {
+			if store.HasBookkeeping(s.db) {
+				store.QueueBookkeeping(s.db, store.BookkeepingKey{Kind: "Plex viewer thumb", ID: strconv.FormatInt(viewer, 10)}, store.BookkeepingWrite{
+					ObservedAt: at,
+					Apply: func(ctx context.Context, tx *sql.Tx) error {
+						_, err := tx.ExecContext(ctx, plexThumbUpdate, thumb, at, viewer, plexID, at)
+						return err
+					},
+					Committed: s.reloadAfterProfileWrite, CommitGroup: "Plex profile refresh",
+				})
+			} else if s.profileWrites != nil {
 				if _, pending := s.profileWrites.Pending(viewer); !pending {
 					s.profileWrites.Enqueue(viewer, write)
 				}
@@ -1219,8 +1396,13 @@ func (s *Service) validateOnce(ctx context.Context, token, h string) (validation
 	}
 	s.mu.Unlock()
 	if u == nil {
-		s.rejectNotShared(h, acct.ID)
+		if !ownerRead {
+			s.rejectNotShared(h, acct.ID)
+		}
 		return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
+	}
+	if firstCheck {
+		s.rememberPlexCheck(ctx, h)
 	}
 	s.touch(u.ID, s.o.Now())
 	return validation{user: u, acc: acc, plexID: u.PlexID}, nil
@@ -1258,10 +1440,10 @@ func (s *Service) stale(h string, cause error) (*core.User, Acceptance, error) {
 	}
 	s.mu.Unlock()
 	if u != nil {
-		s.log.Warn("plex.tv unreachable; using cached token validation", "err", cause)
+		s.log.Warn("plex.tv unreachable; using cached token validation")
 		return u, acc, nil
 	}
-	return nil, Acceptance{}, fmt.Errorf("auth: validate token with plex.tv: %w", cause)
+	return nil, Acceptance{}, fmt.Errorf("%w: %w", ErrPlexUnreachable, cause)
 }
 
 // evictLocked bounds the caches; callers hold s.mu for writing.
@@ -1297,6 +1479,14 @@ func (s *Service) evictLocked() {
 	}
 }
 
+// Do not accept a stale success after plex.tv refused this credential.
+func (s *Service) discardPositivePlexValidation(hash string) {
+	s.mu.Lock()
+	delete(s.pos, hash)
+	s.retireCacheLocked(hash)
+	s.mu.Unlock()
+}
+
 // Invalidate forgets cached validations of token.
 func (s *Service) Invalidate(token string) {
 	h := HashToken(token)
@@ -1308,8 +1498,26 @@ func (s *Service) Invalidate(token string) {
 	s.notify("token:" + h)
 }
 
+// seenCreatedAt is what a last-seen write stores as created_at: the stored
+// time, or for an account without one its earliest event before this one
+// (SET reads the row as it was), or this one.
+func seenCreatedAt(seen string) string {
+	return `CASE WHEN auth_users.created_at>0 THEN auth_users.created_at ELSE COALESCE(NULLIF(` + identityschema.LegacyCreatedAt + `,0),` + seen + `) END`
+}
+
 // touch records activity; written to the database by FlushSeen.
 func (s *Service) touch(id int64, at time.Time) {
+	if store.HasBookkeeping(s.db) {
+		store.QueueBookkeeping(s.db, store.BookkeepingKey{Kind: "plex viewer activity", ID: strconv.FormatInt(id, 10)}, store.BookkeepingWrite{
+			ObservedAt: at.UnixNano(),
+			Apply: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE auth_users SET last_seen_at=?, created_at=`+seenCreatedAt("?")+` WHERE id=? AND last_seen_at<?`, at.Unix(), at.Unix(), id, at.Unix())
+				return err
+			},
+			Committed: func() { s.noteSeen(id, at) },
+		})
+		return
+	}
 	s.seenMu.Lock()
 	if at.After(s.seen[id]) {
 		s.seen[id] = at
@@ -1325,27 +1533,47 @@ func (s *Service) FlushSeen(ctx context.Context) error {
 	pending := s.seen
 	s.seen = map[int64]time.Time{}
 	s.seenMu.Unlock()
-	for id, at := range pending {
-		if _, err := s.db.ExecContext(ctx, `UPDATE auth_users SET last_seen_at=? WHERE id=? AND last_seen_at<?`, at.Unix(), id, at.Unix()); err != nil {
-			// Keep this and the remaining observations for the next flush.
-			// Authentication may have added newer values in the meantime.
+	ids := make([]int64, 0, len(pending))
+	for id := range pending {
+		ids = append(ids, id)
+	}
+	// Keep bind counts portable across SQLite and PostgreSQL. Each update
+	// joins only affected users and leaves newer timestamps untouched.
+	for chunk := range store.Chunks(ids, 200) {
+		args := make([]any, 0, 2*len(chunk))
+		for _, id := range chunk {
+			args = append(args, id, pending[id].Unix())
+		}
+		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT),CAST(? AS BIGINT)),", len(chunk)), ",")
+		if _, err := s.db.ExecContext(ctx, `WITH observed(id, seen_at) AS (VALUES `+values+`)
+UPDATE auth_users SET last_seen_at=observed.seen_at,
+ created_at=`+seenCreatedAt("observed.seen_at")+` FROM observed
+WHERE auth_users.id=observed.id AND auth_users.last_seen_at<observed.seen_at`, args...); err != nil {
+			// Authentication may have added newer observations since the drain.
 			s.seenMu.Lock()
-			for userID, observed := range pending {
-				if observed.After(s.seen[userID]) {
-					s.seen[userID] = observed
+			for id, at := range pending {
+				if at.After(s.seen[id]) {
+					s.seen[id] = at
 				}
 			}
 			s.seenMu.Unlock()
 			return err
 		}
-		delete(pending, id)
-		s.mu.Lock()
-		if r := s.users[id]; r != nil && at.After(r.LastSeen) {
-			r.LastSeen = at
+		for _, id := range chunk {
+			at := pending[id]
+			delete(pending, id)
+			s.noteSeen(id, at)
 		}
-		s.mu.Unlock()
 	}
 	return nil
+}
+
+func (s *Service) noteSeen(id int64, at time.Time) {
+	s.mu.Lock()
+	if r := s.users[id]; r != nil && at.After(r.LastSeen) {
+		r.LastSeen = at
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) upsertValidated(ctx context.Context, a *plextv.Account, owner int64) (int64, error) {
@@ -1358,27 +1586,7 @@ func (s *Service) upsertValidatedAt(ctx context.Context, a *plextv.Account, owne
 		return 0, err
 	}
 	defer tx.Rollback()
-	explicitTitle := strings.TrimSpace(a.FriendlyName)
-	if explicitTitle == "" {
-		explicitTitle = a.Title
-	}
-	p := normalizePlexProfile(a.ID, a.UUID, a.Username, explicitTitle, a.Email, a.Thumb)
-	var display string
-	err = tx.QueryRowContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, origin, created_at, updated_at)
-SELECT CAST(? AS BIGINT), ?, ?, ?, CAST(? AS INTEGER), ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), 1, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
-WHERE EXISTS (SELECT 1 FROM auth_users WHERE is_owner=1 AND plex_id=?)
-AND (CAST(? AS BIGINT)=0 OR EXISTS (SELECT 1 FROM auth_users WHERE id=? AND plex_id=? AND active=1 AND updated_at<=?))
-ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`updated_at=excluded.updated_at
-RETURNING title`,
-		a.ID, p.uuid, p.username, p.title, p.titleDerived, p.email, p.thumb, store.BoolInt(a.Home), store.BoolInt(a.Restricted), originValidated, now, now, owner, existingID, existingID, a.ID, now).Scan(&display)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, core.ErrUnauthorized
-	}
-	if err != nil {
-		return 0, fmt.Errorf("auth: save user: %w", err)
-	}
-	if err := upsertPlexLink(ctx, tx, a.ID, display, now); err != nil {
+	if err := saveValidatedProfile(ctx, tx, a, owner, now, existingID); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1391,6 +1599,43 @@ RETURNING title`,
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.byPlex[a.ID], nil
+}
+
+const plexThumbUpdate = `UPDATE auth_users SET thumb=?, updated_at=? WHERE id=? AND plex_id=? AND active=1 AND updated_at<=?`
+
+func (s *Service) reloadAfterProfileWrite() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.reload(ctx); err != nil {
+		s.log.Debug("Plex viewer profile reload", "err", err)
+	}
+	s.notify("")
+}
+
+func saveValidatedProfile(ctx context.Context, tx *sql.Tx, a *plextv.Account, owner, now, existingID int64) error {
+	explicitTitle := strings.TrimSpace(a.FriendlyName)
+	if explicitTitle == "" {
+		explicitTitle = a.Title
+	}
+	p := normalizePlexProfile(a.ID, a.UUID, a.Username, explicitTitle, a.Email, a.Thumb)
+	var display string
+	err := tx.QueryRowContext(ctx, `INSERT INTO auth_users (plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, origin, created_at, updated_at)
+SELECT CAST(? AS BIGINT), ?, ?, ?, CAST(? AS INTEGER), ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), 1, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
+WHERE EXISTS (SELECT 1 FROM auth_users WHERE is_owner=1 AND plex_id=?)
+AND (CAST(? AS BIGINT)=0 OR EXISTS (SELECT 1 FROM auth_users WHERE id=? AND plex_id=? AND active=1 AND updated_at<=?))
+ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`updated_at=excluded.updated_at
+RETURNING title`,
+		a.ID, p.uuid, p.username, p.title, p.titleDerived, p.email, p.thumb, store.BoolInt(a.Home), store.BoolInt(a.Restricted), originValidated, now, now, owner, existingID, existingID, a.ID, now).Scan(&display)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.ErrUnauthorized
+	}
+	if err != nil {
+		return fmt.Errorf("auth: save user: %w", err)
+	}
+	if err := upsertPlexLink(ctx, tx, a.ID, display, now); err != nil {
+		return err
+	}
+	return nil
 }
 
 // BootstrapOwner creates the owner from config without network access (on
@@ -1417,6 +1662,64 @@ func (s *Service) BootstrapOwner(ctx context.Context, p config.Plex) error {
 	return s.SetOwner(ctx, acct, p.Token)
 }
 
+// ownerCurrent reports that setOwnerTx would change nothing for a and
+// serverToken but the times it stamps: a is the only owner, with the
+// profile, flags, Plex identity link, server token and plex.tv defaults
+// setOwnerTx gives it, and nothing setOwnerTx removes is there.
+func (s *Service) ownerCurrent(ctx context.Context, a plextv.Account, serverToken string) (bool, error) {
+	if a.ID == 0 {
+		return false, nil
+	}
+	var owners, id, derived, active, enabled, shared int64
+	var uuid, username, title, email, thumb, origin string
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM auth_users WHERE is_owner=1),
+		id, uuid, username, title, plex_title_derived, email, thumb, active, owner_enabled, plex_shared, origin
+		FROM auth_users WHERE plex_id=? AND is_owner=1`, a.ID).Scan(
+		&owners, &id, &uuid, &username, &title, &derived, &email, &thumb, &active, &enabled, &shared, &origin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	same := func(incoming, stored string) bool { return incoming == "" || incoming == stored }
+	display := a.DisplayName()
+	if owners != 1 || active != 1 || enabled != 1 || shared != 1 || origin != "owner" ||
+		!same(a.UUID, uuid) || !same(a.Username, username) || !same(display, title) || !same(a.Email, email) || !same(a.Thumb, thumb) ||
+		(display != "" && derived != 0) {
+		return false, nil
+	}
+	var linked int64
+	var linkedDisplay string
+	err = s.db.QueryRowContext(ctx, `SELECT viewer_id, display FROM identity_links WHERE provider='plex' AND subject=?`,
+		strconv.FormatInt(a.ID, 10)).Scan(&linked, &linkedDisplay)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if linked != id || linkedDisplay != display {
+		return false, nil
+	}
+	tokenHash := ""
+	if serverToken != "" {
+		tokenHash = HashToken(serverToken)
+	}
+	var sessions, others, registered int
+	if err := s.db.QueryRowContext(ctx, `SELECT
+		CASE WHEN EXISTS(SELECT 1 FROM auth_sessions WHERE user_id NOT IN (SELECT id FROM auth_users WHERE is_owner=1)) THEN 1 ELSE 0 END,
+		CASE WHEN EXISTS(SELECT 1 FROM auth_tokens WHERE source=? AND token_hash<>?) THEN 1 ELSE 0 END,
+		CASE WHEN EXISTS(SELECT 1 FROM auth_tokens WHERE token_hash=? AND user_id=? AND source=?) THEN 1 ELSE 0 END`,
+		sourceServer, tokenHash, tokenHash, id, sourceServer).Scan(&sessions, &others, &registered); err != nil {
+		return false, err
+	}
+	if sessions != 0 || others != 0 || (tokenHash != "" && registered != 1) {
+		return false, nil
+	}
+	return plexDefaultsCurrent(ctx, s.db, id, a.ID, defaultsFromAccount(a))
+}
+
 // SetOwner implements plextv.UserSync: it makes a the owner and registers
 // serverToken as the owner's token. A unique index admits one owner row, so
 // when another node changes the owner concurrently the losing transaction is
@@ -1425,7 +1728,12 @@ func (s *Service) SetOwner(ctx context.Context, a plextv.Account, serverToken st
 	if a.ID == 0 {
 		return errors.New("auth: owner without plex id")
 	}
-	var err error
+	// Every start sets the owner again, from config and from plex.tv: when
+	// it is already the stored one, nothing is written.
+	current, err := s.ownerCurrent(ctx, a, serverToken)
+	if err != nil || current {
+		return err
+	}
 	for attempt := 0; attempt < 5; attempt++ {
 		if err = s.setOwnerTx(ctx, a, serverToken); err == nil || !isUniqueViolation(err) {
 			break
@@ -1483,6 +1791,9 @@ func (s *Service) setOwnerTx(ctx context.Context, a plextv.Account, serverToken 
 		if err := store.MergeViewerWithSealer(ctx, tx, holder, localOwner, s.o.Sealer); err != nil {
 			return fmt.Errorf("auth: merge Plex viewer into owner: %w", err)
 		}
+		if err := s.mirrorMergedTrackLanguages(ctx, tx, localOwner); err != nil {
+			return err
+		}
 		if err := store.PurgeViewer(ctx, tx, holder); err != nil {
 			return err
 		}
@@ -1498,10 +1809,7 @@ func (s *Service) setOwnerTx(ctx context.Context, a plextv.Account, serverToken 
 		return err
 	}
 	title := a.DisplayName()
-	if _, err := tx.ExecContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, email, thumb, is_owner, is_home, active, origin, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, 'owner', ?, ?)
-ON CONFLICT(plex_id) DO UPDATE SET
+	if _, err := tx.ExecContext(ctx, InsertAccountSQL(`plex_id, uuid, username, title, email, thumb, is_owner, is_home, active, origin, created_at, updated_at`, `?, ?, ?, ?, ?, ?, 1, ?, 1, 'owner', ?, ?`, `ON CONFLICT(plex_id) DO UPDATE SET
 	uuid=CASE WHEN excluded.uuid<>'' THEN excluded.uuid ELSE auth_users.uuid END,
 	username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE auth_users.username END,
 	title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE auth_users.title END,
@@ -1509,33 +1817,36 @@ ON CONFLICT(plex_id) DO UPDATE SET
 	email=CASE WHEN excluded.email<>'' THEN excluded.email ELSE auth_users.email END,
 	thumb=CASE WHEN excluded.thumb<>'' THEN excluded.thumb ELSE auth_users.thumb END,
 	is_owner=1, active=1, owner_enabled=1, plex_shared=1, origin='owner', updated_at=excluded.updated_at
-WHERE auth_users.origin<>'dlna_guest'`,
+WHERE auth_users.origin<>'dlna_guest'`),
 		a.ID, a.UUID, a.Username, title, a.Email, a.Thumb, store.BoolInt(a.Home), now, now); err != nil {
 		return fmt.Errorf("auth: save owner: %w", err)
 	}
 	if err := upsertPlexLink(ctx, tx, a.ID, title, now); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=?`, sourceServer); err != nil {
-		return err
-	}
 	// A former owner's console sessions end with their ownership.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id NOT IN (SELECT id FROM auth_users WHERE is_owner=1)`); err != nil {
 		return err
 	}
+	var currentServerHash string
 	if serverToken != "" {
+		currentServerHash = HashToken(serverToken)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_tokens (token_hash, user_id, source, created_at)
 			SELECT CAST(? AS TEXT), id, CAST(? AS TEXT), CAST(? AS BIGINT) FROM auth_users WHERE plex_id=?
-			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at`,
-			HashToken(serverToken), sourceServer, now, a.ID); err != nil {
+			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at
+			WHERE auth_tokens.user_id<>excluded.user_id OR auth_tokens.source<>excluded.source`,
+			currentServerHash, sourceServer, now, a.ID); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=? AND token_hash<>?`, sourceServer, currentServerHash); err != nil {
+		return err
 	}
 	var ownerID int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM auth_users WHERE is_owner=1`).Scan(&ownerID); err != nil {
 		return err
 	}
-	if err := upsertPlexDefaultsTx(ctx, tx, ownerID, a.ID, now, defaultsFromAccount(a)); err != nil {
+	if _, err := upsertPlexDefaultsTx(ctx, tx, ownerID, a.ID, now, defaultsFromAccount(a)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1563,16 +1874,13 @@ func (s *Service) EnsurePlexFriend(ctx context.Context, u plextv.SharedUser) (in
 	defer tx.Rollback()
 	var uid int64
 	var display string
-	if err := tx.QueryRowContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'friend', '[]', ?, ?)
-ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
+	if err := tx.QueryRowContext(ctx, InsertAccountSQL(`plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at`, `?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'friend', '[]', ?, ?`, `ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
 	is_home=CASE WHEN excluded.is_home=1 THEN 1 ELSE auth_users.is_home END,
 	restricted=CASE WHEN excluded.restricted=1 THEN 1 ELSE auth_users.restricted END,
 	origin=CASE WHEN auth_users.origin='owner' THEN auth_users.origin ELSE 'friend' END,
 	updated_at=excluded.updated_at
 WHERE auth_users.origin<>'dlna_guest'
-RETURNING id, title`,
+RETURNING id, title`),
 		u.PlexID, p.uuid, p.username, p.title, p.titleDerived, p.email, p.thumb, store.BoolInt(u.Home), store.BoolInt(u.Restricted), now, now).Scan(&uid, &display); err != nil {
 		return 0, fmt.Errorf("auth: ensure plex friend %d: %w", u.PlexID, err)
 	}
@@ -1609,11 +1917,9 @@ func (s *Service) SyncFriends(ctx context.Context, friends []plextv.Friend) erro
 	if err := tx.QueryRowContext(ctx, `SELECT id, COALESCE(plex_id,0) FROM auth_users WHERE is_owner=1`).Scan(&ownerLocal, &ownerPlexID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=?`, sourceFriend); err != nil {
-		return err
-	}
 	// Read the previous share state under the membership transaction. The
 	// in-memory snapshot may lag another node's last sync.
+	shareRulesChanged := make(map[int64]bool)
 	type priorFriend struct {
 		name   string
 		shared bool
@@ -1650,6 +1956,7 @@ func (s *Service) SyncFriends(ctx context.Context, friends []plextv.Friend) erro
 		}
 	}
 	keep := map[int64]bool{}
+	currentTokens := make(map[string]bool, len(friends))
 	var joined []ViewerEvent
 	for n, f := range friends {
 		var uid int64
@@ -1672,10 +1979,7 @@ func (s *Service) SyncFriends(ctx context.Context, friends []plextv.Friend) erro
 				required := store.BoolInt(*f.HomePINProtected)
 				homePIN = &required
 			}
-			if err := tx.QueryRowContext(ctx, `
-INSERT INTO auth_users (plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at, plex_home_pin)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'friend', ?, ?, ?, ?)
-ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
+			if err := tx.QueryRowContext(ctx, InsertAccountSQL(`plex_id, uuid, username, title, plex_title_derived, email, thumb, is_home, restricted, active, plex_shared, origin, plex_sections, created_at, updated_at, plex_home_pin`, `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'friend', ?, ?, ?, ?`, `ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
 	is_home=excluded.is_home, restricted=excluded.restricted,
 	plex_shared=CASE WHEN auth_users.is_owner=1 THEN 1 ELSE excluded.active END,
  active=CASE WHEN auth_users.is_owner=1 THEN 1 WHEN auth_users.owner_enabled=1 THEN excluded.active ELSE 0 END,
@@ -1683,7 +1987,7 @@ ON CONFLICT(plex_id) DO UPDATE SET `+mergePlexProfileSQL+`
 	plex_sections=excluded.plex_sections, updated_at=excluded.updated_at,
 	plex_home_pin=excluded.plex_home_pin
 WHERE auth_users.origin<>'dlna_guest'
-RETURNING id, username, title, plex_shared, is_owner, is_home`,
+RETURNING id, username, title, plex_shared, is_owner, is_home`),
 				f.PlexID, p.uuid, p.username, p.title, p.titleDerived, p.email, p.thumb, store.BoolInt(f.Home), store.BoolInt(f.Restricted),
 				store.BoolInt(!pending), store.BoolInt(!pending), string(secs), now, now, homePIN).Scan(&uid, &username, &title, &shared, &owner, &home); err != nil {
 				return fmt.Errorf("auth: save friend %d: %w", f.PlexID, err)
@@ -1713,16 +2017,47 @@ RETURNING id, username, title, plex_shared, is_owner, is_home`,
 			if f.Owned {
 				plexID = ownerPlexID
 			}
-			if err := upsertPlexDefaultsTx(ctx, tx, uid, plexID, now, defaultsFromFriend(f)); err != nil {
+			changed, err := upsertPlexDefaultsTx(ctx, tx, uid, plexID, now, defaultsFromFriend(f))
+			if err != nil {
 				return fmt.Errorf("auth: save plex defaults %d: %w", plexID, err)
+			}
+			if changed {
+				shareRulesChanged[uid] = true
 			}
 		}
 		if f.Token == "" {
 			continue // Membership is authoritative even without a shared token.
 		}
+		hash := HashToken(f.Token)
+		currentTokens[hash] = true
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_tokens (token_hash, user_id, source, created_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at`,
-			HashToken(f.Token), uid, sourceFriend, now); err != nil {
+			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at
+			WHERE auth_tokens.source<>? AND (auth_tokens.user_id<>excluded.user_id OR auth_tokens.source<>excluded.source)`,
+			hash, uid, sourceFriend, now, sourceServer); err != nil {
+			return err
+		}
+	}
+	tokenRows, err := tx.QueryContext(ctx, `SELECT token_hash FROM auth_tokens WHERE source=? ORDER BY token_hash`, sourceFriend)
+	if err != nil {
+		return err
+	}
+	var removedTokens []string
+	for tokenRows.Next() {
+		var hash string
+		if err := tokenRows.Scan(&hash); err != nil {
+			tokenRows.Close()
+			return err
+		}
+		if !currentTokens[hash] {
+			removedTokens = append(removedTokens, hash)
+		}
+	}
+	tokenRows.Close()
+	if err := tokenRows.Err(); err != nil {
+		return err
+	}
+	for _, hash := range removedTokens {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=? AND token_hash=?`, sourceFriend, hash); err != nil {
 			return err
 		}
 	}
@@ -1760,7 +2095,7 @@ RETURNING id, username, title, plex_shared, is_owner, is_home`,
 		return err
 	}
 	if len(gone) > 0 {
-		s.gen.Add(1)
+		s.accessChanged()
 		s.log.Info("friends lost access", "count", len(gone))
 	}
 	err = s.reload(ctx)
@@ -1772,6 +2107,11 @@ RETURNING id, username, title, plex_shared, is_owner, is_home`,
 		s.mu.Unlock()
 	}
 	s.notify("")
+	if err == nil {
+		for id := range shareRulesChanged {
+			s.emitViewerEvent(ViewerEvent{Kind: "share_rules_changed", ViewerID: id, Actor: "plex"})
+		}
+	}
 	for _, ev := range joined {
 		s.emitViewerEvent(ev)
 	}
@@ -1839,9 +2179,33 @@ func (s *Service) ActiveUser(ctx context.Context, id int64) (*core.User, error) 
 	return nil, core.ErrUnauthorized
 }
 
+// RecentViewers returns up to limit viewers who may use the server now and were
+// seen since, the latest first.
+func (s *Service) RecentViewers(since time.Time, limit int) []int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var recent []*row
+	for _, r := range s.users {
+		if r.Active && !r.LastSeen.Before(since) {
+			recent = append(recent, r)
+		}
+	}
+	slices.SortFunc(recent, func(a, b *row) int {
+		return cmp.Or(b.LastSeen.Compare(a.LastSeen), cmp.Compare(a.ID, b.ID))
+	})
+	ids := make([]int64, 0, limit)
+	for _, r := range recent[:min(limit, len(recent))] {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
 // PolicyUser reads durable membership and restrictions without the process cache.
+// A read request reads each viewer once; every caller gets its own copy.
 func (s *Service) PolicyUser(ctx context.Context, id int64) (*core.User, error) {
-	r, err := scanRow(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=?`, id))
+	r, err := reqmemo.Do(ctx, fmt.Sprintf("auth:policy-user:%p:%d", s, id), func() (*row, error) {
+		return scanRow(store.CatalogueReader(ctx, s.db).QueryRowContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users WHERE id=?`, id))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1883,12 +2247,27 @@ func (s *Service) AllUsers(ctx context.Context) ([]UserInfo, error) {
 	defer s.mu.RUnlock()
 	out := make([]UserInfo, 0, len(s.users))
 	for _, r := range s.users {
-		out = append(out, UserInfo{User: r.effective(), Active: r.Active, Origin: r.Origin, Home: r.Home,
-			Restricted: r.Restricted, PlexSections: append([]int{}, r.PlexSections...), LastSeen: r.LastSeen,
-			OwnerEnabled: r.OwnerEnabled, PlexShared: r.PlexShared, HasPlex: r.HasPlex})
+		out = append(out, r.userInfo())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+// UserInfoByID returns one stored identity for owner administration.
+func (s *Service) UserInfoByID(id int64) (UserInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r := s.users[id]
+	if r == nil {
+		return UserInfo{}, core.ErrNotFound
+	}
+	return r.userInfo(), nil
+}
+
+func (r *row) userInfo() UserInfo {
+	return UserInfo{User: r.effective(), Active: r.Active, Origin: r.Origin, Home: r.Home,
+		Restricted: r.Restricted, PlexSections: append([]int{}, r.PlexSections...), LastSeen: r.LastSeen,
+		OwnerEnabled: r.OwnerEnabled, PlexShared: r.PlexShared, HasPlex: r.HasPlex}
 }
 
 // User returns one user by local id (active or not).
@@ -1981,7 +2360,7 @@ func viewerLanguagesJSON(languages []string) string {
 func (s *Service) UpdateViewerLanguagesInTransaction(ctx context.Context, tx *sql.Tx, id int64, audio, subtitles []string) (bool, error) {
 	auds := viewerLanguagesJSON(audio)
 	subs := viewerLanguagesJSON(subtitles)
-	res, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, updated_at=? WHERE id=? AND (audio_languages<>? OR subtitle_languages<>?)`, auds, subs, s.o.Now().Unix(), id, auds, subs)
+	res, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, inherits_languages=0, updated_at=? WHERE id=? AND (inherits_languages<>0 OR audio_languages<>? OR subtitle_languages<>?)`, auds, subs, s.o.Now().Unix(), id, auds, subs)
 	if err != nil {
 		return false, err
 	}
@@ -2003,6 +2382,10 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 	}
 	subs := viewerLanguagesJSON(u.SubtitleLanguages)
 	auds := viewerLanguagesJSON(u.AudioLanguages)
+	s.mu.RLock()
+	current := s.users[u.ID]
+	languagesChanged := current != nil && (subs != viewerLanguagesJSON(current.SubtitleLanguages) || auds != viewerLanguagesJSON(current.AudioLanguages))
+	s.mu.RUnlock()
 	secs := u.AllowedLibraries
 	if secs == nil {
 		secs = []core.LibraryID{}
@@ -2015,17 +2398,27 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 		secs = []core.LibraryID{}
 	}
 	secJSON, _ := json.Marshal(secs)
-	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET stream_limit=?, max_content_rating=?, subtitle_languages=?,
-		audio_languages=?, allowed_libraries=?, updated_at=? WHERE id=?`,
-		u.StreamLimit, strings.TrimSpace(u.MaxContentRating), subs, auds, string(secJSON), s.o.Now().Unix(), u.ID)
+	// A policy-only save echoes the effective lists. Keep inheritance in
+	// that case, and leave the mirror of saved rules to the track writers.
+	const updatePolicy = `UPDATE auth_users SET stream_limit=?, max_content_rating=?, allowed_libraries=?, updated_at=?`
+	args := []any{u.StreamLimit, strings.TrimSpace(u.MaxContentRating), string(secJSON), s.o.Now().Unix()}
+	query := updatePolicy
+	if languagesChanged {
+		const explicitLanguages = `NOT EXISTS (SELECT 1 FROM trackprefs_rules WHERE user_id=auth_users.id)`
+		query += `, subtitle_languages=CASE WHEN ` + explicitLanguages + ` THEN ? ELSE subtitle_languages END,
+			audio_languages=CASE WHEN ` + explicitLanguages + ` THEN ? ELSE audio_languages END,
+			inherits_languages=CASE WHEN ` + explicitLanguages + ` THEN 0 ELSE inherits_languages END`
+		args = append(args, subs, auds)
+	}
+	res, err := s.db.ExecContext(ctx, query+` WHERE id=?`, append(args, u.ID)...)
 	if err != nil {
 		return fmt.Errorf("auth: update user: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
 	}
-	s.gen.Add(1)
-	err = s.reload(ctx)
+	s.accessChanged()
+	err = s.refreshViewer(ctx, u.ID)
 	s.notify("")
 	if err == nil {
 		name := u.Username
@@ -2052,16 +2445,8 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 // WriteTrackLanguages mirrors the ordered playback lists in the viewer row
 // without rewriting account policy from a cached user snapshot.
 func (s *Service) WriteTrackLanguages(ctx context.Context, tx *sql.Tx, user int64, audio, subtitles []string) (bool, error) {
-	encode := func(values []string) string {
-		normalized := make([]string, 0, len(values))
-		for _, value := range values {
-			normalized = append(normalized, strings.ToLower(value))
-		}
-		raw, _ := json.Marshal(normalized)
-		return string(raw)
-	}
-	aud, sub := encode(audio), encode(subtitles)
-	result, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, updated_at=? WHERE id=? AND active=1 AND (audio_languages<>? OR subtitle_languages<>?)`, aud, sub, s.o.Now().Unix(), user, aud, sub)
+	aud, sub := viewerLanguagesJSON(audio), viewerLanguagesJSON(subtitles)
+	result, err := tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, inherits_languages=0, updated_at=? WHERE id=? AND active=1 AND (inherits_languages<>0 OR audio_languages<>? OR subtitle_languages<>?)`, aud, sub, s.o.Now().Unix(), user, aud, sub)
 	if err != nil {
 		return false, err
 	}

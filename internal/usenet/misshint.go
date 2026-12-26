@@ -4,24 +4,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Per-file miss hints (core.ProviderMissHint). The stream engine attaches one
-// hint per posted file to its article requests; eachOnce records each
-// provider's 430s and deliveries in it, and route asks a provider that keeps
-// missing this file's articles after its tier peers. Within a tier only: a
-// hint never moves a provider ahead of or behind another tier, and a demoted
-// provider is still asked when its peers miss, so missing-article proof is
-// unchanged. This matters for tiers of several providers (balanced mode):
-// without it a short-retention account at the head of the rotation costs a
-// round trip on every segment of an old post.
-
+// Per-file miss hints order repeated misses behind tier peers. Evidence that
+// a provider lacks the whole file also moves it behind other tiers in its
+// account class. Every provider remains in the missing-article fallback.
 func samePoolTier(a, b *pool, balanced bool) bool {
 	return a.cfg.Backfill == b.cfg.Backfill &&
 		((balanced && !a.cfg.Backfill) || a.cfg.Priority == b.cfg.Priority)
 }
 
-// demoteMissed returns pools with, inside each run of one tier, the providers
-// the hint demotes moved behind the others (stable). pools is returned as
-// is when nothing moves.
+// demoteMissed keeps configured account boundaries while reordering providers
+// within a tier for ordinary misses and across tiers for a whole-file miss.
 func demoteMissed(h *core.ProviderMissHint, pools []*pool, balanced bool) []*pool {
 	if h == nil || len(pools) < 2 {
 		return pools
@@ -38,7 +30,7 @@ func demoteMissed(h *core.ProviderMissHint, pools []*pool, balanced bool) []*poo
 	out := make([]*pool, 0, len(pools))
 	for start := 0; start < len(pools); {
 		end := start + 1
-		for end < len(pools) && samePoolTier(pools[start], pools[end], balanced) {
+		for end < len(pools) && samePoolTier(pools[start], pools[end], balanced) && pools[start].cfg.Metered == pools[end].cfg.Metered {
 			end++
 		}
 		for _, late := range []bool{false, true} {
@@ -48,6 +40,27 @@ func demoteMissed(h *core.ProviderMissHint, pools []*pool, balanced bool) []*poo
 				}
 			}
 		}
+		start = end
+	}
+	// Preserve the position of each regular, backfill and metered run. Within
+	// it, keep relative order while moving whole-file misses to the end.
+	for start := 0; start < len(out); {
+		end := start + 1
+		cfg := out[start].cfg
+		for end < len(out) && out[end].cfg.Backfill == cfg.Backfill && out[end].cfg.Metered == cfg.Metered {
+			end++
+		}
+		late := make([]*pool, 0, end-start)
+		at := start
+		for _, p := range out[start:end] {
+			if h.LacksWholeFile(p.key) {
+				late = append(late, p)
+			} else {
+				out[at] = p
+				at++
+			}
+		}
+		copy(out[at:end], late)
 		start = end
 	}
 	return out

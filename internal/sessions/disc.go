@@ -187,7 +187,7 @@ func (b *Broker) openDiscColdExcluding(ctx, lifetime context.Context, req fronte
 			return disc.ErrMenuResourcesMissing
 		}
 
-		b.rememberDiscTitle(req.Viewer.ID, req.Item, ps.Source, discReleaseID)
+		b.rememberDiscTitle(req.Viewer.ID, req.Item, ps)
 		return errDiscSourceCaptured
 	}
 	attempt = &discOpenAttempt{capture: capture, excluded: slices.Clone(excluded)}
@@ -858,6 +858,7 @@ type discReleaseKey struct {
 
 type discTitle struct {
 	menus   iso.Menus
+	copy    core.Release
 	release string
 	until   time.Time
 }
@@ -886,10 +887,10 @@ func (b *Broker) bdjImagesMissing(ctx context.Context, media core.DiscMedia, rel
 	return missing
 }
 
-func (b *Broker) rememberDiscTitle(viewer int64, item core.RatingKey, source core.MediaSource, release string) {
+func (b *Broker) rememberDiscTitle(viewer int64, item core.RatingKey, session *core.PlaySession) {
 	key := discTitleKey{viewer, item}
 	var menus iso.Menus
-	if src, ok := source.(interface{ DiscMenus() iso.Menus }); ok {
+	if src, ok := session.Source.(interface{ DiscMenus() iso.Menus }); ok {
 		menus = src.DiscMenus()
 	}
 	b.mu.Lock()
@@ -900,7 +901,12 @@ func (b *Broker) rememberDiscTitle(viewer int64, item core.RatingKey, source cor
 	if b.discTitles == nil || len(b.discTitles) >= 4096 {
 		b.discTitles = make(map[discTitleKey]discTitle)
 	}
-	entry := discTitle{menus: menus, release: release, until: b.deps.Now().Add(24 * time.Hour)}
+	release := session.SourceReleaseID()
+	copy := core.Release{ID: release}
+	if session.Resolution != nil {
+		copy = session.Resolution.Release
+	}
+	entry := discTitle{menus: menus, copy: copy, release: release, until: b.deps.Now().Add(24 * time.Hour)}
 	b.discTitles[key] = entry
 	if release != "" {
 		if b.discReleaseFacts == nil || len(b.discReleaseFacts) >= 4096 {
@@ -943,6 +949,22 @@ func (b *Broker) CachedDisc(viewer int64, item frontend.RatingKey) (string, disc
 		return entry.menus.Format, entry.menus.TopMenu
 	}
 	return entry.menus.Format, entry.menus.FirstPlay
+}
+
+// CachedDiscCopies supplies the viewer's observed disc releases for a card page.
+func (b *Broker) CachedDiscCopies(viewer int64, keys []core.RatingKey) map[core.RatingKey]core.ReleaseVariant {
+	now := b.deps.Now()
+	out := make(map[core.RatingKey]core.ReleaseVariant)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, key := range keys {
+		entry := b.discTitles[discTitleKey{viewer, key}]
+		if entry.release == "" || entry.menus.Format == "" || !entry.until.After(now) {
+			continue
+		}
+		out[key] = core.ReleaseVariant{Release: entry.copy, DiscFormat: entry.menus.Format}
+	}
+	return out
 }
 
 func (b *Broker) forgetDiscOffer(viewer int64, item core.RatingKey, release string) {

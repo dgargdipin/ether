@@ -33,8 +33,8 @@ translation catalogue. No runtime translation or network search is performed.
 
 For device pairing, see the console's `/ether/plugins/reference/settings` guide
 and the [SDK example](../sdk/typescript/README.md#device-pairing-in-guided-setup).
-The generated contract documents the manifest's `SetupPairing` routes and the
-challenge and poll response shapes.
+The generated contract documents the manifest's `SetupPairing` adapter option,
+plugin-issued routes, and challenge and poll response shapes.
 
 Hosted SDK imports must be bundled into the entry artifact before packaging;
 bare imports do not resolve inside the hosted virtual filesystem. Remote and
@@ -75,11 +75,13 @@ bound with per-query caching and a separate per-viewer rate limit.
 Agents can read `/ether/plugins/reference/llms.txt` for the entry guide and topic
 index, or `llms-full.txt` for every authored chapter and generated declaration.
 The Reference header's “Copy for your AI assistant” button fetches the full text
-only when clicked. Both files are static Vite public assets, included in the
-embedded console build; no server index or background work is involved.
-`go generate ./internal/plugins/devreference` updates all three artifacts. The
-same `TestReferenceMatchesContract` CI gate checks both text files for drift,
-including changes to authored guides and `sdk/AGENTS.md`.
+only when clicked. Both files are static and part of the embedded console
+build; no server index or background work is involved.
+`go generate ./internal/plugins/devreference` updates `developer-reference.json`
+and `llms.txt`, and the `TestReferenceMatchesContract` CI gate checks both for
+drift, including changes to authored guides and `sdk/AGENTS.md`. The console
+build writes `llms-full.txt` from the same files
+(`web/scripts/plugin-reference.ts`), so it is not checked in.
 
 Hosted API revision 2 (Ether 0.3.32) adds `detach` and `timeoutMs` for Usenet
 file listings, `timeoutMs` for Usenet availability checks, and
@@ -87,6 +89,11 @@ file listings, `timeoutMs` for Usenet availability checks, and
 [Source queries](plugin-kinds.md) for usage and retry examples. Hosted SDK
 route contexts expose the API revision as `hostApiVersion` in TypeScript and
 `HostAPIVersion` in Go. Continue to declare protocol 1 in the manifest.
+
+Hosted API revision 3 exposes the catalogue extensions and
+`frontend.artURL`. The item defaults preserve revision 2 behavior.
+Plugins whose behavior depends on these extensions should set top-level
+`minEther` to the first Ether release that supports them.
 
 The [Source discovery chapter](/ether/plugins/reference/host-sources) includes a
 category search example that supplies an NZB and its archive password. See

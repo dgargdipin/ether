@@ -27,6 +27,7 @@ type hardwareFailover struct {
 	from             core.HWAccel
 	last             hardwareRoute
 	reason           string
+	diag             fallbackDiagnostics
 	softwareToneOnly bool
 }
 
@@ -35,12 +36,41 @@ func (f *hardwareFailover) reject(hw core.HWAccel, reason string) {
 		f.failed = make(map[hardwareRoute]bool)
 	}
 	f.failed[routeFor(hw)] = true
-	f.from, f.reason = hw, reason
+	f.from, f.reason, f.diag = hw, reason, fallbackDiagnostics{}
+}
+
+// rejectFor excludes hw for this session and records the runtime failure on m,
+// notifying capability listeners immediately if WorkingHardwareEncoder flipped.
+func (f *hardwareFailover) rejectFor(m *Manager, hw core.HWAccel, reason string) {
+	f.reject(hw, reason)
+	if m != nil && m.recordHardwareFailure(hw) {
+		go m.notifyChange()
+	}
+}
+
+// rejectEncoderFailure takes a failed encoder route out of this session. A
+// device fault also records the route as unhealthy for every session. A run
+// stopped by its own rate control, or an Intel encode that failed after the
+// device opened (MFX_ERR_DEVICE_FAILED, qsvEncodeFailed), showed no device
+// fault: other sessions and later runs keep the GPU, without a recovery
+// cooldown.
+// args is the failed command; the fallback problem carries it, redacted,
+// with the source picture and FFmpeg's error.
+func (f *hardwareFailover) rejectEncoderFailure(m *Manager, spec runSpec, args []string, stderr, reason string) {
+	switch {
+	case rateControlFailure(spec, stderr):
+		f.reject(spec.Accel, "hardware encoder could not keep to this video's bitrate limit")
+	case qsvEncodeFailed(spec, stderr):
+		f.reject(spec.Accel, "hardware encoder could not convert this video")
+	default:
+		f.rejectFor(m, spec.Accel, reason)
+	}
+	f.diag = fallbackDiagnosticsFor(spec, args, stderr)
 }
 
 func (f *hardwareFailover) emit(m *Manager, session string, preferred, selected core.HWAccel, encoder string) {
-	from, reason := f.from, f.reason
-	f.from, f.reason = core.HWAccel{}, ""
+	from, reason, diag := f.from, f.reason, f.diag
+	f.from, f.reason, f.diag = core.HWAccel{}, "", fallbackDiagnostics{}
 	selectedRoute := routeFor(selected)
 	last := f.last
 	f.last = selectedRoute
@@ -58,9 +88,9 @@ func (f *hardwareFailover) emit(m *Manager, session string, preferred, selected 
 		if m.log != nil {
 			m.log.Info(fromName+" → "+toName, "session", session, "reason", reason)
 		}
-		m.publishTranscodeFallback(session, fromName, encoder, toName, reason)
+		m.publishTranscodeFallback(session, fromName, encoder, toName, reason, diag)
 	} else {
-		m.emitTranscodeFallback(session, from.Name, encoder, reason)
+		m.publishTranscodeFallback(session, from.Name, encoder, "", reason, diag)
 	}
 }
 
@@ -78,6 +108,39 @@ func (f *hardwareFailover) logSoftwareRun(log *slog.Logger, spec runSpec, encode
 	log.Info("Using software video processing", "encoder", encoder, "reason", reason)
 }
 
+func logVAAPIHDRRun(log *slog.Logger, spec runSpec, encoder string, args []string) {
+	if spec.Accel.Name != AccelVAAPI {
+		return
+	}
+	v := spec.Info.Video()
+	if v == nil {
+		return
+	}
+	pic := planPicture(spec, v, spec.Decision.VideoCodec)
+	if !pic.tenBit && !spec.Decision.VAAPISDRFallback {
+		return
+	}
+	reason := "qualified Main10 rate control"
+	var method vaapiToneMethod
+	if spec.Decision.VAAPISDRFallback {
+		reason = "HDR hardware encode unavailable"
+		method = spec.vaapiToneMethod(v, pic)
+	}
+	rc := ""
+	if i := slices.Index(args, "-rc_mode"); i >= 0 && i+1 < len(args) {
+		rc = args[i+1]
+	}
+	log.Info("Using VAAPI video processing", "encoder", encoder, "outputRange", pic.outRange,
+		"rateControl", rc, "gpuToneMap", method, "softwareDecode", resolvedSoftwareDecode(spec, args, false), "reason", reason)
+}
+
+// resolvedSoftwareDecode is the decode path the built command actually takes.
+// spec.SoftwareDecode only records a forced software decode; an unadmitted
+// source format also decodes in software without setting it.
+func resolvedSoftwareDecode(spec runSpec, args []string, rtx bool) bool {
+	return spec.SoftwareDecode || (!rtx && !spec.Decision.VideoCopy && !hasHardwareDecode(args))
+}
+
 func hardwareDisplayName(hw core.HWAccel) string {
 	name := accelDisplayName(hw.Name)
 	if hw.Device != "" && (hw.Name == AccelVAAPI || hw.Name == AccelNVENC && hw.Device != "0") {
@@ -88,21 +151,52 @@ func hardwareDisplayName(hw core.HWAccel) string {
 
 func (m *Manager) hardwareAvailable(c Command) bool {
 	if runner, ok := m.runner.(hardwareRunner); ok {
-		return runner.gate.available(c)
+		available, _ := runner.gate.availability(c, runner.log)
+		return available
+	}
+	return true
+}
+
+func supportsVelaFloorRate(spec runSpec, encoder string) bool {
+	switch spec.Accel.Name {
+	case AccelQSV:
+		return qsvMode(spec, encoder) == qsvVBR
+	case AccelVAAPI:
+		if encoder == "hevc_vaapi" && planPicture(spec, spec.Info.Video(), "hevc").tenBit {
+			encoder = vaapiMain10
+		}
+		return spec.Accel.VAAPIBitrateRC[encoder] != "CQP"
 	}
 	return true
 }
 
 func (m *Manager) selectRunHardware(root *hardwareState, original runSpec, failed map[hardwareRoute]bool, session string, prepare func(*runSpec, *hardwareState)) (*hardwareState, runSpec) {
-	return m.pickRunHardware(root, original, failed, session, prepare, nil, nil)
+	return m.pickRunHardware(root, original, failed, session, prepare, nil, nil, nil)
 }
 
-func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed map[hardwareRoute]bool, session string, prepare func(*runSpec, *hardwareState), contended *bool, allow func(runSpec, Command) bool) (*hardwareState, runSpec) {
+func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed map[hardwareRoute]bool, session string, prepare func(*runSpec, *hardwareState), contended *bool, allow func(runSpec, Command) bool, rejected func(string)) (*hardwareState, runSpec) {
 	if !original.Decision.EncodesVideo(original.Info) {
 		return root, original
 	}
+	if original.hardwareOwner.session == "" {
+		original.hardwareOwner = hardwareOwner{m, session}
+	}
 	var hybrid *runSpec
+	var hybridDevice *hardwareState
 	var skipped []string
+	var softwareReason core.SoftwareEncodeReason
+	noteReason := func(reason core.SoftwareEncodeReason) {
+		if softwareReason == "" || reason == core.SoftwareEncodeBusy {
+			softwareReason = reason
+		}
+	}
+	noteDenial := func(denial *hardwareDenial) {
+		if errors.Is(denial.cause, errHardwareCoolingDown) {
+			noteReason(core.SoftwareEncodeFailed)
+		} else {
+			noteReason(core.SoftwareEncodeBusy)
+		}
+	}
 	skip := func(st *hardwareState, reason string) {
 		skipped = append(skipped, hardwareDisplayName(st.hw)+": "+reason)
 	}
@@ -128,21 +222,42 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 			spec.QSVMode = ""
 		}
 		prepare(&spec, st)
-		if !spec.usesHardwarePipeline() {
+		encoder, hardwareEncode := spec.videoEncoder()
+		// Apply the family setting to the encoder selected for this run.
+		// Software encodes can still use a device for decode or filters.
+		if family := root.configuredEncoderFamily; hardwareEncode && family != "" && !strings.HasSuffix(encoder, "_"+family) {
+			continue
+		}
+		if !hardwareEncode && !spec.startupAVCHybrid() {
 			reason := "no compatible hardware encoder"
+			if spec.Accel.Name == AccelVAAPI && spec.Decision.VideoCodec == "hevc" &&
+				planPicture(spec, spec.Info.Video(), "hevc").tenBit && vaapiMain10RC(spec.Accel, spec.Rate.Quality) == "" {
+				reason = "no qualified VAAPI Main10 rate control or GPU SDR output"
+			}
 			if spec.Decision.StartupAVC && spec.Decision.H264Level > 0 {
 				reason = "startup recovery requires a constrained H.264 encoder"
 			}
 			skip(st, reason)
+			noteReason(core.SoftwareEncodeFormat)
 			continue
 		}
-		encoder, _ := spec.videoEncoder()
-		load := spec.hardwareLoad()
-		cmd := Command{Args: []string{"-c:v", encoder}, hardwareDevice: spec.Accel.Device, hardwareLoad: load, hardwareReservation: spec.hardwareReservation}
-		// Check encode capacity before queuing source-specific decode probes.
-		if !m.hardwareAvailable(cmd) && contended == nil {
-			skip(st, "device is busy or cooling down")
+		if spec.VelaFloor && !m.opts.hardwareOnly && !spec.startupAVCHybrid() && !supportsVelaFloorRate(spec, encoder) {
+			// A quality-only mode ignores the floor's VBV. Prefer another
+			// accelerator or bounded software encoding when allowed.
+			skip(st, "no capped bitrate mode for the low rendition")
+			noteReason(core.SoftwareEncodeFormat)
 			continue
+		}
+		load := spec.hardwareLoad()
+		cmd := Command{Args: []string{"-c:v", encoder}, hardwareDevice: spec.Accel.Device, hardwareLoad: load, hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation}
+		// Check encode capacity before queuing source-specific decode probes.
+		runner, guarded := m.runner.(hardwareRunner)
+		if contended == nil && guarded {
+			if denial := runner.gate.denial(cmd, runner.log); denial != nil {
+				skip(st, "device is busy or cooling down")
+				noteDenial(denial)
+				continue
+			}
 		}
 		alternate := st != root || len(failed) != 0
 		if alternate && !spec.SoftwareDecode && !spec.startupAVCHybrid() {
@@ -150,67 +265,101 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 				cache.supportsWithin(spec.Accel, spec.Info.Video(), 300*time.Millisecond)
 			}
 			if !spec.canGPUDecode() {
-				skip(st, "source decoder unavailable")
-				continue
+				if spec.LiveInput {
+					skip(st, "source decoder unavailable")
+					noteReason(core.SoftwareEncodeFormat)
+					continue
+				}
+				spec.SoftwareDecode = true
 			}
 		}
-		spec.waitDecode = spec.Decision.ToneMap || spec.startupAVCHybrid()
+		spec.waitDecode = spec.Decision.ToneMap || spec.waitsForStartupAVCDecode()
 		plan := planVideo(spec, spec.Info.Video())
+		cmd.Args = append(plan.inputArgs, "-filter_complex", plan.graph, "-c:v", encoder)
+		decodeBusy := false
+		if guarded && load.amdUHDDecode && hasHardwareDecode(plan.inputArgs) {
+			if denial := runner.gate.denial(cmd, nil); denial != nil && errors.Is(denial.cause, errVAAPIUHDDecodeBusy) {
+				// Decoder occupancy is independent of the encoder budget.
+				decodeBusy = true
+				spec.SoftwareDecode = true
+				plan = planVideo(spec, spec.Info.Video())
+				cmd.Args = append(plan.inputArgs, "-filter_complex", plan.graph, "-c:v", encoder)
+				cmd.hardwareLoad = spec.hardwareLoad()
+			}
+		}
 		gpuTone := hardwareToneGraph(plan)
 		if plan.err != nil {
 			skip(st, plan.err.Error())
+			noteReason(core.SoftwareEncodeFormat)
 			continue
 		}
 		if spec.startupAVCHybrid() && !hasHardwareDecode(plan.inputArgs) && !gpuTone {
 			skip(st, "no hardware decode or tone mapping for the startup recovery format")
+			noteReason(core.SoftwareEncodeFormat)
 			continue
 		}
-		if alternate && !spec.startupAVCHybrid() && planPicture(spec, spec.Info.Video(), spec.Decision.VideoCodec).tonemap && !gpuTone {
+		softwareTone := planPicture(spec, spec.Info.Video(), spec.Decision.VideoCodec).tonemap && !gpuTone
+		if alternate && spec.LiveInput && !spec.startupAVCHybrid() && softwareTone {
 			skip(st, "hardware tone mapping unavailable")
+			noteReason(core.SoftwareEncodeFormat)
 			continue
 		}
-		cmd.Args = append(plan.inputArgs, cmd.Args...)
 		if err := m.checkVAAPIToneFor(st, spec, session); err != nil {
 			skip(st, err.Error())
+			if errors.Is(err, ErrVAAPIToneCapacity) {
+				noteReason(core.SoftwareEncodeBusy)
+			} else {
+				noteReason(core.SoftwareEncodeSpeed)
+			}
+			if rejected != nil {
+				var refusal *continuationRefusal
+				if errors.As(err, &refusal) {
+					rejected(refusal.PlaybackDeliveryDetail())
+				} else {
+					rejected(continuationPlan(spec, err.Error()))
+				}
+			}
 			if contended != nil && errors.Is(err, ErrVAAPIToneCapacity) {
-				available, full := m.runner.(hardwareRunner).gate.availability(cmd)
+				available, full := m.runner.(hardwareRunner).gate.availability(cmd, nil)
 				*contended = *contended || available || full
 			}
 			continue
 		}
-		var available bool
-		if contended != nil {
-			var full bool
-			available, full = m.runner.(hardwareRunner).gate.availability(cmd)
-			*contended = *contended || full
-		} else {
-			available = m.hardwareAvailable(cmd)
-		}
-		if available {
-			if allow == nil || allow(spec, cmd) {
-				return st, spec
+		if guarded {
+			if denial := runner.gate.denial(cmd, runner.log); denial != nil {
+				if contended != nil {
+					*contended = *contended || denial.cause != errHardwareCoolingDown
+				}
+				if rejected != nil {
+					rejected(continuationPlan(spec, denial.String()))
+				}
+				skip(st, "device is busy or cooling down")
+				noteDenial(denial)
+				continue
 			}
+		}
+		if allow != nil && !allow(spec, cmd) {
 			skip(st, "measured speed below real time")
+			noteReason(core.SoftwareEncodeSpeed)
 			continue
 		}
-		skip(st, "device is busy or cooling down")
-		if !spec.startupAVCHybrid() && st == root && cmd.hardwareLoad.amdUHDDecode {
-			cmd.hardwareLoad.amdUHDDecode = false
-			spec.SoftwareDecode = true
-			if m.hardwareAvailable(cmd) && graphFailure(spec) == nil {
-				cmd = continuationCommand(spec)
-				if allow == nil || allow(spec, cmd) {
-					hybrid = &spec
-				}
+		// Prefer a fully accelerated alternate when it exists, but keep
+		// GPU encoding available with software decode or tone mapping.
+		if decodeBusy || (!spec.LiveInput && alternate && !spec.startupAVCHybrid() && (!hasHardwareDecode(plan.inputArgs) || softwareTone)) {
+			if hybrid == nil {
+				hybridDevice, hybrid = st, &spec
 			}
+			continue
 		}
+		return st, spec
 	}
 	if hybrid != nil {
-		return root, *hybrid
+		return hybridDevice, *hybrid
 	}
 	spec := original
 	spec.Accel = core.HWAccel{Name: AccelNone}
 	spec.hardwareSkipReason = strings.Join(skipped, "; ")
+	spec.softwareEncodeReason = softwareReason
 	if spec.hardwareSkipReason == "" {
 		spec.hardwareSkipReason = "no graphics processor configured or available"
 	}
@@ -226,11 +375,13 @@ func (m *Manager) tryAlternateDecode(root *hardwareState, fallback *hardwareFail
 	failed := make(map[hardwareRoute]bool, len(fallback.failed)+1)
 	maps.Copy(failed, fallback.failed)
 	failed[routeFor(spec.Accel)] = true
-	_, next := m.selectRunHardware(root, spec, failed, session, func(next *runSpec, _ *hardwareState) {
+	_, next := m.pickRunHardware(root, spec, failed, session, func(next *runSpec, _ *hardwareState) {
 		m.guardDecode(next, "")
-	})
-	if !next.usesHardwarePipeline() || next.SoftwareDecode ||
-		(next.startupAVCHybrid() && !hasHardwareDecode(planVideo(next, next.Info.Video()).inputArgs)) {
+	}, nil, func(next runSpec, cmd Command) bool {
+		return hasHardwareDecode(cmd.Args) && (next.startupAVCHybrid() || !planPicture(next, next.Info.Video(), next.Decision.VideoCodec).tonemap ||
+			hardwareToneGraph(planVideo(next, next.Info.Video())))
+	}, nil)
+	if !next.usesHardwarePipeline() || next.SoftwareDecode {
 		return false
 	}
 	fallback.reject(spec.Accel, "hardware decoder failed")
@@ -249,7 +400,7 @@ func hardwareToneGraph(plan videoPlan) bool {
 		switch {
 		case arg == vaapiVulkanDevice:
 			return strings.Contains(plan.graph, "libplacebo=")
-		case arg == "opencl=ocl@va" || strings.Contains(arg, "device_vendor=Intel"):
+		case arg == vaapiOpenCLDevice || arg == "opencl=ocl@va" || strings.Contains(arg, "device_vendor=Intel"):
 			return strings.Contains(plan.graph, "tonemap_opencl=")
 		}
 	}

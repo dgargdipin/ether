@@ -49,6 +49,8 @@ type MediaDeps struct {
 	// PrepareTicket prepares shared range playback for a redeemed ticket.
 	// A nil handler and nil error leave the ticket on the raw byte path.
 	PrepareTicket func(ctx context.Context, viewer *core.Viewer, grant StreamGrant, token string, accept []string) (*PreparedTicket, error)
+	// TrackRawTicket starts accounting once a raw GET delivers its first bytes.
+	TrackRawTicket func(context.Context, *core.Viewer, StreamGrant, string, []string, *frontend.KindMedia) func() *RawTicketDelivery
 	// TrackWait adds an active preparation wait to plugin diagnostics.
 	TrackWait func(pluginID string, budget time.Duration, cancel context.CancelFunc) func()
 	// ReportOpenFailure records terminal raw playback failures outside shared sessions.
@@ -216,8 +218,63 @@ func (h *MediaHandler) serveGrant(w http.ResponseWriter, r *http.Request, grant 
 		return
 	}
 	defer media.Closer.Close()
+	if token != "" && r.Method == http.MethodGet && h.deps.TrackRawTicket != nil {
+		grant.PartIndex = partIdx
+		if track := h.deps.TrackRawTicket(r.Context(), viewer, grant, token, accept, media); track != nil {
+			response := &rawTicketResponse{ResponseWriter: w, start: func() *RawTicketDelivery {
+				delivery := track()
+				if delivery != nil {
+					h.deps.Tickets.renew(token, delivery.Live)
+				}
+				return delivery
+			}}
+			defer response.close()
+			w = response
+		}
+	}
 	h.serve(w, r, media, grant.ItemID)
 }
+
+// RawTicketDelivery accounts one raw HTTP response against its play session.
+type RawTicketDelivery struct {
+	Bytes func(int)
+	Close func()
+	Live  func() bool
+}
+
+type rawTicketResponse struct {
+	http.ResponseWriter
+	status   int
+	start    func() *RawTicketDelivery
+	delivery *RawTicketDelivery
+}
+
+func (w *rawTicketResponse) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *rawTicketResponse) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 && (w.status == 0 || w.status >= 200 && w.status < 300) {
+		if w.start != nil {
+			w.delivery = w.start()
+			w.start = nil
+		}
+		if w.delivery != nil {
+			w.delivery.Bytes(n)
+		}
+	}
+	return n, err
+}
+
+func (w *rawTicketResponse) close() {
+	if w.delivery != nil {
+		w.delivery.Close()
+	}
+}
+
+func (w *rawTicketResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Refresh when successful headers are committed so a concurrent seek can
 // redeem the ticket while the response body is still streaming.
@@ -313,7 +370,9 @@ func (h *MediaHandler) serve(w http.ResponseWriter, r *http.Request, media *fron
 	if media.Size <= 0 {
 		// Unknown size: stream once, no Range.
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.Copy(w, io.NewSectionReader(media.ReaderAt, 0, 1<<62))
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, io.NewSectionReader(media.ReaderAt, 0, 1<<62))
+		}
 		return
 	}
 	name := media.Name

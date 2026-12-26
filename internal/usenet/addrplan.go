@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/egress"
 )
 
 const (
@@ -55,14 +57,13 @@ func newAddrPlan(host string, port int, tls bool) *addrPlan {
 			port = 563
 		}
 	}
-	d := &net.Dialer{KeepAlive: 30 * time.Second}
 	return &addrPlan{
 		host: host,
 		port: port,
 		lookup: func(ctx context.Context, h string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", h)
 		},
-		dial:        d.DialContext,
+		dial:        egress.TCPDialer(0, 30*time.Second),
 		now:         time.Now,
 		v4HeadStart: addrV4HeadStart,
 		rates:       make(map[netip.Addr]addrRateStat),

@@ -368,7 +368,7 @@ export function LibraryTabsSection({
             }
           />
         ) : (
-          <div className={cn(tabs.length > 10 && "max-h-[34rem] overflow-y-auto pr-1")}>
+          <div className={cn(tabs.length > 10 && "md:max-h-[34rem] md:overflow-y-auto md:pr-1")}>
             <SortableList
               items={tabs}
               getId={(tab) => tab.key}
@@ -399,7 +399,7 @@ export function LibraryTabsSection({
                           clearTabParams();
                           setLocalDrawer({ type: "edit", key: tab.key });
                         }}
-                        className="flex max-w-full flex-wrap items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                        className="flex max-w-full flex-wrap items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
                       >
                         <span className="truncate text-sm font-medium text-fg hover:underline">
                           {tab.label}

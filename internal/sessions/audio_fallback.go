@@ -185,6 +185,7 @@ func (b *Broker) serveAudioRendition(w http.ResponseWriter, r *http.Request, s *
 		return true
 	}
 	if n, ok := transcode.ParseSegmentName(tail[2]); ok && !strings.Contains(tail[2], "/") {
+		core.SetMediaPaced(w, false)
 		w, finish := frontend.TrackEncodedResponse(w, r, b.Playback(), s.playID)
 		defer finish()
 		s.audio.session.ServeSegment(w, r, n)

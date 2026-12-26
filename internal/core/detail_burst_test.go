@@ -6,7 +6,7 @@ import (
 )
 
 func TestDetailBurstHoldsLibrarySyncsNotPeople(t *testing.T) {
-	var b detailBursts
+	var b DetailBurstTracker
 	now := time.Unix(1_800_000_000, 0)
 	// A person reopening the same few pages is never held.
 	for i := 0; i < 50; i++ {

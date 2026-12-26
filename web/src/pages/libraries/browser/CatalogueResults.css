@@ -162,6 +162,10 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.is-list .catalogue-result-year {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .is-list .catalogue-result-copy .catalogue-result-genres {
   min-width: 0;
   overflow: hidden;
@@ -182,7 +186,10 @@
   display: flex;
   justify-content: flex-end;
 }
-@media (max-width: 640px) {
+@media (max-width: 767px) {
+  .catalogue-result-action button {
+    min-height: 2.5rem;
+  }
   .catalogue-result-options {
     flex-wrap: wrap;
   }

@@ -12,6 +12,24 @@ const RuleFieldLibrary = "library"
 // episode or season, on its show).
 const RuleFieldTag = "tag"
 
+// RuleMediaSeason marks a rule group that judges a show's seasons instead of
+// titles: a matching hide group removes that season (and its episodes) from
+// the show's season and episode lists. It never hides the show itself.
+const RuleMediaSeason = "season"
+
+// Season rule fields. RuleFieldSeasonNumber compares the season number (0 is
+// the specials season); RuleFieldSeasonTitle compares the season's name,
+// ignoring case and surrounding spaces.
+const (
+	RuleFieldSeasonNumber = "seasonNumber"
+	RuleFieldSeasonTitle  = "seasonTitle"
+)
+
+// IsSeasonRule reports whether r judges seasons rather than titles.
+func IsSeasonRule(r LibraryExclusion) bool {
+	return NormalizeRuleMediaType(r.MediaType) == RuleMediaSeason
+}
+
 // LibraryExclusion is one ordered visibility rule. Slice order is evaluation
 // order: the first match wins. Action is "show" or "hide"; an empty Action is
 // "hide", so a saved exclusion group stays a hide rule. Conditions inside a
@@ -163,6 +181,19 @@ func WithDiscoverabilityRules(ctx context.Context) context.Context {
 // to ctx: an explicit search or a direct lookup.
 func DiscoveryRulesWaived(ctx context.Context) bool {
 	return ExplicitSearch(ctx) || DirectLookup(ctx)
+}
+
+type pluginDiscoveryKey struct{}
+
+// WithPluginDiscovery marks a built-in list or search. Direct lookup and
+// adapter host operations keep the ordinary viewer access checks.
+func WithPluginDiscovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pluginDiscoveryKey{}, true)
+}
+
+func PluginDiscovery(ctx context.Context) bool {
+	enabled, _ := ctx.Value(pluginDiscoveryKey{}).(bool)
+	return enabled
 }
 
 type searchAffinityKey struct{}

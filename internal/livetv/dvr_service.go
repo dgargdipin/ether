@@ -10,12 +10,15 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // DVRSettings is the recording configuration the app supplies.
 type DVRSettings struct {
 	// Dir is the recordings folder.
 	Dir string
+	// Placed marks a worker that may see rows for recordings on other disks.
+	Placed bool
 	// PrePad and PostPad are the defaults for new rules and one-offs.
 	PrePad, PostPad time.Duration
 	// MaxBytes caps the recordings folder; 0 is no cap.
@@ -133,7 +136,7 @@ func (s *Service) dvrLoop() {
 	defer s.wg.Done()
 	d := s.recorder
 	steps := s.maintenanceSteps()
-	ctx := s.serviceContext()
+	ctx := perftrace.WithOrigin(s.serviceContext(), "live tv recordings")
 	var planned, cleaned time.Time
 	timer := s.newTimer(0)
 	defer timer.Stop()
@@ -346,6 +349,10 @@ func (s *Service) dvrOwner(ctx context.Context) (*core.User, error) {
 
 // dvrGuide reads a user's guide for the planner.
 type dvrGuide struct{ s *Service }
+
+func (g dvrGuide) PlanMoves(id string) bool { return g.s.PlanMoves(id) }
+
+func (g dvrGuide) MovedProgrammeID(id string) string { return g.s.MovedProgrammeID(id) }
 
 func (g dvrGuide) DVRGuide(ctx context.Context, userID int64, from, until time.Time) ([]dvr.Programme, error) {
 	return g.DVRGuideForChannels(ctx, userID, from, until, nil)

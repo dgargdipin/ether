@@ -58,6 +58,46 @@ func (s Preferences) Get(ctx context.Context, viewer *core.Viewer, client, key s
 	}
 	return json.RawMessage(raw), nil
 }
+
+// GetMany reads a single preference for the active viewers on an admin page.
+func (s Preferences) GetMany(ctx context.Context, viewerIDs []int64, client, key string) (map[int64]json.RawMessage, error) {
+	out := make(map[int64]json.RawMessage, len(viewerIDs))
+	if len(viewerIDs) == 0 {
+		return out, nil
+	}
+	if err := s.valid(&core.Viewer{ID: viewerIDs[0]}, client, key); err != nil {
+		return nil, err
+	}
+	ids, err := json.Marshal(viewerIDs)
+	if err != nil {
+		return nil, err
+	}
+	wanted := `SELECT value FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		wanted = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+	}
+	// The requested ids drive the join, so the read follows the page and
+	// never scans every viewer.
+	rows, err := s.db.QueryContext(ctx, `WITH wanted(id) AS (`+wanted+`)
+SELECT p.viewer_id,p.value
+FROM wanted w CROSS JOIN auth_users u CROSS JOIN frontend_preferences p
+WHERE u.id=w.id AND p.viewer_id=u.id AND p.surface=? AND p.client=? AND p.pref_key=? AND u.active=1`,
+		string(ids), string(s.surface), client, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		out[id] = json.RawMessage(raw)
+	}
+	return out, rows.Err()
+}
+
 func (s Preferences) Put(ctx context.Context, viewer *core.Viewer, client, key string, raw json.RawMessage) error {
 	_, _, err := s.PutVersioned(ctx, viewer, client, key, raw)
 	return err

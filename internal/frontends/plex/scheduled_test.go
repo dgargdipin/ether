@@ -15,11 +15,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/episodeorder"
-	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+type scheduledEpisodeCatalogue interface {
+	core.Catalog
+	frontend.StoredTitleLookup
+	frontend.VisibilityRowsCatalog
+}
+
 type scheduledCatalog struct {
-	*fakeCatalog
+	scheduledEpisodeCatalogue
 	future core.Title
 }
 
@@ -96,7 +102,7 @@ func (c *scheduledCatalog) Get(ctx context.Context, k core.RatingKey) (*core.Tit
 	if k == c.future.Key {
 		return nil, core.ErrNotFound
 	}
-	return c.fakeCatalog.Get(ctx, k)
+	return c.scheduledEpisodeCatalogue.Get(ctx, k)
 }
 
 func TestScheduledEpisodeHTTPIsMetadataOnlyAndRevocable(t *testing.T) {
@@ -201,6 +207,7 @@ func TestScheduledEpisodeViewerGuardsAndAlternateOrder(t *testing.T) {
 			future.Released = fixedNow.Add(48 * time.Hour)
 			future.StillPath = "/future.jpg"
 			token := ownerToken
+			var cat scheduledEpisodeCatalogue = f.catalog
 			switch restriction {
 			case "section":
 				token = "movie-only"
@@ -217,12 +224,9 @@ func TestScheduledEpisodeViewerGuardsAndAlternateOrder(t *testing.T) {
 				show.Title = "Blocked"
 				f.catalog.titles[show.Key] = show
 			case "alternate order":
-				db, err := store.OpenMemory(context.Background())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer db.Close()
-				svc := episodeorder.New(db, orderedSource{}, f.catalog)
+				db, stored := newEpisodeOrderCatalogue(t)
+				cat = stored
+				svc := episodeorder.New(db, orderedSource{}, stored)
 				f.srv.setEpisodeOrder(svc)
 				if err := svc.Save(context.Background(), 0, breakingBad.Key, episodeorder.Preference{GroupID: "dvd", Specials: "last"}); err != nil {
 					t.Fatal(err)
@@ -232,7 +236,7 @@ func TestScheduledEpisodeViewerGuardsAndAlternateOrder(t *testing.T) {
 			case "wrong season":
 				future.Key = core.EpisodeKey(bbE2.Key.TMDB(), 2, 3)
 			}
-			f.srv.setCatalog(&scheduledCatalog{f.catalog, future})
+			f.srv.setCatalog(&scheduledCatalog{cat, future})
 			base := "/library/metadata/" + future.Key.String()
 			for _, path := range []string{base, base + "/thumb", "/photo/:/transcode?url=" + url.QueryEscape(base+"/thumb")} {
 				if r := f.get(t, path, "X-Plex-Token", token); r.Code != 404 {
@@ -243,5 +247,29 @@ func TestScheduledEpisodeViewerGuardsAndAlternateOrder(t *testing.T) {
 				t.Fatal("future leaked in listing")
 			}
 		})
+	}
+}
+
+func TestWaitingEpisodeSurvivesWhenUpcomingEpisodesAreDisabled(t *testing.T) {
+	f := newFixture(func(d *testServerDeps) {
+		old := depsConfig(d)
+		setDepsConfig(d, func() config.Config {
+			c := old()
+			c.Catalog.ShowUpcomingEpisodes = false
+			return c
+		})
+	})
+	defer f.srv.Close()
+	waiting := bbE2
+	waiting.Released = fixedNow.Add(-48 * time.Hour)
+	f.catalog.titles[waiting.Key] = waiting
+	f.srv.setCatalog(&gatedScheduleCatalog{scheduledCatalog: &scheduledCatalog{scheduledEpisodeCatalogue: f.catalog}, waiting: waiting.Key})
+	f.srv.setFilterAvailable(func(_ context.Context, items []core.Title) []core.Title {
+		return slices.DeleteFunc(slices.Clone(items), func(item core.Title) bool { return item.Key == waiting.Key })
+	})
+
+	r := f.get(t, "/library/metadata/"+bbS1.Key.String()+"/children")
+	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "No playable release confirmed yet") {
+		t.Fatalf("aired episode did not survive with future episodes disabled: %d %s", r.Code, r.Body.String())
 	}
 }

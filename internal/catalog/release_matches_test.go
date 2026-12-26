@@ -95,16 +95,18 @@ func TestFeedMatchesFollowEffectiveEpisodeIdentity(t *testing.T) {
 		{ID: "number", Info: releaseparse.Parse("Evening.Ledger.S2026E123.1080p.WEB-DL")},
 		{ID: "broadcast", Info: releaseparse.Parse("Evening.Ledger.2026.03.09.1080p.WEB-DL")},
 		{ID: "old-number", Info: releaseparse.Parse("Evening.Ledger.S01E07.1080p.WEB-DL")},
-		{ID: "old-date", Info: releaseparse.Parse("Evening.Ledger.2026.03.08.1080p.WEB-DL")},
+		{ID: "old-date", Info: releaseparse.Parse("Evening.Ledger.S2026E123.2026.03.07.1080p.WEB-DL")},
+		{ID: "shifted-number", Info: releaseparse.Parse("Evening.Ledger.S01E05.2026.03.09.1080p.WEB-DL")},
+		{ID: "adjacent-date", Info: releaseparse.Parse("Evening.Ledger.S01E05.2026.03.08.1080p.WEB-DL")},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, id := range []string{"number", "broadcast"} {
+	for _, i := range []int{0, 1, 4, 5} {
 		found := matches[i]
 		if len(found) != 1 || found[0].Key != episode.Key || found[0].ParentKey != season ||
 			found[0].Season != 2026 || found[0].Episode != 123 || found[0].EpisodeOrder.Source != core.MetadataTVDB {
-			t.Fatalf("effective episode for %s: %+v", id, found)
+			t.Fatalf("effective episode at release index %d: %+v", i, found)
 		}
 	}
 	if len(matches[2]) != 0 || len(matches[3]) != 0 {

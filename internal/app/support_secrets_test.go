@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/fanart"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -31,6 +32,17 @@ func TestSupportSecretsIncludeMetadataDefaults(t *testing.T) {
 	for _, key := range []string{"direct-default-key", "file-default-key"} {
 		if !slices.Contains(got, key) {
 			t.Fatal("support redaction omitted a metadata default")
+		}
+	}
+}
+
+func TestFanartSecretsAreProtectedInSupportFiles(t *testing.T) {
+	t.Setenv(fanart.APIKeyEnv, "project-fanart-test")
+	cfg := config.Config{Catalog: config.Catalog{FanartKey: "personal-fanart-test"}}
+	secrets := supportSecrets(cfg)
+	for _, credential := range []string{"project-fanart-test", "personal-fanart-test"} {
+		if !slices.Contains(secrets, credential) {
+			t.Fatal("support redaction omitted a Fanart.tv credential")
 		}
 	}
 }

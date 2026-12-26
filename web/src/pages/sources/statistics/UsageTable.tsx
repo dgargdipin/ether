@@ -1,5 +1,6 @@
-import { EmptyState, PagedTable, cn } from "@braedonsaunders/appkit-ui";
+import { EmptyState, cn } from "@braedonsaunders/appkit-ui";
 import { Database } from "lucide-react";
+import { PagedTable } from "../../../components/PagedTable";
 import { t } from "../../../i18n";
 import { pagedTableLabels } from "../../../i18n/appkit-labels";
 import { fixed, formatNumber, formatPercent } from "../../../lib/format";
@@ -101,12 +102,13 @@ export function SourceUsageTable({
           {
             key: "source",
             header: t("Source"),
+            mobileRole: "primary",
             search: (r) => `${r.name} ${KIND_LABEL[r.kind]} ${r.detail}`,
             sortValue: (r) => r.order,
             cell: (r) => (
               <>
-                <p className="max-w-56 truncate font-medium text-fg">{r.name}</p>
-                <p className="max-w-56 truncate text-xs text-fg-muted">
+                <p className="truncate font-medium text-fg md:max-w-56">{r.name}</p>
+                <p className="truncate text-xs text-fg-muted md:max-w-56">
                   {r.detail && r.detail !== r.name
                     ? t("{kind} · {detail}", { kind: KIND_LABEL[r.kind], detail: r.detail })
                     : KIND_LABEL[r.kind]}
@@ -117,6 +119,7 @@ export function SourceUsageTable({
           {
             key: "health",
             header: t("Status"),
+            mobileRole: "badge",
             sortValue: (r) => ["danger", "warning", "off", "ok"].indexOf(r.health),
             cell: (r) => <HealthLabel health={r.health} label={r.healthLabel} />,
           },
@@ -126,6 +129,7 @@ export function SourceUsageTable({
                 {
                   key: "activity",
                   header: periodLabel(days),
+                  mobileRole: "meta" as const,
                   cell: (r: SourceRow) => <Activity values={r.series} />,
                 },
               ]
@@ -133,6 +137,7 @@ export function SourceUsageTable({
           {
             key: "usage",
             header: t("Usage"),
+            mobileRole: "meta",
             align: "right",
             sortValue: (r) => r.usageSort,
             cell: (r) => (
@@ -142,6 +147,7 @@ export function SourceUsageTable({
           {
             key: "success",
             header: t("Success"),
+            mobileRole: "meta",
             align: "right",
             sortValue: (r) => r.success ?? -1,
             cell: (r) => (
@@ -158,6 +164,7 @@ export function SourceUsageTable({
           {
             key: "latency",
             header: t("Response time"),
+            mobileRole: "meta",
             align: "right",
             sortValue: (r) => r.latencyMs ?? -1,
             cell: (r) => (
@@ -169,6 +176,7 @@ export function SourceUsageTable({
           {
             key: "plan",
             header: t("Plan"),
+            mobileRole: "meta",
             align: "right",
             sortValue: (r) => r.cost?.price?.monthly ?? -1,
             cell: (r) =>

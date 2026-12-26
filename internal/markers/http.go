@@ -28,7 +28,7 @@ func (s *Service) Coverage(ctx context.Context, show int64) (Coverage, error) {
 	}
 	lo := int64(core.EpisodeKey(show, 0, 0))
 	hi := int64(core.EpisodeKey(show+1, 0, 0))
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT rating_key,ranges FROM markers_cache WHERE rating_key>=? AND rating_key<? AND expires_at>?`, lo, hi, s.o.Now().Unix())
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT rating_key,ranges FROM markers_cache WHERE rating_key>=? AND rating_key<? AND expires_at>? AND `+currentMarkerCache, lo, hi, s.o.Now().Unix())
 	if err != nil {
 		return out, err
 	}

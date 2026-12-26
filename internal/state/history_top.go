@@ -9,6 +9,12 @@ import (
 )
 
 func init() {
+	const component = "state_history_lifetime_order"
+	store.RegisterAfter(component, "state")
+	store.Register(component, 1, `CREATE INDEX state_history_lifetime_user_order
+		ON state_history_rank(rating_key,lifetime_views DESC,last_lifetime DESC,user_id)
+		WHERE user_id>0 AND lifetime_views>0;`)
+
 	ddl := `
 CREATE TABLE state_history_events(history_id INTEGER NOT NULL,rating_key INTEGER NOT NULL,user_id INTEGER NOT NULL,viewed_at INTEGER NOT NULL,PRIMARY KEY(history_id,rating_key));
 CREATE INDEX state_history_events_item ON state_history_events(rating_key,user_id,viewed_at DESC);
@@ -52,29 +58,32 @@ func (s *State) HistoryTop(ctx context.Context, q core.HistoryQuery, kind core.K
 		q.Limit = 100
 	}
 	q.Limit = min(q.Limit, 500)
+	var dateFilter string
+	var dateArgs []any
+	for _, f := range []struct {
+		value    *int64
+		operator string
+	}{{q.Since, ">="}, {q.Until, "<="}, {q.At, "="}} {
+		if f.value != nil {
+			dateFilter += " AND viewed_at/1000000000" + f.operator + "?"
+			dateArgs = append(dateArgs, *f.value)
+		}
+	}
 	var query string
 	var args []any
-	if q.Since == nil && q.Until == nil && q.At == nil {
+	if dateFilter == "" {
 		query = `SELECT rating_key,history_views,last_history FROM state_history_rank WHERE user_id=? AND kind=? AND history_views>0 ORDER BY history_views DESC,last_history DESC,rating_key LIMIT ?`
 		args = []any{q.UserID, int(kind), q.Limit}
 	} else {
-		where := []string{store.RatingKeyKindSQL("rating_key") + "=?"}
+		where := store.RatingKeyKindSQL("rating_key") + "=?"
 		args = []any{int(kind)}
 		if q.UserID != 0 {
-			where = append(where, "user_id=?")
+			where += " AND user_id=?"
 			args = append(args, q.UserID)
 		}
-		for _, f := range []struct {
-			value    *int64
-			operator string
-		}{{q.Since, ">="}, {q.Until, "<="}, {q.At, "="}} {
-			if f.value != nil {
-				where = append(where, "viewed_at/1000000000"+f.operator+"?")
-				args = append(args, *f.value)
-			}
-		}
+		args = append(args, dateArgs...)
 		args = append(args, q.Limit)
-		query = `SELECT rating_key,count(*),max(viewed_at) FROM state_history_events WHERE ` + strings.Join(where, " AND ") + ` GROUP BY rating_key ORDER BY count(*) DESC,max(viewed_at) DESC,rating_key LIMIT ?`
+		query = `SELECT rating_key,count(*),max(viewed_at) FROM state_history_events WHERE ` + where + dateFilter + ` GROUP BY rating_key ORDER BY count(*) DESC,max(viewed_at) DESC,rating_key LIMIT ?`
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -94,44 +103,67 @@ func (s *State) HistoryTop(ctx context.Context, q core.HistoryQuery, kind core.K
 	if err != nil {
 		return nil, err
 	}
-	for i := range out {
-		userSQL := `SELECT user_id FROM state_history_rank WHERE rating_key=? AND user_id>0 AND history_views>0 ORDER BY user_id LIMIT 500`
-		userArgs := []any{int64(out[i].Key)}
-		if q.Since != nil || q.Until != nil || q.At != nil {
-			w := []string{"rating_key=?"}
-			for _, f := range []struct {
-				value    *int64
-				operator string
-			}{{q.Since, ">="}, {q.Until, "<="}, {q.At, "="}} {
-				if f.value != nil {
-					w = append(w, "viewed_at/1000000000"+f.operator+"?")
-					userArgs = append(userArgs, *f.value)
-				}
-			}
-			userSQL = `SELECT DISTINCT user_id FROM state_history_events WHERE ` + strings.Join(w, " AND ") + ` ORDER BY user_id LIMIT 500`
-		}
-		users, err := s.db.QueryContext(ctx, userSQL, userArgs...)
-		if err != nil {
-			return nil, err
-		}
-		for users.Next() {
-			var uid int64
-			if err := users.Scan(&uid); err != nil {
-				users.Close()
-				return nil, err
-			}
-			if q.UserID == 0 || q.UserID == uid {
-				out[i].Users = append(out[i].Users, uid)
-			}
-		}
-		err = users.Err()
-		users.Close()
-		if err != nil {
+	if len(out) > 0 {
+		if err := s.loadHistoryTopUsers(ctx, out, q.UserID, dateFilter, dateArgs); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
+
+func (s *State) loadHistoryTopUsers(ctx context.Context, counts []core.HistoryCount, viewer int64, dateFilter string, dateArgs []any) error {
+	keys := make([]core.RatingKey, len(counts))
+	byKey := make(map[core.RatingKey]*core.HistoryCount, len(counts))
+	for i := range counts {
+		key := counts[i].Key
+		keys[i] = key
+		byKey[key] = &counts[i]
+	}
+	dialect := store.DialectOf(s.db)
+	userSQL := `SELECT user_id FROM state_history_rank WHERE rating_key=wanted.rating_key AND user_id>0 AND history_views>0 ORDER BY user_id LIMIT 500`
+	if dateFilter != "" {
+		userSQL = `SELECT DISTINCT user_id FROM state_history_events WHERE rating_key=wanted.rating_key` + dateFilter + ` ORDER BY user_id LIMIT 500`
+	}
+	// Each requested key drives its own indexed lookup and user cap in SQL.
+	// SQLite expands the capped list into individual rows via json_each.
+	query := `SELECT wanted.rating_key, users.value FROM wanted
+		CROSS JOIN json_each((SELECT json_group_array(user_id) FROM (` + userSQL + `) AS limited)) AS users
+		ORDER BY wanted.rating_key, users.value`
+	if dialect == store.Postgres {
+		query = `SELECT wanted.rating_key, users.user_id FROM wanted
+			CROSS JOIN LATERAL (` + userSQL + `) AS users
+			ORDER BY wanted.rating_key, users.user_id`
+	}
+	const batchSize = 100
+	for batch := range store.Chunks(keys, batchSize) {
+		source, keyArg := store.IntegerKeyRows(dialect, batch)
+		userArgs := append([]any{keyArg}, dateArgs...)
+		users, err := s.db.QueryContext(ctx, `WITH wanted(rating_key) AS (`+source+`) `+query, userArgs...)
+		if err != nil {
+			return err
+		}
+		for users.Next() {
+			var key core.RatingKey
+			var uid int64
+			if err := users.Scan(&key, &uid); err != nil {
+				users.Close()
+				return err
+			}
+			// The first 500 users are selected before the viewer filter.
+			if viewer == 0 || viewer == uid {
+				count := byKey[key]
+				count.Users = append(count.Users, uid)
+			}
+		}
+		err = users.Err()
+		users.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *State) LifetimeUsers(ctx context.Context, key core.RatingKey, q core.HistoryQuery) ([]core.HistoryCount, error) {
 	where := []string{"rating_key=?", "user_id>0", "lifetime_views>0"}
 	args := []any{int64(key)}

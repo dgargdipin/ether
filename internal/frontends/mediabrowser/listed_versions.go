@@ -19,8 +19,8 @@ import (
 // shows no picker. Rows here carry the owner's configured version menu
 // (Auto, then each configured slot), the same cheap projection Plex rows
 // already carry: no search, no resolve, no per-row offer check or write. A
-// slot's MediaSource Id is the id detail and PlaybackInfo would issue for it;
-// PlaybackInfo authorizes it for the played item (resolveSourceFor).
+// slot's MediaSource Id names the same selector as detail does.
+// PlaybackInfo authorizes the listed ID with its parent (resolveSourceFor).
 
 type listVersionScopeKey struct{}
 
@@ -51,27 +51,39 @@ func (i *instance) listScope(r *http.Request, viewer *frontend.Viewer) (frontend
 	return memo.scope, memo.ok
 }
 
-// listedVersionSources returns the configured slots after Auto as list-row
-// MediaSources, or nil when the menu is Auto alone. auto is the row's
-// existing source; it is renamed for the picker only when slots follow it.
-func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer, auto map[string]any, title frontend.Title) []any {
-	if r == nil || viewer == nil || auto == nil || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() || (title.Type != "movie" && title.Type != "episode") || mbIsBookItem(title) {
-		return nil
+type listedVersionPageKey struct{}
+
+func (i *instance) withListedVersionPage(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) *http.Request {
+	if len(titles) == 0 || (i.protocol != "jellyfin" && i.protocol != "emby") {
+		return r
+	}
+	ctx := context.WithValue(r.Context(), listedVersionPageKey{}, true)
+	if batch, ok := i.host.Editions.(interface {
+		WithHubVersionPage(context.Context, *frontend.Viewer, []frontend.Title) context.Context
+	}); ok {
+		ctx = batch.WithHubVersionPage(ctx, viewer, titles)
+	}
+	return r.WithContext(ctx)
+}
+
+func (i *instance) listedVersionSlots(r *http.Request, viewer *frontend.Viewer, title frontend.Title) (frontend.VersionScope, []frontend.ReleaseVariant) {
+	if r == nil || viewer == nil || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() || (title.Type != "movie" && title.Type != "episode") || mbIsBookItem(title) {
+		return frontend.VersionScope{}, nil
 	}
 	if !title.Released.IsZero() && title.Released.After(time.Now()) {
-		return nil
+		return frontend.VersionScope{}, nil
 	}
 	slots, ok := i.host.Editions.(frontend.VersionSlots)
 	if !ok {
-		return nil
+		return frontend.VersionScope{}, nil
 	}
-	listed, ok := i.host.VersionHandles.(frontend.ListedVersionHandles)
+	_, ok = i.host.VersionHandles.(frontend.ListedVersionHandles)
 	if !ok {
-		return nil
+		return frontend.VersionScope{}, nil
 	}
 	scope, ok := i.listScope(r, viewer)
 	if !ok {
-		return nil
+		return frontend.VersionScope{}, nil
 	}
 	caps := scope.Caps
 	// The menu describes the source, as on Plex rows; bitrate ceilings
@@ -80,22 +92,74 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 	t := title
 	versions, err := slots.VersionSlots(i.identityContext(r), frontend.ResolveRequest{Title: &t, Client: caps, User: viewer}, frontend.MaxVariants, false)
 	if err != nil || len(versions) == 0 {
+		return frontend.VersionScope{}, nil
+	}
+	return scope, versions
+}
+
+func listedVersionSelector(v frontend.ReleaseVariant) string {
+	if v.Auto || v.ID == "" {
+		return ""
+	}
+	if release := frontend.ExactVersionRelease(v.ID, v); release != "" {
+		return release
+	}
+	return v.ID
+}
+
+// Apply the badge independently of the optional MediaSources list. The slots
+// are the same stored-policy and cached choices used for list source IDs.
+func (i *instance) applyListedVersionCount(r *http.Request, viewer *frontend.Viewer, item map[string]any, title frontend.Title) {
+	if sources, ok := item["MediaSources"].([]any); ok {
+		if len(sources) > 1 {
+			item["MediaSourceCount"] = len(sources)
+		}
+		return
+	}
+	if r == nil || r.Context().Value(listedVersionPageKey{}) == nil || item["Id"] != ids.RatingKeyGUID(title.Key) {
+		return
+	}
+	scope, versions := i.listedVersionSlots(r, viewer, title)
+	if len(versions) < 2 {
+		return
+	}
+	listed := i.host.VersionHandles.(frontend.ListedVersionHandles)
+	handles := make(map[string]struct{}, len(versions)-1)
+	for _, v := range versions {
+		if selector := listedVersionSelector(v); selector != "" {
+			if handle := listed.ListedHandle(scope, title.Key, selector); handle != "" {
+				handles[handle] = struct{}{}
+			}
+		}
+	}
+	if len(handles) > 0 {
+		item["MediaSourceCount"] = 1 + len(handles) // Includes Auto.
+	}
+}
+
+// listedVersionSources renders the configured slots after Auto when the
+// client requests the full source list.
+func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer, auto map[string]any, title frontend.Title) []any {
+	if r != nil {
+		r = r.WithContext(frontend.WithCachedTitleTracks(r.Context(), title.Key))
+	}
+	scope, versions := i.listedVersionSlots(r, viewer, title)
+	if auto == nil || len(versions) == 0 {
 		return nil
 	}
+	listed := i.host.VersionHandles.(frontend.ListedVersionHandles)
 	out := make([]any, 0, len(versions)-1)
 	usedLabels := map[string]bool{versions[0].Label: true}
+	compactLabels := make(map[string]bool, len(versions))
 	primary := versions[0]
 	if primary.Auto {
-		i.applyVersionMediaFacts(auto, ids.RatingKeyGUID(title.Key), primary.Info)
+		i.applyVersionMediaFacts(auto, ids.RatingKeyGUID(title.Key), primary.DisplayMedia(title.Runtime))
 	}
 	usedFiles := versionDisplayFiles(title, auto)
 	for _, v := range versions {
-		if v.Auto || v.ID == "" {
+		selector := listedVersionSelector(v)
+		if selector == "" {
 			continue
-		}
-		selector := v.ID
-		if release := frontend.ExactVersionRelease(selector, v); release != "" {
-			selector = release
 		}
 		handle := listed.ListedHandle(scope, title.Key, selector)
 		if handle == "" {
@@ -110,7 +174,10 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		if label == "" {
 			label = mediaSourceName(v)
 		} else {
-			label = versionPickerCodec(v, label)
+			label = editionSourceName(versionPickerCodec(v, label), v.MenuEdition)
+		}
+		if compactMediaBrowserVersion(v) {
+			label = versionPickerCodec(v, compactMediaBrowserName(v, scope.Device.Language, compactLabels))
 		}
 		if v.ID == frontend.MoreVersionsSelector {
 			label = quality.MoreVersionsLabel(scope.Device.Language)
@@ -126,7 +193,14 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		out = append(out, source)
 	}
 	if len(out) > 0 && primary.Auto && primary.Label != "" {
-		auto["Name"] = primary.Label
+		name := primary.Label
+		if primary.MenuEdition != "" {
+			name = editionSourceName(quality.VariantLabel(primary), primary.MenuEdition)
+		}
+		if compactMediaBrowserVersion(primary) {
+			name = compactMediaBrowserName(primary, scope.Device.Language, compactLabels)
+		}
+		auto["Name"] = name
 	}
 	if len(out) == 0 {
 		return nil
@@ -143,7 +217,15 @@ func (i *instance) resolveSourceFor(r *http.Request, scope frontend.VersionScope
 
 func (i *instance) resolveSourceForStored(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, handle string, notStored bool) (frontend.RatingKey, string, string, error) {
 	target, kind, tag, err := i.resolveSourceStored(r, scope, handle, notStored)
-	if err == nil || key == 0 {
+	if err == nil {
+		return target, kind, tag, err
+	}
+	if key == 0 {
+		// The version itself can be the item ID, so consult the title this
+		// viewer's device was shown before trying an explicit parent.
+		if t, ok := i.resolveListedItem(r, scope, handle); ok {
+			return t.Item, "version", t.Release, nil
+		}
 		return target, kind, tag, err
 	}
 	if listed, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
@@ -174,7 +256,7 @@ func listedParentFor(scope frontend.VersionScope, handle string) (listedParentKe
 	if scope.Viewer == nil || scope.Device.ID == "" || handle == "" {
 		return listedParentKey{}, false
 	}
-	return listedParentKey{scope.Viewer.ID, scope.Device.ID, strings.ToLower(handle)}, true
+	return listedParentKey{scope.Viewer.ID, scope.Device.ID, strings.ToLower(strings.ReplaceAll(handle, "-", ""))}, true
 }
 
 func (p *listedParents) remember(scope frontend.VersionScope, handle string, key frontend.RatingKey) {

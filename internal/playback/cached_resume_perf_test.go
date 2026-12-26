@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -65,21 +66,25 @@ func TestCachedResumeSkipsMetadataAdmissionAndFallbackValidation(t *testing.T) {
 	}
 	t.Logf("cached decision elapsed=%s opens=%d probes=%d preferredChecks=%d", time.Since(start), second.engine.openCount(), second.tr.probes, resolver.picks)
 	t.Run("local-cached-source", func(t *testing.T) {
-		first, second, _, _ := restartHarnesses(t, rels, nil)
-		first.prepare(owner, movieKey, "client1")
-		if err := first.m.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := second.m.resume.db.Exec(`DELETE FROM playback_probe`); err != nil {
-			t.Fatal(err)
-		}
-		second.m.deps.Catalog = cachedDetailCatalog{second.m.deps.Catalog}
-		if err := second.m.ProbeMetadata(core.WithLocalResponse(context.Background()), owner, movieKey, defaultCaps("client1")); err != nil {
-			t.Fatal(err)
-		}
-		if second.resolver.callCount() != 0 || second.engine.openCount() != 1 || second.tr.probes != 1 {
-			t.Fatalf("cached probe: resolves=%d opens=%d probes=%d", second.resolver.callCount(), second.engine.openCount(), second.tr.probes)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			first, second, _, _ := restartHarnesses(t, rels, nil)
+			first.serveInBubble()
+			second.serveInBubble()
+			first.prepare(owner, movieKey, "client1")
+			if err := first.m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := second.m.resume.db.Exec(`DELETE FROM playback_probe`); err != nil {
+				t.Fatal(err)
+			}
+			second.m.deps.Catalog = cachedDetailCatalog{second.m.deps.Catalog}
+			if err := second.m.ProbeMetadata(core.WithLocalResponse(context.Background()), owner, movieKey, defaultCaps("client1")); err != nil {
+				t.Fatal(err)
+			}
+			if second.resolver.callCount() != 0 || second.engine.openCount() != 1 || second.tr.probes != 1 {
+				t.Fatalf("cached probe: resolves=%d opens=%d probes=%d", second.resolver.callCount(), second.engine.openCount(), second.tr.probes)
+			}
+		})
 	})
 	t.Run("local-uncached-source", func(t *testing.T) {
 		h := newHarness(t, rels(), []string{"rel1"})

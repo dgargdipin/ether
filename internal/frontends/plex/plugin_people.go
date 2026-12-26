@@ -72,14 +72,18 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	}
 	seen := make(map[frontend.RatingKey]int)
 	var out []frontend.Title
+	pages := make([]<-chan frontend.Page, 0, len(secs))
 	for _, sec := range secs {
-		page, err := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
-			Filter: frontend.Filter{Query: query},
-			Limit:  limit,
-		})
-		if err != nil {
-			continue
-		}
+		pages = append(pages, frontend.StartSearchRead(ctx, func(ctx context.Context) frontend.Page {
+			page, _ := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
+				Filter: frontend.Filter{Query: query},
+				Limit:  limit,
+			})
+			return page
+		}))
+	}
+	for _, result := range pages {
+		page := frontend.ReadSearchResult(ctx, result)
 		for _, t := range page.Items {
 			if !t.Key.IsPluginKey() || !s.canSeePluginTitle(ctx, pr.User, &t) {
 				continue
@@ -89,7 +93,7 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 			}
 			if idx, dup := seen[t.Key]; dup {
 				if t.SearchScore > out[idx].SearchScore {
-					out[idx].SearchScore = t.SearchScore
+					out[idx] = t
 				}
 				continue
 			}
@@ -100,6 +104,8 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].SearchScore > out[j].SearchScore
 	})
+	out, _ = frontend.MergeSearchTitleIdentities(nil, out)
+	s.getHost().TitleNames.Rank(query, out)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
@@ -123,64 +129,54 @@ func fallbackTitleSearchScore(title, query string) float64 {
 
 // mergePluginSearchResults merges catalogue search hits with plugin library
 // search hits, preserving title-first ordering across both sources.
-func mergePluginSearchResults(catalogItems, pluginItems []frontend.Title, aiItems, limit int) []frontend.Title {
-	if len(pluginItems) == 0 {
-		return catalogItems
-	}
-	if len(catalogItems) == 0 {
-		if limit > 0 && len(pluginItems) > limit {
-			return pluginItems[:limit]
-		}
-		return pluginItems
-	}
+func (s *Server) mergePluginSearchResults(query string, catalogItems, pluginItems []frontend.Title, aiItems, limit int) ([]frontend.Title, int) {
 	aiPrefix := min(max(aiItems, 0), len(catalogItems))
 	leadingAI := catalogItems[:aiPrefix]
 	restCatalog := catalogItems[aiPrefix:]
 
-	type scored struct {
-		title frontend.Title
-		score float64
-	}
-	seen := make(map[frontend.RatingKey]bool, len(catalogItems)+len(pluginItems))
-	for _, t := range leadingAI {
-		seen[t.Key] = true
-	}
-	combined := make([]scored, 0, len(restCatalog)+len(pluginItems))
-	total := len(restCatalog) + len(pluginItems)
-	for i, t := range restCatalog {
-		if seen[t.Key] {
-			continue
+	var ranked []frontend.Title
+	switch {
+	case len(pluginItems) == 0:
+		ranked = restCatalog
+	case len(restCatalog) == 0:
+		ranked = pluginItems
+	default:
+		type scored struct {
+			title frontend.Title
+			score float64
 		}
-		seen[t.Key] = true
-		sc := t.SearchScore
-		if sc <= 0 {
-			sc = max(0.75, searchScore(i, total))
+		total := len(restCatalog) + len(pluginItems)
+		combined := make([]scored, 0, total)
+		for i, t := range restCatalog {
+			sc := t.SearchScore
+			if sc <= 0 {
+				sc = max(0.75, searchScore(i, total))
+			}
+			combined = append(combined, scored{title: t, score: sc})
 		}
-		combined = append(combined, scored{title: t, score: sc})
+		for i, t := range pluginItems {
+			sc := t.SearchScore
+			if sc <= 0 {
+				sc = searchScore(len(restCatalog)+i, total)
+			}
+			combined = append(combined, scored{title: t, score: sc})
+		}
+		sort.SliceStable(combined, func(i, j int) bool {
+			return combined[i].score > combined[j].score
+		})
+		ranked = make([]frontend.Title, 0, len(combined))
+		for _, entry := range combined {
+			ranked = append(ranked, entry.title)
+		}
 	}
-	for i, t := range pluginItems {
-		if seen[t.Key] {
-			continue
-		}
-		seen[t.Key] = true
-		sc := t.SearchScore
-		if sc <= 0 {
-			sc = searchScore(len(restCatalog)+i, total)
-		}
-		combined = append(combined, scored{title: t, score: sc})
-	}
-	sort.SliceStable(combined, func(i, j int) bool {
-		return combined[i].score > combined[j].score
-	})
-	out := make([]frontend.Title, 0, len(leadingAI)+len(combined))
-	out = append(out, leadingAI...)
-	for _, entry := range combined {
-		out = append(out, entry.title)
+	out, aiPrefix := frontend.MergeSearchTitleIdentities(leadingAI, ranked)
+	if len(pluginItems) > 0 {
+		s.getHost().TitleNames.Rank(query, out[aiPrefix:])
 	}
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, min(aiPrefix, len(out))
 }
 
 // searchPluginPeople searches people across visible plugin libraries, building
@@ -532,18 +528,33 @@ func (s *Server) isMusicCover(ctx context.Context, t *frontend.Title, element st
 func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t *frontend.Title, element string, width int) {
 	pr := FromContext(r.Context())
 	key := t.Key
+	normalize := r.Context().Value(musicCoverPhotoKey{}) == true
 	if art := s.getHost().Artwork; art != nil {
 		req := frontend.ArtworkRequest{
-			Viewer: pr.User,
-			Device: plexDevice(pr),
-			Item:   key,
+			Viewer:        pr.User,
+			Device:        plexDevice(pr),
+			Item:          key,
+			PluginNetwork: key.IsPluginKey(),
 		}
 		if images, _, err := art.List(r.Context(), req); err == nil {
-			if chosen, ok := pickPluginArtwork(images, t.Type, element); ok {
-				tr := frontend.ArtworkTransform{Width: width}
-				if data, ct, err := art.Read(r.Context(), req, chosen, tr); err == nil && len(data) > 0 {
-					s.writePluginImageBytes(w, r, data, ct)
-					return
+			tr := frontend.ArtworkTransform{Width: width}
+			if normalize {
+				tr.Width = min(width, 4000)
+			}
+			for _, kind := range pluginArtworkKinds(t.Type, element) {
+				for _, img := range images {
+					if img.Kind != kind || img.Path == "" {
+						continue
+					}
+					if data, ct, err := art.Read(r.Context(), req, img, tr); err == nil && len(data) > 0 {
+						if !normalize {
+							s.writePluginImageBytes(w, r, data, ct)
+							return
+						}
+						if s.tryWritePluginImageBytes(w, r, data, ct) {
+							return
+						}
+					}
 				}
 			}
 		}
@@ -554,16 +565,14 @@ func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t 
 		if s.serveGeneratedPoster(w, r, key, element, width, catalog) {
 			return
 		}
+		w.Header().Set("Cache-Control", "private, no-store")
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
 	if strings.HasPrefix(rawURL, "https://") || strings.HasPrefix(rawURL, "http://") {
-		if s.channelLogos == nil {
-			writeHTTPError(w, http.StatusBadGateway)
-			return
-		}
-		data, ct, err := s.channelLogos.GetUntrustedURL(r.Context(), rawURL)
+		data, ct, err := s.readPluginImageURL(r.Context(), t.ItemRef.Plugin(), rawURL)
 		if err != nil || len(data) == 0 {
+			w.Header().Set("Cache-Control", "private, no-store")
 			writeHTTPError(w, http.StatusBadGateway)
 			return
 		}
@@ -573,39 +582,29 @@ func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t 
 	s.serveRemoteImage(w, r, s.svc().imageURL(rawURL, tmdbSize(width)))
 }
 
-func pickPluginArtwork(images []frontend.Image, typ frontend.MediaType, element string) (frontend.Image, bool) {
-	var want []string
+func pluginArtworkKinds(typ frontend.MediaType, element string) []string {
 	switch element {
 	case "art", "background":
-		want = []string{frontend.ImageBackdrop}
-	case "clearLogo":
-		want = []string{frontend.ImageLogo}
+		return []string{frontend.ImageBackdrop}
+	case "clearLogo", "logo":
+		return []string{frontend.ImageLogo}
 	case "banner":
-		want = []string{frontend.ImageBanner}
+		return []string{frontend.ImageBanner}
 	case "thumb", "poster":
 		if typ == frontend.TypeEpisode && element == "thumb" {
-			want = []string{frontend.ImageThumb, frontend.ImagePoster}
-		} else {
-			want = []string{frontend.ImagePoster, frontend.ImageThumb}
+			return []string{frontend.ImageThumb, frontend.ImagePoster}
 		}
+		return []string{frontend.ImagePoster, frontend.ImageThumb}
 	default:
-		return frontend.Image{}, false
+		return nil
 	}
-	for _, kind := range want {
-		for _, img := range images {
-			if img.Kind == kind && img.Path != "" {
-				return img, true
-			}
-		}
-	}
-	return frontend.Image{}, false
 }
 
 func pluginTitleElementPath(t *frontend.Title, element string) string {
 	switch element {
 	case "art", "background":
 		return t.BackdropPath
-	case "clearLogo":
+	case "clearLogo", "logo":
 		return t.LogoPath
 	case "thumb", "poster":
 		if t.Type == frontend.TypeEpisode && element == "thumb" && t.StillPath != "" {
@@ -613,6 +612,9 @@ func pluginTitleElementPath(t *frontend.Title, element string) string {
 		}
 		if t.PosterPath != "" {
 			return t.PosterPath
+		}
+		if t.ThumbPath != "" {
+			return t.ThumbPath
 		}
 		return t.StillPath
 	default:
@@ -622,7 +624,7 @@ func pluginTitleElementPath(t *frontend.Title, element string) string {
 
 // servePluginPersonImage serves an http(s) cast member portrait for a plugin
 // item, resizing when /photo/:/transcode supplies width or height.
-func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, personID int64, imagePath string, width int) {
+func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, personID int64, pluginID, imagePath string, width int) {
 	pr := FromContext(r.Context())
 	wantSubject := ""
 	if personID > 0 {
@@ -648,11 +650,7 @@ func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	if s.channelLogos == nil {
-		writeHTTPError(w, http.StatusBadGateway)
-		return
-	}
-	data, ct, err := s.channelLogos.GetUntrustedURL(r.Context(), imagePath)
+	data, ct, err := s.readPluginImageURL(r.Context(), pluginID, imagePath)
 	if err != nil || len(data) == 0 {
 		writeHTTPError(w, http.StatusBadGateway)
 		return
@@ -660,14 +658,30 @@ func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, 
 	s.writePluginImageBytes(w, r, data, ct)
 }
 
+func (s *Server) readPluginImageURL(ctx context.Context, pluginID, path string) ([]byte, string, error) {
+	if scoped, ok := s.getHost().Artwork.(frontend.ProjectedPluginArtworkReader); ok && pluginID != "" {
+		return scoped.ReadProjectedPluginArtwork(ctx, pluginID, path)
+	}
+	if s.channelLogos == nil {
+		return nil, "", frontend.ErrNotAvailable
+	}
+	return s.channelLogos.GetUntrustedURL(ctx, path)
+}
+
 func (s *Server) writePluginImageBytes(w http.ResponseWriter, r *http.Request, data []byte, ct string) {
-	out, outCT, err := s.transformPhoto(r, data, ct)
-	if err != nil {
+	if !s.tryWritePluginImageBytes(w, r, data, ct) {
 		writeHTTPError(w, http.StatusBadGateway)
-		return
+	}
+}
+
+func (s *Server) tryWritePluginImageBytes(w http.ResponseWriter, r *http.Request, data []byte, ct string) bool {
+	out, outCT, err := s.transformPhoto(r, data, ct)
+	if err != nil || len(out) == 0 {
+		return false
 	}
 	h := w.Header()
 	h.Add("Vary", "X-Plex-Product")
 	h.Add("Vary", "X-Plex-Token")
 	writeArtworkBytes(w, r, out, outCT, kitimages.Revalidate)
+	return true
 }

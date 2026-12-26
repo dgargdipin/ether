@@ -120,6 +120,58 @@ func TestOtherOwnerCannotSeeCapture(t *testing.T) {
 	}
 }
 
+func TestSupportArchiveIncludesAggregateResources(t *testing.T) {
+	viewers := 7
+	cacheUsed := int64(0)
+	r := New(Deps{
+		Resources: func() ResourceFacts {
+			return ResourceFacts{
+				HeapAllocBytes: 14, HeapInUseBytes: 15, HeapIdleRetainedBytes: 6,
+				GoMemoryLimitBytes: 32, ActiveViewers: &viewers, MemoryCacheUsedBytes: &cacheUsed,
+			}
+		},
+		Sessions: func(string) ([]SessionFact, int, error) {
+			return []SessionFact{{State: "open", Title: "private title", Username: "private viewer"}}, 2, nil
+		},
+	})
+	v, err := r.Start("owner", StartIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Finish("owner", v.ID, FinishIn{}); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := r.Archive("owner", v.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := readZip(t, archive)
+	var server struct {
+		Resources ResourceFacts `json:"resources"`
+	}
+	if err := json.Unmarshal(files["server.json"], &server); err != nil {
+		t.Fatal(err)
+	}
+	s := server.Resources
+	if s.HeapAllocBytes != 14 || s.HeapInUseBytes != 15 || s.HeapIdleRetainedBytes != 6 || s.GoMemoryLimitBytes != 32 ||
+		s.ActiveViewers == nil || *s.ActiveViewers != 7 || s.MemoryCacheUsedBytes == nil || *s.MemoryCacheUsedBytes != 0 || s.ProcessRSSBytes != nil {
+		t.Fatalf("unexpected resource facts: %+v", s)
+	}
+	var sessions struct {
+		Total int          `json:"totalSessions"`
+		Rows  []sessionRow `json:"sessions"`
+	}
+	if err := json.Unmarshal(files["sessions.json"], &sessions); err != nil {
+		t.Fatal(err)
+	}
+	if sessions.Total != 3 || len(sessions.Rows) != 1 || sessions.Rows[0].Title != "" {
+		t.Fatalf("unexpected session facts: %+v", sessions)
+	}
+	if body := zipText(files); strings.Contains(body, "private title") || strings.Contains(body, "private viewer") {
+		t.Fatal("support archive included private playback labels")
+	}
+}
+
 func TestEncoderWithoutDeviceCorrelatesOrOmits(t *testing.T) {
 	r, clk := newTestRecorder(t)
 	r.Observe(Event{Time: clk.t, Kind: KindPlaybackRequested, DeviceKey: "tv", SessionKey: "sess-1", DeviceName: "TV"})

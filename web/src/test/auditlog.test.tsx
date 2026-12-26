@@ -40,6 +40,14 @@ function stubAuditLog() {
                 action: "plugin.package.installed",
                 details: { version: "2.0.2" },
               }),
+              entry(4, "playback", "Playback stopped", {
+                action: "playback.session.stopped",
+                details: { stopReason: "failed_start" },
+              }),
+              entry(5, "playback", "Playback stopped", {
+                action: "playback.session.stopped",
+              }),
+              entry(6, "system", "Server Started", { action: "system.server.started" }),
             ],
             next: 2,
             categories: [
@@ -96,5 +104,20 @@ describe("Audit log", () => {
     const drawer = await screen.findByRole("dialog", { name: "Plugin installed" });
     expect(within(drawer).getByText(/"version": "2.0.2"/)).toBeTruthy();
     expect(within(screen.getByRole("table")).queryByText(/"version": "2.0.2"/)).toBeNull();
+  });
+
+  it("labels failed starts and server starts in the table and drawer", async () => {
+    setToken("ether-admin-auditlog");
+    stubAuditLog();
+    render(
+      <MemoryRouter>
+        <AuditLog />
+      </MemoryRouter>,
+    );
+    const failedStart = await screen.findByRole("button", { name: "Playback didn't start" });
+    expect(screen.getByRole("button", { name: "Playback stopped" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Server started" })).toBeTruthy();
+    fireEvent.click(failedStart);
+    expect(await screen.findByRole("dialog", { name: "Playback didn't start" })).toBeTruthy();
   });
 });

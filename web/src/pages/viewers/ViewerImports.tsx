@@ -112,14 +112,14 @@ function ImportReview({
       }
     >
       {warnings.length > 0 ? (
-        <ul className="max-h-52 list-disc space-y-1 overflow-auto pl-5 text-sm text-warning">
+        <ul className="list-disc space-y-1 pl-5 text-sm text-warning md:max-h-52 md:overflow-auto">
           {warnings.map((w, i) => (
             <li key={i}>{w}</li>
           ))}
         </ul>
       ) : null}
       {plan.items.length ? (
-        <ul className="max-h-64 space-y-0.5 overflow-auto text-sm">
+        <ul className="space-y-0.5 text-sm md:max-h-64 md:overflow-auto">
           {plan.items.map((it, i) => (
             <li key={i}>
               {it.title} · {tn(it.views, "{count} watch", "{count} watches")} ·{" "}
@@ -394,7 +394,7 @@ function CsvTools({ viewer }: { viewer: number }) {
           setting="viewer-import-csv-service"
           title={t("Service")}
           control={
-            <div className="w-48">
+            <div className="w-full sm:w-48">
               <SearchSelect
                 {...searchSelectLabels()}
                 ariaLabel={t("CSV service")}
@@ -409,7 +409,7 @@ function CsvTools({ viewer }: { viewer: number }) {
           setting="viewer-import-csv-contents"
           title={t("Contents")}
           control={
-            <div className="w-48">
+            <div className="w-full sm:w-48">
               <SearchSelect
                 {...searchSelectLabels()}
                 ariaLabel={t("CSV contents")}

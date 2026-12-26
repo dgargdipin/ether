@@ -15,23 +15,18 @@ import (
 // the no-episode series fallback must use this same predicate.
 const knownReleaseSQL = `release_known=1`
 
-// indexedBy pins a SQLite query on catalog_titles to index (" INDEXED BY
-// index "). PostgreSQL has no INDEXED BY clause; the same predicate selects
-// the index there. While the tier migration swaps catalog_titles the pinned
-// indexes are rebuilt under their names, and queries go unpinned.
+// indexedBy pins a SQLite query to an index. PostgreSQL has no INDEXED BY
+// clause.
+// A zero-value Catalog is used by SQLite migration and restore callbacks,
+// which run without a live catalog.
 func (c *Catalog) indexedBy(index string) string {
-	if c.db == nil || store.DialectOf(c.db) == store.Postgres || c.tier.hintsOff.Load() {
+	if store.DialectOf(c.db) == store.Postgres {
 		return ""
 	}
-	if c.titleIndexesSwapped.Load() {
-		for _, s := range titleIndexSwaps {
-			if s.old == index {
-				index = s.replacement
-				break
-			}
-		}
+	if serving, retired := retiredTitleIndexes[index]; retired {
+		index = serving
 	}
-	if index == "" {
+	if missing := c.titleIndexesMissing.Load(); index == "" || missing != nil && (*missing)[index] {
 		return ""
 	}
 	return " INDEXED BY " + index + " "

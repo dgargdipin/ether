@@ -29,6 +29,13 @@ type SuggestionSlotPageSource interface {
 	PageUsesSuggestionSlots(context.Context, *User, string) bool
 }
 
+// RecentlyAddedHomeSkipSource names the Home titles a library page's
+// Recently Added leaves out, so a client that builds that feed itself
+// removes them before taking its limit.
+type RecentlyAddedHomeSkipSource interface {
+	RecentlyAddedHomeSkip(ctx context.Context, viewer *User, hc HubContext, section string) map[RatingKey]bool
+}
+
 type RowPage = core.RowPage
 type PageVariant = core.PageVariant
 type RowOverride = core.RowOverride

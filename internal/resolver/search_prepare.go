@@ -41,6 +41,7 @@ type searchPreparation struct {
 	deferValidation bool
 	autoSlot        bool
 	checks          candidateChecks
+	coldLead        *candidateCheck
 	byID            map[string]*candidateCheck
 	byIdentity      map[string]*candidateCheck
 	identities      map[string]bool
@@ -56,6 +57,10 @@ type searchPreparation struct {
 	hedge           *time.Timer // pumps again when a held-back grab may start
 	offerReady      func([]core.Release) bool
 	offerCount      int
+
+	waitedForPreferredDebrid bool // guarded by mu, set only when the normal window was extended
+	slateDecline             string
+	loggedSlateDecline       bool
 
 	// A prepared source from another profile needs a fresh ranking slate.
 	// Give discovery the full Play startup budget before using partial rows.
@@ -192,57 +197,59 @@ func (s *Service) playShareKey(ctx context.Context, req core.ResolveRequest, pro
 		userSubs = req.User.SubtitleLanguages
 	}
 	payload := struct {
-		Profile               core.QualityProfile `json:"p"`
-		Caps                  core.ClientCaps     `json:"c"`
-		QualityRuleMaxHeight  int                 `json:"qmh,omitempty"`
-		QualityRuleMaxBitrate int                 `json:"qmb,omitempty"`
-		UploadBudgetCap       int                 `json:"ubc,omitempty"`
-		BroadcastBitrate      int                 `json:"bb,omitempty"`
-		DeviceMaxHeight       int                 `json:"dmh,omitempty"`
-		DeviceMaxHeightKnown  bool                `json:"dmhk,omitempty"`
-		DVProfilesForced      bool                `json:"dvf,omitempty"`
-		ForcedOverrideApplied bool                `json:"foa,omitempty"`
-		MobileAuto            bool                `json:"ma,omitempty"`
-		VideoOff              bool                `json:"vo,omitempty"`
-		ClientDeliveryBudget  int                 `json:"cdb,omitempty"`
-		PreferVideoCodec      string              `json:"pvc,omitempty"`
-		RecoveryMaxHeight     int                 `json:"rmh,omitempty"`
-		PresentedAudio        []string            `json:"pa,omitempty"`
-		WantedAudio           []string            `json:"wa,omitempty"`
-		AcceptedAudio         []string            `json:"aa,omitempty"`
-		WantedSubtitles       []string            `json:"ws,omitempty"`
-		UserAudio             []string            `json:"ua,omitempty"`
-		UserSubtitles         []string            `json:"us,omitempty"`
-		PrefersOriginalAudio  bool                `json:"poa,omitempty"`
-		RouteOnly             bool                `json:"ro,omitempty"`
-		RouteFallback         bool                `json:"rf,omitempty"`
-		RoutePreferLocal      bool                `json:"rpl,omitempty"`
+		Profile                core.QualityProfile `json:"p"`
+		Caps                   core.ClientCaps     `json:"c"`
+		QualityRuleMaxHeight   int                 `json:"qmh,omitempty"`
+		QualityRuleMaxBitrate  int                 `json:"qmb,omitempty"`
+		UploadBudgetCap        int                 `json:"ubc,omitempty"`
+		BroadcastBitrate       int                 `json:"bb,omitempty"`
+		BroadcastPreloadHeight int                 `json:"bpr,omitempty"`
+		DeviceMaxHeight        int                 `json:"dmh,omitempty"`
+		DeviceMaxHeightKnown   bool                `json:"dmhk,omitempty"`
+		DVProfilesForced       bool                `json:"dvf,omitempty"`
+		ForcedOverrideApplied  bool                `json:"foa,omitempty"`
+		MobileAuto             bool                `json:"ma,omitempty"`
+		VideoOff               bool                `json:"vo,omitempty"`
+		ClientDeliveryBudget   int                 `json:"cdb,omitempty"`
+		PreferVideoCodec       string              `json:"pvc,omitempty"`
+		RecoveryMaxHeight      int                 `json:"rmh,omitempty"`
+		PresentedAudio         []string            `json:"pa,omitempty"`
+		WantedAudio            []string            `json:"wa,omitempty"`
+		AcceptedAudio          []string            `json:"aa,omitempty"`
+		WantedSubtitles        []string            `json:"ws,omitempty"`
+		UserAudio              []string            `json:"ua,omitempty"`
+		UserSubtitles          []string            `json:"us,omitempty"`
+		PrefersOriginalAudio   bool                `json:"poa,omitempty"`
+		RouteOnly              bool                `json:"ro,omitempty"`
+		RouteFallback          bool                `json:"rf,omitempty"`
+		RoutePreferLocal       bool                `json:"rpl,omitempty"`
 	}{
-		Profile:               profile,
-		Caps:                  caps,
-		QualityRuleMaxHeight:  req.Client.QualityRuleMaxHeight,
-		QualityRuleMaxBitrate: req.Client.QualityRuleMaxBitrateKbps,
-		UploadBudgetCap:       req.Client.UploadBudgetCapKbps,
-		BroadcastBitrate:      req.Client.BroadcastBitrateKbps,
-		DeviceMaxHeight:       req.Client.DeviceMaxHeight,
-		DeviceMaxHeightKnown:  req.Client.DeviceMaxHeightCaptured,
-		DVProfilesForced:      req.Client.DVProfilesForced,
-		ForcedOverrideApplied: req.Client.ForcedOverrideApplied,
-		MobileAuto:            mobileAuto(req.Client),
-		VideoOff:              videoOff,
-		ClientDeliveryBudget:  req.ClientDeliveryBudgetKbps,
-		PreferVideoCodec:      req.PreferVideoCodec,
-		RecoveryMaxHeight:     req.RecoveryMaxHeight,
-		PresentedAudio:        req.PresentedAudioLanguages,
-		WantedAudio:           wantedAudio(profile, req.User, lang),
-		AcceptedAudio:         acceptedAudio(profile, req.User, lang, req.Title),
-		WantedSubtitles:       wantedSubtitles(req.User),
-		UserAudio:             userAudio,
-		UserSubtitles:         userSubs,
-		PrefersOriginalAudio:  releasepolicy.PrefersOriginalAudio(profile, req.User),
-		RouteOnly:             routeOnly,
-		RouteFallback:         routeFallback,
-		RoutePreferLocal:      routePreferLocal,
+		Profile:                profile,
+		Caps:                   caps,
+		QualityRuleMaxHeight:   req.Client.QualityRuleMaxHeight,
+		QualityRuleMaxBitrate:  req.Client.QualityRuleMaxBitrateKbps,
+		UploadBudgetCap:        req.Client.UploadBudgetCapKbps,
+		BroadcastBitrate:       req.Client.BroadcastBitrateKbps,
+		BroadcastPreloadHeight: req.Client.ChannelPreloadMaxHeight(),
+		DeviceMaxHeight:        req.Client.DeviceMaxHeight,
+		DeviceMaxHeightKnown:   req.Client.DeviceMaxHeightCaptured,
+		DVProfilesForced:       req.Client.DVProfilesForced,
+		ForcedOverrideApplied:  req.Client.ForcedOverrideApplied,
+		MobileAuto:             mobileAuto(req.Client),
+		VideoOff:               videoOff,
+		ClientDeliveryBudget:   req.ClientDeliveryBudgetKbps,
+		PreferVideoCodec:       req.PreferVideoCodec,
+		RecoveryMaxHeight:      req.RecoveryMaxHeight,
+		PresentedAudio:         req.PresentedAudioLanguages,
+		WantedAudio:            wantedAudio(profile, req.User, lang),
+		AcceptedAudio:          acceptedAudio(profile, req.User, lang, req.Title),
+		WantedSubtitles:        wantedSubtitles(req.User),
+		UserAudio:              userAudio,
+		UserSubtitles:          userSubs,
+		PrefersOriginalAudio:   releasepolicy.PrefersOriginalAudio(profile, req.User),
+		RouteOnly:              routeOnly,
+		RouteFallback:          routeFallback,
+		RoutePreferLocal:       routePreferLocal,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -250,6 +257,10 @@ func (s *Service) playShareKey(ctx context.Context, req core.ResolveRequest, pro
 }
 
 func discoveryIdentity(rel core.Release) string {
+	// Each IPTV link has its own provider and validation result.
+	if rel.IsIPTVVOD() {
+		return "iptv|" + rel.ID
+	}
 	if rel.Protocol == core.ProtocolUsenet {
 		if cid := rel.EffectiveContentID(); cid != "" {
 			return "cid|" + cid
@@ -312,14 +323,36 @@ func (p *searchPreparation) arrived(batch []core.Release) {
 	}
 	p.ranked = p.svc.orderCandidates(p.ranked, p.req.Title, nil)
 	p.ordered = time.Now()
-	p.svc.preferCachedUsenetPeers(p.ctx, p.req, p.ranked)
+	p.svc.preferCachedUsenetPeers(p.ctx, p.req, p.ranked, nil)
 	rankAutoVideoCopy(p.ranked)
-	preferScreenFit(p.ranked, p.req)
+	keepAudioFallbacksLast(p.ranked)
 	// Allow concurrent indexers to contribute before spending probe budget.
 	// A completed search proceeds directly to normal ranked validation.
 	if time.Since(p.first) >= discoveryWindow {
 		p.pumpLocked()
+	} else {
+		p.startColdUsenetLeadLocked()
 	}
+}
+
+// Start one actual Play's lead before the discovery window closes. The final
+// slate still owns ranking and can adopt only a matching prepared descriptor.
+func (p *searchPreparation) startColdUsenetLeadLocked() {
+	if p.closed || p.refreshingProfile || p.ctx.Value(autoPlayChecksKey{}) == nil ||
+		len(p.byID) != 0 || len(p.ranked) == 0 || channelAvailabilityCheck(p.ctx) ||
+		core.SpeculativeIndexerWork(p.ctx) || core.PlaybackAudioSearch(p.ctx) != nil {
+		return
+	}
+	lead := p.ranked[0]
+	r := lead.rel
+	if protocolOf(r) != core.ProtocolUsenet || r.OpensOnDemand() || lead.verified ||
+		!p.foregroundLeadEligible(lead, nil) || p.svc.isBadRelease(r) || p.svc.recentlyFailedRelease(r) {
+		return
+	}
+	if p.deferValidation && !p.svc.stagedHealthFor(p.ctx, r, false) {
+		return
+	}
+	p.coldLead = p.startDiscoveryCheckLocked(r, discoveryIdentity(r), true)
 }
 
 // startFeed checks the complete feed batch immediately, preserving the
@@ -338,7 +371,8 @@ func (p *searchPreparation) startFeed() {
 // as a hedge once the first has run past healthHedgeDelay, so a healthy
 // title normally costs one grab.
 func (p *searchPreparation) pumpLocked() {
-	if p.deferValidation || channelAvailabilityCheck(p.ctx) || core.PlaybackAudioSearch(p.ctx) != nil {
+	playChecks := p.ctx.Value(autoPlayChecksKey{}) != nil
+	if (p.deferValidation && !playChecks) || channelAvailabilityCheck(p.ctx) || core.PlaybackAudioSearch(p.ctx) != nil {
 		return
 	}
 	background := core.SpeculativeIndexerWork(p.ctx) || core.IsBackgroundCheck(p.ctx)
@@ -346,10 +380,12 @@ func (p *searchPreparation) pumpLocked() {
 		return
 	}
 	active, activeGrabs := 0, 0
+	failed := false
 	var youngestGrab time.Time
 	for id, c := range p.byID {
 		select {
 		case <-c.done:
+			failed = failed || !c.result.healthy || c.result.err != nil
 		default:
 			active++
 			if spendsGrab(p.releases[id]) {
@@ -361,13 +397,25 @@ func (p *searchPreparation) pumpLocked() {
 		}
 	}
 	var hedgeAt time.Time
+	// Once the lead's hedge delay expires, fill both available backup slots
+	// without giving the third candidate a second serial delay.
+	hedgeOpen := playChecks && (failed || activeGrabs > 1 ||
+		!youngestGrab.IsZero() && time.Since(youngestGrab) >= coldPlayGrabDelay)
+	width := 4
+	if playChecks {
+		// Discovery and ranked validation share the foreground check slots.
+		width = coldPlayCheckWidth(p.svc.resolverCfg().HealthRace)
+	}
 	limit := earlyCheckLimit
 	if core.IsSpeculative(p.ctx) {
 		limit = min(limit, speculativeHealthAttempts)
 	}
 	for _, c := range p.ranked {
-		if active >= 4 || len(p.byID) >= limit {
+		if active >= width || len(p.byID) >= limit {
 			break
+		}
+		if p.deferValidation && !p.svc.stagedHealthFor(p.ctx, c.rel, false) {
+			continue
 		}
 		if c.rel.OpensOnDemand() || p.svc.recentlyUncachedTorrent(c.rel) || (spendsGrab(c.rel) && background && !core.SpeculativeGrabsAllowed(p.ctx)) {
 			// Each open makes the add-on fetch the release: ranked
@@ -392,30 +440,25 @@ func (p *searchPreparation) pumpLocked() {
 			continue
 		}
 		if spendsGrab(c.rel) && activeGrabs > 0 {
-			at := youngestGrab.Add(p.svc.healthHedgeDelay(c.rel))
-			if activeGrabs >= 2 || time.Now().Before(at) {
-				if activeGrabs < 2 && (hedgeAt.IsZero() || at.Before(hedgeAt)) {
+			delay, grabLimit := p.svc.healthHedgeDelay(c.rel), 2
+			if playChecks {
+				delay, grabLimit = coldPlayGrabDelay, width
+			}
+			at := youngestGrab.Add(delay)
+			if activeGrabs >= grabLimit || (!hedgeOpen && time.Now().Before(at)) {
+				if activeGrabs < grabLimit && (hedgeAt.IsZero() || at.Before(hedgeAt)) {
 					hedgeAt = at
 				}
 				continue
 			}
+			hedgeOpen = playChecks
 		}
-		p.identities[identity] = true
-		p.releases[c.rel.ID] = c.rel
-		// A candidate actually attempted during Play spends playback
-		// capacity, even when its check overlaps ongoing discovery.
-		check := p.checks.start(context.WithValue(p.ctx, speculativeHealthKey{}, true), p.svc, c.rel)
-		if !core.IsBackgroundCheck(p.ctx) {
-			check.retrySpeculative = func(ctx context.Context) validation { return p.svc.validateOne(ctx, c.rel) }
-		}
-		p.byID[c.rel.ID] = check
-		p.byIdentity[identity] = check
+		check := p.startDiscoveryCheckLocked(c.rel, identity, playChecks)
 		active++
 		if spendsGrab(c.rel) {
 			activeGrabs++
 			youngestGrab = check.started
 		}
-		go p.refillAfter(check)
 	}
 	if p.hedge != nil {
 		p.hedge.Stop()
@@ -430,6 +473,31 @@ func (p *searchPreparation) pumpLocked() {
 	}
 }
 
+func (p *searchPreparation) startDiscoveryCheckLocked(rel core.Release, identity string, playChecks bool) *candidateCheck {
+	p.identities[identity] = true
+	p.releases[rel.ID] = rel
+	// A candidate actually attempted during Play spends playback
+	// capacity, even when its check overlaps ongoing discovery.
+	checkCtx := context.WithValue(p.ctx, speculativeHealthKey{}, true)
+	cacheOnly := rel.Protocol == core.ProtocolTorrent && core.ExplicitPlay(p.ctx) &&
+		playbackSearch(p.ctx) && core.IsAutoVersionSelector(p.req.Prefer) && p.preferredID == "" && !playChecks
+	if cacheOnly {
+		// Discovery does not yet know which NZB can race this torrent.
+		// Timely cache hits still count, and ranked validation can admit
+		// the ordinary provider attempt if the race does not find media.
+		checkCtx = debrid.WithPlayCacheOnly(checkCtx)
+	}
+	check := p.checks.start(checkCtx, p.svc, rel)
+	check.foregroundTorrent = playChecks && rel.Protocol == core.ProtocolTorrent
+	if !core.IsBackgroundCheck(p.ctx) {
+		check.retrySpeculative = func(ctx context.Context) validation { return p.svc.validateOne(ctx, rel) }
+	}
+	p.byID[rel.ID] = check
+	p.byIdentity[identity] = check
+	go p.refillAfter(check)
+	return check
+}
+
 // refillAfter starts the next arrived candidate when check ends without a
 // healthy result. Before, more checks started only when another indexer
 // answered, so a page of failed top candidates waited out the slowest
@@ -441,7 +509,9 @@ func (p *searchPreparation) refillAfter(check *candidateCheck) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.pumpLocked()
+	if check != p.coldLead || p.ctx.Value(autoPlayChecksKey{}) != nil || time.Since(p.first) >= discoveryWindow {
+		p.pumpLocked()
+	}
 }
 
 // discoveryWindow lets concurrently dispatched indexers answer. Play then
@@ -459,22 +529,44 @@ const (
 	// finish into the search cache. Without it one slow indexer or congested
 	// Usenet health wave held Play to a 25–30 s timeout, past the client's
 	// decision budget.
-	playStartDeadline = 5 * time.Second
+	playStartDeadline = core.PlayStartBudget
 	// Discovery callbacks reorder immediately. Refresh between callbacks to
 	// pick up independent cache and provider status changes.
 	discoveryOrderRefresh = 250 * time.Millisecond
 	lateSearchWait        = 1500 * time.Millisecond
 )
 
-func (p *searchPreparation) readyResults() []core.Release {
-	return p.readyResultsAfter(discoveryWindow)
+// Unfamiliar or promising pending sources get the full ranked-source grace.
+// Foreground handoff can use the shorter discovery window when its lead
+// reaches the quality ceiling or the remaining sources seldom improve it.
+func (p *searchPreparation) discoveryHandoffWindow() time.Duration {
+	if core.ExplicitPlay(p.ctx) && playbackSearch(p.ctx) && core.IsAutoVersionSelector(p.req.Prefer) &&
+		!p.req.PreferredOnly && p.preferredID == "" && p.offerReady == nil {
+		return rankedSourceGrace
+	}
+	return discoveryWindow
+}
+
+func (p *searchPreparation) readyResults(round *sourceRound) []core.Release {
+	return p.readyResultsWithin(round, p.discoveryHandoffWindow())
 }
 
 func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Release {
+	return p.readyResultsWithin(nil, window)
+}
+
+func (p *searchPreparation) readyResultsWithin(round *sourceRound, window time.Duration) []core.Release {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.disabled || p.refreshingProfile || p.first.IsZero() || time.Since(p.first) < window {
+	if p.disabled || p.refreshingProfile || p.first.IsZero() {
 		return nil
+	}
+	elapsed := time.Since(p.first)
+	if elapsed < min(window, discoveryWindow) {
+		return nil
+	}
+	if elapsed < window {
+		p.pumpLocked()
 	}
 	if p.offerReady != nil {
 		// New rows can move the offer to another release: see where it
@@ -492,11 +584,23 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 	if len(p.ranked) > 1 && time.Since(p.ordered) >= discoveryOrderRefresh {
 		p.ranked = p.svc.orderCandidates(p.ranked, p.req.Title, nil)
 		p.ordered = time.Now()
-		p.svc.preferCachedUsenetPeers(p.ctx, p.req, p.ranked)
+		p.svc.preferCachedUsenetPeers(p.ctx, p.req, p.ranked, nil)
 		rankAutoVideoCopy(p.ranked)
-		preferScreenFit(p.ranked, p.req)
+		keepAudioFallbacksLast(p.ranked)
 	}
-	screenHeight := screenCeiling(p.req)
+	if hooks := core.PlexTapCandidateFrom(p.ctx); hooks.Choose != nil && p.preferredID == "" &&
+		core.IsAutoVersionSelector(p.req.Prefer) && !p.req.PreferredOnly {
+		for _, c := range p.ranked {
+			if p.foregroundLeadReady(c, core.PlaybackAudioSearch(p.ctx)) &&
+				!c.rel.OpensOnDemand() && !p.svc.isBadRelease(c.rel) && !p.svc.recentlyFailedRelease(c.rel) {
+				// Discovery can still be waiting on health or a preferred
+				// source. Its ranked lead already has a header job if the
+				// descriptor arrives. Final ranking can replace this lead.
+				hooks.Choose(c.rel)
+				break
+			}
+		}
+	}
 	// Audio selection, optimistic start, and on-demand links need the normal
 	// foreground admission. Hand that path an eligible slate as soon as its
 	// lead is available, without spending a speculative grab or opening a
@@ -505,13 +609,16 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 		lead := p.ranked[0]
 		audio := core.PlaybackAudioSearch(p.ctx)
 		if p.deferValidation || audio != nil || lead.rel.OpensOnDemand() {
-			if (screenHeight == 0 || fitsScreen(lead, screenHeight)) && p.foregroundLeadReady(lead, audio) {
+			if p.foregroundLeadReady(lead, audio) &&
+				p.discoveryHandoffReady(round, lead, elapsed, window) {
 				return append([]core.Release(nil), p.all...)
 			}
 			return nil
 		}
 	}
-	p.pumpLocked()
+	if elapsed >= window {
+		p.pumpLocked()
+	}
 	if p.autoSlot {
 		// Explicit Auto prepares candidates as they arrive, then picks from
 		// the completed search with the regular slot ranking.
@@ -538,7 +645,7 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 			if f.result.err != nil || !f.result.healthy {
 				continue
 			}
-			if c.autoVideo > autoVideoCopy || (screenHeight > 0 && !fitsScreen(c, screenHeight)) {
+			if c.autoVideo > autoVideoCopy {
 				// Keep discovery within its existing budget when the slate
 				// has yet to produce a known video-copy candidate.
 				continue
@@ -559,10 +666,11 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 					continue
 				}
 			}
-			preference := p.svc.resolverCfg().SourcePreference
-			other := preference == PreferDebrid && protocolOf(c.rel) != core.ProtocolTorrent || preference == PreferUsenet && protocolOf(c.rel) != core.ProtocolUsenet
-			if other && time.Since(p.first) < rankedSourceGrace {
+			if p.waitForPreferredSource(c) {
 				continue
+			}
+			if !p.discoveryHandoffReady(round, c, elapsed, window) {
+				return nil
 			}
 			if capped {
 				p.svc.logger().Info("resolver: early hand-off of a healthy equivalent source",
@@ -705,18 +813,193 @@ func (p *searchPreparation) foregroundLeadReady(c candidate, audio *core.AudioSe
 	if !p.foregroundLeadEligible(c, audio) {
 		return false
 	}
+	return !p.waitForPreferredSource(c)
+}
+
+func (p *searchPreparation) waitForPreferredSource(c candidate) bool {
+	if time.Since(p.first) >= rankedSourceGrace {
+		return false
+	}
 	preference := p.svc.resolverCfg().SourcePreference
-	other := preference == PreferDebrid && protocolOf(c.rel) != core.ProtocolTorrent ||
-		preference == PreferUsenet && protocolOf(c.rel) != core.ProtocolUsenet
-	return !other || time.Since(p.first) >= rankedSourceGrace
+	return preference == PreferDebrid && protocolOf(c.rel) != core.ProtocolTorrent ||
+		preference == PreferUsenet && protocolOf(c.rel) != core.ProtocolUsenet &&
+			!(p.svc.knownCached(c.rel) && p.atDiscoveryQualityCeiling(c))
 }
 
 func (p *searchPreparation) foregroundLeadEligible(c candidate, audio *core.AudioSearch) bool {
-	if c.autoVideo > autoVideoCopy || c.policy.Fallback > 0 || c.fallback || c.belowScore || c.identityConflict || !c.langOK ||
-		audio.Exhausted() || audio.PrefersVerifiedAudio() && c.audioEvidence < core.AudioNamed {
+	return c.autoVideo <= autoVideoCopy && p.foregroundQualityEligible(c, audio) &&
+		(p.svc.preferredIPTV(c.rel) || protocolOf(c.rel) != core.ProtocolTorrent || p.svc.knownCached(c.rel))
+}
+
+func (p *searchPreparation) foregroundQualityEligible(c candidate, audio *core.AudioSearch) bool {
+	if c.policy.Fallback > 0 || c.fallback || c.belowScore || c.identityConflict || !c.langOK ||
+		audio.Exhausted() || c.audioEvidence < core.AudioUnknown || audio.PrefersVerifiedAudio() && c.audioEvidence < core.AudioNamed {
 		return false
 	}
-	return protocolOf(c.rel) != core.ProtocolTorrent || p.svc.knownCached(c.rel)
+	return true
+}
+
+// handoffPlayableSlate lets foreground validation start when discovery
+// has a strong candidate for a cold Play, or the normal slate of two
+// distinct choices in the leading rank band or a verified lead. Pending
+// indexers still finish into the normal search cache.
+func (p *searchPreparation) handoffPlayableSlate(ctx context.Context, round *sourceRound) []core.Release {
+	if !core.ExplicitPlay(ctx) || !playbackSearch(ctx) || core.IsSpeculative(ctx) ||
+		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || channelAvailabilityCheck(ctx) {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case p.disabled:
+		p.slateDecline = "progressive discovery disabled"
+	case p.refreshingProfile:
+		p.slateDecline = "waiting for updated profile results"
+	case p.offerReady != nil || p.preferredID != "" || !core.IsAutoVersionSelector(p.req.Prefer) || p.req.PreferredOnly:
+		p.slateDecline = "waiting for selected version"
+	case p.first.IsZero():
+		p.slateDecline = "no results yet"
+	case time.Since(p.first) < discoveryWindow:
+		p.slateDecline = "initial discovery window open"
+	default:
+		p.slateDecline = ""
+	}
+	if p.slateDecline != "" {
+		return nil
+	}
+	audio := core.PlaybackAudioSearch(ctx)
+	elapsed := time.Since(p.first)
+	coldSlate := p.ctx.Value(autoPlayChecksKey{}) != nil && audio == nil &&
+		!p.svc.resolverCfg().SourceAlwaysFirst && elapsed >= coldSlateGrace
+	var lead candidate
+	var first string
+	var skippedUnknown *candidate
+	for _, c := range p.ranked {
+		if p.svc.isBadRelease(c.rel) || p.svc.recentlyFailedRelease(c.rel) {
+			continue
+		}
+		id := discoveryIdentity(c.rel)
+		check := p.byID[c.rel.ID]
+		if check == nil {
+			check = p.byIdentity[id]
+		}
+		if check != nil {
+			select {
+			case <-check.done:
+				if check.result.err != nil || !check.result.healthy {
+					continue
+				}
+			default:
+			}
+		}
+		if c.rel.OpensOnDemand() || c.keys.addonOrder != 0 {
+			p.slateDecline = "source requires ordered opening"
+			return nil
+		}
+		coldLead := coldSlate && !c.identityWeak && !c.audioUnverified && !c.localFirst &&
+			c.bandwidth >= 0 && c.keys.sourceBand == 0 && !c.starved && !c.audioKnownWrong && !c.yearGuessed
+		cacheUnconfirmed := protocolOf(c.rel) == core.ProtocolTorrent && !p.svc.knownCached(c.rel)
+		switch {
+		case c.autoVideo > autoVideoCopy:
+			p.slateDecline = "video copy unconfirmed or unavailable"
+		case !p.foregroundQualityEligible(c, audio):
+			p.slateDecline = "release outside primary profile or audio requirements"
+		case p.waitForPreferredSource(c):
+			p.slateDecline = "preferred source window open"
+		case skippedUnknown != nil && (!coldLead || !sameStartupRankBand(*skippedUnknown, c)):
+			p.slateDecline = "next candidate ineligible or in a different rank band"
+		case cacheUnconfirmed:
+			if coldLead && first == "" && !p.svc.recentlyUncachedTorrent(c.rel) && !p.svc.knownUncached(c.rel.InfoHash) {
+				// Keep the unknown torrent in the slate. It can still win
+				// validation, and only an eligible peer may start it early.
+				if skippedUnknown == nil {
+					skippedUnknown = &c
+				}
+				continue
+			}
+			p.slateDecline = "torrent cache unconfirmed"
+		}
+		if p.slateDecline != "" {
+			return nil
+		}
+		if coldLead && first == "" {
+			if !p.discoveryHandoffReady(round, c, elapsed, p.discoveryHandoffWindow()) {
+				p.slateDecline = "waiting for competing sources"
+				return nil
+			}
+			return append([]core.Release(nil), p.all...)
+		}
+		if first == "" {
+			if c.verified || p.svc.knownCached(c.rel) && p.atDiscoveryQualityCeiling(c) {
+				if !p.discoveryHandoffReady(round, c, elapsed, p.discoveryHandoffWindow()) {
+					p.slateDecline = "waiting for competing sources"
+					return nil
+				}
+				return append([]core.Release(nil), p.all...)
+			}
+			lead, first = c, id
+			continue
+		}
+		if !sameStartupRankBand(lead, c) {
+			p.slateDecline = "next candidate in a different rank band"
+			return nil
+		}
+		if first != id {
+			if !p.discoveryHandoffReady(round, lead, elapsed, p.discoveryHandoffWindow()) {
+				p.slateDecline = "waiting for competing sources"
+				return nil
+			}
+			return append([]core.Release(nil), p.all...)
+		}
+	}
+	switch {
+	case first != "":
+		p.slateDecline = "no second distinct candidate in leading rank band"
+	case len(p.ranked) == 0:
+		p.slateDecline = "no ranked candidates"
+	case skippedUnknown != nil:
+		p.slateDecline = "torrent cache unconfirmed"
+	default:
+		p.slateDecline = "no usable ranked candidates"
+	}
+	return nil
+}
+
+func (p *searchPreparation) logSlateDecline(exit string) {
+	if !core.ExplicitPlay(p.ctx) || !playbackSearch(p.ctx) || core.IsSpeculative(p.ctx) ||
+		core.SpeculativeIndexerWork(p.ctx) || core.IsBackgroundCheck(p.ctx) || channelAvailabilityCheck(p.ctx) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.loggedSlateDecline {
+		return
+	}
+	p.loggedSlateDecline = true
+	reason := p.slateDecline
+	if reason == "" {
+		reason = "search finished before early handoff"
+	}
+	attrs := []any{"reason", reason, "exit", exit, "results", len(p.all)}
+	if len(p.ranked) > 0 {
+		lead := p.ranked[0]
+		protocol := protocolOf(lead.rel)
+		cache := "not applicable"
+		if protocol == core.ProtocolTorrent {
+			switch {
+			case p.svc.knownCached(lead.rel):
+				cache = "cached"
+			case p.svc.recentlyUncachedTorrent(lead.rel) || p.svc.knownUncached(lead.rel.InfoHash):
+				cache = "uncached"
+			default:
+				cache = "unknown"
+			}
+		}
+		attrs = append(attrs, "lead_protocol", protocol, "lead_quality", qualityTier(lead.rel.Info),
+			"lead_quality_rank", lead.keys.position, "lead_source_band", lead.keys.sourceBand,
+			"lead_size_fit", lead.sizeFit, "lead_cache", cache)
+	}
+	p.svc.logger().InfoContext(p.ctx, "resolver: early discovery handoff declined", attrs...)
 }
 
 func (p *searchPreparation) searchPlaybackSources(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, bool, error) {
@@ -739,7 +1022,15 @@ func (p *searchPreparation) searchPlaybackSources(ctx context.Context, indexer c
 			return p.foregroundLeadEligible(c, audio) && !p.svc.isBadRelease(c.rel)
 		})
 	}
-	short, stop, found := newznab.UntilPlaybackMatch(ctx, usable)
+	short, stop, found := newznab.UntilPlaybackMatch(ctx, func(rows []core.Release) bool {
+		if core.ExplicitPlay(p.ctx) {
+			first := p.firstArrival()
+			if first.IsZero() || time.Since(first) < p.discoveryHandoffWindow() {
+				return false
+			}
+		}
+		return usable(rows)
+	})
 	defer stop()
 	results, err := indexer.SearchWith(short, req, arrived)
 	// A completed source's candidate can still be removed by the debrid
@@ -761,18 +1052,71 @@ func (p *searchPreparation) recoverSearchPanic(operation string, report func(err
 	}
 }
 
+// arrivalPublisher publishes what the sources of a search deliver, beside the
+// search. One write runs at a time and the next takes everything that came
+// meanwhile: a source can hand over its rows one by one.
+type arrivalPublisher struct {
+	mu      sync.Mutex
+	waiting []core.Release
+	running bool
+	wg      sync.WaitGroup
+}
+
+func (a *arrivalPublisher) add(batch []core.Release, publish func([]core.Release)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.waiting = append(a.waiting, batch...)
+	if a.running {
+		return
+	}
+	a.running = true
+	a.wg.Go(func() {
+		for {
+			a.mu.Lock()
+			next := a.waiting
+			a.waiting = nil
+			a.running = len(next) > 0
+			a.mu.Unlock()
+			if len(next) == 0 {
+				return
+			}
+			publish(next)
+		}
+	})
+}
+
 func (p *searchPreparation) searchLive(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, ls *liveSearch) ([]core.Release, bool, error) {
-	onArrived := func(batch []core.Release) {
+	defer p.reportPreferredDebridHold()
+	// A film starts while the numbers of its new copies wait for the database.
+	// One index of a very large library holds SQLite's only writer for seconds.
+	play := !p.disabled && playbackSearch(ctx)
+	var round *sourceRound
+	var arrivals arrivalPublisher // of a play
+	onArrived := func(searchCtx context.Context, batch []core.Release) {
 		defer p.recoverSearchPanic("publish arriving sources", nil)
 		batch = p.svc.stripNativeLocalFiles(batch)
 		if len(batch) == 0 {
 			return
 		}
+		if play {
+			// The private slate can be ranked and checked while the batch's
+			// selectable Parts wait, and so can the source go on.
+			round.noteRows(batch)
+			p.arrived(batch)
+			norm := p.svc.normalizeSearchResults(req, slices.Clone(batch))
+			ls.notePlay(norm)
+			arrivals.add(norm, func(norm []core.Release) {
+				defer p.recoverSearchPanic("publish arriving sources", nil)
+				ls.publishBatch(searchCtx, norm, p.svc.publishPlayParts)
+			})
+			return
+		}
 		ls.add(p.svc, batch)
+		round.noteRows(batch)
 		p.arrived(batch)
 	}
 	if p.disabled {
-		r, e := indexer.SearchWith(ctx, req, onArrived)
+		r, e := indexer.SearchWith(ctx, req, func(batch []core.Release) { onArrived(ctx, batch) })
 		return p.svc.stripNativeLocalFiles(filterOutPlaceholders(r)), false, e
 	}
 	// Detach from Play cancel so a first healthy hit can start while the
@@ -782,7 +1126,10 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 	parent := core.CarryWaitProfile(debrid.CarryVerdictWrites(p.svc.bgCtx, ctx), ctx)
 	searchCtx, cancel := context.WithCancel(core.CarryOwnSourceRequests(core.CarrySearchGather(core.CarrySearchLog(core.CarrySearchCoverage(core.InheritIndexerPurpose(parent, ctx), ctx), ctx), ctx), ctx))
 	searchCtx = ls.withPlayPriority(searchCtx)
-	searchCtx, round := p.watchSources(searchCtx)
+	searchCtx, round = p.watchSources(searchCtx, req)
+	ls.mu.Lock()
+	ls.sourceRound = round
+	ls.mu.Unlock()
 	coverage := core.SearchCoverageFrom(ctx)
 	type answer struct {
 		releases []core.Release
@@ -807,47 +1154,68 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		defer p.svc.bgWG.Done()
 		defer cancel()
 		defer p.svc.finishLiveSearch(ls, nil)
+		defer arrivals.wg.Wait()
 		sent := false
 		defer p.recoverSearchPanic("progressive search", func(err error) {
 			if !sent {
 				done <- answer{err: err}
 			}
 		})
-		r, cutoff, e := p.searchPlaybackSources(searchCtx, indexer, req, onArrived)
+		r, cutoff, e := p.searchPlaybackSources(searchCtx, indexer, req, func(batch []core.Release) { onArrived(searchCtx, batch) })
 		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
-		var norm []core.Release
+		var norm, published []core.Release
+		var final searchCacheEntry
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
 			norm = p.svc.normalizeSearchResults(req, r)
+			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
+			scope := ""
+			if incomplete && cutoff {
+				scope = p.shareKey
+			}
+			final = searchCacheEntry{
+				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
+				incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
+			}
+		}
+		if play {
+			var private *searchCacheEntry
+			if final.results != nil {
+				private = &searchCacheEntry{}
+				*private = final
+				private.results = slices.Clone(norm)
+			}
+			ls.endPlay(private)
+			done <- answer{r, e}
+			sent = true
+			arrivals.wg.Wait() // the final answer comes after them
+			p.svc.publishPlayParts(searchCtx, req.ItemKey, norm)
 		}
 		func() {
 			publishMu.Lock()
 			defer publishMu.Unlock()
 			if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
-				incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
-				scope := ""
-				if incomplete && cutoff {
-					scope = p.shareKey
-				}
-				p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
-					req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-					incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
-				})
+				published = p.svc.publishSearchAnswer(ctx, ls, final)
 			}
 			finished = true
 		}()
-		p.svc.finishLiveSearch(ls, norm)
-		done <- answer{r, e}
-		sent = true
-		p.noteSourceAnswers(searchCtx, round, req, norm, cutoff)
+		p.svc.finishLiveSearch(ls, published)
+		if !sent {
+			done <- answer{r, e}
+			sent = true
+		}
+		if searchCtx.Err() == nil && !ls.isCanceled() {
+			p.noteSourceAnswers(searchCtx, round, req, norm, cutoff)
+		}
 	}()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case a := <-done:
+			p.logSlateDecline("search completed")
 			return a.releases, false, a.err
 		case <-ticker.C:
-			ready := p.readyResults()
+			ready := p.readyResults(round)
 			why := "source discovery handed off available candidates"
 			if p.offerReady != nil {
 				why = "source discovery found an eligible disc offer"
@@ -856,8 +1224,15 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 				}
 			}
 			if len(ready) == 0 {
+				ready = p.handoffPlayableSlate(ctx, round)
+				why = "source discovery handed off a playable slate"
+			}
+			if len(ready) == 0 {
 				ready = p.overdueResults(ctx)
 				why = "source discovery stopped waiting on slow indexers"
+				if len(ready) > 0 {
+					p.logSlateDecline("play deadline")
+				}
 			}
 			if len(ready) == 0 {
 				ready = p.unwaitedResults(ctx, round)
@@ -870,16 +1245,36 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 					return nil, false, ctx.Err()
 				}
 				ls.markKeepRunning()
-				p.svc.logger().Info(why, "candidates", len(ready), "elapsed", time.Since(p.first))
-				publishMu.Lock()
-				if !finished && (core.SeasonLookupFrom(ctx) == nil || req.Type != core.TypeEpisode || req.Episode <= 0) {
-					batch, _, _, _ := ls.snapshot()
-					p.svc.storeSearchCacheEntry(searchCacheEntry{
-						req: req, results: append(batch, novelReleases(batch, ready)...),
-						private: core.PrivateHashesFrom(searchCtx).Hashes(), incomplete: true,
-					}, ls.write)
+				p.svc.logger().Info(why, "candidates", len(ready), "elapsed", time.Since(p.firstArrival()),
+					"pending_sources", round.recordHandoff())
+				// A film can use its private candidates immediately. Cache only
+				// the published snapshot, and leave publication in progress to
+				// the search worker if it is already writing the final answer.
+				locked := publishMu.TryLock()
+				if !locked && !play {
+					publishMu.Lock()
+					locked = true
 				}
-				publishMu.Unlock()
+				if locked && !finished && (core.SeasonLookupFrom(ctx) == nil || req.Type != core.TypeEpisode || req.Episode <= 0) {
+					batch, _, _, _ := ls.snapshot()
+					entry := searchCacheEntry{
+						req: req, results: batch,
+						private: core.PrivateHashesFrom(searchCtx).Hashes(), incomplete: true,
+					}
+					if play {
+						entry.results = p.svc.stripNativeLocalFiles(entry.results)
+						p.svc.storePublishedSearchCacheEntry(entry, ls.write)
+					} else {
+						entry.results = append(batch, novelReleases(batch, ready)...)
+						p.svc.storeSearchCacheEntry(entry, ls.write)
+					}
+				}
+				if locked {
+					publishMu.Unlock()
+				}
+				if play && ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
 				p.live = ls
 				p.partial.Store(true)
 				// SearchWith keeps running on bgCtx; the worker defers cancel.
@@ -926,16 +1321,16 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 		})
 		r, e := indexer.Search(searchCtx, req)
 		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
-		var norm []core.Release
+		var published []core.Release
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
-			norm = p.svc.normalizeSearchResults(req, r)
+			norm := p.svc.normalizeSearchResults(req, r)
 			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
-			p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
+			published = p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
 				incomplete: incomplete, gapUntil: gapUntil,
 			})
 		}
-		p.svc.finishLiveSearch(ls, norm)
+		p.svc.finishLiveSearch(ls, published)
 		done <- answer{r, e}
 	}()
 	select {
@@ -954,9 +1349,13 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 // while other callers remain active.
 func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearch) (*searchCacheEntry, error) {
 	defer ls.leaveFollower()
+	defer p.reportPreferredDebridHold()
 	remaining := playStartDeadline
 	if started := ls.startedAt(); !started.IsZero() && p.svc != nil {
 		remaining = max(0, playStartDeadline-p.svc.now().Sub(started))
+	}
+	if shared := usenetDiscoveryDeadline(p.ctx); !shared.IsZero() {
+		remaining = min(remaining, max(0, time.Until(shared)))
 	}
 	deadline := time.NewTimer(remaining)
 	defer deadline.Stop()
@@ -969,13 +1368,15 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 			return nil, err
 		}
 		ls.mu.Lock()
-		rev, done, changed, answer := ls.rev, ls.done, ls.changed, ls.answer
+		rev, done, changed, answer := ls.rev, ls.done, ls.changed, ls.playAnswer
+		round := ls.sourceRound
 		var results []core.Release
 		if rev != seen {
-			results = slices.Clone(ls.all)
+			results = ls.playRowsLocked()
 		}
 		ls.mu.Unlock()
-		if done {
+		if done || answer != nil {
+			p.logSlateDecline("shared search completed")
 			if answer != nil {
 				out := *answer
 				out.results = slices.Clone(out.results)
@@ -987,11 +1388,15 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 			p.arrived(results)
 		}
 		seen = rev
-		if ready := p.readyResults(); len(ready) > 0 {
+		if ready := p.readyResults(round); len(ready) > 0 {
+			return p.followPlaySearch(ls, ready), nil
+		}
+		if ready := p.handoffPlayableSlate(ctx, round); len(ready) > 0 {
 			return p.followPlaySearch(ls, ready), nil
 		}
 		if overdue && (len(results) > 0 || !p.search.AnimeEpisode() || p.search.AnimeNames() == nil) {
-			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
+			if snap, _, _ := ls.playSnapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
+				p.logSlateDecline("play deadline")
 				return p.followPlaySearch(ls, snap), nil
 			}
 		}
@@ -1002,10 +1407,21 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 		case <-ticker.C:
 		case <-deadline.C:
 			overdue = true
-			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
+			if snap, _, _ := ls.playSnapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
+				p.logSlateDecline("play deadline")
 				return p.followPlaySearch(ls, snap), nil
 			}
 		}
+	}
+}
+
+func (p *searchPreparation) reportPreferredDebridHold() {
+	p.mu.Lock()
+	waited := p.waitedForPreferredDebrid
+	p.waitedForPreferredDebrid = false
+	p.mu.Unlock()
+	if waited {
+		core.NotePreferredDebridHold(p.ctx)
 	}
 }
 
@@ -1015,6 +1431,18 @@ func (p *searchPreparation) canUsePartial(ctx context.Context, rows []core.Relea
 		return true
 	}
 	ranked, _, err := p.svc.rankCandidatesLocal(core.WithLocalResponse(ctx), p.req, p.search, p.profile, rows, nil, "", false)
+	if err == nil && len(ranked) > 0 {
+		return true
+	}
+	route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting)
+	if route == nil || route.discoveryDeadline.IsZero() || route.fallback || time.Now().Before(route.discoveryDeadline) {
+		return false
+	}
+	// The preferred pass may have no anime match while a numbered episode
+	// is already in hand for fallback. Keep waiting when neither slate fits.
+	fallback := &usenetRouting{fallback: true, preferLocal: route.preferLocal}
+	fallbackCtx := context.WithValue(core.WithLocalResponse(ctx), usenetRoutingKey{}, fallback)
+	ranked, _, err = p.svc.rankCandidatesLocal(fallbackCtx, p.req, p.search, p.profile, rows, nil, "", false)
 	return err == nil && len(ranked) > 0
 }
 
@@ -1026,15 +1454,15 @@ func (p *searchPreparation) followPlaySearch(ls *liveSearch, results []core.Rele
 }
 
 // nextResults follows the same search after its initial snapshot failed.
-func (p *searchPreparation) nextResults(ctx context.Context, seen []core.Release) []core.Release {
+func (p *searchPreparation) nextResults(ctx context.Context, seen []core.Release, wait bool) []core.Release {
 	ids := make(map[string]bool, len(seen))
 	for _, r := range seen {
 		ids[r.ID] = true
 	}
 	for {
-		results, _, done, changed := p.live.snapshot()
+		results, done, changed := p.live.playSnapshot()
 		extra := slices.DeleteFunc(results, func(r core.Release) bool { return ids[r.ID] })
-		if len(extra) > 0 || done || ctx.Err() != nil {
+		if len(extra) > 0 || done || !wait || ctx.Err() != nil {
 			return extra
 		}
 		select {
@@ -1060,7 +1488,8 @@ func (p *searchPreparation) overdueResults(ctx context.Context) []core.Release {
 	if p.refreshingProfile {
 		start = p.started
 	}
-	if start.IsZero() {
+	deadline := usenetDiscoveryDeadline(p.ctx)
+	if !deadline.IsZero() && time.Now().Before(deadline) {
 		return nil
 	}
 	if core.IsExplicitVersionSlotSelector(p.req.Prefer) {
@@ -1068,7 +1497,8 @@ func (p *searchPreparation) overdueResults(ctx context.Context) []core.Release {
 		// The healthy-offer fast path is handled by readyResults.
 		return nil
 	}
-	if p.search.AnimeEpisode() && p.search.AnimeNames() != nil && len(p.ranked) == 0 {
+	if p.search.AnimeEpisode() && p.search.AnimeNames() != nil && len(p.ranked) == 0 &&
+		(usenetDiscoveryDeadline(p.ctx).IsZero() || !p.canUsePartial(p.ctx, p.all)) {
 		return nil
 	}
 	if p.preferredID != "" && !p.seen[p.preferredID] {
@@ -1100,7 +1530,12 @@ func (p *searchPreparation) attach(cs []candidate) {
 	attachOne := func(c *candidate) {
 		r := c.rel
 		if original, ok := p.releases[r.ID]; ok && original.Name == r.Name && original.Size == r.Size && original.NZBURL == r.NZBURL && original.Protocol == r.Protocol {
-			c.prepared = p.byID[r.ID]
+			check := p.byID[r.ID]
+			// Full discovery can refine the file to select from a pack.
+			if protocolOf(r) == core.ProtocolUsenet && (original.NZBRef != r.NZBRef || !original.Target.SameFile(r.Target)) {
+				return
+			}
+			c.prepared = check
 		}
 	}
 	for i := range cs {

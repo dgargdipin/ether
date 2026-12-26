@@ -9,7 +9,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/braedonsaunders/ether/internal/disc"
 )
@@ -186,9 +185,6 @@ type SearchInfo struct {
 	Backward      [19]uint32
 	PreviousVideo uint32
 }
-
-// Addr strips the flag bit from a scan address entry.
-func Addr(v uint32) uint32 { return v & 0x7fffffff }
 
 // DSI is the Data Search Information of one NAV pack.
 type DSI struct {
@@ -412,48 +408,10 @@ func ParseNAVPack(sector []byte) (*NAVPack, error) {
 	return &NAVPack{PCI: pci, DSI: dsi}, nil
 }
 
-// IsNAVPack reports whether a 2048-byte sector is a NAV pack (cheap check:
-// pack start code plus a PCI PES start code).
-func IsNAVPack(sector []byte) bool {
-	if len(sector) < 2048 || sector[0] != 0 || sector[1] != 0 || sector[2] != 1 || sector[3] != 0xba {
-		return false
-	}
-	_, err := ParseNAVPack(sector)
-	return err == nil
-}
-
 // VOBU is one video object unit located during a VOB scan.
 type VOBU struct {
 	Offset int64 // byte offset of the NAV pack within the source
 	LBN    uint32
 	PCI    PCI
 	DSI    DSI
-}
-
-// EndOffset returns the byte offset just past this VOBU's last block.
-func (v VOBU) EndOffset() int64 { return v.Offset + (int64(v.DSI.VOBUEndAddr)+1)*2048 }
-
-// ScanVOBUs walks a VOB (2048-byte sectors) and returns every VOBU in order.
-// It steps by DSI VOBUEndAddr when sane and falls back to a sector-by-sector
-// search, so a single corrupt NAV pack does not lose the rest of the VOB.
-func ScanVOBUs(r io.ReaderAt, size int64) ([]VOBU, error) {
-	var vobus []VOBU
-	sector := make([]byte, 2048)
-	for off := int64(0); off+2048 <= size; {
-		if _, err := r.ReadAt(sector, off); err != nil {
-			return vobus, err
-		}
-		nav, err := ParseNAVPack(sector)
-		if err != nil {
-			off += 2048
-			continue
-		}
-		vobus = append(vobus, VOBU{Offset: off, LBN: nav.DSI.LBN, PCI: nav.PCI, DSI: nav.DSI})
-		step := int64(nav.DSI.VOBUEndAddr+1) * 2048
-		if step <= 0 || off+step > size {
-			step = 2048
-		}
-		off += step
-	}
-	return vobus, nil
 }

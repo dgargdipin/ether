@@ -95,7 +95,7 @@ func TestMetadataReleaseTitleIdentity(t *testing.T) {
 			r.TitleIDs = tc.reported
 			s.prepareReleaseTitles(t.Context(), title, req, []core.Release{r})
 			profile := SelectProfile(s.quality, webCaps(), nil)
-			got := s.rejectReason(r, title, req, profile, s.resolverCfg(), webCaps(), nil, false)
+			got := s.rejectReason(t.Context(), r, title, req, profile, s.resolverCfg(), webCaps(), nil, false)
 			if (tc.want == "" && got != "") || (tc.want != "" && !strings.HasPrefix(got, tc.want)) {
 				t.Fatalf("rejection=%q, want %q", got, tc.want)
 			}
@@ -243,7 +243,7 @@ func TestMetadataReleaseTitlePreservesRegion(t *testing.T) {
 	r := withParsed(rel("r", "Los Simpsons UK S07E03 HDTV", 1500))
 	s.prepareReleaseTitles(t.Context(), title, req, []core.Release{r})
 	profile := SelectProfile(s.quality, webCaps(), nil)
-	if got := s.rejectReason(r, title, req, profile, s.resolverCfg(), webCaps(), nil, false); !strings.HasPrefix(got, "title mismatch") {
+	if got := s.rejectReason(t.Context(), r, title, req, profile, s.resolverCfg(), webCaps(), nil, false); !strings.HasPrefix(got, "title mismatch") {
 		t.Fatalf("regional conflict accepted: %q", got)
 	}
 }
@@ -701,14 +701,20 @@ func TestMetadataReleaseTitleBackgroundWarmPersistsAcrossRestart(t *testing.T) {
 
 	// Simulate server restart: new Service on the same DB must accept locally
 	// with zero TMDB calls while keeping every safety rule intact.
+	var restartLookups atomic.Int32
 	s2 := New(&fakeIndexer{releases: []core.Release{alias}}, fakeHealth{}, db, cfg, Options{
 		Now: clock.now,
 		ReleaseTitleIDs: func(context.Context, core.MediaType, string) (core.IDs, error) {
-			t.Fatal("unexpected TMDB call after restart; durable alias should match locally")
-			return core.IDs{}, nil
+			restartLookups.Add(1)
+			return core.IDs{}, errors.New("unexpected TMDB lookup after restart")
 		},
 	})
-	defer s2.Close()
+	defer func() {
+		_ = s2.Close()
+		if calls := restartLookups.Load(); calls != 0 {
+			t.Errorf("TMDB lookups after restart = %d, want zero for the durable alias", calls)
+		}
+	}()
 
 	res2, err := s2.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()})
 	if err != nil {
@@ -725,24 +731,24 @@ func TestMetadataReleaseTitleBackgroundWarmPersistsAcrossRestart(t *testing.T) {
 	profile := SelectProfile(cfg.Quality, webCaps(), nil)
 	otherShow := *title
 	otherShow.ShowIDs = core.IDs{TMDB: 999}
-	if got := s2.rejectReason(alias, &otherShow, searchRequestFor(&otherShow), profile, s2.resolverCfg(), webCaps(), nil, false); !strings.HasPrefix(got, "title mismatch") {
+	if got := s2.rejectReason(t.Context(), alias, &otherShow, searchRequestFor(&otherShow), profile, s2.resolverCfg(), webCaps(), nil, false); !strings.HasPrefix(got, "title mismatch") {
 		t.Fatalf("different show accepted persisted alias: %q", got)
 	}
 	conflict := alias
 	conflict.TitleIDs = core.IDs{TMDB: 999}
-	if got := s2.rejectReason(conflict, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); got != "indexer title identifier mismatch" {
+	if got := s2.rejectReason(t.Context(), conflict, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); got != "indexer title identifier mismatch" {
 		t.Fatalf("conflicting indexer ID = %q, want indexer title identifier mismatch", got)
 	}
 	wrongEp := withParsed(rel("we", "Los Simpsons S07E04 HDTV", 1500))
-	if got := s2.rejectReason(wrongEp, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); got != "season/episode mismatch" {
+	if got := s2.rejectReason(t.Context(), wrongEp, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); got != "season/episode mismatch" {
 		t.Fatalf("wrong episode = %q, want season/episode mismatch", got)
 	}
 	wrongYear := withParsed(rel("wy", "Los Simpsons 2024 S07E03 HDTV", 1500))
-	if got := s2.rejectReason(wrongYear, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); got != "series year mismatch" {
+	if got := s2.rejectReason(t.Context(), wrongYear, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); got != "series year mismatch" {
 		t.Fatalf("wrong year = %q, want series year mismatch", got)
 	}
 	regionConflict := withParsed(rel("rc", "Los Simpsons UK S07E03 HDTV", 1500))
-	if got := s2.rejectReason(regionConflict, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); !strings.HasPrefix(got, "title mismatch") {
+	if got := s2.rejectReason(t.Context(), regionConflict, title, sreq, profile, s2.resolverCfg(), webCaps(), nil, false); !strings.HasPrefix(got, "title mismatch") {
 		t.Fatalf("region conflict = %q, want title mismatch", got)
 	}
 	movieReq := core.SearchRequest{Type: core.TypeMovie, Title: "Unrelated", IDs: sreq.IDs}

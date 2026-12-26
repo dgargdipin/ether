@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -156,12 +158,14 @@ func TestLiveSDRCalibrationReusesStoredHardwareResult(t *testing.T) {
 		},
 	}
 	for _, tc := range []struct {
-		identity string
+		identity liveSDRStoreIdentity
 		runs     int
 	}{
-		{"gpu-driver-kernel-ffmpeg", 6},
-		{"gpu-driver-kernel-ffmpeg", 6},
-		{"gpu-newDriver-kernel-ffmpeg", 12},
+		{liveSDRStoreIdentity{build: "ffmpeg-build", key: "gpu-driver"}, 6},
+		{liveSDRStoreIdentity{build: "ffmpeg-build", key: "gpu-driver"}, 6},
+		{liveSDRStoreIdentity{build: "ffmpeg-build", key: "gpu-new-driver"}, 12},
+		{liveSDRStoreIdentity{build: "new-ffmpeg-build", key: "gpu-driver"}, 18},
+		{liveSDRStoreIdentity{build: "ffmpeg-build", key: "gpu-driver"}, 18},
 	} {
 		cache := newVAAPISpeedCacheFor(m, st)
 		result, ok := cache.prepareLiveSDRForIdentity(t.Context(), tc.identity)
@@ -172,6 +176,198 @@ func TestLiveSDRCalibrationReusesStoredHardwareResult(t *testing.T) {
 			t.Fatalf("identity %q: want %d total runs and fastest qualified Vulkan route, got %d and %+v (known %t)", tc.identity, tc.runs, runs, result, ok)
 		}
 	}
+}
+
+func TestLiveSDRCalibrationAdoptsMatchingLegacyResult(t *testing.T) {
+	m := &Manager{log: slog.New(slog.DiscardHandler)}
+	db := store.OpenTest(t)
+	m.opts.decodeDB = db
+	m.runner = sourceProbeTestRunner{run: func(context.Context, Command) error {
+		t.Fatal("stored calibration started a benchmark")
+		return nil
+	}}
+	ctx := t.Context()
+	identity := liveSDRStoreIdentity{build: "ffmpeg-build", key: "gpu-driver", legacy: "legacy-digest"}
+	if _, err := db.ExecContext(ctx, `INSERT INTO transcode_live_sdr
+		(identity, factor, hardware_scale, gpu_factor, gpu_method) VALUES (?, 1.25, 1, 1.5, ?)`,
+		identity.legacy, vaapiToneVulkanVPP); err != nil {
+		t.Fatal(err)
+	}
+	load := func(identity liveSDRStoreIdentity) {
+		t.Helper()
+		cache := newVAAPISpeedCacheFor(m, &hardwareState{})
+		defer cache.close()
+		result, ok := cache.prepareLiveSDRForIdentity(ctx, identity)
+		if !ok || !result.liveSDR || !result.cpuScale || result.cpu != 1.25 ||
+			result.gpu != 1.5 || result.method != vaapiToneVulkanVPP {
+			t.Fatalf("expected adopted CPU and GPU results, got %+v (known %t)", result, ok)
+		}
+	}
+	load(identity)
+	if _, err := db.ExecContext(ctx, `UPDATE transcode_live_sdr SET factor=2 WHERE identity=?`, identity.legacy); err != nil {
+		t.Fatal(err)
+	}
+	load(identity)
+	identity.legacy = "changed-legacy-digest"
+	load(identity)
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM transcode_live_sdr_hardware`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected one adopted row, got %d (error %v)", count, err)
+	}
+}
+
+func TestLiveSDRCalibrationManagedActivationRestoresOrWaitsForQuiet(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		name := "missing"
+		if stored {
+			name = "stored"
+		}
+		t.Run(name, func(t *testing.T) {
+			var idle atomic.Bool
+			started := make(chan struct{}, 1)
+			m := &Manager{tempDir: t.TempDir(), log: slog.New(slog.DiscardHandler)}
+			m.opts.hardwareCachePath, m.opts.hardwareProbeIdle, m.opts.decodeDB = "managed", idle.Load, store.OpenTest(t)
+			m.runner = sourceProbeTestRunner{run: func(context.Context, Command) error {
+				started <- struct{}{}
+				return errors.New("synthetic identity probe stopped before benchmarking")
+			}}
+			st := &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}},
+				feat: features{filters: map[string]bool{"tonemapx": true, "scale_vaapi": true}}}
+			decode := newDecodeProbeCache(m.runner, "", "", m.tempDir, nil)
+			decode.restoreHardwareCache(cachedHardwareDevice{DecodeBuild: "ffmpeg-build", DecodeIdentity: "gpu-driver"})
+			defer decode.close()
+			st.feat.decode = decode
+			st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+			defer st.vaapiSpeed.close()
+			m.state.Store(st)
+			if stored {
+				key := capabilityStoreKey("", "gpu-driver", decodeKey{
+					operation: "live-sdr", variant: liveSDRVariant, accel: AccelVAAPI, device: vaapiDevice(st.hw), codec: "h264",
+				})
+				if _, err := m.opts.decodeDB.ExecContext(t.Context(), `INSERT INTO transcode_live_sdr_hardware
+					(build, device_scope, factor, hardware_scale, gpu_factor, gpu_method)
+					VALUES ('ffmpeg-build', ?, 1.5, 1, 0, '')`, key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.PrepareLiveSDR(t.Context())
+			if stored {
+				waitForHardwareCache(t, func() bool {
+					result, ok := st.vaapiSpeed.measured(liveSDRKey)
+					return ok && result.cpu == 1.5 && result.cpuScale
+				})
+			}
+			select {
+			case <-started:
+				t.Fatal("activation started a graphics check while a viewer was active")
+			case <-time.After(25 * time.Millisecond):
+			}
+			if !stored {
+				idle.Store(true)
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("activation lost the missing calibration instead of checking when quiet")
+				}
+			}
+		})
+	}
+}
+
+func TestVAAPICalibrationManagedRestoresInterruptedHigherRung(t *testing.T) {
+	m := &Manager{log: slog.New(slog.DiscardHandler)}
+	m.opts.hardwareCachePath, m.opts.decodeDB = "managed", store.OpenTest(t)
+	st := &hardwareState{hw: core.HWAccel{Name: AccelQSV}}
+	decode := newDecodeProbeCache(nil, "", "", t.TempDir(), nil)
+	defer decode.close()
+	decode.db = m.opts.decodeDB
+	decode.restoreHardwareCache(cachedHardwareDevice{DecodeBuild: "ffmpeg-build", DecodeIdentity: "gpu-driver"})
+	st.feat.decode = decode
+	st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+	defer st.vaapiSpeed.close()
+	m.state.Store(st)
+	key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "h264_qsv"}, input: 2160, output: 1080}
+	if _, err := m.opts.decodeDB.ExecContext(t.Context(), `INSERT INTO transcode_tone_speed (
+		build, device_scope, source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
+		gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale)
+		VALUES (?, ?, ?, ?, false, false, 2160, 1080, 0, '', 1.6, 0, false, true)`,
+		decode.build, toneSpeedScope(decode, st.hw, st.feat), key.source, key.encoder); err != nil {
+		t.Fatal(err)
+	}
+	st.vaapiSpeed.loadStored(t.Context(), decode)
+	result, done := st.vaapiSpeed.demand(key)
+	higher, ok := higherToneSpeedKey(key, result)
+	if !ok || result.cpu != 1.6 || done != nil || !st.vaapiSpeed.observed[higher] || st.vaapiSpeed.runs[higher] != nil {
+		t.Fatal("loading the lower rung did not stage the interrupted higher rung for the idle worker")
+	}
+}
+
+// What a card was measured with is known after a restart, on PostgreSQL too.
+func TestToneSpeedSurvivesARestart(t *testing.T) {
+	db := store.OpenTest(t)
+	server := func() (*hardwareState, *decodeProbeCache) {
+		m := &Manager{log: slog.New(slog.DiscardHandler)}
+		m.opts.decodeDB = db
+		st := &hardwareState{hw: core.HWAccel{Name: AccelVAAPI}}
+		decode := newDecodeProbeCache(nil, "", "", t.TempDir(), nil)
+		t.Cleanup(decode.close)
+		decode.db = db
+		decode.restoreHardwareCache(cachedHardwareDevice{DecodeBuild: "ffmpeg-build", DecodeIdentity: "gpu-driver"})
+		st.feat.decode = decode
+		st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+		t.Cleanup(st.vaapiSpeed.close)
+		m.state.Store(st)
+		return st, decode
+	}
+	measured := map[vaapiSpeedKey]vaapiSpeedResult{
+		{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "h264_vaapi"}, input: 2160, output: 1080}:                           {cpu: 1.6, cpuScale: true},
+		{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "hevc_vaapi", tenBit: true, full: true}, input: 2160, output: 2160}: {cpu: 1.7, softwareDecode: true, cpuScale: true},
+	}
+	st, _ := server()
+	for key, result := range measured {
+		st.vaapiSpeed.saveMeasurement(key, result)
+	}
+	again, decode := server()
+	again.vaapiSpeed.loadStored(t.Context(), decode)
+	for key, want := range measured {
+		want.restored = true
+		if got, ok := again.vaapiSpeed.measured(key); !ok || got != want {
+			t.Errorf("%+v: %+v (known: %v), want %+v", key, got, ok, want)
+		}
+	}
+}
+
+func TestLiveSDRCalibrationManagedRetriesTimeout(t *testing.T) {
+	db := store.OpenTest(t)
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		m := &Manager{tempDir: dir, log: slog.New(slog.DiscardHandler)}
+		m.opts.hardwareCachePath, m.opts.decodeDB = "managed", db
+		samples := 0
+		m.runner = sourceProbeTestRunner{run: func(_ context.Context, cmd Command) error {
+			if argValue(cmd.Args, "-c:v") == "libx265" {
+				samples++
+				if samples == 1 {
+					return context.DeadlineExceeded
+				}
+			}
+			if cmd.Stdout != nil {
+				_, err := io.WriteString(cmd.Stdout, "frame=150\nfps=75\nprogress=end\n")
+				return err
+			}
+			return nil
+		}}
+		st := &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}},
+			feat: features{filters: map[string]bool{"tonemapx": true, "scale_vaapi": true}}}
+		st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+		defer st.vaapiSpeed.close()
+		m.state.Store(st)
+		identity := liveSDRStoreIdentity{build: "ffmpeg", key: "gpu"}
+		got, ok := st.vaapiSpeed.prepareLiveSDRForIdentity(t.Context(), identity)
+		if !ok || samples != 2 || got.incomplete || got.cpu <= 0 {
+			t.Fatalf("incomplete 1080p measurement was not retried: samples=%d result=%+v", samples, got)
+		}
+	})
 }
 
 func TestVAAPICalibrationYieldsToPlaybackEncode(t *testing.T) {
@@ -421,5 +617,59 @@ func TestSessionCanSwapToVideoCopy(t *testing.T) {
 	}
 	if !recoverable.CanSwapToVideoCopy() || !recoverable.SwapWouldCopyVideo(sdr) {
 		t.Fatal("Matroska session with copied contract could not recover to matching SDR copy")
+	}
+}
+
+func TestRestartRefreshesToneMapHeightAfterCalibration(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+		{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, DolbyVision: true, DolbyVisionProfile: 7},
+	}}
+	caps := core.ClientCaps{
+		ExplicitNoHDR: true, VideoCodecs: []string{"hevc"}, HLSContainers: []string{"fmp4"},
+		TranscodeVideoCodecs: []string{"hevc"},
+	}
+	m := &Manager{}
+	st := &hardwareState{
+		hw: core.HWAccel{Name: AccelVAAPI, Device: DefaultVAAPIDevice, Encoders: []string{"hevc_vaapi"}},
+		feat: features{
+			encoders: map[string]bool{"hevc_vaapi": true},
+			filters:  map[string]bool{"tonemapx": true, "scale_vaapi": true},
+		},
+	}
+	st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+	m.state.Store(st)
+	t.Cleanup(st.vaapiSpeed.close)
+	d := m.Decide(info, caps, core.DecideOptions{AudioStream: -1, SubtitleStream: -1, Protocol: core.ProtocolHLS})
+	if !d.ToneMap || d.MaxHeight != 720 || d.ToneMapCalibrationMaxHeight != 2160 {
+		t.Fatalf("unexpected provisional decision: %+v", d)
+	}
+	s := &Session{m: m, hw: st, info: info, decision: d, proto: core.ProtocolHLS, container: ContainerFMP4}
+	rp := runPlan{decision: d, planEnd: -1}
+	done := make(chan struct{})
+	key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "hevc_vaapi"}, input: 2160, output: 1080}
+	st.vaapiSpeed.runs[key] = &vaapiSpeedEntry{done: done, result: vaapiSpeedResult{cpu: 1.35, gpu: 2.39, method: vaapiToneVPP}}
+	if s.refreshToneMapHeightLocked(st, &rp, 10) || rp.decision.MaxHeight != 720 {
+		t.Fatal("pending calibration lifted the ceiling")
+	}
+	close(done)
+	if !s.refreshToneMapHeightLocked(st, &rp, 10) || rp.decision.MaxHeight != 1080 || rp.decision.BitrateKbps != d.BitrateKbps {
+		t.Fatalf("restart did not use the proven 1080p route within the published bitrate: %+v", rp.decision)
+	}
+	rp.decision = d
+	s.qualityPinned = true
+	if s.refreshToneMapHeightLocked(st, &rp, 10) {
+		t.Fatal("restart changed an explicitly selected quality")
+	}
+	s.qualityPinned = false
+	s.done = []map[int]bool{{11: true}}
+	if s.refreshToneMapHeightLocked(st, &rp, 10) {
+		t.Fatal("seek would change the configuration of an already published segment")
+	}
+	s.fmp4Inits = map[clockScope]fmp4Init{{track: 0, from: 10}: {path: "init.mp4", height: 1080, reset: true, toneMapLift: true}}
+	if !s.refreshToneMapHeightLocked(st, &rp, 10) || rp.decision.MaxHeight != 1080 {
+		t.Fatal("seek did not retain the established 1080p init geometry")
+	}
+	if len(st.vaapiSpeed.runs) != 1 {
+		t.Fatal("ceiling refresh started calibration")
 	}
 }

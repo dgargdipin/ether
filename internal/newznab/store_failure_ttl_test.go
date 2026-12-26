@@ -19,7 +19,7 @@ func TestNZBStoreFailureExpires(t *testing.T) {
 	rel := core.Release{ID: "rel-1", Name: "Example.2026.1080p"}
 
 	c.nzbFlightMu.Lock()
-	c.nzbStoreFailures = map[string]time.Time{"rel-1": now.Add(5 * time.Minute)}
+	c.nzbStoreFailures = map[string]storeFailure{"rel-1": {until: now.Add(5 * time.Minute), group: "rel-1"}}
 	c.nzbFlightMu.Unlock()
 
 	if err := c.nzbRefusal(context.Background(), rel); !errors.Is(err, vault.ErrPayloadMissing) {

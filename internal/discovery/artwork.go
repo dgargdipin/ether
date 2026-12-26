@@ -4,8 +4,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/overlays"
 )
 
 // ArtworkSelection contains shared selection facts; adapters own image URLs.
@@ -19,8 +21,14 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 	}
 	cfg, _ := d.Overlays.Settings(ctx)
 	out.Enabled = cfg.Enabled
-	if cfg.Enabled && (t.Type != core.TypeEpisode || cfg.BadgesOnEpisodes()) && cfg.Localize && d.Localize != nil && lang != "" {
-		if localized := d.CachedLocalized(t, lang); localized != nil {
+	out.PinnedChildPath = d.Overlays.PinnedChildArtworkPath(ctx, t)
+	out.ReleaseFrame = cfg.Enabled && cfg.StatusFrame != nil && cfg.StatusFrame.Enabled
+	if d.localizesArtwork(cfg, t) && lang != "" {
+		localized := recoveredArtwork(ctx, t, lang)
+		if localized == nil {
+			localized = d.CachedLocalized(t, lang)
+		}
+		if localized != nil {
 			out.Title = localized
 		}
 	}
@@ -28,12 +36,20 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 	versionLoaded := false
 	overlayVersion := func() string {
 		if !versionLoaded {
-			version = d.Overlays.Version(ctx, viewer, out.Title, lang)
+			version, out.ReleaseLabel = d.Overlays.VersionWithReleaseLabel(ctx, viewer, out.Title, lang)
 			versionLoaded = true
 		}
 		return version
 	}
-	if (cfg.Enabled && (out.Title.Type != core.TypeEpisode || cfg.BadgesOnEpisodes()) && (out.Title.PosterPath != "" || (out.Title.Type == core.TypeEpisode && out.Title.StillPath != ""))) || (d.Overlays.CustomPostersEnabled() && (out.Title.Type == core.TypeMovie || out.Title.Type == core.TypeShow)) {
+	slot, path := frontend.ImagePoster, out.Title.PosterPath
+	if out.Title.Type == core.TypeEpisode {
+		slot, path = frontend.ImageStill, out.Title.StillPath
+	}
+	owner := d.Overlays.OwnerArtworkVersion(ctx, out.Title, slot) != ""
+	hasBase := path != "" || out.PinnedChildPath != "" || owner
+	hasOverlays := cfg.Enabled && (out.Title.Type != core.TypeEpisode || cfg.BadgesOnEpisodes())
+	customPosters := d.Overlays.CustomPostersEnabled() && (out.Title.Type == core.TypeMovie || out.Title.Type == core.TypeShow)
+	if hasOverlays && hasBase || customPosters {
 		out.PosterVersion = overlayVersion()
 	}
 	if cfg.Enabled {
@@ -48,6 +64,52 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 	return out
 }
 
+func (d *Features) localizesArtwork(cfg overlays.Settings, t *core.Title) bool {
+	return cfg.Enabled && cfg.Localize && d.Localize != nil && (t.Type != core.TypeEpisode || cfg.BadgesOnEpisodes())
+}
+
+type recoveredArtworkKey struct{}
+
+type recoveredLocalization struct {
+	key    discoveryKey
+	fields localizedFields
+}
+
+func recoveredArtwork(ctx context.Context, t *core.Title, lang string) *core.Title {
+	if recovered, ok := ctx.Value(recoveredArtworkKey{}).(recoveredLocalization); ok &&
+		recovered.key == localizedKey(t, selection.Locale(lang)) {
+		return recovered.fields.apply(t)
+	}
+	return nil
+}
+
+// RecoverArtwork resolves the original locale of an authorized poster when its
+// descriptor no longer matches the in-memory selection. The caller must check
+// current access and match the descriptor again before it can serve bytes.
+func (d *Features) RecoverArtwork(ctx context.Context, t *core.Title, lang string) (context.Context, bool) {
+	lang = selection.Locale(lang)
+	if d.Overlays == nil || lang == "" {
+		return ctx, false
+	}
+	cfg, _ := d.Overlays.Settings(ctx)
+	if !d.localizesArtwork(cfg, t) {
+		return ctx, false
+	}
+	localized := d.CachedLocalized(t, lang)
+	if localized == nil {
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		var err error
+		localized, err = d.Localize(bounded, t, lang)
+		if err != nil || localized == nil {
+			return ctx, false
+		}
+	}
+	result := recoveredLocalization{key: localizedKey(t, lang), fields: localizationFields(localized)}
+	// Keep this answer for the match and render even if the LRU budget is zero.
+	return context.WithValue(ctx, recoveredArtworkKey{}, result), true
+}
+
 // PrepareArtwork performs bounded localization for an authorized image read.
 // Versioning precedes rendering, so protocol adapters can retain conditional GET.
 func (d *Features) PrepareArtwork(ctx context.Context, viewer *core.User, t *core.Title, lang string) (*core.Title, string, error) {
@@ -55,12 +117,19 @@ func (d *Features) PrepareArtwork(ctx context.Context, viewer *core.User, t *cor
 		return nil, "", core.ErrNotFound
 	}
 	cfg, _ := d.Overlays.Settings(ctx)
-	if cfg.Enabled && (t.Type != core.TypeEpisode || cfg.BadgesOnEpisodes()) && cfg.Localize && d.Localize != nil {
-		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
-		v, err := d.Localize(bounded, t, lang)
-		cancel()
-		if err == nil && v != nil {
-			t = v
+	if d.localizesArtwork(cfg, t) {
+		localized := recoveredArtwork(ctx, t, lang)
+		if localized == nil {
+			bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+			var err error
+			localized, err = d.Localize(bounded, t, lang)
+			cancel()
+			if err != nil {
+				localized = nil
+			}
+		}
+		if localized != nil {
+			t = localized
 		}
 	}
 	return t, d.Overlays.Version(ctx, viewer, t, lang), nil

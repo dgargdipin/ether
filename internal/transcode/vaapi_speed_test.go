@@ -25,7 +25,8 @@ func TestVAAPIToneAdmission(t *testing.T) {
 		{"HD 530 at 1080p stays on CPU", 40.91 / 30, 27.34 / 30, false, 0, 0, "cpu"},
 		{"HD 530 GPU misses real time under CPU saturation", 40.91 / 30, 27.34 / 30, true, 0, 0, "cpu"},
 		{"slower GPU stays off even if the contention estimate favors it", 1.9, 1.8, false, 0, 1, "cpu"},
-		{"slower GPU stays off when CPU misses headroom but is not saturated", 1.83, 1.8, false, 0, 1, "unavailable"},
+		{"measured GPU meets admission floor when contention pushes CPU below it", 1.83, 1.8, false, 0, 1, "gpu"},
+		{"failed GPU measurement cannot rescue CPU below admission floor", 1.83, 0, false, 0, 1, "unavailable"},
 		{"faster GPU", 1.3, 1.4, false, 0, 0, "gpu"},
 		{"GPU contention prefers CPU with spare CPU throughput", 3, 1.79, false, 0, 1, "cpu"},
 		{"second 4K conversion fits on GPU", 1.46, 1.81, false, 0, 1, "gpu"},
@@ -391,6 +392,23 @@ func TestManagerAdmitDecisionVAAPIToneMap(t *testing.T) {
 		}
 		if err := m.AdmitReplacementDecision(info, toneDec(720), "outgoing"); err != nil {
 			t.Fatalf("same session replacement = %v", err)
+		}
+		// The old run still holds admission when the replacement reaches
+		// launch. Both leases must share a single tone-map slot.
+		next := runSpec{Info: info, Decision: toneDec(720), Accel: st.hw, Features: st.feat}
+		finishNext := m.admitVAAPITone(&next, "outgoing")
+		if finishNext == nil {
+			t.Fatalf("replacement launch rejected despite preflight: %+v", next.vaapiToneDecision)
+		}
+		defer finishNext(nil)
+		if next.vaapiToneDecision.Route != "gpu" {
+			t.Fatalf("replacement launch selected %q, want GPU", next.vaapiToneDecision.Route)
+		}
+		vaapiToneAdmission.Lock()
+		total := vaapiToneAdmission.gpu[vaapiDevice(st.hw)]
+		vaapiToneAdmission.Unlock()
+		if total != 1 {
+			t.Fatalf("overlapping leases charged %d GPU slots, want one", total)
 		}
 	})
 }

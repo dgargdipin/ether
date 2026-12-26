@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ type discoveryLineup struct {
 	frontend.LiveTV
 	scans, guideCalls atomic.Int64
 }
+
+func (*discoveryLineup) NoteClientActivity() {}
 
 func (*discoveryLineup) Enabled() bool                                  { return true }
 func (*discoveryLineup) VisibleTo(context.Context, *frontend.User) bool { return true }
@@ -107,5 +110,94 @@ func TestLiveDiscoveryBoundedProjection(t *testing.T) {
 	sort.Slice(numbers, func(i, j int) bool { return compareChannelNum(numbers[i], numbers[j]) })
 	if fmt.Sprint(numbers) != "[1 2 4.2 4.10 10 NaN]" {
 		t.Fatalf("natural ordering: %v", numbers)
+	}
+}
+
+type coldDiscoveryLineup struct {
+	discoveryLineup
+	release chan struct{}
+}
+
+func (d *coldDiscoveryLineup) GuideForChannels(ctx context.Context, _ *frontend.User, _, _ time.Time, _ []string) ([]frontend.LiveTVProgramme, error) {
+	// The category index stays cold for every request in this regression.
+	select {
+	case <-d.release:
+		return nil, frontend.ErrNotAvailable
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (*coldDiscoveryLineup) SampleOnNow(_ context.Context, _ *frontend.User, now time.Time, limit int) ([]frontend.LiveTVChannel, []frontend.LiveTVProgramme, error) {
+	if limit <= 0 || limit > liveDiscoveryItemsMax {
+		return nil, nil, fmt.Errorf("unbounded sample: %d", limit)
+	}
+	cs := []frontend.LiveTVChannel{{ID: "live", Number: "1"}, {ID: "next", Number: "2"}}
+	ps := []frontend.LiveTVProgramme{
+		{ID: "live-1", ChannelID: "live", Start: now.Add(-time.Hour), End: now.Add(time.Hour), Item: frontend.LiveTVItem{Title: "Current airing"}},
+		{ID: "next-1", ChannelID: "next", Start: now.Add(time.Hour), End: now.Add(2 * time.Hour), Item: frontend.LiveTVItem{Title: "Future airing"}},
+	}
+	return cs, ps, nil
+}
+
+func TestPlexWebLiveDiscoveryWhileCategoryIndexWarms(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	live := &coldDiscoveryLineup{release: make(chan struct{})}
+	defer close(live.release)
+	f.srv.setLiveTV(live)
+	f.srv.setTestSubscription(true)
+	for _, path := range []string{"/hubs/discover", "/hubs/discover?promoted=1&includeTypeFirst=1", "/watchnow/all"} {
+		res := f.request(t, "GET", liveProviderPath+path, map[string]string{
+			"Accept": "application/json", "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Web",
+		})
+		body := res.Body.String()
+		if res.Code != 200 || !strings.Contains(body, "Current airing") || strings.Contains(body, "Future airing") {
+			t.Fatalf("%s: status %d, body %s", path, res.Code, body)
+		}
+		if strings.Contains(path, "/hubs/") && !strings.Contains(body, "livetv.onnow") {
+			t.Fatalf("%s: missing provider On Now hub: %s", path, body)
+		}
+	}
+}
+
+func TestLiveDiscoveryChannelAndProgrammeLabels(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	r := httptest.NewRequest("GET", "/hubs", nil)
+	ch := frontend.LiveTVChannel{ID: "station", Name: "Discovery – Long IPTV Channel Name HD"}
+	channels := map[string]frontend.LiveTVChannel{ch.ID: ch}
+	now := f.srv.now()
+	p := frontend.LiveTVProgramme{ID: "airing", ChannelID: ch.ID, Start: now.Add(-time.Minute), End: now.Add(time.Hour)}
+	for _, tc := range []struct {
+		name          string
+		item          frontend.LiveTVItem
+		title, series string
+	}{
+		{"guide title only", frontend.LiveTVItem{Title: "I Was Prey"}, "I Was Prey · " + ch.Name, "I Was Prey"},
+		{"named episode", frontend.LiveTVItem{Title: "Expedition X", ShowTitle: "Expedition X", EpisodeTitle: "Into the Unknown"}, "Into the Unknown · " + ch.Name, "Expedition X"},
+		{"movie", frontend.LiveTVItem{Title: "The Deep", MediaType: "movie"}, "The Deep · " + ch.Name, ""},
+		{"programme matches channel", frontend.LiveTVItem{Title: ch.Name}, ch.Name, ch.Name},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := p
+			current.Item = tc.item
+			next := current
+			next.Start, next.End = p.End, p.End.Add(time.Hour)
+			md := f.srv.liveDiscoveryToMetadata(r, []frontend.LiveTVProgramme{current, next, {ChannelID: ch.ID}}, channels)
+			if len(md) != 3 || md[0].Title != tc.title || md[0].GrandparentTitle != tc.series || md[0].RatingKey != p.ID {
+				t.Fatalf("bad current card: %+v", md)
+			}
+			if tc.item.EpisodeTitle != "" && !strings.Contains(md[0].Summary, tc.item.EpisodeTitle) {
+				t.Fatal("episode name missing from summary")
+			}
+			want := tc.item.Title
+			if tc.item.EpisodeTitle != "" {
+				want = tc.item.EpisodeTitle
+			}
+			if md[1].Title != want || md[2].Title != ch.Name {
+				t.Fatalf("unexpected upcoming / no-guide labels %q / %q", md[1].Title, md[2].Title)
+			}
+		})
 	}
 }

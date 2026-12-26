@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,12 +16,18 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/clusterconfig"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/problems"
+	"github.com/braedonsaunders/ether/internal/service"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -60,15 +67,63 @@ func (a *App) problemsService() *problems.Service {
 				}
 				return diagnostics.TextRedactor(supportSecrets(a.cfg.Read()))
 			},
-			Notify:      a.notifyProblem,
-			Changed:     a.problemsChanged,
-			Actions:     a.problemActions(),
-			RunMarker:   filepath.Join(a.opts.DataDir, "problems.running"),
-			ActivePlays: a.problemActivePlays,
-			Logger:      logger.With("component", "problems"),
+			Notify:  a.notifyProblem,
+			Changed: a.problemsChanged,
+			Actions: a.problemActions(),
+			ResolveLibrarySyncName: func(ctx context.Context, id, label string) string {
+				libraryID, _ := strconv.ParseInt(id, 10, 64)
+				return a.pluginLibrarySyncName(ctx, core.LibraryID(libraryID), "", label)
+			},
+			ResolveLibrarySyncNames: a.problemLibrarySyncNames,
+			RunMarker:               filepath.Join(a.opts.DataDir, "problems.running"),
+			Version:                 a.opts.Version,
+			Installation:            service.DetectRestart().Manager,
+			ActivePlays:             a.problemActivePlays,
+			Logger:                  logger.With("component", "problems"),
 		})
 	})
 	return a.problemsRT.svc
+}
+
+func (a *App) problemLibrarySyncNames(ctx context.Context, subjects []problems.Subject) map[string]map[string]string {
+	libraries := make(map[string]core.Library)
+	if a.libraries != nil {
+		list, _ := a.libraries.List(ctx)
+		for _, library := range list {
+			if library.IsPluginBacked() {
+				libraries[strconv.FormatInt(int64(library.ID), 10)] = library
+			}
+		}
+	}
+	var pluginIDs []string
+	seen := make(map[string]bool)
+	for _, subject := range subjects {
+		if id := libraries[subject.ID].PluginID; id != "" && !seen[id] {
+			seen[id] = true
+			pluginIDs = append(pluginIDs, id)
+		}
+	}
+	var text map[string]map[string]string
+	if manager := a.pluginManager(); manager != nil {
+		text, _ = manager.EnglishTextByPlugin(ctx, pluginIDs)
+	}
+	out := make(map[string]map[string]string)
+	for _, subject := range subjects {
+		library := libraries[subject.ID]
+		resolve := func(key string) (string, bool) {
+			value, ok := text[library.PluginID][key]
+			return value, ok
+		}
+		name := plugins.ResolveTextValue(library.Name, " ", resolve)
+		if name == " " {
+			name = plugins.ResolveTextValue(subject.Name, "A library", resolve)
+		}
+		if out[subject.ID] == nil {
+			out[subject.ID] = make(map[string]string)
+		}
+		out[subject.ID][subject.Name] = name
+	}
+	return out
 }
 
 // problemsHandler serves the console's Problems routes.
@@ -89,10 +144,160 @@ func (a *App) wireProblems() {
 	// ping that gets through.
 	a.problemsRT.heartbeatFailing.Store(true)
 	svc.Start()
-	a.background.Start(func(ctx context.Context) { a.checkDatabaseFolder(ctx, svc) })
+	// The node ID is fixed by now; read it here so the background report
+	// never reads cluster state concurrently with later changes.
+	cacheIssueID := "cache-folder-" + a.cacheNodeID()
+	a.background.Start(originated("cache folder check", func(ctx context.Context) { a.reportCacheStartupIssue(ctx, svc, cacheIssueID) }))
+	a.background.Start(originated("database folder check", func(ctx context.Context) { a.checkDatabaseFolder(ctx, svc) }))
+	a.watchDatabaseReaders(svc)
+	// The monitor runs until shutdown, so finite background work can drain
+	// while it waits for the next scan.
+	a.workers.Start(originated("library source watch", func(ctx context.Context) { a.watchLibrarySources(ctx, svc) }))
 	a.closers = append(a.closers, svc.Close)
 	if a.playback != nil {
 		a.closers = append(a.closers, a.playback.Subscribe(a.observeProblemStart))
+	}
+}
+
+func (a *App) watchLibrarySources(ctx context.Context, svc *problems.Service) {
+	if a.libraries == nil || a.cfg == nil {
+		return
+	}
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		if a.cluster == nil || a.cluster.IsLeader() {
+			a.checkLibrarySources(ctx, svc)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (a *App) checkLibrarySources(ctx context.Context, svc *problems.Service) {
+	connections, version, err := a.currentArrIdentities(ctx)
+	if err != nil {
+		return
+	}
+	libs, err := a.libraries.ListCurrent(ctx)
+	if err != nil {
+		return
+	}
+	if a.clustered() {
+		current, err := clusterconfig.NewShared(a.db).SharedVersion(ctx)
+		if err != nil || current != version {
+			return // Settings and libraries crossed a concurrent update.
+		}
+	}
+	missing := make(map[string]string)
+	for _, lib := range libs {
+		for _, source := range lib.Sources {
+			if !core.IsArrCatalogueSource(source) {
+				continue
+			}
+			id := strings.TrimPrefix(source, core.ArrCatalogueSourcePrefix)
+			if !slices.ContainsFunc(connections, func(row config.ArrIntegration) bool { return row.ID == id }) {
+				missing[strconv.FormatInt(int64(lib.ID), 10)] = lib.Name
+				break
+			}
+		}
+	}
+	query := problems.Query{Type: problems.TypeLibrarySourceMissing, Limit: 200}
+	for {
+		page, err := svc.List(ctx, query)
+		if err != nil {
+			return
+		}
+		for _, item := range page.Items {
+			if name, ok := missing[item.Subject.ID]; !ok {
+				svc.Recover(ctx, problems.TypeLibrarySourceMissing, item.Subject.ID, "")
+			} else if name == item.Subject.Name {
+				delete(missing, item.Subject.ID)
+			}
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		query.Cursor = page.NextCursor
+	}
+	for id, name := range missing {
+		svc.Report(ctx, problems.Occurrence{
+			Type:    problems.TypeLibrarySourceMissing,
+			Subject: problems.Subject{Kind: "library", ID: id, Name: name},
+		})
+	}
+}
+
+func (a *App) reportHomeSourceFailure(issue frontend.HomeSourceIssue) {
+	if issue.PluginID == "" {
+		return
+	}
+	if issue.Err != nil {
+		a.log.Warn("plugin Home source unavailable", "plugin", issue.PluginID, "error_class", fmt.Sprintf("%T", issue.Err))
+	}
+	a.problemsService().ObservePluginSource(issue.PluginID, issue.Name, issue.Err)
+}
+
+// optionalStartup records a node-local feature failure without changing its settings.
+func (a *App) optionalStartup(ctx context.Context, id, name string, err error) {
+	if err != nil {
+		a.log.Warn("Optional feature unavailable", "feature", name, "err", err)
+	}
+	// Recording the outcome reads and may write the problem list. During
+	// startup that waits until the server listens.
+	a.listening.afterListening(func() { a.recordOptionalStartup(context.WithoutCancel(ctx), id, name, err) })
+}
+
+func (a *App) recordOptionalStartup(ctx context.Context, id, name string, err error) {
+	svc := a.problemsService()
+	if svc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	id = a.cacheNodeID() + ":" + id
+	if err == nil {
+		svc.Recover(ctx, problems.TypeOptionalStartup, id, "")
+		return
+	}
+	reason := logredact.String(err.Error())
+	if a.cfg != nil {
+		reason = diagnostics.TextRedactor(supportSecrets(a.cfg.Read()))(reason)
+	}
+	facts := map[string]string{"reason": reason}
+	if open, err := svc.OpenWith(ctx, problems.TypeOptionalStartup, id, facts); err != nil || open {
+		// Still unavailable for the same reason: the open problem says so
+		// already, and a restart is not a new occurrence to write.
+		return
+	}
+	svc.Report(ctx, problems.Occurrence{
+		Type:    problems.TypeOptionalStartup,
+		Subject: problems.Subject{Kind: "integration", ID: id, Name: name},
+		Facts:   facts,
+	})
+}
+
+// reportCacheStartupIssue keeps one problem open until the configured folder
+// opens successfully on a later start.
+func (a *App) reportCacheStartupIssue(ctx context.Context, svc *problems.Service, id string) {
+	if issue := a.cacheStartupIssue; issue != nil {
+		svc.Report(ctx, problems.Occurrence{
+			Type:    problems.TypeCacheFolder,
+			Subject: problems.Subject{Kind: "cache", ID: id, Name: issue.dir},
+			Text:    issue.reason.Error(),
+			Facts: map[string]string{
+				"reason":      issue.reason.Error(),
+				"passThrough": strconv.FormatBool(!a.cache.HasDiskBackend()),
+			},
+		})
+		if a.cache.NASDiskUsage() != nil && a.cache.RecoverNAS(ctx) == nil {
+			svc.Recover(ctx, problems.TypeCacheFolder, id, "Ether opened the configured cache folder")
+		}
+	} else {
+		svc.Recover(ctx, problems.TypeCacheFolder, id, "Ether opened the configured cache folder")
 	}
 }
 
@@ -116,6 +321,80 @@ func (a *App) checkDatabaseFolder(ctx context.Context, svc *problems.Service) {
 		}
 	}
 	svc.Recover(ctx, problems.TypeDBSharedFolder, subjectID, "The shared folder is no longer used for the database")
+}
+
+const uhdChannelsSubject = "channels-4k"
+
+// resolveUHDPaused closes that problem once a 4K channel plays again.
+func (a *App) resolveUHDPaused() {
+	svc := a.problemsService()
+	if svc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	svc.Recover(ctx, problems.TypeLiveUHDPaused, uhdChannelsSubject, "A 4K channel played again")
+}
+
+// reportUHDPaused tells the owner that Live TV holds new channels at 1080p.
+func (a *App) reportUHDPaused(until time.Time) {
+	svc := a.problemsService()
+	if svc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	svc.Report(ctx, problems.Occurrence{
+		Type:    problems.TypeLiveUHDPaused,
+		Subject: problems.Subject{Kind: "encoder", ID: uhdChannelsSubject, Name: "4K channels"},
+		Detail:  map[string]string{"until": until.UTC().Format(time.RFC3339)},
+	})
+}
+
+// watchDatabaseReaders raises a problem while a reader keeps the built-in
+// database's write-ahead log from being truncated, so background writers
+// wait for it (store.SetWALHoldReporter), and resolves it when they start
+// again. One left open by the last run is resolved at start: no hold
+// outlives its process.
+func (a *App) watchDatabaseReaders(svc *problems.Service) {
+	if store.DialectOf(a.db) != store.SQLite {
+		return
+	}
+	const subjectID = "sqlite-database"
+	var latest atomic.Pointer[store.WALHoldReport]
+	changed := make(chan struct{}, 1)
+	remove := store.SetWALHoldReporter(context.Background(), a.db, func(r store.WALHoldReport) {
+		latest.Store(&r)
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	})
+	a.closers = append(a.closers, remove)
+	a.workers.Start(originated("database reader watch", func(ctx context.Context) {
+		svc.Recover(ctx, problems.TypeDatabaseReaderHeld, subjectID, "")
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-changed:
+			}
+			r := latest.Load()
+			if r.Ended {
+				svc.Recover(ctx, problems.TypeDatabaseReaderHeld, subjectID, "")
+				continue
+			}
+			svc.Report(ctx, problems.Occurrence{
+				Type:    problems.TypeDatabaseReaderHeld,
+				Subject: problems.Subject{Kind: "database", ID: subjectID, Name: "Ether"},
+				Detail: map[string]string{
+					"wal":      r.WAL,
+					"walBytes": strconv.FormatInt(r.Bytes, 10),
+					"since":    r.Since.UTC().Format(time.RFC3339),
+				},
+			})
+		}
+	}))
 }
 
 // observeProblemStart reports how long a finished Play took to start, and
@@ -149,11 +428,11 @@ func (a *App) observeProblemStart(ev playback.Event) {
 		at = time.Now()
 	}
 	// The detector writes to the database; keep that off the playback path.
-	picturedAt := p.Experience.PicturedAt
+	requestedAt, picturedAt := p.Experience.RequestedAt, p.Experience.PicturedAt
 	a.background.Start(func(ctx context.Context) {
 		svc := a.problemsService()
 		svc.ObserveSuccessfulPlay(ctx, device, viewer, title, picturedAt)
-		svc.ObserveStart(ctx, device, viewer, title, took, at)
+		svc.ObserveStart(ctx, device, viewer, title, took, requestedAt, picturedAt, at)
 	})
 }
 
@@ -252,7 +531,7 @@ func (a *App) problemActions() map[string]problems.Action {
 			return nil
 		}
 		a.background.Start(func(ctx context.Context) {
-			if _, err := a.livetv.RefreshSource(ctx, sourceID); err != nil {
+			if _, err := a.refreshLiveTVSource(ctx, sourceID); err != nil {
 				a.log.Warn("problems: guide refresh from Problems failed", "err", err)
 			}
 		})
@@ -291,6 +570,10 @@ func (a *App) recordedProblem(ctx context.Context, v diagnostics.CaptureView) (s
 	if svc == nil {
 		return "", errors.New("problems unavailable")
 	}
+	return svc.RecordOwner(ctx, recordedProblemInput(v))
+}
+
+func recordedProblemInput(v diagnostics.CaptureView) problems.Recorded {
 	rec := problems.Recorded{CaptureID: v.ID, Category: v.Category, Note: v.Note, Started: v.StartedAt}
 	if v.FinishedAt != nil {
 		rec.Finished = *v.FinishedAt
@@ -347,5 +630,5 @@ func (a *App) recordedProblem(ctx context.Context, v diagnostics.CaptureView) (s
 		}
 		rec.Steps = append(rec.Steps, problems.TimelineEntry{At: at, Kind: problems.KindEvent, Text: h.Text})
 	}
-	return svc.RecordOwner(ctx, rec)
+	return rec
 }

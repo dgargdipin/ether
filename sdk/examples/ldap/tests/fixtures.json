@@ -1,0 +1,19 @@
+{
+  "cases": [
+    {
+      "name": "Package health is available without a directory",
+      "method": "GET",
+      "path": "/ether/health",
+      "wantStatus": 200,
+      "wantFields": { "status": "ok" }
+    },
+    {
+      "name": "Empty passwords are rejected without opening a connection",
+      "method": "POST",
+      "path": "/ether/sign-in/verify",
+      "body": { "username": "fixture", "password": "" },
+      "wantStatus": 200,
+      "wantFields": { "active": false }
+    }
+  ]
+}

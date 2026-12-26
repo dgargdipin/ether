@@ -42,7 +42,7 @@ func TestLookupStoredVersionReportsMissingRow(t *testing.T) {
 	scope := frontend.VersionScope{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "tv"}, Protocol: "jellyfin"}
 	item := core.MovieKey(7)
 
-	unknown := versionID(testVersionKey, "jellyfin", item, "never-issued")
+	unknown := encodeVersionHandle(testVersionKey, "jellyfin", versionClaims{item: item, release: "never-issued", week: versionWeek(b.deps.Now())})
 	_, err = stored.LookupStoredVersion(ctx, scope, unknown)
 	if !errors.Is(err, frontend.ErrVersionNotStored) || !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("missing row: %v", err)

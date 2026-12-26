@@ -6,23 +6,71 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// pageLoudness looks up measured loudness for the page's audio titles in one
-// batch; other titles never ask.
+// pageLoudness loads the page's audio and video measurements in batches.
 func (i *instance) pageLoudness(r *http.Request, ts []frontend.Title) map[frontend.RatingKey]frontend.Loudness {
 	if i.host.Loudness == nil {
 		return nil
 	}
 	var refs []frontend.LoudnessRef
+	var videoKeys []frontend.RatingKey
 	for _, t := range ts {
 		switch t.MediaClass {
 		case frontend.MediaClassMusic, frontend.MediaClassAudiobook, frontend.MediaClassPodcast:
 			refs = append(refs, frontend.LoudnessRef{Key: t.Key, Parent: t.ParentKey})
+		case "", frontend.MediaClassVideo:
+			if t.Type == frontend.TypeMovie || t.Type == frontend.TypeEpisode ||
+				t.Key.Kind() == frontend.KindMovie || t.Key.Kind() == frontend.KindEpisode {
+				videoKeys = append(videoKeys, t.Key)
+			}
 		}
 	}
-	if len(refs) == 0 {
-		return nil
+	var out map[frontend.RatingKey]frontend.Loudness
+	if reader, ok := i.host.Loudness.(frontend.VideoPageLoudnessReader); ok && len(videoKeys) != 0 {
+		out = reader.PageVideoLoudness(videoKeys)
 	}
-	return i.host.Loudness.PageLoudness(r.Context(), refs)
+	if len(refs) == 0 {
+		return out
+	}
+	audio := i.host.Loudness.PageLoudness(r.Context(), refs)
+	if len(out) == 0 {
+		return audio
+	}
+	for key, value := range audio {
+		out[key] = value
+	}
+	return out
+}
+
+// setVideoLoudness projects the measurement for the selected source stream,
+// falling back to the container's default (or first embedded audio stream).
+func (i *instance) setVideoLoudness(plan object, key frontend.RatingKey, media frontend.MediaInfo, selected int) {
+	if plan["media"] == "audio" {
+		return
+	}
+	delete(plan, "loudness")
+	reader, ok := i.host.Loudness.(frontend.VideoLoudnessReader)
+	if !ok || key == 0 || media.Estimated || media.Video() == nil {
+		return
+	}
+	source := frontend.LoudnessSource(frontend.AudioSourceForMedia(media, "").Size)
+	if source == "" {
+		return
+	}
+	for _, stream := range media.Streams {
+		if stream.Type == "audio" && !stream.External && stream.Index == selected {
+			if value, found := reader.VideoTrackLoudness(key, source, selected); found && value.Source == frontend.LoudnessMeasured {
+				plan["loudness"] = loudnessWire(value)
+				return
+			}
+			break
+		}
+	}
+	defaultIndex := media.DefaultEmbeddedAudioIndex()
+	if defaultIndex >= 0 && defaultIndex != selected {
+		if value, found := reader.VideoTrackLoudness(key, source, defaultIndex); found && value.Source == frontend.LoudnessMeasured {
+			plan["loudness"] = loudnessWire(value)
+		}
+	}
 }
 
 // loudnessWire is media.loudness / PlaybackPlan.loudness.

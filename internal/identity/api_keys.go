@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -169,6 +170,9 @@ func (k *APIKeys) List(ctx context.Context, surface string) ([]APIKeyInfo, error
 	if !validAPIKeySurface(surface) {
 		return nil, errors.New("identity: invalid api key surface")
 	}
+	// Snapshot observations before reading the rows. A flush that removes an
+	// observation afterward has already committed it to the database.
+	pending := store.PendingBookkeepingValues(k.db, apiKeyActivityKind)
 	rows, err := k.db.QueryContext(
 		ctx,
 		`SELECT id, handle, app_name, created_at, last_used FROM identity_api_keys WHERE surface=? AND revoked_at=0 ORDER BY created_at ASC, id ASC`,
@@ -187,6 +191,9 @@ func (k *APIKeys) List(ctx context.Context, surface string) ([]APIKeyInfo, error
 		}
 		if createdMs > 0 {
 			item.CreatedAt = time.UnixMilli(createdMs).UTC()
+		}
+		if observed, ok := pending[strconv.FormatInt(item.ID, 10)].(int64); ok {
+			lastUsedMs = max(lastUsedMs, observed)
 		}
 		if lastUsedMs > 0 {
 			item.LastUsed = time.UnixMilli(lastUsedMs).UTC()
@@ -234,20 +241,27 @@ func (k *APIKeys) Resolve(ctx context.Context, surface, credential string) (*cor
 		info.CreatedAt = time.UnixMilli(createdMs).UTC()
 	}
 	nowMs := k.now().UTC().UnixMilli()
+	id := info.ID
+	key := store.BookkeepingKey{Kind: apiKeyActivityKind, ID: strconv.FormatInt(id, 10)}
+	if value, ok := store.PendingBookkeeping(k.db, key); ok {
+		lastUsedMs = max(lastUsedMs, value.(int64))
+	}
 	if q := k.touches.Load(); q != nil {
 		pending, _ := q.Pending(info.ID)
 		lastUsedMs = max(lastUsedMs, pending)
 	}
 	if !frontend.QuietIdentity(ctx) && (lastUsedMs == 0 || nowMs-lastUsedMs >= apiKeyTouchWindow.Milliseconds()) {
-		k.touchOnce.Do(func() {
-			q := newIdentityTouches("API key activity", func(ctx context.Context, id, at int64) error {
-				_, err := k.db.ExecContext(ctx, `UPDATE identity_api_keys SET last_used=? WHERE id=? AND revoked_at=0 AND last_used<?`, at, id, at)
-				return err
-			})
-			backgroundFor(k.db).trackQueue(q.Close)
-			k.touches.Store(q)
-		})
-		if k.touches.Load().Enqueue(info.ID, nowMs) {
+		if store.HasBookkeeping(k.db) {
+			if store.QueueBookkeeping(k.db, key, store.BookkeepingWrite{
+				Value: nowMs, ObservedAt: nowMs,
+				Apply: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, apiKeyActivitySQL, nowMs, id, nowMs)
+					return err
+				},
+			}) {
+				lastUsedMs = nowMs
+			}
+		} else if k.enqueueActivity(info.ID, nowMs) {
 			lastUsedMs = nowMs
 		}
 	}
@@ -257,6 +271,22 @@ func (k *APIKeys) Resolve(ctx context.Context, surface, credential string) (*cor
 	v := *owner
 	v.Delegated = false
 	return &v, info, nil
+}
+
+const apiKeyActivityKind = "API key activity"
+
+const apiKeyActivitySQL = `UPDATE identity_api_keys SET last_used=? WHERE id=? AND revoked_at=0 AND last_used<?`
+
+func (k *APIKeys) enqueueActivity(id, at int64) bool {
+	k.touchOnce.Do(func() {
+		q := newIdentityTouches(k.db, "API key activity", func(ctx context.Context, id, at int64) error {
+			_, err := k.db.ExecContext(ctx, apiKeyActivitySQL, at, id, at)
+			return err
+		})
+		backgroundFor(k.db).trackQueue(q.Close)
+		k.touches.Store(q)
+	})
+	return k.touches.Load().Enqueue(id, at)
 }
 
 // Revoke immediately revokes an API key identified either by its plaintext key

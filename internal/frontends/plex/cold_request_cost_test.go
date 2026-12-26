@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 // Measure real SQL on fresh catalogues, including URI expansion and rendering.
@@ -60,7 +61,7 @@ func TestColdQueueAndPostplayQueryBudget(t *testing.T) {
 				}
 				t.Logf("%s unrelated=%d queries=%d rows=%d", route, unrelated, stats.Queries(), stats.Rows())
 				if stats.Queries() > 65 {
-					t.Fatalf("%s exceeded fixed SQL budget: %d", route, stats.Queries())
+					perfbudget.Exceeded(t, "%s used %d queries, limit=65", route, stats.Queries())
 				}
 			}
 		})

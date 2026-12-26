@@ -113,13 +113,12 @@ func TestScopedHomePromotedIncludesHomeOnlyCollectionRows(t *testing.T) {
 	}
 
 	eng, err := personalize.New(personalize.Options{
-		DB:            discoveryDB(t),
-		Catalog:       f.catalog,
-		State:         f.srv.state(),
-		Collections:   cols,
-		OwnerRowsWait: time.Second,
-		RefreshEvery:  -1,
-		FlushEvery:    time.Hour,
+		DB:           discoveryDB(t),
+		Catalog:      f.catalog,
+		State:        f.srv.state(),
+		Collections:  cols,
+		RefreshEvery: -1,
+		FlushEvery:   time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)

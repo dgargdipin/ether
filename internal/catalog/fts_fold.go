@@ -215,7 +215,7 @@ func foldTitleSearch(ctx context.Context, tx *sql.Tx, keys []int64) error {
 		for i, k := range part {
 			args[i] = k
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_titles_fts(rowid, title, original_title) SELECT key, title, original_title FROM catalog_titles WHERE key IN (`+placeholders(len(part))+`)`, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_titles_fts(rowid, title, original_title) SELECT key, title, original_title FROM catalog_titles WHERE key IN (`+placeholders(len(part))+`) ORDER BY key`, args...); err != nil {
 			return err
 		}
 	}

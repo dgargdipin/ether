@@ -101,11 +101,21 @@ function SquareCard({
     <div className="w-28 shrink-0 sm:w-32">
       <div
         className={cn(
-          "relative aspect-square overflow-hidden shadow-sm ring-1 ring-border-subtle",
-          round ? "rounded-full" : "rounded-md",
+          "relative overflow-hidden shadow-sm ring-1 ring-border-subtle",
+          item.networkTile
+            ? "aspect-video rounded-md"
+            : round
+              ? "aspect-square rounded-full"
+              : "aspect-square rounded-md",
         )}
       >
-        <Artwork src={item.poster} alt={item.title} title={item.title} className="size-full" />
+        <Artwork
+          src={item.poster}
+          alt={item.title}
+          title={item.title}
+          className="size-full"
+          imgClassName={item.networkTile ? "object-contain p-[12%]" : undefined}
+        />
         {showRating ? (
           <span
             className={cn(
@@ -134,11 +144,19 @@ function WideCard({
   showRating?: boolean;
 }) {
   return (
-    <div className={cn("shrink-0", hero ? "w-80 sm:w-[26rem]" : "w-56 sm:w-64")}>
+    <div
+      className={cn(
+        "shrink-0",
+        hero
+          ? "w-[min(20rem,calc(100vw-3rem))] sm:w-[26rem]"
+          : "w-[min(14rem,calc(100vw-4rem))] sm:w-64",
+      )}
+    >
       <div className="relative aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-border-subtle">
         <Artwork
-          src={item.backdrop}
-          fallbackSrc={item.poster}
+          src={item.networkTile ? item.poster : item.backdrop}
+          fallbackSrc={item.networkTile ? undefined : item.poster}
+          imgClassName={item.networkTile ? "object-contain p-[12%]" : undefined}
           alt={item.title}
           title={item.title}
           className="size-full"
@@ -169,7 +187,7 @@ function RatedPoster({
   rank?: number;
 }) {
   return (
-    <div className="relative w-28 shrink-0 sm:w-32">
+    <div className={cn("relative shrink-0", item.networkTile ? "w-36 sm:w-44" : "w-28 sm:w-32")}>
       {rank ? (
         <span className="absolute -left-1 -top-1 z-10 grid size-6 place-items-center rounded-full bg-primary text-xs font-bold text-primary-fg shadow">
           {rank}
@@ -234,7 +252,13 @@ export function RowBody({
             className="flex items-center gap-3 border-b border-border-subtle px-3 py-2 text-sm last:border-0"
           >
             <span className="w-4 text-right tabular-nums text-fg-subtle">{i + 1}</span>
-            <Artwork src={it.poster} alt="" title={it.title} className="size-8 shrink-0 rounded" />
+            <Artwork
+              src={it.poster}
+              alt=""
+              title={it.title}
+              className={cn("shrink-0 rounded", it.networkTile ? "aspect-video w-14" : "size-8")}
+              imgClassName={it.networkTile ? "object-contain p-[12%]" : undefined}
+            />
             <span className="min-w-0 flex-1 truncate font-medium text-fg">{it.title}</span>
             {showRating ? <RatingBadge rating={it.contentRating} /> : null}
             {it.year ? <span className="tabular-nums text-fg-muted">{it.year}</span> : null}
@@ -251,7 +275,13 @@ export function RowBody({
             key={it.key}
             className="flex items-center gap-2 overflow-hidden rounded-md bg-surface ring-1 ring-border-subtle"
           >
-            <Artwork src={it.poster} alt="" title={it.title} className="size-11 shrink-0" />
+            <Artwork
+              src={it.poster}
+              alt=""
+              title={it.title}
+              className={cn("shrink-0", it.networkTile ? "aspect-video w-[4.75rem]" : "size-11")}
+              imgClassName={it.networkTile ? "object-contain p-[12%]" : undefined}
+            />
             <span className="min-w-0 flex-1 truncate text-xs font-semibold text-fg">
               {it.title}
             </span>
@@ -333,7 +363,13 @@ export function RowGrid({
             className="flex items-center gap-3 border-b border-border-subtle px-3 py-2 text-sm last:border-0"
           >
             <span className="w-5 text-right tabular-nums text-fg-subtle">{i + 1}</span>
-            <Artwork src={it.poster} alt="" title={it.title} className="size-9 shrink-0 rounded" />
+            <Artwork
+              src={it.poster}
+              alt=""
+              title={it.title}
+              className={cn("shrink-0 rounded", it.networkTile ? "aspect-video w-16" : "size-9")}
+              imgClassName={it.networkTile ? "object-contain p-[12%]" : undefined}
+            />
             <span className="min-w-0 flex-1 truncate font-medium text-fg">{it.title}</span>
             {showRating ? <RatingBadge rating={it.contentRating} /> : null}
             {it.year ? <span className="tabular-nums text-fg-muted">{it.year}</span> : null}
@@ -354,8 +390,9 @@ export function RowGrid({
           <li key={`${it.key}-${i}`} className="min-w-0">
             <div className="relative aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-border-subtle">
               <Artwork
-                src={it.backdrop}
-                fallbackSrc={it.poster}
+                src={it.networkTile ? it.poster : it.backdrop}
+                fallbackSrc={it.networkTile ? undefined : it.poster}
+                imgClassName={it.networkTile ? "object-contain p-[12%]" : undefined}
                 alt={it.title}
                 title={it.title}
                 className="size-full"
@@ -387,11 +424,21 @@ export function RowGrid({
           <li key={`${it.key}-${i}`} className="min-w-0">
             <div
               className={cn(
-                "aspect-square overflow-hidden shadow-sm ring-1 ring-border-subtle",
-                shape === "round" ? "rounded-full" : "rounded-md",
+                "overflow-hidden shadow-sm ring-1 ring-border-subtle",
+                it.networkTile
+                  ? "aspect-video rounded-md"
+                  : shape === "round"
+                    ? "aspect-square rounded-full"
+                    : "aspect-square rounded-md",
               )}
             >
-              <Artwork src={it.poster} alt={it.title} title={it.title} className="size-full" />
+              <Artwork
+                src={it.poster}
+                alt={it.title}
+                title={it.title}
+                className="size-full"
+                imgClassName={it.networkTile ? "object-contain p-[12%]" : undefined}
+              />
             </div>
             {showRating ? (
               <p className={cn("mt-1", shape === "round" && "text-center")}>
@@ -413,7 +460,12 @@ export function RowGrid({
   }
   return (
     <PosterGrid
-      className="grid-cols-3 gap-x-2 sm:grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] sm:gap-x-3"
+      className={cn(
+        "gap-x-2 sm:gap-x-3",
+        items.every((item) => item.networkTile)
+          ? "grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))]"
+          : "grid-cols-3 sm:grid-cols-[repeat(auto-fill,minmax(7rem,1fr))]",
+      )}
       items={items}
       subtitle={previewSubtitle}
       badge={

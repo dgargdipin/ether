@@ -148,10 +148,10 @@ function RestartDrawer({
   const restart = async () => {
     setBusy(true);
     setError(null);
-    const wait = waitForIdle && active > 0;
+    const wait = waitForIdle;
     try {
-      await restartApi.restart(wait);
-      setStarted({ waitForIdle: wait });
+      const result = await restartApi.restart(wait);
+      setStarted({ waitForIdle: Boolean(result.waiting) });
     } catch (e) {
       // The reply can be lost as the server stops: follow it anyway.
       if (e instanceof Error && "status" in e && (e as { status: number }).status === 0)
@@ -299,6 +299,25 @@ export function FollowFooter({
           }}
         >
           {t("Cancel restart")}
+        </Button>
+        <Button
+          variant="destructive"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            setError("");
+            void restartApi.restart(false).then(
+              () => setBusy(false),
+              (e) => {
+                if (!(e instanceof Error && "status" in e && e.status === 0)) {
+                  setError(errorMessage(e));
+                }
+                setBusy(false);
+              },
+            );
+          }}
+        >
+          {t("Restart now")}
         </Button>
       </div>
     );

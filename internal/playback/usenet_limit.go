@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -111,6 +112,13 @@ func (m *Manager) claimUsenetSlot(ctx context.Context, s *session) (func(), erro
 		m.emitConcurrencyExceeded(&s.user, s.caps, s.ident.key, limit, active)
 		return nil, &core.ServerStreamLimitError{Limit: limit, UsenetConnectionsPerStream: m.opts.ConnectionsPerStream}
 	}
+	if s.ident.decisionHead {
+		m.mu.Unlock()
+		if m.reg != nil {
+			return noop, m.reg.admit(ctx, &s.user, s.ident, usenetClaim(s), 0, active, 0, limit)
+		}
+		return noop, nil
+	}
 	if m.usenetClaims == nil {
 		m.usenetClaims = make(map[*session]int)
 	}
@@ -146,4 +154,33 @@ func startingUsenetSnapshot(s *session) *core.PlaySession {
 		ClientID: s.caps.ClientID, Client: s.caps, StartedAt: s.startedAt, TitleName: displayTitle(s.title),
 		Liveness: core.SessionLivenessStarting, PreparedOnly: true,
 		IndependentRead: s.ident.staticRead || s.ident.discNavigation, PlaybackGroup: s.playbackGroup}
+}
+
+// withUsenetPlaybackDemand tags actual viewer and encoder reads. It uses
+// source bitrate at real time until the encoder reports a faster input pace.
+func (m *Manager) withUsenetPlaybackDemand(ctx context.Context, g *generation, encoder bool) context.Context {
+	if !g.tracksUsenetReads() || g.sess.current() != g || g.sess.caps.Download || core.IsPlaybackProbe(ctx) {
+		return ctx
+	}
+	demand := core.UsenetPlaybackDemand{
+		Report: func(ev core.UsenetThroughputEvent) {
+			if g.sess.current() == g {
+				m.noteUsenetThroughput(g.sess, ev)
+			}
+		},
+	}
+	if encoder && m.deps.HLSLookup != nil {
+		demand.EncoderSpeed = func() float64 {
+			hls, _ := m.deps.HLSLookup(g.sess.id)
+			if source, ok := hls.(encoderStatusSource); ok {
+				now := m.now()
+				if st := source.EncoderStatus(); st != nil && !st.Decision.VideoCopy &&
+					st.Phase == "running" && now.Sub(st.UpdatedAt) <= 8*time.Second && !now.Before(st.UpdatedAt) {
+					return st.Speed
+				}
+			}
+			return 1
+		}
+	}
+	return core.WithUsenetPlaybackDemand(ctx, demand)
 }

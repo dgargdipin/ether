@@ -355,9 +355,11 @@ func (p *Prefetcher) firePostPlay(ctx context.Context, s *ppSession) error {
 	viewer, key := s.user, s.key
 	user := &viewer
 	var caps core.ClientCaps
+	var hasDevice bool
 	if p.deps.Hints != nil {
-		caps, _, _ = p.deps.Hints.ClientCaps(user.ID, key)
+		caps, _, hasDevice = p.deps.Hints.ClientCaps(user.ID, key)
 	}
+	caps.NoDeviceFit = !hasDevice
 	now := p.now()
 	hc := core.NewHubContext(now, caps.Product, caps.Platform, caps.Device)
 	if p.postPlayDuration(ctx, s, true) == 0 {

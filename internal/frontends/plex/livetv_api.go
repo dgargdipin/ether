@@ -12,6 +12,7 @@ import (
 	"html"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 const liveProviderPath = "/" + frontend.LiveTVProvider
 
 type liveChannel struct {
+	Favorite        bool             `plex:"favorite,omitempty"`
 	Availability    string           `plex:"availability,omitempty"`
 	ID              string           `plex:"id"`
 	GridKey         string           `plex:"gridKey"`
@@ -225,12 +227,15 @@ func (s *Server) registerLiveTVRoutes(r chi.Router) {
 	}
 	r.Get(liveProgrammeArtPrefix+"{programme}/{kind}", s.handleLiveProgrammeArt)
 	r.Head(liveProgrammeArtPrefix+"{programme}/{kind}", s.handleLiveProgrammeArt)
+	get(liveProviderPath+"/home/{row}", s.handleLiveHomeRow)
 	get(liveProviderPath+"/watchnow", s.handleLiveWatchNow)
 	get(liveProviderPath+"/watchnow/all", s.handleLiveGuide)
 	get(liveProviderPath+"/watchnow/tonight", s.handleLiveGuide)
 	get(liveProviderPath+"/watchnow/categories/{category}", s.handleLiveGuide)
+	get(liveProviderPath+"/watchnow/categories/{category}/channels", s.handleLiveChannels)
 	get(liveProviderPath+"/sections/{section}/all", s.handleLiveGuide)
 	r.Get("/library/catchup/art/{key}/{kind}", s.catchUpArt)
+	r.Head("/library/catchup/art/{key}/{kind}", s.catchUpArt)
 	get("/livetv/guide.xml", func(w http.ResponseWriter, r *http.Request) {
 		s.svc().liveTV.ServeXMLTV(w, r, FromContext(r.Context()).User)
 	})
@@ -243,7 +248,7 @@ func (s *Server) registerLiveTVRoutes(r chi.Router) {
 	get("/livetv/sessions", s.handleLiveSessions)
 	get("/livetv/sessions/{session}", s.handleLiveSession)
 	r.Delete("/livetv/sessions/{session}", guard(func(w http.ResponseWriter, r *http.Request) {
-		err := s.svc().liveTV.Stop(r.Context(), chi.URLParam(r, "session"), FromContext(r.Context()).User)
+		err := s.stopLiveSession(r.Context(), chi.URLParam(r, "session"), FromContext(r.Context()))
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
@@ -459,8 +464,8 @@ func (s *Server) handleLiveChannels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if day == nil {
-			w.Header().Set("Retry-After", "1")
-			writeHTTPError(w, 503)
+			w.Header().Set("Cache-Control", "private, no-store")
+			s.write(w, r, &liveContainer{Identifier: frontend.LiveTVProvider})
 			return
 		}
 		filtered := make([]frontend.LiveTVChannel, 0)
@@ -474,6 +479,12 @@ func (s *Server) handleLiveChannels(w http.ResponseWriter, r *http.Request) {
 		}
 		cs = filtered
 	}
+	s.refreshLiveFavorites(r)
+	var favorites map[string]bool
+	if service, ok := s.svc().liveTV.(frontend.ChannelFavorites); ok {
+		favorites, _ = service.ChannelFavorites(r.Context(), FromContext(r.Context()).User)
+	}
+	w.Header().Set("Cache-Control", "private, no-cache")
 	r = s.withGuideLogos(r, cs)
 	out := []liveChannel{}
 	maps := []liveMapping{}
@@ -483,7 +494,7 @@ func (s *Server) handleLiveChannels(w http.ResponseWriter, r *http.Request) {
 			availability = c.Health
 		}
 		logo := s.liveGuideLogo(r, c)
-		out = append(out, liveChannel{Availability: availability, ID: c.ID, GridKey: c.ID, VCN: c.Number, Thumb: logo, Art: logo, Image: liveChannelImages(c, logo), Title: c.Name, CallSign: c.Name, Language: "eng", GenreRatingKeys: genreKeys[c.ID]})
+		out = append(out, liveChannel{Favorite: favorites[c.ID], Availability: availability, ID: c.ID, GridKey: c.ID, VCN: c.Number, Thumb: logo, Art: logo, Image: liveChannelImages(c, logo), Title: c.Name, CallSign: c.Name, Language: "eng", GenreRatingKeys: genreKeys[c.ID]})
 		maps = append(maps, liveMapping{c.ID, c.Number, "1", c.GuideID})
 	}
 	s.write(w, r, &liveContainer{Size: len(out), Identifier: frontend.LiveTVProvider, Channel: out, ChannelMapping: maps})
@@ -679,7 +690,9 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 		until = time.Unix(n, 0)
 	}
 	gridKey := strings.Join(q["channelGridKey"], ",")
-	if id := chi.URLParam(r, "programme"); id != "" {
+	programmeID := s.movedProgrammeID(chi.URLParam(r, "programme"))
+	detailID, noGuideDetail := strings.CutPrefix(programmeID, noGuideProgrammePrefix)
+	if id := detailID; id != "" {
 		dash := strings.LastIndexByte(id, '-')
 		if dash <= 0 {
 			return nil, frontend.ErrNotFound
@@ -693,6 +706,12 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 		gridKey = id[:dash]
 		from = time.UnixMilli(ms)
 		until = from.Add(time.Second)
+		if noGuideDetail {
+			if !from.Equal(from.UTC().Truncate(24 * time.Hour)) {
+				return nil, frontend.ErrNotFound
+			}
+			until = from.Add(24 * time.Hour)
+		}
 	}
 	if !until.After(from) || until.Sub(from) > 7*24*time.Hour {
 		return nil, fmt.Errorf("%w: window", errLiveBadRequest)
@@ -736,22 +755,82 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 			byID[c.ID] = c
 		}
 	}
+	// Native clients need an on-air metadata item to offer playback controls
+	// even when an IPTV channel has no listings. Keep these guide entries out
+	// of the programme capture used for real-airing operations.
+	if programmeID == "" || noGuideDetail {
+		fallback, err := s.liveNoGuideProgrammes(r, ps, byID, from, until)
+		if err != nil {
+			return nil, err
+		}
+		ps = append(slices.Clone(ps), fallback...)
+	}
 	r = s.withProgrammeGuideLogos(r, ps, byID)
 	out := []model.Metadata{}
 	now := s.now()
 	for _, p := range ps {
-		if id := chi.URLParam(r, "programme"); id != "" && p.ID != id {
+		if programmeID != "" && p.ID != programmeID {
 			continue
 		}
 		c := byID[p.ChannelID]
 		md := s.liveProgrammeMetadata(c, p, liveProgrammeOnAir(p, now), s.liveGuideLogo(r, c))
 		out = append(out, md)
-		if captured != nil {
+		if captured != nil && !strings.HasPrefix(p.ID, noGuideProgrammePrefix) {
 			*captured = append(*captured, p)
 		}
 	}
 	return out, nil
 }
+
+// movedProgrammeID is the ID now of a programme that an app knows from a guide it
+// fetched earlier.
+func (s *Server) movedProgrammeID(id string) string {
+	if live, ok := s.svc().liveTV.(frontend.LiveTVProgrammeMover); ok && id != "" {
+		return live.MovedProgrammeID(id)
+	}
+	return id
+}
+
+const noGuideProgrammePrefix = "no-guide-"
+
+func (s *Server) liveNoGuideProgrammes(r *http.Request, programmes []frontend.LiveTVProgramme, channels map[string]frontend.LiveTVChannel, from, until time.Time) ([]frontend.LiveTVProgramme, error) {
+	withGuide := make(map[string]bool, len(channels))
+	for _, programme := range programmes {
+		withGuide[programme.ChannelID] = true
+	}
+	ids := make([]string, 0, len(channels))
+	for id, channel := range channels {
+		if channel.Kind == "iptv" && channel.Enabled && !withGuide[id] {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	pr := FromContext(r.Context())
+	permitted, err := s.svc().liveTV.PermittedChannels(r.Context(), pr.User, ids)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(ids)
+	label := frontend.LiveTVNoGuideMessage(pr.Language)
+	out := make([]frontend.LiveTVProgramme, 0, len(permitted))
+	for _, id := range ids {
+		channel, ok := permitted[id]
+		if !ok {
+			continue
+		}
+		for day := from.UTC().Truncate(24 * time.Hour); day.Before(until); day = day.Add(24 * time.Hour) {
+			out = append(out, frontend.LiveTVProgramme{
+				ID:        fmt.Sprintf("%s%s-%d", noGuideProgrammePrefix, id, day.UnixMilli()),
+				ChannelID: id, Start: day, End: day.Add(24 * time.Hour),
+				Item: frontend.LiveTVItem{Title: label, ShowTitle: channel.Name},
+			})
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) handleLiveGuide(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	md, err := s.liveGuideMetadata(r)
@@ -796,6 +875,10 @@ func (s *Server) handleLiveGuide(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("live guide detail missing", attrs...)
 	} else {
 		s.log.Debug("live guide response", attrs...)
+	}
+	if strings.HasPrefix(r.URL.Path, liveProviderPath+"/watchnow/") && errors.Is(err, frontend.ErrNotAvailable) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		err = nil
 	}
 	if errors.Is(err, frontend.ErrNotAvailable) {
 		w.Header().Set("Retry-After", "1")
@@ -860,7 +943,15 @@ const liveHomeHubID = "live"
 
 // liveTVHub is the Live TV provider's On Now hub.
 func (s *Server) liveTVHub(r *http.Request) *model.Hub {
-	h, _ := s.liveTVHubProjection(r)
+	var h *model.Hub
+	if gate, ok := s.recommender().(frontend.LiveDiscoveryGate); ok {
+		pr := FromContext(r.Context())
+		if gate.LiveDiscoveryEnabled(withStoredPolicy(r.Context()), pr.User, s.hubContext(pr, 0)) {
+			h, _ = s.liveOnNowProjection(r)
+		}
+	} else {
+		h, _ = s.liveTVHubProjection(r)
+	}
 	if h != nil {
 		h.HubIdentifier = "livetv.onnow"
 	}
@@ -871,10 +962,20 @@ func (s *Server) liveTVHub(r *http.Request) *model.Hub {
 func (s *Server) liveTVHubProjection(r *http.Request) (*model.Hub, frontend.Row) {
 	ctx := withStoredPolicy(r.Context())
 	pr := FromContext(ctx)
-	if layout, ok := s.recommender().(frontend.HomeRowLayoutGate); ok &&
-		!layout.HomeRowEnabled(ctx, pr.User, s.hubContext(pr, 0), liveHomeHubID) {
-		return nil, frontend.Row{}
+	switch layout := s.recommender().(type) {
+	case frontend.LegacyLiveHomeGate:
+		if !layout.LegacyLiveHomeEnabled(ctx, pr.User, s.hubContext(pr, 0)) {
+			return nil, frontend.Row{}
+		}
+	case frontend.HomeRowLayoutGate:
+		if !layout.HomeRowEnabled(ctx, pr.User, s.hubContext(pr, 0), liveHomeHubID) {
+			return nil, frontend.Row{}
+		}
 	}
+	return s.liveOnNowProjection(r)
+}
+
+func (s *Server) liveOnNowProjection(r *http.Request) (*model.Hub, frontend.Row) {
 	items, channels, err := s.liveDiscoveryItems(r, "all", 96)
 	if err != nil || len(items) == 0 {
 		return nil, frontend.Row{}
@@ -1006,7 +1107,7 @@ func (s *Server) liveCategoryHubs(r *http.Request) []model.Hub {
 		if b.id == "all" {
 			continue
 		}
-		items, channels, err := s.liveDiscoveryItems(r, b.id, 96)
+		items, channels, err := s.liveDiscoveryBucketItems(r, snapshot, b.id, 96)
 		if err != nil || len(items) == 0 {
 			continue
 		}
@@ -1019,10 +1120,10 @@ func (s *Server) liveCategoryHubs(r *http.Request) []model.Hub {
 	return out
 }
 func (s *Server) liveSessionMetadata(r *http.Request, info frontend.LiveTVSessionInfo) model.Metadata {
-	return s.liveSessionMetadataWithLogo(info, s.liveGuideLogo(r, info.Channel))
+	return s.liveSessionMetadataWithLogo(info, s.liveGuideLogo(r, info.Channel), true)
 }
 
-func (s *Server) liveSessionMetadataWithLogo(info frontend.LiveTVSessionInfo, logo string) model.Metadata {
+func (s *Server) liveSessionMetadataWithLogo(info frontend.LiveTVSessionInfo, logo string, bindStreams bool) model.Metadata {
 	md := model.Metadata{RatingKey: info.ID, Key: "/livetv/sessions/" + info.ID, GUID: "plex://livetv/session/" + info.ID, Type: "clip", Title: info.Channel.Name, Summary: "", Extra: []model.Attr{model.A("live", true), model.A("genuineMediaAnalysis", false)}}
 	if info.Programme != nil {
 		md.Title = info.Programme.Item.Title
@@ -1043,7 +1144,9 @@ func (s *Server) liveSessionMetadataWithLogo(info frontend.LiveTVSessionInfo, lo
 		m.Duration = 0
 		m.Part[0] = live.Part[0]
 		m.Part[0].ID = m.ID
-		m.Part[0].Stream = s.buildStreams(0, *info.MediaInfo, selection{}, nil)
+		if bindStreams {
+			m.Part[0].Stream = s.buildStreams(0, *info.MediaInfo, selection{}, nil)
+		}
 		md.Media = []model.Media{m}
 	}
 	return md
@@ -1071,6 +1174,7 @@ func (s *Server) handleLiveTune(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("live tune ready", "channel", info.Channel.Name, "session", info.ID, "client", pr.ClientID, "product", pr.Product, "analyzed", info.MediaInfo != nil)
+	s.noteLiveTimeline(info.ID, pr, "buffering", 0)
 	s.writeLiveSubscription(w, r, info)
 }
 func (s *Server) handleLiveSessions(w http.ResponseWriter, r *http.Request) {
@@ -1090,6 +1194,15 @@ func (s *Server) handleLiveSession(w http.ResponseWriter, r *http.Request) {
 	s.write(w, r, &model.MediaContainer{Size: 1, Identifier: frontend.LiveTVProvider, Metadata: []model.Metadata{s.liveSessionMetadata(r, info)}})
 }
 
+// livePlaybackQuality reads the request's output ceilings independently of
+// decoder limits and device defaults already used on tune.
+func livePlaybackQuality(q url.Values) frontend.LiveTVPlaybackQuality {
+	var requested frontend.ClientCaps
+	applyDecisionQuery(&requested, q)
+	width, _, _ := parseResolutionDimensions(strings.TrimSpace(q.Get("videoResolution")))
+	return frontend.LiveTVPlaybackQuality{MaxWidth: width, MaxHeight: requested.MaxHeight, MaxBitrateKbps: requested.MaxBitrateKbps}
+}
+
 // handleLiveTVPlayback hooks the universal decision/start endpoints before the
 // catalogue parser. Plex passes the tune response's /livetv/sessions key here.
 func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bool {
@@ -1099,7 +1212,8 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	if s.refuseCapability(w, r) {
 		return true
 	}
-	path := r.URL.Query().Get("path")
+	q := r.URL.Query()
+	path := q.Get("path")
 	if !strings.HasPrefix(path, "/livetv/sessions/") {
 		return false
 	}
@@ -1117,7 +1231,15 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 		writeHTTPError(w, 404)
 		return true
 	}
-	info, err := s.svc().liveTV.Session(r.Context(), id, FromContext(r.Context()).User)
+	live := s.svc().liveTV
+	quality := livePlaybackQuality(q)
+	var info frontend.LiveTVSessionInfo
+	var err error
+	if negotiate, ok := live.(frontend.LiveTVQualityNegotiator); ok && r.Method == http.MethodGet && quality != (frontend.LiveTVPlaybackQuality{}) {
+		info, err = negotiate.SessionWithQuality(r.Context(), id, pr.User, quality)
+	} else {
+		info, err = live.Session(r.Context(), id, pr.User)
+	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return true
@@ -1129,14 +1251,14 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	}
 	if strings.HasSuffix(r.URL.Path, "/start.mpd") {
 		s.noteLiveSessionAlias(r, id, pr)
-		if err := s.svc().liveTV.ServeDASH(w, r, id, pr.User); err != nil {
+		if err := live.ServeDASH(w, r, id, pr.User); err != nil {
 			s.writeLiveDASHError(w, r, info, err)
 		}
 		return true
 	}
-	if strings.HasSuffix(r.URL.Path, "/start") && r.URL.Query().Get("protocol") == frontend.ProtocolHTTP {
+	if strings.HasSuffix(r.URL.Path, "/start") && q.Get("protocol") == frontend.ProtocolHTTP {
 		s.noteLiveSessionAlias(r, id, pr)
-		if err := s.svc().liveTV.ServeHTTP(w, r, id, pr.User); err != nil {
+		if err := live.ServeHTTP(w, r, id, pr.User); err != nil {
 			s.writeErr(w, r, err)
 		}
 		return true
@@ -1144,7 +1266,7 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	// Native players can retry this endpoint without following a redirect.
 	// The Live TV playlist already uses rooted, authenticated child URLs.
 	s.noteLiveManifestServed(r, id, pr)
-	s.svc().liveTV.ServePlaylist(w, r, id, pr.User)
+	live.ServePlaylist(w, r, id, pr.User)
 	return true
 }
 
@@ -1316,10 +1438,12 @@ type liveSubscriptionContainer struct {
 
 func (s *Server) liveSubscriptionFor(r *http.Request, info frontend.LiveTVSessionInfo) liveSubscription {
 	logo := s.liveGuideLogo(r, info.Channel)
-	md := s.liveSessionMetadataWithLogo(info, logo)
+	md := s.liveSessionMetadataWithLogo(info, logo, true)
 	timeline := md
 	if info.Programme != nil {
 		timeline = s.liveProgrammeMetadata(info.Channel, *info.Programme, true, logo)
+	} else if info.Channel.Kind == "iptv" {
+		timeline.Summary = frontend.LiveTVNoGuideMessage(FromContext(r.Context()).Language)
 	}
 	op := liveOperation{Key: "/media/grabbers/operations/" + info.ID, ID: info.ID, Subscription: info.ID, Provider: frontend.LiveTVProvider, Status: "inprogress", Rolling: true, Metadata: md}
 	return liveSubscription{Key: info.ID, Type: 12, Title: info.Channel.Name, Operation: &op, Timeline: &liveTimeline{Metadata: []model.Metadata{timeline}}}
@@ -1376,7 +1500,7 @@ func (s *Server) handleLiveSubscriptionStop(w http.ResponseWriter, r *http.Reque
 	}
 	info, err := s.liveSubscriptionSession(r, chi.URLParam(r, "subscription"))
 	if err == nil {
-		err = s.svc().liveTV.Stop(r.Context(), info.ID, FromContext(r.Context()).User)
+		err = s.stopLiveSession(r.Context(), info.ID, FromContext(r.Context()))
 	}
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -1406,7 +1530,7 @@ func (s *Server) handleLiveOperationStop(w http.ResponseWriter, r *http.Request)
 		s.handleDVROperation(w, r)
 		return
 	}
-	err := s.svc().liveTV.Stop(r.Context(), chi.URLParam(r, "operation"), FromContext(r.Context()).User)
+	err := s.stopLiveSession(r.Context(), chi.URLParam(r, "operation"), FromContext(r.Context()))
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -1423,6 +1547,13 @@ func liveTuneCaps(caps frontend.ClientCaps) frontend.ClientCaps {
 	// directly from that timeline without spawning a second ffmpeg process.
 	if len(caps.HLSContainers) == 0 && strings.EqualFold(caps.Product, "Plex Web") {
 		caps.HLSContainers = []string{"fmp4"}
+	}
+	// Plex for Android's Live TV player expects MPEG-TS HLS segments matching
+	// the mpegts container advertised in liveSessionMetadata. Without an
+	// explicit TS target, HEVC channels fall into Apple's fMP4 default and
+	// stall in ExoPlayer without starting playback.
+	if len(caps.HLSContainers) == 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(caps.Product)), "plex for android") {
+		caps.HLSContainers = []string{"mpegts"}
 	}
 	return caps
 }

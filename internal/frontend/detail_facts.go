@@ -62,7 +62,8 @@ type TitleDetailItem struct {
 
 // TitleDetailSource is optional and is consulted only for single-title detail
 // responses. Implementations must answer immediately from stored cache state
-// without waiting on plugin execution.
+// without waiting on plugin execution. The boolean reports whether any
+// eligible provider has yet to settle its first lookup.
 type TitleDetailSource interface {
-	TitleDetails(context.Context, *core.Viewer, core.Title) []TitleDetail
+	TitleDetails(context.Context, *core.Viewer, core.Title) ([]TitleDetail, bool)
 }

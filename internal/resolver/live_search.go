@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -26,6 +27,9 @@ type liveSearch struct {
 	req         core.SearchRequest
 	all         []core.Release
 	byID        map[string]int
+	play        []core.Release // Like all, with the copies of a play that still wait for their numbers.
+	playByID    map[string]int
+	playDone    bool // play has all copies that the sources had.
 	rev         uint64
 	done        bool
 	changed     chan struct{}
@@ -39,7 +43,8 @@ type liveSearch struct {
 	keepRunning bool
 	canceled    bool
 	cancel      context.CancelFunc
-	answer      *searchCacheEntry
+	playAnswer  *searchCacheEntry // Final candidates for matching Auto followers.
+	sourceRound *sourceRound
 }
 
 func mergeLiveRelease(existing, incoming core.Release) core.Release {
@@ -62,31 +67,97 @@ func mergeLiveRelease(existing, incoming core.Release) core.Release {
 }
 
 func (ls *liveSearch) mergeLocked(norm []core.Release) {
+	ls.all = mergeLiveRows(ls.all, ls.byID, norm)
+}
+
+func mergeLiveRows(rows []core.Release, byID map[string]int, norm []core.Release) []core.Release {
 	for _, r := range norm {
 		if r.ID == "" {
 			continue
 		}
-		if idx, ok := ls.byID[r.ID]; ok {
-			ls.all[idx] = mergeLiveRelease(ls.all[idx], r)
+		if idx, ok := byID[r.ID]; ok {
+			rows[idx] = mergeLiveRelease(rows[idx], r)
 			continue
 		}
-		if len(ls.all) >= maxLiveSearchResults {
+		if len(rows) >= maxLiveSearchResults {
 			continue
 		}
-		ls.byID[r.ID] = len(ls.all)
-		ls.all = append(ls.all, r)
+		byID[r.ID] = len(rows)
+		rows = append(rows, r)
 	}
+	return rows
+}
+
+// notePlay offers the copies of a play to those who play the same title. They
+// check a copy themselves and need no number for it.
+func (ls *liveSearch) notePlay(norm []core.Release) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	if ls.done || len(norm) == 0 {
+		return
+	}
+	ls.mergePlayLocked(norm)
+	ls.changedLocked()
+}
+
+func (ls *liveSearch) mergePlayLocked(norm []core.Release) {
+	if ls.playByID == nil {
+		ls.play, ls.playByID = slices.Clone(ls.all), maps.Clone(ls.byID)
+	}
+	ls.play = mergeLiveRows(ls.play, ls.playByID, norm)
+}
+
+// endPlay tells those who play that the sources have answered, before the
+// numbers are stored: nobody who has tried every copy waits for more. answer is
+// the final list, nil if there is none.
+func (ls *liveSearch) endPlay(answer *searchCacheEntry) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	if ls.done {
+		return
+	}
+	if answer != nil {
+		ls.mergePlayLocked(answer.results)
+		if ls.sharePlay {
+			ls.playAnswer = answer
+		}
+	}
+	ls.playDone = true
+	ls.changedLocked()
+}
+
+func (ls *liveSearch) changedLocked() {
+	ls.rev++
+	close(ls.changed)
+	ls.changed = make(chan struct{})
+}
+
+// playRowsLocked is what a play may use, numbered or not.
+func (ls *liveSearch) playRowsLocked() []core.Release {
+	if ls.play != nil {
+		return slices.Clone(ls.play)
+	}
+	return slices.Clone(ls.all)
+}
+
+// playSnapshot is snapshot for a play.
+func (ls *liveSearch) playSnapshot() (results []core.Release, done bool, changed <-chan struct{}) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return ls.playRowsLocked(), ls.done || ls.playDone, ls.changed
 }
 
 func (ls *liveSearch) add(s *Service, batch []core.Release) {
 	if ls == nil || len(batch) == 0 {
 		return
 	}
-	ls.mu.Lock()
-	req := ls.req
-	ls.mu.Unlock()
-	norm := s.normalizeSearchResults(req, append([]core.Release(nil), batch...))
-	if len(norm) == 0 {
+	norm := s.normalizeSearchResults(ls.req, slices.Clone(batch))
+	ls.publishBatch(s.bgCtx, norm, s.publishSearchParts)
+}
+
+// publishBatch gives normalized rows their numbers and offers them to all.
+func (ls *liveSearch) publishBatch(ctx context.Context, norm []core.Release, publish func(context.Context, core.RatingKey, []core.Release) bool) {
+	if len(norm) == 0 || !publish(ctx, ls.req.ItemKey, norm) {
 		return
 	}
 	ls.mu.Lock()
@@ -98,9 +169,7 @@ func (ls *liveSearch) add(s *Service, batch []core.Release) {
 	// Always bump rev and wake observers even when release IDs were already
 	// present: debrid earlyCacheChecks re-emits newly confirmed cached torrents
 	// under their existing ID after updating the debrid cache table.
-	ls.rev++
-	close(ls.changed)
-	ls.changed = make(chan struct{})
+	ls.changedLocked()
 	ls.mu.Unlock()
 }
 
@@ -252,10 +321,9 @@ func (s *Service) startLiveSearch(req core.SearchRequest, sharePlay bool, shareK
 }
 
 // finishLiveSearch marks ls complete and removes it from s.liveSearches.
-// Callers must write s.storeSearchCache before calling finishLiveSearch so
-// observers see no gap between liveSearch completion and the populated cache.
-// Safe to call more than once.
-func (s *Service) finishLiveSearch(ls *liveSearch, final []core.Release) {
+// Callers pass only rows whose Parts were published and write any final cache
+// entry first so observers see no gap. Safe to call more than once.
+func (s *Service) finishLiveSearch(ls *liveSearch, published []core.Release) {
 	if ls == nil {
 		return
 	}
@@ -267,8 +335,11 @@ func (s *Service) finishLiveSearch(ls *liveSearch, final []core.Release) {
 		ls.mu.Unlock()
 		return
 	}
-	if len(final) > 0 && !forgotten {
-		ls.mergeLocked(final)
+	if len(published) > 0 && !forgotten {
+		ls.mergeLocked(published)
+		if ls.play != nil {
+			ls.play = mergeLiveRows(ls.play, ls.playByID, published)
+		}
 	}
 	ls.done = true
 	ls.cancel = nil
@@ -372,7 +443,8 @@ func (s *Service) WatchVersionSlots(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		vs, err := s.versionSlotsWithResults(ctx, req, limit, true, results, searchWarm)
+		// These lists only schedule header probes; no client sees them.
+		vs, err := s.versionSlotsWithResults(withProbeCandidates(ctx), req, limit, true, results, searchWarm)
 		if err == nil && len(vs) > 0 {
 			emit(vs)
 		}
@@ -530,7 +602,7 @@ func (s *Service) forgetSearchLocked(req core.SearchRequest) {
 	}
 	s.liveMu.Unlock()
 	if s.vault != nil {
-		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !s.now().Before(e.expires) })
+		s.boundSearchCacheLocked(s.now(), 0)
 		s.searchCache[key] = searchCacheEntry{forgotten: true}
 	}
 }

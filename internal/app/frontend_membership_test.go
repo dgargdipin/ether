@@ -12,7 +12,7 @@ import (
 )
 
 func TestProductionMembershipReadsStoredViewerState(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true})
 	ctx := context.Background()
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
 		t.Fatal(err)
@@ -28,9 +28,7 @@ func TestProductionMembershipReadsStoredViewerState(t *testing.T) {
 	if _, err = a.db.ExecContext(ctx, `UPDATE catalog_titles SET detail=1,detail_at=? WHERE key=?`, time.Now().Unix(), int64(title.Key)); err != nil {
 		t.Fatal(err)
 	}
-	availability := a.availability
-	a.availability = nil
-	t.Cleanup(func() { a.availability = availability })
+
 	exp, err := a.newSurfaceExperience("jellyfin")
 	if err != nil {
 		t.Fatal(err)

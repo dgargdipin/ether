@@ -48,6 +48,11 @@ type buildResult struct {
 	builtAt  time.Time
 	hash     string
 	resolved core.CollectionSpec // spec with labels resolved to ids
+	// For a build deltas can keep (delta.go): the change journal position
+	// it read the catalogue at, and each member's sort key.
+	changeEpoch int64
+	changePos   int64
+	sortKeys    map[core.RatingKey]string
 }
 
 // itemCount is what the owner sees: matches capped by the limit.
@@ -63,8 +68,13 @@ type evalOptions struct {
 	seed string // stable id for random sort
 	// persist joins external titles to the catalogue (builds); previews
 	// only overlay them.
-	persist bool
-	prior   []core.RatingKey
+	persist       bool
+	prior         []core.RatingKey
+	boundAirFetch bool
+	// only, for a delta (delta.go), restricts the catalogue to these titles.
+	only []core.RatingKey
+	// now, when set, is the evaluation's time.
+	now time.Time
 }
 
 // cand is a candidate title with the rules a source already guarantees.
@@ -91,6 +101,9 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		return nil, err
 	}
 	res := &buildResult{spec: sp, builtAt: s.now()}
+	if !opt.now.IsZero() {
+		res.builtAt = opt.now
+	}
 	warn := func(format string, args ...any) { res.warnings = append(res.warnings, fmt.Sprintf(format, args...)) }
 	lookupFailed := func(format string, args ...any) {
 		res.incomplete = true
@@ -110,9 +123,19 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	excludes = splitPersonal(excludes, &res.personalX)
 
 	core.ReportDescribeStage(ctx, "find")
-	snap, err := s.evaluationSnapshot(ctx, sp, res.builtAt)
-	if err != nil {
-		return nil, fmt.Errorf("collections: catalogue index: %w", err)
+	bounded := IsSearchPreview(ctx)
+	// snap is the catalogue the evaluation reads. A bounded preview reads a
+	// fixed window and a list of published picks reads its picks; any other
+	// evaluation reads the titles its rules could match once its sources
+	// are gathered (ruleSnapshot).
+	var snap *snapshot
+	if bounded {
+		snap = &snapshot{entries: map[core.RatingKey]*entry{}, builtAt: res.builtAt}
+	} else {
+		snap, err = s.evaluationSnapshot(ctx, sp, res.builtAt)
+		if err != nil {
+			return nil, fmt.Errorf("collections: published picks: %w", err)
+		}
 	}
 
 	// Gather every source concurrently.
@@ -167,6 +190,13 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		}
 	}
 
+	if bounded && hasCatalog {
+		snap, err = s.searchCatalogueSnapshot(ctx, sp, rules, res.builtAt)
+		if err != nil {
+			return nil, fmt.Errorf("collections: catalogue candidates: %w", err)
+		}
+	}
+
 	// Push rules the mirror only partly knows (keywords, people, runtime…)
 	// down to TMDB discover so the whole catalogue is searched for them.
 	assured := map[core.RatingKey]map[*rule]bool{}
@@ -182,29 +212,10 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		}
 	}
 
-	// Join external and plugin titles to the snapshot (and TMDB titles to the browsable catalogue).
-	var external []core.Title
-	for _, r := range results {
-		external = append(external, r.titles...)
-	}
-	external = append(external, pushed...)
-	var keyOnly []core.RatingKey
-	for _, r := range results {
-		for _, k := range r.keys {
-			if _, ok := snap.entries[k]; !ok {
-				keyOnly = append(keyOnly, k)
-			}
-		}
-	}
-	if len(keyOnly) > 0 {
-		external = append(external, s.titlesFor(ctx, keyOnly)...)
-	}
-	snap, err = s.join(ctx, snap, external, opt.persist, res.builtAt)
-	if err != nil {
-		return nil, err
-	}
-
+	// Title searches and watch providers are resolved before the catalogue
+	// is read, so the read can be bounded by them.
 	providerTitles := []core.Title{}
+	var providerJoins [][]core.Title
 	// Watch-provider rules need the provider's catalogue from TMDB.
 	ec := &evalCtx{now: res.builtAt, providers: map[*rule]map[core.RatingKey]bool{}}
 	includeProvider := map[*rule]bool{}
@@ -223,10 +234,67 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			}
 			ec.providers[r] = set
 			providerTitles = append(providerTitles, titles...)
-			snap, err = s.join(ctx, snap, titles, opt.persist, res.builtAt)
-			if err != nil {
-				return nil, err
+			providerJoins = append(providerJoins, titles)
+		}
+	}
+
+	// Join external and plugin titles to the snapshot (and TMDB titles to the browsable catalogue).
+	var external []core.Title
+	for _, r := range results {
+		external = append(external, r.titles...)
+	}
+	external = append(external, pushed...)
+	if snap == nil {
+		// Every title a source names, pushdown found or a provider lists
+		// is read with the rule matches, so a title already in the
+		// catalogue is never joined again.
+		var named []core.RatingKey
+		for _, r := range results {
+			named = append(named, r.keys...)
+		}
+		for _, t := range append(slices.Clone(external), providerTitles...) {
+			named = append(named, t.Key)
+		}
+		named = append(named, opt.prior...)
+		anyPersonal := sp.Match == MatchAny && len(res.personal) > 0
+		if opt.only != nil {
+			snap, err = s.onlySnapshot(ctx, opt.only, res.builtAt)
+		} else {
+			if opt.persist && hasCatalog && s.deltaCapable(ctx, sp) {
+				// Deltas keep this build from the catalogue's changes after
+				// the position read before the catalogue is. Without one,
+				// the next refresh reads in full.
+				if res.changeEpoch, res.changePos, err = s.deltaPosition(ctx); err != nil {
+					s.log.Debug("collections: the change journal is not available", "err", err)
+					res.changeEpoch, res.changePos = 0, 0
+				}
 			}
+			snap, err = s.ruleSnapshot(ctx, sp, rules, excludes, ec, hasCatalog, anyPersonal, named, res.builtAt)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("collections: catalogue read: %w", err)
+		}
+	}
+	catalogueOrder := snap.order
+	var keyOnly []core.RatingKey
+	for _, r := range results {
+		for _, k := range r.keys {
+			if _, ok := snap.entries[k]; !ok {
+				keyOnly = append(keyOnly, k)
+			}
+		}
+	}
+	if len(keyOnly) > 0 {
+		external = append(external, s.titlesFor(ctx, keyOnly)...)
+	}
+	snap, err = s.join(ctx, snap, external, opt.persist, res.builtAt)
+	if err != nil {
+		return nil, err
+	}
+	for _, titles := range providerJoins {
+		snap, err = s.join(ctx, snap, titles, opt.persist, res.builtAt)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -293,6 +361,10 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		snap = mergeEntries(snap, entries)
 	}
 
+	if !bounded {
+		catalogueOrder = snap.order
+	}
+
 	// Union candidates in source order.
 	cands := make([]*cand, 0, 256)
 	seen := map[core.RatingKey]*cand{}
@@ -311,7 +383,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	for _, r := range results {
 		switch {
 		case r.all:
-			for _, e := range snap.order {
+			for _, e := range catalogueOrder {
 				addKey(e.key)
 			}
 			for _, t := range r.titles {
@@ -368,7 +440,13 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			externalKeys[t.Key] = true
 		}
 	}
-	if err := s.evalAirRules(ctx, &sp, cands, externalKeys, rules, excludes, ec); err != nil {
+	airCtx := ctx
+	if (!opt.persist || opt.boundAirFetch) && needsAirDateHydration(sp) && s.api.configured() {
+		fetchCtx, cancel := context.WithTimeout(ctx, requestAirTimeout)
+		defer cancel()
+		airCtx = context.WithValue(ctx, requestAirBudgetKey{}, &requestAirBudget{ctx: fetchCtx, remaining: airFetchBudget})
+	}
+	if err := s.evalAirRules(airCtx, &sp, cands, externalKeys, rules, excludes, ec); err != nil {
 		return nil, fmt.Errorf("collections: air-date rules: %w", err)
 	}
 
@@ -428,7 +506,7 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	}
 
 	if sp.Sort == "latestEpisode" || sp.Sort == "latestSeasonPremiere" {
-		unknown, stale, err := s.hydrateAirDates(ctx, kept, sp.Sort, ec.now, !sp.LocalOnly)
+		unknown, stale, err := s.hydrateAirDates(airCtx, kept, sp.Sort, ec.now, !sp.LocalOnly)
 		if err != nil {
 			return nil, fmt.Errorf("collections: air dates: %w", err)
 		}
@@ -441,6 +519,16 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	}
 	sortCands(kept, sp.Sort, sp.SortDesc, randomSeed(opt.seed, sp, ec.now))
 	res.total = len(kept)
+	if res.changePos > 0 && len(kept) >= maxMembers {
+		// A capped build leaves matches out, which a delta cannot see.
+		res.changeEpoch, res.changePos = 0, 0
+	}
+	if res.changePos > 0 || opt.only != nil {
+		res.sortKeys = make(map[core.RatingKey]string, len(kept))
+		for _, c := range kept {
+			res.sortKeys[c.e.key] = memberSortKey(sp.Sort, sp.SortDesc, c.e)
+		}
+	}
 	if anyPersonal {
 		// Unshared members are only candidates for per-viewer rules: the
 		// count and the cap belong to titles meeting a shared rule, which
@@ -475,10 +563,13 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 // rules or ranking. Load just its explicit keys, including the card facets.
 // If a pick is still missing or unpublished, the normal evaluator resolves
 // it and handles promotion into the catalogue for persisted builds.
+//
+// It returns nil when the spec is not such a list or a pick cannot be read
+// that way; the evaluation then reads the catalogue with ruleSnapshot.
 func (s *Service) evaluationSnapshot(ctx context.Context, sp core.CollectionSpec, now time.Time) (*snapshot, error) {
 	if sp.Sort != "source" || len(sp.Rules) != 0 || len(sp.Exclude) != 0 || hasPluginHandPick(sp) ||
 		slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return src.Kind != "titles" }) {
-		return s.idx.get(ctx)
+		return nil, nil
 	}
 	var keys []core.RatingKey
 	seen := map[core.RatingKey]bool{}
@@ -491,9 +582,9 @@ func (s *Service) evaluationSnapshot(ctx context.Context, sp core.CollectionSpec
 			}
 		}
 	}
-	titles, err := s.idx.mirror.PublishedTitleCards(ctx, keys)
+	titles, err := s.mirror.PublishedTitleCards(ctx, keys)
 	if err != nil || len(titles) != len(keys) {
-		return s.idx.get(ctx)
+		return nil, nil
 	}
 	snap := &snapshot{entries: make(map[core.RatingKey]*entry, len(titles)), builtAt: now}
 	in := newInterner()
@@ -715,6 +806,14 @@ func (s *Service) join(ctx context.Context, snap *snapshot, titles []core.Title,
 		return overlayPlugins(snap), nil
 	}
 	if !persist {
+		if d := deferredWritesFrom(ctx); d != nil {
+			// A read request stores nothing; the detached saver stores
+			// these titles with the build.
+			if err := s.canStoreJoined(fresh, now); err != nil {
+				return nil, err
+			}
+			d.addTitles(fresh)
+		}
 		keys := make([]core.RatingKey, len(fresh))
 		for i, t := range fresh {
 			keys[i] = t.Key
@@ -745,68 +844,14 @@ func (s *Service) join(ctx context.Context, snap *snapshot, titles []core.Title,
 		}
 		return mergeEntries(snap, entries), nil
 	}
-	if s.upserter == nil {
-		for _, t := range fresh {
-			if !t.Released.IsZero() && t.Released.After(now) {
-				return nil, fmt.Errorf("collections: cannot store upcoming title %s", t.Key)
-			}
-		}
+	fresh, err := s.storeJoined(ctx, fresh, now)
+	if err != nil {
+		return nil, err
 	}
-	if s.upserter != nil {
-		if batch, ok := s.upserter.(interface {
-			UpsertCollectionTitlesAt(context.Context, []core.Title, time.Time) error
-		}); ok {
-			if err := batch.UpsertCollectionTitlesAt(ctx, fresh, now); err != nil {
-				return nil, fmt.Errorf("collections: mirror source batch: %w", err)
-			}
-		} else if batch, ok := s.upserter.(interface {
-			UpsertCollectionTitles(context.Context, []core.Title) error
-		}); ok {
-			if err := batch.UpsertCollectionTitles(ctx, fresh); err != nil {
-				return nil, fmt.Errorf("collections: mirror source batch: %w", err)
-			}
-		} else {
-			for _, t := range fresh {
-				if err := s.upserter.UpsertTitle(ctx, t, t.IsReleased(now)); err != nil {
-					return nil, fmt.Errorf("collections: store title %s: %w", t.Key, err)
-				}
-			}
-		}
-		// Reload so entries carry what the mirror knows (details fetched
-		// earlier, content ratings) on top of the summary.
-		keys := make([]core.RatingKey, len(fresh))
-		for i, t := range fresh {
-			keys[i] = t.Key
-		}
-		loaded, err := mirror.TitlesIncludingFuture(ctx, keys)
-		if err != nil {
-			return nil, fmt.Errorf("collections: reload titles: %w", err)
-		}
-		if len(loaded) > 0 {
-			fresh = loaded
-		}
-	}
-	var released, future []core.Title
-	for _, t := range fresh {
-		if t.IsReleased(now) {
-			released = append(released, t)
-		} else {
-			future = append(future, t)
-		}
-	}
-	s.idx.add(released, now)
-	if len(fresh) > 0 {
-		s.notify("index")
-	}
-	if cur := s.idx.current(); cur != nil {
-		// Keep evaluation-only entries while preferring the latest index values.
-		// The index excludes future titles, which may have been overlaid by
-		// an earlier join in this same evaluation.
-		snap = mergeEntries(snap, cur.order)
-	}
+	// The stored titles join the evaluation as stored.
 	in := newInterner()
-	entries := make([]*entry, 0, len(future)+len(pluginFresh))
-	for _, t := range future {
+	entries := make([]*entry, 0, len(fresh)+len(pluginFresh))
+	for _, t := range fresh {
 		entries = append(entries, entryFromTitle(t, in, now))
 	}
 	for _, t := range pluginFresh {
@@ -1450,11 +1495,11 @@ func (s *Service) filterForUserWithStatuses(ctx context.Context, keys []core.Rat
 		}
 		if !k.IsPluginKey() && exposure != nil && e != nil {
 			t := e.card()
-			if exposure.Hidden(&t) {
+			if exposure.Hidden(ctx, &t) {
 				continue
 			}
 		}
-		// A member the index no longer knows has no known rating, and an
+		// A member the catalogue no longer has has no known rating, and an
 		// unknown rating exceeds every limit.
 		if max != "" && (e == nil || contentrating.EnforceExceeds(e.enforcementRating(), max)) {
 			continue

@@ -1,6 +1,7 @@
 package experience
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -13,7 +14,7 @@ func TestMultiTermSearchRanksAndDropsFallbacks(t *testing.T) {
 	full := core.Title{Key: core.PluginKey(2), Title: "The Making of Big Buck Bunny", SearchScore: 0.60}
 
 	for _, query := range []string{"big buck bunny", "big buk bunny"} {
-		got := mergeKeywordSearch(query, []core.Title{film}, []core.Title{weak, full})
+		got := mergeKeywordSearch(context.Background(), query, []core.Title{film}, []core.Title{weak, full})
 		if len(got) != 3 || got[0].Key != film.Key || got[1].Key != full.Key || got[2].Key != weak.Key {
 			t.Fatalf("%q ordered keys = %v", query, searchResultKeys(got))
 		}
@@ -25,7 +26,7 @@ func TestMultiTermSearchRanksAndDropsFallbacks(t *testing.T) {
 		hit.Key = core.PluginKey(int64(i + 2))
 		pluginHits = append(pluginHits, hit)
 	}
-	got := mergeKeywordSearch("big buck bunny", []core.Title{film}, pluginHits)
+	got := mergeKeywordSearch(context.Background(), "big buck bunny", []core.Title{film}, pluginHits)
 	if len(got) != searchFullMatchCutoff || slices.Contains(searchResultKeys(got), weak.Key) {
 		t.Fatalf("ordered keys after cutoff = %v", searchResultKeys(got))
 	}

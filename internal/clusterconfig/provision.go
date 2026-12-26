@@ -115,5 +115,6 @@ func Provision(ctx context.Context, o ProvisionOptions) error {
 // deferral policy. Retain that policy across successful restart/provisioning.
 func provisionDatabaseSelection(current, supplied config.Database) config.Database {
 	supplied.DeferMigrations = current.DeferMigrations
+	supplied.ResetSchema = current.ResetSchema
 	return supplied
 }

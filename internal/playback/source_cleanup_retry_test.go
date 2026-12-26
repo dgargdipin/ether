@@ -453,7 +453,7 @@ func TestOwnedSourceCleanupUnknownAdmissionStaysProtected(t *testing.T) {
 	waitFor(t, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return !p.recoveryRunning && p.active == 1
+		return p.recoveryDone == nil && p.active == 1
 	})
 	p.mu.Lock()
 	queued, active := len(p.retired), p.active

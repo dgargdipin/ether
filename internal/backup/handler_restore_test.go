@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -230,5 +231,41 @@ func TestUploadNameIsDecodedAndBounded(t *testing.T) {
 		if got := uploadName(r); got != want {
 			t.Errorf("uploadName(%q) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+func TestHandlerWithCheckProgressReportsSnapshotCheck(t *testing.T) {
+	s, name, _ := guidedServer(t)
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.Plex.Token, c.SetupComplete = ownerToken, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var calls [][2]int64
+	ended := 0
+	h := admin.NewHandler(admin.Deps{
+		Config:       cfg,
+		IsOwnerToken: func(_ context.Context, tok string) bool { return tok == ownerToken },
+		Extensions: map[string]http.Handler{
+			"adoption/backups": s.HandlerWithCheckProgress(
+				func(done, total int64) { calls = append(calls, [2]int64{done, total}) },
+				func() { ended++ },
+			),
+		},
+	})
+	w := (call{method: "POST", path: "/restore/snapshot/" + name, owner: true}).do(h)
+	if w.Code != http.StatusOK {
+		t.Fatalf("stage snapshot: %d %s", w.Code, w.Body)
+	}
+	if ended != 1 {
+		t.Fatalf("end called %d times, want 1", ended)
+	}
+	if len(calls) < 4 || calls[0] != [2]int64{0, 0} || calls[1][1] <= 0 || calls[len(calls)-1] != [2]int64{0, 0} {
+		t.Fatalf("check progress calls = %v", calls)
 	}
 }

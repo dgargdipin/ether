@@ -41,13 +41,15 @@ type episodeCard struct {
 }
 
 type seasonCard struct {
-	Season   int    `json:"season"`
-	Title    string `json:"title"`
-	Overview string `json:"overview,omitempty"`
-	AirDate  string `json:"airDate,omitempty"`
-	Poster   string `json:"poster,omitempty"`
-	Episodes int    `json:"episodes"`
-	Aired    int    `json:"aired"`
+	Key          string `json:"key,omitempty"`
+	Season       int    `json:"season"`
+	Title        string `json:"title"`
+	Overview     string `json:"overview,omitempty"`
+	AirDate      string `json:"airDate,omitempty"`
+	Poster       string `json:"poster,omitempty"`
+	Episodes     int    `json:"episodes"`
+	EpisodeCount int    `json:"episodeCount"`
+	Aired        int    `json:"aired"`
 	// Unlisted: TMDB's count only; episodes load when the season opens.
 	Unlisted bool `json:"unlisted,omitempty"`
 }
@@ -121,11 +123,17 @@ func (h *Handler) handleCatalogTitleSchedule(w http.ResponseWriter, r *http.Requ
 		title := season.Title
 		if title == "" {
 			title = "Season " + strconv.Itoa(season.Season)
+			if season.Season == 0 {
+				title = "Specials"
+			}
 		}
 		out.Seasons = append(out.Seasons, seasonCard{
 			Season: season.Season, Title: title, Overview: season.Summary, AirDate: airDate(season.Released),
-			Poster: scheduleSeasonPoster(season), Episodes: season.Episodes, Aired: season.Aired, Unlisted: season.Unmirrored,
+			Poster: scheduleSeasonPoster(season), Episodes: season.Episodes, EpisodeCount: season.Episodes, Aired: season.Aired, Unlisted: season.Unmirrored,
 		})
+		if season.Key != 0 {
+			out.Seasons[len(out.Seasons)-1].Key = season.Key.String()
+		}
 	}
 	for _, e := range s.Window {
 		out.Episodes = append(out.Episodes, newEpisodeCard(e, now, sizes))

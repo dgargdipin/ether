@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/text/language"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -205,8 +207,6 @@ func textRenditionTags(s *brokerSession, hs core.HLSSession, info core.MediaInfo
 		return "", ""
 	}
 	tracks := hlsStreamTextTracks(string(s.public.Protocol), s.caps, info)
-	// All values in quoted HLS attributes must fit one line.
-	clean := strings.NewReplacer("\"", "'", "\r", " ", "\n", " ").Replace
 	var tags strings.Builder
 	streams := info.Streams
 	if s.caps.HLSSelectTextAsEmbedded {
@@ -214,6 +214,15 @@ func textRenditionTags(s *brokerSession, hs core.HLSSession, info core.MediaInfo
 		// embedded tracks in list order to find the Media3 group.
 		streams = slices.Clone(streams)
 		slices.SortStableFunc(streams, func(a, b core.StreamInfo) int { return cmp.Compare(a.Index, b.Index) })
+	}
+	type autoSelectKey struct {
+		language string
+		forced   bool
+	}
+	autoSelected := make(map[autoSelectKey]bool)
+	if preferred, ok := subtitleStream(info, s.opts.SubtitleStream); ok &&
+		slices.Contains(tracks, preferred.Index) && source.HasTextSubtitle(preferred.Index) {
+		autoSelected[autoSelectKey{hlsSubtitleLanguage(preferred.Language), preferred.Forced}] = true
 	}
 	for _, track := range streams {
 		if track.Type != "subtitle" || !slices.Contains(tracks, track.Index) || !source.HasTextSubtitle(track.Index) {
@@ -228,15 +237,32 @@ func textRenditionTags(s *brokerSession, hs core.HLSSession, info core.MediaInfo
 			forced = "YES"
 		}
 		fmt.Fprintf(&tags, "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"%s\",NAME=\"%s\",", frontend.HLSTextRenditionGroup, frontend.HLSTextRenditionName(track.Title, track.Language, track.Index))
-		if track.Language != "" {
-			fmt.Fprintf(&tags, "LANGUAGE=\"%s\",", clean(track.Language))
+		lang := hlsSubtitleLanguage(track.Language)
+		if lang != "" {
+			fmt.Fprintf(&tags, "LANGUAGE=\"%s\",", lang)
 		}
-		fmt.Fprintf(&tags, "DEFAULT=%s,AUTOSELECT=YES,FORCED=%s,URI=\"text-%d/index.m3u8\"\n", selected, forced, track.Index)
+		// Leave every track selectable. Only one rendition with the same
+		// language and forced flag is eligible for automatic selection.
+		key := autoSelectKey{lang, track.Forced}
+		auto := "NO"
+		if selected == "YES" || !autoSelected[key] {
+			auto = "YES"
+		}
+		autoSelected[key] = true
+		fmt.Fprintf(&tags, "DEFAULT=%s,AUTOSELECT=%s,FORCED=%s,URI=\"text-%d/index.m3u8\"\n", selected, auto, forced, track.Index)
 	}
 	if tags.Len() == 0 {
 		return "", ""
 	}
 	return tags.String(), ",SUBTITLES=\"subs\""
+}
+
+func hlsSubtitleLanguage(value string) string {
+	tag, err := language.Parse(strings.TrimSpace(value))
+	if err != nil || tag == language.Und {
+		return ""
+	}
+	return tag.String()
 }
 
 // serveTextRendition answers text-N/index.m3u8 and text-N/NNNNN.vtt.

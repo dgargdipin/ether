@@ -9,12 +9,14 @@ import (
 // FrontendArtwork is a compatibility adapter for callers already holding a Plex
 // server. Shared runtime constructs artworkservice.Source directly.
 type FrontendArtwork struct {
-	Server        *Server
-	Variants      func(*frontend.Title, string) (*frontend.ArtworkImages, bool)
-	Metadata      func(context.Context, frontend.ArtworkRequest, frontend.Image) frontend.Image
-	VirtualSeason func(context.Context, *frontend.User, frontend.RatingKey) (*frontend.Title, error)
-	URLImages     frontend.UntrustedImageFetcher
-	Raster        frontend.SVGRasterizer
+	Server          *Server
+	DefaultLanguage func() string
+	Variants        func(*frontend.Title, string) (*frontend.ArtworkImages, bool)
+	CachedVariants  func(*frontend.Title, string) (*frontend.ArtworkImages, bool)
+	Metadata        func(context.Context, frontend.ArtworkRequest, frontend.Image) frontend.Image
+	VirtualSeason   func(context.Context, *frontend.User, frontend.RatingKey) (*frontend.Title, error)
+	URLImages       frontend.UntrustedImageFetcher
+	Raster          frontend.SVGRasterizer
 }
 
 func (a FrontendArtwork) cfg() frontend.ArtworkSourceConfig {
@@ -25,18 +27,20 @@ func (a FrontendArtwork) cfg() frontend.ArtworkSourceConfig {
 	svc := s.svc()
 	stored, _ := s.catalog().(frontend.StoredTitleLookup)
 	return frontend.ArtworkSourceConfig{
-		Catalog:     stored,
-		Collections: s.collections(),
-		Playlists:   s.playlists(),
-		Visibility:  s.visibility(),
-		LiveTV:      svc.liveTV,
-		Discovery:   s.discovery(),
-		Images:      svc.images,
-		ImageURL:    svc.imageURL,
-		Palettes:    svc.ultra,
-		Now:         s.now,
-		Variants:    a.Variants,
-		Metadata:    a.Metadata,
+		Catalog:         stored,
+		Collections:     s.collections(),
+		Playlists:       s.playlists(),
+		Visibility:      s.visibility(),
+		LiveTV:          svc.liveTV,
+		Discovery:       s.discovery(),
+		Images:          svc.images,
+		ImageURL:        svc.imageURL,
+		Palettes:        svc.ultra,
+		Now:             s.now,
+		DefaultLanguage: a.DefaultLanguage,
+		Variants:        a.Variants,
+		CachedVariants:  a.CachedVariants,
+		Metadata:        a.Metadata,
 		PluginItem: func(ctx context.Context, v *frontend.Viewer, d frontend.Device, key frontend.RatingKey) (*frontend.Title, []frontend.Image, error) {
 			t, err := s.kindItem(ctx, &Request{
 				User:     v,

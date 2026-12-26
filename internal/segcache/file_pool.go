@@ -5,16 +5,19 @@
 package segcache
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"time"
 )
 
 // FileCandidate is an idle whole file or a resumable partial. Evict rechecks
-// the object's lease and returns the bytes it actually reclaimed.
+// the object's lease and returns the bytes it reclaimed or selected for unlink.
 type FileCandidate struct {
 	LastUsed time.Time
 	Evict    func() (int64, error)
+	Deferred bool // The file pool must unlink selected files and retry admission.
 }
 
 // FileCandidates lists the oldest eligible files first. It is called only
@@ -23,18 +26,35 @@ type FileCandidates func() ([]FileCandidate, error)
 
 var ErrPoolFull = errors.New("media cache has insufficient evictable space")
 
+// ErrFileUnlinkPending asks the file pool to finish queued unlinks and retry
+// with current accounting before admitting a write.
+var ErrFileUnlinkPending = errors.New("media files selected for unlink")
+
 // FilePool supplies reservations and eviction for whole plugin files.
 type FilePool interface {
 	// accounted includes retained files, partials and the unwritten portion of
 	// outstanding reservations.
-	WithAllocation(func(accounted, unwritten int64, files FileCandidates) error) error
+	WithAllocation(ctx context.Context, fn func(accounted, unwritten int64, files FileCandidates) error) error
 	FileUsage() (retained, reserved int64, err error)
+}
+
+func (c *Cache) allocationContext() (context.Context, context.CancelFunc) {
+	if c.shared != nil {
+		return c.shared.context()
+	}
+	return context.Background(), func() {}
 }
 
 // SetFilePool attaches the file store to the media cache budget.
 func (c *Cache) SetFilePool(files FilePool) {
+	if c.shared != nil && c.shared.fallback != nil {
+		c.shared.fallback.SetFilePool(files)
+	}
 	c.mu.Lock()
 	c.files = files
+	c.filesKnown = false
+	c.admissionFailed = false
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	if c.shared != nil || c.indexed.Load() {
 		c.trimPool()
@@ -67,24 +87,53 @@ func (c *Cache) trimPoolWatermarked(watermarked bool) bool {
 		// Defer opportunistic eviction until accounting can rank all retained media.
 		return true
 	}
-	err := files.WithAllocation(func(accounted, unwritten int64, candidates FileCandidates) error {
-		// Retain the segment worker's 95%/90% hysteresis and its last-
-		// segment exception when there is no other class to compare.
-		if watermarked && accounted == 0 {
-			defer c.publishFileUsage(0)()
-			if c.shared != nil {
-				c.shared.sweepWatermarked()
-			} else {
-				c.evictLocal(true)
-			}
-			return nil
-		}
-		return c.makeRoom(accounted, unwritten, 0, candidates, roomPolicy{watermarked: watermarked})
-	})
+	owner, limit, err := c.prepareFileRoom(0, true)
 	if err != nil {
+		c.logger.Debug("media pool measurement", "err", err)
+	}
+	if c.shared != nil && c.shared.smb != nil && owner == c {
+		// Sweep the share independently. A short local volume cannot
+		// prevent remote budget or reserve eviction.
+		if err := c.shared.trimDiskSpace(watermarked, false); err != nil {
+			c.logger.Debug("NAS segment sweep", "err", err)
+		}
+	}
+	ctx, cancel := c.allocationContext()
+	defer cancel()
+	if err := owner.trimFiles(ctx, files, roomPolicy{watermarked: watermarked, disk: limit}); err != nil {
 		c.logger.Debug("media pool sweep", "err", err)
 	}
 	return true
+}
+
+func (c *Cache) trimFiles(ctx context.Context, files FilePool, policy roomPolicy) error {
+	return files.WithAllocation(ctx, func(accounted, unwritten int64, candidates FileCandidates) error {
+		return c.makeRoom(accounted, unwritten, 0, candidates, policy)
+	})
+}
+
+// TrimDiskSpace asks the existing eviction path to reclaim the reserve on
+// the given backing volume without expiring entries due to age.
+func (c *Cache) TrimDiskSpace(remote bool) error {
+	if remote {
+		if c.shared != nil && c.shared.smb != nil {
+			return c.shared.trimDiskSpace(false, true)
+		}
+		return nil
+	}
+	owner, limit, err := c.prepareFileRoom(0, false)
+	if err != nil {
+		return err
+	}
+	owner.mu.Lock()
+	files := owner.files
+	owner.mu.Unlock()
+	if files == nil {
+		return owner.trimFloor()
+	}
+	ctx, cancel := c.allocationContext()
+	defer cancel()
+	return owner.trimFiles(ctx, files, roomPolicy{staging: true, disk: limit})
 }
 
 // MakeFileRoom is called under the pool allocation lock. Playback and
@@ -93,30 +142,51 @@ func (c *Cache) MakeFileRoom(accounted, unwritten, additional int64, candidates 
 	return c.makeRoom(accounted, unwritten, additional, candidates, roomPolicy{admission: true})
 }
 
-// MakeStagingRoom charges a temporary file only against physical headroom.
-// The verified file's final pool charge is decided separately at publication.
-func (c *Cache) MakeStagingRoom(accounted, unwritten, additional int64, candidates FileCandidates) error {
-	return c.makeRoom(accounted, unwritten, additional, candidates, roomPolicy{staging: true, admission: true})
-}
-
 type roomPolicy struct {
 	watermarked bool
 	staging     bool
 	admission   bool
+	disk        diskLimit
 }
 
-func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates FileCandidates, policy roomPolicy) error {
+func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates FileCandidates, policy roomPolicy) (roomErr error) {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.makeRoom(accounted, unwritten, additional, candidates, policy)
+		}
+	}
 	if accounted < 0 || unwritten < 0 || additional < 0 || unwritten > accounted {
 		return errors.New("invalid media allocation")
 	}
 	defer c.publishFileUsage(accounted - unwritten)()
+	c.mu.Lock()
+	c.fileAccounted, c.filesKnown = accounted, true
+	c.publishRoomLocked()
+	c.mu.Unlock()
+	defer func() {
+		if roomErr == nil && additional > 0 {
+			// The caller reserves what was admitted; count it at once.
+			c.mu.Lock()
+			c.fileAccounted = accounted + additional
+			c.publishRoomLocked()
+			c.mu.Unlock()
+		}
+	}()
 	cap := c.MediaFileCapacity()
 	if additional > cap {
 		return ErrTooLarge
 	}
 	// Before accounting completes, use discovered bytes and in-flight
 	// reservations. The same volume floor applies throughout startup.
-	used, pending, err := c.segmentAllocation()
+	var used, pending int64
+	var err error
+	if c.shared != nil && c.shared.smb != nil {
+		// PrepareFileRoom obtains this snapshot before the local pool
+		// lock. SMB reservations enforce the remote floor in their DB tx.
+		used = max(c.shared.localFileBudgetCharge.Load(), 0)
+	} else {
+		used, pending, err = c.segmentAllocation()
+	}
 	if err != nil {
 		return err
 	}
@@ -128,14 +198,22 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	if !policy.staging {
 		shortage = max(total-cap, 0)
 	}
-	if policy.watermarked && cap > 0 && used >= highWatermark(cap) {
-		shortage = max(shortage, total-lowWatermark(cap))
+	_, separate := c.fileVolume()
+	if policy.watermarked && !separate && cap < math.MaxInt64 && used >= highWatermark(cap) {
+		if accounted != 0 || used > cap || c.hasMultipleSegments() {
+			shortage = max(shortage, total-lowWatermark(cap))
+		}
 	}
-	diskShort, err := c.volumeShortfall(used, unwritten, pending, additional)
+	physical, err := sumSizes(total, c.pendingSegmentUnlinks())
 	if err != nil {
 		return err
 	}
-	shortage = max(shortage, diskShort)
+	if separate {
+		physical = accounted + additional
+	}
+	if policy.disk.valid {
+		shortage = max(shortage, physical-policy.disk.bytes)
+	}
 	if shortage <= 0 {
 		return nil
 	}
@@ -146,11 +224,18 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 			return err
 		}
 	}
+
 	// Walk the sorted file list. At each boundary, evict only playback
 	// segments ranked older than that file. Its whole size is reclaimed
 	// only if the older eligible segments did not meet the shortfall.
+	selected := false
+	defer func() {
+		if selected && (roomErr == nil || errors.Is(roomErr, ErrPoolFull)) {
+			roomErr = ErrFileUnlinkPending
+		}
+	}()
 	for _, file := range files {
-		if used > 0 {
+		if used > 0 && !separate {
 			reclaimed, err := c.evictSegmentsBefore(shortage, file.LastUsed, policy.admission)
 			if err != nil {
 				return err
@@ -162,6 +247,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 			return nil
 		}
 		reclaimed, err := file.Evict()
+		selected = selected || file.Deferred && reclaimed > 0
 		if err != nil {
 			return err
 		}
@@ -170,7 +256,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 			return nil
 		}
 	}
-	if used > 0 {
+	if used > 0 && !separate {
 		reclaimed, err := c.evictSegmentsBefore(shortage, time.Time{}, policy.admission)
 		if err != nil {
 			return err
@@ -200,50 +286,17 @@ func (c *Cache) evictSegmentsBefore(need int64, cutoff time.Time, admission bool
 			c.evictMu.Lock()
 		}
 		defer c.evictMu.Unlock()
-		return c.evictLocalTarget(false, need, cutoff)
+		return c.evictLocalTarget(false, false, need, cutoff)
 	}
 	var freed int64
 	for freed < need {
-		more, n, err := c.shared.evictTarget("", false, false, need-freed, cutoff, false)
+		more, n, err := c.shared.evictTarget("", false, false, false, need-freed, cutoff, false)
 		freed += n
 		if err != nil || !more {
 			return freed, err
 		}
 	}
 	return freed, nil
-}
-
-// A fresh volume measurement is required before promising space to a writer.
-// Publish the segment headroom to the playback planners as well.
-func (c *Cache) volumeShortfall(used, unwritten, pending, additional int64) (int64, error) {
-	c.floorMu.Lock()
-	defer c.floorMu.Unlock()
-	if c.diskFn == nil {
-		return 0, nil
-	}
-	size, free, err := c.diskFn()
-	if err != nil {
-		return 0, err
-	}
-	if size <= 0 || free < 0 {
-		return 0, errors.New("cannot measure media cache volume")
-	}
-	floor := MinFreeBytes(size)
-	required, err := sumSizes(floor, unwritten, pending, additional)
-	if err != nil {
-		return 0, err
-	}
-	now := c.now()
-	headroom := free - (required - additional)
-	capacity := max(used+min(headroom, math.MaxInt64-used), 0)
-	c.floor = floorStat{ok: true, at: now, cap: capacity, floor: floor, free: free}
-	c.mu.Lock()
-	c.floorEnabled = true
-	c.floorOKSnap = true
-	c.floorCapSnap = capacity
-	c.floorAtNs = now.UnixNano()
-	c.mu.Unlock()
-	return max(required-free, 0), nil
 }
 
 func sumSizes(values ...int64) (int64, error) {
@@ -264,24 +317,60 @@ func (c *Cache) segmentAllocation() (used, pending int64, err error) {
 		return c.used, c.segmentReserved, nil
 	}
 	s := c.shared
-	if err = s.checkMount(); err != nil {
-		return
-	}
 	ctx, cancel := s.context()
 	defer cancel()
-	err = s.db.QueryRowContext(ctx, `SELECT used, (SELECT COALESCE(SUM(bytes),0) FROM segcache_writes WHERE expires>`+s.nowSQL()+`) FROM segcache_pool WHERE id=1`).Scan(&used, &pending)
+	err = s.db.QueryRowContext(ctx, `SELECT used, `+s.pendingWritesSQL()+` FROM segcache_pool WHERE id=1`).Scan(&used, &pending)
 	return
 }
 
+func (c *Cache) hasMultipleSegments() bool {
+	if c.shared == nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.segCount > 1
+	}
+	s := c.shared
+	ctx, cancel := s.context()
+	defer cancel()
+	var multiple bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM segcache_segments LIMIT 1 OFFSET 1)`).Scan(&multiple)
+	s.log(err)
+	return multiple
+}
+
+func (c *Cache) pendingSegmentUnlinks() int64 {
+	if c.shared != nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pendingUnlinkBytes
+}
+
+func (s *sharedCache) pendingWritesSQL() string {
+	return `(SELECT COALESCE(SUM(bytes),0) FROM segcache_writes WHERE expires>` + s.nowSQL() + `)`
+}
+
 func (c *Cache) reserveSegment(files FilePool, size int64) (string, error) {
+	if c.shared != nil && c.shared.smb != nil {
+		return c.shared.reserveSMBSegment(files, size)
+	}
+	admit, err := c.PrepareFileRoom(size)
+	if err != nil {
+		return "", err
+	}
 	var lease string
-	err := files.WithAllocation(func(accounted, unwritten int64, candidates FileCandidates) error {
-		if err := c.MakeFileRoom(accounted, unwritten, size, candidates); err != nil {
+	allocCtx, cancel := c.allocationContext()
+	defer cancel()
+	err = files.WithAllocation(allocCtx, func(accounted, unwritten int64, candidates FileCandidates) error {
+		if err := admit(false, accounted, unwritten, size, candidates); err != nil {
 			return err
 		}
 		if c.shared == nil {
 			c.mu.Lock()
 			c.segmentReserved += size
+			c.fileAccounted -= size // admitted as a segment, not a file
+			c.publishRoomLocked()
 			c.mu.Unlock()
 			return nil
 		}
@@ -289,8 +378,10 @@ func (c *Cache) reserveSegment(files FilePool, size int64) (string, error) {
 		lease = randomName()
 		ctx, cancel := s.context()
 		defer cancel()
-		_, err := s.db.ExecContext(ctx, `INSERT INTO segcache_writes(id,bytes,expires) VALUES(?,?,`+s.nowSQL()+`+600)`, lease, size)
-		return err
+		return s.tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO segcache_writes(id,bytes,expires) VALUES(?,?,`+s.nowSQL()+`+600)`, lease, size)
+			return err
+		})
 	})
 	return lease, err
 }
@@ -299,6 +390,7 @@ func (c *Cache) endReservation(lease string, size int64) {
 	if c.shared == nil {
 		c.mu.Lock()
 		c.segmentReserved -= size
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return
 	}

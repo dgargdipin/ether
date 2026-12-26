@@ -90,9 +90,9 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{}, core.ErrNotFound
 	}
 
-	h := &versionHandles{db: b.deps.DB, broker: b, protocol: s.public.Protocol}
+	h := b.versionHandles(s.public.Protocol)
 	scope := frontend.VersionScope{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Caps: caps}
-	item, targetSelector, err := h.resolveRecord(ctx, scope, versionHandle)
+	item, targetSelector, err := h.resolveItemVersion(ctx, scope, s.public.Item, versionHandle, false)
 	if errors.Is(err, core.ErrNotFound) {
 		if parent, _, lerr := h.lookupRow(ctx, scope, versionHandle); lerr == nil && parent == s.public.Item {
 			return frontend.PlayPlan{}, core.ErrVersionUnavailable
@@ -108,7 +108,8 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	var chosen *core.ReleaseVariant
 	if isPlugin {
 		if b.deps.KindVersions != nil {
-			if variants, verr := b.deps.KindVersions(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Item); verr == nil {
+			vctx := core.WithKindStereoPolicy(core.WithLiveApp(ctx, string(s.public.Protocol)), core.KindStereoPolicy{Client: caps})
+			if variants, verr := b.deps.KindVersions(vctx, viewer, s.public.Item); verr == nil {
 				for j := range variants {
 					if variants[j].ID == targetSelector || variants[j].Release.ID == targetSelector {
 						chosen = &variants[j]
@@ -148,11 +149,12 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	opts := s.versionAdmission.opts
 	opts.AudioStream, opts.SubtitleStream = -1, -1
 	planReq := frontend.PlanRequest{
-		Protocol: s.public.Protocol,
-		Viewer:   viewer,
-		Device:   s.public.Device,
-		Item:     s.public.Item,
-		Caps:     caps,
+		Protocol:          s.public.Protocol,
+		Viewer:            viewer,
+		Device:            s.public.Device,
+		Item:              s.public.Item,
+		Caps:              caps,
+		VelaClientOpening: s.public.Protocol == "vela" && opts.DirectStream,
 		Intent: frontend.PlayIntent{
 			Options:          opts,
 			Position:         position,
@@ -163,16 +165,17 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		},
 	}
 	if !core.IsAutoVersionSelector(targetSelector) {
+		clearSDRViewport(&planReq.Intent.Options)
 		if _, err := b.checkReplacementVersionDelivery(planReq, offered, s.clientCap, sessionID); err != nil {
 			return frontend.PlayPlan{}, err
 		}
 	}
 	if !isPlugin && isAuto && !entry.Requested.AudioSet && !s.manualSubtitle {
-		ctx = b.withSourceDecision(ctx, planReq)
+		ctx = b.withSourceDecision(ctx, planReq, title)
 	}
 	originalCopy := conversionForbidden && planReq.Protocol == "vela" && opts.DirectPlay && planReq.Intent.OriginalPlayback.Valid()
 	if originalCopy {
-		ctx = b.withOriginalSource(ctx, planReq)
+		ctx = b.withOriginalSource(ctx, planReq, title)
 	}
 
 	var previous *core.PlaySession
@@ -344,6 +347,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	// A carried rule choice can still be dropped by normal admission.
 	planReq.Intent.SubtitleSet = manualSubtitle
 	sourceChosenAt := b.deps.Now()
+	b.clearRememberedSDRViewport(ctx, &planReq.Intent.Options, ps.Resolution, title, viewer.ID)
 	dec, originalChoice, err := b.admitWithClientCap(ps, &planReq, s.clientCap, func(source *core.PlaySession, req *frontend.PlanRequest) (core.Decision, error) {
 		return b.admitPlanReplacement(source, req, sessionID)
 	})
@@ -458,6 +462,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	oldHold := live.trickplay
 	stopOld := false
 	if !sameSource {
+		live.startupRetryFailure = nil
 		b.transferPlanSourceLocked(ps.ID)
 		stopOld = b.releaseSessionSourceLocked(oldPlayID)
 		live.trickplay = nil
@@ -527,7 +532,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	}
 
 	direct, remux, transcoding := b.planAlternatives(ps, planReq)
-	hls, hlsContainer := b.hlsPlanOutput(ps, planReq, dec)
+	hls, hlsContainer, hlsEncode := b.hlsPlanDelivery(ps, planReq, dec)
 	httpOK, httpContainer := b.httpPlanOutput(ps, planReq, dec)
 	var autoReason core.AutoSelectionReason
 	if a.Protocol == "vela" && !pinned && ps.Resolution != nil && (isAuto || ps.Resolution.AutoSelectionReason == core.AutoSourceBelow4K) {
@@ -547,6 +552,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		VideoTranscodingOff:   b.videoOff(planReq.Caps),
 		HLS:                   hls,
 		HLSContainer:          hlsContainer,
+		HLSEncodesVideo:       hlsEncode,
 		HTTP:                  httpOK,
 		HTTPContainer:         httpContainer,
 		ETag:                  etag,
@@ -606,7 +612,7 @@ type versionEncoderRetirer interface {
 }
 
 func (b *Broker) retireVersionPrimary(ctx context.Context, id string) error {
-	if remote, ok := b.deps.DistributedHLS.(versionEncoderRetirer); ok {
+	if remote, ok := b.deps.DistributedHLS.(versionEncoderRetirer); ok && ownsDistributed(b.deps.DistributedHLS, id) {
 		if err := remote.RetireForVersionSwitch(ctx, id); err != nil {
 			return err
 		}
@@ -616,7 +622,7 @@ func (b *Broker) retireVersionPrimary(ctx context.Context, id string) error {
 		}
 		return nil
 	}
-	if remote := b.deps.DistributedHLS; remote != nil && remote.Allocated(id) {
+	if remote := b.deps.DistributedHLS; ownsDistributed(remote, id) {
 		// The coordinator seals delivery with its own bounded control call.
 		remote.Stop(id)
 	}
@@ -689,7 +695,7 @@ func admittedAutoReason(res *core.Resolution) core.AutoSelectionReason {
 
 func exactVersionOpenError(err error) error {
 	switch {
-	case errors.Is(err, core.ErrVersionUnavailable), errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow),
+	case errors.Is(err, core.ErrLocalRootOffline), errors.Is(err, core.ErrVersionUnavailable), errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow),
 		errors.Is(err, core.ErrDownloadQueued), errors.Is(err, core.ErrDownloadRefused), errors.Is(err, core.ErrDownloadLimit),
 		errors.Is(err, core.ErrReleaseIdentity):
 		return err

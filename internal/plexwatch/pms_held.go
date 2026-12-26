@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"sort"
@@ -42,13 +43,14 @@ type HeldShow struct {
 // Media Servers with "Step aside for titles on this server" enabled. Request
 // paths consult this snapshot in O(1) without touching the database or PMS.
 type HeldSnapshot struct {
-	Rev          uint64
-	Movies       map[core.RatingKey]struct{}
-	Episodes     map[core.RatingKey]struct{}
-	Shows        map[core.RatingKey]HeldShow
-	EpisodeShows map[core.RatingKey]core.RatingKey
-	ShowCopies   map[core.RatingKey]map[int64]core.StepAsideShowCopy
-	ShowKeys     []core.RatingKey
+	Rev               uint64
+	Movies            map[core.RatingKey]struct{}
+	Episodes          map[core.RatingKey]struct{}
+	Shows             map[core.RatingKey]HeldShow
+	EpisodeShows      map[core.RatingKey]core.RatingKey
+	ShowCopies        map[core.RatingKey]map[int64]core.StepAsideShowCopy
+	ShowKeys          []core.RatingKey
+	activeInventories map[int64]int64
 }
 
 // Empty reports whether no step-aside server currently holds any matched title.
@@ -89,16 +91,6 @@ func (s *Servers) Held() *HeldSnapshot {
 		return nil
 	}
 	return s.held.Load()
-}
-
-// HeldGeneration returns a monotonic revision that advances whenever the
-// step-aside title set changes, or 0 when no step-aside titles are active.
-func (s *Servers) HeldGeneration() uint64 {
-	h := s.Held()
-	if h.Empty() {
-		return 0
-	}
-	return h.Rev
 }
 
 // SetStepAside turns "Step aside for titles on this server" on or off. Turning
@@ -256,6 +248,18 @@ func (s *Servers) runHeldPassWithCap(ctx context.Context, serverID int64, limit 
 	sections, err := client.sections(ctx, token)
 	if err != nil {
 		return false, err
+	}
+	// A successful library request restores the kept inventory even if
+	// matching takes several more passes.
+	now := s.now().Unix()
+	contact, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms
+		SET unreachable_since=0, checked_at=?, problem=''
+		WHERE id=? AND token=? AND base_url=? AND unreachable_since<>0`, now, serverID, srv.token, srv.baseURL)
+	if err != nil {
+		return false, err
+	}
+	if n, err := contact.RowsAffected(); err == nil && n != 0 {
+		s.RefreshHeldReachability(ctx)
 	}
 	held := make(map[core.RatingKey]pmsHeldRow)
 	matchedShows := make(map[core.RatingKey]struct{})
@@ -423,6 +427,9 @@ func (s *Servers) runHeldPassWithCap(ctx context.Context, serverID int64, limit 
 			return false, err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE plexwatch_pms SET held_inventory_rev=held_inventory_rev+1 WHERE id=?`, serverID); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
@@ -525,16 +532,21 @@ func (s *Servers) matchHeldMetadata(ctx context.Context, p *pmsPair, md pmsMetad
 		}
 		return key, nil
 	}
-	if cached && item.identity == identity {
-		if item.ratingKey > 0 && s.heldYearAgrees(ctx, md, item.ratingKey) {
-			return item.ratingKey, nil
-		}
-		if item.ratingKey == 0 && s.now().Sub(time.Unix(item.checkedAt, 0)) < pmsNoMatchRetry {
-			return 0, nil
-		}
+	current := cached && item.identity == identity
+	if current && item.ratingKey > 0 && s.heldYearAgrees(ctx, md, item.ratingKey) {
+		return item.ratingKey, nil
 	}
-	// A local TMDB match never uses the external lookup budget.
-	if key := s.localHeldKey(ctx, md); key != 0 {
+	recentMiss := current && item.ratingKey == 0 && s.now().Sub(time.Unix(item.checkedAt, 0)) < pmsNoMatchRetry
+	if recentMiss && md.Type != "movie" {
+		return 0, nil
+	}
+	// Catalogue IDs can arrive after a local folder import. Recheck local
+	// identities independently of the backoff for remote lookups.
+	key, err := s.localHeldKey(ctx, md)
+	if err != nil {
+		return 0, err
+	}
+	if key != 0 {
 		s.cacheHeldItem(p, pmsKey, key, identity)
 		return key, nil
 	}
@@ -545,9 +557,36 @@ func (s *Servers) matchHeldMetadata(ctx context.Context, p *pmsPair, md pmsMetad
 			return key, nil
 		}
 	}
-	key, _, err := s.keyFromMetadataIDs(ctx, p, md)
-	if err != nil {
-		return 0, err
+	if recentMiss {
+		return 0, nil
+	}
+	if md.Type == "movie" && len(pmsIDs(md)) == 0 && strings.HasPrefix(md.GUID, "plex://movie/") && p.client != nil {
+		// Some PMS list responses omit the external GUIDs even when its
+		// item detail has them. Charge that lookup to the scan budget.
+		if p.heldLookupsRemaining == 0 {
+			return 0, errHeldLookupDeferred
+		}
+		p.heldLookupsRemaining--
+		detail, err := p.client.metadata(ctx, p.serverToken, pmsKey)
+		if err != nil && !isNotFound(err) {
+			return 0, err
+		}
+		if err == nil && int64(detail.RatingKey) == pmsKey && detail.Type == md.Type && detail.GUID == md.GUID {
+			md.GUIDs = detail.GUIDs
+			if md.Year == 0 {
+				md.Year = detail.Year
+			}
+		}
+		key, err = s.localHeldKey(ctx, md)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if key == 0 && (md.Type != "movie" || len(pmsIDs(md)) > 0) {
+		key, _, err = s.keyFromMetadataIDs(ctx, p, md)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if key != 0 && !s.heldYearAgrees(ctx, md, key) {
 		key = 0
@@ -561,6 +600,9 @@ func (s *Servers) matchHeldMetadata(ctx context.Context, p *pmsPair, md pmsMetad
 func heldIdentity(md pmsMetadata, parent core.RatingKey, parentIdentity string) string {
 	hash := sha256.New()
 	fmt.Fprintf(hash, "%q/%d/%q", md.Type, md.Year, md.GUID)
+	if md.Type == "movie" {
+		fmt.Fprint(hash, "/movie-provider-ids-v2")
+	}
 	for _, id := range pmsIDs(md) {
 		fmt.Fprintf(hash, "/%q/%q", id.source, id.value)
 	}
@@ -570,30 +612,39 @@ func heldIdentity(md pmsMetadata, parent core.RatingKey, parentIdentity string) 
 	return string(hash.Sum(nil))
 }
 
-// localHeldKey matches a movie or show by a TMDB id the catalogue stores,
-// reading only the local database.
-func (s *Servers) localHeldKey(ctx context.Context, md pmsMetadata) core.RatingKey {
-	stored, ok := s.catalog.(storedTitleCatalog)
-	if !ok || (md.Type != "movie" && md.Type != "show") {
-		return 0
+// localHeldKey matches stored provider IDs without using the external lookup budget.
+func (s *Servers) localHeldKey(ctx context.Context, md pmsMetadata) (core.RatingKey, error) {
+	if md.Type != "movie" && md.Type != "show" {
+		return 0, nil
 	}
+	typ := core.MediaType(md.Type)
+	index, indexed := s.catalog.(heldProviderIndex)
 	for _, id := range pmsIDs(md) {
-		if id.source != "tmdb" {
+		if id.source == "tmdb" {
+			n, err := strconv.ParseInt(id.value, 10, 64)
+			if err != nil || n <= 0 {
+				continue
+			}
+			key := core.MovieKey(n)
+			if typ == core.TypeShow {
+				key = core.ShowKey(n)
+			}
+			if key.TMDB() == n && s.heldYearAgrees(ctx, md, key) {
+				return key, nil
+			}
+		}
+		if !indexed || typ != core.TypeMovie {
 			continue
 		}
-		n, err := strconv.ParseInt(id.value, 10, 64)
-		if err != nil || n <= 0 {
-			continue
+		keys, err := index.KeysByProviderID(ctx, id.source, id.value, []core.MediaType{typ})
+		if err != nil {
+			return 0, err
 		}
-		key, typ := core.MovieKey(n), core.TypeMovie
-		if md.Type == "show" {
-			key, typ = core.ShowKey(n), core.TypeShow
-		}
-		if st, err := stored.StoredTitle(ctx, key); err == nil && st != nil && !st.Adult && st.Type == typ && md.Year > 0 && st.Year > 0 && int(md.Year) >= st.Year-1 && int(md.Year) <= st.Year+1 {
-			return key
+		if len(keys) == 1 && s.heldYearAgrees(ctx, md, keys[0]) {
+			return keys[0], nil
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // cacheHeldItem records a match in memory and queues its plexwatch_pms_held_item
@@ -706,17 +757,44 @@ func (s *Servers) finishHeld(ctx context.Context, serverID, lease int64, interva
 			return e
 		}
 	}
-	if err == nil || serverProblem != "" {
-		if _, e := s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET problem=?,checked_at=CASE WHEN ?='' THEN ? ELSE checked_at END WHERE id=?`,
-			serverProblem, serverProblem, now.Unix(), serverID); e != nil {
-			return e
-		}
+	if err == nil || errors.Is(err, errHeldInventoryLimit) || serverProblem != "" {
+		return s.recordPMSContact(ctx, serverID, serverProblem, now.Unix())
 	}
 	return nil
 }
 
+func (s *Servers) recordPMSContact(ctx context.Context, id int64, problem string, now int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET problem=?,
+		checked_at=CASE WHEN ?='' THEN ? ELSE checked_at END,
+		unreachable_since=CASE
+			WHEN ?='' THEN 0
+			WHEN ? IN ('unreachable','server') AND unreachable_since=0 THEN ?
+			ELSE unreachable_since END
+		WHERE id=?`, problem, problem, now, problem, problem, now, id)
+	return err
+}
+
+// RefreshHeldReachability is called on the existing local index poll. It
+// reads only server rows unless eligible inventories change.
+func (s *Servers) RefreshHeldReachability(ctx context.Context) {
+	if err := s.loadHeldSnapshot(ctx, false); err != nil && ctx.Err() == nil {
+		s.log.Warn("read Plex step-aside reachability", "error", err)
+	}
+}
+
 func (s *Servers) reloadHeldSnapshot(ctx context.Context) error {
+	return s.loadHeldSnapshot(ctx, true)
+}
+
+func (s *Servers) loadHeldSnapshot(ctx context.Context, force bool) error {
 	rev := s.heldRev.Add(1)
+	active, err := s.activeHeldInventories(ctx)
+	if err != nil {
+		return err
+	}
+	if current := s.held.Load(); !force && current != nil && maps.Equal(current.activeInventories, active) {
+		return nil
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT h.server_id,h.rating_key,COALESCE(a.show_key,h.show_key),COALESCE(a.season,h.season),COALESCE(a.episode,h.episode)
 		FROM plexwatch_pms_held h
 		LEFT JOIN catalog_allocated_child a ON a.key=h.rating_key
@@ -740,6 +818,9 @@ func (s *Servers) reloadHeldSnapshot(ctx context.Context) error {
 		var season, episode int
 		if err := rows.Scan(&server, &rk, &sk, &season, &episode); err != nil {
 			return err
+		}
+		if _, eligible := active[server]; !eligible {
+			continue
 		}
 		key := core.RatingKey(rk)
 		switch key.Kind() {
@@ -804,7 +885,7 @@ func (s *Servers) reloadHeldSnapshot(ctx context.Context) error {
 		return nil
 	}
 	if len(movies) == 0 && len(episodes) == 0 && len(shows) == 0 {
-		s.held.Store(&HeldSnapshot{Rev: rev})
+		s.held.Store(&HeldSnapshot{Rev: rev, activeInventories: active})
 		return nil
 	}
 	showKeys := make([]core.RatingKey, 0, len(copies))
@@ -812,15 +893,34 @@ func (s *Servers) reloadHeldSnapshot(ctx context.Context) error {
 		showKeys = append(showKeys, show)
 	}
 	s.held.Store(&HeldSnapshot{
-		ShowKeys:     showKeys,
-		Rev:          rev,
-		Movies:       movies,
-		Episodes:     episodes,
-		Shows:        shows,
-		EpisodeShows: episodeShows,
-		ShowCopies:   copies,
+		ShowKeys:          showKeys,
+		activeInventories: active,
+		Rev:               rev,
+		Movies:            movies,
+		Episodes:          episodes,
+		Shows:             shows,
+		EpisodeShows:      episodeShows,
+		ShowCopies:        copies,
 	})
 	return nil
+}
+
+func (s *Servers) activeHeldInventories(ctx context.Context) (map[int64]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,held_inventory_rev FROM plexwatch_pms
+		WHERE step_aside<>0 AND (unreachable_since=0 OR unreachable_since>?)`, core.StepAsideOfflineCutoff(s.now()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	active := make(map[int64]int64)
+	for rows.Next() {
+		var id, revision int64
+		if err := rows.Scan(&id, &revision); err != nil {
+			return nil, err
+		}
+		active[id] = revision
+	}
+	return active, rows.Err()
 }
 
 var (

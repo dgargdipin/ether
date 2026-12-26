@@ -28,7 +28,7 @@ func TestEpisodeScopeSQLiteSeeksRequestedShows(t *testing.T) {
 
 	scope, args := episodeScope([]core.RatingKey{core.ShowKey(1), core.ShowKey(2)}, nil)
 	plan := explainPlanLines(t, ctx, c, scope+`SELECT e.key FROM scoped_episodes e`, args...)
-	if !strings.Contains(plan, "catalog_plex_show_order (show_key=? AND key<?)") {
+	if !strings.Contains(plan, "catalog_titles_children (show_key=?)") {
 		t.Fatalf("expected a show-key seek in the canonical branch:\n%s", plan)
 	}
 	if _, err := c.db.ExecContext(ctx, `ANALYZE`); err != nil {

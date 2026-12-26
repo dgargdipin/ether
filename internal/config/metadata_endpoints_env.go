@@ -17,6 +17,7 @@ import (
 const (
 	TMDBBaseURLEnv    = "ETHER_TMDB_BASE_URL"
 	TVDBBaseURLEnv    = "ETHER_TVDB_BASE_URL"
+	FanartBaseURLEnv  = "ETHER_FANART_BASE_URL"
 	MDBListBaseURLEnv = "ETHER_MDBLIST_BASE_URL"
 	CinemetaURLEnv    = "ETHER_CINEMETA_URL"
 )
@@ -43,6 +44,7 @@ type metadataEndpointSpec struct {
 var metadataEndpointSpecs = []metadataEndpointSpec{
 	{service: "tmdb", variable: TMDBBaseURLEnv},
 	{service: "tvdb", variable: TVDBBaseURLEnv},
+	{service: "fanart", variable: FanartBaseURLEnv},
 	{service: "mdblist", variable: MDBListBaseURLEnv},
 	{service: "cinemeta", variable: CinemetaURLEnv},
 }

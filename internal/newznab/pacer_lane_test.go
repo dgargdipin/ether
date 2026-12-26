@@ -185,7 +185,8 @@ func paceScenarios() []paceScenario {
 			promote()
 			return ctx, nil
 		}},
-		// The class is read once, when the request joins the queue.
+		// The class is read once, when the request joins the queue. This
+		// low-level request still needs Play to take over before reservation.
 		{name: "warm-up search promoted while queued", call: "request", refs: contended, ctx: speculativeWarmup},
 		{name: "next-episode probe", call: "search", refs: contended, ctx: paceCtx(func(ctx context.Context) context.Context {
 			return core.WithNextEpisodePreparation(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), 9, nil)
@@ -201,7 +202,7 @@ func paceScenarios() []paceScenario {
 			return core.WithNextEpisodePreparation(core.WithUnattendedSearch(ctx), 9, nil)
 		})},
 		{name: "attended detail", call: "search", fresh: true, refs: contended, ctx: purposeCtx(core.IndexerPurposeDetail)},
-		// An unattended detail search is cached-only; its caps fetch is sent.
+		// An unattended detail lookup may reuse caps, but cannot fetch them.
 		{name: "unattended detail caps", call: "caps", cold: true, refs: contended, ctx: paceCtx(func(ctx context.Context) context.Context {
 			return core.WithUnattendedSearch(core.WithIndexerPurpose(ctx, core.IndexerPurposeDetail))
 		})},
@@ -267,10 +268,9 @@ var paceTraces = map[string][]string{
 	},
 	"bare warm-up grab": {
 		"+0s sent /api t=caps purpose=caps",
-		"+1s sent /nzb purpose=playback",
-		"+1s done err=<nil>",
-		"+2s ref1 grab err=<nil>",
-		"+3s ref2 search err=<nil>",
+		"+0s done err=" + core.ErrForegroundOnly.Error(),
+		"+1s ref1 grab err=<nil>",
+		"+2s ref2 search err=<nil>",
 	},
 	"cold warm-up": {
 		"+0s sent /api t=caps purpose=caps",
@@ -282,8 +282,7 @@ var paceTraces = map[string][]string{
 		"+0s sent /api t=caps purpose=caps",
 		"+1s ref1 grab err=<nil>",
 		"+2s ref2 search err=<nil>",
-		"+3s sent /api t=movie purpose=warmup",
-		"+3s done err=<nil>",
+		"+3s done err=" + core.ErrForegroundOnly.Error(),
 	},
 	"promoted warm-up search": {
 		"+0s sent /api t=caps purpose=caps",
@@ -317,15 +316,13 @@ var paceTraces = map[string][]string{
 		"+0s sent /api t=caps purpose=caps",
 		"+1s ref1 grab err=<nil>",
 		"+2s ref2 search err=<nil>",
-		"+3s sent /api t=movie purpose=warmup",
-		"+3s done err=<nil>",
+		"+3s done err=" + core.ErrForegroundOnly.Error(),
 	},
 	"next-episode unattended": {
 		"+0s sent /api t=caps purpose=caps",
 		"+1s ref1 grab err=<nil>",
 		"+2s ref2 search err=<nil>",
-		"+3s sent /api t=movie purpose=other",
-		"+3s done err=<nil>",
+		"+3s done err=" + core.ErrForegroundOnly.Error(),
 	},
 	"attended detail": {
 		"+0s sent /api t=caps purpose=caps",
@@ -336,10 +333,9 @@ var paceTraces = map[string][]string{
 	},
 	"unattended detail caps": {
 		"+0s primer",
+		"+0s done err=" + core.ErrForegroundOnly.Error(),
 		"+1s ref1 grab err=<nil>",
 		"+2s ref2 search err=<nil>",
-		"+3s sent /api t=caps purpose=caps",
-		"+3s done err=<nil>",
 	},
 	"console search": {
 		"+0s sent /api t=caps purpose=caps",
@@ -505,25 +501,31 @@ func TestPaceClassForMatchesFrozenPredicate(t *testing.T) {
 // TestPaceSiteUnmarkedPlayCensus checks which pacer turns the pace site
 // counts as a Play no marker vouches for. A caps fetch's fallback request
 // is paced as caps, but it is the caller's work: a detail, availability,
-// feed or background caller's fetch adds no unmarked Play. A bare warm-up
-// tag is unmarked on both turns.
+// feed or background caller's fetch adds no unmarked Play. An untagged
+// caller is counted on both turns. A bare warm-up takes neither turn.
 func TestPaceSiteUnmarkedPlayCensus(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		ctx  func(context.Context) (context.Context, func())
-		want uint64
+		name     string
+		ctx      func(context.Context) (context.Context, func())
+		want     uint64
+		fallback bool
 	}{
-		{"detail", purposeCtx(core.IndexerPurposeDetail), 0},
-		{"availability", purposeCtx(core.IndexerPurposeAvailability), 0},
-		{"feed", purposeCtx(core.IndexerPurposeFeed), 0},
-		{"background", paceCtx(core.WithBackgroundAnalysis), 0},
-		{"playback", purposeCtx(core.IndexerPurposePlayback), 0},
-		{"bare warm-up", purposeCtx(core.IndexerPurposeWarmup), 2},
+		{"detail", purposeCtx(core.IndexerPurposeDetail), 0, true},
+		{"availability", purposeCtx(core.IndexerPurposeAvailability), 0, true},
+		{"feed", purposeCtx(core.IndexerPurposeFeed), 0, true},
+		{"background", paceCtx(core.WithBackgroundAnalysis), 0, true},
+		{"playback", purposeCtx(core.IndexerPurposePlayback), 0, true},
+		{"untagged", purposeCtx(""), 2, true},
+		{"bare warm-up", purposeCtx(core.IndexerPurposeWarmup), 0, false},
 	} {
 		before := lane.Unmarked(lane.SitePace)
 		trace := runPaceScenario(t, paceScenario{name: tc.name, call: "caps", cold: true, missing: true, ctx: tc.ctx})
-		if sent := slices.IndexFunc(trace, func(l string) bool { return strings.Contains(l, "/api/newznab") }); sent < 0 {
-			t.Fatalf("%s: caps did not fall back: %v", tc.name, trace)
+		if tc.fallback {
+			if sent := slices.IndexFunc(trace, func(l string) bool { return strings.Contains(l, "/api/newznab") }); sent < 0 {
+				t.Fatalf("%s: caps did not fall back: %v", tc.name, trace)
+			}
+		} else if want := []string{"+0s primer", "+0s done err=" + core.ErrForegroundOnly.Error()}; !slices.Equal(trace, want) {
+			t.Fatalf("%s: wanted a cold caps refusal with no traffic: %v", tc.name, trace)
 		}
 		if got := lane.Unmarked(lane.SitePace) - before; got != tc.want {
 			t.Errorf("%s caller: %d unmarked Play reports at the pace site, want %d", tc.name, got, tc.want)

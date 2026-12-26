@@ -117,7 +117,7 @@ func (a *Adapter) StartHLSOwned(ctx context.Context, r core.HLSRequest) (core.HL
 	if !validIdentity(assignment.Identity) || assignment.Identity.Session != r.SessionID || len(assignment.Grant) == 0 || len(assignment.Grant) > 4096 || !assignment.Expires.After(time.Now()) {
 		return nil, nil, errors.New("remotetranscode: invalid assignment")
 	}
-	start := Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: append([]core.KeyframePoint(nil), r.Info.Keyframes...), SoftSubtitleStream: r.SoftSubtitleStream, Protocol: r.Protocol, ReleaseID: r.ReleaseID, Identity: assignment.Identity, Grant: assignment.Grant, Expires: assignment.Expires, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, IndependentProof: r.RequireIndependentProof}
+	start := Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: append([]core.KeyframePoint(nil), r.Info.Keyframes...), SoftSubtitleStream: r.SoftSubtitleStream, Protocol: r.Protocol, ReleaseID: r.ReleaseID, Identity: assignment.Identity, Grant: assignment.Grant, Expires: assignment.Expires, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, JoinAudioFragments: r.JoinAudioFragments, IndependentProof: r.RequireIndependentProof}
 	b, err := json.Marshal(start)
 	if err != nil || len(b) > MaxMessage-1024 {
 		return nil, nil, ErrUnsupported
@@ -465,6 +465,11 @@ func (s *Session) serveRepresentation(w http.ResponseWriter, r *http.Request, m 
 			facts.Closed = true
 		}
 		facts.Trailers = len(response.Trailer) != 0
+		segment := m.Op == "media" || ((m.Op == "segment" || m.Op == "rung-segment") && m.Segment >= 0)
+		if segment && r.Method == http.MethodGet && r.Context().Err() == nil &&
+			facts.completeStartupSegment(response.Header) {
+			core.NoteStartupSegmentDelivered(r.Context())
+		}
 	}()
 	s.touch()
 	// Preserve representation headers and retry guidance from the worker.
@@ -472,6 +477,9 @@ func (s *Session) serveRepresentation(w http.ResponseWriter, r *http.Request, m 
 		if v := response.Header.Values(h); len(v) > 0 {
 			w.Header()[h] = v
 		}
+	}
+	if paced := response.Header.Get(core.EncoderPacedHeader); paced == "0" || paced == "1" {
+		w.Header().Set(core.EncoderPacedHeader, paced)
 	}
 	w.WriteHeader(response.StatusCode)
 	// Track client output at this controller too; worker input reads and

@@ -156,7 +156,7 @@ export default function Activity() {
       tabs={tabs.map((tab) => (tab.key === "now" && live ? { ...tab, count: live } : tab))}
       active={tab}
       tabHref={(key) => `/activity/${key}${year ? `?year=${year}` : ""}`}
-      status={
+      notices={
         tab === "now" ? (
           <div className="space-y-2 empty:hidden">
             {transcoder.data?.playbackError || transcoder.data?.notice ? (
@@ -184,7 +184,7 @@ export default function Activity() {
           </div>
         ) : null
       }
-      tabActions={
+      actions={
         tab === "now" ? (
           <>
             <ProtocolFilter streams={sessions.data ?? []} value={protocol} onChange={setProtocol} />
@@ -215,9 +215,9 @@ export default function Activity() {
           {tab === "history" ? (
             <PlayHistory
               toolbar={
-                <div className="-mx-1 flex flex-nowrap items-center gap-2 overflow-x-auto px-1 py-1">
+                <div className="-mx-1 flex flex-wrap items-center gap-2 px-1 py-1 md:flex-nowrap md:overflow-x-auto">
                   <ActivitySearch
-                    className="min-w-40 max-w-72 flex-[1_1_12rem]"
+                    className="w-full min-w-0 sm:min-w-40 md:max-w-72 md:flex-[1_1_12rem]"
                     label={t("Search play history")}
                     placeholder={t("Search plays")}
                     draftRef={searchDraft}
@@ -231,6 +231,11 @@ export default function Activity() {
                   />
                 </div>
               }
+              filter={filter}
+              onFilterChange={changeFilter}
+              viewers={viewers.data ?? []}
+              years={years}
+              searchDraft={searchDraft}
               history={history.data?.rows}
               query={historySearch}
               totals={history.data?.totals}

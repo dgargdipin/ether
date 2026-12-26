@@ -1108,6 +1108,36 @@ const sharedDatabaseFolderFixture: Fixture = {
   timeline: [{ ago: MIN, kind: "occurrence", text: "Ether's database is on a shared folder" }],
 };
 
+export const windowsMappedCacheError =
+  "Ether runs as a Windows service and can't see mapped drives. Use the network path, such as \\\\nas\\share\\folder.";
+
+const cacheFallbackFixture: Fixture = {
+  id: "prb_cache_folder_unavailable",
+  type: "cache.folder_unavailable",
+  severity: "warning",
+  status: "open",
+  headline: "Ether couldn't open the cache folder",
+  headlineKey: "problems.cache.folder_unavailable.headline",
+  subject: { kind: "cache", id: "cache-folder-standalone", name: "Z:\\" },
+  occurrences: 1,
+  firstAgo: MIN,
+  lastAgo: MIN,
+  summary: `Ether is using its default cache folder because it couldn't open Z:\\. ${windowsMappedCacheError}`,
+  summaryKey: "problems.cache.folder_unavailable.summary",
+  summaryParams: { name: "Z:\\", reason: windowsMappedCacheError },
+  alreadyDone: [],
+  fixes: [
+    {
+      kind: "link",
+      href: "/cache",
+      label: "Open Cache settings",
+      labelKey: "problems.cache.folder_unavailable.fix.settings",
+    },
+  ],
+  affectedDetail: { viewers: [], devices: [], titles: [] },
+  timeline: [{ ago: MIN, kind: "occurrence", text: windowsMappedCacheError }],
+};
+
 export function createProblemsMock(
   opts: {
     empty?: boolean;
@@ -1115,6 +1145,7 @@ export function createProblemsMock(
     consolidated?: boolean;
     sourceCooldown?: boolean;
     sharedDatabaseFolder?: boolean;
+    cacheFolderFallback?: boolean;
     viewerReports?: boolean;
   } = {},
 ) {
@@ -1123,6 +1154,7 @@ export function createProblemsMock(
   // Short references number problems by when they first happened.
   const fixtures = [
     ...FIXTURES,
+    ...(opts.cacheFolderFallback ? [cacheFallbackFixture] : []),
     ...(opts.sharedDatabaseFolder ? [sharedDatabaseFolderFixture] : []),
     ...(opts.sourceCooldown ? [sourceCooldownFixture] : []),
     ...(opts.viewerReports ? [viewerReportFixture] : []),
@@ -1165,13 +1197,11 @@ export function createProblemsMock(
     if (seg[0] === "support") return support(method, seg, body);
     if (seg[0] !== "problems") return null;
     const route = `${method} ${seg.length}`;
-    if (route === "GET 1") {
-      const status = q.get("status") || "open";
+    // The list's filters, shared by Resolve all so it clears what is shown.
+    const filtered = (status: string) => {
       const text = (q.get("q") ?? "").trim().toLowerCase();
       const ref = /^p-?(\d+)$/.exec(text)?.[1];
       const type = q.get("type") ?? "";
-      const limit = Math.min(Number(q.get("limit")) || 50, 200);
-      const offset = Number(q.get("cursor") ?? 0) || 0;
       const matching = [...problems.values()]
         .filter((p) => (status === "open" ? p.status === "open" : p.status !== "open"))
         .filter((p) => !type || p.type === type)
@@ -1186,10 +1216,28 @@ export function createProblemsMock(
         .sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
       const severity = q.get("severity");
       const area = q.get("area");
-      const areas = [...new Set(matching.map((p) => problemArea(p.type)))];
       const items = matching.filter(
         (p) => (!severity || p.severity === severity) && (!area || problemArea(p.type) === area),
       );
+      return { matching, items };
+    };
+    if (route === "POST 2" && seg[1] === "resolve-all") {
+      const ids = (body as { ids?: unknown } | undefined)?.ids;
+      const selected = Array.isArray(ids) ? new Set(ids) : undefined;
+      const items = filtered("open").items.filter((p) => !selected || selected.has(p.id));
+      for (const p of items) {
+        p.status = "resolved";
+        p.resolvedAt = stamp();
+        note(p, "action", "Marked fixed");
+      }
+      return { status: 200, body: { resolved: items.length } };
+    }
+    if (route === "GET 1") {
+      const status = q.get("status") || "open";
+      const limit = Math.min(Number(q.get("limit")) || 50, 200);
+      const offset = Number(q.get("cursor") ?? 0) || 0;
+      const { matching, items } = filtered(status);
+      const areas = [...new Set(matching.map((p) => problemArea(p.type)))];
       const page = items.slice(offset, offset + limit).map(summaryOf);
       return {
         status: 200,

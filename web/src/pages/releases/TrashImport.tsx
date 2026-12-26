@@ -35,7 +35,7 @@ import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { useLocale } from "../../i18n/react";
 import { api, ApiError, errorMessage, isAbort } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 import { itemName } from "../../lib/qualityRanking";
 import {
   appForMedia,
@@ -245,7 +245,7 @@ function PickList({
             role="radio"
             aria-checked={on}
             onClick={() => onPick(p.id)}
-            className={`flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ${
+            className={`flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors max-md:min-h-11 ${
               on ? "border-primary/50 bg-primary/5" : "border-border hover:border-border-strong"
             }`}
           >
@@ -660,7 +660,7 @@ export function TrashImport({
     <button
       type="button"
       onClick={goStart}
-      className="inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg"
+      className="inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg max-md:min-h-10"
     >
       <ChevronLeft size={15} /> {t("Start from")}
     </button>
@@ -733,7 +733,7 @@ export function TrashImport({
               clearPreview();
               setStep("paste");
             }}
-            className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline"
+            className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline max-md:min-h-10"
           >
             <Upload size={14} /> {t("Paste or upload a profile file")}
           </button>
@@ -744,7 +744,7 @@ export function TrashImport({
         <div className="space-y-4">
           {backButton}
           <SettingsSection title={t("Ether preset")}>
-            <div className="px-5 py-3">
+            <div className="px-4 py-3 sm:px-5">
               {presetsQuery.loading ? (
                 <LoadingInline label={t("Loading presets…")} />
               ) : presetsQuery.error ? (
@@ -845,7 +845,7 @@ export function TrashImport({
                 <SearchSelect
                   {...searchSelectLabels()}
                   ariaLabel={t("Database")}
-                  className="w-64"
+                  className="w-full sm:w-64"
                   value={
                     dbFormMode === "add"
                       ? "__add"
@@ -908,7 +908,7 @@ export function TrashImport({
                   control={
                     <Input
                       aria-label={t("Branch")}
-                      className="w-32"
+                      className="w-full sm:w-32"
                       placeholder="v2"
                       value={branchInput}
                       onChange={(e) => {
@@ -925,7 +925,7 @@ export function TrashImport({
                     dbCheckError ? <span className="text-danger">{dbCheckError}</span> : undefined
                   }
                   control={
-                    <span className="inline-flex items-center gap-3">
+                    <span className="inline-flex flex-wrap items-center gap-3">
                       {dbCheckedCount != null ? (
                         <span className="inline-flex items-center gap-1 text-sm text-success">
                           <Check size={14} />{" "}
@@ -946,7 +946,7 @@ export function TrashImport({
               </>
             ) : null}
             {dbFormMode === "manage" ? (
-              <div className="divide-y divide-border px-5 py-1">
+              <div className="divide-y divide-border px-4 py-1 sm:px-5">
                 {databases.map((db) => (
                   <div key={db.id} className="flex items-center justify-between gap-3 py-2.5">
                     <div className="min-w-0">
@@ -1007,7 +1007,7 @@ export function TrashImport({
                   />
                 }
               />
-              <div className="space-y-2 px-5 py-3">
+              <div className="space-y-2 px-4 py-3 sm:px-5">
                 {profiles.loading && list.length === 0 ? (
                   <LoadingInline label={t("Loading profiles…")} />
                 ) : profiles.error ? (
@@ -1039,7 +1039,7 @@ export function TrashImport({
                     href={chosen.url}
                     target="_blank"
                     rel="noreferrer noopener"
-                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline max-md:min-h-10"
                   >
                     {t("Read the guide")} <ExternalLink size={12} />
                   </a>
@@ -1072,7 +1072,7 @@ export function TrashImport({
                 />
               }
             />
-            <div className="space-y-2 px-5 py-3">
+            <div className="space-y-2 px-4 py-3 sm:px-5">
               {profiles.loading && list.length === 0 ? (
                 <LoadingInline label={t("Loading profiles…")} />
               ) : profiles.error ? (
@@ -1099,7 +1099,7 @@ export function TrashImport({
                   href={chosen.url}
                   target="_blank"
                   rel="noreferrer noopener"
-                  className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                  className="inline-flex items-center gap-1 text-xs text-primary hover:underline max-md:min-h-10"
                 >
                   {t("Read the guide")} <ExternalLink size={12} />
                 </a>
@@ -1228,6 +1228,7 @@ function ImportPreview({
   keepInSync: boolean;
   onKeepInSync: (v: boolean) => void;
 }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const p = plan.profile;
   const counts = plan.formats.reduce<Record<string, number>>((acc, f) => {
     acc[f.status] = (acc[f.status] ?? 0) + 1;
@@ -1321,41 +1322,69 @@ function ImportPreview({
         }
       >
         {plan.formats.length ? (
-          <div className="max-h-80 overflow-auto rounded-lg border border-border">
-            <table className="w-full text-left text-sm" aria-label={t("Custom formats")}>
-              <thead className="sticky top-0 bg-bg-subtle text-xs text-fg-muted">
-                <tr>
-                  <th className="px-3 py-2 font-medium">{t("Format")}</th>
-                  <th className="px-3 py-2 text-right font-medium">{t("Score")}</th>
-                  <th className="px-3 py-2 font-medium">{t("Status")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {plan.formats.map((f) => (
-                  <tr className="border-t border-border align-top" key={f.id}>
-                    <td className="px-3 py-2">
-                      <span className="block text-fg">{f.name}</span>
-                      {f.reason ? (
-                        <span className="block text-xs text-fg-muted">{f.reason}</span>
-                      ) : null}
-                    </td>
-                    <td
-                      className={`px-3 py-2 text-right tabular-nums ${f.score < 0 ? "text-danger" : "text-fg"} ${
+          !isPhone ? (
+            <div className="max-h-80 overflow-auto rounded-lg border border-border">
+              <table className="w-full text-left text-sm" aria-label={t("Custom formats")}>
+                <thead className="sticky top-0 bg-bg-subtle text-xs text-fg-muted">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">{t("Format")}</th>
+                    <th className="px-3 py-2 text-right font-medium">{t("Score")}</th>
+                    <th className="px-3 py-2 font-medium">{t("Status")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {plan.formats.map((f) => (
+                    <tr className="border-t border-border align-top" key={f.id}>
+                      <td className="px-3 py-2">
+                        <span className="block text-fg">{f.name}</span>
+                        {f.reason ? (
+                          <span className="block text-xs text-fg-muted">{f.reason}</span>
+                        ) : null}
+                      </td>
+                      <td
+                        className={`px-3 py-2 text-right tabular-nums ${f.score < 0 ? "text-danger" : "text-fg"} ${
+                          f.status === "unsupported" || f.status === "missing"
+                            ? "line-through opacity-60"
+                            : ""
+                        }`}
+                      >
+                        {signed(f.score)}
+                      </td>
+                      <td className="px-3 py-2">
+                        <Badge variant={STATUS[f.status].variant}>{STATUS[f.status].label}</Badge>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <ul
+              className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface"
+              aria-label={t("Custom formats")}
+            >
+              {plan.formats.map((f) => (
+                <li key={f.id} className="space-y-1.5 px-3 py-2.5 text-sm">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="min-w-0 font-medium text-fg">{f.name}</span>
+                    <span
+                      className={`shrink-0 tabular-nums ${f.score < 0 ? "text-danger" : "text-fg"} ${
                         f.status === "unsupported" || f.status === "missing"
                           ? "line-through opacity-60"
                           : ""
                       }`}
                     >
                       {signed(f.score)}
-                    </td>
-                    <td className="px-3 py-2">
-                      <Badge variant={STATUS[f.status].variant}>{STATUS[f.status].label}</Badge>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </span>
+                  </div>
+                  {f.reason ? <p className="text-xs text-fg-muted">{f.reason}</p> : null}
+                  <div>
+                    <Badge variant={STATUS[f.status].variant}>{STATUS[f.status].label}</Badge>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )
         ) : null}
       </SettingsSection>
 

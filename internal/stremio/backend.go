@@ -179,7 +179,8 @@ func (s *Service) Test(ctx context.Context, cfg config.Indexer) error {
 // mapped anime database id, plus bounded release aliases); a season-level
 // request (Episode 0) asks for the season's first episode and keeps
 // whole-season packs. Titles the addon cannot be asked about, and
-// show-level requests, have no answer.
+// show-level requests, have no answer. A title the addon could not be
+// asked about only because its manifest cannot be read is an error.
 func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve func(context.Context, string) error) ([]core.Release, error) {
 	switch req.Type {
 	case core.TypeMovie:
@@ -190,7 +191,17 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 	default:
 		return nil, nil
 	}
-	looks := b.lookupIDs(ctx, req)
+	looks, err := b.lookupIDs(ctx, req)
+	if err != nil {
+		if rl := rateLimited(err); rl != nil {
+			return nil, rl
+		}
+		if ctx.Err() == nil {
+			core.NoteSearchIncomplete(ctx)
+			slog.Default().Warn("stremio: manifest not read, title not asked", "host", b.base.Host, "err", err)
+		}
+		return nil, err
+	}
 	if len(looks) == 0 {
 		return nil, nil
 	}
@@ -216,10 +227,19 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 			return nil, err
 		}
 		var answer StreamAnswer
-		if err := getJSON(ctx, b.client, b.base, "/stream/"+look.kind+"/"+url.PathEscape(look.id)+".json", maxStreams, &answer); err != nil {
+		err := getJSON(ctx, b.client, b.base, "/stream/"+look.kind+"/"+url.PathEscape(look.id)+".json", maxStreams, &answer)
+		if core.KeepWork(ctx) {
+			outcome := err
 			var he *httpError
-			if errors.As(err, &he) && (he.status == http.StatusTooManyRequests || he.status == http.StatusServiceUnavailable && he.retry != "") {
-				rl := &newznab.RateLimitError{RetryAfter: he.retry, Err: err}
+			if errors.As(err, &he) && he.status >= 500 && !(he.status == http.StatusServiceUnavailable && he.retry != "") {
+				outcome = errors.Join(core.ErrSourceUnavailable, err)
+			}
+			if settle := newznab.FinishBackendLookup(ctx, outcome); settle != nil {
+				return nil, errors.Join(err, settle)
+			}
+		}
+		if err != nil {
+			if rl := rateLimited(err); rl != nil {
 				if succeeded > 0 {
 					incomplete = true
 					if firstErr == nil {
@@ -272,6 +292,16 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 	return merged, nil
 }
 
+// rateLimited is err as a rate limit when the addon asked Ether to wait,
+// else nil.
+func rateLimited(err error) *newznab.RateLimitError {
+	var he *httpError
+	if errors.As(err, &he) && (he.status == http.StatusTooManyRequests || he.status == http.StatusServiceUnavailable && he.retry != "") {
+		return &newznab.RateLimitError{RetryAfter: he.retry, Err: err}
+	}
+	return nil
+}
+
 // logSkipped warns about skipped streams (no usable torrent, NZB or HTTP
 // link, or conflicting hashes) at most once per skipWarnInterval per
 // Backend; later searches inside the window are demoted to Debug. Only
@@ -295,10 +325,9 @@ func (b *Backend) logSkipped(skippedNoHash, skippedAmbiguous int) {
 	slog.Default().Warn("stremio: streams skipped without a usable torrent, NZB or HTTP link", "host", b.base.Host, "skippedNoHash", skippedNoHash, "skippedAmbiguous", skippedAmbiguous)
 }
 
-// currentManifest is the addon's manifest, fetched at most hourly; nil
-// when it cannot be read (the stream request itself is then the
-// authority, asked by IMDb id).
-func (b *Backend) currentManifest(ctx context.Context) *Manifest {
+// currentManifest is the addon's manifest, fetched at most hourly. One
+// that cannot be refreshed stays in use; the error is why there is none.
+func (b *Backend) currentManifest(ctx context.Context) (*Manifest, error) {
 	b.mu.Lock()
 	m, at := b.manifest, b.manifestAt
 	b.mu.Unlock()
@@ -307,14 +336,27 @@ func (b *Backend) currentManifest(ctx context.Context) *Manifest {
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := getJSON(mctx, b.client, b.base, "/manifest.json", maxManifest, &fetched)
 		cancel()
+		if err == nil && !fetched.Valid() && len(fetched.Resources) == 0 {
+			// Such as an error object. Some addons leave out their id, so
+			// resources alone are enough.
+			err = fmt.Errorf("stremio: %s did not answer with an addon manifest", b.base.Host)
+		}
 		if err != nil {
-			return m
+			if m != nil {
+				return m, nil
+			}
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				// Only the manifest's own time ran out. Reported as any
+				// other failed request, not as the search's deadline.
+				err = fmt.Errorf("stremio: %s: manifest request timed out", b.base.Host)
+			}
+			return nil, err
 		}
 		b.mu.Lock()
 		b.manifest, b.manifestAt, m = &fetched, b.now(), &fetched
 		b.mu.Unlock()
 	}
-	return m
+	return m, nil
 }
 
 // ResolveTorrent implements newznab.Backend. Every addon result already

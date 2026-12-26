@@ -147,12 +147,12 @@ func TestHostedSourceSearchPurpose(t *testing.T) {
 			return plugins.Response{Status: 200, Body: json.RawMessage(`{"streams":[]}`)}, nil
 		})
 	backend := env.addonBackend(rec, "purpose")
-	for _, purpose := range []string{core.IndexerPurposePlayback, core.IndexerPurposeDetail, core.IndexerPurposeWarmup, core.IndexerPurposeAvailability, "", core.IndexerPurposeConsole} {
+	for _, purpose := range []string{core.IndexerPurposePlayback, core.IndexerPurposeDetail, core.IndexerPurposeWarmup, core.IndexerPurposeAvailability, core.IndexerPurposeKeep, "", core.IndexerPurposeConsole} {
 		if _, err := backend.Search(core.WithIndexerPurpose(t.Context(), purpose), movieRequest(), abNoReserve); err != nil {
 			t.Fatal(err)
 		}
 	}
-	want := []string{"playback", "detail", "warmup", "availability", "", "unknown"}
+	want := []string{"playback", "detail", "warmup", "availability", "keep", "", "unknown"}
 	if !slices.Equal(received, want) {
 		t.Fatalf("search purposes = %q, want %q", received, want)
 	}
@@ -722,5 +722,94 @@ func TestAddonBackendPartialLookupFailureIsIncompleteAndNotCached(t *testing.T) 
 	}
 	if got := fake.asked(); len(got) != 2 {
 		t.Fatalf("expected 2 add-on calls (1 ok + 1 429), got %v", got)
+	}
+}
+func TestKeepSkipsTunnelBeforeReservation(t *testing.T) {
+	e := newStreamTestEnv(t)
+	called := false
+	rec := e.installSourcePlugin("community.example.skip", "Skip", "indexer", "", nil, func(context.Context, plugins.Request) (plugins.Response, error) {
+		called = true
+		return plugins.Response{Status: 200, Body: json.RawMessage(`{"streams":[]}`)}, nil
+	})
+	called = false
+	e.mgr.SetSidecarState(func(plugins.Record) (bool, bool) { return true, false })
+	reserved := false
+	b := e.addonBackend(rec, "skip")
+	rows, err := b.Search(core.WithKeptBackground(t.Context()), movieRequest(), func(context.Context, string) error { reserved = true; return nil })
+	if err != nil || len(rows) != 0 || called || reserved {
+		t.Fatal("tunnel search", called, reserved, err)
+	}
+	if rows, err = b.Search(core.WithExplicitPlay(t.Context()), movieRequest(), abNoReserve); err != nil || len(rows) != 0 || !called {
+		t.Fatal("Play", err)
+	}
+}
+
+func TestKeepSingleSearchPolicy(t *testing.T) {
+	e := newStreamTestEnv(t)
+	rec := e.installSourcePlugin("community.example.single", "Single", "indexer", "", map[string]any{"searchPerHour": 1}, nil)
+	b := e.addonBackend(rec, "single")
+	reserved := false
+	ctx, coverage := core.WithSearchCoverage(core.WithKeptBackground(t.Context()))
+	rows, err := b.Search(ctx, movieRequest(), func(context.Context, string) error { reserved = true; return nil })
+	// A policy refusal: nothing spent, Keep's pass complete, kind recorded.
+	if err != nil || len(rows) != 0 || reserved || !coverage.KeepPolicyOnly() || !slices.Equal(coverage.KeepCoverage(), []string{core.KeepCoverageSourceLimit}) {
+		t.Fatal("policy spent or incomplete", reserved, err, coverage.KeepCoverage())
+	}
+	if _, err = b.Search(core.WithExplicitPlay(t.Context()), movieRequest(), abNoReserve); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRefusedSearchKeepsIndexerBudget(t *testing.T) {
+	for _, order := range []string{"Keep first", "Play first", "indexer refusal"} {
+		t.Run(order, func(t *testing.T) {
+			e := newStreamTestEnv(t)
+			rec := e.installSourcePlugin("community.example.allowance", "Allowance", "indexer", "", map[string]any{"searchPerHour": 3}, func(context.Context, plugins.Request) (plugins.Response, error) {
+				return plugins.Response{Status: 200, Body: json.RawMessage(`{"streams":[]}`)}, nil
+			})
+			b := e.addonBackend(rec, "limited")
+			cfg := config.Indexer{Enabled: true, ID: "limited", Name: "limited", Kind: config.IndexerKindAddon, Plugin: rec.ID, DailyLimit: 100}
+			c := newznab.New(cfg, nil, newznab.Options{Backend: func(config.Indexer) (newznab.Backend, error) { return b, nil }})
+			play, keep := core.WithExplicitPlay(t.Context()), core.WithKeptBackground(t.Context())
+			req := movieRequest()
+			req.Fresh = true
+			ask := func(ctx context.Context) {
+				t.Helper()
+				if _, err := c.Search(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if order == "indexer refusal" {
+				if _, err := b.Search(keep, req, func(context.Context, string) error { return core.ErrBudgetExhausted }); !errors.Is(err, core.ErrBudgetExhausted) {
+					t.Fatal(err)
+				}
+				ask(keep)
+				return
+			}
+			if order == "Keep first" {
+				ask(keep)
+				ask(play)
+			} else {
+				for range 3 {
+					ask(play)
+				}
+			}
+			before, err := c.Remaining(t.Context())
+			if err != nil || before.HitsUsed == 0 {
+				t.Fatal(before, err)
+			}
+			for range 2 {
+				if _, err := c.Search(keep, req); !errors.Is(err, core.ErrBudgetExhausted) {
+					t.Fatal("expected allowance refusal", err)
+				}
+			}
+			after, err := c.Remaining(t.Context())
+			if err != nil || after.HitsUsed != before.HitsUsed || after.HitsRemaining != before.HitsRemaining {
+				t.Fatalf("refused hits: before %v after %v err %v", before, after, err)
+			}
+			if order == "Keep first" {
+				ask(play)
+			}
+		})
 	}
 }

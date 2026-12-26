@@ -88,6 +88,19 @@ func (w *lineWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+func (w *lineWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) == 0 {
+		return
+	}
+	line := string(w.buf)
+	w.buf = w.buf[:0]
+	if strings.TrimSpace(line) != "" {
+		w.fn(line)
+	}
+}
+
 // tailBuffer keeps the last n lines (ffmpeg stderr for error reports).
 type tailBuffer struct {
 	mu    sync.Mutex

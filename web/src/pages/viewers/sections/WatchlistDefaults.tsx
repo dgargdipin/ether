@@ -282,7 +282,7 @@ function PlexFriendsStatusRow({
               ))}
             </div>
           </div>
-          <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+          <div className="space-y-2 md:max-h-80 md:overflow-y-auto md:pr-1">
             {visible.length === 0 ? (
               <p className="py-2 text-xs text-fg-muted">{t("No matching friends.")}</p>
             ) : (

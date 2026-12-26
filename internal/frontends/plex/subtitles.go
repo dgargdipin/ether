@@ -198,7 +198,7 @@ func resolveSelection(sel selection, info frontend.MediaInfo) selection {
 // subtitle rows) is not shown the rule's track either: its first play of an
 // unprobed release starts fast as a copy, and the rules apply once the
 // release is probed (owner decision on #782).
-func (s *Server) burnOnlyShownSubtitle(pr *Request, p *playRequest, info frontend.MediaInfo) {
+func (s *Server) burnOnlyShownSubtitle(ctx context.Context, pr *Request, p *playRequest, info frontend.MediaInfo) {
 	if p.subNamed || !p.subSet || p.opts.SubtitleStream < 0 || p.subSel < 0 || p.subSel >= len(info.Streams) {
 		return
 	}
@@ -235,14 +235,14 @@ func (s *Server) burnOnlyShownSubtitle(pr *Request, p *playRequest, info fronten
 			}
 		}
 	}
-	s.log.Debug("subtitle not burned: the client was not shown it selected", "key", p.key, "client", pr.ClientID,
+	s.log.DebugContext(ctx, "subtitle not burned: the client was not shown it selected", "key", p.key, "client", pr.ClientID,
 		"session", p.sessionID, "streamIndex", st.Index, "codec", st.Codec, "language", st.Language, "title", st.Title, "forced", st.Forced)
 	p.subSel, p.subSet, p.subStream = -1, true, nil
 	p.opts.SubtitleStream = -1
 }
 
-func (s *Server) logSubtitlePlan(pr *Request, p *playRequest, ps *frontend.PlaySession, dec frontend.Decision, pos int, reason string) {
-	if !s.log.Enabled(context.Background(), slog.LevelDebug) {
+func (s *Server) logSubtitlePlan(ctx context.Context, pr *Request, p *playRequest, ps *frontend.PlaySession, dec frontend.Decision, pos int, reason string) {
+	if !s.log.Enabled(ctx, slog.LevelDebug) {
 		return
 	}
 	release := ""
@@ -257,7 +257,7 @@ func (s *Server) logSubtitlePlan(pr *Request, p *playRequest, ps *frontend.PlayS
 		fields = append(fields, "streamIndex", st.Index, "codec", st.Codec, "language", st.Language, "title", st.Title,
 			"forced", st.Forced, "external", st.External)
 	}
-	s.log.Debug("Plex subtitle plan", fields...)
+	s.log.DebugContext(ctx, "Plex subtitle plan", fields...)
 }
 
 // resolvePlaySelection is resolveSelection for a play request.
@@ -537,7 +537,7 @@ func (s *Server) handleSubtitleSearch(w http.ResponseWriter, r *http.Request) {
 		if !keepOffer(hi, o.HearingImpaired) || !keepOffer(forced, o.Forced) {
 			continue
 		}
-		display := subtitleDisplayTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Language: o.Language, Forced: o.Forced})
+		display := subtitleDisplayTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Language: o.Language, Forced: o.Forced, MachineTranslated: o.MachineTranslated})
 		id := s.subtitleOffers.add(t.Key, userID, o.ID)
 		transient := 1
 		st := model.Stream{
@@ -553,7 +553,7 @@ func (s *Server) handleSubtitleSearch(w http.ResponseWriter, r *http.Request) {
 			Format:               "srt",
 			Title:                o.Title,
 			DisplayTitle:         display,
-			ExtendedDisplayTitle: extendedTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Title: o.Title, Language: o.Language}, display, "SRT"),
+			ExtendedDisplayTitle: extendedTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Title: o.Title, Language: o.Language, MachineTranslated: o.MachineTranslated}, display, "SRT"),
 			Extra: []model.Attr{
 				model.A("hearingImpaired", o.HearingImpaired),
 				model.A("perfectMatch", o.PerfectMatch),
@@ -914,7 +914,21 @@ func (s *Server) handleTranscodeSubtitles(w http.ResponseWriter, r *http.Request
 	if keyer, ok := s.playback().(frontend.PlaybackSourceKeyer); ok {
 		source = keyer.SourceKey(entry.playID)
 	}
-	reader, actual, err := timeline.OpenFormatFrom(st.ExternalURL, subtitleFormat(format), source)
+	var reader io.ReadCloser
+	var actual string
+	if prepared, ok := timeline.(frontend.PreparedSubtitleReader); ok && frontend.IsPreparedSourceTrack(st.ExternalURL) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", subtitleContentTypes[format])
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		access := s.plexStreamAccess(pr.User)
+		access.Device.ID, access.Item = cmp.Or(pr.ClientID, entry.clientID), entry.key
+		reader, actual, err = prepared.OpenPreparedSubtitle(r.Context(), access, entry.playID, st.ExternalURL, subtitleFormat(format))
+	} else {
+		reader, actual, err = timeline.OpenFormatFrom(st.ExternalURL, subtitleFormat(format), source)
+	}
 	if err != nil {
 		writeHTTPError(w, http.StatusNotFound)
 		return

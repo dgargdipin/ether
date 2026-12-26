@@ -77,7 +77,7 @@ func TestPostPlayCandidateOrderAndCacheInputs(t *testing.T) {
 		hs.mu.Lock()
 		clear(hs.postplay)
 		hs.mu.Unlock()
-		picks, err := h.e.PostPlay(ctx, &u, source.Key, hc, 3)
+		picks, err := h.e.BuildPostPlay(ctx, &u, source.Key, hc, 3)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +101,7 @@ func TestPostPlayCandidateOrderAndCacheInputs(t *testing.T) {
 		t.Logf("clock=%s seed=none input_order=%v watch_batch=%v picks=%v", testNow.Format(time.RFC3339), order, st.batches[0], got)
 		// Different underlying pool during the same cached session: no source read.
 		cat.candidates = nil
-		again, err := h.e.PostPlay(ctx, &u, source.Key, hc, 3)
+		again, err := h.e.BuildPostPlay(ctx, &u, source.Key, hc, 3)
 		if err != nil {
 			t.Fatal(err)
 		}

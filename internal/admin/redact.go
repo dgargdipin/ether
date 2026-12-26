@@ -81,8 +81,18 @@ func savedStremioURL(marker, stored string) string {
 // RedactConfig returns a copy of cfg with every secret replaced by
 // RedactedSecret ("••••"). Empty secrets stay empty so the UI can tell
 // "unset" from "set". The input is not modified.
+func RedactCache(cache config.Cache) config.Cache {
+	cache.Password = redact(cache.Password)
+	return cache
+}
+
 func RedactConfig(cfg config.Config) config.Config {
 	out := cfg
+	out.Cache = RedactCache(out.Cache)
+	if out.SharedCache != nil {
+		shared := RedactCache(*out.SharedCache)
+		out.SharedCache = &shared
+	}
 	for _, a := range out.Posters.Accounts.Entries() {
 		a.APIKey = redact(a.APIKey)
 		a.URLTemplate = redact(a.URLTemplate)
@@ -94,6 +104,7 @@ func RedactConfig(cfg config.Config) config.Config {
 	out.Plex.Token = redact(out.Plex.Token)
 	out.Catalog.TMDBKey = redact(out.Catalog.TMDBKey)
 	out.Catalog.TVDBKey = redact(out.Catalog.TVDBKey)
+	out.Catalog.FanartKey = redact(out.Catalog.FanartKey)
 	out.Trakt.ClientSecret = redact(out.Trakt.ClientSecret)
 	out.Simkl.ClientSecret = redact(out.Simkl.ClientSecret)
 	out.OpenSubtitles = redactOpenSubtitles(out.OpenSubtitles)
@@ -314,6 +325,24 @@ func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
 	}
 	var errs placeholderErrors
 	out := next
+	priorCache := prev.EffectiveCache()
+	if next.Cache.Storage == "shared" && prev.Cache.Storage != "shared" && prev.SharedCache != nil {
+		priorCache = *prev.SharedCache
+	}
+	sameNAS := func(a, b config.Cache) bool { return a.NASShare == b.NASShare && a.Username == b.Username }
+	if next.Cache.Storage == "local" || next.Cache.NASShare == "" {
+		out.Cache.NASShare = ""
+		out.Cache.Username, out.Cache.Password = "", ""
+	} else {
+		out.Cache.Password = errs.restore("cache.password", next.Cache.Password, priorCache.Password,
+			sameNAS(next.Cache, priorCache) || config.IntegrationEnvironmentSet("cache.password"))
+	}
+	if next.SharedCache != nil && prev.SharedCache != nil {
+		shared := *next.SharedCache
+		shared.Password = errs.restore("cache.password", shared.Password, prev.SharedCache.Password, sameNAS(shared, *prev.SharedCache))
+		out.SharedCache = &shared
+	}
+
 	for id, a := range out.Posters.Accounts.Entries() {
 		old := prev.Posters.Normalize().Accounts
 		prior := old.Entries()[id]
@@ -329,6 +358,7 @@ func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
 	out.Plex.Token = errs.restore("plex.token", next.Plex.Token, prev.Plex.Token, true)
 	out.Catalog.TMDBKey = errs.restore("catalog.tmdbKey", next.Catalog.TMDBKey, prev.Catalog.TMDBKey, true)
 	out.Catalog.TVDBKey = errs.restore("catalog.tvdbKey", next.Catalog.TVDBKey, prev.Catalog.TVDBKey, true)
+	out.Catalog.FanartKey = errs.restore("catalog.fanartKey", next.Catalog.FanartKey, prev.Catalog.FanartKey, true)
 	out.Trakt = errs.unredactTrakt(next.Trakt, prev.Trakt)
 	out.Simkl.ClientSecret = errs.restore("simkl.clientSecret", next.Simkl.ClientSecret, prev.Simkl.ClientSecret, strings.TrimSpace(next.Simkl.ClientID) == strings.TrimSpace(prev.Simkl.ClientID))
 	out.OpenSubtitles = errs.unredactOpenSubtitles(next.OpenSubtitles, prev.OpenSubtitles)

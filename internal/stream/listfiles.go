@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -49,6 +50,12 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 		return nil, st, err
 	}
 	defer e.release(rel)
+	// Keep original indexes during probes and in the returned selectors.
+	defer func() {
+		out = slices.DeleteFunc(out, func(file core.ReleaseFile) bool {
+			return rel.files[file.Index].file.RepairOnly
+		})
+	}()
 	var probeStart time.Time
 	defer func() {
 		if !probeStart.IsZero() {
@@ -93,6 +100,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 	probeStart = time.Now()
 	probeCtx, cancel := listFilesProbeContext(ctx)
 	defer cancel()
+	probeCtx = core.WithStartupArticle(probeCtx)
 
 	prio := core.PriorityLive
 	if core.IsBackgroundCheck(probeCtx) {

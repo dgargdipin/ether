@@ -155,7 +155,7 @@ func TestCertificationSelectionAndLibraryAllowlist(t *testing.T) {
 	}
 	for _, key := range []core.RatingKey{core.MovieKey(700), core.MovieKey(701), core.ShowKey(61865)} {
 		st, _ := c.StoredTitle(ctx, key)
-		if !c.Visible(st) {
+		if !c.Visible(context.Background(), st) {
 			t.Errorf("%v hidden by the in-memory filter", key)
 		}
 	}

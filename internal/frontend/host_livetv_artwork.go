@@ -81,9 +81,22 @@ type ArtworkCollectionArt interface {
 
 // ArtworkPaletteCache is the persistent title palette store used by UltraBlur.
 type ArtworkPaletteCache interface {
+	// Lookup returns known colours only; Request also computes missing ones
+	// for a client that asked for them.
 	Lookup(key RatingKey, path string) *ArtworkPalette
+	Request(key RatingKey, path string) *ArtworkPalette
 	Preload(ctx context.Context, wants []ArtworkPaletteWant)
 	PersistFor(persist func(context.Context, RatingKey) bool)
+}
+
+// PluginArtworkPaletteReader looks up palettes scoped to the plugin that supplied the artwork.
+type PluginArtworkPaletteReader interface {
+	LookupPluginArtwork(key RatingKey, path, pluginID string, request bool) *ArtworkPalette
+}
+
+// ProjectedPluginArtworkReader reads an artwork path scoped to its projecting plugin.
+type ProjectedPluginArtworkReader interface {
+	ReadProjectedPluginArtwork(ctx context.Context, pluginID, path string) ([]byte, string, error)
 }
 
 // ArtworkSourceConfig configures a host-backed ArtworkSource.
@@ -99,7 +112,9 @@ type ArtworkSourceConfig struct {
 	ImageURL         ImageURLFunc
 	Palettes         ArtworkPaletteCache
 	Now              func() time.Time
+	DefaultLanguage  func() string
 	Variants         func(*Title, string) (*ArtworkImages, bool)
+	CachedVariants   func(*Title, string) (*ArtworkImages, bool)
 	Metadata         func(context.Context, ArtworkRequest, Image) Image
 	PluginItem       func(context.Context, *Viewer, Device, RatingKey) (*Title, []Image, error)
 	VirtualSeason    func(context.Context, *User, RatingKey) (*Title, error)
@@ -196,6 +211,21 @@ func RenderTitlePoster(ctx context.Context, generated TitlePosterRenderer, t *Ti
 	if !ok {
 		return nil, "", false, nil
 	}
+	p.Width = width
+	data, ct, err := generated.Title(ctx, p)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return data, ct, true, nil
+}
+
+// RenderMusicFallbackPoster renders a square fallback poster for a music
+// artist, album, or track that has no real artwork anywhere.
+func RenderMusicFallbackPoster(ctx context.Context, generated TitlePosterRenderer, t *Title, fallbackKind string, width int) ([]byte, string, bool, error) {
+	if generated == nil || t == nil {
+		return nil, "", false, nil
+	}
+	p := artwork.ForMusicFallback(t, fallbackKind)
 	p.Width = width
 	data, ct, err := generated.Title(ctx, p)
 	if err != nil {

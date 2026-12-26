@@ -2,7 +2,7 @@
 
 exports[`Console surfaces without installed plugins > preserves the Integrations overview 1`] = `
 {
-  "copy": "IntegrationsOverviewLanguage modelMedia serversPosterFlowRadarrRPDBSonarrTheIntroDBTMDBSkipDBOverviewLanguage modelMedia serversPosterFlowRadarrRPDBSonarrTheIntroDBTMDBSkipDBMoreCataloguesTMDBOnManage TMDB TheTVDBOffSet up TheTVDB Stremio add-onWatch trackingTraktOffSet up Trakt SimklOffSet up Simkl MDBListOffSet up MDBList Plex Media Server SyncOnManage Plex Media Server Sync MetadataPostersPlusOffSet up PostersPlus XRDBOffSet up XRDB BetterPostersOffSet up BetterPosters RPDBOnManage RPDB Custom postersOffSet up Custom posters PosterFlowOnManage PosterFlow OMDb and MDBListOffSet up OMDb and MDBList Subtitle providersOpenSubtitlesOffSet up OpenSubtitles SubDLOffSet up SubDL SubSourceOffSet up SubSource Library sourcesRadarrOnManage Radarr SonarrOnManage Sonarr Playback extrasTheIntroDBPublic lookupManage TheIntroDB RemuxDBOffSet up RemuxDB Smart featuresLanguage modelNo calls yetManage Language model",
+  "copy": "IntegrationsOverviewLanguage modelMedia serversPosterFlowRadarrRPDBSonarrTheIntroDBTMDBSkipDBCataloguesTMDBOnManage TMDB TheTVDBOffSet up TheTVDB Fanart.tvOffSet up Fanart.tv Watch trackingTraktOffSet up Trakt SimklOffSet up Simkl MDBListOffSet up MDBList Plex Media Server SyncOnManage Plex Media Server Sync MetadataPostersPlusOffSet up PostersPlus XRDBOffSet up XRDB BetterPostersOffSet up BetterPosters RPDBOnManage RPDB Custom postersOffSet up Custom posters MediUXOnCommunity poster sets for movies, shows and seasons. No account needed.Use for a whole library…Choose artwork PosterFlowOnManage PosterFlow OMDb and MDBListOffSet up OMDb and MDBList Subtitle providersOpenSubtitlesOffSet up OpenSubtitles SubDLOffSet up SubDL SubSourceOffSet up SubSource Napisy24OffPolish subtitles. No account needed.NapiProjektOffPolish subtitles. No account needed.Library sourcesRadarrOnManage Radarr SonarrOnManage Sonarr Playback extrasTheIntroDBPublic lookupManage TheIntroDB RemuxDBOffSet up RemuxDB Smart featuresLanguage modelNo calls yetManage Language model",
   "groups": [
     "Catalogues",
     "Watch tracking",
@@ -29,7 +29,7 @@ exports[`Console surfaces without installed plugins > preserves the Integrations
 
 exports[`Console surfaces without installed plugins > preserves the New library source picker 1`] = `
 {
-  "copy": "New libraryWhere do titles come from?Included with EtherAnimeStart with rules for anime movies or TV showsLocal foldersMovies, TV shows, and home videos from folders on your drivesTMDB MoviesEvery movie on TMDBTMDB TV showsEvery show on TMDBIntegrationsRadarrConnect in IntegrationsSonarrConnect in IntegrationsStremio add-onConnect in IntegrationsCancel",
+  "copy": "New libraryWhere do titles come from?Included with EtherAnimeStart with rules for anime movies or TV showsFolder on this serverTMDB MoviesEvery movie on TMDBTMDB TV showsEvery show on TMDBIntegrationsRadarrConnect in IntegrationsSonarrConnect in IntegrationsStremio add-onOpen in PluginsCancelContinue",
   "headings": [
     "New library",
     "Included with Ether",

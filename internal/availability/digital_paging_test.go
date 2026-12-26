@@ -60,6 +60,54 @@ func TestDigitalWindowUsesHomeDate(t *testing.T) {
 	}
 }
 
+func TestOlderMoviesInCatalogueDigitalAndPlayableModes(t *testing.T) {
+	x := setup(t)
+	ctx := t.Context()
+	x.c.Availability.Mode = config.ModeDigital
+	x.c.Availability.MovieEvidenceDays = 3650
+	x.c.Availability.ApplyMode()
+	x.c.Catalog.ReleaseMode = config.ModeDigital
+	c, err := catalog.New(x.s.db, nil, x.c.Catalog, nil, catalog.WithNow(func() time.Time { return x.now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	x.s.d.Catalog = c
+
+	classic := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Classic", Released: x.now.AddDate(-2, 0, 0)}
+	scheduled := classic
+	scheduled.Key, scheduled.Title = core.MovieKey(2), "Scheduled Home Release"
+	for _, movie := range []core.Title{classic, scheduled} {
+		if err := c.UpsertTitle(ctx, movie, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := x.s.db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,checked,earliest_ts) VALUES(?,1,?)`, scheduled.Key, x.now.Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	// The input summaries omit home dates, even for the scheduled movie.
+	if got := x.s.FilterDiscovery(ctx, []core.Title{classic, scheduled}); len(got) != 1 || got[0].Key != classic.Key {
+		t.Fatalf("digital discovery: %+v", got)
+	}
+	if got, err := x.s.Explain(ctx, classic.Key); err != nil || got.Code != "outside" {
+		t.Fatalf("classic explanation: %+v, %v", got, err)
+	}
+	if got, err := x.s.Explain(ctx, scheduled.Key); err != nil || got.Code != "home_release_wait" {
+		t.Fatalf("scheduled explanation: %+v, %v", got, err)
+	}
+
+	x.c.Availability.Mode = config.ModePlayable
+	x.c.Availability.ApplyMode()
+	x.c.Catalog.ReleaseMode = config.ModePlayable
+	c.UpdateConfig(x.c.Catalog)
+	if got := x.s.FilterDiscovery(ctx, []core.Title{classic, scheduled}); len(got) != 2 {
+		t.Fatalf("playable discovery: %+v", got)
+	}
+	if got, err := x.s.Explain(ctx, scheduled.Key); err != nil || got.Code != "outside" {
+		t.Fatalf("older playable-mode explanation: %+v, %v", got, err)
+	}
+}
+
 func TestPagingFilterPopulatesStickyGateFields(t *testing.T) {
 	x := setup(t)
 	ctx := t.Context()

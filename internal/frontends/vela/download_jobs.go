@@ -26,7 +26,7 @@ func (i *instance) prepareDownload(w http.ResponseWriter, r *http.Request) {
 		QualityID string `json:"qualityId"`
 	}
 	if body(r, &req) != nil || dev.ID == "" || requestKey == "" || len(requestKey) > 256 ||
-		len(req.VersionID) > 512 || req.QualityID == "" || len(req.QualityID) > 128 {
+		len(req.VersionID) > frontend.MaxVersionHandleLength || req.QualityID == "" || len(req.QualityID) > 128 {
 		i.downloadError(w, r, 400, "request", "invalid_request", 0)
 		return
 	}

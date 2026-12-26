@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 type queryBudgetCatalog struct {
@@ -77,7 +78,7 @@ func TestEpisodePreparationQueryBudget(t *testing.T) {
 			}
 			h := newHarness(t, []*fakeRelease{primary, picked}, ids, func(h *harness, _ *Options) {
 				h.db = db
-				h.testTranscode = copySelectionTranscoder{realDecideTranscoder{fakeTranscoder: h.tr}, 2}
+				h.testTranscode = copySelectionTranscoder{realDecideTranscoder: realDecideTranscoder{fakeTranscoder: h.tr}, occupiedVideoSlots: 2}
 			})
 			blocks := resolver.New(nil, nil, db, h.cfg, resolver.Options{})
 			t.Cleanup(func() { blocks.Close() })
@@ -89,10 +90,6 @@ func TestEpisodePreparationQueryBudget(t *testing.T) {
 			h.catalog.titles[key] = &core.Title{Key: key, Type: core.TypeEpisode,
 				ShowKey: show, ShowTitle: "Boundary Bay", Season: 2, Episode: 18, Title: "Story 2 18", Runtime: time.Minute}
 			h.m.deps.Catalog = queryBudgetCatalog{h.catalog, cat}
-			// Exercise the durable probe path used when the bounded preload is full.
-			h.m.releaseProbeMu.Lock()
-			h.m.releaseProbesLoaded = false
-			h.m.releaseProbeMu.Unlock()
 			if _, err := db.ExecContext(ctx, `INSERT INTO resolver_bad(release_id, content_id, manual, created_at) VALUES('other-indexer', 'nzb:blocked', 1, 1)`); err != nil {
 				t.Fatal(err)
 			}
@@ -157,7 +154,7 @@ func TestEpisodePreparationQueryBudget(t *testing.T) {
 				}
 			}
 			if stats.Queries() > 30 {
-				t.Fatalf("preparation used %d queries, exceeding the 30-query ceiling", stats.Queries())
+				perfbudget.Exceeded(t, "preparation used %d queries, exceeding the 30-query ceiling", stats.Queries())
 			}
 		})
 	}

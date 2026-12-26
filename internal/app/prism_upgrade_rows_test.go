@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -245,6 +246,10 @@ func assertUpgradeTables(t *testing.T, db *sql.DB, before map[string]upgradeTabl
 			}
 			sort.Strings(want)
 		}
+		if name == "variants_ids" && applied["variants"] >= 5 {
+			want = append(slices.Clone(want), `[0,0,""]`) // keeps the time of the update
+			sort.Strings(want)
+		}
 		if name == "collections_specs" && applied["collections"] >= 19 {
 			dropEnabled := applied["collections"] >= 20
 			want = migratedCollectionRows(t, columns, want, dropEnabled, applied["collections"] >= 22)
@@ -282,7 +287,7 @@ func TestPrismUpgradeSQLiteLateFailureRecovery(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	buildDeliveredDB(t, dir, func(q sqlQuery) {
-		if _, err := q.ExecContext(ctx, `CREATE INDEX catalog_titles_episode_aired ON catalog_titles(key)`); err != nil {
+		if _, err := q.ExecContext(ctx, `CREATE INDEX catalog_titles_episode_global_aired ON catalog_titles(key)`); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -300,8 +305,8 @@ func TestPrismUpgradeSQLiteLateFailureRecovery(t *testing.T) {
 	}
 	raw := openSQLiteRW(t, path)
 	assertUpgradeTables(t, raw, before)
-	if got := maxMigration(t, raw, "auth"); got != 13 {
-		t.Fatalf("completed auth steps lost: %d", got)
+	if got, want := maxMigration(t, raw, "auth"), store.KnownMigrations()["auth"]; got != want {
+		t.Fatalf("completed auth steps lost: got %d, want %d", got, want)
 	}
 	if got := maxMigration(t, raw, "catalog"); got != 9 {
 		t.Fatalf("failed catalog step was recorded: %d", got)
@@ -311,7 +316,7 @@ func TestPrismUpgradeSQLiteLateFailureRecovery(t *testing.T) {
 	if err := raw.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='catalog_titles_season_episode_aired'`).Scan(&indexes); err != nil || indexes != 0 {
 		t.Fatalf("failed step retained index: %d %v", indexes, err)
 	}
-	if _, err := raw.Exec(`DROP INDEX catalog_titles_episode_aired`); err != nil {
+	if _, err := raw.Exec(`DROP INDEX catalog_titles_episode_global_aired`); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -328,6 +333,209 @@ func TestPrismUpgradeSQLiteLateFailureRecovery(t *testing.T) {
 	assertUpgradeTables(t, db, before)
 }
 
+// The migration TestPrismUpgradeSQLiteLateFailureRecovery fails is applied
+// before the server listens when a server opens the delivered database too.
+// It only builds indexes, which an online upgrade leaves for afterwards, but
+// migrations after it name those indexes, so it keeps its place in the order
+// (store/online_upgrade.go). Its failure belongs where that test has it.
+// Were the migration ever finished after the server listens, what that test
+// promises would have to hold there, as
+// TestPrismUpgradeSQLiteFailureAfterListening has it for one that is.
+func TestPrismUpgradeLateFailureStepRunsBeforeListening(t *testing.T) {
+	delivered := map[string]int{}
+	for _, step := range loadDelivered9503(t) {
+		delivered[step.Component] = max(delivered[step.Component], step.Version)
+	}
+	for _, script := range store.MigrationScripts(delivered) {
+		if script.Component != "catalog" || script.Version != 10 {
+			continue
+		}
+		if script.Released {
+			t.Fatal("the delivered database already holds catalog/10, so its upgrade cannot fail there")
+		}
+		if script.IndexOnly || script.Chunked {
+			t.Fatal("a server finishes catalog/10 after it listens. TestPrismUpgradeSQLiteLateFailureRecovery fails it " +
+				"while the database opens; fail it where it now runs as well, and hold it to the same promises there")
+		}
+		return
+	}
+	t.Fatal("catalog/10 is not a registered migration")
+}
+
+// A CREATE INDEX written without IF NOT EXISTS, which fails when an index
+// has its name already: the index and its table.
+var upgradeStrictIndex = regexp.MustCompile(`(?is)^CREATE\s+INDEX\s+"?([A-Za-z_][A-Za-z_0-9]*)"?\s+ON\s+"?([A-Za-z_][A-Za-z_0-9]*)"?`)
+
+// A migration fails after the server listens. The upgrade from the previous
+// release has migrations that only build indexes, and a server builds those
+// once it is listening. The first of them with more than one statement finds
+// an index that is not its own under the name of the index it creates, which
+// is what TestPrismUpgradeSQLiteLateFailureRecovery does to a migration that
+// is applied while the database opens. The same promises hold here: the
+// migration is not recorded, none of its other statements ran, what was
+// recorded before stays recorded, and the upgrade finishes once the name is
+// free. A server that is already listening cannot refuse to start, so it
+// reports the failure instead and keeps the migration for another attempt.
+//
+// The store's own tests (store/online_upgrade_test.go) hold the rest: how
+// long each further attempt waits, and that the migrations which wait for the
+// failed one do not run while the others carry on.
+func TestPrismUpgradeSQLiteFailureAfterListening(t *testing.T) {
+	ctx := context.Background()
+	var target store.MigrationScript
+	var taken, table string // the index whose name is taken, and its table
+	for _, script := range store.MigrationScripts(beta7Ceiling(t)) {
+		if script.Released || !script.IndexOnly || len(script.Statements) < 2 {
+			continue
+		}
+		for _, statement := range script.Statements {
+			if match := upgradeStrictIndex.FindStringSubmatch(statement); match != nil {
+				target, taken, table = script, match[1], match[2]
+				break
+			}
+		}
+		if taken != "" {
+			break
+		}
+	}
+	if taken == "" {
+		t.Fatal("no migration since the baseline builds more than one index after the server listens; " +
+			"the fixture no longer exercises a failure there")
+	}
+	name := fmt.Sprintf("%s/%d", target.Component, target.Version)
+	// Every index the migration creates or drops.
+	var indexes []string
+	for _, statement := range target.Statements {
+		if match := scriptCreateIndex.FindStringSubmatch(statement); match != nil {
+			indexes = append(indexes, "'"+match[1]+"'")
+		} else if match := scriptDrop.FindStringSubmatch(statement); match != nil {
+			indexes = append(indexes, "'"+match[1]+"'")
+		} else {
+			t.Fatalf("%s does more than build indexes: %s", name, statement)
+		}
+	}
+	stepIndexes := `SELECT name,tbl_name,COALESCE(sql,'') FROM sqlite_schema WHERE type='index' AND name IN (` +
+		strings.Join(indexes, ",") + `) ORDER BY name`
+	const receipts = `SELECT component||'/'||version FROM schema_migrations ORDER BY component,version`
+
+	db := openAsServer(t, beta7Library(t, 1))
+	defer db.Close()
+	// The server listens. The copy of the database from before the upgrade
+	// is the first thing it finishes.
+	if err := store.FinishUpgradeSnapshot(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	applied := func() bool {
+		t.Helper()
+		applied, err := store.Applied(ctx, db, target.Component, target.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var recorded int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE component=? AND version=?`,
+			target.Component, target.Version).Scan(&recorded); err != nil {
+			t.Fatal(err)
+		}
+		if applied != (recorded == 1) {
+			t.Errorf("%s reads as applied: %v, with %d receipts", name, applied, recorded)
+		}
+		return applied
+	}
+	begun := func() bool {
+		t.Helper()
+		var rows int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migration_progress WHERE component=? AND version=?`,
+			target.Component, target.Version).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows == 1
+	}
+	if applied() || !begun() {
+		t.Fatalf("%s was not left for after the server listens; the fixture no longer exercises a failure there", name)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX `+taken+` ON schema_migrations(version)`); err != nil {
+		t.Fatal(err)
+	}
+	before := queryLines(t, db, stepIndexes)
+	recorded := strings.Fields(queryLines(t, db, receipts))
+
+	const cause = "already exists and is not the index this migration creates"
+	failure := name + ": index " + taken + " " + cause
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := store.FinishOnlineUpgrade(ctx, db)
+		if err == nil {
+			t.Fatalf("attempt %d: the upgrade finished with an index that is not its own under the name %s", attempt, taken)
+		}
+		if !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), cause) {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+		// The failed migration is not recorded, so nothing reads what it
+		// builds, and it is still begun, so a restart continues it.
+		if applied() {
+			t.Fatalf("attempt %d: the failed migration %s was recorded", attempt, name)
+		}
+		if !begun() {
+			t.Errorf("attempt %d: %s is no longer marked as begun; a restart would not continue it", attempt, name)
+		}
+		// None of its statements ran beside the index that is not its own.
+		if after := queryLines(t, db, stepIndexes); after != before {
+			t.Errorf("attempt %d: the failed migration changed its indexes. They are\n%sand were\n%s", attempt, after, before)
+		}
+		// What was recorded before the failure is still recorded.
+		now := strings.Fields(queryLines(t, db, receipts))
+		for _, receipt := range recorded {
+			if !slices.Contains(now, receipt) {
+				t.Errorf("attempt %d: the receipt %s was lost", attempt, strings.TrimSuffix(receipt, "|"))
+			}
+		}
+		recorded = now
+		// The failure is what the upgrade reports, to the console as well,
+		// and the migration is still waiting to be built.
+		status := store.OnlineUpgrade(ctx, db)
+		if !status.Pending() || !slices.Equal(status.Failed, []string{failure}) {
+			t.Errorf("attempt %d: the upgrade reports %+v, want it unfinished with %q failed", attempt, status, failure)
+		}
+		health := (&App{db: db}).databaseUpgrade()
+		if health == nil || health.Done >= health.Steps || !slices.Equal(health.Failed, []string{failure}) {
+			t.Errorf("attempt %d: the health check reports %+v, want an unfinished update with %q failed", attempt, health, failure)
+		}
+		if !store.OnlineIndexPending(ctx, db) {
+			t.Errorf("attempt %d: the failed index build is no longer waiting for another attempt", attempt)
+		}
+	}
+
+	// The name is free again. The upgrade finishes, and the index is the
+	// migration's own.
+	if _, err := db.ExecContext(ctx, `DROP INDEX `+taken); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
+		t.Fatalf("finish the upgrade: %v", err)
+	}
+	if !applied() {
+		t.Errorf("%s is not recorded after the upgrade finished", name)
+	}
+	var on string
+	if err := db.QueryRowContext(ctx, `SELECT tbl_name FROM sqlite_schema WHERE type='index' AND name=?`, taken).Scan(&on); err != nil || !strings.EqualFold(on, table) {
+		t.Errorf("%s is an index on %q (%v), want the migration's index on %s", taken, on, err, table)
+	}
+	now := strings.Fields(queryLines(t, db, receipts))
+	for _, receipt := range recorded {
+		if !slices.Contains(now, receipt) {
+			t.Errorf("the receipt %s was lost", strings.TrimSuffix(receipt, "|"))
+		}
+	}
+	if status := store.OnlineUpgrade(ctx, db); status.Pending() || len(status.Failed) != 0 {
+		t.Errorf("the finished upgrade reports %+v", status)
+	}
+	if health := (&App{db: db}).databaseUpgrade(); health != nil {
+		t.Errorf("the health check still reports an update: %+v", health)
+	}
+	if cursors := queryLines(t, db, `SELECT component||'/'||version FROM schema_migration_progress ORDER BY component,version`); cursors != "" {
+		t.Errorf("the finished upgrade left cursors behind:\n%s", cursors)
+	}
+}
+
 // Fail bookkeeping for the final pending migration, after all preceding
 // Prism components have run. This covers more than an early auth/catalog
 // failure and automatically follows newly integrated component versions.
@@ -339,7 +547,7 @@ func TestPrismUpgradeFinalStepFailure(t *testing.T) {
 
 func verifyPrismMigrationFailure(t *testing.T, dialect store.Dialect, target string, targetVersion int) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	var db *sql.DB
 	if dialect == store.Postgres {
 		dsn := os.Getenv(store.TestPostgresEnv)
@@ -350,10 +558,17 @@ func verifyPrismMigrationFailure(t *testing.T, dialect store.Dialect, target str
 		applyDelivered9503(t, db, dialect)
 		seedDeliveredRows(t, db)
 	} else {
-		dir := t.TempDir()
-		buildDeliveredDB(t, dir, nil)
-		db = openSQLiteRW(t, filepath.Join(dir, "ether.db"))
+		// Replay the delivered schema and data on a single SQLite
+		// connection. This test checks statement rollback and retry;
+		// the file-backed Prism tests cover restart and recovery.
+		var err error
+		db, err = sql.Open("sqlite", "file::memory:?_pragma=foreign_keys(1)")
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer db.Close()
+		db.SetMaxOpenConns(1)
+		populateDeliveredSQLite(t, db, nil)
 	}
 	before := captureUpgradeTables(t, db, dialect)
 	applied, err := store.AppliedMigrations(ctx, db)

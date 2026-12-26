@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,9 +21,10 @@ import (
 const (
 	segmentDuration = 4 * time.Second
 
-	iptvProbeBudget = 8 * time.Second
-	iptvStartFloor  = 8 * time.Second
-	iptvStartMax    = 12 * time.Second
+	liveSampleBudget = 5 * time.Second
+	iptvProbeBudget  = 8 * time.Second
+	iptvStartFloor   = 8 * time.Second
+	iptvStartMax     = 12 * time.Second
 )
 
 // iptvSourceStartBudget gives post-probe stream startup its own bounded window
@@ -57,42 +59,54 @@ type DirectStream struct {
 }
 
 type session struct {
-	archiveProgress     archiveProgress
-	channelPIN          channelPINGrant
-	sweepEvidence       *sweepProbeEvidence
-	archiveInput        bool // staged relay grants have a finite upstream
-	catchUp             *catchUpSession
-	outputProvider      *providerChange // direct DASH or HTTP input
-	broadcastPolicy     broadcastViewerPolicy
-	broadcastPolicyRead uint64
-	broadcast           *broadcastLease
-	ephemeral           bool
-	allowCheck          func(context.Context, *core.User) error
-	direct              *directStreamState
-	sniffedManifest     *cachedManifest
-	inputURL            string // selected upstream, immutable once the tune is ready
-	inputSource         StreamSource
-	inputHeaders        http.Header
-	firstMediaDelivered bool
-	firstDeliveredAt    time.Time
-	firstMediaByte      bool
-	bytesServed         int64
-	tuneStartedAt       time.Time
-	startDeadline       time.Time // bounded post-probe startup window for Direct playout
-	lastMediaWarning    time.Time
-	consumed            bool
-	mediaStarted        bool
-	activeReads         atomic.Int32
-	startupCancel       context.CancelFunc // immutable after publication; cancels I/O before locking
-	view                core.PlaySession   // immutable monitoring snapshot, including pending tunes
-	reserved            bool
-	ready               bool
-	relayInfo           *core.MediaInfo
-	captionPlaylist     captionPlaylistKind // fixed when the HLS entrypoint is first served
-	copyFirst           bool                // effective tune policy, fixed across failover
-	steadyRefused       string              // why Steady refused this tune; Direct must not escalate back into it
+	velaLive             *core.VelaLivePlayback // immutable observations replaced under mu
+	velaEventMu          sync.Mutex
+	velaReplaced         bool                         // a Go Live successor retained the public Vela ID
+	observedAudioEffects core.AudioEffects            // guarded by mu
+	audioShaping         *core.LiveAudioShapingReport // guarded by mu
+	archiveProgress      archiveProgress
+	channelPIN           channelPINGrant
+	archiveInput         bool // staged relay grants have a finite upstream
+	catchUp              *catchUpSession
+	outputProvider       *providerChange // direct DASH or HTTP input
+	broadcastPolicy      broadcastViewerPolicy
+	broadcastPolicyRead  uint64
+	broadcast            *broadcastLease
+	noUHD                bool // this session's 4K start failed; it gets 1080p
+	ephemeral            bool
+	allowCheck           func(context.Context, *core.User) error
+	direct               *directStreamState
+	sniffedManifest      *cachedManifest
+	inputURL             string // selected upstream, immutable once the tune is ready
+	inputSource          StreamSource
+	inputHeaders         http.Header
+	firstMediaDelivered  bool
+	firstDeliveredAt     time.Time
+	firstMediaByte       bool
+	bytesServed          int64
+	tuneStartedAt        time.Time
+	startDeadline        time.Time // bounded post-probe startup window for Direct playout
+	lastMediaWarning     time.Time
+	consumed             bool
+	mediaStarted         bool
+	activeReads          atomic.Int32
+	pendingDeliveries    atomic.Int32
+	lastDeliveryStart    atomic.Int64
+	startupCancel        context.CancelFunc // immutable after publication; cancels I/O before locking
+	view                 core.PlaySession   // immutable monitoring snapshot, including pending tunes
+	reserved             bool
+	ready                bool
+	relayInfo            *core.MediaInfo
+	captionPlaylist      captionPlaylistKind // fixed when the HLS entrypoint is first served
+	copyFirst            bool                // effective tune policy, fixed across failover
+	steadyRefused        string              // why Steady refused this tune; Direct must not escalate back into it
 
+	clientMediaCancelled  bool      // a media request disconnected before delivery
 	broadcastOpeningUntil time.Time // opening readiness check and DASH wait deadline
+	delivery              broadcastTimeline
+	lateQuality           bool // the app named a quality after the tune
+	tuneKbps              int  // the limit the tune itself had
+	lateHeight            int  // the size that quality named
 
 	// owned is the Ether-owned client timeline of a Direct (passthrough or
 	// relay) session; ServePlaylist and ServeRelaySegment read it.
@@ -293,12 +307,19 @@ func (s *Service) observeSession(p *core.PlaySession, ended bool, problem string
 	s.o.ObserveSession(p, ended, problem)
 }
 
+func (s *Service) observePreviewCancellation(p *core.PlaySession) {
+	p.AttemptOutcome = core.AttemptOutcome{State: core.AttemptCanceled, Stage: "tune", Code: core.LivePreviewCanceled}
+	s.logger().Info("live preview cancelled before media", "session", p.ID, "client", p.ClientID)
+	s.observeSession(p, true, "")
+}
+
 func (s *Service) sessionSnapshotLocked(ss *session, now time.Time) core.PlaySession {
 	return s.sessionSnapshotLockedWithUsage(ss, now, nil)
 }
 
 func (s *Service) sessionSnapshotLockedWithUsage(ss *session, now time.Time, usage map[providerLoginKey]int) core.PlaySession {
 	p := ss.view
+	p.VelaLive = ss.velaLive
 	if programme := ss.info.Programme; programme != nil {
 		p.TitleName = programme.Item.Title
 		if d := programme.End.Sub(programme.Start); d > 0 {
@@ -310,12 +331,19 @@ func (s *Service) sessionSnapshotLockedWithUsage(ss *session, now time.Time, usa
 		p.Archive = archiveIdentity(archive.info)
 		p.Info.Duration = archive.info.End.Sub(archive.info.Start)
 		p.Watched, p.PlayedTo = ss.archiveProgress.watched, ss.archiveProgress.reached
+	} else if ss.broadcast != nil {
+		p.AudioEffects |= ss.broadcast.audioEffects
 	} else if ss.dash == nil && ss.owned != nil && ss.owned.relay != nil {
 		relay := ss.owned.relay
 		relay.mu.Lock()
 		decision := relay.dec
 		relay.mu.Unlock()
 		applyPlayoutDecision(&p, decision)
+	}
+	if ss.audioShaping != nil {
+		p.ObservedAudioEffects = ss.observedAudioEffects
+		p.AudioShaping = &ss.audioShaping.State
+		p.AudioEffects |= p.AudioShaping.Effects()
 	}
 	if p.LiveChannel != nil {
 		ch := *p.LiveChannel
@@ -367,11 +395,12 @@ func applyPlayoutDecision(p *core.PlaySession, decision core.Decision) {
 		p.Decision = decision.Kind
 		p.DecisionVideoCopy = decision.VideoCopy
 		p.DecisionAudioCopy = decision.AudioCopy
+		p.AudioEffects = decision.AppliedAudioEffects()
 	}
 }
 
-func (ss *session) close(s *Service)        { ss.closeWithReason(s, false) }
-func (ss *session) closeExpired(s *Service) { ss.closeWithReason(s, true) }
+func (ss *session) close(s *Service)        { ss.closeWithReason(s, false, false) }
+func (ss *session) closeExpired(s *Service) { ss.closeWithReason(s, true, false) }
 
 func (ss *session) cancelWork() {
 	if ss.startupCancel != nil {
@@ -383,7 +412,7 @@ func (ss *session) cancelWork() {
 	}
 }
 
-func (ss *session) closeWithReason(s *Service, expired bool) {
+func (ss *session) closeWithReason(s *Service, expired, clientStopped bool) {
 	ss.cancelWork()
 	ss.mu.Lock()
 	if ss.closed {
@@ -391,11 +420,11 @@ func (ss *session) closeWithReason(s *Service, expired bool) {
 		return
 	}
 	ss.closed = true
-	ss.releaseClosedLocked(s, expired)
+	ss.releaseClosedLocked(s, expired, clientStopped)
 }
 
 // releaseClosedLocked releases a claimed session and drops ss.mu before I/O.
-func (ss *session) releaseClosedLocked(s *Service, expired bool) {
+func (ss *session) releaseClosedLocked(s *Service, expired, clientStopped bool) {
 	defer s.onChannelSessionClosed(ss.info.Channel.ID)
 	defer s.endPersonal(ss.info.Channel, ss.info.UserID)
 	ss.generation++
@@ -406,6 +435,7 @@ func (ss *session) releaseClosedLocked(s *Service, expired bool) {
 	httpStream := ss.http
 	reserved := ss.reserved
 	ready, requested, delivered := ss.ready, ss.consumed, ss.firstMediaDelivered
+	clientCancelled := clientStopped || ss.clientMediaCancelled
 	bytesServed := ss.bytesServed
 	stopInfo := ss.info
 	stopSrc := ss.inputSource
@@ -423,9 +453,13 @@ func (ss *session) releaseClosedLocked(s *Service, expired bool) {
 	ss.catchUp = nil
 	snap.LastActive = end
 	ss.mu.Unlock()
+	if snap.VelaLive != nil && snap.VelaLive.SessionID != "" {
+		s.emitDirectVelaPlayback(context.Background(), ss, "SessionStopped", nil)
+	}
 	if broadcast != nil {
 		broadcast.close()
 	}
+	ss.delivery.close()
 	s.revokeInput(ss)
 	archive.close(s)
 	owned.close()
@@ -451,6 +485,8 @@ func (ss *session) releaseClosedLocked(s *Service, expired bool) {
 	if ready && relayFailure != nil {
 		s.sessionLog(ss).Warn("live relay recovery timed out", relayFailure.LogAttrs()...)
 		s.observeSession(&snap, true, relayFailure.Error())
+	} else if ready && !delivered && archive == nil && clientCancelled {
+		s.observePreviewCancellation(&snap)
 	} else if delivered {
 		s.observeSession(&snap, true, "")
 	} else if ready && archive != nil && !snap.Client.NoPlaybackTelemetry {
@@ -469,6 +505,11 @@ func (s *Service) Tune(ctx context.Context, u *core.User, channelID string, caps
 // TuneWithSession preserves the client's playback-session identity independently
 // of the server's stream, subscription and activity identities.
 func (s *Service) TuneWithSession(ctx context.Context, u *core.User, channelID string, caps core.ClientCaps, clientSessionID string) (SessionInfo, error) {
+	ctx, done, admissionErr := s.admitWork(ctx)
+	if admissionErr != nil {
+		return SessionInfo{}, admissionErr
+	}
+	defer done()
 	return s.tuneWithSession(ctx, u, channelID, caps, clientSessionID)
 }
 
@@ -483,52 +524,58 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	var tunedCh Channel
 	var tunedProg *Programme
 	var tunedSess *session
+	requestCtx := ctx
+	var switchCtx context.Context
 	log := s.logger().With("session", attemptID, "channel", channelID, "client", caps.ClientID, "product", caps.Product, "app", core.LiveApp(ctx))
 	log.Info("live tune started")
 	defer func() {
 		attrs := []any{"elapsed", time.Since(started)}
-		if resultErr != nil {
-			detail := Diagnose("tune", resultErr)
-			attrs = append(attrs, detail.LogAttrs()...)
-			if detail.Code == "cancelled" {
-				log.Debug("live tune cancelled", attrs...)
-			} else {
-				log.Info("live tune failed", attrs...)
-				if admitted && u != nil && tunedCh.ID != "" && !(tunedSess != nil && errors.Is(resultErr, core.ErrNotFound) && tunedSess.isClosed()) {
-					var snap core.PlaySession
-					if tunedSess != nil {
-						tunedSess.mu.Lock()
-						snap = s.sessionSnapshotLocked(tunedSess, s.clockNow())
-						tunedSess.mu.Unlock()
-					} else {
-						title := tunedCh.Name
-						if tunedProg != nil && tunedProg.Item.Title != "" {
-							title = tunedProg.Item.Title
-						}
-						snap = core.PlaySession{
-							ID: attemptID, PlaybackGroup: attemptID,
-							UserID: u.ID, Username: u.Username,
-							ClientID: caps.ClientID, Client: caps,
-							TitleName: title, StartedAt: tuneStarted,
-							Decision: core.DecisionRemux, DecisionVideoCopy: true, DecisionAudioCopy: true,
-							DecisionReason: "Live channel playout",
-							Origin:         "Live TV",
-							LiveChannel:    &core.LiveChannel{ID: tunedCh.ID, Name: tunedCh.Name, Number: tunedCh.Number},
-						}
-					}
-					msg := detail.Error()
-					snap.ViewerState = ""
-					snap.Experience = &core.PlayExperience{
-						Requested:    true,
-						RequestedAt:  snap.StartedAt,
-						StartFailure: msg,
-					}
-					s.observeSession(&snap, true, msg)
-				}
-			}
-		} else {
+		if resultErr == nil {
 			log.Info("live tune ready", append(attrs, "source", result.Channel.SourceID, "analyzed", result.MediaInfo != nil)...)
+			return
 		}
+		cancelled := errors.Is(requestCtx.Err(), context.Canceled) ||
+			(switchCtx != nil && errors.Is(context.Cause(switchCtx), errDeviceSwitchSuperseded)) ||
+			errors.Is(resultErr, context.Canceled)
+		if cancelled {
+			resultErr = context.Canceled
+			log.Debug("live tune cancelled", attrs...)
+		} else if errors.Is(resultErr, core.ErrPrepareSlow) || errors.Is(resultErr, core.ErrPreparing) {
+			log.Debug("live tune is still preparing", attrs...)
+			return
+		} else {
+			log.Info("live tune failed", append(attrs, Diagnose("tune", resultErr).LogAttrs()...)...)
+		}
+		if !admitted || u == nil || tunedCh.ID == "" ||
+			(!cancelled && tunedSess != nil && errors.Is(resultErr, core.ErrNotFound) && tunedSess.isClosed()) {
+			return
+		}
+		var snap core.PlaySession
+		if tunedSess != nil {
+			tunedSess.mu.Lock()
+			snap = s.sessionSnapshotLocked(tunedSess, s.clockNow())
+			tunedSess.mu.Unlock()
+		} else {
+			title := tunedCh.Name
+			if tunedProg != nil && tunedProg.Item.Title != "" {
+				title = tunedProg.Item.Title
+			}
+			snap = core.PlaySession{
+				ID: attemptID, PlaybackGroup: attemptID,
+				UserID: u.ID, Username: u.Username,
+				ClientID: caps.ClientID, Client: caps,
+				TitleName: title, StartedAt: tuneStarted,
+				Decision: core.DecisionRemux, DecisionVideoCopy: true, DecisionAudioCopy: true,
+				DecisionReason: "Live channel playout",
+				Origin:         "Live TV",
+				LiveChannel:    &core.LiveChannel{ID: tunedCh.ID, Name: tunedCh.Name, Number: tunedCh.Number},
+			}
+		}
+		if cancelled {
+			s.observePreviewCancellation(&snap)
+			return
+		}
+		s.recordTuneFailure(requestCtx, &snap, resultErr)
 	}()
 
 	if clientSessionID == "" {
@@ -545,6 +592,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		u = confirmed
 	}
 	ctx, switchTx := s.beginDeviceSwitch(ctx, u.ID, caps, attemptID)
+	switchCtx = ctx
 	defer switchTx.abort()
 	if caps.Remote && s.o.RemoteUploadCap != nil {
 		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
@@ -562,12 +610,10 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	}
 	if c.Kind == "virtual" {
 		// Cold guide preparation and source startup share the first-playlist
-		// budget. A tune immediately after restart may need more than the
-		// five seconds allowed to an ordinary guide request.
+		// deadline: a tune waits for the schedule it is about to play.
 		var cancelStartup context.CancelFunc
 		ctx, cancelStartup = context.WithTimeout(ctx, 20*time.Second)
 		defer cancelStartup()
-		ctx = context.WithValue(ctx, virtualTuneGuideKey{}, true)
 	}
 	c = s.personalChannel(ctx, c, u)
 	ps, err := s.programmes(ctx, c, s.o.Now(), s.o.Now().Add(time.Second))
@@ -603,7 +649,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		c.Transcode = true
 	}
 	if c.Kind == "virtual" && p == nil {
-		return SessionInfo{}, core.ErrNotAvailable
+		return SessionInfo{}, &TuneError{Code: "no_current_programme", Stage: "schedule", cause: core.ErrNotAvailable}
 	}
 	copyFirst := s.copyFirstAtTune(ctx, c)
 	useBroadcast := !caps.LiveRecoveryEncode && !copyFirst && s.useBroadcast(c)
@@ -632,6 +678,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	}
 	s.nextSubscription++
 	ss := &session{
+		velaLive:      velaDirectLivePlayback(ctx, attemptID, c),
 		channelPIN:    pin,
 		tuneStartedAt: started,
 		copyFirst:     copyFirst,
@@ -655,6 +702,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	ss.startupCancel = cancel
 	ss.view = core.PlaySession{ID: ss.info.ID, PlaybackGroup: ss.info.ID, UserID: u.ID, Username: u.Username, ClientID: caps.ClientID, Client: caps, TitleName: c.Name, StartedAt: ss.info.StartedAt, Decision: core.DecisionRemux, DecisionVideoCopy: true, DecisionAudioCopy: true, DecisionReason: "Live channel playout", Origin: "Live TV"}
 	ss.view.LiveChannel = &core.LiveChannel{ID: c.ID, Name: c.Name, Number: c.Number}
+	ss.view.LiveGenres = strings.Join(liveHomeTags(c, p), "\x1f")
 	if p != nil {
 		ss.view.Key = p.Item.Key
 		ss.view.TitleName = p.Item.Title
@@ -674,7 +722,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	ready := false
 	defer func() {
 		if !ready {
-			_ = s.Stop(ctx, ss.info.ID, u)
+			_ = s.stop(ss.info.ID, u, false)
 		}
 	}()
 	s.notifySessionsChanged()
@@ -712,7 +760,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			err = switchTx.reserve(ctx, func() error { return limiter.BeginChannel(u, caps, ss.info.ID) })
 		}
 		if err != nil {
-			s.Stop(ctx, ss.info.ID, u)
+			s.stop(ss.info.ID, u, false)
 			return SessionInfo{}, err
 		}
 		ss.mu.Lock()
@@ -750,14 +798,14 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			}
 		}
 		if err != nil {
-			s.Stop(ctx, ss.info.ID, u)
-			return SessionInfo{}, s.wrapProviderConnectionCap(c.SourceID, err)
+			s.stop(ss.info.ID, u, false)
+			return SessionInfo{}, s.wrapProviderConnectionCap(ctx, c.SourceID, err)
 		}
 	} else {
 		err = switchTx.retryEncoder(ctx, func() error { return s.startIPTVSession(ctx, ss, nil) })
 		if err != nil {
-			s.Stop(ctx, ss.info.ID, u)
-			return SessionInfo{}, s.wrapProviderConnectionCap(c.SourceID, err)
+			s.stop(ss.info.ID, u, false)
+			return SessionInfo{}, s.wrapProviderConnectionCap(ctx, c.SourceID, err)
 		}
 	}
 	ss.mu.Lock()
@@ -797,6 +845,11 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 // library live tab item) through Ether's HLS passthrough and relay pipeline
 // without requiring Live TV channels to exist or registering one in Live TV.
 func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectStream, caps core.ClientCaps, clientSessionID string) (result SessionInfo, resultErr error) {
+	ctx, done, admissionErr := s.admitWork(ctx)
+	if admissionErr != nil {
+		return SessionInfo{}, admissionErr
+	}
+	defer done()
 	if !validHTTP(ds.URL) && ds.Resolve == nil {
 		return SessionInfo{}, core.ErrNotAvailable
 	}
@@ -810,6 +863,8 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 	var admitted bool
 	var tunedCh Channel
 	var tunedSess *session
+	requestCtx := ctx
+	var switchCtx context.Context
 	log := s.logger().With("session", attemptID, "direct_live", ds.ID, "client", caps.ClientID, "product", caps.Product)
 	log.Info("direct live tune started")
 	defer func() {
@@ -817,8 +872,17 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 		if resultErr != nil {
 			detail := Diagnose("tune", resultErr)
 			attrs = append(attrs, detail.LogAttrs()...)
-			if detail.Code == "cancelled" {
+			if errors.Is(requestCtx.Err(), context.Canceled) ||
+				(switchCtx != nil && errors.Is(context.Cause(switchCtx), errDeviceSwitchSuperseded)) ||
+				errors.Is(resultErr, context.Canceled) {
+				resultErr = context.Canceled
 				log.Debug("direct live tune cancelled", attrs...)
+				if tunedSess != nil && caps.GuidePreview {
+					tunedSess.mu.Lock()
+					snap := s.sessionSnapshotLocked(tunedSess, s.clockNow())
+					tunedSess.mu.Unlock()
+					s.observePreviewCancellation(&snap)
+				}
 			} else {
 				log.Info("direct live tune failed", attrs...)
 				if admitted && u != nil && tunedCh.ID != "" && !(tunedSess != nil && errors.Is(resultErr, core.ErrNotFound) && tunedSess.isClosed()) {
@@ -839,14 +903,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 							LiveChannel:    &core.LiveChannel{ID: tunedCh.ID, Name: tunedCh.Name},
 						}
 					}
-					msg := detail.Error()
-					snap.ViewerState = ""
-					snap.Experience = &core.PlayExperience{
-						Requested:    true,
-						RequestedAt:  snap.StartedAt,
-						StartFailure: msg,
-					}
-					s.observeSession(&snap, true, msg)
+					s.recordTuneFailure(requestCtx, &snap, resultErr)
 				}
 			}
 		} else {
@@ -873,6 +930,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 		}
 	}
 	ctx, switchTx := s.beginDeviceSwitch(ctx, u.ID, caps, attemptID)
+	switchCtx = ctx
 	defer switchTx.abort()
 	if caps.Remote && s.o.RemoteUploadCap != nil {
 		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
@@ -936,14 +994,14 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 	ready := false
 	defer func() {
 		if !ready {
-			_ = s.Stop(ctx, ss.info.ID, u)
+			_ = s.stop(ss.info.ID, u, false)
 		}
 	}()
 	s.notifySessionsChanged()
 
 	if limiter, ok := s.o.Playback.(channelLimiter); ok {
 		if err := switchTx.reserve(ctx, func() error { return limiter.BeginChannel(u, caps, ss.info.ID) }); err != nil {
-			s.Stop(ctx, ss.info.ID, u)
+			s.stop(ss.info.ID, u, false)
 			return SessionInfo{}, err
 		}
 		ss.mu.Lock()
@@ -958,7 +1016,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 
 	err := s.startIPTVSession(ctx, ss, nil)
 	if err != nil {
-		s.Stop(ctx, ss.info.ID, u)
+		s.stop(ss.info.ID, u, false)
 		return SessionInfo{}, err
 	}
 	ss.mu.Lock()
@@ -1078,7 +1136,7 @@ func (s *Service) getSession(ctx context.Context, id string, u *core.User) (*ses
 		if failure := ss.owned.tl.relayFailure(); failure != nil {
 			ss.cancelWork()
 			ss.closed = true
-			ss.releaseClosedLocked(s, false)
+			ss.releaseClosedLocked(s, false, false)
 			return nil, failure
 		}
 	}
@@ -1087,8 +1145,27 @@ func (s *Service) getSession(ctx context.Context, id string, u *core.User) (*ses
 	return ss, nil
 }
 
-// Media consumption renews the lease and records playback evidence. Playlist
-// polls do neither: a repeatedly requested manifest must not hold a tune.
+// beginDelivery holds the viewer lease while an authorized manifest or segment
+// request waits for the producer. The reaper uses the same registry lock.
+func (s *Service) beginDelivery(r *http.Request, id string, u *core.User) (*session, func(), error) {
+	ss, err := s.getSession(r.Context(), id, u)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions[id] != ss {
+		return nil, nil, core.ErrNotFound
+	}
+	if r.Method == http.MethodHead {
+		return ss, func() {}, nil
+	}
+	ss.lastDeliveryStart.Store(s.clockNow().UnixNano())
+	ss.pendingDeliveries.Add(1)
+	return ss, func() { ss.pendingDeliveries.Add(-1) }, nil
+}
+
+// Media consumption renews the lease and records playback evidence.
 func (s *Service) touchMedia(ss *session) {
 	ss.mu.Lock()
 	first := !ss.consumed
@@ -1107,6 +1184,32 @@ func (s *Service) touchMedia(ss *session) {
 		s.recordSourceHealth(ss.info.Channel.ID, src, nil, true)
 	}
 }
+
+// Caller holds ss.mu. Delivery renews only the viewer lease.
+func (s *Service) renewViewerLeaseLocked(ss *session) {
+	if !ss.closed {
+		ss.lastControl = s.clockNow()
+	}
+}
+
+func (s *Service) renewManifestLease(r *http.Request, ss *session) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if r.Method != http.MethodHead && r.Context().Err() == nil {
+		s.renewViewerLeaseLocked(ss)
+	}
+}
+
+// writeManifest writes the already-rendered successful response to the
+// original writer and renews the lease after its full body is accepted.
+func (s *Service) writeManifest(w http.ResponseWriter, r *http.Request, ss *session, body string) {
+	if r.Method != http.MethodHead {
+		if n, err := io.WriteString(w, body); err == nil && n == len(body) && n > 0 {
+			s.renewManifestLease(r, ss)
+		}
+	}
+}
+
 func (s *Service) Session(ctx context.Context, id string, u *core.User) (SessionInfo, error) {
 	ss, err := s.getSession(ctx, id, u)
 	if err != nil {
@@ -1175,6 +1278,10 @@ func (s *Service) Sessions(ctx context.Context, u *core.User) []SessionInfo {
 	return out
 }
 func (s *Service) Stop(ctx context.Context, id string, u *core.User) error {
+	return s.stop(id, u, true)
+}
+
+func (s *Service) stop(id string, u *core.User, clientStopped bool) error {
 	s.mu.Lock()
 	ss := s.sessions[id]
 	if ss == nil {
@@ -1187,7 +1294,7 @@ func (s *Service) Stop(ctx context.Context, id string, u *core.User) error {
 	}
 	delete(s.sessions, id)
 	s.mu.Unlock()
-	ss.close(s)
+	ss.closeWithReason(s, false, clientStopped)
 	s.notifySessionsChanged()
 	return nil
 }
@@ -1282,18 +1389,23 @@ func writeStreamError(w http.ResponseWriter, err error) {
 // ServePlaylist writes the shared broadcast view or the owner's unchanged
 // IPTV passthrough/relay view when continuous output is disabled.
 func (s *Service) ServePlaylist(w http.ResponseWriter, r *http.Request, id string, u *core.User) {
-	ss, err := s.getSession(r.Context(), id, u)
+	ss, done, err := s.beginDelivery(r, id, u)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
+	defer done()
 	ss.mu.Lock()
 	ss.consumed = true
 	shared := ss.broadcast != nil
 	archive := ss.catchUp
 	ss.mu.Unlock()
 	if archive != nil {
-		s.serveCatchUp(w, r, ss, archive, nil)
+		observed := &manifestDelivery{ResponseWriter: w}
+		s.serveCatchUp(observed, r, ss, archive, nil)
+		if observed.delivered() {
+			s.renewManifestLease(r, ss)
+		}
 		return
 	}
 	if shared {
@@ -1326,7 +1438,7 @@ func (s *Service) Failover(ctx context.Context, id string, u *core.User) error {
 // ffmpeg, whose existing input layer reconnects on network errors with bounded
 // delay. Probing runs under sniffBudget/probeBudget; once the input proves
 // alive, relay/timeline startup gets its own bounded startDeadline.
-func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget, probeBudget time.Duration, deferSilent bool) error {
+func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget, probeBudget time.Duration, deferSilent, singleInput bool) error {
 	if ss.closed {
 		return core.ErrNotFound
 	}
@@ -1350,7 +1462,8 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 	c := ss.info.Channel
 	c.StreamURL = ss.inputURL
 	analyze := len(ss.caps.VideoCodecs) > 0 || len(ss.caps.AudioCodecs) > 0 || ss.caps.ProbeLiveWithoutCodecs || (ss.caps.MultiviewGroup != "" && ss.caps.MaxHeight > 0) || broadcastUsesFMP4(ss.caps)
-	probe := analyze || c.Transcode || ss.copyFirst || ss.caps.ProbeLiveInput
+	shapeAudio := ss.caps.LiveAudioProcessing.RequestsFilters()
+	probe := analyze || c.Transcode || ss.copyFirst || ss.caps.ProbeLiveInput || shapeAudio
 	// A cold tune overlaps codec analysis with the prefix read. When a
 	// previous tune supplied facts, verify them while the relay starts.
 	facts := s.lastTuneFacts(ss)
@@ -1366,7 +1479,7 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 	}
 	isHLS := strings.HasPrefix(strings.TrimSpace(string(prefix)), "#EXTM3U") || strings.Contains(strings.ToLower(ctype), "mpegurl")
 	var info *core.MediaInfo
-	if isHLS && !c.Transcode && !ss.copyFirst {
+	if isHLS && !c.Transcode && !ss.copyFirst && !shapeAudio {
 		if s.transcoder() != nil && probe {
 			probeWaitCtx := probeCtx
 			var waitCancel context.CancelFunc
@@ -1410,7 +1523,7 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 		}
 		_, stopStart := armStartBudget(nil)
 		stopStart()
-		ss.owned = s.acquirePassthrough(ss)
+		ss.owned = s.acquirePassthrough(ctx, ss)
 		s.sessionLog(ss).Info("live playback path selected", "path", "hls_passthrough", "analyzed", ss.info.MediaInfo != nil)
 		return nil
 	}
@@ -1424,7 +1537,20 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 			return err
 		}
 	}
+	// The live probe's two sample windows (2s and 3s) start before
+	// the provider redirect completes. If the first window was lost
+	// waiting for TS bytes, give a failed probe one fresh sample on the
+	// already open relay. Never delay failover or a best-effort tune.
+	lateTS := singleInput && len(prefix) > 0 && prefix[0] == 0x47 && time.Since(probeStarted) >= 2*time.Second
 	info, err = s.takeEarlyProbe(probeCtx, ss, probeCh)
+	if err != nil && lateTS && probeCh != nil && !ss.caps.BestEffortLiveStart && ctx.Err() == nil {
+		switch Diagnose("probe", err).Code {
+		case "timeout", "source_unavailable":
+			retryCtx, cancel := context.WithTimeout(ctx, liveSampleBudget)
+			info, err = s.probeSessionInput(retryCtx, ss)
+			cancel()
+		}
+	}
 	if err != nil {
 		return Diagnose("probe", err)
 	}
@@ -1549,7 +1675,11 @@ func (s *Service) serveOwnedPlaylist(w http.ResponseWriter, r *http.Request, ss 
 		return
 	}
 	prefix := "/livetv/sessions/" + ss.info.ID + "/0/"
-	if serveLiveCaptionMaster(w, r, ss, lease.tl, prefix) {
+	master := &manifestDelivery{ResponseWriter: w}
+	if serveLiveCaptionMaster(master, r, ss, lease.tl, prefix) {
+		if master.delivered() {
+			s.renewManifestLease(r, ss)
+		}
 		return
 	}
 	body, window := lease.tl.renderSnapshot(func(seq int64, ext string) string {
@@ -1563,7 +1693,9 @@ func (s *Service) serveOwnedPlaylist(w http.ResponseWriter, r *http.Request, ss 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodHead {
-		w.Write(body)
+		if n, err := w.Write(body); err == nil && n == len(body) && n > 0 {
+			s.renewManifestLease(r, ss)
+		}
 	}
 }
 
@@ -1628,11 +1760,12 @@ func (s *Service) passthroughToRelay(ctx context.Context, ss *session) (*ownedLe
 // ServeRelaySegment serves segment n of the session's owned timeline (or of
 // its shared broadcast).
 func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id string, n int, u *core.User) {
-	ss, err := s.getSession(r.Context(), id, u)
+	ss, done, err := s.beginDelivery(r, id, u)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
+	defer done()
 	ss.mu.Lock()
 	shared := ss.broadcast != nil
 	fmp4 := broadcastUsesFMP4(ss.caps)
@@ -1645,7 +1778,7 @@ func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id s
 	}
 	if shared {
 		if n == transcode.InitSegment {
-			s.serveBroadcastInit(w, r, ss)
+			s.serveBroadcastInit(w, r, ss, r.URL.Path)
 			return
 		}
 		if n < 0 {
@@ -1663,7 +1796,7 @@ func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id s
 		writeStreamError(w, core.ErrNotFound)
 		return
 	}
-	seg, err := lease.tl.segment(r.Context(), int64(n))
+	seg, paced, err := lease.tl.segment(r.Context(), int64(n))
 	if err != nil {
 		writeStreamError(w, err)
 		return
@@ -1675,11 +1808,12 @@ func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id s
 	if seg.ext == "m4s" {
 		ctype = "video/mp4"
 	}
+	core.SetMediaPaced(w, paced)
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(seg.data)))
 	w.Header().Set("Cache-Control", "private, max-age=60")
 	armWriteDeadline(w)
-	observed := s.observeMedia(w, ss)
+	observed := s.observeRequestedMedia(w, r, ss)
 	defer observed.done()
 	observed.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
@@ -1712,8 +1846,15 @@ func (s *Service) sessionLivenessLocked(ss *session, now time.Time) core.Session
 		in.MediaBytes = max(int64(1), ss.bytesServed)
 	}
 	liveness := core.EvaluateSessionLiveness(in, now)
-	// Player observations renew the lease independently of media reads.
-	if !ss.closed && !ss.lastControl.IsZero() && now.Sub(ss.lastControl) <= in.IdleTimeout {
+	deliveryPending := false
+	if ss.pendingDeliveries.Load() > 0 {
+		manager, _ := s.transcoder().(*transcode.Manager)
+		deliveryPending = now.Sub(time.Unix(0, ss.lastDeliveryStart.Load())) <= manager.SegmentDeliveryTimeout()
+	}
+	// Player observations and completed deliveries renew the viewer lease
+	// independently of playback accounting.
+	if !ss.closed && (deliveryPending ||
+		!ss.lastControl.IsZero() && now.Sub(ss.lastControl) <= in.IdleTimeout) {
 		liveness.Expired = false
 	}
 	return liveness
@@ -1824,7 +1965,7 @@ func (s *Service) providerConnectionCapError(sourceID string, maxConns, inUse in
 	}
 }
 
-func (s *Service) wrapProviderConnectionCap(sourceID string, err error) error {
+func (s *Service) wrapProviderConnectionCap(ctx context.Context, sourceID string, err error) error {
 	if err == nil || !errors.Is(err, ErrProviderBusy) {
 		return err
 	}
@@ -1832,7 +1973,7 @@ func (s *Service) wrapProviderConnectionCap(sourceID string, err error) error {
 	if errors.As(err, &existing) {
 		return err
 	}
-	maxConns := s.sourceConnectionLimit(sourceID)
+	maxConns := s.sourceConnectionLimit(ctx, sourceID)
 	inUse := s.sourceConnectionsInUse(sourceID)
 	return s.providerConnectionCapError(sourceID, maxConns, inUse, err)
 }

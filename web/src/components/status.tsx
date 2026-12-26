@@ -1,7 +1,7 @@
 import { Badge, cn } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, CheckCircle2, CircleSlash, HelpCircle, XCircle } from "lucide-react";
 import { localized, t } from "../i18n";
-import type { HealthLevel } from "../lib/health";
+import type { HealthLevel, HealthStep } from "../lib/health";
 
 export const LEVEL_LABEL: Record<HealthLevel, string> = localized(() => ({
   ok: t("Healthy"),
@@ -64,8 +64,28 @@ export function LevelBadge({ level, label }: { level: HealthLevel; label?: strin
             ? CircleSlash
             : HelpCircle;
   return (
-    <Badge variant={variant}>
+    <Badge variant={variant} className="shrink-0 whitespace-nowrap">
       <Icon size={12} aria-hidden /> {label ?? LEVEL_LABEL[level]}
     </Badge>
+  );
+}
+
+/**
+ * What an update finishing in the background is doing now, as one line:
+ * plain words, then the technical name small and muted.
+ */
+export function UpgradeStepLine({ step, className }: { step: HealthStep; className?: string }) {
+  const timing = [step.percent, step.timing].filter(Boolean).join(" · ");
+  return (
+    <span
+      className={cn("block text-pretty text-xs text-fg-muted [overflow-wrap:anywhere]", className)}
+    >
+      {step.label}
+      {step.name ? (
+        <span className="ml-1 font-mono text-[11px] text-fg-subtle">({step.name})</span>
+      ) : null}
+      {timing ? <span className="block tabular-nums">{timing}</span> : null}
+      {step.progress ? <span className="block tabular-nums">{step.progress}</span> : null}
+    </span>
   );
 }

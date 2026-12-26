@@ -14,8 +14,12 @@ import (
 )
 
 func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
-	if h.deps.IdentityGrants == nil || h.deps.Frontends == nil {
-		writeError(w, 503, "unavailable", "Web player unavailable")
+	w.Header().Set("Cache-Control", "no-store")
+	unavailable := func() {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false, "players": []webPlayerOption{}})
+	}
+	if h.deps.IdentityGrants == nil {
+		unavailable()
 		return
 	}
 	var viewer *core.Viewer
@@ -52,8 +56,64 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_app", "Unknown web player")
 		return
 	}
-	infos, err := h.deps.Frontends.List(r.Context())
+	discovery := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if !discovery && !csrfOK(r) {
+		writeError(w, 403, "csrf", "Request rejected")
+		return
+	}
+
+	origins := h.localWebPlayerOrigins(r)
+	if h.deps.PeerWebPlayers != nil && r.URL.Query().Get("local") != "1" &&
+		(origins["vela"] == "" || origins["jellyfin"] == "") {
+		peers := h.deps.PeerWebPlayers(r.Context())
+		for _, id := range []string{"vela", "jellyfin"} {
+			if origins[id] == "" {
+				origins[id] = peers[id]
+			}
+		}
+	}
+	if r.URL.Query().Get("app") == "" && origins[target] == "" {
+		target = "vela"
+	}
+	if origins[target] == "" {
+		unavailable()
+		return
+	}
+	players := func(code string) []webPlayerOption {
+		out := make([]webPlayerOption, 0, 2)
+		for _, id := range []string{"vela", "jellyfin"} {
+			if origin := origins[id]; origin != "" {
+				if code != "" {
+					origin += "#code=" + url.QueryEscape(code)
+				}
+				out = append(out, webPlayerOption{ID: id, URL: origin})
+			}
+		}
+		return out
+	}
+	if discovery {
+		writeJSON(w, http.StatusOK, map[string]any{"available": true, "players": players("")})
+		return
+	}
+	code, err := h.deps.IdentityGrants.IssueWebCode(r.Context(), viewer.ID)
+	if err != nil {
+		writeError(w, 503, "unavailable", "Sign-in unavailable")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"available": true, "url": origins[target] + "#code=" + url.QueryEscape(code), "players": players(code)})
+}
+
+type webPlayerOption struct {
+	ID  string `json:"id"`
+	URL string `json:"url"`
+}
+
+func (h *Handler) localWebPlayerOrigins(r *http.Request) map[string]string {
 	origins := map[string]string{}
+	if h.deps.Frontends == nil {
+		return origins
+	}
+	infos, err := h.deps.Frontends.List(r.Context())
 	if err == nil {
 		for _, info := range infos {
 			origin := ""
@@ -117,43 +177,7 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if r.URL.Query().Get("app") == "" && origins[target] == "" {
-		target = "vela"
-	}
-	if origins[target] == "" {
-		writeError(w, 503, "unavailable", "Web player unavailable")
-		return
-	}
-	type player struct {
-		ID  string `json:"id"`
-		URL string `json:"url"`
-	}
-	players := func(code string) []player {
-		out := make([]player, 0, 2)
-		for _, id := range []string{"vela", "jellyfin"} {
-			if origin := origins[id]; origin != "" {
-				if code != "" {
-					origin += "#code=" + url.QueryEscape(code)
-				}
-				out = append(out, player{ID: id, URL: origin})
-			}
-		}
-		return out
-	}
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		writeJSON(w, 200, map[string]any{"available": true, "players": players("")})
-		return
-	}
-	if !csrfOK(r) {
-		writeError(w, 403, "csrf", "Request rejected")
-		return
-	}
-	code, err := h.deps.IdentityGrants.IssueWebCode(r.Context(), viewer.ID)
-	if err != nil {
-		writeError(w, 503, "unavailable", "Sign-in unavailable")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"url": origins[target] + "#code=" + url.QueryEscape(code), "players": players(code)})
+	return origins
 }
 
 // velaPlayerAddress resolves the Vela web address shared by the sign-in

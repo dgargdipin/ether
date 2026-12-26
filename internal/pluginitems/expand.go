@@ -133,11 +133,13 @@ type ExpansionAttempt struct {
 // captured by the scheduler. A missing or replaced kind cannot start a run.
 func (s *Service) MarkFacetExpansionRunning(ctx context.Context, kind KindRecord, facet, valueKey string) (ExpansionAttempt, error) {
 	attempt := ExpansionAttempt{id: rand.Text(), kind: kind, facet: facet, valueKey: valueKey}
-	mu := s.kindLock(kind.PluginID, kind.KindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, kind.PluginID, kind.KindKey)
+	if err != nil {
+		return attempt, err
+	}
+	defer unlock()
 
-	err := s.db.QueryRowContext(ctx, `
+	err = s.db.QueryRowContext(ctx, `
 INSERT INTO plugin_facet_expansions AS e
 	(plugin_id, kind_key, library_id, facet, value_key, state, started_at, finished_at, items_added, error, decl_hash, kind_revision, attempt_id, resume)
 SELECT plugin_id, kind_key, library_id, ?, ?, ?, ?, 0, 0, '', decl_hash, schema_version, ?, ''
@@ -174,11 +176,13 @@ func (s *Service) FinishFacetExpansion(ctx context.Context, attempt ExpansionAtt
 	}
 	errMsg = textclip.Bytes(errMsg, 1024)
 	kind := attempt.kind
-	mu := s.kindLock(kind.PluginID, kind.KindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, kind.PluginID, kind.KindKey)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 UPDATE plugin_facet_expansions AS e
 SET state = ?, finished_at = ?, items_added = ?, error = ?, resume = ?, declared_children = ?,
 	stored_children = (SELECT COALESCE(SUM(t.child_count), 0) FROM plugin_item_parent_tally t

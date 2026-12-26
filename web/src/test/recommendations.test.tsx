@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FEATURED_BANNER,
@@ -233,7 +234,7 @@ describe("Recommendations designer", () => {
     expect(opening.getByRole("heading", { name: "Edge of Your Seat" })).toBeInTheDocument();
     expect(opening.getByText("See all")).toBeInTheDocument();
     fireEvent.click(drawer.getByRole("button", { name: "Add to Home" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1), WAIT);
     const saved = calls(fake, "PUT", "/pages/home")[0]!.body as RowPage;
     expect(
@@ -275,13 +276,18 @@ describe("Recommendations designer", () => {
     expect(added.id).toMatch(/^r[a-z0-9]{8}$/);
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), WAIT);
-    expect(screen.getByRole("button", { name: /^\d+ changes?$/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(
+      screen.getByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1), WAIT);
     const put = calls(fake, "PUT", "/pages/home")[0]!.body as RowPage;
     expect(put.rows.some((r) => r.id === added.id)).toBe(true);
     await waitFor(
-      () => expect(screen.queryByRole("button", { name: /^\d+ changes?$/ })).toBeNull(),
+      () =>
+        expect(
+          screen.queryByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ }),
+        ).toBeNull(),
       WAIT,
     );
   });
@@ -424,11 +430,15 @@ describe("Recommendations designer", () => {
   it("keeps the draft when you leave and restores it, then Discard drops it", async () => {
     await home();
     await rowAction("Continue Watching", "Remove from Home");
-    expect(await screen.findByRole("button", { name: /^\d+ changes?$/ }, WAIT)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ }, WAIT),
+    ).toBeInTheDocument();
     await waitFor(() => expect(peekDraft("home")).not.toBeNull(), WAIT);
     cleanup();
     renderApp("/recommendations");
-    expect(await screen.findByRole("button", { name: /^\d+ changes?$/ }, WAIT)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ }, WAIT),
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Discard/ }));
     const confirm = within(
       await screen.findByRole("dialog", { name: "Discard page changes?" }, WAIT),
@@ -436,7 +446,9 @@ describe("Recommendations designer", () => {
     expect(confirm.getByText(/unsaved changes?\./)).toBeInTheDocument();
     fireEvent.click(confirm.getByRole("button", { name: "Discard" }));
     await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /^\d+ changes?$/ })).toBeNull(),
+      expect(
+        screen.queryByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ }),
+      ).toBeNull(),
     );
     expect(peekDraft("home")).toBeNull();
   });
@@ -444,7 +456,7 @@ describe("Recommendations designer", () => {
   it("says when someone else saved the page first", async () => {
     const { fake } = await home();
     await rowAction("Continue Watching", "Remove from Home");
-    await screen.findByRole("button", { name: /^\d+ changes?$/ }, WAIT);
+    await screen.findByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ }, WAIT);
     // Another owner edits the same row first.
     const savedBefore = (await fake
       .fetch("/ether/api/pages/home")
@@ -459,7 +471,7 @@ describe("Recommendations designer", () => {
         ),
       }),
     });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     expect(
       await screen.findByText(/Someone else saved this page while you were editing/, {}, WAIT),
     ).toBeInTheDocument();
@@ -476,7 +488,7 @@ describe("Recommendations designer", () => {
       headers: { "If-Match": String(current.page.revision) },
       body: JSON.stringify({ ...current.page, tuning: { discovery: 0.7 } }),
     });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(peekDraft("home")).toBeNull(), WAIT);
     const latest = (await fake
       .fetch("/ether/api/pages/home")
@@ -515,7 +527,7 @@ describe("Recommendations designer", () => {
     );
     await screen.findByRole("region", { name: "#2: Continue Watching" }, WAIT);
     expect(peekDraft("home")?.rows[1]?.source.kind).toBe("continue");
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(screen.getByText("Saved. Home updated.")).toBeVisible(), WAIT);
   });
 
@@ -533,7 +545,7 @@ describe("Recommendations designer", () => {
     const drawer = await screen.findByRole("dialog", {}, WAIT);
     fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), WAIT);
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(peekDraft("home")).toBeNull(), WAIT);
     expect(added).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
@@ -546,7 +558,7 @@ describe("Recommendations designer", () => {
     );
     await screen.findByRole("region", { name: "#2: Family Movie Night" }, WAIT);
     const submitted = peekDraft("home")!;
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(peekDraft("home")).toBeNull(), WAIT);
     expect(screen.queryByRole("button", { name: "Recover draft" })).toBeNull();
 
@@ -557,7 +569,7 @@ describe("Recommendations designer", () => {
       next.fetch = fake.fetch;
     });
     await screen.findByRole("region", { name: "#2: Family Movie Night" }, WAIT);
-    expect(screen.queryByRole("button", { name: /^\d+ changes?$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Recover draft" })).toBeNull();
     expect(peekDraft("home")).toBeNull();
   });
@@ -588,7 +600,7 @@ describe("Recommendations designer", () => {
     await screen.findByRole("region", { name: /Continue Watching/ }, WAIT);
     expect(screen.queryByRole("button", { name: "Recover draft" })).toBeNull();
     expect(Boolean(loadDraft("home", 1))).toBe(action === "Recover draft");
-    expect(Boolean(screen.queryByRole("button", { name: "Save" }))).toBe(
+    expect(Boolean(screen.queryByRole("button", { name: "Save changes" }))).toBe(
       action === "Recover draft",
     );
   });
@@ -642,6 +654,113 @@ describe("Recommendations designer", () => {
       Number(element.getAttribute("aria-label")?.match(/^#(\d+):/)?.[1]);
     expect(slot(south)).toBe(slot(north) + 1);
   });
+
+  it.each(["Cancel", "Escape"])("leaves child settings alone after %s", async (close) => {
+    const { fake } = renderApp("/recommendations?editing=3");
+    const user = userEvent.setup();
+    await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
+    const exitingOverlay = document.createElement("div");
+    if (close === "Escape") {
+      exitingOverlay.setAttribute("data-ui-overlay", "");
+      document.body.append(exitingOverlay);
+    }
+    try {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Set up a kid’s viewing" }));
+      const setup = await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT);
+      fireEvent.click(within(setup).getByRole("radio", { name: "Young children" }));
+      if (close === "Escape") await user.keyboard("{Escape}");
+      else await user.click(within(setup).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(setup).not.toBeInTheDocument(), WAIT);
+      expect(calls(fake, "PATCH", "/users/3")).toHaveLength(0);
+      expect(calls(fake, "PUT", "/safety/policies/3")).toHaveLength(0);
+      expect(calls(fake, "PUT", "/pages/")).toHaveLength(0);
+      expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+    } finally {
+      exitingOverlay.remove();
+    }
+  });
+
+  it("cleans old child setup storage at Console startup", async () => {
+    localStorage.setItem("ether.childSetup.pending", "yes");
+    localStorage.setItem("ether.childSetup.pending:3", "yes");
+    localStorage.setItem("ether.childSetup.pending:9", "yes");
+    localStorage.setItem("ether.recommendations.compact", "true");
+    renderApp("/");
+    await waitFor(() => {
+      expect(localStorage.getItem("ether.childSetup.pending")).toBeNull();
+      expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+      expect(localStorage.getItem("ether.childSetup.pending:9")).toBeNull();
+    }, WAIT);
+    expect(localStorage.getItem("ether.recommendations.compact")).toBe("true");
+  });
+
+  it.each(["retry", "reopen"])(
+    "keeps a partial save inside child setup and can %s",
+    async (action) => {
+      let savedRating = false;
+      let rejectHomeRead = true;
+      const { fake } = renderApp("/recommendations?editing=3&task=child", {}, (fixture) => {
+        const fetch = fixture.fetch;
+        fixture.fetch = async (input, init) => {
+          const path = String(input);
+          if (savedRating && rejectHomeRead && path.endsWith("/pages/home") && !init?.method) {
+            rejectHomeRead = false;
+            return Response.json(
+              { error: { message: "Fixture Home save failed" } },
+              { status: 500 },
+            );
+          }
+          const response = await fetch(input, init);
+          if (init?.method === "PATCH" && path.endsWith("/users/3") && response.ok)
+            savedRating = true;
+          return response;
+        };
+      });
+      const setup = await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT);
+      const wizard = within(setup);
+      fireEvent.click(wizard.getByRole("radio", { name: "Young children" }));
+      const next = wizard.getByRole("button", { name: "Next" });
+      for (let step = 0; step < 2; step++) {
+        await waitFor(() => expect(next).toBeEnabled(), WAIT);
+        fireEvent.click(next);
+      }
+      fireEvent.click(wizard.getByRole("switch", { name: "Only rows I choose" }));
+      fireEvent.click(next);
+      fireEvent.click(wizard.getByRole("button", { name: "Save" }));
+
+      const alert = await wizard.findByRole("alert", {}, WAIT);
+      expect(alert).toHaveTextContent("Some child settings were saved. Try again to finish setup.");
+      expect(alert).toHaveTextContent("Fixture Home save failed");
+      expect(wizard.getByRole("heading", { name: /Check what they’ll see/ })).toBeVisible();
+      expect(
+        wizard.getByText("Every page, search and library only shows TV-Y and below."),
+      ).toBeVisible();
+      expect(calls(fake, "PATCH", "/users/3")[0]?.body).toMatchObject({ maxContentRating: "TV-Y" });
+      expect(calls(fake, "PUT", "/pages/home")).toHaveLength(0);
+      expect(localStorage.getItem("ether.childSetup.pending:3")).toBeNull();
+
+      if (action === "retry") {
+        fireEvent.click(wizard.getByRole("button", { name: "Try again" }));
+        await waitFor(() => expect(setup).not.toBeInTheDocument(), WAIT);
+        expect(calls(fake, "PATCH", "/users/3")).toHaveLength(1);
+        expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1);
+      } else {
+        fireEvent.click(wizard.getByRole("button", { name: "Cancel" }));
+        await waitFor(() => expect(setup).not.toBeInTheDocument(), WAIT);
+        fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
+        fireEvent.click(screen.getByRole("menuitem", { name: "Set up a kid’s viewing" }));
+        const reopened = within(
+          await screen.findByRole("dialog", { name: "Set up The Kids as a child" }, WAIT),
+        );
+        expect(
+          await reopened.findByRole("button", { name: "Content rating limit" }, WAIT),
+        ).toHaveTextContent("TV-Y");
+        expect(reopened.queryByRole("alert")).toBeNull();
+        expect(calls(fake, "PUT", "/pages/home")).toHaveLength(0);
+      }
+    },
+  );
 
   it("keeps saved safety settings when applying a child preset and opting in to its keyword blocks", async () => {
     const { fake } = renderApp("/recommendations?editing=3");
@@ -779,7 +898,7 @@ describe("Recommendations designer", () => {
     fireEvent.click(suggestions);
     expect(suggestions).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Whose screen" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => {
       const page = calls(fake, "PUT", "/pages/home")[0]?.body as RowPage;
       expect(page?.variants).toContainEqual(
@@ -813,10 +932,10 @@ describe("Recommendations designer", () => {
       return home("everyone");
     };
     const save = async (fake: Awaited<ReturnType<typeof open>>["fake"]) => {
-      fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
       await screen.findByText("Saved. Home updated.", {}, WAIT);
       await waitFor(() => {
-        expect(screen.queryByRole("button", { name: /^Save$/ })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
         expect(lastPreview(fake).page).toBeUndefined();
       }, WAIT);
     };
@@ -910,8 +1029,8 @@ it("does not save a phantom draft when the server returns the banner after the s
     row("rbannerxx", FEATURED_BANNER, { mode: "auto", audience: everyone }),
   ]);
   await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
-  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
-  expect(screen.queryByRole("button", { name: /^\d+ changes?$/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ })).toBeNull();
   expect(peekDraft("home")).toBeNull();
 });
 
@@ -1019,7 +1138,7 @@ it("slides rows live during pointer drag, keeps previews intact, and saves the n
   expect(await screen.findByRole("region", { name: "#1: Live now" }, WAIT)).toBeVisible();
   expect(await screen.findByRole("region", { name: "#2: Continue Watching" }, WAIT)).toBeVisible();
   expect(screen.queryByText("No titles right now")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
   await waitFor(() => expect(calls(fake, "PUT", "/pages/home")).toHaveLength(1), WAIT);
   await waitFor(() => expect(lastPreview(fake).page).toBeUndefined(), WAIT);
   const movedLive = await screen.findByRole("region", { name: "#1: Live now" }, WAIT);
@@ -1064,7 +1183,7 @@ describe("default rows that load slowly", () => {
     expect(
       screen.queryByText("Default rows are in the draft: save the page to keep them"),
     ).toBeNull();
-    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
   });
 
   it("adds a linked collection directly into the target page draft and filters Collections on this server by server libraries", async () => {
@@ -1076,7 +1195,9 @@ describe("default rows that load slowly", () => {
     expect(peekDraft("library:1/recommended")).toBeNull();
     fireEvent.click(placement.getByRole("button", { name: /^Add to / }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), WAIT);
-    expect(screen.getByRole("button", { name: /^\d+ changes?$/ })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^\d+ changes?(?: · \d+ viewers?)?$/ }),
+    ).toBeInTheDocument();
     expect(
       loadDraft("library:1/recommended", 0)?.rows.some(
         (r) => r.source.kind === "collection" && r.source.params?.collection === "c1",
@@ -1142,10 +1263,10 @@ describe("default rows that load slowly", () => {
 
     // Switching back to source clears both back to undefined.
     fireEvent.click(within(numbered).getByRole("radio", { name: "Like the source" }));
-    fireEvent.click(within(trailer).getByRole("radio", { name: "Follow the source" }));
+    fireEvent.click(within(trailer).getByRole("radio", { name: "Like the source" }));
     await waitFor(() => {
       expect(within(numbered).getByRole("radio", { name: "Like the source" })).toBeChecked();
-      expect(within(trailer).getByRole("radio", { name: "Follow the source" })).toBeChecked();
+      expect(within(trailer).getByRole("radio", { name: "Like the source" })).toBeChecked();
     }, WAIT);
   });
 });

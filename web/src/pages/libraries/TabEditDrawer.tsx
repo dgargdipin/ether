@@ -593,7 +593,8 @@ export function AddTabPickerDrawer({
 
 function previewPosterSrc(item: LibraryTabPreviewItem): string | undefined {
   if (item.poster) return item.poster;
-  const pluginArt = item.art?.find((a) => a.role === "poster")?.url ?? item.art?.[0]?.url;
+  const art = item.art?.find((a) => a.role === "poster") ?? item.art?.[0];
+  const pluginArt = art?.proxyUrl ?? art?.url;
   if (pluginArt) return pluginArt;
   return titlePosterURL(item, 185);
 }
@@ -1000,7 +1001,7 @@ function TabEditDrawerInner({
               </Button>
             ) : null}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               {t("Cancel")}
             </Button>
@@ -1117,7 +1118,7 @@ function TabEditDrawerInner({
                                 setDraft({ ...draft, facet: facet.id, label: nextLabel });
                               }}
                               className={cn(
-                                "rounded-lg border px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                "rounded-lg border px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10",
                                 active
                                   ? "border-primary bg-primary-subtle text-primary"
                                   : "border-border bg-bg-subtle/50 text-fg hover:bg-surface-hover",
@@ -1147,7 +1148,7 @@ function TabEditDrawerInner({
                             setDraft({ ...draft, facet: facet.id, label: nextLabel });
                           }}
                           className={cn(
-                            "rounded-lg border px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                            "rounded-lg border px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10",
                             active
                               ? "border-primary bg-primary-subtle text-primary"
                               : "border-border bg-bg-subtle/50 text-fg hover:bg-surface-hover",
@@ -1307,7 +1308,7 @@ function TabEditDrawerInner({
                 <Plus size={14} />
                 {t("Add rule")}
               </Button>
-              <div className="w-48">
+              <div className="w-full sm:w-48">
                 <Select
                   aria-label={t("More conditions")}
                   value=""

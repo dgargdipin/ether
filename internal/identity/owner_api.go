@@ -277,6 +277,7 @@ func (g *Grants) ListOwnerAPI(ctx context.Context, ownerID int64) ([]OwnerAPIGra
 	// Read the queue before the rows, as Resolve does: a touch missing
 	// from the queue has already reached the row.
 	pending, _ := g.snapshotTouches()
+	shared := store.PendingBookkeepingValues(g.db, (grantTouchKey{surface: SurfaceOwnerAPI}).bookkeepingKey().Kind)
 	rows, err := g.db.QueryContext(ctx, `SELECT hash,client,scopes,created,last_used,expires FROM identity_grants WHERE viewer_id=? AND surface=? AND revoked=0 AND expires>? ORDER BY created DESC, hash`, ownerID, SurfaceOwnerAPI, g.now().UnixMilli())
 	if err != nil {
 		return nil, err
@@ -291,8 +292,10 @@ func (g *Grants) ListOwnerAPI(ctx context.Context, ownerID int64) ([]OwnerAPIGra
 		if r.Expires == ownerAPINoExpiry {
 			r.Expires = 0
 		}
-		if touch, ok := pending[grantTouchKey{hash: r.ID, surface: SurfaceOwnerAPI}]; ok && touch.now > r.LastUsed {
-			r.LastUsed = touch.now
+		key := grantTouchKey{hash: r.ID, surface: SurfaceOwnerAPI}
+		r.LastUsed = max(r.LastUsed, pending[key].now)
+		if value, ok := shared[r.ID]; ok {
+			r.LastUsed = max(r.LastUsed, value.(grantTouch).now)
 		}
 		out = append(out, r)
 	}

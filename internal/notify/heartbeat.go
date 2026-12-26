@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type Heartbeat struct {
@@ -19,7 +21,7 @@ type Heartbeat struct {
 
 func (s *Service) HeartbeatSettings(ctx context.Context, redact bool) (Heartbeat, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT config FROM notify_settings WHERE id='heartbeat'`).Scan(&raw)
+	err := store.WorkDB(ctx, s.db).QueryRowContext(ctx, `SELECT config FROM notify_settings WHERE id='heartbeat'`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Heartbeat{}, nil
 	}
@@ -53,7 +55,7 @@ func (s *Service) SaveHeartbeat(ctx context.Context, h Heartbeat) error {
 		return errors.New("heartbeat URL required")
 	}
 	raw, _ := json.Marshal(h)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO notify_settings(id,config) VALUES('heartbeat',?) ON CONFLICT(id) DO UPDATE SET config=excluded.config`, string(raw))
+	_, err := store.WorkDB(ctx, s.db).ExecContext(ctx, `INSERT INTO notify_settings(id,config) VALUES('heartbeat',?) ON CONFLICT(id) DO UPDATE SET config=excluded.config`, string(raw))
 	return err
 }
 

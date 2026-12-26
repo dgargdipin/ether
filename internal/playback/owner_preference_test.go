@@ -2,10 +2,12 @@ package playback
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -172,7 +174,7 @@ type rememberedPreferenceResolver struct {
 	release string
 }
 
-func (r *rememberedPreferenceResolver) ActiveViewerChoiceRelease(core.ResolveRequest) string {
+func (r *rememberedPreferenceResolver) ActiveViewerChoiceRelease(context.Context, core.ResolveRequest) string {
 	return r.release
 }
 
@@ -252,7 +254,7 @@ func TestEncoderCapacityKeepsPlayingPreference(t *testing.T) {
 	}
 	choices.release = ""
 	pins.set("", "A", true)
-	if !h.m.hasAuthoritativeAutoChoice(preferenceSession(h), "A") || h.m.hasAuthoritativeAutoChoice(preferenceSession(h), "B") {
+	if !h.m.hasAuthoritativeAutoChoice(t.Context(), preferenceSession(h), "A") || h.m.hasAuthoritativeAutoChoice(t.Context(), preferenceSession(h), "B") {
 		t.Fatal("delivery estimate protection does not follow the playing preference")
 	}
 }
@@ -340,52 +342,54 @@ func TestIneligiblePreferenceRejectedFromStoredSources(t *testing.T) {
 // the resume release before warming it: an untried preference is resolved
 // instead of the remembered fallback.
 func TestPrewarmResumeHonoursPreference(t *testing.T) {
-	db, err := store.OpenMemory(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	dir := t.TempDir()
-	shared := func(h *harness, o *Options) {
-		h.db = db
-		h.dataDir = dir
-		o.DataDir = dir
-	}
-	rels := func() []*fakeRelease {
-		return []*fakeRelease{mkv("A", 20<<20, time.Minute), mkv("B", 20<<20, time.Minute)}
-	}
-	caps := defaultCaps("shield")
-	h1 := newHarness(t, rels(), []string{"B"}, shared)
-	ps, err := h1.m.Prepare(context.Background(), owner, movieKey, caps)
-	if err != nil {
-		t.Fatalf("seed Prepare: %v", err)
-	}
-	h1.m.waitResumeSaves()
-	h1.m.Stop(ps.ID)
-	if err := h1.m.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`DELETE FROM playback_probe`); err != nil {
-		t.Fatal(err)
-	}
-	for _, eligible := range []bool{false, true} {
-		h := newHarness(t, rels(), []string{"A", "B"}, shared)
-		pins := &preferenceResolver{Resolver: h.resolver}
-		pins.set("", "A", eligible)
-		h.m.deps.Resolver = pins
-		if err := h.m.ProbeMetadata(context.Background(), owner, movieKey, caps); err != nil {
-			t.Fatalf("eligible=%v ProbeMetadata: %v", eligible, err)
+	synctest.Test(t, func(t *testing.T) {
+		db, err := store.OpenMemory(context.Background())
+		if err != nil {
+			t.Fatal(err)
 		}
-		if calls := h.resolver.callCount(); (calls > 0) != eligible {
-			t.Fatalf("eligible=%v: %d resolver calls", eligible, calls)
+		t.Cleanup(func() { db.Close() })
+		dir := t.TempDir()
+		shared := func(h *harness, o *Options) {
+			h.db = db
+			h.dataDir = dir
+			o.DataDir = dir
 		}
-		if err := h.m.Close(); err != nil {
+		rels := func() []*fakeRelease {
+			return []*fakeRelease{mkv("A", 20<<20, time.Minute), mkv("B", 20<<20, time.Minute)}
+		}
+		caps := defaultCaps("shield")
+		h1 := newBubbleHarness(t, rels(), []string{"B"}, shared)
+		ps, err := h1.m.Prepare(context.Background(), owner, movieKey, caps)
+		if err != nil {
+			t.Fatalf("seed Prepare: %v", err)
+		}
+		h1.m.waitResumeSaves()
+		h1.m.Stop(ps.ID)
+		if err := h1.m.Close(); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.Exec(`DELETE FROM playback_probe`); err != nil {
 			t.Fatal(err)
 		}
-	}
+		for _, eligible := range []bool{false, true} {
+			h := newBubbleHarness(t, rels(), []string{"A", "B"}, shared)
+			pins := &preferenceResolver{Resolver: h.resolver}
+			pins.set("", "A", eligible)
+			h.m.deps.Resolver = pins
+			if err := h.m.ProbeMetadata(context.Background(), owner, movieKey, caps); err != nil {
+				t.Fatalf("eligible=%v ProbeMetadata: %v", eligible, err)
+			}
+			if calls := h.resolver.callCount(); (calls > 0) != eligible {
+				t.Fatalf("eligible=%v: %d resolver calls", eligible, calls)
+			}
+			if err := h.m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`DELETE FROM playback_probe`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }
 
 // realPinResolver opens releases with the harness resolver but answers pin
@@ -406,11 +410,11 @@ func (r realPinResolver) PreferredRelease(req core.ResolveRequest) (string, bool
 
 func newRealPins(t *testing.T, h *harness, key core.RatingKey, preferred string) *resolver.Service {
 	t.Helper()
-	db, err := store.OpenMemory(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	return installRealPins(t, h, store.OpenTest(t), key, preferred)
+}
+
+func installRealPins(t *testing.T, h *harness, db *sql.DB, key core.RatingKey, preferred string) *resolver.Service {
+	t.Helper()
 	svc := resolver.New(nil, nil, db, config.Defaults(t.TempDir()), resolver.Options{})
 	t.Cleanup(func() { svc.Close() })
 	if _, err := svc.PinWithFallback(context.Background(), key, "", core.Release{ID: preferred, Name: "Release." + preferred}, "", true); err != nil {
@@ -566,79 +570,81 @@ func TestPlexRetryClaimFollowsPreference(t *testing.T) {
 		{name: "other preference in failure window", preferred: "B", wantReuse: true, wantPref: "B", wantFailed: true, triedB: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t, []*fakeRelease{mkv("A", 10_000, time.Minute), mkv("B", 10_000, time.Minute)}, []string{"A", "B"}, func(h *harness, o *Options) {
-				o.AbandonedPrepareGrace = 500 * time.Millisecond
-			})
-			engine := &ownedTestEngine{Engine: h.engine, openEntered: make(chan struct{}), openRelease: make(chan struct{})}
-			var unblock sync.Once
-			defer unblock.Do(func() { close(engine.openRelease) })
-			h.m.deps.Engine = engine
-			r := abandonedRetryResolver{
-				Resolver: h.resolver, selector: core.VersionSelectorPrefix + "original",
-				retryStarted: make(chan struct{}), failRetry: make(chan struct{}),
-			}
-			pins := &preferenceResolver{Resolver: r}
-			h.m.deps.Resolver = pins
-			caps := defaultCaps("plex-retry")
-			caps.Protocol = "plex"
-
-			request, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			decision := make(chan error, 1)
-			go func() {
-				_, err := h.m.PrepareWithin(request, 0, owner, movieKey, caps, r.selector, false)
-				decision <- err
-			}()
-			waitRetirementTest(t, engine.openEntered, "source open")
-			cancel()
-			if err := <-decision; !errors.Is(err, context.Canceled) {
-				t.Fatalf("abandoned decision = %v", err)
-			}
-			h.m.mu.Lock()
-			var old *flight
-			for _, f := range h.m.flights {
-				old = f
-			}
-			h.m.mu.Unlock()
-			if old == nil {
-				t.Fatal("missing abandoned flight")
-			}
-			unblock.Do(func() { close(engine.openRelease) })
-			waitRetirementTest(t, old.done, "abandoned preparation")
-			if old.sess == nil || old.err != nil || old.sess.current().releaseID() != "A" {
-				t.Fatalf("abandoned preparation = %v", old.err)
-			}
-
-			// The owner's preference applies to the Auto retry.
-			pins.set("", tc.preferred, tc.eligible)
-			type result struct {
-				ps  *core.PlaySession
-				err error
-			}
-			retry := make(chan result, 1)
-			go func() {
-				ps, err := h.m.PrepareWithin(t.Context(), 0, owner, movieKey, caps, "", false)
-				retry <- result{ps, err}
-			}()
-			waitRetirementTest(t, r.retryStarted, "replacement resolve")
-			close(r.failRetry)
-			got := <-retry
-			if !tc.wantReuse {
-				if got.ps != nil || !errors.Is(got.err, core.ErrNotAvailable) {
-					t.Fatalf("retry claimed the prior preparation against the preference: %v, %v", got.ps != nil, got.err)
+			synctest.Test(t, func(t *testing.T) {
+				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 10_000, time.Minute), mkv("B", 10_000, time.Minute)}, []string{"A", "B"}, func(h *harness, o *Options) {
+					o.AbandonedPrepareGrace = 500 * time.Millisecond
+				})
+				engine := &ownedTestEngine{Engine: h.engine, openEntered: make(chan struct{}), openRelease: make(chan struct{})}
+				var unblock sync.Once
+				defer unblock.Do(func() { close(engine.openRelease) })
+				h.m.deps.Engine = engine
+				r := abandonedRetryResolver{
+					Resolver: h.resolver, selector: core.VersionSelectorPrefix + "original",
+					retryStarted: make(chan struct{}), failRetry: make(chan struct{}),
 				}
-				return
-			}
-			if got.err != nil || got.ps == nil || got.ps.ID != old.sess.id {
-				t.Fatalf("retry = %+v, %v, want the prior preparation", got.ps, got.err)
-			}
-			s := old.sess
-			s.mu.Lock()
-			pref, failed, triedB := s.preference, s.preferenceFailed, slices.Contains(s.tried, "B")
-			s.mu.Unlock()
-			if pref != tc.wantPref || failed != tc.wantFailed || triedB != tc.triedB {
-				t.Fatalf("claimed session preference=%q failed=%v triedB=%v", pref, failed, triedB)
-			}
+				pins := &preferenceResolver{Resolver: r}
+				h.m.deps.Resolver = pins
+				caps := defaultCaps("plex-retry")
+				caps.Protocol = "plex"
+
+				request, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				decision := make(chan error, 1)
+				go func() {
+					_, err := h.m.PrepareWithin(request, 0, owner, movieKey, caps, r.selector, false)
+					decision <- err
+				}()
+				waitRetirementTest(t, engine.openEntered, "source open")
+				cancel()
+				if err := <-decision; !errors.Is(err, context.Canceled) {
+					t.Fatalf("abandoned decision = %v", err)
+				}
+				h.m.mu.Lock()
+				var old *flight
+				for _, f := range h.m.flights {
+					old = f
+				}
+				h.m.mu.Unlock()
+				if old == nil {
+					t.Fatal("missing abandoned flight")
+				}
+				unblock.Do(func() { close(engine.openRelease) })
+				waitRetirementTest(t, old.done, "abandoned preparation")
+				if old.sess == nil || old.err != nil || old.sess.current().releaseID() != "A" {
+					t.Fatalf("abandoned preparation = %v", old.err)
+				}
+
+				// The owner's preference applies to the Auto retry.
+				pins.set("", tc.preferred, tc.eligible)
+				type result struct {
+					ps  *core.PlaySession
+					err error
+				}
+				retry := make(chan result, 1)
+				go func() {
+					ps, err := h.m.PrepareWithin(t.Context(), 0, owner, movieKey, caps, "", false)
+					retry <- result{ps, err}
+				}()
+				waitRetirementTest(t, r.retryStarted, "replacement resolve")
+				close(r.failRetry)
+				got := <-retry
+				if !tc.wantReuse {
+					if got.ps != nil || !errors.Is(got.err, core.ErrNotAvailable) {
+						t.Fatalf("retry claimed the prior preparation against the preference: %v, %v", got.ps != nil, got.err)
+					}
+					return
+				}
+				if got.err != nil || got.ps == nil || got.ps.ID != old.sess.id {
+					t.Fatalf("retry = %+v, %v, want the prior preparation", got.ps, got.err)
+				}
+				s := old.sess
+				s.mu.Lock()
+				pref, failed, triedB := s.preference, s.preferenceFailed, slices.Contains(s.tried, "B")
+				s.mu.Unlock()
+				if pref != tc.wantPref || failed != tc.wantFailed || triedB != tc.triedB {
+					t.Fatalf("claimed session preference=%q failed=%v triedB=%v", pref, failed, triedB)
+				}
+			})
 		})
 	}
 }

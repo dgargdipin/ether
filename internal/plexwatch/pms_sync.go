@@ -359,9 +359,8 @@ func (s *Servers) finishPair(ctx context.Context, p *pmsPair, err error) error {
 			return e
 		}
 	}
-	if err == nil || serverProblem != "" {
-		if _, e := s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET problem=?,checked_at=CASE WHEN ?='' THEN ? ELSE checked_at END WHERE id=?`,
-			serverProblem, serverProblem, now.Unix(), p.serverID); e != nil {
+	if (err == nil && p.client != nil && p.client.contacted) || serverProblem != "" {
+		if e := s.recordPMSContact(ctx, p.serverID, serverProblem, now.Unix()); e != nil {
 			return e
 		}
 	}

@@ -113,6 +113,12 @@ export function formatDate(s: unknown): string {
   return d.toLocaleDateString(getLocale(), { dateStyle: "medium" });
 }
 
+export function formatClockTime(s: unknown): string {
+  const d = s instanceof Date ? s : parseTime(s);
+  if (!d) return "—";
+  return d.toLocaleTimeString(getLocale(), { timeStyle: "short" });
+}
+
 /** Go time.Duration values arrive as nanoseconds. */
 export function formatNanos(ns: unknown): string {
   const v = typeof ns === "number" ? ns : Number(ns);
@@ -148,7 +154,6 @@ function weekdays(width: "short" | "long"): string[] {
   return Array.from({ length: 7 }, (_, i) => fmt.format(Date.UTC(1970, 0, 4 + i)));
 }
 
-export const WEEKDAYS = localized(() => weekdays("short"));
 export const WEEKDAYS_LONG = localized(() => weekdays("long"));
 
 export function formatHour(h: number): string {

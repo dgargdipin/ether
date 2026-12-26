@@ -228,6 +228,8 @@ export interface HealthDecl {
 export interface ScheduleEntry {
   every: string;
   call: string;
+  /** Optional display name or $t: key. */
+  name?: string;
 }
 
 export interface ViewerPermissions {
@@ -237,6 +239,7 @@ export interface ViewerPermissions {
 }
 
 export interface Permissions {
+  tcp?: { destinations: string[]; caSetting?: string; insecureSetting?: string; playback?: boolean };
   network?: string[];
   catalog?: "none" | "read";
   viewers?: ViewerPermissions;
@@ -325,6 +328,8 @@ export interface SettingsSchema {
 }
 
 export interface SourceMeta {
+  /** Where Ether offers the source. Defaults to shared. */
+  scope?: "own" | "shared";
   class: "debrid" | "usenet" | "indexer" | "direct";
   abilities?: string[];
   limits?: Record<string, unknown>;
@@ -351,6 +356,8 @@ export interface FileCoverageResponse {
 export interface SourceSearchMeta {
   categories: number[];
   lookups?: string[];
+  /** Lets Ether send scheduled and warm-up category searches. Defaults to false. */
+  background?: boolean;
 }
 
 export interface ChannelsMeta {
@@ -427,6 +434,10 @@ export interface RuleConditionMeta {
 }
 
 export interface PosterBadgeSetMeta {
+  /** Opt into poster ratings. Push a single value/scale label per title. */
+  ratingMark?: string;
+  /** Optional static SVG, up to 8192 bytes. The rating mark is the text fallback. */
+  ratingIconSvg?: string;
   key: string;
   label: string;
   description?: string;
@@ -871,6 +882,10 @@ export interface KindField {
   label: string;
   indexed?: boolean;
   enum?: string[];
+  /** An indexed bool storing only true. An absent value is false. */
+  presence?: boolean;
+  /** Subset of enum values shown in facet pickers. */
+  facetValues?: string[];
   values?: string[];
   /** Set false to hide this field from rule and facet pickers. */
   rules?: boolean;
@@ -1001,6 +1016,8 @@ export interface MediaKindMeta {
   key: string;
   label: string;
   media?: MediaClass;
+  /** Expose metadata to the console and adapters. All levels must lack playback and launch. */
+  metadataOnly?: boolean;
   library: KindLibraryDecl;
   levels: KindLevel[];
   fields?: KindField[];
@@ -1017,7 +1034,12 @@ export interface MediaKindMeta {
     /** On-demand background slice expansion when a viewer opens a bucket or person. */
     expand?: KindBrowseExpand;
   };
-  sync: { mode: "pull" | "push"; refresh?: string; undo?: "snapshots" | "ids" };
+  sync: {
+    mode: "pull" | "push";
+    refresh?: string;
+    onOpen?: { job?: string };
+    undo?: "snapshots" | "ids";
+  };
   cache?: { maxBytes?: number; ttl?: string };
   match?: { thresholdDefault?: number };
   /** The catalogue provider implements lyrics() (POST /ether/v1/kinds/{kind}/lyrics). */
@@ -1171,15 +1193,23 @@ export interface SetupStep {
   optional?: boolean;
   grant?: "folders";
   appToken?: string;
-  pairing?: SetupPairing;
+  pairing?: SetupPairing | AdapterSetupPairing;
   link?: string;
   linkLabel?: string;
 }
 
 /** Two distinct plugin routes under /ether/v1/setup/<step>/. */
 export interface SetupPairing {
+  adapter?: never;
   start: string;
   poll: string;
+}
+
+/** Key of this plugin's frontend adapter with pairingPaths. */
+export interface AdapterSetupPairing {
+  adapter: string;
+  start?: never;
+  poll?: never;
 }
 
 export interface SetupMeta {
@@ -1192,6 +1222,10 @@ export interface SetupMeta {
 
 /** The standardised plugin item envelope. */
 export interface KindItem {
+  /** Unlist from built-in catalogue discovery while keeping the same item identity. */
+  hidden?: boolean;
+  /** Allow compatible stereo sources in automatic Play. */
+  allowStereo?: boolean;
   unavailable?: { code: string; detail?: string };
   id: string;
   level: string;
@@ -1206,7 +1240,8 @@ export interface KindItem {
   playable?: boolean;
   childCount?: number;
   leafCount?: number;
-  art?: Array<{ role: string; url: string; width?: number; height?: number }>;
+  art?: Array<{ role: string; url: string; blobRef?: never; width?: number; height?: number } |
+              { role: string; blobRef: string; url?: never; width?: number; height?: number }>;
   fields?: Record<string, unknown>;
   hints?: Record<string, unknown>;
   /** The work this item is a copy of, the same on every release that carries it (music: "isrc:<ISRC>"). Apps group duplicates by it. */
@@ -1319,7 +1354,7 @@ export interface NZBIdentity {
 }
 
 export interface SourceQuery {
-  /** Caller-owned media kind whose search categories Ether should use. */
+  /** Caller-owned media kind whose search categories Ether should use. Use it instead of category to include the library’s own source. */
   mediaKind?: string;
   kind:
     | "indexer_search"
@@ -1401,7 +1436,7 @@ export interface IndexerSearchStatus {
   results?: number;
   /** Elapsed milliseconds until this indexer answered, failed, timed out, or the caller stopped waiting (0 for skipped). */
   ms?: number;
-  /** Machine-readable skip reason when status is "skipped" automatically (for example "paused_backoff" while in circuit-breaker backoff after repeated failures/timeouts). */
+  /** Plain explanation when status is "skipped", or "paused_backoff" during circuit-breaker backoff. */
   reason?: string;
   /** Sanitized short error code when status is "error". */
   error?: string;
@@ -1559,31 +1594,50 @@ export interface KindMatchScore {
 /** Setting keys for an HTTPS range source. Ether reads them when opening the source. */
 export interface HTTPBasicAuth {
   addressSetting: string;
-  usernameSetting: string;
+  usernameSetting?: string;
+  usernameSecret?: string;
+  allowPrivateHttp?: boolean;
   passwordSecret: string;
 }
 
+/** Optional audio facts Ether checks against the opened file before using them for direct play. */
+export interface PlayableAudioFacts {
+  container?: string;
+  codec?: string;
+  /** Average bitrate for the whole file, in kilobits per second. */
+  bitrateKbps?: number;
+  /** Samples per second (Hz). */
+  sampleRate?: number;
+  bitDepth?: number;
+  channels?: number;
+}
+
 export interface PlayableSource {
+  byteSourceRef?: string;
+  byteSourceName?: string;
   httpBasicAuth?: HTTPBasicAuth;
   /** Parallel range reads (1–6). Defaults to one, or two for authenticated shares. */
   connections?: number;
   path?: string;
   id: string;
   label?: string;
-  pattern: "range" | "download" | "direct" | "container" | "release" | "file";
+  pattern: "range" | "download" | "direct" | "container" | "release" | "file" | "plugin";
   mime: string;
   /**
    * Optional quality-tier marker for interchangeable sources. Sources sharing
    * the same `tier` may be reordered by Ether's source routing (auto/usenet/
    * debrid, measured startup, and stall demotion) and may overtake each other
-   * after the ranked open grace period. Distinct tiers keep the plugin's tier
-   * order; omitting `tier` keeps the plugin's exact order.
+   * after the ranked open grace period. Distinct tiers and sources without a
+   * tier keep the plugin's starting order. After eight seconds, a ready
+   * lower-resolution video can take over from a higher-resolution video
+   * that is still opening, including across tier boundaries.
    */
   tier?: number;
   size?: number;
   /** True when size is an approximate hint (e.g. from Usenet release_files) rather than an exact byte count. */
   sizeApproximate?: boolean;
   durationSec?: number;
+  mediaFacts?: PlayableAudioFacts;
   /**
    * Opts into open-time container duration verification when `durationSec > 0`:
    * Ether reads the container duration (reusing the durable `release_probes`
@@ -1644,6 +1698,18 @@ export interface PlayableSource {
     fileCount?: number;
   };
   parts?: KindItemPart[];
+  /** External subtitle files (SubRip or WebVTT) offered with this source. Each URL must be inside the plugin's network grants. */
+  subtitles?: SourceSubtitle[];
+}
+
+/** One external subtitle file of a PlayableSource. */
+export interface SourceSubtitle {
+  url: string;
+  /** BCP 47 or ISO 639 tag; empty when unknown. */
+  language: string;
+  /** Track name players show. */
+  label?: string;
+  forced?: boolean;
 }
 
 export interface KindResolveClient extends Record<string, unknown> {
@@ -1666,7 +1732,27 @@ export interface KindResolveRequest {
 }
 
 /** Options for minting a scoped frontend adapter stream URL (#576, #661, #772). */
+export interface FrontendPlaybackReport {
+  streamUrl: string;
+  itemRef: string;
+  state: "playing" | "paused" | "stopped";
+  positionMs: number;
+  durationMs?: number;
+  deviceName?: string;
+}
+
+export interface ArtUrlOptions {
+  role?: string;
+  absolute?: boolean;
+}
+
+export interface DirectoryArtUrlOptions {
+  blobRef: string;
+  absolute?: boolean;
+}
+
 export interface StreamUrlOptions {
+  deviceName?: string;
   /** Try the remaining sources for this part if the named source fails. */
   fallback?: boolean;
   partIndex?: number;
@@ -1688,6 +1774,8 @@ export interface PendingReply {
 }
 
 export interface KindResolveResponse {
+  /** Allow compatible stereo when a source from this reply is selected. */
+  allowStereo?: boolean;
   /** With sources, defer only if cache policy blocks every source. */
   pending?: boolean;
   retryInMs?: number;
@@ -1798,6 +1886,7 @@ export interface EtherManifestBlock {
 }
 
 export interface Manifest {
+  adult?: boolean;
   id: string;
   version: string;
   minEther?: string;
@@ -1917,6 +2006,15 @@ export interface StreamItem {
   ether?: StreamEtherExt;
 }
 
+/** Build a category search result served by the sourceNZB route. */
+export function sourceNZBStream(
+  id: string,
+  releaseName: string,
+  password?: string,
+): StreamItem {
+  return { ether: { nzb: id, releaseName, ...(password ? { password } : {}) } };
+}
+
 export interface StreamRequest {
   type: string;
   id: string;
@@ -1947,10 +2045,20 @@ export interface SourceSearchRequest {
 /** Answers with lazy streams, owner-granted files, torrents or Usenet releases. */
 export type SourceSearchResponse = StreamResponse;
 
-/** GET /ether/nzb/{id} for an NZB a category search supplied by route ID. Return the XML document as text. */
+/** GET /ether/nzb/{id} for an NZB a category search supplied by route ID. Return XML text or a download URL. */
 export interface SourceNZBRequest {
   id: string;
 }
+
+/** Asks Ether to download and keep an NZB up to 50 MiB. */
+export interface SourceNZBDownload {
+  /** HTTP(S) URL on a host listed in permissions.network. */
+  url: string;
+  /** Archive password, overriding the search result's password when set. */
+  password?: string;
+}
+
+export type SourceNZBResponse = string | SourceNZBDownload;
 
 /** GET /ether/files/{id} for a lazy release a search answered. */
 export interface ReleaseFilesRequest {
@@ -1981,6 +2089,8 @@ export interface SubtitleItem {
   label?: string;
   format?: string;
   hearingImpaired?: boolean;
+  /** The provider reports the file as AI or machine translated. Ether names it in the track label and does not choose it for automatic subtitles. */
+  aiTranslated?: boolean;
 }
 
 export interface SubtitlesRequest {

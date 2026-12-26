@@ -350,6 +350,7 @@ func repostGroupCompatible(a, b candidate) bool {
 		return false
 	}
 	if a.policy.Fallback != b.policy.Fallback ||
+		a.hybridDV != b.hybridDV ||
 		a.fallback != b.fallback ||
 		a.belowScore != b.belowScore ||
 		a.starved != b.starved ||

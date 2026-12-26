@@ -454,6 +454,35 @@ func TestMediaKindDeclHash(t *testing.T) {
 	}
 }
 
+func TestMetadataOnlyKindValidation(t *testing.T) {
+	m := contentManifest()
+	m.Ether.Capabilities = []Capability{CapCatalogProvider}
+	m.Ether.Permissions.Sources = ""
+	k := &m.Ether.Contributes.MediaKinds[0]
+	k.MetadataOnly = true
+	k.Present = core.Presentations{}
+	for i := range k.Levels {
+		k.Levels[i].Playable = false
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("metadata-only provider without a resolver or adapter: %v", err)
+	}
+	k.MetadataOnly = false
+	if err := m.Validate(); err == nil {
+		t.Fatal("a legacy kind still requires playback or launch")
+	}
+	k.MetadataOnly = true
+	k.Levels[2].Playable = true
+	if err := m.Validate(); err == nil {
+		t.Fatal("metadata-only kind accepted a playable level")
+	}
+	k.Levels[2].Playable = false
+	k.Present.Plex = &core.PlexPresentation{Base: "show"}
+	if err := m.Validate(); err == nil {
+		t.Fatal("metadata-only kind accepted a Plex presentation")
+	}
+}
+
 func TestValidateMediaKindsUpgrade(t *testing.T) {
 	base := []MediaKindMeta{validMediaKind()}
 	clone := func() []MediaKindMeta {

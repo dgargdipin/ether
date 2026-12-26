@@ -33,19 +33,16 @@ func TestPlayPreparationsWaitIsBoundedAndNeverDrops(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 	endOther()
-	select {
-	case waited := <-released:
-		if waited < 0 {
-			t.Fatal("wait not reported as deferred")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("not released when the last preparation ended")
+	// Released when the last preparation ends; a wait that is never
+	// released fails on the test timeout, not on a wall-clock budget.
+	if waited := <-released; waited < 0 {
+		t.Fatal("wait not reported as deferred")
 	}
 
 	stuck := plays.begin()
 	defer stuck()
-	start := time.Now()
-	if _, deferred := plays.waitIdle(context.Background(), 20*time.Millisecond); !deferred || time.Since(start) > 3*time.Second {
+	// stuck never ends, so this returns only through its own limit.
+	if _, deferred := plays.waitIdle(context.Background(), 20*time.Millisecond); !deferred {
 		t.Fatal("bounded wait did not return at its limit")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -116,7 +113,7 @@ func TestPersonalHomeSaveDefersBehindPlayStart(t *testing.T) {
 	first := []personalShelf{{number: 1, wireID: "first", name: "First"}}
 
 	end := plays.begin()
-	save := i.cachePersonalIdentities("k", 1, cfg, viewer, first)
+	save := i.cachePersonalIdentities("k", personalHomeStamp{policy: 1}, cfg, viewer, first)
 	if save == nil {
 		t.Fatal("no save")
 	}
@@ -144,13 +141,13 @@ func TestPersonalHomeSaveDefersBehindPlayStart(t *testing.T) {
 	}
 
 	end = plays.begin()
-	stale := i.cachePersonalIdentities("k", 1, cfg, viewer, first)
+	stale := i.cachePersonalIdentities("k", personalHomeStamp{policy: 1}, cfg, viewer, first)
 	staleDone := make(chan struct{})
 	go func() {
 		i.savePersonalIdentitiesAfterPlays(context.Background(), stale)
 		close(staleDone)
 	}()
-	i.storePersonalIdentities("k", 2, cfg, viewer, []personalShelf{{number: 2, wireID: "second", name: "Second"}})
+	i.storePersonalIdentities("k", personalHomeStamp{policy: 2}, cfg, viewer, []personalShelf{{number: 2, wireID: "second", name: "Second"}})
 	end()
 	<-staleDone
 	saves := store.saved()

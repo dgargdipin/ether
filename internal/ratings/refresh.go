@@ -32,8 +32,9 @@ type refreshKey struct {
 }
 
 type lookupResult struct {
-	badges  []Badge
-	checked bool
+	badges    []Badge
+	checked   bool
+	backupErr *ProviderError
 }
 
 const retryDelay = 15 * time.Minute
@@ -99,6 +100,9 @@ func (s *Service) coordinate(ctx context.Context, t *core.Title, recheck, queued
 	// owes the owner a lookup. A shared fetch already satisfies the recheck.
 	for recheck && err == nil && !result.checked {
 		result, err = s.flights.Do(ctx, key, do)
+	}
+	if err == nil && result.backupErr != nil && ctx.Value(maintenanceLookup{}) != nil {
+		err = result.backupErr
 	}
 	return result.badges, err
 }
@@ -172,7 +176,9 @@ func (s *Service) refreshTitle(ctx context.Context, t *core.Title, key refreshKe
 		s.setCertification(&entry, t, label, cfg.Provider)
 	}
 
-	backupEligible := eligible(t, cfg.BackupProvider) && needsBackup(cfg, entry.Badges)
+	var backupErr *ProviderError
+	backupEligible := eligible(t, cfg.BackupProvider) &&
+		(needsBackup(cfg, entry.Badges) || s.needsPosterBackup(ctx, cfg.BackupProvider, entry.Badges))
 	if backupEligible {
 		extra, label, pausedUntil, err := s.lookup(ctx, t, key, cfg.BackupProvider, cfg.BackupAPIKey)
 		if err != nil {
@@ -182,6 +188,7 @@ func (s *Service) refreshTitle(ctx context.Context, t *core.Title, key refreshKe
 			if !primaryEligible {
 				return lookupResult{checked: true}, err
 			}
+			errors.As(err, &backupErr)
 			entry.BackupRetryAt = s.o.Now().Add(retryDelay).Unix()
 			if pausedUntil.Unix() > entry.BackupRetryAt {
 				entry.BackupRetryAt = pausedUntil.Unix()
@@ -203,7 +210,7 @@ func (s *Service) refreshTitle(ctx context.Context, t *core.Title, key refreshKe
 		return lookupResult{checked: true}, nil
 	}
 
-	result := lookupResult{badges: entry.Badges, checked: !skipPrimary}
+	result := lookupResult{badges: entry.Badges, checked: !skipPrimary, backupErr: backupErr}
 	s.publication.Lock()
 	defer s.publication.Unlock()
 	if !s.current(key) {
@@ -229,6 +236,18 @@ func needsBackup(cfg Settings, badges []Badge) bool {
 	return false
 }
 
+func (s *Service) needsPosterBackup(ctx context.Context, provider string, badges []Badge) bool {
+	if s.o.PosterSources == nil {
+		return false
+	}
+	for _, id := range s.o.PosterSources(ctx) {
+		if suppliesPosterRating(provider, id) && !hasBadge(badges, id) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) setCertification(entry *cacheEntry, t *core.Title, label, provider string) {
 	if s.o.Certification != nil && (t.Type == core.TypeMovie || t.Type == core.TypeShow) &&
 		contentrating.Lookup("US", label) != contentrating.Unrated {
@@ -239,19 +258,26 @@ func (s *Service) setCertification(entry *cacheEntry, t *core.Title, label, prov
 
 func (s *Service) lookup(ctx context.Context, t *core.Title, key refreshKey, provider, apiKey string) ([]Badge, string, time.Time, error) {
 	s.qmu.Lock()
-	until := s.cooldown[provider]
+	pause := s.cooldown[provider]
 	s.qmu.Unlock()
-	if s.o.Now().Before(until) {
-		return nil, "", until, errProviderRefused
+	if pause != nil && (pause.RetryAt.IsZero() || s.o.Now().Before(pause.RetryAt)) {
+		return nil, "", pause.RetryAt, pause
 	}
-	badges, label, err := s.fetchProvider(ctx, t, provider, apiKey)
-	if errors.Is(err, errProviderRefused) {
-		until = s.o.Now().Add(time.Hour)
-		s.qmu.Lock()
-		if key.generation == s.generation && s.cooldown[provider].Before(until) {
-			s.cooldown[provider] = until
-		}
-		s.qmu.Unlock()
+	reply, err := s.fetchProvider(ctx, t, provider, apiKey)
+	failure := reply.dailyPause
+	if err != nil {
+		errors.As(err, &failure)
 	}
-	return badges, label, until, err
+	if failure == nil || failure.Code == ProviderUnavailable {
+		return reply.badges, reply.certification, time.Time{}, err
+	}
+
+	s.qmu.Lock()
+	pause = s.cooldown[provider]
+	if key.generation == s.generation && (pause == nil ||
+		(!pause.RetryAt.IsZero() && (failure.RetryAt.IsZero() || pause.RetryAt.Before(failure.RetryAt)))) {
+		s.cooldown[provider] = failure
+	}
+	s.qmu.Unlock()
+	return reply.badges, reply.certification, failure.RetryAt, err
 }

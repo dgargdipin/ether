@@ -44,6 +44,7 @@ type windowedFetch struct {
 	end    int64
 	window int
 	bg     bool
+	prime  bool
 
 	done   chan struct{}
 	cancel context.CancelFunc
@@ -89,7 +90,8 @@ func newWindowedReadAhead(src ByteSource, minWin, maxWin int, idleTTL time.Durat
 	if src == nil || src.Size() <= 0 {
 		return src
 	}
-	if _, ok := src.(*windowedReadAhead); ok {
+	switch src.(type) {
+	case *windowedReadAhead, *rangeAudioSource:
 		return src
 	}
 	maxWin = max(maxWin, 1)
@@ -178,6 +180,10 @@ func (w *windowedReadAhead) ReadAtContext(ctx context.Context, p []byte, off int
 			f.waiters++
 			w.mu.Unlock()
 			n, err := w.waitForFetch(ctx, f, p[total:], off)
+			if f.prime && n == 0 && err != nil && ctx.Err() == nil {
+				// Retry a failed speculative read with the foreground request.
+				continue
+			}
 			total += n
 			off += int64(n)
 			if err != nil {
@@ -207,7 +213,7 @@ func (w *windowedReadAhead) ReadAtContext(ctx context.Context, p []byte, off int
 		if rem := w.size - off; int64(fetchLen) > rem {
 			fetchLen = int(rem)
 		}
-		f := w.startFetchLocked(off, fetchLen, window, false)
+		f := w.startFetchLocked(off, fetchLen, window, false, false)
 		f.waiters = 1
 		w.mu.Unlock()
 		n, err := w.waitForFetch(ctx, f, p[total:], off)
@@ -223,13 +229,26 @@ func (w *windowedReadAhead) ReadAtContext(ctx context.Context, p []byte, off int
 	return total, nil
 }
 
-func (w *windowedReadAhead) startFetchLocked(off int64, fetchLen, window int, bg bool) *windowedFetch {
-	fetchCtx, fetchCancel := context.WithCancel(w.bgCtx)
+func (w *windowedReadAhead) prime() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.startFetchLocked(0, int(min(w.size, int64(w.minWin))), w.minWin, true, true)
+}
+
+func (w *windowedReadAhead) startFetchLocked(off int64, fetchLen, window int, bg, prime bool) *windowedFetch {
+	var fetchCtx context.Context
+	var fetchCancel context.CancelFunc
+	if prime {
+		fetchCtx, fetchCancel = context.WithTimeout(w.bgCtx, 5*time.Second)
+	} else {
+		fetchCtx, fetchCancel = context.WithCancel(w.bgCtx)
+	}
 	f := &windowedFetch{
 		off:    off,
 		end:    off + int64(fetchLen),
 		window: window,
 		bg:     bg,
+		prime:  prime,
 		done:   make(chan struct{}),
 		cancel: fetchCancel,
 		buf:    make([]byte, fetchLen),
@@ -245,6 +264,9 @@ func (w *windowedReadAhead) runFetch(ctx context.Context, f *windowedFetch) {
 
 	w.mu.Lock()
 	w.removeInflightLocked(f)
+	if f.prime && err != nil {
+		n = 0
+	}
 	f.n, f.err = n, err
 	if !w.closed && !f.cancelled && n > 0 {
 		w.installSlotLocked(f.off, f.buf[:n], f.window)
@@ -347,7 +369,7 @@ func (w *windowedReadAhead) maybePrefetchLocked(s *windowedSlot, nextReadOff int
 	if rem := w.size - nextOff; int64(fetchLen) > rem {
 		fetchLen = int(rem)
 	}
-	w.startFetchLocked(nextOff, fetchLen, window, true)
+	w.startFetchLocked(nextOff, fetchLen, window, true, false)
 }
 
 func (w *windowedReadAhead) installSlotLocked(off int64, buf []byte, window int) {

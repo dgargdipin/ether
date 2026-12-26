@@ -652,7 +652,7 @@ func newHarness(t testing.TB, mutate func(*Options)) *harness {
 	opts := Options{
 		DB: db, Catalog: h.cat, State: h.st, Events: h.st, Users: h.users,
 		Logger: quietLogger(), Now: clk.Now, Location: time.UTC,
-		RefreshEvery: -1, RebuildDebounce: time.Hour, ColdWait: 5 * time.Second, OwnerRowsWait: 2 * time.Second,
+		RefreshEvery: -1, RebuildDebounce: time.Hour, ColdWait: 5 * time.Second,
 		FlushEvery: time.Hour, ServerName: func() string { return "Test Server" },
 		// The fake catalogue is small; the row floor has its own test.
 		MinRowItems: -1,

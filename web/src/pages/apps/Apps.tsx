@@ -205,7 +205,7 @@ function VelaSurfacePreview({
           {dark ? t("Dark") : t("Light")}
         </span>
       </div>
-      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5 sm:gap-4">
         <div className="flex min-h-8 min-w-0 items-center">
           {wordmarkUrl ? (
             <WordmarkImage
@@ -353,7 +353,7 @@ function VelaBranding({
             maxLength={VELA_MAX_APP_NAME_CHARS}
             autoComplete="off"
             placeholder="Vela"
-            className="w-72"
+            className="w-full sm:w-72"
             value={appName ?? ""}
             onChange={(e) => onAppNameChange(e.currentTarget.value)}
           />
@@ -1365,7 +1365,7 @@ export default function Apps() {
                 ))}
               </div>
             </SettingsSection>
-            <AwayFromHome />
+            <AwayFromHome remote={dashboard?.sections.remote} />
           </div>
         ))}
       {(visited.has("plex") || tab === "plex") && (

@@ -85,6 +85,7 @@ type Preroll struct {
 	thumbReady bool
 	sizeBytes  int64
 	bitrate    int
+	media      string // stored stream description (media_json), "" until described
 }
 
 // Key is the pre-roll's rating key.

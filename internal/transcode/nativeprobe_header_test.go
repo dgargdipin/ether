@@ -147,3 +147,33 @@ func TestProbeHeaderReadsContainerHeaderOnlyWithinBudget(t *testing.T) {
 		t.Fatalf("tiny budget err = %v, want ErrProbeIncomplete", err)
 	}
 }
+
+func TestMatroskaHeaderSuppliesOnlyMatchingExplicitAudioTags(t *testing.T) {
+	tracks := el(mkvTracks,
+		el(mkvTrackEntry, elU(mkvTrackNumber, 1), elU(mkvTrackType, 1), elS(mkvCodecID, "V_MPEGH/ISO/HEVC")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 3), elU(mkvTrackType, 2), elS(mkvCodecID, "A_EAC3"), elS(mkvLanguage, "jpn")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 5), elU(mkvTrackType, 2), elS(mkvCodecID, "A_AAC"), elS(mkvLanguageBCP, "pt-BR")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 6), elU(mkvTrackType, 2), elS(mkvCodecID, "A_AAC")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 7), elU(mkvTrackType, 2), elS(mkvCodecID, "A_AAC"), elS(mkvLanguage, "fra")),
+	)
+	file := append(el(mkvEBML, elS(mkvDocType, "matroska")), el(mkvSegment, tracks)...)
+	header := ReadMatroskaTracks(t.Context(), bytes.NewReader(file), int64(len(file)))
+	original := core.MediaInfo{Container: "mkv", Duration: time.Hour, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 1920, Height: 1080},
+		{Index: 1, Type: "audio", Codec: "eac3", Channels: 6, SampleRate: 48000},
+		{Index: 2, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000},
+		{Index: 3, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000},
+		{Index: 4, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000, Language: "deu"},
+	}}
+	info := original
+	CompleteMatroskaSubtitleTracks(&info, header)
+	if info.StreamListIncomplete || len(info.Streams) != 5 || info.Streams[1].Language != "jpn" || info.Streams[2].Language != "pt-br" || info.Streams[3].Language != "" || info.Streams[4].Language != "deu" || original.Streams[1].Language != "" {
+		t.Fatalf("audio facts: %+v", info.Streams)
+	}
+	header[4].Type = "video"
+	info = original
+	CompleteMatroskaSubtitleTracks(&info, header)
+	if !info.StreamListIncomplete || info.Streams[1].Language != "" {
+		t.Fatal("mismatched header supplied a language")
+	}
+}

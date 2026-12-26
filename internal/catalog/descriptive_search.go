@@ -83,7 +83,7 @@ func (c *Catalog) DescribeCandidates(ctx context.Context, sp core.CollectionSpec
 	}
 	f.ExtraRules = append(f.ExtraRules, core.LibraryExclusion{Action: "show", MediaType: sp.MediaType, Match: match, Rules: rules})
 	f = c.viewerPaging(ctx, f)
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return nil, err
 	}

@@ -78,13 +78,6 @@ func (s *Service) Documents() *DocRegistry {
 	return s.docs
 }
 
-// SetExtraSources installs the resolver for app-owned source types.
-func (s *Service) SetExtraSources(x ExtraSources) {
-	if s != nil {
-		s.extra = x
-	}
-}
-
 func (s *Service) hubDeps() LiveFeedHub {
 	h, _ := s.deps()
 	return h

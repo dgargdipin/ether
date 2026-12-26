@@ -21,6 +21,15 @@ type fixtureHost struct {
 	missingKey bool
 }
 
+// Settings and Log answer settings.get and log. The embedded plugins.Host is
+// nil, so leaving them out made every call a nil dereference that the runtime
+// recovered. On Windows AMX hosts that hardware fault kills the process
+// (golang/go#81238).
+func (h *fixtureHost) Settings(context.Context) (map[string]any, error) {
+	return map[string]any{}, nil
+}
+func (h *fixtureHost) Log(context.Context, string, string, map[string]any) error { return nil }
+
 func (h *fixtureHost) SecretGet(_ context.Context, name string) (string, error) {
 	if name != "apiKey" {
 		return "", nil
@@ -87,10 +96,17 @@ func TestHostedSearchAndPick(t *testing.T) {
 		t.Fatalf("list %d %s", list.Status, list.Body)
 	}
 	var found struct {
-		Subtitles []struct{ ID, Lang, Format string } `json:"subtitles"`
+		Subtitles []struct {
+			ID, Lang, Format string
+			AITranslated     *bool `json:"aiTranslated"`
+		} `json:"subtitles"`
 	}
-	if err := json.Unmarshal(list.Body, &found); err != nil || len(found.Subtitles) != 1 {
+	if err := json.Unmarshal(list.Body, &found); err != nil || len(found.Subtitles) != 2 {
 		t.Fatalf("list %s %v", list.Body, err)
+	}
+	// SubDL's ai_translated reaches Ether as aiTranslated, and only when set.
+	if found.Subtitles[0].AITranslated != nil || found.Subtitles[1].AITranslated == nil || !*found.Subtitles[1].AITranslated {
+		t.Fatalf("aiTranslated: %s", list.Body)
 	}
 	if len(host.calls) != 1 || !strings.HasPrefix(host.calls[0], "https://api.subdl.com/") {
 		t.Fatal(host.calls)

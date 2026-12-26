@@ -193,7 +193,7 @@ describe("Libraries workspace", () => {
     fireEvent.change(within(drawer).getByLabelText("Collection name"), {
       target: { value: "Top Thrillers" },
     });
-    fireEvent.click(within(drawer).getByRole("button", { name: /^Save$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await settleUi(() => {
       const created = calls(fake, "POST", "/collections").find((c) => c.path === "/collections")
         ?.body as CollectionSpec | undefined;
@@ -233,14 +233,17 @@ describe("Libraries workspace", () => {
       });
     });
 
-    const selectLoaded = await screen.findByRole(
-      "button",
-      { name: "Select loaded titles" },
+    const checkboxes = await screen.findAllByRole(
+      "checkbox",
+      { name: /^Select / },
       { timeout: 15000 },
     );
-    await settleUi(() => expect(selectLoaded).not.toBeDisabled());
-    const checkboxes = screen.getAllByRole("checkbox", { name: /^Select / });
     expect(checkboxes.length).toBeGreaterThan(1);
+    const moreOptions = screen.getByRole("button", { name: "More options" });
+    fireEvent.click(moreOptions);
+    expect(screen.getByLabelText("Secondary sort")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Select loaded titles" })).toBeInTheDocument();
+    fireEvent.click(moreOptions);
     fireEvent.click(checkboxes[0]!);
     fireEvent.click(checkboxes[1]!);
 
@@ -249,11 +252,14 @@ describe("Libraries workspace", () => {
     expect(
       within(selection).getByRole("menuitem", { name: "Add to Watchlist" }),
     ).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "Add to Watchlist" }).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Add to Watchlist" })).toBeNull();
     fireEvent.click(within(selection).getByRole("menuitem", { name: "Add to collection" }));
 
+    // The menu opens at once and lists collections once they load.
     const menu = await screen.findByRole("menu", { name: "Add to collection" });
-    expect(within(menu).getByRole("menuitem", { name: "My Watch Picks" })).toBeInTheDocument();
+    expect(
+      await within(menu).findByRole("menuitem", { name: "My Watch Picks" }),
+    ).toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: "New collection" })).toBeInTheDocument();
     expect(within(menu).queryByRole("menuitem", { name: "Edge of Your Seat" })).toBeNull();
 
@@ -272,6 +278,14 @@ describe("Libraries workspace", () => {
     });
     expect(await screen.findByText("Added to My Watch Picks")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "2 selected" })).not.toBeInTheDocument();
+
+    const inspect = screen.getAllByRole("button", { name: /^Inspect / })[0]!;
+    const title = inspect.getAttribute("aria-label")!.slice("Inspect ".length);
+    fireEvent.click(inspect);
+    const drawer = await screen.findByRole("dialog", { name: title });
+    expect(screen.queryByRole("button", { name: "Add to Watchlist" })).not.toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Metadata" }));
+    expect(await screen.findByRole("button", { name: "Add to Watchlist" })).toBeVisible();
   });
 
   it("deletes the built-in Movies library like any other library", async () => {
@@ -302,6 +316,7 @@ describe("Libraries workspace", () => {
     ).toBeInTheDocument();
     expect(within(screen.getByRole("dialog")).queryByRole("checkbox")).not.toBeInTheDocument();
     fireEvent.click(movies);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     fireEvent.click(screen.getByRole("button", { name: /Add rules/ }));
     fireEvent.change(await screen.findByLabelText("Library name"), {
       target: { value: "Weekend films" },
@@ -373,6 +388,8 @@ describe("Libraries workspace", () => {
       within(drawer).getByRole("button", { name: "Radarr — Home server" }),
     ).toBeInTheDocument();
     fireEvent.click(within(drawer).getByRole("button", { name: "Trakt list" }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Continue" }));
+    fireEvent.click(within(drawer).getByRole("button", { name: /Everything from this source/ }));
     const url = "https://trakt.tv/users/demo/lists/weekend";
     fireEvent.change(await screen.findByRole("textbox", { name: "Trakt list URL" }), {
       target: { value: url },
@@ -448,19 +465,19 @@ describe("Libraries workspace", () => {
     });
   });
 
-  it("opens the Stremio connection form from Integrations", async () => {
+  it("adds a Stremio add-on from its link in Plugins", async () => {
     renderApp("/libraries");
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
     fireEvent.click(
       await screen.findByRole("link", {
         name: "Stremio add-on",
-        description: "Connect in Integrations",
+        description: "Open in Plugins",
       }),
     );
-    await screen.findByRole("heading", { name: "Integrations" });
-    fireEvent.click(await screen.findByRole("button", { name: "Stremio add-on" }));
-    const drawer = await screen.findByRole("dialog", { name: "Add a Stremio add-on" });
-    expect(within(drawer).getByRole("textbox", { name: "Install link" })).toBeInTheDocument();
+    await screen.findByRole("heading", { name: "Plugins" });
+    const drawer = await screen.findByRole("dialog", { name: "Install from a link" });
+    expect(within(drawer).getByRole("textbox", { name: "Plugin address" })).toBeInTheDocument();
+    expect(within(drawer).getByText(/a Stremio link/)).toBeInTheDocument();
   });
 
   it("links missing Radarr and Sonarr sources to Integrations", async () => {
@@ -708,7 +725,7 @@ describe("Libraries workspace", () => {
       ];
     });
     // The Books plugin library is not video: its settings load, without Releases.
-    await screen.findByText("Titles come from", {}, { timeout: 15000 });
+    await screen.findByRole("heading", { name: "Basics" }, { timeout: 15000 });
     expect(screen.queryByTestId("library-releases")).not.toBeInTheDocument();
   });
 
@@ -773,6 +790,9 @@ describe("Libraries workspace", () => {
     await settleUi(() => {
       const patch = calls(showView.fake, "PATCH", "/libraries/2").at(-1);
       expect(patch?.body).toMatchObject({ metadataSource: "plugin:community.anidb" });
+      expect(patch?.body).not.toHaveProperty("sources");
+      expect(patch?.body).not.toHaveProperty("folderPaths");
+      expect(patch?.body).not.toHaveProperty("collectionId");
     });
     showView.unmount();
 
@@ -867,5 +887,50 @@ describe("Libraries workspace", () => {
     expect(
       await screen.findAllByText("AniDB · Aired order, from the Anime Shows library"),
     ).not.toHaveLength(0);
+  });
+
+  it("offers an Xtream VOD IPTV provider in New library and shows inline matched/unmatched counts in Sources", async () => {
+    const { fake } = renderApp("/libraries");
+    fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
+    const iptvRow = await screen.findByRole("button", { name: "Demo Xtream panel" });
+    fireEvent.click(iptvRow);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: /Everything from this source/ }));
+    const types = await screen.findByRole("radiogroup", { name: "What goes in it" });
+    expect(within(types).getByRole("radio", { name: "Movies" })).toBeInTheDocument();
+    expect(within(types).getByRole("radio", { name: "TV shows" })).toBeInTheDocument();
+    const nameInput = screen.getByRole("textbox", { name: "Library name" }) as HTMLInputElement;
+    expect(nameInput.value).toBe("Demo Xtream panel");
+    fireEvent.change(nameInput, { target: { value: "IPTV Movies" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create library" }));
+    await settleUi(() => {
+      const post = calls(fake, "POST", "/libraries").at(-1);
+      expect(post?.body).toMatchObject({
+        name: "IPTV Movies",
+        mediaType: "movie",
+        sources: ["iptv:demo-xtream"],
+      });
+    });
+    expect(
+      await screen.findByRole("heading", { name: "IPTV Movies", level: 1 }, { timeout: 15000 }),
+    ).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Sources" }));
+    const sourcesList = await screen.findByRole(
+      "list",
+      { name: "Library sources" },
+      { timeout: 15000 },
+    );
+    expect(within(sourcesList).getByText("Demo Xtream panel")).toBeInTheDocument();
+    expect(
+      within(sourcesList).getByText(/102,383 titles · 48 unmatched entries/),
+    ).toBeInTheDocument();
+    fireEvent.click(within(sourcesList).getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Manage in IPTV" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Sync now" }));
+    await settleUi(() => {
+      expect(
+        calls(fake, "POST", "/libraries/catalogue-sources/iptv%3Ademo-xtream/sync"),
+      ).toHaveLength(1);
+    });
   });
 });

@@ -49,7 +49,7 @@ export function ViewerRecommendationLanguages({ id }: { id: number }) {
         setting="viewer-recommendation-languages"
         title={label}
         control={
-          <div className="w-72 max-w-full space-y-2">
+          <div className="w-full space-y-2 sm:w-72">
             {saved.error ? (
               <ErrorPanel error={saved.error} onRetry={() => void saved.reload()} />
             ) : !saved.data ? (
@@ -66,7 +66,7 @@ export function ViewerRecommendationLanguages({ id }: { id: number }) {
                         <span className="font-medium">{name(code)}</span>
                         <button
                           type="button"
-                          className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg disabled:opacity-35"
+                          className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg disabled:opacity-35 max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center"
                           aria-label={t("Remove {name}", { name: name(code) })}
                           disabled={saving}
                           onClick={() => draft.setDraft(selected.filter((item) => item !== code))}

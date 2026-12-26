@@ -14,8 +14,8 @@ import (
 )
 
 // The playback layer excludes a rejected release by Release.ID. The resolver
-// must treat the saved resolution's id as excluded, drop it, and open the
-// next stored candidate instead of reopening the blocked copy.
+// must skip the saved source and open the next persisted candidate while
+// retaining the complete menu.
 func TestOpenItemByteSourceExcludingSkipsSavedResolution(t *testing.T) {
 	ctx := t.Context()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -27,6 +27,7 @@ func TestOpenItemByteSourceExcludingSkipsSavedResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(items.Close)
 	r := NewKindResolver(KindResolverDeps{Items: items})
 	t.Cleanup(r.Close)
 
@@ -36,10 +37,9 @@ func TestOpenItemByteSourceExcludingSkipsSavedResolution(t *testing.T) {
 	if err := items.SavePartResolution(ctx, item.Ref, nil, srcA); err != nil {
 		t.Fatal(err)
 	}
-	// Invalidating the saved resolution deletes its plugin_resolutions row,
-	// which also holds the persisted candidate list, so the candidates the
-	// failover reads here are the in-memory copy from the original resolve.
-	r.storeCandidates(flightKeyForItem(item.Ref, nil), []core.PlayableSource{srcA, srcB})
+	if err := items.SavePartCandidates(ctx, item.Ref, nil, []core.PlayableSource{srcA, srcB}, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	// Without an exclusion the saved copy reopens.
 	bs, winner, err := r.openItemByteSourceExcluding(ctx, pluginitems.KindRecord{}, core.Library{}, item, nil, nil, nil)
@@ -64,5 +64,9 @@ func TestOpenItemByteSourceExcludingSkipsSavedResolution(t *testing.T) {
 	saved, ok, _, err := items.GetPartResolutionForOpen(ctx, item.Ref, nil)
 	if err != nil || !ok || saved.ID != "src-b" {
 		t.Fatalf("saved resolution = %+v ok=%v err=%v, want src-b", saved, ok, err)
+	}
+	menu, ok, err := items.GetPartCandidates(ctx, item.Ref, nil)
+	if err != nil || !ok || len(menu) != 2 || menu[0].ID != "src-a" || menu[1].ID != "src-b" {
+		t.Fatalf("version list = %+v ok=%v err=%v, want both sources", menu, ok, err)
 	}
 }

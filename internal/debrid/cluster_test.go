@@ -464,3 +464,29 @@ func TestClaimWaitFreesProviderSlot(t *testing.T) {
 		t.Fatalf("slots in use after release: %d", used)
 	}
 }
+
+func TestKeepBusyClaim(t *testing.T) {
+	db := sharedDB(t)
+	clk := newClock()
+	prov := newFakeProvider("realdebrid", newMediaServer(t, 1024), movieFiles(1024))
+	s := clusterNodeSvc(t, db, clusterbus.NewHub().Node("a"), prov, func() time.Time {
+		clk.add(10 * time.Second)
+		return clk.now()
+	})
+	e := s.active()[0]
+	ctx := core.WithKeepAdd(t.Context())
+	if err := e.acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer e.release()
+	if _, err := db.Exec(`INSERT INTO debrid_torrents(provider_id,info_hash,torrent_id,cached,checked_at,claimed_by,claimed_at) VALUES('rd',?,'',0,0,'b/token',?)`, testHash, clk.now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	// A regression can complete the blocking loop using the advancing fake clock.
+	old := claimPoll
+	claimPoll = 0
+	defer func() { claimPoll = old }()
+	if _, _, err := s.claimAdd(ctx, e, testHash); !errors.Is(err, core.ErrBudgetExhausted) || !errors.Is(err, errClaimBusy) {
+		t.Fatal("wanted resumable claim wait", err)
+	}
+}

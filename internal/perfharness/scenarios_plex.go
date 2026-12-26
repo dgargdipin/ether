@@ -7,6 +7,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 // classState is a watch-state write a player sends during and after
@@ -25,7 +29,7 @@ func plexLibrarySteps(page string) []Step {
 		// A famous title's detail names the people and facets the filters
 		// below follow, as a viewer tapping a cast member or a genre does.
 		{Name: "movies all popularity", Class: classBrowse, Path: "/library/sections/{movieSection}/all?type=1&sort=popularity:desc&X-Plex-Container-Start=0" + page, Discover: discoverPlexItem("popularMovieKey", "movie")},
-		{Name: "popular movie detail", Class: classDetail, QueriesBound: detailQueriesBound, Path: "/library/metadata/{popularMovieKey}?includeExtras=1&includeRelated=1&includeOnDeck=1&includeChapters=1&includeGuids=1&includeMarkers=1&includeConcerts=1&includePreferences=1&includeReviews=1&asyncAugmentMetadata=1", Discover: discoverPlexTags},
+		{Name: "popular movie detail", Class: classDetail, Path: "/library/metadata/{popularMovieKey}?includeExtras=1&includeRelated=1&includeOnDeck=1&includeChapters=1&includeGuids=1&includeMarkers=1&includeConcerts=1&includePreferences=1&includeReviews=1&asyncAugmentMetadata=1", Discover: discoverPlexTags},
 		{Name: "movies filter genre", Class: classBrowse, Path: all + "&{genreFilter}"},
 		{Name: "movies filter genre deep", Class: classBrowse, Path: "/library/sections/{movieSection}/all?type=1&sort=titleSort&{genreFilter}&X-Plex-Container-Start=1200" + page},
 		{Name: "movies filter genre by rating", Class: classBrowse, Path: "/library/sections/{movieSection}/all?type=1&sort=audienceRating:desc&{genreFilter}&X-Plex-Container-Start=0" + page},
@@ -50,10 +54,15 @@ func plexLibrarySteps(page string) []Step {
 			discoverPlexItem("collectionKey", "collection")(vars, body)
 			setOnce(vars, "collectionId", vars["collectionKey"])
 		}},
+		{Name: "movies Collections tab", Class: classBrowse, Path: "/library/sections/{movieSection}/collections?X-Plex-Container-Start=0&X-Plex-Container-Size=50"},
+		{Name: "movies Collections tab p2", Class: classBrowse, Path: "/library/sections/{movieSection}/collections?X-Plex-Container-Start=50&X-Plex-Container-Size=50"},
 		{Name: "movies filter collection", Class: classBrowse, Path: all + "&collection={collectionId}"},
+		{Name: "movies Categories tab", Class: classBrowse, Path: "/library/sections/{movieSection}/categories?type=1"},
+		{Name: "movies promoted section hubs", Class: classHome, Path: "/hubs/sections/{movieSection}/promoted?count=12"},
 		{Name: "movies collection dir", Class: classBrowse, Path: "/library/sections/{movieSection}/collection"},
 		{Name: "collection", Class: classDetail, Path: "/library/collections/{collectionKey}"},
 		{Name: "collection children", Class: classDetail, Path: "/library/collections/{collectionKey}/children?excludeAllLeaves=1"},
+		{Name: "collection children p2", Class: classBrowse, Path: "/library/collections/{collectionKey}/children?X-Plex-Container-Start=50&X-Plex-Container-Size=50"},
 		// Person pages behind a Cast & Crew tile: the numeric form (Apple TV,
 		// iOS) and the tagKey form (Plex Web).
 		{Name: "person", Class: classDetail, Path: "/library/people/{actorId}"},
@@ -62,6 +71,9 @@ func plexLibrarySteps(page string) []Step {
 		{Name: "director media", Class: classDetail, Path: "/library/people/{directorId}/media"},
 		// A hub row's "more" page and its next page.
 		{Name: "hub more", Class: classHome, Path: "{hubMore}"},
+		{Name: "/hubs/items/movie.toprated.genre", Class: classHome,
+			Path:   "/hubs/items/{movieGenreHub}?contentDirectoryID={movieSection}&X-Plex-Container-Start=0&X-Plex-Container-Size=24",
+			Accept: func(body []byte) bool { return plexMetadata0(body) != nil }},
 		{Name: "hub more p2", Class: classHome, Path: "{hubMoreP2}"},
 		{Name: "continue watching hub more", Class: classHome, Path: "/hubs/items/home.continue?X-Plex-Container-Start=0&X-Plex-Container-Size=24"},
 		{Name: "/hubs/sections/movies/manage", Class: classHome, Path: "/hubs/sections/{movieSection}/manage"},
@@ -112,6 +124,11 @@ func plexPlayback() Client {
 		{Name: "scrobble episode", Class: classState, Path: "/:/scrobble?key={episodeKey}" + lib},
 		{Name: "/library/onDeck after scrobble", Class: classHome, Path: "/library/onDeck"},
 		{Name: "unscrobble episode", Class: classState, Path: "/:/unscrobble?key={episodeKey}" + lib},
+		{Name: "show children for watch command", Class: classDetail, Path: "/library/metadata/{showKey}/children?excludeAllLeaves=1", Discover: discoverPlexItem("seasonKey", "season")},
+		{Name: "scrobble season", Class: classState, Path: "/:/scrobble?key={seasonKey}" + lib},
+		{Name: "unscrobble season", Class: classState, Path: "/:/unscrobble?key={seasonKey}" + lib},
+		{Name: "scrobble show", Class: classState, Path: "/:/scrobble?key={showKey}" + lib},
+		{Name: "unscrobble show", Class: classState, Path: "/:/unscrobble?key={showKey}" + lib},
 	}}
 }
 
@@ -190,6 +207,7 @@ func discoverPlexHubMore(vars map[string]string, body []byte) {
 		MediaContainer struct {
 			Hub []struct {
 				Key  string `json:"key"`
+				ID   string `json:"hubIdentifier"`
 				More bool   `json:"more"`
 			} `json:"Hub"`
 		} `json:"MediaContainer"`
@@ -198,6 +216,9 @@ func discoverPlexHubMore(vars map[string]string, body []byte) {
 		return
 	}
 	for _, h := range c.MediaContainer.Hub {
+		if strings.HasPrefix(h.ID, "movie.toprated.genre.") {
+			setOnce(vars, "movieGenreHub", url.PathEscape(h.ID))
+		}
 		if h.More && strings.HasPrefix(h.Key, "/") {
 			sep := "?"
 			if strings.Contains(h.Key, "?") {
@@ -205,7 +226,6 @@ func discoverPlexHubMore(vars map[string]string, body []byte) {
 			}
 			setOnce(vars, "hubMore", h.Key+sep+"X-Plex-Container-Start=0&X-Plex-Container-Size=24")
 			setOnce(vars, "hubMoreP2", h.Key+sep+"X-Plex-Container-Start=24&X-Plex-Container-Size=24")
-			return
 		}
 	}
 }
@@ -265,13 +285,26 @@ func discoverPlayQueue(vars map[string]string, body []byte) {
 
 var siloPersonID = regexp.MustCompile(`"person_id"\s*:\s*"?([^",}\s]+)`)
 
+const (
+	siloMovieTitleCatalog   = "/api/v2/catalog?backdrop_width=2688&library_id={movieLibrary}&limit=100&match=all&poster_width=520&sort=title&source=query&type=movie"
+	siloMovieTitlePageSize  = 100
+	siloTitleSeekTarget     = 15000
+	siloDirectOffsetLimit   = 4000 // Silo's ceiling for browse without a letter seek or continuation.
+	siloWatchlistMovieRoute = "/api/v2/watchlist/{siloWatchlistMovie}"
+)
+
 // siloLibrarySteps are Silo's paths past the first catalogue page: a deep
-// cursor, search, a famous title's cast, person pages, and the watch-state
+// letter seek, search, a famous title's cast, person pages, and the watch-state
 // writes the app sends from a detail page, each undone in the same pass.
 func siloLibrarySteps() []Step {
-	cat := "/api/v2/catalog?backdrop_width=2688&library_id={movieLibrary}&limit=100&match=all&poster_width=520&source=query&type=movie"
 	return []Step{
-		{Name: "catalog movies title cursor 15k", Class: classBrowse, Path: cat + "&sort=title&cursor=15000"},
+		{Name: "catalog movies title letter index", Class: classBrowse, Method: http.MethodPost, Path: "/api/v2/catalog/letters", ExpectedStatus: http.StatusOK,
+			Body:   `{"library_id":"{movieLibrary}","type":"movie","match":"all"}`,
+			Accept: func(body []byte) bool { return siloTitleSeekPosition(body) > 0 },
+			Discover: func(vars map[string]string, body []byte) {
+				vars["siloTitleSeek"] = strconv.Itoa(siloTitleSeekPosition(body))
+			}},
+		{Name: "catalog movies title cursor 15k", Class: classBrowse, Path: siloMovieTitleCatalog + "&seek={siloTitleSeek}", ExpectedStatus: http.StatusOK, Accept: acceptSiloDeepTitlePage},
 		{Name: "catalog search star", Class: classSearch, RowsBound: searchRowsBound, Path: "/api/v2/catalog?backdrop_width=2688&limit=50&poster_width=520&q=star"},
 		{Name: "catalog item movie credits", Class: classDetail, Path: "/api/v2/catalog/items/{movieId}?backdrop_width=2688&logo_width=1760&photo_width=400&poster_width=920", Discover: discoverRegexp("personId", siloPersonID)},
 		{Name: "person", Class: classDetail, Path: "/api/v2/catalog/people/{personId}?photo_width=400&poster_width=440"},
@@ -281,9 +314,108 @@ func siloLibrarySteps() []Step {
 		{Name: "favorite movie", Class: classState, Method: http.MethodPut, Path: "/api/v2/favorites/{movieId}"},
 		{Name: "favorite get", Class: classDetail, Path: "/api/v2/favorites/{movieId}"},
 		{Name: "unfavorite movie", Class: classState, Method: http.MethodDelete, Path: "/api/v2/favorites/{movieId}"},
-		{Name: "watchlist movie", Class: classState, Method: http.MethodPut, Path: "/api/v2/watchlist/{movieId}"},
-		{Name: "read movie watchlist state", Class: classDetail, Path: "/api/v2/watchlist/{movieId}"},
-		{Name: "watchlist page", Class: classBrowse, Path: "/api/v2/watchlist"},
-		{Name: "unwatchlist movie", Class: classState, Method: http.MethodDelete, Path: "/api/v2/watchlist/{movieId}"},
+		{Name: "watchlist movie", Class: classState, Method: http.MethodPut, Path: siloWatchlistMovieRoute, ExpectedStatus: http.StatusNoContent},
+		{Name: "read movie watchlist state", Class: classDetail, Path: siloWatchlistMovieRoute, ExpectedStatus: http.StatusOK, Accept: acceptSiloWatchlistMembership},
+		{Name: "watchlist page", Class: classBrowse, Path: "/api/v2/watchlist", ExpectedStatus: http.StatusOK, Accept: acceptSiloWatchlistPage},
+		{Name: "unwatchlist movie", Class: classState, Method: http.MethodDelete, Path: siloWatchlistMovieRoute, ExpectedStatus: http.StatusNoContent},
 	}
+}
+
+func siloTitleSeekPosition(body []byte) int {
+	var index struct {
+		Total int `json:"total"`
+		Runs  []struct {
+			Position int `json:"position"`
+		} `json:"runs"`
+	}
+	if json.Unmarshal(body, &index) != nil || index.Total <= siloMovieTitlePageSize {
+		return 0
+	}
+	// Runs are actual positions in title order. Choose the closest to 15k
+	// with room for a full page, preferring positions past the offset ceiling.
+	// Quick and restricted fixtures can have fewer visible titles.
+	best, distance := 0, 0
+	for _, run := range index.Runs {
+		position := run.Position
+		if position <= 0 || position > index.Total-siloMovieTitlePageSize {
+			continue
+		}
+		if best > siloDirectOffsetLimit && position <= siloDirectOffsetLimit {
+			continue
+		}
+		delta := max(position-siloTitleSeekTarget, siloTitleSeekTarget-position)
+		if best == 0 || (position > siloDirectOffsetLimit && best <= siloDirectOffsetLimit) || delta < distance {
+			best, distance = position, delta
+		}
+	}
+	return best
+}
+
+// AcceptSiloDeepTitleBoundary requires an advertised position beyond the raw
+// offset ceiling, with enough remaining titles for the measured page.
+func AcceptSiloDeepTitleBoundary(body []byte) bool {
+	return siloTitleSeekPosition(body) > siloDirectOffsetLimit
+}
+
+type siloMoviePage struct {
+	Items []struct {
+		ID        string `json:"content_id"`
+		Type      string `json:"type"`
+		UserState struct {
+			InWatchlist bool `json:"in_watchlist"`
+		} `json:"user_state"`
+	} `json:"items"`
+}
+
+func isSiloCatalogMovie(id string) bool {
+	key, err := ids.ParseRatingKeyGUID(id)
+	return err == nil && key.Valid() && key.Kind() == core.KindMovie
+}
+
+func acceptSiloDeepTitlePage(body []byte) bool {
+	var page siloMoviePage
+	if json.Unmarshal(body, &page) != nil || len(page.Items) != siloMovieTitlePageSize {
+		return false
+	}
+	for _, item := range page.Items {
+		if item.Type != "movie" || item.ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func discoverSiloWatchlistMovie(vars map[string]string, body []byte) {
+	// Home can offer plugin movies whose IDs work for detail and history
+	// but are not admitted to the catalogue watchlist. Bind this flow to a
+	// native movie visible in this viewer's library, outside their watchlist.
+	if vars["siloWatchlistMovie"] == "" {
+		setOnce(vars, "siloWatchlistMovie", url.PathEscape(siloMovieWithWatchlistState(body, false)))
+	}
+}
+
+func acceptSiloWatchlistMembership(body []byte) bool {
+	var item struct {
+		ID        string    `json:"item_id"`
+		ContentID string    `json:"content_id"`
+		AddedAt   time.Time `json:"added_at"`
+	}
+	return json.Unmarshal(body, &item) == nil && isSiloCatalogMovie(item.ID) && item.ID == item.ContentID && !item.AddedAt.IsZero()
+}
+
+func acceptSiloWatchlistPage(body []byte) bool {
+	return siloMovieWithWatchlistState(body, true) != ""
+}
+
+func siloMovieWithWatchlistState(body []byte, watchlisted bool) string {
+	var page siloMoviePage
+	if json.Unmarshal(body, &page) != nil {
+		return ""
+	}
+	for _, item := range page.Items {
+		if item.Type == "movie" && item.UserState.InWatchlist == watchlisted && isSiloCatalogMovie(item.ID) {
+			return item.ID
+		}
+	}
+	return ""
 }

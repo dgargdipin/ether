@@ -184,7 +184,7 @@ export function PluginLivePreview({
     <div
       role="dialog"
       aria-label={t("Watching {stream}", { stream: title })}
-      className="fixed bottom-5 right-5 z-50 w-[min(26rem,calc(100vw-2.5rem))] overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl ring-1 ring-black/40"
+      className="fixed bottom-3 right-3 z-50 w-[min(26rem,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl ring-1 ring-black/40 sm:bottom-5 sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))]"
     >
       <div className="group relative aspect-video bg-black">
         <video
@@ -214,7 +214,7 @@ export function PluginLivePreview({
                   <button
                     type="button"
                     onClick={() => setAttempt((a) => a + 1)}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-white hover:bg-white/20"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-white hover:bg-white/20 max-md:min-h-10 max-md:px-4"
                   >
                     <RotateCcw size={12} /> {t("Try again")}
                   </button>
@@ -279,7 +279,7 @@ function PreviewIconButton({
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="grid size-7 place-items-center rounded-full text-white/85 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+      className="grid size-7 place-items-center rounded-full text-white/85 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 max-md:size-10"
     >
       {children}
     </button>

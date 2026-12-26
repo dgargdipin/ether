@@ -1,15 +1,10 @@
 package pluginitems
 
 import (
-	"context"
-	"database/sql"
-	"encoding/json"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 
-	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
 	"golang.org/x/text/unicode/norm"
 )
@@ -39,6 +34,11 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
  FROM (SELECT to_tsvector('simple',normalize($1,NFC)) AS native) v
 $$;`+numericFacetPostgresScopedItemUpdate()+
 		store.PostgresEmptyTrigramIndexDDL("plugin_item_fields", postgresPeopleIndex, postgresPeopleIndexDefinition))
+	const component = "plugin_people_search_index"
+	store.RegisterAfterVersion(component, 1, pluginProjectionRepair, 1)
+	store.RegisterAfterVersion(component, 1, "pluginitems", postgresUnicodeSearchMigrationVersion)
+	store.Register(component, 1, "")
+	store.RegisterPostgresConcurrentTrigramIndex(component, 1, postgresPeopleIndex, "plugin_item_fields "+postgresPeopleIndexDefinition)
 }
 
 const postgresSearchDocument = `setweight(plugin_search_vector(?,CAST(? AS tsvector)),'A') ||
@@ -76,113 +76,4 @@ func postgresUnicodeLexemes(value string) string {
 		out.WriteString(strconv.Itoa(min(i+1, 16383)))
 	}
 	return out.String()
-}
-
-func (s *Service) runPostgresSearchUpgrade() {
-	defer close(s.searchUpgradeDone)
-	ctx := s.bgCtx
-	for ctx.Err() == nil {
-		ready, err := s.upgradePostgresSearch(ctx)
-		if ready {
-			return
-		}
-		if err != nil && ctx.Err() == nil {
-			s.log.Warn("plugin search upgrade", "err", err)
-		}
-		timer := time.NewTimer(30 * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
-}
-
-func (s *Service) upgradePostgresSearch(ctx context.Context) (bool, error) {
-	valid, err := store.PostgresIndexValid(ctx, s.db, postgresPeopleIndex)
-	if err != nil {
-		return false, err
-	}
-	if !valid {
-		ready, err := store.TryPostgresIndexBuild(ctx, s.db, func(conn *sql.Conn) error {
-			opclass, err := store.PostgresTrigramClass(ctx, conn)
-			if err != nil || opclass == "" {
-				return err
-			}
-			return store.BuildPostgresIndex(ctx, conn, postgresPeopleIndex,
-				`plugin_item_fields `+strings.ReplaceAll(postgresPeopleIndexDefinition, "%1$s", opclass))
-		})
-		if err != nil || !ready {
-			return false, err
-		}
-	}
-	unlock, acquired, err := store.TrySessionLock(ctx, s.db, "plugin-unicode-search")
-	if err != nil || !acquired {
-		return false, err
-	}
-	defer unlock()
-	var cursor int64
-	for {
-		next, err := s.backfillPostgresSearchBatch(ctx, cursor)
-		if err != nil || next == cursor {
-			return err == nil, err
-		}
-		cursor = next
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(reindexChunkYield):
-		}
-	}
-}
-
-// Lock only the rows in this batch while deriving their current document.
-// A canceled batch rolls back with its title key, which also marks completion.
-func (s *Service) backfillPostgresSearchBatch(ctx context.Context, cursor int64) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return cursor, err
-	}
-	defer tx.Rollback()
-	if err := store.LockKey(ctx, store.Postgres, tx, postgresFacetRebuildLock); err != nil {
-		return cursor, err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT i.seq,i.item_ref,i.title,i.fields,k.decl
-		FROM plugin_items i LEFT JOIN plugin_kinds k ON k.plugin_id=i.plugin_id AND k.kind_key=i.kind_key
-		WHERE i.seq>? AND i.title_fold IS NULL ORDER BY i.seq LIMIT ? FOR UPDATE OF i`, cursor, upsertChunkSize)
-	if err != nil {
-		return cursor, err
-	}
-	defer rows.Close()
-	docs := make([]reindexFTSWrite, 0, upsertChunkSize)
-	next := cursor
-	for rows.Next() {
-		var doc reindexFTSWrite
-		var fields string
-		var declJSON sql.NullString
-		if err := rows.Scan(&doc.seq, &doc.itemRef, &doc.title, &fields, &declJSON); err != nil {
-			return cursor, err
-		}
-		var decl plugins.MediaKindMeta
-		if declJSON.Valid {
-			if err := json.Unmarshal([]byte(declJSON.String), &decl); err != nil {
-				return cursor, err
-			}
-			_, doc.fields, doc.people = extractIndexData(decl, fields)
-		}
-		docs = append(docs, doc)
-		next = doc.seq
-	}
-	if err := rows.Err(); err != nil || next == cursor {
-		return cursor, err
-	}
-	if err := writeReindexFTS(ctx, tx, true, docs); err != nil {
-		return cursor, err
-	}
-	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
-		return cursor, err
-	}
-	s.noteWrite()
-	return next, nil
 }

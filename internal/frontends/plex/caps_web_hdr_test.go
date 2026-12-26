@@ -25,7 +25,7 @@ func webDecide(t *testing.T, product, platform, extra string) (core.ClientCaps, 
 }
 
 // Unknown/unsupported: H.264-only HLS target with no HDR claim must not
-// Direct Stream HDR10 (Braedon review of #136).
+// Direct Stream HDR10 (review of #136).
 func TestWebHDRUnknownH264OnlyToneMaps(t *testing.T) {
 	extra := "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)"
 
@@ -80,7 +80,7 @@ func TestWebHDRListDenialClearsBaseHDR10(t *testing.T) {
 }
 
 // HEVC listed without an affirmative 10-bit/PQ claim must not promote HDR10
-// (Braedon #136: hevc alone ≠ HDR10).
+// (#136: hevc alone ≠ HDR10).
 func TestWebHDRHEVCAloneDoesNotPromoteHDR10(t *testing.T) {
 	for _, tc := range []struct {
 		name, platform, extra string

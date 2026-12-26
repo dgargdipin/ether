@@ -13,7 +13,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -36,6 +38,128 @@ func (r *variantProbeResolver) Variants(_ context.Context, _ core.ResolveRequest
 		out = out[:max]
 	}
 	return out, nil
+}
+
+type measuredVersionMenuResolver struct {
+	*variantProbeResolver
+	readMenu      func(context.Context) error
+	beforeResolve func(context.Context)
+}
+
+func (r *measuredVersionMenuResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	if r.beforeResolve != nil {
+		r.beforeResolve(ctx)
+	}
+	return r.variantProbeResolver.Resolve(ctx, req)
+}
+
+func (r *measuredVersionMenuResolver) VersionSlots(ctx context.Context, _ core.ResolveRequest, _ int, _ bool) ([]core.ReleaseVariant, error) {
+	return nil, r.readMenu(ctx)
+}
+
+func TestPlexEpisodeVersionProbeMenuAttribution(t *testing.T) {
+	for _, phase := range []string{"cold preparation", "warm menu"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newHarness(t, nil, nil)
+			db := store.OpenTest(t)
+			menuStarted := make(chan context.Context, 1)
+			allowClose := make(chan struct{})
+			readErr := make(chan error, 1)
+			const menuQuery = "SELECT 1 UNION ALL SELECT 2"
+			res := &measuredVersionMenuResolver{variantProbeResolver: &variantProbeResolver{fakeResolver: h.resolver}}
+			allowWarm := make(chan struct{})
+			res.beforeResolve = func(ctx context.Context) {
+				select {
+				case <-allowWarm:
+				case <-ctx.Done():
+				}
+			}
+			res.readMenu = func(ctx context.Context) (err error) {
+				defer func() { readErr <- err }()
+				rows, err := db.QueryContext(ctx, menuQuery)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				menuStarted <- ctx
+				select {
+				case <-allowClose:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return rows.Close()
+			}
+			m, err := New(Deps{
+				Resolver: res, Engine: h.engine, Transcoder: h.tr, Catalog: h.catalog, DB: db,
+				SelectProfile: func(core.ClientCaps, *core.User, string) core.QualityProfile {
+					return config.DefaultQuality().Profiles[1]
+				},
+				OpenCachedDebrid: func(context.Context, core.Release) (core.MediaSource, error) {
+					return nil, core.ErrNotAvailable
+				},
+			}, config.Defaults(h.dataDir), Options{DataDir: h.dataDir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			release := sync.OnceFunc(func() { close(allowClose) })
+			defer release()
+			var work, otherWork lifecycle.Activity
+			request, stats := store.WithQueryStats(perftrace.WithOrigin(t.Context(), "http plex"))
+			stats.TrackOpenStatements()
+			ctx, cancel := context.WithCancel(perftrace.WithBackgroundWork(request, &work))
+			defer cancel()
+			caps := defaultCaps("detail-client")
+			caps.Protocol, caps.Product = "plex", "Plex for Apple TV"
+			if phase == "cold preparation" {
+				if !m.Prewarm(ctx, owner, epKey, caps, core.PrewarmOptions{Reason: core.PrewarmDetail, PlayIntent: true}) {
+					t.Fatal("cold detail preparation was not admitted")
+				}
+			} else {
+				m.scheduleVersionProbes(ctx, owner, epKey, caps)
+			}
+			idle := work.Idle()
+			if idle == nil {
+				t.Fatal("admitted menu work reported idle")
+			}
+			cancel()
+			close(allowWarm)
+			select {
+			case menu := <-menuStarted:
+				if got := perftrace.Origin(menu); got != "http plex" || store.QueryStatsFrom(menu) != stats || menu.Err() != nil {
+					t.Fatalf("menu origin=%q, initiating recorder=%t, err=%v", got, store.QueryStatsFrom(menu) == stats, menu.Err())
+				}
+			case err := <-readErr:
+				t.Fatalf("menu query failed to start: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("version probe did not reach the menu")
+			}
+			m.scheduleVersionProbes(perftrace.WithBackgroundWork(t.Context(), &otherWork), owner, epKey, caps)
+			if got := otherWork.Busy(); got != 0 {
+				t.Fatalf("shared menu registered %d jobs for a later caller", got)
+			}
+			select {
+			case <-idle:
+				t.Fatal("measurement completed with menu rows still open")
+			default:
+			}
+			release()
+			select {
+			case <-idle:
+			case <-time.After(5 * time.Second):
+				t.Fatal("measurement did not complete after menu rows closed")
+			}
+			if err := <-readErr; err != nil {
+				t.Fatal(err)
+			}
+			for _, statement := range stats.Statements() {
+				if statement.SQL == menuQuery && statement.Count == 1 && statement.Open == 0 {
+					return
+				}
+			}
+			t.Fatalf("expected one completed menu query, got %+v", stats.Statements())
+		})
+	}
 }
 
 type fixtureMediaSource struct {
@@ -367,7 +491,7 @@ func TestDetailVersionHeaderProbeFreeBoundedAndYieldsToPlayback(t *testing.T) {
 	res.searchHits.Store(0)
 
 	// Viewer-triggered detail schedule probes only vaulted Usenet and cached debrid.
-	m.scheduleVersionProbes(owner, movieKey, defaultCaps("detail-client"))
+	m.scheduleVersionProbes(ctx, owner, movieKey, defaultCaps("detail-client"))
 
 	seen := map[string]bool{}
 	deadline := time.After(5 * time.Second)
@@ -457,7 +581,7 @@ func TestVersionHeaderProbeYieldsImmediatelyToActivePlayback(t *testing.T) {
 	}
 	defer m.Close()
 
-	m.scheduleVersionProbes(owner, movieKey, defaultCaps("detail-client"))
+	m.scheduleVersionProbes(t.Context(), owner, movieKey, defaultCaps("detail-client"))
 	select {
 	case <-readStarted:
 	case <-time.After(5 * time.Second):

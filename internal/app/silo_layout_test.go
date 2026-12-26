@@ -15,12 +15,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 	"github.com/braedonsaunders/ether/internal/frontends/silo"
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
+	"github.com/braedonsaunders/ether/internal/identity"
 )
 
 func TestSiloRowVisibilityRoundTrip(t *testing.T) {
 	a := setupTestApp(t, true)
 	ctx := t.Context()
-	viewer, other := &core.User{ID: 701}, &core.User{ID: 702}
+	local, err := identity.NewLocal(a.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := surfaceViewerAdmin{app: a, local: local}
+	createViewer := func(name string) *core.User {
+		t.Helper()
+		account, err := admin.CreateLocalViewer(ctx, name, "fixture-password")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &account.User
+	}
+	viewer, other := createViewer("viewer"), createViewer("other")
 	for _, user := range []*core.User{viewer, other} {
 		if err := a.personalize.Rebuild(ctx, user); err != nil {
 			t.Fatal(err)

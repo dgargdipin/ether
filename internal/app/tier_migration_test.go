@@ -13,26 +13,33 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
 // tierTMDB answers detail fetches for any id, counting them: opening a
-// title the tier migration removed stores it again through Get.
+// title the tier migration removed stores it again through Get. direct
+// records, per movie id, whether the fetch ran for a direct open of that
+// title (core.ColdDetail), which a request waits for.
 type tierTMDB struct {
 	searchDown
 	fetches atomic.Int32
+	direct  sync.Map
 }
 
-func (f *tierTMDB) MovieDetails(_ context.Context, id int64) (*tmdb.MovieDetails, error) {
+func (f *tierTMDB) MovieDetails(ctx context.Context, id int64) (*tmdb.MovieDetails, error) {
 	f.fetches.Add(1)
+	f.direct.Store(id, core.ColdDetail(ctx, core.MovieKey(id)))
 	return &tmdb.MovieDetails{Movie: tmdb.Movie{ID: id, Title: fmt.Sprintf("Film %d", id), ReleaseDate: "2001-02-03", Popularity: 0.4, VoteCount: 2}}, nil
 }
 
@@ -74,6 +81,9 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Drain catalogue background readers before the database closes; a
+	// late connection keeps the SQLite file locked on Windows.
+	t.Cleanup(cat.Close)
 
 	// The library: 3,000 movies and 400 shows (two seasons of three
 	// episodes each), most of them long tail as an Off mirror stored them.
@@ -109,11 +119,6 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 		}
 		titles = append(titles, s)
 	}
-	for _, m := range titles {
-		if err := cat.UpsertTitle(ctx, m, true); err != nil {
-			t.Fatal(err)
-		}
-	}
 	var episodes []core.Title
 	for i := int64(1); i <= 400; i++ {
 		for season := 1; season <= 2; season++ {
@@ -123,10 +128,10 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 			}
 		}
 	}
-	for _, e := range episodes {
-		if err := cat.UpsertTitle(ctx, e, false); err != nil {
-			t.Fatal(err)
-		}
+	if pg {
+		seedTierTitlesOneAtATime(t, ctx, cat, titles, episodes)
+	} else {
+		seedTierSQLiteTitles(t, ctx, db, now, titles, episodes)
 	}
 	exec := func(q string, args ...any) {
 		t.Helper()
@@ -206,6 +211,39 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 	}
 	seed.close()
 
+	// A preview can hold real title keys without applying any artwork.
+	artwork := artworkservice.Source{ManualArtworkDB: db, Now: func() time.Time { return now }}
+	if _, err := artwork.SaveMediUXPreview(ctx, 1, artworkservice.MediUXPreview{
+		Target: pickMovie(), Assets: []artworkservice.MediUXPreviewAsset{{Key: pickMovie()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A selected S00E01 slot keeps its show even when the application was
+	// opened from a different movie in the set.
+	artworkMovie, specialShow := pickMovie(), pickShow()
+	specialSeason, specialEpisode := core.SeasonKey(specialShow.TMDB(), 0), core.EpisodeKey(specialShow.TMDB(), 0, 1)
+	allocatedShow, _ := core.AllocatedKey(core.KindShow, 90001)
+	allocatedSeason, _ := core.AllocatedKey(core.KindSeason, 90001)
+	allocatedEpisode, _ := core.AllocatedKey(core.KindEpisode, 90001)
+	seedTierTitlesOneAtATime(t, ctx, cat, []core.Title{
+		{Key: allocatedShow, Type: core.TypeShow, IDs: core.IDs{TVDB: 90001}, Title: "Allocated show", Released: released},
+	}, []core.Title{
+		{Key: specialSeason, Type: core.TypeSeason, ShowKey: specialShow, Season: 0, Title: "Specials", Released: released},
+		{Key: specialEpisode, Type: core.TypeEpisode, ShowKey: specialShow, Season: 0, Episode: 1, Title: "Special", Released: released},
+		{Key: allocatedSeason, Type: core.TypeSeason, ShowKey: allocatedShow, Season: 0, Title: "Allocated Specials", Released: released},
+		{Key: allocatedEpisode, Type: core.TypeEpisode, ShowKey: allocatedShow, Season: 0, Episode: 1, Title: "Allocated special", Released: released},
+	})
+	exec(`INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,?,?,0,1)`,
+		allocatedEpisode, allocatedShow, allocatedSeason, core.KindEpisode)
+	exec(`INSERT INTO artwork_mediux_application(id,owner,target,created,selection,payload) VALUES('tier-mx',1,?,?,'selected','{}')`, artworkMovie, now.Unix())
+	addArtwork := func(asset string, target core.RatingKey) {
+		exec(`INSERT INTO artwork_mediux_asset(application,asset,target,kind,payload,applied,prior_type,prior_stamp)
+			VALUES('tier-mx',?,?,'still','{}','mediux:tier-mx','','')`, asset, target)
+	}
+	addArtwork("special", specialEpisode)
+	fate[artworkMovie], fate[specialShow], fate[allocatedShow] = touch, touch, touch
+
 	// Removed titles a client still holds a compact id for. The catalogue
 	// assigned those IDs when the fixture inserted its titles.
 	type staleMapping struct {
@@ -230,6 +268,9 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 	var backupSince time.Time
 	cat.SetTierBackup(func(_ context.Context, since time.Time) (string, error) {
 		backupSince = since
+		// This owner choice appears after planning. The batch recheck must
+		// follow the allocated episode's ancestry to rescue its show.
+		addArtwork("allocated-special", allocatedEpisode)
 		return "ether-test.tar.gz", nil
 	})
 	if err := cat.MigrateTiers(ctx); err != nil {
@@ -261,12 +302,17 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 		if (f == gone) == stored[k] {
 			t.Errorf("%d (fate %d): stored=%v", k, f, stored[k])
 		}
-		if k.Kind() == core.KindShow && f != gone {
+		if k.Kind() == core.KindShow && !k.Allocated() && f != gone {
 			for season := 1; season <= 2; season++ {
 				if !stored[core.SeasonKey(k.TMDB(), season)] || !stored[core.EpisodeKey(k.TMDB(), season, 3)] {
 					t.Errorf("kept show %d lost season %d or its episodes", k, season)
 				}
 			}
+		}
+	}
+	for _, child := range []core.RatingKey{specialSeason, specialEpisode, allocatedSeason, allocatedEpisode} {
+		if !stored[child] {
+			t.Errorf("MediUX target show lost child %d", child)
 		}
 	}
 	touched, err := cat.TierTouchedKeys(ctx)
@@ -386,6 +432,144 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 	for i := int64(1); i <= 400; i++ {
 		if ok, err := cat.Findable(ctx, core.ShowKey(i)); err != nil || !ok {
 			t.Fatalf("export show %d not findable after migration: %v", i, err)
+		}
+	}
+}
+
+func seedTierTitlesOneAtATime(t *testing.T, ctx context.Context, cat *catalog.Catalog, titles, episodes []core.Title) {
+	t.Helper()
+	for _, title := range titles {
+		if err := cat.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, episode := range episodes {
+		if err := cat.UpsertTitle(ctx, episode, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Seed the cold-mirror fixture with bounded inserts on a fresh SQLite database.
+// Keep row triggers active so the search index, tallies, child projections and
+// compact IDs reflect the same insert order as the single-title writer.
+func seedTierSQLiteTitles(t *testing.T, ctx context.Context, db *sql.DB, now time.Time, titles, episodes []core.Title) {
+	t.Helper()
+	const batchSize = 48
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	insert := func(columns, tuple string, args []any, rows int) {
+		t.Helper()
+		if rows == 0 {
+			return
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO `+columns+` VALUES `+strings.Repeat(tuple+",", rows-1)+tuple, args...); err != nil {
+			t.Fatalf("seed %s (%d rows): %v", columns, rows, err)
+		}
+	}
+	seed := func(items []core.Title, browsable int, addedAt int64) {
+		t.Helper()
+		for batch := range slices.Chunk(items, batchSize) {
+			rows := make([]any, 0, len(batch)*18)
+			var genres, releaseNames, shortTitles []any
+			for _, title := range batch {
+				key := int64(title.Key)
+				released := title.Released.Unix()
+				yearSource, primaryReleased := "", int64(0)
+				if title.Type == core.TypeMovie {
+					yearSource, primaryReleased = "primary", released
+				}
+				var showTMDB int64
+				if title.ShowKey != 0 {
+					showTMDB = title.ShowKey.TMDB()
+				}
+				rows = append(rows, key, string(title.Type), title.IDs.TMDB, int64(title.ShowKey), showTMDB, title.Season, title.Episode,
+					title.Title, core.EffectiveSortTitle(title.Title, title.SortTitle), title.Released.Year(), released,
+					title.VoteCount, title.Popularity, browsable, addedAt, yearSource, primaryReleased, now.Unix())
+				for _, genre := range title.Genres {
+					genres = append(genres, key, genre)
+				}
+				if title.Type == core.TypeMovie || title.Type == core.TypeShow {
+					releaseNames = append(releaseNames, key, releaseparse.NormalizeTitle(title.Title))
+				}
+				// The fixture uses ASCII titles. Match the writer's byte encoding
+				// for the short literal search documents.
+				var shortTitle strings.Builder
+				for _, b := range []byte(strings.ToLower(title.Title)) {
+					fmt.Fprintf(&shortTitle, "x%02x", b)
+				}
+				shortTitles = append(shortTitles, key, shortTitle.String())
+			}
+			insert(`catalog_titles(key,type,tmdb_id,show_key,show_tmdb,season,episode,title,sort_title,year,released_ts,
+				vote_count,popularity,browsable,added_at,year_source,primary_released_ts,fetched_at)`,
+				`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, rows, len(batch))
+			insert(`catalog_genres(key,genre)`, `(?,?)`, genres, len(genres)/2)
+			insert(`catalog_release_names(key,name)`, `(?,?)`, releaseNames, len(releaseNames)/2)
+			insert(`catalog_title_short_fts(rowid,title,original_title)`, `(?,?,'')`, shortTitles, len(batch))
+		}
+	}
+	seed(titles, 1, now.Unix())
+	seed(episodes, 0, 0)
+	// The insert trigger queues the rows even though the fixture has indexed them.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_title_short_pending`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTierMigrationSQLiteSeedMatchesSingleTitleWrites(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	released := time.Date(2001, 2, 3, 0, 0, 0, 0, time.UTC)
+	show := core.ShowKey(1)
+	titles := []core.Title{
+		{Key: core.MovieKey(1), Type: core.TypeMovie, IDs: core.IDs{TMDB: 1}, Title: "Film 1", Released: released, Popularity: 0.5, VoteCount: 300, Genres: []string{"Drama"}},
+		{Key: show, Type: core.TypeShow, IDs: core.IDs{TMDB: 1}, Title: "Series 1", Released: released, Popularity: 40, VoteCount: 1, Genres: []string{"Comedy"}},
+	}
+	episodes := []core.Title{
+		{Key: core.SeasonKey(1, 1), Type: core.TypeSeason, ShowKey: show, Season: 1, Title: "Season 1", Released: released},
+		{Key: core.EpisodeKey(1, 1, 1), Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 1, Title: "Episode 1", Released: released.AddDate(0, 0, 1)},
+		{Key: core.EpisodeKey(1, 1, 2), Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 2, Title: "Episode 2", Released: released.AddDate(0, 0, 2)},
+	}
+	open := func() *sql.DB {
+		t.Helper()
+		db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	single, batch := open(), open()
+	cat, err := catalog.New(single, &tierTMDB{}, config.Catalog{Language: "en-US", Region: "US"}, slog.New(slog.DiscardHandler), catalog.WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	seedTierTitlesOneAtATime(t, ctx, cat, titles, episodes)
+	seedTierSQLiteTitles(t, ctx, batch, now, titles, episodes)
+
+	for _, query := range []string{
+		`SELECT * FROM catalog_titles ORDER BY key`,
+		`SELECT * FROM catalog_genres ORDER BY key,genre`,
+		`SELECT * FROM catalog_release_names ORDER BY key,name`,
+		`SELECT * FROM frontend_compact_ids ORDER BY surface,kind,ref`,
+		`SELECT rowid FROM catalog_titles_fts WHERE catalog_titles_fts MATCH 'fil OR ser OR sea OR epi' ORDER BY rowid`,
+		`SELECT rowid,title,original_title FROM catalog_title_short_fts ORDER BY rowid`,
+		`SELECT * FROM catalog_title_short_pending ORDER BY id`,
+		`SELECT * FROM catalog_stats_tally ORDER BY kind,browsable,home,year_pending`,
+		`SELECT * FROM catalog_browse_tally ORDER BY type,genre,rating_rank`,
+		`SELECT * FROM catalog_show_episodes ORDER BY show_key`,
+		`SELECT * FROM catalog_show_episode_ratings ORDER BY show_key,content_rating,rating_rank,collection_name`,
+	} {
+		want, got := queryLines(t, single, query), queryLines(t, batch, query)
+		if got != want {
+			t.Errorf("%s:\nbatch:\n%ssingle:\n%s", query, got, want)
 		}
 	}
 }

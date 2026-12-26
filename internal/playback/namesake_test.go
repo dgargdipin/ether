@@ -281,3 +281,108 @@ func TestClosedRuntimeTrackerRejectsLateFallback(t *testing.T) {
 		t.Fatal("closed tracker took ownership of late fallback")
 	}
 }
+
+func TestShortEpisodeRuntimeConsensus(t *testing.T) {
+	const expected = 84 * time.Minute
+	const short = 42 * time.Minute
+	title := &core.Title{Key: epKey, Type: core.TypeEpisode, Runtime: expected}
+	a := core.Release{ID: "a", Name: "Boundary.Bay.S01E01.1080p-GROUPA"}
+	b := core.Release{ID: "b", Name: "Boundary.Bay.S01E01.720p-GROUPB"}
+	c := core.Release{ID: "c", Name: "Boundary.Bay.S01E01.1080p-GROUPC"}
+
+	vote := func(rt *runtimeTracker, r core.Release, file string, d time.Duration) (runtimeDecision, time.Duration) {
+		t.Helper()
+		if !releaseRuntimeMismatch(title, r, file, d, false) {
+			if episodeRuntimeCandidate(r, file) {
+				rt.observeMatch()
+			}
+			return runtimeAcceptLive, 0
+		}
+		decision, runtime, _ := rt.observeMismatch(r, d, runtimeConsensusEligible(title, r, file, d), shortEpisodeRuntime(title, d))
+		return decision, runtime
+	}
+
+	t.Run("three independent short cuts", func(t *testing.T) {
+		rt := newRuntimeTracker(nil)
+		for _, r := range []core.Release{a, b} {
+			if got, _ := vote(rt, r, r.Name, short-time.Second); got != runtimeDefer {
+				t.Fatalf("before quorum: decision = %v, want defer", got)
+			}
+		}
+		if got, runtime := vote(rt, c, c.Name, short); got != runtimeAcceptLive || runtime != short-time.Second {
+			t.Fatalf("third release: decision = %v, runtime = %v", got, runtime)
+		}
+	})
+
+	t.Run("one short cut is rejected when the attempt ends", func(t *testing.T) {
+		rt := newRuntimeTracker(nil)
+		if got, _ := vote(rt, a, a.Name, short); got != runtimeDefer {
+			t.Fatalf("decision = %v, want defer", got)
+		}
+		if _, _, _, _, ok := rt.takeFallback(); ok {
+			t.Fatal("one release became playable")
+		}
+		rec := &rejectCollector{}
+		m := &Manager{deps: Deps{Resolver: rec}}
+		rt.commitPendingRejections(t.Context(), m, &session{title: title})
+		if len(rec.rejected) != 1 || rec.rejected[0] != a.ID {
+			t.Fatalf("rejections = %v, want only %q", rec.rejected, a.ID)
+		}
+	})
+
+	t.Run("catalogue match wins over two short cuts", func(t *testing.T) {
+		rt := newRuntimeTracker(nil)
+		for _, r := range []core.Release{a, b} {
+			if got, _ := vote(rt, r, r.Name, short); got != runtimeDefer {
+				t.Fatalf("decision = %v, want defer", got)
+			}
+		}
+		if got, runtime := vote(rt, c, c.Name, expected); got != runtimeAcceptLive || runtime != 0 {
+			t.Fatalf("matching release: decision = %v, runtime override = %v", got, runtime)
+		}
+		if got, _ := vote(rt, core.Release{ID: "d", Name: "Boundary.Bay.S01E01.1080p-GROUPD"}, c.Name, short); got != runtimeDefer {
+			t.Fatalf("a match failed to veto later consensus: %v", got)
+		}
+	})
+
+	t.Run("combined files packs samples and reposts do not add votes", func(t *testing.T) {
+		rt := newRuntimeTracker(nil)
+		vote(rt, a, a.Name, short)
+		vote(rt, b, b.Name, short)
+		for _, filename := range []string{"Boundary.Bay.S01E01-E02.mkv", "Boundary.Bay.S01.mkv", "Sample/S01E01.mkv"} {
+			if got, _ := vote(rt, c, filename, short); got != runtimeRejectImmediate {
+				t.Fatalf("ineligible file %q: decision = %v", filename, got)
+			}
+		}
+		mirror := a
+		mirror.ID = "different indexer ID"
+		if got, _ := vote(rt, mirror, a.Name, short); got != runtimeDefer {
+			t.Fatalf("repost counted as a third release: %v", got)
+		}
+	})
+}
+
+func TestPlayUsesRuntimeAgreedByShortEpisodeReleases(t *testing.T) {
+	const actual = 42 * time.Minute
+	h := newHarness(t, []*fakeRelease{
+		mkv("r1", 100_000, actual-time.Second),
+		mkv("r2", 100_000, actual),
+		mkv("r3", 100_000, actual),
+	}, []string{"r1", "r2", "r3"})
+	h.catalog.titles[epKey].Runtime = 84 * time.Minute
+	for i, name := range []string{"Boundary.Bay.S01E01.1080p-GROUPA", "Boundary.Bay.S01E01.720p-GROUPB", "Boundary.Bay.S01E01.1080p-GROUPC"} {
+		h.resolver.candidates[i].Name = name
+	}
+	cat := &namesakeCatalog{fakeCatalog: h.catalog}
+	h.m.deps.Catalog = cat
+	rec := &rejectCollector{Resolver: h.resolver}
+	h.m.deps.Resolver = rec
+
+	ps := h.prepare(owner, epKey, "c1")
+	if ps.Info.Duration != actual || cat.updated[epKey] != actual {
+		t.Fatalf("played = %v, persisted = %v, want %v", ps.Info.Duration, cat.updated[epKey], actual)
+	}
+	if len(rec.rejected) != 0 {
+		t.Fatalf("agreeing releases were rejected: %v", rec.rejected)
+	}
+}

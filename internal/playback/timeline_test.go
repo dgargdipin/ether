@@ -14,7 +14,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+type preparationLogHandler struct {
+	slog.Handler
+	failed chan context.Context
+}
+
+func (h preparationLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	h.Handler = h.Handler.WithAttrs(attrs)
+	return h
+}
+
+func (h preparationLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == "prepare failed" {
+		h.failed <- ctx
+	}
+	return h.Handler.Handle(ctx, r)
+}
 
 func TestOwnerErrorFormatsAndRedactsCauses(t *testing.T) {
 	raw := fmt.Errorf("open Movie.2025.2160p.WEB-DL: real-debrid HTTP 401 (apikey=supersecret-token): %w", core.ErrDebridAuth)
@@ -60,7 +79,11 @@ func TestFailedPlayEmitsRealRedactedErrorAndFullTimeline(t *testing.T) {
 	)
 	lvl := new(slog.LevelVar)
 	lvl.Set(slog.LevelDebug)
-	logger := slog.New(logredact.Handler(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: lvl})))
+	failed := make(chan context.Context, 1)
+	logger := slog.New(logredact.Handler(preparationLogHandler{
+		Handler: slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: lvl}),
+		failed:  failed,
+	}))
 
 	h := newHarness(t, []*fakeRelease{a, b, c}, []string{a.ID, b.ID, c.ID})
 	// Re-create manager with Timeline and Logger wired.
@@ -102,9 +125,18 @@ func TestFailedPlayEmitsRealRedactedErrorAndFullTimeline(t *testing.T) {
 		Protocol:   "plex",
 		MaxHeight:  2160,
 	}
-	_, prepErr := m.Prepare(context.Background(), owner, movieKey, caps)
+	ctx, requestStats := store.WithQueryStats(perftrace.WithOrigin(t.Context(), "http plex"))
+	_, prepErr := m.Prepare(ctx, owner, movieKey, caps)
 	if prepErr == nil {
 		t.Fatal("expected Prepare to fail when all 3 candidates fail")
+	}
+	select {
+	case logCtx := <-failed:
+		if store.QueryStatsFrom(logCtx) != requestStats || perftrace.Origin(logCtx) != "http plex" {
+			t.Fatal("preparation failure log lost its initiating request")
+		}
+	default:
+		t.Fatal("preparation failure log was missing")
 	}
 
 	mu.Lock()

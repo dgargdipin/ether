@@ -125,6 +125,16 @@ func (g *Grants) VerifyRefreshDevice(ctx context.Context, surface, token string,
 // The new grant records the refreshing client's version, so an upgraded app
 // is not reported as the build that first signed in.
 func (g *Grants) Refresh(ctx context.Context, surface, token string, device core.Device) (string, string, error) {
+	return g.refresh(ctx, surface, token, device, nil)
+}
+
+// RefreshWithExpiry also returns the replacement access grant's stored expiry.
+func (g *Grants) RefreshWithExpiry(ctx context.Context, surface, token string, device core.Device) (access, refresh string, expiry time.Time, err error) {
+	access, refresh, err = g.refresh(ctx, surface, token, device, &expiry)
+	return
+}
+
+func (g *Grants) refresh(ctx context.Context, surface, token string, device core.Device, expiry *time.Time) (string, string, error) {
 	old, ok := refreshHash(token)
 	if !ok || surface == "" || surface == SurfaceOwnerAPI {
 		return "", "", core.ErrUnauthorized
@@ -181,6 +191,9 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 	}
 	if surface == profileSurface {
 		if returned, found, err := g.returnProfileOnRefresh(ctx, tx, old, device); found || err != nil {
+			if err == nil && expiry != nil {
+				*expiry = time.UnixMilli(returned.expires)
+			}
 			return returned.access, returned.refresh, err
 		}
 	}
@@ -203,7 +216,7 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 		if err = tx.Commit(); err != nil {
 			return "", "", err
 		}
-		g.gen.Add(1)
+		g.noteRevocation()
 		return "", "", core.ErrUnauthorized
 	}
 	if e != nil {
@@ -243,5 +256,8 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 		return "", "", e
 	}
 	g.gen.Add(1)
+	if expiry != nil {
+		*expiry = time.UnixMilli(expires)
+	}
 	return access, fresh, nil
 }

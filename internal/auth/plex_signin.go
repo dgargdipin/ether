@@ -39,6 +39,9 @@ func (s *Service) AuthenticatePlexAccount(ctx context.Context, token string) (*c
 		return nil, 0, core.ErrUnauthorized
 	}
 	h := HashToken(token)
+	if err := s.syncPlexCredential(ctx); err != nil {
+		return nil, 0, err
+	}
 	now := s.o.Now()
 
 	s.mu.RLock()
@@ -165,15 +168,24 @@ func (s *Service) PlexLinkID(ctx context.Context, viewerID, plexID int64) *int64
 }
 
 func (s *Service) validateResult(ctx context.Context, token, h string) (validation, error) {
+	return s.validateResultMode(ctx, token, h, false)
+}
+
+func (s *Service) validateResultMode(ctx context.Context, token, h string, ownerRead bool) (validation, error) {
 	if err := ctx.Err(); err != nil {
 		return validation{}, err
 	}
 	// Detached, so one impatient client does not fail the others waiting
 	// on the same token. Waiters share that one acceptance receipt.
-	out, err := s.inflight.DoDetachedLimit(ctx, h, s.o.MaxConcurrentValidations, func(ctx context.Context) (validation, error) {
+	key := h
+	if ownerRead {
+		// Do not join a validation that can reconcile shares or write profiles.
+		key = "owner-read:" + h
+	}
+	out, err := s.inflight.DoDetachedLimit(ctx, key, s.o.MaxConcurrentValidations, func(ctx context.Context) (validation, error) {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		return s.validateOnce(ctx, token, h)
+		return s.validateOnce(ctx, token, h, ownerRead)
 	})
 	// Only the direct admission refusal takes this path; validation errors may
 	// wrap other causes and retain their existing stale-fallback semantics.

@@ -18,12 +18,15 @@ func ReleaseDateSQL(column string) string {
 
 // ReleaseDateRanges walks the existing timestamp index in release order.
 // Splitting the dated range at zero lets a seek jump past an undated block.
-func ReleaseDateRanges(desc bool) [3]string {
+func ReleaseDateRanges(desc bool) [ReleaseDateRangeCount]string {
 	if desc {
-		return [3]string{">0", "<0", "=0"}
+		return [ReleaseDateRangeCount]string{">0", "<0", "=0"}
 	}
-	return [3]string{"<0", ">0", "=0"}
+	return [ReleaseDateRangeCount]string{"<0", ">0", "=0"}
 }
+
+// ReleaseDateRangeCount is the number of ranges ReleaseDateRanges returns.
+const ReleaseDateRangeCount = 3
 
 // CompareReleaseDates compares stored Unix seconds with undated values last.
 func CompareReleaseDates(a, b int64, desc bool) int {

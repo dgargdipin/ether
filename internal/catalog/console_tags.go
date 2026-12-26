@@ -67,7 +67,7 @@ func ownerTagMatch(tags []string, keys ...string) (string, []any) {
 		if key == "" {
 			continue
 		}
-		predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key="+key+condition+")")
+		predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key="+key+condition+" LIMIT 1 OFFSET 0)")
 		for _, tag := range tags {
 			args = append(args, strings.ToLower(strings.TrimSpace(tag)))
 		}
@@ -124,7 +124,14 @@ type OwnerTagCount struct {
 
 // OwnerTagCounts lists every owner tag in use, most used first.
 func (c *Catalog) OwnerTagCounts(ctx context.Context) ([]OwnerTagCount, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT ot.tag, COUNT(*) FROM catalog_owner_tags ot JOIN catalog_titles t ON t.key=ot.key GROUP BY ot.tag ORDER BY COUNT(*) DESC, ot.tag ASC`)
+	query := `SELECT tag,n FROM catalog_owner_tag_counts WHERE n>0 ORDER BY n DESC,tag ASC`
+	if ready, err := store.Applied(ctx, c.db, ownerTagCountsBackfill, 1); err != nil {
+		return nil, err
+	} else if !ready { // An upgrade is still counting the tags.
+		query = `SELECT ot.tag, COUNT(*) AS n FROM catalog_owner_tags ot JOIN catalog_titles t ON t.key=ot.key
+ GROUP BY ot.tag ORDER BY n DESC, ot.tag ASC`
+	}
+	rows, err := c.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -219,6 +226,9 @@ func (c *Catalog) SetTitleTags(ctx context.Context, key core.RatingKey, tags []s
 	if err = writeTitleTags(ctx, tx, key, clean); err != nil {
 		return err
 	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), key); err != nil {
+		return err
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
@@ -238,6 +248,7 @@ type BulkTagResult struct {
 // A title that would end up with more than 16 tags keeps its tags and is
 // reported in Skipped.
 func (c *Catalog) BulkTags(ctx context.Context, keys []core.RatingKey, add, remove []string) (BulkTagResult, error) {
+	var changed []core.RatingKey
 	var out BulkTagResult
 	if len(keys) == 0 {
 		return out, nil
@@ -307,14 +318,44 @@ func (c *Catalog) BulkTags(ctx context.Context, keys []core.RatingKey, add, remo
 		if err := writeTitleTags(ctx, tx, key, next); err != nil {
 			return BulkTagResult{}, err
 		}
+		changed = append(changed, key)
 		out.Changed++
 	}
 	if out.Changed == 0 {
 		return out, nil
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), changed...); err != nil {
+		return BulkTagResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return BulkTagResult{}, err
 	}
 	c.writeGen.Add(1)
 	return out, nil
+}
+
+// OwnerTagsMany reads committed tags for a batch of title and parent keys.
+func (c *Catalog) OwnerTagsMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey][]string, error) {
+	tags := make(map[core.RatingKey][]string, len(keys))
+	if len(keys) == 0 {
+		return tags, nil
+	}
+	filter, args := c.keyMembership("key", false, keys)
+	rows, err := c.db.QueryContext(ctx, "SELECT key,tag FROM catalog_owner_tags WHERE "+filter, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var tag string
+		if err := rows.Scan(&key, &tag); err != nil {
+			return nil, err
+		}
+		tags[key] = append(tags[key], tag)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tags, nil
 }

@@ -188,24 +188,38 @@ type steadyFeed struct {
 	s     *Service
 	ss    *session
 	lease *broadcastLease
+	// media is the direct session's own view of the output, apart from the
+	// viewer playlists of ss.
+	media broadcastTimeline
+}
+
+func (f *steadyFeed) follow() error {
+	index, err := f.lease.output()
+	if err != nil {
+		return err
+	}
+	f.media.follow(index, 0, nil)
+	if end, _, ok := f.media.end(); ok {
+		f.media.keepFrom(f.s.deliveryFloor(f.lease, end))
+	}
+	return nil
 }
 
 func (f *steadyFeed) Playlist(ctx context.Context) ([]byte, error) {
-	index, err := f.lease.output()
-	if err != nil {
+	if err := f.follow(); err != nil {
 		return nil, err
 	}
-	latest, ok := index.Latest()
+	end, _, ok := f.media.end()
 	if !ok {
 		return nil, core.ErrNotAvailable
 	}
-	end := latest.Start.Add(latest.Duration)
-	segments := index.Window(end.Add(-f.s.latencyPolicy().PlaylistWindow()), end)
+	from := end.Add(-f.s.latencyPolicy().PlaylistWindow())
+	segments := f.media.window(from, end)
 	if len(segments) == 0 {
 		return nil, core.ErrNotAvailable
 	}
 	for _, seg := range segments {
-		if !f.s.broadcastSegmentAllowed(ctx, f.ss, seg) {
+		if !f.s.broadcastSegmentAllowed(ctx, f.ss, seg.Segment) {
 			return nil, core.ErrUnauthorized
 		}
 	}
@@ -213,35 +227,37 @@ func (f *steadyFeed) Playlist(ctx context.Context) ([]byte, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:%d\n", target, segments[0].Seq)
 	fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=-%.3f,PRECISE=NO\n", f.s.latencyPolicy().TargetLatencySeconds)
-	for _, seg := range segments {
+	if n := segments[0].span.number; n > 1 {
+		fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", n-1)
+	}
+	for i, seg := range segments {
+		if i > 0 && seg.span != segments[i-1].span {
+			b.WriteString("#EXT-X-DISCONTINUITY\n")
+		}
 		fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n#EXTINF:%.6f,\n%d.ts\n", seg.Start.UTC().Format(time.RFC3339Nano), seg.Duration.Seconds(), seg.Seq)
 	}
 	return []byte(b.String()), nil
 }
 
 func (f *steadyFeed) Segment(ctx context.Context, seq int64) ([]byte, error) {
-	index, err := f.lease.output()
-	if err != nil {
+	// A fetch alone moves the window on. Media already listed outlives an
+	// output that just ended.
+	if err := f.follow(); err != nil && !f.media.started() {
 		return nil, err
 	}
-	known := false
-	for _, seg := range index.Since(seq-1, 1) {
-		if seg.Seq == seq {
-			known = true
-			if !f.s.broadcastSegmentAllowed(ctx, f.ss, seg) {
-				return nil, core.ErrUnauthorized
-			}
-		}
-	}
-	if !known {
+	span, seg, ok := f.media.find(seq)
+	if !ok {
 		return nil, core.ErrNotFound
+	}
+	if !f.s.broadcastSegmentAllowed(ctx, f.ss, seg) {
+		return nil, core.ErrUnauthorized
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	if err != nil {
 		return nil, err
 	}
 	w := &bufferResponse{header: http.Header{}}
-	index.ServeTS(w, req, seq)
+	span.index.ServeTS(w, req, seg.Seq)
 	if w.status != 0 && w.status != http.StatusOK {
 		return nil, core.ErrNotFound
 	}
@@ -272,7 +288,10 @@ func (f *steadyFeed) Ready(ctx context.Context) error {
 	return nil
 }
 
-func (f *steadyFeed) Close() { f.lease.close() }
+func (f *steadyFeed) Close() {
+	f.lease.close()
+	f.media.close()
+}
 
 // bufferResponse collects one served segment.
 type bufferResponse struct {

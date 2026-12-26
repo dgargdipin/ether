@@ -23,7 +23,7 @@ func TestPosterSecrets(t *testing.T) {
 		t.Fatal("secret exposed")
 	}
 	restored, errs := UnredactConfig(redacted, c)
-	if len(errs) > 0 || restored.Posters != c.Posters {
+	if len(errs) > 0 || !config.PostersEqual(restored.Posters, c.Posters) {
 		t.Fatal(errs)
 	}
 	redacted.Posters.URLTemplate = "http://other/{type}/{tmdb_id}?key={api_key}"
@@ -41,7 +41,7 @@ func TestXRDBSecretRedaction(t *testing.T) {
 		t.Fatal("key exposed")
 	}
 	restored, errs := UnredactConfig(r, c)
-	if len(errs) != 0 || restored.Posters != c.Posters {
+	if len(errs) != 0 || !config.PostersEqual(restored.Posters, c.Posters) {
 		t.Fatal(errs)
 	}
 	r.Posters.BaseURL = "https://other.example"

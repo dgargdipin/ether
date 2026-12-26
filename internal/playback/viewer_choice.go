@@ -25,7 +25,7 @@ type viewerChoiceRecorder interface {
 }
 
 type viewerChoiceReader interface {
-	ActiveViewerChoiceRelease(core.ResolveRequest) string
+	ActiveViewerChoiceRelease(context.Context, core.ResolveRequest) string
 }
 
 func isAutoVersionSelector(prefer string) bool {
@@ -143,15 +143,34 @@ func (m *Manager) observeViewerVersionChoice(s *session, position time.Duration,
 
 // rememberedChoiceAllows prevents warm/resume reuse from shadowing a viewer's
 // newer remembered title choice (while leaving failover alternates allowed).
-func (m *Manager) rememberedChoiceAllows(s *session, releaseID string) bool {
+func (m *Manager) rememberedChoiceAllows(ctx context.Context, s *session, releaseID string) bool {
+	allowed, _ := m.rememberedChoiceMatch(ctx, s, releaseID)
+	return allowed
+}
+
+func (m *Manager) rememberedChoiceMatch(ctx context.Context, s *session, releaseID string) (allowed, remembered bool) {
 	if id, eligible := m.preferredRelease(s); eligible && id == releaseID {
-		return true
+		return true, false
 	}
 	if reader, ok := m.deps.Resolver.(viewerChoiceReader); ok && s != nil && s.title != nil {
-		id := reader.ActiveViewerChoiceRelease(core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.prefer})
-		return id == "" || id == releaseID
+		id := reader.ActiveViewerChoiceRelease(ctx, core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.prefer})
+		matched := id != "" && id == releaseID
+		return id == "" || matched, matched
 	}
-	return true
+	return true, false
+}
+
+// RememberedVersionMatches checks the current choice for a prepared source.
+// A title choice identifies a release directly. A show profile can match
+// multiple releases, so it also needs the resolver's selection marker.
+func (m *Manager) RememberedVersionMatches(ctx context.Context, userID int64, title *core.Title, release core.Release) bool {
+	if reader, ok := m.deps.Resolver.(interface {
+		MatchViewerChoice(context.Context, int64, *core.Title, []core.Release) (int, string)
+	}); ok {
+		idx, scope := reader.MatchViewerChoice(ctx, userID, title, []core.Release{release})
+		return idx >= 0 && (scope == "title" || release.RememberedVersion)
+	}
+	return release.RememberedVersion
 }
 
 func (m *Manager) hasLiveOrCachedRelease(userID int64, key core.RatingKey, releaseID string) bool {

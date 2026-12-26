@@ -13,6 +13,25 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
+func TestAppleTVDV81FMP4HLSCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name, product, version string
+		want                   bool
+	}{
+		{name: "fixed player", product: "Plex for Apple TV", version: "2026.22.0", want: true},
+		{name: "affected player", product: "Plex for Apple TV", version: "2026.20.0"},
+		{name: "unknown version", product: "Plex for Apple TV"},
+		{name: "other player", product: "Plex for iOS", version: "2026.22.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := Request{Product: tc.product, Platform: "tvOS", Version: tc.version}
+			if got := pr.ClientCaps(0).DV81FMP4HLS; got != tc.want {
+				t.Fatalf("DV81FMP4HLS = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseRequestHeadersAndQuery(t *testing.T) {
 	r := httptest.NewRequest("GET", "/library/sections?X-Plex-Token=qtok&X-Plex-Product=Plex%20Web&x-plex-client-identifier=cid&X-Plex-Container-Start=20&X-Plex-Container-Size=10", nil)
 	r.Header.Set("X-Plex-Platform", "Chrome")
@@ -156,10 +175,12 @@ func TestLinuxDesktopProfileLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name, header, value string
 		wantHeight          int
+		wantH264Height      int
 	}{
-		{"desktop default", "", "", 2160},
-		{"profile height limit", "X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.height&value=1080)", 1080},
-		{"legacy h264 decoder bound is codec-scoped", "X-Plex-Client-Capabilities", "videoDecoders=h264{resolution:720}", 2160},
+		{"desktop default", "", "", 2160, 0},
+		{"profile wildcard height limit", "X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=1080)", 1080, 0},
+		{"profile h264 height limit is codec-scoped", "X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.height&value=1080)", 2160, 1080},
+		{"legacy h264 decoder bound is codec-scoped", "X-Plex-Client-Capabilities", "videoDecoders=h264{resolution:720}", 2160, 720},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest("GET", "/library/metadata/1000000000950028", nil)
@@ -171,8 +192,8 @@ func TestLinuxDesktopProfileLimits(t *testing.T) {
 			}
 			caps := ParseRequest(r).ClientCaps(0)
 			profile := resolver.SelectProfile(quality, caps, nil)
-			if profile.MaxHeight != 2160 || caps.MaxHeight != tc.wantHeight {
-				t.Fatalf("source ceiling %d and delivery ceiling %d, want 2160 and %d", profile.MaxHeight, caps.MaxHeight, tc.wantHeight)
+			if profile.MaxHeight != 2160 || caps.MaxHeight != tc.wantHeight || caps.VideoMaxHeights["h264"] != tc.wantH264Height {
+				t.Fatalf("source ceiling %d, delivery ceiling %d, h264 %d, want 2160, %d, %d", profile.MaxHeight, caps.MaxHeight, caps.VideoMaxHeights["h264"], tc.wantHeight, tc.wantH264Height)
 			}
 		})
 	}
@@ -195,9 +216,13 @@ func TestProfileExtra(t *testing.T) {
 		if !c.SupportsVideo("av1") || !c.SupportsAudio("dts") || !c.SupportsAudio("opus") || !c.SupportsContainer("mkv") {
 			t.Errorf("%s: codecs %+v", name, c)
 		}
-		if c.MaxHeight != 720 || c.MaxBitrateKbps != 6000 || c.HDR10 || c.DolbyVision {
+		if c.MaxHeight != 720 || c.MaxBitrateKbps != 0 || c.VideoMaxBitrates["h264"] != 6000 || c.HDR10 || c.DolbyVision {
 			t.Errorf("%s: limits %+v", name, c)
 		}
+	}
+	wild := (&Request{Product: "Plex for Apple TV", Platform: "tvOS", ProfileExtra: "add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.bitrate&value=6000)"}).ClientCaps(0)
+	if wild.MaxBitrateKbps != 6000 {
+		t.Errorf("wildcard bitrate: %+v", wild)
 	}
 	ds := ParseProfileExtra(raw)
 	if len(ds) != 6 || ds[0].Verb != "add-transcode-target" || ds[0].Args["videoCodec"] != "h264,hevc" {

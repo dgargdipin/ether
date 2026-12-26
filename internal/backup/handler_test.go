@@ -275,10 +275,10 @@ func TestRestoreRefusesSealedDataWithoutKey(t *testing.T) {
 			dir := t.TempDir()
 			conf := filepath.Join(dir, "config.json")
 			db := store.OpenTest(t)
-			if _, err := db.ExecContext(ctx, `CREATE TABLE sealed_probe(v TEXT)`); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO sealed_probe(v) VALUES(?)`, tc.row); err != nil {
+			// PostgreSQL backups include only Ether tables. Put the marker in
+			// a real backed-up column so the restore must inspect its contents.
+			if _, err := db.ExecContext(ctx, `INSERT INTO auth_cast_signing_key(id,secret) VALUES(1,?)
+				ON CONFLICT(id) DO UPDATE SET secret=excluded.secret`, tc.row); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(conf, []byte(`{"server":{}}`), 0600); err != nil {

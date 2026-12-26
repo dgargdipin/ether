@@ -32,7 +32,16 @@ func (s *Server) themeURL(t frontend.Title, schedule bool) string {
 	if t.Key.Kind() != frontend.KindShow {
 		show = t.ShowKey
 	}
-	if show == 0 || s.host.Themes.Theme(t, schedule) == "" {
+	if show == 0 {
+		return ""
+	}
+	var container string
+	if schedule && t.Type == frontend.TypeShow {
+		container = frontend.ThemeForDetail(s.host.Themes, t)
+	} else {
+		container = s.host.Themes.Theme(t, schedule)
+	}
+	if container == "" {
 		return ""
 	}
 	return "/library/metadata/" + show.String() + "/theme/1"

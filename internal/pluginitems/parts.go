@@ -26,6 +26,13 @@ CREATE TABLE plugin_item_parts (
   PRIMARY KEY (item_ref, part_index)
 );
 CREATE INDEX plugin_item_parts_seq ON plugin_item_parts(seq);`)
+	// PostgreSQL: plugin_item_parts_seq is the same index as the UNIQUE (seq) constraint index; every write
+	// to the table kept both. PostgreSQL takes no index hints, so it goes,
+	// concurrently and after the server listens on a populated database.
+	// The drop is a version of pluginitems, the component that created the
+	// index, so an older node of a cluster sees pluginitems ahead of it and
+	// never rebuilds it (store.RepairMissingIndexes).
+	store.RegisterPostgresIndexDrop("pluginitems", 90, "plugin_item_parts_seq")
 }
 
 // StoredPart is one persisted ordered part row for a plugin item, carrying a
@@ -315,37 +322,24 @@ func (s *Service) GetPartsByKeys(ctx context.Context, keys []core.RatingKey) (ma
 	if len(seqs) == 0 {
 		return out, nil
 	}
-	const chunkSize = 250
-	for start := 0; start < len(seqs); start += chunkSize {
-		chunk := seqs[start:min(start+chunkSize, len(seqs))]
-		placeholders := make([]string, len(chunk))
-		args := make([]any, len(chunk))
-		for i, seq := range chunk {
-			placeholders[i] = "?"
-			args[i] = seq
-		}
-		rows, err := s.db.QueryContext(ctx, `
-			SELECT item_ref, part_index, seq, name, mime, size, duration_sec, file_index, source, updated_at
-			FROM plugin_item_parts
-			WHERE seq IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	set, arg := numberSet(store.DialectOf(s.db) == store.Postgres, seqs)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, `
+   SELECT item_ref, part_index, seq, name, mime, size, duration_sec, file_index, source, updated_at
+   FROM plugin_item_parts
+   WHERE seq IN (`+set+`)`, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		p, err := scanStoredPart(rows)
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			p, err := scanStoredPart(rows)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[p.Key] = p
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
+		out[p.Key] = p
 	}
-	return out, nil
+	return out, rows.Err()
+
 }
 
 // CountPartsMany returns the count of persisted parts for each ref in refs.
@@ -369,39 +363,22 @@ func (s *Service) CountPartsMany(ctx context.Context, refs []core.ItemRef) (map[
 		}
 		s.partsState.CompareAndSwap(0, 2)
 	}
-	const chunkSize = 250
-	for start := 0; start < len(refs); start += chunkSize {
-		chunk := refs[start:min(start+chunkSize, len(refs))]
-		placeholders := make([]string, len(chunk))
-		args := make([]any, len(chunk))
-		for i, ref := range chunk {
-			placeholders[i] = "?"
-			args[i] = string(ref)
-		}
-		rows, err := s.db.QueryContext(ctx, `
-			SELECT item_ref, COUNT(*)
-			FROM plugin_item_parts
-			WHERE item_ref IN (`+strings.Join(placeholders, ",")+`)
-			GROUP BY item_ref`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var refStr string
-			var n int
-			if err := rows.Scan(&refStr, &n); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[core.ItemRef(refStr)] = n
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
+	set, arg := memberRefSource(store.DialectOf(s.db) == store.Postgres, refs)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, `SELECT item_ref, COUNT(*) FROM plugin_item_parts
+ WHERE item_ref IN (`+set+`) GROUP BY item_ref`, arg)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer rows.Close()
+	for rows.Next() {
+		var ref core.ItemRef
+		var n int
+		if err := rows.Scan(&ref, &n); err != nil {
+			return nil, err
+		}
+		out[ref] = n
+	}
+	return out, rows.Err()
 }
 
 func scanStoredPart(scanner interface{ Scan(...any) error }) (StoredPart, error) {

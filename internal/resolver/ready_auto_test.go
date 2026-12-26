@@ -210,7 +210,9 @@ func TestPreparedAutoRanksReadySourcesBeforeLiveSearchFinishes(t *testing.T) {
 }
 
 func TestPreparedAutoMobileQualificationGuards(t *testing.T) {
-	title := &core.Title{Key: core.MovieKey(438631), IDs: core.IDs{TMDB: 438631}, Type: core.TypeMovie, Title: "Dune", Year: 2021, Language: "en", Released: time.Date(2021, 9, 15, 0, 0, 0, 0, time.UTC)}
+	title := &core.Title{Key: core.MovieKey(438631), IDs: core.IDs{TMDB: 438631}, Type: core.TypeMovie, Title: "Dune", Year: 2021, Language: "en", Released: time.Date(2021, 9, 15, 0, 0, 0, 0, time.UTC),
+		// synctest starts its clock in 2000, so the home release must precede it.
+		HomeVideoReleased: time.Date(1999, 12, 1, 0, 0, 0, 0, time.UTC)}
 	dv := withParsed(rel("stored", "Dune.2021.2160p.UHD.BluRay.x265-STORED", 40000))
 	hdVault := vault.Entry{
 		Key:    "bt:ade449279c83427964987c34c28ee1256adf2e3c",
@@ -500,7 +502,7 @@ func TestPreparedAutoChecksHigherRankedCachedTier(t *testing.T) {
 func TestPreparedAutoUsenetReusesPayloadWithoutRefetchOrForegroundHealth(t *testing.T) {
 	title := matrixTitle()
 	deadLead := withParsed(rel("dead-lead", "The.Signal.1999.2160p.UHD.BluRay.x265-LEAD", 25000))
-	prepared := withParsed(rel("dognzb-steps", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-DOGNZB", 12000))
+	prepared := withParsed(rel("prepared-steps", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-STEPS", 12000))
 
 	t.Run("Plex stream-scoped decision and excludes reuse prepared payload immediately", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -807,7 +809,7 @@ func TestPreparedAutoReuseLatencyHarness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		title := matrixTitle()
 		lead := withParsed(rel("lead-uhd", "The.Signal.1999.2160p.UHD.BluRay.x265-LEAD", 25000))
-		prep := withParsed(rel("dognzb-steps", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-DOGNZB", 12000))
+		prep := withParsed(rel("prepared-steps", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-STEPS", 12000))
 		ix := &preparedReuseIndexer{
 			releases: []core.Release{lead, prep},
 			byID: map[string]func(core.Release) ([]byte, error){

@@ -54,7 +54,16 @@ func init() {
 		}, nil
 	})
 	sqliteTriggers := sqliteSeasonSortTriggers(seasonSortValues(sqliteNow), cols, "", "")
-	store.Register(component, 1, seasonSortBackfill("INTEGER", sqliteNow)+sqliteTriggers)
+	// The dates read every season's episodes, so they are filled after the
+	// server listens, and the indexes on them built after that. Season
+	// sorts compute the dates until then (indexedBrowseSort).
+	store.Register(component, 1, seasonSortColumns("INTEGER")+sqliteTriggers+store.BackfillPending(seasonSortBackfillComponent))
+	store.RegisterRangeBackfill(seasonSortBackfillComponent, component, 1, "catalog_titles", "key", 500,
+		[]string{"UPDATE catalog_titles SET " + seasonSortValues(sqliteNow) + " WHERE $range AND type='season'"},
+		[]string{"UPDATE catalog_titles SET " + seasonSortValues(pgNow) + " WHERE $range AND type='season'"})
+	const indexes = "catalog_season_sort_indexes"
+	store.Register(indexes, 1, strings.ReplaceAll(seasonSortIndexes, "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS "))
+	store.RegisterAfterVersion(indexes, 1, seasonSortBackfillComponent, 1)
 
 	// Version 2 added competing catalogue indexes on staging. Reserve that
 	// version and remove them when upgrading a database that applied it.
@@ -89,7 +98,7 @@ END $$;
 CREATE TRIGGER catalog_season_sort_change AFTER INSERT OR DELETE OR UPDATE OF ` + cols + ` ON catalog_titles
  FOR EACH ROW EXECUTE FUNCTION catalog_season_sort_change();
 `
-	store.RegisterDialect(component, 1, store.Postgres, seasonSortBackfill("BIGINT", pgNow)+pgTriggers)
+	store.RegisterDialect(component, 1, store.Postgres, seasonSortColumns("BIGINT")+pgTriggers+store.BackfillPending(seasonSortBackfillComponent))
 	store.RegisterPostgresApply(component, 1, func(ctx context.Context, tx *sql.Tx) error {
 		// catalog/93's table rewrite fills both columns when it runs in the
 		// same upgrade (pgRewriteSeeds); then only the indexes remain.
@@ -97,13 +106,109 @@ CREATE TRIGGER catalog_season_sort_change AFTER INSERT OR DELETE OR UPDATE OF ` 
 		if err != nil {
 			return err
 		}
-		schema := seasonSortBackfill("BIGINT", pgNow)
+		schema := seasonSortColumns("BIGINT") + store.BackfillPending(seasonSortBackfillComponent)
 		if seeded {
-			schema = seasonSortIndexes
+			schema = ""
 		}
 		_, err = tx.ExecContext(ctx, schema+pgTriggers)
 		return err
 	})
+	// The row trigger refreshed the season once per inserted, deleted or
+	// re-dated season and episode: a movie paid a season lookup, a new
+	// season was written twice, and a season importing 40 episodes in one
+	// transaction was rewritten 40 times. PostgreSQL now queues the
+	// (show, season) pairs, from transition tables for INSERT and DELETE,
+	// and a deferred trigger refreshes each affected season once at commit.
+	// The fold plans its statements when it runs: a plan cached while the
+	// catalogue was small would scan every title. DDL only.
+	added, premiere := seasonSortDates(pgNow)
+	store.Register(component, 4, "SELECT 1;")
+	store.RegisterDialect(component, 4, store.Postgres, `
+CREATE TABLE IF NOT EXISTS catalog_season_sort_pending (show_key BIGINT NOT NULL, season INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS catalog_season_sort_fold (xid BIGINT PRIMARY KEY);
+CREATE OR REPLACE FUNCTION catalog_season_sort_queue() RETURNS void LANGUAGE sql AS $$
+ INSERT INTO catalog_season_sort_fold(xid) VALUES (txid_current()) ON CONFLICT (xid) DO NOTHING
+$$;
+CREATE OR REPLACE FUNCTION catalog_season_sort_added() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO catalog_season_sort_pending(show_key,season)
+ SELECT DISTINCT a.show_key, a.season FROM ether_season_sort_added a WHERE a.type IN ('season','episode');
+ IF FOUND THEN PERFORM catalog_season_sort_queue(); END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_season_sort_removed() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO catalog_season_sort_pending(show_key,season)
+ SELECT DISTINCT r.show_key, r.season FROM ether_season_sort_removed r WHERE r.type IN ('season','episode');
+ IF FOUND THEN PERFORM catalog_season_sort_queue(); END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_season_sort_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ IF (OLD.type,OLD.show_key,OLD.season,OLD.released_ts,OLD.release_known,OLD.adult)
+     IS NOT DISTINCT FROM (NEW.type,NEW.show_key,NEW.season,NEW.released_ts,NEW.release_known,NEW.adult) THEN RETURN NULL; END IF;
+ IF OLD.type IN ('season','episode') THEN
+  INSERT INTO catalog_season_sort_pending(show_key,season) VALUES (OLD.show_key,OLD.season);
+ END IF;
+ IF NEW.type IN ('season','episode') AND (OLD.show_key,OLD.season,OLD.type) IS DISTINCT FROM (NEW.show_key,NEW.season,NEW.type) THEN
+  INSERT INTO catalog_season_sort_pending(show_key,season) VALUES (NEW.show_key,NEW.season);
+ END IF;
+ PERFORM catalog_season_sort_queue();
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_season_sort_fold() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE seasons BIGINT[];
+BEGIN
+ DELETE FROM catalog_season_sort_fold WHERE xid=NEW.xid;
+ EXECUTE $q$WITH q AS (DELETE FROM catalog_season_sort_pending RETURNING show_key,season)
+  SELECT array_agg(s.key ORDER BY s.key) FROM catalog_titles s
+  WHERE s.type='season' AND (s.show_key,s.season) IN (SELECT DISTINCT show_key,season FROM q)$q$ INTO seasons;
+ IF seasons IS NULL THEN RETURN NULL; END IF;
+ -- Lock in key order, as the row trigger did, so concurrent commits
+ -- refreshing the same seasons cannot deadlock.
+ EXECUTE $q$SELECT count(*) FROM (SELECT 1 FROM catalog_titles WHERE key=ANY($1) ORDER BY key FOR NO KEY UPDATE) l$q$ USING seasons;
+ EXECUTE $q$UPDATE catalog_titles t SET season_added_ts=v.added, season_premiere_ts=v.premiere
+  FROM (SELECT key, `+added+` AS added, `+premiere+` AS premiere FROM catalog_titles WHERE key=ANY($1)) v
+  WHERE t.key=v.key AND (t.season_added_ts,t.season_premiere_ts) IS DISTINCT FROM (v.added,v.premiere)$q$ USING seasons;
+ RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS catalog_season_sort_change ON catalog_titles;
+CREATE TRIGGER catalog_season_sort_change AFTER UPDATE OF `+cols+` ON catalog_titles
+ FOR EACH ROW WHEN (OLD.type IN ('season','episode') OR NEW.type IN ('season','episode'))
+ EXECUTE FUNCTION catalog_season_sort_change();
+CREATE OR REPLACE TRIGGER catalog_season_sort_insert AFTER INSERT ON catalog_titles
+ REFERENCING NEW TABLE AS ether_season_sort_added FOR EACH STATEMENT EXECUTE FUNCTION catalog_season_sort_added();
+CREATE OR REPLACE TRIGGER catalog_season_sort_delete AFTER DELETE ON catalog_titles
+ REFERENCING OLD TABLE AS ether_season_sort_removed FOR EACH STATEMENT EXECUTE FUNCTION catalog_season_sort_removed();
+DROP TRIGGER IF EXISTS catalog_season_sort_fold ON catalog_season_sort_fold;
+CREATE CONSTRAINT TRIGGER catalog_season_sort_fold AFTER INSERT ON catalog_season_sort_fold
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION catalog_season_sort_fold();`)
+	// The fold's UPDATE joined catalog_titles to a subquery over itself.
+	// PostgreSQL planned that join against every catalog_titles index at
+	// each commit that touched a season or episode (40–260 ms to plan, under
+	// 1 ms to run). One UPDATE over the season rows plans in a few ms.
+	store.Register(component, 5, "SELECT 1;")
+	store.RegisterDialect(component, 5, store.Postgres, `
+CREATE OR REPLACE FUNCTION catalog_season_sort_fold() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE seasons BIGINT[];
+BEGIN
+ DELETE FROM catalog_season_sort_fold WHERE xid=NEW.xid;
+ EXECUTE $q$WITH q AS (DELETE FROM catalog_season_sort_pending RETURNING show_key,season)
+  SELECT array_agg(s.key ORDER BY s.key) FROM catalog_titles s
+  WHERE s.type='season' AND (s.show_key,s.season) IN (SELECT DISTINCT show_key,season FROM q)$q$ INTO seasons;
+ IF seasons IS NULL THEN RETURN NULL; END IF;
+ -- Lock in key order, as the row trigger did, so concurrent commits
+ -- refreshing the same seasons cannot deadlock.
+ EXECUTE $q$SELECT count(*) FROM (SELECT 1 FROM catalog_titles WHERE key=ANY($1) ORDER BY key FOR NO KEY UPDATE) l$q$ USING seasons;
+ EXECUTE $q$UPDATE catalog_titles SET season_added_ts=`+added+`, season_premiere_ts=`+premiere+`
+  WHERE key=ANY($1) AND (season_added_ts,season_premiere_ts) IS DISTINCT FROM (`+added+`,`+premiere+`)$q$ USING seasons;
+ RETURN NULL;
+END $$;`)
+	// The queue is empty outside a transaction; restores rebuild season
+	// sort values with the titles and must not replay into it.
+	for _, table := range []string{"catalog_season_sort_pending", "catalog_season_sort_fold"} {
+		store.RegisterLocalTable(table)
+		store.RegisterRestore(table, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+			return nil, nil
+		}, table)
+	}
 }
 
 func sqliteSeasonSortTriggers(values, cols, changed, bulkGuard string) string {
@@ -129,11 +234,13 @@ func sqliteSeasonSortTriggers(values, cols, changed, bulkGuard string) string {
 		" AND (OLD.show_key IS NOT NEW.show_key OR OLD.season IS NOT NEW.season OR NEW.type NOT IN ('season','episode')); END;"
 }
 
-func seasonSortBackfill(integer, asOf string) string {
+const seasonSortBackfillComponent = "catalog_season_sort_backfill"
+
+func seasonSortColumns(integer string) string {
 	return `
 ALTER TABLE catalog_titles ADD COLUMN season_added_ts ` + integer + ` NOT NULL DEFAULT 0;
 ALTER TABLE catalog_titles ADD COLUMN season_premiere_ts ` + integer + ` NOT NULL DEFAULT 0;
-` + seasonSortRebuild(asOf) + seasonSortIndexes
+`
 }
 
 // Group the backfill once. On a new index without statistics a correlated

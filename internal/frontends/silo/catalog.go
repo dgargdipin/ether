@@ -6,9 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -40,7 +44,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 		catalogValidation(w, r, "group", "Unknown catalog grouping.")
 		return
 	}
-	if q.Get("group") == "work" {
+	if q.Get("group") == "work" && !isCatchUpLibrary(q.Get("library_id")) {
 		switch catalogMediaType(q.Get("type")) {
 		case "movie", "series", "video":
 		default:
@@ -76,7 +80,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	}
 	if source == "user_collection" || source == "library_collection" || source == "section" {
 		if seek > 0 || queryLimit > 0 || q.Get("q") != "" || q.Get("name_prefix") != "" || (q.Get("groups") != "" && q.Get("groups") != "[]") ||
-			q.Get("sort") != "" || q.Get("order") != "" {
+			((q.Get("sort") != "" || q.Get("order") != "") && source == "section") {
 			catalogUnsupported(w, "Catalog overlays for this source are unavailable.")
 			return
 		}
@@ -130,6 +134,10 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 		}
 		if q.Get("person_id") != "" {
 			catalogUnsupported(w, "Person filtering is unavailable for Catch-up.")
+			return
+		}
+		if catchUpFiltered(q, query) {
+			catalogUnsupported(w, "Filters are unavailable for Catch-up.")
 			return
 		}
 		window.Offset = offset
@@ -235,7 +243,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	more := false
 	browseWindow := false
 	keyset := false
-	if term := q.Get("q"); term != "" && q.Get("library_id") == "" && query.Sort == "" && query.Filter.Group == nil && source != "favorites" && source != "watchlist" && source != "history" && q.Get("name_prefix") == "" && !q.Has("genre") && !q.Has("year_min") && !q.Has("year_max") && !q.Has("content_rating") {
+	if term := q.Get("q"); term != "" && q.Get("library_id") != nowAvailableLibraryID && query.Sort == "" && query.Filter.Group == nil && source != "favorites" && source != "watchlist" && source != "history" && q.Get("name_prefix") == "" && !q.Has("genre") && !q.Has("year_min") && !q.Has("year_max") && !q.Has("content_rating") {
 		// The global search window starts with matching Catch-up shows.
 		// Offset the regular search by the length of that bounded prefix.
 		archiveCount := 0
@@ -250,9 +258,20 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 			query.Offset = max(0, offset-archiveCount)
 			query.Limit = max(1, limit-len(archive))
 		}
+		if lib := q.Get("library_id"); lib != "" {
+			// A search inside one library is ranked like the global one
+			// (best match first), scoped to that library, instead of a
+			// title-sorted browse that buries an exact match.
+			view, e := i.nativeID(r.Context(), "library", lib)
+			if e != nil {
+				notFound(w)
+				return
+			}
+			query.SearchView = view
+		}
 		result, e := i.host.Experience.Search(r.Context(), v, device(r), term, query)
 		if e != nil {
-			http.Error(w, "Unavailable", 503)
+			catalogReadError(w, e)
 			return
 		}
 		page = result.Page
@@ -307,7 +326,11 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 			catalogUnsupported(w, "Deep catalog windows require a letter boundary or a continuation.")
 			return
 		}
-		page, err = i.host.Experience.LibraryItems(r.Context(), v, device(r), view, query)
+		ctx := frontend.WithClientCatalogueCount(r.Context())
+		if !letterSeek {
+			ctx = frontend.WithPluginLibraryOpen(ctx)
+		}
+		page, err = i.host.Experience.LibraryItems(ctx, v, device(r), view, query)
 		if err != nil {
 			catalogReadError(w, err)
 			return
@@ -507,9 +530,15 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 		artworkBatch = frontend.MaxImagePageTitles
 	}
 	artwork := i.batchCardArtwork(r, v, token, page.Items, artworkBatch)
+	seasonRollup := i.seasonWatchRollup(r, v, key, page.Items)
 	items := make([]any, 0, len(page.Items))
 	for _, t := range page.Items {
 		item := i.titleDTO(r, t, states[t.Key])
+		if t.Type == "season" {
+			if data, ok := seasonRollup[t.Season]; ok {
+				item["user_data"] = data
+			}
+		}
 		item["season_number"] = t.Season
 		item["episode_number"] = t.Episode
 		item["is_specials"] = t.Season == 0
@@ -804,7 +833,7 @@ func (i *instance) sectionBrowse(w http.ResponseWriter, r *http.Request, v *fron
 		row.Entries = liveChannelEntries(row)
 		total = len(row.Entries)
 		row.Entries = paging.Slice(row.Entries, offset, limit)
-		items = i.buildLiveChannelCards(row)
+		items = i.buildLiveChannelCards(row, viewerZone(r))
 		i.paintLiveCardArtwork(r, token, row, items)
 	default:
 		total = len(membership)
@@ -842,3 +871,112 @@ type captureWriter struct {
 func (c *captureWriter) Header() http.Header         { return c.header }
 func (c *captureWriter) Write(b []byte) (int, error) { return c.body.Write(b) }
 func (c *captureWriter) WriteHeader(status int)      { c.status = status }
+
+// catchUpFiltered reports a catalog request carrying a filter the
+// Catch-up library cannot apply.
+func catchUpFiltered(q url.Values, query frontend.ItemQuery) bool {
+	return query.Filter.Group != nil || q.Get("name_prefix") != "" || q.Get("group") != "" ||
+		q.Has("genre") || q.Has("content_rating") || q.Has("year_min") || q.Has("year_max")
+}
+
+const (
+	seasonRollupPage  = 200
+	seasonRollupPages = 50
+)
+
+// seasonWatchRollup reads the episodes of the rendered seasons and the viewer's
+// watch state, so the season picker and its "mark season watched" action know
+// which seasons are already watched. It pages to the end of the series: when
+// the full list cannot be read, seasons go out without user_data rather than
+// with a state judged on part of their episodes.
+func (i *instance) seasonWatchRollup(r *http.Request, v *frontend.Viewer, show frontend.RatingKey, items []frontend.Title) map[int]map[string]any {
+	rendered := map[int]bool{}
+	for _, t := range items {
+		if t.Type == "season" {
+			rendered[t.Season] = true
+		}
+	}
+	if len(rendered) == 0 {
+		return nil
+	}
+	now := time.Now()
+	seen := map[frontend.RatingKey]bool{}
+	var episodes []frontend.Title
+	q := frontend.ItemQuery{Recursive: true, Types: []frontend.MediaType{"episode"}, Limit: seasonRollupPage}
+	for n := 0; ; n++ {
+		if n == seasonRollupPages {
+			return nil
+		}
+		page, err := i.host.Experience.Children(r.Context(), v, device(r), show, q)
+		if err != nil || page.ScanTruncated {
+			return nil
+		}
+		for _, t := range page.Items {
+			// An episode that has not aired yet does not keep a season unwatched.
+			if t.Type != "episode" || !rendered[t.Season] || seen[t.Key] || t.Released.After(now) {
+				continue
+			}
+			seen[t.Key] = true
+			episodes = append(episodes, t)
+		}
+		consumed := len(page.Items)
+		if !page.TotalExact && page.Total >= q.Offset+q.Limit {
+			// An indexed window can lose items to the final visibility check.
+			consumed = max(consumed, q.Limit)
+		}
+		q.Offset += consumed
+		if (page.TotalExact && q.Offset >= page.Total) || (!page.TotalExact && consumed < q.Limit) {
+			break
+		}
+		if consumed == 0 {
+			return nil
+		}
+	}
+	if len(episodes) == 0 {
+		return nil
+	}
+	states := make(map[frontend.RatingKey]frontend.WatchStatus, len(episodes))
+	for batch := range slices.Chunk(episodes, seasonRollupPage) {
+		keys := make([]frontend.RatingKey, 0, len(batch))
+		for _, t := range batch {
+			keys = append(keys, t.Key)
+		}
+		got, err := i.host.Experience.UserData(r.Context(), v, keys)
+		if err != nil {
+			return nil
+		}
+		maps.Copy(states, got)
+	}
+	return rollupSeasons(episodes, states)
+}
+
+func rollupSeasons(episodes []frontend.Title, states map[frontend.RatingKey]frontend.WatchStatus) map[int]map[string]any {
+	type counts struct{ total, watched, progressing int }
+	bySeason := map[int]*counts{}
+	for _, t := range episodes {
+		c := bySeason[t.Season]
+		if c == nil {
+			c = &counts{}
+			bySeason[t.Season] = c
+		}
+		c.total++
+		st := states[t.Key]
+		switch {
+		case st.ViewCount > 0:
+			c.watched++
+		case st.ViewOffset > 0:
+			c.progressing++
+		}
+	}
+	out := make(map[int]map[string]any, len(bySeason))
+	for n, c := range bySeason {
+		out[n] = map[string]any{
+			"played":            c.watched == c.total,
+			"is_in_progress":    c.progressing > 0,
+			"watched_count":     c.watched,
+			"unplayed_count":    c.total - c.watched,
+			"in_progress_count": c.progressing,
+		}
+	}
+	return out
+}

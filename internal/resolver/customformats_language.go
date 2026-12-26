@@ -28,7 +28,8 @@ var (
 //  1. "multi" and "dual" are release tags, not languages.
 //  2. A release whose only language is German gets the original language
 //     added for ".DL", and the original language plus English for ".ML".
-//  3. Languages that appear only inside the title's own name are dropped.
+//  3. Languages that appear only inside the title's own name are dropped,
+//     unless the indexer states that audio language (#1709).
 //  4. With no language left, the title's original language is assumed.
 //  5. "Original" is replaced by the title's original language.
 //
@@ -53,7 +54,11 @@ func formatLanguages(rel core.Release, t *core.Title) []string {
 		}
 	}
 	if t != nil && t.Title != "" {
-		langs = releaseparse.DropTitleLanguages(langs, rel.Name, t.Title)
+		// Audio the indexer states is not a word of the title's name.
+		kept := releaseparse.DropTitleLanguages(langs, rel.Name, t.Title)
+		langs = slices.DeleteFunc(langs, func(l string) bool {
+			return !slices.Contains(kept, l) && !slices.Contains(rel.IndexerAudioLanguages, l)
+		})
 	}
 	if len(langs) == 0 {
 		langs = []string{original}

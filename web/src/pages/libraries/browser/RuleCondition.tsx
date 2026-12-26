@@ -559,7 +559,7 @@ function PluginTextValuePicker({
                   <button
                     type="button"
                     aria-label={t("Remove {value}", { value: val })}
-                    className="rounded-full p-0.5 hover:bg-primary/20"
+                    className="rounded-full p-0.5 hover:bg-primary/20 max-md:inline-flex max-md:min-h-8 max-md:min-w-8 max-md:items-center max-md:justify-center"
                     onClick={() => removeValue(val)}
                   >
                     <X size={12} aria-hidden />
@@ -615,7 +615,7 @@ function PluginTextValuePicker({
                           type="button"
                           onClick={() => toggleValue(item.value)}
                           className={cn(
-                            "flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-surface-hover",
+                            "flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-surface-hover max-md:min-h-10",
                             selected && "bg-primary-subtle font-medium text-primary",
                           )}
                         >
@@ -641,7 +641,7 @@ function PluginTextValuePicker({
                           addValue(trimmedSearch);
                           setSearchText("");
                         }}
-                        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-xs font-medium text-primary hover:bg-surface-hover"
+                        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-xs font-medium text-primary hover:bg-surface-hover max-md:min-h-10"
                       >
                         <Plus size={12} aria-hidden />
                         <span>{t('Use "{value}"', { value: trimmedSearch })}</span>
@@ -684,7 +684,7 @@ function PluginTextValuePicker({
                     aria-pressed={selected}
                     onClick={() => toggleValue(item.value)}
                     className={cn(
-                      "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
+                      "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors max-md:min-h-10",
                       selected
                         ? "border-primary bg-primary-subtle font-medium text-primary"
                         : "border-border bg-bg-subtle/60 text-fg hover:border-primary/40 hover:bg-surface-hover",

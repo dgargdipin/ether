@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/bits"
 	"strings"
 	"sync"
 	"testing"
@@ -133,8 +134,22 @@ func TestDroppedLineStaysDue(t *testing.T) {
 }
 
 func TestKeyKeepsEveryField(t *testing.T) {
-	if numCells > 32 || numMarks > 11 || numSites > 32 || numActions > 32 || numClasses > 8 || numPurposes > 16 || numLanes > 8 {
-		t.Fatal("a field outgrew its width in packKey")
+	for _, f := range []struct {
+		name  string
+		count int
+		bits  int
+	}{
+		{"cells", int(numCells), keyCellBits}, {"marks", int(numMarks), keyMarkBits}, {"sites", int(numSites), keySiteBits},
+		{"actions", int(numActions), keyActionBits}, {"classes", int(numClasses), keyClassBits},
+		{"purposes", int(numPurposes), keyPurposeBits}, {"lanes", int(numLanes), keyLaneBits},
+	} {
+		limit := 1 << f.bits
+		if f.name == "marks" {
+			limit = f.bits // one bit per mark
+		}
+		if f.count > limit {
+			t.Fatalf("%s outgrew their width in packKey: %d > %d", f.name, f.count, limit)
+		}
 	}
 	base := Read{Lane: Prepare, Purpose: PurposePlayback}
 	seen := map[uint64]string{}
@@ -145,6 +160,65 @@ func TestKeyKeepsEveryField(t *testing.T) {
 			t.Fatalf("read %d shares a key with %s", i, prev)
 		}
 		seen[k] = fmt.Sprint(i)
+	}
+}
+
+// TestKeyFieldsDoNotOverlap sets one field at a time to every bit it may
+// use and checks no two fields share a bit, and that bit 63 is the marker.
+func TestKeyFieldsDoNotOverlap(t *testing.T) {
+	zero := packKey(false, 0, Read{}, 0, 0, 0, 0)
+	allMarks := Marks(1<<numMarks - 1)
+	fields := map[string]uint64{
+		"unmarked": packKey(true, 0, Read{}, 0, 0, 0, 0),
+		"table":    packKey(false, 0, Read{}, 0, 0, 0, 1<<keyCellBits-1),
+		"today":    packKey(false, 0, Read{}, 0, 0, 1<<keyCellBits-1, 0),
+		"class":    packKey(false, 0, Read{}, 0, Class(1<<keyClassBits-1), 0, 0),
+		"purpose":  packKey(false, 0, Read{Purpose: Purpose(1<<keyPurposeBits - 1)}, 0, 0, 0, 0),
+		"marks":    packKey(false, 0, Read{Marks: allMarks}, 0, 0, 0, 0),
+		"lane":     packKey(false, 0, Read{Lane: Lane(1<<keyLaneBits - 1)}, 0, 0, 0, 0),
+		"site":     packKey(false, Site(1<<keySiteBits-1), Read{}, 0, 0, 0, 0),
+		"action":   packKey(false, 0, Read{}, Action(1<<keyActionBits-1), 0, 0, 0),
+		"flags":    packKey(false, 0, Read{Live: true, Asked: true, Granted: true, CachedOnly: true}, 0, 0, 0, 0),
+	}
+	if zero != 1<<63 {
+		t.Fatalf("empty key %#x, want only bit 63", zero)
+	}
+	widths := map[string]int{"unmarked": 1, "table": keyCellBits, "today": keyCellBits, "class": keyClassBits, "purpose": keyPurposeBits, "marks": int(numMarks), "lane": keyLaneBits, "site": keySiteBits, "action": keyActionBits, "flags": keyFlagCount}
+	owner := map[int]string{}
+	for name, k := range fields {
+		// A field hitting the marker loses a bit when the marker is removed.
+		if got := bits.OnesCount64(k &^ zero); got != widths[name] {
+			t.Errorf("%s sets %d distinct data bits, want %d", name, got, widths[name])
+		}
+		for b := range 64 {
+			if (k&^zero)&(1<<b) == 0 {
+				continue
+			}
+			if other, ok := owner[b]; ok {
+				t.Errorf("bit %d is shared by %s and %s", b, other, name)
+			}
+			owner[b] = name
+		}
+	}
+}
+
+// TestEveryMarkSetAndLanePacksUniquely packs every combination of marks
+// with every lane: two different reads must never share a key.
+func TestEveryMarkSetAndLanePacksUniquely(t *testing.T) {
+	seen := make(map[uint64][2]int, int(numLanes)<<numMarks)
+	for l := range numLanes {
+		for m := range Marks(1 << numMarks) {
+			k := packKey(false, numSites-1, Read{Lane: l, Marks: m, Purpose: numPurposes - 1}, numActions-1, numClasses-1, numCells-1, numCells-1)
+			if prev, ok := seen[k]; ok {
+				t.Fatalf("lane %s marks %b shares a key with lane %s marks %b", l, m, Lane(prev[0]), prev[1])
+			}
+			seen[k] = [2]int{int(l), int(m)}
+		}
+	}
+	for _, m := range []Marks{MarkKeepAdd, MarkKeptBackground} {
+		if packKey(false, 0, Read{Marks: m}, 0, 0, 0, 0) == packKey(false, 0, Read{Lane: BackgroundKept}, 0, 0, 0, 0) {
+			t.Fatalf("mark %b packs like a lane", m)
+		}
 	}
 }
 

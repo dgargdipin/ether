@@ -804,7 +804,7 @@ export function AppOverviewRow({
       <div className="flex shrink-0 flex-wrap items-center gap-3">
         {info.enabled && primary ? (
           <div
-            className="relative z-10 flex items-center gap-1.5 rounded-lg border border-border bg-bg-subtle px-2.5 py-1"
+            className="relative z-10 flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-border bg-bg-subtle px-2.5 py-1"
             onClick={(e) => e.stopPropagation()}
           >
             <code className="break-all font-mono text-xs text-fg sm:text-sm">{primary}</code>
@@ -1002,7 +1002,7 @@ export function AppAddressCard({
           <div className="pt-1">
             <button
               type="button"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline max-md:min-h-10"
               aria-expanded={showOthers}
               onClick={() => setShowOthers((v) => !v)}
             >
@@ -1184,7 +1184,7 @@ export function AppAddressCard({
 
 function inlineCode(text: string): ReactNode {
   return (
-    <code className="rounded border border-border bg-bg-subtle px-1.5 py-0.5 font-mono text-xs text-fg">
+    <code className="break-all rounded border border-border bg-bg-subtle px-1.5 py-0.5 font-mono text-xs text-fg">
       {text}
     </code>
   );
@@ -1411,7 +1411,7 @@ export function ConnectDeviceCard({
           ) : null}
         </div>
         {qr ? (
-          <div className="flex shrink-0 flex-col items-center gap-1.5 rounded-xl border border-border bg-white p-2.5">
+          <div className="flex shrink-0 flex-col items-center gap-1.5 self-center rounded-xl border border-border bg-white p-2.5 sm:self-auto">
             <img
               src={qr}
               alt={t("QR code for {address}", { address: displayAddress })}

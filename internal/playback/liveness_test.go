@@ -101,6 +101,7 @@ type trackedMediaHLS struct {
 	*fakeHLS
 	mu        sync.Mutex
 	lastMedia time.Time
+	released  int
 }
 
 func (h *trackedMediaHLS) LastMediaAccess() time.Time {
@@ -112,6 +113,12 @@ func (h *trackedMediaHLS) LastMediaAccess() time.Time {
 func (h *trackedMediaHLS) setMediaAccess(at time.Time) {
 	h.mu.Lock()
 	h.lastMedia = at
+	h.mu.Unlock()
+}
+
+func (h *trackedMediaHLS) ReleaseAwayResources() {
+	h.mu.Lock()
+	h.released++
 	h.mu.Unlock()
 }
 
@@ -266,7 +273,15 @@ func TestLivenessPausedVisibleButExcludedFromLimitsAndExpiresAfterRetention(t *t
 		o.IdleTimeout = 2 * time.Minute
 	})
 	ps := h.prepare(owner, movieKey, "plezy-android")
+	hls := &trackedMediaHLS{fakeHLS: &fakeHLS{id: ps.ID}}
+	h.m.deps.HLSLookup = func(id string) (core.HLSSession, bool) {
+		if id == ps.ID {
+			return hls, true
+		}
+		return nil, false
+	}
 	// Start playing, then explicitly pause (force-stopped Plezy scenario).
+	hls.setMediaAccess(h.clock.Now())
 	h.m.PlaybackProgress(owner.ID, "plezy-android", movieKey, 5*time.Minute, "playing")
 	if !h.m.SessionActive(ps.ID) {
 		t.Fatal("playing session should count for stream limit")
@@ -298,11 +313,18 @@ func TestLivenessPausedVisibleButExcludedFromLimitsAndExpiresAfterRetention(t *t
 	}
 	h.m.Stop(other.ID)
 
-	// Retained up to PausedSessionRetention (27m still paused, not active).
+	// Past 10m with no viewer action: becomes away, leaves active visibility,
+	// releases encoder/buffers, and remains alive until PausedSessionRetention.
 	h.clock.Advance(27 * time.Minute)
 	h.m.expire()
-	if snap, ok := h.m.Session(ps.ID); !ok || snap.Liveness != core.SessionLivenessPaused || core.SessionActiveStream(snap) {
+	if snap, ok := h.m.Session(ps.ID); !ok || snap.Liveness != core.SessionLivenessAway || core.SessionVisible(snap) || !core.SessionConsoleVisible(snap) || core.SessionActiveStream(snap) {
 		t.Fatalf("at 27m paused session: ok=%v snap=%v", ok, snap)
+	}
+	if h.m.SessionVisible(ps.ID) || h.m.SessionActive(ps.ID) {
+		t.Fatal("away session must leave active lists and stream limits")
+	}
+	if hls.released != 1 {
+		t.Fatalf("expected away resource release once, got %d", hls.released)
 	}
 
 	// Past 30m retention: expires cleanly.
@@ -314,8 +336,9 @@ func TestLivenessPausedVisibleButExcludedFromLimitsAndExpiresAfterRetention(t *t
 }
 
 // A Plex app left on its pause screen keeps reporting "paused" every 10 s.
-// Those reports must not extend the configured retention, and a report that
-// arrives after the session closed must not bring it back.
+// Those reports must not prevent the 10-minute away transition or extend the
+// configured retention, and a report that arrives after the session closed
+// must not bring it back.
 func TestLivenessPausedReportsDoNotExtendRetention(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Hour)}, []string{"A"}, func(h *harness, o *Options) {
 		h.cfg.Server.PausedStreamMinutes = 20
@@ -338,9 +361,13 @@ func TestLivenessPausedReportsDoNotExtendRetention(t *testing.T) {
 			h.m.expire()
 		}
 	}
-	report(19 * time.Minute)
+	report(9 * time.Minute)
 	if snap, ok := h.m.Session(ps.ID); !ok || snap.Liveness != core.SessionLivenessPaused {
-		t.Fatalf("paused session closed before 20 minutes: ok=%v snap=%v", ok, snap)
+		t.Fatalf("paused session left paused before 10 minutes: ok=%v snap=%v", ok, snap)
+	}
+	report(10 * time.Minute)
+	if snap, ok := h.m.Session(ps.ID); !ok || snap.Liveness != core.SessionLivenessAway {
+		t.Fatalf("paused session did not become away by 19 minutes despite periodic reports: ok=%v snap=%v", ok, snap)
 	}
 	report(70 * time.Second)
 	if _, ok := h.m.Session(ps.ID); ok {
@@ -358,11 +385,12 @@ func TestLivenessDirectPlayPausedRetention(t *testing.T) {
 		name      string
 		minutes   int
 		stillOpen time.Duration
+		wantState core.SessionLivenessState
 		expireAt  time.Duration
 	}{
-		{"default-zero-30m", 0, 29 * time.Minute, 30*time.Minute + time.Second},
-		{"short-5m", 5, 4 * time.Minute, 5*time.Minute + time.Second},
-		{"above-30m-60m", 60, 35 * time.Minute, 60*time.Minute + time.Second},
+		{"default-zero-30m", 0, 29 * time.Minute, core.SessionLivenessAway, 30*time.Minute + time.Second},
+		{"short-5m", 5, 4 * time.Minute, core.SessionLivenessPaused, 5*time.Minute + time.Second},
+		{"above-30m-60m", 60, 35 * time.Minute, core.SessionLivenessAway, 60*time.Minute + time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -387,8 +415,8 @@ func TestLivenessDirectPlayPausedRetention(t *testing.T) {
 
 			h.clock.Advance(tc.stillOpen)
 			h.m.expire()
-			if snap, ok := h.m.Session(ps.ID); !ok || snap.Liveness != core.SessionLivenessPaused {
-				t.Fatalf("direct-play paused session expired too early at %v: ok=%v snap=%v", tc.stillOpen, ok, snap)
+			if snap, ok := h.m.Session(ps.ID); !ok || snap.Liveness != tc.wantState {
+				t.Fatalf("direct-play paused session wrong state at %v: ok=%v snap=%v want=%s", tc.stillOpen, ok, snap, tc.wantState)
 			}
 
 			h.clock.Advance(tc.expireAt - tc.stillOpen)
@@ -425,7 +453,7 @@ func TestLivenessDirectPlayPausedRetention(t *testing.T) {
 		if _, ok := hShort.m.Session(psShort.ID); ok {
 			t.Fatal("hShort session survived past 5m")
 		}
-		if snap, ok := hLong.m.Session(psLong.ID); !ok || snap.Liveness != core.SessionLivenessPaused {
+		if snap, ok := hLong.m.Session(psLong.ID); !ok || snap.Liveness != core.SessionLivenessAway {
 			t.Fatalf("hLong session affected by hShort: ok=%v snap=%v", ok, snap)
 		}
 

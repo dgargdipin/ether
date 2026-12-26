@@ -1,14 +1,19 @@
 package app
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/trackmatch"
@@ -30,8 +35,10 @@ func (a *App) localMediaService() *localmedia.Service {
 		return a.localMedia
 	}
 	svc, err := localmedia.New(a.db, localmedia.Options{
-		Logger: a.log,
-		NodeID: a.clusterNodeID(),
+		Logger:  a.log,
+		DataDir: a.opts.DataDir,
+		NodeID:  a.clusterNodeID(),
+		Bus:     a.clusterNode(),
 		OnAvailabilityChanged: func(core.LibraryID) {
 			if a.resolver != nil {
 				a.resolver.InvalidateDetailVariants()
@@ -40,6 +47,9 @@ func (a *App) localMediaService() *localmedia.Service {
 		ExpandAllowedLibraries: a.expandLocalAllowedLibraries,
 		LinkPaths:              a.localLinkPaths,
 		OnMembershipChanged: func(id core.LibraryID) {
+			if a.libraries != nil {
+				a.libraries.ContentsChanged()
+			}
 			if a.catalog != nil {
 				a.catalog.QueueLibraryMembershipRefresh(core.LocalCatalogueSource(id))
 			}
@@ -130,7 +140,7 @@ func (a *App) expandLocalAllowedLibraries(ctx context.Context, allowed []core.Li
 	}
 	var extra []core.LibraryID
 	for _, lib := range libs {
-		if lib.Source == core.LibraryLocalFolders && !lib.Hidden && isUnpresented(lib.Present) && !slices.Contains(allowed, lib.ID) {
+		if lib.FolderOnly() && !lib.Hidden && isUnpresented(lib.Present) && !slices.Contains(allowed, lib.ID) {
 			extra = append(extra, lib.ID)
 		}
 	}
@@ -218,6 +228,34 @@ func (a *App) localReleaseSidecars(ctx context.Context, guid string) []core.Stre
 	return streams
 }
 
+func (a *App) localVariantSidecars(ctx context.Context, variants []core.ReleaseVariant) map[string][]core.StreamInfo {
+	byGUID := make(map[string]int64)
+	var ids []int64
+	for _, version := range variants {
+		guid := version.Release.GUID
+		if id, ok := localmedia.ParseGUID(guid); ok {
+			byGUID[guid] = id
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	svc := a.localMediaService()
+	if svc == nil {
+		return nil
+	}
+	tracks, err := svc.SidecarStreamsMany(ctx, ids)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string][]core.StreamInfo, len(byGUID))
+	for guid, id := range byGUID {
+		out[guid] = tracks[id]
+	}
+	return out
+}
+
 func filterCoveredLocalSidecars(streams, existing []core.StreamInfo) []core.StreamInfo {
 	return core.MergeSidecars(existing, uncoveredLocalSidecars(streams, existing))
 }
@@ -250,6 +288,17 @@ func uncoveredLocalSidecars(streams, existing []core.StreamInfo) []core.StreamIn
 	return out
 }
 
+func (a *App) hasOfflineLocalFile(ctx context.Context, req core.SearchRequest, reprobe bool) (offline, recovered bool) {
+	svc := a.localMediaService()
+	if svc == nil || !svc.HasOfflineFileForSearch(ctx, req) || svc.HasLocalFileForSearch(ctx, req) {
+		return false, false
+	}
+	if reprobe && svc.RecheckOfflineFileForSearch(ctx, req) {
+		return false, true
+	}
+	return true, false
+}
+
 // prepareLocalFile verifies the release is a granted local-file release whose
 // ID matches its GUID, checks that the file still opens under the viewer's
 // permissions, and returns the direct-file playback payload, the same
@@ -270,10 +319,31 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 	if err != nil {
 		return nil, core.ErrSourceUnavailable
 	}
+	if file.ArrManaged() {
+		if file.Kind == localmedia.KindStrm && !core.ExplicitPlay(ctx) && !core.IsPlaybackDelivery(ctx) {
+			return nil, core.ErrForegroundOnly
+		}
+		if file.Kind != localmedia.KindStrm {
+			if err := svc.CheckIndexedRelease(ctx, release.GUID, release.ID); errors.Is(err, localmedia.ErrRootOffline) {
+				return nil, core.ErrLocalRootOffline
+			} else if err != nil {
+				return nil, a.localFileFailure(file.ID, err)
+			}
+			if core.ExplicitPlay(ctx) || core.IsPlaybackDelivery(ctx) {
+				if runner := a.localRunner(); runner != nil {
+					runner.NotifyPlayedForEpisode(file.ID, release.LocalEpisode)
+				}
+			}
+			return (adapters.LocalPayload{LocalRef: release.GUID, ReleaseID: release.ID}).Encode(), nil
+		}
+	}
 	if file.Kind == localmedia.KindStrm {
 		f, err := svc.OpenSTRMGUID(ctx, release.GUID)
+		if errors.Is(err, localmedia.ErrRootOffline) {
+			return nil, core.ErrLocalRootOffline
+		}
 		if err != nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, a.localFileFailure(file.ID, err)
 		}
 		link, linkErr := readArrSTRM(f)
 		_ = f.Close()
@@ -287,14 +357,41 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 		return data, nil
 	}
 	src, err := svc.OpenSourceGUID(ctx, release.GUID, release.ID)
+	if errors.Is(err, localmedia.ErrRootOffline) {
+		return nil, core.ErrLocalRootOffline
+	}
 	if err != nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, a.localFileFailure(file.ID, err)
 	}
 	_ = src.Close()
 	if runner := a.localRunner(); runner != nil {
 		runner.NotifyPlayedForEpisode(file.ID, release.LocalEpisode)
 	}
 	return (adapters.LocalPayload{LocalRef: release.GUID, ReleaseID: release.ID}).Encode(), nil
+}
+
+// localFileFailure is core.ErrSourceUnavailable with the reason a local file
+// did not open, for the owner's history and log. It never holds a path.
+func (a *App) localFileFailure(fileID int64, err error) error {
+	why := localmedia.OpenFailure(err)
+	if a.log != nil {
+		a.log.Info("local file did not open", "file", fileID, "reason", cmp.Or(why, logredact.ErrorKind(err)))
+	}
+	if why == "" {
+		return core.ErrSourceUnavailable
+	}
+	return fmt.Errorf("%w: %s", core.ErrSourceUnavailable, why)
+}
+
+func (a *App) probeDeferredLocal(ctx context.Context, rel core.Release, played bool) (core.MediaInfo, bool) {
+	if runner := a.localRunner(); runner != nil {
+		info, ok, err := runner.ProbeDeferredRelease(ctx, rel, played)
+		if err != nil && ctx.Err() == nil && a.log != nil {
+			a.log.DebugContext(ctx, "local file media facts unavailable", "release", rel.ID, "err", err)
+		}
+		return info, ok
+	}
+	return core.MediaInfo{}, false
 }
 
 // warmLocalMarkers is the Runner's OnPlayed hook: the only
@@ -332,15 +429,6 @@ func localMarkerKey(file localmedia.File, episode core.EpisodeNumber) core.Ratin
 	return 0
 }
 
-type localLibraryCreator struct{ app *App }
-
-func (c localLibraryCreator) CreateLocalFolders(ctx context.Context, name string) (core.Library, error) {
-	if c.app == nil || c.app.libraries == nil {
-		return core.Library{}, core.ErrNotAvailable
-	}
-	return c.app.libraries.CreateLocalFolders(ctx, name, core.Presentations{})
-}
-
 // localFoldersHandler is the owner API extension for Local folders. It
 // returns localmedia.Handler (*http.ServeMux) directly so route identities
 // are preserved without per-request mux allocation; the service and the
@@ -348,10 +436,11 @@ func (c localLibraryCreator) CreateLocalFolders(ctx context.Context, name string
 func (a *App) localFoldersHandler() http.Handler {
 	lazy := lazyLocalRunner{app: a}
 	return localmedia.Handler(localmedia.HandlerDeps{
-		ServiceFunc: a.localMediaService,
-		Libraries:   localLibraryCreator{app: a},
-		Scanner:     lazy,
-		Identifier:  lazy,
+		ServiceFunc:    a.localMediaService,
+		Scanner:        lazy,
+		Identifier:     lazy,
+		FolderLibrary:  a.validateFolderLibrary,
+		FolderManagers: a.localFolderManagers,
 	})
 }
 
@@ -415,4 +504,33 @@ func (l lazyLocalRunner) Propose(ctx context.Context, rootPath, relDir string, e
 		return nil, err
 	}
 	return r.Propose(ctx, rootPath, relDir, entries)
+}
+
+func (a *App) validateFolderLibrary(ctx context.Context, id core.LibraryID) error {
+	lib, err := a.libraries.Get(ctx, id)
+	if err != nil {
+		return localmedia.ErrNotFound
+	}
+	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryBuiltin {
+		return localmedia.ErrInvalid
+	}
+	return nil
+}
+
+// kickLocalRoots schedules the initial scan after the source transaction commits.
+func (a *App) kickLocalRoots(ctx context.Context, ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	local := a.localMediaService()
+	runner := lazyLocalRunner{app: a}
+	for _, id := range ids {
+		root, err := local.GetRoot(ctx, id)
+		if err != nil {
+			continue
+		}
+		key := strconv.FormatInt(id, 10)
+		runner.AddRoot(localmedia.RootRef{ID: key, Path: root.Path})
+		runner.Kick(key)
+	}
 }

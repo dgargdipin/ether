@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -96,6 +97,30 @@ func TestOwnerUIAndEmbeddedAssetsRemainAvailable(t *testing.T) {
 		Shell().ServeHTTP(shellRec, httptest.NewRequest(http.MethodGet, "/ether/"+asset, nil))
 		if shellRec.Code != http.StatusOK || !strings.Contains(shellRec.Header().Get("Cache-Control"), "immutable") {
 			t.Errorf("Shell() asset %s: status %d cache %q", asset, shellRec.Code, shellRec.Header().Get("Cache-Control"))
+		}
+
+		// The console build writes the full plugin reference; it is not checked in.
+		raw, err := os.ReadFile("../../web/src/pages/plugins/developer-reference.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sections []struct{ Path, Code string }
+		if err := json.Unmarshal(raw, &sections); err != nil || len(sections) == 0 {
+			t.Fatalf("plugin reference sections: %d, %v", len(sections), err)
+		}
+		w := httptest.NewRecorder()
+		h.handleSPA(w, httptest.NewRequest(http.MethodGet, "/plugins/reference/llms-full.txt", nil))
+		if ct := w.Header().Get("Content-Type"); w.Code != http.StatusOK || !strings.HasPrefix(ct, "text/plain") {
+			t.Fatalf("full plugin reference: status %d, content type %q", w.Code, ct)
+		}
+		rest := w.Body.String()
+		for _, section := range sections {
+			_, after, found := strings.Cut(rest, "## Source: "+section.Path+"\n\n")
+			body := strings.TrimPrefix(after, "``````\n")
+			if !found || !strings.HasPrefix(body, section.Code) {
+				t.Fatalf("full plugin reference lacks %s", section.Path)
+			}
+			rest = body[len(section.Code):]
 		}
 	})
 }

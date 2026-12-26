@@ -39,8 +39,9 @@ func (p *blockedLinkProvider) Remove(_ context.Context, id string) error {
 	return nil
 }
 
-// A blocked link removes the torrent the add made, but not one the add may
-// have found already on the account.
+// A blocked link no longer removes even the torrent the add made (the
+// removal rule deletes only a just-failed uncached trial), nor one the add
+// may have found already on the account.
 func TestBlockedLinkKeepsPossiblyHeldTorrent(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		t.Run(fmt.Sprintf("maybeHeld=%t", held), func(t *testing.T) {
@@ -53,15 +54,15 @@ func TestBlockedLinkKeepsPossiblyHeldTorrent(t *testing.T) {
 			}
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			if want := !held; (len(p.removed) == 1) != want || len(p.removed) > 1 {
-				t.Fatalf("removed %v, want removal %t", p.removed, want)
+			if len(p.removed) != 0 {
+				t.Fatalf("removed %v, want none", p.removed)
 			}
 		})
 	}
 }
 
 // Inside a Play, an add that loses the selection, or whose link is blocked,
-// is removed as a rejected trial only when the add made it.
+// is no longer removed as a rejected trial, whoever made it (removal rule).
 func TestPlayTrialKeepsPossiblyHeldTorrent(t *testing.T) {
 	for _, linkOK := range []bool{true, false} {
 		for _, held := range []bool{false, true} {
@@ -80,8 +81,8 @@ func TestPlayTrialKeepsPossiblyHeldTorrent(t *testing.T) {
 				finish(nil, nil) // another candidate won
 				p.mu.Lock()
 				defer p.mu.Unlock()
-				if want := !held; (len(p.removed) == 1) != want || len(p.removed) > 1 {
-					t.Fatalf("removed %v, want removal %t", p.removed, want)
+				if len(p.removed) != 0 {
+					t.Fatalf("removed %v, want none", p.removed)
 				}
 			})
 		}

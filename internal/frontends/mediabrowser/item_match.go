@@ -70,7 +70,7 @@ func (i *instance) applyRemoteMatch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
+	key, err := i.resolveItemKey(r, viewer, r.PathValue("itemId"))
 	if err != nil || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindShow) {
 		http.NotFound(w, r)
 		return

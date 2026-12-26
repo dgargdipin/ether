@@ -28,13 +28,7 @@ type sourceOfferWrite struct {
 }
 
 func (w sourceOfferWrite) offer() frontend.SourceOffer {
-	target := frontend.SourceOfferTarget{Item: w.item}
-	if w.selector.kind == "detail" {
-		target.DetailSource, target.ETag = w.selector.reference, w.selector.revision
-	} else {
-		target.VersionHandle, target.ListedRelease, target.LogicalAuto = parseSourceOfferVersionReference(w.selector.reference)
-	}
-	return frontend.SourceOffer{ID: w.wire, Target: target, ExpiresAt: time.UnixMilli(w.header.ExpiresMillis).UTC()}
+	return frontend.SourceOffer{ID: w.wire, Target: w.selector.target(w.item), ExpiresAt: time.UnixMilli(w.header.ExpiresMillis).UTC()}
 }
 
 func (s *sourceOffers) localOffers() bool {
@@ -69,7 +63,7 @@ func (s *sourceOffers) issueLocal(ctx context.Context, scope frontend.VersionSco
 	writes := make(map[string]sourceOfferWrite, len(targets))
 	newOffers := 0
 	for _, target := range targets {
-		selector, expires, err := s.selector(ctx, tx, scope, target, allowed, true)
+		selector, expires, err := s.selectOffer(ctx, tx, scope, target, allowed, true)
 		if err != nil {
 			return nil, err
 		}

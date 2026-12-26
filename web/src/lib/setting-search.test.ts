@@ -32,6 +32,16 @@ describe("setting search", () => {
     expect(tokenize("Café, Sous-titres 4K!")).toEqual(["cafe", "sous", "titres", "4k"]);
   });
 
+  it("finds localized setting names written in a non-Latin alphabet", () => {
+    const hit = {
+      key: "subtitle-languages",
+      title: "Языки субтитров",
+      where: "Настройки",
+      href: "/playback/subtitles",
+    };
+    expect(searchSettings("субтитров", [hit], none)[0]?.hit).toBe(hit);
+  });
+
   it("measures transpositions as one edit and exits early", () => {
     expect(editDistance("subtitel", "subtitle", 1)).toBe(1);
     expect(editDistance("abcdef", "uvwxyz", 1)).toBe(2);

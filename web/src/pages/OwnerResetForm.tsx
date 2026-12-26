@@ -111,7 +111,7 @@ export default function OwnerResetForm({
       </Button>
       <button
         type="button"
-        className="block w-full text-center text-sm text-primary underline-offset-4 hover:underline"
+        className="block w-full text-center text-sm text-primary underline-offset-4 hover:underline max-md:min-h-10"
         disabled={busy}
         onClick={onBack}
       >

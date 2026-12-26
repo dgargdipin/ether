@@ -9,9 +9,11 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { PageTabBar } from "../../../components/layout";
+import { NumberInput } from "../../../components/fields";
+import { SubtabNav } from "../../../components/layout";
 import { t } from "../../../i18n";
 import { apiFetch } from "../../../lib/api";
+import { useMediaQuery } from "../../../lib/hooks";
 import type { AttachedSource } from "./CreateTitleDrawer";
 import { UnmatchedFiles, type FolderSelection } from "./UnmatchedFiles";
 
@@ -85,13 +87,7 @@ function EpisodeNumber({
   return (
     <label className="grid min-w-0 gap-1 text-sm">
       {label}
-      <Input
-        type="number"
-        min={min}
-        max={max}
-        value={value}
-        onChange={(event) => onChange(Number(event.target.value))}
-      />
+      <NumberInput min={min} max={max} value={value} onChange={onChange} />
     </label>
   );
 }
@@ -109,6 +105,7 @@ export function ManualEpisodes({
   folder?: FolderSelection;
   source?: AttachedSource;
 }) {
+  const compact = useMediaQuery("(max-width: 767px)");
   const [generating, setGenerating] = useState(false);
   const [preview, setPreview] = useState<Proposal[]>();
   const [busy, setBusy] = useState(false);
@@ -162,7 +159,7 @@ export function ManualEpisodes({
 
   return (
     <div className="grid gap-4">
-      <PageTabBar
+      <SubtabNav
         ariaLabel={t("Episodes")}
         active={generating ? "files" : "episodes"}
         tabs={[
@@ -204,68 +201,83 @@ export function ManualEpisodes({
         <section className="grid gap-3 rounded-lg border border-border bg-surface p-3">
           {preview ? (
             <>
-              <Table aria-label={t("Preview episodes")}>
-                <TableBody>
-                  {preview.map((row, i) => {
-                    const change = (patch: Partial<Proposal>) =>
-                      setPreview(
-                        preview.map((item, j) => (i === j ? { ...item, ...patch } : item)),
-                      );
-                    return (
-                      <TableRow key={row.source?.ref ?? i}>
-                        <TableCell className="whitespace-normal">
-                          <div className="grid gap-2">
-                            <p className="break-all text-xs text-fg-muted">
-                              {fileName(row.source)}
-                            </p>
-                            <div className="grid grid-cols-2 gap-2 sm:grid-cols-[5rem_5rem_minmax(0,1fr)]">
-                              <EpisodeNumber
-                                label={t("Season")}
-                                value={row.season}
-                                min={0}
-                                max={999}
-                                onChange={(season) => change({ season })}
-                              />
-                              <EpisodeNumber
-                                label={t("Episode")}
-                                value={row.number || 0}
-                                min={1}
-                                max={99999}
-                                onChange={(number) => change({ number })}
-                              />
-                              <label className="col-span-2 grid gap-1 text-sm sm:col-span-1">
-                                {t("Title")}
-                                <Input
-                                  value={row.title}
-                                  onChange={(e) => change({ title: e.target.value })}
-                                />
-                              </label>
-                            </div>
-                            <div className="flex items-end justify-between gap-2">
-                              <label className="grid gap-1 text-sm">
-                                {t("Air date")}
-                                <Input
-                                  type="date"
-                                  value={row.airDate}
-                                  onChange={(e) => change({ airDate: e.target.value })}
-                                />
-                              </label>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => setPreview(preview.filter((_, j) => i !== j))}
-                              >
-                                {t("Remove")}
-                              </Button>
-                            </div>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
+              {(() => {
+                const renderPreviewRow = (row: Proposal, i: number) => {
+                  const change = (patch: Partial<Proposal>) =>
+                    setPreview(preview.map((item, j) => (i === j ? { ...item, ...patch } : item)));
+                  return (
+                    <div className="grid gap-2">
+                      <p className="break-all text-xs text-fg-muted">{fileName(row.source)}</p>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-[5rem_5rem_minmax(0,1fr)]">
+                        <EpisodeNumber
+                          label={t("Season")}
+                          value={row.season}
+                          min={0}
+                          max={999}
+                          onChange={(season) => change({ season })}
+                        />
+                        <EpisodeNumber
+                          label={t("Episode")}
+                          value={row.number || 0}
+                          min={1}
+                          max={99999}
+                          onChange={(number) => change({ number })}
+                        />
+                        <label className="col-span-2 grid gap-1 text-sm sm:col-span-1">
+                          {t("Title")}
+                          <Input
+                            value={row.title}
+                            onChange={(e) => change({ title: e.target.value })}
+                          />
+                        </label>
+                      </div>
+                      <div className="flex flex-wrap items-end justify-between gap-2">
+                        <label className="grid gap-1 text-sm">
+                          {t("Air date")}
+                          <Input
+                            type="date"
+                            value={row.airDate}
+                            onChange={(e) => change({ airDate: e.target.value })}
+                          />
+                        </label>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setPreview(preview.filter((_, j) => i !== j))}
+                        >
+                          {t("Remove")}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                };
+                return compact ? (
+                  <div
+                    role="region"
+                    aria-label={t("Preview episodes")}
+                    className="divide-y divide-border rounded-lg border border-border bg-surface"
+                  >
+                    {preview.map((row, i) => (
+                      <div key={row.source?.ref ?? i} className="p-3">
+                        {renderPreviewRow(row, i)}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <Table aria-label={t("Preview episodes")}>
+                    <TableBody>
+                      {preview.map((row, i) => (
+                        <TableRow key={row.source?.ref ?? i}>
+                          <TableCell className="whitespace-normal">
+                            {renderPreviewRow(row, i)}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                );
+              })()}
               <div className="flex flex-wrap justify-end gap-2">
                 <Button
                   type="button"
@@ -308,7 +320,9 @@ export function ManualEpisodes({
               onPreview={(files) => void loadPreview(files)}
             />
             <details className="text-sm">
-              <summary className="cursor-pointer">{t("Enter a file list")}</summary>
+              <summary className="cursor-pointer max-md:flex max-md:min-h-10 max-md:items-center">
+                {t("Enter a file list")}
+              </summary>
               <div className="mt-2 grid gap-2">
                 <label className="grid gap-1">
                   {t("Plugin ID")}
@@ -381,113 +395,130 @@ export function ManualEpisodes({
                 onChange={(e) => updateSeason(row.id, { poster: e.target.files?.[0] })}
               />
             </label>
-            {row.episodes.length ? (
-              <Table aria-label={t("Episodes")}>
-                <TableBody>
-                  {row.episodes.map((episode, i) => (
-                    <TableRow key={episode.id}>
-                      <TableCell className="whitespace-normal">
-                        <div className="grid gap-2">
-                          <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] items-end gap-2 sm:grid-cols-[5rem_minmax(0,1fr)_auto]">
-                            <EpisodeNumber
-                              label={t("Episode")}
-                              value={episode.number}
-                              min={1}
-                              max={99999}
-                              onChange={(number) => changeEpisode(episode.id, { number })}
+            {row.episodes.length
+              ? (() => {
+                  const renderEpisodeRow = (episode: Episode, i: number) => (
+                    <div className="grid gap-2">
+                      <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] items-end gap-2 sm:grid-cols-[5rem_minmax(0,1fr)_auto]">
+                        <EpisodeNumber
+                          label={t("Episode")}
+                          value={episode.number}
+                          min={1}
+                          max={99999}
+                          onChange={(number) => changeEpisode(episode.id, { number })}
+                        />
+                        <label className="grid min-w-0 gap-1 text-sm">
+                          {t("Title")}
+                          <Input
+                            value={episode.title}
+                            maxLength={300}
+                            onChange={(e) => changeEpisode(episode.id, { title: e.target.value })}
+                          />
+                        </label>
+                        <RowActions
+                          remove={() =>
+                            updateSeason(row.id, {
+                              episodes: row.episodes.filter((ep) => ep.id !== episode.id),
+                            })
+                          }
+                          up={
+                            i > 0
+                              ? () =>
+                                  updateSeason(row.id, {
+                                    episodes: moveNumber(row.episodes, i, -1),
+                                  })
+                              : undefined
+                          }
+                          down={
+                            i + 1 < row.episodes.length
+                              ? () =>
+                                  updateSeason(row.id, {
+                                    episodes: moveNumber(row.episodes, i, 1),
+                                  })
+                              : undefined
+                          }
+                        />
+                      </div>
+                      {episode.source ? (
+                        <p className="break-all text-xs text-fg-muted">
+                          {fileName(episode.source)}
+                        </p>
+                      ) : null}
+                      <details className="text-sm">
+                        <summary className="cursor-pointer py-1 text-fg-muted max-md:flex max-md:min-h-10 max-md:items-center">
+                          {t("Details")}
+                        </summary>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <label className="grid gap-1">
+                            {t("Air date")}
+                            <Input
+                              type="date"
+                              value={episode.airDate}
+                              onChange={(e) =>
+                                changeEpisode(episode.id, { airDate: e.target.value })
+                              }
                             />
-                            <label className="grid min-w-0 gap-1 text-sm">
-                              {t("Title")}
-                              <Input
-                                value={episode.title}
-                                maxLength={300}
-                                onChange={(e) =>
-                                  changeEpisode(episode.id, { title: e.target.value })
-                                }
-                              />
-                            </label>
-                            <RowActions
-                              remove={() =>
-                                updateSeason(row.id, {
-                                  episodes: row.episodes.filter((ep) => ep.id !== episode.id),
-                                })
-                              }
-                              up={
-                                i > 0
-                                  ? () =>
-                                      updateSeason(row.id, {
-                                        episodes: moveNumber(row.episodes, i, -1),
-                                      })
-                                  : undefined
-                              }
-                              down={
-                                i + 1 < row.episodes.length
-                                  ? () =>
-                                      updateSeason(row.id, {
-                                        episodes: moveNumber(row.episodes, i, 1),
-                                      })
-                                  : undefined
+                          </label>
+                          <EpisodeNumber
+                            label={t("Runtime (minutes)")}
+                            value={episode.runtimeMinutes}
+                            min={0}
+                            max={14400}
+                            onChange={(runtimeMinutes) =>
+                              changeEpisode(episode.id, { runtimeMinutes })
+                            }
+                          />
+                          <label className="grid gap-1 sm:col-span-2">
+                            {t("Overview")}
+                            <Textarea
+                              value={episode.summary}
+                              maxLength={16000}
+                              onChange={(e) =>
+                                changeEpisode(episode.id, { summary: e.target.value })
                               }
                             />
-                          </div>
-                          {episode.source ? (
-                            <p className="break-all text-xs text-fg-muted">
-                              {fileName(episode.source)}
-                            </p>
-                          ) : null}
-                          <details className="text-sm">
-                            <summary className="cursor-pointer py-1 text-fg-muted">
-                              {t("Details")}
-                            </summary>
-                            <div className="grid gap-2 sm:grid-cols-2">
-                              <label className="grid gap-1">
-                                {t("Air date")}
-                                <Input
-                                  type="date"
-                                  value={episode.airDate}
-                                  onChange={(e) =>
-                                    changeEpisode(episode.id, { airDate: e.target.value })
-                                  }
-                                />
-                              </label>
-                              <EpisodeNumber
-                                label={t("Runtime (minutes)")}
-                                value={episode.runtimeMinutes}
-                                min={0}
-                                max={14400}
-                                onChange={(runtimeMinutes) =>
-                                  changeEpisode(episode.id, { runtimeMinutes })
-                                }
-                              />
-                              <label className="grid gap-1 sm:col-span-2">
-                                {t("Overview")}
-                                <Textarea
-                                  value={episode.summary}
-                                  maxLength={16000}
-                                  onChange={(e) =>
-                                    changeEpisode(episode.id, { summary: e.target.value })
-                                  }
-                                />
-                              </label>
-                              <label className="grid min-w-0 gap-1 sm:col-span-2">
-                                {t("Still image")}
-                                <Input
-                                  type="file"
-                                  accept="image/jpeg,image/png,image/webp"
-                                  onChange={(e) =>
-                                    changeEpisode(episode.id, { still: e.target.files?.[0] })
-                                  }
-                                />
-                              </label>
-                            </div>
-                          </details>
+                          </label>
+                          <label className="grid min-w-0 gap-1 sm:col-span-2">
+                            {t("Still image")}
+                            <Input
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp"
+                              onChange={(e) =>
+                                changeEpisode(episode.id, { still: e.target.files?.[0] })
+                              }
+                            />
+                          </label>
                         </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            ) : null}
+                      </details>
+                    </div>
+                  );
+                  return compact ? (
+                    <div
+                      role="region"
+                      aria-label={t("Episodes")}
+                      className="divide-y divide-border rounded-lg border border-border bg-surface"
+                    >
+                      {row.episodes.map((episode, i) => (
+                        <div key={episode.id} className="p-3">
+                          {renderEpisodeRow(episode, i)}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <Table aria-label={t("Episodes")}>
+                      <TableBody>
+                        {row.episodes.map((episode, i) => (
+                          <TableRow key={episode.id}>
+                            <TableCell className="whitespace-normal">
+                              {renderEpisodeRow(episode, i)}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  );
+                })()
+              : null}
             <Button
               type="button"
               size="sm"

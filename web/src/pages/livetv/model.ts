@@ -136,12 +136,15 @@ export type Channel = {
   /** The source whose XMLTV guide feeds this channel (blank: its own source). */
   guideSourceId?: string;
   streamUrl?: string;
+  archive?: { days: number };
   /** Ordered stream sources: the first enabled one plays, the rest are backups. */
   streamSources?: StreamSource[];
   /** Donor channel IDs removed from automatic duplicate backups by the owner. */
   suppressedAutoBackups?: string[];
   /** True when the owner manually edited, added, or reordered streamSources. */
   ownerStreamSources?: boolean;
+  /** Input ids in the dragged order, on a channel with merge rules. */
+  ownerInputOrder?: string[];
   /** Rules that merge matching feeds across IPTV providers into streamSources. */
   inputMerge?: ChannelInputMerge;
   /** Target channel ID when this channel is hidden as a merged duplicate. */
@@ -299,6 +302,7 @@ export type StreamSource = {
   url: string;
   enabled: boolean;
   priority: number;
+  archiveDays?: number;
   /** The source whose provider login this input uses (blank: the channel's own). */
   authSourceId?: string;
   /** Imported channel ID when attached automatically by input merge rules. */
@@ -427,6 +431,9 @@ export type Source = {
   programmeCount?: number;
   /** VOD entries the last playlist import left out. */
   skippedVod?: number;
+  /** Channels (up to 20 names) whose new streams the last import couldn't use. */
+  keptChannels?: string[];
+  keptChannelCount?: number;
   guideFrom?: string;
   guideUntil?: string;
   lastError?: string;
@@ -500,7 +507,12 @@ export type GuideChannel = {
   programmes: number;
   until?: string;
 };
-export type Coverage = { channelId: string; programmes: number; until?: string };
+/** programmes is left out for a provider's channel that has listings or that the
+ * server has not looked at yet; 0 says that nothing is to come. */
+export type Coverage = { channelId: string; programmes?: number; until?: string };
+
+export const hasListings = (coverage?: Coverage) =>
+  coverage !== undefined && coverage.programmes !== 0;
 export type MatchChange = {
   channelId: string;
   channelName?: string;
@@ -759,10 +771,18 @@ export function policyPermits(
 }
 
 /** Live viewing and provider usage (GET /livetv/usage). */
+export type ChannelUsage = {
+  channelId: string;
+  viewers: number;
+  pictureHeight?: number;
+  pictureBitrateKbps?: number;
+  pictureReason?: string;
+};
+
 export type LiveUsage = {
   sessions: number;
   viewers: number;
-  watching: { channelId: string; viewers: number }[];
+  watching: ChannelUsage[];
   sources: {
     sourceId: string;
     /** Provider connections Ether holds now, and the most it may hold (0: no limit). */

@@ -11,7 +11,7 @@ func validLineupCapability(path string) bool {
 		return false
 	}
 	token, ok := strings.CutSuffix(rest, "/")
-	if !ok || token == "" || len(token) > 128 {
+	if !ok || token == "" || len(token) > 128<<10 {
 		return false
 	}
 	for _, r := range token {

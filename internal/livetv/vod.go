@@ -33,6 +33,7 @@ ALTER TABLE xtream_vod ADD COLUMN detail_miss BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX xtream_vod_ranked_identity ON xtream_vod(kind,tmdb,container_rank,provider,id);
 CREATE INDEX xtream_vod_ranked_title ON xtream_vod(kind,title,year,container_rank,provider,id);
 CREATE INDEX xtream_vod_ranked_unknown ON xtream_vod(kind,title,year,tmdb,container_rank,provider,id);`)
+	store.Register("xtream_vod", 3, `ALTER TABLE xtream_vod ADD COLUMN is_adult INTEGER NOT NULL DEFAULT 0;`)
 
 }
 
@@ -56,20 +57,39 @@ type VODStatus struct {
 // AcquireProvider shares the live tap budget with each VOD HTTP request.
 // A lease lasts until the response body closes, including cancelled seeks.
 func (s *Service) AcquireProvider(ctx context.Context, id string) (func(), error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The delivery caller owns the HTTP request. Cancel it when placement
+	// closes and hold admission until the caller closes the response body.
+	stop := func() bool { return false }
+	if cancel := core.ProviderLeaseCancel(ctx); cancel != nil {
+		stop = context.AfterFunc(ctx, cancel)
+	}
+	finish := func() { stop(); done() }
 	src, err := s.storedSourceByID(ctx, id)
 	if err != nil || src.Disabled || !src.VOD || src.Auth == nil || src.Auth.Type != "xtream" {
+		finish()
 		return nil, core.ErrSourceUnavailable
 	}
 	e, err := s.sourceEntry(ctx, id)
 	if err != nil {
+		finish()
 		return nil, err
 	}
 	limit := e.limit
 	if limit == 0 {
 		limit = 1
 	}
-	return s.reserveVODProvider(ctx, id, limit, core.SpeculativeIndexerWork(ctx))
+	release, err := s.reserveVODProvider(ctx, id, limit, core.SpeculativeIndexerWork(ctx))
+	if err != nil {
+		finish()
+		return nil, err
+	}
+	return sync.OnceFunc(func() { release(); finish() }), nil
 }
+
 func (s *Service) vodClient(src Source, background bool) xtream.Client {
 	a := src.Auth
 	return xtream.Client{Base: a.Server, Username: a.Username, Password: a.Password, Open: func(ctx context.Context, raw string) (io.ReadCloser, error) {
@@ -237,6 +257,11 @@ func (s *Service) vodLoop() {
 // RefreshVOD streams large lists into a transaction. Unchanged revisions keep
 // cached details; a failed refresh never removes the previous index.
 func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if !s.vodRefreshMu.TryLock() {
 		return ErrProviderBusy
 	}
@@ -262,17 +287,18 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 	if err = c.Get(ctx, "get_vod_categories", nil, &cats); err != nil {
 		return err
 	}
-	// Stage streamed documents before taking database locks. This keeps a
-	// slow provider from blocking source edits, and uses bounded memory.
+	// Stage streamed documents, their names read, before taking database locks.
+	// This keeps a slow provider from blocking source edits, and uses bounded
+	// memory. Reading 100,000 names takes seconds, and SQLite has one writer.
 	staged, err := os.CreateTemp("", "ether-vod-index-*")
 	if err != nil {
 		return err
 	}
 	defer func() { staged.Close(); os.Remove(staged.Name()) }()
 	type entry struct {
-		Kind string
-		ID   string
-		Item xtream.Item
+		Kind, ID, Title, Data string
+		TMDB                  int64
+		Year, Rank, Adult     int
 	}
 	enc := json.NewEncoder(staged)
 	for _, kind := range []string{"movie", "series"} {
@@ -288,7 +314,24 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 			if n, e := strconv.ParseUint(string(value), 10, 64); e != nil || n == 0 {
 				return errors.New("Provider sent an invalid media listing")
 			}
-			return enc.Encode(entry{kind, string(value), v})
+			info := releaseparse.Parse(v.Name)
+			title := releaseparse.NormalizeTitle(info.Title)
+			if title == "" {
+				title = releaseparse.NormalizeTitle(v.Name)
+			}
+			identity := vodListIdentity(v)
+			b, _ := json.Marshal(v)
+			row := entry{Kind: kind, ID: string(value), Title: title, Data: string(b), TMDB: identity.tmdb, Year: identity.year, Rank: 1}
+			if kind == "movie" && v.Extension != "" {
+				row.Rank = 2
+				if xtream.PlayableContainer(v.Extension) {
+					row.Rank = 0
+				}
+			}
+			if v.Adult.Bool() {
+				row.Adult = 1
+			}
+			return enc.Encode(row)
 		}); err != nil {
 			return err
 		}
@@ -312,10 +355,10 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 	if !bytes.Equal(current, sourceData) {
 		return errVODSourceChanged
 	}
-	if _, err = tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS xtream_vod_stage(kind TEXT,id TEXT,tmdb INTEGER,title TEXT,year INTEGER,revision TEXT,data TEXT,container_rank INTEGER,PRIMARY KEY(kind,id))`); err != nil {
+	if _, err = tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS xtream_vod_stage(kind TEXT,id TEXT,tmdb INTEGER,title TEXT,year INTEGER,revision TEXT,data TEXT,container_rank INTEGER,is_adult INTEGER,PRIMARY KEY(kind,id))`); err != nil {
 		return err
 	}
-	stage, err := tx.PrepareContext(ctx, `INSERT INTO xtream_vod_stage VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET tmdb=excluded.tmdb,title=excluded.title,year=excluded.year,revision=excluded.revision,data=excluded.data,container_rank=excluded.container_rank`)
+	stage, err := tx.PrepareContext(ctx, `INSERT INTO xtream_vod_stage VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET tmdb=excluded.tmdb,title=excluded.title,year=excluded.year,revision=excluded.revision,data=excluded.data,container_rank=excluded.container_rank,is_adult=excluded.is_adult`)
 	if err != nil {
 		return err
 	}
@@ -330,31 +373,16 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 		if err != nil {
 			return err
 		}
-		v := row.Item
-		info := releaseparse.Parse(v.Name)
-		title := releaseparse.NormalizeTitle(info.Title)
-		if title == "" {
-			title = releaseparse.NormalizeTitle(v.Name)
-		}
-		identity := vodListIdentity(v)
-		b, _ := json.Marshal(v)
-		rank := 1
-		if row.Kind == "movie" && v.Extension != "" {
-			rank = 2
-			if xtream.PlayableContainer(v.Extension) {
-				rank = 0
-			}
-		}
-		if _, err = stage.ExecContext(ctx, row.Kind, row.ID, identity.tmdb, title, identity.year, vodRevision(row.Kind, row.ID, b), string(b), rank); err != nil {
+		if _, err = stage.ExecContext(ctx, row.Kind, row.ID, row.TMDB, row.Title, row.Year, vodRevision(row.Kind, row.ID, []byte(row.Data)), row.Data, row.Rank, row.Adult); err != nil {
 			return err
 		}
 	}
 	// Last listing wins. Compare its fingerprint once, retaining enrichment
 	// and cached detail only when the listing is unchanged.
-	updated, err := tx.ExecContext(ctx, `INSERT INTO xtream_vod(provider,kind,id,tmdb,title,year,revision,data,container_rank)
-SELECT ?,kind,id,tmdb,title,year,revision,data,container_rank FROM xtream_vod_stage WHERE 1=1
-ON CONFLICT(provider,kind,id) DO UPDATE SET tmdb=excluded.tmdb,title=excluded.title,year=excluded.year,revision=excluded.revision,data=excluded.data,container_rank=excluded.container_rank,detail='',detail_checked=0,detail_miss=0
-WHERE xtream_vod.revision<>excluded.revision OR xtream_vod.container_rank<>excluded.container_rank`, id)
+	updated, err := tx.ExecContext(ctx, `INSERT INTO xtream_vod(provider,kind,id,tmdb,title,year,revision,data,container_rank,is_adult)
+SELECT ?,kind,id,tmdb,title,year,revision,data,container_rank,is_adult FROM xtream_vod_stage WHERE 1=1
+ON CONFLICT(provider,kind,id) DO UPDATE SET tmdb=excluded.tmdb,title=excluded.title,year=excluded.year,revision=excluded.revision,data=excluded.data,container_rank=excluded.container_rank,is_adult=excluded.is_adult,detail='',detail_checked=0,detail_miss=0
+WHERE xtream_vod.revision<>excluded.revision OR xtream_vod.container_rank<>excluded.container_rank OR xtream_vod.is_adult<>excluded.is_adult`, id)
 	if err != nil {
 		return err
 	}
@@ -381,8 +409,13 @@ WHERE xtream_vod.revision<>excluded.revision OR xtream_vod.container_rank<>exclu
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	if changed+deleted > 0 && s.o.VODChanged != nil {
-		s.o.VODChanged()
+	if changed+deleted > 0 {
+		if s.o.VODChanged != nil {
+			s.o.VODChanged()
+		}
+		if s.o.VODSourceChanged != nil {
+			s.o.VODSourceChanged(id, false)
+		}
 	}
 	return nil
 }
@@ -473,7 +506,7 @@ func (s *Service) vodPage(ctx context.Context, req core.SearchRequest, cursor vo
 	var allArgs []any
 	for _, q := range lookups {
 		parts = append(parts, `SELECT * FROM (SELECT `+columns+`
-FROM xtream_vod WHERE kind=? AND `+q.where+` AND (container_rank,provider,id)>(?,?,?)
+FROM xtream_vod WHERE kind=? AND is_adult=0 AND `+q.where+` AND (container_rank,provider,id)>(?,?,?)
 ORDER BY container_rank,provider,id LIMIT ?) AS candidates`)
 		allArgs = append(allArgs, cursor.kind)
 		allArgs = append(allArgs, q.args...)
@@ -503,6 +536,19 @@ func (s *Service) VODSearch(ctx context.Context, req core.SearchRequest) ([]core
 }
 
 func (s *Service) searchVOD(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	if !s.WorkAllowed() && s.o.PlacedVODSearch != nil {
+		return s.o.PlacedVODSearch(ctx, req, arrived)
+	}
+	return s.SearchVODLocal(ctx, req, arrived)
+}
+
+// SearchVODLocal streams batches from this worker after admission by the app.
+func (s *Service) SearchVODLocal(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	kind := "movie"
 	if req.Type == core.TypeEpisode {
 		kind = "series"
@@ -536,6 +582,9 @@ func (s *Service) searchVOD(ctx context.Context, req core.SearchRequest, arrived
 			}
 			if json.Unmarshal([]byte(m.data), &m.item) != nil {
 				failure = errVODLookup
+				continue
+			}
+			if m.item.Adult.Bool() {
 				continue
 			}
 			var sourceData []byte
@@ -982,30 +1031,36 @@ func (s *Service) reserveVODProvider(ctx context.Context, id string, limit int, 
 
 // Connection identity changes invalidate the previous account's catalogue in
 // the same transaction as the source save. Regular refreshes retain details.
-func (s *Service) invalidateVODConnection(ctx context.Context, tx *sql.Tx, src Source) error {
+func (s *Service) invalidateVODConnection(ctx context.Context, tx *sql.Tx, src Source) (vodTurnedOn bool, vodStateChanged bool, err error) {
+	newXtream := src.Auth != nil && src.Auth.Type == "xtream"
 	var data []byte
-	err := tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, src.ID).Scan(&data)
+	err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, src.ID).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		enabled := newXtream && src.VOD && !src.Disabled
+		return enabled, enabled, nil
 	}
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	old, _, err := s.decodeSource(data)
 	if err != nil {
-		return err
+		return false, false, err
 	}
+	oldXtream := old.Auth != nil && old.Auth.Type == "xtream"
 	a, _ := json.Marshal(old.Auth)
 	b, _ := json.Marshal(src.Auth)
-	if src.VOD && bytes.Equal(a, b) {
-		return nil
+	authSame := bytes.Equal(a, b)
+	vodTurnedOn = newXtream && src.VOD && !src.Disabled && (!oldXtream || !old.VOD || old.Disabled || !authSame)
+	vodStateChanged = (oldXtream || newXtream) && (oldXtream != newXtream || old.VOD != src.VOD || old.Disabled != src.Disabled || old.Name != src.Name || !authSame)
+	if src.VOD && authSame {
+		return vodTurnedOn, vodStateChanged, nil
 	}
 	for _, q := range []string{`DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`} {
 		if _, err = tx.ExecContext(ctx, q, src.ID); err != nil {
-			return err
+			return false, false, err
 		}
 	}
-	return nil
+	return vodTurnedOn, vodStateChanged, nil
 }
 
 // Use the CRUD lock when recording a failed attempt as well: deletion or
@@ -1035,6 +1090,108 @@ func (s *Service) recordVODFailure(ctx context.Context, id string, attemptedSour
 	failures = min(failures+1, 8)
 	_, err = tx.ExecContext(ctx, `INSERT INTO xtream_vod_refresh(provider,next,failures,error) VALUES(?,?,?,?) ON CONFLICT(provider) DO UPDATE SET next=excluded.next,failures=excluded.failures,error=excluded.error`, id, s.o.Now().Add(time.Minute*time.Duration(1<<failures)).Unix(), failures, "Provider unavailable; retry scheduled")
 	if err == nil {
-		_ = tx.Commit()
+		if tx.Commit() == nil {
+			if s.o.VODChanged != nil {
+				s.o.VODChanged()
+			}
+			if s.o.VODSourceChanged != nil {
+				s.o.VODSourceChanged(id, false)
+			}
+		}
 	}
+}
+
+// VODSourceSummary describes an Xtream IPTV provider's VOD state for library
+// source registration.
+type VODSourceSummary struct {
+	ID       string
+	Name     string
+	Enabled  bool
+	VOD      bool
+	Disabled bool
+	Updated  int64
+	Next     int64
+	Stale    bool
+	Error    string
+}
+
+// VODSources returns Xtream IPTV sources configured with "Use for movies & shows".
+// Disabled providers are included only when includeDisabled is true.
+func (s *Service) VODSources(ctx context.Context, includeDisabled bool) ([]VODSourceSummary, error) {
+	rows, err := s.o.DB.QueryContext(ctx, `
+		SELECT s.data, COALESCE(r.refreshed, 0), COALESCE(r.next, 0), COALESCE(r.error, '')
+		FROM livetv_sources s
+		LEFT JOIN xtream_vod_refresh r ON r.provider = s.id
+		ORDER BY s.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	now := s.o.Now().Unix()
+	var out []VODSourceSummary
+	for rows.Next() {
+		var b []byte
+		var updated, next int64
+		var lastErr string
+		if err = rows.Scan(&b, &updated, &next, &lastErr); err != nil {
+			return nil, err
+		}
+		v, _, err := s.decodeSource(b)
+		if err != nil {
+			continue
+		}
+		if v.Auth == nil || v.Auth.Type != "xtream" || !v.VOD {
+			continue
+		}
+		if v.Disabled && !includeDisabled {
+			continue
+		}
+		out = append(out, VODSourceSummary{
+			ID:       v.ID,
+			Name:     v.Name,
+			Enabled:  !v.Disabled && v.VOD,
+			VOD:      v.VOD,
+			Disabled: v.Disabled,
+			Updated:  updated,
+			Next:     next,
+			Stale:    updated == 0 || next <= now,
+			Error:    lastErr,
+		})
+	}
+	return out, rows.Err()
+}
+
+// VODSource returns one Xtream IPTV source by ID, or found=false if missing or
+// not an Xtream connection.
+func (s *Service) VODSource(ctx context.Context, id string) (VODSourceSummary, bool, error) {
+	var b []byte
+	var updated, next int64
+	var lastErr string
+	err := s.o.DB.QueryRowContext(ctx, `
+		SELECT s.data, COALESCE(r.refreshed, 0), COALESCE(r.next, 0), COALESCE(r.error, '')
+		FROM livetv_sources s
+		LEFT JOIN xtream_vod_refresh r ON r.provider = s.id
+		WHERE s.id = ?`, id).Scan(&b, &updated, &next, &lastErr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return VODSourceSummary{}, false, nil
+	}
+	if err != nil {
+		return VODSourceSummary{}, false, err
+	}
+	v, _, err := s.decodeSource(b)
+	if err != nil || v.Auth == nil || v.Auth.Type != "xtream" {
+		return VODSourceSummary{}, false, nil
+	}
+	now := s.o.Now().Unix()
+	return VODSourceSummary{
+		ID:       v.ID,
+		Name:     v.Name,
+		Enabled:  !v.Disabled && v.VOD,
+		VOD:      v.VOD,
+		Disabled: v.Disabled,
+		Updated:  updated,
+		Next:     next,
+		Stale:    updated == 0 || next <= now,
+		Error:    lastErr,
+	}, true, nil
 }

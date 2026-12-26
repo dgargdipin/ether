@@ -51,6 +51,18 @@ ALTER TABLE arr_download_connections ADD COLUMN setup_address TEXT NOT NULL DEFA
 ALTER TABLE arr_download_connections ADD COLUMN setup_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE arr_download_connections ADD COLUMN folder_state TEXT NOT NULL DEFAULT '';
 `)
+	store.Register("arr_download", 6, `
+ALTER TABLE arr_download_connections ADD COLUMN last_successful_grab_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE arr_download_connections ADD COLUMN last_grab_error_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE arr_download_connections ADD COLUMN grab_error_action TEXT NOT NULL DEFAULT '';
+UPDATE arr_download_connections SET
+ last_successful_grab_at=CASE WHEN grab_error='' THEN last_grab * 1000000 ELSE 0 END,
+ last_grab_error_at=CASE WHEN grab_error<>'' THEN last_grab * 1000000 ELSE 0 END,
+ grab_error_action=CASE
+   WHEN grab_error='Ether ran out of time checking the download. Try again.' THEN 'retry'
+   WHEN grab_error='The download has too many missing pieces' THEN 'failed_history'
+   ELSE '' END;
+`)
 }
 
 type Source interface {
@@ -61,9 +73,10 @@ type Source interface {
 }
 
 type Prepared struct {
-	ID, Name    string
-	Release     core.Release
-	ReleaseHold func() // optional vault hold, released after publication or failure
+	ID, Name          string
+	Release           core.Release
+	ReleaseHold       func()   // optional vault hold, released after publication or failure
+	SparseUsenetFiles []string // dropped file names from this submission, before vault deduplication
 }
 
 type Service struct {
@@ -80,26 +93,50 @@ func (s *Service) jobLock(id string) *sync.Mutex {
 	return &s.jobs[maphash.String(jobHashSeed, id)%uint64(len(s.jobs))]
 }
 
+const usenetImportTimeoutMessage = "Ether ran out of time checking the download."
+
+var errUsenetImportTimeout = errors.New(usenetImportTimeoutMessage + " Try again.")
+
 var errReleaseFolderExists = errors.New("Ether could not create the release folder")
 
+const (
+	grabRetry         = "retry"
+	grabFailedHistory = "failed_history"
+)
+
 type Status struct {
-	Registered  bool   `json:"registered"`
-	LastGrab    int64  `json:"lastGrab,omitempty"`
-	LastError   string `json:"lastError,omitempty"`
-	EtherURL    string `json:"etherUrl,omitempty"`
-	FolderPath  string `json:"folderPath,omitempty"`
-	FolderState string `json:"folderState,omitempty"`
+	Registered           bool   `json:"registered"`
+	LastGrab             int64  `json:"lastGrab,omitempty"`
+	LastSuccessfulGrabAt int64  `json:"lastSuccessfulGrabAt,omitempty"` // Unix microseconds
+	LastGrabErrorAt      int64  `json:"lastGrabErrorAt,omitempty"`      // Unix microseconds
+	GrabError            string `json:"grabError,omitempty"`
+	GrabErrorAction      string `json:"grabErrorAction,omitempty"`
+	RegistrationError    string `json:"registrationError,omitempty"`
+	LastError            string `json:"lastError,omitempty"`
+	EtherURL             string `json:"etherUrl,omitempty"`
+	FolderPath           string `json:"folderPath,omitempty"`
+	FolderState          string `json:"folderState,omitempty"`
 }
 
 // Status describes the latest check. Connection keeps using the last verified
 // address for links to files that Ether has already published.
 func (s *Service) Status(ctx context.Context, id string) Status {
 	var status Status
-	_ = s.DB.QueryRowContext(ctx, `SELECT registered,last_grab,
- CASE WHEN registration_error<>'' THEN registration_error ELSE grab_error END,
+	_ = s.DB.QueryRowContext(ctx, `SELECT registered,last_grab,last_successful_grab_at,
+ last_grab_error_at,grab_error,grab_error_action,registration_error,
  CASE WHEN registration_error<>'' OR (registered=0 AND folder_state='') THEN '' ELSE setup_address END,
  CASE WHEN folder_state='' THEN '' ELSE setup_path END, folder_state
- FROM arr_download_connections WHERE connection_id=?`, id).Scan(&status.Registered, &status.LastGrab, &status.LastError, &status.EtherURL, &status.FolderPath, &status.FolderState)
+ FROM arr_download_connections WHERE connection_id=?`, id).Scan(
+		&status.Registered, &status.LastGrab, &status.LastSuccessfulGrabAt,
+		&status.LastGrabErrorAt, &status.GrabError, &status.GrabErrorAction, &status.RegistrationError,
+		&status.EtherURL, &status.FolderPath, &status.FolderState)
+	if status.LastGrabErrorAt <= status.LastSuccessfulGrabAt {
+		status.GrabError, status.GrabErrorAction = "", ""
+	}
+	status.LastError = status.RegistrationError
+	if status.LastError == "" {
+		status.LastError = status.GrabError
+	}
 	return status
 }
 
@@ -269,6 +306,12 @@ func (s *Service) Add(ctx context.Context, c Connection, g Grab) (Job, error) {
 	root := filepath.Join(row.DownloadClient.CompletedPath, row.ID)
 	job, err := s.addLocked(ctx, c, g, root, job, prepared, prepareErr)
 	if err != nil {
+		if g.Protocol == core.ProtocolUsenet && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			statusCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer stop()
+			s.noteGrab(statusCtx, c.ID, usenetImportTimeoutMessage, grabRetry)
+			return job, errUsenetImportTimeout
+		}
 		return job, err
 	}
 	if job.Failure != "" && g.Protocol != core.ProtocolUsenet {
@@ -298,7 +341,7 @@ func (s *Service) addLocked(ctx context.Context, c Connection, g Grab, root stri
 			return job, errSaveCompleted
 		}
 		s.applyPendingPin(ctx, c.ID, g.Protocol, existing)
-		s.noteGrab(ctx, c.ID, "")
+		s.noteGrab(ctx, c.ID, "", "")
 		return existing, nil
 	}
 
@@ -322,6 +365,15 @@ func (s *Service) addLocked(ctx context.Context, c Connection, g Grab, root stri
 			job.Name = strings.TrimSuffix(path.Base(job.Files[0].Name), path.Ext(job.Files[0].Name))
 		}
 	}
+	if g.Protocol == core.ProtocolUsenet {
+		// Return an add error so Arr can retry without blocklisting a failed job.
+		if ctx.Err() != nil {
+			return job, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return job, err
+		}
+	}
 	job.Name = safeName(job.Name)
 	storageCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
@@ -340,7 +392,11 @@ func (s *Service) addLocked(ctx context.Context, c Connection, g Grab, root stri
 	} else {
 		s.applyPendingPin(storageCtx, c.ID, g.Protocol, job)
 	}
-	s.noteGrab(storageCtx, c.ID, job.Failure)
+	action := ""
+	if job.Failure != "" && g.Protocol == core.ProtocolUsenet {
+		action = grabFailedHistory
+	}
+	s.noteGrab(storageCtx, c.ID, job.Failure, action)
 	return job, nil
 }
 
@@ -356,8 +412,20 @@ func (e failureSaveError) Unwrap() []error {
 	return []error{e.cause, e.storage}
 }
 
-func (s *Service) noteGrab(ctx context.Context, connection, failure string) {
-	if _, err := s.DB.ExecContext(ctx, `UPDATE arr_download_connections SET last_grab=?,grab_error=? WHERE connection_id=?`, time.Now().Unix(), failure, connection); err != nil {
+func (s *Service) noteGrab(ctx context.Context, connection, failure, action string) {
+	now := time.Now()
+	var err error
+	if failure == "" {
+		_, err = s.DB.ExecContext(ctx, `UPDATE arr_download_connections SET
+ last_grab=CASE WHEN last_grab<? THEN ? ELSE last_grab END, last_successful_grab_at=?
+ WHERE connection_id=? AND last_successful_grab_at<?`, now.Unix(), now.Unix(), now.UnixMicro(), connection, now.UnixMicro())
+	} else {
+		_, err = s.DB.ExecContext(ctx, `UPDATE arr_download_connections SET
+ last_grab=CASE WHEN last_grab<? THEN ? ELSE last_grab END,
+ last_grab_error_at=?, grab_error=?, grab_error_action=?
+ WHERE connection_id=? AND last_grab_error_at<=?`, now.Unix(), now.Unix(), now.UnixMicro(), failure, action, connection, now.UnixMicro())
+	}
+	if err != nil {
 		slog.Warn("Could not update Arr download status", "connection", connection, "err", err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
@@ -225,11 +226,13 @@ type dailyKey struct {
 // rankerState is the engine's ranker: the current model, recent feature
 // snapshots, exposure statistics and the serve-log writer.
 type rankerState struct {
-	opts   RankerOptions
-	db     *sql.DB
-	writer *serveWriter
-	model  atomic.Pointer[rankModel]
-	nextID atomic.Int64
+	opts        RankerOptions
+	db          *sql.DB
+	writer      *serveWriter
+	model       atomic.Pointer[rankModel]
+	nextID      atomic.Int64
+	statsOnce   sync.Once
+	statsDemand chan struct{}
 
 	mu             sync.Mutex
 	passes         map[passKey]*passEntry
@@ -237,14 +240,19 @@ type rankerState struct {
 	lastSig        map[sigKey]lastServe
 	daily          map[dailyKey]int
 	expo           map[int64]*userExpo
+	pendingServes  map[int64]*serveRec // queued or being written, guarded by mu
 	serverRate     map[core.RatingKey]float64
+
+	// Serializes exposure snapshots with serve writes and their pending cleanup.
+	// Take before mu, and keep database work off the request path.
+	exposureMu sync.Mutex
 
 	trainMu       sync.Mutex
 	unfitRevision *int64 // unchanged evidence that could not produce a model
 }
 
-// startRanker loads the persisted model and statistics and starts the
-// serve-log writer and the training loop (when enabled). Failures are
+// startRanker loads the persisted model and starts the serve-log writer.
+// Statistics and scheduled ranker work wait for the first ranking pass. Failures are
 // logged: ranking simply stays hand-tuned.
 func (e *Engine) startRanker() {
 	o := e.opts.Ranker
@@ -252,8 +260,8 @@ func (e *Engine) startRanker() {
 	if o.Disabled {
 		return
 	}
-	rs := &rankerState{opts: o, db: e.opts.DB, passes: map[passKey]*passEntry{}, lastSig: map[sigKey]lastServe{},
-		daily: map[dailyKey]int{}, expo: map[int64]*userExpo{}, serverRate: map[core.RatingKey]float64{}}
+	rs := &rankerState{opts: o, db: e.opts.DB, statsDemand: make(chan struct{}), passes: map[passKey]*passEntry{}, lastSig: map[sigKey]lastServe{},
+		daily: map[dailyKey]int{}, expo: map[int64]*userExpo{}, pendingServes: map[int64]*serveRec{}, serverRate: map[core.RatingKey]float64{}}
 	rs.writer = newServeWriter(e.opts.DB, e.log, e.opts.ImpressionBuffer, e.opts.FlushEvery, e.ctx.Done())
 	ctx := context.Background()
 	var maxID sql.NullInt64
@@ -269,20 +277,35 @@ func (e *Engine) startRanker() {
 		rs.model.Store(m)
 	}
 	e.rk = rs
-	e.refreshRankerStats(ctx)
-	e.wg.Add(1)
-	go func() { defer e.wg.Done(); rs.writer.run(e.ctx) }()
-	if o.TrainEvery > 0 {
-		e.wg.Add(1)
-		go e.rankerLoop(e.ctx)
-	}
+	e.wg.Add(2)
+	go func() { defer e.wg.Done(); rs.runServeWriter(e.ctx) }()
+	go e.rankerLoop(e.ctx)
 }
 
 // rankerLoop finalises labels, refreshes statistics, applies retention and
 // retrains on schedule.
 func (e *Engine) rankerLoop(ctx context.Context) {
 	defer e.wg.Done()
+	// The first assembly wakes this engine-owned loop. It does not wait
+	// for the refresh or run the periodic work on its request context.
+	ctx = perftrace.WithOrigin(ctx, "personalize ranker maintenance")
 	rs := e.rk
+	select {
+	case <-ctx.Done():
+		return
+	case <-rs.statsDemand:
+	}
+	if e.opts.Settled != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.opts.Settled:
+		}
+	}
+	if rs.opts.TrainEvery <= 0 {
+		e.refreshRankerStats(ctx)
+		return
+	}
 	every := min(rs.opts.TrainEvery, time.Hour)
 	var lastPurge time.Time
 	for {
@@ -322,7 +345,11 @@ func (e *Engine) Prune(ctx context.Context) (int64, error) {
 	n, err := e.store.purge(ctx, now, e.opts.Retention)
 	if e.rk != nil && ctx.Err() == nil {
 		m, serveErr := purgeServes(ctx, e.rk.db, now, e.rk.opts.Retention, e.rk.opts.MaxItems)
-		return n + m, errors.Join(err, serveErr)
+		if serveErr != nil {
+			return n + m, errors.Join(err, serveErr)
+		}
+		packed, packedErr := pruneHomeRankFeatures(ctx, e.rk.db, e.rk.opts.MaxItems)
+		return n + m + packed, errors.Join(err, packedErr)
 	}
 	return n, err
 }
@@ -348,7 +375,10 @@ func (e *Engine) refreshRankerStats(ctx context.Context) {
 	if rs == nil {
 		return
 	}
-	ex, rates, err := loadExposure(ctx, rs.db, e.now().AddDate(0, 0, -30))
+	rs.exposureMu.Lock()
+	defer rs.exposureMu.Unlock()
+	since := e.now().AddDate(0, 0, -30)
+	ex, rates, err := loadExposure(ctx, rs.db, since)
 	if err != nil {
 		if ctx.Err() == nil {
 			e.log.Debug("personalize: ranker stats failed", "err", err)
@@ -356,6 +386,13 @@ func (e *Engine) refreshRankerStats(ctx context.Context) {
 		return
 	}
 	rs.mu.Lock()
+	// A serve can arrive while the database is read. Every accepted serve
+	// still pending here is absent from the snapshot.
+	for _, rec := range rs.pendingServes {
+		if ms(rec.at) >= ms(since) {
+			recordExposure(ex, rec)
+		}
+	}
 	rs.expo, rs.serverRate = ex, rates
 	rs.mu.Unlock()
 }
@@ -404,6 +441,7 @@ func (e *Engine) newRankPass(u core.User, hc core.HubContext, section core.Media
 	if rs == nil {
 		return nil
 	}
+	rs.statsOnce.Do(func() { close(rs.statsDemand) })
 	p := &rankPass{rs: rs, key: passKey{u.ID, sectionName(section), hc.Bucket()}, publish: !draft, now: hc.Now,
 		snaps: map[featKey]*itemSnap{}, hubs: map[*candRow]string{}}
 	if p.now.IsZero() {

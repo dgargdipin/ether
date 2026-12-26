@@ -7,6 +7,7 @@ import (
 
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -18,7 +19,11 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	if len(live) > 0 {
 		liveFn = live[0]
 	}
-	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: a.cachedOrLocalPersonalGet, CachedGetMany: a.cachedOrLocalPersonalGetMany, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
+	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchMembershipRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+		return a.cachedOrLocalPersonalGet(core.WithLiveApp(ctx, string(protocol)), key)
+	}, CachedGetMany: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+		return a.cachedOrLocalPersonalGetMany(core.WithLiveApp(ctx, string(protocol)), keys)
+	}, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
 		Snapshot: func(ctx context.Context, request frontend.RowRequest, situation core.HomeSituation) ([]frontend.Row, error) {
 			result, err := snapshotRowCandidates(ctx, rows, request, situation, protocol)
 			if err == nil && request.Placement == frontend.PlacementHome {
@@ -30,7 +35,9 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 		d.Collections = a.collections
 	}
 	if a.availability != nil {
-		d.CurrentAvailable = a.availability.FilterDiscoveryCurrent
+		d.CurrentAvailable = func(ctx context.Context, items []core.Title) []core.Title {
+			return a.availability.FilterDiscoveryCurrent(frontend.WithPublishedAvailability(ctx), items)
+		}
 	}
 	if a.episodeorder != nil {
 		d.CachedVirtualSeason = a.episodeorder.CachedVirtualSeason
@@ -69,18 +76,34 @@ func snapshotRowCandidates(ctx context.Context, rows *experience.RowsService, re
 }
 
 func rowSnapshotContext(ctx context.Context, situation core.HomeSituation) context.Context {
+	ctx = frontend.WithPublishedAvailability(ctx)
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	return availability.WithDiscoveryMemo(livetv.WithChannelMemo(context.WithValue(ctx, experienceSituationKey{}, situation)))
 }
 
 func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {
-	rev := ""
-	if a.availability != nil {
-		rev = a.availability.HomeRowsRevision(ctx, a.homeAvailabilityWindows(ctx, viewer))
+	return a.homeRowsRevision(ctx, viewer, "vela")
+}
+
+func (a *App) homeRowsRevision(ctx context.Context, viewer *core.User, protocol core.Protocol) string {
+	if frontend.OmitHomeRowsRevision(ctx) {
+		return ""
 	}
-	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
-		rev += "." + a.livetv.HomeOnNowRevision(core.WithLiveApp(ctx, "vela"), viewer)
+	rev := a.availabilityHomeRowsRevision(ctx, viewer)
+	if protocol == "vela" && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
+		liveCtx := core.WithLiveApp(ctx, "vela")
+		rev += "." + a.livetv.HomeOnNowRevision(liveCtx, viewer) + "." + a.livetv.LiveHomeRevision(liveCtx, viewer)
 	}
 	return rev
+}
+
+func (a *App) availabilityHomeRowsRevision(ctx context.Context, viewer *core.User) string {
+	if a.availability == nil {
+		return ""
+	}
+	return a.availability.HomeRowsRevision(ctx, func() []availability.HomeWindow {
+		return a.homeAvailabilityWindows(ctx, viewer)
+	})
 }
 
 type rowViewCollectionSource = experience.RowViewCollectionSource
@@ -134,11 +157,11 @@ func (a *App) withArrLibraryScope(ctx context.Context, viewer *core.User, viewID
 		return ctx
 	}
 	lib, err := a.libraries.Get(ctx, core.LibraryID(id))
-	if err != nil || lib.Hidden || (!lib.ArrBacked() && lib.Source != core.LibraryLocalFolders) {
+	if err != nil || lib.Hidden || (!lib.ArrBacked() && !lib.FolderOnly()) {
 		return ctx
 	}
 	sources := lib.Sources
-	if lib.Source == core.LibraryLocalFolders {
+	if lib.FolderOnly() {
 		sources = []string{core.LocalCatalogueSource(lib.ID)}
 	}
 	return core.WithLibraryVisibilityScope(ctx, core.Filter{Type: lib.MediaType, CatalogueSources: sources})

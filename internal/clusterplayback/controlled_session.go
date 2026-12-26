@@ -12,13 +12,17 @@ import (
 // Worker status and transport remain internal; Stop never proves retirement.
 type controlledSession struct {
 	*remotetranscode.Session
-	r *Runtime
+	r         *Runtime
+	sessionID string
 }
 
 func (s *controlledSession) EncoderRetirement() core.EncoderRetirement {
 	token, _ := s.r.EncoderRetirement(s.ID())
 	if token == nil {
-		return s.Session
+		if s.Session != nil {
+			return s.Session
+		}
+		return retiredToken{}
 	}
 	return token
 }

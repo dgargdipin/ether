@@ -29,6 +29,7 @@ type connectAdapterMeta struct {
 	Auth string `json:"auth,omitempty"`
 	// ProtocolHint lets the chooser draw a known protocol's mark (Subsonic).
 	ProtocolHint string                           `json:"protocolHint,omitempty"`
+	Paired       bool                             `json:"paired,omitempty"`
 	Pairing      bool                             `json:"pairing,omitempty"`
 	Pending      []identity.PendingAdapterPairing `json:"pending,omitempty"`
 }
@@ -162,9 +163,13 @@ func (h *Handler) connectApps(w http.ResponseWriter, r *http.Request, viewer *co
 		}
 		out = append(out, pluginOrder...)
 		resp := map[string]any{"apps": out}
+		pairingSurface := r.URL.Query().Get("pairingSurface")
 		if len(pluginOrder) > 0 {
 			adapters := make(map[string]connectAdapterMeta, len(pluginOrder))
 			for _, id := range pluginOrder {
+				if pairingSurface != "" && id != pairingSurface {
+					continue
+				}
 				d := pluginAdapters[id]
 				auth := d.Auth
 				if auth == "" {
@@ -185,6 +190,13 @@ func (h *Handler) connectApps(w http.ResponseWriter, r *http.Request, viewer *co
 				meta := connectAdapterMeta{Name: name, Logo: logo, Auth: auth, ProtocolHint: d.ProtocolHint, Pairing: d.Pairing && h.deps.QuickConnect != nil}
 				if meta.Pairing {
 					meta.Pending, _ = h.deps.QuickConnect.PendingAdapterPairings(r.Context(), id)
+					if pairingSurface == id {
+						meta.Paired, err = h.deps.QuickConnect.HasAdapterPairing(r.Context(), id, viewer.ID)
+						if err != nil {
+							writeError(w, 503, "unavailable", "pairing unavailable")
+							return
+						}
+					}
 				}
 				adapters[id] = meta
 			}
@@ -257,7 +269,18 @@ func (h *Handler) connectApps(w http.ResponseWriter, r *http.Request, viewer *co
 			writeError(w, 503, "unavailable", "code unavailable")
 			return
 		}
-		writeJSON(w, 200, code)
+		result := struct {
+			identity.AdapterPairingCode
+			URL string `json:"url,omitempty"`
+			QR  string `json:"qr,omitempty"`
+		}{AdapterPairingCode: code}
+		if u, err := h.resolveAppAddress(r.Context(), r, surface, pluginDesc.PathPrefix, false); err == nil {
+			result.URL = strings.TrimRight(u.String(), "/")
+			if png, err := qrcode.Encode(result.URL, qrcode.Medium, 256); err == nil {
+				result.QR = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+			}
+		}
+		writeJSON(w, 200, result)
 		return
 	}
 	pathPrefix := "/" + surface

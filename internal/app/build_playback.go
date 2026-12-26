@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -14,11 +15,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -49,31 +52,37 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 	a.playback, err = playback.New(playback.Deps{
 		AwaitingDigitalRelease: a.awaitingDigitalRelease,
 		QueueVideoLoudness: func(input core.VideoLoudnessInput) {
-			a.loudness.VideoCompleted(input)
+			if a.loudness != nil {
+				a.loudness.VideoCompleted(input)
+			}
 		},
 		OpenResolution:  a.openVaultResolution,
 		CheckResolution: a.checkReleaseResolution,
 		AddonSecrets:    a.deliveryProtectedAddonData,
 		AugmentMedia:    a.enrichSubtitles,
+		OnDetailTracks:  a.prepareDetailTracks,
+		OnPlayTracks:    a.beginPlayTracks,
 		NativeProbe: func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 			return transcode.ProbeSource(ctx, src, src.Size())
 		},
 		NativeTrailer: func(ctx context.Context, src core.MediaSource, info *core.MediaInfo) bool {
 			return transcode.ProbeTrailer(ctx, src, src.Size(), info)
 		},
-		ReadMatroskaTracks:     transcode.ReadMatroskaTracks,
-		Resolver:               a.resolver,
-		Engine:                 playbackEngine(a),
-		Transcoder:             tc,
-		Catalog:                a.catalog,
-		Cache:                  a.cache,
-		State:                  a.state,
-		ResolveViewerLanguages: a.withEffectiveLanguages,
-		SelectTitleProfile:     a.playbackProfile,
+		ReadMatroskaTracks:        transcode.ReadMatroskaTracks,
+		Resolver:                  a.resolver,
+		Engine:                    playbackEngine(a),
+		Transcoder:                tc,
+		Catalog:                   a.catalog,
+		Cache:                     a.cache,
+		State:                     a.state,
+		ResolveViewerLanguages:    a.withEffectiveLanguages,
+		SelectTitleProfile:        a.playbackProfile,
+		SelectTitleProfileContext: a.playbackProfileContext,
 		SelectProfile: func(caps core.ClientCaps, u *core.User, media string) core.QualityProfile {
 			return resolver.SelectProfileForMedia(a.cfg.Read().Quality, caps, u, media)
 		},
-		FetchNZB: playbackFetchNZB(a, dataDir),
+		FetchNZB:           playbackFetchNZB(a, dataDir),
+		UnreachableRelease: a.debrid.UnreachableRelease,
 		Aligner: func() core.TimelineAligner {
 			if a.subtitles == nil {
 				return nil
@@ -119,17 +128,22 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 			}
 			return meta.Path, meta.Size, true
 		},
-		ExternalMediaInfo: func() func(*core.Title, core.Release, string) (core.MediaInfo, bool) {
-			remuxLookup := a.newRemuxDB().Lookup
-			return func(title *core.Title, rel core.Release, filePath string) (core.MediaInfo, bool) {
-				if svc := a.localMediaService(); svc != nil {
-					if info, ok := svc.ReleaseMediaInfo(context.Background(), rel); ok {
-						return info, true
-					}
-				}
-				return remuxLookup(title, rel, filePath)
+		ArrPlaybackFacts: func(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+			if svc := a.localMediaService(); svc != nil {
+				return svc.ArrPlaybackFacts(ctx, rel)
 			}
-		}(),
+			return core.MediaInfo{}, false
+		},
+		ProbeDeferredLocal: func(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+			return a.probeDeferredLocal(ctx, rel, true)
+		},
+		ExternalMediaInfo: func(_ *core.Title, rel core.Release, _ string) (core.MediaInfo, bool) {
+			if svc := a.localMediaService(); svc != nil {
+				return svc.ReleaseMediaInfo(context.Background(), rel)
+			}
+			return core.MediaInfo{}, false
+		},
+		RemuxDBMediaInfo: a.newRemuxDB(),
 		ContentIDOf: func(releaseID string) string {
 			if a.resolver == nil {
 				return ""
@@ -145,20 +159,25 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		Events:             a.eventBus,
 		EnrichEventContext: a.enrichPlaybackEventContext,
 		CachedMarkers:      a.cachedPlaybackMarkers,
-	}, cfg, playback.Options{SessionSurface: sessionSurface, Now: parityClock(), DataDir: dataDir, PayloadReplayGrace: 5 * time.Second, VerifyNativeProbe: os.Getenv("ETHER_VERIFY_NATIVE_PROBE") == "1", TracePlayback: tracePlayback})
+	}, cfg, playback.Options{EtherVersion: a.opts.Version, SessionSurface: sessionSurface, Now: parityClock(), DataDir: dataDir, PayloadReplayGrace: 5 * time.Second, VerifyNativeProbe: os.Getenv("ETHER_VERIFY_NATIVE_PROBE") == "1", TracePlayback: tracePlayback, Listen: a.opts.fixtureListen})
 	if err != nil {
 		return fmt.Errorf("playback: %w", err)
 	}
 	a.initMediaEventBridges()
 	if a.resolver != nil {
-		a.resolver.SetProbedMedia(func(rel core.Release) (core.MediaInfo, bool) {
+		a.resolver.SetCachedCopyPlayback(a.playback.PlayingCopies,
+			func(ctx context.Context, viewer *core.User, title *core.Title) bool {
+				return frontend.TitleAllowedContext(ctx, surfaceViewerPolicy{app: a}, viewer, title) &&
+					!frontend.PlaybackRatingBlocked(ctx, viewer, title, a.catalog.CachedTitle)
+			}, (subtitleSurface{app: a}).CachedReleaseSidecars, a.cachedCopyViewer)
+		a.resolver.SetProbedMediaPage(func(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
 			if svc := a.localMediaService(); svc != nil {
-				if info, ok := svc.ReleaseMediaInfo(context.Background(), rel); ok {
+				if info, ok := svc.ReleaseMediaInfo(ctx, rel); ok {
 					return info, true
 				}
 			}
-			return a.playback.CachedReleaseProbe(rel)
-		})
+			return a.playback.CachedReleaseProbeIn(ctx, rel)
+		}, a.playback.WithReleaseProbePage)
 		if video, ok := tc.(interface{ VideoTranscodingOff() bool }); ok {
 			a.resolver.SetVideoUnavailable(video.VideoTranscodingOff)
 		}
@@ -167,9 +186,11 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 				return releaseID != "" && a.cache.ReleaseBytes(releaseID) > 0
 			})
 			a.resolver.SetLocalCacheStates(a.cache.ReleaseCacheStates)
+			a.resolver.SetActiveCachedReleases(a.cache.ActiveCachedReleases)
 		}
 	}
 	a.playback.Subscribe(func(ev playback.Event) {
+		a.observeSupportPlayback(ev)
 		a.onPlaybackSubtitleEvent(ev)
 		a.onPlaybackMarkerEvent(ev)
 		if ev.Kind == "stop" && ev.Session != nil && ev.Session.ID != "" && a.frontends != nil && a.frontends.broker != nil {
@@ -183,7 +204,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		}
 		a.notifySessionsChanged()
 	})
-	a.closers = append(a.closers, func() { a.playback.Close() })
+	a.closers = append(a.closers, a.shutdownCloser("playback and media sources", "plays", func() { _ = a.playback.Close() }))
 	a.cache.Protect(a.protectedReleases)
 
 	return nil
@@ -198,22 +219,19 @@ func (a *App) buildPlaybackPresentation() {
 			}
 			return ""
 		},
-		SyncLanguages: a.syncLanguages,
+		SyncLanguages:        a.syncLanguages,
+		SharedRulesCommitted: a.users.TrackLanguagesCommitted,
 		ServerLanguage: func() string {
 			if a.cfg == nil {
 				return ""
 			}
 			return a.cfg.Read().Catalog.Language
 		},
-		ViewerAudioLanguages: func(ctx context.Context, user int64) []string {
+		ViewerAudioLanguages: func(_ context.Context, user int64) []string {
 			if a.users == nil {
 				return nil
 			}
-			u, err := a.users.ActiveUser(ctx, user)
-			if err != nil {
-				return nil
-			}
-			return u.AudioLanguages
+			return a.users.PersonalAudioLanguages(user)
 		},
 		ProfileLanguages: func(ctx context.Context, user int64, _ core.RatingKey) []string {
 			if a.resolver == nil || a.users == nil {
@@ -283,12 +301,20 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 	if a.opts.FixtureTranscoder == nil {
 		var tcPtr atomic.Pointer[transcode.Manager]
 		var tc *transcode.Manager
-		tc, err = transcode.New(cfg.Transcode, log, transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithOnChange(func() {
+		tc, err = transcode.New(cfg.Transcode, log, transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithHardwareCapabilityCache(transcode.CapabilityCachePath(dataDir, "hardware.json")), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithDeferredDetection(), transcode.WithOnChange(func() {
 			if cur := tcPtr.Load(); cur != nil && a.subtitles != nil {
 				a.subtitles.SetFFmpeg(cur.FFmpegPath())
 			}
 			a.publishDashboard()
-		}), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
+		}), transcode.WithHardwareProbeIdle(func() bool {
+			p := ownerPlayback{Playback: a.playback, app: a}
+			return !slices.ContainsFunc(p.localSessions(), core.SessionCountsForLimit)
+		}), transcode.WithChannelCheckReady(func() bool {
+			// A database upgrade keeps the processor and disk busy for a while. One
+			// that no longer moves does not, and must not hold the check back forever.
+			upgrade := store.OnlineUpgrade(context.Background(), a.db)
+			return !upgrade.Pending() || upgrade.Stalled > 0
+		}), transcode.WithFirstSync(a.firstSyncRuns.Load), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
 			if !started && excerpt != "" {
 				a.observePlayTimeline(playback.TimelineEvent{
 					SessionID: a.resolvePlayLogSession(sessionID),
@@ -306,7 +332,13 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 			if started {
 				kind = diagnostics.KindEncoderStarted
 			}
-			a.support.Observe(diagnostics.Event{Kind: kind, SessionKey: sessionID, FFmpegExcerpt: excerpt})
+			event := diagnostics.Event{Kind: kind, SessionKey: sessionID, FFmpegExcerpt: excerpt}
+			if a.frontends != nil && a.frontends.broker != nil {
+				if p := a.frontends.broker.EncoderPlayback(sessionID); p != nil && p.Client.Protocol == "vela" {
+					event.DeviceKey, event.ViewerID = p.ClientID, p.UserID
+				}
+			}
+			a.support.Observe(event)
 		}), transcode.WithRunStartHandler(func(input string, from, to time.Duration) {
 			if a.playback != nil {
 				a.playback.WarmInput(input, from, to)
@@ -317,26 +349,50 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 			}
 			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			log.Warn("recovering failed encoder input", "session", id, "at", at, "err", failure)
+			log.Warn("recovering failed encoder run", "session", id, "at", at, "err", failure)
 			var recoverErr error
 			if a.frontends != nil && a.frontends.broker != nil && a.frontends.broker.HasBinding(id) {
-				recoverErr = a.frontends.broker.Recover(rctx, id, input, at)
+				broker := a.frontends.broker
+				if a.playback != nil {
+					a.playback.NoteEncoderInputFailure(broker.PlayIDFor(id), input, failure)
+				}
+				if errors.Is(failure, transcode.ErrStartupOutput) {
+					broker.NoteEncoderStartupFailure(rctx, id, input)
+				}
+				recoverErr = broker.Recover(rctx, id, input, at)
 			}
 			if recoverErr != nil {
 				log.Warn("encoder recovery exhausted", "session", id, "err", recoverErr)
 			}
 		}))
+		a.optionalStartup(ctx, "transcoder", "Video conversion", err)
 		if err != nil {
-			log.Warn("transcoder unavailable; only direct play will work", "err", err)
 			a.transcoder = nil
 		} else {
 			tcPtr.Store(tc)
 			a.transcoder = tc
-			a.closers = append(a.closers, func() { tc.Close() })
+			a.closers = append(a.closers, a.shutdownCloser("transcodes and FFmpeg", "plays", func() { _ = tc.Close() }))
 		}
 	}
 
 	return nil
+}
+
+// startHardwareChecks validates saved hardware once the server listens. Playback
+// uses the saved result or the software route while the worker checks it. The
+// checks ask who is playing, so the App must be complete: one that is not started
+// through Serve counts as listening from the beginning.
+func (a *App) startHardwareChecks(ctx context.Context) {
+	tc := a.transcoder
+	if tc == nil {
+		return
+	}
+	go func() {
+		if a.listening.wait(ctx) {
+			tc.StartHardwareDetection()
+			tc.StartChannelCheck(ctx, transcode.CapabilityCachePath(a.opts.DataDir, "channel-capability.json"))
+		}
+	}()
 }
 
 func (a *App) activeTranscoder() core.Transcoder {

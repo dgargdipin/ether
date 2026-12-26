@@ -6,8 +6,11 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const localPlayQueueWriteTimeout = time.Second
 
 type localPlayQueueWrite struct {
 	owner, rev, idSequence, itemSequence int64
@@ -47,7 +50,8 @@ COALESCE((SELECT value FROM plex_counters WHERE name='playqueue_item'),0)`).Scan
 	}
 	s.nextID, s.nextIt, s.queues, s.localDB = lastID+1, lastItem+1, loaded, db
 	s.localWrites = store.NewOutbox(store.OutboxOptions[int64, localPlayQueueWrite]{
-		Name: "Plex play queues", Cap: 2 * MaxPlayQueues, Timeout: time.Second,
+		SQLiteDB: db,
+		Name:     "Plex play queues", Cap: 2 * MaxPlayQueues, Timeout: localPlayQueueWriteTimeout,
 		MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
 		Apply: s.saveLocalQueue,
 	})
@@ -98,6 +102,25 @@ func (s *PlayQueues) queueLocalSnapshotLocked(q *PlayQueue) {
 		owner: q.UserID, rev: q.Rev, updated: q.UpdatedAt.UnixMilli(), data: data,
 		idSequence: s.nextID - 1, itemSequence: s.nextIt - 1,
 	})
+}
+
+func (s *PlayQueues) expireLocalQueues(cutoff int64) {
+	// Check pending snapshots first so a snapshot moving from the outbox to
+	// the database during the sweep is covered by at least one check.
+	_, pending := s.localWrites.CountPending(func(op localPlayQueueWrite) bool {
+		return op.rev > 0 && op.updated < cutoff
+	})
+	if pending == 0 {
+		ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "plex play queue expiry"), localPlayQueueWriteTimeout)
+		defer cancel()
+		expired, err := hasExpiredPlayQueues(ctx, s.localDB, cutoff)
+		if err == nil && !expired {
+			return
+		}
+	}
+	// A failed read leaves expiry uncertain. Let the outbox retry the delete
+	// if the database is busy or unavailable.
+	s.localWrites.Enqueue(0, localPlayQueueWrite{expireBefore: cutoff})
 }
 
 func (s *PlayQueues) saveLocalQueue(ctx context.Context, id int64, op localPlayQueueWrite) error {

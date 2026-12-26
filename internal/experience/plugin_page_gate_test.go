@@ -15,7 +15,9 @@ import (
 // it judges a title with a compiled catalogue hide rule and nothing else.
 type catalogueLikePolicy struct{ f *libraryfilter.Filter }
 
-func (p catalogueLikePolicy) Allowed(_ *core.User, t *core.Title) bool { return !p.f.Hidden(t) }
+func (p catalogueLikePolicy) Allowed(_ *core.User, t *core.Title) bool {
+	return !p.f.Hidden(context.Background(), t)
+}
 
 // levelFake is a three-level music library: artist (show) > album (season) >
 // track (episode). It counts Browse calls and pages by index cursor.
@@ -96,7 +98,7 @@ func newGateService(t *testing.T, f *levelFake) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Service{pluginCursors: newPluginCursorCache()}
+	s := &Service{pluginCursors: newPluginCursorCache(), pluginCounts: &pluginCountCache{}}
 	s.d.PluginLibraries = f
 	s.d.Visibility.Policy = catalogueLikePolicy{hide}
 	s.d.ViewerRules = func(*core.User) (int64, bool) { return 1, !hide.Passive() } // judged, as on the live server
@@ -150,7 +152,7 @@ func TestPluginPageGate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLevelFake()
 			s := newGateService(t, f)
-			page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, tc.q, nil)
+			page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, tc.q)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,7 +177,7 @@ func TestPluginPageGate(t *testing.T) {
 				next := tc.q
 				next.Offset += tc.q.Limit
 				before := f.calls
-				if _, err := s.readPluginLibraryItems(context.Background(), viewer, lib, next, nil); err != nil {
+				if _, err := s.readPluginLibraryItems(context.Background(), viewer, lib, next); err != nil {
 					t.Fatal(err)
 				}
 				if f.calls-before != 1 {
@@ -188,7 +190,7 @@ func TestPluginPageGate(t *testing.T) {
 	t.Run("artist level still walks and hides the hidden artist", func(t *testing.T) {
 		f := newLevelFake()
 		s := newGateService(t, f)
-		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, frontend.ItemQuery{Limit: 50}, nil)
+		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, frontend.ItemQuery{Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +233,7 @@ func TestPluginPageGateWithoutTypeCapability(t *testing.T) {
 	if _, ok := s.pluginBrowseQuery(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 200}); ok {
 		t.Fatal("album query without type capability must keep the walk")
 	}
-	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 200}, nil)
+	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 200})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,5 +258,50 @@ func TestPluginPageGateRestrictedViewerWithoutViewerRules(t *testing.T) {
 	}
 	if _, ok := s.pluginBrowseQuery(context.Background(), v, lib, frontend.ItemQuery{Limit: 50}); ok {
 		t.Fatal("artist query for a restricted viewer must keep the walk")
+	}
+}
+
+type revisionWalkFake struct {
+	walkOnlyFake
+	revision uint64
+}
+
+func (f *revisionWalkFake) CatalogRevision(context.Context) (uint64, bool) {
+	return f.revision, true
+}
+
+func TestMediaBrowserPluginPageKeepsExactProjectedCount(t *testing.T) {
+	lib := core.Library{ID: 7, Source: core.LibraryPlugin}
+	viewer := &core.User{ID: 5}
+	for _, sort := range []core.SortOrder{core.SortAdded, core.SortReleased, core.SortTitle, ""} {
+		f := newLevelFake()
+		s := newGateService(t, f)
+		libraries := &revisionWalkFake{walkOnlyFake: walkOnlyFake{inner: f}, revision: 1}
+		s.d.PluginLibraries = libraries
+		s.d.PluginBrowsePolicyEpoch = func(context.Context, *core.User, core.LibraryID) (string, error) { return "policy", nil }
+		q := frontend.ItemQuery{MediaBrowserTypes: true, Level: "album", Sort: sort, Offset: 10, Limit: 25}
+		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != len(f.levels["album"]) || !page.TotalExact {
+			t.Fatalf("sort %q: count=%d exact=%v calls=%d", sort, page.Total, page.TotalExact, f.calls)
+		}
+		want := f.levels["album"][q.Offset : q.Offset+q.Limit]
+		if !gateEqualKeys(gateKeysOf(page.Items), gateKeysOf(want)) {
+			t.Fatalf("sort %q: page differs from the ordered source", sort)
+		}
+		calls := f.calls
+		q.Offset += q.Limit
+		next, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
+		if err != nil || next.Total != page.Total || !next.TotalExact || f.calls != calls+1 {
+			t.Fatalf("sort %q: cached total=%d exact=%v calls=%d error=%v", sort, next.Total, next.TotalExact, f.calls-calls, err)
+		}
+		libraries.revision++
+		f.levels["album"] = f.levels["album"][:900]
+		updated, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
+		if err != nil || updated.Total != 900 || !updated.TotalExact {
+			t.Fatalf("sort %q: refreshed total=%d exact=%v error=%v", sort, updated.Total, updated.TotalExact, err)
+		}
 	}
 }

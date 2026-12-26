@@ -74,7 +74,9 @@ func TestHubsWarmPlexGUIDsInBackgroundAndEpisodesRenderHierarchy(t *testing.T) {
 		seasonGUID = "plex://season/602e5e2194f08e002d001122"
 		ep1GUID    = "plex://episode/602e5e2294f08e002d003344"
 	)
+	var upstreamCalls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
 		switch r.URL.Path {
 		case "/library/metadata/matches":
 			q := r.URL.Query()
@@ -115,17 +117,29 @@ func TestHubsWarmPlexGUIDsInBackgroundAndEpisodesRenderHierarchy(t *testing.T) {
 	defer pg.Close()
 	f.srv.setPlexGUID(pg)
 
-	// First /hubs render schedules background resolution for hub items.
+	// Browsing Home resolves nothing: a hub tile carries a stored identity
+	// or its local one.
 	rec := f.get(t, "/hubs")
 	if rec.Code != 200 {
 		t.Fatalf("first /hubs status=%d", rec.Code)
 	}
 	f.srv.waitBackground()
+	pg.Wait()
+	if containsSubstr(rec.Body.String(), fcGUID) {
+		t.Fatal("unresolved identity on a hub tile")
+	}
+	if n := upstreamCalls.Load(); n != 0 {
+		t.Fatalf("browsing Home called Plex %d times", n)
+	}
 
-	// Second /hubs render serves the resolved plex://movie/... GUID on the hub tile.
+	// Opening the title resolves it; Home then serves the stored identity.
+	if rec = f.get(t, "/library/metadata/"+fightClub.Key.String()); rec.Code != 200 {
+		t.Fatalf("movie detail status=%d", rec.Code)
+	}
+	pg.Wait()
 	rec = f.get(t, "/hubs")
 	if rec.Code != 200 || !containsSubstr(rec.Body.String(), fcGUID) {
-		t.Fatalf("expected %s in /hubs after background warm, got: %s", fcGUID, rec.Body.String())
+		t.Fatalf("expected %s in /hubs after the title was opened, got: %s", fcGUID, rec.Body.String())
 	}
 
 	// A detail open schedules episode + parent season + grandparent identities.
@@ -314,17 +328,19 @@ func TestColdDetailRefreshesPlexGUIDAndExtras(t *testing.T) {
 	f.srv.setPlexGUID(pg)
 
 	path := "/library/metadata/" + fightClub.Key.String() + "?includeExtras=1"
-	start := time.Now()
+	// The upstream extras call is parked on unblock: the open can only
+	// return here because it does not wait for it.
 	rec := f.get(t, path)
 	body := rec.Body.String()
 	if rec.Code != 200 {
 		t.Fatalf("first open HTTP %d: %s", rec.Code, body)
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond || strings.Contains(body, `subtype="trailer"`) {
-		t.Fatalf("cold open waited for the gated trailer: %v %s", elapsed, body)
+	if strings.Contains(body, `subtype="trailer"`) {
+		t.Fatalf("cold open waited for the gated trailer: %s", body)
 	}
 	release()
-	deadline := time.Now().Add(3 * time.Second)
+	// Poll until the detached fetch lands; a fetch that never lands fails
+	// on the test timeout, not on a wall-clock budget.
 	for {
 		var stored int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM extras_lists WHERE parent_key=?`, int64(fightClub.Key)).Scan(&stored); err != nil {
@@ -332,9 +348,6 @@ func TestColdDetailRefreshesPlexGUIDAndExtras(t *testing.T) {
 		}
 		if stored > 0 {
 			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("detached extras did not reach the durable cache")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

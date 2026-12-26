@@ -3,6 +3,7 @@ import { Button, Input, Select, Switch } from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { MoreOptions } from "../../../components/ConfigSection";
+import { NativeColorPicker } from "../../../components/ColorPicker";
 import { SettingsRow } from "../../../components/SettingsRow";
 import { ToolbarPicker } from "../../../components/ToolbarPicker";
 import { Field } from "../../../components/fields";
@@ -263,20 +264,19 @@ export function LookTab({
         </section>
       ) : null}
       <MoreOptions label={t("More options")}>
-        <div className="grid gap-4 p-4 sm:grid-cols-3">
+        <div className="grid items-end gap-4 p-4 sm:grid-cols-3">
           <Field label={t("Tagline")}>
             <Input
               value={settings.tagline || ""}
               onChange={(e) => set({ tagline: e.currentTarget.value })}
             />
           </Field>
-          <Field label={t("Accent")}>
-            <Input
-              type="color"
-              value={settings.accent || look?.brand.palette.accent || "#00b8a9"}
-              onChange={(e) => set({ accent: e.currentTarget.value })}
-            />
-          </Field>
+          <NativeColorPicker
+            label={t("Accent")}
+            className="h-10"
+            value={settings.accent || look?.brand.palette.accent || "#00b8a9"}
+            onChange={(accent) => set({ accent })}
+          />
         </div>
       </MoreOptions>
       <ChannelScreens channel={channel} onChange={onChange} />

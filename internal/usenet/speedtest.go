@@ -185,7 +185,7 @@ func (p *pool) readSpeedArticles(ctx context.Context, deadline time.Time, articl
 			defer func() {
 				local.yielded = worker.Err() == context.Canceled && ctx.Err() == nil
 			}()
-			c, fresh, err := p.checkout(worker)
+			c, fresh, err := p.checkout(worker, core.PriorityLive, false)
 			if err != nil {
 				p.sem.doneSpeedTest(&cancel)
 				p.sem.Release(core.PriorityLive)

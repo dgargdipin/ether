@@ -153,6 +153,11 @@ func selectSection(sections []projectedSection, id string) []projectedSection {
 	return nil
 }
 
+// liveSectionID reports whether id names a Home row of live channels.
+func liveSectionID(id string) bool {
+	return id == string(frontend.RowLive) || rowtext.LiveHomeTitle(id) != ""
+}
+
 // readProjectedSections preserves the original row and completeness flags after
 // assigning the same section IDs used by the layout and section endpoints.
 func (i *instance) readProjectedSections(r *http.Request, v *frontend.Viewer, placement frontend.Placement, native string, limit int, id string) ([]projectedSection, bool, error) {
@@ -163,6 +168,17 @@ func (i *instance) readProjectedSections(r *http.Request, v *frontend.Viewer, pl
 		}
 		projected := projectSections(rows, false, rowtext.Locale(device(r).Language))
 		return selectSection(projected, id), false, nil
+	}
+	// Live rows come from the channel list alone, so one opened by itself does
+	// not wait for every other Home row. A row not found this way is looked for
+	// in the whole page below.
+	if placement == frontend.PlacementHome && liveSectionID(id) {
+		rows, err := i.snapshotRows(r, frontend.RowRequest{Viewer: v, Device: device(r), Placement: placement, Purpose: frontend.RowLive, Limit: limit})
+		if err == nil {
+			if found := selectSection(projectSections(rows, false, rowtext.Locale(device(r).Language)), id); len(found) > 0 {
+				return found, false, nil
+			}
+		}
 	}
 	rows, partial, err := i.sectionRows(r, v, placement, native, limit)
 	if err != nil {

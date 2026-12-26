@@ -30,6 +30,7 @@ func (s *Service) applyNodeRootStatus(ctx context.Context, root Root, st RootSta
 	err = tx.QueryRowContext(ctx, `UPDATE local_roots SET scan_epoch=scan_epoch+?,
         device_id=CASE WHEN ?<>'' THEN ? ELSE device_id END
         WHERE id=? AND binding_generation=? AND binding_pending=0
+        AND NOT EXISTS (SELECT 1 FROM libraries l WHERE l.id=local_roots.library_id AND l.deleted<>0)
         AND (?='' OR device_id=? OR device_id=?)
         RETURNING scan_epoch, file_key_volume`, b2i(start), device, device, root.ID, root.generation,
 		device, device, st.PreviousDevice).Scan(&allocated, &oldVolume)
@@ -47,7 +48,7 @@ func (s *Service) applyNodeRootStatus(ctx context.Context, root Root, st RootSta
 	if err != nil {
 		return 0, err
 	}
-	if epoch != 0 && (epoch != previousEpoch || (st.Online && interrupted != 0)) {
+	if epoch != 0 && (epoch != previousEpoch || (st.Online && (interrupted != 0 || epoch != allocated))) {
 		return 0, ErrRootOffline
 	}
 	var started int64

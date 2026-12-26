@@ -188,6 +188,9 @@ func (s *Service) refreshPickedStoredPartsTx(ctx context.Context, tx *sql.Tx, re
 			}
 		}
 	}
+	if err := markShelfAdmissionRef(ctx, tx, ref); err != nil {
+		return err
+	}
 	return s.refreshPickedPartPostings(ctx, tx, ref)
 }
 
@@ -261,7 +264,16 @@ func refreshRepublishedPicks(ctx context.Context, tx *sql.Tx, item core.KindItem
 		}
 		changed = true
 	}
-	return changed, nil
+	if changed {
+		return true, markShelfAdmissionRef(ctx, tx, item.Ref)
+	}
+	return false, nil
+}
+
+func markShelfAdmissionRef(ctx context.Context, tx *sql.Tx, ref core.ItemRef) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO plugin_shelf_admission_dirty(library_id,item_ref)
+		SELECT library_id,item_ref FROM plugin_items WHERE item_ref=? ON CONFLICT DO NOTHING`, ref)
+	return err
 }
 
 func (s *Service) refreshPickedPartPostings(ctx context.Context, tx *sql.Tx, ref core.ItemRef) error {

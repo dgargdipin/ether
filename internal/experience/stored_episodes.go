@@ -28,6 +28,8 @@ type StoredEpisodeDeps struct {
 	Searchable func() bool
 	// HiddenSpecials is the viewer layout’s membership exclusion for aired episodes.
 	HiddenSpecials func(context.Context, *core.User) ([]core.RatingKey, error)
+	// ShowReady checks the canonical mirror before returning a whole-show page.
+	ShowReady func(context.Context, core.RatingKey) (bool, error)
 }
 
 func (d StoredEpisodeDeps) complete() bool {
@@ -136,9 +138,13 @@ func (s *Service) storedEpisodePage(ctx context.Context, v *core.User, library *
 	if custom, err := d.Customized(ctx, v); err != nil || custom {
 		return core.Page{}, false, err
 	}
-	total, err := d.Count(ctx, show)
-	if err != nil {
-		return core.Page{}, false, err
+	var total int
+	if !q.NoTotal {
+		var err error
+		total, err = d.Count(ctx, show)
+		if err != nil {
+			return core.Page{}, false, err
+		}
 	}
 	offset := max(q.Offset, 0)
 	listing := fmt.Sprintf("%d|%s|%+v", v.ID, library.Type, show)
@@ -184,7 +190,11 @@ func (s *Service) storedEpisodePage(ctx context.Context, v *core.User, library *
 	if len(items) == q.Limit {
 		s.cursors.put(fmt.Sprintf("%s|%d", listing, offset+len(items)), items[len(items)-1].Key)
 	}
-	return core.Page{Items: items, Total: max(total, offset+len(items))}, true, nil
+	end := offset + len(items)
+	if total == core.ItemTotalMatchLimit && core.BoundedItemTotals(ctx) && len(items) == q.Limit {
+		end++
+	}
+	return core.Page{Items: items, Total: max(total, end)}, true, nil
 }
 
 // visibleEpisodes keeps the episodes of batch the viewer may see, by the
@@ -193,6 +203,15 @@ func (s *Service) storedEpisodePage(ctx context.Context, v *core.User, library *
 // the caller already authorized a virtual/custom library so canonical section
 // membership is not re-checked.
 func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []core.Title, q frontend.ItemQuery, availabilityInSQL, skipSectionCheck bool) ([]core.Title, error) {
+	batch = s.d.Visibility.Listed(core.WithCatalogViewer(ctx, v), batch)
+	return s.visibleEpisodeRows(ctx, v, batch, q, availabilityInSQL, skipSectionCheck)
+}
+
+// visibleEpisodeRows checks viewer access after season visibility has been applied.
+func (s *Service) visibleEpisodeRows(ctx context.Context, v *core.User, batch []core.Title, q frontend.ItemQuery, availabilityInSQL, skipSectionCheck bool) ([]core.Title, error) {
+	if len(batch) == 0 {
+		return batch, nil
+	}
 	keys := make([]core.RatingKey, 0, 8)
 	seen := map[core.RatingKey]bool{}
 	for _, t := range batch {
@@ -205,7 +224,11 @@ func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []cor
 	var err error
 	scope, scoped := core.LibraryVisibilityScope(ctx)
 	local := scoped && len(scope.CatalogueSources) == 1 && core.IsLocalCatalogueSource(scope.CatalogueSources[0])
-	if !local && core.LocalResponse(ctx) && len(q.Filter.ReleasedFilters) > 0 && s.d.VisibilityRows != nil {
+	// The indexed page and its total already describe stored episodes.
+	// Resolving parents through Get can queue a season fill and change that
+	// set on the next request. Authorize against the stored parent facts.
+	storedParents := availabilityInSQL || core.LocalResponse(ctx) && len(q.Filter.ReleasedFilters) > 0
+	if !local && storedParents && s.d.VisibilityRows != nil {
 		parents, err = s.d.VisibilityRows(ctx, keys, core.VisibilityFacts)
 	} else {
 		parents, err = s.d.ParentTitles(ctx, keys)
@@ -213,19 +236,47 @@ func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []cor
 	if err != nil {
 		return nil, err
 	}
+	policyRows := make([]core.Title, 0, len(batch)+len(parents))
+	policyRows = append(policyRows, batch...)
+	for _, parent := range parents {
+		policyRows = append(policyRows, parent)
+	}
+	ctx = s.preparePageVisibility(ctx, v, policyRows)
 	vis := s.d.Visibility
 	if skipSectionCheck {
 		vis = withoutSectionCheck(vis)
 	}
 	shown := map[core.RatingKey]bool{}
-	for k, parent := range parents {
-		switch {
-		case availabilityInSQL:
-			shown[k] = parent.Key == k && vis.Playable(ctx, v, &parent)
-		case skipSectionCheck:
-			shown[k] = parent.Key == k && vis.Visible(ctx, v, &parent)
-		default:
-			shown[k] = parent.Key == k && s.visible(ctx, v, &parent)
+	published := !availabilityInSQL && core.PublishedAvailability(ctx)
+	if published {
+		parentRows := make([]core.Title, 0, len(parents))
+		for key, parent := range parents {
+			if parent.Key == key {
+				parentRows = append(parentRows, parent)
+			}
+		}
+		var visible []core.Title
+		if skipSectionCheck {
+			visible = vis.VisibleTitles(ctx, v, parentRows)
+		} else {
+			visible, err = s.visibleCandidates(ctx, v, parentRows)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, parent := range visible {
+			shown[parent.Key] = true
+		}
+	} else {
+		for k, parent := range parents {
+			switch {
+			case availabilityInSQL:
+				shown[k] = parent.Key == k && vis.Playable(ctx, v, &parent)
+			case skipSectionCheck:
+				shown[k] = parent.Key == k && vis.Visible(ctx, v, &parent)
+			default:
+				shown[k] = parent.Key == k && s.visible(ctx, v, &parent)
+			}
 		}
 	}
 	vis.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
@@ -247,22 +298,28 @@ func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []cor
 				continue
 			}
 		}
-		var allowed bool
-		if availabilityInSQL {
-			allowed = vis.Playable(ctx, v, &title)
-		} else {
-			allowed = vis.Visible(ctx, v, &title)
-		}
-		if !allowed {
-			continue
-		}
-		match, err := s.matchesUserQuery(ctx, v, title, q)
-		if err != nil {
-			return nil, err
-		}
-		if match {
+		if published {
+			out = append(out, title)
+		} else if availabilityInSQL && vis.Playable(ctx, v, &title) || !availabilityInSQL && vis.Visible(ctx, v, &title) {
 			out = append(out, title)
 		}
 	}
-	return out, nil
+	if published {
+		out = vis.VisibleTitles(ctx, v, out)
+	}
+	// An unscoped canonical page has already proved the same section,
+	// inherited policy and availability used for its card watch data.
+	if memo := frontend.RequestMemoFrom(ctx); memo != nil && !scoped && !skipSectionCheck && !ViewerRestricted(s.d.Visibility.Policy, v) {
+		memo.Mu.Lock()
+		if memo.Viewer != nil && memo.Viewer.ID == v.ID {
+			if memo.Visible == nil {
+				memo.Visible = make(map[core.RatingKey]bool, len(out))
+			}
+			for _, episode := range out {
+				memo.Visible[episode.Key] = true
+			}
+		}
+		memo.Mu.Unlock()
+	}
+	return s.filterTitleCandidates(ctx, v, out, q)
 }

@@ -24,6 +24,7 @@ import { formatNumber, relativeTime } from "../../lib/format";
 import { useDebouncedValue } from "../../lib/hooks";
 import { ChannelLogo } from "./ChannelLogo";
 import {
+  hasListings,
   clock,
   dayClock,
   progress,
@@ -88,7 +89,7 @@ export function GuideChannelSearch({
           {t("No guide channels match. Add an XMLTV guide source to bring in more listings.")}
         </p>
       ) : null}
-      <ul className="max-h-72 space-y-0.5 overflow-y-auto" aria-label={t("Guide channels")}>
+      <ul className="space-y-0.5 md:max-h-72 md:overflow-y-auto" aria-label={t("Guide channels")}>
         {(items ?? []).map((g) => (
           <li key={`${g.sourceId}/${g.guideId}`}>
             <button
@@ -390,14 +391,14 @@ export function GuideWorkbench({
   const iptv = useMemo(() => scopedChannels.filter((c) => c.kind === "iptv"), [scopedChannels]);
   const live = useMemo(() => iptv.filter((c) => c.enabled), [iptv]);
   const missing = useMemo(
-    () => live.filter((c) => (coverage?.get(c.id)?.programmes ?? 0) === 0),
+    () => live.filter((c) => !hasListings(coverage?.get(c.id))),
     [live, coverage],
   );
   const using = useMemo(
     () => (source ? iptv.filter((c) => usesGuide(c, source)) : []),
     [iptv, source],
   );
-  const has = (c: ChannelSummary) => (coverage?.get(c.id)?.programmes ?? 0) > 0;
+  const has = (c: ChannelSummary) => hasListings(coverage?.get(c.id));
   const needle = query.trim().toLowerCase();
   const matches = useMemo(() => {
     if (!needle) return null;
@@ -674,7 +675,7 @@ export function GuideWorkbench({
               {t("Select all")}
             </label>
           ) : null}
-          <ul className="max-h-80 min-w-0 space-y-1 overflow-x-hidden overflow-y-auto">
+          <ul className="min-w-0 space-y-1 overflow-x-hidden md:max-h-80 md:overflow-y-auto">
             {proposals.map((p) => {
               const c = byId.get(p.channelId);
               const on = accepted.has(p.channelId);
@@ -975,7 +976,7 @@ export function GuideMatchPanel({
   const [error, setError] = useState("");
   const [pick, setPick] = useState<GuideChannel | null>(null);
   const [busy, setBusy] = useState(false);
-  const listed = (coverage?.programmes ?? 0) > 0;
+  const listed = hasListings(coverage);
 
   useEffect(() => {
     const ctl = new AbortController();

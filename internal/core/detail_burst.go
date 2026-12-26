@@ -1,10 +1,9 @@
 package core
 
 import (
+	"log/slog"
 	"sync"
 	"time"
-
-	"log/slog"
 )
 
 // A person opens a handful of detail pages a minute. A library sync
@@ -29,21 +28,21 @@ type detailBurstState struct {
 	held  bool
 }
 
-type detailBursts struct {
+// DetailBurstTracker scopes the detail-read limiter to a playback runtime.
+// The zero value is ready to use.
+type DetailBurstTracker struct {
 	mu sync.Mutex
 	by map[detailBurstKey]*detailBurstState
 }
 
-var bursts detailBursts
-
 // DetailBurst records a detail read of key by this client and reports
 // whether the client is reading detail pages like a crawler. Repeat reads
 // of the same title do not count.
-func DetailBurst(userID int64, clientID string, key RatingKey) bool {
-	return bursts.note(time.Now(), userID, clientID, key)
+func (b *DetailBurstTracker) DetailBurst(userID int64, clientID string, key RatingKey) bool {
+	return b.note(time.Now(), userID, clientID, key)
 }
 
-func (b *detailBursts) note(now time.Time, userID int64, clientID string, key RatingKey) bool {
+func (b *DetailBurstTracker) note(now time.Time, userID int64, clientID string, key RatingKey) bool {
 	if clientID == "" {
 		return false
 	}

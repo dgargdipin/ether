@@ -203,7 +203,7 @@ func (c *Catalog) UpdateRuntime(ctx context.Context, key core.RatingKey, runtime
 	if key == 0 || sec <= 0 {
 		return nil
 	}
-	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>? AND manual_type='' AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, nil, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>? AND runtime_before_consensus_sec=0 AND manual_type='' AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
 	if err != nil {
 		return err
 	}
@@ -214,4 +214,47 @@ func (c *Catalog) UpdateRuntime(ctx context.Context, key core.RatingKey, runtime
 		c.writeGen.Add(1)
 	}
 	return nil
+}
+
+// UpdateReleaseConsensusRuntime saves both the effective length and the
+// original provider length. Provider refreshes keep the effective length.
+func (c *Catalog) UpdateReleaseConsensusRuntime(ctx context.Context, key core.RatingKey, runtime time.Duration) error {
+	sec := int64(runtime.Round(time.Second) / time.Second)
+	if key == 0 || sec <= 0 {
+		return nil
+	}
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, nil, `UPDATE catalog_titles
+SET runtime_before_consensus_sec=CASE WHEN runtime_before_consensus_sec>0 THEN runtime_before_consensus_sec ELSE runtime_sec END,
+    runtime_sec=?
+WHERE key=? AND runtime_sec>0 AND runtime_sec<>? AND manual_type=''
+AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		c.cacheMu.Lock()
+		delete(c.titleCache, key)
+		c.cacheMu.Unlock()
+		c.writeGen.Add(1)
+	}
+	return nil
+}
+
+// ReleaseConsensusRuntime reads provenance for one Availability detail panel.
+func (c *Catalog) ReleaseConsensusRuntime(ctx context.Context, key core.RatingKey) (effective, original time.Duration, err error) {
+	var actual, before int64
+	err = c.db.QueryRowContext(ctx, `SELECT runtime_sec,runtime_before_consensus_sec FROM catalog_titles
+WHERE key=? AND runtime_before_consensus_sec>0 AND manual_type=''
+AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, key).Scan(&actual, &before)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil
+	}
+	return time.Duration(actual) * time.Second, time.Duration(before) * time.Second, err
+}
+
+// SeriesReleaseYearConflict reports another show indexed under this release name and year.
+func (c *Catalog) SeriesReleaseYearConflict(ctx context.Context, show core.RatingKey, title string, year int) (bool, error) {
+	var found bool
+	err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_release_names rn JOIN catalog_titles t ON t.key=rn.key WHERE rn.name=? AND t.type=? AND t.year=? AND t.key<>?)`, releaseparse.NormalizeTitle(title), string(core.TypeShow), year, show).Scan(&found)
+	return found, err
 }

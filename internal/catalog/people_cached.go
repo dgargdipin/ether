@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
 // CachedCreditItems pages existing cached credit membership, including titles
@@ -52,12 +53,21 @@ func (c *Catalog) CachedCreditTitles(ctx context.Context, keys []core.RatingKey,
 		return nil, err
 	}
 	for _, title := range counts {
-		upcoming := cfg.ShowUpcomingMovies && title.Type == core.TypeMovie && !title.Released.IsZero() && title.Released.After(now)
-		if title.Adult || (!upcoming && !title.IsReleased(now)) || (!c.isTitleOrShowOwnerIncluded(title) && filter.Hidden(title)) || (!upcoming && (cfg.ReleaseMode == config.ModeDigital) && !homeReleaseVisible(title, now, cfg.HomeReleaseOffsetDays)) || (title.Type == core.TypeSeason && !listableSeason(title, now)) {
+		if !c.creditTitleVisible(ctx, title, cfg, now, filter) {
 			delete(titles, title.Key)
 		} else {
 			titles[title.Key] = *title
 		}
 	}
 	return titles, nil
+}
+
+// creditTitleVisible applies the captured release and catalogue policy to a
+// stored credit title. The caller applies the current list gate separately.
+func (c *Catalog) creditTitleVisible(ctx context.Context, title *core.Title, cfg config.Catalog, now time.Time, filter *libraryfilter.Filter) bool {
+	upcoming := cfg.ShowUpcomingMovies && title.Type == core.TypeMovie && !title.Released.IsZero() && title.Released.After(now)
+	return !title.Adult && (upcoming || title.IsReleased(now)) &&
+		(c.isTitleOrShowOwnerIncluded(title) || !filter.Hidden(ctx, title)) &&
+		(upcoming || cfg.ReleaseMode != config.ModeDigital || c.homeVisibleAt(ctx, title, now, cfg.HomeReleaseOffsetDays)) &&
+		(title.Type != core.TypeSeason || listableSeason(title, now))
 }

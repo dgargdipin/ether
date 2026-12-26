@@ -267,7 +267,7 @@ func TestPeopleNameIndexFollowsCredits(t *testing.T) {
 		}
 		cq, cargs := personCreditKeysSQL(7, []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeEpisode}, 10)
 		cplan := explainQueryPlan(t, db, cq, cargs...)
-		if !strings.Contains(cplan, "catalog_credits_person") || !strings.Contains(cplan, "SEARCH t USING INTEGER PRIMARY KEY") || strings.Contains(cplan, "SCAN cr") || strings.Contains(cplan, "SCAN t") {
+		if !strings.Contains(cplan, "catalog_person_title_rank_order") || strings.Contains(cplan, "SCAN r") {
 			t.Fatalf("PersonCreditKeys plan scanned instead of using indexes:\n%s", cplan)
 		}
 	}

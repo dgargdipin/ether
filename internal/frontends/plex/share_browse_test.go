@@ -10,7 +10,10 @@ import (
 )
 
 // sharePolicy is a viewer policy with a plex.tv share predicate.
-type sharePolicy struct{ tv core.Filter }
+type sharePolicy struct {
+	testListingDefaults
+	tv core.Filter
+}
 
 func (sharePolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized

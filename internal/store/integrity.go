@@ -8,6 +8,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // maxIntegrityFindings bounds what an integrity check keeps: one damaged
@@ -62,6 +65,12 @@ func QuickCheck(ctx context.Context, db *sql.DB) (Integrity, error) {
 	checkDB, closeCheck, err := integrityReader(ctx, db)
 	defer closeCheck()
 	var rows *sql.Rows
+	if wait, ok := ctx.Value(scanWaitKey{}).(func()); ok && checkDB != db && err == nil {
+		if id := upgradeThreadID(); id != 0 {
+			scanThreads.Store(id, wait)
+			defer scanThreads.Delete(id)
+		}
+	}
 	if err == nil {
 		rows, err = checkDB.QueryContext(ctx, `PRAGMA quick_check(`+fmt.Sprint(maxIntegrityFindings)+`)`)
 	}
@@ -110,6 +119,13 @@ func IsCorrupt(err error) bool {
 		strings.Contains(msg, "database corruption")
 }
 
+// IsSQLiteIndexCorrupt reports SQLite's extended error for an index entry
+// that does not match its table.
+func IsSQLiteIndexCorrupt(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CORRUPT_INDEX
+}
+
 // integrityReader leaves in-memory databases on their original connection:
 // there is no file to reopen. File readers use the same pinned SQLite driver
 // without the production pool's statement or virtual-table caches.
@@ -136,7 +152,7 @@ func integrityReaderDSN(path string) string {
 }
 
 func sqliteReadDSN(path, busyMillis string) string {
-	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "busy_timeout(" + busyMillis + ")"}}
+	q := url.Values{"mode": {"ro"}, "cache": {"private"}, "_pragma": {"query_only(1)", "busy_timeout(" + busyMillis + ")"}}
 	return sqliteFileURI(path) + "?" + q.Encode()
 }
 

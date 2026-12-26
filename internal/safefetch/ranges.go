@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// CloneRangeHTTPClient gives a parallel source enough idle capacity to retain
-// one HTTP/1 connection per worker between bounded read-ahead windows. The
+// CloneRangeHTTPClient caps each host's pool at the configured parallelism
+// and gives it idle capacity to retain connections between read-ahead windows. The
 // cloned pool belongs to the source and is closed with it; custom transports
 // retain their existing pooling policy. Guarded clients keep their routing
 // and address policy in the isolated pool.
@@ -44,6 +44,10 @@ func CloneRangeHTTPClient(client *http.Client, connections int) (*http.Client, f
 func cloneRangeTransport(tr *http.Transport, connections int) *http.Transport {
 	clone := tr.Clone()
 	clone.MaxIdleConnsPerHost = max(clone.MaxIdleConnsPerHost, connections)
+	if connections > 0 && (clone.MaxConnsPerHost == 0 || clone.MaxConnsPerHost > connections) {
+		// A worker can take an idle connection while its dial is still pending.
+		clone.MaxConnsPerHost = connections
+	}
 	clone.ForceAttemptHTTP2 = false
 	clone.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 	if clone.TLSClientConfig != nil {

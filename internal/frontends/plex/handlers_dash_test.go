@@ -312,6 +312,16 @@ func TestStartDASHFailures(t *testing.T) {
 	}
 }
 
+type dashStartOffsetPlayback struct {
+	*fakePlayback
+	sessionID string
+	offset    time.Duration
+}
+
+func (p *dashStartOffsetPlayback) NotePlaybackStartOffset(sessionID string, offset time.Duration) {
+	p.sessionID, p.offset = sessionID, offset
+}
+
 func TestStartDASHResumeHint(t *testing.T) {
 	headers := []string{
 		"X-Plex-Product", "Plex Web",
@@ -337,6 +347,8 @@ func TestStartDASHResumeHint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f, dt := dashFixture()
 			defer f.srv.Close()
+			playback := &dashStartOffsetPlayback{fakePlayback: f.playback}
+			f.srv.setPlayback(playback)
 			if !tc.videoCopy {
 				f.trans.decision = core.Decision{Kind: core.DecisionTranscode, VideoCopy: false, VideoCodec: "h264", AudioCopy: false, AudioCodec: "aac", Container: "fmp4"}
 			}
@@ -355,6 +367,13 @@ func TestStartDASHResumeHint(t *testing.T) {
 			}
 			if d.req.StartOffset != tc.wantOffset {
 				t.Fatalf("StartOffset = %v, want %v", d.req.StartOffset, tc.wantOffset)
+			}
+			binding, ok := f.srv.transcodes.get("web-1")
+			if !ok || playback.sessionID == "" || playback.sessionID != binding.playID {
+				t.Fatalf("startup offset recorded for source %q, want the bound DASH source", playback.sessionID)
+			}
+			if want := max(tc.wantOffset, tc.wantHint); playback.offset != want {
+				t.Fatalf("recorded startup offset = %v, want %v", playback.offset, want)
 			}
 		})
 	}

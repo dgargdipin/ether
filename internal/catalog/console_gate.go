@@ -145,6 +145,16 @@ func hasConsoleGate(f core.Filter) bool {
 }
 
 func (c *Catalog) consoleAvailabilityCacheKey(f core.Filter) string {
+	key := c.browseAvailabilityPolicyKey(f)
+	if directBrowseEvidence(f) || otherBrowseEvidence(f) {
+		key += "|evidence-gen:" + strconv.FormatUint(c.evidenceGen.Load(), 10)
+	}
+	return key
+}
+
+// browseAvailabilityPolicyKey identifies the policy that controls a result.
+// Evidence-dependent browse caches add their scoped membership key separately.
+func (c *Catalog) browseAvailabilityPolicyKey(f core.Filter) string {
 	key := c.evidencePolicy()
 	if hasConsoleGate(f) {
 		if gfFn := c.consoleGateFilter.Load(); gfFn != nil {

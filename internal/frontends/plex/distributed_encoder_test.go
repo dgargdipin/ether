@@ -278,3 +278,70 @@ func TestStandaloneHLSAttachesAdmittedReplaySource(t *testing.T) {
 		})
 	}
 }
+
+type standaloneInputLease struct {
+	core.EncoderInputLease
+	sealed bool
+}
+
+func (l *standaloneInputLease) SealInput() { l.sealed = true }
+
+type standaloneSourceRetirement struct{ core.SourceRetirement }
+
+type standaloneScopedPlayback struct {
+	*fakePlayback
+	source *standaloneSourceRetirement
+	lease  *standaloneInputLease
+}
+
+func (p *standaloneScopedPlayback) SourceRetirement(id string) (core.SourceRetirement, bool) {
+	_, ok := p.Session(id)
+	return p.source, ok
+}
+
+func (p *standaloneScopedPlayback) PrepareSurfaceSource(context.Context, *core.User, core.RatingKey, core.ClientCaps, string, bool) (*core.PlaySession, core.SourceRetirement, error) {
+	return nil, nil, core.ErrNotAvailable
+}
+
+func (p *standaloneScopedPlayback) RetireSource(string, core.SourceRetirement) error { return nil }
+
+func (p *standaloneScopedPlayback) ReserveEncoderInput(_ context.Context, id string, source core.SourceRetirement) (core.EncoderInputLease, error) {
+	if _, ok := p.Session(id); !ok || source != p.source {
+		return nil, core.ErrNotAvailable
+	}
+	return p.lease, nil
+}
+
+type standaloneFailingTranscoder struct{ *fakeTranscoder }
+
+func (*standaloneFailingTranscoder) StartHLS(context.Context, core.HLSRequest) (core.HLSSession, error) {
+	return nil, core.ErrNotAvailable
+}
+
+func TestStandalonePlexEncoderReservesInputLease(t *testing.T) {
+	f := newFixture()
+	t.Cleanup(func() { _ = f.srv.Close() })
+	const playID, releaseID = "opened-play", "release-a"
+	f.playback.sessions[playID] = &core.PlaySession{
+		ID: playID, Key: core.MovieKey(550),
+		Source:     &playedSource{id: releaseID, size: 100},
+		Resolution: &core.Resolution{Release: core.Release{ID: releaseID}},
+	}
+	playback := &standaloneScopedPlayback{fakePlayback: f.playback, source: &standaloneSourceRetirement{}, lease: &standaloneInputLease{}}
+	f.srv.d.Playback = playback
+	req := core.HLSRequest{SessionID: "local-hls", InputURL: playback.InputURL(playID), ReleaseID: releaseID}
+	session, err := f.srv.startPlexHLS(t.Context(), nil, playID, req.SessionID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.(*fakeHLS).req.InputLease != playback.lease || playback.lease.sealed {
+		t.Fatal("encoder did not receive the open lease for its playback source")
+	}
+
+	playback.lease = &standaloneInputLease{}
+	f.srv.d.Transcoder = &standaloneFailingTranscoder{newFakeTranscoder(core.Decision{})}
+	_, err = f.srv.startPlexHLS(t.Context(), nil, playID, req.SessionID, req)
+	if !errors.Is(err, core.ErrNotAvailable) || !playback.lease.sealed {
+		t.Fatalf("failed encoder start should seal its input lease, got %v", err)
+	}
+}

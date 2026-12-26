@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -30,37 +31,36 @@ func (s *Service) NamedFacetIDs(ctx context.Context, viewer *core.Viewer, _ core
 	if err != nil {
 		return nil, err
 	}
-	// Facet identifiers require current membership and policy facts, not a
-	// title's credits, trailers or alternate names.
-	facts := core.FactGenres
-	if kind == "studio" {
-		facts = core.FactStudios
-	}
+	// Scalar detail reads usually request both sets of names. Keep separate
+	// page-prefetch entries, but share one current membership proof and fact
+	// read for the scalar requests.
 	loaded, err := reqmemo.Do(ctx, namedFacetMemoKey(s, active.ID, key, kind), func() (namedFacetTitle, error) {
-		var title *core.Title
-		rows, err := s.visibilityRows(ctx, active, []core.RatingKey{key}, facts)
-		if err != nil {
-			return namedFacetTitle{}, err
-		}
-		if rows != nil {
-			if row, ok := rows[key]; ok {
-				title = &row
+		return reqmemo.Do(ctx, namedFacetMemoKey(s, active.ID, key, ""), func() (namedFacetTitle, error) {
+			var title *core.Title
+			rows, err := s.visibilityRows(ctx, active, []core.RatingKey{key}, core.FactGenres|core.FactStudios)
+			if err != nil {
+				return namedFacetTitle{}, err
 			}
-			if title == nil || title.Key != key || !s.visible(ctx, active, title) {
-				err = core.ErrNotFound
+			if rows != nil {
+				if row, ok := rows[key]; ok {
+					title = &row
+				}
+				if title == nil || title.Key != key || !s.visible(ctx, active, title) {
+					err = core.ErrNotFound
+				}
+			} else if s.d.CachedGet != nil {
+				title, err = s.d.CachedGet(ctx, key)
+				if err == nil && (title == nil || title.Key != key || !s.visible(ctx, active, title)) {
+					err = core.ErrNotFound
+				}
+			} else {
+				title, err = s.item(ctx, active, key)
 			}
-		} else if s.d.CachedGet != nil {
-			title, err = s.d.CachedGet(ctx, key)
-			if err == nil && (title == nil || title.Key != key || !s.visible(ctx, active, title)) {
-				err = core.ErrNotFound
+			if err != nil {
+				return namedFacetTitle{}, err
 			}
-		} else {
-			title, err = s.item(ctx, active, key)
-		}
-		if err != nil {
-			return namedFacetTitle{}, err
-		}
-		return namedFacetTitle{title}, nil
+			return namedFacetTitle{title}, nil
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -122,6 +122,12 @@ func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer
 		return err
 	}
 	rows, err := s.visibilityRows(ctx, active, keys, facts)
+	_, scoped := core.LibraryVisibilityScope(ctx)
+	storedEpisodes := !scoped && core.PublishedAvailability(ctx) &&
+		!slices.ContainsFunc(keys, func(key core.RatingKey) bool { return key.Kind() != core.KindEpisode || key.Allocated() })
+	if err == nil && rows == nil && storedEpisodes {
+		rows, err = s.policyRows(ctx, active, keys, facts, s.d.ArtworkRows)
+	}
 	if err != nil {
 		return err
 	}
@@ -151,7 +157,13 @@ func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer
 			}
 		}
 		if len(parentKeys) > 0 {
-			parents, err := s.d.CachedGetMany(ctx, parentKeys)
+			var parents map[core.RatingKey]core.Title
+			if storedEpisodes {
+				parents, err = s.visibilityRows(ctx, active, parentKeys, core.VisibilityFacts)
+			}
+			if err == nil && parents == nil {
+				parents, err = s.d.CachedGetMany(ctx, parentKeys)
+			}
 			if err != nil {
 				return err
 			}
@@ -168,6 +180,7 @@ func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer
 	}
 	members := s.sectionOrFilterAllowedBatchWithParents(ctx, active, titles, s.d.Visibility.SectionFor, readParents)
 	admitted := make(map[core.RatingKey]core.Title, len(titles))
+	ctx = visibility.PrepareLocalMovies(ctx, active, titles)
 	for _, title := range visibility.Available(ctx, active, titles) {
 		if members[title.Key] && visibility.Playable(ctx, active, &title) {
 			admitted[title.Key] = title

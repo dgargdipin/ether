@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,15 @@ import (
 )
 
 func init() {
+	store.Register("collections", 35, `ALTER TABLE collections_specs ADD COLUMN partial_build INTEGER NOT NULL DEFAULT 0;`)
+	// members_plain is 1 when every stored member is a shared catalogue
+	// title (no per-viewer unshared picks, no plugin items), 0 when not,
+	// and -1 until a build or the maintenance backfill records it.
+	store.Register("collections", 37, `ALTER TABLE collections_specs ADD COLUMN members_plain INTEGER NOT NULL DEFAULT -1;`)
+	store.Register("collections", 34, `CREATE INDEX collections_specs_owner ON collections_specs(owner_user_id);`)
+	store.Register("collections_studio_order", 1, `CREATE INDEX collections_specs_studio_order ON collections_specs(builtin,id);`)
+	store.Register("collections_studio_order", 2, `CREATE INDEX collections_specs_snapshot_order ON collections_specs(builtin DESC,id);`)
+	store.RegisterAfter("collections_studio_order", "collections")
 	libraryfilter.RegisterMediaTypeMigration("collections", 9, "collections_specs", "spec_json", "id")
 	// Profile membership checks seek one title within a collection, independent of its size.
 	store.Register("collections", 8, `CREATE INDEX collections_members_profile_lookup ON collections_members(spec_id,key,shared);`)
@@ -98,19 +108,21 @@ const builtinBase int64 = 900_000
 
 // specRow is one persisted collection.
 type specRow struct {
-	id        int64
-	slug      string
-	builtin   bool
-	owner     int64
-	spec      core.CollectionSpec
-	rawSpec   string
-	createdAt time.Time
-	updatedAt time.Time
-	lastBuilt time.Time
-	itemCount int
-	warnings  []string
-	buildHash string
-	changedAt time.Time // last build whose members differed from the one before
+	id           int64
+	slug         string
+	builtin      bool
+	owner        int64
+	spec         core.CollectionSpec
+	rawSpec      string
+	createdAt    time.Time
+	updatedAt    time.Time
+	lastBuilt    time.Time
+	itemCount    int
+	warnings     []string
+	partialBuild bool
+	buildHash    string
+	changedAt    time.Time // last build whose members differed from the one before
+	membersPlain int       // members_plain: 1 yes, 0 no, -1 not yet recorded
 }
 
 func (r *specRow) key() core.RatingKey { return core.SmartKey(r.id) }
@@ -155,15 +167,17 @@ func (r *specRow) view() core.CollectionSpec {
 	return s
 }
 
-const specCols = `id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at`
+const specColsBeforePartialBuild = `id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at`
+const specColsBeforeMembersPlain = specColsBeforePartialBuild + `,partial_build`
+const specCols = specColsBeforeMembersPlain + `,members_plain`
 
 func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, error) {
 	var r specRow
-	var builtin int
+	var builtin, partial int
 	var specJSON, warnJSON string
 	var created, updated, built, changed int64
 	dest := []any{&r.id, &r.slug, &builtin, &r.owner, &specJSON, &created, &updated, &built,
-		&r.itemCount, &warnJSON, &r.buildHash, &changed}
+		&r.itemCount, &warnJSON, &r.buildHash, &changed, &partial, &r.membersPlain}
 	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}
@@ -172,6 +186,7 @@ func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, er
 	}
 	r.rawSpec = specJSON
 	r.builtin = builtin != 0
+	r.partialBuild = partial != 0
 	r.createdAt = unixStamp(created)
 	r.updatedAt = unixStamp(updated)
 	r.lastBuilt = unixStamp(built)
@@ -236,6 +251,11 @@ func (s *Service) loadRows(ctx context.Context) ([]*specRow, error) {
 }
 
 func (s *Service) forgetRowMemo(ctx context.Context) {
+	if ctx.Value(scanBuildKey{}) == nil {
+		s.mu.Lock()
+		s.scan.resetLocked()
+		s.mu.Unlock()
+	}
 	reqmemo.Forget(ctx, fmt.Sprintf("ether-row-specs:%p", s))
 	reqmemo.Forget(ctx, fmt.Sprintf("collections-rows:%p", s))
 	reqmemo.ForgetPrefix(ctx, fmt.Sprintf("collections-name-candidates:%p:", s))
@@ -257,14 +277,25 @@ func (s *Service) loadNameCandidates(ctx context.Context, foldedName string) ([]
 		pattern.WriteRune(r)
 	}
 	pattern.WriteByte('%')
-	name := "CASE WHEN json_valid(spec_json) THEN COALESCE(json_extract(spec_json, '$.name'),'') ELSE '' END"
+	name := collectionSearchName("spec_json")
 	unicodeName := "(" + name + ") GLOB '*[^ -~]*'"
 	if store.DialectOf(s.db) == store.Postgres {
 		name = "COALESCE(spec_json::jsonb->>'name','') COLLATE \"C\""
 		unicodeName = "(" + name + ") ~ '[^ -~]'"
 	}
 	rows, err := reqmemo.Do(ctx, fmt.Sprintf("collections-name-candidates:%p:%s", s, foldedName), func() ([]*specRow, error) {
-		return s.readSpecRows(ctx, " WHERE ("+unicodeName+" OR LOWER("+name+") LIKE ?)", pattern.String())
+		predicate := " WHERE (" + unicodeName + " OR LOWER(" + name + ") LIKE ?)"
+		if store.DialectOf(s.db) == store.SQLite && s.nameIndexReady(ctx) {
+			predicate = " WHERE (" + collectionSearchNonASCII("spec_json") + " OR LOWER(" + name + ") LIKE ?)"
+			// The first folded letter/digit starts either the whole folded
+			// name or one of its words. An ASCII FTS token starts there too.
+			// Keep all other names eligible for the existing Go scorer.
+			predicate += ` AND id IN (
+				SELECT rowid FROM collections_search_ascii WHERE collections_search_ascii MATCH ?
+				UNION ALL SELECT id FROM collections_specs WHERE ` + collectionSearchNonASCII("spec_json") + ")"
+			return s.readSpecRows(ctx, predicate, pattern.String(), `"`+foldedName[:1]+`"*`)
+		}
+		return s.readSpecRows(ctx, predicate, pattern.String())
 	})
 	return append([]*specRow(nil), rows...), err
 }
@@ -365,7 +396,29 @@ func (s *Service) rowByID(ctx context.Context, id string) (*specRow, error) {
 
 // rowsByIDs reads multiple spec rows by integer ID in one query per chunk.
 func (s *Service) rowsByIDs(ctx context.Context, ids []int64) (map[int64]*specRow, error) {
-	return s.readRowsByIDs(ctx, ids, false)
+	if !reqmemo.PageSnapshot(ctx) || len(ids) == 0 {
+		return s.readRowsByIDs(ctx, ids, false)
+	}
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	// Membership and card checks on the same page can read the same specs.
+	// Share only the specs, and run each check's own admission on them.
+	return reqmemo.Do(ctx, fmt.Sprintf("collections:specs:%p:%v", s, ids), func() (map[int64]*specRow, error) {
+		return s.readRowsByIDs(ctx, ids, false)
+	})
+}
+
+// collectionIDSet binds collection IDs as one relational set on both stores.
+func collectionIDSet(db *sql.DB, ids []int64) (source, encoded string, err error) {
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return "", "", err
+	}
+	if store.DialectOf(db) == store.Postgres {
+		return "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))", string(raw), nil
+	}
+	return "SELECT value FROM json_each(?)", string(raw), nil
 }
 
 func (s *Service) readRowsByIDs(ctx context.Context, ids []int64, skipUnreadable bool) (map[int64]*specRow, error) {
@@ -373,36 +426,37 @@ func (s *Service) readRowsByIDs(ctx context.Context, ids []int64, skipUnreadable
 	if len(ids) == 0 {
 		return out, nil
 	}
-	unique := make([]any, 0, len(ids))
-	seen := make(map[int64]bool, len(ids))
-	for _, id := range ids {
-		if !seen[id] {
-			seen[id] = true
-			unique = append(unique, id)
-		}
+	source, encoded, err := collectionIDSet(s.db, ids)
+	if err != nil {
+		return nil, err
 	}
-	for chunk := range store.Chunks(unique, 400) {
-		rows, err := s.db.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs WHERE id IN (`+store.Placeholders(len(chunk))+`)`, chunk...)
+	query := `SELECT ` + specCols + ` FROM collections_specs WHERE id IN (` + source + `)`
+	if store.DialectOf(s.db) == store.Postgres {
+		// PostgreSQL cannot see the set's size and hashes the whole table
+		// against it. Probe each requested ID through the primary key.
+		query = `SELECT spec.* FROM (` + source + `) AS requested(id)
+			CROSS JOIN LATERAL (SELECT ` + specCols + ` FROM collections_specs WHERE id=requested.id OFFSET 0) AS spec`
+	}
+	rows, err := s.db.QueryContext(ctx, query, encoded)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		r, err := scanSpecRow(rows)
 		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			r, err := scanSpecRow(rows)
-			if err != nil {
-				if skipUnreadable && r != nil {
-					s.log.Warn("collections: skipping unreadable collection", "err", err)
-					continue
-				}
-				rows.Close()
-				return nil, err
+			if skipUnreadable && r != nil {
+				s.log.Warn("collections: skipping unreadable collection", "err", err)
+				continue
 			}
-			out[r.id] = r
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+			rows.Close()
 			return nil, err
 		}
+		out[r.id] = r
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -457,16 +511,20 @@ func specJSON(sp core.CollectionSpec) (string, error) {
 }
 
 func (s *Service) insertRow(ctx context.Context, sp core.CollectionSpec, owner int64) (*specRow, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var id int64
+	err := store.RetryPostgresDeadlock(ctx, func(ctx context.Context) error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		id, err = s.insertSpecTx(ctx, tx, sp, owner)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	id, err := s.insertSpecTx(ctx, tx, sp, owner)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	s.forgetRowMemo(ctx)
@@ -497,16 +555,28 @@ func (s *Service) updateRow(ctx context.Context, id int64, sp core.CollectionSpe
 }
 
 func (s *Service) updateRowWarnings(ctx context.Context, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool) error {
-	if err := s.writeSpecUpdateOn(ctx, s.db, id, sp, keepBuild, warnings, setWarnings, nil); err != nil {
+	if err := s.writeSpecUpdate(ctx, id, sp, keepBuild, warnings, setWarnings, nil); err != nil {
 		return err
 	}
 	s.forgetRowMemo(ctx)
 	return nil
 }
 
-func (s *Service) writeSpecUpdateOn(ctx context.Context, db interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool, expected *specRow) error {
+func (s *Service) writeSpecUpdate(ctx context.Context, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool, expected *specRow) error {
+	return store.RetryPostgresDeadlock(ctx, func(ctx context.Context) error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := s.writeSpecUpdateOn(ctx, tx, id, sp, keepBuild, warnings, setWarnings, expected); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func (s *Service) writeSpecUpdateOn(ctx context.Context, tx *sql.Tx, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool, expected *specRow) error {
 	js, err := specJSON(sp)
 	if err != nil {
 		return err
@@ -533,7 +603,17 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, db interface {
 		q += ` AND spec_json=?`
 		args = append(args, expected.rawSpec)
 	}
-	res, err := db.ExecContext(ctx, q, args...)
+	var previousJSON string
+	var owner, builtin int
+	dialect := store.DialectOf(s.db)
+	previousQuery := "SELECT spec_json,owner_user_id,builtin FROM collections_specs WHERE id=?"
+	if dialect == store.Postgres {
+		previousQuery += " FOR UPDATE"
+	}
+	if err := tx.QueryRowContext(ctx, previousQuery, id).Scan(&previousJSON, &owner, &builtin); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -542,6 +622,18 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, db interface {
 			return conflictError{errors.New("the collection changed during the update")}
 		}
 		return core.ErrNotFound
+	}
+	var previous struct{ Name string }
+	_ = json.Unmarshal([]byte(previousJSON), &previous)
+	if owner == 0 && builtin == 0 && previous.Name != sp.Name {
+		prior, err := readPluginShelfMembers(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		keys := changedPluginShelfMembers(prior, nil, nil)
+		if len(keys) > 0 {
+			return store.MaintainPluginShelves(ctx, tx, dialect, keys...)
+		}
 	}
 	return nil
 }
@@ -583,6 +675,10 @@ func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages 
 		return err
 	}
 	defer tx.Rollback()
+	prior, err := readPluginShelfMembers(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	query := `DELETE FROM collections_specs WHERE id=? AND builtin=0`
 	args := []any{id}
 	if expected != nil {
@@ -612,6 +708,9 @@ func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages 
 			return err
 		}
 	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), changedPluginShelfMembers(prior, nil, nil)...); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -619,11 +718,35 @@ var errIncompleteBuild = upstreamError{core.ErrSourceUnavailable}
 
 // saveBuild persists a build's members and report.
 func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time) (time.Time, error) {
-	changedAt, _, err := s.saveBuildWithRefs(ctx, id, expected, resolved, keys, unshared, itemCount, warnings, hash, at, false)
+	changedAt, _, err := s.saveBuildWithRefs(ctx, id, expected, resolved, keys, unshared, itemCount, warnings, hash, at, false, false, memberSave{})
 	return changedAt, err
 }
 
-func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time, incomplete bool) (time.Time, []string, error) {
+// memberSave is what a build stores for its deltas (delta.go): each
+// member's sort key, and the change journal position the build read the
+// catalogue at (0: the build cannot be kept by deltas).
+type memberSave struct {
+	sortKeys    map[core.RatingKey]string
+	changeEpoch int64
+	changePos   int64
+}
+
+// An empty evaluation has no member rows, identities, promotions or journal
+// position to publish. Verify the saved report and rows in one read before
+// treating the deadline as checked without advancing the persisted build.
+func (s *Service) storedEmptyBuildMatches(ctx context.Context, row *specRow, warnings []string) bool {
+	var same bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM collections_specs s
+		WHERE s.id=? AND s.spec_json=? AND s.last_built_at=? AND s.changed_at=? AND s.build_hash=?
+		  AND s.item_count=0 AND s.warnings_json=? AND s.partial_build=0 AND s.members_plain=1
+		  AND s.change_epoch=0 AND s.change_pos=0 AND s.member_count=0 AND s.change_spec=?
+		  AND NOT EXISTS(SELECT 1 FROM collections_members m WHERE m.spec_id=s.id)
+		  AND NOT EXISTS(SELECT 1 FROM collections_plugin_members p WHERE p.spec_id=s.id))`,
+		row.id, row.rawSpec, row.lastBuilt.Unix(), row.changedAt.Unix(), row.buildHash, jsonStrings(warnings), specDigest(row.rawSpec)).Scan(&same)
+	return err == nil && same
+}
+
+func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time, incomplete, partial bool, save memberSave) (time.Time, []string, error) {
 	wj, _ := json.Marshal(warnings)
 	if warnings == nil {
 		wj = []byte("[]")
@@ -638,122 +761,77 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 			}
 		}
 	}
-	type prevMember struct {
-		key    int64
-		shared int
-	}
-	var preHash string
-	var preLoaded bool
-	var preMembers map[int]prevMember
-	if err := s.db.QueryRowContext(ctx, `SELECT build_hash FROM collections_specs WHERE id=? AND spec_json=?`, id, expected).Scan(&preHash); err == nil && preHash != "" && preHash != hash {
-		// Preload current membership on a read connection before acquiring the
-		// single SQLite writer so changed builds only write modified positions.
-		if rows, qerr := s.db.QueryContext(ctx, `SELECT pos,key,shared FROM collections_members WHERE spec_id=?`, id); qerr == nil {
-			preMembers = make(map[int]prevMember)
-			for rows.Next() {
-				var pos int
-				var pm prevMember
-				if rows.Scan(&pos, &pm.key, &pm.shared) == nil {
-					preMembers[pos] = pm
-				}
-			}
-			if rows.Err() == nil {
-				preLoaded = true
-			}
-			rows.Close()
-		}
-	}
-	releaseBG, err := store.BackgroundWrite(ctx, s.db)
-	if err != nil {
-		return time.Time{}, nil, err
-	}
-	defer releaseBG()
 	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return time.Time{}, nil, err
 	}
 	defer finish()
-	var existingHash string
-	var existingChangedAt int64
-	checkQ := `SELECT build_hash, changed_at FROM collections_specs WHERE id=? AND spec_json=?`
-	if incomplete {
-		checkQ += ` AND last_built_at=0`
-	}
-	if err := tx.QueryRowContext(ctx, checkQ, id, expected).Scan(&existingHash, &existingChangedAt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			if incomplete {
-				return time.Time{}, nil, errIncompleteBuild
-			}
-			return time.Time{}, nil, errBuildSuperseded
-		}
-		return time.Time{}, nil, err
-	}
-	// Fast path: unchanged membership & spec with no plugin pick side-effects.
-	// Avoid rewriting thousands of identical collections_members rows under
-	// the single SQLite writer lock.
-	if existingHash != "" && existingHash == hash && resolved == expected && len(pluginIDs) == 0 && !incomplete {
-		var changedAt int64
-		if err := tx.QueryRowContext(ctx, `UPDATE collections_specs SET last_built_at=?, item_count=?, warnings_json=? WHERE id=? RETURNING changed_at`,
-			at.Unix(), itemCount, string(wj), id).Scan(&changedAt); err != nil {
-			return time.Time{}, nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return time.Time{}, nil, err
-		}
-		s.forgetRowMemo(ctx)
-		return unixStamp(changedAt), nil, nil
-	}
+	q := `UPDATE collections_specs SET build_hash=build_hash`
+	var args []any
 	if resolved != expected {
-		q := `UPDATE collections_specs SET ` + specDocumentColumns + ` WHERE id=? AND spec_json=?`
-		args := specDocumentArgs(resolved)
-		if incomplete {
-			q += ` AND last_built_at=0`
-		}
-		result, err := tx.ExecContext(ctx, q, append(args, id, expected)...)
-		if err != nil {
-			return time.Time{}, nil, err
-		}
-		if n, err := result.RowsAffected(); err != nil {
-			return time.Time{}, nil, err
-		} else if n != 1 {
-			if incomplete {
-				return time.Time{}, nil, errIncompleteBuild
-			}
-			return time.Time{}, nil, errBuildSuperseded
-		}
+		q = `UPDATE collections_specs SET ` + specDocumentColumns
+		args = specDocumentArgs(resolved)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND (pos<0 OR pos>=?)`, id, len(keys)); err != nil {
+	q += ` WHERE id=? AND spec_json=?`
+	if incomplete || partial {
+		// The row can acquire a build after it was read, including on another
+		// node. Check before changing the spec, member rows or report.
+		q += ` AND last_built_at=0`
+	}
+	result, err := tx.ExecContext(ctx, q, append(args, id, expected)...)
+	if err != nil {
 		return time.Time{}, nil, err
 	}
-	useDiff := preLoaded && existingHash == preHash
-	type memberRow struct {
-		pos    int
-		key    int64
-		shared int
-	}
-	const memberBatch = 50
-	pending := make([]memberRow, 0, memberBatch)
-	flushMembers := func() error {
-		if len(pending) == 0 {
-			return nil
+	if n, err := result.RowsAffected(); err != nil {
+		return time.Time{}, nil, err
+	} else if n != 1 {
+		if incomplete || partial {
+			return time.Time{}, nil, errIncompleteBuild
 		}
-		var sb strings.Builder
-		sb.WriteString(`INSERT INTO collections_members(spec_id,pos,key,shared) VALUES `)
-		args := make([]any, 0, len(pending)*4)
-		for idx, m := range pending {
-			if idx > 0 {
-				sb.WriteByte(',')
+		return time.Time{}, nil, errBuildSuperseded
+	}
+	old, err := readMemberRows(ctx, tx, id)
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	// Members that keep their order keep their rows; the rest are placed
+	// between them (member_positions.go).
+	plan := planMembers(old, keys, unshared, save.sortKeys)
+	report := buildReport{
+		hash: hash, at: at, itemCount: itemCount, warnings: wj,
+		partial: partial, membersPlain: plainMembers(keys, unshared),
+		changeEpoch: save.changeEpoch, changePos: save.changePos,
+		memberCount: len(keys), changeSpec: specDigest(resolved),
+	}
+	if plan.empty() && expected == resolved && len(pluginIDs) == 0 {
+		var plugin bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM collections_plugin_members WHERE spec_id=?)`, id).Scan(&plugin); err != nil {
+			return time.Time{}, nil, err
+		}
+		if !plugin {
+			// A refresh that found the same titles in the same order rewrites
+			// nothing but the build report below.
+			return s.finishBuild(ctx, tx, id, report, nil, nil)
+		}
+	}
+	prior, err := readPluginShelfMembers(ctx, tx, id)
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	changed := changedPluginShelfMembers(prior, keys, unshared)
+	if expected != resolved {
+		// Spec edits can change the share label of unchanged picks.
+		for _, key := range keys {
+			if key.IsPluginKey() {
+				changed = append(changed, key)
 			}
-			sb.WriteString(`(?,?,?,?)`)
-			args = append(args, id, m.pos, m.key, m.shared)
 		}
-		sb.WriteString(` ON CONFLICT(spec_id,pos) DO UPDATE SET key=excluded.key,shared=excluded.shared WHERE collections_members.key<>excluded.key OR collections_members.shared<>excluded.shared`)
-		_, err := tx.ExecContext(ctx, sb.String(), args...)
-		pending = pending[:0]
-		return err
 	}
-	// Keep identical positions intact. Deleting and reinserting them would
-	// invalidate every policy snapshot on each scheduled refresh.
+	// Unchanged rows are not rewritten: rewriting them would invalidate
+	// every policy snapshot on each scheduled refresh.
+	if err := s.applyMemberPlan(ctx, tx, id, plan); err != nil {
+		return time.Time{}, nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_plugin_members WHERE spec_id=?`, id); err != nil {
 		return time.Time{}, nil, err
 	}
@@ -765,17 +843,6 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	}
 	for i, k := range keys {
 		shared := store.BoolInt(!unshared[k])
-		kv := int64(k)
-		if !useDiff {
-			pending = append(pending, memberRow{pos: i, key: kv, shared: shared})
-		} else if pm, ok := preMembers[i]; !ok || pm.key != kv || pm.shared != shared {
-			pending = append(pending, memberRow{pos: i, key: kv, shared: shared})
-		}
-		if len(pending) >= memberBatch {
-			if err := flushMembers(); err != nil {
-				return time.Time{}, nil, err
-			}
-		}
 		if pid, ok := pluginIDs[k]; ok {
 			ref := string(pid.ItemRef)
 			token := ref
@@ -798,13 +865,10 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 			itemRefs[i] = token
 			if _, err := tx.ExecContext(ctx, `INSERT INTO collections_plugin_members
 				(spec_id,pos,shared,plugin_id,kind_key,item_ref,token,part_pos,part_title) VALUES(?,?,?,?,?,?,?,?,?)`,
-				id, i, shared, pid.PluginID, pid.KindKey, ref, token, partPos, strings.ToLower(pid.PartTitle)); err != nil {
+				id, plan.positions[i], shared, pid.PluginID, pid.KindKey, ref, token, partPos, strings.ToLower(pid.PartTitle)); err != nil {
 				return time.Time{}, nil, err
 			}
 		}
-	}
-	if err := flushMembers(); err != nil {
-		return time.Time{}, nil, err
 	}
 	if len(partPositions) > 0 {
 		if _, err := tx.ExecContext(ctx, `WITH ranked AS (
@@ -820,10 +884,36 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 			return time.Time{}, nil, err
 		}
 	}
+	return s.finishBuild(ctx, tx, id, report, changed, itemRefs)
+}
+
+// buildReport is the build report a build stores with its members.
+type buildReport struct {
+	hash         string
+	at           time.Time
+	itemCount    int
+	warnings     []byte
+	partial      bool
+	membersPlain bool
+	changeEpoch  int64
+	changePos    int64
+	memberCount  int
+	// changeSpec names the spec the build evaluated (specDigest): a delta
+	// applies only to a build of the spec as it stands.
+	changeSpec string
+}
+
+// finishBuild records the build report and commits a build's transaction.
+func (s *Service) finishBuild(ctx context.Context, tx *sql.Tx, id int64, r buildReport, changed []core.RatingKey, itemRefs []string) (time.Time, []string, error) {
 	var changedAt int64
 	if err := tx.QueryRowContext(ctx, `UPDATE collections_specs SET changed_at=CASE WHEN build_hash<>? THEN ? ELSE changed_at END,
-		last_built_at=?, item_count=?, warnings_json=?, build_hash=? WHERE id=? RETURNING changed_at`,
-		hash, at.Unix(), at.Unix(), itemCount, string(wj), hash, id).Scan(&changedAt); err != nil {
+		last_built_at=?, item_count=?, warnings_json=?, build_hash=?, partial_build=?, members_plain=?,
+		change_epoch=?, change_pos=?, member_count=?, change_spec=? WHERE id=? RETURNING changed_at`,
+		r.hash, r.at.Unix(), r.at.Unix(), r.itemCount, string(r.warnings), r.hash, store.BoolInt(r.partial), store.BoolInt(r.membersPlain),
+		r.changeEpoch, r.changePos, r.memberCount, r.changeSpec, id).Scan(&changedAt); err != nil {
+		return time.Time{}, nil, err
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), changed...); err != nil {
 		return time.Time{}, nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -896,42 +986,32 @@ func (s *Service) loadMembersManyWithRefs(ctx context.Context, ids []int64) (map
 	if len(ids) == 0 {
 		return keysByID, refsByID, unsharedByID, nil
 	}
-	uniq := make([]int64, 0, len(ids))
-	seen := make(map[int64]struct{}, len(ids))
-	for _, id := range ids {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		uniq = append(uniq, id)
+	source, encoded, err := collectionIDSet(s.db, ids)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	var allRows []storedMemberRow
-	for chunk := range store.Chunks(uniq, 500) {
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		query := fmt.Sprintf(`SELECT m.spec_id,m.key,m.shared,COALESCE(p.token,'') FROM collections_members m LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos WHERE m.spec_id IN (%s) ORDER BY m.spec_id,m.pos`, store.Placeholders(len(chunk)))
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		for rows.Next() {
-			var specID, k int64
-			var shared int
-			var itemRef string
-			if err := rows.Scan(&specID, &k, &shared, &itemRef); err != nil {
-				rows.Close()
-				return nil, nil, nil, err
-			}
-			allRows = append(allRows, storedMemberRow{specID: specID, key: core.RatingKey(k), shared: shared, itemRef: itemRef})
-		}
-		if err := rows.Err(); err != nil {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.spec_id,m.key,m.shared,COALESCE(p.token,'')
+		FROM collections_members m LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos
+		WHERE m.spec_id IN (`+source+`) ORDER BY m.spec_id,m.pos`, encoded)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var specID, k int64
+		var shared int
+		var itemRef string
+		if err := rows.Scan(&specID, &k, &shared, &itemRef); err != nil {
 			rows.Close()
 			return nil, nil, nil, err
 		}
-		rows.Close()
+		allRows = append(allRows, storedMemberRow{specID: specID, key: core.RatingKey(k), shared: shared, itemRef: itemRef})
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, nil, err
+	}
+	rows.Close()
 	resolved, err := s.resolveStoredMemberRows(ctx, allRows)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1061,4 +1141,10 @@ func (s *Service) clearStoredMembersTx(ctx context.Context, tx *sql.Tx, id int64
 		return writer.ReplaceCollectionPicksTx(ctx, tx, id, nil)
 	}
 	return nil
+}
+
+// nameIndexReady says the upgrade has indexed every collection name.
+func (s *Service) nameIndexReady(ctx context.Context) bool {
+	ready, err := store.Applied(ctx, s.db, collectionSearchNamesBackfill, 1)
+	return err == nil && ready
 }

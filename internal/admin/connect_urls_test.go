@@ -9,12 +9,12 @@ import (
 )
 
 func TestConsoleConnectURLsReplaceContainerAddress(t *testing.T) {
-	r := httptestRequest("192.168.68.66:38034")
+	r := httptestRequest("192.168.1.66:38034")
 	got := consoleConnectURLs(r, "jellyfin", []string{
 		"http://172.22.0.2:8096",
 		"http://172.22.0.2:38034/jellyfin",
 	}, config.Config{}, nil)
-	if len(got) != 1 || got[0] != "http://192.168.68.66:38034/jellyfin" {
+	if len(got) != 1 || got[0] != "http://192.168.1.66:38034/jellyfin" {
 		t.Fatalf("connect URLs = %#v", got)
 	}
 }
@@ -29,24 +29,24 @@ func TestConsoleConnectURLsPreferDedicatedListenerOverSharedPort(t *testing.T) {
 	}{
 		{
 			id:         "jellyfin",
-			console:    "192.168.68.65:32550",
-			urls:       []string{"http://192.168.68.65:32550/jellyfin", "http://192.168.68.65:8096"},
-			wantFirst:  "http://192.168.68.65:8096",
-			wantSecond: "http://192.168.68.65:32550/jellyfin",
+			console:    "192.168.1.65:32550",
+			urls:       []string{"http://192.168.1.65:32550/jellyfin", "http://192.168.1.65:8096"},
+			wantFirst:  "http://192.168.1.65:8096",
+			wantSecond: "http://192.168.1.65:32550/jellyfin",
 		},
 		{
 			id:         "emby",
-			console:    "192.168.68.65:32550",
-			urls:       []string{"http://192.168.68.65:32550/emby", "http://192.168.68.65:8097"},
-			wantFirst:  "http://192.168.68.65:8097",
-			wantSecond: "http://192.168.68.65:32550/emby",
+			console:    "192.168.1.65:32550",
+			urls:       []string{"http://192.168.1.65:32550/emby", "http://192.168.1.65:8097"},
+			wantFirst:  "http://192.168.1.65:8097",
+			wantSecond: "http://192.168.1.65:32550/emby",
 		},
 		{
 			id:         "silo",
-			console:    "10.0.0.43:32450",
-			urls:       []string{"http://10.0.0.43:8090", "http://10.0.0.43:32450/silo"},
-			wantFirst:  "http://10.0.0.43:8090",
-			wantSecond: "http://10.0.0.43:32450/silo",
+			console:    "10.20.30.40:32450",
+			urls:       []string{"http://10.20.30.40:8090", "http://10.20.30.40:32450/silo"},
+			wantFirst:  "http://10.20.30.40:8090",
+			wantSecond: "http://10.20.30.40:32450/silo",
 		},
 	} {
 		r := httptestRequest(tc.console)
@@ -90,9 +90,9 @@ func TestConsoleConnectURLsIgnoreUntrustedForwardedHost(t *testing.T) {
 }
 
 func TestConsoleConnectURLsPlexUsesTheBrowserHost(t *testing.T) {
-	r := httptestRequest("192.168.68.66:32803")
+	r := httptestRequest("192.168.1.66:32803")
 	got := consoleConnectURLs(r, "plex", []string{"http://172.20.0.2:32400"}, config.Config{}, nil)
-	if len(got) != 1 || got[0] != "http://192.168.68.66:32803" {
+	if len(got) != 1 || got[0] != "http://192.168.1.66:32803" {
 		t.Fatalf("connect URLs = %#v", got)
 	}
 }
@@ -116,10 +116,10 @@ func TestConsoleConnectURLsPlexNeverUsesThePublicRouteAtHome(t *testing.T) {
 func TestConsoleConnectURLsTrustForwardedHostFromLoopback(t *testing.T) {
 	r := httptestRequest("127.0.0.1:32400")
 	r.RemoteAddr = "127.0.0.1:9"
-	r.Header.Set("X-Forwarded-Host", "192.168.68.66:32802")
+	r.Header.Set("X-Forwarded-Host", "192.168.1.66:32802")
 	r.Header.Set("X-Forwarded-Proto", "http")
 	got := consoleConnectURLs(r, "jellyfin", []string{"http://172.20.0.2:8096"}, config.Config{}, nil)
-	if len(got) != 1 || got[0] != "http://192.168.68.66:32802/jellyfin" {
+	if len(got) != 1 || got[0] != "http://192.168.1.66:32802/jellyfin" {
 		t.Fatalf("connect URLs = %#v", got)
 	}
 }
@@ -131,13 +131,13 @@ func TestConsoleConnectURLsPreferLANOverLoopback(t *testing.T) {
 		"http://[::1]:8096",
 		"http://10.255.0.1:8096",
 		"http://100.64.0.2:8096",
-		"http://192.168.68.66:8096",
-		"http://192.168.68.66:32400/jellyfin",
+		"http://192.168.1.66:8096",
+		"http://192.168.1.66:32400/jellyfin",
 	}, config.Config{}, nil)
-	if len(got) < 2 || got[0] != "http://192.168.68.66:8096" || got[1] != "http://192.168.68.66:32400/jellyfin" {
+	if len(got) < 2 || got[0] != "http://192.168.1.66:8096" || got[1] != "http://192.168.1.66:32400/jellyfin" {
 		t.Fatalf("connect URLs = %#v", got)
 	}
-	if got[len(got)-1] == "http://192.168.68.66:8096" {
+	if got[len(got)-1] == "http://192.168.1.66:8096" {
 		t.Fatal("loopback should not outrank the LAN address")
 	}
 }

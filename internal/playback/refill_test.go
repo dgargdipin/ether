@@ -26,7 +26,7 @@ func (r *refillCountingResolver) RefillWarmupSearchCache(*core.Title) <-chan str
 func TestRememberedDetailRefillTriggerAdmission(t *testing.T) {
 	for _, mode := range []string{"detail", "trailer", "post-play", "no-resume", "mismatch", "blocked", "disabled", "cache-off", "detail-off", "active", "rate-limit", "per-user", "capacity", "already-warm"} {
 		t.Run(mode, func(t *testing.T) {
-			h := newHarness(t, []*fakeRelease{mkv("r1", 2<<20, 90*time.Minute), mkv("r2", 2<<20, 90*time.Minute)}, []string{"r1", "r2"})
+			h := newHarness(t, []*fakeRelease{mkv("r1", 2<<20, 90*time.Minute), mkv("r2", 2<<20, 90*time.Minute)}, []string{"r1", "r2"}, withPlaybackDB)
 			r := &refillCountingResolver{fakeResolver: h.resolver}
 			h.m.deps.Resolver = r
 			key := epKey

@@ -42,7 +42,18 @@ func (e *Engine) RecordDeliveredRows(user *core.User, rows []core.NeutralImpress
 		}
 	}
 	if len(entry.rows) > 0 {
-		e.rec.record(entry)
+		if entry.home && (entry.app == "jellyfin" || entry.app == "emby") {
+			entry.analyticsOnly = false
+			e.noteImpressionViewer(user, entry)
+			hubs := make([]core.Hub, len(entry.rows))
+			for n, row := range entry.rows {
+				hubs[n].ID = row.hubID
+			}
+			e.attachHomeFeatures(&entry, user, hubs)
+			e.rec.recordHome(entry)
+		} else {
+			e.rec.record(entry)
+		}
 	}
 }
 
@@ -76,7 +87,7 @@ func (e *Engine) RecordNeutralEntryImpression(user *core.User, imp core.NeutralI
 	index := -1
 	for n, ref := range imp.Entries {
 		if ref == entry {
-			index = n
+			index = imp.EntryOffset + n
 			break
 		}
 	}

@@ -30,7 +30,10 @@ func (c *Catalog) histogramVisible(p *core.Filter) bool {
 	if p.SaferPlexRating && c.saferRating != nil && p.MaxContentRating != "" {
 		return false
 	}
-	return len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0 &&
+	// Explicit ratings also check each episode's uncertified-adult
+	// keywords. The histogram has the rank, but no episode keyword rows.
+	return len(p.ContentRatings) == 0 && len(p.ExcludeContentRatings) == 0 &&
+		len(p.ExcludeKeys) == 0 && len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0 &&
 		len(p.RequireViewerTags) == 0 && len(p.ExcludeTags) == 0 &&
 		len(p.IncludeCollectionNames) == 0 && len(p.ExcludeCollectionNames) == 0
 }
@@ -41,6 +44,11 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 	}
 	var conds []string
 	var args []any
+	if e.key != "" && len(p.ExcludeKeys) > 0 {
+		cond, values := c.keyMembership(e.key, true, p.ExcludeKeys)
+		conds = append(conds, cond)
+		args = append(args, values...)
+	}
 	rank := "(CASE WHEN " + e.rating + "='' AND " + e.rank + "=0 THEN t.content_rating_rank ELSE " + e.rank + " END)"
 	rating := "LOWER(TRIM(CASE WHEN " + e.rating + "='' THEN t.content_rating ELSE " + e.rating + " END))"
 	// Catalogue rules apply to the parent show, not to episodes. Viewer
@@ -70,8 +78,8 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 	}
 	if len(p.ContentRatings) > 0 || len(p.ExcludeContentRatings) > 0 {
 		conds = append(conds, sqlBlockUncertifiedAdult("t"))
-		if e.key == "e.key" {
-			conds = append(conds, sqlBlockUncertifiedAdult("e"))
+		if e.key == "e.key" || e.key == "s.key" {
+			conds = append(conds, sqlBlockUncertifiedAdult(strings.TrimSuffix(e.key, ".key")))
 		}
 	}
 	if len(p.ContentRatings) > 0 {
@@ -111,7 +119,7 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 			folded[i] = strings.ToLower(strings.TrimSpace(v))
 		}
 		pred, fArgs := store.FoldInSQL(d, "TRIM(cv."+part.column+")", folded)
-		conds = append(conds, "NOT EXISTS (SELECT 1 FROM "+part.table+" cv WHERE cv.key="+e.key+" AND "+pred+")")
+		conds = append(conds, "NOT EXISTS (SELECT 1 FROM "+part.table+" cv WHERE cv.key="+e.key+" AND "+pred+" LIMIT 1 OFFSET 0)")
 		args = append(args, fArgs...)
 	}
 	return conds, args

@@ -27,12 +27,8 @@ var (
 // plexManaged reports whether r is a Plex viewer managed on plex.tv.
 func (r *row) plexManaged() bool { return !r.IsOwner && r.HasPlex }
 
-type rowQuerier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func loadRow(ctx context.Context, q rowQuerier, id int64) (*row, error) {
-	r, err := scanRow(q.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=?`, id))
+func loadRow(ctx context.Context, db *sql.DB, id int64) (*row, error) {
+	r, err := scanRow(db.QueryRowContext(ctx, `SELECT `+userColumns(ctx, db)+` FROM auth_users WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrNotFound
 	}
@@ -81,20 +77,31 @@ func (s *Service) ResumeViewer(ctx context.Context, viewerID int64) error {
 // and app passwords live in identity and are revoked there; together
 // they make "sign out everywhere".
 func (s *Service) RevokeViewerSessions(ctx context.Context, viewerID int64) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE auth_users SET cast_generation=cast_generation+1 WHERE id=?`, viewerID); err != nil {
+		return 0, err
+	}
 	var total int64
 	for _, q := range []string{
 		`DELETE FROM auth_sessions WHERE user_id=?`,
 		`DELETE FROM auth_delegations WHERE user_id=?`,
 	} {
-		res, err := s.db.ExecContext(ctx, q, viewerID)
+		res, err := tx.ExecContext(ctx, q, viewerID)
 		if err != nil {
-			return int(total), err
+			return 0, err
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return int(total), err
+			return 0, err
 		}
 		total += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	if total > 0 {
 		s.emitViewerEvent(ViewerEvent{
@@ -249,6 +256,9 @@ func (s *Service) MergeViewersWithRules(ctx context.Context, fromID, intoID int6
 		if err := store.MergeViewerWithSealer(ctx, tx, fromID, intoID, s.o.Sealer); err != nil {
 			return err
 		}
+		if err := s.mirrorMergedTrackLanguages(ctx, tx, intoID); err != nil {
+			return err
+		}
 		// Anything a merge chose not to move is the source's to lose: purge
 		// the remainder so removing the source leaves nothing behind.
 		if err := store.PurgeViewer(ctx, tx, fromID); err != nil {
@@ -303,8 +313,13 @@ func (s *Service) changeViewer(ctx context.Context, cfg *config.Store, fromID, i
 	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	s.forgetViewer(fromID)
-	reloadErr := s.reload(postCtx)
-	s.gen.Add(1)
+	var reloadErr error
+	if intoID == 0 {
+		s.evictRemovedViewer(fromID)
+	} else {
+		reloadErr = s.reload(postCtx)
+	}
+	s.accessChanged()
 	notifyViewerParticipants(postCtx, participants, change)
 	s.invalMu.Lock()
 	viewerInval := s.viewerInval
@@ -338,7 +353,7 @@ func (s *Service) commitViewerChange(ctx context.Context, cfg *config.Store, cha
 }
 
 func loadLifecycleRow(ctx context.Context, tx *sql.Tx, id int64, db *sql.DB) (*row, error) {
-	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=?`+store.ForUpdate(store.DialectOf(db)), id))
+	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userColumns(ctx, db)+` FROM auth_users WHERE id=?`+store.ForUpdate(store.DialectOf(db)), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrNotFound
 	}
@@ -367,11 +382,50 @@ func deleteViewerRowAfterEpoch(ctx context.Context, tx *sql.Tx, viewerID int64) 
 	return nil
 }
 
-// forgetViewer drops in-memory traces of a removed viewer. reload
-// rebuilds the user and token maps and retires cached validations; the
-// pending last-seen write must not resurrect a row reference either.
+// forgetViewer drops the removed viewer's pending last-seen writes.
 func (s *Service) forgetViewer(viewerID int64) {
 	s.seenMu.Lock()
 	delete(s.seen, viewerID)
 	s.seenMu.Unlock()
+}
+
+// Removing one viewer changes their account and credentials. Serialize
+// eviction with reload so a snapshot started before commit cannot restore them.
+func (s *Service) evictRemovedViewer(viewerID int64) {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old := s.users[viewerID]; old != nil {
+		delete(s.users, viewerID)
+		if s.byPlex[old.PlexID] == viewerID {
+			delete(s.byPlex, old.PlexID)
+		}
+		if old.isActivePlexHomeProfile() {
+			s.activeHomeProfiles--
+		}
+		if !old.IsOwner && old.Home && old.PlexShared && old.PlexID > 0 && old.Origin != "dlna_guest" {
+			s.hasCachedHome = false
+			for _, user := range s.users {
+				if !user.IsOwner && user.Home && user.PlexShared && user.PlexID > 0 && user.Origin != "dlna_guest" {
+					s.hasCachedHome = true
+					break
+				}
+			}
+		}
+	}
+	for hash, id := range s.tokens {
+		if id == viewerID {
+			delete(s.tokens, hash)
+			delete(s.serverTokens, hash)
+			s.retireHashLocked(hash)
+			s.tokenGen[hash]++
+		}
+	}
+	for hash, cached := range s.pos {
+		if cached.userID == viewerID {
+			delete(s.pos, hash)
+			s.retireCacheLocked(hash)
+		}
+	}
 }

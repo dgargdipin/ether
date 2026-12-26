@@ -19,15 +19,20 @@ const (
 	RoleTranscode  NodeRole = "transcode"
 	RoleDelivery   NodeRole = "delivery"
 	RoleBackground NodeRole = "background"
+	RoleLiveTV     NodeRole = "livetv"
 )
 
 // NodeRoles combine responsibilities. Empty preserves the historical full
-// server, including all five roles. Roles do not change provider budget weights.
+// server, including all five roles. Provider budgets divide by role: Usenet
+// connections and Debrid concurrency divide across live nodes with RoleSource,
+// and TMDB rate limits divide across live nodes with RoleServer.
 // Treat configured slices as immutable snapshots for a process lifetime.
 type NodeRoles []NodeRole
 
 func (r NodeRoles) Has(role NodeRole) bool {
 	switch role {
+	case RoleLiveTV:
+		return slices.Contains(r, role)
 	case RoleServer, RoleSource, RoleTranscode, RoleDelivery, RoleBackground:
 		return len(r) == 0 || slices.Contains(r, role)
 	default:
@@ -39,7 +44,7 @@ func (r NodeRoles) Validate() error {
 	seen := make(map[NodeRole]bool, len(r))
 	for _, role := range r {
 		switch role {
-		case RoleServer, RoleSource, RoleTranscode, RoleDelivery, RoleBackground:
+		case RoleServer, RoleSource, RoleTranscode, RoleDelivery, RoleBackground, RoleLiveTV:
 		default:
 			return errors.New("node roles contain an unknown role")
 		}
@@ -47,6 +52,9 @@ func (r NodeRoles) Validate() error {
 			return errors.New("node roles contain a duplicate role")
 		}
 		seen[role] = true
+	}
+	if seen[RoleLiveTV] && len(r) != 1 {
+		return errors.New("Live TV must be the only role on its node")
 	}
 	return nil
 }

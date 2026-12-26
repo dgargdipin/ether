@@ -33,7 +33,7 @@ func AnimeReleaseStyle(name string, info core.ReleaseInfo) bool {
 		return true
 	}
 
-	cleaned := strings.TrimSpace(reLeadingWWWBracket.ReplaceAllString(raw, ""))
+	cleaned := strings.TrimSpace(reLeadingSiteWatermark.ReplaceAllString(raw, ""))
 	if cleaned == "" {
 		return false
 	}

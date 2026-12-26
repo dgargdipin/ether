@@ -258,25 +258,9 @@ export interface EventTriggerConfig {
   filter?: ConditionGroup;
 }
 
-export interface ScheduleTriggerConfig {
-  cron?: string;
-  every?: string;
-  timezone?: string;
-}
-
-export interface WebhookTriggerConfig {
-  secretHeader?: string;
-  requireAuth?: boolean;
-  allowedMethods?: string[];
-}
-
 export interface ManualTriggerConfig {
   inputs?: ParamSchema[];
   sampleEventType?: string;
-}
-
-export interface ConditionNodeConfig {
-  condition: ConditionGroup;
 }
 
 export interface SwitchCase {
@@ -290,38 +274,11 @@ export interface SwitchNodeConfig {
   matchAll?: boolean;
 }
 
-export interface DelayNodeConfig {
-  duration?: string;
-  durationField?: string;
-  until?: string;
-}
-
 export interface WaitEventNodeConfig {
   eventTypes: string[];
   matchCorrelation?: boolean;
   filter?: ConditionGroup;
   timeout: string;
-}
-
-export interface WindowNodeConfig {
-  keyTemplate?: string;
-  threshold: number;
-  window: string;
-  resetOnReach?: boolean;
-}
-
-export interface DedupeNodeConfig {
-  keyTemplate?: string;
-  cooldown: string;
-  maxPerWindow?: number;
-}
-
-export interface ActionNodeConfig {
-  actionType: string;
-  params?: Record<string, unknown>;
-  continueOnError?: boolean;
-  idempotencyKey?: string;
-  timeout?: string;
 }
 
 export interface ValidationIssue {
@@ -542,10 +499,6 @@ export function replaceGraphNode(graph: Graph, next: FlowNode): Graph {
       (edge) => edge.source !== next.id || !removed.has(edge.sourceHandle ?? "next"),
     ),
   };
-}
-
-export function defaultHandleForNode(node: FlowNode): string {
-  return outputHandlesForNode(node)[0]?.id ?? "next";
 }
 
 export function handleToneColor(tone: OutputHandleSpec["tone"]): string {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -29,6 +30,18 @@ func SortBrowseTitles(items []core.Title, q ItemQuery) {
 		}
 		return t.DateAdded(now)
 	}
+	contentRatingRank := func(t core.Title) contentrating.Level {
+		if strings.TrimSpace(t.EnforcementRating) == contentrating.UncertifiedAdult {
+			return contentrating.Adult + 1
+		}
+		return max(contentrating.LevelOf(t.ContentRating), contentrating.EnforceLevelOf(t.EnforcementRating))
+	}
+	sortTitle := func(t core.Title) string {
+		if q.SeriesTitleSort && t.Type == core.TypeEpisode && t.ShowTitle != "" {
+			return core.EffectiveSortTitle(t.ShowTitle, "")
+		}
+		return core.EffectiveSortTitle(t.Title, t.SortTitle)
+	}
 	// A title missing the sorted value goes last in either direction; a
 	// sort never drops it or floats it to the top of an ascending list.
 	missing := func(t core.Title) bool {
@@ -39,6 +52,8 @@ func SortBrowseTitles(items []core.Title, q ItemQuery) {
 			return t.Year == 0
 		case core.SortRating:
 			return t.Rating == 0
+		case core.SortContentRating:
+			return contentRatingRank(t) == contentrating.Unrated
 		case core.SortPopularity:
 			return t.Popularity == 0
 		case core.SortDuration:
@@ -61,7 +76,10 @@ func SortBrowseTitles(items []core.Title, q ItemQuery) {
 		case core.SortKey:
 			cmp = compare.Compare(a.Key, b.Key)
 		case core.SortTitle:
-			cmp = strings.Compare(core.EffectiveSortTitle(a.Title, a.SortTitle), core.EffectiveSortTitle(b.Title, b.SortTitle))
+			cmp = strings.Compare(sortTitle(a), sortTitle(b))
+			if cmp == 0 && q.EpisodeTitleTieBreak {
+				cmp = strings.Compare(core.EffectiveSortTitle(a.Title, a.SortTitle), core.EffectiveSortTitle(b.Title, b.SortTitle))
+			}
 		case core.SortAdded:
 			ad, bd := addedTime(a), addedTime(b)
 			if ad.Before(bd) {
@@ -93,6 +111,8 @@ func SortBrowseTitles(items []core.Title, q ItemQuery) {
 			} else if a.Runtime > b.Runtime {
 				cmp = 1
 			}
+		case core.SortContentRating:
+			cmp = compare.Compare(contentRatingRank(a), contentRatingRank(b))
 		case core.SortUpdated:
 			cmp = a.UpdatedAt.Compare(b.UpdatedAt)
 		case core.SortPlayed, core.SortLastViewed:

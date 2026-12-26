@@ -26,6 +26,9 @@ func (i *instance) writePersonalCollections(w http.ResponseWriter, r *http.Reque
 		end = start + min(q.Limit, total-start)
 	}
 	page := collections[start:end]
+	if !beginItemPage(w, r) {
+		return
+	}
 	titles := make([]frontend.Title, len(page))
 	for n, c := range page {
 		titles[n] = frontend.Title{Key: c.Key, Type: "boxset"}

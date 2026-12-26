@@ -4,6 +4,7 @@
 package diagnostics
 
 import (
+	"context"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/speedtest"
@@ -247,27 +248,29 @@ type DeviceInfo struct {
 // Settings is an explicit safe projection. Callers must not put secrets,
 // filesystem paths, or URLs in it.
 type Settings struct {
-	LogLevel              string            `json:"logLevel,omitempty"`
-	FriendlyName          string            `json:"friendlyName,omitempty"`
-	QualityDefault        string            `json:"qualityDefault,omitempty"`
-	QualityRemote         string            `json:"qualityRemote,omitempty"`
-	ProfileName           string            `json:"profileName,omitempty"`
-	ProfileMaxHeight      int               `json:"profileMaxHeight,omitempty"`
-	ProfileAllowHDR       bool              `json:"profileAllowHdr,omitempty"`
-	VideoTranscoding      string            `json:"videoTranscoding,omitempty"`
-	HWAccel               string            `json:"hwAccel,omitempty"`
-	MaxTranscodes         int               `json:"maxTranscodes,omitempty"`
-	RemoteMaxBitrateKbps  int               `json:"remoteMaxBitrateKbps,omitempty"`
-	SecureConnections     string            `json:"secureConnections,omitempty"`
-	RemoteAccess          bool              `json:"remoteAccess,omitempty"`
-	CertificateConfigured bool              `json:"certificateConfigured,omitempty"`
-	CacheBudgetBytes      int64             `json:"cacheBudgetBytes,omitempty"`
-	ReleaseMode           string            `json:"releaseMode,omitempty"`
-	ShowUpcomingEpisodes  bool              `json:"showUpcomingEpisodes"`
-	ShowUpcomingMovies    bool              `json:"showUpcomingMovies"`
-	VisibilityDefault     string            `json:"visibilityDefault,omitempty"`
-	CatalogRules          []CatalogRuleFact `json:"catalogRules,omitempty"`
-	CatalogRulesTruncated bool              `json:"catalogRulesTruncated,omitempty"`
+	LogLevel               string            `json:"logLevel,omitempty"`
+	FriendlyName           string            `json:"friendlyName,omitempty"`
+	QualityDefault         string            `json:"qualityDefault,omitempty"`
+	QualityRemote          string            `json:"qualityRemote,omitempty"`
+	ProfileName            string            `json:"profileName,omitempty"`
+	ProfileMaxHeight       int               `json:"profileMaxHeight,omitempty"`
+	ProfileAllowHDR        bool              `json:"profileAllowHdr,omitempty"`
+	VideoTranscoding       string            `json:"videoTranscoding,omitempty"`
+	HWAccel                string            `json:"hwAccel,omitempty"`
+	MaxTranscodes          int               `json:"maxTranscodes,omitempty"`
+	EffectiveMaxTranscodes *int              `json:"effectiveMaxTranscodes,omitempty"`
+	AutomaticLimitMeasured bool              `json:"automaticLimitMeasured,omitempty"`
+	RemoteMaxBitrateKbps   int               `json:"remoteMaxBitrateKbps,omitempty"`
+	SecureConnections      string            `json:"secureConnections,omitempty"`
+	RemoteAccess           bool              `json:"remoteAccess,omitempty"`
+	CertificateConfigured  bool              `json:"certificateConfigured,omitempty"`
+	CacheBudgetBytes       int64             `json:"cacheBudgetBytes,omitempty"`
+	ReleaseMode            string            `json:"releaseMode,omitempty"`
+	ShowUpcomingEpisodes   bool              `json:"showUpcomingEpisodes"`
+	ShowUpcomingMovies     bool              `json:"showUpcomingMovies"`
+	VisibilityDefault      string            `json:"visibilityDefault,omitempty"`
+	CatalogRules           []CatalogRuleFact `json:"catalogRules,omitempty"`
+	CatalogRulesTruncated  bool              `json:"catalogRulesTruncated,omitempty"`
 }
 
 type CatalogRuleFact struct {
@@ -437,27 +440,55 @@ type ViewerFacts struct {
 	Notes                []string          `json:"notes,omitempty"`
 }
 
+// ResourceFacts are aggregate readings on the server that finished the capture.
+// Nil counters represent sources that were unavailable on that server.
+type ResourceFacts struct {
+	HeapAllocBytes            uint64  `json:"heapAllocBytes"`
+	HeapInUseBytes            uint64  `json:"heapInUseBytes"`
+	HeapIdleRetainedBytes     uint64  `json:"heapIdleRetainedBytes"`
+	GoMemoryLimitBytes        int64   `json:"goMemoryLimitBytes"` // zero when unset
+	ProcessRSSBytes           *uint64 `json:"processRssBytes"`
+	MemoryCacheBudgetBytes    *int64  `json:"memoryCacheBudgetBytes"`
+	MemoryCacheLimitBytes     *int64  `json:"memoryCacheLimitBytes"`
+	MemoryCacheUsedBytes      *int64  `json:"memoryCacheUsedBytes"`
+	DecodedSegmentBytes       *int64  `json:"decodedSegmentBytes"`
+	LocalDiskCacheBudgetBytes *int64  `json:"localDiskCacheBudgetBytes"`
+	LocalDiskCacheUsedBytes   *int64  `json:"localDiskCacheUsedBytes"`
+	ActiveViewers             *int    `json:"activeViewers"`
+}
+
 // Deps are the only inputs the archive collectors may use.
 type Deps struct {
+	LoadClientCapture func(context.Context, string) (CaptureView, error)
+	LoadClientArchive func(context.Context, string) ([]byte, error)
+
+	ClientSourceNames func() []string
+	CheckClientRate   func(context.Context, string, time.Time) error
+	SaveClientCapture func(context.Context, string, CaptureView, []byte) (ClientReceipt, error)
+	ClientReceived    func(context.Context, ClientReceipt, ClientCaptureInfo, string, string)
+
 	Now         func() time.Time
 	Version     string
 	Commit      string
-	BuildDate   string
+	CommitDate  string // date of the commit the binary was built from (updater.Date)
 	Platform    string
 	Container   string // "yes", "no", or "" when the caller could not tell
 	InstallType string
 	Uptime      func() time.Duration
+	Resources   func() ResourceFacts
 	Secrets     func() []string
 	Settings    func() (Settings, error)
 	UsenetSpeed func() (map[string]speedtest.Result, []speedtest.Observation)
 	DebridSpeed func() map[string]speedtest.Result
 	// Sessions returns facts for deviceKey and a count of sessions that
 	// belonged to someone else and were not copied into the slice.
-	Sessions     func(deviceKey string) (matched []SessionFact, omitted int, err error)
-	Hardware     func() (HardwareFact, error)
-	Storage      func() (StorageFact, error)
-	Connectivity func() (ConnectivityFact, error)
-	Viewer       func(userID int64) (ViewerFacts, error)
+	Sessions func(deviceKey string) (matched []SessionFact, omitted int, err error)
+	// RecentPlaybackDevices returns bounded sightings from the playback device index.
+	RecentPlaybackDevices func(ctx context.Context, since time.Time, limit int) ([]Event, error)
+	Hardware              func() (HardwareFact, error)
+	Storage               func() (StorageFact, error)
+	Connectivity          func() (ConnectivityFact, error)
+	Viewer                func(userID int64) (ViewerFacts, error)
 	// LogExtract returns structured records. Callers correlate on exact
 	// fields inside [From, Until] and must not match substrings.
 	LogExtract func(q LogQuery) (records []LogRecord, truncated bool, err error)

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -54,34 +55,55 @@ func sqliteIndexFTS(ctx context.Context, tx *sql.Tx, seq int64, ref core.ItemRef
 	}})
 }
 
-// Collection inserts using json_each open a statement savepoint, making
-// FTS5 flush pending terms. Finish the chunk's search documents first so
-// those inserts flush once per chunk instead of once per item. Both passes
-// stay in the same transaction and each item occurs once in the chunk.
+// Batch both the FTS documents and their collection postings. Keep the
+// posting statements after the documents so their savepoints cannot flush
+// FTS segments between inserts.
 func sqliteIndexDocuments(ctx context.Context, tx *sql.Tx, docs []reindexFTSWrite) error {
-	for i := range docs {
-		d := &docs[i]
-		if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_fts WHERE rowid = ?`, d.seq); err != nil {
-			return err
+	if len(docs) == 0 {
+		return nil
+	}
+	docs = slices.Clone(docs)
+	slices.SortFunc(docs, func(a, b reindexFTSWrite) int {
+		switch {
+		case a.seq < b.seq:
+			return -1
+		case a.seq > b.seq:
+			return 1
+		default:
+			return 0
 		}
-		d.title = strings.TrimSpace(d.title)
-		d.fields = strings.TrimSpace(d.fields)
-		d.people = strings.TrimSpace(d.people)
-		if d.title != "" || d.fields != "" || d.people != "" {
-			if err := sqliteInsertFTS(ctx, tx, d.seq, core.ItemRef(d.itemRef), d.libraryID, d.title, d.fields, d.people); err != nil {
-				return err
-			}
+	})
+	seqs, refs := make([]any, 0, len(docs)), make([]any, 0, len(docs))
+	var values []string
+	var args []any
+	for _, d := range docs {
+		seqs = append(seqs, d.seq)
+		refs = append(refs, d.itemRef)
+		title, fields, people := strings.TrimSpace(d.title), strings.TrimSpace(d.fields), strings.TrimSpace(d.people)
+		if title != "" || fields != "" || people != "" {
+			values = append(values, "(?,?,?,?,?,?)")
+			args = append(args, d.seq, d.itemRef, int64(d.libraryID), title, fields, people)
 		}
 	}
-	for _, d := range docs {
-		ref := core.ItemRef(d.itemRef)
-		if d.title != "" || d.fields != "" || d.people != "" {
-			if err := refreshSQLiteCollectionPostings(ctx, tx, ref, d.title+" "+d.fields+" "+d.people, true); err != nil {
-				return err
-			}
-		} else if err := refreshSQLiteCollectionTerms(ctx, tx, ref); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_fts WHERE rowid IN (`+store.Placeholders(len(seqs))+`)`, seqs...); err != nil {
+		return err
+	}
+	if len(values) > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_item_fts(rowid,item_ref,library_id,title,fields,people)
+ VALUES `+strings.Join(values, ","), args...); err != nil {
 			return err
 		}
+	}
+	scope := "source_ref IN (" + store.Placeholders(len(refs)) + ")"
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_collection_terms INDEXED BY plugin_collection_terms_source WHERE `+scope, refs...); err != nil {
+		if strings.Contains(err.Error(), "no such table: plugin_collection_terms") {
+			return nil
+		}
+		return fmt.Errorf("remove collection postings: %w", err)
+	}
+	postings := sqliteCollectionTermsInsert("r." + scope + " AND r.live=1")
+	if _, err := tx.ExecContext(ctx, postings, refs...); err != nil {
+		return fmt.Errorf("write collection postings: %w", err)
 	}
 	return nil
 }
@@ -111,83 +133,16 @@ func sqliteDeleteFTSDocument(ctx context.Context, tx *sql.Tx, seq int64) error {
 }
 
 func (s *Service) searchSQLite(ctx context.Context, q SearchQuery, tokens []string, limit int) (BrowsePage, error) {
-	matchExpr := buildSQLiteFTSMatch(tokens)
-
-	var where strings.Builder
+	selection, err := s.storedSearchSelection(ctx, q, tokens, false)
+	if err != nil || selection.empty {
+		return BrowsePage{TotalExact: !(q.NoTotal && !q.CheapTotal)}, err
+	}
 	rankSQL := "bm25(f.plugin_item_fts, 10.0, 2.0, 1.0)"
-	small := q.MemberRefs != nil && len(q.MemberRefs) <= 128
-	args := []any{matchExpr, int64(q.LibraryID)}
-	// The unary + keeps the planner from leading with the library's title
-	// index and running the FTS match once per item, which stale planner
-	// statistics (a library added after the last ANALYZE) make look cheap
-	// (#621). The plan always starts from the FTS matches.
-	if small {
-		// Read the indexed documents by rowid and match just these texts.
-		// SQLite can consult the global posting list even with rowid=seq
-		// alongside MATCH. This path never consults that posting list.
-		where.WriteString(`plugin_search_text(i.title || ' ' || COALESCE(f.fields,'') || ' ' || COALESCE(f.people,''), ?) = 1 AND +i.library_id = ?`)
-		args[0] = q.Query
-		rankSQL = "0.0"
-	} else {
-		where.WriteString(`f.plugin_item_fts MATCH ? AND +i.library_id = ?`)
-	}
-	if len(q.Levels) > 0 {
-		placeholders := make([]string, len(q.Levels))
-		for idx, lv := range q.Levels {
-			placeholders[idx] = "?"
-			args = append(args, strings.TrimSpace(lv))
-		}
-		where.WriteString(` AND i.level IN (` + strings.Join(placeholders, ",") + `)`)
-	} else if q.Level != "" {
-		where.WriteString(` AND i.level = ?`)
-		args = append(args, q.Level)
-	}
-	if q.PersonID > 0 {
-		ok, err := s.appendPersonFilter(ctx, q.LibraryID, &where, &args, q.PersonID)
-		if err != nil {
-			return BrowsePage{}, err
-		}
-		if !ok {
-			return BrowsePage{Total: 0, TotalExact: !(q.NoTotal && !q.CheapTotal)}, nil
-		}
-	}
-	if err := s.appendFacets(ctx, q.LibraryID, &where, &args, q.Facets, q.AllFacets, q.ExcludeFacets, q.AnyGroups); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendBrowseEmptyFields(ctx, q.LibraryID, &where, &args, q.Empty); err != nil {
-		return BrowsePage{}, err
-	}
-	appendBrowseExcludeQuery(&where, &args, q.ExcludeQuery, false)
-	appendExcludedMemberKeys(&where, &args, q.ExcludeKeys, false)
-	viewerID := q.ViewerID
-	if viewerID <= 0 {
-		viewerID = core.CatalogViewerID(ctx)
-	}
-	appendWatchedFilter(&where, &args, q.Watched, viewerID, false)
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.Policy, q.Hidden, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.ScopePolicy, false, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.TabPolicy, false, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-
-	from := "plugin_item_fts f JOIN plugin_items i ON i.seq=f.rowid"
-	matchArg := 0
-	if q.MemberRefs != nil {
-		refs, raw := memberRefSource(false, q.MemberRefs)
-		from = "(" + refs + ") r CROSS JOIN plugin_items i INDEXED BY sqlite_autoindex_plugin_items_1 ON i.item_ref=r.item_ref CROSS JOIN plugin_item_fts f ON f.rowid=i.seq"
-		args = append([]any{raw}, args...)
-		matchArg++
-	}
-
+	small := selection.smallRefs
 	if small {
 		rankSQL = "CASE WHEN plugin_search_text(i.title, ?) = 1 THEN 0 ELSE 1 END"
 	}
-
-	order, err := s.resolveSearchOrder(ctx, q, viewerID)
+	order, err := s.resolveSearchOrder(ctx, q, selection.viewerID)
 	if err != nil {
 		return BrowsePage{}, err
 	}
@@ -213,8 +168,9 @@ func (s *Service) searchSQLite(ctx context.Context, q SearchQuery, tokens []stri
 	}
 	var titleMatch, otherMatch string
 	if !small && len(tokens) > 1 {
+		matchExpr := buildSQLiteFTSMatch(tokens)
 		titleMatch = "title : (" + matchExpr + ")"
 		otherMatch = "(" + matchExpr + ") NOT (" + titleMatch + ")"
 	}
-	return s.pageSearch(ctx, q, limit, order, from, where.String(), args, matchArg, titleMatch, otherMatch, relevanceSQL, relevanceArgs)
+	return s.pageSearch(ctx, q, limit, order, selection.from, selection.where, selection.args, selection.matchArg, titleMatch, otherMatch, relevanceSQL, relevanceArgs)
 }

@@ -159,13 +159,18 @@ function ViewerLibraries({
  */
 export function ViewerAccountSync({ viewer }: { viewer: Viewer }) {
   const id = viewer.id;
+  const plexEnabledAtBoot = useAppOptional()?.boot.plexEnabled !== false;
   const config = useAsync(() => api.getConfig(), []);
+  const frontends = config.data?.frontends;
+  // The Apps page can toggle Plex without refreshing the console bootstrap.
+  const plexEnabled =
+    !config.loading && (frontends ? frontends.plex?.enabled === true : plexEnabledAtBoot);
   const trakt = config.data?.trakt;
   const simkl = config.data?.simkl;
   const mdblist = config.data?.mdblist;
   return (
     <div className="space-y-6">
-      <PlexWatchSync viewerId={id} plexId={viewer.plexId} />
+      <PlexWatchSync viewerId={id} plexId={viewer.plexId} plexEnabled={plexEnabled} />
       {config.data ? (
         <>
           <ViewerTrakt viewerId={id} ready={Boolean(trakt?.enabled && trakt.clientId.trim())} />
@@ -465,7 +470,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 title={t("Blocked genres")}
                 description={t("Comma-separated, e.g. Horror, Thriller.")}
                 control={
-                  <div className="w-64">
+                  <div className="w-full sm:w-64">
                     <ListText
                       ariaLabel={t("Blocked genres")}
                       value={p.blockedGenres}
@@ -477,9 +482,9 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               <SettingsRow
                 setting="viewer-blocked-keywords"
                 title={t("Blocked keywords")}
-                description={t("Comma-separated TMDB keywords.")}
+                description={t("Comma-separated TMDB keywords, for movies and shows only.")}
                 control={
-                  <div className="w-64">
+                  <div className="w-full sm:w-64">
                     <ListText
                       ariaLabel={t("Blocked keywords")}
                       value={p.blockedKeywords}
@@ -491,7 +496,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               <SettingsRow
                 title={t("Allow only tags")}
                 control={
-                  <div className="w-64">
+                  <div className="w-full sm:w-64">
                     <TagPicker
                       ariaLabel={t("Allow only tags")}
                       value={p.allowedTags ?? []}
@@ -504,7 +509,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               <SettingsRow
                 title={t("Exclude tags")}
                 control={
-                  <div className="w-64">
+                  <div className="w-full sm:w-64">
                     <TagPicker
                       ariaLabel={t("Exclude tags")}
                       value={p.excludedTags ?? []}
@@ -939,7 +944,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 title={t("Time zone")}
                 description={t("Leave empty to use the server’s time zone.")}
                 control={
-                  <div className="w-64">
+                  <div className="w-full sm:w-64">
                     <TimeZoneSelect
                       serverDefault={!!p.bedtime || p.allowedHours.length === 0}
                       value={p.timezone}

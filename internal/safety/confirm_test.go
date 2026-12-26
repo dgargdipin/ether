@@ -2,6 +2,7 @@ package safety
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -64,11 +65,13 @@ func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	if err := writer.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := users.Authenticate(ctx, "friend-token"); err != nil {
-		t.Fatal("cache should still accept the token before reload")
-	}
-	if _, err := policy.ConfirmPlayback(ctx, friend, false, time.Now()); err != core.ErrUnauthorized {
+	// Keep using the viewer acquired before the update, as an in-flight
+	// request would. Authenticating again would reload the auth cache.
+	if _, err := policy.ConfirmPlayback(ctx, friend, false, time.Now()); err != core.PlaybackViewerInactive {
 		t.Fatalf("deactivated viewer: %v", err)
+	}
+	if _, err := users.Authenticate(ctx, "friend-token"); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("deactivated viewer credential: %v", err)
 	}
 }
 

@@ -45,7 +45,7 @@ func TestMixedBrowseMergeMatchesSortedQuery(t *testing.T) {
 		for _, desc := range []bool{true, false} {
 			for _, f := range []core.Filter{{}, {Genres: []string{"Drama"}}} {
 				q := core.BrowseQuery{Filter: f, Sort: sort, Desc: desc}
-				where, args, err := c.browseWhere(f)
+				where, args, err := c.browseWhere(ctx, f)
 				if err != nil {
 					t.Fatal(err)
 				}

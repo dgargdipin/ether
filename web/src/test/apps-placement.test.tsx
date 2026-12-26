@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 
 const WAIT = { timeout: 8000 };
 
@@ -14,10 +14,10 @@ describe("Apps Plex placement", () => {
     expect(screen.queryByText(/127\.0\.0\.1/)).not.toBeInTheDocument();
     expect(screen.getByRole("spinbutton", { name: "Port" })).toHaveValue(32400);
     expect(screen.getByRole("heading", { name: "Connect a device" })).toBeInTheDocument();
-    expect(screen.getAllByText("Claimed by Plex account Braedon").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Claimed by Plex account Morgan").length).toBeGreaterThan(0);
     expect(screen.queryByLabelText("Owner token")).not.toBeInTheDocument();
     expect(screen.queryByRole("switch", { name: "Claimed" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Remote access" }));
+    await openSection("Remote access", "Plex settings");
     expect(await screen.findByLabelText("Allow remote access", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByLabelText("Secure connections")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Connection checks" })).toBeInTheDocument();
@@ -54,6 +54,8 @@ describe("Apps Plex placement", () => {
     renderApp("/apps/plex/remote");
     expect(await screen.findByLabelText("Allow remote access", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByLabelText("Secure connections")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Remote access", selected: true })).toBeInTheDocument();
+    expect(
+      screen.getByRole("tab", { name: "Plex · Remote access", selected: true }),
+    ).toBeInTheDocument();
   });
 });

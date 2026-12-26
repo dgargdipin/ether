@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 )
@@ -122,6 +123,9 @@ func SectionView(h Hub, t MediaType) (Hub, bool) {
 		return h, false
 	}
 	h.Items = items
+	if h.PublishedItems != nil {
+		h.PublishedItems = slices.DeleteFunc(slices.Clone(h.PublishedItems), func(item Title) bool { return !match(item.Type) })
+	}
 	h.Key = SectionCollectionKey(h.Key, t)
 	h.Type = t
 	return h, true

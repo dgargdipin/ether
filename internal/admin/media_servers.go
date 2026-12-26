@@ -65,7 +65,7 @@ func (h *Handler) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 	if !mediaServerOwner(w, r) {
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		list, err := h.deps.MediaServers.List(r.Context())
 		writeMediaServer(w, list, err)
 		return

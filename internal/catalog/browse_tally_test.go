@@ -102,6 +102,22 @@ func TestBrowseTallyTotalsMatchPages(t *testing.T) {
 			key, "movie", fmt.Sprint("manual", i), fmt.Sprint("manual", i), now.AddDate(-2, 0, 0).Unix(), library)
 		exec(`INSERT INTO catalog_studios(key,studio) VALUES(?,?)`, key, fmt.Sprint("Manual Studio ", i))
 	}
+	// Series airing facts for the date fallback's "has aired" gate: a last
+	// air date, past or still to come, or a regular episode, aired or not.
+	for i := int64(1); i <= 70; i++ {
+		switch i % 5 {
+		case 0:
+			exec(`UPDATE catalog_titles SET last_air_ts=? WHERE key=?`, now.AddDate(0, -rng.IntN(30), 0).Unix(), int64(core.ShowKey(i)))
+		case 1:
+			exec(`UPDATE catalog_titles SET last_air_ts=? WHERE key=?`, now.Add(time.Duration(rng.IntN(90))*time.Minute).Unix(), int64(core.ShowKey(i)))
+		case 2:
+			exec(`INSERT INTO catalog_titles(key,type,title,sort_title,show_key,season,episode,released_ts,browsable,detail) VALUES(?,?,?,?,?,1,1,?,1,1)`,
+				int64(core.EpisodeKey(i, 1, 1)), "episode", "e", "e", int64(core.ShowKey(i)), released())
+		}
+	}
+	// The gate's premiere evidence; the availability component owns it.
+	exec(`CREATE TABLE IF NOT EXISTS availability_releases(rating_key BIGINT NOT NULL, state TEXT NOT NULL)`)
+	exec(`INSERT INTO availability_releases(rating_key,state) VALUES(?,'verified')`, int64(core.EpisodeKey(7, 1, 1)))
 	// An episode and a season never count toward a movie or series library.
 	exec(`INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,adult,detail) VALUES(?,?,?,?,?,1,0,1)`, int64(core.EpisodeKey(1, 1, 1)), "episode", "e", "e", now.Add(-time.Hour*30).Unix())
 	// The availability component owns this table; its schema as there.
@@ -160,6 +176,11 @@ func TestBrowseTallyTotalsMatchPages(t *testing.T) {
 		{Type: core.TypeMovie, NameStartsWith: "É"},
 		{Type: core.TypeMovie, NameStartsWithOrGreater: "M", MaxContentRating: "PG-13", ExcludeKeys: excluded, HiddenMovieSeq: 7},
 		{Type: core.TypeShow, NameStartsWithOrGreater: "b", NameLessThan: "N", Group: &core.FilterGroup{UserID: 7, Unwatched: &unwatched}},
+		// The date fallback's "has aired" series gate.
+		{Type: core.TypeShow, GateShowAired: true, ShowGateCutoff: now.AddDate(0, 0, -30).Unix(), GateNow: now.Unix()},
+		{GateShowAired: true, ShowGateCutoff: now.AddDate(0, 0, -30).Unix(), GateNow: now.Unix(), Genres: []string{"Drama"}},
+		{Type: core.TypeShow, GateShowAired: true, ShowGateCutoff: now.AddDate(0, -3, 0).Unix(), NameStartsWith: "z", HiddenShowSeq: 7},
+		{Type: core.TypeShow, GateShowAired: true, ShowGateCutoff: now.AddDate(0, 0, -1).Unix(), YearFrom: 2003, MaxContentRating: "TV-14", ExcludeKeys: excluded},
 		// Counted directly: these must still agree with their pages.
 		{Type: core.TypeMovie, Genres: []string{"Drama", "Comedy"}},
 		{Type: core.TypeMovie, ExcludeGenres: []string{"horror"}},
@@ -191,7 +212,7 @@ func TestBrowseTallyTotalsMatchPages(t *testing.T) {
 			setTestPolicies(t, c, cfg.Exclusions, cfg.VisibilityDefault)
 			for fi, f := range filters {
 				ff := c.viewerPaging(ctx, f)
-				where, args, err := c.browseWhere(ff)
+				where, args, err := c.browseWhere(ctx, ff)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -457,7 +478,7 @@ func TestBrowseTallyTotalsMatchPages(t *testing.T) {
 	presence("a second fold")
 	check("a second fold")
 	exec(`UPDATE catalog_titles SET browsable=1 WHERE key=?`, int64(keys[20]))
-	if err := RebuildLibraryCounts(ctx, db); err != nil {
+	if err := RebuildLibraryCounts(ctx, db, now); err != nil {
 		t.Fatal(err)
 	}
 	check("after a rebuild")
@@ -570,7 +591,7 @@ func TestRestrictedEpisodeTotalsMatchPages(t *testing.T) {
 	check("after writes")
 	now = now.Add(48 * time.Hour)
 	check("two days later")
-	if err := RebuildLibraryCounts(ctx, db); err != nil {
+	if err := RebuildLibraryCounts(ctx, db, now); err != nil {
 		t.Fatal(err)
 	}
 	check("after a rebuild")

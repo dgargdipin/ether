@@ -8,6 +8,7 @@ import {
   Keyboard,
   Layers,
   ListVideo,
+  SlidersHorizontal,
   Sparkles,
   Tv,
   UserRound,
@@ -22,7 +23,7 @@ import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { Workspace } from "../../components/workspace";
 import { t, tn } from "../../i18n";
 import { usePageTitle } from "../../lib/document-title";
-import { useAsync, useInterval } from "../../lib/hooks";
+import { useAsync, useInterval, useMediaQuery } from "../../lib/hooks";
 import { TitleInspector } from "../libraries/browser/TitleInspector";
 import { AgendaView } from "./AgendaView";
 import { DayList } from "./DayList";
@@ -79,8 +80,10 @@ export default function Calendar() {
   const { view: rawView } = useParams();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const wide = useWide();
   const roomy = useWide("(min-width: 1280px)");
+  const [filterOpen, setFilterOpen] = useState(false);
   const view: View = VIEWS.includes(rawView as View)
     ? (rawView as View)
     : wide
@@ -323,100 +326,258 @@ export default function Calendar() {
               { value: "agenda", label: t("Agenda") },
             ]}
           />
-          <ShortcutHelp />
+          <div className="hidden md:inline-flex">
+            <ShortcutHelp />
+          </div>
         </>
       }
     >
-      <div className="flex min-h-0 flex-1">
-        <div className="app-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+      <div className="workspace-scroll-pane flex min-w-0 flex-1 flex-col lg:min-h-0 lg:flex-row">
+        <div className="app-scroll flex w-full min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-y-auto">
           {!roomy && !emptyHousehold ? spotlight : null}
-          <div className="sticky top-0 z-20 flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface/95 px-3 py-2 backdrop-blur sm:px-5">
-            <div className="mr-auto flex min-w-0 items-center gap-1">
-              <Button variant="ghost" size="sm" aria-label={t("Previous")} onClick={() => step(-1)}>
+          <div
+            className={cn(
+              "z-20 flex shrink-0 items-center border-b border-border bg-surface/95 px-3 py-2 backdrop-blur sm:px-5 lg:sticky lg:top-0",
+              isPhone ? "flex-nowrap gap-1.5" : "flex-wrap gap-2",
+            )}
+          >
+            <div
+              className={cn(
+                "mr-auto flex min-w-0 items-center",
+                isPhone ? "flex-1 gap-0.5" : "gap-1",
+              )}
+            >
+              <Button
+                variant="ghost"
+                size="sm"
+                className={isPhone ? "px-1.5" : undefined}
+                aria-label={t("Previous")}
+                onClick={() => step(-1)}
+              >
                 <ChevronLeft size={16} />
               </Button>
               <Button
                 variant="outline"
                 size="sm"
+                className={isPhone ? "px-2" : undefined}
                 onClick={() => goDate(today)}
                 disabled={isCurrent}
               >
                 {t("Today")}
               </Button>
-              <Button variant="ghost" size="sm" aria-label={t("Next")} onClick={() => step(1)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className={isPhone ? "px-1.5" : undefined}
+                aria-label={t("Next")}
+                onClick={() => step(1)}
+              >
                 <ChevronRight size={16} />
               </Button>
               <h2
-                className="ml-1.5 truncate text-base font-semibold tracking-tight text-fg"
+                className={cn(
+                  "min-w-0 font-semibold tracking-tight text-fg",
+                  isPhone
+                    ? "ml-1 text-sm leading-tight whitespace-normal"
+                    : "ml-1.5 truncate text-base",
+                )}
                 aria-live="polite"
               >
                 {periodTitle(view, anchor, first)}
               </h2>
               {state.loading && data ? (
                 <span
-                  className="ml-2 inline-flex size-3.5 animate-spin rounded-full border-2 border-primary/30 border-t-primary"
+                  className="ml-1.5 inline-flex size-3.5 shrink-0 animate-spin rounded-full border-2 border-primary/30 border-t-primary"
                   role="status"
                   aria-label={t("Updating…")}
                 />
               ) : null}
             </div>
-            <ToolbarPicker
-              ariaLabel={t("Whose calendar")}
-              value={filters.viewer}
-              onChange={(v) => update({ viewer: v === "all" ? null : v })}
-              options={viewerOptions}
-              iconOnly={!wide}
-              menuClassName="w-56"
-            />
-            <ToolbarPicker
-              ariaLabel={t("Show")}
-              value={filters.types}
-              onChange={(v) => update({ types: v === "all" ? null : v })}
-              options={[
-                { value: "all", label: t("TV & movies"), icon: <CalendarDays size={14} /> },
-                { value: "show", label: t("TV only"), icon: <Tv size={14} /> },
-                { value: "movie", label: t("Movies only"), icon: <Film size={14} /> },
-              ]}
-              iconOnly={!wide}
-              menuClassName="w-48"
-            />
-            {filters.types !== "show" ? (
-              <ToolbarPicker
-                ariaLabel={t("Which movies")}
-                value={filters.movies}
-                onChange={(v) => update({ movies: v === "foryou" ? null : v })}
-                options={[
-                  {
-                    value: "foryou",
-                    label: t("Movies for you"),
-                    icon: <Sparkles size={14} />,
-                    hint: t(
-                      "Watchlists, Look Ahead collections and releases that match the household's taste",
-                    ),
-                  },
-                  {
-                    value: "popular",
-                    label: t("Popular movies"),
-                    icon: <Clapperboard size={14} />,
-                    hint: t("The biggest releases, whatever anyone watches"),
-                  },
-                  {
-                    value: "watchlist",
-                    label: t("Watchlisted movies"),
-                    icon: <ListVideo size={14} />,
-                    hint: t("Only movies someone has on a watchlist"),
-                  },
-                  {
-                    value: "hidden",
-                    label: t("No movies"),
-                    icon: <Film size={14} />,
-                    hint: t("Episodes only"),
-                  },
-                ]}
-                iconOnly={!wide}
-                menuClassName="w-80"
-              />
-            ) : null}
+            {isPhone ? (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className={cn(
+                    "shrink-0",
+                    (filters.viewer !== "all" ||
+                      filters.types !== "all" ||
+                      filters.movies !== "foryou") &&
+                      "border-primary/40 bg-primary-subtle",
+                  )}
+                  onClick={() => setFilterOpen(true)}
+                >
+                  <SlidersHorizontal size={14} aria-hidden />
+                  {t("Filter")}
+                </Button>
+                <Drawer
+                  open={filterOpen}
+                  onClose={() => setFilterOpen(false)}
+                  size="sm"
+                  title={t("Filters")}
+                  footer={
+                    <div className="flex items-center justify-between gap-2">
+                      {filters.viewer !== "all" ||
+                      filters.types !== "all" ||
+                      filters.movies !== "foryou" ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => update({ viewer: null, types: null, movies: null })}
+                        >
+                          {t("Reset")}
+                        </Button>
+                      ) : (
+                        <span />
+                      )}
+                      <Button size="sm" onClick={() => setFilterOpen(false)}>
+                        {t("Done")}
+                      </Button>
+                    </div>
+                  }
+                >
+                  <div className="space-y-4">
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-medium text-fg-muted">
+                        {t("Whose calendar")}
+                      </span>
+                      <ToolbarPicker
+                        ariaLabel={t("Whose calendar")}
+                        value={filters.viewer}
+                        onChange={(v) => update({ viewer: v === "all" ? null : v })}
+                        options={viewerOptions}
+                        className="w-full justify-between"
+                        matchWidth
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-medium text-fg-muted">{t("Show")}</span>
+                      <ToolbarPicker
+                        ariaLabel={t("Show")}
+                        value={filters.types}
+                        onChange={(v) => update({ types: v === "all" ? null : v })}
+                        options={[
+                          {
+                            value: "all",
+                            label: t("TV & movies"),
+                            icon: <CalendarDays size={14} />,
+                          },
+                          { value: "show", label: t("TV only"), icon: <Tv size={14} /> },
+                          { value: "movie", label: t("Movies only"), icon: <Film size={14} /> },
+                        ]}
+                        className="w-full justify-between"
+                        matchWidth
+                        searchable={false}
+                      />
+                    </div>
+                    {filters.types !== "show" ? (
+                      <div className="space-y-1.5">
+                        <span className="text-xs font-medium text-fg-muted">
+                          {t("Which movies")}
+                        </span>
+                        <ToolbarPicker
+                          ariaLabel={t("Which movies")}
+                          value={filters.movies}
+                          onChange={(v) => update({ movies: v === "foryou" ? null : v })}
+                          options={[
+                            {
+                              value: "foryou",
+                              label: t("Movies for you"),
+                              icon: <Sparkles size={14} />,
+                              hint: t(
+                                "Watchlists, Look Ahead collections and releases that match the household's taste",
+                              ),
+                            },
+                            {
+                              value: "popular",
+                              label: t("Popular movies"),
+                              icon: <Clapperboard size={14} />,
+                              hint: t("The biggest releases, whatever anyone watches"),
+                            },
+                            {
+                              value: "watchlist",
+                              label: t("Watchlisted movies"),
+                              icon: <ListVideo size={14} />,
+                              hint: t("Only movies someone has on a watchlist"),
+                            },
+                            {
+                              value: "hidden",
+                              label: t("No movies"),
+                              icon: <Film size={14} />,
+                              hint: t("Episodes only"),
+                            },
+                          ]}
+                          className="w-full justify-between"
+                          matchWidth
+                          searchable={false}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                </Drawer>
+              </>
+            ) : (
+              <>
+                <ToolbarPicker
+                  ariaLabel={t("Whose calendar")}
+                  value={filters.viewer}
+                  onChange={(v) => update({ viewer: v === "all" ? null : v })}
+                  options={viewerOptions}
+                  iconOnly={!wide}
+                  menuClassName="w-56 max-w-[calc(100vw-2rem)]"
+                />
+                <ToolbarPicker
+                  ariaLabel={t("Show")}
+                  value={filters.types}
+                  onChange={(v) => update({ types: v === "all" ? null : v })}
+                  options={[
+                    { value: "all", label: t("TV & movies"), icon: <CalendarDays size={14} /> },
+                    { value: "show", label: t("TV only"), icon: <Tv size={14} /> },
+                    { value: "movie", label: t("Movies only"), icon: <Film size={14} /> },
+                  ]}
+                  iconOnly={!wide}
+                  menuClassName="w-48 max-w-[calc(100vw-2rem)]"
+                />
+                {filters.types !== "show" ? (
+                  <ToolbarPicker
+                    ariaLabel={t("Which movies")}
+                    value={filters.movies}
+                    onChange={(v) => update({ movies: v === "foryou" ? null : v })}
+                    options={[
+                      {
+                        value: "foryou",
+                        label: t("Movies for you"),
+                        icon: <Sparkles size={14} />,
+                        hint: t(
+                          "Watchlists, Look Ahead collections and releases that match the household's taste",
+                        ),
+                      },
+                      {
+                        value: "popular",
+                        label: t("Popular movies"),
+                        icon: <Clapperboard size={14} />,
+                        hint: t("The biggest releases, whatever anyone watches"),
+                      },
+                      {
+                        value: "watchlist",
+                        label: t("Watchlisted movies"),
+                        icon: <ListVideo size={14} />,
+                        hint: t("Only movies someone has on a watchlist"),
+                      },
+                      {
+                        value: "hidden",
+                        label: t("No movies"),
+                        icon: <Film size={14} />,
+                        hint: t("Episodes only"),
+                      },
+                    ]}
+                    iconOnly={!wide}
+                    menuClassName="w-80 max-w-[calc(100vw-2rem)]"
+                  />
+                ) : null}
+              </>
+            )}
           </div>
           {mirrorIssue ? (
             <p
@@ -524,7 +685,7 @@ function ShortcutHelp() {
       open={open}
       onOpenChange={setOpen}
       align="end"
-      className="w-72 p-3"
+      className="w-72 max-w-[calc(100vw-2rem)] p-3"
       trigger={
         <Button
           variant="ghost"
@@ -582,7 +743,7 @@ function Skeleton({ view }: { view: View }) {
     >
       {Array.from({ length: 6 }, (_, i) => (
         <div key={i} className="flex gap-3 rounded-xl bg-surface p-2.5 ring-1 ring-border">
-          <div className="aspect-video w-48 animate-pulse rounded-lg bg-surface-hover" />
+          <div className="aspect-video w-32 shrink-0 animate-pulse rounded-lg bg-surface-hover sm:w-48" />
           <div className="flex-1 space-y-2 py-1">
             <div className="h-4 w-1/3 animate-pulse rounded bg-surface-hover" />
             <div className="h-3 w-1/2 animate-pulse rounded bg-surface-hover" />

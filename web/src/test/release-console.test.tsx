@@ -392,7 +392,9 @@ describe("Release history", () => {
 
   it("opens Pinned without searching releases", async () => {
     const { fake } = renderApp("/releases/pinned");
-    expect(await screen.findByRole("tab", { name: "Pinned" }, WAIT)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("tab", { name: "Pinned · Pinned releases", selected: true }, WAIT),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Find a release" })).toBeNull();
     expect(calls(fake, "POST", "/releases/search")).toHaveLength(0);
   });

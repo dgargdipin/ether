@@ -9,79 +9,34 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-const continueCandidateWindow = 64
-
-var allocatedHistoryCandidates = `WITH ranked AS (
- SELECT h.id, h.viewed_at, a.show_key, ROW_NUMBER() OVER (
-  PARTITION BY COALESCE(NULLIF(a.show_key,0),h.rating_key) ORDER BY h.viewed_at DESC,h.id DESC
- ) AS position
- FROM state_history h LEFT JOIN catalog_allocated_child a ON a.key=h.rating_key
- WHERE h.user_id=? AND h.` + allocatedContinueSeriesWhere + `
-), selected AS (
- SELECT id,show_key FROM ranked WHERE position=1 ORDER BY viewed_at DESC,id DESC LIMIT ? OFFSET ?
-)
-SELECT h.id,h.user_id,h.rating_key,h.viewed_at,h.completed,h.view_type,h.device_id,h.snapshot,COALESCE(selected.show_key,0)
-FROM selected JOIN state_history h ON h.id=selected.id ORDER BY h.viewed_at DESC,h.id DESC`
-
 type seriesCandidate struct {
 	core.HistoryEntry
 	show core.RatingKey
 }
 
-func (s *State) readSeriesCandidates(ctx context.Context, query string, args []any, limit int) ([]seriesCandidate, error) {
-	var out []seriesCandidate
-	seen := make(map[core.RatingKey]bool)
-	for offset := 0; len(out) < limit; {
-		window := min(continueCandidateWindow, limit-len(out))
-		rows, err := s.db.QueryContext(ctx, query, append(args, window, offset)...)
-		if err != nil {
-			return nil, err
-		}
-		var batch []seriesCandidate
-		var unknown []core.RatingKey
-		for rows.Next() {
-			var show core.RatingKey
-			h, err := scanHistory(rows, &show)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if show == 0 {
-				unknown = append(unknown, h.Key)
-			}
-			batch = append(batch, seriesCandidate{h, show})
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		parents, err := s.resolveAncestry(ctx, unknown)
-		if err != nil {
-			return nil, err
-		}
-		for _, candidate := range batch {
-			if candidate.show == 0 {
-				candidate.show = parents[candidate.Key].ShowKey
-			}
-			if candidate.show == 0 && candidate.Snapshot != nil {
-				candidate.show = candidate.Snapshot.ShowKey
-			}
-			identity := candidate.show
-			if identity == 0 {
-				identity = candidate.Key
-			}
-			if !seen[identity] {
-				seen[identity] = true
-				out = append(out, candidate)
-			}
-		}
-		if len(batch) < window {
-			break
-		}
-		offset += len(batch)
+func (s *State) readSeriesCandidates(ctx context.Context, query string, args []any) ([]seriesCandidate, error) {
+	query, err := ContinueTables(ctx, s.db, query)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []seriesCandidate
+	for rows.Next() {
+		var show core.RatingKey
+		h, err := scanHistory(rows, &show)
+		if err != nil {
+			return nil, err
+		}
+		if show.Kind() != core.KindShow {
+			show = 0
+		}
+		out = append(out, seriesCandidate{h, show})
+	}
+	return out, rows.Err()
 }
 
 // ContinueEpisodeAnchors returns the most recent watched episode per show.
@@ -101,32 +56,36 @@ func (s *State) ContinueEpisodeAnchors(ctx context.Context, uid int64, limit int
 			}
 		}
 	}
-	show := store.CatalogShowKeySQL("w.rating_key", "NULLIF(a.show_key,0)")
-	query := `WITH episodes AS (
- SELECT w.rating_key, w.last_viewed_at, COALESCE(` + show + `,0) AS show_key
- FROM state_watch w LEFT JOIN catalog_allocated_child a ON a.key=w.rating_key
- WHERE w.user_id=? AND w.view_count>0 AND ((w.rating_key>=? AND w.rating_key<?)
-  OR (w.rating_key>? AND w.rating_key<?))`
-	start := int64(core.EpisodeKey(0, 0, 0))
-	args := []any{uid, start, start + 1000000000000000, core.AllocatedEpisodeBase, core.AllocatedEpisodeBase + core.AllocatedKeyMaxSeq}
+	source := "SELECT user_id,source_id AS rating_key,stamp,series FROM state_continue_watch_leaders WHERE user_id=?"
+	args := []any{uid}
 	if len(keys) > 0 {
 		values := "SELECT value FROM json_each(?)"
 		if store.DialectOf(s.db) == store.Postgres {
 			values = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
 		}
 		encoded, _ := json.Marshal(keys)
-		query += " AND w.rating_key NOT IN (" + values + ")"
-		args = append(args, string(encoded))
-	}
-	query += `
-), ranked AS (
- SELECT *,ROW_NUMBER() OVER (
-  PARTITION BY COALESCE(NULLIF(show_key,0),rating_key) ORDER BY last_viewed_at DESC,rating_key DESC
- ) AS position FROM episodes
+		source = `WITH pending(key) AS (` + values + `), changed AS (
+ SELECT l.user_id,l.series FROM pending p
+ JOIN state_continue_watch_candidates c ON c.user_id=? AND c.source_id=p.key
+ JOIN state_continue_watch_leaders l ON l.user_id=c.user_id AND l.series=c.series AND l.source_id=p.key
+), replacements AS (
+ SELECT g.user_id,(SELECT c.source_id FROM state_continue_watch_candidates c
+ WHERE c.user_id=g.user_id AND c.series=g.series AND c.source_id NOT IN (SELECT key FROM pending)
+ ORDER BY c.stamp DESC,c.source_id DESC LIMIT 1) AS source_id FROM changed g
+), durable AS (
+ SELECT user_id,rating_key,stamp,series FROM state_continue_watch_leaders
+ WHERE user_id=? AND source_id NOT IN (SELECT key FROM pending)
+ ORDER BY stamp DESC,source_id DESC LIMIT ?
 )
-SELECT 0,CAST(? AS BIGINT),rating_key,last_viewed_at,1,0,0,'',show_key FROM ranked WHERE position=1
-ORDER BY last_viewed_at DESC,rating_key DESC LIMIT ? OFFSET ?`
-	candidates, err := s.readSeriesCandidates(ctx, query, append(args, uid), limit)
+SELECT user_id,rating_key,stamp,series FROM durable
+UNION ALL
+SELECT c.user_id,c.rating_key,c.stamp,c.series FROM replacements r
+ JOIN state_continue_watch_candidates c ON c.user_id=r.user_id AND c.source_id=r.source_id`
+		args = []any{string(encoded), uid, uid, limit}
+	}
+	query := `SELECT 0,user_id,rating_key,stamp,1,0,0,'',series FROM (` + source + `) anchors
+ ORDER BY stamp DESC,rating_key DESC LIMIT ?`
+	candidates, err := s.readSeriesCandidates(ctx, query, append(args, limit))
 	if err != nil {
 		return nil, err
 	}

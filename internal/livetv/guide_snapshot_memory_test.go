@@ -47,8 +47,9 @@ func TestGuideSnapshotBulkMetadataMemory(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	// The fixture inserts channels directly and has no service lifecycle worker.
-	if !s.Enabled() {
+	// The fixture inserts channels directly and has no service lifecycle
+	// worker: read channel existence as a commit would.
+	if !s.enabled(ctx) {
 		t.Fatal("fixture has no channels enabled")
 	}
 	if err = s.refreshVirtualGuide(ctx); err != nil {

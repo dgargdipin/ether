@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
@@ -40,7 +42,7 @@ var (
 	reSeasonFolder = regexp.MustCompile(`(?i)^(?:season|series|staffel|saison|temporada|s)\s*0*(\d{1,3})$`)
 	reBareSeason   = regexp.MustCompile(`^0*(\d{1,2})$`)
 
-	reSE         = regexp.MustCompile(`(?i)(?:^|[\s._\-(\[])(?:ep)?S(\d{1,4})E(\d{1,4})((?:\s*-?\s*E\s*\d{1,4}|\s*-\s*\d{1,4})*)`)
+	reSE         = regexp.MustCompile(`(?i)(?:^|[\s._\-(\[])(?:ep)?S(\d{1,4})E(\d{1,4})`)
 	reXEp        = regexp.MustCompile(`(?i)(?:^|[\s._\-(\[])(\d{1,2})x(\d{1,3})(?:$|[\s._\-)\]])`)
 	reLoneXTitle = regexp.MustCompile(`(?i)^\d{1,3}x\d{1,3}$`)
 	reDate       = regexp.MustCompile(`(?:^|[\s._\-])((?:19|20)\d{2})[-.](0[1-9]|1[0-2])[-.](0[1-9]|[12]\d|3[01])(?:$|[\s._\-])`)
@@ -49,7 +51,9 @@ var (
 	reFansubGroup = regexp.MustCompile(`^\s*\[([^\]]+)\]\s*`)
 	reAbsTail     = regexp.MustCompile(`[\s._]*[-–—][\s._]*(\d{1,4})\s*(?:v\d+)?\s*(?:\[|\(|$)`)
 	reAbsRange    = regexp.MustCompile(`[\s._]+[-–—][\s._]+(\d{1,4})\s*[-–—]\s*(\d{1,4})\s*(?:v\d+)?\s*(?:\[|\(|$)`)
-	reEpRangePart = regexp.MustCompile(`(?i)(-?)\s*E?\s*(\d{1,4})`)
+	// A hyphen with spaces can introduce an episode title. Only an explicit
+	// E can continue the marker across that separator.
+	reEpContinuation = regexp.MustCompile(`(?i)^(?:\s*(-?)\s*E\s*(\d{1,4})|-(\d+))`)
 
 	// Stacked media parts require a separator before the keyword so words
 	// like "Sparta" or "Attempt 1" never match. Spaced "Part <N>" is matched
@@ -225,6 +229,22 @@ func isPlausibleAbsoluteNumber(n int, animeStyle bool, folderSeason int, hasPare
 
 const invalidEpisodeRangeSeason = -2
 
+func bareEpisodeRangeBoundary(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	// A hyphen followed by a digit is part of the same token (e.g. 7-00).
+	if rest[0] == '-' && len(rest) > 1 && rest[1] >= '0' && rest[1] <= '9' {
+		return false
+	}
+	if rest[0] == 'E' || rest[0] == 'e' {
+		// An adjacent explicit continuation can follow a bare range.
+		return reEpContinuation.MatchString(rest)
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return unicode.IsSpace(r) || unicode.IsPunct(r)
+}
+
 // parseEpisodeMarker extracts S/E, multi-episode ranges, 1x02 and
 // date forms from a spaced stem. It returns the text before the match
 // (the show title candidate) too.
@@ -239,19 +259,27 @@ func parseEpisodeMarker(stem string, folderSeason int) (season int, episodes []i
 		season, _ = strconv.Atoi(stem[loc[2]:loc[3]])
 		first, _ := strconv.Atoi(stem[loc[4]:loc[5]])
 		episodes = []int{first}
-		rest := ""
-		if loc[6] >= 0 {
-			rest = stem[loc[6]:loc[7]]
-		}
 		// A dash fills the gap from the previous episode. Joined E
 		// markers list only the named episodes.
 		const maxRangeEpisodes = 100
 		previous := first
-		for _, part := range reEpRangePart.FindAllStringSubmatch(rest, -1) {
-			n, _ := strconv.Atoi(part[2])
-			if part[1] == "-" {
-				if previous <= 0 || n < previous || n-previous >= maxRangeEpisodes ||
-					(loc[1] < len(stem) && stem[loc[1]] >= '0' && stem[loc[1]] <= '9') {
+		for rest := stem[loc[1]:]; len(rest) > 0; {
+			part := reEpContinuation.FindStringSubmatch(rest)
+			if part == nil {
+				break
+			}
+			rest = rest[len(part[0]):]
+			digits, dashed := part[2], part[1] == "-"
+			if part[3] != "" {
+				if !bareEpisodeRangeBoundary(rest) {
+					break
+				}
+				digits, dashed = part[3], true
+			}
+			n, err := strconv.Atoi(digits)
+			if dashed {
+				if err != nil || len(digits) > 4 || previous <= 0 || n < previous || n-previous >= maxRangeEpisodes ||
+					(len(rest) > 0 && rest[0] >= '0' && rest[0] <= '9') {
 					return invalidEpisodeRangeSeason, nil, "", stem[:loc[0]], true
 				}
 				for ep := previous + 1; ep < n; ep++ {

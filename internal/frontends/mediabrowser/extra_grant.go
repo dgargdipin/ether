@@ -54,6 +54,14 @@ func (g *extraStreamGrants) issue(key frontend.RatingKey, credential string, dev
 }
 
 func (g *extraStreamGrants) get(token string, key frontend.RatingKey) (extraStreamGrant, bool) {
+	grant, ok := g.lookup(token)
+	return grant, ok && grant.key == key
+}
+
+func (g *extraStreamGrants) lookup(token string) (extraStreamGrant, bool) {
+	if token == "" {
+		return extraStreamGrant{}, false
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	grant, ok := g.entries[token]
@@ -61,7 +69,7 @@ func (g *extraStreamGrants) get(token string, key frontend.RatingKey) (extraStre
 		delete(g.entries, token)
 		return extraStreamGrant{}, false
 	}
-	return grant, ok && grant.key == key
+	return grant, ok
 }
 
 // Some clients hand the returned URL to a player that has no account headers.

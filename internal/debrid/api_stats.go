@@ -32,11 +32,11 @@ func endpointClass(r apiRequest) string {
 	switch r.path {
 	case "/torrents/addMagnet", "/torrents/addTorrent", "/v4/magnet/upload", "/v4/magnet/upload/file", "/seedbox/add", "/torrents/createtorrent", "/transfer/create", "/cloud":
 		return "add"
-	case "/unrestrict/link", "/v4/link/unlock", "/torrents/requestdl", "/transfer/directdl":
+	case "/unrestrict/link", "/v4/link/unlock", "/torrents/requestdl", "/transfer/directdl", easyDebridGenerate:
 		return "link"
-	case "/torrents/checkcached", "/cache/check", "/cache/info", torrinAvailabilityPath:
+	case "/torrents/checkcached", "/cache/check", "/cache/info", torrinAvailabilityPath, easyDebridLookup, easyDebridLookupDetails, debriderLookup:
 		return "availability"
-	case "/user", "/v4/user", "/user/me", "/account/info", "/account/infos", "/api/me":
+	case "/user", "/v4/user", "/user/me", "/account/info", "/account/infos", "/api/me", easyDebridUser, debriderAccount:
 		return "account"
 	case "/torrents", "/cloud/history":
 		return "list"

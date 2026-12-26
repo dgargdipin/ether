@@ -325,7 +325,7 @@ export function PluginSourceCards({
                 state={tests[active.owner] ?? { status: "idle" }}
                 onTest={() => runTest(active.owner, () => testPluginSource(active.owner))}
               />
-              <div className="flex items-center gap-2">
+              <div className="ml-auto flex flex-wrap items-center gap-2 sm:ml-0">
                 <Button variant="outline" size="sm" onClick={() => setActiveId(null)}>
                   {t("Close")}
                 </Button>
@@ -357,7 +357,7 @@ export function PluginSourceCards({
                   setting="plugin-source-abilities"
                   title={t("Abilities")}
                   control={
-                    <div className="flex flex-wrap justify-end gap-1.5">
+                    <div className="flex flex-wrap gap-1.5 sm:justify-end">
                       {activeAbilities.map((ab) => (
                         <Badge key={ab} variant="outline">
                           {abilityLabel(ab)}

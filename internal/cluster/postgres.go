@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,6 +55,10 @@ type Options struct {
 	// StepDownHold keeps a node that just lost leadership out of the
 	// election for a while so a healthy node takes over (5s).
 	StepDownHold time.Duration
+	// StepDownGrace bounds how long stepDown waits for active RunAsLeader
+	// callbacks to finish after revoking local leadership, before clearing
+	// cluster_leader and releasing the PostgreSQL advisory lock (5s).
+	StepDownGrace time.Duration
 	// IdleSessionTimeout is set as idle_session_timeout on the lock
 	// connection: if this node freezes or is partitioned from the database,
 	// the server ends the session and releases the lock after this long
@@ -89,6 +94,14 @@ type Options struct {
 // node.json was copied from another node.
 var ErrDuplicateNode = errors.New("cluster: another running node uses this node's identity")
 
+// ErrNodeNotFound means no cluster_nodes row matched the requested node ID.
+// ErrNodeStillLive means the target node is still online (or is this node)
+// and cannot be removed as an offline member.
+var (
+	ErrNodeNotFound  = errors.New("cluster: node not found")
+	ErrNodeStillLive = errors.New("cluster: node is still online")
+)
+
 // duplicateNodeError is the owner-facing explanation; path is this node's
 // node.json.
 func duplicateNodeError(nodeID, path string) error {
@@ -118,6 +131,8 @@ func duplicateNodeError(nodeID, path string) error {
 // sent while it was down are lost; it is also delivered after the first
 // LISTEN, covering events sent before this node joined the bus.
 type Postgres struct {
+	busSchema string // selected before the listener starts
+
 	o     Options
 	db    *sql.DB
 	local Local
@@ -130,24 +145,33 @@ type Postgres struct {
 	beatFail *faillog.Tracker
 	busFail  *faillog.Tracker
 
-	runMu   sync.Mutex
-	started bool
-	closed  bool
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	connCfg *pgx.ConnConfig
-	channel atomic.Pointer[string]
+	runMu        sync.Mutex
+	started      bool
+	closed       bool
+	cancel       context.CancelFunc
+	beatLoopDone chan struct{}
+	electionDone chan struct{}
+	wg           sync.WaitGroup
+	connCfg      *pgx.ConnConfig
+	channel      atomic.Pointer[string]
 
 	beatWake chan struct{}
-	stepWake chan struct{} // StepDown: run an election step now
+	beatSync chan chan error // BeatSync: serialize immediate heartbeat writes through heartbeatLoop
+	stepWake chan struct{}   // StepDown: run an election step now
+	stepSync chan chan struct{}
 	busReady chan struct{}
 	busOnce  sync.Once
+
+	workerMu      sync.Mutex
+	activeWorkers int
+	workersIdle   chan struct{} // closed (and cleared) when activeWorkers drops to 0
 
 	mu              sync.Mutex
 	self            Node
 	addrs           []string
 	beatAddrs       []string // addrs in the last successful heartbeat
 	beatDraining    bool     // draining flag in the last successful heartbeat
+	beatName        string   // name in the last successful heartbeat
 	beatProtocol    uint32   // protocol in the last successful owned heartbeat
 	resigned        bool     // StepDown: never lead again in this process
 	joined          bool
@@ -155,7 +179,7 @@ type Postgres struct {
 	clampSuppressed uint64
 	lastPrune       time.Time
 	holdUntil       time.Time
-	busUp           bool
+	busUp           atomic.Bool
 	clock           clockGuard
 	lastBeatOK      time.Time
 	beatReceipt     time.Time // process-local monotonic time of the last successful write
@@ -202,6 +226,7 @@ func NewPostgres(o Options) (*Postgres, error) {
 	def(&o.ElectionInterval, 2*time.Second)
 	def(&o.ProbeTimeout, 3*time.Second)
 	def(&o.StepDownHold, 5*time.Second)
+	def(&o.StepDownGrace, 5*time.Second)
 	def(&o.IdleSessionTimeout, 15*time.Second)
 	def(&o.ListenPing, 15*time.Second)
 	def(&o.MinBackoff, 500*time.Millisecond)
@@ -220,14 +245,16 @@ func NewPostgres(o Options) (*Postgres, error) {
 	p := &Postgres{
 		o: o, db: o.DB, local: o.Local, log: log, inc: newID(),
 		bus: newLocalBus(log), lead: newLeadership(),
-		beatWake: make(chan struct{}, 1), stepWake: make(chan struct{}, 1), busReady: make(chan struct{}),
+		beatWake: make(chan struct{}, 1), beatSync: make(chan chan error),
+		stepWake: make(chan struct{}, 1), stepSync: make(chan chan struct{}),
+		busReady: make(chan struct{}),
 		beatFail: faillog.New(log, "cluster: heartbeat"),
 		busFail:  faillog.New(log, "cluster: event bus connection"),
 	}
 	p.self = Node{
 		ID: o.Local.Identity.NodeID, Name: o.Local.Identity.Name, Version: o.Local.Version,
 		StartedAt: o.Now(), Live: true,
-		Caps: p.local.caps(), InternalAddress: p.local.InternalAddress,
+		Caps: p.local.caps(), InternalAddress: p.local.internalAddress(),
 		ProtocolVersion: p.local.protocol(), Incarnation: p.inc,
 	}
 	p.clock.known = o.ClockBoundKnown
@@ -245,9 +272,19 @@ func (p *Postgres) Self() Node {
 	n.Addrs = slices.Clone(n.Addrs)
 	n.Caps.Roles = slices.Clone(n.Caps.Roles)
 	p.mu.Unlock()
+	n.InternalAddress = p.local.internalAddress()
 	n.ProtocolVersion = p.local.protocol()
 	n.Leader = p.IsLeader()
 	return n
+}
+
+// SetName updates this node's display name and triggers an immediate heartbeat
+// so other cluster members observe the rename promptly.
+func (p *Postgres) SetName(name string) {
+	p.mu.Lock()
+	p.self.Name = name
+	p.mu.Unlock()
+	p.Beat()
 }
 
 func (p *Postgres) IsLeader() bool { return p.lead.isLeader() }
@@ -256,7 +293,63 @@ func (p *Postgres) Epoch() int64   { return p.lead.currentEpoch() }
 func (p *Postgres) OnLeaderChange(fn func(bool)) func() { return p.lead.subscribe(fn) }
 
 func (p *Postgres) RunAsLeader(ctx context.Context, name string, fn func(context.Context)) {
-	runAsLeader(ctx, p.log, name, p.lead, fn)
+	runAsLeader(ctx, p.log, name, p.lead, func(jctx context.Context) {
+		p.workerMu.Lock()
+		if jctx.Err() != nil {
+			p.workerMu.Unlock()
+			return
+		}
+		p.activeWorkers++
+		if p.workersIdle == nil {
+			p.workersIdle = make(chan struct{})
+		}
+		p.workerMu.Unlock()
+		defer p.workerDone()
+		fn(jctx)
+	})
+}
+
+func (p *Postgres) workerDone() {
+	p.workerMu.Lock()
+	p.activeWorkers--
+	if p.activeWorkers == 0 && p.workersIdle != nil {
+		close(p.workersIdle)
+		p.workersIdle = nil
+	}
+	p.workerMu.Unlock()
+}
+
+func (p *Postgres) waitLeaderWorkers(ctx context.Context, grace time.Duration) {
+	p.workerMu.Lock()
+	if p.activeWorkers == 0 {
+		p.workerMu.Unlock()
+		return
+	}
+	idle := p.workersIdle
+	p.workerMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-idle:
+	case <-timer.C:
+		p.workerMu.Lock()
+		remaining := p.activeWorkers
+		p.workerMu.Unlock()
+		if remaining > 0 {
+			p.log.Warn("cluster: step-down grace elapsed with leader workers still running", "remaining", remaining, "grace", grace)
+		}
+	case <-ctx.Done():
+		p.workerMu.Lock()
+		remaining := p.activeWorkers
+		p.workerMu.Unlock()
+		if remaining > 0 {
+			p.log.Warn("cluster: step-down interrupted with leader workers still running", "remaining", remaining, "err", ctx.Err())
+		}
+	}
 }
 
 func (p *Postgres) Subscribe(topic string, fn func([]byte)) func() { return p.bus.subscribe(topic, fn) }
@@ -271,9 +364,7 @@ func (p *Postgres) Channel() string {
 
 // BusConnected reports whether the LISTEN connection is up.
 func (p *Postgres) BusConnected() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.busUp
+	return p.busUp.Load()
 }
 
 // Health is the runtime's own state for diagnostics.
@@ -292,7 +383,7 @@ func (p *Postgres) Health() Health {
 	clock := p.ClockStatus()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return Health{Channel: p.Channel(), BusConnected: p.busUp, LastHeartbeat: p.lastBeatOK, ClockSkew: clock.ClockSkew, Clock: clock}
+	return Health{Channel: p.Channel(), BusConnected: p.BusConnected(), LastHeartbeat: p.lastBeatOK, ClockSkew: clock.ClockSkew, Clock: clock}
 }
 
 // HeartbeatAge observes this process's successful heartbeat writes without a
@@ -333,6 +424,24 @@ func (p *Postgres) Publish(ctx context.Context, topic string, payload []byte) er
 	return nil
 }
 
+// PublishTx queues an event for the other nodes on tx, which must be a
+// transaction on this cluster's database: PostgreSQL sends it at commit.
+// Before Start it does nothing.
+func (p *Postgres) PublishTx(ctx context.Context, tx *sql.Tx, topic string, payload []byte) error {
+	msg, err := encodeEnvelope(topic, p.local.Identity.NodeID, p.inc, payload)
+	if err != nil {
+		return err
+	}
+	ch := p.Channel()
+	if ch == "" {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_notify(?, ?)`, ch, msg); err != nil {
+		return fmt.Errorf("cluster: publish %s: %w", topic, err)
+	}
+	return nil
+}
+
 // Start joins the cluster: first heartbeat, then the heartbeat, address,
 // election and bus goroutines. It waits briefly for the bus to listen so
 // events published right after Start are received.
@@ -357,13 +466,12 @@ func (p *Postgres) Start(ctx context.Context) error {
 		}
 	}
 	p.connCfg = cfg
+	if err := p.db.QueryRowContext(joinCtx, `SELECT current_schema()`).Scan(&p.busSchema); err != nil {
+		return fmt.Errorf("cluster: read schema: %w", err)
+	}
 	ch := p.o.Channel
 	if ch == "" {
-		var schema string
-		if err := p.db.QueryRowContext(joinCtx, `SELECT current_schema()`).Scan(&schema); err != nil {
-			return fmt.Errorf("cluster: read schema: %w", err)
-		}
-		ch = channelFor(schema)
+		ch = channelFor(p.busSchema)
 	}
 	p.channel.Store(&ch)
 	// Do not start listeners or background work until this incarnation owns
@@ -398,12 +506,16 @@ func (p *Postgres) Start(ctx context.Context) error {
 		return err
 	}
 	rctx, cancel := context.WithCancel(context.Background())
+	beatLoopDone := make(chan struct{})
+	electionDone := make(chan struct{})
 	p.cancel = cancel
+	p.beatLoopDone = beatLoopDone
+	p.electionDone = electionDone
 	p.started = true
 	p.wg.Add(4)
 	go p.addrLoop(rctx)
-	go p.heartbeatLoop(rctx)
-	go p.electionLoop(rctx)
+	go p.heartbeatLoop(rctx, beatLoopDone)
+	go p.electionLoop(rctx, electionDone)
 	go p.listenLoop(rctx)
 	select {
 	case <-p.busReady:
@@ -418,11 +530,16 @@ func (p *Postgres) Start(ctx context.Context) error {
 		p.abandonStart()
 		p.started = false
 		p.cancel = nil
+		p.beatLoopDone = nil
+		p.electionDone = nil
 		p.busReady = make(chan struct{})
 		p.busOnce = sync.Once{}
 		return err
 	}
-	p.log.Info("cluster: joined", "name", p.local.Identity.Name, "channel", ch)
+	p.mu.Lock()
+	name := p.self.Name
+	p.mu.Unlock()
+	p.log.Info("cluster: joined", "name", name, "channel", ch)
 	return nil
 }
 
@@ -487,6 +604,60 @@ func (p *Postgres) halt() {
 // draining state changed, so the leader republishes promptly).
 func (p *Postgres) Beat() { p.wakeBeat() }
 
+// BeatSync triggers an immediate heartbeat write through the heartbeat loop
+// and waits until that heartbeat write completes, ctx expires, or the runtime
+// stops. All heartbeat writes remain serialized through heartbeatLoop.
+func (p *Postgres) BeatSync(ctx context.Context) error {
+	p.runMu.Lock()
+	started := p.started
+	closed := p.closed
+	loopDone := p.beatLoopDone
+	p.runMu.Unlock()
+	if closed {
+		return errors.New("cluster: closed")
+	}
+	if !started || loopDone == nil {
+		return errors.New("cluster: not started")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reply := make(chan error, 1)
+	select {
+	case p.beatSync <- reply:
+	case <-loopDone:
+		return p.beatStoppedErr()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-loopDone:
+		select {
+		case err := <-reply:
+			return err
+		default:
+		}
+		return p.beatStoppedErr()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *Postgres) beatStoppedErr() error {
+	if err := p.Err(); err != nil {
+		return err
+	}
+	p.runMu.Lock()
+	closed := p.closed
+	p.runMu.Unlock()
+	if closed {
+		return errors.New("cluster: closed")
+	}
+	return context.Canceled
+}
+
 func (p *Postgres) wakeBeat() {
 	select {
 	case p.beatWake <- struct{}{}:
@@ -524,20 +695,41 @@ func (p *Postgres) addrLoop(ctx context.Context) {
 	}
 }
 
-func (p *Postgres) heartbeatLoop(ctx context.Context) {
+func (p *Postgres) heartbeatLoop(ctx context.Context, done chan struct{}) {
 	defer p.wg.Done()
+	defer close(done)
 	t := time.NewTicker(p.o.HeartbeatInterval)
 	defer t.Stop()
 	for {
+		var waiters []chan error
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		case <-p.beatWake:
+		case ch := <-p.beatSync:
+			waiters = append(waiters, ch)
+		}
+		for draining := true; draining; {
+			select {
+			case ch := <-p.beatSync:
+				waiters = append(waiters, ch)
+			default:
+				draining = false
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			for _, ch := range waiters {
+				ch <- err
+			}
+			return
 		}
 		bctx, cancel := context.WithTimeout(ctx, p.o.HeartbeatInterval)
 		err := p.beat(bctx)
 		cancel()
+		for _, ch := range waiters {
+			ch <- err
+		}
 		switch {
 		case ctx.Err() != nil:
 		case err != nil:
@@ -560,10 +752,12 @@ func (p *Postgres) beatClaim(ctx context.Context, claim *nodeClaim) error {
 	p.mu.Lock()
 	addrs := slices.Clone(p.addrs)
 	started := p.self.StartedAt
+	name := p.self.Name
 	p.mu.Unlock()
 	if addrs == nil || !p.local.serverEligible() {
 		addrs = []string{}
 	}
+	internalAddr := p.local.internalAddress()
 	protocol := p.local.protocol()
 	caps, load, draining := p.local.caps(), p.local.load(), p.local.draining()
 	addrsJSON, _ := json.Marshal(addrs)
@@ -593,8 +787,8 @@ func (p *Postgres) beatClaim(ctx context.Context, claim *nodeClaim) error {
 		err := p.db.QueryRowContext(ctx, `UPDATE cluster_nodes SET name=?, version=?, addrs=?, caps=?, active_sessions=?, started_at=?, last_seen=`+clockSQL+`,
 draining=?, migrations=?, internal_address=?, protocol_version=?
 WHERE id=? AND incarnation=? RETURNING last_seen`,
-			p.local.Identity.Name, p.local.Version, string(addrsJSON), string(capsJSON), load,
-			started.UnixMilli(), drainFlag, migJSON, p.local.InternalAddress, protocol, id, p.inc).Scan(&seenMS)
+			name, p.local.Version, string(addrsJSON), string(capsJSON), load,
+			started.UnixMilli(), drainFlag, migJSON, internalAddr, protocol, id, p.inc).Scan(&seenMS)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -617,7 +811,7 @@ WHERE id=? AND incarnation=? RETURNING last_seen`,
 		query := `INSERT INTO cluster_nodes(id,name,version,addrs,caps,active_sessions,started_at,last_seen,incarnation,draining,migrations,internal_address,protocol_version)
 VALUES(?,?,?,?,?,?,?,` + clockSQL + `,?,?,?,?,?)
 ON CONFLICT(id) DO NOTHING`
-		args := []any{id, p.local.Identity.Name, p.local.Version, string(addrsJSON), string(capsJSON), load, started.UnixMilli(), p.inc, drainFlag, migJSON, p.local.InternalAddress, protocol}
+		args := []any{id, name, p.local.Version, string(addrsJSON), string(capsJSON), load, started.UnixMilli(), p.inc, drainFlag, migJSON, internalAddr, protocol}
 		if claim != nil && claim.exists {
 			query = `INSERT INTO cluster_nodes(id,name,version,addrs,caps,active_sessions,started_at,last_seen,incarnation,draining,migrations,internal_address,protocol_version)
 VALUES(?,?,?,?,?,?,?,` + clockSQL + `,?,?,?,?,?)
@@ -641,9 +835,10 @@ WHERE cluster_nodes.incarnation=? AND cluster_nodes.last_seen=?`
 	}
 	p.mu.Lock()
 	p.self.Addrs, p.self.Caps, p.self.Load, p.self.LastSeen = addrs, caps, load, time.UnixMilli(seenMS)
+	p.self.InternalAddress = internalAddr
 	p.self.Draining, p.self.Migrations = draining, p.local.Migrations
-	announce := !joined || !slices.Equal(addrs, p.beatAddrs) || draining != p.beatDraining
-	p.joined, p.beatAddrs, p.lastBeatOK, p.beatDraining = true, addrs, now, draining
+	announce := !joined || !slices.Equal(addrs, p.beatAddrs) || draining != p.beatDraining || name != p.beatName
+	p.joined, p.beatAddrs, p.lastBeatOK, p.beatDraining, p.beatName = true, addrs, now, draining, name
 	p.self.Live = true
 	p.beatReceipt = time.Now()
 	p.beatProtocol = protocol
@@ -810,37 +1005,97 @@ COALESCE((SELECT node_id FROM cluster_leader WHERE id=1), '') FROM cluster_nodes
 	return out, rows.Err()
 }
 
+// RemoveOfflineNode atomically deletes a cluster_nodes row when its last
+// heartbeat is older than LiveAfter. Live nodes and this node itself are never
+// removed.
+func (p *Postgres) RemoveOfflineNode(ctx context.Context, id string) error {
+	if id == "" || id == p.local.Identity.NodeID {
+		return ErrNodeStillLive
+	}
+	res, err := p.db.ExecContext(ctx,
+		`DELETE FROM cluster_nodes WHERE id = ? AND last_seen < (`+store.ClockMillisSQL(store.Postgres)+` - ?)`,
+		id, p.o.LiveAfter.Milliseconds())
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		_ = p.Publish(ctx, TopicMembers, []byte(id))
+		return nil
+	}
+	var exists bool
+	if err := p.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cluster_nodes WHERE id = ?)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return ErrNodeStillLive
+	}
+	return ErrNodeNotFound
+}
+
 // checkClock refreshes the bound before publishing this heartbeat. The query is
 // bounded separately so a clock probe failure can still publish diagnostics.
 func (p *Postgres) checkClock(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, p.o.ProbeTimeout)
 	defer cancel()
+	// Pool waits and local guard contention are outside the database round trip.
+	conn, err := p.db.Conn(ctx)
 	var dbUS int64
 	before, monoBefore := p.o.ClockSample()
-	err := p.db.QueryRowContext(ctx, `SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS BIGINT)`).Scan(&dbUS)
-	// Commit the final paired sample under the same lock as admissions. Time
-	// spent waiting for it is part of the measured uncertainty, rather than a
-	// stale observation that can rewind or starve the refreshed DB proof.
+	if err == nil {
+		defer conn.Close()
+		err = conn.QueryRowContext(ctx, `SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS BIGINT)`).Scan(&dbUS)
+	}
+	_, received := p.o.ClockSample()
+
+	// Observe the current wall clock under the lock. A wall step through
+	// this point changes the offset, while time spent waiting does not.
 	p.clock.mu.Lock()
 	after, monoAfter := p.o.ClockSample()
 	previous := p.clock.status.Ready
-	status, step := p.clock.sampleLocked(before, after, monoBefore, monoAfter, time.UnixMicro(dbUS), err == nil)
+	status, step := p.clock.sampleLocked(before, after, monoBefore, monoAfter, time.UnixMicro(dbUS), received, err == nil)
 	p.clock.mu.Unlock()
 	p.logClockStep(step)
 	if previous != status.Ready {
-		p.log.Warn("cluster: clock admission changed", "ready", status.Ready, "reason", status.Reason, "skew", status.ClockSkew, "uncertainty", status.Uncertainty, "bound", status.Bound)
+		p.log.Warn("cluster: clock admission changed", "ready", status.Ready, "reason", status.AdmissionIssue(), "skew", status.ClockSkew, "uncertainty", status.Uncertainty, "bound", status.Bound)
+	}
+}
+
+// SetClockBound updates the pairwise clock bound at runtime when an auto-managed
+// full server enters or leaves remote transcode offload. When enabling a known
+// bound, it runs up to two immediate clock samples against PostgreSQL so
+// ClockReady can become true without waiting for two heartbeat intervals.
+func (p *Postgres) SetClockBound(ctx context.Context, bound time.Duration, known bool) {
+	if !p.clock.setBound(bound, known) {
+		return
+	}
+	if known && bound > 0 {
+		for i := 0; i < 2; i++ {
+			if ctx.Err() != nil {
+				return
+			}
+			p.checkClock(ctx)
+			if p.ClockReady() {
+				return
+			}
+		}
 	}
 }
 
 // ---- leadership --------------------------------------------------------------
 
-func (p *Postgres) electionLoop(ctx context.Context) {
+func (p *Postgres) electionLoop(ctx context.Context, done chan struct{}) {
 	defer p.wg.Done()
+	defer close(done)
 	var conn *pgx.Conn
-	defer func() { p.stepDown(conn, "stopping the election", nil) }()
+	defer func() { p.stepDown(context.Background(), conn, "stopping the election", nil) }()
 	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
+		var stepWaiters []chan struct{}
 		select {
 		case <-ctx.Done():
 			return
@@ -852,36 +1107,69 @@ func (p *Postgres) electionLoop(ctx context.Context) {
 				default:
 				}
 			}
+		case ch := <-p.stepSync:
+			stepWaiters = append(stepWaiters, ch)
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
+			}
+		}
+		for draining := true; draining; {
+			select {
+			case ch := <-p.stepSync:
+				stepWaiters = append(stepWaiters, ch)
+			default:
+				draining = false
+			}
+		}
+		if ctx.Err() != nil {
+			// Let the deferred stepDown release leadership and the lock before
+			// close(done) wakes any StepDown callers waiting on electionDone.
+			return
 		}
 		conn = p.electionStep(ctx, conn)
+		for _, ch := range stepWaiters {
+			close(ch)
+		}
 		t.Reset(p.o.ElectionInterval)
 	}
 }
 
-func (p *Postgres) stepDown(conn *pgx.Conn, reason string, err error) {
+func (p *Postgres) stepDown(ctx context.Context, conn *pgx.Conn, reason string, err error) {
 	epoch := p.lead.currentEpoch()
+	// 1. Revoke local leadership first so every RunAsLeader worker's context is
+	// cancelled and no new worker can start in this term.
+	p.lead.set(false, 0)
+	if epoch != 0 {
+		p.log.Warn("cluster: leadership lost", "reason", reason, "err", err)
+	}
+	// 2. Wait up to StepDownGrace (or ctx.Done()) for active RunAsLeader
+	// callbacks to finish before releasing cluster_leader and the advisory lock.
+	p.waitLeaderWorkers(ctx, p.o.StepDownGrace)
+	// 3. Only after workers exit (or grace expires), clear cluster_leader and
+	// close the lock connection so another node can safely take over.
 	if epoch != 0 {
 		// Clear only this term. The epoch stays available for fencing and
 		// the next winner increments it even if there was no current holder.
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		if _, releaseErr := p.db.ExecContext(ctx, `UPDATE cluster_leader SET node_id='' WHERE id=1 AND epoch=? AND node_id=?`,
+		dctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if _, releaseErr := p.db.ExecContext(dctx, `UPDATE cluster_leader SET node_id='' WHERE id=1 AND epoch=? AND node_id=?`,
 			epoch, p.local.Identity.NodeID); releaseErr != nil {
 			p.log.Warn("cluster: could not clear leader membership", "err", releaseErr)
 		}
 		cancel()
 	}
 	if conn != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		conn.Close(ctx)
+		cctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		conn.Close(cctx)
 		cancel()
 	}
 	if epoch != 0 {
-		p.log.Warn("cluster: leadership lost", "reason", reason, "err", err)
 		p.mu.Lock()
 		p.holdUntil = p.o.Now().Add(p.o.StepDownHold)
 		p.mu.Unlock()
 	}
-	p.lead.set(false, 0)
 }
 
 // electionStep probes the held lock or tries to take it; it returns the
@@ -893,7 +1181,7 @@ func (p *Postgres) electionStep(ctx context.Context, conn *pgx.Conn) *pgx.Conn {
 	p.mu.Unlock()
 	if resigned || !p.local.serverEligible() {
 		if conn != nil || leading {
-			p.stepDown(conn, "stepping down for shutdown", nil)
+			p.stepDown(ctx, conn, "stepping down for shutdown", nil)
 		}
 		return nil
 	}
@@ -901,7 +1189,7 @@ func (p *Postgres) electionStep(ctx context.Context, conn *pgx.Conn) *pgx.Conn {
 		// About to restart for an update: let a node that stays up lead
 		// (and publish connections without this node's addresses).
 		if leading {
-			p.stepDown(conn, "draining for an update; handing leadership over", nil)
+			p.stepDown(ctx, conn, "draining for an update; handing leadership over", nil)
 			return nil
 		}
 		return conn
@@ -933,14 +1221,14 @@ func (p *Postgres) electionStep(ctx context.Context, conn *pgx.Conn) *pgx.Conn {
 			if ctx.Err() != nil {
 				return conn // shutting down; the deferred close releases the lock
 			}
-			p.stepDown(conn, "database session lost", err)
+			p.stepDown(ctx, conn, "database session lost", err)
 			return nil
 		}
 		return conn
 	}
 	var got bool
 	if err := conn.QueryRow(qctx, `SELECT pg_try_advisory_lock($1, hashtext(current_schema()))`, p.o.LockKey).Scan(&got); err != nil {
-		p.stepDown(conn, "lock attempt failed", err)
+		p.stepDown(ctx, conn, "lock attempt failed", err)
 		return nil
 	}
 	if !got {
@@ -953,7 +1241,22 @@ RETURNING epoch`, p.local.Identity.NodeID, p.o.Now().UnixMilli()).Scan(&epoch)
 	if err != nil {
 		// Without a recorded epoch, give the lock back for another node.
 		p.log.Warn("cluster: record leader epoch", "err", err)
-		p.stepDown(conn, "epoch update failed", err)
+		p.stepDown(ctx, conn, "epoch update failed", err)
+		return nil
+	}
+	p.mu.Lock()
+	resigned = p.resigned
+	p.mu.Unlock()
+	if resigned {
+		// StepDown raced with lock acquisition; clear the newly recorded epoch
+		// and release the lock without ever advertising leadership.
+		dctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if _, releaseErr := p.db.ExecContext(dctx, `UPDATE cluster_leader SET node_id='' WHERE id=1 AND epoch=? AND node_id=?`,
+			epoch, p.local.Identity.NodeID); releaseErr != nil {
+			p.log.Warn("cluster: could not clear leader membership", "err", releaseErr)
+		}
+		cancel()
+		p.stepDown(ctx, conn, "stepping down for shutdown", nil)
 		return nil
 	}
 	p.log.Info("cluster: acquired leadership", "epoch", epoch)
@@ -991,49 +1294,56 @@ func (p *Postgres) othersCanLead(ctx context.Context) bool {
 // releases the leader lock at once, so another node takes over within an
 // election interval instead of waiting for this node to leave the cluster.
 // Call it at the start of a graceful shutdown. It waits (bounded by ctx)
-// for the lock to be released.
+// for stepDown — including leader worker exit and lock release — to complete.
 func (p *Postgres) StepDown(ctx context.Context) {
 	p.mu.Lock()
 	p.resigned = true
 	p.mu.Unlock()
-	if !p.IsLeader() {
+
+	p.runMu.Lock()
+	started := p.started
+	electionDone := p.electionDone
+	p.runMu.Unlock()
+	if !started || electionDone == nil {
 		return
 	}
-	done := make(chan struct{})
-	unsub := p.lead.subscribe(func(leader bool) {
-		if !leader {
-			select {
-			case <-done:
-			default:
-				close(done)
-			}
+	if ctx.Err() != nil {
+		select {
+		case p.stepWake <- struct{}{}:
+		default:
 		}
-	})
-	defer unsub()
-	select {
-	case p.stepWake <- struct{}{}:
-	default:
+		return
 	}
-	if !p.IsLeader() {
+	ack := make(chan struct{})
+	select {
+	case p.stepSync <- ack:
+	case <-electionDone:
+		return
+	case <-ctx.Done():
+		select {
+		case p.stepWake <- struct{}{}:
+		default:
+		}
 		return
 	}
 	select {
-	case <-done:
+	case <-ack:
+	case <-electionDone:
 	case <-ctx.Done():
 	}
 }
 
 // ---- event bus ---------------------------------------------------------------
 
-func (p *Postgres) setBusUp(up bool) {
-	p.mu.Lock()
-	p.busUp = up
-	p.mu.Unlock()
+func (p *Postgres) busDisconnected() {
+	if p.busUp.Swap(false) {
+		p.bus.deliver(TopicDisconnected, nil)
+	}
 }
 
 func (p *Postgres) listenLoop(ctx context.Context) {
 	defer p.wg.Done()
-	defer p.setBusUp(false)
+	defer p.busDisconnected()
 	backoff := p.o.MinBackoff
 	first := true
 	sleep := func() bool {
@@ -1050,7 +1360,11 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		conn, err := p.connect(ctx, "bus", nil)
 		if err == nil {
-			if _, err = conn.Exec(ctx, `LISTEN `+pgx.Identifier{p.Channel()}.Sanitize()); err != nil {
+			_, err = conn.Exec(ctx, `LISTEN `+pgx.Identifier{p.Channel()}.Sanitize())
+			if err == nil {
+				_, err = conn.Exec(ctx, `LISTEN ether_cache_invalidation`)
+			}
+			if err != nil {
 				conn.Close(context.Background())
 			}
 		}
@@ -1064,8 +1378,6 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 			}
 			continue
 		}
-		p.setBusUp(true)
-		p.busFail.OK()
 		// Resync after every LISTEN, the first one included: components
 		// fill their caches before the node joins (and Start may give up
 		// waiting for the bus or be retried), so events other nodes sent
@@ -1077,12 +1389,14 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 			p.log.Debug("cluster: event bus reconnected; resynchronising caches")
 		}
 		p.bus.deliver(TopicResync, nil)
+		p.busUp.Store(true)
+		p.busFail.OK()
 		p.busOnce.Do(func() { close(p.busReady) })
 		first = false
 		backoff = p.o.MinBackoff
 		err = p.receive(ctx, conn)
+		p.busDisconnected()
 		conn.Close(context.Background())
-		p.setBusUp(false)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1116,9 +1430,17 @@ func (p *Postgres) receive(ctx context.Context, conn *pgx.Conn) error {
 			}
 			continue
 		}
-		if n != nil {
-			p.dispatch(n.Payload)
+		if n == nil {
+			continue
 		}
+		if n.Channel == "ether_cache_invalidation" {
+			schema, topic, ok := strings.Cut(n.Payload, "\n")
+			if ok && schema == p.busSchema && (strings.HasPrefix(topic, "invalidate:") || topic == "catalog-tallies") && validTopic(topic) {
+				p.bus.deliver(topic, nil)
+			}
+			continue
+		}
+		p.dispatch(n.Payload)
 	}
 }
 
@@ -1131,7 +1453,7 @@ func (p *Postgres) dispatch(raw string) {
 	if env.Inc == p.inc {
 		return // our own Publish, already delivered locally
 	}
-	if env.Topic == TopicResync {
+	if env.Topic == TopicResync || env.Topic == TopicDisconnected {
 		return // local-only
 	}
 	p.bus.deliver(env.Topic, payload)
@@ -1146,6 +1468,10 @@ func (p *Postgres) connect(ctx context.Context, role string, params map[string]s
 	// A config copied from a live connection carries that connection's
 	// notification buffer hook; pgx installs a fresh one when nil.
 	cfg.OnNotification = nil
+	// It also carries the pool's per-connection commit tracer and notice
+	// hook. Leader and bus connections must not share them.
+	cfg.Tracer = nil
+	cfg.OnNotice = nil
 	rp := map[string]string{}
 	for k, v := range cfg.RuntimeParams {
 		rp[k] = v

@@ -35,6 +35,10 @@ func (i *instance) viewerAvatar(r *http.Request, v *frontend.Viewer, token strin
 	if err != nil || secret == "" {
 		return nil
 	}
+	return avatarWire(img, secret)
+}
+
+func avatarWire(img frontend.Image, secret string) object {
 	return object{
 		"id":    hash(img.Path),
 		"kind":  frontend.ImagePerson,
@@ -74,6 +78,11 @@ func (i *instance) tokens(w http.ResponseWriter, r *http.Request, access, refres
 		return
 	}
 	v, expires, err := resolver.ResolveDevice(r.Context(), access, d)
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		// The password was right; the database could not say whose sign-in it is.
+		problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+		return
+	}
 	if err != nil || v == nil {
 		fail(w, frontend.ErrUnauthorized)
 		return

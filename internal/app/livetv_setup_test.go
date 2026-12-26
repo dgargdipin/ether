@@ -34,9 +34,9 @@ func TestLiveTVSetupSourceIdentityAdmission(t *testing.T) {
 		remote, host string
 		code         int
 	}{
-		{"192.168.68.10:45000", "192.168.68.65:32552", 200},
-		{"8.8.8.8:45000", "192.168.68.65:32552", 403},
-		{"192.168.68.10:45000", "server.plex.direct", 404},
+		{"192.168.1.10:45000", "192.168.1.65:32552", 200},
+		{"8.8.8.8:45000", "192.168.1.65:32552", 403},
+		{"192.168.1.10:45000", "server.plex.direct", 404},
 	} {
 		r := httptest.NewRequest("POST", "http://"+tc.host+"/ether/api/livetv/channels/example/play", strings.NewReader("{}"))
 		r.RemoteAddr = tc.remote
@@ -77,7 +77,7 @@ func TestOpenSetupLANTunesVirtualChannel(t *testing.T) {
 	}
 	h := admin.NewHandler(admin.Deps{Config: a.cfg, Extensions: map[string]http.Handler{"livetv": service.Handler()}})
 	request := func(remote string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("POST", "http://192.168.68.65:32552/ether/api/livetv/channels/"+channel.ID+"/play", strings.NewReader("{}"))
+		r := httptest.NewRequest("POST", "http://192.168.1.65:32552/ether/api/livetv/channels/"+channel.ID+"/play", strings.NewReader("{}"))
 		r.RemoteAddr = remote
 		r.Header.Set("X-Ether-Request", "1")
 		r.Header.Set("Content-Type", "application/json")
@@ -93,7 +93,7 @@ func TestOpenSetupLANTunesVirtualChannel(t *testing.T) {
 		t.Fatal("remote request opened a source")
 	default:
 	}
-	rec := request("192.168.68.10:45000")
+	rec := request("192.168.1.10:45000")
 	if rec.Code != 200 {
 		t.Fatalf("LAN tune: %d %s", rec.Code, rec.Body.String())
 	}

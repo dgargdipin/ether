@@ -239,7 +239,7 @@ func TestBrowseFilterNegationAndOperators(t *testing.T) {
 	}
 
 	// Verify EXPLAIN uses indexes for credit/genre/country filters.
-	where, args, err := c.browseWhere(core.Filter{
+	where, args, err := c.browseWhere(ctx, core.Filter{
 		Type:             core.TypeMovie,
 		ExcludeGenres:    []string{"Drama"},
 		ExcludeCountries: []string{"United States of America"},
@@ -318,7 +318,7 @@ func TestUnicodeBrowseFilters(t *testing.T) {
 	}
 }
 
-func TestEnsureUnicodeFoldIndexesAndRollbackSafety(t *testing.T) {
+func TestUnicodeFoldMigrationAndRollbackSafety(t *testing.T) {
 	ctx := t.Context()
 	dbDir := t.TempDir()
 	dbPath := filepath.Join(dbDir, "ether.db")
@@ -361,7 +361,7 @@ func TestEnsureUnicodeFoldIndexesAndRollbackSafety(t *testing.T) {
 	}
 
 	// Simulate an upgraded v0.3.33 DB where pre-existing rows have NULL *_fold
-	// columns before the background backfill runs.
+	// columns before the fold migration runs.
 	for _, spec := range sqliteUnicodeFoldColumns {
 		if _, err := db.ExecContext(ctx, `UPDATE `+spec.table+` SET `+spec.foldCol+`=NULL`); err != nil {
 			t.Fatalf("clear %s.%s: %v", spec.table, spec.foldCol, err)
@@ -382,11 +382,11 @@ func TestEnsureUnicodeFoldIndexesAndRollbackSafety(t *testing.T) {
 		t.Fatalf("pre-backfill negated unicode title match: total=%d items=%v err=%v", page.Total, page.Items, err)
 	}
 
-	// Run background backfill + plain partial index creation twice (idempotent).
-	if err := c.EnsureUnicodeFoldIndexes(ctx); err != nil {
+	// Run the one-time migration after simulating legacy rows.
+	if _, err := db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component='catalog_unicode_fold' AND version=3`); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.EnsureUnicodeFoldIndexes(ctx); err != nil {
+	if err := store.Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 
@@ -425,7 +425,7 @@ func TestEnsureUnicodeFoldIndexesAndRollbackSafety(t *testing.T) {
 		}
 	}
 
-	// 3. Verify EXPLAIN QUERY PLAN uses the plain partial *_fold and *_unfolded indexes via MULTI-INDEX OR.
+	// 3. Verify EXPLAIN QUERY PLAN uses the plain partial *_fold and *_unfolded indexes in the actual exact-title and keyword lookups.
 	explain := func(q string, args ...any) string {
 		r, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+q, args...)
 		if err != nil {
@@ -442,8 +442,8 @@ func TestEnsureUnicodeFoldIndexesAndRollbackSafety(t *testing.T) {
 		}
 		return sb.String()
 	}
-	titlePred, titleArgs := store.FoldShadowEqSQL(store.SQLite, "title", "title_fold", "éclair")
-	if plan := explain(`SELECT key FROM catalog_titles WHERE type='movie' AND `+titlePred, titleArgs...); !strings.Contains(plan, "catalog_titles_title_fold") || !strings.Contains(plan, "catalog_titles_title_unfolded") {
+	titleQuery, titleArgs := guideArtworkQuery(store.SQLite, core.TypeMovie, "éclair", 2020)
+	if plan := explain(titleQuery, titleArgs...); !strings.Contains(plan, "catalog_titles_title_fold") || !strings.Contains(plan, "catalog_titles_title_unfolded") {
 		t.Fatalf("title plan missing fold/unfolded indexes:\n%s", plan)
 	}
 	kwPred, kwArgs := store.FoldShadowEqSQL(store.SQLite, "keyword", "keyword_fold", "équipe")
@@ -536,8 +536,8 @@ PRAGMA integrity_check;
 		t.Fatalf("sqlite3 CLI output = %q, want %q", strings.TrimSpace(string(out)), wantOut)
 	}
 
-	// 5. Re-open with Ether after the rollback session. Before EnsureUnicodeFoldIndexes
-	// runs again, invalidation triggers must have cleared stale folds so old values
+	// 5. Re-open with Ether after the rollback session. Invalidation
+	// triggers must have cleared stale folds so old values
 	// do not match and newly mutated unfolded values match via *_unfolded indexes.
 	db2, err := store.Open(ctx, dbDir)
 	if err != nil {
@@ -594,17 +594,39 @@ PRAGMA integrity_check;
 		t.Fatalf("post-rollback stale MatchPeople(renée) = %+v, err=%v", oldPeople, err)
 	}
 
-	// 6. Calling EnsureUnicodeFoldIndexes again drains every unfolded row written during rollback.
-	if err := c2.EnsureUnicodeFoldIndexes(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, spec := range sqliteUnicodeFoldColumns {
-		var unfolded int
-		if err := db2.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+spec.table+` WHERE `+spec.foldCol+` IS NULL AND `+spec.col+` GLOB '`+store.SQLiteNonASCIIGlob+`'`).Scan(&unfolded); err != nil {
+}
+
+// TagNames is what MediaBrowser clients send as Tags: a title matches when any
+// name is one of its provider keywords or owner tags.
+func TestBrowseTagNamesMatchKeywordOrOwnerTag(t *testing.T) {
+	ctx := t.Context()
+	c := newChunkTestCatalog(t)
+	released := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, title := range []core.Title{
+		{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Keyworded", Released: released, Keywords: []string{"action comedy"}},
+		{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Owner tagged", Released: released},
+		{Key: core.MovieKey(3), Type: core.TypeMovie, Title: "Neither", Released: released, Keywords: []string{"heist"}},
+	} {
+		if err := c.UpsertTitle(ctx, title, true); err != nil {
 			t.Fatal(err)
 		}
-		if unfolded != 0 {
-			t.Fatalf("after post-rollback drain, %s.%s still has %d unfolded rows", spec.table, spec.foldCol, unfolded)
+	}
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'favourites')`, int64(core.MovieKey(2))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		names []string
+		total int
+	}{
+		{"keyword", []string{"Action Comedy"}, 1},
+		{"owner tag", []string{"favourites"}, 1},
+		{"either", []string{"action comedy", "favourites"}, 2},
+		{"unknown", []string{"zzzz-nothing"}, 0},
+	} {
+		page, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie, TagNames: tc.names}, Limit: 5})
+		if err != nil || page.Total != tc.total {
+			t.Errorf("%s: total=%d, want %d, err=%v", tc.name, page.Total, tc.total, err)
 		}
 	}
 }

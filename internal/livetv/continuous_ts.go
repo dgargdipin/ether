@@ -48,6 +48,7 @@ func (s *Service) ServeContinuous(w http.ResponseWriter, r *http.Request, id str
 	if seq < 0 {
 		seq = 0
 	}
+	core.SetMediaPaced(w, true)
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	observed := s.observeContinuousMedia(w, ss)
@@ -69,7 +70,7 @@ func (s *Service) ServeContinuous(w http.ResponseWriter, r *http.Request, id str
 		}
 	}()
 	for {
-		seg, err := tl.segment(r.Context(), seq)
+		seg, _, err := tl.segment(r.Context(), seq)
 		if errors.Is(err, core.ErrNotFound) && r.Context().Err() == nil && !ss.isClosed() {
 			// The producer is between segments or restarting; keep the edge.
 			tl.mu.Lock()
@@ -109,6 +110,7 @@ func (s *Service) serveBroadcastContinuous(w http.ResponseWriter, r *http.Reques
 	if latest, ok := index.Latest(); ok {
 		after = latest.Seq - 1
 	}
+	core.SetMediaPaced(w, true)
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	observed := s.observeContinuousMedia(w, ss)

@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { presetForFreeBytes } from "../pages/cache/presets";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 import { renderAppWith } from "./routes";
 
 const WAIT = { timeout: 4000 };
@@ -29,6 +29,18 @@ describe("Cache management", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
+  it("shows and clears rendered posters from Cache artwork", async () => {
+    const { fake } = renderApp("/cache/artwork");
+    const artwork = await screen.findByRole("main", { name: "Artwork" }, WAIT);
+    expect(await within(artwork).findByText("Rendered posters", {}, WAIT)).toBeVisible();
+    expect(await within(artwork).findByText("20.0 MiB", {}, WAIT)).toBeVisible();
+    const clear = within(artwork).getByRole("button", { name: "Clear rendered posters" });
+    expect(clear).toBeEnabled();
+    fireEvent.click(clear);
+    expect(await within(artwork).findByText("0 B", {}, WAIT)).toBeVisible();
+    expect(calls(fake, "DELETE", "/discovery/overlays/cache")).toHaveLength(1);
+  });
+
   it("imports releases from a server folder and refreshes the release library", async () => {
     const { fake } = renderApp("/cache/library");
     fireEvent.click(await screen.findByRole("button", { name: "Import an existing setup" }, WAIT));
@@ -82,12 +94,61 @@ describe("Cache management", () => {
     const { fake } = renderApp("/cache", { cluster: true });
     fireEvent.click(await screen.findByRole("button", { name: "Edit policy" }, WAIT));
     fireEvent.click(screen.getByRole("radio", { name: /Shared NAS/ }));
-    fireEvent.change(screen.getByLabelText("NAS mount path on this node"), {
+    fireEvent.change(screen.getByLabelText("Share"), {
       target: { value: "/mnt/ether-cache" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(fake.state.config.cache.storage).toBe("shared"));
     expect(fake.state.config.cache.dir).toBe("/mnt/ether-cache");
+  });
+  it("shows a cache folder validation error beside the input without a generic banner", async () => {
+    renderApp("/cache", { windowsCache: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Edit policy" }, WAIT));
+    const dialog = screen.getByRole("dialog", { name: "Edit cache policy" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /Shared NAS/ }));
+    const folder = within(dialog).getByLabelText("Share");
+    fireEvent.change(folder, { target: { value: "Z:\\" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save policy" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Ether runs as a Windows service and can't see mapped drives.",
+    );
+    expect(folder).toHaveAttribute("aria-invalid", "true");
+    expect(within(dialog).queryByText("Something went wrong")).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("configuration is invalid")).not.toBeInTheDocument();
+  });
+  it("saves SMB NAS share with optional credentials and surfaces rejected sign-in inline", async () => {
+    const { fake } = renderApp("/cache");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit policy" }, WAIT));
+    const dialog = screen.getByRole("dialog", { name: "Edit cache policy" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /Shared NAS/ }));
+    fireEvent.change(within(dialog).getByLabelText("Share"), {
+      target: { value: "smb://nas.local/media/ether-cache" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Username (optional)"), {
+      target: { value: "ether" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Password (optional)"), {
+      target: { value: "s3cr3t" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save policy" }));
+    await waitFor(() =>
+      expect(fake.state.config.cache.nasShare).toBe("smb://nas.local/media/ether-cache"),
+    );
+    expect(fake.state.config.cache.username).toBe("ether");
+    expect(fake.state.config.cache.password).toBe("••••");
+  });
+  it("shows rejected NAS credentials beside the share input", async () => {
+    renderApp("/cache", { nasError: "password" });
+    fireEvent.click(await screen.findByRole("button", { name: "Edit policy" }, WAIT));
+    const dialog = screen.getByRole("dialog", { name: "Edit cache policy" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /Shared NAS/ }));
+    const share = within(dialog).getByLabelText("Share");
+    fireEvent.change(share, { target: { value: "smb://nas/share/ether-cache" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save policy" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The NAS rejected that username or password.",
+    );
+    expect(share).toHaveAttribute("aria-invalid", "true");
   });
   it("allows NAS storage on a standalone server without cluster setup", async () => {
     const { fake } = renderApp("/cache");
@@ -95,8 +156,10 @@ describe("Cache management", () => {
     const nas = screen.getByRole("radio", { name: /Shared NAS/ });
     expect(nas).toBeEnabled();
     fireEvent.click(nas);
-    expect(screen.getByText(/No cluster is required/)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("NAS mount path on this node"), {
+    expect(
+      screen.getByText("Enter a NAS share or choose a folder you already mounted."),
+    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Share"), {
       target: { value: "/Volumes/media/ether-cache" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
@@ -130,6 +193,43 @@ describe("Cache management", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(fake.state.config.cache.mode).toBe("off"));
     expect(screen.getByRole("button", { name: "Read ahead while playing" })).toBeDisabled();
+  });
+  it("shows the automatic opening-window default and saves it again after a fixed size", async () => {
+    const { fake } = renderApp("/cache/preloading", {}, (server) => {
+      delete server.state.config.cache.detailBytes;
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "More options: Opening & playback warming" }, WAIT),
+    );
+    const mode = screen.getByRole("button", { name: "Opening window" });
+    const about = screen.getByRole("button", { name: "About Opening window" });
+    expect(mode).toHaveTextContent("Automatic");
+    expect(screen.queryByRole("spinbutton", { name: "Fixed size" })).toBeNull();
+    fireEvent.click(about);
+    const info = await screen.findByRole("dialog", { name: "Opening window" }, WAIT);
+    expect(within(info).getByRole("heading", { name: "Default" })).toBeVisible();
+    expect(
+      within(info).getByText("Automatic: about 25 seconds of the source, capped at 256 MiB."),
+    ).toBeVisible();
+    fireEvent.keyDown(info, { key: "Escape" });
+    await pickToolbarOption("Opening window", "Fixed size");
+    const size = screen.getByRole("spinbutton", { name: "Fixed size" });
+    expect(size).toHaveValue(32);
+    fireEvent.change(size, { target: { value: "8" } });
+    await pickToolbarOption("Opening window", "Fixed size");
+    expect(size).toHaveValue(8);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(fake.state.config.cache.detailBytes).toBe(8 * 1024 ** 2));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull());
+
+    await pickToolbarOption("Opening window", "Automatic");
+    expect(mode).toHaveTextContent("Automatic");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(fake.state.config.cache.detailBytes).toBe(0));
+    expect(calls(fake, "PATCH", "/config/cache").map((call) => call.body)).toEqual([
+      { detailBytes: 8 * 1024 ** 2 },
+      { detailBytes: 0 },
+    ]);
   });
   it("finds whole library files beside releases and clears only the selected file", async () => {
     const { fake } = renderApp("/cache/explorer");
@@ -189,7 +289,7 @@ describe("Cache management", () => {
     await waitFor(() => expect(calls(fake, "POST", "/cache/pin")).toHaveLength(1));
     expect((await screen.findAllByText("Kept by you")).length).toBeGreaterThan(0);
   });
-  it("saves a household blend and rolling TV window from Preloading with explanations", async () => {
+  it("saves a catalogue mode and rolling TV window from Preloading with explanations", async () => {
     const { fake } = renderApp("/cache");
     await chooseProfile(/Cinema node/);
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
@@ -199,11 +299,12 @@ describe("Cache management", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Preloading" }));
     expect(
       await screen.findByRole("button", { name: "Selection strategy" }, WAIT),
-    ).toHaveTextContent("Smart household blend");
+    ).toHaveTextContent("Only what your household watches");
     expect(screen.getByRole("button", { name: "Include in your shelf" })).toHaveTextContent(
       "Movies & TV episodes",
     );
     await pickToolbarOption("Include in your shelf", "TV episodes only");
+    await pickToolbarOption("Selection strategy", "Household picks and popular titles");
     fireEvent.change(screen.getByLabelText("Household influence"), { target: { value: "80" } });
     fireEvent.change(screen.getByLabelText("Episode window per show"), { target: { value: "6" } });
     await pickToolbarOption("Learn from", "All active shared viewers");
@@ -216,8 +317,9 @@ describe("Cache management", () => {
     expect(fake.state.config.cache.preloadEpisodesAhead).toBe(6);
     expect(fake.state.config.cache.preloadContent).toBe("tv");
     expect(fake.state.config.cache.preloadHouseholdWeight).toBe(80);
+    expect(fake.state.config.cache.preloadSource).toBe("popular");
     expect(fake.state.config.cache.preloadHouseholdScope).toBe("all");
-    fireEvent.click(screen.getByRole("tab", { name: "Preload selection" }));
+    await openSection("Preload selection", "Preloading");
     expect((await screen.findAllByText(/Severance · S02E04/)).length).toBeGreaterThan(0);
     expect(screen.getByText(/Next in a household viewing sequence/)).toBeInTheDocument();
   });
@@ -339,17 +441,131 @@ describe("Cache management", () => {
   });
   it("shows cached, queued, and failed shelf states", async () => {
     const { fake } = renderApp("/cache/preloading");
-    const activity = await screen.findByRole("tab", { name: "Preload activity" }, WAIT);
-    fireEvent.click(activity);
+    await screen.findByRole("tab", { name: "Preloading · Settings", selected: true }, WAIT);
+    await openSection("Preload activity", "Preloading");
     expect(await screen.findByText("Shelf manifest", {}, WAIT)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Preload selection" }));
+    await openSection("Preload selection", "Preloading");
     expect(screen.queryByText("Shelf manifest")).not.toBeInTheDocument();
     expect(screen.getAllByText("Cached").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Queued").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Failed").length).toBeGreaterThan(0);
-    expect(screen.getByText(/Titles chosen for the local shelf/)).toBeInTheDocument();
+    expect(screen.getByText(/^Selected .+ · 3 viewers considered$/)).toBeInTheDocument();
     expect(calls(fake, "GET", "/cache/").length).toBeGreaterThan(0);
   });
+  it("keeps Explorer visible during a cold drive read and shows available releases", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let reads = 0;
+    renderAppWith("/cache/explorer", (method, path, _body, query) => {
+      if (method !== "GET" || path !== "/cache/" || query.get("files") !== "1") return;
+      reads++;
+      if (reads === 1) {
+        return Response.json({ pending: true }, { status: 202, headers: { "Retry-After": "1" } });
+      }
+      const releases =
+        reads === 2
+          ? [{ ReleaseID: "known", Title: "Known release", Bytes: 100, Size: 100, Pins: [] }]
+          : [];
+      return {
+        readingDrive: reads === 2,
+        releases,
+        files: reads === 2 ? null : [],
+        preload: {},
+      };
+    });
+    const explorer = await screen.findByRole("region", { name: "Cache explorer" }, WAIT);
+    expect(await within(explorer).findByText("Still reading this drive", {}, WAIT)).toBeVisible();
+    expect(within(explorer).getByLabelText("Search cached media")).toBeVisible();
+    expect(within(explorer).queryByText("0 items")).toBeNull();
+    expect(within(explorer).queryByText("No retained media yet")).toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(await within(explorer).findByText("Known release", {}, WAIT)).toBeVisible();
+    expect(within(explorer).getByText("1 item")).toBeVisible();
+    expect(within(explorer).getByText("Still reading this drive")).toBeVisible();
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(explorer).findByText("No retained media yet", {}, WAIT)).toBeVisible();
+    expect(within(explorer).queryByText("Still reading this drive")).toBeNull();
+  });
+
+  it("retains known Explorer rows during a partial refresh and replaces them when ready", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let reads = 0;
+    renderAppWith("/cache/explorer", (method, path) => {
+      if (method !== "GET" || path !== "/cache/") return;
+      const warm = ++reads === 1;
+      return {
+        directory: "/fixture/cache",
+        readingDrive: reads === 2,
+        releases: warm
+          ? [{ ReleaseID: "retained", Title: "Retained release", Bytes: 100, Size: 100, Pins: [] }]
+          : [],
+        files: warm
+          ? [
+              {
+                libraryKey: "fixture",
+                library: "Review",
+                ref: "fixture",
+                name: "Retained file.iso",
+                size: 20,
+                inUse: false,
+              },
+            ]
+          : reads === 2
+            ? null
+            : [],
+        preload: {},
+      };
+    });
+    const explorer = await screen.findByRole("region", { name: "Cache explorer" }, WAIT);
+    expect(await within(explorer).findByText("Retained file.iso", {}, WAIT)).toBeVisible();
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(explorer).findByText("Still reading this drive", {}, WAIT)).toBeVisible();
+    expect(within(explorer).getByText("Retained release")).toBeVisible();
+    expect(within(explorer).getByText("Retained file.iso")).toBeVisible();
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(explorer).findByText("No retained media yet", {}, WAIT)).toBeVisible();
+    expect(within(explorer).queryByText("Retained file.iso")).toBeNull();
+  });
+
+  it("marks unknown disk usage and shows known totals while the drive is still reading", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let reads = 0;
+    renderAppWith("/cache", (method, path) => {
+      if (method !== "GET" || path !== "/cache/") return;
+      const ready = ++reads > 1;
+      return {
+        readingDrive: true,
+        used: ready ? 1024 ** 3 : 0,
+        budget: 2 * 1024 ** 3,
+        protectedBytes: 0,
+        releases: ready ? [{ Title: "Known release", Bytes: 1024 ** 3, Pins: [] }] : [],
+        preload: {},
+        prefetch: {},
+        metrics: { hits: 0, misses: 0, servedBytes: 0, evictedBytes: 0 },
+      };
+    });
+    expect(await screen.findByText("Still reading this drive", {}, WAIT)).toBeVisible();
+    const disk = screen.getByText("On disk").parentElement!;
+    expect(within(disk).getAllByText("—")).toHaveLength(2);
+    expect(within(disk).queryByText(/0 releases/)).toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(await within(disk).findByText("1 release on this node", {}, WAIT)).toBeVisible();
+    expect(within(disk).getByText("1.0 GiB")).toBeVisible();
+    expect(within(disk).queryByText("—")).toBeNull();
+    expect(screen.getByText("Still reading this drive")).toBeVisible();
+  });
+
   it("refreshes explorer releases and totals without losing the filter", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let count = 0;
@@ -522,12 +738,200 @@ describe("Cache management", () => {
     expect(cards.length).toBeGreaterThan(0);
     const disc = screen.getByText("Archive-one.iso").closest('[role="listitem"]');
     expect(disc).toHaveTextContent("Recordings");
-    expect(screen.getByRole("button", { name: "Clear Archive-two.iso" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Clear Archive-two.iso" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pin Interstellar" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Pin Interstellar" }));
+    fireEvent.click(screen.getByText("Archive-two.iso"));
+    const fileDialog = await screen.findByRole("dialog", { name: "Archive-two.iso" }, WAIT);
+    expect(within(fileDialog).getByRole("button", { name: "Clear" })).toBeDisabled();
+    fireEvent.click(within(fileDialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByText("Interstellar"));
+    const pinDialog = await screen.findByRole("dialog", { name: "Interstellar" }, WAIT);
+    fireEvent.click(within(pinDialog).getByRole("button", { name: "Keep in cache" }));
     await waitFor(() => expect(calls(fake, "POST", "/cache/pin")).toHaveLength(1));
+    fireEvent.click(within(pinDialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
     fireEvent.click(screen.getByText("Arrival"));
     expect(await screen.findByRole("dialog", { name: "Arrival" }, WAIT)).toBeInTheDocument();
+  });
+  it("resolves indexer names, defaults to last used desc, and sorts by clicking column headers", async () => {
+    const { fake } = renderApp("/cache/library");
+    expect(
+      await screen.findByRole("button", { name: "Dune.Part.Two.2024.2160p.WEB-DL" }, WAIT),
+    ).toBeInTheDocument();
+
+    const releaseCalls = () => calls(fake, "GET", "/cache/vault/releases");
+    const lastParams = () => new URLSearchParams(releaseCalls().at(-1)?.path.split("?")[1] ?? "");
+    const rowNames = () =>
+      Array.from(document.querySelectorAll("tbody tr td:first-child button")).map(
+        (el) => el.textContent,
+      );
+
+    expect(lastParams().get("sort")).toBe("lastUsed");
+    expect(lastParams().get("dir")).toBe("desc");
+    expect(screen.getByText("Indexer A")).toBeInTheDocument();
+    expect(screen.getByText("Indexer B")).toBeInTheDocument();
+    expect(screen.getByText("Removed indexer")).toBeInTheDocument();
+    expect(screen.getByText("Uploaded")).toBeInTheDocument();
+    expect(screen.queryByText("idx_alpha_01")).not.toBeInTheDocument();
+    expect(screen.queryByText("idx_beta_02")).not.toBeInTheDocument();
+    expect(screen.queryByText("idx_removed_99")).not.toBeInTheDocument();
+    expect(screen.queryByText("owner:upload")).not.toBeInTheDocument();
+
+    const sortBtn = (label: string) => screen.getByRole("button", { name: `Sort by ${label}` });
+    expect(sortBtn("Last used").closest("th")).toHaveAttribute("aria-sort", "descending");
+    expect(sortBtn("Title").closest("th")).toHaveAttribute("aria-sort", "none");
+    expect(rowNames()).toEqual([
+      "Dune.Part.Two.2024.2160p.WEB-DL",
+      "Severance.S02E03.1080p.WEB-DL",
+      "Interstellar.2014.1080p.BluRay",
+      "Blade.Runner.2049.2160p.Remux",
+    ]);
+
+    fireEvent.click(sortBtn("Last used"));
+    await waitFor(() => expect(lastParams().get("dir")).toBe("asc"));
+    expect(sortBtn("Last used").closest("th")).toHaveAttribute("aria-sort", "ascending");
+    await waitFor(() =>
+      expect(rowNames()).toEqual([
+        "Blade.Runner.2049.2160p.Remux",
+        "Interstellar.2014.1080p.BluRay",
+        "Severance.S02E03.1080p.WEB-DL",
+        "Dune.Part.Two.2024.2160p.WEB-DL",
+      ]),
+    );
+
+    fireEvent.click(sortBtn("Title"));
+    await waitFor(() => expect(lastParams().get("sort")).toBe("name"));
+    expect(lastParams().get("dir")).toBe("asc");
+    expect(sortBtn("Title").closest("th")).toHaveAttribute("aria-sort", "ascending");
+    expect(sortBtn("Last used").closest("th")).toHaveAttribute("aria-sort", "none");
+    await waitFor(() =>
+      expect(rowNames()).toEqual([
+        "Blade.Runner.2049.2160p.Remux",
+        "Dune.Part.Two.2024.2160p.WEB-DL",
+        "Interstellar.2014.1080p.BluRay",
+        "Severance.S02E03.1080p.WEB-DL",
+      ]),
+    );
+
+    fireEvent.click(sortBtn("Title"));
+    await waitFor(() => expect(lastParams().get("dir")).toBe("desc"));
+    expect(sortBtn("Title").closest("th")).toHaveAttribute("aria-sort", "descending");
+    await waitFor(() =>
+      expect(rowNames()).toEqual([
+        "Severance.S02E03.1080p.WEB-DL",
+        "Interstellar.2014.1080p.BluRay",
+        "Dune.Part.Two.2024.2160p.WEB-DL",
+        "Blade.Runner.2049.2160p.Remux",
+      ]),
+    );
+
+    fireEvent.click(sortBtn("Source"));
+    await waitFor(() => expect(lastParams().get("sort")).toBe("source"));
+    expect(lastParams().get("dir")).toBe("asc");
+    await waitFor(() =>
+      expect(rowNames()).toEqual([
+        "Dune.Part.Two.2024.2160p.WEB-DL",
+        "Severance.S02E03.1080p.WEB-DL",
+        "Interstellar.2014.1080p.BluRay",
+        "Blade.Runner.2049.2160p.Remux",
+      ]),
+    );
+
+    const heading = screen.getByRole("heading", { level: 1 });
+    expect(within(heading).getByText("This node")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Interstellar.2014.1080p.BluRay" }));
+    const drawer = await screen.findByRole(
+      "dialog",
+      { name: "Interstellar.2014.1080p.BluRay" },
+      WAIT,
+    );
+    expect(within(drawer).getByText("Removed indexer")).toBeInTheDocument();
+    expect(within(drawer).queryByText("idx_removed_99")).not.toBeInTheDocument();
+    expect(within(drawer).queryByText(/Saved NZBs are kept/)).not.toBeInTheDocument();
+    const drawerFooter = drawer.querySelector("footer");
+    expect(drawerFooter).not.toBeNull();
+    expect(
+      within(drawerFooter as HTMLElement).getByRole("button", { name: "Check now" }),
+    ).toBeInTheDocument();
+  });
+  it("switches Library rows to stacked cards with a single Filter/Sort control below 768px", async () => {
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: query === "(max-width: 767px)",
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+
+    const { fake } = renderApp("/cache/library");
+    expect(
+      await screen.findByText("Dune.Part.Two.2024.2160p.WEB-DL", {}, WAIT),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Import an existing setup" }),
+    ).not.toBeInTheDocument();
+
+    const cards = () => screen.getAllByRole("listitem");
+    expect(cards()[0]).toHaveTextContent("Dune.Part.Two.2024.2160p.WEB-DL");
+    expect(cards()[0]).toHaveTextContent("Indexer A");
+    expect(cards()[2]).toHaveTextContent("Removed indexer");
+    expect(screen.queryByText("idx_alpha_01")).not.toBeInTheDocument();
+    expect(screen.queryByText("idx_removed_99")).not.toBeInTheDocument();
+
+    const lastParams = () =>
+      new URLSearchParams(
+        calls(fake, "GET", "/cache/vault/releases").at(-1)?.path.split("?")[1] ?? "",
+      );
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    await pickToolbarOption("Sort by", "Title");
+    await waitFor(() => expect(lastParams().get("sort")).toBe("name"));
+    expect(lastParams().get("dir")).toBe("asc");
+    await waitFor(() => expect(cards()[0]).toHaveTextContent("Blade.Runner.2049.2160p.Remux"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Order" }));
+    await waitFor(() => expect(lastParams().get("dir")).toBe("desc"));
+    await waitFor(() => expect(cards()[0]).toHaveTextContent("Severance.S02E03.1080p.WEB-DL"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Import an existing setup" }, WAIT),
+    );
+    const importDrawer = await screen.findByRole(
+      "dialog",
+      { name: "Import an existing setup" },
+      WAIT,
+    );
+    expect(importDrawer).toBeInTheDocument();
+    fireEvent.click(within(importDrawer).getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Import an existing setup" }),
+      ).not.toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByText("Dune.Part.Two.2024.2160p.WEB-DL"));
+    const drawer = await screen.findByRole(
+      "dialog",
+      { name: "Dune.Part.Two.2024.2160p.WEB-DL" },
+      WAIT,
+    );
+    expect(within(drawer).getByText("Indexer A")).toBeInTheDocument();
+    expect(within(drawer).queryByText(/Saved NZBs are kept/)).not.toBeInTheDocument();
+    const drawerFooter = drawer.querySelector("footer");
+    expect(drawerFooter).not.toBeNull();
+    expect(
+      within(drawerFooter as HTMLElement).getByRole("button", { name: "Check now" }),
+    ).toBeInTheDocument();
   });
 });

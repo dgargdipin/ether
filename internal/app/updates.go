@@ -26,8 +26,9 @@ import (
 
 // updateState wires the self-update manager into the app lifecycle.
 type updateState struct {
-	boot updater.StartupResult
-	mgr  *updater.Manager
+	boot             updater.StartupResult
+	mgr              *updater.Manager
+	versionRecordErr error
 }
 
 func (a *App) updatesDir() string { return filepath.Join(a.opts.DataDir, "updates") }
@@ -39,6 +40,10 @@ func (a *App) updatesDir() string { return filepath.Join(a.opts.DataDir, "update
 // the restored binary.
 func (a *App) confirmUpdateStartup() error {
 	a.updates = &updateState{}
+	a.updates.versionRecordErr = updater.RecordRunningVersion(a.updatesDir(), a.opts.Version, time.Now())
+	if err := a.updates.versionRecordErr; err != nil {
+		a.log.Warn("could not record running version", "err", err)
+	}
 	res, err := updater.ConfirmStartup(updater.StartupOptions{
 		Dir:            a.updatesDir(),
 		CurrentVersion: a.opts.Version,
@@ -99,17 +104,18 @@ func (a *App) initUpdates() {
 				Logger:         log,
 			})
 		},
-		Config:         func() config.Updates { return a.cfg.Get().Updates },
-		CurrentVersion: a.opts.Version,
-		Dir:            a.updatesDir(),
-		Target:         exe,
-		SelfApply:      selfApply,
-		NotifyReason:   why,
-		ActiveSessions: a.activeSessionCount,
-		RequestRestart: a.requestRestart,
-		Boot:           a.updates.boot,
-		Logger:         log,
-		NotifyKind:     notifyKind,
+		Config:             func() config.Updates { return a.cfg.Get().Updates },
+		CurrentVersion:     a.opts.Version,
+		Dir:                a.updatesDir(),
+		Target:             exe,
+		SelfApply:          selfApply,
+		NotifyReason:       why,
+		ActiveSessions:     a.activeSessionCount,
+		RequestRestart:     a.requestRestart,
+		Boot:               a.updates.boot,
+		VersionRecordError: a.updates.versionRecordErr,
+		Logger:             log,
+		NotifyKind:         notifyKind,
 		// The server identity only seeds the local staged-rollout hash.
 		InstallID:      installID,
 		OnStatusChange: a.publishDashboard,
@@ -166,13 +172,53 @@ func (a *App) initUpdates() {
 }
 
 // activeSessionCount is everything an update or maintenance restart would
-// interrupt under the shared liveness rule: actively playing local streams
-// (excluding paused, starting/abandoned, idle, prepared-only, and stopped).
+// interrupt under the shared liveness rule: actively playing local streams,
+// active brokered playback sessions, and active remote transcode worker
+// sessions (excluding paused, starting/abandoned, idle, prepared-only, and
+// stopped).
 func (a *App) activeSessionCount() int {
 	if a == nil {
 		return 0
 	}
-	return len((ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions())
+	local := (ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions()
+	seen := make(map[string]struct{}, len(local))
+	count := 0
+	add := func(id string) {
+		if id != "" {
+			if _, dup := seen[id]; dup {
+				return
+			}
+			seen[id] = struct{}{}
+		}
+		count++
+	}
+	for _, s := range local {
+		if s == nil {
+			continue
+		}
+		add(s.ID)
+	}
+	if a.brokerPlayback != nil {
+		for _, s := range a.brokerPlayback.Sessions() {
+			if s == nil || !core.SessionActiveStream(s) || liveProgrammeSource(s) {
+				continue
+			}
+			add(s.ID)
+		}
+	}
+	if a.deployment != nil && a.deployment.encoder != nil {
+		for _, enc := range a.deployment.encoder.ActiveMediaSessions() {
+			if enc == nil {
+				continue
+			}
+			id := enc.ID
+			if enc.ActivitySourceID != "" {
+				id = enc.ActivitySourceID
+			}
+			add(id)
+		}
+	}
+	return count
 }
 
 // runUpdates drives the manager for the lifetime of Run; an installed
@@ -184,13 +230,24 @@ func (a *App) runUpdates(ctx context.Context) {
 	a.updates.mgr.Run(ctx)
 }
 
+func (a *App) resumeAutomaticUpdates() error {
+	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.Updates) || a.updates == nil || a.updates.mgr == nil {
+		return updater.ErrUpdatesDisabled
+	}
+	return a.updates.mgr.ResumeAutomaticUpdates()
+}
+
 func (a *App) updateStatus(context.Context) any {
 	return a.updateSnapshot()
 }
 
 func (a *App) updateSnapshot() updater.ManagerStatus {
 	if a.updates == nil || a.updates.mgr == nil {
-		return updater.ManagerStatus{Current: a.opts.Version, Capability: updater.CapabilityDisabled, State: updater.StateIdle}
+		hold, err := updater.ReadAutomaticUpdateHold(a.updatesDir())
+		return updater.ManagerStatus{
+			Current: a.opts.Version, Capability: updater.CapabilityDisabled, State: updater.StateIdle,
+			AutomaticUpdateHold: hold, AutomaticUpdateStateUnavailable: err != nil || (a.updates != nil && a.updates.versionRecordErr != nil),
+		}
 	}
 	return a.updates.mgr.Status()
 }
@@ -231,6 +288,7 @@ func currentUpdateNotes(st updater.ManagerStatus) updateNotes {
 //	GET  /notes?version=      Markdown for this build or the signed available release
 //	POST /notes/dismiss      acknowledge the current build by version
 //	POST /check               check the feed now
+//	POST /resume-automatic    clear the local automatic update pause
 //	POST /apply               {"force": bool} — install as soon as idle (force: now)
 //	POST /dismiss-installed   hide the "Updated to X" note
 func (a *App) updatesHandler() http.Handler {
@@ -332,6 +390,17 @@ func (a *App) updatesHandler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, a.updates.mgr.Status())
 	})
+	mux.HandleFunc("POST /resume-automatic", ownerOnly(func(w http.ResponseWriter, r *http.Request, _ *core.Viewer) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.Updates) {
+			return
+		}
+		if err := a.resumeAutomaticUpdates(); err != nil {
+			a.log.Warn("could not resume automatic updates", "err", err)
+			writeError(w, http.StatusServiceUnavailable, "resume_failed", "Could not resume automatic updates.")
+			return
+		}
+		writeJSON(w, http.StatusOK, a.updateSnapshot())
+	}))
 	mux.HandleFunc("POST /apply", func(w http.ResponseWriter, r *http.Request) {
 		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.Updates) {
 			return

@@ -15,15 +15,12 @@ var _ frontend.LibraryScopeReader = (*Service)(nil)
 // libraryBrowseFilter composes the source pool and visible rules in indexed SQL.
 func (s *Service) libraryBrowseFilter(ctx context.Context, v *core.User, lib core.Library, req core.Filter) core.Filter {
 	f := req
-	f.CatalogueSources = lib.Sources
-	if lib.Source == core.LibraryLocalFolders {
-		f.CatalogueSources = []string{core.LocalCatalogueSource(lib.ID)}
-	}
-	if lib.Source == core.LibraryCatalog && !lib.ArrBacked() {
+	f.CatalogueSources = lib.BrowseSources()
+	if lib.Source == core.LibraryCatalog && !lib.ArrBacked() && !lib.FolderOnly() {
 		f.ManualLibraryID = lib.ID
 	}
 	for _, source := range f.CatalogueSources {
-		if source == "tmdb-movies" || source == "tmdb-tv" {
+		if !lib.HasFolderSources() && (source == "tmdb-movies" || source == "tmdb-tv") {
 			f.CatalogueSources = nil // The union includes the full catalogue.
 			break
 		}
@@ -66,7 +63,7 @@ func (s *Service) LibraryBrowseFilter(ctx context.Context, viewer *core.Viewer, 
 	if err != nil {
 		return req, false, nil
 	}
-	if stored.Source != core.LibraryBuiltin && stored.Source != core.LibraryCatalog && stored.Source != core.LibraryCollection && stored.Source != core.LibraryLocalFolders {
+	if stored.Source != core.LibraryBuiltin && stored.Source != core.LibraryCatalog && stored.Source != core.LibraryCollection {
 		return req, false, nil
 	}
 	if stored.Source == core.LibraryCollection && stored.CollectionID <= 0 {
@@ -240,7 +237,7 @@ func (s *Service) arrChildSources(ctx context.Context, v *core.User, parent *cor
 		libSource := ""
 		if lib.ArrBacked() {
 			libSource = lib.Sources[0]
-		} else if lib.Source == core.LibraryLocalFolders {
+		} else if lib.FolderOnly() {
 			libSource = core.LocalCatalogueSource(lib.ID)
 		}
 		if len(scoped) > 0 && (libSource == "" || !slices.Contains(scoped, libSource)) {
@@ -256,4 +253,154 @@ func (s *Service) arrChildSources(ctx context.Context, v *core.User, parent *cor
 		sources = append(sources, libSource)
 	}
 	return slices.Compact(sources)
+}
+
+// OwnedChildren implements frontend.OwnedChildrenReader so frontends that load
+// show/season children directly from the catalogue (such as Plex) respect local
+// folder and Arr episode ownership whenever the request is scoped to an owned
+// library or the show is only reachable through owned libraries.
+func (s *Service) OwnedChildren(ctx context.Context, v *core.User, parent *core.Title, recursive bool) ([]core.Title, bool, error) {
+	if v == nil || parent == nil || (parent.Type != core.TypeShow && parent.Type != core.TypeSeason) {
+		return nil, false, nil
+	}
+	var scoped []string
+	if scope, ok := core.LibraryVisibilityScope(ctx); ok {
+		scoped = scope.CatalogueSources
+	}
+	arrSources := s.arrChildSources(ctx, v, parent, scoped)
+	if len(arrSources) == 0 {
+		return nil, false, nil
+	}
+	items, err := s.d.ArrChildren(ctx, *parent, recursive, arrSources)
+	if err != nil {
+		return nil, true, err
+	}
+	if s.d.StepAside != nil && len(items) > 0 {
+		items = s.d.StepAside.FilterAvailable(core.WithCatalogViewer(ctx, v), items)
+	}
+	return items, true, nil
+}
+
+// ownedChildrenMayScope reports whether show episodes in ctx may be restricted
+// to owned local-folder or Arr libraries (so EpisodeBatch must not substitute
+// unscoped canonical catalogue episodes).
+func (s *Service) ownedChildrenMayScope(ctx context.Context, v *core.User) bool {
+	if s.d.ArrChildren == nil || s.d.PluginLibraries == nil || v == nil {
+		return false
+	}
+	if scope, ok := core.LibraryVisibilityScope(ctx); ok && len(scope.CatalogueSources) == 1 &&
+		(core.IsLocalCatalogueSource(scope.CatalogueSources[0]) || core.IsArrCatalogueSource(scope.CatalogueSources[0])) {
+		return true
+	}
+	if v.AllowsLibrary(core.LibraryShows) {
+		if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryShows); err == nil && !lib.Hidden && lib.Source == core.LibraryBuiltin {
+			if _, _, published := s.publishedLibrary(ctx, lib); published {
+				return false
+			}
+		}
+	}
+	// Without a visible owned show library, the per-show resolver cannot
+	// select owned episode membership even if the built-in section is hidden.
+	libs, err := s.readFilterLibraries(ctx, v)
+	if err != nil {
+		return true
+	}
+	for _, lib := range libs {
+		if mt := filterMediaType(lib); mt != core.TypeShow && mt != "" {
+			continue
+		}
+		if lib.ArrBacked() || lib.FolderOnly() {
+			return true
+		}
+	}
+	return false
+}
+
+// ownedEpisodeSources resolves library precedence for the requested shows.
+// A show present in a published catalogue library uses its catalogue order.
+// A show admitted only through an owned source uses that source's episodes.
+func (s *Service) ownedEpisodeSources(ctx context.Context, v *core.Viewer, shows []core.RatingKey) (map[string][]core.RatingKey, error) {
+	if s.d.PluginLibraries == nil || v == nil || len(shows) == 0 {
+		return nil, nil
+	}
+	var scoped []string
+	if scope, ok := core.LibraryVisibilityScope(ctx); ok {
+		scoped = scope.CatalogueSources
+	}
+	if len(scoped) == 0 && !s.ownedChildrenMayScope(ctx, v) {
+		return nil, nil
+	}
+	membership, ok := s.d.PluginLibraries.(interface {
+		MembersOf(context.Context, core.Library, []core.RatingKey) (map[core.RatingKey]bool, error)
+	})
+	if !ok {
+		return nil, core.ErrUnsupported
+	}
+	unowned := make(map[core.RatingKey]bool)
+	bySource := make(map[string][]core.RatingKey)
+	libraries, err := s.readFilterLibraries(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	for _, lib := range libraries {
+		if mt := filterMediaType(lib); mt != core.TypeShow && mt != "" {
+			continue
+		}
+		var source string
+		switch {
+		case lib.ArrBacked():
+			source = lib.Sources[0]
+		case lib.FolderOnly():
+			source = core.LocalCatalogueSource(lib.ID)
+		}
+		if len(scoped) > 0 && (source == "" || !slices.Contains(scoped, source)) {
+			continue
+		}
+		members, err := membership.MembersOf(ctx, lib, shows)
+		if err != nil {
+			return nil, err
+		}
+		for key, allowed := range members {
+			if !allowed {
+				continue
+			}
+			if source == "" {
+				unowned[key] = true
+			} else {
+				bySource[source] = append(bySource[source], key)
+			}
+		}
+	}
+	for source, keys := range bySource {
+		bySource[source] = slices.DeleteFunc(keys, func(key core.RatingKey) bool { return unowned[key] })
+	}
+	return bySource, nil
+}
+
+// OwnedEpisodesPage applies the same library precedence as OwnedChildren to
+// each of the candidate shows before loading the owned episode sets.
+func (s *Service) OwnedEpisodesPage(ctx context.Context, v *core.Viewer, shows []core.RatingKey) (map[core.RatingKey][]core.Title, error) {
+	if s.d.OwnedEpisodesPage == nil {
+		return nil, nil
+	}
+	bySource, err := s.ownedEpisodeSources(ctx, v, shows)
+	if err != nil || len(bySource) == 0 {
+		return nil, err
+	}
+	pages, err := s.d.OwnedEpisodesPage(ctx, bySource)
+	if err != nil || s.d.StepAside == nil || len(pages) == 0 {
+		return pages, err
+	}
+	var items []core.Title
+	for _, page := range pages {
+		items = append(items, page...)
+	}
+	allowed := make(map[core.RatingKey]bool, len(items))
+	for _, item := range s.d.StepAside.FilterAvailable(core.WithCatalogViewer(ctx, v), items) {
+		allowed[item.Key] = true
+	}
+	for show, page := range pages {
+		pages[show] = slices.DeleteFunc(page, func(item core.Title) bool { return !allowed[item.Key] })
+	}
+	return pages, nil
 }

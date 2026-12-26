@@ -55,7 +55,7 @@ function DurationField({
               aria-pressed={value === p.value}
               onClick={() => onChange(p.value)}
               className={cn(
-                "rounded-full border px-2 py-0.5 text-xs transition-colors",
+                "rounded-full border px-2 py-0.5 text-xs transition-colors max-md:min-h-10 max-md:px-3",
                 value === p.value
                   ? "border-primary bg-primary-subtle text-primary"
                   : "border-border text-fg-muted hover:text-fg",
@@ -118,7 +118,7 @@ export function EventPicker({
             {t("{count} chosen", { count: selected.length })}
           </span>
         </label>
-        <div className="max-h-72 overflow-y-auto">
+        <div className="md:max-h-72 md:overflow-y-auto">
           {byDomain.map(([domain, evs]) => (
             <div key={domain} className="py-1">
               <p className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">
@@ -206,7 +206,7 @@ function ParamEditor({
                   onChange(next.size > 0 ? [...next] : ["*"]);
                 }}
                 className={cn(
-                  "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                  "rounded-full border px-2.5 py-1 text-xs transition-colors max-md:min-h-10 max-md:px-3",
                   selected.has(c.id)
                     ? "border-primary bg-primary-subtle text-primary"
                     : "border-border text-fg-muted hover:text-fg",
@@ -400,7 +400,7 @@ function LibraryParam({
                 onChange(next.size ? [...next] : undefined);
               }}
               className={cn(
-                "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                "rounded-full border px-2.5 py-1 text-xs transition-colors max-md:min-h-10 max-md:px-3",
                 selected.has(l.id)
                   ? "border-primary bg-primary-subtle text-primary"
                   : "border-border text-fg-muted hover:text-fg",
@@ -707,7 +707,7 @@ export function NodeInspector({
                       aria-pressed={cfg.cron === p.cron}
                       onClick={() => setCfg({ cron: p.cron })}
                       className={cn(
-                        "rounded-full border px-2 py-0.5 text-xs transition-colors",
+                        "rounded-full border px-2 py-0.5 text-xs transition-colors max-md:min-h-10 max-md:px-3",
                         cfg.cron === p.cron
                           ? "border-primary bg-primary-subtle text-primary"
                           : "border-border text-fg-muted hover:text-fg",

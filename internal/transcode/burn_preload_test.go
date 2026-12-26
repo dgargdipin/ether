@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,7 +58,7 @@ func TestPrepareTextBurnReusesAuthoredSubtitleCache(t *testing.T) {
 	spec.Input = input
 	// The Manager has no runner. Burn-in must share the authored cache and
 	// read only attachment metadata from the input.
-	if err := m.prepareTextBurn(ctx, &spec, "", dir, release, time.Second); err != nil {
+	if err := m.prepareTextBurn(ctx, &spec, "", dir, release, time.Second, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(spec.TextBurnPath)
@@ -100,14 +103,82 @@ func TestColdHLSCancelStopsUnindexedTextBurnScan(t *testing.T) {
 	}
 }
 
+type burnCooldownLease struct {
+	core.EncoderInputLease
+	read func() error
+}
+
+func (s burnCooldownLease) SubtitleInputCooldown(string) func() error { return s.read }
+
+func TestTextBurnPreservesProviderCooldownWithoutRestartingScan(t *testing.T) {
+	for _, indexedPause := range []bool{true, false} {
+		t.Run(map[bool]string{true: "indexed read", false: "ffmpeg scan"}[indexedPause], func(t *testing.T) {
+			pause := &core.SourceCooldownError{Account: "fixture", Until: time.Now().Add(4 * time.Minute), Cause: core.ErrSourceUnavailable}
+			var cooling atomic.Bool
+			var indexedReads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				indexedReads.Add(1)
+				if r.URL.Query().Get("subtitle") != "1" || r.URL.Query().Get("background") != "1" || r.Header.Get(core.EncoderInputScopeHeader) != "test-scope" {
+					t.Error("indexed read lost its subtitle lane or encoder scope")
+				}
+				if indexedPause {
+					cooling.Store(true)
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			}))
+			defer server.Close()
+
+			lease := burnCooldownLease{read: func() error {
+				if cooling.Load() {
+					return pause
+				}
+				return nil
+			}}
+			fr := newFakeRunner()
+			scans := 0
+			fr.runFunc = func(_ context.Context, cmd Command) error {
+				scans++
+				u, err := url.Parse(argValue(cmd.Args, "-i"))
+				if err != nil || u.Query().Get("subtitle") != "1" || u.Query().Has("background") ||
+					!strings.Contains(argValue(cmd.Args, "-headers"), core.EncoderInputScopeHeader+": test-scope") {
+					t.Error("FFmpeg scan lost its scoped subtitle input or foreground lane")
+				}
+				cooling.Store(true)
+				return errors.New("input/output error")
+			}
+			m := &Manager{runner: fr}
+			info := core.MediaInfo{Container: ContainerMatroska, Streams: []core.StreamInfo{{Index: 0, Type: "video"}, {Index: 2, Type: "subtitle", Codec: "subrip"}}}
+			spec := baseSpec(info, core.Decision{BurnSubtitles: true, SubtitleStream: 2})
+			spec.Input = server.URL + "/src/play/generation"
+			spec.InputScopeHeaders = map[string]string{core.EncoderInputScopeHeader: "test-scope"}
+			err := m.prepareTextBurn(t.Context(), &spec, "ffmpeg", t.TempDir(), "release", time.Second, lease)
+			if !errors.Is(err, pause) || !core.SourceRetryAt(err).Equal(pause.Until) {
+				t.Fatalf("subtitle staging error = %v, want %v", err, pause)
+			}
+			wantScans := 1
+			if indexedPause {
+				wantScans = 0
+			}
+			if indexedReads.Load() != 1 || scans != wantScans || spec.TextBurnPath != "" {
+				t.Fatalf("indexed reads=%d scans=%d staged=%t", indexedReads.Load(), scans, spec.TextBurnPath != "")
+			}
+		})
+	}
+}
+
 // flowLease models the encoder input scope: flowing = completed writes are
 // advancing; held = a write is pending on a reader that stopped reading.
-type flowLease struct{ flowing, held atomic.Bool }
+type flowLease struct{ flowing, held, waiting atomic.Bool }
 
 func (f *flowLease) EncoderInputFlowingSince(time.Time) bool {
 	return f.flowing.Load() || f.held.Load()
 }
 func (f *flowLease) EncoderInputWroteSince(time.Time) bool { return f.flowing.Load() }
+func (f *flowLease) EncoderInputWaitingForData() bool {
+	return f.waiting.Load() && !f.held.Load()
+}
 
 func burnWatchSession(t *testing.T, burn bool, flowing bool, age time.Duration, frames int64) (*Session, *run, *flowLease) {
 	t.Helper()
@@ -210,6 +281,39 @@ func TestBurnPreloadHardwareStartupKeepsHW(t *testing.T) {
 				t.Fatalf("hardware failure = %q, stalled = %v, forceCPU = %v; want failure/stall %v and device failover", r.hardwareFailure, r.stalled, s.forceCPU, tc.failed)
 			}
 		})
+	}
+}
+
+func TestHardwareDASHStartupExcludesInputWait(t *testing.T) {
+	s, r, lease := burnWatchSession(t, false, false, 12*time.Second, 0)
+	s.proto = core.ProtocolDASH
+	s.m.opts.manifestWait = 15 * time.Second
+	s.m.opts.segmentTimeout = 45 * time.Second
+	r.hw = true
+	r.spec.Accel.Name = AccelQSV
+	r.inputWait = lease
+	lease.waiting.Store(true)
+
+	var w runWatchdog
+	w.check(s, r)
+	route := routeFor(r.spec.Accel)
+	if r.stalled || r.hardwareFailure != "" || s.gpuFailover.failed[route] {
+		t.Fatal("the slow source caused hardware failover")
+	}
+
+	// Input becomes available. The encoder still gets its startup budget.
+	lease.waiting.Store(false)
+	lease.flowing.Store(true)
+	w.check(s, r)
+	if r.stalled || r.hardwareFailure != "" || s.gpuFailover.failed[route] {
+		t.Fatal("the encoder inherited time spent waiting for input")
+	}
+
+	// The input remains available, but FFmpeg delivers no fragment.
+	r.started = r.started.Add(-8 * time.Second)
+	w.check(s, r)
+	if !r.stalled || r.hardwareFailure == "" || !s.gpuFailover.failed[route] {
+		t.Fatal("the encoder did not fail over after spending its startup budget")
 	}
 }
 

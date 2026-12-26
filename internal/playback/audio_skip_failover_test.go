@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -304,47 +305,49 @@ func TestAudioLanguageSkipLogsFailureAndFallsBackToKeptCandidate(t *testing.T) {
 	})
 
 	t.Run("next_candidate_prepare_timeout", func(t *testing.T) {
-		lia := &fakeRelease{ID: liaID, Name: liaName, Size: 8 << 20, Duration: 24 * time.Minute, Height: 1080, AudioLanguages: []string{"ja"}}
-		w4f := &fakeRelease{ID: w4fID, Name: w4fName, Size: 6 << 20, Duration: 24 * time.Minute, Height: 720, AudioLanguages: []string{"eng"}}
-		logs := &logRecorder{}
+		synctest.Test(t, func(t *testing.T) {
+			lia := &fakeRelease{ID: liaID, Name: liaName, Size: 8 << 20, Duration: 24 * time.Minute, Height: 1080, AudioLanguages: []string{"ja"}}
+			w4f := &fakeRelease{ID: w4fID, Name: w4fName, Size: 6 << 20, Duration: 24 * time.Minute, Height: 720, AudioLanguages: []string{"eng"}}
+			logs := &logRecorder{}
 
-		baseEngine := newFakeEngine(lia, w4f)
-		h := newHarness(t, []*fakeRelease{lia, w4f}, []string{liaID, w4fID}, func(h *harness, o *Options) {
-			o.PrepareTimeout = 120 * time.Millisecond
-			h.engine = baseEngine
-			h.testEngine = &blockingNextEngine{fakeEngine: baseEngine, blockID: w4fID}
-			h.nativeProbe = func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
-				return &core.MediaInfo{
-					Container: "mkv",
-					Duration:  24 * time.Minute,
-					Size:      src.Size(),
-					Streams: []core.StreamInfo{
-						{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
-						{Index: 1, Type: "audio", Codec: "aac", Channels: 2, Language: "ja", Default: true},
-					},
-				}, nil
+			baseEngine := newFakeEngine(lia, w4f)
+			h := newBubbleHarness(t, []*fakeRelease{lia, w4f}, []string{liaID, w4fID}, func(h *harness, o *Options) {
+				o.PrepareTimeout = 120 * time.Millisecond
+				h.engine = baseEngine
+				h.testEngine = &blockingNextEngine{fakeEngine: baseEngine, blockID: w4fID}
+				h.nativeProbe = func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+					return &core.MediaInfo{
+						Container: "mkv",
+						Duration:  24 * time.Minute,
+						Size:      src.Size(),
+						Streams: []core.StreamInfo{
+							{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+							{Index: 1, Type: "audio", Codec: "aac", Channels: 2, Language: "ja", Default: true},
+						},
+					}, nil
+				}
+			})
+			h.m.log = slog.New(logs)
+			h.catalog.titles[animeKey] = &core.Title{
+				Key: animeKey, Type: core.TypeEpisode, ShowTitle: "One Piece",
+				Season: 1, Episode: 293, Title: "Bubble Master Kalifa!", Language: "ja", Runtime: 24 * time.Minute,
+			}
+			h.resolver.candidates = []core.Release{
+				{ID: liaID, Name: liaName, Size: lia.Size, Info: releaseparse.Parse(liaName)},
+				{ID: w4fID, Name: w4fName, Size: w4f.Size, Info: releaseparse.Parse(w4fName)},
+			}
+
+			ps, err := h.m.Prepare(context.Background(), viewer, animeKey, defaultCaps("roku-timeout"))
+			if err != nil {
+				t.Fatalf("Prepare timed out instead of falling back to kept candidate: %v", err)
+			}
+			if ps.Resolution == nil || ps.Resolution.Release.ID != liaID {
+				t.Fatalf("Prepare selected %+v, want fallback %s", ps.Resolution, liaID)
+			}
+			if !logs.has(slog.LevelWarn, "release failed to open", map[string]string{"release": w4fName}) {
+				t.Fatalf("missing warn log for timed-out next candidate in %+v", logs.records)
 			}
 		})
-		h.m.log = slog.New(logs)
-		h.catalog.titles[animeKey] = &core.Title{
-			Key: animeKey, Type: core.TypeEpisode, ShowTitle: "One Piece",
-			Season: 1, Episode: 293, Title: "Bubble Master Kalifa!", Language: "ja", Runtime: 24 * time.Minute,
-		}
-		h.resolver.candidates = []core.Release{
-			{ID: liaID, Name: liaName, Size: lia.Size, Info: releaseparse.Parse(liaName)},
-			{ID: w4fID, Name: w4fName, Size: w4f.Size, Info: releaseparse.Parse(w4fName)},
-		}
-
-		ps, err := h.m.Prepare(context.Background(), viewer, animeKey, defaultCaps("roku-timeout"))
-		if err != nil {
-			t.Fatalf("Prepare timed out instead of falling back to kept candidate: %v", err)
-		}
-		if ps.Resolution == nil || ps.Resolution.Release.ID != liaID {
-			t.Fatalf("Prepare selected %+v, want fallback %s", ps.Resolution, liaID)
-		}
-		if !logs.has(slog.LevelWarn, "release failed to open", map[string]string{"release": w4fName}) {
-			t.Fatalf("missing warn log for timed-out next candidate in %+v", logs.records)
-		}
 	})
 
 	t.Run("next_candidate_fetch_nzb_timeout", func(t *testing.T) {

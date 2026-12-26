@@ -109,6 +109,61 @@ func TestGatedReadAheadCompetingStreams(t *testing.T) {
 	if ga := a.raQueueLimit(); ga != 8 {
 		t.Fatalf("alone again: %d, want 8", ga)
 	}
+
+	t.Run("shared hot buffer", func(t *testing.T) {
+		const (
+			part         = 256 << 10
+			hot          = 16 << 20
+			participants = 4
+			share        = hot / 2 / participants
+		)
+		f := &slotsFetcher{allowanceFetcher: &allowanceFetcher{fakeFetcher: newFakeFetcher()}}
+		f.allowance.Store(16)
+		f.slots.Store(32)
+		e := newTestEngine(t, f, nil, Options{HotBufferBytes: hot, ReadAheadParallel: 16})
+		var sources []*source
+		for i := range participants {
+			name := string(rune('a'+i)) + ".mkv"
+			doc := post(t, f.fakeFetcher, part, postFile{name: name, data: mkvBytes(uint64(100+i), 12<<20)})
+			src := openSource(t, e, name, doc).(*source)
+			src.SetPlaybackRate(16 << 20)
+			setCursors(src, 0) // all four readers have arrived before any fill
+			sources = append(sources, src)
+		}
+		for _, src := range sources {
+			src.readAhead(0, part)
+		}
+		for _, src := range sources {
+			src.raWG.Wait()
+		}
+		for _, src := range sources {
+			src.mu.Lock()
+			frontier := src.cursors[0].frontier
+			src.mu.Unlock()
+			if frontier != part+share {
+				t.Fatalf("%s prefetched through %d, want %d", src.releaseID, frontier, part+share)
+			}
+			for i := 1; i <= share/part; i++ {
+				if !e.hot.has(segKey{src.rel.digest, src.plan.vols[0].cacheSlot(i)}) {
+					t.Fatalf("%s lost prefetched article %d to competing read-ahead", src.releaseID, i+1)
+				}
+			}
+		}
+		for _, src := range sources[1:] {
+			if err := src.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		alone := sources[0]
+		alone.kickReadAhead()
+		alone.raWG.Wait()
+		alone.mu.Lock()
+		frontier := alone.cursors[0].frontier
+		alone.mu.Unlock()
+		if frontier != part+hot/2 {
+			t.Fatalf("lone reader prefetched through %d, want %d", frontier, part+hot/2)
+		}
+	})
 }
 
 // Without slot reporting the budget is the connection share, as before.
@@ -217,7 +272,7 @@ func TestForwardJumpPausesRaisedReadAhead(t *testing.T) {
 	c.window = s.plan.size
 	c.frontier = s.plan.size // keep this test on cursor state, without network work
 	jump := s.plan.size / 2
-	cursor, afterJump := s.readAheadPast(jump, 1, 0)
+	cursor, afterJump := s.readAheadPast(jump, 1, 0, nil)
 	if cursor != c || !afterJump {
 		t.Fatal("the short jump must stay on the existing cursor and mark demand")
 	}

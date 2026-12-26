@@ -159,8 +159,8 @@ func TestRankedWindowGameOfThronesReplay(t *testing.T) {
 			t.Fatalf("%s started before higher-ranked %s: %v", steps[i].id, steps[i-1].id, r.started)
 		}
 	}
-	// The DOGnzb timeout is transient: rejected for this play only.
-	if ct := r.trace.Candidates[5]; !ct.Rejected || !strings.Contains(ct.Reason, "deadline") {
+	// The indexer timeout is inconclusive: reported, never a rejection.
+	if ct := r.trace.Candidates[5]; ct.Rejected || !strings.Contains(ct.Reason, "deadline") {
 		t.Fatalf("timed-out candidate trace: %+v", ct)
 	}
 }

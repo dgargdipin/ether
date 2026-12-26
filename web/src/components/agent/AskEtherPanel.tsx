@@ -2,7 +2,6 @@
  * The Ask Ether transcript and composer, loaded lazily by AskEther.tsx.
  */
 import {
-  AgentPanel,
   type AgentApprovalRequestLabels,
   type AgentMessage,
   type AgentPanelLabels,
@@ -14,6 +13,7 @@ import { t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { useRegistry } from "../../lib/extend";
 import { humanizeToolName, registrySuggestions, toolLabelsFromDescriptors } from "./agentApi";
+import EtherAgentPanel from "./EtherAgentPanel";
 import "./ask-ether-panel.css";
 
 const KNOWN_TOOLS = [
@@ -81,6 +81,7 @@ export default function AskEtherPanel({
   labels,
   approvalRequestLabels,
   secretRequestLabels,
+  canChat = true,
   send,
   onDecideApprovalRequest,
   onSubmitSecretRequest,
@@ -94,6 +95,7 @@ export default function AskEtherPanel({
   labels: Partial<AgentPanelLabels>;
   approvalRequestLabels: Partial<AgentApprovalRequestLabels>;
   secretRequestLabels: Partial<AgentSecretRequestLabels>;
+  canChat?: boolean;
   send: (prompt: string, signal: AbortSignal) => Promise<Response>;
   onDecideApprovalRequest: (
     approvalId: string,
@@ -109,7 +111,7 @@ export default function AskEtherPanel({
 }) {
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!prefill) return;
+    if (!canChat || !prefill) return;
     let tries = 0;
     let timer = 0;
     const attempt = () => {
@@ -118,7 +120,7 @@ export default function AskEtherPanel({
     };
     attempt();
     return () => window.clearTimeout(timer);
-  }, [prefill, onPrefilled]);
+  }, [canChat, prefill, onPrefilled]);
   const [retryPrompt, setRetryPrompt] = useState("");
   const sendWithRetry = async (prompt: string, signal: AbortSignal) => {
     setRetryPrompt("");
@@ -192,6 +194,7 @@ export default function AskEtherPanel({
       ...humanized,
       livetv_channel_apply: t("Apply channel"),
       look_draft: t("Draft a style"),
+      tool_result_read: t("Read more of a result"),
       ...toolLabelsFromDescriptors(descriptors.filter((d) => d.kind === "tool")),
     };
   }, [descriptors, locale]);
@@ -203,15 +206,15 @@ export default function AskEtherPanel({
       ref={panel}
       className="ask-ether-panel flex min-h-0 flex-1 flex-col [&>div>header]:hidden [&_section[aria-label]_dl_dd]:whitespace-pre-line"
     >
-      <AgentPanel
-        enabled
+      <EtherAgentPanel
+        enabled={canChat}
         initialMessages={messages}
         suggestions={suggestions}
         labels={labels}
         approvalRequestLabels={approvalRequestLabels}
         secretRequestLabels={secretRequestLabels}
         toolLabels={toolLabels}
-        send={sendWithRetry}
+        send={canChat ? sendWithRetry : undefined}
         composerActions={
           retryPrompt ? (
             <Button

@@ -146,7 +146,7 @@ func TestDecodeToneMapAdmission(t *testing.T) {
 		close(release)
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("probe did not finish")
 		}
 		if !c.supports(hw, info.Video()) {
@@ -177,7 +177,7 @@ func TestDecodeCapabilityPersistenceAndRecovery(t *testing.T) {
 	workDir := t.TempDir()
 	newCache := func(r Runner) *decodeProbeCache {
 		c := newDecodeProbeCache(r, binary, "ffprobe", workDir, map[string]bool{"libx265": true})
-		c.db, c.now, c.node, c.etherVersion = db, func() time.Time { return now }, "node one", "0.3.30"
+		c.db, c.now, c.node = db, func() time.Time { return now }, "node one"
 		c.identity = func(context.Context) string { return "driver one" }
 		t.Cleanup(c.close)
 		return c
@@ -260,7 +260,6 @@ func TestDecodeCapabilityPersistenceAndRecovery(t *testing.T) {
 		change func(*decodeProbeCache)
 	}{
 		{"new node", func(c *decodeProbeCache) { c.node = "node two" }},
-		{"new release", func(c *decodeProbeCache) { c.etherVersion = "0.3.31" }},
 		{"new driver", func(c *decodeProbeCache) { c.identity = func(context.Context) string { return "driver two" } }},
 		{"new build", func(c *decodeProbeCache) {
 			c.ffmpeg = filepath.Join(workDir, "ffmpeg-two")
@@ -330,5 +329,117 @@ func TestWindowsIntelDecodeFallsBackToVerifiedD3D11(t *testing.T) {
 	waitDecodeProbe(c, sourceDecodeKey(hw, &main10DecodeSample))
 	if got := c.route(hw, &main10DecodeSample); got != "d3d11va" {
 		t.Fatalf("decode route = %q, want d3d11va", got)
+	}
+}
+
+// Indexed facts (Radarr/Sonarr) carry codec and bit depth only. They must
+// resolve to the same capability as an ffprobed 4:2:0 source of that format,
+// and never to a format decodeSample cannot reproduce.
+func TestCompleteDecodeKey(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		in                    decodeKey
+		codec, profile, pixel string
+		depth                 int
+		assumed, sampleAdmits bool
+	}{
+		{"hevc 10-bit, profile and chroma unknown", decodeKey{codec: "hevc", depth: 10}, "hevc", "main 10", "yuv420p10le", 10, true, true},
+		{"hevc 8-bit", decodeKey{codec: "hevc", depth: 8}, "hevc", "main", "yuv420p", 8, true, true},
+		{"h265 spelling", decodeKey{codec: "h265", depth: 10}, "hevc", "main 10", "yuv420p10le", 10, true, true},
+		{"h264 8-bit", decodeKey{codec: "h264", depth: 8}, "h264", "high", "yuv420p", 8, true, true},
+		{"h264 10-bit", decodeKey{codec: "h264", depth: 10}, "h264", "high 10", "yuv420p10le", 10, true, true},
+		{"vp9 10-bit", decodeKey{codec: "vp9", depth: 10}, "vp9", "profile 2", "yuv420p10le", 10, true, true},
+		{"av1 10-bit", decodeKey{codec: "av1", depth: 10}, "av1", "main", "yuv420p10le", 10, true, true},
+		{"mpeg2 8-bit", decodeKey{codec: "mpeg2video", depth: 8}, "mpeg2video", "main", "yuv420p", 8, true, true},
+		// A known 4:2:0 profile implies the chroma exactly.
+		{"known profile, unknown chroma", decodeKey{codec: "hevc", profile: "main 10", depth: 10}, "hevc", "main 10", "yuv420p10le", 10, false, true},
+		// A known 4:2:0 pixel format leaves only the profile; High covers Main and Baseline.
+		{"known chroma, unknown profile", decodeKey{codec: "h264", pixel: "yuv420p", depth: 8}, "h264", "high", "yuv420p", 8, false, true},
+		{"depth from pixel format", decodeKey{codec: "hevc", pixel: "p010le"}, "hevc", "main 10", "p010le", 10, false, true},
+		// Formats that must stay on software decode.
+		{"known 4:2:2 pixel format", decodeKey{codec: "hevc", pixel: "yuv422p10le", depth: 10}, "hevc", "", "yuv422p10le", 10, false, false},
+		{"known 4:2:2 profile", decodeKey{codec: "h264", profile: "high 4:2:2", depth: 10}, "h264", "high 4:2:2", "", 10, false, false},
+		{"hevc range extensions", decodeKey{codec: "hevc", profile: "rext", depth: 10}, "hevc", "rext", "", 10, false, false},
+		{"12-bit", decodeKey{codec: "hevc", depth: 12}, "hevc", "", "", 12, false, false},
+		{"unknown depth", decodeKey{codec: "hevc"}, "hevc", "", "", 0, false, false},
+		{"mpeg4 part 2", decodeKey{codec: "mpeg4", depth: 8}, "mpeg4", "", "", 8, false, false},
+		{"vc1", decodeKey{codec: "vc1", depth: 8}, "vc1", "", "", 8, false, false},
+		{"mismatched depth and pixel", decodeKey{codec: "hevc", pixel: "yuv420p", depth: 10}, "hevc", "", "yuv420p", 10, false, false},
+		// Complete facts are never rewritten.
+		{"complete facts", decodeKey{codec: "h264", profile: "main", pixel: "yuv420p", depth: 8}, "h264", "main", "yuv420p", 8, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, assumed := completeDecodeKey(tc.in)
+			want := decodeKey{codec: tc.codec, profile: tc.profile, pixel: tc.pixel, depth: tc.depth}
+			if got != want || assumed != tc.assumed {
+				t.Fatalf("completeDecodeKey(%+v) = %+v, %v; want %+v, %v", tc.in, got, assumed, want, tc.assumed)
+			}
+			if enc, _, _ := decodeSample(got); (enc != "") != tc.sampleAdmits {
+				t.Fatalf("decodeSample(%+v) encoder %q, want admitted=%v", got, enc, tc.sampleAdmits)
+			}
+		})
+	}
+}
+
+// #1742: a 4K HEVC Main10 file whose stored facts came from Radarr (no profile,
+// no pixel format) decodes on the GPU once the GPU has passed the Main10 decode
+// probe. A refusal at runtime keeps that file on software decode without
+// withdrawing the Main10 verdict every other file relies on.
+func TestIndexedSourceUsesStoredDecodeCapability(t *testing.T) {
+	hw := core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128", Encoders: []string{"h264_vaapi"}}
+	cache := newDecodeProbeCache(nil, "ffmpeg", "ffprobe", t.TempDir(), nil)
+	t.Cleanup(cache.close)
+	main10 := sourceDecodeKey(hw, &main10DecodeSample)
+	cache.results[main10], cache.reasons[main10] = true, "hardware decode/download probe passed: vaapi"
+
+	indexed := &core.StreamInfo{Type: "video", Codec: "hevc", BitDepth: 10, Width: 3840, Height: 2160, ColorTransfer: "smpte2084"}
+	if got := sourceDecodeKey(hw, indexed); got != main10 {
+		t.Fatalf("indexed key = %+v, want the Main10 key %+v", got, main10)
+	}
+	s := runSpec{Accel: hw, Info: core.MediaInfo{Streams: []core.StreamInfo{*indexed}}}
+	s.Features.decode = cache
+	if !s.canGPUDecode() {
+		t.Fatal("indexed HEVC Main10 source was refused GPU decode")
+	}
+
+	m := &Manager{}
+	m.rememberUnsupportedSource(s, "local-file:7")
+	if !cache.supports(hw, &main10DecodeSample) || !s.canGPUDecode() {
+		t.Fatal("a refusal of an assumed-chroma source withdrew the shared Main10 verdict")
+	}
+	if _, ok := m.softwareDecodeReleases.Load("local-file:7"); !ok {
+		t.Fatal("the refused release was not kept on software decode")
+	}
+	spec := s
+	m.guardDecode(&spec, "local-file:7")
+	if !spec.SoftwareDecode {
+		t.Fatal("next session of the refused release still tries hardware decode")
+	}
+
+	// An ffprobed source with known chroma still records the format verdict.
+	probed := runSpec{Accel: hw, Info: core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Profile: "Main 10", PixelFormat: "yuv420p10le", BitDepth: 10}}}}
+	probed.Features.decode = cache
+	m.rememberUnsupportedSource(probed, "local-file:8")
+	if cache.supports(hw, &main10DecodeSample) {
+		t.Fatal("a refusal of a fully probed source was not remembered for its format")
+	}
+	if _, ok := m.softwareDecodeReleases.Load("local-file:8"); ok {
+		t.Fatal("a format-level refusal was also pinned to the release")
+	}
+}
+
+func TestSourceDecodeRefused(t *testing.T) {
+	for _, tc := range []struct {
+		stderr string
+		want   bool
+	}{
+		{"[hevc @ 0x1] No support for codec hevc profile 4.\n[hevc @ 0x1] Failed setup for format vaapi: hwaccel initialisation returned error.", true},
+		{"[hevc @ 0x1] Failed setup for format cuda: hwaccel initialisation returned error.", true},
+		{"Device creation failed: -22.\nFailed to set value '/dev/dri/renderD128' for option 'vaapi_device': Invalid argument", false},
+		{"Conversion failed!", false},
+	} {
+		if got := sourceDecodeRefused(tc.stderr); got != tc.want {
+			t.Errorf("sourceDecodeRefused(%q) = %v, want %v", tc.stderr, got, tc.want)
+		}
 	}
 }

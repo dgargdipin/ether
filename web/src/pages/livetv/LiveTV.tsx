@@ -1,4 +1,3 @@
-import { PageTabBar, SettingsViewBar, SettingsViewProvider } from "../../components/layout";
 import { ChannelDescribeDialog } from "./ChannelDescribeDialog";
 import Library, { LibraryAside } from "./library/Library";
 import { styleCopy, stylesName } from "./onair/naming";
@@ -29,7 +28,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { Workspace } from "../../components/workspace";
@@ -63,6 +62,7 @@ import { ProgrammeInspector, type InspectedProgramme } from "./ProgrammeInspecto
 import type { Selection } from "./Lineup";
 import { SourceDrawer, type SourceKind } from "./SourceEditor";
 import {
+  hasListings,
   MINUTE,
   TEMPLATES,
   browserTimeZone,
@@ -121,14 +121,6 @@ function nextChannelNumber(channels: readonly ChannelSummary[] | null): string {
 type LiveTVTab = "channels" | "guide" | "looks" | "library" | "recordings";
 
 export default function LiveTV() {
-  return (
-    <SettingsViewProvider>
-      <LiveTVBody />
-    </SettingsViewProvider>
-  );
-}
-
-function LiveTVBody() {
   const { tab } = useParams();
   const navigate = useNavigate();
   const [params, setParams] = useCurrentParams();
@@ -158,7 +150,6 @@ function LiveTVBody() {
     reels,
     reload: reloadLooks,
   } = useLooks(activeTab === "looks" || params.has("look"), activeTab === "looks");
-  const [mappingJumpNonce, setMappingJumpNonce] = useState(0);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [addingDecades, setAddingDecades] = useState(false);
   const bulkLock = useRef(false);
@@ -407,7 +398,7 @@ function LiveTVBody() {
     (c: Channel) => {
       if (c.kind === "virtual") return true;
       if (coverage && (coverage.size > 0 || coverage.has(c.id))) {
-        return (coverage.get(c.id)?.programmes ?? 0) > 0;
+        return hasListings(coverage.get(c.id));
       }
       return Boolean(c.guideId);
     },
@@ -419,13 +410,12 @@ function LiveTVBody() {
     () => (allChannels ? allChannels.filter((c) => c.enabled).length : null),
     [allChannels],
   );
-  const showHeaderStatus = useMediaQuery("(min-width: 640px)");
   const missingCount = useMemo(() => {
     if (!allChannels) return null;
     return allChannels.filter((c) => {
       if (!c.enabled || c.kind !== "iptv") return false;
       if (coverage && (coverage.size > 0 || coverage.has(c.id))) {
-        return (coverage.get(c.id)?.programmes ?? 0) === 0;
+        return !hasListings(coverage.get(c.id));
       }
       return !c.guideId;
     }).length;
@@ -436,7 +426,7 @@ function LiveTVBody() {
     let last = 0;
     for (const c of sorted) {
       const cov = c.enabled ? coverage.get(c.id) : undefined;
-      if (!cov?.programmes) continue;
+      if (!cov || !hasListings(cov)) continue;
       if (c.kind === "virtual") return undefined;
       const until = cov.until ? Date.parse(cov.until) : 0;
       if (until > last) last = until;
@@ -576,7 +566,7 @@ function LiveTVBody() {
     try {
       const stored =
         "items" in c && c.items !== undefined ? (c as Channel) : await tv.channel(c.id);
-      const saved = await tv.saveChannel({ ...stored, ...c } as Channel);
+      const saved = await tv.saveChannel({ ...stored, ...c, name: stored.name } as Channel);
       setAllChannels((prev) =>
         prev ? prev.map((row) => (row.id === saved.id ? { ...row, ...saved } : row)) : prev,
       );
@@ -920,14 +910,17 @@ function LiveTVBody() {
   const actions = (
     <div
       className={cn(
-        "flex min-w-0 max-w-full items-center gap-2",
+        "flex min-w-0 max-w-full flex-wrap items-center gap-2",
+        activeTab === "channels" && !error && "max-md:flex-1 max-md:flex-nowrap",
         (activeTab !== "channels" || Boolean(error)) && "ms-auto",
       )}
     >
       <div
         className={cn(
-          "relative min-w-0",
-          activeTab === "channels" ? "w-[clamp(7rem,18vw,18rem)]" : "w-[clamp(7rem,12vw,15rem)]",
+          "relative min-w-[8rem] flex-1 sm:flex-none",
+          activeTab === "channels"
+            ? "sm:w-[clamp(7rem,18vw,18rem)]"
+            : "sm:w-[clamp(7rem,12vw,15rem)]",
         )}
       >
         <Search
@@ -1128,48 +1121,39 @@ function LiveTVBody() {
       ) : (
         <Workspace
           title={t("Live TV")}
-          actions={
-            showHeaderStatus && liveCount !== null ? (
-              <p className="text-sm text-fg-muted">
-                {tn(liveCount, "{count} channel on air", "{count} channels on air")}
-                {missingCount && missingCount > 0 ? (
-                  <>
-                    {" · "}
-                    <Link
-                      to="/livetv/guide-data"
-                      onClick={() => setMappingJumpNonce((n) => n + 1)}
-                      className="font-medium text-warning underline-offset-2 hover:underline"
-                    >
-                      {tn(missingCount, "{count} needs a guide", "{count} need a guide")}
-                    </Link>
-                  </>
-                ) : null}
-              </p>
-            ) : undefined
+          status={
+            missingCount
+              ? [
+                  {
+                    id: "guide",
+                    level: "warn",
+                    summary: tn(
+                      missingCount,
+                      "{count} channel needs a guide",
+                      "{count} channels need a guide",
+                    ),
+                  },
+                ]
+              : []
           }
-          tabs={
-            <>
-              <PageTabBar
-                ariaLabel={t("Live TV")}
-                active={activeTab}
-                onSelect={(next) => {
-                  if (next === "library") navigate("/livetv/library");
-                  else if (next === "looks") navigate("/livetv/looks");
-                  else if (next === "guide") navigate("/livetv/guide");
-                  else if (next === "recordings") navigate("/livetv/recordings");
-                  else navigate("/livetv");
-                }}
-                tabs={[
-                  { key: "channels", label: t("Channels") },
-                  { key: "guide", label: t("Guide") },
-                  { key: "looks", label: stylesName() },
-                  { key: "library", label: t("Library") },
-                  { key: "recordings", label: t("Recordings") },
-                ]}
-              />
-              <SettingsViewBar inline />
-            </>
-          }
+          tabs={{
+            ariaLabel: t("Live TV"),
+            active: activeTab,
+            onSelect: (next) => {
+              if (next === "library") navigate("/livetv/library");
+              else if (next === "looks") navigate("/livetv/looks");
+              else if (next === "guide") navigate("/livetv/guide");
+              else if (next === "recordings") navigate("/livetv/recordings");
+              else navigate("/livetv");
+            },
+            tabs: [
+              { key: "channels", label: t("Channels"), count: liveCount ?? undefined },
+              { key: "guide", label: t("Guide") },
+              { key: "looks", label: stylesName() },
+              { key: "library", label: t("Library") },
+              { key: "recordings", label: t("Recordings") },
+            ],
+          }}
           asideLabel={t("Lineup")}
           asideClassName={cn(
             "[scrollbar-gutter:auto] lg:overflow-hidden",
@@ -1183,7 +1167,7 @@ function LiveTVBody() {
             (activeTab === "recordings" ? (
               <div
                 data-workspace-scroll=""
-                className="app-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+                className="app-scroll min-h-0 flex-1 overflow-x-hidden lg:overflow-y-auto"
               >
                 <DVRRecordings
                   channels={sorted}
@@ -1197,7 +1181,7 @@ function LiveTVBody() {
               </div>
             ) : activeTab === "guide" ? (
               <GuidePage
-                key={tab === "guide-data" ? `mapping-${mappingJumpNonce}` : "grid"}
+                key={tab === "guide-data" ? "mapping" : "grid"}
                 initialSub={tab === "guide-data" ? "mapping" : "grid"}
                 channels={sorted}
                 sources={sources}

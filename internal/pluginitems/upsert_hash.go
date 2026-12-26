@@ -35,6 +35,7 @@ type preparedItem struct {
 	membersJSON    string
 	unavailableStr string
 	playableInt    int
+	flags          int
 	ratingLevel    int
 	hash           string
 }
@@ -62,6 +63,12 @@ func prepareUpsertItem(pluginID, kindKey, declHash string, v ValidatedItem) (pre
 	}
 	if it.Playable {
 		p.playableInt = 1
+	}
+	if it.AllowStereo {
+		p.flags |= itemFlagAllowStereo
+	}
+	if it.Hidden {
+		p.flags |= itemFlagHidden
 	}
 	if len(it.Members) > 0 {
 		refs := make([]core.ItemRef, len(it.Members))
@@ -145,9 +152,14 @@ func itemContentHash(declHash string, p preparedItem) string {
 	}
 	for _, a := range it.Art {
 		putStr(a.Role)
-		putStr(a.URL)
+		putStr(a.ProjectedPath())
 		putInt(int64(a.Width))
 		putInt(int64(a.Height))
+	}
+	// Preserve the previous hash for existing items that use default flags.
+	if p.flags != 0 {
+		putStr("\x00item_flags")
+		putInt(int64(p.flags))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

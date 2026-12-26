@@ -71,7 +71,12 @@ func Corpus() []Request {
 			j.Set("Accept", "application/json")
 			hs[k+"-json"] = j
 		}
-		out = append(out, Request{Name: p, Method: http.MethodGet, Path: p, Headers: hs})
+		request := Request{Name: p, Method: http.MethodGet, Path: p, Headers: hs}
+		if p == "/hubs/search?query=" {
+			// The XML and JSON PMS captures all return the HTML 400 response.
+			request.ExpectedStatus = http.StatusBadRequest
+		}
+		out = append(out, request)
 	}
 	return out
 }

@@ -55,14 +55,16 @@ export function ErrorPanel({
   onRetry,
   className,
   messageAsTitle = false,
+  retryLabel,
 }: {
   error: unknown;
   messageAsTitle?: boolean;
   onRetry?: () => void;
+  retryLabel?: string;
   className?: string;
 }) {
   const proxyAuthEnabled = useAppOptional()?.boot.proxyAuthEnabled;
-  if (!error) return null;
+  if (!error || (error instanceof ApiError && error.configSaveFailure)) return null;
   const canReload =
     error instanceof ApiError &&
     error.status === 401 &&
@@ -88,7 +90,7 @@ export function ErrorPanel({
             ) : null}
             {onRetry ? (
               <Button variant="outline" size="sm" onClick={onRetry}>
-                <RefreshCw size={14} /> {t("Try again")}
+                <RefreshCw size={14} /> {retryLabel ?? t("Try again")}
               </Button>
             ) : null}
           </div>
@@ -99,14 +101,14 @@ export function ErrorPanel({
 }
 
 /** Inline banner for mutation errors, with validation field messages listed. */
-export function MutationError({ error }: { error: unknown }) {
+export function MutationError({ error, title }: { error: unknown; title?: string }) {
   const fields = error instanceof ApiError ? error.fields : undefined;
   useInlineConfigError(error, fields);
   if (!error) return null;
   return (
     <Alert variant="destructive" role="alert">
       <AlertTitle>
-        {fields?.length ? t("Please fix the highlighted fields") : t("Couldn't save")}
+        {fields?.length ? t("Please fix the highlighted fields") : (title ?? t("Couldn't save"))}
       </AlertTitle>
       <AlertDescription>
         {fields?.length ? <ConfigFieldList fields={fields} /> : errorMessage(error)}

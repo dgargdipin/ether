@@ -45,3 +45,29 @@ func UsenetReadAheadAllowed(ctx context.Context) bool {
 type UsenetArticleSource interface {
 	UsesUsenetReadCallback() bool
 }
+
+type usenetWindowHeadKey struct{}
+
+// WithUsenetWindowHead supplies a predicate for the oldest outstanding
+// article of a foreground read whose near read-ahead window is full.
+func WithUsenetWindowHead(ctx context.Context, ready func() bool) context.Context {
+	return context.WithValue(ctx, usenetWindowHeadKey{}, ready)
+}
+
+// UsenetWindowHead returns the predicate, if this fetch can block a read.
+func UsenetWindowHead(ctx context.Context) func() bool {
+	ready, _ := ctx.Value(usenetWindowHeadKey{}).(func() bool)
+	return ready
+}
+
+type independentUsenetLiveKey struct{}
+
+// WithIndependentUsenetLive gives a demand hedge its own live BODY instead
+// of joining the speculative transfer that already used its share window.
+func WithIndependentUsenetLive(ctx context.Context) context.Context {
+	return context.WithValue(ctx, independentUsenetLiveKey{}, true)
+}
+
+func IndependentUsenetLive(ctx context.Context) bool {
+	return ctx.Value(independentUsenetLiveKey{}) == true
+}

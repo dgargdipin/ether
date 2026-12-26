@@ -22,7 +22,7 @@ function mockFetch(handler: (path: string, init?: RequestInit) => unknown) {
 function renderPlexSync(viewerId = 7, plexId = 77) {
   return render(
     <MemoryRouter>
-      <PlexWatchSync viewerId={viewerId} plexId={plexId} />
+      <PlexWatchSync viewerId={viewerId} plexId={plexId} plexEnabled />
     </MemoryRouter>,
   );
 }
@@ -186,7 +186,7 @@ describe("Plex watch sync", () => {
     servers = [];
     view.rerender(
       <MemoryRouter>
-        <PlexWatchSync viewerId={8} plexId={0} />
+        <PlexWatchSync viewerId={8} plexId={0} plexEnabled />
       </MemoryRouter>,
     );
     expect(

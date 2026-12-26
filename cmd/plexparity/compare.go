@@ -282,7 +282,7 @@ func captureCorpusMode(ctx context.Context, base string, subtitleMode bool) (tra
 		return result, err
 	}
 	// Cover further browse routes after the original probes, preserving their
-	// approved fixture signatures. Missing owner data is an invalid fixture.
+	// recorded order. Missing owner data is an invalid fixture.
 	for _, viewer := range []string{"owner", "adult", "teen", "child", "friend"} {
 		for _, name := range names {
 			for _, jsonMode := range []bool{false, true} {
@@ -864,22 +864,13 @@ func diffTranscripts(a, b transcript, out io.Writer) (int, error) {
 			if err != nil {
 				return n, err
 			}
-			commit, err := approved(x, y)
-			if err != nil {
-				return n, err
-			}
-			if commit != "" && !approvedHeaders(x, y) && !(commit == "5d750402" && approvedScopeHeaders(x, y)) && !(commit == "23d9fffb2" && approvedWatchHeaders(x, y)) && !(commit == "32e51bfaf" && approvedDevicesHeaders(x, y)) {
-				commit = ""
-			}
-			// Counterfactual evidence must not rely on either allowlist.
+			// Counterfactual evidence must not rely on the known-noise list.
 			if os.Getenv("ETHER_PARITY_POLICY_COUNTERFACTUAL") == "1" {
-				noise, commit = false, ""
+				noise = false
 			}
 			label := "REGRESSION"
 			if noise {
 				label = "BASELINE-NONDETERMINISTIC (also on main)"
-			} else if commit != "" {
-				label = "APPROVED " + commit
 			} else {
 				n++
 			}

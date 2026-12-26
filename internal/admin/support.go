@@ -9,6 +9,7 @@ import (
 )
 
 var supportID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var supportReportID = regexp.MustCompile(`^VD-[23456789A-HJ-NP-Z]{4}$`)
 
 type supportObservation struct {
 	diagnostics.Observation
@@ -46,7 +47,14 @@ func (h *Handler) handleSupportDevices(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such API endpoint")
 		return
 	}
+	h.refreshSupportDevices(r, rec)
 	writeJSON(w, http.StatusOK, map[string]any{"devices": rec.Devices()})
+}
+
+func (h *Handler) refreshSupportDevices(r *http.Request, rec *diagnostics.Recorder) {
+	if err := rec.RefreshDevices(r.Context()); err != nil {
+		h.log.WarnContext(r.Context(), "support: recent playback devices unavailable", "err", err)
+	}
 }
 
 func (h *Handler) handleSupportCreate(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +67,9 @@ func (h *Handler) handleSupportCreate(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_json", "the request body must be a JSON object")
 		return
+	}
+	if in.DeviceID != "" {
+		h.refreshSupportDevices(r, rec)
 	}
 	view, err := rec.Start(tokenFromRequest(r), in)
 	if err != nil {
@@ -74,6 +85,9 @@ func (h *Handler) handleSupportGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view, err := rec.Get(tokenFromRequest(r), id)
+	if access, _ := RequestAccess(r.Context()); access.Owner && errors.Is(err, diagnostics.ErrNotFound) {
+		view, err = rec.ClientCapture(r.Context(), id)
+	}
 	if err != nil {
 		writeSupportErr(w, err)
 		return
@@ -93,6 +107,7 @@ func (h *Handler) handleSupportDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_json", "the request body must be a JSON object")
 		return
 	}
+	h.refreshSupportDevices(r, rec)
 	view, err := rec.SelectDevice(tokenFromRequest(r), id, body.DeviceID)
 	if err != nil {
 		writeSupportErr(w, err)
@@ -161,6 +176,9 @@ func (h *Handler) handleSupportArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blob, err := rec.Archive(tokenFromRequest(r), id)
+	if access, _ := RequestAccess(r.Context()); access.Owner && errors.Is(err, diagnostics.ErrNotFound) {
+		blob, err = rec.ClientArchive(r.Context(), id)
+	}
 	if err != nil {
 		writeSupportErr(w, err)
 		return
@@ -178,7 +196,9 @@ func (h *Handler) supportCapture(w http.ResponseWriter, r *http.Request) (*diagn
 		return nil, "", false
 	}
 	id := r.PathValue("id")
-	if !supportID.MatchString(id) {
+	access, _ := RequestAccess(r.Context())
+	readReport := access.Owner && (r.Method == http.MethodGet || r.Method == http.MethodHead) && supportReportID.MatchString(id)
+	if !supportID.MatchString(id) && !readReport {
 		writeSupportErr(w, diagnostics.ErrNotFound)
 		return nil, "", false
 	}

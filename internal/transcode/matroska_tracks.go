@@ -70,7 +70,7 @@ func mergeMatroskaSubtitleTracks(info *core.MediaInfo, header []core.StreamInfo)
 			return false
 		}
 		h := header[st.Index]
-		if h.Type != st.Type || (h.Codec != "" && !unknownSubtitleCodec(st.Codec) && core.SubtitleCodecName(h.Codec) != core.SubtitleCodecName(st.Codec)) {
+		if h.Index != st.Index || h.Type != st.Type || (h.Codec != "" && !unknownSubtitleCodec(st.Codec) && core.SubtitleCodecName(h.Codec) != core.SubtitleCodecName(st.Codec)) {
 			return false
 		}
 		probed[st.Index] = i
@@ -83,6 +83,15 @@ func mergeMatroskaSubtitleTracks(info *core.MediaInfo, header []core.StreamInfo)
 			continue // data and metadata occupy an index but aren't published
 		}
 		i, found := probed[h.Index]
+		// Only explicit tags from the same file and stream index can
+		// supplement an unlabelled FFprobe audio stream. Never promote the
+		// Matroska default language to a verified language.
+		if found && h.Type == "audio" && h.Language != "" && info.Streams[i].Language == "" {
+			if streams == nil {
+				streams = slices.Clone(info.Streams)
+			}
+			streams[i].Language, streams[i].ImplicitLanguage = h.Language, ""
+		}
 		if h.Type == "subtitle" && h.Codec != "" {
 			if !found || unknownSubtitleCodec(info.Streams[i].Codec) {
 				if streams == nil {
@@ -123,6 +132,7 @@ func matroskaTrackList(data []byte) (*core.MediaInfo, error) {
 			st.Type = "video"
 		case mkvTrackKindAudio:
 			st.Type = "audio"
+			t.setTrackLanguage(&st)
 		case mkvTrackKindSubtitle:
 			st.Type = "subtitle"
 			if track, ok, _ := t.stream(i); ok {

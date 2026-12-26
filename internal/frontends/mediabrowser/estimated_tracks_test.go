@@ -38,6 +38,11 @@ func TestItemDetailCarriesTracks(t *testing.T) {
 				if !array || len(streams) == 0 {
 					t.Fatalf("estimated=%v: %s", estimated, w.Body.String())
 				}
+				// Jellyfin's web and mobile apps show the track lines of one
+				// version only with this flag; Emby has no such field.
+				if show, sent := item["EnableMediaSourceDisplay"]; sent != (protocol == "jellyfin") || sent && show != !estimated {
+					t.Fatalf("estimated=%v: EnableMediaSourceDisplay=%v", estimated, show)
+				}
 			})
 		}
 	}

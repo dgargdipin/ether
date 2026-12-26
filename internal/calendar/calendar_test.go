@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func day(d int) time.Time { return time.Date(2026, 11, d, 0, 0, 0, 0, time.UTC) }
@@ -22,6 +23,7 @@ type fakeCatalog struct {
 	stored    map[core.RatingKey]core.Title
 	refreshed []core.RatingKey
 	calls     int
+	next      time.Time // RefreshSchedule's next check
 }
 
 func (f *fakeCatalog) window(keep func(core.Title) bool, from, until time.Time) []catalog.ScheduleEntry {
@@ -65,9 +67,9 @@ func (f *fakeCatalog) CachedGetMany(_ context.Context, keys []core.RatingKey) (m
 	}
 	return out, nil
 }
-func (f *fakeCatalog) RefreshSchedule(_ context.Context, show core.RatingKey) error {
+func (f *fakeCatalog) RefreshSchedule(_ context.Context, show core.RatingKey) (time.Time, error) {
 	f.refreshed = append(f.refreshed, show)
-	return nil
+	return f.next, nil
 }
 
 var (
@@ -336,13 +338,85 @@ func TestCalendarIsCachedAndBounded(t *testing.T) {
 
 func TestRefreshMirrorsFollowedShowsThenStopsWarming(t *testing.T) {
 	f := newFixture(t)
-	f.svc.Refresh(context.Background())
+	db := store.OpenTest(t)
+	f.svc.o.DB = db
+	ctx := context.Background()
+	// A watched episode and a watchlisted show are followed as they are
+	// written; nothing is due once each has been checked.
+	if _, err := db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_count,last_viewed_at) VALUES(1,?,1,?)`, core.EpisodeKey(showA.TMDB(), 2, 1), f.now.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO watchlist_items(user_id,item_key,source,title,added) VALUES(2,?,'ether','',1)`, showB); err != nil {
+		t.Fatal(err)
+	}
+	f.cat.next = f.now.Add(time.Hour)
+	f.svc.Refresh(ctx)
 	if !slices.Equal(f.cat.refreshed, []core.RatingKey{showA, showB}) {
 		t.Fatalf("refreshed %v", f.cat.refreshed)
 	}
 	if f.get(t, Query{}).Warming {
 		t.Fatal("still warming after a pass")
 	}
+	f.svc.Refresh(ctx)
+	if len(f.cat.refreshed) != 2 {
+		t.Fatalf("refreshed again before due: %v", f.cat.refreshed)
+	}
+	// Unfollowed: the show leaves the schedule when it next comes due.
+	for _, q := range []string{`DELETE FROM watchlist_items`, `UPDATE calendar_follow SET next_check=0`} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.svc.Refresh(ctx)
+	var left []core.RatingKey
+	rows, err := db.QueryContext(ctx, `SELECT show_key FROM calendar_follow ORDER BY show_key`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k core.RatingKey
+		if err := rows.Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, k)
+	}
+	if !slices.Equal(left, []core.RatingKey{showA}) {
+		t.Fatalf("followed shows %v", left)
+	}
+}
+
+// The first start after an update serves while calendar_follow is still being
+// built. That is no error, and Run must look again soon: nothing wakes it
+// when the table is there or when the backfill has filled it.
+func TestScheduleWaitsWhileTheUpdateBuildsIt(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	f := follows{db}
+	now := time.Unix(1_800_000_000, 0)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(state string, want time.Time, wantOK bool) {
+		t.Helper()
+		if err := f.wakeWaiting(ctx); err != nil {
+			t.Errorf("%s: wake parked shows: %v", state, err)
+		}
+		if next, ok, err := f.nextCheck(ctx, now); err != nil || ok != wantOK || !next.Equal(want) {
+			t.Errorf("%s: next check = %v %v %v, want %v %v", state, next, ok, err, want, wantOK)
+		}
+	}
+	exec(`DELETE FROM schema_migrations WHERE component='calendar_follow'`)
+	exec(`ALTER TABLE calendar_follow RENAME TO calendar_follow_later`)
+	check("no table", now.Add(followBuildPause), true)
+	exec(`ALTER TABLE calendar_follow_later RENAME TO calendar_follow`)
+	exec(`INSERT INTO schema_migrations(component,version) VALUES('calendar_follow',1)`)
+	check("table without the older shows", now.Add(followBuildPause), true)
+	exec(`INSERT INTO schema_migrations(component,version) VALUES('calendar_follow',2)`)
+	check("complete, nobody follows a show", time.Time{}, false)
 }
 
 func TestHandler(t *testing.T) {

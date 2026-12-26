@@ -22,7 +22,9 @@ func TestMetadataDefaultsPrecedenceAndPersistence(t *testing.T) {
 		{"TMDB", tmdb.APIKeyEnv, tmdb.DefaultAPIKeyEnv,
 			func(key string) string { return tmdb.ResolveKey(config.Catalog{TMDBKey: key}) },
 			func(key string) string { return tmdb.KeySource(config.Catalog{TMDBKey: key}) }},
-		{"TheTVDB", tvdb.APIKeyEnv, tvdb.DefaultAPIKeyEnv, tvdb.ResolveKey, tvdb.KeySource},
+		{"TheTVDB", tvdb.APIKeyEnv, tvdb.DefaultAPIKeyEnv,
+			func(key string) string { return tvdb.ResolveKey(config.Catalog{TVDBKey: key}) },
+			func(key string) string { return tvdb.KeySource(config.Catalog{TVDBKey: key}) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(tc.override, "")

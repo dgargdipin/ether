@@ -10,6 +10,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const (
+	titleBrowseIndex        = "catalog_titles_type_browse_sort"
+	browsableTitlePredicate = "t.browsable=1"
+)
+
 func init() {
 	// A genre's title-sorted page walks catalog_titles_type_browse_sort in
 	// title order and keeps the rows of the genre. The release gate every
@@ -42,6 +47,9 @@ func studioExistsSQL(names string) string {
 // (studioProbeMinTitles). The count and seek keep the IN-list form, which
 // drives from the studio index. genres are handled the same way (genreProbe).
 func (c *Catalog) studioProbe(ctx context.Context, where string, f core.Filter) string {
+	if len(f.Studios) > 0 && len(f.StudioFilters) > 0 {
+		return where
+	}
 	names, _, ok := c.positiveStudioNames(f)
 	if !ok {
 		return where
@@ -120,7 +128,7 @@ func walkableFilter(f core.Filter) bool {
 func (c *Catalog) titlePageKeys(ctx context.Context, where string, args []any, q core.BrowseQuery, offset, limit int, cfg config.Catalog, nowTS int64) ([]core.RatingKey, error) {
 	// Keep the page ordered by the covering index even when planner statistics
 	// prefer enumerating and sorting the genre's entire library.
-	titleIndex := c.indexedBy("catalog_titles_type_browse_sort")
+	titleIndex := c.indexedBy(titleBrowseIndex)
 	order := browseOrder(q) + ", t.key ASC"
 	query := `SELECT t.key FROM catalog_titles t` + titleIndex + ` WHERE ` + c.genreProbe(where, q.Filter) + ` ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), limit, offset)
@@ -128,15 +136,15 @@ func (c *Catalog) titlePageKeys(ctx context.Context, where string, args []any, q
 		// The title index needs a single browsable value to emit title order.
 		// Read the mirrored page in index order, seek the separate future
 		// range by release date, and merge just the requested prefixes.
-		mirror, mirrorArgs, err := c.browseWhereTier(q.Filter, false, browseMirrored, cfg, nowTS)
+		mirror, mirrorArgs, err := c.browseWhereTier(ctx, q.Filter, false, browseMirrored, cfg, nowTS)
 		if err != nil {
 			return nil, err
 		}
-		upcoming, upcomingArgs, err := c.browseWhereTier(q.Filter, false, browseUpcomingOutsideMirror, cfg, nowTS)
+		upcoming, upcomingArgs, err := c.browseWhereTier(ctx, q.Filter, false, browseUpcomingOutsideMirror, cfg, nowTS)
 		if err != nil {
 			return nil, err
 		}
-		releaseIndex := c.indexedBy("catalog_titles_type_browse_count")
+		releaseIndex := c.indexedBy(titleReleasedIndex)
 		query = `SELECT t.key FROM (SELECT * FROM (SELECT t.key,t.sort_title FROM catalog_titles t` +
 			titleIndex + ` WHERE ` + c.genreProbe(mirror, q.Filter) + ` ORDER BY ` + order + ` LIMIT ?) AS mirrored
 			UNION ALL SELECT * FROM (SELECT t.key,t.sort_title FROM catalog_titles t` + releaseIndex +
@@ -158,4 +166,18 @@ func (c *Catalog) titlePageKeys(ctx context.Context, where string, args []any, q
 		keys = append(keys, core.RatingKey(key))
 	}
 	return keys, rows.Err()
+}
+
+// smallTitleWalkPage includes broad library visibility predicates that are
+// checked on each candidate, including Step Aside and manual library scope.
+// This clears fields only for the eligibility check. The page retains the
+// complete predicate and the cursor scope retains the complete filter.
+func smallTitleWalkPage(q core.BrowseQuery, limit int) bool {
+	if limit > 50 || q.Desc {
+		return false
+	}
+	q.Filter.StepAsideProtocol, q.Filter.StepAsideRevision, q.Filter.StepAsideSessionKeys = "", 0, nil
+	q.Filter.ExtraRules, q.Filter.ExtraFallback = nil, ""
+	q.Filter.ManualLibraryID = 0
+	return titleWalkPage(q)
 }

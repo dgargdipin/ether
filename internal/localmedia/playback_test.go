@@ -2,15 +2,18 @@ package localmedia_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -259,35 +262,22 @@ func TestNoteFileUnreadableFailsOverToStreaming(t *testing.T) {
 		t.Fatal("local release not offered before failure")
 	}
 
-	// The disk drops mid-play: the root is marked offline (nothing
-	// deleted) and local offers stop, so playback fails over.
+	// Move the entire directory away to simulate a detached mount.
+	detached := filepath.Join(t.TempDir(), "detached")
+	if err := os.Rename(dir, detached); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.NoteFileUnreadable(ctx, f.ID); err != nil {
 		t.Fatal(err)
 	}
-	if rels, _ := svc.LocalReleases(ctx, id, -1, 0); len(rels) != 0 {
+	if rels, _ := svc.LocalReleases(ctx, id, -1, 0); len(rels) != 0 || svc.HasLocalFile(ctx, id, -1, 0) {
 		t.Fatalf("offline root still offered: %v", rels)
-	}
-	if svc.HasLocalFile(ctx, id, -1, 0) {
-		t.Fatal("offline root still present")
 	}
 	if got := fileByRel(t, svc, root.ID, rel); got.MatchState != localmedia.StateMatched {
 		t.Fatalf("offline changed the file row: %+v", got)
 	}
-
-	// Opening a vanished file on a back-online root also trips the
-	// offline note and returns a failover-class error surface.
-	if err := svc.ApplyRootStatus(ctx, localmedia.RootStatus{RootID: "1", Online: true}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.OpenSource(ctx, f.ID, "rel-4"); err == nil {
-		t.Fatal("vanished file opened")
-	}
-	health, err := svc.Health(ctx, 0)
-	if err != nil || len(health) != 1 || health[0].Online {
-		t.Fatalf("root not marked offline after open failure: %+v %v", health, err)
+	if _, err := svc.OpenSource(ctx, f.ID, "rel-4"); !errors.Is(err, localmedia.ErrRootOffline) {
+		t.Fatalf("open on offline root = %v", err)
 	}
 }
 
@@ -387,5 +377,124 @@ func TestOpenSTRMAndRemoveRootCleansImportedMatches(t *testing.T) {
 	}
 	if got, err := svc.ImportedMatches(ctx, root.ID); err != nil || len(got) != 0 {
 		t.Fatalf("imported matches leaked after RemoveRoot: %+v %v", got, err)
+	}
+}
+
+func TestLocalSourcesReadAtContext(t *testing.T) {
+	ctx := context.Background()
+	svc, root, dir := newDiskSvc(t)
+
+	// Single-file local source implements core.ContextReaderAt and exposes a
+	// stable SourceRevision even though os.OpenRoot produces a relative File.Name().
+	singleRel := "Solo/Solo.2024.1080p.mkv"
+	writeRel(t, dir, singleRel, "hello-local-offload")
+	addFile(t, svc, root.ID, singleRel, 19, localmedia.KindVideo)
+	matchMovie(t, svc, root.ID, singleRel, localmedia.Proposal{})
+	sf := fileByRel(t, svc, root.ID, singleRel)
+	singleSrc, err := svc.OpenSourceGUID(ctx, sf.ReleaseGUID(), localmedia.ReleaseIDFor(sf.ReleaseGUID()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = singleSrc.Close() }()
+
+	singleCR, ok := singleSrc.(core.ContextReaderAt)
+	if !ok {
+		t.Fatalf("single local source %T does not implement core.ContextReaderAt", singleSrc)
+	}
+	buf := make([]byte, 5)
+	if n, err := singleCR.ReadAtContext(ctx, buf, 6); err != nil || n != 5 || string(buf) != "local" {
+		t.Fatalf("single ReadAtContext = (%d, %q, %v), want (5, %q, nil)", n, buf, err, "local")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if n, err := singleCR.ReadAtContext(canceled, buf, 0); !errors.Is(err, context.Canceled) || n != 0 {
+		t.Fatalf("single canceled ReadAtContext = (%d, %v), want (0, context.Canceled)", n, err)
+	}
+	rev := core.SourceRevision(&core.PlaySession{Key: core.MovieKey(603), Source: singleSrc})
+	if rev == "" {
+		t.Fatal("single local source returned empty SourceRevision")
+	}
+
+	// Multi-file stacked source implements core.ContextReaderAt across part boundaries.
+	cd1 := "Stacked/Movie.cd1.mkv"
+	cd2 := "Stacked/Movie.cd2.mkv"
+	writeRel(t, dir, cd1, "0123456789")
+	writeRel(t, dir, cd2, "ABCDEFGHIJ")
+	addFile(t, svc, root.ID, cd1, 10, localmedia.KindVideo)
+	addFile(t, svc, root.ID, cd2, 10, localmedia.KindVideo)
+	matchMovie(t, svc, root.ID, cd1, localmedia.Proposal{Parts: []string{cd1, cd2}})
+	mf := fileByRel(t, svc, root.ID, cd1)
+	multiSrc, err := svc.OpenSource(ctx, mf.ID, "rel-stacked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = multiSrc.Close() }()
+
+	multiCR, ok := multiSrc.(core.ContextReaderAt)
+	if !ok {
+		t.Fatalf("multi local source %T does not implement core.ContextReaderAt", multiSrc)
+	}
+	span := make([]byte, 6)
+	if n, err := multiCR.ReadAtContext(ctx, span, 8); err != nil || n != 6 || string(span) != "89ABCD" {
+		t.Fatalf("multi ReadAtContext = (%d, %q, %v), want (6, %q, nil)", n, span, err, "89ABCD")
+	}
+	if n, err := multiCR.ReadAtContext(canceled, span, 8); !errors.Is(err, context.Canceled) || n != 0 {
+		t.Fatalf("multi canceled ReadAtContext = (%d, %v), want (0, context.Canceled)", n, err)
+	}
+	// Canceled reads must not mark the local root offline.
+	if health, err := svc.Health(ctx, 0); err != nil || len(health) != 1 || !health[0].Online {
+		t.Fatalf("canceled ReadAtContext marked root offline: %+v %v", health, err)
+	}
+}
+
+func TestFailedFileOpenPreservesReadableSibling(t *testing.T) {
+	ctx := t.Context()
+	svc, root, dir := newDiskSvc(t)
+	const failed, playable = "failed.mkv", "playable.mkv"
+	for i, name := range []string{failed, playable} {
+		id := int64(603 + i)
+		writeRel(t, dir, name, "identical")
+		addFile(t, svc, root.ID, name, 9, localmedia.KindVideo)
+		err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{{
+			RelPath: name, Kind: "movie", Source: "arr", Confidence: 1,
+			Candidates: []localmedia.Candidate{{TMDB: id, Kind: "movie"}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	broken := fileByRel(t, svc, root.ID, failed)
+	// A vanished indexed file exercises the same open-failure path as a
+	// permission denial and also works when the test runs with root access.
+	if err := os.Remove(filepath.Join(dir, failed)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.OpenSource(ctx, broken.ID, "failed"); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("broken file open = %v", err)
+	}
+
+	ctx = reqmemo.With(ctx)
+	id := localmedia.IdentityFromIDs(core.IDs{TMDB: 604}, "movie")
+	releases, err := svc.LocalReleases(ctx, id, -1, 0)
+	if err != nil || len(releases) != 1 || !svc.HasLocalFile(ctx, id, -1, 0) {
+		t.Fatalf("readable sibling missing after open failure: %v, %v", releases, err)
+	}
+	sibling := releases[0]
+	src, err := svc.OpenSourceGUID(ctx, sibling.GUID, sibling.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	data := make([]byte, 9)
+	if _, err := src.ReadAt(data, 0); err != nil || string(data) != "identical" {
+		t.Fatalf("readable sibling read = %q, %v", data, err)
+	}
+
+	// A separately confirmed root outage still stops subsequent offers.
+	if err := svc.ApplyRootStatus(ctx, localmedia.RootStatus{RootID: strconv.FormatInt(root.ID, 10), Reason: "drive offline"}); err != nil {
+		t.Fatal(err)
+	}
+	if svc.HasLocalFile(ctx, id, -1, 0) {
+		t.Fatal("offline root still advertises sibling")
 	}
 }

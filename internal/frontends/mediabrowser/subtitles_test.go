@@ -188,3 +188,46 @@ func TestPlaybackInfoDirectPlayEmbedsDeclaredSubtitleFormats(t *testing.T) {
 		t.Fatalf("external VTT: %v", s)
 	}
 }
+
+// Infuse reads the stock path without PlaySessionId: the device's one player
+// session of the item answers; two are ambiguous; no device id, no lookup.
+func TestSubtitleWithoutPlaySessionIDUsesTheDeviceSession(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	var list []frontend.Session
+	broker := &subtitleFake{baseSessions: frontendtest.Sessions{SessionsFunc: func(context.Context, frontend.SessionAccess) ([]frontend.Session, error) {
+		return list, nil
+	}}}
+	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Sessions: broker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ids.RatingKeyGUID(5)
+	read := func(deviceID string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/jellyfin/Videos/"+id+"/"+id+"/Subtitles/2/0/Stream.vtt", nil)
+		r.Header.Set("Authorization", `MediaBrowser Client="Infuse-Direct", Device="Mac", DeviceId="`+deviceID+`", Version="8.5.10", Token="grant"`)
+		inst.Handler().ServeHTTP(w, r)
+		return w
+	}
+	mine := frontend.Session{ID: "session", Item: 5, Protocol: "jellyfin", Device: frontend.Device{ID: "mac"}}
+	list = []frontend.Session{
+		{ID: "elsewhere", Item: 5, Protocol: "jellyfin", Device: frontend.Device{ID: "tv"}},
+		{ID: "raw", Item: 5, Protocol: "jellyfin", Device: frontend.Device{ID: "mac"}, StaticRead: true},
+		{ID: "other-item", Item: 6, Protocol: "jellyfin", Device: frontend.Device{ID: "mac"}},
+		mine,
+	}
+	if w := read("mac"); w.Code != 307 || broker.calls != 1 || !strings.HasPrefix(w.Header().Get("Location"), "/jellyfin/sessions/media/session/") {
+		t.Fatal(w.Code, w.Header().Get("Location"), broker.calls)
+	}
+	if w := read("phone"); w.Code != 404 || broker.calls != 1 {
+		t.Fatal("other device", w.Code)
+	}
+	if w := read(""); w.Code != 400 || broker.calls != 1 {
+		t.Fatal("no device", w.Code)
+	}
+	list = append(list, frontend.Session{ID: "second", Item: 5, Protocol: "jellyfin", Device: frontend.Device{ID: "mac"}})
+	if w := read("mac"); w.Code != 409 || broker.calls != 1 {
+		t.Fatal("ambiguous", w.Code)
+	}
+}

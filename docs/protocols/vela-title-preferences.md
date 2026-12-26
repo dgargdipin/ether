@@ -46,3 +46,19 @@ on the next Home or library row fetch. To undo the mark, send
 `{"idempotencyKey":"example-undo-title","notInterested":false}`. The title is
 eligible for rows again. Bootstrap revalidation uses the viewer preference
 revision, and a stale row cursor can be refreshed by fetching a new row list.
+
+## Plugin title details
+
+`GET /vela/v0/titles/{id}` may include the top-level
+`"titleDetailsPending": true` while an eligible plugin's first lookup is
+outstanding. This field can appear alongside cached `titleDetails` from
+other plugins.
+
+```json
+{"titleDetailsPending":true}
+```
+
+The field is omitted once the eligible lookups have settled, including empty
+or unavailable results under retry limits. It's also omitted when there are
+no eligible plugins. `titleDetails` continues to appear only when cached
+contributions are available.

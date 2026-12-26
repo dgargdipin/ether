@@ -10,11 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -94,16 +93,19 @@ func homeRating(value, source, region string) bool {
 // ratingPrecedence is the ON CONFLICT expression for one rating column. It
 // takes one parameter: 1 when the incoming rating is a home rating.
 func ratingPrecedence(col string) string {
-	incoming := "excluded." + col
+	home := "excluded." + col
+	incoming := home
 	if col == "content_rating_rank" {
-		// A summary can update the display rating while retaining the stored
-		// enforcement rating. Keep its stricter rank until a detail write can
-		// replace both ratings together.
+		home = `CASE WHEN excluded.type IN ('season','episode') AND excluded.content_rating='' AND excluded.enforcement_rating=''
+ AND excluded.content_rating_source<>'manual' AND ` + noChildRatingOverride + `
+ THEN COALESCE((SELECT p.content_rating_rank FROM catalog_titles p WHERE p.key=excluded.show_key AND p.type='show'),0)
+ ELSE excluded.content_rating_rank END`
+		// A summary can leave the stored enforcement label and its stricter rank.
 		incoming = `CASE WHEN excluded.detail=0 AND excluded.enforcement_rating=''
  AND catalog_titles.enforcement_rating<>'' AND catalog_titles.content_rating_rank>excluded.content_rating_rank
- THEN catalog_titles.content_rating_rank ELSE excluded.content_rating_rank END`
+ THEN catalog_titles.content_rating_rank ELSE ` + home + ` END`
 	}
-	return `CASE WHEN ?=1 THEN excluded.` + col + `
+	return `CASE WHEN ?=1 THEN ` + home + `
  WHEN catalog_titles.content_rating_source IN ('omdb','mdblist') AND catalog_titles.content_rating_rank>0 THEN catalog_titles.` + col + `
  WHEN excluded.detail=1 OR excluded.content_rating<>'' THEN ` + incoming + `
  ELSE catalog_titles.` + col + ` END`
@@ -210,24 +212,45 @@ func sqlMatchRatings(ratingExpr, rankExpr string, values []string) (string, []an
 	return "(" + strings.Join(parts, " OR ") + ")", vals
 }
 
+// Changing the numbering requires a new scale migration that converts the
+// stored ranks, including old and new bands whose numbers overlap.
+const ratingScaleVersion = ratingScaleV3
+
+var ratingLevels = strconv.Itoa(ratingScaleVersion) // spelling used by legacy catalog_meta rows
+
 const (
-	// ratingLevels versions content_rating_rank's numbering (contentrating
-	// levels). Raising it re-ranks stored labels in batches at startup.
-	ratingLevels = "3"
 	// ratingModel versions the background TMDB rating selection sweep.
 	ratingModel         = "1"
 	ratingModelKey      = "content_rating_model"
 	ratingRankedKey     = "content_rating_ranked"
 	ratingSweepKey      = "content_rating_sweep"
-	ratingSweepPerTick  = 300
 	ratingRankBatchSize = 500
 )
 
-// rankRatings recomputes content_rating_rank from content_rating and
-// enforcement_rating for every row, once per level numbering (ratingLevels).
+// rankRatings trusts the current scale receipt unless a legacy marker
+// disagrees, or an indexed rank proves that the stored data has drifted.
 func (c *Catalog) rankRatings(ctx context.Context) error {
-	if c.getMeta(ctx, ratingRankedKey) == ratingLevels {
-		return nil
+	db := store.WorkDB(ctx, c.db)
+	var marker string
+	var applied bool
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM catalog_meta WHERE k=?),''),
+		EXISTS(SELECT 1 FROM schema_migrations WHERE component=? AND version=?)`,
+		ratingRankedKey, ratingScaleComponent, ratingScaleVersion).Scan(&marker, &applied); err != nil {
+		return err
+	}
+	if marker == "" || marker == ratingLevels {
+		if applied {
+			var drift bool
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_titles`+
+				c.indexedBy(ratingScaleV3DriftIndex)+` WHERE `+ratingScaleV3Drift+`)`).Scan(&drift); err != nil {
+				return err
+			}
+			if !drift {
+				return nil
+			}
+		} else if marker == ratingLevels {
+			return nil
+		}
 	}
 	for first := int64(math.MinInt64); ; {
 		last, count, err := c.rankRatingsBatch(ctx, first)
@@ -235,7 +258,10 @@ func (c *Catalog) rankRatings(ctx context.Context) error {
 			return err
 		}
 		if count < ratingRankBatchSize || last == math.MaxInt64 {
-			return c.setMeta(ctx, ratingRankedKey, ratingLevels)
+			// A receipt and a clean index are enough. Keep a marker an
+			// older binary left for rollback, but never create one.
+			_, err := db.ExecContext(ctx, `UPDATE catalog_meta SET v=? WHERE k=? AND v<>?`, ratingLevels, ratingRankedKey, ratingLevels)
+			return err
 		}
 		first = last + 1
 	}
@@ -243,39 +269,49 @@ func (c *Catalog) rankRatings(ctx context.Context) error {
 
 // rankRatingsBatch reads at most one key range and commits only changed ranks.
 func (c *Catalog) rankRatingsBatch(ctx context.Context, first int64) (last int64, count int, err error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT key, content_rating, enforcement_rating, content_rating_rank
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, type, content_rating, enforcement_rating, content_rating_rank
 		FROM catalog_titles WHERE key>=? ORDER BY key LIMIT ?`, first, ratingRankBatchSize)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer rows.Close()
+	var values []string
 	var args []any
+	var keys []core.RatingKey
 	for rows.Next() {
-		var display, enforcement string
+		var kind, display, enforcement string
 		var oldRank int
-		if err := rows.Scan(&last, &display, &enforcement, &oldRank); err != nil {
+		if err := rows.Scan(&last, &kind, &display, &enforcement, &oldRank); err != nil {
 			return 0, 0, err
 		}
 		count++
-		if rank := titleRatingRank(display, enforcement); rank != oldRank {
+		if (kind == "season" || kind == "episode") && display == "" && enforcement == "" {
+			values = append(values, "(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS INTEGER),1)")
+			args = append(args, last, display, enforcement, 0)
+			keys = append(keys, core.RatingKey(last))
+		} else if rank := titleRatingRank(display, enforcement); rank != oldRank {
+			values = append(values, "(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS INTEGER),0)")
 			args = append(args, last, display, enforcement, rank)
+			keys = append(keys, core.RatingKey(last))
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
-	if len(args) == 0 {
+	if len(values) == 0 {
 		return last, count, nil
 	}
 
 	// Match the labels observed by the read so a concurrent rating write
-	// keeps the rank it derived from its new labels.
-	values := strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS INTEGER)),", len(args)/4), ",")
-	res, err := c.db.ExecContext(ctx, `WITH changed(key, display, enforcement, rank) AS (VALUES `+values+`)
-		UPDATE catalog_titles AS t SET content_rating_rank=changed.rank FROM changed
-		WHERE t.key BETWEEN ? AND ? AND t.key=changed.key
-			AND t.content_rating=changed.display AND t.enforcement_rating=changed.enforcement
-			AND t.content_rating_rank<>changed.rank`, append(args, first, last)...)
+	// keeps the rank it derived from its new labels, and preserve parent
+	// inheritance for unrated season and episode rows.
+	const target = "CASE WHEN page.inherit=0 THEN page.rank WHEN " + unratedChild + " AND " + noChildRatingOverride +
+		" THEN COALESCE(" + inheritRank + ",0) ELSE 0 END"
+	res, err := c.execTitleUpdate(ctx, keys, nil, `WITH page(key, display, enforcement, rank, inherit) AS (VALUES `+strings.Join(values, ",")+`)
+		UPDATE catalog_titles SET content_rating_rank=`+target+`
+		FROM page WHERE catalog_titles.key BETWEEN ? AND ? AND catalog_titles.key=page.key
+			AND content_rating=page.display AND enforcement_rating=page.enforcement
+			AND content_rating_rank<>(`+target+`)`, append(args, first, last)...)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -283,94 +319,6 @@ func (c *Catalog) rankRatingsBatch(ctx context.Context, first int64) (last int64
 		c.writeGen.Add(1)
 	}
 	return last, count, nil
-}
-
-// childRatingsKey records the last series key whose unrated seasons and
-// episodes took its rating; "done" once every series is covered.
-const (
-	childRatingsKey   = "child_ratings_backfill"
-	childRatingsBatch = 500
-)
-
-// backfillChildRatings gives unrated seasons and episodes their series'
-// rating, a batch of series at a time in key order, resuming from the last
-// batch after a restart. Writes now store it; this covers rows stored before.
-func (c *Catalog) backfillChildRatings(ctx context.Context) error {
-	cursor := c.getMeta(ctx, childRatingsKey)
-	if cursor == "done" {
-		return nil
-	}
-	after, _ := strconv.ParseInt(cursor, 10, 64)
-	for ctx.Err() == nil {
-		n, last, err := c.childRatingsBatch(ctx, after)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return c.setMeta(ctx, childRatingsKey, "done")
-		}
-		after = last
-		if err := c.setMeta(ctx, childRatingsKey, strconv.FormatInt(after, 10)); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-// childRatingsBatch covers the next series after key after: it returns how
-// many series it read and the last key.
-func (c *Catalog) childRatingsBatch(ctx context.Context, after int64) (int, int64, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT key,content_rating,content_rating_source,enforcement_rating,certifications FROM catalog_titles
-		WHERE type='show' AND key>? ORDER BY key ASC LIMIT ?`, after, childRatingsBatch)
-	if err != nil {
-		return 0, 0, err
-	}
-	type series struct {
-		key                     int64
-		rating, src, enf, certs string
-	}
-	var batch []series
-	for rows.Next() {
-		var s series
-		if err := rows.Scan(&s.key, &s.rating, &s.src, &s.enf, &s.certs); err != nil {
-			rows.Close()
-			return 0, 0, err
-		}
-		batch = append(batch, s)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil || len(batch) == 0 {
-		return 0, 0, err
-	}
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer tx.Rollback()
-	var changed int64
-	for _, s := range batch {
-		if s.rating == "" && s.enf == "" && s.certs == "" {
-			continue
-		}
-		enf := s.enf
-		if enf == "" {
-			enf = contentrating.EnforceRating(s.rating)
-		}
-		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET content_rating=?,content_rating_rank=?,content_rating_source=?,enforcement_rating=?,certifications=CASE WHEN ?<>'' THEN ? ELSE certifications END
-			WHERE show_key=? AND type IN ('season','episode') AND content_rating=''`, s.rating, titleRatingRank(s.rating, enf), s.src, enf, s.certs, s.certs, s.key)
-		if err != nil {
-			return 0, 0, err
-		}
-		n, _ := res.RowsAffected()
-		changed += n
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
-	}
-	if changed > 0 {
-		c.writeGen.Add(1)
-	}
-	return len(batch), batch[len(batch)-1].key, nil
 }
 
 // ratingsTMDB is the light TMDB surface for rating re-selection.
@@ -439,11 +387,6 @@ func (c *Catalog) ratingsDone(ctx context.Context, tv bool) bool {
 	return c.getMeta(ctx, ratingModelKey) == ratingModel || c.getMeta(ctx, ratingModelTypeKey(tv)) == ratingModel
 }
 
-// ratingsPending reports whether any type still has a sweep to run.
-func (c *Catalog) ratingsPending(ctx context.Context) bool {
-	return !c.ratingsDone(ctx, false) || !c.ratingsDone(ctx, true)
-}
-
 func (c *Catalog) refreshTypeRatings(ctx context.Context, src ratingsTMDB, tv bool, limit int) (int, error) {
 	if err := c.rankRatings(ctx); err != nil {
 		return 0, err
@@ -458,7 +401,7 @@ func (c *Catalog) refreshTypeRatings(ctx context.Context, src ratingsTMDB, tv bo
 			break
 		}
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT key,type,tmdb_id FROM catalog_titles`+c.indexedBy("catalog_titles_rating_sweep")+` WHERE key>? AND type=? AND detail=1 AND tmdb_id>0 AND manual_type=''
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key,type,tmdb_id FROM catalog_titles`+c.indexedBy("catalog_titles_rating_sweep")+` WHERE key>? AND type=? AND detail=1 AND tmdb_id>0 AND manual_type=''
 		ORDER BY key ASC LIMIT ?`, cursor, demandMediaType(tv), limit)
 	if err != nil {
 		return 0, err
@@ -543,19 +486,6 @@ func (c *Catalog) refreshTypeRatings(ctx context.Context, src ratingsTMDB, tv bo
 	return done, c.setMeta(ctx, ratingSweepTypeKey(tv), ratingModel+":"+strconv.FormatInt(cursor, 10))
 }
 
-// refreshRatingsLoop runs RefreshRatings every 90 seconds until the current
-// rating model has covered the catalogue.
-func (c *Catalog) refreshRatingsLoop(ctx context.Context) {
-	for ctx.Err() == nil && c.ratingsPending(ctx) {
-		if _, err := c.RefreshRatings(ctx, ratingSweepPerTick); err != nil && ctx.Err() == nil {
-			c.log.Warn("catalog: content rating refresh", "err", err)
-		}
-		if !schedule.Wait(ctx, c.now, 90*time.Second) {
-			return
-		}
-	}
-}
-
 // storeRating writes a selected rating to a title (and, for a show, its
 // seasons and episodes) with the upsert's precedence: a home rating always
 // wins; otherwise a provider rating already stored is kept.
@@ -596,7 +526,11 @@ func (c *Catalog) storeRating(ctx context.Context, key core.RatingKey, show bool
 		args = append(args, enf)
 	}
 	args = append(args, certsJSON, certsJSON)
-	res, err := c.db.ExecContext(ctx, q, args...)
+	var shows []int64
+	if show {
+		shows = []int64{int64(key)}
+	}
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, shows, q, args...)
 	if err != nil {
 		return err
 	}
@@ -619,7 +553,7 @@ func (c *Catalog) ApplyProviderCertification(ctx context.Context, key core.Ratin
 		return nil
 	}
 	var value, source, certsRaw string
-	err := c.db.QueryRowContext(ctx, `SELECT content_rating,content_rating_source,certifications FROM catalog_titles WHERE key=?`, int64(key)).Scan(&value, &source, &certsRaw)
+	err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT content_rating,content_rating_source,certifications FROM catalog_titles WHERE key=?`, int64(key)).Scan(&value, &source, &certsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -645,7 +579,7 @@ func (c *Catalog) UnratedTitles(ctx context.Context, after core.RatingKey, limit
 	if limit <= 0 {
 		return nil, nil
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb FROM catalog_titles
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key,type,tmdb_id,imdb FROM catalog_titles
 		WHERE key>? AND type IN ('movie','show') AND browsable=1 AND adult=0 AND detail=1 AND content_rating_rank=0 AND manual_type=''
 		ORDER BY key ASC LIMIT ?`, int64(after), limit)
 	if err != nil {

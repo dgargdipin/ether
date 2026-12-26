@@ -94,11 +94,6 @@ func NewQuickConnect(db *sql.DB, ttl, grantTTL time.Duration, now func() time.Ti
 		return nil, err
 	}
 	q := &QuickConnect{db: db, ttl: ttl, grantTTL: grantTTL, now: now, expire: expire, insert: insert}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	// A committed cleanup parses the statement and flushes the journal before
-	// a viewer is waiting. Later browse traffic can evict an unpinned plan.
-	_, _ = expire.ExecContext(ctx, int64(0))
 	return q, nil
 }
 
@@ -427,7 +422,11 @@ func (q *QuickConnect) poll(ctx context.Context, requestedSurface, secret string
 
 func (q *QuickConnect) insertGrant(ctx context.Context, tx *sql.Tx, token string, viewer int64, surface, device, client, product, version string, now int64) error {
 	hash, _ := grantHash(token)
-	_, err := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires) VALUES(?,?,?,?,?,?,?,?,?,?)`, hash, viewer, surface, device, client, product, version, now, now, now+q.grantTTL.Milliseconds())
+	paired := 0
+	if strings.HasPrefix(surface, "plugin:") {
+		paired = 1
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires,adapter_paired) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, hash, viewer, surface, device, client, product, version, now, now, now+q.grantTTL.Milliseconds(), paired)
 	return err
 }
 

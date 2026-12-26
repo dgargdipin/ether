@@ -83,7 +83,7 @@ func (b *Broker) emitAdmissionDenied(v *core.Viewer, key core.RatingKey, titleNa
 }
 
 func (b *Broker) reportPlaybackFailure(ctx context.Context, stage string, req frontend.PlanRequest, title *core.Title, err error, requested time.Time) {
-	if b.deps.DomainEvents == nil || req.Intent.Estimate || req.Intent.Queued || errors.Is(err, frontend.ErrSessionBusy) || !events.ReportablePlaybackFailure(ctx, req.Caps, err) {
+	if req.Viewer == nil || errors.Is(ctx.Err(), context.Canceled) || b.deps.DomainEvents == nil || req.Intent.Estimate || req.Intent.Queued || errors.Is(err, frontend.ErrSessionBusy) || !events.ReportablePlaybackFailure(ctx, req.Caps, err) {
 		return
 	}
 	if req.Intent.AllowTranscoding != nil && !*req.Intent.AllowTranscoding {
@@ -91,6 +91,7 @@ func (b *Broker) reportPlaybackFailure(ctx context.Context, stage string, req fr
 	}
 	caps := req.Caps
 	caps.Protocol = req.Protocol
+	caps.ClientAttemptID = cmp.Or(caps.ClientAttemptID, req.Intent.PlaybackID)
 	caps.ClientID = cmp.Or(caps.ClientID, req.Device.ID)
 	caps.DeviceName = cmp.Or(caps.DeviceName, req.Device.DeviceName)
 	caps.Product = cmp.Or(caps.Product, req.Device.Product, req.Device.Client)

@@ -15,15 +15,6 @@ func (n *Namespace) PutRetained(ctx context.Context, key string, r io.Reader, si
 	return n.putUnified(ctx, key, r, size, "", "", true, nil, nil)
 }
 
-// RemoveRetained releases a retained object once its owner no longer refers to it.
-func (n *Namespace) RemoveRetained(ctx context.Context, ref Ref) error {
-	hash, err := ref.Hash()
-	if err != nil {
-		return err
-	}
-	return n.removeRetained(ctx, hash, "")
-}
-
 // RetainedNamespace opens a namespace without masking storage failures.
 func (c *Cache) RetainedNamespace(library string) (*Namespace, error) {
 	return c.namespace(library, Quota{})

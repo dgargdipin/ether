@@ -34,10 +34,10 @@ func nullableSeasonAddedDateFrom(alias, asOf, episodes string) string {
 // seasonDates shares the indexed episode ranges between membership, ordering
 // and hydration. Membership probes for one eligible episode, while hydration
 // counts the eligible episodes for the seasons it returns.
-func seasonDates(alias string, now int64, episodeHint, airedHint string) seasonProjection {
+func seasonDates(alias string, now int64, episodeHint, airedHint, scope string) seasonProjection {
 	asOf := strconv.FormatInt(now, 10)
-	episodes := seasonEpisodeRows(alias, episodeHint)
-	dated := seasonEpisodeRows(alias, airedHint)
+	episodes := seasonEpisodeRows(alias, episodeHint) + scope
+	dated := seasonEpisodeRows(alias, airedHint) + scope
 	if airedHint != "" {
 		// Match the covering index predicate. Adult is non-null, including
 		// for the added-date projection, which counts all known releases.
@@ -60,5 +60,5 @@ func seasonDates(alias string, now int64, episodeHint, airedHint string) seasonP
 }
 
 func (c *Catalog) seasonDates(alias string, now int64) seasonProjection {
-	return seasonDates(alias, now, c.indexedBy("catalog_titles_show"), c.indexedBy("catalog_titles_episode_counts"))
+	return seasonDates(alias, now, c.indexedBy("catalog_titles_show"), c.indexedBy("catalog_titles_episode_counts"), "")
 }

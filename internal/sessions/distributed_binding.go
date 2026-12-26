@@ -41,7 +41,7 @@ type neutralBinding struct {
 func (b *Broker) saveNeutralBinding(ctx context.Context, id string, force bool) error {
 	remote := b.deps.DistributedHLS
 	storage, ok := remote.(neutralBindingStore)
-	if !ok || !remote.Allocated(id) {
+	if !ok || !ownsDistributed(remote, id) {
 		return nil
 	}
 	b.mu.Lock()

@@ -146,7 +146,7 @@ func TestServiceDescriptionsDeclareActionArguments(t *testing.T) {
 	}
 }
 
-func TestContentDirectoryRejectsUnsupportedSortAndMismatchedBody(t *testing.T) {
+func TestContentDirectoryIgnoresSortAndRejectsMismatchedBody(t *testing.T) {
 	host := frontend.Host{LANViewer: func(context.Context, *http.Request) (*frontend.Viewer, error) { return &frontend.Viewer{ID: 1}, nil }, ClientIP: func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.168.1.5"), true }, Experience: frontendtest.Experience{}, Sessions: frontendtest.Sessions{}}
 	inst, err := (Frontend{MachineID: "machine"}).Mount(context.Background(), host)
 	if err != nil {
@@ -156,7 +156,6 @@ func TestContentDirectoryRejectsUnsupportedSortAndMismatchedBody(t *testing.T) {
 		body string
 		code string
 	}{
-		{`<Browse><ObjectID>0</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><SortCriteria>+dc:title</SortCriteria></Browse>`, "709"},
 		{`<Search><ContainerID>0</ContainerID></Search>`, "402"},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/dlna/ContentDirectory/control", strings.NewReader(tc.body))
@@ -166,6 +165,14 @@ func TestContentDirectoryRejectsUnsupportedSortAndMismatchedBody(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "<errorCode>"+tc.code+"</errorCode>") {
 			t.Fatalf("unexpected response: %d %s", rec.Code, rec.Body.String())
 		}
+	}
+	// A renderer's sort request is answered in the server's order.
+	req := httptest.NewRequest(http.MethodPost, "/dlna/ContentDirectory/control", strings.NewReader(`<Browse><ObjectID>0</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><SortCriteria>+upnp:class,+dc:title</SortCriteria></Browse>`))
+	req.Header.Set("SOAPAction", `"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"`)
+	rec := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "BrowseResponse") {
+		t.Fatalf("sorted browse: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

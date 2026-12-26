@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 // libraryCounter is the indexed library size. The view list must not browse
@@ -21,14 +23,17 @@ type indexedLibraryCounter interface {
 }
 
 type viewFactGen struct {
-	catalog   uint64
-	libraries uint64
-	kindSync  uint64
+	catalog      uint64
+	libraries    uint64
+	kindSync     uint64
+	availability uint64
 }
 
 type viewFact struct {
-	gen   viewFactGen
-	count int
+	gen    viewFactGen
+	count  int
+	until  time.Time
+	checks responseexpiry.Checks
 }
 
 type viewFactKey struct {
@@ -71,20 +76,40 @@ func (i *instance) cachedLibraryCount(ctx context.Context, viewer *frontend.View
 		return 0, false
 	}
 	key, gen, cacheable := i.viewFactKey(viewer, viewID)
+	cachedOnly := frontend.SmallHostHomeRead(ctx)
 	if cacheable {
-		if fact, hit := i.views.get(key); hit && fact.gen == gen {
+		if fact, hit := i.views.get(key); hit && fact.gen == gen &&
+			responseexpiry.Valid(fact.until, i.host.BrowseClock()) &&
+			(!cachedOnly || len(fact.checks) == 0) && fact.checks.Valid(ctx) {
+			responseexpiry.Note(ctx, fact.until)
+			responseexpiry.From(ctx).Depend(fact.checks)
 			return fact.count, true
 		}
+	}
+	if cachedOnly {
+		return 0, false
 	}
 	// A cold count uses the same published catalogue snapshot as list pages.
 	// Resolving a folder must not refresh its catalogue source inline.
 	ctx = frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(ctx))
+	var expiry *responseexpiry.Expiry
+	if responseexpiry.From(ctx) != nil {
+		var merge func()
+		ctx, expiry, merge = responseexpiry.Fork(ctx)
+		defer merge()
+	} else {
+		ctx, expiry = i.host.TrackScopedBrowseExpiry(ctx)
+	}
 	count, err := countFn(ctx, viewer, viewID)
 	if err != nil {
 		return 0, false
 	}
 	if cacheable {
-		i.views.store(key, viewFact{gen: gen, count: count})
+		until, err := expiry.Resolve(ctx)
+		checks := expiry.Checks()
+		if err == nil && responseexpiry.Valid(until, i.host.BrowseClock()) && checks.Valid(ctx) {
+			i.views.store(key, viewFact{gen: gen, count: count, until: until, checks: checks})
+		}
 	}
 	return count, true
 }
@@ -117,5 +142,5 @@ func (i *instance) viewFactKey(viewer *frontend.Viewer, viewID string) (viewFact
 	sections := append([]frontend.LibraryID(nil), viewer.AllowedLibraries...)
 	slices.Sort(sections)
 	f := i.host.PageFreshness()
-	return viewFactKey{viewer: viewer.ID, view: viewID, rating: viewer.MaxContentRating, sections: fmt.Sprint(sections)}, viewFactGen{catalog: f.Catalog, libraries: f.Libraries, kindSync: f.KindSync}, true
+	return viewFactKey{viewer: viewer.ID, view: viewID, rating: viewer.MaxContentRating, sections: fmt.Sprint(sections)}, viewFactGen{catalog: f.Catalog, libraries: f.Libraries, kindSync: f.KindSync, availability: f.Availability}, true
 }

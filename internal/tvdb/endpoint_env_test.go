@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 func TestBaseURLEnvOverridesTestAndSourceTraffic(t *testing.T) {
@@ -47,13 +49,13 @@ func TestBaseURLEnvOverridesTestAndSourceTraffic(t *testing.T) {
 
 	// NewSource uses override for both owner key and environment key.
 	t.Setenv(APIKeyEnv, "")
-	client := NewSource(t.TempDir(), func() (string, string) { return ResolveKey("owner-tvdb-key"), "eng" })
+	client := NewSource(t.TempDir(), func() (string, string) { return ResolveKey(config.Catalog{TVDBKey: "owner-tvdb-key"}), "eng" })
 	if _, err := client.fetchResponse(context.Background(), "/series/12345/extended"); err != nil {
 		t.Fatalf("fetchResponse with owner key: %v", err)
 	}
 
 	t.Setenv(APIKeyEnv, "env-tvdb-key")
-	envClient := NewSource(t.TempDir(), func() (string, string) { return ResolveKey(""), "eng" })
+	envClient := NewSource(t.TempDir(), func() (string, string) { return ResolveKey(config.Catalog{}), "eng" })
 	if _, err := envClient.fetchResponse(context.Background(), "/series/12345/extended"); err != nil {
 		t.Fatalf("fetchResponse with env key: %v", err)
 	}

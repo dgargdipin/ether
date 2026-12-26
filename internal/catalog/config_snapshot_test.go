@@ -21,7 +21,7 @@ func TestCatalogMatchesInstalledPolicyConfig(t *testing.T) {
 	if !ok || !evidence.Current() {
 		t.Fatal("initial evidence missing")
 	}
-	if err := c.SetLibraryPolicies(LibraryPolicies{MovieRules: []core.LibraryExclusion{{Name: "invalid", MediaType: "invalid"}}}); err == nil {
+	if err := c.SetLibraryPolicies(t.Context(), LibraryPolicies{MovieRules: []core.LibraryExclusion{{Name: "invalid", MediaType: "invalid"}}}); err == nil {
 		t.Fatal("expected invalid library policy to be rejected")
 	}
 	if !evidence.Current() || !c.MatchesConfig(initial) {
@@ -41,7 +41,7 @@ func TestCatalogMatchesInstalledPolicyConfig(t *testing.T) {
 	if !ok || !fresh.Current() {
 		t.Fatal("fresh evidence missing")
 	}
-	if err := c.SetLibraryPolicies(LibraryPolicies{MovieDefault: "hide"}); err != nil {
+	if err := c.SetLibraryPolicies(t.Context(), LibraryPolicies{MovieDefault: "hide"}); err != nil {
 		t.Fatal(err)
 	}
 	if fresh.Current() {

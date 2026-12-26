@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
 
 type peopleBatchExperience struct {
@@ -102,6 +103,23 @@ func TestPersonImageBatchStatelessAndDeterministic(t *testing.T) {
 	}
 	if _, err := service.IssuePersonImages(ctx, credential, device, append(targets, targets[0])); !errors.Is(err, frontend.ErrImageBatchLimit) {
 		t.Fatalf("oversize: %v", err)
+	}
+	attempts := 0
+	exp.authorize = func([]frontend.PersonImageTarget) ([]bool, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, viewerpolicy.ErrChanged
+		}
+		return []bool{true}, nil
+	}
+	if tokens, err := service.IssuePersonImages(ctx, credential, device, targets[:1]); err != nil || len(tokens) != 1 || tokens[0] == "" || attempts != 2 {
+		t.Fatalf("retry after policy advance: %v %v (%d attempts)", tokens, err, attempts)
+	}
+	exp.authorize = func([]frontend.PersonImageTarget) ([]bool, error) {
+		return nil, viewerpolicy.ErrChanged
+	}
+	if tokens, err := service.IssuePersonImages(ctx, credential, device, targets[:1]); err != nil || len(tokens) != 1 || tokens[0] != "" {
+		t.Fatalf("persistent policy changes must omit unproven portraits: %v %v", tokens, err)
 	}
 	exp.authorize = func(targets []frontend.PersonImageTarget) ([]bool, error) {
 		if _, err := db.Exec(`UPDATE identity_grants SET revoked=1`); err != nil {

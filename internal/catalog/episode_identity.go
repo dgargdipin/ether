@@ -6,10 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -54,212 +52,32 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, orde
 }
 
 func (c *Catalog) episodeIdentity(ctx context.Context, show core.RatingKey, order core.EpisodeOrder, season, episode int, names []string) (core.EpisodeIdentity, error) {
-	out := core.EpisodeIdentity{OtherShows: map[string][]core.EpisodeNamesake{}, Seasons: map[int]string{}, Episodes: map[int]string{}}
-	type namesakeRef struct {
-		name  string
-		index int
-	}
-	byKey := map[int64][]namesakeRef{}
-	keys := []any{int64(show)}
-	keySeen := map[int64]bool{int64(show): true}
-	seen := make([]map[int64]bool, len(names))
-	var lookups []string
-	var args []any
-	// Each arm retains its own indexed lookup and row limit. Combining the
-	// arms avoids a round trip for every spelling and title column.
-	for n, name := range names {
-		variants := namesakeTitleVariants(name)
-		if len(variants) == 0 {
-			continue
-		}
-		seen[n] = make(map[int64]bool)
-		d := store.DialectOf(c.db)
-		folded := make([]string, len(variants))
-		allASCII := true
-		for i, variant := range variants {
-			folded[i] = strings.ToLower(variant)
-			if !store.IsASCII(folded[i]) {
-				allASCII = false
+	request := EpisodeIdentityRequest{Show: show, Order: order, Season: season, Episode: episode, Names: names}
+	page, _ := ctx.Value(episodeIdentityPageKey{}).(*episodeIdentityPage)
+	if page != nil && page.catalog == c && page.generation == c.ContentGeneration() {
+		if out, ok := page.facts.identityWithoutNames(request); ok {
+			// A release may supply an exact spelling the page did not have.
+			// Keep the show's page facts and read only its missing names.
+			err := c.addEpisodeIdentityNames(ctx, request, page.facts, &out)
+			if _, read := page.facts.stored[show]; err == nil && season > 0 && !read {
+				out.StoredTitles, _ = c.StoredEpisodeTitles(ctx, show)
 			}
-		}
-		for order, column := range []string{"title", "original_title"} {
-			index := "catalog_titles_type_lower_title"
-			if column == "original_title" {
-				index = "catalog_titles_type_lower_original"
-			}
-			hint := ""
-			if allASCII {
-				hint = c.indexedBy(index)
-			}
-			pred, fArgs := store.FoldShadowInSQL(d, "s."+column, "s."+column+"_fold", folded)
-			lookups = append(lookups, `SELECT * FROM (
-				SELECT `+strconv.Itoa(n)+` AS name_index, `+strconv.Itoa(order)+` AS match_order,
-				       s.key, s.`+column+` AS matched_title, s.year, s.language, s.released_ts
-				FROM catalog_titles s`+hint+` WHERE s.type=? AND `+pred+` AND s.key<>? LIMIT 16) AS matches`)
-			args = append(args, string(core.TypeShow))
-			args = append(args, fArgs...)
-			args = append(args, show)
-		}
-		if norm := releaseparse.NormalizeTitle(name); norm != "" {
-			// Keep SQLite on the name index even when the planner would
-			// otherwise start with every title of type show.
-			lookups = append(lookups, `SELECT * FROM (
-				SELECT `+strconv.Itoa(n)+` AS name_index, 2 AS match_order,
-				       s.key, '' AS matched_title, s.year, s.language, s.released_ts
-				FROM catalog_release_names rn CROSS JOIN catalog_titles s
-				WHERE rn.name=? AND s.key=rn.key AND s.type=? AND s.key<>? LIMIT 16) AS matches`)
-			args = append(args, norm, string(core.TypeShow), show)
+			return out, err
 		}
 	}
-	if len(lookups) > 0 {
-		args = append(args, c.now().Unix(), season, episode)
-		rows, err := c.db.QueryContext(ctx, `WITH matches AS (`+strings.Join(lookups, " UNION ALL ")+`)
-			SELECT s.name_index, s.match_order, s.key, s.matched_title, s.year, s.language, s.released_ts > ?,
-			       COALESCE((SELECT e.title FROM catalog_titles e`+c.indexedBy("catalog_titles_show")+`
-			                 WHERE e.show_key=s.key AND e.season=? AND e.episode=? AND e.type='episode' LIMIT 1), '')
-			FROM matches s ORDER BY s.name_index, s.match_order`, args...)
-		if err != nil {
-			return out, err
-		}
-		for rows.Next() {
-			var nameIndex, order int
-			var key int64
-			var title string
-			var other core.EpisodeNamesake
-			if err = rows.Scan(&nameIndex, &order, &key, &title, &other.Year, &other.Language, &other.Upcoming, &other.EpisodeTitle); err != nil {
-				break
-			}
-			name := names[nameIndex]
-			if seen[nameIndex][key] || (order != 2 && releaseparse.NormalizeTitle(title) != releaseparse.NormalizeTitle(name)) {
-				continue
-			}
-			seen[nameIndex][key] = true
-			byKey[key] = append(byKey[key], namesakeRef{name: name, index: len(out.OtherShows[name])})
-			out.OtherShows[name] = append(out.OtherShows[name], other)
-			if !keySeen[key] {
-				keySeen[key] = true
-				keys = append(keys, key)
-			}
-		}
-		scanErr := rows.Err()
-		rows.Close()
-		if err != nil {
-			return out, err
-		}
-		if scanErr != nil {
-			return out, scanErr
-		}
-	}
-	if len(byKey) > 0 || show > 0 {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
-		grows, err := c.db.QueryContext(ctx, `SELECT key, genre FROM catalog_genres WHERE key IN (`+placeholders+`) ORDER BY key, genre`, keys...)
-		if err != nil {
-			return out, err
-		}
-		for grows.Next() {
-			var key int64
-			var genre string
-			if err = grows.Scan(&key, &genre); err != nil {
-				break
-			}
-			if key == int64(show) {
-				out.Genres = append(out.Genres, genre)
-			}
-			for _, ref := range byKey[key] {
-				out.OtherShows[ref.name][ref.index].Genres = append(out.OtherShows[ref.name][ref.index].Genres, genre)
-			}
-		}
-		gscanErr := grows.Err()
-		grows.Close()
-		if err != nil {
-			return out, err
-		}
-		if gscanErr != nil {
-			return out, gscanErr
-		}
-		krows, err := c.db.QueryContext(ctx, `SELECT key, keyword FROM catalog_keywords WHERE key IN (`+placeholders+`) AND LOWER(keyword) IN ('anime', 'animation') ORDER BY key, keyword`, keys...)
-		if err != nil {
-			return out, err
-		}
-		for krows.Next() {
-			var key int64
-			var kw string
-			if err = krows.Scan(&key, &kw); err != nil {
-				break
-			}
-			if key == int64(show) {
-				out.Keywords = append(out.Keywords, kw)
-			}
-			for _, ref := range byKey[key] {
-				out.OtherShows[ref.name][ref.index].Keywords = append(out.OtherShows[ref.name][ref.index].Keywords, kw)
-			}
-		}
-		kscanErr := krows.Err()
-		krows.Close()
-		if err != nil {
-			return out, err
-		}
-		if kscanErr != nil {
-			return out, kscanErr
-		}
-	}
-	if err := c.episodeIdentitySeasons(ctx, show, order, out.Seasons); err != nil || season <= 0 {
-		return out, err
-	}
-	// Sibling titles let the resolver reject a release that names another
-	// episode of this season (TMDB segment vs broadcast numbering).
-	eps, err := c.db.QueryContext(ctx, `SELECT episode, title FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE show_key=? AND season=? AND type='episode' LIMIT 512`, show, season)
+	facts, err := c.readEpisodeIdentityFacts(ctx, []EpisodeIdentityRequest{request})
 	if err != nil {
-		return out, err
+		return core.EpisodeIdentity{}, err
 	}
-	for eps.Next() {
-		var n int
-		var title string
-		if err := eps.Scan(&n, &title); err != nil {
-			eps.Close()
-			return out, err
-		}
-		if n != episode && title != "" {
-			out.Episodes[n] = title
-		}
-	}
-	err = eps.Err()
-	eps.Close()
-	if err != nil {
+	out, _ := facts.identityWithoutNames(request)
+	if err := c.addEpisodeIdentityNames(ctx, request, facts, &out); err != nil {
 		return out, err
 	}
 	// The existing namesake facts remain usable if the subtitle lookup fails.
-	if titles, err := c.StoredEpisodeTitles(ctx, show); err == nil {
-		out.StoredTitles = titles
+	if season > 0 {
+		out.StoredTitles, _ = c.StoredEpisodeTitles(ctx, show)
 	}
 	return out, nil
-}
-
-// Season rows in the base mirror can share keys with ordered rows and
-// retain their original titles after a provider or order change.
-func (c *Catalog) episodeIdentitySeasons(ctx context.Context, show core.RatingKey, order core.EpisodeOrder, seasons map[int]string) error {
-	query := `SELECT season, title FROM catalog_titles` + c.indexedBy("catalog_titles_show") + `
-		WHERE show_key=? AND type='season' ORDER BY season LIMIT 128`
-	args := []any{show}
-	if order.Source != "" && order != manualAired && (order != tmdbAired || show.Allocated()) {
-		query = `SELECT season, title FROM catalog_order_seasons
-			WHERE show_key=? AND provider=? AND order_kind=? ORDER BY season LIMIT 128`
-		args = append(args, order.Source, order.Kind)
-	}
-	rows, err := c.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var n int
-		var title string
-		if err := rows.Scan(&n, &title); err != nil {
-			return err
-		}
-		seasons[n] = title
-	}
-	return rows.Err()
 }
 
 type episodeTitleReadsKey struct{}
@@ -311,129 +129,26 @@ func (c *Catalog) StoredEpisodeTitles(ctx context.Context, show core.RatingKey) 
 	return c.storedEpisodeTitles(ctx, show)
 }
 
-type episodeTitlesCacheKey struct {
-	show core.RatingKey
-	gen  uint64
-}
-
 func (c *Catalog) storedEpisodeTitles(ctx context.Context, show core.RatingKey) (map[core.RatingKey][]string, error) {
-	gen := c.writeGen.Load()
-	if c.episodeTitles != nil {
-		c.cacheMu.Lock()
-		cached, ok := c.episodeTitles.Get(episodeTitlesCacheKey{show: show, gen: gen})
-		c.cacheMu.Unlock()
-		if ok {
-			return cached, nil
-		}
-	}
-	const maxTitles = 8192
-	qctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	reader := c.metadataReader(qctx)
-	rows, err := store.QueryRead(qctx, reader, `SELECT key, title, original_title, english_title FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE show_key=? AND type='episode' LIMIT ?`, show, maxTitles+1)
+	rows, err := c.db.QueryContext(ctx, c.episodeIdentityStoredTitlesSQL(), show, episodeIdentityMaxTitles+1, show, episodeIdentityMaxTitles+1)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	titles := make(map[core.RatingKey][]string)
-	var epKeys []core.RatingKey
-	count := 0
-	overflow := false
-	for rows.Next() {
+	for n := 0; rows.Next(); n++ {
+		// An incomplete result could omit a title of the requested episode.
+		if n == episodeIdentityMaxTitles {
+			return nil, nil
+		}
 		var key core.RatingKey
-		var title, orig, eng string
-		if err := rows.Scan(&key, &title, &orig, &eng); err != nil {
-			rows.Close()
+		var title string
+		if err := rows.Scan(&key, &title); err != nil {
 			return nil, err
 		}
-		epKeys = append(epKeys, key)
-		for _, candidate := range [3]string{title, orig, eng} {
-			if candidate == "" {
-				continue
-			}
-			if count >= maxTitles {
-				overflow = true
-				break
-			}
-			titles[key] = append(titles[key], candidate)
-			count++
-		}
-		if overflow {
-			break
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if overflow || len(epKeys) > maxTitles {
-		return nil, nil
-	}
-	if len(epKeys) > 0 {
-		keyFilter, keyArgs := ratingKeyMembership(c.db, "key", false, epKeys)
-		if store.DialectOf(c.db) != store.Postgres && len(epKeys) > 1 {
-			keyFilter = "key IN (SELECT value FROM json_each(?))"
-			keyArgs = []any{ratingKeyJSON(epKeys)}
-		}
-		altRows, err := store.QueryRead(qctx, reader, `SELECT key, title FROM catalog_alt_titles WHERE `+keyFilter+` AND title<>'' LIMIT ?`, append(keyArgs, maxTitles-count+1)...)
-		if err != nil {
-			return nil, err
-		}
-		for altRows.Next() {
-			var key core.RatingKey
-			var title string
-			if err := altRows.Scan(&key, &title); err != nil {
-				altRows.Close()
-				return nil, err
-			}
-			if count >= maxTitles {
-				overflow = true
-				break
-			}
+		if title != "" {
 			titles[key] = append(titles[key], title)
-			count++
-		}
-		err = altRows.Err()
-		altRows.Close()
-		if err != nil {
-			return nil, err
-		}
-		if overflow {
-			return nil, nil
 		}
 	}
-	if c.hasEpisodeLayouts.Load() {
-		ordRows, err := store.QueryRead(qctx, reader, `SELECT episode_key, title FROM catalog_order_episodes WHERE show_key=? AND title<>'' LIMIT ?`, show, maxTitles-count+1)
-		if err != nil {
-			return nil, err
-		}
-		for ordRows.Next() {
-			var key core.RatingKey
-			var title string
-			if err := ordRows.Scan(&key, &title); err != nil {
-				ordRows.Close()
-				return nil, err
-			}
-			if count >= maxTitles {
-				overflow = true
-				break
-			}
-			titles[key] = append(titles[key], title)
-			count++
-		}
-		err = ordRows.Err()
-		ordRows.Close()
-		if err != nil {
-			return nil, err
-		}
-		if overflow {
-			return nil, nil
-		}
-	}
-	if c.episodeTitles != nil && c.writeGen.Load() == gen {
-		c.cacheMu.Lock()
-		c.episodeTitles.Add(episodeTitlesCacheKey{show: show, gen: gen}, titles)
-		c.cacheMu.Unlock()
-	}
-	return titles, nil
+	return titles, rows.Err()
 }

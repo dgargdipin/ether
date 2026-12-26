@@ -20,14 +20,8 @@ func (c *Catalog) GuideArtwork(ctx context.Context, title string, year int, kind
 	d := store.DialectOf(c.db)
 	found := false
 	for _, k := range kinds {
-		pred, fArgs := store.FoldShadowEqSQL(d, "title", "title_fold", title)
-		query := "SELECT poster, backdrop, adult FROM catalog_titles WHERE type=? AND " + pred
-		args := append([]any{k}, fArgs...)
-		if year > 0 {
-			query += " AND year=?"
-			args = append(args, year)
-		}
-		rows, err := c.db.QueryContext(ctx, query+" LIMIT 2", args...)
+		query, args := guideArtworkQuery(d, k, title, year)
+		rows, err := c.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return "", "", err
 		}
@@ -50,4 +44,25 @@ func (c *Catalog) GuideArtwork(ctx context.Context, title string, year int, kind
 		}
 	}
 	return poster, backdrop, nil
+}
+
+func guideArtworkQuery(d store.Dialect, kind core.MediaType, title string, year int) (string, []any) {
+	const selectArtwork = "SELECT poster, backdrop, adult FROM catalog_titles WHERE "
+	yearFilter := ""
+	unfoldedYearFilter := ""
+	args := []any{kind, title}
+	if year > 0 {
+		yearFilter = " AND year=?"
+		unfoldedYearFilter = " AND +year=?"
+		args = append(args, year)
+	}
+	if d == store.SQLite && !store.IsASCII(title) {
+		// Folded and not-yet-backfilled rows are disjoint. Give each arm
+		// its own lookup so the type or year index cannot drive the unfolded arm.
+		return selectArtwork + "type=? AND title_fold=?" + yearFilter +
+				" UNION ALL " + selectArtwork + "+type=? AND title_fold IS NULL AND title GLOB '" +
+				store.SQLiteNonASCIIGlob + "' AND unicode_lower(title)=?" + unfoldedYearFilter + " LIMIT 2",
+			append(args, args...)
+	}
+	return selectArtwork + "type=? AND LOWER(title)=?" + yearFilter + " LIMIT 2", args
 }

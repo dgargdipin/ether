@@ -37,7 +37,7 @@ type frontendControl struct {
 	db           *sql.DB
 	mu           sync.Mutex
 	applied      map[frontend.Protocol]listenerSettings
-	clientCount  func(context.Context, frontend.Protocol) (int, bool)
+	clientCounts func(context.Context, []frontend.Protocol) map[frontend.Protocol]frontendClientCount
 	streamCounts func(context.Context) (map[frontend.Protocol]int, bool)
 	sharedStatus func(frontend.Protocol, *frontend.Status)
 	portChanged  func()
@@ -117,9 +117,6 @@ func (f *frontendControl) List(ctx context.Context) ([]admin.FrontendInfo, error
 		if f.sharedStatus != nil {
 			f.sharedStatus(d.ID, &status)
 		}
-		if f.clientCount != nil {
-			status.Clients24h, status.Clients24hKnown = f.clientCount(ctx, d.ID)
-		}
 		if known {
 			status.LiveStreams, status.LiveStreamsKnown = counts[d.ID], true
 		}
@@ -129,6 +126,17 @@ func (f *frontendControl) List(ctx context.Context) ([]admin.FrontendInfo, error
 			status.PublishedAddresses = validPublishedAddresses(cfg.Frontends[string(d.ID)].EffectivePublishedAddresses())
 		}
 		out = append(out, admin.FrontendInfo{Descriptor: d, Enabled: enabled, Status: status})
+	}
+	if f.clientCounts != nil && len(out) > 0 {
+		surfaces := make([]frontend.Protocol, len(out))
+		for i := range out {
+			surfaces[i] = out[i].Descriptor.ID
+		}
+		clientCounts := f.clientCounts(ctx, surfaces)
+		for i := range out {
+			count := clientCounts[surfaces[i]]
+			out[i].Status.Clients24h, out[i].Status.Clients24hKnown = count.count, count.known
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return frontendRank(out[i].Descriptor.ID) < frontendRank(out[j].Descriptor.ID)

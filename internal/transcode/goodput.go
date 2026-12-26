@@ -20,7 +20,13 @@ type goodputEstimator struct {
 	samples  int
 	last     time.Time
 	recovery int
+	recent   [3]goodputSample
 	clock    func() time.Time // fixed before use; nil uses the real clock
+}
+
+type goodputSample struct {
+	bps float64
+	at  time.Time
 }
 
 const (
@@ -56,6 +62,7 @@ func (g *goodputEstimator) add(bytes int64, dur time.Duration) {
 			g.ewmaBps += goodputRecoveryAlpha * (bps - g.ewmaBps)
 		}
 	}
+	g.recent[g.samples%len(g.recent)] = goodputSample{bps: bps, at: now}
 	g.samples++
 	g.last = now
 }
@@ -88,7 +95,28 @@ func remoteDelivery(r *http.Request) bool {
 }
 
 // GoodputKbps is the session's measured client delivery goodput.
-func (s *Session) GoodputKbps() int { return s.goodput.Kbps() }
+func (s *Session) GoodputKbps() int {
+	if s.velaRungSwitch {
+		return s.goodput.sustainedKbps()
+	}
+	return s.goodput.Kbps()
+}
+
+func (g *goodputEstimator) sustainedKbps() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.samples < len(g.recent) {
+		return 0
+	}
+	now := g.now()
+	for _, sample := range g.recent {
+		if age := now.Sub(sample.at); age < 0 || age > goodputMaxAge {
+			return 0
+		}
+	}
+	a, b, c := g.recent[0].bps, g.recent[1].bps, g.recent[2].bps
+	return int(max(min(a, b), min(max(a, b), c)) * 8 / 1000)
+}
 
 // countingWriter wraps a ResponseWriter counting body bytes, so serveFile
 // can time the write phase of a segment delivery and sample TCP send state.

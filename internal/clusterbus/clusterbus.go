@@ -23,6 +23,9 @@ import (
 // have been missed, so every bus-maintained cache must be dropped.
 const TopicResync = cluster.TopicResync
 
+// TopicDisconnected is delivered locally when the listener drops.
+const TopicDisconnected = cluster.TopicDisconnected
+
 // MaxPayload is the largest event payload the bus carries.
 const MaxPayload = cluster.MaxPayload
 

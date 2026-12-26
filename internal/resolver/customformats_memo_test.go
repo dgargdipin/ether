@@ -2,10 +2,12 @@ package resolver
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -232,15 +234,24 @@ func TestFormatMemoBoundedAndErrorsNotCached(t *testing.T) {
 	if len(m.m) != 5 {
 		t.Fatalf("memo has %d entries after its second clear, want 5", len(m.m))
 	}
-	// matchFormats errors return before put; scoreFormats only stores on success.
+	// regexp2 pads deadlines by a clock tick and only checks the deadline
+	// when it finds a possible match. Use an already expired deadline and
+	// a matching title so the error path does not depend on machine speed.
 	s := memoScorer(t)
-	s.formats[0].specs[0].re.MatchTimeout = 1 // 1 ns
-	long := core.Release{Name: fmt.Sprintf("%0200000d", 7)}
-	if _, _, err := s.scoreFormats(long, nil, ""); err == nil {
-		t.Skip("regex did not time out on this machine")
+	re := s.formats[0].specs[0].re
+	timeout := re.MatchTimeout
+	re.MatchTimeout = -time.Second
+	release := core.Release{Name: "Movie.Atmos"}
+	scores := map[string]int{s.formats[0].def.ID: 500}
+	if _, _, err := s.scoreFormats(release, scores, ""); !errors.Is(err, errFormatTimeout) {
+		t.Fatalf("expired match deadline returned %v, want %v", err, errFormatTimeout)
 	}
 	if len(s.memo.m) != 0 {
 		t.Fatal("error result cached")
+	}
+	re.MatchTimeout = timeout
+	if score, _, err := s.scoreFormats(release, scores, ""); err != nil || score != 500 {
+		t.Fatalf("retry after timeout scored %d, err %v, want 500", score, err)
 	}
 }
 

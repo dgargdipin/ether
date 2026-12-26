@@ -151,6 +151,13 @@ func (rc *recovery) beginAttempt(ctx context.Context) error {
 	for {
 		rc.mu.Lock()
 		if rc.busy == 0 {
+			// This attempt will pick up completed recovery requests. Drain
+			// their wake-up while holding the lock so the next wait keeps
+			// any wake-up sent for a new request after this attempt fails.
+			select {
+			case <-rc.front.retry:
+			default:
+			}
 			rc.attempting = true
 			rc.mu.Unlock()
 			return nil
@@ -193,11 +200,6 @@ var recoveryPoll = 5 * time.Second
 // the page, and returns early when a restore was requested. It reports
 // false when ctx ended.
 func (rc *recovery) wait(ctx context.Context, d time.Duration) bool {
-	// A wake-up left over from an earlier wait must not skip this one.
-	select {
-	case <-rc.front.retry:
-	default:
-	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	for {
@@ -291,8 +293,11 @@ func (rc *recovery) handler() http.Handler {
 	mux.HandleFunc("POST "+prefix+"/pin", rc.mutating(rc.startPIN))
 	mux.HandleFunc("POST "+prefix+"/pin/{handle}", rc.mutating(rc.pollPIN))
 	mux.HandleFunc("GET "+prefix+"/details", rc.details)
+	mux.HandleFunc("POST "+prefix+"/reset-setting", rc.mutating(rc.authed(rc.resetSetting)))
 	mux.HandleFunc("GET "+prefix+"/backups", rc.authed(rc.backups))
 	mux.HandleFunc("POST "+prefix+"/restore/snapshot/{name}", rc.mutating(rc.authed(rc.restoreSnapshot)))
+	mux.HandleFunc("POST "+prefix+"/restore/staged/{id}", rc.mutating(rc.authed(rc.restoreStaged)))
+	mux.HandleFunc("DELETE "+prefix+"/restore/staged/{id}", rc.mutating(rc.authed(rc.discardStaged)))
 	mux.HandleFunc("POST "+prefix+"/restore/undo", rc.mutating(rc.authed(rc.restoreUndo)))
 	mux.HandleFunc("POST "+prefix+"/restore", rc.authed(rc.restoreUpload))
 	return mux
@@ -313,7 +318,7 @@ func recoveryError(w http.ResponseWriter, code int, kind, msg string) {
 func (rc *recovery) mutating(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ct := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
-		if r.Header.Get("X-Ether-Request") != "1" || (r.ContentLength > 0 && !strings.EqualFold(ct, "application/json")) {
+		if r.Header.Get("X-Ether-Request") != "1" || (!strings.EqualFold(ct, "application/json") && !admin.EmptyRequestBody(r)) {
 			recoveryError(w, http.StatusForbidden, "csrf", "mutating requests require the X-Ether-Request: 1 header and a JSON content type")
 			return
 		}
@@ -701,11 +706,51 @@ func (rc *recovery) details(w http.ResponseWriter, r *http.Request) {
 	if !rc.signedIn(w, r) {
 		return
 	}
-	detail := ""
+	out := map[string]string{"detail": ""}
 	if f := rc.front.tracker.Snapshot().Failure; f != nil {
-		detail = f.Detail
+		out["detail"] = f.Detail
+		if f.Setting != "" {
+			out["setting"] = f.Setting
+		}
 	}
-	recoveryJSON(w, http.StatusOK, map[string]string{"detail": detail})
+	recoveryJSON(w, http.StatusOK, out)
+}
+
+func (rc *recovery) resetSetting(w http.ResponseWriter, r *http.Request) {
+	if !sameOriginRequest(r) {
+		recoveryError(w, http.StatusForbidden, "csrf", "Open the Ether console to change this setting.")
+		return
+	}
+	var request struct {
+		Setting string    `json:"setting"`
+		Started time.Time `json:"started"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil {
+		recoveryError(w, http.StatusBadRequest, "invalid_request", "Choose the setting shown on the startup page.")
+		return
+	}
+	if !rc.begin(w) {
+		return
+	}
+	defer rc.leave()
+	st := rc.front.tracker.Snapshot()
+	if st.Phase != startup.PhaseFailed || st.Failure == nil || st.Failure.Setting == "" ||
+		request.Setting != st.Failure.Setting || !request.Started.Equal(st.Started) {
+		recoveryError(w, http.StatusConflict, "setting_changed", "The startup problem changed. Open the startup page again.")
+		return
+	}
+	if pending, err := backup.ReadPending(rc.dataDir); err != nil || pending != nil {
+		recoveryError(w, http.StatusConflict, "restore_in_progress", "Wait for Ether to finish restoring the backup.")
+		return
+	}
+	if err := config.ResetStartupSetting(rc.dataDir, request.Setting); err != nil {
+		rc.log.Warn("recovery: could not reset setting", "setting", request.Setting, "err", err)
+		recoveryError(w, http.StatusInternalServerError, "reset_setting_failed", "Ether couldn't save the setting.")
+		return
+	}
+	rc.log.Info("recovery: reset startup setting", "setting", request.Setting)
+	recoveryJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
+	rc.front.retryNow()
 }
 
 // ---- Restores -------------------------------------------------------------------
@@ -754,12 +799,16 @@ func (rc *recovery) restoreSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.leave()
-	st, err := backup.StageLocal(r.Context(), rc.dataDir, r.PathValue("name"))
+	tracker := rc.front.tracker
+	tracker.CheckBackup(0, 0)
+	defer tracker.EndBackupCheck()
+	ctx := backup.WithCheckProgress(r.Context(), tracker.CheckBackup)
+	st, err := backup.StageLocal(ctx, rc.dataDir, r.PathValue("name"))
 	if errors.Is(err, os.ErrNotExist) {
 		recoveryError(w, http.StatusNotFound, "not_found", "no such backup")
 		return
 	}
-	rc.restore(w, st, err)
+	rc.finishRestoreRequest(w, r, st, err)
 }
 
 func (rc *recovery) restoreUndo(w http.ResponseWriter, r *http.Request) {
@@ -804,7 +853,38 @@ func (rc *recovery) restoreUpload(w http.ResponseWriter, r *http.Request) {
 		recoveryError(w, http.StatusBadRequest, "bad_password", err.Error())
 		return
 	}
+	rc.finishRestoreRequest(w, r, st, err)
+}
+
+// finishRestoreRequest can return a checked backup for confirmation before starting it.
+func (rc *recovery) finishRestoreRequest(w http.ResponseWriter, r *http.Request, st backup.Staged, err error) {
+	if err == nil && r.URL.Query().Get("prepare") == "1" {
+		st.CompareEtherVersion(rc.front.tracker.Snapshot().Version)
+		recoveryJSON(w, http.StatusOK, st)
+		return
+	}
 	rc.restore(w, st, err)
+}
+
+func (rc *recovery) restoreStaged(w http.ResponseWriter, r *http.Request) {
+	if !rc.begin(w) {
+		return
+	}
+	defer rc.leave()
+	st, err := backup.StagedInfo(rc.dataDir, r.PathValue("id"))
+	rc.restore(w, st, err)
+}
+
+func (rc *recovery) discardStaged(w http.ResponseWriter, r *http.Request) {
+	if !rc.begin(w) {
+		return
+	}
+	defer rc.leave()
+	if err := backup.DiscardStaged(rc.dataDir, r.PathValue("id")); err != nil {
+		rc.requestError(w, err)
+		return
+	}
+	recoveryJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // restore requests the staged restore and starts the server again at once.

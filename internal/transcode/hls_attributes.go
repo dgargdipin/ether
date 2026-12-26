@@ -52,6 +52,13 @@ func hlsAudioCodecs(c string) string {
 	return c
 }
 
+func profile7HDR10Encode(info core.MediaInfo, d core.Decision) bool {
+	v := info.Video()
+	return d.Container == ContainerFMP4 && !d.VideoCopy && d.VideoCodec == "hevc" &&
+		!d.ConvertDolbyVision && v != nil && core.EffectiveDolbyVisionProfile(v) == 7 &&
+		OutputDynamicRange(info, d) == rangeHDR10
+}
+
 func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
 	var codecs []string
 	videoRange, supplemental := "", ""

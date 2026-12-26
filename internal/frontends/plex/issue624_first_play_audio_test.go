@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -298,10 +297,15 @@ func TestIssue624ColdIOSPublishesOnlyProbedAudioOrder(t *testing.T) {
 	}
 	uri := url.QueryEscape("server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library" + path)
 	queue := f.request(t, http.MethodPost, "/playQueues?type=video&uri="+uri, headerMap(hdr...))
-	for _, rec := range []*httptest.ResponseRecorder{queue, f.get(t, path, hdr...)} {
-		if rec.Code != http.StatusOK || len(audioTags(rec.Body.String())) != 0 {
-			t.Fatalf("cold response should omit guessed tracks: %d %s", rec.Code, rec.Body.String())
-		}
+	if queue.Code != http.StatusOK || len(audioTags(queue.Body.String())) != 0 {
+		t.Fatalf("cold play queue should omit guessed tracks: %d %s", queue.Code, queue.Body.String())
+	}
+	detail := f.get(t, path, hdr...)
+	placeholderTracks := audioTags(detail.Body.String())
+	if detail.Code != http.StatusOK || len(placeholderTracks) != 1 ||
+		streamAttr(placeholderTracks[0], "languageCode") != "" || streamAttr(placeholderTracks[0], "languageTag") != "" ||
+		!strings.Contains(streamAttr(placeholderTracks[0], "displayTitle"), "Unknown") {
+		t.Fatalf("cold detail should carry one anonymous placeholder: %d %s", detail.Code, detail.Body.String())
 	}
 
 	dec := f.get(t, "/video/:/transcode/universal/decision?path="+path+
@@ -313,6 +317,11 @@ func TestIssue624ColdIOSPublishesOnlyProbedAudioOrder(t *testing.T) {
 		streamAttr(tracks[1], "languageCode") != "eng" || streamAttr(tracks[1], "index") != "2" ||
 		streamAttr(tracks[1], "selected") != "1" {
 		t.Fatalf("decision should publish the probed order with English selected: %d %s", dec.Code, body)
+	}
+	for _, track := range tracks {
+		if streamAttr(track, "id") == streamAttr(placeholderTracks[0], "id") {
+			t.Fatalf("decision reused the detail placeholder ID: %s", track)
+		}
 	}
 }
 

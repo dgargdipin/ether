@@ -12,7 +12,7 @@ import (
 )
 
 func TestActivePlaybackWatchEvidence(t *testing.T) {
-	for _, scenario := range []string{"no bytes", "failed start", "terminal EOF", "wrong duration", "estimated duration", "encoder input only", "pending conversion", "real converted completion", "real direct binding completion", "real completion"} {
+	for _, scenario := range []string{"no bytes", "failed start", "terminal EOF", "wrong duration", "estimated duration", "encoder input only", "pending conversion", "real converted completion", "real direct binding completion", "direct play despite planned conversion", "planned conversion without bytes", "real completion", "redirected", "redirected binding", "redirected failed start", "redirected completion"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFixture()
 			defer f.srv.Close()
@@ -25,6 +25,14 @@ func TestActivePlaybackWatchEvidence(t *testing.T) {
 			switch scenario {
 			case "no bytes":
 				ps.BytesServed = 0
+			case "redirected", "redirected completion":
+				ps.BytesServed, ps.SourceRedirected = 0, true
+			case "redirected binding":
+				ps.BytesServed, ps.SourceRedirected = 0, true
+				f.srv.transcodes.put(&transcodeEntry{id: "redirected", userID: ownerUser.ID, clientID: ps.ClientID, key: ps.Key, decision: core.Decision{Kind: core.DecisionDirectPlay}})
+			case "redirected failed start":
+				ps.BytesServed, ps.SourceRedirected = 0, true
+				ps.Experience = &core.PlayExperience{StartFailure: "decoder failed"}
 			case "failed start":
 				ps.Experience = &core.PlayExperience{StartFailure: "decoder failed"}
 			case "estimated duration":
@@ -34,6 +42,13 @@ func TestActivePlaybackWatchEvidence(t *testing.T) {
 				f.srv.transcodes.put(&transcodeEntry{id: "no-output", userID: ownerUser.ID, clientID: ps.ClientID, key: ps.Key, started: true})
 			case "real direct binding completion":
 				f.srv.transcodes.put(&transcodeEntry{id: "direct", userID: ownerUser.ID, clientID: ps.ClientID, key: ps.Key, decision: core.Decision{Kind: core.DecisionDirectPlay}})
+			case "direct play despite planned conversion", "planned conversion without bytes":
+				// The client ignored a conversion decision and read the original.
+				ps.Decision = core.DecisionDirectPlay
+				if scenario == "planned conversion without bytes" {
+					ps.BytesServed = 0
+				}
+				f.srv.transcodes.put(&transcodeEntry{id: "planned", playID: ps.ID, userID: ownerUser.ID, clientID: ps.ClientID, key: ps.Key, decision: core.Decision{Kind: core.DecisionTranscode}})
 			case "pending conversion":
 				f.srv.transcodes.put(&transcodeEntry{id: "pending", userID: ownerUser.ID, clientID: ps.ClientID, key: ps.Key})
 			}
@@ -52,7 +67,11 @@ func TestActivePlaybackWatchEvidence(t *testing.T) {
 			case "wrong duration":
 				report("playing", 120000, 130000)
 				report("playing", 121000, 130000)
-			case "real completion", "real converted completion", "real direct binding completion":
+			case "redirected", "redirected binding":
+				report("playing", 120000, 1000000)
+				report("playing", 200000, 1000000)
+				report("stopped", 200000, 1000000)
+			case "real completion", "real converted completion", "real direct binding completion", "direct play despite planned conversion", "redirected completion":
 				report("playing", 120000, 1000000)
 				report("playing", 920000, 1000000)
 			default:
@@ -68,7 +87,10 @@ func TestActivePlaybackWatchEvidence(t *testing.T) {
 			if scenario == "wrong duration" {
 				wantOffset = 121 * time.Second // valid progress uses the probed duration
 			}
-			if scenario == "real completion" || scenario == "real converted completion" || scenario == "real direct binding completion" {
+			if scenario == "redirected" || scenario == "redirected binding" {
+				wantOffset = 200 * time.Second // the player read the source itself
+			}
+			if scenario == "real completion" || scenario == "real converted completion" || scenario == "real direct binding completion" || scenario == "direct play despite planned conversion" || scenario == "redirected completion" {
 				if got.ViewCount != 1 {
 					t.Fatalf("real playback not completed: %+v", got)
 				}

@@ -46,7 +46,7 @@ func (b *builder) sharedBrowseKey(q core.BrowseQuery) string {
 	if f := b.e.opts.CatalogRulesRevision; f != nil && f(&b.user) != 0 {
 		return ""
 	}
-	return fmt.Sprintf("%+v", q)
+	return fmt.Sprintf("%d:%+v", b.e.libraryCandidateSource().catalogue, q)
 }
 
 // policyEpoch is read once per build: one indexed point read.
@@ -76,4 +76,12 @@ func (e *Engine) sharedBrowsePut(key string, epoch int64, now time.Time, items [
 		e.shared.entries = map[string]sharedBrowse{}
 	}
 	e.shared.entries[key] = sharedBrowse{items: append([]core.Title(nil), items...), epoch: epoch, at: now}
+}
+
+// forgetSharedBrowses drops the kept lists, for a build that is made again
+// because there are more titles now.
+func (e *Engine) forgetSharedBrowses() {
+	e.shared.mu.Lock()
+	e.shared.entries = nil
+	e.shared.mu.Unlock()
 }

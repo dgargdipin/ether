@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
@@ -11,12 +12,16 @@ import (
 	"math"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	// ZIPMethodStore and ZIPMethodDeflate are the supported ZIP compression methods.
+	// Supported ZIP compression methods.
 	ZIPMethodStore   uint16 = 0
 	ZIPMethodDeflate uint16 = 8
+	ZIPMethodZstd    uint16 = 93
+	zipZstdMaxWindow        = 64 << 20
 
 	zipEOCDLen        = 22
 	zip64LocLen       = 20
@@ -340,7 +345,30 @@ func verifyZIPLocal(mr *MultiReader, entry ZIPEntry, lfh []byte, nameOff, nameLe
 	return nil
 }
 
-// OpenZIPDataReader decodes a stored or deflate ZIP member payload stream r
+// ZIPMethodSupported reports whether a ZIP member can be decoded.
+func ZIPMethodSupported(method uint16) bool {
+	return method == ZIPMethodStore || method == ZIPMethodDeflate || method == ZIPMethodZstd
+}
+
+// NewZIPZstdReader streams a Zstandard member with a bounded decoder window.
+// Callers must verify the ZIP member's uncompressed size and CRC-32.
+func NewZIPZstdReader(r io.Reader, maxWindow uint64) (io.ReadCloser, error) {
+	src := bufio.NewReader(r)
+	if _, err := src.Peek(1); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	decoder, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecodeBuffersBelow(0),
+		zstd.WithDecoderMaxMemory(min(maxWindow, zipZstdMaxWindow)))
+	if err != nil {
+		return nil, err
+	}
+	return decoder.IOReadCloser(), nil
+}
+
+// OpenZIPDataReader decodes a ZIP member payload stream r
 // and checks uncompressed length during reads and IEEE CRC-32 at EOF.
 func OpenZIPDataReader(r io.Reader, name string, method uint16, uncompSize int64, wantCRC uint32) (io.ReadCloser, error) {
 	if uncompSize < 0 {
@@ -352,6 +380,12 @@ func OpenZIPDataReader(r io.Reader, name string, method uint16, uncompSize int64
 		raw = io.NopCloser(r)
 	case ZIPMethodDeflate:
 		raw = flate.NewReader(r)
+	case ZIPMethodZstd:
+		var err error
+		raw, err = NewZIPZstdReader(r, zipZstdMaxWindow)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("archive: zip member %q method %s: %w", name, zipMethodName(method), ErrUnsupported)
 	}
@@ -402,7 +436,7 @@ func ListZIP(vols []Volume) ([]Member, error) {
 	return members, nil
 }
 
-// OpenZIPMember sequentially decodes a ZIP member (stored or deflate) matched
+// OpenZIPMember sequentially decodes a ZIP member matched
 // by match(nonDirIndex, member). It verifies CRC-32 and uncompressed size when
 // the returned reader reaches EOF.
 func OpenZIPMember(vols []Volume, match func(nonDirIndex int, m Member) bool) (io.ReadCloser, Member, error) {
@@ -430,7 +464,7 @@ func OpenZIPMember(vols []Volume, match func(nonDirIndex int, m Member) bool) (i
 		if entry.Encrypted {
 			return nil, entry.Member, fmt.Errorf("archive: zip member %q: %w", entry.Name, ErrEncrypted)
 		}
-		if entry.MethodCode != ZIPMethodStore && entry.MethodCode != ZIPMethodDeflate {
+		if !ZIPMethodSupported(entry.MethodCode) {
 			return nil, entry.Member, fmt.Errorf("archive: zip member %q method %s: %w", entry.Name, entry.Method, ErrUnsupported)
 		}
 		m, dataOff, err := ResolveZIPEntry(vols, entry)

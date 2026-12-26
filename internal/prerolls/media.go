@@ -207,7 +207,7 @@ func (s *Service) outputMetadata(ctx context.Context, path string) videoUpdate {
 	}
 	return videoUpdate{
 		state: StateReady, durationMs: out.Duration.Milliseconds(), width: vid.Width, height: vid.Height,
-		bitrate: bitrate, size: st.Size(),
+		bitrate: bitrate, size: st.Size(), info: out,
 	}
 }
 

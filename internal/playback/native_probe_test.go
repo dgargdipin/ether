@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -78,30 +80,32 @@ func (p trackReadProbeFixture) Probe(ctx context.Context, _ string) (*core.Media
 }
 
 func TestPlaybackMatroskaTrackTimeoutKeepsProbeUncacheable(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	src := &fakeSource{rel: mkv("rel", 10000, time.Minute)}
-	headerStarted := make(chan struct{})
-	m := &Manager{deps: Deps{
-		Transcoder: trackReadProbeFixture{src: src, headerStarted: headerStarted},
-		ReadMatroskaTracks: func(ctx context.Context, _ io.ReaderAt, _ int64) []core.StreamInfo {
-			close(headerStarted)
-			<-ctx.Done()
-			return nil
-		},
-	}}
-	g := &generation{sess: &session{id: "play"}}
-	info, prober, err := m.probeMedia(ctx, g, src, false)
-	m.wg.Wait()
-	if err != nil || prober != "ffprobe" || ctx.Err() != nil || info == nil || info.Video() == nil {
-		t.Fatalf("fallback probe did not finish before the header read's deadline: prober=%s info=%+v err=%v", prober, info, err)
-	}
-	if !info.StreamListIncomplete {
-		t.Fatal("timed-out header must leave track inventory incomplete")
-	}
-	if _, ok := persistedProbeFacts(*info); ok {
-		t.Fatal("timed-out header must not persist a subtitle-less probe")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		src := &fakeSource{rel: mkv("rel", 10000, time.Minute)}
+		headerStarted := make(chan struct{})
+		m := &Manager{log: slog.New(slog.DiscardHandler), deps: Deps{
+			Transcoder: trackReadProbeFixture{src: src, headerStarted: headerStarted},
+			ReadMatroskaTracks: func(ctx context.Context, _ io.ReaderAt, _ int64) []core.StreamInfo {
+				close(headerStarted)
+				<-ctx.Done()
+				return nil
+			},
+		}}
+		g := &generation{sess: &session{id: "play"}}
+		info, prober, err := m.probeMedia(ctx, g, src, false)
+		m.wg.Wait()
+		if err != nil || prober != "ffprobe" || ctx.Err() != nil || info == nil || info.Video() == nil {
+			t.Fatalf("fallback probe did not finish before the header read's deadline: prober=%s info=%+v err=%v", prober, info, err)
+		}
+		if !info.StreamListIncomplete {
+			t.Fatal("timed-out header must leave track inventory incomplete")
+		}
+		if _, ok := persistedProbeFacts(*info); ok {
+			t.Fatal("timed-out header must not persist a subtitle-less probe")
+		}
+	})
 }
 
 func TestNativeProbeMissingArticleTriesNextRelease(t *testing.T) {

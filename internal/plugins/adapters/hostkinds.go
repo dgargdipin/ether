@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -27,6 +28,8 @@ type HostKind struct {
 	Root func() string
 	// Resolve returns an item's playable sources.
 	Resolve func(context.Context, core.KindItem) ([]core.PlayableSource, error)
+	// OpenPlacedFile can open a file held by another node after local open fails.
+	OpenPlacedFile func(context.Context, core.PlayableSource) (kindstream.ByteSource, error)
 }
 
 func hostKindKey(pluginID, kindKey string) string { return pluginID + "\x00" + kindKey }
@@ -79,8 +82,16 @@ func (c *KindCatalog) RegisterHostKind(ctx context.Context, hk HostKind) (core.L
 			lib.Present = reconciled.Effective
 		}
 	}
-	if _, err := c.items.UpsertKind(ctx, hk.PluginID, lib.ID, hk.Kind, false); err != nil {
+	previous, err := c.items.GetKind(ctx, hk.PluginID, hk.Kind.Key)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
 		return core.Library{}, err
+	}
+	registered, err := c.items.UpsertKind(ctx, hk.PluginID, lib.ID, hk.Kind, false)
+	if err != nil {
+		return core.Library{}, err
+	}
+	if c.onKindPublished != nil && (previous.LibraryID != registered.LibraryID || previous.DeclHash != registered.DeclHash) {
+		c.onKindPublished(ctx, c, lib)
 	}
 	return lib, nil
 }
@@ -100,7 +111,7 @@ func openHostFile(hk *HostKind, src core.PlayableSource) (kindstream.ByteSource,
 		return nil, core.ErrSourceUnavailable
 	}
 	defer r.Close()
-	f, err := r.Open(rel)
+	f, err := encguard.KeepOpen(r.Open(rel))
 	if err != nil {
 		return nil, core.ErrSourceUnavailable
 	}

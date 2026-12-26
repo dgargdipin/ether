@@ -40,12 +40,48 @@ func (t Title) MusicTrack() (MusicTrack, bool) {
 	if track.Artist.Key == 0 && t.ShowKey != 0 && t.ShowKey != track.Album.Key {
 		track.Artist = TitleParent{Key: t.ShowKey, Title: t.ShowTitle, Role: MediaRoleArtist}
 	}
-	if t.PosterPath != "" || t.StillPath != "" {
+	if t.PosterPath != "" || t.StillPath != "" || t.ThumbPath != "" {
 		track.CoverOwner = t.Key
 	} else if track.Album.Key != 0 {
 		track.CoverOwner = track.Album.Key
 	}
 	return track, true
+}
+
+// NormalizeMBID returns a canonical lowercase MusicBrainz UUID or "" if raw is
+// not a strict 36-character hyphenated UUID.
+func NormalizeMBID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 36 {
+		return ""
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return ""
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return s
+}
+
+// CoverArtArchiveURLs returns on-demand Cover Art Archive front-cover URLs
+// derived from the title's validated MusicBrainz IDs, release first and then
+// release-group.
+func (t Title) CoverArtArchiveURLs() []string {
+	var out []string
+	if id := NormalizeMBID(t.ReleaseMBID); id != "" {
+		out = append(out, "https://coverartarchive.org/release/"+id+"/front-500")
+	}
+	if id := NormalizeMBID(t.ReleaseGroupMBID); id != "" {
+		out = append(out, "https://coverartarchive.org/release-group/"+id+"/front-500")
+	}
+	return out
 }
 
 // MusicArtists resolves performers and album artists independently. Legacy

@@ -181,6 +181,37 @@ describe("Overview", () => {
     expect(requestedUrls.some((u) => /[?&]tz=-?\d+/.test(u))).toBe(true);
   });
 
+  it.each([30, 31])(
+    "compares equal complete days with %i activity buckets and distinct ticks",
+    async (length) => {
+      renderApp("/", {}, (fake) => {
+        const original = fake.fetch;
+        fake.fetch = async (input, init) => {
+          if (!String(input).includes("/insights/activity")) return original(input, init);
+          const days = Array.from({ length }, (_, i) => ({
+            date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+            plays: 1,
+            hours: 0,
+            uniqueViewers: 1,
+          }));
+          return Response.json({ days });
+        };
+      });
+      const chart = await screen.findByRole(
+        "img",
+        { name: "Plays per day over the last 30 days" },
+        WAIT,
+      );
+      const axis = [...chart.querySelectorAll(':scope > g > text[text-anchor="end"]')].map(
+        (label) => label.textContent,
+      );
+      expect(axis).toEqual(["0", "1"]);
+      const activity = chart.closest("section")!;
+      expect(within(activity).getByText(String(length))).toBeInTheDocument();
+      expect(within(activity).getByText("+0% vs. prior")).toBeInTheDocument();
+    },
+  );
+
   it("shows live server instruments: CPU, memory, network, GPU and Ether itself", async () => {
     const { fake } = renderApp("/");
     const server = (await screen.findByRole("heading", { name: "Server" }, WAIT)).closest(
@@ -236,7 +267,8 @@ describe("Overview", () => {
     });
     const attention = await screen.findByRole("region", { name: "Needs attention" }, WAIT);
     expect(within(attention).getByText("Every provider refused the login")).toBeInTheDocument();
-    expect(within(attention).getByRole("link", { name: "Fix" })).toHaveAttribute(
+    expect(within(attention).queryByRole("link", { name: "Fix" })).toBeNull();
+    expect(within(attention).getByRole("link", { name: "Usenet" })).toHaveAttribute(
       "href",
       "/sources/usenet",
     );
@@ -414,7 +446,11 @@ describe("Getting started", () => {
     });
     const steps = await screen.findByRole("region", { name: "Next steps" }, WAIT);
     expect(within(steps).queryByRole("link", { name: "Add a metadata source" })).toBeNull();
-    expect(within(steps).getByRole("link", { name: "Add a source" })).toHaveAttribute(
+    expect(within(steps).getByRole("link", { name: "Add local files" })).toHaveAttribute(
+      "href",
+      "/libraries?new=folder",
+    );
+    expect(within(steps).getByRole("link", { name: "Add a streaming source" })).toHaveAttribute(
       "href",
       "/sources",
     );
@@ -426,6 +462,33 @@ describe("Getting started", () => {
     expect(within(steps).queryByRole("link", { name: "Connect Plex" })).toBeNull(); // Plex is off
     fireEvent.click(within(steps).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByRole("region", { name: "Next steps" })).not.toBeInTheDocument();
+  });
+
+  it.each(["folders", "liveTV"])("asks for no source on a server with own %s", async (kind) => {
+    localStorage.removeItem("ether.getting-started.dismissed");
+    renderApp("/", {}, (fake) => {
+      fake.state.config.debrid = { providers: [] } as unknown as typeof fake.state.config.debrid;
+      fake.state.config.usenet.providers = [];
+      const fetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const response = await fetch(input, init);
+        if (!String(input).endsWith("/dashboard")) return response;
+        const body = await response.json();
+        body.sections.providers = [];
+        body.sections.debrid = null;
+        body.sections.indexers = [];
+        body.sections["own-media"] = { folders: false, liveTV: false, [kind]: true };
+        return new Response(JSON.stringify(body), { status: 200 });
+      };
+    });
+    await screen.findByText("Now playing", {}, WAIT);
+    await waitFor(
+      () => expect(screen.queryByRole("link", { name: "Add local files" })).toBeNull(),
+      WAIT,
+    );
+    expect(screen.queryByRole("link", { name: "Add a streaming source" })).toBeNull();
+    expect(screen.queryByText("Status incomplete")).toBeNull();
+    expect(screen.queryByText(/things? to set up/)).toBeNull();
   });
 
   it("hides once source, device, and viewers are done, even at 1080p", async () => {
@@ -451,4 +514,14 @@ describe("Getting started", () => {
       within(steps).getByRole("link", { name: "Playback quality: 4K at home · change" }),
     ).toHaveAttribute("href", "/releases/profiles");
   });
+});
+
+it("uses action wording for visibility switches on visible and hidden library cards", async () => {
+  renderApp("/libraries");
+  const visible = await screen.findByRole("switch", { name: "Hide Movies from apps" }, WAIT);
+  expect(visible).not.toBeChecked();
+  expect(visible.closest(".library-card-hide")).toHaveTextContent("Hide from apps");
+  const hidden = screen.getByRole("switch", { name: "Hide Weekend movies from apps" });
+  expect(hidden).toBeChecked();
+  expect(hidden.closest(".library-card-hide")).toHaveTextContent("Hide from apps");
 });

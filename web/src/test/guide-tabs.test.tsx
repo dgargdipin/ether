@@ -195,7 +195,7 @@ describe("Live TV › Guide tabs and Channel mapping layout", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Map guide for News channel" })).toBeNull();
 
-    fireEvent.click(within(tabs).getByRole("tab", { name: "Channels" }));
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Channels 2" }));
     const filtered = await screen.findByRole("region", { name: "Channels" });
     expect(
       within(filtered).getByRole("button", { name: "102 Sports channel" }),

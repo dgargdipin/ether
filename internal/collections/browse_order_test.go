@@ -130,9 +130,6 @@ func TestIndexedOwnedPageKeepsDynamicCollectionsInWarmDisplayOrder(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.idx.get(ctx); err != nil {
-		t.Fatal(err)
-	}
 	full, err := s.list(ctx, nil, core.TypeMovie, false, nil)
 	if err != nil {
 		t.Fatal(err)

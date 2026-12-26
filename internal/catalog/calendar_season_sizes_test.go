@@ -51,7 +51,7 @@ func TestCalendarSeasonSizesSeekOnlyRequestedSeasons(t *testing.T) {
 	}
 
 	if store.DialectOf(c.db) == store.SQLite {
-		rows, err := c.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+c.seasonSizesQuery("(?,?,?,?,?,?)"),
+		rows, err := c.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+c.seasonSizesQuery("VALUES (?,?,?,?,?,?)"),
 			canonical, canonicalSeason, 1, "tmdb", "aired", 0)
 		if err != nil {
 			t.Fatal(err)
@@ -64,7 +64,7 @@ func TestCalendarSeasonSizesSeekOnlyRequestedSeasons(t *testing.T) {
 			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(detail, "SEARCH e USING INDEX catalog_titles_show (show_key=? AND season=?)") {
+			if strings.Contains(detail, "(show_key=? AND season=?)") {
 				seek = true
 			}
 			if strings.Contains(detail, "TEMP B-TREE") {

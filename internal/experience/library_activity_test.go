@@ -3,11 +3,16 @@ package experience
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/safety"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type activityState struct {
@@ -332,5 +337,93 @@ func TestLatestAddedHonorsEveryLibrarySource(t *testing.T) {
 	}
 	if _, err := s.LatestAddedGrouped(ctx, viewer, core.Device{}, "1", 10, true); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("disallowed built-in library error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestScopedLatestReusesShareLabelEvidenceForPlayable(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	policy, err := safety.New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const libraryID, collectionID = 9, 42
+	viewer := &core.User{ID: 7, AllowedLibraries: []core.LibraryID{libraryID}, MaxContentRating: "TV-PG"}
+	policy.SetOwnerTags(cat)
+	policy.SetPlexShare(func(u *core.User) safety.PlexShare {
+		if u.ID == viewer.ID {
+			return safety.PlexShare{FilterTelevision: "label!=Hidden"}
+		}
+		return safety.PlexShare{}
+	})
+	allowedShow := core.Title{Key: core.ShowKey(1), Type: core.TypeShow, ContentRating: "TV-PG"}
+	taggedShow := core.ShowKey(2)
+	matureShow := core.Title{Key: core.ShowKey(3), Type: core.TypeShow, ContentRating: "TV-MA"}
+	if _, err := db.ExecContext(ctx, "INSERT INTO catalog_owner_tags(key,tag) VALUES(?,?)", taggedShow, "hidden"); err != nil {
+		t.Fatal(err)
+	}
+	older := core.Title{Key: core.EpisodeKey(1, 1, 1), Type: core.TypeEpisode, ShowKey: allowedShow.Key, ContentRating: "TV-PG", AddedAt: time.Unix(10, 0)}
+	newer := core.Title{Key: core.EpisodeKey(1, 1, 2), Type: core.TypeEpisode, ShowKey: allowedShow.Key, ContentRating: "TV-PG", AddedAt: time.Unix(20, 0)}
+	hiddenCollection, hiddenShow := newer, newer
+	hiddenCollection.CollectionName, hiddenCollection.AddedAt = "Hidden", time.Unix(30, 0)
+	hiddenShow.ShowKey, hiddenShow.AddedAt = taggedShow, time.Unix(40, 0)
+	matureParent := core.Title{Key: core.EpisodeKey(3, 1, 1), Type: core.TypeEpisode, ShowKey: matureShow.Key, ContentRating: "TV-PG", AddedAt: time.Unix(50, 0)}
+	service := &Service{d: ServiceDeps{
+		Protocol: core.Protocol("jellyfin"),
+		Active:   func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		PluginLibraries: fakeLatestPluginLibraries{libs: []core.Library{
+			{ID: libraryID, Source: core.LibraryCollection, MediaType: core.TypeShow, CollectionID: collectionID},
+		}},
+		Browse: func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
+			if q.Filter.CollectionMembers != collectionID || q.Filter.Type != core.TypeEpisode || q.Filter.CatalogViewerID != viewer.ID || q.Sort != core.SortAdded || !q.Desc {
+				t.Fatalf("unexpected scoped Latest browse: %+v", q)
+			}
+			return core.Page{Items: []core.Title{older, hiddenCollection, hiddenShow, matureParent, newer}}, nil
+		},
+		Visibility: Visibility{
+			Policy: policy,
+			GetTitle: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+				scope, ok := core.LibraryVisibilityScope(ctx)
+				if !ok || scope.CollectionMembers != collectionID || core.CatalogViewerID(ctx) != viewer.ID {
+					t.Fatal("parent lookup lost the library scope or current viewer")
+				}
+				switch key {
+				case allowedShow.Key:
+					return &allowedShow, nil
+				case matureShow.Key:
+					return &matureShow, nil
+				default:
+					t.Fatalf("unexpected parent lookup: %v", key)
+					return nil, core.ErrNotFound
+				}
+			},
+		},
+	}}
+
+	request, stats := store.WithQueryStats(ctx)
+	stats.TrackAllStatements()
+	got, err := service.LatestAddedGrouped(request, &core.User{ID: viewer.ID}, core.Device{}, "9", 10, false)
+	if err != nil || len(got) != 2 || got[0].Title.Key != newer.Key || got[0].Title.ShowKey != allowedShow.Key || got[0].Title.CollectionName != "" || got[1].Title.Key != older.Key {
+		t.Fatalf("scoped Latest = %+v, %v; want the newer and older allowed episodes in order", got, err)
+	}
+	var batches int64
+	for _, stmt := range stats.Statements() {
+		if !strings.Contains(stmt.SQL, "catalog_owner_tags") {
+			continue
+		}
+		if strings.Contains(stmt.SQL, "AS show_key) facts") {
+			t.Errorf("scalar share-label read ran %d times: %s", stmt.Count, stmt.SQL)
+		}
+		if strings.HasPrefix(stmt.SQL, "WITH facts(name,title_key,show_key) AS (") {
+			batches += stmt.Count
+		}
+	}
+	if batches != 1 {
+		t.Errorf("share-label batch reads = %d, want 1", batches)
 	}
 }

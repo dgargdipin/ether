@@ -1,8 +1,9 @@
 package frontend
 
 import (
-	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"net/url"
+
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 )
 
 // DiagnosticRecorder accepts neutral facts for owner-initiated bounded capture.
@@ -38,6 +39,11 @@ const (
 
 func ClassifyDiagnosticRequest(path string, status int, contentType string, bytesWritten int64) DiagnosticKind {
 	return diagnostics.ClassifyRequest(path, status, contentType, bytesWritten)
+}
+
+// DiagnosticPlaybackTrafficRoute returns the capture route for playback traffic.
+func DiagnosticPlaybackTrafficRoute(protocol, path string) string {
+	return diagnostics.PlaybackTrafficRoute(protocol, path)
 }
 func DiagnosticPlaybackRequestPath(path string) bool { return diagnostics.PlaybackRequestPath(path) }
 func SafeDiagnosticQuery(query url.Values) string    { return diagnostics.SafeQuery(query) }

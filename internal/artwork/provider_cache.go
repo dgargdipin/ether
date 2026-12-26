@@ -275,7 +275,9 @@ func (im *Images) loadProviderOriginal(ctx context.Context, key, raw string, ref
 		result := providerMemoryEntry(key, img)
 		if img.NoStore {
 			if im.vault != nil {
-				im.removeVaultEntry(key)
+				if !im.vault.queue.enqueue(&packWrite{key: artworkKey(key), remove: true}) {
+					im.log.Debug("artwork invalidation queue full or closed")
+				}
 			} else if im.o.Dir != "" {
 				im.removeDisk(im.diskPath(key))
 			}

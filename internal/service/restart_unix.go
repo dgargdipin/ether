@@ -10,3 +10,5 @@ import "syscall"
 func restartProcess(exe string, args, env []string) error {
 	return syscall.Exec(exe, args, env)
 }
+
+func waitForRestartParent() error { return nil }

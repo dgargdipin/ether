@@ -80,7 +80,7 @@ func (s *Service) SupportTraces(ctx context.Context, from, until time.Time, user
 		}
 		s.con.mu.Unlock()
 	} else {
-		rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE resolved_at>=? AND resolved_at<=? ORDER BY id DESC`,
+		rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE resolved_at>=? AND resolved_at<=? AND background=0 ORDER BY id DESC`,
 			from.Unix(), until.Unix()+1)
 		if err != nil {
 			return nil, err
@@ -161,7 +161,7 @@ func (s *Service) lastSearchedTrace(ctx context.Context, key core.RatingKey, at 
 		s.con.mu.Unlock()
 		return best
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE rating_key=? AND resolved_at<=? ORDER BY resolved_at DESC, id DESC LIMIT 20`,
+	rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE rating_key=? AND resolved_at<=? AND background=0 ORDER BY resolved_at DESC, id DESC LIMIT 20`,
 		int64(key), at.Unix())
 	if err != nil {
 		return best

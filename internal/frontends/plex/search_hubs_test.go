@@ -334,6 +334,7 @@ func TestLibrarySearchTypesRepeatedMixedAndNarrowed(t *testing.T) {
 }
 
 type discoveryHiddenPolicy struct {
+	testListingDefaults
 	hideKey core.RatingKey
 }
 

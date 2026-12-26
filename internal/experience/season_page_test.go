@@ -172,3 +172,47 @@ func TestCustomEpisodeGroupStillUsesGrandchildren(t *testing.T) {
 		t.Fatalf("group %+v loaded %v %v", page, loaded, err)
 	}
 }
+
+func TestSeasonPageKeepsWaitingEpisodeAtItsAiredOffset(t *testing.T) {
+	show := core.ShowKey(7)
+	season := 1
+	gold := core.Title{Key: core.EpisodeKey(7, season, 10), Type: core.TypeEpisode, Season: season, Episode: 10, Released: time.Now().Add(-48 * time.Hour)}
+	verified := false
+	s := &Service{d: ServiceDeps{
+		Active: func(context.Context, int64) (*core.User, error) {
+			return &core.User{ID: 1, IsOwner: true}, nil
+		},
+		Get: func(context.Context, *core.User, core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: show, Type: core.TypeShow}, nil
+		},
+		SeasonEpisodes: func(_ context.Context, _ *core.User, _ core.RatingKey, _, offset, limit int) (core.Page, bool, error) {
+			if offset != 9 || limit != 1 {
+				t.Fatalf("season window offset=%d limit=%d", offset, limit)
+			}
+			return core.Page{Items: []core.Title{gold}, Total: 10}, true, nil
+		},
+		GatedEpisodes: func(_ context.Context, items []core.Title) []core.Title {
+			if verified {
+				return nil
+			}
+			return items
+		},
+		Visibility: Visibility{
+			SectionFor: func(core.MediaType) (int, bool) { return 1, true },
+			FilterAvailable: func(_ context.Context, items []core.Title) []core.Title {
+				if !verified && len(items) > 0 && items[0].Key == gold.Key {
+					return nil
+				}
+				return items
+			},
+		},
+	}}
+	query := frontend.ItemQuery{Recursive: true, Season: &season, Offset: 9, Limit: 1}
+	for _, verified = range []bool{false, true} {
+		page, err := s.Children(context.Background(), &core.User{ID: 1}, core.Device{}, show, query)
+		if err != nil || page.Total != 10 || len(page.Items) != 1 || page.Items[0].Key != gold.Key ||
+			page.Items[0].AwaitingEpisodeRelease == verified {
+			t.Fatalf("verified=%t: %+v, %v", verified, page, err)
+		}
+	}
+}

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
@@ -17,6 +19,8 @@ const maxOwnerErrorRunes = 512
 // TimelineEvent is one structured playback lifecycle milestone emitted for
 // durable per-play timeline storage.
 type TimelineEvent struct {
+	// Context is used by the observer to capture accounting at emission time.
+	Context   context.Context
 	SessionID string
 	At        time.Time
 	Kind      string
@@ -26,9 +30,46 @@ type TimelineEvent struct {
 	Failing   bool
 }
 
+type missingUsenetCheck struct {
+	releaseID string
+	elapsed   time.Duration
+}
+
+type missingUsenetChecks struct {
+	mu     sync.Mutex
+	checks []missingUsenetCheck
+}
+
+func (c *missingUsenetChecks) note(releaseID string, elapsed time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.checks = append(c.checks, missingUsenetCheck{releaseID, elapsed})
+}
+
+func (m *Manager) recordMissingUsenetCheck(ctx context.Context, s *session, elapsed time.Duration) {
+	m.recordTimelineContext(ctx, s, TimelineEvent{
+		Kind: "usenet_check_missing", Level: "warn",
+		Message: "Usenet source was missing parts",
+		Detail:  fmt.Sprint(elapsed.Milliseconds()),
+	})
+}
+
 // AppStoppedWaiting is the owner reason for a Play the app cancelled
 // before the picture came up.
 const AppStoppedWaiting = core.AppStoppedWaiting
+
+func (m *Manager) recordProviderRefusal(ctx context.Context, s *session, err error) bool {
+	name, retry := debrid.ProviderMediaRefusal(err)
+	if retry.IsZero() {
+		return false
+	}
+	m.recordTimelineContext(ctx, s, TimelineEvent{
+		Kind: "provider_connection_refused", Level: "warn", Failing: true,
+		Message: OwnerError(err),
+		Detail:  retry.UTC().Format(time.RFC3339) + "|" + logredact.String(name),
+	})
+	return true
+}
 
 // OwnerError formats err as an owner-facing failure cause for stats, console
 // drawers, and notifications, scrubbed through logredact.String. Viewer-facing
@@ -40,6 +81,12 @@ func OwnerError(err error) string {
 	var picked *core.PickedVersionError
 	if errors.As(err, &picked) && picked.Cause != nil {
 		err = picked.Cause
+	}
+	if errors.Is(err, core.ErrLocalRootOffline) {
+		return core.LocalRootOfflineMessage
+	}
+	if name, retry := debrid.ProviderMediaRefusal(err); !retry.IsZero() {
+		return logredact.String(fmt.Sprintf("%s is refusing connections from this server; Ether will retry at %s", name, retry.Local().Format(time.RFC1123)))
 	}
 	var cooldown core.EarliestSourceCooldown
 	cooldown.Add(err)
@@ -175,20 +222,114 @@ func versionCopyTimelineEvent() TimelineEvent {
 }
 
 func (m *Manager) recordTimeline(s *session, ev TimelineEvent) {
-	if m == nil || m.deps.Timeline == nil || s == nil || !s.timelineEnabled || s.id == "" {
-		return
-	}
-	ev.SessionID = s.id
-	if ev.At.IsZero() {
-		ev.At = m.now()
-	}
-	m.deps.Timeline(ev)
+	m.recordTimelineContext(context.Background(), s, ev)
 }
 
-func (m *Manager) recordTimelineByID(sessionID string, ev TimelineEvent) {
+func (m *Manager) recordTimelineContext(ctx context.Context, s *session, ev TimelineEvent) {
+	if m == nil || m.deps.Timeline == nil || s == nil || !s.timelineEnabled || s.id == "" || s.ident.decisionHead || core.PlexDecisionHEAD(ctx) {
+		return
+	}
+	if s.decisionPending.Load() {
+		s.decisionMu.Lock()
+		if s.decisionPending.Load() {
+			if ev.At.IsZero() {
+				ev.At = m.now()
+			}
+			ev.Context = nil
+			const maxDecisionTimeline = 128
+			if len(s.decisionTimeline) < maxDecisionTimeline {
+				s.decisionTimeline = append(s.decisionTimeline, ev)
+			} else {
+				// Preserve the opening milestones as well as the most recent ones.
+				copy(s.decisionTimeline[maxDecisionTimeline/2:], s.decisionTimeline[maxDecisionTimeline/2+1:])
+				s.decisionTimeline[maxDecisionTimeline-1] = ev
+			}
+			s.decisionMu.Unlock()
+			return
+		}
+		s.decisionMu.Unlock()
+	}
+	if core.PlexDecision(ctx) && ev.Kind != "error" && ev.Kind != "stop" {
+		if ev.At.IsZero() {
+			ev.At = m.now()
+		}
+		ev.Context = nil
+		s.decisionLogs.Add(func(deliveryCtx context.Context, playID string) {
+			m.recordTimelineByID(deliveryCtx, playID, ev)
+		})
+		return
+	}
+	m.recordTimelineByID(ctx, s.id, ev)
+}
+
+// RetainDecisionLogs associates a successful decision response with the source
+// generation it negotiated. The client-supplied encoder ID is only a log field.
+func (m *Manager) RetainDecisionLogs(decided *core.PlaySession, logs *core.PlexDecisionLogs) {
+	if decided == nil || logs == nil {
+		return
+	}
+	s := m.lookup(decided.ID)
+	if s == nil || s.ident.decisionHead {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.cur != nil && s.cur.n == decided.SourceGeneration {
+		s.decisionLogs.Add(logs.Take()...)
+	}
+}
+
+func (s *session) retainDecisionHistory(publish func()) {
+	s.decisionMu.Lock()
+	if s.decisionPending.Load() {
+		const maxDecisionHistory = 32
+		if len(s.decisionHistory) < maxDecisionHistory {
+			s.decisionHistory = append(s.decisionHistory, publish)
+		}
+		s.decisionMu.Unlock()
+		return
+	}
+	s.decisionMu.Unlock()
+	publish()
+}
+
+// publishDecisionPreparation moves opening milestones into actual play history
+// once the source is used. Use the delivery or failure context for SQL accounting.
+func (m *Manager) publishDecisionPreparation(ctx context.Context, s *session) bool {
+	if !s.decisionPending.Load() {
+		return false
+	}
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
+	if !s.decisionPending.Load() {
+		return false
+	}
+	for _, ev := range s.decisionTimeline {
+		m.recordTimelineByID(ctx, s.id, ev)
+	}
+	for _, publish := range s.decisionHistory {
+		publish()
+	}
+	s.decisionTimeline, s.decisionHistory = nil, nil
+	s.decisionPending.Store(false)
+	return true
+}
+
+func (m *Manager) activateDecisionSource(ctx context.Context, s *session) {
+	if !s.ident.decisionHead && m.publishDecisionPreparation(ctx, s) {
+		if g := s.current(); g != nil {
+			m.recordPreparedSource(ctx, s, g)
+		}
+		m.reg.pokeContext(ctx)
+		m.emitEventContext(ctx, "start", s, nil)
+	}
+}
+
+func (m *Manager) recordTimelineByID(ctx context.Context, sessionID string, ev TimelineEvent) {
 	if m == nil || m.deps.Timeline == nil || sessionID == "" {
 		return
 	}
+	ev.Context = ctx
 	ev.SessionID = sessionID
 	if ev.At.IsZero() {
 		ev.At = m.now()
@@ -248,9 +389,6 @@ func timelineStartDetail(ctx context.Context, caps core.ClientCaps, prefer strin
 
 func timelineCandidateDetail(r core.Release, alternates int) string {
 	var parts []string
-	if r.Indexer != "" {
-		parts = append(parts, r.Indexer)
-	}
 	if r.Protocol != "" {
 		parts = append(parts, r.Protocol)
 	}
@@ -288,9 +426,6 @@ func timelineOpenedDetail(info core.MediaInfo, r core.Release, size int64) strin
 	}
 	if size > 0 {
 		parts = append(parts, formatTimelineBytes(size))
-	}
-	if r.Indexer != "" {
-		parts = append(parts, r.Indexer)
 	}
 	return strings.Join(parts, " · ")
 }
@@ -341,7 +476,21 @@ func timelineDecisionWhy(d core.Decision) string {
 	}
 }
 
-func (m *Manager) noteDecisionTimeline(s *session, d core.Decision) {
+// NoteVelaOpening records the admitted first representation in the play timeline.
+func (m *Manager) NoteVelaOpening(id string, r core.HLSRung, reason string) {
+	s := m.lookup(id)
+	if s == nil || !s.timelineEnabled {
+		return
+	}
+	kind := "opening_transcode"
+	if r.VideoCopy {
+		kind = "opening_copy"
+	}
+	detail := fmt.Sprintf("%dp · %.1f Mbps", r.Height, float64(r.Bandwidth)/1_000_000)
+	m.recordTimeline(s, TimelineEvent{Kind: kind, Level: "info", Message: reason, Detail: detail})
+}
+
+func (m *Manager) noteDecisionTimeline(ctx context.Context, s *session, d core.Decision) {
 	if s == nil || !s.timelineEnabled || d.Kind == "" {
 		return
 	}
@@ -364,7 +513,7 @@ func (m *Manager) noteDecisionTimeline(s *session, d core.Decision) {
 	s.mu.Unlock()
 
 	if !prevDecided {
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "decision",
 			Level:   "info",
 			Message: timelineDecisionSummary(d),
@@ -387,7 +536,7 @@ func (m *Manager) noteDecisionTimeline(s *session, d core.Decision) {
 		if len(parts) > 0 {
 			msg = "Quality switched to " + strings.Join(parts, " · ")
 		}
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "quality",
 			Level:   "info",
 			Message: msg,
@@ -400,7 +549,7 @@ func (m *Manager) noteDecisionTimeline(s *session, d core.Decision) {
 		return
 	}
 	if prevKind != d.Kind || prevReason != d.Reason {
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			Kind:    "decision",
 			Level:   "info",
 			Message: timelineDecisionSummary(d),
@@ -449,13 +598,14 @@ func timelineStopEvent(s *session, now time.Time) (TimelineEvent, bool) {
 	}
 	s.mu.Lock()
 	bytes := s.mediaBytes.Load()
+	delivered := s.mediaDeliveredLocked()
 	preparedOnly := s.preparedOnly
 	failure := s.exp.failure
 	hasViewerPos := !s.viewerAt.IsZero()
 	viewerPos := s.viewerPosition
 	watched := s.viewerState == "playing" || s.exp.reported
 	s.mu.Unlock()
-	if preparedOnly && bytes == 0 && failure == "" && !watched {
+	if preparedOnly && !delivered && failure == "" && !watched {
 		return TimelineEvent{}, false
 	}
 	var details []string
@@ -466,7 +616,7 @@ func timelineStopEvent(s *session, now time.Time) (TimelineEvent, bool) {
 		details = append(details, formatTimelineBytes(bytes)+" served")
 	}
 	msg := "Playback stopped"
-	if failure != "" && bytes == 0 {
+	if failure != "" && !delivered {
 		msg = "Session closed after failed start"
 	}
 	return TimelineEvent{
@@ -495,14 +645,26 @@ func formatTimelineBytes(n int64) string {
 	}
 }
 
-func (m *Manager) recordSourceSelection(s *session, g *generation, profile core.QualityProfile, tried []string) {
-	info := g.infoSnapshot()
-	v := info.Video()
-	if v == nil {
+const readyWhileCheckingReason = "This release was ready while other checks were still running."
+
+func timelineReleaseName(r core.Release) string {
+	name := strings.TrimSpace(r.Name)
+	if strings.EqualFold(name, strings.TrimSpace(r.Indexer)) {
+		return ""
+	}
+	return logredact.String(name)
+}
+
+func (m *Manager) recordSourceSelection(ctx context.Context, s *session, g *generation, profile core.QualityProfile, tried []string) {
+	if g.res == nil {
 		return
 	}
+	info := g.infoSnapshot()
+	v := info.Video()
 	videoRange := "SDR"
 	switch {
+	case v == nil:
+		videoRange = ""
 	case v.DolbyVision:
 		videoRange = "Dolby Vision"
 	case v.ColorTransfer == "smpte2084":
@@ -510,7 +672,7 @@ func (m *Manager) recordSourceSelection(s *session, g *generation, profile core.
 	case v.ColorTransfer == "arib-std-b67":
 		videoRange = "HLG"
 	}
-	if info.Estimated {
+	if v != nil && info.Estimated {
 		videoRange = "unknown range"
 		switch {
 		case g.res.Release.Info.DolbyVision:
@@ -523,10 +685,13 @@ func (m *Manager) recordSourceSelection(s *session, g *generation, profile core.
 	}
 	reason := g.res.SelectionDetail
 	if reason == "" {
+		reason = g.res.QualityFallback
+	}
+	if reason == "" {
 		switch {
 		case !isAutoVersionSelector(s.prefer) && g.res.MatchesVersion(s.prefer):
 			reason = "the version you picked"
-		case m.hasAuthoritativeAutoChoice(s, g.releaseID()):
+		case m.hasAuthoritativeAutoChoice(ctx, s, g.releaseID()):
 			reason = "a saved viewer or owner choice"
 		case len(tried) > 0:
 			reason = "an earlier source failed to open or pass playback checks"
@@ -540,8 +705,36 @@ func (m *Manager) recordSourceSelection(s *session, g *generation, profile core.
 			reason = "an available source matched Auto's playback requirements"
 		}
 	}
-	m.recordTimeline(s, TimelineEvent{
+	if name := timelineReleaseName(g.res.Release); name != "" {
+		m.recordTimelineContext(ctx, s, TimelineEvent{
+			Kind: "picked_release", Level: "info", Message: "Release picked", Detail: name,
+		})
+	}
+	if videoRange == "" {
+		return
+	}
+	m.recordTimelineContext(ctx, s, TimelineEvent{
 		Kind: "source_selection", Level: "info",
 		Message: "Selected " + videoRange + " source", Detail: reason,
+	})
+}
+
+func (m *Manager) noteUsenetThroughput(s *session, ev core.UsenetThroughputEvent) {
+	if ev.Ineffective {
+		before, after := ev.DeliveredBefore/1e6, ev.Delivered/1e6
+		m.recordTimeline(s, TimelineEvent{
+			Kind: "usenet_backup_ineffective", Level: "info",
+			Message: fmt.Sprintf("Backup providers didn't help (shared bottleneck): %.1f MB/s before, %.1f MB/s after", before, after),
+			Detail:  fmt.Sprintf("%.1f|%.1f", before, after),
+		})
+		return
+	}
+	kind, message := "usenet_backup_added", "Primary provider was too slow. Added backup providers."
+	if ev.Recovered {
+		kind, message = "usenet_primary_recovered", "Returned to the primary provider."
+	}
+	m.recordTimeline(s, TimelineEvent{
+		Kind: kind, Level: "info", Message: message,
+		Detail: fmt.Sprintf("%.1f|%.1f", ev.Delivered/1e6, ev.Needed/1e6),
 	})
 }

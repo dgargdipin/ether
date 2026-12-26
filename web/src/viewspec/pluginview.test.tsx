@@ -157,8 +157,11 @@ describe("PluginPage", () => {
         </Routes>
       </MemoryRouter>,
     );
-    // DomainPage title (from the loaded document) and the plugin badge.
-    expect(await screen.findByText("From fixture.gallery")).toBeTruthy();
-    expect(screen.getAllByRole("heading", { name: "Gallery plugin" }).length).toBeGreaterThan(0);
+    // DomainPage title (from the loaded document) and the plugin badge. The
+    // badge shows before the document loads, so wait on the title.
+    expect(
+      (await screen.findAllByRole("heading", { name: "Gallery plugin" })).length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByText("From fixture.gallery")).toBeTruthy();
   });
 });

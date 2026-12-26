@@ -199,15 +199,15 @@ INSERT INTO plugin_items(
 		t.Fatalf("ImportLogical: %v", err)
 	}
 
-	// The restore hook must reset fts_version so startup rebuilds the index.
+	// The restore hook repairs the index in the import transaction.
 	var ftsVer int64
 	if err := dstDB.QueryRowContext(ctx,
 		`SELECT fts_version FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ?`,
 		pluginID, kindKey).Scan(&ftsVer); err != nil {
 		t.Fatalf("read fts_version after import: %v", err)
 	}
-	if ftsVer != 0 {
-		t.Fatalf("fts_version after logical restore = %d, want 0", ftsVer)
+	if ftsVer != currentFTSVersion {
+		t.Fatalf("fts_version after logical restore = %d, want %d", ftsVer, currentFTSVersion)
 	}
 
 	dst, err := New(ctx, dstDB, Options{})
@@ -270,12 +270,8 @@ INSERT INTO plugin_items(
 	}
 }
 
-// TestStartupSelfHealRebuildsEmptySearchIndex verifies that opening pluginitems
-// on a database where fts_version is already currentFTSVersion yet the search
-// index is empty (e.g. restored before the restore hook existed) heals the
-// index once on startup and does not re-trigger on subsequent startups even
-// when punctuation-only or whitespace-only titles are present.
-func TestStartupSelfHealRebuildsEmptySearchIndex(t *testing.T) {
+// Projection repair runs during upgrade even when fts_version is current.
+func TestMigrationRepairsEmptySearchIndex(t *testing.T) {
 	ctx := context.Background()
 	svc, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 
@@ -322,6 +318,12 @@ func TestStartupSelfHealRebuildsEmptySearchIndex(t *testing.T) {
 		}
 	}
 
+	if _, err := db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component=?`, pluginProjectionRepair); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	healed, err := New(ctx, db, Options{})
 	if err != nil {
 		t.Fatalf("New self-heal: %v", err)
@@ -338,20 +340,9 @@ func TestStartupSelfHealRebuildsEmptySearchIndex(t *testing.T) {
 		}
 	}
 
-	// Second startup probe must report no missing kinds despite punctuation-only
-	// and whitespace-only titles.
-	extra, hasOrphans, err := healed.findKindsMissingSearchIndex(ctx, isPG, map[string]bool{})
-	if err != nil {
-		t.Fatalf("findKindsMissingSearchIndex on second check: %v", err)
-	}
-	if len(extra) != 0 || hasOrphans {
-		t.Fatalf("unexpected rebuild scheduled on already-indexed DB: extra=%d hasOrphans=%v", len(extra), hasOrphans)
-	}
 }
 
-// TestSearchIndexRebuildIsResumableAcrossChunks verifies that an interrupted
-// chunked rebuild leaves fts_version < currentFTSVersion and a subsequent
-// startup finishes the remaining keyset chunks cleanly.
+// A recorded PostgreSQL cursor lets the migration resume after an interruption.
 func TestSearchIndexRebuildIsResumableAcrossChunks(t *testing.T) {
 	ctx := context.Background()
 	svc, db := openTestService(t, Options{DisableWriteChunkBudget: true})
@@ -394,13 +385,27 @@ func TestSearchIndexRebuildIsResumableAcrossChunks(t *testing.T) {
 		}
 	}
 
-	// Process only the first keyset chunk, simulating a crash before completion.
-	n, nextCursor, done, wrote, err := svc.reindexKindOneChunkLocked(ctx, isPG, true, pluginID, kindKey, libID, decl, "")
+	// Process only the first migration chunk, simulating a crash.
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		t.Fatalf("first chunk: %v", err)
+		t.Fatal(err)
 	}
-	if n != upsertChunkSize || done || !wrote || nextCursor == "" {
-		t.Fatalf("first chunk = (n=%d, cursor=%q, done=%v, wrote=%v), want full non-final chunk", n, nextCursor, done, wrote)
+	defer tx.Rollback()
+	nextCursor, done, err := repairPluginProjectionChunk(ctx, tx, isPG, "")
+	if err != nil || done || nextCursor == "" {
+		t.Fatalf("first migration chunk: cursor=%q done=%v err=%v", nextCursor, done, err)
+	}
+	if isPG {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migration_progress(component,version,cursor) VALUES(?,1,?)`,
+			pluginProjectionRepair, nextCursor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component=?`, pluginProjectionRepair); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	svc.Close()
 
@@ -412,7 +417,10 @@ func TestSearchIndexRebuildIsResumableAcrossChunks(t *testing.T) {
 		t.Fatalf("fts_version after partial chunk = %d, want 0", ftsVer)
 	}
 
-	// Reopen the service: startup must resume and finish all remaining items.
+	// The registered migration finishes before the service is reopened.
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	resumed, err := New(ctx, db, Options{})
 	if err != nil {
 		t.Fatalf("New resume: %v", err)

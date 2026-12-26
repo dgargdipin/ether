@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -56,7 +57,8 @@ func (s PlaylistSelection) Expand(ctx context.Context, viewer *core.User, key co
 		}
 		var out []core.RatingKey
 		for _, title := range page.Items {
-			if keys, err := s.Expand(ctx, viewer, title.Key); err == nil {
+			keys, err := s.Expand(ctx, viewer, title.Key)
+			if err == nil {
 				out = append(out, keys...)
 			}
 		}

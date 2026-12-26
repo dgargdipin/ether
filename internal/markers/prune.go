@@ -17,6 +17,15 @@ CREATE INDEX markers_breaks_cache_analyzed ON markers_breaks_cache(analyzed_at);
 CREATE INDEX markers_breaks_observed_updated ON markers_breaks_observed(updated_at);`)
 	store.RegisterAfter("markers_retention", "markers")
 	store.Register("markers_retention", 1, `CREATE INDEX markers_refresh_queue_played ON markers_refresh_queue(last_played);`)
+	// Marker plugins are asked on playback only. Older nodes still use the queue.
+	store.Register("markers_retention", 2, `SELECT 1;`)
+	// Restore the table at open for older writers, even when the original
+	// version 2 dropped it. An existing queue keeps all its rows.
+	store.Register("markers_retention", 3, `
+CREATE TABLE IF NOT EXISTS markers_refresh_queue(rating_key INTEGER NOT NULL,runtime_ms INTEGER NOT NULL,last_played INTEGER NOT NULL,PRIMARY KEY(rating_key,runtime_ms));`)
+	// Build a missing index after listening, including on databases that
+	// already recorded version 3. Legacy queries can run while it builds.
+	store.Register("markers_retention", 4, `CREATE INDEX IF NOT EXISTS markers_refresh_queue_played ON markers_refresh_queue(last_played);`)
 }
 
 const (
@@ -28,15 +37,11 @@ const (
 	// BreakBudgetRetention is how long a day's scan-budget row is kept;
 	// only today's row is ever read.
 	BreakBudgetRetention = 30 * 24 * time.Hour
-	// RefreshQueueRetention bounds markers_refresh_queue even when no
-	// marker plugin refresh loop is active.
-	RefreshQueueRetention = 30 * 24 * time.Hour
 )
 
 // Prune deletes expired rows from the remote-lookup caches (markers_cache,
 // markers_plugin_cache), act-break analyses and observations older than
-// BreakRetention, scan-budget days older than BreakBudgetRetention, and
-// refresh-queue entries older than RefreshQueueRetention.
+// BreakRetention, and scan-budget days older than BreakBudgetRetention.
 func (s *Service) Prune(ctx context.Context) (int64, error) {
 	if s.o.DB == nil {
 		return 0, nil
@@ -54,7 +59,6 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		{`DELETE FROM markers_breaks_observed WHERE (release_key,version) IN (SELECT release_key,version FROM markers_breaks_observed WHERE updated_at<? ORDER BY updated_at LIMIT ?)`, breaks},
 		// day is a UTC YYYY-MM-DD string, so it orders as text.
 		{`DELETE FROM markers_breaks_budget WHERE day IN (SELECT day FROM markers_breaks_budget WHERE day<? ORDER BY day LIMIT ?)`, now.UTC().Add(-BreakBudgetRetention).Format("2006-01-02")},
-		{`DELETE FROM markers_refresh_queue WHERE (rating_key,runtime_ms) IN (SELECT rating_key,runtime_ms FROM markers_refresh_queue WHERE last_played<? ORDER BY last_played LIMIT ?)`, now.Add(-RefreshQueueRetention).Unix()},
 	} {
 		n, err := store.PruneBatched(ctx, s.o.DB, q.del, q.arg)
 		total += n

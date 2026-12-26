@@ -25,20 +25,27 @@ const providerURL = "https://nexus-001.example/dld/token123"
 // interface the playback layer asserts on is still promoted.
 type deliverySource struct {
 	*fakeSource
-	link *core.DirectSourceLink
+	link        *core.DirectSourceLink
+	relayReason string
 }
 
 func (s *deliverySource) DirectURL() (core.DirectSourceLink, bool) {
+	if s.relayReason != "" {
+		return core.DirectSourceLink{}, false
+	}
 	if s.link != nil {
 		return *s.link, true
 	}
 	return core.DirectSourceLink{URL: providerURL, Provider: "TorBox", Edge: "nexus-001.example"}, true
 }
 
+func (s *deliverySource) MediaRelayReason() string { return s.relayReason }
+
 // deliveryEngine opens every release with a deliverySource.
 type deliveryEngine struct {
 	*fakeEngine
-	link *core.DirectSourceLink
+	link        *core.DirectSourceLink
+	relayReason string
 }
 
 func (e *deliveryEngine) Open(ctx context.Context, releaseID string, nzb []byte) (core.MediaSource, error) {
@@ -50,7 +57,7 @@ func (e *deliveryEngine) Open(ctx context.Context, releaseID string, nzb []byte)
 	if !ok {
 		return src, nil
 	}
-	return &deliverySource{fakeSource: fs, link: e.link}, nil
+	return &deliverySource{fakeSource: fs, link: e.link, relayReason: e.relayReason}, nil
 }
 
 func deliveryTestValidator(allowedHosts ...string) func(context.Context, string) error {
@@ -184,6 +191,27 @@ func TestDirectDeliveryNeedsDirectURLSource(t *testing.T) {
 	}
 }
 
+func TestDirectDeliveryExplainsServerRoute(t *testing.T) {
+	const reason = "TorBox files always play through Ether."
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, opts *Options) {
+		h.testEngine = &deliveryEngine{fakeEngine: h.engine, relayReason: reason}
+	})
+	ps := h.prepare(owner, movieKey, "c1")
+	if link, ok := h.m.MediaRedirect(t.Context(), ps.ID, true, false, "bytes=0-4095"); ok || link.URL != "" {
+		t.Fatal("the server-routed file unexpectedly redirected")
+	}
+	s := h.m.lookup(ps.ID)
+	if !relayKeepsServing(s) {
+		t.Fatal("the remote viewer cannot use the server route")
+	}
+	s.mu.Lock()
+	actual := s.mediaDeliveryReason
+	s.mu.Unlock()
+	if actual != "Relay: "+reason {
+		t.Fatalf("delivery reason = %q", actual)
+	}
+}
+
 // An equal-size MPEG-TS replacement starts a new file representation.
 // Both the relay and redirect must refuse the original byte coordinates.
 func TestDirectDeliveryRefusedAfterTSSwap(t *testing.T) {
@@ -284,6 +312,56 @@ func TestRedirectRetryRelaysSessionAndQuarantinesHost(t *testing.T) {
 	second := h.prepare(owner, movieKey, "second")
 	if read(first.ID, false) || read(second.ID, false) {
 		t.Fatal("subsequent session reads and another viewer of that host should relay")
+	}
+}
+
+// No byte of a redirected play passes through Ether, so the session itself has
+// to say that the player was sent to the source.
+func TestSnapshotReportsSourceRedirect(t *testing.T) {
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
+	redirected := func(id string) bool {
+		t.Helper()
+		ps, ok := h.m.Session(id)
+		if !ok {
+			t.Fatal("session is gone")
+		}
+		if ps.BytesServed != 0 {
+			t.Fatalf("redirected play counted %d bytes", ps.BytesServed)
+		}
+		return ps.SourceRedirected
+	}
+	redirect := func(id string, preview bool) bool {
+		_, ok := h.m.MediaRedirect(context.Background(), id, true, preview, "bytes=0-")
+		return ok
+	}
+
+	played := h.prepare(owner, movieKey, "played")
+	if redirected(played.ID) {
+		t.Fatal("a prepared session was never redirected")
+	}
+	if !redirect(played.ID, true) || redirected(played.ID) {
+		t.Fatal("the authorization hop hands out no link")
+	}
+	if !redirect(played.ID, false) || !redirected(played.ID) {
+		t.Fatal("the player was sent to the source")
+	}
+	h.m.PlaybackProgress(owner.ID, "played", movieKey, 5*time.Second, "playing")
+	if !h.m.RedirectFailed(played.ID) || !redirected(played.ID) {
+		t.Fatal("a later failure does not undo what was already played")
+	}
+}
+
+func TestSnapshotForgetsRedirectThatNeverPlayed(t *testing.T) {
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
+	ps := h.prepare(owner, movieKey, "c1")
+	if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, "bytes=0-"); !ok {
+		t.Fatal("initial MediaRedirect failed")
+	}
+	if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, "bytes=0-"); ok {
+		t.Fatal("the retry should relay")
+	}
+	if got, _ := h.m.Session(ps.ID); got == nil || got.SourceRedirected {
+		t.Fatalf("an abandoned redirect is not delivery: %+v", got)
 	}
 }
 
@@ -434,5 +512,87 @@ func TestMediaRedirectRequiresPlainHTTPSDestination(t *testing.T) {
 		if link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok || link.URL != "" {
 			t.Fatalf("MediaRedirect(%q) = %+v, %v; want relay", target, link, ok)
 		}
+	}
+}
+
+func TestPendingRedirectEndsWithDeliveryPath(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"different range", "quarantined host", "failover", "lost original", "conversion"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second), mkv("B", 100_000, 100*time.Second)}, []string{"A", "B"}, withPlaybackDB)
+			if scenario == "lost original" {
+				for i := range h.resolver.candidates {
+					h.resolver.candidates[i].Protocol = core.ProtocolTorrent
+				}
+				h.m.deps.FetchNZB = func(_ context.Context, r core.Release) ([]byte, error) {
+					return []byte("nzb-" + r.ID), nil
+				}
+			}
+			ps := h.prepare(owner, movieKey, "c1")
+			if _, ok := h.m.MediaRedirect(t.Context(), ps.ID, true, false, "bytes=0-"); !ok {
+				t.Fatal("initial request did not redirect")
+			}
+			if pending, _ := h.m.Session(ps.ID); pending == nil || !pending.SourceRedirectPending || pending.MediaDelivered() {
+				t.Fatalf("pending redirect counted as delivery: %+v", pending)
+			}
+			switch scenario {
+			case "different range":
+				if _, ok := h.m.MediaRedirect(t.Context(), ps.ID, true, false, "bytes=4096-"); ok {
+					t.Fatal("retry with a different range did not fall back to relay")
+				}
+			case "quarantined host":
+				now := h.clock.Now()
+				h.m.updateRedirectHost("nexus-001.example", redirectHost{failedUntil: now.Add(time.Minute)}, now)
+				if _, ok := h.m.MediaRedirect(t.Context(), ps.ID, true, false, "bytes=4096-"); ok {
+					t.Fatal("request redirected to a quarantined host")
+				}
+			case "failover":
+				if _, err := h.m.Failover(t.Context(), ps.ID, 12*time.Second); err != nil {
+					t.Fatal(err)
+				}
+			case "lost original":
+				h.m.BindSource(ps.ID, core.SourceBindingAuto)
+				h.m.lookup(ps.ID).current().noteReadFailure(core.ErrOriginalLost)
+				if _, _, err := h.m.ReplaceLostOriginal(t.Context(), ps.ID, core.SourceRevision(ps), 12*time.Second, false, func(*core.PlaySession) float64 {
+					return 1
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "conversion":
+				h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionTranscode})
+			}
+			if live, _ := h.m.Session(ps.ID); live == nil || live.SourceRedirected || !live.SourceRedirectAbandoned || live.MediaDelivered() {
+				t.Fatalf("abandoned redirect counted as delivery: %+v", live)
+			}
+			if h.m.ConfirmMediaRedirect(ps.ID, 15*time.Second, "playing") {
+				t.Fatal("late timeline confirmed an abandoned redirect")
+			}
+		})
+	}
+}
+
+func TestConfirmedRedirectSurvivesEdgeFailure(t *testing.T) {
+	t.Parallel()
+	link := core.DirectSourceLink{URL: providerURL, Provider: "TorBox", Edge: "nexus-001.example"}
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, _ *Options) {
+		h.testEngine.(*deliveryEngine).link = &link
+	})
+	ps := h.prepare(owner, movieKey, "c1")
+	if _, ok := h.m.MediaRedirect(t.Context(), ps.ID, true, false, "bytes=0-"); !ok {
+		t.Fatal("initial request did not redirect")
+	}
+	if !h.m.ConfirmMediaRedirect(ps.ID, 5*time.Second, "playing") {
+		t.Fatal("advancing report did not confirm delivery")
+	}
+	// A refreshed URL can name a different edge without starting a new play.
+	link.URL, link.Edge = "https://media.example/file", ""
+	if next, ok := h.m.MediaRedirect(t.Context(), ps.ID, true, false, "bytes=4096-"); !ok || next.URL != link.URL {
+		t.Fatalf("next range did not redirect to the new edge: %+v", next)
+	}
+	if !h.m.RedirectFailed(ps.ID) {
+		t.Fatal("failure on the new edge did not trigger relay")
+	}
+	if live, _ := h.m.Session(ps.ID); live == nil || !live.MediaDelivered() || live.BytesServed != 0 {
+		t.Fatalf("edge failure lost confirmed delivery: %+v", live)
 	}
 }

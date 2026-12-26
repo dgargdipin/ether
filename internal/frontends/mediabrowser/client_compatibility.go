@@ -1,7 +1,7 @@
 package mediabrowser
 
 import (
-	"context"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -19,6 +20,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	kitsort "github.com/braedonsaunders/ether/internal/frontend/kit/sort"
 )
+
+const maxClientLogUploads = 4
 
 func (i *instance) clientCompatibilityRoutes() error {
 	for _, entry := range []struct {
@@ -37,6 +40,7 @@ func (i *instance) clientCompatibilityRoutes() error {
 		{"/Localization/Options", i.emptyOptionalArray},
 		{"/Localization/Cultures", i.cultures},
 		{"/System/WakeOnLanInfo", i.emptyOptionalArray},
+		{"/System/Configuration/Encoding", i.encodingOptions},
 		{"/Users/{userId}/HomeSections", i.homeSections},
 		{"/Artists", i.artists(false)}, {"/Artists/AlbumArtists", i.artists(true)},
 		{"/Artists/{name}", i.artistByName},
@@ -53,9 +57,6 @@ func (i *instance) clientCompatibilityRoutes() error {
 		}
 	}
 	if i.protocol == "jellyfin" {
-		if err := i.router.Handle("GET", "/System/Configuration/Encoding", http.HandlerFunc(i.encodingOptions)); err != nil {
-			return err
-		}
 		if err := i.router.Handle("POST", "/ClientLog/Document", http.HandlerFunc(i.clientLogDocument)); err != nil {
 			return err
 		}
@@ -85,7 +86,7 @@ func (i *instance) clientCompatibilityRoutes() error {
 	return i.router.Handle(http.MethodPost, "/Videos/ActiveEncodings/Delete", http.HandlerFunc(i.stopEncoding))
 }
 
-// encodingOptions exposes Jellyfin's encoding configuration contract with
+// encodingOptions exposes the media browsers' encoding configuration with
 // software defaults. Ether manages its encoders through its own settings.
 func (i *instance) encodingOptions(w http.ResponseWriter, r *http.Request) {
 	if v, _, err := i.viewer(r); err != nil || v == nil {
@@ -138,9 +139,8 @@ func (i *instance) encodingOptions(w http.ResponseWriter, r *http.Request) {
 
 // clientLogDocument accepts a client log upload the way Jellyfin 10.10
 // does: authenticated, at most 1,000,000 bytes, answered with the stored
-// file name. Ether keeps no client logs, so the body is drained and
-// discarded; the name follows Jellyfin's client-log naming so clients
-// that surface it show something sensible.
+// file name. The host keeps the most recent uploads; one it cannot keep is
+// still accepted, so a full disk never makes a client retry.
 func (i *instance) clientLogDocument(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
@@ -152,15 +152,32 @@ func (i *instance) clientLogDocument(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Payload must be less than 1,000,000 bytes", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, maxClientLogDocument)); err != nil {
+	// Only a few uploads are held in memory at once; the rest are drained.
+	keep := i.clientLogUploads.Add(1) <= maxClientLogUploads && i.host.KeepClientLog != nil
+	defer i.clientLogUploads.Add(-1)
+	var body bytes.Buffer
+	var dst io.Writer = &body
+	if !keep {
+		dst = io.Discard
+	}
+	if _, err := io.Copy(dst, http.MaxBytesReader(w, r.Body, maxClientLogDocument)); err != nil {
 		http.Error(w, "Payload must be less than 1,000,000 bytes", http.StatusRequestEntityTooLarge)
 		return
 	}
-	client := device(r).Client
+	dev := device(r)
+	client := dev.Client
 	if client == "" {
 		client = "unknown-client"
 	}
 	name := "clientlog-" + clientLogNamePart(client) + "-" + time.Now().UTC().Format("20060102150405") + ".log"
+	if keep {
+		stored, err := i.host.KeepClientLog(r.Context(), frontend.ClientLog{
+			Name: name, Client: client, Version: dev.Version, Viewer: v.Username, Body: body.Bytes(),
+		})
+		if err == nil {
+			name = stored
+		}
+	}
 	jsonReply(w, map[string]any{"FileName": name})
 }
 
@@ -194,14 +211,12 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shelf, personal := i.personalFacetShelf(r, v)
-	// A cold aggregate or unavailable index must not hold a library page.
-	// All five indexed lookups share one small request budget.
-	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
-	defer cancel()
-	// Read each facet independently: an absent optional facet must not hide
-	// the filters that are available. Production implements the indexed reader;
-	// embedded hosts can still supply their bounded Facets implementation.
-	read := func(kind string) []frontend.FacetValue {
+	// Every facet is read in full on the request's own context: a filter
+	// list is never cut short by a timer. A facet the view does not offer
+	// (not found, not available) is an empty list; any other failure fails
+	// the reply instead of answering a list with categories missing.
+	ctx := r.Context()
+	read := func(kind string) ([]frontend.FacetValue, error) {
 		var values []frontend.FacetValue
 		var err error
 		if personal {
@@ -211,13 +226,30 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		} else {
 			values, err = i.host.Experience.Facets(ctx, v, device(r), facetView(r), kind)
 		}
-		if err != nil {
-			i.logFacetFailure(kind, err)
-			return nil
+		if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrNotAvailable) {
+			return nil, nil
 		}
-		return values
+		return values, err
 	}
-	genres, studios := read("genre"), read("studio")
+	// The five facets are independent reads; run them together.
+	kinds := [...]string{"genre", "studio", "tag", "contentRating", "year"}
+	var values [len(kinds)][]frontend.FacetValue
+	var errs [len(kinds)]error
+	var reads sync.WaitGroup
+	for idx, kind := range kinds {
+		reads.Go(func() {
+			values[idx], errs[idx] = read(kind)
+		})
+	}
+	reads.Wait()
+	for idx, err := range errs {
+		if err != nil {
+			i.logFacetFailure(kinds[idx], err)
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+	}
+	genres, studios := values[0], values[1]
 	genreNames, studioNames, tags, ratings := []string{}, []string{}, []string{}, []string{}
 	genreItems, studioItems := []any{}, []any{}
 	for _, value := range genres {
@@ -228,14 +260,14 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		studioNames = append(studioNames, value.Title)
 		studioItems = append(studioItems, map[string]any{"Name": value.Title, "Id": value.ID})
 	}
-	for _, value := range read("tag") {
+	for _, value := range values[2] {
 		tags = append(tags, value.Title)
 	}
-	for _, value := range read("contentRating") {
+	for _, value := range values[3] {
 		ratings = append(ratings, contentrating.Prefixed(value.Title))
 	}
 	years := []int{}
-	for _, value := range read("year") {
+	for _, value := range values[4] {
 		if n, err := strconv.Atoi(value.Title); err == nil {
 			years = append(years, n)
 		}
@@ -267,7 +299,7 @@ func (i *instance) upcomingEpisodes(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(frontend.WithLocalResponse(r.Context()))
 	q.Sort, _ = kitsort.Order("PremiereDate")
 	q.Desc = false
-	now := time.Now().UTC().Truncate(24 * time.Hour)
+	now := i.host.BrowseClock().UTC().Truncate(24 * time.Hour)
 	q.Filter.ReleasedFilters = []frontend.DateFilter{{Op: ">=", Unix: now.AddDate(0, 0, -1).Unix()}}
 	if len(route.Query(r.URL.Query(), "Limit")) == 0 || q.Limit <= 0 {
 		q.Limit = upcomingEpisodesMax
@@ -320,7 +352,7 @@ func (i *instance) upcomingEpisodes(w http.ResponseWriter, r *http.Request) {
 const upcomingEpisodesMax = 100
 
 func (i *instance) additionalParts(w http.ResponseWriter, r *http.Request) {
-	if _, ok := i.authorizedItem(w, r); !ok {
+	if _, ok := i.authorizedItemRequest(w, r, true); !ok {
 		return
 	}
 	// Ether sources are complete editions, with no stacked additional files.
@@ -530,7 +562,7 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 		items = append(items, section)
 	}
 	if i.hasDesignerHome() {
-		shelves := i.loadedPersonalShelves(r.Context(), v, device(r))
+		shelves := i.layoutPersonalShelves(r.Context(), v, device(r))
 		for _, shelf := range shelves {
 			switch shelf.row.Purpose {
 			case frontend.RowContinue:
@@ -697,7 +729,7 @@ func (i *instance) userItemData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.resolveItemKey(r, v, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -856,18 +888,8 @@ func (i *instance) lookupCachedTheme(r *http.Request, viewer *frontend.Viewer, p
 }
 
 func (i *instance) resolveThemeKey(r *http.Request, viewer *frontend.Viewer, rawID string) (frontend.RatingKey, bool) {
-	key, err := ids.ParseRatingKeyGUID(rawID)
-	if err == nil && key > 0 {
-		return key, true
-	}
-	if i.host.VersionHandles != nil {
-		if scope, e := i.versionScope(r, viewer); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, rawID); e == nil && target.Item > 0 {
-				return target.Item, true
-			}
-		}
-	}
-	return 0, false
+	key, err := i.resolveItemKey(r, viewer, rawID)
+	return key, err == nil && key > 0
 }
 
 func (i *instance) authorizedTheme(w http.ResponseWriter, r *http.Request) (frontend.ItemDetail, *frontend.Viewer, bool) {

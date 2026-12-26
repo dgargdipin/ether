@@ -40,7 +40,8 @@ type PosterRequest struct {
 	Posters  []string `json:"posters,omitempty"`  // member poster paths (up to 6 used)
 	// Backdrops are member backdrop paths (the first that loads is used).
 	Backdrops []string `json:"backdrops,omitempty"`
-	Width     int      `json:"width"` // output width; height is 1.5×
+	Width     int      `json:"width"`            // output width; height is 1.5× unless Square is true
+	Square    bool     `json:"square,omitempty"` // 1:1 canvas with centred typography for music art
 }
 
 // ImageSource loads TMDB images; *Images satisfies it.
@@ -229,6 +230,9 @@ func (r *Renderer) render(ctx context.Context, req PosterRequest) (data []byte, 
 func Compose(req PosterRequest, posters, backdrops []image.Image) *image.RGBA {
 	w := clampWidth(req.Width)
 	h := w * 3 / 2
+	if req.Square {
+		h = w
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 
 	accent, ok := parseHex(req.Accent)
@@ -290,7 +294,7 @@ func Compose(req PosterRequest, posters, backdrops []image.Image) *image.RGBA {
 		drawRings(dst, shade(accent, 1.25))
 		textTop = 0.38
 	}
-	drawTitleBlock(dst, req.Title, req.Subtitle, accent, textTop)
+	drawTitleBlock(dst, req.Title, req.Subtitle, accent, textTop, req.Square && mode == "type")
 	return dst
 }
 
@@ -469,8 +473,9 @@ func face(f *opentype.Font, size float64) font.Face {
 }
 
 // drawTitleBlock sets the subtitle, an accent rule and the title (wrapped
-// to at most three lines, sized to fit) in the lower part of the poster.
-func drawTitleBlock(dst *image.RGBA, title, subtitle string, accent color.RGBA, top float64) {
+// to at most three lines, sized to fit) in the lower part of the poster,
+// or centred vertically when centered is true (square music placeholders).
+func drawTitleBlock(dst *image.RGBA, title, subtitle string, accent color.RGBA, top float64, centered bool) {
 	bold, med, err := fonts()
 	if err != nil {
 		return
@@ -478,6 +483,10 @@ func drawTitleBlock(dst *image.RGBA, title, subtitle string, accent color.RGBA, 
 	b := dst.Bounds()
 	w, h := float64(b.Dx()), float64(b.Dy())
 	maxW := w * 0.86
+	if centered {
+		// Keep wrapped lines safely inside both square tiles and circular artist crops.
+		maxW = w * 0.82
+	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = "Collection"
@@ -506,14 +515,26 @@ func drawTitleBlock(dst *image.RGBA, title, subtitle string, accent color.RGBA, 
 	blockH := lineH * float64(len(lines))
 	subSize := math.Max(10, w*0.032)
 	gapSub := subSize * 1.6
-	bottomPad := h * 0.075
-	y := h - bottomPad - blockH
-	minY := h * top
-	if subtitle != "" {
-		minY += gapSub
-	}
-	if y < minY {
-		y = minY
+	var y float64
+	if centered {
+		topExtra := 0.0
+		if subtitle != "" {
+			topExtra = gapSub + subSize*0.5
+		}
+		y = (h-(blockH+topExtra))/2 + topExtra
+		if minY := topExtra + h*0.08; y < minY {
+			y = minY
+		}
+	} else {
+		bottomPad := h * 0.075
+		y = h - bottomPad - blockH
+		minY := h * top
+		if subtitle != "" {
+			minY += gapSub
+		}
+		if y < minY {
+			y = minY
+		}
 	}
 	if subtitle != "" {
 		sf := face(med, subSize)
@@ -705,5 +726,5 @@ func lerp(a, b color.RGBA, t float64) color.RGBA {
 
 // String describes a request (logs).
 func (r PosterRequest) String() string {
-	return fmt.Sprintf("%q mode=%s posters=%d backdrops=%d w=%d", r.Title, r.Mode, len(r.Posters), len(r.Backdrops), r.Width)
+	return fmt.Sprintf("%q mode=%s posters=%d backdrops=%d w=%d square=%t", r.Title, r.Mode, len(r.Posters), len(r.Backdrops), r.Width, r.Square)
 }

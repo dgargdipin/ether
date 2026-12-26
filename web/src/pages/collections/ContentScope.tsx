@@ -57,8 +57,13 @@ export function ContentScopePicker({
       value={selected}
       options={[{ value: "all", label: t("All") }, ...libraries]}
       onChange={(next) => {
+        // A template's "movie" or "show" scope has no chip when Movies and TV
+        // Shows are catalogue libraries, so it could not be turned off.
+        const shown = next.filter(
+          (v) => v === "all" || libraries.some((library) => library.value === v),
+        );
         const contentScope =
-          next.length === 0 || next.at(-1) === "all" ? ["all"] : next.filter((v) => v !== "all");
+          shown.length === 0 || shown.at(-1) === "all" ? ["all"] : shown.filter((v) => v !== "all");
         const types = new Set(
           libraries
             .filter((library) => contentScope.includes(library.value))

@@ -10,6 +10,10 @@ import (
 )
 
 func personalItemError(w http.ResponseWriter, err error) {
+	if errors.Is(err, frontend.ErrForbidden) {
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
 	if errors.Is(err, frontend.ErrNotFound) {
 		notFound(w)
 		return

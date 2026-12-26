@@ -2,35 +2,55 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
-type personMetaEntry struct {
-	meta core.PersonMetadata
-	at   time.Time
+func init() {
+	store.Register("catalog_person_profiles", 1, `CREATE TABLE catalog_person_profiles (
+		person_tmdb BIGINT PRIMARY KEY, known_for TEXT NOT NULL, biography TEXT NOT NULL,
+		birthday TEXT NOT NULL, fetched_at BIGINT NOT NULL
+	);`)
 }
 
-func (c *Catalog) savePersonMetadata(personID int64, p *tmdb.Person) {
+func (c *Catalog) savePersonMetadata(ctx context.Context, personID int64, p *tmdb.Person) {
 	if personID <= 0 || p == nil {
 		return
 	}
-	meta := core.PersonMetadata{
-		KnownFor:  strings.TrimSpace(p.KnownForDepartment),
-		Biography: strings.TrimSpace(p.Biography),
-		Birthday:  strings.TrimSpace(p.Birthday),
+	ctx, release := withoutProviderBudget(ctx)
+	defer release()
+	_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_person_profiles(person_tmdb,known_for,biography,birthday,fetched_at)
+		VALUES(?,?,?,?,?) ON CONFLICT(person_tmdb) DO UPDATE SET known_for=excluded.known_for,
+		biography=excluded.biography,birthday=excluded.birthday,fetched_at=excluded.fetched_at`,
+		personID, strings.TrimSpace(p.KnownForDepartment), strings.TrimSpace(p.Biography),
+		strings.TrimSpace(p.Birthday), c.now().Unix())
+	if err != nil && ctx.Err() == nil {
+		c.log.Debug("catalog: save person profile", "err", err)
 	}
-	now := c.now()
-	c.personMu.Lock()
-	if c.personMeta == nil || len(c.personMeta) >= 2048 {
-		c.personMeta = map[int64]personMetaEntry{}
+}
+
+func (c *Catalog) invalidateChangedPeople(ctx context.Context, ids []int64) (refreshResult, error) {
+	result := make(refreshResult, len(ids))
+	for chunk := range store.Chunks(ids, 500) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if _, err := c.db.ExecContext(ctx, `UPDATE catalog_person_profiles SET fetched_at=0 WHERE person_tmdb IN (`+placeholders(len(args))+`) AND fetched_at<>0`, args...); err != nil {
+			return result, err
+		}
+		for _, id := range chunk {
+			result[id] = refreshProcessed
+		}
 	}
-	c.personMeta[personID] = personMetaEntry{meta: meta, at: now}
-	c.personMu.Unlock()
+	return result, nil
 }
 
 // PersonMetadata returns cached provider profile metadata for a person and,
@@ -40,15 +60,14 @@ func (c *Catalog) PersonMetadata(ctx context.Context, personID int64, prefetch b
 	if personID <= 0 {
 		return core.PersonMetadata{}
 	}
-	now := c.now()
-	c.personMu.Lock()
-	entry, ok := c.personMeta[personID]
-	fresh := ok && now.Sub(entry.at) < 24*time.Hour
-	c.personMu.Unlock()
-	if !fresh && !prefetch {
+	var meta core.PersonMetadata
+	var fetched int64
+	err := c.db.QueryRowContext(ctx, `SELECT known_for,biography,birthday,fetched_at FROM catalog_person_profiles WHERE person_tmdb=?`,
+		personID).Scan(&meta.KnownFor, &meta.Biography, &meta.Birthday, &fetched)
+	if !prefetch && (errors.Is(err, sql.ErrNoRows) || err == nil && c.now().Sub(time.Unix(fetched, 0)) >= 30*24*time.Hour) {
 		c.ensurePersonMetadata(ctx, personID)
 	}
-	return entry.meta
+	return meta
 }
 
 func (c *Catalog) ensurePersonMetadata(ctx context.Context, personID int64) {
@@ -65,7 +84,7 @@ func (c *Catalog) ensurePersonMetadata(ctx context.Context, personID int64) {
 		defer cancel()
 		p, err := pd.PersonDetails(bctx, personID)
 		if err == nil && p != nil {
-			c.savePersonMetadata(personID, p)
+			c.savePersonMetadata(hctx, personID, p)
 		}
 		return nil
 	})

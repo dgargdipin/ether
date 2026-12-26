@@ -348,3 +348,53 @@ func BenchmarkHedgeStalledTTFB(b *testing.B) {
 		})
 	}
 }
+
+// The blocking head may use the last free connection on its own account.
+// A normal cold hedge would wait past the caller's deadline in this fixture.
+func TestHedgeWindowHeadUsesLastFreeConnection(t *testing.T) {
+	const id = "head@fixture"
+	want := randData(17, 80_000)
+	server := nntptest.Start(t, nntptest.Options{MaxConns: 2})
+	addSeg(t, server, id, want)
+	var first atomic.Bool
+	started := make(chan struct{})
+	server.SetFault(func(cmd, arg string) nntptest.Fault {
+		if cmd == "BODY" && arg == id && first.CompareAndSwap(false, true) {
+			close(started)
+			return nntptest.Fault{BodyDelay: 20 * time.Second}
+		}
+		return nntptest.Fault{}
+	})
+	f := newFetcher(t, []config.UsenetProvider{server.Provider("fixture", 2)}, Options{IdleReadTimeout: 15 * time.Second})
+	fastHedge(f, 100*time.Millisecond)
+	f.live.policy.cold = 10 * time.Second
+
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var full atomic.Bool
+	ctx = core.WithUsenetWindowHead(ctx, full.Load)
+	set := make(chan struct{})
+	go func() {
+		defer close(set)
+		select {
+		case <-started:
+			full.Store(true)
+		case <-ctx.Done():
+		}
+	}()
+	got, err := f.Body(ctx, id, nil, core.PriorityLive)
+	<-set
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("hedged read: len=%d err=%v", len(got), err)
+	}
+	if requests := server.BodyRequests(id); requests != 2 {
+		t.Fatalf("BODY requests = %d, want primary and hedge", requests)
+	}
+	if max := server.Stats().MaxActive; max != 2 {
+		t.Fatalf("peak connections = %d, want 2", max)
+	}
+	if st := statsFor(f, "fixture"); st.Hedges != 1 || st.HedgeWins != 1 {
+		t.Fatalf("hedge counters: %+v", st)
+	}
+	waitServerActive(t, server, 1)
+}

@@ -195,6 +195,17 @@ func RequiredProfileLanguage(profile core.QualityProfile) string {
 	return ""
 }
 
+// AppendUnverifiedProfileLanguage adds the profile's required audio language
+// when the release does not declare it and the rules do not already require
+// a probe to confirm it.
+func AppendUnverifiedProfileLanguage(required []string, profile core.QualityProfile, info core.ReleaseInfo, title *core.Title) []string {
+	lang := RequiredProfileLanguage(profile)
+	if lang != "" && !slices.Contains(required, lang) && !DeclaresConcreteLanguage(info, lang, title) {
+		return append(required, lang)
+	}
+	return required
+}
+
 // DeclaresConcreteLanguage reports whether a release declares want as one of
 // its audio languages. Dual and Multi name no language. A release with no
 // language tags is taken to carry the title's original language.

@@ -344,7 +344,7 @@ The matrix compares method and normalized path in Ether’s mounted Silo adapter
 | --- | --- | --- | --- |
 | `GET /api/v2/home/capabilities` | Implemented | Read home capabilities |  |
 | `DELETE /api/v2/home/dismissals/{surface}/{item_id}` | Missing | Undismiss home item |  |
-| `PUT /api/v2/home/dismissals/{surface}/{item_id}` | Missing | Dismiss home item |  |
+| `PUT /api/v2/home/dismissals/{surface}/{item_id}` | Partial | Dismiss home item | Removes the movie or the episode's show from Continue Watching and Next Up through the viewer's continue-watching removal; resume state is kept. A card another device has played past removes nothing. |
 | `GET /api/v2/home/layout` | Partial | Read home layout | Uses Ether Home layout and shared viewer row visibility. |
 | `GET /api/v2/home/sections` | Partial | List home sections | Populated Home rows from Ether’s layout, including shared viewer visibility. |
 | `GET /api/v2/home/sections/{id}/items` | Implemented | Read home section items |  |

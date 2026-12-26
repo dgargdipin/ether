@@ -15,7 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 const (
@@ -32,12 +34,15 @@ const (
 	// MaxFetchManyBytes caps the aggregate raw response body bytes buffered across
 	// all items in one http.fetchMany call so a batch cannot exhaust host or guest
 	// memory. Each individual response remains bounded by MaxFetchBytes as well.
-	MaxFetchManyBytes = MaxFetchBytes
+	MaxFetchManyBytes      = MaxFetchBytes
+	maxSourceNZBsPerPlugin = 2
+	maxSourceNZBsGlobal    = 4
 )
 
 // fetchHostLimiter bounds in-flight HTTP fetch requests per normalized origin
 // (scheme://host:port). Idle origin entries are dropped once their last holder
-// or waiter leaves.
+// or waiter leaves. Keep's work and a plugin's jobs and syncs leave one slot free
+// and never queue ahead of a viewer.
 type fetchHostLimiter struct {
 	limit int
 	mu    sync.Mutex
@@ -45,8 +50,10 @@ type fetchHostLimiter struct {
 }
 
 type fetchHostGate struct {
-	sem  chan struct{}
-	refs int
+	sem     chan struct{}
+	refs    int
+	viewers int
+	changed chan struct{}
 }
 
 func newFetchHostLimiter(limit int) *fetchHostLimiter {
@@ -66,6 +73,10 @@ func (l *fetchHostLimiter) Acquire(ctx context.Context, rawURL string) (func(), 
 	if key == "" {
 		return func() {}, nil
 	}
+	return l.acquireKey(ctx, key)
+}
+
+func (l *fetchHostLimiter) acquireKey(ctx context.Context, key string) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -79,30 +90,76 @@ func (l *fetchHostLimiter) Acquire(ctx context.Context, rawURL string) (func(), 
 		l.hosts[key] = g
 	}
 	g.refs++
+	keep := core.KeepWork(ctx)
+	// With a single slot a job has none to leave free and takes its turn.
+	yields := keep || l.limit > 1 && wasm.IsBackgroundCall(ctx)
+	if !yields {
+		g.viewers++
+	}
 	l.mu.Unlock()
 
+	notify := func() {
+		if g.changed != nil {
+			close(g.changed)
+			g.changed = nil
+		}
+	}
 	deref := func() {
-		l.mu.Lock()
 		g.refs--
-		if g.refs == 0 && l.hosts[key] == g {
+		if g.refs == 0 {
 			delete(l.hosts, key)
 		}
-		l.mu.Unlock()
 	}
-
-	select {
-	case g.sem <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-g.sem
-				deref()
-			})
-		}, nil
-	case <-ctx.Done():
+	release := sync.OnceFunc(func() {
+		l.mu.Lock()
+		<-g.sem
 		deref()
-		return nil, ctx.Err()
+		notify()
+		l.mu.Unlock()
+	})
+	if !yields {
+		select {
+		case g.sem <- struct{}{}:
+		case <-ctx.Done():
+			l.mu.Lock()
+			g.viewers--
+			deref()
+			notify()
+			l.mu.Unlock()
+			return nil, ctx.Err()
+		}
+		l.mu.Lock()
+		g.viewers--
+		notify()
+		l.mu.Unlock()
+		return release, nil
 	}
+	// Never queue ahead of a viewer on the shared semaphore.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limit <= 1 {
+		// The only slot is kept for a viewer, so Keep has none to wait for.
+		deref()
+		return nil, core.ErrWaitingForSlot
+	}
+	for g.viewers > 0 || len(g.sem) >= l.limit-1 {
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		l.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		l.mu.Lock()
+		if ctx.Err() != nil {
+			deref()
+			return nil, ctx.Err()
+		}
+	}
+	g.sem <- struct{}{}
+	return release, nil
 }
 
 func fetchHostKey(rawURL string) string {
@@ -427,6 +484,54 @@ func (h *host) fetchOne(
 	return out, nil
 }
 
+// DownloadSourceNZB downloads a document named by a source plugin's route.
+// It uses the host fetch transport and current network grants, with the
+// caller's NZB size limit and a deadline separate from the plugin route.
+// prepare runs under the same concurrency limits as the download.
+func (m *Manager) DownloadSourceNZB(ctx context.Context, pluginID, rawURL string, maxBytes int64, prepare func([]byte) ([]byte, error)) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, maxHostHTTPFetchTimeout)
+	defer cancel()
+	releasePlugin, err := m.sourceNZBPlugins.acquireKey(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	defer releasePlugin()
+	select {
+	case m.sourceNZBGlobal <- struct{}{}:
+		defer func() { <-m.sourceNZBGlobal }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	ctx = safefetch.WithoutMediaURLPolicy(ctx)
+	ctx = safefetch.WithTrustedOriginFor(ctx, "", rawURL)
+	ctx = safefetch.WithTrustedHosts(ctx, nil)
+	h := &host{m: m, plugin: pluginID}
+	req := FetchRequest{URL: rawURL}
+	resp, err := h.openFetchWithOptions(ctx, req, fetchOptions{applyHostLimit: true, requireManifestNetwork: true})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: NZB download returned HTTP %d", ErrFetchFailed, resp.StatusCode)
+	}
+	body, totalRead, err := func() ([]byte, int64, error) {
+		defer resp.Body.Close() //nolint:errcheck
+		return readFetchBody(resp.Body, maxBytes, nil)
+	}()
+	h.noteFetchTraffic(req, totalRead)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: could not read the NZB download", ErrFetchFailed)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return prepare(body)
+}
+
 // HTTPFetchMany runs up to MaxFetchManyRequests outbound HTTP calls concurrently
 // on the host (bounded to MaxFetchManyConcurrency in-flight calls per batch and
 // DefaultMaxFetchPerHost concurrent fetches per origin across the manager).
@@ -457,13 +562,14 @@ func FetchManyResultWire(results []FetchManyResult) []map[string]any {
 }
 
 type wireFetchRequest struct {
-	Method                string            `json:"method"`
-	URL                   string            `json:"url"`
-	Headers               map[string]string `json:"headers"`
-	Body                  string            `json:"body"`
-	BodyBase64            string            `json:"bodyBase64"`
-	TimeoutMS             int64             `json:"timeoutMs"`
-	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect"`
+	HTTPBasicAuth         *core.HTTPBasicAuth `json:"httpBasicAuth"`
+	Method                string              `json:"method"`
+	URL                   string              `json:"url"`
+	Headers               map[string]string   `json:"headers"`
+	Body                  string              `json:"body"`
+	BodyBase64            string              `json:"bodyBase64"`
+	TimeoutMS             int64               `json:"timeoutMs"`
+	KeepHeadersOnRedirect []string            `json:"keepHeadersOnRedirect"`
 }
 
 func (w wireFetchRequest) toFetchRequest() (FetchRequest, *wasm.Fault) {
@@ -480,6 +586,7 @@ func (w wireFetchRequest) toFetchRequest() (FetchRequest, *wasm.Fault) {
 		body = decoded
 	}
 	return FetchRequest{
+		HTTPBasicAuth:         w.HTTPBasicAuth,
 		Method:                method,
 		URL:                   w.URL,
 		Headers:               w.Headers,

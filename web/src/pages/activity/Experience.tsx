@@ -163,7 +163,7 @@ export function Experience() {
 
           <div className="space-y-2 [&_th]:py-2 [&_th]:leading-tight [&_th]:whitespace-normal [&_th]:hyphens-auto [&_th]:wrap-normal [&_th_button]:[text-align:inherit] [&_th_button_svg]:shrink-0 [&_td]:hyphens-auto [&_td]:wrap-normal lg:[&_th]:px-2 lg:[&_td]:px-2">
             <ActivitySearch
-              className="w-full max-w-72"
+              className="w-full sm:max-w-72"
               label={t("Search viewers")}
               placeholder={t("Find a viewer…")}
             />
@@ -179,6 +179,7 @@ export function Experience() {
                 {
                   key: "viewer",
                   header: t("Viewer"),
+                  mobileRole: "primary",
                   sortValue: (r) => r.username.toLowerCase(),
                   cell: (r) => (
                     <>
@@ -192,6 +193,7 @@ export function Experience() {
                 {
                   key: "start",
                   header: t("Start time"),
+                  mobileRole: "meta",
                   align: "right",
                   sortValue: (r) => r.metrics.startMedianMs ?? -1,
                   cell: (r) => (
@@ -204,6 +206,7 @@ export function Experience() {
                 {
                   key: "buffering",
                   header: t("Stalls"),
+                  mobileRole: "meta",
                   align: "right",
                   sortValue: (r) => r.metrics.bufferEventsPerHour ?? -1,
                   cell: (r) => (
@@ -216,6 +219,7 @@ export function Experience() {
                 {
                   key: "failed",
                   header: t("Failed starts"),
+                  mobileRole: "meta",
                   align: "right",
                   sortValue: (r) => (startupOutcomes(r.metrics) ? r.metrics.failedStarts : -1),
                   cell: (r) => (
@@ -228,6 +232,7 @@ export function Experience() {
                 {
                   key: "direct",
                   header: t("Direct play"),
+                  mobileRole: "meta",
                   align: "right",
                   sortValue: (r) => directShare(r.metrics) ?? -1,
                   cell: (r) => <span className="tabular-nums">{pct(directShare(r.metrics))}</span>,
@@ -235,6 +240,7 @@ export function Experience() {
                 {
                   key: "bitrate",
                   header: t("Avg bitrate"),
+                  mobileRole: "meta",
                   align: "right",
                   sortValue: (r) => r.metrics.deliveredKbps ?? -1,
                   cell: (r) => (
@@ -244,11 +250,12 @@ export function Experience() {
                 {
                   key: "device",
                   header: t("Most-used device"),
+                  mobileRole: "meta",
                   sortValue: (r) => r.metrics.topDevice?.name.toLowerCase() ?? "",
                   cell: (r) =>
                     r.metrics.topDevice ? (
                       <>
-                        <p className="max-w-48 text-fg">{r.metrics.topDevice.name}</p>
+                        <p className="md:max-w-48 text-fg">{r.metrics.topDevice.name}</p>
                         <p className="text-xs text-fg-muted">
                           {tn(r.metrics.topDevice.plays, "{count} play", "{count} plays")}
                         </p>
@@ -260,6 +267,7 @@ export function Experience() {
                 {
                   key: "hours",
                   header: t("Hours watched"),
+                  mobileRole: "meta",
                   align: "right",
                   sortValue: (r) => r.metrics.watchedMs,
                   cell: (r) => (

@@ -15,13 +15,20 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
-type collectionGridPolicy struct{ key core.RatingKey }
+type collectionGridPolicy struct {
+	testListingDefaults
+	key core.RatingKey
+}
 
 func (collectionGridPolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized
 }
 
 func (p collectionGridPolicy) Allowed(_ *core.User, t *core.Title) bool { return t.Key != p.key }
+
+func (p collectionGridPolicy) BrowseExcludedKeys(context.Context, *core.User) ([]core.RatingKey, error) {
+	return []core.RatingKey{p.key}, nil
+}
 
 type collectionGridSource struct {
 	core.Collections
@@ -109,6 +116,15 @@ func TestCollectionGridPagingInvariant(t *testing.T) {
 		t.Fatalf("alias shifted: %+v", alias)
 	}
 	f.srv.setTestPolicy(collectionGridPolicy{key: core.MovieKey(40020)})
+	firstRestricted := get(path, 0, 2)
+	if firstRestricted.TotalSize == nil || *firstRestricted.TotalSize != len(expected)-1 || firstRestricted.Size != 2 {
+		t.Fatalf("restriction outside the window did not reduce the total: %+v", firstRestricted)
+	}
+	removed := slices.Index(expected, core.MovieKey(40020).String())
+	continued := get(path, removed, 2)
+	if continued.Size != 2 || continued.Metadata[0].RatingKey != expected[removed+1] {
+		t.Fatalf("restriction did not shift the page boundary: %+v", continued)
+	}
 	restricted := get(path, 0, 100)
 	if restricted.TotalSize == nil || *restricted.TotalSize != len(expected)-1 {
 		t.Fatalf("authorization not applied before count: %+v", restricted)

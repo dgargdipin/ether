@@ -378,10 +378,13 @@ func (a *App) migrateQualityRules(ctx context.Context) error {
 		notes = append(notes, fmt.Sprintf("migrated TV default (%q) to final rule %d", homeTV, len(rules)))
 	}
 
+	migrated := false
 	if err := a.cfg.Update(func(c *config.Config) error {
 		if c.Quality.MigratedRules >= 1 {
+			migrated = false
 			return nil
 		}
+		migrated = true
 		c.Quality.Default = homeMovie
 		c.Quality.DefaultAway = defaultAway
 		c.Quality.Rules = rules
@@ -404,6 +407,9 @@ func (a *App) migrateQualityRules(ctx context.Context) error {
 		return nil
 	}); err != nil {
 		return fmt.Errorf("quality migration: save config: %w", err)
+	}
+	if !migrated {
+		return nil
 	}
 
 	// Clear retired storage fields after the migrated rules are durably saved.

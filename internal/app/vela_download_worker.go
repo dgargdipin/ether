@@ -231,7 +231,7 @@ func (p *velaPreparedDownloads) stagePrepared(ctx context.Context, j *preparedJo
 		*j = next
 		return nil
 	}
-	err = part.ExternalStage(maxBytes, maxBytes, func(path string) error {
+	err = part.ExternalStage(ctx, maxBytes, maxBytes, func(path string) error {
 		var previous time.Time
 		var err error
 		out, err = p.Encoder.ExplicitDownload(ctx, core.DownloadRemuxRequest{InputURL: input, Info: info,

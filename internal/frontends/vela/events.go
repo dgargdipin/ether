@@ -84,6 +84,7 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 
 			case <-playingC:
 				i.pollPlayingRelease(ctx, viewer, device, id, s)
+				i.refreshAttachedSubtitles(ctx, viewer, device, id, s)
 				i.refreshVersionHealth(s)
 
 			case <-trickplayC:

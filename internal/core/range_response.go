@@ -37,6 +37,18 @@ func RangeResponseFrom(ctx context.Context) (RangeResponse, bool) {
 // only suppress provisional reads. Peer authentication is handled separately.
 const DeliveryHopHeader = "X-Ether-Delivery-Hop"
 
+// EncoderPacedHeader reports whether Ether limited the delivery rate of media.
+const EncoderPacedHeader = "X-Ether-Paced"
+
+// SetMediaPaced records the pacing of this transfer before its headers are sent.
+func SetMediaPaced(w http.ResponseWriter, paced bool) {
+	value := "0"
+	if paced {
+		value = "1"
+	}
+	w.Header().Set(EncoderPacedHeader, value)
+}
+
 type downloadRangeKey struct{}
 
 // WithDownloadRange binds a transfer to the source's actual byte coordinates.

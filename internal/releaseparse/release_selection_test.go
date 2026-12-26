@@ -53,6 +53,23 @@ func TestSubtitleLanguageTagsAreNotAudio(t *testing.T) {
 	}
 }
 
+func TestJoinedSceneAudioTags(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"Permafrost.2026.iTA-SWE.WEBDL.2160p.HEVC.HDR.x265-CYBER", "swedish"},
+		{"Permafrost.2026.1080p.WEB-DL.SWE-GER-ENG.H264-GRP", "english"},
+	} {
+		if got := Parse(tc.name).Languages; !slices.Contains(got, tc.want) {
+			t.Errorf("%s: languages %v, want %s", tc.name, got, tc.want)
+		}
+	}
+	info := Parse("Film.2026.1080p.WEB-DL.VOSTFR.H264-GRP")
+	if !info.OriginalAudioTagged || len(info.Languages) != 0 || !slices.Contains(info.SubtitleLanguages, "french") {
+		t.Errorf("VOSTFR should declare original audio and French subtitles: %+v", info)
+	}
+}
+
 // REMUX counts only as a word: "~ RemuxDoc" is an uploader on a WEB-DL.
 func TestRemuxIsAWord(t *testing.T) {
 	for name, want := range map[string]core.Source{

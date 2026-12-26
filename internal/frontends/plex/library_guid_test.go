@@ -243,6 +243,16 @@ func TestLibraryGUIDIndexedLookupExplain(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?) ON CONFLICT(key) DO NOTHING`, int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999, int64(breakingBad.Key), "show", 1396, "Boundary Bay", 2008); err != nil {
 		t.Fatal(err)
 	}
+	// A server analyses its catalogue. Without that the planner knows no index
+	// from another, and takes any that leads with a column of the query.
+	if _, err := db.Exec(`INSERT INTO catalog_titles(key,type,tmdb_id,tvdb,imdb,title)
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400)
+SELECT CASE i%2 WHEN 0 THEN 1000000000900000 ELSE 2000000000900000 END+i,CASE i%2 WHEN 0 THEN 'movie' ELSE 'show' END,900000+i,700000+i,'tt9'||i,'Title '||i FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`ANALYZE catalog_titles`); err != nil {
+		t.Fatal(err)
+	}
 	pg := plexguid.New(db, plexguid.Options{})
 	defer pg.Close()
 

@@ -1,8 +1,9 @@
 import { getLocale, localized, t } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
-import { Badge, EmptyState, PagedTable } from "@braedonsaunders/appkit-ui";
+import { Badge, EmptyState } from "@braedonsaunders/appkit-ui";
 import { Inbox } from "lucide-react";
 import { Section } from "../../components/layout";
+import { PagedTable } from "../../components/PagedTable";
 import { useRegistry } from "../../lib/extend";
 import { channelName, eventLabel, type Delivery, type NotificationsData } from "./types";
 
@@ -51,12 +52,14 @@ export function Deliveries({ data }: { data: NotificationsData }) {
             {
               key: "created",
               header: t("Queued"),
+              mobileRole: "meta",
               sortValue: (d) => d.created,
               cell: (d) => new Date(d.created * 1000).toLocaleString(getLocale()),
             },
             {
               key: "channel",
               header: t("Channel"),
+              mobileRole: "primary",
               search: name,
               sortValue: name,
               cell: name,
@@ -64,12 +67,14 @@ export function Deliveries({ data }: { data: NotificationsData }) {
             {
               key: "kind",
               header: t("Event"),
+              mobileRole: "meta",
               search: (d) => eventLabel(d.kind ?? "", descriptors),
               cell: (d) => eventLabel(d.kind ?? "", descriptors),
             },
             {
               key: "error",
               header: t("Details"),
+              mobileRole: "meta",
               search: deliveryError,
               cell: (d) =>
                 deliveryError(d) ||
@@ -82,6 +87,7 @@ export function Deliveries({ data }: { data: NotificationsData }) {
             {
               key: "status",
               header: t("Status"),
+              mobileRole: "badge",
               search: (d) => `${d.status} ${statusLabel(d.status)}`,
               sortValue: (d) => d.status,
               cell: (d) => <Badge variant={statusVariant(d.status)}>{statusLabel(d.status)}</Badge>,

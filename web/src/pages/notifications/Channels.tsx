@@ -1,10 +1,12 @@
 import { t } from "../../i18n";
 import { Badge, Button, EmptyState, confirmDialog, toast } from "@braedonsaunders/appkit-ui";
-import { BellRing, Pencil, Plus, Send, Trash2, Workflow } from "lucide-react";
+import { BellRing, Pause, Pencil, Play, Plus, Send, Trash2, Workflow } from "lucide-react";
 import { useState } from "react";
+import { ActionMenu } from "../../components/ActionMenu";
 import { Section } from "../../components/layout";
 import { apiFetch, errorMessage } from "../../lib/api";
 import { flowsApi } from "../../lib/flowsApi";
+import { useMediaQuery } from "../../lib/hooks";
 import { useRegistry } from "../../lib/extend";
 import { BrowserPush } from "./BrowserPush";
 import { ChannelDrawer } from "./ChannelDrawer";
@@ -30,6 +32,7 @@ export function Channels({
   onFlowCreated?: (flowId: string) => void;
 }) {
   const { descriptors } = useRegistry("channelKind", "eventKind");
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [editing, setEditing] = useState<{ channel: Channel; isNew: boolean } | null>(null);
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -148,10 +151,17 @@ export function Channels({
           data.channels.map((c) => {
             const kindDesc = channelKindDescriptor(descriptors, c.kind);
             const canTest = kindDesc?.meta?.sendTest !== false;
+            const toggleEnabled = () =>
+              void run(c.id, async () => {
+                await apiFetch(`/notifications/${c.id}`, {
+                  method: "PUT",
+                  body: JSON.stringify({ ...c, enabled: !c.enabled }),
+                });
+              });
             return (
               <div
                 key={c.id}
-                className="flex flex-wrap items-center justify-between gap-3 px-5 py-4"
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4"
               >
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -170,53 +180,99 @@ export function Channels({
                       : ""}
                   </p>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={busy === c.id}
-                    onClick={() =>
-                      void run(c.id, async () => {
-                        await apiFetch(`/notifications/${c.id}`, {
-                          method: "PUT",
-                          body: JSON.stringify({ ...c, enabled: !c.enabled }),
-                        });
-                      })
-                    }
-                  >
-                    {c.enabled ? t("Pause") : t("Resume")}
-                  </Button>
-                  {canTest ? (
+                {isPhone ? (
+                  <div className="flex items-center gap-2">
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busy === c.id}
-                      onClick={() => void test(c)}
+                      className="max-md:min-h-10"
+                      onClick={() => edit(c)}
                     >
-                      <Send size={14} /> {t("Send test")}
+                      <Pencil size={14} /> {t("Edit")}
                     </Button>
-                  ) : null}
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={busy === c.id || c.events.length === 0}
-                    onClick={() => void customizeAsFlow(c)}
-                  >
-                    <Workflow size={14} /> {t("Customize as Flow")}
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => edit(c)}>
-                    <Pencil size={14} /> {t("Edit")}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy === c.id}
-                    onClick={() => void remove(c)}
-                    aria-label={t("Delete {channel}", { channel: channelName(c, descriptors) })}
-                  >
-                    <Trash2 size={14} />
-                  </Button>
-                </div>
+                    <ActionMenu
+                      variant="outline"
+                      size="icon"
+                      className="size-10"
+                      items={[
+                        {
+                          key: "toggle",
+                          label: c.enabled ? t("Pause") : t("Resume"),
+                          icon: c.enabled ? Pause : Play,
+                          disabled: busy === c.id,
+                          onSelect: toggleEnabled,
+                        },
+                        ...(canTest
+                          ? [
+                              {
+                                key: "test",
+                                label: t("Send test"),
+                                icon: Send,
+                                disabled: busy === c.id,
+                                onSelect: () => void test(c),
+                              },
+                            ]
+                          : []),
+                        {
+                          key: "flow",
+                          label: t("Customize as Flow"),
+                          icon: Workflow,
+                          disabled: busy === c.id || c.events.length === 0,
+                          onSelect: () => void customizeAsFlow(c),
+                        },
+                        {
+                          key: "delete",
+                          label: t("Delete"),
+                          icon: Trash2,
+                          danger: true,
+                          disabled: busy === c.id,
+                          onSelect: () => void remove(c),
+                        },
+                      ]}
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy === c.id}
+                      onClick={toggleEnabled}
+                    >
+                      {c.enabled ? t("Pause") : t("Resume")}
+                    </Button>
+                    {canTest ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy === c.id}
+                        onClick={() => void test(c)}
+                      >
+                        <Send size={14} /> {t("Send test")}
+                      </Button>
+                    ) : null}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy === c.id || c.events.length === 0}
+                      onClick={() => void customizeAsFlow(c)}
+                    >
+                      <Workflow size={14} /> {t("Customize as Flow")}
+                    </Button>
+                    <Button variant="outline" size="sm" onClick={() => edit(c)}>
+                      <Pencil size={14} /> {t("Edit")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy === c.id}
+                      onClick={() => void remove(c)}
+                      aria-label={t("Delete {channel}", { channel: channelName(c, descriptors) })}
+                    >
+                      <Trash2 size={14} />
+                    </Button>
+                  </div>
+                )}
               </div>
             );
           })

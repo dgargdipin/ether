@@ -881,6 +881,67 @@ func TestBrowseNarrowDriverPlanRegression(t *testing.T) {
 	countSQL, countArgs := plan.countSQLAndArgs(isPG)
 
 	if isPG {
+		// The broad enum also has an exclusion, so the unfiltered single-facet
+		// tally fast path cannot choose the sort index for this shelf.
+		broad := BrowseQuery{
+			LibraryID:     libID,
+			Level:         "item",
+			Sort:          "released:desc",
+			Facets:        map[string][]string{"available": {"no"}},
+			ExcludeFacets: map[string][]string{"bucket": {"b000"}},
+			Limit:         10,
+			NoTotal:       true,
+		}
+		rows, err := db.QueryContext(ctx, `SELECT i.item_ref FROM plugin_items i
+			WHERE i.library_id = ? AND i.level = 'item'
+			AND EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref=i.item_ref AND f.field='available' AND f.v_text='no')
+			AND NOT EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref=i.item_ref AND f.field='bucket' AND f.v_text='b000')
+			ORDER BY i.released DESC, i.item_ref ASC LIMIT 20`, int64(libID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []core.ItemRef
+		for rows.Next() {
+			var ref core.ItemRef
+			if err := rows.Scan(&ref); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			want = append(want, ref)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(want) != 20 {
+			t.Fatalf("broad fixture has %d rows, want 20", len(want))
+		}
+		narrow := q
+		narrow.NoTotal = true
+		pages, err := s.BrowseBatch(ctx, []BrowseQuery{narrow, broad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pages[1].NextCursor == "" {
+			t.Fatal("broad shelf has no continuation")
+		}
+		broad.Cursor = pages[1].NextCursor
+		next, err := s.Browse(ctx, broad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []core.ItemRef
+		for _, page := range []BrowsePage{pages[1], next} {
+			for _, item := range page.Items {
+				got = append(got, item.Ref)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("broad shelf and continuation got %v, want %v", got, want)
+		}
+	}
+
+	if isPG {
 		// Verify both page and count on PostgreSQL stay strictly bounded to the
 		// narrow driver (no Seq Scan, no hashed SubPlan, actual _drv rows <= 100
 		// out of 3,000 items).
@@ -909,6 +970,9 @@ func TestBrowseNarrowDriverPlanRegression(t *testing.T) {
 			var sawLookup, sawPkeyProbe bool
 			var walk func(n pgPlanNode)
 			walk = func(n pgPlanNode) {
+				if n.Loops == 0 {
+					return
+				}
 				if strings.Contains(n.NodeType, "Seq Scan") {
 					t.Errorf("%s: unexpected %s on %s", label, n.NodeType, n.Relation)
 				}

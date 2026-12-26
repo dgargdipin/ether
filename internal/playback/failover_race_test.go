@@ -393,3 +393,30 @@ func (s *countedHandoffSource) Close() error {
 	s.closes.Add(1)
 	return s.MediaSource.Close()
 }
+
+func TestFailoverSkipsAlternatesOnUnreachableProvider(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{
+		mkv("A", 100_000, time.Minute), mkv("B", 100_000, time.Minute), mkv("C", 100_000, time.Minute),
+	}, []string{"A", "B", "C"})
+	ps := h.prepare(owner, movieKey, "provider-unreachable")
+	h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true})
+	h.m.opts.MaxAttempts = 1
+	h.m.deps.UnreachableRelease = func(r core.Release) error {
+		if r.ID == "B" {
+			return core.ErrSourceUnavailable
+		}
+		return nil
+	}
+	var refusedFetches atomic.Int32
+	h.m.deps.FetchNZB = func(_ context.Context, r core.Release) ([]byte, error) {
+		if r.ID == "B" {
+			refusedFetches.Add(1)
+			return nil, core.ErrSourceUnavailable
+		}
+		return []byte("nzb-" + r.ID), nil
+	}
+	got, err := h.m.Failover(t.Context(), ps.ID, 10*time.Second)
+	if err != nil || got.Resolution.Release.ID != "C" || refusedFetches.Load() != 0 {
+		t.Fatalf("failover = %+v, err = %v, refused fetches = %d", got, err, refusedFetches.Load())
+	}
+}

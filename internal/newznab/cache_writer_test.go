@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -178,5 +182,77 @@ func TestSQLitePlaybackBudgetKeepsChargesWhileWriterIsHeld(t *testing.T) {
 	var grabs int
 	if err := db.QueryRowContext(ctx, `SELECT grabs FROM newznab_budget WHERE indexer_id=? AND day=?`, c.indexerID(), c.today()).Scan(&grabs); err != nil || grabs != 1 {
 		t.Fatalf("settled grabs=%d: %v", grabs, err)
+	}
+}
+
+func TestSQLitePlaybackSearchDispatchesWithHeldWriter(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := testConfig("https://indexer.example")
+	cfg.DailyLimit = 2
+	caps := loadFixture(t, "caps.xml", cfg.URL)
+	movie := loadFixture(t, "movie.xml", cfg.URL)
+	var requests []string
+	now := time.Now()
+	m := NewManager(db, []config.Indexer{cfg}, Options{
+		Now: func() time.Time { return now },
+		UnguardedTransportForTests: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mode := req.URL.Query().Get("t")
+			requests = append(requests, mode)
+			var body string
+			switch mode {
+			case "caps":
+				body = caps
+			case "movie":
+				body = movie
+			default:
+				return nil, fmt.Errorf("unexpected request type %q", mode)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}),
+	})
+	defer m.Close()
+	c := m.Clients()[0]
+
+	tx, err := db.BeginTx(store.WithSQLiteBackgroundWriter(ctx), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Purpose-only Play must work even when an uncached capability lookup
+	// precedes the query. The deadline does not release the simulated chunk.
+	play, cancel := context.WithTimeout(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), 5*time.Second)
+	defer cancel()
+	rs, err := m.SearchWith(play, core.SearchRequest{
+		Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{IMDB: "tt0133093"},
+	}, func([]core.Release) {})
+	if err != nil || len(rs) == 0 || !slices.Equal(requests, []string{"caps", "movie"}) {
+		t.Fatalf("Play with writer held: requests=%v releases=%d err=%v", requests, len(rs), err)
+	}
+	if r, err := c.Remaining(play); err != nil || r.HitsUsed != 2 || r.HitsRemaining != 0 {
+		t.Fatalf("local quota while the writer is held: %+v, %v", r, err)
+	}
+	var hits, pending, leases int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(hits),0) FROM newznab_budget`).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("charges on disk while the writer is held: %d, %v", hits, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	if err := db.QueryRowContext(ctx, `SELECT hits, pending_hits,
+		(SELECT COUNT(*) FROM newznab_budget_leases) FROM newznab_budget WHERE indexer_id=? AND day=?`,
+		cfg.ID, c.today()).Scan(&hits, &pending, &leases); err != nil || hits != 2 || pending != 0 || leases != 0 {
+		t.Fatalf("flushed quota: hits=%d pending=%d leases=%d err=%v", hits, pending, leases, err)
+	}
+	var capsHits, playHits int
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN purpose=? THEN hits END),0),
+		COALESCE(SUM(CASE WHEN purpose=? THEN hits END),0) FROM newznab_usage WHERE indexer_id=? AND day=?`,
+		core.IndexerPurposeCaps, core.IndexerPurposePlayback, cfg.ID, c.today()).Scan(&capsHits, &playHits); err != nil || capsHits != 1 || playHits != 1 {
+		t.Fatalf("flushed usage: caps=%d playback=%d err=%v", capsHits, playHits, err)
 	}
 }

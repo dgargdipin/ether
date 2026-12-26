@@ -132,7 +132,9 @@ func TestHomeDesignerWire(t *testing.T) {
 			var sectionRows []string
 			for _, path := range []string{"/hubs", "/hubs?excludeContinueWatching=1", "/hubs/sections/1", "/hubs/sections/1?excludeContinueWatching=1", "/hubs?contentDirectoryID=1", "/hubs?contentDirectoryID=1&excludeContinueWatching=1"} {
 				var result struct {
-					MediaContainer struct{ Hub []struct{ Title string } }
+					MediaContainer struct {
+						Hub []struct{ Title, HubIdentifier string }
+					}
 				}
 				clients["plex"](t, path, &result)
 				var got []string
@@ -153,7 +155,13 @@ func TestHomeDesignerWire(t *testing.T) {
 					continue
 				}
 				expected := slices.Clone(want)
-				if strings.Contains(path, "excludeContinueWatching") {
+				if manual && !strings.Contains(path, "contentDirectoryID") {
+					// A moved Designer row is served as a regular Home shelf,
+					// even when the client requests its native progress separately.
+					if hubs := result.MediaContainer.Hub; len(hubs) < 2 || hubs[1].HubIdentifier != "home.ether.started" {
+						t.Errorf("%s did not project the moved Continue Watching row: %+v", path, hubs)
+					}
+				} else if strings.Contains(path, "excludeContinueWatching") {
 					expected = slices.DeleteFunc(expected, func(name string) bool { return name == names[0] })
 				}
 				check("plex "+path, got, expected)

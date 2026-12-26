@@ -217,11 +217,20 @@ func TestXtreamFetchFailureNamesItsCauseWithoutTheURL(t *testing.T) {
 	if strings.Contains(refused.Error(), "panel-user") || strings.Contains(refused.Error(), "panel-pass") {
 		t.Fatalf("error leaks credentials: %v", refused)
 	}
-	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		time.Sleep(80 * time.Millisecond)
+	// The source never answers; the test expires the request once the
+	// server holds it, so no wall clock races the response.
+	arrived := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		<-r.Context().Done()
 	}))
 	defer slow.Close()
-	_, doErr := (&http.Client{Timeout: 10 * time.Millisecond}).Get(slow.URL + "/get.php?username=panel-user&password=panel-pass")
+	ctx, expire := context.WithCancelCause(context.Background())
+	go func() {
+		<-arrived
+		expire(context.DeadlineExceeded)
+	}()
+	_, doErr := expiringGet(ctx, slow.URL+"/get.php?username=panel-user&password=panel-pass")
 	if doErr == nil {
 		t.Fatal("expected a client timeout")
 	}
@@ -238,17 +247,23 @@ func TestXtreamFetchFailureNamesItsCauseWithoutTheURL(t *testing.T) {
 }
 
 func TestSourceReadTimeoutNamesItsCause(t *testing.T) {
+	// The source sends its headers and then nothing; the test expires the
+	// request only after the headers arrived, so the timeout always lands
+	// on the body read and no wall clock races the response.
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
-		time.Sleep(80 * time.Millisecond)
+		<-r.Context().Done()
 	}))
 	defer slow.Close()
-	res, err := (&http.Client{Timeout: 10 * time.Millisecond}).Get(slow.URL + "/list.m3u")
+	ctx, expire := context.WithCancelCause(context.Background())
+	defer expire(nil)
+	res, err := expiringGet(ctx, slow.URL+"/list.m3u")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
+	expire(context.DeadlineExceeded)
 	_, readErr := io.ReadAll(res.Body)
 	if readErr == nil {
 		t.Fatal("expected a body read timeout")
@@ -264,6 +279,16 @@ func TestSourceReadTimeoutNamesItsCause(t *testing.T) {
 	if limit := (&limitError{msg: "playlist exceeds the 64 MB limit"}); sourceReadFailure(limit, "playlist") != limit {
 		t.Fatal("size-limit error rewritten")
 	}
+}
+
+// expiringGet fetches raw under ctx. Expiring ctx with the cause
+// context.DeadlineExceeded fails the request the way a passed deadline does.
+func expiringGet(ctx context.Context, raw string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	return http.DefaultClient.Do(req)
 }
 
 func TestXtreamPanelHasTimeToComposeItsDocuments(t *testing.T) {

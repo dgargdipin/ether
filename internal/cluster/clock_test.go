@@ -102,7 +102,7 @@ func TestContinuousClockAuthorityInvariant(t *testing.T) {
 		if _, err := ledger.Reserve(ctx, request(id)); !errors.Is(err, placement.ErrFenced) {
 			t.Fatalf("new authority admitted: %v", err)
 		}
-		if s := p.ClockStatus(); s.Ready || s.Reason != "clock_skew" {
+		if s := p.ClockStatus(); s.Ready || (s.Reason != "clock_skew" && s.Reason != "clock_check_uncertain" && s.Reason != "clock_check_unavailable") {
 			t.Fatalf("bad diagnostic: %+v", s)
 		}
 	}
@@ -215,4 +215,92 @@ func TestContinuousClockAuthorityInvariant(t *testing.T) {
 		t.Fatal("extreme clock error overflowed")
 	}
 	t.Logf("paired +/-70ms corrections, drift, -3s step, RTT uncertainty, outage, stale sample and hysteretic recovery verified; existing placement preserved")
+}
+
+func TestClockGuardDynamicSetBound(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	f := &fakeClockDB{wall: now.Round(0), mono: now, db: now.Round(0)}
+	db := sql.OpenDB(f)
+	defer db.Close()
+
+	// Start with no clock bound (standard PG full server with offload off).
+	p, err := NewPostgres(Options{
+		DB:          db,
+		Local:       Local{Identity: Identity{NodeID: "dynamic-clock-node"}},
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:         func() time.Time { return f.wall },
+		ClockSample: func() (time.Time, time.Time) { return f.wall, f.mono },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ClockReady() {
+		t.Fatal("expected ClockReady == false while clock bound is unknown")
+	}
+	if st := p.ClockStatus(); st.Bound != 0 {
+		t.Fatalf("initial Bound = %s, want 0", st.Bound)
+	}
+
+	// Engage 2s clock bound dynamically (offload activated).
+	p.SetClockBound(ctx, 2*time.Second, true)
+	if !p.ClockReady() {
+		t.Fatalf("expected ClockReady == true after SetClockBound(2s, true); status=%+v", p.ClockStatus())
+	}
+	if st := p.ClockStatus(); st.Bound != 2*time.Second {
+		t.Fatalf("active Bound = %s, want 2s", st.Bound)
+	}
+
+	// Disengage clock bound when offload returns to dormant.
+	p.SetClockBound(ctx, 0, false)
+	if p.ClockReady() {
+		t.Fatal("expected ClockReady == false after SetClockBound(0, false)")
+	}
+	if st := p.ClockStatus(); st.Bound != 0 {
+		t.Fatalf("reset Bound = %s, want 0", st.Bound)
+	}
+}
+
+func TestClockMeasurementExcludesGuardWait(t *testing.T) {
+	start := time.Now()
+	dbAt := start.Round(0).Add(10 * time.Millisecond)
+	var guard clockGuard
+	guard.maxAge = 5 * time.Second
+	guard.setBound(2*time.Second, true)
+	for i := range 2 {
+		before := start.Add(time.Duration(i) * time.Second)
+		received := before.Add(20 * time.Millisecond)
+		after := received.Add(900 * time.Millisecond)
+		status, _ := guard.sampleLocked(before, after, before, after, dbAt.Add(before.Sub(start)), received, true)
+		if status.RTT != 20*time.Millisecond || status.ClockSkew != 0 ||
+			status.Ready != (i == 1) || !status.SampledAt.Equal(received) {
+			t.Fatalf("guard wait affected clock measurement: %+v", status)
+		}
+	}
+}
+
+func TestClockAdmissionExplainsUncertainty(t *testing.T) {
+	start := time.Now()
+	var guard clockGuard
+	guard.maxAge = 5 * time.Second
+	guard.setBound(2*time.Second, true)
+
+	// The offset estimate looks large, but the round trip could explain it.
+	end := start.Add(2400 * time.Millisecond)
+	uncertain, _ := guard.sample(start, end, start, end, start.Round(0), true)
+	if uncertain.Reason != "clock_check_uncertain" || uncertain.Ready {
+		t.Fatalf("slow comparison should be inconclusive: %+v", uncertain)
+	}
+
+	before := end.Add(time.Second)
+	after := before.Add(20 * time.Millisecond)
+	ahead, _ := guard.sample(before, after, before, after, before.Round(0).Add(-3390*time.Millisecond), true)
+	if ahead.Reason != "clock_skew" || ahead.ClockSkew != 3400*time.Millisecond || ahead.Ready {
+		t.Fatalf("fast comparison should confirm the offset: %+v", ahead)
+	}
+
+	unavailable := guard.snapshotLocked(after.Add(6 * time.Second))
+	if unavailable.Reason != "clock_check_unavailable" || unavailable.OffsetExceeds(time.Second) {
+		t.Fatalf("expired offset still treated as current: %+v", unavailable)
+	}
 }

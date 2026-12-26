@@ -16,6 +16,12 @@ import (
 // inside each cut. Only its completed entries go to the HLS collector.
 func relayCopyMuxArgs(s runSpec) []string {
 	options := "movflags=+delay_moov+frag_custom+frag_keyframe+default_base_moof+skip_trailer:frag_duration=250000:flush_packets=1:avoid_negative_ts=make_non_negative"
+	if s.keepsCopiedDV8() {
+		options += ":strict=unofficial"
+	}
+	if s.copiesMP4DV8ToHLS() {
+		options += ":write_tmcd=0"
+	}
 	if s.VideoTimescale != 0 {
 		options += ":video_track_timescale=" + strconv.FormatUint(uint64(s.VideoTimescale), 10)
 	}

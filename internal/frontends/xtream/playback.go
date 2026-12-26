@@ -72,8 +72,10 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 			http.NotFound(w, r)
 			return
 		}
-		detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: l.viewer, Device: l.device, Key: frontend.RatingKey(key)})
-		if err != nil || kind == "movie" && detail.Title.Type != "movie" || kind == "series" && detail.Title.Type != "episode" {
+		// Play opens the item directly, as VOD info does: a title the catalogue
+		// no longer stores (tier migration, kept id) is fetched and stored first.
+		detail, err := i.host.Experience.Item(frontend.WithColdDetail(ctx, key), frontend.ItemRequest{Viewer: l.viewer, Device: l.device, Key: frontend.RatingKey(key)})
+		if err != nil || kind == "movie" && detail.Title.Type != "movie" || kind == "series" && detail.Title.Type != "episode" && !frontend.RatingKey(key).IsLocalFileKey() {
 			http.NotFound(w, r)
 			return
 		}
@@ -85,8 +87,11 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 	} else {
 		req.Intent.Options.HTTPContainer = map[string]string{"mp4": "fmp4", "ts": "mpegts"}[ext]
 	}
-	if !i.admit(w, r.WithContext(ctx), l, req) {
-		return
+	deferred, canDefer := i.host.LazyStreams.(interface{ DefersAppConnectionAdmission() bool })
+	if r.Method != http.MethodHead && !(canDefer && deferred.DefersAppConnectionAdmission()) {
+		if !i.admit(w, r.WithContext(ctx), l, req) {
+			return
+		}
 	}
 	if redirect {
 		base := i.base(r)

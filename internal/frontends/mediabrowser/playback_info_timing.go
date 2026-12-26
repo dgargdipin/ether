@@ -24,11 +24,17 @@ type playbackInfoTimings struct {
 	plan          time.Duration
 	// menuWait is how long the version list waited for the handle batch
 	// and track defaults started when the plan began.
-	menuWait   time.Duration
-	issueBatch time.Duration
-	defaults   time.Duration
-	lockStart  time.Duration
-	lockKnown  bool
+	menuWait    time.Duration
+	issueBatch  time.Duration
+	defaults    time.Duration
+	open        time.Duration
+	startStream time.Duration
+	subtitle    time.Duration
+	session     string
+	decision    string
+	format      string
+	lockStart   time.Duration
+	lockKnown   bool
 }
 
 func newPlaybackInfoTimings(r *http.Request) *playbackInfoTimings {
@@ -70,8 +76,24 @@ func (i *instance) logPlaybackInfoTimings(r *http.Request, t *playbackInfoTiming
 		"menu_wait_ms", t.menuWait.Milliseconds(),
 		"issue_batch_ms", t.issueBatch.Milliseconds(),
 		"defaults_ms", t.defaults.Milliseconds(),
-		"total_ms", time.Since(t.start).Milliseconds(),
 	}
+	if t.playback {
+		if t.session != "" {
+			attrs = append(attrs, "session", t.session)
+		}
+		if t.decision != "" {
+			attrs = append(attrs, "decision", t.decision)
+		}
+		if t.format != "" {
+			attrs = append(attrs, "format", t.format)
+		}
+		attrs = append(attrs,
+			"open_ms", t.open.Milliseconds(),
+			"start_hls_ms", t.startStream.Milliseconds(),
+			"subtitle_ms", t.subtitle.Milliseconds(),
+		)
+	}
+	attrs = append(attrs, "total_ms", time.Since(t.start).Milliseconds())
 	if t.lockKnown {
 		if now, ok := frontend.DatabaseLockWait(ctx); ok {
 			attrs = append(attrs, "lock_wait_ms", (now - t.lockStart).Milliseconds())

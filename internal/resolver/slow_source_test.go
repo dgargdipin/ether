@@ -88,7 +88,7 @@ func TestSourceWaitStreakCountsAndResets(t *testing.T) {
 	s := New(nil, nil, db, testCfg(), Options{})
 	t.Cleanup(func() { _ = s.Close() })
 	ctx := t.Context()
-	late := []sourceOutcome{{id: "slow", name: "Slow add-on", late: true}, {id: "fast", name: "Fast", useful: true}}
+	late := []sourceOutcome{{id: "slow", late: true}, {id: "fast", useful: true}}
 	for i := 1; i < sourceWaitSkipAfter; i++ {
 		s.recordSourceOutcomes(ctx, late)
 		if st := s.sourceWaitFor("slow"); st.streak != i || st.notWaited {

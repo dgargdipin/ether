@@ -42,6 +42,29 @@ func status(t *testing.T, h http.Handler) Status {
 	return s
 }
 
+func TestStoppingStatusTimesTheStop(t *testing.T) {
+	g, now := newGate(t)
+	started := *now
+	*now = now.Add(7 * time.Hour)
+	stopping := *now
+	g.Close(context.Background())
+	g.Tracker.SetStopWork(StopWork{Kind: "plays"})
+	*now = now.Add(3 * time.Second)
+	// The second listener can close later without resetting the clock.
+	g.Close(context.Background())
+	s := status(t, g)
+	if !s.Started.Equal(started) || s.StoppingStarted == nil ||
+		!s.StoppingStarted.Equal(stopping) || s.Elapsed != 3 ||
+		s.StopWork == nil || s.StopWork.Kind != "plays" {
+		t.Fatalf("stopping status = %+v", s)
+	}
+	g.Tracker.Begin()
+	s = status(t, g)
+	if !s.Started.Equal(*now) || s.StoppingStarted != nil || s.StopWork != nil || s.Elapsed != 0 {
+		t.Fatalf("new startup status = %+v", s)
+	}
+}
+
 func TestGateBeforeReadyServesOnlyStatusAndShell(t *testing.T) {
 	g, _ := newGate(t)
 	if s := status(t, g); s.Phase != PhaseStarting || s.Ready || s.Version != "1.2.3" {
@@ -206,6 +229,42 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	cancel()
 }
 
+// A held gate keeps requests waiting across a swap of the server behind
+// it, and they reach the new server: no 503 while it changes.
+func TestGateHoldWaitsForTheNextOpen(t *testing.T) {
+	g, _ := newGate(t)
+	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("old")) }))
+	g.Hold()
+	g.Close(context.Background()) // held requests are not in flight
+	got := make(chan *httptest.ResponseRecorder, 1)
+	go func() { got <- get(g, "GET", "/library/sections") }()
+	for g.Waiting() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if s := status(t, g); s.Phase != PhaseStopping {
+		t.Fatalf("status is still served while held: %s", s.Phase)
+	}
+	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("new")) }))
+	w := <-got
+	if w.Code != 200 || w.Body.String() != "new" {
+		t.Fatalf("held request: %d %s", w.Code, w.Body)
+	}
+	if g.Held() {
+		t.Fatal("Open did not end the hold")
+	}
+	// Release without opening answers the waiting requests as while starting.
+	g.Hold()
+	g.Close(context.Background())
+	go func() { got <- get(g, "GET", "/library/sections") }()
+	for g.Waiting() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	g.Release()
+	if w := <-got; w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("released request: %d", w.Code)
+	}
+}
+
 func TestStatusDetailHidesPathsAndUsers(t *testing.T) {
 	g, _ := newGate(t)
 	g.Tracker.Fail(Failure{Code: FailDatabaseCorrupt, Detail: `database: open /home/alice/.config/ether/ether.db: file is not a database (26)`}, 1, time.Minute)
@@ -251,5 +310,67 @@ func TestPublicStatusOmitsInternals(t *testing.T) {
 	}
 	if d := g.Tracker.Snapshot().Failure.Detail; !strings.Contains(d, "no such table") {
 		t.Fatalf("tracked detail = %q", d)
+	}
+}
+
+func TestTrackerBackupCheckAndRestoreFailed(t *testing.T) {
+	g, _ := newGate(t)
+	tr := g.Tracker
+
+	tr.CheckBackup(2048, 4096)
+	s := status(t, g)
+	if s.BackupCheck == nil || s.BackupCheck.Completed != 2048 || s.BackupCheck.Total != 4096 {
+		t.Fatalf("backup check = %+v", s.BackupCheck)
+	}
+	tr.CheckBackup(0, 0)
+	s = status(t, g)
+	if s.BackupCheck == nil || s.BackupCheck.Completed != 0 || s.BackupCheck.Total != 0 {
+		t.Fatalf("indeterminate backup check = %+v", s.BackupCheck)
+	}
+	tr.EndBackupCheck()
+	if s := status(t, g); s.BackupCheck != nil {
+		t.Fatalf("backup check not cleared: %+v", s.BackupCheck)
+	}
+
+	tr.Set(PhaseRebuilding)
+	if s := status(t, g); s.Phase != PhaseRebuilding || s.Message == "" {
+		t.Fatalf("rebuilding = %+v", s)
+	}
+
+	tr.RestoreFailed(true)
+	if s := status(t, g); !s.RestoreFailed {
+		t.Fatalf("restoreFailed = %v, want true", s.RestoreFailed)
+	}
+	tr.RestoreFailed(false)
+	if s := status(t, g); s.RestoreFailed {
+		t.Fatalf("restoreFailed = %v, want false", s.RestoreFailed)
+	}
+}
+
+func TestFailedHealthBypassesConsoleAuthentication(t *testing.T) {
+	g, now := newGate(t)
+	g.Console = func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		})
+	}
+	g.Tracker.Fail(Failure{Code: FailConfig, Detail: "owner only", Setting: "server.nodeRoles"}, 1, 5*time.Second)
+	*now = now.Add(1500 * time.Millisecond)
+	w := get(g, http.MethodGet, "/ether/api/health")
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "4" {
+		t.Fatalf("failed health returned %d %v", w.Code, w.Header())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 3 || body["status"] != "failed" || body["phase"] != "failed" || body["retryInSeconds"] != float64(4) {
+		t.Fatalf("unexpected public health body: %v", body)
+	}
+	if w := get(g, http.MethodHead, "/ether/api/health"); w.Code != http.StatusServiceUnavailable || w.Body.Len() != 0 {
+		t.Fatalf("HEAD health returned %d %q", w.Code, w.Body.String())
+	}
+	if w := get(g, http.MethodGet, RecoveryPrefix+"details"); w.Code != http.StatusForbidden {
+		t.Fatalf("recovery bypassed console authentication: %d", w.Code)
 	}
 }

@@ -331,6 +331,12 @@ function Vitals({ data }: { data: SystemLoad }) {
         <span>{t("Ether itself")}</span>
         <span className="tabular-nums text-fg">{ether.join(" · ") || "—"}</span>
       </p>
+      {data.memoryTargetBytes ? (
+        <p className="mt-1 flex shrink-0 items-center justify-between gap-2 text-xs text-fg-muted">
+          <span>{t("Ether memory target")}</span>
+          <span className="tabular-nums text-fg">{formatBytes(data.memoryTargetBytes)}</span>
+        </p>
+      ) : null}
     </>
   );
 }

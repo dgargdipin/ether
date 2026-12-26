@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strconv"
 	"testing"
-	"testing/synctest"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type lastViewedShelfPluginLibs struct {
@@ -190,93 +191,104 @@ func TestPluginLibraryRowsPropagatesReadFailures(t *testing.T) {
 	}
 }
 
-type pagedShelfLibraries struct {
+type indexedShelfLibraries struct {
 	fakePluginLibraries
-	browse func(context.Context, string, int) (PluginBrowsePage, error)
+	items *pluginitems.Service
 }
 
-func (f *pagedShelfLibraries) Browse(ctx context.Context, _ core.Library, _ frontend.ItemQuery, cursor string, limit int) (PluginBrowsePage, error) {
-	return f.browse(ctx, cursor, limit)
+func (f *indexedShelfLibraries) BrowseBatch(ctx context.Context, lib core.Library, queries []frontend.ItemQuery) ([]PluginBrowsePage, error) {
+	policy, _ := PluginShelfPolicy(ctx)
+	rank := pluginitems.TitleRankPolicy{
+		Viewer: policy, LevelTypes: map[core.MediaType][]string{core.TypeMovie: {"movie"}},
+	}
+	batch := make([]pluginitems.BrowseQuery, len(queries))
+	for i, q := range queries {
+		direction := ":asc"
+		if q.Desc {
+			direction = ":desc"
+		}
+		batch[i] = pluginitems.BrowseQuery{
+			LibraryID: lib.ID, Level: "movie", Sort: string(q.Sort) + direction,
+			Limit: q.Limit, NoTotal: q.NoTotal, OrderedLibrary: true, ShelfPolicy: &rank,
+		}
+	}
+	result, err := f.items.BrowseBatch(ctx, batch)
+	if err != nil {
+		return nil, err
+	}
+	pages := make([]PluginBrowsePage, len(result))
+	for i, page := range result {
+		pages[i].Total, pages[i].TotalExact = page.Total, page.TotalExact
+		for _, item := range page.Items {
+			pages[i].Items = append(pages[i].Items, core.Title{Key: item.Key, Type: core.TypeMovie, Title: item.Title})
+		}
+	}
+	return pages, nil
 }
 
-func TestPluginShelfBoundedViewerScan(t *testing.T) {
+func TestPluginShelfAppliesViewerRestrictionsBeforeSQLLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		size, blocked int
-		stall         bool
 		wantItems     int
-		wantTruncated bool
-		wantErr       bool
 	}{
 		{name: "fills past the old window", size: 540, blocked: 520, wantItems: 20},
 		{name: "exhausts with a short shelf", size: 525, blocked: 520, wantItems: 5},
 		{name: "fills at the candidate cap", size: 5_100, blocked: 4_980, wantItems: 20},
-		{name: "cap returns a partial shelf", size: 5_100, blocked: 4_990, wantItems: 10, wantTruncated: true},
-		{name: "cap with no matches is incomplete", size: 5_100, blocked: 5_100, wantTruncated: true},
-		{name: "budget returns a partial shelf", size: 540, blocked: 190, stall: true, wantItems: 10, wantTruncated: true},
-		{name: "budget with no matches is retryable", size: 540, blocked: 520, stall: true, wantErr: true},
+		{name: "all titles blocked", size: 5_100, blocked: 5_100, wantItems: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				lib := core.Library{ID: 88, Source: core.LibraryPlugin, PluginID: "test", KindKey: "test", MediaType: core.TypeMovie}
-				svc, _ := peopleFixture()
-				svc.d.PluginLibraries = &pagedShelfLibraries{
-					fakePluginLibraries: fakePluginLibraries{libs: []core.Library{lib}},
-					browse: func(ctx context.Context, cursor string, limit int) (PluginBrowsePage, error) {
-						offset, _ := strconv.Atoi(cursor)
-						if tc.stall && offset > 0 {
-							<-ctx.Done()
-							return PluginBrowsePage{}, ctx.Err()
-						}
-						end := min(offset+limit, tc.size)
-						var page PluginBrowsePage
-						for i := offset; i < end; i++ {
-							rating := "PG"
-							if i < tc.blocked {
-								rating = "R"
-							}
-							page.Items = append(page.Items, core.Title{Key: core.PluginKey(int64(i + 1)), Type: core.TypeMovie, ContentRating: rating})
-						}
-						if end < tc.size {
-							page.NextCursor = strconv.Itoa(end)
-						}
-						return page, nil
-					},
+			ctx := t.Context()
+			lib := core.Library{ID: 88, Source: core.LibraryPlugin, PluginID: "test", KindKey: "test", MediaType: core.TypeMovie}
+			db := store.OpenTest(t)
+			if _, err := db.ExecContext(ctx, `
+WITH RECURSIVE fixture(n) AS (
+	SELECT 1
+	UNION ALL SELECT n+1 FROM fixture WHERE n<CAST(? AS INTEGER)
+)
+INSERT INTO plugin_items(item_ref,seq,plugin_id,kind_key,library_id,external_id,level,title,sort_title,rating_level,released,added_at,updated_at,seen_at)
+SELECT 'pk:test:test:'||CAST(n AS TEXT), n, 'test', 'test', CAST(? AS BIGINT), CAST(n AS TEXT), 'movie',
+	'Movie '||CAST(n AS TEXT), 'movie '||CAST(n AS TEXT),
+	CASE WHEN n<=CAST(? AS INTEGER) THEN CAST(? AS INTEGER) ELSE CAST(? AS INTEGER) END, 10000-n, 10000-n, 10000-n, 10000-n
+FROM fixture`, tc.size, lib.ID, tc.blocked, int(contentrating.EnforceLevelOf("R")), int(contentrating.EnforceLevelOf("PG"))); err != nil {
+				t.Fatal(err)
+			}
+			items, err := pluginitems.New(ctx, db, pluginitems.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer items.Close()
+			svc, _ := peopleFixture()
+			svc.d.PluginLibraries = &indexedShelfLibraries{
+				fakePluginLibraries: fakePluginLibraries{libs: []core.Library{lib}},
+				items:               items,
+			}
+			svc.d.LibraryPresentation = func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+				return mt, "movies", true
+			}
+			svc.d.PageExclusions = func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+				return LibraryPageExclusions{}
+			}
+			viewer := &core.User{ID: 1, IsOwner: true, MaxContentRating: "PG"}
+			svc.d.Active = func(context.Context, int64) (*core.User, error) { return viewer, nil }
+			rowsResult, err := svc.PluginLibraryRows(ctx, viewer, core.Device{}, "88", "")
+			rows := rowsResult.Rows
+			if err != nil || rowsResult.ScanTruncated {
+				t.Fatalf("shelves: truncated=%v err=%v", rowsResult.ScanTruncated, err)
+			}
+			if tc.wantItems == 0 {
+				if len(rows) != 0 {
+					t.Fatalf("all titles blocked: got %d rows", len(rows))
 				}
-				svc.d.LibraryPresentation = func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
-					return mt, "movies", true
-				}
-				svc.d.PageExclusions = func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
-					return LibraryPageExclusions{}
-				}
-				svc.d.ViewerRules = func(*core.User) (int64, bool) { return 1, true }
-				viewer := &core.User{ID: 1, IsOwner: true, MaxContentRating: "PG"}
-				svc.d.Active = func(context.Context, int64) (*core.User, error) { return viewer, nil }
-				rowsResult, err := svc.PluginLibraryRows(t.Context(), viewer, core.Device{}, "88", "")
-				rows := rowsResult.Rows
-				if tc.wantErr {
-					if !errors.Is(err, frontend.ErrNotAvailable) || len(rows) != 0 {
-						t.Fatalf("incomplete shelves: rows=%d err=%v", len(rows), err)
-					}
-					return
-				}
-				if err != nil || rowsResult.ScanTruncated != tc.wantTruncated {
-					t.Fatalf("shelves: truncated=%v err=%v", rowsResult.ScanTruncated, err)
-				}
-				if tc.wantItems == 0 {
-					if len(rows) != 0 {
-						t.Fatalf("empty truncated scan returned %d rows", len(rows))
-					}
-					return
-				}
-				if len(rows) == 0 {
-					t.Fatal("eligible shelf missing")
-				}
-				row := rows[0]
-				if len(row.Items) != tc.wantItems || row.Items[0].Key != core.PluginKey(int64(tc.blocked+1)) || row.ScanTruncated != tc.wantTruncated {
-					t.Fatalf("eligible shelf: items=%d truncated=%v", len(row.Items), row.ScanTruncated)
-				}
-			})
+				return
+			}
+			if len(rows) == 0 {
+				t.Fatal("eligible shelf missing")
+			}
+			row := rows[0]
+			if len(row.Items) != tc.wantItems || row.Items[0].Key != core.PluginKey(int64(tc.blocked+1)) || row.ScanTruncated {
+				t.Fatalf("eligible shelf: items=%d truncated=%v", len(row.Items), row.ScanTruncated)
+			}
 		})
 	}
 }

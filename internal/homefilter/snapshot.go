@@ -11,10 +11,6 @@ import (
 
 type Snapshot = kit.Snapshot
 
-func With(ctx context.Context, snapshot *Snapshot) context.Context {
-	return kit.With(ctx, snapshot)
-}
-
 // Allowed preserves the producer's first occurrence for each key, just as the
 // catalogue filter does. Oversized pools are processed but never retained.
 func Allowed(ctx context.Context, titles []core.Title, filter func(context.Context, []core.Title) []core.Title) map[core.RatingKey]bool {

@@ -39,3 +39,13 @@ func CollectionCardArtwork(ctx context.Context) bool {
 	card, _ := ctx.Value(collectionCardArtworkKey{}).(bool)
 	return card
 }
+
+// SortedCollectionReader supplies a collection header and one ordered item page.
+type SortedCollectionReader interface {
+	SortedCollectionItems(context.Context, *Viewer, RatingKey, ItemQuery) (Collection, Page, error)
+}
+
+// SortedCollectionCardReader retains the visibility and cursor contract of a Home card.
+type SortedCollectionCardReader interface {
+	OpenSortedCollectionCard(context.Context, *Viewer, RatingKey, ItemQuery) (CollectionCardPage, error)
+}

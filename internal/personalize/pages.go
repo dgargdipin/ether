@@ -619,6 +619,12 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 		if err := normalizeCollectionPage(p.Key, &p.Rows[i]); err != nil {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].collectionPage", i), err.Error()}}}
 		}
+		// Automatic plugin facets are placed by their exact producer ID.
+		// They are not a standalone source in the row picker.
+		if r.Source.Kind == KindPluginFacet && pluginFacetHub(r.PickedHub) &&
+			len(r.Source.Params) == 0 && len(r.Scope.Libraries) == 0 && !r.Scope.PerLibrary {
+			continue
+		}
 		src, ok := e.sourceInfo(r.Source.Kind)
 		if !ok && strings.HasPrefix(r.Source.Kind, "plugin:") {
 			// A plugin's list that isn't loaded (or was uninstalled): kept on

@@ -127,7 +127,7 @@ func TestPickedVersionPrecheckMakesNoWarmEntryAndIsGated(t *testing.T) {
 
 	crawler := defaultCaps("crawler-client")
 	for i := range 10 {
-		core.DetailBurst(user.ID, crawler.ClientID, core.MovieKey(int64(7000+i)))
+		h.m.DetailBurst(user.ID, crawler.ClientID, core.MovieKey(int64(7000+i)))
 	}
 	if h.m.PrecheckVersion(ctx, user, movieKey, crawler, slot, core.Release{}) {
 		t.Fatal("a library-sync client got a pre-check")

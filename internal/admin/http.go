@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -161,30 +162,48 @@ func csrfOK(r *http.Request) bool {
 	if r.Header.Get("X-Ether-Request") != "1" {
 		return false
 	}
-	if r.ContentLength != 0 {
-		ct := r.Header.Get("Content-Type")
-		if i := strings.IndexByte(ct, ';'); i >= 0 {
-			ct = ct[:i]
-		}
-		ct = strings.TrimSpace(ct)
-		if strings.EqualFold(ct, "application/json") {
+	ct := r.Header.Get("Content-Type")
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	ct = strings.TrimSpace(ct)
+	if strings.EqualFold(ct, "application/json") {
+		return true
+	}
+	if r.Method == http.MethodPost && sameOrigin(r) {
+		if binaryUpload(r.URL.Path) && strings.EqualFold(ct, "application/octet-stream") {
 			return true
 		}
-		if r.Method == http.MethodPost && sameOrigin(r) {
-			if binaryUpload(r.URL.Path) && strings.EqualFold(ct, "application/octet-stream") {
-				return true
-			}
-			if csvUploads[r.URL.Path] && (strings.EqualFold(ct, "text/csv") || strings.EqualFold(ct, "application/octet-stream")) {
-				return true
-			}
-			// Console file uploads can post multipart from a same-origin page.
-			if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/cache/vault/import" || pluginPackageUpload(r.URL.Path) || r.URL.Path == "/api/releases/nzb" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
-				return true
-			}
+		if csvUploads[r.URL.Path] && (strings.EqualFold(ct, "text/csv") || strings.EqualFold(ct, "application/octet-stream")) {
+			return true
 		}
+		// Console file uploads can post multipart from a same-origin page.
+		if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/cache/vault/import" || pluginPackageUpload(r.URL.Path) || manualArtworkUpload(r.URL.Path) || r.URL.Path == "/api/releases/nzb" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
+			return true
+		}
+	}
+	return EmptyRequestBody(r)
+}
+
+type bufferedRequestBody struct {
+	*bufio.Reader
+	io.Closer
+}
+
+// EmptyRequestBody reports whether the request has no body. When a
+// reverse proxy leaves the length unknown, only EOF confirms an empty
+// stream. Keep any bytes read ahead available and preserve Close.
+func EmptyRequestBody(r *http.Request) bool {
+	if r.ContentLength > 0 {
 		return false
 	}
-	return true
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	body := &bufferedRequestBody{Reader: bufio.NewReaderSize(r.Body, 16), Closer: r.Body}
+	r.Body = body
+	_, err := body.Peek(1)
+	return err == io.EOF
 }
 
 // binaryUpload reports whether path accepts a raw file body. Live TV

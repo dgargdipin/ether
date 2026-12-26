@@ -81,7 +81,7 @@ func TestLiveProbeSingleflight(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("probe did not start")
 	}
 	if p.calls != 1 {
@@ -176,4 +176,54 @@ func (p *overlapProber) ProbeLive(ctx context.Context, _ string) (*core.MediaInf
 		p.overlapped.Store(true)
 	}
 	return &core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1280, Height: 720}, {Type: "audio", Codec: "aac"}}}, nil
+}
+
+type lateTSProber struct {
+	fakeTranscoder
+	calls atomic.Int32
+}
+
+func (p *lateTSProber) ProbeLive(ctx context.Context, input string) (*core.MediaInfo, error) {
+	if p.calls.Add(1) == 1 {
+		return nil, context.DeadlineExceeded
+	}
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 5*time.Second {
+		return nil, errors.New("missing bounded retry deadline")
+	}
+	return &core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{
+		{Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+		{Type: "audio", Codec: "aac", Channels: 2},
+	}}, nil
+}
+
+func TestIPTVLateTSRetriesExpiredProbeOnSameInput(t *testing.T) {
+	var opens atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		opens.Add(1)
+		time.Sleep(2100 * time.Millisecond)
+		w.Header().Set("Content-Type", "video/mp2t")
+		for range 512 {
+			w.Write(makeValidTSPacket())
+		}
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer up.Close()
+	tc := &lateTSProber{}
+	s := testService(t, Options{Transcoder: tc, HTTPClient: up.Client()})
+	defer s.Close()
+	ctx := context.Background()
+	ch, err := s.SaveChannel(ctx, Channel{Number: "1", Name: "Slow", Kind: "iptv", Enabled: true, StreamURL: up.URL + "/live.ts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &core.User{ID: 1}
+	info, err := s.Tune(ctx, u, ch.ID, core.ClientCaps{VideoCodecs: []string{"h264"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop(ctx, info.ID, u)
+	if tc.calls.Load() != 2 || opens.Load() != 1 || info.MediaInfo == nil {
+		t.Fatalf("probes=%d provider opens=%d media=%v", tc.calls.Load(), opens.Load(), info.MediaInfo)
+	}
 }

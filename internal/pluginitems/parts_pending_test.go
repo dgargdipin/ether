@@ -239,7 +239,32 @@ func TestSavePartCandidatesClearsWinnerTheListOmits(t *testing.T) {
 	}
 }
 
-func TestSavePartCandidatesKeepsWinnerSavedAfterTheRead(t *testing.T) {
+func TestSavePartCandidatesClearsWinnerWhenStereoPolicyChanges(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestService(t, Options{})
+	ref := core.NewItemRef("community.books", "book", "book-1")
+	for _, useSameID := range []bool{true, false} {
+		old := core.PlayableSource{ID: "old", Pattern: "range", ResolveAllowStereo: true}
+		if err := s.SavePartResolution(ctx, ref, nil, old); err != nil {
+			t.Fatal(err)
+		}
+		next := old
+		if !useSameID {
+			next.ID = "new"
+		}
+		next.ResolveAllowStereo = false
+		if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{next}, func(_, _ core.PlayableSource) bool { return !useSameID }); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := s.GetPartResolution(ctx, ref, nil); ok || err != nil {
+			t.Fatalf("revoked winner survived, sameID=%t: present=%t err=%v", useSameID, ok, err)
+		}
+	}
+}
+
+// A winner saved before the plugin listed subtitle files (or by a build that
+// did not keep them) takes the fresh answer's list when it is still offered.
+func TestSavePartCandidatesRenewsWinnerSubtitles(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0)
 	s, _ := openTestService(t, Options{Now: func() time.Time { return now }})
@@ -247,25 +272,67 @@ func TestSavePartCandidatesKeepsWinnerSavedAfterTheRead(t *testing.T) {
 		t.Fatalf("UpsertKind: %v", err)
 	}
 	ref := core.NewItemRef("community.books", "book", "book-1")
+	saved := core.PlayableSource{ID: "a", Pattern: "range", URL: "https://ex/a.mkv", Size: 42}
+	if err := s.SavePartResolution(ctx, ref, nil, saved); err != nil {
+		t.Fatal(err)
+	}
+	fresh := saved
+	fresh.Size = 0
+	fresh.Subtitles = []core.SourceSubtitle{{URL: "https://ex/a.en.srt", Language: "en", Label: "English"}}
+	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{fresh}, nil); err != nil {
+		t.Fatal(err)
+	}
+	w, ok, err := s.GetPartResolution(ctx, ref, nil)
+	if err != nil || !ok || w.ID != "a" || w.Size != 42 || len(w.Subtitles) != 1 || w.Subtitles[0] != fresh.Subtitles[0] {
+		t.Fatalf("winner = (%+v, %v, %v), want a with its size and the fresh subtitles", w, ok, err)
+	}
+	// A fresh answer without subtitle files clears them.
+	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{saved}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w, ok, err := s.GetPartResolution(ctx, ref, nil); err != nil || !ok || w.ID != "a" || w.Subtitles != nil {
+		t.Fatalf("winner = (%+v, %v, %v), want a without subtitles", w, ok, err)
+	}
+}
+
+func TestSavePartCandidatesKeepsWinnerSavedAfterTheRead(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s, _ := openTestService(t, Options{Now: func() time.Time { return now }})
+	if _, err := s.UpsertKind(t.Context(), "community.books", 10, sampleBookDecl(), false); err != nil {
+		t.Fatalf("UpsertKind: %v", err)
+	}
+	ref := core.NewItemRef("community.books", "book", "book-1")
 	old := core.PlayableSource{ID: "old", Pattern: "range", URL: "https://ex/old.mkv"}
 	fresh := core.PlayableSource{ID: "fresh", Pattern: "range", URL: "https://ex/fresh.mkv"}
 	other := core.PlayableSource{ID: "other", Pattern: "range", URL: "https://ex/other.mkv"}
-	if err := s.SavePartResolution(ctx, ref, nil, old); err != nil {
-		t.Fatal(err)
-	}
-	match := func(_, _ core.PlayableSource) bool {
-		if err := s.SavePartResolution(ctx, ref, nil, fresh); err != nil {
-			t.Error(err)
-		}
-		return false
-	}
-	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{other}, match); err != nil {
-		t.Fatal(err)
-	}
-	if w, ok, err := s.GetPartResolution(ctx, ref, nil); err != nil || !ok || w.ID != "fresh" {
-		t.Fatalf("winner = (%+v, %v, %v), want the winner saved after the read", w, ok, err)
-	}
-	if got, ok, _ := s.GetPartCandidates(ctx, ref, nil); !ok || len(got) != 1 || got[0].ID != "other" {
-		t.Fatalf("candidates not updated: %+v %v", got, ok)
+	for _, tc := range []struct {
+		name   string
+		winner core.PlayableSource
+	}{
+		{name: "different source", winner: fresh},
+		{name: "same source saved again", winner: old},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := s.SavePartResolution(ctx, ref, nil, old); err != nil {
+				t.Fatal(err)
+			}
+			match := func(_, _ core.PlayableSource) bool {
+				if err := s.SavePartResolution(ctx, ref, nil, tc.winner); err != nil {
+					t.Error(err)
+				}
+				return false
+			}
+			if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{other}, match); err != nil {
+				t.Fatal(err)
+			}
+			if w, ok, err := s.GetPartResolution(ctx, ref, nil); err != nil || !ok || w.ID != tc.winner.ID {
+				t.Fatalf("winner = (%+v, %v, %v), want %q saved after the read", w, ok, err, tc.winner.ID)
+			}
+			if got, ok, err := s.GetPartCandidates(ctx, ref, nil); err != nil || !ok || len(got) != 1 || got[0].ID != "other" {
+				t.Fatalf("candidates not updated: %+v %v %v", got, ok, err)
+			}
+		})
 	}
 }

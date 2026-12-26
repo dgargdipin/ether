@@ -515,7 +515,9 @@ func watchView(ev core.LiveEvent) WatchView {
 	}
 	var tunable []scored
 	for _, t := range ev.Watch {
-		if t.ChannelID == "" || !t.IsAvailable() {
+		// These screen actions tune the current channel. Archived programmes
+		// remain available through the guide's programme playback action.
+		if t.ChannelID == "" || !t.IsAvailable() || t.Programme != nil && t.Programme.CatchUp && !t.Live {
 			continue
 		}
 		s := t.Confidence

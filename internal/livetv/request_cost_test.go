@@ -4,13 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
-	"github.com/braedonsaunders/ether/internal/transcode"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 func TestBroadcastRequestCost(t *testing.T) {
@@ -51,7 +53,7 @@ func TestBroadcastRequestCost(t *testing.T) {
 				s.mu.Unlock()
 				tag := s.programmePolicy(context.Background(), Programme{Item: c.Items[0]})
 				seg := transcode.Segment{PolicyTags: []any{tag}, Seq: 0, Start: now.Add(-12 * time.Second), Duration: 12 * time.Second}
-				idx := costIndex{seg: seg}
+				idx := &costIndex{seg: seg}
 				enc := &costEncoder{index: idx}
 				originDone := make(chan struct{})
 				close(originDone)
@@ -85,7 +87,7 @@ func TestBroadcastRequestCost(t *testing.T) {
 						t.Fatalf("status %d: %s", w.Code, w.Body.String())
 					}
 					if stats.Queries() > 2 {
-						t.Fatalf("request scales with schedule: %d queries", stats.Queries())
+						perfbudget.Exceeded(t, "%s with %d titles used %d queries, want at most 2", kind, n, stats.Queries())
 					}
 					for _, statement := range stats.Statements() {
 						if strings.Contains(statement.SQL, "resolver_availability") {

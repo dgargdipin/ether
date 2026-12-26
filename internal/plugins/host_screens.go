@@ -32,7 +32,7 @@ func (h *host) screenPush(ctx context.Context) (ScreenPush, error) {
 	man := r.Manifest
 	man.Ether = man.EffectiveEther()
 	if g.revoked(string(CapScreens)) || man.Ether == nil || !man.HasCapability(CapScreens) {
-		h.noteDenied(string(CapScreens))
+		h.noteDenied(ctx, string(CapScreens))
 		return nil, fmt.Errorf("%w: %s", ErrPermissionDenied, CapScreens)
 	}
 	h.m.screenPushMu.RLock()

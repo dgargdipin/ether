@@ -2,7 +2,7 @@ package state
 
 import (
 	"context"
-	"strings"
+	"encoding/json"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -55,49 +55,48 @@ func (s *State) FollowedShows(ctx context.Context, since time.Time) ([]ShowActiv
 // viewer. The range lookup uses state_watch's (user_id, rating_key) key.
 func (s *State) CalendarFollowed(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 	out := make(map[core.RatingKey]bool)
-	for start := 0; start < len(keys); start += 100 {
-		batch := keys[start:min(start+100, len(keys))]
-		values := make([]string, len(batch))
-		args := make([]any, 0, 3*len(batch)+1)
-		for i, key := range batch {
-			first, last := key, key
-			if key.Kind() == core.KindShow && !key.Allocated() {
-				first = core.EpisodeKey(key.TMDB(), 0, 0)
-				last = first + 9_999_999
-			} else if key.Kind() == core.KindShow {
-				first, last = 1, 0
-			}
-			values[i] = "(CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT))"
-			args = append(args, int64(key), int64(first), int64(last))
-		}
-		args = append(args, userID, core.KindEpisode, userID)
-		// Use one indexed existence check per candidate without compiling a
-		// separate SELECT and state_watch subquery for each range.
-		rows, err := s.db.QueryContext(ctx, `WITH candidate_ranges(key, first_key, last_key) AS (VALUES `+strings.Join(values, ",")+`)
-			SELECT c.key FROM candidate_ranges c WHERE EXISTS (
-				SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key BETWEEN c.first_key AND c.last_key
-				  AND (w.view_count>0 OR w.view_offset_ns>0) LIMIT 1 OFFSET 0
-			) OR EXISTS (
-				SELECT 1 FROM catalog_allocated_child a CROSS JOIN state_watch w
-				WHERE a.show_key=c.key AND a.kind=? AND w.user_id=? AND w.rating_key=a.key
-				  AND (w.view_count>0 OR w.view_offset_ns>0) LIMIT 1 OFFSET 0
-			)`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var key core.RatingKey
-			if err := rows.Scan(&key); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[key] = true
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	if len(keys) == 0 {
+		return out, nil
 	}
-	return out, nil
+	ranges := make([][3]core.RatingKey, 0, len(keys))
+	for _, key := range keys {
+		first, last := key, key
+		if key.Kind() == core.KindShow && !key.Allocated() {
+			first = core.EpisodeKey(key.TMDB(), 0, 0)
+			last = first + 9_999_999
+		} else if key.Kind() == core.KindShow {
+			first, last = 1, 0
+		}
+		ranges = append(ranges, [3]core.RatingKey{key, first, last})
+	}
+	raw, err := json.Marshal(ranges)
+	if err != nil {
+		return nil, err
+	}
+	source := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		source = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT)
+			FROM json_array_elements(CAST(? AS JSON))`
+	}
+	rows, err := s.db.QueryContext(ctx, `WITH candidate_ranges(key, first_key, last_key) AS (`+source+`)
+		SELECT c.key FROM candidate_ranges c WHERE EXISTS (
+			SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key BETWEEN c.first_key AND c.last_key
+			  AND (w.view_count>0 OR w.view_offset_ns>0) LIMIT 1 OFFSET 0
+		) OR EXISTS (
+			SELECT 1 FROM catalog_allocated_child a CROSS JOIN state_watch w
+			WHERE a.show_key=c.key AND a.kind=? AND w.user_id=? AND w.rating_key=a.key
+			  AND (w.view_count>0 OR w.view_offset_ns>0) LIMIT 1 OFFSET 0
+		)`, string(raw), userID, core.KindEpisode, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out[key] = true
+	}
+	return out, rows.Err()
 }

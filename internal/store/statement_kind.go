@@ -7,6 +7,7 @@ type statementKind uint8
 const (
 	mutates statementKind = 1 << iota
 	sqliteWriter
+	readsRows
 )
 
 // classifySQL classifies the effective statements in an SQL string. The
@@ -19,7 +20,7 @@ func classifySQL(query string, postgres bool) statementKind {
 			continue
 		}
 		kind |= tokens.statement(token)
-		if kind == mutates|sqliteWriter {
+		if kind&(mutates|sqliteWriter) == mutates|sqliteWriter {
 			return kind
 		}
 		for token := tokens.next(); token != "" && token != ";"; token = tokens.next() {
@@ -28,27 +29,77 @@ func classifySQL(query string, postgres bool) statementKind {
 	return kind
 }
 
+// MutatesSQL reports whether query changes data, including several
+// statements submitted in one call and PostgreSQL data-modifying CTEs.
+func MutatesSQL(query string, postgres bool) bool {
+	_, writes, _ := statementCounts(query, postgres)
+	return writes > 0
+}
+
+// statementCounts counts attempted SQL work, including multiple mutations
+// submitted in one driver call and PostgreSQL data-modifying CTEs.
+func statementCounts(query string, postgres bool) (reads, writes, transactions int64) {
+	tokens := sqlTokens{rest: query, postgres: postgres, writes: &writes}
+	multiple := strings.ContainsRune(query, ';')
+	for token := tokens.next(); token != ""; token = tokens.next() {
+		if token == ";" {
+			continue
+		}
+		before := writes
+		transaction := strings.EqualFold(token, "BEGIN") || strings.EqualFold(token, "START")
+		if transaction {
+			body := tokens
+			readOnly := false
+			for part := body.next(); part != "" && part != ";"; part = body.next() {
+				if strings.EqualFold(part, "READ") && strings.EqualFold(body.next(), "ONLY") {
+					readOnly = true
+					break
+				}
+			}
+			if !readOnly {
+				transactions++
+			}
+		}
+		kind := tokens.statement(token)
+		if !transaction && (writes == before || kind&readsRows != 0) {
+			reads++
+		}
+		if !multiple {
+			break
+		}
+		for token := tokens.next(); token != "" && token != ";"; token = tokens.next() {
+		}
+	}
+	return reads, writes, transactions
+}
+
 func (s *sqlTokens) statement(verb string) statementKind {
 	var kind statementKind
 	if strings.EqualFold(verb, "WITH") {
 		verb, kind = s.withClause()
 	}
+	var effect statementKind
 	switch strings.ToUpper(verb) {
-	case "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ANALYZE", "ALTER", "DROP", "REINDEX", "TRUNCATE", "MERGE":
-		kind |= mutates | sqliteWriter
+	case "SELECT", "VALUES", "TABLE":
+		effect |= readsRows
+	case "UPSERT", "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ANALYZE", "ALTER", "DROP", "REINDEX", "TRUNCATE", "MERGE":
+		effect |= mutates | sqliteWriter
 	case "VACUUM":
 		// Compact already holds the SQLite gate when it runs VACUUM.
-		kind |= mutates
+		effect |= mutates
 	case "PRAGMA":
 		// PASSIVE checkpoints run beside writers. The explicit TRUNCATE
 		// checkpoint takes SQLite's writer lock and needs the Go gate too.
 		pragma := *s
 		if strings.EqualFold(pragma.next(), "wal_checkpoint") && pragma.next() == "(" &&
 			strings.EqualFold(pragma.next(), "TRUNCATE") && pragma.next() == ")" {
-			kind |= sqliteWriter
+			effect |= sqliteWriter
 		}
 	}
-	return kind
+	if s.writes != nil && effect&mutates != 0 {
+		(*s.writes)++
+	}
+	return kind | effect
 }
 
 // withClause skips CTE names, optional column lists and parenthesized
@@ -107,8 +158,10 @@ func (s *sqlTokens) skipGroup() {
 }
 
 type sqlTokens struct {
-	rest     string
-	postgres bool
+	rest        string
+	postgres    bool
+	writes      *int64
+	fingerprint bool
 }
 
 func (s *sqlTokens) next() string {
@@ -135,6 +188,12 @@ func (s *sqlTokens) next() string {
 			}
 			s.rest = q[end:]
 			continue
+		}
+		if s.fingerprint {
+			if token, size := fingerprintSQLToken(q); size != 0 {
+				s.rest = q[size:]
+				return token
+			}
 		}
 		end := 1
 		switch c := q[0]; {

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
@@ -29,10 +30,11 @@ func TestConsoleOwnerReset(t *testing.T) {
 	if _, err := local.CreateViewer(ctx, "viewer", "viewer password"); err != nil {
 		t.Fatal(err)
 	}
+	peer := "192.168.1.50:1234"
 	call := func(method, path, body string, status int, headers ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, "http://192.168.1.10/ether/api/"+path, strings.NewReader(body))
-		r.RemoteAddr = "192.168.1.50:1234"
+		r.RemoteAddr = peer
 		r.Header.Set("X-Ether-Request", "1")
 		r.Header.Set("Content-Type", "application/json")
 		for i := 0; i < len(headers); i += 2 {
@@ -49,9 +51,21 @@ func TestConsoleOwnerReset(t *testing.T) {
 	if got := call("GET", "bootstrap", "", 200); !strings.Contains(got.Body.String(), `"ownerResetAvailable":true`) {
 		t.Fatal("direct bootstrap did not advertise owner reset")
 	}
+	// Forwarded addresses from an untrusted peer fail at the LAN gate.
+	// A trusted LAN proxy reaches bootstrap but still cannot offer a reset.
+	call("GET", "bootstrap", "", 403, "X-Forwarded-For", "192.168.1.80")
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.Server.TrustedProxyCIDRs = []string{"192.168.1.51/32"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer = "192.168.1.51:1234"
 	if got := call("GET", "bootstrap", "", 200, "X-Forwarded-For", "192.168.1.80"); !strings.Contains(got.Body.String(), `"ownerResetAvailable":false`) {
 		t.Fatal("proxied bootstrap advertised owner reset")
 	}
+	call("POST", "auth/owner-reset/request", "", 403, "X-Forwarded-For", "192.168.1.80")
+	peer = "192.168.1.50:1234"
 	call("POST", "auth/owner-reset/request", "", 403, "Origin", "https://example.org")
 	call("POST", "auth/owner-reset/request", "", 403, "X-Ether-Request", "")
 

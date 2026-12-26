@@ -75,14 +75,33 @@ export function addRowHref(sourceKind: string): string {
   return choosePageHref(sourceKind);
 }
 
+const LIVE_ROW_KINDS = new Set([
+  "live",
+  "live-now",
+  "live-favourites",
+  "live-for-you",
+  "live-trending",
+  "live-popular",
+  "live-top-rated",
+  "live-new",
+  "live-news",
+  "live-events",
+  "live-sports",
+  "live-kids",
+  "live-music",
+  "live-talk",
+]);
+
+export function isLiveRowKind(kind: string): boolean {
+  return LIVE_ROW_KINDS.has(kind);
+}
+
 const HOME_ONLY_ETHER_ROWS = new Set([
   "featured-banner",
   "newly-available-episodes",
   "rediscover",
   "year-in-review",
-  "live-now",
   "playlists",
-  "live",
 ]);
 const SHOW_ONLY_ETHER_ROWS = new Set([
   "up-next",
@@ -112,7 +131,7 @@ export function pageFitsCollection(
       : undefined;
   const catalogue = page.catalogue ?? (Boolean(page.mediaType) && !page.pluginId);
   if (rowKind) {
-    if (HOME_ONLY_ETHER_ROWS.has(rowKind)) return false;
+    if (HOME_ONLY_ETHER_ROWS.has(rowKind) || isLiveRowKind(rowKind)) return false;
     if (SHOW_ONLY_ETHER_ROWS.has(rowKind)) {
       return catalogue && (!page.mediaType || page.mediaType === "show");
     }

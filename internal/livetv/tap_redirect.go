@@ -103,7 +103,7 @@ func (s *Service) fetchTap(ctx context.Context, cancel context.CancelFunc, g *in
 	s.tapRedirectMu.Unlock()
 	if ok && cached.until.After(s.o.Now()) {
 		// Leave the cached endpoint its full connect budget after any cooldown.
-		account, limit := s.tapSource(g)
+		account, limit := s.tapSource(ctx, g)
 		if account != "" {
 			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit); err != nil {
 				return nil, err

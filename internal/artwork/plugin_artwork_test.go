@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestPluginArtworkRedirectPolicyScopesCachedBytes(t *testing.T) {
@@ -93,5 +94,81 @@ func TestPluginArtworkAuthorizationDenialNotNegativeCached(t *testing.T) {
 	got, ct, err := images.GetPluginArtworkURL(ctx, original, "same-scope", authorize)
 	if err != nil || ct != "image/png" || !bytes.Equal(got, data) {
 		t.Fatalf("retry after authorization allowed: ct=%q err=%v (denial must not be negative-cached)", ct, err)
+	}
+}
+
+func TestPluginArtworkTransientFailureUsesShortBackoff(t *testing.T) {
+	data := testPNG(t, color.RGBA{R: 50, G: 190, B: 90, A: 255})
+	var fail503 atomic.Bool
+	var fail500 atomic.Bool
+	var slowFirst atomic.Bool
+	fail503.Store(true)
+	fail500.Store(true)
+	slowFirst.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/busy.png":
+			if fail503.Swap(false) {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
+		case "/flaky.png":
+			if fail500.Swap(false) {
+				http.Error(w, "upstream error", http.StatusInternalServerError)
+				return
+			}
+		case "/slow.png":
+			if slowFirst.Swap(false) {
+				// Hold only the first response until the real client times out.
+				// The retry must not depend on a 25 ms scheduling window.
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Error("the client did not cancel the first slow request")
+				}
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(srv.Close)
+
+	clock := newFakeClock()
+	images := NewImages(ImagesOptions{
+		HTTPClient: &http.Client{Timeout: time.Second},
+		Guard:      testGuard(map[string]*httptest.Server{"covers.example.test": srv}),
+		Now:        clock.Now,
+	})
+	t.Cleanup(images.Close)
+
+	authorize := func(ctx context.Context, _ *url.URL) (context.Context, error) { return ctx, nil }
+	ctx := context.Background()
+
+	// 1. 503 without Retry-After uses short 5s host pause instead of a 15-minute blackout.
+	if _, _, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/busy.png", "scope", authorize); err == nil {
+		t.Fatal("expected initial 503 to fail")
+	}
+	clock.Advance(6 * time.Second)
+	if got, ct, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/busy.png", "scope", authorize); err != nil || ct != "image/png" || !bytes.Equal(got, data) {
+		t.Fatalf("after 6s pause recovery: ct=%q err=%v, want 200 PNG", ct, err)
+	}
+
+	// 2. 500 uses short 15s transient negative cache instead of 15 minutes.
+	if _, _, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/flaky.png", "scope", authorize); err == nil {
+		t.Fatal("expected initial 500 to fail")
+	}
+	clock.Advance(16 * time.Second)
+	if got, ct, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/flaky.png", "scope", authorize); err != nil || ct != "image/png" || !bytes.Equal(got, data) {
+		t.Fatalf("after 16s transient neg recovery: ct=%q err=%v, want 200 PNG", ct, err)
+	}
+
+	// 3. First-request timeout is not negative-cached.
+	if _, _, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/slow.png", "scope", authorize); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first slow request: got %v, want a timeout", err)
+	}
+	if got, ct, err := images.GetPluginArtworkURL(ctx, "http://covers.example.test/slow.png", "scope", authorize); err != nil || ct != "image/png" || !bytes.Equal(got, data) {
+		t.Fatalf("immediate retry after timeout: ct=%q err=%v, want 200 PNG", ct, err)
 	}
 }

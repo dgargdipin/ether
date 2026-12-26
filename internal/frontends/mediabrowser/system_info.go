@@ -32,15 +32,12 @@ func (i *instance) dashboardRoutes() error {
 		h            http.HandlerFunc
 	}{
 		{"GET", "/web/ConfigurationPages", i.configurationPages},
+		{"GET", "/System/Configuration", i.serverConfiguration},
+		{"GET", "/System/Configuration/public", i.serverConfiguration},
 		{"GET", "/System/ActivityLog/Entries", i.activityLogEntries},
 		{"GET", "/ScheduledTasks", i.scheduledTasks},
 		{"GET", "/Items/Counts", i.itemCounts},
-	}
-	if i.protocol == "jellyfin" {
-		routes = append(routes, struct {
-			method, path string
-			h            http.HandlerFunc
-		}{"GET", "/System/Info/Storage", i.systemStorage})
+		{"GET", "/System/Info/Storage", i.systemStorage},
 	}
 	for _, rt := range routes {
 		if err := i.router.Handle(rt.method, rt.path, rt.h); err != nil {
@@ -214,7 +211,7 @@ func parseActivityTime(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// systemStorage answers Jellyfin's admin-only GET /System/Info/Storage with
+// systemStorage answers the admin-only GET /System/Info/Storage with
 // Ether's data/cache directories and underlying volume space.
 func (i *instance) systemStorage(w http.ResponseWriter, r *http.Request) {
 	viewer, ok := i.requireAdmin(w, r, false)
@@ -232,7 +229,7 @@ func (i *instance) systemStorage(w http.ResponseWriter, r *http.Request) {
 		cacheDir = i.host.CacheDir
 	}
 	webDir := ""
-	if i.host.ClientsDir != "" {
+	if i.protocol == "jellyfin" && i.host.ClientsDir != "" {
 		webDir = filepath.Join(i.host.ClientsDir, "jellyfin-web", webclient.Version)
 	}
 	imageCacheDir := cacheDir

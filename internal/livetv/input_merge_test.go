@@ -209,7 +209,7 @@ func TestChannelInputMergeAndProviderPriority(t *testing.T) {
 	}
 	wantAfterRefresh := []string{
 		"https://bravo.invalid/live/espn-uhd.m3u8",    // Bravo (#1), 4K/UHD (new feed!)
-		"https://bravo.invalid/live/espn-fhd-v2.m3u8", // Bravo (#1), FHD (URL rotated via mergeImportedStreams!)
+		"https://bravo.invalid/live/espn-fhd-v2.m3u8", // Bravo (#1), FHD (URL rotated via mergeImportedInputs!)
 		"https://bravo.invalid/live/espn-sd.m3u8",     // Bravo (#1), SD
 		"https://alpha.invalid/live/espn-4k.m3u8",     // Alpha (#2), 4K
 		"https://alpha.invalid/live/espn-hd.m3u8",     // Alpha (#2), HD

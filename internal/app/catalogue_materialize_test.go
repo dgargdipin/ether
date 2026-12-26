@@ -213,6 +213,7 @@ func TestCatalogueMaterializationIsolatesFailingSourceAndPersistsError(t *testin
 	}
 	a := &App{db: db, catalog: cat, collections: cols, pluginsRT: &pluginRuntime{mgr: mgr}}
 	a.wireCatalogueSources()
+	t.Cleanup(a.Close)
 
 	nextUpID := "stremio:catalogue-test:" + plugins.StremioCatalogKey(plugins.StremioCat{Type: "series", ID: "next-up"})
 	topShowsID := "stremio:catalogue-test:" + plugins.StremioCatalogKey(plugins.StremioCat{Type: "series", ID: "top-shows"})

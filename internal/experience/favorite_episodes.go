@@ -58,6 +58,7 @@ func (s *Service) favoriteEpisodePage(ctx context.Context, v *core.User, library
 		}
 	}
 	show := scopedShowFilter(q.Filter, v)
+	show.HideSpecialsInIndex, _ = s.d.Visibility.IndexedSeasonPolicy(ctx)
 	if s.d.PageExclusions != nil {
 		ex := s.d.PageExclusions(ctx, v, core.TypeEpisode)
 		if ex.Err != nil {

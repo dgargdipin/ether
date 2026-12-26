@@ -125,7 +125,11 @@ const fields = (): Field[] => [
 ];
 export function CatalogFilterBar({
   unified = false,
+  compactMobile = false,
   adaptiveToolbar = false,
+  hideFilterButton = false,
+  pickerOpen,
+  onPickerOpenChange,
   params,
   onChange,
   viewers,
@@ -143,7 +147,11 @@ export function CatalogFilterBar({
   leading?: ReactNode;
   actions?: ReactNode;
   unified?: boolean;
+  compactMobile?: boolean;
   adaptiveToolbar?: boolean;
+  hideFilterButton?: boolean;
+  pickerOpen?: boolean;
+  onPickerOpenChange?: (open: boolean) => void;
   aiEnabled?: boolean;
   aiBusy?: boolean;
   onAISearch?: (query: string) => void;
@@ -168,7 +176,12 @@ export function CatalogFilterBar({
   const raw = params.get("filters");
   const state = readQuery(raw);
   const [undo, setUndo] = useState<string | null>(null);
-  const [picker, setPicker] = useState(false);
+  const [internalPicker, setInternalPicker] = useState(false);
+  const picker = pickerOpen ?? internalPicker;
+  const setPicker = (next: boolean) => {
+    if (onPickerOpenChange) onPickerOpenChange(next);
+    else setInternalPicker(next);
+  };
   const [pickerSearch, setPickerSearch] = useState("");
   const [editing, setEditing] = useState<number | null>(null);
   const [draft, setDraft] = useState<Chip>({ field: "genre", op: "is", value: "" });
@@ -268,7 +281,11 @@ export function CatalogFilterBar({
   );
   return (
     <section
-      className={unified ? "catalog-query catalog-query-unified" : "catalog-query"}
+      className={
+        unified
+          ? `catalog-query catalog-query-unified${compactMobile ? " catalog-query-compact" : ""}`
+          : "catalog-query"
+      }
       aria-label={t("Catalog filters")}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
@@ -325,7 +342,7 @@ export function CatalogFilterBar({
           }
         />
         <div className="catalog-query-controls">
-          {!collection ? (
+          {!collection && !hideFilterButton ? (
             <CatalogToolbarTooltip label={t("Filter")} className="catalog-narrow-tooltip">
               <Button
                 size="sm"

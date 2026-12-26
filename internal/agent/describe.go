@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
+	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/llm"
 )
@@ -20,12 +21,22 @@ func (s *Service) DescribeCollectionAvailable() bool {
 // one headless turn. Its isolated catalogue enforces the route's read-only tool
 // boundary even if a model calls a tool that was never offered. The temporary
 // transcript is removed after the loop unwinds, including on cancellation.
-func (s *Service) DescribeCollection(ctx context.Context, query string) (spec *core.CollectionSpec, err error) {
+func (s *Service) DescribeCollection(ctx context.Context, query string) (*core.CollectionSpec, error) {
+	return s.DescribeCollectionForMedia(ctx, query, "")
+}
+
+// DescribeCollectionForMedia gives a Home screen draft the same media
+// selection as the collection editor's picker.
+func (s *Service) DescribeCollectionForMedia(ctx context.Context, query, mediaType string) (spec *core.CollectionSpec, err error) {
 	if !s.DescribeCollectionAvailable() {
 		return nil, fmt.Errorf("collection agent is not available")
 	}
 	ctx = core.WithoutCatalogViewer(ctx)
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	switch mediaType {
+	case collections.MediaMovie, collections.MediaShow, collections.MediaMixed:
+		ctx = collections.WithDescribeScope(ctx, mediaType, nil)
+	}
+	ctx, cancel := context.WithTimeout(ctx, unattendedTurnLimit)
 	defer cancel()
 	p := tools.Principal{IsOwner: true, Surface: "console"}
 	catalogue := tools.NewCatalogue()
@@ -42,7 +53,7 @@ func (s *Service) DescribeCollection(ctx context.Context, query string) (spec *c
 	// Share the configured model, prompts, token budget and actual tools. Cap
 	// this headless turn at four model steps, keeping its last successful draft.
 	runner := New(Options{Model: s.model, Catalogue: catalogue, Store: s.store, Logger: s.log,
-		MaxSteps: min(s.maxSteps, 4), TurnTimeout: s.timeout, TokenBudget: s.budget})
+		MaxSteps: 4, TokenBudget: s.budget})
 	runner.headlessDescribe = true
 	thread, err := s.store.CreateThread(ctx, threadTitle(query))
 	if err != nil {

@@ -7,9 +7,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// rescueAnswer makes inner's next answers (the rescue's) a public copy of
+// setRescueAnswer makes inner's next answers (the rescue's) a public copy of
 // the shared hash and a new hash C.
-func rescueAnswer(inner *gapIndexer) {
+func setRescueAnswer(inner *gapIndexer) {
 	inner.mu.Lock()
 	inner.canonical = []core.Release{hintTorrent("b-public", "Show.S01E28.720p.HDTV-GRP", hintHashShared, false), hintTorrent("c", "Show.S01E28.480p.WEB-DL-GRP", hintHashC, false)}
 	inner.mu.Unlock()
@@ -62,7 +62,7 @@ func TestSearchCacheHintsRefillPrivacyReachesRescue(t *testing.T) {
 		t.Fatal("the incomplete refill did not retain its private-copy evidence")
 	}
 	before := len(hinter.calls())
-	rescueAnswer(inner)
+	setRescueAnswer(inner)
 	ctx := core.WithIndexerPurpose(hintPlaybackCtx(t), core.IndexerPurposeRescue)
 	if _, path := svc.searchRescue(ctx, searchRequestFor(hintSearchTitle())); path != "live-complete" {
 		t.Fatalf("rescue answered from %q", path)
@@ -88,7 +88,7 @@ func TestSearchCacheHintsPreparedPrivacyReachesRescue(t *testing.T) {
 	}
 	hinter.calls()
 	svc.cachePreparedSources(hintSearchTitle(), map[string]core.Release{"b-file": {ID: "b-file", Protocol: core.ProtocolTorrent, InfoHash: hintHashShared, Private: true}})
-	rescueAnswer(inner)
+	setRescueAnswer(inner)
 	rctx := core.WithIndexerPurpose(hintPlaybackCtx(t), core.IndexerPurposeRescue)
 	if _, path := svc.searchRescue(rctx, req); path != "live-complete" {
 		t.Fatalf("rescue answered from %q", path)

@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -10,27 +11,29 @@ import (
 )
 
 func TestPlayPromotesInFlightWarmPastSpeculativeBudget(t *testing.T) {
-	parent, shutdown := context.WithCancel(context.Background())
-	defer shutdown()
-	live, stopPlay := context.WithTimeout(parent, 2*time.Second)
-	defer stopPlay()
-	foreground := make(chan context.Context, 1)
-	// The actual Play flight is already waiting when warm work starts.
-	foreground <- live
-	ctx, cancel := warmPreparationContext(parent, 20*time.Millisecond, foreground)
-	defer cancel()
-	// A probe completing after the speculative limit should still be usable.
-	select {
-	case <-ctx.Done():
-		t.Fatal("Play lost its in-flight warm work to the speculative timeout")
-	case <-time.After(80 * time.Millisecond):
-	}
-	stopPlay()
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("abandoned foreground work kept running")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		parent, shutdown := context.WithCancel(context.Background())
+		defer shutdown()
+		live, stopPlay := context.WithTimeout(parent, 2*time.Second)
+		defer stopPlay()
+		foreground := make(chan context.Context, 1)
+		// The actual Play flight is already waiting when warm work starts.
+		foreground <- live
+		ctx, cancel := warmPreparationContext(parent, 20*time.Millisecond, foreground)
+		defer cancel()
+		// A probe completing after the speculative limit should still be usable.
+		select {
+		case <-ctx.Done():
+			t.Fatal("Play lost its in-flight warm work to the speculative timeout")
+		case <-time.After(80 * time.Millisecond):
+		}
+		stopPlay()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("abandoned foreground work kept running")
+		}
+	})
 }
 
 func TestUnclaimedWarmStillExpiresAndShutdownCancelsPromotedWarm(t *testing.T) {

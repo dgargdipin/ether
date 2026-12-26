@@ -46,10 +46,25 @@ func rowDefinitions(section core.MediaType, groups ...[]*candRow) uint64 {
 	return h.Sum64()
 }
 
+func pluginCandidateMembership(rows []*candRow) uint64 {
+	h := fnv.New64a()
+	for _, row := range rows {
+		if row.kind != SourceShelf && row.kind != KindPluginFacet {
+			continue
+		}
+		_, _ = h.Write([]byte(row.id + "\x00"))
+		for _, item := range row.items {
+			_, _ = h.Write([]byte(item.t.Key.String() + "\x00"))
+		}
+	}
+	return h.Sum64()
+}
+
 func presentationKey(k memoKey, generic bool) memoKey {
 	k.model, k.stats, k.intent, k.lead, k.libraryCandidates = 0, 0, 0, 0, 0
 	k.cw = ""
 	k.owner = 0 // owner collections are rebuilt live; their refresh is not a new browsing session
+	k.pluginCandidates = 0
 	// Android and Android TV poll /hubs with a new count and often a new
 	// session id (memoKey carries neither client nor session). Those are the
 	// same browsing visit: one bandit sample per viewer and library surface
@@ -72,7 +87,6 @@ func (e *Engine) assemblePage(a *assembly, key memoKey, draft bool) []core.HomeR
 		return a.run()
 	}
 	e.presentationMu.Lock()
-	defer e.presentationMu.Unlock()
 	now := e.now()
 	if e.presentations == nil {
 		e.presentations = map[memoKey]presentation{}
@@ -87,6 +101,10 @@ func (e *Engine) assemblePage(a *assembly, key memoKey, draft bool) []core.HomeR
 			a.previous = coldOld.rows
 		}
 	}
+	e.presentationMu.Unlock()
+
+	// Ranking can consult catalogue sources. Keep it outside the lock so
+	// other viewers and libraries can read and publish their presentations.
 	rows := a.run()
 	if key.page == core.PageHome && a.plan != nil && a.plan.page.ListOrder {
 		// The draft can recover a row into the reserve pool. Keep the
@@ -110,6 +128,11 @@ func (e *Engine) assemblePage(a *assembly, key memoKey, draft bool) []core.HomeR
 			r.keys = append(r.keys, t.Key)
 		}
 		p.rows = append(p.rows, r)
+	}
+	e.presentationMu.Lock()
+	defer e.presentationMu.Unlock()
+	if current, ok := e.presentations[key]; ok && current.at.After(now) {
+		return rows
 	}
 	if len(e.presentations) >= maxPresentations {
 		var oldest memoKey

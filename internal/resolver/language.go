@@ -577,6 +577,10 @@ const (
 )
 
 func originalAudioPreference(rel core.Release, t *core.Title, original string) int {
+	// An unnamed dub is still playable, but has no evidence of original audio.
+	if len(rel.Info.Languages) == 0 && (rel.Info.Dubbed || releaseparse.ExplicitDub(rel.Name)) {
+		return 0
+	}
 	if !audioAcceptable(rel.Info, rel.SourceLanguage, []string{original}, t) {
 		return 0
 	}

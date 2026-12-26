@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -129,8 +130,8 @@ func clientEligibility(caps core.ClientCaps) (string, bool) {
 	excluded := slices.Clone(caps.BroadcastExclude)
 	slices.Sort(excluded)
 	excluded = slices.Compact(excluded)
-	extra := fmt.Sprintf("|%d|%d|%d|%d|%d|%q|%v|%v|%d", caps.DeviceMaxHeight, caps.QualityRuleMaxHeight, caps.QualityRuleMaxBitrateKbps,
-		caps.UploadBudgetCapKbps, caps.BroadcastBitrateKbps, excluded, caps.DVProfilesForced, caps.DeviceMaxHeightCaptured, caps.PreferredSourceHeight)
+	extra := fmt.Sprintf("|%d|%d|%d|%d|%d|%q|%v|%v|%d|%d|%v", caps.DeviceMaxHeight, caps.QualityRuleMaxHeight, caps.QualityRuleMaxBitrateKbps,
+		caps.UploadBudgetCapKbps, caps.BroadcastBitrateKbps, excluded, caps.DVProfilesForced, caps.DeviceMaxHeightCaptured, caps.PreferredSourceHeight, caps.ChannelPreloadMaxHeight(), caps.BroadcastLastResort)
 	sum := sha256.Sum256(append(b, extra...))
 	return hex.EncodeToString(sum[:12]), true
 }
@@ -154,15 +155,23 @@ func (m *Manager) rememberAudioFallback(key core.RatingKey, profile string, scop
 		})
 		return
 	}
-	if m.hasAudioFallbackDB() {
-		ctx, cancel := context.WithTimeout(context.Background(), audioFallbackDBTimeout)
-		defer cancel()
-		// The in-memory result is still usable when persistence fails.
-		_ = m.persistAudioFallback(ctx, k, now, exp)
+	if !m.hasAudioFallbackDB() {
+		return
+	}
+
+	// Give the transaction the same write budget it gets in the outbox.
+	ctx, cancel := context.WithTimeout(context.Background(), store.DefaultOutboxTimeout)
+	defer cancel()
+	if err := m.persistAudioFallback(ctx, k, now, exp); err != nil {
+		logger := m.log
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("persist audio fallback failed", "key", key, "release", releaseID, "err", err)
 	}
 }
 
-const audioFallbackDBTimeout = 250 * time.Millisecond
+const audioFallbackReadTimeout = 250 * time.Millisecond
 
 func (m *Manager) hasAudioFallbackDB() bool {
 	return m.resume != nil && m.resume.db != nil && (m.deps.Cluster == nil || m.deps.Cluster.NodeID() != "")
@@ -259,7 +268,7 @@ func (m *Manager) audioFallbackCached(ctx context.Context, key core.RatingKey, p
 		return ok
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, audioFallbackDBTimeout)
+	ctx, cancel := context.WithTimeout(ctx, audioFallbackReadTimeout)
 	defer cancel()
 	var expUnix int64
 	err := m.resume.db.QueryRowContext(ctx, `

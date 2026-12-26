@@ -362,6 +362,20 @@ func TestHiddenAppLibraryUnreachableAcrossPlaybackEndpoints(t *testing.T) {
 	}
 	stremioLazyURL := stremioResp.Streams[0].URL
 
+	// A Stremio catalog page checks its plugin cards in one batch. The batch
+	// must refuse exactly what the per-item check refuses.
+	stremioCtx := core.WithLiveApp(ctx, "stremio")
+	pageCheckAgrees := func(label string, want bool) {
+		t.Helper()
+		_, err := a.pluginPlayableTitle(stremioCtx, a.pluginsRT.kindCatalog, owner, stored.Key)
+		views, batchErr := a.pluginsRT.kindCatalog.ItemsMany(stremioCtx, []core.RatingKey{stored.Key, core.PluginKey(999_999)})
+		allowed := a.pluginPlayableViews(stremioCtx, a.pluginsRT.kindCatalog, owner, views)
+		if (err == nil) != want || batchErr != nil || allowed[stored.Key] != want || len(allowed) != map[bool]int{true: 1}[want] {
+			t.Fatalf("%s: item check %v, page check %v %v, want allowed=%v", label, err, allowed, batchErr, want)
+		}
+	}
+	pageCheckAgrees("published plugin card", true)
+
 	// Capture a Silo file_id + installation_id before hiding.
 	code, body = call(http.MethodGet, "/silo/api/v2/playback/capabilities", "", siloHeaders)
 	if code != http.StatusOK {
@@ -472,6 +486,7 @@ func TestHiddenAppLibraryUnreachableAcrossPlaybackEndpoints(t *testing.T) {
 	// Stremio: stream endpoint and previously issued lazy stream URL.
 	assert404("stremio stream", http.MethodGet, "/stremio/"+tokens["stremio"]+"/stream/movie/"+url.PathEscape(pkRef)+".json", "", nil)
 	assert404("stremio pre-hide lazy stream", http.MethodGet, stremioLazyURL, "", nil)
+	pageCheckAgrees("plugin card hidden from Stremio", false)
 
 	// Xtream: VOD playback stream.
 	assert404("xtream stream", http.MethodGet, xtreamPath, "", nil)

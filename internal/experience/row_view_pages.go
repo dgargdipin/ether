@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -57,45 +59,79 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		snapshot RowViewSnapshot
 		expires  int64
 	}
-	load := func(tx *sql.Tx) (map[string]record, error) {
+	load := func(loadCtx context.Context, tx *sql.Tx) (map[string]record, error) {
 		args := []any{u.ID, first.Device.ID, string(first.Protocol)}
-		args = append(args, ids...)
-		query := `SELECT snapshot,expires,payload FROM experience_row_views WHERE viewer_id=? AND device_id=? AND protocol=? AND snapshot IN (` + store.Placeholders(len(ids)) + `)`
-		if tx != nil && store.DialectOf(s.o.DB) == store.Postgres {
-			query += ` FOR SHARE`
-		}
-		var rows *sql.Rows
-		var e error
-		if tx == nil {
-			rows, e = s.o.DB.QueryContext(ctx, query, args...)
-		} else {
-			rows, e = tx.QueryContext(ctx, query, args...)
-		}
-		if e != nil {
-			return nil, e
-		}
-		defer rows.Close()
+		pending := s.pendingVisits(rowVisitScope{u.ID, first.Device.ID, string(first.Protocol)})
 		out := make(map[string]record, len(ids))
-		for rows.Next() {
-			var id, payload string
+		decode := func(id, payload string, expires int64) error {
 			var rec record
-			if e = rows.Scan(&id, &rec.expires, &payload); e != nil {
-				return nil, e
-			}
-			if rec.expires <= s.o.Now().UnixMilli() || json.Unmarshal([]byte(payload), &rec.snapshot) != nil || rowtext.Locale(rec.snapshot.Locale) != rowtext.Locale(first.Device.Language) {
-				return nil, ErrRowViewStale
+			rec.expires = expires
+			if expires <= s.o.Now().UnixMilli() || json.Unmarshal([]byte(payload), &rec.snapshot) != nil || rowtext.Locale(rec.snapshot.Locale) != rowtext.Locale(first.Device.Language) {
+				return ErrRowViewStale
 			}
 			out[id] = rec
+			return nil
 		}
-		if e = rows.Err(); e != nil {
-			return nil, e
+		var velaIDs []string
+		for _, id := range ids {
+			if strings.HasPrefix(id.(string), velaRowPrefix) {
+				velaIDs = append(velaIDs, id.(string))
+				continue
+			}
+			if row, ok := pendingVisitSnapshot(pending, id.(string)); ok {
+				if err := decode(id.(string), row.payload, row.expires); err != nil {
+					return nil, err
+				}
+			} else {
+				args = append(args, id)
+			}
+		}
+		if len(velaIDs) > 0 {
+			rows, err := s.loadVelaRows(loadCtx, velaIDs, first)
+			if err != nil {
+				return nil, err
+			}
+			for _, id := range velaIDs {
+				row := rows[id]
+				if err := decode(id, row.payload, row.expires); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(args) > 3 {
+			query := `SELECT snapshot,expires,payload FROM experience_row_views WHERE viewer_id=? AND device_id=? AND protocol=? AND snapshot IN (` + store.Placeholders(len(args)-3) + `)`
+			var db rowVisitQueryer = s.o.DB
+			if tx != nil {
+				db = tx
+				if store.DialectOf(s.o.DB) == store.Postgres {
+					query += ` FOR SHARE`
+				}
+			}
+			rows, err := db.QueryContext(loadCtx, query, args...)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id, payload string
+				var expires int64
+				if err := rows.Scan(&id, &expires, &payload); err != nil {
+					return nil, err
+				}
+				if err := decode(id, payload, expires); err != nil {
+					return nil, err
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
 		}
 		if len(out) != len(ids) {
 			return nil, ErrRowViewStale
 		}
 		return out, nil
 	}
-	records, err := load(nil)
+	records, err := load(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -115,8 +151,27 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 	}
 	var refs []core.NeutralEntryRef
 	spans := make([]int, len(reqs)+1)
+	totals := make([]int, len(reqs))
 	for n, id := range ids {
-		refs = append(refs, records[id.(string)].snapshot.Entries...)
+		entries := records[id.(string)].snapshot.Entries
+		q := reqs[n]
+		if strings.HasPrefix(id.(string), velaRowPrefix) {
+			// Vela's revision-scoped visits already hold ordered identities.
+			// Enforce current title policy on exactly the page being offered;
+			// a later cursor has to prove its own titles before it can serve.
+			var page []core.NeutralEntryRef
+			for _, ref := range entries {
+				if !rowViewKindAllowed(q.Kinds, frontend.RowEntryKind(ref.Kind)) {
+					continue
+				}
+				if totals[n] >= q.Offset && len(page) < q.Limit {
+					page = append(page, ref)
+				}
+				totals[n]++
+			}
+			entries = page
+		}
+		refs = append(refs, entries...)
 		spans[n+1] = len(refs)
 	}
 	validate := func(active *core.User, current bool) ([]frontend.RowEntry, error) {
@@ -152,7 +207,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		if _, err := validate(u, true); err != nil {
 			return nil, err
 		}
-		_, err := load(nil)
+		_, err := load(ctx, nil)
 		return nil, err
 	}
 	resolved, err := validate(u, false)
@@ -165,26 +220,31 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 	for n, q := range reqs {
 		rec := records[ids[n].(string)]
 		snap := rec.snapshot
-		entries := make([]frontend.RowEntry, 0, spans[n+1]-spans[n])
-		for _, entry := range resolved[spans[n]:spans[n+1]] {
-			allowed := len(q.Kinds) == 0
-			for _, kind := range q.Kinds {
-				if kind == entry.Kind {
-					allowed = true
+		entries := resolved[spans[n]:spans[n+1]]
+		total := totals[n]
+		start := min(q.Offset, total)
+		end := start + len(entries)
+		if !strings.HasPrefix(ids[n].(string), velaRowPrefix) {
+			filtered := make([]frontend.RowEntry, 0, len(entries))
+			for _, entry := range entries {
+				if rowViewKindAllowed(q.Kinds, entry.Kind) {
+					filtered = append(filtered, entry)
 				}
 			}
-			if allowed {
-				entry.Handle = ""
-				entries = append(entries, entry)
-			}
+			total = len(filtered)
+			start = min(q.Offset, total)
+			end = start + min(q.Limit, total-start)
+			entries = filtered[start:end]
 		}
-		start := min(q.Offset, len(entries))
-		end := min(start+q.Limit, len(entries))
+		// ResolveAll copies the entries for each occurrence in the visit.
+		for i := range entries {
+			entries[i].Handle = ""
+		}
 		description := &frontend.RowViewDescription{
 			RowView:    frontend.RowView{ID: q.ID, Key: snap.Row.ID, Title: snap.Row.Title, Kind: snap.Row.Kind, Purpose: snap.Row.Purpose, Layout: snap.Row.Layout, Rank: snap.Row.Rank, ExpiresAt: time.UnixMilli(rec.expires)},
 			Collection: snap.Row.Collection, Placement: snap.Placement, ViewID: snap.ViewID, Tab: snap.Tab, Item: snap.Item,
 		}
-		page := frontend.RowViewPage{Description: description, ExpiresAt: time.UnixMilli(rec.expires), RankedTop10: snap.Row.RankedTop10 || snap.Row.Layout.RankedTop10, Total: len(entries), TotalExact: !snap.Truncated, Truncated: snap.Truncated, More: end < len(entries), Entries: entries[start:end]}
+		page := frontend.RowViewPage{Description: description, ExpiresAt: time.UnixMilli(rec.expires), RankedTop10: snap.Row.RankedTop10 || snap.Row.Layout.RankedTop10, Total: total, TotalExact: !snap.Truncated, Truncated: snap.Truncated, More: end < total, Entries: entries}
 		pages[n] = page
 		offsets[n] = len(subjects)
 		if len(page.Entries) == 0 {
@@ -192,7 +252,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 		imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 		for _, entry := range page.Entries {
-			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
+			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist, DetailCollectionMember: entry.DetailCollectionMember})
 			if entry.Title != nil {
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}
@@ -203,7 +263,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 	}
 	current := func() bool {
-		if _, e := load(nil); e != nil {
+		if _, e := load(ctx, nil); e != nil {
 			return false
 		}
 		active, e := s.viewer(ctx, u, first.Device, first.Protocol)
@@ -213,7 +273,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		if _, e = validate(active, true); e != nil {
 			return false
 		}
-		_, e = load(nil)
+		_, e = load(ctx, nil)
 		return e == nil
 	}
 	if len(subjects) == 0 {
@@ -280,7 +340,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 	}
 	if tokens == nil {
 		expiry = time.Unix(s.o.Receipts.opts.Now().Add(s.o.Receipts.opts.TTL).Unix(), 0)
-		tokens, err = s.o.Receipts.issueBatchChecked(ctx, u, first.Device, first.Protocol, subjects, current, func(tx *sql.Tx) error { _, e := load(tx); return e })
+		tokens, err = s.o.Receipts.issueBatchChecked(ctx, u, first.Device, first.Protocol, subjects, current, func(fenceCtx context.Context, tx *sql.Tx) error { _, e := load(fenceCtx, tx); return e })
 		if errors.Is(err, viewerpolicy.ErrChanged) {
 			return nil, ErrRowViewStale
 		}
@@ -325,4 +385,8 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 	}
 	return pages, nil
+}
+
+func rowViewKindAllowed(kinds []frontend.RowEntryKind, kind frontend.RowEntryKind) bool {
+	return len(kinds) == 0 || slices.Contains(kinds, kind)
 }

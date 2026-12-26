@@ -141,8 +141,8 @@ func TestVelaSignInMethodSwitchesAndRevision(t *testing.T) {
 	if _, present := featAvail(caps0, "quickConnectApproval"); present {
 		t.Fatalf("unauthenticated capabilities must not advertise quickConnectApproval")
 	}
-	if caps0["revision"] != float64(0) {
-		t.Fatalf("default revision = %v, want 0", caps0["revision"])
+	if caps0["revision"] != float64(2) {
+		t.Fatalf("default revision = %v, want 2", caps0["revision"])
 	}
 	boot0, bootETag0 := getBoot()
 	bootCaps0 := boot0["capabilities"].(map[string]any)
@@ -159,8 +159,8 @@ func TestVelaSignInMethodSwitchesAndRevision(t *testing.T) {
 	if etag1 == etag0 {
 		t.Fatal("capabilities ETag did not change after passwordSignIn toggle")
 	}
-	if caps1["revision"] != float64(1) {
-		t.Fatalf("revision = %v, want 1", caps1["revision"])
+	if caps1["revision"] != float64(3) {
+		t.Fatalf("revision = %v, want 3", caps1["revision"])
 	}
 	if pw, _ := featAvail(caps1, "passwordSignIn"); pw {
 		t.Fatal("passwordSignIn should be false")
@@ -234,7 +234,7 @@ func TestVelaSignInMethodSwitchesAndRevision(t *testing.T) {
 		t.Fatal("all-off quickConnect should be false")
 	}
 
-	// Re-enabling all three with a higher revision still yields a fresh ETag vs revision 0.
+	// Re-enabling all three with a higher revision still yields a fresh ETag vs the initial revision.
 	cfg.Frontends["vela"] = config.Frontend{
 		CapabilitiesRevision: 5,
 		Settings: map[string]any{
@@ -244,8 +244,8 @@ func TestVelaSignInMethodSwitchesAndRevision(t *testing.T) {
 		},
 	}
 	caps5, etag5 := getCaps(false)
-	if etag5 == etag0 || caps5["revision"] != float64(5) {
-		t.Fatalf("expected revision 5 and fresh ETag after re-enable: rev=%v etag0=%q etag5=%q", caps5["revision"], etag0, etag5)
+	if etag5 == etag0 || caps5["revision"] != float64(7) {
+		t.Fatalf("expected revision 7 and fresh ETag after re-enable: rev=%v etag0=%q etag5=%q", caps5["revision"], etag0, etag5)
 	}
 }
 

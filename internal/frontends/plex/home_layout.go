@@ -60,14 +60,26 @@ func (s *Server) pageUsesSuggestionSlots(ctx context.Context, pr *Request, secti
 	return ok && designer.PageUsesSuggestionSlots(ctx, pr.User, section)
 }
 
+// recentlyAddedHomeSkip is what a library page's Recently Added leaves out
+// because the viewer's Home already shows it. The page layout applies the
+// same rule; removing them first lets the shelf show the next additions.
+func (s *Server) recentlyAddedHomeSkip(ctx context.Context, pr *Request, hc frontend.HubContext, section string) map[frontend.RatingKey]bool {
+	source, ok := s.recommender().(frontend.RecentlyAddedHomeSkipSource)
+	if !ok {
+		return nil
+	}
+	return source.RecentlyAddedHomeSkip(ctx, pr.User, hc, section)
+}
+
 func capHubCards(row model.Hub, count int) model.Hub {
 	total := len(row.Metadata) + len(row.Directory)
 	if total <= count {
 		return row
 	}
-	if row.TotalSize == nil && !row.More {
-		row.TotalSize = model.Ptr(total)
+	if row.TotalSize == nil {
+		row.TotalSize = row.MembershipSize
 	}
+	row.Key = shelfURL(row.Key, row.ShelfGeneration)
 	if len(row.Metadata) > count {
 		detailKey := row.HubKey
 		last := 0
@@ -77,8 +89,8 @@ func capHubCards(row model.Hub, count int) model.Hub {
 		})
 		if !strings.HasPrefix(detailKey, "/library/metadata/") {
 			row.HubKey = detailKey
-		} else if row.HubKey != "" && !strings.Contains(row.HubKey, "?") {
-			row.HubKey = pageableHubKey(row.HubKey, row.Key)
+		} else {
+			row.HubKey = pageableHubKey(shelfURL(row.HubKey, row.ShelfGeneration), row.Key)
 		}
 	}
 	directories := count - len(row.Metadata)
@@ -154,12 +166,24 @@ func finalizeHomeHubs(pr *Request, mc *model.MediaContainer, count int, keep fun
 // plexSplitContinueTV identifies the official TV apps observed assembling
 // Home from the dedicated Continue Watching deck and the promoted directories.
 func plexSplitContinueTV(pr *Request) bool {
+	if plexAndroidTVProduct(pr.Product) {
+		return true
+	}
 	switch strings.ToLower(strings.TrimSpace(pr.Product)) {
-	case "plex for android (tv)", "plex for amazon firetv", "plex for fire tv":
+	case "plex for amazon firetv", "plex for fire tv":
 		return true
 	default:
 		return false
 	}
+}
+
+// Android TV and Fire TV use the dedicated deck for Home Continue Watching.
+// Filter after layout so the Designer still assigns the other rows normally.
+func removePromotedHomeContinue(rows []model.Hub, served map[string]frontend.Hub) []model.Hub {
+	delete(served, "home.continue")
+	return slices.DeleteFunc(rows, func(row model.Hub) bool {
+		return row.HubIdentifier == "home.continue"
+	})
 }
 
 // splitContinueHomeScope recognizes a TV Home directory request. Library
@@ -179,8 +203,19 @@ func splitContinueHomeScope(pr *Request, q url.Values) bool {
 		q.Get("excludeElements") != "" && slices.Contains(fields, "file") && slices.Contains(fields, "tagline")
 }
 
+// homeContinueRequest reports whether a Continue Watching request is for Home
+// rather than for one library's own page. It is the one rule for what the row
+// covers and for leaving it out when Home shows it further down. A pin list
+// identifies Home even when the request names a single library, and so does a
+// list of directories, which no library page sends. Plex Web calls the route
+// only for Home, with its only pin as a single directory.
+func homeContinueRequest(pr *Request, q url.Values) bool {
+	directory := strings.TrimSpace(q.Get("contentDirectoryID"))
+	return directory == "" || q.Has("pinnedContentDirectoryID") || strings.Contains(directory, ",") || singlePinHomeClient(pr)
+}
+
 func (s *Server) movedHomeContinue(ctx context.Context, pr *Request) bool {
-	if !plexSplitContinueTV(pr) {
+	if plexSplitContinueTV(pr) || !designerHomeClient(pr) {
 		return false
 	}
 	layout, ok := s.recommender().(frontend.HomeRowPositionReader)
@@ -233,8 +268,8 @@ func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected ma
 	if selected != nil && !selected["home.ondeck"] {
 		return []hubSpec{cw}
 	}
-	spec := s.continueHub(ctx, pr, cwGlobal, Section{}, count)
-	episodes := spec.Items[:0]
+	spec := cw
+	episodes := make([]frontend.Title, 0, len(spec.Items))
 	for _, item := range spec.Items {
 		if item.Type == frontend.TypeEpisode {
 			episodes = append(episodes, item)
@@ -248,7 +283,8 @@ func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected ma
 }
 
 // placeHomeOnDeck replaces the producer's On Deck with the rendered progress
-// row at the same position, unless Continue Watching already shows its items.
+// row at the same position, unless Continue Watching already shows all its
+// items, also among others such as a half watched film.
 func (s *Server) placeHomeOnDeck(ctx context.Context, pr *Request, hc frontend.HubContext, hubs []frontend.Hub, selected map[string]bool, specs []hubSpec, painted []model.Hub) ([]frontend.Hub, *model.Hub) {
 	stripOnDeck := func() []frontend.Hub {
 		out := make([]frontend.Hub, 0, len(hubs))
@@ -264,21 +300,18 @@ func (s *Server) placeHomeOnDeck(ctx context.Context, pr *Request, hc frontend.H
 	}
 	cwRendered, ondeck := painted[0], painted[1]
 
-	same := len(ondeck.Metadata) > 0 && len(ondeck.Metadata) == len(cwRendered.Metadata)
 	keys := make(map[string]bool, len(cwRendered.Metadata))
 	for _, item := range cwRendered.Metadata {
 		keys[item.RatingKey] = true
 	}
-	for _, item := range ondeck.Metadata {
-		same = same && keys[item.RatingKey]
-	}
+	repeated := !slices.ContainsFunc(ondeck.Metadata, func(item model.Metadata) bool { return !keys[item.RatingKey] })
 	cwShown := selected == nil || selected["home.continue"]
 	if cwShown {
 		if layout, ok := s.recommender().(frontend.HomeRowLayoutGate); ok && !layout.HomeRowEnabled(ctx, pr.User, hc, "home.continue") {
 			cwShown = false
 		}
 	}
-	if len(ondeck.Metadata) == 0 || (same && cwShown) {
+	if len(ondeck.Metadata) == 0 || (repeated && cwShown) {
 		return stripOnDeck(), nil
 	}
 	out := make([]frontend.Hub, 0, len(hubs)+1)
@@ -393,7 +426,8 @@ func presentHub(h model.Hub, row frontend.NeutralHomeRow) model.Hub {
 		h.Metadata = withoutRowEpisodeCounts(h.Metadata)
 		listing := h.Key
 		h.Key = shelfPresentationURL(h.Key, episodeCountShelfParam)
-		if h.HubKey == listing || strings.Contains(h.HubKey, "etherHub=") {
+		detail, err := url.Parse(h.HubKey)
+		if h.HubKey == listing || (err == nil && detail.Query().Has("etherHub")) {
 			h.HubKey = shelfPresentationURL(h.HubKey, episodeCountShelfParam)
 		}
 	}
@@ -403,20 +437,14 @@ func presentHub(h model.Hub, row frontend.NeutralHomeRow) model.Hub {
 		h.HubKey = shelfPresentationValue(h.HubKey, rankedShelfParam, "0")
 	}
 	h.RankedTop10 = p.Numbered
+	h.CleanBackdrop = p.CleanBackdrop
 	h.Library = int64(p.Library)
+	h.ExplicitLibrary = p.ExplicitLibrary
 	h.Layout = p.Layout
 	// An inherited landscape card can also appear on a native hero row.
 	// Keep the hero when the owner hasn't picked a different row layout.
 	if p.Card == "landscape" && (h.Layout == frontend.RowStyleStandard || h.Layout == "" && h.Style != "hero") {
 		h.Layout = frontend.RowStyleWide
-	}
-	if h.Type == "collection" && h.Layout == frontend.RowStyleWide {
-		h.Directory = slices.Clone(h.Directory)
-		for n := range h.Directory {
-			if h.Directory[n].Art != "" {
-				h.Directory[n].Thumb = h.Directory[n].Art
-			}
-		}
 	}
 	switch h.Layout {
 	case "":
@@ -470,15 +498,24 @@ func stableHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 		if h.Layout == frontend.RowStyleHero && !h.RankedTop10 {
 			if painted, ok := paintHeroItems(h); ok {
 				h = painted
+				if !h.CleanBackdrop && pr != nil && pr.wideCardOverlays {
+					h.Metadata = append([]model.Metadata(nil), h.Metadata...)
+					heroCardMetadata(h.Metadata)
+				}
 			} else if len(h.Directory) == 0 || slices.ContainsFunc(h.Directory, func(card model.Directory) bool {
 				return card.Art == "" || card.Thumb == ""
 			}) {
 				h.Style = "shelf"
 			}
 		}
-		if !h.RankedTop10 && (h.PreviewOnFocus || h.Layout == frontend.RowStyleWide) {
+		wideOK := rankedCoverArt(pr)
+		applyWideCollectionArt(pr, &h)
+		if !h.RankedTop10 && wideOK && (h.PreviewOnFocus || h.Layout == frontend.RowStyleWide) {
 			h.Metadata = append([]model.Metadata(nil), h.Metadata...)
 			landscapeMetadata(h.Metadata, h.Layout == frontend.RowStyleWide)
+			if h.Layout == frontend.RowStyleWide && !h.CleanBackdrop && pr != nil && pr.wideCardOverlays {
+				wideCardMetadata(h.Metadata)
+			}
 		}
 		if h.RankedTop10 {
 			h = capHubCards(h, frontend.RankedRowSize)
@@ -495,7 +532,7 @@ func stableHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 			if !h.More {
 				h.TotalSize = model.Ptr(h.Size)
 			}
-		} else if h.Layout == frontend.RowStyleWide {
+		} else if h.Layout == frontend.RowStyleWide && wideOK {
 			h.Meta = wideDisplayImageMeta(pr, h)
 			if len(h.Metadata) > 0 {
 				markWideShelf(&h)
@@ -581,11 +618,7 @@ func keepHubMetadata(h model.Hub, keep func(model.Metadata) bool) (model.Hub, bo
 	}
 	if len(kept) != len(h.Metadata) {
 		if len(keys) > 0 {
-			_, query, hasQuery := strings.Cut(h.HubKey, "?")
-			h.HubKey = "/library/metadata/" + strings.Join(keys, ",")
-			if hasQuery {
-				h.HubKey += "?" + query
-			}
+			h.HubKey = composeHubKey(h.HubKey, "/library/metadata/"+strings.Join(keys, ","), nil)
 		} else {
 			h.HubKey = ""
 		}
@@ -670,11 +703,25 @@ func setCardImage(images []model.Image, image model.Image) []model.Image {
 	return append(slices.Clip(images), image)
 }
 
-// wideDisplayImageMeta tells clients that can read coverArt to allocate a
-// landscape card. The Web/desktop normalization quirk drops coverArt, so
-// those clients keep the artwork fallback in thumb.
+// applyWideCollectionArt swaps collection card thumbs to landscape art only
+// on Plex clients that render typed coverArt wide cards (Apple TV); other Plex
+// apps keep the collection's portrait poster.
+func applyWideCollectionArt(pr *Request, h *model.Hub) {
+	if h.Type == "collection" && h.Layout == frontend.RowStyleWide && rankedCoverArt(pr) {
+		h.Directory = slices.Clone(h.Directory)
+		for n := range h.Directory {
+			if h.Directory[n].Art != "" {
+				h.Directory[n].Thumb = h.Directory[n].Art
+			}
+		}
+	}
+}
+
+// wideDisplayImageMeta tells clients that render typed coverArt (Apple TV) to
+// allocate a landscape card. Other Plex apps draw portrait cards from thumb, so
+// Wide rows leave their artwork portrait.
 func wideDisplayImageMeta(pr *Request, h model.Hub) *model.Meta {
-	if len(h.Metadata) == 0 || !supportsCoverArtDisplayImage(pr) {
+	if len(h.Metadata) == 0 || !rankedCoverArt(pr) {
 		return h.Meta
 	}
 	meta := model.Meta{}
@@ -701,11 +748,87 @@ func wideDisplayImageMeta(pr *Request, h model.Hub) *model.Meta {
 
 // wideShelfParam carries the row's presentation into requests for its
 // items, whose metadata container has no Hub or Layout field.
-const wideShelfParam = "etherWide"
+const (
+	wideShelfParam          = "etherWide"
+	cleanBackdropShelfParam = "etherClean"
+	wideCardImageParam      = "wideCard"
+)
+
+func (s *Server) wideCardOverlaysAvailable() bool {
+	d := s.discovery()
+	return d != nil && d.Overlays != nil
+}
+
+func appendWideCardParam(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/library/metadata/") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	if q.Has("ranked") || q.Has(wideCardImageParam) {
+		return raw
+	}
+	q.Set(wideCardImageParam, "1")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// heroCardMetadata appends wideCard=1 to movie and show hero backdrop URLs
+// (Art and Image[type="background"]) while leaving portrait poster fields
+// (Thumb and Image[type="coverPoster"]) intact.
+func heroCardMetadata(items []model.Metadata) {
+	for i := range items {
+		m := &items[i]
+		if m.Type != "movie" && m.Type != "show" {
+			continue
+		}
+		m.Art = appendWideCardParam(m.Art)
+		if len(m.Image) > 0 {
+			images := slices.Clone(m.Image)
+			for j := range images {
+				if images[j].Type == "background" {
+					images[j].URL = appendWideCardParam(images[j].URL)
+				}
+			}
+			m.Image = images
+		}
+	}
+}
+
+// wideCardMetadata appends wideCard=1 to movie and show landscape artwork URLs
+// so Wide cards serve titled landscape art or server-composited backdrop+logo artwork.
+func wideCardMetadata(items []model.Metadata) {
+	for i := range items {
+		m := &items[i]
+		if m.Type != "movie" && m.Type != "show" {
+			continue
+		}
+		m.Thumb = appendWideCardParam(m.Thumb)
+		m.Art = appendWideCardParam(m.Art)
+		if len(m.Image) > 0 {
+			images := slices.Clone(m.Image)
+			for j := range images {
+				switch images[j].Type {
+				case "coverPoster", "background", "coverArt":
+					images[j].URL = appendWideCardParam(images[j].URL)
+				}
+			}
+			m.Image = images
+		}
+	}
+}
 
 func markWideShelf(h *model.Hub) {
 	h.Key = wideShelfURL(h.Key)
 	h.HubKey = wideShelfURL(h.HubKey)
+	if h.CleanBackdrop && !h.RankedTop10 {
+		h.Key = shelfPresentationURL(h.Key, cleanBackdropShelfParam)
+		h.HubKey = shelfPresentationURL(h.HubKey, cleanBackdropShelfParam)
+	}
 }
 
 func wideShelfURL(raw string) string {
@@ -717,12 +840,5 @@ func shelfPresentationURL(raw, param string) string {
 }
 
 func shelfPresentationValue(raw, param, value string) string {
-	u, err := url.Parse(raw)
-	if err != nil || raw == "" {
-		return raw
-	}
-	q := u.Query()
-	q.Set(param, value)
-	u.RawQuery = q.Encode()
-	return u.String()
+	return composeHubKey(raw, "", url.Values{param: {value}}, param)
 }

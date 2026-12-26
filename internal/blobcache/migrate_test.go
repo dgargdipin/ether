@@ -81,3 +81,61 @@ func TestImportLegacyVerifiesBeforeRemovingAndPreservesAlias(t *testing.T) {
 		t.Fatal("repeat", e)
 	}
 }
+
+func TestMergeAliasesReplacesEvictingConflict(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	a, b := sharedFileStore(t, dir, 1<<20), sharedFileStore(t, dir, 1<<20)
+	nsA := a.Namespace("games", Quota{})
+	nsB := b.Namespace("games", Quota{})
+
+	oldRef, err := nsA.Put(ctx, "slot", strings.NewReader("old-body"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRef, err := nsB.Put(ctx, "fresh", strings.NewReader("new-body"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHash, _ := oldRef.Hash()
+	newHash, _ := newRef.Hash()
+
+	// Remote eviction holding an exclusive read lease on the conflicting target
+	// must allow AddAliases to replace the alias without opening the target.
+	evictLease, err := nsA.lease("read", oldHash, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evictLease.Close()
+
+	if err := nsB.AddAliases(newRef, []string{"slot"}); err != nil {
+		t.Fatalf("AddAliases during remote eviction: %v", err)
+	}
+	if got, ok := nsB.LookupKey("slot"); !ok || got != newRef {
+		t.Fatalf("LookupKey(slot) = (%s, %v), want %s", got, ok, newRef)
+	}
+
+	// Local pending eviction on the conflicting target must likewise allow replacement.
+	thirdRef, err := nsB.Put(ctx, "third", strings.NewReader("third-body"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsB.mu.Lock()
+	if nsB.pendingBlobs == nil {
+		nsB.pendingBlobs = make(map[string]bool)
+	}
+	nsB.pendingBlobs[newHash] = true
+	nsB.mu.Unlock()
+	defer func() {
+		nsB.mu.Lock()
+		delete(nsB.pendingBlobs, newHash)
+		nsB.mu.Unlock()
+	}()
+
+	if err := nsB.AddAliases(thirdRef, []string{"slot"}); err != nil {
+		t.Fatalf("AddAliases during local pending eviction: %v", err)
+	}
+	if got, ok := nsB.LookupKey("slot"); !ok || got != thirdRef {
+		t.Fatalf("LookupKey(slot) = (%s, %v), want %s", got, ok, thirdRef)
+	}
+}

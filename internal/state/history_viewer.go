@@ -8,7 +8,14 @@ import (
 )
 
 func init() {
-	store.RegisterViewerMerge("state", []string{"state_history"}, mergeViewerHistory)
+	store.RegisterViewerMerge("state", completedYearHistoryTables, func(ctx context.Context, tx *sql.Tx, from, into int64) error {
+		// Moving history reprojects its completed events and counts distinct
+		// titles once, including titles already watched by the destination.
+		if err := mergeViewerHistory(ctx, tx, from, into); err != nil {
+			return err
+		}
+		return purgeViewerCompletedYears(ctx, tx, from)
+	})
 	store.RegisterViewerTable("state", "state_history_events", "user_id", store.ViewerMergeUnion)
 	store.RegisterViewerPurge("state", []string{"state_lifetime_events", "state_history_rank"}, purgeViewerLifetimeHistory)
 	store.RegisterViewerMerge("state", []string{"state_lifetime_events"}, func(ctx context.Context, tx *sql.Tx, from, into int64) error {

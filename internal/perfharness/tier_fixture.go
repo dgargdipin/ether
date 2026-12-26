@@ -567,7 +567,7 @@ func GenerateOffMirror(ctx context.Context, db *sql.DB, o OffMirror) (OffMirrorS
 	if err := catalog.RebuildSeasonEpisodeCounts(ctx, db); err != nil {
 		return sum, err
 	}
-	if err := catalog.RebuildLibraryCounts(ctx, db); err != nil {
+	if err := catalog.RebuildLibraryCounts(ctx, db, now); err != nil {
 		return sum, err
 	}
 	if !pg {

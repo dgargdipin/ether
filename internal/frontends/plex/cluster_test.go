@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -85,6 +89,137 @@ func TestClusterHeartbeatPreservesBrokerSessions(t *testing.T) {
 	if err := a.srv.cl.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plex_sessions WHERE surface IS NOT NULL`).Scan(&count); err != nil || count != 4 {
 		t.Fatalf("heartbeat removed broker sessions: count=%d err=%v", count, err)
 	}
+}
+
+func TestClusterTimelineWakeAccounting(t *testing.T) {
+	db := store.OpenTest(t)
+	f := newFixture(func(d *testServerDeps) { d.DisableEnrichment = true })
+	defer f.broker.Close(context.Background())
+	defer f.srv.Close()
+	c := newClusterState(f.srv, db, clusterbus.NewHub().Node("timeline-accounting"))
+	f.srv.cl = c
+	ticks := make(chan time.Time)
+	start := make(chan struct{})
+	startWorker := sync.OnceFunc(func() { close(start) })
+	go func() {
+		<-start
+		c.loop(ticks)
+	}()
+	defer func() {
+		// Release the worker for cleanup even if a request assertion fails.
+		c.cancel()
+		startWorker()
+	}()
+
+	request := func(method, state string, offset int, work *lifecycle.Activity) *store.QueryStats {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx, stats := store.WithQueryStats(perftrace.WithOrigin(ctx, "http plex"))
+		stats.TrackAllStatements()
+		ctx = perftrace.WithBackgroundWork(ctx, work)
+		target := fmt.Sprintf("/:/timeline?ratingKey=%s&state=%s&time=%d&duration=5400000", fightClub.Key, state, offset)
+		r := httptest.NewRequestWithContext(ctx, method, target, nil)
+		r.RemoteAddr = "192.168.1.50:51000"
+		r.Header.Set("X-Plex-Token", ownerToken)
+		r.Header.Set("X-Plex-Client-Identifier", "appletv-accounting")
+		r.Header.Set("X-Plex-Session-Identifier", "tv")
+		r.Header.Set("X-Plex-Product", "Plex for Apple TV")
+		r.Header.Set("X-Plex-Platform", "tvOS")
+		w := httptest.NewRecorder()
+		f.srv.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s %s timeline: status %d, body %s", method, state, w.Code, w.Body)
+		}
+		return stats
+	}
+	wait := func(work *lifecycle.Activity) {
+		t.Helper()
+		if done := work.Idle(); done != nil {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("session sync did not finish")
+			}
+		}
+	}
+	checkSync := func(stats *store.QueryStats, wantUpserts, wantReads int64) {
+		t.Helper()
+		var upserts, deletes, reads, other int64
+		for _, stmt := range stats.Statements() {
+			switch sql := strings.TrimSpace(stmt.SQL); {
+			case strings.HasPrefix(sql, "INSERT INTO plex_sessions"):
+				upserts += stmt.Count
+			case strings.HasPrefix(sql, "DELETE FROM plex_sessions"):
+				deletes += stmt.Count
+			case strings.HasPrefix(sql, "SELECT EXISTS(SELECT 1 FROM plex_sessions"):
+				reads += stmt.Count
+			case strings.Contains(sql, "plex_sessions"):
+				other += stmt.Count
+			}
+		}
+		if upserts != wantUpserts || deletes != 2 || reads != wantReads || other != 0 {
+			t.Fatalf("request session SQL: got %d upserts, %d deletes, %d existence reads and %d other statements, want %d, 2, %d and 0",
+				upserts, deletes, reads, other, wantUpserts, wantReads)
+		}
+	}
+	checkSharedRows := func(want int) {
+		t.Helper()
+		var count int
+		err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM plex_sessions WHERE node_id=? AND surface IS NULL AND protocol='plex'`, c.self).Scan(&count)
+		if err != nil || count != want {
+			t.Fatalf("shared Plex rows: got %d, want %d, error %v", count, want, err)
+		}
+	}
+
+	var playing, coalesced lifecycle.Activity
+	playingStats := request(http.MethodGet, "playing", 60000, &playing)
+	other, otherStats := store.WithQueryStats(perftrace.WithBackgroundWork(t.Context(), &coalesced))
+	c.pokeContext(other)
+	if playing.Busy() != 1 || coalesced.Busy() != 0 {
+		t.Fatalf("work after coalescing: playing=%d, later wake=%d", playing.Busy(), coalesced.Busy())
+	}
+	startWorker()
+	wait(&playing)
+	checkSync(playingStats, 1, 0)
+	if otherStats.Queries() != 0 {
+		t.Fatal("coalesced wake took credit for the first request's sync")
+	}
+
+	var paused lifecycle.Activity
+	pausedStats := request(http.MethodPost, "paused", 120000, &paused)
+	wait(&paused)
+	checkSync(pausedStats, 1, 0)
+	checkSharedRows(1)
+
+	var stopped lifecycle.Activity
+	stoppedStats := request(http.MethodPost, "stopped", 180000, &stopped)
+	wait(&stopped)
+	checkSync(stoppedStats, 0, 1)
+	checkSharedRows(0)
+
+	census := store.StartCensus()
+	defer census.Stop()
+	select {
+	case ticks <- time.Now():
+	case <-time.After(5 * time.Second):
+		t.Fatal("session loop did not receive the heartbeat")
+	}
+	// The loop received the tick before this wake, so the wake's completion
+	// also tells us the heartbeat finished without relying on real tick timing.
+	var barrier lifecycle.Activity
+	c.pokeContext(perftrace.WithBackgroundWork(t.Context(), &barrier))
+	wait(&barrier)
+	checkSync(stoppedStats, 0, 1)
+	for _, origin := range census.Origins() {
+		if origin.Origin == "plex session reconciliation" {
+			if origin.Reads != 1 || origin.Writes != 0 || origin.Transactions() != 0 {
+				t.Fatalf("idle heartbeat: reads=%d, writes=%d, transactions=%d", origin.Reads, origin.Writes, origin.Transactions())
+			}
+			return
+		}
+	}
+	t.Fatal("idle heartbeat was not attributed to Plex session reconciliation")
 }
 
 func TestClusterSessionsListedOnEveryNode(t *testing.T) {

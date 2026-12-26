@@ -397,7 +397,7 @@ export function RecordProblem({
                 </p>
                 <p>{t("Recording ends automatically after 60 minutes.")}</p>
                 {elapsed < 30 && <p>{t("Wait at least 30 seconds before finishing.")}</p>}
-                <label className="flex items-center gap-2">
+                <label className="flex items-center gap-2 max-md:min-h-10">
                   <input
                     type="checkbox"
                     checked={reproduced}
@@ -472,7 +472,7 @@ export function RecordProblem({
             )}
             {canSeal && (
               <div className="space-y-2 text-sm">
-                <label className="flex items-center gap-2">
+                <label className="flex items-center gap-2 max-md:min-h-10">
                   <input
                     type="checkbox"
                     checked={flags.includeTitles}
@@ -483,7 +483,7 @@ export function RecordProblem({
                   />
                   {t("Include titles and source names")}
                 </label>
-                <label className="flex items-center gap-2">
+                <label className="flex items-center gap-2 max-md:min-h-10">
                   <input
                     type="checkbox"
                     checked={flags.includeUsernames}
@@ -494,7 +494,7 @@ export function RecordProblem({
                   />
                   {t("Include usernames")}
                 </label>
-                <label className="flex items-center gap-2">
+                <label className="flex items-center gap-2 max-md:min-h-10">
                   <input
                     type="checkbox"
                     checked={flags.includeAddresses}

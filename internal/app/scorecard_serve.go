@@ -23,11 +23,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -440,17 +442,22 @@ func startScorecard(ctx context.Context, dir, username, password string, items [
 				// from this viewer's authenticated item-detail response. This
 				// fixture-only endpoint does not authorize playback.
 				handle := r.URL.Query().Get("handle")
-				if len(handle) != 36 {
+				if handle == "" || len(handle) > frontend.MaxVersionHandleLength {
 					http.NotFound(w, r)
 					return
 				}
-				var item int64
-				var release string
-				err := a.db.QueryRowContext(r.Context(), `SELECT item_id,release_id FROM sessions_version_ids WHERE handle=? AND surface=?`, handle, string(p)).Scan(&item, &release)
+				handles, err := sessions.NewVersionHandles(a.db, a.frontends.broker, p, a.cfg.DerivedKey("ether-version-id-v1"))
 				if err != nil {
 					http.NotFound(w, r)
 					return
 				}
+				scope := frontend.VersionScope{Viewer: viewer, Device: core.Device{ID: "scorecard-" + string(p)}, Protocol: p}
+				target, err := handles.(frontend.StoredVersionLookup).LookupStoredVersion(r.Context(), scope, handle)
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				item, release := target.Item, target.Release
 				entry, err := (scorecardSource{dir}).lookup(release)
 				if err != nil {
 					http.NotFound(w, r)
@@ -462,7 +469,7 @@ func startScorecard(ctx context.Context, dir, username, password string, items [
 					ItemID         string `json:"item_id"`
 					ReleaseID      string `json:"release_id"`
 					ExpectedSHA256 string `json:"expected_sha256"`
-				}{handle, ids.RatingKeyGUID(core.RatingKey(item)), release, entry.SHA256})
+				}{handle, ids.RatingKeyGUID(item), release, entry.SHA256})
 				return
 			}
 			if r.URL.Path == "/__scorecard/sessions" && r.Method == http.MethodGet {
@@ -585,6 +592,10 @@ func scorecardResolverTraces(traces []resolver.Trace) []map[string]any {
 				reason = c.Reason
 			case "":
 				reason = "none"
+			default:
+				if strings.HasPrefix(c.Reason, "season/episode mismatch") {
+					reason = "season/episode mismatch"
+				}
 			}
 			row := map[string]any{"rejected": c.Rejected, "reason": reason, "attempted": c.Attempted, "health_checked": c.HealthChecked, "healthy": c.Healthy}
 			if strings.HasPrefix(c.ReleaseID, "scorecard-") {

@@ -87,7 +87,7 @@ func subtitleDisplayAttributes(s frontend.StreamInfo) []string {
 	} else {
 		attributes = append(attributes, "Undefined")
 	}
-	if frontend.DescribeTrack(s).SDH {
+	if streamFlag(frontend.DescribeTrack(s).SDH, s.HearingImpaired) {
 		attributes = append(attributes, "Hearing Impaired")
 	}
 	if streamFlag(s.Default, s.DefaultDisposition) {

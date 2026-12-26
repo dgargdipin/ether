@@ -36,30 +36,35 @@ func artistReleaseOrder(dialect store.Dialect) string {
 		}
 		yearStart = "CAST(EXTRACT(EPOCH FROM make_date(CAST(year AS INTEGER), 1, 1)) AS BIGINT)"
 	}
-	var types, popularity []string
-	for _, key := range []string{"releaseType", "release_type", "albumType", "album_type", "type"} {
-		types = append(types, "NULLIF(TRIM("+textValue(key)+"), '')")
-	}
+	var popularity []string
 	for _, key := range []string{"popularity", "fans", "listeners"} {
 		value := numberValue(key)
 		popularity = append(popularity, "CASE WHEN ("+value+") > 0 THEN ("+value+") END")
 	}
-	rank := `CASE lower(COALESCE(` + strings.Join(types, ", ") + `, ''))
+	rank := musicReleaseRankSQL(textValue, "title")
+	date := "(-CASE WHEN released > 0 THEN released WHEN year BETWEEN 1 AND 9999 THEN " + yearStart + " ELSE 0 END)"
+	score := "(-COALESCE(" + strings.Join(popularity, ", ") + ", 0))"
+	// PostgreSQL needs every index expression in its own parentheses.
+	return "(" + rank + "), " + date + ", " + score + ", sort_title, seq"
+}
+
+func musicReleaseRankSQL(textValue func(string) string, title string) string {
+	var types []string
+	for _, key := range []string{"releaseType", "release_type", "albumType", "album_type", "type"} {
+		types = append(types, "NULLIF(TRIM("+textValue(key)+"), '')")
+	}
+	return `CASE lower(COALESCE(` + strings.Join(types, ", ") + `, ''))
 		WHEN 'album' THEN 0 WHEN 'studio' THEN 0 WHEN 'studio album' THEN 0 WHEN 'lp' THEN 0
 		WHEN 'ep' THEN 1 WHEN 'single' THEN 2
 		WHEN 'compilation' THEN 3 WHEN 'greatest hits' THEN 3 WHEN 'anthology' THEN 3 WHEN 'live' THEN 3 WHEN 'soundtrack' THEN 3
 		WHEN 'remix' THEN 4 WHEN 'remixes' THEN 4 WHEN 'b-side' THEN 4 WHEN 'b-sides' THEN 4
 		WHEN 'bsides' THEN 4 WHEN 'instrumental' THEN 4 WHEN 'karaoke' THEN 4
 		ELSE CASE
-			WHEN lower(title) LIKE '%remix%' OR lower(title) LIKE '%b-side%' OR lower(title) LIKE '%b side%' THEN 4
-			WHEN lower(title) LIKE '%greatest hits%' OR lower(title) LIKE '%best of%' OR lower(title) LIKE '%anthology%' OR lower(title) LIKE '%compilation%' THEN 3
+			WHEN lower(` + title + `) LIKE '%remix%' OR lower(` + title + `) LIKE '%b-side%' OR lower(` + title + `) LIKE '%b side%' THEN 4
+			WHEN lower(` + title + `) LIKE '%greatest hits%' OR lower(` + title + `) LIKE '%best of%' OR lower(` + title + `) LIKE '%anthology%' OR lower(` + title + `) LIKE '%compilation%' THEN 3
 			WHEN COALESCE(` + strings.Join(types, ", ") + `, '') = '' THEN 0
 			ELSE 5 END
 		END`
-	date := "(-CASE WHEN released > 0 THEN released WHEN year BETWEEN 1 AND 9999 THEN " + yearStart + " ELSE 0 END)"
-	score := "(-COALESCE(" + strings.Join(popularity, ", ") + ", 0))"
-	// PostgreSQL needs every index expression in its own parentheses.
-	return "(" + rank + "), " + date + ", " + score + ", sort_title, seq"
 }
 
 func (s *Service) ArtistReleases(ctx context.Context, q BrowseQuery) (BrowsePage, error) {
@@ -80,7 +85,7 @@ func (s *Service) ArtistReleases(ctx context.Context, q BrowseQuery) (BrowsePage
 
 	order := artistReleaseOrder(store.DialectOf(s.db))
 	where, args := plan.fullWhereAndArgs()
-	offset := 0
+	offset := max(q.Offset, 0)
 	if q.Cursor != "" {
 		if legacy, err := strconv.Atoi(q.Cursor); err == nil {
 			offset = max(0, legacy)
@@ -128,6 +133,6 @@ func (s *Service) ArtistReleases(ctx context.Context, q BrowseQuery) (BrowsePage
 	if err := s.hydrateArtSlice(ctx, page.Items); err != nil {
 		return BrowsePage{}, err
 	}
-	page.Total, page.TotalExact, err = s.resolveBrowseTotal(ctx, q, plan, true, parent, tally, q.Cursor == "" && page.NextCursor == "", len(page.Items))
+	page.Total, page.TotalExact, err = s.resolveBrowseTotal(ctx, q, plan, true, parent, tally, q.Cursor == "" && q.Offset == 0 && page.NextCursor == "", len(page.Items))
 	return page, err
 }

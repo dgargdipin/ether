@@ -98,7 +98,7 @@ export function UpdatePill({
       aria-label={ariaLabel}
       title={ariaLabel}
       className={cn(
-        "inline-flex shrink-0 cursor-pointer items-center rounded-full whitespace-nowrap transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        "inline-flex min-h-10 shrink-0 cursor-pointer items-center justify-center rounded-full whitespace-nowrap transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:min-h-0",
         className,
       )}
     >

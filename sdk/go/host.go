@@ -1248,6 +1248,9 @@ func (c *RemoteHostClient) StreamURLWithOptions(ctx context.Context, viewerID in
 		return "", fmt.Errorf("stream url: source must not be blank")
 	}
 	payload := map[string]any{"viewerId": viewerID, "itemRef": itemRef}
+	if opts.DeviceName != "" {
+		payload["deviceName"] = opts.DeviceName
+	}
 	if opts.PartIndex != nil {
 		payload["partIndex"] = *opts.PartIndex
 	}
@@ -1295,4 +1298,32 @@ func (*RemoteHostClient) FoldersHashPoll(context.Context, string) (FolderHashJob
 
 func (*RemoteHostClient) FoldersHashCancel(context.Context, string) (FolderHashJob, error) {
 	return FolderHashJob{}, fmt.Errorf("folders.hash requires the hosted runtime")
+}
+
+// ArtURL issues a short-lived URL for one stored item image.
+func (c *RemoteHostClient) ArtURL(ctx context.Context, itemRef string, options ArtURLOptions) (string, error) {
+	token, ok := ViewerTokenFromContext(ctx)
+	if !ok || token == "" {
+		return "", errors.New("art URL needs an authenticated adapter request")
+	}
+	var out struct {
+		URL string `json:"url"`
+	}
+	body := struct {
+		ItemRef string `json:"itemRef"`
+		ArtURLOptions
+	}{itemRef, options}
+	_, err := c.callJSONWithHeaders(ctx, http.MethodPost, "/ether/plugin-host/frontend/art-url",
+		map[string]string{HeaderViewerToken: token}, body, &out, false)
+	return out.URL, err
+}
+
+// ReportPlayback sends a viewer-scoped adapter timeline report.
+func (c *RemoteHostClient) ReportPlayback(ctx context.Context, report FrontendPlaybackReport) error {
+	token, ok := ViewerTokenFromContext(ctx)
+	if !ok || token == "" {
+		return errors.New("playback report needs an authenticated adapter request")
+	}
+	_, err := c.callJSONWithHeaders(ctx, http.MethodPost, "/ether/plugin-host/frontend/report-playback", map[string]string{HeaderViewerToken: token}, report, nil, false)
+	return err
 }

@@ -39,7 +39,7 @@ func reachesVaultCutoff(c candidate, p core.QualityProfile) bool {
 func skipLibrarySearch(ctx context.Context, req core.ResolveRequest) bool {
 	copyRetry := core.PlaybackVersionOfferDetails(ctx, req.Prefer).SameTier
 	return channelAvailabilityCheck(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsSpeculative(ctx) ||
-		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases) > 0)
+		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) > 0)
 }
 
 func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {
@@ -55,6 +55,11 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 	fingerprints := map[vault.Key]string{}
 	for _, e := range entries {
 		if e.Health == vault.HealthDead {
+			// A dead private copy still marks its hash after a restart, so
+			// Keep cannot bind a public twin of it as public.
+			if e.Private && core.KeepWork(ctx) {
+				core.NotePrivate(ctx, []core.Release{vaultSearchRelease(e)})
+			}
 			continue
 		}
 		releases = append(releases, vaultSearchRelease(e))
@@ -164,6 +169,50 @@ func vaultSearchRelease(e vault.Entry) core.Release {
 	return r
 }
 
+type vaultVersionPageKey struct{}
+
+type vaultVersionPage struct {
+	service *Service
+	lookup  vault.VersionSourcePage
+}
+
+// WithOnDeckReleasePage prepares local release reads for the admitted Plex
+// cards. Ranking, viewer policy and source availability still run per card.
+func (s *Service) WithOnDeckReleasePage(ctx context.Context, titles []core.Title) context.Context {
+	if len(titles) < 2 || ctx.Err() != nil {
+		return ctx
+	}
+	keys := make([]core.RatingKey, 0, len(titles))
+	requests := make([]core.SearchRequest, 0, len(titles))
+	for i := range titles {
+		title := &titles[i]
+		switch title.Key.Kind() {
+		case core.KindMovie, core.KindEpisode:
+			keys = append(keys, title.Key)
+			requests = append(requests, s.cachedSearchRequest(title))
+		}
+	}
+	if len(keys) < 2 {
+		return ctx
+	}
+	ctx = s.withReleaseSetPage(ctx, keys)
+	if reader, ok := s.vault.(vault.VersionSourcePageReader); ok {
+		if lookup, err := reader.ReadVersionSourcePage(ctx, requests); err == nil && lookup != nil {
+			ctx = context.WithValue(ctx, vaultVersionPageKey{}, vaultVersionPage{service: s, lookup: lookup})
+		}
+	}
+	return ctx
+}
+
+func (s *Service) versionSourceEntries(ctx context.Context, search core.SearchRequest) ([]vault.Entry, error) {
+	if page, ok := ctx.Value(vaultVersionPageKey{}).(vaultVersionPage); ok && page.service == s {
+		if entries, covered := page.lookup(search); covered {
+			return entries, nil
+		}
+	}
+	return s.vault.Search(ctx, search)
+}
+
 // withVaultVersionSources reads stored descriptors' metadata only. Torrent
 // vault entries need provider cache evidence before they can fill this gap.
 func (s *Service) withVaultVersionSources(ctx context.Context, title *core.Title, results []core.Release) []core.Release {
@@ -171,7 +220,7 @@ func (s *Service) withVaultVersionSources(ctx context.Context, title *core.Title
 		return results
 	}
 	search := s.cachedSearchRequest(title)
-	entries, err := s.vault.Search(ctx, search)
+	entries, err := s.versionSourceEntries(ctx, search)
 	if err != nil {
 		return results
 	}
@@ -207,6 +256,7 @@ func (s *Service) verifyVault(ctx context.Context, key vault.Key) error {
 	if s.verifier == nil {
 		return core.ErrNotAvailable
 	}
+	before, locked := s.checkScope() // the provider set this check speaks for
 	ctx, cancel := context.WithTimeout(ctx, playStartDeadline)
 	defer cancel()
 	r, err := s.vault.Get(ctx, key)
@@ -217,11 +267,30 @@ func (s *Service) verifyVault(ctx context.Context, key vault.Key) error {
 	if err != nil {
 		return err
 	}
+	health := vault.HealthOK
 	if !healthy {
-		s.persistWrite(ctx, func(ctx context.Context) error { return s.vault.MarkHealth(ctx, key, vault.HealthDead) })
+		health = vault.HealthDead
+	}
+	scope, current := s.landedScope(before, locked)
+	// Playback can queue this write. Keep an older result from replacing a
+	// verdict stored while verification or bookkeeping was in flight.
+	s.persistWrite(ctx, func(ctx context.Context) error {
+		if writer, ok := s.vault.(vault.HealthScope); ok {
+			if !current {
+				return nil // the providers changed during the check
+			}
+			_, err := writer.MarkCheckedHealthIfUnchanged(ctx, e, health, scope)
+			return err
+		}
+		if writer, ok := s.vault.(vault.ObservedHealthWriter); ok {
+			_, err := writer.MarkHealthIfUnchanged(ctx, e, health)
+			return err
+		}
+		return s.vault.MarkHealth(ctx, key, health)
+	})
+	if !healthy {
 		return core.ErrReleaseRejected
 	}
-	s.persistWrite(ctx, func(ctx context.Context) error { return s.vault.MarkHealth(ctx, key, vault.HealthOK) })
 	return nil
 }
 
@@ -307,4 +376,24 @@ func (s *Service) markKept(ctx context.Context, page []HistoryRecord) {
 	for i, pos := range positions {
 		page[pos].Kept = kept[i]
 	}
+}
+
+// checkScope snapshots the provider set before an article check.
+func (s *Service) checkScope() (string, bool) {
+	if s.providerScope == nil {
+		return "", false
+	}
+	return s.providerScope()
+}
+
+// landedScope is the scope a check's result is stored with. current is
+// false, and nothing may be stored, when the set changed meanwhile or a
+// provider was locked out before or after the check: it proves nothing
+// about the set.
+func (s *Service) landedScope(before string, lockedBefore bool) (scope string, current bool) {
+	after, lockedAfter := s.checkScope()
+	if after != before || lockedBefore || lockedAfter {
+		return "", false
+	}
+	return before, true
 }

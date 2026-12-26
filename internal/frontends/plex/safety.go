@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"reflect"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -44,6 +45,11 @@ func (s *Server) visibleTitles(ctx context.Context, u *frontend.User, ts []front
 }
 
 func (s *Server) visibleTitlesWithCtx(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title) []frontend.Title {
+	_, allowed := s.admitVisibleTitles(ctx, vis, u, ts)
+	return allowed
+}
+
+func (s *Server) admitVisibleTitles(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title) (context.Context, []frontend.Title) {
 	ctx = s.withRatingBatch(ctx, u, ts)
 	hasPlugin := false
 	for i := range ts {
@@ -59,7 +65,7 @@ func (s *Server) visibleTitlesWithCtx(ctx context.Context, vis frontend.Visibili
 				catalog = append(catalog, ts[i])
 			}
 		}
-		allowedCat := s.visibleTitlesWithCtx(ctx, vis, u, catalog)
+		ctx, allowedCat := s.admitVisibleTitles(ctx, vis, u, catalog)
 		catOK := make(map[frontend.RatingKey]bool, len(allowedCat))
 		for i := range allowedCat {
 			catOK[allowedCat[i].Key] = true
@@ -74,19 +80,16 @@ func (s *Server) visibleTitlesWithCtx(ctx context.Context, vis frontend.Visibili
 				out = append(out, ts[i])
 			}
 		}
-		return out
+		return ctx, out
 	}
-	if vis.TitleScope != nil && u != nil && !u.IsOwner && len(u.AllowedLibraries) > 0 {
-		s.playbackSections(ctx, u, ts)
-	}
-	out := vis.TitlesAllowedContext(ctx, u, ts)
+	ctx, out := vis.AdmitTitles(ctx, u, ts)
 	kept := out[:0]
 	for i := range out {
 		if s.plexMetaRatingAllowed(ctx, u, &out[i]) {
 			kept = append(kept, out[i])
 		}
 	}
-	return kept
+	return ctx, kept
 }
 
 func (s *Server) titleAllowed(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
@@ -146,10 +149,10 @@ func (s *Server) visibilityCtx(ctx context.Context) frontend.Visibility {
 				}
 			}
 			for _, sec := range secs {
-				if !movieOK && sec.Type == frontend.TypeMovie {
+				if !movieOK && (sec.Type == frontend.TypeMovie || sec.Mixed) {
 					movie, movieOK = sec, true
 				}
-				if !showOK && sec.Type == frontend.TypeShow {
+				if !showOK && (sec.Type == frontend.TypeShow || sec.Mixed) {
 					show, showOK = sec, true
 				}
 			}
@@ -161,7 +164,11 @@ func (s *Server) visibilityCtx(ctx context.Context) frontend.Visibility {
 		return movie.ID, movieOK
 	}
 	vis := s.visibilityWithSectionFor(sectionFor)
+	if reader, ok := s.exp().(frontend.LocalMovieReader); ok {
+		vis.LocalMovies = reader.ReadLocalMovieTitles
+	}
 	if _, ok := s.exp().(frontend.LibraryScopeReader); ok {
+		vis.PrepareTitleChecks = s.preparePlaybackTitleScopes
 		vis.TitleScope = func(ctx context.Context, u *frontend.User, t *frontend.Title) (context.Context, bool) {
 			id, ok := sectionFor(t.Type)
 			video := titleInSectionType(t.Type, frontend.TypeMovie) || titleInSectionType(t.Type, frontend.TypeShow)
@@ -170,6 +177,14 @@ func (s *Server) visibilityCtx(ctx context.Context) frontend.Visibility {
 			}
 			if u == nil || u.IsOwner || len(u.AllowedLibraries) == 0 {
 				return ctx, ok
+			}
+			if batch, ok := ctx.Value(playbackTitleScopesKey{}).(playbackTitleScopes); ok && batch.viewer == u {
+				if proof, found := batch.titles[t.Key]; found {
+					if proof.scoped {
+						ctx = frontend.WithLibraryVisibilityScope(ctx, proof.filter)
+					}
+					return ctx, proof.allowed
+				}
 			}
 			a, libs := s.playbackSections(ctx, u, []frontend.Title{*t})
 			sec, allowed := a.byLib[libs[t.Key]]
@@ -208,64 +223,63 @@ func (s *Server) openableTitles(ctx context.Context, u *frontend.User, ts []fron
 }
 
 func (s *Server) openableTitlesWith(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title, pinned bool) []frontend.Title {
+	ctx, titles, finish := s.prepareOpenableTitles(ctx, vis, u, ts)
+	if !pinned && len(titles) > 0 {
+		titles = vis.Available(ctx, u, titles)
+	}
+	return finish(titles)
+}
+
+// prepareOpenableTitles keeps the page's policy and ordering around an
+// availability check that can be shared by several pages.
+func (s *Server) prepareOpenableTitles(ctx context.Context, vis frontend.Visibility, u *frontend.User, ts []frontend.Title) (context.Context, []frontend.Title, func([]frontend.Title) []frontend.Title) {
 	_, local := localLibraryScope(ctx)
 	ctx = s.withRatingBatch(ctx, u, ts)
 	// Plugin and personal items are authorized by the Experience when projected;
 	// the catalogue openability and built-in visibility checks do not know them,
 	// so keep them without those filters (spec §6.4).
 	orig := ts
-	var kind, catalog []frontend.Title
+	var hasKind bool
+	var catalog []frontend.Title
 	for i := range ts {
 		if s.isExpKindKey(ts[i].Key) {
-			kind = append(kind, ts[i])
+			hasKind = true
 		} else {
 			catalog = append(catalog, ts[i])
 		}
 	}
-	if len(kind) > 0 && len(catalog) == 0 {
-		out := kind[:0]
-		for i := range kind {
-			if s.canSeePluginTitle(ctx, u, &kind[i]) {
-				out = append(out, kind[i])
-			}
-		}
-		return out
+	// Keep the prepared proof for inherited checks after availability filtering.
+	if len(catalog) > 0 {
+		ctx, catalog = s.admitVisibleTitles(ctx, vis, u, catalog)
+		ctx = s.withSeriesRows(ctx, u, catalog)
 	}
-	ts = catalog
-	// visibleTitlesWithCtx also applies the Plex metadata rating, in one batch.
-	ts = s.visibleTitlesWithCtx(ctx, vis, u, ts)
-	ctx = s.withSeriesRows(ctx, u, ts)
-	if !pinned {
-		ts = vis.Available(ctx, u, ts)
-	}
-	if len(kind) == 0 {
-		out := make([]frontend.Title, 0, len(ts))
-		for _, t := range ts {
+	return ctx, catalog, func(available []frontend.Title) []frontend.Title {
+		playable := make([]frontend.Title, 0, len(available))
+		for _, t := range available {
 			_, admitted := shelfMember(ctx, t.Key)
-			if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
-				out = append(out, t)
+			if (local || admitted || s.admittedTitle(&t) || vis.LocalMovieAllowed(ctx, u, t.Key)) && vis.Playable(ctx, u, &t) {
+				playable = append(playable, t)
 			}
 		}
-		return out
-	}
-	catOK := make(map[frontend.RatingKey]bool, len(ts))
-	for _, t := range ts {
-		_, admitted := shelfMember(ctx, t.Key)
-		if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
+		if !hasKind {
+			return playable
+		}
+		catOK := make(map[frontend.RatingKey]bool, len(playable))
+		for _, t := range playable {
 			catOK[t.Key] = true
 		}
-	}
-	out := make([]frontend.Title, 0, len(orig))
-	for i := range orig {
-		if s.isExpKindKey(orig[i].Key) {
-			if s.canSeePluginTitle(ctx, u, &orig[i]) {
+		out := make([]frontend.Title, 0, len(orig))
+		for i := range orig {
+			if s.isExpKindKey(orig[i].Key) {
+				if s.canSeePluginTitle(ctx, u, &orig[i]) {
+					out = append(out, orig[i])
+				}
+			} else if catOK[orig[i].Key] {
 				out = append(out, orig[i])
 			}
-		} else if catOK[orig[i].Key] {
-			out = append(out, orig[i])
 		}
+		return out
 	}
-	return out
 }
 
 func (s *Server) visibleTitle(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
@@ -278,6 +292,9 @@ func (s *Server) visibleTitleWith(ctx context.Context, vis frontend.Visibility, 
 	if t == nil {
 		return false
 	}
+	if vis.LocalMovieAllowed(ctx, u, t.Key) {
+		return s.plexMetaRatingAllowed(ctx, u, t)
+	}
 	if _, local := localLibraryScope(ctx); !local && !s.admittedTitle(t) {
 		return false
 	}
@@ -285,6 +302,76 @@ func (s *Server) visibleTitleWith(ctx context.Context, vis frontend.Visibility, 
 		return vis.TitleAllowedContext(ctx, u, t) && s.plexMetaRatingAllowed(ctx, u, t)
 	}
 	return vis.Visible(ctx, u, t) && s.plexMetaRatingAllowed(ctx, u, t)
+}
+
+// visibleCreditTitles checks the same policy as visibleTitleWith and groups
+// availability reads by library scope. The search supplies one row per key.
+func (s *Server) visibleCreditTitles(ctx context.Context, vis frontend.Visibility, u *frontend.User, titles []frontend.Title) map[frontend.RatingKey]bool {
+	type scopedCredits struct {
+		ctx    context.Context
+		scope  frontend.Filter
+		scoped bool
+		titles []frontend.Title
+	}
+	var groups []scopedCredits
+	visible := make(map[frontend.RatingKey]bool, len(titles))
+	_, local := localLibraryScope(ctx)
+	ctx = frontend.WithCatalogViewer(ctx, u)
+	if policy, ok := vis.Policy.(frontend.VisibilityEvidencePreparer); ok && len(titles) > 0 {
+		ctx = policy.PrepareVisibilityEvidence(ctx, u, titles)
+	}
+	// Each title below is checked under its own library scope. The
+	// request's admission then reads every one of these movies once per
+	// scope, never once per title.
+	ctx = vis.PrepareLocalMovies(ctx, u, titles)
+	rowVis := vis
+	if vis.TitleScope != nil {
+		rowVis.TitleScope, rowVis.SectionFor = nil, nil
+	}
+	if vis.TitleScope != nil && u != nil && !u.IsOwner && len(u.AllowedLibraries) > 0 {
+		s.playbackSections(ctx, u, titles)
+	}
+	for i := range titles {
+		title := &titles[i]
+		if !local && !s.admittedTitle(title) {
+			continue
+		}
+		if _, pinned := shelfMember(ctx, title.Key); pinned {
+			if vis.TitleAllowedContext(ctx, u, title) && s.plexMetaRatingAllowed(ctx, u, title) {
+				visible[title.Key] = true
+			}
+			continue
+		}
+		rowCtx := ctx
+		if vis.TitleScope != nil {
+			var ok bool
+			rowCtx, ok = vis.TitleScope(ctx, u, title)
+			if !ok {
+				continue
+			}
+		}
+		if !rowVis.Playable(rowCtx, u, title) || !s.plexMetaRatingAllowed(ctx, u, title) {
+			continue
+		}
+		scope, scoped := frontend.LibraryVisibilityScope(rowCtx)
+		// Plex's TitleScope only overrides the library visibility scope.
+		j := 0
+		for ; j < len(groups); j++ {
+			if groups[j].scoped == scoped && (!scoped || reflect.DeepEqual(groups[j].scope, scope)) {
+				break
+			}
+		}
+		if j == len(groups) {
+			groups = append(groups, scopedCredits{ctx: rowCtx, scope: scope, scoped: scoped})
+		}
+		groups[j].titles = append(groups[j].titles, *title)
+	}
+	for _, group := range groups {
+		for _, title := range vis.Available(group.ctx, u, group.titles) {
+			visible[title.Key] = true
+		}
+	}
+	return visible
 }
 
 func (s *Server) futurePlaybackTitle(t *frontend.Title) bool {
@@ -422,12 +509,14 @@ func (s *Server) withSeriesRows(ctx context.Context, u *frontend.User, ts []fron
 	if rows, ok := s.catalog().(frontend.VisibilityRowsCatalog); ok {
 		parents, err := rows.CachedVisibilityRows(ctx, shows, s.visibilityCtx(ctx).TitleFacts(u))
 		if err == nil {
-			merged := make(map[frontend.RatingKey]frontend.Title, len(have)+len(parents))
+			merged := make(map[frontend.RatingKey]frontend.Title, len(have)+len(shows))
 			for k, t := range have {
 				merged[k] = t
 			}
-			for k, t := range parents {
-				merged[k] = t
+			// An absent parent is a result of this batch too. A later card must
+			// not retry its lookup one at a time.
+			for _, k := range shows {
+				merged[k] = parents[k]
 			}
 			return context.WithValue(ctx, seriesRowsKey{}, merged)
 		}

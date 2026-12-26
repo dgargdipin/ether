@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -54,6 +55,9 @@ func TestDiscReleaseOfferMarkers(t *testing.T) {
 		"Hans.Zimmer.Live.in.Prague.2017.2160p.COMPLETE.UHD.BLURAY-SNTN":              "bluray",
 		"Zootopia.2.2025.COMPLETE.UHD.BLURAY-TMT":                                     "bluray",
 		"Movie.2001.2160p.UHD.BLURAY.REMUX":                                           "",
+		"Movie.1999.PAL.DVD9.REMUX-GRP":                                               "",
+		"Movie.2001.COMPLETE.UHD.BLURAY.REMUX-GRP":                                    "",
+		"Movie.2001.DVD9.DVDRip.x264-GRP":                                             "",
 		"Movie.2001.DVDRip":                                                           "",
 	} {
 		if got := releaseparse.DiscBackupFormat(name); got != want {
@@ -62,37 +66,85 @@ func TestDiscReleaseOfferMarkers(t *testing.T) {
 	}
 }
 
-func TestDiscVariantsReturnsBeforeSlowIndexer(t *testing.T) {
-	disc := withParsed(core.Release{
-		ID: "disc", Indexer: "gated-stream", Name: "The.Signal.1999.1080p.COMPLETE.BLURAY-FAST",
-		Size: 25 << 30, PubDate: time.Now().Add(-time.Hour), NZBURL: "https://example.invalid/disc",
-	})
-	idx := &gatedStreamIndexer{batch1: []core.Release{disc}, batch1Sent: make(chan struct{}), releaseSlow: make(chan struct{})}
-	svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+func TestResolveSetAsideSlowRecordsReasonWithoutFailover(t *testing.T) {
+	first := rel("slow-first", "The.Signal.1999.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRP", 24000)
+	second := rel("healthy-second", "The.Signal.1999.1080p.WEB-DL.H264.EAC3-GRP", 8000)
+	svc := New(&fakeIndexer{releases: []core.Release{first, second}}, fakeHealth{}, nil, testCfg(), Options{})
 	defer svc.Close()
-	defer close(idx.releaseSlow)
-	title := matrixTitle()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
-	started := time.Now()
-	got, err := svc.DiscVariants(core.WithExplicitPlay(core.WithDiscNavigation(ctx)), req, disc.ID, nil)
-	if err != nil || !slices.ContainsFunc(got, func(v core.ReleaseVariant) bool {
-		return v.DiscFormat == "bluray" && v.Release.ID == disc.ID
-	}) {
-		t.Fatalf("eligible disc did not return while slow indexer was blocked: %v, %v", got, err)
+
+	res, err := svc.Resolve(t.Context(), core.ResolveRequest{
+		Title:        matrixTitle(),
+		Client:       appleTVCaps(),
+		SetAsideSlow: []string{first.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("progressive disc discovery took %v", elapsed)
+	if res.Release.ID != second.ID {
+		t.Fatalf("resolved %s, want %s", res.Release.ID, second.ID)
 	}
-	if entry, cached := svc.searchEntryFor(svc.searchRequest(ctx, title)); !cached || !entry.incomplete {
-		t.Fatal("partial discovery was not cached as incomplete")
+	if slices.ContainsFunc(res.Alternates, func(r core.Release) bool { return r.ID == first.ID }) {
+		t.Fatalf("set-aside release %s remained in alternates: %+v", first.ID, res.Alternates)
 	}
-	req.Prefer, req.PreferredOnly = disc.ID, true
-	resolved, err := svc.Resolve(core.WithDiscNavigation(ctx), req)
-	if err != nil || resolved == nil || resolved.Release.ID != disc.ID {
-		t.Fatalf("selected disc could not resolve with indexer still blocked: %v, %v", resolved, err)
+	traces := svc.Traces()
+	if len(traces) == 0 {
+		t.Fatal("missing resolution trace")
 	}
+	tr := traces[0]
+	if tr.Failover {
+		t.Fatalf("set-aside slow trace recorded Failover=true: %+v", tr)
+	}
+	var sawSetAside bool
+	for _, c := range tr.Candidates {
+		if c.ReleaseID != first.ID {
+			continue
+		}
+		if !c.Rejected || c.Reason != ReasonSetAsideSlow {
+			t.Fatalf("candidate %s rejected=%v reason=%q, want %q", first.ID, c.Rejected, c.Reason, ReasonSetAsideSlow)
+		}
+		if bucket := rejectionBucket(c); bucket != "delivery" {
+			t.Fatalf("rejectionBucket(%q) = %q, want delivery", c.Reason, bucket)
+		}
+		sawSetAside = true
+	}
+	if !sawSetAside {
+		t.Fatalf("trace omitted set-aside candidate %s: %+v", first.ID, tr.Candidates)
+	}
+}
+
+func TestDiscVariantsReturnsBeforeSlowIndexer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		disc := withParsed(core.Release{
+			ID: "disc", Indexer: "gated-stream", Name: "The.Signal.1999.1080p.COMPLETE.BLURAY-FAST",
+			Size: 25 << 30, PubDate: time.Now().Add(-time.Hour), NZBURL: "https://example.invalid/disc",
+		})
+		idx := &gatedStreamIndexer{batch1: []core.Release{disc}, batch1Sent: make(chan struct{}), releaseSlow: make(chan struct{})}
+		svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+		defer svc.Close()
+		defer close(idx.releaseSlow)
+		title := matrixTitle()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
+		started := time.Now()
+		got, err := svc.DiscVariants(core.WithExplicitPlay(core.WithDiscNavigation(ctx)), req, disc.ID, nil)
+		if err != nil || !slices.ContainsFunc(got, func(v core.ReleaseVariant) bool {
+			return v.DiscFormat == "bluray" && v.Release.ID == disc.ID
+		}) {
+			t.Fatalf("eligible disc did not return while slow indexer was blocked: %v, %v", got, err)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("progressive disc discovery took %v", elapsed)
+		}
+		if entry, cached := svc.searchEntryFor(svc.searchRequest(ctx, title)); !cached || !entry.incomplete {
+			t.Fatal("partial discovery was not cached as incomplete")
+		}
+		req.Prefer, req.PreferredOnly = disc.ID, true
+		resolved, err := svc.Resolve(core.WithDiscNavigation(ctx), req)
+		if err != nil || resolved == nil || resolved.Release.ID != disc.ID {
+			t.Fatalf("selected disc could not resolve with indexer still blocked: %v, %v", resolved, err)
+		}
+	})
 }
 
 func TestDiscVariantsUsesNormalRankingNotDiscoveryOrder(t *testing.T) {

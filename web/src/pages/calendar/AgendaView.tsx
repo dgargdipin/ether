@@ -52,7 +52,7 @@ export function AgendaView({
         const near = Math.abs(daysBetween(today, day)) <= 1;
         return (
           <section key={day} aria-label={formatDay.long(day)} className="pt-4">
-            <header className="sticky top-0 z-10 -mx-3 flex items-center gap-3 bg-bg/95 px-3 py-2 backdrop-blur sm:-mx-5 sm:px-5">
+            <header className="z-10 -mx-3 flex items-center gap-3 bg-bg/95 px-3 py-2 backdrop-blur sm:-mx-5 sm:px-5 lg:sticky lg:top-0">
               <span
                 className={cn(
                   "grid size-11 shrink-0 place-items-center rounded-xl text-center leading-none ring-1",
@@ -87,7 +87,7 @@ export function AgendaView({
               <span className="ml-auto h-px flex-1 bg-border" aria-hidden />
             </header>
             {list.length === 0 ? (
-              <p className="ml-14 flex items-center gap-2 py-3 text-sm text-fg-muted">
+              <p className="ml-0 flex items-center gap-2 py-3 text-sm text-fg-muted sm:ml-14">
                 <Moon size={14} aria-hidden /> {t("Nothing airs today.")}
               </p>
             ) : (
@@ -142,7 +142,9 @@ function Row({
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1">
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="truncate text-sm font-semibold text-fg">{entry.title}</span>
+          <span className="text-sm font-semibold text-fg max-sm:line-clamp-2 max-sm:whitespace-normal sm:truncate">
+            {entry.title}
+          </span>
           <Badges entry={entry} />
         </span>
         <span className="flex items-center gap-1.5 text-xs text-fg-muted">

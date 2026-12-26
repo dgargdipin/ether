@@ -39,11 +39,16 @@ func (a *App) clusterManageHandler() http.Handler {
 			fail(400, "Node weight must be between 1 and 100.")
 			return
 		}
-		// A pending rolling update owns the drain state until it finishes.
+		// Manual API undrain must not clobber an active rolling update, CLI
+		// drain, or shutdown drain.
+		updaterDraining := false
 		if a.updates != nil && a.updates.mgr != nil {
 			st := a.updates.mgr.Status()
-			if st.Cluster != nil && st.Cluster.Draining {
-				fail(409, "A rolling update controls this node's maintenance state.")
+			updaterDraining = st.Cluster != nil && st.Cluster.Draining
+		}
+		if body.Draining != nil && !*body.Draining {
+			if updaterDraining || a.hasOtherDrainOwner(drainOwnerManual) {
+				fail(409, a.drainConflictMessage(updaterDraining))
 				return
 			}
 		}
@@ -54,7 +59,8 @@ func (a *App) clusterManageHandler() http.Handler {
 			}
 		}
 		if body.Draining != nil {
-			(&clusterUpdates{a: a}).SetDraining(*body.Draining)
+			a.setDrainOwner(drainOwnerManual, *body.Draining)
+			a.applyDrainState("manual")
 		}
 		if pg, ok := a.cluster.(*cluster.Postgres); ok {
 			pg.Beat()

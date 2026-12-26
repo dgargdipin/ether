@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,6 +155,9 @@ func TestHTTPSessionRangeRetryRefused(t *testing.T) {
 		if rec.Code != http.StatusRequestedRangeNotSatisfiable {
 			t.Fatalf("Range %q: status %d, want 416", rng, rec.Code)
 		}
+		if got := rec.Header().Get("X-Ether-Media-Error"); got != "" {
+			t.Fatalf("Range %q on idle session marked as %q", rng, got)
+		}
 		if fr.startCount() != starts {
 			t.Fatalf("Range %q restarted the encoder", rng)
 		}
@@ -167,6 +171,103 @@ func TestHTTPSessionRangeRetryRefused(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("Range bytes=0-: status %d, want 200", rec.Code)
 	}
+}
+
+func TestHTTPSessionRangeProbeDuringPlayback(t *testing.T) {
+	for _, tt := range []struct {
+		name, probeRange string
+		copyVideo        bool
+	}{
+		{name: "encode", probeRange: "bytes=2996-"},
+		{name: "mux", probeRange: "bytes=8388608-8388610", copyVideo: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fr := newFakeRunner()
+			fr.httpPayload = bytes.Repeat([]byte{1}, 2<<20)
+			m := newTestManager(t, fr, config.Transcode{HWAccel: "none"})
+			hs, err := m.StartHLS(t.Context(), core.HLSRequest{
+				SessionID: "playing-range", InputURL: "http://127.0.0.1/src",
+				Info: httpInfo(), Decision: core.Decision{Kind: core.DecisionTranscode, VideoCopy: tt.copyVideo, VideoCodec: "h264", AudioCodec: "aac", Container: "mkv"},
+				Protocol: core.ProtocolHTTP,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := hs.(core.HTTPSession)
+			probe := func(want string) {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodGet, "/", nil)
+				req.Header.Set("Range", tt.probeRange)
+				rec := httptest.NewRecorder()
+				stream.ServeHTTP(rec, req)
+				if got := rec.Header().Get("X-Ether-Media-Error"); rec.Code != http.StatusRequestedRangeNotSatisfiable || got != want {
+					t.Fatalf("probe returned status %d, marker %q, want 416 and %q", rec.Code, got, want)
+				}
+			}
+			probe("")
+
+			ctx, cancel := context.WithCancel(t.Context())
+			writer := &progressivePlaybackWriter{
+				ResponseRecorder: httptest.NewRecorder(),
+				writing:          make(chan struct{}), release: make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(writer.release) }) }
+			defer func() {
+				cancel()
+				release()
+			}()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer func() {
+					// A real HTTP server handles aborts of committed responses.
+					if v := recover(); v != nil && v != http.ErrAbortHandler {
+						panic(v)
+					}
+				}()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+				req.Header.Set("Range", "bytes=0-")
+				stream.ServeHTTP(writer, req)
+			}()
+			select {
+			case <-writer.writing:
+			case <-time.After(10 * time.Second):
+				t.Fatal("playback did not write a second block")
+			}
+			starts := fr.startCount()
+			probe("range_while_streaming")
+			if fr.startCount() != starts {
+				t.Fatal("range probe restarted playback")
+			}
+
+			cancel()
+			probe("")
+			release()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("canceled reader did not finish")
+			}
+			probe("")
+		})
+	}
+}
+
+type progressivePlaybackWriter struct {
+	*httptest.ResponseRecorder
+	writing chan struct{}
+	release chan struct{}
+	writes  int
+}
+
+func (w *progressivePlaybackWriter) Write(data []byte) (int, error) {
+	w.writes++
+	if w.writes == 2 {
+		close(w.writing)
+		<-w.release
+	}
+	return w.ResponseRecorder.Write(data)
 }
 
 func TestRangeStartsAfterZero(t *testing.T) {

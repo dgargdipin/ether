@@ -44,14 +44,13 @@ func VersionOfferFrom(title *core.Title, variant core.ReleaseVariant) VersionOff
 		ID:      variant.ID,
 		Name:    variant.Label,
 		Edition: variant.Edition,
-		Media:   variant.Info,
 		AddedAt: title.DateAdded(time.Now()),
 	}
 	var runtime time.Duration
 	if title != nil {
 		runtime = title.Runtime
 	}
-	offer.Media.BitrateKbps = variant.DisplayBitrateKbps(runtime)
+	offer.Media = variant.DisplayMedia(runtime)
 	if !published.IsZero() {
 		value := published
 		offer.Publication = &value

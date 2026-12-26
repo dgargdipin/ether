@@ -767,6 +767,8 @@ type fakePlayback struct {
 	stopped  []string
 	touched  []string
 	prepared int
+	// Separate playback nodes generate independent source IDs in production.
+	sessionIDPrefix string
 	// resolution, when set, makes prepared sessions on-demand sources.
 	resolution *core.Resolution
 }
@@ -788,7 +790,7 @@ func (p *fakePlayback) Prepare(_ context.Context, u *core.User, k core.RatingKey
 		return nil, err
 	}
 	p.prepared++
-	id := fmt.Sprintf("ps-%d-%s-%d", u.ID, caps.ClientID, k)
+	id := p.sessionIDPrefix + fmt.Sprintf("ps-%d-%s-%d", u.ID, caps.ClientID, k)
 	if ps, ok := p.sessions[id]; ok {
 		return ps, nil
 	}
@@ -987,6 +989,7 @@ type fakeTranscoder struct {
 	lastOpts core.DecideOptions
 	lastCaps core.ClientCaps
 	rungs    []core.HLSRung
+	probes   int // Probe calls
 }
 
 func newFakeTranscoder(d core.Decision) *fakeTranscoder {
@@ -994,7 +997,16 @@ func newFakeTranscoder(d core.Decision) *fakeTranscoder {
 }
 
 func (t *fakeTranscoder) Probe(context.Context, string) (*core.MediaInfo, error) {
+	t.mu.Lock()
+	t.probes++
+	t.mu.Unlock()
 	return nil, fmt.Errorf("no probe")
+}
+
+func (t *fakeTranscoder) probeCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.probes
 }
 func (t *fakeTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
 	t.mu.Lock()
@@ -1066,6 +1078,18 @@ func (c *fakeCollections) CreateSmart(context.Context, core.Collection) (*core.C
 	return nil, fmt.Errorf("no")
 }
 func (c *fakeCollections) DeleteSmart(context.Context, core.RatingKey) error { return nil }
+
+func (c *fakeCatalog) StoredTitleKeys(_ context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stored := map[core.RatingKey]bool{}
+	for _, key := range keys {
+		if _, ok := c.titles[key]; ok {
+			stored[key] = true
+		}
+	}
+	return stored, nil
+}
 
 type fakeRecommender struct {
 	home    []core.Hub
@@ -1410,6 +1434,10 @@ func (t fixtureTranscoder) current() core.Transcoder {
 			if tc := rt.currentTranscoder(); tc != nil {
 				return tc
 			}
+		} else if rt, ok := t.f.srv.getHost().Sessions.(*sessions.LocalRuntime); ok {
+			if tc := rt.Transcoder(); tc != nil {
+				return tc
+			}
 		}
 	}
 	return t.f.trans
@@ -1464,6 +1492,21 @@ func (t fixtureTrickplay) SetTrickplayFallback(id string, jpeg []byte) {
 	if p := t.provider(); p != nil {
 		p.SetTrickplayFallback(id, jpeg)
 	}
+}
+func (t fixtureTrickplay) TrickplayEnabled() bool {
+	d, ok := t.provider().(core.TrickplayDemand)
+	return ok && d.TrickplayEnabled()
+}
+func (t fixtureTrickplay) RequestTrickplay(ctx context.Context, src core.TrickplaySource) {
+	if d, ok := t.provider().(core.TrickplayDemand); ok {
+		d.RequestTrickplay(ctx, src)
+	}
+}
+func (t fixtureTrickplay) StoredTrickplayIndex(src core.TrickplaySource) string {
+	if p, ok := t.provider().(core.StoredTrickplay); ok {
+		return p.StoredTrickplayIndex(src)
+	}
+	return ""
 }
 func (t fixtureTrickplay) CancelTrickplay(id string) {
 	if p := t.provider(); p != nil {
@@ -1936,6 +1979,16 @@ func storeVerifiedGUID(db *sql.DB, key core.RatingKey, guid string, tmdb int64, 
 	}
 	_, err := db.Exec(`INSERT INTO plexguid_identity(rating_key,guid,tmdb,title,year,credits_rule) VALUES(?,?,?,?,?,2)`, int64(key), guid, tmdb, title, year)
 	return err
+}
+
+// PublishedVersionSlots treats every set as published unless the source
+// says otherwise, as the app does for a held release set.
+func (t testEditions) PublishedVersionSlots(ctx context.Context, req core.ResolveRequest, max int) ([]core.ReleaseVariant, bool) {
+	if published, ok := t.src.(frontend.PublishedVersionSlots); ok {
+		return published.PublishedVersionSlots(ctx, req, max)
+	}
+	versions, err := t.VersionSlots(ctx, req, max, false)
+	return versions, err == nil
 }
 
 func (t testEditions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, labels bool) ([]core.ReleaseVariant, error) {

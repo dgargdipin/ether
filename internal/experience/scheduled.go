@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -49,31 +50,55 @@ func (s *Service) appendScheduled(ctx context.Context, v *core.User, parent *cor
 	}
 	now := time.Now()
 	extra := []core.Title{}
-	for _, season := range seasons {
-		episodes, err := s.d.Scheduled(ctx, season.Key)
-		if errors.Is(err, core.ErrNotFound) {
-			continue
+	var batch map[core.RatingKey][]core.Title
+	var batched bool
+	if s.d.ScheduledSeasonBatch != nil && parent.Type == core.TypeShow && core.PublishedAvailability(ctx) {
+		keys := make([]core.RatingKey, 0, len(seasons))
+		for _, season := range seasons {
+			keys = append(keys, season.Key)
 		}
+		var err error
+		batch, batched, err = s.d.ScheduledSeasonBatch(ctx, parent.Key, keys)
 		if err != nil {
 			return nil, err
 		}
-		for _, episode := range episodes {
-			if seen[episode.Key] || episode.Type != core.TypeEpisode || !episodeInSeason(episode, season.Key) {
+	}
+	var candidates []core.Title
+	for _, season := range seasons {
+		episodes := batch[season.Key]
+		if !batched {
+			var err error
+			episodes, err = s.d.Scheduled(ctx, season.Key)
+			if errors.Is(err, core.ErrNotFound) {
 				continue
 			}
-			if episode.Released.IsZero() || !episode.Released.After(now) {
-				continue
-			}
-			if !s.scheduledAllowed(ctx, v, &episode) {
-				continue
-			}
-			ok, err := s.matchesUserQuery(ctx, v, episode, q)
 			if err != nil {
 				return nil, err
 			}
-			if !ok {
+		}
+		for _, episode := range episodes {
+			if seen[episode.Key] || episode.Type != core.TypeEpisode || !episodeInSeason(episode, season.Key) ||
+				episode.Released.IsZero() || !episode.Released.After(now) {
 				continue
 			}
+			if !s.scheduledPlayable(ctx, v, &episode) {
+				continue
+			}
+			candidates = append(candidates, episode)
+		}
+	}
+	listed := s.d.Visibility.Listed(core.WithCatalogViewer(ctx, v), candidates)
+	allowed := make(map[core.RatingKey]bool, len(listed))
+	for _, episode := range listed {
+		allowed[episode.Key] = true
+	}
+	candidates = slices.DeleteFunc(candidates, func(episode core.Title) bool { return !allowed[episode.Key] })
+	filtered, err := s.filterTitleCandidates(ctx, v, candidates, q)
+	if err != nil {
+		return nil, err
+	}
+	for _, episode := range filtered {
+		if !seen[episode.Key] {
 			seen[episode.Key] = true
 			extra = append(extra, episode)
 		}
@@ -196,6 +221,52 @@ func (s *Service) futureSeasonEpisodes(ctx context.Context, v *core.User, show c
 	return extra, nil
 }
 
+func episodePlaceholderQuery(parent *core.Title, q frontend.ItemQuery) bool {
+	return (parent.Type == core.TypeSeason || parent.Type == core.TypeShow && q.Recursive) &&
+		!q.Resumable && q.Watched == nil && q.Favorite == nil && q.StartAt == 0 && q.AdjacentTo == 0 &&
+		q.Sort != core.SortEpisodeSequence
+}
+
+func (s *Service) waitingEpisodes(ctx context.Context, v *core.User, items []core.Title) map[core.RatingKey]core.Title {
+	if s.d.GatedEpisodes == nil {
+		return nil
+	}
+	candidates := s.d.GatedEpisodes(core.WithCatalogViewer(ctx, v), items)
+	if len(candidates) == 0 {
+		return nil
+	}
+	vis := s.d.Visibility
+	vis.FilterAvailable = nil
+	candidates = vis.Available(ctx, v, candidates)
+	allowed, err := s.readSectionOrFilterAllowedBatch(ctx, v, candidates, vis.SectionFor, s.d.CachedGetMany)
+	if err != nil {
+		return nil
+	}
+	vis = withoutSectionCheck(vis)
+	waiting := make(map[core.RatingKey]core.Title)
+	for _, ep := range candidates {
+		if allowed[ep.Key] && vis.Playable(ctx, v, &ep) {
+			ep.AwaitingEpisodeRelease = true
+			waiting[ep.Key] = ep
+		}
+	}
+	return waiting
+}
+
+func (s *Service) waitingEpisodeDetail(ctx context.Context, v *core.User, key core.RatingKey) *core.Title {
+	if key.Kind() != core.KindEpisode || s.d.CachedGet == nil || s.d.GatedEpisodes == nil {
+		return nil
+	}
+	ep, err := s.d.CachedGet(ctx, key)
+	if err != nil || ep == nil || ep.Key != key {
+		return nil
+	}
+	if title, ok := s.waitingEpisodes(ctx, v, []core.Title{*ep})[key]; ok {
+		return &title
+	}
+	return nil
+}
+
 func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.RatingKey, q frontend.ItemQuery) (core.Page, bool, error) {
 	if s.d.SeasonEpisodes == nil || !q.Recursive || key.Kind() != core.KindShow || q.Season == nil || q.Limit < 0 || q.Limit > 1000 || q.Offset < 0 || (q.Limit == 0 && q.Offset != 0) || q.AdjacentTo != 0 || q.StartAt != 0 || q.Resumable || q.Watched != nil || q.Favorite != nil || q.Desc || q.Sort != "" || !plainItemFilter(q.Filter) {
 		return core.Page{}, false, nil
@@ -249,6 +320,21 @@ func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.Rating
 	if err != nil {
 		return core.Page{}, true, err
 	}
+	var waiting map[core.RatingKey]core.Title
+	if len(out) < len(matched) {
+		waiting = s.waitingEpisodes(ctx, v, matched)
+	}
+	if len(waiting) > 0 {
+		for _, title := range out {
+			waiting[title.Key] = title
+		}
+		out = out[:0]
+		for _, title := range matched {
+			if visible, ok := waiting[title.Key]; ok {
+				out = append(out, visible)
+			}
+		}
+	}
 	return core.Page{Items: out, Total: aired.Total + len(future)}, true, nil
 }
 
@@ -260,15 +346,17 @@ func (s *Service) scheduleBlocked(ctx context.Context, v *core.User, show core.R
 	return err != nil || grouped[show]
 }
 
-func (s *Service) scheduledAllowed(ctx context.Context, v *core.User, title *core.Title) bool {
+func (s *Service) scheduledPlayable(ctx context.Context, v *core.User, title *core.Title) bool {
 	if title == nil || s.d.Visibility.SectionFor == nil {
 		return false
 	}
 	id, ok := s.d.Visibility.SectionFor(title.Type)
-	if !ok || !SectionAllowed(v, id) || !s.d.Visibility.Playable(ctx, v, title) {
-		return false
-	}
-	return true
+	return ok && SectionAllowed(v, id) && s.d.Visibility.Playable(ctx, v, title)
+}
+
+func (s *Service) scheduledAllowed(ctx context.Context, v *core.User, title *core.Title) bool {
+	return s.scheduledPlayable(ctx, v, title) &&
+		len(s.d.Visibility.Listed(core.WithCatalogViewer(ctx, v), []core.Title{*title})) > 0
 }
 
 func (s *Service) vibeMembers(ctx context.Context, v *core.User, query string, q frontend.ItemQuery) ([]core.Title, error) {

@@ -217,7 +217,12 @@ func TestMediaBrowserRealExperience(t *testing.T) {
 			for _, step := range []struct {
 				suffix        string
 				ticks, resume int64
-			}{{"Progress", 10000000, 0}, {"Progress", 6000000000, 6000000000}, {"Stopped", 9000000000, 9000000000}} {
+			}{
+				// A short report below the minimum keeps the saved point (#1555).
+				{"Progress", 10000000, syncedTicks},
+				{"Progress", 6000000000, 6000000000},
+				{"Stopped", 9000000000, 9000000000},
+			} {
 				suffix, ticks := step.suffix, step.ticks
 				res := call("POST", "/"+surface+"/Sessions/Playing/"+suffix, fmt.Sprintf(`{"ItemId":%q,"PositionTicks":%d}`, liveID, ticks), signed.AccessToken)
 				if res.Code != 204 {

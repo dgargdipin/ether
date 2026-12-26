@@ -2,6 +2,8 @@ package plugins
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -47,7 +49,31 @@ func TestContentIntegrationConfigurationVisibility(t *testing.T) {
 	}
 	check(false)
 	name, _ := contentEnvironment(rec.Manifest, "token")
+	checkSettings := func(want bool) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/settings", nil)
+		req.SetPathValue("id", rec.ID)
+		w := httptest.NewRecorder()
+		env.m.handleGetSettings(w, req)
+		var reply struct {
+			Settings                   map[string]any
+			IntegrationSettingPresence map[string]bool
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+			t.Fatalf("settings status = %d, want valid JSON", w.Code)
+		}
+		if got, ok := reply.IntegrationSettingPresence["token"]; !ok || got != want {
+			t.Fatalf("credential presence = %v, want %t", reply.IntegrationSettingPresence, want)
+		}
+		if _, ok := reply.Settings["token"]; ok || strings.Contains(w.Body.String(), "example-protected-token") ||
+			strings.Contains(w.Body.String(), "example-setup-token") {
+			t.Fatal("settings response leaked integration credentials")
+		}
+	}
+	t.Setenv(name, "")
+	checkSettings(false)
 	t.Setenv(name, "example-protected-token")
+	checkSettings(true)
 	status := check(true)[1]
 	if status.Locks["token"] != name || status.Values["token"] != savedSecret {
 		t.Fatalf("credential was not locked and masked: %+v", status)
@@ -74,6 +100,7 @@ func TestContentIntegrationConfigurationVisibility(t *testing.T) {
 	if err != nil || got != "example-setup-token" {
 		t.Fatalf("the declared setup step did not persist its token, %v", err)
 	}
+	checkSettings(true)
 	settings, _, err = env.m.GetSettings(ctx, rec.ID)
 	if err != nil || settings["token"] != savedSecret {
 		t.Fatalf("stored setup credential is not masked, %v", err)

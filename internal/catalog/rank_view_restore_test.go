@@ -5,12 +5,119 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestRankReadProjectionsCastRank(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection := regexp.MustCompile(`(?is)\bSELECT\s+([^;]*?)\s+FROM\s+catalog_rank\b`)
+	rank := regexp.MustCompile(`(?i)\brk\b|^\s*(?:\w+\.)?\*\s*$`)
+	cast := regexp.MustCompile(`(?i)CAST\(\s*-?(?:MIN\()?(?:\w+\.)?rk\)?\s+AS DOUBLE PRECISION\)`)
+	positions := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(positions, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			literal, ok := node.(*ast.BasicLit)
+			if !ok || literal.Kind != token.STRING {
+				return true
+			}
+			sql, err := strconv.Unquote(literal.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, result := range projection.FindAllStringSubmatch(sql, -1) {
+				if rank.MatchString(cast.ReplaceAllString(result[1], "")) {
+					t.Errorf("%s returns rank without a double precision cast: %s", positions.Position(literal.Pos()), result[0])
+				}
+			}
+			return false
+		})
+	}
+}
+
+func TestRankRebuildWidensLegacyPostgresWithPreparedReaders(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) == "" {
+		t.Skip("requires PostgreSQL")
+	}
+	ctx := context.Background()
+	c, _ := rankViewFixture(t, ctx)
+	// Three pinned readers, the rebuild's advisory-lock session, and a
+	// connection to execute the rebuild's transactions.
+	c.db.SetMaxOpenConns(6)
+	for _, stmt := range []string{
+		`DROP VIEW catalog_rank`,
+		`ALTER TABLE catalog_rank_a ALTER COLUMN rk TYPE REAL`,
+		`ALTER TABLE catalog_rank_b ALTER COLUMN rk TYPE REAL`,
+		`CREATE VIEW catalog_rank AS SELECT ` + rankColumns + ` FROM catalog_rank_b`,
+		`UPDATE catalog_titles SET popularity=100.000001 WHERE key=` + strconv.FormatInt(int64(core.MovieKey(1)), 10),
+	} {
+		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reads []*sql.Stmt
+	for range 3 {
+		conn, err := c.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		stmt, err := conn.PrepareContext(ctx, rankByKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { stmt.Close() })
+		reads = append(reads, stmt)
+	}
+	read := func(want float64) {
+		t.Helper()
+		for _, stmt := range reads {
+			var got float64
+			if err := stmt.QueryRowContext(ctx, int64(core.MovieKey(1))).Scan(&got); err != nil || got != want {
+				t.Fatalf("prepared rank read = %v, %v, want %v", got, err, want)
+			}
+		}
+	}
+	oldSide := rankSideOf(t, ctx, c.db)
+	read(-1)
+	rankBuildHook = func() {
+		read(-1)
+		if side := rankSideOf(t, ctx, c.db); side != oldSide {
+			t.Fatalf("live side changed during build: %s", side)
+		}
+	}
+	t.Cleanup(func() { rankBuildHook = nil })
+	if _, err := c.RebuildRank(ctx); err != nil {
+		t.Fatal(err)
+	}
+	read(-100.000001)
+	for _, table := range []string{"catalog_rank", "catalog_rank_a", "catalog_rank_b"} {
+		if typ, err := rankFloatOf(ctx, c.db, table); typ != rankFloatPG || err != nil {
+			t.Fatalf("%s rank type = %q, %v", table, typ, err)
+		}
+	}
+}
 
 // rankViewFixture stores movies and rebuilds the rank once, so the live
 // copy is catalog_rank_b and catalog_rank_a is the emptied, retired one.

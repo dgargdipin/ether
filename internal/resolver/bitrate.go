@@ -1,7 +1,6 @@
 package resolver
 
 import (
-	"math"
 	"regexp"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -29,8 +28,8 @@ func effectiveMaxSizeMBPerMin(profileMax float64, info core.ReleaseInfo) float64
 // bitrateFloorMbps is the average bitrate below which a release of this
 // resolution and source is a starved re-encode rather than what its name
 // claims: a "2160p" BluRay rip at 5 Mbps looks worse than a good 1080p.
-// Untouched web streams are allowed less (services ship efficient HEVC);
-// 0 means no floor applies.
+// UHD floors already account for efficient encodes. The HD floors start
+// from H.264 rates. A zero floor disables the check.
 func bitrateFloorMbps(info core.ReleaseInfo, animation bool) float64 {
 	var floor float64
 	switch {
@@ -63,25 +62,17 @@ func bitrateFloorMbps(info core.ReleaseInfo, animation bool) float64 {
 	default:
 		return 0
 	}
+	if info.Height < 2160 && info.Source != core.SourceRemux {
+		switch info.VideoCodec {
+		case "hevc", "av1", "vp9":
+			floor *= 0.55
+		}
+	}
 	if animation {
 		// Flat colour compresses far better than live action.
 		floor /= 2
 	}
 	return floor
-}
-
-// starvedPenalty drops a release below its floor under a well-encoded
-// release one resolution down, HDR, codec and audio bonuses included: a
-// starved "4K" keeps no advantage from its label.
-func starvedPenalty(height int) float64 {
-	switch {
-	case height >= 2160:
-		return 60
-	case height >= 1080:
-		return 30
-	default:
-		return 10
-	}
 }
 
 // averageMbps is a release's average bitrate over the title's runtime.
@@ -92,22 +83,10 @@ func averageMbps(size int64, t *core.Title) (float64, bool) {
 	return float64(size) * 8 / t.Runtime.Seconds() / 1e6, true
 }
 
-// bitrateScore rates how well a release's bitrate serves its resolution:
-// a penalty below the floor, and up to 8 points for twice to four times
-// the floor, so a fuller encode beats a starved one of the same name.
-func bitrateScore(rel core.Release, t *core.Title) float64 {
+// belowBitrateFloor grades the release independently of profile preferences.
+func belowBitrateFloor(rel core.Release, t *core.Title) bool {
 	mbps, ok := averageMbps(rel.Size, t)
-	if !ok {
-		return 0
-	}
-	floor := bitrateFloorMbps(rel.Info, isAnimation(t))
-	if floor <= 0 {
-		return 0
-	}
-	if mbps < floor {
-		return -starvedPenalty(rel.Info.Height)
-	}
-	return min(8, 4*math.Log2(mbps/floor))
+	return ok && mbps < bitrateFloorMbps(rel.Info, isAnimation(t))
 }
 
 func isAnimation(t *core.Title) bool {
@@ -134,10 +113,15 @@ func sameTier(a, b candidate) bool {
 		return a.keys.addonOrder == b.keys.addonOrder
 	}
 	return a.keys.position == b.keys.position &&
-		qualityTier(a.rel.Info) == qualityTier(b.rel.Info) &&
+		SameVideoTier(a.rel.Info, b.rel.Info) &&
 		a.starved == b.starved &&
 		a.langOK == b.langOK &&
 		a.langRank == b.langRank
+}
+
+// SameVideoTier compares the picture quality used by the ranked release race.
+func SameVideoTier(a, b core.ReleaseInfo) bool {
+	return qualityTier(a) == qualityTier(b)
 }
 
 // sameQuality reports releases that are interchangeable for source

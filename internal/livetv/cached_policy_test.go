@@ -51,6 +51,11 @@ func TestCachedChannelPolicyIsScopedAndLocal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Lineups never wait for schedules; a rated viewer sees a virtual channel
+	// once its schedule shows what is airing.
+	if err := service.refreshVirtualGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
 	viewer := &core.User{ID: 7, MaxContentRating: "PG", AllowedLibraries: []core.LibraryID{2}}
 	channels, err := service.AllowedChannels(ctx, viewer)
 	if err != nil || len(channels) != 100 {

@@ -338,3 +338,64 @@ func TestEnsureEpisodeTargetUsenetRangePack(t *testing.T) {
 		t.Fatalf("ID = %q, want per-episode target release ID", got.ID)
 	}
 }
+
+type pausedRevealCatalog struct {
+	*fakeCatalog
+	lookup, episodes chan struct{}
+}
+
+func (c *pausedRevealCatalog) LatestStartedSeason(ctx context.Context, key core.RatingKey) (core.RatingKey, error) {
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-c.lookup:
+		return core.SeasonKey(key.TMDB(), 1), nil
+	}
+}
+
+func (c *pausedRevealCatalog) SeasonEpisodesAll(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case c.episodes <- struct{}{}:
+		return nil, core.ErrNotFound
+	}
+}
+
+func TestSeasonRevealsIdleIncludesLookupAndDirectSeason(t *testing.T) {
+	x := setup(t)
+	defer x.s.Close()
+	cat := &pausedRevealCatalog{fakeCatalog: x.cat, lookup: make(chan struct{}), episodes: make(chan struct{})}
+	x.s.d.Catalog = cat
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) { return nil, nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	x.s.RevealTitleSeason(core.ShowKey(100))
+	done := x.s.SeasonRevealsIdle()
+	if done == nil {
+		t.Fatal("pending show lookup reported idle")
+	}
+	x.s.RevealSeason(ctx, core.SeasonKey(101, 1))
+	// Complete only the direct request. The first show is still resolving.
+	select {
+	case <-cat.episodes:
+	case <-ctx.Done():
+		t.Fatal("direct season check did not start")
+	}
+	close(cat.lookup)
+	select {
+	case <-done:
+		t.Fatal("idle before the resolved season check finished")
+	case <-cat.episodes:
+	case <-ctx.Done():
+		t.Fatal("resolved season check did not start")
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("season checks did not drain")
+	}
+	if x.s.SeasonRevealsIdle() != nil {
+		t.Fatal("finished season checks retained activity")
+	}
+}

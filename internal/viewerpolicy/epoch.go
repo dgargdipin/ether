@@ -65,7 +65,7 @@ func init() {
 		pg += fmt.Sprintf(` DO $$ BEGIN IF to_regclass('%s') IS NOT NULL THEN EXECUTE 'CREATE TRIGGER viewer_policy_%s AFTER %s ON %s FOR EACH STATEMENT EXECUTE FUNCTION viewer_policy_bump()'; END IF; END $$;`, table, table, operation, table)
 	}
 	store.RegisterDialect("viewer_policy", 1, store.Postgres, pg)
-	store.RegisterRestore("viewer_policy", restoreEpoch, "viewer_policy_epoch")
+	store.RegisterRestore("viewer_policy", restoreEpoch, "viewer_policy_epoch", "viewer_policy_pending")
 }
 
 // restoreEpoch advances the epoch once past both the restored value and the
@@ -73,10 +73,15 @@ func init() {
 // policy triggers suspended, so this is the restore's single policy write.
 func restoreEpoch(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 	var before int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(generation),0) FROM viewer_policy_epoch`).Scan(&before); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(generation),0) FROM viewer_policy_generation`).Scan(&before); err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context, tx *sql.Tx) error {
+		if store.RestoreDialect(ctx) == store.Postgres {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM viewer_policy_pending`); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO viewer_policy_epoch(id,generation) VALUES(1,?)
 			ON CONFLICT(id) DO UPDATE SET generation=CASE WHEN viewer_policy_epoch.generation>=excluded.generation THEN viewer_policy_epoch.generation+1 ELSE excluded.generation END`, before+1)
 		return err
@@ -85,7 +90,7 @@ func restoreEpoch(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.T
 
 func Read(ctx context.Context, db *sql.DB) (int64, error) {
 	var generation int64
-	err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&generation)
+	err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_generation WHERE id=1`).Scan(&generation)
 	return generation, err
 }
 
@@ -106,7 +111,7 @@ func CheckReadSnapshot(ctx context.Context, db *sql.DB, epoch, version int64, cl
 	var generation, currentVersion int64
 	err := db.QueryRowContext(ctx, `SELECT generation,
 		COALESCE((SELECT version FROM clusterconfig_shared WHERE id=1),0)
-		FROM viewer_policy_epoch WHERE id=1`).Scan(&generation, &currentVersion)
+		FROM viewer_policy_generation WHERE id=1`).Scan(&generation, &currentVersion)
 	if err != nil {
 		return err
 	}
@@ -116,13 +121,18 @@ func CheckReadSnapshot(ctx context.Context, db *sql.DB, epoch, version int64, cl
 	return nil
 }
 
-// Fence locks the epoch until commit. PostgreSQL policy triggers update this
-// same row. SQLite explicitly obtains the write lock even on connections that
-// use deferred transactions; it must not rely on a particular DSN.
+// Fence holds policy publication until the authority transaction commits.
+// PostgreSQL callers use READ COMMITTED so the query after locking sees any
+// writer that committed while the lock was being acquired.
 func Fence(ctx context.Context, db *sql.DB, tx *sql.Tx, expected int64) error {
 	query := `SELECT generation FROM viewer_policy_epoch WHERE id=1`
 	if store.DialectOf(db) == store.Postgres {
-		query += ` FOR SHARE`
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE viewer_policy_epoch IN SHARE MODE`); err != nil {
+			return err
+		}
+		// A transaction that changed policy cannot certify an earlier epoch.
+		// Its own pending marker is included in the generation it reads.
+		query = `SELECT generation FROM viewer_policy_generation WHERE id=1`
 	} else {
 		res, err := tx.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation WHERE id=1`)
 		if err != nil {
@@ -149,5 +159,16 @@ func Fence(ctx context.Context, db *sql.DB, tx *sql.Tx, expected int64) error {
 // Bump publishes a configuration policy transition before releasing its lease barrier.
 func Bump(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`)
+	return err
+}
+
+// Advance publishes a change of policy inputs that no trigger watches, with
+// the transaction that makes it.
+func Advance(ctx context.Context, tx *sql.Tx, d store.Dialect) error {
+	advance := `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`
+	if d == store.Postgres {
+		advance = `SELECT viewer_policy_advance()`
+	}
+	_, err := tx.ExecContext(ctx, advance)
 	return err
 }

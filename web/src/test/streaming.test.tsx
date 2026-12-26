@@ -911,6 +911,48 @@ describe("Release traces", () => {
       ).toBeInTheDocument();
     }
   });
+  it.each([
+    {
+      playback: 720,
+      bitrate: 3000,
+      source: 720,
+      reason: "quality rule",
+      sourceLabel: " · Quality rule ≤720",
+    },
+    { playback: 1080, bitrate: 6000, source: 2160, sourceLabel: "" },
+  ])(
+    "shows the configured profile and scheduled channel limits at $playback",
+    ({ playback, bitrate, source, reason, sourceLabel }) => {
+      const [trace] = normalizeTraces([
+        {
+          titleName: "Scheduled programme",
+          limits: {
+            profileMinHeight: 720,
+            profileMaxHeight: source,
+            profileConfiguredMinHeight: 720,
+            profileConfiguredMaxHeight: 2160,
+            sourceLimitReason: reason,
+            clientMaxHeight: playback,
+            clientMaxBitrateKbps: bitrate,
+            broadcastBitrateKbps: bitrate,
+            broadcastSourceMaxHeight: 1080,
+          },
+        },
+      ]);
+      render(<TraceDetail trace={trace!} />);
+      expect(
+        screen.getByText(
+          `Profile ≤2160 · Live TV playback limit ≤${playback} · Live TV source limit ≤1080${sourceLabel}`,
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          `Live TV playback limits: Profile: 720p–2160p · Resolution: ${playback}p · Bitrate: ${bitrate} kbps`,
+        ),
+      ).toBeInTheDocument();
+    },
+  );
+
   it("normalizes resolver traces using their JSON field names", () => {
     const t = normalizeTraces([
       {
@@ -1381,7 +1423,10 @@ describe("Playback", () => {
       screen.queryByRole("button", { name: "RTX Video Super Resolution" }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "More options: Converting for the app" }));
-    expect(screen.getByLabelText("Simultaneous transcodes")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Simultaneous transcodes mode" })).toHaveTextContent(
+      "Manual",
+    );
+    expect(screen.getByRole("spinbutton", { name: "Simultaneous transcodes" })).toBeVisible();
     expect(screen.getByLabelText("Release paused transcodes after")).toHaveValue(15);
     expect(screen.queryByLabelText("VA-API device")).not.toBeInTheDocument();
   });
@@ -1541,7 +1586,7 @@ describe("Playback", () => {
     expect(rtxBtn).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "More options: Converting for the app" }));
-    const maxTranscodes = screen.getByLabelText("Simultaneous transcodes");
+    const maxTranscodes = screen.getByRole("spinbutton", { name: "Simultaneous transcodes" });
     expect(maxTranscodes).toBeDisabled();
     expect(maxTranscodes).toHaveValue(2);
     expect(screen.getByLabelText("Release paused transcodes after")).toBeDisabled();

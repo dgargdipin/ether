@@ -21,6 +21,14 @@ var imageExts = map[string]bool{
 }
 
 // kindOf classifies by extension. Other is not emitted.
+// ListedFileKind classifies a file by name for listing-only imports.
+func ListedFileKind(name string) Kind {
+	if isPartialName(name) || isClutter(name) {
+		return Other
+	}
+	return kindOf(name)
+}
+
 func kindOf(name string) Kind {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch {

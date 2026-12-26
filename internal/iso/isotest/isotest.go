@@ -3,7 +3,6 @@ package isotest
 
 import (
 	"encoding/binary"
-	"path"
 	"sort"
 	"strings"
 )
@@ -195,6 +194,3 @@ func MPLS(items []PlayItem) []byte {
 	binary.BigEndian.PutUint32(hdr[8:12], 40)
 	return append(hdr, pl...)
 }
-
-// Base returns the file name of p.
-func Base(p string) string { return path.Base(p) }

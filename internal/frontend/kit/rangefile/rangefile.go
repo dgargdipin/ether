@@ -5,6 +5,7 @@
 package rangefile
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // StrongETag formats a deterministic strong quoted ETag (`"<20 hex>"`) from
@@ -31,11 +34,22 @@ func StrongETag(identity string, size int64, modTime time.Time) string {
 // truncating modTime to UTC seconds so HEAD/GET validators, Accept-Ranges,
 // Content-Length, Range, and If-Range stay consistent across retries.
 func Serve(w http.ResponseWriter, r *http.Request, name, identity string, size int64, modTime time.Time, content io.ReadSeeker) {
+	serve(w, r, name, identity, size, modTime, &bufferedSeeker{src: content}, nil)
+}
+
+func serve(w http.ResponseWriter, r *http.Request, name, identity string, size int64, modTime time.Time, content *bufferedSeeker, cancel context.CancelFunc) {
+	defer content.release()
+	if cancel != nil {
+		defer cancel()
+	}
 	if !modTime.IsZero() {
 		modTime = modTime.UTC().Truncate(time.Second)
 	}
 	if identity != "" && size >= 0 && w.Header().Get("ETag") == "" {
 		w.Header().Set("ETag", StrongETag(identity, size, modTime))
+	}
+	if w.Header().Get(core.EncoderPacedHeader) == "" {
+		core.SetMediaPaced(w, false)
 	}
 	http.ServeContent(w, r, name, modTime, content)
 }

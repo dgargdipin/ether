@@ -152,17 +152,11 @@ func (i *instance) claim(ctx context.Context, key, digest string) (*savedRespons
 	}
 	now := time.Now().UnixMilli()
 	i.sweepReplays(now)
-	// A lapsed row (an expired outcome, or a pending claim past its lease) is
-	// taken over in the same statement, so the sweep is never on this path.
-	res, e := i.db.ExecContext(ctx, `INSERT INTO vela_replays(key,digest,expires) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,response=NULL,expires=excluded.expires WHERE vela_replays.expires<=?`, key, digest, now+replayLease.Milliseconds(), now)
+	written, e := putReplay(ctx, i.db, key, digest, nil, now+replayLease.Milliseconds(), now)
 	if e != nil {
 		return nil, false, e
 	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return nil, false, e
-	}
-	if n == 1 {
+	if written {
 		return nil, false, nil
 	}
 	var stored string
@@ -170,13 +164,67 @@ func (i *instance) claim(ctx context.Context, key, digest string) (*savedRespons
 	var expires int64
 	e = i.db.QueryRowContext(ctx, `SELECT digest,response,expires FROM vela_replays WHERE key=?`, key).Scan(&stored, &data, &expires)
 	if errors.Is(e, sql.ErrNoRows) {
+		if frontend.PostgresDatabase(i.db) {
+			return nil, false, pendingError{retryAfter: time.Second}
+		}
 		// Released between the two statements: the owner did not commit.
 		return i.claim(ctx, key, digest)
 	}
 	if e != nil {
 		return nil, false, e
 	}
+	if expires <= now && frontend.PostgresDatabase(i.db) {
+		return nil, false, pendingError{retryAfter: time.Second}
+	}
 	return i.decodeReplay(key, digest, stored, data, expires, now)
+}
+
+// PostgreSQL checks for live receipts before attempting a write. The
+// transaction-scoped try-lock serializes writers for a missing or expired
+// key only for the duration of this statement. Ordinary reads stay lock-free.
+func putReplay(ctx context.Context, db *sql.DB, key, digest string, response []byte, expires, cutoff int64) (bool, error) {
+	const values = `INSERT INTO vela_replays(key,digest,response,expires) `
+	const upsert = ` ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,response=excluded.response,expires=excluded.expires
+WHERE vela_replays.expires<=`
+	if !frontend.PostgresDatabase(db) {
+		res, err := db.ExecContext(ctx, values+`VALUES(?,?,?,?)`+upsert+`?`, key, digest, response, expires, cutoff)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		return n != 0, err
+	}
+	const postgres = `WITH incoming(key,digest,response,expires,cutoff) AS (
+  VALUES(CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS BYTEA),CAST(? AS BIGINT),CAST(? AS BIGINT))
+), candidate AS MATERIALIZED (
+  SELECT * FROM incoming i WHERE NOT EXISTS (
+    SELECT 1 FROM vela_replays r WHERE r.key=i.key AND r.expires>i.cutoff
+  )
+), admitted AS MATERIALIZED (
+  SELECT * FROM candidate WHERE pg_try_advisory_xact_lock(hashtextextended(key, 3037000493))
+), expired AS MATERIALIZED (
+  SELECT r.key FROM vela_replays r JOIN admitted a ON a.key=r.key
+  WHERE r.expires<=a.cutoff FOR UPDATE OF r NOWAIT
+), written AS (` + values + `SELECT a.key,a.digest,a.response,a.expires FROM admitted a
+  WHERE EXISTS (SELECT 1 FROM expired) OR NOT EXISTS (SELECT 1 FROM vela_replays r WHERE r.key=a.key)` +
+		upsert + `(SELECT cutoff FROM incoming) RETURNING key
+)
+SELECT EXISTS (SELECT 1 FROM written),
+       EXISTS (SELECT 1 FROM candidate) AND NOT EXISTS (SELECT 1 FROM admitted)`
+	var written, busy bool
+	err := db.QueryRowContext(ctx, postgres, key, digest, response, expires, cutoff).Scan(&written, &busy)
+	if busy {
+		return false, pendingError{retryAfter: time.Second}
+	}
+	return written, replayWriteError(err)
+}
+
+func replayWriteError(err error) error {
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "55P03" {
+		return pendingError{retryAfter: time.Second}
+	}
+	return err
 }
 
 func (i *instance) decodeReplay(key, digest, stored string, data []byte, expires, now int64) (*savedResponse, bool, error) {
@@ -204,14 +252,20 @@ func (i *instance) sweepReplays(now int64) {
 	if now-last < replaySweepEvery.Milliseconds() || !i.replaySwept.CompareAndSwap(last, now) {
 		return
 	}
-	db := i.db
+	db := frontend.BackgroundDatabase(i.db)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		// ORDER BY expires pins the sweep to vela_replays_expiry; without it
 		// the planner scanned every stored response to find nothing.
+		query := `DELETE FROM vela_replays WHERE key IN (SELECT key FROM vela_replays WHERE expires<=? ORDER BY expires LIMIT 100)`
+		if frontend.PostgresDatabase(db) {
+			query = `DELETE FROM vela_replays WHERE key IN (
+  SELECT key FROM vela_replays WHERE expires<=? ORDER BY expires LIMIT 100 FOR UPDATE SKIP LOCKED
+)`
+		}
 		for {
-			res, err := db.ExecContext(ctx, `DELETE FROM vela_replays WHERE key IN (SELECT key FROM vela_replays WHERE expires<=? ORDER BY expires LIMIT 100)`, now)
+			res, err := db.ExecContext(ctx, query, now)
 			if err != nil {
 				return
 			}
@@ -226,7 +280,13 @@ func (i *instance) sweepReplays(now int64) {
 // release drops a claim whose mutation did not commit, so the same key
 // executes again instead of answering an outcome nobody recorded.
 func (i *instance) release(ctx context.Context, key string) error {
-	_, e := i.db.ExecContext(ctx, `DELETE FROM vela_replays WHERE key=? AND response IS NULL`, key)
+	query := `DELETE FROM vela_replays WHERE key=? AND response IS NULL`
+	if frontend.PostgresDatabase(i.db) {
+		query = `DELETE FROM vela_replays WHERE key=(
+  SELECT key FROM vela_replays WHERE key=? AND response IS NULL FOR UPDATE NOWAIT
+)`
+	}
+	_, e := i.db.ExecContext(ctx, query, key)
 	return e
 }
 
@@ -259,7 +319,13 @@ func (i *instance) save(ctx context.Context, key string, out savedResponse, unti
 	if min := time.Now().Add(replayRetention); until.Before(min) {
 		until = min
 	}
-	_, err = i.db.ExecContext(ctx, `UPDATE vela_replays SET response=?,expires=? WHERE key=?`, data, until.UnixMilli(), key)
+	query := `UPDATE vela_replays SET response=?,expires=? WHERE key=?`
+	if frontend.PostgresDatabase(i.db) {
+		query = `UPDATE vela_replays SET response=?,expires=? WHERE key=(
+  SELECT key FROM vela_replays WHERE key=? AND response IS NULL FOR UPDATE NOWAIT
+)`
+	}
+	_, err = i.db.ExecContext(ctx, query, data, until.UnixMilli(), key)
 	return err
 }
 
@@ -287,9 +353,7 @@ func (i *instance) initPlaybackReplayWrites() {
 		Name: "Vela playback replays", Cap: 1024, Timeout: time.Second,
 		MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
 		Apply: func(ctx context.Context, key string, w playbackReplayWrite) error {
-			_, err := i.db.ExecContext(ctx, `INSERT INTO vela_replays(key,digest,response,expires) VALUES(?,?,?,?)
-ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,response=excluded.response,expires=excluded.expires
-WHERE vela_replays.expires<=?`, key, w.digest, w.data, w.expires, w.cutoff)
+			_, err := putReplay(ctx, frontend.BackgroundDatabase(i.db), key, w.digest, w.data, w.expires, w.cutoff)
 			return err
 		},
 	})

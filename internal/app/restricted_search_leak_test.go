@@ -310,7 +310,7 @@ func restrictedLeakProfile(t *testing.T, mode, shape string, got map[string]bool
 		w = jfCall("POST", "/Items/"+ids.RatingKeyGUID(ti.key)+"/PlaybackInfo?UserId="+uid, `{}`)
 		t.Logf("%-4s jellyfin play-http    %-20s code=%d %q", shape, ti.name, w.Code, clip(w.Body.String()))
 		served, getErr := a.catalog.Get(ctx, ti.key)
-		allowed := getErr == nil && confirmErr == nil && experience.TitleAllowed(a.safety, u, served)
+		allowed := getErr == nil && confirmErr == nil && experience.TitleAllowedContext(ctx, a.safety, u, served)
 		rating := ""
 		if served != nil {
 			rating = served.ContentRating

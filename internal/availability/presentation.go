@@ -3,21 +3,22 @@ package availability
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type FeedStatus struct {
@@ -84,18 +85,16 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if !s.usable("") && !s.usable(core.ProtocolTorrent) && !hasHTTPPlaybackSource(s.cfg()) {
 		out.Message = "No playback provider is enabled."
 	}
-	if s.d.Active != nil && s.d.Active() && c.Verify {
-		out.Message = "Source checks are paused while playback is active; feed monitoring can continue."
+	feeds := s.feedSources()
+	feedRows, err := s.consoleFeedRows(ctx, feeds)
+	if err != nil {
+		return out, err
 	}
-	for _, f := range s.d.Feeds.FeedSources() {
-		x := FeedStatus{ReleaseFeed: f, Selected: selected(c.IndexerIDs, f.ID)}
-		var gap int
-		var oldest, started int64
-		err := s.db.QueryRowContext(ctx, `SELECT checked_at,synced_at,gap,message,discovered,catchup_oldest,catchup_started FROM availability_feeds WHERE source_id=? AND generation=?`, f.ID, f.Generation).Scan(&x.LastAttempt, &x.LastSync, &gap, &x.Message, &x.Matched, &oldest, &started)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return out, err
-		}
-		x.Gap = gap != 0
+	for _, f := range feeds {
+		row := feedRows[[2]string{f.ID, f.Generation}]
+		x := FeedStatus{ReleaseFeed: f, Selected: selected(c.IndexerIDs, f.ID),
+			LastAttempt: row.checked, LastSync: row.synced, Gap: row.gap != 0, Message: row.message, Matched: row.discovered}
+		oldest, started := row.oldest, row.started
 		x.Queued = x.Message == "Sync queued"
 		if x.Gap && oldest > 0 {
 			window := time.Duration(c.EffectiveMovieEvidenceDays()) * 24 * time.Hour
@@ -136,37 +135,51 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if used := out.Usage["feedRequests"]; (live.FeedRequests > 0 || live.CustomBudgets()) && used > int64(live.FeedRequests) && out.Ceilings["feedRequests"] >= used {
 		out.OverAllowance = true
 	}
-	rows, err = s.db.QueryContext(ctx, `SELECT CASE WHEN state='verified' AND (verified_at<? OR policy<>?) THEN 'stale' ELSE state END AS label,COUNT(*) FROM availability_releases GROUP BY label`, s.now().Add(-6*time.Hour).Unix(), s.policy())
+	cutoff, policy := s.now().Add(-6*time.Hour).Unix(), s.policy()
+	rows, err = s.db.QueryContext(ctx, `SELECT state,COUNT(*),0 FROM availability_releases GROUP BY state
+		UNION ALL SELECT 'verified',COUNT(*),1 FROM availability_releases WHERE state='verified' AND policy=? AND verified_at>=?`, policy, cutoff)
 	if err != nil {
 		return out, err
 	}
+	var current int
 	for rows.Next() {
 		var k string
-		var n int
-		if err = rows.Scan(&k, &n); err != nil {
+		var n, freshnessCount int
+		if err = rows.Scan(&k, &n, &freshnessCount); err != nil {
 			rows.Close()
 			return out, err
 		}
-		out.Counts[k] = n
+		if freshnessCount != 0 {
+			current = n
+		} else {
+			out.Counts[k] = n
+		}
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return out, err
 	}
+	if stale := out.Counts["verified"] - current; stale > 0 {
+		out.Counts["stale"] += stale
+	}
+	if current == 0 {
+		delete(out.Counts, "verified")
+	} else {
+		out.Counts["verified"] = current
+	}
 	rows, err = s.db.QueryContext(ctx, `SELECT rating_key,title,name,protocol,state,reason,first_seen,first_verified,verified_at,next_check,policy FROM availability_releases ORDER BY last_seen DESC LIMIT 60`)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
-	policy := s.policy()
 	for rows.Next() {
 		var r Observation
 		var p string
 		if err = rows.Scan(&r.Key, &r.Title, &r.Release, &r.Protocol, &r.State, &r.Reason, &r.FirstSeen, &r.FirstVerified, &r.VerifiedAt, &r.NextCheck, &p); err != nil {
 			return out, err
 		}
-		if r.State == "verified" && (p != policy || r.VerifiedAt < s.now().Add(-6*time.Hour).Unix()) {
+		if r.State == "verified" && (p != policy || r.VerifiedAt < cutoff) {
 			r.State = "stale"
 			r.Reason = "Earlier verification needs refreshing"
 		}
@@ -222,7 +235,7 @@ func (s *Service) Handler() http.Handler {
 			_ = json.NewEncoder(w).Encode(v)
 			return
 		}
-		v, err := s.Explain(r.Context(), key)
+		v, err := s.explain(r.Context(), key, r.URL.Query().Get("includeRejections") == "1")
 		if err != nil {
 			http.Error(w, "Availability for this title could not be loaded", 503)
 			return
@@ -245,14 +258,16 @@ func (s *Service) Handler() http.Handler {
 	return mux
 }
 func (s *Service) verifiedKeys(ctx context.Context) []core.RatingKey {
-	return s.verifiedKeysSnapshot(ctx, s.now(), s.policy())
+	return s.loadVerifiedKeys(ctx, s.now(), s.policy(), nil, false)
 }
 
 // HomeRowsRevision tracks the evidence that feeds Newly Available shelves
 // and moves verified titles forward in discovery rows.
-func (s *Service) HomeRowsRevision(ctx context.Context, windows []HomeWindow) string {
+func (s *Service) HomeRowsRevision(ctx context.Context, windows func() []HomeWindow) string {
 	input := s.discoverySnapshot()
-	if !input.availability.NewlyAvailable && !input.availability.PreferVerified {
+	genreShelf := frontend.OmitHomeAvailabilityRevision(ctx)
+	newlyAvailable := input.availability.NewlyAvailable && !genreShelf
+	if !newlyAvailable && !input.availability.PreferVerified {
 		return ""
 	}
 	hash := sha256.New()
@@ -265,27 +280,69 @@ func (s *Service) HomeRowsRevision(ctx context.Context, windows []HomeWindow) st
 		hash.Write(make([]byte, 8))
 	}
 	if input.availability.PreferVerified {
-		writeKeys(s.verifiedKeysSnapshot(ctx, input.now, input.policy))
+		// Prioritize only consults membership in this set. Verification can
+		// reorder its candidates without changing any prioritized row.
+		keys := s.verifiedKeysSnapshot(ctx, input.now, input.policy)
+		slices.Sort(keys)
+		writeKeys(keys)
 	}
-	if input.availability.NewlyAvailable {
-		for _, window := range windows {
+	if genreShelf {
+		return fmt.Sprintf("verified.%x", hash.Sum(nil))
+	}
+	if newlyAvailable {
+		for _, window := range windows() {
 			writeKeys(s.homeKeys(ctx, input, window))
 		}
 	}
-	return fmt.Sprintf("%t.%t.%x", input.availability.NewlyAvailable, input.availability.PreferVerified, hash.Sum(nil))
+	return fmt.Sprintf("%t.%t.%x", newlyAvailable, input.availability.PreferVerified, hash.Sum(nil))
 }
 
 // verifiedKeysSnapshot is read once per request: Home prioritizes every
-// row with it, and each read groups the recent verified releases.
+// row with it using the recent verified releases.
 func (s *Service) verifiedKeysSnapshot(ctx context.Context, now time.Time, policy string) []core.RatingKey {
 	keys, _ := reqmemo.Do(ctx, fmt.Sprintf("availability:verified:%p:%s", s, policy), func() ([]core.RatingKey, error) {
-		return s.loadVerifiedKeys(ctx, now, policy), nil
+		return s.loadVerifiedKeys(ctx, now, policy, nil, true), nil
 	})
 	return slices.Clone(keys)
 }
 
-func (s *Service) loadVerifiedKeys(ctx context.Context, now time.Time, policy string) []core.RatingKey {
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,MAX(first_verified) AS first_at FROM availability_releases WHERE verified_at>=? AND policy=? AND state='verified' GROUP BY rating_key ORDER BY first_at DESC, rating_key LIMIT 1000`, now.Add(-6*time.Hour).Unix(), policy)
+func (s *Service) loadVerifiedKeys(ctx context.Context, now time.Time, policy string, page []core.RatingKey, home bool) []core.RatingKey {
+	cutoff := now.Add(-6 * time.Hour).Unix()
+	// Read only the releases verified inside the window, by
+	// availability_releases_verified_home (policy, verified_at, ...). A
+	// recheck refreshes verified_at but keeps the release's original
+	// first_verified, so a first_verified walk bounded by the oldest recent
+	// verification can read the policy's whole verified history. The window
+	// holds what was verified in the last six hours, whatever the library size.
+	feed, fence := "availability_releases a", " OFFSET 0"
+	if store.DialectOf(s.db) == store.SQLite {
+		feed, fence = feed+" INDEXED BY availability_releases_verified_home", ""
+	}
+	// Keep the latest first_verified for each title, with a deterministic
+	// release tie-break, then order the few recent titles.
+	policyKeys := func(stamp string) string {
+		return `SELECT v.rating_key,v.first_verified FROM (
+		SELECT a.rating_key,a.first_verified FROM ` + feed + `
+		WHERE a.policy=` + stamp + ` AND a.state='verified' AND a.verified_at>=?
+		AND NOT EXISTS (SELECT 1 FROM availability_releases b
+			WHERE b.policy=a.policy AND b.rating_key=a.rating_key AND b.state='verified' AND b.verified_at>=?
+			AND (b.first_verified,b.id,b.source_id)>(a.first_verified,a.id,a.source_id) LIMIT 1 OFFSET 0)` + fence + `
+		) v ORDER BY v.first_verified DESC,v.rating_key LIMIT 1000`
+	}
+	query := policyKeys("?")
+	args := []any{policy, cutoff, cutoff}
+	if home {
+		query = homeEvidenceKeysSQL(policy, policyKeys)
+		args = append(args, args...)
+	}
+	if page != nil {
+		// Keep the existing verification order and selection. Only the
+		// preferred titles on this shelf can affect its item order.
+		source, bound := store.IntegerKeyRows(store.DialectOf(s.db), page)
+		query = "SELECT * FROM (" + query + ") preferred WHERE rating_key IN (" + source + ")"
+		args = append(args, bound)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil
 	}
@@ -293,8 +350,8 @@ func (s *Service) loadVerifiedKeys(ctx context.Context, now time.Time, policy st
 	var out []core.RatingKey
 	for rows.Next() {
 		var k core.RatingKey
-		var at int64
-		if rows.Scan(&k, &at) == nil {
+		var verified int64
+		if rows.Scan(&k, &verified) == nil {
 			out = append(out, k)
 		}
 	}
@@ -306,11 +363,21 @@ func (s *Service) loadVerifiedKeys(ctx context.Context, now time.Time, policy st
 func (s *Service) Prioritize(ctx context.Context, items []core.Title) []core.Title {
 	input := s.discoverySnapshot()
 	items = s.filterDiscoverySnapshot(ctx, items, input)
-	if !input.availability.PreferVerified {
+	if !input.availability.PreferVerified || len(items) == 0 {
 		return items
 	}
+	var keys []core.RatingKey
+	if frontend.OmitHomeAvailabilityRevision(ctx) {
+		page := make([]core.RatingKey, len(items))
+		for i, item := range items {
+			page[i] = item.Key
+		}
+		keys = s.loadVerifiedKeys(ctx, input.now, input.policy, page, true)
+	} else {
+		keys = s.verifiedKeysSnapshot(ctx, input.now, input.policy)
+	}
 	known := map[core.RatingKey]bool{}
-	for _, k := range s.verifiedKeysSnapshot(ctx, input.now, input.policy) {
+	for _, k := range keys {
 		known[k] = true
 	}
 	out := append([]core.Title(nil), items...)
@@ -341,6 +408,24 @@ func (w HomeWindow) cutoff(now time.Time) time.Time {
 	return now.Add(-time.Duration(days) * 24 * time.Hour)
 }
 
+// A follower can still use the previous policy after its peer commits the
+// relabel. Read only the exact policy pair recorded at cutover, with a
+// bounded index scan for each stamp before deduplicating titles.
+func homeEvidenceKeysSQL(policy string, policyKeys func(string) string) string {
+	paired := "(SELECT previous_policy FROM availability_home_policy_aliases WHERE current_policy=?)"
+	if !strings.HasPrefix(policy, store.AvailabilityPolicyPrefix) {
+		paired = "(SELECT current_policy FROM availability_home_policy_aliases WHERE previous_policy=? ORDER BY current_policy LIMIT 1)"
+	}
+	return `WITH active_keys AS (` + policyKeys("?") + `),
+ paired_keys AS (` + policyKeys(paired) + `)
+ SELECT rating_key,MAX(first_verified) AS first_verified FROM (
+  SELECT rating_key,first_verified FROM active_keys
+  UNION ALL
+  SELECT rating_key,first_verified FROM paired_keys
+ ) home_keys
+ GROUP BY rating_key ORDER BY first_verified DESC,rating_key LIMIT 1000`
+}
+
 func (s *Service) homeKeys(ctx context.Context, input discoverySnapshot, window HomeWindow) []core.RatingKey {
 	keys, _ := reqmemo.Do(ctx, fmt.Sprintf("availability:home:%p:%s:%s:%s", s, input.policy, window.Media, window.Window), func() ([]core.RatingKey, error) {
 		lo, hi := core.MovieKey(0), core.ShowKey(0)
@@ -350,14 +435,28 @@ func (s *Service) homeKeys(ctx context.Context, input discoverySnapshot, window 
 			extraLo = core.RatingKey(core.AllocatedEpisodeBase + 1)
 			extraHi = core.RatingKey(core.AllocatedEpisodeBase + core.AllocatedKeyMaxSeq)
 		}
-		// Group within the indexed policy and time range. Bound the candidate
-		// pool separately for each media type so a busy TV feed cannot crowd
-		// movies out before catalogue and viewer filtering.
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM availability_releases
- WHERE state='verified' AND policy=? AND first_verified BETWEEN ? AND ?
- AND ((rating_key>=? AND rating_key<?) OR (rating_key>=? AND rating_key<?))
- GROUP BY rating_key ORDER BY MAX(first_verified) DESC, rating_key LIMIT 1000`,
-			input.policy, window.cutoff(input.now).Unix(), input.now.Unix(), lo, hi, extraLo, extraHi)
+		// Walk the feed in display order and keep only the most recent row
+		// per title. An indexed point probe also breaks ties between multiple
+		// releases verified in the same second, so the LIMIT counts titles.
+		from := "availability_releases a"
+		db := store.CatalogueReader(ctx, s.db)
+		if store.DialectOf(s.db) == store.SQLite {
+			from += " INDEXED BY availability_releases_home_order"
+		}
+		now := input.now.Unix()
+		policyKeys := func(policy string) string {
+			return `SELECT a.rating_key,a.first_verified FROM ` + from + `
+ WHERE a.state='verified' AND a.policy=` + policy + ` AND a.first_verified BETWEEN ? AND ?
+ AND ((a.rating_key>=? AND a.rating_key<?) OR (a.rating_key>=? AND a.rating_key<?))
+ AND NOT EXISTS (SELECT 1 FROM availability_releases b
+  WHERE b.state='verified' AND b.policy=a.policy AND b.rating_key=a.rating_key
+  AND b.first_verified<=? AND (b.first_verified,b.id,b.source_id)>(a.first_verified,a.id,a.source_id)
+  LIMIT 1 OFFSET 0)
+ ORDER BY a.first_verified DESC,a.rating_key LIMIT 1000`
+		}
+		query := homeEvidenceKeysSQL(input.policy, policyKeys)
+		args := []any{input.policy, window.cutoff(input.now).Unix(), now, lo, hi, extraLo, extraHi, now}
+		rows, err := store.QueryRead(ctx, db, query, append(args, args...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -365,7 +464,8 @@ func (s *Service) homeKeys(ctx context.Context, input discoverySnapshot, window 
 		var keys []core.RatingKey
 		for rows.Next() {
 			var key core.RatingKey
-			if err := rows.Scan(&key); err != nil {
+			var verified int64
+			if err := rows.Scan(&key, &verified); err != nil {
 				return nil, err
 			}
 			keys = append(keys, key)

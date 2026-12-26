@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,9 +19,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
+	sdk "github.com/braedonsaunders/ether/sdk/go"
 )
 
 // A source plugin that declared category 3000 answers a Music
@@ -106,21 +110,111 @@ func TestCategorySearchReachesOnlyDeclaredSourcePlugins(t *testing.T) {
 	}
 }
 
+func TestCategorySourceNZBConformance(t *testing.T) {
+	ctx := t.Context()
+	env := newStreamTestEnvWithVault(t, true)
+	var grabs, titleLookups atomic.Int32
+	const password = "archive-password"
+	const document = `<nzb><file subject="Track01.flac"><groups><group>test</group></groups><segments><segment bytes="100" number="1">category-fixture@test</segment></segments></file></nzb>`
+	rec := installCategorySource(t, env, "example.com", func(_ context.Context, req plugins.Request) (plugins.Response, error) {
+		switch req.Path {
+		case "/ether/search":
+			body, err := json.Marshal(sdk.SourceSearchResponse{Streams: []sdk.StreamItem{
+				sdk.SourceNZBStream("album-1", "Artist - Album (2024) [FLAC]", password),
+			}})
+			return plugins.Response{Status: 200, Body: body}, err
+		case "/ether/nzb/album-1":
+			grabs.Add(1)
+			body, err := json.Marshal(document)
+			return plugins.Response{Status: 200, Body: body}, err
+		default:
+			if strings.HasPrefix(req.Path, "/stream/") {
+				titleLookups.Add(1)
+			}
+			return plugins.Response{Status: 404}, nil
+		}
+	})
+	if _, err := env.nzb.Search(ctx, core.SearchRequest{Type: core.TypeMovie, Title: "Fixture", IDs: core.IDs{IMDB: "tt0012349"}}); err != nil {
+		t.Fatal(err)
+	}
+	if titleLookups.Load() != 0 {
+		t.Fatal("category-only plugin received a title lookup")
+	}
+
+	releases, err := env.nzb.Search(ctx, core.SearchRequest{Title: "Artist Album", Category: "3000"})
+	if err != nil || len(releases) != 1 {
+		t.Fatalf("category search returned %d releases: %v", len(releases), err)
+	}
+	rel := releases[0]
+	if rel.Protocol != core.ProtocolUsenet || !rel.Password || grabs.Load() != 0 {
+		t.Fatal("expected a passworded Usenet release and a deferred grab")
+	}
+	refs, _ := env.nzb.PluginReleaseReferences(ctx, releases)
+	// The same NZB can already belong to another indexer in the vault.
+	other := core.Release{ID: "other", IndexerID: "other", Name: rel.Name}
+	otherKey, err := env.vault.Put(ctx, vault.PutRequest{Release: other, NZB: []byte(document)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, permanent, err := env.nzb.RequestPluginNZB(ctx, refs[0], rel)
+	if err != nil || permanent == "" || grabs.Load() != 1 {
+		t.Fatalf("first request: %d grabs, error %v", grabs.Load(), err)
+	}
+	parsed, err := nzb.Parse(body)
+	if err != nil || parsed.Password() != password {
+		t.Fatal("archive password did not reach the vault document")
+	}
+	if _, name := env.nzb.PluginReleaseIndexer(ctx, core.Release{NZBRef: permanent}); name != rec.Name {
+		t.Fatalf("source label = %q, want %q", name, rec.Name)
+	}
+	// The plugin's NZB lives under its own vault key: the indexer's record
+	// never receives the plugin's archive password.
+	if stored, err := env.vault.Get(ctx, otherKey); err != nil || stored.Password != "" {
+		t.Fatalf("indexer record after the plugin grab: password set %v, error %v", err == nil && stored.Password != "", err)
+	}
+
+	env.vault.(vault.Capper).SetCapBytes(1)
+	pressure := core.Release{ID: "pressure", IndexerID: "other", Name: "Quota pressure"}
+	otherDoc := strings.Replace(document, "category-fixture@test", "quota-pressure@test", 1)
+	if _, err := env.vault.Put(ctx, vault.PutRequest{Release: pressure, NZB: []byte(otherDoc)}); err != nil {
+		t.Fatal(err)
+	}
+	// Indexer quota still evicts the indexer's record; the plugin's survives.
+	if _, err := env.vault.Entry(ctx, otherKey); !errors.Is(err, vault.ErrNotFound) {
+		t.Fatalf("indexer quota kept the indexer record: %v", err)
+	}
+	if _, _, err := env.nzb.RequestPluginNZB(newznab.WithVaultedPluginNZB(ctx), refs[0], rel); err != nil {
+		t.Fatalf("vault-only replay: %v", err)
+	}
+	if _, err := env.nzb.FetchNZB(ctx, rel); err != nil || grabs.Load() != 1 {
+		t.Fatalf("repeat request: %d grabs, error %v", grabs.Load(), err)
+	}
+}
+
 func installCategorySource(t *testing.T, env *streamTestEnv, host string, handler func(context.Context, plugins.Request) (plugins.Response, error)) plugins.Record {
+	t.Helper()
+	return installCategoryRuntime(t, env, host, false, handler, map[string]any{"kind": "hosted", "entry": "dist/plugin.js"})
+}
+
+func installCategoryRuntime(t *testing.T, env *streamTestEnv, host string, background bool, handler func(context.Context, plugins.Request) (plugins.Response, error), runtime map[string]any) plugins.Record {
 	t.Helper()
 	const id = "community.example.engine"
 	env.mu.Lock()
 	env.rts[id] = &fakePluginRuntime{handler: handler}
 	env.mu.Unlock()
+	search := map[string]any{"categories": []int{3000}, "lookups": []string{"album"}}
+	if background {
+		search["background"] = true
+	}
 	raw, _ := json.Marshal(map[string]any{
-		"id": id, "version": "1.0.0", "name": "Engine",
+		"id": id, "version": "1.0.0", "name": "Engine", "types": []string{"movie", "series"},
 		"ether": map[string]any{
 			"protocol": 1, "kind": "source", "summary": "Finds releases on the owner's engine",
 			"capabilities": []string{"stream_source"},
-			"runtime":      map[string]any{"kind": "hosted", "entry": "dist/plugin.js"},
+			"runtime":      runtime,
 			"permissions":  map[string]any{"network": []string{host}},
 			"contributes": map[string]any{"source": map[string]any{
-				"class": "indexer", "search": map[string]any{"categories": []int{3000}, "lookups": []string{"album"}},
+				"class": "indexer", "search": search,
 			}},
 		},
 	})
@@ -274,5 +368,87 @@ func TestCategorySearchReportsMissingPluginRecord(t *testing.T) {
 	}
 	if len(res.Indexers) != 1 || res.Indexers[0].Status != core.IndexerStatusError || res.Indexers[0].Error != "search_failed" {
 		t.Fatalf("sources.resolve indexers = %+v, want error/search_failed", res.Indexers)
+	}
+}
+
+func TestBackgroundCategorySearchOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "skipped by default"},
+		{name: "opted in", enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newStreamTestEnv(t)
+			runtime := map[string]any{"kind": "hosted", "entry": "dist/plugin.js"}
+			var calls atomic.Int32
+			rec := installCategoryRuntime(t, env, "media.example", tc.enabled, func(_ context.Context, req plugins.Request) (plugins.Response, error) {
+				if req.Path != "/ether/search" {
+					return plugins.Response{Status: 404}, nil
+				}
+				calls.Add(1)
+				return plugins.Response{Status: 200, Body: json.RawMessage(`{"streams":[{"ether":{"lazy":true,"id":"r1","releaseName":"` + req.Query["purpose"] + `","size":300000000}}]}`)}, nil
+			}, runtime)
+			if rec.Manifest.SourceSearch().Background != tc.enabled {
+				t.Fatal("install did not preserve the background opt-in")
+			}
+			cfg := config.Indexer{Enabled: true, ID: "ix", Name: "Engine", Kind: config.IndexerKindAddon, Plugin: rec.ID, DailyLimit: 100}
+			client := newznab.New(cfg, nil, newznab.Options{Backend: env.sources.Backend})
+			req := core.SearchRequest{Title: "Air", Category: "3000"}
+			ctx := t.Context()
+			warm := core.WithUnattendedSearch(core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup))
+
+			if _, err := client.Search(core.WithCachedIndexerSearch(warm), req); !errors.Is(err, core.ErrForegroundOnly) || calls.Load() != 0 {
+				t.Fatalf("explicit cache-only search made %d calls, error %v", calls.Load(), err)
+			}
+			rows, err := client.Search(warm, req)
+			if tc.enabled {
+				if err != nil || len(rows) != 1 || rows[0].Name != core.IndexerPurposeWarmup || calls.Load() != 1 {
+					t.Fatalf("warm-up returned %v, error %v, with %d calls", rows, err, calls.Load())
+				}
+				if _, err := client.Search(warm, req); err != nil || calls.Load() != 1 {
+					t.Fatalf("repeat warm-up made %d calls, error %v", calls.Load(), err)
+				}
+			} else if !errors.Is(err, newznab.ErrBackgroundSourcePluginSearch) || calls.Load() != 0 {
+				t.Fatalf("background search made %d calls, error %v", calls.Load(), err)
+			}
+			play := core.WithIndexerPurpose(core.WithExplicitPlay(ctx), core.IndexerPurposePlayback)
+			rows, err = client.Search(play, req)
+			if err != nil || len(rows) != 1 || rows[0].Name != core.IndexerPurposePlayback {
+				t.Fatalf("playback returned %v, error %v", rows, err)
+			}
+		})
+	}
+}
+
+func TestKeepCategoryPurpose(t *testing.T) {
+	for _, kind := range []string{"remote", "hosted"} {
+		t.Run(kind, func(t *testing.T) {
+			env := newStreamTestEnv(t)
+			runtime := map[string]any{"kind": kind}
+			if kind == "hosted" {
+				runtime["entry"] = "dist/plugin.js"
+			}
+			rec := installCategoryRuntime(t, env, "media.example", false, func(_ context.Context, r plugins.Request) (plugins.Response, error) {
+				if r.Path != "/ether/search" {
+					return plugins.Response{Status: 404}, nil
+				}
+				return plugins.Response{Status: 200, Body: json.RawMessage(`{"streams":[{"ether":{"lazy":true,"id":"r1","releaseName":"` + r.Query["purpose"] + `","size":300000000}}]}`)}, nil
+			}, runtime)
+			cfg := config.Indexer{Enabled: true, ID: "ix", Name: "test", Kind: config.IndexerKindAddon, Plugin: rec.ID, DailyLimit: 100}
+			c := newznab.New(cfg, nil, newznab.Options{Backend: env.sources.Backend})
+			req := core.SearchRequest{Title: "Air", Category: "3000"}
+			for _, purpose := range []string{core.IndexerPurposeKeep, core.IndexerPurposePlayback} {
+				ctx := core.WithExplicitPlay(t.Context())
+				if purpose == core.IndexerPurposeKeep {
+					ctx = core.WithKeptBackground(t.Context())
+				}
+				rows, err := c.Search(core.WithIndexerPurpose(ctx, purpose), req)
+				if err != nil || len(rows) != 1 || rows[0].Name != purpose {
+					t.Fatalf("%s got %v err %v", purpose, rows, err)
+				}
+			}
+		})
 	}
 }

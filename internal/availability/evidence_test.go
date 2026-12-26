@@ -253,7 +253,10 @@ func TestSummaryCountsReadyAndWaiting(t *testing.T) {
 	}
 }
 
-func TestDigitalModeRequiresHomeDateEvenForOlderMovies(t *testing.T) {
+// Digital discovery applies the catalogue's rule (#1693): an older movie
+// without a known home date is admitted by cinema age, and a known date
+// still decides when there is one.
+func TestDigitalModeAdmitsOlderMoviesWithoutHomeDate(t *testing.T) {
 	x := setup(t)
 	title := x.cat.titles[core.MovieKey(1)]
 	title.Released = x.now.AddDate(-2, 0, 0)
@@ -261,8 +264,14 @@ func TestDigitalModeRequiresHomeDateEvenForOlderMovies(t *testing.T) {
 	x.s.d.Catalog = cat
 	x.c.Availability.Mode = config.ModeDigital
 	x.c.Availability.ApplyMode()
-	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
-		t.Fatal("unknown home date admitted")
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
+		t.Fatal("older movie without a home date hidden")
+	}
+	recent := title
+	recent.Released = x.now.AddDate(0, 0, -30)
+	x.s.clearVisibility()
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{recent}); len(got) != 0 {
+		t.Fatal("recent movie without a home date admitted")
 	}
 	cat.homes[title.Key] = x.now.Add(time.Hour)
 	x.s.clearVisibility()

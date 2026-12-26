@@ -1,0 +1,312 @@
+name: Route sweep shards
+
+on:
+  workflow_call:
+    inputs:
+      backend:
+        required: true
+        type: string
+      fixture-digest:
+        required: true
+        type: string
+      shard-matrix:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  route-sweep:
+    name: Client route scaling sweep (${{ inputs.backend }} / shard ${{ matrix.shard }})
+    # A shard has taken up to 61 minutes. The limits only end one that hangs and are
+    # three times that (see GO_TEST_LIMIT in ci.yml).
+    timeout-minutes: 220
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.shard-matrix) }}
+    services:
+      postgres:
+        image: ${{ inputs.backend == 'postgres' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CGO_ENABLED: "0"
+      ETHER_ROUTE_SWEEP_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
+      ETHER_ROUTE_SWEEP_PARTITION: ${{ matrix.partition }}
+      ETHER_PERF_CI_RELEASE_GATE: "1"
+      REPORT_NAME: route-sweep-042-${{ inputs.backend }}.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Give the SQLite sweep a copy-on-write file system
+        if: inputs.backend == 'sqlite'
+        shell: bash
+        run: |
+          # Before a cold start, a worker whose previous route changed its
+          # database gets a fresh copy of the fixture. With reflinks that copy
+          # is a clone and costs the same at any library size. ext4 has none,
+          # so every reset would copy the whole large database. Keep the
+          # fixtures and the test's temporary files on a sparse XFS image
+          # with reflinks on.
+          set -euo pipefail
+          if ! command -v mkfs.xfs >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xfsprogs
+          fi
+          base=/mnt
+          if ! sudo test -d "$base"; then base="$RUNNER_TEMP"; fi
+          image="$base/route-sweep-cow.img"
+          avail=$(df --output=avail -B1 "$base" | tail -n 1)
+          sudo truncate -s "$((avail * 9 / 10))" "$image"
+          sudo mkfs.xfs -q -m reflink=1 "$image"
+          mount_point="$RUNNER_TEMP/route-sweep-fixtures"
+          mkdir -p "$mount_point"
+          sudo mount -o loop "$image" "$mount_point"
+          sudo chown "$(id -u):$(id -g)" "$mount_point"
+          mkdir "$mount_point/tmp"
+          printf 'ROUTE_SWEEP_TMPDIR=%s\n' "$mount_point/tmp" >> "$GITHUB_ENV"
+          df -hT "$mount_point"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.backend == 'postgres' && 'route-sweep-pg-fixtures' || 'route-sweep-sqlite-fixtures' }}
+          path: ${{ runner.temp }}/route-sweep-fixtures
+      - name: Verify both fixture files
+        env:
+          BACKEND: ${{ inputs.backend }}
+          FIXTURE_DIGEST: ${{ inputs.fixture-digest }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/route-sweep-fixtures"
+          test -n "$FIXTURE_DIGEST"
+          printf '%s  SHA256SUMS\n' "$FIXTURE_DIGEST" | sha256sum --check -
+          sha256sum --check SHA256SUMS
+          if [ "$BACKEND" = postgres ]; then
+            printf 'ETHER_ROUTE_SWEEP_PG_FIXTURE_DIGEST=%s\n' "$FIXTURE_DIGEST" >> "$GITHUB_ENV"
+          else
+            printf 'ETHER_ROUTE_SWEEP_SQLITE_FIXTURE_DIGEST=%s\n' "$FIXTURE_DIGEST" >> "$GITHUB_ENV"
+            printf 'ETHER_ROUTE_SWEEP_SQLITE_FIXTURES=%s\n' "$PWD" >> "$GITHUB_ENV"
+          fi
+      - name: Restore the two PostgreSQL fixtures
+        if: inputs.backend == 'postgres'
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          PGPASSWORD: ether
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/route-sweep-fixtures"
+          start=$SECONDS
+          image=$(docker inspect --format '{{.Image}}' "$PG_CONTAINER")
+
+          restore_fixture() {
+            local scale="$1" database="ether_gate_route_${1}_fixture"
+            docker exec "$PG_CONTAINER" createdb -U ether "$database" || return
+            # Parallel restore needs a seekable archive. Read the verified
+            # download through a read-only mount so cold clones do not share
+            # disk space with another copy of each dump.
+            docker run --rm --pull=never --network "container:$PG_CONTAINER" \
+              --mount "type=bind,source=$PWD/$scale.dump,target=/fixture.dump,readonly" \
+              --env PGPASSWORD --env PGOPTIONS="-c synchronous_commit=off -c maintenance_work_mem=128MB" \
+              --entrypoint pg_restore "$image" --host=127.0.0.1 -U ether \
+              --exit-on-error --jobs=2 --dbname="$database" /fixture.dump || return
+            docker exec "$PG_CONTAINER" vacuumdb -U ether --analyze-only --jobs=2 "$database"
+          }
+          restore_fixture small &
+          small=$!
+          restore_fixture large &
+          large=$!
+          status=0
+          wait "$small" || status=1
+          wait "$large" || status=1
+          if [ "$status" -ne 0 ]; then exit "$status"; fi
+          printf 'Restored and analyzed both fixtures in %ss\n' "$((SECONDS - start))"
+          stat --format='%n: %s bytes' small.dump large.dump || true
+          docker exec "$PG_CONTAINER" sh -c 'df -hT "$PGDATA"; df -i "$PGDATA"' || true
+      - name: Replay client requests at both library sizes
+        id: replay
+        env:
+          ETHER_PERF_GATE_PG: ${{ inputs.backend == 'postgres' && 'postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable' || '' }}
+          MODE: ${{ inputs.backend == 'postgres' && 'large' || 'quick' }}
+          # Each PostgreSQL worker holds a full copy. Leave room on the runner
+          # for both scales to reset their clones and for PostgreSQL to write WAL.
+          ETHER_ROUTE_SWEEP_WORKERS: ${{ inputs.backend == 'postgres' && '1' || '2' }}
+          # Goroutine stacks name every ancestor, so the gate traces work a
+          # request started to that request even after its starter exits.
+          GODEBUG: tracebackancestors=16
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/route-sweep"
+          export ETHER_ROUTE_SWEEP_REPORT="$RUNNER_TEMP/route-sweep/$REPORT_NAME"
+          args=()
+          if [ "$MODE" = quick ]; then args+=(-short); fi
+          # Database replicas are cloned next to the fixtures they come from.
+          if [ -n "${ROUTE_SWEEP_TMPDIR:-}" ]; then export TMPDIR="$ROUTE_SWEEP_TMPDIR"; fi
+          bash scripts/ci/checks.sh run go test "${args[@]}" ./internal/app -run '^TestRouteScalingSweep$' -count=1 -timeout 200m -v -args -perf-gate="$MODE"
+      - name: Remove synthetic credentials from the shard report
+        if: always()
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/route-sweep/$REPORT_NAME"
+          if [ -f "$report" ]; then
+            sed -E -i 's/((X-Plex-Token|X-Emby-Token|api_key|apikey|access_token|token|password)=)[^&|[:space:]]*/\1REDACTED/gI' "$report"
+          fi
+      - name: Retain shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: route-sweep-evidence-${{ inputs.backend }}-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/route-sweep/${{ env.REPORT_NAME }}
+            ${{ runner.temp }}/route-sweep/${{ env.REPORT_NAME }}.failures.json
+            ${{ runner.temp }}/route-sweep/${{ env.REPORT_NAME }}.diagnostics.json
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: error
+      - name: Upload the completed merge input
+        if: ${{ !cancelled() && steps.replay.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: route-sweep-parts-${{ inputs.backend }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/route-sweep/${{ env.REPORT_NAME }}.json
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Report PostgreSQL disk space after a failed replay
+        if: ${{ failure() && inputs.backend == 'postgres' && steps.replay.outcome == 'failure' }}
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: docker exec "$PG_CONTAINER" sh -c 'df -hT "$PGDATA"; df -i "$PGDATA"' || true
+
+  # Measure idle database work on both fixtures. The census reports work
+  # budgets and gates writer priority, viewer service and upgrade progress.
+  db-census:
+    name: Idle database census (${{ inputs.backend }})
+    timeout-minutes: 140
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: ${{ inputs.backend == 'postgres' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.backend == 'postgres' && 'route-sweep-pg-fixtures' || 'route-sweep-sqlite-fixtures' }}
+          path: ${{ runner.temp }}/route-sweep-fixtures
+      - name: Verify both fixture files
+        env:
+          BACKEND: ${{ inputs.backend }}
+          FIXTURE_DIGEST: ${{ inputs.fixture-digest }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/route-sweep-fixtures"
+          test -n "$FIXTURE_DIGEST"
+          printf '%s  SHA256SUMS\n' "$FIXTURE_DIGEST" | sha256sum --check -
+          sha256sum --check SHA256SUMS
+          if [ "$BACKEND" = postgres ]; then
+            printf 'ETHER_ROUTE_SWEEP_PG_FIXTURE_DIGEST=%s\n' "$FIXTURE_DIGEST" >> "$GITHUB_ENV"
+          else
+            printf 'ETHER_ROUTE_SWEEP_SQLITE_FIXTURES=%s\n' "$PWD" >> "$GITHUB_ENV"
+          fi
+      - name: Restore the two PostgreSQL fixtures
+        if: inputs.backend == 'postgres'
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/route-sweep-fixtures"
+          restore_fixture() {
+            local scale="$1" database="ether_gate_route_${1}_fixture"
+            docker cp "$scale.dump" "$PG_CONTAINER:/tmp/$scale.dump" || return
+            docker exec "$PG_CONTAINER" createdb -U ether "$database" || return
+            docker exec -e PGOPTIONS="-c synchronous_commit=off -c maintenance_work_mem=128MB" "$PG_CONTAINER" \
+              pg_restore -U ether --exit-on-error --jobs=2 --dbname="$database" "/tmp/$scale.dump" || return
+            docker exec "$PG_CONTAINER" vacuumdb -U ether --analyze-only --jobs=2 "$database"
+          }
+          restore_fixture small &
+          small=$!
+          restore_fixture large &
+          large=$!
+          status=0
+          wait "$small" || status=1
+          wait "$large" || status=1
+          exit "$status"
+      - name: Census idle and online upgrade database activity
+        id: census
+        env:
+          BACKEND: ${{ inputs.backend }}
+          ETHER_PERF_CI_RELEASE_GATE: "1"
+          ETHER_PERF_GATE_PG: ${{ inputs.backend == 'postgres' && 'postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable' || '' }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/db-census"
+          export ETHER_DB_CENSUS_REPORT="$RUNNER_TEMP/db-census/db-census-$BACKEND.md"
+          bash scripts/ci/checks.sh run go test ./internal/app \
+            -run '^(TestIdleDatabaseCensus|TestUpgradeIndexBuildAtIdle|TestUpgradeBackfillWhileWriting|TestDatabaseCensusCatchesABackgroundWriter)$' \
+            -count=1 -timeout 2h -v
+      - name: Publish database census summary
+        if: always()
+        env:
+          BACKEND: ${{ inputs.backend }}
+          CENSUS_OUTCOME: ${{ steps.census.outcome }}
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/db-census/db-census-$BACKEND.md"
+          sections=0
+          {
+            printf '### Database census (%s)\n\n' "$BACKEND"
+            if [ -s "$report" ]; then
+              sections=$(awk '/^Census verdicts: [0-9]+ blocking, [0-9]+ report-only\.$/ { n++ } END { print n+0 }' "$report")
+              awk '/^Census verdicts: [0-9]+ blocking, [0-9]+ report-only\.$/ { blocking += $3; diagnostics += $5 }
+                END { printf "Blocking findings: %d. Report-only database work findings: %d.\n", blocking, diagnostics }' "$report"
+            fi
+            printf 'Completed report sections: %s of 3. Census step outcome: %s.\n' "$sections" "$CENSUS_OUTCOME"
+            printf '\nThe db-census-%s artifact contains the census tables and finding details.\n' "$BACKEND"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CENSUS_OUTCOME" = success ] && [ "$sections" -ne 3 ]; then
+            echo '::error::The successful census did not write all three report sections'
+            exit 1
+          fi
+      - name: Retain the census
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: db-census-${{ inputs.backend }}
+          path: ${{ runner.temp }}/db-census/
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: warn

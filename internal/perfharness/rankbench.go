@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livestat"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -51,7 +51,7 @@ func RunRankBench(ctx context.Context, db *sql.DB, path string) ([]RankBenchStep
 			_ = db.QueryRowContext(ctx, `SELECT pg_wal_lsn_diff(?::pg_lsn, '0/0')`, lsn).Scan(&b)
 			return int64(b)
 		}
-		st, err := os.Stat(path + "-wal")
+		st, err := livestat.Stat(path + "-wal")
 		if err != nil {
 			return 0
 		}
@@ -160,11 +160,6 @@ func RunRankBench(ctx context.Context, db *sql.DB, path string) ([]RankBenchStep
 		return nil, nil, err
 	}
 	s, err := step("first rank build", func() error { _, err := c.RebuildRank(ctx); return err })
-	steps = append(steps, s)
-	if err != nil {
-		return steps, before, err
-	}
-	s, err = step("replace popularity indexes", func() error { return c.ReplacePopularityIndexes(ctx) })
 	steps = append(steps, s)
 	if err != nil {
 		return steps, before, err

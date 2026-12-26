@@ -357,6 +357,94 @@ func TestDownloadStaysInsideDir(t *testing.T) {
 	}
 }
 
+// The default download location is shared with other users, so each download
+// gets its own private directory and never writes through an existing file.
+func TestDownloadUsesPrivateFiles(t *testing.T) {
+	payload := []byte("payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	pub, _, _ := GenerateKeyPair()
+	c, err := NewClient(Options{CurrentVersion: "1.0.0", PublicKey: pub, Logger: quietLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := t.TempDir()
+	t.Setenv("ETHER_UPDATE_DIR", shared)
+	art := &Artifact{Filename: "ether.bin", URL: srv.URL + "/x", SHA256: shaHex(payload), Size: int64(len(payload))}
+	first, err := c.DownloadArtifact(context.Background(), art, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := c.DownloadArtifact(context.Background(), art, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second || filepath.Dir(first) == shared || filepath.Dir(filepath.Dir(first)) != shared {
+		t.Fatalf("downloads share a predictable place: %s, %s", first, second)
+	}
+	if runtime.GOOS != "windows" {
+		for path, want := range map[string]os.FileMode{filepath.Dir(first): 0o700, first: 0o600} {
+			if st, err := os.Stat(path); err != nil || st.Mode().Perm() != want {
+				t.Fatalf("%s: mode %v, want %v (%v)", path, st.Mode().Perm(), want, err)
+			}
+		}
+	}
+
+	// The configured place may not exist yet, and a failed download leaves
+	// nothing behind in it.
+	missing := filepath.Join(t.TempDir(), "not", "there")
+	t.Setenv("ETHER_UPDATE_DIR", missing)
+	if _, err := c.DownloadArtifact(context.Background(), art, "", nil); err != nil {
+		t.Fatalf("missing update directory: %v", err)
+	}
+	failing := t.TempDir()
+	t.Setenv("ETHER_UPDATE_DIR", failing)
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, try := range map[string]func() error{
+		"wrong checksum": func() error {
+			bad := *art
+			bad.SHA256 = shaHex([]byte("other"))
+			_, err := c.DownloadArtifact(context.Background(), &bad, "", nil)
+			return err
+		},
+		"wrong size": func() error {
+			bad := *art
+			bad.Size++
+			_, err := c.DownloadArtifact(context.Background(), &bad, "", nil)
+			return err
+		},
+		"cancelled": func() error {
+			_, err := c.DownloadArtifact(stopped, art, "", nil)
+			return err
+		},
+	} {
+		if err := try(); err == nil {
+			t.Fatalf("%s: no error", name)
+		}
+		if left, _ := os.ReadDir(failing); len(left) != 0 {
+			t.Fatalf("%s: left %v behind", name, left)
+		}
+	}
+
+	dir := t.TempDir()
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(dir, "ether.bin.part")); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if _, err := c.DownloadArtifact(context.Background(), art, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(other); string(got) != "untouched" {
+		t.Fatalf("the download wrote through an existing link: %q", got)
+	}
+}
+
 func TestDownloadCancelled(t *testing.T) {
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()

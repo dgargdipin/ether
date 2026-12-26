@@ -68,6 +68,19 @@ func (f Frontend) StopCompanion() {
 	}
 }
 
+// PreservePlaybackForShutdown keeps restart bindings when the process unmounts Plex.
+func (f Frontend) PreservePlaybackForShutdown() {
+	srv := f.Server
+	if srv == nil && f.state != nil {
+		f.state.mu.Lock()
+		srv = f.state.server
+		f.state.mu.Unlock()
+	}
+	if srv != nil {
+		srv.restartHLS.preserve.Store(true)
+	}
+}
+
 // Shutdown closes any retained server and prevents future mounts on this frontend.
 func (f Frontend) Shutdown(context.Context) error {
 	if f.state == nil {
@@ -167,6 +180,7 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 	}
 	if !boundAtCreate {
 		srv.bindHost(host)
+		srv.startUnauthorizedSummary()
 	}
 	srv.resumeDownloads()
 
@@ -179,9 +193,9 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 		listeners:  f.ListenersFunc,
 	}
 	if f.WatchRefresh != nil {
-		instance.unsubscribe = f.WatchRefresh(srv.WatchStateChanged, explicitOnly)
+		instance.unsubscribe = f.WatchRefresh(srv.ctx, srv.watchStateChanged, explicitOnly)
 	} else if host.WatchRefresh != nil {
-		instance.unsubscribe = host.WatchRefresh(srv.WatchStateChanged, explicitOnly)
+		instance.unsubscribe = host.WatchRefresh(srv.ctx, srv.watchStateChanged, explicitOnly)
 	}
 	return instance, nil
 }
@@ -226,6 +240,9 @@ func (i *plexInstance) Status(ctx context.Context) frontend.Status {
 }
 func (i *plexInstance) Close(ctx context.Context) error {
 	i.closeOnce.Do(func() {
+		if i.server != nil {
+			i.server.unauthorized.Swap(nil).Close()
+		}
 		if i.unsubscribe != nil {
 			i.unsubscribe()
 		}
@@ -318,4 +335,17 @@ func settingsSchema() frontend.SettingsSchema {
 		{Key: "port", Kind: "port", Min: frontend.Int(1), Max: frontend.Int(65535)},
 		{Key: "viewerId", Kind: "viewer"},
 	}}}}
+}
+
+func (i *plexInstance) BackgroundSignals() []<-chan struct{} {
+	if i.server == nil {
+		return nil
+	}
+	return i.server.backgroundSignals()
+}
+
+func (i *plexInstance) NotifyDetailMedia(key frontend.RatingKey, kind frontend.MediaType, title string, viewerID int64) {
+	if i != nil && i.server != nil && viewerID > 0 {
+		i.server.notifyDetailMedia(key, kind, title, viewerID)
+	}
 }

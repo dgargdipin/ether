@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
@@ -220,6 +221,8 @@ func serveSingleRangeBody(w http.ResponseWriter, r *http.Request, status int, st
 	return err
 }
 
+type scopedSubtitleResponseKey struct{}
+
 func writeUncommittedRangeError(w http.ResponseWriter, r *http.Request, err error) {
 	h := w.Header()
 	h.Del("Content-Range")
@@ -242,6 +245,12 @@ func writeUncommittedRangeError(w http.ResponseWriter, r *http.Request, err erro
 	if until := core.SourceRetryAt(err); until.After(time.Now()) {
 		seconds := (time.Until(until) + time.Second - 1) / time.Second
 		h.Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		if r.Context().Value(scopedSubtitleResponseKey{}) == true && errors.Is(err, debrid.ErrRateLimited) {
+			// FFmpeg reconnects to loopback for 5xx, but a provider pause
+			// needs a new source or an owner retry after the cooldown.
+			http.Error(w, frontend.PlaybackSourceProblemText(err, language), http.StatusTooManyRequests)
+			return
+		}
 		if !frontend.WritePlaybackSourceProblem(w, err, language) {
 			http.Error(w, frontend.PlaybackUnavailableMessage(language), http.StatusServiceUnavailable)
 		}

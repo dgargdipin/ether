@@ -358,3 +358,33 @@ func TestAlwaysEncodeVideoAcrossSessionsAndHLSOutput(t *testing.T) {
 		t.Fatalf("hlsOutputDecision should encode video: ok=%v dec=%+v", ok, out)
 	}
 }
+
+func TestDirectRestartDecisionUsesBudgetAndReplacementAudio(t *testing.T) {
+	audio := 8
+	ps := &core.PlaySession{
+		RequiresRemux: true, RestartBitrateKbps: 3500, RestartAudioStream: &audio,
+		Info: core.MediaInfo{
+			Container: "mkv", BitrateKbps: 11_000,
+			Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080, BitrateKbps: 10_000},
+				{Index: 1, Type: "audio", Codec: "aac", Channels: 2, Language: "spa", Default: true},
+				{Index: audio, Type: "audio", Codec: "aac", Channels: 2, Language: "eng"},
+			},
+		},
+	}
+	request := DecisionRequest{
+		Session: ps,
+		Caps:    core.ClientCaps{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+		Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: -1},
+	}
+	d, err := Decide(nil, realDecideTranscoder{}, request)
+	if err != nil || d.Kind != core.DecisionTranscode || !d.EncodesVideo(ps.Info) ||
+		d.BitrateKbps <= 0 || d.BitrateKbps > 3500 || d.AudioStream != audio {
+		t.Fatalf("restart decision = %+v, %v", d, err)
+	}
+	request.NoVideoTranscode = true
+	d, err = Decide(nil, realDecideTranscoder{}, request)
+	if err != nil || !d.VideoCopy || d.AudioStream != audio {
+		t.Fatalf("copy-only restart decision = %+v, %v", d, err)
+	}
+}

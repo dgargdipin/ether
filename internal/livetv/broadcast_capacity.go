@@ -71,7 +71,7 @@ func (s *Service) reclaimAbandonedBroadcastViewers(group string) bool {
 		ss.cancelWork()
 		ss.mu.Lock()
 		s.sessionLog(ss).Info("reclaimed abandoned encoder session", "idle", entry.idle.Round(time.Second))
-		ss.releaseClosedLocked(s, true)
+		ss.releaseClosedLocked(s, true, false)
 		if s.o.SessionExpired != nil {
 			s.o.SessionExpired(ss.info.ID)
 		}

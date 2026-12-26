@@ -51,9 +51,20 @@ type ListenerSpec struct {
 	Address    string `json:"address"`
 	PathPrefix string `json:"pathPrefix,omitempty"`
 	TLS        bool   `json:"tls"`
-	// Shared means the app supplies this listener; the manager must not bind it.
+	// Shared mounts PathPrefix on the main listener without binding a new port.
 	Shared bool `json:"shared,omitempty"`
+	// SharedOnDedicated mounts PathPrefix on other frontends' dedicated
+	// listeners without binding a new port.
+	SharedOnDedicated bool `json:"sharedOnDedicated,omitempty"`
 }
+
+// DedicatedSharedRouteMatcher limits a shared mount on another frontend's
+// dedicated listener to paths the sharing frontend owns. It does not authorize
+// requests; the selected handler still performs all access checks.
+type DedicatedSharedRouteMatcher interface {
+	MatchesDedicatedSharedRoute(path string) bool
+}
+
 type Status struct {
 	WebPlayerReady     bool      `json:"webPlayerReady,omitempty"`
 	Mounted            bool      `json:"mounted"`
@@ -493,15 +504,31 @@ type ViewerReports interface {
 	ReportPlay(context.Context, *Viewer, string, string, string) error
 }
 
+// VelaPlayback joins a public Vela session and device to its current play.
+type VelaPlayback struct {
+	SessionID string
+	DeviceID  string
+	Playback  *PlaySession
+}
+
 type Host struct {
-	ViewerReports ViewerReports
+	// VelaPlayback reads visible Vela activity for the authenticated requester.
+	VelaPlayback            func(context.Context, *Viewer) []VelaPlayback
+	HomePlaylists           HomePlaylistReader
+	ReportHomeSourceFailure func(HomeSourceIssue)
+	ViewerReports           ViewerReports
 	// AwaitingDigitalRelease reads local evidence for release-date messaging.
 	AwaitingDigitalRelease  func(context.Context, Title) bool
 	AwaitingDigitalReleases func(context.Context, []Title) (map[RatingKey]bool, error)
 	ClientLaunch            ClientLaunch
 	// Support is an owner-initiated, bounded capture; nil disables recording.
-	Support    *diagnostics.Recorder
-	Experience Experience
+	Support           *diagnostics.Recorder
+	ClientDiagnostics ClientDiagnostics
+	// KeepClientLog stores an uploaded client log and returns its file name.
+	// Nil keeps none; an error must not fail the upload.
+	KeepClientLog func(context.Context, ClientLog) (string, error)
+	Experience    Experience
+	TitleNames    *TitleNameSearch
 	// TitleDetails supplies optional plugin-owned detail sections on item pages.
 	TitleDetails       TitleDetailSource
 	ReleaseCalendar    ReleaseCalendar
@@ -518,6 +545,7 @@ type Host struct {
 	LiveEvents         LiveEvents
 	Screens            Screens
 	VirtualPaths       VirtualPaths
+	LibraryScanner     LibraryScanner
 	Sessions           Sessions
 	LastPlayedSource   LastPlayedSourceReader
 	SourceOffers       SourceOffers
@@ -648,8 +676,16 @@ type Host struct {
 	// catalogue changes can alter the policy's admission decisions.
 	LineupPolicy       func(viewerID int64) (revision int64, judged bool)
 	LineupBoundary     func(context.Context, time.Time) (time.Time, error)
+	BrowseBoundary     func(context.Context, time.Time) (time.Time, error)
 	ObserveLineupBuild func(context.Context, func(context.Context) error) error
 	PageFreshness      func() PageFreshness
+	// StrictViewer reports a viewer with limits or rules of their own, for whom a
+	// change to a title can mean that they may no longer see it. Nil: unknown.
+	StrictViewer func(*Viewer) bool
+	// BeginPageBuild counts a page that is being built as a waiting client until
+	// done is called, also when its request has ended. Nil counts nothing.
+	BeginPageBuild         func() (done func())
+	RecommendationRevision func(viewerID int64) uint64
 	// CollectionRevision changes independently of the catalogue generation.
 	CollectionRevision func(context.Context) (string, error)
 	ProfileRowPages    ProfileRowPages
@@ -693,7 +729,12 @@ type PersonalHomeStore interface {
 // the cached body.
 type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
-	Availability, EpisodeOrder                                                                                               uint64
+	LayoutSettings                                                                                                           uint64 // Saved layout changes, separate from generated row content.
+	Availability, EpisodeOrder, PlaybackPins                                                                                 uint64
+	// LibraryRights and AccountAccess are Libraries and Accounts without what
+	// says nothing about who may see what: other titles in a library, a new
+	// picture, another language.
+	LibraryRights, AccountAccess uint64
 }
 
 // VirtualPathGeneration selects the inputs shared by both virtual path indexes.

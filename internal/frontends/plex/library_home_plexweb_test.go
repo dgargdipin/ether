@@ -163,16 +163,15 @@ func TestPlexWebAndWindowsCuratedLibraryHomeScreenRows(t *testing.T) {
 
 	var err error
 	engine, err = personalize.New(personalize.Options{
-		DB:            discoveryDB(t),
-		Catalog:       libraryHomeCatalog{fakeCatalog: f.catalog, shows: chartShows},
-		State:         f.srv.state(),
-		Collections:   cols,
-		OwnerRowsWait: 20 * time.Millisecond,
-		RefreshEvery:  -1,
-		FlushEvery:    time.Hour,
-		MinRowItems:   -1,
-		Now:           func() time.Time { return fixedNow },
-		ServerName:    func() string { return "Ether" },
+		DB:           discoveryDB(t),
+		Catalog:      libraryHomeCatalog{fakeCatalog: f.catalog, shows: chartShows},
+		State:        f.srv.state(),
+		Collections:  cols,
+		RefreshEvery: -1,
+		FlushEvery:   time.Hour,
+		MinRowItems:  -1,
+		Now:          func() time.Time { return fixedNow },
+		ServerName:   func() string { return "Ether" },
 		PageLibraries: func(context.Context) []core.PageLibrary {
 			return []core.PageLibrary{
 				{ID: 1, Name: "Movies", MediaType: core.TypeMovie, Caps: []string{core.CapCatalogue, core.CapCharts}},

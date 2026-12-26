@@ -53,19 +53,33 @@ func (i *instance) catchUpDTO(r *http.Request, item frontend.CatchUpItem, creden
 		// though BaseItemDto permits a nullable map.
 		m["ImageTags"] = map[string]string{}
 	}
-	if i.host.ImageGrants != nil {
-		for _, img := range item.Artwork {
-			if img.Kind != frontend.ImageStill {
-				continue
+	if primary, ok := taglessImage(item.Artwork, "Primary", 0); ok {
+		if grant := i.catchUpImageTag(r, credential, item, primary); grant != "" {
+			m["ImageTags"] = map[string]string{"Primary": grant}
+			if primary.Kind == frontend.ImagePoster {
+				m["PrimaryImageAspectRatio"] = 2.0 / 3
 			}
-			grant, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{Credential: credential, Device: device(r), Channel: p.ChannelID, Image: img})
-			if err == nil && grant != "" {
-				m["ImageTags"] = map[string]string{"Primary": grant}
-			}
-			break
+		}
+	}
+	if backdrop, ok := taglessImage(item.Artwork, "Backdrop", 0); ok {
+		if grant := i.catchUpImageTag(r, credential, item, backdrop); grant != "" {
+			m["BackdropImageTags"] = []string{grant}
 		}
 	}
 	return m
+}
+
+func (i *instance) catchUpImageTag(r *http.Request, token string, item frontend.CatchUpItem, img frontend.Image) string {
+	if i.host.ImageGrants == nil {
+		return ""
+	}
+	tag, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{
+		Credential: token, Device: device(r), Channel: item.Programme.ChannelID, Image: img,
+	})
+	if err != nil {
+		return ""
+	}
+	return tag
 }
 
 // catchUpNoRelatedItems handles series rows backed only by archived airings.

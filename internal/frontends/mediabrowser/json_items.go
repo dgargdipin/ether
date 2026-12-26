@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // Item pages repeat the same catalogue fields for every viewer. Those bytes
@@ -61,7 +63,21 @@ func dynamicItemKey(key string) bool {
 	}
 }
 
+func beginItemPage(w http.ResponseWriter, r *http.Request) bool {
+	if r != nil && frontend.BeginCataloguePageAssembly(r.Context()) != nil {
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
 func (i *instance) replyItems(w http.ResponseWriter, r *http.Request, v any) {
+	if r != nil {
+		frontend.FinishCatalogueReads(r.Context())
+	}
+	if !beginItemPage(w, r) {
+		return
+	}
 	var gen itemJSONGen
 	if i.host.PageFreshness != nil {
 		f := i.host.PageFreshness()

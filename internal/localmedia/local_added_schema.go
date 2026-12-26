@@ -9,6 +9,7 @@ import (
 )
 
 const localAddedSchemaVersion = 24
+const localAddedMemberUpdatesVersion = 27
 
 const localAddedColumn = `ALTER TABLE libraries_catalogue_members ADD COLUMN local_added_at BIGINT;`
 
@@ -38,7 +39,11 @@ func init() {
 	})
 	store.RegisterPostgresApply("localmedia", localAddedSchemaVersion, func(ctx context.Context, tx *sql.Tx) error {
 		return execWithCatalogueMembers(ctx, tx, store.Postgres,
-			localAddedColumn+localAddedBackfill+localAddedIndexes+postgresLocalAddedTriggers())
+			localAddedColumn+localAddedBackfill+localAddedIndexes+postgresLocalAddedTriggers(false))
+	})
+	store.Register("localmedia", localAddedMemberUpdatesVersion, "SELECT 1;")
+	store.RegisterPostgresApply("localmedia", localAddedMemberUpdatesVersion, func(ctx context.Context, tx *sql.Tx) error {
+		return execWithCatalogueMembers(ctx, tx, store.Postgres, postgresLocalAddedMemberUpdates()+postgresLocalAddedTriggers(true))
 	})
 	store.RegisterRestore("localmedia_added_times", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
@@ -93,7 +98,9 @@ func sqliteLocalAddedTriggers() string {
 	return schema
 }
 
-func postgresLocalAddedTriggers() string {
+// Version 24 creates the original triggers. Version 25 replaces just their
+// functions so existing triggers keep their bindings and transition tables.
+func postgresLocalAddedTriggers(replace bool) string {
 	const before = "OLD TABLE AS old_files"
 	const after = "NEW TABLE AS new_files"
 	// Each ID can appear once in each transition table. A file whose added-date
@@ -104,12 +111,12 @@ func postgresLocalAddedTriggers() string {
 			UNION ALL
 			SELECT id,root_id,title_key,match_state,created_at FROM new_files
 		) versions GROUP BY id,root_id,title_key,match_state,created_at HAVING COUNT(*)=1`
-	schema := postgresLocalAddedTrigger("local_files", "INSERT", "insert", after, localAddedPairs("SELECT root_id,title_key,match_state FROM new_files"))
-	schema += postgresLocalAddedTrigger("local_files", "DELETE", "delete", before, localAddedPairs("SELECT root_id,title_key,match_state FROM old_files"))
-	schema += postgresLocalAddedTrigger("local_files", "UPDATE", "update", before+" "+after, localAddedPairs(edits))
-	schema += postgresLocalAddedTrigger("libraries_catalogue_members", "INSERT", "members", "NEW TABLE AS new_members", `
+	schema := postgresLocalAddedTrigger(replace, "local_files", "INSERT", "insert", after, localAddedPairs("SELECT root_id,title_key,match_state FROM new_files"), replace)
+	schema += postgresLocalAddedTrigger(replace, "local_files", "DELETE", "delete", before, localAddedPairs("SELECT root_id,title_key,match_state FROM old_files"), replace)
+	schema += postgresLocalAddedTrigger(replace, "local_files", "UPDATE", "update", before+" "+after, localAddedPairs(edits), replace)
+	schema += postgresLocalAddedTrigger(replace, "libraries_catalogue_members", "INSERT", "members", "NEW TABLE AS new_members", `
 		SELECT source_id, key, CAST(substr(source_id,7) AS BIGINT) AS library_id FROM new_members
-		WHERE source_id LIKE 'local:%'`)
+		WHERE source_id LIKE 'local:%'`, replace)
 	return schema
 }
 
@@ -119,7 +126,28 @@ func localAddedPairs(rows string) string {
 		WHERE f.match_state='matched' AND f.title_key<>0`
 }
 
-func postgresLocalAddedTrigger(table, event, suffix, references, pairs string) string {
+func postgresLocalAddedMemberUpdates() string {
+	// A date-only update preserves the membership key. EXCEPT also avoids
+	// repeating work when an update keeps the same set of membership keys.
+	return postgresLocalAddedTrigger(false, "libraries_catalogue_members", "UPDATE", "members_update",
+		"OLD TABLE AS old_members NEW TABLE AS new_members", `
+		SELECT source_id,key,CAST(substr(source_id,7) AS BIGINT) AS library_id
+		FROM (
+			SELECT source_id,key FROM new_members WHERE source_id LIKE 'local:%'
+			EXCEPT
+			SELECT source_id,key FROM old_members WHERE source_id LIKE 'local:%'
+		) joined_members`, true) + `
+		CREATE FUNCTION local_added_time_members_leave() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			NEW.local_added_at := NULL;
+			RETURN NEW;
+		END; $$;
+		CREATE TRIGGER local_added_time_members_leave BEFORE UPDATE OF source_id ON libraries_catalogue_members
+		FOR EACH ROW WHEN (OLD.source_id LIKE 'local:%' AND NEW.source_id NOT LIKE 'local:%')
+		EXECUTE FUNCTION local_added_time_members_leave();`
+}
+
+func postgresLocalAddedTrigger(replace bool, table, event, suffix, references, pairs string, skipEmpty bool) string {
 	name := "local_added_time_" + suffix
 	// Take one lock per affected library for both file and membership
 	// changes, even when the statement touches thousands of titles. A
@@ -127,14 +155,22 @@ func postgresLocalAddedTrigger(table, event, suffix, references, pairs string) s
 	//
 	// The lateral aggregate lets PostgreSQL look up each affected title
 	// through local_files_title_key and returns NULL if its last file left.
-	return fmt.Sprintf(`CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $$
+	create := "CREATE"
+	if replace {
+		create = "CREATE OR REPLACE"
+	}
+	guard := ""
+	if skipEmpty {
+		guard = "\n\t\t\tIF NOT FOUND THEN RETURN NULL; END IF;"
+	}
+	schema := fmt.Sprintf(`%[3]s FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			PERFORM pg_advisory_xact_lock(lock_id) FROM (
-				SELECT DISTINCT hashtextextended('ether.local-added:' || source_id, 0) AS lock_id FROM (%[5]s) p
-			) locks ORDER BY lock_id;
+				SELECT DISTINCT hashtextextended('ether.local-added:' || source_id, 0) AS lock_id FROM (%[2]s) p
+			) locks ORDER BY lock_id;%[4]s
 			WITH dates AS (
 				SELECT p.source_id,p.key,d.added_at
-				FROM (%[5]s) p CROSS JOIN LATERAL (
+				FROM (%[2]s) p CROSS JOIN LATERAL (
 					SELECT MIN(NULLIF(f.created_at,0)) AS added_at
 					FROM local_files f JOIN local_roots r ON r.id=f.root_id
 					WHERE f.match_state='matched' AND f.title_key<>0 AND f.title_key=p.key AND r.library_id=p.library_id
@@ -143,7 +179,11 @@ func postgresLocalAddedTrigger(table, event, suffix, references, pairs string) s
 			UPDATE libraries_catalogue_members m SET local_added_at=d.added_at FROM dates d
 			WHERE m.source_id=d.source_id AND m.key=d.key AND m.local_added_at IS DISTINCT FROM d.added_at;
 			RETURN NULL;
-		END; $$;
+		END; $$;`, name, pairs, create, guard)
+	if replace {
+		return schema
+	}
+	return schema + fmt.Sprintf(`
 		CREATE TRIGGER %[1]s AFTER %[2]s ON %[3]s REFERENCING %[4]s FOR EACH STATEMENT EXECUTE FUNCTION %[1]s();`,
-		name, event, table, references, pairs)
+		name, event, table, references)
 }

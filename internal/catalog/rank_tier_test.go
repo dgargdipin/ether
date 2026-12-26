@@ -31,14 +31,9 @@ func TestRankTierLifecycle(t *testing.T) {
 			if _, err := c.RebuildRank(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if before {
-				if err := c.swapTitleIndexes(ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
 			if !before {
 				// A crash can land between saving the schema and preparing the
-				// copy. Replacement must also defer in this durable state.
+				// copy.
 				if _, err := c.tierIndexDefs(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -47,12 +42,6 @@ func TestRankTierLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 				c = resumed
-				if err := c.swapTitleIndexes(ctx); err != nil {
-					t.Fatal(err)
-				}
-				if c.titleIndexesSwapped.Load() {
-					t.Fatal("replacement ignored saved copy schema")
-				}
 			}
 			touched := newTierTouched()
 			touched.add(core.MovieKey(1))
@@ -67,11 +56,6 @@ func TestRankTierLifecycle(t *testing.T) {
 			}
 			if _, err := c.RebuildRank(ctx); err == nil {
 				t.Fatal("rank rebuild should defer during a resumable copy")
-			}
-			if !before {
-				if err := c.swapTitleIndexes(ctx); err != nil {
-					t.Fatal(err)
-				}
 			}
 			if err := c.tierSwap(ctx, &p); err != nil {
 				t.Fatal(err)
@@ -112,9 +96,6 @@ func TestRankTierLifecycle(t *testing.T) {
 			if err := c.swapTiers(ctx, touched, &p); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.swapTitleIndexes(ctx); err != nil {
-				t.Fatal(err)
-			}
 			if !c.rankReady.Load() {
 				t.Error("rank not rebuilt after tier completion")
 			}
@@ -129,12 +110,12 @@ func TestRankTierLifecycle(t *testing.T) {
 			if err := c.db.QueryRowContext(ctx, `SELECT key FROM catalog_rank`).Scan(&key); err != nil || key != int64(core.MovieKey(1)) {
 				t.Fatalf("touched rank key=%d err=%v", key, err)
 			}
-			for _, s := range titleIndexSwaps {
+			for _, index := range newTitleIndexes {
 				// Execute the actual hint: existence under the old renamed table
 				// is not sufficient, and an unpinned query must remain valid too.
-				rows, err := c.db.QueryContext(ctx, `SELECT key FROM catalog_titles`+c.indexHint(s.old)+` WHERE type IN ('season','episode') AND detail=0 AND browsable=1 AND adult=0 LIMIT 1`)
+				rows, err := c.db.QueryContext(ctx, `SELECT key FROM catalog_titles`+c.indexedBy(index)+` WHERE type IN ('movie','show') AND type IN ('season','episode') AND popularity<>0 LIMIT 1`)
 				if err != nil {
-					t.Errorf("hint %s: %v", s.old, err)
+					t.Errorf("hint %s: %v", index, err)
 				} else {
 					rows.Close()
 				}

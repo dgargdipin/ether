@@ -255,6 +255,18 @@ libraries, the second viewer's first pass on its own.
 | database time grows (warm median only) | more than 5× + 100 ms |
 | warm p50 | over 2 s |
 
+In ordinary CI, library-scale and route-sweep work budgets are diagnostics.
+The job summaries and artifacts retain statement counts, writes, rows and
+database work. Request failures, missing required coverage and the elapsed
+response-time checks still block. Local and nightly scale runs keep the
+strict work-budget verdicts.
+
+In the ordinary Go and PostgreSQL matrices, the Vela bootstrap, guide export,
+and selected Plex request tests also report numeric work ceilings. Their
+job summaries point to the `work-budget-go-*` or `work-budget-postgres-*`
+artifact for the full findings. Running those tests locally keeps the
+ceilings strict.
+
 A listing step (browse class) whose response names its titles (Plex
 `Metadata`, Jellyfin and Emby `Items`, Silo `items`, Stremio `metas`) is
 held to what it renders rather than to the rows ratio: a page deep in a
@@ -288,8 +300,8 @@ dated, non-adult titles (1,073,442 movies and 205,326 series), every series
 with its seasons and the episodes of the 300 series a household opened
 (the catalogue stores episodes when a season is opened), 1.69M catalogue
 rows in all, against a tenth of it. It takes too long for every push, so
-`.github/workflows/perf-nightly.yml` runs it nightly on main and on demand
-(`workflow_dispatch`, any ref). It uses the same debt file and thresholds.
+`.github/workflows/perf-nightly.yml` measures beta nightly and can measure
+any ref on demand (`workflow_dispatch`). It uses the same debt file and thresholds.
 
 The nightly workflow runs the same pair on PostgreSQL too
 (`ETHER_PERF_GATE_PG=postgres://…`): each library is copied into a schema
@@ -309,6 +321,100 @@ hashed subplan over a catalogue table in either state, and at mirror scale
 on a sequential scan of a catalogue or watch table or a bitmap heap scan
 without an index condition. Writes, and statements PostgreSQL cannot
 prepare without parameter types, are listed as not checked.
+
+### Route scaling sweep
+
+The route sweep compares each registration or client request variant in the
+same cache phase on both library sizes. The report shows the raw work at
+each size, including improvements. Its exact-difference notes name changed
+counts and show the SQL fingerprints that changed, even when totals match.
+When the fingerprint display reaches its existing cap, writes and material
+growth take priority, and the report counts the omitted fingerprints.
+
+The comparison fails on the following limits. Equality at a limit passes.
+
+| Metric | Limit at the large size |
+|---|---|
+| Statement calls | 1.5 × small + 20 |
+| SQL result rows, estimated scan rows, estimated temporary sort input, measured read steps | max(2, large output rows ÷ small output rows) × small + 200, or + 2000 for cold and first passes |
+| Warm database time | 5 × small + 100 ms |
+| Warm HTTP response time | 2 s, from request start through the last byte, for responses with a completion time |
+
+The output allowance applies only to row and read-work metrics when both
+responses have a positive list length and the large response returns more
+entries. All other responses use the 2× factor. The statement, scan, sort
+and read-step limits also apply per SQL fingerprint so reductions elsewhere
+in the request cannot hide a growing scan. SQL result rows are rows the
+driver returned. Measured read steps are SQLite VM instructions or
+PostgreSQL scan work, and are compared within each backend. The timing
+comparison uses the sweep's one warm sample per size. Cold timings stay
+visible for diagnosis. An intentionally open stream retains its observation
+window and has no HTTP completion time.
+
+The Vela restricted viewer's warm bootstrap HEAD request has a separate
+ceiling of 25 statements at **each** size on either backend. Per-item SQL,
+writes on reads, failed HTTP or response contracts, missing scan evidence,
+unmeasured cases, mismatched fixture requests and coverage gaps remain
+independent failures. Matching explicit fixture skips still appear as skips.
+The PostgreSQL full-mirror plan check and the other gates keep their own
+assertions.
+
+To replay saved results, use the merge entry point of `TestRouteScalingSweep`
+with `ETHER_ROUTE_SWEEP_MERGE` and the original part filenames, backend,
+shard count, partition and fixture digest. Compare the small and large
+samples as recorded. Keep their issues and skips. Missing or invalid parts
+and missing counterparts still fail coverage. Older parts supply the raw
+database time and work metrics but omit HTTP completion time, so they can
+only re-evaluate the recorded metrics and existing request outcomes. The
+merged text and failure JSON alone are insufficient for replay because they
+lack the full fingerprint inputs and cannot restore missing coverage.
+
+### The idle database census
+
+Every gate above measures a request. The idle census measures what the
+server does to its database when nobody asks (`internal/app/db_census_test.go`).
+It boots the whole server as `ether serve` does, on the route sweep's two
+fixtures, inside a `testing/synctest` bubble: a fake clock, an in-memory
+network, no internet. After start-up settles it counts an hour of idle time
+by origin. Each background loop names its origin with
+`perftrace.WithOrigin`, and `store.StartCensus` counts every statement,
+transaction and SQLite writer turn under it.
+
+It fails when:
+
+- an idle origin begins a transaction, writes, or takes a writer turn
+  without a reviewed entry in `idleCensusAllowlist`. An entry needs a reason
+  and per-hour bounds that do not grow with the library;
+- work names no origin;
+- a background origin takes the writer as a client (a foreground turn);
+- an origin runs more statements, or reads many more rows, at 10x than at 1x.
+
+`TestUpgradeIndexBuildAtIdle` makes the fixture an upgrade that still has to
+build the client sort indexes and holds the first build open inside its
+writer turn (`store.HoldIndexBuilds`). It then fails on any background
+origin that takes or waits for the writer as a client, on a build that is
+interrupted or passed over, unless a viewer request is served while the
+build holds, and unless the upgrade finishes once the hold is released.
+`TestDatabaseCensusCatchesABackgroundWriter` brings back beta 8's
+one-second write ticker and requires both gates to name it.
+
+All three run in the route sweep workflow's `db-census` job on SQLite and
+PostgreSQL. In ordinary CI, idle and upgrade census allowances, scale counts
+and missing origin instrumentation are reported in the job summary and
+census artifact. Fixtures, server boot, writer priority, request success
+and upgrade progress still gate CI. Manual census runs keep strict work
+budgets. Locally:
+
+```sh
+ETHER_ROUTE_SWEEP_SQLITE_FIXTURES=DIR go test ./internal/app \
+  -run '^(TestIdleDatabaseCensus|TestUpgradeIndexBuildAtIdle)$' -v
+```
+
+To run them on PostgreSQL, add `ETHER_PERF_GATE_PG=postgres://...`. The SQLite
+fixtures are then copied into a database of the test's own, which is
+dropped at the end. `ETHER_DB_CENSUS_SETTLE_MINUTES` and
+`ETHER_DB_CENSUS_WINDOW_MINUTES` change the fake time. `ETHER_DB_CENSUS_REPORT`
+writes the tables to a file.
 
 `go run ./cmd/etherperf fixture -scale large -out DIR` (also `quick`,
 `small`, `xsmall`, `xlarge`) writes a gate library as a data directory
@@ -364,12 +470,13 @@ To work on one endpoint, narrow and keep the run:
 
 - **SQLite** (standalone) runs WAL with `synchronous=NORMAL`, a 64 MB page
   cache, a 256 MB memory map, in-memory temp storage and `busy_timeout`.
-  `wal_autocheckpoint` is off: `RunCheckpointer` checkpoints in the
-  background, so a commit never pays for the fsync. `PRAGMA optimize` runs at
-  open and daily, which keeps planner statistics fresh. Prepared statements
-  are cached per connection; preparing happens outside the cache lock, so one
-  slow statement never serializes others. Idle connections are kept, so a
-  request never re-reads the schema.
+  `wal_autocheckpoint` is off and `RunCheckpointer` checkpoints in the
+  background. A recent acknowledged transaction can be lost in a power
+  failure before its WAL is synced. Ether refreshes planner statistics at
+  startup and during daily maintenance through `RefreshStatistics`.
+  Prepared statements are cached per connection and prepared outside the
+  cache lock. Idle connections retain their parsed schema.
+  [SQLite WAL and synchronous settings](https://www.sqlite.org/pragma.html#pragma_synchronous).
 - **One writer at a time, in Go.** SQLite has a single writer. Left to
   SQLite, connections that want to write at once poll the lock with growing
   sleeps; a short write behind a busy writer (a catalogue sync committing
@@ -380,9 +487,24 @@ To work on one endpoint, narrow and keep the run:
   the moment it is released. Reads, read-only transactions and WAL
   checkpoints never wait on it.
 - **PostgreSQL** (cluster) uses the same SQL, rebound to `$n` by the
-  `ether-pgx` driver, with `ANALYZE` in daily maintenance. Both engines are
-  first-class: request stats, the harness trace and the gate thresholds are
-  engine-neutral.
+  `ether-pgx` driver. Daily maintenance runs `ANALYZE (SKIP_LOCKED)`, so a busy
+  relation can wait for autovacuum or the next maintenance pass. Request
+  stats, harness traces and gate thresholds cover both engines.
+
+#### Verify a backup on a restored copy
+
+SQLite daily maintenance runs `quick_check`, which omits index-to-table and
+unique-constraint checks. On an isolated restored copy, run `PRAGMA integrity_check`
+and `PRAGMA foreign_key_check`. A clean result is `ok` from the first command
+and no rows from the second.
+[SQLite integrity checks](https://www.sqlite.org/pragma.html#pragma_integrity_check).
+
+Ether skips the physical integrity check on PostgreSQL. Track the last
+successful restore drill independently of the last maintenance run. On a
+disposable restore, have the database operator check relations with `pg_amcheck`
+where supported, check critical row counts such as viewers and watch history,
+and confirm the restored server can start and serve those records.
+[PostgreSQL pg_amcheck](https://www.postgresql.org/docs/18/app-pgamcheck.html).
 
 ### Provider calls never block a page
 
@@ -637,48 +759,3 @@ grow with the library.
    this for you) on SQLite, and with `EXPLAIN` on PostgreSQL.
 7. Add the endpoint to the replayed sequences (`internal/perfharness`), so
    the gate covers it.
-
-
-## Xtream listings (v0.3.6)
-
-IPTV apps download a whole library in one `get_vod_streams` or `get_series`
-response. Ether keeps those listings encoded on disk
-(`internal/frontend/kit/listcache`, under `<data>/cache/frontends/xtream`,
-capped at 1 GiB, emptied at start), so a list request streams a file with an
-`ETag`, `Last-Modified`, range support and a gzip copy instead of reading,
-authorizing, signing and encoding the library again.
-
-- **Exact policy.** A listing fills a slot (list kind, category, media origin,
-  viewer). Its stamp is the experience's `ExportPolicy` for each listed view
-  (the active viewer's restrictions, hidden titles, blocked facts, the plex.tv
-  share predicate, the viewer's catalogue rules) and the host's config,
-  account, safety, hidden-title and image-revocation generations. A listing is
-  never served to a request with another stamp.
-- **Bounded staleness.** A catalogue write retires the listing at once when the
-  viewer's policy judges titles on their facts (a rating cap, share filter,
-  blocked genres or keywords, section limits, own or household catalogue
-  rules). Otherwise the listing is served for up to 30 minutes after it was
-  read and rebuilt behind the response after a write, or once it is 2 minutes
-  old.
-- **Never slower than encoding.** With no servable listing a request follows the
-  build as it writes, getting bytes as soon as each page is encoded. Signing in
-  (`player_api`) and listing categories start the build ahead of the list. A
-  slot is not rebuilt speculatively again until its last speculative build was
-  fetched.
-- **Artwork.** Poster URLs are content tags whose claims live ten minutes in
-  memory. A listing keeps the page grants it signed, and serving it re-arms them
-  for the requesting credential (`ImagePageRenewer`) at most every 4 minutes.
-  Serve still rechecks credential, revocation and artwork policy.
-- **Build.** Pages are read in key order, signed by up to four concurrent signers
-  (signing is the slowest stage) and encoded in order.
-
-Performance gate, large tier (249k movies, 128 MB listing), development Mac
-under load from other jobs, `GOMAXPROCS=3`: building the movie listing takes
-8.0–9.0 s (it was 10.5–11 s with one signer). A served `get_vod_streams`
-answers in about 350 ms warm (2 statements), and `get_series` in about 14 ms.
-Before this, every request encoded the library itself and hit the gate's 15 s
-client cap on CI.
-
-Reproduce with `ETHER_PERF_GATE=matrix ETHER_PERF_GATE_CLIENTS=xtream go test ./internal/app -run 'TestPerformanceGate$'`.
-The semantics are covered by `TestXtreamListingNeverServesStaleVisibility` and
-`TestListingLifecycle`.

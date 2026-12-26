@@ -31,10 +31,11 @@ const (
 )
 
 type ladderSource struct {
-	fails   int                          // consecutive opens that never delivered
-	last    time.Time                    // last open attempt
-	parked  time.Time                    // no attempt before this
-	changes [steadyChangeLimit]time.Time // bounded sliding window of unproductive changes
+	fails      int                          // consecutive opens that never delivered
+	last       time.Time                    // last open attempt
+	parked     time.Time                    // no attempt before this
+	wokeParked bool                         // a healthy tap already got an immediate probe
+	changes    [steadyChangeLimit]time.Time // bounded sliding window of unproductive changes
 }
 
 type steadyLadder struct {
@@ -77,7 +78,7 @@ func (l *steadyLadder) opened(id string, now time.Time) {
 // delivered marks id healthy: it aired steadyDelivered of media.
 func (l *steadyLadder) delivered(id string) {
 	st := l.state(id)
-	st.fails, st.parked = 0, time.Time{}
+	st.fails, st.parked, st.wokeParked = 0, time.Time{}, false
 	st.changes = [steadyChangeLimit]time.Time{}
 	if id == l.source {
 		l.episode = time.Time{}
@@ -89,14 +90,34 @@ func (l *steadyLadder) delivered(id string) {
 
 // changed counts distinct decoder changes, including in-place splices. Productive
 // playback between changes starts a fresh window; opening a decoder does not.
-func (l *steadyLadder) changed(id string, aired bool, now time.Time) bool {
+func (l *steadyLadder) changed(id string, productive bool, now time.Time) bool {
 	st := l.state(id)
-	if aired {
+	if productive {
 		st.changes = [steadyChangeLimit]time.Time{}
+		return false
 	}
 	copy(st.changes[:], st.changes[1:])
 	st.changes[steadyChangeLimit-1] = now
 	return !st.changes[0].IsZero() && now.Sub(st.changes[0]) <= steadyChangeWindow
+}
+
+// resume wakes a waiting input at its live edge. A transport that stays
+// connected without producing usable media gets one early probe per outage.
+func (l *steadyLadder) resume(id string, now time.Time, connected bool) bool {
+	st := l.state(id)
+	if !connected {
+		st.wokeParked = false
+		return false
+	}
+	if st.parked.After(now) {
+		if st.wokeParked {
+			return false
+		}
+		st.wokeParked = true
+		st.parked = time.Time{}
+	}
+	l.next, l.liveEdge = id, true
+	return true
 }
 
 // choose returns the source to open now from candidates (best first) and

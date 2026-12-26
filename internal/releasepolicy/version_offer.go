@@ -42,15 +42,28 @@ func (v VersionFallback) Allows(rel core.Release, info core.MediaInfo) bool {
 	if v.id == "" || rel.ID == v.id {
 		return true
 	}
-	tier, band, hdr := versionVideoFacts(rel, info)
-	if v.tier == 0 || tier != v.tier || band != v.band || ((v.sameTier || v.hdr != "sdr") && hdr != v.hdr) ||
-		(v.sameTier && !strings.EqualFold(v.edition, rel.Info.Edition)) {
+	if !v.matchesVideo(rel, info) {
 		return false
 	}
 	langs := versionAudioFacts(rel, info)
 	return len(v.languages) > 0 && !slices.ContainsFunc(v.languages, func(want string) bool {
 		return !matchesVersionLanguage(langs, want)
 	})
+}
+
+// AllowsUntagged preserves the advertised picture and edition for a language
+// slot whose candidate has neither a declared language nor a known audio track.
+func (v VersionFallback) AllowsUntagged(rel core.Release, info core.MediaInfo) bool {
+	return len(rel.Info.Languages) == 0 && strings.TrimSpace(rel.SourceLanguage) == "" &&
+		len(versionAudioFacts(rel, info)) == 0 &&
+		(v.id == "" || rel.ID == v.id || v.matchesVideo(rel, info))
+}
+
+func (v VersionFallback) matchesVideo(rel core.Release, info core.MediaInfo) bool {
+	tier, band, hdr := versionVideoFacts(rel, info)
+	return v.tier != 0 && tier == v.tier && band == v.band &&
+		((!v.sameTier && v.hdr == "sdr") || hdr == v.hdr) &&
+		(!v.sameTier || strings.EqualFold(v.edition, rel.Info.Edition))
 }
 
 func matchesVersionLanguage(languages []string, want string) bool {

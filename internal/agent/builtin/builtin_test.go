@@ -33,6 +33,7 @@ type fakeEnv struct {
 	frontends     map[string]bool
 	plugins       map[string]bool
 	restarted     []bool
+	pinErr        error
 }
 
 func newFakeEnv() (*fakeEnv, builtin.Deps) {
@@ -188,9 +189,19 @@ func (f *fakeEnv) LookupRelease(id string) (core.Release, bool) {
 			Indexer: "DrunkenSlug",
 			Size:    10 << 30,
 		}, true
+	case "rel-hist-3":
+		// Known only from resolver history: a display stub.
+		return core.Release{ID: "rel-hist-3", Name: "Heat.1995.720p.WEB-DL.x264-OLD", Indexer: "NZBGeek", Size: 4 << 30}, true
 	default:
 		return core.Release{}, false
 	}
+}
+
+func (f *fakeEnv) PinnableRelease(id string) (core.Release, bool) {
+	if id == "rel-hist-3" {
+		return core.Release{}, false
+	}
+	return f.LookupRelease(id)
 }
 
 func (f *fakeEnv) Block(ctx context.Context, req resolver.BlockRequest, reason string) (resolver.BlockEntry, error) {
@@ -200,6 +211,9 @@ func (f *fakeEnv) Block(ctx context.Context, req resolver.BlockRequest, reason s
 }
 
 func (f *fakeEnv) PinRelease(ctx context.Context, titleKey core.RatingKey, releaseID, note string) error {
+	if f.pinErr != nil {
+		return f.pinErr
+	}
 	f.writes++
 	f.pinned = append(f.pinned, releaseID)
 	return nil
@@ -513,8 +527,8 @@ func callTool(t *testing.T, cat *tools.Catalogue, ctx context.Context, p tools.P
 func TestBuiltinCatalogueAndSchemaInvariants(t *testing.T) {
 	_, d := buildDeps()
 	all := builtin.All(d)
-	if len(all) != 63 {
-		t.Fatalf("expected 63 built-in tools, got %d", len(all))
+	if len(all) != 66 {
+		t.Fatalf("expected 66 built-in tools, got %d", len(all))
 	}
 
 	wantRead := []string{
@@ -532,9 +546,10 @@ func TestBuiltinCatalogueAndSchemaInvariants(t *testing.T) {
 		"collection_create_from_prompt", "collection_favorite_set", "release_blocklist", "release_pin",
 		"quality_order_set", "quality_rule_add", "quality_rule_edit", "quality_rule_move", "quality_defaults_set",
 		"format_scores_set", "rule_add", "source_add_stremio", "source_add_m3u",
-		"frontend_enable", "plugin_enable", "server_restart", "livetv_look_save", "livetv_channel_look",
+		"frontend_enable", "plugin_enable", "plugin_roles_set", "plugin_source_scope_set", "server_restart", "livetv_look_save", "livetv_channel_look",
 		"flow_create_from_template", "flow_enable", "flow_test_run",
 		"page_apply", "page_reset", "viewer_catalog_rules_set", "viewer_taste_set",
+		"viewer_default_vela_skin_set",
 	}
 
 	byName := map[string]tools.Tool{}
@@ -966,5 +981,45 @@ func TestGuideMatchingApproval(t *testing.T) {
 	req := f.guideRequests[1]
 	if req.AI != "apply" || !req.Reviewed || req.ProposalKeys["c1"] != "key1" {
 		t.Fatalf("incorrect approved request %+v", req)
+	}
+}
+
+// release_pin pins only a complete release from recent search results. A
+// release known only from history is rejected before any approval card, and
+// a release that drops out of recent results before approval reports a
+// message the assistant can act on.
+func TestReleasePinRejectsHistoryOnlyRelease(t *testing.T) {
+	ctx := context.Background()
+	f, d := buildDeps()
+	cat := tools.NewCatalogue()
+	if err := cat.Register(builtin.All(d)...); err != nil {
+		t.Fatal(err)
+	}
+	p := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "console"}
+	titleKey := fmt.Sprint(int64(core.MovieKey(550)))
+
+	res, err := callTool(t, cat, ctx, p, "release_pin", map[string]any{"titleKey": titleKey, "releaseId": "rel-hist-3"})
+	if err == nil || res.Proposal != nil {
+		t.Fatalf("history-only release: proposal=%v err=%v, want rejection without a proposal", res.Proposal != nil, err)
+	}
+	if msg := tools.SafeMessage(err); !strings.Contains(msg, "resolve_trace") {
+		t.Fatalf("history-only release message = %q, want a search-again hint", msg)
+	}
+	if f.writes != 0 || len(f.pinned) != 0 {
+		t.Fatalf("history-only release wrote state: writes=%d pinned=%v", f.writes, f.pinned)
+	}
+
+	res, err = callTool(t, cat, ctx, p, "release_pin", map[string]any{"titleKey": titleKey, "releaseId": "rel-good-2"})
+	if err != nil || res.Proposal == nil {
+		t.Fatalf("recent release: proposal=%v err=%v, want a proposal", res.Proposal != nil, err)
+	}
+	f.pinErr = resolver.ErrUnknownRelease
+	if _, err := res.Proposal.Apply(ctx); err == nil {
+		t.Fatal("apply after the release left recent results succeeded")
+	} else if msg := tools.SafeMessage(err); !strings.Contains(msg, "search again") {
+		t.Fatalf("apply message = %q, want a search-again hint", msg)
+	}
+	if len(f.pinned) != 0 {
+		t.Fatalf("pinned %v after a rejected apply", f.pinned)
 	}
 }

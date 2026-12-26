@@ -1,6 +1,11 @@
 package mcp
 
-import "github.com/braedonsaunders/ether/schemas"
+import (
+	"encoding/json"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/schemas"
+)
 
 // Resource is one static MCP resource.
 type Resource struct {
@@ -18,7 +23,13 @@ func DefaultResources(manifestSchema string) []Resource {
 	if manifestSchema == "" {
 		manifestSchema = schemas.PluginManifest
 	}
+	sourceOrder, _ := json.Marshal(config.ResolverSourceOrderSchema())
 	return []Resource{
+		{
+			URI: "ether://schemas/resolver-source-order", Name: "Resolver source order JSON Schema",
+			Description: "The source order fields in the resolver settings section.",
+			MIMEType:    "application/json", Text: string(sourceOrder),
+		},
 		{
 			URI: "ether://docs/how-ether-works", Name: "How Ether works",
 			Description: "A short orientation for AI clients: what Ether is, how a play is picked, and how to answer questions with the tools.",

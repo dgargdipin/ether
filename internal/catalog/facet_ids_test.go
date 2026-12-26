@@ -89,4 +89,32 @@ func TestFacetIDsResolveByIndex(t *testing.T) {
 	}
 }
 
+func TestHasNamedFacetChecksExactCurrentGenre(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(name string, want bool) {
+		t.Helper()
+		if got, err := c.HasNamedFacet(ctx, "genre", name); err != nil || got != want {
+			t.Errorf("HasNamedFacet(%q) = %t, %v, want %t", name, got, err, want)
+		}
+	}
+	exec(`INSERT INTO catalog_titles(key,type,title) VALUES (1,'movie','One'), (2,'movie','Two')`)
+	exec(`INSERT INTO catalog_genres(key,genre) VALUES (1,'Comédie'), (2,'Comédie'), (2,'Drama')`)
+	check("Comédie", true)
+	check("comédie", false)
+	check("Comedie", false)
+	check("Missing", false)
+	exec(`DELETE FROM catalog_genres WHERE key=1 AND genre='Comédie'`)
+	check("Comédie", true)
+	exec(`DELETE FROM catalog_genres WHERE key=2 AND genre='Comédie'`)
+	check("Comédie", false)
+	check("Drama", true)
+}
+
 func formatInt(n int64) string { return strconv.FormatInt(n, 10) }

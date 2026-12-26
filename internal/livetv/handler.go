@@ -27,7 +27,13 @@ import (
 // authentication and CSRF middleware; it deliberately cannot authenticate Plex
 // tokens on its own. Streaming uses the separately authenticated Plex adapter.
 func (s *Service) Handler() http.Handler {
-	return s.ownerHandler(artwork.NewImages(artwork.ImagesOptions{}))
+	return s.HandlerWithMiddleware(nil)
+}
+
+// HandlerWithMiddleware applies dispatch middleware after the owner route
+// has been identified and authorized.
+func (s *Service) HandlerWithMiddleware(middleware func(http.Handler) http.Handler) http.Handler {
+	return s.ownerHandler(artwork.NewImages(artwork.ImagesOptions{}), middleware)
 }
 
 type channelLogoFetcher interface {
@@ -37,6 +43,12 @@ type channelLogoFetcher interface {
 func (s *Service) presentOwnerChannels(ctx context.Context, cs []Channel) {
 	for i := range cs {
 		presentLegacyFilterSelectors(&cs[i])
+		cs[i].redactArchiveSource()
+		if cs[i].Kind == "iptv" && cs[i].SourceID != "" {
+			// A save compares the name with this one, to tell a new name
+			// from one the source changed since the page was opened.
+			cs[i].ProviderName = cs[i].sourceName()
+		}
 	}
 	idx, err := s.cachedOwnerGroupIndex(ctx)
 	if err != nil || idx == nil {
@@ -94,7 +106,7 @@ func (s *Service) reconcileOwnerChannelApps(ctx context.Context, c *Channel) {
 	c.ShownApps = shown
 }
 
-func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
+func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http.Handler) http.Handler) http.Handler {
 	r := chi.NewRouter()
 	r.Get("/search", s.ownerSearchRoute)
 	r.Get("/groups", s.ownerGroupsRoute)
@@ -547,7 +559,13 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 		ps, err := s.scheduleWithStrips(r.Context(), s.graphicsChannel(c), from, until)
 		ownerResult(w, ps, err)
 	})
-	return route.OpaqueChiWith(r, route.Wrap(r, gzipResponses))
+	h := route.Wrap(r, gzipResponses)
+	for _, wrap := range middleware {
+		if wrap != nil {
+			h = route.Wrap(h, wrap)
+		}
+	}
+	return route.OpaqueChiWith(r, h)
 }
 
 // guideChannelIDs reads the optional channels filter. The whole lineup stays
@@ -654,9 +672,18 @@ func ownerResult(w http.ResponseWriter, v any, err error, languages ...string) {
 		if errors.Is(err, errStreamDestination) {
 			detail := frontend.DiagnoseLiveTV("tune", err, languages...)
 			errBody["code"], errBody["message"] = detail.Code, detail.Message
+			if detail.PlaybackCDN {
+				errBody["message"] = frontend.LiveTVPlaybackCDNDeniedMessage(detail.BlockedHost, languages...)
+			}
 		}
-		if errors.Is(err, errDuplicateSlot) {
-			message := errDuplicateSlot.Error()
+		var message string
+		switch {
+		case errors.Is(err, errDuplicateSlot):
+			message = errDuplicateSlot.Error()
+		case errors.Is(err, errChannelOffAir):
+			message = errChannelOffAir.Error()
+		}
+		if message != "" {
 			errBody["message"] = rowtext.Template(message).Render(rowtext.Locale(languages...), message)
 		}
 		var verr *ownerValidationError

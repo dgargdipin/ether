@@ -1,18 +1,18 @@
 package pluginitems
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestCatalogueRevisionStaysWithCommittedRowsDuringWrite(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	// No wall-clock budget: opening and migrating a fresh file database
+	// takes as long as the machine needs. A real hang still ends at the
+	// go test -timeout, with every goroutine's stack.
+	ctx := t.Context()
 	db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "paging.db"))
 	if err != nil {
 		t.Fatal(err)

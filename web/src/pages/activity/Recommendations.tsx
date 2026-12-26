@@ -1,12 +1,12 @@
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
-import { EmptyState, PagedTable, Select, type PagedColumn } from "@braedonsaunders/appkit-ui";
+import { EmptyState, Select } from "@braedonsaunders/appkit-ui";
 import { ChevronRight, Clock, Eye, Layers, PlayCircle } from "lucide-react";
-import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { CompactTrend } from "../../components/charts";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Kpi, KpiRow } from "../../components/Kpi";
+import { PagedTable, type PagedColumn } from "../../components/PagedTable";
 import { t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { apiFetch } from "../../lib/api";
@@ -19,7 +19,7 @@ import type {
   RecommendationTitle,
 } from "../../lib/contract";
 import { formatNumber, formatPercent } from "../../lib/format";
-import { useAsync, useMediaQuery } from "../../lib/hooks";
+import { useAsync } from "../../lib/hooks";
 import type { EtherUser } from "../../lib/types";
 
 const periods = ["7", "30", "90"] as const;
@@ -48,7 +48,7 @@ export function RecommendationPeriod({ viewers }: { viewers: EtherUser[] }) {
     <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("Filters")}>
       <Select
         aria-label={t("Period")}
-        className="h-8 w-40 text-sm"
+        className="h-8 text-sm max-md:h-10 max-sm:min-w-0 max-sm:flex-1 sm:w-40"
         value={days}
         onChange={(event) => update("days", event.target.value)}
       >
@@ -60,7 +60,7 @@ export function RecommendationPeriod({ viewers }: { viewers: EtherUser[] }) {
       </Select>
       <Select
         aria-label={t("Viewer")}
-        className="h-8 w-44 text-sm"
+        className="h-8 text-sm max-md:h-10 max-sm:min-w-0 max-sm:flex-1 sm:w-44"
         value={viewer}
         onChange={(event) => update("viewer", event.target.value)}
       >
@@ -209,10 +209,7 @@ function PerformanceTable({
   rows: RecommendationRow[];
   onOpen: (row: RecommendationRow) => void;
 }) {
-  const compact = useMediaQuery("(max-width: 767px)");
-  const [sort, setSort] = useState("rate");
   const rowLabel = t("Row");
-  const rateLabel = t("Ranked play rate");
   const trendLabel = t("Daily play rate");
   const counts = [
     ["impressions", t("Impressions")],
@@ -254,78 +251,73 @@ function PerformanceTable({
     </button>
   );
   const columns: PagedColumn<RecommendationRow>[] = [
-    { key: "row", header: rowLabel, sortValue: (row) => row.title, cell: rowButton },
+    {
+      key: "row",
+      header: rowLabel,
+      mobileRole: "primary",
+      sortValue: (row) => row.title,
+      cell: rowButton,
+    },
     {
       key: "rate",
       header: t("Play rate"),
+      mobileLabel: t("Ranked play rate"),
+      mobileRole: "meta",
       align: "right",
       sortValue: (row) => (row.lowSample ? -1 : row.rankRate),
       cell: (row) => <ObservedRate row={row} />,
     },
-    ...metrics.map((metric) => ({ ...metric, align: "right" as const })),
+    ...metrics.map((metric) => ({
+      ...metric,
+      mobileRole: "meta" as const,
+      align: "right" as const,
+    })),
     {
       key: "trend",
       header: trendLabel,
+      mobileRole: "meta",
       cell: (row) => <CompactTrend values={row.trend} label={trendLabel} />,
     },
   ];
-  const order = metrics.find((metric) => metric.key === sort)?.sortValue;
-  const sorted = compact && order ? [...rows].sort((a, b) => order(b) - order(a)) : rows;
   return (
-    <>
-      {compact && rows.length > 0 ? (
-        <Select
-          aria-label={t("Sort by {column}", { column: rowLabel })}
-          className="mb-3 w-full"
-          value={sort}
-          onChange={(event) => setSort(event.target.value)}
+    <PagedTable<RecommendationRow>
+      rows={rows}
+      rowKey={(row) => row.kind}
+      pageSize={20}
+      searchable={false}
+      onRowClick={onOpen}
+      labels={pagedTableLabels()}
+      empty={<EmptyState icon={<Layers />} title={t("No row data yet")} />}
+      columns={columns}
+      renderMobileRow={(row) => (
+        <button
+          type="button"
+          onClick={() => onOpen(row)}
+          className="grid w-full gap-3 px-3.5 py-3 text-start transition-colors hover:bg-surface-hover active:bg-bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
         >
-          <option value="rate">{rateLabel}</option>
-          {metrics.map((metric) => (
-            <option key={metric.key} value={metric.key}>
-              {metric.header}
-            </option>
-          ))}
-        </Select>
-      ) : null}
-      <PagedTable<RecommendationRow>
-        key={compact ? sort : "table"}
-        rows={sorted}
-        rowKey={(row) => row.kind}
-        pageSize={20}
-        searchable={false}
-        onRowClick={onOpen}
-        labels={pagedTableLabels()}
-        empty={<EmptyState icon={<Layers />} title={t("No row data yet")} />}
-        columns={
-          compact
-            ? [
-                {
-                  key: "row",
-                  header: rowLabel,
-                  cell: (row) => (
-                    <div className="grid gap-3 py-1">
-                      {rowButton(row)}
-                      <div className="flex items-center justify-between gap-2">
-                        <ObservedRate row={row} />
-                        <CompactTrend values={row.trend} label={trendLabel} />
-                      </div>
-                      <dl className="grid grid-cols-3 gap-2 text-xs">
-                        {metrics.map((metric) => (
-                          <div key={metric.key}>
-                            <dt className="text-fg-muted">{metric.header}</dt>
-                            <dd className="font-medium tabular-nums text-fg">{metric.cell(row)}</dd>
-                          </div>
-                        ))}
-                      </dl>
-                    </div>
-                  ),
-                },
-              ]
-            : columns
-        }
-      />
-    </>
+          <div className="flex min-w-0 items-center justify-between gap-2 font-medium text-fg">
+            <span className="min-w-0 break-words">{row.title}</span>
+            <ChevronRight
+              size={14}
+              className="shrink-0 text-fg-subtle rtl:rotate-180"
+              aria-hidden
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <ObservedRate row={row} />
+            <CompactTrend values={row.trend} label={trendLabel} />
+          </div>
+          <dl className="grid grid-cols-2 gap-2 text-xs min-[380px]:grid-cols-3">
+            {metrics.map((metric) => (
+              <div key={metric.key} className="min-w-0">
+                <dt className="truncate text-fg-muted">{metric.header}</dt>
+                <dd className="font-medium tabular-nums text-fg">{metric.cell(row)}</dd>
+              </div>
+            ))}
+          </dl>
+        </button>
+      )}
+    />
   );
 }
 
@@ -409,6 +401,7 @@ function GroupList({
           {
             key: "group",
             header: title,
+            mobileRole: "primary",
             cell: (group) => (
               <div className="grid gap-0.5">
                 {onClick ? (
@@ -432,8 +425,11 @@ function GroupList({
           {
             key: "rate",
             header: t("Play rate"),
+            mobileRole: "badge",
             align: "right",
-            cell: (group) => rate(group.plays, group.impressions),
+            cell: (group) => (
+              <span className="tabular-nums">{rate(group.plays, group.impressions)}</span>
+            ),
           },
         ]}
       />

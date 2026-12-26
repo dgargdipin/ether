@@ -27,7 +27,7 @@ type deviceSocketEvents struct {
 }
 
 func (e deviceSocketEvents) Subscribe(_ context.Context, scope frontend.EventScope) (<-chan frontend.Event, error) {
-	if scope.Device.ID != "tv" || scope.Protocol != "jellyfin" {
+	if scope.Device.ID != "tv" || scope.EchoDeviceID != "tv" || scope.Protocol != "jellyfin" {
 		e.t.Errorf("incorrect event scope: %+v", scope)
 	}
 	return e.ch, nil

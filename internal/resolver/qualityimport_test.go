@@ -80,7 +80,9 @@ func TestImportQualityProfileUHDAndLanguage(t *testing.T) {
 	if p.Language != "french" || len(p.PreferredLanguages) != 0 || imp.ScoreSet != "french-multi-vf" {
 		t.Fatalf("language %q preferred %v set %q", p.Language, p.PreferredLanguages, imp.ScoreSet)
 	}
-	for lang, want := range map[string]string{"Original": "original", "Any": "any"} {
+	for lang, want := range map[string]string{
+		"Original": "original", "Any": "any", "fr-FR": "french", "fr-CA": "french",
+	} {
 		imp, err := ImportQualityProfile([]byte(`{"name":"L","language":"` + lang + `","items":[{"name":"WEBDL-1080p","allowed":true}]}`))
 		if err != nil || imp.Profile.Language != want || len(imp.Warnings) != 0 {
 			t.Fatalf("language %s: %+v %v", lang, imp, err)

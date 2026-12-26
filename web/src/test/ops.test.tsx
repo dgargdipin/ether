@@ -34,6 +34,16 @@ function run(state: ReconnectState, ...events: Parameters<typeof reconnect>[1][]
   return events.reduce(reconnect, state);
 }
 
+async function startSnapshotRestore() {
+  const snaps = await screen.findByRole("region", { name: "Snapshots" }, LONG);
+  const table = await within(snaps).findByRole("table", {}, LONG);
+  const firstRow = within(table).getAllByRole("row")[1]!;
+  fireEvent.click(within(firstRow).getByRole("button"));
+  const snapDrawer = await screen.findByRole("dialog", { name: "Snapshot" });
+  fireEvent.click(within(snapDrawer).getByRole("button", { name: "Restore" }));
+  return screen.findByRole("dialog", { name: "Restore a backup" });
+}
+
 describe("reconnect state machine", () => {
   it("follows a restart through stopping, the gap and the new start", () => {
     let s = reconnectInit(OLD, false, 0);
@@ -59,6 +69,18 @@ describe("reconnect state machine", () => {
     expect(stepState("restoring", s)).toBe("complete");
   });
 
+  it("keeps database restore phases on the restoring step", () => {
+    for (const phase of ["importing", "rebuilding", "checking_integrity"] as const) {
+      const s = run(reconnectInit(OLD, false, 0), {
+        type: "status",
+        status: status(phase, NEW),
+      });
+      expect(s.step).toBe("restoring");
+      expect(s.sawRestore).toBe(true);
+      expect(reconnectSteps("startup", s)).toEqual(["restoring", "starting", "done"]);
+    }
+  });
+
   it("knows the server came back even when the gap was never seen", () => {
     const s = run(reconnectInit(OLD, false, 0), { type: "status", status: status("ready", NEW) });
     expect(s.step).toBe("done");
@@ -67,11 +89,30 @@ describe("reconnect state machine", () => {
   it("waits for viewers before stopping", () => {
     let s = reconnectInit(OLD, true, 0);
     expect(s.step).toBe("waiting");
+    s = run(s, { type: "unreachable", at: 10 });
+    expect(s.step).toBe("waiting");
     s = run(s, { type: "status", status: status("ready", OLD) });
     expect(s.step).toBe("waiting");
     s = run(s, { type: "status", status: status("stopping", OLD) });
     expect(s.step).toBe("stopping");
     expect(stepState("waiting", s)).toBe("complete");
+  });
+
+  it("keeps the first observed stop time across polls and switches to the new start", () => {
+    const first = status("stopping", OLD);
+    let s = run(reconnectInit(null, false, 0), {
+      type: "status",
+      status: first,
+      at: 1000,
+    });
+    expect(s.stopObservedAt).toBe(1000);
+    expect(reconnectSteps("startup", s)).toEqual(["stopping", "starting", "done"]);
+    s = run(s, { type: "unreachable", at: 2000 }, { type: "status", status: first, at: 3000 });
+    expect(s.stopObservedAt).toBe(1000);
+    s = run(s, { type: "status", status: status("starting_services", NEW), at: 4000 });
+    expect(s.step).toBe("starting");
+    expect(s.stopObservedAt).toBeNull();
+    expect(s.status?.started).toBe(NEW);
   });
 
   it("marks a failed start on the starting step", () => {
@@ -162,9 +203,8 @@ describe("restart from the console", () => {
 describe("guided restore", () => {
   it("checks a snapshot, says what happens, restores it and shows the report", async () => {
     const { fake } = renderApp("/maintenance/backups", { opsPace: 20 });
-    const restore = await screen.findAllByRole("button", { name: /^Restore ether-/ });
-    fireEvent.click(restore[0]!);
-    const drawer = await screen.findByRole("dialog");
+    const drawer = await startSnapshotRestore();
+    expect(screen.queryByText(/Showing the essentials/)).toBeNull();
     expect(await within(drawer).findByText("What happens")).toBeInTheDocument();
     expect(within(drawer).getByText(/move to a rollback folder first/)).toBeInTheDocument();
     expect(within(drawer).getByText(/are replaced by the backup/)).toBeInTheDocument();
@@ -189,12 +229,19 @@ describe("guided restore", () => {
     fireEvent.change(await screen.findByLabelText("Choose backup file"), {
       target: { files: [file] },
     });
-    const drawer = await screen.findByRole("dialog");
+    const drawer = await screen.findByRole("dialog", { name: "Restore a backup" });
     const pw = await within(drawer).findByLabelText("Backup password");
     fireEvent.change(pw, { target: { value: "wrong password" } });
     fireEvent.click(within(drawer).getByRole("button", { name: "Check backup" }));
-    expect(await within(drawer).findByText(/wrong password/)).toBeInTheDocument();
-    expect(within(drawer).getByLabelText("Backup password")).toBeInTheDocument();
+    expect(
+      await within(drawer).findByText(
+        "That password didn't unlock this backup. Check the password and try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByLabelText("Backup password")).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
     fireEvent.change(within(drawer).getByLabelText("Backup password"), {
       target: { value: "correct horse battery" },
     });
@@ -206,11 +253,84 @@ describe("guided restore", () => {
     );
   });
 
+  it("lets failed snapshot checks retry and keeps upload choices on check failures", async () => {
+    let failSnapshot = true;
+    let failUpload = true;
+    renderApp("/maintenance/backups", { opsPace: 20 }, (fake) => {
+      const fetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes("/adoption/backups/restore/snapshot/") && init?.method === "POST") {
+          if (failSnapshot) {
+            failSnapshot = false;
+            return Response.json(
+              { error: { code: "corrupt", message: "checksum mismatch" } },
+              { status: 400 },
+            );
+          }
+        }
+        if (url.endsWith("/adoption/backups/restore") && init?.method === "POST" && failUpload) {
+          failUpload = false;
+          return Response.json(
+            { error: { code: "invalid_request", message: "checksum mismatch" } },
+            { status: 400 },
+          );
+        }
+        return fetch(input, init);
+      };
+    });
+    const drawer = await startSnapshotRestore();
+    expect(await within(drawer).findByText("This backup can't be restored")).toBeInTheDocument();
+    expect(
+      within(drawer).getByText("The backup file is damaged or incomplete."),
+    ).toBeInTheDocument();
+    expect(within(drawer).queryByText(/checksum mismatch/i)).toBeNull();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Try again" }));
+    expect(
+      await within(drawer).findByRole("button", { name: /Restore and restart/ }, LONG),
+    ).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Cancel" }));
+
+    const file = new File(["ETHERBK1-encrypted"], "ether-retry.etherbackup");
+    fireEvent.change(screen.getByLabelText("Choose backup file"), { target: { files: [file] } });
+    const uploadDrawer = await screen.findByRole("dialog", { name: "Restore a backup" });
+    fireEvent.change(await within(uploadDrawer).findByLabelText("Backup password"), {
+      target: { value: "correct horse battery" },
+    });
+    fireEvent.click(within(uploadDrawer).getByRole("button", { name: "Check backup" }));
+    expect(
+      await within(uploadDrawer).findByText("This backup can't be restored"),
+    ).toBeInTheDocument();
+    expect(
+      within(uploadDrawer).getByText("The backup file is damaged or incomplete."),
+    ).toBeInTheDocument();
+    expect(within(uploadDrawer).queryByText(/checksum mismatch/i)).toBeNull();
+    const uploadPw = within(uploadDrawer).getByLabelText("Backup password");
+    expect(uploadPw).toHaveValue("correct horse battery");
+    expect(uploadPw).not.toHaveAttribute("aria-invalid", "true");
+    fireEvent.click(within(uploadDrawer).getByRole("button", { name: "Check backup" }));
+    expect(await within(uploadDrawer).findByText("ether-retry.etherbackup")).toBeInTheDocument();
+  });
+
+  it("names the backup while checking it", async () => {
+    renderApp("/maintenance/backups", { opsPace: 20 }, (fake) => {
+      const fetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes("/adoption/backups/restore/snapshot/") && init?.method === "POST") {
+          return new Promise<Response>(() => {});
+        }
+        return fetch(input, init);
+      };
+    });
+    const drawer = await startSnapshotRestore();
+    expect(await within(drawer).findByText(/ether-.*\.tar\.gz/)).toBeInTheDocument();
+    expect(within(drawer).getByRole("progressbar")).toBeInTheDocument();
+  });
+
   it("guides a cluster node instead of restoring from one node", async () => {
     const { fake } = renderApp("/maintenance/backups", { cluster: true });
-    const restore = await screen.findAllByRole("button", { name: /^Restore ether-/ });
-    fireEvent.click(restore[0]!);
-    const drawer = await screen.findByRole("dialog");
+    const drawer = await startSnapshotRestore();
     expect(await within(drawer).findByText("This server is part of a cluster")).toBeInTheDocument();
     expect(
       within(drawer).getByText("Stop Ether on every node in the cluster."),
@@ -221,6 +341,78 @@ describe("guided restore", () => {
 });
 
 describe("startup page", () => {
+  it("shows the backup check step and how much Ether has read", async () => {
+    let checking = false;
+    renderApp("/", { startup: "failed:database_corrupt" }, (fake) => {
+      const fetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes("/startup/recovery/restore/snapshot/") && init?.method === "POST") {
+          checking = true;
+          return new Promise<Response>(() => {});
+        }
+        if (url.endsWith("/startup-status") && checking)
+          return Response.json(
+            status("failed", OLD, {
+              failure: { code: "database_corrupt", recoverable: true },
+              backupCheck: { completed: 2, total: 5 },
+            }),
+          );
+        return fetch(input, init);
+      };
+    });
+    fireEvent.change(await screen.findByLabelText("Username"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "correct horse battery" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    fireEvent.click(
+      (await screen.findAllByRole("button", { name: /Restore the backup from/ }))[0]!,
+    );
+    expect(await screen.findByText("40%", {}, LONG)).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Checking the backup" })).toHaveAttribute(
+      "aria-valuenow",
+      "40",
+    );
+    expect(screen.getByText("Checking the backup", { exact: true })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Restore this backup?" })).toBeNull();
+  });
+
+  it("shows one plain alert with reason and next step when a startup restore fails", async () => {
+    renderApp("/", { startup: "failed:database_corrupt" }, (fake) => {
+      const fetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes("/startup/recovery/restore/snapshot/") && init?.method === "POST") {
+          return Response.json(
+            { error: { code: "corrupt", message: "checksum mismatch" } },
+            { status: 400 },
+          );
+        }
+        return fetch(input, init);
+      };
+    });
+    fireEvent.change(await screen.findByLabelText("Username"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "correct horse battery" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    const uploadToggle = await screen.findByRole("button", { name: "Upload a downloaded backup" });
+    expect(uploadToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(
+      (await screen.findAllByRole("button", { name: /Restore the backup from/ }))[0]!,
+    );
+    expect(await screen.findByText("The restore couldn't finish")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Restore this backup?" })).toBeNull();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByText("The backup file is damaged or incomplete.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Choose another backup below or upload a downloaded backup."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("The database is damaged")).toBeNull();
+    expect(screen.queryByText(/checksum mismatch/i)).toBeNull();
+  });
+
   it("shows a database update with its progress, then opens the console", async () => {
     renderApp("/", { startup: "migrating" });
     expect(
@@ -254,10 +446,12 @@ describe("startup page", () => {
       within(backups).getAllByRole("button", { name: /Restore the backup from/ })[0]!,
     );
     const confirm = await screen.findByRole("dialog", { name: "Restore this backup?" });
+    expect(calls(fake, "POST", "/startup/recovery/restore/staged/")).toHaveLength(0);
     fireEvent.click(within(confirm).getByRole("button", { name: "Restore and start" }));
-    await waitFor(() =>
-      expect(calls(fake, "POST", "/startup/recovery/restore/snapshot/").length).toBe(1),
-    );
+    await waitFor(() => {
+      expect(calls(fake, "POST", "/startup/recovery/restore/snapshot/")).toHaveLength(1);
+      expect(calls(fake, "POST", "/startup/recovery/restore/staged/")).toHaveLength(1);
+    });
     // Restored and started: the console takes over.
     expect(await screen.findByRole("link", { name: "Ether home" }, LONG)).toBeInTheDocument();
   }, 25_000);

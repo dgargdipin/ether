@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -350,14 +351,14 @@ func (a *App) computeArrDiscovery(ctx context.Context, row config.ArrIntegration
 	if a.db == nil || row.Disabled {
 		return ArrRootDiscovery{ConnectionID: row.ID}, nil
 	}
-	folders, err := collections.ReadArrRootFolders(ctx, row)
+	arrRoots, err := readArrRootPaths(ctx, row)
 	if err != nil {
 		return ArrRootDiscovery{}, err
 	}
-	arrRoots := make([]string, 0, len(folders))
-	for _, f := range folders {
-		arrRoots = append(arrRoots, f.Path)
-	}
+	return a.computeArrMappings(ctx, row, arrRoots)
+}
+
+func (a *App) computeArrMappings(ctx context.Context, row config.ArrIntegration, arrRoots []string) (ArrRootDiscovery, error) {
 	known, err := a.storedArrKnownFiles(ctx, row, arrRoots)
 	if err != nil {
 		return ArrRootDiscovery{}, err
@@ -392,11 +393,25 @@ func (a *App) computeArrDiscovery(ctx context.Context, row config.ArrIntegration
 // the result, and makes every readable Ether folder a Local folders
 // root. Best effort by design: callers log and move on.
 func (a *App) discoverArrLocalRoots(ctx context.Context, row config.ArrIntegration) (ArrRootDiscovery, error) {
-	disc, err := a.computeArrDiscovery(ctx, row)
+	if a.db == nil || row.Disabled {
+		return ArrRootDiscovery{ConnectionID: row.ID}, nil
+	}
+	started := time.Now()
+	paths, err := readArrRootPaths(ctx, row)
+	if err != nil {
+		return ArrRootDiscovery{}, err
+	}
+	if err := a.storeArrReportedRoots(ctx, row, paths, started); err != nil && a.log != nil {
+		a.log.Warn("could not save Arr root folders", "connection", row.ID, "err", err)
+	}
+	disc, err := a.computeArrMappings(ctx, row, paths)
 	if err != nil {
 		return disc, err
 	}
-	if err := a.storeArrLocalRoots(ctx, disc); err != nil {
+	if current, ok := a.arrConnection(row.ID); !ok || current.URL != row.URL || current.Kind != row.Kind || current.APIKey != row.APIKey {
+		return disc, nil
+	}
+	if err := a.storeArrLocalRoots(ctx, row, disc); err != nil {
 		return disc, err
 	}
 	if svc := a.localMediaService(); svc != nil {
@@ -661,7 +676,7 @@ func selectArrLocalVersion(old core.Release, candidates []core.Release) arrVersi
 	}
 }
 
-func (a *App) storeArrLocalRoots(ctx context.Context, disc ArrRootDiscovery) error {
+func (a *App) storeArrLocalRoots(ctx context.Context, row config.ArrIntegration, disc ArrRootDiscovery) error {
 	node := a.clusterNodeID()
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -674,7 +689,7 @@ func (a *App) storeArrLocalRoots(ctx context.Context, disc ArrRootDiscovery) err
 	// mapping. If the previous folder IS readable and failed checks, it
 	// is replaced with unseen (ether_root='').
 	prevDiscovered := map[string]string{}
-	rows, err := tx.QueryContext(ctx, `SELECT arr_root, ether_root FROM arr_node_roots WHERE connection_id=? AND node_id=? AND manual=0 AND ether_root<>''`, disc.ConnectionID, node)
+	rows, err := tx.QueryContext(ctx, `SELECT arr_root, ether_root FROM arr_node_roots WHERE connection_id=? AND node_id=? AND arr_url IN ('',?) AND manual=0 AND ether_root<>''`, disc.ConnectionID, node, row.URL)
 	if err != nil {
 		return err
 	}
@@ -700,8 +715,8 @@ func (a *App) storeArrLocalRoots(ctx context.Context, disc ArrRootDiscovery) err
 		if m.Manual {
 			manual = 1
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO arr_node_roots(connection_id,node_id,arr_root,ether_root,manual,updated_at) VALUES(?,?,?,?,?,?)`,
-			disc.ConnectionID, node, m.ArrRoot, m.EtherRoot, manual, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO arr_node_roots(connection_id,node_id,arr_root,ether_root,manual,updated_at,arr_url) VALUES(?,?,?,?,?,?,?)`,
+			disc.ConnectionID, node, m.ArrRoot, m.EtherRoot, manual, now, row.URL); err != nil {
 			return err
 		}
 	}
@@ -713,8 +728,8 @@ func (a *App) storeArrLocalRoots(ctx context.Context, disc ArrRootDiscovery) err
 				break
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO arr_node_roots(connection_id,node_id,arr_root,ether_root,manual,updated_at) VALUES(?,?,?,?,0,?) ON CONFLICT DO NOTHING`,
-			disc.ConnectionID, node, unseen, preserved, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO arr_node_roots(connection_id,node_id,arr_root,ether_root,manual,updated_at,arr_url) VALUES(?,?,?,?,0,?,?) ON CONFLICT DO NOTHING`,
+			disc.ConnectionID, node, unseen, preserved, now, row.URL); err != nil {
 			return err
 		}
 	}
@@ -734,7 +749,7 @@ func (a *App) arrPathMappings(ctx context.Context, row config.ArrIntegration) []
 	if a.db == nil {
 		return out
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT arr_root,ether_root,manual FROM arr_node_roots WHERE connection_id=? AND node_id=? AND ether_root<>'' ORDER BY manual DESC, LENGTH(arr_root) DESC`, row.ID, a.clusterNodeID())
+	rows, err := a.db.QueryContext(ctx, `SELECT arr_root,ether_root,manual FROM arr_node_roots WHERE connection_id=? AND node_id=? AND arr_url IN ('',?) AND ether_root<>'' ORDER BY manual DESC, LENGTH(arr_root) DESC`, row.ID, a.clusterNodeID(), row.URL)
 	if err != nil {
 		return out
 	}
@@ -760,6 +775,41 @@ func (a *App) arrPathMappings(ctx context.Context, row config.ArrIntegration) []
 	return out
 }
 
+func (a *App) localFolderManagers(ctx context.Context, roots []localmedia.Root) map[int64]string {
+	if a.cfg == nil || len(roots) == 0 {
+		return nil
+	}
+	var connections []config.ArrIntegration
+	for _, row := range a.cfg.Read().ArrIntegrations {
+		if !row.Disabled && row.Brand() != "" {
+			connections = append(connections, row)
+		}
+	}
+	names := make(map[int64][]string)
+	for _, row := range connections {
+		name := row.Brand()
+		if len(connections) > 1 && strings.TrimSpace(row.Name) != "" {
+			name = strings.TrimSpace(row.Name)
+		}
+		mappings := a.arrPathMappings(ctx, row)
+		for _, root := range roots {
+			for _, m := range mappings {
+				if _, ok := canonicalFolderRel(filepath.Clean(m.EtherRoot), filepath.Clean(root.Path)); ok {
+					if !slices.Contains(names[root.ID], name) {
+						names[root.ID] = append(names[root.ID], name)
+					}
+					break
+				}
+			}
+		}
+	}
+	out := make(map[int64]string, len(names))
+	for id, labels := range names {
+		out[id] = strings.Join(labels, ", ")
+	}
+	return out
+}
+
 // arrFolderError is the plain-words connection status for root
 // folders Ether cannot see, e.g. "Ether can't see Radarr's folder
 // /movies". Empty when every folder is mapped or none are known.
@@ -767,7 +817,7 @@ func (a *App) arrFolderError(ctx context.Context, row config.ArrIntegration) str
 	if a.db == nil || row.Disabled {
 		return ""
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT arr_root FROM arr_node_roots WHERE connection_id=? AND node_id=? AND ether_root='' ORDER BY arr_root`, row.ID, a.clusterNodeID())
+	rows, err := a.db.QueryContext(ctx, `SELECT arr_root FROM arr_node_roots WHERE connection_id=? AND node_id=? AND arr_url IN ('',?) AND ether_root='' ORDER BY arr_root`, row.ID, a.clusterNodeID(), row.URL)
 	if err != nil {
 		return ""
 	}
@@ -828,7 +878,7 @@ func (a *App) ensureArrLocalRoot(ctx context.Context, svc *localmedia.Service, r
 	}
 	var libID core.LibraryID
 	for _, lib := range libs {
-		if lib.Source == core.LibraryLocalFolders && lib.Name == name {
+		if lib.FolderOnly() && lib.Name == name {
 			libID = lib.ID
 			break
 		}
@@ -915,17 +965,7 @@ func (a *App) arrEventDirs(ctx context.Context, row config.ArrIntegration, paths
 	seen := map[[2]string]bool{}
 	var out [][2]string
 	for _, raw := range paths {
-		var etherAbs string
-		for _, m := range mappings {
-			if rel, ok := relativeArrPath(m.ArrRoot, slashArrPath(raw)); ok {
-				etherAbs = filepath.Join(m.EtherRoot, filepath.FromSlash(rel))
-				break
-			}
-			if sameArrPath(raw, m.ArrRoot) {
-				etherAbs = m.EtherRoot
-				break
-			}
-		}
+		etherAbs := mappedMediaPath(mappings, raw)
 		if etherAbs == "" {
 			continue
 		}

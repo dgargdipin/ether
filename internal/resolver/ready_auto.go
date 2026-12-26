@@ -82,9 +82,9 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 				continue
 			}
 			if strings.HasPrefix(rejectIdentity(r, req.Title, search, lang), "title mismatch") &&
-				s.titleMismatchIdentityOnly(r, req.Title, search, lang) &&
+				s.titleMismatchIdentityOnly(core.KeepWork(ctx), r, req.Title, search, lang) &&
 				s.titleMismatchPolicyOK(r, req.Title, profile, rcfg, req, false) {
-				if info, ok := s.probedMediaFor(r); ok && info.Video() != nil {
+				if info, ok := s.probedMediaIn(ctx, r); ok && info.Video() != nil {
 					aliases = append(aliases, r)
 				}
 			}
@@ -103,9 +103,9 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	favorRequestedSource(ranked, req.Client)
 	prioritizeOwnerTracksAt(ranked, declaredHeight(req.Client))
 	preferReadyCopy := !mobile && s.preferReadyVelaVideoCopy(ctx, req, ranked, &local)
-	s.preferCachedUsenetPeers(attempt, req, ranked)
+	s.preferCachedUsenetPeers(attempt, req, ranked, &local)
 	rankAutoVideoCopy(ranked)
-	preferScreenFit(ranked, req)
+	keepAudioFallbacksLast(ranked)
 	var baseline candidate
 	if prepared != nil {
 		baseline.rel = prepared.Release
@@ -115,14 +115,8 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	}
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	preferStereo := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client) == core.ThreeDPrefer
-	ceiling := screenCeiling(req)
 	var ready []int
 	for i, c := range ranked {
-		// Keep an oversized cached release for normal admission when a
-		// fitting higher-ranked release still has to be checked.
-		if fitsScreen(ranked[0], ceiling) && !fitsScreen(c, ceiling) {
-			continue
-		}
 		isPrepared := hasPrepared && preparedMatchesRelease(prepared, c.rel)
 		// With a cold search cache under Prefer 3D, a 2D source must wait for
 		// live discovery to check whether a 3D release exists.
@@ -145,7 +139,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		}
 		// Without a complete search, give discovery a chance to find a
 		// copy before fast-starting a prepared encode or an unknown source.
-		if !hasSearch && (c.autoVideo > autoVideoCopy || (ceiling > 0 && !fitsScreen(c, ceiling))) {
+		if !hasSearch && c.autoVideo > autoVideoCopy {
 			continue
 		}
 		if c.fallback || c.belowScore || c.identityWeak || c.identityConflict || c.audioUnverified ||
@@ -156,14 +150,14 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 			s.recentlyFailedForTitle(req.Title.Key, c.rel) || (!isPrepared && s.recentlyUncachedTorrent(c.rel)) {
 			continue
 		}
-		if core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
+		if c.audioEvidence < core.AudioUnknown || core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
 			continue
 		}
 		if !isPrepared && prepared != nil && (c.rel.Info.Edition != baseline.rel.Info.Edition ||
 			c.trackPreference < baseline.trackPreference && !cachedUsenetPrecedes(c, baseline)) {
 			continue
 		}
-		if !isPrepared && !c.verified && !s.candidateKnownCached(c) && vault.KeyOf(c.rel) == "" {
+		if !isPrepared && !c.verified && c.cacheTier == 0 && !s.candidateKnownCached(c) && vault.KeyOf(c.rel) == "" {
 			continue
 		}
 		probe, ok := c.media, c.videoProbed
@@ -207,7 +201,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 			if !s.preparedReadyValid(attempt, req.Title.Key, c.rel, prepared.NZB) {
 				continue
 			}
-			verified := prepared.HealthVerified || s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(c.rel))
+			verified := s.preparedPlaybackVerified(ctx, prepared, s.allVerificationKeys(c.rel))
 			ct := &local.Candidates[c.trace]
 			ct.HealthChecked, ct.Healthy, ct.reusedVerified = verified, true, verified
 			payload = bytes.Clone(prepared.NZB)
@@ -234,6 +228,12 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	return nil
 }
 
+// A prepared pass can bridge requests independently of the verification
+// cache. An explicit Forget of its identity requires fresh evidence.
+func (s *Service) preparedPlaybackVerified(ctx context.Context, prepared *core.Resolution, keys []string) bool {
+	return (prepared.HealthVerified && !s.playbackPassForgotten(keys, prepared.ResolvedAt)) || s.recentlyVerifiedKeys(ctx, keys)
+}
+
 func preparedMatchesRelease(prepared *core.Resolution, rel core.Release) bool {
 	if prepared == nil || len(prepared.NZB) == 0 {
 		return false
@@ -250,6 +250,11 @@ func (s *Service) preparedReadyValid(ctx context.Context, titleKey core.RatingKe
 	if len(payload) == 0 || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(titleKey, rel) ||
 		s.recentlyFailedForTitle(titleKey, rel) {
 		return false
+	}
+	if title, _ := ctx.Value(observationTitleKey{}).(*core.Title); title != nil && title.Key == titleKey {
+		if core.CheckPlaybackIdentity(ctx, title, rel, nil) != nil || core.CheckPlaybackIdentity(ctx, title, rel, payload) != nil {
+			return false
+		}
 	}
 	if known, key, ok := s.LookupReleaseMeta(rel.ID); ok && titleKey.Valid() &&
 		(key != titleKey || known.IndexerID != rel.IndexerID ||
@@ -304,6 +309,15 @@ func (s *Service) canReuseAutoWinner(key core.RatingKey, ranked []candidate, ind
 		if i == index || i > index && (!sameTier(lead, pick) || lead.autoVideo != pick.autoVideo) {
 			continue
 		}
+		// The same torrent file cannot improve on its measured copy just
+		// because an unprobed listing advertises a higher resolution.
+		if pick.videoProbed && !lead.videoProbed &&
+			lead.rel.Protocol == core.ProtocolTorrent && pick.rel.Protocol == core.ProtocolTorrent &&
+			lead.rel.InfoHash != "" && strings.EqualFold(lead.rel.InfoHash, pick.rel.InfoHash) &&
+			lead.rel.SelectedFileScope() == pick.rel.SelectedFileScope() &&
+			!releaseparse.TorrentNeedsFileCacheConfirmation(lead.rel) && !releaseparse.TorrentNeedsFileCacheConfirmation(pick.rel) {
+			continue
+		}
 		ct := trace.Candidates[lead.trace]
 		failed := ct.Rejected && (ct.err == nil || permanentFailure(ct.err) ||
 			!ct.HealthChecked && permanentGrabFailure(ct.err))
@@ -311,7 +325,13 @@ func (s *Service) canReuseAutoWinner(key core.RatingKey, ranked []candidate, ind
 			s.recentlyFailedForTitle(key, lead.rel) || s.recentlyUncachedTorrent(lead.rel) {
 			continue
 		}
-		if i < index && lead.autoVideo < pick.autoVideo {
+		if i > index && lead.playbackSlowness > pick.playbackSlowness {
+			continue
+		}
+		if i < index && s.preferredIPTV(lead.rel) && !pick.rel.IsIPTVVOD() {
+			return false
+		}
+		if i < index && (lead.playbackSlowness < pick.playbackSlowness || lead.autoVideo < pick.autoVideo) {
 			return false
 		}
 		if cachedUsenetPrecedes(pick, lead) && i > index {

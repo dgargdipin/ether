@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 var (
@@ -791,14 +793,17 @@ func (s *Service) Poll(ctx context.Context, owner Owner, id string, after *uint6
 		if timedOut || after == nil || value.Revision > *after {
 			return value, nil
 		}
+		finishWait := perftrace.StartIntentionalWait(ctx)
 		select {
 		case <-changed:
 		case <-ctx.Done():
+			finishWait()
 			return DiscSession{}, ctx.Err()
 		case <-ss.ctx.Done():
 		case <-timer.C:
 			timedOut = true
 		}
+		finishWait()
 	}
 }
 
@@ -970,6 +975,13 @@ func (s *Service) mountStream(ss *session, h http.Handler) (string, error) {
 	}
 	ss.stream = h
 	return fmt.Sprintf("/sessions/media/%s/%s/disc/", ss.id, s.signature(ss.id, "stream")), nil
+}
+
+// HasSession identifies the route owner before Stream checks the grant and access.
+func (s *Service) HasSession(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions[id] != nil
 }
 
 func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, string, error) {

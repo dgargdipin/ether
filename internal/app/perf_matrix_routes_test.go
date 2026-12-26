@@ -1,8 +1,12 @@
 package app
 
 import (
+	"cmp"
+	"context"
+	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -54,6 +58,7 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("console", http.MethodPost, "requires a problem Ether detected from a failure during the run",
 		"/ether/api/problems/{id}/resolve", "/ether/api/problems/{id}/reopen", "/ether/api/problems/{id}/mute",
 		"/ether/api/problems/{id}/actions/{action}")
+	add("console", http.MethodPost, "requires open problems to exercise the bulk resolution work", "/ether/api/problems/resolve-all")
 	add("console", http.MethodPost, "requires a problem Ether detected from a failure during the run", "/ether/api/problems/{id}/ask")
 	add("console", http.MethodGet, "requires a linked Plex Media Server with imported accounts",
 		"/ether/api/plex-servers/{id}/accounts/{account}/backfill",
@@ -75,7 +80,7 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("console", http.MethodPost, "requires a Plex account or PIN provisioned by plex.tv",
 		"/ether/api/auth/pin", "/ether/api/me/link/plex", "/ether/api/plex/claim", "/ether/api/plex/pin",
 		"/ether/api/plex/friends/sync")
-	add("console", http.MethodPost, "installs a release and may replace or restart the running server", "/ether/api/updates/apply")
+	add("console", http.MethodPost, "installs a release or resumes automatic installs that can restart the server", "/ether/api/updates/apply", "/ether/api/updates/resume-automatic")
 	const transcode = "/{ttype:video|music|audio|subtitles}/:/transcode/universal/"
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		add("plex", method, "requires a resolved media source or a running transcoder; both are absent from the fixture",
@@ -209,7 +214,8 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("vela", http.MethodGet, "requires a trailer provider and an active trailer preview", "/vela/v0/titles/{id}/trailer-preview")
 	add("console", http.MethodPost, "requires live upstream credentials or an outbound server test endpoint",
 		"/ether/api/test/debrid", "/ether/api/test/indexer", "/ether/api/test/indexer-identity",
-		"/ether/api/test/introdb", "/ether/api/test/llm", "/ether/api/test/opensubtitles",
+		"/ether/api/test/introdb", "/ether/api/test/llm", "/ether/api/test/napiprojekt",
+		"/ether/api/test/napisy24", "/ether/api/test/opensubtitles",
 		"/ether/api/test/skipdb", "/ether/api/test/subdl", "/ether/api/test/subsource",
 		"/ether/api/test/tmdb", "/ether/api/test/trakt", "/ether/api/test/tvdb",
 		"/ether/api/test/usenet", "/ether/api/test/{kind}/{id}/speed")
@@ -245,7 +251,7 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("console", http.MethodPut, "requires a clip already uploaded to the scratch reel", "/ether/api/onair/reels/{id}/clips/{clip}")
 	add("console", http.MethodDelete, "requires a clip already uploaded to the scratch reel", "/ether/api/onair/reels/{id}/clips/{clip}")
 	add("console", http.MethodPost, "requires a resolvable plugin live stream or active playback session",
-		"/ether/api/libraries/{id}/live/play", "/ether/api/stats/sessions/{id}/stop")
+		"/ether/api/libraries/{id}/live/play", "/ether/api/stats/sessions/{id}/stop", "/ether/api/stats/sessions/{id}/message")
 	add("console", http.MethodDelete, "requires a live session with a working source",
 		"/ether/api/libraries/{id}/live/sessions/{session}")
 	add("console", http.MethodPost, "requires a second registered cluster node to receive the control action",
@@ -365,40 +371,27 @@ func matrixCaseRouteExceptions(inventory perfharness.MatrixRoutes, live, availab
 	return exceptions
 }
 
-func perfMatrixInventory(t *testing.T, a *App, surfaces map[string]bool, subsonic []string) perfharness.MatrixRoutes {
+func perfMatrixInventory(t *testing.T, a *App, surfaces map[string]bool, subsonic []string, implicitHEAD ...bool) perfharness.MatrixRoutes {
 	t.Helper()
-	inventory := perfharness.MatrixRoutes{}
+	inventory, err := perfMountedFrontendRoutes(a, surfaces)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if surfaces["plex"] {
 		inventory["plex"] = plex.RouteInventory().Routes
 		if len(inventory["plex"]) == 0 {
 			t.Fatal("Plex route inventory is empty")
 		}
 	}
-	for surface, prefix := range map[string]string{
-		"jellyfin": "/jellyfin", "emby": "/emby", "silo": "/silo", "stremio": "/stremio", "xtream": "/xtream", "vela": "",
-	} {
-		if !surfaces[surface] {
-			continue
-		}
-		inst, _ := a.frontends.registry.Instance(frontend.Protocol(surface))
-		source, ok := inst.(frontend.RouteSource)
-		if !ok {
-			t.Fatalf("%s frontend route inventory unavailable", surface)
-		}
-		routes := source.Routes()
-		if len(routes) == 0 {
-			t.Fatalf("%s frontend route inventory is empty", surface)
-		}
-		for i := range routes {
-			routes[i].Pattern = prefix + routes[i].Pattern
-		}
-		inventory[surface] = routes
-	}
 	if surfaces["console"] {
 		if a.adminRoutes == nil {
 			t.Fatal("owner API route inventory unavailable")
 		}
-		for _, entry := range a.adminRoutes.Routes() {
+		routes := a.adminRoutes.Routes()
+		if len(implicitHEAD) > 0 && implicitHEAD[0] {
+			routes = a.adminRoutes.RoutesWithImplicitHEAD()
+		}
+		for _, entry := range routes {
 			if len(entry.Pattern) >= 5 && entry.Pattern[:5] == "/api/" {
 				entry.Pattern = "/ether" + entry.Pattern
 				inventory["console"] = append(inventory["console"], entry)
@@ -423,4 +416,43 @@ func perfMatrixInventory(t *testing.T, a *App, surfaces map[string]bool, subsoni
 		inventory["subsonic"] = append(inventory["subsonic"], frontend.Route{Method: "*", Pattern: "/subsonic/rest/" + name + ".view"})
 	}
 	return inventory
+}
+
+func perfMountedFrontendRoutes(a *App, surfaces map[string]bool) (perfharness.MatrixRoutes, error) {
+	inventory := perfharness.MatrixRoutes{}
+	for _, surface := range []string{"jellyfin", "emby", "silo", "stremio", "xtream", "vela"} {
+		if !surfaces[surface] {
+			continue
+		}
+		id := frontend.Protocol(surface)
+		inst, ok := a.frontends.registry.Instance(id)
+		if !ok {
+			status := a.frontends.control.listeners.status(context.Background(), id)
+			if status.Error != "" {
+				return nil, fmt.Errorf("%s frontend failed to mount: %s", surface, status.Error)
+			}
+			return nil, fmt.Errorf("%s frontend route inventory unavailable: frontend is not mounted", surface)
+		}
+		source, ok := inst.(frontend.RouteSource)
+		if !ok {
+			return nil, fmt.Errorf("%s frontend does not provide a route inventory", surface)
+		}
+		routes := slices.Clone(source.Routes())
+		if len(routes) == 0 {
+			return nil, fmt.Errorf("%s frontend route inventory is empty", surface)
+		}
+		if surface != "vela" {
+			for i := range routes {
+				routes[i].Pattern = "/" + surface + routes[i].Pattern
+			}
+		}
+		slices.SortFunc(routes, func(a, b frontend.Route) int {
+			if order := cmp.Compare(a.Pattern, b.Pattern); order != 0 {
+				return order
+			}
+			return cmp.Compare(a.Method, b.Method)
+		})
+		inventory[surface] = routes
+	}
+	return inventory, nil
 }

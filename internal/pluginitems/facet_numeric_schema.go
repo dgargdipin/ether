@@ -262,6 +262,10 @@ func refillNumericFacets(ctx context.Context, tx *sql.Tx) error {
 	for _, phase := range numericFacetBackfillPhases(true, "TRUE") {
 		statements = append(statements, phase.sql)
 	}
+	if hasTableTx(ctx, tx, store.Postgres, shelfNumberCountsTable) {
+		tables = append(tables, shelfNumberCountsTable)
+		statements = append(statements, "TRUNCATE "+shelfNumberCountsTable+";", shelfNumberCountBackfill)
+	}
 	return store.RebuildPostgresRestoreTables(ctx, tx, tables, statements...)
 }
 
@@ -590,12 +594,15 @@ UPDATE plugin_facet_number_count SET search_label='' WHERE kind IN ('rating','al
 	store.RegisterLocalTable("plugin_facet_number_count")
 	store.RegisterLocalTable(numericFacetBlockTable)
 	store.RegisterRestore("plugin_facet_numbers", func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-		if err := store.LockKey(ctx, store.RestoreDialect(ctx), tx, postgresFacetRebuildLock); err != nil {
+		// Held until the restore ends, across a PostgreSQL restore's steps.
+		if err := store.LockRestoreKey(ctx, store.RestoreDialect(ctx), tx, postgresFacetRebuildLock); err != nil {
 			return nil, err
 		}
-		return refillNumericFacets, nil
+		return func(ctx context.Context, tx *sql.Tx) error {
+			return refillNumericFacets(ctx, tx)
+		}, nil
 	}, "plugin_facet_number_member", "plugin_facet_number_count", numericFacetBlockTable,
 		// The PostgreSQL queue is empty after commit. Replaying memberships to
 		// populate these working tables would count the restored items twice.
-		numericFacetPendingTable, numericFacetFlushTable)
+		numericFacetPendingTable, numericFacetFlushTable, shelfNumberCountsTable)
 }

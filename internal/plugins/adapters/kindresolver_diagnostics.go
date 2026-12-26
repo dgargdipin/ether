@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -127,12 +129,20 @@ func (r *KindResolver) recordKindSearch(ctx context.Context, pluginID string, it
 	r.saveKindTrace(ctx, pluginID, tr)
 }
 
-func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, item core.KindItem, winner core.PlayableSource, sources []core.PlayableSource, failover bool, err error, contractFailures ...kindstream.SourceFailure) {
+func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, item core.KindItem, winner core.PlayableSource, sources []core.PlayableSource, failover bool, skipReason string, err error, contractFailures ...kindstream.SourceFailure) {
 	if !r.recordsKindTrace(ctx) {
 		return
 	}
 	tr := r.kindTrace(ctx, item)
 	tr.Failover = failover
+	if err == nil {
+		tr.PlaybackReason = r.cleanKindDiagnostic(ctx, pluginID, skipReason)
+	} else {
+		var failure *kindSourceOpenError
+		if errors.As(err, &failure) {
+			tr.PlaybackReason = failure.reason
+		}
+	}
 	var decision *kindDecisionError
 	switch {
 	case errors.As(err, &decision):
@@ -191,6 +201,93 @@ func (r *KindResolver) saveKindTrace(ctx context.Context, pluginID string, tr re
 	})
 }
 
+func (r *KindResolver) cleanKindDiagnostic(ctx context.Context, pluginID, text string) string {
+	if text != "" && r.mgr != nil {
+		text = r.mgr.RedactDiagnostic(ctx, pluginID, text)
+	}
+	return textclip.Bytes(strings.Join(strings.Fields(logredact.Source(text)), " "), 512)
+}
+
+// The source names are for History. Error and Unwrap preserve the public
+// error and the classifications used by retries and client adapters.
+type kindSourceOpenError struct {
+	cause  error
+	reason string
+}
+
+func (e *kindSourceOpenError) Error() string                 { return e.cause.Error() }
+func (e *kindSourceOpenError) Unwrap() error                 { return e.cause }
+func (e *kindSourceOpenError) PlaybackConsoleReason() string { return e.reason }
+
+func (r *KindResolver) sourceOpenFailure(ctx context.Context, pluginID string, err error, failures []kindstream.SourceFailure) error {
+	if len(failures) == 0 || errors.Is(err, context.Canceled) || errors.Is(err, core.ErrPreparing) ||
+		errors.Is(err, core.ErrPrepareSlow) || errors.Is(err, core.ErrDownloadQueued) || errors.Is(err, core.ErrJobsBusy) ||
+		errors.Is(err, core.ErrBudgetExhausted) || !core.SourceRetryAt(err).IsZero() {
+		return err
+	}
+	var reasons []string
+	for _, failed := range failures {
+		if failed.Err == nil || errors.Is(failed.Err, context.Canceled) {
+			continue
+		}
+		label := r.cleanKindDiagnostic(ctx, pluginID, failed.Source.Label)
+		if label == "" {
+			label = r.cleanKindDiagnostic(ctx, pluginID, r.playbackPluginName(ctx, pluginID))
+		}
+		if label == "" {
+			label = "Source"
+		}
+		reason := textclip.Bytes(label, 96) + ": " + kindOpenFailureCause(failed.Err)
+		if !slices.Contains(reasons, reason) {
+			reasons = append(reasons, reason)
+			if len(reasons) == 3 {
+				break
+			}
+		}
+	}
+	if len(reasons) == 0 {
+		return err
+	}
+	return &kindSourceOpenError{cause: err, reason: strings.Join(reasons, " · ")}
+}
+
+func kindOpenFailureCause(err error) string {
+	var probe *kindstream.ProbeStatusError
+	if errors.As(err, &probe) {
+		switch probe.Status {
+		case http.StatusNotFound, http.StatusGone:
+			return "file not found"
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return "access was refused"
+		case http.StatusTooManyRequests:
+			return "asked Ether to slow down"
+		case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+			return "took too long to respond"
+		}
+		if probe.Status >= 500 {
+			return "the provider was unavailable"
+		}
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "file not found"
+	case errors.Is(err, os.ErrPermission):
+		return "access was refused"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "took too long to respond"
+	case errors.Is(err, core.ErrArticleMissing):
+		return "part of the file is missing"
+	case errors.Is(err, core.ErrArticleCorrupt):
+		return "part of the file is damaged"
+	case errors.Is(err, core.ErrArchiveUnstreamable):
+		return "the archive format cannot be played"
+	case errors.Is(err, core.ErrWrongContent):
+		return "the file did not match this title"
+	default:
+		return "could not open the file"
+	}
+}
+
 func kindFailureReason(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, core.ErrPrepareSlow):
@@ -218,6 +315,30 @@ func kindFailureReason(err error) string {
 		return core.ErrReleaseRejected.Error()
 	}
 	return core.ErrSourceUnavailable.Error()
+}
+
+// Read diagnostics independently so malformed optional fields cannot break
+// an otherwise playable resolve reply.
+func kindSourceSkipReason(body json.RawMessage) string {
+	type diagnostic struct {
+		SkipReason     json.RawMessage `json:"skipReason"`
+		FallbackReason json.RawMessage `json:"fallbackReason"`
+		Reason         json.RawMessage `json:"reason"`
+	}
+	var reply struct {
+		diagnostic
+		Debug diagnostic `json:"debug"`
+	}
+	_ = json.Unmarshal(body, &reply)
+	for _, d := range []diagnostic{reply.diagnostic, reply.Debug} {
+		for _, field := range []json.RawMessage{d.SkipReason, d.FallbackReason, d.Reason} {
+			var reason string
+			if json.Unmarshal(field, &reason) == nil && strings.TrimSpace(reason) != "" {
+				return reason
+			}
+		}
+	}
+	return ""
 }
 
 type kindRejectionDetail struct {
@@ -362,7 +483,7 @@ func (r *KindResolver) emptyKindResolve(ctx context.Context, rec pluginitems.Kin
 		return kindResolveResult{}, state.searchError(cause, reason)
 	}
 	if key.source == "" && !excluded {
-		if !key.background && r.items != nil {
+		if !key.background && r.items != nil && ctx.Value(kindPriorityProbeKey{}) == nil {
 			if isKindTrack(rec, lib, item) {
 				_ = r.items.SaveTrackPartMiss(ctx, item.Ref, part)
 			} else {

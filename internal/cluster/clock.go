@@ -6,16 +6,40 @@ import (
 )
 
 // ClockStatus is an observation against the shared database clock, not an
-// authority token. Uncertainty includes half the measured round trip.
+// authority token. Uncertainty is the upper bound on the absolute offset.
 type ClockStatus struct {
-	ClockSkew   time.Duration `json:"clockSkewNs"`
-	RTT         time.Duration `json:"rttNs"`
-	Uncertainty time.Duration `json:"uncertaintyNs"`
-	Bound       time.Duration `json:"boundNs"`
-	SampledAt   time.Time     `json:"sampledAt"`
-	Ready       bool          `json:"ready"`
-	Reason      string        `json:"reason,omitempty"`
-	LastStep    time.Duration `json:"lastStepNs"`
+	ClockSkew         time.Duration `json:"clockSkewNs"`
+	RTT               time.Duration `json:"rttNs"`
+	Uncertainty       time.Duration `json:"uncertaintyNs"`
+	Bound             time.Duration `json:"boundNs"`
+	SampledAt         time.Time     `json:"sampledAt"`
+	Ready             bool          `json:"ready"`
+	Reason            string        `json:"reason,omitempty"`
+	LastStep          time.Duration `json:"lastStepNs"`
+	BoundKnown        bool          `json:"boundKnown"`
+	SampleUnavailable bool          `json:"sampleUnavailable"`
+}
+
+// OffsetExceeds reports when even the closest end of the sampled range
+// is outside limit. A slow or unavailable comparison cannot prove skew.
+func (s ClockStatus) OffsetExceeds(limit time.Duration) bool {
+	return !s.SampleUnavailable && !s.SampledAt.IsZero() &&
+		absClock(s.ClockSkew)-s.RTT/2-time.Microsecond > limit
+}
+
+func (s ClockStatus) AdmissionIssue() string {
+	switch {
+	case s.Ready:
+		return ""
+	case s.SampleUnavailable || s.SampledAt.IsZero():
+		return "clock_check_unavailable"
+	case s.OffsetExceeds(s.Bound / 2):
+		return "clock_skew"
+	case s.Uncertainty > s.Bound/2:
+		return "clock_check_uncertain"
+	default:
+		return "clock_check_pending"
+	}
 }
 
 type clockGuard struct {
@@ -24,7 +48,21 @@ type clockGuard struct {
 	known               bool
 	good                int
 	wall, mono, receipt time.Time
+	lastProbe           time.Time
 	maxAge              time.Duration
+}
+
+func (c *clockGuard) setBound(bound time.Duration, known bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.status.Bound == bound && c.known == known {
+		return false
+	}
+	c.status.Bound = bound
+	c.known = known
+	c.status.Ready = false
+	c.good = 0
+	return true
 }
 
 func absClock(d time.Duration) time.Duration {
@@ -75,28 +113,31 @@ func (c *clockGuard) observe(wall, mono time.Time) time.Duration {
 func (c *clockGuard) sample(before, after, monoBefore, monoAfter, database time.Time, ok bool) (ClockStatus, time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.sampleLocked(before, after, monoBefore, monoAfter, database, ok)
+	return c.sampleLocked(before, after, monoBefore, monoAfter, database, monoAfter, ok)
 }
 
-func (c *clockGuard) sampleLocked(before, after, monoBefore, monoAfter, database time.Time, ok bool) (ClockStatus, time.Duration) {
+func (c *clockGuard) sampleLocked(before, after, monoBefore, monoAfter, database, received time.Time, ok bool) (ClockStatus, time.Duration) {
 	// A probe can finish before an admission sample but acquire this lock
 	// later. Never rewind the last paired observation or restore stale proof.
-	if !c.mono.IsZero() && monoAfter.Before(c.mono) {
+	if (!c.mono.IsZero() && monoAfter.Before(c.mono)) || received.Before(c.lastProbe) {
 		return c.snapshotLocked(c.mono), 0
 	}
+	c.lastProbe = received
 	step := c.observe(after, monoAfter)
-	rtt := monoAfter.Sub(monoBefore)
+	rtt := received.Sub(monoBefore)
 	// Report a step during the query too; the after-wall estimate and RTT
 	// uncertainty below determine whether admission remains inside its budget.
-	queryStep := after.Round(0).Sub(before.Round(0)) - rtt
+	queryStep := after.Round(0).Sub(before.Round(0)) - monoAfter.Sub(monoBefore)
 	if absClock(queryStep) > time.Millisecond {
 		step = queryStep
 		c.status.LastStep = step
 	}
 	if ok && rtt >= 0 {
-		// Retain the latest estimate even when a step invalidates admission.
-		// Use the after wall sample so diagnostics reflect the new clock.
-		c.status.ClockSkew = after.Round(0).Add(-rtt / 2).Sub(database)
+		// Project the current wall back to the query midpoint using only
+		// monotonic elapsed time. This includes any wall correction while
+		// excluding the wait between receipt and acquiring the guard.
+		midpoint := after.Round(0).Add(-monoAfter.Sub(monoBefore) + rtt/2)
+		c.status.ClockSkew = midpoint.Sub(database)
 		c.status.RTT = rtt
 		skew := absClock(c.status.ClockSkew)
 		const maximum = time.Duration(1<<63 - 1)
@@ -105,9 +146,10 @@ func (c *clockGuard) sampleLocked(before, after, monoBefore, monoAfter, database
 		} else {
 			c.status.Uncertainty = skew + rtt/2 + time.Microsecond
 		}
-		c.status.SampledAt, c.receipt = after.Round(0).UTC(), monoAfter
+		c.status.SampledAt, c.receipt = after.Round(0).Add(-monoAfter.Sub(received)).UTC(), received
 	}
 	if !ok || rtt < 0 {
+		c.receipt = time.Time{}
 		c.status.Ready, c.good = false, 0
 	} else {
 		// Each node gets half the pairwise budget against the common DB reference.
@@ -135,14 +177,14 @@ func (c *clockGuard) snapshot(sample func() (time.Time, time.Time)) (ClockStatus
 	return c.snapshotLocked(mono), step
 }
 func (c *clockGuard) snapshotLocked(mono time.Time) ClockStatus {
-	if c.receipt.IsZero() || mono.Sub(c.receipt) > c.maxAge {
+	unavailable := c.receipt.IsZero() || mono.Sub(c.receipt) > c.maxAge
+	if unavailable {
 		c.status.Ready, c.good = false, 0
 	}
 	s := c.status
-	if !s.Ready {
-		s.Reason = "clock_skew"
-	} else {
-		s.Reason = ""
+	s.BoundKnown, s.SampleUnavailable = c.known, unavailable
+	if c.known {
+		s.Reason = s.AdmissionIssue()
 	}
 	return s
 }

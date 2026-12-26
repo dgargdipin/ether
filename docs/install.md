@@ -17,7 +17,7 @@ The automatic-update manifest is signed separately with Ether's release key.
 
 If you already have an Ether executable, run it and open
 <http://localhost:32400/ether/>. The setup wizard walks you through app selection,
-owner-account setup,
+owner-account setup, the database choice,
 provider and indexer configuration, and cache settings. A standalone executable
 needs access to FFmpeg and FFprobe for media processing.
 
@@ -31,7 +31,8 @@ The ready-made Torrentio source looks titles up on torrentio.strem.fun. To keep 
 
 After any install, open the web UI and finish the setup wizard. Choose your
 apps, sign in with Plex if selected or create a local Ether owner
-account (password at least 12 characters), add your sources and indexers, and pick a cache folder. Jellyfin,
+account (password at least 12 characters), choose where Ether keeps its data,
+add your sources and indexers, and pick a cache folder. Jellyfin,
 Emby, and Silo do not require a Plex account or a separate Plex Media Server.
 Review the
 [client support notes](user-guide.md#jellyfin-and-emby-apps) for integration limits.
@@ -132,7 +133,7 @@ if you connect Jellyfin apps to `http://HOST:32400/jellyfin`, or you can
 optionally publish dedicated per-app ports: `-p 8096:8096` (Jellyfin),
 `-p 8097:8097` (Emby), `-p 8090:8090` (Silo), `-p 8098:8098` (Vela, when
 enabled under **Apps › Vela › Port**), and an optional owner console port such
-as `-p 8099:8099` (configured under **Server › General › Owner console port**
+as `-p 8099:8099` (configured under **General › Owner console port**
 or `ETHER_CONSOLE_PORT`).
 
 In bridge mode Ether sees only its container address (such as `172.17.0.2`),
@@ -237,9 +238,72 @@ NVENC: use the NVIDIA container toolkit flags shown in
 `docker-compose.example.yml`.
 
 The image's built-in Docker `HEALTHCHECK` runs `ether healthcheck` against the
-configured console port and falls back to the main port. The probe uses
-`/ether/api/health`, or `/ether/api/bootstrap` when reverse proxy authentication
-is configured.
+configured console port and falls back to the main port. When startup fails
+and Ether keeps listening, `GET /ether/api/health` returns HTTP 503 with
+`{"status":"failed","phase":"failed","retryInSeconds":N}` without credentials.
+Open the console at `/ether/` for recovery. The default Docker healthcheck
+marks this state unhealthy. If another service restarts unhealthy containers,
+use `ether healthcheck --liveness` for that restart decision so the recovery
+page stays available.
+
+For Kubernetes, use a TCP probe against the Ether listener for liveness and,
+if used, for the startup probe. Use an HTTP readiness probe against
+`/ether/api/ready` on the console port. This removes an unready pod from
+service traffic while leaving it alive for recovery. Reach the console
+directly on the affected pod while its readiness probe is failing.
+
+Ether keeps a settings-only backup, `config.previous.json`, in its data
+directory. It contains the settings from before the last edit. On a standalone
+server, stop Ether before putting that copy back as `config.json`. Keep the
+existing credential key alongside it. On a cluster node, PostgreSQL remains
+the source of shared settings.
+
+### Intel GPU load in Docker
+
+If the Intel GPU is missing from **System Load** while VAAPI or Quick Sync
+works, the container already has the render device access it needs for
+transcoding. For the load chart, Ether separately looks for the Linux i915
+driver's engine counters under `/sys/bus/event_source/devices` and reads them
+with `perf_event_open`. If Ether cannot read any of those counters for the
+GPU, it leaves that GPU out of System Load. You can keep using hardware
+transcoding with the chart unavailable.
+
+If you want to enable monitoring and your host restricts system-wide
+performance counters, `CAP_PERFMON` (Linux 5.8 and later) is the permission
+intended for this. It can expose host performance data beyond the GPU.
+On a compatible Docker setup, request it with
+`--cap-add=PERFMON` or add the following to your existing Compose service
+and recreate the container. See the [Linux kernel's perf security guide](https://docs.kernel.org/admin-guide/perf-security.html#perf-events-access-control)
+and [Docker's capability options](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities).
+
+```yaml
+services:
+  ether:
+    cap_add:
+      - PERFMON
+```
+
+- **Check the running Ether process.** When the container starts as root
+  with a nonzero `PUID`, the entrypoint uses `setpriv` to switch users.
+  That switch drops the effective capability granted by `cap_add`.
+  Starting directly as a non-root user with `--user` or Compose `user:`
+  skips that switch. Which capabilities reach Ether still depends on Docker
+  and its runtime. Check `CapEff` in `/proc/<ether-pid>/status` for
+  `CAP_PERFMON` (for example, decode the hexadecimal mask with
+  `capsh --decode=<hex-mask>` where available).
+  `CapBnd` only shows the bounding set. See [Linux capability rules](https://man7.org/linux/man-pages/man7/capabilities.7.html#DESCRIPTION)
+  and [process status fields](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html).
+- **Check Docker's system call filter.** Docker Engine 23.0 added a rule
+  allowing `perf_event_open` with `CAP_PERFMON` in its built-in seccomp profile.
+  Older or custom profiles can still block the call. The i915 counters must
+  also be visible inside the container. See the [Docker Engine 23.0 release
+  notes](https://docs.docker.com/engine/release-notes/23.0/).
+
+On upstream Linux, a host `kernel.perf_event_paranoid` value of `0` or lower
+can allow system-wide counters for users without `CAP_PERFMON`. Lowering it
+widens access across the host, and the container's seccomp filter still
+applies. Keep your existing security settings if you only need hardware
+transcoding. See the [Linux kernel's rules for unprivileged perf access](https://docs.kernel.org/admin-guide/perf-security.html#unprivileged-users).
 
 ### Environment overrides
 
@@ -254,11 +318,13 @@ from support bundles.
 
 | Variable | Setting |
 | --- | --- |
+| `ETHER_SPIKE_LOCAL_FILES` | JSON list of local video paths for the test library. Use `[]` to keep the normal library. The file list in **Problems › Server checks** shows the override. |
 | `ETHER_SOURCES_FILE` | Optional path to a read-only JSON file declaring Usenet providers, debrid accounts, and Newznab/Torznab indexers by stable ID. See [Mounted sources](hosting.md#mounted-sources). |
 | `ETHER_USENET_PROVIDERS` | Optional JSON array of Usenet providers by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
 | `ETHER_DEBRID_PROVIDERS` | Optional JSON array of debrid accounts by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
 | `ETHER_TMDB_API_KEY` | TMDB v3 API key or v4 read access token. The TMDB switch still controls whether TMDB is used. |
 | `ETHER_TVDB_API_KEY` | TheTVDB API key. TheTVDB is enabled while a key is available. |
+| `ETHER_FANART_API_KEY` | Fanart.tv API key. Fanart.tv is on while this is set, and its key and switch are read-only in the console. |
 | `ETHER_TMDB_BASE_URL` | Base URL for TMDB API requests (default `https://api.themoviedb.org/3`). |
 | `ETHER_TVDB_BASE_URL` | Base URL for TheTVDB API requests (default `https://api4.thetvdb.com/v4`). |
 | `ETHER_MDBLIST_BASE_URL` | Base URL for MDBList API requests (default `https://api.mdblist.com`). |
@@ -271,7 +337,7 @@ from support bundles.
 | `ETHER_SETUP_TOKEN` | Optional pinned first-run setup code. Generate one with `openssl rand -hex 16`. Ether generates a random code when this is unset. |
 | `ETHER_PUBLIC_URL` | The one public address of this instance, for example `https://alice.example.com:443`. Ether publishes only this URL to plex.tv and uses it for its own public links. See below. |
 | `ETHER_PLEX_CLAIM` | A short-lived code from plex.tv/claim. Ether exchanges it at startup if there is no owner and saves the resulting Plex connection. The code itself is never saved. |
-| `ETHER_PUBLISHED_ADDRESSES` | Comma-separated app addresses such as `jellyfin=https://jf.example.com,vela=https://vela.example.com`. Each entry replaces and locks that app’s published-address list. |
+| `ETHER_PUBLISHED_ADDRESSES` | Comma-separated app addresses such as `jellyfin=https://jf.example.com,vela=https://vela.example.com`. Each entry replaces and locks that app’s published-address list. `plex=http://192.168.1.10:32400` gives Plex apps one more address, for example of the computer a container runs on. |
 | `ETHER_JELLYFIN_WEB_THEME` | Locks the Jellyfin Web theme. Use `cinematic-doc`, `mochi`, `marquee`, `jellytwin`, `index`, `lounge`, `latenight`, `kids`, `broadcast` or an empty value for the Jellyfin default. |
 | `ETHER_JELLYFIN_CUSTOM_CSS` | Locks the public Jellyfin Web stylesheet. Accepts up to 64 KiB of CSS. An empty value clears the effective custom CSS. |
 | `ETHER_VIEWER_TAGS` | Optional JSON object keyed by existing viewer ID, for example `{"4":{"allowedTags":["family"],"excludedTags":["scary"]}}`. Ether saves the supplied lists on startup. An empty list clears that restriction and an omitted list keeps its saved value. |
@@ -280,6 +346,7 @@ from support bundles.
 | `ETHER_OPENSUBTITLES_API_KEY`, `ETHER_OPENSUBTITLES_USERNAME`, `ETHER_OPENSUBTITLES_PASSWORD` | OpenSubtitles API key and account credentials. |
 | `ETHER_SUBDL_API_KEY`, `ETHER_SUBSOURCE_API_KEY` | API keys for the matching subtitle providers. |
 | `ETHER_LLM_API_KEY`, `ETHER_LLM_SPEECH_API_KEY` | API keys for the configured language model and speech-to-text endpoint. |
+| `ETHER_AI_ANSWER_TOKENS` | Most tokens the language model may write for one answer, thinking included: `0` for no limit, or at least `256`. Overrides and locks the console field. |
 | `ETHER_INTRODB_API_KEY`, `ETHER_SKIPDB_API_KEY` | Optional API keys for the matching skip-time providers. |
 | `ETHER_PROWLARR_URL`, `ETHER_PROWLARR_API_KEY` | Prowlarr HTTP(S) base URL and API key for discovery and sync. |
 | `ETHER_PORT`, `ETHER_CONSOLE_PORT` | Main server port and dedicated owner-console port. Each takes a port from 1 to 65535. |
@@ -373,7 +440,10 @@ sudo ./ether service start
 (defaults: `/var/lib/ether` as root on Linux,
 `~/Library/Application Support/Ether` on macOS, `%ProgramData%\Ether`
 on Windows). Logs are written to `<data dir>/logs/ether.log` (rotated)
-and fatal crash traces to `<data dir>/logs/crash.log`.
+and fatal crash traces to `<data dir>/logs/crash.log`. Logs and crash reports
+that Jellyfin apps send to the server are kept there too, as
+`clientlog-<app>-<UTC time>.log`: the newest 20, at most 10 MiB together and
+30 days old. Ether masks the credentials it recognises before saving them.
 
 On Linux, burned-in text subtitles (Plex Web asks for its ASS tracks to
 be burned) need fontconfig and at least one font. Without them the burned
@@ -386,7 +456,7 @@ already.
 ## Remote access / port forwarding
 
 Ether's main listener defaults to **TCP 32400**. Other frontends can have
-their own listeners; **Server › General › How apps connect** lists every
+their own listeners; **General › How apps connect** lists every
 enabled app's port, local address and remote address. The following
 discovery and address-publication instructions apply to the **Plex frontend**
 for remote access outside your LAN:
@@ -527,6 +597,31 @@ Matches use home quality and skip the remote bitrate cap and upload budget.
 The setting is per server in a cluster. The owner console, MCP, and
 LAN-only discovery continue to use the server’s own LAN rules.
 
+### The TV is at home but the stream says Remote
+
+Open **Activity**, select the stream and look under **Network**. Compare
+the source address with the TV’s address and your router’s public address.
+Keep the full addresses private. **Direct play** means the player can use
+the original file. It can work over either a local or a remote connection.
+
+If the TV and Ether are on the same network, check which connection the
+app uses. Some apps, including Zuno, can connect through either Plex or
+Jellyfin.
+
+- **Plex** tries the addresses Ether advertises. In Docker bridge mode,
+  check that the list includes the host’s LAN address and published port.
+  A container address might work inside Docker and be unreachable from
+  the TV. For a secure connection, check that the local `plex.direct`
+  name resolves to the host’s LAN address on the TV’s network.
+- **Jellyfin** clients can keep using the server URL saved at sign-in.
+  If that name points to a public proxy, check whether the same name
+  can resolve to a local endpoint at home with a matching certificate.
+
+Start a new stream and check **Network** again. A public source address
+alone cannot tell you whether the router kept traffic inside the house.
+Changing **Home networks** affects playback limits. It does not change
+the route the TV takes to reach Ether.
+
 ### Dedicated ports for Vela and the owner console
 
 If Ether's main port (`32400` by default) is forwarded directly to the internet
@@ -540,7 +635,7 @@ neither is exposed on the Plex port:
   your reverse proxy (for example `https://vela.example.com`) at `http://ETHER_HOST:8098`
   and add `https://vela.example.com` under **Apps › Vela › Published addresses**
   so pairing links, QR codes, the viewer portal, and PWA manifests use it.
-- **Owner console dedicated port:** open **Server › General › Owner console
+- **Owner console dedicated port:** open **General › Owner console
   port** (or set `ETHER_CONSOLE_PORT`, for example `8099`), turn on *Dedicated
   console port*, and optionally turn off *Serve `/ether` on Ether's main port*.
   Point your reverse proxy (for example `https://ether-admin.example.com`) at
@@ -574,7 +669,7 @@ Ether can send indexers, Stremio addons, plugins, Live TV/IPTV, debrid, Usenet,
 metadata, extras, and Plex account services through one proxy on this computer.
 Plex client/media traffic, updates, UPnP, and remote access stay on the normal
 connection. The setting is off until you turn it on, under
-**Server › General › How Ether reaches the internet**. Enter one proxy address,
+**General › How Ether reaches the internet**. Enter one proxy address,
 or pick a layout from **Common setups**, then choose **Test connection**. A
 username and password, under **More options**, are stored with Ether's other
 secrets and are not put in the address.
@@ -623,7 +718,7 @@ certificate issuance. It never includes debrid or Usenet traffic, stream
 relays, or requests served by Ether's Plex frontend. **Test connection** shows
 the public address plex.tv account calls use when this route is enabled.
 
-Under **Settings › Outbound internet › Proxy rules**, choose a separate
+Under **General › How Ether reaches the internet › Proxy rules**, choose a separate
 connection for a hostname. A host rule overrides the request's route even
 when the route proxy is off. Use an exact hostname or a leading dot
 (`.example.com` matches `example.com` and its subdomains). An exact match wins,
@@ -680,11 +775,12 @@ and one-time join tokens. No terminal commands are required for setup.
 
 ### What you need
 
-- **PostgreSQL 14 or newer**, with a dedicated, empty database for Ether.
-  Create it with the C collation so text sorts exactly as on a single server:
+- **PostgreSQL 14 or newer**. A dedicated, empty database for Ether is recommended.
+  Any collation works; Ether sorts text the same way as on a single server
+  whatever the database was created with:
 
   ```sql
-  CREATE DATABASE ether LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;
+  CREATE DATABASE ether;
   ```
 
 - **A database that stays up.** Ether does not install, replicate or fail over
@@ -704,14 +800,31 @@ and one-time join tokens. No terminal commands are required for setup.
   from several addresses at once. Keep every node behind the same internet
   connection. The Cluster page warns when the address nodes use for indexers,
   debrid and Usenet differs. Set the same proxy on every node under
-  **Server › General › How Ether reaches the internet**. Usenet uses SOCKS5 or
+  **General › How Ether reaches the internet**. Usenet uses SOCKS5 or
   an HTTP CONNECT tunnel, and the provider certificate is still checked.
   A proxy that is down fails the connection; Ether does not fall back to a
   direct address. Plex, updates and the router stay on the normal connection.
 
+### Budget PostgreSQL connections
+
+Each open Ether store can use up to 25 PostgreSQL connections. That includes 12
+general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock. Size the budget
+for the largest number of nodes that can be running together, including any
+extra instances during a deployment. Four active nodes can use up to 100
+connections, or 125 with one replacement running before the old node exits.
+These are pool limits. Idle nodes generally use fewer connections.
+
+Compare that demand with `max_connections` after subtracting
+`superuser_reserved_connections`, `reserved_connections` where configured,
+and space for other applications, monitoring and operator sessions. If the
+budget is tight, update one node at a time and wait for the old instance to
+exit before starting its replacement. For Kubernetes, count replicas across
+all enabled role pools.
+[PostgreSQL connection settings](https://www.postgresql.org/docs/18/runtime-config-connection.html).
+
 ### Start a cluster from an existing server
 
-1. Finish this server's normal setup, then open **Server › Cluster** and choose
+1. Finish this server's normal setup, then open **Cluster** and choose
    **Create cluster**.
 2. Enter the empty database's host, port, name, user, password and TLS setting.
    Choose **Test connection and continue**. Ether checks connectivity, the
@@ -738,7 +851,7 @@ configuration.
 1. On the **Cluster** page of a running node, choose **Create join token**,
    pick its validity (at most an hour), create it and copy the token.
 2. Install and open Ether on the new machine. Choose **Join a cluster instead**
-   from initial setup, or open **Server › Cluster › Join cluster**.
+   from initial setup, or open **Cluster › Join cluster**.
 3. Paste the token. If this server was already configured, explicitly confirm
    replacing its identity and shared settings. Its existing history is backed
    up and is not merged into the cluster. An optional database URL override
@@ -763,6 +876,35 @@ recipient could have read. Revocation alone does not contain that exposure.
 The `ether cluster init`, `token` and `join` commands remain available for
 scripted deployments; the web flow performs their operations automatically.
 
+### Transcode offload and internal certificates
+
+Full-server nodes can optionally offload hardware video transcodes to another
+node in the cluster when **Accept remote transcodes** is enabled on at least one
+node. While the switch is off on every node, Ether does not create an internal
+certificate authority, bind a private listener, or advertise an internal
+address.
+
+Once at least one node enables remote transcodes, Ether creates a cluster
+certificate authority (`cluster_private_ca`) in PostgreSQL, sealed with the
+cluster credential key (`ETHER_CREDENTIAL_KEY`), and issues 12-hour mutual-TLS
+leaf certificates verified against live PostgreSQL node membership. The CA
+certificate lasts 90 days and renews automatically with dual-root rollover when
+fewer than 30 days remain. Rotating the cluster credential key rotates the CA
+immediately and invalidates previously issued leaf certificates. Because the CA
+key is sealed by the cluster credential key stored in PostgreSQL, any compromise
+of PostgreSQL together with the credential key (including a leaked join token)
+allows an attacker to impersonate a cluster node until both the database
+password and credential key are rotated. Operators who require an external CA
+private key kept outside PostgreSQL can configure an explicit deployment file
+via `ETHER_DEPLOYMENT_FILE`.
+
+Each node binds its private mTLS listener only to its chosen private IP address
+(honoring `server.bindAddress`) and never on wildcard interfaces. If a node's
+public listener is bound to loopback (`127.0.0.1` or `::1`), set an explicit
+`server.internalAddress` before enabling remote transcodes. In containers or
+firewalled networks, set `server.privatePort` (or `ETHER_PRIVATE_PORT`) to pin
+the private listener port instead of using an ephemeral port.
+
 ### Manage nodes
 
 **Manage this node** changes its relative provider capacity weight and pauses
@@ -785,7 +927,7 @@ Almost everything is shared: providers, indexers, metadata keys, policies,
 viewers, the server identity and plex.tv sign-in, the update channel. Change
 it on any node and the others follow within 30 seconds.
 
-Each node keeps its own port and listen address, log level, cache location
+Each node keeps its own port, private offload port (`server.privatePort` / `ETHER_PRIVATE_PORT`) and listen address, log level, cache location
 and size, transcoding hardware, ffmpeg paths and transcode limit, public
 port/host and UPnP for its port forward, custom certificate file paths, the
 database URL and its node weight. Edit these on that node's own pages (or in
@@ -809,21 +951,45 @@ debrid file is a per-node setting and is not divided: it only changes how
 quickly a single stream fills. Indexer daily limits are counted in the shared
 database, so together the nodes never exceed an indexer's quota.
 
-To give a node a larger share, raise its **Node weight** in **Cluster › Manage
-this node** or on that node's *General* page (`server.clusterWeight` in its `config.json`). A node at `2`
+To give a node a larger share, raise its **Node weight** on that node's **General** page (`server.clusterWeight` in its `config.json`). A node at `2`
 gets twice the share of a node at the default of `1`. Weights are listed on
 the Cluster page.
 
 ### Using PostgreSQL on one machine
 
-In **Maintenance › Database**, check the current database and choose **Move to
-PostgreSQL** to move a SQLite installation. Provide an empty database on
-PostgreSQL 14 or later and test the connection. Once playback is idle, Ether
-makes a backup, stops background work, copies and checks the data, and
-restarts on PostgreSQL. It keeps the original SQLite file and the backup. If
+**Choosing it during setup.** The setup wizard's **Database** step comes
+right after the owner account. **Built-in (recommended)** keeps the SQLite
+database in the data folder and needs nothing else. Choose **PostgreSQL** if
+you expect a very large library or plan a cluster later. Enter the same
+connection details as for a cluster (host, port, database, user, password and
+encryption) and choose **Test connection**. The test checks the version
+(PostgreSQL 14 or later), that the schema is empty, and that the user can
+create tables and use `pg_trgm`. **Move to PostgreSQL** then runs the same
+move as below, and the SQLite file stays in the data folder. Ether copies the
+owner account and the choices made so far, restarts on PostgreSQL within
+seconds, and the wizard continues where it was. If the switch fails, Ether
+stays on SQLite and the step says what to fix. A server started with
+`ETHER_DATABASE_URL` shows that database as set by the environment and has
+nothing to choose. After setup, use **Maintenance › Database** instead.
+
+**Moving later.** In **Maintenance › Database**, check the current database
+and choose **Move to PostgreSQL** to move a SQLite installation. Provide an empty database on
+PostgreSQL 14 or later and test the connection. Ether copies and checks the
+data while it keeps working, and switches to PostgreSQL at the end; apps wait
+a few seconds for that. After an update of Ether, the move is available once
+the update has finished. If
 the move fails before Ether is ready, Ether resumes on SQLite and shows where
 the move stopped. Use a fresh empty destination if the failed attempt already
 prepared its schema.
+
+**The way back.** The move leaves your SQLite database in the data folder
+(`ether.db`), complete up to the switch, and Ether doesn't touch it again. To
+return to it, stop Ether, set `"database": {"driver": "sqlite"}` in
+`config.json` and start Ether. If you have set `ETHER_DATABASE_URL` meanwhile,
+remove it, because it wins over the file. What was saved on PostgreSQL since
+the switch is not in the old database. Once you are sure that you stay on PostgreSQL, you can delete
+`ether.db` and, if they are there, `ether.db-wal` and `ether.db-shm`, to free
+the space.
 
 Deployments can use `ETHER_DATABASE_URL` to open PostgreSQL directly and
 `ETHER_DATABASE_MODE=standalone` to run without cluster membership. Set
@@ -843,15 +1009,15 @@ before redirecting clients.
 Scheduled backups run on whichever node leads and are saved on that node.
 The backup list on any node shows every node's backups and which node holds
 each one; download a backup from the node that holds it. To keep them in one
-place, set a **Shared backup folder** on *Backups & import*: a folder every
+place, set a **Shared backup folder** under **Maintenance › Backups**: a folder every
 node reaches at the same path, such as a network share.
 
 Listing, creating, and downloading snapshots and changing their schedule
-require the owner account after setup is complete. In **Backups & import › Backups**, enter
+require the owner account after setup is complete. In **Maintenance › Backups**, enter
 a password of at least 12 characters before downloading. Downloads use the
 encrypted `.etherbackup` format. Ether does not store the password.
 
-Restore from **Backups & import**: choose **Restore** on a snapshot, or
+Restore from **Maintenance › Backups**: choose **Restore** on a snapshot, or
 upload a downloaded file with the same password. Ether first checks the
 backup (password, checksums, database) into `<data directory>/restored-<timestamp>`
 and shows what will change and who is watching. On a standalone server,
@@ -1089,7 +1255,7 @@ chose.
 | Message or log line | Cause and fix |
 | :--- | :--- |
 | `listen tcp :32400: bind: address already in use` | Another server (usually Plex Media Server) is already listening on port `32400`. Set `ETHER_PORT=32450` (or `server.port` in `config.json`) and open `http://localhost:32450/ether/`. |
-| `Another server on this computer is using port 8096; Ether still works at http://...:32400/jellyfin` | Existing Jellyfin server holds port `8096`. Connect Jellyfin clients to the `/jellyfin` path on Ether's main port, or pick a free port for Jellyfin under **Server › General › How apps connect**. |
+| `Another server on this computer is using port 8096; Ether still works at http://...:32400/jellyfin` | Existing Jellyfin server holds port `8096`. Connect Jellyfin clients to the `/jellyfin` path on Ether's main port, or pick a free port for Jellyfin under **General › How apps connect**. |
 | `Host not found (DNS lookup failed). Check the hostname.` | The Usenet provider or indexer hostname could not be resolved by this machine's DNS resolver. Check the hostname for typos in **Sources › Usenet** or **Sources › Indexers**, or check container DNS settings. |
 | `Connection refused. Check the host and port.` / `TLS connection failed. Check the port and TLS setting.` | The provider host is reachable, but the port or TLS toggle does not match the provider's NNTP endpoint (typically `563` or `443` with TLS on, `119` with TLS off). |
 | `Login rejected. Check the username and password.` (NNTP `481` / `502`) | The Usenet provider rejected the credentials or account state. Verify the username and password in **Sources › Usenet** and confirm the subscription is active. |

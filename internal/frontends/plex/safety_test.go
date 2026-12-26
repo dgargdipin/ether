@@ -71,7 +71,10 @@ func TestRestrictedAbsoluteArtworkRequiresVisibleTitle(t *testing.T) {
 	}
 }
 
-type keywordPolicy struct{ blocked string }
+type keywordPolicy struct {
+	testListingDefaults
+	blocked string
+}
 
 func (keywordPolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized
@@ -87,6 +90,13 @@ func (p keywordPolicy) Allowed(u *core.User, t *core.Title) bool {
 		}
 	}
 	return true
+}
+
+func (p keywordPolicy) BrowseBlocks(u *core.User) ([]string, []string) {
+	if u != nil && !u.IsOwner {
+		return nil, []string{p.blocked}
+	}
+	return nil, nil
 }
 
 // Seasons and episodes do not carry the show's keywords, so a show blocked

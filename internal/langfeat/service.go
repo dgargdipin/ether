@@ -116,16 +116,6 @@ func New(o Options) *Service {
 	return s
 }
 
-// ResetGates drops the short-lived copy of Gates. Tests use it after a save.
-func (s *Service) ResetGates() {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	s.gatesAt = time.Time{}
-	s.mu.Unlock()
-}
-
 func (s *Service) gates() Gates {
 	s.mu.Lock()
 	defer s.mu.Unlock()

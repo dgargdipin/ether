@@ -779,6 +779,7 @@ func (cr *chunkRun) resetFMP4Init(r *run) {
 	cr.vBad = false
 	if r != nil && (r.edits == nil || !r.edits.published) {
 		r.edits = nil
+		r.hevcInBand = hevcInBandTrack{}
 	}
 }
 
@@ -1340,6 +1341,27 @@ type chunkSeg struct {
 	alias int
 }
 
+// The first encoded run can publish a complete init before a media cut.
+func (s *Session) publishVelaInit(r *run, cr *chunkRun) {
+	if s.velaOpening == nil || cr.container != ContainerFMP4 || r.seq != 1 || r.spec.InBandHeaders ||
+		r.spec.Decision.VideoCopy || cr.needReinit || cr.reinitDone || cr.fmp4Read ||
+		!fmp4InitFileComplete(cr.fmp4InitPath(r)) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cur != r || !s.canPollLocked(r) || s.initFileLocked(r.track) != "" {
+		return
+	}
+	if err := s.noteInitLocked(r, r.track); err != nil {
+		return // the normal collector retries with the first media fragment
+	}
+	if s.initFileLocked(r.track) != "" {
+		cr.reinitDone = true
+		s.broadcastLocked()
+	}
+}
+
 // collectChunks takes the chunks a chunked run listed since the last poll,
 // regroups them into the plan's segments and publishes the finished ones.
 func (s *Session) collectChunks(r *run, exited bool) {
@@ -1362,6 +1384,7 @@ func (s *Session) collectChunks(r *run, exited bool) {
 	var outs []slotOut
 	p, err := r.readPlaylist(filepath.Join(r.spec.Dir, r.spec.Playlist), exited)
 	s.collectTextSubtitles(r)
+	s.publishVelaInit(r, cr)
 	if err == nil {
 		for ; cr.next < len(p.entries); cr.next++ {
 			e := p.entries[cr.next]
@@ -1611,8 +1634,13 @@ func (s *Session) collectChunks(r *run, exited bool) {
 				s.mkvSources[dst] = mkvSource(r)
 			}
 		}
-		if sg.alias < 0 && !done[n] {
-			s.noteFirstFragmentLocked(r, t, n, dst)
+		if !done[n] {
+			if sg.alias < 0 {
+				delete(s.velaAliases, [2]int{t, n})
+				s.noteFirstFragmentLocked(r, t, n, dst)
+			} else {
+				s.noteVelaAliasLocked(t, n)
+			}
 		}
 		done[n] = true
 		r.produced++

@@ -16,6 +16,7 @@ const OPEN_OVERLAY_SELECTOR =
  */
 export function BulkBar({
   count,
+  countLabel,
   busy = false,
   label,
   leading,
@@ -25,6 +26,8 @@ export function BulkBar({
   children,
 }: {
   count: number;
+  /** Optional formatted selection summary overriding the default "{count} selected" label. */
+  countLabel?: string;
   busy?: boolean;
   label: string;
   /** Optional control shown next to the selection count before the divider (e.g. Select all matches). */
@@ -59,7 +62,9 @@ export function BulkBar({
       )}
     >
       <span role="status" className="px-2 text-sm font-semibold tabular-nums">
-        {busy ? t("Saving…") : t("{count} selected", { count: formatNumber(count) })}
+        {busy
+          ? t("Saving…")
+          : (countLabel ?? t("{count} selected", { count: formatNumber(count) }))}
       </span>
       {leading}
       <span className="mx-1 hidden h-5 w-px bg-border sm:block" aria-hidden />
@@ -80,7 +85,7 @@ export function BulkBar({
   if (!floating) return bar;
   if (overlay) return createPortal(bar, overlay);
   return (
-    <div className="pointer-events-none fixed inset-x-3 bottom-3 z-40 flex justify-center">
+    <div className="pointer-events-none fixed inset-x-3 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-40 flex justify-center lg:bottom-3">
       {bar}
     </div>
   );

@@ -11,8 +11,7 @@ section headings. When a hand-written draft already exists for the tag, the
 train appends the covered bullets under a final “Also in this beta” section.
 If there are no bullets for the release, it uses recent merge subjects.
 
-The coordinator schedules this command on mac-studio about every eight hours,
-using the Play gate's JSON file:
+This command runs on a schedule, about every eight hours, using the Play gate's JSON file:
 
 ```sh
 go run ./scripts/beta-train --play-gate /path/to/play-result.json

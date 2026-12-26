@@ -49,7 +49,7 @@ type LocalPersonalItem struct {
 }
 
 // LocalPersonal supplies stored folder-tree browsing and detail projection for
-// personal items inside core.LibraryLocalFolders libraries. Implementations
+// personal items inside folder-sourced libraries. Implementations
 // must read SQLite rows only and never walk the filesystem or run ffprobe on a
 // client request path.
 type LocalPersonal interface {
@@ -75,7 +75,7 @@ func (s *Service) localPersonalLibraryAllowed(ctx context.Context, v *core.User,
 		return false
 	}
 	lib, err := s.d.PluginLibraries.Library(ctx, libID)
-	if err != nil || lib.Hidden || lib.Source != core.LibraryLocalFolders {
+	if err != nil || lib.Hidden || !lib.HasFolderSources() {
 		return false
 	}
 	_, _, published := s.publishedLibrary(ctx, lib)
@@ -97,7 +97,7 @@ func (s *Service) localPersonalItemAllowed(ctx context.Context, v *core.User, it
 	if !allowedLib {
 		return false
 	}
-	return TitleAllowed(s.d.Visibility.Policy, v, &item.Title)
+	return TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &item.Title)
 }
 
 func (s *Service) localPersonalItem(ctx context.Context, v *core.User, key core.RatingKey) (LocalPersonalItem, error) {
@@ -190,7 +190,7 @@ func (s *Service) localPersonalChildren(ctx context.Context, v *core.User, key c
 			return core.Page{}, core.ErrNotFound
 		}
 	} else {
-		lib = core.Library{ID: item.Title.LibraryID, Source: core.LibraryLocalFolders}
+		lib = core.Library{ID: item.Title.LibraryID, Source: core.LibraryCatalog}
 	}
 	return s.pageAndFilterPersonal(ctx, v, lib, key, q)
 }
@@ -204,7 +204,7 @@ func (s *Service) localPersonalAncestors(ctx context.Context, v *core.User, key 
 		return nil, err
 	}
 	for i := range items {
-		if !TitleAllowed(s.d.Visibility.Policy, v, &items[i]) {
+		if !TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &items[i]) {
 			return nil, core.ErrNotFound
 		}
 	}
@@ -263,6 +263,23 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 	if s.d.LocalPersonal == nil {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 	}
+	if core.ExactListingTotal(ctx) {
+		// Personal projections have no catalogue metadata beyond their type,
+		// name, identity and runtime. Constant predicates reject a whole kind.
+		check := q
+		check.Level = ""
+		check.Filter.Query, check.Filter.TitleFilters, check.Filter.ExcludeKeys = "", nil, nil
+		check.Filter.MinRuntime, check.Filter.MaxRuntime, check.Filter.ExcludeRuntimes = 0, 0, nil
+		for _, title := range []core.Title{
+			{Type: core.TypeShow, KindLevel: "folder", MBItemType: "Folder", MediaRole: core.MediaRoleCollection, MediaClass: core.MediaClassVideo},
+			{Type: core.TypeMovie, KindLevel: "video", MBItemType: "Video", MediaRole: core.MediaRoleItem, MediaClass: core.MediaClassVideo},
+		} {
+			if !matchesStaticItemQuery(title, check) {
+				q.ExcludedTypes = append(slices.Clone(q.ExcludedTypes), core.MediaType(title.KindLevel))
+			}
+		}
+		return s.d.LocalPersonal.BrowseFolder(ctx, v, lib, folderKey, q)
+	}
 	needsPostFilter := (q.Watched != nil && (!personalPassThroughSort(q.Sort) || q.AdjacentTo != 0 || q.StartAt != 0)) || q.Favorite != nil ||
 		((q.AdjacentTo != 0 || q.StartAt != 0) && !personalPassThroughSort(q.Sort)) ||
 		(!personalPassThroughSort(q.Sort) && q.Sort != core.SortTitle && q.Sort != core.SortAdded) ||
@@ -289,7 +306,7 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 		}
 		kept := page.Items[:0]
 		for i := range page.Items {
-			if TitleAllowed(s.d.Visibility.Policy, v, &page.Items[i]) {
+			if TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &page.Items[i]) {
 				kept = append(kept, page.Items[i])
 			}
 		}
@@ -297,6 +314,9 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 			page.Items = kept
 			return page, nil
 		}
+	}
+	if q.SeekOnly {
+		return core.Page{}, core.ErrLibraryPageUnavailable
 	}
 	batch := q
 	batch.PersonalRankSort = false
@@ -332,7 +352,7 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 			return core.Page{}, err
 		}
 		for _, item := range page.Items {
-			if !TitleAllowed(s.d.Visibility.Policy, v, &item) {
+			if !TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &item) {
 				continue
 			}
 			ok, err := s.matchesUserQuery(ctx, v, item, check)
@@ -370,11 +390,18 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 }
 
 func (s *Service) localPersonalLibraryItems(ctx context.Context, v *core.User, device core.Device, viewID string, lib core.Library, q frontend.ItemQuery) (core.Page, bool, error) {
-	if lib.Source != core.LibraryLocalFolders || shouldSkipLocalPersonalMerge(ctx) || isCrossLibraryBrowse(ctx) {
+	if !lib.HasFolderSources() || shouldSkipLocalPersonalMerge(ctx) || isCrossLibraryBrowse(ctx) {
 		return core.Page{}, false, nil
 	}
 	if q.CollectionKey != 0 || wantsCataloguePerson(q.Filter) {
 		return core.Page{}, false, nil
+	}
+	if lib.MediaType == core.TypeHomeVideo {
+		if q.CatalogueOnly {
+			return core.Page{}, false, nil
+		}
+		page, err := s.pageAndFilterPersonal(ctx, v, lib, 0, q)
+		return page, true, err
 	}
 	if strings.EqualFold(q.Level, "folder") || strings.EqualFold(q.Level, "video") {
 		if q.CatalogueOnly {
@@ -401,17 +428,22 @@ func (s *Service) localPersonalLibraryItems(ctx context.Context, v *core.User, d
 	if s.d.LocalPersonal == nil {
 		return core.Page{}, false, nil
 	}
-	if indexed, ok := s.d.LocalPersonal.(interface {
-		BrowseMixedTitleRank(context.Context, *core.User, core.Library, frontend.ItemQuery) (core.Page, bool, error)
-	}); ok {
-		ranked := q
-		ranked.CatalogueOnly = !includePersonalInMixed
-		if page, handled, err := indexed.BrowseMixedTitleRank(ctx, v, lib, ranked); handled || err != nil {
-			return page, handled, err
+	if lib.FolderOnly() {
+		if indexed, ok := s.d.LocalPersonal.(interface {
+			BrowseMixedTitleRank(context.Context, *core.User, core.Library, frontend.ItemQuery) (core.Page, bool, error)
+		}); ok {
+			ranked := q
+			ranked.CatalogueOnly = !includePersonalInMixed
+			if page, handled, err := indexed.BrowseMixedTitleRank(ctx, v, lib, ranked); handled || err != nil {
+				return page, handled, err
+			}
 		}
 	}
 	if !includePersonalInMixed {
 		return core.Page{}, false, nil
+	}
+	if q.SeekOnly {
+		return core.Page{}, true, core.ErrLibraryPageUnavailable
 	}
 	catQ := q
 	catQ.UnservedTypes = slices.DeleteFunc(slices.Clone(q.UnservedTypes), func(kind string) bool {

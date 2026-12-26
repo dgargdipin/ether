@@ -2,11 +2,88 @@ package playback
 
 import (
 	"context"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestPausedOpenAtResumeDoesNotFailOnClose(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reports    []string
+		bytes      int64
+		media      bool
+		pausedOpen bool
+		failure    string
+	}{
+		{name: "paused tab", bytes: 34 << 20, pausedOpen: true, reports: []string{"buffering", "paused", "paused", "stopped"}},
+		{name: "buffering without picture", bytes: 1024, reports: []string{"buffering"}, failure: core.AppStoppedWaiting},
+		{name: "stopped after delivery without a playing report", bytes: 30 << 20, media: true, reports: []string{"buffering", "stopped"}},
+		{name: "stopped after a large header read", bytes: 5 << 20, reports: []string{"buffering", "stopped"}, failure: core.AppStoppedWaiting},
+		{name: "resume then stall", reports: []string{"paused", "buffering", "stopped"}, failure: core.AppStoppedWaiting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Hour)}, []string{"A"})
+			ps := h.prepare(owner, movieKey, "plex-web")
+			s := h.m.lookup(ps.ID)
+			h.m.NotePlayRequest(ps.ID, h.clock.Now())
+			s.mediaBytes.Store(tc.bytes)
+			if tc.media {
+				s.noteStartupMedia(s.current(), h.clock.Now())
+			}
+			for _, state := range tc.reports {
+				h.clock.Advance(time.Second)
+				h.m.PlaybackSessionProgress(ps.ID, 44*time.Minute, state)
+			}
+			h.m.Stop(ps.ID)
+			exp := s.snapshot(h.clock.Now()).Experience
+			if exp == nil || exp.Pictured || exp.PausedOpen != tc.pausedOpen || exp.StartFailure != tc.failure {
+				t.Fatalf("experience %+v, want no picture and failure %q", exp, tc.failure)
+			}
+		})
+	}
+}
+
+func TestStartupDeliveryUsesWrittenSourceOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		start, length       int64
+		pictured, delivered bool
+	}{
+		{name: "large opening header", length: 128 << 10},
+		{name: "tail index", start: 240 << 10, length: 16 << 10},
+		{name: "first media byte", start: 128<<10 - 1, length: 2, delivered: true},
+		{name: "short playback with a picture", length: 1024, pictured: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, []*fakeRelease{mkv("A", 256<<10, time.Hour)}, []string{"A"})
+			ps := h.prepare(owner, movieKey, "plex-web")
+			s := h.m.lookup(ps.ID)
+			g := s.current()
+			g.mu.Lock()
+			g.info.StartupMedia = core.MediaByteSpan{Start: 128 << 10, End: 240 << 10}
+			g.info.Estimated = false
+			g.mu.Unlock()
+
+			h.m.NotePlayRequest(ps.ID, h.clock.Now())
+			if err := h.m.streamClientRange(t.Context(), io.Discard, s, g, tc.start, tc.length, false, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pictured {
+				h.m.PlaybackSessionProgress(ps.ID, time.Second, "playing")
+			}
+			h.m.NotePlayerFailure(ps.ID)
+			snap := s.snapshot(h.clock.Now())
+			if snap.StartupMediaDelivered() != tc.delivered || snap.Experience == nil ||
+				snap.Experience.Pictured != tc.pictured ||
+				(snap.Experience.StartFailure != "") != (!tc.delivered && !tc.pictured) {
+				t.Fatalf("startup delivery %v, experience %+v", snap.StartupMediaDelivered(), snap.Experience)
+			}
+		})
+	}
+}
 
 // TestExperienceAccountsStartAndBufferingFromTimelines pins the start-time
 // and buffering accounting Activity › Experience reports: Plex from its
@@ -112,5 +189,148 @@ func TestPlexStartTimeExcludesPrePicturePauses(t *testing.T) {
 	got := e.snapshot(picture)
 	if !got.Pictured || got.PicturedAt != picture || got.StartTime != 5*time.Second || got.BufferEvents != 0 {
 		t.Fatalf("start experience = %+v", got)
+	}
+}
+
+func TestPlexStartTimeDatesFirstPictureFromPlaybackAdvance(t *testing.T) {
+	request := time.Unix(100, 0)
+	const sec = time.Second
+	const resume = 44 * time.Minute
+	type report struct {
+		at, pos time.Duration
+		state   string
+	}
+	for _, tc := range []struct {
+		name          string
+		offset        time.Duration
+		before        []report
+		elapsed, pos  time.Duration
+		picture, wait time.Duration
+		paused        time.Duration
+	}{
+		{name: "Plex Web report after nine seconds of playback", elapsed: 15240 * time.Millisecond, pos: 9 * sec, picture: 6240 * time.Millisecond, wait: 6240 * time.Millisecond},
+		{name: "resume", offset: resume, elapsed: 15 * sec, pos: resume + 9*sec, picture: 6 * sec, wait: 6 * sec},
+		{name: "first picture at the resume position", offset: resume, elapsed: 15 * sec, pos: resume, picture: 15 * sec, wait: 15 * sec},
+		{name: "reset below the resume position", offset: resume, elapsed: 15 * sec, pos: 9 * sec, picture: 15 * sec, wait: 15 * sec},
+		{name: "seek exceeds wall time and slack", elapsed: 15 * sec, pos: 17*sec + time.Millisecond, picture: 15 * sec, wait: 15 * sec},
+		{name: "position within slack cannot predate the request", elapsed: 15 * sec, pos: 17 * sec},
+		{name: "silence exceeds the evidence window", elapsed: stallMaxInterval + sec, pos: 9 * sec, picture: stallMaxInterval + sec, wait: stallMaxInterval + sec},
+		{name: "advance after buffering", before: []report{{4 * sec, 0, "buffering"}}, elapsed: 15 * sec, pos: 9 * sec, picture: 6 * sec, wait: 6 * sec},
+		{name: "advance cannot cross a buffering report", before: []report{{10 * sec, 0, "buffering"}}, elapsed: 15 * sec, pos: 9 * sec, picture: 15 * sec, wait: 15 * sec},
+		{name: "seek before playing", before: []report{{5 * sec, 4 * sec, "buffering"}}, elapsed: 15 * sec, pos: 9 * sec, picture: 15 * sec, wait: 15 * sec},
+		{name: "seek then reset before playing", before: []report{{4 * sec, 3 * sec, "buffering"}, {5 * sec, 0, "buffering"}}, elapsed: 15 * sec, pos: 9 * sec, picture: 15 * sec, wait: 15 * sec},
+		{name: "open pause ends at inferred picture", before: []report{{2 * sec, 0, "paused"}}, elapsed: 15 * sec, pos: 9 * sec, picture: 6 * sec, wait: 2 * sec, paused: 4 * sec},
+		{name: "closed pause stays excluded once", before: []report{{2 * sec, 0, "paused"}, {5 * sec, 0, "buffering"}}, elapsed: 15 * sec, pos: 9 * sec, picture: 6 * sec, wait: 3 * sec, paused: 3 * sec},
+		{name: "report before recorded request", before: []report{{-sec, 0, "playing"}}, elapsed: 15 * sec, pos: 9 * sec, picture: 6 * sec, wait: 6 * sec},
+		{name: "unknown origin", offset: -1, elapsed: 15 * sec, pos: 9 * sec, picture: 15 * sec, wait: 15 * sec},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var e experienceState
+			e.noteRequest(request)
+			e.notePlexStartOffset(tc.offset)
+			for _, r := range tc.before {
+				e.observe(request.Add(r.at), true, r.pos, r.state)
+			}
+			now := request.Add(tc.elapsed)
+			e.observe(now, true, tc.pos, "playing")
+			got := e.snapshot(now)
+			if !got.Pictured || !got.PicturedAt.Equal(request.Add(tc.picture)) ||
+				got.StartTime != tc.wait || got.StartPaused != tc.paused || got.BufferEvents != 0 || got.Buffering != 0 || got.PausedOpen {
+				t.Fatalf("experience = %+v, want picture at %v with startup %v and pause %v", got, request.Add(tc.picture), tc.wait, tc.paused)
+			}
+		})
+	}
+}
+
+func TestPlexPlayingWithoutRequestKeepsReportTime(t *testing.T) {
+	now := time.Unix(100, 0)
+	var e experienceState
+	e.notePlexStartOffset(0)
+	e.observe(now, true, 9*time.Second, "playing")
+	got := e.snapshot(now)
+	if !got.Pictured || !got.PicturedAt.Equal(now) || got.StartTime != -1 {
+		t.Fatalf("experience = %+v, want picture at the report with no start duration", got)
+	}
+}
+
+func TestPlexEncoderOffsetChangeBeforePlayingDisablesBackdating(t *testing.T) {
+	request := time.Unix(100, 0)
+	var e experienceState
+	e.noteRequest(request)
+	e.notePlexStartOffset(0)
+	e.notePlexStartOffset(4 * time.Second)
+	now := request.Add(15 * time.Second)
+	e.observe(now, true, 9*time.Second, "playing")
+	got := e.snapshot(now)
+	if !got.Pictured || !got.PicturedAt.Equal(now) || got.StartTime != 15*time.Second {
+		t.Fatalf("experience = %+v, want picture at the report after a change of offset", got)
+	}
+}
+
+func TestStartupStallRequiresPlayingReportsAtTheStartingPosition(t *testing.T) {
+	at := time.Unix(1000, 0)
+	var e experienceState
+	e.observe(at, true, 0, "playing")
+	if e.snapshot(at.Add(time.Second)).StartupStalled || e.snapshot(at.Add(10*time.Second)).StartupStalled {
+		t.Fatal("elapsed wall time without playing reports marked a stall")
+	}
+	for i := 1; i <= 3; i++ {
+		e.observe(at.Add(time.Duration(i)*time.Second), true, 0, "playing")
+	}
+	if !e.snapshot(at.Add(3 * time.Second)).StartupStalled {
+		t.Fatal("three seconds of playing reports at the start did not mark a stall")
+	}
+	var advancing experienceState
+	advancing.observe(at, true, 10*time.Minute, "playing")
+	advancing.observe(at.Add(time.Second), true, 10*time.Minute+time.Second, "playing")
+	advancing.observe(at.Add(5*time.Second), true, 10*time.Minute+time.Second, "playing")
+	if advancing.snapshot(at.Add(5 * time.Second)).StartupStalled {
+		t.Fatal("a play that had advanced was marked as a startup stall")
+	}
+}
+
+// A position-only client (Jellyfin, Emby, Silo) paused before its first
+// picture, for example an iPhone app sent to the background while loading,
+// sits paused for half an hour and then plays. The pause is the viewer's:
+// the start is the seconds spent loading, not a 33-minute start.
+func TestPositionStartTimeExcludesPrePicturePauses(t *testing.T) {
+	request := time.Unix(100, 0)
+	var e experienceState
+	e.noteRequest(request)
+	e.observe(request.Add(2*time.Second), false, 0, "playing")
+	e.observe(request.Add(5*time.Second), false, 0, "paused")
+	e.observe(request.Add(30*time.Minute), false, 0, "paused")
+	e.observe(request.Add(33*time.Minute), false, 0, "playing")
+	report := request.Add(33*time.Minute + 10*time.Second)
+	e.observe(report, false, 8*time.Second, "playing")
+	got := e.snapshot(report)
+	if !got.Pictured || got.PicturedAt != request.Add(33*time.Minute+2*time.Second) || got.StartTime != 7*time.Second {
+		t.Fatalf("start experience = %+v, want a 7 s start", got)
+	}
+}
+
+// A viewer stops a start before any picture and presses Play again on the
+// same title: the session is reused, but the start counts from the new Play.
+func TestNewPlayOnReusedSessionMeasuresItsOwnStart(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Hour)}, []string{"A"})
+	first := h.prepare(owner, movieKey, "plex-tv")
+	h.clock.Advance(time.Second)
+	h.m.PlaybackProgress(owner.ID, "plex-tv", movieKey, 0, "buffering")
+	h.clock.Advance(20 * time.Second)
+	h.m.PlaybackProgress(owner.ID, "plex-tv", movieKey, 0, "stopped")
+	h.clock.Advance(30 * time.Second)
+	replay := h.clock.Now()
+	second := h.prepare(owner, movieKey, "plex-tv")
+	if second.ID != first.ID {
+		t.Fatalf("new Play opened session %s, want the stopped session %s reused", second.ID, first.ID)
+	}
+	h.clock.Advance(3 * time.Second)
+	h.m.PlaybackProgress(owner.ID, "plex-tv", movieKey, 0, "playing")
+	ps, ok := h.m.Session(second.ID)
+	if !ok || ps.Experience == nil {
+		t.Fatal("session has no experience")
+	}
+	if e := ps.Experience; !e.Pictured || e.StartTime != 3*time.Second || !e.RequestedAt.Equal(replay) || !e.NewPlayAt.Equal(replay) {
+		t.Fatalf("start experience = %+v, want 3 s from the new Play at %v", e, replay)
 	}
 }

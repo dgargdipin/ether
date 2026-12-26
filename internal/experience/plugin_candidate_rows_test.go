@@ -1,12 +1,91 @@
 package experience
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+type batchedFacetShelfLibraries struct {
+	lastViewedShelfPluginLibs
+	buckets    []frontend.FacetBucket
+	emptyGenre string
+	batches    [][]frontend.ItemQuery
+}
+
+func (f *batchedFacetShelfLibraries) FacetBuckets(context.Context, core.Library, string) ([]frontend.FacetBucket, error) {
+	return f.buckets, nil
+}
+
+func (f *batchedFacetShelfLibraries) BrowseBatch(_ context.Context, lib core.Library, queries []frontend.ItemQuery) ([]PluginBrowsePage, error) {
+	f.batches = append(f.batches, queries)
+	pages := make([]PluginBrowsePage, len(queries))
+	for i, query := range queries {
+		if slices.Contains(query.Filter.Facets["genres"], f.emptyGenre) {
+			continue
+		}
+		pages[i].Items = []core.Title{{Key: core.PluginKey(int64(i + 1)), LibraryID: lib.ID, Type: core.TypeMovie}}
+	}
+	return pages, nil
+}
+
+func TestAutomaticPluginRowsShareOneBoundedBrowseBatch(t *testing.T) {
+	lib := core.Library{ID: 88, Source: core.LibraryPlugin, PluginID: "test", KindKey: "movie", MediaType: core.TypeMovie}
+	facets := []frontend.ViewFacet{{ID: "genres", Type: "strings"}, {ID: "cast", Type: "people"}, {ID: "tags", Type: "strings"}}
+	plug := &batchedFacetShelfLibraries{lastViewedShelfPluginLibs: lastViewedShelfPluginLibs{
+		fakePluginLibraries: fakePluginLibraries{libs: []core.Library{lib}},
+		pres:                PluginPresentation{Media: core.MediaClassVideo, Facets: facets},
+	}}
+	for i := range 18 {
+		id := fmt.Sprintf("bucket-%02d", i)
+		plug.buckets = append(plug.buckets, frontend.FacetBucket{ID: id, Label: id, Count: 100})
+	}
+	svc, _ := peopleFixture()
+	svc.d.PluginLibraries = plug
+	svc.d.State = nil
+	svc.d.LibraryPresentation = func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+		return mt, "movies", true
+	}
+
+	at := time.Date(2026, time.December, 15, 12, 0, 0, 0, time.Local)
+	ctx := context.WithValue(t.Context(), pluginRowsTimeKey{}, at)
+	day := at.Format("2006-01-02")
+	plug.emptyGenre = dailyFacetPool(plug.buckets, lib.ID, "genres", day, pluginFacetPoolSize)[0].ID
+	rows, err := svc.PluginLibraryCandidateRows(ctx, &core.Viewer{ID: 1, IsOwner: true}, "88", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plug.batches) != 1 || len(plug.batches[0]) != 2+2*pluginFacetProbes {
+		t.Fatalf("expected standard shelves and both facet pools in one bounded batch, got %v", plug.batches)
+	}
+	wantIDs := []string{"plugin:88:released", "plugin:88:added"}
+	for _, field := range []string{"genres", "tags"} {
+		pool := dailyFacetPool(plug.buckets, lib.ID, field, day, pluginFacetPoolSize)
+		added := 0
+		for _, bucket := range pool[:pluginFacetProbes] {
+			if field == "genres" && bucket.ID == plug.emptyGenre {
+				continue
+			}
+			wantIDs = append(wantIDs, "plugin:88:facet:"+field+":"+bucket.ID)
+			added++
+			if added == pluginFacetShelves {
+				break
+			}
+		}
+	}
+	gotIDs := make([]string, len(rows))
+	for i, row := range rows {
+		gotIDs[i] = row.ID
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("shelf IDs = %v, want %v", gotIDs, wantIDs)
+	}
+}
 
 func TestDailyFacetPoolRotatesWithoutAlphabeticalTies(t *testing.T) {
 	buckets := make([]frontend.FacetBucket, 0, 31)

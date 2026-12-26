@@ -21,21 +21,25 @@ func (i *instance) mutate(w http.ResponseWriter, r *http.Request, kind string) {
 		i.catchUpPlayed(w, r, v, r.PathValue("itemId"))
 		return
 	}
+	if kind == "favorite" && i.mutateChannelFavorite(w, r, v, r.Method == http.MethodPost) {
+		return
+	}
 	if i.host.Experience == nil {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
+	key, err := i.resolveItemKey(r, v, r.PathValue("itemId"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	ctx := frontend.WithWatchOrigin(i.identityContext(r), frontend.WatchOrigin{Surface: i.protocol, ClientID: device(r).ID})
 	switch kind {
 	case "played":
 		if r.Method == "POST" {
-			err = i.host.Experience.SetPlayed(r.Context(), v, key)
+			err = i.host.Experience.SetPlayed(ctx, v, key)
 		} else {
-			err = i.host.Experience.SetUnplayed(r.Context(), v, key)
+			err = i.host.Experience.SetUnplayed(ctx, v, key)
 		}
 	case "likes":
 		var likes *bool
@@ -54,16 +58,16 @@ func (i *instance) mutate(w http.ResponseWriter, r *http.Request, kind string) {
 				likes = &val
 			}
 		}
-		err = i.host.Experience.SetLikes(r.Context(), v, key, likes)
+		err = i.host.Experience.SetLikes(ctx, v, key, likes)
 	case "favorite":
-		err = i.host.Experience.SetFavorite(r.Context(), v, key, r.Method == "POST")
+		err = i.host.Experience.SetFavorite(ctx, v, key, r.Method == "POST")
 	}
 	if err != nil {
-		if errors.Is(err, frontend.ErrNotFound) {
-			http.NotFound(w, r)
+		if kind == "played" && key.Kind() == frontend.KindShow {
+			writeShowLookupError(w, r, err)
 			return
 		}
-		http.Error(w, "Unavailable", 503)
+		writeUserDataError(w, r, err)
 		return
 	}
 	data, err := i.host.Experience.UserData(r.Context(), v, []frontend.RatingKey{key})
@@ -149,12 +153,16 @@ func (i *instance) updateUserItemData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if body.IsFavorite != nil && i.mutateChannelFavorite(w, r, v, *body.IsFavorite) {
+		return
+	}
+
 	exp := i.host.Experience
 	if exp == nil {
 		writeUserDataError(w, r, frontend.ErrNotAvailable)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(id)
+	key, err := i.resolveItemKey(r, v, id)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -205,9 +213,36 @@ func writeUserDataError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, frontend.ErrNotFound):
 		http.NotFound(w, r)
+	case errors.Is(err, frontend.ErrForbidden):
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 	case errors.Is(err, frontend.ErrUnauthorized):
 		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 	default:
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 	}
+}
+
+func (i *instance) mutateChannelFavorite(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, favorite bool) bool {
+	wireID := r.PathValue("itemId")
+	if _, err := ids.ParseGUID(ids.Channel, wireID); err != nil {
+		return false
+	}
+	favorites, ok := i.host.LiveTV.(frontend.LiveChannelFavorites)
+	if !ok {
+		http.NotFound(w, r)
+		return true
+	}
+	ch, err := i.host.LiveTV.ResolveChannelGUID(r.Context(), v, wireID)
+	if err == nil {
+		err = favorites.SetChannelFavorite(r.Context(), v, ch.ID, favorite)
+	}
+	switch {
+	case errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrUnauthorized):
+		http.NotFound(w, r)
+	case err != nil:
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+	default:
+		jsonReply(w, map[string]any{"Key": dashedGUID(wireID), "ItemId": wireID, "IsFavorite": favorite, "Played": false, "PlayCount": 0, "PlaybackPositionTicks": 0})
+	}
+	return true
 }

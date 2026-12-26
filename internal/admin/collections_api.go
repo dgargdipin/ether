@@ -100,6 +100,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/catalog/lookup", h.handleCatalogLookup)
 	api("POST /api/catalog/external", h.handleCatalogExternal)
 	h.manualTitleRoutes(api)
+	h.mediuxRoutes(api)
 	api("POST /api/catalog/title/{key}", h.handleCatalogTitle)
 	api("POST /api/catalog/title/{key}/refresh", h.handleCatalogTitleManagement)
 	api("GET /api/catalog/title/{key}/matches", h.handleCatalogTitleManagement)
@@ -110,6 +111,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/catalog/tags", h.handleCatalogTagList)
 	api("POST /api/catalog/tags/bulk", h.handleCatalogBulkTags)
 	api("GET /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
+	api("HEAD /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("PUT /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("DELETE /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("POST /api/catalog/title/{key}/schedule", h.handleCatalogTitleSchedule)
@@ -123,6 +125,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 // collectionView is a spec plus browser-loadable artwork.
 type collectionView struct {
 	core.CollectionSpec
+	Key          string                  `json:"key,omitempty"`
 	Favorite     bool                    `json:"favorite,omitempty"`
 	ArtworkURL   string                  `json:"artworkUrl,omitempty"`
 	VisibleCount *collectionVisibleCount `json:"visibleCount,omitempty"`
@@ -149,7 +152,7 @@ func viewOf(s core.CollectionSpec) collectionView {
 		}
 		s.Sources = srcs
 	}
-	v := collectionView{CollectionSpec: s}
+	v := collectionView{CollectionSpec: s, Key: s.RatingKey}
 	if s.ID != "" {
 		stamp := ""
 		if s.LastBuiltAt != nil {
@@ -549,7 +552,7 @@ func (h *Handler) handleSavedCollectionBuild(w http.ResponseWriter, r *http.Requ
 	out := struct {
 		Items       []TitleCard `json:"items"`
 		LastBuiltAt *time.Time  `json:"lastBuiltAt,omitempty"`
-	}{Items: cardsFor(items)}
+	}{Items: h.cardsFor(r, items)}
 	if !at.IsZero() {
 		out.LastBuiltAt = &at
 	}
@@ -575,6 +578,9 @@ func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request
 	}
 	p, err := preview(ctx, spec, n)
 	if err != nil {
+		if errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
 		h.writeServiceError(w, err)
 		return
 	}
@@ -586,9 +592,9 @@ func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request
 	if took == 0 {
 		took = time.Since(started).Milliseconds()
 	}
-	out := previewResponse{Total: p.Total, MatchedTotal: p.MatchedTotal, PopularityRange: p.PopularityRange, Items: cardsFor(p.Items), Warnings: warnings, TookMs: took}
+	out := previewResponse{Total: p.Total, MatchedTotal: p.MatchedTotal, PopularityRange: p.PopularityRange, Items: h.cardsFor(r, p.Items), Warnings: warnings, TookMs: took}
 	if p.BuildItems != nil {
-		cards := cardsFor(p.BuildItems)
+		cards := h.cardsFor(r, p.BuildItems)
 		out.BuildItems = &cards
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -42,10 +43,7 @@ func TestVibeSearchFiltersInheritedPolicyAndAvailability(t *testing.T) {
 		Visibility: Visibility{
 			GetTitle: func(context.Context, core.RatingKey) (*core.Title, error) { return &core.Title{Adult: true}, nil },
 			FilterAvailable: func(_ context.Context, ts []core.Title) []core.Title {
-				if ts[0].Key == 2 {
-					return nil
-				}
-				return ts
+				return slices.DeleteFunc(slices.Clone(ts), func(title core.Title) bool { return title.Key == 2 })
 			},
 		},
 	}

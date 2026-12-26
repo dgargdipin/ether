@@ -160,6 +160,19 @@ func TestBuiltinAppsCoverConformProfilesAndCertification(t *testing.T) {
 	}
 }
 
+func TestBuiltinAppsFireTVProductAlias(t *testing.T) {
+	const product = "Plex for Amazon FireTV"
+	var matches []string
+	for _, app := range builtinApps() {
+		if slices.Contains(app.products, product) {
+			matches = append(matches, app.Protocol+":"+app.Name)
+		}
+	}
+	if want := []string{"plex:Plex for Fire TV"}; !slices.Equal(matches, want) {
+		t.Fatalf("Apps catalogue rows for %q = %v, want %v", product, matches, want)
+	}
+}
+
 // Every catalogue row must exercise a real registry matcher, including owner
 // overrides. This prevents display labels silently becoming generic clients.
 func TestBuiltinDevicesMatchRuntimeRegistry(t *testing.T) {

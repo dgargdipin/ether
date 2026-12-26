@@ -397,14 +397,14 @@ func TestSiloLabConformance(t *testing.T) {
 			for _, session := range prepared {
 				t.Logf("target prepared reservation retained for broker cleanup id=%s", session.ID)
 			}
-			active := owner.Sessions()
+			active := owner.Sessions(context.Background())
 			for _, session := range active {
 				t.Logf("target session cleanup id=%s", session.ID)
 			}
 			if stopErr := siloLabStopActive(active, app.stopOwnerSession); stopErr != nil {
 				t.Errorf("target session cleanup failed: %v", stopErr)
 			}
-			if remaining := owner.Sessions(); len(remaining) != 0 {
+			if remaining := owner.Sessions(context.Background()); len(remaining) != 0 {
 				t.Errorf("target session cleanup left %d sessions", len(remaining))
 			}
 		}

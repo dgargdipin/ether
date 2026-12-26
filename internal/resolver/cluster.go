@@ -25,6 +25,7 @@ import (
 //	pin:<rating key>   reload that title's owner pin (pinned, unpinned or
 //	                   its last status changed)
 //	vchoice:<uid>:<rk> reload that viewer's remembered version choice
+//	relset:<rating key> reload that title's release set (release_set.go)
 
 // SetBus connects the cluster bus (nil disconnects). A standalone server
 // never calls it.
@@ -69,6 +70,14 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 		clear(s.seaDexKeys)
 		clear(s.seaDexKeyMiss)
 		s.mu.Unlock()
+		s.relSets.mu.Lock()
+		s.relSets.epoch++
+		for k, v := range s.relSets.sets {
+			if !v.unwritten() {
+				delete(s.relSets.sets, k)
+			}
+		}
+		s.relSets.mu.Unlock()
 		s.clearReleaseTitlesMem()
 		s.loadPersisted(ctx)
 		s.queueChapterRefresh()
@@ -96,6 +105,13 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 			s.mu.Lock()
 			s.dropVerificationScopeLocked(arg)
 			s.mu.Unlock()
+		case "forget-pass":
+			stamp, scope, _ := strings.Cut(arg, ":")
+			if ns, err := strconv.ParseInt(stamp, 10, 64); err == nil && scope != "" {
+				s.noteForgotPlayback(scope, time.Unix(0, ns))
+				urlKey, nzbHash, contentID := s.usenetKeysForReleaseID(scope, []string{scope})
+				s.usenetVerdicts.forgetAvailable(urlKey, nzbHash, contentID)
+			}
 		case "bad":
 			s.reloadBad(ctx, arg)
 		case "grabfail":
@@ -122,13 +138,15 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 			s.reloadViewerChoice(ctx, arg)
 		case "seadex":
 			if k, err := strconv.ParseInt(arg, 10, 64); err == nil {
-				s.mu.Lock()
-				delete(s.seaDexMem, k)
-				delete(s.seaDexDBMiss, k)
-				s.mu.Unlock()
+				s.invalidateSeaDex(ctx, k)
 			}
 		case "reltitle":
 			s.loadReleaseTitles(ctx)
+		case "relset":
+			if k, err := strconv.ParseInt(arg, 10, 64); err == nil {
+				s.dropReleaseSet(core.RatingKey(k))
+				s.InvalidateDetailVariants()
+			}
 		}
 	}
 	if chapters {

@@ -2,8 +2,10 @@ package datafs
 
 import (
 	"bufio"
+	"cmp"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -94,6 +96,29 @@ func mountAt(dir string, id uint64) Mount {
 		}
 	}
 	return mount
+}
+
+// MountPoints returns non-root mount points, deepest first.
+func MountPoints() []string {
+	f, err := os.Open(mountinfoPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var points []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		pre, _, ok := strings.Cut(sc.Text(), " - ")
+		fields := strings.Fields(pre)
+		if ok && len(fields) >= 5 {
+			if mount := unescapeMountinfo(fields[4]); mount != "/" {
+				points = append(points, mount)
+			}
+		}
+	}
+	slices.SortFunc(points, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	return points
 }
 
 // unescapeMountinfo decodes the octal escapes (\040 for a space) the kernel

@@ -1,7 +1,7 @@
 package transcode
 
 func vaapiOverlayProbeArgs(device, overlay string) []string {
-	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-init_hw_device", "vaapi=va:" + device}
+	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-vaapi_device", device}
 	base := "format=nv12,hwupload=derive_device=vaapi"
 	sub := "format=bgra,hwupload=derive_device=vaapi"
 	tail := "overlay_vaapi=eof_action=pass:repeatlast=0,hwdownload,format=nv12"
@@ -11,7 +11,7 @@ func vaapiOverlayProbeArgs(device, overlay string) []string {
 		sub = "format=bgra,hwupload=derive_device=vulkan"
 		tail = "overlay_vulkan=eof_action=pass:repeatlast=0,hwmap=derive_device=vaapi,format=vaapi,scale_vaapi=format=nv12,hwdownload,format=nv12"
 	} else {
-		args = append(args, "-filter_hw_device", "va")
+		args = append(args, "-filter_hw_device", vaapiDeviceName)
 	}
 	graph := "[0:v]" + base + "[base];[1:v]" + sub + "[sub];[base][sub]" + tail + "[vout]"
 	return append(args,

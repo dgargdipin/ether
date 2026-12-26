@@ -16,7 +16,7 @@ func consoleEvidencePlan(t *testing.T, c *Catalog, q core.BrowseQuery) {
 	}
 	f := normalizeConsoleFilter(q.Filter)
 	f.Type = core.TypeMovie
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(t.Context(), f)
 	if err != nil {
 		t.Fatal(err)
 	}

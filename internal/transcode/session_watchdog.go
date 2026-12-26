@@ -13,6 +13,9 @@ type runWatchdog struct {
 	frame    int64
 	out      time.Duration
 	segments int
+
+	startupCheckedAt time.Time
+	startupInputWait time.Duration
 }
 
 func (w *runWatchdog) check(s *Session, r *run) {
@@ -44,21 +47,50 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	burnPreload := r.textBurn && readTimeout > 0 && progress.Frame == 0 && r.produced == 0 &&
 		age < burnPreloadGrace && r.burnInput.flowing(now, r.started, readTimeout)
 	decodeFlowing := r.decodeCorruption != nil && timeout > 0 && r.decodeInput.flowing(now, timeout)
-	if s.isDASH() && !s.liveInput && !s.closed && s.cur == r && !r.finished && !r.stopped && !r.stalled && !r.paused && r.hw && !s.forceCPU && !s.inputFailed && r.produced == 0 && !burnPreload && budget > 0 && age >= budget {
+	startup := s.isDASH() && !s.liveInput && !s.closed && s.cur == r && !r.finished && !r.stopped &&
+		!r.stalled && !r.paused && r.hw && !s.forceCPU && !s.inputFailed && r.produced == 0 && budget > 0
+	deviceFailed := false
+	if startup {
+		if w.startupCheckedAt.IsZero() {
+			w.startupCheckedAt = r.started
+		}
+		var inputWaiting bool
+		if r.inputWait != nil {
+			inputWaiting = r.inputWait.EncoderInputWaitingForData()
+		} else {
+			inputWaiting = s.stalledInputLocked(r.startSeg)
+		}
+		if inputWaiting {
+			// A response with no source bytes ready cannot feed FFmpeg.
+			// Leave its encoder running and exclude the wait from its budget.
+			w.startupInputWait += now.Sub(w.startupCheckedAt)
+			deviceFailed = age >= budget && r.stderr != nil && r.hardwareInit.failed(r.stderr.String())
+			if !deviceFailed {
+				w.startupCheckedAt = now
+				w.at = now
+				return
+			}
+		}
+	}
+	w.startupCheckedAt = now
+	if startup && (deviceFailed || !burnPreload && age-w.startupInputWait >= budget) {
 		select {
 		case <-r.proc.Done():
 			return
 		default:
 		}
 		err := fmt.Errorf("transcode: hardware DASH startup exceeded %s", budget)
-		coolDownHardwareProcess(r.proc)
+		coolDownWatchdogDevice(r)
 		if progress.Frame == 0 && decodeFlowing && s.fallbackDecodeLocked(r, stalledDecodeFallback, err.Error()) {
 			stop = r.proc
 			return
 		}
 		r.hardwareFailure = err.Error()
 		r.stalled = true
-		s.log.Warn("hardware encoder failed; retrying", "run", r.seq, "segment", r.startSeg)
+		if !s.deferVAAPIRungLocked(r, "VAAPI DASH startup timed out", err) {
+			s.gpuFailover.reject(r.spec.Accel, "hardware DASH startup timed out")
+			s.log.Warn("hardware encoder startup timed out; retrying", "run", r.seq, "segment", r.startSeg)
+		}
 		r.proc = failedProc{Process: r.proc, err: err}
 		stop = r.proc
 		return
@@ -107,7 +139,7 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	}
 	err := fmt.Errorf("transcode: encoder made no progress for %s", timeout)
 	if decodeFlowing && s.fallbackDecodeLocked(r, stalledDecodeFallback, err.Error()) {
-		coolDownHardwareProcess(r.proc)
+		coolDownWatchdogDevice(r)
 		stop = r.proc
 		return
 	}
@@ -116,9 +148,17 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	}
 	r.stalled = true
 	s.log.Warn("stalled encoder; restarting", "run", r.seq, "segment", r.next(), "timeout", timeout)
-	coolDownHardwareProcess(r.proc)
+	coolDownWatchdogDevice(r)
 	r.proc = failedProc{Process: r.proc, err: err}
 	stop = r.proc
+}
+
+// A timeout can come from the input, muxer or host. Keep the watchdog's
+// playback recovery, but share a cooldown only with explicit device evidence.
+func coolDownWatchdogDevice(r *run) {
+	if r.stderr != nil && r.hardwareInit.failed(r.stderr.String()) {
+		coolDownHardwareProcess(r.proc)
+	}
 }
 
 // takeStallRetry caps even short-progress/repeated-stall cycles.

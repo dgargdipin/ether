@@ -59,6 +59,7 @@ type cachedRelease struct {
 
 func marshalSearchCache(doc cachedResults) ([]byte, error) {
 	releases := make([]json.RawMessage, 0, len(doc.Releases))
+	var origins map[string]*core.ReleaseOrigin
 	seen := make(map[string]bool, len(doc.Releases))
 	for i := range doc.Releases {
 		r := &doc.Releases[i]
@@ -71,16 +72,29 @@ func marshalSearchCache(doc cachedResults) ([]byte, error) {
 		// a different stream. Collapse only identical stored releases.
 		if !seen[key] {
 			seen[key] = true
+			origin := r.Origin
+			if origin == nil && len(doc.Origins) != 0 {
+				origin = doc.releaseOrigin(i)
+			}
+			if origin != nil {
+				// Several rows can share a release ID. Keep the label with
+				// the emitted row, including after compaction removes copies.
+				if origins == nil {
+					origins = make(map[string]*core.ReleaseOrigin)
+				}
+				origins[cacheOriginKey(len(releases))] = origin
+			}
 			releases = append(releases, raw)
 		}
 	}
 	return json.Marshal(struct {
-		Format        int               `json:"format"`
-		Identity      string            `json:"identity,omitempty"`
-		Releases      []json.RawMessage `json:"releases"`
-		PrivateHashes []string          `json:"privateHashes,omitempty"`
-		Count         int               `json:"count,omitempty"`
-	}{doc.Format, doc.Identity, releases, doc.PrivateHashes, len(doc.Releases)})
+		Format        int                            `json:"format"`
+		Identity      string                         `json:"identity,omitempty"`
+		Releases      []json.RawMessage              `json:"releases"`
+		PrivateHashes []string                       `json:"privateHashes,omitempty"`
+		Count         int                            `json:"count,omitempty"`
+		Origins       map[string]*core.ReleaseOrigin `json:"origins,omitempty"`
+	}{doc.Format, doc.Identity, releases, doc.PrivateHashes, len(doc.Releases), origins})
 }
 
 func packSearchCache(raw []byte) string {

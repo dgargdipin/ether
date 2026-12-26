@@ -18,6 +18,7 @@ export interface ScheduleEpisode {
 }
 
 interface ScheduleSeason {
+  key?: string;
   season: number;
   title: string;
   overview?: string;

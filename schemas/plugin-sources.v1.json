@@ -740,6 +740,19 @@
           "minimum": 0,
           "description": "Expected running time in seconds. Estimated metadata only unless durationToleranceSec is also positive."
         },
+        "mediaFacts": {
+          "type": "object",
+          "description": "Optional audio facts checked against the opened file before use for direct play.",
+          "additionalProperties": false,
+          "properties": {
+            "container": { "type": "string" },
+            "codec": { "type": "string" },
+            "bitrateKbps": { "type": "integer", "minimum": 0, "description": "Average bitrate for the whole file, in kilobits per second." },
+            "sampleRate": { "type": "integer", "minimum": 0, "description": "Samples per second (Hz)." },
+            "bitDepth": { "type": "integer", "minimum": 0 },
+            "channels": { "type": "integer", "minimum": 0 }
+          }
+        },
         "durationToleranceSec": {
           "type": "number",
           "exclusiveMinimum": 0,
@@ -784,6 +797,21 @@
         },
         "release": {
           "$ref": "#/$defs/releaseHint"
+        },
+        "subtitles": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "External subtitle files (SubRip or WebVTT) offered with this source. Each URL must be inside the plugin's network grants; other files are left out.",
+          "items": {
+            "type": "object",
+            "required": ["url", "language"],
+            "properties": {
+              "url": { "type": "string" },
+              "language": { "type": "string", "description": "BCP 47 or ISO 639 tag; empty when unknown." },
+              "label": { "type": "string", "description": "Track name players show." },
+              "forced": { "type": "boolean" }
+            }
+          }
         }
       }
     },

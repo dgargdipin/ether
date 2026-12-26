@@ -25,12 +25,15 @@ const (
 	postgresArchiveChannel = `data::jsonb->>'kind'='iptv' AND (data::jsonb->'archive'->>'days')::integer>0`
 )
 
-func (s *Service) searchArchiveChannels(ctx context.Context) ([]Channel, error) {
-	predicate := sqliteArchiveChannel
+func (s *Service) archiveChannelPredicate() string {
 	if store.DialectOf(s.o.DB) == store.Postgres {
-		predicate = postgresArchiveChannel
+		return postgresStreamArchive
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_channels WHERE `+predicate+` ORDER BY id`)
+	return sqliteStreamArchive
+}
+
+func (s *Service) searchArchiveChannels(ctx context.Context) ([]Channel, error) {
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT id,data FROM livetv_channels WHERE `+s.archiveChannelPredicate()+` ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -39,16 +42,12 @@ func (s *Service) searchArchiveChannels(ctx context.Context) ([]Channel, error) 
 	return channels, err
 }
 
-func (s *Service) catchUpChannels(ctx context.Context, u *core.User, first, search bool) (context.Context, []Channel, error) {
+func (s *Service) catchUpChannels(ctx context.Context, u *core.User) (context.Context, []Channel, error) {
 	ctx, pol, err := s.withPolicy(ctx, u)
 	if err != nil || pol.Disabled {
 		return ctx, nil, err
 	}
-	read := s.archiveChannels
-	if search {
-		read = s.searchArchiveChannels
-	}
-	archived, err := read(ctx)
+	archived, err := s.searchArchiveChannels(ctx)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -56,9 +55,6 @@ func (s *Service) catchUpChannels(ctx context.Context, u *core.User, first, sear
 	for _, ch := range archived {
 		if s.allowedWithLookup(ctx, u, ch, nil, nil, false) {
 			out = append(out, ch)
-			if first {
-				break
-			}
 		}
 	}
 	return ctx, out, nil
@@ -95,8 +91,40 @@ func (s *Service) CatchUpMaxDays(ctx context.Context, u *core.User) (int, error)
 }
 
 func (h liveTVHost) CatchUpLibraryVisible(ctx context.Context, u *frontend.Viewer) (bool, error) {
-	_, channels, err := h.s.catchUpChannels(ctx, u, true, false)
-	return len(channels) > 0, err
+	if u == nil {
+		return false, nil
+	}
+	s := h.s
+	// Library discovery only needs one eligible archive channel. Use the
+	// partial index and leave the full lineup snapshot to guide and tune reads.
+	// Close each page before evaluating policy, which can read the database.
+	const batch = 16
+	query := `SELECT id,data FROM livetv_channels WHERE ` + s.archiveChannelPredicate() + ` AND id>? ORDER BY id LIMIT ?`
+	var after string
+	for {
+		rows, err := s.o.DB.QueryContext(ctx, query, after, batch)
+		if err != nil {
+			return false, err
+		}
+		channels, err := decodeChannelRows(rows)
+		if err != nil || len(channels) == 0 {
+			return false, err
+		}
+		var pol Policy
+		ctx, pol, err = s.withPolicy(ctx, u)
+		if err != nil || pol.Disabled {
+			return false, err
+		}
+		for _, ch := range channels {
+			if s.allowedWithLookup(ctx, u, ch, nil, nil, false) {
+				return true, nil
+			}
+		}
+		if len(channels) < batch {
+			return false, nil
+		}
+		after = channels[len(channels)-1].ID
+	}
 }
 
 func catchUpLibraryItem(p Programme, kind frontend.MediaType) frontend.CatchUpItem {
@@ -132,31 +160,10 @@ func (h liveTVHost) CatchUpItem(ctx context.Context, u *frontend.Viewer, id stri
 		id = frontend.CatchUpEpisodeID(fmt.Sprintf("%s-%d", channel, start.UnixMilli()))
 	}
 	_, groupKind := frontend.CatchUpGUIDGroup(id)
-	if req, ok := frontend.CatchUpEpisodeRequest(id); ok {
-		ctx, policy, err := s.withPolicy(ctx, u)
+	if _, ok := frontend.CatchUpEpisodeRequest(id); ok {
+		ctx, p, err := s.catchUpAiring(ctx, u, id)
 		if err != nil {
 			return frontend.CatchUpItem{}, err
-		}
-		if policy.Disabled {
-			return frontend.CatchUpItem{}, core.ErrNotFound
-		}
-		ch, err := s.Channel(ctx, req.ChannelID)
-		if err != nil {
-			return frontend.CatchUpItem{}, err
-		}
-		stamp, _ := strconv.ParseInt(strings.TrimPrefix(req.ProgrammeID, ch.ID+"-"), 10, 64)
-		now := s.clockNow()
-		if ch.ArchiveDays() <= 0 || time.UnixMilli(stamp).Before(now.Add(-time.Duration(ch.ArchiveDays())*24*time.Hour)) ||
-			!s.allowedWithLookup(ctx, u, ch, nil, nil, false) {
-			return frontend.CatchUpItem{}, core.ErrNotFound
-		}
-		p, found, err := s.programmeAt(ctx, ch, time.UnixMilli(stamp))
-		if err != nil {
-			return frontend.CatchUpItem{}, err
-		}
-		eligible, _ := frontend.ArchiveFlags(ch.ArchiveDays(), p.Start, p.End, now)
-		if !found || p.ID != req.ProgrammeID || !eligible || !s.allowedProgramme(ctx, u, ch, &p) {
-			return frontend.CatchUpItem{}, core.ErrNotFound
 		}
 		item := []frontend.CatchUpItem{catchUpLibraryItem(p, frontend.TypeEpisode)}
 		if err := s.fillCatchUpWatch(ctx, u, item, nil); err != nil {
@@ -167,6 +174,33 @@ func (h liveTVHost) CatchUpItem(ctx context.Context, u *frontend.Viewer, id stri
 	if groupKind == "" && !strings.HasPrefix(id, "catchup-show-") && !strings.HasPrefix(id, "catchup-season-") {
 		return frontend.CatchUpItem{}, core.ErrNotFound
 	}
+	// Every poster on a page of shows asks for its own show.
+	newest, found, err := h.newestCatchUpAiring(ctx, u, id)
+	if err != nil {
+		return frontend.CatchUpItem{}, err
+	}
+	if found {
+		kind := frontend.TypeShow
+		if groupKind == frontend.TypeSeason || strings.HasPrefix(id, "catchup-season-") {
+			kind = frontend.TypeSeason
+		}
+		return catchUpLibraryItem(newest, kind), nil
+	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return frontend.CatchUpItem{}, err
+	}
+	if form.lean { // every airing has its key
+		return frontend.CatchUpItem{}, core.ErrNotFound
+	}
+	var unkeyed bool
+	if err := s.o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_programmes WHERE title_key IS NULL)`).Scan(&unkeyed); err != nil {
+		return frontend.CatchUpItem{}, err
+	}
+	if !unkeyed {
+		return frontend.CatchUpItem{}, core.ErrNotFound
+	}
+	// Rows stored before the title key are only found by reading the archive.
 	page, _, err := h.catchUpItems(ctx, u, frontend.CatchUpQuery{Limit: 1}, id)
 	if err != nil {
 		return frontend.CatchUpItem{}, err
@@ -177,7 +211,50 @@ func (h liveTVHost) CatchUpItem(ctx context.Context, u *frontend.Viewer, id stri
 	return page.Items[0], nil
 }
 
+// CatchUpAiringForArtwork resolves an archive airing under current viewer policy
+// without loading watch state. It retains the guide source used for image fetches.
+func (s *Service) CatchUpAiringForArtwork(ctx context.Context, u *core.User, id string) (Programme, error) {
+	_, p, err := s.catchUpAiring(ctx, u, id)
+	return p, err
+}
+
+func (s *Service) catchUpAiring(ctx context.Context, u *core.User, id string) (context.Context, Programme, error) {
+	req, ok := frontend.CatchUpEpisodeRequest(id)
+	if !ok {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	ctx, policy, err := s.withPolicy(ctx, u)
+	if err != nil {
+		return ctx, Programme{}, err
+	}
+	if policy.Disabled {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	ch, err := s.Channel(ctx, req.ChannelID)
+	if err != nil {
+		return ctx, Programme{}, err
+	}
+	stamp, _ := strconv.ParseInt(strings.TrimPrefix(req.ProgrammeID, ch.ID+"-"), 10, 64)
+	now := s.clockNow()
+	if ch.ArchiveDays() <= 0 || time.UnixMilli(stamp).Before(now.Add(-time.Duration(ch.ArchiveDays())*24*time.Hour)) ||
+		!s.allowedWithLookup(ctx, u, ch, nil, nil, false) {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	p, found, err := s.programmeAt(ctx, ch, time.UnixMilli(stamp))
+	if err != nil {
+		return ctx, Programme{}, err
+	}
+	eligible, _ := frontend.ArchiveFlags(ch.ArchiveDays(), p.Start, p.End, now)
+	if !found || p.ID != req.ProgrammeID || !eligible || !s.allowedProgramme(ctx, u, ch, &p) {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	return ctx, p, nil
+}
+
 func (h liveTVHost) CatchUpItems(ctx context.Context, u *frontend.Viewer, q frontend.CatchUpQuery) (frontend.CatchUpPage, error) {
+	if q.Home {
+		return h.catchUpHomePage(ctx, u, q)
+	}
 	if q.InProgress {
 		return h.catchUpInProgress(ctx, u, q.Offset, q.Limit)
 	}
@@ -242,7 +319,7 @@ func (h liveTVHost) catchUpItems(ctx context.Context, u *core.User, q frontend.C
 			return out, nil, nil
 		}
 	}
-	ctx, view, err := h.catchUpView(ctx, u, search != "")
+	ctx, view, err := h.catchUpViewOf(ctx, u)
 	if err != nil || view == nil {
 		return out, nil, err
 	}
@@ -271,7 +348,42 @@ func (h liveTVHost) catchUpItems(ctx context.Context, u *core.User, q frontend.C
 	offset := max(q.Offset, 0)
 	now := h.s.clockNow()
 	seen := map[string]bool{}
+	visit := func(p Programme) bool {
+		item := catchUpLibraryItem(p, kind)
+		if exact != "" && item.ID != exact && (exactGUID == "" || frontend.CatchUpGroupGUID(item.ID) != exactGUID) ||
+			show && item.ShowID != q.Parent && (parent == "" || frontend.CatchUpGroupGUID(item.ShowID) != parent) ||
+			season && item.SeasonID != q.Parent && (parent == "" || frontend.CatchUpGroupGUID(item.SeasonID) != parent) {
+			return false
+		}
+		if kind != frontend.TypeEpisode {
+			if seen[item.ID] {
+				return false
+			}
+			seen[item.ID] = true
+		}
+		if sortAll || out.Total >= offset && (limit < 0 || len(out.Items) < limit) {
+			out.Items = append(out.Items, item)
+		}
+		out.Total++
+		return !sortAll && (exact != "" || kind == frontend.TypeSeason && q.Parent != "" || len(out.Items) == limit && out.Total-offset > limit)
+	}
 	earliest := now.Add(-time.Duration(maxDays) * 24 * time.Hour)
+	scan := ctx
+	if search != "" {
+		stopped, err := h.s.searchCatchUp(ctx, u, view, q.Search, search, now, visit)
+		if stopped || err != nil || out.Total > 0 {
+			if err == nil && sortAll {
+				sortCatchUpItems(out.Items, q.Sort)
+				out.Items = paging.Slice(out.Items, offset, limit)
+			}
+			return out, view, err
+		}
+		// Two words written as one are in no index. A small archive is read for
+		// them, and of a large one only what fits in the time.
+		var cancel context.CancelFunc
+		scan, cancel = context.WithTimeout(ctx, catchUpScanWait)
+		defer cancel()
+	}
 	// Each batch is a disjoint start-time interval. Process the newest
 	// interval first so small pages do not read the entire archive.
 	for until := now.Add(time.Millisecond); maxDays > 0 && until.After(earliest); {
@@ -279,30 +391,15 @@ func (h liveTVHost) catchUpItems(ctx context.Context, u *core.User, q frontend.C
 		if from.Before(earliest) {
 			from = earliest
 		}
-		rows, err := h.s.catchUpWindow(ctx, u, policy, channels, ratings, from, until, now, search)
+		stopped, err := h.s.visitCatchUpWindow(scan, u, policy, channels, ratings, from, until, now, search, visit)
+		if err != nil && scan.Err() != nil && ctx.Err() == nil {
+			break
+		}
 		if err != nil {
 			return frontend.CatchUpPage{}, nil, err
 		}
-		for _, p := range rows {
-			item := catchUpLibraryItem(p, kind)
-			if exact != "" && item.ID != exact && (exactGUID == "" || frontend.CatchUpGroupGUID(item.ID) != exactGUID) ||
-				show && item.ShowID != q.Parent && (parent == "" || frontend.CatchUpGroupGUID(item.ShowID) != parent) ||
-				season && item.SeasonID != q.Parent && (parent == "" || frontend.CatchUpGroupGUID(item.SeasonID) != parent) {
-				continue
-			}
-			if kind != frontend.TypeEpisode {
-				if seen[item.ID] {
-					continue
-				}
-				seen[item.ID] = true
-			}
-			if sortAll || out.Total >= offset && (limit < 0 || len(out.Items) < limit) {
-				out.Items = append(out.Items, item)
-			}
-			out.Total++
-			if !sortAll && (exact != "" || kind == frontend.TypeSeason && q.Parent != "" || len(out.Items) == limit && out.Total-offset > limit) {
-				return out, view, nil
-			}
+		if stopped {
+			return out, view, nil
 		}
 		until = from
 	}
@@ -311,6 +408,90 @@ func (h liveTVHost) catchUpItems(ctx context.Context, u *core.User, q frontend.C
 		out.Items = paging.Slice(out.Items, offset, limit)
 	}
 	return out, view, nil
+}
+
+// catchUpSearchHits is the most airings a search looks at, the newest.
+const catchUpSearchHits = 4000
+
+// Somebody waits for the films and shows of a search. The archive has this long to
+// add what it has, by its text index and then by reading. Variables, for the tests.
+var (
+	catchUpSearchWait = 500 * time.Millisecond
+	catchUpScanWait   = 150 * time.Millisecond
+)
+
+// searchCatchUp visits the past airings that have the words of raw, the newest first. It
+// asks the guide's text index once, however long the archive is: reading the archive
+// took every search 11 seconds and more on a server with 1,600 such channels. What the
+// index finds in a description only is left out, as before (catchUpRow).
+func (s *Service) searchCatchUp(ctx context.Context, u *core.User, view *catchUpView, raw, search string, now time.Time, visit func(Programme) bool) (stopped bool, err error) {
+	words := searchWords(raw)
+	if len(words) == 0 || view.maxDays <= 0 {
+		return false, nil
+	}
+	if err := s.demandSearchIndex(ctx); err != nil || !s.isSearchReady() {
+		return false, err
+	}
+	byID := make(map[string]Channel, len(view.channels))
+	ids := make([]string, 0, len(view.channels))
+	for _, ch := range view.channels {
+		if ch.GuideID != "" {
+			byID[ch.ID] = ch
+			ids = append(ids, ch.ID)
+		}
+	}
+	payload, err := json.Marshal(ids)
+	if err != nil {
+		return false, err
+	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return false, err
+	}
+	pg := store.DialectOf(s.o.DB) == store.Postgres
+	args := []any{searchMatch(words[:min(len(words), 6)], pg), now.UnixMilli(), now.Add(-time.Duration(view.maxDays) * 24 * time.Hour).UnixMilli(), string(payload), catchUpSearchHits}
+	wait, cancel := context.WithTimeout(ctx, catchUpSearchWait)
+	defer cancel()
+	programmes, err := s.catchUpHits(wait, form.catchUpSearch(pg), args, byID, now, search)
+	if err != nil && (wait.Err() == nil || ctx.Err() != nil) {
+		return false, err
+	}
+	for batch := range slices.Chunk(programmes, 256) {
+		allowed, err := s.catchUpAllowed(ctx, u, view.policy, view.ratings, byID, batch)
+		if err != nil {
+			return false, err
+		}
+		for _, p := range allowed {
+			if visit(p) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) catchUpHits(ctx context.Context, query string, args []any, byID map[string]Channel, now time.Time, search string) ([]Programme, error) {
+	rows, err := s.o.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Programme
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return out, err
+		}
+		p, ok, err := catchUpRow(byID[id], raw, now, search)
+		if err != nil {
+			return out, err
+		}
+		if ok {
+			out = append(out, p)
+		}
+	}
+	return out, rows.Err()
 }
 
 // catchUpView is what every catch-up read checks airings against for one
@@ -327,11 +508,7 @@ type catchUpView struct {
 // catchUpViewOf reads the viewer's catch-up view; it is nil when they have no
 // archive channels.
 func (h liveTVHost) catchUpViewOf(ctx context.Context, u *core.User) (context.Context, *catchUpView, error) {
-	return h.catchUpView(ctx, u, false)
-}
-
-func (h liveTVHost) catchUpView(ctx context.Context, u *core.User, search bool) (context.Context, *catchUpView, error) {
-	ctx, channels, err := h.s.catchUpChannels(ctx, u, false, search)
+	ctx, channels, err := h.s.catchUpChannels(ctx, u)
 	if err != nil || len(channels) == 0 {
 		return ctx, nil, err
 	}
@@ -352,45 +529,84 @@ func (h liveTVHost) catchUpView(ctx context.Context, u *core.User, search bool) 
 	return ctx, v, nil
 }
 
-func (s *Service) catchUpWindow(ctx context.Context, u *core.User, policy Policy, channels []Channel, ratings map[string]string, from, until, now time.Time, search string) ([]Programme, error) {
-	var out []Programme
+// catchUpGuidePredicate excludes untitled airings and entries that have
+// not ended before taking a page. Callers also seek in the archive's time range.
+func catchUpGuidePredicate(dialect store.Dialect) string {
+	title := "json_extract(p.data,'$.item.title')"
+	if dialect == store.Postgres {
+		title = "(CAST(p.data AS json)->'item'->>'title')"
+	}
+	return "p.end_ms<=? AND p.end_ms>p.start_ms AND " + title + "<>''"
+}
+
+// visitCatchUpWindow seeks through a disjoint archive interval in newest-first
+// order. A page can stop before decoding or probing policy for later batches.
+func (s *Service) visitCatchUpWindow(ctx context.Context, u *core.User, policy Policy, channels []Channel, ratings map[string]string, from, until, now time.Time, search string, visit func(Programme) bool) (bool, error) {
+	type archiveChannel struct {
+		ID, Source, Guide string
+		Earliest          int64
+	}
+	var archive []archiveChannel
 	byID := make(map[string]Channel, len(channels))
-	for batch := range slices.Chunk(channels, 100) {
-		values := make([]string, 0, len(batch))
-		args := make([]any, 0, 4*len(batch)+2)
-		for _, ch := range batch {
-			earliest := now.Add(-time.Duration(ch.ArchiveDays()) * 24 * time.Hour)
-			if ch.GuideID == "" || !earliest.Before(until) {
-				continue
-			}
-			values = append(values, "(CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS BIGINT))")
-			args = append(args, ch.ID, guideSource(ch), ch.GuideID, max(from.UnixMilli(), earliest.UnixMilli()))
-			byID[ch.ID] = ch
-		}
-		if len(values) == 0 {
+	for _, ch := range channels {
+		earliest := now.Add(-time.Duration(min(ch.ArchiveDays(), 30)) * 24 * time.Hour)
+		if ch.GuideID == "" || !earliest.Before(until) {
 			continue
 		}
-		args = append(args, until.UnixMilli(), now.UnixMilli())
-		rows, err := s.o.DB.QueryContext(ctx, `WITH archive(id, source, guide, earliest) AS (VALUES `+strings.Join(values, ",")+`)
-			SELECT archive.id, p.data FROM archive JOIN livetv_programmes p
-			ON p.source_id=archive.source AND p.channel_id=archive.guide AND p.start_ms>=archive.earliest
-			WHERE p.start_ms<? AND p.end_ms<=? AND p.end_ms>p.start_ms`, args...)
+		archive = append(archive, archiveChannel{ch.ID, guideSource(ch), ch.GuideID, max(from.UnixMilli(), earliest.UnixMilli())})
+		byID[ch.ID] = ch
+	}
+	if len(archive) == 0 {
+		return false, nil
+	}
+	payload, err := json.Marshal(archive)
+	if err != nil {
+		return false, err
+	}
+	set := `SELECT json_extract(value,'$.ID'), json_extract(value,'$.Source'),
+		json_extract(value,'$.Guide'), json_extract(value,'$.Earliest') FROM json_each(?)`
+	collation := ""
+	if store.DialectOf(s.o.DB) == store.Postgres {
+		set = `SELECT value->>'ID', value->>'Source', value->>'Guide',
+			(value->>'Earliest')::bigint FROM json_array_elements(CAST(? AS json))`
+		collation = ` COLLATE "C"`
+	}
+	// Include the programme ID in the seek, including ties shared by
+	// channels pointing at the same guide feed.
+	identity := `(a.id || '-' || CAST(p.start_ms AS TEXT))` + collation
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return false, err
+	}
+	query := `WITH archive(id, source, guide, earliest) AS (` + set + `)
+		SELECT a.id, p.start_ms, ` + identity + `, ` + form.data() + `
+		FROM archive a JOIN ` + form.join("a.source", "a.guide") + ` AND p.start_ms>=a.earliest
+		WHERE p.start_ms<? AND ` + catchUpGuidePredicate(store.DialectOf(s.o.DB)) + `
+		AND p.start_ms<=? AND (p.start_ms<? OR ` + identity + `>?)
+		ORDER BY p.start_ms DESC, ` + identity + ` ASC LIMIT ?`
+	const batchSize = 256
+	at, after := until.UnixMilli(), ""
+	for {
+		rows, err := s.o.DB.QueryContext(ctx, query, string(payload), until.UnixMilli(), now.UnixMilli(), at, at, after, batchSize)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
+		var candidates []Programme
+		read := 0
 		for rows.Next() {
 			var id string
 			var raw []byte
-			if err = rows.Scan(&id, &raw); err != nil {
+			if err = rows.Scan(&id, &at, &after, &raw); err != nil {
 				break
 			}
-			var p Programme
-			var ok bool
-			if p, ok, err = catchUpRow(byID[id], raw, now, search); ok {
-				out = append(out, p)
-			}
-			if err != nil {
+			read++
+			p, ok, decodeErr := catchUpRow(byID[id], raw, now, search)
+			if decodeErr != nil {
+				err = decodeErr
 				break
+			}
+			if ok {
+				candidates = append(candidates, p)
 			}
 		}
 		if err == nil {
@@ -398,10 +614,21 @@ func (s *Service) catchUpWindow(ctx context.Context, u *core.User, policy Policy
 		}
 		rows.Close()
 		if err != nil {
-			return nil, err
+			return false, err
+		}
+		allowed, err := s.catchUpAllowed(ctx, u, policy, ratings, byID, candidates)
+		if err != nil {
+			return false, err
+		}
+		for _, p := range allowed {
+			if visit(p) {
+				return true, nil
+			}
+		}
+		if read < batchSize {
+			return false, nil
 		}
 	}
-	return s.catchUpAllowed(ctx, u, policy, ratings, byID, out)
 }
 
 // catchUpRow decodes one guide row of an archive channel into its airing,
@@ -409,7 +636,7 @@ func (s *Service) catchUpWindow(ctx context.Context, u *core.User, policy Policy
 // search, when set).
 func catchUpRow(ch Channel, raw []byte, now time.Time, search string) (Programme, bool, error) {
 	var p Programme
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := decodeAiring(raw, &p); err != nil {
 		return p, false, err
 	}
 	eligible, _ := frontend.ArchiveFlags(ch.ArchiveDays(), p.Start, p.End, now)
@@ -428,15 +655,10 @@ func catchUpRow(ch Channel, raw []byte, now time.Time, search string) (Programme
 // catchUpAllowed keeps the airings this viewer may play (byID holds their
 // channels), newest first.
 func (s *Service) catchUpAllowed(ctx context.Context, u *core.User, policy Policy, ratings map[string]string, byID map[string]Channel, out []Programme) ([]Programme, error) {
-	lookup, err := s.catchUpTitleFacts(ctx, out)
+	out, err := s.catchUpEligible(ctx, u, policy, ratings, byID, out)
 	if err != nil {
 		return nil, err
 	}
-	out = slices.DeleteFunc(out, func(p Programme) bool {
-		ch := byID[p.ChannelID]
-		rating := resolveChannelRating(ch, &p, "", ratings[ch.ID], false)
-		return !s.allowedProgrammeContent(ctx, u, ch, &p, policy, rating, lookup, s.o.Catalog != nil)
-	})
 	slices.SortFunc(out, func(a, b Programme) int {
 		if n := b.Start.Compare(a.Start); n != 0 {
 			return n
@@ -444,6 +666,18 @@ func (s *Service) catchUpAllowed(ctx context.Context, u *core.User, policy Polic
 		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
+}
+
+func (s *Service) catchUpEligible(ctx context.Context, u *core.User, policy Policy, ratings map[string]string, byID map[string]Channel, out []Programme) ([]Programme, error) {
+	lookup, err := s.catchUpTitleFacts(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(out, func(p Programme) bool {
+		ch := byID[p.ChannelID]
+		rating := resolveChannelRating(ch, &p, "", ratings[ch.ID], false)
+		return !s.allowedProgrammeContent(ctx, u, ch, &p, policy, rating, lookup, s.o.Catalog != nil)
+	}), nil
 }
 
 // Imported airings carry their own policy facts. A linked airing also needs

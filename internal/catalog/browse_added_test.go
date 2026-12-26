@@ -85,7 +85,7 @@ func TestRecentShowsIndexMatchesSortedQuery(t *testing.T) {
 		{Type: core.TypeShow, ExcludeKeys: []core.RatingKey{core.ShowKey(1002), core.ShowKey(1003), core.ShowKey(1004)}},
 	}
 	for fi, f := range filters {
-		where, args, err := c.browseWhere(f)
+		where, args, err := c.browseWhere(ctx, f)
 		if err != nil {
 			t.Fatal(err)
 		}

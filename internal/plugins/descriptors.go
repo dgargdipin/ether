@@ -67,6 +67,9 @@ func DescriptorsFor(man Manifest) []extend.Descriptor {
 	}
 	if man.HasCapability(CapPosterBadges) {
 		for _, pb := range c.PosterBadges {
+			if pb.RatingMark != "" {
+				continue
+			}
 			d := extend.Descriptor{
 				Kind:  extend.KindPosterBadge,
 				ID:    extend.PluginID(id, pb.Key),
@@ -109,8 +112,10 @@ func DescriptorsFor(man Manifest) []extend.Descriptor {
 			"collectionSource": pid,
 			"sections":         []string{"home", "movies", "shows"},
 		}
-		dCol := extend.Descriptor{Kind: extend.KindCollectionSource, ID: pid, Owner: id, Label: textOf(id, ls.Label), Group: man.Name}
-		dRow := extend.Descriptor{Kind: extend.KindRowSource, ID: pid, Owner: id, Label: textOf(id, ls.Label), Group: man.Name}
+		label := textOf(id, strings.TrimSpace(ls.Label))
+		label.Resolved = extend.ResolvePluginRowTitle(pid, ls.Label, nil)
+		dCol := extend.Descriptor{Kind: extend.KindCollectionSource, ID: pid, Owner: id, Label: label, Group: man.Name}
+		dRow := extend.Descriptor{Kind: extend.KindRowSource, ID: pid, Owner: id, Label: label, Group: man.Name}
 		if ls.Hint != "" {
 			h := textOf(id, ls.Hint)
 			dCol.Hint, dRow.Hint = h, h
@@ -203,8 +208,8 @@ func (m *Manager) syncDescriptors(ctx context.Context, r Record) {
 	}
 	if m.deps.Tools != nil {
 		var ts []tools.Tool
-		if r.Enabled && r.Manifest.Ether != nil {
-			for _, tl := range r.Manifest.Ether.Contributes.Tools {
+		if r.Enabled {
+			for _, tl := range r.Manifest.EffectiveEther().Contributes.Tools {
 				ts = append(ts, m.pluginTool(r, tl))
 			}
 		}
@@ -318,6 +323,7 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		lines = append(lines, "Connects to the add-on it was made from")
 	}
 	p := man.Ether.Permissions
+	lines = append(lines, tcpPermissionLines(p.TCP)...)
 	var localHosts []string
 	for _, h := range p.Network {
 		switch {
@@ -447,6 +453,17 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	}
 	a, b := cur.Ether.Permissions, next.Ether.Permissions
 	var added []string
+	if tcpPermissionIncreased(a.TCP, b.TCP) {
+		added = append(added, tcpPermissionLines(b.TCP)...)
+	}
+	oldCA, oldInsecure := tcpTrustSettings(a.TCP)
+	nextCA, nextInsecure := tcpTrustSettings(b.TCP)
+	if oldCA != "" && nextCA == "" {
+		added = append(added, "Stops using a certificate you provide")
+	}
+	if oldInsecure != "" && nextInsecure == "" {
+		added = append(added, "Stops letting you skip checking a server’s identity")
+	}
 	have := map[string]bool{}
 	for _, h := range a.Network {
 		have[h] = true

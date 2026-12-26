@@ -3,7 +3,9 @@ package stream
 import (
 	"container/list"
 	"sync"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/ramcache"
 )
 
@@ -31,6 +33,13 @@ type segData struct {
 	fileSize      int64 // 0 if unknown
 	total         int   // parts in the post, 0 if unknown
 	name          string
+	// article tags the message the bytes were decoded from (articleTag of
+	// its message-ID), 0 if unknown. Another listing's copy is used only
+	// when its tag names one of the reader's own messages for the slot.
+	article uint64
+	// fetched is set when the bytes were just fetched from providers: for
+	// which playback session, until a session claims them (session_tally.go).
+	fetched *providerFetch
 }
 
 func (s *segData) end() int64 { return s.begin + int64(len(s.data)) }
@@ -49,9 +58,14 @@ type hotBuffer struct {
 }
 
 type hotEntry struct {
-	key segKey
-	seg *segData
+	key  segKey
+	seg  *segData
+	read time.Time // last put or get; the list is in this order
 }
+
+// hotIdle is how long an unread segment stays once no source has its release
+// open. The disk cache still serves a play that comes back later.
+const hotIdle = 5 * time.Minute
 
 func newHotBuffer(limit int64) *hotBuffer {
 	return &hotBuffer{limit: limit, ll: list.New(), items: map[segKey]*list.Element{}, refs: map[*segData]int{}}
@@ -70,7 +84,9 @@ func (h *hotBuffer) get(k segKey) (*segData, bool) {
 		return seg, ok
 	}
 	h.ll.MoveToFront(el)
-	return el.Value.(*hotEntry).seg, true
+	entry := el.Value.(*hotEntry)
+	entry.read = time.Now()
+	return entry.seg, true
 }
 
 func (h *hotBuffer) has(k segKey) bool {
@@ -83,56 +99,65 @@ func (h *hotBuffer) has(k segKey) bool {
 func (h *hotBuffer) put(k segKey, s *segData, aliases ...map[string]struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// A repaired span can cover many keys. Keep its existing shared
-	// accounting in the small hot buffer.
-	if !s.repairedSpan {
+	// Preserve the first resident copy and its position in the LRU.
+	if h.items[k] != nil {
+		return
+	}
+	if s.repairedSpan {
+		// Repaired spans stay in the local buffer, where their aliases
+		// share a single byte charge.
+		if h.extended.Has(k.memoryKey()) {
+			return
+		}
+	} else {
 		var owners map[string]struct{}
 		if len(aliases) > 0 {
 			owners = aliases[0]
 		}
-		h.extended.PutUsenet(k.memoryKey(), s, int64(cap(s.data))+int64(len(s.name)), owners)
-	} else {
-		h.extended.Remove(k.memoryKey())
-	}
-	if h.limit <= 0 || int64(len(s.data)) > h.limit {
-		// The old slot is superseded even when its replacement cannot fit.
-		if el := h.items[k]; el != nil {
-			h.remove(el)
+		if h.extended.PutUsenet(k.memoryKey(), s, int64(cap(s.data))+int64(len(s.name)), owners) {
+			return
 		}
+	}
+	limit := h.budget()
+	if limit <= 0 || int64(cap(s.data)) > limit {
 		return
 	}
-	if el, ok := h.items[k]; ok {
-		old := el.Value.(*hotEntry)
-		if old.seg != s {
-			h.release(old.seg)
-			h.retain(s)
-			old.seg = s
-		}
-		h.ll.MoveToFront(el)
-	} else {
-		h.items[k] = h.ll.PushFront(&hotEntry{key: k, seg: s})
-		h.retain(s)
-	}
-	for h.used > h.limit {
-		el := h.ll.Back()
-		if el == nil {
-			break
-		}
-		h.remove(el)
+	h.items[k] = h.ll.PushFront(&hotEntry{key: k, seg: s, read: time.Now()})
+	h.retain(s)
+	h.trimLocked(limit)
+}
+
+// budget also caps the near read-ahead window, so readers do not fill a
+// window larger than the buffer can hold.
+func (h *hotBuffer) budget() int64 {
+	return max(0, min(h.limit, hoststat.OptionalMemoryLimit()/8))
+}
+
+func (h *hotBuffer) trim() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.trimLocked(h.budget())
+}
+
+func (h *hotBuffer) trimLocked(limit int64) {
+	for h.used > limit {
+		h.remove(h.ll.Back())
 	}
 }
 
 func (h *hotBuffer) retain(s *segData) {
 	if h.refs[s] == 0 {
-		h.used += int64(len(s.data))
+		h.used += int64(cap(s.data))
 	}
 	h.refs[s]++
 }
 
 func (h *hotBuffer) release(s *segData) {
+	// These refs count cached keys only. Readers and lent slices hold Go
+	// references of their own, so releasing a key only changes accounting.
 	if h.refs[s]--; h.refs[s] <= 0 {
 		delete(h.refs, s)
-		h.used -= int64(len(s.data))
+		h.used -= int64(cap(s.data))
 	}
 }
 
@@ -165,6 +190,24 @@ func (h *hotBuffer) evict(digests, protected map[string]bool) (freed int64, reta
 		el = next
 	}
 	return before - h.used, retained
+}
+
+// evictUnread removes the segments nothing read since before, except those of
+// the open releases: a paused play keeps what it has buffered.
+func (h *hotBuffer) evictUnread(before time.Time, open map[string]bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for el := h.ll.Back(); el != nil; {
+		prev := el.Prev()
+		entry := el.Value.(*hotEntry)
+		if !entry.read.Before(before) {
+			return
+		}
+		if !open[entry.key.rel] {
+			h.remove(el)
+		}
+		el = prev
+	}
 }
 
 func (h *hotBuffer) usage() int64 {

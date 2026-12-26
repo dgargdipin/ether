@@ -51,12 +51,6 @@ func WeekendNightOf(day time.Weekday, weekend string) bool {
 	return WeekendDay((day+1)%7, weekend)
 }
 
-// WeekendNight is WeekendNightOf for the default weekend, Saturday and
-// Sunday: Friday and Saturday nights.
-func WeekendNight(day time.Weekday) bool {
-	return WeekendNightOf(day, WeekendSatSun)
-}
-
 type BedtimeState struct {
 	Active        bool       `json:"active"`
 	NextAllowedAt *time.Time `json:"nextAllowedAt,omitempty"`

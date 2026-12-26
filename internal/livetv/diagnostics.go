@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -34,8 +35,11 @@ func inputFailure(id string, err error) TuneInputFailure {
 // TuneError retains machine-readable evidence without provider URLs, bodies or
 // headers. Unwrap preserves cancellation, availability and stream-limit handling.
 type TuneError struct {
-	Inputs         []TuneInputFailure
-	BlockedHost    string
+	Inputs      []TuneInputFailure
+	BlockedHost string
+	// PlaybackCDN marks a blocked public host the owner can allow with the
+	// source's Playback CDN domains.
+	PlaybackCDN    bool
 	Code           string
 	Stage          string
 	UpstreamStatus int
@@ -44,7 +48,70 @@ type TuneError struct {
 	ownerCause     error
 }
 
+func WorkerUnavailable() error {
+	return &TuneError{Code: "live_tv_worker_unavailable", Stage: "placement", cause: core.ErrNotAvailable}
+}
+
+type playbackFailureObservationKey struct{}
+
+// WithPlaybackFailureObservation lets a relay report whether the worker
+// already submitted the terminal failure to Activity History.
+func WithPlaybackFailureObservation(ctx context.Context) (context.Context, func() bool) {
+	var observed atomic.Bool
+	return context.WithValue(ctx, playbackFailureObservationKey{}, &observed), observed.Load
+}
+
+func (s *Service) observePlaybackFailure(ctx context.Context, view *core.PlaySession, problem string) {
+	if s.o.ObserveSession == nil {
+		return
+	}
+	if observed, ok := ctx.Value(playbackFailureObservationKey{}).(*atomic.Bool); ok {
+		observed.Store(true)
+	}
+	s.observeSession(view, true, problem)
+}
+
+// RecordTunePlaybackFailure records a play that could not reach local tune
+// admission. Local and relayed errors use the same history observations.
+func (s *Service) RecordTunePlaybackFailure(ctx context.Context, viewer *core.User, caps core.ClientCaps, channelID, title string, err error) {
+	if viewer == nil || err == nil || errors.Is(err, context.Canceled) ||
+		errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrPrepareSlow) {
+		return
+	}
+	if title == "" {
+		title = "Live TV"
+	}
+	id := liveSessionID()
+	view := core.PlaySession{
+		ID: id, PlaybackGroup: id, UserID: viewer.ID, Username: viewer.Username,
+		ClientID: caps.ClientID, Client: caps, TitleName: title, StartedAt: s.clockNow(), Origin: "Live TV",
+	}
+	if channelID != "" {
+		view.LiveChannel = &core.LiveChannel{ID: channelID, Name: title}
+	}
+	s.recordTuneFailure(ctx, &view, err)
+}
+
+func (s *Service) recordTuneFailure(ctx context.Context, view *core.PlaySession, err error) {
+	if view.Client.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) {
+		return
+	}
+	detail := Diagnose("tune", err)
+	problem := detail.Error()
+	if detail.UpstreamStatus >= 300 {
+		view.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: detail.Code,
+			Stage: detail.Stage, Detail: fmt.Sprintf("Provider HTTP %d (%s)", detail.UpstreamStatus, detail.Stage)}
+	}
+	view.ViewerState = ""
+	view.Experience = &core.PlayExperience{Requested: true, RequestedAt: view.StartedAt, StartFailure: problem}
+	s.observePlaybackFailure(ctx, view, problem)
+}
+
 func ownedStartError(code string, err, first error) *TuneError {
+	var upstream *TuneError
+	if errors.As(first, &upstream) && upstream.UpstreamStatus >= 300 {
+		return upstream
+	}
 	if first != nil {
 		err = errors.Join(err, first)
 	}
@@ -77,6 +144,12 @@ func (e *TuneError) Error() string {
 	case "provider_http":
 		return "The Live TV provider returned an unsuccessful stream response."
 	case "timeout":
+		if e.Stage == "input_sniff" {
+			return "The provider did not deliver the start of the stream before the timeout."
+		}
+		if e.Stage == "probe" {
+			return "The stream opened, but identifying its audio and video took too long."
+		}
 		return "The channel source isn't responding (the provider took too long)."
 	case "cancelled":
 		return "The Live TV request was cancelled."
@@ -99,6 +172,9 @@ func (e *TuneError) Error() string {
 	case "unsupported":
 		return "The Live TV source returned an unsupported stream format."
 	default:
+		if e.Stage == "probe" {
+			return "The stream opened, but Ether could not identify its audio and video."
+		}
 		return "The live channel could not be started."
 	}
 }
@@ -186,6 +262,9 @@ func (e *TuneError) LogAttrs() []any {
 	if e.ownerCause != nil {
 		attrs = append(attrs, "opening_error", e.ownerCause)
 	}
+	if e.PlaybackCDN {
+		attrs = append(attrs, "owner_fix", "add the blocked host to this Live TV source's Playback CDN domains")
+	}
 	return attrs
 }
 
@@ -201,10 +280,41 @@ func (s *Service) sessionLog(ss *session) *slog.Logger {
 		"source", ss.info.Channel.SourceID, "client", ss.caps.ClientID, "product", ss.caps.Product)
 }
 
-// observeMedia forwards streaming writes without buffering. It records the
-// first successful media response separately from a request or a ready encoder.
-// Repeated failures are bounded to one warning per session per five seconds.
+// manifestDelivery observes delegated playlist output without recording playback.
+type manifestDelivery struct {
+	http.ResponseWriter
+	status  int
+	hasBody bool
+	failed  bool
+}
+
+func (w *manifestDelivery) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *manifestDelivery) WriteHeader(status int) {
+	if w.status == 0 && status >= 200 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *manifestDelivery) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.hasBody = w.hasBody || n > 0
+	w.failed = w.failed || err != nil || n != len(p)
+	return n, err
+}
+
+func (w *manifestDelivery) delivered() bool {
+	return w.status >= 200 && w.status < 300 && w.hasBody && !w.failed
+}
+
+// mediaObservation forwards streaming writes without buffering and records the
+// first successful delivery. It warns at most once per session every five seconds.
 type mediaObservation struct {
+	requestCtx context.Context
 	http.ResponseWriter
 	s           *Service
 	ss          *session
@@ -214,6 +324,8 @@ type mediaObservation struct {
 	credited    int
 	writeFailed bool
 	continuous  bool
+	head        bool
+	shortWrite  bool
 }
 
 func (w *mediaObservation) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -240,6 +352,7 @@ func (w *mediaObservation) Write(p []byte) (int, error) {
 	}
 	w.bytes += n
 	w.writeFailed = w.writeFailed || err != nil
+	w.shortWrite = w.shortWrite || n != len(p)
 	if n > 0 && err == nil && w.status >= 200 && w.status < 300 {
 		var firstContinuous bool
 		var snap core.PlaySession
@@ -250,7 +363,7 @@ func (w *mediaObservation) Write(p []byte) (int, error) {
 		if w.continuous {
 			w.ss.last = obsNow
 			w.ss.mediaStarted = true
-			if !w.ss.firstMediaDelivered {
+			if !w.ss.closed && !w.ss.firstMediaDelivered {
 				w.ss.firstMediaDelivered = true
 				w.ss.firstDeliveredAt = obsNow
 				firstContinuous = true
@@ -274,6 +387,13 @@ func (w *mediaObservation) Flush() {
 func (s *Service) observeMedia(w http.ResponseWriter, ss *session) *mediaObservation {
 	return &mediaObservation{ResponseWriter: w, s: s, ss: ss, started: time.Now()}
 }
+func (s *Service) observeRequestedMedia(w http.ResponseWriter, r *http.Request, ss *session) *mediaObservation {
+	observation := s.observeMedia(w, ss)
+	observation.requestCtx = r.Context()
+	observation.head = r.Method == http.MethodHead
+	return observation
+}
+
 func (s *Service) observeContinuousMedia(w http.ResponseWriter, ss *session) *mediaObservation {
 	return &mediaObservation{ResponseWriter: w, s: s, ss: ss, started: time.Now(), continuous: true}
 }
@@ -284,11 +404,17 @@ func (w *mediaObservation) done() {
 	now := time.Now()
 	var snap core.PlaySession
 	ss.mu.Lock()
+	if success && !w.shortWrite && !w.head && w.requestCtx != nil && w.requestCtx.Err() == nil {
+		w.s.renewViewerLeaseLocked(ss)
+	}
 	if rem := w.bytes - w.credited; rem > 0 {
 		ss.bytesServed += int64(rem)
 		w.credited = w.bytes
 	}
-	first := success && !ss.firstMediaDelivered
+	first := success && !ss.closed && !ss.firstMediaDelivered
+	if !success && w.requestCtx != nil && errors.Is(w.requestCtx.Err(), context.Canceled) {
+		ss.clientMediaCancelled = true
+	}
 	if first {
 		obsNow := w.s.clockNow()
 		ss.firstMediaDelivered = true

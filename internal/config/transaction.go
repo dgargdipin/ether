@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -51,15 +52,24 @@ func (s *Store) commitUpdate(ctx context.Context, db *sql.DB, edit func(*Config)
 	backend, version, notifier, opts := s.shared, s.sharedVer, s.notifier, s.sharedOpts
 	s.mu.RUnlock()
 	changed := !sameConfig(before, next)
+	sharedChanged := false
+	if changed {
+		if err := s.backupSettings(); err != nil {
+			return nil, err
+		}
+	}
 	if backend != nil {
 		saver, ok := backend.(interface {
+			LoadSharedTx(context.Context, *sql.Tx) (SharedDoc, bool, error)
 			SaveSharedTx(context.Context, *sql.Tx, SharedDoc, int64) (int64, error)
 			LockSharedVersion(context.Context, *sql.Tx) (int64, error)
 		})
 		if !ok {
 			return nil, errors.New("Could not save viewer rules with the viewer change.")
 		}
-		if !changed {
+		sharedBefore, sharedNext := SharedJSON(before), SharedJSON(next)
+		sharedChanged = !bytes.Equal(sharedBefore, sharedNext)
+		if !sharedChanged {
 			current, err := saver.LockSharedVersion(ctx, tx)
 			if err != nil {
 				return nil, err
@@ -67,15 +77,30 @@ func (s *Store) commitUpdate(ctx context.Context, db *sql.DB, edit func(*Config)
 			if current != version {
 				return nil, ErrSharedConflict
 			}
-			return nil, tx.Commit()
-		}
-		doc, err := s.sealShared(SharedJSON(next))
-		if err != nil {
-			return nil, err
-		}
-		version, err = saver.SaveSharedTx(ctx, tx, SharedDoc{Doc: doc, KeyFingerprint: s.KeyFingerprint()}, version)
-		if err != nil {
-			return nil, fmt.Errorf("could not save shared viewer rules: %w", err)
+		} else {
+			stored, found, err := saver.LoadSharedTx(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			if !found || stored.Version != version {
+				return nil, ErrSharedConflict
+			}
+			plain, err := s.openShared(stored)
+			if err != nil {
+				return nil, err
+			}
+			plain, err = patchShared(plain, sharedBefore, sharedNext)
+			if err != nil {
+				return nil, err
+			}
+			doc, err := s.sealShared(plain)
+			if err != nil {
+				return nil, err
+			}
+			version, err = saver.SaveSharedTx(ctx, tx, SharedDoc{Doc: doc, KeyFingerprint: s.KeyFingerprint()}, version)
+			if err != nil {
+				return nil, fmt.Errorf("could not save shared viewer rules: %w", err)
+			}
 		}
 	}
 	if !changed {
@@ -95,7 +120,7 @@ func (s *Store) commitUpdate(ctx context.Context, db *sql.DB, edit func(*Config)
 	subs := append([]func(Config){}, s.subs...)
 	s.mu.Unlock()
 	return func() {
-		if backend != nil && notifier != nil {
+		if sharedChanged && notifier != nil {
 			notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opts.Timeout)
 			defer cancel()
 			if err := notifier.Publish(notifyCtx, SharedTopic, []byte(strconv.FormatInt(version, 10))); err != nil {

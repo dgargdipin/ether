@@ -67,11 +67,9 @@ func mergeBrowseTimePrefixes(prefixes []browseTimePrefix, q frontend.ItemQuery, 
 	for len(out) < limit && h.Len() > 0 {
 		prefix := &h.prefixes[0]
 		item := prefix.items[0]
-		if !q.IndexedOnly || !seen[item.Key] {
+		if !seen[item.Key] {
 			out = append(out, item)
-			if q.IndexedOnly {
-				seen[item.Key] = true
-			}
+			seen[item.Key] = true
 		}
 		prefix.items = prefix.items[1:]
 		if len(prefix.items) == 0 {

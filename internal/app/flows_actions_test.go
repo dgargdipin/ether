@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flows"
 	"github.com/braedonsaunders/ether/internal/flows/actions"
-	"github.com/braedonsaunders/ether/internal/flows/templates"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -53,10 +53,16 @@ func TestAppRegisterBuiltinFlowActionsAndTemplates(t *testing.T) {
 		Actions:  reg,
 		Triggers: flows.NewTriggerRegistry(),
 	}
-	for _, tpl := range templates.All() {
-		f, err := templates.Instantiate(tpl.ID, nil)
-		if err != nil {
-			t.Fatalf("template %q instantiate: %v", tpl.ID, err)
+	for _, tpl := range admin.DefaultFlowTemplates() {
+		params := map[string]any{}
+		for _, p := range tpl.Params {
+			if p.Required && p.Default == nil {
+				params[p.Key] = "sample-value"
+			}
+		}
+		f, fieldErrs := admin.InstantiateFlowTemplate(tpl, "", "", nil, params)
+		if len(fieldErrs) > 0 {
+			t.Fatalf("template %q instantiate: %+v", tpl.ID, fieldErrs)
 		}
 		res := flows.ValidateFlow(f, valOpts)
 		if !res.Valid {

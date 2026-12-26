@@ -133,7 +133,7 @@ export function PublishedAddressesDrawer({
       description={appName}
       size="md"
       footer={
-        <div className="flex w-full justify-end gap-2">
+        <div className="flex w-full flex-wrap justify-end gap-2">
           <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
             {t("Cancel")}
           </Button>
@@ -164,7 +164,7 @@ export function PublishedAddressesDrawer({
                   onClick={() => {
                     addAddress(candidate);
                   }}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1.5 text-left font-mono text-xs text-fg transition-colors hover:border-primary/50 hover:bg-primary/5 hover:text-primary disabled:opacity-50"
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1.5 text-left font-mono text-xs text-fg transition-colors hover:border-primary/50 hover:bg-primary/5 hover:text-primary disabled:opacity-50 max-md:min-h-10"
                 >
                   <Plus size={13} className="shrink-0 text-primary" aria-hidden />
                   <span className="truncate">{candidate}</span>
@@ -178,7 +178,7 @@ export function PublishedAddressesDrawer({
           <label htmlFor={`${appId}-published-input`} className="block text-sm font-medium text-fg">
             {t("Add an address")}
           </label>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               id={`${appId}-published-input`}
               aria-label={t("Add an address")}
@@ -186,7 +186,7 @@ export function PublishedAddressesDrawer({
               inputMode="url"
               autoComplete="off"
               spellCheck={false}
-              className="flex-1 font-mono text-sm"
+              className="min-w-44 flex-1 font-mono text-sm"
               placeholder={subExample}
               value={input}
               disabled={saving}

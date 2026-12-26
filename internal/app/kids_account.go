@@ -39,38 +39,60 @@ func (a *App) kidsStatusOf(ctx context.Context, id int64) (*core.User, safety.Po
 }
 
 func (a *App) enableKids(ctx context.Context, id int64, age, timezone string) ([]string, error) {
-	u, p, _, err := a.kidsStatusOf(ctx, id)
+	return a.setKidsAge(ctx, id, age, timezone, false)
+}
+
+func (a *App) setKidsAge(ctx context.Context, id int64, age, timezone string, requireKid bool) ([]string, error) {
+	u, err := a.users.ActiveUser(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if u == nil {
+		return nil, core.ErrNotFound
 	}
 	if u.IsOwner {
 		return nil, errKidsOwner
 	}
-	if age == "" {
-		age = p.KidsAge
-	}
-	age = safety.NormalizeKidsAge(age)
-	previous := p.KidsAge
-	warnings := p.LimitWarnings
-	changes := safety.ApplyKidsDefaults(&p, previous, age)
-	p.LimitWarnings = warnings
-	p.KidProfile = true
-	if p.Timezone == "" && strings.TrimSpace(timezone) != "" {
-		if _, err := time.LoadLocation(timezone); err == nil {
-			p.Timezone = timezone
-		}
-	}
-	if err := p.Validate(); err != nil {
+	current, err := a.safety.FreshPolicy(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	if rating := safety.KidsRating(u.MaxContentRating, previous, age); rating != u.MaxContentRating {
-		u.MaxContentRating = rating
-		if err := a.users.UpdateUser(ctx, *u); err != nil {
+	if requireKid && !current.KidProfile {
+		return nil, core.ErrNotFound
+	}
+	if age == "" {
+		age = current.KidsAge
+	}
+	age = safety.NormalizeKidsAge(age)
+	ratingChanged := false
+	if rating := safety.KidsRating(u.MaxContentRating, current.KidsAge, age); rating != u.MaxContentRating {
+		if err := a.users.SetManagedViewerMaxRating(ctx, id, u.MaxContentRating, rating); err != nil {
 			return nil, err
 		}
+		ratingChanged = true
+	}
+	var changes []string
+	if err := a.safety.Patch(ctx, id, func(p *safety.Policy) error {
+		if requireKid && !p.KidProfile {
+			return core.ErrNotFound
+		}
+		previous, warnings := p.KidsAge, p.LimitWarnings
+		changes = safety.ApplyKidsDefaults(p, previous, age)
+		p.LimitWarnings = warnings
+		p.KidProfile = true
+		if p.Timezone == "" && strings.TrimSpace(timezone) != "" {
+			if _, err := time.LoadLocation(timezone); err == nil {
+				p.Timezone = timezone
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if ratingChanged {
 		changes = append(changes, "rating")
 	}
-	return changes, a.safety.Put(ctx, id, p)
+	return changes, nil
 }
 
 func (a *App) disableKids(ctx context.Context, id int64, undo bool) ([]string, error) {

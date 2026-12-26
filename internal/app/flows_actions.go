@@ -27,10 +27,10 @@ func (a *App) flowActionDeps() actions.Deps {
 		rstore = actions.NewRestrictionStore(a.db, nil)
 	}
 	var exportSink actions.ExportSink
-	if a.opts.DataDir != "" {
+	if dir := a.flowExportsDir(); dir != "" {
 		exportSink = &actions.FileExportSink{
-			Dir:             filepath.Join(a.opts.DataDir, "flows-exports"),
-			BaseDownloadURL: "/api/flows/exports",
+			Dir:             dir,
+			BaseDownloadURL: "/ether/api/flows/exports",
 			MaxFiles:        50,
 		}
 	}
@@ -54,6 +54,13 @@ func (a *App) flowActionDeps() actions.Deps {
 		Releases:     appFlowReleases{app: a},
 		Log:          log.With("component", "flow-actions"),
 	}
+}
+
+func (a *App) flowExportsDir() string {
+	if a.opts.DataDir == "" {
+		return ""
+	}
+	return filepath.Join(a.opts.DataDir, "flows-exports")
 }
 
 // registerBuiltinFlowActions registers all 13 built-in Flow actions backed by
@@ -84,7 +91,7 @@ func (p appFlowPlayback) ListSessions(ctx context.Context) ([]actions.ActiveSess
 	if p.app == nil {
 		return nil, nil
 	}
-	raw := ownerPlayback{Playback: p.app.playback, app: p.app}.Sessions()
+	raw := ownerPlayback{Playback: p.app.playback, app: p.app}.Sessions(ctx)
 	out := make([]actions.ActiveSession, 0, len(raw))
 	for _, s := range raw {
 		if s == nil {
@@ -649,7 +656,7 @@ func (s appFlowSources) RefreshSource(ctx context.Context, sourceKind, sourceID 
 		if s.app.livetv == nil {
 			return actions.RefreshResult{}, errors.New("Live TV service unavailable")
 		}
-		if err := s.app.livetv.RefreshGuide(ctx); err != nil {
+		if err := s.app.refreshLiveTVGuide(ctx); err != nil {
 			return actions.RefreshResult{}, err
 		}
 		return actions.RefreshResult{Target: "guide", Kind: sourceKind}, nil
@@ -658,17 +665,17 @@ func (s appFlowSources) RefreshSource(ctx context.Context, sourceKind, sourceID 
 		if s.app.livetv == nil {
 			return actions.RefreshResult{}, errors.New("Live TV service unavailable")
 		}
-		src, err := s.app.livetv.RefreshSource(ctx, sourceID)
+		src, err := s.app.refreshLiveTVSource(ctx, sourceID)
 		if err != nil {
 			return actions.RefreshResult{}, err
 		}
-		return actions.RefreshResult{Target: src.ID, Kind: sourceKind, Items: src.ChannelCount}, nil
+		return actions.RefreshResult{Target: src.ID, Kind: sourceKind, Items: src.Channels}, nil
 
 	case "livetv_vod":
 		if s.app.livetv == nil {
 			return actions.RefreshResult{}, errors.New("Live TV service unavailable")
 		}
-		if err := s.app.livetv.RefreshVOD(ctx, sourceID); err != nil {
+		if err := s.app.refreshLiveTVVOD(ctx, sourceID); err != nil {
 			return actions.RefreshResult{}, err
 		}
 		return actions.RefreshResult{Target: sourceID, Kind: sourceKind}, nil

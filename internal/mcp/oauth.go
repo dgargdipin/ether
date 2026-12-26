@@ -90,13 +90,18 @@ func validRedirect(s string) bool {
 	if u.Scheme != "http" {
 		return false
 	}
-	h := strings.ToLower(u.Hostname())
-	return h == "localhost" || h == "127.0.0.1"
+	return isLoopbackRedirectHost(u.Hostname())
 }
+func isLoopbackRedirectHost(host string) bool {
+	h := strings.ToLower(host)
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 func (p *Pairing) OAuthHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if v := checkBoundary(r, p.opts.AllowedHosts, nil); v != nil {
+		base := requestOrigin(r, p.opts.ExternalOrigin)
+		if v := checkBoundary(r, base, p.opts.AllowedHosts, nil); v != nil {
 			http.Error(w, v.message, v.status)
 			return
 		}
@@ -106,19 +111,19 @@ func (p *Pairing) OAuthHandler() http.Handler {
 				w.WriteHeader(405)
 				return
 			}
-			writeJSON(w, 200, map[string]any{"resource": absoluteURL(r, "/ether/mcp"), "authorization_servers": []string{absoluteURL(r, "")}, "scopes_supported": []string{"read", "full"}, "bearer_methods_supported": []string{"header"}})
+			writeJSON(w, 200, map[string]any{"resource": base + resourcePath, "authorization_servers": []string{base}, "scopes_supported": []string{"read", "full"}, "bearer_methods_supported": []string{"header"}})
 		case "/.well-known/oauth-authorization-server":
 			if r.Method != http.MethodGet {
 				w.WriteHeader(405)
 				return
 			}
-			writeJSON(w, 200, map[string]any{"issuer": absoluteURL(r, ""), "authorization_endpoint": absoluteURL(r, "/ether/oauth/authorize"), "token_endpoint": absoluteURL(r, "/ether/oauth/token"), "registration_endpoint": absoluteURL(r, "/ether/oauth/register"), "response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code"}, "token_endpoint_auth_methods_supported": []string{"none"}, "code_challenge_methods_supported": []string{"S256"}, "scopes_supported": []string{"read", "full"}})
+			writeJSON(w, 200, map[string]any{"issuer": base, "authorization_endpoint": base + "/ether/oauth/authorize", "token_endpoint": base + "/ether/oauth/token", "registration_endpoint": base + "/ether/oauth/register", "response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code"}, "token_endpoint_auth_methods_supported": []string{"none"}, "code_challenge_methods_supported": []string{"S256"}, "scopes_supported": []string{"read", "full"}})
 		case "/ether/oauth/register":
 			p.register(w, r)
 		case "/ether/oauth/authorize":
-			p.authorize(w, r)
+			p.authorize(w, r, base)
 		case "/ether/oauth/token":
-			p.token(w, r)
+			p.token(w, r, base)
 		default:
 			http.NotFound(w, r)
 		}
@@ -221,7 +226,18 @@ func canonicalScope(raw string) (string, bool) {
 	}
 	return granted, true
 }
-func (p *Pairing) authorize(w http.ResponseWriter, r *http.Request) {
+
+const resourcePath = "/ether/mcp"
+
+func validResource(resource, base string) bool {
+	if resource == "" {
+		return true
+	}
+	origin, ok := strings.CutSuffix(resource, resourcePath)
+	return ok && sameOrigin(origin, base)
+}
+
+func (p *Pairing) authorize(w http.ResponseWriter, r *http.Request, base string) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(405)
 		return
@@ -233,10 +249,6 @@ func (p *Pairing) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	client, redirect, challenge := q.Get("client_id"), q.Get("redirect_uri"), q.Get("code_challenge")
 	scope, scopeOK := canonicalScope(q.Get("scope"))
-	resource := q.Get("resource")
-	if resource == "" {
-		resource = absoluteURL(r, "/ether/mcp")
-	}
 	var redirects string
 	err := p.opts.DB.QueryRowContext(r.Context(), `SELECT redirects FROM mcp_oauth_clients WHERE id=?`, client).Scan(&redirects)
 	var uris []string
@@ -248,7 +260,7 @@ func (p *Pairing) authorize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	decoded, e := base64.RawURLEncoding.DecodeString(challenge)
-	if err != nil || !found || q.Get("response_type") != "code" || q.Get("code_challenge_method") != "S256" || e != nil || len(decoded) != 32 || base64.RawURLEncoding.EncodeToString(decoded) != challenge || !scopeOK || resource != absoluteURL(r, "/ether/mcp") || len(q.Get("state")) > 1024 {
+	if err != nil || !found || q.Get("response_type") != "code" || q.Get("code_challenge_method") != "S256" || e != nil || len(decoded) != 32 || base64.RawURLEncoding.EncodeToString(decoded) != challenge || !scopeOK || !validResource(q.Get("resource"), base) || len(q.Get("state")) > 1024 {
 		oauthError(w, "invalid_request")
 		return
 	}
@@ -258,8 +270,9 @@ func (p *Pairing) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := p.now().UnixMilli()
-	_, _ = p.opts.DB.ExecContext(r.Context(), `DELETE FROM mcp_oauth_requests WHERE expires<=?`, now)
-	result, e := p.opts.DB.ExecContext(r.Context(), `INSERT INTO mcp_oauth_requests(id,client_id,redirect_uri,state,challenge,scope,resource,expires) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM mcp_oauth_requests)<4096`, id, client, redirect, q.Get("state"), challenge, scope, resource, p.now().Add(10*time.Minute).UnixMilli())
+	// The redirect references this row immediately. Expired rows are pruned
+	// by periodic maintenance and do not count against active requests.
+	result, e := p.opts.DB.ExecContext(r.Context(), `INSERT INTO mcp_oauth_requests(id,client_id,redirect_uri,state,challenge,scope,resource,expires) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM mcp_oauth_requests WHERE expires>?)<4096`, id, client, redirect, q.Get("state"), challenge, scope, base+resourcePath, now+(10*time.Minute).Milliseconds(), now)
 	if e != nil {
 		http.Error(w, "unavailable", 500)
 		return
@@ -284,8 +297,7 @@ func (p *Pairing) authorizationDetails(w http.ResponseWriter, r *http.Request) {
 	var redirectLocal bool
 	if u, err := url.Parse(redirectURI); err == nil && u.Host != "" {
 		redirectHost = u.Host
-		h := strings.ToLower(u.Hostname())
-		redirectLocal = h == "localhost" || h == "127.0.0.1" || h == "::1"
+		redirectLocal = isLoopbackRedirectHost(u.Hostname())
 	}
 	writeJSON(w, 200, map[string]any{
 		"name":          name,
@@ -340,7 +352,7 @@ func (p *Pairing) authorizationDecision(w http.ResponseWriter, r *http.Request) 
 	u.RawQuery = q.Encode()
 	writeJSON(w, 200, map[string]any{"redirect": u.String()})
 }
-func (p *Pairing) token(w http.ResponseWriter, r *http.Request) {
+func (p *Pairing) token(w http.ResponseWriter, r *http.Request, base string) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(405)
 		return
@@ -365,14 +377,21 @@ func (p *Pairing) token(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, "invalid_grant")
 		return
 	}
-	client, redirect, resource := r.PostForm.Get("client_id"), r.PostForm.Get("redirect_uri"), r.PostForm.Get("resource")
-	if resource == "" {
-		resource = absoluteURL(r, "/ether/mcp")
+	requestedResource := r.PostForm.Get("resource")
+	if !validResource(requestedResource, base) {
+		oauthError(w, "invalid_grant")
+		return
 	}
+	if requestedResource == "" {
+		requestedResource = base + resourcePath
+	}
+	client, redirect := r.PostForm.Get("client_id"), r.PostForm.Get("redirect_uri")
 	challenge := hashCode(verifier)
 	var scope, name string
 	var owner int64
-	err := p.opts.DB.QueryRowContext(r.Context(), `DELETE FROM mcp_oauth_codes WHERE hash=? AND client_id=? AND redirect_uri=? AND resource=? AND challenge=? AND expires>? RETURNING owner_id,scope`, hashCode(r.PostForm.Get("code")), client, redirect, resource, challenge, p.now().UnixMilli()).Scan(&owner, &scope)
+	// An in-flight code may have stored the equivalent resource with an
+	// explicit default port. Accept that spelling when the client sends it.
+	err := p.opts.DB.QueryRowContext(r.Context(), `DELETE FROM mcp_oauth_codes WHERE hash=? AND client_id=? AND redirect_uri=? AND resource IN (?,?) AND challenge=? AND expires>? RETURNING owner_id,scope`, hashCode(r.PostForm.Get("code")), client, redirect, base+resourcePath, requestedResource, challenge, p.now().UnixMilli()).Scan(&owner, &scope)
 	if err != nil {
 		oauthError(w, "invalid_grant")
 		return

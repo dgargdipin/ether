@@ -2,7 +2,9 @@ package plex
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/go-chi/chi/v5"
 )
@@ -178,22 +181,15 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 		addBucket(f.Identifier, f.Title, liveProviderPath+"/watchnow/categories/"+f.Identifier)
 	}
 	addBucket("tonight", "On Tonight", liveProviderPath+"/watchnow/tonight")
-	// Each batch temporarily holds at most 32 channels' guide. Retained entries
-	// and buckets have hard caps; a 10,000-channel guide is never materialized.
-	for start := 0; start < len(cs); start += 32 {
-		if err := ctx.Err(); err != nil {
+	// Merge one projection batch at a time. Retained entries and buckets have
+	// hard caps, even when several batches share a guide read.
+	for batch, err := range liveGuideBatches(ctx, live, viewer, now, now.Add(26*time.Hour), cs) {
+		if err != nil {
 			return nil, err
 		}
-		chunk := cs[start:min(start+32, len(cs))]
-		ids := make([]string, len(chunk))
-		channels := map[string]frontend.LiveTVChannel{}
-		for i, c := range chunk {
-			ids[i] = c.ID
+		channels := make(map[string]frontend.LiveTVChannel, len(batch.channels))
+		for _, c := range batch.channels {
 			channels[c.ID] = c
-		}
-		ps, e := live.GuideForChannels(ctx, viewer, now, now.Add(26*time.Hour), ids)
-		if e != nil {
-			return nil, e
 		}
 		found := map[string]bool{}
 		appendItem := func(id string, p frontend.LiveTVProgramme) {
@@ -214,7 +210,7 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 				out.buckets[at].items = append(out.buckets[at].items, p)
 			}
 		}
-		for _, p := range ps {
+		for _, p := range batch.programmes {
 			c, ok := channels[p.ChannelID]
 			if !ok || !p.End.After(now) {
 				continue
@@ -251,7 +247,7 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 				appendItem("tonight", p)
 			}
 		}
-		for _, c := range chunk {
+		for _, c := range batch.channels {
 			if !found[c.ID] {
 				appendItem("all", frontend.LiveTVProgramme{ChannelID: c.ID})
 			}
@@ -319,28 +315,123 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 }
 
 func (s *Server) liveDiscoveryItems(r *http.Request, id string, limit int) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
-	snapshot := s.liveDiscoverySnapshot(r.Context(), FromContext(r.Context()).User)
+	viewer := FromContext(r.Context()).User
+	if id != "all" {
+		if reader, ok := s.svc().liveTV.(frontend.LiveTVGuideShelfReader); ok {
+			now := s.now()
+			from, until := now, now.Add(26*time.Hour)
+			if id == "tonight" {
+				from = time.Date(now.Year(), now.Month(), now.Day(), 18, 0, 0, 0, now.Location())
+				if !now.Before(from.Add(8 * time.Hour)) {
+					from = from.AddDate(0, 0, 1)
+				}
+				until = from.Add(8 * time.Hour)
+			} else if encoded, ok := strings.CutPrefix(id, "genre-"); ok {
+				raw, err := base64.RawURLEncoding.DecodeString(encoded)
+				if err != nil {
+					return nil, nil, frontend.ErrNotFound
+				}
+				id = string(raw)
+			}
+			items, channels, err := reader.GuideShelf(r.Context(), viewer, from, until, id, limit)
+			byID := make(map[string]frontend.LiveTVChannel, len(channels))
+			for _, ch := range channels {
+				byID[ch.ID] = ch
+			}
+			return items, byID, err
+		}
+	}
+	if id == "all" && buildingHomeScreen(r.Context()) {
+		if reader, ok := s.svc().liveTV.(frontend.LiveTVOnNowSampler); ok {
+			items, channels, err := s.liveDiscoverySample(r, reader, s.now(), limit)
+			if err != nil {
+				responseexpiry.Note(r.Context(), s.now())
+			}
+			return items, channels, err
+		}
+	}
+	snapshot := s.liveDiscoverySnapshot(r.Context(), viewer)
+	items, channels, err := s.liveDiscoveryBucketItems(r, snapshot, id, limit)
+	if id != "all" {
+		return items, channels, err
+	}
+	now := s.now()
+	for _, p := range items {
+		if p.ID != "" && liveProgrammeOnAir(p, now) {
+			return items, channels, err
+		}
+	}
+	// A cold build, expired airings or a temporarily unavailable category
+	// index must not hide the current guide.
+	sampler, ok := s.svc().liveTV.(frontend.LiveTVOnNowSampler)
+	if !ok || !s.liveTVEnabled() || viewer == nil || !s.svc().liveTV.VisibleTo(r.Context(), viewer) {
+		return items, channels, err
+	}
+	current, currentChannels, sampleErr := s.liveDiscoverySample(r, sampler, now, limit)
+	if sampleErr == nil && len(current) > 0 {
+		return current, currentChannels, nil
+	}
+	return items, channels, err
+}
+
+func (s *Server) liveDiscoveryBucketItems(r *http.Request, snapshot *liveDiscoverySnapshot, id string, limit int) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
 	if snapshot == nil {
 		return nil, nil, frontend.ErrNotAvailable
 	}
 	for _, b := range snapshot.buckets {
 		if b.id == id {
-			policy, ok := s.svc().liveTV.(frontend.LiveTVDiscoveryPolicy)
-			if !ok {
-				return nil, nil, frontend.ErrNotAvailable
-			}
-			// Recheck current policy, including future programme ratings, before every
-			// response. Cached viewer data never grants access after a policy edit.
-			items, channels, err := policy.FilterDiscovery(r.Context(), FromContext(r.Context()).User, b.items[:min(limit, len(b.items))])
-			byID := map[string]frontend.LiveTVChannel{}
-			for _, c := range channels {
-				byID[c.ID] = c
-			}
-			return items, byID, err
+			return s.filterLiveDiscovery(r, b.items[:min(limit, len(b.items))])
 		}
 	}
 	return nil, nil, frontend.ErrNotFound
 }
+
+func (s *Server) filterLiveDiscovery(r *http.Request, candidates []frontend.LiveTVProgramme) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
+	policy, ok := s.svc().liveTV.(frontend.LiveTVDiscoveryPolicy)
+	if !ok {
+		return nil, nil, frontend.ErrNotAvailable
+	}
+	// Both prepared shelves and the current sample honor the current viewer's
+	// channel, group and programme restrictions.
+	items, channels, err := policy.FilterDiscovery(r.Context(), FromContext(r.Context()).User, candidates)
+	byID := make(map[string]frontend.LiveTVChannel, len(channels))
+	for _, c := range channels {
+		byID[c.ID] = c
+	}
+	return items, byID, err
+}
+
+func (s *Server) liveDiscoverySample(r *http.Request, sampler frontend.LiveTVOnNowSampler, now time.Time, limit int) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
+	channels, programmes, err := sampler.SampleOnNow(r.Context(), FromContext(r.Context()).User, now, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	byChannel := make(map[string]frontend.LiveTVProgramme, len(programmes))
+	for _, p := range programmes {
+		if liveProgrammeOnAir(p, now) {
+			byChannel[p.ChannelID] = p
+		}
+	}
+	sort.SliceStable(channels, func(i, j int) bool {
+		if channels[i].Number != channels[j].Number {
+			return compareChannelNum(channels[i].Number, channels[j].Number)
+		}
+		return channels[i].ID < channels[j].ID
+	})
+	candidates := make([]frontend.LiveTVProgramme, 0, len(channels))
+	for _, c := range channels {
+		if p, ok := byChannel[c.ID]; ok {
+			candidates = append(candidates, p)
+		}
+	}
+	for _, c := range channels {
+		if _, ok := byChannel[c.ID]; !ok {
+			candidates = append(candidates, frontend.LiveTVProgramme{ChannelID: c.ID})
+		}
+	}
+	return s.filterLiveDiscovery(r, candidates)
+}
+
 func (s *Server) liveDiscoveryToMetadata(r *http.Request, ps []frontend.LiveTVProgramme, cs map[string]frontend.LiveTVChannel) []model.Metadata {
 	r = s.withProgrammeGuideLogos(r, ps, cs)
 	out := make([]model.Metadata, 0, len(ps))
@@ -348,10 +439,29 @@ func (s *Server) liveDiscoveryToMetadata(r *http.Request, ps []frontend.LiveTVPr
 	for _, p := range ps {
 		c := cs[p.ChannelID]
 		if p.ID == "" {
-			out = append(out, s.liveChannelMetadata(r, c))
+			md := s.liveChannelMetadata(r, c)
+			md.LiveChannel = c.ID
+			out = append(out, md)
 			continue
 		}
-		out = append(out, s.liveProgrammeMetadata(c, p, liveProgrammeOnAir(p, now), s.liveGuideLogo(r, c)))
+		md, onAir := s.liveChannelMatchAiringMetadata(r, c, p, now, "")
+		md.LiveChannel, md.LiveStart, md.LiveEnd = c.ID, p.Start.Unix(), p.End.Unix()
+		if onAir && c.Name != "" {
+			// Keep the programme visible on narrow cards even when the
+			// channel name is long. For episodes, the series has its own line.
+			title := strings.TrimSpace(p.Item.Title)
+			if md.Type == "episode" {
+				if episode := strings.TrimSpace(p.Item.EpisodeTitle); episode != "" {
+					title = episode
+				} else if title == "" {
+					title = strings.TrimSpace(md.GrandparentTitle)
+				}
+			}
+			if title != "" && !strings.EqualFold(title, strings.TrimSpace(c.Name)) {
+				md.Title = title + " · " + c.Name
+			}
+		}
+		out = append(out, md)
 	}
 	return out
 }
@@ -399,6 +509,10 @@ func (s *Server) liveDiscoveryMetadata(r *http.Request, captured *[]frontend.Liv
 		}
 	}
 	ps, cs, err := s.liveDiscoveryItems(r, id, liveDiscoveryItemsMax)
+	if errors.Is(err, frontend.ErrNotFound) && strings.HasPrefix(id, "genre-") {
+		// A valid genre can fall out of the current guide between visits.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

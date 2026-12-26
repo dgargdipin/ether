@@ -73,6 +73,16 @@ func (s *Service) readCollection(ctx context.Context, viewer *core.Viewer, key c
 			return c, nil
 		}
 	}
+	if key.IsHomeNetwork() && !personal {
+		cards, err := s.PageArtworkSmartCollections(frontend.WithCollectionCardArtwork(ctx), v, []core.RatingKey{key})
+		if err != nil {
+			return core.Collection{}, err
+		}
+		if card, found := cards[key]; found {
+			return card, nil
+		}
+		return core.Collection{}, core.ErrNotFound
+	}
 	src, ok := s.d.Collections.(collectionReadSource)
 	if !ok || key.Kind() != core.KindSmart || key.IsEphemeral() {
 		return core.Collection{}, core.ErrNotFound
@@ -94,6 +104,9 @@ func (s *Service) CollectionReadItems(ctx context.Context, viewer *core.Viewer, 
 		return frontend.CollectionCardPage{}, err
 	}
 	viewer = active
+	if key.IsHomeNetwork() && !personal {
+		return s.OpenCollectionCard(ctx, viewer, key, after, offset, limit)
+	}
 	ctx = core.WithCatalogViewer(s.NoProviderWait(ctx), viewer)
 	col, err := s.readCollection(ctx, viewer, key, personal, false)
 	if err != nil {
@@ -164,4 +177,88 @@ func (s *Service) CollectionReadItems(ctx context.Context, viewer *core.Viewer, 
 		page.Titles, err = s.allowTitles(ctx, viewer, ordered)
 	}
 	return page, err
+}
+
+// CollectionPreviewTitles reads the leading titles of a row of shared
+// collections. The viewer, headers, titles and permissions are each resolved
+// once for the row; only the indexed member seek runs per collection.
+func (s *Service) CollectionPreviewTitles(ctx context.Context, viewer *core.Viewer, keys []core.RatingKey, limit int) (map[core.RatingKey][]core.Title, error) {
+	src, ok := s.d.Collections.(collectionReadSource)
+	if !ok || s.d.CachedGetMany == nil {
+		return nil, core.ErrNotAvailable
+	}
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return nil, err
+	}
+	ctx = core.WithCatalogViewer(s.NoProviderWait(ctx), v)
+	wanted := make([]core.RatingKey, 0, len(keys))
+	seen := map[core.RatingKey]bool{}
+	for _, key := range keys {
+		if key.Kind() == core.KindSmart && !key.IsEphemeral() && !seen[key] {
+			seen[key] = true
+			wanted = append(wanted, key)
+		}
+	}
+	if len(wanted) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	cols, err := src.CollectionReadHeaders(ctx, v, wanted, false)
+	if err != nil {
+		return nil, err
+	}
+	members := make(map[core.RatingKey][]core.RatingKey, len(wanted))
+	var titleKeys []core.RatingKey
+	listed := map[core.RatingKey]bool{}
+	for _, key := range wanted {
+		col := cols[key]
+		if col == nil || col.OwnerUserID != 0 || col.Upcoming || !s.d.Visibility.CollectionAllowed(v, col) {
+			continue
+		}
+		page, _, err := src.CollectionReadPage(ctx, v, key, -1, 0, limit)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			// One unreadable collection keeps its own artwork.
+			continue
+		}
+		for _, member := range page {
+			members[key] = append(members[key], member.Key)
+			if !listed[member.Key] {
+				listed[member.Key] = true
+				titleKeys = append(titleKeys, member.Key)
+			}
+		}
+	}
+	if len(titleKeys) == 0 {
+		return nil, nil
+	}
+	found, err := s.d.CachedGetMany(ctx, titleKeys)
+	if err != nil {
+		return nil, err
+	}
+	titles := make([]core.Title, 0, len(titleKeys))
+	for _, key := range titleKeys {
+		if title, ok := found[key]; ok {
+			titles = append(titles, title)
+		}
+	}
+	titles, err = s.allowTitles(ctx, v, titles)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[core.RatingKey]core.Title, len(titles))
+	for _, title := range titles {
+		allowed[title.Key] = title
+	}
+	out := make(map[core.RatingKey][]core.Title, len(members))
+	for key, list := range members {
+		for _, member := range list {
+			if title, ok := allowed[member]; ok {
+				out[key] = append(out[key], title)
+			}
+		}
+	}
+	return out, nil
 }

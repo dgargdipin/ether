@@ -1664,5 +1664,3 @@ export function createPagesMock(deps: Deps) {
 
   return { handle, preview, saved, collectionUsage, collectionPickedOn, removeCollectionRows };
 }
-
-export type PagesMock = ReturnType<typeof createPagesMock>;

@@ -4,10 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/httpjson"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/httpjson"
 )
 
 // TextResolver looks up a plugin string for a locale. It returns false when
@@ -47,10 +48,14 @@ func Handler(r *Registry, resolve TextResolver) http.Handler {
 		version := r.Version()
 		ds := r.List(kinds...)
 		for i := range ds {
-			ds[i].Label = resolveText(ds[i].Label, locale, resolve)
-			ds[i].Hint = resolveText(ds[i].Hint, locale, resolve)
-			if ds[i].Owner != Builtin && len(ds[i].Meta) > 0 && resolve != nil {
-				ds[i].Meta = resolveMeta(ds[i].Meta, ds[i].Owner, locale, resolve)
+			d := &ds[i]
+			d.Label = resolveText(d.Label, locale, resolve)
+			if d.Owner != Builtin && (d.Kind == KindRowSource || d.Kind == KindCollectionSource) {
+				d.Label.Resolved = ResolvePluginRowTitle(d.ID, d.Label.Resolved, nil)
+			}
+			d.Hint = resolveText(d.Hint, locale, resolve)
+			if d.Owner != Builtin && len(d.Meta) > 0 && resolve != nil {
+				d.Meta = resolveMeta(d.Meta, d.Owner, locale, resolve)
 			}
 		}
 		body, err := json.Marshal(Response{Version: version, Descriptors: ds})

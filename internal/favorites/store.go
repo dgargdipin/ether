@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -45,10 +46,11 @@ type Entry struct {
 // Options requires Marked to use the same DB as DB, so playlist creation and
 // favorite mutations share one transaction. Callbacks must recheck current access.
 type Options struct {
-	DB            *sql.DB
-	Active        func(context.Context, int64) (*core.User, error)
-	Allowed       func(context.Context, *core.User, Subject) bool
-	AllowedTitles func(context.Context, *core.User, []core.RatingKey) (bool, error)
+	DB               *sql.DB
+	Active           func(context.Context, int64) (*core.User, error)
+	Allowed          func(context.Context, *core.User, Subject) bool
+	AllTitlesAllowed func(context.Context, *core.User, []core.RatingKey) (bool, error)
+	AllowedTitles    func(context.Context, *core.User, []core.RatingKey) map[core.RatingKey]bool
 	// PreloadTitles, when set, reads in batches the titles a loop of
 	// Allowed calls is about to check one at a time, so a list of favorites
 	// costs a few statements instead of several per title.
@@ -73,7 +75,7 @@ func (s *Service) Generation() uint64 {
 	return s.gen.Load()
 }
 
-var ErrForbidden = errors.New("favorites: viewer or subject unavailable")
+var ErrForbidden = fmt.Errorf("favorites: viewer or subject unavailable: %w", core.ErrForbidden)
 
 func New(o Options) (*Service, error) {
 	if o.DB == nil || o.Active == nil || o.Allowed == nil || o.Changed == nil || o.Marked == nil {
@@ -119,7 +121,7 @@ func valid(s Subject) bool {
 			return key.Kind() == core.KindCollection || key.Kind() == core.KindSmart
 		}
 		// A plugin library's items (a track, an album, an artist, a book) are titles like any other.
-		return key.IsPluginKey() || key.Kind() == core.KindMovie || key.Kind() == core.KindShow || key.Kind() == core.KindSeason || key.Kind() == core.KindEpisode
+		return key.IsPluginKey() || key.IsLocalFileKey() || key.Kind() == core.KindMovie || key.Kind() == core.KindShow || key.Kind() == core.KindSeason || key.Kind() == core.KindEpisode
 	}
 	return true
 }
@@ -291,8 +293,18 @@ func (s *Service) Has(ctx context.Context, viewer *core.User, subject Subject) (
 	if err := s.authorize(ctx, viewer, subject); err != nil {
 		return false, err
 	}
+	return s.hasMembership(ctx, viewer.ID, subject)
+}
+
+// HasAdmittedTitle reads membership after the caller has authorized this viewer
+// and subject. It is read-only and must not be used for untrusted keys.
+func (s *Service) HasAdmittedTitle(ctx context.Context, viewerID int64, key core.RatingKey) (bool, error) {
+	return s.hasMembership(ctx, viewerID, Subject{Kind: KindTitle, ID: key.String()})
+}
+
+func (s *Service) hasMembership(ctx context.Context, viewerID int64, subject Subject) (bool, error) {
 	var n int
-	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id=?`, viewer.ID, string(subject.Kind), subject.ID).Scan(&n)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id=?`, viewerID, string(subject.Kind), subject.ID).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -355,8 +367,8 @@ func (s *Service) HasTitles(ctx context.Context, viewer *core.User, keys []core.
 			return nil, ErrForbidden
 		}
 	}
-	if s.o.AllowedTitles != nil {
-		allowed, err := s.o.AllowedTitles(ctx, active, keys)
+	if s.o.AllTitlesAllowed != nil {
+		allowed, err := s.o.AllTitlesAllowed(ctx, active, keys)
 		if err != nil {
 			return nil, err
 		}
@@ -433,7 +445,20 @@ func (s *Service) List(ctx context.Context, viewer *core.User, kind Kind, limit 
 	if err != nil {
 		return nil, err
 	}
-	if kind == KindTitle {
+	allowed := s.o.Allowed
+	if kind == KindTitle && s.o.AllowedTitles != nil {
+		keys := make([]core.RatingKey, 0, len(candidates))
+		for _, entry := range candidates {
+			if key, err := core.ParseRatingKey(entry.Subject.ID); err == nil {
+				keys = append(keys, key)
+			}
+		}
+		permitted := s.o.AllowedTitles(ctx, active, keys)
+		allowed = func(_ context.Context, _ *core.User, subject Subject) bool {
+			key, err := core.ParseRatingKey(subject.ID)
+			return err == nil && permitted[key]
+		}
+	} else if kind == KindTitle {
 		ids := make([]string, 0, len(candidates))
 		for _, entry := range candidates {
 			if limit > 0 && len(ids) >= limit {
@@ -445,7 +470,7 @@ func (s *Service) List(ctx context.Context, viewer *core.User, kind Kind, limit 
 	}
 	out := make([]Entry, 0, len(candidates))
 	for _, entry := range candidates {
-		if s.o.Allowed(ctx, active, entry.Subject) {
+		if allowed(ctx, active, entry.Subject) {
 			out = append(out, entry)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -734,17 +759,23 @@ func (s *Service) moveTitle(ctx context.Context, viewer *core.User, expected cor
 }
 
 // UpdatedAt reports the latest title favorite or order change.
+// It is read once per read request: every projection of the Favorites
+// playlist on a page asks for it.
 func (s *Service) UpdatedAt(ctx context.Context, viewerID int64) (time.Time, error) {
-	var at int64
-	err := s.o.DB.QueryRowContext(ctx, `SELECT updated_at FROM favorites_mirror WHERE viewer_id=?`, viewerID).Scan(&at)
-	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, nil
-	}
-	if err != nil {
-		return time.Time{}, err
-	}
-	if at == 0 {
-		return time.Time{}, nil
-	}
-	return time.Unix(0, at).UTC(), nil
+	return reqmemo.Do(ctx, fmt.Sprintf("%s%p:%d", updatedAtMemoPrefix, s, viewerID), func() (time.Time, error) {
+		var at int64
+		err := s.o.DB.QueryRowContext(ctx, `SELECT updated_at FROM favorites_mirror WHERE viewer_id=?`, viewerID).Scan(&at)
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, nil
+		}
+		if err != nil {
+			return time.Time{}, err
+		}
+		if at == 0 {
+			return time.Time{}, nil
+		}
+		return time.Unix(0, at).UTC(), nil
+	})
 }
+
+const updatedAtMemoPrefix = "favorites:updated-at:"

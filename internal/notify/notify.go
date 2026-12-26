@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/faillog"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -171,7 +173,21 @@ type Options struct {
 	Sealer config.FieldSealer
 	// Kinds is the channel-kind registry; nil uses the built-ins.
 	Kinds *KindRegistry
+	// Bus wakes the delivery loop on whichever node runs it when a row is
+	// queued on any node (cluster.Cluster satisfies it). Nil: this process
+	// only, which is all a standalone server has.
+	Bus WakeBus
 }
+
+// WakeBus carries delivery wakes between nodes.
+type WakeBus interface {
+	Publish(ctx context.Context, topic string, payload []byte) error
+	Subscribe(topic string, fn func(payload []byte)) (unsubscribe func())
+}
+
+// TopicWake tells the node that delivers notifications that a row was queued.
+const TopicWake = "notify:wake"
+
 type Service struct {
 	subscriberMu            sync.RWMutex
 	subscribers             map[uint64]func(Event)
@@ -183,6 +199,7 @@ type Service struct {
 	viewerPushClient        func() *http.Client
 
 	drainMu        chan struct{}
+	wake           chan struct{} // a row was queued or a channel changed
 	healthMu       sync.Mutex
 	sampleMu       sync.Mutex // serializes provider/cache sampling independently of indexer callbacks
 	providerStates map[string]string
@@ -192,6 +209,9 @@ type Service struct {
 	db             *sql.DB
 	opts           Options
 	kinds          *KindRegistry
+	// idleHook, in tests, is called each time Run is about to block, with
+	// the time it armed (zero: none).
+	idleHook func(next time.Time)
 }
 
 // Kinds returns the service's channel-kind registry.
@@ -265,7 +285,7 @@ func New(db *sql.DB, opts Options) *Service {
 		return client
 	})
 	return &Service{
-		drainMu: make(chan struct{}, 1), db: db, opts: opts, kinds: kinds,
+		drainMu: make(chan struct{}, 1), wake: make(chan struct{}, 1), db: db, opts: opts, kinds: kinds,
 		indexerLog: faillog.New(opts.Logger, "enqueue indexer notification"), viewerPushClient: viewerPushClient,
 	}
 }
@@ -275,7 +295,7 @@ func New(db *sql.DB, opts Options) *Service {
 const claimTimeout = 10 * time.Minute
 
 func (s *Service) channels(ctx context.Context) ([]Channel, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT config FROM notify_channels ORDER BY id`)
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT config FROM notify_channels ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -419,8 +439,10 @@ func (s *Service) Save(ctx context.Context, c Channel) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO notify_channels(id,config) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config`, c.ID, raw)
+	_, err = store.WorkDB(ctx, s.db).ExecContext(ctx, `INSERT INTO notify_channels(id,config) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config`, c.ID, raw)
 	if err == nil {
+		// An enabled channel or a higher rate can release queued rows.
+		s.queued(ctx)
 		s.refreshMonitor()
 	}
 	return err
@@ -436,7 +458,7 @@ func (s *Service) Emit(ctx context.Context, e Event) error {
 	}
 	// Commit every destination together. A failed fan-out can be retried
 	// without duplicating notifications already queued for earlier channels.
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -453,11 +475,48 @@ func (s *Service) Emit(ctx context.Context, e Event) error {
 			return err
 		}
 	}
+	published, err := s.wakeTx(ctx, tx)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.wakeAfter(ctx, published)
 	s.publishEvent(e)
 	return nil
+}
+
+// wakeTx queues the delivery wake for other nodes on tx when the bus can
+// publish inside a transaction: it then commits with the rows, and cannot be
+// lost after them. It reports whether it did.
+func (s *Service) wakeTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	tp, ok := s.opts.Bus.(cluster.TxPublisher)
+	if !ok {
+		return false, nil
+	}
+	return true, tp.PublishTx(ctx, tx, TopicWake, nil)
+}
+
+// wakeAfter wakes this node's delivery loop after a commit that queued rows,
+// and the other nodes' unless wakeTx already did.
+func (s *Service) wakeAfter(ctx context.Context, published bool) {
+	s.poke()
+	if s.opts.Bus != nil && !published {
+		if err := s.opts.Bus.Publish(context.WithoutCancel(ctx), TopicWake, nil); err != nil {
+			s.opts.Logger.Debug("notification wake not sent", "err", err)
+		}
+	}
+}
+
+// queued wakes delivery after a write that did not run in a transaction.
+func (s *Service) queued(ctx context.Context) { s.wakeAfter(ctx, false) }
+
+func (s *Service) poke() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 // DeliverToChannels sends e directly to the specified notification channel IDs
@@ -549,6 +608,7 @@ func (s *Service) DeliverToChannels(ctx context.Context, channelIDs []string, e 
 			if err := plan.enqueue(ctx, s.db); err != nil {
 				return results, err
 			}
+			s.queued(ctx)
 			results = append(results, DeliverResult{ChannelID: c.ID, Status: "queued"})
 			succeeded++
 			continue
@@ -637,7 +697,7 @@ func (s *Service) ObservePlayback(ev playback.Event) {
 	if ev.Error != "" {
 		e.Message = ev.Error
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(ev.WithQueryStats(context.Background()), 3*time.Second)
 	defer cancel()
 	if err := s.Emit(ctx, e); err != nil {
 		s.opts.Logger.Warn("enqueue notification", "err", err)
@@ -651,75 +711,167 @@ func (s *Service) TitleAvailable(ctx context.Context, title string) error {
 
 // Run is the single queue consumer. Failed sends are recorded without automatic
 // retry, avoiding duplicate delivery when an upstream timeout is ambiguous.
+//
+// It sleeps until the next stored time a row can go out (a digest window, a
+// channel's rate window, an abandoned claim) or a wake: a row queued on any
+// node, a channel saved, a cluster resync. An idle queue arms no timer and
+// opens no write transaction. The 30 s health sample reads this process's
+// provider and cache counters only; it writes when an alert is raised.
 func (s *Service) Run(ctx context.Context) {
+	ctx = store.WithBackgroundDB(perftrace.WithOrigin(ctx, "notification delivery"))
+	if s.opts.Bus != nil {
+		defer s.opts.Bus.Subscribe(TopicWake, func([]byte) { s.poke() })()
+		defer s.opts.Bus.Subscribe(cluster.TopicResync, func([]byte) { s.poke() })()
+	}
 	healthTicker := time.NewTicker(30 * time.Second)
 	defer healthTicker.Stop()
 	_ = s.SampleHealth(ctx)
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-healthTicker.C:
-			_ = s.SampleHealth(ctx)
-		case <-ticker.C:
-			if err := s.Drain(ctx); err != nil && ctx.Err() == nil {
-				s.opts.Logger.Warn("notification queue unavailable")
+	retries := 0
+	for ctx.Err() == nil {
+		next, err := s.drain(ctx)
+		if err != nil && ctx.Err() == nil {
+			s.opts.Logger.Warn("notification queue unavailable")
+			next = s.opts.Now().Add(min(time.Second<<min(retries, 6), time.Minute))
+			retries++
+		} else {
+			retries = 0
+		}
+		var fired <-chan time.Time
+		stop := func() bool { return false }
+		if !next.IsZero() {
+			t := time.NewTimer(max(next.Sub(s.opts.Now()), 0))
+			fired, stop = t.C, t.Stop
+		}
+		if s.idleHook != nil {
+			s.idleHook(next)
+		}
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				break wait
+			case <-s.wake:
+				break wait
+			case <-fired:
+				break wait
+			case <-healthTicker.C:
+				// An alert it raises wakes the loop through Emit.
+				_ = s.SampleHealth(ctx)
 			}
 		}
+		stop()
 	}
 }
+
+// Drain delivers every row that is due now.
 func (s *Service) Drain(ctx context.Context) error {
+	_, err := s.drain(ctx)
+	return err
+}
+
+// drain delivers what is due and reports the earliest stored time after now
+// at which more can go out (zero: nothing is scheduled; a wake starts the
+// next pass). It opens a write transaction only for a channel with a due row.
+func (s *Service) drain(ctx context.Context) (time.Time, error) {
 	select {
 	case s.drainMu <- struct{}{}:
 		defer func() { <-s.drainMu }()
 	case <-ctx.Done():
-		return ctx.Err()
+		return time.Time{}, ctx.Err()
 	}
 	cs, err := s.channels(ctx)
 	if err != nil {
-		return err
+		return time.Time{}, err
+	}
+	nowTime := s.opts.Now()
+	now := nowTime.Unix()
+	var next time.Time
+	soonest := func(t time.Time) {
+		if !t.IsZero() && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	// One read finds every channel's earliest queued row; nothing queued
+	// means no claim, and no write transaction.
+	pending := map[string]int64{}
+	if len(cs) > 0 {
+		rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT channel, MIN(due) FROM notify_queue WHERE status='pending' GROUP BY channel`)
+		if err != nil {
+			return time.Time{}, err
+		}
+		for rows.Next() {
+			var id string
+			var due int64
+			if err := rows.Scan(&id, &due); err != nil {
+				rows.Close()
+				return time.Time{}, err
+			}
+			pending[id] = due
+		}
+		err = rows.Close()
+		if err == nil {
+			err = rows.Err()
+		}
+		if err != nil {
+			return time.Time{}, err
+		}
 	}
 	for _, c := range cs {
-		if !c.Enabled {
+		due, queued := pending[c.ID]
+		if !c.Enabled || !queued {
 			continue
 		}
-		payload, err := s.claimDelivery(ctx, c)
+		if due > now {
+			soonest(time.Unix(due, 0))
+			continue
+		}
+		payload, retry, err := s.claimDelivery(ctx, c)
 		if err != nil {
-			return err
+			return time.Time{}, err
 		}
 		if len(payload.ids) == 0 {
+			// The channel's rate window is full and reopens at retry, or
+			// unreadable rows were set aside and the rest are due now.
+			soonest(retry)
 			continue
 		}
 		if _, _, err := s.sendDelivery(ctx, c, payload); err != nil {
-			return err
+			return time.Time{}, err
 		}
+		// One delivery per channel per pass: look again at once.
+		soonest(nowTime)
 	}
 	// A claim whose node stopped mid-delivery is recorded as failed rather
 	// than resent: the event may already have been delivered.
-	nowTime := s.opts.Now()
 	staleClaimCutoff := nowTime.Add(-claimTimeout).Unix()
-	var hasStaleSending bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_queue WHERE status='sending' AND claimed_at<?)`, staleClaimCutoff).Scan(&hasStaleSending); err != nil {
-		return err
+	var oldestClaim sql.NullInt64
+	if err := store.WorkDB(ctx, s.db).QueryRowContext(ctx, `SELECT MIN(claimed_at) FROM notify_queue WHERE status='sending'`).Scan(&oldestClaim); err != nil {
+		return time.Time{}, err
 	}
-	if hasStaleSending {
-		if _, err := s.db.ExecContext(ctx, `UPDATE notify_queue SET status='failed',error='Delivery interrupted; receipt unknown' WHERE status='sending' AND claimed_at<?`, staleClaimCutoff); err != nil {
-			return err
+	if oldestClaim.Valid && oldestClaim.Int64 < staleClaimCutoff {
+		if _, err := store.WorkDB(ctx, s.db).ExecContext(ctx, `UPDATE notify_queue SET status='failed',error='Delivery interrupted; receipt unknown' WHERE status='sending' AND claimed_at<?`, staleClaimCutoff); err != nil {
+			return time.Time{}, err
 		}
+		oldestClaim = sql.NullInt64{}
+		if err := store.WorkDB(ctx, s.db).QueryRowContext(ctx, `SELECT MIN(claimed_at) FROM notify_queue WHERE status='sending'`).Scan(&oldestClaim); err != nil {
+			return time.Time{}, err
+		}
+	}
+	if oldestClaim.Valid {
+		soonest(time.Unix(oldestClaim.Int64, 0).Add(claimTimeout + time.Second))
 	}
 	retentionCutoff := nowTime.AddDate(0, 0, -30).Unix()
 	// An old queued event can finish today and still occupy a delivery slot.
 	budgetCutoff := nowTime.Add(-deliveryBudgetWindow).Unix()
 	const expired = `status IN ('sent','failed','cancelled') AND created<? AND attempted<=?`
 	var hasExpired bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_queue WHERE `+expired+`)`, retentionCutoff, budgetCutoff).Scan(&hasExpired); err != nil {
-		return err
+	if err := store.WorkDB(ctx, s.db).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_queue WHERE `+expired+`)`, retentionCutoff, budgetCutoff).Scan(&hasExpired); err != nil {
+		return time.Time{}, err
 	}
 	if hasExpired {
-		_, err = s.db.ExecContext(ctx, `DELETE FROM notify_queue WHERE `+expired, retentionCutoff, budgetCutoff)
-		return err
+		if _, err := store.WorkDB(ctx, s.db).ExecContext(ctx, `DELETE FROM notify_queue WHERE `+expired, retentionCutoff, budgetCutoff); err != nil {
+			return time.Time{}, err
+		}
 	}
-	return nil
+	return next, nil
 }

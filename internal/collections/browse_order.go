@@ -18,10 +18,32 @@ func browseRank(rank int) int64 {
 	return int64(rank) - 1
 }
 
+const collectionBrowseLockSQL = `pg_advisory_xact_lock(186734219, 32)`
+
+// lockCollectionSpecWrites takes the group-order guard before any row lock,
+// matching the trigger that runs before a spec document write on PostgreSQL.
+func lockCollectionSpecWrites(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
+	if dialect != store.Postgres {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "SELECT "+collectionBrowseLockSQL)
+	return err
+}
+
 func init() {
 	store.Register("collections", 15, `SELECT 1;`)
 	store.RegisterApply("collections", 15, migrateBrowseOrder)
-	store.RegisterRestore("collections_browse_order", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	// collections/13 and /14 only build the two indexes this drops. An
+	// online upgrade from before them must not leave them for after the
+	// server listens: the drops would run first and fail.
+	store.RegisterSQLiteSchemaChanges("collections", 15, browseOrderIndexes)
+	store.RegisterRestore("collections_browse_order", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		// Logical copies already include the browse columns from schema 15
+		// onward. Recomputing them would rewrite every restored spec and
+		// fire its update triggers again.
+		if store.RestoreSourceVersion(ctx, "collections") >= 15 {
+			return nil, nil
+		}
 		return backfillBrowseOrder, nil
 	})
 	store.RegisterDialect("collections", 16, store.SQLite, `
@@ -42,7 +64,7 @@ END;`)
 CREATE FUNCTION collections_browse_lock() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	-- Serialize changes to group minima across writers before row locks.
-	PERFORM pg_advisory_xact_lock(186734219, 32);
+	PERFORM `+collectionBrowseLockSQL+`;
 	RETURN NULL;
 END; $$;
 CREATE TRIGGER collections_browse_lock BEFORE INSERT OR DELETE OR UPDATE OF browse_group ON collections_specs
@@ -112,11 +134,20 @@ func browseMode(spec core.CollectionSpec) int {
 	if !spec.BrowseInApps {
 		return 0
 	}
-	if plainCollectionSpec(spec) {
+	if witnessedCollectionSpec(spec) {
 		return 1
 	}
 	return 2
 }
+
+// browseOrderIndexes is what collections/15 does to the indexes of
+// collections_specs once its columns exist.
+const browseOrderIndexes = `
+CREATE INDEX collections_specs_browse_mode ON collections_specs (browse_mode,browse_type) WHERE enabled=1;
+CREATE INDEX collections_specs_browse_group ON collections_specs (browse_group,id) WHERE browse_group<>'';
+CREATE INDEX collections_specs_browse_display ON collections_specs (builtin DESC,browse_anchor,browse_rank,id) WHERE enabled=1;
+DROP INDEX collections_specs_browse_order;
+DROP INDEX collections_specs_grouped;`
 
 func migrateBrowseOrder(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `
@@ -124,12 +155,7 @@ ALTER TABLE collections_specs ADD COLUMN browse_group TEXT NOT NULL DEFAULT '';
 ALTER TABLE collections_specs ADD COLUMN browse_anchor BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE collections_specs ADD COLUMN browse_rank BIGINT NOT NULL DEFAULT 9223372036854775807;
 ALTER TABLE collections_specs ADD COLUMN browse_type TEXT NOT NULL DEFAULT '';
-ALTER TABLE collections_specs ADD COLUMN browse_mode INTEGER NOT NULL DEFAULT -1;
-CREATE INDEX collections_specs_browse_mode ON collections_specs (browse_mode,browse_type) WHERE enabled=1;
-CREATE INDEX collections_specs_browse_group ON collections_specs (browse_group,id) WHERE browse_group<>'';
-CREATE INDEX collections_specs_browse_display ON collections_specs (builtin DESC,browse_anchor,browse_rank,id) WHERE enabled=1;
-DROP INDEX collections_specs_browse_order;
-DROP INDEX collections_specs_grouped;`); err != nil {
+ALTER TABLE collections_specs ADD COLUMN browse_mode INTEGER NOT NULL DEFAULT -1;`+browseOrderIndexes); err != nil {
 		return err
 	}
 
@@ -137,7 +163,7 @@ DROP INDEX collections_specs_grouped;`); err != nil {
 }
 
 func backfillBrowseOrder(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs`)
+	rows, err := tx.QueryContext(ctx, `SELECT `+specColsBeforePartialBuild+`,0,-1 FROM collections_specs`)
 	if err != nil {
 		return err
 	}

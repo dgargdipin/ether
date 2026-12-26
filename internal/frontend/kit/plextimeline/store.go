@@ -208,8 +208,6 @@ func (s Writer) StoreTimeline(ctx context.Context, user int64, key frontend.Rati
 		}
 		if mode == "" && !nearEnd && eligible && offset != cur.ViewOffset {
 			mode = "resume"
-		} else if mode == "" && !nearEnd && !eligible && play.progressed && status != "stopped" && cur.ViewOffset != 0 {
-			mode = "clear"
 		} else if mode == "" && !nearEnd && offset > 0 && status != "stopped" &&
 			cur.ViewCount > 0 && cur.ViewOffset == 0 && (previous == 0 || previous >= threshold) {
 			// A short viewing can cross the completion threshold before it

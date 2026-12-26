@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -49,13 +52,12 @@ func (s runSpec) hardwareLoad() hardwareLoad {
 		w, h = s.Target.width, s.Target.height
 	}
 	load := hardwareLoad{width: w, height: h, tenBit: pic.tenBit}
-	load.amdUHDDecode = !s.SoftwareDecode && s.Decision.EncodesVideo(s.Info) && amdVAAPIUHDHEVC(s.Accel, v)
-	if tone := s.vaapiToneDecision; tone != nil {
-		if tone.Route == "gpu" {
-			load.speed = tone.GPU
-		} else if tone.Route == "cpu" {
-			load.speed = tone.CPU
-		}
+	load.amdUHDDecode = !s.SoftwareDecode && s.Decision.EncodesVideo(s.Info) && s.Features.amdVAAPIUHDHEVC(s.Accel, v)
+	// CPU tone-map speed represents the entire hybrid pipeline and can
+	// be limited by software decode or filters. Its CPU admission is
+	// tracked separately. Charge its VAAPI encode by output pixels.
+	if tone := s.vaapiToneDecision; tone != nil && tone.Route == "gpu" {
+		load.speed = tone.GPU
 	}
 	return load
 }
@@ -88,12 +90,9 @@ func hardwareCommand(c Command) (device string, budget, weight int) {
 		value := c.Args[i+1]
 		switch arg := c.Args[i]; {
 		case arg == "-c:v" || strings.HasPrefix(arg, "-c:v:"):
-			for _, name := range []string{AccelVAAPI, AccelQSV, AccelAMF, AccelNVENC, AccelVideoToolbox} {
-				if strings.HasSuffix(value, "_"+name) {
-					backend = name
-					streams++
-					break
-				}
+			if name := hardwareVideoBackend(value); name != "" {
+				backend = name
+				streams++
 			}
 		case arg == "-vaapi_device" || arg == "-qsv_device":
 			if absDevicePath(value) {
@@ -151,10 +150,83 @@ func hardwareCommand(c Command) (device string, budget, weight int) {
 	return device, budget, streams * c.hardwareLoad.weight(budget)
 }
 
+// Scope playback IDs to the Manager. Probes and other standalone commands
+// have independent reservations even when they use the same device.
+type hardwareOwner struct {
+	manager *Manager
+	session string
+}
+
+type hardwareSlotKey struct {
+	owner      hardwareOwner
+	standalone *hardwareReservation
+}
+
 type hardwareDeviceState struct {
-	used      int
-	uhdDecode bool
-	until     time.Time
+	used  int
+	until time.Time
+	slots map[hardwareSlotKey]map[*hardwareReservation]struct{}
+}
+
+type hardwareUsage struct {
+	ownSlots, otherSlots   int
+	ownWeight, otherWeight int
+	briefWeight            int // the part of otherWeight that is free in a moment
+	otherUHDDecode         bool
+}
+
+func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
+	var usage hardwareUsage
+	if s == nil {
+		return usage
+	}
+	for slot, claims := range s.slots {
+		var weight int
+		var decode bool
+		brief := true
+		for claim := range claims {
+			brief = brief && claim.brief
+			weight = max(weight, claim.weight)
+			decode = decode || claim.uhdDecode
+		}
+		if slot == key {
+			usage.ownSlots++
+			usage.ownWeight = weight
+		} else {
+			usage.otherSlots++
+			usage.otherWeight += weight
+			if brief {
+				usage.briefWeight += weight
+			}
+			usage.otherUHDDecode = usage.otherUHDDecode || decode
+		}
+	}
+	return usage
+}
+
+func (u hardwareUsage) refusal(budget, weight int, uhdDecode bool) error {
+	if uhdDecode && u.otherUHDDecode {
+		return errVAAPIUHDDecodeBusy
+	}
+	if u.otherWeight+max(u.ownWeight, weight) > budget {
+		return errHardwareCapacity
+	}
+	return nil
+}
+
+// onlyBrief reports that nothing but short jobs stands in the way of weight.
+func (u hardwareUsage) onlyBrief(budget, weight int, uhdDecode bool) bool {
+	u.otherWeight -= u.briefWeight
+	return u.refusal(budget, weight, uhdDecode) == nil
+}
+
+func (u hardwareUsage) logDecision(log *slog.Logger, owner hardwareOwner, device string, budget, weight int, err error) {
+	if log != nil && owner.session != "" {
+		log.Info("GPU capacity decision", "session", owner.session, "device", device,
+			"sessionSlots", u.ownSlots, "otherSlots", u.otherSlots,
+			"sessionUnits", u.ownWeight, "otherUnits", u.otherWeight, "requestedUnits", weight,
+			"limitUnits", budget, "admitted", err == nil, "reason", err)
+	}
 }
 
 type hardwareCapacity struct {
@@ -169,51 +241,67 @@ type hardwareReservation struct {
 	gate      *hardwareCapacity
 	state     *hardwareDeviceState
 	device    string
+	key       hardwareSlotKey
 	weight    int
 	uhdDecode bool
+	brief     bool // a check or a title card, over in a moment
 	log       *slog.Logger
-	borrowed  bool // a session's current process is using the charge
+	borrowed  int  // processes using this claim
 	released  bool // the session gave up its claim
 	route     hardwareRoute
 }
 
-func (g *hardwareCapacity) otherLoad(device string, held *hardwareReservation) int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	state := g.devices[device]
-	if state == nil {
-		return 0
+func (c Command) hardwareSlot(device string) hardwareSlotKey {
+	if held := c.hardwareReservation; held != nil && held.device == device {
+		return held.key
 	}
-	if held != nil && held.gate == g && held.state == state && (!held.released || held.borrowed) {
-		return state.used - held.weight
-	}
-	return state.used
+	return hardwareSlotKey{owner: c.hardwareOwner}
 }
 
-func (g *hardwareCapacity) available(c Command) bool {
-	available, _ := g.availability(c)
-	return available
+func (g *hardwareCapacity) otherLoad(device string, c Command) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.devices[device].usage(c.hardwareSlot(device)).otherWeight
 }
 
 // A device cooling down after a failure is unavailable even when idle.
 // Only healthy devices with no room contribute to a capacity refusal.
-func (g *hardwareCapacity) availability(c Command) (available, contended bool) {
+type hardwareDenial struct {
+	device         string
+	budget, weight int
+	usage          hardwareUsage
+	cause          error
+}
+
+func (d hardwareDenial) String() string {
+	return fmt.Sprintf("%s (%s), %d of %d in use, %d needed", d.device, d.cause,
+		d.usage.otherWeight+d.usage.ownWeight, d.budget, d.weight)
+}
+
+func (g *hardwareCapacity) availability(c Command, log *slog.Logger) (available, contended bool) {
+	denial := g.denial(c, log)
+	return denial == nil, denial != nil && denial.cause != errHardwareCoolingDown
+}
+
+func (g *hardwareCapacity) denial(c Command, log *slog.Logger) *hardwareDenial {
 	device, budget, weight := hardwareCommand(c)
 	if budget == 0 {
-		return true, false
+		return nil
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	st := g.devices[device]
-	if held := c.hardwareReservation; held != nil && held.gate == g && held.fitsLocked(c, device, budget, weight) {
-		return true, false
-	}
+	key := c.hardwareSlot(device)
+	usage := st.usage(key)
+	err := usage.refusal(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args))
 	if st != nil && time.Now().Before(st.until) {
-		return false, false
+		err = errHardwareCoolingDown
 	}
-	fits := weight <= budget && (st == nil || (st.used+weight <= budget &&
-		!(st.uhdDecode && c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args))))
-	return fits, !fits
+	g.mu.Unlock()
+	if err != nil {
+		usage.logDecision(log, key.owner, device, budget, weight, err)
+		return &hardwareDenial{device: device, budget: budget, weight: weight, usage: usage, cause: err}
+	}
+	return nil
 }
 
 func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Logger) (*hardwareReservation, error) {
@@ -226,7 +314,11 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 	if c.hardwareProbe {
 		// A busy device must not be mistaken for a missing encoder when
 		// another Manager initializes or checks a supported profile.
-		queueLimit = 20 * time.Second
+		queueLimit = hardwareTestLimit(ctx, 20*time.Second)
+	}
+	afterBrief := time.Until(c.hardwareAfterBrief)
+	if afterBrief > 0 {
+		queueLimit = min(queueLimit, afterBrief)
 	}
 	wait, cancel := context.WithTimeout(ctx, queueLimit)
 	defer cancel()
@@ -251,25 +343,36 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 		}
 		cooling := time.Until(state.until)
 		used := state.used
-		if c.hardwareTry && cooling > 0 {
-			g.mu.Unlock()
-			return nil, errHardwareCoolingDown
+		key := hardwareSlotKey{owner: c.hardwareOwner}
+		usage := state.usage(key)
+		// Concurrent UHD VA-API inputs from different viewers can hang VCN
+		// even when their downscaled outputs fit the encode budget.
+		refusal := usage.refusal(budget, weight, uhdDecode)
+		if cooling > 0 && c.hardwareTry {
+			refusal = errHardwareCoolingDown
 		}
-		// The Radeon VCN hung with concurrent UHD Main10 input even when
-		// downscaled outputs fit the encode budget. Count input separately.
-		if uhdDecode && state.uhdDecode {
+		if cooling <= 0 && refusal == nil {
+			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, brief: c.hardwareBrief || c.hardwareProbe, log: log}
+			if key.owner.session == "" {
+				res.key = hardwareSlotKey{standalone: res}
+			}
+			if state.slots == nil {
+				state.slots = make(map[hardwareSlotKey]map[*hardwareReservation]struct{})
+			}
+			if state.slots[res.key] == nil {
+				state.slots[res.key] = make(map[*hardwareReservation]struct{})
+			}
+			state.slots[res.key][res] = struct{}{}
+			state.used = usage.otherWeight + max(usage.ownWeight, weight)
 			g.mu.Unlock()
-			return nil, errVAAPIUHDDecodeBusy
+			usage.logDecision(log, key.owner, device, budget, weight, nil)
+			return res, nil
 		}
-		if cooling <= 0 && used+weight <= budget {
-			state.used += weight
-			state.uhdDecode = state.uhdDecode || uhdDecode
+		waits := !c.hardwareTry || afterBrief > 0 && refusal == errHardwareCapacity && usage.onlyBrief(budget, weight, uhdDecode)
+		if !waits || refusal == errVAAPIUHDDecodeBusy {
 			g.mu.Unlock()
-			return &hardwareReservation{gate: g, state: state, device: device, weight: weight, uhdDecode: uhdDecode, log: log}, nil
-		}
-		if c.hardwareTry {
-			g.mu.Unlock()
-			return nil, errHardwareCapacity
+			usage.logDecision(log, key.owner, device, budget, weight, refusal)
+			return nil, refusal
 		}
 		if g.changed == nil {
 			g.changed = make(chan struct{})
@@ -319,56 +422,59 @@ func (r *hardwareReservation) release() {
 		return
 	}
 	r.released = true
-	if !r.borrowed {
+	if r.borrowed == 0 {
 		r.unchargeLocked()
 	}
 }
 
-func (r *hardwareReservation) fitsLocked(c Command, device string, budget, weight int) bool {
-	return r.device == device && !r.released && !r.borrowed && !time.Now().Before(r.state.until) &&
-		r.state.used+max(0, weight-r.weight) <= budget &&
-		(!r.state.uhdDecode || r.uhdDecode || !c.hardwareLoad.amdUHDDecode || !hasHardwareDecode(c.Args))
+func (r *hardwareReservation) refusalLocked(c Command, device string, budget, weight int, usage hardwareUsage) error {
+	if time.Now().Before(r.state.until) {
+		return errHardwareCoolingDown
+	}
+	if r.device != device || r.released || (r.borrowed != 0 && r.key.owner.session == "") {
+		return errHardwareCapacity
+	}
+	return usage.refusal(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args))
 }
 
 func (r *hardwareReservation) borrow(c Command) error {
 	device, budget, weight := hardwareCommand(c)
 	r.gate.mu.Lock()
-	defer r.gate.mu.Unlock()
-	if time.Now().Before(r.state.until) {
-		return errHardwareCoolingDown
+	usage := r.state.usage(r.key)
+	err := r.refusalLocked(c, device, budget, weight, usage)
+	if err == nil {
+		r.extendLocked(c, weight, usage)
+		r.borrowed++
 	}
-	if !r.fitsLocked(c, device, budget, weight) {
-		return errHardwareCapacity
-	}
-	r.extendLocked(c, weight)
-	r.borrowed = true
-	return nil
+	r.gate.mu.Unlock()
+	usage.logDecision(r.log, r.key.owner, device, budget, weight, err)
+	return err
 }
 
 // Keep the stronger claim when a shorter opening or a smaller rung borrows it.
-func (r *hardwareReservation) extendLocked(c Command, weight int) {
-	r.state.used += max(0, weight-r.weight)
+func (r *hardwareReservation) extendLocked(c Command, weight int, usage hardwareUsage) {
 	r.weight = max(r.weight, weight)
-	if c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args) {
-		r.uhdDecode, r.state.uhdDecode = true, true
-	}
+	r.uhdDecode = r.uhdDecode || (c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args))
+	r.state.used = usage.otherWeight + max(usage.ownWeight, weight)
 }
 
 func (r *hardwareReservation) returnBorrowed() {
 	r.gate.mu.Lock()
 	defer r.gate.mu.Unlock()
-	r.borrowed = false
-	if r.released {
+	r.borrowed--
+	if r.released && r.borrowed == 0 {
 		r.unchargeLocked()
 	}
 }
 
 func (r *hardwareReservation) unchargeLocked() {
 	g := r.gate
-	r.state.used -= r.weight
-	if r.uhdDecode {
-		r.state.uhdDecode = false
+	claims := r.state.slots[r.key]
+	delete(claims, r)
+	if len(claims) == 0 {
+		delete(r.state.slots, r.key)
 	}
+	r.state.used = r.state.usage(hardwareSlotKey{}).otherWeight
 	if g.changed != nil {
 		close(g.changed)
 		g.changed = nil
@@ -379,6 +485,26 @@ type hardwareRunner struct {
 	Runner
 	gate *hardwareCapacity
 	log  *slog.Logger
+	// channels is charged for software encodes that Live TV must leave room for.
+	channels *channelLedger
+	// cutShort, when set, notes a command that ended without an answer.
+	cutShort *atomic.Bool
+}
+
+// endedWithoutAnswer tells a failure that says nothing about the hardware from
+// one that FFmpeg reported: the time limit, a signal, or no start at all.
+func endedWithoutAnswer(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return err != nil && ctx.Err() == context.DeadlineExceeded
+	}
+	if errors.Is(err, errHardwareCapacity) {
+		return true
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exit.ExitCode() < 0 || exit.ExitCode() >= 127
+	}
+	_, refused := errors.AsType[syscall.Errno](err)
+	return refused
 }
 
 func (r hardwareRunner) Start(c Command) (Process, error) {
@@ -426,12 +552,24 @@ func (r hardwareRunner) startUsing(ctx context.Context, c Command, start func(Co
 	if err != nil {
 		return nil, err
 	}
+	if r.channels != nil && !c.channelWork && softwareEncode(c) {
+		// Charge before launch, so optional channel pictures start yielding
+		// ahead of the first encoded picture. Never refuse or delay the encode.
+		uncharge := r.channels.addOnDemand(c, softwareThreadBudget(c.hardwareLoad.width, c.hardwareLoad.height, runtime.GOMAXPROCS(0)))
+		launch := start
+		start = func(c Command) (Process, error) {
+			p, err := launch(c)
+			if p == nil {
+				uncharge()
+				return p, err
+			}
+			go func() { <-p.Done(); uncharge() }()
+			return p, err
+		}
+	}
 	p, err := start(c)
 	if res == nil {
 		return p, err
-	}
-	if err != nil || p == nil {
-		res.coolDown()
 	}
 	if p == nil {
 		release()
@@ -449,7 +587,25 @@ func (r hardwareRunner) startUsing(ctx context.Context, c Command, start func(Co
 	return wrapped, err
 }
 
-func (r hardwareRunner) Run(ctx context.Context, c Command) error {
+func (r hardwareRunner) Run(ctx context.Context, c Command) (err error) {
+	if r.cutShort != nil {
+		defer func() {
+			// A card that films use can refuse a test, and FFmpeg reports that
+			// like an ordinary no.
+			refused := err != nil && c.hardwareProbe && besideViewers(ctx) && ctx.Err() == nil
+			if refused || endedWithoutAnswer(ctx, err) {
+				r.cutShort.Store(true)
+			}
+		}()
+	}
+	if besideViewers(ctx) {
+		c.Background = true
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(besideViewersPause):
+		}
+	}
 	res, err := r.gate.acquire(ctx, c, r.log)
 	if err != nil {
 		return err
@@ -524,6 +680,30 @@ func (m *Manager) hasHardwareFallbackCPU() bool {
 
 // The existing bounded QSV rate-control and software-decode retries handle
 // unsupported parameters, before a hardware encoder has produced frames.
+// skipHardwareCooldown reports whether a non-zero exit from a hardware ffmpeg
+// run should skip pausing the GPU gate. Parameter/decode retries and
+// non-encoder/source failures (e.g. upstream network resets) retry on hardware
+// immediately without cooling down the device or dropping the node from the pool.
+func skipHardwareCooldown(s runSpec, stderr string) bool {
+	if (hardwareInitCheck{device: true}).failed(stderr) {
+		return false
+	}
+	return safeHardwareParameterRetry(s, stderr) || rateControlFailure(s, stderr) || qsvEncodeFailed(s, stderr) || !looksLikeEncoderFailure(stderr, s)
+}
+
+// rateControlFailure reports an encode that the encoder's own rate control
+// stopped: the device worked, but the run's rate settings could not be met.
+// FFmpeg's QSV wrapper fails with "Invalid FrameType:0" when the Intel BRC
+// returns an empty picture instead of overflowing the VBV buffer (#1741).
+// That is a property of this run's rate plan and source, not a device fault,
+// so it must not cool down the GPU or mark it unhealthy for other sessions.
+func rateControlFailure(s runSpec, stderr string) bool {
+	if (hardwareInitCheck{device: true}).failed(stderr) {
+		return false
+	}
+	return s.Accel.Name == AccelQSV && strings.Contains(strings.ToLower(stderr), "invalid frametype")
+}
+
 func safeHardwareParameterRetry(s runSpec, stderr string) bool {
 	lower := strings.ToLower(stderr)
 	if strings.Contains(lower, "-110") || strings.Contains(lower, "timed out") {

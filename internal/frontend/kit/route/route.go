@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/conform"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 type Route = conform.Route
@@ -86,7 +87,8 @@ func (r *Router) Handle(method, pattern string, h http.Handler) error {
 	return nil
 }
 
-// moreSpecific ranks literals ahead of parameters and tail captures.
+// moreSpecific ranks literals ahead of parameters and tail captures. An
+// exact end outranks a tail capture that could match an empty remainder.
 // Registration order breaks ties; Routes retains registration order.
 func moreSpecific(a, b []string) bool {
 	rank := func(part string) int {
@@ -103,7 +105,7 @@ func moreSpecific(a, b []string) bool {
 			return ar > br
 		}
 	}
-	return len(a) > len(b)
+	return len(a) < len(b)
 }
 func (r *Router) Routes() []Route {
 	r.mu.RLock()
@@ -197,6 +199,7 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, entries []regis
 		if middleware != nil {
 			h = middleware(e.route, h)
 		}
+		perftrace.Route(req, e.route.Method, e.route.Pattern)
 		h.ServeHTTP(w, req)
 		return true, methodMismatch
 	}

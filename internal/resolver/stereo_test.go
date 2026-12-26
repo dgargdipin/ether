@@ -208,7 +208,7 @@ func TestPreferredStereoCustomFormatScoreAndRemembered2D(t *testing.T) {
 		User:          user,
 		PlayedRelease: hd2D.ID,
 	}
-	if got := s.ActiveViewerChoiceRelease(questReq); got != "" {
+	if got := s.ActiveViewerChoiceRelease(t.Context(), questReq); got != "" {
 		t.Fatalf("ActiveViewerChoiceRelease on Quest = %q, want empty", got)
 	}
 	prepared2D := &core.Resolution{Title: matrixTitle().Key, Release: hd2D, NZB: []byte("nzb-2d"), HealthVerified: true}

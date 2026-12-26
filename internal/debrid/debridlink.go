@@ -280,6 +280,7 @@ func dlFileByID(t *dlTorrent, id string) *dlFile {
 }
 
 func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	req.provider = p
 	return p.pace.acquireRemembered(ctx, req, p.opts.Now, p.acquire)
 }
 
@@ -303,12 +304,19 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		if !hashOnly && len(req.torrentData) > 0 {
 			add = torrentUpload("/seedbox/add", "file", req.torrentData)
 		}
-		data, err := p.do(ctx, add)
+		att := req.claims.begin()
+		data, err := p.do(att.bind(ctx), add)
 		if errors.Is(err, errDuplicateTorrent) {
 			// The account already holds this hash (added by another app
 			// or node). Only this collision needs a fresh account-wide
 			// hash lookup; never delete the existing item.
 			id, err = p.findFresh(ctx, req.InfoHash)
+			if id != "" && err == nil {
+				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originReconciled, proof: proofWeak,
+					evidence: map[string]string{"answer": "duplicate"}})
+			} else {
+				att.fail(errDuplicateTorrent)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -316,9 +324,12 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				return nil, fmt.Errorf("debrid-link: duplicate torrent not listed: %w", core.ErrSourceUnavailable)
 			}
 		} else if err != nil {
+			att.fail(err)
 			if hashOnly && (dlCode(err) == "badArguments" || errors.Is(err, ErrAddRefused)) {
+				keepAddRejected(ctx, core.ErrNotCached)
 				return nil, fmt.Errorf("debrid-link: hash not cached: %w", core.ErrNotCached)
 			}
+			keepAddRejected(ctx, err)
 			return nil, err
 		} else {
 			var out dlTorrent
@@ -326,14 +337,20 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				return nil, errors.New("debrid-link: add returned no torrent id")
 			}
 			id, added = out.ID, true
+			// Whether an add of a held hash answers with the existing id is
+			// not known here, so the answer proves nothing about who made it.
+			att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
 			if !out.IsZip && len(out.Files) > 0 {
 				t = &out
 			}
 		}
 	}
-	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
+	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, added, id, p.Remove) }
 	var chosen File
-	ready := false
+	ready, complete := false, false
+	defer func() {
+		err = req.finishCancelledTrial(ctx, err, id, added && !ready && !complete, cleanup)
+	}()
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		if t == nil || polls > 0 {
 			var err error
@@ -347,12 +364,15 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				}
 			}
 		}
+		complete = complete || (t != nil && dlComplete(t))
 		// A torrent just added may not be listed yet, and its metadata may
 		// be incomplete at first.
 		if t != nil && len(t.Files) > 0 && !t.IsZip {
 			var err error
 			if chosen, err = req.Choose(dlFiles(t)); err != nil {
-				cleanup()
+				if !acquireCancelled(ctx, err) {
+					cleanup(reasonFailedTrial)
+				}
 				return nil, err
 			}
 			if f := dlFileByID(t, chosen.ID); f != nil && f.DownloadPercent >= 100 && f.DownloadURL != "" {
@@ -366,11 +386,11 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	if !ready {
 		if t != nil && t.IsZip && dlComplete(t) {
-			cleanup()
+			cleanup(reasonFailedTrial)
 			return nil, fmt.Errorf("debrid-link: torrent cached as zipped archive: %w", errProviderZipped)
 		}
 		err := fmt.Errorf("debrid-link: torrent is not ready: %w", core.ErrNotCached)
-		if req.CachedOnly && cleanup() {
+		if req.CachedOnly && cleanup(reasonUncachedTrial) {
 			return nil, err
 		}
 		return nil, pending(id, err)
@@ -433,7 +453,9 @@ func (p *debridLink) Remove(ctx context.Context, torrentID string) error {
 }
 
 func (p *debridLink) Account(ctx context.Context) (Account, error) {
-	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
+	if !core.KeepWork(ctx) {
+		ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
+	}
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/account/infos"})
 	if err != nil {
 		return Account{}, err

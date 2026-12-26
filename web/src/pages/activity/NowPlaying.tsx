@@ -1,4 +1,3 @@
-import { screenLabel } from "../../lib/screen";
 import { configuredUploadBudgetLabel } from "./UploadBudget";
 import { formatBitrate } from "../../lib/format";
 import { Badge, Button, EmptyState, Select, cn, toast } from "@braedonsaunders/appkit-ui";
@@ -23,11 +22,12 @@ import { Segmented } from "../../components/fields";
 import { Kpi, KpiRow } from "../../components/Kpi";
 import { apiFetch, errorMessage } from "../../lib/api";
 import { t, tn } from "../../i18n";
-import { formatNumber } from "../../lib/format";
+import { formatClockTime, formatNumber } from "../../lib/format";
 import {
   channelLabel,
-  playbackOriginLabel,
+  playbackSourceLabel,
   decisionLabel,
+  isAwaySession,
   isPausedSession,
   isPlayingSession,
   reservationLabel,
@@ -37,8 +37,9 @@ import type { AsyncState } from "../../lib/hooks";
 import { qualityFallback, viewerConnectionFallback } from "../../lib/quality-fallback";
 import { useLiveSessionProgress } from "../../lib/sessions";
 import { useTitle } from "../../lib/titles";
-import { decisionReasonLabel, networkReasonLabel } from "./types";
+import { audioEffectsLabel, decisionReasonLabel, networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
+import { activityMediaSubtitle } from "./experience-format";
 import { clockOf, Flow, PlayDrawer, progressLabel, usePlayParam } from "./PlayDrawer";
 
 /** Mbps, the unit Activity uses everywhere. */
@@ -93,7 +94,7 @@ function ClusterDetails({ s }: { s: Stream }) {
       </dl>
       {s.cluster.recovery && (
         <Link
-          className="inline-flex items-center gap-2 text-sm text-primary underline"
+          className="inline-flex items-center gap-2 text-sm text-primary underline max-md:min-h-10"
           to={s.cluster.recovery}
         >
           {s.cluster.recovering && <Badge variant="warning">{t("Recovering")}</Badge>}
@@ -120,16 +121,12 @@ function StreamCard({
   const networkLocation = s.remote ? t("Away") : t("Home");
   const networkReason = networkReasonLabel(s.networkReason);
   const connection = viewerConnectionFallback(s.qualityFallback);
+  const audioEffects = audioEffectsLabel(s.audioEffects);
   const decisionReason =
     connection || (s.decision === "directplay" ? "" : decisionReasonLabel(s.decisionReason));
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
-  const subtitle =
-    title?.type === "episode" && title.showTitle
-      ? `${title.showTitle} · ${t("S{season} E{episode}", { season: title.season ?? 0, episode: title.episode ?? 0 })}`
-      : title?.year
-        ? String(title.year)
-        : "";
+  const subtitle = activityMediaSubtitle(title);
   const rate = mbpsOf((s.bitrateKbps ?? 0) * 1000);
   return (
     <article
@@ -150,7 +147,7 @@ function StreamCard({
           />
         ) : null}
         <div className="absolute inset-0 -z-10 bg-gradient-to-t from-black/90 via-black/55 to-black/20" />
-        <div className="grid h-full grid-cols-[4.5rem_minmax(0,1fr)] grid-rows-[1fr_auto] items-end gap-x-3.5 gap-y-3 p-4 sm:grid-cols-[5rem_minmax(0,1fr)] sm:gap-x-4">
+        <div className="grid h-full grid-cols-[4.5rem_minmax(0,1fr)] grid-rows-[1fr_auto] items-end gap-x-3 gap-y-3 p-3 sm:grid-cols-[5rem_minmax(0,1fr)] sm:gap-x-4 sm:p-4">
           <SessionArtwork
             s={s}
             poster={title?.poster}
@@ -174,6 +171,9 @@ function StreamCard({
                 <Badge variant="warning">
                   {tn(s.failovers, "{count} failover", "{count} failovers")}
                 </Badge>
+              ) : null}
+              {audioEffects ? (
+                <span className="w-full text-xs text-on-scrim/85">{audioEffects}</span>
               ) : null}
               {decisionReason ? (
                 <span className="min-w-0 flex-1 basis-40 break-words text-xs text-on-scrim/85">
@@ -230,7 +230,7 @@ function StreamCard({
         </div>
       </div>
       <div className="flex min-w-0 flex-col">
-        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 p-4 sm:grid-cols-3">
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 p-3.5 sm:grid-cols-3 sm:p-4">
           <Fact label={t("Viewer")}>
             <span className="inline-flex min-w-0 items-center gap-2">
               <span className="grid size-5 shrink-0 place-items-center rounded-full bg-primary-subtle text-[10px] font-semibold uppercase text-primary">
@@ -281,11 +281,10 @@ function StreamCard({
             ) : null}
           </Fact>
           <Fact label={t("Subtitles")}>{s.subtitle || null}</Fact>
-          <Fact label={t("Source")}>{playbackOriginLabel(s.origin) || null}</Fact>
-          <Fact label={t("App")}>{s.protocol}</Fact>
-          <Fact label={t("Screen")}>
-            {s.screen ? `${s.screen.width}×${s.screen.height}` : null}
+          <Fact label={t("Source")}>
+            {playbackSourceLabel(s.origin, s.sourceServedBytes, s.sourceCachedBytes) || null}
           </Fact>
+          <Fact label={t("App")}>{s.protocol}</Fact>
         </dl>
         <ClusterDetails s={s} />
         {s.release ? (
@@ -318,16 +317,51 @@ function StreamRow({
   const converting = isTranscoding(s);
   const networkReason = networkReasonLabel(s.networkReason);
   const connection = viewerConnectionFallback(s.qualityFallback);
+  const audioEffects = audioEffectsLabel(s.audioEffects);
   const decisionReason =
     connection || (s.decision === "directplay" ? "" : decisionReasonLabel(s.decisionReason));
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
-  const subtitle =
-    title?.type === "episode" && title.showTitle
-      ? `${title.showTitle} · ${t("S{season} E{episode}", { season: title.season ?? 0, episode: title.episode ?? 0 })}`
-      : title?.year
-        ? String(title.year)
-        : "";
+  if (isAwaySession(s)) {
+    const since = formatClockTime(s.pausedAt ?? s.startedAt);
+    return (
+      <li
+        onClick={(e) => {
+          if (isNestedControl(e.target)) return;
+          onOpen();
+        }}
+        className="flex cursor-pointer items-center gap-3 px-3 py-2.5 text-sm text-fg-muted transition hover:bg-surface-hover/50 sm:px-4"
+      >
+        <button
+          type="button"
+          data-stream-open
+          onClick={onOpen}
+          title={displayTitle}
+          className="min-w-0 truncate text-left font-medium text-fg hover:underline focus-visible:outline-none"
+        >
+          {displayTitle}
+        </button>
+        <span className="min-w-0 flex-1 truncate">
+          {s.user ? `${s.user} · ` : ""}
+          {t("Paused on {device} since {time}", { device: s.device, time: since })}
+        </span>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={stopping}
+          onClick={(e) => {
+            e.stopPropagation();
+            onStop();
+          }}
+          aria-label={t("Stop stream for {viewer}", { viewer: s.user })}
+          className="shrink-0"
+        >
+          <Square size={13} /> {t("Stop")}
+        </Button>
+      </li>
+    );
+  }
+  const subtitle = activityMediaSubtitle(title);
   return (
     <li
       onClick={(e) => {
@@ -343,7 +377,7 @@ function StreamRow({
         className="absolute inset-y-0 left-0 -z-10 w-2/3 opacity-30 [mask-image:linear-gradient(to_right,black,transparent)]"
         imgClassName="size-full object-cover"
       />
-      <div className="grid grid-cols-[3.5rem_minmax(0,1fr)] items-center gap-x-5 gap-y-3 p-4 sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] lg:grid-cols-[3.5rem_minmax(9rem,1.7fr)_minmax(0,1.25fr)_minmax(0,1fr)_min(18%,13rem)_auto]">
+      <div className="grid grid-cols-[3.5rem_minmax(0,1fr)] items-center gap-x-3 gap-y-3 p-3 sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] sm:gap-x-5 sm:p-4 lg:grid-cols-[3.5rem_minmax(9rem,1.7fr)_minmax(0,1.25fr)_minmax(0,1fr)_min(18%,13rem)_auto]">
         <SessionArtwork
           s={s}
           poster={title?.poster}
@@ -393,12 +427,10 @@ function StreamRow({
                 .map((v) => ` · ${v}`)}
             </span>
           </p>
-          {s.screen ? (
-            <p className="text-xs text-fg-muted lg:hidden">{screenLabel(s.screen)}</p>
-          ) : null}
           {s.qualityFallback && !connection ? (
             <p className="truncate text-xs text-fg-muted">{qualityFallback(s.qualityFallback)}</p>
           ) : null}
+          {audioEffects ? <p className="text-xs text-fg-muted">{audioEffects}</p> : null}
           {decisionReason ? <p className="text-xs text-fg-muted">{decisionReason}</p> : null}
           {s.release ? (
             <p className="truncate font-mono text-[11px] text-fg-subtle" title={s.release}>
@@ -425,14 +457,6 @@ function StreamRow({
               <dd className="min-w-0 flex-1 truncate text-fg">{s.subtitle}</dd>
             </div>
           ) : null}
-          {s.screen ? (
-            <div className="flex min-w-0 gap-2">
-              <dt className="w-14 shrink-0 text-fg-subtle">{t("Screen")}</dt>
-              <dd className="min-w-0 flex-1 truncate text-fg">
-                {s.screen.width}×{s.screen.height}
-              </dd>
-            </div>
-          ) : null}
         </dl>
         <div className="hidden min-w-0 space-y-1 text-xs lg:block">
           <p
@@ -456,7 +480,9 @@ function StreamRow({
             <span className="font-medium tabular-nums text-fg">
               {mbpsOf((s.bitrateKbps ?? 0) * 1000)}
             </span>
-            {s.origin ? ` · ${playbackOriginLabel(s.origin)}` : ""}
+            {s.origin
+              ? ` · ${playbackSourceLabel(s.origin, s.sourceServedBytes, s.sourceCachedBytes)}`
+              : ""}
           </p>
           {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
             <p className="truncate text-info">{configuredUploadBudgetLabel(s.bitrateCapKbps)}</p>
@@ -561,7 +587,7 @@ export function ProtocolFilter({
   return (
     <Select
       aria-label={t("Protocol")}
-      className="h-8 w-40 text-sm"
+      className="h-8 text-sm max-md:h-10 max-sm:min-w-0 max-sm:flex-1 sm:w-40"
       value={value}
       onChange={(event) => onChange(event.target.value)}
     >
@@ -588,8 +614,10 @@ export function NowPlaying({
   const [playId, openPlay] = usePlayParam();
   const streams = useLiveSessionProgress(state.data ?? []);
   const filtered = protocol ? streams.filter((stream) => stream.protocol === protocol) : streams;
-  const active = filtered.filter(isPlayingSession);
-  const pausedCount = filtered.filter(isPausedSession).length;
+  const visible = filtered.filter((stream) => !isAwaySession(stream));
+  const away = filtered.filter(isAwaySession);
+  const active = visible.filter(isPlayingSession);
+  const pausedCount = visible.filter(isPausedSession).length;
   const converting = active.filter(isTranscoding).length;
   const throughput = active.reduce((sum, s) => sum + (s.speedBps || 0), 0);
   const activeStream = playId ? (streams.find((s) => streamIdOf(s) === playId) ?? null) : null;
@@ -651,36 +679,53 @@ export function NowPlaying({
       </KpiRow>
       {!state.data ? (
         <LoadingRows rows={2} />
-      ) : filtered.length ? (
-        view === "list" ? (
-          <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
-            {filtered.map((s) => (
-              <StreamRow
-                key={streamIdOf(s)}
-                s={s}
-                stopping={stopping === s.id}
-                onOpen={() => openPlay(streamIdOf(s))}
-                onStop={() => void stop(s.id)}
-              />
-            ))}
-          </ul>
-        ) : (
-          <div className="grid gap-4 xl:grid-cols-2">
-            {filtered.map((s) => (
-              <StreamCard
-                key={streamIdOf(s)}
-                s={s}
-                stopping={stopping === s.id}
-                onOpen={() => openPlay(streamIdOf(s))}
-                onStop={() => void stop(s.id)}
-              />
-            ))}
-          </div>
-        )
-      ) : streams.length ? (
-        <p>{t("No streams match this protocol.")}</p>
       ) : (
-        <EmptyState icon={<Radio />} title={t("Nothing is playing")} />
+        <>
+          {visible.length ? (
+            view === "list" ? (
+              <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+                {visible.map((s) => (
+                  <StreamRow
+                    key={streamIdOf(s)}
+                    s={s}
+                    stopping={stopping === s.id}
+                    onOpen={() => openPlay(streamIdOf(s))}
+                    onStop={() => void stop(s.id)}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <div className="grid gap-4 xl:grid-cols-2">
+                {visible.map((s) => (
+                  <StreamCard
+                    key={streamIdOf(s)}
+                    s={s}
+                    stopping={stopping === s.id}
+                    onOpen={() => openPlay(streamIdOf(s))}
+                    onStop={() => void stop(s.id)}
+                  />
+                ))}
+              </div>
+            )
+          ) : filtered.length === 0 && streams.length ? (
+            <p>{t("No streams match this protocol.")}</p>
+          ) : (
+            <EmptyState icon={<Radio />} title={t("Nothing is playing")} />
+          )}
+          {away.length > 0 ? (
+            <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+              {away.map((s) => (
+                <StreamRow
+                  key={streamIdOf(s)}
+                  s={s}
+                  stopping={stopping === s.id}
+                  onOpen={() => openPlay(streamIdOf(s))}
+                  onStop={() => void stop(s.id)}
+                />
+              ))}
+            </ul>
+          ) : null}
+        </>
       )}
       {drawer}
     </>

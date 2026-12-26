@@ -10,7 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/agent/tools"
+	"github.com/braedonsaunders/ether/internal/collections"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/httpjson"
 )
@@ -111,6 +114,22 @@ func (s *Service) handleTurn(w http.ResponseWriter, r *http.Request) {
 	stopBeat := out.heartbeat(s.heartbeat)
 	defer stopBeat()
 	run := func(ctx context.Context) {
+		if req.Context.Route == CatalogSearchRoute {
+			ctx = collections.WithSearchPreview(ctx)
+			switch req.Context.MediaType {
+			case collections.MediaMovie, collections.MediaShow:
+				ctx = collections.WithDescribeScope(ctx, req.Context.MediaType, nil)
+			}
+			ctx = core.WithDescribeProgress(ctx, func(spec *core.CollectionSpec, items []core.Title) {
+				cards := make([]admin.TitleCard, 0, len(items))
+				for _, item := range items {
+					cards = append(cards, admin.CardFor(item))
+				}
+				_ = out.emit(Chunk{"type": "data-catalog-search-preview", "data": map[string]any{
+					"spec": spec, "items": cards,
+				}})
+			})
+		}
 		if _, _, err := s.RunTurn(ctx, consolePrincipal(r), threadID, req.Prompt, req.Context, out.emit); err != nil {
 			if errors.Is(err, errTranscriptUnsaved) {
 				return // runAssistant already sent the error and finish chunks.
@@ -146,11 +165,17 @@ func (s *Service) handleTurn(w http.ResponseWriter, r *http.Request) {
 	out.close()
 }
 
+// unattendedTurnLimit ends a turn that may have nobody left to press Stop. It
+// is long enough for a slow model at home.
+const unattendedTurnLimit = 30 * time.Minute
+
 func runDetachedTurn(ctx context.Context, run func(context.Context)) <-chan struct{} {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		run(context.WithoutCancel(ctx))
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattendedTurnLimit)
+		defer cancel()
+		run(ctx)
 	}()
 	return finished
 }
@@ -264,6 +289,10 @@ func (s *Service) handleApproval(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{
 		"approvalId": appr.ID, "status": appr.Status, "decisionNote": appr.DecisionNote, "result": appr.Result,
+	}
+	if appr.ConsoleInviteURL != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		out["inviteUrl"] = appr.ConsoleInviteURL
 	}
 	status := http.StatusOK
 	if (appr.Status == "approved" || appr.Status == "rejected") && appr.Input["editorChannel"] == nil && s.claimApprovalFollowup(appr) {

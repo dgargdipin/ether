@@ -1,12 +1,16 @@
 package vela
 
 import (
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rankedstyle"
 )
 
 // Metadata can describe a previously cached thumbnail. Give catalogue
@@ -42,6 +46,43 @@ func imageSize(img frontend.Image, secret string) object {
 	return object{"width": width, "height": height, "url": path}
 }
 
+// Vela paints rank numbers over clean artwork. Version the URLs on the
+// numbered row's card without changing the grants shared by other rows.
+func versionRankedCardArtwork(card object) {
+	artwork, _ := card["artwork"].([]object)
+	if len(artwork) == 0 {
+		return
+	}
+	versioned := slices.Clone(artwork)
+	for n, img := range artwork {
+		switch img["kind"] {
+		case frontend.ImagePoster, frontend.ImageThumb, frontend.ImageStill, frontend.ImageBackdrop:
+		default:
+			continue
+		}
+		sizes, _ := img["sizes"].([]object)
+		if len(sizes) == 0 {
+			continue
+		}
+		versionedSizes := slices.Clone(sizes)
+		for k, size := range sizes {
+			raw, _ := size["url"].(string)
+			u, err := url.Parse(raw)
+			if err != nil || !strings.HasPrefix(u.Path, "/vela/v0/images/") {
+				continue
+			}
+			q := u.Query()
+			q.Set(rankedstyle.QueryParam, rankedstyle.Version)
+			u.RawQuery = q.Encode()
+			versionedSizes[k] = maps.Clone(size)
+			versionedSizes[k]["url"] = u.String()
+		}
+		versioned[n] = maps.Clone(img)
+		versioned[n]["sizes"] = versionedSizes
+	}
+	card["artwork"] = versioned
+}
+
 func (i *instance) image(w http.ResponseWriter, r *http.Request) {
 	if secret := r.PathValue("secret"); strings.HasPrefix(secret, plexAvatarPrefix) {
 		i.plexAvatar(w, r, secret)
@@ -75,7 +116,9 @@ func (i *instance) image(w http.ResponseWriter, r *http.Request) {
 		}
 		query.Set(name, strconv.Itoa(min(n, 4000)))
 	}
-	cloned := r.Clone(r.Context())
+	ctx := contentrating.WithViewerRegions(r.Context(), i.preferredRatingRegions(r))
+	w.Header().Add("Vary", "Accept-Language")
+	cloned := r.Clone(ctx)
 	u := *r.URL
 	u.RawQuery = query.Encode()
 	cloned.URL = &u

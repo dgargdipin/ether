@@ -70,7 +70,8 @@ func TestOAuthFlow(t *testing.T) {
 	if invalid.Code != 400 {
 		t.Fatalf("invalid redirect: %d", invalid.Code)
 	}
-	registration := call(oauth, "POST", "/ether/oauth/register", `{"client_name":"Claude","redirect_uris":["http://127.0.0.1:1234/cb"]}`)
+	const redirect = "http://[::1]:1234/cb"
+	registration := call(oauth, "POST", "/ether/oauth/register", `{"client_name":"Claude","redirect_uris":["`+redirect+`"]}`)
 	if registration.Code != 201 {
 		t.Fatalf("registration: %d %s", registration.Code, registration.Body)
 	}
@@ -78,7 +79,6 @@ func TestOAuthFlow(t *testing.T) {
 	verifier := strings.Repeat("v", 43)
 	h := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(h[:])
-	redirect := "http://127.0.0.1:1234/cb"
 	resource := "http://127.0.0.1:32400/ether/mcp"
 	q := url.Values{"client_id": {client}, "redirect_uri": {redirect}, "response_type": {"code"}, "scope": {"read"}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "state": {"test"}, "resource": {resource}}
 	auth := call(oauth, "GET", "/ether/oauth/authorize?"+q.Encode(), "")
@@ -97,7 +97,8 @@ func TestOAuthFlow(t *testing.T) {
 	}
 	owner = true
 	details := call(console, "GET", "/authorization?request="+reqID, "")
-	if details.Code != 200 || decode(details)["name"] != "Claude" {
+	if details.Code != 200 || decode(details)["name"] != "Claude" ||
+		decode(details)["redirectHost"] != "[::1]:1234" || decode(details)["redirectLocal"] != true {
 		t.Fatalf("details %d %s", details.Code, details.Body)
 	}
 	approval := call(console, "POST", "/authorization", `{"request":"`+reqID+`","approve":true}`)
@@ -106,15 +107,15 @@ func TestOAuthFlow(t *testing.T) {
 	}
 	dest, _ := url.Parse(decode(approval)["redirect"].(string))
 	code := dest.Query().Get("code")
-	if code == "" || dest.Query().Get("state") != "test" {
-		t.Fatal("missing code or state")
+	if code == "" || dest.Query().Get("state") != "test" || dest.Scheme+"://"+dest.Host+dest.Path != redirect {
+		t.Fatalf("unexpected callback %s", dest)
 	}
 	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {client}, "redirect_uri": {redirect}, "resource": {resource}, "code": {code}, "code_verifier": {strings.Repeat("x", 43)}}
 	if w := call(oauth, "POST", "/ether/oauth/token", form.Encode()); w.Code != 400 {
 		t.Fatalf("wrong verifier: %d", w.Code)
 	}
 	form.Set("code_verifier", verifier)
-	form.Set("redirect_uri", "http://127.0.0.1:1234/other")
+	form.Set("redirect_uri", "http://[::1]:1234/other")
 	if w := call(oauth, "POST", "/ether/oauth/token", form.Encode()); w.Code != 400 {
 		t.Fatalf("wrong redirect: %d", w.Code)
 	}

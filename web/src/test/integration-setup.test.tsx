@@ -26,6 +26,7 @@ it.each([
     f.state.config.openSubtitles.enabled = false;
     f.state.config.subdl.enabled = false;
     f.state.config.subsource.enabled = false;
+    f.state.config.napisy24 = { enabled: false };
     f.state.config.markers = { theIntroDb: false, apiKey: "" };
   });
   const toggle = await screen.findByRole("switch", { name: name + " enabled" });
@@ -77,6 +78,7 @@ it.each([
     f.state.config.openSubtitles.enabled = true;
     f.state.config.subdl = { enabled: true, apiKey: "" };
     f.state.config.subsource = { enabled: true, apiKey: "" };
+    f.state.config.napisy24 = { enabled: true };
     f.state.config.markers = { theIntroDb: true, apiKey: "" };
     f.state.config.posters = {
       version: 1,
@@ -232,6 +234,43 @@ it("configures, pauses and resumes TheTVDB without discarding the key", async ()
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+it("turns on TheTVDB with the built-in key without asking for one", async () => {
+  window.history.replaceState(null, "", "/?tvdbBundled=1");
+  try {
+    const { fake } = renderApp("/services");
+    // Off until the owner turns it on: a carried key never switches it on.
+    const setup = await screen.findByRole("button", { name: "Set up TheTVDB" });
+    expect(screen.getByRole("switch", { name: "TheTVDB enabled" })).not.toBeChecked();
+    expect(screen.queryByText(/Please consider adding missing information/)).toBeNull();
+    await waitFor(() => expect(setup).toBeEnabled());
+    fireEvent.click(setup);
+    expect(await screen.findByRole("link", { name: "Manage TheTVDB" })).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(calls(fake, "PUT", "/config/catalog").at(-1)?.body).toEqual({
+      tvdbDisabled: false,
+      tvdbBuiltIn: true,
+    });
+    expect(fake.state.config.catalog.tvdbKey).toBe("");
+    fireEvent.click(screen.getByRole("link", { name: "Manage TheTVDB" }));
+    expect(await screen.findByText("Ether includes a key. You can use your own.")).toBeVisible();
+    // Each source's page carries the credit its terms ask for, on the built-in key too.
+    expect(screen.getByText(/Please consider adding missing information/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "TheTVDB" })).toHaveAttribute(
+      "href",
+      "https://thetvdb.com/subscribe",
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "TMDB" }));
+    expect(await screen.findByText(/is not endorsed or certified by TMDB/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "TMDB" })).toHaveAttribute(
+      "href",
+      "https://www.themoviedb.org",
+    );
+    expect(screen.queryByText("Saving an empty key disconnects this source.")).toBeNull();
+  } finally {
+    window.history.replaceState(null, "", "/");
+  }
+});
+
 it("manages multiple Radarr instances inline, and hides the tab after the last is removed", async () => {
   const { fake } = renderApp("/services");
   fireEvent.click(await screen.findByRole("link", { name: "Manage Radarr" }));
@@ -262,7 +301,9 @@ it("manages multiple Radarr instances inline, and hides the tab after the last i
   expect(screen.queryByRole("tab", { name: "Radarr" })).toBeNull();
   fireEvent.click(setup);
   expect(await screen.findByRole("dialog", { name: "Set up Radarr" })).toBeVisible();
-  expect(calls(fake, "DELETE", "/arr-integrations/")).toHaveLength(2);
+  expect(
+    calls(fake, "POST", "/arr-integrations/").filter((call) => call.path.endsWith("/remove")),
+  ).toHaveLength(2);
 });
 
 it("opens a catalogue plugin and PosterFlow as integration tabs", async () => {
@@ -551,4 +592,62 @@ it("folds uncovered media kinds into a single-catalog-integration plugin card wh
   expect(within(section).getByText("Libraries")).toBeVisible();
   expect(within(section).getByRole("link", { name: "Fizz Movies" })).toBeVisible();
   expect(within(section).getByRole("link", { name: "Fizz Shorts" })).toBeVisible();
+});
+
+it.each(["Napisy24", "NapiProjekt"])(
+  "enables %s directly from its off-by-default card",
+  async (name) => {
+    const { fake } = renderApp("/services/overview");
+    const card = await screen.findByRole("article", { name });
+    const toggle = within(card).getByRole("switch", { name: `${name} enabled` });
+    expect(within(card).getByText("Off")).toBeVisible();
+    expect(toggle).not.toBeChecked();
+    expect(within(card).getByText("Polish subtitles. No account needed.")).toBeVisible();
+    expect(within(card).queryByRole("button", { name: `Set up ${name}` })).toBeNull();
+
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(within(card).getByText("On")).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(calls(fake, "PUT", `/config/${name.toLowerCase()}`).map(({ body }) => body)).toEqual([
+      { enabled: true },
+    ]);
+    expect(calls(fake, "POST", `/test/${name.toLowerCase()}`)).toHaveLength(0);
+  },
+);
+
+it.each(["Napisy24", "NapiProjekt"])("tests %s with no account fields", async (name) => {
+  renderApp(`/services/${name.toLowerCase()}`, {}, (f) => {
+    f.state.config.napisy24 = { enabled: true };
+    f.state.config.napiprojekt = { enabled: true };
+  });
+  const test = await screen.findByRole("button", { name: `Test ${name}` });
+  expect(screen.queryByText(/Username|Password|API key/)).not.toBeInTheDocument();
+  fireEvent.click(test);
+  expect((await screen.findAllByText(/Connected/)).length).toBeGreaterThan(0);
+});
+
+it("tests and stores the Fanart.tv key and lists it as a poster source", async () => {
+  const { fake } = renderApp("/services/overview");
+  const toggle = await screen.findByRole("switch", { name: "Fanart.tv enabled" });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  const dialog = await screen.findByRole("dialog", { name: "Set up Fanart.tv" });
+  fireEvent.change(within(dialog).getByLabelText("API key"), {
+    target: { value: "fixture-personal-key" },
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Test" }));
+  await waitFor(() => expect(calls(fake, "POST", "/test/fanart")).toHaveLength(1));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save and enable" }));
+  const manage = await screen.findByRole("link", { name: "Manage Fanart.tv" });
+  expect(toggle).toBeChecked();
+  expect(fake.state.config.catalog.fanartKey).toBe("••••");
+  const res = await fake.fetch("/ether/api/discovery/overlays/poster-sources");
+  const { sources, order } = await res.json();
+  expect(sources).toContainEqual(expect.objectContaining({ id: "fanart", configured: true }));
+  expect(order).not.toContain("fanart");
+  fireEvent.click(manage);
+  expect(await screen.findByRole("heading", { name: "Fanart.tv" })).toBeVisible();
+  expect(screen.getByText(/^Artwork provided by/)).toBeVisible();
 });

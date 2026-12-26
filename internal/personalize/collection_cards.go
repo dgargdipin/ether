@@ -28,7 +28,7 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 		hc.Now = e.now().In(e.loc)
 	}
 	pl := e.planFor(ctx, user.ID, surfHome)
-	if !pl.listed[SourceCollectionCards] {
+	if !pl.listed[SourceCollectionCards] && !pl.listed[SourceNetworks] {
 		return nil
 	}
 	type selection struct {
@@ -40,7 +40,15 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 	var keys []core.RatingKey
 	prefixSource, _ := source.(collectionCardPrefixSource)
 	for _, r := range pl.rules {
-		if r.Source != SourceCollectionCards || !r.active(user.ID, hc) {
+		if (r.Source != SourceCollectionCards && r.Source != SourceNetworks) || !r.active(user.ID, hc) {
+			continue
+		}
+		if r.Source == SourceNetworks {
+			if networks, ok := source.(interface{ HomeNetworkKeys() []core.RatingKey }); ok {
+				rowKeys := networks.HomeNetworkKeys()
+				rows = append(rows, selection{rule: r, keys: rowKeys})
+				keys = append(keys, rowKeys...)
+			}
 			continue
 		}
 		if match := collectionCardPrefix(r.row.Source); match != "" && prefixSource != nil {
@@ -83,7 +91,7 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 		}
 		hub := core.Hub{ID: "home." + row.rule.RowID, Title: strings.TrimSpace(row.rule.Name), Type: "collection", Style: "shelf", Promoted: true}
 		if hub.Title == "" {
-			hub.Title = e.sourceTitle(SourceCollectionCards)
+			hub.Title = e.sourceTitle(row.rule.Source)
 			hub.TitleMessage = rowtext.Label(hub.Title)
 		}
 		hub.Collections = row.cards
@@ -96,7 +104,14 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 		hub.More = len(hub.Collections) > limit
 		hub.Collections = hub.Collections[:min(limit, len(hub.Collections))]
 		hub.ItemCount = len(hub.Collections)
-		e.registerHub(hub.ID, SourceCollectionCards)
+		if row.rule.Source == SourceNetworks {
+			if artwork, ok := source.(interface {
+				QueueHomeNetworkArtwork(context.Context, []core.Collection)
+			}); ok {
+				artwork.QueueHomeNetworkArtwork(ctx, hub.Collections)
+			}
+		}
+		e.registerHub(hub.ID, row.rule.Source)
 		hubs = append(hubs, hub)
 	}
 	return hubs
@@ -124,7 +139,7 @@ func orderedCollectionCards(keys []core.RatingKey, headers map[core.RatingKey]*c
 	seen := map[core.RatingKey]bool{}
 	for _, key := range keys {
 		c := headers[key]
-		if c == nil || c.OwnerUserID != 0 || c.ChildCount == 0 || seen[key] {
+		if c == nil || c.OwnerUserID != 0 || (c.ChildCount == 0 && !key.IsHomeNetwork()) || seen[key] {
 			continue
 		}
 		seen[key] = true

@@ -7,8 +7,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentPropsWithoutRef,
   type CSSProperties,
   type KeyboardEvent,
+  type MutableRefObject,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -24,6 +26,69 @@ export type CatalogueCard = Pick<
   TitleCard,
   "key" | "title" | "poster" | "year" | "rating" | "runtimeMinutes" | "genres" | "summary"
 > & { type?: TitleCard["type"]; caption?: string };
+
+function CatalogueResultOpen({
+  item,
+  poster,
+  list,
+  showYear,
+  showRating,
+  showRuntime,
+  showGenres,
+  ...button
+}: ComponentPropsWithoutRef<"button"> & {
+  item: CatalogueCard;
+  poster?: string;
+  list: boolean;
+  showYear: boolean;
+  showRating: boolean;
+  showRuntime: boolean;
+  showGenres: boolean;
+}) {
+  const [credit, setCredit] = useState<string>();
+  return (
+    <button {...button} className="catalogue-result-open">
+      <Artwork
+        src={poster}
+        alt=""
+        title={item.title}
+        className="catalogue-result-artwork"
+        onCreatorCredit={setCredit}
+      />
+      <div className="catalogue-result-copy">
+        <h4>
+          {item.title}
+          {list && !showYear && credit ? (
+            <small className="ml-1 text-fg-muted">· {credit}</small>
+          ) : null}
+        </h4>
+        {(!list || showYear) && (
+          <span className="catalogue-col-num catalogue-result-year">
+            {item.caption ?? (item.year || t("Year unknown"))}
+            {credit ? <span title={credit}> · {credit}</span> : null}
+          </span>
+        )}
+        {list
+          ? showRating && (
+              <span className="catalogue-col-num">
+                {item.rating ? `★ ${fixed(item.rating, 1)}` : "—"}
+              </span>
+            )
+          : !!item.rating && <span> ★ {fixed(item.rating, 1)}</span>}
+        {list && showRuntime && (
+          <span className="catalogue-col-num">
+            {item.runtimeMinutes ? t("{minutes} min", { minutes: item.runtimeMinutes }) : "—"}
+          </span>
+        )}
+        {list && showGenres && (
+          <span className="catalogue-result-genres">
+            {item.genres?.length ? item.genres.join(" · ") : "—"}
+          </span>
+        )}
+      </div>
+    </button>
+  );
+}
 
 function sizedPoster(src: string | undefined, width: number): string | undefined {
   if (!src?.startsWith("/ether/api/")) return src;
@@ -51,6 +116,11 @@ export interface CatalogueResultsProps {
   renderAction?: (key: string) => ReactNode;
   onVisibleKeys?: (keys: string[]) => void;
   toolbarTarget?: HTMLElement | null;
+  hideIdleSelect?: boolean;
+  selectionControlRef?: MutableRefObject<{
+    selectLoaded: () => void;
+    enterSelectionMode: () => void;
+  } | null>;
   onBulkWatchlist?: (keys: string[]) => Promise<void>;
   renderSelectionAction?: (
     selected: CatalogueCard[],
@@ -75,6 +145,8 @@ export function CatalogueResults({
   renderAction,
   onVisibleKeys,
   toolbarTarget,
+  hideIdleSelect = false,
+  selectionControlRef,
   onBulkWatchlist,
   renderSelectionAction,
 }: CatalogueResultsProps) {
@@ -255,6 +327,16 @@ export function CatalogueResults({
   const selecting = hasSelection || (list && selectionMode);
   const showCheckboxes = selectable && (!list || selecting);
   const selectLoaded = () => setSelected(new Set(titles.map((title) => title.key)));
+  useLayoutEffect(() => {
+    if (!selectionControlRef) return;
+    selectionControlRef.current = {
+      selectLoaded,
+      enterSelectionMode: () => setSelectionMode(true),
+    };
+    return () => {
+      selectionControlRef.current = null;
+    };
+  });
   const selectedTitles = useMemo(() => {
     if (!selected.size) return [];
     const byKey = new Map(titles.map((title) => [title.key, title]));
@@ -423,7 +505,9 @@ export function CatalogueResults({
         <>
           {list ? (
             menu ? (
-              selectionMenu
+              !hideIdleSelect || selecting ? (
+                selectionMenu
+              ) : null
             ) : (
               <Button
                 size="sm"
@@ -434,7 +518,7 @@ export function CatalogueResults({
                 {t("Select")}
               </Button>
             )
-          ) : (
+          ) : !(toolbarTarget && hideIdleSelect) ? (
             <Button
               size="sm"
               variant={toolbarTarget ? "outline" : "ghost"}
@@ -444,7 +528,7 @@ export function CatalogueResults({
             >
               {toolbarTarget ? t("Select") : t("Select loaded titles")}
             </Button>
-          )}
+          ) : null}
           {selecting &&
             (menu ? (
               !list && selectionMenu
@@ -457,45 +541,47 @@ export function CatalogueResults({
         </>
       ) : null}
       {list && (
-        <Popover
-          open={columnsOpen}
-          onOpenChange={setColumnsOpen}
-          align="end"
-          trigger={
-            menu ? (
-              <CatalogToolbarTooltip label={t("Columns")} className="catalog-narrow-tooltip">
-                {columnsButton}
-              </CatalogToolbarTooltip>
-            ) : (
-              columnsButton
-            )
-          }
-        >
-          <div className="grid gap-2 p-3 text-sm">
-            {LIST_COLUMNS.map((column) => (
-              <label key={column} className="flex items-center gap-2">
-                <Checkbox
-                  checked={columns.includes(column)}
-                  autoFocus={column === LIST_COLUMNS[0]}
-                  onChange={() =>
-                    setColumns((prev) =>
-                      prev.includes(column)
-                        ? prev.filter((v) => v !== column)
-                        : LIST_COLUMNS.filter((c) => c === column || prev.includes(c)),
-                    )
-                  }
-                />
-                {column === "year"
-                  ? t("Year")
-                  : column === "rating"
-                    ? t("Rating")
-                    : column === "runtime"
-                      ? t("Runtime")
-                      : t("Genres")}
-              </label>
-            ))}
-          </div>
-        </Popover>
+        <div className="hidden md:contents">
+          <Popover
+            open={columnsOpen}
+            onOpenChange={setColumnsOpen}
+            align="end"
+            trigger={
+              menu ? (
+                <CatalogToolbarTooltip label={t("Columns")} className="catalog-narrow-tooltip">
+                  {columnsButton}
+                </CatalogToolbarTooltip>
+              ) : (
+                columnsButton
+              )
+            }
+          >
+            <div className="grid gap-2 p-3 text-sm">
+              {LIST_COLUMNS.map((column) => (
+                <label key={column} className="flex items-center gap-2">
+                  <Checkbox
+                    checked={columns.includes(column)}
+                    autoFocus={column === LIST_COLUMNS[0]}
+                    onChange={() =>
+                      setColumns((prev) =>
+                        prev.includes(column)
+                          ? prev.filter((v) => v !== column)
+                          : LIST_COLUMNS.filter((c) => c === column || prev.includes(c)),
+                      )
+                    }
+                  />
+                  {column === "year"
+                    ? t("Year")
+                    : column === "rating"
+                      ? t("Rating")
+                      : column === "runtime"
+                        ? t("Runtime")
+                        : t("Genres")}
+                </label>
+              ))}
+            </div>
+          </Popover>
+        </div>
       )}
     </div>
   );
@@ -577,48 +663,20 @@ export function CatalogueResults({
                     />
                   </label>
                 )}
-                <button
-                  className="catalogue-result-open"
+                <CatalogueResultOpen
+                  item={title}
+                  poster={list ? title.poster : sizedPoster(title.poster, posterWidth)}
+                  list={list}
+                  showYear={showYear}
+                  showRating={showRating}
+                  showRuntime={showRuntime}
+                  showGenres={showGenres}
                   data-catalog-index={index}
                   tabIndex={index === tabTarget ? 0 : -1}
                   onFocus={() => setFocused(index)}
                   onClick={() => onInspect(title.key)}
                   aria-label={t("Inspect {title}", { title: title.title })}
-                >
-                  <Artwork
-                    src={list ? title.poster : sizedPoster(title.poster, posterWidth)}
-                    alt=""
-                    title={title.title}
-                    className="catalogue-result-artwork"
-                  />
-                  <div className="catalogue-result-copy">
-                    <h4>{title.title}</h4>
-                    {(!list || showYear) && (
-                      <span className="catalogue-col-num">
-                        {title.caption ?? (title.year || t("Year unknown"))}
-                      </span>
-                    )}
-                    {list
-                      ? showRating && (
-                          <span className="catalogue-col-num">
-                            {title.rating ? `★ ${fixed(title.rating, 1)}` : "—"}
-                          </span>
-                        )
-                      : !!title.rating && <span> ★ {fixed(title.rating, 1)}</span>}
-                    {list && showRuntime && (
-                      <span className="catalogue-col-num">
-                        {title.runtimeMinutes
-                          ? t("{minutes} min", { minutes: title.runtimeMinutes })
-                          : "—"}
-                      </span>
-                    )}
-                    {list && showGenres && (
-                      <span className="catalogue-result-genres">
-                        {title.genres?.length ? title.genres.join(" · ") : "—"}
-                      </span>
-                    )}
-                  </div>
-                </button>
+                />
                 {renderAction && (
                   <div className="catalogue-result-action">{renderAction(title.key)}</div>
                 )}

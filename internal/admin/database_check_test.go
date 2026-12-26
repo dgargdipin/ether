@@ -6,7 +6,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"net/http/httptest"
 	"testing"
-	"time"
 )
 
 func TestDatabaseCheckOwnerAndErrors(t *testing.T) {
@@ -14,11 +13,12 @@ func TestDatabaseCheckOwnerAndErrors(t *testing.T) {
 	called := 0
 	deps := admin.Deps{Config: cfg, IsOwnerToken: storedOwner(cfg), DatabaseCheck: func(ctx context.Context) (any, error) {
 		called++
-		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 30*time.Second {
-			t.Error("missing deadline")
+		// The check runs in the background for as long as it takes; the
+		// request only starts it, and sets no deadline of its own.
+		if _, ok := ctx.Deadline(); ok {
+			t.Error("the request set a deadline for the check")
 		}
-		return map[string]any{"integrity": map[string]any{"ok": true}}, nil
+		return map[string]any{"check": map[string]any{"state": "running"}}, nil
 	}}
 	for _, tc := range []struct {
 		token string

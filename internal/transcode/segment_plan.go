@@ -239,6 +239,7 @@ type Timeline struct {
 	// must be regrouped by timestamp to match them (see chunks.go).
 	keyframed    bool
 	shortOpening bool // variable opening cuts use the chunk collector on one clock
+	openingSegs  int  // segments cut by timelineOptions.opening (closed timelines)
 }
 
 // Keyframed reports whether the boundaries come from a keyframe index.
@@ -358,6 +359,7 @@ func buildTimeline(span, steady time.Duration, o timelineOptions) *Timeline {
 	if tl.SwitchSeg > len(tl.durs) {
 		tl.SwitchSeg = len(tl.durs)
 	}
+	tl.openingSegs = min(len(o.opening), len(tl.durs))
 	return tl
 }
 

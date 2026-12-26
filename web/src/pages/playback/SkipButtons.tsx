@@ -72,7 +72,6 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
         <SettingsRow
           setting="skip-intro"
           title={t("Skip intro")}
-
           control={
             <Switch
               checked={draft.skipIntro}
@@ -84,7 +83,6 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
         <SettingsRow
           setting="skip-credits"
           title={t("Skip credits")}
-
           control={
             <Switch
               checked={draft.skipCredits}
@@ -151,6 +149,7 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
                       type="button"
                       variant="ghost"
                       size="sm"
+                      className="max-md:size-10"
                       disabled={index <= 0}
                       aria-label={t("Move up")}
                       onClick={() => {
@@ -165,6 +164,7 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
                       type="button"
                       variant="ghost"
                       size="sm"
+                      className="max-md:size-10"
                       disabled={index < 0 || index === draft.sourceOrder.length - 1}
                       aria-label={t("Move down")}
                       onClick={() => {

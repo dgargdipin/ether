@@ -5,7 +5,6 @@ import { t } from "../i18n";
 import { api, ApiError } from "../lib/api";
 import { useAsync } from "../lib/hooks";
 import { splitGroup } from "../lib/lifted-fields";
-import { ForceVisibleContext, InsideMoreOptionsContext } from "../lib/settings-view";
 import type { ConfigResponse, EtherConfig } from "../lib/types";
 import {
   asObj,
@@ -58,9 +57,7 @@ export function MoreOptions({
       >
         {open && !text ? t("Fewer options") : (text ?? t("More options"))}
       </button>
-      {open ? (
-        <InsideMoreOptionsContext.Provider value>{children}</InsideMoreOptionsContext.Provider>
-      ) : null}
+      {open ? children : null}
     </div>
   );
 }
@@ -88,6 +85,7 @@ export function ConfigSection({
   test,
   onSaved,
   hidden = false,
+  plain = false,
   show,
   fieldDisabled,
   fieldHelp,
@@ -122,6 +120,8 @@ export function ConfigSection({
   omit?: string[];
   /** Keep the form (and its unsaved edits) mounted without rendering it, e.g. on another tab. */
   hidden?: boolean;
+  /** Render plain section headings and dividers without bordered SettingsSection cards (e.g. inside drawers). */
+  plain?: boolean;
   /** Which groups to render; all of them when omitted. Hidden groups keep their edits. */
   show?: (group: FieldGroup, index: number) => boolean;
   /** Disables fields that do not apply for the current draft while preserving their values. */
@@ -191,18 +191,17 @@ export function ConfigSection({
 
   const change = (next: Obj) => setDraft(next);
   const renderField = (f: FieldDef, reactKey: string) => (
-    <ForceVisibleContext.Provider key={reactKey} value={hasFieldError(f, errors, configKey)}>
-      <SchemaField
-        def={config.data && fieldHelp ? { ...f, help: fieldHelp(f, config.data, draft) } : f}
-        value={draft[f.key]}
-        formValues={draft}
-        path={`${configKey}.${f.key}`}
-        error={errors[`${configKey}.${f.key}`]}
-        errors={errors}
-        disabled={fieldDisabled?.(f, draft)}
-        onChange={(v) => change({ ...draft, [f.key]: v })}
-      />
-    </ForceVisibleContext.Provider>
+    <SchemaField
+      key={reactKey}
+      def={config.data && fieldHelp ? { ...f, help: fieldHelp(f, config.data, draft) } : f}
+      value={draft[f.key]}
+      formValues={draft}
+      path={`${configKey}.${f.key}`}
+      error={errors[`${configKey}.${f.key}`]}
+      errors={errors}
+      disabled={fieldDisabled?.(f, draft)}
+      onChange={(v) => change({ ...draft, [f.key]: v })}
+    />
   );
   return (
     <>
@@ -210,25 +209,46 @@ export function ConfigSection({
       {groups.map((g, i) => {
         if (show && !show(g, i)) return null;
         const { fields, more } = splitGroup(g, configKey);
+        const heading = g.title ?? (i === 0 ? label : undefined);
+        const body = (
+          <>
+            {fields.map((f, j) => renderField(f, `${f.key}-${j}`))}
+            {more.length ? (
+              <MoreOptions
+                setting={g.id}
+                label={g.title ? t("More options: {title}", { title: g.title }) : t("More options")}
+                hasError={more.some((f) => hasFieldError(f, errors, configKey))}
+              >
+                {more.map((f, j) => renderField(f, `more-${f.key}-${j}`))}
+              </MoreOptions>
+            ) : null}
+          </>
+        );
         return (
           <Fragment key={g.id ?? g.title ?? `group-${i}`}>
-            <SettingsSection
-              title={g.title ?? (i === 0 ? label : undefined)}
-              description={g.description}
-            >
-              {fields.map((f, j) => renderField(f, `${f.key}-${j}`))}
-              {more.length ? (
-                <MoreOptions
-                  setting={g.id}
-                  label={
-                    g.title ? t("More options: {title}", { title: g.title }) : t("More options")
-                  }
-                  hasError={more.some((f) => hasFieldError(f, errors, configKey))}
-                >
-                  {more.map((f, j) => renderField(f, `more-${f.key}-${j}`))}
-                </MoreOptions>
-              ) : null}
-            </SettingsSection>
+            {plain ? (
+              <section className={i > 0 ? "space-y-2 border-t border-border pt-5" : "space-y-2"}>
+                {heading || g.description ? (
+                  <div className="space-y-1">
+                    {heading ? (
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-subtle">
+                        {heading}
+                      </h3>
+                    ) : null}
+                    {g.description ? (
+                      <p className="text-xs text-fg-muted">{g.description}</p>
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="divide-y divide-border [&_[data-setting]>div]:px-0 [&_[data-setting]>div]:py-3 [&_[data-setting]:first-child>div]:pt-1">
+                  {body}
+                </div>
+              </section>
+            ) : (
+              <SettingsSection title={heading} description={g.description}>
+                {body}
+              </SettingsSection>
+            )}
             {afterGroup?.(g, i)}
           </Fragment>
         );

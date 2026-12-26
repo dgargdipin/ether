@@ -2,9 +2,10 @@ package store
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/livestat"
 )
 
 func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
@@ -20,8 +21,8 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_size_limit`).Scan(&limit); err != nil {
 		t.Fatal(err)
 	}
-	if limit != journalSizeLimit {
-		t.Fatalf("journal_size_limit = %d, want %d", limit, journalSizeLimit)
+	if limit != retainedWAL {
+		t.Fatalf("journal_size_limit = %d, want %d", limit, retainedWAL)
 	}
 	var synchronous int
 	if err := db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
@@ -51,7 +52,7 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 		}
 	}
 	wal := filepath.Join(dir, "ether.db-wal")
-	if st, err := os.Stat(wal); err != nil || st.Size() == 0 {
+	if st, err := livestat.Stat(wal); err != nil || st.Size() == 0 {
 		t.Fatalf("expected a non-empty WAL before maintenance: %v", err)
 	}
 	if err := Maintain(ctx, db); err != nil {
@@ -59,7 +60,7 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 	}
 	// PASSIVE copies frames without taking the checkpoint writer lock. It
 	// retains this small reusable file instead of demanding a zero-byte WAL.
-	if st, err := os.Stat(wal); err != nil || st.Size() > journalSizeLimit {
+	if st, err := livestat.Stat(wal); err != nil || st.Size() > journalSizeLimit {
 		t.Fatalf("WAL after Maintain: stat=%v err=%v; retention limit=%d", st, err, journalSizeLimit)
 	}
 	var busy, frames, copied int
@@ -68,9 +69,10 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 	}
 }
 
-// journal_size_limit is a post-reuse retention bound, not a peak file-size
-// cap. Exercise the same SQLite policy with a small limit, avoiding a 64MiB
-// fixture. Keep the connection open so last-close cleanup cannot fake success.
+// A used-up WAL is cut by the next commit, so that the following ones don't write
+// over pages which the system has to read from the disk first. It is a bound after
+// reuse, not a peak file-size cap. Keep the connection open so last-close cleanup
+// cannot fake success.
 func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, t.TempDir())
@@ -80,11 +82,8 @@ func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	const limit = 64 << 10
-	if _, err := db.ExecContext(ctx, `PRAGMA journal_size_limit=65536`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE wal_reuse(id INTEGER PRIMARY KEY,v BLOB); INSERT INTO wal_reuse VALUES(1,zeroblob(131072))`); err != nil {
+	const limit = retainedWAL
+	if _, err := db.ExecContext(ctx, `CREATE TABLE wal_reuse(id INTEGER PRIMARY KEY,v BLOB); INSERT INTO wal_reuse VALUES(1,zeroblob(3000000))`); err != nil {
 		t.Fatal(err)
 	}
 	path, err := sqlitePath(ctx, db)
@@ -92,9 +91,9 @@ func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	wal := path + "-wal"
-	before, err := os.Stat(wal)
+	before, err := livestat.Stat(wal)
 	if err != nil || before.Size() <= limit {
-		t.Fatalf("fixture must exceed scaled retention: %v %v", before, err)
+		t.Fatalf("fixture must exceed the retention: %v %v", before, err)
 	}
 	if err := Maintain(ctx, db); err != nil {
 		t.Fatal(err)
@@ -108,7 +107,7 @@ func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO wal_reuse VALUES(2,x'01')`); err != nil {
 		t.Fatal(err)
 	}
-	after, err := os.Stat(wal)
+	after, err := livestat.Stat(wal)
 	if err != nil || after.Size() <= 0 || after.Size() > limit {
 		t.Fatalf("recycled WAL size: %v %v; limit=%d", after, err, limit)
 	}

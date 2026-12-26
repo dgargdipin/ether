@@ -110,7 +110,6 @@ func TestMDBListMatchingDigitalGateAndImportMembership(t *testing.T) {
 		db,
 		cat,
 		log,
-		collections.WithIndexTTL(0),
 		collections.WithLiveTTL(0),
 		collections.WithTMDB(client),
 		collections.WithCatalogConfig(func() config.Catalog { return cfg }),

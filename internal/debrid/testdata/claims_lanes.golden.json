@@ -1,0 +1,427 @@
+{
+  "alldebrid/not-ready@ask": {
+    "requests": [
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/upload magnets%5B%5D=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /v4.1/magnet/status",
+      "GET /v4.1/magnet/status",
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/delete id=555"
+    ],
+    "torrent": "",
+    "err": "alldebrid: magnet is not ready: not cached by any debrid provider: not available yet"
+  },
+  "alldebrid/not-ready@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "alldebrid/not-ready@play": {
+    "requests": [
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/upload magnets%5B%5D=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /v4.1/magnet/status",
+      "GET /v4.1/magnet/status",
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/delete id=555"
+    ],
+    "torrent": "",
+    "err": "alldebrid: magnet is not ready: not cached by any debrid provider: not available yet"
+  },
+  "alldebrid/not-ready@prepare": {
+    "requests": [
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/upload magnets%5B%5D=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /v4.1/magnet/status",
+      "GET /v4.1/magnet/status",
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/delete id=555"
+    ],
+    "torrent": "",
+    "err": "alldebrid: magnet is not ready: not cached by any debrid provider: not available yet"
+  },
+  "alldebrid@ask": {
+    "requests": [
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/upload magnets%5B%5D=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "POST /v4/magnet/files id%5B%5D=555"
+    ],
+    "torrent": "555",
+    "err": ""
+  },
+  "alldebrid@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "alldebrid@play": {
+    "requests": [
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/upload magnets%5B%5D=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "POST /v4/magnet/files id%5B%5D=555"
+    ],
+    "torrent": "555",
+    "err": ""
+  },
+  "alldebrid@prepare": {
+    "requests": [
+      "GET /v4.1/magnet/status",
+      "POST /v4/magnet/upload magnets%5B%5D=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "POST /v4/magnet/files id%5B%5D=555"
+    ],
+    "torrent": "555",
+    "err": ""
+  },
+  "debridge@ask": {
+    "requests": [
+      "POST /v1/streams"
+    ],
+    "torrent": "abababababababababababababababababababab",
+    "err": ""
+  },
+  "debridge@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "debridge@play": {
+    "requests": [
+      "POST /v1/streams"
+    ],
+    "torrent": "abababababababababababababababababababab",
+    "err": ""
+  },
+  "debridge@prepare": {
+    "requests": [
+      "POST /v1/streams"
+    ],
+    "torrent": "abababababababababababababababababababab",
+    "err": ""
+  },
+  "debridlink/uncached@ask": {
+    "requests": [
+      "POST /seedbox/add url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /seedbox/list",
+      "GET /seedbox/list",
+      "GET /seedbox/list"
+    ],
+    "torrent": "",
+    "err": "debrid-link: torrent is not ready: not cached by any debrid provider: not available yet"
+  },
+  "debridlink/uncached@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "debridlink/uncached@play": {
+    "requests": [
+      "POST /seedbox/add url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /seedbox/list",
+      "GET /seedbox/list",
+      "GET /seedbox/list"
+    ],
+    "torrent": "",
+    "err": "debrid-link: torrent is not ready: not cached by any debrid provider: not available yet"
+  },
+  "debridlink/uncached@prepare": {
+    "requests": [
+      "POST /seedbox/add url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /seedbox/list",
+      "GET /seedbox/list",
+      "GET /seedbox/list"
+    ],
+    "torrent": "",
+    "err": "debrid-link: torrent is not ready: not cached by any debrid provider: not available yet"
+  },
+  "debridlink@ask": {
+    "requests": [
+      "POST /seedbox/add url=abababababababababababababababababababab",
+      "GET /seedbox/list"
+    ],
+    "torrent": "T9",
+    "err": ""
+  },
+  "debridlink@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "debridlink@play": {
+    "requests": [
+      "POST /seedbox/add url=abababababababababababababababababababab",
+      "GET /seedbox/list"
+    ],
+    "torrent": "T9",
+    "err": ""
+  },
+  "debridlink@prepare": {
+    "requests": [
+      "POST /seedbox/add url=abababababababababababababababababababab",
+      "GET /seedbox/list"
+    ],
+    "torrent": "T9",
+    "err": ""
+  },
+  "offcloud/not-ready@ask": {
+    "requests": [
+      "POST /cache/info",
+      "POST /cloud",
+      "POST /cloud/status",
+      "POST /cloud/status",
+      "POST /cloud/remove"
+    ],
+    "torrent": "",
+    "err": "offcloud: cloud download is not ready: not cached by any debrid provider: not available yet"
+  },
+  "offcloud/not-ready@background": {
+    "requests": [
+      "POST /cache/info"
+    ],
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "offcloud/not-ready@play": {
+    "requests": [
+      "POST /cache/info",
+      "POST /cloud",
+      "POST /cloud/status",
+      "POST /cloud/status",
+      "POST /cloud/remove"
+    ],
+    "torrent": "",
+    "err": "offcloud: cloud download is not ready: not cached by any debrid provider: not available yet"
+  },
+  "offcloud/not-ready@prepare": {
+    "requests": [
+      "POST /cache/info",
+      "POST /cloud",
+      "POST /cloud/status",
+      "POST /cloud/status",
+      "POST /cloud/remove"
+    ],
+    "torrent": "",
+    "err": "offcloud: cloud download is not ready: not cached by any debrid provider: not available yet"
+  },
+  "offcloud@ask": {
+    "requests": [
+      "POST /cache/info",
+      "POST /cloud",
+      "GET /cloud/explore/R1"
+    ],
+    "torrent": "R1",
+    "err": ""
+  },
+  "offcloud@background": {
+    "requests": [
+      "POST /cache/info"
+    ],
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "offcloud@play": {
+    "requests": [
+      "POST /cache/info",
+      "POST /cloud",
+      "GET /cloud/explore/R1"
+    ],
+    "torrent": "R1",
+    "err": ""
+  },
+  "offcloud@prepare": {
+    "requests": [
+      "POST /cache/info",
+      "POST /cloud",
+      "GET /cloud/explore/R1"
+    ],
+    "torrent": "R1",
+    "err": ""
+  },
+  "premiumize@ask": {
+    "requests": [
+      "GET /cache/check",
+      "POST /transfer/create apikey=test-key-123\u0026src=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab"
+    ],
+    "torrent": "",
+    "err": "premiumize: not cached by any debrid provider: not available yet"
+  },
+  "premiumize@background": {
+    "requests": [
+      "GET /cache/check"
+    ],
+    "torrent": "",
+    "err": "premiumize: create transfer: debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "premiumize@play": {
+    "requests": [
+      "GET /cache/check",
+      "POST /transfer/create apikey=test-key-123\u0026src=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab"
+    ],
+    "torrent": "",
+    "err": "premiumize: not cached by any debrid provider: not available yet"
+  },
+  "premiumize@prepare": {
+    "requests": [
+      "GET /cache/check",
+      "POST /transfer/create apikey=test-key-123\u0026src=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab"
+    ],
+    "torrent": "",
+    "err": "premiumize: not cached by any debrid provider: not available yet"
+  },
+  "realdebrid/uncached@ask": {
+    "requests": [
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "DELETE /torrents/delete/T1"
+    ],
+    "torrent": "",
+    "err": "real-debrid: torrent is downloading: not cached by any debrid provider: not available yet"
+  },
+  "realdebrid/uncached@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "realdebrid/uncached@play": {
+    "requests": [
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "DELETE /torrents/delete/T1"
+    ],
+    "torrent": "",
+    "err": "real-debrid: torrent is downloading: not cached by any debrid provider: not available yet"
+  },
+  "realdebrid/uncached@prepare": {
+    "requests": [
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "DELETE /torrents/delete/T1"
+    ],
+    "torrent": "",
+    "err": "real-debrid: torrent is downloading: not cached by any debrid provider: not available yet"
+  },
+  "realdebrid@ask": {
+    "requests": [
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "realdebrid@play": {
+    "requests": [
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid@prepare": {
+    "requests": [
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "torbox/not-cached@ask": {
+    "requests": [
+      "POST /torrents/createtorrent"
+    ],
+    "torrent": "",
+    "err": "torbox: not cached: not cached by any debrid provider: not available yet"
+  },
+  "torbox/not-cached@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "torbox/not-cached@play": {
+    "requests": [
+      "POST /torrents/createtorrent"
+    ],
+    "torrent": "",
+    "err": "torbox: not cached: not cached by any debrid provider: not available yet"
+  },
+  "torbox/not-cached@prepare": {
+    "requests": [
+      "POST /torrents/createtorrent"
+    ],
+    "torrent": "",
+    "err": "torbox: not cached: not cached by any debrid provider: not available yet"
+  },
+  "torbox/queued@ask": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "POST /queued/controlqueued"
+    ],
+    "torrent": "",
+    "err": "torbox: torrent queued: not cached by any debrid provider: not available yet"
+  },
+  "torbox/queued@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "torbox/queued@play": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "POST /queued/controlqueued"
+    ],
+    "torrent": "",
+    "err": "torbox: torrent queued: not cached by any debrid provider: not available yet"
+  },
+  "torbox/queued@prepare": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "POST /queued/controlqueued"
+    ],
+    "torrent": "",
+    "err": "torbox: torrent queued: not cached by any debrid provider: not available yet"
+  },
+  "torbox@ask": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox@background": {
+    "requests": null,
+    "torrent": "",
+    "err": "debrid: not supported by this provider: background check cannot decide this source"
+  },
+  "torbox@play": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox@prepare": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist"
+    ],
+    "torrent": "77",
+    "err": ""
+  }
+}

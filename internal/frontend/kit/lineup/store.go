@@ -494,3 +494,16 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 	w.remaining -= n
 	return n, err
 }
+
+// Idle signals a change when the lineup worker is building a snapshot.
+func (s *Store) Idle() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.busy {
+		return nil
+	}
+	return s.changed
+}

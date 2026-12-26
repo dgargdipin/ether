@@ -427,6 +427,67 @@ func TestCatalogLegacyGenresAndIDMappingAndPageBound(t *testing.T) {
 	}
 }
 
+func TestReadCatalogContinuesPastWindowPageLimit(t *testing.T) {
+	calls := 0
+	const titles = MaxCatalogPages + 3
+	addon := Addon{Fetcher: funcFetcher(func(_ context.Context, route string, _ int64) ([]byte, error) {
+		if calls > 0 && !strings.Contains(route, fmt.Sprintf("/skip=%d.json", calls)) {
+			t.Fatalf("page %d has the wrong offset in %s", calls, route)
+		}
+		calls++
+		if calls > titles {
+			return []byte(`{"metas":[]}`), nil
+		}
+		return []byte(fmt.Sprintf(`{"metas":[{"id":"tt%07d"}]}`, calls)), nil
+	})}
+	result, err := addon.ReadCatalog(t.Context(), Catalog{Type: TypeMovie, ID: "drip", Extra: []Extra{{Name: "skip"}}}, nil, titles+1, false)
+	if err != nil || result.Stop != CatalogEnd || len(result.Rows) != titles || result.NextOffset != titles || calls != titles+1 {
+		t.Fatalf("read = %+v, calls = %d, err = %v", result, calls, err)
+	}
+}
+
+func TestReadCatalogAdvancesPastOverlappingPages(t *testing.T) {
+	bodies := []string{
+		`{"metas":[{"id":"tt1"},{"id":"tt2"}]}`,
+		`{"metas":[{"id":"tt2"}]}`,
+		`{"metas":[{"id":"tt3"}],"hasMore":false}`,
+	}
+	routes := []string{"/catalog/movie/overlap.json", "/catalog/movie/overlap/skip=2.json",
+		"/catalog/movie/overlap/skip=3.json"}
+	addon := Addon{Fetcher: funcFetcher(func(_ context.Context, route string, _ int64) ([]byte, error) {
+		if len(routes) == 0 || route != routes[0] {
+			t.Fatalf("unexpected page %s", route)
+		}
+		body := bodies[0]
+		bodies, routes = bodies[1:], routes[1:]
+		return []byte(body), nil
+	})}
+	result, err := addon.ReadCatalog(t.Context(), Catalog{Type: TypeMovie, ID: "overlap", Extra: []Extra{{Name: "skip"}}}, nil, 10, false)
+	if err != nil || result.Stop != CatalogEnd || len(result.Rows) != 3 || result.NextOffset != 4 || len(routes) != 0 {
+		t.Fatalf("read = %+v, err = %v", result, err)
+	}
+}
+
+func TestReadCatalogStopsAtAlternatingAlreadySeenPages(t *testing.T) {
+	calls := 0
+	pages := []string{
+		`{"metas":[{"id":"tt1"},{"id":"tt2"}],"hasMore":true}`,
+		`{"metas":[{"id":"tt3"},{"id":"tt4"}],"hasMore":true}`,
+	}
+	addon := Addon{Fetcher: funcFetcher(func(_ context.Context, route string, _ int64) ([]byte, error) {
+		if calls >= 4 {
+			t.Fatalf("read kept paging: %s", route)
+		}
+		body := pages[calls%len(pages)]
+		calls++
+		return []byte(body), nil
+	})}
+	result, err := addon.ReadCatalog(t.Context(), Catalog{Type: TypeMovie, ID: "cycle", Extra: []Extra{{Name: "skip"}}}, nil, 10, false)
+	if err != nil || result.Stop != CatalogStalled || calls != 4 || len(result.Rows) != 4 || result.NextOffset != 8 {
+		t.Fatalf("read = %+v, calls = %d, err = %v", result, calls, err)
+	}
+}
+
 type funcFetcher func(context.Context, string, int64) ([]byte, error)
 
 func (f funcFetcher) Fetch(ctx context.Context, route string, limit int64) ([]byte, error) {

@@ -1,7 +1,9 @@
 import { Badge, cn } from "@braedonsaunders/appkit-ui";
 import { Check, ChevronRight, Minus, X } from "lucide-react";
 import { t } from "../../i18n";
+import { API_BASE, apiBlob } from "../../lib/api";
 import { formatDateTime, relativeTime } from "../../lib/format";
+import { saveBlob, useBusy } from "../settings/adoption";
 import type { Catalogue } from "./shared";
 import { categoryTone, formatValue, iconForNode, RunStatusBadge } from "./shared";
 import type { ConditionTrace, Graph, Run, RunStep } from "./types";
@@ -63,6 +65,7 @@ function TraceRows({ trace, catalogue }: { trace: ConditionTrace; catalogue?: Ca
 }
 
 function OutputRows({ output }: { output?: Record<string, unknown> }) {
+  const { busy, run } = useBusy();
   if (!output) return null;
   const entries = Object.entries(output).filter(
     ([k]) => k !== "trace" && k !== "matched" && k !== "actionType" && k !== "dryRun",
@@ -70,12 +73,43 @@ function OutputRows({ output }: { output?: Record<string, unknown> }) {
   if (entries.length === 0) return null;
   return (
     <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-      {entries.map(([k, v]) => (
-        <div key={k} className="contents">
-          <dt className="text-fg-subtle">{k}</dt>
-          <dd className="min-w-0 break-words text-fg">{formatValue(v)}</dd>
-        </div>
-      ))}
+      {entries.map(([k, v]) => {
+        // Earlier runs stored the URL without the Console prefix.
+        const filename =
+          (k === "downloadUrl" || k === "shareUrl") && typeof v === "string"
+            ? /^(?:\/ether)?\/api\/flows\/exports\/([A-Za-z0-9_-][A-Za-z0-9._-]{0,119})$/.exec(
+                v,
+              )?.[1]
+            : undefined;
+        return (
+          <div key={k} className="contents">
+            <dt className="text-fg-subtle">{k}</dt>
+            <dd className="min-w-0 break-words text-fg">
+              {filename ? (
+                <button
+                  type="button"
+                  className="text-left text-primary underline disabled:opacity-50"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      const blob = await apiBlob(`${API_BASE}/flows/exports/${filename}`).catch(
+                        () => {
+                          throw new Error(t("Download failed"));
+                        },
+                      );
+                      saveBlob(blob, filename);
+                    })
+                  }
+                >
+                  {t("Download")} {filename}
+                </button>
+              ) : (
+                formatValue(v)
+              )}
+            </dd>
+          </div>
+        );
+      })}
     </dl>
   );
 }

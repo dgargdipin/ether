@@ -16,7 +16,7 @@ import (
 // retain copy: a timeout is not evidence of damaged media. This is deliberately
 // not a full-title integrity check and cannot detect later, unsampled damage.
 func (m *Manager) copyDamage(ctx context.Context, req core.HLSRequest, d core.Decision, life *encoderLifetime) (bool, bool) {
-	return m.copyDamageFor(ctx, m.hardware().ffmpeg, req, d, life)
+	return m.copyDamageFor(ctx, m.currentHardware().ffmpeg, req, d, life)
 }
 
 func (m *Manager) copyDamageFor(ctx context.Context, ffmpeg string, req core.HLSRequest, d core.Decision, life *encoderLifetime) (bool, bool) {

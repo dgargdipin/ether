@@ -47,3 +47,42 @@ func TestTextKeysAndEnglish(t *testing.T) {
 		t.Fatalf("already done = %+v", l)
 	}
 }
+
+func TestForcedStopAdviceUsesInstallation(t *testing.T) {
+	for platform, advice := range map[string]string{
+		"container":       "advice_docker",
+		"windows-service": "advice_windows",
+		"systemd":         "advice_systemd",
+		"launchd":         "advice_macos",
+		"terminal":        "",
+	} {
+		t.Run(platform, func(t *testing.T) {
+			s := &Service{opts: Options{Installation: platform}}
+			r := &record{Type: TypeForcedStop, Facts: map[string]string{
+				"cause": forcedStopUpdate, "from": "0.4.1", "to": "0.4.2",
+			}}
+			summary := s.problemSummary(r)
+			if summary.key != forcedStopSummaryUp.key || summary.params["from"] != "0.4.1" {
+				t.Fatalf("update summary = %+v", summary)
+			}
+			if advice == "" {
+				if summary.params["adviceKey"] != nil {
+					t.Fatalf("terminal advice = %+v", summary)
+				}
+			} else if summary.params["adviceKey"] != "problems.server.forced_stop."+advice {
+				t.Fatalf("advice = %+v", summary)
+			}
+		})
+	}
+
+	t.Run("originating installation", func(t *testing.T) {
+		before := &runMarker{Installation: "windows-service", Version: "0.4.1"}
+		after := &runMarker{Installation: "container", Version: "0.4.2"}
+		o := forcedStopOccurrence(before, after)
+		s := &Service{opts: Options{Installation: "systemd"}}
+		summary := s.problemSummary(&record{Type: o.Type, Facts: o.Facts})
+		if summary.params["adviceKey"] != forcedStopAdviceWindows.key {
+			t.Fatalf("advice = %+v", summary)
+		}
+	})
+}

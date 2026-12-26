@@ -11,10 +11,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -34,23 +37,27 @@ const (
 	jobLabelLimit                = 1024
 )
 
+const pluginUpdateJobCode = "stopped_for_plugin_update"
+
 // ActionJobStatus is a bounded, in-memory snapshot. Checkpoints belong in plugin
 // KV when they must survive a server restart; tokens are only passed between calls.
 type ActionJobStatus struct {
-	Path         string        `json:"path"`
-	Label        string        `json:"label,omitempty"`
-	Kind         string        `json:"kind,omitempty"`
-	Code         string        `json:"code,omitempty"`
-	State        string        `json:"state"` // queued, running, done, canceled, error
-	Progress     string        `json:"progress,omitempty"`
-	Outcome      string        `json:"outcome,omitempty"`
-	Error        string        `json:"error,omitempty"`
-	Failure      *RouteFailure `json:"failure,omitempty"`
-	Attempts     int           `json:"attempts"`
-	Started      time.Time     `json:"started"`
-	Finished     time.Time     `json:"finished,omitzero"`
-	TotalLimitMS int64         `json:"totalLimitMs"`
-	AttemptLimit int           `json:"attemptLimit"`
+	Path               string        `json:"path"`
+	Label              string        `json:"label,omitempty"`
+	Kind               string        `json:"kind,omitempty"`
+	Code               string        `json:"code,omitempty"`
+	State              string        `json:"state"` // queued, running, done, canceled, error
+	Progress           string        `json:"progress,omitempty"`
+	Outcome            string        `json:"outcome,omitempty"`
+	Error              string        `json:"error,omitempty"`
+	Failure            *RouteFailure `json:"failure,omitempty"`
+	Attempts           int           `json:"attempts"`
+	Started            time.Time     `json:"started"`
+	Finished           time.Time     `json:"finished,omitzero"`
+	TotalLimitMS       int64         `json:"totalLimitMs"`
+	AttemptLimit       int           `json:"attemptLimit"`
+	ResumesAfterUpdate bool          `json:"resumesAfterUpdate,omitempty"`
+	scheduleCall       string
 }
 
 type actionJob struct {
@@ -68,6 +75,9 @@ func (j *actionJob) snapshot() ActionJobStatus { j.mu.Lock(); defer j.mu.Unlock(
 func (j *actionJob) finish(state, reason string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.status.Code == pluginUpdateJobCode {
+		state, reason = "canceled", ""
+	}
 	j.status.State, j.status.Error = state, reason
 	j.status.Finished = time.Now().UTC()
 }
@@ -111,6 +121,9 @@ func (h *HostJobHandle) Finish(state, code, outcome, errMsg string, failure *Rou
 		errMsg = textclip.Bytes(errMsg, 1024)
 	}
 	h.job.mu.Lock()
+	if h.job.status.Code == pluginUpdateJobCode {
+		state, code, outcome, errMsg, failure = "canceled", pluginUpdateJobCode, "", "", nil
+	}
 	h.job.status.State = state
 	h.job.status.Code = code
 	h.job.status.Outcome = outcome
@@ -259,7 +272,7 @@ func (m *Manager) UpdateHostJob(pluginID, dedupKey, state, code, outcome, errMsg
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.status.State == "running" {
+	if j.status.State == "running" || j.status.Code == pluginUpdateJobCode {
 		return
 	}
 	j.status.State = state
@@ -299,7 +312,7 @@ func (r *ExpandJobRunner) call(ctx context.Context, req Request) (Response, erro
 	done := make(chan result, 1)
 	go func() {
 		runtime.LockOSThread()
-		lowerJobPriority()
+		hoststat.LowerWorkerPriority()
 		response, err := r.m.Call(WithBackgroundCall(ctx), r.pluginID, req)
 		done <- result{response, err}
 	}()
@@ -359,6 +372,21 @@ func (m *Manager) IsExpandJobRunning(pluginID, dedupKey string) bool {
 		return state == "running" || state == "queued"
 	}
 	return false
+}
+
+// WaitForExpandJob waits for the current expansion job, including its
+// completion callback. It returns immediately if no job has been registered.
+func (m *Manager) WaitForExpandJob(ctx context.Context, pluginID, dedupKey string) error {
+	v, ok := m.jobs.Load(pluginID + "|expand|" + dedupKey)
+	if !ok {
+		return nil
+	}
+	select {
+	case <-v.(*actionJob).done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // StartExpandJob starts a lowered-priority background expansion job for
@@ -576,7 +604,7 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 			reason := m.store.redactKnown(context.Background(), pluginID, err.Error())
 			j.finish(state, reason)
 			m.log.Warn("plugins: expand job", "plugin", pluginID, "job", routePath, "err", reason)
-			if state == "error" {
+			if j.snapshot().State == "error" {
 				durMS := max(time.Since(started).Milliseconds(), int64(0))
 				m.emitBusEvent(events.EventPluginJobFailed, pluginID, events.PluginJobFailedPayload{
 					PluginID:   pluginID,
@@ -612,6 +640,30 @@ func (m *Manager) QueueViewJob(pluginID string, body json.RawMessage) {
 	}
 	if _, err := m.startPluginJob(pluginID, body, nil, "", true); err != nil {
 		m.log.Debug("plugins: view job deferred", "plugin", pluginID, "err", err)
+	}
+}
+
+// PrepareOpenedKind joins or starts the declared library job. The caller owns
+// a background context and uses completion to request a cached pull sync.
+func (m *Manager) PrepareOpenedKind(ctx context.Context, pluginID, name string) bool {
+	if m == nil || !validViewJobName(name) {
+		return false
+	}
+	body, err := json.Marshal(struct {
+		Job string `json:"job"`
+	}{Job: "/ether/job/" + name})
+	if err != nil {
+		return false
+	}
+	job, err := m.startPluginJob(pluginID, body, nil, "", true)
+	if err != nil || job == nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-job.done:
+		return job.snapshot().State == "done"
 	}
 }
 
@@ -672,6 +724,9 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 	}
 	m.jobsMu.Lock()
 	defer m.jobsMu.Unlock()
+	if _, stable := m.RuntimeEpoch(pluginID); !stable {
+		return nil, ErrBusy
+	}
 	if old, ok := m.jobs.Load(key); ok && old.(*actionJob).snapshot().State == "running" {
 		job := old.(*actionJob)
 		foreground := job.interactive.Load() || job.viewDemand.Load()
@@ -736,6 +791,14 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 		})
 		m.log.Warn("plugins: resolver job refused", "plugin", pluginID, "job", path, "err", msg)
 		return nil, &core.JobsBusyError{Message: msg}
+	}
+	if old, ok := m.jobs.Load(key); ok {
+		status := old.(*actionJob).snapshot()
+		if status.Code == pluginUpdateJobCode {
+			// Preserve the stopped run when the replacement reuses its dedup key.
+			m.jobs.Store(fmt.Sprintf("%s|history|%d", key, status.Started.UnixNano()), old)
+			m.jobs.Delete(key)
+		}
 	}
 	m.pruneJobHistory(pluginID, key, path)
 	parent, done, admitted := m.deps.Background.Enter(context.Background())
@@ -813,7 +876,7 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 			finished := make(chan result)
 			go func() {
 				runtime.LockOSThread()
-				lowerJobPriority()
+				hoststat.LowerWorkerPriority()
 				response, err := m.Call(callCtx, pluginID, req)
 				finished <- result{response, err}
 			}()
@@ -831,7 +894,7 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 			reason := m.store.redactKnown(context.Background(), pluginID, err.Error())
 			j.finish(state, reason)
 			m.log.Warn("plugins: action job", "plugin", pluginID, "job", path, "err", reason)
-			if state == "error" {
+			if j.snapshot().State == "error" {
 				kind := "action"
 				if isResolver {
 					kind = "resolver"
@@ -997,35 +1060,101 @@ func formatJobHTTPError(status int, body json.RawMessage, redact func(string) st
 }
 
 func (m *Manager) cancelActionJobs(id string) {
+	m.stopActionJobs(id, nil)
+}
+
+// stopActionJobs cancels this runtime's work. A committed update supplies the
+// replacement record so only schedules still available after the update are retried.
+func (m *Manager) stopActionJobs(id string, replacement *Record) []string {
+	updating := replacement != nil
+	recurring := map[string]bool{}
+	if updating {
+		if replacement.Enabled && replacement.Manifest.Ether != nil && m.mayRunJobs(*replacement) {
+			for _, entry := range replacement.Manifest.Ether.Schedule {
+				if entry.Call != "/ether/feeds" {
+					recurring[entry.Call] = true
+				}
+			}
+		}
+		m.jobsMu.Lock()
+		defer m.jobsMu.Unlock()
+	}
 	var flights []*scheduleFlight
+	var retry []string
+	restarts := map[*actionJob]bool{}
 	m.mu.Lock()
 	for k, f := range m.scheduleInFlight {
 		if id == "" || strings.HasPrefix(k, id+"|") {
 			flights = append(flights, f)
-			delete(m.scheduleInFlight, k)
+			if updating {
+				if recurring[strings.TrimPrefix(k, id+"|")] {
+					retry = append(retry, k)
+				}
+			} else {
+				delete(m.scheduleInFlight, k)
+			}
 		}
 	}
-	for k := range m.scheduleJobs {
+	for k, j := range m.scheduleJobs {
 		if id == "" || strings.HasPrefix(k, id+"|") {
-			delete(m.scheduleJobs, k)
+			if !updating || j.snapshot().State != "running" {
+				delete(m.scheduleJobs, k)
+			} else if recurring[strings.TrimPrefix(k, id+"|")] {
+				retry = append(retry, k)
+				restarts[j] = true
+			}
 		}
 	}
 	m.mu.Unlock()
-	for _, f := range flights {
-		f.cancel()
-	}
 	m.jobs.Range(func(k, v any) bool {
 		if id == "" || strings.HasPrefix(k.(string), id+"|") {
-			v.(*actionJob).cancel()
+			j := v.(*actionJob)
+			if updating {
+				j.mu.Lock()
+				var retryPath string
+				if j.status.Code != frontendPreparationWaitCode &&
+					(j.status.State == "running" || j.status.State == "queued") {
+					j.status.Code = pluginUpdateJobCode
+					if recurring[j.status.Path] {
+						retryPath = j.status.Path
+					}
+					j.status.ResumesAfterUpdate = restarts[j] || retryPath != ""
+				}
+				j.mu.Unlock()
+				if retryPath != "" {
+					retry = append(retry, id+"|"+retryPath)
+				}
+			}
+			j.cancel()
 		}
 		return true
 	})
+	for _, f := range flights {
+		f.cancel()
+	}
+	return retry
 }
+
+func (m *Manager) requeueScheduledJobs(keys []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, key := range keys {
+		m.nextRun[key] = time.Time{}
+	}
+}
+
 func (m *Manager) handleActionJobs(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := m.Get(r.Context(), id); err != nil {
+	record, err := m.Get(r.Context(), id)
+	if err != nil {
 		m.fail(w, err)
 		return
+	}
+	names := map[string]string{}
+	if record.Manifest.Ether != nil {
+		for _, entry := range record.Manifest.Ether.Schedule {
+			names[entry.Call] = entry.Name
+		}
 	}
 	jobs := []ActionJobStatus{}
 	resolveLabel := sync.OnceValue(func() func(string) (string, bool) {
@@ -1037,8 +1166,24 @@ func (m *Manager) handleActionJobs(w http.ResponseWriter, r *http.Request) {
 			if s.Code == frontendPreparationWaitCode {
 				s.Label = frontend.PluginPreparationLabel(r.Header.Get("Accept-Language"))
 			} else {
-				if strings.HasPrefix(s.Label, "$t:") {
-					s.Label = ResolveTextValue(s.Label, s.Path, resolveLabel())
+				name := names[s.scheduleCall]
+				if name == "" {
+					name = names[s.Path]
+				}
+				if name == "" {
+					name = s.Label
+				}
+				route := strings.TrimPrefix(strings.TrimPrefix(s.Path, "/ether/job/"), "/ether/")
+				fallback := strings.Join(strings.FieldsFunc(route, func(r rune) bool {
+					return r == '-' || r == '_' || r == '/'
+				}), " ")
+				if initial, size := utf8.DecodeRuneInString(fallback); size > 0 {
+					fallback = string(unicode.ToUpper(initial)) + fallback[size:]
+				}
+				if strings.HasPrefix(name, "$t:") {
+					s.Label = ResolveTextValue(name, fallback, resolveLabel())
+				} else {
+					s.Label = ResolveTextValue(name, fallback, nil)
 				}
 				s.Label = truncate(m.store.redactKnown(r.Context(), id, s.Label), jobLabelLimit)
 			}

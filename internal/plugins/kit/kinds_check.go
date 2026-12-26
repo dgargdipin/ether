@@ -35,7 +35,7 @@ func checkMediaKinds(rep *Report, man plugins.Manifest) {
 		if k.Browse.LiveSearch && !k.Browse.Search {
 			rep.addWarn("kinds", base+".browse.liveSearch", "live search results are stored like synced items, but local search is off, so earlier live results will not be found again locally")
 		}
-		if k.Sync.Mode == plugins.KindSyncPull && k.Sync.Refresh == "" {
+		if k.Sync.Mode == plugins.KindSyncPull && strings.TrimSpace(k.Sync.Refresh) == "" && k.Sync.OnOpen == nil {
 			rep.addWarn("kinds", base+".sync.refresh", "pull kind declares no refresh, so it syncs once at install and then only on demand")
 		}
 	}
@@ -275,7 +275,7 @@ func CheckKindProvider(ctx context.Context, decl plugins.MediaKindMeta, hasResol
 	if childCoverageIncomplete {
 		out = append(out, Issue{Rule: "kinds-coverage", Field: browsePath, Message: "Some items' children did not fit in this check"})
 	}
-	if hasResolver {
+	if hasResolver && !decl.MetadataOnly {
 		if playable == nil {
 			out = append(out, Issue{Rule: "kinds-sample", Field: browsePath, Message: "The browse sample had no playable item, so playback could not be checked"})
 		} else {

@@ -8,6 +8,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
+func TestProbedRegionalFrenchAudioKeepsBothTags(t *testing.T) {
+	streams := []core.StreamInfo{
+		{Type: "audio", Language: "french-france"},
+		{Type: "audio", Language: "french-canada"},
+		{Type: "subtitle", Language: "fr"},
+	}
+	if got, want := ProbedAudioLanguages(streams), []string{"fr-FR", "fr-CA"}; !slices.Equal(got, want) {
+		t.Fatalf("probed audio languages = %v, want %v", got, want)
+	}
+}
+
 func TestUnverifiedAudioLanguagesAndProbedVerification(t *testing.T) {
 	englishOnly, err := Compile([]core.ReleaseRule{{
 		ID: "eng", Name: "English audio", Action: "require",

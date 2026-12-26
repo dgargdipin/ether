@@ -80,6 +80,11 @@ func isSourceCallerBoundRoute(path string) bool {
 	return wasm.IsSourceSearchPath(p) || strings.HasPrefix(p, "/ether/open/")
 }
 
+// SourceCallbackPath identifies a source route that must not re-enter indexer search.
+func SourceCallbackPath(path string) bool {
+	return isSourceCallerBoundRoute(path) || strings.HasPrefix(path, "/stream/")
+}
+
 func isPendingResolverRoute(path string) bool {
 	return strings.HasPrefix(path, "/ether/v1/kinds/") && !strings.HasSuffix(path, "/live/resolve") &&
 		(strings.HasSuffix(path, "/resolve") || strings.HasSuffix(path, "/match"))

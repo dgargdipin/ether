@@ -10,6 +10,7 @@ type searchMemoKey struct{}
 // SearchMemo shares one search request's person-name matches between the
 // paths that read them: a search's title results merge the titles of the
 // people it names, and its person results list those same people.
+// The zero value is ready to use.
 type SearchMemo struct {
 	mu sync.Mutex
 	m  map[string]any
@@ -20,7 +21,7 @@ func WithSearchMemo(ctx context.Context) context.Context {
 	if ctx == nil || ctx.Value(searchMemoKey{}) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, searchMemoKey{}, &SearchMemo{m: map[string]any{}})
+	return context.WithValue(ctx, searchMemoKey{}, &SearchMemo{})
 }
 
 // SearchMemoFrom returns the request's memo, or nil outside a search request.
@@ -47,7 +48,7 @@ func (m *SearchMemo) Store(key string, v any) {
 		return
 	}
 	m.mu.Lock()
-	m.m[key] = v
+	m.storeLocked(key, v)
 	m.mu.Unlock()
 }
 
@@ -58,8 +59,15 @@ func (m *SearchMemo) LoadOrStore(key string, candidate any) any {
 	if value, ok := m.m[key]; ok {
 		return value
 	}
-	m.m[key] = candidate
+	m.storeLocked(key, candidate)
 	return candidate
+}
+
+func (m *SearchMemo) storeLocked(key string, value any) {
+	if m.m == nil {
+		m.m = make(map[string]any)
+	}
+	m.m[key] = value
 }
 
 type searchPeopleLimitKey struct{}

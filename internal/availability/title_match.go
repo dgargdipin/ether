@@ -14,12 +14,23 @@ func init() {
 	store.Register("availability_title_match", 1, `
 CREATE INDEX IF NOT EXISTS availability_gate_title_match ON availability_gate(rating_key);
 `)
+	// PostgreSQL: availability_gate_title_match is the same index as availability_gate_title; every write
+	// to the table kept both. PostgreSQL takes no index hints, so it goes,
+	// concurrently and after the server listens on a populated database.
+	store.RegisterPostgresIndexDrop("availability_title_match", 2, "availability_gate_title_match")
 }
 
 // RekeyTitle moves releases and gate evidence in the caller’s transaction. When
 // the service is active it also rewrites sealed release payloads for the new title.
 func (s *Service) RekeyTitle(ctx context.Context, tx *sql.Tx, ranges []core.TitleKeyRange, title *core.Title) error {
 	for _, r := range ranges {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_home_release_sources(key)
+			SELECT key+? FROM catalog_home_release_sources WHERE key BETWEEN ? AND ? ON CONFLICT(key) DO NOTHING`, r.Delta, r.First, r.Last); err != nil {
+			return fmt.Errorf("title match: home release evidence: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_home_release_sources WHERE key BETWEEN ? AND ?`, r.First, r.Last); err != nil {
+			return fmt.Errorf("title match: old home release evidence: %w", err)
+		}
 		if s != nil {
 			if err := s.rekeyReleasePayloads(ctx, tx, r.First, r.Last, title); err != nil {
 				return err

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -55,5 +56,36 @@ func TestObservePlaybackIgnoresNonNotificationKinds(t *testing.T) {
 	}
 	if logs.Len() != 0 {
 		t.Fatalf("unexpected log output:\n%s", logs.String())
+	}
+}
+
+func TestPlaybackFailureBridgeKeepsQueryStatsAfterRequestCancellation(t *testing.T) {
+	db := store.OpenTest(t)
+	s := New(db, Options{})
+	bus := events.NewBus(events.BusOptions{})
+	defer bus.Close()
+	bridge, err := StartBusBridge(t.Context(), s, bus, BridgeOptions{
+		EventTypes: []string{events.EventPlaybackSessionFailed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	observed := make(chan Event, 1)
+	defer s.Subscribe(func(ev Event) { observed <- ev })()
+	ctx, cancel := context.WithCancel(t.Context())
+	ctx, queries := store.WithQueryStats(ctx)
+	cancel()
+	if err := bus.PublishTyped(events.EventPlaybackSessionFailed, events.PlaybackSessionFailedPayload{Error: "No source available"},
+		events.WithPlaybackQueryStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-observed:
+		if ev.Kind != "playback.error" || queries.Queries() != 1 {
+			t.Fatalf("notification = %q, request SQL = %d", ev.Kind, queries.Queries())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("notification bridge did not finish")
 	}
 }

@@ -68,11 +68,12 @@ var ErrPMSAddress = errors.New("plexwatch: enter the server address, like http:/
 var ErrPMSUnreachable = errors.New("plexwatch: the Plex Media Server could not be reached")
 
 type pmsClient struct {
-	enabled  func() bool
-	base     *url.URL
-	http     *http.Client
-	clientID string
-	now      func() time.Time
+	enabled   func() bool
+	contacted bool
+	base      *url.URL
+	http      *http.Client
+	clientID  string
+	now       func() time.Time
 }
 
 func newPMSClient(base string, hc *http.Client, clientID string, now func() time.Time) (*pmsClient, error) {
@@ -235,6 +236,7 @@ func (c *pmsClient) get(ctx context.Context, path string, q url.Values, token st
 			return fmt.Errorf("%w: not a Plex Media Server response", ErrPMSUnreachable)
 		}
 	}
+	c.contacted = true
 	return nil
 }
 

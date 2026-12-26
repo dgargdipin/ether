@@ -125,7 +125,7 @@ func (h *host) durableReadCheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return h.deny(r, g, "storage", storagePermission(r.Manifest), allowsDurableStorage)
+	return h.deny(ctx, r, g, "storage", storagePermission(r.Manifest), allowsDurableStorage)
 }
 
 func storagePermission(m Manifest) string {

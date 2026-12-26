@@ -38,7 +38,8 @@ func (s *Session) ServeTextSubtitlePlaylist(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	s.mu.Lock()
-	if (s.measuredMKV || s.liveInput && s.total == 0) && s.liveTarget == 0 {
+	if (s.measuredMKV || s.liveInput && s.total == 0) && s.liveTarget == 0 ||
+		s.measuredMKV && s.androidMeasuredStartup() && s.measuredMatroskaAwaitOpeningLocked() {
 		s.mu.Unlock()
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "subtitle timeline unavailable", http.StatusServiceUnavailable)
@@ -261,7 +262,7 @@ waitForWindow:
 	}
 	s.mu.Unlock()
 	body := subtitles.RenderVTT(cuesInSegment(cues, from, to))
-	body = strings.Replace(body, "WEBVTT\n", "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:"+strconv.FormatInt(offset, 10)+"\n", 1)
+	body = strings.Replace(body, "WEBVTT\n", "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:"+strconv.FormatInt(offset, 10)+",LOCAL:00:00:00.000\n", 1)
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte(body))

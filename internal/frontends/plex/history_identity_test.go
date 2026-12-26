@@ -3,12 +3,14 @@ package plex
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	watchstate "github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -120,5 +122,75 @@ func TestHistoryTopRoutesAndLifetime(t *testing.T) {
 	rec = f.get(t, "/library/metadata/"+fightClub.Key.String()+"/users/top", "Accept", "application/json")
 	if !strings.Contains(rec.Body.String(), `"globalViewCount":1`) {
 		t.Fatalf("lifetime lost: %s", rec.Body.String())
+	}
+}
+
+type historyTopLocalMovies struct {
+	frontend.Experience
+	reads [][]core.RatingKey
+}
+
+func (e *historyTopLocalMovies) ReadLocalMovieTitles(_ context.Context, _ *core.Viewer, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	e.reads = append(e.reads, slices.Clone(keys))
+	return nil, nil
+}
+
+type rankedHistoryCatalog struct {
+	*fakeCatalog
+	reads [][]frontend.RatingKey
+}
+
+func (c *rankedHistoryCatalog) RankedHistoryTitles(_ context.Context, keys []frontend.RatingKey) []frontend.Title {
+	c.reads = append(c.reads, slices.Clone(keys))
+	var titles []frontend.Title
+	for _, key := range keys {
+		if title, ok := c.titles[key]; ok {
+			titles = append(titles, title)
+		}
+	}
+	return titles
+}
+
+func TestHistoryTopBatchesLocalAdmissionInRankOrder(t *testing.T) {
+	f := newFixture(func(d *testServerDeps) { setDepsPolicy(d, keywordPolicy{blocked: "blocked"}) })
+	defer f.srv.Close()
+	cat := &rankedHistoryCatalog{fakeCatalog: f.catalog}
+	f.srv.setCatalog(cat)
+	db := store.OpenTest(t)
+	state := watchstate.New(db, watchstate.Options{Now: func() time.Time { return fixedNow }})
+	f.srv.setState(state)
+	exp := &historyTopLocalMovies{Experience: f.srv.exp()}
+	f.srv.bindHost(frontend.Host{Experience: exp})
+
+	hidden := core.Title{Key: core.MovieKey(901), Type: core.TypeMovie, Title: "Hidden", Keywords: []string{"blocked"}}
+	f.catalog.titles[hidden.Key] = hidden
+	for _, key := range []core.RatingKey{fightClub.Key, hidden.Key, alien.Key, hidden.Key} {
+		if err := state.Scrobble(t.Context(), friendUser.ID, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	path := "/library/all/top?type=1&librarySectionID=1&viewedAt=" + strconv.FormatInt(fixedNow.Unix(), 10)
+	rec := f.get(t, path, "X-Plex-Token", friendToken, "Accept", "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("top returned %d: %s", rec.Code, rec.Body)
+	}
+	items, _ := decodeJSON(t, rec)["Metadata"].([]any)
+	wantVisible := []core.RatingKey{alien.Key, fightClub.Key}
+	if len(items) != len(wantVisible) {
+		t.Fatalf("top returned %d titles: %s", len(items), rec.Body)
+	}
+	for i, key := range wantVisible {
+		item := items[i].(map[string]any)
+		if item["ratingKey"] != key.String() || item["globalViewCount"] != float64(1) {
+			t.Fatalf("top row %d = %v, want key %s with one view", i, item, key)
+		}
+	}
+	wantChecked := []core.RatingKey{hidden.Key, alien.Key, fightClub.Key}
+	if len(cat.reads) != 1 || !slices.Equal(cat.reads[0], wantChecked) {
+		t.Fatalf("catalogue reads = %v, want one ranked batch %v", cat.reads, wantChecked)
+	}
+	if len(exp.reads) != 1 || !slices.Equal(exp.reads[0], wantChecked) {
+		t.Fatalf("local admission reads = %v, want one ranked batch %v", exp.reads, wantChecked)
 	}
 }

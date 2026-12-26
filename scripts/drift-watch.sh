@@ -5,6 +5,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+source scripts/lab/setting.sh
 out="drift-watch-out"
 export GOMAXPROCS="${GOMAXPROCS:-2}"
 export GIT_TERMINAL_PROMPT=0
@@ -56,7 +57,7 @@ plan() {
 
 refuse_production_host() {
   if [[ "$(uname -s)" == Darwin ]]; then
-    echo "refusing to change reference containers on macOS; run on bb-worker-server or gpu-workstation" >&2
+    echo "refusing to change reference containers on macOS; run on a lab host" >&2
     exit 2
   fi
   local addrs=""
@@ -75,7 +76,7 @@ refuse_production_host() {
 
 apply_pins() {
   [[ "${DRIFT_WATCH_APPLY:-}" == 1 ]] || {
-    echo "set DRIFT_WATCH_APPLY=1 on bb-worker-server or gpu-workstation" >&2
+    echo "set DRIFT_WATCH_APPLY=1 on a lab host" >&2
     exit 2
   }
   refuse_production_host
@@ -113,12 +114,11 @@ record_protocol() {
     echo "empty token file for ${protocol}" >&2
     return 1
   }
-  local host="${LAB_HOST:-192.168.68.66}"
   local url=""
   case "$protocol" in
-    jellyfin) url="${CONFORM_REFERENCE_URL_JELLYFIN:-http://${host}:8096}" ;;
-    emby) url="${CONFORM_REFERENCE_URL_EMBY:-http://${host}:8097/emby}" ;;
-    silo) url="${CONFORM_REFERENCE_URL_SILO:-http://${host}:8098}" ;;
+    jellyfin) url="${CONFORM_REFERENCE_URL_JELLYFIN:-http://$(lab_setting LAB_HOST):8096}" || return 1 ;;
+    emby) url="${CONFORM_REFERENCE_URL_EMBY:-http://$(lab_setting LAB_HOST):8097/emby}" || return 1 ;;
+    silo) url="${CONFORM_REFERENCE_URL_SILO:-http://$(lab_setting LAB_HOST):8098}" || return 1 ;;
     *)
       echo "unsupported protocol" >&2
       return 2

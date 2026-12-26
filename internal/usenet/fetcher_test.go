@@ -1,6 +1,7 @@
 package usenet
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -340,57 +342,97 @@ func TestConnectionLimit(t *testing.T) {
 	}
 }
 
+// Cancellation releases the connection slot and discards the interrupted
+// socket. Fake time and explicit events order the steps: the live BODY is on
+// the wire before the prefetch queues behind it, and the prefetch is waiting
+// for the slot (not on a socket of its own) when its caller cancels. The
+// checks run once every goroutine has settled, so the scheduler's
+// asynchronous cancellation join has finished rather than raced a deadline.
 func TestCancellationReleasesSlot(t *testing.T) {
-	s := nntptest.Start(t, nntptest.Options{})
-	addSeg(t, s, "a@x", []byte("a"))
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{})
-	// Warm a connection, then make the server slow.
-	if _, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive); err != nil {
-		t.Fatal(err)
-	}
-	s.SetLatency(400 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		reply := pipelineReply(t, "a")
+		var open atomic.Int32 // upstream sockets still open
+		var slow atomic.Bool
+		bodySent := make(chan string, 4) // BODY lines the server got while slow
+		dial := func(_ context.Context, _, _ string) (net.Conn, error) {
+			client, server := net.Pipe()
+			open.Add(1)
+			go func() {
+				defer open.Add(-1)
+				defer server.Close()
+				_, _ = io.WriteString(server, "200 test\r\n")
+				r := bufio.NewReader(server)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil || !strings.HasPrefix(line, "BODY ") {
+						return
+					}
+					if slow.Load() {
+						// Never answer: only the client closing the socket
+						// ends this read.
+						bodySent <- line
+						continue
+					}
+					if _, err := io.WriteString(server, reply); err != nil {
+						return
+					}
+				}
+			}()
+			return stallTestConn{client}, nil
+		}
+		f := newFetcher(t, []config.UsenetProvider{stallTestProvider("p", false)}, Options{DialContext: dial})
+		// Warm a connection, then make the server stop answering.
+		if _, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive); err != nil {
+			t.Fatal(err)
+		}
+		slow.Store(true)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	inflight := make(chan error, 1)
-	go func() {
-		_, err := f.Body(ctx, "a@x", nil, core.PriorityLive)
-		inflight <- err
-	}()
-	// A queued request behind it, cancelled while waiting.
-	time.Sleep(10 * time.Millisecond)
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	queued := make(chan error, 1)
-	go func() {
-		_, err := f.Body(ctx2, "a@x", nil, core.PriorityPrefetch)
-		queued <- err
-	}()
-	time.Sleep(10 * time.Millisecond)
-	cancel2()
-	if err := <-queued; !errors.Is(err, context.Canceled) {
-		t.Fatalf("queued err = %v", err)
-	}
-	if err := <-inflight; !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("inflight err = %v", err)
-	}
-	// Caller cancellation returns immediately; the scheduler joins the socket
-	// cancellation asynchronously so independent pipelined callers can survive.
-	deadline := time.Now().Add(200 * time.Millisecond)
-	st := statsFor(f, "p")
-	for st.ActiveConnections != 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-		st = statsFor(f, "p")
-	}
-	if st.ActiveConnections != 0 || st.WaitingPrefetch != 0 || st.LiveConnections != 0 {
-		t.Fatalf("slots not released / broken conn kept: %+v", st)
-	}
-	if st.Errors != 0 {
-		t.Fatalf("cancellation counted as provider error: %+v", st)
-	}
-	s.SetLatency(0)
-	if _, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive); err != nil {
-		t.Fatal(err)
-	}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		inflight := make(chan error, 1)
+		go func() {
+			_, err := f.Body(ctx, "a@x", nil, core.PriorityLive)
+			inflight <- err
+		}()
+		<-bodySent // the live BODY holds the only slot
+
+		// A queued request behind it, cancelled while waiting.
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		queued := make(chan error, 1)
+		go func() {
+			_, err := f.Body(ctx2, "a@x", nil, core.PriorityPrefetch)
+			queued <- err
+		}()
+		synctest.Wait()
+		if st := statsFor(f, "p"); st.ActiveConnections != 1 || st.WaitingPrefetch != 1 || st.LiveConnections != 1 {
+			t.Fatalf("prefetch did not queue behind the live BODY: %+v", st)
+		}
+		cancel2()
+		if err := <-queued; !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued err = %v", err)
+		}
+		if err := <-inflight; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("inflight err = %v", err)
+		}
+		// Caller cancellation returns immediately; the scheduler joins the
+		// socket cancellation asynchronously so independent pipelined callers
+		// can survive. Wait for that join, without letting time pass.
+		synctest.Wait()
+		st := statsFor(f, "p")
+		if st.ActiveConnections != 0 || st.WaitingPrefetch != 0 || st.LiveConnections != 0 || open.Load() != 0 {
+			t.Fatalf("slots not released / broken conn kept (%d upstream sockets open): %+v", open.Load(), st)
+		}
+		if st.Errors != 0 {
+			t.Fatalf("cancellation counted as provider error: %+v", st)
+		}
+		if n := len(bodySent); n != 0 {
+			t.Fatalf("%d more BODY commands reached the server after the live one", n)
+		}
+		slow.Store(false)
+		if _, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestPrefetchYieldsToLive(t *testing.T) {
@@ -487,19 +529,44 @@ func TestCorruptArticleFallsThrough(t *testing.T) {
 func TestReconnectAfterServerDrop(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
 	addSeg(t, s, "a@x", []byte("alpha"))
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{})
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{
+		Retries: -1, KeepAlive: -1, IdleTimeout: time.Hour,
+	})
 	// Explicitly warm several sockets: duplicate BODY requests now coalesce.
 	if err := f.Warm(context.Background(), 4); err != nil {
 		t.Fatal(err)
 	}
+	before := statsFor(f, "p")
+	if before.IdleConnections != 4 || before.LiveConnections != 4 || before.Dials != 4 {
+		t.Fatalf("warm: %+v", before)
+	}
+	p := f.pools[0]
+	p.mu.Lock()
+	idle := append([]*Conn(nil), p.idle...)
+	p.mu.Unlock()
 	s.DropConnections()
-	time.Sleep(20 * time.Millisecond)
+	// Wait for each peer close on the transport without retiring the socket
+	// in the pool. This guarantees the stale siblings can be identified.
+	deadline := time.Now().Add(5 * time.Second)
+	for _, c := range idle {
+		wire := c.wireConn.Conn
+		if err := wire.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if n, err := wire.Read(b[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("waiting for peer close: read %d bytes, err = %v", n, err)
+		}
+		if err := wire.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive)
 	if err != nil || string(got) != "alpha" {
-		t.Fatalf("after drop: %v", err)
+		t.Fatalf("after drop: %q, %v", got, err)
 	}
 	st := statsFor(f, "p")
-	if st.LiveConnections != 1 || st.State != StateOK {
+	if st.LiveConnections != 1 || st.IdleConnections != 1 || st.State != StateOK || st.Dials != before.Dials+1 {
 		t.Fatalf("stale idle connections not discarded: %+v", st)
 	}
 }
@@ -646,8 +713,8 @@ func TestPooledStatManyThenBodyAndTimeoutRecovery(t *testing.T) {
 	if err != nil || string(body) != "stream body" {
 		t.Fatalf("BODY after pipeline timeout=%q err=%v", body, err)
 	}
-	if dials := f.Stats()[0].Dials; dials != 2 {
-		t.Fatalf("timed-out pipeline connection should be discarded; dials=%d want 2", dials)
+	if dials := f.Stats()[0].Dials; dials != 3 {
+		t.Fatalf("both failed STAT sockets should be retired before BODY; dials=%d want 3", dials)
 	}
 }
 
@@ -737,40 +804,47 @@ func TestPrefetchStatManyCapsFanoutAndToleratesStalls(t *testing.T) {
 
 	// 2. Verify graceful step-down: one stall is tolerated, two within the
 	// window step 64 -> 16.
-	s2 := nntptest.Start(t, nntptest.Options{})
-	const stepIDsCount = 80
+	// A socket reset can discard unread TCP data. The buffered pipe
+	// preserves replies that were already sent before the simulated drop.
+	s2 := nntptest.Start(t, nntptest.Options{Pipe: true})
+	const stepIDsCount = 4
 	stepIDs := make([]string, stepIDsCount)
 	for i := range stepIDsCount {
 		id := fmt.Sprintf("step-%03d@x", i)
 		stepIDs[i] = id
 		addSeg(t, s2, id, []byte("ok"))
 	}
-	// Drop twice in a 16-deep batch and its retry. Already received
-	// replies are carried forward.
-	var firstDrop, secondDrop atomic.Bool
+	// Drop after valid replies in two separate STAT batches on distinct
+	// sockets. Use short calls so the rest of a large scan cannot recover
+	// the learned ceiling before it is checked here.
+	var drop atomic.Bool
 	s2.SetFault(func(cmd, arg string) nntptest.Fault {
-		if cmd == "STAT" && (arg == "step-010@x" && firstDrop.CompareAndSwap(false, true) ||
-			arg == "step-012@x" && secondDrop.CompareAndSwap(false, true)) {
+		if cmd == "STAT" && arg == stepIDs[1] && drop.CompareAndSwap(true, false) {
 			return nntptest.Fault{Drop: true}
 		}
 		return nntptest.Fault{}
 	})
 	f2 := newFetcher(t, []config.UsenetProvider{s2.Provider("primary", 1)}, Options{
+		DialContext:    s2.Dial,
 		CommandTimeout: 2 * time.Second,
 		FailThreshold:  1,
 		Retries:        0,
 	})
-	got2, err := f2.StatMany(bgCtx, stepIDs)
-	if err != nil {
-		t.Fatalf("StatMany step-down: %v", err)
-	}
-	for _, id := range stepIDs {
-		if !got2[id] {
-			t.Fatalf("missing %s after step-down", id)
+	pool := f2.pools[0]
+	for _, want := range []int{defaultStatPipelineLimit, prefetchStatPipelineLimit} {
+		drop.Store(true)
+		got, err := pool.statMany(bgCtx, stepIDs)
+		if err != nil {
+			t.Fatalf("StatMany step-down: %v", err)
 		}
-	}
-	if limit := f2.pools[0].statLimiter.limit(); limit != 16 {
-		t.Fatalf("statPipeLimit = %d, want 16 after two stalls", limit)
+		for _, id := range stepIDs {
+			if !got[id] {
+				t.Fatalf("missing %s after step-down", id)
+			}
+		}
+		if limit := pool.statLimiter.limit(); limit != want {
+			t.Fatalf("statPipeLimit = %d, want %d", limit, want)
+		}
 	}
 	if st := f2.Stats()[0]; st.State != StateOK {
 		t.Fatalf("step-down should not trip breaker; state=%s lastErr=%q", st.State, st.LastError)

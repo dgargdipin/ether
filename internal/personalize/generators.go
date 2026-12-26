@@ -36,7 +36,6 @@ var generators = []generator{
 	{KindNewThisWeek, (*builder).genNewThisWeek},
 	{KindComfort, (*builder).genComfort},
 	{KindDifferent, (*builder).genDifferent},
-	{KindShortOnTime, (*builder).genShortOnTime},
 	{KindFranchise, (*builder).genFranchise},
 	{KindLLM, (*builder).genLLM},
 	{KindTraktRecs, (*builder).genTrakt},
@@ -58,13 +57,16 @@ var generators = []generator{
 	// TV Shows → Recommended lenses (lenses_tv.go).
 	{KindNewSeasons, (*builder).genNewSeasons},
 	{KindFinishShow, (*builder).genFinishShow},
+	{KindNetwork, (*builder).genNetwork},
+	{KindStandalone, (*builder).genStandalone},
+	// These load the details their titles lack, one title after another. A
+	// server without any Home yet shows the rows above in the meantime.
+	{KindShortOnTime, (*builder).genShortOnTime},
 	{KindStartNew, (*builder).genStartNew},
 	{KindBinge, (*builder).genBinge},
 	{KindSticksLanding, (*builder).genSticksLanding},
 	{KindLimited, (*builder).genLimited},
 	{KindAiringTaste, (*builder).genAiringTaste},
-	{KindNetwork, (*builder).genNetwork},
-	{KindStandalone, (*builder).genStandalone},
 }
 
 func newRow(kind, id, title, reason string, items []candItem) *candRow {
@@ -88,14 +90,18 @@ func (b *builder) genFavorites() []*candRow {
 			keys = append(keys, favorite.Key)
 		}
 	}
-	preloadTitles(b.ctx, b.e.catalog, keys)
-	var items []candItem
-	for _, favorite := range favorites {
-		if favorite.Key == 0 {
-			continue
+	preloadTitles(b.ctx, b.catalogue(), keys)
+	titles := make([]core.Title, 0, len(keys))
+	for _, key := range keys {
+		if title, err := b.catalogue().Get(b.ctx, key); err == nil && title != nil && !title.Adult {
+			titles = append(titles, *title)
 		}
-		title, err := b.e.catalog.Get(b.ctx, favorite.Key)
-		if err != nil || title == nil || title.Adult || (b.e.opts.Allowed != nil && !b.e.opts.Allowed(&b.user, title)) {
+	}
+	allowed := b.e.policyFor(b.ctx, &b.user, titles)
+	var items []candItem
+	for i := range titles {
+		title := &titles[i]
+		if allowed != nil && !allowed(title) {
 			continue
 		}
 		items = append(items, candItem{t: *title, base: rankScore(len(items), len(favorites)), qual: quality(title), reason: "A favorite"})
@@ -117,10 +123,13 @@ func (b *builder) genContinue() []*candRow {
 	if b.generic || b.e.state == nil {
 		return nil
 	}
-	items := b.e.continueItems(b.ctx, &b.user, 50)
+	return []*candRow{continueRow(b.e.continueItems(b.ctx, &b.user, 50))}
+}
+
+func continueRow(items []candItem) *candRow {
 	r := newRow(KindContinue, "continue", "Continue Watching", "Titles you're part-way through, most recent first.", items)
 	r.keepOrder, r.minItems = true, 0
-	return []*candRow{r}
+	return r
 }
 
 // continueItems lists in-progress titles, most recent first.
@@ -145,7 +154,15 @@ func (e *Engine) continueFrom(ctx context.Context, sts []core.WatchStatus) []can
 			keys = append(keys, ws.Key)
 		}
 	}
-	preloadTitles(ctx, e.catalog, keys)
+	if len(keys) > 1 {
+		if batch, ok := e.catalog.(interface {
+			PreloadResumeTitles(context.Context, []core.RatingKey)
+		}); ok {
+			batch.PreloadResumeTitles(ctx, keys)
+		} else {
+			preloadTitles(ctx, e.catalog, keys)
+		}
+	}
 	var out []candItem
 	for i, ws := range sts {
 		if core.ReachedWatchedThreshold(ws.ViewOffset, ws.Duration) {
@@ -237,7 +254,7 @@ func (b *builder) genUpNext() []*candRow {
 		recent = append(recent, h.Key)
 	}
 	var items []candItem
-	if batch, ok := b.e.catalog.(interface {
+	if batch, ok := b.catalogue().(interface {
 		NextUnwatchedStoredEpisodes(context.Context, int64, []core.RatingKey) (map[core.RatingKey]*core.Title, error)
 	}); ok && len(recent) > 0 {
 		// Batch stored successor lookups and watch-state checks instead of
@@ -289,7 +306,7 @@ func (b *builder) genUpNext() []*candRow {
 		}
 	} else {
 		for _, from := range recent {
-			next, err := nextStoredEpisode(b.ctx, b.e.catalog, from)
+			next, err := nextStoredEpisode(b.ctx, b.catalogue(), from)
 			if err != nil || next == nil {
 				continue
 			}
@@ -444,10 +461,7 @@ func (b *builder) genTop10() []*candRow {
 		}
 	}
 	r := newRow(KindTop10, "top10", "Top 10 for You", "The ten titles your taste model, what fans of your favourites love and your recent viewing momentum rate highest right now.", capItems(kept, 40))
-	r.titleMessage = rowtext.Template("Top 10 on {server} Today", "server", b.e.serverName())
-	if b.e.serverName() == "This Server" {
-		r.titleMessage = rowtext.Label("Top 10 Today")
-	}
+	r.titleMessage = rowtext.Label("Top 10 for You")
 	r.maxItems, r.minItems = 10, 5
 	return []*candRow{r}
 }
@@ -1087,7 +1101,7 @@ func (b *builder) genFranchise() []*candRow {
 			continue
 		}
 		seen[cid] = true
-		name, members, err := b.e.catalog.Collection(b.ctx, cid)
+		name, members, err := b.catalogue().Collection(b.ctx, cid)
 		if err != nil || len(members) < 2 {
 			continue
 		}
@@ -1215,6 +1229,10 @@ func (b *builder) genLLM() []*candRow {
 	return rows
 }
 
+// traktWatchlistRead is how many Trakt watchlist titles the row is built from,
+// as many as the row window published to Plex.
+const traktWatchlistRead = 200
+
 func (b *builder) genTrakt() []*candRow {
 	if b.e.trakt == nil || b.generic {
 		return nil
@@ -1228,7 +1246,7 @@ func (b *builder) genTrakt() []*candRow {
 		}, false)
 		rows = append(rows, newRow(KindTraktRecs, "trakt.recommendations", "Trakt Recommendations", "From your connected Trakt account.", items))
 	}
-	if wl, err := b.e.trakt.Watchlist(ctx, b.user.ID, 60); err == nil && len(wl) > 0 {
+	if wl, err := b.e.trakt.Watchlist(ctx, b.user.ID, traktWatchlistRead); err == nil && len(wl) > 0 {
 		b.loadStatuses(wl)
 		var items []candItem
 		for _, t := range wl {
@@ -1294,13 +1312,13 @@ func (b *builder) genPopularServer() []*candRow {
 		}
 		return keys[i] < keys[j]
 	})
-	preloadTitles(b.ctx, b.e.catalog, keys[:min(len(keys), 40)])
+	preloadTitles(b.ctx, b.catalogue(), keys[:min(len(keys), 40)])
 	var titles []core.Title
 	for _, k := range keys {
 		if len(titles) >= 40 {
 			break
 		}
-		if t, err := b.e.catalog.Get(b.ctx, k); err == nil && t != nil {
+		if t, err := b.catalogue().Get(b.ctx, k); err == nil && t != nil {
 			titles = append(titles, *t)
 		}
 	}
@@ -1586,7 +1604,7 @@ func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
 	if b.library != 0 {
 		return nil, false // the batched global genre source has no library scope
 	}
-	catalog, ok := b.e.catalog.(interface {
+	catalog, ok := b.catalogue().(interface {
 		PopularGenreCandidates(context.Context, []string, string, int, func(core.Title) bool) (map[string][]core.Title, bool, error)
 	})
 	if !ok {

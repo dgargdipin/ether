@@ -153,6 +153,7 @@ var causeRank = map[string]int{
 	core.CacheCauseQualityCheck: 12,
 	core.CacheCauseFailover:     13,
 	core.CacheCauseRepair:       14,
+	core.CacheCausePlayed:       15,
 }
 
 func looksOpaqueHash(s string) bool {

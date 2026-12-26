@@ -12,6 +12,7 @@ import { AddonSettingsPage } from "../../pages/plugins/drawer/AddonSettings";
 import { LiveFields, useLiveForm } from "../../pages/plugins/drawer/liveForm";
 import {
   ADDON_ROLE_LABEL,
+  addonLinksShareOrigin,
   addonUrlHasDebridKey,
   type AddonPreview,
   type AddonRole,
@@ -42,6 +43,7 @@ export function AddAddonDrawer({
 }) {
   const linkId = useId();
   const [url, setUrl] = useState("");
+  const [lan, setLAN] = useState(false);
   const [preview, setPreview] = useState<AddonPreview | null>(null);
   const [on, setOn] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
@@ -51,19 +53,12 @@ export function AddAddonDrawer({
   useEffect(() => {
     if (!open) {
       setUrl("");
+      setLAN(false);
       setPreview(null);
       setOn({});
       setError(null);
     }
   }, [open]);
-
-  const [pendingRead, setPendingRead] = useState("");
-  useEffect(() => {
-    if (!pendingRead) return;
-    setPendingRead("");
-    void read(pendingRead);
-    // read is recreated each render; this runs once per configured link.
-  }, [pendingRead]);
 
   const read = async (link = url) => {
     setBusy(true);
@@ -71,7 +66,7 @@ export function AddAddonDrawer({
     try {
       const p = await apiFetch<AddonPreview>("/plugins/addons/preview", {
         method: "POST",
-        body: JSON.stringify({ url: link.trim() }),
+        body: JSON.stringify({ url: link.trim(), lan }),
       });
       setPreview(p);
       const next: Record<string, boolean> = {};
@@ -98,7 +93,7 @@ export function AddAddonDrawer({
         .map(([k]) => k);
       const added = await apiFetch<AddonSummary>("/plugins/addons", {
         method: "POST",
-        body: JSON.stringify({ url: url.trim(), roles }),
+        body: JSON.stringify({ url: url.trim(), roles, lan }),
       });
       if (preview.alreadyInstalled) {
         // Roles switched off here are switched off on the add-on too.
@@ -129,32 +124,37 @@ export function AddAddonDrawer({
   const openConfigure = () =>
     apiFetch<{ page: string }>("/plugins/addons/configure-page", {
       method: "POST",
-      body: JSON.stringify({ url: url.trim() }),
+      body: JSON.stringify({ url: url.trim(), lan }),
     }).then((r) => r.page);
   // A plugin that needs setting up first: its own settings page, read and
   // shown here as Ether fields.
   const live = useLiveForm(openConfigure, open && preview?.configureFirst ? 1 : 0);
   const [touched, setTouched] = useState<Record<string, unknown>>({});
-  const useLink = (link: string) => {
+  const useLink = async (link: string) => {
+    if (!addonLinksShareOrigin(url, link)) {
+      throw new Error(t("Use a settings link from the plugin's current address."));
+    }
     // The configured link is the plugin to add; read it again.
     setSettingUp(false);
     setTouched({});
     setUrl(link);
     setPreview(null);
-    setPendingRead(link);
+    await read(link);
   };
   const continueSetup = async () => {
     setBusy(true);
     setError(null);
     try {
       const link = await live.commit();
-      if (link) useLink(link);
+      if (link) await useLink(link);
       else
         setError(
           new Error(
             t("{host} didn't give a link for these settings yet.", { host: preview?.host ?? "" }),
           ),
         );
+    } catch (e) {
+      setError(e);
     } finally {
       setBusy(false);
     }
@@ -167,7 +167,7 @@ export function AddAddonDrawer({
       host={preview.host}
       useLabel={t("Continue")}
       openPage={openConfigure}
-      onUse={async (link) => useLink(link)}
+      onUse={useLink}
       onClose={() => setSettingUp(false)}
     />
   ) : null;
@@ -218,7 +218,10 @@ export function AddAddonDrawer({
             <Input
               id={linkId}
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                setUrl(e.currentTarget.value);
+                setLAN(false);
+              }}
               placeholder="https://… /manifest.json"
               autoFocus
               onKeyDown={(e) => {
@@ -226,6 +229,15 @@ export function AddAddonDrawer({
               }}
             />
           </Field>
+          <label className="flex items-center gap-2 text-sm">
+            <Switch
+              checked={lan}
+              disabled={!url.trim() || busy}
+              onChange={(e) => setLAN(e.currentTarget.checked)}
+              aria-label={t("Allow local network address")}
+            />
+            {t("Allow local network address")}
+          </label>
           {addonUrlHasDebridKey(url) ? (
             <p role="status" className="rounded-lg bg-warning-subtle p-3 text-sm">
               {t(

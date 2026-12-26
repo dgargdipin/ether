@@ -24,8 +24,10 @@ type Viewer struct {
 	Username   string
 	Owner      bool
 	Restricted bool
-	PlexToken  string
-	Stremio    string
+	// AllowedLibraries is the effective policy captured by route sweep setup.
+	AllowedLibraries []core.LibraryID
+	PlexToken        string
+	Stremio          string
 	// Xtream is an IPTV app password (the username is derived from it);
 	// MCP is a read-scoped MCP grant, minted for the owner only.
 	Xtream                                 string
@@ -51,29 +53,41 @@ func (a activeViewers) ActiveUser(ctx context.Context, id int64) (*core.User, er
 	return &u, nil
 }
 
-// MintCredentials gives up to max active viewers of a throwaway database a
-// known password, a Plex token and a Stremio grant. The owner comes first.
-// Never run it against a real server's database.
-func MintCredentials(ctx context.Context, db *sql.DB, max int) ([]Viewer, error) {
+// FixtureViewers selects the replay viewers in credential order without
+// issuing credentials. The owner comes first.
+func FixtureViewers(ctx context.Context, db *sql.DB, max int) ([]Viewer, error) {
 	rows, err := db.QueryContext(ctx, `SELECT u.id, u.is_owner, u.restricted, COALESCE((SELECT subject FROM identity_links l WHERE l.viewer_id=u.id AND l.provider='local' LIMIT 1), u.username)
 		FROM auth_users u WHERE u.active=1 AND u.owner_enabled=1 ORDER BY u.is_owner DESC, u.id LIMIT ?`, max)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var viewers []Viewer
 	for rows.Next() {
 		var v Viewer
 		var owner, restricted int
 		if err := rows.Scan(&v.ID, &owner, &restricted, &v.Username); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		v.Owner, v.Restricted = owner == 1, restricted == 1
 		viewers = append(viewers, v)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if len(viewers) == 0 {
 		return nil, errors.New("no active viewers in the copied database")
+	}
+	return viewers, nil
+}
+
+// MintCredentials gives up to max active viewers of a throwaway database a
+// known password, a Plex token and a Stremio grant. The owner comes first.
+// Never run it against a real server's database.
+func MintCredentials(ctx context.Context, db *sql.DB, max int) ([]Viewer, error) {
+	viewers, err := FixtureViewers(ctx, db, max)
+	if err != nil {
+		return nil, err
 	}
 	local, err := identity.NewLocal(db)
 	if err != nil {

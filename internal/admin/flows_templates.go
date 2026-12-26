@@ -44,6 +44,7 @@ var legacyNotifyToCanonical = map[string]string{
 // DefaultFlowTemplates returns Ether's curated starter flow templates, covering
 // the one-click notification presets and common operational automation recipes.
 func DefaultFlowTemplates() []flows.Template {
+	const playbackIssueKey = "{{ payload.titleKey | default payload.sessionId | default event.id }}"
 	channelParam := flows.ParamSchema{
 		Key:     "channelIds",
 		Type:    events.FieldStringList,
@@ -136,12 +137,18 @@ func DefaultFlowTemplates() []flows.Template {
 					Key:     "threshold",
 					Type:    events.FieldInt,
 					Label:   "Failures before alerting",
-					Default: 1,
+					Default: 2,
 				},
 				{
 					Key:     "window",
 					Type:    events.FieldString,
 					Label:   "Sliding window",
+					Default: "10m",
+				},
+				{
+					Key:     "cooldown",
+					Type:    events.FieldString,
+					Label:   "Alert cooldown",
 					Default: "10m",
 				},
 			},
@@ -164,18 +171,29 @@ func DefaultFlowTemplates() []flows.Template {
 						ID:       "window_1",
 						Kind:     flows.NodeLogicWindow,
 						Label:    "Failure threshold",
-						Position: flows.Position{X: 380, Y: 120},
+						Position: flows.Position{X: 320, Y: 120},
 						Config: flows.MustMarshalConfig(flows.WindowNodeConfig{
-							KeyTemplate: "{{ payload.titleName }}",
-							Threshold:   1,
-							Window:      "10m",
+							KeyTemplate:  playbackIssueKey,
+							Threshold:    2,
+							Window:       "10m",
+							ResetOnReach: true,
+						}),
+					},
+					{
+						ID:       "dedupe_1",
+						Kind:     flows.NodeLogicDedupe,
+						Label:    "Avoid duplicate alerts",
+						Position: flows.Position{X: 560, Y: 120},
+						Config: flows.MustMarshalConfig(flows.DedupeNodeConfig{
+							KeyTemplate: playbackIssueKey,
+							Cooldown:    "10m",
 						}),
 					},
 					{
 						ID:       "notify_1",
 						Kind:     flows.NodeAction,
 						Label:    "Send playback alert",
-						Position: flows.Position{X: 680, Y: 120},
+						Position: flows.Position{X: 800, Y: 120},
 						Config: flows.MustMarshalConfig(flows.ActionNodeConfig{
 							ActionType: "notify.send",
 							Params: map[string]any{
@@ -189,7 +207,8 @@ func DefaultFlowTemplates() []flows.Template {
 				},
 				Edges: []flows.Edge{
 					{ID: "e1", Source: "trigger_1", SourceHandle: flows.HandleNext, Target: "window_1"},
-					{ID: "e2", Source: "window_1", SourceHandle: flows.HandleReached, Target: "notify_1"},
+					{ID: "e2", Source: "window_1", SourceHandle: flows.HandleReached, Target: "dedupe_1"},
+					{ID: "e3", Source: "dedupe_1", SourceHandle: flows.HandlePass, Target: "notify_1"},
 				},
 			},
 		},

@@ -59,7 +59,7 @@ func (h *ProviderMissHint) PostedAt() time.Time {
 func (h *ProviderMissHint) WholeFileMiss(provider string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.misses[provider] < ProviderMissDemote || h.hits[provider] || h.reported[provider] {
+	if !h.lacksWholeFileLocked(provider) || h.reported[provider] {
 		return false
 	}
 	if h.reported == nil {
@@ -70,6 +70,18 @@ func (h *ProviderMissHint) WholeFileMiss(provider string) bool {
 	}
 	h.reported[provider] = true
 	return true
+}
+
+// LacksWholeFile reports the current whole-file miss evidence without
+// consuming the one-time notification used for retention learning.
+func (h *ProviderMissHint) LacksWholeFile(provider string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lacksWholeFileLocked(provider)
+}
+
+func (h *ProviderMissHint) lacksWholeFileLocked(provider string) bool {
+	return h.misses[provider] >= ProviderMissDemote && !h.hits[provider]
 }
 
 // NoteRetentionRouting records one request routed by post age, and how many

@@ -11,7 +11,6 @@ import { localized, t } from "../../i18n";
 import { api, apiFetch } from "../../lib/api";
 import { useAsync } from "../../lib/hooks";
 import { ServerAddressPanel, type HubFrontendInfo } from "../apps/ConnectionHub";
-import type { UpdateStatus } from "../../lib/types";
 import { DatabaseSettings } from "./Database";
 import { MaintenanceSchedule } from "./MaintenanceSchedule";
 import { Backups } from "./Backups";
@@ -22,7 +21,7 @@ import { OutboundInternet } from "./OutboundInternet";
 import { ConnectedServices, integrationTabs } from "./ConnectedServices";
 import * as S from "./schema";
 import type { FieldGroup } from "./SchemaForm";
-import { buildCannotCheckUpdates, UpdatesStatus } from "./sections";
+import { buildCannotCheckUpdates, UpdatesStatusView, useUpdateStatus } from "./sections";
 
 /** Names, how Ether reaches the internet, and setup. */
 export function GeneralPage() {
@@ -115,7 +114,8 @@ const SKIP_DB: FieldGroup[] = localized(() => [
 export function ServicesPage() {
   const [enabledTabs, setTabs] = useState(() => integrationTabs({}));
   const tabs = [...enabledTabs, ...STREAMING_INTEGRATIONS];
-  const [query, setQuery] = useState("");
+  const [params] = useSearchParams();
+  const [query, setQuery] = useState(() => params.get("search") ?? "");
   const tab = useRouteTab(tabs);
   return (
     <DomainPage
@@ -123,9 +123,9 @@ export function ServicesPage() {
       base="/services"
       tabs={tabs}
       active={tab}
-      tabActions={
+      actions={
         tab === "overview" ? (
-          <div className="relative w-[min(15rem,calc(100vw-2rem))]">
+          <div className="relative w-28 sm:w-60">
             <Search
               size={13}
               className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-subtle"
@@ -162,8 +162,9 @@ const MAINTENANCE_TABS = localized(
 );
 
 function UpdatesTab() {
-  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const clustered = useClustered();
   const [savedRevision, setSavedRevision] = useState(0);
+  const status = useUpdateStatus(savedRevision);
   const [params, setParams] = useSearchParams();
   const openAvailableNotes = params.get("notes") === "available";
   const closeAvailableNotes = useCallback(() => {
@@ -177,45 +178,69 @@ function UpdatesTab() {
       { replace: true },
     );
   }, [setParams]);
-  const cannotCheck = buildCannotCheckUpdates(status);
-  const groups = cannotCheck
-    ? S.UPDATES.map((group) => ({
-        ...group,
-        fields: group.fields.map((field) =>
-          field.key === "enabled" && field.kind === "bool"
-            ? {
-                ...field,
-                disabled: true,
-                disabledValue: false,
-                help: t("Unavailable in this build."),
-              }
-            : field,
-        ),
-      }))
-    : S.UPDATES;
+  // Until the status answers, nobody knows whether this build can check for
+  // updates, so the switch waits rather than showing a saved "on" it may not
+  // honour. A failed status leaves it as saved; the card above shows the error.
+  const pending = status.data === undefined && !status.error;
+  const cannotCheck = buildCannotCheckUpdates(status.data);
+  const groups =
+    pending || cannotCheck
+      ? S.UPDATES.map((group) => ({
+          ...group,
+          fields: group.fields.map((field) =>
+            field.key === "enabled" && field.kind === "bool"
+              ? cannotCheck
+                ? {
+                    ...field,
+                    disabled: true,
+                    disabledValue: false,
+                    help: t("Unavailable in this build."),
+                  }
+                : { ...field, disabled: true }
+              : field,
+          ),
+        }))
+      : S.UPDATES;
   return (
-    <ConfigSection
-      configKey="updates"
-      endpoint="updates"
-      groups={groups}
-      label={t("Updates")}
-      onSaved={() => setSavedRevision((revision) => revision + 1)}
-      fieldHelp={(field, _response, draft) =>
-        field.key === "autoUpdate" && draft.channel === "beta"
-          ? t("Beta updates can install at any time, once nobody is watching.")
-          : "help" in field
-            ? field.help
-            : undefined
-      }
-      before={() => (
-        <UpdatesStatus
-          savedRevision={savedRevision}
-          onStatus={setStatus}
-          openAvailableNotes={openAvailableNotes}
-          onCloseAvailableNotes={closeAvailableNotes}
-        />
-      )}
-    />
+    <>
+      <ConfigSection
+        configKey="updates"
+        endpoint="updates"
+        groups={groups}
+        label={t("Updates")}
+        onSaved={() => setSavedRevision((revision) => revision + 1)}
+        fieldHelp={(field, _response, draft) =>
+          field.key === "autoUpdate" && draft.channel === "beta"
+            ? t("Beta updates can install at any time, once nobody is watching.")
+            : "help" in field
+              ? field.help
+              : undefined
+        }
+        before={() => (
+          <UpdatesStatusView
+            status={status}
+            openAvailableNotes={openAvailableNotes}
+            onCloseAvailableNotes={closeAvailableNotes}
+          />
+        )}
+      />
+      {clustered ? (
+        <>
+          <ConfigSection
+            configKey="updates"
+            endpoint="updates"
+            groups={S.CLUSTER_UPDATES}
+            label={t("Rolling updates")}
+          />
+          <ConfigSection
+            configKey="database"
+            endpoint="database"
+            groups={S.CLUSTER_DATABASE_UPDATES}
+            label={t("Database migrations")}
+          />
+        </>
+      ) : null}
+    </>
   );
 }
 

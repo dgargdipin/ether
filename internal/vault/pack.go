@@ -31,14 +31,29 @@ type quotaCap struct {
 
 type library struct {
 	Options
-	cap         atomic.Pointer[quotaCap] // nil = no limit
-	quotaWarned atomic.Bool
-	mu          sync.Mutex // writer name and transaction ordering on standalone SQLite
-	writer      string
-	cacheMu     sync.Mutex
-	cache       []cached
-	holdsMu     sync.Mutex
-	holds       map[string]int
+	keepTables      bool
+	partsCatalogue  bool
+	cap             atomic.Pointer[quotaCap] // nil = no limit
+	scope           atomic.Pointer[string]   // the Usenet provider set's scope (HealthScope)
+	leaseNow        func() int64             // tests: the recheck lease's clock (ms); nil = the database's
+	quotaWarned     atomic.Bool
+	mu              sync.Mutex // writer name and transaction ordering on standalone SQLite
+	writer          string
+	cacheMu         sync.Mutex
+	cache           []cached
+	holdsMu         sync.Mutex
+	holds           map[string]int
+	searchProbeMu   sync.Mutex
+	searchProbe     map[string]searchProbeEntry
+	searchProbeGen  atomic.Uint64
+	sourceCacheMu   sync.Mutex
+	sourceCache     map[sourceSortCacheKey]sourceSortCacheEntry
+	sourceCacheRows int
+	pgTrgmReady     atomic.Bool
+	pgTrgmCheckedAt atomic.Int64
+	// sourceNames are the source names this process last applied.
+	sourceNamesMu sync.Mutex
+	sourceNames   map[string]string
 }
 
 func (v *library) publishEvent(eventType string, payload any, opts ...events.EnvelopeOption) {
@@ -86,6 +101,7 @@ var (
 	_ Membership    = (*library)(nil)
 	_ SearchCounter = (*library)(nil)
 	_ Lister        = (*library)(nil)
+	_ PageLister    = (*library)(nil)
 	_ Capper        = (*library)(nil)
 	_ TrackStore    = (*library)(nil)
 	_ AliasResolver = (*library)(nil)
@@ -106,6 +122,19 @@ func Open(ctx context.Context, o Options) (Store, error) {
 		return nil, err
 	}
 	lib := &library{Options: o}
+	// Standalone databases may not install the Keep migrations.
+	query := `SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('keep_holds','keep_bindings')`
+	if store.DialectOf(o.DB) == store.Postgres {
+		query = `SELECT to_regclass('keep_holds') IS NOT NULL AND to_regclass('keep_bindings') IS NOT NULL`
+	}
+	if err := o.DB.QueryRowContext(ctx, query).Scan(&lib.keepTables); err != nil {
+		return nil, err
+	}
+	catalogue, err := vaultPartsHaveCatalogue(ctx, o.DB, store.DialectOf(o.DB))
+	if err != nil {
+		return nil, err
+	}
+	lib.partsCatalogue = catalogue
 	lib.SetCapBytes(o.CapBytes)
 	return lib, nil
 }
@@ -280,9 +309,14 @@ type query interface {
 }
 
 func (v *library) loc(ctx context.Context, q query, k Key) (location, error) {
+	return v.locIn(ctx, q, k, 0)
+}
+
+// locIn locates k's payload when its dead column equals dead.
+func (v *library) locIn(ctx context.Context, q query, k Key, dead int) (location, error) {
 	var l location
 	var node string
-	e := q.QueryRowContext(ctx, `SELECT pack,off,len,crc,holders FROM vault_releases WHERE key=? AND dead=0`, k).Scan(&l.pack, &l.off, &l.length, &l.crc, &node)
+	e := q.QueryRowContext(ctx, `SELECT pack,off,len,crc,holders FROM vault_releases WHERE key=? AND dead=?`, k, dead).Scan(&l.pack, &l.off, &l.length, &l.crc, &node)
 	if errors.Is(e, sql.ErrNoRows) {
 		return l, ErrNotFound
 	}
@@ -305,13 +339,21 @@ func (v *library) DropCache() {
 	v.cacheMu.Lock()
 	v.cache = nil
 	v.cacheMu.Unlock()
+	v.invalidateSearchProbeCache()
 }
 func (v *library) InstallFrame(ctx context.Context, k Key, b []byte) error {
 	if len(b) > 64<<20 || !check(b) {
 		return invalid
 	}
 	r, e := Decode(b[12:])
-	if e != nil || r.Key != k || recordKey(r) != k {
+	if e != nil || r.Key != k {
+		return invalid
+	}
+	content := k
+	if r.NZB != nil {
+		content = nzbContentKey(k)
+	}
+	if content == "" || recordKey(r) != content {
 		return invalid
 	}
 	return v.write(ctx, func(tx *sql.Tx) error {

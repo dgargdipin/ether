@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,87 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestAdaptiveHEVCNormalizesInitAndInBandHardwareConstraints(t *testing.T) {
+	config := make([]byte, 23)
+	config[0], config[1], config[2], config[6], config[12], config[21], config[22] = 1, 2, 0x20, 0xb0, 93, 3, 3
+	// Emulation-prevention bytes precede the constraint in both NALs.
+	vps := []byte{0x40, 1, 0, 1, 0xff, 0xff, 2, 0x20, 0, 0, 3, 0, 0xb0, 0x80}
+	sps := []byte{0x42, 1, 1, 2, 0x20, 0, 0, 3, 0, 0xb0, 0x80}
+	pps := []byte{0x44, 1, 0x80}
+	for i, nal := range [][]byte{vps, sps, pps} {
+		config = append(config, byte(0x80|32+i), 0, 1, 0, byte(len(nal)))
+		config = append(config, nal...)
+	}
+	entry := mkBox("hvc1", make([]byte, 78), mkBox("hvcC", config))
+	init := testInit("vide", 90000, 0, entry)
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "init-1.mp4")
+	if err := os.WriteFile(filename, init, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{container: ContainerFMP4}
+	r := &run{spec: runSpec{Dir: dir, InitName: "init-1.mp4", AdaptiveHLS: true, AdaptiveHEVCLevel: 93,
+		InBandHeaders: true, Decision: core.Decision{Container: ContainerFMP4, VideoCodec: "hevc"}}}
+	var sample []byte
+	for _, nal := range [][]byte{vps, sps, pps, {0x26, 1, 0x80}} {
+		sample = append(sample, u32(uint32(len(nal)))...)
+		sample = append(sample, nal...)
+	}
+	// Audio contains the same bytes so a scan outside video samples would
+	// change data it should never treat as HEVC.
+	moofAt := func(offset int) []byte {
+		traf := func(id, start int) []byte {
+			return mkBox("traf", mkFullBox("tfhd", 0, 0x20000, u32(uint32(id))),
+				mkFullBox("trun", 0, 0x201, u32(1), u32(uint32(start)), u32(uint32(len(sample)))))
+		}
+		return mkBox("moof", traf(1, offset), traf(2, offset+len(sample)))
+	}
+	offset := len(moofAt(0)) + 8
+	fragment := append(moofAt(offset), mkBox("mdat", sample, sample)...)
+	fragmentPath := filepath.Join(dir, "00000.m4s")
+	if err := os.WriteFile(fragmentPath, fragment, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.moveOntoRetainedLocked(r, 0, fragmentPath); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracks, err := parseInitTracks(out)
+	if err != nil || len(tracks) != 1 || tracks[0].Codecs != "hvc1.2.4.L93.90" {
+		t.Fatalf("normalized init: %+v, %v", tracks, err)
+	}
+	want := bytes.Clone(fragment)
+	for _, nal := range [][]byte{vps, sps} {
+		index := bytes.Index(init, nal)
+		if index < 0 || out[index+len(nal)-2] != 0x90 {
+			t.Fatalf("constraint unchanged in parameter set %x", nal)
+		}
+		index = bytes.Index(sample, nal)
+		if index < 0 {
+			t.Fatalf("test sample lacks parameter set %x", nal)
+		}
+		want[offset+index+len(nal)-2] = 0x90
+	}
+	if _, _, changed := clearHEVCNonPackedAssertion(out); len(out) != len(init) || changed {
+		t.Fatal("normalization changed the box size or was not idempotent")
+	}
+	for range 2 {
+		got, err := os.ReadFile(fragmentPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatal("fragment normalization must change only the video VPS and SPS constraint bytes")
+		}
+		if err := r.shiftFMP4Fragment(fragmentPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 // A demuxed HLS source whose audio starts after the HLS muxer's first cut
 // (a lagging audio playlist, an ad break) makes FFmpeg write the fMP4 init

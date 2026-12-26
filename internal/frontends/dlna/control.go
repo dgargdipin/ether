@@ -172,10 +172,10 @@ func (i *instance) contentControl(w http.ResponseWriter, r *http.Request) {
 		soapError(w, 402)
 		return
 	}
-	if strings.TrimSpace(args.SortCriteria) != "" {
-		soapError(w, 709)
-		return
-	}
+	// SortCaps advertises no sortable properties, yet many TVs and players
+	// send a SortCriteria (usually +dc:title) on every Browse and show an
+	// empty folder on error 709. The criteria are ignored and the server's
+	// own order is returned, as other media servers do.
 	if args.RequestedCount == 0 || args.RequestedCount > 200 {
 		args.RequestedCount = 200
 	}

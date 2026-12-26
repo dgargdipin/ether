@@ -563,12 +563,12 @@ func auc(scores []float64, positive []bool) float64 {
 
 // loadExamples reads the most recent labelled serve items, oldest first.
 func loadExamples(ctx context.Context, db *sql.DB, limit int) ([]rankExample, int, error) {
-	rows, err := db.QueryContext(ctx, `SELECT s.first_at, i.user_id, s.surface, i.kind, i.row_pos, i.item_pos, i.baseline, i.fv, i.features,
+	rows, err := db.QueryContext(ctx, `SELECT i.first_at, i.user_id, i.surface, i.kind, i.row_pos, i.item_pos, i.baseline, i.fv, i.features,
 		i.label, COALESCE(p.completed, 0), COALESCE(p.abandoned, 0), COALESCE(p.max_fraction, 0), p.id IS NOT NULL
-		FROM personalize_serve_items i JOIN personalize_serves s ON s.id = i.serve_id
+		FROM personalize_rank_samples i
 		LEFT JOIN personalize_plays p ON p.id = i.play_id AND i.label = 1
 		WHERE i.label IN (0, 1)
-		ORDER BY s.first_at DESC, i.serve_id DESC, i.row_pos, i.item_pos LIMIT ?`, limit)
+		ORDER BY i.first_at DESC, i.serve_id DESC, i.observation, i.row_pos, i.item_pos LIMIT ?`, limit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -624,7 +624,15 @@ type rankOutcomes struct {
 
 func readRankOutcomes(ctx context.Context, db *sql.DB) (rankOutcomes, error) {
 	var o rankOutcomes
-	err := db.QueryRowContext(ctx, `SELECT revision, labels FROM personalize_ranker_outcomes WHERE id = 1`).Scan(&o.revision, &o.labels)
+	err := db.QueryRowContext(ctx, `SELECT revision + packed.labels + packed.rewards, o.labels + packed.labels
+	  FROM personalize_ranker_outcomes o CROSS JOIN (
+	    SELECT COUNT(*) AS labels, COALESCE(SUM(CASE WHEN i.label=1 AND p.id IS NOT NULL THEN
+	      1 + COALESCE(p.completed,0) * 2 + COALESCE(p.abandoned,0) * 4 +
+	      CASE WHEN p.max_fraction >= 0.5 THEN 8 ELSE 0 END
+	      ELSE 0 END),0) AS rewards
+	    FROM personalize_rank_samples i LEFT JOIN personalize_plays p ON p.id=i.play_id
+	    WHERE i.serve_id<0 AND i.label IN (0,1)
+	  ) packed WHERE o.id=1`).Scan(&o.revision, &o.labels)
 	return o, err
 }
 

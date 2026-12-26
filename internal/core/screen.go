@@ -1,21 +1,40 @@
 package core
 
-// ScreenSize is a display's physical pixel size.
+// ScreenSize holds the reported display dimensions. Only dimensions known
+// to be in physical pixels can size a video encode.
 type ScreenSize struct {
-	Width  int `json:"width"`
-	Height int `json:"height"`
+	Width    int  `json:"width"`
+	Height   int  `json:"height"`
+	Physical bool `json:"physical,omitempty"`
 }
 
-// ReleaseCeiling is the largest standard release class that fits this display.
-// UHD displays leave release selection to the existing quality policy.
-func (s ScreenSize) ReleaseCeiling() int {
-	if s.Width <= 0 || s.Height <= 0 || s.Width >= 3840 || s.Height >= 2160 {
+// encodeCeiling returns the smallest standard tier whose width or height
+// fills the display after normalizing its orientation. It returns zero for
+// unknown physical dimensions or a display larger than 1920×1080 on either axis.
+func (s ScreenSize) encodeCeiling() int {
+	long, short := max(s.Width, s.Height), min(s.Width, s.Height)
+	if !s.Physical || short <= 0 || long > 1920 || short > 1080 {
 		return 0
 	}
-	for _, height := range [...]int{1080, 720, 576, 480, 360, 240} {
-		if s.Height >= height {
-			return height
+	for _, tier := range [...]struct{ width, height int }{
+		{426, 240},
+		{640, 360},
+		{854, 480},
+		{1024, 576},
+		{1280, 720},
+		{1920, 1080},
+	} {
+		if tier.width >= long || tier.height >= short {
+			return tier.height
 		}
 	}
 	return 0
+}
+
+// ScreenEncodeHeight returns the output limit for an eligible playback.
+func (r *Resolution) ScreenEncodeHeight(screen ScreenSize) int {
+	if r == nil || !r.AllowScreenEncodeLimit {
+		return 0
+	}
+	return screen.encodeCeiling()
 }

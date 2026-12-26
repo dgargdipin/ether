@@ -10,6 +10,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/egress"
 )
 
+func (s *httpSource) MediaRelayReason() string {
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	if s.f.pl.Kind == config.DebridTorBox {
+		return "TorBox files always play through Ether."
+	}
+	return ""
+}
+
 // DirectURL implements core.DirectURLSource. The link is the file's current
 // route and must still be fresh by the engine's own margin: an expired
 // signature is worse for a client than a relayed read, because a player has no
@@ -22,7 +31,7 @@ func (s *httpSource) DirectURL() (core.DirectSourceLink, bool) {
 	if unavailable || !directKind(p) || (!p.IsDirect() && p.Provider == "") || p.OnReplayEdge || p.Zip != nil || !f.e.svc.fresh(p) {
 		return core.DirectSourceLink{}, false
 	}
-	if p.directUnresolved || p.DirectRedirectUnsafe {
+	if p.directUnresolved || p.DirectRedirectUnsafe || !f.e.svc.safeProviderPayloadLinks(p) {
 		return core.DirectSourceLink{}, false
 	}
 	dest, err := url.Parse(p.URL)
@@ -41,9 +50,7 @@ func (s *httpSource) DirectURL() (core.DirectSourceLink, bool) {
 			return core.DirectSourceLink{}, false
 		}
 	}
-	f.bmu.Lock()
-	cached := f.nblocks > 0 && f.presentLocked(0)
-	f.bmu.Unlock()
+	cached := f.nblocks > 0 && f.present(0)
 	return core.DirectSourceLink{URL: p.URL, Provider: payloadOrigin(p), Edge: dest.Hostname(),
 		Expires: p.Expires, Addon: p.IsDirect(), CachedHead: cached}, true
 }
@@ -91,8 +98,6 @@ func directKind(p Payload) bool {
 	switch p.Kind {
 	case KindHTTP:
 		return p.PlainAddonStream && !p.MediaLink && !p.PluginStream && p.StreamProvider == "" && len(p.Headers) == 0
-	case config.DebridTorBox:
-		return true
 	case config.DebridDebridge:
 		return p.Redirectable
 	}

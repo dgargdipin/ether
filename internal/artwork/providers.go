@@ -10,10 +10,12 @@ import (
 	"image"
 	"image/jpeg"
 	_ "image/png"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,6 +35,11 @@ func (im *Images) posterSettings() config.Posters {
 }
 func (im *Images) PosterVersion() string {
 	p := im.posterSettings()
+	if im.o.Posters != nil {
+		if settings := im.o.Posters(); len(settings.Order) > 0 {
+			return strconv.FormatUint(settings.Generation, 10)
+		}
+	}
 	if !p.Enabled {
 		return ""
 	}
@@ -47,14 +54,121 @@ func (im *Images) PosterGeneration() uint64 {
 	return 0
 }
 
-// GetPoster never sends provider URLs to a client. Missing IDs, unsupported
-// title kinds and provider failures use the original catalogue artwork.
+// PosterImage identifies the actual source so Studio applies image-specific rules
+// after source fallback and never mistakes an earlier failed provider for the winner.
+type PosterImage struct {
+	Data        []byte
+	ContentType string
+	Source      string
+	Textless    bool
+}
+
+// GetPoster never sends provider URLs to a client.
 func (im *Images) GetPoster(ctx context.Context, t *core.Title, fallback string, w int) ([]byte, string, error) {
-	p := im.posterSettings()
+	result, err := im.GetPosterForStudio(ctx, t, fallback, "", w, nil)
+	return result.Data, result.ContentType, err
+}
+
+// GetPosterForStudio reads the effective order once. A textless variant is
+// only considered if the catalogue source is reached.
+func (im *Images) GetPosterForStudio(ctx context.Context, t *core.Title, fallback, fanartPin string, w int, textless func(context.Context) string) (PosterImage, error) {
+	tryTextless := func(ctx context.Context) PosterImage {
+		if textless != nil {
+			path := textless(ctx)
+			textless = nil
+			if path != "" {
+				if data, ct, err := im.GetCatalogPoster(ctx, t, path, "", w); err == nil && len(data) != 0 {
+					return PosterImage{Data: data, ContentType: ct, Source: "tmdb", Textless: true}
+				}
+			}
+		}
+		return PosterImage{}
+	}
+	tryFanartPin := func(ctx context.Context) PosterImage {
+		if fanartPin == "" {
+			return PosterImage{}
+		}
+		// A selected image takes the first automatic catalogue slot. An
+		// owner upload or another source earlier in the configured order
+		// still wins. Check whether the selected image is known textless.
+		path := fanartPin
+		fanartPin = ""
+		isTextless := textless != nil && textless(ctx) == path
+		textless = nil
+		if data, ct, err := im.GetCatalogPoster(ctx, nil, path, "", w); err == nil && len(data) != 0 {
+			return PosterImage{Data: data, ContentType: ct, Source: "fanart", Textless: isTextless}
+		}
+		return PosterImage{}
+	}
+	explicitOrder := false
+	if im.o.Posters != nil && t != nil && (t.Type == core.TypeMovie || t.Type == core.TypeShow) {
+		cfg := im.o.Posters().Normalize()
+		explicitOrder = len(cfg.Order) > 0
+		bounded, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		accounts := cfg.Accounts.Entries()
+		for _, source := range cfg.EffectiveOrder() {
+			if ctx.Err() != nil {
+				break
+			}
+			attempt := bounded
+			if bounded.Err() != nil {
+				if source != "owner" {
+					continue
+				}
+				attempt = ctx
+			}
+			if source == "tmdb" || source == "fanart" {
+				if result := tryFanartPin(attempt); len(result.Data) != 0 {
+					return result, nil
+				}
+			}
+			if source == "tmdb" {
+				if result := tryTextless(bounded); len(result.Data) != 0 {
+					return result, nil
+				}
+			}
+			var data []byte
+			var ct string
+			var err error
+			switch {
+			case accounts[source] != nil:
+				cfg.Source = source
+				data, ct, err = im.readPosterAccount(bounded, cfg.Selected(), t, w)
+			case im.o.OtherPoster != nil:
+				data, ct, err = im.o.OtherPoster(attempt, source, t, fallback, w)
+			}
+			if err == nil && len(data) > 0 {
+				return PosterImage{Data: data, ContentType: ct, Source: source}, nil
+			}
+		}
+	}
+	if result := tryFanartPin(ctx); len(result.Data) != 0 {
+		return result, nil
+	}
+	if result := tryTextless(ctx); len(result.Data) != 0 {
+		return result, nil
+	}
+	data, ct, err := im.GetCatalogPoster(ctx, t, fallback, "", w)
+	if err != nil && explicitOrder && im.o.GeneratedPoster != nil {
+		if generated, generatedType, genErr := im.o.GeneratedPoster(ctx, t, w); genErr == nil {
+			return PosterImage{Data: generated, ContentType: generatedType, Source: "generated"}, nil
+		}
+	}
+	return PosterImage{Data: data, ContentType: ct, Source: "tmdb"}, err
+}
+
+func (im *Images) readPosterAccount(ctx context.Context, p config.Posters, t *core.Title, w int) ([]byte, string, error) {
 	if p.Enabled && p.Validate() == nil {
 		if raw, ok := providerURL(p, t); ok {
 			original, err := im.providerOriginal(ctx, raw, p.Generation)
 			if err == nil {
+				if kitimages.HasPosterRenderSource(ctx) {
+					if original.NoStore {
+						kitimages.MarkNoStore(ctx)
+					}
+					return original.Data, http.DetectContentType(original.Data), nil
+				}
 				// Content identity keeps local variants valid across a 304 and
 				// replaces them immediately when the upstream poster changes.
 				w = im.Bucket(w)
@@ -77,7 +191,7 @@ func (im *Images) GetPoster(ctx context.Context, t *core.Title, fallback string,
 			}
 		}
 	}
-	return im.GetCatalogPoster(ctx, t, fallback, "", w)
+	return nil, "", errProvider
 }
 
 func providerURL(p config.Posters, t *core.Title) (string, bool) {

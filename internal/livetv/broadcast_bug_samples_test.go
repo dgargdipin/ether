@@ -58,7 +58,7 @@ func TestBroadcastBugSamples(t *testing.T) {
 		}
 		backgrounds[name] = sampleYUV(im, f)
 	}
-	for _, v := range [][3]string{{"clean", "meridian", "ETHER"}, {"kids", "blorp", "BLORP!"}, {"lateNight", "nocturne", "NOCTURNE"}, {"cinema", "meridian", "MERIDIAN"}, {"retro", "neon", "NEON 84"}, {"personal", "personal", "Braedon TV"}} {
+	for _, v := range [][3]string{{"clean", "meridian", "ETHER"}, {"kids", "blorp", "BLORP!"}, {"lateNight", "nocturne", "NOCTURNE"}, {"cinema", "meridian", "MERIDIAN"}, {"retro", "neon", "NEON 84"}, {"personal", "personal", "Morgan TV"}} {
 		look, e := g.Look(ctx, v[1])
 		if e != nil {
 			t.Fatal(e)
@@ -120,7 +120,7 @@ func TestBroadcastBugSamples(t *testing.T) {
 			}
 		}
 		for _, moment := range []string{"ident", "lowerthird"} {
-			r := core.ClipRequest{LookID: look.ID, Moment: moment, Bind: map[string]string{"channel.name": v[2], "now.title": "The Alpine Journey", "next.title": "Beyond the Ridge", "next.time": "21:00", "viewer.name": "Braedon", "viewer.greeting": "Good evening"}}
+			r := core.ClipRequest{LookID: look.ID, Moment: moment, Bind: map[string]string{"channel.name": v[2], "now.title": "The Alpine Journey", "next.title": "Beyond the Ridge", "next.time": "21:00", "viewer.name": "Morgan", "viewer.greeting": "Good evening"}}
 			d, b, ok := g.Overlay(ctx, r)
 			if !ok {
 				t.Fatal(moment)

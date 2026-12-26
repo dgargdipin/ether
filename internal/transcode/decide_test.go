@@ -395,6 +395,33 @@ func TestAppleTVMP3OutputContract(t *testing.T) {
 	}
 }
 
+func TestVelaAndroidFMP4ConvertsAACMainWithoutEncodingVideo(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, container, profile, codecString string
+		copy                                            bool
+	}{
+		{"AAC Main profile", "android-tv", ContainerFMP4, "Main", "", false},
+		{"AAC Main codec string", "android-tv", ContainerFMP4, "", "mp4a.40.1", false},
+		{"AAC LC", "android-tv", ContainerFMP4, "LC", "mp4a.40.2", true},
+		{"HE-AAC", "android-tv", ContainerFMP4, "HE-AAC", "mp4a.40.5", true},
+		{"other player", "web", ContainerFMP4, "Main", "mp4a.40.1", true},
+		{"TS output", "android-tv", ContainerMPEGTS, "Main", "mp4a.40.1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := core.MediaInfo{Container: "hls", Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "h264", Width: 1280, Height: 720},
+				{Index: 1, Type: "audio", Codec: "aac", Channels: 2, Profile: tc.profile, CodecString: tc.codecString},
+			}}
+			caps := core.ClientCaps{Protocol: "vela", Platform: tc.platform, HLSContainers: []string{tc.container},
+				VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}
+			decision := Decide(info, caps, core.DecideOptions{DirectStream: true, AudioStream: -1, SubtitleStream: -1}, Policy{})
+			if !decision.VideoCopy || decision.AudioCopy != tc.copy || decision.AudioCodec != "aac" {
+				t.Fatalf("unexpected live decision: %+v", decision)
+			}
+		})
+	}
+}
+
 func TestEncodedBitmapSubtitleDelivery(t *testing.T) {
 	info := mustParse(t, "mkv_pgs.json")
 	info.Streams[2].Codec = "dvd_subtitle"

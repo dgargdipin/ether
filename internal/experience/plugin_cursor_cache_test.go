@@ -124,7 +124,7 @@ func TestDeepPageCursorKeyedByCatalogRevision(t *testing.T) {
 	read := func(offset int) {
 		t.Helper()
 		q := frontend.ItemQuery{Level: "album", Limit: 20, Offset: offset}
-		if _, err := s.readPluginLibraryItems(ctx, viewer, lib, q, nil); err != nil {
+		if _, err := s.readPluginLibraryItems(ctx, viewer, lib, q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -198,5 +198,30 @@ func TestPluginCollectionRebuildInvalidatesOffsetCheckpoint(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDeepPageReturnsPageWithoutErrorUnderSustainedCatalogueWrites(t *testing.T) {
+	v := &virtualLibrary{size: 1_000, rev: 1}
+	s := newVirtualService(t, v)
+	v.onBrowse = func() error {
+		// Simulate a continuous background catalogue sync advancing the revision
+		// on every read so no retry observes an unchanged revision.
+		v.rev++
+		return nil
+	}
+	page, err := readDeepPage(s, 600)
+	if err != nil {
+		t.Fatalf("paging under sustained catalogue writes failed: %v", err)
+	}
+	if len(page.Items) != 20 {
+		t.Fatalf("page items = %d, want 20", len(page.Items))
+	}
+	q := frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600}
+	for rev := uint64(1); rev <= v.rev; rev++ {
+		prefix := pluginCursorPrefix(fmt.Sprintf("lib:7:u:5:rev:%d", rev), q)
+		if _, at, ok := s.pluginCursors.floor(prefix, 620); ok && at == 620 {
+			t.Fatalf("cached unstable cursor under rev %d during sustained writes", rev)
+		}
 	}
 }

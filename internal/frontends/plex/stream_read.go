@@ -102,6 +102,10 @@ func (c *readCapabilityStore) token(sessionID string) string {
 
 func (s *Server) bindTranscodeStarted(entry *transcodeEntry, dec frontend.Decision, offset time.Duration) {
 	entry.decision, entry.offset, entry.started, entry.updatedAt = dec, offset, true, s.now()
+	entry.requested.dv81Opening = nil
+	if appleTVDV81Remux(entry.info, dec, entry.caps) {
+		entry.requested.dv81Opening = &dv81Opening{}
+	}
 	entry.requested.restartEncoder = false
 	if !entry.localOnly {
 		if token := s.transcodes.restoreRetryCredentials(entry, s.now()); token != "" {
@@ -182,6 +186,7 @@ func (s *Server) revokeReadCapability(sessionID string) {
 }
 
 func (s *Server) dropTranscode(id string) {
+	s.deleteRestartHLS(id)
 	if storage, ok := s.currentPlexEncoder().(frontend.EncoderBindingDeleter); ok {
 		ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
 		defer cancel()

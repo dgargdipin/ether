@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -108,6 +109,134 @@ func (a *App) syncArrCatalogue(ctx context.Context, id string, row config.ArrInt
 		}
 		pass.next = end
 	}
+}
+
+// refreshArrStates brings what Ether knows of a connection's titles up to date
+// once an hour. It is one read of the list: no title enters the catalogue or a
+// library, no details are read and no folder is looked for. It doesn't count as
+// a sync, so a library that takes the connection as its source syncs at once. A
+// connection that doesn't answer is asked again an hour later.
+func (a *App) refreshArrStates(ctx context.Context, row config.ArrIntegration) {
+	key := core.CatalogueSourceStorageKey(core.ArrCatalogueSourcePrefix + row.ID)
+	var refreshed int64
+	_ = a.db.QueryRowContext(ctx, `SELECT refreshed FROM libraries_catalogue_state WHERE source_id=?`, key).Scan(&refreshed)
+	a.arrMu.Lock()
+	tried := a.arrStatesTried[row.ID]
+	due := time.Since(time.Unix(refreshed, 0)) >= time.Hour && time.Since(tried) >= time.Hour
+	if due {
+		if a.arrStatesTried == nil {
+			a.arrStatesTried = map[string]time.Time{}
+		}
+		a.arrStatesTried[row.ID] = time.Now()
+	}
+	a.arrMu.Unlock()
+	if !due {
+		return
+	}
+	items, err := collections.ReadArrCatalogue(ctx, row)
+	if err == nil {
+		err = a.saveArrStates(ctx, key, row, items)
+	}
+	if err != nil && a.log != nil {
+		a.log.Debug("could not refresh what Radarr or Sonarr has", "connection", row.ID, "err", err)
+	}
+}
+
+func (a *App) saveArrStates(ctx context.Context, key string, row config.ArrIntegration, items []collections.ArrItem) error {
+	a.arrMu.Lock()
+	defer a.arrMu.Unlock()
+	if current, ok := a.arrConnection(core.ArrCatalogueSourcePrefix + row.ID); !ok || !reflect.DeepEqual(current, row) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	type state struct {
+		title int64
+		url   string
+		data  string
+	}
+	stored := map[int]state{}
+	rows, err := a.db.QueryContext(ctx, `SELECT arr_id,key,arr_url,data FROM arr_titles WHERE source_id=?`, key)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int
+		var s state
+		if err := rows.Scan(&id, &s.title, &s.url, &s.data); err != nil {
+			return err
+		}
+		stored[id] = s
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	keep := make(map[int]bool, len(items))
+	var changed [][]any
+	fresh := map[core.RatingKey]collections.ArrItem{}
+	save := func(title int64, item collections.ArrItem, old string) error {
+		data, err := json.Marshal(item)
+		if err == nil && string(data) != old {
+			changed = append(changed, []any{key, item.ID, title, row.URL, string(data)})
+		}
+		return err
+	}
+	for _, item := range items {
+		old, known := stored[item.ID]
+		if !known || old.url != row.URL {
+			if item.TMDB > 0 && item.ID > 0 {
+				title := core.MovieKey(item.TMDB)
+				if row.Kind == "sonarr" {
+					title = core.ShowKey(item.TMDB)
+				}
+				fresh[title] = item
+			}
+			continue
+		}
+		keep[item.ID] = true
+		var before collections.ArrItem
+		if json.Unmarshal([]byte(old.data), &before) == nil {
+			item.EpisodePaths = before.EpisodePaths // the list doesn't name them
+		}
+		if err := save(old.title, item, old.data); err != nil {
+			return err
+		}
+	}
+	// A title new in Radarr or Sonarr counts once Ether knows it.
+	known, err := a.catalog.CachedTitles(ctx, slices.Collect(maps.Keys(fresh)))
+	if err != nil {
+		return err
+	}
+	for _, title := range known {
+		item := fresh[title.Key]
+		keep[item.ID] = true
+		if err := save(int64(title.Key), item, ""); err != nil {
+			return err
+		}
+	}
+	if len(changed) == 0 && !slices.ContainsFunc(slices.Collect(maps.Keys(stored)), func(id int) bool { return !keep[id] }) {
+		return nil
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for batch := range slices.Chunk(changed, 200) {
+		if err := insertArrBatch(ctx, tx, `INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES `, arrMappingConflict(a.db, false), batch); err != nil {
+			return err
+		}
+	}
+	for id := range stored {
+		if keep[id] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM arr_titles WHERE source_id=? AND arr_id=?`, key, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *arrCataloguePass, res collections.CatalogueSync, partial, complete bool) (bool, error) {
@@ -253,7 +382,8 @@ func arrMappingConflict(db *sql.DB, preserveEpisodePaths bool) string {
 		}
 		data = "CASE WHEN arr_titles.arr_url=excluded.arr_url AND arr_titles.key=excluded.key AND " + saved + " IS NOT NULL THEN " + merged + " ELSE excluded.data END"
 	}
-	return " ON CONFLICT(source_id,arr_id) DO UPDATE SET key=excluded.key,arr_url=excluded.arr_url,data=" + data
+	return " ON CONFLICT(source_id,arr_id) DO UPDATE SET key=excluded.key,arr_url=excluded.arr_url,data=" + data +
+		" WHERE arr_titles.key<>excluded.key OR arr_titles.arr_url<>excluded.arr_url OR arr_titles.data<>(" + data + ")"
 }
 
 func insertArrBatch(ctx context.Context, tx *sql.Tx, prefix, suffix string, rows [][]any) error {

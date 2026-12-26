@@ -99,6 +99,25 @@ func TestSharedBackendVersioning(t *testing.T) {
 	if err != nil || !found || d.Version != 2 || d.Doc != `{"a":1}` || d.KeyFingerprint != "fp" {
 		t.Fatal(d, found, err)
 	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	d.Doc = `{"a":2}`
+	if v, err := s.SaveSharedTx(ctx, tx, d, d.Version); err != nil || v != 3 {
+		t.Fatal(v, err)
+	}
+	d, found, err = s.LoadSharedTx(ctx, tx)
+	if err != nil || !found || d.Version != 3 || d.Doc != `{"a":2}` || d.KeyFingerprint != "fp" {
+		t.Fatal(d, found, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.SharedVersion(ctx); err != nil || v != 2 {
+		t.Fatal(v, err)
+	}
 }
 
 // TestTwoNodesShareSettings runs two config stores against one database,

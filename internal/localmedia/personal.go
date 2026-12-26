@@ -240,21 +240,6 @@ func probeDuration(raw string) time.Duration {
 	return 0
 }
 
-// HasPersonalItems reports whether libraryID currently holds any personal video
-// items visible to ctx's viewer. One indexed probe.
-func (s *Service) HasPersonalItems(ctx context.Context, libraryID core.LibraryID) (bool, error) {
-	if s == nil || !libraryAllowed(ctx, libraryID) {
-		return false, nil
-	}
-	var one int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT 1 FROM local_personal WHERE library_id=? LIMIT 1`, int64(libraryID)).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil && one == 1, err
-}
-
 // CountPersonalItems counts the personal video leaves of libraryID visible to
 // ctx's viewer.
 func (s *Service) CountPersonalItems(ctx context.Context, libraryID core.LibraryID) (int, error) {
@@ -402,6 +387,7 @@ func (s *Service) GetPersonalItem(ctx context.Context, fileID int64) (PersonalIt
 	_ = json.Unmarshal([]byte(chain), &it.FolderChain)
 	it.Duration = probeDuration(f.Probe)
 	it.Version = f.Version()
+	it.identityVersion = f.identityVersion
 	return it, f, nil
 }
 
@@ -419,21 +405,6 @@ func (s *Service) ListPersonalDirectoryFiltered(ctx context.Context, libraryID c
 		Scope: parentPath, Folders: includeFolders, Videos: includeItems,
 		ByDate: sortByMtimeDesc, Desc: sortByMtimeDesc, Limit: limit, Offset: offset,
 	})
-}
-
-// ListPersonalFolders lists personal subfolders under parentPath ("" for root),
-// optionally recursively across the folder subtree, paged in SQL.
-func (s *Service) ListPersonalFolders(ctx context.Context, libraryID core.LibraryID, parentPath string, recursive bool, limit, offset int) ([]PersonalFolder, int, error) {
-	page, err := s.browsePersonalPath(ctx, libraryID, PersonalBrowse{
-		Scope: parentPath, Folders: true, Recursive: recursive, Limit: limit, Offset: offset,
-	})
-	return page.Folders, page.FolderTotal, err
-}
-
-// ListPersonalVideos lists all personal video leaves of a library across every
-// folder, ordered by title or mtime descending, paged in SQL.
-func (s *Service) ListPersonalVideos(ctx context.Context, libraryID core.LibraryID, sortByMtimeDesc bool, limit, offset int) ([]PersonalItem, int, error) {
-	return s.ListPersonalSubtreeVideos(ctx, libraryID, "", sortByMtimeDesc, limit, offset)
 }
 
 // ListPersonalSubtreeVideos lists personal video leaves recursively under
@@ -466,19 +437,77 @@ func (s *Service) browsePersonalPath(ctx context.Context, libraryID core.Library
 // ListRecentPersonal returns the most-recent personal video leaves of libraryID
 // ordered by file mtime descending (standing Recently added fallback when no
 // release date exists). Uses local_personal_mtime index.
-func (s *Service) ListRecentPersonal(ctx context.Context, libraryID core.LibraryID, limit int) ([]PersonalItem, error) {
+func (s *Service) ListRecentPersonal(ctx context.Context, libraryID core.LibraryID, limit int, excluded ...core.RatingKey) ([]PersonalItem, error) {
 	if s == nil || !libraryAllowed(ctx, libraryID) {
 		return nil, nil
 	}
 	limit, _ = normalizePersonalPageBounds(limit, 0)
+	args := []any{int64(libraryID)}
+	var ids []int64
+	for _, key := range excluded {
+		if id, ok := key.LocalFileID(); ok {
+			ids = append(ids, id)
+		}
+	}
+	var omit string
+	if len(ids) > 0 {
+		bind, err := json.Marshal(ids)
+		if err != nil {
+			return nil, err
+		}
+		keys := "SELECT value FROM json_each(?)"
+		if store.DialectOf(s.db) == store.Postgres {
+			keys = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+		}
+		omit = " AND p.file_id NOT IN (" + keys + ")"
+		args = append(args, string(bind))
+	}
 	return queryPersonalItems(ctx, s.db,
-		`SELECT p.file_id, f.root_id, p.library_id, p.parent_path, f.relpath, p.folder_chain, p.title, f.size, p.mtime, f.probe, COALESCE(pf.id, 0), f.mtime, f.key_volume, f.key_index
+		`SELECT p.file_id, f.root_id, p.library_id, p.parent_path, f.relpath, p.folder_chain, p.title, f.size, p.mtime, f.probe, COALESCE(pf.id, 0), f.mtime, f.key_volume, f.key_index,
+		COALESCE(f.identity_mtime,f.mtime), COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
 		FROM local_personal p
 		JOIN local_files f ON f.id=p.file_id
 		LEFT JOIN local_personal_folders pf ON pf.library_id=p.library_id AND pf.path=p.parent_path
-		WHERE p.library_id=?
+		WHERE p.library_id=?`+omit+`
 		ORDER BY p.mtime DESC, p.file_id DESC
-		LIMIT ?`, int64(libraryID), limit)
+		LIMIT ?`, append(args, limit)...)
+}
+
+// PersonalRecentByIDs hydrates just the personal video keys on a recent page.
+func (s *Service) PersonalRecentByIDs(ctx context.Context, libraryID core.LibraryID, ids []int64) ([]PersonalItem, error) {
+	if s == nil || !libraryAllowed(ctx, libraryID) || len(ids) == 0 {
+		return nil, nil
+	}
+	bind, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	keys := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		keys = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	return queryPersonalItems(ctx, s.db,
+		`SELECT p.file_id, f.root_id, p.library_id, p.parent_path, f.relpath, p.folder_chain, p.title, f.size, p.mtime, f.probe,
+			COALESCE(pf.id,0), f.mtime, f.key_volume, f.key_index, COALESCE(f.identity_mtime,f.mtime),
+			COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
+		FROM local_personal p JOIN local_files f ON f.id=p.file_id
+		LEFT JOIN local_personal_folders pf ON pf.library_id=p.library_id AND pf.path=p.parent_path
+		WHERE p.library_id=? AND p.file_id IN (`+keys+")", libraryID, string(bind))
+}
+
+// PersonalByFileID provides an indexed continuation for library exports.
+func (s *Service) PersonalByFileID(ctx context.Context, libraryID core.LibraryID, after int64, limit int) ([]PersonalItem, error) {
+	if s == nil || !libraryAllowed(ctx, libraryID) {
+		return nil, nil
+	}
+	return queryPersonalItems(ctx, s.db,
+		`SELECT p.file_id, f.root_id, p.library_id, p.parent_path, f.relpath, p.folder_chain, p.title, f.size, p.mtime, f.probe, COALESCE(pf.id, 0), f.mtime, f.key_volume, f.key_index,
+		COALESCE(f.identity_mtime,f.mtime), COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
+		FROM local_personal p
+		JOIN local_files f ON f.id=p.file_id
+		LEFT JOIN local_personal_folders pf ON pf.library_id=p.library_id AND pf.path=p.parent_path
+		WHERE p.library_id=? AND p.file_id>?
+		ORDER BY p.file_id LIMIT ?`, libraryID, after, min(max(limit, 1), 250))
 }
 
 func queryPersonalItems(ctx context.Context, read store.Querier, query string, args ...any) ([]PersonalItem, error) {
@@ -490,12 +519,12 @@ func queryPersonalItems(ctx context.Context, read store.Querier, query string, a
 	var out []PersonalItem
 	for rows.Next() {
 		var it PersonalItem
-		var libID, mt, parentFolderID, fileMT, volume, index int64
+		var libID, mt, parentFolderID, fileMT, volume, index, identityMT, identityVolume, identityIndex int64
 		var chain string
 		var probe sql.NullString
 		if err := rows.Scan(
 			&it.FileID, &it.RootID, &libID, &it.ParentPath, &it.RelPath,
-			&chain, &it.Title, &it.Size, &mt, &probe, &parentFolderID, &fileMT, &volume, &index,
+			&chain, &it.Title, &it.Size, &mt, &probe, &parentFolderID, &fileMT, &volume, &index, &identityMT, &identityVolume, &identityIndex,
 		); err != nil {
 			return nil, err
 		}
@@ -504,7 +533,8 @@ func queryPersonalItems(ctx context.Context, read store.Querier, query string, a
 		it.ModTime = nanoOrZero(mt)
 		_ = json.Unmarshal([]byte(chain), &it.FolderChain)
 		it.Duration = probeDuration(probe.String)
-		it.Version = (File{Size: it.Size, ModTime: nanoOrZero(fileMT), Key: FileKey{Volume: uint64(volume), Index: uint64(index)}}).Version() //nolint:gosec // stored bit patterns
+		it.Version = (File{Size: it.Size, ModTime: nanoOrZero(fileMT), Key: FileKey{Volume: uint64(volume), Index: uint64(index)}}).Version()                             //nolint:gosec // stored bit patterns
+		it.identityVersion = (File{Size: it.Size, ModTime: nanoOrZero(identityMT), Key: FileKey{Volume: uint64(identityVolume), Index: uint64(identityIndex)}}).Version() //nolint:gosec // stored bit patterns
 		out = append(out, it)
 	}
 	return out, rows.Err()

@@ -124,7 +124,7 @@ func (b *builder) buzz() *buzzMap {
 		}
 	}
 	trakt := map[string]map[core.RatingKey]float64{}
-	if ts, ok := b.e.trakt.(TrendSource); ok && b.e.trakt != nil {
+	if ts, ok := b.e.trakt.(TrendSource); ok && b.e.trakt != nil && !b.stored {
 		for _, list := range []string{traktTrending, traktWatchedWeekly, traktPopular, traktAnticipated} {
 			trakt[list] = map[core.RatingKey]float64{}
 			for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {

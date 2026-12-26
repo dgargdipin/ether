@@ -28,12 +28,11 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	if i.host.Sessions == nil || i.host.Capabilities == nil || listMediaEstimate(r) {
 		return source
 	}
-	dev := device(r)
-	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
-	if err != nil {
+	scope, ok := i.listScope(r, viewer)
+	if !ok {
 		return source
 	}
-	planReq := frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client, Intent: frontend.PlayIntent{Estimate: true, Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true}}}
+	planReq := frontend.PlanRequest{Viewer: viewer, Device: scope.Device, Protocol: i.protocol, Item: key, Caps: scope.Caps, Intent: frontend.PlayIntent{Estimate: true, Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true}}}
 	plan, err := i.host.Sessions.Plan(i.identityContext(r), planReq)
 	if err != nil {
 		return source
@@ -43,7 +42,7 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	source = i.mediaSourceDTO(id, media)
 	source["SupportsDirectPlay"], source["SupportsDirectStream"], source["SupportsTranscoding"] = plan.DirectPlay, plan.DirectStream, plan.Transcoding
 	if i.protocol == "jellyfin" {
-		if !caps.AndroidMobile(capability.Client) {
+		if !caps.AndroidMobile(scope.Caps) {
 			offerJellyfinStatic(source, planReq.Intent.Options)
 		} else {
 			// Findroid builds its /Videos/.../stream URL for File sources.
@@ -122,6 +121,7 @@ func (i *instance) warmVersion(r *http.Request, viewer *frontend.Viewer, key fro
 	warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{
 		Version: handle, ResolvedRelease: release,
 		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client,
-		Intent: frontend.PlayIntent{ExactVersion: true, ReadTracks: r.Method == http.MethodGet && fieldSet(r)["mediasources"]},
+		Intent: frontend.PlayIntent{ExactVersion: true, ReadTracks: r.Method == http.MethodGet &&
+			(fieldSet(r)["mediasources"] || (i.protocol == "jellyfin" && isJellyfinWebClient(dev.Product)))},
 	})
 }

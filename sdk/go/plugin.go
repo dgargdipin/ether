@@ -100,6 +100,7 @@ type Routes struct {
 	FileCoverage          func(ctx *Context, req FileCoverageRequest) (FileCoverageResponse, error)
 	SourceSearch          func(ctx *Context, req SourceSearchRequest) (SourceSearchResponse, error)
 	SourceNZB             func(ctx *Context, req SourceNZBRequest) (string, error)
+	SourceNZBURL          func(ctx *Context, req SourceNZBRequest) (SourceNZBDownload, error) // takes precedence over SourceNZB
 	ReleaseFiles          func(ctx *Context, req ReleaseFilesRequest) (ReleaseFilesResponse, error)
 	Subtitles             func(ctx *Context, req SubtitlesRequest) (SubtitlesResponse, error)
 	SubtitleDownload      func(ctx *Context, req SubtitleDownloadRequest) (SubtitleDownloadResponse, error)
@@ -668,10 +669,17 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 	}
 
 	if method == http.MethodGet && strings.HasPrefix(path, "/ether/nzb/") {
+		id, _ := url.PathUnescape(strings.TrimPrefix(path, "/ether/nzb/"))
+		if p.routes.SourceNZBURL != nil {
+			download, err := p.routes.SourceNZBURL(pctx, SourceNZBRequest{ID: id})
+			if err != nil {
+				return toRouteErrorResponse(err)
+			}
+			return okJSON(download, http.StatusOK)
+		}
 		if p.routes.SourceNZB == nil {
 			return errorJSON(http.StatusNotFound, "not_found", "The plugin does not supply NZB files by ID.")
 		}
-		id, _ := url.PathUnescape(strings.TrimPrefix(path, "/ether/nzb/"))
 		xml, err := p.routes.SourceNZB(pctx, SourceNZBRequest{ID: id})
 		if err != nil {
 			return toRouteErrorResponse(err)

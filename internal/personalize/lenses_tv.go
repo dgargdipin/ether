@@ -65,7 +65,7 @@ func (b *builder) genNewSeasons() []*candRow {
 		evidence = evidence[:20]
 	}
 	var batchedSeasons map[core.RatingKey][]core.Title
-	if cs, ok := b.e.catalog.(interface {
+	if cs, ok := b.catalogue().(interface {
 		CachedSeasons(context.Context, []core.RatingKey) (map[core.RatingKey][]core.Title, error)
 	}); ok && len(evidence) > 0 {
 		keys := make([]core.RatingKey, len(evidence))
@@ -85,7 +85,7 @@ func (b *builder) genNewSeasons() []*candRow {
 			seasons = batchedSeasons[e.Key]
 		} else {
 			var err error
-			seasons, err = b.e.catalog.Children(b.ctx, e.Key)
+			seasons, err = b.catalogue().Children(b.ctx, e.Key)
 			if err != nil {
 				continue
 			}
@@ -448,7 +448,7 @@ func (b *builder) genSticksLanding() []*candRow {
 		return nil
 	}
 	var trajs map[core.RatingKey]core.ShowTrajectory
-	if ts, ok := b.e.catalog.(trajectorySource); ok {
+	if ts, ok := b.catalogue().(trajectorySource); ok {
 		var err error
 		trajs, err = ts.ShowTrajectories(b.ctx, endedKeys)
 		if err != nil {
@@ -499,7 +499,7 @@ func (b *builder) genSticksLanding() []*candRow {
 // genStandalone: acclaimed standalone and anthology episodes that can be
 // watched tonight in a single sitting without committing to a full series.
 func (b *builder) genStandalone() []*candRow {
-	ss, ok := b.e.catalog.(standaloneEpisodeSource)
+	ss, ok := b.catalogue().(standaloneEpisodeSource)
 	if !ok {
 		return nil
 	}

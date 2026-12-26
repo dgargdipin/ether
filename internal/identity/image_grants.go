@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rankedstyle"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -112,6 +113,11 @@ func (s *ImageGrantService) authorized(ctx context.Context, viewer *core.Viewer,
 	base, _, _, rankErr := frontend.UnrankArtwork(image)
 	if rankErr != nil {
 		return rankErr
+	}
+	image = base
+	base, _, wcErr := frontend.UnwrapWideCardArtwork(image)
+	if wcErr != nil {
+		return wcErr
 	}
 	image = base
 	if image.Kind == frontend.ImageResume {
@@ -301,6 +307,9 @@ func (s *ImageGrantService) Issue(ctx context.Context, req frontend.ImageGrantRe
 	if err := s.authorized(ctx, viewer, req.Device, req.Item, req.Channel, req.Image); err != nil {
 		return "", err
 	}
+	if frontend.CalendarArtwork(ctx) {
+		claims.Path = calendarImageGrantPrefix + claims.Path
+	}
 	return s.sealClaims(claims)
 }
 
@@ -402,6 +411,11 @@ func (s *ImageGrantService) ServePublic(w http.ResponseWriter, r *http.Request, 
 		http.NotFound(w, r)
 		return
 	}
+	base, _, wcErr := frontend.UnwrapWideCardArtwork(base)
+	if wcErr != nil {
+		http.NotFound(w, r)
+		return
+	}
 	r = artworkRowsRequest(r, img)
 	pubCtx := frontend.WithoutArtworkMetadata(r.Context())
 	if base.Kind != "" {
@@ -465,7 +479,27 @@ func (s *ImageGrantService) Serve(w http.ResponseWriter, r *http.Request, secret
 		return
 	}
 	device := core.Device{Language: claims.Language}
-	img := frontend.Image{Kind: claims.Kind, Path: claims.Path, Tag: claims.Tag, Subject: claims.Subject}
+	path := claims.Path
+	if original, calendar := strings.CutPrefix(path, calendarImageGrantPrefix); calendar {
+		kind := core.RatingKey(claims.Item).Kind()
+		switch kind {
+		case core.KindMovie, core.KindShow, core.KindSeason, core.KindEpisode:
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if s.surface != "vela" || claims.Channel != "" || original == "" {
+			http.NotFound(w, r)
+			return
+		}
+		r = r.WithContext(frontend.WithCalendarArtwork(frontend.WithStoredArtwork(r.Context())))
+		path = original
+	}
+	img := frontend.Image{Kind: claims.Kind, Path: path, Tag: claims.Tag, Subject: claims.Subject}
+	if claims.ProfileSource != "" {
+		s.serveProfileAvatar(w, r, claims, img)
+		return
+	}
 	if frontend.PlainRowArtwork(r.Context()) {
 		base, rank, _, err := frontend.UnrankArtwork(img)
 		if err != nil {
@@ -477,13 +511,35 @@ func (s *ImageGrantService) Serve(w http.ResponseWriter, r *http.Request, secret
 			// authorization and deliver the ordinary poster to this client.
 			img = base
 		}
+		base, wideCard, err := frontend.UnwrapWideCardArtwork(img)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if wideCard {
+			img = base
+		}
 	}
 	r = artworkRowsRequest(r, img)
-	if err = s.authorized(r.Context(), viewer, device, core.RatingKey(claims.Item), claims.Channel, img); err != nil {
-		http.NotFound(w, r)
-		return
+	item := core.RatingKey(claims.Item)
+	if err = s.authorized(r.Context(), viewer, device, item, claims.Channel, img); err != nil {
+		if s.surface != "silo" || item == 0 || claims.Channel != "" || !errors.Is(err, core.ErrUnauthorized) {
+			http.NotFound(w, r)
+			return
+		}
+		// The row may outlive the artwork it sealed. Serve only a current
+		// descriptor that passes the ordinary exact authorization.
+		current, ok := s.currentItemImage(r.Context(), viewer, device, item, img)
+		if !ok || s.authorized(r.Context(), viewer, device, item, "", current) != nil {
+			http.NotFound(w, r)
+			return
+		}
+		img = current
+		ctx := kitimages.TrackCachePolicy(r.Context())
+		kitimages.MarkNoStore(ctx)
+		r = artworkRowsRequest(r.WithContext(ctx), img)
 	}
-	s.writeGrantedImage(w, r, viewer, device, core.RatingKey(claims.Item), claims.Channel, img)
+	s.writeGrantedImage(w, r, viewer, device, item, claims.Channel, img)
 }
 
 // artworkRowsRequest lets an image read authorize and list its title from
@@ -514,6 +570,10 @@ func imageETag(img frontend.Image, width, height int, format string, blur bool) 
 }
 
 func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Request, viewer *core.Viewer, device core.Device, item core.RatingKey, channel string, img frontend.Image) {
+	s.writeAuthorizedImage(w, r, viewer, device, item, channel, img, nil)
+}
+
+func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.Request, viewer *core.Viewer, device core.Device, item core.RatingKey, channel string, img frontend.Image, recheck func() bool) {
 	width := grantedImageWidth(r, s.surface)
 	mediaBrowser := s.surface == "jellyfin" || s.surface == "emby"
 	quality := 0
@@ -579,9 +639,10 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 	// artwork descriptors authorize a selection and can resolve to new pixels
 	// after a provider refresh. Collage grants must revalidate because their
 	// selection can become unauthorized when the viewer's policy changes.
-	immutable := (s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
+	ranked := frontend.IsRankedArtworkPath(img.Path)
+	immutable := !ranked && recheck == nil && !kitimages.NoStore(r.Context()) && ((s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
 		!strings.HasPrefix(img.Path, frontend.PluginImagePrefix) && !strings.HasPrefix(img.Path, frontend.PersonalPosterPrefix) && !strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix)) ||
-		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix)
+		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix))
 	var etag string
 	if immutable {
 		etag = imageETag(img, width, height, format+strconv.Itoa(quality), blur)
@@ -609,7 +670,11 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		data, err = s.requestOptions.ClientResume.ReadResumeArtwork(ctx, viewer, item, img)
 		contentType = "image/jpeg"
 	} else if s.artwork != nil {
-		data, contentType, err = s.artwork.Read(core.WithLiveApp(ctx, string(s.surface)), grantedArtworkRequest(viewer, device, item, channel, img), img, transform)
+		req := grantedArtworkRequest(viewer, device, item, channel, img)
+		data, contentType, err = s.artwork.Read(core.WithLiveApp(ctx, string(s.surface)), req, img, transform)
+		if served, ok := s.artwork.(frontend.ArtworkServed); ok && err == nil {
+			served.ObserveArtwork(ctx, req, img)
+		}
 	} else {
 		data, contentType, err = s.images.Get(ctx, img.Path, width)
 		cache, _ := s.images.(kitimages.VariantCache)
@@ -632,11 +697,16 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		// A missing image is a 404, never a gateway error: clients treat
 		// 502 as a server fault and retry in a loop (#614). Only a
 		// failure that is not "the image does not exist" stays 502.
-		if errors.Is(err, core.ErrNotFound) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, artwork.ErrNotFound) {
+		if errors.Is(err, core.ErrNotFound) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, artwork.ErrNotFound) ||
+			(mediaBrowser || s.surface == "vela") && errors.Is(err, core.ErrUnauthorized) {
 			http.NotFound(w, r)
 			return
 		}
 		http.Error(w, "image unavailable", 502)
+		return
+	}
+	if len(data) == 0 {
+		http.NotFound(w, r)
 		return
 	}
 	// A portrait or viewer-avatar fetch may cross I/O after its first
@@ -657,6 +727,10 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 			http.NotFound(w, r)
 			return
 		}
+		if recheck != nil && !recheck() {
+			http.NotFound(w, r)
+			return
+		}
 	} else if (s.surface == "silo" || s.surface == "vela") && img.Kind == frontend.ImagePerson {
 		if err := s.authorizePersonGrant(r.Context(), viewer, device, item, img); err != nil {
 			http.NotFound(w, r)
@@ -673,7 +747,12 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		if etag != "" {
 			cacheControl = kitimages.Immutable
 		} else {
-			etag = kitimages.ETag(data, contentType)
+			etagType := contentType
+			if ranked {
+				// Use the current renderer version even for a legacy grant.
+				etagType += "\x00" + rankedstyle.Version
+			}
+			etag = kitimages.ETag(data, etagType)
 		}
 		h.Set("Cache-Control", cacheControl)
 		if kitimages.NotModified(w, r, etag) {
@@ -720,8 +799,9 @@ func grantedImageWidth(r *http.Request, surface frontend.Protocol) int {
 // channel/programme policy, without a library scan.
 func channelImageRequest(viewer *core.Viewer, device core.Device, channel string, image frontend.Image) frontend.ArtworkRequest {
 	req := frontend.ArtworkRequest{Viewer: viewer, Device: device, Channel: channel}
-	if image.Kind == frontend.ImageStill || image.Kind == frontend.ImageBackdrop {
+	if image.Kind == frontend.ImageStill || image.Kind == frontend.ImageBackdrop || image.Kind == frontend.ImagePoster {
 		req.Programme = image.Subject
+		req.CatchUp = image.Kind == frontend.ImagePoster
 	}
 	return req
 }
@@ -730,4 +810,29 @@ func grantedArtworkRequest(viewer *core.Viewer, device core.Device, item core.Ra
 		return channelImageRequest(viewer, device, channel, image)
 	}
 	return frontend.ArtworkRequest{Viewer: viewer, Device: device, Item: item}
+}
+
+// currentItemImage returns the item's current artwork of img's kind when it
+// differs from img (poster, backdrop or logo only).
+func (s *ImageGrantService) currentItemImage(ctx context.Context, viewer *core.Viewer, device core.Device, item core.RatingKey, img frontend.Image) (frontend.Image, bool) {
+	if (img.Kind != frontend.ImagePoster && img.Kind != frontend.ImageBackdrop && img.Kind != frontend.ImageLogo) ||
+		img.Subject != "" || frontend.IsRankedArtworkPath(img.Path) || strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix) {
+		return frontend.Image{}, false
+	}
+	experience := s.experience()
+	scoped, ok := experience.(frontend.ItemArtwork)
+	if experience == nil || !ok {
+		return frontend.Image{}, false
+	}
+	authCtx := frontend.WithArtworkKinds(frontend.WithoutArtworkMetadata(ctx), map[string]bool{img.Kind: true})
+	images, complete, err := scoped.ItemArtwork(authCtx, viewer, device, item)
+	if err != nil || !complete {
+		return frontend.Image{}, false
+	}
+	for _, candidate := range images {
+		if candidate.Kind == img.Kind && candidate.Subject == img.Subject && !frontend.SameImage(candidate, img) {
+			return candidate, true
+		}
+	}
+	return frontend.Image{}, false
 }

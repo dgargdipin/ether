@@ -147,8 +147,8 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if got := maxMigration(t, snap, "auth"); got != 3 {
 		t.Fatalf("snapshot auth version %d, want the 9503 schema (3)", got)
 	}
-	if got := maxMigration(t, db, "auth"); got != 13 {
-		t.Fatalf("upgraded auth version %d, want 13", got)
+	if got, want := maxMigration(t, db, "auth"), store.KnownMigrations()["auth"]; got != want {
+		t.Fatalf("upgraded auth version %d, want %d", got, want)
 	}
 	// afdcb3f7 rejected capability_headers because that slice's base had not
 	// landed it. b7049abd is the reviewed inventory: capability_headers v3 is
@@ -210,6 +210,7 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(users.Close)
 	ownerUser, err := users.Authenticate(ctx, upgradeServerToken)
 	if err != nil || ownerUser.ID != upgradeOwnerID || !ownerUser.IsOwner {
 		t.Fatalf("server token after upgrade: %+v %v", ownerUser, err)
@@ -358,8 +359,8 @@ func TestPrismUpgradePostgresPreservesDeliveredRows(t *testing.T) {
 		}
 		assertUpgradeTables(t, db, before)
 		assertPrismCandidateArtifacts(t, db)
-		if got := maxMigration(t, db, "auth"); got != 13 {
-			t.Fatalf("postgres auth %d", got)
+		if got, want := maxMigration(t, db, "auth"), store.KnownMigrations()["auth"]; got != want {
+			t.Fatalf("postgres auth %d, want %d", got, want)
 		}
 		var sessions int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_sessions WHERE token_hash=?`, auth.HashToken(upgradeAdminToken)).Scan(&sessions); err != nil {
@@ -384,7 +385,7 @@ func TestPrismUpgradePostgresPreservesDeliveredRows(t *testing.T) {
 		}
 		// catalog/10 creates this index. It runs after auth/4. A collision
 		// must undo every pending migration, not leave a partial schema.
-		if _, err := db.ExecContext(ctx, `CREATE INDEX catalog_titles_episode_aired ON catalog_titles(key)`); err != nil {
+		if _, err := db.ExecContext(ctx, `CREATE INDEX catalog_titles_episode_global_aired ON catalog_titles(key)`); err != nil {
 			t.Fatal(err)
 		}
 		err = store.Migrate(ctx, db)
@@ -430,8 +431,8 @@ func assertUpgradeBoundary(t *testing.T) {
 	if known["plexwatch"] != 8 || known["state_plexwatch"] != 6 || known["watchsend"] != 2 {
 		t.Fatalf("account sync inventory plexwatch=%d state_plexwatch=%d watchsend=%d", known["plexwatch"], known["state_plexwatch"], known["watchsend"])
 	}
-	if known["auth"] != 13 || known["auth_sessions"] != 1 {
-		t.Fatalf("landed auth inventory auth=%d auth_sessions=%d", known["auth"], known["auth_sessions"])
+	if known["auth_sessions"] != 1 {
+		t.Fatalf("auth_sessions version = %d, want 1", known["auth_sessions"])
 	}
 }
 
@@ -781,7 +782,9 @@ func openSQLiteRW(t *testing.T, path string) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
+	// A search fill keeps one connection while its side file is attached and
+	// measures the WAL on another. A server has 16.
+	db.SetMaxOpenConns(2)
 	return db
 }
 

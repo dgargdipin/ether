@@ -230,6 +230,57 @@ func TestPostgresBus(t *testing.T) {
 	})
 }
 
+// An event published on a transaction reaches the other nodes when the
+// transaction commits and never when it rolls back; local subscribers are
+// left to the caller.
+func TestPostgresPublishTx(t *testing.T) {
+	node := pgCluster(t)
+	a := node("a", nil)
+	b := node("b", nil)
+	var mu sync.Mutex
+	var gotA, gotB []string
+	a.Subscribe("work", func(p []byte) { mu.Lock(); gotA = append(gotA, string(p)); mu.Unlock() })
+	b.Subscribe("work", func(p []byte) { mu.Lock(); gotB = append(gotB, string(p)); mu.Unlock() })
+	var _ TxPublisher = a
+	ctx := context.Background()
+	publish := func(payload string, commit bool) {
+		t.Helper()
+		tx, err := a.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PublishTx(ctx, tx, "work", []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		early := len(gotB)
+		mu.Unlock()
+		if early != 0 {
+			t.Fatal("delivered before the commit")
+		}
+		if commit {
+			err = tx.Commit()
+		} else {
+			err = tx.Rollback()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("rolled back", false)
+	publish("committed", true)
+	waitFor(t, "delivery to b", 5*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return len(gotB) > 0 })
+	if err := a.Publish(ctx, "work", []byte("marker")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "marker", 5*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return len(gotB) == 2 })
+	mu.Lock()
+	defer mu.Unlock()
+	if gotB[0] != "committed" || gotB[1] != "marker" || len(gotA) != 1 || gotA[0] != "marker" {
+		t.Fatalf("b=%q a=%q", gotB, gotA)
+	}
+}
+
 // Components fill their caches before the node joins the bus, so events
 // sent before the first LISTEN must be covered by a resync as well.
 func TestPostgresBusResyncsAfterFirstListen(t *testing.T) {
@@ -290,19 +341,21 @@ func TestPostgresLiveness(t *testing.T) {
 	// b crashes: it stops heartbeating but its row stays.
 	bID := b.Self().ID
 	b.halt()
+	// The time a query takes counts towards a node's age, so a slow query can
+	// see b expired a moment before a fast one does. Wait until both reads agree.
 	waitFor(t, "b expires", 5*time.Second, func() bool {
+		all, err := a.AllNodes(context.Background())
+		if err != nil || len(all) != 2 {
+			return false
+		}
+		for _, n := range all {
+			if n.ID == bID && (n.Live || n.Leader) {
+				return false
+			}
+		}
 		ns, err := a.Nodes(context.Background())
 		return err == nil && len(ns) == 1 && ns[0].ID == a.Self().ID
 	})
-	all, err := a.AllNodes(context.Background())
-	if err != nil || len(all) != 2 {
-		t.Fatalf("all %+v %v", all, err)
-	}
-	for _, n := range all {
-		if n.ID == bID && (n.Live || n.Leader) {
-			t.Fatalf("dead node reported live/leader: %+v", n)
-		}
-	}
 	waitFor(t, "a leads alone", 5*time.Second, a.IsLeader)
 
 	// A clean leave removes the row.

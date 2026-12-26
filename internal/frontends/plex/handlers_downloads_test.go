@@ -526,6 +526,14 @@ func (b blockAllKeyword) Allowed(_ *core.User, t *core.Title) bool {
 	return true
 }
 
+func (blockAllKeyword) BrowseBlocks(*core.User) ([]string, []string) { return nil, nil }
+func (blockAllKeyword) BrowseShareFilter(*core.User, core.MediaType) core.Filter {
+	return core.Filter{}
+}
+func (blockAllKeyword) BrowseExcludedKeys(context.Context, *core.User) ([]core.RatingKey, error) {
+	return nil, nil
+}
+
 // An episode of a show blocked by owner policy is not queued for download
 // (episodes do not carry the show's keywords).
 func TestDownloadQueueRejectsEpisodeOfBlockedShow(t *testing.T) {

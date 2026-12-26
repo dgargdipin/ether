@@ -50,13 +50,14 @@ func (s *Service) releasedEpisodes(ctx context.Context, u *core.User, t *core.Ti
 	now := s.o.Now()
 	var first, special *core.Title
 	var regular []core.Title
+	policyCtx := s.policyFor(ctx, u, episodes)
 	for i := range episodes {
 		e := &episodes[i]
 		if e.ContentRating == "" {
 			e.ContentRating = t.ContentRating
 		}
 		e.Adult = e.Adult || t.Adult
-		if !e.IsReleased(now) || !s.allowedForSet(u, e) {
+		if !e.IsReleased(now) || !s.allowedForSet(policyCtx, u, e) {
 			continue
 		}
 		if e.Season <= 0 {

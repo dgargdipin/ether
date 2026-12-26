@@ -696,6 +696,18 @@ func TitleTooGeneric(title string) bool {
 	return nonStopRunes < 3
 }
 
+// TitleIsBareYear reports whether title is nothing but a year
+// ("1992" in "1992.S01E01"). A bare year can be a literal title, but
+// provides too little evidence to recover from a title mismatch.
+func TitleIsBareYear(title string) bool {
+	fields := normalizeTitleFields(title)
+	if len(fields) != 1 || len(fields[0]) != 4 {
+		return false
+	}
+	year, err := strconv.Atoi(fields[0])
+	return err == nil && year >= 1900 && year <= 2099
+}
+
 // TitleLeadingFragment reports whether parsed is a strict leading token prefix
 // of want (for example "The" against "The Mentalist", "Star" against "Star
 // Trek", or "Walking" against "The Walking Dead"). Equal titles return false.
@@ -841,6 +853,20 @@ func SeasonNumberingUnderCour(cour int, courRelative bool, reqCour int, anime bo
 // numbering aliases, or exact broadcast air date. Shared by the resolver and
 // Stremio stream name selection.
 func EpisodeMatchesRequest(info core.ReleaseInfo, req core.SearchRequest) bool {
+	if rules := req.EpisodeCrosswalk; rules != nil {
+		if AbsoluteConflict(info, rules.Absolute) {
+			return false
+		}
+		if info.AirDate != "" {
+			return CrosswalkEpisodeEvidence(info, "", rules)
+		}
+		_, ok := CrosswalkEpisodeNumber(info, rules.Safe)
+		return ok || req.Anime && len(info.Seasons) == 0 && EpisodeMatchesAbsolute(info, rules.Absolute) ||
+			unmatchedCrosswalkEpisode(info, req, rules)
+	}
+	if date, reason := broadcastMatch(info, req); !date.IsZero() {
+		return reason == ""
+	}
 	abs := req.AbsoluteEpisode
 	if abs <= 0 && req.Season == 1 {
 		abs = req.Episode

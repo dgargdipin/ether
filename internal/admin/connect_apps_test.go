@@ -3,9 +3,11 @@ package admin_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/frontendadapter"
 	"github.com/braedonsaunders/ether/internal/store"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 type connectFrontends struct{}
@@ -700,4 +703,126 @@ func TestConnectAppsAndWebPlayerHonorLegacyPublicURLOverPlexCustomURL(t *testing
 	if !strings.Contains(wpRec.Body.String(), `"https://jellyfin.example.com/web/ether-signin"`) {
 		t.Fatalf("web-player body = %s, want jellyfin.example.com/web/ether-signin", wpRec.Body.String())
 	}
+}
+
+func TestConnectAppsAdapterPairingStatus(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	users, err := auth.New(ctx, db, auth.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, _ := identity.NewLocal(db)
+	ownerID, err := local.CreateOwner(ctx, "owner", "password-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerID, err := local.CreateViewer(ctx, "reader", "password-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := users.RefreshViewers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := identity.NewGrants(db, users, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quick, err := identity.NewQuickConnect(db, time.Minute, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter, err := identity.NewLoginLimiter(db, time.Minute, 100, 20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := func(id int64, surface string) string {
+		t.Helper()
+		token, err := grants.Issue(ctx, id, nil, surface, core.Device{ID: "manual"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	ownerToken := token(ownerID, "owner")
+	viewerToken := token(viewerID, "viewer-portal")
+	const surface = "plugin:acme.reader:reader"
+	const otherSurface = "plugin:acme.reader:other"
+	h := admin.NewHandler(admin.Deps{
+		Config: newStore(t, nil), IdentityGrants: grants, QuickConnect: quick, IdentityLimiter: limiter,
+		ActiveViewer: users.ActiveUser,
+		Frontends: pluginConnectFrontends{infos: []admin.FrontendInfo{
+			{Enabled: true, Descriptor: frontend.Descriptor{ID: surface, PathPrefix: "/reader", Auth: "ether_token", Pairing: true, PairingCodeLength: 6}},
+			{Enabled: true, Descriptor: frontend.Descriptor{ID: otherSurface, PathPrefix: "/other", Auth: "ether_token", Pairing: true}},
+		}},
+		ViewerPortalURL: func(context.Context, *http.Request) (string, error) {
+			return "https://ether.example/prefix/ether/me", nil
+		},
+	})
+	do := func(method, path, credential, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := req(method, "/ether/api"+path, body)
+		r.Header.Set("Authorization", "Bearer "+credential)
+		return serve(h, r)
+	}
+	assertStatus := func(base, surface, credential string, paired bool, pending int) {
+		t.Helper()
+		res := do("GET", base+"/apps?pairingSurface="+surface, credential, "")
+		var listing struct {
+			Adapters map[string]struct {
+				Paired  bool
+				Pending []identity.PendingAdapterPairing
+			}
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &listing); err != nil {
+			t.Fatal(err)
+		}
+		meta, ok := listing.Adapters[surface]
+		if res.Code != 200 || !ok || len(listing.Adapters) != 1 || meta.Paired != paired || len(meta.Pending) != pending {
+			t.Fatalf("status = %d %s, want paired=%t pending=%d", res.Code, res.Body, paired, pending)
+		}
+	}
+	ownerPath := fmt.Sprintf("/viewers/%d", ownerID)
+	viewerPath := fmt.Sprintf("/viewers/%d", viewerID)
+	_ = token(viewerID, surface)
+	assertStatus("/me", surface, viewerToken, false, 0)
+
+	requestCode, pollingSecret, err := quick.Initiate(ctx, surface, core.Device{ID: "tablet", Client: "Reader"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(viewerPath, surface, ownerToken, false, 1)
+	body, _ := json.Marshal(map[string]string{"code": requestCode})
+	if res := do("POST", ownerPath+"/apps/"+surface+"?pairing=approve", viewerToken, string(body)); res.Code != 403 {
+		t.Fatalf("viewer approved for owner: %d %s", res.Code, res.Body)
+	}
+	if res := do("POST", viewerPath+"/apps/"+surface+"?pairing=approve", ownerToken, string(body)); res.Code != 200 {
+		t.Fatalf("owner approval: %d %s", res.Code, res.Body)
+	}
+	assertStatus("/me", surface, viewerToken, false, 0)
+	if _, err := quick.PollSurface(ctx, surface, pollingSecret); err != nil {
+		t.Fatal(err)
+	}
+	assertStatus("/me", surface, viewerToken, true, 0)
+	assertStatus(ownerPath, surface, ownerToken, false, 0)
+	assertStatus(viewerPath, otherSurface, ownerToken, false, 0)
+
+	res := do("POST", ownerPath+"/apps/"+surface+"?pairing=code", ownerToken, "")
+	var issued struct{ Code, URL, QR string }
+	if err := json.Unmarshal(res.Body.Bytes(), &issued); err != nil {
+		t.Fatal(err)
+	}
+	const wantURL = "https://ether.example/prefix/reader"
+	wantQR, err := qrcode.Encode(wantURL, qrcode.Medium, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != 200 || len(issued.Code) != 6 || issued.URL != wantURL || issued.QR != "data:image/png;base64,"+base64.StdEncoding.EncodeToString(wantQR) {
+		t.Fatalf("unexpected one-time code response: %d %s", res.Code, res.Body)
+	}
+	assertStatus(ownerPath, surface, ownerToken, false, 0)
+	if _, err := quick.ExchangeAdapterCode(ctx, surface, issued.Code); err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(ownerPath, surface, ownerToken, true, 0)
 }

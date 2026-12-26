@@ -2,6 +2,7 @@ package usenet
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,8 +57,7 @@ func TestTimeoutOnReusedConnectionKeepsIdleSiblings(t *testing.T) {
 	}
 }
 
-// EOF on a reused connection still discards the idle siblings: the server
-// dropped them together.
+// Persistent EOFs eventually retire every socket used for an attempt.
 func TestDropOnReusedConnectionDiscardsIdleSiblings(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
 	addSeg(t, s, "drop@x", []byte("movie"))
@@ -71,5 +71,24 @@ func TestDropOnReusedConnectionDiscardsIdleSiblings(t *testing.T) {
 	_, _ = f.Body(context.Background(), "drop@x", nil, core.PriorityLive)
 	if st := statsFor(f, "p"); st.IdleConnections != 0 {
 		t.Fatalf("idle siblings kept after the server dropped a reused connection: %+v", st)
+	}
+}
+
+func TestSingleDropOnReusedConnectionKeepsIdleSiblings(t *testing.T) {
+	s := nntptest.Start(t, nntptest.Options{})
+	addSeg(t, s, "drop@x", []byte("movie"))
+	f := warmReused(t, s, Options{Retries: -1, FailThreshold: 1})
+	before := statsFor(f, "p")
+	var dropped atomic.Bool
+	s.SetFault(func(cmd, arg string) nntptest.Fault {
+		return nntptest.Fault{Drop: cmd == "BODY" && arg == "drop@x" && dropped.CompareAndSwap(false, true)}
+	})
+	if got, err := f.Body(context.Background(), "drop@x", nil, core.PriorityLive); err != nil || string(got) != "movie" {
+		t.Fatalf("after single drop: %q, %v", got, err)
+	}
+	after := statsFor(f, "p")
+	if !dropped.Load() || after.State != StateOK || after.Errors != before.Errors+1 || after.Dials != before.Dials+1 ||
+		after.LiveConnections != before.LiveConnections || after.IdleConnections != before.IdleConnections {
+		t.Fatalf("single drop should replace only the failed socket: before %+v, after %+v", before, after)
 	}
 }

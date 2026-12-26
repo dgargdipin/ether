@@ -19,6 +19,7 @@ ENV NODE_OPTIONS="--max-old-space-size=4096"
 RUN npm install --global pnpm@10
 WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/.pnpmfile.cjs ./
+COPY web/patches/ ./patches/
 RUN pnpm install --frozen-lockfile
 # Style Studio/On Air, schema and ViewSpec typechecks import shared data from internal/.
 COPY internal/onair/ /src/internal/onair/
@@ -26,7 +27,7 @@ COPY internal/config/schema/testdata/ /src/internal/config/schema/testdata/
 COPY internal/viewspec/testdata/conformance/plugin.json /src/internal/viewspec/testdata/conformance/plugin.json
 COPY testdata/config/ /src/testdata/config/
 COPY web/ ./
-RUN pnpm build && test -f /src/internal/admin/dist/index.html
+RUN pnpm build && test -f /src/internal/admin/dist/index.html && test -s /src/internal/admin/dist/plugins/reference/llms-full.txt
 
 # ---- build the server (pure Go) -------------------------------------------
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
@@ -41,17 +42,21 @@ ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=
 ARG ETHER_UPDATE_PUBLIC_KEY=
-# Optional private-build fallback: docker build --secret id=ETHER_TMDB_BUNDLED_KEY,env=ETHER_TMDB_BUNDLED_KEY .
-# BuildKit keeps the input out of image metadata; the resulting binary embeds it.
+# Optional private-build fallback: docker build --secret id=ETHER_TMDB_BUNDLED_KEY,env=ETHER_TMDB_BUNDLED_KEY \
+#   --secret id=ETHER_TVDB_BUNDLED_KEY,env=ETHER_TVDB_BUNDLED_KEY .
+# BuildKit keeps the inputs out of image metadata; the resulting binary embeds them.
 RUN --mount=type=secret,id=ETHER_TMDB_BUNDLED_KEY \
+    --mount=type=secret,id=ETHER_TVDB_BUNDLED_KEY \
     ETHER_TMDB_BUNDLED_KEY="$(cat /run/secrets/ETHER_TMDB_BUNDLED_KEY 2>/dev/null || true)" && \
+    ETHER_TVDB_BUNDLED_KEY="$(cat /run/secrets/ETHER_TVDB_BUNDLED_KEY 2>/dev/null || true)" && \
     CGO_ENABLED=0 GOEXPERIMENT=simd GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
       -trimpath \
       -ldflags "-s -w \
         -X github.com/braedonsaunders/ether/internal/updater.Version=${VERSION} \
         -X github.com/braedonsaunders/ether/internal/updater.Commit=${COMMIT} \
         -X github.com/braedonsaunders/ether/internal/updater.PublicKeyB64=${ETHER_UPDATE_PUBLIC_KEY} \
-        -X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=${ETHER_TMDB_BUNDLED_KEY}" \
+        -X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=${ETHER_TMDB_BUNDLED_KEY} \
+        -X github.com/braedonsaunders/ether/internal/tvdb.BundledKey=${ETHER_TVDB_BUNDLED_KEY}" \
       -o /out/ether ./cmd/ether
 
 # ---- build the sandboxed BD-J runtime on the target architecture -----------
@@ -93,7 +98,7 @@ ARG TARGETARCH
 RUN sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata fontconfig fonts-dejavu-core \
+      tini ca-certificates tzdata fontconfig fonts-dejavu-core \
       libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
       libva2 libva-drm2 vainfo mesa-va-drivers \
       ocl-icd-libopencl1 \

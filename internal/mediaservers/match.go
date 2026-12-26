@@ -26,7 +26,7 @@ type matched struct {
 
 var errInventoryChanged = errors.New("media server inventory changed during the scan")
 
-func (s *Service) scanItems(ctx context.Context, v Server, access serverAccess, sizeHint int) (map[string]remoteItem, error) {
+func (s *Service) scanItems(ctx context.Context, v Server, access serverAccess, sizeHint int, contacted func() error) (map[string]remoteItem, error) {
 	items := make(map[string]remoteItem, sizeHint)
 	kinds := []string{""}
 	if v.Protocol == "silo" {
@@ -41,6 +41,13 @@ func (s *Service) scanItems(ctx context.Context, v Server, access serverAccess, 
 			if err != nil {
 				return nil, err
 			}
+			if contacted != nil {
+				if err := contacted(); err != nil {
+					return nil, err
+				}
+				contacted = nil
+			}
+
 			more := p.more
 			if v.Protocol != "silo" {
 				if p.total != nil {
@@ -83,10 +90,10 @@ func (s *Service) scanItems(ctx context.Context, v Server, access serverAccess, 
 	return items, nil
 }
 
-func (s *Service) scan(ctx context.Context, v Server, access serverAccess, previous map[string]matched, forceRematch bool) (map[string]matched, error) {
-	items, err := s.scanItems(ctx, v, access, len(previous))
+func (s *Service) scan(ctx context.Context, v Server, access serverAccess, previous map[string]matched, forceRematch bool, contacted func() error) (map[string]matched, error) {
+	items, err := s.scanItems(ctx, v, access, len(previous), contacted)
 	if errors.Is(err, errInventoryChanged) {
-		items, err = s.scanItems(ctx, v, access, len(previous))
+		items, err = s.scanItems(ctx, v, access, len(previous), contacted)
 	}
 	if err != nil {
 		return nil, err

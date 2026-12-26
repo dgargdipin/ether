@@ -17,7 +17,7 @@ import {
 import { SubtabNav } from "../../../components/layout";
 import { Drawer } from "../../../components/Drawer";
 import { ToolbarPicker } from "../../../components/ToolbarPicker";
-import { Segmented } from "../../../components/fields";
+import { NumberInput, Segmented } from "../../../components/fields";
 import { t, tn } from "../../../i18n";
 import {
   apiFetch,
@@ -1294,24 +1294,16 @@ function AssetDrawer({
               <h3 className="text-sm font-medium text-fg">{t("Save a clip")}</h3>
               <label className="block">
                 {t("Start (seconds)")}
-                <Input
-                  type="number"
-                  min={0}
-                  max={end}
-                  step={0.1}
-                  value={start}
-                  onChange={(e) => setStart(Number(e.target.value))}
-                />
+                <NumberInput min={0} max={end} step={0.1} value={start} onChange={setStart} />
               </label>
               <label className="block">
                 {t("End (seconds)")}
-                <Input
-                  type="number"
+                <NumberInput
                   min={start}
                   max={(a.durationMs ?? 0) / 1000}
                   step={0.1}
                   value={end}
-                  onChange={(e) => setEnd(Number(e.target.value))}
+                  onChange={setEnd}
                 />
               </label>
               <Button

@@ -167,7 +167,7 @@ func TestMissingFilterName(t *testing.T) {
 func TestProbeFeaturesDegradesWhenFiltersUnreadable(t *testing.T) {
 	fr := newFakeRunner()
 	fr.filters = "Filters:\n"
-	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true)
+	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestProbeFeaturesDetectsInputThreadQueue(t *testing.T) {
 			}
 			return errors.New("thread_queue_size is only an output option")
 		}
-		f, err := probeFeatures(t.Context(), fr, "ffmpeg", true)
+		f, err := probeFeatures(t.Context(), fr, "ffmpeg", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,7 +220,7 @@ func TestProbeFeaturesRetriesFilterRead(t *testing.T) {
 		}
 		return errUnhandled
 	}
-	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true)
+	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}

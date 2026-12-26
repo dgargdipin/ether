@@ -117,12 +117,12 @@ func TestFrontDoorDedicatedConsoleListenerAndMainDisable(t *testing.T) {
 
 	// Open both gates with realistic consoleMux and main mux gated on f.consoleOnMain.
 	consoleMux := http.NewServeMux()
-	consoleAdmin := lanOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	consoleAdmin := lanOnly(f.log, f.lanRefusals, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("console-ok"))
 	}), trustedProxies, remoteFn)
 	consoleMux.Handle("/ether/", consoleAdmin)
-	consoleRedirect := lanOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	consoleRedirect := lanOnly(f.log, f.lanRefusals, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ether/", http.StatusFound)
 	}), trustedProxies, remoteFn)
 	consoleMux.Handle("/ether", consoleRedirect)

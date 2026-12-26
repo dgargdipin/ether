@@ -83,8 +83,8 @@ func BedtimeStatus(u *core.User, b *core.Bedtime, now time.Time) core.BedtimeSta
 			return out
 		}
 	}
-	start, _ := bedtimeClock(b.Time)
-	weekend := start
+	weekday, _ := bedtimeClock(b.Time)
+	weekend := weekday
 	if b.WeekendTime != "" {
 		weekend, _ = bedtimeClock(b.WeekendTime)
 	}
@@ -106,14 +106,20 @@ func BedtimeStatus(u *core.User, b *core.Bedtime, now time.Time) core.BedtimeSta
 		if !enabled {
 			continue
 		}
-		start := start
+		start := weekday
+		startDate := date
 		if core.WeekendNightOf(date.Weekday(), b.Weekend) {
 			start = weekend
+			// A later weekend bedtime before the usual wake time belongs
+			// to the morning after this scheduled night.
+			if b.WeekendTime != "" && weekday > end && weekend < end {
+				startDate = date.AddDate(0, 0, 1)
+			}
 		}
-		from := bedtimeInstant(date, start, loc)
-		wakeDate := date
+		from := bedtimeInstant(startDate, start, loc)
+		wakeDate := startDate
 		if end <= start {
-			wakeDate = date.AddDate(0, 0, 1)
+			wakeDate = startDate.AddDate(0, 0, 1)
 		}
 		until := bedtimeInstant(wakeDate, end, loc)
 		if !now.Before(from) && now.Before(until) {

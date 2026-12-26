@@ -105,7 +105,7 @@ func (c *Catalog) BrowseBarsChanged(ctx, lifetime context.Context, prev, next co
 		}
 	}
 	if !stricter(before.Popularity, after.Popularity) && !stricter(float64(before.Votes), float64(after.Votes)) {
-		_, err := c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=?`, retierMeta)
+		_, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=?`, retierMeta)
 		return err
 	}
 	raw, err := json.Marshal(retierCheckpoint{RequestedAt: requested, Bars: after})
@@ -151,13 +151,7 @@ func (c *Catalog) startRetierLocked(ctx context.Context) {
 }
 
 func (c *Catalog) runRetier(ctx context.Context) error {
-	unlock, err := store.SessionLock(ctx, c.db, retierMeta)
-	if err != nil {
-		return err
-	}
-	if unlock != nil {
-		defer unlock()
-	}
+	ctx = store.WithBackgroundDB(ctx)
 	// Finish any sync that could have buffered admissions under the old
 	// bars before the owner saved. New syncs read the current config.
 	syncUnlock, err := store.SessionLock(ctx, c.db, "catalog-sync")
@@ -166,6 +160,13 @@ func (c *Catalog) runRetier(ctx context.Context) error {
 	}
 	if syncUnlock != nil {
 		syncUnlock()
+	}
+	unlock, err := store.SessionLock(ctx, c.db, retierMeta)
+	if err != nil {
+		return err
+	}
+	if unlock != nil {
+		defer unlock()
 	}
 	for c.syncing.Load() {
 		if !sleepCtx(ctx, time.Second) {
@@ -176,7 +177,7 @@ func (c *Catalog) runRetier(ctx context.Context) error {
 	var tables map[string]bool
 	for {
 		var raw string
-		err := c.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, retierMeta).Scan(&raw)
+		err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, retierMeta).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -191,7 +192,7 @@ func (c *Catalog) runRetier(ctx context.Context) error {
 			return nil
 		}
 		if !p.Planned {
-			if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(key),0)
+			if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(key),0)
 FROM catalog_titles WHERE type IN ('movie','show') AND browsable=1`).Scan(&p.Total, &p.LastKey); err != nil {
 				return err
 			}
@@ -200,7 +201,7 @@ FROM catalog_titles WHERE type IN ('movie','show') AND browsable=1`).Scan(&p.Tot
 			if err != nil {
 				return err
 			}
-			if _, err := c.db.ExecContext(ctx, `UPDATE catalog_meta SET v=? WHERE k=? AND v=?`, string(next), retierMeta, raw); err != nil {
+			if _, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `UPDATE catalog_meta SET v=? WHERE k=? AND v=?`, string(next), retierMeta, raw); err != nil {
 				return err
 			}
 			continue
@@ -234,7 +235,7 @@ func (c *Catalog) retierBatch(ctx context.Context, raw string, p retierCheckpoin
 	if p.Bars != currentBrowseBars(c.config()) {
 		return nil
 	}
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

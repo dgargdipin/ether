@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	_ "github.com/braedonsaunders/ether/internal/auth"
 	_ "github.com/braedonsaunders/ether/internal/favorites"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -28,6 +29,19 @@ func TestEpochWritersAndRollback(t *testing.T) {
 			t.Fatalf("generation %d -> %d: %v", before, after, err)
 		}
 		before = after
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at) VALUES(7,'title','same',0)`); err != nil {
+		t.Fatal(err)
+	}
+	before, err = Read(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE favorites_items SET added_at=added_at WHERE viewer_id=7`); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckReadSnapshot(ctx, db, before, 0, false); err != nil {
+		t.Fatalf("unchanged favorite invalidated a read: %v", err)
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -69,11 +83,11 @@ func TestExistingStateMigration(t *testing.T) {
 	}
 	if store.DialectOf(db) == store.Postgres {
 		// CASCADE also drops the row triggers later migrations add.
-		if _, err := db.Exec(`DROP FUNCTION viewer_policy_bump() CASCADE`); err != nil {
+		if _, err := db.Exec(`DROP FUNCTION viewer_policy_bump() CASCADE; TRUNCATE viewer_policy_pending`); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec(`DROP TABLE viewer_policy_epoch; DELETE FROM schema_migrations WHERE component='viewer_policy'`); err != nil {
+	if _, err := db.Exec(`DROP VIEW viewer_policy_generation; DROP TABLE viewer_policy_epoch; DELETE FROM schema_migrations WHERE component='viewer_policy'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Migrate(ctx, db); err != nil {
@@ -90,5 +104,25 @@ func TestExistingStateMigration(t *testing.T) {
 	after, err := Read(ctx, db)
 	if err != nil || after <= before {
 		t.Fatalf("migrated fence %d -> %d %v", before, after, err)
+	}
+}
+
+func TestMembershipCoordinationDoesNotChangeViewerPolicy(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	before, err := Read(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`UPDATE auth_membership_epoch SET epoch=epoch WHERE id=1`,
+		`UPDATE auth_membership_epoch SET epoch=epoch+1 WHERE id=1`,
+	} {
+		if _, err := db.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := CheckReadSnapshot(ctx, db, before, 0, false); err != nil {
+		t.Fatalf("sign-in bookkeeping invalidated a read: %v", err)
 	}
 }

@@ -64,7 +64,7 @@ func TestInvalidateRetiresAcceptedReceipt(t *testing.T) {
 	}
 }
 
-func TestDelegationReceiptExpiresWithRow(t *testing.T) {
+func TestDelegationReceiptRevokedWithViewerSessions(t *testing.T) {
 	s, _, c := setup(t)
 	ctx := context.Background()
 	owner, err := s.Authenticate(ctx, "server-token")
@@ -82,14 +82,14 @@ func TestDelegationReceiptExpiresWithRow(t *testing.T) {
 	if err := s.ReceiptCurrent(ctx, acc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM auth_delegations WHERE token_hash=?`, HashToken(token)); err != nil {
+	if _, err := s.RevokeViewerSessions(ctx, owner.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.Accept(ctx, token); !errors.Is(err, core.ErrUnauthorized) {
-		t.Fatalf("deleted delegation: %v", err)
+		t.Fatalf("revoked delegation: %v", err)
 	}
 	if err := s.ReceiptCurrent(ctx, acc); err == nil {
-		t.Fatal("deleted delegation receipt still current")
+		t.Fatal("revoked delegation receipt still current")
 	}
 	c.add(time.Minute)
 }

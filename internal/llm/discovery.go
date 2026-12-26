@@ -16,6 +16,16 @@ import (
 // falls back to ordinary search on every disabled/failed/unresolvable path.
 // Plex still applies its mandatory visibility guard to the returned titles.
 func (s *Service) NaturalSearch(ctx context.Context, u *core.User, query string, limit int) ([]core.Title, error) {
+	return s.naturalSearch(ctx, u, query, limit, true)
+}
+
+// NaturalSearchSuggestions returns the discovery cache's answer. The search
+// coordinator already owns the keyword fallback.
+func (s *Service) NaturalSearchSuggestions(ctx context.Context, u *core.User, query string, limit int) ([]core.Title, error) {
+	return s.naturalSearch(ctx, u, query, limit, false)
+}
+
+func (s *Service) naturalSearch(ctx context.Context, u *core.User, query string, limit int, fallback bool) ([]core.Title, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -25,7 +35,7 @@ func (s *Service) NaturalSearch(ctx context.Context, u *core.User, query string,
 		query = textclip.Bytes(query, 1000)
 	}
 	if !s.Enabled() {
-		if s == nil || s.catalog == nil {
+		if !fallback || s == nil || s.catalog == nil {
 			return nil, nil
 		}
 		titles, err := s.catalog.Search(ctx, query, nil, limit)
@@ -47,7 +57,7 @@ func (s *Service) NaturalSearch(ctx context.Context, u *core.User, query string,
 	// Use cached suggestions immediately; a miss starts the existing bounded,
 	// deduplicated refresh and this request falls back to local search.
 	entry, e := s.readCache(ctx, key, "", false, compute)
-	if e != nil || len(entry.titles) == 0 {
+	if (e != nil || len(entry.titles) == 0) && fallback {
 		titles, err := s.catalog.Search(ctx, query, nil, limit)
 		return discoverySafe(u, titles), err
 	}

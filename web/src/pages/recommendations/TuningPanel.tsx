@@ -105,7 +105,7 @@ export function TuningPanel({
     <div className="space-y-5">
       {dials ? (
         <section aria-label={t("How {page} picks", { page })} className="space-y-3">
-          <div className="flex items-end justify-between gap-2">
+          <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-wider text-fg-subtle">
                 {t("How {page} picks", { page })}
@@ -123,7 +123,7 @@ export function TuningPanel({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-7 px-2 text-xs"
+                className="h-7 px-2 text-xs max-md:h-10 max-md:px-3"
                 onClick={() => onChange(undefined)}
               >
                 <RotateCcw size={12} /> {t("Reset dials")}
@@ -166,7 +166,7 @@ function Dial({
         value.from === "override" ? "border-info/40" : "border-border",
       )}
     >
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="grid size-7 place-items-center rounded-lg bg-primary-subtle text-primary">
           {spec.icon}
         </span>
@@ -189,7 +189,7 @@ function Dial({
             aria-label={t("Reset {name}", { name: spec.name })}
             title={t("Reset")}
             onClick={() => onChange(undefined)}
-            className="text-fg-subtle hover:text-fg"
+            className="text-fg-subtle hover:text-fg max-md:inline-flex max-md:size-10 max-md:items-center max-md:justify-center"
           >
             <RotateCcw size={13} />
           </button>
@@ -211,7 +211,7 @@ function Dial({
           aria-label={spec.name}
           aria-valuetext={word(spec.words, value.v)}
           onChange={(e) => onChange(Number(e.currentTarget.value) / 100)}
-          className="relative z-10 h-5 w-full cursor-pointer appearance-none bg-transparent [&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-primary [&::-moz-range-thumb]:bg-surface [&::-webkit-slider-thumb]:size-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-primary [&::-webkit-slider-thumb]:bg-surface [&::-webkit-slider-thumb]:shadow"
+          className="relative z-10 h-5 w-full cursor-pointer appearance-none max-md:h-10 bg-transparent [&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-primary [&::-moz-range-thumb]:bg-surface [&::-webkit-slider-thumb]:size-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-primary [&::-webkit-slider-thumb]:bg-surface [&::-webkit-slider-thumb]:shadow"
         />
       </div>
       <div className="mt-1 flex justify-between text-[11px] text-fg-subtle">
@@ -317,7 +317,7 @@ function LearningCard() {
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: "good" | "bad" }) {
   return (
-    <div className="rounded-lg bg-bg-subtle px-2 py-1.5">
+    <div className="min-w-0 rounded-lg bg-bg-subtle px-2 py-1.5">
       <p
         className={cn(
           "text-base font-semibold tabular-nums",
@@ -326,7 +326,7 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: "go
       >
         {value}
       </p>
-      <p className="text-[10.5px] uppercase tracking-wider text-fg-subtle">{label}</p>
+      <p className="break-words text-[10.5px] uppercase tracking-wider text-fg-subtle">{label}</p>
     </div>
   );
 }

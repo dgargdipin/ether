@@ -65,5 +65,5 @@ func validationContext(ctx context.Context, cands []candidate) (context.Context,
 			return context.WithCancel(ctx)
 		}
 	}
-	return context.WithTimeout(ctx, validationBudget)
+	return core.WithLocalStartupTimeout(ctx, validationBudget, nil)
 }

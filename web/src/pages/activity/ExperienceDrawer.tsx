@@ -329,7 +329,7 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
         </div>
         <Link
           to={`/activity/history?play=${encodeURIComponent(p.id)}`}
-          className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-primary hover:underline"
+          className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-primary hover:underline max-md:min-h-10"
         >
           {t("In History")} <ArrowUpRight size={12} />
         </Link>

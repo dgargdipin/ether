@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/remote"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // FieldError is one validation problem, addressed by dotted field path.
@@ -270,6 +271,8 @@ func (v *validator) checkSubtitles(cfg config.Config) {
 	openSubtitles := false
 	subdl := false
 	subsource := false
+	napisy24 := false
+	napiprojekt := false
 	for i, provider := range cfg.Subtitles.Providers {
 		field := fmt.Sprintf("subtitles.providers[%d]", i)
 		if strings.TrimSpace(provider.ID) == "" || ids[provider.ID] {
@@ -292,6 +295,16 @@ func (v *validator) checkSubtitles(cfg config.Config) {
 				v.add(field+".kind", "SubSource can only appear once")
 			}
 			subsource = true
+		case config.SubtitleProviderNapisy24:
+			if napisy24 {
+				v.add(field+".kind", "Napisy24 can only appear once")
+			}
+			napisy24 = true
+		case config.SubtitleProviderNapiProjekt:
+			if napiprojekt {
+				v.add(field+".kind", "NapiProjekt can only appear once")
+			}
+			napiprojekt = true
 		default:
 			if !strings.HasPrefix(provider.Kind, "plugin:") || !strings.HasSuffix(provider.Kind, "/subtitles") || provider.ID != provider.Kind {
 				v.add(field+".kind", "unknown subtitle provider")
@@ -301,10 +314,15 @@ func (v *validator) checkSubtitles(cfg config.Config) {
 }
 
 func (v *validator) checkLiveTV(cfg config.Config) {
-	if cfg.LiveTV.HealthSweepMinutes < -1 || cfg.LiveTV.HealthSweepMinutes > 1440 {
-		v.add("liveTV.healthSweepMinutes", "must be between -1 and 1440")
-	}
 	v.httpURL("liveTV.logoIndexUrl", cfg.LiveTV.LogoIndexURL, false)
+	if len(cfg.LiveTV.LogoHosts) > 16 {
+		v.add("liveTV.logoHosts", "at most 16 hosts")
+	}
+	for _, host := range cfg.LiveTV.LogoHosts {
+		if _, ok := safefetch.NormalizeTrustedHost(host); !ok {
+			v.add("liveTV.logoHosts", "%q must be a host or host:port, without a scheme or path", host)
+		}
+	}
 	if !config.ValidLiveLatencyProfile(cfg.LiveTV.LatencyProfile) {
 		v.add("liveTV.latencyProfile", "must be auto, low or stable")
 	}
@@ -391,6 +409,13 @@ func (v *validator) checkServer(cfg config.Config) {
 	if cfg.Server.DisableConsoleOnMainPort && cfg.Server.ConsolePort == 0 {
 		v.add("server.disableConsoleOnMainPort", "requires a dedicated console port")
 	}
+	v.port("server.privatePort", cfg.Server.PrivatePort, true)
+	if cfg.Server.PrivatePort > 0 && cfg.Server.PrivatePort == cfg.Server.Port {
+		v.add("server.privatePort", "must be different from the main server port")
+	}
+	if cfg.Server.PrivatePort > 0 && cfg.Server.ConsolePort > 0 && cfg.Server.PrivatePort == cfg.Server.ConsolePort {
+		v.add("server.privatePort", "must be different from the console port")
+	}
 	if _, err := frameOrigins(cfg.Server.WebFrameOrigins); err != nil {
 		v.add("server.webFrameOrigins", "%s", err)
 	}
@@ -415,7 +440,8 @@ func (v *validator) checkServer(cfg config.Config) {
 	if strings.TrimSpace(cfg.Server.FriendlyName) == "" {
 		v.add("server.friendlyName", "is required")
 	}
-	if cfg.Server.LogLevel != "" {
+	// The environment accepts slog's level offsets as well as the four console choices.
+	if envLevel, locked := config.EnvLogLevel(); cfg.Server.LogLevel != "" && (!locked || cfg.Server.LogLevel != strings.ToLower(envLevel.String())) {
 		v.oneOf("server.logLevel", cfg.Server.LogLevel, "debug", "info", "warn", "error")
 	}
 	if cfg.Server.DefaultStreamLimit < 0 {
@@ -601,7 +627,7 @@ func (v *validator) checkDebrid(cfg config.Config) {
 }
 
 func (v *validator) checkCache(cfg config.Config) {
-	v.cache("cache", cfg.Cache)
+	v.cache("cache", cfg.EffectiveCache())
 }
 
 func (v *validator) checkCatalog(cfg config.Config) {
@@ -617,10 +643,8 @@ func (v *validator) checkResolver(cfg config.Config) {
 	if cfg.Resolver.HealthSamples < 0 {
 		v.add("resolver.healthSamples", "must be >= 0")
 	}
-	switch cfg.Resolver.SourcePreference {
-	case "", "auto", "usenet", "debrid":
-	default:
-		v.add("resolver.sourcePreference", `must be "auto", "usenet" or "debrid"`)
+	if !config.ValidSourcePreference(cfg.Resolver.SourcePreference) {
+		v.add("resolver.sourcePreference", `must be "auto", "usenet", "debrid" or "iptv"`)
 	}
 	if cfg.Resolver.SourceAlwaysFirst && cfg.Resolver.SourcePreference != "usenet" && cfg.Resolver.SourcePreference != "debrid" {
 		v.add("resolver.sourceAlwaysFirst", `needs sourcePreference "usenet" or "debrid"`)
@@ -778,8 +802,8 @@ func (v *validator) checkTranscode(cfg config.Config) {
 	if n := cfg.Transcode.PauseReleaseMinutes; n < 0 || n > 1440 {
 		v.add("transcode.pauseReleaseMinutes", "must be between 0 and 1440")
 	}
-	if cfg.Transcode.MaxTranscodes < 0 {
-		v.add("transcode.maxTranscodes", "must be >= 0")
+	if cfg.Transcode.MaxTranscodes < config.AutomaticTranscodes {
+		v.add("transcode.maxTranscodes", "must be -1 for automatic, 0 for no limit, or a number")
 	}
 }
 
@@ -841,6 +865,9 @@ func (v *validator) checkTranscodeLimits(cfg config.Config) {
 }
 
 func (v *validator) checkLLM(cfg config.Config) {
+	if n := cfg.LLM.AnswerTokens; n != 0 && n < config.MinAnswerTokens {
+		v.add("llm.answerTokens", "must be empty for no limit, or at least %d", config.MinAnswerTokens)
+	}
 	if p, ok := config.LookupLLMProvider(cfg.LLM.Provider); !ok {
 		v.add("llm.provider", "is not a supported provider")
 	} else {
@@ -931,7 +958,7 @@ func (v *validator) cache(section string, c config.Cache) {
 	if c.Storage != "" && c.Storage != "local" && c.Storage != "shared" {
 		v.add(section+".storage", "must be local or shared")
 	}
-	if c.Storage == "shared" && (!filepath.IsAbs(c.Dir) || strings.Contains(c.Dir, "://")) {
+	if c.Storage == "shared" && strings.TrimSpace(c.NASShare) == "" && (!filepath.IsAbs(c.Dir) || strings.Contains(c.Dir, "://")) {
 		v.add(section+".dir", "use an absolute path to an already mounted NAS directory")
 	}
 
@@ -959,8 +986,14 @@ func (v *validator) cache(section string, c config.Cache) {
 	if m := c.PlaybackReadAheadMinutes; m != nil && (*m < 0 || *m > config.MaxPlaybackReadAheadMinutes) {
 		v.add(section+".playbackReadAheadMinutes", "must be between 0 and %d minutes", config.MaxPlaybackReadAheadMinutes)
 	}
-	if s := c.PreloadHouseholdScope; s != "" && s != "home" && s != "all" {
-		v.add(section+".preloadHouseholdScope", "must be home or all")
+	if s := c.PreloadHouseholdScope; s != "" && s != "home" && s != "all" && s != "viewers" {
+		v.add(section+".preloadHouseholdScope", "must be home, all or viewers")
+	}
+	if c.PreloadHouseholdScope == "viewers" && c.PreloadEnabled && len(c.PreloadHouseholdViewers) == 0 {
+		v.add(section+".preloadHouseholdViewers", "choose at least one viewer")
+	}
+	if len(c.PreloadHouseholdViewers) > 64 {
+		v.add(section+".preloadHouseholdViewers", "choose at most 64 viewers")
 	}
 	if n := c.PreloadEpisodesAhead; n < 0 || n > 24 {
 		v.add(section+".preloadEpisodesAhead", "must be between 0 and 24 (0 uses 3)")
@@ -1006,7 +1039,7 @@ func (v *validator) cache(section string, c config.Cache) {
 	if c.InProgressPinMaxAge.D() < 0 {
 		v.add(section+".inProgressPinMaxAge", "must not be negative")
 	}
-	if strings.TrimSpace(c.Dir) == "" {
+	if strings.TrimSpace(c.Dir) == "" && (c.Storage == "local" || strings.TrimSpace(c.NASShare) == "") {
 		v.add(section+".dir", "is required")
 	}
 	if c.MemoryBytes < 0 {

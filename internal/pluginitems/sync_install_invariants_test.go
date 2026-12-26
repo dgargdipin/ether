@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func musicAlbumDecl() plugins.MediaKindMeta {
@@ -317,7 +318,7 @@ func TestExtractGenresExcludesPeopleAndNonGenreFacets(t *testing.T) {
 // TestArtistStringsFieldIndexedAsPeople verifies that music plugins declaring
 // artists as type:"strings" (e.g. Deezer Music) still index synthetic person IDs
 // for FacetPeople, PersonByID, Browse(PersonID), and Project(Title.Cast), and
-// self-heal pre-existing rows whose v_int was 0.
+// migrates pre-existing rows whose v_int was 0.
 func TestArtistStringsFieldIndexedAsPeople(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestService(t, Options{})
@@ -380,20 +381,16 @@ func TestArtistStringsFieldIndexedAsPeople(t *testing.T) {
 		t.Fatalf("Browse(PersonID) = %+v, err=%v", bPage, err)
 	}
 
-	// Simulate a pre-upgrade DB row with v_int = 0 and verify UpsertKind self-heals via background reindex.
+	// The registered migration repairs a legacy artist row without waiting
+	// for plugin registration or service startup.
 	if _, err := s.db.ExecContext(ctx, `UPDATE plugin_item_fields SET v_int = 0 WHERE field = 'artists'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpsertKind(ctx, "deezer.music", 33, decl, false); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component=?`, pluginProjectionRepair); err != nil {
 		t.Fatal(err)
 	}
-	// Wait for the background chunked reindex triggered by UpsertKind to finish.
-	for i := 0; i < 200; i++ {
-		var gotInt int64
-		if err := s.db.QueryRowContext(ctx, `SELECT v_int FROM plugin_item_fields WHERE field = 'artists' LIMIT 1`).Scan(&gotInt); err == nil && gotInt == wantPID {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := store.Migrate(ctx, s.db); err != nil {
+		t.Fatal(err)
 	}
 	var gotInt int64
 	if err := s.db.QueryRowContext(ctx, `SELECT v_int FROM plugin_item_fields WHERE field = 'artists' LIMIT 1`).Scan(&gotInt); err != nil {

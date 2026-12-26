@@ -7,7 +7,39 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
+
+type searchLeafFactsKey struct{}
+
+// PrepareSearchLeafFacts batches the raw facts used by the search renderer's
+// canonical leaf-count fallback. The ordinary child readers still decide
+// layout, ownership, airing and visibility.
+func (c *Catalog) PrepareSearchLeafFacts(ctx context.Context, shows []core.RatingKey) context.Context {
+	shows = uniqueRatingKeys(slices.DeleteFunc(slices.Clone(shows), func(key core.RatingKey) bool {
+		return key.Kind() != core.KindShow || key.Allocated()
+	}))
+	if len(shows) < 2 {
+		return ctx
+	}
+	ctx = context.WithValue(reqmemo.WithPageSnapshot(ctx), searchLeafFactsKey{}, true)
+	if c.canProjectAlternateOrders() {
+		// The order batch already reads owner-ordered library membership for
+		// shows without an override. Point readers reuse those membership
+		// facts under the same filter and resolve their own order provenance.
+		_, _ = c.readShowOrders(ctx, shows)
+	}
+	keys := make([]any, 0, len(shows))
+	through := make(map[core.RatingKey]int, len(shows))
+	// Packed episodes support seasons 0–999. A legacy row with coordinates
+	// beyond that window can still trigger the ordinary wider read.
+	for _, show := range shows {
+		keys = append(keys, int64(show))
+		through[show] = 999
+	}
+	_ = c.loadSeriesIdentities(ctx, keys, through, make(map[core.RatingKey]*seriesIdentity, len(shows)))
+	return ctx
+}
 
 // policyFacts is what deciding a title with f reads beyond its row: the
 // facts f's rules read, and home-release dates when the release gate waits

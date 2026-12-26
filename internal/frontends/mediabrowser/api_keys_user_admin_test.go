@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -304,6 +305,10 @@ func mountAdminTestInstance(t *testing.T, protocol frontend.Protocol, logBuf *by
 		Log:         logger,
 		Now:         func() time.Time { return now },
 		Config:      func() frontend.Settings { return frontend.Settings{"publicViewerPicker": true} },
+		ViewerCapabilities: func(context.Context, *frontend.Viewer, frontend.Device, netip.Addr) (frontend.ViewerCapabilities, error) {
+			canPlayRemote := true
+			return frontend.ViewerCapabilities{CanPlayRemote: &canPlayRemote}, nil
+		},
 	}
 	var (
 		inst frontend.Instance
@@ -755,5 +760,114 @@ func TestUserAdminSecurityRefusals(t *testing.T) {
 		if w := call("member-grant", tc.method, tc.path, tc.body); w.Code != http.StatusForbidden {
 			t.Fatalf("member %s %s: got %d, want 403", tc.method, tc.path, w.Code)
 		}
+	}
+}
+
+func TestUserPolicyRejectsUnappliedRestrictions(t *testing.T) {
+	for _, protocol := range []string{"jellyfin", "emby"} {
+		t.Run(protocol, func(t *testing.T) {
+			inst, _, viewers := mountAdminTestInstance(t, frontend.Protocol(protocol), nil, nil)
+			memberGUID, _ := ids.GUID(ids.User, 2)
+			for _, body := range []string{
+				`{"MaxParentalRating":10,"IsHidden":true}`,
+				`{"BlockedTags":["explicit"],"IsHidden":true}`,
+				`{"EnableRemoteAccess":false,"IsHidden":true}`,
+				`{"EnableAllFolders":false,"EnabledFolders":[],"IsHidden":true}`,
+				`{"EnableAllFolders":false,"IsHidden":true}`,
+			} {
+				r := httptest.NewRequest(http.MethodPost, "/Users/"+memberGUID+"/Policy", strings.NewReader(body))
+				r.Header.Set("X-Emby-Token", "owner-grant")
+				w := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(w, r)
+				if w.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("%s: got %d, want 422: %s", body, w.Code, w.Body.String())
+				}
+				viewer, err := viewers.GetViewer(t.Context(), 2)
+				if err != nil || viewer.User.Hidden {
+					t.Fatalf("%s partially applied: %+v, %v", body, viewer, err)
+				}
+			}
+		})
+	}
+}
+
+type managedLiveTVFake struct {
+	frontendtest.LiveTV
+	pages [][]int64
+}
+
+func (f *managedLiveTVFake) VisibleToMany(_ context.Context, viewers []*frontend.Viewer) map[int64]bool {
+	ids := make([]int64, 0, len(viewers))
+	visible := make(map[int64]bool, len(viewers))
+	for _, viewer := range viewers {
+		ids = append(ids, viewer.ID)
+		visible[viewer.ID] = viewer.IsOwner
+	}
+	f.pages = append(f.pages, ids)
+	return visible
+}
+
+func TestManagedUserRoutesBatchLiveTVVisibility(t *testing.T) {
+	for _, protocol := range []frontend.Protocol{"jellyfin", "emby"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			owner := &frontend.Viewer{ID: 1, Username: "owner", IsOwner: true}
+			member := &frontend.Viewer{ID: 2, Username: "member"}
+			live := &managedLiveTVFake{}
+			live.VisibleToFunc = func(context.Context, *frontend.User) bool {
+				t.Error("managed list read visibility per viewer")
+				return false
+			}
+			inst, err := mount(t.Context(), frontend.Host{
+				Identity:    &memAPIKeyIdentity{owner: owner, member: member},
+				ViewerAdmin: newMemViewerAdmin(owner, member, nil),
+				LiveTV:      live,
+			}, "managed-live-tv", protocol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = inst.Close(context.Background()) })
+			call := func(path, token string) *httptest.ResponseRecorder {
+				t.Helper()
+				r := httptest.NewRequest("GET", path, nil)
+				r.Header.Set("X-Emby-Token", token)
+				w := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(w, r)
+				return w
+			}
+			type listedUser struct {
+				ID     string
+				Policy struct{ EnableLiveTvAccess bool }
+			}
+			checkUser := func(u listedUser) int64 {
+				t.Helper()
+				id, err := ids.ParseGUID(ids.User, u.ID)
+				if err != nil || u.Policy.EnableLiveTvAccess != (id == owner.ID) {
+					t.Fatalf("incorrect visibility for %s: %+v (%v)", u.ID, u.Policy, err)
+				}
+				return id
+			}
+			if w := call("/Users/Query", "member-grant"); w.Code != http.StatusForbidden || len(live.pages) != 0 {
+				t.Fatalf("non-owner reached the availability batch: %d, %v", w.Code, live.pages)
+			}
+			var users []listedUser
+			w := call("/Users", "owner-grant")
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &users) != nil || len(users) != 2 || len(live.pages) != 1 || len(live.pages[0]) != 2 {
+				t.Fatalf("list did not batch both viewers: %d %s, %v", w.Code, w.Body.String(), live.pages)
+			}
+			for _, u := range users {
+				checkUser(u)
+			}
+			var page struct {
+				Items            []listedUser
+				TotalRecordCount int
+			}
+			w = call("/Users/Query?Limit=1", "owner-grant")
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.TotalRecordCount != 2 || len(page.Items) != 1 || len(live.pages) != 2 || len(live.pages[1]) != 1 {
+				t.Fatalf("query did not batch only the page: %d %s, %v", w.Code, w.Body.String(), live.pages)
+			}
+			if id := checkUser(page.Items[0]); id != live.pages[1][0] {
+				t.Fatalf("batch checked viewer %d, returned viewer %d", live.pages[1][0], id)
+			}
+		})
 	}
 }

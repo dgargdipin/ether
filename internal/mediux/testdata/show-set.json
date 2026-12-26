@@ -1,0 +1,82 @@
+{
+  "data": {
+    "kind": "showSet",
+    "id": 31718,
+    "title": "One Piece (1999) Full Set w/ Title Cards (TMDb Season Order & Naming) [Wiki Arc Ordering] Set",
+    "creator": {
+      "id": "47a4f044-d876-49ec-a2b9-aef447bba933",
+      "username": "cloudburst"
+    },
+    "language": "en",
+    "group": {
+      "kind": "boxset",
+      "id": 1269
+    },
+    "downloadCount": 78620,
+    "downloadAverage": 64,
+    "createdAt": "2025-04-01T09:34:42.000Z",
+    "updatedAt": "2026-09-27T09:36:43.000Z",
+    "show": {
+      "id": 37854,
+      "title": "One Piece",
+      "year": 1999,
+      "poster": {
+        "id": "b1fbe7b1-e8b5-4bc9-878a-499eee845a3e",
+        "extension": "jpg",
+        "language": "en",
+        "width": 2000,
+        "height": 3000,
+        "fileSize": 1812568,
+        "createdAt": "2025-04-10T07:58:43.000Z",
+        "updatedAt": "2025-04-14T04:52:36.000Z"
+      },
+      "backdrop": {
+        "id": "799e49a1-d717-48e5-9db5-ec6b608a7cf5",
+        "extension": "jpg",
+        "language": "en",
+        "width": 3840,
+        "height": 2160,
+        "fileSize": 835280,
+        "createdAt": "2025-04-10T07:43:10.000Z",
+        "updatedAt": "2025-04-21T06:39:55.000Z"
+      },
+      "logo": null,
+      "squareArt": null,
+      "thumb": null,
+      "seasons": [
+        {
+          "id": 49191,
+          "seasonNumber": 0,
+          "poster": {
+            "id": "7e4b7e60-25a7-4953-a5fc-6dcd12137fdc",
+            "extension": "png",
+            "language": "en",
+            "width": 2000,
+            "height": 3000,
+            "fileSize": 8722602,
+            "createdAt": "2025-04-10T07:43:07.000Z",
+            "updatedAt": "2025-04-22T11:44:38.000Z"
+          },
+          "backdrop": null,
+          "episodes": [
+            {
+              "id": 852733,
+              "episodeNumber": 1,
+              "title": "Contingency Plan. Complete Summary One Piece",
+              "titlecard": {
+                "id": "0b397cb8-8b89-4892-a8d8-13faf4d18957",
+                "extension": "jpg",
+                "language": "en",
+                "width": 1920,
+                "height": 1080,
+                "fileSize": 1349158,
+                "createdAt": "2025-05-17T10:36:34.000Z",
+                "updatedAt": "2025-05-17T10:36:35.000Z"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

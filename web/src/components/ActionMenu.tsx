@@ -6,7 +6,14 @@ import {
   type ContextMenuEntry,
 } from "@braedonsaunders/appkit-ui";
 import { MoreHorizontal } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type MouseEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { useAnchoredPanel } from "./AnchoredPanel";
 import { t } from "../i18n";
@@ -23,6 +30,7 @@ export function ActionMenu({
   card = false,
   disabled,
   footer,
+  triggerRef,
 }: {
   items: ContextMenuEntry[];
   label?: string;
@@ -35,9 +43,11 @@ export function ActionMenu({
   card?: boolean;
   disabled?: boolean;
   footer?: ReactNode;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const menu = useContextMenu();
-  const trigger = useRef<HTMLButtonElement>(null);
+  const ownTrigger = useRef<HTMLButtonElement>(null);
+  const trigger = triggerRef ?? ownTrigger;
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const style = useAnchoredPanel(trigger, open, 260, 440);
@@ -63,22 +73,30 @@ export function ActionMenu({
     };
     container?.addEventListener("contextmenu", openFromCard);
     return () => container?.removeEventListener("contextmenu", openFromCard);
-  }, [card, openAt]);
+  }, [card, openAt, trigger]);
   useEffect(() => {
     if (!open) return;
     panel.current
       ?.querySelector<HTMLButtonElement>("button:not([disabled])")
       ?.focus({ preventScroll: true });
     const closeOutside = (event: PointerEvent) => {
-      if (
-        !panel.current?.contains(event.target as Node) &&
-        !trigger.current?.contains(event.target as Node)
-      )
+      const node = event.target instanceof Node ? event.target : null;
+      if (node && (panel.current?.contains(node) || trigger.current?.contains(node))) return;
+      setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
         setOpen(false);
+        trigger.current?.focus();
+      }
     };
     document.addEventListener("pointerdown", closeOutside);
-    return () => document.removeEventListener("pointerdown", closeOutside);
-  }, [open, Boolean(style)]);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open, Boolean(style), trigger]);
   return (
     <>
       <Button
@@ -90,7 +108,11 @@ export function ActionMenu({
         aria-label={children ? undefined : label}
         aria-haspopup="menu"
         aria-expanded={open || menu.open}
-        className={className ?? (size === "icon" ? "size-8" : undefined)}
+        className={cn(
+          className ?? (size === "icon" ? "size-8" : undefined),
+          "max-md:min-h-10",
+          size === "icon" && "max-md:min-w-10",
+        )}
         onClick={(e: MouseEvent<HTMLButtonElement>) => {
           e.stopPropagation();
           if (scrollable) {
@@ -110,7 +132,7 @@ export function ActionMenu({
             style={style}
             role="menu"
             data-ui-overlay
-            className="z-[70] overflow-y-auto rounded-md border border-border bg-elevated p-1 shadow-lg"
+            className="z-[70] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-border bg-elevated p-1 shadow-lg"
             onKeyDown={(event) => {
               if (event.key === "Tab" || event.key === "Escape") {
                 setOpen(false);
@@ -146,7 +168,7 @@ export function ActionMenu({
                   role="menuitem"
                   disabled={item.disabled}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded px-2 py-1.5 text-start text-sm hover:bg-surface-hover focus-visible:bg-surface-hover disabled:opacity-50",
+                    "flex min-h-10 w-full items-center gap-2 rounded px-2 py-1.5 text-start text-sm hover:bg-surface-hover focus-visible:bg-surface-hover disabled:opacity-50 md:min-h-0",
                     item.danger && "text-danger",
                   )}
                   onClick={() => {

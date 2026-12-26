@@ -36,12 +36,15 @@ func priorVotes(t core.MediaType) float64 {
 // weightedRating is the Bayesian (IMDb-style) rating:
 // (v·R + m·C) / (v + m), with m the type's base floor and C = 6.4.
 func weightedRating(t *core.Title) float64 {
+	return ratingWithPrior(t, priorVotes(t.Type))
+}
+
+func ratingWithPrior(t *core.Title, votes float64) float64 {
 	if t.Rating <= 0 {
 		return priorRating
 	}
 	v := float64(t.VoteCount)
-	m := priorVotes(t.Type)
-	return (v*t.Rating + m*priorRating) / (v + m)
+	return (v*t.Rating + votes*priorRating) / (v + votes)
 }
 
 // quality maps the weighted rating onto 0..1 (5.5 → 0, 8.5 → 1): an 8.2
@@ -123,21 +126,31 @@ func (b *builder) voteFloor(t core.MediaType) float64 {
 // Titles released in the last year need three times the votes: early
 // ratings come from fans and run high.
 func (b *builder) acclaimed(t *core.Title, frac, min float64) bool {
-	need := frac * b.voteFloor(t.Type)
+	return b.hasAcclaimedVotes(t, frac) && weightedRating(t) >= min
+}
+
+func (b *builder) hasAcclaimedVotes(t *core.Title, fraction float64) bool {
+	need := fraction * b.voteFloor(t.Type)
 	if !t.Released.IsZero() && b.now.Sub(t.Released) < 365*24*time.Hour {
 		need *= 3
 	}
-	return float64(t.VoteCount) >= need && weightedRating(t) >= min
+	return float64(t.VoteCount) >= need
 }
 
 // rankAcclaimed preserves the vote floors for titles with known vote counts.
 // Highly rated titles from sources without vote counts can fill a thin row,
 // after the titles with trustworthy ratings.
 func (b *builder) rankAcclaimed(src []core.Title, voteFraction, rating float64, minimum int, fitWeight, qualityWeight, popWeight float64) []candItem {
+	return b.rankAcclaimedWhere(src, rating, minimum, fitWeight, qualityWeight, popWeight, func(t *core.Title) bool {
+		return b.acclaimed(t, voteFraction, rating)
+	})
+}
+
+func (b *builder) rankAcclaimedWhere(src []core.Title, rating float64, minimum int, fitWeight, qualityWeight, popWeight float64, trustedRating func(*core.Title) bool) []candItem {
 	var trusted, uncounted []core.Title
 	for _, t := range src {
 		switch {
-		case b.acclaimed(&t, voteFraction, rating):
+		case trustedRating(&t):
 			trusted = append(trusted, t)
 		case t.VoteCount == 0 && t.Rating >= rating:
 			uncounted = append(uncounted, t)
@@ -212,13 +225,13 @@ func (b *builder) hydrate(items []core.Title, need func(*core.Title) bool) []cor
 			keys = append(keys, title.Key)
 		}
 	}
-	preloadTitles(b.ctx, b.e.catalog, keys)
+	preloadTitles(b.ctx, b.catalogue(), keys)
 	out := make([]core.Title, 0, len(items))
 	for _, t := range items {
 		if need(&t) && b.hydrateLeft > 0 && b.ctx.Err() == nil {
 			b.hydrateLeft--
 			ctx, cancel := context.WithTimeout(b.ctx, b.e.opts.SourceTimeout)
-			full, err := b.e.catalog.Get(ctx, t.Key)
+			full, err := b.catalogue().Get(ctx, t.Key)
 			cancel()
 			if err == nil && full != nil {
 				t = *full

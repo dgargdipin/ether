@@ -51,3 +51,23 @@ No AI model or LLM is ever used in an indexer request path — not for capabilit
 If you operate an indexer and have questions, see unexpected traffic from Ether, or would like to report a compatibility issue, please open an issue on GitHub:
 
 <https://github.com/braedonsaunders/ether/issues>
+
+### Per-release indexer names in aggregated feeds
+
+Ether reads Prowlarr's item-level `<prowlarrindexer id="7">NZBgeek</prowlarrindexer>`
+and NZBHydra2's `hydraIndexerName` Newznab attribute. NZBHydra2 identifies the
+origin by name. Ether ignores `hydraIndexerHost` and `hydraIndexerScore`.
+
+Other aggregated feeds can send both of these item-level Newznab attributes
+(or the same name/value entries in the JSON attribute list):
+
+```xml
+<newznab:attr name="indexer" value="NZBgeek" />
+<newznab:attr name="indexerid" value="7" />
+```
+
+Use a stable ID of up to 128 ASCII letters, digits, periods, underscores,
+hyphens or colons. Ether scopes the ID to the configured source and limits
+the display name to 80 characters. Releases without usable provenance show
+the configured source name. Only the owner's console displays the origin
+name. Requests, credentials, limits and scoring use the configured source.

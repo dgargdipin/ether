@@ -7,6 +7,7 @@ import {
   cn,
   confirmDialog,
   toast,
+  type ContextMenuEntry,
 } from "@braedonsaunders/appkit-ui";
 import {
   AlertTriangle,
@@ -29,11 +30,12 @@ import { useLocation } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { Field, NumberInput } from "../../components/fields";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
+import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { errorMessage } from "../../lib/api";
 import { flowsApi } from "../../lib/flowsApi";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 import { DescribeFlowDialog } from "./DescribeFlowDialog";
 import { NodeInspector } from "./NodeInspector";
 import { initialActionParams, pruneUnknownParams, validationFromError } from "./params";
@@ -480,6 +482,9 @@ export function FlowEditorDrawer({
     };
   }, [graph, toGraphCoords, touch, view.k]);
 
+  const isPhone = useMediaQuery("(max-width: 767px)");
+  const initialFitDone = useRef(false);
+
   const fitView = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas || graph.nodes.length === 0) return;
@@ -491,31 +496,51 @@ export function FlowEditorDrawer({
     const minY = Math.min(...ys);
     const maxX = Math.max(...xs) + NODE_W;
     const maxY = Math.max(...ys) + 160;
-    const k = Math.max(
-      0.35,
-      Math.min(1.15, Math.min(rect.width / (maxX - minX + 80), rect.height / (maxY - minY + 80))),
-    );
-    setView({ k, x: 40 - minX * k, y: 40 - minY * k });
+    const pad = rect.width < 640 ? 16 : 40;
+    const contentW = Math.max(1, maxX - minX);
+    const contentH = Math.max(1, maxY - minY);
+    const availW = Math.max(1, rect.width - pad * 2);
+    const availH = Math.max(1, rect.height - pad * 2);
+    const k = Math.max(0.15, Math.min(1.15, Math.min(availW / contentW, availH / contentH)));
+    const x = pad + (availW - contentW * k) / 2 - minX * k;
+    const y =
+      rect.width < 640 ? pad - minY * k : pad + Math.max(0, (availH - contentH * k) / 2) - minY * k;
+    setView({ k, x, y });
   }, [graph.nodes]);
 
   const canRenderCanvas = ready && Boolean(catalogue) && !(loaded.error && flowId);
 
   useEffect(() => {
-    if (canRenderCanvas && graph.nodes.length > 0) {
-      const id = requestAnimationFrame(fitView);
+    initialFitDone.current = false;
+  }, [flowId]);
+
+  useEffect(() => {
+    if (canRenderCanvas && graph.nodes.length > 0 && !initialFitDone.current) {
+      const id = requestAnimationFrame(() => {
+        fitView();
+        if (canvasRef.current && canvasRef.current.getBoundingClientRect().width > 0) {
+          initialFitDone.current = true;
+        }
+      });
       return () => cancelAnimationFrame(id);
     }
     // Only on first ready canvas render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canRenderCanvas]);
+  }, [canRenderCanvas, graph.nodes.length]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canRenderCanvas || !canvas || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => measureAnchors());
+    const ro = new ResizeObserver(() => {
+      measureAnchors();
+      if (!initialFitDone.current && graph.nodes.length > 0 && canvas.clientWidth > 0) {
+        fitView();
+        initialFitDone.current = true;
+      }
+    });
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [canRenderCanvas, measureAnchors]);
+  }, [canRenderCanvas, fitView, graph.nodes.length, measureAnchors]);
 
   const showSaveProblems = useCallback((graph: Graph, result: ValidationResult) => {
     setChecks({ graph, result });
@@ -707,6 +732,62 @@ export function FlowEditorDrawer({
     return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
   };
 
+  const editorActions = (
+    <ResponsiveActions
+      breakpoint="md"
+      secondary={
+        <>
+          <Button variant="outline" size="sm" onClick={() => setDescribeOpen(true)}>
+            <Sparkles size={14} /> {t("Describe it")}
+          </Button>
+          {hasManual && savedId ? (
+            <Button variant="outline" size="sm" onClick={() => void runNow()}>
+              <Play size={14} /> {t("Run now")}
+            </Button>
+          ) : null}
+          <Button variant="outline" size="sm" onClick={() => setTestOpen(true)}>
+            <FlaskConical size={14} /> {t("Test run")}
+          </Button>
+        </>
+      }
+      menuItems={
+        [
+          {
+            key: "describe",
+            label: t("Describe it"),
+            icon: Sparkles,
+            onSelect: () => setDescribeOpen(true),
+          },
+          ...(hasManual && savedId
+            ? [
+                {
+                  key: "run",
+                  label: t("Run now"),
+                  icon: Play,
+                  onSelect: () => void runNow(),
+                },
+              ]
+            : []),
+          {
+            key: "test",
+            label: t("Test run"),
+            icon: FlaskConical,
+            onSelect: () => setTestOpen(true),
+          },
+        ] satisfies ContextMenuEntry[]
+      }
+      primary={
+        <Button
+          size="sm"
+          disabled={saving || (!dirty && Boolean(savedId))}
+          onClick={() => void save()}
+        >
+          <Save size={14} /> {saving ? t("Saving…") : savedId ? t("Save") : t("Save flow")}
+        </Button>
+      }
+    />
+  );
+
   return (
     <Drawer
       open
@@ -716,6 +797,11 @@ export function FlowEditorDrawer({
       size="2xl"
       panelClassName="flow-editor-drawer"
       headerActions={dirty ? <Badge variant="warning">{t("Unsaved changes")}</Badge> : undefined}
+      footer={
+        isPhone && canRenderCanvas ? (
+          <div className="flex w-full items-center justify-end gap-2">{editorActions}</div>
+        ) : undefined
+      }
       bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden p-0"
     >
       {loaded.error && flowId ? (
@@ -741,7 +827,7 @@ export function FlowEditorDrawer({
                 const name = e.target.value;
                 editDraft(() => ({ name }));
               }}
-              className="h-9 w-64 max-w-[50vw] border-transparent bg-transparent text-base font-semibold shadow-none hover:border-border focus:border-border"
+              className="h-9 w-64 max-w-[50vw] border-transparent bg-transparent text-base font-semibold shadow-none hover:border-border focus:border-border max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:basis-full max-md:border-border"
             />
             <label className="flex items-center gap-2 text-sm text-fg-muted">
               <Switch
@@ -759,7 +845,7 @@ export function FlowEditorDrawer({
               onClick={() => setShowIssues((s) => !s)}
               aria-expanded={showIssues}
               className={cn(
-                "ml-1 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                "ml-1 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors max-md:min-h-10",
                 errorCount > 0
                   ? "border-danger/40 bg-danger-subtle text-danger"
                   : warningCount > 0
@@ -776,26 +862,9 @@ export function FlowEditorDrawer({
                     ? t("Ready · {count} heads-up", { count: warningCount })
                     : t("Ready to run")}
             </button>
-            <div className="ml-auto flex flex-wrap items-center gap-2">
-              <Button variant="outline" size="sm" onClick={() => setDescribeOpen(true)}>
-                <Sparkles size={14} /> {t("Describe it")}
-              </Button>
-              {hasManual && savedId ? (
-                <Button variant="outline" size="sm" onClick={() => void runNow()}>
-                  <Play size={14} /> {t("Run now")}
-                </Button>
-              ) : null}
-              <Button variant="outline" size="sm" onClick={() => setTestOpen(true)}>
-                <FlaskConical size={14} /> {t("Test run")}
-              </Button>
-              <Button
-                size="sm"
-                disabled={saving || (!dirty && Boolean(savedId))}
-                onClick={() => void save()}
-              >
-                <Save size={14} /> {saving ? t("Saving…") : savedId ? t("Save") : t("Save flow")}
-              </Button>
-            </div>
+            {!isPhone ? (
+              <div className="ml-auto flex flex-wrap items-center gap-2">{editorActions}</div>
+            ) : null}
           </div>
 
           <div className="relative flex min-h-0 flex-1 overflow-hidden bg-surface">
@@ -1129,59 +1198,62 @@ export function FlowEditorDrawer({
                 </div>
               ) : null}
 
-              {/* Canvas controls */}
-              <div className="absolute bottom-3 left-3 flex items-center gap-1 rounded-lg border border-border bg-surface/95 p-1 shadow-sm backdrop-blur">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-label={t("Zoom out")}
-                  onClick={() => setView((v) => ({ ...v, k: Math.max(0.3, v.k / 1.15) }))}
-                >
-                  <Minus size={14} />
-                </Button>
-                <span className="w-11 text-center text-xs tabular-nums text-fg-muted">
-                  {Math.round(view.k * 100)}%
-                </span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-label={t("Zoom in")}
-                  onClick={() => setView((v) => ({ ...v, k: Math.min(1.6, v.k * 1.15) }))}
-                >
-                  <Plus size={14} />
-                </Button>
-                <Button variant="ghost" size="sm" aria-label={t("Fit to view")} onClick={fitView}>
-                  <Maximize size={14} />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-label={t("Tidy up")}
-                  onClick={() => {
-                    touch(autoLayoutGraph);
-                    requestAnimationFrame(fitView);
-                  }}
-                >
-                  <LayoutGrid size={14} /> <span className="hidden sm:inline">{t("Tidy up")}</span>
-                </Button>
-                {selectedNode || selectedEdge ? (
+              {/* Canvas controls & mobile add-step */}
+              <div className="pointer-events-none absolute inset-x-3 bottom-3 flex flex-wrap items-end justify-between gap-2">
+                <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-border bg-surface/95 p-1 shadow-sm backdrop-blur">
                   <Button
                     variant="ghost"
                     size="sm"
-                    aria-label={t("Delete")}
-                    onClick={deleteSelected}
-                    className="text-danger"
+                    aria-label={t("Zoom out")}
+                    onClick={() => setView((v) => ({ ...v, k: Math.max(0.3, v.k / 1.15) }))}
                   >
-                    <Trash2 size={14} /> <span className="hidden sm:inline">{t("Delete")}</span>
+                    <Minus size={14} />
                   </Button>
-                ) : null}
-              </div>
+                  <span className="w-11 text-center text-xs tabular-nums text-fg-muted">
+                    {Math.round(view.k * 100)}%
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label={t("Zoom in")}
+                    onClick={() => setView((v) => ({ ...v, k: Math.min(1.6, v.k * 1.15) }))}
+                  >
+                    <Plus size={14} />
+                  </Button>
+                  <Button variant="ghost" size="sm" aria-label={t("Fit to view")} onClick={fitView}>
+                    <Maximize size={14} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label={t("Tidy up")}
+                    onClick={() => {
+                      touch(autoLayoutGraph);
+                      requestAnimationFrame(fitView);
+                    }}
+                  >
+                    <LayoutGrid size={14} />{" "}
+                    <span className="hidden sm:inline">{t("Tidy up")}</span>
+                  </Button>
+                  {selectedNode || selectedEdge ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={t("Delete")}
+                      onClick={deleteSelected}
+                      className="text-danger"
+                    >
+                      <Trash2 size={14} /> <span className="hidden sm:inline">{t("Delete")}</span>
+                    </Button>
+                  ) : null}
+                </div>
 
-              {/* Mobile add-step (palette is hidden on small screens) */}
-              <div className="absolute bottom-3 right-3 md:hidden">
-                <Button size="sm" onClick={() => addNode("action", "notify.send")}>
-                  <Plus size={14} /> {t("Add step")}
-                </Button>
+                {/* Mobile add-step (palette is hidden on small screens) */}
+                <div className="pointer-events-auto ml-auto md:hidden">
+                  <Button size="sm" onClick={() => addNode("action", "notify.send")}>
+                    <Plus size={14} /> {t("Add step")}
+                  </Button>
+                </div>
               </div>
             </div>
 
@@ -1189,8 +1261,8 @@ export function FlowEditorDrawer({
             <aside
               className={cn(
                 "w-[22rem] max-w-[88vw] shrink-0 flex-col border-l border-border md:flex",
-                selected
-                  ? "flex max-md:absolute max-md:inset-y-0 max-md:right-0 max-md:z-20 max-md:bg-surface max-md:shadow-xl"
+                selected || showIssues
+                  ? "flex max-md:absolute max-md:inset-0 max-md:z-20 max-md:w-full max-md:max-w-none max-md:border-l-0 max-md:bg-surface max-md:shadow-xl"
                   : "max-md:hidden",
               )}
               aria-label={t("Step settings")}
@@ -1203,12 +1275,15 @@ export function FlowEditorDrawer({
                       ? t("Checks")
                       : t("Flow settings")}
                 </h2>
-                {selected ? (
+                {selected || showIssues ? (
                   <Button
                     variant="ghost"
                     size="sm"
                     aria-label={t("Back to flow settings")}
-                    onClick={() => setSelectedNode(null)}
+                    onClick={() => {
+                      setSelectedNode(null);
+                      setShowIssues(false);
+                    }}
                   >
                     <X size={15} />
                   </Button>

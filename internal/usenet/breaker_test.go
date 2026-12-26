@@ -125,6 +125,27 @@ func TestBreakerAuthBackoffDoublesToCap(t *testing.T) {
 	}
 }
 
+// A provider let back in by its login probe reports the change, as a lockout
+// does, so work waiting for the lockout to clear can resume.
+func TestBreakerAuthRecoveryReportsTheChange(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	b := newBreaker(time.Second, time.Minute, 1, func() time.Time { return now })
+	changes := 0
+	b.onChange = func() { changes++ }
+	b.authFailure(errors.New("481"))
+	if b.authDisabled() == nil || changes != 1 {
+		t.Fatalf("lockout: disabled %v, %d changes", b.authDisabled(), changes)
+	}
+	now = now.Add(15 * time.Minute)
+	if !b.authProbeDue() {
+		t.Fatal("probe not due")
+	}
+	b.authRecovered()
+	if b.authDisabled() != nil || changes != 2 {
+		t.Fatalf("recovery: disabled %v, %d changes", b.authDisabled(), changes)
+	}
+}
+
 func TestTransientAuthOutageSelfHeals(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{Username: "u", Password: "right"})
 	addSeg(t, s, "a@x", []byte("data"))

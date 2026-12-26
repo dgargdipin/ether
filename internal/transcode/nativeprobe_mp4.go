@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"strconv"
@@ -16,6 +17,14 @@ import (
 
 const nativeMoovLimit = 48 << 20
 
+type mp4MovieBoxKey struct{}
+
+// WithMP4MovieBox exposes the body of a complete moov read to the playback
+// indexer. Selective metadata reads do not carry all of the seek tables.
+func WithMP4MovieBox(ctx context.Context, observe func([]byte)) context.Context {
+	return context.WithValue(ctx, mp4MovieBoxKey{}, observe)
+}
+
 func isISOBMFF(head []byte) bool {
 	if len(head) < 8 {
 		return false
@@ -28,41 +37,68 @@ func isISOBMFF(head []byte) bool {
 }
 
 func (s *nativeSource) mp4() (*core.MediaInfo, error) {
-	var moov []byte
-	mediaBeforeMoov := false
+	var info *core.MediaInfo
+	var firstVideoChunk int64
+	var media []core.MediaByteSpan
 	for off, n := int64(0), 0; off < s.size && n < 64; n++ {
 		kind, size, header, err := s.mp4BoxHeader(off, s.size)
 		if err != nil {
+			if info != nil {
+				return info, nil // the optional media bounds were not located
+			}
 			return nil, err
 		}
-		if kind == "mdat" {
-			mediaBeforeMoov = true
-		}
-		if kind == "moov" {
+		end := off + size
+		switch {
+		case kind == "mdat":
+			payload := core.MediaByteSpan{Start: off + header, End: end}
+			if info == nil {
+				media = append(media, payload)
+			} else if payload.Start <= firstVideoChunk && firstVideoChunk < payload.End {
+				info.StartupMedia = core.MediaByteSpan{Start: firstVideoChunk, End: payload.End}
+				return info, nil
+			}
+		case kind == "moov" && info == nil:
 			if size > nativeMoovLimit {
 				return nil, incomplete("moov too large")
 			}
-			if size <= int64(s.left) || off+size <= int64(len(s.head)) {
+			var moov []byte
+			whole := size <= int64(s.left) || end <= int64(len(s.head))
+			if whole {
 				moov, err = s.read(off, int(size))
 			} else {
-				moov, err = s.mp4ProbeBoxes("moov", off+header, off+size, 0)
+				moov, err = s.mp4ProbeBoxes("moov", off+header, end, 0)
 			}
 			if err != nil {
 				return nil, err
 			}
-			break
+			info, err = mp4Info(moov, s.size)
+			if err != nil {
+				return nil, err
+			}
+			if observe, _ := s.ctx.Value(mp4MovieBoxKey{}).(func([]byte)); whole && observe != nil {
+				observe(moov[header:])
+			}
+			optimized := len(media) == 0
+			info.OptimizedForStreaming = &optimized
+			firstVideoChunk = info.StartupMedia.Start
+			info.StartupMedia = core.MediaByteSpan{}
+			for _, payload := range media {
+				if payload.Start <= firstVideoChunk && firstVideoChunk < payload.End {
+					info.StartupMedia = core.MediaByteSpan{Start: firstVideoChunk, End: payload.End}
+					return info, nil
+				}
+			}
 		}
-		off += size
+		if info != nil && firstVideoChunk < end {
+			return info, nil
+		}
+		off = end
 	}
-	if moov == nil {
+	if info == nil {
 		return nil, incomplete("no moov")
 	}
-	info, err := mp4Info(moov, s.size)
-	if err == nil {
-		optimized := !mediaBeforeMoov
-		info.OptimizedForStreaming = &optimized
-	}
-	return info, err
+	return info, nil
 }
 
 func (s *nativeSource) mp4BoxHeader(off, end int64) (string, int64, int64, error) {
@@ -116,7 +152,22 @@ func (s *nativeSource) mp4ProbeBoxes(kind string, off, end int64, depth int) ([]
 				return nil, err
 			}
 			data = append(data, raw...)
-		case "mvex", "co64", "chap", "ctts":
+		case "stco", "co64":
+			// The first chunk offset needs only the full-box fields and one entry.
+			prefixSize := 12
+			if child == "co64" {
+				prefixSize = 16
+			}
+			var prefix []byte
+			if int64(prefixSize) <= size-header {
+				prefix, _ = s.read(off+header, prefixSize)
+			}
+			if len(prefix) > 0 || child == "co64" {
+				data = binary.BigEndian.AppendUint32(data, uint32(8+len(prefix)))
+				data = append(data, child...)
+				data = append(data, prefix...)
+			}
+		case "mvex", "chap", "ctts":
 			data = binary.BigEndian.AppendUint32(data, 8)
 			data = append(data, child...)
 		}
@@ -156,6 +207,7 @@ func mp4Info(b []byte, size int64) (*core.MediaInfo, error) {
 		return nil, incomplete("bad moov children")
 	}
 	hasVideo := false
+	var video, audio []mp4Box
 	allStartZero := true
 	index := 0
 	for _, k := range kids {
@@ -183,6 +235,12 @@ func mp4Info(b []byte, size int64) (*core.MediaInfo, error) {
 		}
 		if si.Type == "video" {
 			hasVideo = true
+			video = append(video, k)
+			if off := mp4FirstChunk(b, k); off > 0 && (m.StartupMedia.Start == 0 || off < m.StartupMedia.Start) {
+				m.StartupMedia.Start = off
+			}
+		} else if si.Type == "audio" {
+			audio = append(audio, k)
 		}
 		m.Streams = append(m.Streams, si)
 	}
@@ -198,8 +256,29 @@ func mp4Info(b []byte, size int64) (*core.MediaInfo, error) {
 		zero := time.Duration(0)
 		m.FormatStartTime = &zero
 	}
+	m.PoorlyInterleaved = mp4PoorlyInterleaved(b, video[0], audio, scale, size, m.Duration)
 	m.ChaptersProbed = true
 	return m, nil
+}
+
+func mp4FirstChunk(b []byte, trak mp4Box) int64 {
+	for _, kind := range []string{"stco", "co64"} {
+		box, ok := path(b, trak, "mdia", "minf", "stbl", kind)
+		if !ok {
+			continue
+		}
+		p := box.payload(b)
+		if len(p) < 12 || binary.BigEndian.Uint32(p[4:8]) == 0 {
+			continue
+		}
+		if kind == "stco" {
+			return int64(binary.BigEndian.Uint32(p[8:12]))
+		}
+		if len(p) >= 16 {
+			return int64(binary.BigEndian.Uint64(p[8:16]))
+		}
+	}
+	return 0
 }
 
 // mp4TrackStartsAtZero reports whether a non-fragmented MP4 track provably
@@ -381,6 +460,7 @@ func mp4Track(b []byte, trak mp4Box, movieScale uint32) (core.StreamInfo, bool, 
 		return si, true, nil
 	case "sbtl", "subt", "text":
 		si.Type = "subtitle"
+		si.InferSubtitleHearingImpaired()
 		si.BitrateKbps = 0 // ffprobe reports none for subtitles
 		switch entry.typ {
 		case "tx3g", "text":

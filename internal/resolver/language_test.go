@@ -143,6 +143,36 @@ func TestResolveExcludeReleasesSkipsReposts(t *testing.T) {
 	}
 }
 
+func TestFrenchSubtitleTagMatchesRegionalProfiles(t *testing.T) {
+	const prefix = "Movie.2026.1080p.WEB-DL."
+	for _, tc := range []struct {
+		tag, pref string
+		match     bool
+	}{
+		{"VOSTFR", "fr-FR", true},
+		{"VOSTFR", "fr-CA", true},
+		{"VOSTFR", "es", false},
+		{"FR-CA.SUBS", "fr-CA", true},
+		{"FR-CA.SUBS", "fr-FR", false},
+	} {
+		info := withParsed(rel("movie", prefix+tc.tag+".x264-GRP", 4000)).Info
+		formats := languageFormats(info, "", []string{tc.pref}, "")
+		if got := slices.Contains(formats, core.FormatPreferredSubtitles); got != tc.match {
+			t.Errorf("%s with %s: preferred subtitles = %v, want %v (formats %v)", tc.tag, tc.pref, got, tc.match, formats)
+		}
+		if len(info.Languages) > 0 {
+			t.Errorf("subtitle-only tag %s declared audio: %v", tc.tag, info.Languages)
+		}
+	}
+	probe := core.MediaInfo{Streams: []core.StreamInfo{{Type: "subtitle", Language: "fre"}}}
+	for _, preference := range []string{"fr-FR", "fr-CA"} {
+		wanted := wantedSubtitles(&core.User{SubtitleLanguages: []string{preference}})
+		if !releaseHasWantedSubtitles(core.Release{}, probe, true, wanted) {
+			t.Errorf("generic probed French subtitles did not match %s", preference)
+		}
+	}
+}
+
 func TestViewerSubtitlesRespectProfileQuality(t *testing.T) {
 	title := &core.Title{
 		Key: core.EpisodeKey(1, 1, 12), Type: core.TypeEpisode,

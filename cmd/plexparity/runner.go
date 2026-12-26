@@ -54,7 +54,7 @@ func copyFixture(src, dst string) error {
 	})
 }
 
-// runPair fails on unapproved differences and reports incomplete coverage
+// runPair fails on any difference and reports incomplete coverage
 // separately so callers can distinguish a clean partial run from a regression.
 func runPair(ctx context.Context, baseline, candidate, seedDir string, out io.Writer) error {
 	if os.Getenv("ETHER_PARITY_CLUSTER_ONLY") == "1" {
@@ -380,7 +380,7 @@ func runPairMode(ctx context.Context, baseline, candidate, seedDir string, out i
 		return err
 	}
 	if n > 0 {
-		return fmt.Errorf("%d unapproved response differences", n)
+		return fmt.Errorf("%d response differences", n)
 	}
 	return nil
 }
@@ -448,7 +448,7 @@ func publishServerLog(out io.Writer, server int, src, retainDir string) error {
 	return nil
 }
 
-// incompleteCoverage is a non-successful probe with no unapproved diffs.
+// incompleteCoverage is a non-successful probe with no differences.
 type incompleteCoverage struct{ routes []string }
 
 func (e incompleteCoverage) Error() string {

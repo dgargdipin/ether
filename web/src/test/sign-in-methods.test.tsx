@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import SignInMethods from "../pages/me/SignInMethods";
 
@@ -20,7 +20,10 @@ it("shows identities and revokes only the selected device", async () => {
   render(<SignInMethods base="/me" token="viewer" />);
   expect(await screen.findByText("alice")).toBeInTheDocument();
   expect(screen.getAllByText("Plex").length).toBeGreaterThan(0);
-  fireEvent.click(await screen.findByRole("button", { name: "Revoke" }));
+  expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: /TV/ }));
+  const dialog = await screen.findByRole("dialog", { name: "TV" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Revoke" }));
   await waitFor(() =>
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/devices/revoke"))).toBe(true),
   );

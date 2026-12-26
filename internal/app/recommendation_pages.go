@@ -2,14 +2,13 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/livetv"
@@ -50,19 +49,30 @@ func (a *App) libraryRowsTab(ctx context.Context, id core.LibraryID) string {
 // pageLibraries describes every library, built-in and plugin, for the
 // Recommendations designer and engine.
 func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
-	out := []core.PageLibrary{}
 	if a.libraries == nil {
-		return out
+		return []core.PageLibrary{}
 	}
+	key := fmt.Sprintf("recommendations:page-libraries:%p", a)
+	libs, err := reqmemo.Do(ctx, key, func() ([]core.PageLibrary, error) {
+		return a.loadPageLibraries(ctx)
+	})
+	if err != nil {
+		return []core.PageLibrary{}
+	}
+	return slices.Clone(libs)
+}
+
+func (a *App) loadPageLibraries(ctx context.Context) ([]core.PageLibrary, error) {
 	libs, err := a.libraries.List(ctx)
 	if err != nil {
-		return out
+		return nil, err
 	}
+	out := make([]core.PageLibrary, 0, len(libs))
 	c := &librariesConsole{app: a}
 	var pluginNames map[string]string
 	for _, lib := range libs {
 		pl := core.PageLibrary{ID: lib.ID, Name: lib.Name, Experience: core.LibraryExperienceWatch}
-		if lib.Source == core.LibraryPlugin {
+		if lib.IsPluginBacked() {
 			if !a.pluginsReady() {
 				continue
 			}
@@ -94,7 +104,7 @@ func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
 		}
 		out = append(out, pl)
 	}
-	return out
+	return out, nil
 }
 
 func (a *App) pluginDisplayNames(ctx context.Context) map[string]string {
@@ -138,15 +148,7 @@ func pluginLibraryShelves(decl plugins.MediaKindMeta, resolve func(string) (stri
 			return
 		}
 		tabs[key] = tab
-		fallback := strings.NewReplacer("-", " ", "_", " ").Replace(key)
-		if fallback != "" {
-			first, size := utf8.DecodeRuneInString(fallback)
-			fallback = string(unicode.ToUpper(first)) + fallback[size:]
-		}
-		label = plugins.ResolveTextValue(label, fallback, resolve)
-		if label == key {
-			label = fallback
-		}
+		label = extend.ResolvePluginRowTitle(key, label, resolve)
 		out = append(out, core.ParamOption{Value: key, Label: label})
 	}
 	for _, sh := range decl.Library.Shelves {
@@ -260,11 +262,6 @@ func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key 
 		ctx = reqmemo.With(ctx)
 	}
 	ctx = svc.NoProviderWait(ctx)
-	if key == core.PageHome && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
-		// A preview is a single request. Join the same lineup check that a
-		// client can pick up on its next visit after the live revision changes.
-		_ = a.livetv.WaitForAppAvailability(core.WithLiveApp(ctx, string(designerProtocol)), viewer)
-	}
 	var assembled []frontend.Row
 	if pluginTab != "" {
 		var result frontend.PluginShelfRows
@@ -304,10 +301,12 @@ func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key 
 				home.Hub.Collections = append(home.Hub.Collections, *entry.Collection)
 			case entry.Playlist != nil:
 				card := core.Title{Key: entry.Playlist.Key, Title: entry.Playlist.Title, Type: "playlist"}
-				if art, ok := svc.artwork.(interface {
-					ArtPath(context.Context, frontend.ArtworkRequest, string) (string, int, error)
-				}); ok {
-					card.PosterPath, _, _ = art.ArtPath(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: req.Device, Item: card.Key}, "poster")
+				if !personalize.AppPageKeysOnly(ctx) {
+					if art, ok := svc.artwork.(interface {
+						ArtPath(context.Context, frontend.ArtworkRequest, string) (string, int, error)
+					}); ok {
+						card.PosterPath, _, _ = art.ArtPath(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: req.Device, Item: card.Key}, "poster")
+					}
 				}
 				home.Items = append(home.Items, card)
 			case entry.LiveChannel != nil:

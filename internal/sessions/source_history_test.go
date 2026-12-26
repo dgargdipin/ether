@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -175,49 +176,59 @@ func (h *stalledSourceHistory) RecordLastSource(context.Context, int64, core.Rat
 }
 
 func TestSourceHistoryStalledStorageDoesNotBlockStop(t *testing.T) {
-	ctx := context.Background()
-	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
-	events := NewEventBus(nil, active)
-	defer events.Close()
-	history := &stalledSourceHistory{entered: make(chan struct{}), release: make(chan struct{})}
-	playback := guardedHistoryPlayback{&fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}}
-	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Events: events, Playback: playback, Transcoder: fakeBrokerTranscoder{}, Progress: &fakeProgress{}, SourceHistory: history, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
-		return &core.Title{Key: k}, nil
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		close(history.release)
-		b.Close(ctx)
-	}()
-	viewer, device := &core.Viewer{ID: 2}, core.Device{ID: "tv"}
-	plan, err := b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "silo", Item: core.MovieKey(1), Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := b.Open(ctx, frontend.OpenRequest{Viewer: viewer, Device: device, Protocol: "silo", PlanID: plan.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "silo"}
-	if _, err = b.StartStream(ctx, access, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect}); err != nil {
-		t.Fatal(err)
-	}
-	history.hold.Store(true)
-	if err = b.Report(ctx, access, session.ID, frontend.Timeline{Sequence: 1, State: "playing"}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-history.entered:
-	case <-time.After(time.Second):
-		t.Fatal("writer did not enter")
-	}
-	stopCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	if err = b.Stop(stopCtx, access, session.ID); err != nil {
-		t.Fatalf("stop blocked on storage: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+		events := NewEventBus(nil, active)
+		defer events.Close()
+		history := &stalledSourceHistory{entered: make(chan struct{}), release: make(chan struct{})}
+		playback := guardedHistoryPlayback{&fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}}
+		b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Events: events, Playback: playback, Transcoder: fakeBrokerTranscoder{}, Progress: &fakeProgress{}, SourceHistory: history, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: k}, nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			close(history.release)
+			b.Close(ctx)
+			// The plan sweeper leaves on its next tick once the broker is
+			// idle; every bubble goroutine must exit before the test ends.
+			b.mu.Lock()
+			sweep := b.planSweepDone
+			b.mu.Unlock()
+			if sweep != nil {
+				<-sweep
+			}
+		}()
+		viewer, device := &core.Viewer{ID: 2}, core.Device{ID: "tv"}
+		plan, err := b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "silo", Item: core.MovieKey(1), Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := b.Open(ctx, frontend.OpenRequest{Viewer: viewer, Device: device, Protocol: "silo", PlanID: plan.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "silo"}
+		if _, err = b.StartStream(ctx, access, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect}); err != nil {
+			t.Fatal(err)
+		}
+		history.hold.Store(true)
+		if err = b.Report(ctx, access, session.ID, frontend.Timeline{Sequence: 1, State: "playing"}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-history.entered:
+		case <-time.After(time.Second):
+			t.Fatal("writer did not enter")
+		}
+		stopCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if err = b.Stop(stopCtx, access, session.ID); err != nil {
+			t.Fatalf("stop blocked on storage: %v", err)
+		}
+	})
 }
 
 func (h *fakeSourceHistory) BeginSourceSession(context.Context) (int64, error) {

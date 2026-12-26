@@ -11,7 +11,7 @@ import (
 
 var _ core.ArtworkAccessPolicy = (*safety.Service)(nil)
 
-type unknownPolicy struct{}
+type unknownPolicy struct{ testListingDefaults }
 
 func (unknownPolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized
@@ -60,15 +60,15 @@ func TestPlexRecentOwnerKeepsUnrestrictedCandidates(t *testing.T) {
 	}
 	owner := &core.User{ID: 1, IsOwner: true}
 	restricted := &core.User{ID: 2, AllowedLibraries: []core.LibraryID{core.LibraryID(sec.ID)}}
-	got, err := f.srv.recentlyAddedHub(context.Background(), &Request{User: owner}, sec, 1)
+	got, err := f.srv.recentlyAddedHub(context.Background(), &Request{User: owner}, sec, 1, nil)
 	if err != nil || len(got.Items) != 1 {
 		t.Fatalf("owner row = %+v, %v", got, err)
 	}
-	again, err := f.srv.recentlyAddedHub(context.Background(), &Request{User: owner}, sec, 1)
+	again, err := f.srv.recentlyAddedHub(context.Background(), &Request{User: owner}, sec, 1, nil)
 	if err != nil || len(again.Items) != 1 || again.Items[0].Key != got.Items[0].Key || again.More != got.More {
 		t.Fatalf("owner row changed: %+v then %+v, %v", got, again, err)
 	}
-	hidden, err := f.srv.recentlyAddedHub(context.Background(), &Request{User: restricted}, sec, 1)
+	hidden, err := f.srv.recentlyAddedHub(context.Background(), &Request{User: restricted}, sec, 1, nil)
 	if err != nil || len(hidden.Items) != 0 {
 		t.Fatalf("restricted row = %+v, %v", hidden, err)
 	}

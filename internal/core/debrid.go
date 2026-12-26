@@ -7,9 +7,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 )
+
+// DebridProviderTimeout bounds one call to a debrid provider, an add or a
+// file selection included. Keep reads it as the longest an add can take to
+// leave (keep.DispatchSendBound).
+const DebridProviderTimeout = 45 * time.Second
 
 // Release protocols (Release.Protocol).
 const (
@@ -30,6 +36,11 @@ const (
 // ReleaseTarget is the episode or movie wanted from a multi-file release such
 // as a season pack or dual-language movie pack.
 type ReleaseTarget struct {
+	// BroadcastDate is the exact catalogue date matched by a dated release.
+	BroadcastDate string `json:"broadcastDate,omitempty"`
+	// CrosswalkPack requires positive file evidence when a pack's season can
+	// refer to different episodes in the two metadata orders.
+	CrosswalkPack *EpisodeCrosswalkMatch `json:"crosswalkPack,omitempty"`
 	// CanonicalSeason/CanonicalEpisode retain TMDB identity when Season/Episode
 	// select a file using the owner's alternate release numbering.
 	CanonicalSeason  int `json:"canonicalSeason,omitempty"`
@@ -96,6 +107,10 @@ type ReleaseTarget struct {
 	EpisodeTitle  string   `json:"episodeTitle,omitempty"`
 	ShowTitles    []string `json:"showTitles,omitempty"`
 	SpecialTitles []string `json:"specialTitles,omitempty"`
+	// PackTitles are the show's known titles. They only order the files of a
+	// pack that fit the episode, and are never evidence that a file or release
+	// belongs to the show, so they stay out of stored targets and digests.
+	PackTitles []string `json:"-"`
 	// AddonSpecialEpisode is the verified IMDb number before catalogue renumbering.
 	AddonSpecialEpisode int `json:"addonSpecialEpisode,omitempty"`
 	// PackID is the untargeted release ID of a FullSeason pack before
@@ -130,6 +145,16 @@ func (t *ReleaseTarget) MatchesExactFile(file string) bool {
 // ErrSourceOverrideUnavailable means the owner required a source that did not play.
 var ErrSourceOverrideUnavailable = errors.New("configured source override is unavailable")
 
+// SameFile reports whether t and o ask for the same file. PackTitles are left
+// out: they can become known between a title's preparation and its Play.
+func (t *ReleaseTarget) SameFile(o *ReleaseTarget) bool {
+	if t == nil || o == nil {
+		return t == o
+	}
+	a, b := *t, *o
+	a.PackTitles, b.PackTitles = nil, nil
+	return reflect.DeepEqual(a, b)
+}
 // ErrWrongContent is a request-specific release mismatch, never an account
 // failure or proof that the torrent is unusable for another title.
 var ErrWrongContent = fmt.Errorf("release contains different content: %w", ErrNotAvailable)
@@ -300,6 +325,11 @@ const (
 func (e *UncachedError) Error() string { return e.Err.Error() }
 func (e *UncachedError) Unwrap() error { return e.Err }
 
+// LocalRootOfflineMessage is the owner-facing reason for a local mount outage.
+const LocalRootOfflineMessage = "The folder or drive holding this file is offline"
+
+var ErrLocalRootOffline = fmt.Errorf("%s: %w", LocalRootOfflineMessage, ErrNotAvailable)
+
 // ErrNoSources reports that there is nothing to search: no enabled indexer
 // at all. A configuration problem, not proof a title has no release, so
 // callers must not record the title as unavailable.
@@ -319,7 +349,11 @@ var ErrDebridAuth = errors.New("debrid: authentication failed")
 // multi-file release, so health, pins, cache and bad marks apply to the
 // episode file rather than the whole pack.
 func TargetReleaseID(releaseID string, t ReleaseTarget) string {
-	h := sha1.Sum([]byte(fmt.Sprintf("%s|s%de%d", releaseID, t.Season, t.Episode)))
+	key := fmt.Sprintf("%s|s%de%d", releaseID, t.Season, t.Episode)
+	if t.CrosswalkPack != nil {
+		key += fmt.Sprintf("|%s:%s:s%de%d", t.EpisodeOrder.Source, t.EpisodeOrder.Kind, t.CanonicalSeason, t.CanonicalEpisode)
+	}
+	h := sha1.Sum([]byte(key))
 	return hex.EncodeToString(h[:])
 }
 
@@ -367,6 +401,9 @@ var ErrDebridThrottled = errors.New("debrid rate limit")
 
 // DebridThrottleError identifies the provider whose cooldown blocked playback.
 type DebridThrottleError struct {
+	// Assumed says that the provider refused without a time. Until is only when
+	// Ether asks again then.
+	Assumed  bool
 	Provider string
 	Until    time.Time
 }
@@ -377,6 +414,7 @@ func (e *DebridThrottleError) Error() string {
 	}
 	return e.Provider + " asked Ether to slow down until " + e.Until.Local().Format("15:04")
 }
+func (e *DebridThrottleError) RetryAssumed() bool { return e.Assumed }
 func (e *DebridThrottleError) RetryAt() time.Time { return e.Until }
 func (e *DebridThrottleError) Unwrap() error      { return ErrDebridThrottled }
 

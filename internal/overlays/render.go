@@ -58,10 +58,17 @@ func normalizeSettings(v Settings) Settings {
 	} else {
 		v.DisabledBadgeSets = nil
 	}
-	return v
+	return normalizeStudioSettings(v)
 }
 
 func validateSettings(v Settings) error {
+	seen := make(map[string]bool, len(v.RatingSources))
+	for _, id := range v.RatingSources {
+		if id == "" || len(id) > 256 || seen[id] {
+			return errors.New("choose distinct rating sources")
+		}
+		seen[id] = true
+	}
 	switch v.RatingStyle {
 	case "sources", "combined":
 	default:
@@ -96,7 +103,7 @@ func validateSettings(v Settings) error {
 			return errors.New("disabled badge set key is too long")
 		}
 	}
-	return nil
+	return validateStudioSettings(v)
 }
 
 // Each render owns its font face: opentype faces contain mutable glyph buffers.
@@ -104,25 +111,23 @@ func (s *Service) renderFace(size float64) (font.Face, error) {
 	if s.fontErr != nil {
 		return nil, s.fontErr
 	}
-	return opentype.NewFace(s.parsedFont, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
+	options := opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull}
+	face, err := opentype.NewFace(s.parsedFont, &options)
+	if err != nil {
+		return nil, err
+	}
+	return posterFace{Face: face, source: s.parsedFont, options: options}, nil
 }
 
 func rounded(dst *image.RGBA, rect image.Rectangle, radius int, c color.NRGBA) {
-	// An alpha mask preserves both the source image and the straight-alpha fill.
-	mask := image.NewAlpha(rect)
-	for y := rect.Min.Y; y < rect.Max.Y; y++ {
-		for x := rect.Min.X; x < rect.Max.X; x++ {
-			cx := max(rect.Min.X+radius, min(x, rect.Max.X-radius-1))
-			cy := max(rect.Min.Y+radius, min(y, rect.Max.Y-radius-1))
-			dist := math.Hypot(float64(x-cx), float64(y-cy))
-			coverage := math.Max(0, math.Min(1, float64(radius)+0.5-dist))
-			mask.SetAlpha(x, y, color.Alpha{A: uint8(255 * coverage)})
-		}
-	}
-	draw.DrawMask(dst, rect, image.NewUniform(c), image.Point{}, mask, rect.Min, draw.Over)
+	paintRoundedRaster(dst, rect, radius, 0, c)
 }
 
 func (s *Service) paintBadges(dst *image.RGBA, labels []string, cfg Settings) error {
+	return s.paintBadgesWithRatingMarks(context.Background(), dst, labels, cfg, legacyRatingMarks{})
+}
+
+func (s *Service) paintBadgesWithRatingMarks(ctx context.Context, dst *image.RGBA, labels []string, cfg Settings, marks legacyRatingMarks) error {
 	if len(labels) == 0 {
 		return nil
 	}
@@ -150,26 +155,50 @@ func (s *Service) paintBadges(dst *image.RGBA, labels []string, cfg Settings) er
 	height := int(size) + 22
 	maxWidth := dst.Bounds().Dx() - 2*margin
 	type badge struct {
-		text          string
+		run           ratingRun
 		x, row, width int
 	}
 	var badges []badge
 	x, row := margin, 0
-	for _, label := range labels {
-		runes := []rune(label)
-		for len(runes) > 0 && font.MeasureString(face, string(runes)).Ceil() > maxWidth-2*padding-markerWidth {
+	if cfg.RatingSources == nil {
+		labels = labels[:min(len(labels), 6)]
+	}
+	for i, label := range labels {
+		label = strings.Map(func(r rune) rune {
+			if r < 32 {
+				return -1
+			}
+			return r
+		}, label)
+		run := ratingRun{text: label}
+		if j := i - marks.Start; j >= 0 && j < len(marks.Icons) {
+			run = ratingRunForLabel(ctx, label, marks.Icons[j])
+		}
+		if mark := marks.Certification; mark != nil && i == mark.Index {
+			if badge := loadCertificationBadge(ctx, mark.Key); badge != nil {
+				run = ratingRun{icon: badge, text: mark.Details}
+			}
+		}
+		runes := []rune(run.text)
+		availableWidth := maxWidth - 2*padding - markerWidth
+		if run.icon != nil {
+			w, _, gap := ratingIconSize(face, run.icon)
+			availableWidth -= w + gap
+		}
+		for len(runes) > 0 && font.MeasureString(face, string(runes)).Ceil() > availableWidth {
 			runes = runes[:len(runes)-1]
 		}
 		text := string(runes)
-		if text != label && len(runes) > 0 {
+		if text != run.text && len(runes) > 0 {
 			text = string(runes[:len(runes)-1]) + "…"
 		}
-		width := font.MeasureString(face, text).Ceil() + 2*padding + markerWidth
+		run.text = text
+		width := (ratingLine{run}).width(face) + 2*padding + markerWidth
 		if x+width > dst.Bounds().Dx()-margin && x > margin {
 			row++
 			x = margin
 		}
-		badges = append(badges, badge{text: text, x: x, row: row, width: width})
+		badges = append(badges, badge{run: run, x: x, row: row, width: width})
 		x += width + gap
 	}
 	totalHeight := (row+1)*height + row*gap
@@ -207,14 +236,18 @@ func (s *Service) paintBadges(dst *image.RGBA, labels []string, cfg Settings) er
 				rounded(dst, image.Rect(b.x+padding, y+height/2-3, b.x+padding+6, y+height/2+3), 3, accent)
 			}
 		}
-		textOffset := markerWidth
-		dot := fixed.P(b.x+padding+textOffset, y+(height-face.Metrics().Height.Ceil())/2+face.Metrics().Ascent.Ceil())
+		textX := b.x + padding + markerWidth
+		if b.run.icon != nil {
+			(ratingLine{b.run}).paint(dst, face, textX, rect, ink, cfg.Style == "minimal")
+			continue
+		}
+		dot := fixed.P(textX, y+(height-face.Metrics().Height.Ceil())/2+face.Metrics().Ascent.Ceil())
 		if cfg.Style == "minimal" {
 			shadow := font.Drawer{Dst: dst, Src: image.NewUniform(color.NRGBA{A: 200}), Face: face, Dot: dot.Add(fixed.P(0, 1))}
-			shadow.DrawString(b.text)
+			shadow.DrawString(b.run.text)
 		}
 		d := font.Drawer{Dst: dst, Src: image.NewUniform(ink), Face: face, Dot: dot}
-		d.DrawString(b.text)
+		d.DrawString(b.run.text)
 	}
 	return nil
 }
@@ -265,11 +298,39 @@ func (s *Service) SampleContext(ctx context.Context, cfg Settings) ([]byte, stri
 	fixture := core.Title{Type: core.TypeShow, Year: 2025, Runtime: 48 * time.Minute, ContentRating: "TV-14"}
 	facts := Facts{NewSeason: true, Width: 3840, Height: 2160, HDR: true}
 	scores := []ratings.Badge{{Source: "imdb", Value: 8.6, Scale: 10}}
-	plan := posterPlan(&fixture, cfg, time.Time{}, facts, scores, nil, nil)
+	if cfg.RatingSources != nil {
+		if registry, err := s.ratingSources(ctx); err == nil {
+			scores = nil
+			for _, source := range registry.Sources {
+				score := ratings.Badge{Source: source.ID, Mark: source.Mark, Value: 8.6, Scale: 10}
+				if cfg.RatingSourceFormat == RatingSourceIcon {
+					switch source.ID {
+					case "tomatoes", "popcorn", "metacritic", "trakt":
+						score.Value, score.Scale = 86, 100
+					case "letterboxd":
+						score.Value, score.Scale = 4.3, 5
+					}
+				}
+				scores = append(scores, score)
+			}
+			scores = selectPosterRatings(cfg.RatingSources, scores)
+		}
+	}
+	var sets []PluginBadgeSet
+	if cfg.RatingSourceFormat == RatingSourceIcon && cfg.RatingSources != nil {
+		sets = s.PluginBadgeSets(ctx)
+	}
+	plan := posterPlan(&fixture, cfg, time.Time{}, facts, scores, sets, nil, "en-US")
+	if cfg.UsesStudioCompositor() {
+		if !plan.Elements.hasVisualContent(cfg, false) && len(plan.Labels) == 0 {
+			return s.sampleData, "image/jpeg", nil
+		}
+		return s.compositeStudioSized(ctx, s.sampleData, plan.Elements, plan.Labels, nil, cfg, 500)
+	}
 	if len(plan.Labels) == 0 {
 		return s.sampleData, "image/jpeg", nil
 	}
-	return s.compositeContext(ctx, s.sampleData, plan.Labels, cfg)
+	return s.compositeSized(ctx, s.sampleData, plan.Labels, cfg, 500, plan.legacyMarks())
 }
 
 func (s *Service) sampleOriginal() ([]byte, error) {

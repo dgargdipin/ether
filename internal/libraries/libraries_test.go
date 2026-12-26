@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -56,6 +57,51 @@ func TestSeededBuiltins(t *testing.T) {
 	if core.CanonicalLibraryForTitle(core.TypeMovie) != 1 || core.CanonicalLibraryForTitle(core.TypeSeason) != 2 || core.CanonicalLibraryForTitle(core.TypeEpisode) != 2 {
 		t.Fatal("canonical libraries wrong")
 	}
+}
+
+func TestLibraryListSnapshotRefreshAttribution(t *testing.T) {
+	otherNode, db := openService(t)
+	ctx := t.Context()
+	now := time.Now()
+	s, err := New(ctx, db, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkList := func(wantName string, wantQueries int64) {
+		t.Helper()
+		requestCtx, stats := store.WithQueryStats(ctx)
+		libs, err := s.List(requestCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(libs) != 2 || libs[0].ID != core.LibraryMovies || libs[0].Name != wantName {
+			t.Fatalf("List = %+v, want Movies first with name %q", libs, wantName)
+		}
+		if got := stats.Queries(); got != wantQueries {
+			t.Fatalf("library list queries = %d, want %d: %+v", got, wantQueries, stats.Statements())
+		}
+		if wantQueries == 1 {
+			statements := stats.Statements()
+			const listSQL = `SELECT ` + libraryCols + ` FROM libraries WHERE deleted=0 ORDER BY sort, id`
+			if len(statements) != 1 || statements[0].SQL != listSQL || statements[0].Count != 1 {
+				t.Fatalf("library list refresh was not attributed to the request: %+v", statements)
+			}
+		}
+	}
+
+	checkList("Movies", 1)
+	if err := otherNode.Rename(ctx, core.LibraryMovies, "Remote Movies"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(snapshotTTL - time.Nanosecond)
+	checkList("Movies", 0)
+	now = now.Add(time.Nanosecond)
+	checkList("Remote Movies", 1)
+	checkList("Remote Movies", 0)
+	if err := s.Rename(ctx, core.LibraryMovies, "Local Movies"); err != nil {
+		t.Fatal(err)
+	}
+	checkList("Local Movies", 1)
 }
 
 func TestFilterAndPluginLibraries(t *testing.T) {

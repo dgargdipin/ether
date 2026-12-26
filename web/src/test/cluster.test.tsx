@@ -85,6 +85,49 @@ describe("Server › Cluster", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("shows backup progress while the cluster apply request is still running", async () => {
+    let finishBackup!: () => void;
+    const backup = new Promise<void>((resolve) => (finishBackup = resolve));
+    let backingUp = false;
+    renderApp("/cluster", {}, (fake) => {
+      const originalFetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/cluster/setup/apply")) {
+          backingUp = true;
+          await backup;
+          backingUp = false;
+        }
+        if (backingUp && path.endsWith("/cluster/setup")) {
+          return Response.json({ available: true, state: "backing_up" });
+        }
+        return originalFetch(input, init);
+      };
+    });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "Create cluster" }, WAIT));
+      const drawer = await screen.findByRole("dialog", { name: "Create cluster" });
+      fireEvent.change(within(drawer).getByLabelText("Database host"), {
+        target: { value: "db.lan" },
+      });
+      fireEvent.change(within(drawer).getByLabelText("Database password"), {
+        target: { value: "test-password" },
+      });
+      fireEvent.click(within(drawer).getByRole("button", { name: "Test connection and continue" }));
+      fireEvent.click(
+        await within(drawer).findByRole("button", { name: "Create cluster and restart" }, WAIT),
+      );
+      expect(
+        await within(drawer).findByText("Creating a backup of this server…", {}, WAIT),
+      ).toHaveAttribute("role", "status");
+      expect(within(drawer).getByRole("button", { name: "Preparing…" })).toBeDisabled();
+      finishBackup();
+      await screen.findByRole("tab", { name: "Nodes" }, WAIT);
+    } finally {
+      finishBackup();
+    }
+  });
+
   it("warns when the owner explicitly weakens database transport protection", async () => {
     renderApp("/cluster");
     fireEvent.click(await screen.findByRole("button", { name: "Create cluster" }, WAIT));
@@ -148,11 +191,11 @@ describe("Server › Cluster", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Nodes" }, WAIT));
     const attic = await screen.findByRole("row", { name: /attic/ }, WAIT);
     fireEvent.click(within(attic).getByRole("link", { name: "attic" }));
-    const drawer = within(await screen.findByRole("dialog", { name: "Manage" }, WAIT));
-    const weight = await drawer.findByLabelText("Node weight", {}, WAIT);
+    const drawer = within(await screen.findByRole("dialog", { name: /attic/ }, WAIT));
+    const weight = await drawer.findByLabelText("Share weight", {}, WAIT);
     await waitFor(() => expect(weight).toBeEnabled(), WAIT);
     fireEvent.change(weight, { target: { value: "3" } });
-    const save = await drawer.findByRole("button", { name: "Save" }, WAIT);
+    const save = await drawer.findByRole("button", { name: "Save changes" }, WAIT);
     await waitFor(() => expect(save).toBeEnabled(), WAIT);
     fireEvent.click(save);
     expect(await drawer.findByRole("button", { name: "Done" }, WAIT)).toBeEnabled();
@@ -166,7 +209,7 @@ describe("Server › Cluster", () => {
         },
       },
     ]);
-    expect(drawer.getByRole("button", { name: "Resume new streams" })).toBeDisabled();
+    expect(drawer.getByRole("switch", { name: "Pause new streams" })).toBeDisabled();
   });
 
   it("lists every node with its role, health, load and capabilities", async () => {
@@ -176,8 +219,8 @@ describe("Server › Cluster", () => {
     const den = rowOf(nodes, "den");
     expect(within(den).getByText("Leader")).toBeInTheDocument();
     expect(within(den).getByText("This node")).toBeInTheDocument();
-    expect(within(den).getByText("Healthy")).toBeInTheDocument();
-    expect(within(den).getByText("videotoolbox")).toBeInTheDocument();
+    expect(within(den).getByText("Online")).toBeInTheDocument();
+    expect(within(den).getByText(/VideoToolbox/)).toBeInTheDocument();
     expect(within(den).getByLabelText("den weight")).toHaveTextContent("1");
 
     const attic = rowOf(nodes, "attic");
@@ -190,7 +233,7 @@ describe("Server › Cluster", () => {
     const garage = rowOf(nodes, "garage");
     expect(within(garage).getByText("Offline")).toBeInTheDocument();
     expect(within(garage).queryByText(/Last seen/)).toBeNull();
-    expect(within(garage).getByText("Version 0.8.4")).toBeInTheDocument();
+    expect(within(garage).getByText("v0.8.4")).toBeInTheDocument();
     expect(within(garage).getByText("Software")).toBeInTheDocument();
 
     // Different public addresses among live nodes are called out.
@@ -234,13 +277,12 @@ describe("Server › Cluster", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Nodes" }, WAIT));
     const nodes = await screen.findByRole("region", { name: "Nodes" }, WAIT);
     const local = rowOf(nodes, "den");
-    expect(within(local).getByText("Not taking new streams")).toBeInTheDocument();
     expect(within(local).getByText("Draining")).toBeInTheDocument();
     expect(within(local).queryByText("Serving existing work")).toBeNull();
     const peer = rowOf(nodes, "source-02");
-    expect(within(peer).getByText("Not reported")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Manage this node" }));
-    const drawer = await screen.findByRole("dialog", { name: "Manage" });
+    expect(within(peer).queryByText("Not reported")).toBeNull();
+    fireEvent.click(within(local).getByRole("link", { name: "den" }));
+    const drawer = await screen.findByRole("dialog", { name: /den/ }, WAIT);
     expect(within(drawer).getByText("Accepting new work").nextElementSibling).toHaveTextContent(
       "No",
     );
@@ -267,7 +309,7 @@ describe("Server › Cluster", () => {
     expect(rest).toEqual(expect.arrayContaining(["den", "edge-01", "source-02"]));
 
     fireEvent.click(garage);
-    const drawer = await screen.findByRole("dialog", { name: "Manage" }, WAIT);
+    const drawer = await screen.findByRole("dialog", { name: /garage/ }, WAIT);
     expect(within(drawer).getByText("garage")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Nodes", selected: true })).toBeInTheDocument();
     fireEvent.click(within(drawer).getByRole("button", { name: "Done" }));
@@ -283,7 +325,10 @@ describe("Server › Cluster", () => {
     expect(within(tokens).queryByText("expired-example")).toBeNull();
     const open = rowOf(tokens, "Join token 1");
     expect(within(open).getByText("Unused")).toBeInTheDocument();
-    expect(within(open).getByRole("button", { name: "Revoke token 1" })).toBeEnabled();
+    expect(within(open).queryByRole("button", { name: /Revoke/ })).toBeNull();
+    fireEvent.click(open);
+    const drawer = await screen.findByRole("dialog", { name: /Join token 1/ }, WAIT);
+    expect(within(drawer).getByRole("button", { name: "Revoke" })).toBeEnabled();
   });
 
   it("creates a join token in a drawer and shows it only once", async () => {
@@ -321,7 +366,11 @@ describe("Server › Cluster", () => {
     const { fake } = renderApp("/cluster", { cluster: true });
     fireEvent.click(await screen.findByRole("tab", { name: "Join tokens" }, WAIT));
     const tokens = await screen.findByRole("region", { name: "Join tokens" }, WAIT);
-    fireEvent.click(await within(tokens).findByRole("button", { name: "Revoke token 1" }, WAIT));
+    await within(tokens).findByText("Join token 1", {}, WAIT);
+    const row = rowOf(tokens, "Join token 1");
+    fireEvent.click(row);
+    const drawer = await screen.findByRole("dialog", { name: /Join token 1/ }, WAIT);
+    fireEvent.click(within(drawer).getByRole("button", { name: "Revoke" }));
     const confirm = await screen.findByRole("dialog", { name: "Revoke join token?" });
     fireEvent.click(within(confirm).getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(calls(fake, "DELETE", "/cluster/join-tokens/q9wd")).toHaveLength(1));
@@ -587,7 +636,98 @@ describe("cluster helpers", () => {
       summary: "Clock skew",
       href: nodeHref(live, "status"),
     });
+    const skewed = diag("clock_skew");
+    expect(
+      nodeHealthItem(
+        {
+          ...skewed,
+          caps: {
+            ...skewed.caps,
+            diagnostics: {
+              ...skewed.caps.diagnostics,
+              os: "windows",
+              sampledAt: new Date(at + 3400).toISOString(),
+              clock: {
+                clockSkewNs: 3.4e9,
+                rttNs: 20e6,
+                uncertaintyNs: 3.41e9,
+                boundNs: 2e9,
+                boundKnown: true,
+                sampledAt: new Date(at + 3400).toISOString(),
+                ready: false,
+                lastStepNs: 0,
+                sampleUnavailable: false,
+              },
+            },
+          },
+        },
+        false,
+        "warn",
+        at,
+      ).summary,
+    ).toContain(
+      "Clock is about 3.4 s ahead of the database. Turn on automatic time sync on n1. Windows: Settings → Time & language → Date & time → Sync now.",
+    );
     expect(item(live, "ok", true)).toMatchObject({ level: "unknown", summary: "Stale status" });
+  });
+
+  it("shows a Live TV node idle by placement as idle, not as a problem", () => {
+    // Health reads freshness against the real clock.
+    const at = Date.now();
+    const tv = (readyExisting: boolean, inactive: boolean) => ({
+      ...base.self,
+      id: "tv",
+      name: "tv",
+      lastSeen: new Date(at).toISOString(),
+      live: true,
+      caps: {
+        ...base.self.caps,
+        roles: ["livetv"],
+        diagnostics: {
+          sampledAt: new Date(at).toISOString(),
+          readyExisting,
+          acceptingNew: readyExisting,
+          draining: false,
+          ...(inactive ? { inactive: true, inactiveReason: "liveTVServerNodes" as const } : {}),
+        },
+      },
+    });
+    const idle = tv(true, true);
+    expect(clusterNodeHealth(base, idle, false)).toBe("off");
+    expect(nodeHealthItem(idle, false, "off", at)).toMatchObject({
+      level: "off",
+      statusLabel: "Idle",
+      summary: "Not running Live TV. Live TV is set to run on the server nodes.",
+    });
+    // A real readiness failure still shows, idle or not.
+    expect(clusterNodeHealth(base, tv(false, true), false)).toBe("error");
+    expect(clusterNodeHealth(base, tv(true, false), false)).toBe("ok");
+  });
+});
+
+describe("Live TV placement on the Cluster page", () => {
+  it("names the unavailable Live TV node in the failover sentence", async () => {
+    renderApp("/cluster", { cluster: true, liveTVWorker: "offline" });
+    expect(
+      await screen.findByText(
+        "tv-box is offline. Live TV runs on den, attic until tv-box is back.",
+        {},
+        WAIT,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("calls a node idle by placement Idle in Health, as Nodes does", async () => {
+    renderApp("/cluster", { cluster: true, liveTVWorker: "idle" });
+    const heading = await screen.findByRole("heading", { name: "Health" }, WAIT);
+    const panel = heading.closest("section") ?? heading.parentElement!.parentElement!;
+    const row = (await within(panel as HTMLElement).findByText("tv-box", {}, WAIT)).closest("li")!;
+    expect(within(row).getByText("Idle")).toBeInTheDocument();
+    expect(within(row).queryByText("Healthy")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Nodes" }));
+    const nodes = await screen.findByRole("table", {}, WAIT);
+    const tvRow = within(nodes).getByText("tv-box").closest("tr")!;
+    expect(within(tvRow).getByText("Idle")).toBeInTheDocument();
   });
 });
 
@@ -626,13 +766,21 @@ describe("Cluster details elsewhere", () => {
 
   it("edits the local weight from the cluster node drawer", async () => {
     const { fake } = renderApp("/cluster?tab=nodes", { cluster: true });
-    fireEvent.click(await screen.findByRole("button", { name: "Manage this node" }, WAIT));
-    const drawer = await screen.findByRole("dialog", { name: "Manage" });
-    const weight = await within(drawer).findByLabelText("Node weight", {}, WAIT);
+    const denRow = await screen.findByRole("row", { name: /den/ }, WAIT);
+    fireEvent.click(within(denRow).getByRole("link", { name: "den" }));
+    const drawer = await screen.findByRole("dialog", { name: /den/ }, WAIT);
+    const weight = await within(drawer).findByLabelText("Share weight", {}, WAIT);
+    await waitFor(() => expect(weight).toBeEnabled(), WAIT);
     fireEvent.change(weight, { target: { value: "3" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(calls(fake, "PUT", "/config/server")).toHaveLength(1), WAIT);
-    expect(calls(fake, "PUT", "/config/server")[0]!.body).toMatchObject({ clusterWeight: 3 });
+    fireEvent.click(await within(drawer).findByRole("button", { name: "Save changes" }, WAIT));
+    await waitFor(
+      () => expect(calls(fake, "POST", "/cluster/nodes/n-den/control")).toHaveLength(1),
+      WAIT,
+    );
+    expect(calls(fake, "POST", "/cluster/nodes/n-den/control")[0]!.body).toMatchObject({
+      boot: "boot-n-den",
+      patch: { weight: 3 },
+    });
   });
 
   it("hides node weight on a standalone server", async () => {
@@ -647,10 +795,15 @@ describe("Cluster details elsewhere", () => {
     expect(await within(snaps).findByText("den (this node)", {}, WAIT)).toBeInTheDocument();
     expect(within(snaps).getByText("attic")).toBeInTheDocument();
     const remote = fake.state.backups.find((b) => b.remote)!;
-    expect(within(snaps).getByRole("button", { name: `Download ${remote.name}` })).toBeDisabled();
+    fireEvent.click(within(snaps).getByText("attic"));
+    const drawer = await screen.findByRole("dialog", { name: "Snapshot" });
+    expect(within(drawer).getByText(remote.name)).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "Download" })).toBeDisabled();
+    expect(within(drawer).getByRole("button", { name: "Restore" })).toBeDisabled();
     expect(
-      within(snaps).getByText("Stored on attic: download it from that node's admin page"),
+      within(drawer).getByText("Stored on attic: download it from that node's admin page"),
     ).toBeVisible();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     const dir = await screen.findByLabelText("Shared backup folder", {}, WAIT);
     fireEvent.change(dir, { target: { value: "/mnt/backups/ether" } });
     fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
@@ -666,7 +819,7 @@ describe("Cluster details elsewhere", () => {
   it("has no shared folder or location column on a standalone server", async () => {
     renderApp("/maintenance/backups");
     const snaps = await screen.findByRole("region", { name: "Snapshots" }, WAIT);
-    await within(snaps).findByRole("button", { name: /^Download/ }, WAIT);
+    await within(snaps).findByRole("table", {}, WAIT);
     expect(within(snaps).queryByText("Location")).toBeNull();
     expect(screen.queryByLabelText("Shared backup folder")).toBeNull();
   });

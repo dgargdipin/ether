@@ -262,8 +262,12 @@ func (t *ownedTimeline) producerChanging() {
 	t.warmSlate()
 }
 
-func (t *ownedTimeline) setCopyOutputDeadline(copyVideo, holdCopyCut bool) {
+func (t *ownedTimeline) setRelayOutputDeadline(guardEncoded, copyVideo, holdCopyCut bool) {
 	t.mu.Lock()
+	// A relay that starts in copy mode can begin encoding mid-session.
+	// Keep the deadline after its first cut clears changingProducer and
+	// preserve the coverage of timelines inherited from passthrough.
+	t.guardOutputDeadline = t.guardOutputDeadline || guardEncoded
 	t.copyOutputDeadline = copyVideo
 	t.holdCopyCut = holdCopyCut
 	t.mu.Unlock()
@@ -1161,9 +1165,10 @@ func (t *ownedTimeline) waitStartedSegments(ctx context.Context, count int) erro
 
 // segment returns segment seq, waiting briefly when the client asks for the
 // one about to be published.
-func (t *ownedTimeline) segment(ctx context.Context, seq int64) (*ownedSegment, error) {
+func (t *ownedTimeline) segment(ctx context.Context, seq int64) (*ownedSegment, bool, error) {
 	deadline := time.NewTimer(2 * max(t.targetDuration(), 2*time.Second))
 	defer deadline.Stop()
+	paced := false
 	for {
 		t.mu.Lock()
 		t.trimWindowLocked()
@@ -1172,22 +1177,23 @@ func (t *ownedTimeline) segment(ctx context.Context, seq int64) (*ownedSegment, 
 			t.mu.Unlock()
 			data, err := snapshot.bytes()
 			if err != nil {
-				return nil, err
+				return nil, paced, err
 			}
 			snapshot.data = data
-			return &snapshot, nil
+			return &snapshot, paced, nil
 		}
 		if t.closed || seq < t.nextSeq || seq > t.nextSeq+2 {
 			t.mu.Unlock()
-			return nil, core.ErrNotFound
+			return nil, paced, core.ErrNotFound
 		}
+		paced = true
 		ch := t.notify
 		t.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, paced, ctx.Err()
 		case <-deadline.C:
-			return nil, core.ErrNotFound
+			return nil, paced, core.ErrNotFound
 		case <-ch:
 		}
 	}

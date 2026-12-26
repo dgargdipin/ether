@@ -130,7 +130,7 @@ func TestHostBackoffSpacesFailuresAndResetsOnSuccess(t *testing.T) {
 		t.Fatalf("delay(5) = %v, want capped 40ms", d)
 	}
 
-	b.failure("slow.example:443")
+	b.failure("slow.example:443", time.Now())
 	if got := b.failureCount("slow.example:443"); got != 1 {
 		t.Fatalf("failureCount = %d, want 1", got)
 	}
@@ -144,7 +144,7 @@ func TestHostBackoffSpacesFailuresAndResetsOnSuccess(t *testing.T) {
 	}
 
 	// Success clears failure count and backoff immediately.
-	b.failure("slow.example:443")
+	b.failure("slow.example:443", time.Now())
 	advance(0)
 	b.success("slow.example:443")
 	if got := b.failureCount("slow.example:443"); got != 0 {

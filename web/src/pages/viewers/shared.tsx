@@ -173,7 +173,7 @@ export function OrderedLanguagePicker({
                       disabled={disabled || idx === 0}
                       aria-label={t("Move {language} earlier", { language: label })}
                       onClick={() => move(idx, idx - 1)}
-                      className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg disabled:opacity-35"
+                      className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg disabled:opacity-35 max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center"
                     >
                       <ArrowLeft size={12} />
                     </button>
@@ -182,7 +182,7 @@ export function OrderedLanguagePicker({
                       disabled={disabled || idx === list.length - 1}
                       aria-label={t("Move {language} later", { language: label })}
                       onClick={() => move(idx, idx + 1)}
-                      className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg disabled:opacity-35"
+                      className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg disabled:opacity-35 max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center"
                     >
                       <ArrowRight size={12} />
                     </button>
@@ -193,7 +193,7 @@ export function OrderedLanguagePicker({
                   disabled={disabled}
                   aria-label={t("Remove {language}", { language: label })}
                   onClick={() => onChange(list.filter((_, i) => i !== idx))}
-                  className="rounded p-0.5 text-fg-muted hover:bg-danger/10 hover:text-danger disabled:opacity-35"
+                  className="rounded p-0.5 text-fg-muted hover:bg-danger/10 hover:text-danger disabled:opacity-35 max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center"
                 >
                   <X size={12} />
                 </button>
@@ -300,6 +300,7 @@ export type StreamRules = {
   loudness: boolean;
   nightMode: boolean;
   dialogueBoost: boolean;
+  plexBoostDialog: string;
 };
 
 export type ShowMemory = {
@@ -319,6 +320,7 @@ const INITIAL_RULES: StreamRules = {
   loudness: false,
   nightMode: false,
   dialogueBoost: false,
+  plexBoostDialog: "dialogue",
 };
 
 /** Fill gaps in a server response (older servers send null language lists). */
@@ -342,6 +344,12 @@ const SUBTITLE_MODES = localized(() => [
   { value: "forced-only", label: t("Forced tracks only") },
   { value: "foreign-only", label: t("Only for foreign audio") },
   { value: "always", label: t("Always on") },
+]);
+
+const PLEX_BOOST_DIALOG_OPTIONS = localized(() => [
+  { value: "dialogue", label: t("Dialogue boost") },
+  { value: "night", label: t("Night mode") },
+  { value: "both", label: t("Both") },
 ]);
 
 function subtitleModeHelp(mode: string): string {
@@ -415,7 +423,7 @@ export function StreamRulesFields({
               title={t("Audio languages")}
 
               control={
-                <div className="w-72 max-w-full">
+                <div className="w-full sm:w-72">
                   <OrderedLanguagePicker
                     ariaLabel={t("Audio languages")}
                     value={value.audioLanguages}
@@ -448,7 +456,7 @@ export function StreamRulesFields({
               title={t("Subtitle languages")}
 
               control={
-                <div className="w-72 max-w-full">
+                <div className="w-full sm:w-72">
                   <OrderedLanguagePicker
                     ariaLabel={t("Subtitle languages")}
                     value={value.subtitleLanguages}
@@ -463,7 +471,7 @@ export function StreamRulesFields({
               title={t("Show subtitles")}
               description={subtitleModeHelp(value.subtitleMode)}
               control={
-                <div className="w-64">
+                <div className="w-full sm:w-64">
                   <Select
                     aria-label={t("Show subtitles")}
                     value={value.subtitleMode}
@@ -483,7 +491,7 @@ export function StreamRulesFields({
               setting="subtitle-style"
               title={t("Subtitle style")}
               control={
-                <div className="w-64">
+                <div className="w-full sm:w-64">
                   <Select
                     aria-label={t("Subtitle style")}
                     value={value.subtitleStyle}
@@ -512,7 +520,7 @@ export function StreamRulesFields({
               setting="size"
               title={t("Size")}
               control={
-                <div className="w-64">
+                <div className="w-full sm:w-64">
                   <Select
                     aria-label={t("Size")}
                     value={appearance.fontSize}
@@ -533,7 +541,7 @@ export function StreamRulesFields({
               title={t("Text colour")}
               description={t("A hex colour, such as #ffffff.")}
               control={
-                <div className="w-40">
+                <div className="w-full sm:w-40">
                   <Input
                     aria-label={t("Text colour")}
                     value={appearance.fontColor}
@@ -548,7 +556,7 @@ export function StreamRulesFields({
               setting="background"
               title={t("Background")}
               control={
-                <div className="flex w-72 items-center gap-2">
+                <div className="flex w-full flex-col gap-2 sm:w-72 sm:flex-row sm:items-center">
                   <Select
                     aria-label={t("Background")}
                     value={appearance.backgroundStyle}
@@ -575,7 +583,7 @@ export function StreamRulesFields({
               setting="position"
               title={t("Position")}
               control={
-                <div className="w-64">
+                <div className="w-full sm:w-64">
                   <Select
                     aria-label={t("Position")}
                     value={appearance.position}
@@ -608,8 +616,8 @@ export function StreamRulesFields({
             {(
               [
                 ["loudness", t("Normalize loudness")],
-                ["nightMode", t("Night mode compression")],
                 ["dialogueBoost", t("Boost centre-channel dialogue")],
+                ["nightMode", t("Night mode compression")],
               ] as const
             ).map(([key, label]) => (
               <SettingsRow
@@ -632,6 +640,26 @@ export function StreamRulesFields({
                 }
               />
             ))}
+            <SettingsRow
+              setting="plex-boost-dialog"
+              title={t('Plex "Boost Dialog" switch turns on')}
+              control={
+                <div className="w-full sm:w-64">
+                  <Select
+                    aria-label={t('Plex "Boost Dialog" switch turns on')}
+                    value={value.plexBoostDialog}
+                    disabled={disabled}
+                    onChange={(e) => set("plexBoostDialog", e.target.value)}
+                  >
+                    {PLEX_BOOST_DIALOG_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              }
+            />
           </MoreOptions>
         </SettingsSection>
       ) : null}

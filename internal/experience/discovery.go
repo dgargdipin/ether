@@ -12,9 +12,13 @@ func FilterDiscovery(ctx context.Context, viewer *core.User, visibility Visibili
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	out := make([]DiscoveryCandidate, 0, len(rows))
 	for _, row := range rows {
+		rowCtx := ctx
+		if visibility.PrepareTitleScope != nil {
+			rowCtx = visibility.PrepareTitleScope(ctx, viewer, row.Items)
+		}
 		items := make([]core.Title, 0, len(row.Items))
 		for i := range row.Items {
-			if visibility.RowTitle(ctx, viewer, &row.Items[i], row.Purpose == frontend.RowWatchlist) {
+			if visibility.RowTitle(rowCtx, viewer, &row.Items[i], row.Purpose == frontend.RowWatchlist) {
 				items = append(items, row.Items[i])
 			}
 		}
@@ -47,12 +51,28 @@ func filterDiscoveryPass(ctx context.Context, viewer *core.User, visibility Visi
 				continue
 			}
 			decisions[k] = false
-			if visibility.TitleAllowed(viewer, title) {
-				pending = append(pending, *title)
+			pending = append(pending, *title)
+		}
+		// The policy reads its stored evidence (share labels, owner tags,
+		// title facts) for the row once; each check below then reads none.
+		evidenceCtx := ctx
+		if preparer, ok := visibility.Policy.(frontend.VisibilityEvidencePreparer); ok && len(pending) != 0 {
+			evidenceCtx = preparer.PrepareVisibilityEvidence(ctx, viewer, pending)
+		}
+		rowCtx := evidenceCtx
+		scoped := visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer)
+		if scoped {
+			rowCtx = visibility.PrepareTitleScope(evidenceCtx, viewer, pending)
+		}
+		kept := pending[:0]
+		for i := range pending {
+			if visibility.TitleAllowedContext(rowCtx, viewer, &pending[i]) {
+				kept = append(kept, pending[i])
 			}
 		}
-		if !watchlist {
-			available := visibility.Available(ctx, viewer, pending)
+		pending = kept
+		if !watchlist && !scoped {
+			available := visibility.Available(evidenceCtx, viewer, pending)
 			keep := make(map[core.RatingKey]bool, len(available))
 			for _, title := range available {
 				keep[title.Key] = true
@@ -67,7 +87,7 @@ func filterDiscoveryPass(ctx context.Context, viewer *core.User, visibility Visi
 		}
 		for i := range pending {
 			title := &pending[i]
-			decisions[key(*title)] = visibility.Playable(ctx, viewer, title)
+			decisions[key(*title)] = visibility.RowTitle(rowCtx, viewer, title, watchlist || !scoped)
 		}
 		items := make([]core.Title, 0, len(row.Items))
 		for _, title := range row.Items {
@@ -110,7 +130,7 @@ func loadDiscovery(ctx context.Context, viewer *core.User, visibility Visibility
 		for _, row := range rows {
 			items := make([]core.Title, 0, len(row.Items))
 			for i := range row.Items {
-				if visibility.TitleAllowed(viewer, &row.Items[i]) {
+				if visibility.TitleAllowedContext(ctx, viewer, &row.Items[i]) {
 					items = append(items, row.Items[i])
 				}
 			}

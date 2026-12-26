@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"net/url"
 	"testing"
 	"time"
 
@@ -18,8 +19,8 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 	// A provider-signed link: its query is part of the signature, so it
 	// carries an escaped character the answer must not re-encode.
 	const (
-		signedURL  = "https://x-cdn.torbox.to/dl/9182/Movie.2024.1080p.mkv?r=2&token=a%2Bb%3Dc"
-		signedEdge = "x-cdn.torbox.to"
+		signedURL  = "https://cdn.example/dl/9182/Movie.2024.1080p.mkv?r=2&sig=a%2Bb%3Dc"
+		signedEdge = "cdn.example"
 		providerID = "torbox-0" // Payload.Provider holds the config id, not the label
 	)
 
@@ -42,35 +43,44 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 		edge string
 	}{
 		{
-			name: "torbox link on the route it was minted onto",
+			name: "TorBox uses server delivery",
 			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: fresh},
-			want: true, edge: signedEdge,
+		},
+		{
+			name: "legacy TorBox token URL stays on the server",
+			pl: Payload{Kind: config.DebridTorBox, Provider: providerID,
+				URL: "https://nexus-001.wnam.tb-cdn.io/file?token=" + url.QueryEscape(responseCanary), Expires: fresh},
+		},
+		{
+			name: "authenticated TorBox relay payload stays on the server",
+			pl: Payload{Kind: config.DebridTorBox, Provider: providerID,
+				URL: "https://nexus-001.wnam.tb-cdn.io/file?token=", TorBoxTokenHost: "nexus-001.wnam.tb-cdn.io", Expires: fresh},
 		},
 		{
 			// Service.fresh treats a payload with no recorded expiry as
 			// usable, and DirectURL reports that back rather than inventing one.
 			name: "no recorded expiry",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: signedURL},
 			want: true, edge: signedEdge,
 		},
 		{
 			name: "expiry beyond the engine's staleness margin",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: time.Now().Add(2 * linkMargin)},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: signedURL, Expires: time.Now().Add(2 * linkMargin)},
 			want: true, edge: signedEdge,
 		},
 		{
 			// The margin is the engine's own: inside it the link is one the
 			// engine is about to regenerate, and the player would keep the old one.
 			name: "expiry inside the engine's staleness margin",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: time.Now().Add(linkMargin / 2)},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: signedURL, Expires: time.Now().Add(linkMargin / 2)},
 		},
 		{
 			name: "expired signature",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: time.Now().Add(-time.Hour)},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: signedURL, Expires: time.Now().Add(-time.Hour)},
 		},
 		{
 			name:    "host rejected the link before its signed expiry",
-			pl:      Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: fresh},
+			pl:      Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: signedURL, Expires: fresh},
 			expired: true,
 		},
 		{
@@ -86,7 +96,7 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 			// Ether reads a replay edge with redirects refused; a player sent
 			// there reaches a host Ether itself would not follow.
 			name: "link stood on a replay edge",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: fresh, OnReplayEdge: true},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: signedURL, Expires: fresh, OnReplayEdge: true},
 		},
 		{
 			name: "other debrid provider",
@@ -120,28 +130,28 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 		},
 		{
 			name: "plain http link",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: "http://x-cdn.torbox.to/dl/9182/Movie.mkv", Expires: fresh},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: "http://x-cdn.torbox.to/dl/9182/Movie.mkv", Expires: fresh},
 		},
 		{
 			// Credentials in the target would travel to the player's request.
 			name: "link carries userinfo",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: "https://user@x-cdn.torbox.to/dl/9182/Movie.mkv", Expires: fresh},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: "https://user@x-cdn.torbox.to/dl/9182/Movie.mkv", Expires: fresh},
 		},
 		{
 			name: "link does not parse",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: "https://x-cdn torbox.to/dl/9182", Expires: fresh},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: "https://x-cdn torbox.to/dl/9182", Expires: fresh},
 		},
 		{
 			name: "link empty",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, Expires: fresh},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, Expires: fresh},
 		},
 		{
 			name: "link has no host",
-			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: "https://", Expires: fresh},
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: "https://", Expires: fresh},
 		},
 		{
 			name:   "file already released",
-			pl:     Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: fresh},
+			pl:     Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: signedURL, Expires: fresh},
 			closed: true,
 		},
 	}

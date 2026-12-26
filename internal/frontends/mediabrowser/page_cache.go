@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 const browseCacheLimit = 128
@@ -24,11 +27,17 @@ const browseCacheMaxBody = 1 << 20
 const cachedDetailWarmLimit = 5 * time.Second
 
 type cachedBody struct {
-	code  int
-	ctype string
-	body  []byte
-	at    time.Time
-	until time.Time
+	code               int
+	ctype              string
+	body               []byte
+	at                 time.Time
+	until              time.Time
+	checks             responseexpiry.Checks
+	availability       uint64
+	availabilityScoped bool
+	// partial pages lack rows deferred work had not prepared yet. They are
+	// kept under the home-work epoch check in checks and sent as no-store.
+	partial bool
 
 	// warm is the play warm-up the handler started for this page; a cached
 	// copy starts it again (zero Item when the handler did not).
@@ -44,7 +53,6 @@ type detailWarm struct {
 	release string
 }
 
-type releaseBoundaryKey struct{}
 type changingVersionMenuKey struct{}
 
 // An indexer search can change the version menu without changing any of the
@@ -88,44 +96,110 @@ func newBrowseCache() *browseCache {
 // wrap serves cacheable browse pages from memory. warm, when set, restarts
 // the play warm-up the handler began for a cached detail page: apps such as
 // Jellyfin Web fetch that page again right before Play.
-func (c *browseCache) wrap(next http.Handler, fresh func() frontend.PageFreshness, warm func(*http.Request, detailWarm)) http.Handler {
+func (c *browseCache) wrap(next http.Handler, host frontend.Host, warm func(*http.Request, detailWarm)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !cacheableBrowse(r) || fresh == nil {
+		path := r.URL.Path
+		homeFeed := r.Method == http.MethodGet && (strings.HasSuffix(path, "/Latest") ||
+			strings.HasSuffix(path, "/Resume") || strings.HasSuffix(path, "/NextUp"))
+		output := w
+		var cap *bodyCapture
+		var partial atomic.Bool
+		var expiry *responseexpiry.Expiry
+		if homeFeed {
+			// Completion can be reported after a handler writes its first
+			// JSON chunk. Hold Home feeds until their cache policy is known.
+			cap = &bodyCapture{ResponseWriter: w, buffered: true}
+			w = cap
+			parent := r.Context()
+			var ctx context.Context
+			ctx, expiry = host.TrackScopedBrowseExpiry(parent)
+			r = r.WithContext(frontend.WithHomeWorkPending(ctx, func() {
+				partial.Store(true)
+				frontend.ReportHomeWorkPending(parent)
+			}))
+			defer func() { cap.flush(partial.Load() || expiry.Partial()) }()
+		}
+		if !cacheableBrowse(r) || host.PageFreshness == nil {
 			next.ServeHTTP(w, r)
 			return
 		}
-		key := browseCacheKey(fresh(), r)
-		if body, ok := c.get(key); ok {
+		fresh := host.PageFreshness()
+		var listing string
+		if homeFeed {
+			viewer, _, err := requestViewer(r)
+			if err != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			revision, supported, err := homeListing(r.Context(), host.Experience, viewer)
+			if err != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if supported {
+				listing, fresh.Watch = revision, 0
+			}
+		}
+		availability := fresh.Availability
+		fresh.Availability = 0
+		key := browseCacheKey(fresh, r) + "|" + listing
+		if body, ok := c.get(key, host.BrowseClock()); ok && !partial.Load() && !expiry.Partial() &&
+			(body.availability == availability || body.availabilityScoped) && body.checks.Valid(r.Context()) {
+			perftrace.CacheHit(r.Context())
 			if body.warm.item != 0 && warm != nil {
 				warm(r, body.warm)
 			}
-			h := w.Header()
+			h := output.Header()
 			h.Set("Content-Type", body.ctype)
-			w.WriteHeader(body.code)
-			_, _ = w.Write(body.body)
+			if body.partial {
+				h.Set("Cache-Control", "no-store")
+				h.Del("ETag")
+			}
+			output.WriteHeader(body.code)
+			_, _ = output.Write(body.body)
 			return
 		}
-		cap := &bodyCapture{ResponseWriter: w}
+		if cap == nil {
+			cap = &bodyCapture{ResponseWriter: w}
+		}
 		// A stored hash is joined inside the handler. Hashing that has not
 		// finished stays on the background worker; the cache must not wait for it.
-		var until time.Time
 		var warmed detailWarm
 		var changingVersionMenu bool
-		ctx := context.WithValue(frontend.WithoutSynchronousArtworkMetadata(r.Context()), releaseBoundaryKey{}, &until)
+		ctx := frontend.WithoutSynchronousArtworkMetadata(r.Context())
+		if expiry == nil {
+			ctx, expiry = host.TrackScopedBrowseExpiry(ctx)
+		}
+		if strings.HasSuffix(r.URL.Path, "/Items") {
+			expiry.TrackAvailability()
+		}
 		ctx = context.WithValue(ctx, detailWarmKey{}, &warmed)
 		ctx = context.WithValue(ctx, changingVersionMenuKey{}, &changingVersionMenu)
 		next.ServeHTTP(cap, r.WithContext(ctx))
-		if !changingVersionMenu && cap.code == http.StatusOK && cap.buf.Len() > 0 && cap.buf.Len() <= browseCacheMaxBody {
-			c.put(key, cachedBody{code: cap.code, ctype: cap.Header().Get("Content-Type"), body: append([]byte(nil), cap.buf.Bytes()...), at: time.Now(), until: until, warm: warmed})
+		incomplete := partial.Load() || expiry.Partial()
+		if incomplete {
+			// Kept until pending work finishes (core.HomeWorkSettled):
+			// rebuilding before then reads the same unfinished inputs.
+			expiry.MarkPartial()
+		}
+		if changingVersionMenu || cap.code != http.StatusOK || cap.buf.Len() == 0 || cap.buf.Len() > browseCacheMaxBody || cap.Header().Get("Cache-Control") == "no-store" {
+			return
+		}
+		until, err := expiry.Resolve(ctx)
+		checks := expiry.Checks()
+		if err == nil && responseexpiry.Valid(until, host.BrowseClock()) && checks.Valid(ctx) &&
+			host.PageFreshness().Availability == availability {
+			c.put(key, cachedBody{code: cap.code, ctype: cap.Header().Get("Content-Type"), body: append([]byte(nil), cap.buf.Bytes()...), at: time.Now(), until: until, checks: checks, warm: warmed,
+				availability: availability, availabilityScoped: expiry.TracksAvailability() && expiry.AvailabilityScoped(), partial: incomplete})
 		}
 	})
 }
 
-func (c *browseCache) get(key string) (cachedBody, bool) {
+func (c *browseCache) get(key string, now time.Time) (cachedBody, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	body, ok := c.m[key]
-	if ok && !body.until.IsZero() && !time.Now().Before(body.until) {
+	if ok && !responseexpiry.Valid(body.until, now) {
 		delete(c.m, key)
 		return cachedBody{}, false
 	}
@@ -153,6 +227,14 @@ func cacheableBrowse(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
+	if caller, _ := r.Context().Value(principalKey{}).(principal); caller.apiKey && strings.EqualFold(p, "/Items") {
+		// Local paths and Arr snapshots can change independently of the
+		// catalogue generations used to cache ordinary browse pages.
+		fields := fieldSet(r)
+		if fields["path"] && fields["providerids"] {
+			return false
+		}
+	}
 	if playlistBrowse(r) {
 		return false
 	}
@@ -231,9 +313,11 @@ func browseCacheKey(f frontend.PageFreshness, r *http.Request) string {
 
 type bodyCapture struct {
 	http.ResponseWriter
-	code  int
-	buf   bytes.Buffer
-	wrote bool
+	code     int
+	buf      bytes.Buffer
+	wrote    bool
+	buffered bool
+	headers  http.Header
 }
 
 func (c *bodyCapture) WriteHeader(code int) {
@@ -242,14 +326,39 @@ func (c *bodyCapture) WriteHeader(code int) {
 	}
 	c.code = code
 	c.wrote = true
-	c.ResponseWriter.WriteHeader(code)
+	if c.buffered {
+		c.headers = c.Header().Clone()
+	} else {
+		c.ResponseWriter.WriteHeader(code)
+	}
 }
 
 func (c *bodyCapture) Write(p []byte) (int, error) {
+	if c.buffered {
+		c.WriteHeader(http.StatusOK)
+		return c.buf.Write(p)
+	}
 	if !c.wrote {
-		c.code = http.StatusOK
-		c.wrote = true
+		c.code, c.wrote = http.StatusOK, true
 	}
 	_, _ = c.buf.Write(p)
 	return c.ResponseWriter.Write(p)
+}
+
+func (c *bodyCapture) flush(partial bool) {
+	headers := c.ResponseWriter.Header()
+	if c.wrote {
+		clear(headers)
+		for name, values := range c.headers {
+			headers[name] = values
+		}
+	}
+	if partial {
+		headers.Set("Cache-Control", "no-store")
+		headers.Del("ETag")
+	}
+	if c.wrote {
+		c.ResponseWriter.WriteHeader(c.code)
+		_, _ = c.ResponseWriter.Write(c.buf.Bytes())
+	}
 }

@@ -8,12 +8,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/text/language"
 	"golang.org/x/text/language/display"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // Catalogue helpers for the Collection Studio's pickers.
@@ -62,17 +65,92 @@ func (s *Service) SearchTitles(ctx context.Context, q string, t core.MediaType, 
 	if t == core.TypeMovie || t == core.TypeShow {
 		types = []core.MediaType{t}
 	}
-	catItems, err := s.cat.Search(ctx, q, types, limit)
-	if err != nil {
-		return nil, err
+	var plugins <-chan []core.Title
+	if pc := s.pluginCatalog(); t == "" && pc != nil {
+		plugins = frontend.StartSearchRead(ctx, func(ctx context.Context) []core.Title {
+			items, _ := pc.SearchTitles(ctx, q, "", limit)
+			return items
+		})
 	}
-	if t == "" {
-		if pc := s.pluginCatalog(); pc != nil {
-			plugItems, _ := pc.SearchTitles(ctx, q, "", limit)
+	catItems, err := s.cat.Search(catalog.WithTitlePicker(ctx), q, types, limit)
+	if plugins != nil {
+		plugItems := frontend.ReadSearchResult(ctx, plugins)
+		if len(plugItems) > 0 {
 			return mergeSearchResults(catItems, plugItems, limit), nil
 		}
 	}
-	return catItems, nil
+	return catItems, err
+}
+
+// SearchEpisodeTitles provides whole episode names to the console's title
+// search without changing the media types returned by its title pickers.
+func (s *Service) SearchEpisodeTitles(ctx context.Context, query string, limit int) ([]core.Title, error) {
+	if core.IsShortSearch(query) || catalog.IsExternalTitleSearch(query) {
+		return nil, nil
+	}
+	ctx = core.WithSearchLocalOnly(ctx)
+	items, err := s.cat.Search(ctx, query, []core.MediaType{core.TypeEpisode}, limit)
+	if err != nil {
+		return nil, err
+	}
+	match := catalog.TitleNameMatcher(query)
+	items = slices.DeleteFunc(items, func(t core.Title) bool {
+		return match(t) == catalog.UnmatchedTitleName
+	})
+	// Probe only bounded episode-name prefixes. The remaining words must
+	// name that episode's own show before the combined match can rank.
+	words := core.FoldSearchWords(query)
+	if !slices.ContainsFunc(items, catalog.ExactTitleMatcher(query)) && len(words) > 1 {
+		probe, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		at := make(map[core.RatingKey]int, len(items))
+		for i, item := range items {
+			at[item.Key] = i
+		}
+		for split := min(len(words)-1, 12); split > 0 && probe.Err() == nil; split-- {
+			episodeName, showName := strings.Join(words[:split], " "), strings.Join(words[split:], " ")
+			episodes, err := s.cat.Search(probe, episodeName, []core.MediaType{core.TypeEpisode}, max(limit, 24))
+			if err != nil {
+				break
+			}
+			episodeMatch, showMatch := catalog.ExactTitleMatcher(episodeName), catalog.ExactTitleMatcher(showName)
+			for _, episode := range episodes {
+				show := core.Title{Title: episode.ShowTitle, AlternativeTitles: episode.ShowAlternativeTitles}
+				if !episodeMatch(episode) || !showMatch(show) {
+					continue
+				}
+				episode.SearchExactName = strings.Join(words, " ")
+				if i, exists := at[episode.Key]; exists {
+					items[i].SearchExactName = episode.SearchExactName
+				} else {
+					at[episode.Key] = len(items)
+					items = append(items, episode)
+				}
+			}
+		}
+	}
+	catalog.RankTitleNames(query, items)
+	items = items[:min(len(items), limit)]
+	if cache, ok := s.cat.(interface {
+		CachedGetMany(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	}); ok {
+		var keys []core.RatingKey
+		for _, episode := range items {
+			if episode.StillPath == "" && episode.PosterPath == "" && episode.ShowKey != 0 && !slices.Contains(keys, episode.ShowKey) {
+				keys = append(keys, episode.ShowKey)
+			}
+		}
+		if len(keys) > 0 {
+			if parents, err := cache.CachedGetMany(ctx, keys); err == nil {
+				for i := range items {
+					if items[i].StillPath == "" && items[i].PosterPath == "" {
+						items[i].PosterPath = parents[items[i].ShowKey].PosterPath
+					}
+				}
+			}
+		}
+	}
+	return items, nil
 }
 
 // Facets lists filter values over the browsable catalogue: genre, decade,

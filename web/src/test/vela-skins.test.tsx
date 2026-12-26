@@ -73,8 +73,8 @@ describe("Vela Skins console section", () => {
             enabled: true,
             status: {
               webPlayerReady: true,
-              addresses: ["http://192.168.68.65:32550/vela"],
-              connectUrls: ["http://192.168.68.65:32550/vela"],
+              addresses: ["http://192.168.1.65:32550/vela"],
+              connectUrls: ["http://192.168.1.65:32550/vela"],
               lan: "reachable",
               wan: "unknown",
               clients24h: 0,
@@ -107,7 +107,7 @@ describe("Vela Skins console section", () => {
       if (path === "/web-player") {
         return {
           available: true,
-          players: [{ id: "vela", url: "http://192.168.68.65:32550/vela/" }],
+          players: [{ id: "vela", url: "http://192.168.1.65:32550/vela/" }],
         };
       }
       if (path === "/vela/skins" && !options?.method) {
@@ -174,7 +174,7 @@ describe("Vela Skins console section", () => {
     fireEvent.click(screen.getByRole("button", { name: "Install skin" }));
     const urlInput = await screen.findByLabelText("Package URL");
     fireEvent.change(urlInput, {
-      target: { value: "http://192.168.68.10:8080/aurora.vskin" },
+      target: { value: "http://192.168.1.10:8080/aurora.vskin" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
 

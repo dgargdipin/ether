@@ -3,8 +3,8 @@ package app
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/admin"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
@@ -46,7 +46,25 @@ func (a *App) installAddon(ctx context.Context, in plugins.AddonInstall) (plugin
 // and resolver (adapters.ExpandAddonIndexers): the owner's rows and plugin
 // sources in the one search order.
 func (a *App) addonIndexers(ctx context.Context, c config.Config) []config.Indexer {
-	return adapters.ExpandAddonIndexers(ctx, a.pluginManager(), c.Indexers, c.PluginIndexers)
+	mgr := a.pluginManager()
+	if mgr == nil && a.extendRT != nil {
+		// Keep the configured identities available to discovery if the
+		// host failed to start. Live add-on requests still need the host.
+		records, _, err := plugins.LoadSourceUpgradeRecords(ctx, a.db, a.cfg)
+		if err == nil {
+			return adapters.OrderSourceRows(c.Indexers, adapters.PluginSourceRows(records, c.PluginIndexers, false))
+		}
+		if a.indexers != nil {
+			var lastKnown []config.Indexer
+			for _, client := range a.indexers.Clients() {
+				if row := client.Config(); row.IsAddon() {
+					lastKnown = append(lastKnown, row)
+				}
+			}
+			return adapters.OrderSourceRows(c.Indexers, lastKnown)
+		}
+	}
+	return adapters.ExpandAddonIndexers(ctx, mgr, c.Indexers, c.PluginIndexers)
 }
 
 // migrateLegacyStremio moves the add-on roles entered by link outside the
@@ -83,8 +101,12 @@ func (a *App) reapplyAddonIndexers() {
 	if a.indexers == nil || a.cfg == nil {
 		return
 	}
-	c := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Read()))
+	a.applyAddonIndexerConfig(context.Background(), a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Read())))
+}
+
+func (a *App) applyAddonIndexerConfig(ctx context.Context, c config.Config) {
 	a.indexers.ApplyConfig(c)
+	a.syncVaultSourceNames(ctx, c.Indexers)
 	if a.resolver != nil {
 		a.resolver.UpdateConfig(c)
 	}

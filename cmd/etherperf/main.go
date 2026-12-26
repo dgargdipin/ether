@@ -98,6 +98,7 @@ func runReal(ctx context.Context, args []string) (int, error) {
 	conc := f.Int("concurrency", 8, "concurrent viewers in the concurrent phase")
 	concRounds := f.Int("concurrent-rounds", 2, "rounds per concurrent viewer")
 	background := f.Bool("background", true, "run a phase beside a catalogue-shaped background writer")
+	backgroundSync := f.Int("background-sync", 0, "also run a phase beside a real catalogue sync of this many new titles (etherperf syncbench's list phases, from this process)")
 	only := f.String("clients", "", "comma-separated client names (default all)")
 	stepNames := f.String("steps", "", "comma-separated substrings of step names to replay (default all)")
 	casesFile := f.String("plex-cases", "", "JSON file of named local Plex metadata/postplay paths to replay")
@@ -106,7 +107,11 @@ func runReal(ctx context.Context, args []string) (int, error) {
 	pgURL := f.String("pg", "", "run the copy on this empty PostgreSQL database (copied in as `ether cluster init` does); implies -background=false")
 	bodies := f.Bool("bodies", false, "save the last warm response of each viewer, client and step under OUT/bodies")
 	keepProviders := f.Bool("keep-providers", false, "keep the copy's Usenet, debrid and indexer settings (outbound stays blocked), so availability work runs as in production")
+	readyTimeout := f.Duration("ready-timeout", defaultReadyTimeout, "maximum time to wait for Ether to be ready")
 	_ = f.Parse(args)
+	if *readyTimeout <= 0 {
+		return 2, fmt.Errorf("-ready-timeout must be positive")
+	}
 	if *source == "" {
 		return 2, fmt.Errorf("-source is required")
 	}
@@ -202,7 +207,7 @@ func runReal(ctx context.Context, args []string) (int, error) {
 	// The measured build migrates its own copy: this tool's migrations may
 	// be newer than a baseline build's, and must not reach its schema.
 	log("migrating the copy with the measured build")
-	migrated, err := migrateCopy(ctx, server, data, *port, dir)
+	migrated, err := migrateCopy(ctx, server, data, *port, dir, *readyTimeout)
 	if err != nil {
 		return 2, fmt.Errorf("migrate: %w", err)
 	}
@@ -223,7 +228,7 @@ func runReal(ctx context.Context, args []string) (int, error) {
 	}
 	trace := filepath.Join(dir, "trace.jsonl")
 	log("starting server on 127.0.0.1:%d (outbound network blocked)", *port)
-	srv, err := startServer(ctx, server, data, *port, trace, filepath.Join(dir, "server.log"))
+	srv, err := startServer(ctx, server, data, *port, trace, filepath.Join(dir, "server.log"), *readyTimeout)
 	if err != nil {
 		return 2, err
 	}
@@ -284,6 +289,18 @@ func runReal(ctx context.Context, args []string) (int, error) {
 		if noWriterLoad {
 			log("busy-writer phase delivered no writer load")
 		}
+	}
+	if *backgroundSync > 0 && *pgURL == "" {
+		log("sync: warm rounds beside a catalogue sync of %d titles", *backgroundSync)
+		report, err := runBackgroundSync(ctx, filepath.Join(data, "ether.db"), *backgroundSync, func(ctx context.Context) {
+			for ctx.Err() == nil {
+				r.Sequential(ctx, "sync", viewers, consoleOnlyOwner(cs))
+			}
+		})
+		if err != nil {
+			return 2, fmt.Errorf("background sync: %w", err)
+		}
+		meta = append(meta, "catalogue-sync phase: "+report)
 	}
 	srv.stop()
 	byTag, _, readErr := perfharness.ReadTrace(trace)

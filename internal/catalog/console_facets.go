@@ -60,7 +60,7 @@ CREATE INDEX catalog_keywords_console_lower ON catalog_keywords(LOWER(keyword),k
 // a separate generation from catalogue metadata.
 func (c *Catalog) ConsoleCount(ctx context.Context, f core.Filter) (int, bool, error) {
 	f = c.viewerPaging(ctx, f)
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return 0, false, err
 	}

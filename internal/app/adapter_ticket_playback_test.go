@@ -100,7 +100,7 @@ func TestAdapterTicketRangeFailover(t *testing.T) {
 					return nil, core.ErrNotAvailable
 				},
 				PrepareTicket: func(ctx context.Context, v *core.Viewer, grant frontendadapter.StreamGrant, token string, accept []string) (*frontendadapter.PreparedTicket, error) {
-					return a.prepareAdapterTicketRange(ctx, v, grant.Adapter, token, -1, accept, in)
+					return a.prepareAdapterTicketRange(ctx, v, grant.Adapter, token, -1, accept, in, "")
 				},
 			})
 			rec := httptest.NewRecorder()
@@ -172,7 +172,7 @@ func TestAdapterTicketSeekAfterTTL(t *testing.T) {
 			return nil, core.ErrNotAvailable
 		},
 		PrepareTicket: func(ctx context.Context, v *core.Viewer, grant frontendadapter.StreamGrant, token string, accept []string) (*frontendadapter.PreparedTicket, error) {
-			return a.prepareAdapterTicketRange(ctx, v, grant.Adapter, token, -1, accept, in)
+			return a.prepareAdapterTicketRange(ctx, v, grant.Adapter, token, -1, accept, in, "")
 		},
 	})
 	request := func(url, byteRange string) *httptest.ResponseRecorder {

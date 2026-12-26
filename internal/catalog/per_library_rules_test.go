@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -131,7 +132,7 @@ func TestLibraryScopedTallyTotalsAndFacets(t *testing.T) {
 	}
 
 	// Canonical catalogue visibility and unscoped browse still include Naruto.
-	if !c.Visible(&core.Title{Key: narutoKey, Type: core.TypeShow, Keywords: []string{"anime"}, Released: rel}) {
+	if !c.Visible(context.Background(), &core.Title{Key: narutoKey, Type: core.TypeShow, Keywords: []string{"anime"}, Released: rel}) {
 		t.Fatal("library-scoped hide rule must not hide title canonically")
 	}
 	unscoped, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeShow}, Limit: 10})
@@ -153,7 +154,7 @@ func TestLibraryScopedTallyTotalsAndFacets(t *testing.T) {
 	}
 
 	// Verify tallyTotal directly succeeds (indexed tally path, not full scan).
-	where, args, err := c.browseWhere(scopedFilter)
+	where, args, err := c.browseWhere(ctx, scopedFilter)
 	if err != nil {
 		t.Fatal(err)
 	}

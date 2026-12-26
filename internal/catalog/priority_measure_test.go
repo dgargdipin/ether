@@ -29,7 +29,7 @@ func TestPriorityMeasure(t *testing.T) {
 	if os.Getenv("ETHER_PRIORITY_MEASURE") == "" {
 		t.Skip("ETHER_PRIORITY_MEASURE not set")
 	}
-	const latency = 50 * time.Millisecond // recorded lean-fetch p50 from bb-worker-server
+	const latency = 50 * time.Millisecond // recorded lean-fetch p50 from a lab server
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(latency)
 		id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/movie/"), "/tv/")

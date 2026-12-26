@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 const (
@@ -23,6 +26,7 @@ type Cmd struct {
 	cancel  context.CancelFunc
 	mu      sync.Mutex
 	cleanup func()
+	wait    func() error
 }
 
 func CommandContext(parent context.Context, timeout time.Duration, name string, args ...string) *Cmd {
@@ -46,7 +50,8 @@ func CommandContext(parent context.Context, timeout time.Duration, name string, 
 }
 func (c *Cmd) Start() error {
 	c.mu.Lock()
-	if err := c.Cmd.Start(); err != nil {
+	waitCmd, err := encguard.Start(c.ctx, encguard.Guard(c.Cmd))
+	if err != nil {
 		c.mu.Unlock()
 		c.cancel()
 		return err
@@ -55,16 +60,36 @@ func (c *Cmd) Start() error {
 	if err != nil {
 		Stop(c.Cmd)
 		c.mu.Unlock()
-		_ = c.Cmd.Wait()
+		_, _ = waitCmd()
 		c.cancel()
 		return err
 	}
 	c.cleanup = cleanup
+	c.wait = sync.OnceValue(func() error { return c.waitProcess(waitCmd) })
 	c.mu.Unlock()
 	return nil
 }
+
+// Wait reports the exit of a successfully started command.
 func (c *Cmd) Wait() error {
-	err := c.Cmd.Wait()
+	if c.wait == nil {
+		return fmt.Errorf("media tool was not started")
+	}
+	return c.wait()
+}
+
+// Abort kills and reaps an unfinished streaming command. Defer it after Start
+// to cover early returns and panics while consuming a pipe.
+func (c *Cmd) Abort() {
+	if c.wait == nil {
+		return
+	}
+	c.cancel()
+	_ = c.Wait()
+}
+
+func (c *Cmd) waitProcess(waitCmd func() (*os.ProcessState, error)) error {
+	_, err := waitCmd()
 	c.mu.Lock()
 	Stop(c.Cmd)
 	if c.cleanup != nil {

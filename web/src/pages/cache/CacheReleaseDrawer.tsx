@@ -16,7 +16,7 @@ import {
   parseTime,
   relativeTime,
 } from "../../lib/format";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 import { qualityLabel, rangeLabel, type ReleaseInfo } from "../../lib/releases";
 import { useTitle } from "../../lib/titles";
 import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
@@ -30,6 +30,7 @@ import {
   selectionReason,
   shelfStateLabel,
   statusPills,
+  preloadModeLabel,
 } from "./reasons";
 
 type CachedRelease = CacheSnapshot["releases"][number];
@@ -124,12 +125,7 @@ function warmingRuleLabel(
   let rule = "";
   switch (primaryCode) {
     case "shelf":
-      rule =
-        policy?.preloadSource === "popular"
-          ? t("Managed preload shelf · Catalogue popularity")
-          : policy?.preloadSource === "recent"
-            ? t("Managed preload shelf · Newest releases")
-            : t("Managed preload shelf · Smart household blend");
+      rule = t("Managed preload shelf · {mode}", { mode: preloadModeLabel(policy?.preloadSource) });
       break;
     case "detail-warm":
       rule = t("Detail-page warming");
@@ -193,7 +189,7 @@ function formatSpanRange(start: number, end: number): string {
 
 function DetailRow({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid grid-cols-[8.5rem_1fr] gap-3 py-2 text-sm">
+    <div className="grid grid-cols-1 gap-0.5 py-2 text-sm sm:grid-cols-[8.5rem_1fr] sm:gap-3">
       <dt className="text-fg-muted">{label}</dt>
       <dd className="min-w-0 break-words text-fg">{children}</dd>
     </div>
@@ -206,7 +202,7 @@ function ReleasePoster({ ratingKey, title }: { ratingKey?: number; title: string
     <Artwork
       src={detail?.poster}
       alt={title}
-      title={title}
+      title=""
       className="aspect-[2/3] w-16 shrink-0 rounded-lg border border-border shadow-xs"
     />
   );
@@ -358,6 +354,7 @@ export function CacheReleaseDrawer({
     ? snapshot?.preload.selection?.find((s) => s.key === ratingKey)
     : undefined;
 
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const causes = release?.reason?.causes ?? [];
   const primaryCode = causes[0]?.code ?? "unrecorded";
   const shelfCause = causes.find((c) => c.code === "shelf" && c.shelf);
@@ -469,12 +466,14 @@ export function CacheReleaseDrawer({
               {info ? (
                 <p className="text-xs text-fg-muted">{qualityLabel(info)}</p>
               ) : release.reason?.source && !isOpaqueId(release.reason.source) ? (
-                <p className="truncate text-xs text-fg-muted">{release.reason.source}</p>
+                <p className="text-xs text-fg-muted max-md:whitespace-normal max-md:break-all md:truncate">
+                  {release.reason.source}
+                </p>
               ) : null}
               {ratingKey ? (
                 <Link
                   to={releaseTitleHref(String(ratingKey))}
-                  className="inline-block text-xs font-medium text-primary hover:underline"
+                  className="inline-block text-xs font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
                 >
                   {t("Manage title releases")}
                 </Link>
@@ -546,12 +545,12 @@ export function CacheReleaseDrawer({
                 {release.Size > 0 ? ` / ${formatBytes(release.Size)}` : ""}
               </DetailRow>
               <DetailRow label={t("Cache key")}>
-                <span className="flex min-w-0 items-center gap-2">
+                <span className="flex min-w-0 items-start gap-2 md:items-center">
                   <code
-                    className="min-w-0 truncate rounded bg-bg-subtle px-2 py-1 font-mono text-xs text-fg-muted"
+                    className="min-w-0 rounded bg-bg-subtle px-2 py-1 font-mono text-xs text-fg-muted max-md:whitespace-normal max-md:break-all md:truncate"
                     title={release.ReleaseID}
                   >
-                    {compactKey(release.ReleaseID)}
+                    {isPhone ? release.ReleaseID : compactKey(release.ReleaseID)}
                   </code>
                   <CopyButton value={release.ReleaseID} label={t("Copy cache key")} />
                 </span>
@@ -574,7 +573,7 @@ export function CacheReleaseDrawer({
               <DetailRow label={t("Storage")}>
                 {storageKind}
                 {snapshot?.directory ? (
-                  <span className="block truncate font-mono text-xs text-fg-muted">
+                  <span className="block font-mono text-xs text-fg-muted max-md:whitespace-normal max-md:break-all md:truncate">
                     {snapshot.directory}
                   </span>
                 ) : null}

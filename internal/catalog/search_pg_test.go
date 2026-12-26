@@ -1,12 +1,74 @@
 package catalog
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestPostgresTitlePickerReusesBoundedPostingRead(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.Postgres {
+		t.Skip("PostgreSQL picker postings")
+	}
+	ctx := t.Context()
+	c.RunPostgresStoredLexicon(ctx)
+	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready || !c.storedRankReady(ctx) {
+		t.Fatal("stored posting ranks are pending")
+	}
+
+	// Both names contribute to the same range. It must retain one ranked
+	// result per title when read whole and when walked in tier order.
+	var titles []core.Title
+	for i := range storedPostingCompleteRead + 1 {
+		titles = append(titles, core.Title{
+			Key:           core.MovieKey(int64(i + 1)),
+			Type:          core.TypeMovie,
+			Title:         fmt.Sprintf("Starlight %d", i),
+			OriginalTitle: fmt.Sprintf("Starshine %d", i),
+		})
+	}
+	arms := []storedPostingArm{{
+		gram: "n:star", gramEnd: "n:stas", gramStrict: true,
+		kinds: "'movie'", tier: postingNameStart,
+	}}
+	const window = 8
+	check := func(t *testing.T, count int) {
+		t.Helper()
+		original := c.renderStoredPostingRanks(ctx, arms, "", nil, window, false)
+		picker := c.renderPostingRanks(ctx, arms, "", nil, window, false, true)
+		if strings.Count(picker.sql, "picker_postings AS MATERIALIZED") != 1 ||
+			strings.Contains(picker.sql, "posting_hits") {
+			t.Fatalf("picker did not reuse the rows from its bounded probe: %s", picker.sql)
+		}
+		want, err := c.readLexemeRankSource(ctx, original.groupTitles(), UnmatchedTitleName, window)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.readLexemeRankSource(ctx, picker.groupTitles(), UnmatchedTitleName, window)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != count || !slices.Equal(got, want) {
+			t.Fatalf("picker ranks = %+v, want %d hits matching %+v", got, count, want)
+		}
+	}
+
+	if err := c.upsertMany(ctx, titles[:2], upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("complete range", func(t *testing.T) { check(t, 2) })
+
+	if err := c.upsertMany(ctx, titles[2:], upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("long range", func(t *testing.T) { check(t, window) })
+}
 
 func TestTitleMatchPostgresUsesUnionForTrigrams(t *testing.T) {
 	cond, args := titleMatchForDialect(store.Postgres, "", "gilded", true)
@@ -28,7 +90,7 @@ func TestTitleMatchPostgresUsesUnionForTrigrams(t *testing.T) {
 
 func TestSearchLiteralPostgresQueryAndWalkCount(t *testing.T) {
 	q, args := searchLiteralPostgresQuery("gilded", "'season','episode'", "adult=0 AND ", "popularity", " AND 1=?", []any{1}, 2022, 5, false, true)
-	if strings.Count(q, "UNION") != 1 || strings.Contains(q, "EXISTS") || !strings.Contains(q, "ILIKE") {
+	if strings.Count(q, "UNION") != 1 || strings.Count(q, "EXISTS") != 2 || strings.Count(q, searchWithoutAlias("catalog_titles.key")) != 2 || !strings.Contains(q, "ILIKE") {
 		t.Fatalf("unexpected postgres searchLiteral SQL: %s", q)
 	}
 	if strings.Count(q, "?") != len(args) {
@@ -41,7 +103,7 @@ func TestSearchLiteralPostgresQueryAndWalkCount(t *testing.T) {
 	}
 
 	cq, cargs := searchWalkCountQuery(store.Postgres, " AND adult=0", "", "love", nil, searchDenseMatches, true)
-	if strings.Count(cq, "UNION") != 1 || strings.Contains(cq, "EXISTS") || !strings.Contains(cq, "ILIKE") {
+	if strings.Count(cq, "UNION") != 1 || strings.Count(cq, "EXISTS") != 2 || strings.Count(cq, searchWithoutAlias("catalog_titles.key")) != 2 || !strings.Contains(cq, "ILIKE") {
 		t.Fatalf("unexpected postgres searchWalkCount SQL: %s", cq)
 	}
 	if strings.Count(cq, "?") != len(cargs) {
@@ -140,9 +202,56 @@ func TestPostgresShortPeoplePrefixAndPaging(t *testing.T) {
 	}
 	if c.pgSearchReady.Load() {
 		short, _ := c.personPrefixSQL(namematch.Parse("vek"), 20)
-		long, _ := c.personPrefixSQL(namematch.Parse("kravitz"), 20)
+		long, _ := c.personPrefixSQL(namematch.Parse("vek kravitz"), 20)
 		if strings.Contains(short, "ether_search_key") || !strings.Contains(long, "ether_search_key") {
-			t.Fatalf("unexpected short/long token routing\nshort: %s\nlong: %s", short, long)
+			t.Fatalf("unexpected short token or multi-word routing\nshort: %s\nmulti-word: %s", short, long)
 		}
+	}
+}
+
+func TestPostgresSingleTokenPeoplePrefixUsesLexemeIndex(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.Postgres {
+		t.Skip("PostgreSQL person prefix index")
+	}
+	ctx := t.Context()
+	for _, stmt := range []string{
+		// "Sta Ar" contains all the hex trigrams of "star" across its
+		// indexed tokens, but no token starts with "star".
+		`INSERT INTO catalog_person_names (person_tmdb, name, credits)
+		 SELECT n, 'Sta Ar ' || n, 100 FROM generate_series(100, 8291) n`,
+		`INSERT INTO catalog_person_names (person_tmdb, name, credits) VALUES
+		 (1,'Star',1), (2,'A Star',2), (3,'Star Jones',5), (4,'A Stárling',30),
+		 (5,'Starlake B',30), (6,'S Tar',7), (7,'Star Hidden',0), (8,'Northstar Field',40)`,
+		`VACUUM (ANALYZE) catalog_person_names`,
+	} {
+		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Exercise routing with the optional trigram search path available.
+	c.pgSearchReady.Store(true)
+	query, args := c.personPrefixSQL(namematch.Parse("star"), peopleSearchCandidateCap)
+	if strings.Contains(query, "ether_search_key") {
+		t.Fatalf("single-token prefix still probes hex trigrams: %s", query)
+	}
+	var plan string
+	if err := c.db.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, `"Index Name": "catalog_person_names_search_tokens"`) {
+		t.Fatalf("person prefix did not use the lexeme index: %s", plan)
+	}
+
+	got, err := c.MatchPeople(ctx, []string{"STAR"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for _, match := range got {
+		ids = append(ids, match.TMDB)
+	}
+	if want := []int64{6, 1, 3, 2, 4, 5}; !slices.Equal(ids, want) {
+		t.Fatalf("ranked matches = %v, want %v", ids, want)
 	}
 }

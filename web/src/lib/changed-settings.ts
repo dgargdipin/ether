@@ -3,9 +3,9 @@ import { api } from "./api";
 import { explainEntry, explainId, explainIds, splitExplainId } from "./explain";
 
 /**
- * Which settings differ from the server's built-in defaults. A setting is
- * comparable when its explain entry has `config` path(s); the live config and
- * `GET /api/config/defaults` are loaded once per page load and shared.
+ * Which settings differ from the server's defaults. A setting is comparable
+ * when its explain entry has `config` path(s). The server returns the live
+ * config and its comparison baseline together, and saves refresh both.
  */
 
 function isEmpty(v: unknown): boolean {
@@ -66,33 +66,42 @@ interface Loaded {
 }
 
 let loaded: Loaded | null = null;
-let promise: Promise<void> | null = null;
+let request: Promise<Loaded> | null = null;
 const listeners = new Set<() => void>();
 
-function load() {
-  if (promise) return;
-  promise = Promise.all([api.getConfig(), api.getConfigDefaults()])
-    .then(([config, defaults]) => {
+export function loadChangedSettings(): Promise<Loaded> {
+  if (request) return request;
+  const pending: Promise<Loaded> = api
+    .getConfigComparison()
+    .then(({ config, defaults }) => {
       const changed = new Set<string>();
       for (const id of explainIds()) {
         const { scope, key } = splitExplainId(id);
         if (differsFromDefault(key, config, defaults, scope)) changed.add(id);
       }
-      loaded = { changed };
+      return { changed };
     })
-    .catch(() => {
-      // No defaults to compare with: nothing is shown as changed.
-      loaded = { changed: new Set() };
-    })
-    .finally(() => {
-      for (const l of listeners) l();
+    .catch(() => ({ changed: new Set<string>() }))
+    .then((result) => {
+      // A save may have started a newer read while this request was in flight.
+      if (request !== pending) return request ?? result;
+      loaded = result;
+      for (const listener of listeners) listener();
+      return result;
     });
+  request = pending;
+  return pending;
+}
+
+export function refreshChangedSettings() {
+  request = null;
+  void loadChangedSettings();
 }
 
 /** Test hook: forget what was loaded. */
 export function resetChangedSettings() {
   loaded = null;
-  promise = null;
+  request = null;
   for (const l of listeners) l();
 }
 
@@ -119,7 +128,7 @@ export function useChangedSettings(enabled = true): ChangedSettings {
     () => loaded,
   );
   useEffect(() => {
-    if (enabled && !snap) load();
+    if (enabled && !snap) void loadChangedSettings();
   }, [enabled, snap]);
   return {
     ready: snap !== null,
@@ -129,4 +138,10 @@ export function useChangedSettings(enabled = true): ChangedSettings {
     },
     changedKeys: snap ? [...snap.changed] : EMPTY,
   };
+}
+
+/** Whether the setting differs from its default. */
+export function useIsChanged(key: string, scope?: string): boolean {
+  const comparable = configPaths(key, scope).length > 0;
+  return useChangedSettings(comparable).isChanged(key, scope);
 }

@@ -51,8 +51,10 @@ const (
 
 // Manifest is the EPP/1 manifest document served at GET /manifest.json.
 type Manifest struct {
+	Adult         bool                 `json:"adult,omitempty"`
 	ID            string               `json:"id"`
 	Version       string               `json:"version"`
+	MinEther      string               `json:"minEther,omitempty"`
 	Name          string               `json:"name"`
 	Description   string               `json:"description,omitempty"`
 	Logo          string               `json:"logo,omitempty"`
@@ -160,6 +162,7 @@ type ScheduleEntry struct {
 
 // Permissions declares the host access a plugin requests.
 type Permissions struct {
+	TCP         *TCPPermission     `json:"tcp,omitempty"`
 	Network     []string           `json:"network,omitempty"`
 	Catalog     string             `json:"catalog,omitempty"`
 	Viewers     *ViewerPermissions `json:"viewers,omitempty"`
@@ -384,9 +387,13 @@ const (
 
 // PosterBadgeSetMeta declares one poster overlay badge set contributed by a plugin (#594).
 type PosterBadgeSetMeta struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Description string `json:"description,omitempty"`
+	// RatingMark opts into poster ratings. Push a single value/scale label per title.
+	RatingMark string `json:"ratingMark,omitempty"`
+	// RatingIconSVG is an optional static SVG (up to 8192 bytes). RatingMark remains the text fallback.
+	RatingIconSVG string `json:"ratingIconSvg,omitempty"`
+	Key           string `json:"key"`
+	Label         string `json:"label"`
+	Description   string `json:"description,omitempty"`
 }
 
 // BadgeTitleRef identifies a canonical movie or show by TMDB and/or IMDb id.
@@ -448,18 +455,21 @@ type Presentations struct {
 
 // MediaKindMeta declares one content kind; each kind becomes its own library.
 type MediaKindMeta struct {
-	Key     string          `json:"key"`
-	Label   string          `json:"label"`
-	Media   string          `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
-	Library KindLibraryDecl `json:"library"`
-	Levels  []KindLevel     `json:"levels"`
-	Fields  []KindField     `json:"fields,omitempty"`
-	Art     []KindArt       `json:"art,omitempty"`
-	Present Presentations   `json:"present,omitempty"`
-	Browse  KindBrowseDecl  `json:"browse"`
-	Sync    KindSyncDecl    `json:"sync"`
-	Cache   *KindCacheDecl  `json:"cache,omitempty"`
-	Match   *KindMatchDecl  `json:"match,omitempty"`
+	// SearchCategories are the default indexer categories for this library.
+	SearchCategories []int           `json:"searchCategories,omitempty"`
+	Key              string          `json:"key"`
+	Label            string          `json:"label"`
+	Media            string          `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
+	MetadataOnly     bool            `json:"metadataOnly,omitempty"`
+	Library          KindLibraryDecl `json:"library"`
+	Levels           []KindLevel     `json:"levels"`
+	Fields           []KindField     `json:"fields,omitempty"`
+	Art              []KindArt       `json:"art,omitempty"`
+	Present          Presentations   `json:"present,omitempty"`
+	Browse           KindBrowseDecl  `json:"browse"`
+	Sync             KindSyncDecl    `json:"sync"`
+	Cache            *KindCacheDecl  `json:"cache,omitempty"`
+	Match            *KindMatchDecl  `json:"match,omitempty"`
 	// Lyrics: the provider implements LyricsProvider (POST /ether/v1/kinds/{kind}/lyrics).
 	Lyrics bool `json:"lyrics,omitempty"`
 	// Related: the provider implements RelatedProvider (POST /ether/v1/kinds/{kind}/related).
@@ -597,12 +607,14 @@ type KindLevel struct {
 
 // KindField is one declared item field.
 type KindField struct {
-	Key     string   `json:"key"`
-	Type    string   `json:"type"` // string|int|float|bool|date|duration|enum|strings|people
-	Label   string   `json:"label"`
-	Indexed bool     `json:"indexed,omitempty"`
-	Enum    []string `json:"enum,omitempty"`
-	Values  []string `json:"values,omitempty"`
+	Key         string   `json:"key"`
+	Type        string   `json:"type"` // string|int|float|bool|date|duration|enum|strings|people
+	Label       string   `json:"label"`
+	Indexed     bool     `json:"indexed,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	Presence    bool     `json:"presence,omitempty"`
+	FacetValues []string `json:"facetValues,omitempty"`
+	Values      []string `json:"values,omitempty"`
 	// Rules opts a field out of rule and facet pickers when false.
 	Rules *bool `json:"rules,omitempty"`
 }
@@ -653,9 +665,15 @@ const (
 
 // KindSyncDecl is how a kind's items reach Ether's store.
 type KindSyncDecl struct {
-	Mode    string `json:"mode"` // pull|push
-	Refresh string `json:"refresh,omitempty"`
-	Undo    string `json:"undo,omitempty"` // snapshots|ids, push only
+	Mode    string            `json:"mode"` // pull|push
+	Refresh string            `json:"refresh,omitempty"`
+	OnOpen  *KindOpenSyncDecl `json:"onOpen,omitempty"`
+	Undo    string            `json:"undo,omitempty"` // snapshots|ids, push only
+}
+
+// KindOpenSyncDecl opts a pull library into refresh on an owner visit.
+type KindOpenSyncDecl struct {
+	Job string `json:"job,omitempty"` // optional /ether/job/ name to prepare the catalogue
 }
 
 // KindCacheDecl is the per-library blob cache budget; 0 means server default.
@@ -750,14 +768,17 @@ type SetupStep struct {
 	LinkLabel     string            `json:"linkLabel,omitempty"`
 }
 
-// SetupPairing declares two distinct plugin routes under /ether/v1/setup/<step>/.
+// SetupPairing selects an Ether adapter or two distinct plugin-issued routes.
 type SetupPairing struct {
-	Start string `json:"start"`
-	Poll  string `json:"poll"`
+	Adapter string `json:"adapter,omitempty"` // Key of this plugin's frontend adapter with pairingPaths.
+	Start   string `json:"start,omitempty"`   // POST returns a SetupPairingChallenge.
+	Poll    string `json:"poll,omitempty"`    // POST returns a SetupPairingResult.
 }
 
 // SourceMeta describes a stream source contribution.
 type SourceMeta struct {
+	// Scope controls where Ether offers this source. Empty means shared.
+	Scope     string         `json:"scope,omitempty"`
 	Class     string         `json:"class"`
 	Abilities []string       `json:"abilities,omitempty"`
 	Limits    map[string]any `json:"limits,omitempty"`
@@ -793,6 +814,8 @@ type FileCoverageResponse struct {
 type SourceSearchMeta struct {
 	Categories []int    `json:"categories"`
 	Lookups    []string `json:"lookups,omitempty"`
+	// Background lets Ether send scheduled and warm-up category searches.
+	Background bool `json:"background,omitempty"`
 }
 
 // ChannelsMeta describes a Live TV channel contribution.
@@ -1100,6 +1123,12 @@ type StreamItem struct {
 	Ether       *StreamEtherExt `json:"ether,omitempty"`
 }
 
+// SourceNZBStream returns a category search result served by Routes.SourceNZB.
+// Use a stable ID for each document and its optional archive password.
+func SourceNZBStream(id, releaseName, password string) StreamItem {
+	return StreamItem{Ether: &StreamEtherExt{NZB: id, ReleaseName: releaseName, Password: password}}
+}
+
 // SearchPurpose explains why Ether started a hosted source search. An empty
 // or unknown purpose calls for a conservative search.
 type SearchPurpose string
@@ -1166,9 +1195,15 @@ type SourceSearchRequest struct {
 type SourceSearchResponse = StreamResponse
 
 // SourceNZBRequest names an NZB a category search supplied by route ID
-// (GET /ether/nzb/{id}). Answer with the XML document as text.
+// (GET /ether/nzb/{id}). Use SourceNZB for XML or SourceNZBURL for a download.
 type SourceNZBRequest struct {
 	ID string `json:"id"`
+}
+
+// SourceNZBDownload asks Ether to download and keep an NZB up to 50 MiB.
+type SourceNZBDownload struct {
+	URL      string `json:"url"`                // HTTP(S) URL on a host listed in permissions.network.
+	Password string `json:"password,omitempty"` // Archive password, overriding the search result's password when set.
 }
 
 // ReleaseFilesRequest is passed to a ReleaseFiles route handler
@@ -1205,6 +1240,10 @@ type SubtitleItem struct {
 	Label           string `json:"label,omitempty"`
 	Format          string `json:"format,omitempty"`
 	HearingImpaired bool   `json:"hearingImpaired,omitempty"`
+	// AITranslated marks a file the provider reports as AI or machine
+	// translated. Ether names it in the track label and does not choose it
+	// for automatic subtitles.
+	AITranslated bool `json:"aiTranslated,omitempty"`
 }
 
 // SubtitlesRequest is passed to a Subtitles route handler.

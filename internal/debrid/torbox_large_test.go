@@ -174,7 +174,8 @@ func TestTorBoxDownloadTooLargeFailoverNoBreakerAndNoQueue(t *testing.T) {
 // failover to other providers and falsely blames the plugin).
 func TestTorBoxPreCachedZippedArchiveFailsOverAndSummarizes(t *testing.T) {
 	var deleted int
-	// The item's created_at shows the add made it, so cleanup may remove it.
+	// The item's created_at shows the add made it, but a wrong-content
+	// trial is not an uncached one: the removal rule keeps it.
 	answered := time.Date(2026, 12, 13, 19, 34, 25, 0, time.UTC)
 	tbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -217,8 +218,8 @@ func TestTorBoxPreCachedZippedArchiveFailsOverAndSummarizes(t *testing.T) {
 	if !strings.Contains(err.Error(), "No-Intro.zip") {
 		t.Fatalf("zipped solo Acquire err = %q, want file summary", err.Error())
 	}
-	if deleted != 1 {
-		t.Fatalf("cleanup delete count = %d, want 1", deleted)
+	if deleted != 0 {
+		t.Fatalf("cleanup delete count = %d, want 0", deleted)
 	}
 
 	// With a second provider configured, failover succeeds instead of aborting.

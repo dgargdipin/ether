@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -13,9 +14,11 @@ import (
 	"weak"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -32,6 +35,16 @@ func init() {
 	updated_at BIGINT NOT NULL
 );
 CREATE INDEX release_probes_updated ON release_probes(updated_at);`)
+	// Durable cross-play, cross-viewer container keyframe index cache keyed by
+	// verified release content identity (nzb:<sha256>, bt:<infoHash>, kind:...).
+	store.Register("playback_release_index", 1, `CREATE TABLE release_indexes (
+	content_key TEXT PRIMARY KEY,
+	size INTEGER NOT NULL,
+	source TEXT NOT NULL,
+	points_blob BLOB NOT NULL,
+	updated_at BIGINT NOT NULL
+);
+CREATE INDEX release_indexes_updated ON release_indexes(updated_at);`)
 }
 
 const (
@@ -104,8 +117,8 @@ func releaseProbeContentKeys(rel core.Release, rawPayload []byte, contentIDOf fu
 		if cid := contentIDOf(rel.ID); cid != "" {
 			// resolver.ContentIDForRelease already returns a scoped key for
 			// episode-targeted packs (hex TargetReleaseID); only scope raw
-			// unscoped nzb:/pre: keys so episode keys are never double-hashed.
-			if strings.HasPrefix(cid, nzb.ContentIDPrefix) || strings.HasPrefix(cid, core.PreFetchContentIDPrefix) || strings.HasPrefix(cid, "bt:") {
+			// unscoped nzb:/upload: keys so episode keys are never double-hashed.
+			if strings.HasPrefix(cid, nzb.ContentIDPrefix) || strings.HasPrefix(cid, core.UploadContentIDPrefix) || strings.HasPrefix(cid, "bt:") {
 				add(rel.ScopedContentID(cid))
 			} else {
 				add(cid)
@@ -176,51 +189,9 @@ func vaultTrackTarget(rel core.Release, rawPayload []byte, contentIDOf func(stri
 	return vk, 0, 0
 }
 
-func (m *Manager) preloadReleaseProbes() {
-	if m.deps.DB == nil {
-		return
-	}
+func (m *Manager) registerReleaseProbeCache() {
 	releaseProbePublication.Lock()
 	defer releaseProbePublication.Unlock()
-	rows, err := m.deps.DB.Query(`SELECT content_key, info_json FROM release_probes ORDER BY updated_at DESC LIMIT ?`, maxReleaseProbeCache+1)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	type probeEntry struct {
-		key  string
-		info core.MediaInfo
-	}
-	var loaded []probeEntry
-	count := 0
-	for rows.Next() {
-		var key, raw string
-		if err := rows.Scan(&key, &raw); err != nil {
-			continue
-		}
-		count++
-		if count > maxReleaseProbeCache {
-			break
-		}
-		if len(raw) > maxPersistedProbeBytes {
-			continue
-		}
-		if info, ok := decodePersistedProbe(raw); ok {
-			if facts, ok := persistedProbeFacts(info); ok {
-				loaded = append(loaded, probeEntry{key, facts})
-			}
-		}
-	}
-	if rows.Err() != nil {
-		return
-	}
-	m.releaseProbeMu.Lock()
-	m.releaseProbes = lru.New(lru.Options[string, core.MediaInfo]{MaxEntries: maxReleaseProbeCache})
-	for _, entry := range slices.Backward(loaded) {
-		m.releaseProbes.Add(entry.key, entry.info)
-	}
-	m.releaseProbesLoaded = count <= maxReleaseProbeCache
-	m.releaseProbeMu.Unlock()
 	releaseProbePublication.managers[weak.Make(m)] = struct{}{}
 }
 
@@ -249,6 +220,7 @@ func mergeKnownTrailerFacts(dst *core.MediaInfo, prev core.MediaInfo) {
 // noteReleaseProbeMemory updates the in-memory content-ID probe cache without
 // performing any disk or database I/O (safe on the play path).
 func (m *Manager) noteReleaseProbeMemory(rel core.Release, rawPayload []byte, info core.MediaInfo) (core.MediaInfo, []string, bool) {
+	rel = releaseProbePayloadScope(rel, rawPayload)
 	facts, ok := persistedProbeFacts(info)
 	if !ok {
 		return core.MediaInfo{}, nil, false
@@ -279,6 +251,7 @@ func (m *Manager) persistReleaseProbe(ctx context.Context, rel core.Release, raw
 }
 
 func (m *Manager) saveReleaseProbe(ctx context.Context, rel core.Release, rawPayload []byte, info core.MediaInfo, deferred bool) {
+	rel = releaseProbePayloadScope(rel, rawPayload)
 	facts, ok := persistedProbeFacts(info)
 	keys := releaseProbeContentKeys(rel, rawPayload, m.deps.ContentIDOf)
 	if !ok || len(keys) == 0 {
@@ -294,6 +267,9 @@ func (m *Manager) saveReleaseProbe(ctx context.Context, rel core.Release, rawPay
 			return err
 		}
 		return ts.SetTracks(wctx, vk, season, episode, merged)
+	}
+	if len(info.Keyframes) > 0 && facts.Size > 0 {
+		m.saveReleaseIndex(ctx, false, 0, rel, rawPayload, facts.Size, indexPointsOf(info.Keyframes), info.KeyframesSource, deferred)
 	}
 	if deferred && m.playbackWrites != nil {
 		m.mergeAndCacheReleaseProbe(keys, verified, core.CloneMediaInfo(facts), alias)
@@ -312,7 +288,7 @@ func (m *Manager) RecordReleaseProbe(ctx context.Context, rel core.Release, rawP
 	}
 }
 
-// releaseProbePublication serializes durable merges and preload registration.
+// releaseProbePublication serializes durable merges and cache registration.
 // Peers are weakly held, so a closed manager or test store can be collected.
 var releaseProbePublication = struct {
 	sync.Mutex
@@ -341,9 +317,6 @@ func (m *Manager) cacheReleaseProbeLocked(key string, facts core.MediaInfo) {
 	if m.releaseProbes == nil {
 		m.releaseProbes = lru.New(lru.Options[string, core.MediaInfo]{MaxEntries: maxReleaseProbeCache})
 	}
-	if !m.releaseProbes.Contains(key) && m.releaseProbes.Len() >= maxReleaseProbeCache {
-		m.releaseProbesLoaded = false
-	}
 	m.releaseProbes.Add(key, core.CloneMediaInfo(facts))
 }
 
@@ -355,13 +328,13 @@ func verifiedReleaseProbeKeys(rel core.Release, keys []string, opened bool) []st
 		}
 		return nil
 	}
-	pre := rel.PreFetchContentID()
-	if !slices.Contains(keys, pre) {
+	upload := rel.UploadContentID()
+	if !slices.Contains(keys, upload) {
 		return keys
 	}
 	var verified []string
 	for _, key := range keys {
-		if key != pre {
+		if key != upload {
 			verified = append(verified, key)
 		}
 	}
@@ -390,12 +363,8 @@ func (m *Manager) writeReleaseProbeFacts(ctx context.Context, keys, verified []s
 	releaseProbePublication.Lock()
 	defer releaseProbePublication.Unlock()
 
-	// A partial preload can be missing durable enrichment. A complete
-	// preload already includes successful writes from peers on this store.
-	m.releaseProbeMu.RLock()
-	complete := m.releaseProbesLoaded
-	m.releaseProbeMu.RUnlock()
-	if !complete && len(verified) > 0 {
+	// Merge durable enrichment for the verified keys before saving the new facts.
+	if len(verified) > 0 {
 		previous, err := m.loadReleaseProbeKeys(ctx, verified)
 		if err != nil {
 			return m.mergeAndCacheReleaseProbe(keys, verified, facts, aliasID), err
@@ -452,14 +421,46 @@ func (m *Manager) CachedProbeByKeys(keys []string) (core.MediaInfo, bool) {
 	return m.cachedProbeByKeys(context.Background(), keys)
 }
 
-func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.MediaInfo, bool) {
-	batch, _ := ctx.Value(preloadedReleaseProbesKey{}).(preloadedReleaseProbes)
-	var preloaded map[string]core.MediaInfo
-	if batch.generation == releaseProbePublication.generation.Load() {
-		preloaded = batch.facts
-	}
+// CachedProbesByKeys reads durable probe facts for an entire card page.
+func (m *Manager) CachedProbesByKeys(ctx context.Context, keys []string) map[string]core.MediaInfo {
+	out := make(map[string]core.MediaInfo)
+	var missing []string
+	seen := make(map[string]bool)
+	generation := releaseProbePublication.generation.Load()
+	page := requestReleaseProbePage(ctx)
 	m.releaseProbeMu.RLock()
-	complete := m.releaseProbesLoaded
+	for _, key := range keys {
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if info, ok := m.recentReleaseProbeLocked(key); ok {
+			out[key] = core.CloneMediaInfo(info)
+		} else if info, ok := preloadedProbe(ctx, page, key, generation); ok {
+			if len(info.Streams) != 0 {
+				out[key] = core.CloneMediaInfo(info)
+			}
+		} else {
+			missing = append(missing, key)
+		}
+	}
+	m.releaseProbeMu.RUnlock()
+	if len(missing) != 0 && m.deps.DB != nil {
+		probes, _ := m.readReleaseProbeKeys(ctx, missing, generation)
+		page.add(probes, generation)
+		for key, info := range probes {
+			if len(info.Streams) != 0 {
+				out[key] = info
+			}
+		}
+	}
+	return out
+}
+
+func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.MediaInfo, bool) {
+	generation := releaseProbePublication.generation.Load()
+	page := requestReleaseProbePage(ctx)
+	m.releaseProbeMu.RLock()
 	var fallback core.MediaInfo
 	var missing []string
 	for _, key := range keys {
@@ -470,10 +471,7 @@ func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.Me
 			fallback = info
 			break
 		}
-		if complete {
-			continue
-		}
-		if info, ok := preloaded[key]; ok {
+		if info, ok := preloadedProbe(ctx, page, key, generation); ok {
 			if len(info.Streams) != 0 {
 				fallback = info
 				break
@@ -485,7 +483,8 @@ func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.Me
 	m.releaseProbeMu.RUnlock()
 
 	if len(missing) != 0 && m.deps.DB != nil {
-		probes, err := m.loadReleaseProbeKeys(ctx, missing)
+		probes, err := m.readReleaseProbeKeys(ctx, missing, generation)
+		page.add(probes, generation)
 		if err == nil {
 			for _, key := range missing {
 				if info := probes[key]; len(info.Streams) != 0 {
@@ -515,9 +514,14 @@ func (m *Manager) RecordProbeByKeys(ctx context.Context, keys []string, info cor
 			unique = append(unique, key)
 		}
 	}
-	if len(unique) != 0 {
-		m.writeReleaseProbeFacts(ctx, unique, unique, facts, "")
+	if len(unique) == 0 {
+		return
 	}
+	if core.LocalResponse(ctx) {
+		m.mergeAndCacheReleaseProbe(unique, unique, facts, "")
+		return
+	}
+	m.writeReleaseProbeFacts(ctx, unique, unique, facts, "")
 }
 
 func itemProbeContentKey(key core.RatingKey) string {
@@ -559,6 +563,49 @@ func (m *Manager) CachedItemProbe(key core.RatingKey) (core.MediaInfo, bool) {
 	if m == nil || !key.IsPluginKey() {
 		return core.MediaInfo{}, false
 	}
+	liveInfo, liveFound := m.liveItemProbe(key)
+	if liveFound && len(liveInfo.Chapters) > 0 {
+		return core.CloneMediaInfo(liveInfo), true
+	}
+
+	if info, ok := m.CachedProbeByKeys([]string{itemProbeContentKey(key)}); ok &&
+		(!liveFound || len(info.Chapters) > len(liveInfo.Chapters)) {
+		return info, true
+	}
+	if liveFound {
+		return core.CloneMediaInfo(liveInfo), true
+	}
+	return core.MediaInfo{}, false
+}
+
+// CachedItemProbes reads durable facts for a set of plugin containers.
+func (m *Manager) CachedItemProbes(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]core.MediaInfo {
+	out := make(map[core.RatingKey]core.MediaInfo)
+	if m == nil {
+		return out
+	}
+	var pending []core.RatingKey
+	var contentKeys []string
+	for _, key := range keys {
+		if info, ok := m.liveItemProbe(key); ok {
+			out[key] = info
+			if len(info.Chapters) > 0 {
+				continue
+			}
+		}
+		pending = append(pending, key)
+		contentKeys = append(contentKeys, itemProbeContentKey(key))
+	}
+	durable := m.CachedProbesByKeys(ctx, contentKeys)
+	for i, key := range pending {
+		if info, ok := durable[contentKeys[i]]; ok && len(info.Chapters) > len(out[key].Chapters) {
+			out[key] = info
+		}
+	}
+	return out
+}
+
+func (m *Manager) liveItemProbe(key core.RatingKey) (core.MediaInfo, bool) {
 	var liveInfo core.MediaInfo
 	var liveFound bool
 	var liveAt time.Time
@@ -585,18 +632,7 @@ func (m *Manager) CachedItemProbe(key core.RatingKey) (core.MediaInfo, bool) {
 			}
 		}
 	}
-	if liveFound && len(liveInfo.Chapters) > 0 {
-		return core.CloneMediaInfo(liveInfo), true
-	}
-
-	if info, ok := m.CachedProbeByKeys([]string{itemProbeContentKey(key)}); ok &&
-		(!liveFound || len(info.Chapters) > len(liveInfo.Chapters)) {
-		return info, true
-	}
-	if liveFound {
-		return core.CloneMediaInfo(liveInfo), true
-	}
-	return core.MediaInfo{}, false
+	return core.CloneMediaInfo(liveInfo), liveFound
 }
 
 // CachedReleaseProbe returns known facts from the local release and vault caches.
@@ -605,6 +641,51 @@ func (m *Manager) CachedReleaseProbe(rel core.Release) (core.MediaInfo, bool) {
 }
 
 type preloadedReleaseProbesKey struct{}
+type preloadedVaultTracksKey struct{}
+
+// WithReleaseProbePage batches durable probe facts for a menu or candidate pool.
+func (m *Manager) WithReleaseProbePage(ctx context.Context, pool []core.Release) context.Context {
+	ctx = m.withPreloadedReleaseProbes(ctx, pool)
+	ts, ok := m.deps.Vault.(vault.BatchTrackStore)
+	if !ok {
+		return ctx
+	}
+	// Targets an enclosing page already read are not read again.
+	outer, _ := ctx.Value(preloadedVaultTracksKey{}).(map[vault.TrackTarget]core.MediaInfo)
+	var targets []vault.TrackTarget
+	seen := make(map[vault.TrackTarget]bool)
+	for _, rel := range pool {
+		key, season, episode := vaultTrackTarget(rel, nil, m.deps.ContentIDOf)
+		target := vault.TrackTarget{Key: key, Season: season, Episode: episode}
+		if _, read := outer[target]; key != "" && !read && !seen[target] {
+			seen[target] = true
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return ctx
+	}
+	facts, err := ts.TracksMany(ctx, targets)
+	if err != nil {
+		return ctx
+	}
+	for _, target := range targets {
+		if _, ok := facts[target]; !ok {
+			facts[target] = core.MediaInfo{}
+		}
+	}
+	for target, info := range outer {
+		if _, ok := facts[target]; !ok {
+			facts[target] = info
+		}
+	}
+	return context.WithValue(ctx, preloadedVaultTracksKey{}, facts)
+}
+
+// CachedReleaseProbeIn reads release facts using any probe page carried by ctx.
+func (m *Manager) CachedReleaseProbeIn(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+	return m.cachedReleaseProbe(ctx, rel)
+}
 
 type preloadedReleaseProbes struct {
 	generation uint64
@@ -613,10 +694,7 @@ type preloadedReleaseProbes struct {
 
 // withPreloadedReleaseProbes batches cold durable probe reads for a candidate pool.
 func (m *Manager) withPreloadedReleaseProbes(ctx context.Context, pool []core.Release) context.Context {
-	m.releaseProbeMu.RLock()
-	complete := m.releaseProbesLoaded
-	m.releaseProbeMu.RUnlock()
-	if complete || m.deps.DB == nil {
+	if m.deps.DB == nil {
 		return ctx
 	}
 	var keys []string
@@ -629,21 +707,64 @@ func (m *Manager) withPreloadedReleaseProbes(ctx context.Context, pool []core.Re
 			}
 		}
 	}
+	generation := releaseProbePublication.generation.Load()
+	page := requestReleaseProbePage(ctx)
+	outer, _ := ctx.Value(preloadedReleaseProbesKey{}).(preloadedReleaseProbes)
+	if outer.generation != generation {
+		outer = preloadedReleaseProbes{}
+	}
+	// Keys this request already read, on an enclosing page of cards or an
+	// earlier ranking pass, are not read again.
+	read := make(map[string]core.MediaInfo)
 	m.releaseProbeMu.RLock()
 	keys = slices.DeleteFunc(keys, func(key string) bool {
-		_, resident := m.recentReleaseProbeLocked(key)
-		return resident
+		if _, resident := m.recentReleaseProbeLocked(key); resident {
+			return true
+		}
+		if _, ok := outer.facts[key]; ok {
+			return true
+		}
+		if info, ok := page.lookup(key, generation); ok {
+			read[key] = info
+			return true
+		}
+		return false
 	})
 	m.releaseProbeMu.RUnlock()
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(read) == 0 {
 		return ctx
 	}
-	generation := releaseProbePublication.generation.Load()
+	if len(keys) != 0 {
+		probes, err := m.readReleaseProbeKeys(ctx, keys, generation)
+		if err != nil {
+			return ctx
+		}
+		page.add(probes, generation)
+		maps.Copy(read, probes)
+	}
+	facts := make(map[string]core.MediaInfo, len(outer.facts)+len(read))
+	maps.Copy(facts, outer.facts)
+	maps.Copy(facts, read)
+	return context.WithValue(ctx, preloadedReleaseProbesKey{}, preloadedReleaseProbes{generation: generation, facts: facts})
+}
+
+// readReleaseProbeKeys fills the hot cache with the facts a request needs.
+func (m *Manager) readReleaseProbeKeys(ctx context.Context, keys []string, generation uint64) (map[string]core.MediaInfo, error) {
 	probes, err := m.loadReleaseProbeKeys(ctx, keys)
 	if err != nil {
-		return ctx
+		return nil, err
 	}
-	return context.WithValue(ctx, preloadedReleaseProbesKey{}, preloadedReleaseProbes{generation: generation, facts: probes})
+	m.releaseProbeMu.Lock()
+	defer m.releaseProbeMu.Unlock()
+	if generation == releaseProbePublication.generation.Load() {
+		for _, key := range keys {
+			facts := probes[key]
+			if _, resident := m.recentReleaseProbeLocked(key); !resident && len(facts.Streams) != 0 {
+				m.cacheReleaseProbeLocked(key, facts)
+			}
+		}
+	}
+	return probes, nil
 }
 
 func (m *Manager) loadReleaseProbeKeys(ctx context.Context, keys []string) (map[string]core.MediaInfo, error) {
@@ -651,30 +772,32 @@ func (m *Manager) loadReleaseProbeKeys(ctx context.Context, keys []string) (map[
 	for _, key := range keys {
 		probes[key] = core.MediaInfo{}
 	}
-	for chunk := range store.Chunks(keys, 500) {
-		args := make([]any, 0, len(chunk))
-		for _, key := range chunk {
-			args = append(args, key)
-		}
-		rows, err := m.deps.DB.QueryContext(ctx, `SELECT content_key, info_json FROM release_probes WHERE content_key IN (`+store.Placeholders(len(chunk))+`)`, args...)
-		if err != nil {
+	if len(keys) == 0 {
+		return probes, nil
+	}
+	encoded, _ := json.Marshal(keys)
+	keyRows := "SELECT value FROM json_each(?)"
+	if store.DialectOf(m.deps.DB) == store.Postgres {
+		keyRows = "SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb))"
+	}
+	rows, err := m.deps.DB.QueryContext(ctx, `SELECT content_key, info_json FROM release_probes WHERE content_key IN (`+keyRows+`)`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var key, raw string
-			if err = rows.Scan(&key, &raw); err != nil {
-				break
-			}
-			if facts, ok := decodeReleaseProbeFacts(raw); ok {
-				probes[key] = facts
-			}
-		}
-		scanErr := rows.Err()
-		rows.Close()
-		if err != nil || scanErr != nil {
-			return nil, errors.Join(err, scanErr)
+		if facts, ok := decodeReleaseProbeFacts(raw); ok {
+			probes[key] = facts
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	return probes, nil
 }
 
@@ -720,12 +843,462 @@ func (m *Manager) cachedReleaseProbe(ctx context.Context, rel core.Release) (cor
 	}
 	if ts, ok := m.deps.Vault.(vault.TrackStore); ok {
 		if vk, season, episode := vaultTrackTarget(rel, nil, m.deps.ContentIDOf); vk != "" {
+			batch, _ := ctx.Value(preloadedVaultTracksKey{}).(map[vault.TrackTarget]core.MediaInfo)
+			if info, covered := batch[vault.TrackTarget{Key: vk, Season: season, Episode: episode}]; covered {
+				return core.CloneMediaInfo(info), len(info.Streams) != 0
+			}
 			if info, hit, err := ts.Tracks(ctx, vk, season, episode); err == nil && hit {
 				return core.CloneMediaInfo(info), true
 			}
 		}
 	}
 	return core.MediaInfo{}, false
+}
+
+// cachedReleaseProbeForPayload returns durable container facts for an opened
+// release+payload using only content-verified keys (NZB message-ID hashes,
+// vault keys, and torrent info-hashes, scoped to the selected file/episode).
+func (m *Manager) cachedReleaseProbeForPayload(ctx context.Context, rel core.Release, rawPayload []byte, size int64, protocol core.Protocol) (core.MediaInfo, bool) {
+	if m == nil {
+		return core.MediaInfo{}, false
+	}
+	keys := strongReleaseContentKeys(rel, rawPayload, m.deps.ContentIDOf)
+	if info, ok := m.cachedProbeByKeys(ctx, keys); ok {
+		if facts, valid := validCachedPlaybackProbe(info, size, protocol); valid {
+			return facts, true
+		}
+		// An earlier key can describe a former file in a torrent. Keep
+		// looking for a correctly scoped row before opening ffprobe.
+		for _, key := range keys {
+			if info, found := m.cachedProbeByKeys(ctx, []string{key}); found {
+				if facts, valid := validCachedPlaybackProbe(info, size, protocol); valid {
+					return facts, true
+				}
+			}
+		}
+	}
+	if ts, ok := m.deps.Vault.(vault.TrackStore); ok {
+		if vk, season, episode := vaultTrackTarget(rel, rawPayload, m.deps.ContentIDOf); vk != "" {
+			if info, hit, err := ts.Tracks(ctx, vk, season, episode); err == nil && hit {
+				return validCachedPlaybackProbe(info, size, protocol)
+			}
+		}
+	}
+	return core.MediaInfo{}, false
+}
+
+func releaseProbePayloadScope(rel core.Release, rawPayload []byte) core.Release {
+	if p, err := debrid.DecodePayload(rawPayload); err == nil && !p.IsDirect() {
+		if rel.TorrentInfoHash() == "" && p.InfoHash != "" {
+			rel.InfoHash = p.InfoHash
+		}
+		if !rel.HasFileOrEpisodeScope() && p.Target != nil && (core.Release{Target: p.Target}).HasFileOrEpisodeScope() {
+			rel.Target = p.Target
+		}
+	}
+	return rel
+}
+
+// strongReleaseContentKeys returns content-verified probe/index keys (exact
+// NZB message-ID hashes, vault keys, and torrent info-hashes, scoped to the
+// selected file/episode). Heuristic pre-fetch keys, bare release IDs, and
+// opaque non-NZB payload hashes are excluded so live playback never trusts a
+// payload-changed or heuristic cache entry.
+func strongReleaseContentKeys(rel core.Release, rawPayload []byte, contentIDOf func(string) string) []string {
+	rel = releaseProbePayloadScope(rel, rawPayload)
+	rel.InfoHash = rel.TorrentInfoHash()
+	if rel.Info.FullSeason && !rel.HasFileOrEpisodeScope() {
+		return nil
+	}
+	if len(rawPayload) > 0 && !bytes.HasPrefix(rawPayload, []byte(debridPayloadPrefix)) {
+		if id := nzb.ContentID(rawPayload); id != "" {
+			if scoped := rel.ScopedContentID(id); scoped != "" {
+				return []string{scoped}
+			}
+			return nil
+		}
+	}
+	var out []string
+	add := func(k string) {
+		if k == "" || slices.Contains(out, k) {
+			return
+		}
+		out = append(out, k)
+	}
+	if vk := releaseProbeVaultKey(rel); vk != "" {
+		add(rel.ScopedContentID(string(vk)))
+	}
+	if rel.ContentID != "" && !strings.HasPrefix(rel.ContentID, core.UploadContentIDPrefix) {
+		add(rel.ScopedContentID(rel.ContentID))
+	}
+	if rel.InfoHash != "" {
+		add(rel.ScopedContentID("bt:" + rel.InfoHash))
+	}
+	if contentIDOf != nil && rel.ID != "" && !hasReleaseProbeBinding(rel) && !rel.HasExplicitFileTarget() {
+		if cid := contentIDOf(rel.ID); cid != "" && !strings.HasPrefix(cid, core.UploadContentIDPrefix) {
+			if strings.HasPrefix(cid, nzb.ContentIDPrefix) || strings.HasPrefix(cid, "bt:") {
+				add(rel.ScopedContentID(cid))
+			} else if !strings.HasPrefix(cid, "rel:") && !strings.HasPrefix(cid, "payload:") {
+				add(cid)
+			}
+		}
+	}
+	return out
+}
+
+func validCachedPlaybackProbe(info core.MediaInfo, size int64, protocol core.Protocol) (core.MediaInfo, bool) {
+	if size <= 0 || info.Size != size {
+		return core.MediaInfo{}, false
+	}
+	facts, ok := persistedProbeFacts(info)
+	if !ok || facts.Size != size {
+		return core.MediaInfo{}, false
+	}
+	if protocol == "vela" && facts.Duration <= 0 {
+		return core.MediaInfo{}, false
+	}
+	return facts, true
+}
+
+func kindProbeKey(key core.RatingKey, rel core.Release) string {
+	if rel.ID == "" {
+		return ""
+	}
+	scoped := rel.ScopedContentID(rel.ID)
+	if key != 0 {
+		return "kind:" + key.String() + ":" + scoped
+	}
+	return "kind:" + scoped
+}
+
+func (m *Manager) kindProbeKeys(key core.RatingKey, rel core.Release) []string {
+	var keys []string
+	if kk := kindProbeKey(key, rel); kk != "" {
+		keys = append(keys, kk)
+	}
+	for _, k := range strongReleaseContentKeys(rel, nil, m.deps.ContentIDOf) {
+		if !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func (m *Manager) cachedKindProbe(ctx context.Context, s *session, rel core.Release, size int64) *probeCache {
+	if m == nil || size <= 0 {
+		return nil
+	}
+	keys := m.kindProbeKeys(s.ident.key, rel)
+	if len(keys) == 0 {
+		return nil
+	}
+	info, ok := m.cachedProbeByKeys(ctx, keys)
+	if !ok && hasReleaseProbeBinding(rel) {
+		if ts, okTS := m.deps.Vault.(vault.TrackStore); okTS {
+			if vk, season, episode := vaultTrackTarget(rel, nil, m.deps.ContentIDOf); vk != "" {
+				if vinfo, hit, err := ts.Tracks(ctx, vk, season, episode); err == nil && hit {
+					info, ok = core.CloneMediaInfo(vinfo), true
+				}
+			}
+		}
+	}
+	if !ok {
+		return nil
+	}
+	facts, valid := validCachedPlaybackProbe(info, size, s.caps.Protocol)
+	if !valid {
+		return nil
+	}
+	return &probeCache{
+		releaseID:    rel.ID,
+		info:         facts,
+		needsAugment: true,
+		fileScope:    encodeFileScope(rel.SelectedFileScope()),
+	}
+}
+
+func (m *Manager) recordKindProbe(ctx context.Context, key core.RatingKey, rel core.Release, size int64, info core.MediaInfo) {
+	if m == nil || size <= 0 || info.Size != size {
+		return
+	}
+	facts, ok := persistedProbeFacts(info)
+	if !ok || facts.Size != size {
+		return
+	}
+	keys := m.kindProbeKeys(key, rel)
+	if len(keys) == 0 {
+		return
+	}
+	write := func(wctx context.Context) error {
+		_, err := m.writeReleaseProbeFacts(wctx, keys, keys, core.CloneMediaInfo(facts), "")
+		return err
+	}
+	if len(info.Keyframes) > 0 {
+		m.saveReleaseIndexKeys(ctx, keys, size, indexPointsOf(info.Keyframes), info.KeyframesSource, true)
+	}
+	if m.playbackWrites != nil {
+		m.mergeAndCacheReleaseProbe(keys, keys, core.CloneMediaInfo(facts), "")
+		m.playbackWrites.Enqueue("kind-probe/"+keys[0], write)
+		return
+	}
+	_ = write(context.WithoutCancel(ctx))
+}
+
+const (
+	maxReleaseIndexCache   = 256
+	maxReleaseIndexRows    = 1024
+	maxPersistedIndexBytes = 4 << 20
+)
+
+type cachedReleaseIndex struct {
+	size   int64
+	source core.KeyframeIndexSource
+	points []IndexPoint
+}
+
+type managerReleaseIndexes struct {
+	mu    sync.RWMutex
+	cache *lru.Cache[string, cachedReleaseIndex]
+}
+
+var releaseIndexRegistry = struct {
+	mu       sync.Mutex
+	managers map[weak.Pointer[Manager]]*managerReleaseIndexes
+	writes   atomic.Uint64
+}{managers: make(map[weak.Pointer[Manager]]*managerReleaseIndexes)}
+
+func (m *Manager) releaseIndexStore() *managerReleaseIndexes {
+	ref := weak.Make(m)
+	releaseIndexRegistry.mu.Lock()
+	defer releaseIndexRegistry.mu.Unlock()
+	if s := releaseIndexRegistry.managers[ref]; s != nil {
+		return s
+	}
+	for k := range releaseIndexRegistry.managers {
+		if k.Value() == nil {
+			delete(releaseIndexRegistry.managers, k)
+		}
+	}
+	s := &managerReleaseIndexes{
+		cache: lru.New(lru.Options[string, cachedReleaseIndex]{MaxEntries: maxReleaseIndexCache}),
+	}
+	releaseIndexRegistry.managers[ref] = s
+	return s
+}
+
+func cloneIndexPoints(pts []IndexPoint) []IndexPoint {
+	if len(pts) == 0 {
+		return nil
+	}
+	return append([]IndexPoint(nil), pts...)
+}
+
+func encodeReleaseIndex(points []IndexPoint, source core.KeyframeIndexSource) ([]IndexPoint, core.KeyframeIndexSource, []byte, bool) {
+	if len(points) == 0 {
+		return nil, "", nil, false
+	}
+	kf := keyframesOf(points)
+	persistedSource := persistedIndexSource(kf, source)
+	if len(kf) > maxResumeKeyframes {
+		kf = kf[:maxResumeKeyframes]
+		points = points[:maxResumeKeyframes]
+	}
+	blob, err := json.Marshal(kf)
+	if err != nil || len(blob) == 0 || len(blob) > maxPersistedIndexBytes {
+		return nil, "", nil, false
+	}
+	return cloneIndexPoints(points), persistedSource, blob, true
+}
+
+func decodeReleaseIndex(blob []byte, rawSource string) ([]IndexPoint, core.KeyframeIndexSource, bool) {
+	if len(blob) == 0 || len(blob) > maxPersistedIndexBytes {
+		return nil, "", false
+	}
+	var kf []core.KeyframePoint
+	if err := json.Unmarshal(blob, &kf); err != nil || len(kf) == 0 {
+		return nil, "", false
+	}
+	source := persistedIndexSource(kf, core.KeyframeIndexSource(rawSource))
+	if len(kf) > maxResumeKeyframes {
+		kf = kf[:maxResumeKeyframes]
+	}
+	return indexPointsOf(kf), source, true
+}
+
+func (m *Manager) releaseIndexContentKeys(isKind bool, itemKey core.RatingKey, rel core.Release, rawPayload []byte) []string {
+	if isKind {
+		return m.kindProbeKeys(itemKey, rel)
+	}
+	return strongReleaseContentKeys(rel, rawPayload, m.deps.ContentIDOf)
+}
+
+func (m *Manager) saveReleaseIndex(ctx context.Context, isKind bool, itemKey core.RatingKey, rel core.Release, rawPayload []byte, size int64, points []IndexPoint, source core.KeyframeIndexSource, deferred bool) {
+	if m == nil || size <= 0 || len(points) == 0 {
+		return
+	}
+	keys := m.releaseIndexContentKeys(isKind, itemKey, rel, rawPayload)
+	if len(keys) == 0 {
+		return
+	}
+	m.saveReleaseIndexKeys(ctx, keys, size, points, source, deferred)
+}
+
+func (m *Manager) saveReleaseIndexKeys(ctx context.Context, keys []string, size int64, points []IndexPoint, source core.KeyframeIndexSource, deferred bool) {
+	if m == nil || size <= 0 || len(keys) == 0 || len(points) == 0 {
+		return
+	}
+	var unique []string
+	for _, key := range keys {
+		if key != "" && !slices.Contains(unique, key) {
+			unique = append(unique, key)
+		}
+	}
+	if len(unique) == 0 {
+		return
+	}
+	cleanPts, persistedSrc, blob, ok := encodeReleaseIndex(points, source)
+	if !ok {
+		return
+	}
+
+	idxStore := m.releaseIndexStore()
+	idxStore.mu.Lock()
+	for _, key := range unique {
+		idxStore.cache.Add(key, cachedReleaseIndex{
+			size:   size,
+			source: persistedSrc,
+			points: cloneIndexPoints(cleanPts),
+		})
+	}
+	idxStore.mu.Unlock()
+
+	if m.deps.DB == nil {
+		return
+	}
+
+	// Invalidate any stale in-memory entry on peer managers sharing this DB.
+	releaseIndexRegistry.mu.Lock()
+	for ref, peerStore := range releaseIndexRegistry.managers {
+		peer := ref.Value()
+		if peer == nil {
+			delete(releaseIndexRegistry.managers, ref)
+			continue
+		}
+		if peer != m && peer.deps.DB == m.deps.DB {
+			peerStore.mu.Lock()
+			for _, key := range unique {
+				peerStore.cache.Remove(key)
+			}
+			peerStore.mu.Unlock()
+		}
+	}
+	releaseIndexRegistry.mu.Unlock()
+
+	now := m.now().UnixMilli()
+	write := func(wctx context.Context) error {
+		for _, key := range unique {
+			if _, err := m.deps.DB.ExecContext(wctx, `INSERT INTO release_indexes(content_key, size, source, points_blob, updated_at) VALUES(?, ?, ?, ?, ?)
+ON CONFLICT(content_key) DO UPDATE SET size=excluded.size, source=excluded.source, points_blob=excluded.points_blob, updated_at=excluded.updated_at`,
+				key, size, string(persistedSrc), blob, now); err != nil {
+				return err
+			}
+		}
+		if releaseIndexRegistry.writes.Add(1)%64 == 0 {
+			_, _ = m.deps.DB.ExecContext(wctx, `DELETE FROM release_indexes WHERE content_key NOT IN (
+SELECT content_key FROM release_indexes ORDER BY updated_at DESC LIMIT ?
+)`, maxReleaseIndexRows)
+		}
+		return nil
+	}
+	if deferred && m.playbackWrites != nil {
+		m.playbackWrites.Enqueue("index/"+unique[0], write)
+		return
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := write(wctx); err != nil && !store.IsUnavailable(err) {
+		m.log.Debug("save release keyframe index failed", "key", unique[0], "err", err)
+	}
+}
+
+func (m *Manager) cachedReleaseIndexForPayload(ctx context.Context, isKind bool, itemKey core.RatingKey, rel core.Release, rawPayload []byte, size int64) ([]IndexPoint, core.KeyframeIndexSource, bool) {
+	if m == nil || size <= 0 {
+		return nil, "", false
+	}
+	keys := m.releaseIndexContentKeys(isKind, itemKey, rel, rawPayload)
+	if len(keys) == 0 {
+		return nil, "", false
+	}
+	return m.cachedReleaseIndexKeys(ctx, keys, size)
+}
+
+func (m *Manager) cachedReleaseIndexKeys(ctx context.Context, keys []string, size int64) ([]IndexPoint, core.KeyframeIndexSource, bool) {
+	if m == nil || size <= 0 || len(keys) == 0 {
+		return nil, "", false
+	}
+	var unique []string
+	for _, key := range keys {
+		if key != "" && !slices.Contains(unique, key) {
+			unique = append(unique, key)
+		}
+	}
+	if len(unique) == 0 {
+		return nil, "", false
+	}
+
+	idxStore := m.releaseIndexStore()
+	idxStore.mu.RLock()
+	for _, key := range unique {
+		if entry, ok := idxStore.cache.Peek(key); ok && entry.size == size && len(entry.points) > 0 {
+			pts := cloneIndexPoints(entry.points)
+			src := entry.source
+			idxStore.mu.RUnlock()
+			return pts, src, true
+		}
+	}
+	idxStore.mu.RUnlock()
+
+	if m.deps.DB == nil {
+		return nil, "", false
+	}
+
+	args := make([]any, 0, len(unique)+1)
+	for _, key := range unique {
+		args = append(args, key)
+	}
+	args = append(args, size)
+	rows, err := m.deps.DB.QueryContext(ctx,
+		`SELECT content_key, source, points_blob FROM release_indexes WHERE content_key IN (`+store.Placeholders(len(unique))+`) AND size = ?`,
+		args...)
+	if err != nil {
+		return nil, "", false
+	}
+	found := make(map[string]cachedReleaseIndex, len(unique))
+	for rows.Next() {
+		var key, rawSource string
+		var blob []byte
+		if err := rows.Scan(&key, &rawSource, &blob); err != nil {
+			continue
+		}
+		if pts, src, ok := decodeReleaseIndex(blob, rawSource); ok {
+			found[key] = cachedReleaseIndex{size: size, source: src, points: pts}
+		}
+	}
+	rows.Close()
+
+	for _, key := range unique {
+		if entry, ok := found[key]; ok {
+			idxStore.mu.Lock()
+			idxStore.cache.Add(key, cachedReleaseIndex{
+				size:   size,
+				source: entry.source,
+				points: cloneIndexPoints(entry.points),
+			})
+			idxStore.mu.Unlock()
+			return cloneIndexPoints(entry.points), entry.source, true
+		}
+	}
+	return nil, "", false
 }
 
 // enrichEstimatedFromDebridMeta uses the selected debrid file's name and size
@@ -876,22 +1449,28 @@ func (m *Manager) closeVersionProbes() {
 	}
 }
 
+// episodeVersionMenuContext carries only accounting from a Plex episode read
+// into a worker that can enumerate the menu after the response has returned.
+func episodeVersionMenuContext(ctx, request context.Context, key core.RatingKey, caps core.ClientCaps) context.Context {
+	if caps.Protocol == "plex" && key.Kind() == core.KindEpisode {
+		ctx = store.CaptureQueryAttribution(request).WithContext(ctx)
+		ctx = perftrace.CarryBackgroundWork(ctx, request)
+	}
+	return ctx
+}
+
+func (m *Manager) supportsVersionProbes() bool {
+	_, variants := m.deps.Resolver.(core.VariantResolver)
+	return variants && m.deps.Catalog != nil && (m.deps.OpenVaulted != nil || m.deps.OpenCachedDebrid != nil)
+}
+
 // scheduleVersionProbes launches a single low-priority, bounded container
 // header probe pass for a title's Play Version menu entries when a viewer opens
 // the title's details page. It never searches indexers, never grabs NZBs, runs
 // at most one probe at a time per title (and globally), and yields immediately
 // to active playback.
-func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, caps core.ClientCaps) {
-	if m == nil || user == nil || key == 0 {
-		return
-	}
-	if m.deps.OpenVaulted == nil && m.deps.OpenCachedDebrid == nil {
-		return
-	}
-	if m.deps.Catalog == nil || m.deps.Resolver == nil {
-		return
-	}
-	if _, ok := m.deps.Resolver.(core.VariantResolver); !ok {
+func (m *Manager) scheduleVersionProbes(request context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps) {
+	if m == nil || user == nil || key == 0 || !m.supportsVersionProbes() {
 		return
 	}
 	cfg := m.config().Cache
@@ -918,6 +1497,8 @@ func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, cap
 	m.versionProbeMu.Unlock()
 
 	u := *user
+	menu := episodeVersionMenuContext(m.ctx, request, key, caps)
+	finishMenu := sync.OnceFunc(perftrace.BeginBackgroundWork(menu))
 	go func() {
 		defer m.versionProbeWG.Done()
 		defer func() {
@@ -925,7 +1506,8 @@ func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, cap
 			delete(m.versionProbes, key)
 			m.versionProbeMu.Unlock()
 		}()
-		m.runVersionProbes(&u, key, caps)
+		defer finishMenu()
+		m.runVersionProbes(menu, finishMenu, &u, key, caps)
 	}()
 }
 
@@ -963,9 +1545,6 @@ func (m *Manager) offeredVariantsForProbing(ctx context.Context, user *core.User
 		variants, err = vr.Variants(ctx, req, core.MaxVariants)
 	} else {
 		return nil, nil
-	}
-	if len(variants) > core.MaxVariants {
-		variants = variants[:core.MaxVariants]
 	}
 	return variants, err
 }
@@ -1012,7 +1591,10 @@ func (m *Manager) ProbeVersionHeaders(ctx context.Context, user *core.User, key 
 	attempts := make(map[viewerProbeSelection]*work)
 
 	schedule := func(variants []core.ReleaseVariant) {
-		for _, v := range variants[:min(len(variants), core.MaxVariants)] {
+		for n, v := range variants {
+			if n >= core.MaxVariants && !v.EditionSlot {
+				continue
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -1078,7 +1660,11 @@ func (m *Manager) ProbeVersionHeaders(ctx context.Context, user *core.User, key 
 		}
 	}
 
-	if watcher, ok := m.deps.Resolver.(versionSlotWatcher); ok {
+	if core.LocalResponse(ctx) {
+		var variants []core.ReleaseVariant
+		variants, err = m.offeredVariantsForProbing(ctx, user, title, caps)
+		schedule(variants)
+	} else if watcher, ok := m.deps.Resolver.(versionSlotWatcher); ok {
 		req := m.versionProbeRequest(ctx, user, title, caps)
 		err = watcher.WatchVersionSlots(
 			core.WithoutLocalResponse(ctx),
@@ -1105,7 +1691,7 @@ func (m *Manager) isShuttingDown() bool {
 	return m.closed || m.draining
 }
 
-func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps core.ClientCaps) {
+func (m *Manager) runVersionProbes(menu context.Context, finishMenu func(), user *core.User, key core.RatingKey, caps core.ClientCaps) {
 	// Acquire the single global background header-probe slot, yielding if
 	// playback starts or the manager closes while waiting.
 	select {
@@ -1140,11 +1726,15 @@ func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps cor
 	}
 
 	localCtx := reqmemo.With(core.WithLocalResponse(runCtx))
-	title, err := m.deps.Catalog.Get(localCtx, key)
+	menuCtx := episodeVersionMenuContext(localCtx, menu, key, caps)
+	title, err := m.deps.Catalog.Get(menuCtx, key)
 	if err != nil || title == nil {
 		return
 	}
-	variants, err := m.offeredVariantsForProbing(localCtx, user, title, caps)
+	variants, err := m.offeredVariantsForProbing(menuCtx, user, title, caps)
+	// Menu enumeration can start a resolver refresh with its own completion
+	// signal. Subsequent header reads use the probe worker's context.
+	finishMenu()
 	if err != nil {
 		m.log.Debug("version enumeration failed", "key", key, "err", err)
 	}
@@ -1157,7 +1747,10 @@ func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps cor
 		budget = transcode.DefaultHeaderProbeBudget
 	}
 
-	for _, v := range variants {
+	for n, v := range variants {
+		if n >= core.MaxVariants && !v.EditionSlot {
+			continue
+		}
 		if runCtx.Err() != nil || m.isBackgroundBusy() {
 			return
 		}
@@ -1195,6 +1788,36 @@ func (m *Manager) recordVersionProbeAttempt(id versionProbeCandidate, attempt ve
 }
 
 func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.RatingKey, rel core.Release, budget int, yield func() bool) versionProbeResult {
+	info, payload, result := m.readVersionHeader(ctx, rel, budget, yield)
+	if result == versionProbeProbed {
+		m.persistReleaseProbe(ctx, rel, payload, info)
+		if m.deps.OnVersionProbed != nil {
+			m.deps.OnVersionProbed(key, rel)
+		}
+	}
+	return result
+}
+
+// ReadTitlePageTorrent reads only a cached torrent's header. It shares the
+// version probe reader and never opens the Usenet path.
+func (m *Manager) ReadTitlePageTorrent(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+	if rel.Protocol != core.ProtocolTorrent {
+		return core.MediaInfo{}, false
+	}
+	budget := m.deps.HeaderProbeBudget
+	if budget <= 0 {
+		budget = transcode.DefaultHeaderProbeBudget
+	}
+	ctx = core.WithUnattendedSearch(ctx)
+	info, payload, result := m.readVersionHeader(ctx, rel, budget, m.isShuttingDown)
+	if result != versionProbeProbed {
+		return core.MediaInfo{}, false
+	}
+	m.persistReleaseProbe(ctx, rel, payload, info)
+	return info, true
+}
+
+func (m *Manager) readVersionHeader(ctx context.Context, rel core.Release, budget int, yield func() bool) (core.MediaInfo, []byte, versionProbeResult) {
 	bgCtx := ctx
 	if !core.IsBackgroundCheck(bgCtx) {
 		bgCtx = core.WithBackgroundBudget(bgCtx, func(context.Context, string, string, int64) error { return nil })
@@ -1210,31 +1833,32 @@ func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.R
 	switch rel.Protocol {
 	case core.ProtocolTorrent, core.ProtocolHTTP:
 		if m.deps.OpenCachedDebrid == nil {
-			return versionProbeUnavailable
+			return core.MediaInfo{}, nil, versionProbeUnavailable
 		}
 		src, err = m.deps.OpenCachedDebrid(probeCtx, rel)
 	case core.ProtocolUsenet:
 		if m.deps.OpenVaulted == nil {
-			return versionProbeUnavailable
+			return core.MediaInfo{}, nil, versionProbeUnavailable
 		}
 		src, rawPayload, err = m.deps.OpenVaulted(probeCtx, rel)
 	default:
-		return versionProbeUnavailable
+		return core.MediaInfo{}, nil, versionProbeUnavailable
 	}
 	if errors.Is(err, core.ErrNotAvailable) || (err == nil && src == nil) {
-		return versionProbeUnavailable
+		return core.MediaInfo{}, nil, versionProbeUnavailable
 	}
 	if err != nil {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	defer func() { _ = src.Close() }()
+	probeCtx = core.WithReadOrigin(probeCtx, "playback.version_header", "tracks for a title page or version menu")
 
 	if probeCtx.Err() != nil || (yield != nil && yield()) {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	size := src.Size()
 	if size <= 0 {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	reader := &budgetedHeaderReader{
 		src:   src,
@@ -1244,7 +1868,7 @@ func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.R
 
 	info, err := transcode.ProbeHeader(probeCtx, reader, size, budget)
 	if err != nil || info == nil || probeCtx.Err() != nil || (yield != nil && yield()) {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	mi := core.CloneMediaInfo(*info)
 	if mi.Size <= 0 {
@@ -1255,11 +1879,7 @@ func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.R
 	}
 	mi.Estimated = false
 
-	m.persistReleaseProbe(ctx, rel, rawPayload, mi)
-	if m.deps.OnVersionProbed != nil {
-		m.deps.OnVersionProbed(key, rel)
-	}
-	return versionProbeProbed
+	return mi, rawPayload, versionProbeProbed
 }
 
 type prefetchReaderAt interface {

@@ -14,6 +14,7 @@ const (
 	MetadataManual MetadataSourceID = "manual"
 	MetadataTMDB   MetadataSourceID = "tmdb"
 	MetadataTVDB   MetadataSourceID = "tvdb"
+	MetadataFanart MetadataSourceID = "fanart"
 )
 
 var ErrUnsupported = errors.New("metadata operation unsupported")

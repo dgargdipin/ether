@@ -26,8 +26,8 @@ func TestUnnamedRulesCompile(t *testing.T) {
 		Name: "Horror", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{horror},
 	}})
 	title := &core.Title{Type: core.TypeMovie, Genres: []string{"Horror"}}
-	if unnamed.Hidden(title) != named.Hidden(title) || !unnamed.Hidden(title) {
-		t.Fatalf("unnamed hidden=%v named hidden=%v", unnamed.Hidden(title), named.Hidden(title))
+	if unnamed.Hidden(context.Background(), title) != named.Hidden(context.Background(), title) || !unnamed.Hidden(context.Background(), title) {
+		t.Fatalf("unnamed hidden=%v named hidden=%v", unnamed.Hidden(context.Background(), title), named.Hidden(context.Background(), title))
 	}
 	long := strings.Repeat("n", 121)
 	if _, err := Compile([]core.LibraryExclusion{{
@@ -75,16 +75,16 @@ func TestContentRatingNotInFailsClosed(t *testing.T) {
 		return &core.Title{Type: core.TypeMovie, Title: rating, ContentRating: rating}
 	}
 	for _, rating := range []string{"G", "PG", "PG-13", "pg-13", "PG13", "M", "TV-G", "TV-PG", "TV-14", "gb/12A", "TV-Y7"} {
-		if allow.Hidden(movie(rating)) {
+		if allow.Hidden(context.Background(), movie(rating)) {
 			t.Fatalf("allowed rating %q hidden", rating)
 		}
 	}
 	for _, rating := range []string{"", "R", "NR", "NC-17", "TV-MA", "de/16"} {
-		if !allow.Hidden(movie(rating)) {
+		if !allow.Hidden(context.Background(), movie(rating)) {
 			t.Fatalf("rating %q still visible", rating)
 		}
 	}
-	if allow.Hidden(&core.Title{Type: core.TypeShow}) {
+	if allow.Hidden(context.Background(), &core.Title{Type: core.TypeShow}) {
 		t.Fatal("movie rule hid a show")
 	}
 	sql, args := allow.SQLHidden()
@@ -96,11 +96,11 @@ func TestContentRatingNotInFailsClosed(t *testing.T) {
 	}
 
 	block := mustCompile(t, movieRule("any", textRule("contentRating", "in", `["R"]`)))
-	if block.Hidden(movie("")) || block.Hidden(movie("PG")) || !block.Hidden(movie("R")) {
+	if block.Hidden(context.Background(), movie("")) || block.Hidden(context.Background(), movie("PG")) || !block.Hidden(context.Background(), movie("R")) {
 		t.Fatal("positive content-rating rule changed")
 	}
 	notR := mustCompile(t, movieRule("any", textRule("contentRating", "isNot", `"R"`)))
-	if !notR.Hidden(movie("")) || notR.Hidden(movie("R")) || !notR.Hidden(movie("PG")) {
+	if !notR.Hidden(context.Background(), movie("")) || notR.Hidden(context.Background(), movie("R")) || !notR.Hidden(context.Background(), movie("PG")) {
 		t.Fatal("isNot did not fail closed")
 	}
 
@@ -108,18 +108,18 @@ func TestContentRatingNotInFailsClosed(t *testing.T) {
 		textRule("contentRating", "notIn", `["G","PG","PG-13","PG13","M"]`),
 		textRule("genre", "in", `["Horror"]`),
 	))
-	if !nestedAll.Hidden(&core.Title{Type: core.TypeMovie, Genres: []string{"Horror"}}) ||
-		nestedAll.Hidden(&core.Title{Type: core.TypeMovie, Genres: []string{"Comedy"}}) ||
-		nestedAll.Hidden(&core.Title{Type: core.TypeMovie, ContentRating: "PG", Genres: []string{"Horror"}}) {
+	if !nestedAll.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Genres: []string{"Horror"}}) ||
+		nestedAll.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Genres: []string{"Comedy"}}) ||
+		nestedAll.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, ContentRating: "PG", Genres: []string{"Horror"}}) {
 		t.Fatal("nested all")
 	}
 	nestedAny := mustCompile(t, movieRule("any",
 		textRule("contentRating", "notIn", `["G","PG"]`),
 		textRule("country", "in", `["IN"]`),
 	))
-	if nestedAny.Hidden(&core.Title{Type: core.TypeMovie, ContentRating: "PG", Countries: []string{"US"}}) ||
-		!nestedAny.Hidden(&core.Title{Type: core.TypeMovie, Countries: []string{"US"}}) ||
-		!nestedAny.Hidden(&core.Title{Type: core.TypeMovie, ContentRating: "PG", Countries: []string{"IN"}}) {
+	if nestedAny.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, ContentRating: "PG", Countries: []string{"US"}}) ||
+		!nestedAny.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Countries: []string{"US"}}) ||
+		!nestedAny.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, ContentRating: "PG", Countries: []string{"IN"}}) {
 		t.Fatal("nested any")
 	}
 
@@ -127,24 +127,24 @@ func TestContentRatingNotInFailsClosed(t *testing.T) {
 		Name: "Country", MediaType: "mixed", Match: "all",
 		Rules: []core.CollectionRule{textRule("country", "notIn", `["IN"]`)},
 	}})
-	if country.Hidden(&core.Title{Type: core.TypeMovie}) ||
-		!country.Hidden(&core.Title{Type: core.TypeMovie, Countries: []string{"France"}}) {
+	if country.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) ||
+		!country.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Countries: []string{"France"}}) {
 		t.Fatal("unknown country rule changed")
 	}
 	year := mustCompile(t, []core.LibraryExclusion{{
 		Name: "Year", MediaType: "mixed", Match: "all",
 		Rules: []core.CollectionRule{textRule("year", "gte", `2000`)},
 	}})
-	if year.Hidden(&core.Title{Type: core.TypeMovie}) || !year.Hidden(&core.Title{Type: core.TypeMovie, Year: 2020}) {
+	if year.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) || !year.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Year: 2020}) {
 		t.Fatal("unknown year rule changed")
 	}
 	lang := mustCompile(t, []core.LibraryExclusion{{
 		Name: "Language", MediaType: "mixed", Match: "all",
 		Rules: []core.CollectionRule{textRule("language", "notIn", `["en"]`)},
 	}})
-	if lang.Hidden(&core.Title{Type: core.TypeMovie}) ||
-		lang.Hidden(&core.Title{Type: core.TypeMovie, Language: "en"}) ||
-		!lang.Hidden(&core.Title{Type: core.TypeMovie, Language: "hi"}) {
+	if lang.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) ||
+		lang.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Language: "en"}) ||
+		!lang.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Language: "hi"}) {
 		t.Fatal("unknown language rule changed")
 	}
 	countrySQL, _ := country.SQLHidden()
@@ -183,13 +183,13 @@ func TestContentRatingAllowlistMatchesEquivalentLevels(t *testing.T) {
 		{title(core.TypeMovie, ""), true},
 		{title(core.TypeMovie, "NR"), true},
 	} {
-		if got := family.Hidden(tc.t); got != tc.hidden {
+		if got := family.Hidden(context.Background(), tc.t); got != tc.hidden {
 			t.Errorf("%s %q hidden=%v, want %v", tc.t.Type, tc.t.ContentRating, got, tc.hidden)
 		}
 	}
 	withUnrated := mustCompile(t, []core.LibraryExclusion{{Name: "Family", MediaType: "mixed", Match: "all",
 		Rules: []core.CollectionRule{textRule("contentRating", "notIn", `["G","PG","NR"]`)}}})
-	if withUnrated.Hidden(title(core.TypeMovie, "")) || withUnrated.Hidden(title(core.TypeMovie, "Not Rated")) || !withUnrated.Hidden(title(core.TypeMovie, "R")) {
+	if withUnrated.Hidden(context.Background(), title(core.TypeMovie, "")) || withUnrated.Hidden(context.Background(), title(core.TypeMovie, "Not Rated")) || !withUnrated.Hidden(context.Background(), title(core.TypeMovie, "R")) {
 		t.Fatal(`"Not rated" did not keep unrated titles`)
 	}
 	sql, args := withUnrated.SQLHidden()
@@ -205,13 +205,13 @@ func TestNotRatedCombinesWithOtherConditions(t *testing.T) {
 		textRule("contentRating", "in", `["NR"]`),
 		textRule("genre", "in", `["Thriller","Horror"]`),
 	}}})
-	if !f.Hidden(&core.Title{Type: core.TypeMovie, Genres: []string{"Thriller"}}) {
+	if !f.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Genres: []string{"Thriller"}}) {
 		t.Fatal("unrated thriller visible")
 	}
-	if f.Hidden(&core.Title{Type: core.TypeMovie, Genres: []string{"TV Movie", "Romance"}}) {
+	if f.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Genres: []string{"TV Movie", "Romance"}}) {
 		t.Fatal("unrated TV movie hidden")
 	}
-	if f.Hidden(&core.Title{Type: core.TypeMovie, ContentRating: "R", Genres: []string{"Thriller"}}) {
+	if f.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, ContentRating: "R", Genres: []string{"Thriller"}}) {
 		t.Fatal("rated thriller hidden by an unrated rule")
 	}
 }
@@ -219,7 +219,7 @@ func TestNotRatedCombinesWithOtherConditions(t *testing.T) {
 func TestContentRatingBounds(t *testing.T) {
 	above := mustCompile(t, movieRule("all", textRule("contentRating", "gte", `"TV-14"`)))
 	for rating, hidden := range map[string]bool{"PG-13": true, "R": true, "TV-MA": true, "gb/15": true, "PG": false, "TV-PG": false, "": false, "NR": false} {
-		if got := above.Hidden(&core.Title{Type: core.TypeMovie, ContentRating: rating}); got != hidden {
+		if got := above.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, ContentRating: rating}); got != hidden {
 			t.Errorf("at least TV-14: %q hidden=%v", rating, got)
 		}
 	}
@@ -233,7 +233,7 @@ func TestContentRatingBounds(t *testing.T) {
 		}
 	}
 	junk := mustCompile(t, movieRule("all", textRule("contentRating", "in", `["Yes"]`)))
-	if junk.Hidden(&core.Title{Type: core.TypeMovie, ContentRating: "Yes"}) || junk.Hidden(&core.Title{Type: core.TypeMovie}) {
+	if junk.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, ContentRating: "Yes"}) || junk.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) {
 		t.Fatal("an unknown label matched")
 	}
 }
@@ -243,16 +243,16 @@ func TestLegacyHideRulesMatchEitherGroup(t *testing.T) {
 		{Name: "India", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{textRule("country", "in", `["IN"]`)}},
 		{Name: "Low", MediaType: "movie", Match: "all", Rules: []core.CollectionRule{textRule("rating", "lte", `4`)}},
 	})
-	if !f.Hidden(&core.Title{Type: core.TypeMovie, Countries: []string{"India"}, Rating: 9}) {
+	if !f.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Countries: []string{"India"}, Rating: 9}) {
 		t.Fatal("india")
 	}
-	if !f.Hidden(&core.Title{Type: core.TypeMovie, Countries: []string{"US"}, Rating: 3}) {
+	if !f.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Countries: []string{"US"}, Rating: 3}) {
 		t.Fatal("low")
 	}
-	if f.Hidden(&core.Title{Type: core.TypeMovie, Countries: []string{"US"}, Rating: 8}) {
+	if f.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Countries: []string{"US"}, Rating: 8}) {
 		t.Fatal("kept")
 	}
-	if f.Hidden(&core.Title{Type: core.TypeShow, Rating: 3}) {
+	if f.Hidden(context.Background(), &core.Title{Type: core.TypeShow, Rating: 3}) {
 		t.Fatal("movie rule hid a show")
 	}
 	if f.Fallback() != "show" || f.Passive() {
@@ -295,12 +295,12 @@ func TestExistingConfigsKeepIdenticalVisibility(t *testing.T) {
 		for _, title := range titles {
 			want := false
 			for _, spec := range specs {
-				if mustCompile(t, []core.LibraryExclusion{spec}).Hidden(title) {
+				if mustCompile(t, []core.LibraryExclusion{spec}).Hidden(context.Background(), title) {
 					want = true
 				}
 			}
-			if whole.Hidden(title) != want {
-				t.Fatalf("config %d title %q hidden=%v want %v", i, title.Title, whole.Hidden(title), want)
+			if whole.Hidden(context.Background(), title) != want {
+				t.Fatalf("config %d title %q hidden=%v want %v", i, title.Title, whole.Hidden(context.Background(), title), want)
 			}
 		}
 	}
@@ -317,8 +317,8 @@ func TestFirstMatchShowBeatsLaterHide(t *testing.T) {
 	tv := &core.Title{Type: core.TypeMovie, Genres: []string{"TV Movie"}, ContentRating: "R"}
 	action := &core.Title{Type: core.TypeMovie, Genres: []string{"Action"}, ContentRating: "R"}
 	family := &core.Title{Type: core.TypeMovie, Genres: []string{"Action"}, ContentRating: "PG"}
-	if f.Hidden(tv) || !f.Hidden(action) || f.Hidden(family) {
-		t.Fatalf("tv %v action %v family %v", f.Hidden(tv), f.Hidden(action), f.Hidden(family))
+	if f.Hidden(context.Background(), tv) || !f.Hidden(context.Background(), action) || f.Hidden(context.Background(), family) {
+		t.Fatalf("tv %v action %v family %v", f.Hidden(context.Background(), tv), f.Hidden(context.Background(), action), f.Hidden(context.Background(), family))
 	}
 	sql, _ := f.SQLHidden()
 	if !strings.Contains(sql, "CASE WHEN") || !strings.Contains(sql, "ELSE 0") {
@@ -326,22 +326,22 @@ func TestFirstMatchShowBeatsLaterHide(t *testing.T) {
 	}
 	hideRest, err := CompilePolicy(nil, "hide")
 	sqlHide, _ := hideRest.SQLHidden()
-	if err != nil || !hideRest.Hidden(&core.Title{Type: core.TypeMovie, ContentRating: "G"}) || sqlHide != "1=1" {
+	if err != nil || !hideRest.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, ContentRating: "G"}) || sqlHide != "1=1" {
 		t.Fatal("default hide", err, sqlHide)
 	}
 }
 
 func TestUnknownAndStudioKeyword(t *testing.T) {
 	year, err := Compile([]core.LibraryExclusion{{Name: "No year", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{textRule("year", "unknown", `null`)}}})
-	if err != nil || !year.Hidden(&core.Title{Type: core.TypeMovie}) || year.Hidden(&core.Title{Type: core.TypeMovie, Year: 1999}) {
+	if err != nil || !year.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) || year.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Year: 1999}) {
 		t.Fatal("unknown year", err)
 	}
 	studio := mustCompile(t, []core.LibraryExclusion{{Name: "Studio", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{textRule("studio", "is", `"Amblin"`)}}})
-	if !studio.Hidden(&core.Title{Type: core.TypeMovie, Studios: []string{"Amblin"}}) || studio.Hidden(&core.Title{Type: core.TypeMovie}) {
+	if !studio.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, Studios: []string{"Amblin"}}) || studio.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) {
 		t.Fatal("studio")
 	}
 	kw := mustCompile(t, []core.LibraryExclusion{{Name: "Word", MediaType: "show", Match: "all", Rules: []core.CollectionRule{textRule("keyword", "is", `{"name":"heist"}`)}}})
-	if !kw.Hidden(&core.Title{Type: core.TypeShow, Keywords: []string{"Heist"}}) {
+	if !kw.Hidden(context.Background(), &core.Title{Type: core.TypeShow, Keywords: []string{"Heist"}}) {
 		t.Fatal("keyword")
 	}
 	sql, _ := studio.SQLHidden()
@@ -355,22 +355,22 @@ func TestUnknownAndStudioKeyword(t *testing.T) {
 // year, rating, popularity and runtime (#257).
 func TestZeroVotesIsAValue(t *testing.T) {
 	low := mustCompile(t, []core.LibraryExclusion{{Name: "Low votes", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{textRule("votes", "lte", `99`)}}})
-	if !low.Hidden(&core.Title{Type: core.TypeShow}) || !low.Hidden(&core.Title{Type: core.TypeShow, VoteCount: 40}) || low.Hidden(&core.Title{Type: core.TypeShow, VoteCount: 500}) {
+	if !low.Hidden(context.Background(), &core.Title{Type: core.TypeShow}) || !low.Hidden(context.Background(), &core.Title{Type: core.TypeShow, VoteCount: 40}) || low.Hidden(context.Background(), &core.Title{Type: core.TypeShow, VoteCount: 500}) {
 		t.Fatal("votes ≤ 99 must hide 0 and 40 votes, not 500")
 	}
 	if sql, _ := low.SQLHidden(); strings.Contains(sql, "t.vote_count>0") {
 		t.Fatalf("votes SQL still skips 0 votes: %s", sql)
 	}
 	zero := mustCompile(t, []core.LibraryExclusion{{Name: "No votes", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{textRule("votes", "is", `0`)}}})
-	if !zero.Hidden(&core.Title{Type: core.TypeMovie}) || zero.Hidden(&core.Title{Type: core.TypeMovie, VoteCount: 3}) {
+	if !zero.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) || zero.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, VoteCount: 3}) {
 		t.Fatal("votes is 0")
 	}
 	notSet := mustCompile(t, []core.LibraryExclusion{{Name: "Unset", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{textRule("votes", "unknown", `null`)}}})
-	if !notSet.Hidden(&core.Title{Type: core.TypeMovie}) || notSet.Hidden(&core.Title{Type: core.TypeMovie, VoteCount: 3}) {
+	if !notSet.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) || notSet.Hidden(context.Background(), &core.Title{Type: core.TypeMovie, VoteCount: 3}) {
 		t.Fatal("votes is not set should still match only zero-vote titles")
 	}
 	oldYear := mustCompile(t, []core.LibraryExclusion{{Name: "Old", MediaType: "mixed", Match: "all", Rules: []core.CollectionRule{textRule("year", "lte", `1950`)}}})
-	if oldYear.Hidden(&core.Title{Type: core.TypeMovie}) {
+	if oldYear.Hidden(context.Background(), &core.Title{Type: core.TypeMovie}) {
 		t.Fatal("an unknown year must still not match year ≤ 1950")
 	}
 	if sql, _ := oldYear.SQLHidden(); !strings.Contains(sql, "t.year>0") {
@@ -390,13 +390,13 @@ func TestDiscoveryScopeIsDroppedForSearch(t *testing.T) {
 	}
 	search := f.ForSearch()
 	film := &core.Title{Type: core.TypeMovie, Countries: []string{"South Korea"}, ContentRating: "PG-13"}
-	if !f.Hidden(film) || search.Hidden(film) {
-		t.Fatalf("browse hidden=%v search hidden=%v, want true false", f.Hidden(film), search.Hidden(film))
+	if !f.Hidden(context.Background(), film) || search.Hidden(context.Background(), film) {
+		t.Fatalf("browse hidden=%v search hidden=%v, want true false", f.Hidden(context.Background(), film), search.Hidden(context.Background(), film))
 	}
 	// An everywhere rule after a browsing-only one still hides from search.
 	adult := &core.Title{Type: core.TypeMovie, Countries: []string{"KR"}, ContentRating: "R"}
-	if !f.Hidden(adult) || !search.Hidden(adult) {
-		t.Fatalf("R-rated: browse hidden=%v search hidden=%v", f.Hidden(adult), search.Hidden(adult))
+	if !f.Hidden(context.Background(), adult) || !search.Hidden(context.Background(), adult) {
+		t.Fatalf("R-rated: browse hidden=%v search hidden=%v", f.Hidden(context.Background(), adult), search.Hidden(context.Background(), adult))
 	}
 	if q, _ := search.SQLHidden(); strings.Contains(q, "catalog_countries") {
 		t.Fatalf("search SQL kept the browsing-only rule: %s", q)
@@ -464,8 +464,8 @@ func TestIntegerRuleBoundsAgreeWithSQL(t *testing.T) {
 		err := db.QueryRowContext(ctx, `SELECT (`+predicate+`) FROM
 			(SELECT 'movie' AS type, CAST(2020 AS BIGINT) AS year,
 			 CAST(5430 AS BIGINT) AS runtime_sec, CAST(10 AS BIGINT) AS vote_count) t`, args...).Scan(&got)
-		if err != nil || got != f.Hidden(title) {
-			t.Errorf("%s %s %s: SQL hidden=%v, Go hidden=%v, err=%v", rule.Field, rule.Op, rule.Value, got, f.Hidden(title), err)
+		if err != nil || got != f.Hidden(context.Background(), title) {
+			t.Errorf("%s %s %s: SQL hidden=%v, Go hidden=%v, err=%v", rule.Field, rule.Op, rule.Value, got, f.Hidden(context.Background(), title), err)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -38,7 +39,15 @@ func TestLibraryCandidatePoolSharedAndRevisionBound(t *testing.T) {
 	read := func(viewer int64, wantPages int64) *libraryPool {
 		t.Helper()
 		ctx := core.WithCatalogViewer(t.Context(), &core.User{ID: viewer, MaxContentRating: "PG"})
-		pool, scoped := h.e.scopedLibraryPool(ctx, id, core.TypeMovie)
+		_, _ = h.e.scopedLibraryPool(ctx, id, core.TypeMovie, false)
+		if ready := h.e.BackgroundIdle(); ready != nil {
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("library pool did not publish")
+			}
+		}
+		pool, scoped := h.e.scopedLibraryPool(ctx, id, core.TypeMovie, false)
 		if !scoped || pool == nil || len(pool.recent) != 1 || pages.Load() != wantPages {
 			t.Fatalf("viewer %d: scoped=%v pages=%d, want %d", viewer, scoped, pages.Load(), wantPages)
 		}
@@ -52,6 +61,17 @@ func TestLibraryCandidatePoolSharedAndRevisionBound(t *testing.T) {
 	catalogueChanged := read(2, 8)
 	libraryRevision.Add(1)
 	libraryChanged := read(1, 12)
+	old := h.e
+	old.Close()
+	var err error
+	h.e, err = New(old.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.e.Close)
+	if restarted := read(2, 12); restarted.version != libraryChanged.version {
+		t.Fatalf("restarted node loaded pool version %d, want %d", restarted.version, libraryChanged.version)
+	}
 	if !(cold.version < catalogueChanged.version && catalogueChanged.version < libraryChanged.version) {
 		t.Fatal("rebuilding either revision must invalidate the assembled rows")
 	}

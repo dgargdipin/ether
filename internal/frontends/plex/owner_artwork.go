@@ -20,13 +20,16 @@ func artworkChoiceContext(ctx context.Context, kind string) context.Context {
 
 func ownerArtworkRequest(r *http.Request, key frontend.RatingKey) frontend.ArtworkRequest {
 	pr := FromContext(r.Context())
-	return frontend.ArtworkRequest{Viewer: pr.User, Item: key, Device: frontend.Device{Product: pr.Product, Platform: pr.Platform}}
+	return frontend.ArtworkRequest{Viewer: pr.User, Item: key, Device: frontend.Device{Product: pr.Product, Platform: pr.Platform}, PluginNetwork: key.IsPluginKey()}
 }
 
 func artworkChoiceBase(key frontend.RatingKey, kind string) string {
 	element := "thumb"
 	if kind == frontend.ImageBackdrop {
 		element = "art"
+	}
+	if kind == frontend.ImageLogo {
+		element = "clearLogo"
 	}
 	return "/library/metadata/" + key.String() + "/" + element
 }
@@ -55,6 +58,16 @@ func (s *Server) selectOwnerArtwork(w http.ResponseWriter, r *http.Request, req 
 				return
 			}
 			data, contentType, err := art.Read(ctx, req, img, frontend.ArtworkTransform{})
+			if err == nil && req.Item.IsPluginKey() {
+				// Source previews can use a browser format the upload store
+				// does not accept, or have a generic upstream content type.
+				switch contentType = http.DetectContentType(data); contentType {
+				case "image/jpeg", "image/png", "image/webp":
+				default:
+					data, contentType, err = kitimages.RasterVariant(ctx, nil, data, contentType,
+						kitimages.RasterTransform{Fit: true, Normalize: true})
+				}
+			}
 			if err != nil || uploader.Upload(r.Context(), req, kind, data, contentType) != nil {
 				writeHTTPError(w, http.StatusBadRequest)
 				return
@@ -155,9 +168,13 @@ func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
 	leaf := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 	if leaf == "art" || leaf == "arts" {
 		kind = frontend.ImageBackdrop
+	} else if leaf == "clearLogo" || leaf == "clearLogos" || leaf == "logo" {
+		kind = frontend.ImageLogo
 	} else if leaf != "poster" && leaf != "posters" {
 		writeHTTPError(w, 400)
 		return
+	} else if key.Kind() == frontend.KindEpisode {
+		kind = frontend.ImageStill
 	}
 	if err != nil || !ok {
 		writeHTTPError(w, 404)
@@ -168,7 +185,21 @@ func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
 		base := artworkChoiceBase(key, kind)
 		if parsed, err := url.Parse(selectedURL); err == nil && parsed.User == nil {
 			local := parsed.Scheme == "" && parsed.Host == ""
-			if local || (parsed.Scheme == "http" || parsed.Scheme == "https") && strings.EqualFold(parsed.Host, r.Host) {
+			if key.IsPluginKey() && parsed.Path == "/photo/:/transcode" &&
+				(local || (parsed.Scheme == "http" || parsed.Scheme == "https") && s.isSelfHost(r, parsed.Scheme, parsed.Host)) {
+				// The picker can send back the preview's transcode URL.
+				// Resolve its candidate on this item without fetching the URL.
+				inner, err := url.Parse(photoQueryValue(parsed.Query(), "url"))
+				if err == nil && inner.User == nil &&
+					(inner.Scheme == "" && inner.Host == "" || inner.Scheme == "http" || inner.Scheme == "https") {
+					if ref, ok := strings.CutPrefix(inner.Path, base+"/"+artworkChoicePrefix); ok && ref != "" {
+						s.selectOwnerArtwork(w, r, req, kind, artworkChoicePrefix+ref)
+						return
+					}
+				}
+			}
+			if local || (parsed.Scheme == "http" || parsed.Scheme == "https") &&
+				(strings.EqualFold(parsed.Host, r.Host) || key.IsPluginKey() && s.isSelfHost(r, parsed.Scheme, parsed.Host)) {
 				if parsed.Path == base {
 					s.selectOwnerArtwork(w, r, req, kind, "")
 					return
@@ -192,7 +223,7 @@ func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ownerArtworkCandidates(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasSuffix(r.URL.Path, "/posters") && !strings.HasSuffix(r.URL.Path, "/arts") {
+	if !strings.HasSuffix(r.URL.Path, "/posters") && !strings.HasSuffix(r.URL.Path, "/arts") && !strings.HasSuffix(r.URL.Path, "/clearLogos") {
 		writeHTTPError(w, 404)
 		return
 	}
@@ -203,8 +234,13 @@ func (s *Server) ownerArtworkCandidates(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	kind := frontend.ImagePoster
-	if strings.HasSuffix(r.URL.Path, "/arts") {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/arts"):
 		kind = frontend.ImageBackdrop
+	case strings.HasSuffix(r.URL.Path, "/clearLogos"):
+		kind = frontend.ImageLogo
+	case key.Kind() == frontend.KindEpisode:
+		kind = frontend.ImageStill
 	}
 	req := ownerArtworkRequest(r, key)
 	images, _, err := art.List(artworkChoiceContext(r.Context(), kind), req)
@@ -232,8 +268,13 @@ func (s *Server) ownerArtworkCandidates(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) serveArtworkChoice(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element, tag string) {
 	kind := frontend.ImagePoster
-	if element == "art" {
+	switch {
+	case element == "art":
 		kind = frontend.ImageBackdrop
+	case element == "clearLogo":
+		kind = frontend.ImageLogo
+	case key.Kind() == frontend.KindEpisode:
+		kind = frontend.ImageStill
 	}
 	art := s.getHost().Artwork
 	req := ownerArtworkRequest(r, key)
@@ -262,7 +303,21 @@ func (s *Server) serveArtworkChoice(w http.ResponseWriter, r *http.Request, key 
 }
 
 func (s *Server) ownerArtworkVersion(t *frontend.Title, kind string) string {
+	return s.ownerArtworkVersionContext(context.Background(), t, kind)
+}
+
+func (s *Server) withOwnerArtworkPage(ctx context.Context, titles []frontend.Title) context.Context {
+	if versions, ok := s.getHost().Artwork.(frontend.OwnerArtworkPageVersioner); ok {
+		return versions.WithOwnerArtworkPage(ctx, titles)
+	}
+	return ctx
+}
+
+func (s *Server) ownerArtworkVersionContext(ctx context.Context, t *frontend.Title, kind string) string {
 	if s != nil {
+		if versions, ok := s.getHost().Artwork.(frontend.OwnerArtworkPageVersioner); ok {
+			return versions.OwnerArtworkVersionContext(ctx, t, kind)
+		}
 		if versions, ok := s.getHost().Artwork.(frontend.OwnerArtworkVersioner); ok {
 			return versions.OwnerArtworkVersion(t, kind)
 		}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -38,6 +39,22 @@ func (s *Session) ArchiveRangeComplete() bool {
 		return s.archiveEOF
 	}
 	return s.total > 0 && s.segmentPublishedLocked(0, s.total-1)
+}
+
+// Ladder requests can include encoder handoff as well as muxing. Allow
+// three target durations, with headroom for short-segment renditions.
+func (s *Session) mediaPublicationWaitLocked() time.Duration {
+	if !s.adaptiveHLS || s.isDASH() || s.liveInput || len(s.rungs) < 2 || s.m.opts.segmentTimeoutSet {
+		return s.m.opts.segmentTimeout
+	}
+	target := s.segDur
+	switch {
+	case s.plan != nil && s.total > 0:
+		target = s.vodTargetDurationLocked()
+	case s.plan != nil:
+		target = s.plan.TargetDuration()
+	}
+	return max(10*time.Second, 3*target)
 }
 
 // ServeSegment implements core.HLSSession. n == InitSegment serves the fMP4
@@ -72,8 +89,20 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		http.NotFound(w, r)
 		return
 	}
+	advertised := t < len(s.advertisedEnds) && n < s.advertisedEnds[t]
+	writeStartError := func(err error) {
+		status, _, _ := mediaStartErrorResponse(err)
+		if advertised && status == http.StatusBadGateway {
+			s.writeMediaWaitError(w, "segment", t, n, err)
+			return
+		}
+		s.writeMediaStartError(w, "segment", t, n, err)
+	}
 	pull := pullRequest{at: requested, seek: s.recoverySeekAt, input: s.input, epoch: s.clientPullEpoch}
 	readyAtRequest := s.done[t][n]
+	// The final segment can still gain muxer output after its first file is published.
+	_, tailAtRequest, _ := s.segmentTailLocked(t, n)
+	paced := !readyAtRequest || tailAtRequest != segmentReady
 	// An EVENT client can prefetch a little past the measured prefix while
 	// a replacement run is rebuilding it. Bound how far it can wait ahead.
 	if s.measuredMKV && n >= len(s.measuredMKVCuts) &&
@@ -90,12 +119,22 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 	if r.Method == http.MethodGet {
 		s.noteStartupRequestLocked("segment", t, n, &s.firstMediaRequested)
 	}
-	if s.adaptiveHLS && r.Method == http.MethodGet && s.cur != nil && s.cur.track == t {
-		s.adaptiveLastRequest = s.m.now()
+	if s.adaptiveHLS && r.Method == http.MethodGet {
+		now := s.m.now()
+		if s.velaRungSwitch {
+			if s.adaptiveMediaFetched == nil {
+				s.adaptiveMediaFetched = make(map[int]time.Time)
+			}
+			s.adaptiveMediaFetched[t] = now
+		}
+		if s.cur != nil && s.cur.track == t {
+			s.adaptiveLastRequest = now
+		}
 	}
 	if s.beginMediaReadLocked(r.Method) {
 		defer s.mediaReads.Add(-1)
 	}
+	wait := s.mediaPublicationWaitLocked()
 	s.mu.Unlock()
 	warm := s.resumeSession(n)
 	if r != nil && r.Method == http.MethodGet {
@@ -118,7 +157,11 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 	// A long wait keeps bytes flowing to the player (segment_padding.go).
 	var pw *paddedSegmentWriter
 	var padC <-chan time.Time
-	if unit := segmentPadding(s.container); unit != nil && !s.archiveInput && !s.measuredMKV && !s.isDASH() && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+	padLimit := s.m.opts.segmentPadLimit
+	if s.adaptiveHLS && padLimit == segmentPadMax {
+		padLimit = max(padLimit, wait)
+	}
+	if unit := segmentPadding(s.container); unit != nil && !s.fixedVelaQuality() && !s.archiveInput && !s.measuredMKV && !s.isDASH() && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 		pw = &paddedSegmentWriter{ResponseWriter: w, unit: unit}
 		w = pw
 		defer pw.finish()
@@ -127,8 +170,8 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		padC = tick.C
 	}
 	waitStart := time.Now()
-	timeout := time.NewTimer(s.m.opts.segmentTimeout)
-	defer timeout.Stop()
+	waitCtx, cancel := context.WithTimeout(r.Context(), wait)
+	defer cancel()
 	restarts := 0
 	s.mu.Lock()
 	s.reqSeq++
@@ -155,6 +198,8 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		}
 	}
 	superseded := false
+	attemptedAdjacent := false
+	waitingReason := ""
 	waitingRun := 0
 	defer func() {
 		if !tracked && delivery == nil {
@@ -168,31 +213,58 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		s.mu.Unlock()
 	}()
 	for {
-		if r.Context().Err() != nil {
+		if err := waitCtx.Err(); err != nil {
+			s.writeMediaWaitError(w, "segment", t, n, err)
 			return
 		}
 		s.mu.Lock()
+		if s.rejectRetiredRepresentation(w) {
+			s.mu.Unlock()
+			return
+		}
 		if s.startupFailed {
 			s.mu.Unlock()
-			s.writeMediaStartError(w, "segment", t, n, errPlaybackStart)
+			writeStartError(errPlaybackStart)
 			return
 		}
 		if s.closed {
+			failed := s.inputFailed && s.failErr != nil
 			s.mu.Unlock()
-			if waitingRun != 0 || superseded {
-				s.writeMediaStartError(w, "segment", t, n, errStartSuperseded)
+			if failed {
+				writeStartError(errInputExhausted)
+			} else if s.fixedVelaQuality() || advertised || waitingRun != 0 || superseded {
+				writeStartError(errStartSuperseded)
 			} else {
 				http.Error(w, "session closed", http.StatusGone)
 			}
 			return
 		}
+		if !s.allowsFixedVelaTrack(t) {
+			s.mu.Unlock()
+			s.writeMediaStartError(w, "rendition", t, InitSegment, errStartSuperseded)
+			return
+		}
+		if s.failedRungs[t] {
+			s.mu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
 		superseded = superseded || (waitingRun != 0 && waitingRun != s.runSeq)
 		stale := superseded || seq < s.movedBy
-		if stale && tracked {
-			// A newer seek owns the encoder. Drop this fetch so it cannot
-			// keep the playhead on the position the player left.
+		drivesPlayhead := s.tracksPlayheadLocked(t)
+		if tracked && (stale || !drivesPlayhead) {
+			// A newer seek or foreground rung owns the encoder playhead.
 			s.endFetchLocked(t, n)
 			tracked = false
+		}
+		if (!s.adaptiveHLS || s.fixedVelaQuality()) && !stale && r.Method == http.MethodGet && r.Context().Err() == nil && s.claimAdjacentWarmLocked(t, n) {
+			changed := s.changed
+			s.mu.Unlock()
+			select {
+			case <-changed:
+			case <-waitCtx.Done():
+			}
+			continue
 		}
 		seekSegment := n
 		if s.measuredMKV {
@@ -200,16 +272,19 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			// restart point. Produce through it to discover later cuts.
 			seekSegment = min(n, len(s.measuredMKVCuts))
 		}
-		if seekSegment == n && !stale && r.Method == http.MethodGet && s.tracksPlayheadLocked(t) {
+		if seekSegment == n && !stale && r.Method == http.MethodGet && drivesPlayhead {
 			if !tracked {
 				s.beginFetchLocked(t, n)
 				tracked = true
 			}
-			if !s.segmentPublishedLocked(t, n) {
+			if !s.followsHLSRequestsLocked() && !s.segmentPublishedLocked(t, n) {
 				s.notePlayheadLocked(t, n)
 			}
 		}
 		if n < len(s.replaySegments) && !stale && s.replayOpeningActiveLocked(t) && !s.done[t][n] {
+			if tracked && s.followsHLSRequestsLocked() && !s.encoderHeadLocked(n) {
+				s.confirmPlayheadLocked(n, seq, true)
+			}
 			data := s.replaySegments[n]
 			// Start the same continuous run at zero so the first uncached
 			// segment continues the original mux clock.
@@ -226,6 +301,9 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			revision := s.runSeq
 			s.mu.Unlock()
 			s.setSegmentHeaders(w)
+			if pw == nil || !pw.committed {
+				core.SetMediaPaced(w, false)
+			}
 			armSegmentDeadline(w)
 			s.serveCounted(w, r, s.segName(n), time.Time{}, bytes.NewReader(data), t, n, revision, outputRevision{})
 			return
@@ -233,6 +311,8 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		// Both a missing response component and a missing opening fragment
 		// are producer demand serviced by the same wait.
 		files, availability, dependency, seek := s.segmentFilesLocked(t, n)
+		// Publication can be invalidated after the initial snapshot.
+		paced = paced || availability != segmentReady
 		if availability == segmentRetry {
 			s.mu.Unlock()
 			continue
@@ -250,29 +330,39 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			}
 		}
 		if availability == segmentReady {
+			if !stale && waitCtx.Err() == nil && r.Method == http.MethodGet && s.adoptAdaptiveRungLocked(t, n) && !tracked {
+				s.beginFetchLocked(t, n)
+				tracked = true
+			}
+			if !stale && tracked && s.followsHLSRequestsLocked() && !s.encoderHeadLocked(n) {
+				s.confirmPlayheadLocked(n, seq, true)
+			}
 			s.log.Debug("segment ready to send", "segment", n, "track", t,
 				"planned_duration", s.liveDurationLocked(t, n), "ready_after", time.Since(waitStart), "restarts", restarts)
 			var timing *firstSegmentTiming
 			if r.Method == http.MethodGet {
 				timing = s.firstSegmentTimingLocked(t, n, time.Since(waitStart))
 			}
-			if r.Method == http.MethodGet {
-				generation := s.budgetGeneration
-				s.throttleLocked()
-				if generation != s.budgetGeneration {
-					s.mu.Unlock()
-					continue
-				}
-			}
+			// Deliver published media before scheduling more encoder work.
+			// completeSegmentDelivery applies the throttle after the write.
 			trackDelivery(max(n, files[len(files)-1].index), seek, timing)
 			deliveryRequest := r
 			if readyAtRequest && !stale {
 				deliveryRequest = r.WithContext(withPullRequest(r.Context(), pull))
 			}
+			if pw == nil || !pw.committed {
+				core.SetMediaPaced(w, paced)
+			}
 			if s.serveFilesLocked(w, deliveryRequest, files, t, n) {
 				return
 			}
+			paced = true
 			continue
+		}
+		if s.stalledInputLocked(n) && availability != segmentFinalizing {
+			s.mu.Unlock()
+			s.writeMediaWaitError(w, "segment", t, n, core.ErrSourceUnavailable)
+			return
 		}
 		if dependency != n {
 			seekSegment = dependency
@@ -283,19 +373,30 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		waitTail := availability == segmentFinalizing
 		if stale && !waitTail && !s.replacementCoversSegmentLocked(t, dependency) {
 			s.mu.Unlock()
-			s.writeMediaStartError(w, "segment", t, n, errStartSuperseded)
+			writeStartError(errStartSuperseded)
 			return
 		}
 
 		if errors.Is(s.failErr, errHardwareDevice) || errors.Is(s.failErr, errNoContinuation) {
 			err := s.failErr
 			s.mu.Unlock()
-			s.writeMediaStartError(w, "segment", t, n, err)
+			writeStartError(err)
 			return
 		}
 		if s.inputFailed {
+			changed := s.changed
+			recovering := advertised && s.inputRecoveryPending && !s.sessionExhausted
 			s.mu.Unlock()
-			s.writeMediaStartError(w, "segment", t, n, errInputExhausted)
+			if recovering {
+				// The source swap owns the encoder. Keep the outstanding
+				// request attached to this segment through the handoff.
+				select {
+				case <-changed:
+				case <-waitCtx.Done():
+				}
+				continue
+			}
+			writeStartError(errInputExhausted)
 			return
 		}
 		if s.endSeg >= 0 && n > s.endSeg && (s.total == 0 || n >= s.total) {
@@ -308,9 +409,30 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		// Cached media requires no encoder work. A delayed request for an
 		// old representation must not switch the current video encoder.
 		// Audio shares the active video run and never chooses its rung.
+		var dwell *time.Timer
+		var adjacentWait bool
+		canSelect := !waitTail && !stale && waitCtx.Err() == nil && r.Method == http.MethodGet
+		if canSelect && !s.fixedVelaQuality() {
+			run := s.cur
+			waiting, grace := s.adaptiveRungDemandLocked(t, seekSegment, false, &attemptedAdjacent)
+			if s.cur != run {
+				// Attach this GET to the promoted run and advance its playhead
+				// before waiting for publication.
+				s.mu.Unlock()
+				continue
+			}
+			adjacentWait = waiting || grace > 0
+			if grace > 0 {
+				dwell = time.NewTimer(grace)
+			}
+		}
 		previousTrack := s.wantTrack
 		handoffFetch := s.handoff != nil && s.handoff.track == t
-		if !handoffFetch && !waitTail && !stale && r.Context().Err() == nil && r.Method == http.MethodGet {
+		canChooseTrack := !waitTail && !stale && r.Context().Err() == nil && r.Method == http.MethodGet
+		if s.velaRungSwitch {
+			canChooseTrack = canSelect && !adjacentWait
+		}
+		if !handoffFetch && canChooseTrack {
 			if !s.isDASH() || t != s.audioTrackLocked() {
 				s.wantTrack = t
 				if s.isDASH() {
@@ -319,34 +441,51 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			}
 		}
 		if r.Method != http.MethodGet &&
-			(s.cur == nil || s.cur.track != t) {
+			(s.cur == nil || s.cur.track != t) && !s.pendingRunCoversLocked(t, dependency) {
 			s.mu.Unlock()
 			http.Error(w, "rendition not active", http.StatusServiceUnavailable)
 			return
 		}
-		var dwell *time.Timer
-		// Only the oldest outstanding fetch may move the encoder. A request
-		// for a segment the encoder has already raced to is a buffer fill,
-		// not a seek, and must not abandon the segment the client is on.
-		if r.Method == http.MethodGet && !s.measuredArchive && !stale && !handoffFetch && !waitTail && s.needsRestartLocked(seekSegment) {
-			if !s.mayMoveEncoderLocked(t, n, tracked) {
+		// A request at the encoder head may be a buffer fill. Keep it
+		// from restarting the producer while earlier media is pending.
+		restart := r.Method == http.MethodGet && !s.measuredArchive && !stale && !handoffFetch && !waitTail && s.needsRestartLocked(seekSegment)
+		if s.velaRungSwitch {
+			restart = restart && canSelect && !adjacentWait
+		}
+		if restart && s.pendingStart && (s.fixedVelaQuality() || s.pendingTrack != s.wantTrack) {
+			// Let the pending launch settle before reconsidering demand.
+			// For fixed quality, even a distant slot on the same track waits.
+			restart = false
+		}
+		otherFetch := restart && ((s.followsHLSRequestsLocked() && seq < s.playheadSeq) ||
+			!s.mayMoveEncoderLocked(t, n, tracked))
+		if otherFetch {
+			if s.fixedVelaQuality() {
+				s.wantTrack = previousTrack
+			}
+			if s.fixedVelaQuality() || s.isDASH() || len(s.rungs) < 2 {
 				s.throttleLocked()
 				s.mu.Unlock()
 				w.Header().Set("Retry-After", "1")
+				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "segment is ahead of the playhead", http.StatusServiceUnavailable)
 				return
 			}
+			// Let the earlier fetch finish before this request selects its rung.
+			s.wantTrack = previousTrack
+			restart = false
+		}
+		if restart {
 			// The cap covers the empty position and what follows it, never
 			// a segment before it: a seek back there still has media.
-			if s.emptyRuns >= emptyRestartCap && seekSegment >= s.emptyAt && (s.lastReal < 0 || seekSegment > s.lastReal) && !s.segmentPublishedLocked(t, seekSegment) {
+			if t == s.emptyTrack && s.emptyRuns >= emptyRestartCap && seekSegment >= s.emptyAt && (s.lastReal < 0 || seekSegment > s.lastReal) && !s.segmentPublishedLocked(t, seekSegment) {
 				s.mu.Unlock()
 				s.log.Warn("segment unavailable after empty restarts", "segment", n, "lastReal", s.lastReal, "emptyAt", s.emptyAt)
-				http.Error(w, "segment unavailable", http.StatusBadGateway)
+				writeStartError(errInputExhausted)
 				return
 			}
-			if left := s.rungDwellLocked(r.Method == http.MethodGet && r.Header.Get("Range") == "", n); left > 0 {
-				// Another rung's run is inside its dwell: wait it out
-				// instead of restarting the encoder now.
+			if left := max(s.fixedVelaMediaStartDelayLocked(), s.rungDwellLocked(s.adaptiveHLS || r.Header.Get("Range") == "", n)); left > 0 {
+				// Give the recent start time to produce output.
 				s.wantTrack = previousTrack // pending/canceled probes must not steer chaining
 				s.throttleLocked()
 				dwell = time.NewTimer(left)
@@ -358,12 +497,17 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 					err := s.failErr
 					s.mu.Unlock()
 					s.log.Warn("segment unavailable after restarts", "segment", n, "err", err)
-					http.Error(w, "segment unavailable", http.StatusBadGateway)
+					writeStartError(errInputExhausted)
 					return
 				}
 				restarts++
+				s.noteFixedVelaMediaStartLocked()
 				s.seekRampSeg = seekSegment
 				s.movedBy = seq
+				if tracked && s.proto == core.ProtocolHLS && !s.liveInput && !s.archiveInput {
+					s.hasFetchHead = false
+					s.confirmPlayheadLocked(n, seq, true)
+				}
 				why := "fetch ahead"
 				if s.cur != nil && (seekSegment < s.cur.startSeg || seekSegment < s.cur.next()) {
 					why = "fetch behind"
@@ -371,24 +515,61 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 					s.log.Debug("restarting indexed Matroska copy for seek", "segment", seekSegment,
 						"producer_next", s.cur.next(), "request_ms", time.Since(waitStart).Milliseconds())
 				}
-				if err := s.tryStartRunWithDemandLocked(r.Context(), seekSegment, s.failures > 0, why); err != nil {
+				if err := s.tryStartRunWithDemandLocked(waitCtx, seekSegment, s.failures > 0, why); err != nil {
 					s.mu.Unlock()
-					if err == errStartSuperseded {
+					switch {
+					case waitCtx.Err() != nil:
+						s.writeMediaWaitError(w, "segment", t, n, waitCtx.Err())
+					case err == errStartSuperseded:
 						superseded = true
 						continue
-					}
-					if r.Context().Err() == nil {
-						s.writeMediaStartError(w, "segment", t, n, err)
+					default:
+						writeStartError(err)
 					}
 					return
 				}
 			}
 		} else {
+			if !stale && tracked && s.followsHLSRequestsLocked() &&
+				(!s.encoderHeadLocked(n) || s.blockedSeekLocked(n)) {
+				// A GET waiting for its fragment establishes demand even when
+				// the client cancels before publication. An older open response
+				// cannot take the playhead back.
+				s.confirmPlayheadLocked(n, seq, true)
+			}
+			s.wantTrack = previousTrack
 			s.throttleLocked()
 		}
 		waitingRun = 0
-		if s.pendingStart {
+		if s.pendingRunCoversLocked(t, dependency) ||
+			(s.pendingStart && s.isDASH() && t == s.audioTrackLocked()) {
 			waitingRun = s.runSeq
+		} else if s.fixedVelaQuality() && s.replacementCoversSegmentLocked(t, dependency) {
+			waitingRun = s.runSeq
+		}
+		if s.adaptiveHLS {
+			reason := "segment publication"
+			switch {
+			case adjacentWait && dwell != nil:
+				reason = "recent foreground fetch and no adjacent encoder"
+			case adjacentWait:
+				reason = "adjacent encoder output"
+			case s.retryRecovering:
+				reason = "encoder retry backoff"
+			case s.failedInputDrain != nil:
+				reason = "failed input readers"
+			case waitingRun != 0:
+				reason = "encoder launch"
+			case otherFetch:
+				reason = "earlier segment request"
+			case waitTail:
+				reason = "segment finalization"
+			}
+			if waitingReason != reason {
+				s.log.Debug("adaptive segment waiting", "track", t, "segment", n,
+					"dependency", dependency, "run", s.runSeq, "reason", reason)
+				waitingReason = reason
+			}
 		}
 		ch := s.changed
 		s.mu.Unlock()
@@ -404,9 +585,10 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			case <-padC:
 				// Padding is not progress: keep waiting for the same change.
 				waited := time.Since(waitStart)
-				if pw.committed && waited >= s.m.opts.segmentPadLimit {
+				if pw.committed && waited >= padLimit {
 					stopTimer(dwell)
 					s.log.Warn("segment still not ready after padding; aborting the request", "segment", n, "waited", waited)
+					s.reportSilentCopy()
 					return // finish aborts the committed response
 				}
 				if pw.committed || waited >= segmentPadAfter {
@@ -417,18 +599,38 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 					}
 				}
 				padded = true
-			case <-r.Context().Done():
+			case <-waitCtx.Done():
 				stopTimer(dwell)
-				return
-			case <-timeout.C:
-				stopTimer(dwell)
-				s.log.Warn("timed out waiting for segment", "segment", n)
-				http.Error(w, "timed out waiting for segment", http.StatusGatewayTimeout)
+				s.writeMediaWaitError(w, "segment", t, n, waitCtx.Err())
 				return
 			}
 		}
 		stopTimer(dwell)
 	}
+}
+
+func (s *Session) writeMediaWaitError(w http.ResponseWriter, resource string, track, n int, err error) {
+	if errors.Is(err, errInputExhausted) || errors.Is(err, errStartInterrupted) || errors.Is(err, errStartSuperseded) {
+		s.writeMediaStartError(w, resource, track, n, err)
+		return
+	}
+	if s.log != nil {
+		s.log.Debug("media publication wait ended", "resource", resource, "track", track,
+			"segment", n, "err", err)
+	}
+	// Even if a disconnect prevents the error reaching the caller, leave an
+	// explicit status instead of returning an unwritten implicit success.
+	status := http.StatusServiceUnavailable
+	if s.isDASH() && errors.Is(err, context.DeadlineExceeded) {
+		status = http.StatusGatewayTimeout
+	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "1")
+		if s.fixedVelaQuality() {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+	}
+	http.Error(w, http.StatusText(status), status)
 }
 
 // startupBufferDependencyLocked returns the first missing fragment of the
@@ -605,9 +807,15 @@ func stopTimer(t *time.Timer) {
 	}
 }
 
-// tracksPlayheadLocked reports whether a fetch of track t shares the
-// timeline index. DASH audio uses the same segment numbers as video.
-func (s *Session) tracksPlayheadLocked(int) bool { return true }
+// A fetch on the spare adaptive encoder must leave the foreground playhead
+// and its throttle alone. DASH audio still shares its video playhead.
+func (s *Session) tracksPlayheadLocked(track int) bool {
+	if !s.velaRungSwitch || !s.adaptiveHLS {
+		return true
+	}
+	foreground := s.adaptiveForegroundTrackLocked()
+	return foreground < 0 || track == foreground
+}
 
 // beginFetchLocked records provisional encoder demand for a GET.
 func (s *Session) beginFetchLocked(t, n int) {
@@ -622,7 +830,7 @@ func (s *Session) beginFetchLocked(t, n int) {
 		s.inflightTracks[n] = map[int]int{}
 	}
 	s.inflightTracks[n][t]++
-	if !s.segmentPublishedLocked(t, n) {
+	if !s.followsHLSRequestsLocked() && !s.segmentPublishedLocked(t, n) {
 		s.notePlayheadLocked(t, n)
 	}
 	if s.log != nil {
@@ -633,6 +841,7 @@ func (s *Session) beginFetchLocked(t, n int) {
 // endFetchLocked drops a finished or abandoned GET and lets a waiting seek
 // take the playhead.
 func (s *Session) endFetchLocked(t, n int) {
+	ladderWaiterReady := !s.isDASH() && len(s.rungs) > 1 && s.inflight[n] == 1 && n == s.oldestFetchLocked()
 	if tracks := s.inflightTracks[n]; tracks != nil {
 		if tracks[t] > 1 {
 			tracks[t]--
@@ -649,22 +858,28 @@ func (s *Session) endFetchLocked(t, n int) {
 		delete(s.inflight, n)
 	}
 	prev := s.encoderPlayheadLocked()
-	if s.inflight[s.fetchHead] == 0 {
+	if !s.followsHLSRequestsLocked() && s.inflight[s.fetchHead] == 0 {
 		s.hasFetchHead = false
 		if oldest := s.oldestFetchLocked(); oldest >= 0 && (!s.encoderHeadLocked(oldest) || s.blockedSeekLocked(oldest)) {
 			s.fetchHead, s.hasFetchHead = oldest, true
 		}
 	}
-	if s.encoderPlayheadLocked() != prev && s.changed != nil {
+	if s.changed != nil && (s.encoderPlayheadLocked() != prev || ladderWaiterReady) {
 		s.broadcastLocked()
 	}
 }
 
 func (s *Session) encoderPlayheadLocked() int {
-	if s.hasFetchHead {
+	if !s.followsHLSRequestsLocked() && s.hasFetchHead {
 		return s.fetchHead
 	}
 	return s.lastReq
+}
+
+// Explicitly paused players retain their delivery window while they fill
+// their buffer. Active VOD players establish their position by requesting media.
+func (s *Session) followsHLSRequestsLocked() bool {
+	return s.proto == core.ProtocolHLS && !s.liveInput && !s.archiveInput && s.pausedAt.Load() == 0
 }
 
 // blockedSeekLocked reports that fetch n is where the player now is,
@@ -779,8 +994,9 @@ func (s *Session) segmentPublishedLocked(t, n int) bool {
 	return s.done[t][n]
 }
 
-// confirmPlayhead applies eviction and recovery state after a GET has
-// actually written media. An older response cannot undo a newer seek.
+// confirmPlayhead applies eviction and recovery state when a GET establishes
+// demand or confirms delivery. Request order prevents a late response from
+// undoing a newer position.
 func (s *Session) confirmPlayheadLocked(n int, seq uint64, adopt bool) {
 	if s.closed || seq < s.movedBy || seq <= s.playheadSeq {
 		return
@@ -788,6 +1004,9 @@ func (s *Session) confirmPlayheadLocked(n int, seq uint64, adopt bool) {
 	if adopt {
 		prev := s.lastReq
 		s.lastReq, s.playheadSeq = n, seq
+		if s.followsHLSRequestsLocked() {
+			s.hasFetchHead = false
+		}
 		if n > prev+3 || n < prev-3 {
 			s.recoverySeekAt = time.Now()
 			s.completedDeliveries = nil
@@ -814,7 +1033,17 @@ func (s *Session) mayMoveEncoderLocked(t, n int, tracked bool) bool {
 	if !tracked {
 		return true
 	}
-	if !s.segmentPublishedLocked(t, n) && s.needsRestartLocked(n) && !s.encoderHeadLocked(n) {
+	if !s.fixedVelaQuality() && !s.segmentPublishedLocked(t, n) && s.needsRestartLocked(n) && !s.encoderHeadLocked(n) {
+		return true
+	}
+	if s.proto == core.ProtocolHLS && !s.liveInput && s.cur == nil {
+		// A paused player may still have a cached response open. A missing
+		// segment can restart a retired run while that response drains.
+		for older := range s.inflight {
+			if older < n && s.fetchWaitsLocked(older) {
+				return false
+			}
+		}
 		return true
 	}
 	return n == s.oldestFetchLocked()
@@ -836,10 +1065,10 @@ func (s *Session) restartLimit() int {
 // restarting it at n: wait when n is at or a little ahead of the encoder,
 // restart when n is behind the run's start, far ahead, or nothing runs.
 func (s *Session) needsRestartLocked(n int) bool {
-	if s.liveRecovering || s.headerRecovering || s.retryRecovering || s.skipProbing {
+	if s.liveRecovering || s.headerRecovering || s.retryRecovering || s.skipProbing || s.failedInputDrain != nil {
 		return false
 	}
-	if s.pendingStart && s.pendingSegment == n && s.pendingTrack == s.wantTrack {
+	if s.pendingRunCoversLocked(s.wantTrack, n) {
 		return false
 	}
 	r := s.cur
@@ -853,7 +1082,40 @@ func (s *Session) needsRestartLocked(n int) bool {
 		// Behind the run's start, or already passed by it (pruned).
 		return true
 	}
+	// Promotion already committed this encoder to catching up to the GET.
+	// Preserve the usual seek window for requests beyond that demand.
+	if n <= r.warmCatchupSegment {
+		return false
+	}
 	return n > r.next()+s.restartLimit() || s.indexedMKVSeekAheadLocked(n)
+}
+
+func (s *Session) pendingRunCoversLocked(track, n int) bool {
+	if !s.pendingStart || track != s.pendingTrack {
+		return false
+	}
+	// An HLS map can start a rendition at the last confirmed segment.
+	// A concurrent request just ahead can use that same launch.
+	return n == s.pendingSegment || (s.fixedVelaQuality() || len(s.rungs) > 1) &&
+		n > s.pendingSegment && n-s.pendingSegment <= s.restartLimit()
+}
+
+// Share the restart interval between init and segment GETs, including retries
+// for different slots on the same track. Encoder-driven recovery has its own
+// backoff and does not consume this interval.
+const fixedVelaMediaStartInterval = time.Second
+
+func (s *Session) fixedVelaMediaStartDelayLocked() time.Duration {
+	if !s.fixedVelaQuality() || s.fixedVelaMediaStartAt.IsZero() {
+		return 0
+	}
+	return max(0, fixedVelaMediaStartInterval-s.m.now().Sub(s.fixedVelaMediaStartAt))
+}
+
+func (s *Session) noteFixedVelaMediaStartLocked() {
+	if s.fixedVelaQuality() {
+		s.fixedVelaMediaStartAt = s.m.now()
+	}
 }
 
 // An indexed Plex Android Matroska copy can start at the requested GOP.
@@ -894,13 +1156,46 @@ func (s *Session) replacementCoversSegmentLocked(track, n int) bool {
 	return false
 }
 
+func (s *Session) adaptiveFloorOpeningLocked(primed, requested, n int) bool {
+	return s.adaptiveHLS && n == s.startupSegment && primed >= 0 && primed < len(s.rungs) &&
+		requested >= 0 && requested < len(s.rungs) && s.rungs[primed].id == s.primedOpeningRendition &&
+		strings.HasPrefix(s.rungs[requested].id, "240p")
+}
+
 // rungDwellLocked protects the sole encoder from rendition probes. Completed
 // delivery followed by the next media GET is playback progress, in either
 // direction. Holding an upshift for eight seconds after delivering two seconds
 // of video starves the player just as surely as holding a downshift.
 func (s *Session) rungDwellLocked(media bool, n int) time.Duration {
 	r := s.cur
-	if r == nil || r.finished || r.stopped || r.err != nil || r.track == s.wantTrack || s.m.opts.rungDwell <= 0 {
+	if s.fixedVelaQuality() || r == nil || r.stopped || r.err != nil || r.track == s.wantTrack || s.m.opts.rungDwell <= 0 {
+		return 0
+	}
+	// A ready adjacent run can serve the requested rung without restarting.
+	if warm := s.adjacentWarm; s.velaRungSwitch && warm != nil && warm.track == s.wantTrack &&
+		warm.ctx.Err() == nil && warm.run != nil && !warm.run.finished && !warm.run.stopped &&
+		warm.run.err == nil && (!media || n >= warm.run.startSeg && n <= warm.run.maxDone) {
+		return 0
+	}
+	// Legitimate switches can bypass the full probe dwell. Keep a short
+	// minimum interval even when alternate rungs request the same sequence.
+	if !s.lastRungSwitch.IsZero() {
+		if left := min(time.Second, s.m.opts.rungDwell) - s.m.now().Sub(s.lastRungSwitch); left > 0 {
+			return left
+		}
+	}
+	if r.finished {
+		return 0
+	}
+	// Give the opening prime a bounded chance to publish its first cut
+	// before a floor request replaces it. Once published, its init and
+	// opening media stay available while the floor serves the client.
+	if s.runSeq == 1 && r.produced == 0 && s.adaptiveFloorOpeningLocked(r.track, s.wantTrack, n) {
+		return max(0, min(time.Second, s.m.opts.rungDwell)-time.Since(r.started))
+	}
+	// Startup retries and background primes can use more than one run.
+	// Until a variant delivers media, there is no active choice to protect.
+	if s.adaptiveHLS && !s.liveInput && !s.playbackDelivered {
 		return 0
 	}
 	// A client with an explicit startup lead has not committed to a rendition
@@ -913,7 +1208,7 @@ func (s *Session) rungDwellLocked(media bool, n int) time.Duration {
 	// The eager base encoder is not yet a player choice. Honor the first
 	// requested rendition immediately, including init-first HLS startup.
 	// A restart increments runSeq, so this cannot excuse repeated probes.
-	if s.runSeq == 1 && s.deliveredCount == 0 {
+	if s.adaptiveHLS && s.runSeq == s.adaptiveOpeningWarmSeq || s.runSeq == 1 && s.deliveredCount == 0 {
 		return 0
 	}
 	if s.deliveredTrack == r.track && s.deliveredCount > 0 {
@@ -944,6 +1239,7 @@ func (s *Session) rungDwellLocked(media bool, n int) time.Duration {
 // serveInit writes the init segment of track t, waiting for ffmpeg to
 // write it.
 func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
+	core.SetMediaPaced(w, false)
 	file := filepath.Base(r.URL.Path)
 	if _, bare, ok := splitMediaGeneration(file); ok {
 		file = bare
@@ -977,36 +1273,82 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 	if s.beginMediaReadLocked(r.Method) {
 		defer s.mediaReads.Add(-1)
 	}
+	wait := s.mediaPublicationWaitLocked()
 	s.mu.Unlock()
-	timeout := time.NewTimer(s.m.opts.segmentTimeout)
-	defer timeout.Stop()
+	waitCtx, cancel := context.WithTimeout(r.Context(), wait)
+	defer cancel()
 	s.mu.Lock()
 	s.reqSeq++
 	seq := s.reqSeq
 	s.mu.Unlock()
 	restarted := false
 	superseded := false
+	attemptedAdjacent := false
+	waitingReason := ""
 	waitingRun := 0
 	for {
-		if r.Context().Err() != nil {
+		if err := waitCtx.Err(); err != nil {
+			s.writeMediaWaitError(w, "init", t, InitSegment, err)
 			return
 		}
 		s.mu.Lock()
+		if s.inputRecoveryPending {
+			if err := s.waitHLSHeaderRecoveryLocked(waitCtx); err != nil {
+				s.mu.Unlock()
+				s.writeMediaWaitError(w, "init", t, InitSegment, err)
+				return
+			}
+			// The replacement owns the next init. Drop the previous
+			// run's ownership so its exit cannot supersede this request.
+			waitingRun, restarted, superseded = 0, false, false
+		}
+
+		if s.rejectRetiredRepresentation(w) {
+			s.mu.Unlock()
+			return
+		}
 		if s.startupFailed {
 			s.mu.Unlock()
 			s.writeMediaStartError(w, "init", t, InitSegment, errPlaybackStart)
 			return
 		}
 		if s.closed {
+			failed := s.inputFailed && s.failErr != nil
 			s.mu.Unlock()
-			if waitingRun != 0 || superseded {
+			if failed {
+				s.writeMediaStartError(w, "init", t, InitSegment, errInputExhausted)
+			} else if s.fixedVelaQuality() || waitingRun != 0 || superseded {
 				s.writeMediaStartError(w, "init", t, InitSegment, errStartSuperseded)
 			} else {
 				http.Error(w, "session closed", http.StatusGone)
 			}
 			return
 		}
+		if !s.allowsFixedVelaTrack(t) {
+			s.mu.Unlock()
+			s.writeMediaStartError(w, "rendition", t, InitSegment, errStartSuperseded)
+			return
+		}
+		if s.failedRungs[t] {
+			s.mu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
 		superseded = superseded || (waitingRun != 0 && waitingRun != s.runSeq)
+		warmSegment := s.deliveredSeg + 1
+		if warm := s.adjacentWarm; s.fixedVelaQuality() && warm != nil && warm.track == t {
+			warmSegment = max(warmSegment, warm.segment)
+		}
+		if (!s.adaptiveHLS || s.fixedVelaQuality()) && !superseded && seq >= s.movedBy && r.Method == http.MethodGet && r.Context().Err() == nil &&
+			(!s.isDASH() || r.Header.Get("Range") == "") && s.claimAdjacentWarmLocked(t, warmSegment) {
+			changed := s.changed
+			s.mu.Unlock()
+			select {
+			case <-changed:
+			case <-waitCtx.Done():
+			}
+			continue
+		}
 		name := s.initFileLocked(t)
 		if version > 0 {
 			name = s.fmp4InitVersions[clockScope{t, version}]
@@ -1033,6 +1375,10 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 			// delete) this one as soon as the lock is released, and the
 			// open handle keeps serving the bytes the lookup chose.
 			f, err := os.Open(filepath.Join(s.dir, name))
+			if warm := s.adjacentWarm; err == nil && r.Method == http.MethodGet && warm != nil &&
+				warm.run != nil && warm.track == t && s.fmp4InitVersions[clockScope{t, warm.run.seq}] == name {
+				warm.serving = true
+			}
 			if err == nil && s.emptyAliasSize() > 0 && r.Method == http.MethodGet {
 				s.reqSeq++
 				evidence := &segmentDeliveryEvidence{seq: s.reqSeq, generation: s.budgetGeneration}
@@ -1046,7 +1392,12 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 					return
 				}
 			}
-			http.Error(w, "init segment missing", http.StatusInternalServerError)
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+		if s.stalledInputLocked(InitSegment) {
+			s.mu.Unlock()
+			s.writeMediaWaitError(w, "init", t, InitSegment, core.ErrSourceUnavailable)
 			return
 		}
 		if errors.Is(s.failErr, errHardwareDevice) || errors.Is(s.failErr, errNoContinuation) {
@@ -1091,24 +1442,49 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 			return
 		}
 		previousTrack := s.wantTrack
-		if selectTrack && !restarted && !probe && !stale {
-			s.wantTrack = t
-		}
 		var dwell *time.Timer
-		if (s.cur == nil || s.cur.finished || s.cur.stopped || (selectTrack && s.cur.track != t)) && !restarted && !probe && !stale && !s.pendingStart && !s.headerRecovering && !s.retryRecovering && !s.skipProbing {
+		var adjacentWait bool
+		if !probe && !stale && waitCtx.Err() == nil && !s.fixedVelaQuality() {
+			start := max(0, s.lastReq)
+			if s.total > 0 {
+				start = min(start, s.total-1)
+			}
+			waiting, grace := s.adaptiveRungDemandLocked(t, start, true, &attemptedAdjacent)
+			adjacentWait = waiting || grace > 0
+			if grace > 0 {
+				dwell = time.NewTimer(grace)
+			}
+			if adjacentWait {
+				reason := "adjacent encoder output"
+				if grace > 0 {
+					reason = "recent foreground fetch and no adjacent encoder"
+				}
+				if waitingReason != reason {
+					s.log.Debug("adaptive init waiting", "track", t, "segment", start, "reason", reason)
+					waitingReason = reason
+				}
+			} else {
+				waitingReason = ""
+			}
+		}
+		if !adjacentWait && (s.cur == nil || s.cur.finished || s.cur.stopped || (selectTrack && s.cur.track != t)) && !restarted && !probe && !stale && !s.pendingStart && !s.headerRecovering && !s.retryRecovering && !s.skipProbing && s.failedInputDrain == nil {
+			if selectTrack {
+				s.wantTrack = t
+			}
 			left := s.rungDwellLocked(false, s.lastReq)
 			if s.isDASH() && selectTrack && !s.videoRequested && s.runSeq <= 1 {
 				// No video was requested yet: the initial quality choice
 				// has no active rendition to protect with a dwell.
 				left = 0
 			}
+			left = max(left, s.fixedVelaMediaStartDelayLocked())
 			if left > 0 {
-				// A rendition probe for another rung's init segment waits
-				// out the running rung's dwell (see rungDwellLocked).
+				// Give the recent start time to publish its init.
 				s.wantTrack = previousTrack // pending/canceled probes must not steer chaining
 				dwell = time.NewTimer(left)
 			} else {
 				restarted = true
+				s.noteFixedVelaMediaStartLocked()
 				if selectTrack {
 					s.movedBy = seq
 				}
@@ -1123,13 +1499,19 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 				if start < 0 {
 					start = 0
 				}
-				if err := s.tryStartRunWithDemandLocked(r.Context(), start, s.failures > 0, "rendition init"); err != nil {
+				if err := s.tryStartRunWithDemandLocked(waitCtx, start, s.failures > 0, "rendition init"); err != nil {
+					recovering := s.inputRecoveryPending
 					s.mu.Unlock()
-					if err == errStartSuperseded {
-						superseded = true
+					if recovering {
 						continue
 					}
-					if r.Context().Err() == nil {
+					switch {
+					case waitCtx.Err() != nil:
+						s.writeMediaWaitError(w, "init", t, InitSegment, waitCtx.Err())
+					case err == errStartSuperseded:
+						superseded = true
+						continue
+					default:
 						s.writeMediaStartError(w, "init", t, start, err)
 					}
 					return
@@ -1137,7 +1519,9 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 			}
 		}
 		waitingRun = 0
-		if s.pendingStart {
+		if s.pendingStart && (!selectTrack || t == s.pendingTrack) {
+			waitingRun = s.runSeq
+		} else if s.fixedVelaQuality() && s.cur != nil && !s.cur.finished && !s.cur.stopped && s.cur.track == t {
 			waitingRun = s.runSeq
 		}
 		ch := s.changed
@@ -1149,12 +1533,9 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 		select {
 		case <-ch:
 		case <-dwellC:
-		case <-r.Context().Done():
+		case <-waitCtx.Done():
 			stopTimer(dwell)
-			return
-		case <-timeout.C:
-			stopTimer(dwell)
-			http.Error(w, "timed out waiting for init segment", http.StatusGatewayTimeout)
+			s.writeMediaWaitError(w, "init", t, InitSegment, waitCtx.Err())
 			return
 		}
 		stopTimer(dwell)
@@ -1228,7 +1609,7 @@ func (s *Session) serveFilesLocked(w http.ResponseWriter, r *http.Request, files
 	allVersioned := true
 	for _, f := range opened[:len(files)] {
 		st, err := f.Stat()
-		if err == nil {
+		if err == nil && st.Size() > 0 {
 			rev := revisionOfOutput(f, st)
 			allVersioned = allVersioned && rev != (outputRevision{})
 			_, _ = revisions.Write(rev[:])
@@ -1241,7 +1622,7 @@ func (s *Session) serveFilesLocked(w http.ResponseWriter, r *http.Request, files
 				mod = st.ModTime()
 			}
 		}
-		if err != nil {
+		if err != nil || st.Size() == 0 {
 			http.Error(w, "segment unavailable", http.StatusServiceUnavailable)
 			return true
 		}
@@ -1259,6 +1640,11 @@ func (s *Session) serveFilesLocked(w http.ResponseWriter, r *http.Request, files
 func (s *Session) writeFileDeliveryError(w http.ResponseWriter, resource string, track, segment int, err error) {
 	if !errors.Is(err, ErrEncoderCapacity) {
 		err = errSessionStopped
+		if s.fixedVelaQuality() {
+			// The lifetime was sealed between selecting the published
+			// output and reserving a file reader.
+			err = errStartInterrupted
+		}
 	}
 	s.writeMediaStartError(w, resource, track, segment, err)
 }
@@ -1294,12 +1680,19 @@ func (s *Session) serveCounted(w http.ResponseWriter, r *http.Request, name stri
 	// Range requests can prove playback, including when If-Range falls back
 	// to a full body. Keep them out of sequential bitrate sampling.
 	sample := n != InitSegment && r.Header.Get("Range") == ""
+	if s.velaOpening != nil && (padded != nil && padded.committed || w.Header().Get(core.EncoderPacedHeader) == "1") {
+		sample = false
+	}
 	size, err := content.Seek(0, io.SeekEnd)
 	if err == nil {
 		_, err = content.Seek(0, io.SeekStart)
 	}
 	if err != nil {
 		http.ServeContent(w, contentRequest, name, mod, content)
+		return
+	}
+	if size == 0 {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
 	cw := &countingWriter{ResponseWriter: w}
@@ -1364,10 +1757,23 @@ func (s *Session) completeSegmentDelivery(r *http.Request, padded *paddedSegment
 		return
 	}
 	var event *RemoteDeliveryEvent
+	var copyEvent core.HLSCopyDelivery
+	copyObserver := core.HLSCopyDeliveryObserver(r.Context())
 	var timing *firstSegmentTiming
+	var velaKbps int
+	startupDelivered := false
 	defer func() {
 		s.mu.Unlock()
+		if startupDelivered {
+			core.NoteStartupSegmentDelivered(r.Context())
+		}
+		if velaKbps > 0 && s.velaOpening.ObserveDelivery != nil {
+			s.velaOpening.ObserveDelivery(velaKbps)
+		}
 		s.logFirstSegmentSent(timing)
+		if !copyEvent.At.IsZero() {
+			copyObserver(copyEvent)
+		}
 		if event != nil {
 			s.m.notifyRemoteDelivery(*event)
 		}
@@ -1393,14 +1799,42 @@ func (s *Session) completeSegmentDelivery(r *http.Request, padded *paddedSegment
 		}
 		timing = evidence.timing
 	}
+	startupDelivered = full && n != InitSegment
+	// Bind History to media from this run. An init request, an older cached
+	// segment or an outstanding response from a retired run cannot announce
+	// that the new encoder has delivered output.
+	if n != InitSegment {
+		run := s.cur
+		if run != nil && run.seq != s.deliveredEncoderRun && run.seq == d.revision && run.track == t &&
+			run.produced > 0 && n >= run.startSeg && n <= run.maxDone {
+			_, hardware := run.spec.videoEncoder()
+			s.deliveredEncoder = run.spec.deliveredEncoderStatus(hardware || run.rtx)
+			s.deliveredEncoderRun = run.seq
+		}
+	}
 	if req, ok := r.Context().Value(pullRequestKey{}).(pullRequest); ok && full {
 		s.recordClientPullLocked(req, time.Now(), t, n, d.accepted)
 	}
 	if !full || !sample {
 		return
 	}
+	if copyObserver != nil {
+		write := time.Duration(0)
+		if remoteDelivery(r) {
+			write = d.duration
+		}
+		copyEvent = s.noteCopyDeliveryLocked(t, n, d.accepted, write, evidence != nil && evidence.seek)
+		if s.copyRecovery != nil && t == s.wantTrack && t < len(s.rungs) && s.rungs[t].decision.EncodesVideo(s.info) {
+			copyEvent = *s.copyRecovery
+			copyEvent.Switched, copyEvent.Segment = true, n
+			s.copyRecovery = nil
+		}
+	}
 	if remoteDelivery(r) {
 		s.goodput.add(d.accepted, d.duration)
+		if pull, ok := r.Context().Value(pullRequestKey{}).(pullRequest); ok {
+			velaKbps = s.noteVelaReadLocked(pull, time.Now(), t, n, d)
+		}
 		if s.m != nil {
 			segDur := s.segDur
 			if s.plan != nil {
@@ -1459,6 +1893,11 @@ func (s *Session) completeSegmentDelivery(r *http.Request, padded *paddedSegment
 		}
 		s.deliveredTrack, s.deliveredSeg = t, n
 		s.deliveredCount++
+		if s.velaRungSwitch {
+			s.maybeWarmAdjacentLocked()
+		} else if s.adaptiveHLS {
+			s.warmAdaptiveOpeningLocked(t, n)
+		}
 	}
 	// React to delivery evidence now, even when encoding is paused ahead.
 	s.maybeGovernLocked()
@@ -1546,6 +1985,15 @@ func (s *Session) cachedOutput(f *os.File, st os.FileInfo, rev outputRevision) [
 // (which Windows then cannot delete on session cleanup) forever. A segment
 // that takes longer than this is far below playable bitrate anyway.
 const segmentWriteTimeout = 5 * time.Minute
+
+// SegmentDeliveryTimeout allows one producer wait plus the response write.
+// Without a manager, it uses the default producer wait.
+func (m *Manager) SegmentDeliveryTimeout() time.Duration {
+	if m == nil {
+		return defaultOptions().segmentTimeout + segmentWriteTimeout
+	}
+	return m.opts.segmentTimeout + segmentWriteTimeout
+}
 
 // armSegmentDeadline sets the connection write deadline just before a
 // segment is written (never before waiting for ffmpeg).

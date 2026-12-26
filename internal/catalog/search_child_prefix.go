@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
@@ -75,13 +76,21 @@ func (ix shortChildIndex) addName(name string, season bool, key core.RatingKey) 
 	}
 }
 
-// loadShortChildIndex ranks the literal season and episode substrings at
+// buildShortChildIndex ranks the literal season and episode substrings at
 // snapshot build time. Serving search only reads the selected key heads.
 func (c *Catalog) buildShortChildIndex(ctx context.Context) (shortChildIndex, error) {
+	altTitles := `LEFT JOIN catalog_alt_titles a ON a.key=t.key`
+	if store.DialectOf(c.db) == store.Postgres {
+		// Keep the alternate-title read keyed by each eligible child. OFFSET 0
+		// prevents PostgreSQL from flattening it into a whole-table hash join.
+		altTitles = `LEFT JOIN LATERAL (
+			SELECT title FROM catalog_alt_titles WHERE key=t.key OFFSET 0
+		) a ON TRUE`
+	}
 	rows, err := c.db.QueryContext(ctx, `
 		SELECT t.key, t.type, t.title, t.original_title, COALESCE(a.title, '')
-		FROM catalog_titles t LEFT JOIN catalog_alt_titles a ON a.key=t.key
-		WHERE t.type IN ('season','episode') AND t.adult=0
+			FROM catalog_titles t `+altTitles+`
+		WHERE t.type IN ('season','episode') AND t.adult=0 AND `+searchWithoutAlias("t.key")+`
 		ORDER BY t.popularity DESC, t.key`)
 	if err != nil {
 		return nil, err
@@ -123,7 +132,7 @@ func (c *Catalog) loadShortChildIndex(ctx context.Context) (shortChildIndex, err
 	}
 	var revision int64
 	readRevision := func(rev *int64) error {
-		return c.db.QueryRowContext(ctx, "SELECT generation FROM viewer_policy_epoch WHERE id=1").Scan(rev)
+		return c.db.QueryRowContext(ctx, "SELECT generation FROM viewer_policy_generation WHERE id=1").Scan(rev)
 	}
 	if err := readRevision(&revision); err != nil {
 		return c.buildShortChildIndex(ctx)
@@ -185,4 +194,26 @@ func writeShortChildSnapshot(name string, snap shortChildSnapshot) error {
 		return err
 	}
 	return os.Rename(f.Name(), name)
+}
+
+// childSearchAnchors returns two disjoint title fragments suitable for the
+// literal trigram indexes. A single spelling error can leave either intact.
+func childSearchAnchors(words []string) []string {
+	var first, second []rune
+	for _, word := range words {
+		runes := []rune(word)
+		if len(runes) > len(first) {
+			first, second = runes, first
+		} else if len(runes) > len(second) {
+			second = runes
+		}
+	}
+	if len(first) >= 6 {
+		mid := len(first) / 2
+		return []string{string(first[:mid]), string(first[mid:])}
+	}
+	if len(second) >= 3 {
+		return []string{string(first), string(second)}
+	}
+	return nil
 }

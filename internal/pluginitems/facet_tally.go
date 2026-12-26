@@ -1892,13 +1892,17 @@ func (s *Service) libraryTally(ctx context.Context, libraryID core.LibraryID) (l
 	return reqmemo.Do(ctx, key, func() (libraryTallyState, error) {
 		// Older databases and raw imports may contain items before a tally
 		// is available. Probe only in the empty-tally branch of the statement.
+		// The ordered scalar probe can stop at the first entry in
+		// plugin_items_library_seq even when PostgreSQL estimates many matches.
 		rows, err := s.catalogueReader(ctx).QueryContext(ctx, `
 WITH tally AS (
 	SELECT level, n FROM plugin_item_tally WHERE library_id = ? AND n > 0
 )
 SELECT level, n, FALSE FROM tally
 UNION ALL
-SELECT '', 0, EXISTS(SELECT 1 FROM plugin_items WHERE library_id = ?)
+SELECT '', 0, COALESCE((
+	SELECT TRUE FROM plugin_items WHERE library_id = ? ORDER BY seq LIMIT 1
+), FALSE)
 WHERE NOT EXISTS(SELECT 1 FROM tally)`, int64(libraryID), int64(libraryID))
 		if err != nil {
 			return libraryTallyState{}, err

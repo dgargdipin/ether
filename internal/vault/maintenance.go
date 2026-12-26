@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -107,6 +106,7 @@ func (v *library) MigrateDir(ctx context.Context, dir string) error {
 		if e := v.write(ctx, func(tx *sql.Tx) error { return v.evict(ctx, tx) }); e != nil {
 			return e
 		}
+		v.invalidateSearchProbeCache()
 	}
 	log.Info("vault migration pass finished", "total", total, "moved", moved, "setAside", setAside, "failed", remaining)
 	if fail != nil {
@@ -185,7 +185,7 @@ type liveFrame struct {
 	copy bool
 }
 
-var packRemoval sync.Mutex
+var packRemoval = make(chan struct{}, 1)
 
 // PinPacks postpones compaction unlinks while a backup captures the database
 // and the packs it references. Appends and pointer relocation can continue.
@@ -193,8 +193,12 @@ func PinPacks(ctx context.Context, db *sql.DB) (func(), error) {
 	if store.DialectOf(db) == store.Postgres {
 		return store.SessionLock(ctx, db, "vault:pack-removal")
 	}
-	packRemoval.Lock()
-	return packRemoval.Unlock, nil
+	select {
+	case packRemoval <- struct{}{}:
+		return func() { <-packRemoval }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Compact serializes relocation with every node's writer. Old packs are
@@ -202,10 +206,19 @@ func PinPacks(ctx context.Context, db *sql.DB) (func(), error) {
 func (v *library) Compact(ctx context.Context) error {
 	started := v.Now()
 	if err := v.write(ctx, func(tx *sql.Tx) error {
-		return v.expireArrRetries(ctx, tx)
+		if err := v.expireArrRetries(ctx, tx); err != nil {
+			return err
+		}
+		// Rejected payloads over their allowance are dropped before the
+		// packs are rewritten, so a lowered cap applies now.
+		if err := v.retainRejected(ctx, tx, ""); err != nil {
+			return err
+		}
+		return v.evict(ctx, tx)
 	}); err != nil {
 		return err
 	}
+	v.invalidateSearchProbeCache()
 	base := filepath.Join(v.Dir, "packs")
 	paths, e := filepath.Glob(filepath.Join(base, "*", "*.pack"))
 	if e != nil {
@@ -229,7 +242,7 @@ func (v *library) Compact(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
-			rows, e := tx.QueryContext(ctx, `SELECT key,off,len,crc,0 FROM vault_releases WHERE pack=? AND dead=0 AND holders=? UNION ALL SELECT c.key,c.off,c.len,c.crc,1 FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.crc=c.crc AND r.dead=0 WHERE c.pack=? AND c.node=?`, pack, v.node(), pack, v.node())
+			rows, e := tx.QueryContext(ctx, `SELECT key,off,len,crc,0 FROM vault_releases WHERE pack=? AND dead IN (0,?) AND holders=? UNION ALL SELECT c.key,c.off,c.len,c.crc,1 FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.crc=c.crc AND r.dead=0 WHERE c.pack=? AND c.node=?`, pack, rejectedDead, v.node(), pack, v.node())
 			if e != nil {
 				return e
 			}
@@ -293,7 +306,7 @@ func (v *library) Compact(ctx context.Context) error {
 			removed := false
 			e = v.write(ctx, func(tx *sql.Tx) error {
 				var n int
-				e := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM vault_releases WHERE pack=? AND dead=0 AND holders=?) + (SELECT count(*) FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.crc=c.crc AND r.dead=0 WHERE c.pack=? AND c.node=?)`, pack, v.node(), pack, v.node()).Scan(&n)
+				e := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM vault_releases WHERE pack=? AND dead IN (0,?) AND holders=?) + (SELECT count(*) FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.crc=c.crc AND r.dead=0 WHERE c.pack=? AND c.node=?)`, pack, rejectedDead, v.node(), pack, v.node()).Scan(&n)
 				if e != nil || n != 0 {
 					return e
 				}

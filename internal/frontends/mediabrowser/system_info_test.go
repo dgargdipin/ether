@@ -273,7 +273,7 @@ func TestDashboardRoutes(t *testing.T) {
 		t.Fatalf("ActivityLog alerts: %d %s", wAlerts.Code, wAlerts.Body.String())
 	}
 
-	// /System/Info/Storage returns real paths and volume space on Jellyfin, and 404 on Emby.
+	// /System/Info/Storage returns real paths and volume space for the signed-in owner.
 	w = call("/System/Info/Storage", "owner")
 	if w.Code != http.StatusOK {
 		t.Fatalf("Storage: %d %s", w.Code, w.Body.String())
@@ -345,7 +345,7 @@ func TestDashboardRoutes(t *testing.T) {
 		t.Fatalf("unexpected favorite counts: %+v", counts)
 	}
 
-	// Emby validates shared routes and leaves Jellyfin-only /System/Info/Storage at 404.
+	// The pinned Emby spec omits the dashboard storage route.
 	embyInst, err := (Emby{MachineID: "test"}).Mount(context.Background(), host)
 	if err != nil {
 		t.Fatal(err)
@@ -370,7 +370,7 @@ func TestDashboardRoutes(t *testing.T) {
 	er := httptest.NewRequest("GET", "/System/Info/Storage", nil)
 	er.Header.Set("X-Emby-Token", "owner")
 	embyInst.Handler().ServeHTTP(ew, er)
-	if ew.Code != http.StatusNotFound {
-		t.Fatalf("emby /System/Info/Storage: got %d, want 404", ew.Code)
+	if ew.Code != http.StatusOK || !strings.Contains(ew.Body.String(), `"ProgramDataFolder"`) {
+		t.Fatalf("emby /System/Info/Storage: got %d %s", ew.Code, ew.Body.String())
 	}
 }

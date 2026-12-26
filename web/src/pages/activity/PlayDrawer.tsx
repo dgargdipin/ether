@@ -1,5 +1,5 @@
 import { configuredUploadBudgetLabel } from "./UploadBudget";
-import { Badge, Button, Switch } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Switch, cn } from "@braedonsaunders/appkit-ui";
 import {
   AlertCircle,
   AlertTriangle,
@@ -9,8 +9,10 @@ import {
   Info,
   XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState, type ComponentProps } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { useAppOptional } from "../../app-context";
+import { ActionMenu } from "../../components/ActionMenu";
 import { Artwork } from "../../components/Artwork";
 import { Meter } from "../../components/charts";
 import { CopyButton } from "../../components/CopyButton";
@@ -20,7 +22,8 @@ import { Kpi } from "../../components/Kpi";
 import { SubtabNav } from "../../components/layout";
 import { LiveChannelArtwork, SessionArtwork } from "../../components/SessionArtwork";
 import { getLocale, t, tn } from "../../i18n";
-import { apiFetch } from "../../lib/api";
+import { ADMIN_ROUTES, adminsCanOpen } from "../../lib/admins";
+import { api, apiFetch } from "../../lib/api";
 import {
   fixed,
   formatBitrate,
@@ -29,19 +32,26 @@ import {
   formatPercent,
   relativeTime,
 } from "../../lib/format";
+import type { TitleDetail } from "../../lib/contract";
 import {
   channelLabel,
-  playbackOriginLabel,
+  playbackSourceLabel,
   decisionLabel as liveDecisionLabel,
   type NowPlaying as Stream,
 } from "../../lib/health";
 import { useAsync, useInterval } from "../../lib/hooks";
+import { lazyComponent } from "../../lib/lazy";
 import { qualityFallback } from "../../lib/quality-fallback";
-import { useTitle } from "../../lib/titles";
+import { releaseReasonLabel } from "../../lib/releases";
+import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
+import { itemGUID, openWebPlayer, preferredWebPlayer } from "../../lib/webPlayer";
+import { TitleLink } from "../../components/TitleLink";
+import { useAvailableWebPlayers } from "../../components/WatchButton";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
-import { decisionReasonLabel, networkReasonLabel } from "./types";
+import { decisionReasonLabel, mp4InterleaveRemuxLabel, networkReasonLabel } from "./types";
 import {
+  activityMediaSubtitle,
   DASH,
   decisionLabel as historyDecisionLabel,
   failedReason,
@@ -54,6 +64,22 @@ import { LiveProvider } from "./LiveProvider";
 import { BadRelease, useCanBlockRelease } from "./BadRelease";
 import { PlayerMessageDrawer, sendPlayerMessage } from "./PlayerMessage";
 import type { PlayDetail, PlayTimeline, TimelineEntry, TimelineLevel } from "./types";
+
+const ItemDrawer = lazyComponent(async () => ({
+  default: (await import("../collections/CollectionItemDrawer")).CollectionItemDrawer,
+}));
+
+type OpenTitle = Pick<ComponentProps<typeof ItemDrawer>, "item" | "episode">;
+
+/** What a play's title opens: a film itself, an episode its show at that episode. */
+function titleTarget(media: TitleDetail): OpenTitle {
+  if (media.type !== "episode" || media.itemRef || !media.showKey || media.season == null)
+    return { item: media };
+  return {
+    item: { key: media.showKey, type: "show", title: media.showTitle || media.title },
+    episode: { season: media.season, key: media.key },
+  };
+}
 
 type PlayDrawerTab = "overview" | "timeline";
 
@@ -110,17 +136,82 @@ function levelTag(level: TimelineLevel): string {
 }
 
 function timelineMessage(entry: TimelineEntry) {
+  if (entry.kind === "local_disk_wait") {
+    const time = new Intl.NumberFormat(getLocale(), {
+      style: "unit",
+      unit: "second",
+      unitDisplay: "long",
+    }).format(Number(entry.detail));
+    return t("Waited {time} for the disk", { time });
+  }
+  if (entry.kind === "picked_release") {
+    return t("Release picked");
+  }
+  if (entry.kind === "provider_connection_refused") {
+    const detail = entry.detail ?? "";
+    const separator = detail.indexOf("|");
+    if (separator > 0) {
+      return t("{provider} is refusing connections from this server; Ether will retry at {time}", {
+        provider: detail.slice(separator + 1),
+        time: formatDateTime(detail.slice(0, separator)),
+      });
+    }
+  }
+  if (entry.kind === "usenet_check_missing") {
+    return t("Usenet source was missing parts. The check took {seconds} s.", {
+      seconds: fixed(Number(entry.detail ?? 0) / 1000, 2),
+    });
+  }
+  if (entry.kind === "usenet_backup_added") {
+    return t("Primary provider was too slow. Added backup providers.");
+  }
+  if (entry.kind === "usenet_backup_ineffective") {
+    const [before, after] = (entry.detail ?? "").split("|");
+    if (before && after) {
+      return t(
+        "Backup providers didn't help (shared bottleneck): {before} MB/s before, {after} MB/s after",
+        { before: fixed(Number(before), 1), after: fixed(Number(after), 1) },
+      );
+    }
+  }
+  if (entry.kind === "usenet_primary_recovered") {
+    return t("Returned to the primary provider.");
+  }
   if (entry.kind === "request" && entry.message === "Playback requested") {
     return t("Playback requested");
   }
   if (entry.kind === "error" && entry.message === "Playback failed") {
     return t("Playback failed");
   }
+  if (entry.kind === "vela_source_timing") {
+    const [stage] = (entry.detail ?? "").split("|");
+    switch (stage) {
+      case "resolver":
+      case "prepared_source_recheck":
+      case "indexer_search":
+        return t("Search");
+      case "quality_replay":
+        return t("Quality");
+      case "open_and_probe":
+      case "replay_source_fetch":
+      case "alternate_source_fetch":
+      case "alternate_open":
+        return t("Open a source");
+      default:
+        return t("Source check");
+    }
+  }
+  if (entry.kind === "hls_copy_step_down") {
+    return t("Playback switched to a lower video quality");
+  }
   if (entry.kind === "media_request") {
     return t("Media request");
   }
   if (entry.kind === "version_copy") {
     return t("Picked copy unavailable; playing another copy of the same version");
+  }
+  if (entry.kind === "preferred_debrid_hold") {
+    return t("Waited for debrid sources (preferred)");
   }
   if (entry.kind === "read_ahead_gap") {
     return t("Found a gap ahead. Looking for another copy.");
@@ -147,8 +238,81 @@ function timelineMessage(entry: TimelineEntry) {
   return entry.kind === "damage_concealed" ? t("Usenet data gap concealed") : entry.message;
 }
 
+function conversionReason(kind: PlayDetail["reasonKind"] | undefined, detail = "") {
+  if (kind === "mp4_interleave") return mp4InterleaveRemuxLabel();
+  const why = kind && kind !== "other" ? reasonPhrase(kind, detail) : "";
+  return why ? t("Converted because of {reason}", { reason: why }) : "";
+}
+
 function timelineDetail(entry: TimelineEntry) {
-  if (!entry.detail || entry.kind === "audio_language_fallback") return "";
+  if (entry.kind === "usenet_check_missing" || entry.kind === "local_disk_wait") {
+    return "";
+  }
+  if (
+    entry.kind === "source_selection" &&
+    entry.detail === "Prefers Dolby Vision with HDR10 fallback"
+  ) {
+    return t("Prefers Dolby Vision with HDR10 fallback");
+  }
+  if (entry.kind === "hls_copy_step_down") {
+    const [, goodput, pull, media] = (entry.detail ?? "").split("|").map(Number);
+    const delivered = goodput && media && goodput < media ? goodput : pull;
+    return delivered && media
+      ? t("{delivered} MB/s received, {needed} MB/s needed", {
+          delivered: fixed(delivered / 8000, 1),
+          needed: fixed(media / 8000, 1),
+        })
+      : "";
+  }
+  if (entry.kind === "source_startup_timeout") {
+    const [rule, received, read] = (entry.detail ?? "").split("|");
+    if (received === undefined || read === undefined) return "";
+    return rule === "stalled"
+      ? t("The source stopped making progress. Received {received} bytes and read {read} bytes.", {
+          received,
+          read,
+        })
+      : t(
+          "The source reached the startup time limit. Received {received} bytes and read {read} bytes.",
+          {
+            received,
+            read,
+          },
+        );
+  }
+  if (entry.kind === "usenet_backup_added" || entry.kind === "usenet_primary_recovered") {
+    const [delivered, needed] = (entry.detail ?? "").split("|");
+    return delivered && needed
+      ? t("{delivered} MB/s received, {needed} MB/s needed", {
+          delivered: fixed(Number(delivered), 1),
+          needed: fixed(Number(needed), 1),
+        })
+      : "";
+  }
+  if (
+    !entry.detail ||
+    entry.kind === "usenet_backup_ineffective" ||
+    entry.kind === "audio_language_fallback" ||
+    entry.kind === "provider_connection_refused"
+  )
+    return "";
+  if (entry.kind === "vela_source_timing") {
+    const [, elapsed] = entry.detail.split("|");
+    return elapsed ? `${elapsed} ms` : "";
+  }
+  if (entry.kind === "source_selection") {
+    switch (entry.detail) {
+      case "This release was ready while other checks were still running.":
+        return t("This release was ready while other checks were still running.");
+      case "This release can play with less video processing.":
+        return t("This release can play with less video processing.");
+      case "Higher-ranked releases did not become ready in time.":
+        return t("Higher-ranked releases did not become ready in time.");
+      case "Higher-ranked releases did not pass their playback checks.":
+        return t("Higher-ranked releases did not pass their playback checks.");
+    }
+    return qualityFallback(releaseReasonLabel(entry.detail));
+  }
   return entry.kind === "read_ahead_gap"
     ? t("Around {position} in the video", { position: entry.detail })
     : qualityFallback(entry.detail);
@@ -220,7 +384,7 @@ export function usePlayParam(): [string | null, (id: string | null) => void] {
 
 function Detail({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[9rem_1fr] gap-3 py-2 text-sm">
+    <div className="grid grid-cols-1 gap-0.5 py-2 text-sm sm:grid-cols-[9rem_1fr] sm:gap-3">
       <dt className="text-fg-muted">{label}</dt>
       <dd className="min-w-0 break-words text-fg">{children}</dd>
     </div>
@@ -308,7 +472,9 @@ function TimelinePanel({
               >
                 {visibleEntries.map((entry) => {
                   const isLog = entry.type === "log";
+                  const message = timelineMessage(entry);
                   const detail = timelineDetail(entry);
+                  const why = conversionReason(entry.reasonKind, entry.reasonDetail);
                   return (
                     <li key={entry.seq} className="relative text-sm">
                       <span
@@ -323,19 +489,27 @@ function TimelinePanel({
                               {formatTimelineOffset(entry.offsetMs)}
                             </span>
                             <span
-                              className={
+                              title={message}
+                              className={cn(
+                                "min-w-0 max-w-full [overflow-wrap:anywhere]",
                                 isLog
-                                  ? "break-words font-mono text-xs text-fg-muted"
+                                  ? "font-mono text-xs text-fg-muted"
                                   : entry.level === "error"
-                                    ? "break-words font-medium text-danger"
-                                    : "break-words font-medium text-fg"
-                              }
+                                    ? "font-medium text-danger"
+                                    : "font-medium text-fg",
+                              )}
                             >
-                              {timelineMessage(entry)}
+                              {message}
                             </span>
                           </div>
+                          {why ? <p className="text-xs text-fg-muted">{why}</p> : null}
                           {detail ? (
-                            <p className="break-words font-mono text-xs text-fg-muted">{detail}</p>
+                            <p
+                              className="font-mono text-xs text-fg-muted [overflow-wrap:anywhere]"
+                              title={detail}
+                            >
+                              {detail}
+                            </p>
                           ) : null}
                         </div>
                       </div>
@@ -358,19 +532,29 @@ function TimelinePanel({
 export function PlayDrawer({
   id,
   session,
+  showReleaseAvailability = false,
   onClose,
 }: {
   id: string | null;
   session?: Stream | null;
+  showReleaseAvailability?: boolean;
   onClose: () => void;
 }) {
+  const canOpenTitles = adminsCanOpen(useAppOptional()?.boot.admins, ADMIN_ROUTES, "/libraries");
+  // Kept from the click on: a session can move to its next episode meanwhile.
+  const [openTitle, setOpenTitle] = useState<OpenTitle | null>(null);
   const [messageOpen, setMessageOpen] = useState(false);
   const [tab, setTab] = useState<PlayDrawerTab>("overview");
   const [showAll, setShowAll] = useState(false);
+  const [openingPlayer, setOpeningPlayer] = useState(false);
+  const [playerFailure, setPlayerFailure] = useState<{ playId: string; item: string } | null>(null);
+  const launchInFlight = useRef(false);
+  const players = useAvailableWebPlayers();
   useEffect(() => {
     setTab("overview");
     setShowAll(false);
     setMessageOpen(false);
+    setOpenTitle(null);
   }, [id]);
 
   const timelineId = tab === "timeline" ? id : null;
@@ -405,31 +589,69 @@ export function PlayDrawer({
       : failureRaw;
   const failureCause = hasFailure ? failedReason(reason, p?.attemptOutcome) : "";
   const live = id && session ? session : null;
-  const isLivePlay = Boolean(live?.isLive || p?.channelId || p?.channelName);
+  const isLivePlay = Boolean(
+    live?.isLive ||
+    live?.channelId ||
+    live?.channelName ||
+    live?.channelNumber ||
+    p?.channelId ||
+    p?.channelName ||
+    p?.channelNumber,
+  );
   const ratingKey = live?.ratingKey || p?.ratingKey;
   const titleKey =
-    !isLivePlay && ratingKey && ratingKey > 0
+    !isLivePlay && ratingKey && Number.isSafeInteger(ratingKey) && ratingKey > 0
       ? String(ratingKey)
       : !isLivePlay && live?.key && live.key !== "0"
         ? live.key
         : undefined;
-  const media = useTitle(id ? titleKey : undefined);
+  // Resolve again for each play. Shared artwork can outlive a deleted title.
+  const title = useAsync(
+    (signal) => (id && titleKey ? api.title(titleKey, signal) : Promise.resolve(null)),
+    [],
+    id && titleKey ? JSON.stringify([id, titleKey]) : undefined,
+  );
+  const media =
+    !title.loading && !title.error && title.data && title.data.key === titleKey ? title.data : null;
+  const availabilityHref =
+    showReleaseAvailability &&
+    media &&
+    !media.contentKind &&
+    (media.type === "movie" || media.type === "show" || media.type === "episode")
+      ? releaseTitleHref(media.key)
+      : null;
+  const onOpenTitle =
+    media && canOpenTitles && (media.itemRef || ["movie", "show", "episode"].includes(media.type))
+      ? () => setOpenTitle(titleTarget(media))
+      : undefined;
+  const item = !isLivePlay && media ? itemGUID(media.key) : undefined;
+  const chosenPlayer = () =>
+    players?.find((option) => option.id === preferredWebPlayer()) ?? players?.[0];
+  async function launchPlayer() {
+    if (!id || !item || chosenPlayer()?.id !== "jellyfin" || launchInFlight.current) return;
+    launchInFlight.current = true;
+    setOpeningPlayer(true);
+    setPlayerFailure(null);
+    try {
+      if (!(await openWebPlayer("jellyfin", item))) setPlayerFailure({ playId: id, item });
+    } finally {
+      launchInFlight.current = false;
+      setOpeningPlayer(false);
+    }
+  }
+  const onOpenPlayer =
+    item && chosenPlayer()?.id === "jellyfin" ? () => void launchPlayer() : undefined;
+  const playerFailed = playerFailure?.playId === id && playerFailure.item === item;
   const releaseId = live?.releaseId || p?.releaseId;
   const canBlockRelease = useCanBlockRelease();
 
   const displayTitle =
-    (live ? media?.title : undefined) ||
+    (live || media?.musicTrack || media?.audiobookPart ? media?.title : undefined) ||
     live?.title ||
     (isLivePlay ? p?.channelName || p?.title : p?.title) ||
     t("Play");
   const subtitle =
-    media?.type === "episode" && media.showTitle
-      ? `${media.showTitle} · ${t("S{season} E{episode}", { season: media.season ?? 0, episode: media.episode ?? 0 })}`
-      : media?.year
-        ? String(media.year)
-        : isLivePlay && p?.title && p.title !== displayTitle
-          ? p.title
-          : "";
+    activityMediaSubtitle(media) || (isLivePlay && p?.title !== displayTitle ? p?.title || "" : "");
   const channel = live
     ? channelLabel(live)
     : p?.channelName || p?.channelNumber
@@ -438,7 +660,8 @@ export function PlayDrawer({
 
   const converting = live ? isStreamConverting(live) : p?.decision === "transcode";
   const decision = live ? liveDecisionLabel(live) : p ? historyDecisionLabel(p.decision) : "";
-  const why = p && p.decision !== "directplay" ? reasonPhrase(p.reasonKind, p.reasonDetail) : "";
+  const why =
+    p && p.decision !== "directplay" ? conversionReason(p.reasonKind, p.reasonDetail) : "";
 
   const viewer = live?.user || p?.username || t("Unknown viewer");
   const userId = live?.userId || p?.userId || 0;
@@ -513,19 +736,39 @@ export function PlayDrawer({
       open={id != null}
       onClose={onClose}
       size="md"
-      title={displayTitle}
+      title={<TitleLink onOpen={onOpenTitle}>{displayTitle}</TitleLink>}
       documentTitle={displayTitle}
-      description={description}
+      description={
+        availabilityHref ? (
+          <span className="inline-flex flex-wrap items-baseline gap-x-3">
+            {description ? <span>{description}</span> : null}
+            <Link className="text-primary hover:underline" to={availabilityHref}>
+              {t("Release availability")}
+            </Link>
+          </span>
+        ) : (
+          description
+        )
+      }
       footer={
-        hasTimelineActions || canReportRelease || canMessagePlayer ? (
+        hasTimelineActions ||
+        canReportRelease ||
+        canMessagePlayer ||
+        onOpenPlayer ||
+        playerFailed ? (
           <div className="flex w-full flex-wrap items-center justify-end gap-3">
+            {playerFailed ? (
+              <p role="alert" className="w-full text-right text-sm text-danger">
+                {t("Could not open the web player. Try again.")}
+              </p>
+            ) : null}
             {hasTimelineActions && tl ? (
               <>
                 {tl.entries.some(
                   (entry) =>
                     entry.type !== "event" && entry.level !== "warn" && entry.level !== "error",
                 ) ? (
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-fg">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-fg max-md:min-h-10">
                     <Switch
                       aria-label={t("Show all")}
                       checked={showAll}
@@ -552,10 +795,23 @@ export function PlayDrawer({
                 releaseName={live?.release || p?.releaseName}
               />
             ) : null}
-            {canMessagePlayer ? (
-              <Button variant="outline" onClick={() => setMessageOpen(true)}>
-                {live.protocol === "plex" ? t("Stop with this message") : t("Send message")}
+            {onOpenPlayer ? (
+              <Button variant="outline" onClick={onOpenPlayer} disabled={openingPlayer}>
+                {t("Open the web player")}
               </Button>
+            ) : null}
+            {canMessagePlayer ? (
+              <ActionMenu
+                scrollable
+                items={[
+                  {
+                    key: "message",
+                    label:
+                      live.protocol === "plex" ? t("Stop with this message") : t("Send message"),
+                    onSelect: () => setMessageOpen(true),
+                  },
+                ]}
+              />
             ) : null}
           </div>
         ) : undefined
@@ -579,6 +835,11 @@ export function PlayDrawer({
         ) : undefined
       }
     >
+      {openTitle ? (
+        <Suspense fallback={null}>
+          <ItemDrawer {...openTitle} onClose={() => setOpenTitle(null)} />
+        </Suspense>
+      ) : null}
       {tab === "timeline" && id ? (
         <TimelinePanel
           timeline={timeline}
@@ -595,27 +856,29 @@ export function PlayDrawer({
       ) : (
         <div className="space-y-5">
           <div className="flex items-center gap-3">
-            {live ? (
-              <SessionArtwork
-                s={live}
-                poster={media?.poster}
-                posterTitle={displayTitle}
-                className="aspect-[2/3] w-14 shrink-0 rounded-md"
-              />
-            ) : isLivePlay ? (
-              <LiveChannelArtwork
-                channelId={p?.channelId}
-                name={p?.channelName || p?.channelNumber || displayTitle}
-                className="aspect-[2/3] w-14 shrink-0 rounded-md"
-              />
-            ) : (
-              <Artwork
-                src={media?.poster}
-                alt={displayTitle}
-                title={displayTitle}
-                className="aspect-[2/3] w-14 shrink-0 rounded-md"
-              />
-            )}
+            <TitleLink onOpen={onOpenTitle} label={displayTitle}>
+              {live ? (
+                <SessionArtwork
+                  s={live}
+                  poster={media?.poster}
+                  posterTitle={displayTitle}
+                  className="aspect-[2/3] w-14 shrink-0 rounded-md"
+                />
+              ) : isLivePlay ? (
+                <LiveChannelArtwork
+                  channelId={p?.channelId}
+                  name={p?.channelName || p?.channelNumber || displayTitle}
+                  className="aspect-[2/3] w-14 shrink-0 rounded-md"
+                />
+              ) : (
+                <Artwork
+                  src={media?.poster}
+                  alt={displayTitle}
+                  title={displayTitle}
+                  className="aspect-[2/3] w-14 shrink-0 rounded-md"
+                />
+              )}
+            </TitleLink>
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap gap-1">
                 {live ? (
@@ -663,7 +926,11 @@ export function PlayDrawer({
                 }
                 previous={live?.previousLiveProvider}
               />
-              {subtitle ? <p className="truncate text-xs text-fg-muted">{subtitle}</p> : null}
+              {subtitle ? (
+                <p className="truncate text-xs text-fg-muted">
+                  <TitleLink onOpen={onOpenTitle}>{subtitle}</TitleLink>
+                </p>
+              ) : null}
               <p className="text-sm text-fg-muted">
                 {viewer} · {device}
               </p>
@@ -825,17 +1092,18 @@ export function PlayDrawer({
             <dl className="divide-y divide-border">
               <Detail label={t("Delivered as")}>
                 {decision || DASH}
-                {why ? (
-                  <span className="block text-xs text-fg-muted">
-                    {t("Converted because of {reason}", { reason: why })}
-                  </span>
-                ) : null}
+                {why ? <span className="block text-xs text-fg-muted">{why}</span> : null}
                 {live && live.decision !== "directplay" && live.decisionReason ? (
                   <span className="block text-xs text-fg-muted">
                     {decisionReasonLabel(live.decisionReason)}
                   </span>
                 ) : null}
               </Detail>
+              {(!live || !live.cluster) && (p?.transcodeNodeName || p?.transcodeNodeId) ? (
+                <Detail label={t("Transcoding node")}>
+                  {p.transcodeNodeName || p.transcodeNodeId}
+                </Detail>
+              ) : null}
               {live?.bitrateCapSource === "upload_budget" && live.bitrateCapKbps ? (
                 <Detail label={t("Bitrate cap")}>
                   <span>{configuredUploadBudgetLabel(live.bitrateCapKbps)}</span>
@@ -872,9 +1140,15 @@ export function PlayDrawer({
               </Detail>
               <Detail label={t("Source switches")}>{String(switches)}</Detail>
               <Detail label={t("Source")}>
-                {playbackOriginLabel(origin) || DASH}
+                {playbackSourceLabel(origin, live?.sourceServedBytes, live?.sourceCachedBytes) ||
+                  DASH}
                 {release ? (
-                  <span className="block break-all font-mono text-xs text-fg-muted">{release}</span>
+                  <span
+                    className="block font-mono text-xs text-fg-muted [overflow-wrap:anywhere]"
+                    title={release}
+                  >
+                    {release}
+                  </span>
                 ) : null}
               </Detail>
             </dl>
@@ -892,7 +1166,7 @@ export function PlayDrawer({
               </dl>
               {live.cluster.recovery ? (
                 <Link
-                  className="mt-2 inline-flex items-center gap-2 text-sm text-primary underline"
+                  className="mt-2 inline-flex items-center gap-2 text-sm text-primary underline max-md:min-h-10"
                   to={live.cluster.recovery}
                 >
                   {live.cluster.recovering ? (

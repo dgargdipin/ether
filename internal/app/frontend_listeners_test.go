@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"io"
 	"log/slog"
 	"net"
@@ -15,7 +14,12 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 )
 
 type listenerFrontend struct {
@@ -449,24 +453,64 @@ func TestFrontendToggleUnderLoad(t *testing.T) {
 }
 
 func TestFrontendUnauthorizedLogThrottle(t *testing.T) {
-	var logs bytes.Buffer
-	m := newFrontendListeners(frontend.NewRegistry(nil))
-	m.log = slog.New(slog.NewTextHandler(&logs, nil))
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "Unauthorized", 401) })
-	for _, id := range []frontend.Protocol{"silo", "jellyfin"} {
-		// Recreating wrappers must not reset the protocol's failure budget.
-		for n := 0; n < 100; n++ {
-			h := m.observe(id, "", next)
+	synctest.Test(t, func(t *testing.T) {
+		logs := make(frontendtest.LogLines, 8)
+		m := newFrontendListeners(frontend.NewRegistry(nil))
+		m.log = slog.New(slog.NewTextHandler(logs, nil))
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "Unauthorized", 401) })
+		trackers := map[frontend.Protocol]*requestlog.UnauthorizedSummary{
+			"silo":     requestlog.NewUnauthorizedSummary(m.log.With("frontend", "silo")),
+			"jellyfin": requestlog.NewUnauthorizedSummary(m.log.With("frontend", "jellyfin")),
+		}
+		for _, tracker := range trackers {
+			defer tracker.Close()
+		}
+		refuse := func(id frontend.Protocol, peer string) {
+			// Recreating wrappers must preserve the protocol's current window.
+			h := m.observeTraffic(id, "", next, trackers[id])
 			w := httptest.NewRecorder()
-			h.ServeHTTP(w, httptest.NewRequest("GET", "/secret?token=secret", nil))
+			r := httptest.NewRequest("GET", "/library?token=secret", nil)
+			r.RemoteAddr = peer
+			h.ServeHTTP(w, r)
 			if w.Code != 401 || w.Body.String() != "Unauthorized\n" {
 				t.Fatal("wire changed")
 			}
 		}
-	}
-	if bytes.Count(logs.Bytes(), []byte("authentication failed")) != 2 || bytes.Contains(logs.Bytes(), []byte("secret")) {
-		t.Fatal(logs.String())
-	}
+
+		for n := 0; n < 100; n++ {
+			refuse("silo", "192.0.2.1:1000")
+		}
+		refuse("jellyfin", "192.0.2.1:1001")
+		refuse("jellyfin", "192.0.2.2:1001")
+		synctest.Wait()
+		if len(logs) != 0 {
+			t.Fatal("unexpected log before the window closed", <-logs)
+		}
+
+		firstWindow := (<-logs) + (<-logs)
+		for _, want := range []string{
+			"100 unauthorized requests from 1 address in the last minute",
+			"2 unauthorized requests from 2 addresses in the last minute",
+		} {
+			if !strings.Contains(firstWindow, want) {
+				t.Fatalf("log missing %q: %s", want, firstWindow)
+			}
+		}
+
+		refuse("jellyfin", "192.0.2.2:1002")
+		trackers["jellyfin"].Close()
+		refuse("jellyfin", "192.0.2.2:1003")
+		refuse("silo", "192.0.2.2:1002")
+		secondWindow := <-logs
+		if !strings.Contains(secondWindow, "1 unauthorized request from 1 address in the last minute") ||
+			!strings.Contains(secondWindow, "frontend=silo") {
+			t.Fatal(secondWindow)
+		}
+		synctest.Wait()
+		if len(logs) != 0 || strings.Contains(firstWindow+secondWindow, "secret") {
+			t.Fatal(firstWindow + secondWindow)
+		}
+	})
 }
 
 func TestFrontendNon2xxLogsRouteStatusReason(t *testing.T) {
@@ -476,7 +520,7 @@ func TestFrontendNon2xxLogsRouteStatusReason(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
 	})
-	h := m.observe("jellyfin", "", next)
+	h := m.observe("jellyfin", "", next, nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/Items/abc/PlaybackInfo?api_key=secret", nil))
 	if w.Code != http.StatusServiceUnavailable {
@@ -491,7 +535,7 @@ func TestFrontendNon2xxLogsRouteStatusReason(t *testing.T) {
 	}
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	before := logs.Len()
-	m.observe("jellyfin", "", ok).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/Items/abc", nil))
+	m.observe("jellyfin", "", ok, nil).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/Items/abc", nil))
 	if logs.Len() != before {
 		t.Fatal(logs.String()[before:])
 	}

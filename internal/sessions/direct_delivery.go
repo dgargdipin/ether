@@ -103,6 +103,24 @@ func (b *Broker) deliveryNow() time.Time {
 	return time.Now()
 }
 
+// redirectTimelineDelivered only changes reports for sources that attempted a
+// redirect. Keep the prior playhead for experience and liveness until media arrives.
+func (b *Broker) redirectTimelineDelivered(source *core.PlaySession, t *frontend.Timeline) bool {
+	if !source.SourceRedirected && !source.SourceRedirectAbandoned {
+		return true
+	}
+	failed := t.SourceError || t.DecoderError || source.Experience != nil && source.Experience.StartFailure != ""
+	if !failed && (source.MediaDelivered() ||
+		source.SourceRedirectPending && core.ConfirmMediaRedirect(b.deps.Playback, source.ID, t.Position, t.State)) {
+		return true
+	}
+	t.Position = 0
+	if source.ViewOffset != nil {
+		t.Position = time.Duration(*source.ViewOffset) * time.Millisecond
+	}
+	return false
+}
+
 // redirectOriginal runs after the scoped grant (or single-use delivery hop)
 // and viewer policy checks.
 func (b *Broker) redirectOriginal(w http.ResponseWriter, r *http.Request, s *brokerSession, isDirectHop bool) bool {

@@ -56,6 +56,9 @@ func (a *App) ensurePlexAccountServices() error {
 			if a.catalog == nil {
 				return nil
 			}
+			if k.Kind() == core.KindShow {
+				ctx = core.WithColdDetail(ctx, k)
+			}
 			_, err := a.catalog.Get(ctx, k)
 			return err
 		},

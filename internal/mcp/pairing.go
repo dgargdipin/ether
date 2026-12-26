@@ -29,6 +29,8 @@ type PairingOptions struct {
 	Logger       *slog.Logger
 	AllowedHosts []string
 	Now          func() time.Time
+	// ExternalOrigin supplies a trusted proxy origin, or "" for a direct request.
+	ExternalOrigin func(*http.Request) string
 }
 
 // Pairing serves the owner console and OAuth routes.
@@ -176,14 +178,6 @@ func (p *Pairing) allowAttempt(addr string) bool {
 	}
 	p.attempts[host] = append(recent, now)
 	return true
-}
-
-func absoluteURL(r *http.Request, path string) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	return scheme + "://" + r.Host + path
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

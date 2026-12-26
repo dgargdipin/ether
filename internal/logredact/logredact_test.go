@@ -3,6 +3,7 @@ package logredact
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -146,6 +147,7 @@ func TestCapabilityShapesAreRedacted(t *testing.T) {
 		"/stremio/image/" + secret, "/m3u/image/" + secret, "/silo/api/v2/images/" + secret,
 		"/ether/api/addon-relay/" + secret + "/configure", "/src/session/" + secret,
 		"/sessions/lazy/" + secret + "/file", "/sessions/media/session/" + secret + "/file",
+		"https://adapter.example/prefix/kodi/.ether-art/" + secret,
 		"X-Ether-Plugin-Credential: " + secret, "X-Ether-Resolve-Token: " + secret, "map[X-Ether-Resolve-Token:[" + secret + "]]",
 		"X-Ether-Viewer-Token: " + secret, "map[X-Ether-Viewer-Token:[" + secret + "]]",
 		"X-Ether-Backup-Password: " + secret, "X-Ether-Pick: " + secret,
@@ -153,7 +155,7 @@ func TestCapabilityShapesAreRedacted(t *testing.T) {
 		"Authorization: MediaBrowser Client=TV, Token=\"" + secret + "\"",
 		"Sec-WebSocket-Protocol: ether-credential." + secret,
 		"Sec-WebSocket-Protocol: silo.ticket." + secret,
-		"credential=eg1_" + secret, "refresh_token=er1_" + secret,
+		"credential=eg1_" + secret, "refresh_token=er1_" + secret, "ea1_" + secret,
 		"?tag=" + secret, `{"ImageTags":{"Primary":"` + secret + `"}}`, `{"BackdropImageTags":["` + secret + `"]}`, `{"device_code":"` + secret + `"}`, "?OpenToken=" + secret, "?code=" + secret, "?code_verifier=" + secret,
 		"#invite=" + secret, `{"join_token":"` + secret + `","room_access_token":"` + secret + `","ticket":"` + secret + `"}`,
 	}
@@ -259,6 +261,93 @@ func TestStringRemovesAPIKeysAndMediaBrowserPasswords(t *testing.T) {
 	}
 }
 
+func TestStringRemovesLeadingMediaBrowserToken(t *testing.T) {
+	for in, want := range map[string]string{
+		`Authorization: MediaBrowser Token="` + secret + `", Client="x", Device="y"`:            `Authorization: [redacted], Client="x", Device="y"`,
+		`Authorization: Emby token="` + secret + `"`:                                            `Authorization: [redacted]`,
+		`X-Emby-Authorization: MediaBrowser Token="` + secret + `", Client="x"`:                 `X-Emby-Authorization: [redacted], Client="x"`,
+		`map[X-Emby-Authorization:[MediaBrowser Token="` + secret + `", Client="x"] Accept:[]]`: `map[X-Emby-Authorization:[[redacted], Client="x"] Accept:[]]`,
+		`Authorization: MediaBrowser Token="` + secret:                                          `Authorization: [redacted]`,
+		// Unchanged: a token after another field.
+		`Authorization: MediaBrowser Client="x", Token="` + secret + `"`: `Authorization: [redacted]"x", Token=[redacted]`,
+	} {
+		got := String(in)
+		if got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+		if twice := String(got); twice != got {
+			t.Errorf("not idempotent: %q then %q", got, twice)
+		}
+	}
+}
+
+func TestStringRemovesColonSeparatedAccessToken(t *testing.T) {
+	for in, want := range map[string]string{
+		"accessToken: " + secret:                         "accessToken: [redacted]",
+		`accessToken: "` + secret + `"`:                  "accessToken: [redacted]",
+		"access_token: " + secret:                        "access_token: [redacted]",
+		"{AccessToken:" + secret + " UserID:1}":          "{AccessToken:[redacted] UserID:1}",
+		`X-Emby-Token: "` + secret + `"`:                 "X-Emby-Token: [redacted]",
+		`{"AccessToken":"` + secret + `","UserID":"1"}`:  `{"AccessToken":"[redacted]","UserID":"1"}`,
+		`{"error":"no accessToken: ","detail":"signed"}`: `{"error":"no accessToken: ","detail":"signed"}`,
+	} {
+		got := String(in)
+		if got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+		if twice := String(got); twice != got {
+			t.Errorf("not idempotent: %q then %q", got, twice)
+		}
+	}
+}
+
+func TestStringRemovesEscapedAndSchemedTokens(t *testing.T) {
+	headers := []string{
+		`Authorization: MediaBrowser Token="` + secret + `", Client="x"`,
+		`Authorization: MediaBrowser Client="x", Token="` + secret + `"`,
+		`X-Emby-Authorization: MediaBrowser Token="` + secret + `", Client="x"`,
+		`X-Emby-Token: "` + secret + `"`,
+		`accessToken: "` + secret + `"`,
+		`{"AccessToken":"` + secret + `"}`,
+	}
+	inputs := []string{
+		"accessToken: Bearer " + secret,
+		"accessToken: Basic " + secret,
+		"accessToken: Bearer abc42",
+		`accessToken: "Bearer ` + secret + `"`,
+		"accessToken: Authorization: " + secret,
+		`accessToken: token="` + secret + `"`,
+		`{"error":"Authorization: Token=","password":"` + secret + `"}`,
+		// An empty Token= at the end of a JSON string must not swallow the
+		// quote and bracket that follow it.
+		`{"req":{"error":"Authorization: Token="},"password":"` + secret + `"}`,
+		`{"req":["Authorization: Token="],"password":"` + secret + `"}`,
+		`{"req":[{"error":"Authorization: MediaBrowser Token="}],"password":"` + secret + `"}`,
+		`{"req":{"error":"X-Emby-Token: "},"password":"` + secret + `"}`,
+	}
+	for _, header := range headers {
+		encoded, err := json.Marshal(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs = append(inputs, fmt.Sprintf("%q", header), string(encoded))
+	}
+	dump, err := json.Marshal(map[string][]string{"Authorization": {`MediaBrowser Token="` + secret + `", Client="x"`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs = append(inputs, string(dump))
+	for _, in := range inputs {
+		got := String(in)
+		if strings.Contains(got, secret) || strings.Contains(got, "abc42") || !strings.Contains(got, Mask) {
+			t.Errorf("leaked: %q -> %q", in, got)
+		}
+		if twice := String(got); twice != got {
+			t.Errorf("not idempotent: %q then %q", got, twice)
+		}
+	}
+}
+
 type countHandler struct {
 	slog.Handler
 	calls int
@@ -299,5 +388,55 @@ func TestSinglePassRedactionAndUnwrap(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), Mask) {
 		t.Fatalf("expected redaction mask in %s", buf.String())
+	}
+}
+
+// A body or a header map quoted into a message keeps its form, but no
+// credential, however often it was quoted.
+func TestStringRemovesNestedCredentials(t *testing.T) {
+	quote := func(s string) string {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	for _, name := range []string{"X-Plex-Token", "token", "password", "refreshToken", "api_key", "AccessToken"} {
+		body := `{"` + name + `":"` + secret + `","id":"7"}`
+		want := `{"` + name + `":"[redacted]","id":"7"}`
+		for depth := range 3 {
+			if got := String(body); got != want || String(got) != got {
+				t.Errorf("quoted %d times: %q -> %q, want %q", depth, body, got, want)
+			}
+			body, want = quote(body), quote(want)
+		}
+		header := map[string][]string{name: {secret}}
+		list, err := json.Marshal(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range []string{string(list), quote(string(list)), fmt.Sprintf("%q", header), fmt.Sprintf("%#v", header)} {
+			if got := String(in); strings.Contains(got, secret) || String(got) != got {
+				t.Errorf("%q -> %q", in, got)
+			}
+		}
+	}
+	for _, in := range []string{`"{\"title\":\"Copper Harbor\",\"id\":\"7\"}"`, `{"names":["Copper Harbor","b"]}`, `"{\"token\":\"\"}"`} {
+		if got := String(in); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+// An object under a credential's name keeps its field names, and loses the
+// credentials in it.
+func TestStringLooksIntoQuotedObjects(t *testing.T) {
+	for in, want := range map[string]string{
+		`{\"credential\":{\"token\":\"` + secret + `\",\"id\":\"7\"}}`: `{\"credential\":{\"token\":\"[redacted]\",\"id\":\"7\"}}`,
+		`{"setup":{"step":"music"}}`:                                   `{"setup":{"step":"music"}}`,
+	} {
+		if got := String(in); got != want || String(got) != got {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
 	}
 }

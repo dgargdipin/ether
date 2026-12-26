@@ -87,6 +87,9 @@ type HomeRow struct {
 	RowID string `json:"rowId,omitempty"`
 	// Library is the library of a one-row-per-library row.
 	Library LibraryID `json:"library,omitempty"`
+	// ExplicitLibrary reports whether the row's page rule explicitly selected
+	// its libraries rather than fanning out across all libraries.
+	ExplicitLibrary bool `json:"-"`
 	// Layer says whose placement applied: everyone, viewer or ether.
 	Layer string `json:"layer,omitempty"`
 	// Mode is the effective placement (pinned, show, auto) of a page row.

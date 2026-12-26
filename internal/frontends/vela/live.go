@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/programmekind"
 )
 
 const maxCompactLiveChannels = 2048
@@ -89,7 +92,7 @@ func (i *instance) channels(w http.ResponseWriter, r *http.Request) {
 		fail(w, e, r)
 		return
 	}
-	channels, e := i.host.LiveTV.Channels(r.Context(), v)
+	channels, e := i.host.LiveTV.Channels(perftrace.WithIntentionalWaits(r.Context()), v)
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -206,7 +209,11 @@ func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	finishGuide := frontend.MeasureSearch(r.Context(), "guide_reader")
-	programmes, e := pager.GuidePage(i.host.Experience.NoProviderWait(r.Context()), v, frontend.LiveGuidePageQuery{LiveGuideQuery: frontend.LiveGuideQuery{Channels: channels, From: from, Until: until, Limit: limit(r), Device: requestDevice(r)}, Offset: cursor.Offset, Snapshot: cursor.Snapshot})
+	after, _ := time.Parse(time.RFC3339Nano, cursor.GuideStart)
+	programmes, e := pager.GuidePage(i.host.Experience.NoProviderWait(r.Context()), v, frontend.LiveGuidePageQuery{
+		LiveGuideQuery: frontend.LiveGuideQuery{Channels: channels, From: from, Until: until, Limit: limit(r), Device: requestDevice(r)},
+		Offset:         cursor.Offset, Snapshot: cursor.Snapshot, Seek: true, AfterStart: after, AfterChannel: cursor.GuideChannel,
+	})
 	finishGuide()
 	if e != nil {
 		fail(w, e, r)
@@ -218,7 +225,7 @@ func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 	}
 	now := i.catchUpNow()
 	tag := i.liveETag(r, []any{
-		"guide",
+		"guide-catchup-posters",
 		from.UTC().Format(time.RFC3339),
 		until.UTC().Format(time.RFC3339),
 		cursor.Offset,
@@ -239,17 +246,19 @@ func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 		i.liveProgrammeTitleArt(r, token, programmes.Items, memo)
 	}
 	for _, p := range programmes.Items {
-		programme, err := i.liveProgrammeWire(r, token, p, memo)
+		programme, err := i.liveProgrammeWire(r, v, token, p, p.ArchiveDays, now, memo)
 		if err != nil {
 			fail(w, err, r)
 			return
 		}
-		addArchiveFlags(programme, p.ArchiveDays, p.Start, p.End, now)
 		out = append(out, programme)
 	}
 	finishArtwork()
 	page := object{"items": out, "from": from.UTC().Format(time.RFC3339), "until": until.UTC().Format(time.RFC3339), "continuation": "exhausted"}
 	if programmes.More {
+		last := programmes.Items[len(programmes.Items)-1]
+		cursor.GuideStart = last.Start.UTC().Format(time.RFC3339Nano)
+		cursor.GuideChannel = last.ChannelID
 		next, err := i.nextLiveCursor(cursor, cursor.Offset+len(out), programmes.Snapshot)
 		if err != nil {
 			fail(w, err, r)
@@ -326,9 +335,20 @@ func (i *instance) liveProgrammeTitleArt(r *http.Request, token string, programm
 	}
 }
 
-func (i *instance) liveProgrammeWire(r *http.Request, token string, p frontend.LiveProgramme, memo *liveArtCache) (object, error) {
+func (i *instance) liveProgrammeWire(r *http.Request, viewer *frontend.Viewer, token string, p frontend.LiveProgramme, archiveDays int, now time.Time, memo *liveArtCache) (object, error) {
+	images := p.Images
+	archived, _ := frontend.ArchiveFlags(archiveDays, p.Start, p.End, now)
+	if archived && !slices.ContainsFunc(images, func(img frontend.Image) bool { return img.Kind == frontend.ImagePoster }) {
+		if source, ok := i.host.LiveTV.(interface {
+			CatchUpPoster(*frontend.Viewer, string, string) (frontend.Image, bool)
+		}); ok {
+			if poster, available := source.CatchUpPoster(viewer, p.ChannelID, p.ID); available {
+				images = append([]frontend.Image{poster}, images...)
+			}
+		}
+	}
 	art := []object{}
-	for _, img := range p.Images {
+	for _, img := range images {
 		item, channel := p.Item, ""
 		if img.Subject == p.ID {
 			item, channel = 0, p.ChannelID
@@ -349,21 +369,23 @@ func (i *instance) liveProgrammeWire(r *http.Request, token string, p frontend.L
 		art = append(art, images...)
 	}
 	programme := object{
-		"id":            p.ID,
-		"channelId":     p.ChannelID,
-		"name":          p.Title,
-		"summary":       p.Summary,
-		"start":         p.Start.UTC().Format(time.RFC3339),
-		"end":           p.End.UTC().Format(time.RFC3339),
-		"episodeTitle":  p.EpisodeTitle,
-		"seasonNumber":  p.Season,
-		"episodeNumber": p.Episode,
-		"artwork":       art,
-		"rating":        p.Rating,
+		"id":             p.ID,
+		"channelId":      p.ChannelID,
+		"name":           p.Title,
+		"summary":        p.Summary,
+		"start":          p.Start.UTC().Format(time.RFC3339),
+		"end":            p.End.UTC().Format(time.RFC3339),
+		"episodeTitle":   p.EpisodeTitle,
+		"seasonNumber":   p.Season,
+		"episodeNumber":  p.Episode,
+		"seriesEligible": programmekind.Classify(p.MediaType, p.Episode, p.Genres) != programmekind.Movie,
+		"artwork":        art,
+		"rating":         p.Rating,
 	}
 	if len(p.Genres) > 0 {
 		programme["genres"] = p.Genres
 	}
+	addArchiveFlags(programme, archiveDays, p.Start, p.End, now)
 	return programme, nil
 }
 
@@ -477,7 +499,7 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 		flags[index] = archiveFlagFingerprint(ch.Programmes, ch.ArchiveDays, now)
 	}
 	tag := i.liveETag(r, []any{
-		"guide-window",
+		"guide-window-catchup-posters",
 		req.ChannelIDs,
 		from.UTC().Format(time.RFC3339),
 		until.UTC().Format(time.RFC3339),
@@ -509,12 +531,11 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 	for idx, ch := range window.Channels {
 		programmes := make([]object, len(ch.Programmes))
 		for j, p := range ch.Programmes {
-			programme, err := i.liveProgrammeWire(r, token, p, memo)
+			programme, err := i.liveProgrammeWire(r, v, token, p, ch.ArchiveDays, now, memo)
 			if err != nil {
 				fail(w, err, r)
 				return
 			}
-			addArchiveFlags(programme, ch.ArchiveDays, p.Start, p.End, now)
 			programmes[j] = programme
 		}
 		channels[idx] = object{
@@ -593,4 +614,29 @@ func validLiveGuideChannels(channels []string) bool {
 		seen[id] = true
 	}
 	return true
+}
+
+func (i *instance) setLiveChannelFavorite(w http.ResponseWriter, r *http.Request) {
+	v, _, err := i.viewer(r)
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	favorites, ok := i.host.LiveTV.(frontend.LiveChannelFavorites)
+	if !ok {
+		i.unavailable(w, r)
+		return
+	}
+	var input struct {
+		Favorite *bool `json:"favorite"`
+	}
+	if body(r, &input) != nil || input.Favorite == nil {
+		problem(w, http.StatusBadRequest, "request", "invalid_request")
+		return
+	}
+	if err := favorites.SetChannelFavorite(r.Context(), v, r.PathValue("id"), *input.Favorite); err != nil {
+		fail(w, err, r)
+		return
+	}
+	send(w, http.StatusOK, object{"favorite": *input.Favorite})
 }

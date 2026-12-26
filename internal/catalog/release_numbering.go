@@ -71,7 +71,9 @@ func (c *Catalog) canonicalReleaseEpisodeLayout(ctx context.Context, show core.R
 		out.Seasons = nil
 		return out, nil
 	}
-	rows, err = c.db.QueryContext(ctx, `SELECT season,episode FROM catalog_titles WHERE show_key=? AND type='episode' AND key<5000000000000000 AND season>0 ORDER BY season,episode LIMIT 20001`, show)
+	rows, err = c.db.QueryContext(ctx, `SELECT season,episode FROM catalog_titles ep
+		WHERE show_key=? AND type='episode' AND key<5000000000000000 AND season>0 AND `+c.canonicalEpisodeMembership("ep", "?")+
+		` ORDER BY season,episode LIMIT 20001`, show, show)
 	if err != nil {
 		return out, err
 	}

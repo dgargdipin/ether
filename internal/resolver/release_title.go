@@ -41,6 +41,8 @@ CREATE TABLE resolver_release_titles (
 );
 CREATE INDEX resolver_release_titles_expires ON resolver_release_titles(expires_at);
 CREATE INDEX resolver_release_titles_updated ON resolver_release_titles(updated_at);`)
+	// Older movie verdicts could come from a fuzzy provider search hit.
+	store.Register("resolver", 28, `ALTER TABLE resolver_release_titles ADD COLUMN movie_name_verified BOOLEAN NOT NULL DEFAULT FALSE;`)
 }
 
 type releaseTitleKey struct {
@@ -126,7 +128,8 @@ func releaseTitleLastResortAllowed(ctx context.Context, req core.ResolveRequest)
 }
 
 func releaseTitleWarmAllowed(ctx context.Context, req core.ResolveRequest) bool {
-	if req.Client.BroadcastBitrateKbps > 0 {
+	// The detached warm queue does not carry the caller's lane.
+	if core.KeepWork(ctx) || req.Client.BroadcastBitrateKbps > 0 {
 		return false
 	}
 	if core.IsBackgroundCheck(ctx) || core.IsUnattendedSearch(ctx) {
@@ -158,10 +161,12 @@ func isLeadingFragmentOfWanted(parsed string, t *core.Title, sreq core.SearchReq
 // titleMismatchRecoverable reports whether a release's parsed title is
 // specific enough to be readmitted via reported IDs or independent metadata
 // lookup when plain title matching fails. Generic titles (empty, stopwords
-// only, or too short) and strict leading fragments of the wanted title ("The"
-// vs "The Mentalist", "Star" vs "Star Trek") never identify an alternate title.
+// only, or too short), a bare year ("1992", which an indexer can tie to any
+// show from that year) and strict leading fragments of the wanted title
+// ("The" vs "The Mentalist", "Star" vs "Star Trek") never identify an
+// alternate title.
 func titleMismatchRecoverable(parsed string, t *core.Title, sreq core.SearchRequest) bool {
-	return !releaseparse.TitleTooGeneric(parsed) && !isLeadingFragmentOfWanted(parsed, t, sreq)
+	return !releaseparse.TitleTooGeneric(parsed) && !releaseparse.TitleIsBareYear(parsed) && !isLeadingFragmentOfWanted(parsed, t, sreq)
 }
 
 // canLookupReleaseTitle guards metadata release-title lookups and caching:
@@ -170,14 +175,14 @@ func canLookupReleaseTitle(parsed string, t *core.Title, sreq core.SearchRequest
 	return !releaseparse.IsObfuscated(parsed) && titleMismatchRecoverable(parsed, t, sreq)
 }
 
-func (s *Service) titleMismatchIdentityOnly(rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string) bool {
+func (s *Service) titleMismatchIdentityOnly(keep bool, rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string) bool {
 	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
 		return false
 	}
 	if !canLookupReleaseTitle(rel.Info.Title, t, sreq) {
 		return false
 	}
-	acceptYear := func(y int) bool { return t != nil && s.seriesYearAccepted(t.ShowKey, y) }
+	acceptYear := func(y int) bool { return t != nil && s.seriesYearAcceptedFor(keep, t.ShowKey, y) }
 	return rejectIdentityMetadata(rel, t, sreq, catalogLang, acceptYear, true) == ""
 }
 
@@ -276,6 +281,10 @@ func (s *Service) fetchReleaseTitle(ctx context.Context, key releaseTitleKey, ra
 		now := s.now()
 		expires := now.Add(ttl)
 		accepted := releaseTitleMatchesExpected(ids, expectedIDs)
+		// A late Keep miss must not displace a playback lookup.
+		if !accepted && core.KeepWork(ctx) {
+			return ids, nil
+		}
 		s.storeReleaseTitleMem(key, ids, expires, accepted, now)
 		if accepted {
 			s.persistReleaseTitle(ctx, key, ids, now, expires)
@@ -353,16 +362,19 @@ func (s *Service) saveReleaseTitleDB(ctx context.Context, key releaseTitleKey, i
 	}
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	// The PostgreSQL driver binds Go bools as integers. Compare the flag in
+	// SQL to produce a Boolean for movie_name_verified on both backends.
 	_, err := s.db.ExecContext(wctx,
-		`INSERT INTO resolver_release_titles(media_type, language, normalized_title, tmdb_id, imdb_id, tvdb_id, updated_at, expires_at)
-		 VALUES (?,?,?,?,?,?,?,?)
+		`INSERT INTO resolver_release_titles(media_type, language, normalized_title, tmdb_id, imdb_id, tvdb_id, updated_at, expires_at, movie_name_verified)
+		 VALUES (?,?,?,?,?,?,?,?,? <> 0)
 		 ON CONFLICT(media_type, language, normalized_title) DO UPDATE SET
 		   tmdb_id=excluded.tmdb_id,
 		   imdb_id=excluded.imdb_id,
 		   tvdb_id=excluded.tvdb_id,
 		   updated_at=excluded.updated_at,
-		   expires_at=excluded.expires_at`,
-		string(key.kind), key.language, key.title, ids.TMDB, ids.IMDB, ids.TVDB, now.Unix(), expires.Unix())
+		   expires_at=excluded.expires_at,
+		   movie_name_verified=excluded.movie_name_verified`,
+		string(key.kind), key.language, key.title, ids.TMDB, ids.IMDB, ids.TVDB, now.Unix(), expires.Unix(), store.BoolInt(key.kind == core.TypeMovie))
 	if err != nil {
 		return err
 	}
@@ -410,7 +422,7 @@ func (s *Service) loadReleaseTitles(ctx context.Context) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT media_type, language, normalized_title, tmdb_id, imdb_id, tvdb_id, expires_at
 		 FROM resolver_release_titles
-		 WHERE expires_at>?
+		 WHERE expires_at>? AND (media_type <> 'movie' OR movie_name_verified)
 		 ORDER BY updated_at DESC
 		 LIMIT ?`,
 		now.Unix(), s.releaseTitleCap())
@@ -540,7 +552,8 @@ func (s *Service) warmReleaseTitlesForSearch(t *core.Title, req core.SearchReque
 		if !strings.HasPrefix(rejectIdentity(rel, t, req, lang), "title mismatch") {
 			continue
 		}
-		if s.titleMismatchIdentityOnly(rel, t, req, lang) {
+		// Refill searches run on the service context, never under Keep.
+		if s.titleMismatchIdentityOnly(false, rel, t, req, lang) {
 			unmatched = append(unmatched, rel)
 		}
 	}

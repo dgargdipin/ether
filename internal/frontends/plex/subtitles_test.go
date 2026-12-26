@@ -1209,3 +1209,35 @@ func TestSubtitleOfferBoundAndViewerScope(t *testing.T) {
 		t.Fatalf("offer bound: %d", len(offers.rows))
 	}
 }
+
+// A machine translation is named in the short and extended labels before a
+// viewer picks it.
+func TestSubtitleSearchLabelsMachineTranslation(t *testing.T) {
+	f, subs := newSubtitleFixture(t)
+	subs.offers = []SubtitleOffer{
+		{ID: 201, Language: "pl", Title: "Fight.Club.1999.1080p.BluRay", Provider: "SubDL", Score: 80, MachineTranslated: true},
+		{ID: 202, Language: "pl", Title: "Fight.Club.1999.720p.WEB", Provider: "SubDL", Score: 70},
+	}
+	mc := decodeJSON(t, f.get(t, "/library/metadata/"+fightClub.Key.String()+"/subtitles?language=pl", jsonAccept...))
+	results, _ := mc["Stream"].([]any)
+	if len(results) != 2 {
+		t.Fatalf("search: %v", mc)
+	}
+	machine, human := results[0].(map[string]any), results[1].(map[string]any)
+	if human["displayTitle"] != "polski (SRT)" || machine["displayTitle"] != "polski Machine translated (SRT)" ||
+		machine["extendedDisplayTitle"] != "Fight.Club.1999.1080p.BluRay (polski Machine translated SRT)" {
+		t.Fatalf("labels: machine %v / %v, human %v", machine["displayTitle"], machine["extendedDisplayTitle"], human["displayTitle"])
+	}
+}
+
+func TestMachineTranslatedTrackWord(t *testing.T) {
+	st := core.StreamInfo{Type: "subtitle", Codec: "srt", Language: "pl"}
+	for locale, word := range map[string]string{"": "Machine translated", "pl": "Tłumaczenie maszynowe", "is": "Machine translated"} {
+		plain := untitledTrack(st, locale, false)
+		marked := st
+		marked.MachineTranslated = true
+		if got := untitledTrack(marked, locale, false); got != plain+" "+word {
+			t.Errorf("locale %q: %q, want %q", locale, got, plain+" "+word)
+		}
+	}
+}

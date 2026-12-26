@@ -7,12 +7,10 @@ import (
 	"fmt"
 )
 
-// ParityWaitForGeneric waits for the real startup model before the harness
+// ParityWaitForGeneric requests the shared model explicitly before the harness
 // serially warms viewers. It is compiled only into disposable parity builds.
 func (e *Engine) ParityWaitForGeneric(ctx context.Context) error {
-	e.mu.Lock()
-	f := e.flights[genericID]
-	e.mu.Unlock()
+	f := e.ensureModel(genericID)
 	if f != nil {
 		select {
 		case <-f.done:

@@ -78,3 +78,32 @@ func TestBedtimeWindows(t *testing.T) {
 	})
 
 }
+
+func TestWeekendBedtimeAfterMidnightFollowsScheduledNight(t *testing.T) {
+	viewer := &core.User{ID: 1}
+	for _, tc := range []struct {
+		name, weekend, clock, at, want string
+		night                          time.Weekday
+		active                         bool
+	}{
+		{"Saturday before midnight", core.WeekendSatSun, "00:00", "2026-11-14T23:30:00Z", "2026-11-15T00:00:00Z", time.Saturday, false},
+		{"Saturday into Sunday", core.WeekendSatSun, "00:30", "2026-11-15T01:00:00Z", "2026-11-15T06:00:00Z", time.Saturday, true},
+		{"Friday into Saturday", core.WeekendFriSat, "00:30", "2026-11-14T01:00:00Z", "2026-11-14T06:00:00Z", time.Friday, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &core.Bedtime{Time: "20:00", WeekendTime: tc.clock, WakeTime: "06:00", Timezone: "UTC", Weekend: tc.weekend, Days: []int{int(tc.night)}}
+			at, err := time.Parse(time.RFC3339, tc.at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := BedtimeStatus(viewer, b, at)
+			next := state.StartsAt
+			if state.Active {
+				next = state.NextAllowedAt
+			}
+			if state.Active != tc.active || next == nil || next.Format(time.RFC3339) != tc.want {
+				t.Fatalf("bedtime state at %s = %+v, want active %t, next %s", tc.at, state, tc.active, tc.want)
+			}
+		})
+	}
+}

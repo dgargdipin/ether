@@ -373,6 +373,46 @@ func TestAdaptivePrimeUsesFirstOpeningVariant(t *testing.T) {
 	}
 }
 
+func TestAdaptiveOpeningDemandKeepsQualityAboveWANFloor(t *testing.T) {
+	runner := newFakeRunner()
+	m := newTestManager(t, runner, config.Transcode{})
+	req := remuxRequest(t, "opening-demand", 2*time.Minute)
+	req.Decision.Kind, req.Decision.VideoCopy, req.Decision.VideoCodec = core.DecisionTranscode, false, "h264"
+	req.Decision.Container = ContainerFMP4
+	req.AdaptiveHLS, req.Continuous, req.LazyStart = true, true, true
+	s := startSession(t, m, req)
+
+	s.mu.Lock()
+	base := s.rungs[0]
+	base.width, base.height, base.peakKbps = 1280, 536, 3100
+	lower, floor := base, base
+	lower.id, lower.width, lower.height, lower.peakKbps = "480p", 852, 356, 1800
+	floor.id, floor.width, floor.height, floor.peakKbps = "240p204k", 422, 176, 300
+	s.decision.Reason = lowerQualityForCapacity
+	s.rungs = []rung{base, lower, floor}
+	s.mu.Unlock()
+
+	rungs := s.AdaptiveRungs()
+	if len(rungs) != 3 {
+		t.Fatalf("adaptive renditions = %+v", rungs)
+	}
+	for _, tc := range []struct {
+		previous core.HLSRung
+		want     string
+	}{
+		{core.HLSRung{}, "base"},
+		{rungs[2], "base"},
+		{rungs[1], "480p"},
+	} {
+		if got := s.PreferAdaptiveOpening(tc.previous, 70_000); got != tc.want {
+			t.Fatalf("opening after %q = %q, want %q", tc.previous.ID, got, tc.want)
+		}
+	}
+	if runner.startCount() != 0 {
+		t.Fatalf("opening selection started %d encoders", runner.startCount())
+	}
+}
+
 func TestAdaptiveOpeningKeepsHDRPicture(t *testing.T) {
 	for _, dynamicRange := range []string{rangeHDR10, rangeHLG, rangeDV} {
 		t.Run(dynamicRange, func(t *testing.T) {

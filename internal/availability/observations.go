@@ -3,11 +3,15 @@ package availability
 import (
 	"cmp"
 	"context"
+	"database/sql"
+	"errors"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // RecordSearch retains descriptors for local reuse. An explicit search or a
@@ -27,6 +31,31 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 	input := s.discoverySnapshot()
 	if !input.evidenceEligible(*t) || !t.IsReleased(input.now) {
 		return nil
+	}
+	publication := releasepolicy.MoviePublicationFor(t, input.now)
+	// This mark stays, so it waits until the film's dates are known.
+	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult && !publication.DatesUnknown {
+		for _, r := range rs {
+			info := r.Info
+			if info.Title == "" || info.Source == core.SourceUnknown {
+				info = releaseparse.Parse(r.Name)
+			}
+			r.Info = info
+			if !releasepolicy.IsHomeVideoSource(info.Source) || publication.Reject(r) != "" || len(info.Seasons) > 0 || len(info.Episodes) > 0 ||
+				!releaseparse.YearMatches(info.Year, t.Year) ||
+				!(releaseparse.TitleMatchesAny(info, t.Title, t.AlternativeTitles) ||
+					releaseparse.TitleMatches(info, t.OriginalTitle) || releaseparse.TitleMatches(info, t.EnglishTitle)) {
+				continue
+			}
+			added, err := insertHomeReleaseSources(ctx, s.db, []core.RatingKey{t.Key})
+			if err != nil {
+				return err
+			}
+			if added > 0 {
+				s.gateChanged()
+			}
+			break
+		}
 	}
 	kind := hiddenShows
 	if t.Type == core.TypeMovie {
@@ -66,7 +95,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 		}
 		observations = append(observations, observation{r, f})
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
-		if canOpen && s.searchReleaseReachable(input, r, premiereWaiting) {
+		if canOpen && publication.Reject(r) == "" && s.searchReleaseReachable(input, r, premiereWaiting) {
 			if r.Info.Title == "" && r.Name != "" {
 				r.Info = releaseparse.Parse(r.Name)
 			}
@@ -159,7 +188,7 @@ func (s *Service) seedCached(ctx context.Context) error {
 	for i := range rs {
 		rs[i].Info = releaseparse.Parse(rs[i].Name)
 	}
-	feeds := snapshotSources(s.d.Feeds.FeedSources())
+	feeds := snapshotSources(s.feedSources())
 	bySource := map[string][]core.Release{}
 	for _, r := range rs {
 		if f := feeds.origin(r); f.ID != "" {
@@ -191,22 +220,51 @@ func (s *Service) seedCached(ctx context.Context) error {
 // local; it never fetches every episode of a show.
 func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.Release) error {
 	defer s.clearVisibility()
-	for _, r := range rs {
-		if r.ID == "" {
-			continue
-		}
-		if r.Info.Title == "" && r.Name != "" {
-			r.Info = releaseparse.Parse(r.Name)
-		}
-		name := releaseparse.NormalizeTitle(r.Info.Title)
-		if name == "" {
-			continue
-		}
-		raw, err := s.encode(r)
-		if err != nil {
+	type feedRow struct {
+		id, name, raw, digest string
+		seen                  int64
+	}
+	for batch := range slices.Chunk(rs, 64) {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, err = s.db.ExecContext(ctx, `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id,source_id) DO UPDATE SET generation=excluded.generation,match_title=excluded.match_title,payload=CASE WHEN availability_feed_items.policy_digest=excluded.policy_digest THEN availability_feed_items.payload ELSE excluded.payload END,seen_at=excluded.seen_at,policy_digest=excluded.policy_digest`, r.ID, f.ID, f.Generation, name, raw, s.now().Unix(), releasePolicyDigest(r))
+		rows := make([]feedRow, 0, len(batch))
+		for _, r := range batch {
+			if r.ID == "" {
+				continue
+			}
+			if r.Info.Title == "" && r.Name != "" {
+				r.Info = releaseparse.Parse(r.Name)
+			}
+			name := releaseparse.NormalizeTitle(r.Info.Title)
+			if name == "" {
+				continue
+			}
+			raw, err := s.encode(r)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, feedRow{r.ID, name, raw, releasePolicyDigest(r), s.now().Unix()})
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		err := store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
+			// A generation migration can run between batches.
+			if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id,source_id) DO UPDATE SET generation=excluded.generation,match_title=excluded.match_title,payload=CASE WHEN availability_feed_items.policy_digest=excluded.policy_digest THEN availability_feed_items.payload ELSE excluded.payload END,seen_at=excluded.seen_at,policy_digest=excluded.policy_digest`,
+					row.id, f.ID, f.Generation, row.name, row.raw, row.seen, row.digest); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errFeedGenerationMigrated) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

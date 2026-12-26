@@ -473,16 +473,12 @@ func TestKindCatalogExpandMissingRouteIsNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		rec, ok, _ := h.items.GetFacetExpansion(ctx, pluginID, "games", "developers", "Nintendo")
-		if ok && rec.State == pluginitems.ExpansionStateDone && !h.mgr.IsExpandJobRunning(pluginID, "games\x00developers\x00Nintendo") {
-			if rec.Error != "" || rec.ItemsAdded != 0 {
-				t.Fatalf("expected clean no-op record, got %+v", rec)
-			}
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := h.mgr.WaitForExpandJob(ctx, pluginID, "games\x00developers\x00Nintendo"); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok, err := h.items.GetFacetExpansion(ctx, pluginID, "games", "developers", "Nintendo")
+	if err != nil || !ok || rec.State != pluginitems.ExpansionStateDone || rec.Error != "" || rec.ItemsAdded != 0 {
+		t.Fatalf("expected clean no-op record, got (%+v, %v, %v)", rec, ok, err)
 	}
 
 	// Second open within TTL must not invoke the 501 route again.
@@ -590,13 +586,13 @@ func TestKindCatalogMaybeExpandBoundsSlowFirstOpenAndContinuesInBackground(t *te
 
 	// Unblock background expansion and confirm it finishes and populates warm reads.
 	close(releaseExpand)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		rec, ok, _ := h.items.GetFacetExpansion(ctx, pluginID, "games", "voiceCast", strconv.FormatInt(personID, 10))
-		if ok && rec.State == pluginitems.ExpansionStateDone && !h.mgr.IsExpandJobRunning(pluginID, "games\x00voiceCast\x00"+strconv.FormatInt(personID, 10)) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	valueKey := strconv.FormatInt(personID, 10)
+	if err := h.mgr.WaitForExpandJob(ctx, pluginID, "games\x00voiceCast\x00"+valueKey); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok, err := h.items.GetFacetExpansion(ctx, pluginID, "games", "voiceCast", valueKey)
+	if err != nil || !ok || rec.State != pluginitems.ExpansionStateDone {
+		t.Fatalf("completed background expansion = (%+v, %v, %v), want done", rec, ok, err)
 	}
 
 	warmStart := time.Now()
@@ -716,14 +712,13 @@ func TestKindCatalogMaybeExpandDoesNotReblockInFlightAndCoolsDownErrors(t *testi
 
 	// 3. Release the failing job and wait for state='error' to persist.
 	close(release)
-	dedupKey := "games\x00voiceCast\x00" + strconv.FormatInt(personID, 10)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		rec, ok, _ := h.items.GetFacetExpansion(ctx, pluginID, "games", "voiceCast", strconv.FormatInt(personID, 10))
-		if ok && rec.State == pluginitems.ExpansionStateError && !h.mgr.IsExpandJobRunning(pluginID, dedupKey) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	valueKey := strconv.FormatInt(personID, 10)
+	if err := h.mgr.WaitForExpandJob(ctx, pluginID, "games\x00voiceCast\x00"+valueKey); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok, err := h.items.GetFacetExpansion(ctx, pluginID, "games", "voiceCast", valueKey)
+	if err != nil || !ok || rec.State != pluginitems.ExpansionStateError {
+		t.Fatalf("completed failed expansion = (%+v, %v, %v), want error", rec, ok, err)
 	}
 
 	// 4. Within error cooldown, re-opening the same person must NOT re-launch

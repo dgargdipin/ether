@@ -29,7 +29,7 @@ func (a *App) clusterVault(ctx context.Context, local vault.Store, shared bool) 
 		return local
 	}
 	var peer vault.FramePeer
-	if !shared && a.deployment != nil {
+	if !shared && a.deployment != nil && !a.deployment.autoManaged {
 		peer = a.vaultExchange
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /private/vault/{key}", func(w http.ResponseWriter, req *http.Request) {
@@ -58,6 +58,10 @@ func (a *App) clusterVault(ctx context.Context, local vault.Store, shared bool) 
 }
 
 func (a *App) vaultExchange(ctx context.Context, id string, key vault.Key, frame []byte) ([]byte, error) {
+	guard := a.deployment.getGuard()
+	if guard == nil {
+		return nil, errors.New("private guard unavailable")
+	}
 	nodes, err := a.cluster.Nodes(ctx)
 	if err != nil {
 		return nil, err
@@ -75,7 +79,6 @@ func (a *App) vaultExchange(ctx context.Context, id string, key vault.Key, frame
 		if err != nil {
 			return nil, err
 		}
-		guard := a.deployment.guard
 		tc, err := guard.ClientTLS(identity, u.Hostname())
 		if err != nil {
 			return nil, err

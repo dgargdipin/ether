@@ -49,6 +49,9 @@ export function PluginSetup({
   const { viewers } = useViewers();
   const { locale } = useLocale();
   const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [integrationSettingPresence, setIntegrationSettingPresence] = useState<
+    Record<string, boolean>
+  >({});
   const [schema, setSchema] = useState<Record<string, unknown>>({});
   const [options, setOptions] = useState<
     Record<string, { value: string; label: string; hint?: string }[]>
@@ -65,8 +68,10 @@ export function PluginSetup({
       const res = await apiFetch<{
         settings: Record<string, unknown>;
         schema: Record<string, unknown>;
+        integrationSettingPresence?: Record<string, boolean>;
       }>(`/plugins/${encodeURIComponent(id)}/settings?locale=${encodeURIComponent(locale)}`);
       setDraft(res.settings ?? {});
+      setIntegrationSettingPresence(res.integrationSettingPresence ?? {});
       const sch = res.schema ?? {};
       setSchema(sch);
       setOptions(await loadPluginStaticOptions(id, sch, locale));
@@ -222,6 +227,7 @@ export function PluginSetup({
         <SchemaGroups
           groups={groups}
           value={draft}
+          conditionValues={{ ...draft, ...integrationSettingPresence }}
           onChange={setDraft}
           errors={fieldErrors}
           prefix="settings"
@@ -262,6 +268,10 @@ export function PluginSetup({
           ) : null}
           {showOperatorHosts ? (
             <OperatorHostGrantsPicker
+              exact={
+                detail.permissions.declared?.tcp?.destinations.includes("operator") &&
+                !detail.permissions.declared?.network?.includes("operator")
+              }
               value={grants.operatorHosts ?? []}
               pending={detail.pendingOperatorHosts ?? []}
               revokeOnly={!detail.permissions.needsOperatorHosts}

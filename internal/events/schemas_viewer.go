@@ -45,6 +45,9 @@ type ViewerAccessChangedPayload struct {
 	StreamLimit      int      `json:"streamLimit" event:"label=Stream Limit;desc=Maximum concurrent streams allowed (0 means unlimited);example=2"`
 	MaxContentRating string   `json:"maxContentRating,omitempty" event:"label=Max Content Rating;desc=Maximum allowed content maturity rating;example=PG-13"`
 	AllowedLibraries []string `json:"allowedLibraries,omitempty" event:"label=Allowed Libraries;desc=Library IDs restricted for this viewer (empty means all);example=1,2"`
+	PreferredQuality string   `json:"preferredQuality,omitempty" event:"label=Preferred Quality;desc=The viewer's preferred playback quality;example=720p"`
+	MaxHeight        int      `json:"maxHeight,omitempty" event:"label=Maximum Resolution;desc=Maximum preferred video height in pixels;example=720"`
+	MaxBitrateKbps   int      `json:"maxBitrateKbps,omitempty" event:"label=Maximum Bitrate;desc=Maximum preferred playback bitrate in kbps;unit=kbps;example=4000"`
 	Actor            string   `json:"actor,omitempty" event:"label=Actor;desc=Owner or subsystem that updated access;example=owner"`
 }
 
@@ -161,7 +164,7 @@ func RegisterViewerSchemas(r *Registry) {
 	mustRegisterBuiltin[ViewerAccessChangedPayload](r, EventSchema{
 		Type:        EventViewerAccessChanged,
 		Label:       "Viewer Access Changed",
-		Description: "A viewer's library access, stream limit, or maturity rating changed.",
+		Description: "A viewer's library access, stream limit, maturity rating, or playback preferences changed.",
 		LegacyNames: []string{"viewer.access_changed"},
 		Sample: ViewerAccessChangedPayload{
 			ViewerID:         7,

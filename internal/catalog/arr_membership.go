@@ -39,7 +39,7 @@ func (c *Catalog) arrBrowseKeys(f core.Filter) string {
 	if f.Type == core.TypeMovie || f.Type == core.TypeShow {
 		return keys + " AND d.kind='" + string(f.Type) + "'"
 	}
-	return keys + " AND EXISTS (SELECT 1 FROM catalog_titles a WHERE a.key=d.key AND a.type=d.kind)"
+	return keys + " AND EXISTS (SELECT 1 FROM catalog_titles a WHERE a.key=d.key AND a.type=d.kind LIMIT 1 OFFSET 0)"
 }
 
 // Resolve episode identities against the current catalogue. For seasons the
@@ -52,7 +52,7 @@ func arrChildMatch(alias string, kind core.MediaType) string {
 		return alias + ".season=COALESCE((SELECT ae.season" + arrEpisodeIdentity + " ORDER BY ae.key LIMIT 1),af.season)"
 	default:
 		return "((af.tvdb>0 AND af.tvdb=" + alias + ".tvdb) OR (af.season=" + alias + ".season AND af.episode=" + alias +
-			".episode AND (" + alias + ".tvdb=0 OR af.tvdb=0) AND NOT EXISTS (SELECT 1" + arrEpisodeIdentity + ")))"
+			".episode AND (" + alias + ".tvdb=0 OR af.tvdb=0) AND NOT EXISTS (SELECT 1" + arrEpisodeIdentity + " LIMIT 1 OFFSET 0)))"
 	}
 }
 
@@ -88,16 +88,16 @@ func (c *Catalog) arrChildKeys(kind core.MediaType, oneShow bool) string {
 )
 ` + fromFiles("files af", "", "e", episode+"af.tvdb>0 AND e.tvdb>0 AND e.tvdb=af.tvdb") +
 		" UNION " + fromFiles("files af", "", "e", episode+"e.season=af.season AND e.episode=af.episode"+
-		" AND (e.tvdb=0 OR af.tvdb=0) AND NOT EXISTS (SELECT 1"+arrEpisodeIdentity+")")
+		" AND (e.tvdb=0 OR af.tvdb=0) AND NOT EXISTS (SELECT 1"+arrEpisodeIdentity+" LIMIT 1 OFFSET 0)")
 }
 
 func arrChildDownloaded(alias, source string, kind core.MediaType) string {
 	return "EXISTS (SELECT 1 FROM arr_downloaded_files af WHERE af.source_id=" + source +
-		" AND af.key=" + alias + ".show_key AND " + arrChildMatch(alias, kind) + ")"
+		" AND af.key=" + alias + ".show_key AND " + arrChildMatch(alias, kind) + " LIMIT 1 OFFSET 0)"
 }
 
 func (c *Catalog) arrStoredChildCondition(alias string, f core.Filter, kind core.MediaType) string {
-	if f.IncludeKeys != nil {
+	if f.IncludeKeys != nil || f.SearchVisibility {
 		return arrChildDownloaded(alias, "?", kind)
 	}
 	return c.keySubqueryCondition(alias+".key", c.arrChildKeys(kind, false))
@@ -111,15 +111,32 @@ func (c *Catalog) ArrLibraryDownloaded(ctx context.Context, key core.RatingKey) 
 }
 
 func (c *Catalog) arrLibraryDownloadedForViewer(ctx context.Context, key core.RatingKey, viewer *core.User) bool {
+	if batch, _ := ctx.Value(visibilityEvidenceKey{}).(visibilityEvidenceBatch); batch.catalog == c && batch.viewer == viewer {
+		if fact, ok := batch.byKey[key]; ok && fact.ownedChecked {
+			return fact.owned
+		}
+	}
+	library, args := ownedViewerLibraryScope(viewer)
+	return c.arrLibraryDownloaded(ctx, key, library, args)
+}
+
+func ownedViewerLibraryScope(viewer *core.User) (string, []any) {
+	if viewer == nil || viewer.IsOwner {
+		return ownedAllowedLibraryScope(nil)
+	}
+	return ownedAllowedLibraryScope(viewer.AllowedLibraries)
+}
+
+func ownedAllowedLibraryScope(allowed []core.LibraryID) (string, []any) {
 	library := " AND l.hidden=0 AND (l.media_type='' OR l.media_type=CASE WHEN t.type IN ('season','episode') THEN 'show' ELSE t.type END)"
 	var args []any
-	if viewer != nil && !viewer.IsOwner && len(viewer.AllowedLibraries) > 0 {
-		library += " AND l.id IN (" + placeholders(len(viewer.AllowedLibraries)) + ")"
-		for _, id := range viewer.AllowedLibraries {
+	if len(allowed) > 0 {
+		library += " AND l.id IN (" + placeholders(len(allowed)) + ")"
+		for _, id := range allowed {
 			args = append(args, id)
 		}
 	}
-	return c.arrLibraryDownloaded(ctx, key, library, args)
+	return library, args
 }
 
 func (c *Catalog) arrLibraryDownloaded(ctx context.Context, key core.RatingKey, libraryScope string, args []any) bool {
@@ -134,9 +151,9 @@ func (c *Catalog) arrLibraryDownloaded(ctx context.Context, key core.RatingKey, 
 func (c *Catalog) arrDownloadMatchSQL(libraryScope string) string {
 	source, library := c.arrLibrarySQL()
 	downloaded := "(EXISTS (SELECT 1 FROM arr_downloaded_titles d WHERE d.source_id=" + source +
-		" AND d.key=t.key AND d.kind=t.type) OR (t.type='season' AND " + arrChildDownloaded("t", source, core.TypeSeason) +
+		" AND d.key=t.key AND d.kind=t.type LIMIT 1 OFFSET 0) OR (t.type='season' AND " + arrChildDownloaded("t", source, core.TypeSeason) +
 		") OR (t.type='episode' AND " + arrChildDownloaded("t", source, core.TypeEpisode) + "))"
-	return "(SELECT 1 FROM libraries l WHERE " + library + libraryScope + " AND " + downloaded + ")"
+	return "(SELECT 1 FROM libraries l WHERE " + library + libraryScope + " AND " + downloaded + " LIMIT 1 OFFSET 0)"
 }
 
 // ArrLibraryDownloadedMany reports the same downloaded and matched local
@@ -146,9 +163,8 @@ func (c *Catalog) ArrLibraryDownloadedMany(ctx context.Context, keys []core.Rati
 	if len(keys) == 0 {
 		return out, nil
 	}
-	filter, args := c.keyMembership("t.key", false, keys)
-	rows, err := c.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+filter+" AND t.adult=0 AND (EXISTS "+
-		c.arrDownloadMatchSQL("")+" OR EXISTS "+localLibraryMatchSQL("")+")", args...)
+	predicate := "t.adult=0 AND (EXISTS " + c.arrDownloadMatchSQL("") + " OR " + localLibraryMatchSQL("") + ")"
+	rows, err := c.db.QueryContext(ctx, keyedTitleRows(c.db, "t.key", "", predicate), ratingKeyJSON(keys))
 	if err != nil {
 		return nil, err
 	}

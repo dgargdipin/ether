@@ -8,18 +8,19 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
-// ListComplete builds every eligible collection or returns an error. Unlike
-// List, it never suppresses refresh or franchise-list failures; consumers that
-// advertise an exact total must not use a partial result.
+// ListComplete lists every eligible collection that can be served. A row
+// waiting for its first build contributes no visible members to the total.
+// Other read failures propagate so callers can report an accurate total.
 func (s *Service) ListComplete(ctx context.Context, user *core.User, typ core.MediaType) ([]core.Collection, error) {
 	return s.listCompleteUntil(ctx, user, typ, nil)
 }
 
-// ListOwnedComplete builds every eligible non-franchise collection (built-in,
+// ListOwnedComplete lists eligible non-franchise collections (built-in,
 // owner and ephemeral) without materializing TMDB franchises, and reports
 // whether TMDB franchises also belong to typ for this server configuration.
 func (s *Service) ListOwnedComplete(ctx context.Context, user *core.User, typ core.MediaType) ([]core.Collection, bool, error) {
@@ -28,22 +29,31 @@ func (s *Service) ListOwnedComplete(ctx context.Context, user *core.User, typ co
 		return nil, false, err
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].builtin && !rows[j].builtin })
-	out := make([]core.Collection, 0)
-	for _, row := range rows {
-		if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
-			continue
-		}
-		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
-		if err != nil {
-			return nil, false, fmt.Errorf("collections: complete list: %w", err)
-		}
-		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
-			out = append(out, s.collectionFor(ctx, row.withMembership(ms), user, typ, keys))
-		}
+	out, err := s.completeOwnedHeaders(ctx, rows, user, typ)
+	if err != nil {
+		return nil, false, err
 	}
 	out = append(out, s.listEphemeral(user, typ)...)
 	hideFranchises := s.catCfg != nil && s.catCfg().HideFranchiseCollections
 	return out, !hideFranchises && (typ == "" || typ == core.TypeMovie), nil
+}
+
+// completeOwnedHeaders resolves shared member facts once for a complete list.
+func (s *Service) completeOwnedHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType) ([]core.Collection, error) {
+	eligible := make([]*specRow, 0, len(rows))
+	options := core.RequestedCollectionListOptions(ctx)
+	match := options.MatchTitle
+	for _, row := range rows {
+		if (!options.ServerOnly || row.owner == 0) && visible(row, user) && row.spec.BrowseInApps && typeMatches(row.spec, typ) &&
+			(match == nil || match(row.spec.Name)) {
+			eligible = append(eligible, row)
+		}
+	}
+	headers, err := s.completeCollectionHeaders(ctx, eligible, user, typ, core.RequestedCollectionListOptions(ctx).CountOnly)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(headers, func(c core.Collection) bool { return c.ChildCount == 0 }), nil
 }
 
 // IncludesFranchises reports whether the configured listing adds franchises
@@ -66,7 +76,8 @@ func (s *Service) VisitSharedCollections(ctx context.Context, user *core.User, t
 
 func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, sharedOnly bool, visit func([]core.Collection) (bool, error)) (bool, error) {
 	batchSize = max(1, batchSize)
-	batchRows := make([]*specRow, 0, batchSize)
+	// A caller listing everything passes an unbounded batch; grow as read.
+	batchRows := make([]*specRow, 0, min(batchSize, maxSpecBatch))
 	flush := func() (bool, error) {
 		if len(batchRows) == 0 {
 			return false, nil
@@ -95,6 +106,8 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 			cols, err = s.collectionHeaders(ctx, batchRows, user, typ)
 		}
 		batchRows = batchRows[:0]
+		// Each later batch doubles, as the spec reads do (visitCollectionSpecs).
+		batchSize = max(batchSize, min(batchSize*2, maxSpecBatch))
 		if err != nil {
 			return false, err
 		}
@@ -106,8 +119,13 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 		}
 		return visit(nonempty)
 	}
-	match := core.RequestedCollectionListOptions(ctx).MatchTitle
-	stop, err := s.visitCollectionSpecs(ctx, user, typ, query, batchSize, after, sharedOnly, func(row *specRow) (bool, error) {
+	options := core.RequestedCollectionListOptions(ctx)
+	match := options.MatchTitle
+	// A server-only listing drops profile-owned collections, so it never
+	// builds their headers: a personal collection's header can read its
+	// whole membership.
+	serverOnly := sharedOnly || options.ServerOnly
+	stop, err := s.visitCollectionSpecs(ctx, user, typ, query, batchSize, after, serverOnly, func(row *specRow) (bool, error) {
 		if match != nil && !match(row.spec.Name) {
 			return false, nil
 		}
@@ -123,7 +141,7 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 	if stop, err := flush(); stop || err != nil {
 		return false, err
 	}
-	if !sharedOnly {
+	if !serverOnly {
 		if stop, err := visit(s.listEphemeral(user, typ)); stop || err != nil {
 			return false, err
 		}
@@ -132,19 +150,37 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 }
 
 func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType) ([]core.Collection, error) {
+	return s.completeCollectionHeaders(ctx, rows, user, typ, true)
+}
+
+func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType, allowHeads bool) ([]core.Collection, error) {
 	var coldIDs []int64
 	var remaining []*specRow
 	var remainingIndexes []int
-	cold := s.idx.current() == nil && s.plainMemberViewer(user)
+	options := core.RequestedCollectionListOptions(ctx)
+	countOnly := options.CountOnly
+	published := core.PublishedCollectionReads(ctx)
+	useHeads := allowHeads && s.plainMemberViewer(user)
 	for i, row := range rows {
-		if cold && s.plainPersistedMembers(row) {
+		if (useHeads || published && countOnly && row.sharedCatalogueMembers()) && witnessedPersistedMembers(row) {
 			coldIDs = append(coldIDs, row.id)
 		} else {
 			remaining = append(remaining, row)
 			remainingIndexes = append(remainingIndexes, i)
 		}
 	}
-	heads, err := s.mirror.CollectionMemberHeads(ctx, coldIDs, 4, false)
+	headLimit := 4
+	if countOnly {
+		headLimit = 0
+	}
+	var heads map[int64]catalog.CollectionMemberHead
+	var released map[int64]int
+	var err error
+	if countOnly && options.MemberPresenceOnly {
+		released, err = s.mirror.CollectionReleasedMemberPresence(ctx, coldIDs)
+	} else {
+		heads, err = s.mirror.CollectionMemberHeads(ctx, coldIDs, headLimit, false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -152,9 +188,17 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 	builds := make([]*memberSet, len(rows))
 	for i, row := range rows {
 		served[i] = heads[row.id].Keys
+		served[i] = served[i][:min(len(served[i]), collectionReadLimit(row.spec))]
 	}
 	if len(remaining) > 0 {
-		batch, members, err := s.servedMembersBatch(ctx, remaining, user)
+		var sections []core.MediaType
+		if typ != "" {
+			sections = make([]core.MediaType, len(remaining))
+			for i := range sections {
+				sections[i] = typ
+			}
+		}
+		batch, members, err := s.servedSectionMembersBatch(ctx, remaining, user, sections)
 		if err != nil {
 			return nil, err
 		}
@@ -163,7 +207,7 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 		}
 	}
 	var art map[core.RatingKey]core.Title
-	if !core.RequestedCollectionListOptions(ctx).CountOnly {
+	if !countOnly {
 		var artKeys []core.RatingKey
 		artSeen := make(map[core.RatingKey]bool)
 		for i, row := range rows {
@@ -189,10 +233,10 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 		keys := served[i]
 		col := s.collectionWithArt(ctx, row.withMembership(builds[i]), typ, keys, art)
 		if head, ok := heads[row.id]; ok {
-			col.ChildCount = head.Count
-			if col.RankedTop10 {
-				col.ChildCount = min(col.ChildCount, 10)
-			}
+			col.ChildCount = min(head.Count, collectionReadLimit(row.spec))
+		}
+		if present, ok := released[row.id]; ok {
+			col.ChildCount = present
 		}
 		out = append(out, col)
 	}
@@ -203,6 +247,19 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 // or membership beyond the mirror release check.
 func (s *Service) plainPersistedMembers(row *specRow) bool {
 	return !row.lastBuilt.IsZero() && row.buildHash != "" && plainCollectionSpec(row.spec)
+}
+
+// persistedNativeMembers reports whether serving a collection reads only its
+// stored membership and native titles, so several collections can share those
+// reads. Limits, rotation, order and release mode are applied to each one
+// afterwards.
+func persistedNativeMembers(row *specRow) bool {
+	if row.lastBuilt.IsZero() || row.buildHash == "" || row.spec.Refresh == RefreshLive || rowNeedsPluginServing(row.spec) {
+		return false
+	}
+	_, dynamic := etherSource(row.spec)
+	_, facet := localFacetSpec(row.spec)
+	return !dynamic && !facet
 }
 
 func rowNeedsPluginServing(sp core.CollectionSpec) bool {
@@ -242,10 +299,26 @@ func (s *Service) plainMemberViewer(user *core.User) bool {
 // servedMembersBatch shares catalogue and watch-state reads across a batch
 // while applying each collection's own rules and ordering.
 func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user *core.User) ([][]core.RatingKey, []*memberSet, error) {
-	if err := s.preloadMembers(ctx, rows); err != nil {
+	return s.servedSectionMembersBatch(ctx, rows, user, nil)
+}
+
+// servedSectionMembersBatch is servedMembersBatch for callers that keep only
+// one section of each row's served members: sections[i], when set, is the
+// type the caller passes row i's members through sectionKeysFor. A mixed
+// collection seen from the Movies or TV tab drops its other members before
+// their titles are hydrated, so a Shows listing never reads the plugin items
+// or movies it would discard. The served keys are the same as sectioning
+// afterwards; sectionFirst says when that holds.
+func (s *Service) servedSectionMembersBatch(ctx context.Context, rows []*specRow, user *core.User, sections []core.MediaType) ([][]core.RatingKey, []*memberSet, error) {
+	sectionSets, fullRows, err := s.sectionMemberSets(ctx, rows, sections)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collections: complete list: %w", err)
+	}
+	if err := s.preloadMembers(ctx, fullRows); err != nil {
 		return nil, nil, err
 	}
 	members := make([]*memberSet, len(rows))
+	serving := make([]*memberSet, len(rows))
 	served := make([][]core.RatingKey, len(rows))
 	dynamic := make([]bool, len(rows))
 	var all [2][]core.RatingKey
@@ -260,11 +333,32 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 			served[i], members[i], dynamic[i] = keys, ms, true
 			continue
 		}
-		ms, err := s.membersFor(ctx, row, true)
+		first := i < len(sections) && sectionFirst(row.spec, sections[i])
+		var ms *memberSet
+		var err error
+		switch {
+		case sectionSets != nil && sectionSets[i] != nil:
+			ms = sectionSets[i]
+		case first:
+			// Only plugin members carry item tokens, and a Movies or TV
+			// section keeps none of them: resolving the tokens would read
+			// every plugin member only to discard it.
+			ms, err = s.membersForRaw(ctx, row, true)
+		default:
+			ms, err = s.membersFor(ctx, row, true)
+		}
+		if errors.Is(err, errNotBuilt) {
+			dynamic[i] = true // There is no published membership to include yet.
+			continue
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("collections: complete list: %w", err)
 		}
 		members[i] = ms
+		if first {
+			ms = ms.servingOnly(sectionKeys(ms.keys, sections[i]))
+		}
+		serving[i] = ms
 		if includesFuture(row.spec) {
 			groups[i] = 1
 		}
@@ -293,7 +387,13 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 	state := s.stateDep()
 	if user != nil && state != nil {
 		seen := make(map[core.RatingKey]bool)
-		for _, ms := range members {
+		for i, ms := range members {
+			if serving[i] != nil {
+				ms = serving[i]
+			}
+			if ms == nil {
+				continue
+			}
 			pr := ms.personalRules()
 			if len(pr.include)+len(pr.exclude) == 0 {
 				continue
@@ -315,19 +415,40 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		}
 	}
 	for i, row := range rows {
-		if dynamic[i] || len(members[i].keys) == 0 {
+		if dynamic[i] || len(serving[i].keys) == 0 {
 			continue
 		}
 		if statusErr != nil {
-			pr := members[i].personalRules()
+			pr := serving[i].personalRules()
 			if len(pr.include)+len(pr.exclude) > 0 {
 				continue
 			}
 		}
-		keys := s.serveMembersWithStatuses(ctx, row, user, members[i], snapshots[groups[i]], statuses, true)
+		keys := s.serveMembersWithStatuses(ctx, row, user, serving[i], snapshots[groups[i]], statuses, true)
 		served[i] = keys
 	}
 	return served, members, nil
+}
+
+// sectionFirst reports whether serving a mixed collection's section members
+// gives the same keys as serving every member and sectioning the result.
+// Release, visibility and personal-rule filters judge each member alone, so
+// they commute with the section; a member limit, a rotation window and the
+// personal taste order all depend on the members around a key, so those
+// collections are still served whole.
+func sectionFirst(sp core.CollectionSpec, section core.MediaType) bool {
+	return sp.MediaType == MediaMixed && (section == core.TypeMovie || section == core.TypeShow) &&
+		sp.Limit <= 0 && sp.Sort != "personal" && !rotatingCollection(sp)
+}
+
+// servingOnly is ms restricted to keys for one serve. It shares the build's
+// identity and rules but never enters the member cache.
+func (ms *memberSet) servingOnly(keys []core.RatingKey) *memberSet {
+	if len(keys) == len(ms.keys) {
+		return ms
+	}
+	return &memberSet{keys: keys, personal: ms.personal, personalX: ms.personalX, unshared: ms.unshared, spec: ms.spec,
+		builtAt: ms.builtAt, changedAt: ms.changedAt, hash: ms.hash, loadedAt: ms.loadedAt, partialBuild: ms.partialBuild}
 }
 
 // preloadMembers fills cold persisted membership in one batch. Live and
@@ -375,17 +496,25 @@ func (s *Service) listCompleteUntil(ctx context.Context, user *core.User, typ co
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].builtin && !rows[j].builtin })
 	out := make([]core.Collection, 0)
-	for _, row := range rows {
-		if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
-			continue
-		}
-		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+	if accept == nil {
+		out, err = s.completeOwnedHeaders(ctx, rows, user, typ)
 		if err != nil {
-			return nil, fmt.Errorf("collections: complete list: %w", err)
+			return nil, err
 		}
-		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
-			c := s.collectionFor(ctx, row.withMembership(ms), user, typ, keys)
-			if accept != nil {
+	} else {
+		for _, row := range rows {
+			if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
+				continue
+			}
+			keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+			if errors.Is(err, errNotBuilt) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("collections: complete list: %w", err)
+			}
+			if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
+				c := s.collectionFor(ctx, row.withMembership(ms), user, typ, keys)
 				yes, e := accept(c)
 				if e != nil {
 					return nil, e
@@ -393,8 +522,6 @@ func (s *Service) listCompleteUntil(ctx context.Context, user *core.User, typ co
 				if yes {
 					return []core.Collection{c}, nil
 				}
-			} else {
-				out = append(out, c)
 			}
 		}
 	}

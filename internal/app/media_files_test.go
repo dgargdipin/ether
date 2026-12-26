@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -124,7 +126,28 @@ func TestMediaFileExplorerProtectsReadsAndClearsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	w := call("GET", "/?files=1", "")
+	const snapshotPath = "/?files=1"
+	w := call(http.MethodGet, snapshotPath, "")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("cold file snapshot: %d %s", w.Code, w.Body)
+	}
+	a.cacheSnapshots.mu.Lock()
+	done := a.cacheSnapshots.withFiles.refreshDone
+	a.cacheSnapshots.mu.Unlock()
+	// The refresh may have finished before we read its channel.
+	if done != nil {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatalf("waiting for file snapshot: %v", ctx.Err())
+		}
+	}
+	w = call(http.MethodGet, snapshotPath, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("ready file snapshot: %d %s", w.Code, w.Body)
+	}
 	var snap struct {
 		Used, ProtectedBytes int64
 		Files                []struct {
@@ -140,11 +163,16 @@ func TestMediaFileExplorerProtectsReadsAndClearsFile(t *testing.T) {
 		t.Fatalf("unexpected snapshot %+v", snap)
 	}
 	body := `{"libraryKey":"test-games","ref":"` + string(ref) + `"}`
-	if w := call("POST", "/clear-file", body); w.Code != 409 || !strings.Contains(w.Body.String(), `"code":"cache_file_in_use"`) {
+	if w := call(http.MethodPost, "/clear-file", body); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"cache_file_in_use"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	r.Close()
-	if w := call("POST", "/clear-file", body); w.Code != 200 || !strings.Contains(w.Body.String(), `"freedBytes":4`) {
+	if data, err := io.ReadAll(r); err != nil || string(data) != "data" {
+		t.Fatalf("read protected file: got %q, err %v", data, err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(http.MethodPost, "/clear-file", body); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"freedBytes":4`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if _, ok := ns.LookupKey("test/game.iso"); ok {

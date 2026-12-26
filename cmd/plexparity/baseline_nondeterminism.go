@@ -1,9 +1,15 @@
 package main
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"strconv"
+
+	protocol "github.com/braedonsaunders/ether/internal/conform/plex"
 )
 
 // These exact full-response pairs were independently observed in self-runs
@@ -37,9 +43,40 @@ func baselineNondeterministic(a, b capture) (bool, error) {
 			continue
 		}
 		x, y := signature(a.response), signature(b.response)
-		if ((x == e.First && y == e.Second) || (x == e.Second && y == e.First)) && approvedHeaders(a, b) {
+		if ((x == e.First && y == e.Second) || (x == e.Second && y == e.First)) && sameHeadersButLength(a, b) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+type responseSignature struct {
+	Status      int    `json:"status"`
+	ContentType string `json:"content_type"`
+	SHA256      string `json:"sha256"`
+}
+
+func signature(r protocol.Response) responseSignature {
+	sum := sha256.Sum256(r.Body)
+	return responseSignature{r.Status, r.Headers.Get("Content-Type"), hex.EncodeToString(sum[:])}
+}
+
+// A swapped body can also change Content-Length. All other normalized headers
+// must match, and both lengths must describe their body.
+func sameHeadersButLength(a, b capture) bool {
+	x, y := normalizeHeaders(a.response.Headers), normalizeHeaders(b.response.Headers)
+	for _, item := range []struct {
+		h    map[string][]string
+		size int
+	}{{x, len(a.response.Body)}, {y, len(b.response.Body)}} {
+		for _, key := range []string{"Content-Length", "X-Plex-Content-Original-Length"} {
+			if values, ok := item.h[key]; ok {
+				if len(values) != 1 || values[0] != strconv.Itoa(item.size) {
+					return false
+				}
+				delete(item.h, key)
+			}
+		}
+	}
+	return reflect.DeepEqual(x, y)
 }

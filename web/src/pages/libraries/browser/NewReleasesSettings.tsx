@@ -3,6 +3,7 @@ import { Input, SettingsSection, Switch, toast } from "@braedonsaunders/appkit-u
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { MoreOptions } from "../../../components/ConfigSection";
+import { NumberInput } from "../../../components/fields";
 import { SaveBar, useDraft } from "../../../components/SaveBar";
 import { SettingsRow } from "../../../components/SettingsRow";
 import { t, tx } from "../../../i18n";
@@ -270,23 +271,18 @@ function PluginUsenetCheckBudget({
         "Maximum background checks each plugin may run per day (0 disables). Viewer playback never counts toward this limit.",
       )}
       control={
-        <Input
+        <NumberInput
           aria-label={t("Daily background Usenet checks per plugin")}
-          type="number"
-          inputMode="numeric"
           min={0}
           max={100000}
-          className="w-28 tabular-nums"
+          className="w-28"
           value={availability.pluginUsenetChecks ?? 20}
-          onChange={(e) => {
-            const raw = e.currentTarget.value.trim();
-            const value = raw === "" ? 0 : Number(raw);
-            if (!Number.isFinite(value)) return;
+          onChange={(value) =>
             onChange({
               ...availability,
               pluginUsenetChecks: Math.max(0, Math.min(100000, Math.round(value))),
-            });
-          }}
+            })
+          }
         />
       }
     />

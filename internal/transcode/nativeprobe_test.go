@@ -57,8 +57,16 @@ func TestProbeSourceMatchesRecordedFFprobe(t *testing.T) {
 					t.Fatalf("native container flags: offsets=%v optimized=%v wantoptimized%v", got.Has64bitOffsets, got.OptimizedForStreaming, optimized)
 				}
 			}
-			// ffprobe's recorded JSON has no offset-table/atom-order fields. The
-			// native-only facts are checked above, outside the shared-field diff.
+			// The recorded ffprobe JSON has no container byte map.
+			span := got.StartupMedia
+			if span.Start <= 0 || span.End <= span.Start || span.End > int64(len(data)) {
+				t.Fatalf("invalid native startup media bounds: %+v (file size %d)", span, len(data))
+			}
+			if got.Container == "mkv" && (span.End-span.Start < 4 ||
+				binary.BigEndian.Uint32(data[span.Start:span.Start+4]) != mkvCluster) {
+				t.Fatalf("native startup media does not begin at a Matroska Cluster: %+v", span)
+			}
+			got.StartupMedia = core.MediaByteSpan{}
 			got.Has64bitOffsets, got.OptimizedForStreaming = nil, nil
 			normalizeForNative(want, got)
 			// libavformat derives MP4 durations and bitrates from edit
@@ -534,24 +542,49 @@ func TestProbeSourceSkipsLargeUnneededMP4Boxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	padding := mkBox("free", make([]byte, nativeReadBudget))
 	var padded []byte
 	for _, box := range boxes {
 		if box.typ == "moov" {
-			padded = append(padded, mkBox("moov", mkBox("free", make([]byte, nativeReadBudget)), box.payload(data))...)
+			tracks, err := readBoxes(data, box.start+box.hdr, box.end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := bytes.Clone(box.payload(data))
+			// Inserting padding before mdat moves every chunk in this fixture.
+			for _, track := range tracks {
+				table, ok := path(data, track, "mdia", "minf", "stbl", "stco")
+				if !ok {
+					continue
+				}
+				base := box.start + box.hdr
+				for offset := table.start + table.hdr + 8 - base; offset < table.end-base; offset += 4 {
+					value := binary.BigEndian.Uint32(payload[offset:])
+					binary.BigEndian.PutUint32(payload[offset:], value+uint32(len(padding)))
+				}
+			}
+			padded = append(padded, mkBox("moov", padding, payload)...)
 		} else {
 			padded = append(padded, data[box.start:box.end]...)
 		}
 	}
+	// A trailing box must not count as media delivery.
+	padded = append(padded, mkBox("free", []byte("trailer"))...)
 	started := time.Now()
 	want, err := ProbeSource(t.Context(), bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want.StartupMedia != (core.MediaByteSpan{Start: 3056, End: 30665}) {
+		t.Fatalf("control startup media = %+v", want.StartupMedia)
 	}
 	got, err := ProbeHeader(t.Context(), bytes.NewReader(padded), int64(len(padded)), DefaultHeaderProbeBudget)
 	if err != nil {
 		t.Fatalf("probe of large moov: %v", err)
 	}
 	want.Size, want.BitrateKbps = got.Size, got.BitrateKbps
+	want.StartupMedia.Start += int64(len(padding))
+	want.StartupMedia.End += int64(len(padding))
 	wantJSON, _ := json.Marshal(want)
 	gotJSON, _ := json.Marshal(got)
 	if !bytes.Equal(wantJSON, gotJSON) {

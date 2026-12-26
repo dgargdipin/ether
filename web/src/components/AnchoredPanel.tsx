@@ -6,6 +6,7 @@ export function useAnchoredPanel(
   open: boolean,
   preferredWidth: number,
   preferredHeight: number,
+  align: "start" | "end" = "start",
 ): CSSProperties | undefined {
   const [style, setStyle] = useState<CSSProperties>();
   useLayoutEffect(() => {
@@ -19,9 +20,10 @@ export function useAnchoredPanel(
       const below = window.innerHeight - rect.bottom - gap - edge;
       const above = rect.top - gap - edge;
       const flip = below < preferredHeight && above > below;
+      const left = align === "end" ? rect.right - width : rect.left;
       setStyle({
         position: "fixed",
-        left: Math.max(edge, Math.min(rect.left, window.innerWidth - width - edge)),
+        left: Math.max(edge, Math.min(left, window.innerWidth - width - edge)),
         width,
         ...(flip ? { bottom: window.innerHeight - rect.top + gap } : { top: rect.bottom + gap }),
         maxHeight: Math.max(0, Math.min(preferredHeight, flip ? above : below)),
@@ -34,6 +36,6 @@ export function useAnchoredPanel(
       window.removeEventListener("scroll", update, true);
       window.removeEventListener("resize", update);
     };
-  }, [anchor, open, preferredWidth, preferredHeight]);
+  }, [anchor, open, preferredWidth, preferredHeight, align]);
   return open ? style : undefined;
 }

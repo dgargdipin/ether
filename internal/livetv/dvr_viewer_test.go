@@ -3,7 +3,7 @@ package livetv
 import (
 	"context"
 	"errors"
-	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,10 +16,18 @@ type dvrTestUsers []core.User
 
 func (u dvrTestUsers) Users(context.Context) ([]core.User, error) { return u, nil }
 
+func testDVRViewerService(t *testing.T, o Options) *Service {
+	t.Helper()
+	// Register directory cleanup before testService registers shutdown.
+	// The DVR worker reads these settings until Service.Close drains it.
+	dir := t.TempDir()
+	o.DVR = func() DVRSettings { return DVRSettings{Dir: dir} }
+	return testService(t, o)
+}
+
 func TestDVRViewerAccessFollowsTheOwnersSwitch(t *testing.T) {
 	owner := &core.User{ID: 1, IsOwner: true}
-	s := testService(t, Options{
-		DVR:       func() DVRSettings { return DVRSettings{Dir: t.TempDir()} },
+	s := testDVRViewerService(t, Options{
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
 	})
 	ctx := t.Context()
@@ -57,8 +65,7 @@ func TestDVRViewerAccessFollowsTheOwnersSwitch(t *testing.T) {
 
 func TestDVRViewerSeesAndChangesOnlyTheirOwn(t *testing.T) {
 	owner := &core.User{ID: 1, IsOwner: true}
-	s := testService(t, Options{
-		DVR:       func() DVRSettings { return DVRSettings{Dir: t.TempDir()} },
+	s := testDVRViewerService(t, Options{
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
 	})
 	ctx := t.Context()
@@ -110,13 +117,59 @@ func TestDVRViewerSeesAndChangesOnlyTheirOwn(t *testing.T) {
 	if err := s.DVRDeleteRule(ctx, alice, rule.ID); err != nil {
 		t.Fatalf("alice deleted her rule: %v", err)
 	}
+	if err := s.DVRDeleteRule(ctx, alice, rule.ID); err != nil {
+		t.Fatalf("alice retries deleting her rule: %v", err)
+	}
+	if err := s.DVRDeleteRule(ctx, bob, rule.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("bob deleting alice's removed rule: %v", err)
+	}
+	if _, err := s.DVRCancelJob(ctx, alice, job.ID); err != nil {
+		t.Fatalf("alice retries cancelling her recording: %v", err)
+	}
+}
+
+func TestDVRCreateSeriesReturnsPersistedSelectedAiring(t *testing.T) {
+	owner := &core.User{ID: 1, IsOwner: true}
+	s := testDVRViewerService(t, Options{
+		Now:       func() time.Time { return guideTestNow },
+		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
+	})
+	ctx := t.Context()
+	guide := xmltvFixture(4, "news=News")
+	index := strings.Index(guide, guideTestNow.Add(time.Hour).Format("20060102150405 -0700")+`" stop=`)
+	if index < 0 {
+		t.Fatal("missing selected airing in guide fixture")
+	}
+	guide = guide[:index] + strings.ReplaceAll(guide[index:], "</title>", `</title><episode-num system="xmltv_ns">0.0.</episode-num>`)
+	if _, err := s.ImportSource(ctx, Source{ID: "src", Name: "IPTV", Playlist: m3uFixture("news=News"), Guide: guide}); err != nil {
+		t.Fatal(err)
+	}
+	programmes, err := (dvrGuide{s: s}).DVRGuide(ctx, owner.ID, guideTestNow.Add(time.Hour), guideTestNow.Add(3*time.Hour))
+	if err != nil || len(programmes) != 2 {
+		t.Fatalf("guide: %+v, %v", programmes, err)
+	}
+	p := programmes[0]
+	rule, job, outcome, err := s.DVRCreateSeriesForAiring(ctx, owner, p.ID)
+	if err != nil || job.ID == "" || job.RuleID != rule.ID || job.Programme.ID != p.ID || job.Status != dvr.JobScheduled || outcome != "" {
+		t.Fatalf("selected airing: %+v %+v %q %v", rule, job, outcome, err)
+	}
+	saved, err := s.recorder.store.Job(ctx, job.ID)
+	if err != nil || saved.Status != job.Status || saved.RuleID != rule.ID {
+		t.Fatalf("persisted job: %+v %v", saved, err)
+	}
+	if err := s.recorder.store.SaveRecording(ctx, &dvr.Recording{UserID: owner.ID, JobID: job.ID, RuleID: rule.ID, Programme: p, SizeBytes: 1, Status: dvr.JobCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	_, omitted, outcome, err := s.DVRCreateSeriesForAiring(ctx, owner, programmes[1].ID)
+	if err != nil || omitted.ID != "" || outcome != "already_recorded" {
+		t.Fatalf("repeat already recorded: %+v %q %v", omitted, outcome, err)
+	}
 }
 
 func TestDVROwnerSeesAndManagesAllViewerRecordings(t *testing.T) {
 	owner := &core.User{ID: 1, IsOwner: true}
 	alice := &core.User{ID: 2}
-	s := testService(t, Options{
-		DVR:       func() DVRSettings { return DVRSettings{Dir: t.TempDir()} },
+	s := testDVRViewerService(t, Options{
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
 		Users:     dvrTestUsers{*owner, *alice},
 	})
@@ -175,9 +228,8 @@ func TestDVROwnerSeesAndManagesAllViewerRecordings(t *testing.T) {
 func TestDVRGuideSkipsRevokedViewer(t *testing.T) {
 	owner := &core.User{ID: 1, IsOwner: true}
 	alice := &core.User{ID: 2}
-	s := testService(t, Options{
+	s := testDVRViewerService(t, Options{
 		Now:       func() time.Time { return guideTestNow },
-		DVR:       func() DVRSettings { return DVRSettings{Dir: t.TempDir()} },
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
 		Users:     dvrTestUsers{*owner, *alice},
 	})
@@ -206,8 +258,7 @@ func TestDVRYieldRequiresAProviderHold(t *testing.T) {
 	owner := &core.User{ID: 1, IsOwner: true}
 	alice := &core.User{ID: 2}
 	bob := &core.User{ID: 3}
-	s := testService(t, Options{
-		DVR:       func() DVRSettings { return DVRSettings{Dir: dvrScratchDir(t)} },
+	s := testDVRViewerService(t, Options{
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil },
 	})
 	ctx := t.Context()
@@ -245,16 +296,4 @@ func TestDVRYieldRequiresAProviderHold(t *testing.T) {
 	if !stillOpen {
 		t.Fatal("recording without a provider hold was stopped")
 	}
-}
-
-// dvrScratchDir is removed best-effort: on Windows a stopped recorder can
-// still hold a handle briefly, which made t.TempDir's cleanup fail the test.
-func dvrScratchDir(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "ether-dvr-yield-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
 }

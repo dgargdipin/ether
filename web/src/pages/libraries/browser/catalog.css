@@ -306,6 +306,7 @@
   padding: 68px 28px 28px;
 }
 .catalog-detail-heading h2 {
+  color: #fff;
   font-size: 27px;
   font-weight: 650;
   line-height: 1.15;
@@ -802,7 +803,10 @@ button.catalog-next:hover {
   padding: 11px 4px;
   text-align: left;
 }
-.catalog-episode-row:hover .catalog-episode-title {
+.catalog-episode-row[aria-current] {
+  background: var(--color-elevated);
+}
+.catalog-episode-row:is(:hover, [aria-current]) .catalog-episode-title {
   color: var(--color-primary);
 }
 .catalog-episode-num {
@@ -1177,6 +1181,7 @@ button.catalog-next:hover {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 .catalog-sources > header {
   display: flex;
@@ -1215,6 +1220,7 @@ button.catalog-next:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--color-border);
@@ -1253,8 +1259,43 @@ button.catalog-next:hover {
   .catalog-glance {
     grid-template-columns: 1fr 1fr;
   }
+  .catalog-glance > button {
+    grid-column: 1 / -1;
+    min-height: 40px;
+  }
   .catalog-next-count {
     display: none;
+  }
+  .catalog-detail-heading {
+    gap: 16px;
+    padding: 36px 16px 20px;
+  }
+  .catalog-detail-heading > div {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .catalog-detail-heading h2 {
+    font-size: 22px;
+  }
+  .catalog-detail-body {
+    padding: 18px 16px;
+  }
+  .catalog-detail-facts {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .catalog-detail-footer {
+    flex-wrap: wrap;
+  }
+  .catalog-episode-detail {
+    padding: 2px 0 16px;
+  }
+  .catalog-agenda-day {
+    margin-left: 16px;
+    padding-left: 18px;
+  }
+  .catalog-agenda-date {
+    margin-left: -39px;
   }
 }
 
@@ -1535,6 +1576,45 @@ button.catalog-next:hover {
     order: 3;
     flex-basis: calc(100% - 82px);
   }
+  .catalog-unified-search > input {
+    height: 40px;
+  }
+  .catalog-unified-search .catalog-search-action {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .catalog-view-toggle button {
+    width: 40px;
+    height: 40px;
+  }
+  .catalog-query-chip button {
+    min-height: 40px;
+  }
+  .catalog-query-chip > button:last-child {
+    min-width: 36px;
+  }
+  .catalog-filter-categories button,
+  .catalog-value-suggestions button,
+  .catalog-toggle button,
+  .catalog-link,
+  .catalog-detail-footer a {
+    min-height: 40px;
+  }
+  .catalog-toggle {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+  .catalog-sources-actions {
+    flex-wrap: wrap;
+    margin-inline-start: 0;
+  }
+  .catalog-sources-actions > button {
+    min-height: 2.5rem;
+  }
+  .catalog-cal-summary {
+    flex-wrap: wrap;
+  }
   .catalog-query-controls > span:has(> .catalog-narrow-action) {
     order: 4;
   }
@@ -1547,6 +1627,44 @@ button.catalog-next:hover {
   .catalog-results {
     padding: 10px 16px 24px;
   }
+  .catalog-query-compact .catalog-query-search {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .catalog-query-compact .catalog-unified-search {
+    order: 0;
+    flex: 1 1 0%;
+    min-width: 0;
+  }
+  .catalog-query-compact .catalog-query-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .catalog-query-compact .catalog-query-controls > span:has(> .catalog-narrow-action) {
+    order: 0;
+  }
+  .catalog-query-compact .catalog-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 0;
+  }
+  .catalog-title-copy h4 {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-height: 32rem) {
+  .catalog-detail-heading {
+    padding-top: 20px;
+    padding-bottom: 16px;
+  }
 }
 
 .catalog-results-head p.catalog-search-working {
@@ -1556,4 +1674,47 @@ button.catalog-next:hover {
   min-height: 32px;
   font-size: 15px;
   color: var(--color-fg);
+}
+
+.catalog-title-inspector > header h2 {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.catalog-title-inspector > header > div:last-child {
+  max-width: 75%;
+  flex-shrink: 1;
+}
+
+.catalog-title-inspector > header > div:last-child > div {
+  min-width: 0;
+}
+
+.catalog-title-inspector > header button {
+  height: auto;
+  white-space: normal;
+}
+
+.catalog-title-actions {
+  max-height: calc(100dvh - 9rem);
+  max-width: calc(100vw - 2rem);
+  overflow-y: auto;
+}
+
+.catalog-title-actions :is(button, a) {
+  height: auto;
+  min-height: 1.75rem;
+  padding-block: 0.375rem;
+  white-space: normal;
+  text-align: start;
+}
+
+.catalog-title-actions :is(button, a) svg {
+  flex-shrink: 0;
+}
+
+@media (max-width: 47.99rem), (max-height: 32rem) {
+  .catalog-title-actions :is(button, a) {
+    min-height: 2.5rem;
+  }
 }

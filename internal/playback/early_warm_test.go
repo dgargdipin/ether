@@ -20,6 +20,7 @@ type warmProbeEngine struct {
 	*fakeEngine
 	mu            sync.Mutex
 	probeOpens    []string
+	origins       []string
 	prefetchReads atomic.Int64
 }
 
@@ -33,7 +34,17 @@ func (e *warmProbeEngine) OpenForProbe(ctx context.Context, id string, nzb []byt
 	if r == nil || string(nzb) != "nzb-"+id {
 		return nil, fmt.Errorf("unknown release %s", id)
 	}
-	return &prefetchLaneSource{fakeSource: &fakeSource{rel: r}, lane: &e.prefetchReads}, nil
+	return &prefetchLaneSource{
+		fakeSource: &fakeSource{rel: r},
+		lane:       &e.prefetchReads,
+		onRead: func(rctx context.Context) {
+			if c := core.SourceReadOrigin(rctx).Component; c != "" {
+				e.mu.Lock()
+				e.origins = append(e.origins, c)
+				e.mu.Unlock()
+			}
+		},
+	}, nil
 }
 
 func (e *warmProbeEngine) probeOpened() []string {
@@ -42,13 +53,23 @@ func (e *warmProbeEngine) probeOpened() []string {
 	return slices.Clone(e.probeOpens)
 }
 
-type prefetchLaneSource struct {
-	*fakeSource
-	lane *atomic.Int64
+func (e *warmProbeEngine) readOrigins() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.origins)
 }
 
-func (s *prefetchLaneSource) ReadAtPrefetchContext(_ context.Context, p []byte, off int64) (int, error) {
+type prefetchLaneSource struct {
+	*fakeSource
+	lane   *atomic.Int64
+	onRead func(context.Context)
+}
+
+func (s *prefetchLaneSource) ReadAtPrefetchContext(ctx context.Context, p []byte, off int64) (int, error) {
 	s.lane.Add(1)
+	if s.onRead != nil {
+		s.onRead(ctx)
+	}
 	return s.fakeSource.ReadAt(p, off)
 }
 
@@ -295,6 +316,111 @@ func TestEarlyWarmChoosesSameReleaseAsWithout(t *testing.T) {
 	}
 }
 
+func TestEarlyWarmCapturesAndAdoptsMKVCuesIndex(t *testing.T) {
+	raw, want := indexedMKV()
+	rel := mkv("indexed", int64(len(raw)), time.Minute)
+	rel.Content = raw
+	var probeEngine *warmProbeEngine
+	h := newHarness(t, []*fakeRelease{rel}, []string{"indexed"}, func(h *harness, _ *Options) {
+		probeEngine = &warmProbeEngine{fakeEngine: h.engine}
+		h.testEngine = probeEngine
+		h.nativeProbe = func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+			return nativeInfo(src), nil
+		}
+	})
+	logs := &logRecorder{}
+	h.m.log = slog.New(logs)
+	resolver := &healthHookResolver{fakeResolver: h.resolver}
+	resolver.beforeVerdict = func(ctx context.Context, id string) {
+		w := earlyWarmsFrom(ctx)
+		if w == nil {
+			t.Fatal("no early warm-up controller")
+		}
+		w.mu.Lock()
+		ew := w.byID[id]
+		w.mu.Unlock()
+		if ew == nil {
+			t.Fatalf("no early warm-up for %s", id)
+		}
+		select {
+		case <-ew.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("early probe did not finish")
+		}
+		select {
+		case <-ew.indexDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("early keyframe index did not finish")
+		}
+	}
+	h.m.deps.Resolver = resolver
+	ps := h.prepare(owner, movieKey, "early-index")
+	if ps.Info.KeyframesSource != core.KeyframeIndexMKVCues {
+		t.Fatalf("KeyframesSource = %q, want %q", ps.Info.KeyframesSource, core.KeyframeIndexMKVCues)
+	}
+	if len(ps.Info.Keyframes) != len(want) {
+		t.Fatalf("Keyframes = %+v, want %+v", ps.Info.Keyframes, want)
+	}
+	for i := range want {
+		if ps.Info.Keyframes[i].Offset != want[i].Offset || ps.Info.Keyframes[i].Time != want[i].Time {
+			t.Fatalf("keyframe %d = %+v, want %+v", i, ps.Info.Keyframes[i], want[i])
+		}
+	}
+	g := h.m.lookup(ps.ID).current()
+	select {
+	case <-g.indexReady:
+	default:
+		t.Fatal("generation indexReady was not already closed after adopting early index")
+	}
+	g.fills.Wait()
+	if !slices.Contains(probeEngine.readOrigins(), "playback.early_index") {
+		t.Fatalf("early index did not read with origin playback.early_index: %v", probeEngine.readOrigins())
+	}
+	if !logs.has(slog.LevelDebug, "early container keyframe index", map[string]string{
+		"release_ref": logredact.Fingerprint("indexed"),
+		"source":      string(core.KeyframeIndexMKVCues),
+	}) {
+		t.Fatal("early keyframe index completion not logged")
+	}
+	if logs.has(slog.LevelDebug, "container keyframe index loaded", nil) {
+		t.Fatal("startIndexFill ran despite early-warmed keyframe index adoption")
+	}
+}
+
+func TestEarlyWarmIndexPointsGuardsInFlightAndIdentity(t *testing.T) {
+	inFlight := &earlyWarm{indexDone: make(chan struct{})}
+	readyDone := make(chan struct{})
+	close(readyDone)
+	ready := &earlyWarm{
+		indexDone:    readyDone,
+		size:         4096,
+		name:         "Movie.mkv",
+		points:       []IndexPoint{{Offset: 100, Time: 0}, {Offset: 2000, Time: 3 * time.Second}},
+		pointsSource: core.KeyframeIndexMKVCues,
+	}
+	w := &earlyWarms{byID: map[string]*earlyWarm{"inflight": inFlight, "ready": ready}}
+	if pts, src := w.indexPoints("inflight", 4096, "Movie.mkv"); len(pts) != 0 || src != "" {
+		t.Fatalf("in-flight index returned (%+v, %q), want empty", pts, src)
+	}
+	if pts, src := w.indexPoints("ready", 9999, "Movie.mkv"); len(pts) != 0 || src != "" {
+		t.Fatalf("size-mismatched index returned (%+v, %q), want empty", pts, src)
+	}
+	if pts, src := w.indexPoints("ready", 4096, "Other.mkv"); len(pts) != 0 || src != "" {
+		t.Fatalf("name-mismatched index returned (%+v, %q), want empty", pts, src)
+	}
+	pts, src := w.indexPoints("ready", 4096, "Movie.mkv")
+	if src != core.KeyframeIndexMKVCues || len(pts) != 2 || pts[1].Offset != 2000 {
+		t.Fatalf("matching index returned (%+v, %q)", pts, src)
+	}
+	if ready.used {
+		t.Fatal("indexPoints mutated ew.used")
+	}
+	pts[0].Offset = 9999
+	if ready.points[0].Offset != 100 {
+		t.Fatal("indexPoints aliased internal slice")
+	}
+}
+
 func TestEarlyOpeningPrefetchRunsOnceOnBackgroundLane(t *testing.T) {
 	h := newHarness(t, nil, nil)
 	var reads atomic.Int64
@@ -309,6 +435,29 @@ func TestEarlyOpeningPrefetchRunsOnceOnBackgroundLane(t *testing.T) {
 	w.prefetchOpening(t.Context(), &earlyWarm{}, src, info)
 	if got := reads.Load(); got != 1 {
 		t.Fatalf("prefetch calls = %d, want one", got)
+	}
+}
+
+func TestShouldWarmOpeningAcrossFrontends(t *testing.T) {
+	explicit := core.WithExplicitPlay(context.Background())
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		caps core.ClientCaps
+		want bool
+	}{
+		{name: "vela explicit", ctx: explicit, caps: core.ClientCaps{Protocol: "vela"}, want: true},
+		{name: "plex explicit", ctx: explicit, caps: core.ClientCaps{Protocol: "plex"}, want: true},
+		{name: "jellyfin explicit", ctx: explicit, caps: core.ClientCaps{Protocol: "jellyfin"}, want: true},
+		{name: "not explicit", ctx: context.Background(), caps: core.ClientCaps{Protocol: "plex"}, want: false},
+		{name: "download", ctx: explicit, caps: core.ClientCaps{Protocol: "plex", Download: true}, want: false},
+		{name: "original download", ctx: explicit, caps: core.ClientCaps{Protocol: "vela", OriginalDownload: true}, want: false},
+		{name: "broadcast", ctx: explicit, caps: core.ClientCaps{Protocol: "plex", BroadcastBitrateKbps: 8000}, want: false},
+		{name: "disc navigation", ctx: core.WithDiscNavigation(explicit), caps: core.ClientCaps{Protocol: "vela"}, want: false},
+	} {
+		if got := shouldWarmOpening(tc.ctx, tc.caps); got != tc.want {
+			t.Errorf("%s: shouldWarmOpening = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

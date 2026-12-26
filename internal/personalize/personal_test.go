@@ -19,7 +19,7 @@ func TestPersonalPicksRespectViewerSafety(t *testing.T) {
 		o.NotInterested = func(context.Context, *core.User) ([]NotInterestedSignal, error) {
 			return []NotInterestedSignal{{Key: titles[3].Key}}, nil
 		}
-		o.Allowed = func(_ *core.User, t *core.Title) bool {
+		o.Allowed = func(_ context.Context, _ *core.User, t *core.Title) bool {
 			for _, g := range t.Genres {
 				if g == "Horror" {
 					return false

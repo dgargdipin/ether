@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -203,10 +204,15 @@ func TestLateDuplicateReplyPublishedOnce(t *testing.T) {
 func TestLiveRegisteredAfterCopySentPublishedOnce(t *testing.T) {
 	publishedOnce(t, func(t *testing.T, f *tailLaneFetcher, e *Engine, rel *release, pf *postedFile) (ahead, live <-chan segResult) {
 		paused, resume := make(chan struct{}), make(chan struct{})
+		// The live read goes back to wait on the read-ahead copy (for the
+		// fixture's zero hedge delay) before fetching its own: pause once.
+		var once sync.Once
 		e.testHook = func(at hookPoint, p core.Priority) {
 			if at == hookAfterHedge {
-				close(paused)
-				<-resume
+				once.Do(func() {
+					close(paused)
+					<-resume
+				})
 			}
 		}
 		live = fetchLane(e, rel, pf, core.PriorityLive)
@@ -253,9 +259,9 @@ func publishedOnce(t *testing.T, start func(*testing.T, *tailLaneFetcher, *Engin
 			}
 			gotCause(t, f, "the losing")
 			f.open(second) // its late reply arrives
-			if err := e.Close(); err != nil {
-				t.Fatal(err)
-			}
+			// Drain both flights, including their disk writes. Close also
+			// empties the local hot buffer, which we still need to inspect.
+			e.wg.Wait()
 			if n := cache.puts.Load(); n != 1 {
 				t.Fatalf("disk cache written %d times, want once", n)
 			}
@@ -369,10 +375,13 @@ func TestReaderFindsArticleWhileItIsWritten(t *testing.T) {
 	f, cache, e, rel, pf := tailFixture(t)
 	cache.writing, cache.written = make(chan struct{}, 2), make(chan struct{})
 	paused, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	e.testHook = func(at hookPoint, p core.Priority) {
 		if at == hookAfterHedge {
-			close(paused)
-			<-resume
+			once.Do(func() {
+				close(paused)
+				<-resume
+			})
 		}
 	}
 	reader := fetchLane(e, rel, pf, core.PriorityLive)
@@ -680,20 +689,22 @@ func TestPersistingReleasedAfterPutPanic(t *testing.T) {
 	}
 }
 
-// With the gate closed nothing is kept for readers beyond the hot buffer: a
-// reader that paused before registering, while the only flight published and
-// is writing, fetches again after the hot buffer dropped the article, as the
-// base does (two BODYs, two writes).
-func TestUnraisedReaderFetchesAfterEviction(t *testing.T) {
+// With the gate closed, a reader that paused before registering, while the
+// only flight published and is writing, still takes the article being
+// written after the hot buffer dropped it: one BODY, one write.
+func TestUnraisedReaderTakesArticleBeingWrittenAfterEviction(t *testing.T) {
 	f, cache, e, rel, pf := tailFixtureGate(t, false)
 	cache.writing, cache.written = make(chan struct{}, 2), make(chan struct{})
 	written := sync.OnceFunc(func() { close(cache.written) })
 	t.Cleanup(written)
 	paused, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	e.testHook = func(at hookPoint, p core.Priority) {
 		if at == hookAfterHedge {
-			close(paused)
-			<-resume
+			once.Do(func() {
+				close(paused)
+				<-resume
+			})
 		}
 	}
 	reader := fetchLane(e, rel, pf, core.PriorityLive)
@@ -701,19 +712,24 @@ func TestUnraisedReaderFetchesAfterEviction(t *testing.T) {
 	ahead := fetchLane(e, rel, pf, core.PriorityReadahead)
 	waitLane(t, f.started, core.PriorityReadahead)
 	f.open(core.PriorityReadahead)
-	gotSeg(t, ahead, "read-ahead")
+	won := gotSeg(t, ahead, "read-ahead")
 	<-cache.writing
 	e.hot.dropRelease(rel.digest)
-	f.open(core.PriorityLive)
 	close(resume)
-	waitLane(t, f.started, core.PriorityLive)
-	gotSeg(t, reader, "reader")
+	if got := gotSeg(t, reader, "reader"); got.data == nil || !bytes.Equal(got.data, won.data) {
+		t.Fatal("the reader was not given the article being written")
+	}
 	written()
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n := cache.puts.Load(); n != 2 {
-		t.Fatalf("disk cache written %d times, want twice as the base", n)
+	select {
+	case <-f.started:
+		t.Fatal("the reader sent a second BODY")
+	default:
+	}
+	if n := cache.puts.Load(); n != 1 {
+		t.Fatalf("disk cache written %d times, want once", n)
 	}
 }
 
@@ -739,11 +755,12 @@ func holdReadAheadSlots(t *testing.T, e *Engine) (*deliveryMeter, *[]func()) {
 }
 
 // A live copy alone publishes and is written; the hot buffer drops it during
-// the write, and only then does a read-ahead copy register and get a slot
-// past the share. It takes the article being written: no BODY, one write.
-func TestLoneLiveCopyFoundByLaterRaisedGrant(t *testing.T) {
+// the write, and only then does a read-ahead copy ask for it, with every
+// read-ahead slot taken. It takes the article being written at once, without
+// waiting for a slot: no BODY, one write.
+func TestLoneLiveCopyTakenWhileWritten(t *testing.T) {
 	f, cache, e, rel, pf := tailFixture(t)
-	meter, held := holdReadAheadSlots(t, e)
+	holdReadAheadSlots(t, e)
 	cache.writing, cache.written = make(chan struct{}, 2), make(chan struct{})
 	written := sync.OnceFunc(func() { close(cache.written) })
 	t.Cleanup(written)
@@ -754,14 +771,6 @@ func TestLoneLiveCopyFoundByLaterRaisedGrant(t *testing.T) {
 	<-cache.writing
 	e.hot.dropRelease(rel.digest)
 	ahead := fetchLane(e, rel, pf, core.PriorityReadahead)
-	for waiting := false; !waiting; runtime.Gosched() {
-		meter.budgetMu.Lock()
-		waiting = meter.readaheadWait > 0
-		meter.budgetMu.Unlock()
-	}
-	f.open(core.PriorityReadahead)
-	(*held)[0]() // a slot frees
-	*held = (*held)[1:]
 	if got := gotSeg(t, ahead, "read-ahead"); got.data == nil || !bytes.Equal(got.data, won.data) {
 		t.Fatal("read-ahead was not given the article being written")
 	}
@@ -826,5 +835,44 @@ func TestSettledCopyWritesWhenWinnerWriteFails(t *testing.T) {
 	}
 	if n := cache.puts.Load(); n != 2 {
 		t.Fatalf("disk cache written %d times, want the failed write and one more", n)
+	}
+}
+
+// A live read that found no read-ahead flight and paused before registering
+// its own, while the read-ahead copy registered and was sent, joins that
+// copy instead of sending a second BODY for the same article.
+func TestLiveReadJoinsCopyRegisteredAfterItsCheck(t *testing.T) {
+	f, cache, e, rel, pf := tailFixture(t)
+	e.hedgeDelay = math.MaxInt64 // wait on the copy however slow it is
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	e.testHook = func(at hookPoint, p core.Priority) {
+		if at == hookAfterHedge {
+			once.Do(func() {
+				close(paused)
+				<-resume
+			})
+		}
+	}
+	live := fetchLane(e, rel, pf, core.PriorityLive)
+	<-paused
+	ahead := fetchLane(e, rel, pf, core.PriorityReadahead)
+	waitLane(t, f.started, core.PriorityReadahead)
+	close(resume)
+	f.open(core.PriorityReadahead)
+	won := gotSeg(t, ahead, "read-ahead")
+	if got := gotSeg(t, live, "live read"); got.data == nil || !bytes.Equal(got.data, won.data) {
+		t.Fatal("the live read did not get the read-ahead copy")
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-f.started:
+		t.Fatal("the live read sent its own BODY")
+	default:
+	}
+	if n := cache.puts.Load(); n != 1 {
+		t.Fatalf("disk cache written %d times, want once", n)
 	}
 }

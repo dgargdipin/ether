@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,12 +125,17 @@ type OwnerTagSource interface {
 
 type Service struct {
 	ownerTags             OwnerTagSource
+	pluginAncestors       PluginAncestors
 	ownerCollectionLabels bool
-	catalogBrowseAllowed  func(*core.User, *core.Title) bool
-	catalogAllowed        func(*core.User, *core.Title) bool // installed once before request serving
-	db                    *sql.DB
-	mu                    sync.RWMutex
-	policies              map[int64]Policy
+	catalogBrowseAllowed  func(context.Context, *core.User, *core.Title) bool
+	catalogAllowed        func(context.Context, *core.User, *core.Title) bool // installed once before request serving
+	// catalogEvidence reads the stored facts catalogAllowed and
+	// catalogBrowseAllowed check, for a batch of titles at once.
+	catalogEvidence func(context.Context, *core.User, []core.Title) context.Context
+	db              *sql.DB
+	policyWriteMu   sync.Mutex
+	mu              sync.RWMutex
+	policies        map[int64]Policy
 
 	invalMu sync.Mutex
 	inval   *clusterbus.Invalidator // nil on a standalone server
@@ -195,6 +200,8 @@ func New(ctx context.Context, db *sql.DB) (*Service, error) {
 
 // reload replaces the cached policies with the stored ones.
 func (s *Service) reload(ctx context.Context) error {
+	s.policyWriteMu.Lock()
+	defer s.policyWriteMu.Unlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT user_id,policy FROM safety_policies`)
 	if err != nil {
 		return err
@@ -217,7 +224,10 @@ func (s *Service) reload(ctx context.Context) error {
 		return err
 	}
 	s.mu.Lock()
-	s.policies = policies
+	if !reflect.DeepEqual(s.policies, policies) {
+		s.policies = policies
+		s.gen.Add(1)
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -230,7 +240,6 @@ func (s *Service) Refresh(ctx context.Context) error {
 	if err := s.reload(ctx); err != nil {
 		return err
 	}
-	s.gen.Add(1)
 	s.invalMu.Lock()
 	iv := s.inval
 	s.invalMu.Unlock()
@@ -376,6 +385,12 @@ func (s *Service) SetOwnerTags(src OwnerTagSource) {
 	s.ownerTags = src
 }
 
+// PluginAncestors reports which plugin titles stand below one, a show for its
+// episodes, that carries one of the genres.
+type PluginAncestors func(context.Context, []core.RatingKey, []string) (map[core.RatingKey]bool, error)
+
+func (s *Service) SetPluginAncestors(src PluginAncestors) { s.pluginAncestors = src }
+
 // OwnerTags is the installed owner tag source, nil when there is none.
 func (s *Service) OwnerTags() OwnerTagSource {
 	if s == nil {
@@ -385,6 +400,47 @@ func (s *Service) OwnerTags() OwnerTagSource {
 }
 
 func (s *Service) Put(ctx context.Context, id int64, p Policy) error {
+	return s.writePolicy(ctx, id, p, nil)
+}
+
+// Patch applies an authorized field edit to the current durable policy. It
+// serializes with full policy replacements, including writes on other nodes.
+func (s *Service) Patch(ctx context.Context, id int64, edit func(*Policy) error) error {
+	return s.writePolicy(ctx, id, Policy{}, edit)
+}
+
+func (s *Service) writePolicy(ctx context.Context, id int64, p Policy, edit func(*Policy) error) error {
+	if id <= 0 {
+		return fmt.Errorf("invalid viewer or bitrate")
+	}
+	s.policyWriteMu.Lock()
+	defer s.policyWriteMu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if edit != nil {
+		// Reserve the writer before a SQLite read. PostgreSQL additionally
+		// locks an existing row while the edit reads and changes it.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO safety_policies(user_id,policy) VALUES(?,'{}') ON CONFLICT(user_id) DO NOTHING`, id); err != nil {
+			return err
+		}
+		query := `SELECT policy FROM safety_policies WHERE user_id=?`
+		if store.DialectOf(s.db) == store.Postgres {
+			query += ` FOR UPDATE`
+		}
+		var raw string
+		if err := tx.QueryRowContext(ctx, query, id).Scan(&raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return err
+		}
+		if err := edit(&p); err != nil {
+			return err
+		}
+	}
 	// Cache an independent snapshot, just as Get returns one to callers.
 	p.AllowDownloads = cloneBoolPtr(p.AllowDownloads)
 	p.AllowReleaseChoice = cloneBoolPtr(p.AllowReleaseChoice)
@@ -398,9 +454,6 @@ func (s *Service) Put(ctx context.Context, id int64, p Policy) error {
 	p.ContentGuideMax = cloneGuideLimits(p.ContentGuideMax)
 	p.LimitStopMessage = strings.TrimSpace(p.LimitStopMessage)
 	p.BedtimeStopMessage = strings.TrimSpace(p.BedtimeStopMessage)
-	if id == 0 {
-		return fmt.Errorf("invalid viewer or bitrate")
-	}
 	if p.Bedtime != nil {
 		// The weekend lives on the policy, not on the bedtime.
 		p.Bedtime.Weekend = ""
@@ -421,11 +474,6 @@ func (s *Service) Put(ctx context.Context, id int64, p Policy) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, `INSERT INTO safety_policies(user_id,policy) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET policy=excluded.policy`, id, string(raw)); err != nil {
 		return err
 	}
@@ -496,8 +544,33 @@ func ReadPolicyInputs(ctx context.Context, tx *sql.Tx) (viewerpolicy.Inputs, err
 
 // SetCatalogPolicy installs viewer-aware direct and discovery catalogue policies during construction.
 func (s *Service) SetCatalogPolicy(direct, browse func(*core.User, *core.Title) bool) {
+	wrap := func(check func(*core.User, *core.Title) bool) func(context.Context, *core.User, *core.Title) bool {
+		if check == nil {
+			return nil
+		}
+		return func(_ context.Context, u *core.User, t *core.Title) bool { return check(u, t) }
+	}
+	s.SetContextCatalogPolicy(wrap(direct), wrap(browse), nil)
+}
+
+// SetContextCatalogPolicy installs catalogue checks that can share batch
+// evidence, and evidence, which reads that evidence for a batch of titles.
+func (s *Service) SetContextCatalogPolicy(direct, browse func(context.Context, *core.User, *core.Title) bool, evidence func(context.Context, *core.User, []core.Title) context.Context) {
 	s.catalogAllowed = direct
 	s.catalogBrowseAllowed = browse
+	s.catalogEvidence = evidence
+}
+
+// PrepareVisibilityEvidence reads, once for the batch, everything Allowed,
+// PolicyAllowedContext and the catalogue checks read of these titles: owner
+// tags, share-label decisions and the catalogue's stored visibility facts.
+// A check of one of them on the returned context then reads nothing.
+func (s *Service) PrepareVisibilityEvidence(ctx context.Context, u *core.User, titles []core.Title) context.Context {
+	ctx = s.PrepareTitlePolicy(ctx, u, titles)
+	if s.catalogEvidence != nil && len(titles) != 0 {
+		ctx = s.catalogEvidence(ctx, u, titles)
+	}
+	return ctx
 }
 
 // TitleFacts is what Allowed reads of a title beyond its row for u: the
@@ -522,10 +595,22 @@ func (s *Service) TitleFacts(u *core.User) core.TitleFacts {
 }
 
 func (s *Service) Allowed(u *core.User, t *core.Title) bool {
-	if s.catalogAllowed != nil && !s.catalogAllowed(u, t) {
+	return s.ScheduledAllowedInContext(context.Background(), u, t)
+}
+
+// AllowedInContext is Allowed on the caller's context, so a check reads
+// the batch evidence prepared on it (PrepareVisibilityEvidence) and runs
+// within the request. frontend.TitleAllowedContext prefers it to Allowed.
+func (s *Service) AllowedInContext(ctx context.Context, u *core.User, t *core.Title) bool {
+	return s.ScheduledAllowedInContext(ctx, u, t)
+}
+
+// ScheduledAllowedInContext applies the direct catalogue and safety policy using prepared evidence.
+func (s *Service) ScheduledAllowedInContext(ctx context.Context, u *core.User, t *core.Title) bool {
+	if s.catalogAllowed != nil && !s.catalogAllowed(ctx, u, t) {
 		return false
 	}
-	return s.PolicyAllowed(u, t)
+	return s.PolicyAllowedContext(ctx, u, t)
 }
 
 // SetMaxRating is a no-op denial on a standalone safety service; host-side
@@ -534,17 +619,28 @@ func (s *Service) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized
 }
 
-// PolicyAllowed evaluates mandatory safety and share restrictions for u without
-// consulting catalogue visibility rules.
-func (s *Service) PolicyAllowed(u *core.User, t *core.Title) bool {
+// PolicyAllowedContext evaluates mandatory safety and share restrictions
+// for u without consulting catalogue visibility rules, on the caller's
+// context.
+func (s *Service) PolicyAllowedContext(ctx context.Context, u *core.User, t *core.Title) bool {
 	if t == nil || t.Adult {
 		return false
 	}
 	if u == nil {
 		return true
 	}
-	if !AllowedWithPolicyTags(u, t, s.ForUser(u), s.ownerTags) {
+	batch, _ := ctx.Value(titlePolicyBatchKey{s}).(titlePolicyBatch)
+	tags := s.ownerTags
+	if batch.of(u) && batch.tags != nil {
+		tags = batch.tags
+	}
+	policy := s.ForUser(u)
+	if !AllowedWithPolicyTags(u, t, policy, tags) || batch.of(u) && batch.facts.blocks(t) {
 		return false
+	}
+	if t.Key.IsPluginKey() && len(policy.BlockedGenres) > 0 && s.pluginAncestors != nil &&
+		(!batch.of(u) || !batch.facts.covers([]core.Title{*t}, policy)) && s.readPolicyFacts(ctx, policy, []core.Title{*t}).blocks(t) {
+		return false // the genre stands on the show above this episode
 	}
 	compiled := shareFilterFor(t, s.compiledFor(u))
 	if ownerSetsRating(u) {
@@ -553,7 +649,36 @@ func (s *Service) PolicyAllowed(u *core.User, t *core.Title) bool {
 		compiled.maxRating = ""
 		compiled.minRating = ""
 	}
-	return s.sharePassesCompiled(t, compiled)
+	if batch.of(u) {
+		if value, ok := batch.shareLabel(t, compiled); ok {
+			enf := contentrating.EffectiveEnforcement(t.EnforcementRating, t.ContentRating, t.Adult, t.Keywords)
+			return value && ratingCompiledPasses(t.ContentRating, enf, compiled)
+		}
+	}
+	return s.sharePassesCompiled(ctx, t, compiled)
+}
+
+// RestrictsTitles reports whether PolicyAllowed can hide from u a title it
+// shows an unrestricted viewer: a rating limit, blocked genres or keywords,
+// owner-tag lists, or a share filter on ratings or labels.
+func (s *Service) RestrictsTitles(u *core.User) bool {
+	if u == nil {
+		return true
+	}
+	if strings.TrimSpace(u.MaxContentRating) != "" {
+		return true
+	}
+	p := s.ForUser(u)
+	if len(p.BlockedGenres) > 0 || len(p.BlockedKeywords) > 0 || len(p.AllowedTags) > 0 || len(p.ExcludedTags) > 0 {
+		return true
+	}
+	share := s.compiledFor(u)
+	for _, f := range []compiledFilter{share.movies, share.tv} {
+		if f.hasRatingRestriction() || len(f.allowLabels) > 0 || len(f.denyLabels) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // AllowedWithPolicy evaluates caller-owned policy facts. The caller must
@@ -573,17 +698,18 @@ func AllowedWithPolicyTags(u *core.User, t *core.Title, p Policy, tags OwnerTagS
 	if contentrating.EnforceExceeds(enf, u.MaxContentRating) {
 		return false
 	}
-	blocked := func(values, bans []string) bool {
-		for _, v := range values {
-			for _, b := range bans {
-				if strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(b)) {
-					return true
-				}
+	return !blockedValue(t.Genres, p.BlockedGenres) && !blockedValue(t.Keywords, p.BlockedKeywords) && TagsAllowed(t, p, tags)
+}
+
+func blockedValue(values, bans []string) bool {
+	for _, v := range values {
+		for _, b := range bans {
+			if strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(b)) {
+				return true
 			}
 		}
-		return false
 	}
-	return !blocked(t.Genres, p.BlockedGenres) && !blocked(t.Keywords, p.BlockedKeywords) && TagsAllowed(t, p, tags)
+	return false
 }
 
 // TagsAllowed applies p's owner-tag lists to t: ExcludedTags hides a title
@@ -804,5 +930,14 @@ func (s *Service) Restricted(u *core.User) bool {
 
 // DiscoveryAllowed adds browsing preferences without weakening content safety.
 func (s *Service) DiscoveryAllowed(u *core.User, t *core.Title) bool {
-	return s.Allowed(u, t) && (s.catalogBrowseAllowed == nil || s.catalogBrowseAllowed(u, t))
+	return s.DiscoveryAllowedContext(context.Background(), u, t)
+}
+
+func (s *Service) DiscoveryAllowedContext(ctx context.Context, u *core.User, t *core.Title) bool {
+	return s.ScheduledAllowedInContext(ctx, u, t) && (s.catalogBrowseAllowed == nil || s.catalogBrowseAllowed(ctx, u, t))
+}
+
+// LabelSources reports which shared-label stores direct title policy checks.
+func (s *Service) LabelSources() (ownerTags, ownerCollections bool) {
+	return s.ownerTags != nil, s.ownerCollectionLabels
 }

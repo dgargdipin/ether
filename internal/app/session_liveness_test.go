@@ -72,7 +72,7 @@ func TestOwnerActivityRetiresAbandonedPlexWebStarts(t *testing.T) {
 		old = append(old, source.ID)
 	}
 	owner := ownerPlayback{Playback: p}
-	if rows := ownerSessionStatuses(owner.Sessions()); len(rows) != 2 {
+	if rows := ownerSessionStatuses(owner.Sessions(context.Background())); len(rows) != 2 {
 		t.Fatalf("before restart got %d Activity rows, want 2", len(rows))
 	}
 
@@ -85,7 +85,7 @@ func TestOwnerActivityRetiresAbandonedPlexWebStarts(t *testing.T) {
 	if d.Kind != core.DecisionRemux || !d.VideoCopy || d.AudioCodec != "aac" {
 		t.Fatalf("want audio-only conversion, got %+v", d)
 	}
-	rows := ownerSessionStatuses(owner.Sessions())
+	rows := ownerSessionStatuses(owner.Sessions(context.Background()))
 	if len(rows) != 1 || rows[0].ID != source.ID {
 		t.Fatalf("after restart got %d Activity rows, want only %s", len(rows), source.ID)
 	}
@@ -116,7 +116,7 @@ func TestOwnerActivityRetiresAbandonedPlexWebStarts(t *testing.T) {
 	if err := broker.Report(ctx, access, "audio-restart", timeline); err != nil {
 		t.Fatal(err)
 	}
-	if rows := ownerSessionStatuses(owner.Sessions()); len(rows) != 2 {
+	if rows := ownerSessionStatuses(owner.Sessions(context.Background())); len(rows) != 2 {
 		t.Fatalf("got %d Activity rows for two independent players, want 2", len(rows))
 	}
 }
@@ -138,7 +138,7 @@ func TestOverviewActivityAndRestartGateShareLivenessRule(t *testing.T) {
 	owner := ownerPlayback{Playback: p, app: a}
 
 	// Overview and Activity share the owner status projection.
-	visible := ownerSessionStatuses(owner.Sessions())
+	visible := ownerSessionStatuses(owner.Sessions(context.Background()))
 	if len(visible) != 5 {
 		t.Fatalf("visible sessions = %d, want playing, paused, and three starts", len(visible))
 	}
@@ -171,12 +171,12 @@ func TestOverviewActivityAndRestartGateShareLivenessRule(t *testing.T) {
 	if got := a.activeSessionCount(); got != 0 {
 		t.Fatalf("activeSessionCount with only paused streams = %d, want 0", got)
 	}
-	if got := len(ownerSessionStatuses(owner.Sessions())); got != 5 {
+	if got := len(ownerSessionStatuses(owner.Sessions(context.Background()))); got != 5 {
 		t.Fatalf("paused streams should remain visible in Activity/Overview, got %d", got)
 	}
 
 	delete(p.entries, "playing")
-	for _, s := range ownerSessionStatuses(owner.Sessions()) {
+	for _, s := range ownerSessionStatuses(owner.Sessions(context.Background())) {
 		if s.ID == "replacement" {
 			return
 		}

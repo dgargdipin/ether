@@ -1,6 +1,38 @@
 package releaseparse
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/releasename"
+)
+
+func TestIsExecutableRelease(t *testing.T) {
+	for _, ext := range strings.Fields("exe scr bat cmd com msi lnk vbs js jar apk ps1 pif hta") {
+		for _, suffix := range []string{"", " - [PASSWORD]", " (passworded)", " (password protected)", "{{secret}}", ".par2", ".vol00+03.PAR2", ".001", " (Vol 2)", " (1/2)"} {
+			name := "Artist.Album.2026.FLAC." + strings.ToUpper(ext) + suffix
+			if !releasename.IsExecutable(name) {
+				t.Errorf("executable name not rejected: %q", name)
+			}
+		}
+	}
+	for _, name := range []string{"Artist.Album.FLAC", "Artist.Com.Track.FLAC", "Band.Exe.Live.FLAC", "Film.2026.1080p.WEB-DL", "Book.EPUB", "Track Has an exe", "Startup.com", "Dot.Com.2020", "Movie.Name.JS", "The.Jar"} {
+		if releasename.IsExecutable(name) {
+			t.Errorf("media name rejected: %q", name)
+		}
+	}
+	// An unambiguous executable extension counts without a media extension.
+	for _, name := range []string{"The.Signal.1999.1080p.WEB-DL.Play.bat", "The.Bat", "Film.2026.1080p.WEB-DL.Setup.CMD"} {
+		if !releasename.IsExecutable(name) {
+			t.Errorf("unambiguous executable name not rejected: %q", name)
+		}
+	}
+	for _, filename := range []string{"Startup.com", "Movie.Name.JS", "The.Jar"} {
+		if !releasename.IsExecutableFile(filename) || !IsNonVideoRelease("", filename) || IsNonVideoRelease(filename, "") {
+			t.Errorf("executable verdict did not respect file context for %q", filename)
+		}
+	}
+}
 
 func TestIsVideoRelease(t *testing.T) {
 	videos := []string{

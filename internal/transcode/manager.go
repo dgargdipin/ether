@@ -48,6 +48,12 @@ var ErrImageSubtitle = errors.New("transcode: bitmap subtitles cannot be convert
 type Option func(*options)
 
 type options struct {
+	hardwareCachePath                 string
+	hardwareIdentity                  func() ([]string, error)
+	hardwareProbeIdle                 func() bool
+	channelCheckReady                 func() bool
+	firstSync                         func() bool
+	hardwareSource                    *Manager
 	memoryCache                       *ramcache.Cache
 	cpuLoad                           func() float64
 	decodeDB                          *sql.DB
@@ -59,8 +65,11 @@ type options struct {
 	renderDevices                     func() []string
 	gpuVendor                         func(string) string
 	detectHW                          bool
+	deferDetection                    bool
+	hardwareOnly                      bool
 	idleTimeout                       time.Duration
 	segmentTimeout                    time.Duration
+	segmentTimeoutSet                 bool
 	// segmentPadLimit bounds padding a slow segment (segment_padding.go).
 	segmentPadLimit time.Duration
 	stallTimeout    time.Duration
@@ -157,7 +166,36 @@ func WithRuntimeDir(dir string) Option { return func(o *options) { o.runtimeDir 
 // WithDecodeStore persists device decode capability results across restarts.
 func WithDecodeStore(db *sql.DB) Option { return func(o *options) { o.decodeDB = db } }
 
-// WithCapabilityIdentity scopes persistent probes to this Ether node and release.
+// WithHardwareCapabilityCache persists the node's graphics capability snapshot.
+// Validation and any required refresh run outside playback requests.
+func WithHardwareCapabilityCache(path string) Option {
+	return func(o *options) { o.hardwareCachePath = path }
+}
+
+// WithHardwareProbeIdle lets the host defer checks during direct play and
+// Live TV relay as well as the encodes tracked by Manager.
+func WithHardwareProbeIdle(idle func() bool) Option {
+	return func(o *options) { o.hardwareProbeIdle = idle }
+}
+
+// WithChannelCheckReady lets the host hold the channel speed check back while
+// other background work would falsify it. Playback keeps using the stored result.
+func WithChannelCheckReady(ready func() bool) Option {
+	return func(o *options) { o.channelCheckReady = ready }
+}
+
+// WithFirstSync tells when a new server fetches its first catalogue. The HDR speed
+// is not measured beside that; the channel check, which channels need, is.
+func WithFirstSync(running func() bool) Option { return func(o *options) { o.firstSync = running } }
+
+// WithHardwareCapabilitySource lets a node-local executor use the server's
+// detection facts with its own sessions, capability caches and process worker.
+func WithHardwareCapabilitySource(source *Manager) Option {
+	return func(o *options) { o.hardwareSource = source }
+}
+
+// WithCapabilityIdentity identifies this cluster node and enables hardware identity probes.
+// The release is used by hardware detection, independent of persisted decode keys.
 func WithCapabilityIdentity(node, version string) Option {
 	return func(o *options) { o.capabilityNode, o.capabilityVersion = node, version }
 }
@@ -170,6 +208,16 @@ func WithRunner(r Runner) Option { return func(o *options) { o.runner = r } }
 
 // WithoutHWDetection skips the startup hardware probe and encodes on CPU.
 func WithoutHWDetection() Option { return func(o *options) { o.detectHW = false } }
+
+// WithDeferredDetection defers the FFmpeg and hardware probes until the host
+// calls StartHardwareDetection. Playback uses the currently published state.
+func WithDeferredDetection() Option { return func(o *options) { o.deferDetection = true } }
+
+// WithHardwareOnly requires video-encoding runs on this manager to use a
+// hardware video encoder and never fall back to software (libx264/libx265).
+// Used by full-server remote transcode workers so a runtime GPU failure fails
+// the remote session instead of spending CPU on another node's transcode.
+func WithHardwareOnly() Option { return func(o *options) { o.hardwareOnly = true } }
 
 func withDeviceProber(stat func(string) bool, render func() []string, vendor func(string) string) Option {
 	return func(o *options) {
@@ -203,9 +251,13 @@ func withNow(fn func() time.Time) Option {
 	return func(o *options) { o.now = fn }
 }
 
-// WithSegmentTimeout bounds how long ServeSegment waits for ffmpeg
-// (default 45s).
-func WithSegmentTimeout(d time.Duration) Option { return func(o *options) { o.segmentTimeout = d } }
+// WithSegmentTimeout overrides the publication wait for segmented output.
+func WithSegmentTimeout(d time.Duration) Option {
+	return func(o *options) {
+		o.segmentTimeout = d
+		o.segmentTimeoutSet = true
+	}
+}
 
 // WithSegmentPadLimit bounds how long a slow segment's response is padded
 // before the request aborts (default segmentPadMax).
@@ -216,14 +268,16 @@ func WithSegmentPadLimit(d time.Duration) Option { return func(o *options) { o.s
 func WithStallTimeout(d time.Duration) Option { return func(o *options) { o.stallTimeout = d } }
 
 // WithInputFailureHandler includes the failed input generation, so delayed
-// encoder exits cannot fail over a healthy replacement that is already playing.
+// encoder exits cannot fail over a healthy replacement. ErrStartupOutput
+// identifies encoder or muxer failures before the first output.
 func WithInputFailureHandler(f func(sessionID, inputURL string, at time.Duration, err error)) Option {
 	return func(o *options) { o.onInputFailure = f }
 }
 
 // WithRunStartHandler is told, before ffmpeg is spawned, which part of the
 // input a new run will read first, so the source can fetch it in parallel
-// while the encoder starts and locates it.
+// while the encoder starts and locates it. The handler queues the reads
+// and returns before launch.
 func WithRunStartHandler(f func(inputURL string, from, to time.Duration)) Option {
 	return func(o *options) { o.onRunStart = f }
 }
@@ -293,22 +347,53 @@ func (m *Manager) stageExternalSubtitle(dir string, info core.MediaInfo, source 
 
 // Manager runs ffmpeg for Ether. It implements core.Transcoder.
 type Manager struct {
-	replayOpenings replayOpenings
-	openingSpeeds  openingSpeeds
-	encodeSpeedsMu sync.Mutex
-	encodeSpeeds   *lru.Cache[encodeSpeedKey, encodeSpeedSample]
-	state          atomic.Pointer[hardwareState]
-	detecting      atomic.Bool
-	hwDetect       *hwDetectWorker
-	retired        []*hardwareState
-	textCues       textCueStore
-	slotChanged    chan struct{}
-	slotViewers    list.List
-	slotHolders    []*transcodeSlot
-	subtitleMu     sync.Mutex
-	continuousWG   sync.WaitGroup
-	slateMu        sync.Mutex
-	subtitles      subtitleCache
+	hardwareKeys            atomic.Pointer[hardwareInputKeys]
+	hwRetestEpoch           atomic.Uint64
+	hardwareVerdictRevision atomic.Uint64
+	hardwareSpeedRevision   atomic.Uint64
+	hardwareSourceDone      chan struct{}
+	channels                *channelLedger // processor time of Live TV against on-demand work
+	channelWatch            sync.Once
+	channelCheck            channelCheck
+	replayOpenings          replayOpenings
+	openingSpeeds           openingSpeeds
+	encodeSpeedsMu          sync.Mutex
+	encodeSpeeds            *lru.Cache[encodeSpeedKey, encodeSpeedSample]
+	state                   atomic.Pointer[hardwareState]
+	detecting               atomic.Bool
+	hwDetect                *hwDetectWorker
+	// hwReady closes once the first hardware detection has published its
+	// result (or failed for good, or the manager closed). With deferred
+	// detection, hwStart starts it once and rtxGOOS is kept for the RTX
+	// setup that starts with it.
+	hwReady         chan struct{}
+	hwReadyOnce     sync.Once
+	hwStart         sync.Once
+	rtxGOOS         string
+	retired         []*hardwareState
+	textCues        textCueStore
+	slotChanged     chan struct{}
+	slotViewers     list.List
+	slotHolders     []*transcodeSlot
+	onSlotChange    []func()
+	onChangeHooks   []func()
+	hwGate          *hardwareCapacity
+	hwFailed        map[hardwareRoute]time.Time
+	hwLastWorking   bool
+	hwWorkingKnown  bool
+	hwCooldownTimer *time.Timer
+	subtitleMu      sync.Mutex
+	continuousWG    sync.WaitGroup
+	slateMu         sync.Mutex
+	subtitles       subtitleCache
+
+	// qsvModeFailed holds Quick Sync rate controls whose encode failed on a
+	// device during playback (qsv.go). Guarded by qsvModeMu.
+	qsvModeMu     sync.Mutex
+	qsvModeFailed map[qsvModeFailure]bool
+
+	liveDecodeSpeeds liveDecodeSpeeds
+
 	// subtitleSlotsCh bounds concurrent StreamSubtitle readers.
 	subtitleSlotsCh    chan struct{}
 	pgsIndexes         pgsIndexCache
@@ -391,31 +476,82 @@ func New(cfg config.Transcode, logger *slog.Logger, opts ...Option) (*Manager, e
 	if _, real := o.runner.(ExecRunner); real {
 		gate = &hostHardwareCapacity
 	}
-	m.runner = hardwareRunner{Runner: o.runner, gate: gate, log: m.log}
+	m.hwGate = gate
+	m.channels = newChannelLedger()
+	m.channels.cost = m.channelCost
+	m.runner = hardwareRunner{Runner: o.runner, gate: gate, log: m.log, channels: m.channels}
 	m.throttleSeconds.Store(int64(cfg.ThrottleSeconds))
 	m.pauseRetention.Store(int64(o.pauseRetention))
 	m.tempDir = cfg.TempDir
 	if m.tempDir == "" {
 		m.tempDir = filepath.Join(os.TempDir(), "ether-transcode")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	st, err := m.detectHardware(ctx, cfg, nil, true, false)
-	if err != nil {
-		return nil, err
-	}
-	m.state.Store(st)
-	m.cleanStale()
-	m.primeHardwareDecode(st, nil, cfg, false)
-	m.wg.Add(1)
-	go m.reaper()
-	m.startHWDetectWorker()
+	m.hwReady = make(chan struct{})
 	f := defaultFinder()
 	if o.finder != nil {
 		f = *o.finder
 	}
-	if !cfg.VideoEncodeBlocked() {
-		m.startRTXSetup(f.goos)
+	m.rtxGOOS = f.goos
+	var st *hardwareState
+	var sharedFrom *hardwareState
+	var saved, checked hardwareInputKeys
+	if o.hardwareSource != nil {
+		if err := os.MkdirAll(m.tempDir, 0o755); err != nil {
+			return nil, fmt.Errorf("transcode: temp dir: %w", err)
+		}
+		sharedFrom = o.hardwareSource.currentHardware()
+		st = m.copyHardwareFacts(sharedFrom)
+		m.markHardwareReady()
+	} else if o.deferDetection || o.hardwareCachePath != "" {
+		// The constructor has no viewers. Validate saved inputs without
+		// a child process so a matching restart is ready at first play.
+		var err error
+		if st, err = m.pendingHardware(f, cfg); err != nil {
+			return nil, err
+		}
+		if boot, bootKeys := m.restoreHardware(st, cfg, f); boot != nil {
+			keys, err := m.hardwareInputIdentity(context.Background(), cfg, st)
+			if err == nil && (keys.full == bootKeys.full || keys.compatible != "" && keys.compatible == bootKeys.compatible) {
+				st, saved, checked = boot, bootKeys, keys
+				verified := keys
+				if keys.full != saved.full || boot.unsettled {
+					verified.full = ""
+				}
+				m.hardwareKeys.Store(&verified)
+			} else {
+				boot.close()
+			}
+		}
+		m.detecting.Store(true)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		var err error
+		if st, err = m.detectHardware(ctx, cfg, nil, true, false); err != nil {
+			return nil, err
+		}
+		m.markHardwareReady()
+	}
+	m.state.Store(st)
+	m.syncHardwareHealth()
+	m.cleanStale()
+	if o.hardwareSource == nil && !st.pending && o.hardwareCachePath == "" {
+		m.primeHardwareDecode(st, nil, cfg, false)
+	}
+	m.wg.Add(1)
+	go m.reaper()
+	if o.hardwareSource != nil {
+		m.watchHardwareSource(o.hardwareSource, sharedFrom)
+	} else {
+		m.startHWDetectWorker(saved, checked, cfg)
+	}
+	if o.hardwareSource != nil {
+		return m, nil
+	}
+	if !o.deferDetection && o.hardwareCachePath != "" {
+		m.StartHardwareDetection()
+	} else if !o.deferDetection && !cfg.VideoEncodeBlocked() {
+		m.startRTXSetup(f.goos, false)
 	}
 	return m, nil
 }
@@ -515,13 +651,13 @@ func cleanStaleDownloads(dir string) {
 }
 
 // Version is the ffmpeg version string.
-func (m *Manager) Version() string { return m.hardware().version }
+func (m *Manager) Version() string { return m.currentHardware().version }
 
 // FFmpegPath is the ffmpeg executable in use.
-func (m *Manager) FFmpegPath() string { return m.hardware().ffmpeg }
+func (m *Manager) FFmpegPath() string { return m.currentHardware().ffmpeg }
 
 // FFprobePath is the ffprobe executable in use.
-func (m *Manager) FFprobePath() string { return m.hardware().ffprobe }
+func (m *Manager) FFprobePath() string { return m.currentHardware().ffprobe }
 
 // Capability is the owner-visible transcoder health card: which colour and
 // tone-map paths were probed, plus the latest graph failure.
@@ -550,7 +686,7 @@ func (m *Manager) Capability() Capability {
 	m.mu.Lock()
 	playback := m.graphErr
 	m.mu.Unlock()
-	st := m.hardware()
+	st := m.currentHardware()
 	testing := m.detecting.Load()
 	var hwToneMap *bool
 	if st.hw.Name != "" && st.hw.Name != AccelNone {
@@ -602,8 +738,8 @@ func (m *Manager) noteGraphError(err error) {
 	m.graphErr = err.Error()
 	m.mu.Unlock()
 	m.log.Warn("transcode graph unavailable", "err", err)
-	if changed && m.opts.onChange != nil {
-		m.opts.onChange()
+	if changed {
+		m.notifyChange()
 	}
 }
 
@@ -681,9 +817,15 @@ func (m *Manager) ToneMapsDolbyVisionProfile5() bool {
 	return m != nil && m.hardware().feat.hasFilter("tonemapx")
 }
 
-// HWAccel implements core.Transcoder.
+// HWAccel implements core.Transcoder using the current snapshot.
 func (m *Manager) HWAccel() core.HWAccel {
 	return cloneHWAccel(m.hardware().hw)
+}
+
+// CurrentHWAccel is the selected hardware as it stands, without waiting for
+// a detection in progress: none until the first one has finished.
+func (m *Manager) CurrentHWAccel() core.HWAccel {
+	return cloneHWAccel(m.currentHardware().hw)
 }
 
 func cloneHWAccel(src core.HWAccel) core.HWAccel {
@@ -719,7 +861,7 @@ func cloneHWAccel(src core.HWAccel) core.HWAccel {
 // HardwareDevices returns the probed encoder inventory in preference order.
 func (m *Manager) HardwareDevices() []core.HWAccel {
 	var devices []core.HWAccel
-	for _, st := range m.hardware().devices() {
+	for _, st := range m.currentHardware().devices() {
 		if st.hw.Name != "" && st.hw.Name != AccelNone {
 			devices = append(devices, cloneHWAccel(st.hw))
 		}
@@ -732,6 +874,7 @@ func (m *Manager) HardwareDevices() []core.HWAccel {
 // detection when HWAccel, VAAPIDevice, FFmpegPath, or FFprobePath change.
 // Running sessions keep the encoder state they started with.
 func (m *Manager) UpdateConfig(cfg config.Transcode) {
+	prevWorking := m.workingHardwareEncoder()
 	m.throttleSeconds.Store(int64(cfg.ThrottleSeconds))
 	m.mu.Lock()
 	previous := m.cfg.RTXVideo
@@ -741,12 +884,16 @@ func (m *Manager) UpdateConfig(cfg config.Transcode) {
 		m.rtxSetup.changedLocked()
 	}
 	scheduled := false
-	if reprobe {
+	if reprobe && !m.closed {
+		if m.opts.hardwareCachePath != "" {
+			m.invalidateHardwareFactsLocked()
+		}
 		scheduled = m.scheduleHWDetectLocked(false)
 	}
 	m.mu.Unlock()
-	if scheduled && m.opts.onChange != nil {
-		m.opts.onChange()
+	afterWorking, healthChanged := m.refreshHardwareHealth()
+	if scheduled || healthChanged || prevWorking != afterWorking {
+		m.notifyChange()
 	}
 }
 
@@ -812,7 +959,7 @@ func (m *Manager) policyFor(st *hardwareState) Policy {
 // VideoTranscodingOff reports whether video re-encoding is disabled for movies
 // and shows, or there is no usable local video encoder.
 func (m *Manager) VideoTranscodingOff() bool {
-	return m.videoTranscodingOffFor(m.hardware())
+	return m.videoTranscodingOffFor(m.currentHardware())
 }
 
 func (m *Manager) videoTranscodingOffFor(st *hardwareState) bool {
@@ -827,7 +974,7 @@ func (m *Manager) videoTranscodingOffFor(st *hardwareState) bool {
 // Probe implements core.Transcoder.
 func (m *Manager) Probe(ctx context.Context, inputURL string) (*core.MediaInfo, error) {
 	start := time.Now()
-	info, err := probe(ctx, m.runner, m.hardware().ffprobe, inputURL)
+	info, err := probe(ctx, m.runner, m.currentHardware().ffprobe, inputURL)
 	if err != nil {
 		return nil, err
 	}
@@ -860,6 +1007,17 @@ func (m *Manager) decideFor(st *hardwareState, info core.MediaInfo, caps core.Cl
 	}
 	pol := m.policyFor(st)
 	d := Decide(info, caps, opts, pol)
+	sdrCodec := ""
+	if fallback, ok := m.vaapiHDRFallback(st, info, caps, opts, pol, d); ok {
+		d, sdrCodec = fallback, fallback.VideoCodec
+	} else if opts.BudgetedDolbyVisionEncode && d.EncodesVideo(info) && d.VideoCodec == "hevc" &&
+		!d.ToneMap && keepsHDR(info.Video()) && !hasBudgetedMain10Encoder(st, info, d) {
+		// Generic HEVC capability includes eight-bit hardware. Check the
+		// Main10 route with the bitrate control required by adaptive HLS.
+		caps.HDR10 = false
+		d = Decide(info, caps, opts, pol)
+	}
+	uncapped := d
 	capacityLimited, calibrationPending := false, false
 	for range 3 {
 		route := d
@@ -873,7 +1031,7 @@ func (m *Manager) decideFor(st *hardwareState, info core.MediaInfo, caps core.Cl
 			break
 		}
 		opts.ToneMapMaxHeight = capH
-		d = Decide(info, caps, opts, pol)
+		d = decide(info, caps, opts, pol, sdrCodec)
 		capacityLimited = capacityLimited || !pending
 		calibrationPending = calibrationPending || pending
 	}
@@ -882,10 +1040,23 @@ func (m *Manager) decideFor(st *hardwareState, info core.MediaInfo, caps core.Cl
 		d.ReasonCode = ReasonEncoderToneMapCapacity
 		d.Reason = strings.Replace(d.Reason, clientToneMapLimitReason, "tone-map output limited by server encoder capacity", 1)
 	case d.ToneMap && calibrationPending:
-		d.ReasonCode = "encoder_tonemap_calibration_pending"
+		d.ReasonCode = ReasonEncoderToneMapCalibrationPending
 		d.Reason = strings.Replace(d.Reason, clientToneMapLimitReason, "tone-map speed at higher quality has not been confirmed yet", 1)
 	}
+	if d.ToneMap && calibrationPending && uncapped.VideoCodec == d.VideoCodec && uncapped.MaxHeight > d.MaxHeight {
+		d.ToneMapCalibrationMaxHeight = uncapped.MaxHeight
+	}
 	return m.enhanceDecision(info, caps, opts, d, pol)
+}
+
+func hasBudgetedMain10Encoder(st *hardwareState, info core.MediaInfo, d core.Decision) bool {
+	for _, device := range st.devices() {
+		spec := runSpec{Info: info, Decision: d, Accel: device.hw, Features: device.feat, AdaptiveHLS: true}
+		if _, hardware := spec.videoEncoder(); hardware {
+			return true
+		}
+	}
+	return false
 }
 
 var unsafeID = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
@@ -970,7 +1141,8 @@ func (m *Manager) transcodeFullLocked(group, except string) bool {
 			return false
 		}
 	}
-	return m.cfg.MaxTranscodes > 0 && m.encodingLocked(except) >= m.cfg.MaxTranscodes
+	limit := m.encoderLimitLocked()
+	return limit > 0 && m.encodingLocked(except) >= limit
 }
 
 func validArchiveInput(raw string) bool {
@@ -991,10 +1163,10 @@ func (m *Manager) StartHLS(ctx context.Context, req core.HLSRequest) (core.HLSSe
 	if err != nil {
 		return nil, err
 	}
-	return m.startHLS(ctx, req, life)
+	return m.startHLS(ctx, req, life, req.SessionID)
 }
 
-func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encoderLifetime, warmAt ...int) (result core.HLSSession, resultErr error) {
+func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encoderLifetime, hardwareSession string, warmAt ...int) (result core.HLSSession, resultErr error) {
 	setupStarted := time.Now()
 	defer life.finishWork()
 	defer func() {
@@ -1081,7 +1253,11 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if v != nil && v.DolbyVision && v.DolbyVisionProfile == 5 && !d.VideoCopy && !hw.feat.hasFilter("tonemapx") {
 		return nil, errors.New("transcode: DoVi (Profile 5) color space is not supported")
 	}
-	if err := m.admitReplacementDecisionFor(hw, req.Info, d, ""); err != nil {
+	// A transient HDR to SDR capacity check is advisory until segmented
+	// VOD has tried other devices, sizes and the software encoder.
+	deferToneCapacity := !req.LiveInput && proto != core.ProtocolHTTP && !enhancementSelected(d)
+	if err := m.admitReplacementDecisionFor(hw, req.Info, d, hardwareSession); err != nil &&
+		!(deferToneCapacity && errors.Is(err, ErrVAAPIToneCapacity)) {
 		var graphErr *GraphError
 		if errors.As(err, &graphErr) {
 			m.noteGraphError(err)
@@ -1165,21 +1341,39 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		id = randomHex(12)
 	}
 
+	if hardwareSession == "" {
+		hardwareSession = id
+	}
+
 	if req.InputLease != nil {
 		if err := life.installInput(req.InputLease); err != nil {
 			return nil, err
 		}
 	}
-	if err := m.claimEncoderID(ctx, id, life); err != nil {
+	previous, replacing := req.PreviousHLS.(*Session)
+	if replacing {
+		if previous.m != m || previous.id != id || !req.LazyStart || proto != core.ProtocolHLS || len(warmAt) > 0 {
+			return nil, errors.New("transcode: invalid staged HLS seek")
+		}
+	} else if err := m.claimEncoderID(ctx, id, life); err != nil {
 		return nil, err
 	}
 	// Playback already reads SeekHead/Cues through its metadata range reader.
 	// Join that exact input's bounded index task before committing an MKV
-	// copy timeline, even when the admission snapshot preceded its result.
+	// copy timeline when the admission snapshot has no Cues. The input returns
+	// already-landed Cues immediately, and indexed starts need no packet scan.
 	var keyframeIndexWait time.Duration
+	waitedForMKVIndex := false
 	if input, ok := req.InputLease.(core.IndexedEncoderInput); ok && d.Container == ContainerMatroska &&
 		d.VideoCopy && !req.LiveInput && !req.ArchiveInput && req.Resume == nil && len(req.Info.Keyframes) == 0 {
-		indexCtx, cancel := context.WithTimeout(ctx, inputKeyframeWait)
+		waitedForMKVIndex = true
+		wait := inputKeyframeWait
+		if d.AndroidMatroskaHLS && proto == core.ProtocolHLS && req.Info.Duration > 0 && req.StartOffset <= 0 && req.FirstSegmentAt == 0 {
+			// A longer join here can replace a measured EVENT opening with
+			// the full indexed playlist before the first media request.
+			wait = androidMatroskaIndexWait
+		}
+		indexCtx, cancel := context.WithTimeout(ctx, wait)
 		waitStarted := time.Now()
 		req.Info.Keyframes = input.AwaitInputKeyframes(indexCtx, req.InputURL)
 		keyframeIndexWait = time.Since(waitStarted)
@@ -1236,6 +1430,31 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if req.QualityRungs && !videoOff {
 		adapt.Ladder, adapt.LadderUnderCopy = true, true
 	}
+	capacity := ladderCapacity{manager: m, hardware: hw, request: req, protocol: proto, session: hardwareSession}
+	automaticLadder := req.VelaRungSwitch && req.AdaptiveHLS
+	checkLadderSpeed := proto == core.ProtocolHLS && !req.LiveInput && !req.ArchiveInput
+	var ladderCapReason string
+	fixedSlowBase := false
+	if automaticLadder && checkLadderSpeed {
+		if req.Resume != nil || req.RecoveryStart != nil || req.QualityPinned {
+			ladderCapReason = capacity.rejection(d)
+			fixedSlowBase = ladderCapReason != ""
+		} else {
+			d, ladderCapReason = capacity.capBase(d)
+			if d.ToneMapCalibrationMaxHeight > d.MaxHeight {
+				upper := d
+				upper.MaxHeight = d.ToneMapCalibrationMaxHeight
+				if reason := capacity.rejection(upper); reason != "" {
+					// A later calibration may qualify this size for a new
+					// session. Keep the current base at its admitted size.
+					d.ToneMapCalibrationMaxHeight = 0
+					if ladderCapReason == "" {
+						ladderCapReason = reason
+					}
+				}
+			}
+		}
+	}
 	var basePeak int
 	if req.AdaptiveHLS && req.AdaptiveMaxKbps > 0 && d.EncodesVideo(req.Info) {
 		audio := decisionAudioKbps(req.Info, d)
@@ -1283,10 +1502,47 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		}
 		rungs = allowed
 	}
+	if checkLadderSpeed && (automaticLadder || req.SDRFallbackRungID != "") {
+		kept := rungs[:1]
+		for _, rung := range rungs[1:] {
+			if automaticLadder || rung.id == req.SDRFallbackRungID {
+				reason := capacity.rejection(rung.decision)
+				if reason != "" {
+					if ladderCapReason == "" {
+						ladderCapReason = reason
+					}
+					if !req.QualityRungs {
+						continue
+					}
+					// Keep the explicit quality available without offering it
+					// as a switching target on this session's master.
+					rung.outsideRealtimeLadder = true
+				}
+			}
+			if fixedSlowBase && req.QualityRungs {
+				rung.outsideRealtimeLadder = true
+			}
+			if !fixedSlowBase || req.QualityRungs {
+				kept = append(kept, rung)
+			}
+		}
+		rungs = kept
+	}
 	if req.AdaptiveHLS {
 		for i := range rungs {
-			encoder, _ := (runSpec{Info: req.Info, Decision: rungs[i].decision, Accel: hw.hw, Features: hw.feat}).videoEncoder()
-			setAdaptiveRungCodecs(req.Info, &rungs[i], v, encoder)
+			encoder, _ := (runSpec{Info: req.Info, Decision: rungs[i].decision, Accel: hw.hw, Features: hw.feat, AdaptiveHLS: true}).videoEncoder()
+			rung := &rungs[i]
+			if i == 0 && !req.QualityPinned && !d.StartupAVC && d.ToneMapCalibrationMaxHeight > d.MaxHeight &&
+				proto == core.ProtocolHLS && (d.Container == ContainerFMP4 || d.Container == ContainerMPEGTS && !req.StableTSOpening) {
+				width, height := rung.width, rung.height
+				target := d
+				target.MaxHeight = d.ToneMapCalibrationMaxHeight
+				rung.width, rung.height = decisionOutputSize(v, target)
+				setAdaptiveRungCodecs(req.Info, rung, v, encoder, true)
+				rung.width, rung.height = width, height
+			} else {
+				setAdaptiveRungCodecs(req.Info, rung, v, encoder, true)
+			}
 		}
 		d = rungs[0].decision
 	} else if req.SDRFallbackRungID != "" && v != nil {
@@ -1294,7 +1550,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		for i := 1; i < len(rungs); i++ {
 			if rungs[i].id == req.SDRFallbackRungID && !rungs[i].decision.VideoCopy {
 				encoder, _ := (runSpec{Info: req.Info, Decision: rungs[i].decision, Accel: hw.hw, Features: hw.feat}).videoEncoder()
-				setAdaptiveRungCodecs(req.Info, &rungs[i], v, encoder)
+				setAdaptiveRungCodecs(req.Info, &rungs[i], v, encoder, false)
 			}
 		}
 	}
@@ -1423,10 +1679,17 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			return nil, err
 		}
 	}
-	if req.AdaptiveEncodeTop && req.AdaptiveHLS && req.AdaptiveUnavailable == "" && d.VideoCopy &&
+	var copyFallback rung
+	copyFallbackOffset, fallbackOrigin, fallbackStart := offset, copyOrigin, copyStart
+	if req.VelaOpening == nil && req.AdaptiveEncodeTop && req.AdaptiveHLS && req.AdaptiveUnavailable == "" && d.VideoCopy &&
 		(!copyStart.closed || !adaptiveCopyIndex(req.Info, offset, copyStart.next, segDur)) {
 		if top := adaptiveEncodedTop(req.Info, rungs, req.AdaptiveMaxKbps); top > 0 {
-			// Keep the original quality ID available to explicit quality selection.
+			// Standalone copy can use its own clock if the switching set
+			// cannot start. Keep negotiated caps and authored seeks intact.
+			if !copyOverCap && req.Resume == nil {
+				copyFallback = rungs[0]
+			}
+			// The explicit quality rungs keep their own IDs.
 			rungs[0] = rungs[top]
 			rungs[0].id = "base"
 			d = rungs[0].decision
@@ -1434,22 +1697,97 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		}
 	}
 
-	continuationSpec := runSpec{Info: req.Info, Decision: d, Start: offset, AdaptiveHLS: req.AdaptiveHLS, Protocol: proto}
+	if policy := req.VelaOpening; policy != nil && req.AdaptiveHLS && !req.QualityPinned {
+		if rungs[0].decision.VideoCopy {
+			rungs[0].peakKbps = VerifiedCopyPeakKbps(req.Info, segDur)
+			if a := findStream(req.Info, d.AudioStream, "audio"); a != nil && !d.AudioCopy {
+				rungs[0].peakKbps += max(0, decisionAudioKbps(req.Info, d)-copiedAudioKbps(a))
+			}
+			if req.AdaptiveMaxKbps > 0 && rungs[0].peakKbps > req.AdaptiveMaxKbps {
+				rungs[0].outsideRealtimeLadder = true
+			}
+		}
+		top := velaOpeningBase(rungs, policy)
+		if top < 0 {
+			return nil, core.ErrNotAvailable
+		}
+		if top > 0 {
+			selected := rungs[top]
+			selected.id = "base"
+			previous := rungs[0]
+			rungs = append(rungs[:top], rungs[top+1:]...)
+			rungs[0], d = selected, selected.decision
+			if !previous.decision.VideoCopy && !previous.outsideRealtimeLadder {
+				previous.id = "source-size"
+				rungs = append(rungs, previous)
+			}
+			offset, copyOrigin, copyStart = requestedOffset, false, copyOpening{}
+		}
+		// The contract's peak and decoder checks apply to the opening even
+		// if continuation admission falls back to another encoder.
+		basePeak = rungs[0].peakKbps
+		copyFallback = rung{}
+	}
+
+	continuationSpec := runSpec{hardwareOwner: hardwareOwner{m, hardwareSession}, Info: req.Info, Decision: d, Start: offset, AdaptiveHLS: req.AdaptiveHLS, Protocol: proto}
+	continuationSpec.tryUnmeasuredSoftware = req.TryUnmeasuredSoftware
 	encodeVOD := !req.LiveInput && d.EncodesVideo(req.Info) && !enhancementSelected(d)
 	managedContinuation := encodeVOD && m.managesContinuation(hw, continuationSpec)
 	autoQuality := !req.QualityPinned && !req.ArchiveInput && req.Resume == nil && req.RecoveryStart == nil
+	canUseCopy := copyFallback.decision.VideoCopy
+	// Try the desired encoded rendition first. A compatible copy takes
+	// precedence over reducing the picture size when that encode fails.
+	smaller := autoQuality && !canUseCopy
+	// The opening must honor the negotiated H.264 format. Without a speed
+	// sample, let the ordinary software route encode it immediately.
+	allowUnmeasuredH264Opening := encodeVOD && !managedContinuation && proto == core.ProtocolHLS &&
+		!req.AdaptiveHLS && !req.ArchiveInput && req.Resume == nil && req.RecoveryStart == nil &&
+		d.VideoCodec == "h264" && d.H264Level > 0
 	var continuation *hardwareReservation
 	var qualityReason string
-	if encodeVOD && (managedContinuation || autoQuality) {
+	var guardedHDRDownscale bool
+	if encodeVOD {
 		picked := continuationSpec
 		var err error
-		if managedContinuation {
-			_, picked, err = m.reserveContinuation(ctx, hw, continuationSpec, nil, id, autoQuality, req.QualityPinned, func(spec *runSpec, _ *hardwareState) {
+		if canUseCopy && atCap {
+			err = ErrTooManyTranscodes
+		} else if managedContinuation {
+			_, picked, err = m.reserveContinuation(ctx, hw, continuationSpec, nil, id, smaller, req.QualityPinned, func(spec *runSpec, _ *hardwareState) {
 				m.guardDecode(spec, req.ReleaseID)
 			})
 		} else {
 			picked.Accel, picked.Features = core.HWAccel{Name: AccelNone}, hw.feat
-			picked, err = m.autoSoftwareQuality(picked, false)
+		}
+		if err == nil {
+			_, hardware := picked.videoEncoder()
+			if canUseCopy && hardware {
+				speed := m.measuredEncodeSpeed(picked, continuationCommand(picked))
+				if speed > 0 && speed < 1 {
+					picked.hardwareReservation.release()
+					err = errEncodeTooSlow
+				}
+			} else if canUseCopy && (!exactSoftwareCodec(picked) || graphFailure(picked) != nil) {
+				err = errNoContinuation
+			}
+		}
+		if _, hardware := picked.videoEncoder(); err == nil && !hardware {
+			speed := m.measuredEncodeSpeed(picked, continuationCommand(picked))
+			if !allowUnmeasuredH264Opening || speed != 0 {
+				fits := softwareEncodeFits(picked, speed)
+				if smaller && (!managedContinuation || !fits) {
+					picked, err = m.autoSoftwareQuality(picked, false)
+				} else if !fits {
+					err = softwarePlaybackRefusal(picked, speed)
+				}
+			}
+		}
+		if canUseCopy && (errors.Is(err, errNoContinuation) || errors.Is(err, errEncodeTooSlow) || errors.Is(err, ErrTooManyTranscodes)) {
+			m.log.Info("Using video copy on the same release after encode admission", "session", id, "err", err)
+			d, rungs[0] = copyFallback.decision, copyFallback
+			offset, copyOrigin, copyStart = copyFallbackOffset, fallbackOrigin, fallbackStart
+			managedContinuation, allowUnmeasuredH264Opening = false, false
+			err = nil
+			picked = runSpec{Info: req.Info, Decision: d}
 		}
 		if err != nil {
 			if errors.Is(err, errNoContinuation) || errors.Is(err, errEncodeTooSlow) {
@@ -1465,9 +1803,12 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		if picked.Decision.MaxHeight != d.MaxHeight {
 			d = picked.Decision
 			rungs[0] = buildRungs(req.Info, d, adaptiveSettings{})[0]
+			if basePeak > 0 {
+				rungs[0].peakKbps = min(rungs[0].peakKbps, basePeak)
+			}
 			if req.AdaptiveHLS {
 				encoder, _ := picked.videoEncoder()
-				setAdaptiveRungCodecs(req.Info, &rungs[0], v, encoder)
+				setAdaptiveRungCodecs(req.Info, &rungs[0], v, encoder, true)
 			}
 			qualityReason = d.Reason
 		} else if picked.hardwareSkipReason == keepSelectedQuality {
@@ -1478,6 +1819,21 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		if qualityReason != "" {
 			m.log.Info(qualityReason, "session", id, "height", picked.hardwareLoad().height, "device", picked.Accel.Name, "measuredSpeed", picked.qualityRejectedSpeed)
 		}
+		if picked.SoftwareDecode && amdVCN3UHDMain10VOD(picked, v) {
+			pic := planPicture(picked, v, d.VideoCodec)
+			guardedHDRDownscale = pic.tonemap && pic.scaling && !pic.tenBit &&
+				pic.w <= 1920 && pic.h <= 1080
+		}
+	}
+
+	if ladderCapReason != "" {
+		tier := 0
+		for _, rung := range rungs {
+			if !rung.decision.VideoCopy && !rung.outsideRealtimeLadder {
+				tier = max(tier, core.ResolutionTier(rung.width, rung.height))
+			}
+		}
+		m.log.Info("adaptive ladder capacity", "session", id, "maxEncodeResolution", tier, "reason", ladderCapReason)
 	}
 
 	// HLS playlists start at the offset; a DASH MPD always spans the whole
@@ -1490,10 +1846,23 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if req.Continuous && proto == core.ProtocolHLS && req.Resume == nil && req.Info.Duration > 0 && !req.LiveInput && v != nil && !enhancementSelected(d) {
 		if !d.VideoCopy {
 			opening = []time.Duration{500 * time.Millisecond, 500 * time.Millisecond, time.Second}
-			if coldOpening {
+			if coldOpening && req.VelaOpening == nil {
 				// The first request carries a full second of media. Keep
 				// cuts short through the jump to the normal four-second grid.
 				opening = []time.Duration{time.Second, time.Second, time.Second, time.Second}
+			}
+			if req.VelaOpening == nil && req.AdaptiveHLS && req.VelaRungSwitch && segDur > time.Second &&
+				(len(rungs) > 1 || velaFloorDecision(req.Info, d)) {
+				// Keep the first two steady segments' worth of playback on
+				// short cuts. Every rendition uses the same authored clock.
+				openingEnd := time.Duration(0)
+				for _, cut := range opening {
+					openingEnd += cut
+				}
+				for openingEnd < 2*DefaultSegmentDuration {
+					opening = append(opening, time.Second)
+					openingEnd += time.Second
+				}
 			}
 		} else if copyStart.next > base {
 			opening = []time.Duration{copyStart.next - base}
@@ -1613,13 +1982,12 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		// when a copy timeline can cut on the source's indexed keyframes.
 		openingCount = req.StartupSegments
 		opened.skipped = shortCopyOpeningSkipped(req, d, adapt.FastStart, offset, span)
-		if req.IndexedCopyOpening > 1 && req.IndexedCopyOpening <= replayOpeningCount &&
-			d.AndroidMatroskaHLS && d.Container == ContainerMatroska && d.VideoCopy &&
-			req.Resume == nil && req.SegmentDuration <= 0 && req.FirstSegmentAt == 0 &&
-			offset == 0 && span > 0 && !req.LiveInput && !req.ArchiveInput &&
-			!req.AdaptiveHLS && len(req.Info.Keyframes) > 0 {
+		indexedOpening := false
+		if indexedCopyOpeningAllowed(req, d, offset, span, segDur) &&
+			verifiedIndexedCopyKeyframes(req.Info, d, req.Info.Keyframes, false, span, segDur) {
 			openingCount = req.IndexedCopyOpening
 			opened.skipped = ""
+			indexedOpening = true
 		}
 		shortenOpening = opened.skipped == ""
 		if shortenOpening {
@@ -1656,6 +2024,21 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		if fastStart {
 			opened.plan = openingRamp
 		}
+		const guardedHDRFirstCut = 500 * time.Millisecond
+		if guardedHDRDownscale && !fastStart && !req.AdaptiveHLS && req.Ramp.Version == 0 &&
+			req.Resume == nil && req.SegmentDuration <= 0 && offset == 0 && req.FirstSegmentAt == 0 &&
+			!req.ArchiveInput && d.Container == ContainerFMP4 && span > segDur && segDur >= 2*guardedHDRFirstCut {
+			// Split only the first cut. The existing chunk muxer forces the
+			// extra keyframe on the same encoder run and keeps every later
+			// boundary at its original media time.
+			if len(opening) == 0 {
+				opening = []time.Duration{segDur}
+			}
+			if opening[0] >= 2*guardedHDRFirstCut {
+				opening = append([]time.Duration{guardedHDRFirstCut, opening[0] - guardedHDRFirstCut}, opening[1:]...)
+				opened.plan = openingContinuous
+			}
+		}
 		plan = buildTimeline(span, segDur, timelineOptions{
 			steadyMode:      steadyMode,
 			opening:         opening,
@@ -1665,7 +2048,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			keyframes:       req.Info.Keyframes,
 			base:            base,
 			snap:            d.VideoCopy && len(req.Info.Keyframes) > 0,
-			strictKeyframes: adaptiveCopyAligned || (d.AndroidMatroskaHLS && d.Container == ContainerMatroska),
+			strictKeyframes: adaptiveCopyAligned || (d.AndroidMatroskaHLS && d.Container == ContainerMatroska) || (indexedOpening && len(opening) > 0),
 		})
 		total = plan.Total()
 		tracks = len(rungs) // one segment track per rung
@@ -1698,16 +2081,17 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			waitForRampIndex := indexInput != nil && d.Container == ContainerMPEGTS && adapt.FastStart
 			if replayProbe.packetOffset == offset && len(replayProbe.packets.peakPoints) > 0 {
 				sample = replayProbe.packets
-			} else if !shortenOpening && copySampleCannotFinish(req.Info, offset, m.copySampleBudget()) &&
+			} else if copySampleCannotFinish(req.Info, offset, m.copySampleBudget()) &&
 				(waitForRampIndex || !(d.Container == ContainerMPEGTS && adapt.FastStart)) {
 				// A high-bitrate source cannot deliver the packet budget
 				// within the sample's bound; the probe would time out with
-				// the same empty sample. Nothing here needs a partial one:
-				// no TS ramp handover and no shortened opening.
+				// the same empty sample, so it cannot shorten the opening
+				// either. Skip the doomed ffprobe scan and check whether
+				// the background container index already landed.
 				m.log.Debug("copy packet sample skipped: budget exceeds what its bound can read", "session", req.SessionID)
 				replayProbe.packetOffset, replayProbe.packets = offset, copyPacketSample{}
 				if indexInput != nil {
-					if waitForRampIndex {
+					if waitForRampIndex && !waitedForMKVIndex {
 						// The background index reads the small Cues table
 						// without competing for the opening media bytes. It
 						// can make the encoded opening available even when
@@ -1752,6 +2136,14 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		rampBoundary := d.Container == ContainerMPEGTS && adapt.FastStart && hasSampledRampBoundary(points, offset, nominal)
 		sampledRamp := offset > 0 && rampBoundary
 		oldOpeningCount := len(opening)
+		indexedOpeningFromIndex := false
+		if !shortenOpening && fromIndex && indexedCopyOpeningAllowed(req, d, offset, plan.span, segDur) &&
+			verifiedIndexedCopyKeyframes(req.Info, d, points, true, plan.span, segDur) {
+			openingCount = req.IndexedCopyOpening
+			opened.skipped = ""
+			shortenOpening = true
+			indexedOpeningFromIndex = true
+		}
 		if shortenOpening {
 			opening = shortCopyOpening(points, opening, segDur, openingCount)
 		}
@@ -1771,7 +2163,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			// imposing its incomplete index on the remaining timeline.
 			plan = buildTimeline(plan.span, segDur, timelineOptions{steadyMode: ModeCopy, opening: opening,
 				fastStart: indexed && rampBoundary, rampSegs: adapt.RampSegs, rampDur: adapt.RampDur,
-				keyframes: points, base: base, snap: indexed, strictKeyframes: adaptiveCopyAligned || (sample.complete && d.Container == ContainerMatroska)})
+				keyframes: points, base: base, snap: indexed, strictKeyframes: adaptiveCopyAligned || (sample.complete && d.Container == ContainerMatroska) || (indexedOpeningFromIndex && len(opening) > 0)})
 			total = plan.Total()
 		}
 		if len(rungs) > 0 {
@@ -1818,6 +2210,13 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if req.FirstSegmentAt > 0 && req.Resume == nil && proto == core.ProtocolHLS && plan != nil && base == 0 {
 		if at := plan.IndexAt(req.FirstSegmentAt); at > 0 && at < total {
 			startSeg = at
+		}
+	}
+	if proto == core.ProtocolHLS && plan != nil && total > 0 && !req.LiveInput {
+		if req.RestartPosition > 0 {
+			startSeg = min(total-1, plan.IndexAt(req.RestartPosition-base))
+		} else if req.RestartSegment != nil && *req.RestartSegment >= 0 && *req.RestartSegment < total {
+			startSeg = *req.RestartSegment
 		}
 	}
 	if err := m.admitStartEncoding(ctx, req, life, !req.AdaptiveHLS && d.EncodesVideo(req.Info)); err != nil {
@@ -1868,6 +2267,8 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		openingNote:             opened,
 		serialRungs:             req.QualityRungs || req.AdaptiveHLS,
 		adaptiveHLS:             req.AdaptiveHLS,
+		velaOpening:             req.VelaOpening,
+		velaRungSwitch:          req.VelaRungSwitch && (req.AdaptiveHLS || proto == core.ProtocolDASH),
 		coldSourceOpening:       coldOpening,
 		adaptiveUnavailable:     req.AdaptiveUnavailable,
 		sdrFallback:             req.SDRFallbackRungID,
@@ -1880,6 +2281,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		healTimestamps:          healTimestamps,
 		encoder:                 life,
 		id:                      id,
+		hardwareSession:         hardwareSession,
 		shortMedia:              req.ShortMedia,
 		activitySourceID:        req.ActivitySourceID,
 		shortMediaActivity:      req.ShortMediaActivity,
@@ -1950,9 +2352,15 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if softSubtitleStream != nil {
 		s.softSubtitleInputIndex = *softSubtitleStream
 	}
+	if req.FixedVelaRung != "" && !s.SetFixedVelaRung(req.FixedVelaRung) {
+		return nil, core.ErrNotAvailable
+	}
 	s.mu.Lock()
 	s.qualityPinned = req.QualityPinned
+	s.copyRecovery, s.recoveryLadder = req.CopyRecovery, req.CopyRecovery != nil
 	s.autoEncodeQuality = autoQuality
+	s.allowUnmeasuredH264Opening = allowUnmeasuredH264Opening
+	s.tryUnmeasuredSoftware = req.TryUnmeasuredSoftware
 	s.encoderQualityReason = qualityReason
 	s.staticTSQuality = req.StableTSOpening && s.container == ContainerMPEGTS
 	s.managedContinuation = managedContinuation
@@ -1991,6 +2399,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		}
 		s.dash = newDASHState(reps, m.opts.dashURLs, manifestID)
 		s.dash.pms = req.PMSDASH
+		s.dash.joinAudio = req.JoinAudioFragments
 	}
 	s.Touch()
 	s.log.Info("transcode session starting", "protocol", proto, "kind", d.Kind, "container", d.Container, "convertDolbyVision", d.ConvertDolbyVision,
@@ -2010,7 +2419,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	var err error
 	// A ladder has no selected rendition until the first media/init GET.
 	// Avoid encoding an expensive base only to discard it at that GET.
-	if !req.LazyStart && (len(rungs) <= 1 || len(warmAt) > 0) {
+	if !req.LazyStart && (len(rungs) <= 1 || len(warmAt) > 0 || req.RestartPosition > 0 || req.RestartSegment != nil) {
 		err = s.startRunForContextLocked(ctx, startSeg, false, "session start")
 	}
 	encodesVideo := s.decision.EncodesVideo(s.info)
@@ -2021,10 +2430,19 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 
 	life.mu.Lock()
 	m.mu.Lock()
-	if m.closed || ctx.Err() != nil || life.sealed || m.encoderIDs[id] != life {
+	expected := life
+	if replacing {
+		expected = previous.encoder
+	}
+	if m.closed || ctx.Err() != nil || life.sealed || m.encoderIDs[id] != expected ||
+		replacing && m.sessions[id] != previous {
 		m.mu.Unlock()
 		life.mu.Unlock()
 		return nil, errors.New("transcode: manager closed or start canceled")
+	}
+	if replacing {
+		life.id = id
+		m.encoderIDs[id] = life
 	}
 	if prev := m.sessions[id]; prev != nil && prev.countedAsTranscode {
 		m.activeTranscodes.Add(-1)
@@ -2037,6 +2455,19 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	m.mu.Unlock()
 	life.mu.Unlock()
 	s.startResumeWarm(ctx, req)
+	m.log.Info("hls start timing",
+		"session", id,
+		"container", d.Container,
+		"video_copy", d.VideoCopy,
+		"measured_mkv", measuredMKV,
+		"shortened_opening", opened.shortened,
+		"keyframes", len(req.Info.Keyframes),
+		"keyframe_wait_ms", keyframeIndexWait.Milliseconds(),
+		"damage_probe_ms", damageProbeTime.Milliseconds(),
+		"copy_origin_ms", copyOriginProbeTime.Milliseconds(),
+		"packet_sample_ms", packetSampleTime.Milliseconds(),
+		"total_ms", time.Since(setupStarted).Milliseconds(),
+	)
 	return s, nil
 }
 
@@ -2125,7 +2556,7 @@ func (m *Manager) reaper() {
 			return
 		case <-t.C:
 			m.reapIdle(m.now())
-			if cache, ok := m.hardware().feat.decode.(*decodeProbeCache); ok {
+			if cache, ok := m.currentHardware().feat.decode.(*decodeProbeCache); ok && !cache.nonblocking {
 				cache.retryExpired()
 			}
 			m.closeRetiredHardwareIfIdle()
@@ -2210,6 +2641,7 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	if !m.closed {
 		m.closed = true
+		m.stopCooldownTimerLocked()
 		if m.rtxSetup != nil {
 			m.rtxSetup.cancel()
 		}
@@ -2221,7 +2653,7 @@ func (m *Manager) Close() error {
 		}
 		close(m.stop)
 		for _, holder := range append([]*transcodeSlot(nil), m.slotHolders...) {
-			if holder.priority == SlotBackground {
+			if holder.priority == SlotBackground || holder.priority == SlotRemote {
 				m.releaseSlotLocked(holder)
 			}
 		}
@@ -2304,8 +2736,21 @@ func (m *Manager) Close() error {
 
 func (m *Manager) drainShutdownWorkers(done chan struct{}, legacyHTTP []*httpSession, retired []*hardwareState) {
 	defer close(done)
+	if m.hardwareSourceDone != nil {
+		<-m.hardwareSourceDone
+	}
+	if m.hwDetect != nil {
+		<-m.hwDetect.done
+		if (m.hwDetect.forceDecodeEpoch > m.hwDetect.doneEpoch || m.hwDetect.faultEpoch != m.hwDetect.recoveryEpoch) &&
+			m.hwDetect.savedKey != "" {
+			m.invalidateHardwareCache(m.hwDetect.savedKey)
+		}
+	}
 	var workers sync.WaitGroup
-	if st := m.hardware(); st != nil && st != emptyHardwareState {
+	st := m.currentHardware()
+	keys := m.hardwareKeys.Load()
+	saveHardware := keys != nil && keys.full != "" && hardwareBaselineComplete(st)
+	if st != nil && st != emptyHardwareState {
 		workers.Go(st.close)
 	}
 	for _, old := range retired {
@@ -2318,6 +2763,9 @@ func (m *Manager) drainShutdownWorkers(done chan struct{}, legacyHTTP []*httpSes
 	}
 	m.continuousWG.Wait()
 	workers.Wait()
+	if saveHardware {
+		m.writeHardwareCache(st, *keys)
+	}
 }
 
 // ExtractSubtitle writes an embedded text subtitle stream as WebVTT. It
@@ -2508,7 +2956,7 @@ func (m *Manager) streamSubtitle(ctx context.Context, args []string, w io.Writer
 func (m *Manager) runSubtitleStream(ctx context.Context, args []string, w io.Writer, stderr *tailWriter) error {
 	ctx, cancel := context.WithTimeout(ctx, maxProcessLifetime)
 	defer cancel()
-	if err := m.runner.Run(ctx, Command{Path: m.hardware().ffmpeg, Args: args, Stdout: w, Stderr: stderr}); err != nil {
+	if err := m.runner.Run(ctx, Command{Path: m.currentHardware().ffmpeg, Args: args, Stdout: w, Stderr: stderr}); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -2550,7 +2998,7 @@ func (m *Manager) extractSubtitle(ctx context.Context, inputURL string, streamIn
 	if core.IsSubtitleRead(ctx) {
 		args = append([]string{"-xerror"}, args...)
 	}
-	err := m.runner.Run(ctx, Command{Path: m.hardware().ffmpeg, Args: args, Stdout: w, Stderr: &stderr})
+	err := m.runner.Run(ctx, Command{Path: m.currentHardware().ffmpeg, Args: args, Stdout: w, Stderr: &stderr})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -2594,4 +3042,54 @@ func segmentableAudio(info core.MediaInfo, d core.Decision) core.Decision {
 	d.AudioChannels = outputChannels(d.AudioCodec, a)
 	d.Reason += "; audio " + a.Codec + " cannot be segmented, re-encoded to " + d.AudioCodec
 	return d
+}
+
+// indexedCopyOpeningAllowed reports whether a copy HLS start may shorten its
+// leading segments onto verified source keyframes in one continuous copy run.
+// It enforces three player invariants:
+//   - VOD only (!LiveInput && !ArchiveInput) so live playlist deadlines are untouched.
+//   - Full steady segments (segDur >= DefaultSegmentDuration) on a title longer
+//     than count*segDur so every opening cut is an interior keyframe and the
+//     first VOD playlist response always carries >= 4 segments (>= 3 required
+//     by Chrome native HLS) with a single matching init segment.
+//   - Non-adaptive, non-ladder, non-resumed start at offset 0 so one continuous
+//     copy run produces the entire opening with no restart or discontinuity.
+func indexedCopyOpeningAllowed(req core.HLSRequest, d core.Decision, offset, span, segDur time.Duration) bool {
+	return req.IndexedCopyOpening > 1 && req.IndexedCopyOpening <= replayOpeningCount &&
+		(d.Container == ContainerFMP4 || d.Container == ContainerMatroska) && d.VideoCopy &&
+		req.Resume == nil && req.SegmentDuration <= 0 && req.FirstSegmentAt == 0 &&
+		offset == 0 && segDur >= DefaultSegmentDuration &&
+		span > time.Duration(req.IndexedCopyOpening)*segDur &&
+		!req.LiveInput && !req.ArchiveInput && !req.AdaptiveHLS && !req.QualityRungs
+}
+
+// verifiedIndexedCopyKeyframes reports whether points come from a verified
+// container keyframe index covering the title so strict keyframe snapping
+// places every segment (opening and steady) on a real keyframe. Android
+// Matroska HLS keeps its established contract when callers supply pre-resolved
+// keyframes without KeyframesSource metadata.
+func verifiedIndexedCopyKeyframes(info core.MediaInfo, d core.Decision, points []core.KeyframePoint, fromIndex bool, span, segDur time.Duration) bool {
+	if len(points) == 0 {
+		return false
+	}
+	if d.AndroidMatroskaHLS && d.Container == ContainerMatroska {
+		return true
+	}
+	if !fromIndex && !isVerifiedContainerKeyframeSource(info.KeyframesSource) {
+		return false
+	}
+	if info.FormatStartTime != nil && (*info.FormatStartTime < -time.Millisecond || *info.FormatStartTime > 100*time.Millisecond) {
+		return false
+	}
+	tailLimit := max(snapDriftSegments*max(segDur, DefaultSegmentDuration), 30*time.Second)
+	return span-points[len(points)-1].Time <= tailLimit
+}
+
+func isVerifiedContainerKeyframeSource(src core.KeyframeIndexSource) bool {
+	switch src {
+	case core.KeyframeIndexMKVCues, core.KeyframeIndexMP4STSS, core.KeyframeIndexMP4SIDX:
+		return true
+	default:
+		return false
+	}
 }

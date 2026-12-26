@@ -5,6 +5,7 @@ import { useCollectionLibraries } from "../collections/ContentScope";
 // draft, so the page behind it previews it as you go.
 import {
   Badge,
+  type ContextMenuEntry,
   Button,
   Input,
   Select,
@@ -37,6 +38,7 @@ import {
   type ReactNode,
 } from "react";
 import { Link, useLocation } from "react-router-dom";
+import { ActionMenu } from "../../components/ActionMenu";
 import { Drawer } from "../../components/Drawer";
 import { checkLivePreview } from "./previewRatings";
 import { editCollectionHref, newCollectionHref } from "../collections/links";
@@ -48,6 +50,7 @@ import { viewerName } from "../../components/pickers";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { api, errorMessage, isAbort } from "../../lib/api";
+import { formatNumber } from "../../lib/format";
 import type { CollectionSpec, Viewer } from "../../lib/contract";
 import {
   MAX_ROWS_PER_LIBRARY_ROW,
@@ -395,7 +398,7 @@ function PickButton({
           aria-label={e.title}
           onClick={() => onPick(e.source, e.params)}
           className={cn(
-            "block w-full rounded-lg border border-transparent px-2.5 py-1.5 text-start hover:border-border hover:bg-surface",
+            "block w-full rounded-lg border border-transparent px-2.5 py-1.5 text-start hover:border-border hover:bg-surface max-md:min-h-10",
             e.existingRowId && "pe-20",
           )}
         >
@@ -430,7 +433,7 @@ function PickButton({
               event.preventDefault();
               jumpToRow(e.existingRowId!);
             }}
-            className="absolute end-2 top-2 text-[11px] text-primary underline"
+            className="absolute end-2 top-2 text-[11px] text-primary underline max-md:top-0 max-md:inline-flex max-md:min-h-10 max-md:items-center"
           >
             {t("used here")}
           </a>
@@ -623,7 +626,7 @@ function SourcePicker({
           {canCollect ? (
             <Link
               to={newCollectionLink(pageKey, editingFor, position, q.trim(), collectionReturn)}
-              className="font-medium text-primary hover:underline"
+              className="font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
             >
               {t("Make one: Describe it →")}
             </Link>
@@ -633,7 +636,7 @@ function SourcePicker({
       {canCollect && !groups.some((group) => group.group === "collections") ? (
         <Link
           to={newCollectionLink(pageKey, editingFor, position, undefined, collectionReturn)}
-          className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+          className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline max-md:min-h-10"
         >
           <Plus size={13} /> {t("New collection…")}
         </Link>
@@ -781,7 +784,7 @@ function FacetPicker({
           ) : values === null ? (
             <Spinner size={14} />
           ) : (
-            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+            <div className="flex flex-wrap gap-1.5 md:max-h-40 md:overflow-y-auto">
               {values.map((v) => (
                 <button
                   key={v.value}
@@ -789,7 +792,7 @@ function FacetPicker({
                   disabled={disabled}
                   onClick={() => onChange(v.value)}
                   className={cn(
-                    "rounded-full border px-2.5 py-0.5 text-xs",
+                    "rounded-full border px-2.5 py-0.5 text-xs max-md:min-h-10 max-md:px-3",
                     v.value === value
                       ? "border-primary bg-primary text-primary-fg"
                       : "border-border hover:border-primary",
@@ -838,39 +841,41 @@ function CollectionOrder({
           return (
             <li
               key={id}
-              className="flex items-center gap-1 rounded-lg border border-border px-2 py-1"
+              className="flex flex-wrap items-center gap-1 rounded-lg border border-border px-2 py-1 sm:flex-nowrap"
             >
               <span className="min-w-0 flex-1 truncate">{name}</span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={t("Move {name} up", { name })}
-                disabled={disabled || index === 0}
-                onClick={() => move(index, -1)}
-              >
-                <ArrowUp size={14} />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={t("Move {name} down", { name })}
-                disabled={disabled || index === ids.length - 1}
-                onClick={() => move(index, 1)}
-              >
-                <ArrowDown size={14} />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={t("Remove {name}", { name })}
-                disabled={disabled}
-                onClick={() => onChange(ids.filter((other) => other !== id).join(","))}
-              >
-                <X size={14} />
-              </Button>
+              <div className="flex items-center gap-1 max-sm:w-full max-sm:justify-end sm:contents">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={t("Move {name} up", { name })}
+                  disabled={disabled || index === 0}
+                  onClick={() => move(index, -1)}
+                >
+                  <ArrowUp size={14} />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={t("Move {name} down", { name })}
+                  disabled={disabled || index === ids.length - 1}
+                  onClick={() => move(index, 1)}
+                >
+                  <ArrowDown size={14} />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={t("Remove {name}", { name })}
+                  disabled={disabled}
+                  onClick={() => onChange(ids.filter((other) => other !== id).join(","))}
+                >
+                  <X size={14} />
+                </Button>
+              </div>
             </li>
           );
         })}
@@ -1182,7 +1187,7 @@ function LibraryOrder({
                   disabled={disabled || i === 0}
                   onClick={() => move(i, i - 1)}
                   aria-label={t("Move {library} earlier", { library: name(id) })}
-                  className="rounded p-0.5 hover:bg-surface disabled:opacity-30"
+                  className="rounded p-0.5 hover:bg-surface disabled:opacity-30 max-md:inline-flex max-md:size-9 max-md:items-center max-md:justify-center"
                 >
                   <ChevronLeft size={11} />
                 </button>
@@ -1191,7 +1196,7 @@ function LibraryOrder({
                   disabled={disabled || i === chosen.length - 1}
                   onClick={() => move(i, i + 1)}
                   aria-label={t("Move {library} later", { library: name(id) })}
-                  className="rounded p-0.5 hover:bg-surface disabled:opacity-30"
+                  className="rounded p-0.5 hover:bg-surface disabled:opacity-30 max-md:inline-flex max-md:size-9 max-md:items-center max-md:justify-center"
                 >
                   <ChevronRight size={11} />
                 </button>
@@ -1202,7 +1207,7 @@ function LibraryOrder({
               disabled={disabled || chosen.length === 1}
               onClick={() => onChange(chosen.filter((x) => x !== id))}
               aria-label={t("Remove {library}", { library: name(id) })}
-              className="rounded p-0.5 hover:bg-surface disabled:opacity-30"
+              className="rounded p-0.5 hover:bg-surface disabled:opacity-30 max-md:inline-flex max-md:size-9 max-md:items-center max-md:justify-center"
             >
               <X size={11} />
             </button>
@@ -1218,7 +1223,7 @@ function LibraryOrder({
               type="button"
               disabled={disabled}
               onClick={() => onChange([...chosen, l.id])}
-              className="inline-flex items-center gap-1 rounded-full border border-dashed border-border px-2 py-0.5 text-xs text-fg-muted hover:border-primary hover:text-primary"
+              className="inline-flex items-center gap-1 rounded-full border border-dashed border-border px-2 py-0.5 text-xs text-fg-muted hover:border-primary hover:text-primary max-md:min-h-10 max-md:px-3"
             >
               <Plus size={11} /> {l.name}
             </button>
@@ -1269,7 +1274,7 @@ function lookLabel(k: LookKind): string {
     case "posters":
       return t("Posters");
     case "landscape":
-      return t("Landscape");
+      return t("Wide cards");
     case "hero":
       return t("Hero");
     case "squares":
@@ -1398,7 +1403,7 @@ function LookSection({
               ? "grid-cols-2"
               : choices.length > 3
                 ? "grid-cols-2 sm:grid-cols-4"
-                : "grid-cols-3",
+                : "grid-cols-2 sm:grid-cols-3",
           )}
         >
           {choices.map((k) => {
@@ -1409,10 +1414,13 @@ function LookSection({
                 type="button"
                 role="radio"
                 aria-checked={on}
-                onClick={() =>
+                onClick={() => {
                   // The row's usual look follows the source; the others are set.
-                  k === usual ? patch({ style: "", card: "" }) : patch(LOOK_VALUES[k])
-                }
+                  const clearBackdrop =
+                    k !== "landscape" && k !== "hero" ? { cleanBackdrop: undefined } : {};
+                  if (k === usual) patch({ style: "", card: "", ...clearBackdrop });
+                  else patch({ ...LOOK_VALUES[k], ...clearBackdrop });
+                }}
                 className={cn(
                   "flex flex-col items-stretch gap-1.5 rounded-lg border p-2 text-left transition-colors",
                   on
@@ -1435,12 +1443,37 @@ function LookSection({
           <p className="text-xs text-fg-muted">
             {listen
               ? t(
-                  "Plex, Vela and Silo show these looks; Jellyfin and Emby keep their own. Tiles and Track list are Vela's listening layouts.",
+                  "Squares and Round work in Plex, Vela and Silo; Tiles and Track list are Vela's listening layouts.",
                 )
-              : t("Plex, Vela and Silo show these looks; Jellyfin and Emby keep their own.")}
+              : t(
+                  "Posters work everywhere. Wide cards show in Vela, Jellyfin, Emby and Apple TV; Hero shows in Plex Web and Vela. Other apps keep clean posters.",
+                )}
           </p>
         ) : null}
       </div>
+      {!collectionCards && !listen && (current === "landscape" || current === "hero") ? (
+        <Line
+          label={t("Card artwork")}
+          hint={
+            look.cleanBackdrop
+              ? t("Shows a plain backdrop without a name or logo.")
+              : t(
+                  "Uses existing titled artwork when available, otherwise adds the logo or title on the backdrop.",
+                )
+          }
+        >
+          <Segmented
+            ariaLabel={t("Card artwork")}
+            size="sm"
+            value={look.cleanBackdrop ? "clean" : "logo"}
+            onChange={(v) => patch({ cleanBackdrop: v === "clean" || undefined })}
+            options={[
+              { value: "logo", label: t("Titled artwork") },
+              { value: "clean", label: t("Clean backdrop") },
+            ]}
+          />
+        </Line>
+      ) : null}
       {!collectionCards ? (
         <>
           <Line
@@ -1475,7 +1508,7 @@ function LookSection({
                 value={triState(look.trailer)}
                 onChange={(v) => patch({ trailer: fromTri(v) })}
                 options={[
-                  { value: "source", label: t("Follow the source") },
+                  { value: "source", label: t("Like the source") },
                   { value: "on", label: t("On") },
                   { value: "off", label: t("Off") },
                 ]}
@@ -1546,7 +1579,7 @@ function SeasonalHolidays({
             )
           }
         >
-          <summary className="cursor-pointer py-1 text-sm font-medium">
+          <summary className="cursor-pointer py-1 text-sm font-medium max-md:flex max-md:min-h-10 max-md:items-center">
             {holidayGroupLabel(group)}
           </summary>
           <div className="divide-y divide-line">
@@ -1564,7 +1597,7 @@ function SeasonalHolidays({
                 return (
                   <div key={holiday.id} className="space-y-2 py-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="inline-flex items-center gap-2 text-sm">
+                      <label className="inline-flex items-center gap-2 text-sm max-md:min-h-10">
                         <input
                           type="checkbox"
                           checked={choice.enabled && hasSource}
@@ -1576,7 +1609,7 @@ function SeasonalHolidays({
                       <Select
                         sheetTitle={`${holiday.label} · ${t("Collection")}`}
                         className="w-auto min-w-0"
-                        triggerClassName="max-w-56"
+                        triggerClassName="max-w-full sm:max-w-56"
                         aria-label={`${holiday.label} · ${t("Collection")}`}
                         value={exists ? choice.collectionId : ""}
                         disabled={disabled}
@@ -1686,7 +1719,7 @@ function ScheduleEditor({
               else onChange(presetSchedule(p.value));
             }}
             className={cn(
-              "rounded-full border px-2.5 py-0.5 text-xs",
+              "rounded-full border px-2.5 py-0.5 text-xs max-md:min-h-10 max-md:px-3",
               shown === p.value
                 ? "border-primary bg-primary text-primary-fg"
                 : "border-border text-fg hover:border-primary",
@@ -1761,7 +1794,7 @@ function ScheduleEditor({
             <Input
               aria-label={t("From date")}
               type="date"
-              className="h-8 w-40"
+              className="h-8 w-full sm:w-40 max-md:h-10"
               value={range ? dateInput(range.from) : ""}
               onChange={(e) =>
                 set({
@@ -1781,7 +1814,7 @@ function ScheduleEditor({
             <Input
               aria-label={t("To date")}
               type="date"
-              className="h-8 w-40"
+              className="h-8 w-full sm:w-40 max-md:h-10"
               value={range ? dateInput(range.to) : ""}
               onChange={(e) =>
                 set({
@@ -1797,7 +1830,7 @@ function ScheduleEditor({
                 })
               }
             />
-            <label className="inline-flex items-center gap-1.5 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-xs max-md:min-h-10">
               <Switch
                 aria-label={t("Repeats every year")}
                 checked={Boolean(range?.yearly)}
@@ -1865,6 +1898,7 @@ function AudienceSection({
         <Segmented
           ariaLabel={t("Who sees it")}
           size="sm"
+          className="max-md:w-full max-md:[&>button]:flex-1"
           value={audience}
           onChange={(m) =>
             set({
@@ -1932,7 +1966,7 @@ function VisibilitySection({
             type="button"
             aria-expanded={more}
             onClick={() => setMore(!more)}
-            className="flex w-full items-center justify-between border-t border-border-subtle pt-3 text-left text-fg-muted"
+            className="flex w-full items-center justify-between border-t border-border-subtle pt-3 text-left text-fg-muted max-md:min-h-10"
           >
             {t("More options: never above or below, days a week, priority")}
             {more ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -2145,7 +2179,7 @@ function CollectionOpening({
       />
       {page ? (
         <>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-sm font-semibold">
               {previewing ? t("Page preview") : t("Rows on the collection page")}
             </h4>
@@ -2165,7 +2199,7 @@ function CollectionOpening({
                     key={entry.id}
                     className="min-w-0 space-y-2 rounded-lg border border-border p-3"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <ToolbarPicker
                         ariaLabel={t("Row source")}
                         value={entry.source.kind}
@@ -2288,12 +2322,17 @@ function ContentTab({
       </div>
     );
   }
+  const singleLibrary =
+    ctx.library?.name ??
+    (!row.scope.perLibrary && row.scope.libraries?.length === 1
+      ? ctx.libraries.find((library) => library.id === row.scope.libraries?.[0])?.name
+      : undefined);
   const rows = result.rows.map((entry) => ({
     ...checkLivePreview(entry, ctx.previewRating),
     title:
       fillLibrary(
         entry.title,
-        ctx.libraries.find((library) => library.id === entry.library)?.name,
+        ctx.libraries.find((library) => library.id === entry.library)?.name ?? singleLibrary,
       ) ||
       source?.title ||
       t("Row"),
@@ -2354,7 +2393,7 @@ function ContentTab({
       {rows.map((r) => (
         <section key={r.hubId} className="space-y-2.5" aria-label={r.title}>
           {fanOut ? (
-            <h4 className="sticky -top-5 z-10 -mx-1 flex items-baseline justify-between gap-2 bg-bg/95 px-1 py-1.5 text-sm font-semibold text-fg backdrop-blur">
+            <h4 className="z-10 -mx-1 flex items-baseline justify-between gap-2 bg-bg/95 px-1 py-1.5 text-sm font-semibold text-fg backdrop-blur md:sticky md:-top-5 [@media(max-height:32rem)]:static">
               <span className="truncate">{r.title}</span>
               <span className="shrink-0 text-xs font-normal text-fg-muted">
                 {tn(r.items?.length ?? 0, "{count} title", "{count} titles")}
@@ -2403,6 +2442,8 @@ export function RowDrawer({
   onAddCopy,
   onRemove,
   removeLabel,
+  onSplit,
+  splitCount,
   onChangeSource,
   onTab,
 }: {
@@ -2425,6 +2466,8 @@ export function RowDrawer({
   onAddCopy?: () => void;
   onRemove?: () => void;
   removeLabel?: string;
+  onSplit?: () => void;
+  splitCount?: number;
   onChangeSource: () => void;
   onTab: (tab: "settings" | "content") => void;
 }) {
@@ -2444,9 +2487,15 @@ export function RowDrawer({
     state?.kind === "edit"
       ? ctx.rowPreviews?.find((preview) => preview.hubId === state.hubId)?.library
       : undefined;
+  const singleLibrary =
+    ctx.library?.name ??
+    (!row?.scope.perLibrary && row?.scope.libraries?.length === 1
+      ? ctx.libraries.find((library) => library.id === row.scope.libraries?.[0])?.name
+      : undefined);
   const titleLibrary =
     fanOut.find((library) => library.id === previewLibrary)?.name ??
-    (fanOut.length === 1 ? fanOut[0]?.name : undefined);
+    (fanOut.length === 1 ? fanOut[0]?.name : undefined) ??
+    singleLibrary;
   const refParam = source?.params?.find((p) => p.type === "ref" && p.required);
   const refLabel =
     refParam && row?.source.params?.[refParam.key]
@@ -2554,6 +2603,15 @@ export function RowDrawer({
   const facetLibrary =
     ctx.library?.id ?? row?.scope.libraries?.[0] ?? source?.libraries?.[0] ?? null;
   const libraryTitle = ctx.library === null && source?.split;
+  const supportsLibraryTag = Boolean(row?.scope.perLibrary || singleLibrary);
+  const hasLibraryTag = (row?.name ?? "").includes("{library}");
+  const insertLibraryTag = () => {
+    if (!row) return;
+    const tag = "{library}";
+    const current = (row.name ?? "").trim();
+    const base = (current || sourceTitle).slice(0, 80 - tag.length - 1).trimEnd();
+    onChange({ ...row, name: base ? `${base} ${tag}` : tag });
+  };
   const tab = (state && !picking ? state.tab : undefined) ?? "settings";
   const addSummary =
     row && source && fanOut.length > 1
@@ -2587,6 +2645,30 @@ export function RowDrawer({
     const body = bodyStart.current?.closest<HTMLElement>(".row-drawer-scroll");
     if (body) body.scrollTop = 0;
   }, [state?.kind, picking, row?.id, tab]);
+  const removeActionLabel =
+    removeLabel ??
+    (ctx.editingFor
+      ? row?.placement.mode === "hide"
+        ? t("Show again")
+        : t("Hide for {viewer}", { viewer: viewerName(ctx.editingFor) })
+      : t("Remove from {page}", { page: ctx.pageName }));
+  const splitActionLabel = t("Split into {count} rows", {
+    count: formatNumber(splitCount ?? fanOut.length),
+  });
+  const splitAction =
+    !adding && !viewerOnly && row?.scope.perLibrary && fanOut.length > 1 ? onSplit : undefined;
+  const footerActions: ContextMenuEntry[] = [];
+  if (onRemove) {
+    footerActions.push({
+      key: "remove",
+      label: removeActionLabel,
+      danger: true,
+      onSelect: onRemove,
+    });
+  }
+  if (splitAction) {
+    footerActions.push({ key: "split", label: splitActionLabel, onSelect: splitAction });
+  }
   return (
     <Drawer
       onExitComplete={onExitComplete}
@@ -2630,19 +2712,36 @@ export function RowDrawer({
             </div>
           </div>
         ) : (
-          <div className="flex w-full items-center justify-between">
-            {onRemove ? (
-              <Button variant="ghost" className="text-destructive" onClick={onRemove}>
-                {removeLabel ??
-                  (ctx.editingFor
-                    ? row?.placement.mode === "hide"
-                      ? t("Show again")
-                      : t("Hide for {viewer}", { viewer: viewerName(ctx.editingFor) })
-                    : t("Remove from {page}", { page: ctx.pageName }))}
-              </Button>
-            ) : (
-              <span />
-            )}
+          <div className="flex w-full items-center justify-between gap-2 sm:flex-wrap">
+            <div className="flex items-center gap-2 sm:flex-wrap">
+              {onRemove ? (
+                <Button
+                  variant="ghost"
+                  className="hidden text-destructive sm:inline-flex"
+                  onClick={onRemove}
+                >
+                  {removeActionLabel}
+                </Button>
+              ) : null}
+              {splitAction ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="hidden sm:inline-flex"
+                  onClick={splitAction}
+                >
+                  {splitActionLabel}
+                </Button>
+              ) : null}
+              {footerActions.length ? (
+                <ActionMenu
+                  variant="outline"
+                  className="size-8 sm:hidden"
+                  items={footerActions}
+                  scrollable
+                />
+              ) : null}
+            </div>
             {row ? (
               <div className="flex gap-2">
                 <Button variant="ghost" onClick={onClose}>
@@ -2776,7 +2875,7 @@ export function RowDrawer({
                     )}
                     <button
                       type="button"
-                      className="font-medium text-primary underline"
+                      className="font-medium text-primary underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
                       onClick={() => {
                         onChange({ ...row, look: { ...row.look, skipRepeats: undefined } });
                       }}
@@ -2860,7 +2959,7 @@ export function RowDrawer({
                         <Link
                           to={editCollection}
                           aria-describedby={scopeHintId}
-                          className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                          className="inline-flex items-center gap-1 font-medium text-primary hover:underline max-md:min-h-10"
                         >
                           <Pencil size={11} /> {t("Edit collection")}
                         </Link>
@@ -2942,7 +3041,7 @@ export function RowDrawer({
                 {source?.kind === "collection" && !viewerOnly ? (
                   <Link
                     to={newCollectionLink(ctx.pageKey, ctx.editingFor)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline max-md:min-h-10"
                   >
                     <Plus size={12} /> {t("New collection…")}
                   </Link>
@@ -2954,7 +3053,9 @@ export function RowDrawer({
                 ) : null}
                 {source && visibleParams.some((p) => p.more) ? (
                   <details className="border-t border-border-subtle pt-3">
-                    <summary className="cursor-pointer text-fg-muted">{t("More options")}</summary>
+                    <summary className="cursor-pointer text-fg-muted max-md:flex max-md:min-h-10 max-md:items-center">
+                      {t("More options")}
+                    </summary>
                     <div className="mt-3 space-y-3">
                       {visibleParams
                         .filter((p) => p.more)
@@ -2975,19 +3076,43 @@ export function RowDrawer({
                 <Line
                   label={t("Name for this row")}
                   hint={
-                    row.scope.perLibrary
-                      ? t("Use the tag to put each library’s name in its row title.")
-                      : libraryTitle
-                        ? t("A combined row leaves the library name out of the title.")
-                        : t("Leave it empty to use the source's name.")
+                    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span>
+                        {row.scope.perLibrary
+                          ? t("Type {tag} to include each library’s name in its row title.", {
+                              tag: "{library}",
+                            })
+                          : singleLibrary
+                            ? t(
+                                "Leave it empty to use the source's name, or type {tag} for {library}.",
+                                { tag: "{library}", library: singleLibrary },
+                              )
+                            : libraryTitle
+                              ? t("A combined row leaves the library name out of the title.")
+                              : t("Leave it empty to use the source's name.")}
+                      </span>
+                      {supportsLibraryTag && !viewerOnly && !hasLibraryTag ? (
+                        <button
+                          type="button"
+                          className="font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-8 max-md:items-center"
+                          onClick={insertLibraryTag}
+                        >
+                          {t("Insert {tag}", { tag: "{library}" })}
+                        </button>
+                      ) : null}
+                    </span>
                   }
                 >
                   <Input
                     aria-label={t("Name for this row")}
-                    className="h-8 w-56"
+                    className="h-8 w-full sm:w-56 max-md:h-10"
                     maxLength={80}
                     disabled={viewerOnly}
-                    placeholder={libraryTitle ? `${sourceTitle} {library}` : sourceTitle}
+                    placeholder={
+                      row.scope.perLibrary && libraryTitle
+                        ? `${sourceTitle} {library}`
+                        : sourceTitle
+                    }
                     value={row.name ?? ""}
                     onChange={(e) => onChange({ ...row, name: e.currentTarget.value || undefined })}
                   />

@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"math"
@@ -14,6 +15,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
+var errBroadcastFirstMediaPending = fmt.Errorf("broadcast still waiting for first media: %w", core.ErrNotAvailable)
+
 // awaitBroadcastCushion waits for playable media before returning a tune URL.
 // Handovers can gather a larger buffer while the previous rendition plays.
 func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlayable bool, minSegments int) error {
@@ -25,6 +28,9 @@ func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlay
 	targets := 0
 	if !firstPlayable || core.LiveHandover(ctx) {
 		targets = 3
+		if lease.broadcast.pictureNow().quickStart {
+			targets = 2
+		}
 	}
 	firstLimit := max(12*time.Second, segment*4)
 	cushionLimit := max(3*time.Second, segment*time.Duration(targets)+2*time.Second)
@@ -43,10 +49,14 @@ func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlay
 		}
 		firstWait, cancel := context.WithTimeout(ctx, firstLimit)
 		latest, err = index.Wait(firstWait, -1)
+		waitErr := firstWait.Err()
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(waitErr, context.DeadlineExceeded) {
+				return errBroadcastFirstMediaPending
 			}
 			return core.ErrNotAvailable
 		}
@@ -223,9 +233,9 @@ func (s *Service) ensureBroadcastRejoin(ss *session, stale *broadcastLease) <-ch
 	return done
 }
 
-// broadcastWindow takes a snapshot for HLS and can wait for DASH, whose
-// manifest describes actual media rather than an empty live window.
-func (s *Service) broadcastWindow(ctx context.Context, ss *session, r *http.Request, lease *broadcastLease, hls bool) (transcode.SegmentIndex, []transcode.Segment, error) {
+// broadcastWindow lists the viewer's timeline for HLS and can wait for DASH,
+// whose manifest describes actual media rather than an empty live window.
+func (s *Service) broadcastWindow(ctx context.Context, ss *session, r *http.Request, lease *broadcastLease, hls bool) (transcode.SegmentIndex, []deliverySegment, error) {
 	ctx, unbind := ss.bindContext(ctx)
 	defer unbind()
 	if !hls {
@@ -247,8 +257,18 @@ func (s *Service) broadcastWindow(ctx context.Context, ss *session, r *http.Requ
 	if hls {
 		index, err = lease.output()
 		if err != nil {
+			// What the viewer already has stays listed while the channel restarts.
 			s.ensureBroadcastRejoin(ss, lease)
-			return nil, nil, nil
+			index = nil
+			if ss.delivery.started() {
+				// So does the last piece the old encoder finished as it ended.
+				lease.mu.Lock()
+				ended := lease.attached
+				lease.mu.Unlock()
+				if ended != nil {
+					s.followOutput(ss, ended.encoder.Segments())
+				}
+			}
 		}
 	} else {
 		index, err = s.broadcastSegments(ctx, ss)
@@ -266,55 +286,80 @@ func (s *Service) broadcastWindow(ctx context.Context, ss *session, r *http.Requ
 	if !openingUntil.IsZero() && browserRelayStartup(caps) {
 		minSegments = browserOpeningSegments
 	}
-	latest, ok := index.Latest()
-	if !ok || (minSegments > 1 && len(index.Since(-1, minSegments)) < minSegments) {
+	if index != nil && !ss.delivery.started() {
+		latest, ok := index.Latest()
+		if !ok || (minSegments > 1 && len(index.Since(-1, minSegments)) < minSegments) {
+			if hls {
+				return index, nil, nil
+			}
+			deadline := time.Now().Add(broadcastSegment(lease) / 2)
+			if openingUntil.After(deadline) {
+				deadline = openingUntil
+			}
+			wait, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			after := int64(-1)
+			if ok {
+				after = latest.Seq
+			}
+			for {
+				latest, err = index.Wait(wait, after)
+				if err != nil || minSegments == 1 || len(index.Since(-1, minSegments)) >= minSegments {
+					break
+				}
+				after = latest.Seq
+			}
+			if err != nil {
+				// No playlist exists yet, including when a cold encoder exits before
+				// publishing. Tell clients to retry rather than report a bad gateway.
+				return nil, nil, core.ErrNotAvailable
+			}
+		}
+	}
+	fresh := !ss.delivery.started()
+	s.followOutput(ss, index)
+	if fresh && lease != nil && lease.broadcast.shared() && ss.delivery.started() {
+		lease.mu.Lock()
+		limit, first := lease.limit, lease.from
+		lease.mu.Unlock()
+		s.sessionLog(ss).Info("live viewer starts", "limit_kbps", limit, "first_segment", first)
+	}
+	end, _, ok := ss.delivery.end()
+	if !ok {
 		if hls {
 			return index, nil, nil
 		}
-		deadline := time.Now().Add(broadcastSegment(lease) / 2)
-		if openingUntil.After(deadline) {
-			deadline = openingUntil
-		}
-		wait, cancel := context.WithDeadline(ctx, deadline)
-		defer cancel()
-		after := int64(-1)
-		if ok {
-			after = latest.Seq
-		}
-		for {
-			latest, err = index.Wait(wait, after)
-			if err != nil || minSegments == 1 || len(index.Since(-1, minSegments)) >= minSegments {
-				break
-			}
-			after = latest.Seq
-		}
-		if err != nil {
-			// No playlist exists yet, including when a cold encoder exits before
-			// publishing. Tell clients to retry rather than report a bad gateway.
-			return nil, nil, core.ErrNotAvailable
-		}
-		latest, _ = index.Latest()
+		return nil, nil, core.ErrNotAvailable
 	}
-	end := latest.Start.Add(latest.Duration)
-	from := s.broadcastWindowStart(lease, end)
+	from, floor := s.deliveryStart(lease, end), s.deliveryFloor(lease, end)
 	if rawOffset != "" {
 		end = end.Add(-offset)
-		from = end.Add(-s.latencyPolicy().PlaylistWindow())
+		if from = end.Add(-s.latencyPolicy().PlaylistWindow()); from.Before(floor) {
+			from = floor
+		}
 	}
-	segments, err := s.broadcastPlaylistWindow(ctx, ss, index, from, end)
+	segments, err := s.deliveryWindow(ctx, ss, from, end)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(segments) == 0 && !hls {
 		return nil, nil, core.ErrNotAvailable
 	}
-	if openingUntil.IsZero() {
+	if openingUntil.IsZero() || index == nil {
 		return index, segments, nil
 	}
 	media, checksPlayable := index.(interface {
 		Playable([]transcode.Segment, bool, bool) bool
 	})
-	if len(segments) < minSegments || checksPlayable && !media.Playable(segments, broadcastUsesFMP4(caps), false) {
+	var current []transcode.Segment
+	for _, segment := range segments {
+		if segment.span.index == index {
+			source := segment.Segment
+			source.Seq -= segment.span.shift
+			current = append(current, source)
+		}
+	}
+	if len(segments) < minSegments || checksPlayable && !media.Playable(current, broadcastUsesFMP4(caps), false) {
 		if hls {
 			return index, nil, nil
 		}
@@ -328,6 +373,7 @@ func (s *Service) broadcastWindow(ctx context.Context, ss *session, r *http.Requ
 	return index, segments, nil
 }
 
+// broadcastPlaylistWindow checks an output a viewer is about to join.
 func (s *Service) broadcastPlaylistWindow(ctx context.Context, ss *session, index transcode.SegmentIndex, from, end time.Time) ([]transcode.Segment, error) {
 	ss.mu.Lock()
 	user := ss.user
@@ -379,7 +425,7 @@ func (s *Service) serveBroadcastPlaylist(w http.ResponseWriter, r *http.Request,
 	}
 	vela := caps.Protocol == "vela"
 	if vela {
-		window, err := broadcastLiveWindow(r.Context(), lease, index, segments)
+		window, err := ss.deliveryLiveWindow(r.Context(), lease, segments)
 		if err == nil {
 			writeLiveAnchor(w, window)
 		}
@@ -390,6 +436,8 @@ func (s *Service) serveBroadcastPlaylist(w http.ResponseWriter, r *http.Request,
 	var sequence int64
 	if len(segments) > 0 {
 		sequence = segments[0].Seq
+	} else if _, next, ok := ss.delivery.end(); ok {
+		sequence = next
 	} else {
 		lease.mu.Lock()
 		if lease.attached != nil {
@@ -419,14 +467,24 @@ func (s *Service) serveBroadcastPlaylist(w http.ResponseWriter, r *http.Request,
 	if offset > 0 {
 		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=-%.3f,PRECISE=NO\n", offset)
 	}
-	if fmp4 && len(segments) > 0 {
-		initURI := "resource/" + transcode.InitSegmentName
-		if !strings.Contains(r.URL.Path, "/livetv/sessions/") {
-			initURI = fmt.Sprintf("/livetv/sessions/%s/0/resource/%s", ss.info.ID, transcode.InitSegmentName)
-		}
-		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", withAuth(initURI, ss.streamGrant))
+	if len(segments) > 0 && segments[0].span.number > 1 {
+		fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", segments[0].span.number-1)
 	}
+	var span *deliverySpan
 	for _, seg := range segments {
+		if seg.span != span {
+			if span != nil {
+				b.WriteString("#EXT-X-DISCONTINUITY\n")
+			}
+			span = seg.span
+			if fmp4 {
+				initURI := "resource/" + span.initName()
+				if !strings.Contains(r.URL.Path, "/livetv/sessions/") {
+					initURI = fmt.Sprintf("/livetv/sessions/%s/0/resource/%s", ss.info.ID, span.initName())
+				}
+				fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", withAuth(initURI, ss.streamGrant))
+			}
+		}
 		uri := fmt.Sprintf("relay/%d.%s", seg.Seq, ext)
 		if !strings.Contains(r.URL.Path, "/livetv/sessions/") {
 			uri = fmt.Sprintf("/livetv/sessions/%s/0/relay/%d.%s", ss.info.ID, seg.Seq, ext)
@@ -440,68 +498,45 @@ func (s *Service) serveBroadcastPlaylist(w http.ResponseWriter, r *http.Request,
 	}
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
+	s.writeManifest(w, r, ss, b.String())
 }
-func (s *Service) serveBroadcastInit(w http.ResponseWriter, r *http.Request, ss *session) {
-	index, err := s.broadcastSegments(r.Context(), ss)
+func (s *Service) serveBroadcastInit(w http.ResponseWriter, r *http.Request, ss *session, name string) {
+	number, ok := deliveryInitNumber(name)
+	if !ok {
+		number = 1
+	}
+	span, err := s.deliveredSpan(r.Context(), ss, number)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "private, max-age=60")
-	index.ServeInit(w, r)
+	span.serveInit(w, r)
 }
-func (s *Service) serveBroadcastFMP4(w http.ResponseWriter, r *http.Request, ss *session, seq int64) {
-	index, err := s.broadcastSegments(r.Context(), ss)
+func (s *Service) serveBroadcastFMP4(w http.ResponseWriter, r *http.Request, ss *session, number int64) {
+	s.serveDelivered(w, r, ss, number, func(w http.ResponseWriter, span *deliverySpan, seq int64) { span.index.ServeFMP4(w, r, seq) })
+}
+func (s *Service) serveBroadcastTS(w http.ResponseWriter, r *http.Request, ss *session, number int64) {
+	s.serveDelivered(w, r, ss, number, func(w http.ResponseWriter, span *deliverySpan, seq int64) { span.index.ServeTS(w, r, seq) })
+}
+func (s *Service) serveDelivered(w http.ResponseWriter, r *http.Request, ss *session, number int64, serve func(http.ResponseWriter, *deliverySpan, int64)) {
+	span, seq, err := s.deliveredSegment(r.Context(), ss, number)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
-	segments := index.Since(seq-1, 1)
-	if len(segments) == 0 || segments[0].Seq != seq {
-		writeStreamError(w, core.ErrNotFound)
-		return
-	}
-	if !s.broadcastSegmentAllowed(r.Context(), ss, segments[0]) {
-		writeStreamError(w, core.ErrUnauthorized)
-		return
-	}
 	s.touchMedia(ss)
-	observed := s.observeMedia(w, ss)
+	observed := s.observeRequestedMedia(w, r, ss)
 	defer observed.done()
-	index.ServeFMP4(observed, r, seq)
+	serve(observed, span, seq)
 }
-func (s *Service) serveBroadcastTS(w http.ResponseWriter, r *http.Request, ss *session, seq int64) {
-	index, err := s.broadcastSegments(r.Context(), ss)
-	if err != nil {
-		writeStreamError(w, err)
-		return
-	}
-	segments := index.Since(seq-1, 1)
-	if len(segments) == 0 || segments[0].Seq != seq {
-		writeStreamError(w, core.ErrNotFound)
-		return
-	}
-	if !s.broadcastSegmentAllowed(r.Context(), ss, segments[0]) {
-		writeStreamError(w, core.ErrUnauthorized)
-		return
-	}
-	s.touchMedia(ss)
-	observed := s.observeMedia(w, ss)
-	defer observed.done()
-	index.ServeTS(observed, r, seq)
-}
+
+// serveBroadcastDASH writes one Period for each encoder run in the window. A
+// run keeps its own media clock, which the Period's offset maps to the session.
 func (s *Service) serveBroadcastDASH(w http.ResponseWriter, r *http.Request, ss *session) error {
-	index, segments, err := s.broadcastWindow(r.Context(), ss, r, nil, false)
+	_, segments, err := s.broadcastWindow(r.Context(), ss, r, nil, false)
 	if err != nil {
 		return err
-	}
-	codecs, width, height, bandwidth := index.Format()
-	first := segments[0]
-	if tracks, ok := index.(transcode.DASHSegmentIndex); ok {
-		return s.serveBroadcastTrackDASH(w, r, ss, tracks, segments)
 	}
 	ss.mu.Lock()
 	lease := ss.broadcast
@@ -509,62 +544,115 @@ func (s *Service) serveBroadcastDASH(w http.ResponseWriter, r *http.Request, ss 
 	if lease == nil {
 		return core.ErrNotAvailable
 	}
-	origin, err := lease.timelineOrigin(r.Context())
+	origin, err := ss.delivery.origin(func() (time.Time, error) { return lease.timelineOrigin(r.Context()) })
 	if err != nil {
 		return err
 	}
-	init := withAuth(fmt.Sprintf("/livetv/sessions/%s/0/dash/0/header", ss.info.ID), ss.streamGrant)
-	media := withAuth(fmt.Sprintf("/livetv/sessions/%s/0/dash/0/$Number$.m4s", ss.info.ID), ss.streamGrant)
-	minBufSec, windowSec, delaySec := s.broadcastDASHWindow(ss, lease, segments...)
-	var b strings.Builder
-	fmt.Fprintf(&b, `<?xml version="1.0" encoding="utf-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" availabilityStartTime="%s" publishTime="%s" minimumUpdatePeriod="PT2S" minBufferTime="PT%dS" timeShiftBufferDepth="PT%dS" suggestedPresentationDelay="PT%dS"><Period id="0" start="PT0S"><AdaptationSet mimeType="video/mp4" segmentAlignment="true"><Representation id="0" codecs="%s" width="%d" height="%d" bandwidth="%d"><SegmentTemplate timescale="1000000000" startNumber="%d" initialization="%s" media="%s"><SegmentTimeline>`, origin.UTC().Format(time.RFC3339Nano), s.o.Now().UTC().Format(time.RFC3339Nano), minBufSec, windowSec, delaySec, html.EscapeString(codecs), width, height, bandwidth, first.Seq, html.EscapeString(init), html.EscapeString(media))
-	for _, seg := range segments {
-		fmt.Fprintf(&b, `<S t="%d" d="%d"/>`, seg.Start.Sub(origin).Nanoseconds(), seg.Duration.Nanoseconds())
+	listed := make([]transcode.Segment, len(segments))
+	for i, segment := range segments {
+		listed[i] = segment.Segment
 	}
-	b.WriteString(`</SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>`)
+	minBufSec, windowSec, delaySec := s.broadcastDASHWindow(ss, lease, listed...)
+	var b strings.Builder
+	fmt.Fprintf(&b, `<?xml version="1.0" encoding="utf-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" availabilityStartTime="%s" publishTime="%s" minimumUpdatePeriod="PT2S" minBufferTime="PT%dS" timeShiftBufferDepth="PT%dS" suggestedPresentationDelay="PT%dS">`, origin.UTC().Format(time.RFC3339Nano), s.o.Now().UTC().Format(time.RFC3339Nano), minBufSec, windowSec, delaySec)
+	for len(segments) > 0 {
+		n := 1
+		for n < len(segments) && segments[n].span == segments[0].span {
+			n++
+		}
+		if err := writeBroadcastPeriod(&b, ss, origin, segments[:n]); err != nil {
+			return err
+		}
+		segments = segments[n:]
+	}
+	b.WriteString(`</MPD>`)
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
+	s.writeManifest(w, r, ss, b.String())
 	return nil
 }
-func (s *Service) serveBroadcastDASHPart(w http.ResponseWriter, r *http.Request, ss *session, rep int, seq int64, init bool) {
-	index, err := s.broadcastSegments(r.Context(), ss)
+
+func writeBroadcastPeriod(b *strings.Builder, ss *session, origin time.Time, segments []deliverySegment) error {
+	span := segments[0].span
+	tracks, separate, err := span.tracks()
 	if err != nil {
-		writeStreamError(w, err)
-		return
+		return err
 	}
-	tracks, separate := index.(transcode.DASHSegmentIndex)
-	if !separate && rep != 0 {
-		writeStreamError(w, core.ErrNotFound)
-		return
+	zero, start, offset, initQuery := origin, "PT0S", "", ""
+	if span.number > 1 {
+		if at, ok := span.mediaZero(); ok {
+			zero = at
+		}
+		start = "PT" + strconv.FormatFloat(span.start.Sub(origin).Seconds(), 'f', 9, 64) + "S"
+		offset = fmt.Sprintf(` presentationTimeOffset="%d"`, span.start.Sub(zero).Nanoseconds())
+		initQuery = "?run=" + strconv.Itoa(span.number)
 	}
-	if init {
-		if separate {
-			tracks.ServeDASHTrack(w, r, rep, seq, true)
+	fmt.Fprintf(b, `<Period id="%d" start="%s">`, span.number-1, start)
+	template := func(rep int) {
+		init := withAuth(fmt.Sprintf("/livetv/sessions/%s/0/dash/%d/header%s", ss.info.ID, rep, initQuery), ss.streamGrant)
+		media := withAuth(fmt.Sprintf("/livetv/sessions/%s/0/dash/%d/$Number$.m4s", ss.info.ID, rep), ss.streamGrant)
+		fmt.Fprintf(b, `<SegmentTemplate timescale="1000000000"%s startNumber="%d" initialization="%s" media="%s"><SegmentTimeline>`, offset, segments[0].Seq, html.EscapeString(init), html.EscapeString(media))
+		for _, seg := range segments {
+			fmt.Fprintf(b, `<S t="%d" d="%d"/>`, seg.Start.Sub(zero).Nanoseconds(), seg.Duration.Nanoseconds())
+		}
+		b.WriteString(`</SegmentTimeline></SegmentTemplate></Representation></AdaptationSet>`)
+	}
+	if !separate {
+		codecs, width, height, bandwidth := span.format()
+		fmt.Fprintf(b, `<AdaptationSet mimeType="video/mp4" segmentAlignment="true"><Representation id="0" codecs="%s" width="%d" height="%d" bandwidth="%d">`, html.EscapeString(codecs), width, height, bandwidth)
+		template(0)
+	}
+	// Separate AdaptationSets give browser capability checks real audio parameters.
+	// Older clients otherwise guess a 1 Hz sample rate for multiplexed video/audio.
+	for rep, t := range tracks {
+		fmt.Fprintf(b, `<AdaptationSet contentType="%s" mimeType="%s/mp4" segmentAlignment="true"><Representation id="%d" codecs="%s" bandwidth="%d"`, t.Kind, t.Kind, rep, html.EscapeString(t.Codec), t.Bandwidth)
+		if t.Kind == "audio" {
+			fmt.Fprintf(b, ` audioSamplingRate="%d">`, t.SampleRate)
+			fmt.Fprintf(b, `<AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="%d"/>`, t.Channels)
 		} else {
-			index.ServeInit(w, r)
+			fmt.Fprintf(b, ` width="%d" height="%d">`, t.Width, t.Height)
+		}
+		template(rep)
+	}
+	b.WriteString(`</Period>`)
+	return nil
+}
+
+func (s *Service) serveBroadcastDASHPart(w http.ResponseWriter, r *http.Request, ss *session, rep int, number int64, init bool) {
+	if init {
+		run := 1
+		if raw := r.URL.Query().Get("run"); raw != "" {
+			var err error
+			if run, err = strconv.Atoi(raw); err != nil {
+				writeStreamError(w, core.ErrNotFound)
+				return
+			}
+		}
+		span, err := s.deliveredSpan(r.Context(), ss, run)
+		if err != nil {
+			writeStreamError(w, err)
+			return
+		}
+		if media, ok := span.index.(transcode.GenerationIndex); ok {
+			media.ServeGenerationTrackInit(w, r, span.generation, rep)
+		} else if media, ok := span.index.(transcode.DASHSegmentIndex); ok {
+			media.ServeDASHTrack(w, r, rep, 0, true)
+		} else if rep == 0 {
+			span.index.ServeInit(w, r)
+		} else {
+			writeStreamError(w, core.ErrNotFound)
 		}
 		return
 	}
-	segments := index.Since(seq-1, 1)
-	if len(segments) == 0 || segments[0].Seq != seq {
-		writeStreamError(w, core.ErrNotFound)
-		return
-	}
-	if !s.broadcastSegmentAllowed(r.Context(), ss, segments[0]) {
-		writeStreamError(w, core.ErrUnauthorized)
-		return
-	}
-	s.touchMedia(ss)
-	observed := s.observeMedia(w, ss)
-	defer observed.done()
-	if separate {
-		tracks.ServeDASHTrack(observed, r, rep, seq, false)
-	} else {
-		index.ServeFMP4(observed, r, seq)
-	}
+	s.serveDelivered(w, r, ss, number, func(w http.ResponseWriter, span *deliverySpan, seq int64) {
+		if media, ok := span.index.(transcode.DASHSegmentIndex); ok {
+			media.ServeDASHTrack(w, r, rep, seq, false)
+		} else if rep == 0 {
+			span.index.ServeFMP4(w, r, seq)
+		} else {
+			writeStreamError(w, core.ErrNotFound)
+		}
+	})
 }
 
 // broadcastDASHWindow returns MPD timing attributes (minBufferTime,
@@ -578,55 +666,11 @@ func (s *Service) broadcastDASHWindow(ss *session, lease *broadcastLease, segmen
 		windowSec = 1800
 	} else {
 		windowSec = max(minBufSec*3, int(math.Ceil(policy.PlaylistWindow().Seconds())))
-		if s.broadcastTimeshift(lease) > 0 && len(segments) != 0 {
-			last := segments[len(segments)-1]
-			windowSec = max(windowSec, int(math.Ceil(last.Start.Add(last.Duration).Sub(segments[0].Start).Seconds())))
-		}
+	}
+	if s.broadcastTimeshift(lease) > 0 && len(segments) != 0 {
+		// A rewind window publishes every segment it keeps.
+		last := segments[len(segments)-1]
+		windowSec = max(windowSec, int(math.Ceil(last.Start.Add(last.Duration).Sub(segments[0].Start).Seconds())))
 	}
 	return minBufSec, windowSec, delaySec
-}
-
-// Separate AdaptationSets give browser capability checks real audio parameters.
-// Older clients otherwise guess a 1 Hz sample rate for multiplexed video/audio.
-func (s *Service) serveBroadcastTrackDASH(w http.ResponseWriter, r *http.Request, ss *session, index transcode.DASHSegmentIndex, segments []transcode.Segment) error {
-	tracks, err := index.DASHTracks()
-	if err != nil {
-		return err
-	}
-	ss.mu.Lock()
-	lease := ss.broadcast
-	ss.mu.Unlock()
-	if lease == nil {
-		return core.ErrNotAvailable
-	}
-	origin, err := lease.timelineOrigin(r.Context())
-	if err != nil {
-		return err
-	}
-	minBufSec, windowSec, delaySec := s.broadcastDASHWindow(ss, lease, segments...)
-	var b strings.Builder
-	fmt.Fprintf(&b, `<?xml version="1.0" encoding="utf-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" availabilityStartTime="%s" publishTime="%s" minimumUpdatePeriod="PT2S" minBufferTime="PT%dS" timeShiftBufferDepth="PT%dS" suggestedPresentationDelay="PT%dS"><Period id="0" start="PT0S">`, origin.UTC().Format(time.RFC3339Nano), s.o.Now().UTC().Format(time.RFC3339Nano), minBufSec, windowSec, delaySec)
-	for rep, t := range tracks {
-		fmt.Fprintf(&b, `<AdaptationSet contentType="%s" mimeType="%s/mp4" segmentAlignment="true"><Representation id="%d" codecs="%s" bandwidth="%d"`, t.Kind, t.Kind, rep, html.EscapeString(t.Codec), t.Bandwidth)
-		if t.Kind == "audio" {
-			fmt.Fprintf(&b, ` audioSamplingRate="%d">`, t.SampleRate)
-			fmt.Fprintf(&b, `<AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="%d"/>`, t.Channels)
-		} else {
-			fmt.Fprintf(&b, ` width="%d" height="%d">`, t.Width, t.Height)
-		}
-		init := withAuth(fmt.Sprintf("/livetv/sessions/%s/0/dash/%d/header", ss.info.ID, rep), ss.streamGrant)
-		media := withAuth(fmt.Sprintf("/livetv/sessions/%s/0/dash/%d/$Number$.m4s", ss.info.ID, rep), ss.streamGrant)
-		fmt.Fprintf(&b, `<SegmentTemplate timescale="1000000000" startNumber="%d" initialization="%s" media="%s"><SegmentTimeline>`, segments[0].Seq, html.EscapeString(init), html.EscapeString(media))
-		for _, seg := range segments {
-			fmt.Fprintf(&b, `<S t="%d" d="%d"/>`, seg.Start.Sub(origin).Nanoseconds(), seg.Duration.Nanoseconds())
-		}
-		b.WriteString(`</SegmentTimeline></SegmentTemplate></Representation></AdaptationSet>`)
-	}
-	b.WriteString(`</Period></MPD>`)
-	w.Header().Set("Content-Type", "application/dash+xml")
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
-	return nil
 }

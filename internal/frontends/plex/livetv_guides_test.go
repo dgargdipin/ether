@@ -7,14 +7,18 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 func TestOwnerGuideFilterDiscovery(t *testing.T) {
@@ -432,6 +436,133 @@ func TestGuideTabsStableAcrossCalendarDayAndChannelFiltering(t *testing.T) {
 	nextDayTitles := filterTitles(readProviderGuideFilters(t, f))
 	if !slices.Equal(nextDayTitles, []string{"Next Day Doc"}) {
 		t.Fatalf("next calendar day tabs = %v, want [Next Day Doc]", nextDayTitles)
+	}
+}
+
+func TestLiveGuideDiscoveryBatchesChannelAndProgrammeReads(t *testing.T) {
+	const visible = 300
+	const genre = "Quantum Workshop"
+	const restrictedGenre = "Restricted Feature"
+	var playlist, guide strings.Builder
+	playlist.WriteString("#EXTM3U\n")
+	guide.WriteString("<tv>")
+	for i := 1; i <= visible+1; i++ {
+		id := fmt.Sprintf("ch%d", i)
+		fmt.Fprintf(&playlist, "#EXTINF:-1 tvg-id=%q tvg-chno=%q,Channel %d\nhttp://127.0.0.1:9/%s.m3u8\n", id, fmt.Sprint(i), i, id)
+		fmt.Fprintf(&guide, `<channel id=%q><display-name>Channel %d</display-name></channel>`, id, i)
+		rating := "G"
+		if i > visible {
+			rating = "R"
+		}
+		fmt.Fprintf(&guide, `<programme channel=%q start="20261018110000 +0000" stop="20261018130000 +0000"><title>Show %d</title><category>%s</category><rating><value>%s</value></rating></programme>`, id, i, genre, rating)
+	}
+	guide.WriteString(`<programme channel="ch1" start="20261018140000 +0000" stop="20261018150000 +0000"><title>Restricted</title><category>` + restrictedGenre + `</category><rating><value>R</value></rating></programme></tv>`)
+	f, _ := newClockLiveFixture(t, func() time.Time { return fixedNow }, livetv.Source{
+		ID: "batched", Name: "Batched", Playlist: playlist.String(), Guide: guide.String(),
+	})
+	viewer := &frontend.User{ID: 99, MaxContentRating: "G"}
+	genreKey := "ether.category." + liveGenreID(genre)
+	restrictedKey := "ether.category." + liveGenreID(restrictedGenre)
+	checkMembership := func(t *testing.T, members map[string]model.StringList) {
+		t.Helper()
+		if len(members) != visible {
+			t.Fatalf("genre membership covers %d channels, want %d", len(members), visible)
+		}
+		for id, keys := range members {
+			if !slices.Contains(keys, genreKey) || slices.Contains(keys, restrictedKey) {
+				t.Fatalf("unexpected genre keys for channel %s: %v", id, keys)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		build func(*testing.T, context.Context)
+	}{
+		{"provider guide tabs", func(t *testing.T, ctx context.Context) {
+			dayStart, dayEnd, queryFrom := liveGuideDayWindow(fixedNow)
+			day, err := f.srv.buildLiveGuideDay(ctx, viewer, dayStart, dayEnd, queryFrom)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkMembership(t, day.channelGenres)
+		}},
+		{"guide hubs", func(t *testing.T, ctx context.Context) {
+			snapshot, err := f.srv.buildLiveDiscovery(ctx, viewer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkMembership(t, snapshot.genres)
+			items := snapshot.buckets[0].items
+			if len(items) != liveDiscoveryItemsMax {
+				t.Fatalf("On Now has %d items, want %d", len(items), liveDiscoveryItemsMax)
+			}
+			for i, p := range items {
+				if got := snapshot.channels[p.ChannelID].Number; got != fmt.Sprint(i+1) {
+					t.Fatalf("On Now item %d has channel number %q, want %d", i, got, i+1)
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stats := store.WithQueryStats(t.Context())
+			stats.TrackAllStatements()
+			tc.build(t, ctx)
+			var channels, programmes int64
+			for _, stmt := range stats.Statements() {
+				if isLiveGuideChannelBatch(stmt.SQL) {
+					channels += stmt.Count
+				}
+				if strings.Contains(stmt.SQL, `GROUP BY ch.source_id, ch.channel_id`) {
+					programmes += stmt.Count
+				}
+			}
+			if channels == 0 || programmes == 0 {
+				t.Fatalf("guide did not use both batch loaders: channels=%d programmes=%d", channels, programmes)
+			}
+			if channels != 3 || programmes != 3 {
+				perfbudget.Exceeded(t, "guide read batches: channels=%d programmes=%d, want 3 each", channels, programmes)
+			}
+		})
+	}
+}
+
+var liveGuideSQLiteChannelBatch = regexp.MustCompile(`^SELECT id, data FROM livetv_channels WHERE id IN \(\?(,\?)*\)$`)
+
+func isLiveGuideChannelBatch(query string) bool {
+	// QueryStats records PostgreSQL SQL before bind parameters are rewritten.
+	query = strings.Join(strings.Fields(query), " ")
+	return liveGuideSQLiteChannelBatch.MatchString(query) || query ==
+		`SELECT c.id, c.data FROM (SELECT DISTINCT value AS id FROM json_array_elements_text(CAST(? AS json))) wanted `+
+			`CROSS JOIN LATERAL ( SELECT id, data FROM livetv_channels WHERE id=wanted.id LIMIT 1 ) c`
+}
+
+func TestLiveGuideChannelBatchMatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{"SQLite batch", `SELECT id, data FROM livetv_channels WHERE id IN (?,?,?)`, true},
+		{"SQLite tail batch", `SELECT id, data FROM livetv_channels WHERE id IN (?)`, true},
+		{"PostgreSQL batch", `SELECT c.id, c.data
+			FROM (SELECT DISTINCT value AS id FROM json_array_elements_text(CAST(? AS json))) wanted
+			CROSS JOIN LATERAL (
+				SELECT id, data FROM livetv_channels WHERE id=wanted.id LIMIT 1
+			) c`, true},
+		{"point read", `SELECT id, data FROM livetv_channels WHERE id=? LIMIT 1`, false},
+		{"channel projection", `SELECT c.id, c.data::jsonb ->> 'group' FROM livetv_channels c WHERE c.id IN (?)`, false},
+		{"channel subquery", `SELECT id, data FROM livetv_channels WHERE id IN (SELECT id FROM wanted)`, false},
+		{"unrelated lateral read", `SELECT c.id, c.data
+			FROM (SELECT DISTINCT value AS id FROM json_array_elements_text(CAST(? AS json))) wanted
+			CROSS JOIN LATERAL (
+				SELECT id, data FROM livetv_sources WHERE id=wanted.id LIMIT 1
+			) c`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isLiveGuideChannelBatch(tc.query); got != tc.want {
+				t.Fatalf("isLiveGuideChannelBatch(%q) = %t, want %t", tc.query, got, tc.want)
+			}
+		})
 	}
 }
 

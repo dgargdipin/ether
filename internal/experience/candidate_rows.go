@@ -19,7 +19,7 @@ func CandidateRows(candidates []RankedCandidate) []frontend.Row {
 			items = append(append([]core.Title(nil), items...), c.Backfill...)
 		}
 		for _, item := range items {
-			row.Entries = append(row.Entries, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &item, Badge: c.ItemBadges[item.Key], Watchlist: core.IsWatchlistHub(c.ID)})
+			row.Entries = append(row.Entries, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &item, Badge: c.ItemBadges[item.Key], Watchlist: core.IsWatchlistHub(c.ID), DetailCollectionMember: core.IsDetailCollectionRow(c.ID) && c.Key.Kind() == core.KindCollection})
 		}
 		for i := range c.Collections {
 			collection := c.Collections[i]

@@ -3,10 +3,12 @@ package plex
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -44,6 +46,93 @@ func TestWatchProgressFollowsClientTimelineNotEncoder(t *testing.T) {
 	}
 	if st.ViewOffset != client {
 		t.Fatalf("view offset = %v after encoder status, want %v", st.ViewOffset, client)
+	}
+}
+
+func TestPlexTimelineUsesDeliveryFromTheCurrentPlayback(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		oldPublicSession  bool
+		otherSource       bool
+		currentConversion bool
+		wantAdvance       bool
+	}{
+		{name: "superseded encoder on the same source", oldPublicSession: true, wantAdvance: true},
+		{name: "previous source under the same public session", otherSource: true, wantAdvance: true},
+		{name: "current conversion with no output", currentConversion: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture()
+			defer f.srv.Close()
+			watch := state.New(store.OpenTest(t), state.Options{})
+			f.srv.setState(watch)
+			const client, publicSession = "client-1", "current-player"
+			key := fightClub.Key
+			headers := []string{"X-Plex-Session-Identifier", publicSession, "X-Plex-Product", "Plex for Mac", "X-Plex-Platform", "macOS"}
+			part := f.get(t, "/library/parts/"+key.String()+"/file.mkv", append(headers, "Range", "bytes=10-19")...)
+			if part.Code != http.StatusPartialContent {
+				t.Fatalf("Direct Play range: %d %s", part.Code, part.Body.String())
+			}
+			ps, ok := f.playback.SessionFor(ownerUser.ID, client, key)
+			if !ok || ps.BytesServed <= 0 || ps.Info.Duration <= 27*time.Minute || ps.Info.Estimated {
+				t.Fatalf("expected a delivered source with a known runtime: %+v", ps)
+			}
+			// The fake range writes bytes. Supply the output kind the real
+			// playback manager records when the first direct bytes are sent.
+			f.playback.mu.Lock()
+			ps.Decision = core.DecisionDirectPlay
+			ps.DeliveredOutput = &core.PlayDelivery{Decision: core.DecisionDirectPlay}
+			f.playback.mu.Unlock()
+			timeline := func(state string, offset time.Duration) {
+				t.Helper()
+				target := fmt.Sprintf("/:/timeline?ratingKey=%s&state=%s&time=%d&duration=%d", key, state, offset.Milliseconds(), ps.Info.Duration.Milliseconds())
+				if got := f.get(t, target, headers...); got.Code != http.StatusOK {
+					t.Fatalf("%s at %s: %d %s", state, offset, got.Code, got.Body.String())
+				}
+			}
+			const first, progress = 2 * time.Minute, 27 * time.Minute
+			timeline("playing", first)
+			entry := &transcodeEntry{id: "encoder-without-output", userID: ownerUser.ID, clientID: client, key: key,
+				playID: ps.ID, playbackID: publicSession, decision: core.Decision{Kind: core.DecisionTranscode}, updatedAt: f.srv.now()}
+			if tc.oldPublicSession {
+				entry.playbackID = "old-player"
+				f.srv.playbackOwners.Bind(ownerUser.ID, client, key, entry.playbackID, entry.playID, true, f.srv.now())
+				f.srv.playbackOwners.Bind(ownerUser.ID, client, key, publicSession, ps.ID, true, f.srv.now())
+			}
+			if tc.otherSource {
+				entry.playID = "retired-source"
+			}
+			if tc.currentConversion {
+				f.playback.mu.Lock()
+				ps.Decision, ps.DeliveredOutput = core.DecisionTranscode, nil
+				f.playback.mu.Unlock()
+			}
+			f.srv.transcodes.put(entry)
+			timeline("playing", progress)
+			want := first
+			if tc.wantAdvance {
+				want = progress
+			}
+			tid := trackID(ownerUser.ID, client, publicSession)
+			found := false
+			for _, activity := range f.srv.sessions.list() {
+				if activity.id == tid && activity.key == key {
+					found = true
+					if activity.offset != want {
+						t.Errorf("Now Playing offset = %s, want %s", activity.offset, want)
+					}
+					break
+				}
+			}
+			if !found {
+				t.Error("the current player was missing from Now Playing")
+			}
+			timeline("stopped", progress)
+			got, err := watch.Get(t.Context(), ownerUser.ID, key)
+			if err != nil || got.ViewOffset != want || got.ViewCount != 0 {
+				t.Fatalf("saved watch state = %+v, want offset %s and no completion: %v", got, want, err)
+			}
+		})
 	}
 }
 

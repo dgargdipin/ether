@@ -3,26 +3,45 @@
 package datafs
 
 import (
+	"strings"
 	"syscall"
-	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
-var procGetDiskFreeSpaceExW = syscall.NewLazyDLL("kernel32.dll").NewProc("GetDiskFreeSpaceExW")
-
 func usage(path string) (total, free int64, err error) {
-	p, err := syscall.UTF16PtrFromString(path)
+	// This Win32 call does not get the long-path handling of Go's file APIs.
+	// Make the path absolute before adding a prefix that disables Win32 path
+	// normalization. Keep the directory itself for mounted volumes and quotas.
+	path, err = syscall.FullPath(path)
 	if err != nil {
 		return 0, 0, err
 	}
-	var freeAvail, totalBytes, totalFree uint64
-	r, _, callErr := procGetDiskFreeSpaceExW.Call(
-		uintptr(unsafe.Pointer(p)),
-		uintptr(unsafe.Pointer(&freeAvail)),
-		uintptr(unsafe.Pointer(&totalBytes)),
-		uintptr(unsafe.Pointer(&totalFree)),
-	)
-	if r == 0 {
-		return 0, 0, callErr
+	const longPathThreshold = windows.MAX_PATH - 12
+	unc := false
+	switch {
+	case strings.HasPrefix(path, `\\?\`):
+		unc = len(path) >= 8 && strings.EqualFold(path[4:8], `UNC\`)
+	case strings.HasPrefix(path, `\\.\`), strings.HasPrefix(path, `\??\`):
+		// Keep device paths as supplied.
+	case strings.HasPrefix(path, `\\`):
+		unc = true
+		if len(path) >= longPathThreshold {
+			path = `\\?\UNC\` + path[2:]
+		}
+	case len(path) >= longPathThreshold:
+		path = `\\?\` + path
+	}
+	if unc && !strings.HasSuffix(path, `\`) {
+		path += `\`
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	var freeAvail, totalBytes uint64
+	if err := windows.GetDiskFreeSpaceEx(p, &freeAvail, &totalBytes, nil); err != nil {
+		return 0, 0, err
 	}
 	return int64(totalBytes), int64(freeAvail), nil
 }

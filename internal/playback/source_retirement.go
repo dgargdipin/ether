@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const maxOwnedSourceOpens = 1024
@@ -219,6 +220,11 @@ func (m *Manager) PrepareSurfaceSource(ctx context.Context, user *core.User, key
 // RetireSource reserves cleanup before detaching. No backend call runs while
 // holding a manager/session lock; callers must also hold no broker owner gate.
 func (m *Manager) RetireSource(id string, outcome core.SourceRetirement) error {
+	return m.RetireSourceContext(context.Background(), id, outcome)
+}
+
+// RetireSourceContext attributes detached finalization to the caller.
+func (m *Manager) RetireSourceContext(ctx context.Context, id string, outcome core.SourceRetirement) error {
 	expected, ok := outcome.(*sourceLifetime)
 	if !ok || expected == nil {
 		return core.ErrNotAvailable
@@ -270,7 +276,8 @@ func (m *Manager) RetireSource(id string, outcome core.SourceRetirement) error {
 		m.quarantineShared(g.share)
 	}
 	m.mu.Unlock()
-	go func() { defer release(); m.finishSessionStop(s, g) }()
+	cleanup := store.CarryQueryStats(context.Background(), ctx)
+	go func() { defer release(); m.finishSessionStop(cleanup, s, g) }()
 	return nil
 }
 

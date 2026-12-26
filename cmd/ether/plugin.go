@@ -414,6 +414,7 @@ func dirSnapshot(dir string) string {
 const marketplaceRepoURL = "https://github.com/braedonsaunders/ether-plugins"
 
 type publishEntryYAML struct {
+	Adult        bool                `yaml:"adult,omitempty"`
 	ID           string              `yaml:"id"`
 	Name         string              `yaml:"name"`
 	Summary      string              `yaml:"summary"`
@@ -532,6 +533,7 @@ func runPluginPublish(ctx context.Context, args []string, stdout, stderr io.Writ
 	}
 
 	entryDoc := publishEntryYAML{
+		Adult:        man.MarketplaceAdult(),
 		ID:           man.ID,
 		Name:         man.Name,
 		Summary:      resolvePublishSummary(pkg),

@@ -55,6 +55,11 @@ func ItemMarkers(ctx context.Context, source MarkerSource, key core.RatingKey, i
 // PlaybackMarkerRanges retains the source provider's result, including partial
 // results returned with an error. Without a provider, chapter ranges are used.
 func PlaybackMarkerRanges(ctx context.Context, source frontend.MarkerRanges, key core.RatingKey, info core.MediaInfo) ([]frontend.MarkerRange, error) {
+	if source, ok := source.(interface {
+		PlaybackMarkers(context.Context, core.RatingKey, core.MediaInfo) ([]markers.Marker, error)
+	}); ok {
+		return source.PlaybackMarkers(ctx, key, info)
+	}
 	if source != nil {
 		return source.Markers(ctx, key, info)
 	}

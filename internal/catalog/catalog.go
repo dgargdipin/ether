@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -117,7 +118,7 @@ CREATE INDEX catalog_titles_episode_global_aired ON catalog_titles(released_ts D
 	store.Register("catalog", 15, `CREATE TABLE catalog_alt_titles (key INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(key, title));`)
 	// content_rating_source records where content_rating came from; see
 	// rating.go. content_rating_rank now holds contentrating.Level, re-ranked
-	// once at startup (rankRatings).
+	// once by the child rating projection migration.
 	store.Register("catalog", 19, `ALTER TABLE catalog_titles ADD COLUMN content_rating_source TEXT NOT NULL DEFAULT '';`)
 	// release_known is 1 when released_ts is a real Unix instant and 0 when
 	// the date is unknown. Zero stays the unknown sentinel: a date before
@@ -197,6 +198,9 @@ CREATE INDEX catalog_credits_person_kind ON catalog_credits(person_tmdb, kind, k
 ALTER TABLE catalog_titles ADD COLUMN summary_language TEXT NOT NULL DEFAULT '';
 ALTER TABLE catalog_titles ADD COLUMN tagline_language TEXT NOT NULL DEFAULT '';
 `)
+	store.Register("catalog", 107, `ALTER TABLE catalog_titles ADD COLUMN runtime_before_consensus_sec INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("catalog", 100, `ALTER TABLE catalog_titles ADD COLUMN poster_brand TEXT NOT NULL DEFAULT '';`)
+	store.Register("catalog", 95, `CREATE INDEX catalog_people_imdb ON catalog_people(imdb) WHERE imdb<>'';`)
 }
 
 // dropUnkeyableEpisodes removes mirrored seasons and episodes whose numbers
@@ -243,13 +247,22 @@ type tmdbRef struct{ client TMDB }
 
 // Catalog implements core.Catalog.
 type Catalog struct {
+	dashboardTallies      dashboardTallies // guarded by cacheMu
+	tallySnapshot         tallySnapshot    // guarded by cacheMu
 	localMediaNodeID      string
 	ownerCollectionLabels bool
 	libraryMembership     libraryMembershipCache
+	networkPresenceMemo   networkPresenceCache
 	playbackPins          atomic.Pointer[func(core.RatingKey) bool]
 	pinVisibility         atomic.Pointer[pinVisibility]
+	// pinLoad lets one reader reload pinVisibility; readers that missed
+	// together take its result instead of each reading resolver_pins.
+	pinLoad               sync.Mutex
 	pinGen                atomic.Uint64
 	catalogueSourceLoader func(context.Context, []string) error
+	// animeTitleIDs maps an anime database id pasted into search to its
+	// title. Nil without the anime id mapping.
+	animeTitleIDs         atomic.Pointer[func(db string, id int64) (core.IDs, core.MediaType, bool)]
 	consoleEvidencePolicy atomic.Pointer[func() string]
 	consoleGatePolicies   atomic.Pointer[func() (string, string)]
 	consoleGateFilter     atomic.Pointer[func() core.Filter]
@@ -275,6 +288,7 @@ type Catalog struct {
 	sourceIdentityRekey      atomic.Pointer[sourceIdentityRekey]
 	episodeGroupLoader       atomic.Pointer[metadataGroupLoader]
 	orderFlights             flight.Group[orderFetchKey, struct{}]
+	crosswalkFlights         flight.Group[orderFetchKey, releaseCrosswalk]
 	metadataMu               sync.RWMutex
 	metadataProviders        map[string]*metadataRegistration
 	metadataFlights          flight.Group[string, *core.Title]
@@ -283,17 +297,25 @@ type Catalog struct {
 	visibility               *libraryfilter.Filter // every rule: browsing and discovery
 	searchVis                *libraryfilter.Filter // rules scoped everywhere: explicit search
 	pgSearchReady            atomic.Bool
-	db                       *sql.DB
-	metadataReadDB           *sql.DB
-	catalogueReadDB          *sql.DB
-	remote                   atomic.Pointer[tmdbRef]
-	configUpdateMu           sync.Mutex // serializes transitions without blocking config readers
-	cfgMu                    sync.RWMutex
-	cfg                      config.Catalog
-	libPolicies              LibraryPolicies
-	cfgVersion               *configVersion
-	log                      *slog.Logger
-	clock                    atomic.Value // func() time.Time
+	personRankReady          atomic.Bool
+	// Release staging of the library tallies (tally_pending.go).
+	tallyPendingLiveDone  atomic.Bool
+	tallyPendingReadyDone atomic.Bool
+	tallyUnairedLiveDone  atomic.Bool
+	tallyUnairedReadyDone atomic.Bool
+	tallyPendingHealth    atomic.Pointer[func(string)]
+	tallyPendingProblem   atomic.Pointer[string]
+	db                    *sql.DB
+	metadataReadDB        *sql.DB
+	catalogueReadDB       *sql.DB
+	remote                atomic.Pointer[tmdbRef]
+	configUpdateMu        sync.Mutex // serializes transitions without blocking config readers
+	cfgMu                 sync.RWMutex
+	cfg                   config.Catalog
+	libPolicies           LibraryPolicies
+	cfgVersion            *configVersion
+	log                   *slog.Logger
+	clock                 atomic.Value // func() time.Time
 
 	staleAfter time.Duration
 	listTTL    time.Duration
@@ -308,33 +330,43 @@ type Catalog struct {
 	// refreshMiss remembers a failed metadata read so one library list does
 	// not repeat it for every row. A later read retries after refreshMissTTL.
 	refreshMissMu sync.Mutex
-	refreshMiss   map[string]time.Time
+	refreshMiss   map[string]refreshFailure
 
 	// hydrating holds the TMDB refreshes running behind reads (hydrate.go).
-	hydrateMu     sync.Mutex
-	hydrating     map[string]*hydration
-	hydrateSlots  chan struct{}
-	seasonLoaded  map[int64]time.Time     // hydrateMu; short discovery cooldown
-	seasonLoading map[int64]chan struct{} // hydrateMu; orchestration never holds a provider slot
+	hydrationHold      hydrationHold // no refresh starts before the server listens (hydration_hold.go)
+	storedSearchReady  atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
+	storedSearchCheck  sync.Mutex    // concurrent first StoredSearchReady checks share one read
+	storedRankDone     atomic.Bool   // every stored posting carries its stored rank (storedRankReady)
+	hydrateMu          sync.Mutex
+	hydrating          map[string]*hydration
+	hydrationChanged   chan struct{}                // hydrateMu; wakes viewers queued for admission
+	seasonRepairAfter  map[int64]time.Time          // hydrateMu; cooldown for season-summary repair
+	seasonLoaded       map[int64]refreshFailure     // hydrateMu; short discovery cooldown
+	emptyReload        map[int64]time.Time          // hydrateMu; opened series TMDB had no seasons for
+	seasonPlaces       int                          // hydrateMu; jobs of seasonLoading that run, not wait
+	seasonLoading      map[int64]*hydration         // hydrateMu; orchestration never holds a provider slot
+	orderedSeasonLoads map[orderFetchKey]*hydration // hydrateMu; alternate-order discovery
+	coldSeasonLoads    map[int64]*hydration         // hydrateMu; a shared explicit fill per show
 
 	trendFlights flight.Group[string, trendSnapshot]
 	listMu       sync.Mutex
 	listCache    map[string]listEntry
 	similarCache map[core.RatingKey]listEntry
 
-	syncing      atomic.Bool
-	backgroundMu sync.Mutex
-	background   sync.WaitGroup
-	closed       bool // backgroundMu
-	retier       retierWorker
-	syncBatch    atomic.Int64 // adaptive sync write batch (sync.go nextSyncBatch)
-	syncContend  atomic.Int32 // consecutive sync attempts ended by write contention (sync.go)
-	detailWrites detailWrites // batched detail writes (detail_writer.go)
-	holds        writeHolds   // background batch sizes by measured hold (write_hold.go)
-	ftsFold      bool         // bulk writes fold new rows into the title FTS (fts_fold.go)
-	personFold   bool         // and new credits into person names (fts_fold.go)
-	progress     SyncProgress
-	progressMu   sync.RWMutex
+	syncing              atomic.Bool
+	backgroundMu         sync.Mutex
+	background           lifecycle.Activity
+	closed               bool // backgroundMu
+	publicationLifecycle context.Context
+	stopPublications     context.CancelFunc
+	retier               retierWorker
+	syncContend          atomic.Int32 // consecutive sync attempts ended by write contention (sync.go)
+	detailWrites         detailWrites // batched detail writes (detail_writer.go)
+	ftsFold              bool         // bulk writes fold new rows into the title FTS (fts_fold.go)
+	personFold           bool         // and new credits into person names (fts_fold.go)
+	xtreamBatch          bool         // PostgreSQL trigger supports publishing reserved IDs in bulk
+	progress             SyncProgress
+	progressMu           sync.RWMutex
 
 	yearMu         sync.RWMutex
 	yearRunning    atomic.Bool
@@ -356,45 +388,70 @@ type Catalog struct {
 	exports ExportSource
 	fill    fillState // per-ID fill backlog (sync_fill.go)
 	tail    tailState // the long-tail search index (tail_index.go)
-	// posterPrefetch, when set, starts poster lookups for long-tail search
-	// hits while the search waits for TMDB (posters, L).
-	posterPrefetch func(context.Context, []core.Title)
 
 	// High-speed in-memory read caches, invalidated atomically on writes.
-	writeGen         atomic.Uint64
+	writeGen catalogueWriteGeneration
+	// abortedWrites counts catalogue transactions PostgreSQL aborted and
+	// retryCatalogWrite ran again (a deadlock, a serialization failure or
+	// a raced insert).
+	abortedWrites atomic.Int64
+	// writeRuns are the catalogue write runs in flight; a write that was
+	// aborted waits for the ones it overlapped before it runs again.
+	writeRuns        catalogWriteRuns
+	summaryPace      summaryPace
+	showTurns        showTurns
+	evidenceGen      atomic.Uint64
 	plannerStatsWake chan struct{}
-	plannerStatsRows atomic.Uint64
+	// tallyFoldRuns counts the tally fold's write passes, and
+	// tallyFoldPassed, when a test sets it, runs after every pass of the
+	// fold loop.
+	tallyFoldRuns       atomic.Int64
+	tallyFoldPassed     func()
+	plannerStatsRows    atomic.Uint64
+	sortTitleDemand     chan struct{}
+	sortTitleDemandOnce sync.Once
 	// frozenMinute drops the wall-clock minute from cache keys
 	// (FreezeCacheMinute).
-	frozenMinute atomic.Bool
-	cacheMu      sync.RWMutex
-	titleCache   map[core.RatingKey]cachedStoredTitle
-	titleSeq     uint64 // monotonic insertion counter under cacheMu
+	frozenMinute   atomic.Bool
+	cacheMu        sync.RWMutex
+	browseEvidence *lru.Cache[string, *browseEvidenceScope]
+	titleCache     map[core.RatingKey]cachedStoredTitle
+	titleSeq       uint64 // monotonic insertion counter under cacheMu
 	// exportCache holds the latest export pages' titles for the viewer
 	// that read them (queryListRows), so the page's image signer, which
 	// reads the same titles right after, does not read them again; and the
 	// rows an image grant read (ArtworkRows), for the image reads after it.
-	exportCache    map[exportCacheKey]cachedStoredTitle
-	countCache     map[string]cachedCount
-	countReads     flight.Group[browseCountRead, int]
-	facetReads     flight.Group[browseCountRead, []core.FacetValue]
-	browseCache    *lru.Cache[string, cachedBrowse]
-	airedCache     *lru.Cache[airedCacheKey, airedShowSnapshot]
-	browseShuffles map[string]browseShuffle
-	episodeWalks   *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
-	episodeTitles  *lru.Cache[episodeTitlesCacheKey, map[core.RatingKey][]string]
-	grandCache     map[core.RatingKey]cachedBrowse
-	facetCache     map[string]cachedFacet
-	statsCache     cachedStats
+	exportCache      map[exportCacheKey]cachedExportTitle
+	countCache       map[string]cachedCount
+	countReads       flight.Group[browseCountRead, int]
+	bulkCountReads   flight.Group[browseCountRead, int]
+	facetReads       flight.Group[browseCountRead, []core.FacetValue]
+	browseCache      *lru.Cache[string, cachedBrowse]
+	titleUnionCounts *lru.Cache[titleUnionCountKey, int]
+	titleUnionReads  flight.Group[titleUnionCountKey, int]
+	titleUnionRanks  *lru.Cache[titleUnionWindowKey, []titleUnionRow]
+	titleUnionGates  *lru.Cache[titleUnionCountKey, titleUnionGate]
+	browseBoundary   browseBoundaryMemo
+	showEpisodes     *lru.Cache[core.RatingKey, *showEpisodes]
+	// showVersionsAbsent is when the database was last found without versions.
+	showVersionsAbsent time.Time
+	browseShuffles     map[string]browseShuffle
+	episodeWalks       *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
+	titlePageWalks     *lru.Cache[titlePageScope, []titlePageCursor] // guarded by cacheMu
+	grandCache         map[core.RatingKey]cachedBrowse
+	facetCache         map[string]cachedFacet
+	statsCache         cachedStats
 
 	personMu       sync.Mutex
 	personHydrated map[int64]time.Time
-	personMeta     map[int64]personMetaEntry
 	// listMirrored is when each related list's summaries were last saved
 	// (mirror_lists.go), guarded by personMu.
 	listMirrored map[string]time.Time
 
 	saferRating SaferRatingSQL
+	// continueTables rewrites a query that reads the Continue Watching
+	// projection for the database as it is now (WithContinueTables).
+	continueTables ContinueTables
 
 	// searchIx is the in-memory title search index (search_titles.go).
 	searchIx searchIndexState
@@ -407,14 +464,18 @@ type Catalog struct {
 	tier tierMigrationState
 	// rankReady is set once the popularity rank (rank.go) has been built.
 	rankReady atomic.Bool
-	// titleIndexesSwapped is set once popularity left the title indexes
-	// (titleidx.go).
-	titleIndexesSwapped     atomic.Bool
-	unicodeFoldIndexesReady atomic.Bool
-	onStatusChange          func(progressOnly bool)
-	onSyncEvent             func(SyncEvent)
-	onTitlesAdded           func([]core.Title)
-	onMetadataError         func(MetadataErrorEvent)
+	// fillSliceDone, set by tests, runs after each slice of the stored
+	// search fill; its error stops the fill there, as a stopped server does.
+	fillSliceDone func(stage string, stageDone bool) error
+	// titleIndexesMissing holds the indexes an upgrade has still to build,
+	// nil once all are in (title_indexes.go).
+	titleIndexesMissing atomic.Pointer[map[string]bool]
+	// titleIndexesOld holds the retired indexes that are still there meanwhile.
+	titleIndexesOld atomic.Pointer[map[string]bool]
+	onStatusChange  func(progressOnly bool)
+	onSyncEvent     func(SyncEvent)
+	onTitlesAdded   func([]core.Title)
+	onMetadataError func(MetadataErrorEvent)
 }
 
 // SyncEvent describes a catalogue sync lifecycle transition.
@@ -478,9 +539,10 @@ type cachedCount struct {
 }
 
 type cachedBrowse struct {
-	page   core.Page
-	gen    uint64
-	minute int64
+	completeEpisodes bool // grandCache only: all eligible seasons have been loaded
+	page             core.Page
+	gen              uint64
+	minute           int64
 	// at is when a key-order page cursor was stored; zero for pages.
 	at time.Time
 	// partial lists a ranking page's partial titles (rankProjection).
@@ -488,10 +550,11 @@ type cachedBrowse struct {
 }
 
 type cachedFacet struct {
-	vals    []core.FacetValue
-	gen     uint64
-	minute  int64
-	counted time.Time
+	vals          []core.FacetValue
+	gen           uint64
+	minute        int64
+	counted       time.Time
+	labelRevision labelledFacetRevision
 }
 
 // cachedStats is the last Stats read, served only when the database cannot
@@ -510,6 +573,17 @@ type listEntry struct {
 // Option customises a Catalog.
 type Option func(*Catalog)
 
+// ContinueTables returns query, which reads the Continue Watching
+// projection, as it should run on db now. The projection belongs to the
+// state package (state.ContinueTables), which the catalogue does not import.
+type ContinueTables func(ctx context.Context, db *sql.DB, query string) (string, error)
+
+// WithContinueTables gives the catalogue the projection's reader rewrite.
+// Without it a query reads the projection tables as they are.
+func WithContinueTables(f ContinueTables) Option {
+	return func(c *Catalog) { c.continueTables = f }
+}
+
 // WithMetadataReader gives stored metadata reads their own connection pool.
 func WithMetadataReader(db *sql.DB) Option {
 	return func(c *Catalog) { c.metadataReadDB = db }
@@ -522,13 +596,22 @@ func WithCatalogueReader(db *sql.DB) Option {
 }
 
 func (c *Catalog) metadataReader(ctx context.Context) *sql.DB {
-	if c.catalogueReadDB != nil && store.CatalogueRead(ctx) {
-		return c.catalogueReadDB
+	if reader := c.sqliteCatalogueReader(ctx); reader != c.db {
+		return reader
 	}
 	if _, bounded := ctx.Deadline(); c.metadataReadDB != nil && bounded && noReadWait(ctx) {
 		return c.metadataReadDB
 	}
 	return store.CatalogueReader(ctx, c.db)
+}
+
+// sqliteCatalogueReader keeps reads that normally use the primary pool in
+// the same SQLite pool as title hydration during interactive requests.
+func (c *Catalog) sqliteCatalogueReader(ctx context.Context) *sql.DB {
+	if c.catalogueReadDB != nil && store.CatalogueRead(ctx) {
+		return c.catalogueReadDB
+	}
+	return c.db
 }
 
 // LibraryPolicies holds the canonical Movies (id=1) and TV Shows (id=2)
@@ -556,9 +639,9 @@ func (c *Catalog) LibraryPolicies() LibraryPolicies {
 }
 
 // SetLibraryPolicies compiles and installs new canonical library policies.
-func (c *Catalog) SetLibraryPolicies(p LibraryPolicies) error {
+func (c *Catalog) SetLibraryPolicies(ctx context.Context, p LibraryPolicies) error {
 	p = cloneLibraryPolicies(p)
-	f, err := c.compileLibraryPolicies(p)
+	f, err := c.compileLibraryPolicies(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -572,7 +655,7 @@ func (c *Catalog) SetLibraryPolicies(p LibraryPolicies) error {
 	c.cfgVersion = &configVersion{}
 	c.writeGen.Add(1)
 	c.cfgMu.Unlock()
-	if err := c.recompileViewerRules(p); err != nil {
+	if err := c.recompileViewerRules(ctx, p); err != nil {
 		c.log.Error("catalog: recompile viewer rules", "err", err)
 	}
 	c.listMu.Lock()
@@ -653,13 +736,14 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	if stale <= 0 {
 		stale = 24 * time.Hour
 	}
-	c := &Catalog{db: db, cfg: cfg, cfgVersion: &configVersion{}, log: log, hydrateSlots: make(chan struct{}, hydrateLimit), plannerStatsWake: make(chan struct{}, 1),
+	c := &Catalog{db: db, cfg: cfg, cfgVersion: &configVersion{}, log: log, plannerStatsWake: make(chan struct{}, 1), sortTitleDemand: make(chan struct{}),
+		writeGen:   catalogueWriteGeneration{folds: make(chan struct{}, 1)},
 		staleAfter: stale, listTTL: 15 * time.Minute, yearGap: 100 * time.Millisecond, yearAhead: make(chan core.RatingKey, 256),
 		genres: map[string]map[int]string{}, listCache: map[string]listEntry{},
 		titleCache: map[core.RatingKey]cachedStoredTitle{}, countCache: map[string]cachedCount{},
-		browseCache: newBrowseCache(), airedCache: newAiredCache(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
+		browseCache: newBrowseCache(), showEpisodes: newShowEpisodesCache(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
 		episodeWalks:   lru.New(lru.Options[episodeWalkKey, episodeWalkCursor]{MaxEntries: 512}),
-		episodeTitles:  lru.New(lru.Options[episodeTitlesCacheKey, map[core.RatingKey][]string]{MaxEntries: 128}),
+		titlePageWalks: lru.New(lru.Options[titlePageScope, []titlePageCursor]{MaxEntries: 64}),
 		personHydrated: map[int64]time.Time{}, listMirrored: map[string]time.Time{}}
 	c.setNow(time.Now)
 	c.SetTMDB(client)
@@ -669,33 +753,40 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		return nil, err
 	}
 	c.hasEpisodeLayouts.Store(hasLayouts)
-	c.posterPrefetch = c.prefetchTailPosters
 	for _, fn := range opts {
 		fn(c)
 	}
-	visibility := c.compileStoredLibraryPolicies(c.libPolicies)
-	c.visibility = visibility
-	c.searchVis = visibility.ForSearch()
-	if err := c.reloadViewerRules(context.Background()); err != nil {
-		return nil, err
-	}
-	if err := c.reloadOwnerIncludes(context.Background()); err != nil {
-		return nil, err
-	}
-	c.loadTierHints(context.Background())
 	ctx := c.startupContext
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	visibility := c.compileStoredLibraryPolicies(ctx, c.libPolicies)
+	c.visibility = visibility
+	c.searchVis = visibility.ForSearch()
+	if err := c.reloadViewerRules(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.reloadOwnerIncludes(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.rankRatings(ctx); err != nil {
+		return nil, err
 	}
 	ownerCollectionLabels, err := sharefilter.OwnerCollectionsAvailable(ctx, db)
 	if err != nil {
 		return nil, err
 	}
 	c.ownerCollectionLabels = ownerCollectionLabels
+	c.titleIndexesMissing.Store(&map[string]bool{})
+	if err := c.LoadTitleIndexes(ctx); err != nil {
+		return nil, err
+	}
 	c.loadRankReady(ctx)
-	c.loadTitleIndexState(ctx)
 	c.ftsFold = ftsFoldAvailable(ctx, db)
 	c.personFold = personFoldAvailable(ctx, db)
+	if store.DialectOf(db) == store.Postgres {
+		_ = db.QueryRowContext(ctx, `SELECT to_regprocedure('catalog_allocate_xtream_items(bigint[])') IS NOT NULL`).Scan(&c.xtreamBatch)
+	}
 	if store.DialectOf(db) == store.Postgres {
 		ready := true
 		for _, index := range postgresSearchIndexes {
@@ -756,7 +847,16 @@ func MeetsThreshold(cfg config.Catalog, t core.Title, now time.Time) bool {
 	return meetsBars(cfg, t)
 }
 
+// omitsVideo reports a video release: findable by search, but a film of the
+// library only once the owner adds it.
+func (c *Catalog) omitsVideo(t core.Title) bool {
+	return t.VideoRelease && !includeVideoReleases && !c.isOwnerIncluded(t.Key)
+}
+
 func (c *Catalog) meetsThreshold(t core.Title) bool {
+	if c.omitsVideo(t) {
+		return false
+	}
 	if MeetsThreshold(c.config(), t, c.now()) {
 		return true
 	}
@@ -791,13 +891,21 @@ func (c *Catalog) tmdb() TMDB {
 	return ref.client
 }
 
-// WriteGeneration changes when a catalogue write drops the read caches.
+// WriteGeneration changes when local or shared catalogue writes invalidate reads.
 func (c *Catalog) WriteGeneration() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.ContentGeneration() + c.evidenceGen.Load()
+}
+
+// ContentGeneration tracks catalogue writes independently of release checks.
+func (c *Catalog) ContentGeneration() uint64 {
 	if c == nil {
 		return 0
 	}
 	return c.writeGen.Load()
 }
 
-// FinishStartup completes optional bulk maintenance after the listener is ready.
+// FinishStartup completes the sort title repair when explicitly requested.
 func (c *Catalog) FinishStartup(ctx context.Context) { c.ensureSortTitlesFolded(ctx) }

@@ -51,6 +51,14 @@ func (m *Manager) sessionFitsSelection(ctx context.Context, s *session, caps cor
 			return false
 		}
 	}
+	if caps.Protocol == "vela" && !exact && isAutoVersionSelector(prefer) {
+		if selection, _ := core.PlaybackSourceDecision(ctx); selection.Options.SDRViewportMaxWidth >= 2 &&
+			selection.Options.SDRViewportMaxHeight >= 2 && !m.ownerChoiceCovers(s, g.releaseID()) &&
+			!m.rememberedChoiceAllows(ctx, s, g.releaseID()) {
+			return false
+		}
+	}
+
 	if caps.QualityRuleMaxHeight > 0 && g.res != nil {
 		g.mu.Lock()
 		exceeds := exceedsRuleHeight(caps.QualityRuleMaxHeight, g.res.Release, g.info)
@@ -58,6 +66,9 @@ func (m *Manager) sessionFitsSelection(ctx context.Context, s *session, caps cor
 		if exceeds {
 			return false
 		}
+	}
+	if !exact && isAutoVersionSelector(prefer) && exceedsNewSourceSize(ctx, s, g) {
+		return false
 	}
 	if m.sessionNeedsVideoTranscode(ctx, s, g, caps) {
 		return false
@@ -99,6 +110,29 @@ func (m *Manager) sourceOverrideID(s *session, caps core.ClientCaps, prefer stri
 		return ""
 	}
 	return reader.SourceOverrideID(core.ResolveRequest{Title: s.title, Client: caps, User: &s.user, Prefer: prefer})
+}
+
+// Give Auto a fresh source choice if an existing session exceeds a newly
+// tightened dimension. A repeated request can reuse a source already picked
+// at that size, including when it needs to be scaled.
+func exceedsNewSourceSize(ctx context.Context, s *session, g *generation) bool {
+	selection, ok := core.PlaybackSourceDecision(ctx)
+	if !ok || !selection.Options.AllowStreamSizeLimit || g.res == nil {
+		return false
+	}
+	width, height := selection.Options.MaxWidth, selection.Options.MaxHeight
+	tighterWidth := width > 0 && (s.sourceMaxWidth == 0 || width < s.sourceMaxWidth)
+	tighterHeight := height > 0 && (s.sourceMaxHeight == 0 || height < s.sourceMaxHeight)
+	if !tighterWidth && !tighterHeight {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if v := g.info.Video(); v != nil {
+		displayWidth, _ := core.DisplayVideoSize(v)
+		return tighterWidth && max(v.Width, displayWidth) > width || tighterHeight && v.Height > height
+	}
+	return tighterHeight && g.res.Release.Info.Height > height
 }
 
 func prefersFreshQualitySource(s *session, res *core.Resolution, cached *probeCache) bool {
@@ -156,6 +190,9 @@ func (m *Manager) promotePreparedLocked(id, variantID identity, prep *session, r
 	m.byIdent[id] = prep
 	prep.alias, prep.hasAlias = id, true
 	prep.mu.Lock()
+	if prep.preparedOnly {
+		prep.resetStartupDeliveryLocked()
+	}
 	prep.preparedOnly = false
 	prep.switchFrom = ""
 	prep.mu.Unlock()
@@ -170,7 +207,7 @@ func (m *Manager) promotePreparedLocked(id, variantID identity, prep *session, r
 	return replaced
 }
 
-func (m *Manager) stopReplaced(replaced []string) {
+func (m *Manager) stopReplaced(ctx context.Context, replaced []string) {
 	seen := make(map[string]struct{}, len(replaced))
 	for _, old := range replaced {
 		if old == "" {
@@ -180,6 +217,6 @@ func (m *Manager) stopReplaced(replaced []string) {
 			continue
 		}
 		seen[old] = struct{}{}
-		m.Stop(old)
+		m.stop(ctx, old)
 	}
 }

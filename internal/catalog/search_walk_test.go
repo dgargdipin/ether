@@ -94,9 +94,6 @@ func TestSearchWalkMatchesSortedQuery(t *testing.T) {
 	if _, err := c.RebuildRank(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.swapTitleIndexes(ctx); err != nil {
-		t.Fatal(err)
-	}
 	check()
 	c.SetRankReady(false)
 	// A sparse term keeps the sorted query.

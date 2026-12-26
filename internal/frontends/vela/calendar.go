@@ -18,7 +18,8 @@ func offersCalendar(settings map[string]any) bool {
 
 func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
 	w, r = timeResponse(w, r, "viewer", "query", "candidates", "interest", "hydrate", "visibility", "events", "cards", "encode")
-	ctx := r.Context()
+	ctx := frontend.WithLocalResponse(frontend.WithQuietIdentity(r.Context()))
+	r = r.WithContext(ctx)
 	viewerDone := frontend.MeasureSearch(ctx, "viewer")
 	v, token, err := i.viewer(r)
 	viewerDone()
@@ -65,7 +66,7 @@ func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
 		titles[n] = row.Card
 	}
 	cardsDone := frontend.MeasureSearch(ctx, "cards")
-	wired, err := i.titles(r.WithContext(frontend.WithStoredArtwork(ctx)), v, token, titles)
+	wired, err := i.titles(r.WithContext(frontend.WithCalendarArtwork(frontend.WithStoredArtwork(ctx))), v, token, titles)
 	cardsDone()
 	if err != nil {
 		fail(w, err, r)
@@ -74,6 +75,9 @@ func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
 	eventsDone := frontend.MeasureSearch(ctx, "events")
 	events := make([]object, 0, len(rows))
 	for n, row := range rows {
+		if images, _ := wired[n]["artwork"].([]object); len(images) == 0 {
+			delete(wired[n], "artwork")
+		}
 		event := object{"id": ids.RatingKeyGUID(row.Key), "date": calendarDate(row, location), "kind": row.Type,
 			"title": wired[n], "reason": row.Reason, "watched": row.Watched, "available": row.Available}
 		if !row.AirAt.IsZero() {

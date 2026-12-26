@@ -97,6 +97,10 @@ func (m *Mirror) MatchingAirDateShows(ctx context.Context, q AirDateQuery) (map[
 		return out, nil
 	}
 	rows, err := m.db.QueryContext(ctx, query, args...)
+	if err != nil && strings.Contains(err.Error(), "no such index: "+showLastAirIndex) {
+		// The SQLite tier swap briefly installs its indexes under temporary names.
+		rows, err = m.db.QueryContext(ctx, strings.ReplaceAll(query, showLastAirHint, ""), args...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +118,9 @@ func (m *Mirror) MatchingAirDateShows(ctx context.Context, q AirDateQuery) (map[
 	return out, nil
 }
 
+const showLastAirIndex = "catalog_titles_show_last_air"
+const showLastAirHint = " INDEXED BY " + showLastAirIndex
+
 func matchingAirDateShowsQuery(q AirDateQuery, dialect store.Dialect) (string, []any) {
 	u := q.Now.UTC()
 	todayStart := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC).Unix()
@@ -130,19 +137,23 @@ func matchingAirDateShowsQuery(q AirDateQuery, dialect store.Dialect) (string, [
 	var args []any
 	if !q.Premiere {
 		var branches []string
+		showFrom := "catalog_titles"
+		if dialect == store.SQLite {
+			showFrom += showLastAirHint
+		}
 		if q.HasLo {
 			// Omit inner GROUP BY when HasLo is set so the planner range-seeks
 			// released_ts >= Lo AND released_ts < cutoff rather than scanning
 			// every show's episode index in show_key order.
 			branches = append(branches,
-				`SELECT key AS show_key, last_air_ts AS ts FROM catalog_titles WHERE type = 'show' AND adult = 0 AND last_air_ts <> 0 AND last_air_ts >= ? AND last_air_ts < ?`,
+				`SELECT key AS show_key, last_air_ts AS ts FROM `+showFrom+` WHERE type = 'show' AND adult = 0 AND last_air_ts <> 0 AND last_air_ts >= ? AND last_air_ts < ?`,
 				`SELECT show_key, released_ts AS ts FROM catalog_titles WHERE type = 'episode' AND release_known = 1 AND season > 0 AND episode > 0 AND released_ts >= ? AND released_ts < ?`,
 				`SELECT show_key, released_ts AS ts FROM catalog_titles WHERE type = 'season' AND release_known = 1 AND adult = 0 AND season > 0 AND child_count > 0 AND released_ts >= ? AND released_ts < ?`,
 			)
 			args = append(args, q.Lo, cutoff, q.Lo, cutoff, q.Lo, cutoff)
 		} else {
 			branches = append(branches,
-				`SELECT key AS show_key, last_air_ts AS ts FROM catalog_titles WHERE type = 'show' AND adult = 0 AND last_air_ts <> 0 AND last_air_ts < ?`,
+				`SELECT key AS show_key, last_air_ts AS ts FROM `+showFrom+` WHERE type = 'show' AND adult = 0 AND last_air_ts <> 0 AND last_air_ts < ?`,
 				`SELECT show_key, MAX(released_ts) AS ts FROM catalog_titles WHERE type = 'episode' AND release_known = 1 AND season > 0 AND episode > 0 AND released_ts < ? GROUP BY show_key`,
 				`SELECT show_key, MAX(released_ts) AS ts FROM catalog_titles WHERE type = 'season' AND release_known = 1 AND adult = 0 AND season > 0 AND child_count > 0 AND released_ts < ? GROUP BY show_key`,
 			)

@@ -100,7 +100,7 @@ SELECT v.id,t.key,1,1,t.released_ts+604800,t.released_ts+604800 FROM catalog_tit
 		t.Fatal(err)
 	}
 	defer a.frontends.registry.Unmount(ctx, "jellyfin")
-	h := a.frontends.control.listeners.observe("jellyfin", "/jellyfin", mounted.Handler())
+	h := a.frontends.control.listeners.observe("jellyfin", "/jellyfin", mounted.Handler(), nil)
 	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -13,7 +13,7 @@ import (
 
 type scopedFakeCollections struct{ *fakeCollections }
 
-type denyTitlePolicy struct{}
+type denyTitlePolicy struct{ testListingDefaults }
 
 func (denyTitlePolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized

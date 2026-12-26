@@ -1,15 +1,113 @@
 package plex
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
+
+type mediaViewerTestPolicy struct {
+	forwardedPolicy
+	fresh  *frontend.User
+	err    error
+	viewer int64
+	remote bool
+}
+
+func (p *mediaViewerTestPolicy) ConfirmPlayback(_ context.Context, u *frontend.User, remote bool, _ time.Time) (*frontend.User, error) {
+	p.viewer, p.remote = u.ID, remote
+	return p.fresh, p.err
+}
+
+func TestPlexMediaCapabilitiesConfirmViewer(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	ip := netip.MustParseAddr("192.0.2.11")
+	now := f.srv.now()
+	saved := &transcodeEntry{
+		id: "media-viewer", userID: friendUser.ID, clientID: "client-1", started: true,
+		updatedAt: now, manifestIP: ip, manifestAt: now,
+	}
+	f.srv.transcodes.put(saved)
+	readToken := f.srv.mintReadCapability(saved.id, saved.clientID, saved.userID)
+	segment := "/video/:/transcode/universal/session/media-viewer/base/init.mp4"
+
+	for _, tc := range []struct {
+		name, method, url string
+		authenticate      func(*http.Request, *Request) bool
+	}{
+		{"stream grant", http.MethodGet, streamGrantURL(segment, saved.streamToken), f.srv.authenticateStreamGrant},
+		{"session read", http.MethodHead, readCapURL(segment, readToken), f.srv.authenticateSessionRead},
+		{"manifest refetch", http.MethodGet, "/video/:/transcode/universal/start.mpd?session=media-viewer", func(r *http.Request, pr *Request) bool {
+			_, ok := f.srv.authenticateManifestRefetch(r, pr)
+			return ok
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh := friendUser
+			fresh.MaxContentRating = "PG"
+			policy := &mediaViewerTestPolicy{fresh: &fresh}
+			f.srv.setTestPolicy(policy)
+			r := httptest.NewRequest(tc.method, tc.url, nil)
+			pr := &Request{ClientID: saved.clientID, RemoteIP: ip, Remote: true}
+			if !tc.authenticate(r, pr) || pr.User != &fresh || !pr.Capability || policy.viewer != saved.userID || !policy.remote {
+				t.Fatalf("authentication did not attach the confirmed viewer or pass the request network to policy")
+			}
+
+			policy.fresh, policy.err = nil, frontend.ErrUnauthorized
+			pr.User, pr.Capability = nil, false
+			if tc.authenticate(r, pr) || pr.User != nil || pr.Capability {
+				t.Fatal("policy denial attached an authenticated viewer")
+			}
+
+			policy.err = frontend.ErrPolicyUnconfirmed
+			if !tc.authenticate(r, pr) || pr.User == nil || pr.User.ID != saved.userID || !pr.Capability {
+				t.Fatal("unconfirmed policy did not use the compatibility check")
+			}
+			policy.denyWAN = true
+			pr.User, pr.Capability = nil, false
+			if tc.authenticate(r, pr) || pr.User != nil || pr.Capability {
+				t.Fatal("compatibility check ignored the remote restriction")
+			}
+		})
+	}
+}
+
+func TestPlexOwnerOnlyRequiresDirectOwner(t *testing.T) {
+	var s Server
+	delegated := ownerUser
+	delegated.Delegated = true
+	for _, tc := range []struct {
+		name string
+		user *frontend.User
+		want int
+	}{
+		{"owner", &ownerUser, http.StatusNoContent},
+		{"delegated owner", &delegated, http.StatusForbidden},
+		{"viewer", &friendUser, http.StatusForbidden},
+		{"missing viewer", nil, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r = r.WithContext(withRequest(r.Context(), &Request{User: tc.user}))
+			w := httptest.NewRecorder()
+			s.ownerOnly(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			})(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
 
 func TestStreamGrantIsolation(t *testing.T) {
 	f := newFixture()

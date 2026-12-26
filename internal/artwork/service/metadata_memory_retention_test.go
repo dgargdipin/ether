@@ -41,23 +41,25 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 			return encoded.Bytes(), "image/png", nil
 		},
 		jobs: make(chan artworkMetadataJob, 128), touches: make(chan string, 256),
-		cache: map[string]artworkMetadata{}, pending: map[string]*artworkMetadataCompletion{}, retry: map[string]time.Time{},
+		cache: map[string]artworkMetadata{}, pending: map[string]*artworkMetadataCompletion{}, retry: lru.New(lru.Options[string, artworkMetadataRetry]{MaxEntries: metadataCacheMax}),
 		memory: lru.New(lru.Options[string, artworkMetadata]{MaxEntries: memoryMetadataEntries}),
 	}
 	q.PersistFor(func(_ context.Context, key core.RatingKey) bool { return key == core.MovieKey(44) })
-	q.workers.Add(1)
-	go q.run()
+	writes := make(chan artworkMetadataResult, cap(q.jobs))
+	q.workers.Add(2)
+	go q.run(q.jobs, writes)
+	go q.runWrites(writes)
 	t.Cleanup(func() { cancel(); q.Wait() })
 	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 7}, Item: core.MovieKey(43)}
 	ref := frontend.Image{Kind: frontend.ImagePoster, Path: "generated", Tag: "v1"}
-	q.Get(ctx, req, ref)
+	getObserved(q, ctx, req, ref)
 	wait, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	if err := q.WaitIdle(wait); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
-		got := q.Get(ctx, req, ref)
+		got := getObserved(q, ctx, req, ref)
 		if got.BlurHash == "" || got.ThumbHash == "" || got.Width != 8 || got.Height != 6 {
 			t.Fatalf("memory metadata unavailable on read %d: %+v", i, got)
 		}
@@ -67,7 +69,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 		t.Fatalf("unpersisted artwork queued a used_at UPDATE for %s", key)
 	default:
 	}
-	for _, table := range []string{"artwork_image_metadata", "artwork_image_metadata_claims"} {
+	for _, table := range []string{"artwork_image_metadata", "artwork_image_metadata_claims", "artwork_image_metadata_retry"} {
 		var count int
 		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("%s: count=%d err=%v", table, count, err)
@@ -82,7 +84,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
-		if got := q.Get(ctx, persisted, ref); got.ThumbHash != "thumb" {
+		if got := getObserved(q, ctx, persisted, ref); got.ThumbHash != "thumb" {
 			t.Fatalf("persisted metadata unavailable: %+v", got)
 		}
 	}
@@ -102,7 +104,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
-		if got := q.Get(ctx, req, stale); got.ThumbHash != "old-thumb" {
+		if got := getObserved(q, ctx, req, stale); got.ThumbHash != "old-thumb" {
 			t.Fatalf("old metadata unavailable: %+v", got)
 		}
 	}
@@ -116,7 +118,7 @@ func TestUnpersistedArtworkNeverQueuesRetentionTouch(t *testing.T) {
 	q.memory.Remove(staleKey)
 	q.cache[staleKey] = artworkMetadata{width: 8, height: 6, blurhash: "hash", thumbhash: "old-thumb", usedAt: 1}
 	q.mu.Unlock()
-	if got := q.Get(ctx, req, stale); got.ThumbHash != "old-thumb" {
+	if got := getObserved(q, ctx, req, stale); got.ThumbHash != "old-thumb" {
 		t.Fatalf("previously cached metadata unavailable: %+v", got)
 	}
 	select {
@@ -150,7 +152,7 @@ func TestMetadataPreloadBatchesStalePersistenceAndPrimaryOnlyVariants(t *testing
 		touches: make(chan string, 2048),
 		cache:   map[string]artworkMetadata{},
 		pending: map[string]*artworkMetadataCompletion{},
-		retry:   map[string]time.Time{},
+		retry:   lru.New(lru.Options[string, artworkMetadataRetry]{MaxEntries: metadataCacheMax}),
 		memory:  lru.New(lru.Options[string, artworkMetadata]{MaxEntries: memoryMetadataEntries}),
 	}
 	scalarCalls := 0

@@ -34,6 +34,16 @@ func (s *Service) rankingSession(ctx context.Context, caps core.ClientCaps) Rank
 	}
 	return h.NewResolve(ctx, caps)
 }
+
+// notePluginRankingUnavailable records, for Keep only, that plugin ranking
+// had no host. Keep ranks without it as playback does. A gap that can never
+// close would leave a kept title waiting, so the title settles with the kind.
+func notePluginRankingUnavailable(ctx context.Context) {
+	if core.KeepWork(ctx) {
+		core.NoteKeepPolicy(ctx, core.KeepCoveragePluginRankingUnavailable)
+	}
+}
+
 func usesPluginRanking(p core.QualityProfile) bool {
 	for step := range p.PluginScores {
 		if core.IsPluginRankingStep(step) {

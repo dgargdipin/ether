@@ -18,7 +18,14 @@ func (s *Service) buildTimelineGuide(ctx context.Context, demandedOnly bool) err
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
 		return err
 	}
-	channels, _, err := s.channelSnapshot(ctx)
+	now := s.o.Now()
+	var channels []Channel
+	var err error
+	if demandedOnly {
+		channels, err = s.demandedChannels(ctx, now, true)
+	} else {
+		channels, _, err = s.channelSnapshot(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -28,10 +35,6 @@ func (s *Service) buildTimelineGuide(ctx context.Context, demandedOnly bool) err
 	}
 	revision := s.virtualGuide.revision
 	s.virtualGuide.mu.Unlock()
-	now := s.o.Now()
-	if demandedOnly {
-		channels = s.demandedVirtualChannels(channels, now, true)
-	}
 	return s.refreshTimelineSnapshots(ctx, channels, now, epoch, revision)
 }
 
@@ -50,6 +53,10 @@ func (s *Service) refreshTimelineSnapshots(ctx context.Context, channels []Chann
 		}
 		seen[c.ID] = true
 		s.ensureChannelReels(ctx, c)
+		var err error
+		if c.lengths, err = s.channelLengths(ctx, c.ID, epoch); err != nil {
+			return err
+		}
 		recipe := compiled.fingerprint(s, c, revision, now)
 		s.virtualGuide.mu.RLock()
 		prior := s.virtualGuide.timeline[c.ID]
@@ -64,7 +71,6 @@ func (s *Service) refreshTimelineSnapshots(ctx context.Context, channels []Chann
 				compiled.remember(recipe, entry)
 			}
 		} else {
-			var err error
 			entry, err = s.buildVirtualSnapshot(ctx, c, now, revision, compiled, true)
 			if err != nil {
 				return err

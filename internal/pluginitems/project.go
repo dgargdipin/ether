@@ -76,9 +76,10 @@ func resolveLevelPresentation(level string, decl plugins.MediaKindMeta, present 
 		}
 	}
 	res := libraries.ResolveKindPresentations(libraries.KindPresentationInput{
-		Media:   decl.Media,
-		Levels:  levels,
-		Present: present,
+		Media:        decl.Media,
+		Levels:       levels,
+		Present:      present,
+		MetadataOnly: decl.MetadataOnly,
 	}, core.PresentationOverrides{})
 	class := decl.EffectiveLevelMedia(level, res.MediaClass)
 	role := res.LevelRoles[level]
@@ -119,6 +120,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 
 	reading := extractTitleReading(item)
 	effIndex, indexDisplay := extractIndexAndDisplay(item)
+	releaseGroupMBID, releaseMBID := extractMusicBrainzCoverIDs(item)
 	seriesField := SeriesFacetField(decl)
 	seriesParents := synthesizeSeriesParents(item, seriesField, mediaRole, effIndex, indexDisplay)
 
@@ -156,8 +158,11 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		MBItemType:        mbItemType,
 		LyricsDeclared:    decl.Lyrics && declared && level.Playable && item.Playable && item.Unavailable == nil,
 		RecordingID:       item.Recording,
+		ReleaseGroupMBID:  releaseGroupMBID,
+		ReleaseMBID:       releaseMBID,
 		KindLevel:         item.Level,
 		KindLaunchable:    declared && level.Launchable,
+		KindAllowStereo:   item.AllowStereo,
 		OrderedList:       declared && level.Members,
 		PrimaryChildLevel: primaryChildLevel,
 		ItemIndex:         effIndex,
@@ -217,46 +222,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		}
 	}
 
-	// Artwork roles.
-	if len(item.Art) > 0 {
-		var thumb string
-		for _, a := range item.Art {
-			u := strings.TrimSpace(a.URL)
-			if u == "" {
-				continue
-			}
-			switch a.Role {
-			case "", "poster":
-				if t.PosterPath == "" {
-					t.PosterPath = u
-				}
-			case "backdrop":
-				if t.BackdropPath == "" {
-					t.BackdropPath = u
-				}
-			case "logo":
-				if t.LogoPath == "" {
-					t.LogoPath = u
-				}
-			case "thumb":
-				if thumb == "" {
-					thumb = u
-				}
-			}
-		}
-		t.ThumbPath = thumb
-		if mediaType == core.TypeEpisode {
-			t.StillPath = thumb
-			if t.PosterPath == "" {
-				t.PosterPath = thumb
-			}
-		} else if t.PosterPath == "" {
-			t.PosterPath = thumb
-		}
-		if t.PosterPath == "" && t.KindPresentation != nil && t.KindPresentation.CardShape == core.CardLandscape {
-			t.PosterPath = t.BackdropPath
-		}
-	}
+	ApplyArtwork(&t, item)
 
 	// Extract runtime from any declared "duration" field or well-known duration keys.
 	if sec := extractDurationSeconds(item.Fields, decl); sec > 0 {
@@ -284,8 +250,16 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 	if len(credits) > 0 {
 		t.MediaCredits = credits
 	}
+	if mediaClass == core.MediaClassAudiobook {
+		// Some audiobook kinds declare authors as plain text fields.
+		if _, ok := t.AuthorCredit(); !ok {
+			for _, person := range extractPeopleFromFields(item.Fields, "author", "authors") {
+				t.MediaCredits = append(t.MediaCredits, core.MediaCredit{Name: person.Name, Role: "author", TMDB: person.TMDB, ThumbPath: person.ThumbPath})
+			}
+		}
+	}
 	if t.KindPresentation == nil || t.KindPresentation.DetailFacts == nil {
-		t.MediaFacts = extractMediaFacts(item, decl, resolve, reading != nil, seriesField, credits)
+		t.MediaFacts = extractMediaFacts(item, decl, resolve, reading != nil, seriesField, t.MediaCredits)
 	}
 
 	return t
@@ -534,6 +508,49 @@ func projectMediaType(level string, decl plugins.MediaKindMeta, present core.Pre
 		return core.TypeEpisode
 	}
 	return core.TypeSeason
+}
+
+func extractMusicBrainzCoverIDs(item core.KindItem) (releaseGroupMBID, releaseMBID string) {
+	readField := func(keys ...string) string {
+		for _, key := range keys {
+			raw, ok := item.Fields[key]
+			if !ok || len(raw) == 0 {
+				continue
+			}
+			var s string
+			if json.Unmarshal(raw, &s) == nil {
+				if id := core.NormalizeMBID(s); id != "" {
+					return id
+				}
+			}
+		}
+		return ""
+	}
+	releaseGroupMBID = readField("releaseGroupMbid", "release_group_mbid")
+	releaseMBID = readField("releaseMbid", "release_mbid")
+	if (releaseGroupMBID == "" || releaseMBID == "") && len(item.Hints) > 0 {
+		var h struct {
+			ReleaseGroupMBID      string `json:"releaseGroupMbid"`
+			ReleaseGroupMBIDSnake string `json:"release_group_mbid"`
+			ReleaseMBID           string `json:"releaseMbid"`
+			ReleaseMBIDSnake      string `json:"release_mbid"`
+		}
+		if json.Unmarshal(item.Hints, &h) == nil {
+			if releaseGroupMBID == "" {
+				releaseGroupMBID = core.NormalizeMBID(h.ReleaseGroupMBID)
+				if releaseGroupMBID == "" {
+					releaseGroupMBID = core.NormalizeMBID(h.ReleaseGroupMBIDSnake)
+				}
+			}
+			if releaseMBID == "" {
+				releaseMBID = core.NormalizeMBID(h.ReleaseMBID)
+				if releaseMBID == "" {
+					releaseMBID = core.NormalizeMBID(h.ReleaseMBIDSnake)
+				}
+			}
+		}
+	}
+	return releaseGroupMBID, releaseMBID
 }
 
 func extractDiscNumber(item core.KindItem) int {
@@ -1014,9 +1031,17 @@ func extractGenresAndFacets(item core.KindItem, decl plugins.MediaKindMeta) []st
 		out = append(out, s)
 	}
 
-	for _, v := range extractStringsFromFields(item.Fields, "genre", "genres", "tags", "tag") {
+	for _, v := range extractStringsFromFields(item.Fields, projectedGenreFields(decl)...) {
 		add(v)
 	}
+	return out
+}
+
+// TitleGenreFields names the fields that make up a title's genres.
+func TitleGenreFields(decl plugins.MediaKindMeta) []string { return projectedGenreFields(decl) }
+
+func projectedGenreFields(decl plugins.MediaKindMeta) []string {
+	keys := []string{"genre", "genres", "tags", "tag"}
 
 	// When the kind declares an explicit genre/tag field, keep Title.Genres
 	// focused on those rather than mixing in people (artists/authors) or
@@ -1031,7 +1056,7 @@ func extractGenresAndFacets(item core.KindItem, decl plugins.MediaKindMeta) []st
 		}
 	}
 	if hasDeclaredGenre {
-		return out
+		return keys
 	}
 
 	facetKeys := append([]string(nil), decl.Browse.Facets...)
@@ -1045,11 +1070,9 @@ func extractGenresAndFacets(item core.KindItem, decl plugins.MediaKindMeta) []st
 		case "studio", "studios", "publisher", "publishers", "network", "artist", "artists", "album_artist", "album_artists", "author", "authors", "performer", "performers":
 			continue
 		}
-		for _, v := range extractStringsFromFields(item.Fields, key) {
-			add(v)
-		}
+		keys = append(keys, key)
 	}
-	return out
+	return keys
 }
 
 func extractStringsFromFields(fields map[string]json.RawMessage, keys ...string) []string {
@@ -1141,4 +1164,86 @@ func kindItemUpdateTime(unix int64) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(unix, 0).UTC()
+}
+
+// PresentationArt drops the square backdrops that older Music releases
+// stored alongside their covers. Leave artwork from other kinds untouched.
+func PresentationArt(item core.KindItem) []core.KindArtRef {
+	if item.Ref.Plugin() != "ether.music" || item.Level == "concert" {
+		return item.Art
+	}
+	hasCover := false
+	for _, image := range item.Art {
+		switch strings.ToLower(strings.TrimSpace(image.Role)) {
+		case "", "poster", "cover", "front", "square", "thumb":
+			hasCover = strings.TrimSpace(image.Source()) != ""
+		}
+		if hasCover {
+			break
+		}
+	}
+	if !hasCover {
+		return item.Art
+	}
+	var art []core.KindArtRef
+	for i, image := range item.Art {
+		if strings.EqualFold(strings.TrimSpace(image.Role), "backdrop") && image.Width > 0 && image.Width <= image.Height {
+			if art == nil {
+				art = make([]core.KindArtRef, 0, len(item.Art)-1)
+				art = append(art, item.Art[:i]...)
+			}
+			continue
+		}
+		if art != nil {
+			art = append(art, image)
+		}
+	}
+	if art != nil {
+		return art
+	}
+	return item.Art
+}
+
+// ApplyArtwork projects the stored artwork roles onto an already projected title.
+func ApplyArtwork(t *core.Title, item core.KindItem) {
+	if len(item.Art) > 0 {
+		var thumb string
+		for _, a := range PresentationArt(item) {
+			u := strings.TrimSpace(a.ProjectedPath())
+			if u == "" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(a.Role)) {
+			case "", "poster", "cover", "front", "square":
+				if t.PosterPath == "" {
+					t.PosterPath = u
+				}
+			case "backdrop":
+				if t.BackdropPath == "" {
+					t.BackdropPath = u
+				}
+			case "logo":
+				if t.LogoPath == "" {
+					t.LogoPath = u
+				}
+			case "thumb":
+				if thumb == "" {
+					thumb = u
+				}
+			}
+		}
+		t.ThumbPath = thumb
+		if t.Type == core.TypeEpisode {
+			t.StillPath = thumb
+			if t.PosterPath == "" {
+				t.PosterPath = thumb
+			}
+		} else if t.PosterPath == "" {
+			t.PosterPath = thumb
+		}
+		if t.PosterPath == "" && t.KindPresentation != nil && t.KindPresentation.CardShape == core.CardLandscape {
+			t.PosterPath = t.BackdropPath
+		}
+	}
+
 }

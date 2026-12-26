@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/sockerr"
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/sockerr"
 )
 
 // Errors reported by the NNTP client and the fetcher. They are wrapped with
@@ -70,11 +72,19 @@ func (e *ProtocolError) Error() string {
 
 // Unwrap maps well-known codes to sentinel errors.
 func (e *ProtocolError) Unwrap() error {
-	if (e.Code == 400 || e.Code == 481 || e.Code == 482 || e.Code == 502) && isConnLimitMsg(e.Msg) {
-		return ErrConnectionLimit
+	switch e.Code {
+	case 400, 481, 482, 502:
+		switch msg := strings.ToLower(e.Msg); {
+		case isConnLimitMsg(msg):
+			return ErrConnectionLimit
+		case isRateLimitReply(msg):
+			return ErrServiceUnavailable
+		case isAuthRejection(msg):
+			return ErrAuthFailed
+		}
 	}
 	switch e.Code {
-	// 451 is how some providers (Giganews) refuse an article that was taken
+	// 451 is how some providers refuse an article that was taken
 	// down: unavailable here, so another provider may still have it.
 	case 430, 423, 451:
 		return ErrNoSuchArticle
@@ -90,13 +100,42 @@ func (e *ProtocolError) Unwrap() error {
 	return nil
 }
 
-// isConnLimitMsg spots providers that answer AUTHINFO with 481/482 when the
-// account is merely over its connection limit, which must not be treated as
-// bad credentials.
+func isRateLimitReply(msg string) bool {
+	return strings.Contains(msg, "rate limit") || strings.Contains(msg, "throttl") ||
+		strings.Contains(msg, "too many login attempts") || strings.Contains(msg, "too many connection attempts") ||
+		retryDelayPattern.MatchString(msg)
+}
+
+func isAuthRejection(msg string) bool {
+	for _, hint := range []string{
+		"authentication failed", "authentication failure", "authentication denied", "authentication rejected",
+		"failed to authenticate", "invalid password", "wrong password", "bad password", "incorrect password",
+		"password rejected", "invalid credential", "bad credential", "incorrect credential",
+		"invalid user", "unknown user", "login failed", "failed sign-in", "too many failed login attempts",
+	} {
+		if strings.Contains(msg, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	accountCapacity = regexp.MustCompile(`\b(?:too many (?:active |open |user |simultaneous |concurrent )?|no (?:more |free |available )?|(?:max(?:imum)?|limit of) (?:[0-9]+ |number of |allowed |active |user |simultaneous |concurrent )*)(?:connections|sessions|logins|users|clients)\b` +
+		`|\b(?:connections?|sessions?) (?:limits?|quota|(?:slots? )?(?:are )?full|(?:are )?in use|exceeded)\b`)
+	ipCapacity = regexp.MustCompile(`\b(?:simultaneous|another|multiple|too many|max(?:imum)?|different) ip address(?:es)?\b|\bip address(?:es)? limits?\b`)
+)
+
+// isConnLimitMsg recognizes explicit account capacity wording across refusal codes.
 func isConnLimitMsg(msg string) bool {
-	m := strings.ToLower(msg)
-	for _, hint := range []string{"max", "simultaneous", "connection", "too many", "already logged in", "in use"} {
-		if strings.Contains(m, hint) {
+	if parseConnLimit(msg) > 0 || accountCapacity.MatchString(msg) || ipCapacity.MatchString(msg) {
+		return true
+	}
+	for _, hint := range []string{
+		"already logged in", "account in use", "account already in use",
+		"user already in use", "login in use", "no free connection",
+	} {
+		if strings.Contains(msg, hint) {
 			return true
 		}
 	}

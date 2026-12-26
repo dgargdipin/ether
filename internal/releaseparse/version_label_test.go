@@ -38,6 +38,22 @@ func TestVersionLabelShowsAudioLanguages(t *testing.T) {
 	}
 }
 
+func TestVersionLabelDistinguishesFrenchRegions(t *testing.T) {
+	for _, tc := range []struct{ tag, code, display string }{
+		{"VFF", "FR-FR", "French (France)"},
+		{"VFQ", "FR-CA", "French (Canada)"},
+	} {
+		name := "Movie.2019." + tc.tag + ".1080p.BluRay.x264-GRP"
+		rel := core.Release{Name: name, Info: Parse(name)}
+		if got, want := VersionLabel(rel, 0), "1080p Blu-ray · "+tc.code; got != want {
+			t.Errorf("%s label = %q, want %q", tc.tag, got, want)
+		}
+		if got := LanguageDisplayName(tc.code); got != tc.display {
+			t.Errorf("%s display name = %q, want %q", tc.code, got, tc.display)
+		}
+	}
+}
+
 func TestVersionLabelForDiscBackups(t *testing.T) {
 	for _, tc := range []struct {
 		name string

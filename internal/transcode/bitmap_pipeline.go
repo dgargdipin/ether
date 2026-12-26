@@ -31,10 +31,13 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 			if method == "" {
 				return
 			}
+			if method == vaapiToneVulkanDirect {
+				method = vaapiToneVulkanVPP // Bitmap overlay has its own surface and interop probes.
+			}
 			input, chain, _ = vaapiToneGraph(method, vaapiDevice(s.Accel), pic.w, pic.h, s.canGPUDecode(), false, false)
 			ok = true
 		} else if s.canGPUDecode() && !s.Accel.NoGPUScale && f.hasFilter("scale_vaapi") {
-			input = []string{"-init_hw_device", "vaapi=va:" + vaapiDevice(s.Accel), "-filter_hw_device", "va", "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"}
+			input = []string{"-vaapi_device", vaapiDevice(s.Accel), "-filter_hw_device", vaapiDeviceName, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDeviceName, "-hwaccel_output_format", "vaapi"}
 			chain = []string{vaapiScale(pic.w, pic.h, "nv12")}
 			ok = true
 		}
@@ -100,12 +103,16 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 	var download []string
 	switch accel {
 	case AccelVideoToolbox:
-		input = append(input, "-hwaccel", "videotoolbox")
+		if s.canGPUDecode() {
+			input = append(input, "-hwaccel", "videotoolbox")
+		}
 	case AccelNVENC:
 		if v.Codec == "h264" && v.BitDepth > 8 {
 			return nil, nil, "", "", false
 		}
-		input = append(input, "-hwaccel", "cuda")
+		if s.canGPUDecode() {
+			input = append(input, "-hwaccel", "cuda")
+		}
 	case AccelQSV:
 		if f.hwaccels["qsv"] && s.canGPUDecode() {
 			route := s.gpuDecodeRoute(v)
@@ -117,7 +124,7 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 			input = append(input, qsvInput...)
 		}
 	case AccelAMF:
-		if s.gpuDecodeRoute(v) == "d3d11va" {
+		if s.canGPUDecode() && s.gpuDecodeRoute(v) == "d3d11va" {
 			input = append(input, "-hwaccel", "d3d11va")
 		}
 	}

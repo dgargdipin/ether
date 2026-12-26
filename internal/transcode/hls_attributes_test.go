@@ -65,6 +65,24 @@ func TestProbeCodecConfigurationHex(t *testing.T) {
 	}
 }
 
+func TestAV1CopyUsesProbedConfiguration(t *testing.T) {
+	info, err := ParseProbe([]byte(`{"streams":[{"index":0,"codec_type":"video","codec_name":"av1","width":3840,"height":2160,"extradata":"\n00000000: 810d c000  ....\n"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := core.StreamInfo{Type: "video", Codec: "av1"}
+	if err := videoConfig(&native, "av1", []byte{0x81, 0x0d, 0xc0, 0}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []core.StreamInfo{*info.Video(), native} {
+		media := core.MediaInfo{Streams: []core.StreamInfo{v}}
+		got := HLSVariantAttributes(media, core.Decision{VideoCopy: true, Container: ContainerFMP4})
+		if !strings.Contains(got, `CODECS="av01.0.13H.10"`) {
+			t.Fatalf("AV1 copy lost its advertised tier or level: %s", got)
+		}
+	}
+}
+
 func TestHLSAttributesDoNotAdvertiseSourceDVOnConvertedOutput(t *testing.T) {
 	info := mustParse(t, "mkv_dv_p8.json")
 	info.Video().CodecString = "dvh1.08.06"

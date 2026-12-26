@@ -50,7 +50,7 @@ func New(opts Options) *Service {
 		opts.URL = DefaultURL
 	}
 	if opts.Client == nil {
-		opts.Client = (&safefetch.Guard{}).Client(&http.Client{Transport: egress.Transport(egress.CapMetadata)})
+		opts.Client = (&safefetch.Guard{}).Client(egress.Client(egress.CapMetadata, 0))
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now

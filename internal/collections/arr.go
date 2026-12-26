@@ -39,6 +39,7 @@ type ArrItem struct {
 	Tags             []int            `json:"tags"`
 	Path             string           `json:"path"`
 	MovieFile        ArrFile          `json:"movieFile"`
+	Runtime          int              `json:"runtime,omitempty"` // minutes
 	Statistics       struct {
 		EpisodeFileCount int `json:"episodeFileCount"`
 	} `json:"statistics"`

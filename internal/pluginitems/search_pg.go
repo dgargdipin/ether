@@ -2,7 +2,6 @@ package pluginitems
 
 import (
 	"context"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -13,64 +12,25 @@ func (s *Service) searchPostgres(ctx context.Context, q SearchQuery, tokens []st
 	queryExpr := postgresTSQueryExpr(unicodeQuery)
 	tsQuery := postgresSearchTerms(tokens, "", unicodeQuery)
 
-	var where strings.Builder
-	args := []any{int64(q.LibraryID), tsQuery}
-	where.WriteString(`i.library_id = ? AND i.search_tsv @@ ` + queryExpr)
-	if len(q.Levels) > 0 {
-		placeholders := make([]string, len(q.Levels))
-		for idx, lv := range q.Levels {
-			placeholders[idx] = "?"
-			args = append(args, strings.TrimSpace(lv))
-		}
-		where.WriteString(` AND i.level IN (` + strings.Join(placeholders, ",") + `)`)
-	} else if q.Level != "" {
-		where.WriteString(` AND i.level = ?`)
-		args = append(args, q.Level)
-	}
-	if q.PersonID > 0 {
-		ok, err := s.appendPersonFilter(ctx, q.LibraryID, &where, &args, q.PersonID)
-		if err != nil {
-			return BrowsePage{}, err
-		}
-		if !ok {
-			return BrowsePage{Total: 0, TotalExact: !(q.NoTotal && !q.CheapTotal)}, nil
-		}
-	}
-	if err := s.appendFacets(ctx, q.LibraryID, &where, &args, q.Facets, q.AllFacets, q.ExcludeFacets, q.AnyGroups); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendBrowseEmptyFields(ctx, q.LibraryID, &where, &args, q.Empty); err != nil {
-		return BrowsePage{}, err
-	}
-	appendBrowseExcludeQuery(&where, &args, q.ExcludeQuery, true)
-	appendExcludedMemberKeys(&where, &args, q.ExcludeKeys, false)
-	viewerID := q.ViewerID
-	if viewerID <= 0 {
-		viewerID = core.CatalogViewerID(ctx)
-	}
-	appendWatchedFilter(&where, &args, q.Watched, viewerID, false)
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.Policy, q.Hidden, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.ScopePolicy, false, viewerID); err != nil {
-		return BrowsePage{}, err
-	}
-	if err := s.appendVisibilityForViewer(ctx, &where, &args, q.LibraryID, q.TabPolicy, false, viewerID); err != nil {
-		return BrowsePage{}, err
+	selection, err := s.storedSearchSelection(ctx, q, tokens, true)
+	if err != nil || selection.empty {
+		return BrowsePage{TotalExact: !(q.NoTotal && !q.CheapTotal)}, err
 	}
 
-	from := "plugin_items i"
-	matchArg := 1
-	if q.MemberRefs != nil {
-		refs, raw := memberRefSource(true, q.MemberRefs)
-		from = "(" + refs + ") r CROSS JOIN LATERAL (SELECT * FROM plugin_items WHERE item_ref=r.item_ref LIMIT 1) i"
-		args = append([]any{raw}, args...)
-		matchArg++
-	}
-
-	order, err := s.resolveSearchOrder(ctx, q, viewerID)
+	order, err := s.resolveSearchOrder(ctx, q, selection.viewerID)
 	if err != nil {
 		return BrowsePage{}, err
+	}
+	if core.LocalResponse(ctx) && core.ExplicitSearch(ctx) && core.NoContainerExpand(ctx) &&
+		q.NoTotal && q.Cursor == "" && q.Offset == 0 && order.sql == "" && len(tokens) == 1 && !unicodeQuery &&
+		q.MemberRefs == nil && selection.where == "i.library_id = ? AND i.search_tsv @@ "+queryExpr {
+		// For a plain title picker lookup, keep the full-text match separate
+		// from library admission so PostgreSQL can use the GIN index without
+		// first scanning a library to discover that the term has no hits.
+		selection.from = "(SELECT * FROM plugin_items WHERE search_tsv @@ " + queryExpr + " OFFSET 0) i"
+		selection.where = "i.library_id = ?"
+		selection.args = []any{tsQuery, int64(q.LibraryID)}
+		selection.matchArg = 0
 	}
 	exactTitle, exactSort, prefixTitle, prefixSort := searchTitleTierArgs(q.Query)
 	titleFold := "LOWER(i.title)"
@@ -98,5 +58,5 @@ func (s *Service) searchPostgres(ctx context.Context, q SearchQuery, tokens []st
 		titleMatch = postgresSearchTerms(tokens, "A", unicodeQuery)
 		otherMatch = "(" + tsQuery + ") & !(" + titleMatch + ")"
 	}
-	return s.pageSearch(ctx, q, limit, order, from, where.String(), args, matchArg, titleMatch, otherMatch, relevanceSQL, relevanceArgs)
+	return s.pageSearch(ctx, q, limit, order, selection.from, selection.where, selection.args, selection.matchArg, titleMatch, otherMatch, relevanceSQL, relevanceArgs)
 }

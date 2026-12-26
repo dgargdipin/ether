@@ -201,6 +201,7 @@ func TestVelaLiveGuideWindowContractFixture(t *testing.T) {
 							ID:        "ch-news-1795032000000",
 							ChannelID: "ch-news",
 							Title:     "Late Briefing",
+							MediaType: "movie",
 							Summary:   "Overnight analysis.",
 							Start:     time.Date(2026, 11, 18, 20, 0, 0, 0, time.UTC),
 							End:       time.Date(2026, 11, 18, 21, 30, 0, 0, time.UTC),

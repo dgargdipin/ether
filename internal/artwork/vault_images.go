@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const tmdbMasterPrefix = "tmdb-master/"
@@ -78,7 +80,10 @@ func (im *Images) master(ctx context.Context, path, size string) ([]byte, string
 	// rendition. Only the size-specific cache keys guarantee provenance.
 	masterWidth, _ := strconv.Atoi(masterSize[1:])
 	sourceSize := masterSize
+	stockPoster := kitimages.HasPosterRenderSource(ctx) && strings.HasPrefix(size, "w")
 	switch {
+	case stockPoster:
+		sourceSize = size
 	case strings.HasPrefix(size, "h"):
 		sourceSize = "original"
 	case size == "original" || n > masterWidth:
@@ -92,7 +97,7 @@ func (im *Images) master(ctx context.Context, path, size string) ([]byte, string
 
 	resolve := func(data []byte, ct string) ([]byte, string, error) {
 		pixels := rasterWidth(data)
-		if (role == "poster" || role == "thumb") && sourceSize != "original" && n > 0 &&
+		if !stockPoster && (role == "poster" || role == "thumb") && sourceSize != "original" && n > 0 &&
 			pixels > 0 && pixels < n && !im.cachedArtworkOnly(ctx) {
 			if original, originalType, err := readSource(ctx, "original"); err == nil && rasterWidth(original) > pixels {
 				data, ct = original, originalType
@@ -117,7 +122,7 @@ func (im *Images) master(ctx context.Context, path, size string) ([]byte, string
 		}
 	}
 	if im.cachedArtworkOnly(ctx) {
-		return cachedTMDBFallback(legacy, legacyType, readSource, cacheOnly)
+		return cachedTMDBFallback(legacy, legacyType, readSource, cacheOnly, stockPoster)
 	}
 	data, ct, err := readSource(ctx, sourceSize)
 	if err != nil && ctx.Err() == nil {
@@ -126,7 +131,7 @@ func (im *Images) master(ctx context.Context, path, size string) ([]byte, string
 		if len(legacy) == 0 && sourceSize != masterSize {
 			legacy, legacyType, _ = im.getImmutableURL(cacheOnly, legacyKey, im.o.HTTPClient, im.o.ImageURL(path, masterSize))
 		}
-		legacy, legacyType, _ = cachedTMDBFallback(legacy, legacyType, readSource, cacheOnly)
+		legacy, legacyType, _ = cachedTMDBFallback(legacy, legacyType, readSource, cacheOnly, stockPoster)
 		if len(legacy) == 0 && sourceSize != masterSize {
 			legacy, legacyType, _ = readSource(ctx, masterSize)
 		}
@@ -143,11 +148,15 @@ func (im *Images) master(ctx context.Context, path, size string) ([]byte, string
 
 // Imported artwork has provenance under its CDN key. Probe these entries
 // only for an offline read or a failed upgrade, without rewriting their keys.
-func cachedTMDBFallback(data []byte, ct string, read func(context.Context, string) ([]byte, string, error), ctx context.Context) ([]byte, string, error) {
+func cachedTMDBFallback(data []byte, ct string, read func(context.Context, string) ([]byte, string, error), ctx context.Context, preferStock bool) ([]byte, string, error) {
 	if len(data) > 0 {
 		return data, ct, nil
 	}
-	for _, size := range [...]string{"original", "w1280", "w780", "w500", "h632", "w342", "w300", "w185", "w154", "w92"} {
+	sizes := [...]string{"original", "w1280", "w780", "w500", "h632", "w342", "w300", "w185", "w154", "w92"}
+	if preferStock {
+		sizes = [...]string{"w500", "w342", "w780", "w300", "w185", "w154", "w92", "w1280", "h632", "original"}
+	}
+	for _, size := range sizes {
 		if data, ct, err := read(ctx, size); err == nil {
 			return data, ct, nil
 		}
@@ -205,14 +214,18 @@ func (im *Images) recordVaultUse(ctx context.Context, key string) {
 		if im.vault.queue.promote(hash) {
 			return
 		}
-		err := im.vault.promote(ctx, hash)
-		if err != nil {
-			im.log.Debug("could not keep artwork", "error", err)
+		// The vault loop writes it with its next pass; a full queue drops it
+		// and the next request for this image asks again.
+		select {
+		case im.vault.keeps <- hash:
+			im.vault.markDirty()
+		default:
 		}
 		return
 	}
 	select {
 	case im.vault.touches <- hash:
+		im.vault.markDirty()
 	default:
 	}
 }
@@ -314,9 +327,25 @@ func (im *Images) rememberImageMetadata(ctx context.Context, data []byte, blurha
 		return
 	}
 	sum := sha256.Sum256(data)
-	_, err := im.vault.db.ExecContext(ctx, `UPDATE artwork_entries SET
+	digest := hex.EncodeToString(sum[:])
+	vault := im.vault
+	const update = `UPDATE artwork_entries SET
 blurhash=COALESCE(NULLIF(?,''),blurhash),thumbhash=COALESCE(NULLIF(?,''),thumbhash),palette=COALESCE(NULLIF(?,''),palette)
-WHERE node=? AND digest=?`, blurhash, thumbhash, palette, im.vault.node, hex.EncodeToString(sum[:]))
+WHERE node=? AND digest=?`
+	if store.HasBookkeeping(vault.db) {
+		kind := "artwork pack hashes"
+		if palette != "" {
+			kind = "artwork pack palette"
+		}
+		store.QueueBookkeeping(vault.db, store.BookkeepingKey{Kind: kind, ID: vault.node + "/" + digest}, store.BookkeepingWrite{
+			Apply: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, update, blurhash, thumbhash, palette, vault.node, digest)
+				return err
+			},
+		})
+		return
+	}
+	_, err := vault.db.ExecContext(ctx, update, blurhash, thumbhash, palette, vault.node, digest)
 	if err != nil && ctx.Err() == nil {
 		im.log.Debug("could not remember artwork metadata", "error", err)
 	}

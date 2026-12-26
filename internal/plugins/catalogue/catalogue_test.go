@@ -651,6 +651,74 @@ func TestUpdateCheckSharesBoundedRefresh(t *testing.T) {
 	})
 }
 
+func TestCloseDrainsDetachedUpdateCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unblock()
+		cat, err := New(Options{
+			IndexURL:  "https://example.com/index.json",
+			PublicKey: base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize)),
+			Client: &http.Client{Transport: updateCheckTransport(func(r *http.Request) (*http.Response, error) {
+				close(started)
+				<-r.Context().Done()
+				close(cancelled)
+				<-release
+				return nil, r.Context().Err()
+			})},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		checked := make(chan error, 1)
+		go func() {
+			_, err := cat.RefreshForUpdateCheck(ctx)
+			checked <- err
+		}()
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("update check did not start the fetch")
+		}
+		cancel()
+		if err := <-checked; !errors.Is(err, context.Canceled) {
+			t.Fatalf("update check returned %v after caller cancellation", err)
+		}
+		synctest.Wait()
+		select {
+		case <-cancelled:
+			t.Fatal("caller cancellation stopped the shared fetch")
+		default:
+		}
+
+		closed := make(chan struct{})
+		go func() {
+			cat.Close()
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-cancelled:
+		default:
+			t.Fatal("Close did not cancel the shared fetch")
+		}
+		select {
+		case <-closed:
+			t.Error("Close returned while the shared fetch was still active")
+		default:
+		}
+		unblock()
+		<-closed
+	})
+}
+
 func TestCacheRequiresCurrentSigningKey(t *testing.T) {
 	db := store.OpenTest(t)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

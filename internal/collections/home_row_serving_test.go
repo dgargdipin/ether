@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -12,6 +13,51 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
+
+func TestMaterializedLayoutRowPreservesViewerMembership(t *testing.T) {
+	e := newEnv(t)
+	sp := spec("Saved movies", "movie", []core.CollectionSource{{
+		Kind: "titles", Keys: []string{core.MovieKey(102).String(), core.MovieKey(101).String()},
+	}})
+	sp.Refresh = collections.RefreshWeekly
+	sp.Sort, sp.SortDesc = "source", false
+	created, err := e.svc.CreateSpec(e.ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		library core.LibraryID
+		want    []core.RatingKey
+	}{
+		{"movies visible", core.LibraryMovies, []core.RatingKey{core.MovieKey(102), core.MovieKey(101)}},
+		{"movies hidden", core.LibraryShows, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viewer := &core.User{ID: 7, AllowedLibraries: []core.LibraryID{tc.library}}
+			row, complete := e.svc.LayoutMaterializedRow(e.ctx, viewer, created.ID)
+			var keys []core.RatingKey
+			if row != nil {
+				for _, title := range row.Hub.Items {
+					keys = append(keys, title.Key)
+				}
+			}
+			if !complete || !slices.Equal(keys, tc.want) {
+				t.Fatalf("materialized collection complete=%t keys=%v, want %v", complete, keys, tc.want)
+			}
+		})
+	}
+	for _, refresh := range []string{collections.RefreshWeekly, collections.RefreshLive} {
+		sp.Refresh = refresh
+		saved, err := e.svc.CreateSpecDeferred(e.ctx, sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, complete := e.svc.LayoutMaterializedRow(e.ctx, owner, saved.ID); complete {
+			t.Fatalf("unbuilt %s source must still use the refresh path", refresh)
+		}
+	}
+}
 
 type toggleTMDB struct {
 	base    collections.TMDB
@@ -43,7 +89,6 @@ func TestLiveCollectionColdRestartServesPersistedMembersOnRefreshError(t *testin
 	tmdbProxy := newToggleTMDB(t, base.tmdb.srv.URL)
 	svc, err := collections.New(sqlDB, base.cat, nil,
 		collections.WithTMDB(tmdbProxy),
-		collections.WithIndexTTL(0),
 		collections.WithLiveTTL(0),
 	)
 	if err != nil {
@@ -64,7 +109,6 @@ func TestLiveCollectionColdRestartServesPersistedMembersOnRefreshError(t *testin
 	tmdbProxy.failing.Store(true)
 	cold, err := collections.New(sqlDB, base.cat, nil,
 		collections.WithTMDB(tmdbProxy),
-		collections.WithIndexTTL(0),
 		collections.WithLiveTTL(0),
 	)
 	if err != nil {
@@ -93,7 +137,6 @@ func TestUpdateSpecNonMembershipEditPreservesBuild(t *testing.T) {
 	tmdbProxy := newToggleTMDB(t, base.tmdb.srv.URL)
 	svc, err := collections.New(sqlDB, base.cat, nil,
 		collections.WithTMDB(tmdbProxy),
-		collections.WithIndexTTL(0),
 	)
 	if err != nil {
 		t.Fatal(err)

@@ -82,6 +82,7 @@ func (s *Session) ClientPull(position time.Duration) core.ClientPull {
 
 func (s *Session) resetClientPullLocked() {
 	s.clientPull = [4]pullSegment{}
+	s.copyDelivery = copyDeliveryWindow{}
 	s.clientPullEpoch++
 }
 

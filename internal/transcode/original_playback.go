@@ -23,6 +23,9 @@ func OriginalPlaybackBudgetRejection(info core.MediaInfo, caps core.ClientCaps, 
 		if reason := DirectPlayDolbyVisionRejection(v, caps, opts); reason != "" {
 			reasons = append(reasons, reason)
 		}
+		if height := SDROutputHeightLimit(v, opts, false); height > 0 && v.Height > height {
+			reasons = append(reasons, fmt.Sprintf("%dp exceeds client %dp limit", v.Height, height))
+		}
 		if opts.MaxHeight > 0 && v.Height > opts.MaxHeight {
 			reasons = append(reasons, fmt.Sprintf("%dp exceeds client %dp limit", v.Height, opts.MaxHeight))
 		}
@@ -32,6 +35,9 @@ func OriginalPlaybackBudgetRejection(info core.MediaInfo, caps core.ClientCaps, 
 		if h := caps.VideoMaxHeights[v.Codec]; h > 0 && v.Height > h {
 			reasons = append(reasons, fmt.Sprintf("%dp exceeds %dp %s decoder limit", v.Height, h, v.Codec))
 		}
+		if _, sourceVideoKbps := sourceRates(info, v); caps.VideoMaxBitrates[v.Codec] > 0 && sourceVideoKbps > caps.VideoMaxBitrates[v.Codec] && !caps.OwnerPlayback.Bitrate {
+			reasons = append(reasons, fmt.Sprintf("%d kbps exceeds %d kbps %s decoder limit", sourceVideoKbps, caps.VideoMaxBitrates[v.Codec], v.Codec))
+		}
 		if caps.MaxHeightSource == "App compatibility override" && caps.MaxHeight > 0 && v.Height > caps.MaxHeight {
 			reasons = append(reasons, fmt.Sprintf("%dp exceeds %dp app compatibility limit", v.Height, caps.MaxHeight))
 		} else if height := minPositive(caps.QualityRuleMaxHeight, caps.MaxHeight); height > 0 &&
@@ -40,13 +46,9 @@ func OriginalPlaybackBudgetRejection(info core.MediaInfo, caps core.ClientCaps, 
 			reasons = append(reasons, fmt.Sprintf("%dp exceeds client %dp limit", v.Height, height))
 		}
 	}
-	bitrateCap := minPositive(opts.MaxBitrateKbps, caps.MaxBitrateKbps)
-	if caps.Remote {
-		bitrateCap = minPositive(bitrateCap, remoteCap)
-	}
 	sourceKbps := SourceBitrateKbps(info)
-	if bitrateCap > 0 && sourceKbps > bitrateCap {
-		reasons = append(reasons, caps.BitrateLimitReason(sourceKbps, bitrateCap))
+	if limit := playbackBitrateLimit(sourceKbps, caps, opts, remoteCap); limit.RejectsOriginal {
+		reasons = append(reasons, caps.BitrateLimitReason(sourceKbps, limit.Kbps))
 	}
 	return reasons
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func (h *harness) flushServes() {
@@ -121,6 +122,86 @@ func TestServeLogCapturesAssemblyFeatures(t *testing.T) {
 	if n := h.count(`SELECT COUNT(*) FROM personalize_serves WHERE user_id = 99`); n != 0 {
 		t.Fatalf("unassembled page logged %d serves", n)
 	}
+}
+
+func TestRankerRefreshHasMaintenanceOrigin(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.Ranker.Disabled = true })
+	// Run a single refresh synchronously. None of the three exposure
+	// queries should disappear from accounting when no request owns it.
+	rs := &rankerState{db: h.db, statsDemand: make(chan struct{})}
+	e := &Engine{opts: h.e.opts, log: h.e.log, rk: rs}
+	census := store.StartCensus()
+	defer census.Stop()
+	close(rs.statsDemand)
+	e.wg.Add(1)
+	e.rankerLoop(t.Context())
+	for _, origin := range census.Origins() {
+		if origin.Origin == "personalize ranker maintenance" {
+			if origin.Unattributed || origin.Reads != 3 || origin.Writes != 0 {
+				t.Fatalf("ranker refresh counts: %+v", origin.CensusCounts)
+			}
+			return
+		}
+	}
+	t.Fatal("ranker maintenance missing from database census")
+}
+
+func TestRankerStatsRefreshPreservesPendingExposure(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.Ranker.Disabled = true })
+	ctx := context.Background()
+	rs := &rankerState{
+		db:            h.db,
+		opts:          RankerOptions{MaxServesPerDay: 10},
+		writer:        newServeWriter(h.db, h.e.log, 2, 0, nil),
+		lastSig:       map[sigKey]lastServe{},
+		daily:         map[dailyKey]int{},
+		expo:          map[int64]*userExpo{},
+		pendingServes: map[int64]*serveRec{},
+	}
+	// Drive the writer's batches directly, so each refresh has a known
+	// mix of committed and queued serves.
+	e := &Engine{opts: h.e.opts, log: h.e.log, rk: rs}
+	key := movieKey(0, 0)
+	logAt := func(at time.Time, sig uint64) {
+		rs.logServe(&serveRec{
+			userID: 1, at: at, surface: "home",
+			items: []serveItem{{key: key, hubID: "home.top10", kind: KindTop10}},
+		}, sig, dayOf(at, time.UTC))
+	}
+	flushOne := func() {
+		t.Helper()
+		select {
+		case op := <-rs.writer.ch:
+			if err := rs.writeServeBatch(ctx, []serveOp{op}); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("expected a queued serve")
+		}
+	}
+	check := func(want int, last time.Time) {
+		t.Helper()
+		e.refreshRankerStats(ctx)
+		ux := rs.expo[1]
+		if ux == nil {
+			t.Fatal("missing exposure after refresh")
+		}
+		serves, item := ux.forTitle(key)
+		if serves != want || item.n != want || ms(item.last) != ms(last) {
+			t.Fatalf("exposure after refresh: serves %d, title count %d, last %v, want %d of each and %v",
+				serves, item.n, item.last, want, last)
+		}
+	}
+
+	logAt(testNow, 1)
+	check(1, testNow)
+	flushOne()
+	later := testNow.Add(time.Minute)
+	logAt(later, 2)
+	check(2, later)
+	check(2, later)
+	flushOne()
+	check(2, later)
 }
 
 func TestServeLogSectionsAndDailyCap(t *testing.T) {

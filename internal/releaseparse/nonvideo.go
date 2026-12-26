@@ -6,18 +6,10 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasename"
 )
 
-var (
-	reNonVideoYEncTail = regexp.MustCompile(`(?i)\s*(?:-\s*)?yenc\b.*$`)
-	reTrailingBracket  = regexp.MustCompile(`\s*\[[^\]]{1,24}\]\s*$`)
-	reBaitDoubleExt    = regexp.MustCompile(`(?i)\.(mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|mts|webm|mpg|mpeg|vob|divx|flv|ogm|asf|3gp|iso|rar|zip|7z)\.(lnk|exe|scr|bat|msi|cmd|ps1|vbs|hta|pif)($|[^a-z0-9])`)
-)
-
-var baitExts = map[string]bool{
-	"lnk": true, "exe": true, "scr": true, "bat": true, "msi": true,
-	"cmd": true, "ps1": true, "vbs": true, "hta": true, "pif": true,
-}
+var reBaitDoubleExt = regexp.MustCompile(`(?i)\.(mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|mts|webm|mpg|mpeg|vob|divx|flv|ogm|asf|3gp|iso|rar|zip|7z)\.(lnk|exe|scr|bat|msi|cmd|ps1|vbs|hta|pif)($|[^a-z0-9])`)
 
 var nonVideoFileExts = map[string]bool{
 	"epub": true, "mobi": true, "azw3": true, "cbz": true, "cbr": true, "pdf": true,
@@ -49,18 +41,19 @@ var nonVideoReleaseTokens = []string{
 	"M4B",
 }
 
-// IsBaitFile reports whether s names an executable or shortcut bait file
-// (.lnk, .exe, .scr, .bat, .msi, or double extensions like .mkv.lnk / .mp4.exe).
+// HasExecutableName applies the release-name rule to explicit file selections too.
+func HasExecutableName(rel core.Release) bool {
+	name := rel.Name
+	if rel.DisplayName != nil {
+		name = *rel.DisplayName
+	}
+	return releasename.IsExecutable(name) || releasename.IsExecutableFile(rel.FileName) || releasename.IsExecutable(rel.TorrentName) ||
+		rel.Target != nil && (releasename.IsExecutableFile(rel.Target.ExactFile) || releasename.IsExecutableFile(rel.Target.Member))
+}
+
+// IsBaitFile also recognizes legacy video double extensions with extra tags.
 func IsBaitFile(s string) bool {
-	trimmed := cleanReleaseExtTarget(s)
-	if trimmed == "" {
-		return false
-	}
-	if reBaitDoubleExt.MatchString(s) || reBaitDoubleExt.MatchString(trimmed) {
-		return true
-	}
-	ext := trailingExt(trimmed)
-	return baitExts[ext]
+	return reBaitDoubleExt.MatchString(s) || releasename.IsExecutableFile(s)
 }
 
 // IsVideoRelease reports whether name carries positive video release evidence
@@ -83,7 +76,7 @@ func IsNonVideoRelease(name, fileName string, expectedTitles ...string) bool {
 	if fileName != "" {
 		f = memoized(nameKinds, fileName, nameKindOf)
 	}
-	if n.bait || f.bait {
+	if n.bait || f.bait || releasename.IsExecutableFile(fileName) {
 		return true
 	}
 	if fileName != "" && f.nonVideoExt && !f.video {
@@ -108,29 +101,13 @@ var nameKinds = newMemo[nameKind]()
 
 func nameKindOf(s string) nameKind {
 	return nameKind{
-		bait:        IsBaitFile(s),
+		bait:        reBaitDoubleExt.MatchString(s) || releasename.IsExecutable(s),
 		nonVideoExt: nonVideoFileExts[trailingExt(cleanReleaseExtTarget(s))],
 		video:       hasVideoEvidence(s),
 	}
 }
 
-func cleanReleaseExtTarget(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	s = reNonVideoYEncTail.ReplaceAllString(s, "")
-	s = strings.TrimSpace(s)
-	s = strings.Trim(s, `"'`)
-	for reTrailingBracket.MatchString(s) {
-		next := strings.TrimSpace(reTrailingBracket.ReplaceAllString(s, ""))
-		if next == "" || next == s {
-			break
-		}
-		s = strings.Trim(next, `"'`)
-	}
-	return strings.TrimSpace(s)
-}
+func cleanReleaseExtTarget(s string) string { return releasename.TrimFileDecorations(s) }
 
 func trailingExt(s string) string {
 	s = strings.ReplaceAll(s, `\`, "/")

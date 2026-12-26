@@ -3,6 +3,7 @@ package scan
 import (
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -12,6 +13,38 @@ type storage struct {
 	id       string
 	network  bool
 	volatile bool
+	// hostShared marks a folder that another operating system shares into
+	// this one, as Docker Desktop, WSL and virtual machines do.
+	hostShared bool
+}
+
+// HostShared reports a folder on such a mount. Files that the host writes there
+// raise no events here, although the folder can be watched.
+func HostShared(path string) (bool, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	return storageFor(dir).hostShared, nil
+}
+
+func hostSharedFilesystem(name string) bool {
+	switch strings.TrimPrefix(name, "fuse.") {
+	case "9p", "virtiofs", "fakeowner", "grpcfuse", "osxfs", "vboxsf", "vmhgfs", "vmhgfs-fuse":
+		return true
+	}
+	return false
+}
+
+// DeferMediaProbe reports whether the mounted root should probe media on use.
+func DeferMediaProbe(path string) (bool, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	return storageFor(dir).volatile, nil
 }
 
 // Only persist the digest. SMB mount sources can include account names.

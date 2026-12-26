@@ -3,47 +3,48 @@ import {
   AlertDescription,
   Button,
   Input,
-  Select,
   SettingsSection,
 } from "@braedonsaunders/appkit-ui";
 import { ArrowRight, Database } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   DatabaseMoveProgress,
+  databaseMoveCleanup,
   databaseMoveStageLabel,
 } from "../../components/DatabaseMoveProgress";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
-import { Field, SecretInput, Segmented } from "../../components/fields";
-import { LevelBadge } from "../../components/status";
+import { Field } from "../../components/fields";
+import {
+  blankPostgresConnection,
+  PostgresConnectionForm,
+  postgresConnectionLabel,
+  postgresConnectionUrl,
+  postgresConnectionValid,
+} from "../../components/PostgresConnectionForm";
+import { LevelBadge, UpgradeStepLine } from "../../components/status";
 import { t } from "../../i18n";
 import { ApiError, errorMessage } from "../../lib/api";
 import { databaseApi, type DatabaseAttempt } from "../../lib/database";
 import { formatBytes } from "../../lib/format";
+import { databaseShrink } from "../../lib/health";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { startupStatus } from "../../lib/ops";
 import { DatabaseMaintenanceTask } from "./MaintenanceSchedule";
-import { DatabaseRecovery } from "./DatabaseRecovery";
+import { DatabaseCheck, databaseStatusHealth, useDatabaseStatus } from "./DatabaseRecovery";
 
 type Phase = "connection" | "review" | "progress";
 
-const initialDetails = {
-  host: "",
-  port: "5432",
-  name: "ether",
-  user: "ether",
-  password: "",
-  tls: "verify-full",
-  url: "",
-};
-
 export function DatabaseSettings() {
   const status = useAsync(databaseApi.status, []);
+  // The database check below reads this too, so the card and the check say the same.
+  const databaseStatus = useDatabaseStatus();
+  const checked = databaseStatusHealth(databaseStatus.data?.value);
+  const shrink = databaseShrink(databaseStatus.data?.value);
   const [live, setLive] = useState<DatabaseAttempt>();
   const [open, setOpen] = useState<boolean>();
   const [phase, setPhase] = useState<Phase>();
-  const [details, setDetails] = useState(initialDetails);
-  const [useURL, setUseURL] = useState(false);
+  const [details, setDetails] = useState(blankPostgresConnection);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const attempt = live ?? status.data?.move;
@@ -54,6 +55,12 @@ export function DatabaseSettings() {
       : undefined;
   const running = move?.state === "running";
   const shownPhase = phase ?? (move ? "progress" : "connection");
+  const wasDeferred = useRef(false);
+  useEffect(() => {
+    if (wasDeferred.current && !checked.checkDeferred) void status.reload();
+    wasDeferred.current = checked.checkDeferred;
+  }, [checked.checkDeferred, status.reload]);
+  useInterval(() => status.reloadIfIdle(), checked.checkDeferred && !running ? 3000 : null);
 
   useInterval(
     () => {
@@ -80,30 +87,12 @@ export function DatabaseSettings() {
     running ? 1200 : null,
   );
 
-  const url = URL.canParse(details.url.trim()) ? new URL(details.url.trim()) : null;
-  const host = details.host.trim();
-  const port = Number(details.port);
-  const valid = useURL
-    ? !!url?.hostname && (url.protocol === "postgres:" || url.protocol === "postgresql:")
-    : Boolean(
-        host &&
-        Number.isInteger(port) &&
-        port > 0 &&
-        port <= 65535 &&
-        details.name.trim() &&
-        details.user.trim(),
-      );
-  const connection = useURL
-    ? details.url.trim()
-    : `postgresql://${encodeURIComponent(details.user.trim())}:${encodeURIComponent(details.password)}@${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}/${encodeURIComponent(details.name.trim())}?sslmode=${details.tls}`;
-
-  const update = (key: keyof typeof initialDetails, value: string) =>
-    setDetails((previous) => ({ ...previous, [key]: value }));
+  const valid = postgresConnectionValid(details);
+  const connection = postgresConnectionUrl(details);
 
   const start = () => {
     setPhase("connection");
-    setDetails(initialDetails);
-    setUseURL(false);
+    setDetails(blankPostgresConnection());
     setError("");
     setOpen(true);
   };
@@ -113,12 +102,12 @@ export function DatabaseSettings() {
     setError("");
     if (apply) {
       setPhase("progress");
-      setLive({ kind: "move", state: "running", stage: "backup" });
+      setLive({ kind: "move", state: "running", stage: "prepare" });
     }
     try {
       if (apply) {
         await databaseApi.move(connection);
-        setDetails(initialDetails);
+        setDetails(blankPostgresConnection());
       } else {
         await databaseApi.check(connection);
         setPhase("review");
@@ -132,7 +121,7 @@ export function DatabaseSettings() {
         const data = await databaseApi.status().catch(() => undefined);
         if (data) {
           status.setData(data);
-          if (data.move.state === "failed" && data.move.stage === "backup") setPhase("progress");
+          if (data.move.state === "failed" && data.move.stage === "prepare") setPhase("progress");
         }
       }
     } finally {
@@ -149,19 +138,24 @@ export function DatabaseSettings() {
     );
   const health =
     data.health === "ok" ? t("Healthy") : data.health ? t("Needs attention") : t("Not reported");
+  // An update still finishing, or a step of one that did not work, reads as it
+  // does in the health drawer.
+  const updateBadge = checked.updateStuck || checked.updateFinishing ? checked.health : null;
   const moveStatus =
     move?.state === "running"
       ? t("Moving to PostgreSQL · {stage}", {
           stage:
             move.stage === "copy" && move.total
               ? t("Copying {done}/{total}", { done: move.tables ?? 0, total: move.total })
-              : databaseMoveStageLabel(move.stage),
+              : databaseMoveStageLabel(move.stage, move.kind),
         })
       : move?.state === "failed"
         ? move.message
-          ? t("Last move failed: {reason}", { reason: t(move.message) })
+          ? t("Last move failed: {reason}", { reason: t(move.message, move.params) })
           : t("Last move failed")
-        : undefined;
+        : move?.state === "complete"
+          ? databaseMoveCleanup(move)
+          : undefined;
 
   return (
     <div className="space-y-6">
@@ -183,10 +177,17 @@ export function DatabaseSettings() {
                   {data.sizeBytes == null ? t("Not reported") : formatBytes(data.sizeBytes)}
                 </span>
               </div>
-              {!running && (
-                <LevelBadge level={data.health === "ok" ? "ok" : "warn"} label={health} />
-              )}
+              {!running &&
+                (updateBadge ? (
+                  <LevelBadge level={updateBadge.level} label={updateBadge.statusLabel} />
+                ) : (
+                  <LevelBadge level={data.health === "ok" ? "ok" : "warn"} label={health} />
+                ))}
             </div>
+            {!running && updateBadge?.step ? <UpgradeStepLine step={updateBadge.step} /> : null}
+            {!running && shrink ? (
+              <p className="text-pretty text-sm text-fg-muted">{shrink}</p>
+            ) : null}
             {moveStatus && (
               <p
                 role="status"
@@ -212,8 +213,14 @@ export function DatabaseSettings() {
                   : t("View completed move")}
             </Button>
           ) : data.moveAvailable ? (
-            <Button variant="outline" size="sm" onClick={start}>
-              {t("Move to PostgreSQL")} <ArrowRight size={15} aria-hidden />
+            <Button variant="outline" size="sm" onClick={start} disabled={Boolean(updateBadge)}>
+              {updateBadge ? (
+                t("Move after the update")
+              ) : (
+                <>
+                  {t("Move to PostgreSQL")} <ArrowRight size={15} aria-hidden />
+                </>
+              )}
             </Button>
           ) : null}
         </div>
@@ -229,8 +236,8 @@ export function DatabaseSettings() {
           </div>
         )}
       </SettingsSection>
-      <DatabaseRecovery />
-      <DatabaseMaintenanceTask />
+      <DatabaseCheck status={databaseStatus} />
+      <DatabaseMaintenanceTask deferred={checked.checkDeferred} />
       <Drawer
         open={open ?? Boolean(move)}
         onClose={() => setOpen(false)}
@@ -262,7 +269,9 @@ export function DatabaseSettings() {
               </Button>
             )}
             {shownPhase === "progress" && move?.state === "failed" && data.moveAvailable && (
-              <Button onClick={start}>{t("Try again")}</Button>
+              <Button onClick={start} disabled={Boolean(updateBadge)}>
+                {updateBadge ? t("Move after the update") : t("Try again")}
+              </Button>
             )}
           </div>
         }
@@ -273,97 +282,27 @@ export function DatabaseSettings() {
           </Alert>
         )}
         {shownPhase === "connection" && (
-          <div className="space-y-4">
-            <Segmented
-              ariaLabel={t("Connection")}
-              value={useURL ? "link" : "details"}
-              onChange={(value) => setUseURL(value === "link")}
-              options={[
-                { value: "details", label: t("Connection details") },
-                { value: "link", label: t("Link") },
-              ]}
-            />
-            {useURL ? (
-              <Field label={t("Database connection link")} htmlFor="move-db-url">
-                <SecretInput
-                  id="move-db-url"
-                  value={details.url}
-                  onChange={(v) => update("url", v)}
-                />
-              </Field>
-            ) : (
-              <>
-                <div className="grid grid-cols-[1fr_6rem] gap-3">
-                  <Field label={t("Database host")} htmlFor="move-db-host">
-                    <Input
-                      id="move-db-host"
-                      value={details.host}
-                      onChange={(e) => update("host", e.target.value)}
-                    />
-                  </Field>
-                  <Field label={t("Port")} htmlFor="move-db-port">
-                    <Input
-                      id="move-db-port"
-                      inputMode="numeric"
-                      value={details.port}
-                      onChange={(e) => update("port", e.target.value)}
-                    />
-                  </Field>
-                </div>
-                <Field label={t("Database name")} htmlFor="move-db-name">
-                  <Input
-                    id="move-db-name"
-                    value={details.name}
-                    onChange={(e) => update("name", e.target.value)}
-                  />
-                </Field>
-                <Field label={t("Database user")} htmlFor="move-db-user">
-                  <Input
-                    id="move-db-user"
-                    value={details.user}
-                    onChange={(e) => update("user", e.target.value)}
-                  />
-                </Field>
-                <Field label={t("Database password")} htmlFor="move-db-password">
-                  <SecretInput
-                    id="move-db-password"
-                    value={details.password}
-                    onChange={(v) => update("password", v)}
-                  />
-                </Field>
-                <Field label={t("Database encryption")} htmlFor="move-db-tls">
-                  <Select
-                    id="move-db-tls"
-                    value={details.tls}
-                    onChange={(e) => update("tls", e.target.value)}
-                  >
-                    <option value="verify-full">{t("Verify TLS certificate and hostname")}</option>
-                    <option value="require">{t("TLS without certificate verification")}</option>
-                    <option value="disable">
-                      {t("No TLS (credentials are sent unencrypted)")}
-                    </option>
-                  </Select>
-                </Field>
-              </>
-            )}
-          </div>
+          <PostgresConnectionForm
+            idPrefix="move-db"
+            allowLink
+            value={details}
+            onChange={setDetails}
+          />
         )}
 
         {shownPhase === "review" && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <LevelBadge level="ok" label={t("The database is reachable and empty.")} />
               <Button size="sm" variant="outline" onClick={() => setPhase("connection")}>
                 {t("Edit")}
               </Button>
             </div>
-            <p className="break-all text-sm font-medium">
-              {useURL
-                ? `${url?.pathname.slice(1) ?? ""} · ${url?.host ?? ""}`
-                : `${details.name} · ${details.host}:${details.port}`}
-            </p>
+            <p className="break-all text-sm font-medium">{postgresConnectionLabel(details)}</p>
             <p className="text-sm text-fg-muted">
-              {t("Ether makes a backup first. Playback and background work pause during the move.")}
+              {t(
+                "Ether keeps working while it copies your data. At the end, apps wait a few seconds while Ether switches to PostgreSQL.",
+              )}
             </p>
           </div>
         )}

@@ -12,6 +12,9 @@ import (
 // Per-viewer lifecycle for this component's tables: how a viewer's rows
 // are purged on removal and moved on merge. See store.RegisterViewerTable.
 func init() {
+	store.RegisterViewerTable("personalize", "personalize_home_impressions", "user_id", store.ViewerMergeMove, "window_id")
+	// The parent moves or drops packed labels with its viewer/window key.
+	store.RegisterViewerTable("personalize", "personalize_home_rank_labels", "user_id", store.ViewerMergeDrop)
 	store.RegisterViewerMerge("personalize", []string{"personalize_pages"}, changePageViewer)
 	store.RegisterViewerPurge("personalize", []string{"personalize_pages"}, func(ctx context.Context, tx *sql.Tx, id int64) error {
 		return changePageViewer(ctx, tx, id, 0)

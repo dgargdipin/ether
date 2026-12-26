@@ -146,7 +146,7 @@ separate upgrade evidence and are not established by current-writer tests.
 
 Plex wire behavior remains byte-identical; restricted-viewer policy leak fixes
 are the sole approved exception. Security defects requiring another Plex wire
-change go to the root orchestrator before implementation. Fuzzing is bounded
+change need a maintainer's review before implementation. Fuzzing is bounded
 and complements authorization regressions; it cannot prove absence of leaks.
 The security audit receipt records concrete source paths, regression evidence,
 remote stages and remaining mixed-version/lifecycle limitations. No production

@@ -104,7 +104,6 @@ func TestPlexRSSFeedImportLifecycle(t *testing.T) {
 		db,
 		cat,
 		slog.Default(),
-		collections.WithIndexTTL(0),
 		collections.WithLiveTTL(0),
 		collections.WithNow(func() time.Time { return now }),
 	)

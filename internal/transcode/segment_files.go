@@ -28,23 +28,9 @@ func (s *Session) segmentFilesLocked(track, n int) ([]segmentComponent, segmentA
 	if !done[n] {
 		return nil, segmentPending, n, false
 	}
-	last := !s.isDASH() && s.total > 0 && n == s.total-1
-	tailEnd := n
-	if last {
-		for k := n + 1; k <= n+hlsTailOverflow; k++ {
-			if done[k] {
-				tailEnd = k
-			}
-		}
-		tailEnd = max(tailEnd, s.tailRepairEnd[track])
-		for k := n + 1; k <= tailEnd; k++ {
-			if !done[k] {
-				return nil, segmentPending, k, false
-			}
-		}
-		if !s.tailSettledLocked(track, n, tailEnd) {
-			return nil, segmentFinalizing, n, false
-		}
+	tailEnd, availability, dependency := s.segmentTailLocked(track, n)
+	if availability != segmentReady {
+		return nil, availability, dependency, false
 	}
 	files := []segmentComponent{{index: n, path: s.trackSegPath(track, n)}}
 	seek := false
@@ -72,6 +58,29 @@ func (s *Session) segmentFilesLocked(track, n int) ([]segmentComponent, segmentA
 		files = append(files, segmentComponent{index: k, path: s.trackSegPath(track, k)})
 	}
 	return files, segmentReady, n, seek
+}
+
+// segmentTailLocked reports whether the last playlist segment can still grow.
+func (s *Session) segmentTailLocked(track, n int) (int, segmentAvailability, int) {
+	last := !s.isDASH() && s.total > 0 && n == s.total-1
+	tailEnd := n
+	if last {
+		for k := n + 1; k <= n+hlsTailOverflow; k++ {
+			if s.done[track][k] {
+				tailEnd = k
+			}
+		}
+		tailEnd = max(tailEnd, s.tailRepairEnd[track])
+		for k := n + 1; k <= tailEnd; k++ {
+			if !s.done[track][k] {
+				return tailEnd, segmentPending, k
+			}
+		}
+		if !s.tailSettledLocked(track, n, tailEnd) {
+			return tailEnd, segmentFinalizing, n
+		}
+	}
+	return tailEnd, segmentReady, n
 }
 
 // confirmAliasLocked records complete media writes in request order.

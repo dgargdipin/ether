@@ -42,8 +42,17 @@ func (s *Service) EmitOnce(ctx context.Context, key string, e Event) (bool, erro
 			return false, err
 		}
 	}
+	published := false
+	if len(selected) > 0 {
+		if published, err = s.wakeTx(ctx, tx); err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
+	}
+	if len(selected) > 0 {
+		s.wakeAfter(ctx, published)
 	}
 	s.publishEvent(e)
 	return true, nil

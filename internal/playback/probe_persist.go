@@ -78,7 +78,7 @@ const (
 // credential-bearing URL that must never reach disk. Keyframes travel in
 // playback_index, not here (MediaInfo.Keyframes is `json:"-"` regardless).
 func persistedProbeFacts(info core.MediaInfo) (core.MediaInfo, bool) {
-	if info.Estimated || info.StreamListIncomplete || info.Size <= 0 || info.Duration <= 0 || len(info.Streams) == 0 {
+	if info.Estimated || info.ExternalProbe || info.StreamListIncomplete || info.Size <= 0 || info.Duration <= 0 || len(info.Streams) == 0 {
 		return core.MediaInfo{}, false
 	}
 	if len(info.Streams) > maxPersistedProbeStreams || len(info.Chapters) > maxPersistedProbeChapters {
@@ -569,46 +569,61 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 		return variants
 	}
 	out := append([]core.ReleaseVariant(nil), variants...)
+	releases := make([]core.Release, len(out))
+	for i, v := range out {
+		rel := probeReleaseForTitle(v.Release, title)
+		if rel.ID == "" {
+			rel.ID = v.ID
+		}
+		if !strings.HasPrefix(rel.ID, core.VersionSelectorPrefix) {
+			releases[i] = rel
+		}
+	}
+	ctx = m.WithReleaseProbePage(ctx, releases)
 	var viewerProbes map[string]viewerProbe
 	viewerProbesLoaded := false
+	viewerInfoForRelease := func(rel core.Release) (core.MediaInfo, bool) {
+		if m.resume == nil || user == nil || user.ID <= 0 {
+			return core.MediaInfo{}, false
+		}
+		if info, ok := m.resume.liveVariantProbe(user.ID, title.Key, rel); ok {
+			return info, true
+		}
+		if !viewerProbesLoaded {
+			viewerProbes = m.cachedVariantProbes(ctx, user.ID, title.Key)
+			viewerProbesLoaded = true
+		}
+		return cachedViewerProbe(viewerProbes, rel)
+	}
 	for i := range out {
 		// Menu identity may be a logical slot; probes belong to its concrete source.
-		release := out[i].Release.ID
-		if release == "" {
-			release = out[i].ID
+		probeRel := releases[i]
+		if out[i].Info.ExternalProbe {
+			out[i].Info = out[i].PlaybackFacts()
+			out[i].SourceEstimate = nil
 		}
-		placeholder := release == "" || strings.HasPrefix(release, core.VersionSelectorPrefix)
-		if !placeholder {
-			probeRel := probeReleaseForTitle(out[i].Release, title)
-			probeRel.ID = release
-			// Content-ID probe cache and vault tracks work across viewers and
-			// indexers in O(1) memory without touching the database.
-			if info, ok := m.CachedReleaseProbe(probeRel); ok {
+		if probeRel.ID != "" {
+			// Prefer the viewer's selected-file probe for Auto. Other
+			// offers continue to prefer shared content and vault facts.
+			info, found := core.MediaInfo{}, false
+			if out[i].Auto {
+				info, found = viewerInfoForRelease(probeRel)
+			}
+			if !found {
+				info, found = m.cachedReleaseProbe(ctx, probeRel)
+			}
+			if !found && !out[i].Auto {
+				info, found = viewerInfoForRelease(probeRel)
+			}
+			if found {
 				out[i].Info = info
-			} else if user != nil && user.ID > 0 {
-				var found bool
-				if m.resume != nil {
-					if info, ok := m.resume.liveVariantProbe(user.ID, title.Key, probeRel); ok {
-						out[i].Info = info
-						found = true
-					}
-				}
-				if !found {
-					if !viewerProbesLoaded {
-						viewerProbes = m.cachedVariantProbes(ctx, user.ID, title.Key)
-						viewerProbesLoaded = true
-					}
-					if info, ok := cachedViewerProbe(viewerProbes, probeRel); ok {
-						out[i].Info = info
-						found = true
-					}
-				}
 			}
-			if out[i].Info.Estimated {
-				m.enrichVariantEstimate(&out[i], title, probeRel)
+			if out[i].Info.Estimated || (!found && !out[i].Info.HasPlayableMedia() && core.CanReadTitleTrackFacts(ctx, title.Key) &&
+				(probeRel.Protocol == core.ProtocolTorrent || probeRel.TorrentInfoHash() != "")) {
+				m.enrichVariantEstimate(ctx, user, &out[i], title, probeRel)
 			}
-			if !out[i].Info.Estimated && out[i].Info.Size > 0 && out[i].Release.Size <= 0 {
-				out[i].Release.Size = out[i].Info.Size
+			if out[i].Release.Size <= 0 {
+				out[i].Release.Size = core.VersionPayloadSize(out[i].Release.Size, out[i].PlaybackFacts())
 			}
 		}
 		// A per-language version's streams default to its language's
@@ -635,7 +650,7 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 
 // enrichVariantEstimate uses one selected-file snapshot for debrid facts and
 // for checking whether external facts belong to that same file.
-func (m *Manager) enrichVariantEstimate(v *core.ReleaseVariant, title *core.Title, rel core.Release) {
+func (m *Manager) enrichVariantEstimate(ctx context.Context, user *core.User, v *core.ReleaseVariant, title *core.Title, rel core.Release) {
 	var filePath string
 	size := v.Info.FileSize
 	if m.deps.DebridFileMeta != nil {
@@ -651,10 +666,17 @@ func (m *Manager) enrichVariantEstimate(v *core.ReleaseVariant, title *core.Titl
 		return
 	}
 	enrichEstimatedFromDebridMeta(v, title, filePath, size)
-	if m.deps.ExternalMediaInfo == nil {
-		return
+	var info core.MediaInfo
+	var ok bool
+	if m.deps.ExternalMediaInfo != nil {
+		info, ok = m.deps.ExternalMediaInfo(title, rel, filePath)
 	}
-	info, ok := m.deps.ExternalMediaInfo(title, rel, filePath)
+	if !ok && m.deps.RemuxDBMediaInfo != nil && core.CanReadTitleTrackFacts(ctx, title.Key) &&
+		(rel.Protocol == "" || rel.Protocol == core.ProtocolTorrent) {
+		if selected, found := remuxDBSelectedFile(title, rel, file); found {
+			info, ok = m.deps.RemuxDBMediaInfo(ctx, user, title, selected)
+		}
+	}
 	if !ok || !file.MatchesSize(info.Size) || !file.MatchesSize(info.FileSize) {
 		return
 	}
@@ -662,6 +684,11 @@ func (m *Manager) enrichVariantEstimate(v *core.ReleaseVariant, title *core.Titl
 		info.FileSize = v.Info.FileSize
 	}
 	if !info.Estimated {
+		if info.ExternalProbe {
+			estimate := v.Info
+			estimate.Estimated = true
+			v.SourceEstimate = &estimate
+		}
 		v.Info = info
 		return
 	}
@@ -682,11 +709,55 @@ func (m *Manager) enrichVariantEstimate(v *core.ReleaseVariant, title *core.Titl
 	}
 	if info.BitrateKbps > 0 {
 		v.Info.BitrateKbps = info.BitrateKbps
+		v.Info.SyntheticBitrate = info.SyntheticBitrate
 	}
 	if len(info.Streams) > 0 {
 		v.Info.Streams = info.Streams
+		v.Info.SyntheticVideoCodec = info.SyntheticVideoCodec
 		v.Info.StreamListIncomplete = info.StreamListIncomplete
 	}
+}
+
+// remuxDBSelectedFile combines exact cached payload facts with the release's
+// torrent inventory, using the same selection rules as playback.
+func remuxDBSelectedFile(title *core.Title, rel core.Release, selected core.SelectedReleaseFile) (core.SelectedReleaseFile, bool) {
+	if rel.Target != nil && (rel.Target.Member != "" || rel.Target.MemberIndex != nil || rel.Target.Track != nil) {
+		return core.SelectedReleaseFile{}, false
+	}
+	if len(rel.TorrentFiles) == 0 {
+		if selected.Path == "" && selected.FileIndex == nil && rel.KnownFileCount() == 1 &&
+			!rel.Info.FullSeason && len(rel.Info.Episodes) <= 1 && len(rel.Info.AbsoluteEpisodes) <= 1 {
+			// The sole torrent member is independently identified by
+			// its index even when the release has no filename.
+			selected.Path = core.NormalizeReleaseFilePath(rel.FileName)
+			if selected.Path == "" {
+				selected.FileIndex = new(0)
+			}
+		}
+		// A pack needs a selected path or explicit file index. Episode
+		// coordinates alone identify the title, not the file in the torrent.
+		return selected, selected.Size > 0 && (selected.Path != "" || selected.FileIndex != nil)
+	}
+	var target core.ReleaseTarget
+	if rel.Target != nil {
+		target = *rel.Target
+	}
+	if target.FileIndex == nil {
+		target.FileIndex = selected.FileIndex
+	}
+	if title.Type == core.TypeEpisode && target.Episode <= 0 {
+		season, episode, scoped := rel.EpisodeScope()
+		if !scoped {
+			season, episode = title.Season, title.Episode
+		}
+		target.Season, target.Episode = season, episode
+	}
+	rel.Target = &target
+	chosen, ok := debrid.CachedReleaseFile(rel)
+	if !ok || !selected.MatchesPath(core.NormalizeReleaseFilePath(chosen.Path), true) || !selected.MatchesSize(chosen.Size) {
+		return core.SelectedReleaseFile{}, false
+	}
+	return rel.ResolveSelectedFile(chosen.Path, chosen.Size)
 }
 
 // torrentProbeIdentity deliberately excludes transport URLs, expiry and account

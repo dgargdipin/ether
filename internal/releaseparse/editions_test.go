@@ -50,3 +50,21 @@ func TestNormalizeEditionIdempotent(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionEditionLabelAliases(t *testing.T) {
+	for _, tc := range []struct{ label, want string }{
+		{"Extended Cut", "Extended"},
+		{"Extended Edition", "Extended"},
+		{"Directors Cut", "Director's Cut"},
+		{"Director’s Cut", "Director's Cut"},
+		{"dc", "Director's Cut"},
+		{"Theatrical-Cut", "Theatrical"},
+		{"unrated cut", "Unrated"},
+		{"IMAX Enhanced", "IMAX"},
+		{"special IMAX presentation", ""},
+	} {
+		if got := VersionEditionLabel(tc.label); got != tc.want {
+			t.Errorf("VersionEditionLabel(%q) = %q, want %q", tc.label, got, tc.want)
+		}
+	}
+}

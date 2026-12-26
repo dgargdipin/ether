@@ -51,7 +51,7 @@ func TestPlexSharePrunesByType(t *testing.T) {
 	if !experience.ViewerRestricted(s, u) {
 		t.Fatal("visibility restricted")
 	}
-	if experience.TitleAllowed(s, u, r) || !experience.TitleAllowed(s, u, pg) {
+	if experience.TitleAllowedContext(context.Background(), s, u, r) || !experience.TitleAllowedContext(context.Background(), s, u, pg) {
 		t.Fatal("browse/search/hubs prune")
 	}
 }
@@ -113,14 +113,14 @@ func TestPlexShareUnescapesMultiValueAllowAndDeny(t *testing.T) {
 	}
 }
 
-func TestPlexShareEmptyCollectionIsNoop(t *testing.T) {
+func TestPlexShareTitleWithoutCollection(t *testing.T) {
 	s := shareService(t, PlexShare{
 		FilterMovies:     "label=Kids",
 		FilterTelevision: "label!=Hidden",
 	})
 	u := &core.User{ID: 9}
-	if !s.Allowed(u, &core.Title{Type: core.TypeMovie}) {
-		t.Fatal("allow-label must not hide a title without a collection name")
+	if s.Allowed(u, &core.Title{Type: core.TypeMovie}) {
+		t.Fatal("allow-label must hide a title that can't be shown to carry it")
 	}
 	if !s.Allowed(u, &core.Title{Type: core.TypeShow}) {
 		t.Fatal("deny-label must not hide a title without a collection name")
@@ -232,5 +232,35 @@ func TestForeignAndUncertifiedAdultShareAndPolicyEnforcement(t *testing.T) {
 		if !allowPG13WithUnrated.Allowed(u, m) {
 			t.Fatalf("allowPG13WithUnrated rejected %+v", m)
 		}
+	}
+}
+
+// A lineup hides a channel whose programme is unknown from any viewer whose
+// own rules could hide a title; RestrictsTitles names those viewers.
+func TestRestrictsTitlesNamesEveryOwnTitleRule(t *testing.T) {
+	ctx := context.Background()
+	open := shareService(t, PlexShare{})
+	if open.RestrictsTitles(&core.User{ID: 1}) {
+		t.Fatal("a viewer without rules counted as restricted")
+	}
+	if !open.RestrictsTitles(&core.User{ID: 1, MaxContentRating: "PG"}) {
+		t.Fatal("rating limit not counted")
+	}
+	for name, p := range map[string]Policy{
+		"genres":   {BlockedGenres: []string{"horror"}},
+		"keywords": {BlockedKeywords: []string{"adult"}},
+		"allowed":  {AllowedTags: []string{"kids"}},
+		"excluded": {ExcludedTags: []string{"late night"}},
+	} {
+		if err := open.Put(ctx, 2, p); err != nil {
+			t.Fatal(err)
+		}
+		if !open.RestrictsTitles(&core.User{ID: 2}) {
+			t.Fatalf("%s rule not counted", name)
+		}
+	}
+	shared := shareService(t, PlexShare{FilterMovies: "label=Kids"})
+	if !shared.RestrictsTitles(&core.User{ID: 3}) {
+		t.Fatal("share filter not counted")
 	}
 }

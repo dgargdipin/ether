@@ -13,6 +13,8 @@ source revision. `originalVideo` contains only observed source codec, picture,
 colour and Dolby Vision facts; missing facts stay absent. Audio and subtitle
 `streamIndex` values are actual source indexes, not track-list positions.
 No width, bitrate or tone-map conversion is applied to original bytes.
+An HDR original that exceeds the requested
+[SDR viewport](vela-sessions.md#sdr-display-viewport) needs an encoded path.
 
 The existing broker grant and shared engine serve GET/HEAD, bounded and suffix
 ranges, multipart ranges, Content-Length, Accept-Ranges, Content-Range, ETag and
@@ -60,9 +62,9 @@ remote first. Values are HTTPS base origins without paths, query or fragments;
 unknown origins are omitted. There are no request-time network probes or
 hostnames synthesized from Host/forwarded headers.
 
-The coordinator verified this lab origin and certificate:
+An origin looks like this:
 
-`https://192-168-68-65.9cf6a8a376b9403baf1de133251c4c46.plex.direct:32550/vela`
+`https://192-168-1-65.0123456789abcdef0123456789abcdef.plex.direct:32550/vela`
 
 The shared listener serves Vela assets, SPA routes, `/vela/sw.js` (worker allowed
 scope `/vela`), API and relative media URLs there. `/vela/` redirects relatively

@@ -2,17 +2,22 @@ package experience
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/handles"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
 
 func init() {
@@ -48,19 +53,21 @@ type ReceiptSubject struct {
 	Purpose    core.RowPurpose
 	Rank       int
 	Impression *core.NeutralImpression
+	delivered  bool // The server owns this delivery and never exposes its receipt.
 }
 
 type ReceiptOptions struct {
-	DB      *sql.DB
-	Active  func(context.Context, int64) (*core.User, error)
-	Allowed func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject) bool
+	VelaTokenKey []byte // Shared receipt key, retaining the original Vela key label.
+	VelaRowKey   []byte
+	DB           *sql.DB
+	Active       func(context.Context, int64) (*core.User, error)
+	Allowed      func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject) bool
 	// Prefetch, when set, loads the titles a batch's subjects name in one
 	// read before Allowed checks them one by one, so a row of cards costs
 	// one catalogue read, not one per card.
 	Prefetch func(context.Context, []core.RatingKey)
-	// PrepareBatch, when set, runs fresh at the start of each IssueBatch
-	// policy pass (including retries) to batch collection and playlist checks
-	// across the subjects in that pass.
+	// PrepareBatch batches policy reads across the subjects of each issuance
+	// attempt or across the entries of a reported subject.
 	PrepareBatch  func(context.Context, *core.User, []ReceiptSubject) context.Context
 	AllowedAction func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) bool
 	Record        func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) error
@@ -79,8 +86,11 @@ type ReceiptOptions struct {
 }
 
 type Receipts struct {
-	opts  ReceiptOptions
-	codec *handles.Codec
+	opts          ReceiptOptions
+	codec         *handles.Codec
+	seal          cipher.AEAD
+	issueMu       sync.Mutex
+	issueSequence uint64
 }
 
 func NewReceipts(o ReceiptOptions) (*Receipts, error) {
@@ -96,7 +106,14 @@ func NewReceipts(o ReceiptOptions) (*Receipts, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Receipts{opts: o, codec: codec}, nil
+	s := &Receipts{opts: o, codec: codec}
+	if len(o.VelaTokenKey) > 0 {
+		s.seal, err = newReceiptSeal(o.VelaTokenKey)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 var ErrReceipt = frontend.ErrInteractionReceipt
@@ -137,19 +154,59 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 	default:
 		return ErrReceipt
 	}
-	hash, ok := s.codec.Hash(interaction.Handle)
-	if !ok {
-		return ErrReceipt
+	stateless := strings.HasPrefix(interaction.Handle, velaReceiptPrefix)
+	var hash string
+	var epoch int64
+	if stateless {
+		if s.opts.PolicyLease != nil {
+			release, err := s.opts.PolicyLease(ctx)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
+		var err error
+		epoch, err = viewerpolicy.Read(ctx, s.opts.DB)
+		if err != nil {
+			return err
+		}
+	} else {
+		var ok bool
+		hash, ok = s.codec.Hash(interaction.Handle)
+		if !ok {
+			return ErrReceipt
+		}
 	}
 	var uid, expires, generation int64
 	var device, protocol, kind, id, purpose, snapshot string
 	var rank int
-	err := s.opts.DB.QueryRowContext(ctx, `SELECT viewer_id,device_id,protocol,expires,kind,subject,purpose,rank,impression,generation FROM experience_receipts WHERE hash=?`, hash).Scan(&uid, &device, &protocol, &expires, &kind, &id, &purpose, &rank, &snapshot, &generation)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrReceipt
-	}
-	if err != nil {
-		return err
+	var delivered bool
+	scope := rowVisitScope{interaction.Viewer.ID, interaction.Device.ID, string(interaction.Protocol)}
+	var pendingKey store.BookkeepingKey
+	var queued bool
+	if stateless {
+		token, digest, ok := s.openReceipt(interaction.Handle, receiptBinding(scope.viewer, scope.device, core.Protocol(scope.protocol)))
+		if !ok {
+			return ErrReceipt
+		}
+		hash = digest
+		uid, device, protocol = scope.viewer, scope.device, scope.protocol
+		expires, generation = token.Expires, token.Generation
+		kind, id, purpose, rank, snapshot = token.Kind, token.ID, token.Purpose, token.Rank, token.Snapshot
+		delivered = token.Delivered
+	} else if pending, key, found := s.pendingInteraction(hash, scope); found {
+		pendingKey, queued = key, true
+		uid, device, protocol = scope.viewer, scope.device, scope.protocol
+		expires, generation = pending.expires, pending.generation
+		kind, id, purpose, rank, snapshot = pending.kind, pending.id, pending.purpose, pending.rank, pending.snapshot
+	} else {
+		err := s.opts.DB.QueryRowContext(ctx, `SELECT viewer_id,device_id,protocol,expires,kind,subject,purpose,rank,impression,generation FROM experience_receipts WHERE hash=?`, hash).Scan(&uid, &device, &protocol, &expires, &kind, &id, &purpose, &rank, &snapshot, &generation)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrReceipt
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if uid != interaction.Viewer.ID || device != interaction.Device.ID || protocol != string(interaction.Protocol) || expires <= s.opts.Now().Unix() {
 		return ErrReceipt
@@ -166,7 +223,15 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 		}
 		subject.Impression = &imp
 	}
-	if err != nil || viewer == nil || viewer.ID != uid || !s.opts.Allowed(ctx, viewer, interaction.Device, interaction.Protocol, subject) {
+	if err != nil || viewer == nil || viewer.ID != uid {
+		return ErrReceipt
+	}
+	if s.opts.PrepareBatch != nil && subject.Impression != nil {
+		// A report reauthorizes the saved entries with fresh evidence, even
+		// when the caller just issued or rendered the receipt.
+		ctx = s.opts.PrepareBatch(reqmemo.With(ctx), viewer, []ReceiptSubject{subject})
+	}
+	if !s.opts.Allowed(ctx, viewer, interaction.Device, interaction.Protocol, subject) {
 		return ErrReceipt
 	}
 	if !s.opts.AllowedAction(ctx, viewer, interaction.Device, interaction.Protocol, subject, interaction.Kind) {
@@ -176,6 +241,31 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 		current, gerr := s.opts.Generation(ctx, viewer, interaction.Device, interaction.Protocol)
 		if gerr != nil || current < 0 || current != generation {
 			return ErrReceipt
+		}
+	}
+	if stateless {
+		if delivered && interaction.Kind == frontend.RowImpression {
+			// The issuing surface already handled this exposure.
+			current, err := viewerpolicy.Read(ctx, s.opts.DB)
+			if err != nil {
+				return err
+			}
+			if current != epoch || expires <= s.opts.Now().Unix() {
+				return ErrReceipt
+			}
+			return nil
+		}
+		claimed, err := s.claimReceiptToken(ctx, hash, interaction.Kind, expires, epoch)
+		if err != nil || !claimed {
+			return err
+		}
+		return s.recordInteraction(ctx, viewer, interaction, subject)
+	}
+	if queued {
+		// This command claims a receipt. Publish it before the durable
+		// at-most-once claim, with the same policy fence as the writer.
+		if err := store.FlushBookkeeping(ctx, s.opts.DB, []store.BookkeepingKey{pendingKey}); err != nil {
+			return err
 		}
 	}
 	// Policy callbacks may use this database; invoke them before opening the
@@ -209,6 +299,10 @@ func (s *Receipts) Report(ctx context.Context, interaction frontend.RowInteracti
 	if !claimed {
 		return nil
 	}
+	return s.recordInteraction(ctx, viewer, interaction, subject)
+}
+
+func (s *Receipts) recordInteraction(ctx context.Context, viewer *core.User, interaction frontend.RowInteraction, subject ReceiptSubject) error {
 	if interaction.Kind == frontend.RowImpression && subject.Impression != nil {
 		imp := *subject.Impression
 		imp.Surface = interaction.Protocol

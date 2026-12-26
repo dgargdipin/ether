@@ -1,8 +1,10 @@
 package personalize
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -187,7 +190,9 @@ func (w *serveWriter) flush(ctx context.Context) {
 	}
 }
 
-func (w *serveWriter) run(ctx context.Context) {
+func (rs *rankerState) runServeWriter(ctx context.Context) {
+	ctx = perftrace.WithOrigin(ctx, "personalize serve log")
+	w := rs.writer
 	t := time.NewTicker(w.every)
 	defer t.Stop()
 	var batch []serveOp
@@ -197,11 +202,12 @@ func (w *serveWriter) run(ctx context.Context) {
 		}
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if err := writeServes(wctx, w.db, batch, w.ids); err != nil {
+		if err := rs.writeServeBatch(wctx, batch); err != nil {
 			w.log.Warn("personalize: writing serve log failed", "err", err, "ops", len(batch))
 		} else {
 			w.written.Add(int64(len(batch)))
 		}
+		clear(batch)
 		batch = batch[:0]
 	}
 	drain := func() {
@@ -233,6 +239,22 @@ func (w *serveWriter) run(ctx context.Context) {
 			close(done)
 		}
 	}
+}
+
+func (rs *rankerState) writeServeBatch(ctx context.Context, batch []serveOp) error {
+	rs.exposureMu.Lock()
+	defer rs.exposureMu.Unlock()
+	err := writeServes(ctx, rs.writer.db, batch, rs.writer.ids)
+	// The writer discards the batch on failure. In either case, its serves
+	// are no longer pending, and this update must precede the next snapshot.
+	rs.mu.Lock()
+	for _, op := range batch {
+		if op.rec != nil {
+			delete(rs.pendingServes, op.rec.id)
+		}
+	}
+	rs.mu.Unlock()
+	return err
 }
 
 // writeServes writes a batch in one transaction. New serves get their id
@@ -358,6 +380,13 @@ func encodeFeatures(v []float32) []byte {
 // current layout: version 1 lacks the crowd, consensus and buzz features,
 // which read as zero.
 func decodeSnapshot(fv int, b []byte, out *[numRaw]float32) bool {
+	if raw, ok := bytes.CutPrefix(b, []byte("base64:")); ok {
+		var err error
+		b, err = base64.StdEncoding.DecodeString(string(raw))
+		if err != nil {
+			return false
+		}
+	}
 	switch fv {
 	case rawFeatureVersion:
 		return decodeFeatures(b, out[:])
@@ -485,12 +514,7 @@ func (rs *rankerState) logServe(rec *serveRec, sig uint64, day int) {
 	}
 	// Exposure describes the page delivered to the viewer, even when the
 	// training queue is full. Update only the items on this page.
-	ux := rs.expo[rec.userID]
-	if ux == nil {
-		ux = &userExpo{items: map[core.RatingKey]expo{}}
-		rs.expo[rec.userID] = ux
-	}
-	ux.record(rec)
+	recordExposure(rs.expo, rec)
 
 	// Admission and charging share the lock with repeat detection. The
 	// nonblocking send succeeds before a slot or repeat entry is committed.
@@ -498,6 +522,7 @@ func (rs *rankerState) logServe(rec *serveRec, sig uint64, day int) {
 	if !rs.writer.enqueue(serveOp{rec: rec}) {
 		return
 	}
+	rs.pendingServes[rec.id] = rec
 	if len(rs.daily) > 4096 {
 		for k := range rs.daily {
 			if k.day != day {
@@ -552,15 +577,15 @@ func labelMatchedServe(ctx context.Context, db *sql.DB, userID int64, tk core.Ra
 	if err := store.LockKey(ctx, store.DialectOf(db), tx, fmt.Sprintf("ranker-label:%d:%d", userID, tk)); err != nil {
 		return false, err
 	}
-	query := `SELECT i.serve_id, i.row_pos, i.item_pos, i.hub_id, s.surface,
-   s.first_at, s.last_at, i.item_key, s.session_id, i.label, i.play_id,
-   COALESCE(NULLIF(i.play_started_at, 0), p.started_at, s.first_at)
-  FROM personalize_serve_items i JOIN personalize_serves s ON s.id = i.serve_id
+	query := `SELECT i.serve_id, i.observation, i.row_pos, i.item_pos, i.hub_id, i.surface,
+   i.first_at, i.last_at, i.item_key, i.session_id, i.label, i.play_id,
+   COALESCE(NULLIF(i.play_started_at, 0), p.started_at, i.first_at)
+  FROM personalize_rank_samples i
   LEFT JOIN personalize_plays p ON p.id = i.play_id
-  WHERE i.user_id = ? AND i.taste_key = ? AND s.last_at >= ? AND s.first_at <= ? AND i.label IN (?,?,?)`
+  WHERE i.user_id = ? AND i.taste_key = ? AND i.last_at >= ? AND i.first_at <= ? AND i.label IN (?,?,?)`
 	args := []any{userID, int64(tk), ms(from), ms(to), labelPending, labelNegative, labelPlayed}
 	if match.hub != "" {
-		query += ` AND s.app = ?`
+		query += ` AND i.app = ?`
 		args = append(args, match.app)
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -568,11 +593,11 @@ func labelMatchedServe(ctx context.Context, db *sql.DB, userID int64, tk core.Ra
 		return false, err
 	}
 	type cand struct {
-		serve            int64
-		row, item        int
-		hub, surface     string
-		first, last, key int64
-		session          string
+		serve, observation int64
+		row, item          int
+		hub, surface       string
+		first, last, key   int64
+		session            string
 	}
 	var cs []cand
 	var latestPlay sql.NullInt64
@@ -581,7 +606,7 @@ func labelMatchedServe(ctx context.Context, db *sql.DB, userID int64, tk core.Ra
 		var c cand
 		var label int
 		var pid, started int64
-		if err := rows.Scan(&c.serve, &c.row, &c.item, &c.hub, &c.surface, &c.first, &c.last, &c.key, &c.session, &label, &pid, &started); err != nil {
+		if err := rows.Scan(&c.serve, &c.observation, &c.row, &c.item, &c.hub, &c.surface, &c.first, &c.last, &c.key, &c.session, &label, &pid, &started); err != nil {
 			rows.Close()
 			return false, err
 		}
@@ -647,7 +672,7 @@ func labelMatchedServe(ctx context.Context, db *sql.DB, userID int64, tk core.Ra
 				best = i
 			}
 		case a.serve != b.serve:
-			if a.serve > b.serve {
+			if a.serve > b.serve && a.serve > 0 || a.serve < b.serve && b.serve < 0 {
 				best = i
 			}
 		case a.row*1000+a.item < b.row*1000+b.item:
@@ -662,9 +687,17 @@ func labelMatchedServe(ctx context.Context, db *sql.DB, userID int64, tk core.Ra
 		if i == best {
 			label, pid, started = labelPlayed, playID, ms(to)
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE personalize_serve_items SET label = ?, play_id = ?, play_started_at = ?
-			WHERE serve_id = ? AND row_pos = ? AND item_pos = ? AND label IN (?, ?)`,
-			label, pid, started, c.serve, c.row, c.item, labelPending, labelNegative)
+		var result sql.Result
+		if c.serve < 0 {
+			result, err = tx.ExecContext(ctx, `INSERT INTO personalize_home_rank_labels
+			  (user_id,window_id,observation,item_pos,label,play_id,play_started_at) VALUES (?,?,?,?,?,?,?)
+			  ON CONFLICT(user_id,window_id,observation,item_pos) DO NOTHING`,
+				userID, -c.serve, c.observation, c.item, label, pid, started)
+		} else {
+			result, err = tx.ExecContext(ctx, `UPDATE personalize_serve_items SET label = ?, play_id = ?, play_started_at = ?
+			  WHERE serve_id = ? AND row_pos = ? AND item_pos = ? AND label IN (?, ?)`,
+				label, pid, started, c.serve, c.row, c.item, labelPending, labelNegative)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -791,6 +824,15 @@ func (ux *userExpo) forTitle(key core.RatingKey) (int, expo) {
 	return ux.serves, ux.items[key]
 }
 
+func recordExposure(ex map[int64]*userExpo, rec *serveRec) {
+	ux := ex[rec.userID]
+	if ux == nil {
+		ux = &userExpo{items: map[core.RatingKey]expo{}}
+		ex[rec.userID] = ux
+	}
+	ux.record(rec)
+}
+
 func (ux *userExpo) record(rec *serveRec) {
 	ux.mu.Lock()
 	defer ux.mu.Unlock()
@@ -809,7 +851,15 @@ func (ux *userExpo) record(rec *serveRec) {
 // play rates from the serve log since `since`.
 func loadExposure(ctx context.Context, db *sql.DB, since time.Time) (map[int64]*userExpo, map[core.RatingKey]float64, error) {
 	out := map[int64]*userExpo{}
-	rows, err := db.QueryContext(ctx, `SELECT user_id, COUNT(*) FROM personalize_serves WHERE last_at >= ? GROUP BY user_id`, ms(since))
+	giveWay, id, done, err := store.LongRead(ctx, db)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer done()
+	rows, err := db.QueryContext(ctx, `SELECT user_id, COUNT(*) FROM (
+		SELECT user_id,last_at FROM personalize_serves WHERE `+giveWay+`
+		UNION ALL SELECT user_id,MAX(last_at) FROM personalize_home_rank_items WHERE `+giveWay+` GROUP BY user_id,serve_id
+		) serves WHERE last_at >= ? GROUP BY user_id`, id, id, ms(since))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -826,9 +876,9 @@ func loadExposure(ctx context.Context, db *sql.DB, since time.Time) (map[int64]*
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	rows, err = db.QueryContext(ctx, `SELECT i.user_id, i.item_key, COUNT(*), MAX(s.last_at)
-		FROM personalize_serve_items i JOIN personalize_serves s ON s.id = i.serve_id
-		WHERE s.last_at >= ? GROUP BY i.user_id, i.item_key`, ms(since))
+	rows, err = db.QueryContext(ctx, `SELECT i.user_id, i.item_key, COUNT(*), MAX(i.last_at)
+		FROM personalize_rank_samples i
+		WHERE `+giveWay+` AND i.last_at >= ? GROUP BY i.user_id, i.item_key`, id, ms(since))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -852,8 +902,8 @@ func loadExposure(ctx context.Context, db *sql.DB, since time.Time) (map[int64]*
 	}
 	rates := map[core.RatingKey]float64{}
 	rows, err = db.QueryContext(ctx, `SELECT i.taste_key, COUNT(*), SUM(CASE WHEN i.label = 1 THEN 1 ELSE 0 END)
-		FROM personalize_serve_items i JOIN personalize_serves s ON s.id = i.serve_id
-		WHERE s.last_at >= ? AND i.label IN (0, 1) GROUP BY i.taste_key`, ms(since))
+		FROM personalize_rank_samples i
+		WHERE `+giveWay+` AND i.last_at >= ? AND i.label IN (0, 1) GROUP BY i.taste_key`, id, ms(since))
 	if err != nil {
 		return nil, nil, err
 	}

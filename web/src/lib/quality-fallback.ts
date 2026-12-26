@@ -34,7 +34,19 @@ export function checksumMismatchSummary(reason: string): string {
 
 type DecisionClause = { text: string; generic?: boolean; unknown?: boolean; canceled?: boolean };
 
+export function differentTitleReason(reason: string): string {
+  if (reason === "The search only found copies for other titles.") {
+    return t("The search only found copies for other titles.");
+  }
+  const match = /^The only copy found was for a different title \((.+)\)\.$/.exec(reason);
+  return match
+    ? t("The only copy found was for a different title ({title}).", { title: match[1] })
+    : "";
+}
+
 function classifyDecisionClause(line: string): DecisionClause {
+  const differentTitle = differentTitleReason(line);
+  if (differentTitle) return { text: differentTitle };
   if (line === "No copy is ready to play.") {
     return { text: t("No copy is ready to play.") };
   }

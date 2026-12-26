@@ -25,7 +25,7 @@ func (c *Catalog) favoriteEpisodesWhere(ctx context.Context, show core.Filter, s
 		return "", nil, err
 	}
 	show = c.viewerPaging(ctx, show)
-	where, args, err := c.storedEpisodesWhere(show)
+	where, args, err := c.storedEpisodesWhere(ctx, show)
 	if err != nil {
 		return "", nil, err
 	}

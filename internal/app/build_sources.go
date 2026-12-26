@@ -2,27 +2,28 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/cardigann"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/newznab"
-	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/scenenumbering"
-	"github.com/braedonsaunders/ether/internal/segcache"
 	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/stremio"
 	"github.com/braedonsaunders/ether/internal/sysload"
@@ -30,66 +31,62 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
+// Source clients already skip structurally invalid rows and providers denied
+// by operator policy. Report the reasons without removing the saved rows,
+// including rows set by the hosting environment.
+func (a *App) reportSourceStartupIssues(ctx context.Context, cfg config.Config) {
+	for _, section := range []struct{ key, name string }{
+		{"indexers", "Indexers"}, {"usenet", "Usenet providers"},
+		{"debrid", "Debrid accounts"}, {"subtitles", "Subtitle providers"},
+	} {
+		var issues []error
+		for _, problem := range admin.ValidateConfigSections(cfg, []string{section.key}) {
+			issues = append(issues, fmt.Errorf("%s %s", problem.Field, problem.Message))
+		}
+		if section.key == "debrid" {
+			for i, provider := range cfg.Debrid.Providers {
+				if !cfg.OperatorPolicy().AllowsDebridKind(provider.Kind) {
+					issues = append(issues, &config.DebridKindPolicyError{Index: i, Kind: provider.Kind})
+				}
+			}
+		}
+		a.optionalStartup(ctx, "source-settings-"+section.key, section.name, errors.Join(issues...))
+	}
+}
+
 func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	cfg = admin.RuntimeSourceConfig(cfg)
+	liveTVOnly := cfg.Server.NodeRoles.Has(config.RoleLiveTV)
+	if liveTVOnly {
+		cfg.Usenet.MinIdle = -1
+		cfg.Usenet.Providers = slices.Clone(cfg.Usenet.Providers)
+		for i := range cfg.Usenet.Providers {
+			cfg.Usenet.Providers[i].MinIdle = -1
+		}
+	}
 	log := a.log
 	dataDir := a.opts.DataDir
-	var err error
 	// Usenet, cache, stream engine. The dialer reads the live proxy policy.
 	a.applyOutbound(cfg)
-	a.fetcher = usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log.With("component", "usenet"), MinIdle: cfg.Usenet.MinIdle, Balanced: cfg.Usenet.Balanced(), PrefetchFraction: cfg.Usenet.PrefetchFraction(), TraceProtocol: os.Getenv("ETHER_USENET_TRACE") == "1", DialContext: egress.Dial, OnStateChange: a.publishDashboard, Events: a.eventBus})
-	a.closers = append(a.closers, func() { a.fetcher.Close() })
-	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
-		a.cache = segcache.OpenPassThrough(cfg.Cache.Dir, log)
-	} else if cfg.Cache.Storage == "shared" {
-		if cfg.SharedCache == nil {
-			return errors.New("configure the shared cache policy in Server → Cache before starting a NAS-backed node")
-		}
-		a.cache, err = segcache.OpenShared(cfg.Cache.Dir, cfg.Cache.BudgetBytes, a.db, a.cacheNodeID(), log)
-	} else {
-		a.cache, err = segcache.Open(cfg.Cache.Dir, cfg.Cache.BudgetBytes, log)
-	}
+	a.fetcher = usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log.With("component", "usenet"), MinIdle: cfg.Usenet.MinIdle, Balanced: cfg.Usenet.Balanced(), PrefetchFraction: cfg.Usenet.PrefetchFraction(), TraceProtocol: os.Getenv("ETHER_USENET_TRACE") == "1", DialContext: egress.Dial, OnStateChange: a.usenetStateChanged, Events: a.eventBus})
+	a.closers = append(a.closers, a.shutdownCloser("Usenet connections", "services", func() { _ = a.fetcher.Close() }))
+	local, err := a.openStartupCache(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("segment cache: %w", err)
+		return err
 	}
-	a.closers = append(a.closers, func() {
-		if err := a.cache.Close(); err != nil {
-			log.Warn("close segment cache", "err", err)
-		}
-	})
-	// Keep part of the cache's volume free whatever the budget says.
-	cacheDir := a.cache.Directory()
-	diskUsage := a.opts.diskUsage
-	if diskUsage == nil {
-		diskUsage = func() (int64, int64, error) { return admin.DiskUsage(cacheDir) }
-	}
-	a.cache.SetDiskUsage(diskUsage)
-	a.cache.SetEventBus(a.eventBus)
-	a.configureCache(cfg.Cache)
-	if err := a.openMediaFiles(diskUsage); err != nil {
-		return fmt.Errorf("media files: %w", err)
-	}
+	a.startRechecker(ctx, cfg.Server.NodeRoles)
 	a.engine = stream.New(a.fetcher, a.cache, a.vaultStreamOptions(cfg), log.With("component", "stream"))
-	a.closers = append(a.closers, func() { a.engine.Close() })
+	a.closers = append(a.closers, a.shutdownCloser("Usenet stream engine", "services", func() { _ = a.engine.Close() }))
 
-	shared := cfg.Cache.Storage == "shared"
-	local, err := vault.Open(ctx, vault.Options{
-		Dir: filepath.Join(cacheDir, "vault"), DB: a.db, Sealer: a.cfg,
-		NodeID: a.cacheNodeID(), Shared: shared, CapBytes: cfg.Cache.LibraryBudgetBytes,
-		Logger: log.With("component", "vault"), Events: a.eventBus,
-		PinnedReleases: a.vaultPinnedReleases(shared),
-	})
-	if err != nil {
-		return fmt.Errorf("open vault: %w", err)
-	}
-	a.vault = a.clusterVault(ctx, local, shared)
 	legacyDir := filepath.Join(dataDir, "nzb")
 	var migrated atomic.Bool
-	if m, ok := local.(vault.Migrator); ok {
+	if m, ok := local.(vault.Migrator); ok && a.cacheStartupIssue == nil && !liveTVOnly {
 		migrationCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		done := make(chan struct{})
+		a.startupWork.Add()
 		go func() {
 			defer close(done)
+			defer a.startupWork.Done()
 			// Pass after pass until the old directory is empty: files that
 			// failed (a Windows sharing violation, a busy database) stay
 			// readable and are retried with a growing pause.
@@ -174,21 +171,35 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		},
 	})
 	a.indexers.ApplyConfig(a.withAddonIndexers(cfg))
+	a.syncVaultSourceNames(ctx, cfg.Indexers)
 	a.closers = append(a.closers, a.indexers.Close)
 	a.indexers.Subscribe(func(ev newznab.Event) {
 		if !ev.Success || ev.BudgetExhausted || (a.streamRT != nil && a.streamRT.Subscribers() > 0) {
 			a.publishDashboard()
 		}
 	})
-	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
+	installID, installErr := debrid.LoadInstallID(a.opts.DataDir)
+	if installErr != nil {
+		// Claims are still written; they name no installation.
+		log.Warn("debrid: installation id unavailable", "err", installErr)
+	}
+	a.initKeep(installID)
+	var removalNotify func(context.Context, *sql.Tx) error
+	if publisher, ok := a.cluster.(cluster.TxPublisher); ok {
+		removalNotify = func(ctx context.Context, tx *sql.Tx) error {
+			return publisher.PublishTx(ctx, tx, debrid.TopicKeepRemoval, nil)
+		}
+	}
+	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{KeepProtected: a.keepProtected, KeepRemovalNotifyTx: removalNotify, RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, OpenPlacedProvider: a.openPlacedVOD, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
 		if a.livetv == nil {
 			return nil, core.ErrSourceUnavailable
 		}
 		return a.livetv.AcquireProvider(ctx, id)
-	}, DB: a.db, Logger: log.With("component", "debrid"), OnChange: a.publishDashboard, Events: a.eventBus})
+	}, DB: a.db, Logger: log.With("component", "debrid"), OnChange: a.publishDashboard, Events: a.eventBus, InstallID: installID, ProviderLinkKey: a.cfg.DerivedKey("debrid-provider-link/v1")})
 	// Own the writer even if startup ends before the plugin runtime is built.
-	a.closers = append(a.closers, a.debrid.Close)
+	a.closers = append(a.closers, a.shutdownCloser("debrid workers", "services", a.debrid.Close))
 	a.debrid.SetVault(a.vault)
+	a.keepRunner.Reconcile = a.keepReconcile()
 	innerIndexer := core.Indexer(a.indexers)
 	if a.opts.FixtureMedia != nil {
 		innerIndexer = a.opts.FixtureMedia
@@ -225,8 +236,22 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	health := core.HealthChecker(parityHealth(a.media, dataDir))
 	animeCour := resolver.AnimeCour(a.addons)
 	animeIDs := resolver.AnimeIDs(animeMap)
+	if a.catalog != nil {
+		a.catalog.SetAnimeTitleIDs(animeMap.TitleIDsCached)
+	}
+	if a.catalog != nil && !liveTVOnly {
+		done := make(chan struct{})
+		a.startupWork.Add()
+		go func() {
+			defer close(done)
+			defer a.startupWork.Done()
+			animeMap.WarmTitleCache()
+		}()
+		a.closers = append(a.closers, func() { <-done })
+	}
 	releaseTitleIDs := a.releaseTitleIDs
 	verifyTitleIDs := a.verifyTitleIDs
+	beginNZBOpening := a.engine.BeginNZBOpening
 	usenetServing := func() bool {
 		return a.fetcher == nil || a.fetcher.HasServingProvider()
 	}
@@ -237,6 +262,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		releaseTitleIDs = nil
 		verifyTitleIDs = nil
 		usenetServing = nil
+		beginNZBOpening = nil
 	}
 	sceneNumbers := scenenumbering.New(scenenumbering.Options{})
 	a.libProfiles = newLibraryProfiles(a)
@@ -244,7 +270,19 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, a.releaseHealth.Close)
 	a.sources.SetUsenetDescriptorCheck(a.releaseHealth.CheckBlocklist)
 	a.cfg.Subscribe(func(c config.Config) { a.releaseHealth.UpdateSubscriptions(c.Usenet.ReleaseHealth) })
-	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{ReleaseHealth: a.releaseHealth, PinVisibilityChanged: a.invalidatePinVisibility, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), EpisodeNumbering: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
+	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{OfflineLocalFile: a.hasOfflineLocalFile, ReleaseHealth: a.releaseHealth, PinVisibilityChanged: a.invalidatePinVisibility, PinsChanged: a.pinUpkeepWake.poke, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), ProviderScope: a.fetcher.Scope, DeadHereKey: a.indexers.DeadHereKey, ForgetRejected: a.indexers.ForgetRejected, EpisodeCrosswalk: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
+		show := req.ArrTitleKey
+		if show.Kind() != core.KindShow && req.IDs.TMDB > 0 {
+			show = core.ShowKey(req.IDs.TMDB)
+		}
+		if a.episodeorder != nil && show.Kind() == core.KindShow {
+			pref, err := a.episodeorder.ReleasePreference(ctx, show)
+			if err != nil || pref.Mode == "tmdb" || pref.Mode == "group" {
+				return core.ReleaseNumbering{}, err
+			}
+		}
+		return a.catalog.ReleaseCrosswalk(ctx, show, req, cachedOnly)
+	}, EpisodeNumbering: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
 		if a.episodeorder == nil {
 			return core.ReleaseNumbering{}, nil
 		}
@@ -294,7 +332,8 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return nil, err
 		}
 		return a.episodeorder.SeasonSplits(ctx, show, layout)
-	}, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, MovieTitleConflict: a.catalog.MovieTitleConflict, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), PersistSearch: a.observeSearch, Discovered: a.discoveredReleases, BeginObservation: a.beginReleaseObservation, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, Logger: log.With("component", "resolver"), SiloPrimaryIndexer: os.Getenv("ETHER_SILO_PRIMARY_INDEXER"), SiloPrimaryLookup: a.indexers})
+	}, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, BroadcastEpisodes: a.catalog.BroadcastEpisodes, MovieTitleConflict: a.catalog.MovieTitleConflict, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), PersistSearch: a.observeSearch, Discovered: a.discoveredReleases,
+		SavedVersionCandidates: a.savedVersionCandidates, BeginObservation: a.beginReleaseObservation, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, BeginNZBOpening: beginNZBOpening, Logger: log.With("component", "resolver"), SiloPrimaryIndexer: os.Getenv("ETHER_SILO_PRIMARY_INDEXER"), SiloPrimaryLookup: a.indexers})
 	a.resolver.SetSourceSignals(a.debrid)
 	a.closers = append(a.closers, func() {
 		if err := a.resolver.Close(); err != nil {

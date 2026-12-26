@@ -4,12 +4,36 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
-	"time"
 )
+
+// Give the refusal Windows wording on every platform so the recovery tests
+// require the wrapped errno even when running on Unix.
+type fixtureConnRefused struct{}
+
+func (fixtureConnRefused) Error() string {
+	return "No connection could be made because the target machine actively refused it."
+}
+
+func (fixtureConnRefused) Unwrap() error { return syscall.ECONNREFUSED }
+
+func refuseMediaHost(raw string, down *atomic.Bool) func(http.RoundTripper) http.RoundTripper {
+	host := urlHost(raw)
+	return func(next http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == host && down.Load() {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", fixtureConnRefused{})}
+			}
+			return next.RoundTrip(req)
+		})
+	}
+}
 
 // Issue #396: a TorBox CDN node died mid-stream and requestdl first handed
 // back a link on the same dead node. The file must resume on a fresh link on
@@ -36,7 +60,11 @@ func TestDeadCDNHostReroutesToFreshLinkOnLiveNode(t *testing.T) {
 	}))
 	defer api.Close()
 	h.svc.entryByID("torbox-0").p = newTorBox(testKey, fastOpts(api.URL))
-	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	var down atomic.Bool
+	e := newFixtureEngine(h.svc, EngineOptions{
+		BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log,
+		WrapMediaTransport: refuseMediaHost(dead, &down),
+	})
 	defer e.Close()
 	source, err := e.Open(context.Background(), "dead-node", payload)
 	if err != nil {
@@ -47,7 +75,7 @@ func TestDeadCDNHostReroutesToFreshLinkOnLiveNode(t *testing.T) {
 	if _, err := source.(readAtContexter).ReadAtContext(context.Background(), buf, 0); err != nil {
 		t.Fatal(err)
 	}
-	h.media.Close() // the node now refuses connections
+	down.Store(true)
 
 	for _, read := range []struct {
 		name string
@@ -57,9 +85,7 @@ func TestDeadCDNHostReroutesToFreshLinkOnLiveNode(t *testing.T) {
 		{"background", 1 << 20, source.(*httpSource).ReadAtPrefetchContext},
 		{"viewer", 3 << 20, source.(readAtContexter).ReadAtContext},
 	} {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		n, err := read.fn(ctx, buf, read.off)
-		cancel()
+		n, err := read.fn(t.Context(), buf, read.off)
 		if err != nil || n != len(buf) || !bytes.Equal(buf, live.data[read.off:read.off+int64(len(buf))]) {
 			t.Fatalf("%s read after the node died: n=%d err=%v", read.name, n, err)
 		}

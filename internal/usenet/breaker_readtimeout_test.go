@@ -97,12 +97,16 @@ func TestConnectFailureStillTripsAsBefore(t *testing.T) {
 	}
 }
 
-func TestWriteTimeoutAndOtherCommandFailureStillTripAsBefore(t *testing.T) {
+func TestTransportFailuresNeedEvidenceAcrossCommandSockets(t *testing.T) {
 	clock := time.Unix(1_800_000_000, 0)
 	p := newReadTimeoutPool(&clock)
 	p.failed(&net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}, false, context.Background())
 	p.failed(io.ErrUnexpectedEOF, false, context.Background())
+	if st := stateOf(p); st != StateOK {
+		t.Fatalf("after failures on two sockets: state = %q, want %q", st, StateOK)
+	}
+	p.failed(readTimeoutErr(), false, context.Background())
 	if st := stateOf(p); st != StateBackoff {
-		t.Fatalf("two command failures state = %q, want %q", st, StateBackoff)
+		t.Fatalf("three command socket failures state = %q, want %q", st, StateBackoff)
 	}
 }

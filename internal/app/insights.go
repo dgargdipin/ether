@@ -8,23 +8,25 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/notify"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/problems"
 	"github.com/braedonsaunders/ether/internal/stats"
 )
 
 func (a *App) buildInsights() {
-	a.notifications = notify.New(a.db, notify.Options{Sealer: a.cfg, Providers: a.fetcher.Stats, CacheUsage: a.cache.Usage, NodeID: a.clusterNodeID(), Logger: a.log.With("component", "notifications")})
+	a.notifications = notify.New(a.db, notify.Options{Sealer: a.cfg, Providers: a.fetcher.Stats, CacheUsage: a.cache.Usage, NodeID: a.clusterNodeID(), Bus: a.cluster, Logger: a.log.With("component", "notifications")})
 	// Per-node Dashboard rings: a clustered client reads the node it reached.
 	a.hostResources = hoststat.NewResources(hoststat.Options{})
 	ownerSession := func(id string) (*core.PlaySession, bool) {
-		return (ownerPlayback{Playback: a.playback, app: a}).Session(id)
+		return (ownerPlayback{Playback: a.playback, app: a}).Session(context.Background(), id)
 	}
-	a.stats = stats.New(a.db, stats.Options{AsyncObservations: true, DeliveredVOD: a.personalize.ObserveDeliveredPlay, NodeID: a.clusterNodeID(), Now: parityClock(), Availability: a.dbAvail, Playback: a.playback, Session: ownerSession, LocalityReason: a.playbackLocalityReason, LiveSessions: func() []*core.PlaySession {
-		if a.livetv == nil {
-			return nil
+	nodeNames := &clusterNodeNameCache{}
+	a.stats = stats.New(a.db, stats.Options{AsyncObservations: true, DeliveredVOD: a.personalize.ObserveDeliveredPlay, NodeID: a.clusterNodeID(), NodeName: func(nodeID string) string { return nodeNames.lookup(a, nodeID) }, Now: parityClock(), Availability: a.dbAvail, Playback: a.playback, Session: ownerSession, LocalityReason: a.playbackLocalityReason, LiveSessions: a.placedViewingSessions, OwnsLiveSamples: a.liveTVWorkAllowed, HasRemotePlaybackOwner: func(ctx context.Context, user int64, client string, key core.RatingKey, protocol core.Protocol) (bool, error) {
+		if a.frontends == nil || a.frontends.broker == nil {
+			return false, core.ErrNotAvailable
 		}
-		return a.livetv.ViewingSessions()
+		return a.frontends.broker.HasRemotePlaybackOwner(ctx, user, client, key, protocol)
 	}, SessionExists: func(id string) bool { _, ok := ownerSession(id); return ok }, Providers: a.fetcher.Stats, Indexers: a.indexers.Remaining, Logger: a.log.With("component", "stats"), StopSession: a.stopOwnerSession, MessageSession: a.consoleMessageSession, MetadataType: func(key core.RatingKey) int {
 		if a.catalog == nil {
 			return 0
@@ -106,13 +108,17 @@ func (a *App) buildInsights() {
 		activityFailures.Wait()
 	})
 	failureBridge, err := a.startNotifyEventsBridge(context.Background(), a.eventBus, notify.BridgeOptions{
-		EventTypes: []string{events.EventPlaybackSessionFailed},
+		EventTypes:    []string{events.EventPlaybackSessionFailed},
+		TrackEnqueues: a.opts.fixtureSweepNotifications,
 	})
 	if err != nil {
 		a.log.Warn("notifications: could not subscribe to playback failures", "err", err)
 	}
 	if failureBridge != nil {
 		a.closers = append(a.closers, failureBridge.Close)
+		if a.opts.fixtureSweepNotifications {
+			a.perf.sweepNotificationEnqueues = failureBridge.WaitForEnqueues
+		}
 	}
 	notifyPlayback := func(ev playback.Event) {
 		if ev.Kind != "error" || failureBridge == nil {
@@ -127,7 +133,13 @@ func (a *App) buildInsights() {
 		notifyPlayback = func(ev playback.Event) {
 			// Accepted notifications keep their existing enqueue deadline and
 			// finish before the store closes.
-			a.background.Start(func(context.Context) { observe(ev) })
+			finish := perftrace.BeginBackgroundWork(ev.WithQueryStats(context.Background()))
+			if !a.background.Start(func(context.Context) {
+				defer finish()
+				observe(ev)
+			}) {
+				finish()
+			}
 		}
 	}
 	a.closers = append(a.closers, a.playback.Subscribe(a.stats.ObservePlayback), a.playback.Subscribe(notifyPlayback), a.state.Subscribe(a.stats.ObserveState), a.indexers.Subscribe(a.stats.ObserveIndexer), a.indexers.Subscribe(a.notifications.ObserveIndexer))
@@ -152,9 +164,9 @@ func (a *App) observePlayTimeline(ev playback.TimelineEvent) {
 	a.stats.ObserveTimeline(ev)
 }
 
-func (a *App) widgetStatus(context.Context) any {
+func (a *App) widgetStatus(ctx context.Context) any {
 	groups := map[string]bool{}
-	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).Sessions() {
+	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).Sessions(ctx) {
 		id := s.PlaybackGroup
 		if id == "" {
 			id = s.ID

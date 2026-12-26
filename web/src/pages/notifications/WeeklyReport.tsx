@@ -207,7 +207,7 @@ export function WeeklyReport({ notifications }: { notifications: NotificationsDa
           setting="day"
           title={t("Day")}
           control={
-            <div className="w-44">
+            <div className="w-full sm:w-44">
               <Select
                 aria-label={t("Day")}
                 value={String(local.day)}
@@ -227,7 +227,7 @@ export function WeeklyReport({ notifications }: { notifications: NotificationsDa
           title={t("Time")}
 
           control={
-            <div className="w-44">
+            <div className="w-full sm:w-44">
               <Select
                 aria-label={t("Time")}
                 value={String(local.minute)}
@@ -247,7 +247,7 @@ export function WeeklyReport({ notifications }: { notifications: NotificationsDa
           title={t("Report viewer")}
 
           control={
-            <div className="w-56">
+            <div className="w-full sm:w-56">
               <Select
                 aria-label={t("Report viewer")}
                 value={String(draft.userId)}

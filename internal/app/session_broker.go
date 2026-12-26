@@ -9,14 +9,17 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/disc"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/compactids"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/state"
@@ -31,12 +34,16 @@ func (a *App) buildSessionEvents(context.Context, config.Config) error {
 }
 
 func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, error) {
+	deviceIDs, err := compactids.New(a.db)
+	if err != nil {
+		return nil, err
+	}
 	tc := a.activeTranscoder()
 	var live sessions.LiveBackend
 	if a.livetv != nil {
 		live = sessionLive{service: a.livetv, app: a, cached: a.catalog.CachedGet}
 	}
-	visibility := experienceVisibility(a.safety, a.catalog.Get, nil, nil, serverLibraries(a.cfg.Read()))
+	visibility := experienceVisibility(a.safety, a.catalog.Get, nil, nil, serverLibraries(a.spikeLibrary != nil))
 	// Section IDs are stable even when Spike does not expose a TV library.
 	// Missing a presented library must not exempt a known title from the
 	// viewer's section restriction. Preserve the existing fallback for other
@@ -60,7 +67,17 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		discCacheDir = filepath.Join(a.cache.Directory(), "disc-menus")
 	}
 	return sessions.NewBroker(sessions.BrokerDeps{SurfacePolicy: sessionPolicy,
-		DiscCacheDir: discCacheDir,
+		// The answer to a Play doesn't need the number, and a new one is a write.
+		// It waits beside the answer when something holds the database.
+		PublishDeviceID: func(_ context.Context, deviceID string) {
+			a.background.Start(func(ctx context.Context) {
+				if _, err := deviceIDs.Compact(ctx, "emby", "device", deviceID); err != nil && ctx.Err() == nil {
+					a.log.Warn("publish Emby session device ID", "error", err)
+				}
+			})
+		},
+		DiscCacheDir:      discCacheDir,
+		ResolveTitleAlias: a.catalog.ResolveTitleAlias,
 		DiscPrewarmAllowed: func(format disc.DiscFormat) bool {
 			if !a.discMenusEnabled() {
 				return false
@@ -121,18 +138,24 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			}
 			return sessions.PreviewSource{}, core.ErrNotFound
 		},
-		OnActualPlaying:     a.automaticSubtitleWork,
-		StartupSubtitleWait: a.opts.fixtureStartupSubtitleWait,
-		DistributedHLS:      a.distributedHLS(),
-		Trickplay:           a.trickplay.Borrow(),
-		Coordination:        a.sessionCoordination,
-		OnProfileDiagnostic: scorecardProfileDiagnostic(a),
-		DB:                  a.db, Cluster: a.clusterNode(), Live: live,
+		OnActualPlaying:         a.automaticSubtitleWork,
+		OpenPreparedSubtitle:    a.openPreparedSubtitle,
+		StartPreparedSubtitle:   a.startPreparedSubtitle,
+		MatchesPreparedSubtitle: a.matchesPreparedSubtitle,
+		StartupSubtitleWait:     a.opts.fixtureStartupSubtitleWait,
+		DistributedHLS:          a.distributedHLS(),
+		Trickplay:               a.trickplay.Borrow(),
+		Coordination:            a.sessionCoordination,
+		OnProfileDiagnostic:     scorecardProfileDiagnostic(a),
+		DB:                      a.db, Cluster: a.clusterNode(), Live: live,
 		Logger:               a.log.With("component", "sessions"),
 		Downloads:            a.downloadRemuxer,
 		DecisionTraces:       a.resolver,
 		PrefetchDetailSearch: a.prefetchDetailSearch,
-		LookupVersionRelease: (surfaceEditions{app: a}).LookupReleaseChoice,
+		LookupVersionRelease: func(key core.RatingKey, id string) (core.Release, bool) {
+			return (surfaceEditions{app: a}).LookupReleaseChoice(context.Background(), key, id)
+		},
+		VersionIDKey:         a.cfg.DerivedKey("ether-version-id-v1"),
 		ProjectVersionSlots:  (surfaceEditions{app: a}).VersionSlots,
 		VersionDiscoveryOnPlay: func(ctx context.Context, protocol frontend.Protocol, viewer *core.Viewer, title *core.Title) bool {
 			return (surfaceEditions{app: a, surface: string(protocol)}).VersionDiscoveryOnPlay(ctx, viewer, title)
@@ -174,7 +197,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			return selectBrokerTracks(ctx, prefs, viewer, title, info, opts, audioSet, subtitleSet, func(err error) { a.log.Warn("track preferences unavailable", "err", err) })
 		},
 		Lookup: func(ctx context.Context, v *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
-			return a.admissionSessionTitle(ctx, v, key, visibility, false)
+			return a.admissionSessionTitle(ctx, v, key, visibility, frontend.ExportTitlesOnly(ctx))
 		},
 		StoredTitle: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 			if a.isPersonalLocalKey(key) {
@@ -211,6 +234,10 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			return ""
 		},
 		MediaLookup: func(ctx context.Context, v *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			app := core.LiveApp(ctx)
+			if reqmemo.PageSnapshot(ctx) && frontend.QuietIdentity(ctx) && (app == "jellyfin" || app == "emby") {
+				ctx = catalog.WithPageTitleSnapshots(ctx)
+			}
 			return a.admissionSessionTitle(ctx, v, key, visibility, true)
 		},
 		Playback: playback, Transcoder: tc, Progress: a.state, SourceHistory: a.state,
@@ -220,12 +247,17 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		ArrLibraryDownloaded:    a.catalog.ArrLibraryDownloaded,
 		ActiveViewer: func(ctx context.Context, id int64) (*core.Viewer, error) {
 			v, err := a.users.ActiveUser(ctx, id)
+			if errors.Is(err, core.ErrUnauthorized) {
+				if _, lookupErr := a.users.User(ctx, id); errors.Is(lookupErr, core.ErrNotFound) {
+					return nil, core.PlaybackViewerMissing
+				}
+			}
 			if err != nil || v == nil {
 				return v, err
 			}
 			return a.safety.UserPolicy(v), nil
 		},
-		CanPlay: a.safety.CanPlay, FreshPlay: a.safety.ConfirmAdmission, CurrentPlay: a.safety.ConfirmPlayback, PreviewPlay: a.safety.PreviewPlayback, ReceiptCurrent: a.users.ReceiptCurrent, BitrateLimit: func(*core.Viewer) int { return 0 }, ViewerVideoTranscodingOff: a.safety.VideoTranscodingDisabled,
+		CanPlay: a.safety.CanPlay, PlaybackAccessError: (surfaceViewerPolicy{app: a}).PlaybackAccessError, FreshPlay: a.safety.ConfirmAdmission, CurrentPlay: a.safety.ConfirmPlayback, PreviewPlay: a.safety.PreviewPlayback, ReceiptCurrent: a.users.ReceiptCurrent, BitrateLimit: func(*core.Viewer) int { return 0 }, ViewerVideoTranscodingOff: a.safety.VideoTranscodingDisabled,
 		ApplyRuleLimits: func(ctx context.Context, caps core.ClientCaps, viewer *core.Viewer, title *core.Title) core.ClientCaps {
 			q := a.cfg.Read().Quality
 			if title != nil {
@@ -238,12 +270,12 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		ReserveUploadCap:    a.uploadBudget.ReserveNewStream,
 		RecordUploadCap:     a.recordUploadCap,
 		VideoTranscodingOff: func() bool { return a.cfg.Read().Transcode.VideoTranscodingOff() },
-		OnTimeline: func(v *core.Viewer, key core.RatingKey, pos, dur time.Duration, playState string) {
+		OnTimelineContext: func(ctx context.Context, v *core.Viewer, key core.RatingKey, pos, dur time.Duration, playState string) {
 			if playState == "playing" && a.personalize != nil {
 				a.personalize.NotePlayback(v, key)
 			}
 			if a.prefetch != nil {
-				a.prefetch.OnTimeline(v, key, pos, dur, playState)
+				a.prefetch.OnTimelineContext(ctx, v, key, pos, dur, playState)
 			}
 		},
 		Events:              events,
@@ -323,7 +355,7 @@ func subscribeSessionState(watch *state.State, events *sessions.EventBus, onErro
 		if ev.Kind == state.EventPlayback || ev.Kind == state.EventProgress && ev.Completed {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(ev.WithQueryStats(context.Background()), 5*time.Second)
 		defer cancel()
 		event := frontend.Event{Type: "UserDataChanged", ViewerID: ev.UserID, Item: ev.Key, OriginProtocol: ev.Origin.Surface, OriginSessionID: ev.Origin.SessionID, OriginClientID: ev.Origin.ClientID}
 		switch ev.Kind {
@@ -383,6 +415,24 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 	if a.libraries == nil || (a.spikeLibrary != nil && key.Kind() == core.KindLocal) {
 		return a.sessionTitle(ctx, v, key, visibility, cached)
 	}
+	readLibraries := a.libraries.ListCurrent
+	if retained {
+		readLibraries = a.libraries.ListRetained
+	}
+	var libs []core.Library
+	var loadedLibraries bool
+	if key.Kind() == core.KindMovie && a.safety != nil {
+		var err error
+		libs, err = readLibraries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		loadedLibraries = true
+		local, err := a.sessionLocalMovie(ctx, v, key, libs)
+		if local != nil || err != nil {
+			return local, err
+		}
+	}
 	visibility.SectionFor = nil
 	if a.safety != nil {
 		visibility.Policy = sessionSafetyPolicy{a}
@@ -391,14 +441,11 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 	if err != nil {
 		return nil, err
 	}
-	var libs []core.Library
-	if retained {
-		libs, err = a.libraries.ListRetained(ctx)
-	} else {
-		libs, err = a.libraries.ListCurrent(ctx)
-	}
-	if err != nil {
-		return nil, err
+	if !loadedLibraries {
+		libs, err = readLibraries(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, lib := range libs {
 		if lib.Hidden || lib.Source == core.LibraryPlugin || lib.RulesBroken || !frontend.SectionAllowed(v, int(lib.ID)) {
@@ -406,6 +453,13 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 		}
 		if lib.MediaType != "" && string(lib.MediaType) != titleMedia(title) {
 			continue
+		}
+		if loadedLibraries && lib.FolderOnly() {
+			sources := lib.BrowseSources()
+			if len(sources) == 1 && core.IsLocalCatalogueSource(sources[0]) {
+				// This library already ran the shared movie admission above.
+				continue
+			}
 		}
 		published := false
 		for protocol := range libraryPresentations {
@@ -421,7 +475,7 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 			continue
 		}
 		membershipKey := libraryProfileKey(title)
-		if lib.ArrBacked() || lib.Source == core.LibraryLocalFolders {
+		if lib.ArrBacked() || lib.FolderOnly() {
 			membershipKey = title.Key
 		}
 		ok, err := a.catalog.TitleInFilter(core.WithCatalogViewer(ctx, v), libraryTitleAccessFilter(lib, membershipKey), membershipKey)
@@ -435,9 +489,38 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 	return nil, core.ErrNotFound
 }
 
+// sessionLocalMovie applies the shared movie policy using the durable library
+// set the broker chose for either new admission or already-admitted streams.
+func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core.RatingKey, libs []core.Library) (*core.Title, error) {
+	read := func(protocol core.Protocol) (*core.Title, error) {
+		deps := a.experienceLibraryDeps(protocol)
+		deps.LocalMovieLibraryList = func(context.Context) ([]core.Library, error) { return libs, nil }
+		titles, err := experience.BindLocalMovieTitles(deps)(ctx, viewer, []core.RatingKey{key})
+		if title, ok := titles[key]; ok {
+			return &title, nil
+		}
+		return nil, err
+	}
+	if protocol := titleProtocol(ctx); protocol != "" {
+		return read(protocol)
+	}
+	for protocol := range libraryPresentations {
+		if title, err := read(protocol); title != nil || err != nil {
+			return title, err
+		}
+	}
+	return nil, nil
+}
+
 // Library publication is evaluated separately from mandatory viewer safety.
 type sessionSafetyPolicy struct{ app *App }
 
 func (p sessionSafetyPolicy) Allowed(v *core.User, t *core.Title) bool {
-	return p.app.safety.PolicyAllowed(v, t)
+	return p.AllowedInContext(context.Background(), v, t)
+}
+
+// AllowedInContext is Allowed on the caller's context, which
+// frontend.TitleAllowedContext prefers.
+func (p sessionSafetyPolicy) AllowedInContext(ctx context.Context, v *core.User, t *core.Title) bool {
+	return p.app.safety.PolicyAllowedContext(ctx, v, t)
 }

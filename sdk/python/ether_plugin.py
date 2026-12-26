@@ -104,6 +104,12 @@ class SetupPairing(TypedDict):
     poll: str
 
 
+class AdapterSetupPairing(TypedDict):
+    """Key of this plugin's frontend adapter with pairingPaths."""
+
+    adapter: str
+
+
 class SetupStep(_SetupStepRequired, total=False):
     label: str
     hint: str
@@ -122,7 +128,7 @@ class SetupStep(_SetupStepRequired, total=False):
     optional: bool
     grant: Literal["folders"]
     appToken: str
-    pairing: SetupPairing
+    pairing: Union[SetupPairing, AdapterSetupPairing]
     link: str
     linkLabel: str
 
@@ -544,6 +550,10 @@ _IMDB_BADGE_RE = re.compile(r"^tt[0-9]{1,12}$")
 
 
 class PosterBadgeSetMeta(TypedDict, total=False):
+    # Opt into poster ratings. Push a single value/scale label per title.
+    ratingMark: str
+    # Optional static SVG, up to 8192 bytes.
+    ratingIconSvg: str
     key: str
     label: str
     description: str
@@ -1364,6 +1374,7 @@ class _FrontendClient:
         absolute: bool = False,
         viewer_token: Optional[str] = None,
         fallback: bool = False,
+        device_name: Optional[str] = None,
     ) -> str:
         checked = _check_part_index(part_index)
         checked_source = _check_stream_source(source)
@@ -1380,6 +1391,8 @@ class _FrontendClient:
                 payload["fallback"] = True
         if absolute:
             payload["absolute"] = True
+        if device_name is not None:
+            payload["deviceName"] = device_name
         tok = (
             viewer_token
             if viewer_token is not None
@@ -1399,6 +1412,39 @@ class _FrontendClient:
                 payload,
             )
         return str((result or {}).get("url") or "")
+
+    def art_url(self, item_ref: str = "", role: Optional[str] = None, absolute: bool = False,
+                viewer_token: Optional[str] = None, *, blob_ref: Optional[str] = None) -> str:
+        token = (
+            viewer_token
+            if viewer_token is not None
+            else (self._default_viewer_token() if self._default_viewer_token else "")
+        ).strip()
+        if not token:
+            raise RuntimeError("art URL needs an authenticated adapter request")
+        payload: Dict[str, Any] = {"itemRef": str(item_ref), "absolute": absolute}
+        if role is not None:
+            payload["role"] = role
+        if blob_ref is not None:
+            payload["blobRef"] = blob_ref
+        result = self._call("POST", "/ether/plugin-host/frontend/art-url", payload,
+                            extra_headers={HEADER_VIEWER_TOKEN: token})
+        return str((result or {}).get("url") or "")
+
+    def report_playback(self, report: Dict[str, Any], viewer_token: Optional[str] = None) -> None:
+        tok = (
+            viewer_token
+            if viewer_token is not None
+            else (self._default_viewer_token() if self._default_viewer_token else "")
+        ).strip()
+        if not tok:
+            raise RuntimeError("playback report needs an authenticated adapter request")
+        self._call(
+            "POST",
+            "/ether/plugin-host/frontend/report-playback",
+            report,
+            extra_headers={HEADER_VIEWER_TOKEN: tok},
+        )
 
 
 class RemoteHostClient:
@@ -1623,6 +1669,7 @@ class PluginContext:
         source: Optional[str] = None,
         absolute: bool = False,
         fallback: bool = False,
+        device_name: Optional[str] = None,
     ) -> str:
         """Mint a scoped Ether stream URL for one of this plugin's own kind
         items (spec §6.5), optionally scoped to a zero-based part (#576), a
@@ -1652,6 +1699,8 @@ class PluginContext:
                 kwargs["fallback"] = True
         if absolute:
             kwargs["absolute"] = True
+        if device_name is not None:
+            kwargs["device_name"] = device_name
         if kwargs:
             return self.ether.frontend.stream_url(
                 viewer_id, str(item_ref), checked, **kwargs
@@ -1659,6 +1708,19 @@ class PluginContext:
         if checked is None:
             return self.ether.frontend.stream_url(viewer_id, str(item_ref))
         return self.ether.frontend.stream_url(viewer_id, str(item_ref), checked)
+
+    def art_url(self, item_ref: str = "", role: Optional[str] = None, absolute: bool = False,
+                *, blob_ref: Optional[str] = None) -> str:
+        """Mint a short-lived URL for one stored image in this adapter request."""
+        if self.ether is None:
+            raise RuntimeError("art URL host service is unavailable")
+        return self.ether.frontend.art_url(item_ref, role=role, absolute=absolute, blob_ref=blob_ref)
+
+    def report_playback(self, report: Dict[str, Any]) -> None:
+        """Report state and position for a stream URL issued to this viewer."""
+        if self.ether is None:
+            raise RuntimeError("playback reports are unavailable")
+        self.ether.frontend.report_playback(report, viewer_token=self._viewer_token())
 
     def _viewer_token(self) -> str:
         raw = _get_header(self.headers, HEADER_VIEWER_TOKEN)
@@ -1770,6 +1832,27 @@ def _error_response(
         "headers": {"Content-Type": "application/json"},
         "body": {"error": error},
     }
+
+
+class _SourceNZBFields(TypedDict):
+    nzb: str
+    releaseName: str
+
+
+class SourceNZBFields(_SourceNZBFields, total=False):
+    password: str
+
+
+class SourceNZBStream(TypedDict):
+    ether: SourceNZBFields
+
+
+def source_nzb_stream(id: str, release_name: str, password: Optional[str] = None) -> SourceNZBStream:
+    """Build a category search result served by the source_nzb route."""
+    fields: SourceNZBFields = {"nzb": id, "releaseName": release_name}
+    if password:
+        fields["password"] = password
+    return {"ether": fields}
 
 
 def _source_search_request(query: Dict[str, str]) -> Dict[str, Any]:
@@ -3290,6 +3373,7 @@ class MockHostClient:
         self.last_stream_url_source: Optional[str] = None
         self.last_stream_url_fallback: bool = False
         self.last_stream_url_absolute: bool = False
+        self.last_stream_url_device_name: Optional[str] = None
         self.stream_origin: str = "http://ether.test"
         self.http_handler: Callable[[Dict[str, Any]], Dict[str, Any]] = lambda req: {
             "status": 200,
@@ -3353,6 +3437,7 @@ class MockHostClient:
             source: Optional[str] = None,
             absolute: bool = False,
             fallback: bool = False,
+            device_name: Optional[str] = None,
         ) -> str:
             checked = _check_part_index(part_index)
             checked_source = _check_stream_source(source)
@@ -3365,6 +3450,7 @@ class MockHostClient:
             self._p.last_stream_url_source = checked_source
             self._p.last_stream_url_fallback = fallback
             self._p.last_stream_url_absolute = absolute
+            self._p.last_stream_url_device_name = device_name
             base = f"/ether/v1/kind-media/mock-{int(viewer_id)}"
             rel = base if checked is None else f"{base}?part={checked}"
             if absolute:
@@ -4720,6 +4806,33 @@ class HTTPBasicAuth(TypedDict):
     passwordSecret: str
 
 
+class PlayableAudioFacts(TypedDict, total=False):
+    """Optional audio facts Ether checks against the file before direct play."""
+
+    container: str
+    codec: str
+    bitrateKbps: int
+    sampleRate: int
+    bitDepth: int
+    channels: int
+
+
+class _SourceSubtitleRequired(TypedDict):
+    url: str
+    language: str
+
+
+class SourceSubtitle(_SourceSubtitleRequired, total=False):
+    """One external subtitle file (SubRip or WebVTT) of a PlayableSource.
+
+    ``url`` must be inside the plugin's network grants. ``language`` is a
+    BCP 47 or ISO 639 tag, empty when unknown; ``label`` is the track name.
+    """
+
+    label: str
+    forced: bool
+
+
 class PlayableSource(TypedDict, total=False):
     """One candidate way to acquire bytes for a content-kind item.
 
@@ -4740,6 +4853,7 @@ class PlayableSource(TypedDict, total=False):
     size: int
     sizeApproximate: bool
     durationSec: float
+    mediaFacts: PlayableAudioFacts
     durationToleranceSec: float
     url: str
     headers: Dict[str, str]
@@ -4756,6 +4870,7 @@ class PlayableSource(TypedDict, total=False):
     container: ContainerRef
     release: ReleaseHint
     parts: List[Dict[str, Any]]
+    subtitles: List[SourceSubtitle]
 
 
 class KindResolveClient(TypedDict, total=False):
@@ -4777,6 +4892,7 @@ class KindResolveRequest(TypedDict, total=False):
 class KindResolveResponse(TypedDict, total=False):
     """Ordered sources with optional pending preparation if cache policy blocks them all."""
 
+    allowStereo: bool
     sources: List[PlayableSource]
     pending: bool
     retryInMs: int
@@ -4957,12 +5073,13 @@ def stream_url(
     source: Optional[str] = None,
     absolute: bool = False,
     fallback: bool = False,
+    device_name: Optional[str] = None,
 ) -> str:
     """Mint an Ether stream URL for one of this plugin's own kind items
     (spec §6.5), optionally pinned to a zero-based part (#576), a resolver
     PlayableSource.id (#661), and/or resolved to an absolute URL (#772). Kept
     as a thin wrapper over PluginContext.stream_url."""
-    return ctx.stream_url(item_ref, part_index=part_index, source=source, absolute=absolute, fallback=fallback)
+    return ctx.stream_url(item_ref, part_index=part_index, source=source, absolute=absolute, fallback=fallback, device_name=device_name)
 
 
 def kinds_visible(

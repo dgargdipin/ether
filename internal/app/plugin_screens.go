@@ -47,8 +47,13 @@ func (a *App) buildDocRegistry(mgr *plugins.Manager) *screens.DocRegistry {
 		},
 	})
 	sync := func(ctx context.Context, r plugins.Record) {
+		// Home built while this plugin's documents had failed reported them
+		// as pending; a sync can change that either way.
+		defer frontend.HomeWorkSettled()
 		if !plugins.ScreensUseDocuments(r.Manifest) {
 			reg.Remove(r.ID)
+			reg.SetDocumentFailure(r.ID, false)
+			a.reportHomeSourceFailure(frontend.HomeSourceIssue{PluginID: r.ID, Name: r.Manifest.Name})
 			return
 		}
 		files, err := mgr.PackageFiles(ctx, r.ID)
@@ -64,13 +69,26 @@ func (a *App) buildDocRegistry(mgr *plugins.Manager) *screens.DocRegistry {
 			return mgr.ResolveText(context.Background(), id, key, locale)
 		}
 		if err := reg.Sync(r, files, text); err != nil {
-			a.log.Warn("plugin screens: documents rejected", "plugin", r.ID, "err", err)
+			reg.SetDocumentFailure(r.ID, r.Enabled)
+			issue := frontend.HomeSourceIssue{PluginID: r.ID, Name: r.Manifest.Name}
+			if r.Enabled {
+				issue.Err = err
+				frontend.ReportHomeSourceFailure(frontend.WithHomeSourceReporter(ctx, a.reportHomeSourceFailure), issue)
+			} else {
+				a.reportHomeSourceFailure(issue)
+			}
 			return
 		}
+		reg.SetDocumentFailure(r.ID, false)
+		a.reportHomeSourceFailure(frontend.HomeSourceIssue{PluginID: r.ID, Name: r.Manifest.Name})
 		a.offerHomeRowSurfaces(ctx, reg, r.ID)
 	}
 	mgr.OnSync(sync)
-	mgr.OnRemove(func(_ context.Context, id string) { reg.Remove(id) })
+	mgr.OnRemove(func(_ context.Context, id string) {
+		reg.Remove(id)
+		reg.SetDocumentFailure(id, false)
+		a.reportHomeSourceFailure(frontend.HomeSourceIssue{PluginID: id})
+	})
 	return reg
 }
 
@@ -191,6 +209,7 @@ func (s surfaceScreens) ScreenNavigation(ctx context.Context, viewer *frontend.V
 	if docs == nil || viewer == nil {
 		return json.RawMessage("[]"), nil
 	}
+	s.notePendingDocuments(ctx, docs, viewer)
 	return json.Marshal(docs.Navigation(ctx, viewer, s.client(c)))
 }
 
@@ -203,10 +222,22 @@ func (s surfaceScreens) ScreenSurfaces(ctx context.Context, viewer *frontend.Vie
 	if err != nil {
 		return nil, err
 	}
+	s.notePendingDocuments(ctx, docs, viewer)
 	return json.Marshal(docs.SurfaceEntries(ctx, viewer, s.client(c), func(id string) (bool, bool) {
 		v, ok := settings[id]
 		return v, ok
 	}))
+}
+
+func (s surfaceScreens) notePendingDocuments(ctx context.Context, docs *screens.DocRegistry, viewer *frontend.Viewer) {
+	if mgr := s.app.pluginManager(); mgr != nil {
+		for _, id := range docs.DocumentFailures() {
+			if s.app.screenPluginViewerAllowed(ctx, mgr, viewer, id) {
+				frontend.ReportHomeWorkPending(ctx)
+				return
+			}
+		}
+	}
 }
 
 func (s surfaceScreens) settings() screens.SurfaceSettings {

@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
 	"os"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // SwapInput implements core.HLSSession: restart on a new input at `at`
@@ -68,10 +69,6 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 		s.mu.Unlock()
 		return errSessionExhausted
 	}
-	if len(s.headerRestarts) >= 8 && time.Since(s.headerLastFailure) < time.Minute {
-		s.mu.Unlock()
-		return fmt.Errorf("transcode: header restart limit reached")
-	}
 	retryAt := time.Time{}
 	if !s.headerLastFailure.IsZero() {
 		retryAt = s.headerLastFailure.Add(s.headerRecoveryDelayLocked())
@@ -89,7 +86,7 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 	previousInput := s.input
 	stageDecision := s.decision
 	if inputURL != previousInput {
-		stageDecision = adaptToContract(s.audioMatchBaseDecision(), s.info, info, s.container, s.contract)
+		stageDecision = s.replacementDecisionLocked(info)
 	}
 	s.mu.Unlock()
 	if delay := time.Until(retryAt); !retryAt.IsZero() && delay > 0 {
@@ -166,22 +163,29 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 		s.inputFailed = true
 		return errSegmentExhausted
 	}
-	next := adaptToContract(s.audioMatchBaseDecision(), s.info, info, s.container, s.contract)
+	next := s.decision
+	if inputURL != previousInput {
+		next = s.replacementDecisionLocked(info)
+	}
 	next = s.applyAudioMatchLocked(inputURL, next)
-	if inputURL == s.input {
+	if inputURL == previousInput {
 		next.AudioStream = s.decision.AudioStream
 		next.SubtitleStream = s.decision.SubtitleStream
 	}
 	if next.Enhancement.Backend == rtxBackend && next.Enhancement.State == "stopped" && next.Enhancement.Width > 0 {
 		next.Enhancement.State = "selected"
 	}
-	if s.isDASH() {
-		next = dashDecision(info, next)
-	}
 	if s.videoTranscodingOff() && info.Video() != nil && !next.VideoCopy {
 		return ErrVideoTranscodingDisabled
 	}
 	s.discardSuffixLocked(seg, "input swap")
+	s.playlist = nil
+	if inputURL != previousInput && seg > 0 && !s.liveInput && s.container == ContainerMPEGTS {
+		if s.inputDiscontinuities == nil {
+			s.inputDiscontinuities = make(map[int]bool)
+		}
+		s.inputDiscontinuities[seg] = true
+	}
 	if next.Kind != s.decision.Kind || next.VideoCopy != s.decision.VideoCopy || next.AudioCopy != s.decision.AudioCopy {
 		s.log.Info("failover changes decision", "from", s.decision.Kind, "to", next.Kind, "reason", next.Reason)
 	}
@@ -201,7 +205,10 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 		}
 	}
 	if s.input != inputURL {
+		s.stalledInput = stalledEncoderInput{}
+		s.replacementInput = true
 		s.resetClientPullLocked()
+		clear(s.capacityDecisions)
 		s.sourceLimitKbps, s.sourceLimitPicture = 0, nil
 		s.textSubtitleStreams = nil // The durable source identity belongs to the original input.
 		s.textSubtitleSource = ""
@@ -225,6 +232,7 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 	s.replayKey, s.replaySegments = [32]byte{}, nil
 	s.openingSource = ""
 	s.input = inputURL
+	clear(s.ladderSpeeds)
 	s.info = info
 	s.decision = next
 	s.swapBoundary = seg
@@ -234,6 +242,8 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 	s.inputFailed = false
 	s.headerRecovering = false
 	s.headerFallbackPending = ""
+	s.headerCopyDecision = nil
+	s.headerCopyFailure = nil
 	s.retryRecovering = false
 	s.retryGen++
 	if !preserve {
@@ -241,7 +251,17 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 	}
 	s.seekRampSeg = seg
 	s.log.Info("input swapped", "at", at, "segment", seg)
-	return s.startRunForLocked(seg, false, "input swap")
+	s.traceCause = "input swap"
+	err = s.startRunWithDemandLocked(ctx, seg, false, false)
+	if err != nil && s.input == inputURL && !errors.Is(err, errStartSuperseded) {
+		s.failErr = err
+		s.inputFailed = true
+		s.broadcastLocked()
+	}
+	if errors.Is(err, errStartSuperseded) {
+		return core.ErrReplacementSuperseded
+	}
+	return err
 }
 
 // AdaptiveBitrateLimit reports the active master's peak ceiling in bits per second.
@@ -331,6 +351,9 @@ func (s *Session) reduceOutputBitrate(ctx context.Context, input string, limitKb
 		return core.Decision{}, err
 	}
 	d := sourceLimitedDecision(s.decision, s.info, &contract)
+	if s.m != nil && s.softwareUHDRequiredLocked(runSpec{Info: s.info, Decision: d, Target: &contract}, 0) {
+		return core.Decision{}, core.ErrNotAvailable
+	}
 	window := s.hlsPeakWindowLocked()
 	rate := boundedHLSRate(s.info, d, rateControl{}, limitKbps, window)
 	if (clientSeek != nil && (rate.TargetKbps+decisionAudioKbps(s.info, d) >= limitKbps ||
@@ -379,6 +402,11 @@ func (s *Session) reduceOutputBitrate(ctx context.Context, input string, limitKb
 func (s *Session) discardSuffixLocked(boundary int, reason string) {
 	s.stopRunForLocked(reason)
 	clear(s.tailRepairEnd)
+	for n := range s.inputDiscontinuities {
+		if n >= boundary {
+			delete(s.inputDiscontinuities, n)
+		}
+	}
 	for t, done := range s.done {
 		for n := range done {
 			if n >= boundary {
@@ -601,6 +629,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 			s.openingSource = ""
 			s.releaseID = core.ReplacementRelease(ctx)
 			s.input = inputURL
+			clear(s.ladderSpeeds)
 			s.info = info
 			s.decision = nextDecision
 			if s.pictureSamples != nil {
@@ -617,7 +646,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 				}
 			}
 		}
-		s.wantTrack = 0
+		s.wantTrack = max(0, int(s.fixedVelaTrack.Load())-1)
 		s.endSeg = -1
 		s.resumeAt = -1
 		s.failures = 0
@@ -659,6 +688,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 				break
 			}
 			if probeRun.produced > 0 {
+				s.inputRecoveryPending = false
 				s.skipProbing = false
 				s.damagedStreak = 0
 				delete(s.failedInputs, inputURL)
@@ -735,13 +765,49 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 // format the client already opened. Playback calls it before committing
 // a replacement so an incompatible candidate is skipped, not spliced.
 func (s *Session) CheckSwap(info core.MediaInfo) error {
-	if s.videoTranscodingOff() && !info.Estimated && info.Video() != nil && !s.SwapWouldCopyVideo(info) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.replacementDecisionLocked(info)
+	if s.videoTranscodingOff() && !info.Estimated && info.Video() != nil &&
+		(!s.canSwapToVideoCopyLocked() || !next.VideoCopy || next.BurnSubtitles) {
 		return ErrVideoTranscodingDisabled
 	}
-	if s.contract == nil {
+	hw := s.hardware()
+	if s.contract != nil {
+		if err := s.contract.check(info, hw.feat); err != nil {
+			return err
+		}
+	}
+	if !s.copyHeaderRecovery || info.Estimated ||
+		(!s.liveInput && !s.videoTranscodingOff() && s.m != nil && !s.m.opts.hardwareOnly && s.softwareUHDReplacementLocked(info, next)) {
 		return nil
 	}
-	return s.contract.check(info, s.hardware().feat)
+	spec := runSpec{Info: info, Decision: next, Target: s.contract}
+	if copyRecoveryNeedsHardware(spec) {
+		available := false
+		for _, device := range hw.devices() {
+			spec.Accel, spec.Features = device.hw, device.feat
+			if _, hardware := spec.videoEncoder(); hardware && !s.forceCPU && !s.gpuFailover.failed[routeFor(device.hw)] {
+				available = true
+				break
+			}
+		}
+		if !available {
+			return errCopyRecoveryHardware
+		}
+	}
+	return s.m.admitReplacementDecisionFor(hw, info, next, s.hardwareSessionID())
+}
+
+func copyRecoveryNeedsHardware(spec runSpec) bool {
+	if !spec.Decision.EncodesVideo(spec.Info) || spec.Decision.VideoCodec != "hevc" {
+		return false
+	}
+	if spec.Target != nil {
+		return spec.Target.width > 1920 || spec.Target.height > 1080
+	}
+	picture := planPicture(spec, spec.Info.Video(), "hevc")
+	return picture.w > 1920 || picture.h > 1080
 }
 
 // CanSwapToVideoCopy reports whether any replacement input could switch the

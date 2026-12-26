@@ -12,6 +12,57 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestSourceSamplesSurviveFailedWrite(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	s := New(db, Options{Now: func() time.Time { return now }})
+	sample := func(n int64) (error, error) {
+		return s.SnapshotDebrid(ctx, []DebridSample{{ID: "rd", Requests: n}, {ID: "tb", Requests: 2 * n}}),
+			s.SnapshotStream(ctx, StreamSample{BytesFetched: n})
+	}
+	refuse := `CREATE TRIGGER busy_debrid BEFORE UPDATE ON stats_debrid_days WHEN NEW.provider='tb' BEGIN SELECT RAISE(ABORT,'busy'); END;
+CREATE TRIGGER busy_stream BEFORE UPDATE ON stats_stream_days BEGIN SELECT RAISE(ABORT,'busy'); END`
+	accept := `DROP TRIGGER busy_debrid; DROP TRIGGER busy_stream`
+	if store.DialectOf(db) == store.Postgres {
+		refuse = `CREATE FUNCTION stats_busy() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'busy'; END $$ LANGUAGE plpgsql;
+CREATE TRIGGER busy_debrid BEFORE UPDATE ON stats_debrid_days FOR EACH ROW WHEN (NEW.provider='tb') EXECUTE FUNCTION stats_busy();
+CREATE TRIGGER busy_stream BEFORE UPDATE ON stats_stream_days FOR EACH ROW EXECUTE FUNCTION stats_busy()`
+		accept = `DROP TRIGGER busy_debrid ON stats_debrid_days; DROP TRIGGER busy_stream ON stats_stream_days`
+	}
+	for _, n := range []int64{10, 25, 40, 5} { // 5 is a restart: counts from zero again
+		if n == 25 {
+			// The second account and the stream cannot be written this once.
+			if _, err := db.Exec(refuse); err != nil {
+				t.Fatal(err)
+			}
+		}
+		debridErr, streamErr := sample(n)
+		if failed := n == 25; (debridErr != nil) != failed || (streamErr != nil) != failed {
+			t.Fatalf("sample %d: %v, %v", n, debridErr, streamErr)
+		}
+		if n == 25 {
+			if _, err := db.Exec(accept); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	h, err := s.SourceHistoryFor(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.DebridDays) != 2 || h.DebridDays[0].Requests != 45 || h.DebridDays[1].Requests != 90 {
+		t.Fatalf("debrid days %+v", h.DebridDays)
+	}
+	if len(h.StreamDays) != 1 || h.StreamDays[0].BytesFetched != 45 {
+		t.Fatalf("stream days %+v", h.StreamDays)
+	}
+}
+
 func TestSourceHistoryDebridDeltasAndWindow(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.OpenMemory(ctx)

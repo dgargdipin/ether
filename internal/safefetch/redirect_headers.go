@@ -316,6 +316,9 @@ func canonicalRedirectHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(trimmed), ".")
 }
 
+// URLPort is the port a URL is requested at: its own, or its scheme's.
+func URLPort(u *url.URL) string { return urlEffectivePort(u) }
+
 func urlEffectivePort(u *url.URL) string {
 	if u == nil {
 		return ""
@@ -365,12 +368,18 @@ func isPublicRegistrableHost(host string) bool {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return false
 	}
-	if host == "localhost" ||
-		strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".lan") ||
-		strings.HasSuffix(host, ".home.arpa") ||
-		strings.HasSuffix(host, ".internal") {
+	return !isLocalDNSName(host)
+}
+
+// IsPublicDNSName checks hostname syntax and excludes IP literals and local
+// names. The guarded transport separately validates the resolved addresses.
+func IsPublicDNSName(host string) bool {
+	host = canonicalRedirectHost(host)
+	if !isPublicRegistrableHost(host) {
+		return false
+	}
+	switch host[strings.LastIndexByte(host, '.')+1:] {
+	case "example", "invalid", "onion", "test":
 		return false
 	}
 	return true

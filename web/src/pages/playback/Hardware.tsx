@@ -7,10 +7,11 @@ import intel from "../../assets/brands/intel.svg?no-inline";
 import nvidia from "../../assets/brands/nvidia.svg?no-inline";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Section } from "../../components/layout";
+import { ResponsiveTable } from "../../components/PagedTable";
 import { StatusDot } from "../../components/status";
 import { msg, t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
-import { useAsync, useInterval, type AsyncState } from "../../lib/hooks";
+import { useAsync, useInterval, useMediaQuery, type AsyncState } from "../../lib/hooks";
 import { codecLabel, encodeCodecs } from "./hardwareCodecs";
 import { Disclosure } from "./PrerollParts";
 
@@ -79,6 +80,8 @@ export type Hardware = {
   playbackError?: string;
   filtersProbed?: boolean;
   videoEncoderLimit?: number;
+  videoEncoderLimitAutomatic?: boolean;
+  videoEncoderLimitMeasured?: boolean;
   hardwareToneMap?: boolean;
   hardwareVerdicts?: {
     operation: string;
@@ -107,6 +110,11 @@ export type Hardware = {
     active: number;
   };
 };
+
+export function automaticEncoderLimitText(data: Hardware | null): string | undefined {
+  if (!data?.videoEncoderLimitAutomatic || typeof data.videoEncoderLimit !== "number") return;
+  return t("Automatic ({count})", { count: data.videoEncoderLimit });
+}
 
 /** True when the server runs on Linux hardware that can use a VA-API render device. */
 export function canUseVaapi(hw?: Hardware | null): boolean {
@@ -340,37 +348,31 @@ function ToneMapping({ data }: { data: Hardware }) {
 }
 
 function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwareVerdicts"]> }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   return (
     <div className="border-t border-border-subtle pt-2.5">
       <Disclosure label={t("Capability tests")} flush>
-        <table className="w-full table-fixed text-start text-xs">
-          <thead className="text-fg-muted">
-            <tr>
-              <th scope="col" className="w-1/3 pb-2 pe-2 text-start font-medium">
-                {t("Test")}
-              </th>
-              <th scope="col" className="pb-2 pe-2 text-start font-medium">
-                {t("Format")}
-              </th>
-              <th scope="col" className="w-1/4 pb-2 text-start font-medium">
-                {t("Result")}
-              </th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border-subtle border-t border-border-subtle">
-            {verdicts.map((verdict, i) => (
-              <tr key={i} className="align-top">
-                <td className="py-2 pe-2">
-                  {verdict.operation === "decode"
+        {isPhone ? (
+          <ResponsiveTable
+            rows={verdicts}
+            rowKey={(_, i) => String(i)}
+            ariaLabel={t("Capability tests")}
+            columns={[
+              {
+                key: "test",
+                header: t("Test"),
+                mobileRole: "primary",
+                cell: (verdict) =>
+                  verdict.operation === "decode"
                     ? t("Hardware decoding")
-                    : t("Hardware tone mapping")}
-                </td>
-                <td className="wrap-anywhere py-2 pe-2">
-                  {[verdict.codec, verdict.profile, verdict.pixelFormat].filter(Boolean).join(" ")}
-                  {verdict.reason ? <p className="mt-0.5 text-fg-muted">{verdict.reason}</p> : null}
-                </td>
-                <td className="py-2">
-                  <span className="inline-flex items-baseline gap-1.5 wrap-anywhere">
+                    : t("Hardware tone mapping"),
+              },
+              {
+                key: "result",
+                header: t("Result"),
+                mobileRole: "badge",
+                cell: (verdict) => (
+                  <span className="inline-flex items-baseline gap-1.5 text-xs">
                     <StatusDot
                       level={verdict.testing ? "warn" : verdict.supported ? "ok" : "off"}
                       className="size-2"
@@ -381,11 +383,76 @@ function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwar
                         ? t("Available")
                         : t("Unavailable")}
                   </span>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+                ),
+              },
+              {
+                key: "format",
+                header: t("Format"),
+                mobileRole: "meta",
+                cell: (verdict) => (
+                  <span className="block wrap-anywhere text-xs">
+                    {[verdict.codec, verdict.profile, verdict.pixelFormat]
+                      .filter(Boolean)
+                      .join(" ")}
+                    {verdict.reason ? (
+                      <span className="mt-0.5 block text-fg-muted">{verdict.reason}</span>
+                    ) : null}
+                  </span>
+                ),
+              },
+            ]}
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full table-fixed text-start text-xs">
+              <thead className="text-fg-muted">
+                <tr>
+                  <th scope="col" className="w-1/3 pb-2 pe-2 text-start font-medium">
+                    {t("Test")}
+                  </th>
+                  <th scope="col" className="pb-2 pe-2 text-start font-medium">
+                    {t("Format")}
+                  </th>
+                  <th scope="col" className="w-1/4 pb-2 text-start font-medium">
+                    {t("Result")}
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle border-t border-border-subtle">
+                {verdicts.map((verdict, i) => (
+                  <tr key={i} className="align-top">
+                    <td className="py-2 pe-2">
+                      {verdict.operation === "decode"
+                        ? t("Hardware decoding")
+                        : t("Hardware tone mapping")}
+                    </td>
+                    <td className="wrap-anywhere py-2 pe-2">
+                      {[verdict.codec, verdict.profile, verdict.pixelFormat]
+                        .filter(Boolean)
+                        .join(" ")}
+                      {verdict.reason ? (
+                        <p className="mt-0.5 text-fg-muted">{verdict.reason}</p>
+                      ) : null}
+                    </td>
+                    <td className="py-2">
+                      <span className="inline-flex items-baseline gap-1.5 wrap-anywhere">
+                        <StatusDot
+                          level={verdict.testing ? "warn" : verdict.supported ? "ok" : "off"}
+                          className="size-2"
+                        />
+                        {verdict.testing
+                          ? t("Checking…")
+                          : verdict.supported
+                            ? t("Available")
+                            : t("Unavailable")}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Disclosure>
     </div>
   );
@@ -457,9 +524,15 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
             {ffmpeg ? <HardwareField label={t("FFmpeg")}>{ffmpeg}</HardwareField> : null}
             {typeof data.videoEncoderLimit === "number" ? (
               <HardwareField label={t("Streams at once")}>
-                {data.videoEncoderLimit > 0
-                  ? new Intl.NumberFormat().format(data.videoEncoderLimit)
-                  : t("No limit")}
+                {automaticEncoderLimitText(data) ??
+                  (data.videoEncoderLimit > 0
+                    ? new Intl.NumberFormat().format(data.videoEncoderLimit)
+                    : t("No limit"))}
+                {data.videoEncoderLimitAutomatic && !data.videoEncoderLimitMeasured ? (
+                  <span className="block text-xs text-fg-muted">
+                    {t("Using the default limit.")}
+                  </span>
+                ) : null}
               </HardwareField>
             ) : null}
           </dl>
@@ -507,7 +580,7 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
                     data.enhancement.active > 0
                       ? tn(data.enhancement.active, "{count} active", "{count} active")
                       : data.enhancement.available
-                        ? t("Detected · idle")
+                        ? t("Ready")
                         : data.enhancement.setupState === "off"
                           ? t("Off")
                           : data.enhancement.setupState === "installing"
@@ -518,8 +591,10 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
                 })}
               </p>
               <p className="mt-1 text-xs text-fg-muted">
-                {data.enhancement.reason ||
-                  t("Detected support is verified when an eligible stream starts.")}
+                {data.enhancement.available
+                  ? t("RTX Video can be used for supported videos.")
+                  : data.enhancement.reason ||
+                    t("Detected support is verified when an eligible stream starts.")}
                 {data.enhancement.version ? ` · ${data.enhancement.version}` : ""}
               </p>
             </div>

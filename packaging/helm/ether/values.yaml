@@ -1,7 +1,8 @@
 # Runtime image must implement ETHER_DEPLOYMENT_FILE and the four probe routes.
 image:
   repository: ghcr.io/braedonsaunders/ether
-  tag: "0.3.5"
+  # Empty: the version in Chart.yaml.
+  tag: ""
   digest: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
@@ -43,7 +44,7 @@ pools:
     bootstrap: false
     # Full and server pods build the catalogue long-tail index daily: about
     # 250-300 MiB of live heap above the app's own. At 1Gi it completed beside
-    # 600 MiB of other heap with the chart's GOMEMLIMIT (OOM-killed beside
+    # 600 MiB of other heap with a Go memory limit (OOM-killed beside
     # 500 MiB without it); 2Gi matches full and leaves headroom.
     resources:
       requests: {cpu: 250m, memory: 512Mi}

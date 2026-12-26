@@ -15,7 +15,7 @@ import (
 )
 
 func init() {
-	store.RegisterAfter("xtream_connections", "sessions")
+	store.RegisterAfter("xtream_connections", "sessions", "auth")
 	store.Register("xtream_connections", 1, `CREATE TABLE sessions_xtream_connections (
  grant_reference TEXT PRIMARY KEY,
  viewer_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
@@ -120,6 +120,13 @@ func xtreamBinding(r *http.Request, target string) (string, string, error) {
 	return lazyHash(peer), lazyHash(peer + "/" + target), nil
 }
 
+// DefersAppConnectionAdmission lets the playback redirect defer admission
+// until its stateless link is followed. Direct archive delivery still admits
+// at the authenticated route.
+func (s *lazyStreams) DefersAppConnectionAdmission() bool {
+	return s.protocol == "xtream" && s.statelessLinks
+}
+
 // PrepareAppConnection preserves multi-view below the cap. At the cap a new
 // primary request switches the oldest stream on this same login and peer.
 func (s *lazyStreams) PrepareAppConnection(r *http.Request, credential string, req frontend.PlanRequest) error {
@@ -127,11 +134,15 @@ func (s *lazyStreams) PrepareAppConnection(r *http.Request, credential string, r
 	if err != nil {
 		return err
 	}
-	peer, target, err := xtreamBinding(r, fmt.Sprint(req.Item)+"/"+req.Channel)
+	return s.prepareXtreamConnection(r, ref, v.ID, fmt.Sprint(req.Item)+"/"+req.Channel, req.Device.ID)
+}
+
+func (s *lazyStreams) prepareXtreamConnection(r *http.Request, ref string, viewer int64, target, device string) error {
+	peer, target, err := xtreamBinding(r, target)
 	if err != nil {
 		return err
 	}
-	return s.admitXtream(r.Context(), ref, v.ID, peer, target, req.Device.ID, xtreamConnectionTTL, true)
+	return s.admitXtream(r.Context(), ref, viewer, peer, target, device, xtreamConnectionTTL, true)
 }
 
 func (s *lazyStreams) RenewAppConnection(r *http.Request, credential string, req frontend.PlanRequest) (context.Context, func(), error) {

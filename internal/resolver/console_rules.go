@@ -9,13 +9,14 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasename"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // previewRules evaluates a draft without saving, health checks, pins or
 // availability writes. Real searches use the existing bounded search cache;
-// pasted filenames test the preference rules only (no invented title facts).
+// pasted names check for executables and evaluate preference rules without catalogue facts.
 func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Profile core.QualityProfile `json:"profile"`
@@ -112,6 +113,10 @@ func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 			defer hot.Close()
 		}
 		for _, rel := range results {
+			if releasename.IsExecutable(rel.Name) {
+				out = append(out, ConsoleRelease{Release: browserRelease(rel), Rejected: true, Reason: core.ReasonNotMediaFile})
+				continue
+			}
 			pctx := releasepolicy.Context{}
 			if hot != nil {
 				pctx.ExternalMatch = func(r core.Release, c core.ReleaseCondition) (bool, bool) {
@@ -135,6 +140,9 @@ func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 		sort.SliceStable(out, func(i, j int) bool {
 			if out[i].Rejected != out[j].Rejected {
 				return !out[i].Rejected
+			}
+			if out[i].Preferences == nil || out[j].Preferences == nil {
+				return out[i].Preferences != nil
 			}
 			a, b := *out[i].Preferences, *out[j].Preferences
 			if a.Fallback != b.Fallback {

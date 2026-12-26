@@ -2,8 +2,11 @@ package collections
 
 import (
 	"context"
+	"fmt"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -28,20 +31,6 @@ func (s *Service) promoteMembers(ctx context.Context, keys []core.RatingKey) {
 	if p != nil {
 		if err := p.PromoteTitles(ctx, catKeys); err != nil {
 			s.log.Debug("collections: promote members", "err", err)
-			return
-		}
-	}
-	if snap := s.idx.current(); snap != nil {
-		var missing []core.RatingKey
-		for _, k := range catKeys {
-			if snap.entries[k] == nil {
-				missing = append(missing, k)
-			}
-		}
-		if len(missing) > 0 {
-			if ts, err := s.mirror.Titles(ctx, missing); err == nil && len(ts) > 0 {
-				s.idx.add(ts, s.now())
-			}
 		}
 	}
 }
@@ -134,18 +123,6 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 				}
 			}
 			s.promoteMembers(ctx, fetchedKeys)
-			var released []core.Title
-			now := s.now()
-			for _, t := range fetched {
-				if t.IsReleased(now) {
-					released = append(released, t)
-				}
-			}
-			if len(released) > 0 {
-				if titles, err := s.mirror.Titles(ctx, fetchedKeys); err == nil {
-					s.idx.add(titles, now)
-				}
-			}
 		}
 	}
 	if complete && ctx.Err() == nil {
@@ -153,57 +130,84 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 	}
 }
 
-// snapshotForServe returns an index snapshot covering keys without blocking
-// built-collection serving on a full-catalogue index rebuild. When the
-// background index is still building (or lacks non-browsable/upcoming/plugin
-// members), only the collection's own missing keys are hydrated by primary key.
+// servedEntries are the native titles one read request has hydrated for
+// serving. A Home places many collections and proves its rows several times;
+// each title's stored facts are read once for all of them.
+type servedEntries struct {
+	mu sync.Mutex
+	m  map[core.RatingKey]*entry
+}
+
+func (s *Service) servedEntries(ctx context.Context, includeFuture bool) *servedEntries {
+	if !reqmemo.Active(ctx) {
+		return nil
+	}
+	shared, err := reqmemo.Do(ctx, fmt.Sprintf("collections:served-entries:%p:%t", s, includeFuture), func() (*servedEntries, error) {
+		return &servedEntries{m: make(map[core.RatingKey]*entry)}, nil
+	})
+	if err != nil {
+		return nil
+	}
+	return shared
+}
+
+// take adds the entries already read to snap and returns the keys left to
+// read. A plugin's title can depend on the viewer asking, and a title that
+// was missing may since have arrived, so both are always read.
+func (r *servedEntries) take(keys []core.RatingKey, snap *snapshot) []core.RatingKey {
+	if r == nil {
+		return keys
+	}
+	var missing []core.RatingKey
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, key := range keys {
+		if e := r.m[key]; e != nil {
+			snap.entries[key] = e
+		} else {
+			missing = append(missing, key)
+		}
+	}
+	return missing
+}
+
+func (r *servedEntries) add(entries map[core.RatingKey]*entry) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, e := range entries {
+		if !key.IsPluginKey() {
+			r.m[key] = e
+		}
+	}
+}
+
+// snapshotForServe returns the entries serving a built collection reads:
+// its own keys, hydrated by primary key. It never reads the catalogue
+// beyond them. The entries are the same for every viewer; the caller applies
+// the viewer's rules to them.
 func (s *Service) snapshotForServe(ctx context.Context, keys []core.RatingKey, includeFuture bool) (*snapshot, error) {
-	var snap *snapshot
-	if s.idx.checkTTL <= 0 && s.idx.current() != nil {
-		var err error
-		snap, err = s.idx.get(ctx)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		snap = s.idx.ready()
-	}
-	if snap == nil {
-		snap = &snapshot{entries: map[core.RatingKey]*entry{}}
-	}
-	missing := keys
-	if !includeFuture {
-		missing = nil
-		for _, k := range keys {
-			if snap.entries[k] == nil {
-				missing = append(missing, k)
-			}
-		}
-	}
-	if len(missing) == 0 {
+	snap := &snapshot{entries: make(map[core.RatingKey]*entry, len(keys))}
+	shared := s.servedEntries(ctx, includeFuture)
+	keys = shared.take(keys, snap)
+	if len(keys) == 0 {
 		return snap, nil
 	}
-	titles, err := s.serveMemberTitles(ctx, missing, includeFuture)
+	titles, err := s.serveMemberTitles(ctx, keys, includeFuture)
 	if err != nil {
 		return nil, err
 	}
-	if len(titles) == 0 {
-		return snap, nil
-	}
 	in := newInterner()
-	// Serving consults entries for the requested members only. Overlay the
-	// hydrated facts on that subset without copying the catalogue index.
-	out := &snapshot{entries: make(map[core.RatingKey]*entry, len(keys))}
-	for _, key := range keys {
-		if e := snap.entries[key]; e != nil {
-			out.entries[key] = e
-		}
-	}
 	now := s.now()
+	read := make(map[core.RatingKey]*entry, len(titles))
 	for _, t := range titles {
-		out.entries[t.Key] = entryFromTitle(t, in, now)
+		e := entryFromTitle(t, in, now)
+		snap.entries[t.Key], read[t.Key] = e, e
 	}
-	return out, nil
+	shared.add(read)
+	return snap, nil
 }
 
 func init() {

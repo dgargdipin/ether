@@ -59,6 +59,20 @@ func (p *Playlists) project(ctx context.Context, uid int64, pl *core.Playlist) (
 }
 func (p *Playlists) List(ctx context.Context, uid int64) ([]core.Playlist, error) {
 	items, err := p.Base.List(ctx, uid)
+	return p.projectList(ctx, uid, items, err)
+}
+
+func (p *Playlists) ListTitleMembership(ctx context.Context, uid int64, title core.RatingKey) ([]core.Playlist, error) {
+	if base, ok := p.Base.(interface {
+		ListTitleMembership(context.Context, int64, core.RatingKey) ([]core.Playlist, error)
+	}); ok {
+		items, err := base.ListTitleMembership(ctx, uid, title)
+		return p.projectList(ctx, uid, items, err)
+	}
+	return p.List(ctx, uid)
+}
+
+func (p *Playlists) projectList(ctx context.Context, uid int64, items []core.Playlist, err error) ([]core.Playlist, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -568,6 +582,9 @@ func (p *Playlists) MutatePlaylist(ctx context.Context, uid int64, key core.Rati
 	}
 	if err != nil {
 		return nil, 0, err
+	}
+	if edit.SkipSnapshot {
+		return nil, len(changed), nil
 	}
 	pl, err := p.project(ctx, uid, fav)
 	return pl, len(changed), err

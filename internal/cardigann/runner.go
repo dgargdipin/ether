@@ -92,6 +92,7 @@ func newRunner(def *Definition, o runnerOptions) (*Runner, error) {
 	}
 	r.http = newHTTPSession(def, site, o.HTTPClient, o.FlareURL, o.Logger)
 	r.http.hosts = o.HostLimiter
+	r.http.jar.session = r.session
 	return r, nil
 }
 

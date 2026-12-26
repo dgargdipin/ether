@@ -1,11 +1,13 @@
 package vela
 
 import (
+	"maps"
 	"net/http"
 	"net/url"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 func (i *instance) openCollectionCard(w http.ResponseWriter, r *http.Request) {
@@ -26,7 +28,16 @@ func (i *instance) openCollectionCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	size := limit(r)
-	cursor, err := i.readLiveCursor(r, scope, hashJSON([]any{"collection", k, size, i.bootstrapFreshness()}))
+	sorted, supportsSort := i.host.Experience.(frontend.SortedCollectionCardReader)
+	values := r.URL.Query()
+	options := collectionBrowseOptions(libraryWire(frontend.View{})["browse"].(object))
+	sort, direction, valid := requestedBrowseSort(values, options["sorts"].([]object), "server", "asc")
+	explicit := values.Has("sort") || values.Has("direction")
+	if !valid || len(values["sort"]) > 1 || len(values["direction"]) > 1 || explicit && !supportsSort {
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
+	cursor, err := i.readLiveCursor(r, scope, hashJSON([]any{"collection", k, size, i.bootstrapFreshness(), sort, direction}))
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -35,7 +46,16 @@ func (i *instance) openCollectionCard(w http.ResponseWriter, r *http.Request) {
 	if cursor.Offset > 0 {
 		after = cursor.MemberAfter
 	}
-	page, err := source.OpenCollectionCard(r.Context(), viewer, k, after, cursor.Offset, size)
+	var page frontend.CollectionCardPage
+	if sort == "server" && direction == "asc" {
+		page, err = source.OpenCollectionCard(r.Context(), viewer, k, after, cursor.Offset, size)
+	} else {
+		q := frontend.ItemQuery{Offset: cursor.Offset, Limit: size, Desc: direction == "desc"}
+		if sort != "server" {
+			q.Sort = frontend.SortOrder(sort)
+		}
+		page, err = sorted.OpenSortedCollectionCard(r.Context(), viewer, k, q)
+	}
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -63,6 +83,9 @@ func (i *instance) openCollectionCard(w http.ResponseWriter, r *http.Request) {
 		items = append(items, object{"id": title["id"], "kind": "title", "title": title, "receiptToken": ""})
 	}
 	out := object{"collection": collection, "items": items, "continuation": "exhausted"}
+	if supportsSort && cursor.Offset == 0 {
+		out["browse"] = options
+	}
 	if page.More {
 		cursor.MemberAfter = page.Next
 		next, err := i.nextLiveCursor(cursor, cursor.Offset+page.Consumed, revision)
@@ -116,17 +139,45 @@ func (i *instance) openCollectionLayout(w http.ResponseWriter, r *http.Request) 
 		if row.Hidden || len(row.Items) == 0 {
 			continue
 		}
+		var wideArt map[frontend.RatingKey][]object
+		if row.Present.Layout == frontend.RowStyleWide && !row.Present.CleanBackdrop && !row.Present.Numbered && i.host.ImageGrants != nil {
+			if art, err := i.titleArtworkBatch(withWideCardArtwork(r, true), viewer, token, row.Items); err == nil {
+				wideArt = art
+			}
+		}
 		items := make([]object, 0, len(row.Items))
 		for _, t := range row.Items {
 			title := wire[index[t.Key]]
+			if art := wideArt[t.Key]; len(art) > 0 {
+				cloned := maps.Clone(title)
+				cloned["artwork"] = art
+				title = cloned
+			} else if row.Present.Numbered {
+				title = maps.Clone(title)
+				versionRankedCardArtwork(title)
+			}
 			items = append(items, object{"id": title["id"], "kind": "title", "title": title, "receiptToken": ""})
+		}
+		if row.Hub.TitleMessage != nil {
+			row.Title = row.Hub.TitleMessage.Render(rowtext.Locale(requestDevice(r).Language), row.Title)
 		}
 		rows = append(rows, layoutRowWire(row, items))
 	}
 	id := ids.RatingKeyGUID(k)
+	collection := object{"id": id, "kind": "collection", "name": page.Collection.Title, "summary": page.Collection.Summary}
+	if k.IsHomeNetwork() || page.Collection.BrandColor != "" || page.Collection.LogoIsWordmark {
+		ctx := frontend.WithCollectionCardArtwork(r.Context())
+		cols, err := i.collectionsWire(r.WithContext(ctx), viewer, token, []frontend.Collection{page.Collection})
+		if err != nil {
+			fail(w, err, r)
+			return
+		}
+		collection["artwork"] = cols[0]["artwork"]
+		setNetworkCardBrand(collection, page.Collection.BrandColor, page.Collection.LogoIsWordmark)
+	}
 	varyLanguage(w)
 	cache(w, r, object{
-		"collection": object{"id": id, "kind": "collection", "name": page.Collection.Title, "summary": page.Collection.Summary},
+		"collection": collection,
 		"rows":       rows,
 		"seeAll":     object{"href": "/vela/v0/collections/" + url.PathEscape(id)},
 	})

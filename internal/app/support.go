@@ -2,6 +2,7 @@ package app
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -16,31 +17,46 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
+	"github.com/braedonsaunders/ether/internal/fanart"
+	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/livestat"
 	"github.com/braedonsaunders/ether/internal/logfile"
+	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/speedtest"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 	"github.com/braedonsaunders/ether/internal/updater"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 func (a *App) supportDeps() diagnostics.Deps {
 	started := time.Now()
 	container := containerHint()
 	return diagnostics.Deps{
-		Now:         parityClock(),
-		Version:     a.opts.Version,
-		Commit:      updater.Commit,
-		BuildDate:   updater.Date,
-		Platform:    runtime.GOOS + "/" + runtime.GOARCH,
-		Container:   container,
-		InstallType: supportInstallType(container),
-		Uptime:      func() time.Duration { return time.Since(started) },
-		Secrets:     func() []string { return supportSecrets(a.cfg.Read()) },
-		Settings:    func() (diagnostics.Settings, error) { return a.supportSettings(a.cfg.Read()), nil },
-		Sessions:    a.supportSessions,
-		Hardware:    a.supportHardware,
-		Storage:     a.supportStorage,
+		ClientSourceNames: a.clientDiagnosticSourceNames,
+		CheckClientRate:   a.checkClientDiagnosticRate,
+		SaveClientCapture: a.saveClientDiagnostic,
+		LoadClientCapture: a.loadClientDiagnostic,
+		LoadClientArchive: a.loadClientDiagnosticArchive,
+		ClientReceived:    a.logClientDiagnostic,
+
+		Now:                   parityClock(),
+		Version:               a.opts.Version,
+		Commit:                updater.Commit,
+		CommitDate:            updater.Date,
+		Platform:              runtime.GOOS + "/" + runtime.GOARCH,
+		Container:             container,
+		InstallType:           supportInstallType(container),
+		Uptime:                func() time.Duration { return time.Since(started) },
+		Resources:             a.supportResources,
+		Secrets:               func() []string { return supportSecrets(a.cfg.Read()) },
+		Settings:              func() (diagnostics.Settings, error) { return a.supportSettings(a.cfg.Read()), nil },
+		Sessions:              a.supportSessions,
+		RecentPlaybackDevices: a.supportPlaybackDevices,
+		Hardware:              a.supportHardware,
+		Storage:               a.supportStorage,
 		Connectivity: func() (diagnostics.ConnectivityFact, error) {
 			fact := supportConnectivity(a.cfg.Read())
 			if a.registrar != nil {
@@ -68,6 +84,95 @@ func (a *App) supportDeps() diagnostics.Deps {
 	}
 }
 
+func (a *App) supportResources() diagnostics.ResourceFacts {
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	fact := diagnostics.ResourceFacts{
+		HeapAllocBytes:        mem.HeapAlloc,
+		HeapInUseBytes:        mem.HeapInuse,
+		HeapIdleRetainedBytes: mem.HeapIdle - mem.HeapReleased,
+		GoMemoryLimitBytes:    hoststat.MemoryTargetBytes(),
+	}
+	if self, err := process.NewProcess(int32(os.Getpid())); err == nil {
+		if info, err := self.MemoryInfo(); err == nil && info != nil {
+			fact.ProcessRSSBytes = &info.RSS
+		}
+	}
+	if a.memoryCache != nil {
+		cache := a.memoryCache.Stats()
+		fact.MemoryCacheBudgetBytes = &cache.RequestedBytes
+		fact.MemoryCacheLimitBytes = &cache.LimitBytes
+		fact.MemoryCacheUsedBytes = &cache.UsedBytes
+	}
+	if a.engine != nil {
+		cache := a.engine.Stats()
+		fact.DecodedSegmentBytes = &cache.HotBytes
+	}
+	if a.cache != nil && !a.cache.Shared() {
+		used, budget := a.cache.Usage()
+		fact.LocalDiskCacheUsedBytes, fact.LocalDiskCacheBudgetBytes = &used, &budget
+	}
+	if a.users != nil {
+		if viewers, err := a.users.Users(context.Background()); err == nil {
+			active := len(viewers)
+			fact.ActiveViewers = &active
+		}
+	}
+	return fact
+}
+
+func (a *App) supportPlaybackDevices(ctx context.Context, since time.Time, limit int) ([]diagnostics.Event, error) {
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT d.client_identifier, d.name, d.platform, d.app_version, d.last_seen,
+		       p.user_id, p.product, p.model, p.device_match
+		FROM (
+		    SELECT client_identifier, name, platform, app_version, last_seen, latest_play_id
+		    FROM stats_device_registry
+		    WHERE last_seen>? AND client_identifier<>''
+		    ORDER BY last_seen DESC, id DESC LIMIT ?
+		) d JOIN stats_plays p ON p.id=d.latest_play_id`, since.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]diagnostics.Event, 0, limit)
+	for rows.Next() {
+		e := diagnostics.Event{Kind: diagnostics.KindDevice}
+		var seen int64
+		var device string
+		if err := rows.Scan(&e.DeviceKey, &e.DeviceName, &e.Platform, &e.AppVersion, &seen,
+			&e.ViewerID, &e.Product, &e.Model, &device); err != nil {
+			return nil, err
+		}
+		e.Time = time.Unix(seen, 0).UTC()
+		e.DeviceName = cmp.Or(e.DeviceName, device)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (a *App) observeSupportPlayback(ev playback.Event) {
+	p := ev.Session
+	if a.support == nil || p == nil || p.Client.Protocol != "vela" || p.Client.NoPlaybackTelemetry || p.UserID == 0 {
+		return
+	}
+	kind := diagnostics.KindDevice
+	switch ev.Kind {
+	case "start":
+		kind = diagnostics.KindSourceChosen
+	case "stop":
+		// Keep a device whose playback outlasted the recent-device window.
+	default:
+		return
+	}
+	a.support.Observe(diagnostics.Event{
+		Time: ev.At, Kind: kind, Protocol: "vela", ViewerID: p.UserID, SessionKey: p.ID,
+		DeviceKey: cmp.Or(p.Client.ClientID, p.ClientID), DeviceName: cmp.Or(p.Client.DeviceName, p.Client.Device),
+		Product: p.Client.Product, Platform: p.Client.Platform, AppVersion: p.Client.Version,
+		Model: p.Client.Model, Decision: string(p.Decision), Title: p.TitleName, Username: p.Username,
+	})
+}
+
 func supportSecrets(cfg config.Config) []string {
 	out := config.ProtectedValues(cfg)
 	for _, variable := range []string{"ETHER_DATABASE_URL", config.PlexClaimEnv} {
@@ -75,7 +180,7 @@ func supportSecrets(cfg config.Config) []string {
 			out = append(out, v)
 		}
 	}
-	for _, key := range []string{tmdb.EnvKey(), tvdb.EnvKey(), tmdb.EnvDefaultKey(), tvdb.EnvDefaultKey()} {
+	for _, key := range []string{tmdb.EnvKey(), tvdb.EnvKey(), fanart.EnvKey(), tmdb.EnvDefaultKey(), tvdb.EnvDefaultKey(), strings.TrimSpace(tmdb.BundledKey), strings.TrimSpace(tvdb.BundledKey)} {
 		if key != "" {
 			out = append(out, key)
 		}
@@ -108,6 +213,11 @@ func (a *App) supportSettings(cfg config.Config) diagnostics.Settings {
 		ShowUpcomingEpisodes:  cfg.Catalog.ShowUpcomingEpisodes,
 		ShowUpcomingMovies:    cfg.Catalog.ShowUpcomingMovies,
 		VisibilityDefault:     "show",
+	}
+	if a.transcoder != nil {
+		limit := a.transcoder.EncoderLimitStatus()
+		out.EffectiveMaxTranscodes = &limit.Effective
+		out.AutomaticLimitMeasured = limit.Measured
 	}
 	pol := a.loadLibraryPolicies(context.Background())
 	if pol.MovieDefault == "hide" && pol.ShowDefault == "hide" {
@@ -200,15 +310,17 @@ func (a *App) supportStorage() (diagnostics.StorageFact, error) {
 			fact.CacheFreeKnown = true
 		}
 	}
-	if info, err := os.Stat(filepath.Join(a.opts.DataDir, "ether.db")); err == nil {
+	if info, err := livestat.Stat(filepath.Join(a.opts.DataDir, "ether.db")); err == nil {
 		fact.DatabaseBytes = info.Size()
 		fact.DatabaseKnown = true
 	}
-	if info, err := os.Stat(filepath.Join(a.opts.DataDir, "ether.db-wal")); err == nil {
-		fact.WALBytes = info.Size()
-		fact.WALKnown = true
-	} else if fact.DatabaseKnown && errors.Is(err, os.ErrNotExist) {
-		fact.WALKnown = true
+	// The WAL that SQLite writes, named by the connection. One that is
+	// there and cannot be measured is unknown, never 0 bytes.
+	if a.db != nil && store.DialectOf(a.db) == store.SQLite {
+		if size, err := store.WALSize(context.Background(), a.db); err == nil {
+			fact.WALBytes = size
+			fact.WALKnown = true
+		}
 	}
 	if free, err := admin.DiskFree(a.opts.DataDir); err == nil {
 		fact.DiskFreeBytes = free
@@ -247,6 +359,7 @@ func (a *App) supportLogs(q diagnostics.LogQuery) ([]diagnostics.LogRecord, bool
 			add(diagnostics.LogRecord{Time: e.Time, Level: e.Level, Message: e.Message, Attrs: e.Attrs})
 		}
 	}
+	logfile.Flush()
 	path := filepath.Join(a.opts.DataDir, "logs", logfile.MainLogName)
 	f, err := os.Open(path)
 	if err != nil {

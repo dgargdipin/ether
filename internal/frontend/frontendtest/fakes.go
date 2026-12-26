@@ -444,7 +444,7 @@ func (f Experience) PlaylistsSource() core.Playlists         { return nil }
 func (f Experience) RecommenderSource() core.Recommender     { return nil }
 func (f Experience) VibeSearchSource() frontend.VibeSearcher { return nil }
 func (f Experience) SearchSources() frontend.SearchSources   { return frontend.SearchSources{} }
-func (f Experience) FavoriteShowsFunc() func(context.Context, *core.User) (map[core.RatingKey]bool, error) {
+func (f Experience) FavoriteShowsForFunc() func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) {
 	return nil
 }
 func (f Experience) FilterAvailableFunc() func(context.Context, []core.Title) []core.Title {

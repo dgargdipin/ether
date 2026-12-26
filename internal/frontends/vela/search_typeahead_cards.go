@@ -94,6 +94,7 @@ func (i *instance) typeAheadCards(r *http.Request, v *frontend.Viewer, token str
 	}
 	names := i.resolveShowNames(r, v, titles, showKeys)
 	regions := i.preferredRatingRegions(r)
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, i.serverNow()))
 	for _, title := range titles {
 		showKey := showKeys[title.Key]
 		if name := names[showKey]; name != "" && videoShowName(title) == "" {

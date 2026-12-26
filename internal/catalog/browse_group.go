@@ -1,27 +1,28 @@
 package catalog
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-func (c *Catalog) compileBrowseGroup(g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType) (string, []any, error) {
-	return c.compileBrowseGroupForRow(g, alias, kind, rootType, false)
+func (c *Catalog) compileBrowseGroup(ctx context.Context, g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType) (string, []any, error) {
+	return c.compileBrowseGroupForRow(ctx, g, alias, kind, rootType, false)
 }
 
-func (c *Catalog) compileBrowseGroupForRow(g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType, typed bool) (string, []any, error) {
+func (c *Catalog) compileBrowseGroupForRow(ctx context.Context, g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType, typed bool) (string, []any, error) {
 	if g.MatchNone {
 		return "1=0", nil, nil
 	}
 	if g.Scope != "" {
-		return c.compileScopedBrowseGroup(g, alias, kind, rootType)
+		return c.compileScopedBrowseGroup(ctx, g, alias, kind, rootType)
 	}
 	if g.ParentOnly && kind != 0 {
 		copy := *g
 		copy.ParentOnly = false
-		return c.compileBrowseGroup(&copy, "t", 0, core.TypeShow)
+		return c.compileBrowseGroup(ctx, &copy, "t", 0, core.TypeShow)
 	}
 	if g.OnWatchlist != nil || g.Watchlist != nil || g.Favorite != nil || g.StateField != "" ||
 		g.Watched != nil || g.Unwatched != nil || g.InProgress != nil || g.History != nil ||
@@ -240,18 +241,18 @@ func (c *Catalog) compileBrowseGroupForRow(g *core.FilterGroup, alias string, ki
 	if g.Filter != nil {
 		f := *g.Filter
 		if kind == 0 {
-			return c.browseWhere(f)
+			return c.browseWhere(ctx, f)
 		}
 		if typed {
 			nested := f.Group
 			f.Group = nil
-			sql, args, err := c.browseWhereMode(f, true)
+			sql, args, err := c.browseWhereMode(ctx, f, true)
 			if err != nil {
 				return "", nil, err
 			}
 			sql = "EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=" + alias + ".key AND " + sql + ")"
 			if nested != nil {
-				clause, values, err := c.compileBrowseGroupForRow(nested, alias, kind, rootType, true)
+				clause, values, err := c.compileBrowseGroupForRow(ctx, nested, alias, kind, rootType, true)
 				if err != nil {
 					return "", nil, err
 				}
@@ -261,17 +262,17 @@ func (c *Catalog) compileBrowseGroupForRow(g *core.FilterGroup, alias string, ki
 			return sql, args, nil
 		}
 		show, excluded := splitStoredFilter(f, kind)
-		sql, args, err := c.browseWhere(show)
+		sql, args, err := c.browseWhere(ctx, show)
 		if err != nil {
 			return "", nil, err
 		}
-		child, vals := c.childFilterConds(alias, f, excluded)
+		child, vals := c.childFilterConds(ctx, alias, f, excluded)
 		if len(child) > 0 {
 			sql += " AND " + strings.Join(child, " AND ")
 			args = append(args, vals...)
 		}
 		if f.Group != nil {
-			nested, values, err := c.compileBrowseGroup(f.Group, alias, kind, rootType)
+			nested, values, err := c.compileBrowseGroup(ctx, f.Group, alias, kind, rootType)
 			if err != nil {
 				return "", nil, err
 			}
@@ -286,7 +287,7 @@ func (c *Catalog) compileBrowseGroupForRow(g *core.FilterGroup, alias string, ki
 	parts := make([]string, 0, len(g.Children))
 	var args []any
 	for i := range g.Children {
-		sql, vals, err := c.compileBrowseGroupForRow(&g.Children[i], alias, kind, rootType, typed)
+		sql, vals, err := c.compileBrowseGroupForRow(ctx, &g.Children[i], alias, kind, rootType, typed)
 		if err != nil {
 			return "", nil, err
 		}
@@ -305,7 +306,7 @@ func (c *Catalog) compileBrowseGroupForRow(g *core.FilterGroup, alias string, ki
 
 // compileScopedBrowseGroup applies the entire subtree to the same hierarchy
 // row. The child lookup follows the catalog's show_key and season indexes.
-func (c *Catalog) compileScopedBrowseGroup(g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType) (string, []any, error) {
+func (c *Catalog) compileScopedBrowseGroup(ctx context.Context, g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType) (string, []any, error) {
 	scope := g.Scope
 	leaf := *g
 	leaf.Scope = ""
@@ -317,10 +318,10 @@ func (c *Catalog) compileScopedBrowseGroup(g *core.FilterGroup, alias string, ki
 		result = core.TypeEpisode
 	}
 	if scope == result {
-		return c.compileBrowseGroupForRow(&leaf, alias, kind, rootType, true)
+		return c.compileBrowseGroupForRow(ctx, &leaf, alias, kind, rootType, true)
 	}
 	if scope == core.TypeShow && kind != 0 {
-		return c.compileBrowseGroup(&leaf, "t", 0, core.TypeShow)
+		return c.compileBrowseGroup(ctx, &leaf, "t", 0, core.TypeShow)
 	}
 	if (result == core.TypeMovie || scope == core.TypeMovie) || (kind == 0 && result != core.TypeShow) {
 		return "1=0", nil, nil
@@ -342,7 +343,7 @@ func (c *Catalog) compileScopedBrowseGroup(g *core.FilterGroup, alias string, ki
 	if childKind == core.KindSeason {
 		availability = "((" + availability + ") OR " + child + ".season=0)"
 	}
-	predicate, args, err := c.compileBrowseGroupForRow(&leaf, child, childKind, core.TypeShow, true)
+	predicate, args, err := c.compileBrowseGroupForRow(ctx, &leaf, child, childKind, core.TypeShow, true)
 	if err != nil {
 		return "", nil, err
 	}

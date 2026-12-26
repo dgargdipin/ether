@@ -47,7 +47,7 @@ func TestServerRoleConstructionBoundary(t *testing.T) {
 	if response.Code != 200 {
 		t.Fatalf("owner console bootstrap unavailable: %d", response.Code)
 	}
-	if sessions := (ownerPlayback{Playback: a.playback, app: a}).Sessions(); len(sessions) != 0 {
+	if sessions := (ownerPlayback{Playback: a.playback, app: a}).Sessions(context.Background()); len(sessions) != 0 {
 		t.Fatal("unexpected fresh server sessions")
 	}
 	_ = a.overlayFacts(context.Background(), &core.User{ID: 1}, &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie}, false, true)

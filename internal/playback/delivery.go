@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -25,6 +26,29 @@ type redirectAttempt struct {
 	position  time.Duration
 	confirmed bool
 	relay     bool
+}
+
+// delivered reports whether the player is, or was, reading the source directly.
+// A redirect abandoned before playback advanced proves nothing: the relay that
+// replaces it counts its own bytes.
+func (a redirectAttempt) delivered() bool {
+	return a.host != "" && (a.confirmed || !a.relay)
+}
+
+func (a redirectAttempt) pending() bool {
+	return a.host != "" && !a.confirmed && !a.relay
+}
+
+func (m *Manager) relayOriginal(s *session) {
+	s.mu.Lock()
+	pending := s.redirect.pending()
+	if pending {
+		s.redirect.relay = true
+	}
+	s.mu.Unlock()
+	if pending {
+		m.reg.poke()
+	}
 }
 
 type redirectHost struct {
@@ -69,18 +93,23 @@ func (m *Manager) DirectDelivery(sessionID string) (core.DirectSourceLink, bool)
 
 // MediaRedirect is called only after admission for an original-file request.
 // Preview is for the Plex authorization hop and does not spend an attempt.
-func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview bool, byteRange string) (core.DirectSourceLink, bool) {
+func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview bool, byteRange string) (_ core.DirectSourceLink, redirected bool) {
 	cfg := m.config()
 	s := m.lookup(id)
 	if s == nil {
 		return core.DirectSourceLink{}, false
 	}
+	defer func() {
+		if !preview && !redirected {
+			m.relayOriginal(s)
+		}
+	}()
 	if !cfg.Server.DirectMediaEnabled() {
 		m.NoteMediaRelay(id, "all apps are set to relay")
 		return core.DirectSourceLink{}, false
 	}
 	// A retry relays immediately, even if the offered URL has since expired.
-	if m.failRedirect(s, false, byteRange) {
+	if !preview && m.failRedirect(s, false, byteRange) {
 		return core.DirectSourceLink{}, false
 	}
 	g, ok := s.directDeliveryGeneration()
@@ -94,7 +123,11 @@ func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview 
 	}
 	link, ok := src.DirectURL()
 	if !ok || link.URL == "" {
-		m.NoteMediaRelay(id, "no direct link for this file")
+		reason := ""
+		if relay, ok := g.src.(interface{ MediaRelayReason() string }); ok {
+			reason = relay.MediaRelayReason()
+		}
+		m.NoteMediaRelay(id, cmp.Or(reason, "no direct link for this file"))
 		return core.DirectSourceLink{}, false
 	}
 
@@ -137,7 +170,7 @@ func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview 
 	}
 
 	now := m.now()
-	host := strings.ToLower(link.Edge)
+	host := strings.ToLower(cmp.Or(link.Edge, dest.Hostname()))
 	reason := "redirect mode"
 	m.deliveryMu.Lock()
 	status := m.deliveryHosts[host]
@@ -164,24 +197,24 @@ func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview 
 	}
 
 	s.mu.Lock()
-	if s.closed || s.cur != g || s.cur != s.virtualGen || s.originalRevision != "" || s.requiresRemux || s.redirect.relay ||
+	if s.closed || s.cur != g || s.cur != s.virtualGen || s.originalRevision != "" || s.requiresRemux || s.directBitrateRestart.Load() || s.redirect.relay ||
 		(s.decision != "" && s.decision != core.DecisionDirectPlay) {
 		s.mu.Unlock()
 		return core.DirectSourceLink{}, false
 	}
-	var retry bool
-	if !preview && s.redirect.host != "" && !s.redirect.confirmed && s.redirect.byteRange == byteRange {
-		retry = true
-	} else if !preview && s.redirect.host != host {
-		s.redirect = redirectAttempt{host: host, at: now, position: s.viewerPosition, byteRange: byteRange}
-	} else if !preview && !s.redirect.confirmed {
-		s.redirect.byteRange = byteRange
-	}
-	s.mu.Unlock()
-	if retry {
-		m.failRedirect(s, false, byteRange)
+	// A second request before the player advances is a fallback, even
+	// when it changes or omits Range. Only an identical retry quarantines the host.
+	if !preview && s.redirect.pending() {
+		s.mu.Unlock()
+		if !m.failRedirect(s, false, byteRange) {
+			m.noteMediaDelivery(s, "Relay: retry after direct URL delivery")
+		}
 		return core.DirectSourceLink{}, false
 	}
+	if !preview && s.redirect.host != host {
+		s.redirect = redirectAttempt{host: host, at: now, position: s.viewerPosition, byteRange: byteRange, confirmed: s.redirect.confirmed}
+	}
+	s.mu.Unlock()
 	if preview {
 		return link, true
 	}
@@ -197,6 +230,7 @@ func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview 
 			"delivery", "redirect", "reason", reason, "edge", host)
 	}
 	s.touchMedia(now)
+	m.reg.poke()
 	return link, true
 }
 
@@ -283,6 +317,7 @@ func (m *Manager) failRedirect(s *session, reported bool, byteRange string) bool
 	s.redirect.relay = true
 	directPlay := s.decision == "" || s.decision == core.DecisionDirectPlay
 	s.mu.Unlock()
+	m.reg.poke()
 	if reported || now.Sub(attempt.at) <= redirectStartup {
 		m.updateRedirectHost(attempt.host, redirectHost{failedUntil: now.Add(15 * time.Minute)}, now)
 	}
@@ -319,16 +354,43 @@ func (m *Manager) updateRedirectHost(host string, state redirectHost, now time.T
 	}
 }
 
-// Called with s.mu held, after the viewer's playback position advances.
-func (m *Manager) confirmRedirect(s *session, position time.Duration, state string, now time.Time) {
+// ConfirmMediaRedirect checks the current source before the frontend saves
+// the first advancing timeline report for a redirected play.
+func (m *Manager) ConfirmMediaRedirect(id string, position time.Duration, state string) bool {
+	s := m.lookup(id)
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	g := m.confirmRedirect(s, position, state, m.now())
+	delivered := !s.closed && s.exp.failure == "" && s.mediaDeliveredLocked()
+	s.mu.Unlock()
+	if g != nil {
+		m.recordDeliveredRelease(context.Background(), s, g)
+	}
+	return delivered
+}
+
+// Called with s.mu held for an authenticated playback report.
+func (m *Manager) confirmRedirect(s *session, position time.Duration, state string, now time.Time) *generation {
 	attempt := &s.redirect
-	if attempt.host == "" || attempt.relay || attempt.confirmed || state != "playing" || position <= attempt.position {
-		return
+	if s.closed || s.exp.failure != "" || !attempt.pending() || state != "playing" || position <= attempt.position {
+		return nil
 	}
 	attempt.confirmed = true
+	m.reg.poke()
 	m.updateRedirectHost(attempt.host, redirectHost{goodUntil: now.Add(time.Hour)}, now)
 	m.log.Info("debrid playback throughput", "session", s.id, "delivery", "redirect",
 		"edge", attempt.host, "playbackObservedMs", now.Sub(attempt.at).Milliseconds())
+	return s.cur
+}
+
+// observeRedirectPictureLocked uses the advancing report that confirmed the
+// redirect as first-picture evidence for clients without an explicit start.
+func (s *session) observeRedirectPictureLocked(now time.Time) {
+	if s.redirect.confirmed && s.exp.pictureAt.IsZero() && s.exp.failure == "" {
+		s.exp.pictureAt = now
+	}
 }
 
 // Add-on destinations are unsigned public media addresses. Reject every query
@@ -605,6 +667,6 @@ func decodeBase64Any(s string) (string, bool) {
 func (s *session) directDeliveryGeneration() (*generation, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cur, !s.closed && s.cur != nil && !s.requiresRemux && s.cur == s.virtualGen && s.originalRevision == "" &&
+	return s.cur, !s.closed && s.cur != nil && !s.requiresRemux && !s.directBitrateRestart.Load() && s.cur == s.virtualGen && s.originalRevision == "" &&
 		(s.decision == "" || s.decision == core.DecisionDirectPlay)
 }

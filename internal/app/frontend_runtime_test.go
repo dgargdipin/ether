@@ -43,8 +43,11 @@ func TestPlexRegistryTogglePreservesHandler(t *testing.T) {
 	if got := call(a.Handler(), "/identity"); got.Code != http.StatusNotFound {
 		t.Fatal(got.Code)
 	}
-	if got := call(a.Handler(), "/ether/api/health"); got.Code != http.StatusOK {
-		t.Fatal("owner listener unavailable", got.Code)
+	// The owner API must still be routed. Health itself may report 503
+	// when the storage probe misses its one-second deadline on a busy
+	// runner, so check the route answered rather than the probe's verdict.
+	if got := call(a.Handler(), "/ether/api/health"); got.Code == http.StatusNotFound || !strings.Contains(got.Body.String(), `"version"`) {
+		t.Fatal("owner listener unavailable", got.Code, got.Body.String())
 	}
 	if err := a.frontends.control.Toggle(context.Background(), "plex", true); err != nil {
 		t.Fatal(err)

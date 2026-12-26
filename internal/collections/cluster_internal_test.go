@@ -8,10 +8,10 @@ import (
 )
 
 func bareService() *Service {
-	return &Service{idx: &index{checkedAt: time.Now()}, members: map[int64]*memberSet{}, personal: map[string]personalEntry{}}
+	return &Service{members: map[int64]*memberSet{}, personal: map[string]personalEntry{}}
 }
 
-// A collection edit or index change on one node reaches the other's caches.
+// A collection edit on one node reaches the other's caches.
 func TestCollectionChangesReachOtherNode(t *testing.T) {
 	a, b := bareService(), bareService()
 	hub := clusterbus.NewHub()
@@ -25,24 +25,20 @@ func TestCollectionChangesReachOtherNode(t *testing.T) {
 	b.mu.Unlock()
 
 	a.changed(5)
-	a.notify("index")
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		b.mu.Lock()
 		_, has5 := b.members[5]
 		_, has6 := b.members[6]
 		b.mu.Unlock()
-		b.idx.mu.RLock()
-		checked := b.idx.checkedAt
-		b.idx.mu.RUnlock()
-		if !has5 && checked.IsZero() {
+		if !has5 {
 			if !has6 {
 				t.Fatal("unrelated collection dropped")
 			}
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("has5=%v checked=%v", has5, checked)
+			t.Fatalf("has5=%v", has5)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

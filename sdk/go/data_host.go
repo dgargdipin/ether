@@ -124,8 +124,11 @@ type FetchCacheRequest struct {
 	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect,omitempty"`
 	LibraryKey            string            `json:"libraryKey"`
 	Name                  string            `json:"name"`
-	Resume                bool              `json:"resume,omitempty"`
-	Connections           int               `json:"connections,omitempty"`
+	// Member selects one stored or deflated file by its exact ZIP path.
+	// Use from a job, schedule or background call and omit Range and If-Range.
+	Member      string `json:"member,omitempty"`
+	Resume      bool   `json:"resume,omitempty"`
+	Connections int    `json:"connections,omitempty"`
 }
 type FetchCacheResult struct {
 	Blob   string `json:"blob"`

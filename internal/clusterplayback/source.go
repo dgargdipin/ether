@@ -102,6 +102,9 @@ func (r *Runtime) sourceOperation(ctx context.Context, peer nodewire.Identity, m
 			return deny()
 		}
 	}
+	if m.Op == "encoder-preempted" {
+		return r.handleEncoderPreempted(ctx, peer, m.Route)
+	}
 	if m.Op == "file-check" {
 		return r.checkSourceFile(ctx, peer, m.Prepare)
 	}
@@ -114,7 +117,7 @@ func (r *Runtime) sourceOperation(ctx context.Context, peer nodewire.Identity, m
 	if m.Op == "verify-reopen" {
 		return r.verifyReopen(ctx, peer, m)
 	}
-	if m.Op == "prepare-open" || m.Op == "prepare-hidden" || m.Op == "prepare-activity" {
+	if m.Op == "prepare-open" || m.Op == "prepare-hidden" || m.Op == "prepare-activity" || m.Op == "prepare-preroll" {
 		return r.sourceActivity(ctx, peer, m)
 	}
 	if m.Op == "operation-status" {

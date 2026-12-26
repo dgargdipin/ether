@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/support"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
@@ -20,8 +21,12 @@ var failureOpaque = regexp.MustCompile(`[A-Za-z0-9_+/=-]{32,}`)
 
 func logFailure(err error, requests ...*http.Request) {
 	route := "unmatched"
-	if len(requests) > 0 && requests[0] != nil && requests[0].Pattern != "" {
-		route = requests[0].Pattern // route template only: never a URL or query
+	var deviceKey string
+	if len(requests) > 0 && requests[0] != nil {
+		if requests[0].Pattern != "" {
+			route = requests[0].Pattern // route template only: never a URL or query
+		}
+		deviceKey = support.RequestDeviceKey(requests[0], "vela")
 	}
 	var chain []string
 	var walk func(error, int)
@@ -56,5 +61,5 @@ func logFailure(err error, requests ...*http.Request) {
 		}
 	}
 	walk(err, 0)
-	slog.Warn("Vela request failed", "route", route, "error_class", fmt.Sprintf("%T", err), "error_chain", chain)
+	slog.Warn("Vela request failed", "route", route, "device_key", deviceKey, "error_class", fmt.Sprintf("%T", err), "error_chain", chain)
 }

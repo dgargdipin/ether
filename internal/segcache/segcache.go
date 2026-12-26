@@ -98,7 +98,8 @@ type Cache struct {
 	parked             lruList  // entries found pinned/protected during eviction
 	parkDirty          bool     // protection may have shrunk; merge parked back into lru
 	pendingUnlinks     []*entry // entries dropped in Put awaiting background unlink
-	pendingUnlinkBytes int64    // bytes in pendingUnlinks not yet unlinked from disk
+	pendingUnlinkBytes int64    // queued unlinks counted by disk-floor admission
+	roomUnlinkBytes    int64    // all dropped bytes not yet confirmed gone from disk
 	floorEnabled       bool
 	floorOKSnap        bool
 	floorCapSnap       int64
@@ -136,12 +137,28 @@ type Cache struct {
 	expMu      sync.Mutex
 	expCond    *sync.Cond
 	expPending map[string][]byte
+	expActive  map[string][]byte // the batch being written; never changed
 	expWriting bool
+	expClosed  bool // Close ran: later metadata writes are dropped
 
-	evictMu sync.Mutex // serialises passes that free space; taken before floorMu
-	floorMu sync.Mutex // guards diskFn and floor; taken before mu
-	diskFn  DiskUsageFunc
-	floor   floorStat
+	evictMu       sync.Mutex // serialises passes that free space; taken before floorMu
+	floorMu       sync.Mutex // guards diskFn and floor; taken before mu
+	diskFn        DiskUsageFunc
+	fileDiskFn    DiskUsageFunc
+	floor         floorStat
+	measuredFloor diskLimit // last admission sample, a hint for playback planning
+
+	// AdmissibleRoom (room.go). room is published under mu from the figures
+	// it reads; fileAccounted (the whole-file bytes the last admission saw,
+	// with what it admitted), filesKnown (it is from the current file pool)
+	// and the two independent measurement failures are guarded by mu. A
+	// failure hides the room without changing UsageLimit.
+	room            atomic.Int64
+	playbackLimit   atomic.Int64 // UsageLimit snapshot for progress reports
+	fileAccounted   int64
+	filesKnown      bool
+	admissionFailed bool
+	floorFailed     bool
 
 	protMu     sync.Mutex
 	protFn     func() map[string]bool
@@ -177,9 +194,12 @@ type release struct {
 	users            int         // callers holding the record across unlocked I/O
 	historyLoaded    bool
 	metaOK           bool // directory and release.json exist on disk
-	// metaMu serializes writing release.json: concurrent Puts for a new
+	// dirMu serializes writing release.json: concurrent Puts for a new
 	// release would otherwise race their atomic renames onto the same
 	// file, which Windows refuses ("Access is denied").
+	dirMu sync.Mutex
+	// metaMu serializes changes of experience. A Play takes it, so nobody
+	// writes to the disk under it.
 	metaMu     sync.Mutex
 	experience experience
 }
@@ -226,6 +246,16 @@ func OpenPassThrough(dir string, logger *slog.Logger) *Cache {
 	}
 }
 
+// HasDiskBackend reports whether the cache opened a disk backend.
+func (c *Cache) HasDiskBackend() bool {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return !fallback.passThrough
+		}
+	}
+	return !c.passThrough
+}
+
 func openLocal(dir string, budget int64, logger *slog.Logger, now func() time.Time) (*Cache, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -256,6 +286,7 @@ func openLocal(dir string, budget int64, logger *slog.Logger, now func() time.Ti
 	}
 
 	c.expCond = sync.NewCond(&c.expMu)
+	c.publishRoomLocked()
 	c.initEvictWorker(true)
 	go c.writePinsLoop()
 	used, b := c.Usage()
@@ -282,6 +313,9 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 		return nil, false
 	}
 	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.GetContext(ctx, releaseID, segment)
+		}
 		return c.shared.get(ctx, releaseID, segment)
 	}
 	st := c.stripe(releaseID, segment)
@@ -328,18 +362,21 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 			c.dropLocked(e)
 		}
 		c.mu.Unlock()
-		if errors.Is(err, fs.ErrNotExist) {
+		gone := errors.Is(err, fs.ErrNotExist)
+		if gone {
 			c.logger.Warn("cached segment vanished from disk", "release", releaseID, "segment", segment)
 		} else {
 			c.logger.Warn("dropping corrupt cached segment", "release", releaseID,
 				"segment", segment, "err", err)
-			if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			rerr := os.Remove(path)
+			gone = rerr == nil || errors.Is(rerr, fs.ErrNotExist)
+			if !gone {
 				c.logger.Warn("remove corrupt segment", "path", path, "err", rerr)
 			}
 		}
 		if dropped {
 			c.mu.Lock()
-			c.finishDeletingLocked(r, segment)
+			c.finishDroppedLocked(e, gone)
 			c.mu.Unlock()
 		}
 		return nil, false
@@ -383,6 +420,9 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 // still caught by Get when the block is actually read.
 func (c *Cache) Peek(releaseID string, segment, n int) ([]byte, int64, bool) {
 	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.Peek(releaseID, segment, n)
+		}
 		return c.shared.peek(releaseID, segment, n)
 	}
 	st := c.stripe(releaseID, segment)
@@ -416,12 +456,14 @@ func (c *Cache) Peek(releaseID string, segment, n int) ([]byte, int64, bool) {
 			c.dropLocked(e)
 		}
 		c.mu.Unlock()
-		if errors.Is(err, errCorrupt) {
-			_ = os.Remove(path)
+		gone := errors.Is(err, fs.ErrNotExist)
+		if !gone {
+			rerr := os.Remove(path)
+			gone = rerr == nil || errors.Is(rerr, fs.ErrNotExist)
 		}
 		if dropped {
 			c.mu.Lock()
-			c.finishDeletingLocked(r, segment)
+			c.finishDroppedLocked(e, gone)
 			c.mu.Unlock()
 		}
 		return nil, 0, false
@@ -437,6 +479,9 @@ func (c *Cache) Peek(releaseID string, segment, n int) ([]byte, int64, bool) {
 // Has reports whether the segment exists, discovering one disk entry if needed.
 func (c *Cache) Has(releaseID string, segment int) bool {
 	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.Has(releaseID, segment)
+		}
 		return c.shared.has(releaseID, segment)
 	}
 	st := c.stripe(releaseID, segment)
@@ -451,6 +496,39 @@ func (c *Cache) Has(releaseID string, segment int) bool {
 		_, _, present = c.Peek(releaseID, segment, 0)
 	}
 	return present
+}
+
+// HasIndexedSegment reports validated local cache coverage without disk
+// discovery or a query to the shared cache.
+func (c *Cache) HasIndexedSegment(releaseID string, segment int) bool {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.HasIndexedSegment(releaseID, segment)
+		}
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r := c.rels[releaseID]; !c.closed && !c.passThrough && r != nil {
+		if e := r.segs[segment]; e != nil {
+			return !e.unverified
+		}
+	}
+	return false
+}
+
+// Listed reports whether the local index holds the segment. It reads neither
+// the disk nor the shared cache's database, so a file that was damaged or
+// removed behind Ether's back still counts until it is read.
+func (c *Cache) Listed(releaseID string, segment int) bool {
+	if c.shared != nil {
+		fallback := c.shared.localFallback()
+		return fallback != nil && fallback.Listed(releaseID, segment)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.rels[releaseID]
+	return !c.closed && !c.passThrough && r != nil && r.segs[segment] != nil
 }
 
 // Put stores (or replaces) a segment crash-safely (temp file + rename) and
@@ -484,8 +562,13 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	if off {
 		return nil
 	}
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.PutParts(releaseID, segment, head, data)
+		}
+	}
 	lease := ""
-	if pool != nil {
+	if pool != nil || (c.shared != nil && c.shared.smb != nil) {
 		var err error
 		lease, err = c.reserveSegment(pool, size)
 		if err != nil {
@@ -555,6 +638,7 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	if reserved {
 		c.segmentReserved -= size
 		reserved = false
+		c.publishRoomLocked()
 	}
 	c.checkBudgetTransitionLocked(&pending)
 	overHard := c.overHardBudgetLocked()
@@ -673,17 +757,52 @@ func (c *Cache) Usage() (used, budget int64) {
 	return used, budget
 }
 
+// SegmentUsage excludes whole-file inventory. On a local cache it reads
+// only the counters already populated by startup accounting and writes.
+func (c *Cache) SegmentUsage() (used, budget int64) {
+	if c.shared != nil {
+		return c.shared.usage()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.used, c.budget
+}
+
+// AccountingPending reports whether a local volume has finished its
+// initial accounting pass.
+func (c *Cache) AccountingPending() bool {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.AccountingPending()
+		}
+		return false
+	}
+	return !c.passThrough && !c.indexed.Load()
+}
+
 // UsageLimit is the most the cache may hold right now: the budget, or the
 // free-space floor's last measured cap when that is lower. -1 means
 // unbounded; 0 means the policy retains no media bytes (mode off).
 func (c *Cache) UsageLimit() int64 {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.UsageLimit()
+		}
+	}
 	c.floorMu.Lock()
 	floorCap, floorOK := c.floor.cap, c.floor.ok
 	c.floorMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.usageLimitLocked(floorCap, floorOK)
+}
+
+func (c *Cache) usageLimitLocked(floorCap int64, floorOK bool) int64 {
 	if c.policy.Mode == "off" {
 		return 0
+	}
+	if sample := c.measuredFloor; sample.valid {
+		return usageLimit(c.budget, max(sample.bytes, 0), true)
 	}
 	return usageLimit(c.budget, floorCap, floorOK)
 }
@@ -701,6 +820,55 @@ func (c *Cache) ReleaseBytes(releaseID string) int64 {
 	return 0
 }
 
+// ReleaseCached reports, from memory, whether any segment of releaseID is
+// cached. known is false when the answer could be wrong: before a local
+// cache finishes its startup disk accounting, and always for a shared cache,
+// whose index lives in the database (callers on a read path must not query
+// it per release).
+func (c *Cache) ReleaseCached(releaseID string) (cached, known bool) {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.ReleaseCached(releaseID)
+		}
+		return false, false
+	}
+	if !c.indexed.Load() {
+		return false, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false, false
+	}
+	r := c.rels[releaseID]
+	return r != nil && r.bytes > 0, true
+}
+
+const livePlaybackPin = "playback:live"
+
+// ActiveCachedReleases reports candidate releases with cached segments and a
+// live playback pin on this node. The shared index is not needed for this hint.
+func (c *Cache) ActiveCachedReleases(ids []string) map[string]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.policy.Mode == "off" {
+		return nil
+	}
+	active := make(map[string]bool)
+	for _, id := range ids {
+		if c.shared != nil {
+			if c.shared.liveSegments[id] {
+				active[id] = true
+			}
+		} else if _, live := c.pins[id][livePlaybackPin]; live {
+			if r := c.rels[id]; r != nil && r.bytes > 0 {
+				active[id] = true
+			}
+		}
+	}
+	return active
+}
+
 // ReleaseCacheStates looks up only the releases in the current decision. Before
 // the local startup scan finishes, its records may contain only some segments.
 func (c *Cache) ReleaseCacheStates(ctx context.Context, ids []string) map[string]core.ReleaseCacheState {
@@ -708,7 +876,7 @@ func (c *Cache) ReleaseCacheStates(ctx context.Context, ids []string) map[string
 		return nil
 	}
 	if c.shared != nil {
-		readCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+		readCtx, cancel := context.WithTimeout(ctx, 75*time.Millisecond)
 		defer cancel()
 		return c.shared.releaseCacheStates(readCtx, ids)
 	}
@@ -787,9 +955,15 @@ func (c *Cache) peekReleaseDisk(ctx context.Context, id string) core.ReleaseCach
 // SetBudget changes the budget (<=0 = unlimited) and evicts immediately if
 // the cache is now over it.
 func (c *Cache) SetBudget(budget int64) {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			fallback.SetBudget(budget)
+		}
+	}
 	var pending pendingCacheEvents
 	c.mu.Lock()
 	c.budget = max(budget, 0)
+	c.publishRoomLocked()
 	c.checkBudgetTransitionLocked(&pending)
 	c.mu.Unlock()
 	c.publishPendingEvents(pending)
@@ -958,6 +1132,7 @@ func (c *Cache) Releases() []ReleaseUsage {
 func (c *Cache) Close() error {
 	c.mu.Lock()
 	c.closed = true
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	if c.evictStop != nil {
 		c.evictStopOnce.Do(func() {
@@ -966,16 +1141,31 @@ func (c *Cache) Close() error {
 			<-c.evictDone
 		})
 	}
-	if c.shared != nil && c.shared.writes != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		return c.shared.writes.Close(ctx)
+	if c.shared != nil {
+		var writesErr error
+		if c.shared.writes != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			writesErr = c.shared.writes.Close(ctx)
+			cancel()
+		}
+		if c.shared.smb != nil {
+			c.shared.smb.Close()
+			if c.shared.fallback != nil {
+				_ = c.shared.fallback.Close()
+			}
+		}
+		if c.shared.writes != nil {
+			return writesErr
+		}
 	}
 	if c.shared == nil {
 		c.evictMu.Lock()
 		c.drainPendingUnlinks()
 		c.evictMu.Unlock()
 	}
+	// No metadata write outlives Close, including one a provenance record
+	// already past its closed check queues afterwards.
+	c.closeExperience()
 	if c.pinStop == nil {
 		return nil
 	}
@@ -984,7 +1174,6 @@ func (c *Cache) Close() error {
 		<-c.pinDone
 		c.pinErr = c.writePinsFile()
 	})
-	c.flushExperience()
 	return c.pinErr
 }
 
@@ -1050,6 +1239,25 @@ func (c *Cache) releaseUseLocked(r *release) {
 	c.reapReleaseLocked(r)
 }
 
+// storedExperience is what was last recorded for dir. A record on its way to
+// the disk is taken from the queue: a disk can stand still for half a minute,
+// and a Play that asks for a film for the first time would wait for the
+// records of all the others.
+func (c *Cache) storedExperience(dir string) experience {
+	c.expMu.Lock()
+	body, queued := c.expPending[dir]
+	if !queued {
+		body, queued = c.expActive[dir]
+	}
+	c.expMu.Unlock()
+	if !queued {
+		return readExperience(dir)
+	}
+	var history experience
+	_ = json.Unmarshal(body, &history)
+	return history
+}
+
 func readExperience(dir string) experience {
 	var history experience
 	if b, err := os.ReadFile(filepath.Join(dir, "experience.json")); err == nil {
@@ -1067,8 +1275,7 @@ func (c *Cache) loadExperience(r *release) {
 	if loaded {
 		return
 	}
-	c.flushExperience()
-	history := readExperience(r.dir)
+	history := c.storedExperience(r.dir)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.setExperienceLocked(r, history)
@@ -1086,8 +1293,10 @@ func (c *Cache) setExperienceLocked(r *release, history experience) {
 
 func (c *Cache) ensureReleaseDir(r *release, force bool) error {
 	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
 	c.loadExperience(r)
+	r.metaMu.Unlock()
+	r.dirMu.Lock()
+	defer r.dirMu.Unlock()
 	if !force {
 		c.mu.Lock()
 		done := r.metaOK
@@ -1140,9 +1349,10 @@ func (c *Cache) insertLocked(r *release, seg int, size, nowNs int64) {
 	}
 	c.lru.pushFront(e)
 	r.pushEntry(e)
+	c.publishRoomLocked()
 }
 
-// dropLocked removes e from the index and accounting (not from disk).
+// dropLocked removes e from the resident index. Room still counts its file.
 func (c *Cache) dropLocked(e *entry) {
 	if e.rel.deleting == nil {
 		e.rel.deleting = make(map[int]int)
@@ -1153,8 +1363,10 @@ func (c *Cache) dropLocked(e *entry) {
 	e.rel.removeEntry(e)
 	delete(e.rel.segs, e.seg)
 	c.used -= e.size
+	c.roomUnlinkBytes += e.size
 	e.rel.bytes -= e.size
 	c.segCount--
+	c.publishRoomLocked()
 }
 
 func (c *Cache) finishDeletingLocked(r *release, seg int) {
@@ -1167,9 +1379,12 @@ func (c *Cache) finishDeletingLocked(r *release, seg int) {
 	c.reapReleaseLocked(r)
 }
 
-func (c *Cache) queueUnlinkLocked(e *entry) {
-	c.pendingUnlinks = append(c.pendingUnlinks, e)
-	c.pendingUnlinkBytes += e.size
+func (c *Cache) finishDroppedLocked(e *entry, gone bool) {
+	c.finishDeletingLocked(e.rel, e.seg)
+	if gone {
+		c.roomUnlinkBytes -= e.size
+	}
+	c.publishRoomLocked()
 }
 
 func (c *Cache) overBudgetLocked() bool     { return c.budget > 0 && c.used > c.budget }
@@ -1317,7 +1532,7 @@ func (c *Cache) shouldWakeEvictLocked(nowNs int64) bool {
 			return true
 		}
 	}
-	if c.floorEnabled {
+	if c.floorEnabled && c.files == nil {
 		if !c.floorOKSnap || nowNs-c.floorAtNs >= int64(floorStatEvery) {
 			return true
 		}
@@ -1342,7 +1557,7 @@ func (c *Cache) shouldWakeSharedEvict(used int64) bool {
 			return true
 		}
 	}
-	if c.floorEnabled {
+	if c.floorEnabled && c.files == nil {
 		if !c.floorOKSnap || nowNs-c.floorAtNs >= int64(floorStatEvery) {
 			return true
 		}
@@ -1393,7 +1608,8 @@ func (c *Cache) dropOverHardBudget() {
 		evictedBytes += e.size
 		evictedEntries++
 		c.dropLocked(e)
-		c.queueUnlinkLocked(e)
+		c.pendingUnlinks = append(c.pendingUnlinks, e)
+		c.pendingUnlinkBytes += e.size
 	}
 	c.recordEvictionLocked(evictedBytes, evictedEntries, &pending)
 	c.checkBudgetTransitionLocked(&pending)
@@ -1455,6 +1671,9 @@ func (c *Cache) evict() {
 		return
 	}
 	if c.shared != nil {
+		if c.shared.smb != nil && c.shared.localFallback() == nil {
+			c.shared.log(c.shared.trimDiskSpace(false, false))
+		}
 		c.shared.sweep(false)
 		return
 	}
@@ -1466,16 +1685,16 @@ func (c *Cache) evict() {
 func (c *Cache) evictLocal(watermarked bool) {
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
-	c.evictLocalTarget(watermarked, -1, time.Time{})
+	c.evictLocalTarget(watermarked, false, -1, time.Time{})
 }
 
 // evictLocalTarget requires evictMu.
-func (c *Cache) evictLocalTarget(watermarked bool, need int64, cutoff time.Time) (int64, error) {
+func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutoff time.Time) (int64, error) {
 	c.drainPendingUnlinks()
 	var floorCap int64
 	var floorOK bool
 	if need < 0 {
-		floorCap, floorOK = c.floorCap(c.localUsed)
+		floorCap, floorOK = c.floorCap(c.localUsed, forceFloor)
 	}
 	c.mu.Lock()
 	if c.closed {
@@ -1596,17 +1815,20 @@ func (c *Cache) deleteFiles(victims []*entry, fromPending bool) error {
 		c.mu.Lock()
 		_, readded := e.rel.segs[e.seg]
 		c.mu.Unlock()
+		gone := readded
 		if !readded {
 			path := filepath.Join(e.rel.dir, segName(e.seg))
-			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			err := os.Remove(path)
+			gone = err == nil || errors.Is(err, fs.ErrNotExist)
+			if !gone {
 				errs = append(errs, err)
 			}
 		}
 		c.mu.Lock()
-		c.finishDeletingLocked(e.rel, e.seg)
 		if fromPending {
 			c.pendingUnlinkBytes -= e.size
 		}
+		c.finishDroppedLocked(e, gone)
 		c.mu.Unlock()
 		st.Unlock()
 	}
@@ -1755,7 +1977,7 @@ func (c *Cache) writePinsFile() error {
 	// Rename publishes the new pin set. Fsyncing this small manifest on every
 	// play and stop dominated time-to-first-byte; a crash may observe the
 	// previous set, and the next playback re-pins from the live session.
-	if err := writeFileAtomic(filepath.Join(c.dir, pinsFileName), b, false); err != nil {
+	if err := writeFileAtomic(filepath.Join(c.dir, pinsFileName), b); err != nil {
 		return fmt.Errorf("segcache: save pins: %w", err)
 	}
 	return nil
@@ -1811,8 +2033,7 @@ func (c *Cache) discoverLocked(ctx context.Context, id string, seg int) *release
 	info, corrupt := inspectSegment(ctx, id, dir, path)
 	var history experience
 	if info != nil && loadHistory && ctx.Err() == nil {
-		c.flushExperience()
-		history = readExperience(dir)
+		history = c.storedExperience(dir)
 	}
 	c.mu.Lock()
 	if c.closed || ctx.Err() != nil {
@@ -1876,13 +2097,32 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 	if c.indexed.Load() {
 		return nil
 	}
+	info, err := os.Lstat(c.dataDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// The configured cache root may also contain unrelated files. Follow
+	// only the layout written by releaseDirRel, without following a data symlink.
+	if info != nil && !info.IsDir() {
+		return nil
+	}
+	// Without the data folder itself the count is tried again later. A folder in
+	// it that can't be read is left out: the rest counts, or the count would
+	// never end.
 	var scanErr error
+	unread := func(dir string, depth int, err error) {
+		if depth == 0 {
+			scanErr = err
+			return
+		}
+		c.logger.Warn("cache folder left out of the count because it can't be read", "folder", dir, "err", err)
+	}
 	var walk func(string, int)
 	walk = func(dir string, depth int) {
 		f, err := os.Open(dir)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				scanErr = err
+				unread(dir, depth, err)
 			}
 			return
 		}
@@ -1891,11 +2131,12 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 		var history experience
 		if depth == 2 {
 			stored, err := readReleaseMeta(dir)
-			if err == nil && filepath.Join(c.dataDir, releaseDirRel(stored)) == dir {
-				id = stored
-				if b, err := os.ReadFile(filepath.Join(dir, "experience.json")); err == nil {
-					_ = json.Unmarshal(b, &history)
-				}
+			if err != nil || filepath.Join(c.dataDir, releaseDirRel(stored)) != dir {
+				return
+			}
+			id = stored
+			if b, err := os.ReadFile(filepath.Join(dir, "experience.json")); err == nil {
+				_ = json.Unmarshal(b, &history)
 			}
 		}
 		for {
@@ -1905,18 +2146,19 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 					return
 				}
 				path := filepath.Join(dir, de.Name())
-				if strings.HasSuffix(de.Name(), tmpExt) && !de.IsDir() {
+				if id != "" && strings.HasSuffix(de.Name(), tmpExt) && !de.IsDir() {
 					if info, err := de.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
 						_ = os.Remove(path)
 					}
 					continue
 				}
-				if depth == -1 && de.Name() != dataDirName {
-					continue
-				}
-
 				if depth < 2 && de.IsDir() {
-					walk(path, depth+1)
+					name := de.Name()
+					shard := depth == 0 && len(name) == 2 && strings.Trim(name, "0123456789abcdef") == ""
+					release := depth == 1 && validFile(name) && strings.HasPrefix(name, filepath.Base(dir))
+					if shard || release {
+						walk(path, depth+1)
+					}
 					continue
 				}
 				if id == "" || !de.Type().IsRegular() {
@@ -1937,13 +2179,13 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 			}
 			if err != nil {
 				if err != io.EOF {
-					scanErr = err
+					unread(dir, depth, err)
 				}
 				return
 			}
 		}
 	}
-	walk(c.dir, -1)
+	walk(c.dataDir, 0)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1954,8 +2196,9 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 	if c.files != nil && c.segCount > 1 {
 		c.restoreRecencyLocked()
 	}
-	c.mu.Unlock()
 	c.indexed.Store(true)
+	c.publishRoomLocked()
+	c.mu.Unlock()
 	return nil
 }
 

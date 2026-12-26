@@ -246,14 +246,6 @@ var templateDefs = []templateDef{
 		tpl(extend.T("Best of the 2010s").Source, MediaMovie, catalogSrc(), mkRule("decade", "is", 2010), mkRule("votes", "gte", 1500), mkRule("rating", "gte", 6.8))},
 
 	// --- Critically acclaimed & awards -------------------------------------
-	{"acclaimed-movies", extend.T("Critically Acclaimed").Source, extend.T("Films with outstanding ratings from thousands of viewers.").Source, catAcclaimed,
-		with(tpl(extend.T("Critically Acclaimed").Source, MediaMovie, catalogSrc(), mkRule("rating", "gte", 7.8), mkRule("votes", "gte", 3000)), sortBy("rating", true))},
-	{"acclaimed-series", extend.T("Acclaimed Series").Source, extend.T("The best-rated series.").Source, catAcclaimed,
-		with(tpl(extend.T("Acclaimed Series").Source, MediaShow, catalogSrc(), mkRule("rating", "gte", 8.0), mkRule("votes", "gte", 1500)), sortBy("rating", true), excl(notTV))},
-	{"top-100-series", extend.T("Top 100 Series").Source, extend.T("Up to 100 highly rated series with a broad audience.").Source, catAcclaimed,
-		with(tpl(extend.T("Top 100 Series").Source, MediaShow, catalogSrc(), mkRule("votes", "gte", 2000), mkRule("rating", "gte", 7.5)), sortBy("rating", true), limit(100), refresh(RefreshWeekly), excl(notTV))},
-	{"top-250-movies", extend.T("Top 250 Movies").Source, extend.T("The 250 highest-rated films with a broad audience.").Source, catAcclaimed,
-		with(tpl(extend.T("Top 250 Movies").Source, MediaMovie, catalogSrc(), mkRule("votes", "gte", 5000), mkRule("rating", "gte", 7.0)), sortBy("rating", true), limit(250), refresh(RefreshWeekly))},
 	{"hidden-gems", extend.T("Hidden Gems").Source, extend.T("Excellent films far fewer people have seen.").Source, catAcclaimed,
 		with(tpl(extend.T("Hidden Gems").Source, MediaMovie, catalogSrc(), mkRule("rating", "gte", 7.3), mkRule("votes", "between", []int{150, 1500}), mkRule("released", "lte", "-1y")),
 			sortBy("rating", true), limit(60), rotateDaily(20), excl(mkRule("genre", "in", []string{"Documentary", "Music", "TV Movie"})))},
@@ -317,14 +309,10 @@ var templateDefs = []templateDef{
 		with(tpl(extend.T("Short on Time").Source, MediaMovie, catalogSrc(), mkRule("runtime", "lte", 90), mkRule("rating", "gte", 6.5), mkRule("votes", "gte", 500)), rotateDaily(30))},
 
 	// --- Streaming services & Originals -------------------------------------
-	{"streaming-netflix", extend.T("What's on Netflix").Source, extend.T("Popular titles streaming on Netflix in your region.").Source, catStreaming,
-		streaming(extend.T("What's on Netflix").Source, "#e50914", provider(8, "Netflix"))},
 	{"streaming-disney-plus", extend.T("What's on Disney+").Source, extend.T("Popular titles streaming on Disney+ in your region.").Source, catStreaming,
 		streaming(extend.T("What's on Disney+").Source, "#113ccf", provider(337, "Disney Plus"))},
 	{"streaming-prime-video", extend.T("What's on Prime Video").Source, extend.T("Popular titles streaming on Prime Video in your region.").Source, catStreaming,
 		streaming(extend.T("What's on Prime Video").Source, "#00a8e1", provider(9, "Amazon Prime Video"))},
-	{"streaming-max", extend.T("What's on HBO Max").Source, extend.T("Popular titles streaming on HBO Max in your region.").Source, catStreaming,
-		streaming(extend.T("What's on HBO Max").Source, "#002be7", provider(1899, "HBO Max"))},
 	{"streaming-apple-tv", extend.T("What's on Apple TV").Source, extend.T("Popular titles streaming on Apple TV (formerly Apple TV+) in your region.").Source, catStreaming,
 		streaming(extend.T("What's on Apple TV").Source, "#333333", provider(350, "Apple TV"))},
 	{"streaming-hulu", extend.T("What's on Hulu").Source, extend.T("Popular titles streaming on Hulu.").Source, catStreaming,
@@ -372,18 +360,6 @@ var templateDefs = []templateDef{
 		with(mdbTpl(extend.T("Pride Month").Source, MediaMixed, "https://mdblist.com/lists/apollocat/new-in-lgbtq/json", "#7e57c2"), refresh(RefreshWeekly))},
 
 	// --- Top lists & Popular Genres -------------------------------------------
-	{"top-trending", extend.T("Trending This Week").Source, extend.T("What everyone is watching this week.").Source, catTop,
-		with(tpl(extend.T("Trending This Week").Source, MediaMixed, srcs(core.CollectionSource{Kind: "tmdbList", List: "trending_week"})), sortBy("source", false), refresh(RefreshHourly), limit(40))},
-	{"top-trending-today", extend.T("Trending Today").Source, extend.T("Movies and series trending across TMDB in the last 24 hours.").Source, catTop,
-		with(tpl(extend.T("Trending Today").Source, MediaMixed, srcs(core.CollectionSource{Kind: "tmdbList", List: "trending_day"})), sortBy("source", false), refresh(RefreshHourly), limit(40))},
-	{"top-trending-movies", extend.T("Trending Movies This Week").Source, extend.T("Top trending movies on TMDB over the past seven days.").Source, catTop,
-		with(tpl(extend.T("Trending Movies This Week").Source, MediaMovie, srcs(core.CollectionSource{Kind: "tmdbList", List: "trending_week", MediaType: MediaMovie})), sortBy("source", false), refresh(RefreshDaily), limit(60))},
-	{"top-trending-shows", extend.T("Trending TV This Week").Source, extend.T("Top trending TV shows on TMDB over the past seven days.").Source, catTop,
-		with(tpl(extend.T("Trending TV This Week").Source, MediaShow, srcs(core.CollectionSource{Kind: "tmdbList", List: "trending_week", MediaType: MediaShow})), sortBy("source", false), refresh(RefreshDaily), limit(60))},
-	{"top-popular-movies", extend.T("Popular Right Now").Source, extend.T("TMDB's most popular films today.").Source, catTop,
-		with(tpl(extend.T("Popular Right Now").Source, MediaMovie, srcs(core.CollectionSource{Kind: "tmdbList", List: "popular", MediaType: MediaMovie})), sortBy("source", false), refresh(RefreshHourly), limit(40))},
-	{"top-popular-shows", extend.T("Popular TV Right Now").Source, extend.T("TMDB's most popular TV series today.").Source, catTop,
-		with(tpl(extend.T("Popular TV Right Now").Source, MediaShow, srcs(core.CollectionSource{Kind: "tmdbList", List: "popular", MediaType: MediaShow})), sortBy("source", false), refresh(RefreshDaily), limit(60))},
 	{"top-now-playing", extend.T("Now Playing in Theaters").Source, extend.T("Movies currently in theatrical release.").Source, catTop,
 		with(tpl(extend.T("Now Playing in Theaters").Source, MediaMovie, srcs(core.CollectionSource{Kind: "tmdbList", List: "now_playing", MediaType: MediaMovie})), sortBy("source", false), refresh(RefreshDaily), limit(60))},
 	{"top-airing-today", extend.T("Airing Today").Source, extend.T("TV series broadcasting new episodes today.").Source, catTop,
@@ -460,10 +436,6 @@ var templateDefs = []templateDef{
 		tpl(extend.T("Docuseries").Source, MediaShow, catalogSrc(), mkRule("genre", "is", "Documentary"), mkRule("rating", "gte", 7.5), mkRule("votes", "gte", 50))},
 
 	// --- New releases -------------------------------------------------------
-	{"new-releases", extend.T("New Releases").Source, extend.T("Films released in the last three months.").Source, catNew,
-		with(tpl(extend.T("New Releases").Source, MediaMovie, catalogSrc(), mkRule("released", "within", "90d")), sortBy("released", true), refresh(RefreshHourly))},
-	{"new-series", extend.T("New Series").Source, extend.T("Shows that premiered in the last two months.").Source, catNew,
-		with(tpl(extend.T("New Series").Source, MediaShow, catalogSrc(), mkRule("released", "within", "60d")), sortBy("released", true), refresh(RefreshHourly))},
 	{"recently-added", extend.T("Recently Added").Source, extend.T("Movies and episodes from the last two weeks, and series or seasons with an episode that aired in that window.").Source, catNew,
 		with(tpl(extend.T("Recently Added").Source, MediaMixed, catalogSrc(), mkRule("displayAddedAt", "within", "14d")), sortBy("added", true), refresh(RefreshHourly))},
 

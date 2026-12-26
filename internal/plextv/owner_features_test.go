@@ -222,3 +222,58 @@ func TestOwnerFeatureLookupDoesNotRestoreUnclaimedEntitlements(t *testing.T) {
 		})
 	}
 }
+
+type memOwnerCache struct {
+	snap OwnerSnapshot
+	ok   bool
+}
+
+func (c *memOwnerCache) Load() (OwnerSnapshot, bool) { return c.snap, c.ok }
+func (c *memOwnerCache) Save(s OwnerSnapshot) error {
+	c.snap, c.ok = s, true
+	return nil
+}
+
+// A restarted server answers with the owner state plex.tv last confirmed
+// for the same sign-in, before it asks plex.tv again.
+func TestRegistrarRestoresOwnerSnapshotBeforeRefresh(t *testing.T) {
+	f := newFakePlexTV(t, testMachineID)
+	f.features = []Feature{{ID: "pass", UUID: "82999dd3-a2be-482e-9f44-357879b4f603"}}
+	account := owner()
+	account.Subscription.Features = []string{"pass"}
+	f.addUser("user-token", account)
+	cache := &memOwnerCache{}
+	cfg := &memConfig{cfg: testConfig()}
+	r, err := NewRegistrar(RegistrarOptions{Config: cfg, Client: newServerClient(t, f), OwnerCache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Claim(t.Context(), "user-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RefreshOwner(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !cache.ok || !cache.snap.PlexPass || len(cache.snap.OwnerFeatures) == 0 {
+		t.Fatalf("refresh kept %+v", cache.snap)
+	}
+	want := r.Status()
+
+	restarted, err := NewRegistrar(RegistrarOptions{Config: cfg, Client: newServerClient(t, f), OwnerCache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.Status(); !got.PlexPass || !slices.Equal(got.OwnerFeatures, want.OwnerFeatures) {
+		t.Fatalf("restarted owner = %v %v, want %v %v", got.PlexPass, got.OwnerFeatures, want.PlexPass, want.OwnerFeatures)
+	}
+
+	// A snapshot of another sign-in is not this owner's.
+	cache.snap.Account = ownerAccount("someone-else")
+	other, err := NewRegistrar(RegistrarOptions{Config: cfg, Client: newServerClient(t, f), OwnerCache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := other.Status(); got.PlexPass || len(got.OwnerFeatures) != 0 {
+		t.Fatalf("another sign-in's snapshot was served: %v %v", got.PlexPass, got.OwnerFeatures)
+	}
+}

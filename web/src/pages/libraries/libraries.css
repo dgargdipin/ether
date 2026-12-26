@@ -14,6 +14,15 @@
   flex-direction: column;
   gap: 0.6rem;
 }
+.library-card-interactive {
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease;
+}
+.library-card-interactive:hover {
+  background: var(--color-surface-hover);
+}
 .library-card-head {
   display: flex;
   align-items: flex-start;
@@ -245,11 +254,11 @@
 }
 
 .library-catalog .catalog-query-unified .catalog-unified-search {
-  flex-basis: 12rem;
-  min-width: min(12rem, 100%);
+  flex-basis: 10rem;
+  min-width: min(10rem, 100%);
 }
 
-.library-catalog.is-list-view {
+.library-catalog {
   container: library-list / inline-size;
 }
 
@@ -476,4 +485,68 @@
   flex-wrap: nowrap;
   gap: var(--library-toolbar-gap, 4px);
   margin: 0;
+}
+
+@media (max-width: 767px) {
+  .library-card-actions {
+    flex-wrap: wrap;
+  }
+  .plugin-item-children button {
+    min-height: 2.5rem;
+  }
+  .plugin-match-list li {
+    flex-wrap: wrap;
+  }
+  .plugin-live-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  }
+  .plugin-live-grid-poster {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr));
+  }
+  .plugin-live-grid-square {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  }
+  .library-catalog .catalog-query-compact .catalog-unified-search {
+    flex: 1 1 0%;
+    min-width: 0;
+    max-width: none;
+  }
+  .catalog-query-unified .catalog-list-toolbar {
+    flex-wrap: wrap;
+    --library-toolbar-icon-width: 2.5rem;
+    --library-toolbar-padding: 8px;
+    --library-toolbar-font-size: 0.875rem;
+  }
+  .catalog-list-toolbar[data-toolbar-scroll] {
+    overflow-x: visible;
+    padding-block: 0;
+    margin-block: 0;
+  }
+  .library-catalog .catalog-list-toolbar .catalog-unified-search,
+  .library-catalog .catalog-list-toolbar[data-compact~="search"] .catalog-unified-search {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: none;
+  }
+  .catalog-query-unified .catalog-list-toolbar .catalog-query-controls {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .catalog-query-unified .catalog-list-toolbar .catalog-view-tools,
+  .library-catalog .catalogue-result-options.in-toolbar {
+    flex-wrap: wrap;
+  }
+  .catalog-list-toolbar .catalog-query-controls button {
+    height: auto;
+    min-height: 2.5rem;
+  }
+  .library-catalog .catalog-unified-search > input {
+    height: 2.5rem;
+  }
+  .catalog-list-toolbar .catalog-action-icon > span {
+    height: 2.5rem;
+  }
+  .catalog-list-toolbar .catalog-narrow-action {
+    min-width: 2.5rem;
+  }
 }

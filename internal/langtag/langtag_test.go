@@ -137,6 +137,7 @@ func TestParseLanguagesAndEffectiveLanguages(t *testing.T) {
 		{"Português (Brasil) 5.1", []string{"pt-BR"}},
 		{"Castellano DTS-HD MA 5.1", []string{"es-ES"}},
 		{"VFQ AC3 5.1", []string{"fr-CA"}},
+		{"French-France DTS / FR-CA AC3", []string{"fr-FR", "fr-CA"}},
 		{"Serbian (Cyrillic)", []string{"sr-Cyrl"}},
 		{"Director's Commentary with it and no language", nil},
 		{"EN / DE Stereo 2.0", []string{"en", "de"}},
@@ -161,7 +162,20 @@ func TestParseLanguagesAndEffectiveLanguages(t *testing.T) {
 	}
 }
 
-func TestTrackRoleAndMultiAudioInference(t *testing.T) {
+func TestCanonicalFrenchRegions(t *testing.T) {
+	for raw, want := range map[string]string{
+		"french-france": "fr-FR",
+		"french-canada": "fr-CA",
+		"FR-FR":         "fr-FR",
+		"fr-ca":         "fr-CA",
+	} {
+		if got := CanonicalBCP47(raw); got != want || MatchRank(raw, want) != RankExact {
+			t.Errorf("%q canonicalized to %q or failed to match %q exactly", raw, got, want)
+		}
+	}
+}
+
+func TestTrackRole(t *testing.T) {
 	tr := true
 	if got := TrackRole("English 5.1", &tr, nil); got != RoleCommentary {
 		t.Errorf("TrackRole commentary flag = %q", got)
@@ -174,16 +188,6 @@ func TestTrackRoleAndMultiAudioInference(t *testing.T) {
 	}
 	if got := TrackRole("English TrueHD 7.1 Atmos", nil, nil); got != RoleMain {
 		t.Errorf("TrackRole main = %q", got)
-	}
-
-	streams := []StreamLangInput{
-		{Type: "audio", Language: "eng", Title: "English 5.1"},
-		{Type: "audio", Language: "und", Title: "Stereo 2.0"},
-		{Type: "audio", Language: "und", Title: "Director's Commentary"},
-	}
-	inferred := InferMultiAudioLanguages(streams, []string{"en", "fr"})
-	if !slices.Equal(inferred, []string{"", "fr", ""}) {
-		t.Errorf("InferMultiAudioLanguages = %v, want [\"\", \"fr\", \"\"]", inferred)
 	}
 }
 

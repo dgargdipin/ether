@@ -20,6 +20,12 @@ type DeviceIdentity interface {
 	ResolveDevice(context.Context, string, Device) (*Viewer, time.Time, error)
 }
 
+// DeviceRefreshIdentity returns the replacement grant's expiry from the same
+// committed rotation that issued both credentials.
+type DeviceRefreshIdentity interface {
+	RefreshDevice(context.Context, string, Device) (access, refresh string, expires time.Time, err error)
+}
+
 // GrantDeviceIdentity retrieves the stored binding for a surface credential.
 // An empty claim permits token-only requests; a nonempty claim must match the
 // stored device ID. The operation never extends the grant or writes activity.

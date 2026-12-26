@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -34,10 +35,11 @@ import (
 //	POST /v4/magnet/delete   id=
 //	GET  /v4/user                                  -> data.user{username,isPremium,premiumUntil}
 const (
-	allDebridBase    = "https://api.alldebrid.com"
-	allDebridAgent   = "ether"
-	allDebridLinkTTL = 6 * time.Hour
-	adStatusReady    = 4
+	allDebridBase        = "https://api.alldebrid.com"
+	allDebridAgent       = "ether"
+	allDebridLinkTTL     = 6 * time.Hour
+	adStatusReady        = 4
+	adRemovalBaselineAge = 2 * time.Second
 )
 
 type allDebrid struct {
@@ -67,7 +69,7 @@ type adEnvelope struct {
 type adMagnet struct {
 	ID         json.Number `json:"id"`
 	Hash       string      `json:"hash"`
-	Ready      bool        `json:"ready"`
+	Ready      *bool       `json:"ready"`
 	StatusCode int         `json:"statusCode"`
 	Error      *struct {
 		Code    string `json:"code"`
@@ -189,16 +191,19 @@ func adMagnets(data json.RawMessage) []adMagnet {
 		return nil
 	}
 	var ms []adMagnet
-	_ = json.Unmarshal(t, &ms)
+	if json.Unmarshal(t, &ms) != nil {
+		return nil
+	}
 	return ms
 }
 
 // adListed is one magnet of the account listing, with an absent status
 // told apart from 0.
 type adListed struct {
-	ID         json.Number `json:"id"`
-	Hash       string      `json:"hash"`
-	StatusCode *int        `json:"statusCode"`
+	ID         json.Number      `json:"id"`
+	Hash       string           `json:"hash"`
+	StatusCode *int             `json:"statusCode"`
+	Error      *json.RawMessage `json:"error"`
 }
 
 var errADList = errors.New("alldebrid: unexpected magnet list")
@@ -209,6 +214,11 @@ var errADList = errors.New("alldebrid: unexpected magnet list")
 // or hashless entry, or a non-empty object that is not one magnet. A
 // missing, null, [] or {} magnets field is an empty account.
 func adMagnetList(data json.RawMessage) ([]adListed, error) {
+	return decodeADMagnetList(data, false)
+}
+
+// Keep assesses missing hashes per row so unrelated matches survive.
+func decodeADMagnetList(data json.RawMessage, allowMissingHash bool) ([]adListed, error) {
 	if t := bytes.TrimSpace(data); len(t) == 0 || t[0] != '{' {
 		return nil, errADList
 	}
@@ -240,7 +250,7 @@ func adMagnetList(data json.RawMessage) ([]adListed, error) {
 	ms := make([]adListed, 0, len(rows))
 	for _, row := range rows {
 		var m adListed
-		if bytes.Equal(bytes.TrimSpace(row), []byte("null")) || json.Unmarshal(row, &m) != nil || m.Hash == "" {
+		if bytes.Equal(bytes.TrimSpace(row), []byte("null")) || json.Unmarshal(row, &m) != nil || (!allowMissingHash && m.Hash == "") {
 			return nil, errADList
 		}
 		ms = append(ms, m)
@@ -281,42 +291,138 @@ func (p *allDebrid) loadList(ctx context.Context) (map[string]string, error) {
 	return m, nil
 }
 
-// findHeld looks the hash up on the account in any state, bypassing the
+type adHeld struct {
+	live        string
+	ready       bool
+	failed      []string
+	ids         map[string]bool
+	hashPresent bool
+	complete    bool
+}
+
+// readHeld looks the hash up on the account in any state, bypassing the
 // list cache. It returns a live match (downloading or ready, a ready one
 // first, and whether it is ready) and the ids of failed ones; none of
 // them was added by this upload, so none is Ether's to remove. A listing
 // it cannot fully read is an error, never a miss.
-func (p *allDebrid) findHeld(ctx context.Context, hash string) (live string, ready bool, failed []string, err error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status"})
+func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context.Context, apiRequest) (json.RawMessage, error)) (held adHeld, err error) {
+	var reply apiReply
+	data, err := read(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", maxResponseBytes: 32 << 20, reply: &reply})
 	if err != nil {
-		return "", false, nil, err
+		return held, err
 	}
 	ms, err := adMagnetList(data)
 	if err != nil {
-		return "", false, nil, err
+		return held, err
 	}
+	// An absent/null field or a single object can be understood by old
+	// clients but cannot attest to the whole account.
+	var body struct {
+		MagnetList json.RawMessage `json:"magnets"`
+	}
+	held.complete = reply.status == http.StatusOK && json.Unmarshal(data, &body) == nil &&
+		bytes.HasPrefix(bytes.TrimSpace(body.MagnetList), []byte("[")) && len(ms) <= 1000
+	held.ids = make(map[string]bool, len(ms))
+	defer func() {
+		if err == nil && held.live == "" && keepADActiveFull(ctx, ms) {
+			err = keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
+		}
+	}()
 	for _, magnet := range ms {
+		id := magnet.ID.String()
+		if held.ids[id] || !reKeepNumericID.MatchString(id) || magnet.Error != nil || magnet.StatusCode == nil || *magnet.StatusCode < 0 ||
+			!isInfoHashV1(strings.ToLower(magnet.Hash)) {
+			held.complete = false
+		}
+		held.ids[id] = true
 		if !strings.EqualFold(magnet.Hash, hash) {
 			continue
 		}
+		held.hashPresent = true
 		if magnet.ID == "" {
-			return "", false, nil, errors.New("alldebrid: listed magnet has no id")
+			return held, errors.New("alldebrid: listed magnet has no id")
 		}
 		if magnet.StatusCode == nil {
-			return "", false, nil, errors.New("alldebrid: listed magnet has no status")
+			return held, errors.New("alldebrid: listed magnet has no status")
 		}
-		switch id := magnet.ID.String(); {
+		switch {
 		case *magnet.StatusCode > adStatusReady:
-			failed = append(failed, id)
+			held.failed = append(held.failed, id)
 		case *magnet.StatusCode == adStatusReady:
-			if !ready {
-				live, ready = id, true
+			if !held.ready {
+				held.live, held.ready = id, true
 			}
-		case live == "":
-			live = id
+		case held.live == "":
+			held.live = id
 		}
 	}
-	return live, ready, failed, nil
+	if held.live == "" && reply.status != http.StatusOK {
+		return held, ErrListIncomplete
+	}
+	return held, nil
+}
+
+// upload observes the account only after admitting the upload. Its read
+// uses the normal read allowance without competing for a second concurrent
+// slot. An older observation gets one refresh on the same upload slot.
+func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, canRemove bool) (data json.RawMessage, held adHeld, baseline time.Time, fresh bool, err error) {
+	defer scrubProviderError(ctx, &err, p.key)
+	var sent bool
+	add.dispatched = &sent
+	data, err = pacedCall(ctx, p.pace, add, true, func(ctx context.Context, add apiRequest) (json.RawMessage, error) {
+		defer func() {
+			if !sent && keepTicketOf(ctx) == nil {
+				p.pace.unwindow(add.slot)
+			}
+		}()
+		read := func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
+			return p.readOnAdmission(ctx, add, r)
+		}
+		for range 2 {
+			baseline = p.opts.Now()
+			var readErr error
+			held, readErr = p.readHeld(ctx, hash, read)
+			if readErr != nil || held.live != "" {
+				return nil, readErr
+			}
+			if !canRemove || !held.complete || held.hashPresent || adBaselineFresh(baseline, p.opts.Now()) {
+				break
+			}
+		}
+		var written atomic.Pointer[time.Time]
+		var reply apiReply
+		if canRemove && held.complete && !held.hashPresent {
+			add.reply = &reply
+			add.wroteRequest = func() {
+				now := p.opts.Now()
+				written.CompareAndSwap(nil, &now)
+			}
+		}
+		raw, sendErr := p.request(ctx, add)
+		if at := written.Load(); at != nil && reply.status == http.StatusOK {
+			fresh = adBaselineFresh(baseline, *at)
+		}
+		return raw, sendErr
+	})
+	return
+}
+
+// The mutation already holds a concurrent slot. Charge its preflight to
+// the read window without waiting on a second slot or for the window to open.
+func (p *allDebrid) readOnAdmission(ctx context.Context, mutation, read apiRequest) (json.RawMessage, error) {
+	p.pace.mu.Lock()
+	next := p.pace.windowAt(p.pace.clock(), false, yieldsToPlay(ctx), nil)
+	p.pace.mu.Unlock()
+	if !next.IsZero() {
+		return nil, p.pace.throttleErrorAt(next)
+	}
+	read.pace, read.paced, read.retryDelay = p.pace, true, mutation.retryDelay
+	return p.request(ctx, read)
+}
+
+func adBaselineFresh(observed, sent time.Time) bool {
+	age := sent.Sub(observed)
+	return !observed.IsZero() && age >= 0 && age <= adRemovalBaselineAge
 }
 
 func (p *allDebrid) status(ctx context.Context, id string) (*adMagnet, error) {
@@ -333,6 +439,10 @@ func (p *allDebrid) status(ctx context.Context, id string) (*adMagnet, error) {
 
 // files lists a ready magnet's files, flattening folders.
 func (p *allDebrid) files(ctx context.Context, id string) ([]File, error) {
+	return p.magnetFiles(ctx, id, "")
+}
+
+func (p *allDebrid) magnetFiles(ctx context.Context, id, expectedHash string) ([]File, error) {
 	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/v4/magnet/files", form: url.Values{"id[]": {id}}})
 	if err != nil {
 		return nil, err
@@ -346,11 +456,19 @@ func (p *allDebrid) files(ctx context.Context, id string) ([]File, error) {
 	var wrap struct {
 		Magnets []struct {
 			ID    json.Number       `json:"id"`
+			Hash  json.RawMessage   `json:"hash"`
 			Files []json.RawMessage `json:"files"`
 		} `json:"magnets"`
 	}
 	if err := json.Unmarshal(data, &wrap); err != nil || len(wrap.Magnets) == 0 {
 		return nil, fmt.Errorf("alldebrid: no files for magnet %s: %w", id, ErrGone)
+	}
+	if expectedHash != "" {
+		m := wrap.Magnets[0]
+		var hash string
+		if len(wrap.Magnets) != 1 || m.ID.String() != id || len(m.Hash) > 0 && (json.Unmarshal(m.Hash, &hash) != nil || !strings.EqualFold(hash, expectedHash)) {
+			return nil, ErrListIncomplete
+		}
 	}
 	var out []File
 	var walk func(prefix string, raws []json.RawMessage, depth int)
@@ -377,7 +495,29 @@ func (p *allDebrid) files(ctx context.Context, id string) ([]File, error) {
 	return out, nil
 }
 
+// adClaimAnswer is what an upload answer proves. An upload of a held hash
+// answers with the existing magnet and refreshes its date. Neither the
+// date nor a baseline on its own authorizes removal.
+func adClaimAnswer(id string, added bool, baselineAt time.Time, failed []string) claimAnswer {
+	ans := claimAnswer{itemID: id, itemKind: itemTorrent, origin: originUnknown, proof: proofNone,
+		baselineAt: baselineAt, baselineComplete: !baselineAt.IsZero(), noDate: true}
+	switch {
+	case !added:
+		ans.origin, ans.proof = originReused, proofStrong
+		ans.evidence = map[string]string{"baseline": "held as failed"}
+	case !baselineAt.IsZero():
+		// The list showed no live copy of the requested hash.
+		ans.origin, ans.proof = originCreated, proofPartial
+		ans.evidence = map[string]string{"baseline": "lacked hash"}
+		if len(failed) > 0 {
+			ans.evidence["baseline"] = "held only failed copies"
+		}
+	}
+	return ans
+}
+
 func (p *allDebrid) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	req.provider = p
 	return p.pace.acquireRemembered(ctx, req, p.opts.Now, p.acquire)
 }
 
@@ -392,7 +532,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	}
 	id, added := req.TorrentID, false
 	ready := false
-	var failed []string
+	freshProof := false
 	if id == "" {
 		// An upload of a hash the account already holds can answer with the
 		// existing magnet's id, indistinguishable from a fresh add. Look the
@@ -400,21 +540,29 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		if !addAllowed(ctx, lane.SiteADAcquire, lane.AddOnly) {
 			return nil, errBackgroundUndecided
 		}
-		if id, ready, failed, err = p.findHeld(ctx, req.InfoHash); err != nil {
-			return nil, err
-		}
-	}
-	if id == "" {
 		add := apiRequest{method: http.MethodPost, path: "/v4/magnet/upload", form: url.Values{"magnets[]": {req.Magnet}}}
 		if len(req.torrentData) > 0 {
 			add = torrentUpload("/v4/magnet/upload/file", "files[]", req.torrentData)
 		}
-		data, err := p.do(ctx, add)
+		att := req.claims.begin()
+		data, held, baselineAt, fresh, err := p.upload(att.bind(ctx), add, req.InfoHash, req.CachedOnly && req.RemoveUncached)
+		id, ready = held.live, held.ready
+		keepAddRejected(ctx, err)
 		if errors.Is(err, errDuplicateTorrent) {
-			id, ready, _, err = p.findHeld(ctx, req.InfoHash)
+			held, err = p.readHeld(ctx, req.InfoHash, p.do)
+			id, ready = held.live, held.ready
 			if err == nil && id == "" {
 				err = fmt.Errorf("alldebrid: torrent processing: %w", ErrPending)
 			}
+			if id != "" {
+				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originReconciled, proof: proofWeak,
+					evidence: map[string]string{"answer": "duplicate"}, noDate: true})
+			} else {
+				// A failed lookup cannot turn a duplicate into a rejected add.
+				att.fail(errors.Join(errDuplicateTorrent, err))
+			}
+		} else if err != nil {
+			att.fail(err)
 		}
 		if err != nil {
 			return nil, err
@@ -426,11 +574,25 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			}
 			// A failed magnet held before the upload stays not ours, even
 			// when the upload answers with its id.
-			id, ready = ms[0].ID.String(), ms[0].Ready
-			added = !slices.Contains(failed, id)
+			receipt := ms[0]
+			id, ready = receipt.ID.String(), receipt.Ready != nil && *receipt.Ready
+			added = !slices.Contains(held.failed, id)
+			if !held.complete {
+				baselineAt = time.Time{}
+			}
+			answer := adClaimAnswer(id, added, baselineAt, held.failed)
+			freshProof = added && req.CachedOnly && fresh && !held.ids[id] && len(ms) == 1 && reKeepNumericID.MatchString(id) &&
+				receipt.Error == nil && receipt.Ready != nil && !ready && isInfoHashV1(strings.ToLower(req.InfoHash)) && strings.EqualFold(receipt.Hash, req.InfoHash)
+			if freshProof {
+				answer.proof = proofADFresh
+			}
+			att.ack(answer)
 		}
 	}
-	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
+	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, added, id, p.Remove) }
+	defer func() {
+		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
+	}()
 	for polls := 0; !ready && polls < p.opts.ReadyPolls; polls++ {
 		st, err := p.status(ctx, id)
 		if err != nil {
@@ -439,6 +601,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			}
 			return nil, err
 		}
+		if freshProof && (st.ID.String() != id || !strings.EqualFold(st.Hash, req.InfoHash)) {
+			return nil, ErrListIncomplete
+		}
 		if st.StatusCode == adStatusReady {
 			ready = true
 			break
@@ -446,7 +611,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		if st.StatusCode > adStatusReady { // 5+ are errors
 			logProviderResponse(ctx, p.key, http.StatusOK, strconv.Itoa(st.StatusCode), "magnet failed")
 			p.list.forget(id)
-			cleanup()
+			cleanup(reasonFailedTrial)
 			var verdict error
 			switch st.StatusCode {
 			case 7, 10, 15: // no download or peers within the provider's window
@@ -466,7 +631,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	}
 	if !ready {
 		err := fmt.Errorf("alldebrid: magnet is not ready: %w", core.ErrNotCached)
-		if req.CachedOnly && cleanup() {
+		if req.CachedOnly && cleanup(reasonUncachedTrial) {
 			return nil, err
 		}
 		return nil, pending(id, err)
@@ -480,7 +645,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup()
+		cleanup(reasonFailedTrial)
 		return nil, err
 	}
 	p.list.remember(req.InfoHash, id)
@@ -529,17 +694,63 @@ func (p *allDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 	return DirectLink{URL: out.Link, Size: out.Filesize, Expires: p.opts.Now().Add(allDebridLinkTTL)}, nil
 }
 
-func (p *allDebrid) Remove(ctx context.Context, torrentID string) error {
+type adRemovalHashKey struct{}
+
+func (p *allDebrid) Remove(ctx context.Context, torrentID string) (err error) {
 	if torrentID == "" {
 		return nil
 	}
-	p.list.forget(torrentID)
-	_, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/v4/magnet/delete", form: url.Values{"id": {torrentID}}})
+	defer scrubProviderError(ctx, &err, p.key)
+	var reply apiReply
+	remove := apiRequest{method: http.MethodPost, path: "/v4/magnet/delete", form: url.Values{"id": {torrentID}}, reply: &reply}
+	body, err := pacedCall(ctx, p.pace, remove, false, func(ctx context.Context, remove apiRequest) (json.RawMessage, error) {
+		if hash, ok := ctx.Value(adRemovalHashKey{}).(string); ok {
+			if err := p.checkUncachedRemoval(ctx, remove, torrentID, hash); err != nil {
+				return nil, err
+			}
+		}
+		return p.request(ctx, remove)
+	})
+	if err == nil {
+		var result struct {
+			Message string `json:"message"`
+		}
+		if reply.status != http.StatusOK || json.Unmarshal(body, &result) != nil || result.Message != "Magnet was successfully deleted" {
+			return fmt.Errorf("alldebrid: removal not confirmed (HTTP %d): %w", reply.status, ErrTransport)
+		}
+	}
+	if err == nil || errors.Is(err, ErrGone) {
+		p.list.forget(torrentID)
+	}
 	return err
 }
 
+// Recheck the exact item after removal pacing. The normal wire guard
+// still runs on the delete after this read returns.
+func (p *allDebrid) checkUncachedRemoval(ctx context.Context, remove apiRequest, id, hash string) error {
+	if !isInfoHashV1(strings.ToLower(hash)) || !reKeepNumericID.MatchString(id) {
+		return errRemovalKept
+	}
+	var reply apiReply
+	data, err := p.readOnAdmission(ctx, remove, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: &reply})
+	if err != nil {
+		return errors.Join(errRemovalKept, err)
+	}
+	ms, err := adMagnetList(data)
+	if reply.status != http.StatusOK || err != nil || len(ms) != 1 {
+		return errRemovalKept
+	}
+	m := ms[0]
+	if m.ID.String() != id || !strings.EqualFold(m.Hash, hash) || m.Error != nil || m.StatusCode == nil || *m.StatusCode < 0 || *m.StatusCode >= adStatusReady {
+		return errRemovalKept
+	}
+	return nil
+}
+
 func (p *allDebrid) Account(ctx context.Context) (Account, error) {
-	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
+	if !core.KeepWork(ctx) {
+		ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
+	}
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4/user"})
 	if err != nil {
 		return Account{}, err

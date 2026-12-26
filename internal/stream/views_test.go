@@ -25,6 +25,12 @@ var _ core.ViewReaderAt = (*source)(nil)
 // the network, from memory (hot buffer or RAM cache) and from the disk cache.
 func viewTestSource(t *testing.T) (*Engine, *source, []byte) {
 	t.Helper()
+	return viewTestSourceWith(t, nil)
+}
+
+// viewTestSourceWith is viewTestSource with the disk cache seen through wrap.
+func viewTestSourceWith(t *testing.T, wrap func(*segcache.Cache) core.SegmentCache) (*Engine, *source, []byte) {
+	t.Helper()
 	f := newFakeFetcher()
 	data := mkvBytes(11, 3_000_000)
 	doc := post(t, f, 100_000, postFile{name: "views.mkv", data: data})
@@ -36,7 +42,11 @@ func viewTestSource(t *testing.T) (*Engine, *source, []byte) {
 	mc := ramcache.New()
 	mc.SetBudget(700_000)
 	t.Cleanup(mc.Close)
-	e := newTestEngine(t, f, cache, Options{HotBufferBytes: 250_000, MemoryCache: mc})
+	var disk core.SegmentCache = cache
+	if wrap != nil {
+		disk = wrap(cache)
+	}
+	e := newTestEngine(t, f, disk, Options{HotBufferBytes: 250_000, MemoryCache: mc})
 	return e, openSource(t, e, "views", doc).(*source), data
 }
 
@@ -76,7 +86,7 @@ func allZero(p []byte) bool { return bytes.Count(p, []byte{0}) == len(p) }
 func TestViewsMatchCopiedReads(t *testing.T) {
 	e, src, data := viewTestSource(t)
 	r := rand.New(rand.NewPCG(5, 9))
-	var fetched, memory, disk int64
+	var fetched, memory int64
 	for range 300 {
 		off := r.Int64N(int64(len(data)))
 		n := 1 + r.IntN(1<<20)
@@ -85,31 +95,45 @@ func TestViewsMatchCopiedReads(t *testing.T) {
 		after := e.Stats()
 		fetched += after.Fetches - before.Fetches
 		memory += after.HotHits - before.HotHits
-		disk += after.CacheHits - before.CacheHits
 		want := make([]byte, n)
 		got, err := src.ReadAtContext(context.Background(), want, off)
 		if (err != nil && !errors.Is(err, io.EOF)) || !bytes.Equal(want[:got], data[off:off+int64(got)]) {
 			t.Fatalf("copying read at %d: %v", off, err)
 		}
 	}
-	readViews(t, src, data, int64(len(data))-5, 1<<20)
+	// An article can still serve readers from memory while its disk write
+	// runs, even after both caches have dropped it. Join the writes and
+	// clear those caches before checking that the short tail read uses disk.
+	tail := int64(len(data)) - 5
+	readViews(t, src, data, tail, 1<<20)
+	waitPersisted(e)
+	e.hot.evict(nil, nil)
+	e.hot.extended.Clear()
+	before := e.Stats()
+	readViews(t, src, data, tail, 1<<20)
+	disk := e.Stats().CacheHits - before.CacheHits
 	if fetched == 0 || memory == 0 || disk == 0 {
 		t.Fatalf("lent reads did not reach every tier: fetched %d, from memory %d, from disk %d", fetched, memory, disk)
 	}
 	t.Logf("lent segments: fetched %d, from memory %d, from disk %d", fetched, memory, disk)
 }
 
-// heldSegment reports whether v points into the bytes of a decoded segment the
-// hot buffer or the RAM cache holds now.
+// heldSegment reports whether v points into the bytes of a decoded segment
+// memory holds now for readers: the hot buffer, the RAM cache, or the
+// articles kept while their disk write runs.
 func heldSegment(e *Engine, rel string, v []byte) bool {
-	p := uintptr(unsafe.Pointer(unsafe.SliceData(v)))
+	within := func(seg *segData) bool {
+		return seg != nil && overlaps(v, seg.data)
+	}
 	for i := range 64 {
-		seg, ok := e.hot.get(segKey{rel, i})
-		if !ok || len(seg.data) == 0 {
-			continue
+		if seg, ok := e.hot.get(segKey{rel, i}); ok && within(seg) {
+			return true
 		}
-		lo := uintptr(unsafe.Pointer(unsafe.SliceData(seg.data)))
-		if p >= lo && p < lo+uintptr(len(seg.data)) {
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for k, p := range e.persisting {
+		if k.rel == rel && within(p.seg) {
 			return true
 		}
 	}
@@ -125,9 +149,10 @@ func overlaps(a, b []byte) bool {
 }
 
 // A view outlives its segment's place in memory unchanged: after the hot
-// buffer and the RAM cache have evicted it, garbage has been collected,
-// segment-sized buffers have been allocated and filled, and the same
-// segments have been read again into new memory.
+// buffer and the RAM cache have evicted it and its disk write has ended (an
+// article being written is kept for readers until then), garbage has been
+// collected, segment-sized buffers have been allocated and filled, and the
+// same segments have been read again into new memory.
 func TestViewsSurviveEviction(t *testing.T) {
 	e, src, data := viewTestSource(t)
 	type held struct {
@@ -149,9 +174,14 @@ func TestViewsSurviveEviction(t *testing.T) {
 		kept = append(kept, held{off, views})
 	}
 	// Evict: read the rest of the file through a small hot buffer and RAM
-	// cache, then drop what remains.
+	// cache, let every article reach the disk (until then readers take the
+	// article being written), then trim the hot buffer as if memory pressure
+	// took its budget to zero and clear shared RAM.
 	readViews(t, src, data, 0, len(data))
-	e.hot.dropRelease(src.rel.digest)
+	waitPersisted(e)
+	e.hot.mu.Lock()
+	e.hot.trimLocked(0)
+	e.hot.mu.Unlock()
 	e.hot.extended.Clear()
 	for _, h := range kept {
 		for _, v := range h.views {
@@ -185,6 +215,144 @@ func TestViewsSurviveEviction(t *testing.T) {
 			t.Fatalf("views at %d changed after eviction", h.off)
 		}
 	}
+	runtime.KeepAlive(junk)
+}
+
+// gatedWrites holds every disk write of the segment cache until open is
+// closed, so articles stay in the window where readers take them while they
+// are written.
+type gatedWrites struct {
+	*segcache.Cache
+	open chan struct{}
+}
+
+func (c *gatedWrites) Put(id string, seg int, b []byte) error {
+	<-c.open
+	return c.Cache.Put(id, seg, b)
+}
+
+func (c *gatedWrites) PutParts(id string, seg int, head, data []byte) error {
+	<-c.open
+	return c.Cache.PutParts(id, seg, head, data)
+}
+
+// placedView is a lent view and the file offset of its first byte.
+type placedView struct {
+	b   []byte
+	off int64
+}
+
+func placeViews(views [][]byte, off int64) []placedView {
+	out := make([]placedView, 0, len(views))
+	for _, v := range views {
+		out = append(out, placedView{v, off})
+		off += int64(len(v))
+	}
+	return out
+}
+
+// sameArticle reports whether overlapping views v and w are the same bytes
+// of the file at the same place in memory: one immutable article lent twice.
+// Memory that holds any other bytes of the file under a held view is
+// aliasing.
+func sameArticle(v, w placedView) bool {
+	pv, pw := int64(uintptr(unsafe.Pointer(unsafe.SliceData(v.b)))), int64(uintptr(unsafe.Pointer(unsafe.SliceData(w.b))))
+	return pv-pw == v.off-w.off
+}
+
+// A view held across eviction and re-reads never changes, wherever the
+// re-read is served from. Read while the articles' disk writes are held, a
+// re-read after the hot buffer and the RAM cache dropped them takes the
+// article being written: the very bytes the view holds, never other memory.
+// Once the writes end and memory is evicted again, a re-read comes from the
+// disk into new memory, never memory a held view uses.
+func TestHeldViewNeverAliasedAcrossEvictionAndReread(t *testing.T) {
+	var gate *gatedWrites
+	e, src, data := viewTestSourceWith(t, func(c *segcache.Cache) core.SegmentCache {
+		gate = &gatedWrites{Cache: c, open: make(chan struct{})}
+		return gate
+	})
+	release := sync.OnceFunc(func() { close(gate.open) })
+	t.Cleanup(release) // before the engine's close, which joins the writes
+	const off, n = 150_000, 800_000
+	held := placeViews(readViews(t, src, data, off, n), off)
+	want := bytes.Clone(data[off : off+n])
+	unchanged := func(step string) {
+		t.Helper()
+		got := make([]byte, 0, n)
+		for _, v := range held {
+			got = append(got, v.b...)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("held views changed %s", step)
+		}
+	}
+	evict := func() {
+		e.hot.mu.Lock()
+		e.hot.trimLocked(0)
+		e.hot.mu.Unlock()
+		e.hot.extended.Clear()
+	}
+	var junk [][]byte
+	churn := func() {
+		for range 3 {
+			runtime.GC()
+			for range 40 {
+				junk = append(junk, bytes.Repeat([]byte{0x5a}, 100_000))
+			}
+		}
+	}
+
+	// Evict while every article is still being written.
+	evict()
+	churn()
+	unchanged("after eviction")
+	inWrite := 0
+	for _, v := range held {
+		if heldSegment(e, src.rel.digest, v.b) {
+			inWrite++
+		}
+	}
+	if inWrite == 0 {
+		t.Fatal("no held view is of an article being written; the test does not reach that window")
+	}
+	again := placeViews(readViews(t, src, data, off, n), off)
+	shared := 0
+	for _, v := range held {
+		for _, w := range again {
+			if !overlaps(v.b, w.b) {
+				continue
+			}
+			if !sameArticle(v, w) {
+				t.Fatalf("a re-read lent memory under a held view (file offset %d) as file offset %d", v.off, w.off)
+			}
+			shared++
+		}
+	}
+	if shared == 0 {
+		t.Fatal("no re-read took an article being written; the test does not reach that window")
+	}
+	unchanged("after a re-read of articles being written")
+
+	// Let the writes end, evict again, and read from the disk.
+	release()
+	waitPersisted(e)
+	evict()
+	churn()
+	for _, v := range held {
+		if heldSegment(e, src.rel.digest, v.b) {
+			t.Fatal("a viewed article is still held in memory; the test did not evict it")
+		}
+	}
+	fromDisk := placeViews(readViews(t, src, data, off, n), off)
+	for _, v := range held {
+		for _, w := range fromDisk {
+			if overlaps(v.b, w.b) {
+				t.Fatalf("a re-read from the disk lent memory a held view still uses (file offset %d)", v.off)
+			}
+		}
+	}
+	unchanged("after a re-read from the disk")
 	runtime.KeepAlive(junk)
 }
 
@@ -338,60 +506,67 @@ func TestViewSinkSpoilMaterializesPriorViews(t *testing.T) {
 	}
 }
 
+type oversizedViewFetcher struct {
+	*fakeFetcher
+	id string
+}
+
+func (f oversizedViewFetcher) BodyPart(ctx context.Context, id string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
+	data, part, err := f.fakeFetcher.BodyPart(ctx, id, groups, prio)
+	if err == nil && id == f.id {
+		buf := make([]byte, len(data), maxLentSegmentBytes+1)
+		copy(buf, data)
+		data = buf
+	}
+	return data, part, err
+}
+
 // A repaired span or an oversized backing array is copied into p instead of
 // being lent as a view, even when earlier segments of the same read already
 // lent into the sink and p starts with stale bytes from a buffer pool.
 func TestViewsCopyRepairedSpansAndOversizedSegments(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		make func(raw []byte) *segData
+		name      string
+		oversized bool
 	}{
-		{
-			name: "repairedSpan",
-			make: func(raw []byte) *segData {
-				return &segData{
-					data:         bytes.Clone(raw),
-					begin:        100_000,
-					fileSize:     300_000,
-					total:        3,
-					name:         "views.mkv",
-					repairedSpan: true,
-				}
-			},
-		},
-		{
-			name: "oversizedCap",
-			make: func(raw []byte) *segData {
-				buf := make([]byte, len(raw), maxLentSegmentBytes+1)
-				copy(buf, raw)
-				return &segData{
-					data:       buf,
-					begin:      100_000,
-					fileSize:   300_000,
-					total:      3,
-					name:       "views.mkv",
-					rangeExact: true,
-				}
-			},
-		},
+		{name: "repairedSpan"},
+		{name: "oversizedCap", oversized: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeFetcher()
 			data := mkvBytes(19, 300_000)
 			doc := post(t, f, 100_000, postFile{name: "views.mkv", data: data})
-			e := newTestEngine(t, f, nil, Options{HotBufferBytes: 4 << 20, ReadAheadMin: 1, ReadAheadMax: 1})
+			var fetcher core.ArticleFetcher = f
+			if tc.oversized {
+				fetcher = oversizedViewFetcher{fakeFetcher: f, id: postID("views.mkv", 2)}
+			}
+			e := newTestEngine(t, fetcher, nil, Options{HotBufferBytes: maxLentSegmentBytes, ReadAheadMin: 1, ReadAheadMax: 1})
 			src := openSource(t, e, "views-cap-"+tc.name, doc).(*source)
 			pf := src.plan.vols[0]
-			// Warm slot 0 so it is lent first, then place the non-lendable segment in slot 1.
-			if _, err := src.ReadAtContext(context.Background(), make([]byte, 16), 0); err != nil {
+			// Warm only slot 0 so it is lent first and slot 1 remains
+			// available for the repaired span or oversized fetch.
+			if _, err := src.ReadMetadataAtContext(context.Background(), make([]byte, 16), 0); err != nil {
 				t.Fatal(err)
 			}
-			e.hot.put(segKey{src.rel.digest, pf.cacheSlot(1)}, tc.make(data[100_000:200_000]))
+			key := segKey{src.rel.digest, pf.cacheSlot(1)}
+			if !tc.oversized {
+				e.hot.put(key, &segData{
+					data:         bytes.Clone(data[100_000:200_000]),
+					begin:        100_000,
+					fileSize:     300_000,
+					total:        3,
+					name:         "views.mkv",
+					repairedSpan: true,
+				})
+			}
 			// Dirty buffer (as returned by playback's sync.Pool) spanning slots 0, 1 and 2.
 			p := bytes.Repeat([]byte{0x5a}, 200_000)
 			n, views, err := src.ReadViewsAtContext(context.Background(), p, 50_000)
 			if err != nil || n != len(p) || views != nil || !bytes.Equal(p, data[50_000:250_000]) {
 				t.Fatalf("ReadViewsAtContext = n=%d views=%v err=%v matches=%v", n, views != nil, err, bytes.Equal(p, data[50_000:250_000]))
+			}
+			if tc.oversized && e.hot.has(key) {
+				t.Fatal("oversized fetch was retained in the hot buffer")
 			}
 		})
 	}

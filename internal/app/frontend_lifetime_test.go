@@ -97,7 +97,7 @@ func TestNeutralServerLibrariesMatchPlexIncludingSpike(t *testing.T) {
 			DisableEnrichment: true,
 		}
 		server := plex.NewServer(deps)
-		got, want := serverLibraries(cfg), server.LibrarySections()
+		got, want := serverLibraries(cfg.Spike.Enabled), server.LibrarySections()
 		_ = server.Close()
 		if len(got) != len(want) {
 			t.Fatalf("spike=%v library count %d want %d", spike, len(got), len(want))

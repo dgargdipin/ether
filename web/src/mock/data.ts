@@ -191,25 +191,30 @@ export function posterFor(key: string, title: string, year?: number): string {
   const lines: string[] = [];
   for (const w of words) {
     const last = lines[lines.length - 1];
-    if (last && (last + " " + w).length <= 12) lines[lines.length - 1] = `${last} ${w}`;
+    if (last && (last + " " + w).length <= 11) lines[lines.length - 1] = `${last} ${w}`;
     else lines.push(w);
   }
-  const text = lines
-    .slice(0, 4)
+  const shown = lines.slice(0, 3);
+  const longest = Math.max(1, ...shown.map((l) => l.length));
+  const fs = Math.max(15, Math.min(24, Math.floor(164 / (longest * 0.68))));
+  const step = Math.round(fs * 1.2);
+  const baseY = 250 - (shown.length - 1) * step;
+  const text = shown
     .map(
       (l, i) =>
-        `<text x="20" y="${210 + i * 30}" font-family="Georgia,serif" font-size="26" font-weight="700" fill="white">${esc(l)}</text>`,
+        `<text x="16" y="${baseY + i * step}" font-family="Georgia,serif" font-size="${fs}" font-weight="700" fill="white">${esc(l)}</text>`,
     )
     .join("");
   return svgData(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300" viewBox="0 0 200 300"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${h},55%,42%)"/><stop offset="1" stop-color="hsl(${(h + 50) % 360},60%,14%)"/></linearGradient></defs><rect width="200" height="300" fill="url(#g)"/><circle cx="${40 + (hash(key + "c") % 120)}" cy="90" r="${38 + (hash(key) % 30)}" fill="white" fill-opacity="0.12"/>${text}<text x="20" y="285" font-family="Helvetica,Arial" font-size="13" fill="white" fill-opacity="0.7">${year ?? ""}</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300" viewBox="0 0 200 300"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${h},55%,42%)"/><stop offset="1" stop-color="hsl(${(h + 50) % 360},60%,14%)"/></linearGradient></defs><rect width="200" height="300" fill="url(#g)"/><circle cx="${40 + (hash(key + "c") % 120)}" cy="90" r="${38 + (hash(key) % 30)}" fill="white" fill-opacity="0.12"/>${text}<text x="16" y="285" font-family="Helvetica,Arial" font-size="13" fill="white" fill-opacity="0.7">${year ?? ""}</text></svg>`,
   );
 }
 
 export function backdropFor(key: string, title: string): string {
   const h = hash(key) % 360;
+  const fs = Math.max(18, Math.min(34, Math.floor(552 / Math.max(1, title.length * 0.65))));
   return svgData(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="0.6"><stop offset="0" stop-color="hsl(${(h + 30) % 360},45%,30%)"/><stop offset="1" stop-color="hsl(${h},55%,10%)"/></linearGradient></defs><rect width="640" height="360" fill="url(#g)"/><circle cx="480" cy="140" r="120" fill="white" fill-opacity="0.08"/><text x="36" y="320" font-family="Georgia,serif" font-size="34" font-weight="700" fill="white" fill-opacity="0.85">${esc(title)}</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="0.6"><stop offset="0" stop-color="hsl(${(h + 30) % 360},45%,30%)"/><stop offset="1" stop-color="hsl(${h},55%,10%)"/></linearGradient></defs><rect width="640" height="360" fill="url(#g)"/><circle cx="480" cy="140" r="120" fill="white" fill-opacity="0.08"/><text x="36" y="320" font-family="Georgia,serif" font-size="${fs}" font-weight="700" fill="white" fill-opacity="0.85">${esc(title)}</text></svg>`,
   );
 }
 

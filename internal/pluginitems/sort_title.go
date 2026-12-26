@@ -18,12 +18,6 @@ func SortTitle(s string) string {
 	return core.TitleSortKey(s)
 }
 
-// FoldSortTitle normalizes an explicit sort title to lowercase with Latin
-// diacritics and ligatures folded to base ASCII letters and numeric collation.
-func FoldSortTitle(s string) string {
-	return core.FoldSortTitle(s)
-}
-
 // foldFieldWords applies the same case, diacritic, ligature, and word-boundary
 // folding used by plugin people search (experience.peopleFoldedWords).
 func foldFieldWords(value string) []string {

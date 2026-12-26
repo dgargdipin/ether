@@ -29,7 +29,7 @@ type ProfileGroup struct {
 const profileRequiresPIN = `(u.is_owner=1 OR (u.is_home=1 AND u.plex_id IS NOT NULL AND COALESCE(u.plex_home_pin,1)=1))`
 
 func (g *Grants) ProfileGroups(ctx context.Context) ([]ProfileGroup, error) {
-	rows, err := g.db.QueryContext(ctx, `SELECT g.id,g.name,g.revision,g.updated_at,m.viewer_id FROM vela_profile_groups g LEFT JOIN vela_profile_group_members m ON m.group_id=g.id ORDER BY LOWER(g.name),g.id,m.viewer_id`)
+	rows, err := g.db.QueryContext(ctx, `SELECT g.id,g.name,g.revision,g.updated_at,m.viewer_id FROM vela_profile_groups g LEFT JOIN vela_profile_group_members m ON m.group_id=g.id ORDER BY LOWER(g.name),g.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -48,6 +48,9 @@ func (g *Grants) ProfileGroups(ctx context.Context) ([]ProfileGroup, error) {
 			last := &groups[len(groups)-1]
 			last.ViewerIDs = append(last.ViewerIDs, member.Int64)
 		}
+	}
+	for i := range groups {
+		slices.Sort(groups[i].ViewerIDs)
 	}
 	return groups, rows.Err()
 }
@@ -245,6 +248,7 @@ func (g *Grants) commitProfileRevocations(tx *sql.Tx, scopes []string) error {
 	if err := g.commitProfiles(tx); err != nil {
 		return err
 	}
+	g.revocations.Add(1)
 	g.notifyProfileRevocations(scopes)
 	return nil
 }

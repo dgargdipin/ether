@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 )
 
@@ -71,9 +73,8 @@ func (*playlistURLLive) Serve(w http.ResponseWriter, r *http.Request, _ *core.Vi
 	}
 }
 
-// Follow authored URLs through the real mounted frontend and broker, including
-// relative resolution at each playlist level. Backends are offline fakes; this
-// proves route/dispatch parity, not encoder transport or decoded playback.
+// Follow authored URLs through the mounted frontend and broker after an IPv6
+// hand-off. Offline encoder fakes let the test check routing and authorization.
 func TestMediaBrowserAuthoredHLSURLs(t *testing.T) {
 	for _, protocol := range []frontend.Protocol{"jellyfin", "emby"} {
 		for _, kind := range []string{"local-vod", "local-live", "distributed-vod-no-abr", "distributed-vod-one-rung", "distributed-vod-abr"} {
@@ -110,6 +111,7 @@ func TestMediaBrowserAuthoredHLSURLs(t *testing.T) {
 				defer b.Close(ctx)
 				viewer, device := &core.Viewer{ID: 2}, core.Device{ID: "tv"}
 				req := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: protocol, Item: core.MovieKey(1), Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true}}}
+				req.Caps.ClientIP = "2001:db8::10"
 				if kind == "local-live" {
 					req.Item, req.Channel = 0, "channel"
 				}
@@ -129,7 +131,27 @@ func TestMediaBrowserAuthoredHLSURLs(t *testing.T) {
 				if protocol == "emby" {
 					front = mediabrowser.Emby{MachineID: "test"}
 				}
-				inst, err := front.Mount(ctx, frontend.Host{Sessions: BindSurface(b, protocol), Identity: frontendtest.Identity{}})
+				identity := frontendtest.GrantDeviceIdentity{
+					Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*core.Viewer, error) {
+						if token != "account-token" {
+							return nil, core.ErrUnauthorized
+						}
+						return viewer, nil
+					}},
+					ResolveGrantDeviceFunc: func(_ context.Context, token, claim string) (*core.Viewer, core.Device, time.Time, error) {
+						if token != "account-token" || (claim != "" && claim != device.ID) {
+							return nil, core.Device{}, time.Time{}, core.ErrUnauthorized
+						}
+						return viewer, device, time.Now().Add(time.Hour), nil
+					},
+				}
+				inst, err := front.Mount(ctx, frontend.Host{
+					Sessions: BindSurface(b, protocol), Identity: identity,
+					ClientIP: func(r *http.Request) (netip.Addr, bool) {
+						peer, err := netip.ParseAddrPort(r.RemoteAddr)
+						return peer.Addr(), err == nil
+					},
+				})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -143,21 +165,23 @@ func TestMediaBrowserAuthoredHLSURLs(t *testing.T) {
 							t.Fatalf("playlist cycle at %s", path)
 						}
 						seen[path] = true
+						parent, err := url.Parse(path)
+						if err != nil {
+							t.Fatal(err)
+						}
 						w := httptest.NewRecorder()
-						inst.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+						r := httptest.NewRequest(http.MethodGet, path, nil)
+						r.RemoteAddr = "[2001:db8::20]:1234"
+						inst.Handler().ServeHTTP(w, r)
 						if w.Code != http.StatusOK {
 							t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
 						}
-						if !strings.HasSuffix(path, ".m3u8") {
+						if !strings.HasSuffix(parent.Path, ".m3u8") {
 							segments++
 							if w.Body.String() != "segment-0" {
 								t.Fatalf("wrong segment %q", w.Body.String())
 							}
 							return
-						}
-						parent, err := url.Parse(path)
-						if err != nil {
-							t.Fatal(err)
 						}
 						children := 0
 						for _, line := range strings.Split(w.Body.String(), "\n") {
@@ -176,13 +200,21 @@ func TestMediaBrowserAuthoredHLSURLs(t *testing.T) {
 							t.Fatalf("empty playlist %s", path)
 						}
 					}
-					follow(prefix + path)
 					want := 1
 					if kind == "distributed-vod-abr" {
 						want = 2
 					}
-					if segments != want {
-						t.Fatalf("got %d segments, want %d", segments, want)
+					starts := []string{path}
+					if kind != "local-live" {
+						starts = append(starts, "/Videos/"+ids.RatingKeyGUID(req.Item)+"/master.m3u8?PlaySessionId="+session.ID+"&api_key=account-token")
+					}
+					for _, start := range starts {
+						clear(seen)
+						segments = 0
+						follow(prefix + start)
+						if segments != want {
+							t.Fatalf("got %d segments, want %d", segments, want)
+						}
 					}
 				}
 			})

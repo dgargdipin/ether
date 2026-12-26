@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 var allowedSiloTypes = map[string]bool{
@@ -86,14 +89,14 @@ func isEmptyPresentations(p core.Presentations) bool {
 
 // List returns every library in owner order: sort, then id (§1.3).
 func (s *Service) listDB(ctx context.Context) ([]core.Library, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+libraryCols+` FROM libraries WHERE deleted=0 ORDER BY sort, id`)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT `+libraryCols+` FROM libraries WHERE deleted=0 ORDER BY sort, id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []core.Library
 	for rows.Next() {
-		lib, err := scanLibrary(rows)
+		lib, err := s.scanLibrary(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -195,7 +198,7 @@ func cloneRule(r core.LibraryExclusion) core.LibraryExclusion {
 
 func cloneLibrary(lib core.Library) core.Library {
 	lib.PresentOverrides.Adapters = maps.Clone(lib.PresentOverrides.Adapters)
-	lib.Sources = append([]string(nil), lib.Sources...)
+	lib.Sources = slices.Clone(lib.Sources)
 	if len(lib.Rules) > 0 {
 		rules := make([]core.LibraryExclusion, len(lib.Rules))
 		for i, r := range lib.Rules {
@@ -229,20 +232,29 @@ func (s *Service) ByKey(ctx context.Context, key string) (core.Library, error) {
 
 // Create saves a library with sources and visible visibility rules.
 func (s *Service) Create(ctx context.Context, name string, mediaType core.MediaType, rules []core.LibraryExclusion, fallback string, p core.Presentations, options ...CreateOption) (core.Library, error) {
-	mediaType = core.MediaType(core.NormalizeRuleMediaType(string(mediaType)))
+	return s.CreateWithSources(ctx, name, mediaType, rules, fallback, p, nil, options...)
+}
+
+// CreateWithSources commits the library and its newly declared sources together.
+func (s *Service) CreateWithSources(ctx context.Context, name string, mediaType core.MediaType, rules []core.LibraryExclusion, fallback string, p core.Presentations, attach func(*sql.Tx, core.Library) ([]string, error), options ...CreateOption) (core.Library, error) {
+	if strings.EqualFold(strings.TrimSpace(string(mediaType)), "mixed") {
+		mediaType = ""
+	} else {
+		mediaType = core.MediaType(core.NormalizeRuleMediaType(string(mediaType)))
+	}
 	rules = core.NormalizeLibraryRules(rules)
 	name = strings.TrimSpace(name)
 	slug := slugify(name)
 	if name == "" || slug == "" {
 		return core.Library{}, fmt.Errorf("%w: library needs a name with letters or digits", ErrInvalid)
 	}
-	if !SupportsCatalogueKind(mediaType) {
-		return core.Library{}, fmt.Errorf("%w: library type must be movie or show", ErrInvalid)
+	if mediaType != "" && !SupportsCatalogueKind(mediaType) {
+		return core.Library{}, fmt.Errorf("%w: library type must be movie, show, home-video, or empty for mixed", ErrInvalid)
 	}
 	if err := validatePresentations(p); err != nil {
 		return core.Library{}, err
 	}
-	if _, err := s.compileCatalogueRules(rules, fallback); err != nil {
+	if _, err := s.compileCatalogueRules(ctx, rules, fallback); err != nil {
 		return core.Library{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -271,6 +283,12 @@ func (s *Service) Create(ctx context.Context, name string, mediaType core.MediaT
 	lib, err = s.insert(ctx, tx, lib)
 	if err != nil {
 		return core.Library{}, err
+	}
+	if attach != nil {
+		lib.Sources, err = attach(tx, lib)
+		if err != nil {
+			return core.Library{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return core.Library{}, err
@@ -371,7 +389,7 @@ func (s *Service) CreateLocalFolders(ctx context.Context, name string, p core.Pr
 		return core.Library{}, err
 	}
 	lib := core.Library{
-		ID: id, Key: key, Name: name, Source: core.LibraryLocalFolders,
+		ID: id, Key: key, Name: name, Source: core.LibraryCatalog, Sources: []string{},
 		Present: p, Sort: int(id),
 	}
 	for _, option := range options {
@@ -480,7 +498,7 @@ func (s *Service) libraryForPluginKind(ctx context.Context, pluginID, kindKey st
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return core.Library{}, err
 	}
-	lib, err := scanLibrary(s.db.QueryRowContext(ctx,
+	lib, err := s.scanLibrary(s.db.QueryRowContext(ctx,
 		`SELECT `+libraryCols+` FROM libraries WHERE source = 'plugin' AND plugin_id = ? AND kind_key = ? AND deleted=0`, pluginID, kindKey))
 	if errors.Is(err, sql.ErrNoRows) {
 		return core.Library{}, core.ErrNotFound
@@ -609,12 +627,28 @@ func validateLibraryReferences(rules []core.LibraryExclusion, id core.LibraryID)
 // on a built-in or filter library. Rules on a single-type library are pinned
 // to that library's media type.
 func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.LibraryExclusion, visibilityDefault string) error {
+	return s.SetRuleSettings(ctx, id, rules, visibilityDefault, nil)
+}
+
+// SetRuleSettings saves rules and the optional specials switch together.
+func (s *Service) SetRuleSettings(ctx context.Context, id core.LibraryID, rules []core.LibraryExclusion, visibilityDefault string, specials *bool) error {
 	lib, err := s.Get(ctx, id)
 	if err != nil {
 		return err
 	}
+	var showSpecials *int
+	if specials != nil {
+		if !lib.SupportsSeasonRules() {
+			return ErrInvalid
+		}
+		value := 0
+		if *specials {
+			value = 1
+		}
+		showSpecials = &value
+	}
 	pinnedType := ""
-	if lib.IsPluginBacked() || lib.Source == core.LibraryLocalFolders {
+	if lib.IsPluginBacked() || lib.HasFolderSources() || lib.FolderOnly() || lib.MediaType == "" {
 		pinnedType = "mixed"
 	}
 	switch {
@@ -626,6 +660,16 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 	normalized := make([]core.LibraryExclusion, len(rules))
 	for i, r := range core.NormalizeLibraryRules(rules) {
 		cp := cloneRule(r)
+		if core.IsSeasonRule(cp) {
+			// Season rules judge a show's seasons, so a library that can hold
+			// shows may carry them; they keep their own media type.
+			if !lib.SupportsSeasonRules() {
+				return fmt.Errorf("%w: season rules apply to libraries with TV shows only", ErrInvalid)
+			}
+			cp.MediaType = core.RuleMediaSeason
+			normalized[i] = cp
+			continue
+		}
 		if pinnedType != "" {
 			cp.MediaType = pinnedType
 		} else if cp.MediaType == "" {
@@ -635,14 +679,14 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 	}
 	compile := s.compileCatalogueRules
 	if lib.IsPluginBacked() {
-		compile = func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+		compile = func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 			if s.compilePluginPolicy != nil {
 				return s.compilePluginPolicy(ctx, lib.ID, specs, fallback)
 			}
 			return libraryfilter.CompilePluginPolicy(specs, fallback, nil)
 		}
 	}
-	if _, err := compile(normalized, visibilityDefault); err != nil {
+	if _, err := compile(ctx, normalized, visibilityDefault); err != nil {
 		return fmt.Errorf("%w: %s", ErrInvalid, err.Error())
 	}
 	if err := validateLibraryReferences(normalized, id); err != nil {
@@ -660,8 +704,8 @@ func (s *Service) SetRules(ctx context.Context, id core.LibraryID, rules []core.
 		}
 		rulesJSON = string(b)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE libraries SET rules = ?, visibility_default = ?, updated_at = ? WHERE id = ?`,
-		rulesJSON, vis, s.now().Unix(), int64(id))
+	res, err := s.db.ExecContext(ctx, `UPDATE libraries SET rules = ?, visibility_default = ?, show_specials = COALESCE(?, show_specials), updated_at = ? WHERE id = ? AND deleted=0`,
+		rulesJSON, vis, showSpecials, s.now().Unix(), int64(id))
 	if err != nil {
 		return err
 	}
@@ -706,7 +750,22 @@ func (s *Service) Delete(ctx context.Context, id core.LibraryID) error {
 }
 
 // ListCurrent bypasses the presentation cache for admission decisions.
-func (s *Service) ListCurrent(ctx context.Context) ([]core.Library, error) { return s.listDB(ctx) }
+func (s *Service) ListCurrent(ctx context.Context) ([]core.Library, error) {
+	if !reqmemo.PageSnapshot(ctx) {
+		return s.listDB(ctx)
+	}
+	libs, err := reqmemo.Snapshot(ctx, fmt.Sprintf("libraries:current:%p", s), func() ([]core.Library, error) {
+		return s.listDB(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Library, len(libs))
+	for i, lib := range libs {
+		out[i] = cloneLibrary(lib)
+	}
+	return out, nil
+}
 
 // RestorePluginLibrary is an explicit owner action. Keeping the original row
 // preserves item references, owner settings and the exact plugin/kind identity.
@@ -780,7 +839,7 @@ func (s *Service) LegacyPluginSections(ctx context.Context) (map[int]core.MediaT
 
 // Retained returns declaration identity for plugin cleanup, including tombstones.
 func (s *Service) Retained(ctx context.Context, id core.LibraryID) (core.Library, error) {
-	return scanLibrary(s.db.QueryRowContext(ctx, "SELECT "+libraryCols+" FROM libraries WHERE id=?", int64(id)))
+	return s.scanLibrary(s.db.QueryRowContext(ctx, "SELECT "+libraryCols+" FROM libraries WHERE id=?", int64(id)))
 }
 
 // ListRetained includes deleted declarations solely for already admitted media.
@@ -793,7 +852,7 @@ func (s *Service) ListRetained(ctx context.Context) ([]core.Library, error) {
 	defer rows.Close()
 	var out []core.Library
 	for rows.Next() {
-		lib, err := scanLibrary(rows)
+		lib, err := s.scanLibrary(rows)
 		if err != nil {
 			return nil, err
 		}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/logredact"
@@ -34,6 +35,18 @@ func (s *Service) localEpisodeIdentity(ctx context.Context, t *core.Title, req c
 	if show == 0 {
 		return localIdentity{}
 	}
+	names := episodeIdentityNames(t, req, results)
+	facts, err := s.episodeIdentity(ctx, show, t.EpisodeOrder, req.Season, req.Episode, names)
+	if err != nil {
+		if debuggate.Enabled(ctx, s.log) {
+			s.log.Debug("local episode identity unavailable", "show", show, "outcome", logredact.ErrorKind(err))
+		}
+		return localIdentity{}
+	}
+	return localIdentity{facts}
+}
+
+func episodeIdentityNames(t *core.Title, req core.SearchRequest, results []core.Release) []string {
 	names := []string{req.Title}
 	if t.ShowOriginalTitle != "" && t.ShowOriginalTitle != req.Title {
 		names = append(names, t.ShowOriginalTitle)
@@ -59,14 +72,98 @@ func (s *Service) localEpisodeIdentity(ctx context.Context, t *core.Title, req c
 			names = append(names, rel.Info.Title)
 		}
 	}
-	facts, err := s.episodeIdentity(ctx, show, t.EpisodeOrder, req.Season, req.Episode, names)
-	if err != nil {
-		if debuggate.Enabled(ctx, s.log) {
-			s.log.Debug("local episode identity unavailable", "show", show, "outcome", logredact.ErrorKind(err))
-		}
-		return localIdentity{}
+	return names
+}
+
+// WithVersionEpisodeIdentityPage prepares the local identity facts for cards
+// that may rank native files, cached streaming copies, or a Plex release set.
+// VersionSlots still chooses the actual candidate pool and rechecks its identity.
+func (s *Service) WithVersionEpisodeIdentityPage(ctx context.Context, viewer *core.User, titles []core.Title, plex bool, held func(*core.Title) bool, c *catalog.Catalog) context.Context {
+	if s == nil || s.episodeIdentity == nil || c == nil || len(titles) < 2 || s.resolverCfg().OneVersionPerResolution || ctx.Err() != nil {
+		return ctx
 	}
-	return localIdentity{facts}
+	type card struct {
+		title     *core.Title
+		search    core.SearchRequest
+		local     []core.Release
+		streaming []core.Release
+	}
+	var cards []card
+	var positional []core.RatingKey
+	fileCtx := ctx
+	if viewer != nil {
+		fileCtx = core.WithCatalogViewer(fileCtx, viewer)
+	}
+	for i := range titles {
+		title := &titles[i]
+		if title.Key.Kind() != core.KindEpisode || (title.ManualType != "" && title.ManualSearch == "") {
+			continue
+		}
+		search := s.cachedSearchRequest(title)
+		files := s.localFilesFor(fileCtx, search)
+		if len(files) == 0 && (held == nil || !held(title)) {
+			continue
+		}
+		item := card{title: title, search: search, local: files}
+		if plex {
+			positional = append(positional, title.Key)
+		} else {
+			results, _ := s.peekSearchCache(searchCacheKey(search))
+			item.streaming = streamingVersionReleases(results)
+			if len(files) == 0 && len(item.streaming) == 0 {
+				continue
+			}
+		}
+		cards = append(cards, item)
+	}
+	if len(cards) < 2 {
+		return ctx
+	}
+	ctx = s.withReleaseSetPage(ctx, positional)
+	requests := make([]catalog.EpisodeIdentityRequest, 0, len(cards))
+	for _, item := range cards {
+		t, req := item.title, item.search
+		show := cmp.Or(t.ShowKey, req.ArrTitleKey)
+		if req.Type != core.TypeEpisode || show == 0 {
+			continue
+		}
+		names := episodeIdentityNames(t, req, nil)
+		names = appendIdentityNames(names, episodeIdentityNames(t, req, item.local))
+		names = appendIdentityNames(names, episodeIdentityNames(t, req, item.streaming))
+		if plex {
+			members := s.releaseSetMembersForPage(ctx, t.Key)
+			if len(members) == 0 {
+				entry, found := s.searchEntry(searchCacheKey(req))
+				if !found || !entry.completeForVersionSlots() {
+					continue
+				}
+			}
+			evidence := make([]core.Release, 0, len(members)+len(item.local)+1)
+			for _, member := range members {
+				evidence = append(evidence, member.rel)
+			}
+			if pin, ok := s.PinFor(t.Key); ok {
+				evidence = withRelease(evidence, pin.Release)
+			}
+			for _, local := range item.local {
+				evidence = withRelease(evidence, local)
+			}
+			names = appendIdentityNames(names, episodeIdentityNames(t, req, evidence))
+		}
+		requests = append(requests, catalog.EpisodeIdentityRequest{
+			Show: show, Order: t.EpisodeOrder, Season: req.Season, Episode: req.Episode, Names: names,
+		})
+	}
+	return c.WithEpisodeIdentityPage(ctx, requests)
+}
+
+func appendIdentityNames(names, more []string) []string {
+	for _, name := range more {
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (f localIdentity) shared(req core.SearchRequest) bool {
@@ -190,7 +287,7 @@ func (f localIdentity) evidenceAfterCheck(rel core.Release, t *core.Title, req c
 	if conflict {
 		return ""
 	}
-	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	year := episodeSeriesYearFor(rel, t, req)
 	if longRunningEpisodeYear(rel, t, req, year) {
 		return "corroborated long-running series episode"
 	}
@@ -338,7 +435,7 @@ func (f localIdentity) reject(rel core.Release, t *core.Title, req core.SearchRe
 		return reason
 	}
 	idMatch, _ := releaseparse.CompareTitleIDs(rel.ReportedTitleIDs(), req.IDs)
-	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	year := episodeSeriesYearFor(rel, t, req)
 	primary := releaseparse.TitleMatches(rel.Info, req.Title) ||
 		(t != nil && t.ShowOriginalTitle != "" && releaseparse.TitleMatches(rel.Info, t.ShowOriginalTitle)) ||
 		(req.EnglishTitle != "" && releaseparse.TitleMatches(rel.Info, req.EnglishTitle)) ||
@@ -381,7 +478,14 @@ func (f localIdentity) reject(rel core.Release, t *core.Title, req core.SearchRe
 // another by release groups (segments vs broadcast episodes) carry the same
 // SxxEyy on different content; the episode title tells them apart.
 func (f localIdentity) otherEpisode(rel core.Release, t *core.Title, req core.SearchRequest) string {
-	if releaseparse.ExactNumberedEpisode(rel.Name, rel.Info, req.Season, req.Episode) {
+	if date, reason := releaseparse.BroadcastMatch(rel, req); !date.IsZero() {
+		return reason
+	}
+	exact := releaseparse.ExactNumberedEpisode(rel.Name, rel.Info, req.Season, req.Episode)
+	if req.EpisodeCrosswalk != nil {
+		exact = len(rel.Info.Episodes) == 1 && crosswalkEpisodeMatches(rel, req)
+	}
+	if exact {
 		if releaseparse.EpisodeSubtitleConflict(rel.Name, t, func() map[core.RatingKey][]string { return f.StoredTitles }) {
 			return "episode title mismatch"
 		}

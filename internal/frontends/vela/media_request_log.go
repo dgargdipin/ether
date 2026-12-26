@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 )
 
@@ -32,6 +33,11 @@ func logMediaRequest(log *slog.Logger, r *http.Request, out *requestlog.Recorder
 		slog.String("range", r.Header.Get("Range")), slog.Int("status", status),
 		slog.String("contentRange", out.ContentRange), slog.Int64("bytes", written),
 		slog.Duration("dur", time.Since(start)), slog.Bool("writeFailed", out.WriteFailed), slog.Bool("clientAborted", aborted),
+	}
+	// Successful responses establish that the owning device's media grant
+	// was accepted. Keep the existing client field for regular logs.
+	if clientID != "" && status >= 200 && status < 300 {
+		attrs = append(attrs, slog.String("device_key", frontend.PlaybackClientID("vela", clientID)))
 	}
 	if strings.Contains(loggedPath, "/subtitles/") {
 		attrs = append(attrs, slog.String("contentType", out.Header().Get("Content-Type")))

@@ -28,7 +28,7 @@ func TestNamedFacetIDsAuthorizationAndBounds(t *testing.T) {
 		s.d.VisibilityRows = nil
 		if partial {
 			s.d.VisibilityRows = func(_ context.Context, keys []core.RatingKey, facts core.TitleFacts) (map[core.RatingKey]core.Title, error) {
-				if len(keys) != 1 || keys[0] != title.Key || (facts != core.FactGenres|core.FactHomeRelease && facts != core.FactStudios|core.FactHomeRelease) {
+				if len(keys) != 1 || keys[0] != title.Key || facts != core.FactGenres|core.FactStudios|core.FactHomeRelease {
 					t.Fatalf("unexpected policy read: %v %v", keys, facts)
 				}
 				row := title

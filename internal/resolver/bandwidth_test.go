@@ -22,3 +22,20 @@ func TestClientBitrateFitBeatsVerifiedLargeSource(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestedSourceSizeBeatsBitrateFit(t *testing.T) {
+	oversize := core.Release{ID: "oversize", Info: core.ReleaseInfo{Height: 1080}}
+	fitting := core.Release{ID: "fitting", Info: core.ReleaseInfo{Height: 720}}
+	// Its label says 720p, but the probed picture is too wide for the preset.
+	wide := core.Release{ID: "wide", Info: core.ReleaseInfo{Height: 720}}
+	probe := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Width: 1440, Height: 700}}}
+	cands := []candidate{
+		{rel: oversize, sizeFit: sourceSizeFit(oversize, core.MediaInfo{}, 1280, 720), bandwidth: 1, langOK: true},
+		{rel: wide, sizeFit: sourceSizeFit(wide, probe, 1280, 720), bandwidth: 1, langOK: true},
+		{rel: fitting, sizeFit: sourceSizeFit(fitting, core.MediaInfo{}, 1280, 720), bandwidth: -1, langOK: true, fallback: true},
+	}
+	favorSourceSize(cands)
+	if cands[0].rel.ID != fitting.ID || cands[1].rel.ID != oversize.ID || cands[2].rel.ID != wide.ID {
+		t.Fatalf("unexpected size ranking: %s, %s, %s", cands[0].rel.ID, cands[1].rel.ID, cands[2].rel.ID)
+	}
+}

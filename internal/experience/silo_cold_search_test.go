@@ -19,6 +19,11 @@ import (
 )
 
 func TestSiloSearchFindsMovieOutsideLocalCatalogue(t *testing.T) {
+	t.Run("fallback", func(t *testing.T) { testSiloSearchFindsMovieOutsideLocalCatalogue(t, false) })
+	t.Run("indexed", func(t *testing.T) { testSiloSearchFindsMovieOutsideLocalCatalogue(t, true) })
+}
+
+func testSiloSearchFindsMovieOutsideLocalCatalogue(t *testing.T, indexed bool) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +51,7 @@ func TestSiloSearchFindsMovieOutsideLocalCatalogue(t *testing.T) {
 	t.Cleanup(cat.WaitRefreshes)
 	cat.SetNow(func() time.Time { return time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC) })
 	viewer := &core.User{ID: 231}
-	service, err := NewService(ServiceDeps{
+	deps := ServiceDeps{
 		Active:     func(context.Context, int64) (*core.User, error) { return viewer, nil },
 		Libraries:  []Library{{ID: 1, Type: core.TypeMovie}},
 		Visibility: Visibility{GetTitle: cat.CachedGet, SectionFor: func(core.MediaType) (int, bool) { return 1, true }},
@@ -59,7 +64,14 @@ func TestSiloSearchFindsMovieOutsideLocalCatalogue(t *testing.T) {
 		NoProviderWait: func(ctx context.Context) context.Context {
 			return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
 		},
-	})
+	}
+	if indexed {
+		deps.StoredRootSearchPage = cat.StoredRootSearchPage
+		deps.PageExclusions = func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{}
+		}
+	}
+	service, err := NewService(deps)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,13 +12,7 @@ import (
 
 func newPrepareWaitHarness(t *testing.T) *harness {
 	t.Helper()
-	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})
-	// A real listener prevents synctest from advancing. Preparation uses
-	// the fake engine directly.
-	if err := h.m.srv.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return h
+	return newBubbleHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})
 }
 
 // A WebDAV read waits a bounded time on a cold preparation (ErrPrepareSlow)

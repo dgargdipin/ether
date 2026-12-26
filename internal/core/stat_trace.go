@@ -33,6 +33,9 @@ type StatTraceStats struct {
 	// RetentionDemoted counts providers asked after the others because the
 	// post is older than their learned retention.
 	RetentionDemoted int
+	// Undecided records a provider error that remained unresolved when
+	// sampling stopped.
+	Undecided bool
 }
 
 // Update applies fn to the trace under its lock.

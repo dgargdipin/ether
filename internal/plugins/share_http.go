@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -18,7 +19,15 @@ const defaultShareConnections = 2
 
 func parseShareURL(raw string) *url.URL {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !ip.IsPrivate() || ip.Zone() != "" {
+			return nil
+		}
+	} else if u.Scheme != "https" {
 		return nil
 	}
 	return u
@@ -109,11 +118,14 @@ func configuredShareLimits(row settingsRow, settings map[string]any) map[string]
 // RangeBasicAuth resolves the sign-in once at stream open. The transport adds
 // it to a private request copy, after the reader's live URL permission check.
 func (m *Manager) RangeBasicAuth(ctx context.Context, pluginID, rawURL string, auth core.HTTPBasicAuth, connections int, playback bool) (func(http.RoundTripper) http.RoundTripper, int, error) {
-	const denied = "the file must be inside the approved HTTPS share"
+	const denied = "the file must be inside the approved share"
 	h := &host{m: m, plugin: pluginID}
 	record, err := h.checkSecretAccess(ctx, auth.PasswordSecret)
 	if err != nil {
 		return nil, 0, err
+	}
+	if record.Shadow {
+		return nil, 0, ErrPermissionDenied
 	}
 	row, err := m.store.requestSettings(ctx, pluginID)
 	if err != nil {
@@ -122,7 +134,7 @@ func (m *Manager) RangeBasicAuth(ctx context.Context, pluginID, rawURL string, a
 	settings := runtimeContentSettings(record, row)
 	configured, _ := settings[auth.AddressSetting].(string)
 	address, target := parseShareURL(configured), parseShareURL(rawURL)
-	if !withinShare(address, target) {
+	if !withinShare(address, target) || (target.Scheme == "http" && !auth.AllowPrivateHTTP) {
 		return nil, 0, fmt.Errorf("%w: %s", ErrPermissionDenied, denied)
 	}
 	if _, _, err := m.AuthorizeLiveStreamURL(ctx, pluginID, target); err != nil {
@@ -130,6 +142,12 @@ func (m *Manager) RangeBasicAuth(ctx context.Context, pluginID, rawURL string, a
 	}
 
 	username, _ := settings[auth.UsernameSetting].(string)
+	if auth.UsernameSecret != "" {
+		username, err = h.SecretGet(ctx, auth.UsernameSecret)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	username = strings.TrimSpace(username)
 	_, password := contentEnvironment(record.Manifest, auth.PasswordSecret)
 	if password == "" {
@@ -158,11 +176,23 @@ func (m *Manager) RangeBasicAuth(ctx context.Context, pluginID, rawURL string, a
 				if !withinShare(address, target) {
 					return 0, fmt.Errorf("%w: %s", safefetch.ErrBlocked, denied)
 				}
+				currentRecord, err := h.checkSecretAccess(ctx, auth.PasswordSecret)
+				if err != nil {
+					return 0, fmt.Errorf("%w: %w", safefetch.ErrBlocked, err)
+				}
+				if currentRecord.Shadow {
+					return 0, fmt.Errorf("%w: %w", safefetch.ErrBlocked, ErrPermissionDenied)
+				}
+				if auth.UsernameSecret != "" {
+					if _, err := h.checkSecretAccess(ctx, auth.UsernameSecret); err != nil {
+						return 0, fmt.Errorf("%w: %w", safefetch.ErrBlocked, err)
+					}
+				}
 				row, err := m.store.requestSettings(ctx, pluginID)
 				if err != nil {
 					return 0, err
 				}
-				settings := runtimeContentSettings(record, row)
+				settings := runtimeContentSettings(currentRecord, row)
 				current, _ := settings[auth.AddressSetting].(string)
 				if !withinShare(parseShareURL(current), target) {
 					return 0, fmt.Errorf("%w: %s", safefetch.ErrBlocked, denied)
@@ -206,7 +236,11 @@ func (t shareHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err != nil {
 		return nil, err
 	}
-	wire := req.Clone(req.Context())
+	ctx := req.Context()
+	if t.currentLimit != nil && req.URL.Scheme == "http" {
+		ctx = safefetch.WithPrivateHTTPDirect(ctx)
+	}
+	wire := req.Clone(ctx)
 	// A share may count idle HTTP/1 connections against its allowance.
 	wire.Close = true
 	if t.currentLimit != nil {

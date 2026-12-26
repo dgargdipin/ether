@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,9 +23,13 @@ var ErrDetailPending = core.ErrDetailPending
 // It shares identity with the domain error for errors.Is checks.
 var ErrUnauthorized = core.ErrUnauthorized
 
+var ErrPlexSignInRejected = core.ErrPlexSignInRejected
+
 // ErrNotAvailable means the host has no service for this browse feature.
 // It shares identity with the domain error for errors.Is checks.
 var ErrNotAvailable = core.ErrNotAvailable
+
+var ErrPlaybackAlreadyStopped = core.ErrPlaybackAlreadyStopped
 
 var ErrUnsupported = core.ErrUnsupported
 
@@ -177,6 +182,15 @@ func PlaybackWithoutConversionMessage(err error, languages ...string) string {
 	}
 	message := extend.T("No version can play on this device without being converted.").Source
 	return rowtext.Template(message).Render(rowtext.Locale(languages...), message)
+}
+
+// PlaybackPausedLimitMessage explains why a long-paused playback was ended, in
+// the viewer's language.
+func PlaybackPausedLimitMessage(limit time.Duration, languages ...string) string {
+	minutes := strconv.Itoa(max(1, int(limit/time.Minute)))
+	format := extend.T("Playback was paused for more than {minutes} minutes, so it was stopped.").Source
+	fallback := strings.ReplaceAll(format, "{minutes}", minutes)
+	return rowtext.Template(format, "minutes", minutes).Render(rowtext.Locale(languages...), fallback)
 }
 
 // ErrInteractionReceipt is an invalid, stale or out-of-scope interaction handle.

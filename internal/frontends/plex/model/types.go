@@ -195,6 +195,11 @@ type Metadata struct {
 	element     string
 	alpha       bool
 	onDeck      bool
+	// LiveChannel, LiveStart and LiveEnd tell what a card of a Live TV row shows: the
+	// channel's ID, and from when to when its programme is on (Unix, 0 without a guide).
+	LiveChannel string `plex:"-"`
+	LiveStart   int64  `plex:"-"`
+	LiveEnd     int64  `plex:"-"`
 
 	// On Deck items lead with their sync flag and section (PMS).
 	AllowSync             *bool    `plex:"allowSync"`
@@ -248,6 +253,7 @@ type Metadata struct {
 	Banner                string   `plex:"banner,omitempty"`
 	Composite             string   `plex:"composite,omitempty"`
 	Icon                  string   `plex:"icon,omitempty"`
+	ParentArt             string   `plex:"parentArt,omitempty"`
 	ParentThumb           string   `plex:"parentThumb,omitempty"`
 	GrandparentThumb      string   `plex:"grandparentThumb,omitempty"`
 	GrandparentArt        string   `plex:"grandparentArt,omitempty"`
@@ -548,28 +554,37 @@ type Stream struct {
 type Hub struct {
 	Meta             *Meta `plex:"Meta,object"`
 	RankedTop10      bool  `plex:"-"`
+	CleanBackdrop    bool  `plex:"-"`
 	HideEpisodeCount bool  `plex:"-"`
 	PreviewOnFocus   bool  `plex:"-"`
 	// Layout is the page row's look (core RowLook style: standard, hero,
 	// wide, tiles, tracks; "" = the app's default).
 	Layout string `plex:"-"`
 	// Library is the library of a one-row-per-library page row (0 = any).
-	Library       int64  `plex:"-"`
-	HubKey        string `plex:"hubKey,omitempty"`
-	UpNext        *bool  `plex:"upNext"`
-	Key           string `plex:"key,omitempty"`
-	Title         string `plex:"title"`
-	Type          string `plex:"type"`
-	HubIdentifier string `plex:"hubIdentifier"`
-	Context       string `plex:"context"`
-	Size          int    `plex:"size"`
-	TotalSize     *int   `plex:"totalSize"`
-	More          bool   `plex:"more"`
-	Style         string `plex:"style,omitempty"`
-	Promoted      *bool  `plex:"promoted"`
-	Random        *bool  `plex:"random"`
-	Source        string `plex:"source,omitempty"`
-	Identifier    string `plex:"identifier,omitempty"`
+	Library int64 `plex:"-"`
+	// ExplicitLibrary marks a per-library row whose page rule explicitly
+	// named its libraries rather than fanning out across all libraries.
+	ExplicitLibrary       bool   `plex:"-"`
+	HubKey                string `plex:"hubKey,omitempty"`
+	UpNext                *bool  `plex:"upNext"`
+	Key                   string `plex:"key,omitempty"`
+	Title                 string `plex:"title"`
+	Type                  string `plex:"type"`
+	HubIdentifier         string `plex:"hubIdentifier"`
+	Context               string `plex:"context"`
+	Size                  int    `plex:"size"`
+	TotalSize             *int   `plex:"totalSize"`
+	MembershipSize        *int   `plex:"-"`
+	ShelfGeneration       string `plex:"-"`
+	More                  bool   `plex:"more"`
+	Style                 string `plex:"style,omitempty"`
+	Promoted              *bool  `plex:"promoted"`
+	PromotedToRecommended *bool  `plex:"promotedToRecommended"`
+	PromotedToOwnHome     *bool  `plex:"promotedToOwnHome"`
+	PromotedToSharedHome  *bool  `plex:"promotedToSharedHome"`
+	Random                *bool  `plex:"random"`
+	Source                string `plex:"source,omitempty"`
+	Identifier            string `plex:"identifier,omitempty"`
 
 	Metadata  []Metadata  `plex:"Metadata"`
 	Directory []Directory `plex:"Directory"`

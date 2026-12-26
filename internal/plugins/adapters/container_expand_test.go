@@ -209,24 +209,34 @@ func testContainerExpandWithSynctest(t *testing.T, run func(*testing.T, *contain
 	synctest.Test(t, func(t *testing.T) {
 		if postgres {
 			// Close connections opened in the bubble before the outer fixture cleanup.
-			defer func() {
+			t.Cleanup(func() {
 				if err := env.db.Close(); err != nil {
 					t.Errorf("close PostgreSQL test database: %v", err)
 				}
-			}()
+			})
 		}
 		run(t, env)
 	})
 }
 
+func requireExpansionStarted(t *testing.T, started <-chan struct{}) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case <-started:
+	default:
+		t.Fatal("expected the expansion handler to start")
+	}
+}
+
 func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, pluginID string, ttlHours int, now func() time.Time) (*containerExpandHarness, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	libs, err := libraries.New(ctx, env.db, libraries.Options{Logger: log})
+	libs, err := libraries.New(ctx, env.db, libraries.Options{Logger: log, Now: now})
 	if err != nil {
-		cancel()
 		t.Fatal(err)
 	}
 	rt := &listChannelFakeRuntime{routes: map[string]func(plugins.Request) (plugins.Response, error){}}
@@ -239,7 +249,6 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 		IsLeader: func() bool { return true },
 	})
 	if err != nil {
-		cancel()
 		t.Fatal(err)
 	}
 	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
@@ -253,9 +262,14 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 		Now:                     now,
 	})
 	if err != nil {
-		cancel()
 		t.Fatal(err)
 	}
+
+	cleanup := sync.OnceFunc(func() {
+		cancel()
+		items.Close()
+	})
+	t.Cleanup(cleanup)
 
 	kc := adapters.AttachKindCatalog(ctx, adapters.KindCatalogDeps{
 		Manager:   mgr,
@@ -271,8 +285,6 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 		"ttlHours": ttlHours,
 	}), nil)
 	if err := mgr.Start(ctx); err != nil {
-		items.Close()
-		cancel()
 		t.Fatalf("mgr.Start: %v", err)
 	}
 
@@ -283,13 +295,7 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 		}
 	}
 	if lib.ID == 0 {
-		items.Close()
-		cancel()
 		t.Fatalf("library for %s not created", pluginID)
-	}
-	cleanup := func() {
-		items.Close()
-		cancel()
 	}
 	return &containerExpandHarness{
 		db:     env.db,
@@ -305,8 +311,7 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 
 func newContainerExpandHarness(t *testing.T, pluginID string, ttlHours int, now func() time.Time) *containerExpandHarness {
 	t.Helper()
-	h, cleanup := newContainerExpandHarnessWithEnv(t, openContainerExpandEnv(t), pluginID, ttlHours, now)
-	t.Cleanup(cleanup)
+	h, _ := newContainerExpandHarnessWithEnv(t, openContainerExpandEnv(t), pluginID, ttlHours, now)
 	return h
 }
 
@@ -345,7 +350,7 @@ func TestExactArtistSearchKeepsStoredDiscographyWithoutExpanding(t *testing.T) {
 		return plugins.Response{Status: http.StatusOK, Body: []byte(`{"items":[]}`)}, nil
 	}
 	h.rt.mu.Unlock()
-	search, cancel := context.WithTimeout(core.WithLocalResponse(ctx), time.Second)
+	search, cancel := context.WithTimeout(core.WithLocalResponse(ctx), time.Minute)
 	titles, err := h.kc.Search(search, h.lib, "Fixture Artist", frontend.ItemQuery{}, 20)
 	searchErr := search.Err()
 	cancel()
@@ -393,6 +398,8 @@ func TestContainerExpandOnOpen(t *testing.T) {
 			)
 			expandStarted := make(chan struct{})
 			releaseExpand := make(chan struct{})
+			allowExpand := sync.OnceFunc(func() { close(releaseExpand) })
+			defer allowExpand()
 			h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
 				var in core.KindExpandRequest
 				_ = json.Unmarshal(req.Body, &in)
@@ -502,16 +509,14 @@ func TestContainerExpandOnOpen(t *testing.T) {
 			select {
 			case <-expandStarted:
 			default:
-				close(releaseExpand)
 				t.Fatal("first open did not start expansion")
 			}
 			select {
 			case <-opened:
-				close(releaseExpand)
 				t.Fatal("first open returned before the expansion response")
 			default:
 			}
-			close(releaseExpand)
+			allowExpand()
 			<-opened
 			if fields := pending.Fields(); len(fields) != 0 {
 				t.Fatalf("first open reported pending fields: %v", fields)
@@ -631,6 +636,8 @@ func TestContainerExpandOnOpen(t *testing.T) {
 			var calls atomic.Int32
 			expandStarted := make(chan struct{}, 2)
 			releaseExpand := make(chan struct{})
+			allowExpand := sync.OnceFunc(func() { close(releaseExpand) })
+			defer allowExpand()
 
 			h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
 				calls.Add(1)
@@ -679,9 +686,8 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				filteredCount = len(p.Items)
 			}()
 
-			<-expandStarted
-			synctest.Wait()
-			close(releaseExpand)
+			requireExpansionStarted(t, expandStarted)
+			allowExpand()
 			wg.Wait()
 			synctest.Wait()
 
@@ -750,15 +756,23 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				t.Fatalf("expected no re-expand within TTL, got %d calls", calls.Load())
 			}
 
-			// Advance another 13h (25h total > 24h TTL): next open re-expands.
+			// Advance another 13h (25h total > 24h TTL): the next open serves
+			// the published album and re-expands behind it.
 			time.Sleep(13 * time.Hour)
 			p2, err := h.kc.Children(ctx, ar1.Key, false, "", 50)
 			if err != nil {
 				t.Fatalf("Children after TTL: %v", err)
 			}
 			synctest.Wait()
-			if calls.Load() != 2 || len(p2.Items) != 2 {
-				t.Fatalf("after TTL expiry: calls=%d items=%d, want 2/2", calls.Load(), len(p2.Items))
+			if calls.Load() != 2 || len(p2.Items) != 1 {
+				t.Fatalf("after TTL expiry: calls=%d items=%d, want 2/1", calls.Load(), len(p2.Items))
+			}
+			p3, err := h.kc.Children(ctx, ar1.Key, false, "", 50)
+			if err != nil {
+				t.Fatalf("Children after refresh: %v", err)
+			}
+			if calls.Load() != 2 || len(p3.Items) != 2 {
+				t.Fatalf("after refresh: calls=%d items=%d, want 2/2", calls.Load(), len(p3.Items))
 			}
 		})
 	})
@@ -851,8 +865,12 @@ func TestContainerExpandOnOpen(t *testing.T) {
 
 			var calls atomic.Int32
 			releasePage1 := make(chan struct{})
+			allowPage1 := sync.OnceFunc(func() { close(releasePage1) })
+			defer allowPage1()
 			page2Started := make(chan struct{}, 1)
 			releasePage2 := make(chan struct{})
+			allowPage2 := sync.OnceFunc(func() { close(releasePage2) })
+			defer allowPage2()
 
 			h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
 				var in core.KindExpandRequest
@@ -903,9 +921,8 @@ func TestContainerExpandOnOpen(t *testing.T) {
 			}
 
 			// Release page 1: background job upserts page 1 and starts page 2.
-			close(releasePage1)
-			<-page2Started
-			synctest.Wait()
+			allowPage1()
+			requireExpansionStarted(t, page2Started)
 
 			// While page 2 is still blocked in background, another open joins the
 			// in-flight job without starting a duplicate call and sees page 1 immediately.
@@ -918,7 +935,7 @@ func TestContainerExpandOnOpen(t *testing.T) {
 			}
 
 			// Release page 2 and let the background expand job finish cleanly.
-			close(releasePage2)
+			allowPage2()
 			synctest.Wait()
 
 			// Next open sees all 3 albums with accurate count and no extra expand call.
@@ -1200,6 +1217,8 @@ func TestContainerExpandOnOpen(t *testing.T) {
 			shouldFail.Store(true)
 			firstStarted := make(chan struct{}, 1)
 			releaseFirst := make(chan struct{})
+			allowFirst := sync.OnceFunc(func() { close(releaseFirst) })
+			defer allowFirst()
 
 			h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
 				n := calls.Add(1)
@@ -1235,9 +1254,8 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				}
 			}()
 
-			<-firstStarted
-			synctest.Wait()
-			close(releaseFirst)
+			requireExpansionStarted(t, firstStarted)
+			allowFirst()
 			wg.Wait()
 			synctest.Wait()
 
@@ -1340,6 +1358,8 @@ func TestPlexAudioPlayQueueExpandsNeverOpenedArtist(t *testing.T) {
 		var coldCalls, failCalls, idleCalls atomic.Int32
 		coldStarted := make(chan struct{}, 1)
 		releaseCold := make(chan struct{})
+		allowCold := sync.OnceFunc(func() { close(releaseCold) })
+		defer allowCold()
 		h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
 			var in core.KindExpandRequest
 			_ = json.Unmarshal(req.Body, &in)
@@ -1473,9 +1493,8 @@ func TestPlexAudioPlayQueueExpandsNeverOpenedArtist(t *testing.T) {
 			defer wg.Done()
 			alRec = doReq(http.MethodGet, "/library/metadata/"+arCold.Key.String()+"/allLeaves")
 		}()
-		<-coldStarted
-		synctest.Wait()
-		close(releaseCold)
+		requireExpansionStarted(t, coldStarted)
+		allowCold()
 		wg.Wait()
 		synctest.Wait()
 
@@ -1645,12 +1664,8 @@ func TestDeferredContainerExpansionStartsWhenSlotFrees(t *testing.T) {
 	default:
 	}
 	releaseOne.Do(func() { close(holdOne) })
-	deadline := time.Now().Add(time.Second)
-	for h.mgr.IsExpandJobRunning(h.plugin, "one") {
-		if time.Now().After(deadline) {
-			t.Fatal("first slot did not free")
-		}
-		time.Sleep(time.Millisecond)
+	if err := h.mgr.WaitForExpandJob(ctx, h.plugin, "one"); err != nil {
+		t.Fatal(err)
 	}
 	releaseActive.Do(func() { close(activeRelease) })
 	select {

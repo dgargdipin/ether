@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -32,23 +34,50 @@ CREATE TABLE plex_shelf_generations (
  expires_at BIGINT NOT NULL
 );
 CREATE INDEX plex_shelf_generations_expiry ON plex_shelf_generations(expires_at);`)
+	const ordinalSchema = `
+ALTER TABLE plex_shelf_generations ADD COLUMN member_count BIGINT NOT NULL DEFAULT -1;
+CREATE TABLE plex_shelf_members (
+ generation TEXT NOT NULL REFERENCES plex_shelf_generations(generation) ON DELETE CASCADE,
+ ordinal BIGINT NOT NULL,
+ rating_key BIGINT NOT NULL,
+ PRIMARY KEY(generation,ordinal)
+);
+CREATE INDEX plex_shelf_members_key ON plex_shelf_members(generation,rating_key,ordinal);
+`
+	// Generations written before /2 have member_count -1 and are read from
+	// keys_json (shelfPageSource). So are those of today (shelfKeysInOneRow).
+	frontend.RegisterMigration("plex_shelf_generations", 2, ordinalSchema)
+	frontend.RegisterPostgresMigration("plex_shelf_generations", 2, ordinalSchema)
+	frontend.RegisterMigration("plex_shelf_generations", 3, `
+ALTER TABLE plex_shelf_generations ADD COLUMN hub_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE plex_shelf_generations ADD COLUMN hub_section INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE plex_shelf_generations ADD COLUMN hub_parent BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE plex_shelf_generations ADD COLUMN hub_published_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE plex_shelf_generations ADD COLUMN hub_presentation TEXT NOT NULL DEFAULT '';
+CREATE INDEX plex_shelf_generations_current_hub ON plex_shelf_generations(scope,hub_id,hub_parent,hub_published_at DESC)
+WHERE hub_id<>'';
+`)
+
 }
 
 type shelfCut struct {
 	at         time.Time
+	until      time.Time
+	checks     responseexpiry.Checks
 	generation string
 	revision   string
 }
 type shelfGeneration struct {
-	scope       string
-	path        string
-	keys        []frontend.RatingKey
-	expires     int64
-	items       []frontend.Title
-	bytes       int
-	serial      uint64
-	persisted   bool
-	lastPersist time.Time
+	scope        string
+	path         string
+	keys         []frontend.RatingKey
+	expires      int64
+	items        []frontend.Title
+	bytes        int
+	serial       uint64
+	persisted    bool
+	hub          publishedShelfScope
+	presentation string
 }
 
 func (s *Server) shelfScope(ctx context.Context, pr *Request) (string, string, bool) {
@@ -56,7 +85,7 @@ func (s *Server) shelfScope(ctx context.Context, pr *Request) (string, string, b
 		hash, revision string
 		ok             bool
 	}
-	got, _ := reqmemo.Do(ctx, fmt.Sprintf("plex:shelf-scope:%p:%p", s, pr), func() (scope, error) {
+	got, _ := reqmemo.Do(ctx, fmt.Sprintf("plex:shelf-scope:%p:%p:%t", s, pr, frontend.OmitHomeAvailabilityRevision(ctx)), func() (scope, error) {
 		hash, revision, ok := s.readShelfScope(ctx, pr)
 		if !ok {
 			return scope{}, frontend.ErrNotAvailable
@@ -71,8 +100,34 @@ func (s *Server) readShelfScope(ctx context.Context, pr *Request) (string, strin
 	if err != nil {
 		return "", "", false
 	}
-	return s.shelfScopeHash(pr, rev), rev.Viewer, true
+	return s.shelfScopeHash(pr, rev), rev.MembershipStamp() + "|" + rev.Ranking, true
 }
+
+// shelfAuthorizationScope checks the same identity as shelfScope for
+// continuations that already name a generation. Home evidence is needed to
+// build a new generation, but cannot change the authorization of that link.
+func (s *Server) shelfAuthorizationScope(ctx context.Context, pr *Request) (string, bool) {
+	source, ok := s.exp().(frontend.ShelfAuthorizationRevisionSource)
+	if !ok {
+		scope, _, ok := s.shelfScope(ctx, pr)
+		return scope, ok
+	}
+	var rev frontend.HomeRevision
+	if s.viewerRestricted(pr.User) {
+		var err error
+		rev.Policy, err = reqmemo.Do(ctx, fmt.Sprintf("plex:shelf-policy:%p", s), func() (int64, error) {
+			return source.ShelfAuthorizationRevision(ctx)
+		})
+		if err != nil {
+			return "", false
+		}
+	}
+	return s.shelfScopeHash(pr, rev), true
+}
+
+// Version the scope so an older generation is a cache miss while a current
+// generation belonging to another viewer still fails authorization.
+const shelfScopePrefix = "v2:"
 
 func (s *Server) shelfScopeHash(pr *Request, rev frontend.HomeRevision) string {
 	user, _ := json.Marshal(pr.User)
@@ -84,16 +139,16 @@ func (s *Server) shelfScopeHash(pr *Request, rev frontend.HomeRevision) string {
 	// identities. Authorization is the shared policy epoch and stable user data.
 	data, _ := json.Marshal([]any{json.RawMessage(user), pr.User != nil && pr.User.Delegated, policy,
 		pr.Language, pr.Product, pr.Version, pr.Platform, pr.PlatformVersion,
-		pr.Device, pr.Model, pr.ProfileExtra, pr.ClientCapabilities, pr.Remote})
+		pr.Device, pr.Model, pr.ProfileExtra, pr.ClientCapabilities})
 	if pr.RowLocale != "" && pr.RowLocale != "en" {
 		data = append(data, pr.RowLocale...)
 	}
-	return fmt.Sprintf("%x", sha256.Sum256(data))
+	return fmt.Sprintf("%s%x", shelfScopePrefix, sha256.Sum256(data))
 }
 
-func (s *Server) shelfSnapshot(ctx context.Context, pr *Request, h frontend.Hub, hc hubCtx, build func() ([]frontend.Title, []model.Metadata)) ([]frontend.Title, string) {
-	titles, generation, _ := s.shelfSnapshotResult(ctx, pr, h, hc, func() ([]frontend.Title, []model.Metadata, error) {
-		titles, metadata := build()
+func (s *Server) shelfSnapshot(ctx context.Context, pr *Request, h frontend.Hub, hc hubCtx, build func(context.Context) ([]frontend.Title, []model.Metadata)) ([]frontend.Title, string) {
+	titles, generation, _ := s.shelfSnapshotResult(ctx, pr, h, hc, func(ctx context.Context) ([]frontend.Title, []model.Metadata, error) {
+		titles, metadata := build(ctx)
 		return titles, metadata, nil
 	})
 	return titles, generation
@@ -101,13 +156,40 @@ func (s *Server) shelfSnapshot(ctx context.Context, pr *Request, h frontend.Hub,
 
 // shelfSnapshotResult never publishes an incomplete generation after a source
 // read fails. Existing hub builders have already handled their source errors.
-func (s *Server) shelfSnapshotResult(ctx context.Context, pr *Request, h frontend.Hub, hc hubCtx, build func() ([]frontend.Title, []model.Metadata, error)) ([]frontend.Title, string, error) {
+func (s *Server) shelfSnapshotResult(ctx context.Context, pr *Request, h frontend.Hub, hc hubCtx, build func(context.Context) ([]frontend.Title, []model.Metadata, error)) ([]frontend.Title, string, error) {
 	return s.shelfSnapshotRevision(ctx, pr, h, hc, "", build)
+}
+
+func shelfRevisionAddress(scope string, h frontend.Hub, hc hubCtx, revision, viewerRevision string) string {
+	identity := fmt.Sprintf("%s|%d|%d|%s|%s|%s", scope, hc.section, hc.related, h.ID, revision, viewerRevision)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
+}
+
+// Designer shelves can place plugin candidates under a native hub ID. Keep
+// the current cut tied to the source's full ordered membership, including
+// cards beyond the preview. Issued tokens still address the admitted cut.
+func pluginShelfMembership(h frontend.Hub) string {
+	if !strings.HasSuffix(h.Context, ".shelf") {
+		return ""
+	}
+	items := h.PublishedItems
+	if items == nil {
+		items = h.Items
+	}
+	if !slices.ContainsFunc(items, func(title frontend.Title) bool { return title.Key.IsPluginKey() }) {
+		return ""
+	}
+	keys := make([]frontend.RatingKey, len(items))
+	for i, title := range items {
+		keys[i] = title.Key
+	}
+	data, _ := json.Marshal(keys)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 // A source revision pins collection membership independently of screen-cache
 // timers. The deterministic address also recovers the cut after restart/eviction.
-func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h frontend.Hub, hc hubCtx, revision string, build func() ([]frontend.Title, []model.Metadata, error)) ([]frontend.Title, string, error) {
+func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h frontend.Hub, hc hubCtx, revision string, build func(context.Context) ([]frontend.Title, []model.Metadata, error)) ([]frontend.Title, string, error) {
 	scope, viewerRevision, ok := s.shelfScope(ctx, pr)
 	if !ok {
 		// Without the authorization revision a retained row cannot be served.
@@ -116,23 +198,47 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 	identity := fmt.Sprintf("%s|%d|%d|%s", scope, hc.section, hc.related, h.ID)
 	if revision != "" {
 		identity += "|" + revision + "|" + viewerRevision
-		address := fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
+		address := shelfRevisionAddress(scope, h, hc, revision, viewerRevision)
 		if gen, ok := s.recoverShelf(ctx, address); ok && gen.expires >= s.now().Unix() {
 			if titles, ok := s.shelfTitles(ctx, pr, gen, gen.keys); ok {
 				return titles, address, nil
 			}
 		}
 	}
-	s.shelfMu.Lock()
-	now := s.now()
-	if cut, ok := s.shelfCuts[identity]; ok && cut.revision == viewerRevision && now.Sub(cut.at) < 5*time.Minute && !now.Before(cut.at) {
-		if gen, ok := s.shelfGenerations[cut.generation]; ok {
-			s.shelfMu.Unlock()
-			return gen.items, cut.generation, nil
+	if revision == "" && hc.section != 0 {
+		// A section rebuild must cut rows under the same committed revision
+		// as the wire response, including gate changes from another node.
+		rev, _, err := s.homeRevision(ctx, pr.User)
+		if err != nil {
+			return nil, "", err
+		}
+		if rev.ScopedSectionHubs {
+			hard, soft := s.homeStamps(ctx, pr, rev, sectionHomePrefix+strconv.Itoa(hc.section))
+			viewerRevision += fmt.Sprintf("|%s|%d|%s", hard.authorization, hard.recommendations, soft)
+		} else if fresh := s.getHost().PageFreshness; fresh != nil {
+			f := fresh()
+			viewerRevision += fmt.Sprintf("|%d|%d", f.Catalog, f.Availability)
 		}
 	}
-	s.shelfMu.Unlock()
-	titles, items, err := build()
+	if revision == "" && hc.section == 0 {
+		// A Home rebuild can follow a peer's gate revocation while the
+		// previous pinned cut is still live. Use the admitted revision.
+		if gate := frontend.SectionHubScopeFrom(ctx); gate.SharedGate {
+			viewerRevision += "|" + gate.GateRevision
+		}
+	}
+	if hc.shelfMembership != "" {
+		viewerRevision += "|plugin-shelf:" + hc.shelfMembership
+	}
+	now := s.now()
+	if gen, cut, ok := s.liveShelfCut(ctx, identity, viewerRevision, now); ok {
+		responseexpiry.Note(ctx, cut.until)
+		responseexpiry.From(ctx).Depend(cut.checks)
+		return gen.items, cut.generation, nil
+	}
+	buildCtx, expiry, merge := responseexpiry.Fork(ctx)
+	titles, items, err := build(buildCtx)
+	merge()
 	if err != nil {
 		return nil, "", err
 	}
@@ -147,10 +253,13 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 	}
 	unique := make([]frontend.Title, 0, len(items))
 	for _, item := range items {
-		if item.RatingKey != "" && !seen[item.RatingKey] {
+		if title, ok := byKey[item.RatingKey]; ok && item.RatingKey != "" && !seen[item.RatingKey] {
 			seen[item.RatingKey] = true
-			unique = append(unique, byKey[item.RatingKey])
+			unique = append(unique, title)
 		}
+	}
+	if len(unique) == 0 && hc.publication != nil {
+		return nil, "", nil
 	}
 	keys := make([]frontend.RatingKey, 0, len(unique))
 	for _, title := range unique {
@@ -158,6 +267,18 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 	}
 	data, _ := json.Marshal(keys)
 	footprint, _ := json.Marshal(unique)
+	var hub publishedShelfScope
+	var presentation string
+	path := shelfPath(hubItemsKey(h, hc))
+	if hc.publication != nil {
+		hub = publishedShelfScope{scope, h.ID, hc.section, hc.related}
+		meta, err := json.Marshal(hc.publication)
+		if err != nil {
+			return nil, "", err
+		}
+		presentation = string(meta)
+		path = hc.shelfPath
+	}
 	generation := fmt.Sprintf("%x", sha256.Sum256(append([]byte(identity+"|"), data...)))
 	if revision != "" {
 		generation = fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
@@ -168,9 +289,11 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 		return nil, "", err
 	}
 	// Concurrent screen builds must publish the same winning generation.
-	if cut, ok := s.shelfCuts[identity]; ok && cut.revision == viewerRevision && now.Sub(cut.at) < 5*time.Minute && !now.Before(cut.at) {
-		if gen, ok := s.shelfGenerations[cut.generation]; ok {
+	if cut, ok := s.shelfCuts[identity]; ok && cut.revision == viewerRevision && now.Sub(cut.at) < 5*time.Minute && !now.Before(cut.at) &&
+		len(cut.checks) == 0 && responseexpiry.Valid(cut.until, s.now()) {
+		if gen, ok := s.shelfGenerations[cut.generation]; ok && (s.runtimeDB() == nil || gen.expires >= now.Unix()) {
 			s.shelfMu.Unlock()
+			responseexpiry.Note(ctx, cut.until)
 			return gen.items, cut.generation, nil
 		}
 	}
@@ -180,12 +303,15 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 	if s.shelfGenerations == nil {
 		s.shelfGenerations = map[string]shelfGeneration{}
 	}
-	if _, ok := s.shelfGenerations[generation]; !ok {
+	if old, ok := s.shelfGenerations[generation]; !ok || (s.runtimeDB() != nil && old.expires < now.Unix()) {
+		s.shelfBytes -= old.bytes
 		s.shelfSerial++
-		s.shelfGenerations[generation] = shelfGeneration{scope: scope, path: shelfPath(hubItemsKey(h, hc)), keys: keys, expires: now.Add(shelfRetention).Unix(), items: unique, bytes: len(footprint), serial: s.shelfSerial}
+		s.shelfGenerations[generation] = shelfGeneration{scope: scope, path: path, keys: keys, expires: now.Add(shelfRetention).Unix(), items: unique,
+			bytes: len(footprint), serial: s.shelfSerial, hub: hub, presentation: presentation}
 		s.shelfBytes += len(footprint)
 	}
-	s.shelfCuts[identity] = shelfCut{now, generation, viewerRevision}
+	previous := s.shelfCuts[identity].generation
+	s.shelfCuts[identity] = shelfCut{at: now, until: expiry.Until(), checks: expiry.Checks(), generation: generation, revision: viewerRevision}
 	// The memory cache is an acceleration only; shared keys survive its eviction.
 	for (s.shelfBytes > shelfMaxBytes || len(s.shelfGenerations) > 512) && len(s.shelfGenerations) > 1 {
 		oldest := generation
@@ -203,28 +329,33 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 		}
 	}
 	g := s.shelfGenerations[generation]
-	persist := s.runtimeDB() != nil && (!g.persisted || (g.expires-now.Unix() < int64((24*time.Hour)/time.Second) && now.Sub(g.lastPersist) >= time.Hour))
-	if persist && g.persisted {
-		g.lastPersist = now
-		s.shelfGenerations[generation] = g
-	}
+	persist := s.runtimeDB() != nil && (!g.persisted || (g.hub.id != "" && previous != "" && previous != generation))
 	s.shelfMu.Unlock()
 	if persist && ctx.Err() == nil {
-		s.stageShelf(ctx, shelfWrite{generation: generation, scope: g.scope, path: g.path, keys: g.keys, expires: now.Add(shelfRetention).Unix(), at: now})
+		s.stageShelf(ctx, shelfWrite{generation: generation, scope: g.scope, path: g.path, keys: g.keys,
+			expires: now.Add(shelfRetention).Unix(), hubID: g.hub.id, hubSection: g.hub.section,
+			hubParent: g.hub.parent, hubPresentation: g.presentation, hubPublishedAt: now.UnixNano()})
 	}
 
 	return g.items, generation, nil
 }
 
-func (s *Server) shelfURL(raw, generation string) string {
-	u, err := url.Parse(raw)
-	if err != nil || generation == "" {
+func (s *Server) liveShelfCut(ctx context.Context, identity, revision string, now time.Time) (shelfGeneration, shelfCut, bool) {
+	s.shelfMu.Lock()
+	cut, ok := s.shelfCuts[identity]
+	gen, exists := s.shelfGenerations[cut.generation]
+	s.shelfMu.Unlock()
+	return gen, cut, ok && exists && cut.revision == revision &&
+		(s.runtimeDB() == nil || gen.expires >= now.Unix()) &&
+		now.Sub(cut.at) < 5*time.Minute && !now.Before(cut.at) &&
+		responseexpiry.Valid(cut.until, now) && cut.checks.Valid(ctx)
+}
+
+func shelfURL(raw, generation string) string {
+	if generation == "" {
 		return raw
 	}
-	q := u.Query()
-	q.Set(shelfGenerationParam, generation)
-	u.RawQuery = q.Encode()
-	return u.String()
+	return composeHubKey(raw, "", url.Values{shelfGenerationParam: {generation}})
 }
 
 // shelfToken performs one query lookup without constructing url.Values. The
@@ -244,6 +375,14 @@ func shelfToken(raw string) string {
 
 func shelfPath(raw string) string { u, _ := url.Parse(raw); return u.Path }
 
+func shelfIdentities(titles []frontend.Title) []model.Metadata {
+	items := make([]model.Metadata, 0, len(titles))
+	for _, title := range titles {
+		items = append(items, model.Metadata{RatingKey: title.Key.String()})
+	}
+	return items
+}
+
 func (s *Server) recoverShelf(ctx context.Context, generation string) (shelfGeneration, bool) {
 	s.shelfMu.Lock()
 	g, ok := s.shelfGenerations[generation]
@@ -260,6 +399,101 @@ func (s *Server) recoverShelf(ctx context.Context, generation string) (shelfGene
 		return shelfGeneration{}, false
 	}
 	return g, true
+}
+
+// shelfPageSource reads only the header of a generation that has a row for each key.
+func (s *Server) shelfPageSource(ctx context.Context, generation string) (shelfGeneration, int, bool) {
+	s.shelfMu.Lock()
+	g, ok := s.shelfGenerations[generation]
+	s.shelfMu.Unlock()
+	if ok && (s.runtimeDB() == nil || g.expires >= s.now().Unix()) {
+		return g, len(g.keys), strings.HasPrefix(g.scope, shelfScopePrefix)
+	}
+	db := s.runtimeDB()
+	if db == nil {
+		return shelfGeneration{}, 0, false
+	}
+	g = shelfGeneration{}
+	var total int
+	err := db.QueryRowContext(ctx, `SELECT scope,path,expires_at,member_count,hub_id,hub_section,hub_parent,hub_presentation
+ FROM plex_shelf_generations WHERE generation=? AND expires_at>=?`, generation, s.now().Unix()).Scan(
+		&g.scope, &g.path, &g.expires, &total, &g.hub.id, &g.hub.section, &g.hub.parent, &g.presentation)
+	if err != nil || !strings.HasPrefix(g.scope, shelfScopePrefix) {
+		return shelfGeneration{}, 0, false
+	}
+	if total < 0 {
+		// The name and the library of the row stay those read above.
+		kept, ok := s.recoverShelf(ctx, generation)
+		if !ok {
+			return shelfGeneration{}, 0, false
+		}
+		g.keys, g.items, total = kept.keys, kept.items, len(kept.keys)
+	}
+	return g, total, true
+}
+
+func (s *Server) shelfPageKeys(ctx context.Context, generation string, g shelfGeneration, start, end int) ([]frontend.RatingKey, error) {
+	if start == end {
+		return nil, nil
+	}
+	if g.keys != nil {
+		return g.keys[start:end], nil
+	}
+	rows, err := s.runtimeDB().QueryContext(ctx, `SELECT rating_key FROM plex_shelf_members
+ WHERE generation=? AND ordinal>=? AND ordinal<? ORDER BY ordinal`, generation, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]frontend.RatingKey, 0, end-start)
+	for rows.Next() {
+		var key frontend.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) != end-start {
+		return nil, frontend.ErrNotAvailable
+	}
+	return keys, nil
+}
+
+// Match the requested links in ordinal order, including when two keys arrive
+// in a different order from the authorized generation.
+func (s *Server) shelfContainsOrdered(ctx context.Context, generation string, g shelfGeneration, requested []frontend.RatingKey) bool {
+	if g.keys != nil {
+		remaining := g.keys
+		for _, key := range requested {
+			i := slices.Index(remaining, key)
+			if i < 0 {
+				return false
+			}
+			remaining = remaining[i+1:]
+		}
+		return true
+	}
+	data, err := json.Marshal(requested)
+	if err != nil {
+		return false
+	}
+	input := "SELECT key AS ordinal,value AS rating_key FROM json_each(?)"
+	if frontend.PostgresDatabase(s.runtimeDB()) {
+		input = "SELECT ordinal-1,CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON)) WITH ORDINALITY j(value,ordinal)"
+	}
+	var matched int
+	err = s.runtimeDB().QueryRowContext(ctx, `WITH RECURSIVE requested(ordinal,rating_key) AS (`+input+`), matched(step,pos) AS (
+ SELECT CAST(0 AS BIGINT),CAST(-1 AS BIGINT)
+ UNION ALL
+ SELECT m.step+1,(SELECT MIN(s.ordinal) FROM plex_shelf_members s
+ WHERE s.generation=? AND s.rating_key=r.rating_key AND s.ordinal>m.pos)
+ FROM matched m JOIN requested r ON r.ordinal=m.step WHERE m.pos IS NOT NULL
+)
+SELECT COALESCE(MAX(step),0) FROM matched WHERE pos IS NOT NULL`, string(data), generation).Scan(&matched)
+	return err == nil && matched == len(requested)
 }
 
 func (s *Server) shelfTitles(ctx context.Context, pr *Request, g shelfGeneration, keys []frontend.RatingKey) ([]frontend.Title, bool) {
@@ -299,6 +533,17 @@ func (s *Server) shelfTitles(ctx context.Context, pr *Request, g shelfGeneration
 	return ordered, true
 }
 
+func (s *Server) shelfPageTitles(ctx context.Context, pr *Request, generation string, g shelfGeneration, start, end int) ([]frontend.Title, bool) {
+	if len(g.items) == len(g.keys) && end <= len(g.items) {
+		return g.items[start:end], true
+	}
+	keys, err := s.shelfPageKeys(ctx, generation, g, start, end)
+	if err != nil {
+		return nil, false
+	}
+	return s.shelfTitles(ctx, pr, g, keys)
+}
+
 type shelfMembershipKey struct{}
 
 // Carry proof of snapshot admission through presentation. Only discovery and
@@ -335,7 +580,7 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 	if generation == "" {
 		return false
 	}
-	g, ok := s.recoverShelf(r.Context(), generation)
+	g, total, ok := s.shelfPageSource(r.Context(), generation)
 	if !ok {
 		return false
 	}
@@ -345,44 +590,50 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 			return true
 		}
 	}
-	scope, _, valid := s.shelfScope(r.Context(), pr)
+	scope, valid := s.shelfAuthorizationScope(r.Context(), pr)
 	if !valid || g.scope != scope {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
-	keys := g.keys
 	metadata := strings.HasPrefix(r.URL.Path, "/library/metadata/")
+	var requested []frontend.RatingKey
 	if metadata {
-		requested, err := parseKeys(strings.TrimPrefix(r.URL.Path, "/library/metadata/"))
-		if err != nil || len(requested) > len(keys) {
+		var err error
+		requested, err = parseKeys(strings.TrimPrefix(r.URL.Path, "/library/metadata/"))
+		if err != nil || len(requested) > total || !s.shelfContainsOrdered(r.Context(), generation, g, requested) {
 			writeHTTPError(w, http.StatusNotFound)
 			return true
 		}
-		// Presentation may omit cards from the generation's visible page.
-		// Accept an ordered subset of the same authorized membership.
-		remaining := keys
-		for _, key := range requested {
-			i := slices.Index(remaining, key)
-			if i < 0 {
-				writeHTTPError(w, http.StatusNotFound)
-				return true
-			}
-			remaining = remaining[i+1:]
-		}
-		if !pr.HasPage {
-			keys = requested
-		}
-	} else if r.URL.Path != g.path {
+	} else if r.URL.Path != g.path &&
+		!(g.hub.id != "" && r.URL.Path == "/hubs/items" && r.URL.Query().Get("identifier") == g.hub.id) {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
-	total := len(keys)
+	if g.hub.id != "" && (!metadata || pr.HasPage && r.URL.Query().Get("etherHub") != "") {
+		// Item hubs use their normal presentation and visibility checks with
+		// this exact snapshot. Metadata-only HubKey reads retain their path.
+		*r = *r.WithContext(context.WithValue(r.Context(), routedHubShelfKey{}, routedHubShelf{generation, g, total}))
+		return false
+	}
+	if g.hub.id != "" && !s.authorizePublishedHub(r.Context(), pr, g.hub.section, g.hub.parent, 0, frontend.Hub{}, nil) {
+		writeHTTPError(w, http.StatusNotFound)
+		return true
+	}
 	start, end := pr.window(total)
 	detailSubset := metadata && !pr.HasPage
+	var titles []frontend.Title
 	if detailSubset {
-		start, end = 0, total
+		if g.hub.id != "" && len(g.items) == 0 {
+			titles, ok = s.publishedHubTitles(r.Context(), pr, requested)
+		} else {
+			titles, ok = s.shelfTitles(r.Context(), pr, g, requested)
+		}
+	} else if strings.HasPrefix(g.path, "/library/collections/") {
+		titles, total, ok = s.collectionGenerationPage(r.Context(), pr, generation, g, total, start, end-start)
+		start = min(start, total)
+	} else {
+		titles, ok = s.shelfPageTitles(r.Context(), pr, generation, g, start, end)
 	}
-	titles, ok := s.shelfTitles(r.Context(), pr, g, keys[start:end])
 	if !ok {
 		return false
 	}
@@ -412,7 +663,7 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 		if err != nil {
 			return false
 		}
-		mc = s.collectionItemsContainer(c, key)
+		mc = s.collectionItemsContainer(r.Context(), c, key)
 	}
 	mc.Metadata = s.renderTitles(withShelfMembers(r.Context(), titles), pr, titles, renderOpts{media: true, availabilityInSQL: true})
 	mc.Size = len(mc.Metadata)

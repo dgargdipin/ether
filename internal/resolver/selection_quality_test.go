@@ -153,6 +153,39 @@ func TestAnimationBitrateFloorIsLower(t *testing.T) {
 	}
 }
 
+func TestCodecAwareBitrateFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		height  int
+		source  core.Source
+		codec   string
+		mib     int64
+		minutes time.Duration
+		below   bool
+	}{
+		{"compact HD Blu-ray", 1080, core.SourceBluRay, "hevc", 3277, 152, false},
+		{"compact HD comparison", 720, core.SourceBluRay, "h264", 8294, 152, false},
+		{"UHD WEB-DL at 120 min", 2160, core.SourceWEBDL, "hevc", 4096, 120, true},
+		{"UHD WEB-DL at 150 min", 2160, core.SourceWEBDL, "hevc", 4096, 150, true},
+		{"UHD WEBRip", 2160, core.SourceWEBRip, "hevc", 4096, 120, true},
+		{"UHD unknown source", 2160, core.SourceUnknown, "hevc", 4096, 120, true},
+		{"UHD remux", 2160, core.SourceRemux, "hevc", 4096, 120, true},
+		{"starved HD H.264", 1080, core.SourceWEBDL, "h264", 1024, 150, true},
+		{"starved HD unknown codec", 1080, core.SourceWEBDL, "", 1024, 150, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			title := &core.Title{Runtime: tc.minutes * time.Minute}
+			release := core.Release{
+				Size: tc.mib << 20,
+				Info: core.ReleaseInfo{Height: tc.height, Source: tc.source, VideoCodec: tc.codec},
+			}
+			if got := belowBitrateFloor(release, title); got != tc.below {
+				t.Fatalf("below floor = %t, want %t", got, tc.below)
+			}
+		})
+	}
+}
+
 // A title with a 1080p remux but no UHD disc gets 4K files made from the
 // 1080p disc: upscales, or 60 fps interpolations. They rank as 1080p, below
 // the remux, and anything that says it was upscaled always does.

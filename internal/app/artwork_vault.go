@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"time"
-
-	"github.com/braedonsaunders/ether/internal/store"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/lru"
 )
 
 func (a *App) registerArtworkStorage(mux *route.Mux) {
@@ -45,10 +44,13 @@ func (a *App) registerArtworkStorage(mux *route.Mux) {
 			http.Error(w, "Could not save artwork budget", http.StatusInternalServerError)
 			return
 		}
+		a.invalidateCacheSnapshots()
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /artwork/clear-working", func(w http.ResponseWriter, r *http.Request) {
-		if err := a.images.ClearWorkingArtwork(r.Context()); err != nil {
+		err := a.images.ClearWorkingArtwork(r.Context())
+		a.invalidateCacheSnapshots()
+		if err != nil {
 			http.Error(w, "Could not clear working artwork", http.StatusServiceUnavailable)
 			return
 		}
@@ -56,13 +58,46 @@ func (a *App) registerArtworkStorage(mux *route.Mux) {
 	})
 }
 
+// homeArtworkTitles is the bounded set of titles this process has shown on
+// a Home screen. It is memory only: a Home read writes nothing. The vault
+// marks an image kept when it is first served for one of these titles, and a
+// kept image stays kept, so the set need not outlive the process.
+type homeArtworkTitles struct {
+	mu   sync.Mutex
+	keys *lru.Cache[core.RatingKey, struct{}]
+}
+
+const homeArtworkTitlesMax = 50_000
+
+func (h *homeArtworkTitles) add(keys []core.RatingKey) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.keys == nil {
+		h.keys = lru.New(lru.Options[core.RatingKey, struct{}]{MaxEntries: homeArtworkTitlesMax})
+	}
+	for _, k := range keys {
+		h.keys.Add(k, struct{}{})
+	}
+}
+
+func (h *homeArtworkTitles) has(keys ...core.RatingKey) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.keys == nil {
+		return false
+	}
+	for _, k := range keys {
+		if _, ok := h.keys.Get(k); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) keepArtwork(ctx context.Context, key core.RatingKey) bool {
 	switch key.Kind() {
 	case core.KindCollection, core.KindSmart:
 		return true
-	}
-	if a.db == nil {
-		return false
 	}
 	parent := key
 	if key.Kind() == core.KindSeason {
@@ -71,17 +106,11 @@ func (a *App) keepArtwork(ctx context.Context, key core.RatingKey) bool {
 	if key.Kind() == core.KindEpisode {
 		parent = key.Parent().Parent()
 	}
-	if q := a.homeArtworkWrites; q != nil {
-		if _, found := q.Pending(key); found {
-			return true
-		}
-		if _, found := q.Pending(parent); found {
-			return true
-		}
-	}
-	var shown bool
-	if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artwork_home_titles WHERE key IN (?,?))`, key, parent).Scan(&shown); err == nil && shown {
+	if a.homeArtwork.has(key, parent) {
 		return true
+	}
+	if a.db == nil {
+		return false
 	}
 	return (a.catalog != nil && a.catalog.HasArrTitle(ctx, key, parent)) ||
 		(a.state != nil && a.state.HasViewingActivity(ctx, key, parent)) ||
@@ -89,44 +118,24 @@ func (a *App) keepArtwork(ctx context.Context, key core.RatingKey) bool {
 		(a.collections != nil && a.collections.HasStoredMember(ctx, key, parent))
 }
 
-// rememberHomeArtwork records source membership only. The image itself is
-// fetched when a client asks for it.
+// rememberHomeArtwork notes which titles Home showed, in memory only. The
+// image itself is fetched when a client asks for it.
 func (a *App) rememberHomeArtwork(_ context.Context, rows []frontend.Row) {
-	if a.images == nil || a.homeArtworkWrites == nil {
+	if a.images == nil {
 		return
 	}
-	keys := make(map[core.RatingKey]struct{})
+	var keys []core.RatingKey
 	for _, row := range rows {
 		for _, title := range row.Items {
-			keys[title.Key] = struct{}{}
+			if title.Key != 0 {
+				keys = append(keys, title.Key)
+			}
 		}
 		for _, entry := range row.Entries {
-			if entry.Title != nil {
-				keys[entry.Title.Key] = struct{}{}
+			if entry.Title != nil && entry.Title.Key != 0 {
+				keys = append(keys, entry.Title.Key)
 			}
 		}
 	}
-	for key := range keys {
-		if key != 0 {
-			a.homeArtworkWrites.Enqueue(key, struct{}{})
-		}
-	}
-}
-
-func (a *App) initHomeArtworkWriter() {
-	a.homeArtworkWrites = store.NewOutbox(store.OutboxOptions[core.RatingKey, struct{}]{
-		Name: "Home artwork membership", Logger: a.log, Cap: 8192, Timeout: time.Second,
-		MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
-		Apply: func(ctx context.Context, key core.RatingKey, _ struct{}) error {
-			_, err := a.db.ExecContext(ctx, `INSERT INTO artwork_home_titles(key) VALUES(?) ON CONFLICT(key) DO NOTHING`, key)
-			return err
-		},
-	})
-	a.closers = append(a.closers, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := a.homeArtworkWrites.Close(ctx); err != nil {
-			a.log.Warn("Home artwork writes still pending at shutdown", "err", err)
-		}
-	})
+	a.homeArtwork.add(keys)
 }

@@ -1,6 +1,11 @@
 package catalog
 
-import "github.com/braedonsaunders/ether/internal/store"
+import (
+	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
 
 func init() {
 	const component = "catalog_browse_sort"
@@ -30,4 +35,70 @@ CREATE INDEX catalog_titles_plex_key_roots ON catalog_titles(key)
     INCLUDE (type,browsable,release_known,released_ts)
     WHERE adult=0 AND CAST(key AS NUMERIC)>0 AND type IN ('movie','show');
 `)
+	store.Register(component, 5, `
+CREATE INDEX catalog_season_show_key_page ON catalog_titles(show_key,key) WHERE type='season' AND adult=0;
+CREATE INDEX catalog_season_title_page_asc ON catalog_titles(sort_title ASC,key ASC) WHERE type='season' AND adult=0;
+CREATE INDEX catalog_season_title_page_desc ON catalog_titles(sort_title DESC,key ASC) WHERE type='season' AND adult=0;
+`)
+}
+
+func init() {
+	const component = "catalog_plex_release_page"
+	store.RegisterAfter(component, "catalog")
+	store.Register(component, 1, `
+CREATE INDEX catalog_plex_release_page_asc ON catalog_titles(type,adult,(released_ts=0),released_ts ASC,key DESC,browsable,release_known);
+CREATE INDEX catalog_plex_release_page_desc ON catalog_titles(type,adult,(released_ts=0),released_ts DESC,key ASC,browsable,release_known);
+`)
+}
+
+func plexReleasePageOrder(q core.BrowseQuery) (index, order string) {
+	if q.Sort != core.SortReleased || len(q.SecondarySorts) != 0 ||
+		(q.Filter.Type != core.TypeMovie && q.Filter.Type != core.TypeShow) ||
+		q.AfterKey != 0 || q.Filter.IncludeKeys != nil || ownedLibrarySource(q.Filter) {
+		return "", ""
+	}
+	if q.Desc {
+		return "catalog_plex_release_page_desc", "(t.released_ts=0), t.released_ts DESC"
+	}
+	return "catalog_plex_release_page_asc", "(t.released_ts=0), t.released_ts ASC"
+}
+
+func init() {
+	const component = "catalog_plex_client_cover"
+	var ddl strings.Builder
+	for _, column := range []string{"sort_title", "show_added_ts", "year", "rating", "runtime_sec", "fetched_at", "released_ts"} {
+		for _, desc := range []bool{false, true} {
+			dir := " ASC"
+			if desc {
+				dir = " DESC"
+			}
+			extra := ",browsable,release_known,released_ts,content_rating_rank"
+			if column == "released_ts" {
+				extra = ",browsable,release_known,content_rating_rank"
+			}
+			ddl.WriteString("CREATE INDEX " + plexClientCoverName(column, desc) + " ON catalog_titles(type,adult," + column + dir + ",key ASC" + extra + ");\n")
+		}
+	}
+	store.RegisterAfter(component, "catalog")
+	store.Register(component, 1, ddl.String())
+}
+
+func plexClientCoverName(column string, desc bool) string {
+	if desc {
+		return "catalog_plex_cover_" + column + "_desc"
+	}
+	return "catalog_plex_cover_" + column + "_asc"
+}
+
+func plexClientCoverIndex(q core.BrowseQuery) string {
+	if (q.Filter.Type != core.TypeMovie && q.Filter.Type != core.TypeShow) || len(q.SecondarySorts) != 0 || len(q.SortTerms) != 0 {
+		return ""
+	}
+	switch q.Sort {
+	case core.SortTitle, core.SortAdded, core.SortYear, core.SortRating, core.SortDuration, core.SortUpdated:
+		column := strings.TrimPrefix(browseSortColumn("t", q.Filter.Type, q.Sort), "t.")
+		return plexClientCoverName(column, q.Desc)
+	default:
+		return ""
+	}
 }

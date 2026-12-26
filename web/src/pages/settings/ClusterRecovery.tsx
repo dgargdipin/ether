@@ -35,7 +35,10 @@ export function ClusterRecovery({ status }: { status: ClusterStatus }) {
   };
   const fresh = runtimeFresh(data.sampledAt);
   return (
-    <section className="min-h-0 flex-1 space-y-3 overflow-auto" aria-label={t("Recovery history")}>
+    <section
+      className="space-y-3 lg:min-h-0 lg:flex-1 lg:overflow-auto"
+      aria-label={t("Recovery history")}
+    >
       {!fresh && <Badge variant="warning">{t("Stale status")}</Badge>}
       {data.events.filter((e) => !session || e.sessionId === session).length === 0 ? (
         <EmptyState title={t("No recovery events reported")} />

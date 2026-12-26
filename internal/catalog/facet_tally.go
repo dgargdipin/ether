@@ -20,9 +20,10 @@ import (
 //     total, one row per stored value, as the genre rows of the browse
 //     tally answer /genre and a genre-filtered total.
 //
-// Membership is the browse tally's (tallyMemberSQL), so the same
-// correction over the unsettled titles (not yet released, availability
-// hidden, excluded by key) makes a read exact. Writers append signed
+// Membership is the browse tally's (tallyMemberSQL, settled members only:
+// tally_pending.go), so the same correction over the unsettled titles
+// (pending members due by now, the gate's window, availability hidden,
+// excluded by key) makes a read exact. Writers append signed
 // deltas from triggers; the catalogue's fold moves them into the tally.
 
 // jumpBucketSQL is a title's jump-bar bucket, exactly as countFacet's
@@ -172,7 +173,7 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 		base.ExtraRules = nil
 		base.ExtraFallback = ""
 		if _, ok := c.tallyShape(base); ok {
-			extra, err := c.compileLibraryRulesModeForViewer(f.ExtraRules, f.ExtraFallback, false, f.CatalogViewerID)
+			extra, err := c.compileLibraryRulesModeForViewer(ctx, f.ExtraRules, f.ExtraFallback, false, f.CatalogViewerID)
 			if err != nil {
 				return nil, false, err
 			}
@@ -181,7 +182,7 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 			if !ok {
 				return nil, false, nil
 			}
-			baseWhere, baseArgs, err := c.browseWhere(base)
+			baseWhere, baseArgs, err := c.browseWhere(ctx, base)
 			if err != nil {
 				return nil, false, err
 			}
@@ -242,13 +243,22 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 		extraArm = `
  UNION ALL SELECT ` + tf.titleValue + `, -1 FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + extraKeySQL + `) AND (` + where + `) AND (` + extraHiddenSQL + `)` + titleMatch
 	}
+	tally, tallyArgs := s.tallyRows(tf.value+` AS value, `, tf.table, dims+tallyMatch, dimArgs)
+	join := tf.join
+	keyed := facet == "genre" && s.unaired && store.DialectOf(c.db) == store.Postgres
+	if keyed {
+		// Read every nonempty genre of each exception title by key. A regular
+		// join can still hash the entire genre table even with keyed titles.
+		join = `CROSS JOIN LATERAL (SELECT genre FROM catalog_genres AS pair WHERE pair.key=t.key AND pair.genre<>'' OFFSET 0) AS g`
+	}
+	correctionFrom := tallyCorrectionFrom(unsettled, join, keyed)
 	q := cte + `SELECT value, CAST(SUM(n) AS BIGINT) FROM (
- SELECT ` + tf.value + ` AS value, n FROM ` + tf.table + ` WHERE ` + dims + tallyMatch + `
- UNION ALL SELECT ` + tf.value + `, d FROM ` + tf.table + `_delta WHERE ` + dims + tallyMatch + `
- UNION ALL SELECT ` + tf.titleValue + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END) FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + unsettled + `)` + titleMatch + extraArm + `
+ ` + tally + `
+ UNION ALL SELECT ` + tf.titleValue + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END)` + s.unairedTerm(member) + correctionFrom + titleMatch + extraArm + `
 ) s GROUP BY value HAVING SUM(n)>0 ` + order
 	all := append([]any{}, valuesArgs...)
-	all = append(append(append(append(append(all, dimArgs...), dimArgs...), args...), memberArgs...), unsettledArgs...)
+	all = append(append(append(append(all, tallyArgs...), args...), memberArgs...), s.unairedArgs(memberArgs)...)
+	all = append(all, unsettledArgs...)
 	if extraKeySQL != "" {
 		all = append(append(append(all, extraKeyArgs...), args...), extraHiddenArgs...)
 	}

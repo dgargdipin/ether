@@ -135,6 +135,10 @@ func runCluster(args []string, defaultDataDir string, stdout, stderr io.Writer) 
 	return 0
 }
 
+func effectiveClusterDatabase(cfg *config.Store, getenv func(string) string) config.Database {
+	return cfg.Get().Database.Effective(getenv)
+}
+
 func clusterToken(ctx context.Context, stdout io.Writer, dataDir, url string, ttl time.Duration, log *slog.Logger) error {
 	if ttl <= 0 || ttl > time.Hour {
 		return errors.New("--ttl must be between 1s and 1h")
@@ -143,7 +147,8 @@ func clusterToken(ctx context.Context, stdout io.Writer, dataDir, url string, tt
 	if err != nil {
 		return err
 	}
-	dbCfg := cfg.Get().Database.Effective(os.Getenv)
+	defer cfg.Close()
+	dbCfg := effectiveClusterDatabase(cfg, os.Getenv)
 	if dbCfg.Driver != config.DatabasePostgres {
 		return errors.New("clustering is not enabled on this server (it uses SQLite); run `ether cluster init` first")
 	}
@@ -172,7 +177,7 @@ func raiseLedgerQuota(ctx context.Context, dataDir string, expected, capacity in
 		return errors.New("ledger-quota: cannot read local cluster credentials")
 	}
 	defer cfg.Close()
-	dbCfg := cfg.Get().Database
+	dbCfg := effectiveClusterDatabase(cfg, os.Getenv)
 	if !dbCfg.IsPostgres() {
 		return errors.New("ledger-quota requires an enrolled PostgreSQL node")
 	}
@@ -201,7 +206,7 @@ func retireClusterNode(ctx context.Context, dataDir string, target placement.Tar
 		return errors.New("retire-node: cannot read local cluster credentials")
 	}
 	defer cfg.Close()
-	dbCfg := cfg.Get().Database
+	dbCfg := effectiveClusterDatabase(cfg, os.Getenv)
 	if !dbCfg.IsPostgres() {
 		return errors.New("retire-node requires an enrolled PostgreSQL node")
 	}

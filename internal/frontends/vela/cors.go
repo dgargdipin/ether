@@ -3,6 +3,8 @@ package vela
 import (
 	"net/http"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // Vela web may reach this server at another origin than the page it was
@@ -30,7 +32,7 @@ var velaCORSHeaders = map[string]bool{
 
 // velaCORSExpose lists the non-safelisted response headers Vela reads.
 const velaCORSExpose = "ETag, Link, Retry-After, Content-Range, Accept-Ranges, Content-Disposition, " +
-	mediaCapWaitHeader + ", X-Ether-Media-Error, X-Ether-Trickplay-Fallback, Server-Timing"
+	mediaCapWaitHeader + ", X-Ether-Media-Error, X-Ether-Trickplay-Fallback, Server-Timing, " + frontend.EncoderPacedHeader
 
 // cors marks a cross-origin response readable and answers browser preflights.
 // It reports true once it has answered the request.

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -34,5 +35,19 @@ func TestEmptyCandidateErrorPlaybackReason(t *testing.T) {
 				t.Fatalf("empty search blamed quality: %+v", p)
 			}
 		})
+	}
+}
+
+func TestRankedFallbackKeepsTimedOutReleaseEligible(t *testing.T) {
+	err := errors.Join(core.ErrNotAvailable, context.DeadlineExceeded)
+	tr := &Trace{Candidates: []CandidateTrace{{
+		ReleaseID: "slow", Attempted: true, Rejected: rejectsCandidate(err), err: err,
+	}}}
+	if tr.Candidates[0].Rejected {
+		t.Fatal("a timeout rejected the higher-ranked release")
+	}
+	const want = "Higher-ranked releases did not become ready in time."
+	if got := rankedFallbackReason([]candidate{{trace: 0}}, tr); got != want {
+		t.Fatalf("fallback reason = %q, want %q", got, want)
 	}
 }

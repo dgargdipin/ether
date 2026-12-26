@@ -14,6 +14,10 @@ import (
 // Router is owner-only; a catalog is supplied for explicit cache warming.
 func (s *Service) Router(cat core.Catalog) http.Handler {
 	r := chi.NewRouter()
+	get := func(pattern string, handler http.HandlerFunc) {
+		r.Get(pattern, handler)
+		r.Head(pattern, handler)
+	}
 	reply := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)
@@ -28,7 +32,7 @@ func (s *Service) Router(cat core.Catalog) http.Handler {
 			},
 		})
 	}
-	r.Get("/settings", func(w http.ResponseWriter, r *http.Request) {
+	get("/settings", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Settings(r.Context())
 		if e != nil {
 			http.Error(w, "Ratings settings unavailable", 500)
@@ -72,7 +76,8 @@ func (s *Service) Router(cat core.Catalog) http.Handler {
 		defer cancel()
 		v, e := s.refresh(ctx, t, true)
 		if e != nil {
-			if errors.Is(e, errProviderRefused) {
+			var failure *ProviderError
+			if errors.As(e, &failure) && (failure.Code == ProviderDailyLimit || failure.Code == ProviderSlowDown) {
 				http.Error(w, "Couldn't look up ratings", http.StatusTooManyRequests)
 				return
 			}

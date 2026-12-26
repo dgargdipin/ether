@@ -9,6 +9,7 @@ import { Section } from "../../../components/layout";
 import { t, tn } from "../../../i18n";
 import { apiFetch } from "../../../lib/api";
 import { formatDateTime, formatNumber, relativeTime } from "../../../lib/format";
+import { useMediaQuery } from "../../../lib/hooks";
 import {
   journalOpLabel,
   type JournalEntry,
@@ -81,6 +82,7 @@ function CallsTable({
   calls: PluginCall[] | null;
   onReload: () => Promise<void>;
 }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [filter, setFilter] = useState<Filter>("all");
   const [open, setOpen] = useState<number | null>(null);
   const [titles, setTitles] = useState<Record<string, TitleCardLite>>({});
@@ -115,7 +117,7 @@ function CallsTable({
     <Section
       title={t("Recent calls")}
       actions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Segmented
             size="sm"
             ariaLabel={t("Show calls")}
@@ -153,52 +155,31 @@ function CallsTable({
               ? t("No failed calls.")
               : t("No slow calls.")}
         </p>
-      ) : (
-        <table className="w-full table-fixed text-sm">
-          <thead>
-            <tr className="border-b border-border text-left text-xs text-fg-subtle">
-              <th className="hidden w-36 px-5 py-2 font-medium sm:table-cell">{t("When")}</th>
-              <th className="px-3 py-2 font-medium">{t("What Ether asked")}</th>
-              <th className="w-20 px-2 py-2 font-medium sm:w-24">{t("Result")}</th>
-              <th className="hidden w-28 px-5 py-2 text-right font-medium sm:table-cell">
-                {t("Took")}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {shown.map((c) => {
-              const failed = isFailed(c);
-              const n = resultCount(c);
-              return (
-                <tr
-                  key={c.id}
-                  className="border-b border-border-subtle last:border-b-0 hover:bg-surface-hover"
-                >
-                  <td
-                    className="hidden truncate whitespace-nowrap px-5 py-2.5 text-xs text-fg-muted sm:table-cell"
-                    title={formatDateTime(c.created)}
-                  >
-                    {relativeTime(c.created)}
-                  </td>
-                  <td className="px-3 py-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setOpen(c.id)}
-                      aria-haspopup="dialog"
-                      className="flex w-full min-w-0 cursor-pointer items-start gap-1.5 text-left"
-                    >
-                      <ChevronRight size={13} className="shrink-0 text-fg-subtle" aria-hidden />
-                      <span className="min-w-0 break-words text-fg">
-                        {describeCall(c.route, detail, titles)}
-                      </span>
-                    </button>
-                    {c.failure ? (
-                      <p className="mt-1 break-words pl-5 text-xs text-danger">
-                        {pluginFailureSentence(c.failure)}
-                      </p>
-                    ) : null}
-                  </td>
-                  <td className="px-2 py-2.5">
+      ) : isPhone ? (
+        <div className="divide-y divide-border-subtle">
+          {shown.map((c) => {
+            const failed = isFailed(c);
+            const n = resultCount(c);
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => setOpen(c.id)}
+                aria-haspopup="dialog"
+                className="block w-full cursor-pointer space-y-1.5 px-4 py-3 text-left transition-colors hover:bg-surface-hover active:bg-bg-subtle"
+              >
+                <div className="flex min-w-0 items-start justify-between gap-2.5">
+                  <span className="flex min-w-0 flex-1 items-start gap-1.5">
+                    <ChevronRight
+                      size={14}
+                      className="mt-0.5 shrink-0 text-fg-subtle"
+                      aria-hidden
+                    />
+                    <span className="min-w-0 break-words text-sm font-medium text-fg">
+                      {describeCall(c.route, detail, titles)}
+                    </span>
+                  </span>
+                  <span className="shrink-0">
                     {failed ? (
                       <Badge variant="destructive">{t("Failed")}</Badge>
                     ) : n !== undefined ? (
@@ -208,20 +189,100 @@ function CallsTable({
                     ) : (
                       <Badge variant="success">{t("OK")}</Badge>
                     )}
-                  </td>
-                  <td
+                  </span>
+                </div>
+                {c.failure ? (
+                  <p className="break-words pl-5 text-xs text-danger">
+                    {pluginFailureSentence(c.failure)}
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-5 text-xs text-fg-muted">
+                  <span title={formatDateTime(c.created)}>{relativeTime(c.created)}</span>
+                  <span aria-hidden>·</span>
+                  <span
                     className={cn(
-                      "hidden whitespace-nowrap px-5 py-2.5 text-right text-xs tabular-nums sm:table-cell",
+                      "tabular-nums",
                       c.ms >= SLOW_CALL_MS ? "font-medium text-warning" : "text-fg-muted",
                     )}
                   >
                     {t("{ms} ms", { ms: formatNumber(c.ms, 0) })}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full table-fixed text-sm">
+            <thead>
+              <tr className="border-b border-border text-left text-xs text-fg-subtle">
+                <th className="hidden w-36 px-5 py-2 font-medium sm:table-cell">{t("When")}</th>
+                <th className="px-3 py-2 font-medium">{t("What Ether asked")}</th>
+                <th className="w-20 px-2 py-2 font-medium sm:w-24">{t("Result")}</th>
+                <th className="hidden w-28 px-5 py-2 text-right font-medium sm:table-cell">
+                  {t("Took")}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((c) => {
+                const failed = isFailed(c);
+                const n = resultCount(c);
+                return (
+                  <tr
+                    key={c.id}
+                    className="border-b border-border-subtle last:border-b-0 hover:bg-surface-hover"
+                  >
+                    <td
+                      className="hidden truncate whitespace-nowrap px-5 py-2.5 text-xs text-fg-muted sm:table-cell"
+                      title={formatDateTime(c.created)}
+                    >
+                      {relativeTime(c.created)}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setOpen(c.id)}
+                        aria-haspopup="dialog"
+                        className="flex w-full min-w-0 cursor-pointer items-start gap-1.5 text-left"
+                      >
+                        <ChevronRight size={13} className="shrink-0 text-fg-subtle" aria-hidden />
+                        <span className="min-w-0 break-words text-fg">
+                          {describeCall(c.route, detail, titles)}
+                        </span>
+                      </button>
+                      {c.failure ? (
+                        <p className="mt-1 break-words pl-5 text-xs text-danger">
+                          {pluginFailureSentence(c.failure)}
+                        </p>
+                      ) : null}
+                    </td>
+                    <td className="px-2 py-2.5">
+                      {failed ? (
+                        <Badge variant="destructive">{t("Failed")}</Badge>
+                      ) : n !== undefined ? (
+                        <Badge variant={n ? "success" : "secondary"}>
+                          {tn(n, "{count} result", "{count} results")}
+                        </Badge>
+                      ) : (
+                        <Badge variant="success">{t("OK")}</Badge>
+                      )}
+                    </td>
+                    <td
+                      className={cn(
+                        "hidden whitespace-nowrap px-5 py-2.5 text-right text-xs tabular-nums sm:table-cell",
+                        c.ms >= SLOW_CALL_MS ? "font-medium text-warning" : "text-fg-muted",
+                      )}
+                    >
+                      {t("{ms} ms", { ms: formatNumber(c.ms, 0) })}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
       {call ? (
         <Drawer
@@ -317,7 +378,10 @@ function Changes({
     >
       <ul className="divide-y divide-border">
         {journal.map((entry) => (
-          <li key={entry.id} className="flex items-center justify-between gap-3 px-5 py-3">
+          <li
+            key={entry.id}
+            className="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
+          >
             <div className="min-w-0">
               <p className="flex items-center gap-2 text-sm font-medium text-fg">
                 {journalOpLabel(entry.op)}

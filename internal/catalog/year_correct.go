@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -80,8 +82,8 @@ type MovieYearProgress struct {
 // that year is fixed with no TMDB call. A detailed row is fetched only when
 // its stored date is in January–March: that is when a primary date or a
 // type-1 premiere in the previous year can fall in a different calendar
-// year. Everything else keeps the stored year. The sweep starts about ten
-// fetches a second. A movie opened or drawn in a row starts at once.
+// year. Everything else keeps the stored year. The worker waits for viewed
+// titles once the local migration is done.
 func (c *Catalog) correctMovieYears(ctx context.Context) {
 	if c == nil || !c.yearRunning.CompareAndSwap(false, true) {
 		return
@@ -92,111 +94,34 @@ func (c *Catalog) correctMovieYears(ctx context.Context) {
 		p.Finished = false
 		p.LastError = ""
 	})
-	defer c.setYearProgress(func(p *MovieYearProgress) {
-		p.Running = false
-		p.Finished = true
-	})
 	n, err := c.rederiveStoredMovieYears(ctx)
 	c.setYearProgress(func(p *MovieYearProgress) { p.Stored = n })
 	if err != nil {
 		c.noteYearError(ctx, err)
-		if ctx.Err() != nil {
-			return
-		}
 	}
 	if err := c.settleUnchangedMovieYears(ctx); err != nil {
 		c.noteYearError(ctx, err)
-		if ctx.Err() != nil {
-			return
-		}
 	}
+	c.setYearProgress(func(p *MovieYearProgress) {
+		p.Running = false
+		p.Finished = true
+	})
+	// Old rows with ambiguous premiere dates are corrected as viewers open
+	// them, or when the title changes at TMDB. The rest of the migration is
+	// local and has already run above.
 	for ctx.Err() == nil {
-		if until := c.yearPauseUntil.Load(); until > c.now().UnixNano() {
-			if !waitGap(ctx, time.Duration(until-c.now().UnixNano())) {
+		if c.yearPaused() || c.yearInflightN.Load() >= yearFetchSlots {
+			if !waitGap(ctx, time.Second) {
 				return
 			}
 			continue
 		}
-		c.drainMovieYearViews(ctx)
-		if !c.demanded(false) {
-			// No Movies library draws on TMDB: nothing is fetched until
-			// one comes back.
-			if !waitGap(ctx, 30*time.Second) {
-				return
-			}
-			continue
-		}
-		if !c.TMDBConfigured() {
-			c.noteYearError(ctx, errors.New("catalog: movie year refresh waiting for TMDB"))
-			if !waitGap(ctx, 30*time.Second) {
-				return
-			}
-			continue
-		}
-		key, ok, err := c.nextMovieYearKey(ctx)
-		if err != nil {
-			c.noteYearError(ctx, err)
+		select {
+		case <-ctx.Done():
 			return
-		}
-		if ok {
+		case key := <-c.yearAhead:
 			c.startYearFetch(ctx, key)
-		} else if c.yearInflightN.Load() == 0 {
-			pending, err := c.countPendingMovieYears(ctx)
-			if err != nil {
-				c.noteYearError(ctx, err)
-				return
-			}
-			c.setYearProgress(func(p *MovieYearProgress) { p.Pending = pending })
-			if pending == 0 {
-				return
-			}
-			// All remaining pending movies are in their yearRetryAfter cooldown.
-			// Wait until the earliest cooldown expires (or a viewer opens a movie)
-			// instead of polling the database at yearFetchRate.
-			wait := 30 * time.Second
-			if nextAt, hasCooldown, err := c.nextMovieYearRetryAt(ctx); err == nil && hasCooldown {
-				if rem := nextAt.Sub(c.now()); rem > 0 {
-					wait = min(rem, 5*time.Minute)
-				}
-			}
-			if !c.waitMovieYearRetry(ctx, wait) {
-				return
-			}
-			continue
 		}
-		gap := c.yearGap
-		if gap <= 0 {
-			gap = time.Second / yearFetchRate
-		}
-		if !waitGap(ctx, gap) {
-			return
-		}
-	}
-}
-
-func (c *Catalog) nextMovieYearRetryAt(ctx context.Context) (time.Time, bool, error) {
-	var minChecked sql.NullInt64
-	err := c.db.QueryRowContext(ctx, `SELECT MIN(year_checked_at) FROM catalog_titles WHERE type='movie' AND year_source='' AND tmdb_id<>0 AND year_checked_at>?`, c.now().Add(-yearRetryAfter).Unix()).Scan(&minChecked)
-	if err != nil || !minChecked.Valid || minChecked.Int64 <= 0 {
-		return time.Time{}, false, err
-	}
-	return time.Unix(minChecked.Int64, 0).Add(yearRetryAfter), true, nil
-}
-
-func (c *Catalog) waitMovieYearRetry(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case key := <-c.yearAhead:
-		c.startYearFetch(ctx, key)
-		return true
-	case <-timer.C:
-		return true
 	}
 }
 
@@ -238,54 +163,82 @@ func (c *Catalog) movieYearProgressFrom(pending int) MovieYearProgress {
 // catalog_stats_tally rather than the movies themselves.
 func (c *Catalog) countPendingMovieYears(ctx context.Context) (int, error) {
 	var n int
-	err := c.db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(n),0) AS BIGINT) FROM (SELECT n FROM catalog_stats_tally WHERE kind='movie' AND year_pending=1
+	err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(n),0) AS BIGINT) FROM (SELECT n FROM catalog_stats_tally WHERE kind='movie' AND year_pending=1
  UNION ALL SELECT d FROM catalog_stats_tally_delta WHERE kind='movie' AND year_pending=1) s`).Scan(&n)
 	return n, err
 }
 
-// updateMovieYearsChunked runs one UPDATE of the pending movies
-// (year_source=”). While at most yearChunk movies are pending it is the
-// single statement it always was. On a large upgrade sweep it runs in
-// key-ordered windows of yearChunk pending movies, one statement (one
-// write transaction) per window, so the sweep yields the writer between
-// windows instead of holding it for every pending movie at once (#407).
-// update takes the window as `AND key>? AND key<=?` appended here. The
-// predicates it is used with only shrink as rows are written (year_source
-// leaves ”), so no window needs a second pass.
-const yearChunk = 5000
+// The correction rewrites every movie of an old catalogue, on a slow disk over
+// a page that is read first. It does so in windows of pending movies whose size
+// follows what the last one took, one short turn of the writer each. Between two
+// of them it rests as long as the window took, and while a client waits for a
+// page.
+const (
+	yearWindowFirst  = 100
+	yearWindowMost   = 5000
+	yearWindowTarget = 50 * time.Millisecond
+	yearGiveWay      = 30 * time.Second // longest wait for clients before one window
+)
 
-func (c *Catalog) updateMovieYearsChunked(ctx context.Context, pending int, update string, args ...any) (int64, error) {
-	if pending <= yearChunk {
-		res, err := c.db.ExecContext(ctx, update, args...)
-		if err != nil {
-			return 0, err
-		}
-		return res.RowsAffected()
+// nextYearWindow is the size of the window after one of rows that took took.
+func nextYearWindow(rows int, took time.Duration) int {
+	next := yearWindowMost
+	if took > 0 {
+		next = int(min(int64(yearWindowMost), int64(rows)*int64(yearWindowTarget)/int64(took)))
+	}
+	return max(yearWindowFirst/10, min(next, rows*2))
+}
+
+// updateMovieYearsChunked runs one UPDATE of the pending movies
+// (year_source=”), which takes the window as `AND key>? AND key<=?` appended
+// here. The predicates it is used with only shrink as rows are written
+// (year_source leaves ”), so no window needs a second pass.
+func (c *Catalog) updateMovieYearsChunked(ctx context.Context, update string, args ...any) (int64, error) {
+	titles := "catalog_titles"
+	if store.DialectOf(c.db) == store.SQLite {
+		// By the primary key. Without statistics, or with those from before the
+		// films were pending, SQLite reads all of them for each window.
+		titles += " NOT INDEXED"
+		update = strings.Replace(update, "UPDATE catalog_titles SET", "UPDATE "+titles+" SET", 1)
 	}
 	var total int64
-	last := int64(-1 << 62)
+	last, rows := int64(-1<<62), yearWindowFirst
 	for {
+		if err := store.GiveWay(ctx, c.db, yearGiveWay); err != nil {
+			return total, err
+		}
 		var next sql.NullInt64
 		var window int
-		if err := c.db.QueryRowContext(ctx, `SELECT MAX(key), COUNT(*) FROM (SELECT key FROM catalog_titles WHERE type='movie' AND year_source='' AND key>? ORDER BY key LIMIT ?) s`, last, yearChunk).Scan(&next, &window); err != nil {
+		if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT MAX(key), COUNT(*) FROM (SELECT key FROM `+titles+` WHERE type='movie' AND year_source='' AND key>? ORDER BY key LIMIT ?) s`, last, rows).Scan(&next, &window); err != nil {
 			return total, err
 		}
 		if !next.Valid {
 			return total, nil
 		}
-		res, err := c.db.ExecContext(ctx, update+` AND key>? AND key<=?`, append(append([]any{}, args...), last, next.Int64)...)
-		if err != nil {
-			return total, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
+		var took time.Duration
+		var n int64
+		if err := store.GiveWayToSaves(ctx, c.db, func(ctx context.Context) error {
+			return store.RunChunkTx(ctx, c.db, func(tx *sql.Tx) error {
+				began := time.Now()
+				defer func() { took += time.Since(began) }() // a run that gave way counts too
+				res, err := tx.ExecContext(ctx, update+` AND key>? AND key<=?`, append(append([]any{}, args...), last, next.Int64)...)
+				if err != nil {
+					return err
+				}
+				n, err = res.RowsAffected()
+				return err
+			})
+		}); err != nil {
 			return total, err
 		}
 		total += n
-		if window < yearChunk {
+		if window < rows {
 			return total, nil
 		}
-		last = next.Int64
+		last, rows = next.Int64, nextYearWindow(rows, took)
+		if !waitGap(ctx, took) {
+			return total, ctx.Err()
+		}
 	}
 }
 
@@ -301,12 +254,12 @@ func (c *Catalog) rederiveStoredMovieYears(ctx context.Context) (int, error) {
 	}
 	dialect := store.DialectOf(c.db)
 	total := 0
-	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+movieYearSQL(dialect, "released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND release_known=1 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
+	n, err := c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+movieYearSQL(dialect, "released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND release_known=1 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return 0, err
 	}
 	total += int(n)
-	n, err = c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year=`+movieYearSQL(dialect, "primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
+	n, err = c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET year=`+movieYearSQL(dialect, "primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return total, err
 	}
@@ -327,10 +280,10 @@ func (c *Catalog) settleUnchangedMovieYears(ctx context.Context) error {
 		return nil
 	}
 	month := movieReleaseMonthSQL(store.DialectOf(c.db))
-	if _, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND release_known=0`, yearSourceNone); err != nil {
+	if _, err := c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND release_known=0`, yearSourceNone); err != nil {
 		return err
 	}
-	_, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND release_known=1 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
+	_, err := c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND release_known=1 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
 	return err
 }
 
@@ -351,13 +304,8 @@ func movieYearMightDiffer(t core.Title) bool {
 	return m >= time.January && m <= time.March
 }
 
-// kickMovieYears starts a year refresh for movies on screen. It does not
-// wait, and it does not fetch a movie whose stored month cannot change the year.
-//
-// Almost every movie on screen was corrected long ago. One read for the
-// page finds those still unmarked; a fetch per candidate would start up to
-// yearFetchSlots goroutines on every page view, each holding a connection
-// for a point read, past the idle pool and so opening new connections.
+// kickMovieYears coalesces detail reads before checking which legacy
+// movie rows can benefit from a provider refresh.
 func (c *Catalog) kickMovieYears(items []core.Title) {
 	if c == nil {
 		return
@@ -373,11 +321,6 @@ func (c *Catalog) kickMovieYears(items []core.Title) {
 		// The correction loop resumes the backlog after the pause.
 		return
 	}
-	// Every listing and title read lands here. One goroutine at a time
-	// reads the keys gathered so far: a goroutine per call held a
-	// connection each, and a burst of them (a Home build browsing every
-	// genre) opened connections past the idle pool, every one parsing the
-	// whole schema while the requests beside it waited.
 	c.yearKickMu.Lock()
 	if len(c.yearKickKeys) < yearKickBacklog {
 		c.yearKickKeys = append(c.yearKickKeys, keys...)
@@ -408,8 +351,7 @@ func (c *Catalog) kickMovieYears(items []core.Title) {
 }
 
 // yearKickBacklog bounds the keys waiting for kickMovieYears' reader. Keys
-// past it are dropped: a title seen again is kicked again, and the
-// correction loop covers the backlog.
+// past it can be checked when the title is opened again.
 const yearKickBacklog = 4000
 
 // checkMovieYears starts or queues a year fetch for keys whose stored
@@ -418,7 +360,8 @@ func (c *Catalog) checkMovieYears(keys []any) {
 	// Only the key is a predicate: with type or year_source in the
 	// WHERE clause SQLite's planner may walk a type index (every movie)
 	// instead of seeking the page's keys. The rest is decided here.
-	rows, err := c.db.QueryContext(context.Background(), `SELECT key, type, year_source, detail, released_ts FROM catalog_titles WHERE key IN (`+placeholders(len(keys))+`)`, keys...)
+	ctx := perftrace.WithOrigin(context.Background(), "catalogue year correction")
+	rows, err := c.db.QueryContext(ctx, `SELECT key, type, year_source, detail, released_ts FROM catalog_titles WHERE key IN (`+placeholders(len(keys))+`)`, keys...)
 	if err != nil {
 		return
 	}
@@ -433,7 +376,7 @@ func (c *Catalog) checkMovieYears(keys []any) {
 	}
 	rows.Close()
 	for _, key := range pending {
-		if c.yearAhead == nil || c.yearInflightN.Load() >= yearFetchSlots || !c.startYearFetch(context.Background(), key) {
+		if c.yearAhead == nil || c.yearInflightN.Load() >= yearFetchSlots || !c.startYearFetch(ctx, key) {
 			c.enqueueMovieYear(key)
 		}
 	}
@@ -453,23 +396,8 @@ func (c *Catalog) enqueueMovieYear(key core.RatingKey) {
 	}
 }
 
-func (c *Catalog) drainMovieYearViews(ctx context.Context) {
-	if c.yearAhead == nil {
-		return
-	}
-	for c.yearInflightN.Load() < yearFetchSlots {
-		select {
-		case <-ctx.Done():
-			return
-		case key := <-c.yearAhead:
-			c.startYearFetch(ctx, key)
-		default:
-			return
-		}
-	}
-}
-
 func (c *Catalog) startYearFetch(ctx context.Context, key core.RatingKey) bool {
+	ctx = store.WithBackgroundDB(ctx)
 	if c.yearInflightN.Load() >= yearFetchSlots {
 		return false
 	}
@@ -506,7 +434,7 @@ func (c *Catalog) startYearFetch(ctx context.Context, key core.RatingKey) bool {
 
 func (c *Catalog) nextMovieYearKey(ctx context.Context) (core.RatingKey, bool, error) {
 	var key int64
-	err := c.db.QueryRowContext(ctx, `SELECT key FROM catalog_titles WHERE type='movie' AND year_source='' AND tmdb_id<>0 AND year_checked_at<=? ORDER BY browsable DESC, popularity DESC, key LIMIT 1`, c.now().Add(-yearRetryAfter).Unix()).Scan(&key)
+	err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT key FROM catalog_titles WHERE type='movie' AND year_source='' AND tmdb_id<>0 AND year_checked_at<=? ORDER BY browsable DESC, popularity DESC, key LIMIT 1`, c.now().Add(-yearRetryAfter).Unix()).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -523,7 +451,7 @@ func (c *Catalog) refreshMovieYearKey(ctx context.Context, key core.RatingKey) (
 	var source string
 	var released int64
 	var detail int
-	err := c.db.QueryRowContext(ctx, `SELECT year_source, released_ts, detail FROM catalog_titles WHERE key=? AND type='movie'`, int64(key)).Scan(&source, &released, &detail)
+	err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT year_source, released_ts, detail FROM catalog_titles WHERE key=? AND type='movie' AND year_checked_at<=?`, int64(key), c.now().Add(-yearRetryAfter).Unix()).Scan(&source, &released, &detail)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -538,7 +466,7 @@ func (c *Catalog) refreshMovieYearKey(ctx context.Context, key core.RatingKey) (
 		if released == 0 {
 			settled = yearSourceNone
 		}
-		_, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET year_source=? WHERE key=? AND type='movie' AND year_source='' AND detail=? AND released_ts=?`,
+		_, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `UPDATE catalog_titles SET year_source=? WHERE key=? AND type='movie' AND year_source='' AND detail=? AND released_ts=?`,
 			settled, int64(key), detail, released)
 		return false, err
 	}
@@ -576,12 +504,12 @@ func (c *Catalog) fetchMovieYear(ctx context.Context, rating core.RatingKey) (bo
 }
 
 func (c *Catalog) markMovieYear(ctx context.Context, key core.RatingKey, source string) error {
-	_, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET year_source=?, year_checked_at=? WHERE key=? AND type='movie' AND year_source=''`, source, c.now().Unix(), int64(key))
+	_, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `UPDATE catalog_titles SET year_source=?, year_checked_at=? WHERE key=? AND type='movie' AND year_source=''`, source, c.now().Unix(), int64(key))
 	return err
 }
 
 func (c *Catalog) touchMovieYear(ctx context.Context, key core.RatingKey) error {
-	_, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET year_checked_at=? WHERE key=? AND type='movie' AND year_source=''`, c.now().Unix(), int64(key))
+	_, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `UPDATE catalog_titles SET year_checked_at=? WHERE key=? AND type='movie' AND year_source=''`, c.now().Unix(), int64(key))
 	return err
 }
 

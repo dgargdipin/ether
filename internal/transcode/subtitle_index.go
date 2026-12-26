@@ -54,7 +54,7 @@ type subtitlePrefetchReader struct {
 }
 
 func (r subtitlePrefetchReader) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
-	return r.prefetch.ReadAtPrefetchContext(ctx, p, off)
+	return r.prefetch.ReadAtPrefetchContext(core.WithReadOrigin(ctx, "transcode.subtitle", "embedded subtitle track"), p, off)
 }
 
 const (
@@ -71,7 +71,6 @@ const (
 )
 
 const (
-	mkvCues          = 0x1c53bb6b
 	mkvCuePoint      = 0xbb
 	mkvCueTime       = 0xb3
 	mkvCueTrackPos   = 0xb7

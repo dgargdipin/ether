@@ -126,6 +126,8 @@ func canonicalHistoryProtocol(protocol string) string {
 		return "silo"
 	case "stremio":
 		return "stremio"
+	case "vela":
+		return "vela"
 	}
 	return ""
 }
@@ -153,7 +155,8 @@ func canonicalHistoryMethod(method string) string {
 func (c *capture) historyEvidence(out []Event, from, end time.Time) []Event {
 	device := sha256.Sum256([]byte(c.deviceKey))
 	for _, h := range c.history {
-		if h.at.Before(from) || h.at.After(end) {
+		if h.at.Before(from) || h.at.After(end) ||
+			(c.fromClient && (h.device != device || h.viewer != 0 && h.viewer != c.viewerID)) {
 			continue
 		}
 		e := h.event()

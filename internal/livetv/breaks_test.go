@@ -13,11 +13,18 @@ import (
 
 func TestBreakAnalysisCapturesOnlyAdmittedIdentity(t *testing.T) {
 	type requestKey struct{}
+	calls := 0
 	s := testService(t, Options{InputUser: func(ctx context.Context) (*core.User, error) {
 		if ctx.Value(requestKey{}) != true {
 			return nil, core.ErrNotFound
 		}
 		return &core.User{ID: core.SetupOwnerID, IsOwner: true}, nil
+	}, BreakInput: func(ctx context.Context, _ core.RatingKey, id int64) (markers.BreakInput, error) {
+		calls++
+		if id != core.SetupOwnerID || ctx.Err() != nil || ctx.Value(requestKey{}) != nil {
+			t.Fatalf("retained request instead of identity: id=%d err=%v value=%v", id, ctx.Err(), ctx.Value(requestKey{}))
+		}
+		return markers.BreakInput{}, errors.New("fixture stops before source open")
 	}})
 	c := testChannel()
 	p, _ := EraBreakPattern("1980s")
@@ -28,14 +35,6 @@ func TestBreakAnalysisCapturesOnlyAdmittedIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	calls := 0
-	s.o.BreakInput = func(ctx context.Context, _ core.RatingKey, id int64) (markers.BreakInput, error) {
-		calls++
-		if id != core.SetupOwnerID || ctx.Err() != nil || ctx.Value(requestKey{}) != nil {
-			t.Fatalf("retained request instead of identity: id=%d err=%v value=%v", id, ctx.Err(), ctx.Value(requestKey{}))
-		}
-		return markers.BreakInput{}, errors.New("fixture stops before source open")
-	}
 	s.analyzeUpcomingBreaks(map[core.RatingKey]time.Time{})
 	if calls != 1 {
 		t.Fatalf("background analysis calls: %d", calls)
@@ -43,11 +42,10 @@ func TestBreakAnalysisCapturesOnlyAdmittedIdentity(t *testing.T) {
 }
 
 func TestBreakAnalysisNeverOnRequestPath(t *testing.T) {
-	s := testService(t, Options{Now: func() time.Time { return time.Unix(0, 0) }})
-	s.o.BreakInput = func(context.Context, core.RatingKey, int64) (markers.BreakInput, error) {
-		t.Fatal("request opened analysis source")
+	s := testService(t, Options{Now: func() time.Time { return time.Unix(0, 0) }, BreakInput: func(context.Context, core.RatingKey, int64) (markers.BreakInput, error) {
+		t.Error("request opened analysis source")
 		return markers.BreakInput{}, nil
-	}
+	}})
 	c := testChannel()
 	p, _ := EraBreakPattern("1980s")
 	c.Look = &ChannelLook{BreakPattern: &p, ReelID: "ads"}

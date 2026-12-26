@@ -162,6 +162,7 @@ func TestTimelineExtendedSnapshotIsolation(t *testing.T) {
 	s.virtualGuide.mu.RLock()
 	cold := &Service{o: s.o, virtualGuide: virtualGuideCache{entries: maps.Clone(s.virtualGuide.entries), epoch: s.virtualGuide.epoch, revision: s.virtualGuide.revision}}
 	s.virtualGuide.mu.RUnlock()
+	cold.hasChannels.Store(s.Enabled())
 	if _, err = cold.ProgrammesSnapshot(ctx, &core.User{IsOwner: true}, c.ID, from, until, SnapshotTimeline); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("cold timeline: %v", err)
 	}

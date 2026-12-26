@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -38,6 +39,19 @@ func (q *MetadataQueue) touch(key string, m *artworkMetadata) bool {
 	now := time.Now().Unix()
 	if now-m.usedAt < int64(metadataTouchEvery/time.Second) {
 		return false
+	}
+	if store.HasBookkeeping(q.db) {
+		if !store.QueueBookkeeping(q.db, store.BookkeepingKey{Kind: "artwork metadata use", ID: key}, store.BookkeepingWrite{
+			ObservedAt: now,
+			Apply: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE artwork_image_metadata SET used_at=? WHERE image_key=? AND used_at<?`, now, key, now-int64(metadataTouchEvery/time.Second))
+				return err
+			},
+		}) {
+			return false
+		}
+		m.usedAt = now
+		return true
 	}
 	select {
 	case q.touches <- key:

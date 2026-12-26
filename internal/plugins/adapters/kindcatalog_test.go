@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -79,8 +80,7 @@ func (t hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, erro
 
 func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *http.Client) *kindTestHarness {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	ctx := t.Context()
 
 	dataDir := t.TempDir()
 	cfg, err := config.Open(dataDir)
@@ -146,7 +146,7 @@ func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *htt
 			if err != nil {
 				return false, err
 			}
-			return !policy.Hidden(&title), nil
+			return !policy.Hidden(context.Background(), &title), nil
 		},
 		Manager:           mgr,
 		Libraries:         libs,
@@ -169,6 +169,8 @@ func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *htt
 		HTTP:      httpClient,
 		Logger:    log,
 	})
+
+	t.Cleanup(kr.Close)
 
 	cachePut, cacheOpen, cacheDelete := blobs.HostBackends(kc.QuotaFor)
 	mgr.SetKindBackends(plugins.KindBackends{
@@ -202,7 +204,7 @@ func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *htt
 	}
 }
 
-func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol) *experience.Service {
+func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol, configure ...func(*experience.ServiceDeps)) *experience.Service {
 	t.Helper()
 	get := func(_ context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) {
 		if title, ok := h.titles[k]; ok {
@@ -219,7 +221,7 @@ func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol) *e
 		return get(ctx, nil, k)
 	}, nil, nil, builtins)
 
-	svc, err := experience.NewService(experience.ServiceDeps{
+	deps := experience.ServiceDeps{
 		Active: func(_ context.Context, id int64) (*core.User, error) {
 			if u, ok := h.users[id]; ok {
 				cp := *u
@@ -283,7 +285,11 @@ func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol) *e
 		Enrich: func(_ context.Context, _ *core.User, _ frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
 			return frontend.ItemDetail{Title: *title}, nil
 		},
-	})
+	}
+	for _, configure := range configure {
+		configure(&deps)
+	}
+	svc, err := experience.NewService(deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,6 +356,91 @@ func recordingsKindDecl(withLibrary bool) map[string]any {
 		decl["cache"] = map[string]any{"maxBytes": 16 << 20, "ttl": "24h"}
 	}
 	return decl
+}
+
+func TestMetadataOnlyKindUpgradePreservesIdentityAndRetiresPlayback(t *testing.T) {
+	h := newKindTestHarness(t, 0, nil)
+	ctx := t.Context()
+	const pluginID = "community.example.directory"
+	level := map[string]any{"key": "person", "label": "Person", "playable": true}
+	kind := map[string]any{
+		"key": "directory", "label": "Directory",
+		"library": map[string]any{"name": "Directory"},
+		"levels":  []map[string]any{level},
+		"fields":  []map[string]any{{"key": "group", "label": "Group", "type": "string", "indexed": true}},
+		"browse":  map[string]any{"facets": []string{"group"}, "search": true},
+		"sync":    map[string]any{"mode": "push"},
+	}
+	manifest := map[string]any{
+		"id": pluginID, "version": "1.0.0", "name": "Directory",
+		"ether": map[string]any{
+			"protocol": 1, "kind": "content", "summary": "A directory of people",
+			"runtime":      map[string]any{"kind": "hosted", "entry": "dist/plugin.js"},
+			"capabilities": []string{"catalog_provider"},
+			"contributes":  map[string]any{"mediaKinds": []map[string]any{kind}},
+		},
+	}
+	installStudioManifest(t, h.mgr, manifest, nil)
+	lib, err := h.libs.ByPluginKind(ctx, pluginID, "directory")
+	if err != nil || lib.Present.Plex == nil {
+		t.Fatalf("legacy published library = %+v, %v", lib, err)
+	}
+	on, off := true, false
+	overrides := core.PresentationOverrides{Plex: &on, AdapterOnly: &off}
+	if err := h.libs.SetPresentAndOverrides(ctx, lib.ID, lib.Present, overrides); err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.items.UpsertItems(ctx, pluginID, "directory", []core.KindItem{{
+		ID: "p1", Level: "person", Title: "Alex Morgan", Playable: true,
+		Fields: map[string]json.RawMessage{"group": json.RawMessage(`"Writers"`)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := core.NewItemRef(pluginID, "directory", "p1")
+	item, _, err := h.items.GetByRef(ctx, ref)
+	if err != nil || !item.Playable {
+		t.Fatalf("legacy row = %+v, %v", item, err)
+	}
+	if err := h.state.Rate(ctx, 1, item.Key, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.items.SaveResolution(ctx, ref, core.PlayableSource{ID: "old", Pattern: "range", URL: "https://example.invalid/old.mp4"}); err != nil {
+		t.Fatal(err)
+	}
+	manifest["version"] = "1.1.0"
+	kind["metadataOnly"] = true
+	level["playable"] = false
+	saved := installStudioManifest(t, h.mgr, manifest, nil)
+	if saved.ReplaceLibraries {
+		t.Fatal("metadata-only update requested replacement")
+	}
+	next, err := h.libs.ByPluginKind(ctx, pluginID, "directory")
+	if err != nil || next.ID != lib.ID || !next.Present.AdapterOnly || next.Present.Plex != nil || next.PresentOverrides.Plex == nil || !*next.PresentOverrides.Plex {
+		t.Fatalf("updated library = %+v, %v", next, err)
+	}
+	views, err := h.experienceFor(t, "plex").Views(ctx, h.users[1])
+	if err != nil || len(views) != 2 {
+		t.Fatalf("Plex views = %+v, %v", views, err)
+	}
+	page, err := h.items.KindItems(ctx, pluginID, "directory", "", 10)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Key != item.Key || page.Items[0].Playable {
+		t.Fatalf("updated item page = %+v, %v", page, err)
+	}
+	watch, err := h.state.Get(ctx, 1, item.Key)
+	if err != nil || watch.UserRating != 8 {
+		t.Fatalf("preserved watch state = %+v, %v", watch, err)
+	}
+	browse, err := h.items.Browse(ctx, pluginitems.BrowseQuery{LibraryID: lib.ID, Level: "person", Facets: map[string][]string{"group": {"Writers"}}})
+	if err != nil || len(browse.Items) != 1 || browse.Items[0].Key != item.Key || browse.Total != 1 {
+		t.Fatalf("metadata browse = %+v, %v", browse, err)
+	}
+	if _, found, err := h.items.GetResolution(ctx, ref); err != nil || !found {
+		t.Fatalf("old resolution missing from storage: found=%v err=%v", found, err)
+	}
+	if _, err := h.resolver.OpenKind(ctx, h.users[1], item.Key, nil); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("opening a retired cached source: %v", err)
+	}
 }
 
 func TestNonKindAndLibrarylessKindCreateNoLibrary(t *testing.T) {
@@ -853,6 +944,50 @@ func TestSetupGatingOfflineBrowseRolesAndRemovePurge(t *testing.T) {
 	}
 	if _, err := h.resolver.KeyForRef(ctx, h.users[1], core.NewItemRef("field", "recordings", "nope")); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("KeyForRef for an unknown ref: %v", err)
+	}
+
+	// A Stremio catalog page maps every card in one batch: one viewer check
+	// for the page, never one per card, and statements that do not grow
+	// with the number of cards.
+	var batches [][]core.RatingKey
+	paged := adapters.NewKindResolver(adapters.KindResolverDeps{
+		Manager: h.mgr, Libraries: h.libs, Items: h.items, Blobs: h.blobs, Catalog: h.catalog,
+		Authorize: func(context.Context, *core.Viewer, core.RatingKey) error {
+			t.Error("RefsForKeys authorized one card at a time")
+			return nil
+		},
+		AuthorizeViews: func(_ context.Context, _ *core.Viewer, views map[core.RatingKey]experience.PluginItemView) (map[core.RatingKey]bool, error) {
+			batches = append(batches, slices.Collect(maps.Keys(views)))
+			allowed := map[core.RatingKey]bool{}
+			for key := range views {
+				allowed[key] = key != track2Key
+			}
+			return allowed, nil
+		},
+	})
+	t.Cleanup(paged.Close)
+	pageStatements := func(keys ...core.RatingKey) (map[core.RatingKey]core.ItemRef, int64) {
+		measured, stats := store.WithQueryStats(ctx)
+		refs, err := paged.RefsForKeys(measured, h.users[1], keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return refs, stats.Queries()
+	}
+	unknown := core.PluginKey(999_999)
+	one, oneStatements := pageStatements(albumKey, unknown)
+	all, allStatements := pageStatements(albumKey, track1Key, track2Key, unknown)
+	if len(one) != 1 || len(all) != 2 || all[albumKey] != one[albumKey] || all[track1Key] != trackRef {
+		t.Fatalf("batched RefsForKeys: one %+v, all %+v", one, all)
+	}
+	if _, refused := all[track2Key]; refused {
+		t.Fatal("batched RefsForKeys returned a card the viewer check refused")
+	}
+	if len(batches) != 2 || len(batches[0]) != 1 || len(batches[1]) != 3 {
+		t.Fatalf("viewer checks per page: %v, want one per page", batches)
+	}
+	if allStatements > oneStatements {
+		t.Fatalf("RefsForKeys ran %d statements for four cards and %d for two", allStatements, oneStatements)
 	}
 
 	// RolesOff and SetEnabled(false) hide without deleting items.

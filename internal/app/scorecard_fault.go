@@ -34,7 +34,10 @@ func scorecardFaultClear() {
 	scorecardFaults.mu.Unlock()
 }
 
-func scorecardFaultBeforeIO() error {
+func scorecardFaultBeforeIO(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	scorecardFaults.mu.Lock()
 	mode, delay, until := scorecardFaults.mode, scorecardFaults.delay, scorecardFaults.until
 	if !until.IsZero() && time.Now().After(until) {
@@ -49,21 +52,30 @@ func scorecardFaultBeforeIO() error {
 		return errors.New("scorecard source outage")
 	case "slow":
 		if delay > 0 {
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (m *scorecardMedia) Read(p []byte) (int, error) {
-	if err := scorecardFaultBeforeIO(); err != nil {
+	if err := scorecardFaultBeforeIO(context.Background()); err != nil {
 		return 0, err
 	}
 	return m.File.Read(p)
 }
 
 func (m *scorecardMedia) ReadAt(p []byte, off int64) (int, error) {
-	if err := scorecardFaultBeforeIO(); err != nil {
+	return m.ReadAtContext(context.Background(), p, off)
+}
+
+func (m *scorecardMedia) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := scorecardFaultBeforeIO(ctx); err != nil {
 		return 0, err
 	}
 	return m.File.ReadAt(p, off)

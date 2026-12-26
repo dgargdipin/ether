@@ -51,6 +51,8 @@ func (i *instance) serveObservedMedia(w http.ResponseWriter, r *http.Request) {
 		i.host.Sessions.ServeMedia(w, r)
 		return
 	}
+	r = r.WithContext(frontend.WithVelaMediaReplacement(r.Context(), s.publishMediaReplacement))
+	r = r.WithContext(frontend.WithSourceWait(r.Context(), s.sourceWaits))
 	done := s.beginMediaRead()
 	defer done()
 	// Diagnostics are best effort. Media must never queue behind plan work.
@@ -59,7 +61,7 @@ func (i *instance) serveObservedMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	source, seek := s.source, s.seek
-	meterDirect := s.client.Features.AdaptiveHLS && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/file")
+	meterDirect := r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/file")
 	s.mu.Unlock()
 	var observed http.ResponseWriter = w
 	if meterDirect {
@@ -149,4 +151,89 @@ func (s *playSession) retainDiagnostics() {
 	}
 	s.diagnostics = nil
 	s.observedRecords = nil
+}
+
+// sourceWaits is told when Ether holds a read of the file back until its
+// server answers again, and when that is over. Media never queues behind plan
+// work, so the plan follows by itself.
+func (s *playSession) sourceWaits(waiting bool) {
+	if waiting {
+		s.waitingReads.Add(1)
+	} else {
+		s.waitingReads.Add(-1)
+	}
+	go s.showSourceWait()
+}
+
+// showSourceWait says in the plan whether the file waits. The app then waits
+// as well, instead of opening the file and after that the session anew, which
+// would only ask the same server again.
+func (s *playSession) showSourceWait() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	waits := s.waitingReads.Load() > 0
+	if waits == (s.waitingPath != nil) || !s.ended.IsZero() {
+		return
+	}
+	path, from, to := s.waitingPath, "preparing", "ready"
+	s.waitingPath = nil
+	if waits {
+		paths, _ := s.plan["paths"].([]object)
+		path, from, to = selectedPlaybackPath(s.plan, paths), "ready", "preparing"
+		if path == nil || path["transport"] != "file" {
+			return
+		}
+	}
+	if path["readiness"] != from {
+		return
+	}
+	path["readiness"] = to
+	if waits {
+		s.waitingPath = path
+	}
+	s.publish("plan")
+}
+
+// publishMediaReplacement keeps the selected quality and the last reported
+// playhead in the plan a native player reloads after original_lost.
+func (s *playSession) publishMediaReplacement(generation, mediaPath string, origin time.Duration, fixedRung string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation == "" || generation == s.mediaReplacement || s.commandActive || !s.ended.IsZero() {
+		return
+	}
+	paths, _ := s.plan["paths"].([]object)
+	path := selectedPlaybackPath(s.plan, paths)
+	if path == nil || path["transport"] != "hls" {
+		return
+	}
+	if fixedRung != "" && s.rungFor(path) != fixedRung {
+		for _, candidate := range paths {
+			if s.rungFor(candidate) == fixedRung {
+				path = candidate
+				s.plan["selectedPathId"] = path["id"]
+				break
+			}
+		}
+	}
+	if strings.HasSuffix(mediaPath, "/master.m3u8") {
+		if fixedRung != "" {
+			mediaPath = fixedQualityURL(mediaPath, fixedRung)
+		} else {
+			current, _ := path["url"].(string)
+			_, query, _ := strings.Cut(current, "?")
+			params, _ := url.ParseQuery(query)
+			if maxBitrate := params.Get("maxBitrate"); maxBitrate != "" {
+				mediaPath += "?maxBitrate=" + url.QueryEscape(maxBitrate)
+			}
+		}
+		path["url"], path["readiness"] = mediaPath, "ready"
+	}
+	path["timelineOriginSeconds"] = origin.Seconds()
+	s.mediaReplacement = generation
+	s.retainDiagnostics()
+	s.source++
+	s.seek++
+	s.resetTrickplayForSourceLocked()
+	s.publish("plan")
 }

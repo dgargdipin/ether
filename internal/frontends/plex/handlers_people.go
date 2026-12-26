@@ -253,7 +253,7 @@ func (s *Server) handleLibraryPersonMedia(w http.ResponseWriter, r *http.Request
 	all = deduped
 	// The same visibility renderTitles applies, done before paging so
 	// size and totalSize count only rows this viewer may see.
-	all = s.visibleTitles(ctx, pr.User, all)
+	ctx, all = s.admitVisibleTitles(ctx, s.visibilityCtx(ctx), pr.User, all)
 	all = s.availableForViewer(ctx, pr.User, all)
 	slices.SortStableFunc(all, func(a, b frontend.Title) int {
 		if c := strings.Compare(titleSortKey(a), titleSortKey(b)); c != 0 {
@@ -283,8 +283,9 @@ func (s *Server) handleLibraryPersonMedia(w http.ResponseWriter, r *http.Request
 		mc.ViewMode = viewModeList
 	}
 	mc.Metadata = s.renderTitles(ctx, pr, page, renderOpts{
-		media: !excluded["Media"],
-		guids: q.Get("includeGuids") == "1",
+		media:             !excluded["Media"],
+		guids:             q.Get("includeGuids") == "1",
+		availabilityInSQL: true, // Availability was applied to all candidates before paging.
 	})
 	applyExcludedElements(mc.Metadata, excluded)
 	mc.Size = len(mc.Metadata)

@@ -30,3 +30,8 @@ func Fingerprint(id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return hex.EncodeToString(sum[:8])
 }
+
+// IndexerRef is a stable log reference even when a source ID contains its name.
+func IndexerRef(id string) string {
+	return "idx-" + Fingerprint(id)
+}

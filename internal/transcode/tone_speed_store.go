@@ -20,13 +20,20 @@ func init() {
  PRIMARY KEY(build, device_scope, source_range, encoder, ten_bit, full_range, input_height, output_height, fps));`)
 }
 
-func toneSpeedScope(cache *decodeProbeCache, hw core.HWAccel) string {
-	// Reuse the capability identity (node, host, Ether version, driver and
-	// device) and keep independently measured scaling options apart.
+func toneSpeedScope(cache *decodeProbeCache, hw core.HWAccel, f features) string {
+	// Use the same hardware identity as decode probes and keep independently
+	// measured scaling options apart.
 	// Earlier versions could store estimated rates from timed-out routes.
 	variant := "v2"
+	if hw.Name == AccelVAAPI && amdVAAPIMain10Unsafe(vaapiDevice(hw)) {
+		variant += ":uhd-software-decode"
+	}
 	if hw.NoGPUScale {
 		variant += ":cpu-scale"
+	}
+	if hw.Name == AccelVAAPI && vaapiVulkanDirectCandidate(f, hw) {
+		// Copied Vulkan measurements do not describe the direct interop graph.
+		variant += ":vulkan-direct"
 	}
 	return cache.storeKey(decodeKey{operation: "tone-speed", accel: hw.Name, device: hw.Device, variant: variant})
 }
@@ -56,7 +63,7 @@ func (c *vaapiSpeedCache) loadStored(ctx context.Context, cache *decodeProbeCach
 	defer cancel()
 	rows, err := cache.db.QueryContext(read, `SELECT source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
  gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale
- FROM transcode_tone_speed WHERE build=? AND device_scope=?`, cache.build, toneSpeedScope(cache, c.hw.hw))
+ FROM transcode_tone_speed WHERE build=? AND device_scope=?`, cache.build, toneSpeedScope(cache, c.hw.hw, c.hw.feat))
 	if err != nil {
 		c.logStoreError(ctx, "load", err)
 		return
@@ -73,7 +80,17 @@ func (c *vaapiSpeedCache) loadStored(ctx context.Context, cache *decodeProbeCach
 		}
 		done := make(chan struct{})
 		close(done)
-		c.runs[key] = &vaapiSpeedEntry{done: done, result: result}
+		c.mu.Lock()
+		if c.runs[key] == nil {
+			c.runs[key] = &vaapiSpeedEntry{done: done, result: result}
+			c.m.hardwareSpeedRevision.Add(1)
+			if c.m.opts.hardwareCachePath != "" {
+				if higher, ok := higherToneSpeedKey(key, result); ok && c.runs[higher] == nil {
+					c.observeLocked(higher)
+				}
+			}
+		}
+		c.mu.Unlock()
 	}
 	c.logStoreError(ctx, "load", rows.Err())
 }
@@ -90,14 +107,15 @@ func (c *vaapiSpeedCache) saveMeasurement(key vaapiSpeedKey, result vaapiSpeedRe
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 2*time.Second)
 	defer cancel()
+	// A flag is bound as 0 or 1, which a boolean column of PostgreSQL refuses.
 	_, err := cache.db.ExecContext(ctx, `INSERT INTO transcode_tone_speed (
  build, device_scope, source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
  gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ VALUES (?,?,?,?,?=1,?=1,?,?,?,?,?,?,?=1,?=1)
  ON CONFLICT (build, device_scope, source_range, encoder, ten_bit, full_range, input_height, output_height, fps)
  DO UPDATE SET gpu_method=excluded.gpu_method, cpu_factor=excluded.cpu_factor, gpu_factor=excluded.gpu_factor,
  software_decode=excluded.software_decode, hardware_scale=excluded.hardware_scale`,
-		cache.build, toneSpeedScope(cache, st.hw), key.source, key.encoder, key.tenBit, key.full, key.input, key.output, key.fps,
+		cache.build, toneSpeedScope(cache, st.hw, st.feat), key.source, key.encoder, key.tenBit, key.full, key.input, key.output, key.fps,
 		result.method, result.cpu, result.gpu, result.softwareDecode, result.cpuScale)
 	c.logStoreError(c.ctx, "save", err)
 }

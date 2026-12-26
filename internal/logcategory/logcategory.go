@@ -31,18 +31,6 @@ const (
 // All lists every category in display order.
 var All = []Category{Server, Playback, Sources, Apps, Library, LiveTV, Plugins, Accounts, Notifications, Other}
 
-// Parse returns the category named by s (case-insensitive) and whether it
-// is one of All.
-func Parse(s string) (Category, bool) {
-	c := Category(strings.ToLower(strings.TrimSpace(s)))
-	for _, known := range All {
-		if c == known {
-			return c, true
-		}
-	}
-	return "", false
-}
-
 // table places each subsystem, by its component attribute value or
 // "name:" message prefix (lower-cased). Keep it the one place a subsystem is
 // placed; the table test walks every entry.

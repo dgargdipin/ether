@@ -34,8 +34,10 @@ type Source struct {
 	Kind string // url|github|pkg|studio|catalogue
 	URL  string
 	// ID and Version select an entry from the signed catalogue (kind "catalogue").
-	ID      string
-	Version string
+	ID              string
+	Version         string
+	MarketplaceID   string
+	catalogueUpdate bool
 	// SHA256 is the expected lowercase hex SHA-256 of the downloaded artifact.
 	SHA256   string
 	reviewed *CatalogueArtifact
@@ -48,6 +50,8 @@ type Source struct {
 	Verified bool
 	// LAN allows a private-network manifest URL (owner confirmed).
 	LAN bool
+	// stremioOnly allows a remote manifest without an Ether package.
+	stremioOnly bool
 }
 
 // Preview is what the install sheet shows before the owner confirms.
@@ -109,6 +113,14 @@ func IsGitHubURL(raw string) bool {
 }
 
 func (m *Manager) fetch(ctx context.Context, rawURL string, lan bool, max int64) ([]byte, error) {
+	return m.fetchURL(ctx, rawURL, lan, max, false)
+}
+
+func (m *Manager) fetchAddon(ctx context.Context, rawURL string, lan bool, max int64) ([]byte, error) {
+	return m.fetchURL(safefetch.WithLinkLocalBlocked(ctx), rawURL, lan, max, true)
+}
+
+func (m *Manager) fetchURL(ctx context.Context, rawURL string, lan bool, max int64, sameOrigin bool) ([]byte, error) {
 	if lan {
 		ctx = safefetch.WithTrustedOrigin(ctx, rawURL)
 	}
@@ -121,6 +133,9 @@ func (m *Manager) fetch(ctx context.Context, rawURL string, lan bool, max int64)
 	priorRedirect := client.CheckRedirect
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		next.Header.Del("Referer")
+		if sameOrigin && !safefetch.SameOrigin(rawURL, next.URL.String()) {
+			return errors.New("plugins: redirect to another origin")
+		}
 		if priorRedirect != nil {
 			return priorRedirect(next, via)
 		}
@@ -159,6 +174,15 @@ func verifyArtifactDigest(data []byte, wantHex string) error {
 	return nil
 }
 
+func resolveMarketplace(ctx context.Context, cat Catalogue, id, version, marketplaceID string, update bool) (CatalogueArtifact, error) {
+	if multi, ok := cat.(interface {
+		ResolveMarketplace(context.Context, string, string, string, bool) (CatalogueArtifact, error)
+	}); ok {
+		return multi.ResolveMarketplace(ctx, id, version, marketplaceID, update)
+	}
+	return cat.Resolve(ctx, id, version)
+}
+
 func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Source, error) {
 	if src.Kind != "catalogue" {
 		return src, nil
@@ -171,7 +195,7 @@ func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Sourc
 		if key == "" {
 			key = src.URL
 		}
-		art, err := cat.Resolve(ctx, key, src.Version)
+		art, err := resolveMarketplace(ctx, cat, key, src.Version, src.MarketplaceID, src.catalogueUpdate)
 		if err != nil {
 			return src, err
 		}
@@ -179,6 +203,7 @@ func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Sourc
 			return src, err
 		}
 		src.ID = art.ID
+		src.MarketplaceID = art.MarketplaceID
 		src.Version = art.Version
 		src.URL = art.URL
 		src.SHA256 = art.SHA256
@@ -217,6 +242,14 @@ func (m *Manager) loadSource(ctx context.Context, src Source) (raw json.RawMessa
 			files["manifest.json"] = src.Manifest
 			return src.Manifest, files, nil
 		}
+		if src.stremioOnly {
+			b, _, err := m.loadURLManifest(ctx, src)
+			if err != nil {
+				return nil, nil, err
+			}
+			files["manifest.json"] = b
+			return b, files, nil
+		}
 		if len(src.Pkg) > 0 {
 			if src.SHA256 != "" {
 				if err := verifyArtifactDigest(src.Pkg, src.SHA256); err != nil {
@@ -242,19 +275,9 @@ func (m *Manager) loadSource(ctx context.Context, src Source) (raw json.RawMessa
 		}
 		// Install links are Stremio-style: stremio://, a configure page
 		// or a manifest URL, with configuration in the path or query.
-		base, err := stremio.NormalizeURL(src.URL)
+		b, manURL, err := m.loadURLManifest(ctx, src)
 		if err != nil {
 			return nil, nil, err
-		}
-		manURL := stremio.ManifestURL(base)
-		b, err := m.fetch(ctx, manURL, src.LAN, 1<<20)
-		if err != nil {
-			return nil, nil, err
-		}
-		if src.SHA256 != "" {
-			if err := verifyArtifactDigest(b, src.SHA256); err != nil {
-				return nil, nil, err
-			}
 		}
 		files["manifest.json"] = b
 		// Sibling files the manifest points at (strings, schema, entry)
@@ -263,6 +286,28 @@ func (m *Manager) loadSource(ctx context.Context, src Source) (raw json.RawMessa
 	default:
 		return nil, nil, fmt.Errorf("plugins: unknown source kind %q", src.Kind)
 	}
+}
+
+func (m *Manager) loadURLManifest(ctx context.Context, src Source) ([]byte, string, error) {
+	base, err := stremio.NormalizeURL(src.URL)
+	if err != nil {
+		return nil, "", err
+	}
+	manURL := stremio.ManifestURL(base)
+	fetch := m.fetch
+	if src.stremioOnly {
+		fetch = m.fetchAddon
+	}
+	b, err := fetch(ctx, manURL, src.LAN, 1<<20)
+	if err != nil {
+		return nil, "", err
+	}
+	if src.SHA256 != "" {
+		if err := verifyArtifactDigest(b, src.SHA256); err != nil {
+			return nil, "", err
+		}
+	}
+	return b, manURL, nil
 }
 
 func (m *Manager) fetchSiblings(ctx context.Context, manURL string, manRaw []byte, files map[string][]byte, lan bool) map[string][]byte {
@@ -473,6 +518,9 @@ func resolvePackage(man Manifest, sourceKind string, read packageFileReader) (re
 	if err := LintSettingsSchema(out.schema); err != nil {
 		return resolvedPackage{}, err
 	}
+	if err := validateTCPSettings(man.Ether.Permissions.TCP, out.schema); err != nil {
+		return resolvedPackage{}, err
+	}
 	if err := validateGlobalSearchSetting(man, out.schema); err != nil {
 		return resolvedPackage{}, &ValidationError{[]FieldError{{"ether.search.globalSetting", err.Error()}}}
 	}
@@ -534,13 +582,14 @@ const (
 )
 
 func previewSourceCacheKey(src Source) string {
-	if len(src.Pkg) > 0 || (src.Kind != "url" && src.Kind != "catalogue") {
+	if len(src.Pkg) > 0 || len(src.Manifest) > 0 || (src.Kind != "url" && src.Kind != "catalogue") {
 		return ""
 	}
 	if strings.TrimSpace(src.URL) == "" {
 		return ""
 	}
-	return src.Kind + "\x00" + strings.TrimSpace(src.URL) + "\x00" + strings.ToLower(strings.TrimSpace(src.SHA256))
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%t", src.Kind, strings.TrimSpace(src.URL),
+		strings.ToLower(strings.TrimSpace(src.SHA256)), src.LAN, src.stremioOnly)
 }
 
 func (m *Manager) loadSourceCached(ctx context.Context, src Source) ([]byte, map[string][]byte, error) {
@@ -639,6 +688,15 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	if err != nil {
 		return nil, err
 	}
+	if src.stremioOnly && !man.IsStremioOnly() {
+		return nil, stremioOnlyError("url")
+	}
+	if src.Kind == "catalogue" && man.MarketplaceAdult() && !src.catalogueUpdate {
+		if cat, ok := m.getCatalogue().(interface{ ShowAdultContent() bool }); ok && !cat.ShowAdultContent() {
+			return nil, ErrNotFound
+		}
+	}
+
 	if man.IsStremioOnly() && src.URL != "" {
 		// One record per configured add-on: the same add-on installed with
 		// two configurations (two debrid accounts) is two records, and the
@@ -688,7 +746,7 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	if err := p.resolve(); err != nil {
 		return nil, err
 	}
-	p.NeedsOperatorHosts = DeclaresOperatorHosts(man)
+	p.NeedsOperatorHosts = needsOperatorAddresses(man)
 	if p.NeedsOperatorHosts {
 		var existingGrants Grants
 		var existingSettings map[string]any
@@ -714,11 +772,11 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 		p.AddedPermissions = m.permissionDiff(cur.Manifest, man)
 	}
 	review, err := json.Marshal(struct {
-		Package, Kind, URL                    string
+		Package, Kind, URL, MarketplaceID     string
 		Permissions, LocalHosts, PendingHosts []string
 		AddedPermissions                      []string
 		LAN, Verified                         bool
-	}{p.PackageDigest(), src.Kind, src.URL, p.PermissionLines, p.LocalHosts, p.PendingOperatorHosts,
+	}{p.PackageDigest(), src.Kind, src.URL, src.MarketplaceID, p.PermissionLines, p.LocalHosts, p.PendingOperatorHosts,
 		p.AddedPermissions, src.LAN, p.Verified})
 	if err != nil {
 		return nil, err
@@ -817,7 +875,7 @@ func (m *Manager) checkCatalogueVersion(ctx context.Context, man Manifest) error
 	if cat == nil {
 		return nil
 	}
-	art, err := cat.Resolve(ctx, man.ID, man.Version)
+	art, err := resolveMarketplace(ctx, cat, man.ID, man.Version, "", true)
 	if err == nil {
 		return CheckMinEther(art.MinEther)
 	}
@@ -841,6 +899,11 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		m.previewMu.Unlock()
 	}
 	man := p.Manifest
+	if p.source.Kind == "catalogue" && man.MarketplaceAdult() && !p.source.catalogueUpdate {
+		if cat, ok := m.getCatalogue().(interface{ ShowAdultContent() bool }); ok && !cat.ShowAdultContent() {
+			return Record{}, ErrNotFound
+		}
+	}
 	if err := CheckMinEther(man.MinEther); err != nil {
 		return Record{}, err
 	}
@@ -849,7 +912,7 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	}
 	if p.source.Kind == "catalogue" {
 		if cat := m.getCatalogue(); cat != nil {
-			current, err := cat.Resolve(ctx, man.ID, man.Version)
+			current, err := resolveMarketplace(ctx, cat, man.ID, man.Version, p.source.MarketplaceID, p.source.catalogueUpdate)
 			if err != nil {
 				return Record{}, err
 			}
@@ -875,6 +938,12 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		return Record{}, curErr
 	}
 	existing := curErr == nil
+	if p.source.stremioOnly && (!man.IsStremioOnly() || (existing && !cur.Manifest.IsStremioOnly())) {
+		return Record{}, stremioOnlyError("url")
+	}
+	if existing && p.source.Kind == "catalogue" && cur.MarketplaceID != "" && cur.MarketplaceID != p.source.MarketplaceID {
+		return Record{}, ErrNotFound
+	}
 	if opts.fileUpdateDigest != "" {
 		if !existing {
 			return Record{}, ErrNotFound
@@ -883,7 +952,7 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 			return Record{}, &ValidationError{Fields: []FieldError{{Field: "package", Message: "The package could not be read."}}}
 		}
 		if (cur.Verified || cur.SourceKind == "catalogue") && !p.source.Verified {
-			return Record{}, ErrDigestMismatch
+			return Record{}, ErrMarketplaceFileUpdate
 		}
 		opts.Grants, opts.Settings = Grants{}, nil
 		opts.AutoUpdate, opts.Shadow = cur.AutoUpdate, cur.Shadow
@@ -937,7 +1006,7 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	}
 	r := Record{
 		ID: man.ID, Name: man.Name, Version: man.Version, Manifest: man, ManifestRaw: p.manifestRaw,
-		SourceKind: sourceKindOf(p.source), SourceURL: p.source.URL, Enabled: true,
+		SourceKind: sourceKindOf(p.source), SourceURL: p.source.URL, MarketplaceID: p.source.MarketplaceID, Enabled: true,
 		Verified: p.source.Verified, AutoUpdate: opts.AutoUpdate, Shadow: opts.Shadow, ReplaceLibraries: replaceLibraries,
 	}
 	if man.Ether != nil {
@@ -1001,6 +1070,7 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		if err != nil {
 			return err
 		}
+		oldOrder := playbackOrder(runtimeContentSettings(cur, row))
 		if existing {
 			if _, err := m.store.sealSettings(cur, row); err != nil {
 				return err
@@ -1016,11 +1086,19 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 				return err
 			}
 		}
+		if existing {
+			resetReboundTCPSettings(row, cur.Manifest, man)
+		}
 		if err := m.store.putFiles(ctx, tx, man.ID, man.Version, p.files); err != nil {
 			return err
 		}
 		if err := m.store.writeSettings(ctx, tx, man.ID, row); err != nil {
 			return err
+		}
+		if existing && !oldOrder.Equal(playbackOrder(runtimeContentSettings(r, row))) {
+			if err := invalidatePlaybackOrder(ctx, tx, man.ID); err != nil {
+				return err
+			}
 		}
 		if err := m.store.upsertRecord(ctx, tx, r); err != nil {
 			return err
@@ -1038,10 +1116,16 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		}
 		return nil
 	})
-	m.finishRuntimeReplacement(ctx, man.ID, err == nil)
+	var replacement *Record
+	if existing {
+		replacement = &r
+	}
+	retry := m.finishRuntimeReplacement(ctx, man.ID, err == nil, replacement)
 	if err != nil {
 		return Record{}, err
 	}
+	// Reconcile the installation before making its interrupted schedules due.
+	defer m.requeueScheduledJobs(retry)
 	unlock()
 	if publishStyle != nil {
 		publishStyle()
@@ -1141,7 +1225,7 @@ func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, er
 		if cat == nil {
 			return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
 		}
-		if _, err := cat.Resolve(ctx, id, ""); err != nil {
+		if _, err := resolveMarketplace(ctx, cat, id, "", "", true); err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
 			}
@@ -1151,8 +1235,13 @@ func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, er
 	}
 	g, _ := m.store.grants(ctx, id)
 	src := Source{Kind: sourceKind, URL: r.SourceURL, LAN: g.LAN, Verified: r.Verified}
+	if sourceKind == "url" && r.Manifest.IsStremioOnly() {
+		src.stremioOnly = true
+	}
 	if sourceKind == "catalogue" {
 		src.ID = r.ID
+		src.MarketplaceID = r.MarketplaceID
+		src.catalogueUpdate = true
 	}
 	p, err := m.PreviewInstall(ctx, src)
 	if err != nil {
@@ -1189,8 +1278,8 @@ func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, er
 		return nil, false, err
 	}
 	res, err := m.store.db.ExecContext(ctx, `
-UPDATE plugins_installed SET update_version = ?, update_manifest = ?, update_files = ?
-WHERE id = ? AND manifest = ?`, p.Manifest.Version, string(p.manifestRaw), string(filesRaw), id, string(r.ManifestRaw))
+UPDATE plugins_installed SET update_version = ?, update_manifest = ?, update_files = ?, update_marketplace_id = ?
+WHERE id = ? AND package_revision = ?`, p.Manifest.Version, string(p.manifestRaw), string(filesRaw), p.source.MarketplaceID, id, r.packageRevision)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1200,6 +1289,10 @@ WHERE id = ? AND manifest = ?`, p.Manifest.Version, string(p.manifestRaw), strin
 	m.store.hostAccessChanged(ctx)
 	return p, true, nil
 }
+
+// ErrMarketplaceFileUpdate means the uploaded file could not be verified
+// against the Marketplace entry for an installed Marketplace plugin.
+var ErrMarketplaceFileUpdate = errors.New("This plugin was installed from the Marketplace. To use this file, remove the plugin first, then install the file.")
 
 // UpdateFromPackage updates an already-installed plugin in place from an
 // uploaded .etherpkg archive, verifying the manifest ID matches id and
@@ -1226,9 +1319,14 @@ func (m *Manager) UpdateFromPackage(ctx context.Context, id string, pkg []byte, 
 			return Record{}, packageIDMismatch()
 		}
 		src.Kind, src.ID, src.Version = "catalogue", id, man.Version
+		src.MarketplaceID, src.catalogueUpdate = cur.MarketplaceID, true
 	}
 	p, err := m.PreviewInstall(ctx, src)
 	if err != nil {
+		if src.Kind == "catalogue" && (errors.Is(err, ErrDigestMismatch) ||
+			errors.Is(err, ErrCatalogueVersionNotFound) || errors.Is(err, ErrNotFound)) {
+			return Record{}, ErrMarketplaceFileUpdate
+		}
 		return Record{}, err
 	}
 	if p.Manifest.ID != id {
@@ -1258,7 +1356,7 @@ func (m *Manager) applyUpdate(ctx context.Context, id string, opts InstallOption
 	opts.AutoUpdate, opts.Shadow = r.AutoUpdate, r.Shadow
 	if r.SourceKind == "catalogue" || (r.SourceKind != "studio" && r.SourceURL == "") {
 		g, _ := m.store.grants(ctx, id)
-		p, err := m.PreviewInstall(ctx, Source{Kind: "catalogue", ID: id, Version: r.UpdateVersion, LAN: g.LAN})
+		p, err := m.PreviewInstall(ctx, Source{Kind: "catalogue", ID: id, Version: r.UpdateVersion, LAN: g.LAN, MarketplaceID: r.updateMarketplaceID, catalogueUpdate: true})
 		if err != nil {
 			return Record{}, err
 		}
@@ -1318,7 +1416,7 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Record, error) {
 		r.Kind = string(man.Ether.Kind)
 	}
 	r.PrevVersion = ""
-	r.UpdateVersion, r.updateManifest, r.updateFiles = "", "", ""
+	r.UpdateVersion, r.updateManifest, r.updateFiles, r.updateMarketplaceID = "", "", "", ""
 	resolved, err := resolvePackage(man, r.SourceKind, packageFiles(files))
 	if err != nil {
 		return Record{}, err
@@ -1327,7 +1425,7 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Record, error) {
 		return Record{}, ErrBusy
 	}
 	err = m.store.rollbackPackage(ctx, current, r, resolved)
-	m.finishRuntimeReplacement(ctx, id, err == nil)
+	m.finishRuntimeReplacement(ctx, id, err == nil, nil)
 	if err != nil {
 		return Record{}, err
 	}
@@ -1346,11 +1444,11 @@ const savedSecret = "Saved"
 
 // SettingsSchema returns the resolved settings schema for a plugin.
 func (m *Manager) SettingsSchema(ctx context.Context, id string) (json.RawMessage, error) {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	row, err := m.ownerSettings(ctx, rec)
+	row, err := m.requestOwnerSettings(ctx, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -1371,11 +1469,11 @@ func firstString(m map[string]any, keys ...string) (string, bool) {
 
 // GetSettings returns settings with secrets replaced by "Saved".
 func (m *Manager) GetSettings(ctx context.Context, id string) (map[string]any, json.RawMessage, error) {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	row, err := m.ownerSettings(ctx, rec)
+	row, err := m.requestOwnerSettings(ctx, rec)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1394,11 +1492,11 @@ func (m *Manager) mergedSettings(ctx context.Context, id string) (map[string]any
 	if m.settingsQuarantined(id) {
 		return nil, ErrDisabled
 	}
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	row, err := m.store.settings(ctx, id)
+	row, err := m.store.requestSettings(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1469,6 +1567,7 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	if err != nil {
 		return nil, err
 	}
+	oldOrder := playbackOrder(runtimeContentSettings(r, row))
 	var setupFields []string
 	if setupStep != "" {
 		step, ok := setupStepOf(r, setupStep)
@@ -1510,9 +1609,18 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	// Finish saving after acceptance even if the owner has closed the page.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeadlineFor("/ether/configure"))
 	defer cancel()
-	if err := m.store.commitSettingsEdit(saveCtx, id, row); err != nil {
+	orderChanged := !oldOrder.Equal(playbackOrder(runtimeContentSettings(r, row)))
+	if err := m.store.commitSettingsEdit(saveCtx, id, row, orderChanged); err != nil {
 		m.closeRuntime(id)
 		return nil, err
+	}
+	m.mu.Lock()
+	if rt, ok := m.runtimes[id].(*hostedRuntime); ok {
+		rt.p.SettingsCommitted()
+	}
+	m.mu.Unlock()
+	if r.Manifest.Ether != nil && r.Manifest.Ether.Permissions.TCP != nil && r.Manifest.Ether.Permissions.TCP.Playback {
+		m.closeHostedTCPScopes(id)
 	}
 	m.forgetSeasons(id)
 	quarantined := m.settingsQuarantined(id)
@@ -1520,7 +1628,7 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 		m.settingsQuarantine.Delete(id)
 	}
 	unlock()
-	if quarantined || hasTitleDetailSlot(r.Manifest) || r.Manifest.HasCapability(CapDebridProvider) ||
+	if orderChanged || quarantined || hasTitleDetailSlot(r.Manifest) || r.Manifest.HasCapability(CapDebridProvider) ||
 		r.Manifest.Ether != nil && r.Manifest.Ether.Contributes.Seasons != nil {
 		m.broadcast(saveCtx, id)
 	}
@@ -1590,6 +1698,20 @@ func settingsDeliveryRequest(id string, values map[string]any) (Request, error) 
 	return Request{PluginID: id, Method: http.MethodPost, Path: "/ether/configure", Body: body}, err
 }
 
+// errSettingsRejected is a configure answer that named field errors.
+var errSettingsRejected = errors.New("plugin rejected stored settings")
+
+// configureAccepted is the test of a configure answer for stored settings,
+// delivered to a new runtime or to Keep's instance: any field error refuses
+// the document, as configureResponse's caller does for an edit.
+func configureAccepted(resp Response) error {
+	fields, err := configureResponse(resp)
+	if err == nil && len(fields) > 0 {
+		err = errSettingsRejected
+	}
+	return err
+}
+
 func configureResponse(resp Response) (map[string]string, error) {
 	if resp.Status != 0 && (resp.Status < http.StatusOK || resp.Status >= http.StatusMultipleChoices) {
 		return nil, ErrUnavailable
@@ -1635,7 +1757,7 @@ func (m *Manager) stremioProbe(ctx context.Context, id string) error {
 }
 
 func (m *Manager) stremioOnly(ctx context.Context, id string) bool {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	return err == nil && rec.Manifest.IsStremioOnly()
 }
 
@@ -1682,7 +1804,7 @@ func (m *Manager) Options(ctx context.Context, id, field string, query ...map[st
 // A failing call feeds the failure policy through Call already; a plugin
 // reporting attention or error is recorded without counting as a crash.
 func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
-	if rec, err := m.store.record(ctx, id); err == nil && m.requireRuntimeAllowed(rec.Manifest) != nil {
+	if rec, err := m.store.cachedRecord(ctx, id); err == nil && m.requireRuntimeAllowed(rec.Manifest) != nil {
 		return m.HealthOf(ctx, id)
 	}
 	if m.settingsQuarantined(id) {
@@ -1694,7 +1816,7 @@ func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
 		}
 		return m.store.health(ctx, id)
 	}
-	if rec, err := m.store.record(ctx, id); err == nil && m.sidecarWaiting(rec) {
+	if rec, err := m.store.cachedRecord(ctx, id); err == nil && m.sidecarWaiting(rec) {
 		h, herr := m.store.health(ctx, id)
 		if herr != nil {
 			return Health{}, herr
@@ -1722,6 +1844,7 @@ func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
 	if err != nil {
 		return Health{}, err
 	}
+	stored := h
 	switch out.Status {
 	case "attention", "error":
 		h.Status, h.Reason = out.Status, out.Reason
@@ -1729,10 +1852,29 @@ func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
 		okUnlessSkipping(&h)
 		h.LastOK = m.now()
 	}
+	// A healthy plugin is checked every minute; rewriting the same health
+	// each time is an idle write. Only a change, or a last good check
+	// grown older than healthOKRefresh, is stored.
+	if sameHealth(stored, h) && (h.LastOK.Equal(stored.LastOK) ||
+		(!stored.LastOK.IsZero() && h.LastOK.Sub(stored.LastOK) < healthOKRefresh)) {
+		return stored, nil
+	}
 	if err := m.store.putHealth(ctx, id, h); err != nil {
 		return Health{}, err
 	}
 	return h, nil
+}
+
+// healthOKRefresh is how stale the stored time of a plugin's last good
+// health check may grow while nothing else about its health changes.
+const healthOKRefresh = 15 * time.Minute
+
+// sameHealth reports whether a and b differ at most in LastOK.
+func sameHealth(a, b Health) bool {
+	a.LastOK, b.LastOK = time.Time{}, time.Time{}
+	ra, errA := json.Marshal(a)
+	rb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ra, rb)
 }
 
 // StremioInstallID is the record id of a plain Stremio add-on installed

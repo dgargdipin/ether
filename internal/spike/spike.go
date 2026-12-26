@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	catalogsearch "github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
@@ -209,10 +210,15 @@ func (l *Library) Deps() plex.Deps {
 		Host: frontend.Host{
 			Sessions:     sessions.NewLocalRuntime(sessions.LocalRuntimeDeps{Playback: l.Playback(), Transcoder: l.Transcoder(), Logger: l.opts.Logger}),
 			Experience:   l.Experience(),
+			TitleNames:   &frontend.TitleNameSearch{Matcher: catalogsearch.TitleNameMatcher, Ranker: catalogsearch.RankTitleNames, Leader: catalogsearch.TitleNameLeads},
 			Identity:     frontend.BindAuth(l.Auth()),
 			Capabilities: frontend.BindClientRules(resolver.ApplyClientRulesForMedia),
-			HostConfig:   l.cfg,
-			Log:          l.opts.Logger,
+			HostConfig: func() config.Config {
+				cfg := l.cfg()
+				cfg.Spike.Enabled = true
+				return cfg
+			},
+			Log: l.opts.Logger,
 			ServerIdentity: frontend.ServerIdentity{
 				MachineID:    c.Server.MachineIdentifier,
 				FriendlyName: c.Server.FriendlyName,

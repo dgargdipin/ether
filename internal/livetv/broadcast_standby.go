@@ -119,9 +119,12 @@ func (d *standbyDecoder) StarvingErrors() (time.Duration, bool) {
 	return 0, false
 }
 
-func (d *standbyDecoder) RetrySlowLiveVideo() bool {
+func (d *standbyDecoder) RetrySlowLiveVideo() (bool, bool) {
 	source, ok := d.sb.decoder.(slowLiveVideoRetrier)
-	return ok && source.RetrySlowLiveVideo()
+	if !ok {
+		return false, false
+	}
+	return source.RetrySlowLiveVideo()
 }
 
 func (d *standbyDecoder) Diagnostics() string {
@@ -165,13 +168,21 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 			// rather than at the backed-off retry time. Never trigger this
 			// while a stalled current input is still open in a parallel race.
 			p.mu.Lock()
-			link, waiting, retry, stalled := p.link, p.waiting, p.retry, p.stalledAttempt
+			link, waiting, stalled := p.link, p.waiting, p.stalledAttempt
 			p.mu.Unlock()
-			if stalled == nil && waiting && link != nil && retry != nil {
-				if h, ok := p.s.inputHealth(link.ss); ok && h.Connected && !h.Failed {
-					p.mu.Lock()
+			if stalled == nil && waiting && link != nil && !link.closed.Load() {
+				h, known := p.s.inputHealth(link.ss)
+				p.mu.Lock()
+				retry := p.retry
+				if retry != nil && known && p.waiting && p.link == link && p.attempt == nil && p.stalledAttempt == nil &&
+					p.ladder.resume(link.src.ID, renewAt, h.Connected && !h.Failed) {
 					p.waiting = false
-					p.mu.Unlock()
+					p.retryAt = time.Time{}
+				} else {
+					retry = nil
+				}
+				p.mu.Unlock()
+				if retry != nil {
 					p.logger().Debug("live input recovered while waiting", "input", link.src.ID)
 					retry()
 				}
@@ -298,7 +309,7 @@ func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary Stre
 		input, err := p.s.relayInputLive(link.ss)
 		var decoder transcode.Decoder
 		if err == nil {
-			decoder, err = p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, PoolVideo: true, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode})
+			decoder, err = p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, PoolVideo: true, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey()})
 		}
 		if err != nil {
 			link.close(p.s)

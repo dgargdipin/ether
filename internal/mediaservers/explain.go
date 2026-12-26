@@ -8,10 +8,12 @@ import (
 )
 
 type Explanation struct {
-	Cause    string `json:"cause"`
-	ServerID int64  `json:"serverId,omitempty"`
-	Aired    int    `json:"aired"`
-	Held     int    `json:"held"`
+	Cause            string `json:"cause"`
+	ServerID         int64  `json:"serverId,omitempty"`
+	Aired            int    `json:"aired"`
+	Held             int    `json:"held"`
+	UnreachableSince int64  `json:"unreachableSince,omitempty"`
+	ServerName       string `json:"serverName,omitempty"`
 }
 
 // Explain checks the same combined library that the matching client sees.
@@ -36,6 +38,8 @@ func (s *Service) Explain(ctx context.Context, id int64, key core.RatingKey) (Ex
 	if key.Kind() == core.KindMovie {
 		if _, ok := held.Movies[key]; ok {
 			out.Cause = "held"
+		} else if offline, ok := s.explainOffline(ctx, server, key, core.StepAsideSchedule{}); ok {
+			return offline, nil
 		}
 		return out, nil
 	}
@@ -47,6 +51,9 @@ func (s *Service) Explain(ctx context.Context, id int64, key core.RatingKey) (Ex
 	copies := held.ShowCopies[key]
 	if serverID, counts := schedule.BestCopy(copies, id); counts.Complete() {
 		return Explanation{Cause: "held", ServerID: serverID, Aired: counts.Aired, Held: counts.Held}, nil
+	}
+	if offline, ok := s.explainOffline(ctx, server, key, schedule); ok {
+		return offline, nil
 	}
 	copy, ok := copies[id]
 	if ok {
@@ -61,4 +68,51 @@ func (s *Service) Explain(ctx context.Context, id int64, key core.RatingKey) (Ex
 		out.Cause = "no_episode_list"
 	}
 	return out, nil
+}
+
+// Explain an offline copy only if it could have hidden the title on its own.
+func (s *Service) explainOffline(ctx context.Context, server Server, key core.RatingKey, schedule core.StepAsideSchedule) (Explanation, bool) {
+	s.mu.Lock()
+	snapshots := s.snapshots
+	s.mu.Unlock()
+	var best Explanation
+	for id, v := range snapshots {
+		if v.protocol != server.Protocol || !v.offline {
+			continue
+		}
+		candidate := Explanation{Cause: "server_offline", ServerID: id, UnreachableSince: v.unreachableSince}
+		copy := core.StepAsideShowCopy{Episodes: make(map[core.RatingKey]struct{})}
+		found := false
+		for _, item := range v.items {
+			for _, held := range item.Keys {
+				if key.Kind() == core.KindMovie && held == key {
+					found = true
+				}
+				if key.Kind() == core.KindShow && held.Kind() == core.KindEpisode &&
+					(item.Show == key || (item.Show == 0 && held.Parent().Parent() == key)) {
+					copy.Episodes[held] = struct{}{}
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if key.Kind() == core.KindShow {
+			counts := schedule.Counts(copy)
+			candidate.Aired, candidate.Held = counts.Aired, counts.Held
+			found = counts.Complete()
+		}
+		if found && (best.ServerID == 0 || id == server.ID || (best.ServerID != server.ID && id < best.ServerID)) {
+			best = candidate
+		}
+	}
+	if best.ServerID == 0 {
+		return Explanation{}, false
+	}
+	if best.ServerID == server.ID {
+		best.ServerName = server.Name
+	} else if holder, err := s.get(ctx, best.ServerID); err == nil {
+		best.ServerName = holder.Name
+	}
+	return best, true
 }

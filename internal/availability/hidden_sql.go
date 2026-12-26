@@ -13,8 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -81,20 +83,20 @@ func (s *Service) PublishHiddenSet(ctx context.Context, kind string, keys []core
 		return HiddenPublish{}, fmt.Errorf("availability: unknown hidden kind %q", kind)
 	}
 	input := s.snapshotFor(ctx)
-	return s.publishHiddenMeasured(ctx, kind, hiddenPolicy(kind, input), keys)
+	return s.publishHiddenMeasured(ctx, kind, hiddenPolicy(kind, input), input.gatePolicy, keys)
 }
 
 func (s *Service) publishHidden(ctx context.Context, kind, policy string, keys []core.RatingKey) error {
-	_, err := s.publishHiddenMeasured(ctx, kind, policy, keys)
+	_, err := s.publishHiddenMeasured(ctx, kind, policy, s.currentGatePolicy(), keys)
 	return err
 }
 
-func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy string, keys []core.RatingKey) (HiddenPublish, error) {
+func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy, gatePolicy string, keys []core.RatingKey) (HiddenPublish, error) {
 	sorted := append([]core.RatingKey(nil), keys...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 	sorted = slices.Compact(sorted)
 	started := time.Now()
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, gatePolicy)
 	if err != nil {
 		return HiddenPublish{}, err
 	}
@@ -194,9 +196,7 @@ func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy string
 		return HiddenPublish{}, err
 	}
 	stats := HiddenPublish{Added: len(added), Removed: len(removed), Seq: newSeq, Hold: time.Since(started)}
-	if c, ok := s.d.Catalog.(interface{ ConsoleGateChanged() }); ok {
-		c.ConsoleGateChanged()
-	}
+	s.gateChanged()
 	return stats, nil
 }
 
@@ -208,8 +208,12 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 	if f.IncludeKeys != nil || (len(f.CatalogueSources) == 1 && (core.IsArrCatalogueSource(f.CatalogueSources[0]) || core.IsLocalCatalogueSource(f.CatalogueSources[0]))) {
 		return f, nil
 	}
-	input := s.snapshotFor(ctx)
-	if _, viewerRequest := discoveryMemoFrom(ctx); viewerRequest {
+	return s.pagingFilterFor(ctx, f, s.snapshotFor(ctx))
+}
+
+func (s *Service) pagingFilterFor(ctx context.Context, f core.Filter, input discoverySnapshot) (core.Filter, error) {
+	calendar := frontend.CalendarArtwork(ctx)
+	if _, viewerRequest := discoveryMemoFrom(ctx); viewerRequest && !calendar {
 		s.noteDiscoveryDemand()
 	}
 	movieMode := input.availability.ModeFor(hiddenMovies)
@@ -222,19 +226,22 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 	}
 	f.DigitalDiscovery = movieMode == config.ModeDigital
 	f.DigitalDateEvidence = input.availability.DigitalDateEvidence
-	if f.DigitalDateEvidence {
+	if f.DigitalDiscovery || f.DigitalDateEvidence {
 		f.HomeReleaseOffsetDays = input.availability.HomeReleaseOffsetDays
 	}
 	if s.hasGateTable {
 		f.GatePolicy = input.gatePolicy
-		if s.requestGateSeed(input) {
+		if calendar || s.requestGateSeed(input) {
 			f.GateSeedCutoff = input.retentionCutoff().Unix()
 		}
 		f.GateNow = input.now.Unix()
 		f.GateUpcomingMovies = input.showUpcomingMovies
 		f.GateRev = s.gateRev.Load()
+		if scope := frontend.SectionHubScopeFrom(ctx); scope.SharedGate {
+			f.SharedGateRevision = scope.GateRevision
+		}
 		if movieGate {
-			f.MovieGateCutoff = input.now.Add(-time.Duration(input.availability.EffectiveMovieEvidenceDays()) * 24 * time.Hour).Unix()
+			f.MovieGateCutoff = catalog.MovieEvidenceCutoff(input.now, input.availability.EffectiveMovieEvidenceDays())
 		}
 		if showGate && input.tvFeed {
 			f.EpisodeGateCutoff = input.episodeGateCutoff.Unix()

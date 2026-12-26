@@ -51,6 +51,7 @@ type SyncProgress struct {
 
 // Stats is the admin-UI snapshot of the mirror.
 type Stats struct {
+	TMDBRequests       map[string]uint64 `json:"tmdbRequests"`
 	Trending           []TrendStatus     `json:"trending"`
 	Movies             int               `json:"movies"`
 	Shows              int               `json:"shows"`
@@ -100,6 +101,7 @@ func (c *Catalog) Stats(ctx context.Context) (Stats, error) {
 }
 
 func (c *Catalog) finishStats(ctx context.Context, s Stats, yearPending int) Stats {
+	s.TMDBRequests = tmdb.RequestCounts()
 	s.Sync = c.SyncProgress()
 	s.Sync.LastError = s.Sync.alarmError
 	if s.Sync.LastError == "" && !s.Sync.Running {
@@ -157,10 +159,7 @@ func (c *Catalog) SyncProgress() SyncProgress {
 func (c *Catalog) Run(ctx context.Context) {
 	// Everything Run starts is bulk work: it yields TMDB's budget to
 	// viewer-facing requests (tmdb.Background).
-	ctx = tmdb.Background(ctx)
-	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
-		c.log.Error("catalog: re-rank content ratings", "err", err)
-	}
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
 	workerCtx, stopWorkers := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() {
@@ -168,7 +167,6 @@ func (c *Catalog) Run(ctx context.Context) {
 		workers.Wait()
 	}()
 	c.startFeatureWorkers(workerCtx, &workers)
-	workers.Go(func() { c.refreshRatingsLoop(workerCtx) })
 	workers.Go(func() { c.rankLoop(workerCtx) })
 	full := schedule.New(c.now(), c.untilDue(ctx))
 	// Preserve the existing resume behavior while the gate is off. If the
@@ -178,7 +176,7 @@ func (c *Catalog) Run(ctx context.Context) {
 			return
 		}
 	}
-	warm := schedule.New(c.now(), 90*time.Second)
+	warm := schedule.New(c.now(), 6*time.Hour)
 	recent := schedule.New(c.now(), 4*time.Hour)
 	failures := 0
 	seenDemand := c.tmdbDemand()
@@ -228,17 +226,13 @@ func (c *Catalog) Run(ctx context.Context) {
 		}
 		if warm.Remaining(c.now()) == 0 {
 			if !c.syncing.Load() {
-				// Old rows never stored TV dates. Reuse cached movie details
-				// and spread any cache misses across the normal warm cycles.
-				_, _ = c.backfillHomeReleases(ctx, 10, true)
 				if c.config().ReleaseMode == config.ModeDigital {
-					_, _ = c.BackfillHomeReleases(ctx, 140)
-					_, _ = c.WarmDetails(ctx, 10)
+					_, _ = c.BackfillHomeReleases(ctx, 20)
 				} else {
-					_, _ = c.WarmDetails(ctx, 25)
+					_, _ = c.recheckCinemaMovies(ctx, 40)
 				}
 			}
-			warm = schedule.New(c.now(), 90*time.Second)
+			warm = schedule.New(c.now(), 6*time.Hour)
 		}
 		delay := min(schedule.MaxWait, full.Remaining(c.now()), warm.Remaining(c.now()), recent.Remaining(c.now()))
 		if !schedule.Wait(ctx, c.now, delay) {
@@ -251,10 +245,7 @@ func (c *Catalog) Run(ctx context.Context) {
 // migrations on their own cadence. Full provider sweeps and popularity
 // ranking are invoked by scheduled maintenance.
 func (c *Catalog) RunFeatureWorkers(ctx context.Context) {
-	ctx = tmdb.Background(ctx)
-	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
-		c.log.Error("catalog: re-rank content ratings", "err", err)
-	}
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
 	var workers sync.WaitGroup
 	c.startFeatureWorkers(ctx, &workers)
 	workers.Go(func() { c.warmCollectionDetailsLoop(ctx) })
@@ -262,21 +253,11 @@ func (c *Catalog) RunFeatureWorkers(ctx context.Context) {
 }
 
 func (c *Catalog) startFeatureWorkers(ctx context.Context, workers *sync.WaitGroup) {
-	workers.Go(func() {
-		if err := c.backfillChildRatings(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("catalog: season and episode ratings", "err", err)
-		}
-	})
 	workers.Go(func() { c.refreshShowAddedLoop(ctx) })
 	workers.Go(func() { c.foldLibraryTalliesLoop(ctx) })
 	workers.Go(func() { c.correctMovieYears(ctx) })
 	workers.Go(func() { c.fillLoop(ctx) })
 	workers.Go(func() { c.runTierMigration(ctx) })
-	workers.Go(func() {
-		if err := c.ensureUnicodeFoldIndexes(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("catalog: unicode fold indexes", "err", err)
-		}
-	})
 }
 
 // MaintenanceInterval is the configured interval for a full catalogue sweep.
@@ -289,7 +270,7 @@ func (c *Catalog) Maintain(ctx context.Context) error {
 
 // MaintainWithRetry records the earliest retry allowed by the maintenance schedule.
 func (c *Catalog) MaintainWithRetry(ctx context.Context, retryAt time.Time) error {
-	ctx = tmdb.Background(ctx)
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
 	var errs []error
 	if err := c.syncWithRetry(ctx, func(err error) time.Time {
 		if err != nil && ctx.Err() == nil {
@@ -302,15 +283,17 @@ func (c *Catalog) MaintainWithRetry(ctx context.Context, retryAt time.Time) erro
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if c.ratingsPending(ctx) {
-		_, err := c.RefreshRatings(ctx, ratingSweepPerTick)
+	if c.config().ReleaseMode == config.ModeDigital {
+		_, err := c.BackfillHomeReleases(ctx, 40)
 		errs = append(errs, err)
 	}
 	if c.rankDue(ctx) {
 		_, err := c.RebuildRank(ctx)
-		errs = append(errs, err)
+		if !errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+			errs = append(errs, err)
+		}
 	}
-	return errors.Join(append(errs, c.swapTitleIndexes(ctx), c.ensureUnicodeFoldIndexes(ctx))...)
+	return errors.Join(append(errs, c.buildDeferredKeywordFoldIndexes(ctx))...)
 }
 
 func (c *Catalog) refreshInterval() time.Duration {
@@ -334,6 +317,12 @@ func (c *Catalog) untilDue(ctx context.Context) time.Duration {
 		return 0 // never synced: sync now
 	}
 	return min(c.refreshInterval(), max(time.Unix(n, 0).Add(c.refreshInterval()).Sub(c.now().Round(0)), 0))
+}
+
+// Synced reports whether a sync has ever finished here.
+func (c *Catalog) Synced(ctx context.Context) (synced bool, err error) {
+	err = c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE k='last_sync')`).Scan(&synced)
+	return synced, err
 }
 
 // Sync (re)builds the browsable set from TMDB discover. A second call while
@@ -407,7 +396,7 @@ func (c *Catalog) reserveSync(ctx context.Context, trigger string) (func(), erro
 func (c *Catalog) runSync(ctx context.Context, nextRetry func(error) time.Time) error {
 	c.fill.batch.Lock()
 	defer c.fill.batch.Unlock()
-	ctx = tmdb.Background(ctx)
+	ctx = untilWritten(tmdb.Background(store.WithBackgroundDB(ctx)))
 	attempt := c.SyncProgress()
 	if attempt.Trigger == "manual" {
 		ctx = context.WithValue(ctx, manualSyncKey{}, true)
@@ -418,32 +407,24 @@ func (c *Catalog) runSync(ctx context.Context, nextRetry func(error) time.Time) 
 		alarm := c.getMeta(ctx, "sync_error")
 		c.setProgress(func(p *SyncProgress) { p.alarmError = alarm })
 	}
-	var err error
-	if attempt.Trigger == "manual" {
-		_, err = c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_resume'`)
-	}
+	// Every sync, manual ones too, continues the pass an earlier attempt
+	// left unfinished from its last stored batch: a failed attempt keeps
+	// what it read. A pass that finished cleared its resume point, so the
+	// next sync starts a fresh one. Changed settings start one too (the
+	// resume point's fingerprint).
+	resumeCtx, err := c.resumeSync(ctx)
 	if err == nil {
-		var resumeCtx context.Context
-		resumeCtx, err = c.resumeSync(ctx)
-		if err == nil {
-			err = c.syncLocked(resumeCtx, attempt.Trigger == "manual")
-		}
+		err = c.syncLocked(resumeCtx, attempt.Trigger == "manual")
 	}
 	if err == nil {
 		c.setProgress(func(p *SyncProgress) { p.Phase = "saving" })
-		tx, txErr := c.db.BeginTx(ctx, nil)
-		if txErr == nil {
-			_, txErr = tx.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k IN ('sync_resume','sync_error')`)
-			if txErr == nil {
-				_, txErr = tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('last_sync',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.FormatInt(c.now().Unix(), 10))
+		err = c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k IN ('sync_resume','sync_error')`); err != nil {
+				return err
 			}
-			if txErr == nil {
-				txErr = tx.Commit()
-			} else {
-				_ = tx.Rollback()
-			}
-		}
-		err = txErr
+			_, err := tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('last_sync',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.FormatInt(c.now().Unix(), 10))
+			return err
+		})
 	}
 	var retryAt time.Time
 	if nextRetry != nil {
@@ -544,7 +525,7 @@ func (c *Catalog) clearSyncError(ctx context.Context) {
 		}
 	})
 	if cleared {
-		if _, err := c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_error'`); err != nil {
+		if _, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_error'`); err != nil {
 			c.log.Warn("catalog: clear sync error", "err", err)
 		}
 	}
@@ -599,12 +580,21 @@ func (c *Catalog) syncLocked(ctx context.Context, full bool) error {
 		c.fill.resetMisses(tv, pass.day, full)
 		stored := map[int64]bool{}
 		note := func(t core.Title) { stored[t.IDs.TMDB] = true }
-		if cfg.MinVotes > 0 {
+		voteKey := "vote_walk_" + typ
+		// Exports omit votes. Reconcile vote-only admissions periodically and
+		// immediately after a threshold or language change or an owner sync.
+		voteSignature := fmt.Sprintf("%d/%t/%s/%s", cfg.MinVotes, cfg.IncludeAdult, cfg.Language, cfg.Region)
+		prior, date, _ := strings.Cut(c.getMeta(ctx, voteKey), "|")
+		lastVoteWalk, _ := time.Parse(time.RFC3339, date)
+		if cfg.MinVotes > 0 && (full || prior != voteSignature || c.now().Sub(lastVoteWalk) >= 7*24*time.Hour) {
 			w := newSyncWriter(c)
 			w.onStored = note
 			spec := c.voteWalk(tv)
 			spec.hasExport = true
 			if err := c.walkDiscover(ctx, spec, w); err != nil {
+				return err
+			}
+			if err := c.setMeta(ctx, voteKey, voteSignature+"|"+c.now().UTC().Format(time.RFC3339)); err != nil {
 				return err
 			}
 		}
@@ -702,11 +692,7 @@ const syncWriteBatch = 250
 // catalogue on a spinning disk a title's index pages are mostly not cached
 // and each costs a seek, so the batch shrinks until one transaction takes
 // about this long, and grows back when the disk keeps up.
-const syncWriteHold = backgroundWriteHold
-
-func nextSyncBatch(limit, stored int, took time.Duration) int {
-	return nextBatch(limit, stored, took, syncWriteBatch)
-}
+const syncWriteHold = 150 * time.Millisecond
 
 // nextBatch sizes the next write batch so one transaction holds the write
 // lock about syncWriteHold, between 1 and most. It shrinks at once (a long
@@ -831,10 +817,8 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	// every browsable title on every pass: 1.3M rows every 90 seconds on a
 	// full mirror.
 	//
-	// Only types with a TMDB library are read. With both, the shared queue
-	// serves; with one, that type's own partial queue does, because the
-	// shared queue cannot seek by type and would be walked past every
-	// undetailed title of the type nobody wants.
+	// Only types with a TMDB library are read, each from its own partial
+	// queue.
 	var typeTerm string
 	switch {
 	case demand.Movies && demand.Shows:
@@ -849,17 +833,13 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	for _, key := range keys {
 		seen[key] = true
 	}
-	type warmQuery struct {
-		sql  string
-		args []any
-	}
 	queries := []warmQuery{
 		{`SELECT key FROM catalog_titles WHERE detail=0 AND` + eligible + ` AND released_ts>=?
 			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{now.Unix(), recentCutoff}},
-		{c.warmQueueSQL(demand, eligible), []any{now.Unix()}},
+		c.warmQueue(demand, eligible, now, limit),
 	}
 	if demand.Shows {
-		queries = append(queries, warmQuery{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
+		queries = append(queries, warmQuery{`SELECT key FROM catalog_titles` + c.indexedBy("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
 			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{staleCutoff, now.Unix()}})
 	}
 	for _, q := range queries {
@@ -868,7 +848,7 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 		}
 		// The full limit each time: the recent releases come round again
 		// in the popularity read.
-		rows, err := c.db.QueryContext(ctx, q.sql, append(q.args, limit)...)
+		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, q.sql, append(q.args, limit)...)
 		if err != nil {
 			return 0, err
 		}
@@ -895,44 +875,94 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	return warmed, err
 }
 
+// collectionDetailBatch bounds one pass of warmCollectionDetailsLoop. While
+// passes come back full, the next one follows after collectionDetailBacklog
+// instead of the hourly wait.
+const (
+	collectionDetailBatch   = 25
+	collectionDetailBacklog = 2 * time.Minute
+)
+
 // The app runs feature workers independently of the full catalogue scheduler.
 func (c *Catalog) warmCollectionDetailsLoop(ctx context.Context) {
-	const batch = 25
 	var after core.RatingKey
 	for ctx.Err() == nil {
-		if c.TMDBConfigured() && !c.syncing.Load() {
-			keys, err := c.collectionDetailKeys(ctx, c.now().Unix(), after, batch)
-			if err == nil {
-				// Move past titles whose details could not be fetched, and
-				// retry them on the next pass through the collection.
-				after = 0
-				if len(keys) == batch {
-					after = keys[len(keys)-1]
-				}
-				_, err = c.warmKeys(ctx, keys)
-			}
-			if err != nil && ctx.Err() == nil {
-				c.log.Warn("catalog: warm collection library details", "err", err)
-			}
-		}
-		if !sleepCtx(ctx, 90*time.Second) {
+		var wait time.Duration
+		after, wait = c.collectionDetailPass(ctx, after)
+		if !sleepCtx(ctx, wait) {
 			return
 		}
 	}
 }
 
+func (c *Catalog) collectionDetailPass(ctx context.Context, after core.RatingKey) (core.RatingKey, time.Duration) {
+	// Keep the cursor while the upgrade owns the background work budget.
+	if store.UpgradeProgress(ctx, c.db).Pending() {
+		return after, collectionDetailBacklog
+	}
+	if !c.TMDBConfigured() || c.syncing.Load() {
+		return after, time.Hour
+	}
+	next, err := c.warmCollectionDetails(ctx, after)
+	if err == nil && next != 0 {
+		return next, collectionDetailBacklog
+	}
+	if err != nil && ctx.Err() == nil {
+		c.log.Warn("catalog: warm collection details", "err", err)
+	}
+	return next, time.Hour
+}
+
+// warmCollectionDetails fetches details for one batch of collection members
+// after the given key. It returns the key to resume from, or 0 when the
+// batch reached the end of the list.
+func (c *Catalog) warmCollectionDetails(ctx context.Context, after core.RatingKey) (core.RatingKey, error) {
+	keys, err := c.collectionDetailKeys(ctx, c.now().Unix(), after, collectionDetailBatch)
+	if err != nil {
+		return after, err
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	// Move past titles whose details could not be fetched, and retry them
+	// on the next pass through the collections.
+	var next core.RatingKey
+	if len(keys) == collectionDetailBatch {
+		next = keys[len(keys)-1]
+	}
+	warmed, err := c.warmKeys(ctx, keys)
+	c.log.Info("catalog: warm collection details", "candidates", len(keys), "warmed", warmed, "more", next != 0)
+	return next, err
+}
+
 // Collection libraries can publish released summaries from hand-picked lists
 // even when no full TMDB library is enabled. Fetch the facts that restricted
 // viewers need for catalogue and rating checks through the same detail writer.
+//
+// Series in any built collection are included too. List sources store bare
+// summaries, and the aired-series gate lists a series only once its details
+// (last air date, seasons) show it has aired, so without them a collection
+// row hides series that aired long ago.
 func (c *Catalog) collectionDetailKeys(ctx context.Context, now int64, after core.RatingKey, limit int) ([]core.RatingKey, error) {
 	tables, err := existingTables(ctx, c.db, store.DialectOf(c.db))
-	if err != nil || !tables["libraries"] || !tables["collections_members"] {
+	if err != nil || !tables["collections_members"] {
 		return nil, err
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT t.key
-		FROM libraries l JOIN collections_members cm ON cm.spec_id=l.collection_id
-		JOIN catalog_titles t ON t.key=cm.key AND t.type=l.media_type
-		WHERE l.source='collection' AND l.hidden=0 AND l.deleted=0 AND cm.shared=1
+	var sources []string
+	if tables["libraries"] {
+		sources = append(sources, `EXISTS (SELECT 1 FROM libraries l WHERE l.collection_id=cm.spec_id
+			AND l.source='collection' AND l.hidden=0 AND l.deleted=0 AND l.media_type=t.type)`)
+	}
+	if tables["collections_specs"] {
+		sources = append(sources, `(t.type='show' AND EXISTS (SELECT 1 FROM collections_specs s
+			WHERE s.id=cm.spec_id AND s.last_built_at>0))`)
+	}
+	if len(sources) == 0 {
+		return nil, nil
+	}
+	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT DISTINCT t.key
+		FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key
+		WHERE cm.shared=1 AND (`+strings.Join(sources, " OR ")+`)
 		AND t.browsable=1 AND t.detail=0 AND t.adult=0 AND t.tmdb_id>0 AND t.manual_type=''
 		AND t.release_known=1 AND t.released_ts<=? AND t.key>?
 		ORDER BY t.key LIMIT ?`, now, after, limit)
@@ -951,19 +981,32 @@ func (c *Catalog) collectionDetailKeys(ctx context.Context, now int64, after cor
 	return keys, rows.Err()
 }
 
-// warmQueueSQL is the undetailed-by-popularity read of WarmDetails. The
-// per-type partial queues repeat their WHERE terms literally so SQLite
-// (and PostgreSQL) can use them.
-func (c *Catalog) warmQueueSQL(demand TMDBDemand, eligible string) string {
-	hint := c.indexHint("catalog_titles_browse_warm")
-	switch {
-	case demand.Movies && !demand.Shows:
-		hint = c.indexedBy("catalog_titles_warm_queue_movie")
-	case demand.Shows && !demand.Movies:
-		hint = c.indexedBy("catalog_titles_warm_queue_show")
+// warmQuery is one read of WarmDetails; its limit is the last argument, which
+// the caller adds.
+type warmQuery struct {
+	sql  string
+	args []any
+}
+
+// warmQueue is the undetailed-by-popularity read of WarmDetails: the first
+// limit titles of each wanted type's partial queue, merged. Each read repeats
+// its queue's WHERE terms literally so SQLite (and PostgreSQL) can use it.
+func (c *Catalog) warmQueue(demand TMDBDemand, eligible string, now time.Time, limit int) warmQuery {
+	const order = ` ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`
+	var parts []string
+	var args []any
+	add := func(kind, index string) {
+		parts = append(parts, `SELECT * FROM (SELECT key,popularity,vote_count FROM catalog_titles`+c.indexedBy(index)+
+			` WHERE detail=0 AND type='`+kind+`' AND`+eligible+order+`) AS `+kind+`s`)
+		args = append(args, now.Unix(), limit)
 	}
-	return `SELECT key FROM catalog_titles` + hint + ` WHERE detail=0 AND` + eligible + `
-			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`
+	if demand.Movies {
+		add("movie", "catalog_titles_warm_queue_movie")
+	}
+	if demand.Shows {
+		add("show", "catalog_titles_warm_queue_show")
+	}
+	return warmQuery{`SELECT key FROM (` + strings.Join(parts, " UNION ALL ") + `) AS queue` + order, args}
 }
 
 // warmDetailsWorkers is how many detail fetches WarmDetails keeps in flight.
@@ -1065,7 +1108,7 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 	}
 
 	var have int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT key FROM catalog_credits WHERE person_tmdb=? LIMIT 8) AS credited_titles`, personID).Scan(&have); err == nil && have >= 8 {
+	if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT key FROM catalog_credits WHERE person_tmdb=? LIMIT 8) AS credited_titles`, personID).Scan(&have); err == nil && have >= 8 {
 		stampHydrated()
 		return
 	}
@@ -1076,11 +1119,11 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 		return
 	}
 	var personName, personThumb, personIMDB string
-	_ = c.db.QueryRowContext(ctx, `SELECT name, thumb FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1`, personID).Scan(&personName, &personThumb)
+	_ = store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT name, thumb FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1`, personID).Scan(&personName, &personThumb)
 	if personName == "" {
 		if pd, ok := client.(personDetailsSource); ok {
 			if p, err := pd.PersonDetails(bctx, personID); err == nil && p != nil {
-				c.savePersonMetadata(personID, p)
+				c.savePersonMetadata(ctx, personID, p)
 				personName, personThumb = p.Name, p.ProfilePath
 				if p.ID == personID && validPersonIMDB(p.IMDBID) {
 					personIMDB = p.IMDBID
@@ -1088,6 +1131,15 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 			}
 		}
 	}
+	if err := c.storePersonCredits(ctx, personID, personName, personThumb, personIMDB, credits); err != nil {
+		c.log.Warn("catalog: store person credits", "person", personID, "err", err)
+		return
+	}
+	stampHydrated()
+}
+
+func (c *Catalog) storePersonCredits(ctx context.Context, personID int64, personName, personThumb, personIMDB string, credits *tmdb.PersonCombinedCredits) error {
+	now := c.now()
 	type creditLink struct {
 		key  core.RatingKey
 		role string
@@ -1137,42 +1189,40 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 		}
 	}
 	if len(summaries) > 0 {
-		_ = c.upsertMany(ctx, summaries, upsertOpts{browsable: true})
-	}
-	if len(links) == 0 && personIMDB == "" {
-		// Hydration succeeded but there was nothing to persist.
-		stampHydrated()
-	}
-	if len(links) > 0 || personIMDB != "" {
-		tx, err := c.db.BeginTx(ctx, nil)
-		if err != nil {
-			c.log.Warn("catalog: begin person credits", "person", personID, "err", err)
-		} else {
-			defer tx.Rollback() // after Commit this returns ErrTxDone, ignorable
-			var insertErr error
-			if personIMDB != "" {
-				_, insertErr = tx.ExecContext(ctx, `INSERT INTO catalog_people(person_tmdb,imdb) VALUES(?,?) ON CONFLICT(person_tmdb) DO UPDATE SET imdb=excluded.imdb`, personID, personIMDB)
-			}
-			for _, l := range links {
-				if insertErr != nil {
-					break
-				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
-					int64(l.key), personID, personName, l.role, l.kind, l.ord, personThumb); err != nil {
-					insertErr = err
-					break
-				}
-			}
-			if insertErr != nil {
-				c.log.Warn("catalog: insert person credits", "person", personID, "err", insertErr)
-			} else if err := tx.Commit(); err != nil {
-				c.log.Warn("catalog: commit person credits", "person", personID, "err", err)
-			} else {
-				c.writeGen.Add(1)
-				stampHydrated()
-			}
+		if err := c.upsertMany(ctx, summaries, upsertOpts{browsable: true}); err != nil {
+			return err
 		}
 	}
+	if len(links) == 0 && personIMDB == "" {
+		return nil
+	}
+	err := c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+		tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if personIMDB != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_people(person_tmdb,imdb) VALUES(?,?) ON CONFLICT(person_tmdb) DO UPDATE SET imdb=excluded.imdb`, personID, personIMDB); err != nil {
+				return err
+			}
+		}
+		for part := range store.Chunks(links, 100) {
+			args := make([]any, 0, 7*len(part))
+			for _, l := range part {
+				args = append(args, int64(l.key), personID, personName, l.role, l.kind, l.ord, personThumb)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_credits(key,person_tmdb,name,role,kind,ord,thumb) VALUES `+valueRows(len(part), 7)+` ON CONFLICT DO NOTHING`, args...); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return err
+	}
+	c.writeGen.Add(1)
+	return nil
 }
 
 func validPersonIMDB(id string) bool {

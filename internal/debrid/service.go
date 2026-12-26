@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -49,7 +50,7 @@ const (
 	defaultPayloadTTL  = 7 * 24 * time.Hour
 	defaultCachedTTL   = 12 * time.Hour
 	defaultUncachedTTL = 30 * time.Minute
-	providerOpTimeout  = 45 * time.Second
+	providerOpTimeout  = core.DebridProviderTimeout
 	providerParallel   = 4
 	authBackoff        = 15 * time.Minute
 	maxBackoff         = 5 * time.Minute
@@ -65,6 +66,7 @@ const (
 type Options struct {
 	RefreshAddonStream    func(context.Context, core.AddonStreamRef) (core.Release, error)
 	AcquireStreamProvider func(context.Context, string) (func(), error)
+	OpenPlacedProvider    func(*http.Request, string) (*http.Response, bool, error)
 	DB                    *sql.DB // nil keeps state in memory
 	Logger                *slog.Logger
 	Now                   func() time.Time
@@ -78,11 +80,22 @@ type Options struct {
 	// DirectGuard guards direct HTTP stream requests (tests map fake public
 	// hosts onto local servers); nil uses a zero safefetch.Guard.
 	DirectGuard   *safefetch.Guard
-	IsIndexerHost func(string) bool
+	IsIndexerHost func(host, port string) bool
 	// OnChange is notified when provider configuration or breaker state changes.
 	OnChange func()
 	// Events receives non-blocking provider.* domain events when set.
 	Events *events.Bus
+	// InstallID names this installation on the add claims it writes
+	// (LoadInstallID); "" writes claims that name none.
+	InstallID string
+	// KeepProtected is Keep's protection of the items it holds, asked
+	// before any automatic delete leaves (SetKeepProtected); given here it
+	// also covers the cleanup that runs at start.
+	KeepProtected KeepProtected
+	// KeepRemovalNotifyTx publishes a removal wake with its intent's commit.
+	KeepRemovalNotifyTx func(context.Context, *sql.Tx) error
+	// ProviderLinkKey authenticates provider-issued URLs across payload storage.
+	ProviderLinkKey []byte
 }
 
 // Service holds the configured debrid providers and applies priority,
@@ -111,6 +124,25 @@ type Service struct {
 	// hintsReadHook, when set by a test, runs once the hint ask's account
 	// reads are done.
 	hintsReadHook func()
+	// claims writes the add claims (claims.go); nil without a database.
+	claims *claimWriter
+	// claimsStart is when this run started, for the stale-row sweep.
+	claimsStart       time.Time
+	claimCleanupReady atomic.Bool
+	// keepAdds switches Keep adds per provider class (keep_admission.go).
+	keepAdds keepSwitch
+	// keepBeforeSend, when set by a test, runs at the last check before a
+	// Keep add request leaves.
+	keepBeforeSend func()
+	// keepMemory is Keep's own refusal state without a database.
+	keepMemory keepMemory
+	// cleanups tracks startup and deferred removals and resumed Keep
+	// selections. Close cancels and joins them before draining claims.
+	cleanups   sync.WaitGroup
+	lifeMu     sync.Mutex
+	life       context.Context
+	lifeEnd    context.CancelFunc
+	lifeClosed bool
 
 	cdnEdges knownCDNEdges
 
@@ -120,6 +152,13 @@ type Service struct {
 	playTrialsMu  sync.Mutex
 	playTrials    map[leaseKey]*playTrial
 	removedTrials *lru.Cache[leaseKey, struct{}]
+	// pendingRemovals are deletes not sent yet, one entry per item while
+	// any of them is pending; a take-up meanwhile marks it, and no delete
+	// of the item is sent.
+	pendingRemovals map[removalKey]*pendingRemoval
+	// keepProtected is Keep's protection (SetKeepProtected), nil without.
+	keepProtected   atomic.Pointer[KeepProtected]
+	keepRemovalWake atomic.Pointer[func()]
 
 	payloadMetaMu sync.RWMutex
 	payloadMeta   map[string]CachedFileMeta // payloadKey or bt:<hash> -> already-fetched file metadata
@@ -132,6 +171,7 @@ type Service struct {
 	direct directClients // direct HTTP streams (direct.go)
 
 	mediaPausedMu sync.RWMutex
+	mediaEngine   *Engine
 	mediaPaused   func(provider, rawURL string) error
 	mediaPause    func(provider, rawURL string, status int, after time.Duration) error
 
@@ -266,23 +306,24 @@ func (addNameSkipped) Unwrap() error { return ErrBlockedHash }
 
 // ProviderStats are one provider's counters and latency EWMAs.
 type ProviderStats struct {
-	ID               string        `json:"id"`
-	Name             string        `json:"name"`
-	Kind             string        `json:"kind"`
-	Enabled          bool          `json:"enabled"`
-	Priority         int           `json:"priority"`
-	State            string        `json:"state"` // ok, backoff, auth_failed, disabled
-	LastError        string        `json:"lastError,omitempty"`
-	BackoffUntil     *time.Time    `json:"backoffUntil,omitempty"`
-	RateLimitedUntil *time.Time    `json:"rateLimitedUntil,omitempty"`
-	API              *APICallStats `json:"api,omitempty"`
-	Requests         int64         `json:"requests"`
-	Failures         int64         `json:"failures"`
-	Cached           int64         `json:"cached"`
-	NotCached        int64         `json:"notCached"`
-	Blocked          int64         `json:"blocked"` // cached files the provider refused to serve
-	LinksRefreshed   int64         `json:"linksRefreshed"`
-	Reused           int64         `json:"reused"`
+	ID                string        `json:"id"`
+	Name              string        `json:"name"`
+	Kind              string        `json:"kind"`
+	Enabled           bool          `json:"enabled"`
+	Priority          int           `json:"priority"`
+	State             string        `json:"state"` // ok, backoff, auth_failed, disabled
+	LastError         string        `json:"lastError,omitempty"`
+	BackoffUntil      *time.Time    `json:"backoffUntil,omitempty"`
+	RateLimitedUntil  *time.Time    `json:"rateLimitedUntil,omitempty"`
+	MediaRefusedUntil *time.Time    `json:"mediaRefusedUntil,omitempty"`
+	API               *APICallStats `json:"api,omitempty"`
+	Requests          int64         `json:"requests"`
+	Failures          int64         `json:"failures"`
+	Cached            int64         `json:"cached"`
+	NotCached         int64         `json:"notCached"`
+	Blocked           int64         `json:"blocked"` // cached files the provider refused to serve
+	LinksRefreshed    int64         `json:"linksRefreshed"`
+	Reused            int64         `json:"reused"`
 	// Slots is how many API calls this node makes to the provider at once:
 	// AccountSlots on a standalone server, this node's share of it in a
 	// cluster.
@@ -362,14 +403,21 @@ func NewService(cfg config.Debrid, opts Options) *Service {
 		opts.ProviderOptions.Now = opts.Now
 	}
 	s := &Service{opts: opts, log: opts.Logger, db: opts.DB, now: opts.Now, known: map[string]knownState{}, payloadMeta: map[string]CachedFileMeta{}}
-	s.opts.ProviderOptions.paces = &accountPaces{onPause: s.publishAccountPause, onAddPause: s.notifyChange, share: s.slotsFor, answers: &answerStore{
+	s.opts.ProviderOptions.paces = &accountPaces{onPause: s.publishAccountPause, onRecovered: s.publishAccountRecovered, onThrottleImpact: s.publishAccountThrottleImpact, onAddPause: s.notifyChange, share: s.slotsFor, answers: &answerStore{
 		db:         opts.DB,
 		queueFiles: func(fill answerFileWrite) { s.verdictWriter.enqueueAnswerFiles(s, fill) },
 		queuePace:  func(p *accountPacer) { s.verdictWriter.enqueuePace(s, p) },
 	}}
 	s.direct.guard = opts.DirectGuard
+	s.SetKeepProtected(opts.KeepProtected)
+	s.claims = newClaimWriter(opts.DB, opts.Logger)
+	s.claimsStart = opts.Now()
+	s.claims.markStale(opts.InstallID, "", s.claimsStart)
 	s.UpdateConfig(cfg)
 	s.preloadPayloadMeta()
+	if opts.KeepRemovalNotifyTx == nil {
+		s.startClaimCleanup("")
+	}
 	return s
 }
 
@@ -413,7 +461,7 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 				e.api.setLabel(displayName(pc))
 			}
 			if pc.Kind == config.DebridRealDebrid && e.api != nil {
-				e.api.configureRDAdds(s.realDebridAddSpacing(cfg.RealDebridAddSpacingSeconds), nil)
+				e.api.configureRDAddPace(s.realDebridAddSpacing(cfg.RealDebridAddSpacingSeconds), s.realDebridHintedAddSpacing(cfg.RealDebridAddSpacingSeconds), nil)
 			}
 			next = append(next, e)
 			continue
@@ -432,7 +480,7 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 				e.api.setLabel(displayName(pc))
 			}
 			if pc.Kind == config.DebridRealDebrid && e.api != nil {
-				e.api.configureRDAdds(s.realDebridAddSpacing(cfg.RealDebridAddSpacingSeconds), nil)
+				e.api.configureRDAddPace(s.realDebridAddSpacing(cfg.RealDebridAddSpacingSeconds), s.realDebridHintedAddSpacing(cfg.RealDebridAddSpacingSeconds), nil)
 			}
 		}
 		next = append(next, e)
@@ -458,6 +506,17 @@ func (s *Service) realDebridAddSpacing(seconds int) time.Duration {
 		return defaultRDAddSpacing
 	}
 	return time.Duration(min(seconds, 300)) * time.Second
+}
+
+// realDebridHintedAddSpacing is the spacing of cached-hint adds: the shorter
+// cached pace while the owner keeps the default spacing, else the owner's
+// spacing for every add.
+func (s *Service) realDebridHintedAddSpacing(seconds int) time.Duration {
+	spacing := s.realDebridAddSpacing(seconds)
+	if seconds > 0 || s.opts.ProviderOptions.RealDebridAddSpacing > 0 {
+		return spacing
+	}
+	return min(spacing, rdCachedAddSpacing)
 }
 
 // Config returns the current debrid section.
@@ -518,16 +577,21 @@ func (e *entry) blocked(now time.Time) error {
 func (e *entry) acquire(ctx context.Context) error {
 	if e.api != nil {
 		if err := e.api.cooldown(); err != nil {
+			e.api.throttleImpact(ctx, err)
 			return err
 		}
 	}
 	_, paced := e.p.(pacedProvider)
 	previous, _ := core.NextEpisodePreparation(ctx)
-	if (paced && yields(ctx, lane.SiteEntryAcquire, e.laneClass())) || (previous != 0 && core.IsBackgroundCheck(ctx)) {
+	if ((paced || cachedPlaybackOnly(e.config().Kind) || core.KeepAdd(ctx) || core.KeptBackground(ctx)) && yields(ctx, lane.SiteEntryAcquire, e.laneClass())) || (previous != 0 && core.IsBackgroundCheck(ctx)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if !e.sem.tryAcquire(1) {
+			// Even a one-slot share must return a visible wait to the job.
+			if core.KeepWork(ctx) {
+				return core.ErrWaitingForSlot
+			}
 			return errBackgroundUndecided
 		}
 		return nil
@@ -538,6 +602,7 @@ func (e *entry) acquire(ctx context.Context) error {
 	if e.api != nil {
 		if err := e.api.cooldown(); err != nil {
 			e.sem.release()
+			e.api.throttleImpact(ctx, err)
 			return err
 		}
 	}
@@ -682,6 +747,12 @@ func (s *Service) Stats() []ProviderStats {
 			}
 		}
 		e.mu.Unlock()
+		if st.Enabled {
+			_, retry := ProviderMediaRefusal(s.checkMediaPaused(st.ID, ""))
+			if !retry.IsZero() {
+				st.MediaRefusedUntil = &retry
+			}
+		}
 		out = append(out, st)
 	}
 	return out
@@ -751,6 +822,20 @@ func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond)
 // setKnown remembers a provider's answer for a hash and tells the other
 // cluster nodes to re-read it.
 func (s *Service) setKnown(ctx context.Context, providerID, hash, torrentID string, cached bool) {
+	if g := clusterGuard(ctx); g != nil && g.token != "" {
+		// Never enqueue a tokenless verdict after a takeover.
+		res, err := g.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id=CASE WHEN ?='' THEN torrent_id ELSE ? END,cached=?,checked_at=?
+WHERE provider_id=? AND info_hash=? AND claimed_by IN (?,?)`, torrentID, torrentID, boolInt(cached), s.now().Unix(), providerID, hash, g.token, "sent/"+g.token)
+		if err != nil {
+			return
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return
+		}
+		v := s.rememberVerdict(providerID, hash, cached, false, -1)
+		s.notifyKnown(v.key())
+		return
+	}
 	v := s.rememberVerdict(providerID, hash, cached, false, -1)
 	if _, deferred := ctx.Value(verdictWritesKey{}).(*verdictWrites); deferred && torrentID == "" && !cached {
 		s.persistTorrentVerdicts(ctx, []torrentVerdict{v})
@@ -1053,7 +1138,14 @@ func (s *Service) ApplyHints(ctx context.Context, rels []core.Release) {
 // Limit concurrent reads and how long selection can wait for them. Real-Debrid
 // also bounds its shared paginated refresh. A single account needs no preflight.
 func (s *Service) accountTorrents(ctx context.Context, entries []*entry, hash string) map[*entry]string {
-	if len(entries) < 2 || hash == "" {
+	if len(entries) < 2 {
+		return nil
+	}
+	return s.lookupAccountTorrents(ctx, entries, hash)
+}
+
+func (s *Service) lookupAccountTorrents(ctx context.Context, entries []*entry, hash string) map[*entry]string {
+	if len(entries) == 0 || hash == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -1063,15 +1155,17 @@ func (s *Service) accountTorrents(ctx context.Context, entries []*entry, hash st
 	var wg sync.WaitGroup
 	for worker := range workers {
 		wg.Go(func() {
-			for i := worker; i < len(entries) && ctx.Err() == nil; i += workers {
+			for i := worker; i < len(entries); i += workers {
 				e := entries[i]
-				if e.blocked(s.now()) != nil || e.acquire(ctx) != nil {
+				if cachedPlaybackOnly(e.config().Kind) {
 					continue
 				}
-				id, err := e.p.Find(ctx, hash)
-				e.release()
-				if err == nil {
-					ids[i] = id
+				if ctx.Err() == nil && e.blocked(s.now()) == nil && e.acquire(ctx) == nil {
+					id, err := e.find(ctx, hash)
+					e.release()
+					if err == nil {
+						ids[i] = id
+					}
 				}
 			}
 		})
@@ -1088,9 +1182,16 @@ func (s *Service) accountTorrents(ctx context.Context, entries []*entry, hash st
 
 // markedFirst puts holding accounts first in priority order. For the rest,
 // positive release markers and live hints move accounts ahead of plain
-// priority unless the provider reported a cache miss.
-func (s *Service) markedFirst(ctx context.Context, entries []*entry, rel core.Release) ([]*entry, map[*entry]string) {
+// priority unless the provider reported a cache miss. marked holds those
+// accounts so Acquire can pass the same hint to the add pacer.
+func (s *Service) markedFirst(ctx context.Context, entries []*entry, rel core.Release) (ordered []*entry, held map[*entry]string, marked map[*entry]bool) {
 	torrents := s.accountTorrents(ctx, entries, rel.InfoHash)
+	ordered, marked = s.orderMarkedAccounts(ctx, entries, rel, torrents)
+	return ordered, torrents, marked
+}
+
+func (s *Service) orderMarkedAccounts(ctx context.Context, entries []*entry, rel core.Release, torrents map[*entry]string) ([]*entry, map[*entry]bool) {
+	var marked map[*entry]bool
 	hash := strings.ToLower(rel.InfoHash)
 	now := s.now()
 	hinted := func(e *entry) bool {
@@ -1108,17 +1209,21 @@ func (s *Service) markedFirst(ctx context.Context, entries []*entry, rel core.Re
 		s.knownMu.Unlock()
 		return ok && k.hint && k.cached && now.Before(k.until)
 	}
-	var held, marked, rest []*entry
+	var holding, hintedFirst, rest []*entry
 	for _, e := range entries {
 		if torrents[e] != "" {
-			held = append(held, e)
+			holding = append(holding, e)
 		} else if hinted(e) && !s.knownUncachedForRelease(ctx, e, rel) {
-			marked = append(marked, e)
+			hintedFirst = append(hintedFirst, e)
+			if marked == nil {
+				marked = map[*entry]bool{}
+			}
+			marked[e] = true
 		} else {
 			rest = append(rest, e)
 		}
 	}
-	return append(append(held, marked...), rest...), torrents
+	return append(append(holding, hintedFirst...), rest...), marked
 }
 
 // holdingFirst preserves plain priority within both groups.
@@ -1288,6 +1393,18 @@ func (s *Service) checkCachedDetail(ctx context.Context, hashes []string, refres
 }
 
 func (s *Service) checkCachedProviders(ctx context.Context, hashes []string, refresh bool, entries []*entry) (map[string]bool, map[string][]core.DebridServiceRef, bool) {
+	return s.checkCachedProvidersWithFiles(ctx, hashes, refresh, entries, nil)
+}
+
+// CheckCachedFiles uses the same bulk check and provider budgets as CheckCached.
+// Providers that can return files are queried for their lists in that batch.
+func (s *Service) CheckCachedFiles(ctx context.Context, hashes []string) (map[string]bool, map[string][][]File, bool) {
+	files := map[string][][]File{}
+	hits, _, definitive := s.checkCachedProvidersWithFiles(ctx, hashes, false, s.active(), files)
+	return hits, files, definitive
+}
+
+func (s *Service) checkCachedProvidersWithFiles(ctx context.Context, hashes []string, refresh bool, entries []*entry, files map[string][][]File) (map[string]bool, map[string][]core.DebridServiceRef, bool) {
 	out := map[string]bool{}
 	by := map[string][]core.DebridServiceRef{}
 	if len(hashes) == 0 || len(entries) == 0 || ctx.Err() != nil {
@@ -1313,8 +1430,11 @@ func (s *Service) checkCachedProviders(ctx context.Context, hashes []string, ref
 		if !refresh {
 			known = s.knownAvailability(ctx, e, hashes)
 		}
+		fc, hasFileCheck := e.p.(fileCacheChecker)
+		vc, hasVerdicts := e.p.(verdictCacheChecker)
+		wantFiles := files != nil && (hasFileCheck || hasVerdicts)
 		for _, h := range hashes {
-			if c, ok := known[strings.ToLower(h)]; ok {
+			if c, ok := known[strings.ToLower(h)]; ok && (!c || !wantFiles) {
 				out[h] = out[h] || c
 				if c {
 					addService(h, ref)
@@ -1326,17 +1446,21 @@ func (s *Service) checkCachedProviders(ctx context.Context, hashes []string, ref
 		if len(ask) == 0 {
 			continue
 		}
-		if err := e.acquire(ctx); err != nil {
-			if errors.Is(err, core.ErrDebridThrottled) {
+		accountCtx, finish := e.cachedPlaybackContext(ctx)
+		if err := e.acquire(accountCtx); err != nil {
+			finish()
+			if ctx.Err() == nil && (cachedPlaybackOnly(e.config().Kind) || errors.Is(err, core.ErrDebridThrottled)) {
 				definitive = false
 				continue
 			}
 			return out, by, false
 		}
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		cctx, cancel := context.WithTimeout(accountCtx, 10*time.Second)
 		var verdicts map[string]CacheVerdict
 		var err error
-		if vc, ok := e.p.(verdictCacheChecker); ok {
+		if wantFiles && hasFileCheck {
+			verdicts, err = fc.checkCachedFiles(cctx, ask)
+		} else if hasVerdicts {
 			verdicts, err = vc.checkCachedVerdicts(cctx, ask)
 		} else {
 			var res map[string]bool
@@ -1354,6 +1478,7 @@ func (s *Service) checkCachedProviders(ctx context.Context, hashes []string, ref
 		}
 		cancel()
 		e.release()
+		finish()
 		if errors.Is(err, ErrUnsupported) {
 			definitive = false
 			continue
@@ -1380,9 +1505,17 @@ func (s *Service) checkCachedProviders(ctx context.Context, hashes []string, ref
 				continue
 			}
 			c := v.State == CacheCached
+			if guardProviderFiles(e.config().APIKey, v.Files) != nil {
+				definitive = false
+				continue
+			}
 			out[h] = out[h] || c
 			if c {
 				addService(h, ref)
+				if files != nil && v.Files != nil {
+					key := strings.ToLower(h)
+					files[key] = append(files[key], v.Files)
+				}
 			}
 			if v.TTL == 0 {
 				// No caching guarantee: usable now, never remembered.
@@ -1458,6 +1591,9 @@ func (s *Service) storedPayload(ctx context.Context, key string) (Payload, bool)
 	if pending, ok := s.verdictWriter.payload(key); ok && pending.removes(p) {
 		return Payload{}, false
 	}
+	if err == nil && !s.safeProviderPayloadLinks(p) {
+		return Payload{}, false
+	}
 	if err == nil && p.Private && p.InfoHash != "" {
 		// A stored private descriptor counts after a restart.
 		core.NotePrivateHashes(ctx, []string{p.InfoHash})
@@ -1466,6 +1602,9 @@ func (s *Service) storedPayload(ctx context.Context, key string) (Payload, bool)
 }
 
 func (s *Service) savePayload(ctx context.Context, p Payload) {
+	if !s.safeProviderPayloadLinks(p) {
+		return
+	}
 	s.rememberCDNEdge(ctx, p)
 	now := s.now()
 	s.rememberPayloadMeta(p, now)
@@ -1476,6 +1615,23 @@ func (s *Service) savePayload(ctx context.Context, p Payload) {
 	if len(raw) <= maxStoredPayloadBytes {
 		s.verdictWriter.enqueuePayload(s, p.Key, payloadWrite{raw: string(raw), at: now.Unix()})
 	}
+}
+
+func (s *Service) safeProviderPayloadLinks(p Payload) bool {
+	if torBoxTokenPayload(p) {
+		if !s.hasProviderLinkProof(p) {
+			return false
+		}
+	}
+	if p.Provider == "" || p.IsDirect() {
+		return true
+	}
+	for _, account := range s.Config().Providers {
+		if account.ID == p.Provider {
+			return guardProviderURL(account.APIKey, p.URL, true) == nil && guardProviderURL(account.APIKey, p.Link, false) == nil
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,15 +1679,25 @@ func (c *cacheCheckErrors) err() error {
 // follows, by torrent id, until it plays: core.ErrDownloadQueued meanwhile.
 func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error) {
 	defer core.MeasureWait(ctx, "debrid.acquire")()
+	if releaseparse.HasExecutableName(rel) {
+		return nil, core.ErrNotMediaFile
+	}
 	start := time.Now()
-	var lookup, queued, accounts, save time.Duration
+	var lookup, queued, accountWait, acquire, publish, save time.Duration
 	defer func() {
+		total := time.Since(start)
 		s.log.DebugContext(ctx, "debrid payload timings", "release", rel.ID, "lookup", lookup,
-			"queued", queued, "accounts", accounts, "save", save, "took", time.Since(start))
+			"queued", queued, "accounts_wait", accountWait, "account_acquire", acquire,
+			"save", save, "publish", publish, "other", max(0, total-lookup-queued-accountWait-acquire-save-publish),
+			"cache_race", PlayCacheOnly(ctx), "took", total)
 	}()
 	entries := s.active()
 	if len(entries) == 0 {
 		return nil, ErrNoProvider
+	}
+	entries, err := s.mediaAvailableEntries(entries)
+	if err != nil {
+		return nil, err
 	}
 	hash := strings.ToLower(strings.TrimSpace(rel.InfoHash))
 	if hash == "" {
@@ -1562,15 +1728,13 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 	var checks cacheCheckErrors
 	var failedAccounts []acquisitionFailure
 	addDeferred := false
-	phase = time.Now()
-	ordered, held := s.markedFirst(ctx, entries, rel)
-	accounts = time.Since(phase)
-	for _, e := range ordered {
-		if !canCheckAccount(ctx, e, held) {
-			continue
-		}
-		base.TorrentID = held[e]
+	for account := range s.playAccountOrder(ctx, entries, rel, &accountWait) {
+		e := account.entry
+		base.TorrentID = account.torrentID
 		if err := e.blocked(s.now()); err != nil {
+			if e.api != nil {
+				e.api.throttleImpact(ctx, err)
+			}
 			checks.add(err)
 			continue
 		}
@@ -1580,10 +1744,12 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 		started := s.now()
 		play := &apiPlayCalls{account: e.api}
 		playCtx := context.WithValue(ctx, apiPlayKey{}, play)
-		p, err := s.acquireReleaseOn(playCtx, e, rel, base, choose, len(held) > 1)
+		phase = time.Now()
+		p, err := s.acquireReleaseOn(hintedAdd(playCtx, account.marked), e, rel, base, choose, account.skipReadd)
 		err = e.withCooldown(err)
+		acquire += time.Since(phase)
 		if err == nil {
-			if e.api != nil && !lowPriority(ctx) {
+			if e.api != nil && !yieldsToPlay(ctx) {
 				e.api.mu.Lock()
 				e.api.api.FirstPlays++
 				e.api.api.FirstPlayCalls += play.calls.Load()
@@ -1592,9 +1758,12 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 			phase = time.Now()
 			s.savePayload(ctx, p)
 			save = time.Since(phase)
+			phase = time.Now()
 			s.log.Info("debrid release ready", "release", rel.Name, "provider", displayName(e.config()), "file", p.Name())
 			s.emitDebridCached(e, rel, hash, p.Size, s.now().Sub(started))
-			return p.Encode(), nil
+			data := p.Encode()
+			publish = time.Since(phase)
+			return data, nil
 		}
 		if ctx.Err() != nil {
 			if errors.Is(err, core.ErrDebridThrottled) {
@@ -1603,6 +1772,8 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 			return nil, ctx.Err()
 		}
 		switch {
+		case PlayCacheOnly(ctx) && (errors.Is(err, ErrPlayCacheDeferred) || errors.Is(err, errBackgroundUndecided) || errors.Is(err, ErrGone)):
+			checks.add(ErrPlayCacheDeferred)
 		case errors.Is(err, core.ErrDebridAddPaced):
 			addDeferred = true
 		case errors.Is(err, errAddNameSkipped):
@@ -1650,7 +1821,7 @@ func (s *Service) acquireReleaseOn(ctx context.Context, e *entry, rel core.Relea
 			return ChooseFile(files, &target)
 		}, false, skipReadd)
 	}
-	listed, err := s.debridgeListedFiles(ctx, e, provider, base.InfoHash)
+	listed, err := s.listCachedFiles(ctx, e, provider, base.InfoHash)
 	if err != nil {
 		return Payload{}, err
 	}
@@ -1709,7 +1880,8 @@ func (s *Service) ListReleaseFiles(ctx context.Context, rel core.Release) ([]cor
 	base := Payload{ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, torrentData: rel.TorrentData(), Private: rel.Private, Release: rel.Name, Target: &core.ReleaseTarget{AllowNonVideo: true}}
 	var checks cacheCheckErrors
 	rel.InfoHash = hash
-	ordered, held := s.markedFirst(ctx, entries, rel)
+	ctx = context.WithValue(ctx, rdInspectionKey{}, true)
+	ordered, held, _ := s.markedFirst(ctx, entries, rel)
 	for _, e := range ordered {
 		if !canCheckAccount(ctx, e, held) {
 			continue
@@ -1722,8 +1894,8 @@ func (s *Service) ListReleaseFiles(ctx context.Context, rel core.Release) ([]cor
 		if base.TorrentID == "" && s.knownUncachedForRelease(ctx, e, rel) {
 			continue
 		}
-		if p, ok := e.p.(*debridge); ok {
-			files, err := s.debridgeListedFiles(ctx, e, p, hash)
+		if p, ok := e.p.(cachedFileLister); ok {
+			files, err := s.listCachedFiles(ctx, e, p, hash)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1780,14 +1952,23 @@ func (s *Service) ListReleaseFiles(ctx context.Context, rel core.Release) ([]cor
 
 // Read the same list used to advertise indices before requesting signed
 // stream links. The stream list can omit files without links.
-func (s *Service) debridgeListedFiles(ctx context.Context, e *entry, p *debridge, hash string) ([]File, error) {
-	if err := e.acquire(ctx); err != nil {
+func (s *Service) listCachedFiles(ctx context.Context, e *entry, p cachedFileLister, hash string) ([]File, error) {
+	accountCtx, finish := e.cachedPlaybackContext(ctx)
+	defer finish()
+	if err := e.acquire(accountCtx); err != nil {
 		return nil, err
 	}
 	defer e.release()
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := context.WithTimeout(accountCtx, 10*time.Second)
 	defer cancel()
 	files, err := p.cachedFiles(cctx, hash)
+	if err == nil {
+		err = guardProviderFiles(e.config().APIKey, files)
+	}
+	if err != nil {
+		files = nil
+		scrubProviderError(cctx, &err, e.config().APIKey)
+	}
 	if ctx.Err() == nil {
 		s.observe(e, err)
 	}
@@ -1862,7 +2043,8 @@ func (s *Service) CachedPackMatcher(ctx context.Context, rel core.Release) (func
 	}
 	base := Payload{ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, torrentData: rel.TorrentData(), Private: rel.Private, Release: rel.Name}
 	definitive := true
-	ordered, held := s.markedFirst(ctx, entries, rel)
+	ctx = context.WithValue(ctx, rdInspectionKey{}, true)
+	ordered, held, _ := s.markedFirst(ctx, entries, rel)
 	for _, e := range ordered {
 		if !canCheckAccount(ctx, e, held) {
 			continue
@@ -2151,6 +2333,11 @@ func (s *Service) followQueuedOn(ctx context.Context, e *entry, q queuedDownload
 	defer cancel()
 	ctx = context.WithValue(ctx, diagnosticKey{}, providerDiagnostic{s.log, displayName(e.config()), q.release, q.hash})
 	st, err := follower.followQueuedTorrent(ctx, q.hash, q.queuedHash, q.queuedID)
+	key := e.config().APIKey
+	scrubProviderError(ctx, &err, key)
+	if providerCredentialEcho(key, st.TorrentID) || providerCredentialEcho(key, st.QueuedID) {
+		return queuedTorrentStatus{}, errProviderCredentialEcho
+	}
 	if err == nil || parent.Err() == nil {
 		s.observe(e, err)
 	}
@@ -2273,6 +2460,9 @@ func (s *Service) followQueued(ctx context.Context, rel core.Release, entries []
 // download started, and core.ErrDownloadRefused (or core.ErrDownloadLimit)
 // when no provider would take it. Background checks never start downloads.
 func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, error) {
+	if releaseparse.HasExecutableName(rel) {
+		return nil, core.ErrNotMediaFile
+	}
 	if rel.Private && !core.HasTorrentTrackers(rel.TorrentMagnet()) {
 		return nil, core.ErrPrivateUncached
 	}
@@ -2286,6 +2476,10 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	entries := s.active()
 	if len(entries) == 0 {
 		return nil, ErrNoProvider
+	}
+	entries = slices.DeleteFunc(entries, func(e *entry) bool { return cachedPlaybackOnly(e.config().Kind) })
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("%q: %w", rel.Name, core.ErrDownloadRefused)
 	}
 	if rel.ScopedQueueKey != "" {
 		if rel.Size <= 0 || rel.Size > rel.ScopedQueueLimit || rel.FileCount > 8 || len(rel.TorrentFiles) > 8 {
@@ -2451,7 +2645,13 @@ var errBackgroundUndecided = fmt.Errorf("%w: %w", ErrUnsupported, core.ErrForegr
 // (base.TorrentID, else one remembered by hash), else add it; then generate
 // a direct link. Unless download is set, a torrent that is not ready is
 // removed again (RemoveUncached): only QueueDownload leaves one downloading.
-func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose func([]File) (File, error), download, skipReadd bool) (Payload, error) {
+func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose func([]File) (File, error), download, skipReadd bool) (_ Payload, retErr error) {
+	defer func() { scrubProviderError(ctx, &retErr, e.config().APIKey) }()
+	endTrial, allowed := beginPlayTrialAcquire(ctx)
+	if !allowed {
+		return Payload{}, core.ErrNotAvailable
+	}
+	defer endTrial()
 	wallStarted := time.Now()
 	var queueDuration, findDuration, claimDuration, readyDuration, selectDuration, linkDuration, recordDuration time.Duration
 	defer func() {
@@ -2460,9 +2660,22 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			"acquire", readyDuration, "select", selectDuration, "link", linkDuration,
 			"record", recordDuration, "took", time.Since(wallStarted))
 	}()
+	if PlayCacheOnly(ctx) {
+		if strings.HasPrefix(e.config().Kind, "plugin:") || e.config().Kind == config.DebridDebridge {
+			return Payload{}, ErrPlayCacheDeferred
+		}
+		// TorBox enforces add_only_if_cached on the create itself. A
+		// separate cache hint cannot give that guarantee for other providers.
+		if _, ok := e.p.(*torBox); ok && !download {
+			ctx = context.WithValue(ctx, atomicPlayCacheKey{}, true)
+		}
+	}
 	if err := s.checkMediaPaused(e.config().ID, ""); err != nil {
 		return Payload{}, err
 	}
+	parent := ctx
+	ctx, finish := e.cachedPlaybackContext(ctx)
+	defer finish()
 	if err := e.acquire(ctx); err != nil {
 		return Payload{}, err
 	}
@@ -2471,8 +2684,10 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	// A caller's own budget (a resolver candidate check, say) ending says
 	// nothing about the provider; only the provider's outcomes, including
 	// its own providerOpTimeout, move the breaker.
-	parent := ctx
 	observe := func(err error) {
+		if keepSent(parent) && !keepCountsForPlay(err) {
+			return // a Keep add's failure never counts against the provider for Play
+		}
 		if err == nil || parent.Err() == nil {
 			s.observe(e, err)
 		}
@@ -2488,12 +2703,16 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	ctx = withTrackerRedaction(ctx, base.Magnet)
 	cfg := s.Config()
 	hash := base.InfoHash
+	account := e.config()
+	ctx = context.WithValue(ctx, providerResponseCredentialKey{}, account.APIKey)
+	linkOnly := cachedPlaybackOnly(e.config().Kind)
 	_, trialAdd := e.p.(pacedProvider)
 	var remembered learnedAnswer
 	if e.api != nil && !isDebridge {
 		remembered = e.api.answer(ctx, answerKey{hash: hash}, e.api.now())
 		if err := remembered.refusal(); err != nil && (remembered.verdict != answerCold || !download && base.TorrentID == "") {
 			e.api.noteRemembered()
+			keepNoteAnswer(ctx, err) // a remembered refusal met by a Keep add is Keep's too
 			return Payload{}, err
 		}
 	}
@@ -2530,8 +2749,10 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 					torrentID = finder.findBackground(ctx, hash)
 				}
 			}
-		} else if id, err := e.p.Find(ctx, hash); err == nil {
+		} else if id, err := e.find(ctx, hash); err == nil {
 			torrentID = id
+		} else if errors.Is(err, core.ErrBudgetExhausted) {
+			return Payload{}, err
 		} else if !errors.Is(err, ErrUnsupported) {
 			observe(err)
 			// Real-Debrid has no atomic cached-only API. If the account
@@ -2548,14 +2769,22 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	// Background validation never creates torrents or starts downloads. An
 	// existing account item can be inspected; unknown remains unknown. The
-	// one exception is a provider that serves cached content without
+	// exception is a provider that serves cached content without
 	// adding anything (Premiumize): a positive bulk CheckCached — a
 	// read-only GET — stands in for the account lookup it does not have,
 	// and its cached-only Acquire can then only read, never add.
 	cacheOnlyBackground := false
-	if torrentID == "" && !addAllowed(ctx, lane.SiteAcquireAdd, e.laneClass()) {
+	if !linkOnly && torrentID == "" && !addAllowed(ctx, lane.SiteAcquireAdd, e.laneClass()) {
+		if keepSent(ctx) {
+			// An admitted Keep add the gate refused stops here: no cache
+			// read, add or link follows.
+			return Payload{}, keepGateRefusal(ctx)
+		}
 		fast, ok := e.p.(backgroundCacheOnlyProvider)
 		if !ok || !fast.supportsBackgroundCacheOnly() {
+			if PlayCacheOnly(ctx) {
+				return Payload{}, ErrPlayCacheDeferred
+			}
 			return Payload{}, errBackgroundUndecided
 		}
 		cached, err := e.p.CheckCached(ctx, []string{hash})
@@ -2578,6 +2807,9 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	timedChoose := func(files []File) (File, error) {
 		start := time.Now()
 		defer func() { selectDuration += time.Since(start) }()
+		if err := guardProviderFiles(account.APIKey, files); err != nil {
+			return File{}, err
+		}
 		return choose(files)
 	}
 	cachedOnly := !download
@@ -2585,9 +2817,21 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		cachedOnly = core.IsBackgroundCheck(ctx)
 		lane.Shadow(lane.SiteAcquireCachedOnly, laneOf(ctx), lane.Download, e.laneClass(), lane.Bool(!cachedOnly))
 	}
-	req := AcquireRequest{InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, Choose: timedChoose, CachedOnly: cachedOnly,
+	s.mediaPausedMu.RLock()
+	mediaEngine := s.mediaEngine
+	s.mediaPausedMu.RUnlock()
+	req := AcquireRequest{mediaEngine: mediaEngine, mediaAccount: e.config().ID, provider: e.p, InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, Choose: timedChoose, CachedOnly: cachedOnly,
 		RemoveUncached: cfg.RemoveUncached, Private: base.Private, AllowCompressedZip: base.Target != nil && base.Target.AllowNonVideo, MayRemove: s.mayRemove(e.config().ID)}
-	if base.Private {
+	track := !download && !core.KeepWork(ctx) && (!yieldsToPlay(ctx) || forPlaybackTrial(ctx))
+	if trial, _ := ctx.Value(playTrialsKey{}).(*PlayTrials); track && trial != nil && trial.protect != nil {
+		mayRemove := req.MayRemove
+		req.MayRemove = func(ctx context.Context, id string) bool {
+			p := base
+			p.Provider, p.Kind, p.TorrentID = account.ID, account.Kind, id
+			return !trial.protect(p) && (mayRemove == nil || mayRemove(ctx, id))
+		}
+	}
+	if base.Private && !linkOnly {
 		var perr error
 		req, perr = prepareAcquire(ctx, e.p, req, knownCached)
 		if perr != nil {
@@ -2601,6 +2845,23 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		}
 		torrentID = req.TorrentID
 	}
+	if providerCredentialEcho(account.APIKey, torrentID) {
+		return Payload{}, errProviderCredentialEcho
+	}
+	// The claim record of this acquisition's adds (claims.go): it records
+	// only, and never delays or refuses an add.
+	// A private release is a download only when its prepared request is
+	// not cached-only (it carries its trackers).
+	claimDownload := download && !req.CachedOnly
+	if !base.Private {
+		claimDownload = download
+	}
+	if !linkOnly {
+		req.claims = s.claimScope(e, hash, claimDownload, !claimDownload || req.CachedOnly)
+	}
+	if !linkOnly && s.db != nil && s.clusterNode() != nil {
+		ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: s.db, provider: e.config().ID, hash: hash, provision: core.KeepWork(ctx) && (isDebridge || e.config().Kind == config.DebridPremiumize), log: s.log})
+	}
 	findDuration = time.Since(findStarted)
 	claimStarted := time.Now()
 	// The owner's Real-Debrid name list stops only the add request itself
@@ -2611,7 +2872,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		skipEntry = cfg.RealDebridSkippedAddName(base.Release)
 		req.skipAdd = skipEntry != ""
 	}
-	if torrentID == "" && !cacheOnlyBackground {
+	if !linkOnly && torrentID == "" && !cacheOnlyBackground {
 		if err := e.addsPaused(s.now()); err != nil {
 			return Payload{}, err
 		}
@@ -2624,35 +2885,129 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		defer release()
 		torrentID = id
 		req.TorrentID = id
+	} else if !linkOnly && !cacheOnlyBackground {
+		release, err := s.claimReuse(ctx, e, hash)
+		if err != nil {
+			return Payload{}, err
+		}
+		defer release()
 	}
 	claimDuration = time.Since(claimStarted)
+	// An existing item this acquisition adopts (found, remembered, held or
+	// named by another node's add) is taken up: a delete of it still
+	// pending here is not sent.
+	s.takeUp(e.accountFP(), torrentID)
 	readyStarted := time.Now()
 	acquire := func() (*Acquired, error) {
-		if req.Private && !req.privateChecked {
+		if req.Private && !linkOnly && !req.privateChecked {
 			var perr error
 			req, perr = prepareAcquire(ctx, e.p, req, false)
 			if perr != nil {
 				return nil, perr
 			}
 		}
-		if req.TorrentID == "" && !cacheOnlyBackground {
+		if !linkOnly && req.TorrentID == "" && !cacheOnlyBackground {
 			if err := e.addsPaused(s.now()); err != nil {
 				return nil, err
 			}
 		}
+		acquireProvider := e.p.Acquire
+		if strings.HasPrefix(e.config().Kind, "plugin:") {
+			// Plugins dispatch outside call. Check ownership inside the
+			// hash lock, after adopting any existing account item. A
+			// plugin may still add when given an item id, so a Keep-marked
+			// acquisition needs an admitted add (its ticket) and passes the
+			// add gate and the guard either way.
+			acquireProvider = func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
+				t := keepTicketOf(ctx)
+				if t == nil && core.KeepWork(ctx) {
+					// Explicit Play carrying a Keep mark stays Play's.
+					return nil, errKeepUnadmitted
+				}
+				if t != nil {
+					if err := t.admittedHere(ctx); err != nil {
+						return nil, t.deny(err)
+					}
+					if e.config().ID != t.providerID || !strings.EqualFold(r.InfoHash, t.hash) {
+						return nil, t.deny(errKeepOtherOp)
+					}
+					// The add gate's Keep answer for the plugin's add (its
+					// re-check and switch), as at call()'s add site; plugins
+					// have no lane site of their own, so it is not reported.
+					if r := laneOf(ctx); keepAddGate(ctx, &r, lane.PluginProvider) != lane.Yes {
+						return nil, keepGateRefusal(ctx)
+					}
+				}
+				guarded := r.TorrentID == "" || t != nil
+				if guarded {
+					if err := guardDispatch(ctx); err != nil {
+						return nil, err
+					}
+				}
+				acq, err := e.p.Acquire(ctx, r)
+				if guarded {
+					keepPluginAnswered(ctx, err)
+				}
+				return acq, err
+			}
+		}
+		if keepSent(ctx) {
+			// A Keep refusal is classified as the provider answered it,
+			// before any conversion below.
+			provider := acquireProvider
+			acquireProvider = func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
+				acq, err := provider(ctx, r)
+				keepNoteAnswer(ctx, err)
+				return acq, err
+			}
+		}
 		var acq *Acquired
 		var err error
-		if e.api != nil && !trialAdd && !isDebridge {
-			acq, err = e.api.acquireRemembered(ctx, req, e.api.now, e.p.Acquire)
-		} else {
-			acq, err = e.p.Acquire(ctx, req)
+		_, isTorrin := e.p.(*torrin)
+		switch {
+		case e.api != nil && isTorrin:
+			acq, err = e.api.acquireUnderHash(ctx, req, acquireProvider)
+		case e.api != nil && !trialAdd && !isDebridge:
+			acq, err = e.api.acquireRemembered(ctx, req, e.api.now, acquireProvider)
+		default:
+			acq, err = acquireProvider(ctx, req)
 		}
-		scrubProviderError(ctx, &err, e.config().APIKey)
+		if err == nil {
+			err = guardProviderFiles(account.APIKey, []File{acq.File})
+			switch {
+			case providerCredentialEcho(account.APIKey, acq.TorrentID):
+				err = errProviderCredentialEcho
+			case err == nil && acq.direct != nil:
+				err = guardProviderURL(account.APIKey, acq.direct.URL, true)
+			}
+		} else if providerCredentialEcho(account.APIKey, pendingTorrent(err)) {
+			err = errProviderCredentialEcho
+		} else if q, ok := pendingQueue(err); ok && providerCredentialEcho(account.APIKey, q.queuedID) {
+			err = errProviderCredentialEcho
+		}
+		scrubProviderError(ctx, &err, account.APIKey)
+		req.claims.settle(acq, err)
+		if err != nil && track {
+			for _, id := range req.claims.failedPlayItems() {
+				p := base
+				p.torrentData = nil
+				p.Provider, p.Kind, p.TorrentID = account.ID, account.Kind, id
+				s.trackPlayTrial(ctx, e, p)
+			}
+		}
+		if core.KeepWork(ctx) && !clusterGuard(ctx).current(ctx) {
+			return nil, core.ErrBudgetExhausted
+		}
 		var slate *debridgeSlateError
-		if !errors.As(err, &slate) {
+		if !errors.As(err, &slate) && !keepRefusedHere(ctx, err) {
+			// A pending item the provider named is taken up before a
+			// private miss hides its id.
+			s.takeUp(e.accountFP(), pendingTorrent(err))
 			err = wrapPrivateNotCached(req.Private && !core.HasTorrentTrackers(req.Magnet), err)
 		}
 		switch {
+		case keepSent(ctx):
+			// Keep's refusals and successes are Keep's alone (keep_refusals.go).
 		case errors.Is(err, ErrAddRefused):
 			if duration := e.addRefused(s.now()); duration > 0 {
 				s.log.Warn("debrid provider adds paused", "provider", cleanDiagnostic(displayName(e.config()), e.config().APIKey), "reason", "repeated add refusals", "duration", duration, "release", cleanDiagnostic(base.Release, e.config().APIKey), "infohash", cleanDiagnostic(base.InfoHash, e.config().APIKey))
@@ -2665,22 +3020,36 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	acq, err := acquire()
 	_, isQueuedPending := pendingQueue(err)
-	if err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending && addAllowed(ctx, lane.SiteAcquireReadd, e.laneClass()) &&
-		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err) {
+	readd := !linkOnly && err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending &&
+		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err)
+	if readd && !addAllowed(ctx, lane.SiteAcquireReadd, e.laneClass()) {
+		readd = false
+		if keepSent(ctx) {
+			// The re-add's gate refused an admitted Keep add: as at the first gate.
+			err = keepGateRefusal(ctx)
+		}
+	}
+	if readd {
 		// The remembered torrent is gone or lacks the wanted file: add anew.
 		// One still downloading (pending) stays as it is.
 		req.TorrentID = ""
 		req.privateChecked = false
+		req.claims.setSite("readd")
 		id, release, cerr := s.reclaimOrFind(ctx, e, hash, torrentID, err)
 		if cerr == nil {
 			defer release()
 			req.TorrentID = id
+			s.takeUp(e.accountFP(), id)
 			acq, err = acquire()
 		} else {
 			err = cerr
 		}
 	}
 	readyDuration = time.Since(readyStarted)
+	// A pending item the provider named (found, reconciled or answered for
+	// an add of a hash it already held) is taken up as well; a trial whose
+	// own item's delete is pending names none.
+	s.takeUp(e.accountFP(), pendingTorrent(err))
 	if errors.Is(err, errAddsPaused) {
 		// Skipped without a provider call: says nothing about the torrent.
 		return Payload{}, err
@@ -2691,6 +3060,10 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		return Payload{}, fmt.Errorf("%s: %w", displayName(e.config()), err)
 	}
 	observe(err)
+	if keepRefusedHere(ctx, err) {
+		// Remembered by Keep alone: Play's marks stay as they were.
+		return Payload{}, err
+	}
 	if errors.Is(err, ErrAddRefused) {
 		// Not evidence about the torrent (it may be the account's add
 		// throttle): skip it briefly, in memory only, and do not queue it
@@ -2733,7 +3106,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		p.DisplayOrigin = providerConfig.Name
 	}
 	p.TorrentID, p.FileID, p.Path, p.Size, p.Link, p.Zip = acq.TorrentID, acq.File.ID, acq.File.Path, acq.File.Size, acq.File.Link, acq.File.Zip
-	tracked := acq.Added && !acq.maybeHeld && !download && !lowPriority(ctx) && s.trackPlayTrial(ctx, e, p)
+	tracked := acq.Added && !acq.maybeHeld && track && s.trackPlayTrial(ctx, e, p)
 	if !s.reusePlayTrial(ctx, p, acq.Added) {
 		return Payload{}, ErrGone
 	}
@@ -2746,7 +3119,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		dl, err = e.link(ctx, p.handle())
 	}
 	linkDuration = time.Since(linkWallStarted)
+	keepNoteAnswer(ctx, err)
 	observe(err)
+	if keepRefusedHere(ctx, err) {
+		return Payload{}, err // the file's refusal is Keep's alone
+	}
 	if err != nil {
 		if errors.Is(err, ErrBlockedFile) {
 			e.count(func(st *ProviderStats) { st.Blocked++ })
@@ -2765,11 +3142,16 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		l.Samples++
 	})
 	p.URL, p.Expires, p.RefreshAt, p.noCache, p.Redirectable = dl.URL, dl.Expires, dl.refreshAt, dl.noCache, dl.redirectable
+	p.TorBoxTokenHost = dl.torBoxTokenHost
+	s.attestProviderLink(e.p, &p)
 	if dl.Size > 0 && p.Size <= 0 {
 		p.Size = dl.Size
 	}
 	if p.Size <= 0 {
 		return Payload{}, fmt.Errorf("debrid: %s reported no size for %s: %w", displayName(e.config()), p.Name(), errNoVideo)
+	}
+	if core.KeepWork(ctx) && !clusterGuard(ctx).current(ctx) {
+		return Payload{}, core.ErrBudgetExhausted
 	}
 	e.count(func(st *ProviderStats) { st.Cached++ })
 	if !dl.noCache {
@@ -2778,10 +3160,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	return p, nil
 }
 
-func (s *Service) setMediaPauseHooks(check func(string, string) error, pause func(string, string, int, time.Duration) error) {
+func (s *Service) setMediaPauseHooks(e *Engine) {
 	s.mediaPausedMu.Lock()
-	s.mediaPaused = check
-	s.mediaPause = pause
+	s.mediaEngine = e
+	s.mediaPaused = e.checkMediaPause
+	s.mediaPause = e.pauseMedia
 	s.mediaPausedMu.Unlock()
 }
 
@@ -2872,9 +3255,14 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 		if stored, ok := s.storedPayload(ctx, p.Key); ok && (stored.IsPluginProvider() || config.DebridKindAllowed(stored.Kind)) && s.fresh(stored) && s.checkMediaPaused(stored.Provider, stored.URL) == nil && stored.Path == p.Path && stored.sameStreamEncoding(p) {
 			return stored, nil
 		}
-		if s.fresh(p) && s.checkMediaPaused(p.Provider, p.URL) == nil {
+		if s.fresh(p) && s.safeProviderPayloadLinks(p) && s.checkMediaPaused(p.Provider, p.URL) == nil {
 			return p, nil
 		}
+	}
+	// Relinking a stale payload can provision a stream or re-add a torrent.
+	// The fresh-link fast path above is still safe during the cache race.
+	if PlayCacheOnly(ctx) {
+		return p, ErrPlayCacheDeferred
 	}
 	var errs []error
 	gone, missing := 0, 0
@@ -2934,7 +3322,7 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 			continue
 		}
 		base := Payload{TorrentID: held[e], Key: p.Key, ReleaseID: p.ReleaseID, InfoHash: p.InfoHash, Magnet: p.Magnet, Private: p.Private, Target: p.Target, Release: p.Release}
-		out, err := s.acquireOn(ctx, e, base, sameFile(p), false, len(held) > 1)
+		out, err := s.acquireOn(ctx, e, base, renewalFile(p, e.config().Kind), false, len(held) > 1)
 		if err == nil {
 			e.count(func(st *ProviderStats) { st.LinksRefreshed++ })
 			s.savePayload(ctx, out)
@@ -2952,8 +3340,11 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 		note(err)
 	}
 	joined := errors.Join(errs...)
-	if errors.Is(joined, core.ErrDebridThrottled) {
+	if errors.Is(joined, core.ErrDebridThrottled) || errors.Is(joined, ErrProviderMediaRefused) {
 		return p, joined
+	}
+	if errors.Is(joined, core.ErrForegroundOnly) {
+		return p, fmt.Errorf("debrid: refresh link for %s: %w (%v)", p.Name(), core.ErrForegroundOnly, joined)
 	}
 	if joined == nil {
 		joined = ErrNoProvider
@@ -2971,7 +3362,10 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 // a media host refuses connections. It never treats a different signed URL
 // on the same host as a change of route.
 func (s *Service) alternateProvider(ctx context.Context, p Payload) (Payload, error) {
-	entries := s.active()
+	entries, err := s.mediaAvailableEntries(s.active())
+	if err != nil {
+		return p, err
+	}
 	if !core.IsReleaseHealthCheck(ctx) {
 		// Playback may move to another account when the current CDN fails.
 		entries = slices.DeleteFunc(entries, func(e *entry) bool { return e.config().ID == p.Provider })
@@ -2981,11 +3375,11 @@ func (s *Service) alternateProvider(ctx context.Context, p Payload) (Payload, er
 		if !canCheckAccount(ctx, e, held) {
 			continue
 		}
-		if e.config().ID == p.Provider || e.blocked(s.now()) != nil {
+		if e.config().ID == p.Provider || p.Kind == config.DebridDebrider && e.config().Kind == p.Kind || e.blocked(s.now()) != nil {
 			continue
 		}
 		base := Payload{TorrentID: held[e], Key: p.Key, ReleaseID: p.ReleaseID, InfoHash: p.InfoHash, Magnet: p.Magnet, Private: p.Private, Target: p.Target, Release: p.Release}
-		out, err := s.acquireOn(ctx, e, base, sameFile(p), false, len(held) > 1)
+		out, err := s.acquireOn(ctx, e, base, renewalFile(p, e.config().Kind), false, len(held) > 1)
 		if err == nil && dialAddr(out.URL) != "" && dialAddr(out.URL) != dialAddr(p.URL) {
 			s.savePayload(ctx, out)
 			return out, nil
@@ -2997,7 +3391,29 @@ func (s *Service) alternateProvider(ctx context.Context, p Payload) (Payload, er
 	return p, core.ErrSourceUnavailable
 }
 
-func (e *entry) link(ctx context.Context, h Handle) (DirectLink, error) {
+func (e *entry) find(ctx context.Context, hash string) (string, error) {
+	id, err := e.p.Find(ctx, hash)
+	key := e.config().APIKey
+	scrubProviderError(ctx, &err, key)
+	if providerCredentialEcho(key, id) {
+		return "", errProviderCredentialEcho
+	}
+	return id, err
+}
+
+func (e *entry) link(ctx context.Context, h Handle) (dl DirectLink, err error) {
+	key := e.config().APIKey
+	if err := guardProviderURL(key, h.Link, false); err != nil {
+		return DirectLink{}, err
+	}
+	defer func() {
+		scrubProviderError(ctx, &err, key)
+		if err == nil {
+			if err = guardProviderURL(key, dl.URL, true); err != nil {
+				dl = DirectLink{}
+			}
+		}
+	}()
 	if _, paced := e.p.(pacedProvider); e.api != nil && !paced {
 		return e.api.linkRemembered(ctx, h, e.api.now, e.p.Link)
 	}
@@ -3006,12 +3422,32 @@ func (e *entry) link(ctx context.Context, h Handle) (DirectLink, error) {
 
 // relink regenerates a link on the payload's own provider.
 func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, error) {
+	return s.relinkWithValidation(ctx, e, p, nil)
+}
+
+func (s *Service) relinkWithValidation(ctx context.Context, e *entry, p Payload, validate func(Payload) error) (Payload, error) {
+	parent := ctx
+	ctx, finish := e.cachedPlaybackContext(ctx)
+	defer finish()
 	if err := e.acquire(ctx); err != nil {
 		return p, err
 	}
 	timeout := providerOpTimeout
 	if e.config().Kind == config.DebridDebridge {
 		timeout = debridgeStreamTimeout
+		if s.db != nil && s.clusterNode() != nil {
+			hash := p.InfoHash
+			if hash == "" {
+				hash = p.TorrentID
+			}
+			ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: s.db, provider: e.config().ID, hash: hash, provision: core.KeepWork(ctx), log: s.log})
+			release, err := s.claimReuse(ctx, e, hash)
+			if err != nil {
+				e.release()
+				return p, err
+			}
+			defer release()
+		}
 	}
 	lctx, cancel := context.WithTimeout(ctx, timeout)
 	lctx = context.WithValue(lctx, diagnosticKey{}, providerDiagnostic{s.log, displayName(e.config()), p.Release, p.InfoHash})
@@ -3019,7 +3455,7 @@ func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, err
 	start := s.now()
 	dl, err := e.link(lctx, p.handle())
 	scrubProviderError(lctx, &err, e.config().APIKey)
-	if err == nil || ctx.Err() == nil { // the caller's budget is not a provider failure
+	if err == nil || parent.Err() == nil { // the caller's budget is not a provider failure
 		s.observe(e, err)
 	}
 	cancel()
@@ -3031,7 +3467,14 @@ func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, err
 		// right here — and ends before the save, because a stored link is
 		// reused verbatim and must not come back wearing the old marker.
 		p.URL, p.Expires, p.RefreshAt, p.noCache, p.OnReplayEdge, p.Redirectable = dl.URL, dl.Expires, dl.refreshAt, dl.noCache, false, dl.redirectable
+		p.TorBoxTokenHost = dl.torBoxTokenHost
+		s.attestProviderLink(e.p, &p)
 		e.count(func(st *ProviderStats) { st.LinksRefreshed++ })
+		if validate != nil {
+			if err := validate(p); err != nil {
+				return p, err
+			}
+		}
 		s.savePayload(ctx, p)
 		return p, nil
 	}
@@ -3054,12 +3497,13 @@ func (s *Service) blockedFile(ctx context.Context, e *entry, hash, torrentID str
 	s.rememberBlocked(e, hash)
 	if remove && torrentID != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		if mayRemove == nil || mayRemove(rctx, torrentID) {
-			if err := e.p.Remove(rctx, torrentID); err == nil {
-				s.forgetTorrent(rctx, e.config().ID, hash)
-			}
+		snap, err := removeProviderItem(rctx, nil, reasonBlockedLink, torrentID, true, mayRemove, e.p.Remove)
+		removed := snap.key.Veto == "" && err == nil
+		if removed {
+			s.forgetTorrent(rctx, e.config().ID, hash)
 		}
 		cancel()
+		s.claimRemoval(e, torrentID, snap, removed)
 	}
 	s.log.Info("debrid provider blocks file", "provider", displayName(e.config()), "hash", hash)
 }
@@ -3152,7 +3596,7 @@ func (s *Service) Test(ctx context.Context, cfg config.DebridProvider) error {
 			return err
 		}
 	}
-	a, err := p.Account(ctx)
+	a, err := readProviderAccount(ctx, p, cfg.APIKey)
 	if saved != nil {
 		s.observe(saved, err)
 		saved.mu.Lock()
@@ -3171,7 +3615,7 @@ func (s *Service) Test(ctx context.Context, cfg config.DebridProvider) error {
 	}
 	s.emitAccountQuotaEvents(cfg, a)
 	if !a.Premium {
-		return fmt.Errorf("%s account %q has no active premium subscription", displayName(cfg), a.User)
+		return fmt.Errorf("%s account has no active premium subscription", cleanDiagnostic(displayName(cfg), cfg.APIKey))
 	}
 	return nil
 }
@@ -3186,9 +3630,15 @@ func (s *Service) recordTorrentFiles(ctx context.Context, r core.Release, files 
 	for i, f := range files {
 		list[i] = vault.TorrentFile{Path: f.Path, Size: f.Size}
 	}
+	write := func(ctx context.Context) {
+		_, _ = s.vault.Put(ctx, vault.TorrentRecord(r, list, nil))
+	}
+	if StagePlayVault(ctx, r.InfoHash, "files", write) {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		_, _ = s.vault.Put(ctx, vault.TorrentRecord(r, list, nil))
+		write(ctx)
 	}()
 }

@@ -155,7 +155,6 @@ func newListTestHarness(t *testing.T) *listTestHarness {
 		db,
 		cat,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
-		collections.WithIndexTTL(time.Hour),
 		collections.WithLiveTTL(time.Hour),
 	)
 	if err != nil {

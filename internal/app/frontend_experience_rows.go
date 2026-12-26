@@ -1,12 +1,16 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -14,6 +18,62 @@ import (
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
+
+// Order the output after selection so row priority does not change which
+// titles the existing cross-row deduplication keeps. Vela's collection shelf
+// lists the rest of the franchise in release order, without the opened title.
+func orderVelaDetailRows(rows []experience.RankedCandidate, current core.RatingKey) []experience.RankedCandidate {
+	for i := range rows {
+		if core.IsDetailCollectionRow(rows[i].ID) || rows[i].ID == "tv.collection" {
+			rows[i].Items = velaFranchiseOrder(rows[i].Items, current)
+			rows[i].Backfill = velaFranchiseOrder(rows[i].Backfill, current)
+		}
+	}
+	rows = slices.DeleteFunc(rows, func(row experience.RankedCandidate) bool {
+		return (core.IsDetailCollectionRow(row.ID) || row.ID == "tv.collection") && len(row.Items) == 0
+	})
+	rank := func(id string) int {
+		switch id {
+		case "tv.upnext":
+			// The next episode leads an episode page, as DetailRows emits it.
+			return -1
+		case "movie.collection", "tv.collection":
+			return 0
+		case "movie.similar", "tv.similar":
+			return 1
+		case "movie.recommendations", "tv.recommendations":
+			return 2
+		case "movie.morelikethis", "tv.morelikethis":
+			return 3
+		case "movie.postplay", "tv.postplay":
+			return 5
+		default:
+			return 4
+		}
+	}
+	slices.SortStableFunc(rows, func(a, b experience.RankedCandidate) int {
+		return rank(a.ID) - rank(b.ID)
+	})
+	return rows
+}
+
+// velaFranchiseOrder keeps the other entries oldest first, undated last.
+func velaFranchiseOrder(items []core.Title, current core.RatingKey) []core.Title {
+	out := slices.DeleteFunc(slices.Clone(items), func(t core.Title) bool { return t.Key == current })
+	slices.SortStableFunc(out, func(a, b core.Title) int {
+		switch {
+		case a.Released.IsZero() != b.Released.IsZero():
+			if a.Released.IsZero() {
+				return 1
+			}
+			return -1
+		case !a.Released.Equal(b.Released):
+			return a.Released.Compare(b.Released)
+		}
+		return cmp.Compare(a.Key, b.Key)
+	})
+	return out
+}
 
 // appCandidateRanker translates the neutral situation into the existing
 // personalization engine's request context without reassembling ranked rows.
@@ -90,6 +150,10 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 		}
 		return rankedCandidates(a.personalize.WatchlistCandidates(ctx, req.Viewer, req.Limit))
 	}
+	// AdditionalRows supplies every live channel row.
+	if req.Placement == frontend.PlacementHome && req.Purpose == frontend.RowLive {
+		return nil, nil
+	}
 	// Next Up is viewer history even when a taste model is ready. Building
 	// discovery candidates here visits dozens of unrelated catalogue windows.
 	if req.Placement != frontend.PlacementDetail && req.Purpose == frontend.RowNextUp {
@@ -110,7 +174,7 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 				}
 			}
 		}
-		return []experience.RankedCandidate{{ID: "home.upnext", Purpose: frontend.RowNextUp, Items: items}}, nil
+		return []experience.RankedCandidate{{ID: "home.ondeck", Purpose: frontend.RowNextUp, Items: items}}, nil
 	}
 	sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation)
 	if !ok {
@@ -119,9 +183,12 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 	hc := core.HubContext{Daypart: sit.Daypart, Weekend: sit.Weekend, Now: sit.Now, SectionID: sit.LibraryID, Tab: sit.Tab, Product: sit.Product, Platform: sit.Platform, ClientID: sit.ClientID, SessionID: sit.SessionID}
 	switch req.Placement {
 	case frontend.PlacementHome, frontend.PlacementLibrary:
+		if req.Placement == frontend.PlacementLibrary && core.LiveApp(ctx) == "vela" {
+			ctx = personalize.WithLibraryRowFactBatch(ctx)
+		}
 		ranker := appCandidateRanker{app: a}
 		if stepAside != nil && stepAside.Active() {
-			ranker.fallback = visibility.Visible
+			ctx, ranker.fallback = experience.CandidateVisibility(ctx, visibility)
 		}
 		composer := experience.CandidateComposer{Ranker: ranker, Resume: appResumeCandidates{a, libraries, visibility}, Libraries: libraries, Visibility: visibility, Restricted: a.safety.Restricted}
 		return composer.Rows(ctx, req, sit)
@@ -130,8 +197,11 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 			return nil, core.ErrNotFound
 		}
 		ctx = core.WithLocalResponse(ctx)
-		title, err := a.catalog.CachedGet(ctx, req.Item)
-		if err != nil || title == nil || !visibility.Visible(ctx, req.Viewer, title) {
+		title, err := a.cachedViewerTitle(ctx, req.Viewer, req.Item)
+		if err != nil {
+			return nil, err
+		}
+		if title == nil || !visibility.Visible(ctx, req.Viewer, title) {
 			return nil, core.ErrNotFound
 		}
 		if req.Purpose == frontend.RowNextUp {
@@ -142,12 +212,17 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 			postPlay = func(ctx context.Context, limit int) []core.PostPlayPick {
 				picks, err := a.personalize.PostPlay(ctx, req.Viewer, req.Item, hc, limit)
 				if err != nil {
+					core.ReportIncompleteDetailRows(ctx)
 					a.log.Debug("postplay picks", "key", req.Item, "err", err)
 				}
 				return picks
 			}
 		}
-		return experience.DetailRows(ctx, req.Viewer, req.Item, req.Limit, visibility, a.catalog.NextEpisode, postPlay,
+		next := a.catalog.NextEpisode
+		if core.DetailRowSnapshot(ctx) {
+			next = a.catalog.DetailNextEpisode
+		}
+		return experience.DetailRows(ctx, req.Viewer, req.Item, req.Limit, visibility, next, postPlay,
 			func(ctx context.Context, limit int) ([]experience.RankedCandidate, error) {
 				return rankedCandidates(a.personalize.Related(ctx, req.Viewer, req.Item, limit))
 			})
@@ -158,6 +233,7 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 
 // experienceContinue supplies the shared continue/next-up service with real app dependencies.
 func (a *App) experienceContinue(ctx context.Context, viewer *core.User, libraries []experience.Library, surfaceVis experience.Visibility, limit int) ([]core.Title, error) {
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	var loadErr error
 	c, partial, err := a.continueSelector(ctx, viewer, libraries, surfaceVis, func(err error) { loadErr = err })
 	if err != nil {
@@ -171,6 +247,7 @@ func (a *App) experienceContinue(ctx context.Context, viewer *core.User, librari
 }
 
 func (a *App) experienceContinueCandidates(ctx context.Context, viewer *core.User, libraries []experience.Library, surfaceVis experience.Visibility) ([]experience.ContinueCandidate, error) {
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	var loadErr error
 	c, partial, err := a.continueSelector(ctx, viewer, libraries, surfaceVis, func(err error) { loadErr = err })
 	if err != nil {
@@ -190,7 +267,7 @@ func (a *App) experienceContinueCandidates(ctx context.Context, viewer *core.Use
 	}
 	// Completion drops successors that are no longer visible.
 	complete := make(map[core.RatingKey]core.Title, len(titles))
-	for _, title := range titles {
+	for _, title := range surfaceVis.Listed(core.WithCatalogViewer(ctx, viewer), titles) {
 		complete[title.Key] = title
 	}
 	out := items[:0]
@@ -235,7 +312,7 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		}
 		localMu.RUnlock()
 		v, err := reqmemo.Do(ctx, memoKey(key), func() (visibleTitle, error) {
-			t, err := a.catalog.CachedGet(ctx, key)
+			t, err := a.cachedViewerTitle(ctx, viewer, key)
 			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return visibleTitle{}, err
 			}
@@ -251,6 +328,9 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		policy = a.safety
 	}
 	visibility := experienceVisibility(policy, cachedGet, filter, sessions, libraries)
+	visibility.LocalMovies = surfaceVis.LocalMovies
+	visibility.TitleScope = surfaceVis.TitleScope
+	visibility.PrepareTitleScope = surfaceVis.PrepareTitleScope
 	visibility.JudgedOnFacts = surfaceVis.JudgedOnFacts
 	if surfaceVis.FilterAvailable == nil && a.availability != nil {
 		visibility.JudgedOnFacts = a.availability.JudgedOnFacts
@@ -260,7 +340,13 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 			return
 		}
 		// These parent shows only participate in inherited access checks.
-		found, err := a.catalog.CachedVisibilityRows(ctx, keys, core.VisibilityFacts)
+		var found map[core.RatingKey]core.Title
+		var err error
+		if visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer) {
+			found, err = a.catalog.CachedAdmittedLocalTitles(ctx, keys)
+		} else {
+			found, err = a.catalog.CachedVisibilityRows(ctx, keys, core.VisibilityFacts)
+		}
 		if err != nil {
 			return
 		}
@@ -288,7 +374,27 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		if len(keys) == 0 {
 			return nil
 		}
-		found, err := a.catalog.CachedGetMany(ctx, keys)
+		found, err := a.cachedViewerTitles(ctx, viewer, keys)
+		if err == nil && visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer) {
+			// Keep inherited title facts for restricted viewers; the prepared
+			// visibility below still governs which titles can be painted.
+			var missing []core.RatingKey
+			for _, key := range keys {
+				if _, ok := found[key]; !ok {
+					missing = append(missing, key)
+				}
+			}
+			if len(missing) > 0 {
+				inherited, readErr := a.catalog.CachedAdmittedLocalTitles(ctx, missing)
+				if readErr != nil {
+					return nil
+				}
+				if found == nil {
+					found = make(map[core.RatingKey]core.Title)
+				}
+				maps.Copy(found, inherited)
+			}
+		}
 		if err != nil {
 			return nil
 		}
@@ -334,27 +440,36 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		}
 		return a.catalog.NextUnwatchedStoredEpisodes(ctx, viewer.ID, keys)
 	}
-	c := experience.Continue{State: a.state, Now: now, FavoriteShows: a.favoriteShows, GetTitles: getTitles, PrefetchTitles: prefetch, Grandchildren: grandchildren, NextEpisode: a.catalog.NextStoredEpisode, NextEpisodes: nextEpisodes, Visible: visibility.Visible,
-		SameDayUnavailable: func(ctx context.Context, title *core.Title) bool {
-			var source core.AvailabilitySource
-			if a.resolver != nil {
-				source = a.resolver
-			}
-			return experience.SameDayUnavailable(ctx, title, now(), filter, source)
-		}, SectionAllowed: func(u *core.User, kind core.MediaType) bool {
-			id, ok := visibility.SectionFor(kind)
-			return !ok || experience.SectionAllowed(u, id)
+	var source core.AvailabilitySource
+	if a.resolver != nil {
+		source = a.resolver
+	}
+	unavailable := func(ctx context.Context, title *core.Title) bool {
+		return experience.SameDayUnavailable(ctx, title, now(), filter, source)
+	}
+	c := experience.Continue{State: a.state, Now: now, FavoriteShowsFor: a.favoriteShowsFor, GetTitles: getTitles, PrefetchTitles: prefetch, Grandchildren: grandchildren, NextEpisode: a.catalog.NextStoredEpisode, NextEpisodes: nextEpisodes, Visible: visibility.Visible, Listed: visibility.Listed,
+		SameDayUnavailable: unavailable, PrepareVisibility: visibility.PrepareTitles,
+		PrepareAvailability: func(ctx context.Context, titles []core.Title) func(*core.Title) bool {
+			return experience.BatchSameDayUnavailable(ctx, titles, filter, func(title *core.Title) bool {
+				return unavailable(ctx, title)
+			})
 		},
 		OnError: onError,
 	}
-	if a.favorites != nil {
-		c.FavoriteShowsFor = a.favorites.HasTitles
+	if visibility.TitleScope == nil {
+		c.SectionAllowed = func(u *core.User, kind core.MediaType) bool {
+			id, ok := visibility.SectionFor(kind)
+			return !ok || experience.SectionAllowed(u, id)
+		}
 	}
 	if a.episodeorder != nil {
 		c.EpisodeOrder = a.episodeorder
 	}
 	if a.discoveryPersonal != nil {
 		c.Filter = a.discoveryPersonal.FilterContinue
+		if visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer) {
+			c.Filter = a.discoveryPersonal.FilterContinueScoped
+		}
 	}
 	c.Filter = experience.ContinueFilter(c.State, c.Filter)
 	return c, partial, nil
@@ -410,7 +525,7 @@ func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequ
 			return a.discoveryPersonal.Hubs(ctx, viewer, limit)
 		}}
 	}
-	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
+	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() && !personalize.PlexMoviesHomeKeysOnly(ctx) {
 		composer.Live = experienceHomeLive{Service: a.livetv}
 	}
 	return composer.Rows(ctx, req)
@@ -451,7 +566,7 @@ func (a *App) experienceHomeFallback(ctx context.Context, req frontend.RowReques
 		}
 		return a.catalog.Browse(ctx, q)
 	}
-	return experience.ColdHomeRows(ctx, req.Viewer, libraries, visibility, req.Limit, keys, browse)
+	return experience.ColdHomeRows(ctx, req.Viewer, libraries, visibility, req.Limit, keys, browse, a.personalRecentTitlesExcluding)
 }
 
 // experienceHeroFallback reads only the remaining slots, with art and policy

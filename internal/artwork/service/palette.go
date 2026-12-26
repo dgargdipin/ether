@@ -60,8 +60,8 @@ const (
 	ultraBlurTimeout     = 30 * time.Second
 	ultraBlurWorkers     = 2
 	ultraBlurQueueLen    = 512
-	ultraBlurPreloadMax  = 500 // keys per batched DB lookup
 	ultraBlurDBQueryTime = 2 * time.Second
+	ultraBlurColumns     = "key,backdrop,top_left,top_right,bottom_right,bottom_left"
 )
 
 type ultraBlurEntry struct {
@@ -76,6 +76,9 @@ type PaletteCache struct {
 	now     func() time.Time
 	log     *slog.Logger
 	compute func(ctx context.Context, key core.RatingKey, path string) (Palette, error)
+
+	// PluginArtwork reads an item URL under its owning plugin’s network policy.
+	PluginArtwork func(context.Context, string, string) ([]byte, string, error)
 
 	mu    sync.Mutex
 	items *lru.Cache[core.RatingKey, []ultraBlurEntry]
@@ -98,9 +101,22 @@ func NewPaletteCache(db *sql.DB, submit func(string, func(context.Context)) bool
 	return &PaletteCache{db: db, submit: submit, now: now, log: log, compute: compute, items: lru.New(lru.Options[core.RatingKey, []ultraBlurEntry]{MaxEntries: ultraBlurEntries})}
 }
 
-// lookup returns the colours of key's backdrop path, or nil when they are
-// not known yet (scheduling their computation).
+// Lookup returns the known colours of key's backdrop path, or nil. It is a
+// read: a listing that shows the title never computes its colours.
 func (c *PaletteCache) Lookup(key core.RatingKey, path string) *Palette {
+	return c.LookupPluginArtwork(key, path, "", false)
+}
+
+// Request returns the colours of key's backdrop path, computing them in the
+// background when they are not known. Only a client asking for them (the
+// colours themselves, the backdrop image, or the title's detail page) does.
+func (c *PaletteCache) Request(key core.RatingKey, path string) *Palette {
+	return c.LookupPluginArtwork(key, path, "", true)
+}
+
+// LookupPluginArtwork carries the projected item identity into a requested
+// computation; request reports whether a client asked for the colours.
+func (c *PaletteCache) LookupPluginArtwork(key core.RatingKey, path, pluginID string, request bool) *Palette {
 	if path == "" || key == 0 {
 		return nil
 	}
@@ -123,19 +139,110 @@ func (c *PaletteCache) Lookup(key core.RatingKey, path string) *Palette {
 		}
 	}
 	c.mu.Unlock()
-	c.schedule(key, path)
+	if request {
+		c.schedule(key, path, pluginID)
+	}
 	return nil
 }
 
-func (c *PaletteCache) schedule(key core.RatingKey, path string) {
+type storedPalettePageKey struct{}
+
+type paletteSource struct {
+	key  core.RatingKey
+	path string
+}
+
+// listPalette returns the known colours a listing shows: the page's stored
+// colours when the page read them, else memory, else the stored row. It
+// never computes colours.
+func (c *PaletteCache) listPalette(ctx context.Context, key core.RatingKey, path string) *Palette {
+	if palettes, ok := ctx.Value(storedPalettePageKey{}).(map[paletteSource]*Palette); ok {
+		return palettes[paletteSource{key, path}]
+	}
+	if colors := c.Lookup(key, path); colors != nil {
+		return colors
+	}
+	if key.IsPluginKey() {
+		return nil
+	}
+	if colors, ok := c.loadOne(ctx, key, path); ok {
+		c.set(key, path, &colors)
+		return &colors
+	}
+	return nil
+}
+
+// withStoredPalettePage supplies existing colors without queuing image work.
+func (c *PaletteCache) withStoredPalettePage(ctx context.Context, titles []core.Title) context.Context {
+	out := make(map[paletteSource]*Palette)
+	var missing []core.RatingKey
+	missingKeys := make(map[core.RatingKey]struct{})
+	c.mu.Lock()
+	for _, title := range titles {
+		if !ultraBlurType(title.Type) || title.BackdropPath == "" {
+			continue
+		}
+		entries, _ := c.items.Peek(title.Key)
+		if i := palettePathIndex(entries, title.BackdropPath); i >= 0 && entries[i].colors != nil {
+			out[paletteSource{title.Key, title.BackdropPath}] = entries[i].colors
+		} else if _, seen := missingKeys[title.Key]; !seen {
+			// One durable key read returns every saved backdrop for that title.
+			missingKeys[title.Key] = struct{}{}
+			missing = append(missing, title.Key)
+		}
+	}
+	c.mu.Unlock()
+	if len(missing) > 0 && c.db != nil {
+		query, arg := store.IntegerKeyLookup(store.DialectOf(c.db), missing, "plex_ultrablur", "key", ultraBlurColumns)
+		qctx, cancel := context.WithTimeout(ctx, ultraBlurDBQueryTime)
+		defer cancel()
+		rows, err := c.db.QueryContext(qctx, query, arg)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var item paletteSource
+				var colors Palette
+				if rows.Scan(&item.key, &item.path, &colors.TopLeft, &colors.TopRight, &colors.BottomRight, &colors.BottomLeft) != nil {
+					break
+				}
+				out[item] = &colors
+			}
+		}
+	}
+	return context.WithValue(ctx, storedPalettePageKey{}, out)
+}
+
+func (c *PaletteCache) schedule(key core.RatingKey, path, pluginID string) {
 	c.submit(paletteTitleKey(key)+":"+path, func(ctx context.Context) {
-		if colors, ok := c.loadOne(ctx, key, path); ok {
-			c.set(key, path, &colors)
-			return
+		if !key.IsPluginKey() {
+			if colors, ok := c.loadOne(ctx, key, path); ok {
+				c.set(key, path, &colors)
+				return
+			}
 		}
 		cctx, cancel := context.WithTimeout(ctx, ultraBlurTimeout)
 		defer cancel()
-		colors, err := c.compute(cctx, key, path)
+		var colors Palette
+		var err error
+		switch {
+		case key.IsPluginKey() && (strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://")):
+			if pluginID == "" || c.PluginArtwork == nil {
+				err = core.ErrNotAvailable
+				break
+			}
+			var data []byte
+			data, _, err = c.PluginArtwork(artwork.CachedArtworkOnly(cctx), pluginID, path)
+			if errors.Is(err, artwork.ErrNotFound) {
+				// The client may load this image after asking for its colours.
+				// Retry on the next lookup once the artwork has been cached.
+				return
+			}
+			if err == nil {
+				colors, err = paletteFromBytes(data)
+			}
+		default:
+			colors, err = c.compute(cctx, key, path)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -148,7 +255,7 @@ func (c *PaletteCache) schedule(key core.RatingKey, path string) {
 		c.mu.Lock()
 		persist := c.persist
 		c.mu.Unlock()
-		if persist == nil || persist(ctx, key) {
+		if !key.IsPluginKey() && (persist == nil || persist(ctx, key)) {
 			c.save(ctx, key, path, colors)
 		}
 	})
@@ -189,7 +296,7 @@ func (c *PaletteCache) setLocked(key core.RatingKey, path string, colors *Palett
 // PaletteWant is one item a listing is about to render.
 type PaletteWant = frontend.ArtworkPaletteWant
 
-// Preload fills the memory cache from saved palettes using bounded queries
+// Preload fills the memory cache from saved palettes in one keyed read
 // under one deadline, so a listing can render them after a restart.
 func (c *PaletteCache) Preload(ctx context.Context, wants []PaletteWant) {
 	if c.db == nil || len(wants) == 0 {
@@ -197,43 +304,33 @@ func (c *PaletteCache) Preload(ctx context.Context, wants []PaletteWant) {
 	}
 	qctx, cancel := context.WithTimeout(ctx, ultraBlurDBQueryTime)
 	defer cancel()
-	for batch := range slices.Chunk(wants, ultraBlurPreloadMax) {
-		if qctx.Err() != nil {
-			return
-		}
-		if err := c.preloadBatch(qctx, batch); err != nil {
-			if ctx.Err() == nil {
-				c.log.Debug("ultrablur preload", "err", err)
-			}
-			return
-		}
+	if err := c.preloadPage(qctx, wants); err != nil && ctx.Err() == nil {
+		c.log.Debug("ultrablur preload", "err", err)
 	}
 }
 
-func (c *PaletteCache) preloadBatch(ctx context.Context, wants []PaletteWant) error {
-	missing := make(map[PaletteWant]struct{}, len(wants))
-	args := make([]any, 0, len(wants))
+func (c *PaletteCache) preloadPage(ctx context.Context, wants []PaletteWant) error {
+	requested := make(map[PaletteWant]struct{}, len(wants))
+	ids := make([]core.RatingKey, 0, len(wants))
 	keys := make(map[core.RatingKey]struct{}, len(wants))
-	c.mu.Lock()
+	// Use the page's artwork identities for this read. Local palette hits
+	// can help paint the page while the durable cache is being populated,
+	// but do not determine which indexed keys the page reads.
 	for _, w := range wants {
-		if w.Path == "" || w.Key == 0 {
+		if w.Path == "" || w.Key == 0 || w.Key.IsPluginKey() {
 			continue
 		}
-		entries, _ := c.items.Peek(w.Key)
-		if palettePathIndex(entries, w.Path) >= 0 {
-			continue
-		}
-		missing[w] = struct{}{}
+		requested[w] = struct{}{}
 		if _, ok := keys[w.Key]; !ok {
 			keys[w.Key] = struct{}{}
-			args = append(args, int64(w.Key))
+			ids = append(ids, w.Key)
 		}
 	}
-	c.mu.Unlock()
-	if len(args) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT key, backdrop, top_left, top_right, bottom_right, bottom_left FROM plex_ultrablur WHERE key IN (`+placeholders(len(args))+`)`, args...)
+	query, arg := store.IntegerKeyLookup(store.DialectOf(c.db), ids, "plex_ultrablur", "key", ultraBlurColumns)
+	rows, err := c.db.QueryContext(ctx, query, arg)
 	if err != nil {
 		return err
 	}
@@ -246,7 +343,7 @@ func (c *PaletteCache) preloadBatch(ctx context.Context, wants []PaletteWant) er
 			return err
 		}
 		key := core.RatingKey(k)
-		if _, ok := missing[PaletteWant{Key: key, Path: path}]; ok {
+		if _, ok := requested[PaletteWant{Key: key, Path: path}]; ok {
 			c.mu.Lock()
 			entries, _ := c.items.Peek(key)
 			if palettePathIndex(entries, path) < 0 {
@@ -326,11 +423,7 @@ type CollectionArt = frontend.ArtworkCollectionArt
 func ComputeItemPalette(ctx context.Context, cache frontend.ArtworkImageCache, imageURL core.ImageURLFunc, key core.RatingKey, path string, now time.Time, art CollectionArt) (Palette, error) {
 	if key.Kind() == core.KindSmart && art != nil {
 		if data, _, ok, err := art.CollectionArtwork(ctx, &core.User{ID: 1, IsOwner: true}, key, "art", 300); err == nil && ok && len(data) > 0 {
-			decoded, decErr := kitimages.DecodeRaster(data)
-			if decErr != nil {
-				return Palette{}, fmt.Errorf("decode collection art %d: %w", key, decErr)
-			}
-			return PaletteFromImage(decoded)
+			return paletteFromBytes(data)
 		}
 	}
 	return ComputePalette(ctx, cache, imageURL, path, now)
@@ -374,15 +467,19 @@ func ComputePalette(ctx context.Context, cache frontend.ArtworkImageCache, image
 	case <-ctx.Done():
 		return Palette{}, ctx.Err()
 	}
-	decoded, err := kitimages.DecodeRaster(img.Data)
-	if err != nil {
-		return Palette{}, fmt.Errorf("decode %s: %w", path, err)
-	}
-	palette, err := PaletteFromImage(decoded)
+	palette, err := paletteFromBytes(img.Data)
 	if err == nil && remote != nil && remote.store != nil {
 		remote.store.RememberPalette(ctx, img.Data, palette)
 	}
 	return palette, err
+}
+
+func paletteFromBytes(data []byte) (Palette, error) {
+	decoded, err := kitimages.DecodeRaster(data)
+	if err != nil {
+		return Palette{}, err
+	}
+	return PaletteFromImage(decoded)
 }
 
 // PaletteFromImage averages each quadrant of img and tones the averages

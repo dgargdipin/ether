@@ -1,16 +1,9 @@
 import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { useSlots } from "../../viewspec/slots/Slots";
 import { PluginView } from "../../viewspec/PluginView";
-import { SlotAnchor } from "../../components/SlotXray";
 import { textOf } from "../../lib/extend";
 import { usePageTitle } from "../../lib/document-title";
-import {
-  PageSubtabs,
-  PageTabBar,
-  SettingsViewBar,
-  SubtabNav,
-  SettingsViewProvider,
-} from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import { Badge, Button, EmptyState, Spinner, toast } from "@braedonsaunders/appkit-ui";
 import { ArrowLeft, CheckCircle2, History } from "lucide-react";
 import { useCallback, useState } from "react";
@@ -32,7 +25,7 @@ import { getToken } from "../../lib/api";
 import { api, apiFetch, errorMessage } from "../../lib/api";
 import type { Viewer, ViewerDetail } from "../../lib/contract";
 import { formatDateTime, formatPercent, relativeTime } from "../../lib/format";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 import { titlePosterURL } from "../../lib/titles";
 import { PAGE_HOME } from "../../lib/pages";
 import { RowBody } from "../recommendations/RowVisuals";
@@ -68,14 +61,6 @@ function asTab(raw: string | undefined): Tab | undefined {
 }
 
 export default function ViewerProfile() {
-  return (
-    <SettingsViewProvider>
-      <ViewerProfileBody />
-    </SettingsViewProvider>
-  );
-}
-
-function ViewerProfileBody() {
   const { id: raw, tab: routeTab } = useParams();
   const id = Number(raw);
   const slots = useSlots("viewer.tab");
@@ -208,6 +193,7 @@ function ViewerProfileBody() {
   usePageTitle(activeViewer ? [t("Viewers"), viewerName(activeViewer), tabTitle, subTitle] : null);
   const setTab = (next: string) => navigate(`/viewers/${id}/${next}`);
   const plexConnected = boot?.plexEnabled !== false;
+  const isPhone = useMediaQuery("(max-width: 767px)");
 
   const refresh = async () => {
     setRefreshing(true);
@@ -235,6 +221,7 @@ function ViewerProfileBody() {
       </div>
     );
   const name = viewerName(v);
+  const hasDetails = v.profilePinRequired !== undefined || v.defaultVelaSkinId !== undefined;
   const life = viewerLifecycle(v);
   // Watchlist, alerts and connected apps need server access; a viewer kept
   // for imported history (or paused / unshared) has none of them.
@@ -248,7 +235,7 @@ function ViewerProfileBody() {
     <Workspace
       title={name}
       leading={<BackLink />}
-      titleIcon={<ConsoleAvatar src={v.thumb} name={name} size={40} />}
+      titleIcon={<ConsoleAvatar src={v.thumb} name={name} size={32} />}
       subtitle={
         <>
           {v.username} · {t("Active {time}", { time: relativeTime(v.lastActive) })}
@@ -277,7 +264,7 @@ function ViewerProfileBody() {
       }
       actions={
         <>
-          {v.profilePinRequired !== undefined && (
+          {!isPhone && hasDetails && (
             <Button size="sm" variant="outline" onClick={() => setDetailsViewer(id)}>
               {t("Details")}
             </Button>
@@ -294,37 +281,31 @@ function ViewerProfileBody() {
             rebuilding={refreshing}
             onPreviewHome={() => setTab("home")}
             onOpenDetails={() => setDetailsViewer(id)}
+            showDetailsInMenu={isPhone && hasDetails}
           />
         </>
       }
-      tabs={
-        <SlotAnchor>
-          <>
-            <PageTabBar
-              ariaLabel={t("Viewer sections")}
-              active={tab}
-              onSelect={setTab}
-              tabs={[
-                { key: "overview", label: t("Overview") },
-                { key: "home", label: t("Home") },
-                { key: "taste", label: t("Taste") },
-                { key: "activity", label: t("Recent activity") },
-                { key: "import", label: t("Import & export") },
-                { key: "playback", label: t("Audio & subtitles") },
-                { key: "limits", label: t("Limits") },
-                { key: "sign-in", label: t("Sign-in & devices") },
-                ...(serverAccess ? [{ key: "lists", label: t("Lists & alerts") }] : []),
-                // Plugin tabs follow Ether's own sections.
-                ...slots.map((d) => ({
-                  key: `plugin:${d.owner}:${d.meta!.key}`,
-                  label: textOf(d.label),
-                })),
-              ]}
-            />
-            <SettingsViewBar inline />
-          </>
-        </SlotAnchor>
-      }
+      tabs={{
+        ariaLabel: t("Viewer sections"),
+        active: tab,
+        onSelect: setTab,
+        tabs: [
+          { key: "overview", label: t("Overview") },
+          { key: "home", label: t("Home") },
+          { key: "taste", label: t("Taste") },
+          { key: "activity", label: t("Recent activity") },
+          { key: "import", label: t("Import & export") },
+          { key: "playback", label: t("Audio & subtitles") },
+          { key: "limits", label: t("Limits") },
+          { key: "sign-in", label: t("Sign-in & devices") },
+          ...(serverAccess ? [{ key: "lists", label: t("Lists & alerts") }] : []),
+          // Plugin tabs follow Ether's own sections.
+          ...slots.map((d) => ({
+            key: `plugin:${d.owner}:${d.meta!.key}`,
+            label: textOf(d.label),
+          })),
+        ],
+      }}
       contentClassName={tab === "limits" ? "viewer-limits-content" : ""}
     >
       {pluginTab ? (
@@ -341,7 +322,7 @@ function ViewerProfileBody() {
         <ViewerPlayback key={`${id}:${settingsRev}`} viewer={v} />
       ) : tab === "sign-in" ? (
         <div className="space-y-6">
-          <SubtabNav
+          <PageSections
             ariaLabel={t("Sign-in and devices sections")}
             active={signInTab}
             onSelect={(next) =>
@@ -428,7 +409,7 @@ function ViewerProfileBody() {
         <div className="space-y-6">
           {serverAccess ? (
             <>
-              <PageSubtabs
+              <PageSections
                 ariaLabel={t("Lists and alerts sections")}
                 active={listTab}
                 onSelect={(next) =>
@@ -460,7 +441,7 @@ function ViewerProfileBody() {
           ) : null}
         </div>
       )}
-      {detailsViewer === id && v.profilePinRequired !== undefined && (
+      {detailsViewer === id && hasDetails && (
         <ViewerDetailsDrawer
           key={id}
           id={id}
@@ -468,6 +449,7 @@ function ViewerProfileBody() {
           isOwner={v.isOwner}
           photo={v.thumb}
           rating={v.ageLimit ?? ""}
+          defaultVelaSkinId={v.defaultVelaSkinId}
           onChanged={async () => {
             await viewer.reload();
             setSettingsRev((n) => n + 1);
@@ -485,17 +467,62 @@ function BackLink() {
   return (
     <Link
       to="/viewers"
-      className="inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg"
+      aria-label={t("Viewers")}
+      className="inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg max-md:-ms-2 max-md:min-h-10 max-md:min-w-10 max-md:justify-center"
     >
-      <ArrowLeft size={14} /> {t("Viewers")}
+      <ArrowLeft size={16} className="md:hidden" aria-hidden />
+      <ArrowLeft size={14} className="hidden md:inline" aria-hidden />
+      <span className="hidden md:inline">{t("Viewers")}</span>
     </Link>
   );
 }
 
 function Activity({ viewer }: { viewer: ViewerDetail }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const recent = viewer.recent ?? [];
   if (recent.length === 0)
     return <EmptyState icon={<History />} title={t("Nothing watched recently")} />;
+  if (isPhone) {
+    return (
+      <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+        {recent.map((r, i) => (
+          <li key={`${r.title.key}-${i}`} className="space-y-2.5 p-3">
+            <div className="flex items-start gap-3">
+              <Artwork
+                src={r.title.poster}
+                alt=""
+                title={r.title.title}
+                className="aspect-[2/3] w-12 shrink-0 rounded"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-fg">{r.title.title}</p>
+                <p className="truncate text-xs text-fg-muted">{titleSubtitle(r.title)}</p>
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  {r.completed ? (
+                    <Badge variant="success">
+                      <CheckCircle2 size={11} /> {t("Finished")}
+                    </Badge>
+                  ) : (
+                    <Badge variant="warning">{t("In progress")}</Badge>
+                  )}
+                  <span className="text-xs text-fg-subtle" title={formatDateTime(r.at)}>
+                    {relativeTime(r.at)}
+                  </span>
+                </div>
+              </div>
+            </div>
+            {!r.completed ? (
+              <Meter
+                value={r.progress}
+                valueLabel={formatPercent(r.progress)}
+                label={t("Stopped at")}
+              />
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    );
+  }
   return (
     <div className="overflow-auto rounded-xl border border-border bg-surface">
       <table className="w-full text-left">
@@ -567,7 +594,7 @@ function TheirHome({ viewer }: { viewer: Viewer }) {
       <div className="flex justify-end">
         <Link
           to={`/recommendations?page=home&editing=${viewer.id}`}
-          className="text-sm font-medium text-primary hover:underline"
+          className="inline-flex items-center text-sm font-medium text-primary hover:underline max-md:min-h-10"
         >
           {t("Shape it in Home Screens →")}
         </Link>

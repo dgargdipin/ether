@@ -3,9 +3,8 @@
  * "i" panel. One entry per setting, keyed by the stable setting key (the same
  * key `settingsIndex()` and `SettingAnchor` use). A key that several forms reuse
  * (`enabled`, `port`, ...) is keyed `"<scope>/<key>"` instead, e.g.
- * `"server/port"`; scope is the config section the form edits. Content is plain English
- * written from what the server code does. Translated text uses getters so it
- * follows the active language.
+ * `"server/port"`; scope is the config section the form edits. Explanations describe what the server
+ * does. Text uses getters so it follows the active language.
  *
  * Each console page has its own file in this folder (`playback.ts`,
  * `releases.ts`, ...) that exports `entries`. Every `*.ts` file here except
@@ -22,7 +21,7 @@ export interface Explain {
    */
   what?: string;
   /**
-   * How much of a page shows by default. Absent: "more" when `settingsIndex()`
+   * Classification for command search and field placement. Absent: "more" when `settingsIndex()`
    * lists the key behind a "More options" disclosure, else "essential"
    * (see `tierOf` in `setting-tiers.ts`).
    */

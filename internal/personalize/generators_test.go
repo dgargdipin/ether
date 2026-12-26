@@ -2,12 +2,50 @@ package personalize
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+type resumePreloadCatalog struct {
+	*fakeCatalog
+	preloaded []core.RatingKey
+}
+
+func (c *resumePreloadCatalog) PreloadResumeTitles(_ context.Context, keys []core.RatingKey) {
+	c.preloaded = slices.Clone(keys)
+}
+
+func TestContinueFromPreloadsResumesAndKeepsGetOrder(t *testing.T) {
+	first := core.EpisodeKey(3, 1, 1)
+	missing := core.EpisodeKey(2, 1, 1)
+	finished := core.EpisodeKey(4, 1, 1)
+	second := core.EpisodeKey(1, 1, 1)
+	c := &resumePreloadCatalog{fakeCatalog: &fakeCatalog{
+		titles: map[core.RatingKey]core.Title{
+			first:    {Key: first, Type: core.TypeEpisode},
+			finished: {Key: finished, Type: core.TypeEpisode},
+			second:   {Key: second, Type: core.TypeEpisode},
+		},
+		calls: make(map[string]int),
+	}}
+	e := &Engine{catalog: c}
+	items := e.continueFrom(t.Context(), []core.WatchStatus{
+		{Key: first, ViewOffset: time.Minute, Duration: 10 * time.Minute},
+		{Key: missing, ViewOffset: time.Minute, Duration: 10 * time.Minute},
+		{Key: finished, ViewOffset: 10 * time.Minute, Duration: 10 * time.Minute},
+		{Key: second, ViewOffset: 2 * time.Minute, Duration: 10 * time.Minute},
+	})
+	if want := []core.RatingKey{first, missing, second}; !slices.Equal(c.preloaded, want) {
+		t.Fatalf("preloaded %v, want %v", c.preloaded, want)
+	}
+	if len(items) != 2 || items[0].t.Key != first || items[1].t.Key != second || c.callCount("get") != 3 {
+		t.Fatalf("resumes = %+v, Get calls = %d", items, c.callCount("get"))
+	}
+}
 
 type fakeTrakt struct{ recs, watch []core.Title }
 

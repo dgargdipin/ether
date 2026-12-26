@@ -40,7 +40,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "version" {
-		fmt.Printf("ether %s (%s, %s)\n", updater.Version, updater.Commit, updater.Date)
+		fmt.Printf("ether %s (commit %s, commit date %s)\n", updater.Version, updater.Commit, updater.Date)
 		return
 	}
 
@@ -100,9 +100,11 @@ func main() {
 		})
 	}
 
+	defer logfile.Flush()
 	svc, err := service.New(run, service.Options{DataDir: *dataDir, Logger: logger})
 	if err != nil {
 		logger.Error("ether: service setup failed", "err", err)
+		logfile.Flush()
 		os.Exit(1)
 	}
 	if err := svc.Run(); err != nil {
@@ -112,11 +114,13 @@ func main() {
 			logger.Info("ether: restarting", "how", service.DetectRestart().Method)
 			if err := service.RestartProcess(); err != nil {
 				logger.Error("ether: could not restart; exiting for a supervisor to restart", "err", err, "exit_code", service.ExitCodeRestart)
+				logfile.Flush()
 				os.Exit(service.ExitCodeRestart)
 			}
 			os.Exit(0) // Windows: the new process is running
 		}
 		logger.Error("ether exited with error", "err", err)
+		logfile.Flush()
 		os.Exit(1)
 	}
 }
@@ -129,8 +133,8 @@ func logLevelFor(flagLevel, dataDir string) slog.Level {
 	level := slog.LevelInfo
 	if flagLevel != "" {
 		_ = level.UnmarshalText([]byte(strings.ToUpper(flagLevel)))
-	} else if envLevel := strings.TrimSpace(os.Getenv("ETHER_LOG_LEVEL")); envLevel != "" {
-		_ = level.UnmarshalText([]byte(strings.ToUpper(envLevel)))
+	} else if envLevel, set := config.EnvLogLevel(); set {
+		level = envLevel
 	} else if cfg, err := config.Read(dataDir); err == nil {
 		_ = level.UnmarshalText([]byte(strings.ToUpper(cfg.Server.LogLevel)))
 	}
@@ -147,7 +151,9 @@ func setupLogging(dataDir string, level slog.Leveler) *slog.Logger {
 	var out io.Writer = os.Stderr
 	lw, fileErr := logfile.Open(filepath.Join(logDir, "ether.log"), logfile.DefaultMaxSize, logfile.DefaultKeep)
 	if fileErr == nil {
-		out = logfile.Tee(os.Stderr, lw)
+		behind := logfile.NewBehind(lw)
+		logfile.SetServerLog(behind)
+		out = logfile.Tee(os.Stderr, behind)
 	}
 	// Credentials are scrubbed before anything reaches stderr or the file.
 	logger := slog.New(logredact.Handler(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level})))

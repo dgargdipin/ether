@@ -61,11 +61,17 @@ export function installLiveHardwareMock(
   const preset = params.get("hwaccel");
   const gen9 = preset === "gen9";
   const preview = preset === "amd" ? amdPreview : preset === "nvidia" ? nvidiaPreview : undefined;
-  if (gen9 || preview || preset === "software") {
+  const encoderLimit = params.get("encoderLimit");
+  const manualLimit = encoderLimit === "2" ? 2 : undefined;
+  const pending = encoderLimit === "pending";
+  const automaticPreview = encoderLimit === "automatic" || pending;
+  if (gen9 || preview || preset === "software" || automaticPreview || manualLimit !== undefined) {
     fake.state.config.transcode = {
       ...fake.state.config.transcode,
       hwAccel: gen9 ? "qsv" : (preview?.hwaccel?.name ?? "none"),
       ...(preview ? { maxTranscodes: preview.videoEncoderLimit } : {}),
+      ...(automaticPreview ? { maxTranscodes: -1 } : {}),
+      ...(manualLimit !== undefined ? { maxTranscodes: manualLimit } : {}),
       ...(gen9 || preset === "amd" ? { vaapiDevice: "/dev/dri/renderD128" } : {}),
     };
   }
@@ -74,14 +80,26 @@ export function installLiveHardwareMock(
   const snapshot = (): Record<string, unknown> => {
     const tc = fake.state.config.transcode ?? {};
     const mode = String(tc.hwAccel ?? "auto").toLowerCase() || "auto";
-    const limit = Number(tc.maxTranscodes ?? 2);
+    const configured = Number(tc.maxTranscodes ?? 2);
+    const automatic = configured === -1;
     const device = String(tc.vaapiDevice || "/dev/dri/renderD128");
     const testing = Date.now() < testingUntil;
+    const measured =
+      automatic &&
+      Boolean(preview && (mode === preview.hwaccel?.name || mode === "auto")) &&
+      !pending &&
+      !testing;
+    const limit = automatic ? (measured ? (preview?.videoEncoderLimit ?? 2) : 2) : configured;
+    const limitStatus = {
+      videoEncoderLimit: limit,
+      videoEncoderLimitAutomatic: automatic,
+      videoEncoderLimitMeasured: measured,
+    };
 
     if (preview && (mode === preview.hwaccel?.name || mode === "auto")) {
       return {
         ...preview,
-        videoEncoderLimit: Number(tc.maxTranscodes ?? preview.videoEncoderLimit),
+        ...limitStatus,
         ...(preset === "amd" && preview.hwaccel ? { hwaccel: { ...preview.hwaccel, device } } : {}),
         ...(testing ? { testing: true } : {}),
       };
@@ -93,7 +111,7 @@ export function installLiveHardwareMock(
           os: "linux",
           arch: "amd64",
           ffmpeg: "8.0.1",
-          videoEncoderLimit: limit,
+          ...limitStatus,
           filtersProbed: true,
           ...(testing ? { testing: true } : {}),
           toneMap: ["zscale", "opencl"],
@@ -107,7 +125,7 @@ export function installLiveHardwareMock(
           os: "linux",
           arch: "amd64",
           ffmpeg: "8.0.1",
-          videoEncoderLimit: limit,
+          ...limitStatus,
           filtersProbed: true,
           ...(testing ? { testing: true } : {}),
           toneMap: ["zscale", "opencl"],
@@ -122,7 +140,7 @@ export function installLiveHardwareMock(
           arch: "amd64",
           vendor: "intel",
           ffmpeg: "8.0.1",
-          videoEncoderLimit: limit,
+          ...limitStatus,
           filtersProbed: true,
           ...(testing ? { testing: true } : {}),
           hardwareToneMap: true,
@@ -149,7 +167,7 @@ export function installLiveHardwareMock(
         os: "linux",
         arch: "amd64",
         ffmpeg: "8.0.1",
-        videoEncoderLimit: limit,
+        ...limitStatus,
         filtersProbed: true,
         ...(testing ? { testing: true } : {}),
         toneMap: ["zscale"],
@@ -164,7 +182,7 @@ export function installLiveHardwareMock(
         os: "darwin",
         arch: "arm64",
         ffmpeg: "8.0.1",
-        videoEncoderLimit: limit,
+        ...limitStatus,
         filtersProbed: true,
         ...(testing ? { testing: true } : {}),
         toneMap: ["zscale"],
@@ -178,7 +196,7 @@ export function installLiveHardwareMock(
         os: "darwin",
         arch: "arm64",
         ffmpeg: "8.0.1",
-        videoEncoderLimit: limit,
+        ...limitStatus,
         filtersProbed: true,
         ...(testing ? { testing: true } : {}),
         toneMap: ["videotoolbox"],
@@ -201,7 +219,7 @@ export function installLiveHardwareMock(
       os: "darwin",
       arch: "arm64",
       ffmpeg: "8.0.1",
-      videoEncoderLimit: limit,
+      ...limitStatus,
       filtersProbed: true,
       ...(testing ? { testing: true } : {}),
       toneMap: ["zscale"],

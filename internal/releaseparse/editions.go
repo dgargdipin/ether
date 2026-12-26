@@ -7,7 +7,7 @@ import (
 
 // editionPatterns are checked in order; earlier entries win when a release
 // name carries more than one marker ("IMAX Extended" is the Extended cut).
-var editionPatterns = []struct {
+var editionPatterns = [...]struct {
 	needles []string
 	name    string
 }{
@@ -31,6 +31,9 @@ var editionPatterns = []struct {
 	{[]string{"assembly cut"}, "Assembly Cut"},
 	{[]string{"workprint"}, "Workprint"},
 }
+
+// MaxVersionEditions bounds the recognized cuts in a version menu.
+const MaxVersionEditions = len(editionPatterns)
 
 var editionReplacer = strings.NewReplacer(".", " ", "_", " ", "’", "'", "-", " ", "(", " ", ")", " ", "[", " ", "]", " ")
 
@@ -78,12 +81,28 @@ func resolveEdition(explicit, tokens string, metadata bool) string {
 	return ""
 }
 
-// VersionEditionLabel accepts the canonical names returned by ParseEdition.
+// DefaultVersionEdition names the cut of a release that names none, in a
+// menu that lists several cuts.
+const DefaultVersionEdition = "Theatrical"
+
+// VersionEditionLabel normalizes a detected or explicitly tagged edition.
+// Match the entire label so custom tags cannot be mistaken for known cuts.
 func VersionEditionLabel(edition string) string {
-	edition = strings.TrimSpace(edition)
+	if edition == "" {
+		return ""
+	}
+	label := strings.Join(strings.Fields(editionReplacer.Replace(strings.ToLower(edition))), " ")
+	if label == "dc" {
+		return "Director's Cut"
+	}
 	for _, pattern := range editionPatterns {
-		if edition == pattern.name {
-			return edition
+		if strings.EqualFold(label, pattern.name) {
+			return pattern.name
+		}
+		for _, alias := range pattern.needles {
+			if label == alias {
+				return pattern.name
+			}
 		}
 	}
 	return ""

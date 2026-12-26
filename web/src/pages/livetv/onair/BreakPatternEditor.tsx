@@ -1,4 +1,5 @@
-import { Input, Select, Switch } from "@braedonsaunders/appkit-ui";
+import { Select, Switch } from "@braedonsaunders/appkit-ui";
+import { NumberInput } from "../../../components/fields";
 import { SettingsRow } from "../../../components/SettingsRow";
 import { t } from "../../../i18n";
 import type { BreakPattern } from "./model";
@@ -72,13 +73,12 @@ export function BreakPatternEditor({
             ).map(([key, label, min, max]) => (
               <label key={key} className="space-y-1 text-sm text-fg-muted">
                 <span>{label}</span>
-                <Input
+                <NumberInput
                   className="w-full"
-                  type="number"
                   min={min}
                   max={max}
                   value={value[key]}
-                  onChange={(e) => update({ [key]: Number(e.currentTarget.value) })}
+                  onChange={(n) => update({ [key]: n })}
                 />
               </label>
             ))}

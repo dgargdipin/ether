@@ -1,5 +1,5 @@
 import { ConsoleAvatar } from "../../components/ConsoleImage";
-import { SubtabNav } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import { Drawer } from "../../components/Drawer";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import { Badge, Button, EmptyState, Slider, toast, cn } from "@braedonsaunders/appkit-ui";
@@ -395,7 +395,7 @@ export function TasteView({
 
   return (
     <div className="space-y-6">
-      <SubtabNav
+      <PageSections
         ariaLabel={t("Taste details")}
         active={tab}
         onSelect={setTab}
@@ -487,7 +487,7 @@ export function TasteView({
                                       setOverride("genre", g, ov?.weight === 1 ? null : 1)
                                     }
                                     className={cn(
-                                      "rounded p-0.5 hover:bg-primary-subtle hover:text-primary",
+                                      "rounded p-0.5 hover:bg-primary-subtle hover:text-primary max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center",
                                       ov?.weight === 1 && "text-success",
                                     )}
                                   >
@@ -501,7 +501,7 @@ export function TasteView({
                                       setOverride("genre", g, ov?.weight === -1 ? null : -1)
                                     }
                                     className={cn(
-                                      "rounded p-0.5 hover:bg-danger/10 hover:text-danger",
+                                      "rounded p-0.5 hover:bg-danger/10 hover:text-danger max-md:inline-flex max-md:min-h-10 max-md:min-w-10 max-md:items-center max-md:justify-center",
                                       ov?.weight === -1 && "text-danger",
                                     )}
                                   >

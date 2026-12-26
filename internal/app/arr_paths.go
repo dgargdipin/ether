@@ -61,6 +61,18 @@ func relativeArrPath(root, raw string) (string, bool) {
 	return relative, filepath.IsLocal(filepath.FromSlash(relative)) && path.Clean(relative) == relative
 }
 
+func mappedMediaPath(mappings []ArrPathMapping, raw string) string {
+	for _, m := range mappings {
+		if sameArrPath(raw, m.ArrRoot) {
+			return m.EtherRoot
+		}
+		if rel, ok := relativeArrPath(m.ArrRoot, raw); ok {
+			return filepath.Join(m.EtherRoot, filepath.FromSlash(rel))
+		}
+	}
+	return ""
+}
+
 func arrDrivePath(raw string) bool {
 	return len(raw) > 1 && raw[1] == ':'
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -30,20 +31,22 @@ func TestIntegrationEnvironmentLocksKeepConsoleSettings(t *testing.T) {
 		}
 		t.Setenv(variable, value)
 	}
-	t.Setenv(PublishedAddressesEnv, "jellyfin=https://JF.example.com/,vela=https://vela.example.com")
+	t.Setenv(PublishedAddressesEnv, "jellyfin=https://JF.example.com/,vela=https://vela.example.com,plex=http://192.168.1.5:32400")
 	t.Setenv("ETHER_PORT", "32566")
 	t.Setenv("ETHER_SEEK_PREVIEWS", "off")
+	t.Setenv(PlexMediaDirEnv, "/plex/Media")
 	store, err = Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := store.Get()
-	if got.Transcode.SeekPreviews || store.EnvironmentLock("transcode.seekPreviews") != "ETHER_SEEK_PREVIEWS" || got.Server.Port != 32566 || !got.Trakt.Enabled || !got.Simkl.Enabled ||
+	if got.Transcode.PlexMediaDir != "/plex/Media" || got.Transcode.SeekPreviews || store.EnvironmentLock("transcode.seekPreviews") != "ETHER_SEEK_PREVIEWS" || got.Server.Port != 32566 || !got.Trakt.Enabled || !got.Simkl.Enabled ||
 		got.Trakt.ClientSecret != "override-value" || got.Markers.SkipDBAPIKey != "override-value" ||
-		got.Frontends["jellyfin"].EffectivePublishedAddresses()[0] != "https://jf.example.com" {
+		got.Frontends["jellyfin"].EffectivePublishedAddresses()[0] != "https://jf.example.com" ||
+		!slices.Equal(got.Plex.EffectiveCustomURLs(), []string{"http://192.168.1.5:32400"}) {
 		t.Fatalf("missing effective environment values")
 	}
-	if got := len(store.EnvironmentLocks()); got != len(integrationEnvironment)+6 {
+	if got := len(store.EnvironmentLocks()); got != len(integrationEnvironment)+8 {
 		t.Fatalf("reported %d environment locks", got)
 	}
 	err = store.Update(func(c *Config) error {
@@ -179,5 +182,58 @@ func TestJellyfinWebEnvironmentPreservesSavedLook(t *testing.T) {
 	saved := next.Frontends["jellyfin"].Settings
 	if saved["webTheme"] != "index" || saved["customCss"] != "body {}" || saved["discovery"] != true {
 		t.Fatalf("wrong saved settings: %v", saved)
+	}
+}
+
+func TestLogLevelEnvironmentLockSurvivesConfigEdit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(LogLevelEnv, "")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(c *Config) error {
+		c.Server.LogLevel = "error"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(LogLevelEnv, " DEBUG+1 ")
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "debug+1"
+	if level, lock := s.Read().Server.LogLevel, s.EnvironmentLocks()["server.logLevel"]; level != want || lock != LogLevelEnv {
+		t.Fatalf("effective level = %q, environment lock = %q", level, lock)
+	}
+	var liveLevel string
+	s.Subscribe(func(c Config) { liveLevel = c.Server.LogLevel })
+	if err := s.Update(func(c *Config) error {
+		c.Server.FriendlyName = "Edited server"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if liveLevel != want {
+		t.Fatalf("subscriber level = %q, want %q", liveLevel, want)
+	}
+	err = s.Update(func(c *Config) error {
+		c.Server.LogLevel = "info"
+		return nil
+	})
+	var lock *OperatorLockError
+	if !errors.As(err, &lock) || lock.Path != "server.logLevel" {
+		t.Fatalf("changing the locked level returned %v", err)
+	}
+
+	t.Setenv(LogLevelEnv, "")
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if level, lock := reopened.Read().Server.LogLevel, reopened.EnvironmentLock("server.logLevel"); level != "error" || lock != "" {
+		t.Fatalf("saved level = %q, environment lock = %q", level, lock)
 	}
 }

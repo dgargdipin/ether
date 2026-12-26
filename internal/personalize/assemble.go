@@ -345,9 +345,11 @@ func smallPersonalRow(kind string) bool {
 
 func (a *assembly) editorialMinimum(r *rankedRow) int {
 	minimum := r.c.minItems
+	// A top-rated movie genre is a full shelf at its own five-title minimum.
+	movieGenre := a.section == core.TypeMovie && r.c.kind == KindTopGenre
 	if smallPersonalRow(r.c.kind) {
 		minimum = 1
-	} else if !r.slotFallback && a.etherSpecs[r.hubID] == nil && r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
+	} else if !movieGenre && !r.slotFallback && a.etherSpecs[r.hubID] == nil && r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
 		floor := a.minRow
 		if cap := a.rowCap(r.c); floor > cap {
 			floor = cap

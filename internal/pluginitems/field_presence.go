@@ -130,25 +130,26 @@ WHERE item_ref IN (`+store.Placeholders(len(args))+`) AND presence_counted = 0`,
 			return a.root - b.root
 		}
 	})
-	for start := 0; start < len(keys); start += 150 {
-		chunk := keys[start:min(start+150, len(keys))]
-		values := make([]string, 0, len(chunk))
-		args := make([]any, 0, 6*len(chunk))
-		for _, k := range chunk {
-			c := d.counts[k]
-			values = append(values, "(?, ?, ?, ?, ?, ?)")
-			args = append(args, k.libraryID, k.level, k.root, k.field, c.n, c.textN)
-		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO plugin_item_field_presence(library_id, level, is_root, field, n, text_n)
-VALUES `+strings.Join(values, ",")+`
+	if len(keys) == 0 {
+		return nil
+	}
+	var rows [][]any
+	for _, k := range keys {
+		n := d.counts[k]
+		rows = append(rows, []any{k.libraryID, k.level, k.root, k.field, n.n, n.textN})
+	}
+	const columns = "library_id,level,is_root,field,n,text_n"
+	page, payload, err := tallyRepairPage(d.isPG, columns, []string{"BIGINT", "", "INTEGER", "", "BIGINT", "BIGINT"}, rows)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, page+`
+INSERT INTO plugin_item_field_presence(`+columns+`)
+SELECT `+columns+` FROM page WHERE 1=1 ORDER BY library_id,field,level,is_root
 ON CONFLICT(library_id, field, level, is_root) DO UPDATE SET
 	n = plugin_item_field_presence.n + excluded.n,
-	text_n = plugin_item_field_presence.text_n + excluded.text_n`, args...); err != nil {
-			return err
-		}
-	}
-	return nil
+	text_n = plugin_item_field_presence.text_n + excluded.text_n`, payload)
+	return err
 }
 
 func lockFieldPresence(ctx context.Context, tx *sql.Tx, isPG bool, lib core.LibraryID) error {
@@ -212,7 +213,7 @@ func (s *Service) probeBrowsePresence(ctx context.Context, q BrowseQuery, parent
 			tally.emptyMatchFirst[key] = true
 		}
 		if complete && len(keys) == 1 && q.Policy.Passive() && q.TabPolicy.Passive() && !q.Hidden &&
-			q.PersonID <= 0 && q.Watched == nil && q.MaxContentRating == "" && len(q.ExcludeKeys) == 0 &&
+			q.PersonID <= 0 && q.Watched == nil && q.MaxContentRating == "" && len(q.ExcludeKeys) == 0 && q.ProjectedVisibility == "" &&
 			!hasActiveExcludeQuery(q.ExcludeQuery) && !hasActiveFacets(q.Facets) && !hasActiveFacets(q.AllFacets) &&
 			!hasActiveFacets(q.ExcludeFacets) && !hasActiveAnyGroups(q.AnyGroups) {
 			tally.totalExact, tally.total = true, int(matches)

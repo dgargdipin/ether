@@ -22,12 +22,19 @@ type releaseSummaryPage struct {
 // WithReleaseSummaryPage joins current release evidence and source
 // exceptions once before the caller shapes a list of items.
 func (h *Host) WithReleaseSummaryPage(ctx context.Context, titles []Title, now time.Time) context.Context {
+	prepared, _ := h.PrepareReleaseSummaryPage(ctx, titles, now)
+	return prepared
+}
+
+// PrepareReleaseSummaryPage allows read paths with a fixed statement budget
+// to surface a batch failure instead of retrying individual titles.
+func (h *Host) PrepareReleaseSummaryPage(ctx context.Context, titles []Title, now time.Time) (context.Context, error) {
 	if h.AwaitingDigitalReleases == nil || len(titles) == 0 {
-		return ctx
+		return ctx, nil
 	}
 	awaiting, err := h.AwaitingDigitalReleases(ctx, titles)
 	if err != nil {
-		return ctx
+		return ctx, err
 	}
 	page := releaseSummaryPage{awaiting: awaiting, bypass: make(map[RatingKey]bool)}
 	if h.Experience != nil {
@@ -49,18 +56,18 @@ func (h *Host) WithReleaseSummaryPage(ctx context.Context, titles []Title, now t
 				ArrLibraryDownloadedMany(context.Context, []RatingKey) (map[RatingKey]bool, error)
 			})
 			if !ok {
-				return ctx
+				return ctx, core.ErrNotAvailable
 			}
 			downloaded, err := batch.ArrLibraryDownloadedMany(ctx, keys)
 			if err != nil {
-				return ctx
+				return ctx, err
 			}
 			for key := range downloaded {
 				page.bypass[key] = true
 			}
 		}
 	}
-	return context.WithValue(ctx, releaseSummaryPageKey{}, page)
+	return context.WithValue(ctx, releaseSummaryPageKey{}, page), nil
 }
 
 // FutureRelease reports the date used for playback admission, honoring sources
@@ -101,6 +108,8 @@ func (h *Host) ReleaseSummary(ctx context.Context, t Title, now time.Time, langu
 	var line string
 	if !future.IsZero() {
 		line = fmt.Sprintf(unreleasedText[locale].coming, releaseDateText(future, locale))
+	} else if t.AwaitingEpisodeRelease {
+		line = unreleasedText[locale].unconfirmed
 	} else if h.awaitingDigitalRelease(ctx, t) && !h.releaseDateBypass(ctx, t) {
 		if t.HomeReleased.After(now) {
 			line = fmt.Sprintf(unreleasedText[locale].expected, releaseDateText(t.HomeReleased, locale)) + " · " + unreleasedText[locale].unconfirmed

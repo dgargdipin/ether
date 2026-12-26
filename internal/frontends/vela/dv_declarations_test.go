@@ -175,7 +175,7 @@ func (h *dvHarness) playCaps(t *testing.T, sent object) frontend.ClientCaps {
 type dvDecider struct{ core.Transcoder }
 
 func (dvDecider) Decide(i core.MediaInfo, c core.ClientCaps, o core.DecideOptions) core.Decision {
-	return frontend.DecideTranscode(i, c, o, frontend.TranscodePolicy{})
+	return frontend.DecideTranscode(i, c, o, frontend.TranscodePolicy{DolbyVisionConversion: true})
 }
 
 func (dvDecider) HWAccel() core.HWAccel { return core.HWAccel{} }
@@ -183,14 +183,15 @@ func (dvDecider) HWAccel() core.HWAccel { return core.HWAccel{} }
 // dvBrokerPlayback prepares an on-demand source with the given media.
 type dvBrokerPlayback struct {
 	*mvBrokerPlaybackFake
-	info core.MediaInfo
+	info    core.MediaInfo
+	release core.Release
 }
 
 func (p dvBrokerPlayback) Prepare(ctx context.Context, u *core.User, key core.RatingKey, c core.ClientCaps) (*core.PlaySession, error) {
 	ps, err := p.mvBrokerPlaybackFake.Prepare(ctx, u, key, c)
 	if ps != nil {
 		ps.Info = p.info
-		ps.Resolution = &core.Resolution{Release: core.Release{ID: "usenet:dv"}, HealthVerified: true}
+		ps.Resolution = &core.Resolution{Release: p.release, HealthVerified: true}
 		ps.Source = dvRevisionSource{}
 	}
 	return ps, err
@@ -215,13 +216,23 @@ func (dvRevisionSource) SourceRevision() string { return "dv-revision" }
 // session broker, which applies its own capability steps before the decision.
 func brokerPlan(t *testing.T, req frontend.PlanRequest, info core.MediaInfo) frontend.PlayPlan {
 	t.Helper()
+	return brokerPlanForRelease(t, req, info, core.Release{ID: "usenet:dv"})
+}
+
+func brokerPlanForRelease(t *testing.T, req frontend.PlanRequest, info core.MediaInfo, release core.Release) frontend.PlayPlan {
+	t.Helper()
+	return brokerPlanWithPlayback(t, req, dvBrokerPlayback{mvBrokerPlaybackFake: &mvBrokerPlaybackFake{}, info: info, release: release})
+}
+
+func brokerPlanWithPlayback(t *testing.T, req frontend.PlanRequest, playback core.Playback) frontend.PlayPlan {
+	t.Helper()
 	ctx := context.Background()
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
 	events := sessions.NewEventBus(nil, active)
 	t.Cleanup(events.Close)
 	broker, err := sessions.NewBroker(sessions.BrokerDeps{
 		Events:       events,
-		Playback:     dvBrokerPlayback{&mvBrokerPlaybackFake{}, info},
+		Playback:     playback,
 		Transcoder:   dvDecider{},
 		Progress:     mvBrokerProgressFake{},
 		ActiveViewer: active,
@@ -244,8 +255,9 @@ func brokerPlan(t *testing.T, req frontend.PlanRequest, info core.MediaInfo) fro
 }
 
 // dvPlan is the broker's plan for one source as "direct", "copy" (Dolby
-// Vision kept), "base" (HDR10 base copied without Dolby Vision) or
-// "convert", plus whether the HLS master signals Dolby Vision.
+// Vision kept), "base" (HDR10 base copied without Dolby Vision),
+// "8.1" (profile 7 converted) or "convert" (video encoded), plus whether
+// the HLS master signals Dolby Vision.
 func (h *dvHarness) dvPlan(t *testing.T, sent object, variant string) (string, bool, core.Decision) {
 	t.Helper()
 	h.playCaps(t, sent)
@@ -256,6 +268,8 @@ func (h *dvHarness) dvPlan(t *testing.T, sent object, variant string) (string, b
 	switch {
 	case d.Kind == core.DecisionDirectPlay:
 		return "direct", signalled, d
+	case d.ConvertDolbyVision:
+		return "8.1", signalled, d
 	case d.VideoCopy && d.StripDolbyVision:
 		return "base", signalled, d
 	case d.VideoCopy:
@@ -335,7 +349,7 @@ func TestVelaAndroidTVDeclaredDV7Original(t *testing.T) {
 	}{
 		{name: "native decoder", profiles: []string{"5", "7", "8.1", "8.4"}, original: true, want: "direct"},
 		{name: "local conversion", profiles: []string{"7", "8.1", "8.4"}, original: true, want: "direct"},
-		{name: "8.1 only", profiles: []string{"8.1"}, original: true, want: "base"},
+		{name: "8.1 only", profiles: []string{"8.1"}, original: true, want: "8.1"},
 		{name: "omitted", original: true, want: "base"},
 		{name: "empty", profiles: []string{}, original: true, want: "base"},
 		{name: "owner off", profiles: []string{"7"}, override: &core.ClientCapabilityOverride{DolbyVision: &off}, original: true, want: "base"},
@@ -343,6 +357,8 @@ func TestVelaAndroidTVDeclaredDV7Original(t *testing.T) {
 		{name: "owner forces 7", override: &core.ClientCapabilityOverride{DolbyVisionProfiles: []int{7}}, original: true, want: "direct"},
 		{name: "registry takes precedence", device: "SHIELD Android TV", profiles: []string{"7"}, original: true, want: "base"},
 		{name: "phone", platform: "android", device: "Pixel", profiles: []string{"7"}, original: true, want: "base"},
+		{name: "Shield conversion", device: "SHIELD Android TV", profiles: []string{"7", "8.1"}, original: true, want: "8.1"},
+		{name: "phone conversion", platform: "android", device: "Pixel", profiles: []string{"7", "8.1"}, original: true, want: "8.1"},
 		{name: "remux", profiles: []string{"7"}, want: "base"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -367,8 +383,64 @@ func TestVelaAndroidTVDeclaredDV7Original(t *testing.T) {
 				h.overrides = []core.ClientCapabilityOverride{override}
 			}
 			got, signalled, d := h.dvPlan(t, velaClientOn(platform, device, []string{"hdr10", "dv"}, extra), "7.6")
-			if got != tc.want || (got == "direct" && (d.Reason != "original_runtime" || d.StripDolbyVision)) || (got == "base" && signalled) {
+			if got != tc.want || (got == "direct" && (d.Reason != "original_runtime" || d.StripDolbyVision)) ||
+				(got == "base" && signalled) || (got == "8.1" && !signalled) {
 				t.Fatalf("got %s (%s), Dolby Vision signalled %v; want %s", got, d.Reason, signalled, tc.want)
+			}
+		})
+	}
+}
+
+func TestVelaAppleDV7TrueHD(t *testing.T) {
+	dv := []string{"hdr10", "dv"}
+	both := []string{"7", "8.1"}
+	original := object{"version": 1, "range": true, "demuxContainers": []string{"mkv"}, "videoDecoders": []string{"hevc"}, "audioDecoders": []string{"truehd"}}
+	off := false
+	for _, tc := range []struct {
+		name     string
+		hdr      []string
+		profiles []string
+		runtime  object
+		override *core.ClientCapabilityOverride
+		want     string
+	}{
+		{"local conversion", dv, both, original, nil, "original"},
+		{"8.1 only", dv, []string{"8.1"}, original, nil, "8.1"},
+		{"missing runtime", dv, both, nil, nil, "8.1"},
+		{"no runtime or 8.1", dv, []string{"7"}, nil, nil, "base"},
+		{"owner off", dv, both, original, &core.ClientCapabilityOverride{DolbyVision: &off}, "base"},
+		{"owner excludes 7", dv, both, original, &core.ClientCapabilityOverride{DolbyVisionProfiles: []int{8}}, "base"},
+		{"owner allows 7", dv, both, original, &core.ClientCapabilityOverride{DolbyVisionProfiles: []int{7}}, "original"},
+		{"HDR10 display", []string{"hdr10"}, both, original, nil, "base"},
+		{"empty declaration", dv, []string{}, original, nil, "base"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDVHarness()
+			if tc.override != nil {
+				override := *tc.override
+				override.Force, override.Product, override.ProductExact = true, "Vela", true
+				h.overrides = []core.ClientCapabilityOverride{override}
+			}
+			extra := map[string]any{"dolbyVisionProfiles": tc.profiles}
+			if tc.runtime != nil {
+				extra["originalPlayback"] = tc.runtime
+			}
+			h.playCaps(t, dvClient(tc.hdr, extra))
+			info := dvSource("7.6")
+			info.Streams[1].Codec, info.Streams[1].Channels = "truehd", 8
+			plan := brokerPlan(t, h.plans[0], info)
+			d := plan.Decision
+			switch tc.want {
+			case "original":
+				if d.Kind != core.DecisionDirectPlay || d.Reason != "original_runtime" ||
+					!d.AudioCopy || d.AudioCodec != "truehd" || d.ConvertDolbyVision || d.StripDolbyVision {
+					t.Errorf("want original with TrueHD, got %s (%s), audio %s, DV conversion %v", d.Kind, d.Reason, d.AudioCodec, d.ConvertDolbyVision)
+				}
+			case "8.1", "base":
+				if !plan.HLS || !d.VideoCopy || d.AudioCopy || d.AudioCodec == "truehd" ||
+					d.ConvertDolbyVision != (tc.want == "8.1") || d.StripDolbyVision != (tc.want == "base") {
+					t.Errorf("want HLS with %s and converted audio, got %s (%s), audio %s, convert %v, strip %v", tc.want, d.Kind, d.Reason, d.AudioCodec, d.ConvertDolbyVision, d.StripDolbyVision)
+				}
 			}
 		})
 	}

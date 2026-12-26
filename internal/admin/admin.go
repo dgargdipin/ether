@@ -148,9 +148,12 @@ type IndexerTestReport struct {
 }
 
 type Deps struct {
-	ConsoleStream      *StreamHub
-	SignInPlugins      func(context.Context) ([]SignInChoice, error)
-	SQLiteHealth       func() *store.SQLiteHealth
+	ConsoleStream *StreamHub
+	SignInPlugins func(context.Context) ([]SignInChoice, error)
+	SQLiteHealth  func() *store.SQLiteHealth
+	// ReadyCheck reports whether this node is ready to accept new traffic.
+	// Optional; nil reports ready.
+	ReadyCheck         func(context.Context) (bool, string)
 	ProxyAuth          *ProxyAuth
 	SetupCode          *SetupCode
 	ViewerCatalogRules ViewerCatalogRules
@@ -159,6 +162,7 @@ type Deps struct {
 	UploadVelaWordmark func(context.Context, io.Reader) (VelaWordmark, error)
 	UploadVelaIcon     func(context.Context, io.Reader) (VelaAppIcon, error)
 	Frontends          FrontendAdmin
+	PeerWebPlayers     func(context.Context) map[string]string
 	FrontendAPIKeys    FrontendAPIKeys
 	FavoritesMirror    FavoritesMirror
 	ViewerReports      ViewerReports
@@ -193,7 +197,11 @@ type Deps struct {
 	Invites                *identity.Invite
 	RefreshViewers         func(context.Context) error
 	OwnerConfigured        func(context.Context) bool
+	SeedInitialHome        func(context.Context) error
 	LocalOwnerConfigured   func(context.Context) bool
+	// OwnMedia reports what the server plays without any account: folders of
+	// the owner's and Live TV channels.
+	OwnMedia func(context.Context) OwnMedia
 	// Lifecycle backs pause, resume, sign-out, remove and merge for a
 	// viewer (satisfied by *auth.Service). Nil answers those routes 503.
 	Lifecycle        ViewerLifecycle
@@ -268,6 +276,8 @@ type Deps struct {
 	IsOwnerToken func(ctx context.Context, token string) bool
 	// ResolveOwnerToken is the identity-aware form used by the console.
 	ResolveOwnerToken func(ctx context.Context, token string) (*core.User, error)
+	// ResolveHistoryOwnerToken admits existing credentials without database writes.
+	ResolveHistoryOwnerToken func(ctx context.Context, token string) (*core.User, error)
 
 	// Sessions backs console sign-in and sign-out.
 	Sessions Sessions
@@ -288,6 +298,8 @@ type Deps struct {
 	TestOpenSubtitles func(ctx context.Context, cfg config.OpenSubtitles) error
 	TestSubDL         func(ctx context.Context, cfg config.SubDL) error
 	TestSubSource     func(ctx context.Context, cfg config.SubSource) error
+	TestNapisy24      func(ctx context.Context) error
+	TestNapiProjekt   func(ctx context.Context) error
 	LLMHealth         *llm.HealthTracker
 	TestLLM           func(ctx context.Context, cfg config.LLM) error
 	// LLMModels lists the models the provider in cfg offers.
@@ -329,7 +341,9 @@ type Deps struct {
 	// "widget" entry, when provided, backs GET /ether/api/status.
 	ExtraStatus map[string]StatusFunc
 
-	// DatabaseCheck runs an owner-requested integrity check. Optional for offline consoles.
+	// DatabaseCheck starts an owner-requested integrity check in the
+	// background, or joins the one that runs, and returns the database status
+	// at once. Optional for offline consoles.
 	DatabaseCheck StatusFuncE
 	// DatabaseCompactStatus reports what compacting the database would take
 	// and any compaction running; DatabaseCompact starts one. Both optional.
@@ -348,6 +362,8 @@ type Deps struct {
 	// imported or inactive viewers. It must never be used for authentication.
 	// Nil preserves the active-user fallback for smaller integrations.
 	ViewerDirectory func(context.Context) ([]ViewerRecord, error)
+	// ViewerRecordByID reads one stored identity under the same owner scope.
+	ViewerRecordByID func(int64) (ViewerRecord, error)
 
 	// TestTimeout bounds each wizard test call (default 20s).
 	TestTimeout time.Duration
@@ -384,6 +400,7 @@ type Deps struct {
 	// PluginTitleDetail resolves plugin-library rating keys for
 	// GET /api/catalog/title/{key}. Optional; nil answers plugin keys 404.
 	PluginTitleDetail func(context.Context, core.RatingKey) (*core.Title, error)
+	PluginArtwork     func(context.Context, string, string) ([]byte, string, error)
 	// TitleSchedules backs the catalogue drawer's episode and release tabs;
 	// nil disables them.
 	TitleSchedules      TitleSchedules
@@ -395,6 +412,7 @@ type Deps struct {
 	// Images backs the TMDB image proxy at /api/image.
 	Images        ImageProxy
 	CatalogPoster func(context.Context, core.RatingKey, int) ([]byte, string, error)
+	MediUX        MediUXService
 	// OwnerArtwork manages uploads independently of the catalog.
 	OwnerArtwork interface {
 		OwnerStatus() (int, time.Time, bool, error)
@@ -453,7 +471,7 @@ type Handler struct {
 	log            *slog.Logger
 	logs           *LogBuffer
 	mux            *route.Mux
-	openAPI        []byte
+	openAPI        map[string][]byte
 	version        string
 	ui             fs.FS
 	scriptCSP      string
@@ -503,10 +521,19 @@ func NewHandler(deps Deps) *Handler {
 
 // Routes returns the owner API and any enumerable mounted extension routes.
 func (h *Handler) Routes() []route.Route {
-	routes := h.mux.Routes()
+	return h.registeredRoutes(route.Registered)
+}
+
+// RoutesWithImplicitHEAD includes the HEAD methods supplied by ServeMux.
+func (h *Handler) RoutesWithImplicitHEAD() []route.Route {
+	return h.registeredRoutes(route.RegisteredWithImplicitHEAD)
+}
+
+func (h *Handler) registeredRoutes(register func(http.Handler) ([]route.Route, bool)) []route.Route {
+	routes, _ := register(h.mux)
 	for _, extensions := range []map[string]http.Handler{h.deps.Extensions, h.deps.PublicExtensions} {
 		for name, handler := range extensions {
-			registered, ok := route.Registered(handler)
+			registered, ok := register(handler)
 			if !ok {
 				continue
 			}
@@ -643,6 +670,7 @@ func (h *Handler) routes() *route.Mux {
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
 	mux.HandleFunc("GET /api/health", h.handleHealth)
+	mux.HandleFunc("GET /api/ready", h.handleReady)
 	mux.HandleFunc("POST /api/auth/local", h.handleLocalOwnerLogin)
 	if h.deps.OwnerReset != nil {
 		mux.HandleFunc("POST /api/auth/owner-reset/{action}", h.handleOwnerReset)
@@ -715,6 +743,8 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/viewers/{id}/favorite-episode-alert", h.ownerFavoriteEpisodeAlert)
 	api("GET /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
 	api("POST /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
+	api("GET /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
+	api("PUT /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
 	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)
@@ -738,7 +768,7 @@ func (h *Handler) routes() *route.Mux {
 
 	api("GET /api/config", h.handleGetConfig)
 	api("GET /api/config/defaults", h.handleGetConfigDefaults)
-	api("GET /api/openapi.json", h.handleOpenAPI)
+	api("GET "+ownerAPISpecPath, h.handleOpenAPI)
 	api("PUT /api/config", h.handlePutConfig)
 	api("GET /api/config/{section}", h.handleGetSection)
 	api("PUT /api/config/{section}", h.handlePutSection)
@@ -769,9 +799,12 @@ func (h *Handler) routes() *route.Mux {
 		{"debrid", h.handleTestDebrid},
 		{"tmdb", h.handleTestTMDB},
 		{"tvdb", h.handleTestTVDB},
+		{"fanart", h.handleTestFanart},
 		{"opensubtitles", h.handleTestOpenSubtitles},
 		{"subdl", h.handleTestSubDL},
 		{"subsource", h.handleTestSubSource},
+		{"napisy24", h.handleTestNapisy24},
+		{"napiprojekt", h.handleTestNapiProjekt},
 		{"llm", h.handleTestLLM},
 		{"trakt", h.handleTestTrakt},
 		{"introdb", h.handleTestIntroDB},
@@ -829,6 +862,7 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/problems", h.problems)
 	api("GET /api/problems/summary", h.problems)
 	api("GET /api/problems/{id}", h.problems)
+	api("POST /api/problems/resolve-all", withAuditOperation(auditlog.ConsoleMutation, h.problems))
 	api("GET /api/problems/{id}/bundle", h.problems)
 	api("POST /api/problems/{id}/resolve", withAuditOperation(auditlog.ConsoleMutation, h.problems))
 	api("POST /api/problems/{id}/reopen", h.problems)
@@ -901,7 +935,10 @@ func (h *Handler) routes() *route.Mux {
 		writeError(w, http.StatusNotFound, "not_found", "no such API endpoint")
 	}))
 	mux.HandleFunc("/", h.handleSPA)
-	h.openAPI = buildOpenAPI(h.version, ownerRoutes)
+	h.openAPI = map[string][]byte{}
+	for _, scope := range []string{"", identity.ScopeRead, identity.ScopeFull} {
+		h.openAPI[scope] = buildOpenAPI(h.version, ownerRoutes, scope)
+	}
 	return mux
 }
 

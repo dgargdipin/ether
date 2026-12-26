@@ -46,7 +46,7 @@ func TestConfiguredVersionSlotResume(t *testing.T) {
 		t.Fatalf("slot pick: %+v %v", picked, err)
 	}
 	h.m.mu.Lock()
-	stale := h.m.preferenceStaleLocked(movieKey, selector, h.m.now())
+	stale := h.m.preferenceStaleLocked(t.Context(), movieKey, selector, h.m.now())
 	h.m.mu.Unlock()
 	if stale {
 		t.Fatal("logical success marked unavailable")
@@ -66,7 +66,7 @@ func TestConfiguredVersionSlotResume(t *testing.T) {
 		t.Fatalf("unavailable slot fallback: %+v %v", fallback, err)
 	}
 	h.m.mu.Lock()
-	slotStale := h.m.preferenceStaleLocked(movieKey, missingSlot, h.m.now())
+	slotStale := h.m.preferenceStaleLocked(t.Context(), movieKey, missingSlot, h.m.now())
 	h.m.mu.Unlock()
 	if slotStale {
 		t.Fatal("menu slot must not be latched into stale-pick cooldown")
@@ -80,7 +80,7 @@ func TestConfiguredVersionSlotResume(t *testing.T) {
 		t.Fatalf("exact missing fallback: %+v %v", exactFallback, err)
 	}
 	h.m.mu.Lock()
-	exactStale := h.m.preferenceStaleLocked(movieKey, "missing", h.m.now())
+	exactStale := h.m.preferenceStaleLocked(t.Context(), movieKey, "missing", h.m.now())
 	h.m.mu.Unlock()
 	if !exactStale {
 		t.Fatal("exact missing release did not retain per-release fallback cooldown")
@@ -256,9 +256,9 @@ func TestPickedSlotStaleMemoryKeyedPerReleaseAndStepDownPreservesAuto(t *testing
 	if got, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, slot1080); err == nil || got != nil {
 		t.Fatalf("dead 1080p slot without lower copy = %+v, %v; want error (never 4K Auto)", got, err)
 	}
-	hd1Stale := h.m.isReleaseStale(movieKey, "HD1")
+	hd1Stale := h.m.isReleaseStale(t.Context(), movieKey, "HD1")
 	h.m.mu.Lock()
-	slotStale := h.m.preferenceStaleLocked(movieKey, slot1080, h.m.now())
+	slotStale := h.m.preferenceStaleLocked(t.Context(), movieKey, slot1080, h.m.now())
 	h.m.mu.Unlock()
 	if !hd1Stale || slotStale {
 		t.Fatalf("stale state: hd1=%v slot=%v; want hd1=true slot=false", hd1Stale, slotStale)
@@ -295,7 +295,7 @@ func TestPickedSlotStaleMemoryKeyedPerReleaseAndStepDownPreservesAuto(t *testing
 	if err != nil || stepped.Resolution.Release.ID != "SD1" || stepped.Resolution.QualityFallback == "" {
 		t.Fatalf("step-down pick = %+v, %v; want SD1 with QualityFallback", stepped, err)
 	}
-	if !h.m.isReleaseStale(movieKey, "HD2") {
+	if !h.m.isReleaseStale(t.Context(), movieKey, "HD2") {
 		t.Fatal("broken resumed 1080p release HD2 was not recorded as stale")
 	}
 	reused, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, slot1080)

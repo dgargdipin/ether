@@ -74,7 +74,7 @@ func newVirtualService(t *testing.T, v *virtualLibrary) *Service {
 func readDeepPage(s *Service, offset int) (core.Page, error) {
 	lib := core.Library{ID: 7, Source: core.LibraryPlugin}
 	q := frontend.ItemQuery{Level: "album", Limit: 20, Offset: offset}
-	return s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, q, nil)
+	return s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, q)
 }
 
 // A frontend that does not retry a spent budget keeps the unbounded walk:
@@ -84,7 +84,7 @@ func TestDeepPageUnboundedWithoutRetryingFrontend(t *testing.T) {
 	v := &virtualLibrary{size: 30_000, rev: 1, decline: true}
 	s := newVirtualService(t, v)
 	lib := core.Library{ID: 7, Source: core.LibraryPlugin}
-	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 20, Offset: offset}, nil)
+	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 20, Offset: offset})
 	if err != nil {
 		t.Fatalf("err = %v, want the page in one request", err)
 	}
@@ -144,7 +144,7 @@ func TestDeepPageContextCancelStillReturnsContextError(t *testing.T) {
 		return ctx.Err()
 	}
 	lib := core.Library{ID: 7, Source: core.LibraryPlugin}
-	_, err := s.readPluginLibraryItems(ctx, &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 20, Offset: 12_000}, nil)
+	_, err := s.readPluginLibraryItems(ctx, &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 20, Offset: 12_000})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}

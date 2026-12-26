@@ -354,6 +354,7 @@ func (r *Runner) loadHistoryTraces(ctx context.Context, limit int) ([]historyRow
 	rows, err := r.deps.DB.QueryContext(ctx,
 		`SELECT id, resolved_at, rating_key, title_name, profile, release_id, release_name, pinned, trace
 		 FROM resolver_history
+		 WHERE background=0
 		 ORDER BY resolved_at DESC, id DESC
 		 LIMIT ?`, limit)
 	if err != nil {

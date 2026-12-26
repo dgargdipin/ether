@@ -169,8 +169,13 @@ function KidSettings({
     };
   }, [token, kidId]);
 
-  if (error) return <p className="px-1 text-sm text-danger">{error}</p>;
-  if (!reply || !draft) return <p role="status">{t("Loading…")}</p>;
+  if (error) return <p className="px-5 py-4 text-sm text-danger">{error}</p>;
+  if (!reply || !draft)
+    return (
+      <p role="status" className="px-5 py-4 text-sm text-fg-muted">
+        {t("Loading…")}
+      </p>
+    );
   const saved = toDraft(reply);
   const edits = changes(saved, draft);
   const dirty = Object.keys(edits).length > 0;
@@ -196,7 +201,7 @@ function KidSettings({
         description={dirty ? t("Save or discard your changes first.") : undefined}
         control={
           <Select
-            className="w-36"
+            className="w-full sm:w-36"
             aria-label={t("Age group")}
             value={draft.kidsAge}
             disabled={dirty || saving}
@@ -211,11 +216,13 @@ function KidSettings({
         }
       />
       <SettingsRow
+        stacked
         title={t("Content rating limit")}
         description={t("From G up to PG-13. Only the server owner can allow more.")}
         control={
           <Select
-            className="w-60"
+            className="w-full"
+            triggerClassName="h-auto min-h-10 py-2 [&>span]:whitespace-normal [&>span]:overflow-visible [&>span]:text-clip"
             aria-label={t("Content rating limit")}
             value={draft.maxContentRating}
             onChange={(e) => patch({ maxContentRating: e.currentTarget.value })}
@@ -318,60 +325,66 @@ function KidCard({
     }
   };
   return (
-    <div className="space-y-3 px-5 py-4" data-kid={kid.id}>
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-sm font-semibold text-fg">{kid.name}</h3>
-        {age ? <Badge variant="info">{age}</Badge> : null}
-      </div>
-      <div className="space-y-1 text-sm">
-        {watch ? <WatchUsage watch={watch} /> : null}
-        {watch?.episodesInARow ? (
-          <p className="text-fg-muted">
-            {watch.inARowReached && watch.breakUntil
-              ? t("Episodes in a row reached. Break until {time}.", {
-                  time: clockOf(watch.breakUntil),
-                })
-              : t("{count} of {limit} episodes in a row.", {
-                  count: watch.sittingItems,
-                  limit: watch.episodesInARow,
-                })}
-          </p>
-        ) : null}
-        {kid.playing.length ? (
-          <ul className="space-y-0.5">
-            {kid.playing.map((s, i) => (
-              <li key={i}>
-                {t("Watching now: {title}", { title: s.title || s.app || "?" })}
-                {s.state === "paused" ? (
-                  <span className="text-fg-muted"> · {t("Paused")}</span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-fg-muted">{t("Not watching anything right now.")}</p>
-        )}
-      </div>
-      <div className="flex flex-wrap gap-2">
-        {watch?.limited ? (
-          <BonusMenu label={t("Add time")} busy={busy} onBonus={(m) => void bonus(m)} />
-        ) : null}
-        {canStopWithMessage && (
-          <Button size="sm" variant="outline" onClick={() => setMessaging(true)}>
-            <MessageSquare size={13} />
-            {canMessage ? t("Send message") : t("Stop with this message")}
+    <div data-kid={kid.id}>
+      <div className="space-y-3 px-5 py-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold text-fg">{kid.name}</h3>
+          {age ? <Badge variant="info">{age}</Badge> : null}
+        </div>
+        <div className="space-y-1 text-sm">
+          {watch ? <WatchUsage watch={watch} /> : null}
+          {watch?.episodesInARow ? (
+            <p className="text-fg-muted">
+              {watch.inARowReached && watch.breakUntil
+                ? t("Episodes in a row reached. Break until {time}.", {
+                    time: clockOf(watch.breakUntil),
+                  })
+                : t("{count} of {limit} episodes in a row.", {
+                    count: watch.sittingItems,
+                    limit: watch.episodesInARow,
+                  })}
+            </p>
+          ) : null}
+          {kid.playing.length ? (
+            <ul className="space-y-0.5">
+              {kid.playing.map((s, i) => (
+                <li key={i}>
+                  {t("Watching now: {title}", { title: s.title || s.app || "?" })}
+                  {s.state === "paused" ? (
+                    <span className="text-fg-muted"> · {t("Paused")}</span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-fg-muted">{t("Not watching anything right now.")}</p>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {watch?.limited ? (
+            <BonusMenu label={t("Add time")} busy={busy} onBonus={(m) => void bonus(m)} />
+          ) : null}
+          {canStopWithMessage && (
+            <Button size="sm" variant="outline" onClick={() => setMessaging(true)}>
+              <MessageSquare size={13} />
+              {canMessage ? t("Send message") : t("Stop with this message")}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="outline"
+            aria-expanded={editing}
+            onClick={() => setEditing((e) => !e)}
+          >
+            {editing ? t("Hide settings") : t("Change settings")}
           </Button>
-        )}
-        <Button
-          size="sm"
-          variant="outline"
-          aria-expanded={editing}
-          onClick={() => setEditing((e) => !e)}
-        >
-          {editing ? t("Hide settings") : t("Change settings")}
-        </Button>
+        </div>
       </div>
-      {editing ? <KidSettings token={token} kidId={kid.id} onSaved={reload} /> : null}
+      {editing ? (
+        <div className="border-t border-border">
+          <KidSettings token={token} kidId={kid.id} onSaved={reload} />
+        </div>
+      ) : null}
       <PlayerMessageDrawer
         open={messaging}
         viewer={kid.name}

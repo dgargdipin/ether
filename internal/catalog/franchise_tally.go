@@ -1,9 +1,12 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -168,15 +171,18 @@ CREATE TRIGGER catalog_franchises_collection_name_trg AFTER INSERT OR UPDATE OF 
 	store.RegisterRestore("catalog_franchises", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			if store.RestoreDialect(ctx) == store.Postgres {
-				return store.RebuildPostgresRestoreTables(ctx, tx, tables,
-					"TRUNCATE "+strings.Join(tables, ","), franchiseBackfill, franchiseCountsBackfill)
+				if err := store.RebuildPostgresRestoreTables(ctx, tx, tables,
+					"TRUNCATE "+strings.Join(tables, ","), franchiseBackfill, franchiseCountsBackfill); err != nil {
+					return err
+				}
+				return rebuildFranchiseKnown(ctx, tx, true)
 			}
-			return rebuildFranchiseTally(ctx, tx, false)
+			return rebuildFranchiseTally(ctx, tx, false, false)
 		}, nil
 	}, tables...)
 }
 
-func rebuildFranchiseTally(ctx context.Context, db execer, rebuildFTS bool) error {
+func rebuildFranchiseTally(ctx context.Context, db execer, rebuildFTS, pg bool) error {
 	for _, q := range []string{
 		`DELETE FROM catalog_franchises`,
 		`DELETE FROM catalog_franchise_counts_delta`,
@@ -195,7 +201,7 @@ func rebuildFranchiseTally(ctx context.Context, db execer, rebuildFTS bool) erro
 			return err
 		}
 	}
-	return nil
+	return rebuildFranchiseKnown(ctx, db, pg)
 }
 
 // FranchiseTotal returns the number of franchises with at least two browsable
@@ -428,10 +434,10 @@ func (c *Catalog) HasActiveViewerRules(viewerID int64) bool {
 // non-adult movie that is visible under f (matching Catalog.Browse's viewer
 // rules, digital release mode, safety, rating caps, availability gates and
 // library scope, excluding unreleased upcoming titles).
-func (c *Catalog) franchiseMemberWhere(f core.Filter) (string, []any, error) {
+func (c *Catalog) franchiseMemberWhere(ctx context.Context, f core.Filter) (string, []any, error) {
 	f.Type = core.TypeMovie
 	f.LocalOnly = true
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return "", nil, err
 	}
@@ -451,41 +457,30 @@ func (c *Catalog) FranchiseVisibleCounts(ctx context.Context, f core.Filter, col
 	if len(collectionIDs) == 0 {
 		return nil, nil
 	}
-	where, baseArgs, err := c.franchiseMemberWhere(f)
+	where, baseArgs, err := c.franchiseMemberWhere(ctx, f)
 	if err != nil {
 		return nil, err
 	}
+	encoded, _ := json.Marshal(collectionIDs)
+	query := `WITH requested(id) AS (` + jsonIntegerRows(c.db) + `)
+		SELECT r.id,(SELECT COUNT(*) FROM catalog_titles t` + c.indexedBy("catalog_franchise_member_order") + `
+			WHERE t.collection_id>0 AND t.collection_id=r.id AND ` + where + `) FROM requested r`
+	rows, err := c.db.QueryContext(ctx, query, append([]any{string(encoded)}, baseArgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	out := make(map[int]int, len(collectionIDs))
-	for part := range store.Chunks(collectionIDs, 400) {
-		args := make([]any, 0, len(part)+len(baseArgs))
-		for _, id := range part {
-			args = append(args, id)
-		}
-		args = append(args, baseArgs...)
-		rows, err := c.db.QueryContext(ctx, `SELECT t.collection_id, COUNT(*)
-			FROM catalog_titles AS t
-			WHERE t.collection_id IN (`+placeholders(len(part))+`) AND `+where+`
-			GROUP BY t.collection_id`, args...)
-		if err != nil {
+	for rows.Next() {
+		var id, n int
+		if err := rows.Scan(&id, &n); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var id, n int
-			if err := rows.Scan(&id, &n); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if n > 0 {
-				out[id] = n
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
+		if n > 0 {
+			out[id] = n
 		}
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // FranchiseVisibleKeys returns the visible movie keys per collection_id for
@@ -495,39 +490,28 @@ func (c *Catalog) FranchiseVisibleKeys(ctx context.Context, f core.Filter, colle
 	if len(collectionIDs) == 0 {
 		return nil, nil
 	}
-	where, baseArgs, err := c.franchiseMemberWhere(f)
+	where, baseArgs, err := c.franchiseMemberWhere(ctx, f)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[int][]core.RatingKey, len(collectionIDs))
-	for part := range store.Chunks(collectionIDs, 400) {
-		args := make([]any, 0, len(part)+len(baseArgs))
-		for _, id := range part {
-			args = append(args, id)
-		}
-		args = append(args, baseArgs...)
-		rows, err := c.db.QueryContext(ctx, `SELECT t.collection_id, t.key
-			FROM catalog_titles AS t
-			WHERE t.collection_id IN (`+placeholders(len(part))+`) AND `+where, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id int
-			var key core.RatingKey
-			if err := rows.Scan(&id, &key); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[id] = append(out[id], key)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	encoded, _ := json.Marshal(collectionIDs)
+	query := `SELECT t.collection_id,t.key FROM catalog_titles t` + c.indexedBy("catalog_franchise_member_order") + `
+		WHERE t.collection_id>0 AND t.collection_id IN (` + jsonIntegerRows(c.db) + `) AND ` + where
+	rows, err := c.db.QueryContext(ctx, query, append([]any{string(encoded)}, baseArgs...)...)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer rows.Close()
+	out := make(map[int][]core.RatingKey, len(collectionIDs))
+	for rows.Next() {
+		var id int
+		var key core.RatingKey
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], key)
+	}
+	return out, rows.Err()
 }
 
 // smallFilterFranchiseCap bounds the direct grouped franchise query for
@@ -552,7 +536,7 @@ func (c *Catalog) FranchisesInSmallFilterAfter(ctx context.Context, f core.Filte
 	if offset < 0 {
 		offset = 0
 	}
-	where, baseArgs, err := c.franchiseMemberWhere(f)
+	where, baseArgs, err := c.franchiseMemberWhere(ctx, f)
 	if err != nil {
 		return nil, false, false, err
 	}
@@ -656,49 +640,36 @@ func (c *Catalog) FranchiseFallbackArt(ctx context.Context, f core.Filter, colle
 	if len(collectionIDs) == 0 {
 		return nil, nil
 	}
-	where, baseArgs, err := c.franchiseMemberWhere(f)
+	where, baseArgs, err := c.franchiseMemberWhere(ctx, f)
 	if err != nil {
 		return nil, err
 	}
+	encoded, _ := json.Marshal(collectionIDs)
+	art := func(column string) string {
+		return `COALESCE((SELECT t.` + column + ` FROM catalog_titles t` + c.indexedBy("catalog_franchise_member_order") + `
+			WHERE t.collection_id>0 AND t.collection_id=r.id AND t.` + column + `<>'' AND ` + where + `
+			ORDER BY t.released_ts,t.key LIMIT 1),'')`
+	}
+	query := `WITH requested(id) AS (` + jsonIntegerRows(c.db) + `) SELECT r.id,` + art("poster") + "," + art("backdrop") + ` FROM requested r`
+	args := append([]any{string(encoded)}, baseArgs...)
+	args = append(args, baseArgs...)
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	out := make(map[int][2]string, len(collectionIDs))
-	for part := range store.Chunks(collectionIDs, 400) {
-		args := make([]any, 0, len(part)+len(baseArgs))
-		for _, id := range part {
-			args = append(args, id)
-		}
-		args = append(args, baseArgs...)
-		rows, err := c.db.QueryContext(ctx, `SELECT t.collection_id, t.poster, t.backdrop
-			FROM catalog_titles AS t
-			WHERE t.collection_id IN (`+placeholders(len(part))+`)
-			  AND (t.poster<>'' OR t.backdrop<>'')
-			  AND `+where+`
-			ORDER BY t.collection_id ASC, t.released_ts ASC, t.key ASC`, args...)
-		if err != nil {
+	for rows.Next() {
+		var id int
+		var art [2]string
+		if err := rows.Scan(&id, &art[0], &art[1]); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var id int
-			var poster, backdrop string
-			if err := rows.Scan(&id, &poster, &backdrop); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			cur := out[id]
-			if cur[0] == "" && poster != "" {
-				cur[0] = poster
-			}
-			if cur[1] == "" && backdrop != "" {
-				cur[1] = backdrop
-			}
-			out[id] = cur
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
+		if art[0] != "" || art[1] != "" {
+			out[id] = art
 		}
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // libraryFacetFranchises answers broad franchise facet-collection tabs from
@@ -803,11 +774,38 @@ func (c *Catalog) libraryFacetFranchises(
 	return out, more, true, nil
 }
 
+// HasVisibleFranchise checks navigation membership without hydrating a
+// franchise card or counting all of its visible members.
+func (c *Catalog) HasVisibleFranchise(ctx context.Context, filters []core.Filter) (bool, error) {
+	if len(filters) == 0 {
+		return false, nil
+	}
+	clauses := make([]string, 0, len(filters))
+	var args []any
+	for _, filter := range filters {
+		where, binds, err := c.franchiseMemberWhere(ctx, filter)
+		if err != nil {
+			return false, err
+		}
+		clauses = append(clauses, "("+where+")")
+		args = append(args, binds...)
+	}
+	var found bool
+	err := c.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM catalog_franchises f
+		WHERE f.member_count>=2 AND EXISTS (
+			SELECT 1 FROM catalog_titles t
+			WHERE t.collection_id=f.collection_id AND (`+strings.Join(clauses, " OR ")+`)
+			LIMIT 1 OFFSET 0
+		))`, args...).Scan(&found)
+	return found, err
+}
+
 // FranchiseFilteredPage uses the tally's order index to seek across franchises,
 // proving each qualifying bucket with an indexed member EXISTS. It counts
 // members only for the rows it returns.
 func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offset, limit, afterCount, afterID int, exactTotal bool) ([]core.Collection, int, error) {
-	memberWhere, args, err := c.franchiseMemberWhere(f)
+	memberWhere, args, err := c.franchiseMemberWhere(ctx, f)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -826,45 +824,78 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 			WHERE t.collection_id>0 AND `+memberWhere, args...).Scan(&total)
 		return items, total, err
 	}
+	// The member proof seeks the franchise's own movies. Left to itself,
+	// SQLite walks the released-movie range for every franchise instead.
 	where := ` WHERE f.member_count>=2 AND EXISTS (
-		SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (` + memberWhere + `)
+		SELECT 1 FROM catalog_titles t` + c.indexedBy("catalog_franchise_member_order") + `
+		WHERE t.collection_id>0 AND t.collection_id=f.collection_id AND (` + memberWhere + `)
 		LIMIT 1 OFFSET 0
 	)`
 	var total int
 	if exactTotal {
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f`+where, args...).Scan(&total); err != nil {
+		counted, ok, err := c.franchiseFilteredTotal(ctx, f, memberWhere, args)
+		if err != nil {
 			return nil, 0, err
 		}
+		total = counted
+		if !ok {
+			if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_franchises f`+where, args...).Scan(&total); err != nil {
+				return nil, 0, err
+			}
+		}
 	}
-	if limit <= 0 || exactTotal && offset >= total {
-		return nil, total, nil
+	// The page and its visible member counts are one statement, and it runs
+	// even when the page is empty, so a request's statements do not depend on
+	// whether earlier rows filled the page.
+	if limit < 0 || exactTotal && offset >= total {
+		limit = 0
 	}
+	// The member count in the select list binds before the page's scope.
+	pageWhere, pageArgs := where, append(append([]any(nil), args...), args...)
 	if afterID > 0 {
-		where += ` AND (f.member_count < ? OR (f.member_count = ? AND f.collection_id > ?))`
-		args = append(args, afterCount, afterCount, afterID)
+		pageWhere += ` AND (f.member_count < ? OR (f.member_count = ? AND f.collection_id > ?))`
+		pageArgs = append(pageArgs, afterCount, afterCount, afterID)
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT f.collection_id,COALESCE(NULLIF(f.name,''),cc.name,''),
-		f.member_count,COALESCE(cc.poster,''),COALESCE(cc.backdrop,''),COALESCE(cc.summary,'')
-		FROM catalog_franchises f LEFT JOIN catalog_collections cc ON cc.tmdb_id=f.collection_id`+where+
-		` ORDER BY f.member_count DESC,f.collection_id ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	pageArgs = append(pageArgs, limit, max(offset, 0))
+	rows, err := c.db.QueryContext(ctx, `SELECT page.collection_id,page.name,page.member_count,page.poster,page.backdrop,page.summary,
+		(SELECT COUNT(*) FROM catalog_titles t`+c.indexedBy("catalog_franchise_member_order")+`
+			WHERE t.collection_id>0 AND t.collection_id=page.collection_id AND `+memberWhere+`)
+		FROM (SELECT f.collection_id,COALESCE(NULLIF(f.name,''),cc.name,'') AS name,f.member_count,
+			COALESCE(cc.poster,'') AS poster,COALESCE(cc.backdrop,'') AS backdrop,COALESCE(cc.summary,'') AS summary
+			FROM catalog_franchises f LEFT JOIN catalog_collections cc ON cc.tmdb_id=f.collection_id`+pageWhere+
+		` ORDER BY f.member_count DESC,f.collection_id ASC LIMIT ? OFFSET ?) page`, pageArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	page, err := scanFranchiseRows(rows)
-	rows.Close()
-	if err != nil {
+	defer rows.Close()
+	type ranked struct {
+		col     core.Collection
+		members int
+	}
+	var ranks []ranked
+	for rows.Next() {
+		var id int64
+		var name, poster, backdrop, summary string
+		var members, visible int
+		if err := rows.Scan(&id, &name, &members, &poster, &backdrop, &summary, &visible); err != nil {
+			return nil, 0, err
+		}
+		if name == "" {
+			name = fmt.Sprintf("Collection %d", id)
+		}
+		ranks = append(ranks, ranked{members: members, col: core.Collection{Key: core.CollectionKey(id), Title: name,
+			Summary: summary, Kind: "franchise", Type: core.TypeMovie, PosterPath: poster, BackdropPath: backdrop, ChildCount: visible}})
+	}
+	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	ids := make([]int, 0, len(page))
-	for _, col := range page {
-		ids = append(ids, int(col.Key.TMDB()))
-	}
-	counts, err := c.FranchiseVisibleCounts(ctx, f, ids)
-	if err != nil {
-		return nil, 0, err
-	}
-	for i := range page {
-		page[i].ChildCount = counts[ids[i]]
+	// The outer select keeps the page's order, but no engine promises it.
+	slices.SortFunc(ranks, func(a, b ranked) int {
+		return cmp.Or(cmp.Compare(b.members, a.members), cmp.Compare(a.col.Key.TMDB(), b.col.Key.TMDB()))
+	})
+	page := make([]core.Collection, 0, len(ranks))
+	for _, r := range ranks {
+		page = append(page, r.col)
 	}
 	if !exactTotal {
 		total = offset + len(page)
@@ -878,17 +909,50 @@ func (c *Catalog) FranchiseItemWindow(ctx context.Context, id int64, filters []c
 	if id <= 0 || len(filters) == 0 || limit <= 0 {
 		return nil, nil
 	}
+	where, args, err := c.franchiseItemPredicate(ctx, id, filters)
+	if err != nil {
+		return nil, err
+	}
+	return c.queryPagedTitles(ctx, "SELECT "+prefixedCols("t")+where+
+		" ORDER BY t.released_ts ASC, t.key ASC LIMIT ? OFFSET ?", append(args, limit, offset)...)
+}
+
+// FranchiseItemPage uses the same admission test for the total and the page.
+func (c *Catalog) FranchiseItemPage(ctx context.Context, id int64, filters []core.Filter, offset, limit int) (core.Page, error) {
+	where, args, err := c.franchiseItemPredicate(ctx, id, filters)
+	if err != nil {
+		return core.Page{}, err
+	}
+	var page core.Page
+	if err := c.db.QueryRowContext(ctx, "SELECT COUNT(*)"+where, args...).Scan(&page.Total); err != nil {
+		return core.Page{}, err
+	}
+	if offset >= page.Total {
+		return page, nil
+	}
+	page.Items, err = c.queryPagedTitles(ctx, "SELECT "+prefixedCols("t")+where+
+		" ORDER BY t.released_ts ASC, t.key ASC LIMIT ? OFFSET ?", append(args, limit, offset)...)
+	return page, err
+}
+
+func (c *Catalog) franchiseItemPredicate(ctx context.Context, id int64, filters []core.Filter) (string, []any, error) {
 	clauses := make([]string, 0, len(filters))
 	args := []any{id}
 	for _, filter := range filters {
-		where, binds, err := c.franchiseMemberWhere(filter)
+		where, binds, err := c.franchiseMemberWhere(ctx, filter)
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		clauses = append(clauses, "("+where+")")
 		args = append(args, binds...)
 	}
-	return c.queryPagedTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t
-		WHERE t.collection_id=? AND (`+strings.Join(clauses, " OR ")+`)
-		ORDER BY t.released_ts ASC, t.key ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	return " FROM catalog_titles t" + c.indexedBy("catalog_franchise_member_order") +
+		" WHERE t.collection_id>0 AND t.collection_id=? AND (" + strings.Join(clauses, " OR ") + ")", args, nil
+}
+
+func init() {
+	store.RegisterAfter("catalog_franchise_member_page", "catalog")
+	store.Register("catalog_franchise_member_page", 1, `
+CREATE INDEX catalog_franchise_member_order ON catalog_titles(collection_id,released_ts,key) WHERE collection_id>0;
+`)
 }

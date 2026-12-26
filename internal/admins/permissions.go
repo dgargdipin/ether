@@ -130,6 +130,10 @@ func Permission(method, pattern string) string {
 	switch area {
 	case "openapi.json":
 		return OwnerOnly
+	case "artwork":
+		if tail == "mediux" || strings.HasPrefix(tail, "mediux/") {
+			return OwnerOnly
+		}
 	case "playback":
 		if tail == "prowlarr" || strings.HasPrefix(tail, "prowlarr/") {
 			return OwnerOnly
@@ -140,7 +144,7 @@ func Permission(method, pattern string) string {
 			return OwnerOnly
 		}
 	case "cache":
-		if tail == "vault/import" || strings.HasPrefix(tail, "vault/import/") {
+		if tail == "vault/import" || strings.HasPrefix(tail, "vault/import/") || tail == "vault/fetches" {
 			return OwnerOnly
 		}
 	case "image":
@@ -169,7 +173,7 @@ func Permission(method, pattern string) string {
 			return ConsoleRead
 		}
 		return OwnerOnly
-	case "bootstrap", "health", "startup-status", "dashboard", "season":
+	case "bootstrap", "health", "ready", "startup-status", "dashboard", "season":
 		if read && tail == "" {
 			return ConsoleRead
 		}

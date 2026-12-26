@@ -17,8 +17,9 @@ import (
 type cardArtworkKey struct{}
 
 type cardArtwork struct {
-	shape   string
-	preview bool
+	shape    string
+	preview  bool
+	wideCard bool
 }
 
 func withRowCardArtwork(r *http.Request, row frontend.Row) *http.Request {
@@ -27,7 +28,16 @@ func withRowCardArtwork(r *http.Request, row frontend.Row) *http.Request {
 		card.shape = row.Layout.Present.Card
 	}
 	card.preview = row.PreviewOnFocus && !row.RankedTop10
+	card.wideCard = row.Layout.Present.Layout == frontend.RowStyleWide && !row.Layout.Present.CleanBackdrop && !row.RankedTop10
 	return r.WithContext(context.WithValue(r.Context(), cardArtworkKey{}, card))
+}
+
+func wideCardRow(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	card, _ := r.Context().Value(cardArtworkKey{}).(cardArtwork)
+	return card.wideCard && supportsCardArtwork(r)
 }
 
 func (i *instance) withLibraryCardArtwork(r *http.Request, viewer *frontend.Viewer, viewID string) *http.Request {
@@ -41,10 +51,10 @@ func (i *instance) withLibraryCardArtwork(r *http.Request, viewer *frontend.View
 	if viewID == "" {
 		viewID, _, _ = parseLibraryParentView(r)
 	}
-	if viewID == "" || i.host.Experience == nil {
+	if viewID == "" || i.host.Experience == nil || viewer == nil {
 		return r
 	}
-	views, err := i.host.Experience.Views(r.Context(), viewer)
+	views, err := i.cardLibraryViews(r, viewer)
 	if err != nil {
 		return r
 	}
@@ -59,7 +69,7 @@ func (i *instance) withLibraryCardArtwork(r *http.Request, viewer *frontend.View
 
 func applyCardArtwork(r *http.Request, item map[string]any) {
 	card, _ := r.Context().Value(cardArtworkKey{}).(cardArtwork)
-	if !card.preview && card.shape != "landscape" && card.shape != "square" {
+	if !card.preview && !card.wideCard && card.shape != "landscape" && card.shape != "square" {
 		return
 	}
 	if !supportsCardArtwork(r) {
@@ -70,8 +80,10 @@ func applyCardArtwork(r *http.Request, item map[string]any) {
 	var tag, kind string
 	ratio := float64(16) / 9
 	switch {
-	case card.shape == "square" && !card.preview:
+	case card.shape == "square" && !card.preview && !card.wideCard:
 		kind, tag, ratio = "Disc", tags["Disc"], 1
+	case card.wideCard && len(backdrops) > 0 && backdrops[0] != "":
+		kind, tag = "Backdrop", backdrops[0]
 	case card.shape == "landscape":
 		kind, tag = "Thumb", tags["Thumb"]
 	}
@@ -79,7 +91,7 @@ func applyCardArtwork(r *http.Request, item map[string]any) {
 		kind, tag = "Backdrop", backdrops[0]
 	}
 	if tag == "" {
-		if tags["Primary"] != "" && (card.shape == "landscape" || kind == "Disc") {
+		if tags["Primary"] != "" && (card.shape == "landscape" || card.wideCard || kind == "Disc") {
 			// Automatic cards can crop the existing Primary when the library
 			// requests a different shape and there is no matching source.
 			item["PrimaryImageAspectRatio"] = ratio
@@ -115,9 +127,18 @@ func applyCardArtwork(r *http.Request, item map[string]any) {
 // the Jellyfin Web interface (in a browser, the desktop shells or the Android
 // app's web view) treat the substituted Primary as card artwork.
 func supportsCardArtwork(r *http.Request) bool {
-	product := device(r).Product
+	return isJellyfinWebClient(device(r).Product)
+}
+
+func isJellyfinWebClient(product string) bool {
 	return strings.EqualFold(product, "Jellyfin Web") || strings.EqualFold(product, "Jellyfin Android") ||
 		isDesktopMediaBrowserClient(product)
+}
+
+// jellyfinDetailMenuClient reports the apps that start playback from Jellyfin
+// Web's detail page. The Android app names itself "Jellyfin for Android".
+func jellyfinDetailMenuClient(product string) bool {
+	return isJellyfinWebClient(product) || strings.EqualFold(product, "Jellyfin for Android")
 }
 
 // Square is a frame in Jellyfin Web. Its explicit square artwork preference
@@ -418,6 +439,7 @@ func primaryGridImageTag(row map[string]any) string {
 }
 
 func (i *instance) signGridImageRows(r *http.Request, titles []frontend.Title, keys []frontend.RatingKey, kinds []string) map[frontend.RatingKey]map[string]any {
+	frontend.FinishCatalogueReads(r.Context())
 	out := make(map[frontend.RatingKey]map[string]any)
 	token := authhdr.MediaBrowserToken(r)
 	if len(titles) > 0 {
@@ -426,7 +448,7 @@ func (i *instance) signGridImageRows(r *http.Request, titles []frontend.Title, k
 			const pageBatch = 1000
 			for start := 0; start < len(titles); start += pageBatch {
 				end := min(start+pageBatch, len(titles))
-				rows, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{Ranked: rankedRowRanks(r), Credential: token, Device: device(r), Titles: titles[start:end], Kinds: gridKinds(kinds)})
+				rows, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{Ranked: rankedRowRanks(r), WideCard: wideCardRow(r), Credential: token, Device: device(r), Titles: titles[start:end], Kinds: gridKinds(kinds)})
 				if err != nil {
 					continue
 				}
@@ -555,10 +577,32 @@ func (i *instance) ownImageTags(r *http.Request, detail frontend.ItemDetail, tok
 		return tags, backdrops, metadata
 	}
 	if signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner); ok {
-		rows, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{
+		request := frontend.ImagePageRequest{
 			Credential: token, Device: device(r), Titles: []frontend.Title{detail.Title},
-			Kinds: []string{frontend.ImagePoster, frontend.ImageStill, frontend.ImageBackdrop, frontend.ImageLogo, frontend.ImageThumb, frontend.ImageBanner},
-		})
+			Kinds: gridKinds(nil),
+		}
+		parent := frontend.RatingKey(0)
+		parents, _ := r.Context().Value(showArtworkCacheKey{}).(map[frontend.RatingKey]map[string]any)
+		if i.protocol == "jellyfin" && parents != nil && (detail.Title.Type == "episode" || detail.Title.Type == "season") {
+			key := parentShowKey(detail.Title)
+			if _, loaded := parents[key]; !loaded && key != 0 && key != detail.Title.Key {
+				parent = key
+				request.Titles = append(request.Titles, frontend.Title{Key: key})
+			}
+		}
+		rows, err := signer.SignPage(r.Context(), request)
+		if parent != 0 {
+			if err != nil {
+				request.Titles = request.Titles[:1]
+				rows, err = signer.SignPage(r.Context(), request)
+			} else {
+				for _, row := range rows {
+					if row.Item == parent && row.Authoritative {
+						i.collectGridImages(parents, []frontend.ImageBatchItem{row})
+					}
+				}
+			}
+		}
 		if err == nil && len(rows) > 0 && rows[0].Authoritative && rows[0].Item == detail.Title.Key {
 			images := make([]frontend.Image, len(rows[0].Images))
 			secrets := make([]string, len(rows[0].Images))
@@ -848,6 +892,20 @@ func (i *instance) serveTaglessImage(w http.ResponseWriter, r *http.Request) {
 		mediaBrowserError(w, r, http.StatusNotFound)
 		return
 	}
+	if frontend.IsCatchUpGUID(wireID) {
+		if lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary); ok {
+			if item, err := lib.CatchUpItem(r.Context(), v, wireID); err == nil {
+				if img, ok := taglessImage(item.Artwork, imageType, index); ok {
+					if tag := i.catchUpImageTag(r, token, item, img); tag != "" {
+						i.host.ImageGrants.Serve(w, r, tag)
+						return
+					}
+				}
+			}
+		}
+		mediaBrowserError(w, r, http.StatusNotFound)
+		return
+	}
 	primaryOnly := strings.EqualFold(imageType, "Primary") && index == 0
 	if _, err := ids.ParseGUID(ids.Channel, wireID); err == nil {
 		if !primaryOnly || i.host.LiveTV == nil {
@@ -929,14 +987,7 @@ func (i *instance) serveTaglessImage(w http.ResponseWriter, r *http.Request) {
 // imageTarget resolves the same edition and person IDs the browse DTOs emit.
 // Artwork-only reads avoid detail enrichment (release lists and user state).
 func (i *instance) imageTarget(r *http.Request, v *frontend.Viewer, wireID string) (frontend.RatingKey, []frontend.Image, bool, error) {
-	key, err := ids.ParseRatingKeyGUID(wireID)
-	if err != nil && i.host.VersionHandles != nil {
-		if scope, e := i.versionScope(r, v); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, wireID); e == nil && target.Item != 0 {
-				key, err = target.Item, nil
-			}
-		}
-	}
+	key, err := i.resolveItemKey(r, v, wireID)
 	if err != nil {
 		if people, ok := i.host.Experience.(frontend.PeopleReader); ok {
 			person, e := people.Person(i.identityContext(r), v, device(r), wireID, frontend.PersonReadOptions{})
@@ -1061,14 +1112,7 @@ func (i *instance) itemImages(w http.ResponseWriter, r *http.Request) {
 		mediaBrowserError(w, r, 401)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
-	if err != nil && i.host.VersionHandles != nil {
-		if scope, e := i.versionScope(r, v); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, r.PathValue("itemId")); e == nil && target.Item != 0 {
-				key, err = target.Item, nil
-			}
-		}
-	}
+	key, err := i.resolveItemKey(r, v, r.PathValue("itemId"))
 	if err != nil {
 		mediaBrowserError(w, r, 404)
 		return

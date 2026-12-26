@@ -355,6 +355,34 @@ func TestEstimateVariantInfoListsDeclaredLanguages(t *testing.T) {
 	}
 }
 
+func TestEstimateVariantInfoPrefersExactFrenchRegion(t *testing.T) {
+	title := &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Language: "fr-CA"}
+	release := withParsed(rel("french-dubs", "Movie.2026.1080p.WEB-DL.VFF-VFQ.DDP5.1-GRP", 8000))
+	for _, tc := range []struct {
+		wanted []string
+		want   string
+	}{
+		{[]string{"fr-CA", "fr-FR"}, "fr-CA"},
+		{[]string{"fr-FR", "fr-CA"}, "fr-FR"},
+		{[]string{"fr"}, "fr-FR"},
+		{nil, "fr-CA"},
+	} {
+		var languages []string
+		var selected string
+		for _, stream := range estimateVariantInfo(title, release, tc.wanted).Streams {
+			if stream.Type == "audio" {
+				languages = append(languages, stream.Language)
+				if stream.Default {
+					selected = stream.Language
+				}
+			}
+		}
+		if !slices.Equal(languages, []string{"fr-FR", "fr-CA"}) || selected != tc.want {
+			t.Errorf("wanted %v: audio = %v, default = %q, want both French regions with default %q", tc.wanted, languages, selected, tc.want)
+		}
+	}
+}
+
 // The indexer a release came from carries a language (a pt-BR tracker's
 // releases are pt-BR). A bare DUAL names no dub, so that source language is
 // the evidence that fills the unlabelled slot — only when it differs from
@@ -720,7 +748,7 @@ func TestResolutionVariantsBalanceAndBounds(t *testing.T) {
 			svc := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
 			defer svc.Close()
 			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
-			got := svc.slotPlanVariants(req, core.QualityProfile{MaxHeight: tc.ceiling}, tc.cap, nil, pool, pool[0].rel, nil, nil, nil)
+			got := svc.slotPlanVariants(t.Context(), req, core.QualityProfile{MaxHeight: tc.ceiling}, tc.cap, nil, pool, pool[0].rel, nil, nil, nil)
 			var ids []string
 			for i, v := range got {
 				if v.Auto != (i == 0) {

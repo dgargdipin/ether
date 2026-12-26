@@ -13,9 +13,8 @@ type fileAvailabilityChecker interface {
 	CheckFileAvailability(context.Context, *frontend.Viewer, frontend.RatingKey, frontend.ClientCaps, string) (bool, error)
 }
 
-// fileCheckParallel bounds how many checks run at once. The configured
-// plex.fileCheckTimeout bounds the whole response. The playback manager caps file
-// checks process-wide (its fileCheckSlots) and answers a busy slot as
+// fileCheckParallel bounds how many checks run at once. The playback manager
+// caps file checks process-wide (its fileCheckSlots) and answers a busy slot as
 // unchecked, so a burst of requests cannot fan out further.
 const fileCheckParallel = 4
 
@@ -32,10 +31,6 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 	if !metadataOptionOn(q.Get("checkFiles")) && !metadataOptionOn(q.Get("asyncCheckFiles")) && !metadataOptionOn(q.Get("checkFileAvailability")) {
 		return
 	}
-	checker, ok := s.playback().(fileAvailabilityChecker)
-	if !ok {
-		return
-	}
 	type target struct {
 		key     frontend.RatingKey
 		release string
@@ -47,6 +42,12 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 		for j := range md.Media {
 			for k := range md.Media[j].Part {
 				part := &md.Media[j].Part[k]
+				if frontend.RatingKey(part.ID).IsPreroll() {
+					// A pre-roll renders only while its converted file is
+					// on this node (#1691).
+					part.Exists, part.Accessible = model.Ptr(true), model.Ptr(true)
+					continue
+				}
 				key, release, found := s.partTitle(part.ID)
 				if !found || s.isExpKindKey(key) || release == frontend.MoreVersionsSelector {
 					continue
@@ -62,20 +63,30 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 	if len(order) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg().Plex.FileCheckTimeoutOrDefault())
-	defer cancel()
-	pr := FromContext(ctx)
-	if len(mc.Metadata) > 1 || libraryToolClient(pr) || (pr != nil && pr.versionDiscoveryOnPlay) {
-		// Plex apps ask checkFiles for the one detail page a viewer opened.
-		// A batched lookup (/library/metadata/1,2,…?checkFiles=1), or any
-		// lookup from a monitoring or library tool, reconciles a catalogue
-		// instead (Tracearr, for instance, checks 100 rating keys per request
-		// across the whole library). A warm-up search per title would spend
-		// each indexer's background share in minutes, so these get local
-		// verdicts only: a blocked release or remembered source still
-		// answers, anything else is no verdict and the Part stays available.
-		ctx = frontend.WithLocalResponse(ctx)
+	checker, ok := s.playback().(fileAvailabilityChecker)
+	if !ok {
+		return
 	}
+	requestCtx := r.Context()
+	pr := FromContext(requestCtx)
+	checkCtx := requestCtx
+	if len(mc.Metadata) > 1 || len(order) > 1 || libraryToolClient(pr) || plexMobileOrTVBedrockClient(pr) ||
+		(pr != nil && (pr.versionDiscoveryOnPlay || pr.playbackMetadata)) {
+		// A version menu and Play refresh use stored verdicts. Running a
+		// speculative Resolve for every Part competes with the selected
+		// source. Keep the explicit single-Part check for other clients.
+		checkCtx = frontend.WithLocalResponse(checkCtx)
+	}
+	// Stored verdicts follow the request's cancellation. A live check
+	// reaches the source and keeps the configured timeout.
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if frontend.LocalResponse(checkCtx) {
+		ctx, cancel = context.WithCancel(checkCtx)
+	} else {
+		ctx, cancel = context.WithTimeout(checkCtx, s.cfg().Plex.FileCheckTimeoutOrDefault())
+	}
+	defer cancel()
 	caps := s.clientCaps(pr)
 	verdicts := make([]*bool, len(order)) // nil: no verdict
 	slots := make(chan struct{}, fileCheckParallel)
@@ -114,7 +125,7 @@ dispatch:
 			// where plezyFirstPlay waits on the probe (#618, #678). A
 			// missing verdict still stamps, so Play stays hidden
 			// for a Part proven gone.
-			if live && plezyClient(pr) && !s.plezyPartProbed(ctx, pr, part) {
+			if live && plezyClient(pr) && !s.plezyPartProbed(requestCtx, pr, part) {
 				anyUnprobed = true
 				continue
 			}

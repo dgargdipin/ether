@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -32,12 +33,32 @@ func mediaPauseKey(provider, raw string) string {
 }
 
 type mediaPauseError struct {
-	until time.Time
-	err   error
+	until  time.Time
+	err    error
+	status int
 }
 
 func (e *mediaPauseError) Error() string { return e.err.Error() }
 func (e *mediaPauseError) Unwrap() error { return e.err }
+func (e *mediaPauseError) RetryAt() time.Time {
+	if e.status == http.StatusTooManyRequests {
+		return e.until
+	}
+	return time.Time{}
+}
+
+// mediaRefusedUntil returns when a refused read may ask again.
+func mediaRefusedUntil(err error) (time.Time, bool) {
+	var pause *mediaPauseError
+	if errors.As(err, &pause) {
+		return pause.until, true
+	}
+	var host *torBoxHostThrottle
+	if errors.As(err, &host) {
+		return host.until, true
+	}
+	return time.Time{}, false
+}
 
 func mediaPausedError(p mediaPause, now time.Time) error {
 	retryIn := p.until.Sub(now).Round(time.Millisecond)
@@ -47,7 +68,7 @@ func mediaPausedError(p mediaPause, now time.Time) error {
 	} else {
 		err = fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, retryIn, core.ErrSourceUnavailable)
 	}
-	return &mediaPauseError{until: p.until, err: err}
+	return &mediaPauseError{until: p.until, err: err, status: p.status}
 }
 
 func (e *Engine) accountCooldown(provider string) error {
@@ -60,19 +81,33 @@ func (e *Engine) accountCooldown(provider string) error {
 }
 
 func (e *Engine) checkMediaPause(provider, raw string) error {
+	if err := e.accountMediaRefusal(provider); err != nil {
+		return err
+	}
 	if err := e.accountCooldown(provider); err != nil {
 		return fmt.Errorf("%w: %w: %w", err, core.ErrSourceUnavailable, ErrRateLimited)
 	}
+	return e.checkMediaPauses(&e.mediaPauses, provider, raw)
+}
+
+func (e *Engine) checkBackgroundMediaPause(provider, raw string) error {
+	if err := e.checkMediaPauses(&e.backgroundMediaPauses, provider, raw); err != nil {
+		return fmt.Errorf("%w: %w", core.ErrDebridThrottled, err)
+	}
+	return nil
+}
+
+func (e *Engine) checkMediaPauses(pauses *map[string]mediaPause, provider, raw string) error {
 	now := e.now()
 	keys := [...]string{mediaPauseKey(provider, raw), mediaPauseKey(provider, "")}
 	e.mediaPauseMu.Lock()
 	defer e.mediaPauseMu.Unlock()
 	for _, key := range keys {
-		if p, ok := e.mediaPauses[key]; ok {
+		if p, ok := (*pauses)[key]; ok {
 			if now.Before(p.until) {
 				return mediaPausedError(p, now)
 			}
-			delete(e.mediaPauses, key)
+			delete(*pauses, key)
 		}
 	}
 	return nil
@@ -88,35 +123,48 @@ func mediaPauseDelay(after time.Duration) time.Duration {
 }
 
 func (e *Engine) pauseMedia(provider, raw string, status int, after time.Duration) error {
+	return e.pauseMediaIn(&e.mediaPauses, provider, raw, status, after)
+}
+
+func (e *Engine) pauseBackgroundMedia(provider, raw string, status int, after time.Duration) error {
+	// Provider accounts can issue links across multiple CDN hosts. Only
+	// unattended reads consult this cooldown, even on the same file.
+	if e.svc != nil && e.svc.entryByID(provider) != nil {
+		raw = ""
+	}
+	return fmt.Errorf("%w: %w", core.ErrDebridThrottled, e.pauseMediaIn(&e.backgroundMediaPauses, provider, raw, status, after))
+}
+
+func (e *Engine) pauseMediaIn(pauses *map[string]mediaPause, provider, raw string, status int, after time.Duration) error {
 	after = mediaPauseDelay(after)
 	now := e.now()
 	p := mediaPause{until: now.Add(after), status: status}
 	if key := mediaPauseKey(provider, raw); key != "" {
 		e.mediaPauseMu.Lock()
-		if e.mediaPauses == nil {
-			e.mediaPauses = make(map[string]mediaPause)
+		if *pauses == nil {
+			*pauses = make(map[string]mediaPause)
 		}
-		for k, v := range e.mediaPauses {
+		for k, v := range *pauses {
 			if !now.Before(v.until) {
-				delete(e.mediaPauses, k)
+				delete(*pauses, k)
 			}
 		}
-		if _, exists := e.mediaPauses[key]; !exists && len(e.mediaPauses) >= 512 {
+		if _, exists := (*pauses)[key]; !exists && len(*pauses) >= 512 {
 			// Signed links may rotate across many CDN hosts. Bound this
 			// advisory cache; evict the entry closest to its retry time.
 			var oldest string
 			var until time.Time
-			for k, v := range e.mediaPauses {
+			for k, v := range *pauses {
 				if oldest == "" || v.until.Before(until) {
 					oldest, until = k, v.until
 				}
 			}
-			delete(e.mediaPauses, oldest)
+			delete(*pauses, oldest)
 		}
-		if previous, ok := e.mediaPauses[key]; ok && previous.until.After(p.until) {
+		if previous, ok := (*pauses)[key]; ok && previous.until.After(p.until) {
 			p = previous
 		}
-		e.mediaPauses[key] = p
+		(*pauses)[key] = p
 		e.mediaPauseMu.Unlock()
 	}
 	return mediaPausedError(p, now)
@@ -176,8 +224,33 @@ func (e *Engine) recordMediaPause(provider, raw string, status int, after time.D
 // A subtitle scan respects shared cooldowns even on an established link.
 // Video reads may keep using that link unless it has its own media pause.
 func (f *remoteFile) checkRangePause(ctx context.Context, provider, raw string) error {
-	if core.IsSubtitleRead(ctx) {
+	if core.IsUnattendedMedia(ctx) {
+		if err := f.e.checkBackgroundMediaPause(provider, raw); err != nil {
+			return err
+		}
+	}
+	if core.IsSubtitleRead(ctx) || core.IsUnattendedMedia(ctx) {
 		return f.e.checkMediaPause(provider, raw)
 	}
-	return f.checkMediaPause(provider, raw)
+	err := f.checkMediaPause(provider, raw)
+	if err != nil && gateUrgent(ctx) {
+		f.e.mediaThrottleImpact(ctx, provider, err)
+	}
+	return err
+}
+
+func (e *Engine) mediaThrottleImpact(ctx context.Context, provider string, err error) {
+	if e.svc != nil && !core.IsUnattendedMedia(ctx) && core.PlaybackReadFrom(ctx).PlayID != "" {
+		if account := e.svc.entryByID(provider); account != nil && account.api != nil {
+			account.api.throttleImpact(ctx, err)
+		}
+	}
+}
+
+func (e *Engine) mediaThrottleRecovered(provider string, began time.Time) {
+	if e.svc != nil && provider != "" {
+		if account := e.svc.entryByID(provider); account != nil && account.api != nil {
+			account.api.successAfterPause(began)
+		}
+	}
 }

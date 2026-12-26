@@ -16,11 +16,11 @@ export function SetupCode({ error, onReady }: { error: unknown; onReady: () => P
   };
   const message = failure instanceof ApiError ? messages[failure.code] : undefined;
   return (
-    <main className="relative grid min-h-screen place-items-center bg-bg-subtle p-4">
+    <main className="relative grid min-h-screen place-items-center bg-bg-subtle p-4 max-md:pt-16">
       <div className="absolute right-4 top-4">
-        <LanguagePicker side="bottom" className="h-8 px-2 text-xs" />
+        <LanguagePicker side="bottom" className="h-8 px-2 text-xs max-md:min-h-10" />
       </div>
-      <Card className="w-full max-w-sm p-7 shadow-lg">
+      <Card className="w-full max-w-sm p-5 shadow-lg sm:p-7">
         <EtherLogo className="mx-auto mb-6 w-48" />
         <h1 className="text-xl font-semibold">{t("Enter setup code")}</h1>
         <p className="mt-2 text-sm text-fg-muted">
@@ -58,7 +58,7 @@ export function SetupCode({ error, onReady }: { error: unknown; onReady: () => P
               <AlertDescription>{message ?? errorMessage(failure)}</AlertDescription>
             </Alert>
           ) : null}
-          <Button type="submit" className="w-full" disabled={busy || !code.trim()}>
+          <Button type="submit" className="w-full max-md:min-h-10" disabled={busy || !code.trim()}>
             {t("Continue")}
           </Button>
         </form>

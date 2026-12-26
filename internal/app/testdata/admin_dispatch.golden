@@ -85,10 +85,10 @@ GET /flows/catalogue/other
   body "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"method not allowed for this endpoint\"}}\n"
 GET /flows/templates
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=18339 sha256=eef7f91733d2319f "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
+  body len=18771 sha256=9b9ccc4c6d5be47a "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
 GET /flows/templates/
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=18339 sha256=eef7f91733d2319f "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
+  body len=18771 sha256=9b9ccc4c6d5be47a "{\"templates\":[{\"id\":\"notify-critical-alerts\",\"name\":\"Critical server alerts\",\"description\":\"Notify immediately on provider/indexer outages, cache exhaustion, ba"...
 HEAD /flows/templates
   405 Allow="GET" Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
   body "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"method not allowed for this endpoint\"}}\n"
@@ -205,10 +205,10 @@ GET /flows/hooks/abc
   body "{\"error\":{\"code\":\"invalid_webhook\",\"message\":\"invalid webhook token\"}}\n"
 GET /stream-preferences/1
   200 Content-Type="application/json" Cache-Control="no-store"
-  body "{\"audioLanguages\":[],\"subtitleLanguages\":[],\"preferOriginal\":false,\"subtitleMode\":\"off\",\"subtitleStyle\":\"normal\",\"loudness\":false,\"nightMode\":false,\"dialogueBoost\":false}\n"
+  body "{\"audioLanguages\":[],\"subtitleLanguages\":[],\"preferOriginal\":false,\"subtitleMode\":\"off\",\"subtitleStyle\":\"normal\",\"loudness\":false,\"nightMode\":false,\"dialogueBoost\":false,\"plexBoostDialog\":\"dialogue\"}\n"
 GET /stream-preferences/1/
   200 Content-Type="application/json" Cache-Control="no-store"
-  body "{\"audioLanguages\":[],\"subtitleLanguages\":[],\"preferOriginal\":false,\"subtitleMode\":\"off\",\"subtitleStyle\":\"normal\",\"loudness\":false,\"nightMode\":false,\"dialogueBoost\":false}\n"
+  body "{\"audioLanguages\":[],\"subtitleLanguages\":[],\"preferOriginal\":false,\"subtitleMode\":\"off\",\"subtitleStyle\":\"normal\",\"loudness\":false,\"nightMode\":false,\"dialogueBoost\":false,\"plexBoostDialog\":\"dialogue\"}\n"
 GET /stream-preferences
   400 Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
   body "invalid user\n"
@@ -298,22 +298,22 @@ GET /discovery/nope
   body "404 page not found\n"
 GET /plugins
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=261 sha256=b25dbf00a46572fb "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
+  body len=272 sha256=9898073ff506e52a "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
 GET /plugins/
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=261 sha256=b25dbf00a46572fb "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
+  body len=272 sha256=9898073ff506e52a "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
 HEAD /plugins/
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=261 sha256=b25dbf00a46572fb "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
+  body len=272 sha256=9898073ff506e52a "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
 PATCH /plugins/
   405 Allow="GET, HEAD" Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
   body "Method Not Allowed\n"
 GET /plugins/community.example.dispatch
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=1353 sha256=6de55fa03e4edd31 "{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"verified\":false,"...
+  body len=1364 sha256=7015dea060c602ca "{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"verified\":false,"...
 HEAD /plugins/community.example.dispatch
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=1353 sha256=6de55fa03e4edd31 "{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"verified\":false,"...
+  body len=1364 sha256=7015dea060c602ca "{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"verified\":false,"...
 PATCH /plugins/community.example.dispatch
   405 Allow="DELETE, GET, HEAD" Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
   body "Method Not Allowed\n"
@@ -325,7 +325,7 @@ GET /plugins/runtime-limits
   body "{\"runtimeLimits\":{}}\n"
 GET /plugins/community.example.dispatch/settings
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body "{\"schema\":{},\"settings\":{}}\n"
+  body "{\"integrationSettingPresence\":{},\"schema\":{},\"settings\":{}}\n"
 GET /plugins/community.example.dispatch/journal
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
   body "{\"entries\":[]}\n"
@@ -334,7 +334,7 @@ POST /plugins/community.example.dispatch/actions/a
   body "{\"path\":\"/ether/action/a\"}"
 GET /plugins/community.example.dispatch/actions/a
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=261 sha256=b25dbf00a46572fb "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
+  body len=272 sha256=9898073ff506e52a "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
 POST /plugins/nope/pair
   404 Content-Type="application/json" Cache-Control="no-store"
   body "{\"error\":\"Not Found\"}\n"
@@ -544,7 +544,7 @@ GET /plugins/studio:community.example.dispatch/calls
   body len=998 sha256=74eb0b130e1adf74 "{\"calls\":[{\"id\":1,\"plugin\":\"community.example.dispatch\",\"route\":\"/ether/view/overview\",\"method\":\"GET\",\"status\":200,\"ms\":0,\"response\":\"{\\\"data\\\":{\\\"commentary\\\":"...
 GET /plugins/studio:community.dispatch-draft/views/overview
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=261 sha256=b25dbf00a46572fb "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
+  body len=272 sha256=9898073ff506e52a "{\"plugins\":[{\"id\":\"community.example.dispatch\",\"name\":\"Dispatch\",\"version\":\"1.0.0\",\"kind\":\"extension\",\"summary\":\"Answers dispatch fixtures\",\"enabled\":true,\"veri"...
 POST /plugins/studio:community.dispatch-draft/views
   405 Allow="GET, HEAD" Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
   body "Method Not Allowed\n"

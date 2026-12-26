@@ -68,7 +68,7 @@ func (c *Catalog) consoleYearEmpty(ctx context.Context, f core.Filter) (bool, er
 }
 
 func (c *Catalog) consoleYearProbe(typ core.MediaType, browsable, from, to int) (string, []any) {
-	query := `SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_type_browse_year") + ` WHERE type=? AND browsable=? AND adult=0 AND year>=?`
+	query := `SELECT key FROM catalog_titles` + c.indexedBy("catalog_titles_type_browse_year") + ` WHERE type=? AND browsable=? AND adult=0 AND year>=?`
 	args := []any{string(typ), browsable, max(1, from)}
 	if to > 0 {
 		query += " AND year<=?"

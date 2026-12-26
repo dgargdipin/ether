@@ -48,6 +48,16 @@ func (w *WarmReadWindow) Observe(off int64) {
 	}
 }
 
+// Offset returns the latest observed Range offset, or zero before any Range.
+func (w *WarmReadWindow) Offset() int64 {
+	if w == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.floor
+}
+
 // WarmReadContext gives each background GET its own cancellation, leaving
 // ranges at or beyond the playhead running. Future stale runs are refused too.
 func WarmReadContext(ctx context.Context, end int64) (context.Context, context.CancelFunc) {
@@ -73,4 +83,41 @@ func WarmReadContext(ctx context.Context, end int64) (context.Context, context.C
 func HasWarmReadWindow(ctx context.Context) bool {
 	w, _ := ctx.Value(warmReadKey{}).(*WarmReadWindow)
 	return w != nil
+}
+
+type playbackReserveKey struct{}
+
+// WithPlaybackReserve lets a reserve yield between articles without
+// canceling a fetch that play-ahead can share.
+func WithPlaybackReserve(ctx context.Context, yield func() bool) context.Context {
+	return context.WithValue(ctx, playbackReserveKey{}, yield)
+}
+
+func PlaybackReserveYield(ctx context.Context) func() bool {
+	yield, _ := ctx.Value(playbackReserveKey{}).(func() bool)
+	return yield
+}
+
+// WithEncoderWarm marks ranges planned for the next encoder fragment.
+func WithEncoderWarm(ctx context.Context) context.Context {
+	return context.WithValue(ctx, encoderWarmKey{}, true)
+}
+
+type encoderWarmKey struct{}
+
+func IsEncoderWarm(ctx context.Context) bool {
+	v, _ := ctx.Value(encoderWarmKey{}).(bool)
+	return v
+}
+
+// WithEncoderWarmPending marks a demand read covered by active encoder warming.
+// The source can defer ordinary read-ahead while the planned reads use its slots.
+func WithEncoderWarmPending(ctx context.Context) context.Context {
+	return context.WithValue(ctx, encoderWarmPendingKey{}, true)
+}
+
+type encoderWarmPendingKey struct{}
+
+func EncoderWarmPending(ctx context.Context) bool {
+	return ctx.Value(encoderWarmPendingKey{}) == true
 }

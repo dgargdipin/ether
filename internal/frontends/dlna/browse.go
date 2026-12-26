@@ -183,7 +183,10 @@ func (i *instance) metadata(ctx context.Context, viewer *frontend.Viewer, device
 	if err != nil {
 		return didlObject{}, err
 	}
-	detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
+	// BrowseMetadata opens one object directly: a title the catalogue no
+	// longer stores (a tier migration removed it) is fetched and stored
+	// before the answer, as every other frontend's direct open does.
+	detail, err := i.host.Experience.Item(frontend.WithColdDetail(ctx, key), frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
 	if err != nil {
 		return didlObject{}, err
 	}

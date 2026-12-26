@@ -13,16 +13,16 @@ func Match(versions []Version, infoHash string, fileIdx *int, filePath string) (
 		InfoHash:  strings.ToLower(strings.TrimSpace(infoHash)),
 		FileIndex: fileIdx,
 		Path:      core.NormalizeReleaseFilePath(filePath),
-	})
+	}, false)
 }
 
-func matchSelectedFile(versions []Version, file core.SelectedReleaseFile) (Version, bool) {
-	if file.InfoHash == "" {
+func matchSelectedFile(versions []Version, file core.SelectedReleaseFile, requireSize bool) (Version, bool) {
+	if file.InfoHash == "" || (requireSize && file.Size <= 0) {
 		return Version{}, false
 	}
 	found := -1
 	for i, v := range versions {
-		if !holds(v, file) {
+		if (requireSize && v.Size != file.Size) || !holds(v, file, requireSize) {
 			continue
 		}
 		if found >= 0 {
@@ -36,15 +36,21 @@ func matchSelectedFile(versions []Version, file core.SelectedReleaseFile) (Versi
 	return versions[found], true
 }
 
-func holds(v Version, file core.SelectedReleaseFile) bool {
+func holds(v Version, file core.SelectedReleaseFile, exactSize bool) bool {
 	for _, s := range v.Sources {
 		if s.Kind != "torrent" || !strings.EqualFold(strings.TrimSpace(s.TorrentInfoHash), file.InfoHash) {
 			continue
 		}
-		if file.FileIndex != nil && (s.TorrentFileIdx == nil || *s.TorrentFileIdx != *file.FileIndex) {
-			continue
+		candidate := core.NormalizeReleaseFilePath(s.Filename)
+		indexMatches := file.FileIndex != nil && s.TorrentFileIdx != nil && *s.TorrentFileIdx == *file.FileIndex
+		if file.FileIndex != nil && !indexMatches {
+			// Some RemuxDB sources have no file index. A full path and
+			// the already-checked exact byte count can still prove identity.
+			if s.TorrentFileIdx != nil || !exactSize || !strings.Contains(file.Path, "/") || file.Path != candidate {
+				continue
+			}
 		}
-		if file.MatchesPath(core.NormalizeReleaseFilePath(s.Filename), file.FileIndex != nil) {
+		if file.MatchesPath(candidate, indexMatches) {
 			return true
 		}
 	}

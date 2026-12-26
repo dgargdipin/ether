@@ -59,7 +59,7 @@ func Class(id Identity) string {
 		return ClassTV
 	case "ios", "ipados":
 		return ClassMobile
-	case "macos", "windows", "linux", "desktop":
+	case "macos", "windows", "linux", "desktop", "web":
 		return ClassComputer
 	}
 	if isFireTVIdentity(id) {

@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -64,7 +65,7 @@ type payloadStore struct {
 	reservations             map[*payloadAnchor]*payloadReservation // protected by mu
 	reservationRunning       bool
 	anchorScopes             map[payloadScope]int // protected by gate
-	recoveryRunning          bool
+	recoveryDone             chan struct{}
 	recoveryCancel           context.CancelFunc
 	gate                     chan struct{}
 	anchors                  map[string]*payloadAnchor
@@ -74,6 +75,7 @@ type payloadStore struct {
 	releaseDone              chan struct{}
 	releaseRunning           bool
 	releaseStop              chan struct{}
+	releaseRetryTimer        func() (<-chan time.Time, func())
 	db                       *sql.DB
 	dir, domain, incarnation string
 	file                     *os.File
@@ -82,9 +84,15 @@ type payloadStore struct {
 	closing                  bool
 	draining                 bool
 	cursor                   int
-	afterOwnerCommit         func() error
-	afterRemove              func() error
-	afterRetireCommit        func() error
+	// localMarked counts deletion markers this incarnation has written
+	// (counted before their commit, so an unknown outcome counts too);
+	// localSettled is the count a retry pass last found nothing owed at.
+	// Only this process writes markers for its own incarnation, so while
+	// they match the retry has nothing to read.
+	localMarked, localSettled atomic.Uint64
+	afterOwnerCommit          func() error
+	afterRemove               func() error
+	afterRetireCommit         func() error
 
 	// fs is the data folder's filesystem as judged at open; fsKind is its
 	// cheap identity. degraded is why crash recovery runs in safe mode,
@@ -266,7 +274,28 @@ func openPayloadStore(ctx context.Context, db *sql.DB, dir string) (*payloadStor
 	return nil, errPayloadWitnessCapacity
 }
 
-func (p *payloadStore) close() {
+// drainBackground lets queued releases finish and joins any canceled recovery
+// before close decides whether the witness still protects a live owner.
+func (p *payloadStore) drainBackground(ctx context.Context) {
+	p.beginDrain()
+	p.mu.Lock()
+	if p.recoveryCancel != nil {
+		p.recoveryCancel()
+	}
+	recovery, releases := p.recoveryDone, p.releaseDone
+	p.mu.Unlock()
+	for _, done := range []chan struct{}{recovery, releases} {
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (p *payloadStore) beginDrain() {
 	p.mu.Lock()
 	p.draining = true
 	parks := p.parks
@@ -278,6 +307,10 @@ func (p *payloadStore) close() {
 		}
 		p.releaseOrQueue(park.owner)
 	}
+}
+
+func (p *payloadStore) close() {
+	p.beginDrain()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.closing {
@@ -698,6 +731,7 @@ func (p *payloadStore) retireOwner(ctx context.Context, o payloadOwner) error {
 	if err != nil {
 		return err
 	}
+	p.notedMarker(marker, o.incarnation)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -760,6 +794,7 @@ func (p *payloadStore) recoverIncarnation(ctx context.Context, incarnation strin
 			tx.Rollback()
 			return false, err
 		}
+		p.notedMarker(marker, o.incarnation)
 		if err := tx.Commit(); err != nil {
 			return false, err
 		}
@@ -826,6 +861,7 @@ func (p *payloadStore) removeUnreferenced(ctx context.Context, hash, incarnation
 	if err != nil {
 		return err
 	}
+	p.notedMarker(marker, incarnation)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -938,15 +974,23 @@ func (p *payloadStore) runReleases() {
 			}
 			continue
 		}
-		timer := time.NewTimer(time.Second)
+		var retry <-chan time.Time
+		var stop func()
+		if p.releaseRetryTimer != nil {
+			retry, stop = p.releaseRetryTimer()
+		} else {
+			timer := time.NewTimer(time.Second)
+			retry, stop = timer.C, func() { timer.Stop() }
+		}
 		select {
 		case <-p.releaseStop:
-			timer.Stop()
+			stop()
 			p.mu.Lock()
 			p.stopReleasesLocked()
 			p.mu.Unlock()
 			return
-		case <-timer.C:
+		case <-retry:
+			stop()
 		}
 	}
 }
@@ -1004,23 +1048,25 @@ func (p *payloadStore) verifyProof(f *os.File, incarnation string) error {
 // or DB work, and shutdown cancellation never drops a witness mid-operation.
 func (p *payloadStore) scheduleRecovery() {
 	p.mu.Lock()
-	if p.closing || p.recoveryRunning || p.active >= 4096 {
+	if p.draining || p.closing || p.recoveryDone != nil || p.active >= 4096 {
 		p.mu.Unlock()
 		return
 	}
-	p.recoveryRunning = true
+	done := make(chan struct{})
+	p.recoveryDone = done
 	p.active++
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "playback payload recovery"), 10*time.Second)
 	p.recoveryCancel = cancel
 	p.mu.Unlock()
 	go func() {
 		defer func() {
 			cancel()
-			p.mu.Lock()
-			p.recoveryRunning = false
-			p.recoveryCancel = nil
-			p.mu.Unlock()
 			p.finish()
+			p.mu.Lock()
+			p.recoveryDone = nil
+			p.recoveryCancel = nil
+			close(done)
+			p.mu.Unlock()
 		}()
 		p.reconcileSlots(ctx)
 	}()
@@ -1069,10 +1115,24 @@ func (p *payloadStore) reconcileSlots(ctx context.Context) error {
 	return retryErr
 }
 
+// notedMarker records that a deletion marker for incarnation is about to
+// commit, so the next retry pass reads this incarnation's markers.
+func (p *payloadStore) notedMarker(marker, incarnation string) {
+	if marker != "" && incarnation == p.incarnation {
+		p.localMarked.Add(1)
+	}
+}
+
 // Retry the bounded durable marker set, including ambiguous GC commits. The
 // local gate serializes with ordinary GC and owner release; removeUnreferenced
 // rechecks references under the payload lock and verifies the live witness.
+// A pass reads the database only when a marker was written since the last
+// pass that found none owed.
 func (p *payloadStore) retryLocalDeleting(ctx context.Context) error {
+	marked := p.localMarked.Load()
+	if marked == p.localSettled.Load() {
+		return nil
+	}
 	if !p.asyncReservations {
 		if err := p.enter(ctx); err != nil {
 			return err
@@ -1109,6 +1169,11 @@ func (p *payloadStore) retryLocalDeleting(ctx context.Context) error {
 		if err := p.removeUnreferenced(ctx, hash, p.incarnation, p.file); err != nil {
 			result = err
 		}
+	}
+	if len(hashes) == 0 {
+		// Nothing was owed when the pass began. A marker written since has
+		// advanced localMarked past this value and gets the next pass.
+		p.localSettled.Store(marked)
 	}
 	return result
 }

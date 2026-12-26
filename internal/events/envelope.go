@@ -9,6 +9,7 @@ package events
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/jsonvalue"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
@@ -44,6 +47,26 @@ type Envelope struct {
 	Correlation Correlation     `json:"correlation,omitempty"`
 	Meta        EnvelopeMeta    `json:"meta,omitempty"`
 	Payload     json.RawMessage `json:"payload"`
+
+	queryStats context.Context
+}
+
+// WithQueryStats preserves in-process SQL accounting and origin across event delivery.
+func WithQueryStats(ctx context.Context) EnvelopeOption {
+	stats := store.CarryQueryStats(perftrace.WithOrigin(context.Background(), perftrace.Origin(ctx)), ctx)
+	return func(ev *Envelope) { ev.queryStats = stats }
+}
+
+// CarryQueryStats uses the publisher's recorder and origin with the
+// subscriber's own context and deadline.
+func (e Envelope) CarryQueryStats(ctx context.Context) context.Context {
+	return store.CarryQueryStats(perftrace.WithOrigin(ctx, perftrace.Origin(e.queryStats)), e.queryStats)
+}
+
+func WithPlaybackQueryStats(ctx context.Context) EnvelopeOption { return WithQueryStats(ctx) }
+
+func (e Envelope) CarryPlaybackQueryStats(ctx context.Context) context.Context {
+	return e.CarryQueryStats(ctx)
 }
 
 func (e Envelope) clone() Envelope {

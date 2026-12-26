@@ -5,13 +5,15 @@
 `GET /ether/api/openapi.json` returns the OpenAPI 3.1 document for the owner
 routes registered on the running server. In the Console, open **Plugins ›
 Developer reference › Owner API docs** to search the operations and download
-the same document for tools that read OpenAPI.
+the same document from the more actions menu for tools that read OpenAPI.
 
 Send the current owner credential in `X-Ether-Admin-Token`,
 `Authorization: Bearer`, or `X-Plex-Token`. To change settings, also send
 `X-Ether-Request: 1` and use `Content-Type: application/json` for JSON bodies.
 The document records route identities and includes method-less mounts under
-`x-ether-route-mounts` where operations cannot yet be enumerated. The access levels below list the operations available to scoped API tokens.
+`x-ether-route-mounts` where operations cannot yet be enumerated. Both token scopes
+can download the document, which lists only the operations and restricted path
+parameter values available to the caller.
 
 See [Settings API parity](settings-api-parity.md) for read/write paths,
 environment precedence and settings that belong to the deployment.
@@ -68,7 +70,7 @@ operations are available for `availability`, `downloads`, `extras`,
 `personalize`, and `quality`, with read access to `transcode`.
 
 Use an owner sign-in for console-only operations. These include token
-management, password and sign-in changes, invites and pairing, secret-bearing
+management, changing an existing password, sending another invite, pairing, secret-bearing
 configuration, backup export and restore, Live TV stream credentials, and
 plugin installation and grants, including `ether plugin dev --server`.
 MCP pairing continues to issue its own credentials for the MCP endpoint.
@@ -90,6 +92,38 @@ or `full`, and a future `expiresAt` in Unix milliseconds. Token metadata
 includes `id`, `name`, `scope`, `createdAt`, `expiresAt`, and `lastUsed`.
 Use the record ID for revocation. `lastUsed` is zero until the token first
 authenticates.
+
+## Manage viewers
+
+These writes use a full owner API token. Paired MCP clients with full access
+can request the same changes. Ether returns `pending_approval` with an
+approval ID, and the owner approves or declines it in Ask Ether.
+
+| Owner API request | JSON body | MCP tool |
+| --- | --- | --- |
+| `POST /ether/api/users/local` | `name`, `username`, `password` | `viewer_create` with `method: "local"` |
+| `POST /ether/api/users/invite` | `display` (the viewer's name) | `viewer_create` with `method: "invite"` and `name` |
+| `POST /ether/api/users/{id}/pause` | None | `viewer_deactivate` with `viewerId` |
+| `POST /ether/api/users/{id}/resume` | None | `viewer_reactivate` with `viewerId` |
+
+Both create routes and `viewer_create` accept optional `streamLimit`,
+`allowedLibraries`, and `streamPreferences`. Use library IDs from
+`POST /ether/api/libraries/list`. Omitting the list or sending an empty list
+allows all libraries. Omitting the stream limit or setting it to zero uses
+the server limit. Omit stream preferences to inherit them. When sending
+`streamPreferences`, use the same fields as the Audio & subtitles settings
+(`PUT /ether/api/stream-preferences/{user}`), including `subtitleMode` and
+`subtitleStyle`.
+
+The create routes return HTTP 201 and the new viewer's `id`. The invite
+route also returns the private `url`. An optional `Idempotency-Key` of
+32 random bytes encoded as hex lets a retry of the same invite request
+recover the original response while the link is valid. For an MCP invite,
+the link is shown to the owner once after approval in the console.
+
+Pausing ends the viewer's sessions and blocks sign-in while preserving their
+history and settings. Resuming removes the pause. Plex viewers still need an
+active Plex share.
 
 ## Bulk collection actions
 

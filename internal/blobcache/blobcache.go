@@ -129,6 +129,7 @@ type Options struct {
 	Unified         bool
 	Shared          bool
 	PoolCapacity    func() int64
+	PrepareFileRoom func(additional int64) (segcache.PreparedFileRoom, error) // runs before acquiring the allocation lock
 	MakeFileRoom    func(accounted, unwritten, additional int64, candidates segcache.FileCandidates) error
 	MakeStagingRoom func(accounted, unwritten, additional int64, candidates segcache.FileCandidates) error
 
@@ -142,8 +143,9 @@ type Options struct {
 
 // Cache manages per-library blob namespaces under a root directory.
 type Cache struct {
-	poolMu  sync.Mutex
-	options Options
+	poolMu         sync.Mutex
+	allocationFile *os.File // guarded by poolMu
+	options        Options
 
 	dir                 string
 	logger              *slog.Logger
@@ -168,7 +170,7 @@ type Cache struct {
 }
 
 // Open opens or creates a blob cache rooted at dir.
-func Open(dir string, opts ...Options) (*Cache, error) {
+func Open(dir string, opts ...Options) (_ *Cache, openErr error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("blobcache: empty root directory")
 	}
@@ -216,13 +218,20 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 		return nil, fmt.Errorf("blobcache: mkdir %s: %w", dir, err)
 	}
 	if o.Shared {
-		for _, name := range []string{".allocation.lock", ".staging.lock"} {
-			f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_RDWR, 0600)
-			if err != nil {
-				return nil, err
-			}
-			f.Close()
+		f, err := os.OpenFile(filepath.Join(dir, ".staging.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
 		}
+		f.Close()
+		c.allocationFile, err = os.OpenFile(filepath.Join(dir, ".allocation.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if openErr != nil && c.allocationFile != nil {
+				c.allocationFile.Close()
+			}
+		}()
 	}
 	if o.Unified {
 		unlock, err := c.lockPool(context.Background())
@@ -303,6 +312,13 @@ func (c *Cache) Close() error {
 			continue
 		}
 		ns.flushIndex()
+	}
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	if c.allocationFile != nil {
+		err := c.allocationFile.Close()
+		c.allocationFile = nil
+		return err
 	}
 	return nil
 }
@@ -825,10 +841,11 @@ type putFlight struct {
 
 // Namespace is one library's isolated blob cache directory and index.
 type Namespace struct {
-	cache      *Cache
-	key        string
-	libraryKey string
-	dir        string
+	pendingBlobs map[string]bool // protected by mu
+	cache        *Cache
+	key          string
+	libraryKey   string
+	dir          string
 
 	mu                  sync.Mutex
 	declared            Quota
@@ -1142,7 +1159,7 @@ func (n *Namespace) LookupKey(key string) (Ref, bool) {
 		n.mu.Unlock()
 		return "", false
 	}
-	if !e.Retained && n.expiredAtLocked(n.keyCreated[key], now) {
+	if n.pendingBlobs[h] || (!e.Retained && n.expiredAtLocked(n.keyCreated[key], now)) {
 		n.mu.Unlock()
 		return "", false
 	}
@@ -1342,6 +1359,9 @@ func verifiedBlobTarget(ctx context.Context, path string, size int64, digest str
 		return nil, err
 	}
 	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1390,6 +1410,16 @@ func verifyBlobBytes(ctx context.Context, r io.Reader, size int64, digest string
 func (n *Namespace) publishBlobLocked(ctx context.Context, staged, hash string, size int64) (reused bool, err error) {
 	path := n.blobPath(hash)
 	if n.isOpenLocked(hash) {
+		if n.pendingBlobs[hash] {
+			return false, ErrFileInUse
+		}
+		if n.cache.options.Shared {
+			lease, err := n.lease("read", hash, false)
+			if err != nil {
+				return false, err
+			}
+			defer lease.Close()
+		}
 		verified, err := verifiedBlobTarget(ctx, path, size, hash)
 		if err != nil {
 			return false, err
@@ -1491,6 +1521,13 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 	nowNs := now.UnixNano()
 
 	n.mu.Lock()
+	if n.pendingBlobs[hash] {
+		n.mu.Unlock()
+		if recordAccess && n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "evicting")
+		}
+		return nil, ErrNotFound
+	}
 	e := n.blobs[hash]
 	if e == nil {
 		n.mu.Unlock()
@@ -1512,17 +1549,33 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 		}
 		return nil, ErrNotFound
 	}
+	var lease *os.File
+	if n.cache.options.Shared {
+		lease, err = n.lease("read", hash, false)
+		if err != nil {
+			n.mu.Unlock()
+			if errors.Is(err, ErrFileInUse) {
+				if recordAccess && n.cache.debugOn(context.Background()) {
+					n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "evicting")
+				}
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+	}
 	path := n.blobPath(hash)
 	f, err := os.Open(path)
 	if err == nil {
 		info, statErr := f.Stat()
 		if statErr != nil {
 			f.Close()
+			n.releaseLeaseLocked("read", hash, lease)
 			n.mu.Unlock()
 			return nil, statErr
 		}
 		if !matchesBlobFile(info, e.Size) {
 			f.Close()
+			n.releaseLeaseLocked("read", hash, lease)
 			if e.Retained {
 				n.mu.Unlock()
 				return nil, fmt.Errorf("blobcache: invalid retained file %s", ref)
@@ -1538,6 +1591,7 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 		}
 	}
 	if err != nil {
+		n.releaseLeaseLocked("read", hash, lease)
 		if recordAccess && errors.Is(err, fs.ErrNotExist) && !n.isOpenLocked(hash) {
 			n.dropEntryLocked(hash)
 			n.dirty = true
@@ -1553,15 +1607,6 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 			return nil, ErrNotFound
 		}
 		return nil, err
-	}
-	var lease *os.File
-	if n.cache.options.Shared {
-		lease, err = n.lease("read", hash, false)
-		if err != nil {
-			f.Close()
-			n.mu.Unlock()
-			return nil, err
-		}
 	}
 	n.openCounts[hash]++
 	if recordAccess {
@@ -1599,7 +1644,7 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 }
 
 func (n *Namespace) isOpenLocked(hash string) bool {
-	return n.openCounts[hash] > 0 || n.remoteBusy("read", hash)
+	return n.pendingBlobs[hash] || n.openCounts[hash] > 0 || n.remoteBusy("read", hash)
 }
 
 func (n *Namespace) releaseOpen(hash string) {
@@ -1686,7 +1731,7 @@ func (n *Namespace) removeFile(hash string, retained bool) (int64, error) {
 	if entry == nil {
 		return 0, ErrNotFound
 	}
-	if entry.Retained != retained || n.openCounts[hash] > 0 {
+	if entry.Retained != retained || n.pendingBlobs[hash] || n.openCounts[hash] > 0 {
 		return 0, ErrFileInUse
 	}
 	busy, err := n.remoteLeaseBusy("read", hash)

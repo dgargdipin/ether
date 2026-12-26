@@ -22,25 +22,12 @@ func (i *instance) mediaSegments(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
+	key, err := i.resolveItemKey(r, v, r.PathValue("itemId"))
 	if err != nil {
-		scope, scopeErr := i.versionScope(r, v)
-		if scopeErr != nil || i.host.VersionHandles == nil {
-			http.NotFound(w, r)
-			return
-		}
-		wireID := r.PathValue("itemId")
-		target, resolveErr := i.host.VersionHandles.Resolve(i.identityContext(r), scope, wireID)
-		if resolveErr == nil && target.Item != 0 {
-			key = target.Item
-		} else if listed, ok := i.resolveListedItem(r, scope, wireID); ok {
-			key = listed.Item
-		} else {
-			http.NotFound(w, r)
-			return
-		}
+		http.NotFound(w, r)
+		return
 	}
-	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key})
+	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key, MarkersOnly: true})
 	if err != nil {
 		http.NotFound(w, r)
 		return

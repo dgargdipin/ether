@@ -164,7 +164,7 @@ function RuleTrigger({
       type="button"
       title={summary && summary !== label ? summary : undefined}
       onClick={() => onOpenRule(refOf(ruleId))}
-      className="text-left text-primary hover:underline"
+      className="text-left text-primary hover:underline max-md:py-1.5"
     >
       {label}
     </button>
@@ -207,7 +207,7 @@ export function ExceptionPill({
     <button
       type="button"
       onClick={() => onOpenRule(refOf(exception.ruleId))}
-      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-bg-subtle px-2.5 py-1 text-left text-xs transition-colors hover:border-primary/40 hover:bg-primary/5"
+      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-bg-subtle px-2.5 py-1 text-left text-xs transition-colors hover:border-primary/40 hover:bg-primary/5 max-md:min-h-10"
     >
       <span className="text-fg-muted">{ruleBadgeLabel(ref)}</span>
       <span className="text-fg">{effect ? `${ref.summary} → ${effect}` : ref.summary}</span>
@@ -416,7 +416,7 @@ export function SummaryCellView({
             <button
               type="button"
               onClick={() => onOpenRule({ fallback: where })}
-              className="text-left text-fg-muted hover:text-fg hover:underline"
+              className="text-left text-fg-muted hover:text-fg hover:underline max-md:py-1.5"
             >
               {where === "away" && cell.source !== "defaultAway"
                 ? t("Everyone else, away: same as at home")

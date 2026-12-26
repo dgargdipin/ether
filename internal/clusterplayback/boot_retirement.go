@@ -174,9 +174,13 @@ func (r *Runtime) preserveDeadBootRecovery(ctx context.Context, route Route) (bo
 	r.mu.Lock()
 	x := r.executions[route.Fence.Session]
 	stopped := x != nil && x.route.Fence == route.Fence && (x.stopping || x.retired)
+	localRecoverable := x != nil && !x.stopping && !x.retired && (x.localFallback != nil || (x.route.Fence == route.Fence && r.o.LocalRecovery != nil))
 	r.mu.Unlock()
 	if stopped {
 		return false, nil
+	}
+	if localRecoverable {
+		return true, nil
 	}
 	a, err := r.readExecutionAdmission(ctx, route)
 	if err != nil {

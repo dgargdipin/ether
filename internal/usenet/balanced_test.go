@@ -2,6 +2,7 @@ package usenet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -140,12 +141,12 @@ func TestMissHintDemotesWithinTier(t *testing.T) {
 	}
 }
 
-// A hint reorders inside a tier only: in priority order a demoted head
-// provider stays ahead of the next tier.
+// A provider with a hit stays in its tier despite repeated misses.
 func TestMissHintStaysInTier(t *testing.T) {
 	providers, _ := providersByPriority(t, 0)
 	f := newFetcher(t, providers, Options{})
 	hint := &core.ProviderMissHint{}
+	hint.Hit(poolFor(t, f, "a").key)
 	for range core.ProviderMissDemote {
 		hint.Miss(poolFor(t, f, "a").key)
 	}
@@ -156,5 +157,35 @@ func TestMissHintStaysInTier(t *testing.T) {
 	}
 	if fmt.Sprint(got) != "[a b block]" {
 		t.Fatalf("order %v", got)
+	}
+}
+
+func TestWholeFileMissRoutesAcrossRegularTiers(t *testing.T) {
+	providers, srv := providersByPriority(t, 0, "learn-1@test", "learn-2@test", "learn-3@test", "next@test")
+	srv["a"].Remove("learn-1@test", "learn-2@test", "learn-3@test", "next@test")
+	addSeg(t, srv["a"], "fallback@test", []byte("regular"))
+	addSeg(t, srv["block"], "fallback@test", []byte("block"))
+	f := newFetcher(t, providers, Options{KeepAlive: -1})
+	hint := &core.ProviderMissHint{}
+	ctx := core.WithProviderMissHint(t.Context(), hint)
+	for _, id := range []string{"learn-1@test", "learn-2@test", "learn-3@test", "next@test"} {
+		if _, err := f.Body(ctx, id, nil, core.PriorityReadahead); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if srv["a"].BodyRequests("learn-3@test") != 1 || srv["a"].BodyRequests("next@test") != 0 {
+		t.Fatal("the primary should be asked during learning and skipped after demotion")
+	}
+	if _, err := f.Body(ctx, "absent@test", nil, core.PriorityReadahead); !errors.Is(err, core.ErrArticleMissing) {
+		t.Fatalf("missing proof = %v", err)
+	}
+	for _, id := range []string{"a", "b", "block"} {
+		if srv[id].BodyRequests("absent@test") != 1 {
+			t.Fatalf("%s did not answer the missing article", id)
+		}
+	}
+	data, err := f.Body(ctx, "fallback@test", nil, core.PriorityReadahead)
+	if err != nil || string(data) != "regular" || srv["block"].BodyRequests("fallback@test") != 0 {
+		t.Fatalf("regular fallback = %q, %v", data, err)
 	}
 }

@@ -14,6 +14,8 @@ import { ErrorPanel } from "../../components/feedback";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { t } from "../../i18n";
 import { ApiError, api, apiFetch } from "../../lib/api";
+import { isPlainObject } from "../../lib/format";
+import { containerAddressNote } from "../../lib/health";
 import { useAsync } from "../../lib/hooks";
 import { SchemaField, type FieldDef } from "../settings/SchemaForm";
 import * as schema from "../settings/schema";
@@ -85,7 +87,7 @@ function group(id: string) {
  * Public address, port, extra URLs, trusted reverse proxies and certificate
  * every app uses to reach this server from outside.
  */
-export function AwayFromHome() {
+export function AwayFromHome({ remote }: { remote?: unknown }) {
   const proxyLocked = useAppOptional()?.boot.locked?.includes("server.trustedProxyCIDRs");
   const config = useAsync(() => api.getConfig(), []);
   const address = group("address");
@@ -247,6 +249,12 @@ export function AwayFromHome() {
         {publicUrl ? <PublicUrlEnvironmentNote env={publicUrl} /> : null}
         {fields(address.more, "plex")}
       </MoreOptions>
+      {isPlainObject(remote) && remote.containerOnly === true ? (
+        <Alert variant="warning" role="status">
+          <AlertTitle>{t("Plex apps can't reach this server")}</AlertTitle>
+          <AlertDescription>{containerAddressNote(remote)}</AlertDescription>
+        </Alert>
+      ) : null}
       {fields(address.fields, "plex")}
       {untrusted.map((p) => {
         const entry = p.name || p.address;

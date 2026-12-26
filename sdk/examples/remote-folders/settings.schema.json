@@ -1,0 +1,140 @@
+{
+  "fields": [
+    {
+      "key": "webdavAddress",
+      "kind": "text",
+      "label": "$t:addressLabel",
+      "hint": "$t:addressHint"
+    },
+    {
+      "key": "webdavUser",
+      "kind": "secret",
+      "label": "$t:userLabel"
+    },
+    {
+      "key": "webdavPassword",
+      "kind": "secret",
+      "label": "$t:passwordLabel"
+    },
+    {
+      "key": "webdavFolderPicks",
+      "kind": "multiSelect",
+      "search": true,
+      "label": "$t:pickFolders",
+      "hint": "$t:pickHint"
+    },
+    {
+      "key": "webdavFolders",
+      "kind": "textarea",
+      "label": "$t:foldersLabel",
+      "hint": "$t:foldersHint"
+    },
+    {
+      "key": "webdavConnections",
+      "kind": "number",
+      "label": "$t:connectionsLabel",
+      "hint": "$t:connectionsHint",
+      "default": 2,
+      "min": 2,
+      "max": 4,
+      "step": 1
+    },
+    {
+      "key": "webdavArrFolder",
+      "kind": "text",
+      "label": "$t:arrFolderLabel",
+      "hint": "$t:arrFolderHint"
+    },
+    {
+      "key": "sftpAddress",
+      "kind": "text",
+      "label": "$t:addressLabel",
+      "hint": "$t:sftpAddressHint",
+      "placeholder": "files.example.net:22"
+    },
+    {
+      "key": "sftpFingerprint",
+      "kind": "select",
+      "label": "$t:sftpPinLabel",
+      "hint": "$t:sftpPinHint",
+      "optionsFrom": "sftpFingerprint"
+    },
+    {
+      "key": "sftpUser",
+      "kind": "secret",
+      "label": "$t:userLabel"
+    },
+    {
+      "key": "sftpSignIn",
+      "kind": "select",
+      "label": "$t:sftpSignIn",
+      "default": "password",
+      "options": [
+        {
+          "value": "password",
+          "label": "$t:passwordLabel"
+        },
+        {
+          "value": "key",
+          "label": "$t:sftpKeyLabel"
+        }
+      ]
+    },
+    {
+      "key": "sftpPassword",
+      "kind": "secret",
+      "label": "$t:passwordLabel",
+      "visibleWhen": {
+        "key": "sftpSignIn",
+        "equals": "password"
+      }
+    },
+    {
+      "key": "sftpPrivateKey",
+      "kind": "secret",
+      "label": "$t:sftpKeyLabel",
+      "visibleWhen": {
+        "key": "sftpSignIn",
+        "equals": "key"
+      }
+    },
+    {
+      "key": "sftpPassphrase",
+      "kind": "secret",
+      "label": "$t:sftpPassphrase",
+      "visibleWhen": {
+        "key": "sftpSignIn",
+        "equals": "key"
+      }
+    },
+    {
+      "key": "sftpFolderPicks",
+      "kind": "multiSelect",
+      "search": true,
+      "label": "$t:pickFolders",
+      "hint": "$t:pickHint"
+    },
+    {
+      "key": "sftpFolders",
+      "kind": "textarea",
+      "label": "$t:foldersLabel",
+      "hint": "$t:foldersHint"
+    },
+    {
+      "key": "sftpConnections",
+      "kind": "number",
+      "label": "$t:connectionsLabel",
+      "hint": "$t:connectionsHint",
+      "default": 2,
+      "min": 2,
+      "max": 4,
+      "step": 1
+    },
+    {
+      "key": "sftpArrFolder",
+      "kind": "text",
+      "label": "$t:arrFolderLabel",
+      "hint": "$t:arrFolderHint"
+    }
+  ]
+}

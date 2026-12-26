@@ -345,6 +345,13 @@ func TestDurableDiskCacheAndLookupCached(t *testing.T) {
 		Client:   srv.Client(),
 		Now:      func() time.Time { return now.Add(time.Hour) },
 	})
+	if _, _, ok := s2.TitleIDsCached(AniList, 301); ok {
+		t.Fatal("title search read disk while the index was cold")
+	}
+	s2.WarmTitleCache()
+	if ids, typ, ok := s2.TitleIDsCached(AniList, 301); !ok || ids.TMDB != 1000 || typ != core.TypeShow {
+		t.Fatalf("title lookup after disk warm-up: %+v %q ok=%v", ids, typ, ok)
+	}
 	if id, episode, ok := s2.LookupCached(ep(1000, 1, 5, 5), AniList); !ok || id != 301 || episode != 5 {
 		t.Fatalf("warm LookupCached from disk: %d:%d ok=%v", id, episode, ok)
 	}
@@ -363,5 +370,70 @@ func TestDurableDiskCacheAndLookupCached(t *testing.T) {
 	}
 	if _, _, ok, err := s2.Lookup(context.Background(), ep(1000, 1, 5, 5), AniList); err != nil || !ok || hits.Load() != 2 {
 		t.Fatalf("expired Lookup refresh: ok=%v err=%v hits=%d, want hits=2", ok, err, hits.Load())
+	}
+}
+
+func TestTitleIDsCachedMapsAnimeIDsToTitles(t *testing.T) {
+	srv := serve(t, fixture, nil)
+	s := New(Options{URL: srv.URL, Client: srv.Client()})
+	if _, _, ok := s.TitleIDsCached(AniList, 301); ok {
+		t.Fatal("answered before the dataset was loaded")
+	}
+	if _, _, _, err := s.Lookup(context.Background(), core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{TMDB: 5000}}, Kitsu); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		db   string
+		id   int64
+		ids  core.IDs
+		typ  core.MediaType
+		ok   bool
+	}{
+		{"anilist show", AniList, 301, core.IDs{TMDB: 1000}, core.TypeShow, true},
+		{"mal cour of a show", MAL, 59131, core.IDs{TMDB: 226119}, core.TypeShow, true},
+		{"kitsu film", Kitsu, 108, core.IDs{TMDB: 5000}, core.TypeMovie, true},
+		{"same number in another database", Kitsu, 301, core.IDs{TMDB: 6000}, core.TypeMovie, true},
+		{"unknown id", AniList, 424242, core.IDs{}, "", false},
+	} {
+		ids, typ, ok := s.TitleIDsCached(tc.db, tc.id)
+		if ids != tc.ids || typ != tc.typ || ok != tc.ok {
+			t.Errorf("%s: got %+v %q %v, want %+v %q %v", tc.name, ids, typ, ok, tc.ids, tc.typ, tc.ok)
+		}
+	}
+}
+
+func TestTitleIDsCachedRejectsConflictingMappings(t *testing.T) {
+	records, err := parseFribbRecords(strings.NewReader(`[
+		{"mal_id":1,"themoviedb_id":{"tv":11},"tvdb_id":21},
+		{"mal_id":2,"themoviedb_id":{"tv":12}},
+		{"mal_id":2,"tvdb_id":22},
+		{"mal_id":3,"themoviedb_id":{"movie":13},"tvdb_id":23},
+		{"mal_id":4,"themoviedb_id":{"tv":14},"tvdb_id":[24,25]},
+		{"mal_id":5,"tvdb_id":26},
+		{"mal_id":6,"themoviedb_id":{"movie":[16,17]}}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Options{})
+	var feeds [feedCount]feedState
+	feeds[primaryFeed].records = records
+	s.idx.Store(indexFromFeeds(feeds))
+	for _, tc := range []struct {
+		id   int64
+		want core.IDs
+	}{
+		{1, core.IDs{TMDB: 11}},
+		{2, core.IDs{}},
+		{3, core.IDs{}},
+		{4, core.IDs{}},
+		{5, core.IDs{TVDB: 26}},
+		{6, core.IDs{}},
+	} {
+		ids, _, ok := s.TitleIDsCached(MAL, tc.id)
+		if ids != tc.want || ok != (tc.want != (core.IDs{})) {
+			t.Errorf("mal:%d = %+v, ok=%v, want %+v", tc.id, ids, ok, tc.want)
+		}
 	}
 }

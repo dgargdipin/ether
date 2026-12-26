@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -65,6 +66,7 @@ type Person struct {
 // [series]). Real hierarchy parents carry Key; synthetic facet-backed parents
 // (such as a 1-level book's series facet) carry FacetID (e.g. "facet:series:Dune").
 type TitleParent struct {
+	BackdropPath string    `json:"-"`
 	UpdatedAt    time.Time `json:"-"`
 	Key          RatingKey `json:"-"`
 	FacetID      string    `json:"facetId,omitempty"`
@@ -105,6 +107,13 @@ type TitleFact struct {
 	Value string `json:"value"`
 }
 
+// PosterBrand describes a show's original network or a movie's first production company.
+type PosterBrand struct {
+	ID       int    `json:"id,omitempty"`
+	Name     string `json:"name,omitempty"`
+	LogoPath string `json:"logoPath,omitempty"`
+}
+
 // Title is a catalogue item: movie, show, season or episode. Image paths are
 // TMDB paths ("/abc.jpg"); the front end turns them into URLs.
 type Title struct {
@@ -114,8 +123,18 @@ type Title struct {
 	ManualType   string    `json:"manualType,omitempty"`
 	ManualSearch string    `json:"-"`
 
+	// AwaitingEpisodeRelease marks a metadata-only episode in a client listing.
+	AwaitingEpisodeRelease bool `json:"-"`
+
+	// Season summary counts are provisional until the episode mirror commits.
+	SeasonSummaryOnly         bool `json:"-"`
+	SeasonSummaryEpisodeCount int  `json:"-"`
+
 	AttachedSource bool `json:"-"`
-	ManualArtwork  int  `json:"-"`
+	// VideoRelease marks a film TMDB files as a video (a premiere special, a
+	// recorded concert). Only a title fresh from TMDB carries it.
+	VideoRelease  bool `json:"-"`
+	ManualArtwork int  `json:"-"`
 
 	// Plugin kind projections (spec §6.3, additive). KindLevel is the
 	// declared MediaKindMeta level key a projected plugin item came from
@@ -134,6 +153,7 @@ type Title struct {
 	CatalogAddedAt         int64                  `json:"-"` // catalogue insertion in Unix seconds
 	PluginAddedAt          int64                  `json:"-"`
 	KindLaunchable         bool                   `json:"-"` // a client runtime opens this item instead of a media stream
+	KindAllowStereo        bool                   `json:"-"`
 	KindPresentation       *KindTitlePresentation `json:"-"`
 	LandscapeCard          bool                   `json:"-"`
 	DateDisplay            string                 `json:"-"`
@@ -159,15 +179,17 @@ type Title struct {
 
 	// Media class, role, and structured non-video presentation metadata
 	// (docs/plugin-kinds.md, additive). Never serialized to catalogue caches.
-	MediaClass   MediaClass    `json:"-"`
-	MediaRole    MediaRole     `json:"-"`
-	RecordingID  string        `json:"-"` // shared by every release of one recording (KindItem.Recording)
-	IndexDisplay string        `json:"-"` // optional display string for fractional/non-integer series index (e.g. "1.5")
-	Disc         int           `json:"-"` // disc / volume number for multi-disc albums
-	MediaParents []TitleParent `json:"-"` // ancestors nearest first
-	MediaCredits []MediaCredit `json:"-"` // declared credits preserving role
-	MediaReading *TitleReading `json:"-"` // readable document metadata (format, pages)
-	MediaFacts   []TitleFact   `json:"-"` // plain label/value detail facts
+	MediaClass       MediaClass    `json:"-"`
+	MediaRole        MediaRole     `json:"-"`
+	RecordingID      string        `json:"-"` // shared by every release of one recording (KindItem.Recording)
+	ReleaseGroupMBID string        `json:"-"` // MusicBrainz release-group UUID for on-demand Cover Art Archive fallback
+	ReleaseMBID      string        `json:"-"` // MusicBrainz release UUID for on-demand Cover Art Archive fallback
+	IndexDisplay     string        `json:"-"` // optional display string for fractional/non-integer series index (e.g. "1.5")
+	Disc             int           `json:"-"` // disc / volume number for multi-disc albums
+	MediaParents     []TitleParent `json:"-"` // ancestors nearest first
+	MediaCredits     []MediaCredit `json:"-"` // declared credits preserving role
+	MediaReading     *TitleReading `json:"-"` // readable document metadata (format, pages)
+	MediaFacts       []TitleFact   `json:"-"` // plain label/value detail facts
 
 	// Seasons and episodes.
 	EpisodeOrder      EpisodeOrder `json:"-"`
@@ -201,6 +223,12 @@ type Title struct {
 	// one exists). Empty when the year came from a premiere or the release
 	// itself. Not serialized.
 	PrimaryReleased time.Time `json:"-"`
+	// FirstPublicScreening is the earliest dated premiere, theatrical or digital release.
+	FirstPublicScreening time.Time `json:"-"`
+	// HomeVideoReleased is the earliest digital or physical release, excluding TV airings.
+	HomeVideoReleased time.Time `json:"-"`
+	// TheatricalReleaseKnown records cinema evidence, including undated screenings.
+	TheatricalReleaseKnown bool `json:"-"`
 	// YearSource records which date produced Year: primary, premiere,
 	// released, none, or missing. Empty means a row stored before that
 	// date was kept. Not serialized.
@@ -214,8 +242,9 @@ type Title struct {
 	Runtime                     time.Duration `json:"runtime,omitempty"`
 	Status                      string        `json:"status,omitempty"` // TMDB status: Released, In Production, Ended...
 
-	Genres   []string `json:"genres,omitempty"`
-	Keywords []string `json:"keywords,omitempty"` // TMDB keywords (lower-case), for content-based recommendations
+	Genres             []string `json:"genres,omitempty"`
+	PlayedCreditsScene string   `json:"-"`                  // Positive evidence from a played movie.
+	Keywords           []string `json:"keywords,omitempty"` // TMDB keywords (lower-case), for content-based recommendations
 	// AlternativeTitles are other names the title goes by (TMDB alternative
 	// titles: romanized originals, regional and working titles). Release
 	// matching only; never serialized (additive). Episodes and seasons carry
@@ -255,12 +284,22 @@ type Title struct {
 	SearchScore float64 `json:"-"`
 	// SearchExactName is the folded name that matched the query exactly.
 	SearchExactName string `json:"-"`
+	// SearchOutside marks a search result the library does not hold: a
+	// long-tail title or a provider's hit. Never persisted.
+	SearchOutside bool `json:"-"`
 
 	PosterPath   string `json:"posterPath,omitempty"`
 	BackdropPath string `json:"backdropPath,omitempty"`
 	StillPath    string `json:"stillPath,omitempty"` // episodes
 	LogoPath     string `json:"logoPath,omitempty"`
 	ThumbPath    string `json:"-"` // plugin item 16:9 thumb role when present
+	// PosterBrand is the original TV network or the first movie production company.
+	PosterBrand *PosterBrand `json:"-"`
+	// TitledBackdropPath holds the best language-tagged landscape artwork path
+	// captured alongside title details, with TitledBackdropLanguage recording its
+	// ISO 639-1 tag.
+	TitledBackdropPath     string `json:"-"`
+	TitledBackdropLanguage string `json:"-"`
 
 	Cast      []Person `json:"cast,omitempty"`
 	Directors []Person `json:"directors,omitempty"`
@@ -333,6 +372,18 @@ func CompareEpisodeSequence(a, b Title) int {
 		return order
 	}
 	return cmp.Compare(a.Key, b.Key)
+}
+
+// HasEpisodeNumbering reports whether to show TV season and episode numbers.
+// Plugin hierarchy projections can use TypeEpisode for any playable child.
+func (t Title) HasEpisodeNumbering() bool {
+	return t.Type == TypeEpisode && (!t.Key.IsPluginKey() ||
+		t.MediaRole == MediaRoleEpisode && (t.MediaClass == "" || t.MediaClass == MediaClassVideo))
+}
+
+// IsPersonalHomeVideo identifies a native personal-library video leaf.
+func (t Title) IsPersonalHomeVideo() bool {
+	return t.Key.IsLocalFileKey() && t.KindLevel == "video" && t.MBItemType == "Video"
 }
 
 // EpisodeShowKey identifies the series of an episode, including episodes
@@ -418,18 +469,31 @@ var (
 	ErrBudgetExhausted     = errors.New("indexer daily budget exhausted")
 	ErrIndexerHostBusy     = errors.New("indexer host busy")
 	ErrStreamLimit         = errors.New("stream limit reached")
+	ErrPlexSignInRejected  = errors.New("This device's Plex sign-in wasn't accepted")
 	ErrUnauthorized        = errors.New("unauthorized")
+	ErrForbidden           = errors.New("frontend: forbidden")
 	// ErrPolicyUnconfirmed means the durable policy store could not be read.
 	// Callers may keep an unrestricted cached decision. Restricted viewers fail closed.
 	ErrPolicyUnconfirmed = errors.New("policy store unavailable")
 	// ErrSeekUnavailable means a page's seek title no longer matches its
 	// filter; the caller pages by offset instead.
-	ErrSeekUnavailable = errors.New("seek title unavailable")
+	ErrSeekUnavailable        = errors.New("seek title unavailable")
+	ErrLibraryPageUnavailable = errors.New("cannot open this page of the library")
 	// ErrVideoTranscodingDisabled means delivery requires re-encoding video
 	// while transcode.videoTranscoding is set to "off".
 	ErrVideoTranscodingDisabled error = videoTranscodingDisabledError{}
 	ErrClientConversionRefused        = errors.New("client requested playback without conversion")
 )
+
+// ChannelSourceLimitError means that every copy of a title that is left is
+// above the bitrate limit of the channel's request. It comes with
+// ErrNotAvailable.
+type ChannelSourceLimitError struct {
+	// NeedsKbps is the limit that lets the smallest of them in, as a last resort.
+	NeedsKbps int
+}
+
+func (*ChannelSourceLimitError) Error() string { return "source exceeds channel delivery budget" }
 
 type videoTranscodingDisabledError struct{}
 
@@ -446,6 +510,16 @@ var ErrSourceLayoutUnknown = errors.New("media files could not be identified")
 // no playable candidate.
 var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", ErrReleaseRejected)
 
+const ReasonNotMediaFile = "Not a media file"
+
+// ErrNotMediaFile identifies a release rejected for executable content.
+var ErrNotMediaFile = notMediaFileError{}
+
+type notMediaFileError struct{}
+
+func (notMediaFileError) Error() string { return ReasonNotMediaFile }
+func (notMediaFileError) Unwrap() error { return ErrReleaseRejected }
+
 const KindNoPlayableVersionMessage = "No playable version found"
 
 // PlaybackRejectionReason identifies server-approved details for client display.
@@ -453,13 +527,28 @@ type PlaybackRejectionReason uint8
 
 const PlaybackRejectionSceneDateMismatch PlaybackRejectionReason = 1
 
-// ErrNoCopyFound reports that a search returned no releases.
+// ErrNoCopyFound reports that a search found no copies of the requested title.
 var ErrNoCopyFound error = noCopyFoundError{}
 
 type noCopyFoundError struct{}
 
 func (noCopyFoundError) Error() string { return "No copy was found" }
 func (noCopyFoundError) Unwrap() error { return ErrNotAvailable }
+
+// OnlyDifferentTitlesError carries the owner's reason for a no-copy outcome.
+type OnlyDifferentTitlesError struct {
+	// Title is the parsed name of the search's sole candidate, when known.
+	Title string
+}
+
+func (e *OnlyDifferentTitlesError) Error() string {
+	if e.Title != "" {
+		return fmt.Sprintf("The only copy found was for a different title (%s).", e.Title)
+	}
+	return "The search only found copies for other titles."
+}
+
+func (*OnlyDifferentTitlesError) Unwrap() error { return ErrNoCopyFound }
 
 // NoProfileReleaseError carries the quality profile used for a search with no match.
 type NoProfileReleaseError struct {
@@ -662,6 +751,8 @@ type User struct {
 	// Timestamps are internal identity metadata and do not change existing wire JSON.
 	CreatedAt time.Time `json:"-"`
 	UpdatedAt time.Time `json:"-"`
+	// DefaultVelaSkinID is the optional default for this viewer’s Vela profile.
+	DefaultVelaSkinID string `json:"-"`
 	// Delegated marks short-lived server credentials; these never grant owner access.
 	Delegated bool `json:"-"`
 	// PlexRestricted marks a managed Plex Home profile.
@@ -724,16 +815,30 @@ func embeddedImageSubtitleFormat(codec string) string {
 }
 
 type ClientCaps struct {
-	Screen                       ScreenSize `json:"screen,omitzero"`
+	// RestartSourceID carries an authenticated delivery binding's previous
+	// source ID into local playback accounting.
+	RestartSourceID string `json:"-"`
+	// RestartRangeStart is the requested byte position of a continuing part.
+	RestartRangeStart int64 `json:"-"`
+	// NoDeviceFit selects a source for storage or availability without a playback device.
+	NoDeviceFit                  bool       `json:"-"`
+	Screen                       ScreenSize `json:"-"`
 	ImageSubtitleWindowsExplicit bool       `json:"imageSubtitleWindowsExplicit,omitempty"`
 	// StaticRead scopes a MediaBrowser file fallback to its own playback slot.
 	StaticRead         bool `json:"-"`
 	DVProfilesExplicit bool `json:"dvProfilesExplicit,omitempty"` // preserves an explicit empty profile set
 	// DVProfileVariants restricts client-declared profiles to the exact input variants.
 	DVProfileVariants []string `json:"dvProfileVariants,omitempty"`
+	// DV7Declared preserves Vela's profile 7 declaration for original playback
+	// independently of the registry profiles used for streams.
+	DV7Declared bool `json:"dv7Declared,omitempty"`
 	// DV81Declared records an affirmative 8.1 declaration from a client
 	// whose protocol represents Dolby Vision variants outside that list.
 	DV81Declared bool `json:"dv81Declared,omitempty"`
+	// DV81FMP4HLS allows preserving Dolby Vision 8.1 video in fMP4 HLS.
+	DV81FMP4HLS bool `json:"dv81Fmp4Hls,omitempty"`
+	// DV81Unsupported records a profile's explicit refusal of DV 8.1.
+	DV81Unsupported bool `json:"dv81Unsupported,omitempty"`
 	// DVProfilesForced records an owner-forced non-empty Dolby Vision profile list.
 	DVProfilesForced bool `json:"-"`
 	// ForcedOverrideApplied records a runtime declaration replaced by an owner edit.
@@ -741,21 +846,36 @@ type ClientCaps struct {
 	OwnerPlayback         OwnerPlaybackCaps `json:"-"`
 	// Broadcast inputs are selected for the channel rendition, independently
 	// of viewer quality preferences. Exclusions last only for this airing.
-	BroadcastBitrateKbps  int      `json:"-"`
+	BroadcastBitrateKbps int `json:"-"`
+	// BroadcastLastResort also takes copies a channel otherwise never opens,
+	// a remux or one of unknown length: there is no other.
+	BroadcastLastResort   bool     `json:"-"`
 	BroadcastExclude      []string `json:"-"`
 	BroadcastReadyRelease string   `json:"-"`
+	// BroadcastPreloadSource prepares a larger channel source ahead of time,
+	// so the ordinary channel limit on source size does not apply.
+	BroadcastPreloadSource bool `json:"-"`
+	// BroadcastSourceMaxHeight is 2160 only for a fixed 4K channel whose
+	// source decoder can convert HDR to SDR. It applies to early preparation.
+	BroadcastSourceMaxHeight int `json:"-"`
 
+	// ClientAttemptID groups refusals for a client-chosen playback session.
+	ClientAttemptID string `json:"-"`
 	// Playback telemetry is supplied by the adapter.
 	InferBuffering      bool `json:"inferBuffering,omitempty"`
 	NoPlaybackTelemetry bool `json:"noPlaybackTelemetry,omitempty"`
 
 	// LiveRecoveryEncode requires an encoded live timeline for this tune.
 	LiveRecoveryEncode bool `json:"-"`
+	// LiveAudioProcessing carries explicit playback overrides to the live worker.
+	LiveAudioProcessing AudioProcessing `json:",omitzero"`
 
 	// BestEffortLiveStart bounds startup waits; playlist requests finish admission.
 	BestEffortLiveStart bool `json:"bestEffortLiveStart,omitempty"`
 	// NativeBrowserLiveHLS requires the browser's minimum startup window.
 	NativeBrowserLiveHLS bool `json:"-"`
+	// GuidePreview marks a live session requested by a guide preview.
+	GuidePreview bool `json:"guidePreview,omitempty"`
 	// DeferLivePlaylist permits a cold virtual tune to finish admission before media is published.
 	DeferLivePlaylist bool `json:"-"`
 	// ProbeLiveWithoutCodecs requires codec analysis even without declared codecs.
@@ -869,6 +989,9 @@ type ClientCaps struct {
 	// videoDecoders=h264{resolution:1080} declaration. MaxHeight stays the
 	// ceiling of the tallest codec the client decodes (additive).
 	VideoMaxHeights map[string]int `json:"videoMaxHeights,omitempty"`
+	// VideoMaxBitrates bounds one decoder or transcode target codec when
+	// a profile declares per-codec video.bitrate limits (additive).
+	VideoMaxBitrates map[string]int `json:"videoMaxBitrates,omitempty"`
 
 	// SegmentedSurroundOff keeps Dolby/DTS/TrueHD audio out of
 	// segmented output because a start stalled on it for this client.
@@ -878,6 +1001,10 @@ type ClientCaps struct {
 	// SegmentedDTSOff flags a streaming profile that advertises DTS as an
 	// output target without declaring that it can play DTS audio.
 	SegmentedDTSOff bool `json:"segmentedDTSOff,omitempty"`
+
+	// MatroskaHLSLimitEAC3To51 marks a Plex player that stalls on copied
+	// E-AC-3 above 5.1 in Matroska HLS.
+	MatroskaHLSLimitEAC3To51 bool `json:"matroskaHlsLimitEac3To51,omitempty"`
 
 	// AlwaysEncodeVideo forces every transcoded or remuxed video stream for
 	// this client onto the encoded path (keyframes on segment boundaries)
@@ -928,6 +1055,39 @@ func FilterOutSurroundAudio(codecs []string) []string {
 		}
 	}
 	return kept
+}
+
+// Widens reports whether c allows something prev did not: a raised bitrate
+// or resolution limit, video conversion allowed again, HDR or Dolby Vision
+// turned on, another original-playback choice or another video codec. A
+// release picked under prev may then be lower than what c would select.
+func (c ClientCaps) Widens(prev ClientCaps) bool {
+	if prev.NoVideoTranscode && !c.NoVideoTranscode {
+		return true
+	}
+	if prev.MaxBitrateKbps > 0 && (c.MaxBitrateKbps == 0 || c.MaxBitrateKbps > prev.MaxBitrateKbps) {
+		return true
+	}
+	if prev.MaxHeight > 0 && (c.MaxHeight == 0 || c.MaxHeight > prev.MaxHeight) {
+		return true
+	}
+	if (c.HDR10 && !prev.HDR10) || (c.DolbyVision && !prev.DolbyVision) {
+		return true
+	}
+	if c.OriginalPlayback.Valid() && !reflect.DeepEqual(c.OriginalPlayback, prev.OriginalPlayback) {
+		return true
+	}
+	if len(prev.VideoCodecs) > 0 {
+		if len(c.VideoCodecs) == 0 {
+			return true
+		}
+		for _, codec := range c.VideoCodecs {
+			if !prev.SupportsVideo(codec) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // DeliveryVideoCodecs returns the containerized output decoder set.

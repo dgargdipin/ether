@@ -33,11 +33,6 @@ func Hash(rendererVersion string, doc, tokens, bindings, assetDigests, profile a
 	return hex.EncodeToString(sum[:])
 }
 
-// Encode uses half the available processors for frames. Audio is an optional path.
-func Encode(ctx context.Context, ffmpegPath string, frames func(int) *image.RGBA, n, fps int, audio, out string) error {
-	return WithWorkers(ctx, ffmpegPath, frames, n, fps, audio, out, max(1, runtime.GOMAXPROCS(0)/2))
-}
-
 // Options allows Signal loops to honor a negotiated session ceiling and size.
 type Options struct {
 	Workers, Width, Height int
@@ -163,6 +158,9 @@ func StartStream(ctx context.Context, ffmpegPath string, n, fps int, audio, out 
 		w.Abort()
 		return nil, e
 	}
+	// No reader pipes are exposed, so the waiter can own process reaping
+	// even when rendering exits before Close or Abort.
+	go func() { _ = cmd.Wait() }()
 	return w, nil
 }
 

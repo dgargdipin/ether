@@ -75,6 +75,8 @@ type Field struct {
 	Min         *float64 `json:"min,omitempty"`
 	Max         *float64 `json:"max,omitempty"`
 	Step        *float64 `json:"step,omitempty"`
+	// AutomaticValue is the stored value for the automatic mode of a number.
+	AutomaticValue *float64 `json:"automaticValue,omitempty"`
 	// Unit is shown beside number and bytes inputs ("GiB", "p", "chunks").
 	Unit extend.Text `json:"unit,omitempty"`
 	// Numeric stores select, list, multiSelect and orderedList values as

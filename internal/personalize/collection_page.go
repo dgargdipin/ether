@@ -11,15 +11,17 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
-	collectionRecent  = "collection-recent"
-	collectionPopular = "collection-popular"
-	collectionRated   = "collection-rated"
-	collectionGenre   = "collection-genre"
-	collectionRowSize = 20
+	collectionNetworkTrending = "network-trending"
+	collectionRecent          = "collection-recent"
+	collectionPopular         = "collection-popular"
+	collectionRated           = "collection-rated"
+	collectionGenre           = "collection-genre"
+	collectionRowSize         = 20
 )
 
 func collectionPageSources() []core.RowSourceInfo {
@@ -101,7 +103,21 @@ func (e *Engine) CollectionPageFor(ctx context.Context, user *core.User, hc core
 	}
 	rowID = strings.TrimPrefix(rowID, "home.")
 	for _, row := range e.planFor(ctx, user.ID, surfHome).rules {
-		if row.RowID != rowID || row.Source != SourceCollectionCards || row.row.CollectionPage == nil || !row.active(user.ID, hc) {
+		if row.RowID != rowID || !row.active(user.ID, hc) {
+			continue
+		}
+		if row.Source == SourceNetworks && key.IsHomeNetwork() {
+			cards, err := source.CollectionCardHeaders(ctx, user, []core.RatingKey{key})
+			if err != nil {
+				return nil, err
+			}
+			if card := cards[key]; card != nil {
+				return &core.CollectionPageLayout{Rows: []core.CollectionPageRow{{
+					ID: "network-trending", Name: card.Title, Source: core.RowSource{Kind: collectionNetworkTrending},
+				}}}, nil
+			}
+		}
+		if row.Source != SourceCollectionCards || row.row.CollectionPage == nil {
 			continue
 		}
 		if prefixSource, ok := source.(collectionCardPrefixSource); ok {
@@ -136,6 +152,17 @@ func (e *Engine) buildCollectionRows(ctx context.Context, page *core.CollectionP
 	rows := make([]core.HomeRow, 0, len(page.Rows))
 	var libraries []core.PageLibrary
 	for _, spec := range page.Rows {
+		if spec.Source.Kind == collectionNetworkTrending {
+			if len(members) > 0 {
+				label := rowtext.Template("Trending on {name}", "name", spec.Name)
+				row := core.HomeRow{HubID: spec.ID, RowID: spec.ID, Kind: spec.Source.Kind, Title: "Trending on " + spec.Name,
+					Items: members[:min(len(members), collectionRowSize)]}
+				row.Hub.TitleMessage = label
+				row.Present.Numbered = true
+				rows = append(rows, row)
+			}
+			continue
+		}
 		info, ok := collectionSource(spec.Source.Kind)
 		if !ok {
 			continue
@@ -203,8 +230,15 @@ func (e *Engine) previewCollectionPage(ctx context.Context, viewer *core.User, r
 		if err != nil {
 			return nil, err
 		}
+		batch := make([]core.Title, 0, len(found))
 		for _, key := range part {
-			if title, ok := found[key]; ok && (e.opts.Allowed == nil || e.opts.Allowed(user, &title)) {
+			if title, ok := found[key]; ok {
+				batch = append(batch, title)
+			}
+		}
+		allowed := e.policyFor(ctx, user, batch)
+		for _, key := range part {
+			if title, ok := found[key]; ok && (allowed == nil || allowed(&title)) {
 				titles = append(titles, title)
 			}
 		}

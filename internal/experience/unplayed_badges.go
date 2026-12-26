@@ -65,7 +65,7 @@ func (s *Service) LocalUnplayedCounts(ctx context.Context, viewer *core.Viewer, 
 	seriesShown := make(map[core.RatingKey]bool, len(shows))
 	for _, show := range shows {
 		series, err := vis.GetTitle(ctx, show)
-		seriesShown[show] = err == nil && vis.TitleAllowed(v, series)
+		seriesShown[show] = err == nil && vis.TitleAllowedContext(ctx, v, series)
 	}
 	tallies, err := s.d.AiredEpisodeTallies(ctx, v.ID, shows, s.settledEpisodes(ctx), pending.PendingKeys(v.ID))
 	if err != nil {

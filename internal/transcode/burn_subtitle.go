@@ -38,7 +38,7 @@ func (s runSpec) embeddedTextBurn() *core.StreamInfo {
 
 // prepareTextBurn stages the full track on the title clock. Each restart can
 // use it at any seek point without reopening the main input from libass.
-func (m *Manager) prepareTextBurn(ctx context.Context, spec *runSpec, ffmpeg, dir, source string, readTimeout time.Duration) error {
+func (m *Manager) prepareTextBurn(ctx context.Context, spec *runSpec, ffmpeg, dir, source string, readTimeout time.Duration, lease core.EncoderInputLease) error {
 	sub := spec.embeddedTextBurn()
 	if sub == nil {
 		return nil
@@ -73,6 +73,19 @@ func (m *Manager) prepareTextBurn(ctx context.Context, spec *runSpec, ffmpeg, di
 
 	ctx, cancel := context.WithTimeout(WithSubtitleSource(ctx, source), burnSubtitleStageTimeout)
 	defer cancel()
+	var readCooldown func() error
+	if scope, ok := lease.(interface{ SubtitleInputCooldown(string) func() error }); ok {
+		readCooldown = scope.SubtitleInputCooldown(spec.Input)
+	}
+	cooldown := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if readCooldown != nil {
+			return readCooldown()
+		}
+		return nil
+	}
 	var reader io.ReaderAt
 	var size int64
 	openSource := sync.OnceFunc(func() {
@@ -92,8 +105,15 @@ func (m *Manager) prepareTextBurn(ctx context.Context, spec *runSpec, ffmpeg, di
 					return indexed, nil
 				}
 			}
+			if err := cooldown(); err != nil {
+				return nil, err
+			}
 		}
-		return m.extractBurnSubtitle(ctx, *spec, ffmpeg, sub.Index, format, codec, readTimeout)
+		data, err := m.extractBurnSubtitle(ctx, *spec, ffmpeg, sub.Index, format, codec, readTimeout)
+		if cause := cooldown(); cause != nil {
+			return nil, cause
+		}
+		return data, err
 	})
 	if err != nil {
 		return err
@@ -117,7 +137,7 @@ func (m *Manager) prepareTextBurn(ctx context.Context, spec *runSpec, ffmpeg, di
 	defer os.RemoveAll(staging)
 	if format == "ass" && spec.Info.Container == ContainerMatroska {
 		openSource()
-		if err := m.stageBurnFonts(ctx, *spec, ffmpeg, staging, reader, size, data); err != nil {
+		if err := m.stageBurnFonts(ctx, *spec, ffmpeg, staging, reader, size, data, cooldown); err != nil {
 			return err
 		}
 	}
@@ -197,19 +217,7 @@ func openBurnSubtitleSource(ctx context.Context, spec runSpec) (io.ReaderAt, int
 		}
 		return f, st.Size()
 	}
-	input := spec.Input
-	if len(spec.InputScopeHeaders) != 0 && isPreviewLoopback(input) {
-		u, err := url.Parse(input)
-		if err != nil {
-			return nil, 0
-		}
-		q := u.Query()
-		q.Set("background", "1")
-		q.Set("subtitle", "1")
-		u.RawQuery = q.Encode()
-		input = u.String()
-	}
-	r := burnSubtitleRange{ctx: ctx, input: input, headers: spec.commandHeaders()}
+	r := burnSubtitleRange{ctx: ctx, input: spec.burnSubtitleInput(true), headers: spec.commandHeaders()}
 	var first [1]byte
 	size, _, err := r.read(ctx, first[:], 0)
 	if err != nil {
@@ -217,6 +225,23 @@ func openBurnSubtitleSource(ctx context.Context, spec runSpec) (io.ReaderAt, int
 	}
 	r.size = size
 	return r, size
+}
+
+func (s runSpec) burnSubtitleInput(background bool) string {
+	if len(s.InputScopeHeaders) == 0 || !isPreviewLoopback(s.Input) {
+		return s.Input
+	}
+	u, err := url.Parse(s.Input)
+	if err != nil {
+		return s.Input
+	}
+	q := u.Query()
+	q.Set("subtitle", "1")
+	if background {
+		q.Set("background", "1")
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 type burnSubtitleRange struct {
@@ -264,7 +289,7 @@ func (r burnSubtitleRange) read(ctx context.Context, p []byte, off int64) (int64
 	return size, n, err
 }
 
-func (m *Manager) stageBurnFonts(ctx context.Context, spec runSpec, ffmpeg, dir string, src io.ReaderAt, size int64, script []byte) error {
+func (m *Manager) stageBurnFonts(ctx context.Context, spec runSpec, ffmpeg, dir string, src io.ReaderAt, size int64, script []byte, cooldown func() error) error {
 	var fonts []subtitles.FontAttachment
 	err := errNoSubtitleIndex
 	if src != nil {
@@ -286,8 +311,8 @@ func (m *Manager) stageBurnFonts(ctx context.Context, spec runSpec, ffmpeg, dir 
 		}
 		return nil
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := cooldown(); err != nil {
+		return err
 	}
 	// Non-range inputs still expose Matroska attachments during demuxer
 	// startup. Dump only attachment streams to fixed names and stop without
@@ -302,12 +327,13 @@ func (m *Manager) stageBurnFonts(ctx context.Context, spec runSpec, ffmpeg, dir 
 	for i := range subtitles.MaxFontAttachments {
 		args = append(args, fmt.Sprintf("-dump_attachment:t:%d", i), filepath.Join(fontDir, fmt.Sprintf("attachment-%d.font", i)))
 	}
-	args = append(args, "-i", spec.Input, "-map", fmt.Sprintf("0:%d", spec.Info.Video().Index), "-c:v", "copy", "-t", "0", "-f", "null", "-")
+	args = append(args, "-i", spec.burnSubtitleInput(false), "-map", fmt.Sprintf("0:%d", spec.Info.Video().Index), "-c:v", "copy", "-t", "0", "-f", "null", "-")
 	var stderr tailWriter
-	if err := m.runner.Run(ctx, Command{Path: ffmpeg, Args: args, Stderr: &stderr}); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	err = m.runner.Run(ctx, Command{Path: ffmpeg, Args: args, Stderr: &stderr})
+	if cause := cooldown(); cause != nil {
+		return cause
+	}
+	if err != nil {
 		return fmt.Errorf("transcode: read subtitle fonts: %w: %s", err, tail(stderr.String(), 300))
 	}
 	return nil
@@ -324,7 +350,7 @@ func (m *Manager) extractBurnSubtitle(ctx context.Context, spec runSpec, ffmpeg 
 	args = appendInputHeaders(args, spec.commandHeaders())
 	// The subtitles filter loads its script when it starts. Scan from the
 	// beginning so a cue that started before a seek is present in that script.
-	args = append(args, "-copyts", "-start_at_zero", "-i", spec.Input, "-map", fmt.Sprintf("0:%d", index),
+	args = append(args, "-copyts", "-start_at_zero", "-i", spec.burnSubtitleInput(false), "-map", fmt.Sprintf("0:%d", index),
 		"-c:s", codec, "-f", format, "pipe:1")
 	var data bytes.Buffer
 	var stderr tailWriter

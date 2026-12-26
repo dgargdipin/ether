@@ -19,7 +19,7 @@ func (m *Manager) DetectHardSubs(ctx context.Context, input string, duration tim
 	defer m.subtitleMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	ffmpeg := m.hardware().ffmpeg
+	ffmpeg := m.currentHardware().ffmpeg
 	var frames [][]byte
 	for _, f := range []float64{.10, .30, .55, .80} {
 		at := min(duration.Seconds()*f, 300*f)

@@ -33,11 +33,11 @@ FOR EACH ROW WHEN (OLD.enabled<>NEW.enabled) EXECUTE FUNCTION test_collection_up
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `
-CREATE TABLE personalize_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS personalize_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 INSERT INTO personalize_meta VALUES ('rows-pages-v1-backup', '{"global":[{"rows":[
  {"row":"home.collection:1","status":"pin"},{"row":"collection.2","status":"pin"}
-]}]}');
-CREATE TABLE personalize_pages (page TEXT PRIMARY KEY, document TEXT NOT NULL, revision INTEGER NOT NULL);
+]}]}') ON CONFLICT(k) DO UPDATE SET v=excluded.v;
+CREATE TABLE IF NOT EXISTS personalize_pages (page TEXT PRIMARY KEY, document TEXT NOT NULL, revision INTEGER NOT NULL);
 INSERT INTO collections_specs(id, spec_json, enabled) VALUES
   (1, '{"name":"Draft","enabled":false,"browseInApps":true}', 0),
   (2, '{"name":"Page only","enabled":true,"browseInApps":false}', 1),

@@ -578,7 +578,7 @@ export function OwnerGroupDrawer({
             </p>
           ) : (
             <div className="overflow-hidden rounded-lg border border-border bg-surface">
-              <ul className="max-h-56 divide-y divide-border overflow-y-auto text-xs">
+              <ul className="divide-y divide-border text-xs md:max-h-56 md:overflow-y-auto">
                 {preview.channels.map((c) => {
                   const sub = [c.group, c.guideId].filter(Boolean).join(" · ");
                   return (
@@ -755,7 +755,7 @@ export function ManageOwnerGroupsDrawer({
         </div>
         <ul
           aria-label={t("Your groups")}
-          className="app-scroll max-h-[50vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-surface"
+          className="app-scroll divide-y divide-border rounded-xl border border-border bg-surface md:max-h-[50vh] md:overflow-y-auto"
         >
           {shown.map((g) => (
             <li key={g.id}>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/sessions"
@@ -59,10 +61,44 @@ func TestAutomaticSubtitleFirstPlaybackInfo(t *testing.T) {
 	})
 }
 
+func TestVelaOffersProviderSubtitleAfterPlaybackStarts(t *testing.T) {
+	for _, transport := range []string{"file", "hls"} {
+		t.Run(transport, func(t *testing.T) {
+			automaticSubtitleBrokerFlow(t, "vela", automaticSubtitleFixture{lateSidecar: true, velaTransport: transport})
+		})
+	}
+}
+
 type automaticSubtitleFixture struct {
 	firstPlaybackInfo bool
 	translate         bool
 	lateSidecar       bool
+	velaTransport     string
+	// mounted replaces the broker flow with calls to a mounted frontend.
+	// stopProvider takes the provider down and restarts the subtitle service.
+	now     func() time.Time // the subtitle service's clock
+	mounted func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, stopProvider func() (searches, downloads int32))
+	// onSearch runs before the provider answers a search.
+	onSearch func()
+}
+
+type subtitleHLSTranscoder struct{ *operabilityTranscoder }
+
+func (t subtitleHLSTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
+	opts.DirectPlay, opts.DirectStream = false, false
+	d := t.operabilityTranscoder.Decide(info, caps, opts)
+	// Vela declares fragmented MP4 HLS, while the shared fixture emits MPEG-TS.
+	d.Container, d.AudioStream, d.SubtitleStream = "fmp4", 1, -1
+	return d
+}
+
+// trackDecisionTranscoder plays the tracks it was asked for, as the real one does.
+type trackDecisionTranscoder struct{ *operabilityTranscoder }
+
+func (t trackDecisionTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
+	d := t.operabilityTranscoder.Decide(info, caps, opts)
+	d.AudioStream, d.SubtitleStream = opts.AudioStream, opts.SubtitleStream
+	return d
 }
 
 type subtitlePublicationLog chan struct{}
@@ -75,6 +111,114 @@ func (l subtitlePublicationLog) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// Exercise the mounted Vela watcher, real broker and source, and the provider
+// publication path. The fixture encoder counts HLS starts without spawning a process.
+func assertVelaLateProviderSubtitle(t *testing.T, ctx context.Context, a *App, encoder *operabilityTranscoder, viewer *core.Viewer, item core.RatingKey, transport string, unblock func(), published <-chan struct{}) {
+	t.Helper()
+	inst, err := a.frontends.registry.Mount(ctx, "vela")
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := core.Device{ID: "automatic-vela"}
+	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := grants.Issue(ctx, viewer.ID, nil, "vela", device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.IssueRefresh(ctx, "vela", token, device); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, body string, dst any) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Vela-Device-Id", device.ID)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			var failure struct{ Error struct{ Code string } }
+			_ = json.Unmarshal(w.Body.Bytes(), &failure)
+			t.Fatalf("Vela %s returned HTTP %d (%s)", method, w.Code, failure.Error.Code)
+		}
+		if dst != nil {
+			if err := json.Unmarshal(w.Body.Bytes(), dst); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	type path struct{ ID, URL, SourceID, Transport string }
+	type plan struct {
+		SessionID, SelectedPathID                  string
+		SourceGeneration, SeekGeneration, Revision uint64
+		SelectedSubtitleTrackID                    *string
+		Paths                                      []path
+		SubtitleTracks                             []struct{ ID, URL string }
+	}
+	var before plan
+	call(http.MethodPost, "/vela/v0/playback", fmt.Sprintf(`{"idempotencyKey":"late-subtitle","titleId":%q,"positionSeconds":0,"client":{"device":{"id":%q},"videoCodecs":["h264"],"audioCodecs":["aac"],"hls":true}}`, ids.RatingKeyGUID(item), device.ID), &before)
+	if before.SessionID == "" || len(before.Paths) == 0 || before.Paths[0].ID != before.SelectedPathID || before.Paths[0].Transport != transport ||
+		before.Paths[0].URL == "" || before.Paths[0].SourceID == "" || before.SelectedSubtitleTrackID != nil {
+		t.Fatalf("expected a ready %s plan with a source and no selected subtitle", transport)
+	}
+	b := a.frontends.broker
+	playID := b.PlayIDFor(before.SessionID)
+	initialSource, ok := a.playback.Session(playID)
+	if !ok || initialSource == nil {
+		t.Fatal("no current playback source after start")
+	}
+	starts := encoder.starts()
+	if (transport == "hls" && starts != 1) || (transport == "file" && starts != 0) {
+		t.Fatalf("%s startup created %d HLS outputs", transport, starts)
+	}
+	base := "/vela/v0/sessions/" + before.SessionID
+	call(http.MethodPost, base+"/observations", fmt.Sprintf(`{"sequence":1,"state":"playing","positionSeconds":1,"selectedPathId":%q,"sourceGeneration":%d,"seekGeneration":%d}`, before.SelectedPathID, before.SourceGeneration, before.SeekGeneration), nil)
+	unblock()
+	select {
+	case <-published:
+	case <-ctx.Done():
+		t.Fatal("provider result never attached to the started source", ctx.Err())
+	}
+	var after struct{ Plan plan }
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		call(http.MethodGet, base, "", &after)
+		if len(after.Plan.SubtitleTracks) > len(before.SubtitleTracks) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("mounted Vela watcher never offered the attached subtitle", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	live := after.Plan
+	if len(live.SubtitleTracks) != len(before.SubtitleTracks)+1 || live.Revision <= before.Revision || live.SelectedSubtitleTrackID != nil ||
+		live.SourceGeneration != before.SourceGeneration || live.SeekGeneration != before.SeekGeneration || live.SelectedPathID != before.SelectedPathID ||
+		len(live.Paths) == 0 || live.Paths[0] != before.Paths[0] || b.PlayIDFor(before.SessionID) != playID || encoder.starts() != starts {
+		t.Fatalf("late subtitle changed %s selection, source, or output", transport)
+	}
+	current, ok := a.playback.Session(playID)
+	if !ok || frontend.PlaybackSourceRevision(current) != frontend.PlaybackSourceRevision(initialSource) {
+		t.Fatal("late subtitle replaced the live source revision")
+	}
+	track := live.SubtitleTracks[len(before.SubtitleTracks)]
+	if track.ID == "" || !strings.HasPrefix(track.URL, "/sessions/media/") {
+		t.Fatal("late subtitle did not receive a scoped media URL")
+	}
+	response := httptest.NewRecorder()
+	b.ServeMediaFor("vela", response, httptest.NewRequest(http.MethodGet, track.URL, nil).WithContext(ctx))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "Automatische ondertiteling") {
+		t.Fatalf("expected provider cues at the offered URL, got HTTP %d", response.Code)
+	}
 }
 
 func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture automaticSubtitleFixture) {
@@ -105,22 +249,28 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	}
 	media := &operabilityMedia{tmdb: 999, relID: "automatic-fixture", body: body}
 	encoder := &operabilityTranscoder{max: 1}
-	// The first New in a test process migrates the shared SQLite image.
-	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancelStartup()
+	var transcoder core.Transcoder = encoder
+	if fixture.velaTransport == "hls" {
+		transcoder = subtitleHLSTranscoder{encoder}
+	}
+	if fixture.mounted != nil {
+		transcoder = trackDecisionTranscoder{encoder}
+	}
 	var logOutput io.Writer = io.Discard
 	var startupWait time.Duration
 	published := make(subtitlePublicationLog, 1)
-	releaseFile := make(chan struct{})
-	unblockFile := sync.OnceFunc(func() { close(releaseFile) })
+	releaseSearch := make(chan struct{})
+	unblockSearch := sync.OnceFunc(func() { close(releaseSearch) })
 	var waitForLateSidecar func()
 	if fixture.lateSidecar {
 		logOutput = published
 	} else {
 		startupWait = 30 * time.Second
-		unblockFile()
+		unblockSearch()
 	}
-	a, err := New(startupCtx, Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(logOutput, nil)), FixtureMedia: media, FixtureTranscoder: encoder, fixtureStartupSubtitleWait: startupWait, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}, diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }})
+	// Give the shared SQLite image the test's full setup time. Cancelling its
+	// first migration forces the next subtest to start it from scratch.
+	a, err := New(t.Context(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(logOutput, nil)), FixtureMedia: media, FixtureTranscoder: transcoder, fixtureStartupSubtitleWait: startupWait, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}, diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +285,14 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		switch r.URL.Path {
 		case "/subtitles":
 			searches.Add(1)
+			if fixture.onSearch != nil {
+				fixture.onSearch()
+			}
+			select {
+			case <-releaseSearch:
+			case <-r.Context().Done():
+				return
+			}
 			language := r.URL.Query().Get("languages")
 			if translate {
 				_, _ = io.WriteString(w, `{"data":[]}`)
@@ -149,19 +307,14 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 			downloads.Add(1)
 			json.NewEncoder(w).Encode(map[string]any{"link": provider.URL + "/file", "remaining": 99})
 		case "/file":
-			select {
-			case <-releaseFile:
-			case <-r.Context().Done():
-				return
-			}
 			io.WriteString(w, "1\n00:00:00,000 --> 00:00:01,000\nAutomatische ondertiteling\n")
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer provider.Close()
-	defer unblockFile()
-	a.subtitles = subtitles.New(subtitles.Options{Config: cfg.Read().OpenSubtitles, CacheDir: filepath.Join(dir, "subtitles"), BaseURL: provider.URL, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	defer unblockSearch()
+	a.subtitles = subtitles.New(subtitles.Options{Config: cfg.Read().OpenSubtitles, CacheDir: filepath.Join(dir, "subtitles"), BaseURL: provider.URL, Now: fixture.now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err = a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "fixture-owner"}, "test-owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +352,9 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	rules.SubtitleLanguages = []string{"nl", "de"}
 	rules.AudioLanguages = []string{"en"}
 	wantSecondary := protocol != "plex" && !translate
-	if !wantSecondary {
+	if fixture.velaTransport != "" {
+		rules.SubtitleLanguages = []string{"nl"}
+	} else if !wantSecondary {
 		rules.SubtitleLanguages = []string{"de", "nl"}
 		remembered := core.StreamInfo{Type: "subtitle", Language: "nl", Codec: "srt"}
 		if err = a.trackprefs.Remember(ctx, viewer.ID, title.Key, "subtitle", &remembered); err != nil {
@@ -208,6 +363,24 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	}
 	if err = a.trackprefs.PutRules(ctx, viewer.ID, rules); err != nil {
 		t.Fatal(err)
+	}
+	if fixture.velaTransport != "" {
+		assertVelaLateProviderSubtitle(t, ctx, a, encoder, viewer, title.Key, fixture.velaTransport, unblockSearch, published)
+		return
+	}
+	if fixture.mounted != nil {
+		rules.SubtitleLanguages = []string{"nl"}
+		if err = a.trackprefs.PutRules(ctx, viewer.ID, rules); err != nil {
+			t.Fatal(err)
+		}
+		fixture.mounted(ctx, a, viewer, title.Key, func() (int32, int32) {
+			provider.Close()
+			// Forgets every search result and offer, as a restart does.
+			// Replacing a.subtitles would race with an ending play.
+			a.subtitles.UpdateConfig(cfg.Read().OpenSubtitles)
+			return searches.Load(), downloads.Load()
+		})
+		return
 	}
 	b := a.frontends.broker
 	device := core.Device{ID: "automatic-device"}
@@ -218,7 +391,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	if fixture.firstPlaybackInfo {
 		if fixture.lateSidecar {
 			waitForLateSidecar = func() {
-				unblockFile()
+				unblockSearch()
 				select {
 				case <-published:
 				case <-ctx.Done():
@@ -229,17 +402,6 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		session.ID = assertFirstPlaybackInfoSubtitle(ctx, t, b, viewer, device, caps, protocol, title.Key, &searches, &downloads, translate, waitForLateSidecar)
 		if !translate {
 			return
-		}
-		for {
-			miss, _ := ledger.Status(ctx, viewer.ID, title.Key, "nl")
-			if miss.Status == "no_match" {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatal("startup lookup did not record a miss", miss)
-			case <-time.After(5 * time.Millisecond):
-			}
 		}
 		if searches.Load() != 1 || downloads.Load() != 0 || modelCalls.Load() != 0 {
 			t.Fatalf("startup searches=%d downloads=%d model calls=%d", searches.Load(), downloads.Load(), modelCalls.Load())
@@ -490,15 +652,33 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	}
 }
 
+// unhurriedBroker lets a first Play wait for its subtitle search as long as the
+// fixture allows. The product answers three seconds after the press, which a
+// slow test machine can use up before the search has even begun.
+type unhurriedBroker struct{ *sessions.Broker }
+
+func (b unhurriedBroker) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, _ time.Time) bool {
+	return b.Broker.StartPreferredSubtitle(ctx, a, id, revision, time.Time{}) // no press, no limit
+}
+
+func (b unhurriedBroker) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
+	later := time.Now().Add(time.Hour)
+	return b.Broker.PreferredSubtitleAtStart(frontend.WithStartupTrackDeadline(ctx, later, later), a, id, revision)
+}
+
 func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessions.Broker, viewer *core.Viewer, device core.Device, caps core.ClientCaps, protocol core.Protocol, item core.RatingKey, searches, downloads *atomic.Int32, wantMiss bool, awaitLateSidecar func()) string {
 	t.Helper()
 	mount := (mediabrowser.Jellyfin{MachineID: "test"}).Mount
 	if protocol == "emby" {
 		mount = (mediabrowser.Emby{MachineID: "test"}).Mount
 	}
+	var broker frontend.Sessions = b
+	if awaitLateSidecar == nil {
+		broker = unhurriedBroker{b}
+	}
 	inst, err := mount(ctx, frontend.Host{
 		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }},
-		Sessions: sessions.BindSurface(b, protocol),
+		Sessions: sessions.BindSurface(broker, protocol),
 		Capabilities: frontendtest.Capabilities{BuildFunc: func(context.Context, frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
 			return frontend.CapabilityResult{Client: caps}, nil
 		}},

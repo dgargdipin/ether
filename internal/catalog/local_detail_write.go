@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,20 +14,71 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// A cold page stores its minimum provider payload in one short transaction.
+// A cold page stores its minimum provider payload in bounded transactions.
 // Reuse the ordinary upsert's column/rating precedence contract, but bind many
 // rows per statement and batch facet/credit maintenance instead of upsertOne's
-// per-title side work. The background enrichment path still uses small chunks.
+// per-title side work. PostgreSQL bounds cold-season writes into fixed-size
+// episode chunks and publishes detail=1 with the final chunk.
 func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSnapshots bool) error {
-	tx, err := c.db.BeginTx(ctx, nil)
+	writeChunk := func(chunk []upsertItem) error {
+		leave, err := c.enterShowTurn(ctx, chunk)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		var aliasLocks sourceAliasLocks
+		return c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+			return c.tryWriteLocalPage(ctx, chunk, warmSnapshots, &aliasLocks)
+		})
+	}
+	if store.DialectOf(c.db) == store.Postgres && !warmSnapshots && len(items) > 1+seasonWriteRows && items[0].t.Type == core.TypeSeason {
+		season, episodes := items[0], items[1:]
+		for start := 0; start < len(episodes); start += seasonWriteRows {
+			end := min(start+seasonWriteRows, len(episodes))
+			chunk := make([]upsertItem, 0, end-start+1)
+			if end == len(episodes) {
+				chunk = append(chunk, season)
+			} else if start == 0 {
+				header := season
+				header.o.detail = false
+				header.o.preserveDetailed = true
+				chunk = append(chunk, header)
+			}
+			chunk = append(chunk, episodes[start:end]...)
+			if err := writeChunk(chunk); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return writeChunk(items)
+}
+
+func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, warmSnapshots bool, aliasLocks *sourceAliasLocks) error {
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	ctx, cancel := context.WithTimeout(ctx, detailWriteBudget)
-	defer cancel()
+	// The shared worker owns this atomic publication. A caller can stop
+	// waiting without rolling back the minimum page.
 	now := c.now().Unix()
 	postgres := store.DialectOf(c.db) == store.Postgres
+	if postgres {
+		if err := lockUpsertShows(ctx, tx, items, *aliasLocks); err != nil {
+			return err
+		}
+		items = slices.Clone(items)
+		slices.SortStableFunc(items, func(a, b upsertItem) int {
+			if (a.t.Type == core.TypeShow) != (b.t.Type == core.TypeShow) {
+				if a.t.Type == core.TypeShow {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a.t.Key, b.t.Key)
+		})
+	}
 	keys := make([]core.RatingKey, len(items))
 	for i, item := range items {
 		keys[i] = item.t.Key
@@ -91,6 +143,9 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 		tail []any
 	}
 	groups := map[string]*group{}
+	var orderedGroups []*group
+	var previousTail string
+	var previousWasShow bool
 	joins := &joinBatch{personFold: c.personFold && bulkSeason, bulk: fold, postgres: postgres}
 	region := c.config().Region
 	for _, item := range items {
@@ -109,10 +164,23 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 			row.args = slices.Insert(row.args, columns-1, any(sortTitle))
 		}
 		key := fmt.Sprint(row.args[columns:])
-		g := groups[key]
-		if g == nil {
-			g = &group{tail: row.args[columns:]}
-			groups[key] = g
+		var g *group
+		if postgres {
+			// Batch only adjacent rows with the same options. A new show must
+			// exist before any of its children can update its projections.
+			isShow := item.t.Type == core.TypeShow
+			if len(orderedGroups) == 0 || key != previousTail || isShow != previousWasShow {
+				orderedGroups = append(orderedGroups, &group{tail: row.args[columns:]})
+				previousTail = key
+				previousWasShow = isShow
+			}
+			g = orderedGroups[len(orderedGroups)-1]
+		} else {
+			g = groups[key]
+			if g == nil {
+				g = &group{tail: row.args[columns:]}
+				groups[key] = g
+			}
 		}
 		g.rows = append(g.rows, row)
 		if e := joins.add(ctx, tx, row.t, now, nil); e != nil {
@@ -120,13 +188,42 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 		}
 	}
 	for _, g := range groups {
+		orderedGroups = append(orderedGroups, g)
+	}
+	var ratings sqliteRatingWrite
+	if !postgres {
+		titles := make([]core.Title, len(items))
+		for i, item := range items {
+			titles[i] = item.t
+			ratings.add(item.t)
+		}
+		if ratings.shows, err = newSQLiteShows(ctx, tx, titles); err != nil {
+			return err
+		}
+	}
+	for _, g := range orderedGroups {
 		// ~45 parameters per row: 500 stays below both engines' bind limits.
 		for start := 0; start < len(g.rows); start += 500 {
 			part := g.rows[start:min(start+500, len(g.rows))]
 			if err := writeLocalTitleBatch(ctx, tx, template[:begin], template[end:], bulkSeason, columns, part, g.tail); err != nil {
 				return err
 			}
+			if !postgres {
+				keys := make([]any, 0, len(part))
+				for _, row := range part {
+					keys = append(keys, int64(row.t.Key))
+				}
+				if err := shortLiteralTitle.indexKeys(ctx, tx, keys...); err != nil {
+					return err
+				}
+			}
 		}
+	}
+	if err := ratings.apply(ctx, tx); err != nil {
+		return err
+	}
+	if err := writeProviderEpisodeAir(ctx, tx, items); err != nil {
+		return err
 	}
 	if err := joins.flush(ctx, tx, now); err != nil {
 		return err
@@ -182,6 +279,21 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 			return err
 		}
 	}
+	var titles []core.Title
+	if warmSnapshots {
+		titles = make([]core.Title, len(items))
+		for i, item := range items {
+			prepared, _ := prepareTitleUpsert(item.t, item.o, now)
+			titles[i] = prepared.t
+			if effective, ok := released[item.t.Key]; ok {
+				titles[i].Released = effective
+			}
+		}
+	}
+	aliases, err := c.reconcilePackedWrites(ctx, tx, packedWriteKeys(titles), aliasLocks)
+	if err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -194,15 +306,11 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 		// requesting page hydrates the episodes it actually returns.
 		return nil
 	}
-	titles := make([]core.Title, len(items))
-	for i, item := range items {
-		prepared, _ := prepareTitleUpsert(item.t, item.o, now)
-		titles[i] = prepared.t
-		if effective, ok := released[item.t.Key]; ok {
-			titles[i].Released = effective
-		}
+	c.publishSourceAliases(ctx, aliases, titles)
+	if len(aliases) > 0 {
+		// Binding moves can also change the canonical row and its overrides.
+		return nil
 	}
-	c.noteSearchWrites(ctx, titles)
 	// Own the freshly stored payload rather than reading it all back on the
 	// same cold request. Parent numbering and date-added facts remain exact.
 	if err := c.hydrateShows(ctx, titles); err != nil {
@@ -214,10 +322,12 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 	if c.writeGen.Load() == gen {
 		c.cacheMu.Lock()
 		for i, item := range items {
-			var detailAt time.Time
-			if item.o.detail {
-				detailAt = time.Unix(now, 0)
+			if !item.o.detail {
+				// A summary upsert preserves any existing detailed season. Only
+				// cache rows whose detail state is known from this write.
+				continue
 			}
+			detailAt := time.Unix(now, 0)
 			delete(c.titleCache, item.t.Key)
 			c.putSnapshotLocked(item.t.Key, gen, c.minuteBucket(), storedTitle{t: cloneTitle(titles[i]), detail: item.o.detail, detailAt: detailAt, fetchedAt: time.Unix(now, 0), browsable: item.o.browsable || !released[item.t.Key].IsZero(), metaKnown: true})
 		}

@@ -76,6 +76,14 @@ type playIdentity struct {
 	selected        int64
 	admittedRelease string
 	admittedPlayID  string
+	// admittedAt and admittedSession are when a decision admitted that
+	// session and the playback session the player named for it.
+	admittedAt      time.Time
+	admittedSession string
+	// These preserve the last admitted choice for detail after Stop releases
+	// the playback identity's selection and Part keys.
+	lastMedia   int64
+	lastRelease string
 	// autoAligned is the admitted release the pinned Auto row was last
 	// relabelled for (see alignAuto).
 	autoAligned                       string
@@ -122,6 +130,8 @@ type pinnedVariants struct {
 	frozen          bool
 	selected        int64
 	admittedRelease string
+	lastMedia       int64
+	lastRelease     string
 	autoAligned     string
 }
 
@@ -229,7 +239,7 @@ func (p *playIdentities) pinned(k playIdentityKey, live bool, now time.Time) pin
 		return pinnedVariants{}
 	}
 	e.at = now
-	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, autoAligned: e.autoAligned}
+	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, lastMedia: e.lastMedia, lastRelease: e.lastRelease, autoAligned: e.autoAligned}
 }
 
 func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
@@ -242,6 +252,33 @@ func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
 		return e.admittedPlayID
 	}
 	return ""
+}
+
+// admitted returns the Media id and play ID of the session admitted for k.
+func (p *playIdentities) admitted(k playIdentityKey) (int64, string) {
+	if p == nil || !k.valid() {
+		return 0, ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.m[k]; e != nil {
+		return e.selected, e.admittedPlayID
+	}
+	return 0, ""
+}
+
+// admittedDecision returns when a decision admitted the current session and
+// the playback session it named.
+func (p *playIdentities) admittedDecision(k playIdentityKey) (time.Time, string) {
+	if p == nil || !k.valid() {
+		return time.Time{}, ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.m[k]; e != nil && e.admittedPlayID != "" {
+		return e.admittedAt, e.admittedSession
+	}
+	return time.Time{}, ""
 }
 
 // admittedPartRelease returns the source actually selected for this Media.
@@ -282,7 +319,7 @@ func (p *playIdentities) issueList(k playIdentityKey, vs []frontend.ReleaseVaria
 		}
 		return
 	}
-	e.variants = cloneVariants(vs)
+	e.variants = cloneVariants(playbackVersionRows(vs))
 	e.resolved = len(vs) >= 2 || e.frozen
 	e.at = now
 	if live {
@@ -359,7 +396,7 @@ func (p *playIdentities) beginAdmission(k playIdentityKey, now time.Time) {
 // endAdmission records the Media the session was admitted on. A failed
 // admission leaves the previous selection; the next render without a
 // session thaws the identity.
-func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, playID, release string, ok bool, now time.Time) {
+func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, playID, release, session string, ok bool, now time.Time) {
 	if p == nil || !k.valid() {
 		return
 	}
@@ -373,7 +410,12 @@ func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, playID, 
 		e.admitting--
 	}
 	if ok {
+		if e.admittedPlayID != playID {
+			e.admittedAt = now
+		}
+		e.admittedSession = session
 		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
+		e.lastMedia, e.lastRelease = mediaID, release
 	}
 	e.at = now
 }
@@ -394,6 +436,7 @@ func (p *playIdentities) admit(k playIdentityKey, mediaID int64, playID, release
 	e.at = now
 	if replace || e.selected == 0 {
 		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
+		e.lastMedia, e.lastRelease = mediaID, release
 	}
 }
 

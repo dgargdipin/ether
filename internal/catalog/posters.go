@@ -3,7 +3,6 @@ package catalog
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,9 +104,6 @@ func (r *posterResolver) slots() chan struct{} {
 	r.init()
 	return r.workers
 }
-
-// PosterLookups reports how many TMDB poster lookups this catalogue started.
-func (c *Catalog) PosterLookups() int64 { return c.posters.lookups.Load() }
 
 // FillPosters sets PosterPath on movies and shows that have none and whose
 // poster is unknown (unknown reports which), from the poster cache or a TMDB
@@ -273,14 +269,4 @@ func (c *Catalog) tailPosterUnknown(ctx context.Context, t *core.Title) bool {
 	}
 	_, err := c.loadByKey(ctx, t.Key)
 	return errors.Is(err, core.ErrNotFound)
-}
-
-// prefetchTailPosters starts poster lookups for the best long-tail hits as
-// soon as the tail is searched, so they run while the search waits for
-// TMDB; the final page's FillPosters then mostly finds them cached. Hits
-// whose poster is already cached get it here.
-func (c *Catalog) prefetchTailPosters(ctx context.Context, hits []core.Title) {
-	// A copy: the hits are about to be merged and ranked, and what a
-	// lookup learned (a localised title) must not reach ranking.
-	c.FillPosters(ctx, slices.Clone(hits), func(t *core.Title) bool { return c.tailPosterUnknown(ctx, t) }, 0)
 }

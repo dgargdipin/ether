@@ -14,9 +14,11 @@ import (
 )
 
 var (
-	reYear                 = regexp.MustCompile(`\b(188[89]|189\d|19\d{2}|20\d{2})\b`)
-	reTemporadaSE          = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])T(\d{1,2})E(\d{1,3})\b`)
-	reSE                   = regexp.MustCompile(`(?i)\bS(\d{1,4})(?:[\s\p{So}\x{FE0F}\x{200D}-]*E|[\s-]+(?:Episode|Ep)\s*)(\d{1,4})((?:\s*(?:Episode\s*|Ep\s*|E)\d{1,4})*)(?:\s*-\s*(?:Episode\s*|Ep\s*|E)?(\d{1,4}))?(?:v(\d))?\b`)
+	reYear        = regexp.MustCompile(`\b(188[89]|189\d|19\d{2}|20\d{2})\b`)
+	reTemporadaSE = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])T(\d{1,2})E(\d{1,3})\b`)
+	// A bare range end must be joined to the episode marker. A spaced
+	// dash can introduce a numeric subtitle ("S06E14 - 5 to 9").
+	reSE                   = regexp.MustCompile(`(?i)\bS(\d{1,4})(?:[\s\p{So}\x{FE0F}\x{200D}-]*E|[\s-]+(?:Episode|Ep)\s*)(\d{1,4})((?:\s*(?:Episode\s*|Ep\s*|E)\d{1,4})*)(?:(?:-|\s*-\s*(?:Episode\s*|Ep\s*|E))(\d{1,4}))?(?:v(\d))?\b`)
 	reSpanishCapUnderscore = regexp.MustCompile(`(?i)\b(Cap(?:[ií]tulo)?[.\s]*\d{1,4})_(\d{1,4})\b`)
 	reSpanishEpisode       = regexp.MustCompile(`(?i)\b(?:Cap|Cap[ií]tulo)\s*(\d{3,4})(?:\s*(?:-|al|a)\s*(?:Cap(?:[ií]tulo)?\s*)?(\d{1,4}))?\b`)
 	reSpanishShortEpisode  = regexp.MustCompile(`(?i)\b(?:Cap|Cap[ií]tulo)\s*0?([1-9]\d?)(?:\s*(?:-|al|a)\s*(?:Cap(?:[ií]tulo)?\s*)?0?([1-9]\d?))?\b`)
@@ -51,11 +53,13 @@ var (
 	reRawChannels         = regexp.MustCompile(`\b(5\.1|7\.1|2\.0|2\.1|6\.1)\b`)
 	reGroupTail           = regexp.MustCompile(`-([A-Za-z0-9][A-Za-z0-9_]{1,})$`)
 	reBracket             = regexp.MustCompile(`\[([^\]]+)\]`)
-	reLeadingWWWBracket   = regexp.MustCompile(`(?i)^\[www\.[^\]]+\]\s*[-–—]?\s*`)
 	reSpanishYear         = regexp.MustCompile(`(?i)\bA[ñn]o\s+(188[89]|189\d|19\d{2}|20\d{2})\b`)
 	reTrailingBracketYear = regexp.MustCompile(`(?i)[\[(]\s*(?:A[ñn]o\s+)?(188[89]|189\d|19\d{2}|20\d{2})\s*[\])](?:\.(?:part\d+|rar|zip|7z|iso))?\s*$`)
 	reBracketedYear       = regexp.MustCompile(`[\[(]\s*(?:188[89]|189\d|19\d{2}|20\d{2})\s*[\])]`)
 )
+
+// Bare website stamps require a known host and a spaced dash to preserve domain-like titles.
+var reLeadingSiteWatermark = regexp.MustCompile(`(?i)^(?:\[www\.[^\]]+\]\s*[-–—]?\s*|www\.(?:5movierulz\.company|1tamilmv\.de)[ \t]+[-–—][ \t]+)`)
 
 var containers = map[string]bool{
 	"mkv": true, "mp4": true, "avi": true, "m4v": true, "mov": true,
@@ -66,7 +70,7 @@ var containers = map[string]bool{
 // (multiAudioAfter) and subtitle-only tags such as VOSTFR live in
 // subtitleTags. Regional variants are named by language.go's constants.
 var languages = []struct{ token, name string }{
-	{"FRENCH", "french"}, {"TRUEFRENCH", "french"}, {"VFF", "french"}, {"VFQ", "french"}, {"VF2", "french"},
+	{"FRENCH", "french"}, {"TRUEFRENCH", "french"}, {"VFF", LanguageFrenchFrance}, {"VFQ", LanguageFrenchCanada}, {"VF2", "french"},
 	{"GERMAN", "german"}, {"SPANISH", "spanish"}, {"ESPANOL", "spanish"}, {"ESPAÑOL", "spanish"}, {"CASTELLANO", LanguageSpanishSpain}, {"CASTILIAN", LanguageSpanishSpain}, {"LATINO", LanguageSpanishLatino}, {"LATAM", LanguageSpanishLatino}, {"ITALIAN", "italian"},
 	{"DUTCH", "dutch"}, {"PORTUGUESE", "portuguese"}, {"RUSSIAN", "russian"}, {"RUS", "russian"}, {"UKRAINIAN", "ukrainian"}, {"UKR", "ukrainian"}, {"POLISH", "polish"},
 	{"KOREAN", "korean"}, {"JAPANESE", "japanese"}, {"CHINESE", "chinese"}, {"MANDARIN", "chinese"},
@@ -94,6 +98,7 @@ var languages = []struct{ token, name string }{
 	{"PT-PT", LanguagePortuguesePortugal}, {"PT PT", LanguagePortuguesePortugal}, {"PTPT", LanguagePortuguesePortugal},
 	{"DUAL ÁUDIO", "portuguese"}, {"DUAL-ÁUDIO", "portuguese"},
 	{"ES-ES", LanguageSpanishSpain}, {"ES-MX", LanguageSpanishLatino}, {"ES-419", LanguageSpanishLatino},
+	{"FR-FR", LanguageFrenchFrance}, {"FR-CA", LanguageFrenchCanada},
 	{"EN-US", "english"}, {"EN-GB", "english"},
 	// Regional releases spell out languages as English names or endonyms.
 	// These use the same metadata floor and subtitle-position rules as scene tags.
@@ -119,11 +124,12 @@ func normalizeSpanishCapRange(s string) string {
 // parseName is Parse without the memo.
 func parseName(name string) core.ReleaseInfo {
 	var info core.ReleaseInfo
+	name = SourceFilename(name)
 	raw := strings.TrimSpace(name)
 	if raw == "" {
 		return info
 	}
-	raw = strings.TrimSpace(reLeadingWWWBracket.ReplaceAllString(raw, ""))
+	raw = strings.TrimSpace(reLeadingSiteWatermark.ReplaceAllString(raw, ""))
 	if raw == "" {
 		return info
 	}
@@ -205,14 +211,14 @@ func parseName(name string) core.ReleaseInfo {
 		}
 	}
 	info.Height = parseHeight(upper)
-	source := parseSource(upper)
 	// Short anime disc tags count only in release metadata. Do not mistake
 	// "BD" in a title or an upload group for its source.
 	metadata := spaced[max(floor, 0):]
+	source := parseSource(upper, floor >= 0 && tokenIndex(metadata, "WEB") >= 0)
 	if source == "" && (tokenIndex(metadata, "BD") >= 0 || tokenIndex(metadata, "BDMUX") >= 0) {
 		source = core.SourceBluRay
 	}
-	info.Source = overrideSource(source, spaced, floor)
+	info.Source = overrideSource(source, spaced, floor, info.Group)
 	info.NativeSource = parseNativeSource(metadata, info.Source)
 	info.VideoCodec = parseVideoCodec(upper)
 	info.AudioCodec, info.Atmos = parseAudio(upper)
@@ -256,8 +262,9 @@ func parseName(name string) core.ReleaseInfo {
 		seen[LanguageMulti] = true
 		info.Languages = append(info.Languages, LanguageMulti)
 	}
-	subs := subtitlePositions(spaced, floor)
-	shortAudio, subOnly := shortLanguageTags(spaced, floor, subs)
+	languageText := splitJoinedLanguageTags(spaced, floor)
+	subs := subtitlePositions(languageText, floor)
+	shortAudio, subOnly := shortLanguageTags(languageText, floor, subs)
 	for _, name := range shortAudio {
 		if !seen[name] {
 			seen[name] = true
@@ -265,7 +272,7 @@ func parseName(name string) core.ReleaseInfo {
 		}
 	}
 	for _, l := range languages {
-		audio, sub := languageTagRole(spaced, l.token, floor, subs)
+		audio, sub := languageTagRole(languageText, l.token, floor, subs)
 		switch {
 		case audio && !seen[l.name]:
 			seen[l.name] = true
@@ -283,7 +290,9 @@ func parseName(name string) core.ReleaseInfo {
 			info.Languages = append(info.Languages, LanguageDual)
 		}
 	}
-	info.SubtitleLanguages = parseSubtitleLanguages(spaced, floor)
+	info.SubtitleLanguages = parseSubtitleLanguages(languageText, floor)
+	info.OriginalAudioTagged = languageTagAfter(languageText, "VOSTFR", floor) ||
+		languageTagAfter(languageText, "VOST", floor) || languageTagAfter(languageText, "VOSE", floor)
 	for _, name := range subOnly {
 		if !seen[name] && !slices.Contains(info.SubtitleLanguages, name) {
 			info.SubtitleLanguages = append(info.SubtitleLanguages, name)
@@ -404,18 +413,47 @@ func parseGroup(raw string) (stem, group, container string) {
 	return stem, group, container
 }
 
+// theatreCopyTags are whole-token tags that mark a cinema recording.
+var theatreCopyTags = []string{
+	"MD", "LD", "LINE", "MIC",
+	"HD-CAM", "HQ-CAM", "NEWCAM",
+	"TS-RIP", "TCRIP", "TC-RIP",
+	"PDVD", "PREDVD", "PRE-DVD", "PREDVDRIP", "HDPRE",
+}
+
 // overrideSource applies the CAM and screener overrides to source: an explicit
 // low-quality tag outranks a contradictory WEB/BD claim. Only release
 // metadata (spaced at or after floor) is inspected, never words in the
 // film's title.
-func overrideSource(source core.Source, spaced string, floor int) core.Source {
+func overrideSource(source core.Source, spaced string, floor int, group string) core.Source {
 	metadata := " " + strings.ToUpper(spaced[max(floor, 0):]) + " "
 	if containsAny(metadata, " HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", " HQCAM", " HDTS", " HD-TS", " TSRIP", " HDTC", " HD-TC", " TELESYNC", " TELECINE", " HQ PRE ", " HQ-PRE ") {
 		return core.SourceCam
 	}
-	// Screeners, R5 retail telecines and workprints are pre-release copies
+	// MD ("mic dubbed") audio was recorded with a microphone in a cinema
+	// and LD ("line dubbed") audio was taken from its sound feed. Whatever
+	// picture rides along, often an untagged or WEB-claimed 1080p
+	// ("Movie.2026.1080p.x265.MD-AAC5.1.ITA-ENG"), the copy is a theatre
+	// recording, so it counts as CAM. So do the hyphenated CAM/TS/TC
+	// spellings and the PreDVD family ("PDVD", "Pre-DVD", "PreDVDRip"),
+	// which are theatre recordings despite the DVD in their name. Each tag
+	// matches only as a whole token, and a release group with the same
+	// name ("...x264-MD") is not a tag.
+	tags := metadata
+	if group != "" {
+		tags = strings.TrimSuffix(strings.TrimRight(tags, " "), "-"+strings.ToUpper(group))
+	}
+	if floor >= 0 {
+		for _, tag := range theatreCopyTags {
+			if tokenIndex(tags, tag) >= 0 {
+				return core.SourceCam
+			}
+		}
+	}
+	// Screeners, R5/R6 releases and workprints are pre-release copies
 	// whatever disc or web tag rides along ("Movie.2024.SCREENER.WEBRip").
-	if containsAny(metadata, "SCREENER", "DVDSCR", "BDSCR", "WEBSCR", " SCR ", " R5 ", " WORKPRINT ") {
+	if containsAny(metadata, "SCREENER", "DVDSCR", "BDSCR", "WEBSCR", " SCR ", " R5 ", " WORKPRINT ") ||
+		(floor >= 0 && tokenIndex(tags, "R6") >= 0) {
 		return core.SourceScreener
 	}
 	return source
@@ -914,11 +952,14 @@ func parseSEEpisode(spaced string) (seasons, episodes []int, at int, ok bool) {
 		}
 		if m[4] != "" && len(eps) == 1 {
 			last, _ := strconv.Atoi(m[4])
-			if last > first && last-first <= 30 && rangeTailPresent(spaced, m[0]) {
+			// Allow long seasons while bounding expansion of untrusted
+			// release names. A huge range is insufficient episode evidence.
+			const maxRangeEpisodes = 1000
+			if last > first && last-first < maxRangeEpisodes {
 				for n := first + 1; n <= last; n++ {
 					eps = append(eps, n)
 				}
-			} else if last != first {
+			} else if last < first {
 				eps = append(eps, last)
 			}
 		}
@@ -1272,10 +1313,6 @@ func submatches(s string, loc []int) []string {
 	return out
 }
 
-func rangeTailPresent(spaced, match string) bool {
-	return strings.Contains(strings.ToUpper(match), "-")
-}
-
 func dedupeInts(in []int) []int {
 	out := in[:0:0]
 	for i, v := range in {
@@ -1546,7 +1583,7 @@ func parseHeight(upper string) int {
 // "Remux-2160p"), never inside another word ("~ RemuxDoc", an uploader).
 var reRemux = regexp.MustCompile(`(^|[ \-\[(])(BD|UHD|BR)?REMUX($|[ \-\])])`)
 
-func parseSource(upper string) core.Source {
+func parseSource(upper string, metadataWeb bool) core.Source {
 	switch {
 	case reRemux.MatchString(upper):
 		return core.SourceRemux
@@ -1554,7 +1591,7 @@ func parseSource(upper string) core.Source {
 		return core.SourceBluRay
 	case containsAny(upper, "WEBRIP", "WEB-RIP", " WEB RIP ", "WEB-DLRIP", "WEBDLRIP", "HDRIP", "HD-RIP"):
 		return core.SourceWEBRip
-	case containsAny(upper, "WEB-DL", "WEBDL", " WEB DL", " WEB "):
+	case containsAny(upper, "WEB-DL", "WEBDL", " WEB DL"):
 		return core.SourceWEBDL
 	case strings.Contains(upper, " HDTV") || strings.Contains(upper, "HDTV ") ||
 		containsAny(upper, " PDTV ", " DSR ", " DSRIP ", " TVRIP ", " SATRIP ", " DTHRIP ", " SDTV "):
@@ -1563,6 +1600,8 @@ func parseSource(upper string) core.Source {
 		return core.SourceScreener
 	case containsAny(upper, "DVDRIP", "DVD-RIP", " DVD ", " DVDR ", " DVD5 ", " DVD9 ", " DVD-5 ", " DVD-9 ", " VHSRIP ", " LDRIP ", " LASERDISC "):
 		return core.SourceDVD
+	case metadataWeb:
+		return core.SourceWEBDL
 	case containsAny(upper, "HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", "HQCAM", "HDTS", "HD-TS", "TSRIP", "HDTC", "HD-TC", " TELESYNC", " TELECINE", " TS ", " TC ", "-TS ", "-TC "):
 		return core.SourceCam
 	case strings.HasSuffix(strings.TrimSpace(upper), "CAM"):
@@ -1591,13 +1630,15 @@ func parseVideoCodec(upper string) string {
 	return ""
 }
 
+var reDTSX = regexp.MustCompile(`\bDTS[ :\-]?X\b`)
+
 func parseAudio(upper string) (string, bool) {
 	atmos := strings.Contains(upper, "ATMOS")
 	// Fix spaced variants: DTS-HD MA etc are contiguous enough.
 	switch {
 	case containsAny(upper, "TRUEHD", "TRUE-HD", "TRUE HD"):
 		return "truehd", atmos
-	case containsAny(upper, "DTS-HD", "DTSHD", "DTS HD", "DTS-HDMA", "DTSX", "DTS-X"):
+	case containsAny(upper, "DTS-HD", "DTSHD", "DTS HD") || reDTSX.MatchString(upper):
 		return "dtshd", atmos
 	case containsAny(upper, "EAC3", "E-AC3", "E AC3", "DDP", "DD+", " DD PLUS"):
 		return "eac3", atmos

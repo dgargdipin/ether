@@ -1,9 +1,10 @@
 import { ConfirmRoot } from "@braedonsaunders/appkit-ui";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { DatabaseRecovery } from "../pages/settings/DatabaseRecovery";
 import { setToken } from "../lib/api";
+import { formatDateTime } from "../lib/format";
 import { Backups } from "../pages/settings/Backups";
 import { ViewerImports } from "../pages/viewers/ViewerImports";
 
@@ -119,19 +120,23 @@ describe("Backups & import", () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     const setItem = vi.spyOn(Storage.prototype, "setItem");
     render(<Backups />);
-    const download = await screen.findByRole("button", {
-      name: "Download ether-2026-10-18.tar.gz",
-    });
+    const snaps = screen.getByRole("region", { name: "Snapshots" });
+    const rowButton = await within(snaps).findByRole("button", { name: /2026/ });
+    fireEvent.click(rowButton);
+    const drawer = await screen.findByRole("dialog", { name: "Snapshot" });
+    expect(within(drawer).getByText("ether-2026-10-18.tar.gz")).toBeInTheDocument();
+    const download = within(drawer).getByRole("button", { name: "Download" });
+    const pw = within(drawer).getByLabelText("Backup password");
     expect(download).toBeEnabled();
     fireEvent.click(download);
-    expect(screen.getByLabelText("Backup password")).toHaveFocus();
-    expect(screen.getByRole("alert")).toHaveTextContent("At least 12 characters");
-    expect(screen.getByRole("alert")).toHaveTextContent("restoring one asks for it again");
+    expect(pw).toHaveFocus();
+    expect(within(drawer).getByRole("alert")).toHaveTextContent("At least 12 characters");
+    expect(within(drawer).getByRole("alert")).toHaveTextContent("restoring one asks for it again");
     expect(calls.some((c) => c.url.includes("/backups/export/"))).toBe(false);
-    fireEvent.change(screen.getByLabelText("Backup password"), { target: { value: "too short" } });
+    fireEvent.change(pw, { target: { value: "too short" } });
     fireEvent.click(download);
     expect(calls.some((c) => c.url.includes("/backups/export/"))).toBe(false);
-    fireEvent.change(screen.getByLabelText("Backup password"), {
+    fireEvent.change(pw, {
       target: { value: "correct horse battery" },
     });
     expect(download).toBeEnabled();
@@ -274,12 +279,211 @@ describe("Database recovery context", () => {
   });
 });
 
+// The check runs in the background (#1717): the click answers at once with it
+// running, and the page reads the status again until its result is there.
+describe("Database check in the background", () => {
+  const before = {
+    clustered: false,
+    integrity: { ok: true, checked: "2026-11-06T12:00:00Z", tookSeconds: 240 },
+  };
+  it("shows the check running, then its result", async () => {
+    vi.useFakeTimers();
+    try {
+      let state: "idle" | "running" | "done" = "idle";
+      const posts: string[] = [];
+      const value = () =>
+        state === "running"
+          ? { ...before, check: { state: "running" } }
+          : state === "done"
+            ? { ...before, integrity: { ok: true, checked: "2026-11-07T12:00:00Z" } }
+            : before;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith("/status/database/check")) {
+            posts.push(init?.method ?? "GET");
+            if (state === "idle") state = "running";
+            return Response.json({ value: value() });
+          }
+          if (url.endsWith("/status/database")) return Response.json({ value: value() });
+          return Response.json({ tasks: [] });
+        }),
+      );
+      render(
+        <MemoryRouter>
+          <DatabaseRecovery />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Healthy")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(posts).toEqual(["POST"]);
+      // "Checking…" is said once, by the badge; the button keeps its label.
+      expect(screen.getAllByText("Checking…")).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "Check again" })).toBeDisabled();
+      expect(
+        screen.getByText("This can take a few minutes. Everything keeps working meanwhile."),
+      ).toBeInTheDocument();
+      // Still running at the next read: it stays running.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(screen.getAllByText("Checking…")).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "Check again" })).toBeDisabled();
+      state = "done";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(screen.getByText("Healthy")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
+      expect(
+        screen.queryByText("This can take a few minutes. Everything keeps working meanwhile."),
+      ).not.toBeInTheDocument();
+      expect(posts).toEqual(["POST"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers the check during an update and re-enables it when the server is ready", async () => {
+    vi.useFakeTimers();
+    try {
+      let updating = true;
+      const runCheck = vi.fn((_method?: string) =>
+        Response.json({ value: { ...before, check: { state: "running" } } }),
+      );
+      const finding = "FTS finding from the last check";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith("/status/database/check")) return runCheck(init?.method);
+          return Response.json({
+            value: {
+              ...before,
+              integrity: { ...before.integrity, ok: false, findings: [finding] },
+              ...(updating ? { upgrade: { steps: 12, done: 3 }, check: { deferred: true } } : {}),
+            },
+          });
+        }),
+      );
+      render(
+        <MemoryRouter>
+          <DatabaseRecovery />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const deferredText = "The database check will run after the update finishes.";
+      expect(screen.getByText(deferredText)).toBeVisible();
+      expect(screen.getByText(finding)).toBeVisible();
+      expect(screen.queryByText("Checking…")).toBeNull();
+      const button = screen.getByRole("button", { name: "Check again" });
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+      expect(runCheck).not.toHaveBeenCalled();
+
+      updating = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(screen.queryByText(deferredText)).toBeNull();
+      expect(button).toBeEnabled();
+      fireEvent.click(button);
+      expect(runCheck).toHaveBeenCalledExactlyOnceWith("POST");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Checking…")).toBeVisible();
+      expect(button).toBeDisabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a live upgrade mismatch alongside each previous finding once", async () => {
+    const mismatch = "catalog_search_rank_order/1: SQLite reported an index mismatch";
+    const value = {
+      ...before,
+      integrity: { ...before.integrity, ok: false, findings: ["page 7"] },
+      upgrade: { steps: 2, done: 1, failed: [mismatch], indexMismatch: mismatch },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ value })),
+    );
+    render(
+      <MemoryRouter>
+        <DatabaseRecovery />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(mismatch)).toBeVisible();
+    expect(screen.getByText("page 7")).toBeVisible();
+    expect(screen.getByText("Update not finished · 1 of 2")).toBeVisible();
+  });
+
+  it("shows the kept result when a check could not finish", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          value: { ...before, check: { state: "failed", error: "sql: database is closed" } },
+        }),
+      ),
+    );
+    render(
+      <MemoryRouter>
+        <DatabaseRecovery />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText(
+        `The latest check could not finish. Showing the result from ${formatDateTime(before.integrity.checked)}.`,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("sql: database is closed")).toBeInTheDocument();
+    // The badge is the kept result, not the failed check.
+    expect(screen.getByText("Healthy")).toBeInTheDocument();
+    expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
+  });
+
+  it("says not checked when a check could not finish and none ever did", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          value: { clustered: false, check: { state: "failed", error: "sql: database is closed" } },
+        }),
+      ),
+    );
+    render(
+      <MemoryRouter>
+        <DatabaseRecovery />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText("The latest check could not finish.")).toBeInTheDocument();
+    expect(screen.getByText("sql: database is closed")).toBeInTheDocument();
+    expect(screen.getByText("Not checked")).toBeInTheDocument();
+    expect(screen.queryByText(/Showing the result from/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
+  });
+});
+
 it.each([
   [{ clustered: false }, "Not checked"],
   [
     { clustered: false, integrity: { ok: true, skipped: true, checked: "2026-11-06T12:00:00Z" } },
     "Not checked",
   ],
+  [{ clustered: false, upgrade: { steps: 12, done: 3 } }, "Finishing update · 3 of 12"],
   [{ clustered: true, state: "ok", reachable: true }, "Shared PostgreSQL database reachable"],
   [
     { clustered: true, state: "degraded", reachable: false, lastError: "connection refused" },

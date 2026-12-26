@@ -17,7 +17,7 @@ import (
 func (m *Manager) ProbeLive(ctx context.Context, inputURL string) (*core.MediaInfo, error) {
 	// Live URLs (Xtream, tokenized M3U) carry account credentials.
 	r := redactingRunner{Runner: m.runner, input: inputURL}
-	info, err := probeMode(ctx, r, m.hardware().ffprobe, inputURL, true)
+	info, err := probeMode(ctx, r, m.currentHardware().ffprobe, inputURL, true)
 	return info, r.liveProbeError(err)
 }
 

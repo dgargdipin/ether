@@ -210,17 +210,22 @@ func (a *authenticator) resolve(ctx context.Context, r *http.Request, credential
 // visible intersects the adapter's declared libraries with the viewer's
 // visible libraries. A viewer who can see none of them is answered 404.
 func (a *authenticator) visible(ctx context.Context, viewer *core.Viewer) (authenticated, error) {
-	allowed := make([]core.LibraryID, 0, len(a.decl.Libraries))
-	for _, id := range a.decl.Libraries {
-		if viewer.AllowsLibrary(id) &&
-			(a.libraryVisible == nil || a.libraryVisible(ctx, AdapterID(a.decl.PluginID, a.decl.Meta.Key), id)) {
-			allowed = append(allowed, id)
-		}
-	}
+	allowed := VisibleLibraries(ctx, viewer, AdapterID(a.decl.PluginID, a.decl.Meta.Key), a.decl.Libraries, a.libraryVisible)
 	if len(a.decl.Libraries) > 0 && len(allowed) == 0 {
 		return authenticated{}, errNotVisible
 	}
 	return authenticated{viewer: viewer, libraries: allowed}, nil
+}
+
+// VisibleLibraries applies the live adapter library policy to a viewer.
+func VisibleLibraries(ctx context.Context, viewer *core.Viewer, adapter frontend.Protocol, declared []core.LibraryID, libraryVisible func(context.Context, frontend.Protocol, core.LibraryID) bool) []core.LibraryID {
+	allowed := make([]core.LibraryID, 0, len(declared))
+	for _, id := range declared {
+		if viewer.AllowsLibrary(id) && (libraryVisible == nil || libraryVisible(ctx, adapter, id)) {
+			allowed = append(allowed, id)
+		}
+	}
+	return allowed
 }
 
 // bearerCredential reads a bearer token from the Authorization header.

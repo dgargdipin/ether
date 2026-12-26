@@ -7,7 +7,7 @@ export type {
   ScreenSourceAnswer,
   ScreenSourceRequest,
 } from "./kinds.ts";
-export { eventPluginFoldersChanged, PluginHttpError } from "./types.ts";
+export { eventPluginFoldersChanged, PluginHttpError, sourceNZBStream } from "./types.ts";
 export {
   plugin,
   PluginRouteError,
@@ -148,6 +148,8 @@ export {
   candidateRef,
   requestNzb,
   streamUrl,
+  artUrl,
+  reportPlayback,
   kindsVisible,
   kindsBrowse,
   type CatalogProvider,
@@ -170,3 +172,5 @@ export {
   createConditionTemplate,
   type TemplateOptions,
 } from "./templates.ts";
+
+export { dialTCP, type HostedTCP, type HostedConn } from "./tcp.ts";

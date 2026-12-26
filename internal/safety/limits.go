@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The limit enforcer: warnings before a time limit stops playback, and the
@@ -101,12 +102,14 @@ func (s *Service) claimNotice(ctx context.Context, stream, notice string, now ti
 	return err == nil && n == 1
 }
 
-// PruneLimitNotices forgets notices sent before before.
+// PruneLimitNotices forgets notices sent before before. With none, the idle
+// case, it takes no writer turn.
 func (s *Service) PruneLimitNotices(ctx context.Context, before time.Time) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM safety_limit_notices WHERE sent_at<?`, before.Unix())
+	_, err := store.ExecIfAny(ctx, s.db, `SELECT 1 FROM safety_limit_notices WHERE sent_at<?`, []any{before.Unix()},
+		`DELETE FROM safety_limit_notices WHERE sent_at<?`, before.Unix())
 	return err
 }
 

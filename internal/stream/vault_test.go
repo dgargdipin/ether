@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/segcache"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -144,5 +145,31 @@ func TestVaultReopensPreloadedEpisodeOffline(t *testing.T) {
 		}
 	default:
 		t.Fatal("missing live playback health")
+	}
+}
+
+func TestVaultExactFileTargetOpensSelectedEpisode(t *testing.T) {
+	f := newFakeFetcher()
+	first, second := mkvBytes(1, 40000), mkvBytes(2, 20000)
+	xml := post(t, f, 2048, postFile{name: "Show.S01E01.mkv", data: first}, postFile{name: "Show.S01E02.mkv", data: second})
+	doc, err := nzb.Parse(xml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := 1
+	target, err := debrid.EpisodeNZB(xml, &core.ReleaseTarget{FileIndex: &index, AllowNonVideo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTestEngine(t, f, nil, Options{})
+	src, err := e.OpenRecordAlias(t.Context(), "second", "vault-feedback", &vault.Record{NZB: doc}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	got := make([]byte, len(second))
+	n, err := src.ReadAt(got, 0)
+	if err != nil || n != len(second) || src.Name() != "Show.S01E02.mkv" || !bytes.Equal(got, second) {
+		t.Fatalf("read %d bytes from %q, exact=%v, err=%v", n, src.Name(), bytes.Equal(got, second), err)
 	}
 }

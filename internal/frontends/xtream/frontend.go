@@ -9,12 +9,12 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lineup"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/listcache"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
@@ -31,20 +31,22 @@ func (Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instance,
 	if _, ok := host.Identity.(frontend.AppPasswordIdentity); !ok || host.Experience == nil || host.LiveTV == nil || host.Sessions == nil {
 		return nil, errors.New("xtream requires app passwords, experience, live TV and sessions")
 	}
-	i := &instance{host: host, exports: listcache.New(host.CacheDir)}
+	i := &instance{host: host}
 	if err := i.registerRoutes(); err != nil {
-		i.exports.Close()
 		return nil, err
+	}
+	// v0.3.6 to v0.4.1 kept movie and series lists here, up to 1 GiB. The
+	// folder holds nothing that outlives a restart.
+	if host.CacheDir != "" {
+		_ = os.RemoveAll(host.CacheDir)
 	}
 	i.lineups = i.openLineups()
 	return i, nil
 }
 
 type instance struct {
-	host   frontend.Host
-	router *route.Router
-	// exports keeps encoded whole-library listings; nil encodes each one.
-	exports *listcache.Store
+	host    frontend.Host
+	router  *route.Router
 	lineups *lineup.Store
 }
 
@@ -113,40 +115,26 @@ func (*instance) Status(context.Context) frontend.Status {
 }
 func (i *instance) Close(context.Context) error {
 	i.lineups.Close()
-	i.exports.Close()
 	return nil
 }
 func (i *instance) Routes() []route.Route { return i.router.Routes() }
 
-// BackgroundBusy counts listing builds and compressions in flight.
-func (i *instance) BackgroundBusy() int { return i.exports.Busy() + i.lineups.Busy() }
+// BackgroundBusy counts lineup builds in flight.
+func (i *instance) BackgroundBusy() int { return i.lineups.Busy() }
 
 type login struct {
 	viewer             *frontend.Viewer
 	device             frontend.Device
 	password, username string
 	credential         string
-	artwork            map[frontend.RatingKey]string
 	ids                map[frontend.RatingKey]int32
 	channels           map[string]int32
 	groups             map[string]int32
-	// Cache the media origin for the artwork signed across listing pages.
-	base    string
-	hasBase bool
-	// keep, when set, receives each listing page's signed artwork.
-	keep func([]frontend.ImageBatchItem) error
 }
 
-// detached is l with maps of its own, for work that outlives the request.
-func (l login) detached() login {
-	l.artwork, l.ids = make(map[frontend.RatingKey]string), make(map[frontend.RatingKey]int32)
-	l.channels, l.groups = make(map[string]int32), make(map[string]int32)
-	return l
-}
-
-// forPage isolates the artwork and ID maps for parallel listing pages.
+// forPage isolates the ID map for parallel listing pages.
 func (l login) forPage() login {
-	l.artwork, l.ids = make(map[frontend.RatingKey]string, pageSize), make(map[frontend.RatingKey]int32, pageSize)
+	l.ids = make(map[frontend.RatingKey]int32, pageSize)
 	return l
 }
 
@@ -178,7 +166,7 @@ func (i *instance) authenticate(r *http.Request) (login, error) {
 	if i.host.ClientSeen != nil {
 		i.host.ClientSeen(d.ID)
 	}
-	return login{viewer: v, device: d, password: p, username: u, credential: credential, artwork: make(map[frontend.RatingKey]string), ids: make(map[frontend.RatingKey]int32), channels: make(map[string]int32), groups: make(map[string]int32)}, nil
+	return login{viewer: v, device: d, password: p, username: u, credential: credential, ids: make(map[frontend.RatingKey]int32), channels: make(map[string]int32), groups: make(map[string]int32)}, nil
 }
 func jsonResponse(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -297,4 +285,8 @@ func (i *instance) image(r *http.Request, l login, key frontend.RatingKey, chann
 		return ""
 	}
 	return base + "/image/" + secret
+}
+
+func (i *instance) BackgroundSignals() []<-chan struct{} {
+	return []<-chan struct{}{i.lineups.Idle()}
 }

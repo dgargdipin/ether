@@ -64,7 +64,7 @@ func TestSearchPagesWriteNoRows(t *testing.T) {
 	a.catalog.SetTMDB(searchHits{})
 	counts := func() map[string]int {
 		out := map[string]int{}
-		for _, table := range []string{"catalog_titles", "artwork_image_metadata", "artwork_image_metadata_claims", "plex_ultrablur"} {
+		for _, table := range []string{"catalog_titles", "artwork_image_metadata", "artwork_image_metadata_claims", "artwork_image_metadata_retry", "plex_ultrablur"} {
 			var n int
 			if err := a.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
 				t.Fatal(err)

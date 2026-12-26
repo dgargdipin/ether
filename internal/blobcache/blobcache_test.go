@@ -338,26 +338,27 @@ func TestConfiguredSharedCap(t *testing.T) {
 	}
 	check(total / sharedDiskPercent)
 	const disc int64 = 16 << 30
+	ctx := context.Background()
 	ns := c.Namespace("disc-images", Quota{MaxBytes: 30 << 30})
-	partial, err := ns.OpenPartial(context.Background(), "disc")
+	partial, err := ns.OpenPartial(ctx, "disc")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer partial.Close()
-	if err := partial.Reserve(disc); !errors.Is(err, ErrQuotaFull) {
+	if err := partial.Reserve(ctx, disc); !errors.Is(err, ErrQuotaFull) {
 		t.Fatalf("automatic cap allowed oversized reservation: %v", err)
 	}
 	configured = 40 << 30
-	if err := partial.Reserve(disc); err != nil {
+	if err := partial.Reserve(ctx, disc); err != nil {
 		t.Fatal(err)
 	}
-	if err := partial.Reserve(31 << 30); !errors.Is(err, ErrTooLarge) {
+	if err := partial.Reserve(ctx, 31<<30); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("library quota did not limit reservation: %v", err)
 	}
 	check(configured)
 	free = segcache.MinFreeBytes(total) + 1234
 	check(1234)
-	if err := partial.Reserve(disc + 1); !errors.Is(err, ErrQuotaFull) {
+	if err := partial.Reserve(ctx, disc+1); !errors.Is(err, ErrQuotaFull) {
 		t.Fatalf("disk floor allowed growing reservation: %v", err)
 	}
 	free = total / 2

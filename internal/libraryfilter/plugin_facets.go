@@ -525,14 +525,29 @@ func AppendPluginFacetClauses(where *strings.Builder, args *[]any, facets map[st
 				appendIntFieldClause(where, args, key, "int", cleanVals)
 				continue
 			}
-			placeholders := make([]string, len(cleanVals))
+			where.WriteString(" AND " + pluginTextFacetExists)
 			*args = append(*args, key)
-			for idx, v := range cleanVals {
-				placeholders[idx] = "?"
-				*args = append(*args, v)
-			}
-			where.WriteString(` AND EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref = i.item_ref AND f.field = ? AND f.v_text IN (` + strings.Join(placeholders, ", ") + `))`)
+			AppendPluginTextMatch(where, args, cleanVals, false)
+			where.WriteByte(')')
 		}
+	}
+}
+
+const pluginTextFacetExists = "EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref = i.item_ref AND f.field = ?"
+
+// AppendPluginTextMatch appends the exact-value predicate for a nonempty
+// plugin field value list. PostgreSQL uses the hash to seek the exact index
+// and compares the original text to rule out hash collisions.
+func AppendPluginTextMatch(where *strings.Builder, args *[]any, values []string, isPG bool) {
+	if isPG {
+		where.WriteString(" AND md5(f.v_text) IN (" + strings.Repeat("md5(?), ", len(values)-1) + "md5(?))")
+		for _, value := range values {
+			*args = append(*args, value)
+		}
+	}
+	where.WriteString(" AND f.v_text IN (?" + strings.Repeat(", ?", len(values)-1) + ")")
+	for _, value := range values {
+		*args = append(*args, value)
 	}
 }
 

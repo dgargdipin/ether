@@ -9,7 +9,7 @@ import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter"
 import { IntegrationMark } from "../../components/integration-brands";
 import { MetadataKeyFields } from "../../components/MetadataKeyFields";
 import type { TestState } from "../../components/fields";
-import { t } from "../../i18n";
+import { t, tx } from "../../i18n";
 import {
   builtinMetadataSources,
   type BuiltinMetadataSource,
@@ -22,6 +22,7 @@ export function MetadataCatalogue({
   storedKey,
   bundled,
   hasDefault = false,
+  builtInAvailable = false,
   fromEnvironment = false,
   customEndpoint,
   enabled,
@@ -35,6 +36,8 @@ export function MetadataCatalogue({
   storedKey: string;
   bundled: boolean;
   hasDefault?: boolean;
+  /** This build carries a key, so a cleared key falls back to it (TheTVDB). */
+  builtInAvailable?: boolean;
   /** The environment supplies and locks the key. */
   fromEnvironment?: boolean;
   /** Environment base URL override, when active. */
@@ -53,14 +56,21 @@ export function MetadataCatalogue({
   const policyLocks = useAppOptional()?.boot.locked;
   const keyFixed = policyLocks?.includes(`catalog.${provider.key}`);
   const switchFixed = policyLocks?.includes(
-    source === "tvdb" ? "catalog.tvdbDisabled" : "catalog.tmdbDisabled",
+    source === "tvdb"
+      ? "catalog.tvdbDisabled"
+      : source === "fanart"
+        ? "catalog.fanartDisabled"
+        : "catalog.tmdbDisabled",
   );
   const ready = bundled || fromEnvironment || secretConfigured(storedKey);
   const effectiveKey = key ?? storedKey;
   const allowEmptyTest = (bundled && enabled) || fromEnvironment;
   const busy = saving || test.status === "running";
   const switchLocked =
-    locked || switchFixed || (source === "tvdb" && (fromEnvironment || hasDefault));
+    locked ||
+    switchFixed ||
+    (source === "tvdb" && (fromEnvironment || hasDefault)) ||
+    (source === "fanart" && fromEnvironment);
   const actionLabel = enabled
     ? t("Manage {app}", { app: provider.name })
     : t("Set up {app}", { app: provider.name });
@@ -129,11 +139,14 @@ export function MetadataCatalogue({
       })
     : keyFixed
       ? t("Fixed by operator policy")
-      : bundled
+      : bundled || builtInAvailable
         ? t("Ether includes a key. You can use your own.")
         : t("Use your own key");
   const emptyKeyDisconnects =
-    source === "tvdb" && enabled && !fromEnvironment && !hasDefault && !effectiveKey.trim();
+    ((source === "tvdb" && !hasDefault && !builtInAvailable) || source === "fanart") &&
+    enabled &&
+    !fromEnvironment &&
+    !effectiveKey.trim();
   const fields = (
     <>
       {!manage && <p className="mb-3 text-sm text-fg-muted">{keyDescription}</p>}
@@ -185,6 +198,7 @@ export function MetadataCatalogue({
         name={provider.name}
         enabled={enabled}
         ready={ready}
+        attribution={<MetadataAttribution source={source} />}
         onToggle={(next) => void toggle(next)}
         disabled={switchLocked || busy}
       >
@@ -271,5 +285,33 @@ export function MetadataCatalogue({
         </Drawer>
       ) : null}
     </>
+  );
+}
+
+const attributionLink = (href: string, name: string) => (
+  <a className="underline" href={href} target="_blank" rel="noreferrer">
+    {name}
+  </a>
+);
+
+/** The credit each source's terms ask for, on the source's own page beside its logo. */
+export function MetadataAttribution({ source }: { source: BuiltinMetadataSource }) {
+  return (
+    <p className="text-xs text-fg-muted">
+      {source === "tmdb"
+        ? tx("This product uses the {tmdb} API but is not endorsed or certified by TMDB.", {
+            tmdb: attributionLink("https://www.themoviedb.org", "TMDB"),
+          })
+        : source === "tvdb"
+          ? tx(
+              "Metadata provided by {tvdb}. Please consider adding missing information or subscribing.",
+              {
+                tvdb: attributionLink("https://thetvdb.com/subscribe", "TheTVDB"),
+              },
+            )
+          : tx("Artwork provided by {fanart}.", {
+              fanart: attributionLink("https://fanart.tv", "Fanart.tv"),
+            })}
+    </p>
   );
 }

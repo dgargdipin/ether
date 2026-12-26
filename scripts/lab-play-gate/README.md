@@ -1,15 +1,19 @@
 # Lab real-play gate
 
-Run the gate on homeserver as the lab operator. It uses Python 3, the installed
+Run the gate on the lab host as the lab operator. It uses Python 3, the installed
 `lab` CLI, and the running Ether lab instance on port 32550. The command reads
 the owner token from stdin and emits the result as JSON on stdout.
 
-From mac-studio:
+`LAB_PLEX_PROFILE` is required. It is the name of the Plex Home user the gate
+picks when Plex asks who is watching. From another machine:
 
 ```sh
-scp scripts/lab-play-gate/lab-play-gate braedon@homeserver.tailea5249.ts.net:/tmp/lab-play-gate
-ssh -T braedon@homeserver.tailea5249.ts.net /tmp/lab-play-gate \
-  < ~/.scratch/tmp/thr_9jsg8ia37s/lab-owner-token
+export LAB_GATE_SSH=user@lab.example
+export LAB_PLEX_PROFILE='Lab Owner'
+scp scripts/lab-play-gate/lab-play-gate "$LAB_GATE_SSH:/tmp/lab-play-gate"
+ssh -T "$LAB_GATE_SSH" \
+  "LAB_PLEX_PROFILE=$(printf %q "$LAB_PLEX_PROFILE") /tmp/lab-play-gate" \
+  < path/to/lab-owner-token
 ```
 
 Plex uses the lab's Movies and Local Test libraries on the Google TV Streamer

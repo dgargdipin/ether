@@ -131,7 +131,7 @@ func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (_ json.RawMe
 	logProviderResponse(ctx, p.key, status, "", msg)
 	err = ocClassify(status, e)
 	if errors.Is(err, ErrRateLimited) {
-		p.api.pauseRefusal(retryDelay)
+		p.api.pauseRead(ctx, retryDelay)
 	}
 	return nil, err
 }
@@ -194,30 +194,32 @@ var reMagnetHash = regexp.MustCompile(`(?i)urn:btih:([0-9a-f]{40})`)
 
 // Find looks the hash up in the account's cloud history.
 func (p *offcloud) Find(ctx context.Context, hash string) (string, error) {
-	return p.list.find(ctx, p.opts.Now(), hash, func(ctx context.Context) (map[string]string, error) {
-		data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/history"}, nil)
-		if err != nil {
-			return nil, err
+	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
+}
+
+func (p *offcloud) loadList(ctx context.Context) (map[string]string, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/history"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var items []struct {
+		RequestID    string `json:"requestId"`
+		Status       string `json:"status"`
+		OriginalLink string `json:"originalLink"`
+	}
+	if err := json.Unmarshal(data, &items); err != nil {
+		return nil, errors.New("offcloud: unexpected cloud history")
+	}
+	m := map[string]string{}
+	for _, it := range items {
+		if it.Status != "downloaded" || it.RequestID == "" {
+			continue
 		}
-		var items []struct {
-			RequestID    string `json:"requestId"`
-			Status       string `json:"status"`
-			OriginalLink string `json:"originalLink"`
+		if mh := reMagnetHash.FindStringSubmatch(it.OriginalLink); mh != nil {
+			m[strings.ToLower(mh[1])] = it.RequestID
 		}
-		if err := json.Unmarshal(data, &items); err != nil {
-			return nil, errors.New("offcloud: unexpected cloud history")
-		}
-		m := map[string]string{}
-		for _, it := range items {
-			if it.Status != "downloaded" || it.RequestID == "" {
-				continue
-			}
-			if mh := reMagnetHash.FindStringSubmatch(it.OriginalLink); mh != nil {
-				m[strings.ToLower(mh[1])] = it.RequestID
-			}
-		}
-		return m, nil
-	})
+	}
+	return m, nil
 }
 
 // status reports a cloud download's state: created, queued, downloading,
@@ -284,7 +286,7 @@ func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
 	return out, nil
 }
 
-func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, err error) {
 	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
@@ -311,8 +313,11 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 				return nil, fmt.Errorf("offcloud: %w", core.ErrNotCached)
 			}
 		}
-		data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud"}, map[string]string{"url": req.Magnet})
+		att := req.claims.begin()
+		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/cloud"}, map[string]string{"url": req.Magnet})
 		if err != nil {
+			keepAddRejected(ctx, err)
+			att.fail(err)
 			return nil, err
 		}
 		var out struct {
@@ -323,8 +328,14 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 			return nil, errors.New("offcloud: cloud add returned no request id")
 		}
 		id, added, state = out.RequestID, true, out.Status
+		// Whether an add of a held hash answers with the existing request
+		// is not known here, so the answer proves nothing about who made it.
+		att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
 	}
-	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
+	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, added, id, p.Remove) }
+	defer func() {
+		err = req.finishCancelledTrial(ctx, err, id, added && state != "downloaded", cleanup)
+	}()
 	for polls := 0; state != "downloaded" && polls < p.opts.ReadyPolls; polls++ {
 		if polls > 0 || state == "" {
 			var err error
@@ -337,7 +348,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 		}
 		if state == "error" || state == "canceled" {
 			logProviderResponse(ctx, p.key, http.StatusOK, state, "cloud download "+state)
-			cleanup()
+			cleanup(reasonFailedTrial)
 			return nil, fmt.Errorf("offcloud: cloud download %s: %w", state, core.ErrNotCached)
 		}
 		if err := sleep(ctx, p.opts.PollInterval); err != nil {
@@ -346,7 +357,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 	}
 	if state != "downloaded" {
 		err := fmt.Errorf("offcloud: cloud download is not ready: %w", core.ErrNotCached)
-		if req.CachedOnly && cleanup() {
+		if req.CachedOnly && cleanup(reasonUncachedTrial) {
 			return nil, err
 		}
 		return nil, pending(id, err)
@@ -357,7 +368,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup()
+		cleanup(reasonFailedTrial)
 		return nil, err
 	}
 	p.list.remember(req.InfoHash, id)

@@ -1,0 +1,200 @@
+{
+  "realdebrid/ask/none/absent": {
+    "requests": [
+      "GET /torrents",
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/ask/remembered/gone": {
+    "requests": [
+      "GET /torrents/info/T1",
+      "GET /torrents",
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/ask/remembered/present": {
+    "requests": [
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/ask/supplied/gone": {
+    "requests": [
+      "GET /torrents/info/GONE1",
+      "GET /torrents",
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/ask/supplied/present": {
+    "requests": [
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/play/none/absent": {
+    "requests": [
+      "GET /torrents",
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/play/remembered/gone": {
+    "requests": [
+      "GET /torrents/info/T1",
+      "GET /torrents",
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/play/remembered/present": {
+    "requests": [
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/play/supplied/gone": {
+    "requests": [
+      "GET /torrents/info/GONE1",
+      "GET /torrents",
+      "POST /torrents/addMagnet magnet=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab",
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "realdebrid/play/supplied/present": {
+    "requests": [
+      "GET /torrents/info/T1",
+      "POST /torrents/selectFiles/T1 files=1",
+      "GET /torrents/info/T1",
+      "POST /unrestrict/link link=https%3A%2F%2Frd.example%2Fd%2FL1"
+    ],
+    "torrent": "T1",
+    "err": ""
+  },
+  "torbox/ask/none/absent": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/ask/remembered/gone": {
+    "requests": [
+      "GET /torrents/mylist",
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/ask/remembered/present": {
+    "requests": [
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/ask/supplied/gone": {
+    "requests": [
+      "GET /torrents/mylist",
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/ask/supplied/present": {
+    "requests": [
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/play/none/absent": {
+    "requests": [
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/play/remembered/gone": {
+    "requests": [
+      "GET /torrents/mylist",
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/play/remembered/present": {
+    "requests": [
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/play/supplied/gone": {
+    "requests": [
+      "GET /torrents/mylist",
+      "POST /torrents/createtorrent",
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  },
+  "torbox/play/supplied/present": {
+    "requests": [
+      "GET /torrents/mylist",
+      "GET /torrents/requestdl"
+    ],
+    "torrent": "77",
+    "err": ""
+  }
+}

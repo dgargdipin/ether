@@ -15,6 +15,12 @@ import (
 // A multi-statement migration exercising every translation rule; it runs on
 // whichever backend the store tests use.
 func init() {
+	for _, table := range []string{"storetest_queue", "storetest_links", "storetest_settings", "storetest_child",
+		"storetest_hist", "storenul_items", "storenul_refs", "always_identity", "move_parent", "move_child", "move_text", "move_trigger_audit"} {
+		postgresTransferTables[table] = true
+	}
+	postgresTransferTriggers["move_parent:move_maintain_text_insert"] = true
+	postgresTransferTriggers["move_parent:move_maintain_text_delete"] = true
 	Register("storetest", 1, `
 CREATE TABLE storetest_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL DEFAULT '', score REAL NOT NULL DEFAULT 0, blob BLOB, done INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX storetest_queue_pending ON storetest_queue(score DESC) WHERE done = 0;
@@ -270,6 +276,17 @@ func TestFileSQLiteKeepsWarmConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	// The store pools a database file's connections itself (sqliteConns), so
+	// they are counted there and not in database/sql's statistics.
+	pool := sqlitePoolOf(db)
+	if pool == nil {
+		t.Fatal("the database file has no connection pool of its own")
+	}
+	counts := func() (idle, open int) {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return len(pool.idle), pool.live
+	}
 	held := make([]*sql.Conn, 4)
 	for i := range held {
 		c, err := db.Conn(ctx)
@@ -277,15 +294,20 @@ func TestFileSQLiteKeepsWarmConnections(t *testing.T) {
 			t.Fatal(err)
 		}
 		held[i] = c
+		// A checkout takes its SQLite connection at first use.
+		if err := c.PingContext(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
+	_, opened := counts()
 	for _, c := range held {
 		if err := c.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	stats := db.Stats()
-	if stats.MaxIdleClosed != 0 || stats.Idle < 4 {
-		t.Fatalf("warm pool idle=%d closed=%d", stats.Idle, stats.MaxIdleClosed)
+	idle, open := counts()
+	if open != opened || idle < 4 {
+		t.Fatalf("warm pool idle=%d closed=%d", idle, opened-open)
 	}
 }
 

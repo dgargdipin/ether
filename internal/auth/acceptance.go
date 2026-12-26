@@ -17,6 +17,7 @@ const (
 	originPositive
 	originFresh
 	originStale
+	originSignedDelegation
 )
 
 // validation is the singleflight result shared by every waiter of one token.
@@ -42,7 +43,11 @@ type Acceptance struct {
 	id          uint64
 	incarnation uint64
 	viewer      int64
+	plex        bool
 }
+
+// PlexCredential reports whether the accepted credential came from Plex.
+func (a Acceptance) PlexCredential() bool { return a.plex }
 
 // ViewerID is the viewer named by the acceptance. ReceiptCurrent still
 // rechecks that identity against the live credential.
@@ -60,7 +65,7 @@ func (a Acceptance) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "auth
 func (a Acceptance) MarshalJSON() ([]byte, error) { return []byte(`"auth.Acceptance"`), nil }
 
 // ReceiptCurrent reports whether a still names the credential Accept minted
-// and that credential's current local revocation state. It does not ask plex.tv.
+// and that credential's current revocation state. It does not ask plex.tv.
 func (s *Service) ReceiptCurrent(ctx context.Context, a Acceptance) error {
 	if s == nil || a.id == 0 || a.incarnation == 0 || a.incarnation != s.incarnation || a.viewer == 0 {
 		return core.ErrUnauthorized
@@ -70,6 +75,17 @@ func (s *Service) ReceiptCurrent(ctx context.Context, a Acceptance) error {
 	if !ok || rec.viewer != a.viewer {
 		s.mu.RUnlock()
 		return core.ErrUnauthorized
+	}
+	if rec.origin != originDelegation && rec.origin != originSignedDelegation {
+		s.mu.RUnlock()
+		if err := s.syncPlexCredential(ctx); err != nil {
+			return err
+		}
+		s.mu.RLock()
+		if current, ok := s.receipts[a.id]; !ok || current != rec {
+			s.mu.RUnlock()
+			return core.ErrUnauthorized
+		}
 	}
 	now := s.o.Now()
 	switch rec.origin {
@@ -99,6 +115,19 @@ func (s *Service) ReceiptCurrent(ctx context.Context, a Acceptance) error {
 			return core.ErrUnauthorized
 		}
 		return nil
+	case originSignedDelegation:
+		s.mu.RUnlock()
+		if !now.Before(rec.deadline) {
+			return core.ErrUnauthorized
+		}
+		_, current, err := s.delegationSigningState(ctx, rec.viewer)
+		if err != nil {
+			return err
+		}
+		if current != rec.seq {
+			return core.ErrUnauthorized
+		}
+		return nil
 	case originDelegation:
 		hash, viewer, deadline := rec.hash, rec.viewer, rec.deadline
 		s.mu.RUnlock()
@@ -124,7 +153,7 @@ func (s *Service) PolicyInTx(ctx context.Context, tx *sql.Tx, id int64) (*core.U
 	if s == nil || tx == nil || id <= 0 {
 		return nil, core.ErrUnauthorized
 	}
-	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM auth_users WHERE id=?`, id))
+	r, err := scanRow(tx.QueryRowContext(ctx, `SELECT `+userColumns(ctx, s.db)+` FROM auth_users WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrUnauthorized
 	}
@@ -152,7 +181,7 @@ func (s *Service) mintLocked(hash string, origin uint8, viewer int64, seq uint64
 	id := s.receiptSeq
 	s.receipts[id] = receipt{origin: origin, hash: hash, viewer: viewer, seq: seq, deadline: deadline}
 	s.idsByHash[hash] = append(s.idsByHash[hash], id)
-	return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer}
+	return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer, plex: origin == originDurable || origin == originPositive || origin == originFresh}
 }
 
 // Callers hold s.mu.
@@ -160,7 +189,7 @@ func (s *Service) findLocked(hash string, origin uint8, viewer int64, seq uint64
 	for _, id := range s.idsByHash[hash] {
 		rec := s.receipts[id]
 		if rec.origin == origin && rec.viewer == viewer && rec.seq == seq && rec.deadline.Equal(deadline) {
-			return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer}, true
+			return Acceptance{id: id, incarnation: s.incarnation, viewer: viewer, plex: origin == originDurable || origin == originPositive || origin == originFresh}, true
 		}
 	}
 	return Acceptance{}, false
@@ -172,7 +201,7 @@ func (s *Service) findEntryReceipt(hash string, seq uint64, deadline time.Time) 
 	for _, id := range s.idsByHash[hash] {
 		rec := s.receipts[id]
 		if rec.seq == seq && rec.deadline.Equal(deadline) && (rec.origin == originPositive || rec.origin == originFresh) {
-			return Acceptance{id: id, incarnation: s.incarnation, viewer: rec.viewer}, true
+			return Acceptance{id: id, incarnation: s.incarnation, viewer: rec.viewer, plex: rec.origin == originDurable || rec.origin == originPositive || rec.origin == originFresh}, true
 		}
 	}
 	return Acceptance{}, false
@@ -193,7 +222,7 @@ func (s *Service) retireCacheLocked(hash string) {
 	kept := ids[:0]
 	for _, id := range ids {
 		rec := s.receipts[id]
-		if rec.origin == originDurable || rec.origin == originDelegation {
+		if rec.origin == originDurable || rec.origin == originDelegation || rec.origin == originSignedDelegation {
 			kept = append(kept, id)
 			continue
 		}

@@ -67,6 +67,10 @@ type SourceHistory struct {
 	LastErrorAt  time.Time `json:"lastErrorAt,omitempty"`
 	LastPlayed   time.Time `json:"lastPlayed,omitempty"`
 
+	// Height is the largest picture seen here. A viewer's limits can choose a
+	// smaller variant, which says nothing about the source.
+	Height int `json:"height,omitempty"`
+
 	// Stream evidence, over the media actually received.
 	Sessions      int64   `json:"sessions,omitempty"`     // sessions that received media
 	MediaSeconds  float64 `json:"mediaSeconds,omitempty"` // the rates' denominator
@@ -205,6 +209,19 @@ func (s *Service) noteSourceMode(channelID string, src StreamSource, mode, outco
 	s.history.update(channelID, src, func(h *SourceHistory) {
 		h.LastMode, h.LastOutcome, h.LastModeAt = mode, outcome, now
 	})
+}
+
+// noteSourceHeight records the picture a probe found.
+func (s *Service) noteSourceHeight(channelID string, src StreamSource, height int) {
+	if src.ID == "" || strings.HasPrefix(channelID, directChannelPrefix) || height <= s.measuredHeight(channelID, src) {
+		return
+	}
+	s.history.update(channelID, src, func(h *SourceHistory) { h.Height = max(h.Height, height) })
+}
+
+func (s *Service) measuredHeight(channelID string, src StreamSource) int {
+	h, _ := s.sourceHistory(channelID, src)
+	return h.Height
 }
 
 // noteSourceOpen records one open of the source (recordSourceHealth).

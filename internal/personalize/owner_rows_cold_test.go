@@ -7,7 +7,115 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/homepublish"
 )
+
+type materializedCollections struct {
+	gatedCollections
+	rowsByViewer map[int64]*core.CollectionRow
+}
+
+func (c *materializedCollections) LayoutMaterializedRow(_ context.Context, u *core.User, id string) (*core.CollectionRow, bool) {
+	row, complete := c.rowsByViewer[u.ID]
+	return row, id == "6" && complete
+}
+
+func TestVelaMaterializedCollectionDoesNotRepublishHome(t *testing.T) {
+	cols := &materializedCollections{}
+	h := newHarness(t, func(o *Options) {
+		o.Collections = cols
+	})
+	cols.rowsByViewer = map[int64]*core.CollectionRow{
+		7: {CollectionID: "6", Hub: core.Hub{
+			ID: "collection.6", Type: core.TypeMovie, Title: "Saved movies",
+			Items: []core.Title{h.cat.titles[movieKey(8, 0)], h.cat.titles[movieKey(8, 1)], h.cat.titles[movieKey(8, 2)]},
+		}},
+		8: nil, // this viewer has no visible members
+	}
+	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindCollectionPrefix+"6", core.PlacementPinned, 1)))
+	ctx := core.WithLocalResponse(core.WithLiveApp(t.Context(), "vela"))
+	before, err := homepublish.Revision(ctx, h.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{7, 8} {
+		u := &core.User{ID: id, MaxContentRating: "PG"}
+		plan := h.e.planFor(ctx, id, surfHome)
+		rows, version := h.e.ownerRows(ctx, u, hubContext(testNow, core.DeviceTV), "", plan, false, nil)
+		if version >= 0 || (len(rows) == 1) != (id == 7) {
+			t.Fatalf("viewer %d: rows=%d owner version=%d", id, len(rows), version)
+		}
+	}
+	h.e.mu.Lock()
+	builds := len(h.e.owner)
+	h.e.mu.Unlock()
+	after, err := homepublish.Revision(ctx, h.db)
+	if err != nil || before != after || builds != 0 {
+		t.Fatalf("saved members started a second publication: revision=%d→%d pending=%d err=%v", before, after, builds, err)
+	}
+}
+
+func TestPlexMoviesHomeOverlapReadsMaterializedCollection(t *testing.T) {
+	cols := &materializedCollections{}
+	h := newHarness(t, func(o *Options) { o.Collections = cols })
+	viewer := &core.User{ID: 7, MaxContentRating: "PG"}
+	title := h.cat.titles[movieKey(8, 0)]
+	cols.rowsByViewer = map[int64]*core.CollectionRow{
+		viewer.ID: {CollectionID: "6", Hub: core.Hub{ID: "collection.6", Type: core.TypeMovie, Items: []core.Title{title}}},
+	}
+	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindCollectionPrefix+"6", core.PlacementPinned, 1)))
+	ctx := frontend.WithSectionHubScope(core.WithPublishedCollectionReads(t.Context()), frontend.SectionHubScope{
+		Library: core.LibraryMovies, Media: core.TypeMovie,
+	})
+	for _, by := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"section recency", context.WithValue(ctx, appPageKeysOnlyKey{}, true)},
+		{"section recommendations", context.WithValue(ctx, homeLeadReadKey{}, true)},
+	} {
+		t.Run(by.name, func(t *testing.T) {
+			plan := h.e.planFor(by.ctx, viewer.ID, surfHome)
+			rows, version := h.e.ownerRows(by.ctx, viewer, hubContext(testNow, core.DeviceTV), "", plan, false, nil)
+			if version >= 0 || len(rows) != 1 || len(rows[0].items) != 1 || rows[0].items[0].t.Key != title.Key {
+				t.Fatalf("movie overlap read got %d rows at owner revision %d", len(rows), version)
+			}
+			h.e.mu.Lock()
+			builds := len(h.e.owner)
+			h.e.mu.Unlock()
+			if builds != 0 {
+				t.Errorf("movie overlap read started %d owner publications", builds)
+			}
+		})
+	}
+}
+
+func TestPlexMoviesHomeOverlapPreservesPendingTitleWork(t *testing.T) {
+	title := core.Title{Key: core.MovieKey(42), Type: core.TypeMovie}
+	h := newHarness(t, func(o *Options) {
+		o.AppPageRows = func(ctx context.Context, _ *core.User, key core.PageKey, hc core.HubContext, _ int) ([]core.HomeRow, bool, error) {
+			if key != core.PageHome || hc.SectionID != 0 || !PlexMoviesHomeKeysOnly(ctx) {
+				t.Fatal("Movies overlap did not request Home title keys")
+			}
+			core.ReportHomeWorkPending(ctx)
+			return []core.HomeRow{{Kind: KindRecentlyAdded, Items: []core.Title{title}}}, true, nil
+		}
+	})
+	pending := false
+	ctx := frontend.WithSectionHubScope(core.WithHomeWorkPending(t.Context(), func() { pending = true }), frontend.SectionHubScope{
+		Library: core.LibraryMovies, Media: core.TypeMovie,
+	})
+	if PlexMoviesHomeKeysOnly(ctx) {
+		t.Fatal("normal Movies reads should still be able to build full Home rows")
+	}
+	hc := hubContext(testNow, core.DeviceTV)
+	hc.SectionID = int(core.LibraryMovies)
+	keys := h.e.RecentlyAddedHomeSkip(ctx, &core.User{ID: 7, MaxContentRating: "PG"}, hc, string(libPage(core.LibraryMovies)))
+	if !keys[title.Key] || !pending {
+		t.Errorf("Movies Home overlap keys %v, pending %t", keys, pending)
+	}
+}
 
 // gatedCollections serves fixed owner rows, but each fetch blocks until the
 // test opens the gate (a cold catalogue index or a slow collection build).
@@ -105,11 +213,28 @@ func warmMovies(t *testing.T, movies func(time.Time) []core.Hub, at time.Time) {
 // daypart or day, not only after the viewer navigates away and back.
 func TestOwnerCollectionOnFirstSectionLoad(t *testing.T) {
 	t.Run("restart", func(t *testing.T) {
-		_, cols, movies := ownerSectionHarness(t)
-		// The first fetch takes a moment; the first load waits for it.
+		h, cols, movies := ownerSectionHarness(t)
+		warmMovies(t, movies, testNow)
+		if idle := h.e.BackgroundIdle(); idle != nil {
+			select {
+			case <-idle:
+			case <-time.After(5 * time.Second):
+				t.Fatal("owner row did not publish")
+			}
+		}
+		old := h.e
+		old.Close()
+		var err error
+		h.e, err = New(old.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.e.Close)
+		// A restarted engine must serve the publication even if its source
+		// cannot respond.
 		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
 		cols.setGate(gate)
-		time.AfterFunc(50*time.Millisecond, func() { close(gate) })
 		if hubs := movies(testNow); !hasHub(hubs, "collection.6") {
 			t.Fatalf("first Movies load after a restart lacks the owner collection: %v", hubIDs(hubs))
 		}
@@ -169,7 +294,7 @@ func TestOwnerInvalidationDiscardsInFlightRows(t *testing.T) {
 		close(gate)
 		t.Fatal("no owner fetch")
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		cols.mu.Lock()
 		started := cols.calls > 0

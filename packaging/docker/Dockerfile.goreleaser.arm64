@@ -26,7 +26,7 @@ FROM debian:trixie-slim
 # existing 0700 /config volume. Keep in sync with the repo-root Dockerfile.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata fontconfig fonts-dejavu-core libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
+      tini ca-certificates tzdata fontconfig fonts-dejavu-core libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
       libva2 libva-drm2 mesa-va-drivers ocl-icd-libopencl1 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 999 ether \

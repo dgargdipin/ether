@@ -31,7 +31,7 @@ func (m *Manager) pluginDisplayName(ctx context.Context, pluginID string) string
 	if m == nil || m.store == nil {
 		return pluginID
 	}
-	if r, err := m.store.record(ctx, pluginID); err == nil && r.Name != "" {
+	if r, err := m.store.cachedRecord(ctx, pluginID); err == nil && r.Name != "" {
 		return r.Name
 	}
 	return pluginID

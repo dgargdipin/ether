@@ -4,7 +4,8 @@
 
 A plugin is a manifest plus a request handler. **Kind** decides where the owner
 finds it; **capabilities** advertise behavior; **contributes** describes that
-behavior; **permissions** request access. A capability never grants permission.
+behavior; **permissions** request access. A capability never grants permission. Hosted plugins can request exact outbound
+TCP destinations through `permissions.tcp`.
 Hosted TypeScript/JavaScript runs in QuickJS inside wazero, not Node: no process,
 filesystem, npm resolution, or direct network. Export `handle(req)` returning
 `{status, headers?, body}`. Use the synchronous permission-checked `ether` global.
@@ -22,6 +23,17 @@ For a service declared in `ether.contributes.integrations`, choose
 `catalog` for a catalogue, `enrichment` for metadata, or `source` for
 playable media. Playback source cards appear under Integrations → Library
 sources. Use the plugin's normal playback handlers to provide the media.
+
+An audiobook library can also provide playable copies in the same package.
+Keep `catalog_provider` and `kind_resolver`, add `stream_source`, and declare
+`contributes.source.search` with the library's `searchCategories`. Set
+`contributes.source.scope` to `own` for that library, or `shared` to offer it
+to matching searches across Ether. In the resolver, call `indexer_search`
+with `mediaKind` set to the library's kind key and `firstResults: true`.
+In `sourceSearch`, read the archive and return a lazy release. Let
+`releaseFiles` list the file and `openStream` serve it. Keep the source
+handlers read-only and use the vault for NZBs. See the
+[worked audiobook example](../docs/plugin-kinds.md#a-library-that-offers-its-own-copies).
 
 ## Files
 
@@ -305,7 +317,7 @@ credentials, endpoint URLs, or raw upstream error bodies ever reach the plugin.
 
 ## Indexer search controls, streaming, and listing (`sources.resolve`)
 
-With `kind_resolver` and `permissions.sources: "search"` (or `"acquire"`, plus
+With `kind_resolver` or `stream_source` and `permissions.sources: "search"` (or `"acquire"`, plus
 `"+check"` — `"search+check"` / `"acquire+check"` — to allow background
 `usenet_check` in jobs and schedules), `sources.resolve` (use
 `resolveSourcesWithResult` / `ResolveSourcesWithResult` /
@@ -559,11 +571,25 @@ To serve Music or Books searches too, declare
 the host the opened URL lives on in `permissions.network`. See
 "Source plugins that answer category searches" in docs/plugin-kinds.md.
 
+If your source has no search quota or manages its own, add `background: true`
+inside `ether.contributes.source.search` to allow scheduled and warm-up
+category searches. Read the request's `purpose` (for example `warmup` from
+a scheduled job) if you want to limit the work for that search. The plugin's
+search limits and Ether's request spacing still apply. The field defaults to
+`false`, and `ether plugin check` points category search authors to it.
+
 For Usenet releases, a category search can supply `ether.nzbXml` (inline XML),
 `ether.nzb` (an ID served by `sourceNZB` / `SourceNZB` / `source_nzb`), or
 `ether.nzbRef` (a permanent reference from `nzb_request`). Give the result an
 `ether.releaseName` and, if needed, an `ether.password` for its archive. Ether
 stores the NZB and uses the owner's Usenet provider for checks and playback.
+Build an ID-based result with `sourceNZBStream` (TypeScript), `SourceNZBStream`
+(Go), or `source_nzb_stream` (Python). Use a stable ID for the document and its
+password. Ether keeps the stored document outside the vault storage cap and
+reuses it on later plays. The NZB route can return XML or a download URL on
+the plugin's approved network list. Use `{ url, password? }` in TypeScript or
+`SourceNZBURL` in Go for documents up to 50 MiB. Include the manifest's `stream` resource if your
+category search plugin also answers by title ID.
 See [the NZB example](../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
 
 If the file is already on disk in a folder the owner granted you, skip the
@@ -776,6 +802,19 @@ to request parallel ranges, sharing the host's limit of 6 per origin. The
 server must advertise byte ranges, a known length, and a strong validator.
 Ranges served from a different URL need the same strong ETag and total
 length as the probe. Use `resume: true` to continue each range's saved progress.
+
+A single explicit `headers.Range` such as `bytes=100000000-119999999`
+can also be split across connections and resumed. To fetch one file from
+a remote ZIP (including ZIP64), use
+`ether.http.fetchToCache({url,libraryKey,name,member:"path/in/archive.pdf",connections:4,resume:true})`
+in a job, schedule, or background call. Use the exact member path and omit
+`Range` and `If-Range`. The origin must support byte ranges and provide a
+strong ETag or Last-Modified validator. Ether downloads the directory,
+the selected file's local header, and its packed bytes, then verifies size
+and CRC-32 and returns the stored or deflated member as an ordinary cache
+blob with status `206`. Both the packed and decoded bytes use cache space
+during deflate extraction.
+
 Hosted code can catch `e.code === "timeout"`. Remote SDK fetches use their local
 request context/timeout.
 
@@ -900,6 +939,15 @@ only the matching `PlayableSource.id` without failing over to other sources (a
 plugin that ignores `source` still works because Ether selects the matching id
 or returns `409 no_source` if absent). Add `fallback: true` to treat the source as a preference. If it is missing or fails to open, Ether tries the remaining sources for the same part in their usual order.
 
+Pass `{deviceName: "Living room TV"}` when minting a stream URL to label the
+play in History. To save viewing time and resume, report the client's
+timeline from the same authenticated adapter using
+`ether.frontend.reportPlayback({streamUrl, itemRef, state, positionMs})`.
+Send the original ticket URL and report while playing and on pause or stop.
+The TypeScript SDK exposes `reportPlayback(ctx, report)`, Go exposes
+`ctx.ReportPlayback(report)`, and Python exposes `ctx.report_playback(report)`.
+See [Report adapter playback](../docs/plugin-kinds.md#report-adapter-playback).
+
 For an adapter download route, pass `{wait: {maxSeconds: 1200}}` to hold the
 media response while the plugin prepares the file. In Go, use
 `Wait: &etherplugin.StreamWaitPolicy{MaxSeconds: 1200}`. Use a positive integer.
@@ -999,6 +1047,9 @@ action is one of `frontend.quickConnect.initiate(device)`,
 request. Use the existing Quick Connect form to approve the code shown by
 the client, or create a one-time code in Connect apps for the client to
 exchange. Both issue the same adapter-scoped credential as Connect apps.
+In guided setup, declare `"pairing": {"adapter": "<adapter key>"}` on a step
+to show the same controls inline. The step passes after the chosen viewer's
+device redeems a pairing code on that adapter.
 See [the example](examples/frontend-pairing/README.md) and
 [pairing sign-in](../docs/plugin-kinds.md#pairing-sign-in).
 
@@ -1090,7 +1141,7 @@ In TypeScript, throw `new PluginHttpError(429, "rate_limited", message, 300)`.
 In Python, raise `PluginHttpError(429, "rate_limited", message, retry_after_seconds=300)`.
 In Go, return `&etherplugin.RouteError{Status: 429, Code: "rate_limited", Message: message, RetryAfterSeconds: 300}`.
 
-For a password-based sign-in integration, declare the remote `sign_in`
+For a password-based sign-in integration, declare the `sign_in`
 capability and implement both verification and lookup. Return immutable account
 IDs and effective groups. Keep request credentials out of settings, storage,
 logs, errors and response bodies. See the sign-in provider protocol in

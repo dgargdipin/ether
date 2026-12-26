@@ -193,18 +193,35 @@ func TestReceiptConcurrentDuplicate(t *testing.T) {
 
 func TestReceiptAuthorizationCanReadSameDB(t *testing.T) {
 	db := store.OpenTest(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	check := func() {
+	// A held transaction must block a nested DB read on either backend.
+	db.SetMaxOpenConns(1)
+	// The first checkout after loading the SQLite image installs session work.
+	// Complete fixture setup before timing issuance and reporting.
+	if err := db.PingContext(t.Context()); err != nil {
+		t.Fatalf("prepare receipt database: %v", err)
+	}
+	var activeReads, allowedReads int
+	check := func(ctx context.Context, authorization string) error {
 		var n int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts`).Scan(&n); err != nil {
-			t.Errorf("authorization read: %v", err)
+		err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts`).Scan(&n)
+		if err != nil {
+			t.Errorf("%s authorization read: %v", authorization, err)
 		}
+		return err
 	}
 	s, err := NewReceipts(ReceiptOptions{AllowedAction: func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) bool {
 		return true
-	}, DB: db, TTL: time.Minute, MaxPerDevice: 2, Active: func(_ context.Context, id int64) (*core.User, error) { check(); return &core.User{ID: id}, nil }, Allowed: func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject) bool {
-		check()
+	}, DB: db, TTL: time.Minute, MaxPerDevice: 2, Active: func(ctx context.Context, id int64) (*core.User, error) {
+		if err := check(ctx, "active viewer"); err != nil {
+			return nil, err
+		}
+		activeReads++
+		return &core.User{ID: id}, nil
+	}, Allowed: func(ctx context.Context, _ *core.User, _ core.Device, _ core.Protocol, _ ReceiptSubject) bool {
+		if check(ctx, "subject policy") != nil {
+			return false
+		}
+		allowedReads++
 		return true
 	}, Record: func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) error {
 		return nil
@@ -214,12 +231,20 @@ func TestReceiptAuthorizationCanReadSameDB(t *testing.T) {
 	}
 	u := &core.User{ID: 1}
 	d := core.Device{ID: "tv"}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
 	h, err := s.Issue(ctx, u, d, "plex", ReceiptSubject{Kind: "row", ID: "r"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("issue receipt: %v", err)
+	}
+	if activeReads != 1 || allowedReads != 1 {
+		t.Fatalf("issue authorization reads: active=%d allowed=%d", activeReads, allowedReads)
 	}
 	if err = s.Report(ctx, frontend.RowInteraction{Viewer: u, Device: d, Protocol: "plex", Handle: h, Kind: frontend.RowClick}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("report click: %v", err)
+	}
+	if activeReads != 2 || allowedReads != 2 {
+		t.Fatalf("authorization reads after report: active=%d allowed=%d", activeReads, allowedReads)
 	}
 }
 

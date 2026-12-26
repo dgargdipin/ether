@@ -85,6 +85,24 @@ func TestObfuscatedHealthCancellationBeforeIdentification(t *testing.T) {
 	}
 }
 
+// The check of a copy with hidden names reached its own time limit. Nobody
+// left, and Play goes on only if the answer says so.
+func TestObfuscatedHealthReportsItsTimeLimit(t *testing.T) {
+	f := newFakeFetcher()
+	f.latency = time.Hour
+	doc := post(t, f, 10_000, postFile{name: obfName(1), data: mkvBytes(74, 200_000)})
+	e := newTestEngine(t, f, nil, Options{})
+	type step struct{}
+	for range 50 {
+		ctx, cancel := core.WithUsenetHealthTimeout(t.Context(), 5*time.Millisecond, nil)
+		healthy, err := e.Check(context.WithValue(ctx, step{}, true), doc)
+		cancel()
+		if healthy || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("Check = %v, %v; want a timeout", healthy, err)
+		}
+	}
+}
+
 func TestObfuscatedHealthSamplesFinalCandidateAfterFallthrough(t *testing.T) {
 	f := newFakeFetcher()
 	archive := buildRAR(t, []archivetest.RARFile{{Name: "notes.nfo", Data: randBytes(75, 2_000_000)}}, archivetest.RAROptions{Version: 5})

@@ -212,7 +212,8 @@ func (s subtitleSurface) SearchSubtitles(ctx context.Context, t *core.Title, u *
 		out = append(out, frontend.SubtitleSearchOffer{
 			ID: c.FileID, Language: lang, Title: title, Provider: provider,
 			Score: int(math.Round(c.Score)), HearingImpaired: c.HearingImp, Forced: c.Forced,
-			PerfectMatch: c.HashMatch || (release != "" && strings.EqualFold(c.Release, release)),
+			PerfectMatch:      c.HashMatch || (release != "" && strings.EqualFold(c.Release, release)),
+			MachineTranslated: c.Machine(),
 		})
 	}
 	if s.app.lang != nil {
@@ -326,6 +327,7 @@ func (a *App) onPlaybackMarkerEvent(ev playback.Event) {
 		return
 	}
 	a.markers.Warm(ev.Session.Key, ev.Session.Info)
+	a.recordPlaybackCredits(ev.Session)
 }
 
 func (a *App) onPlaybackSubtitleEvent(ev playback.Event) {
@@ -452,6 +454,9 @@ func (s subtitleSurface) UploadSubtitle(_ context.Context, t *core.Title, user *
 // the system already holds for the played release (cached sidecars), for
 // stinger detection. It never fetches video or touches the network.
 func (a *App) markerDialogue(_ context.Context, _ core.RatingKey, info core.MediaInfo) ([]markers.DialogueCue, bool) {
+	if a.subtitles == nil {
+		return nil, false
+	}
 	cues, ok := a.subtitles.CuesForInfo(info)
 	if !ok {
 		return nil, false

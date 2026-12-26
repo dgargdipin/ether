@@ -61,9 +61,38 @@ func TestViewerCalendarWindowQueryShape(t *testing.T) {
 	}
 	state := state.New(db, state.Options{})
 	service := New(Options{Catalog: cat})
-	request, stats := store.WithQueryStats(ctx)
 	from, to := day(1), day(30)
-	rows, err := service.ViewerWindow(request, frontend.ReleaseCalendarQuery{Start: from, End: to, Filter: "mine", Personal: true}, nil,
+
+	// A personal calendar starts from what the viewer follows. A viewer with
+	// no interests and no picks reads its interests once and nothing else,
+	// however many mirrored titles are dated in the window.
+	personal, personalStats := store.WithQueryStats(ctx)
+	rows, err := service.ViewerWindow(personal, frontend.ReleaseCalendarQuery{Start: from, End: to, Filter: "mine", Personal: true}, nil,
+		func() ([]core.RatingKey, error) {
+			return state.CalendarInterests(personal, 1, true)
+		},
+		func(titles []core.Title) (map[core.RatingKey]bool, error) {
+			t.Fatalf("viewer without interests reached visibility with %d candidates", len(titles))
+			return nil, nil
+		},
+		func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+			t.Fatalf("viewer without interests read follows for %d candidates", len(keys))
+			return nil, nil
+		},
+		func(keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
+			t.Fatalf("viewer without interests read watch data for %d candidates", len(keys))
+			return nil, nil
+		})
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("personal calendar = %d entries, %v", len(rows), err)
+	}
+	if personalStats.Queries() > 1 || personalStats.Rows() > 0 {
+		t.Fatalf("personal calendar read the dated window: %d statements, %d rows", personalStats.Queries(), personalStats.Rows())
+	}
+
+	// A filtered catalogue calendar reads the dated window by index.
+	request, stats := store.WithQueryStats(ctx)
+	rows, err = service.ViewerWindow(request, frontend.ReleaseCalendarQuery{Start: from, End: to, Filter: "following"}, nil, nil,
 		func(titles []core.Title) (map[core.RatingKey]bool, error) {
 			t.Fatalf("viewer without interests reached visibility with %d candidates", len(titles))
 			return nil, nil
@@ -95,14 +124,15 @@ func TestViewerCalendarWindowQueryShape(t *testing.T) {
 		switch {
 		case strings.Contains(stmt.SQL, ",p.air_date FROM ("):
 			orderPlans++
-			checkCalendarDatePlan(t, db, stmt.SQL, until.Format(time.DateOnly), from.Format(time.DateOnly), 0, 500)
-		case strings.HasSuffix(stmt.SQL, "LIMIT ?"):
+			checkCalendarDatePlan(t, db, stmt.SQL, until.Format(time.DateOnly), from.Format(time.DateOnly), 0)
+		case strings.Contains(stmt.SQL, "ORDER BY") && (strings.Contains(stmt.SQL, ",t.released_ts FROM") ||
+			strings.Contains(stmt.SQL, ",p.air_ts FROM") || strings.Contains(stmt.SQL, ",h.earliest_ts FROM")):
 			titlePlans++
-			checkCalendarDatePlan(t, db, stmt.SQL, until.Unix(), from.Unix(), 0, 500)
+			checkCalendarDatePlan(t, db, stmt.SQL, until.Unix(), from.Unix(), 0)
 		}
 	}
-	if titlePlans != 5 || orderPlans != 2 {
-		t.Fatalf("saw %d title and %d order date plans, want 5 and 2", titlePlans, orderPlans)
+	if titlePlans != 4 || orderPlans != 2 {
+		t.Fatalf("saw %d title and %d order date plans, want 4 and 2", titlePlans, orderPlans)
 	}
 }
 

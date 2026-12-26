@@ -3,6 +3,7 @@ import { Link2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { ApiError, apiFetch } from "../../../lib/api";
+import { useMediaQuery } from "../../../lib/hooks";
 import { fieldLabels, type Fields } from "./ManualTitleFields";
 
 type LinkFields = Omit<Fields, "searchTerms"> & {
@@ -32,6 +33,7 @@ export function FillTitleFromLink({
   currentArtwork?: string;
   onApply: (fields: Partial<LinkFields>, artworkUrl?: string) => void;
 }) {
+  const compact = useMediaQuery("(max-width: 767px)");
   const [open, setOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [preview, setPreview] = useState<LinkPreview>();
@@ -190,50 +192,83 @@ export function FillTitleFromLink({
             ) : null}
           </div>
           {changes.length || artwork ? (
-            <div className="max-h-72 overflow-auto rounded-md border border-border">
-              <table className="w-full table-fixed text-left text-sm">
-                <thead className="sticky top-0 bg-surface text-xs text-fg-muted">
-                  <tr>
-                    <th scope="col" className="w-1/4 p-2">
-                      {t("Field")}
-                    </th>
-                    <th scope="col" className="p-2">
-                      {t("Current")}
-                    </th>
-                    <th scope="col" className="p-2">
-                      {t("Suggested")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {changes.map((key) => (
-                    <tr key={key} className="border-t border-border align-top">
-                      <th scope="row" className="break-words p-2 font-medium">
-                        {labels[key]}
+            compact ? (
+              <div className="divide-y divide-border rounded-md border border-border text-sm">
+                {changes.map((key) => (
+                  <div key={key} className="space-y-1.5 p-3">
+                    <p className="break-words font-medium">{labels[key]}</p>
+                    <p className="break-words rounded bg-danger/5 px-2 py-1 text-fg-muted">
+                      <span className="text-xs font-medium">{t("Current")}: </span>
+                      {format(current[key]) || "—"}
+                    </p>
+                    <p className="break-words rounded bg-success/10 px-2 py-1">
+                      <span className="text-xs font-medium">{t("Suggested")}: </span>
+                      {format(next[key]!) || "—"}
+                    </p>
+                  </div>
+                ))}
+                {artwork ? (
+                  <div className="space-y-1.5 p-3">
+                    <p className="break-words font-medium">{t("Poster")}</p>
+                    <p className="break-words rounded bg-danger/5 px-2 py-1 text-fg-muted">
+                      <span className="text-xs font-medium">{t("Current")}: </span>
+                      {currentArtwork || "—"}
+                    </p>
+                    <p className="break-all rounded bg-success/10 px-2 py-1">
+                      <span className="text-xs font-medium">{t("Suggested")}: </span>
+                      {artwork}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="max-h-72 overflow-auto rounded-md border border-border">
+                <table className="w-full table-fixed text-left text-sm">
+                  <thead className="sticky top-0 bg-surface text-xs text-fg-muted">
+                    <tr>
+                      <th scope="col" className="w-1/4 p-2">
+                        {t("Field")}
                       </th>
-                      <td className="break-words bg-danger/5 p-2 text-fg-muted">
-                        {format(current[key]) || "—"}
-                      </td>
-                      <td className="break-words bg-success/10 p-2">{format(next[key]!) || "—"}</td>
-                    </tr>
-                  ))}
-                  {artwork ? (
-                    <tr className="border-t border-border align-top">
-                      <th scope="row" className="break-words p-2 font-medium">
-                        {t("Poster")}
+                      <th scope="col" className="p-2">
+                        {t("Current")}
                       </th>
-                      <td className="break-words bg-danger/5 p-2 text-fg-muted">
-                        {currentArtwork || "—"}
-                      </td>
-                      <td className="break-all bg-success/10 p-2">{artwork}</td>
+                      <th scope="col" className="p-2">
+                        {t("Suggested")}
+                      </th>
                     </tr>
-                  ) : null}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {changes.map((key) => (
+                      <tr key={key} className="border-t border-border align-top">
+                        <th scope="row" className="break-words p-2 font-medium">
+                          {labels[key]}
+                        </th>
+                        <td className="break-words bg-danger/5 p-2 text-fg-muted">
+                          {format(current[key]) || "—"}
+                        </td>
+                        <td className="break-words bg-success/10 p-2">
+                          {format(next[key]!) || "—"}
+                        </td>
+                      </tr>
+                    ))}
+                    {artwork ? (
+                      <tr className="border-t border-border align-top">
+                        <th scope="row" className="break-words p-2 font-medium">
+                          {t("Poster")}
+                        </th>
+                        <td className="break-words bg-danger/5 p-2 text-fg-muted">
+                          {currentArtwork || "—"}
+                        </td>
+                        <td className="break-all bg-success/10 p-2">{artwork}</td>
+                      </tr>
+                    ) : null}
+                  </tbody>
+                </table>
+              </div>
+            )
           ) : null}
           {artwork ? (
-            <label className="flex items-start gap-2 text-sm">
+            <label className="flex items-start gap-2 text-sm max-md:min-h-10 max-md:items-center">
               <input
                 className="mt-0.5"
                 type="checkbox"

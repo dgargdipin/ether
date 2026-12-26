@@ -187,7 +187,7 @@ export function ExplainInfoButton({ id }: { id: string | undefined }) {
   const entry = explainEntry(id);
   const ref = useRef<HTMLButtonElement>(null);
   const panelId = useId();
-  const isOpen = Boolean(id) && ctx?.openId === id;
+  const isOpen = ctx?.openId === panelId;
   const close = useCallback(() => ctx?.setOpenId(null), [ctx]);
   // Escape anywhere closes the panel and puts focus back on the button.
   useEffect(() => {
@@ -212,7 +212,7 @@ export function ExplainInfoButton({ id }: { id: string | undefined }) {
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          ctx.setOpenId(isOpen ? null : id);
+          ctx.setOpenId(isOpen ? null : panelId);
         }}
         className="ml-1.5 inline-flex h-5 w-5 shrink-0 translate-y-0.5 items-center justify-center rounded-full text-fg-muted hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >

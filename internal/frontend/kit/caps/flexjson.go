@@ -255,6 +255,8 @@ func (p *DeviceProfile) UnmarshalJSON(data []byte) error {
 		SubtitleProfiles                          []SubtitleProfile    `json:"SubtitleProfiles"`
 		ContainerProfiles                         []ContainerProfile   `json:"ContainerProfiles"`
 		CodecProfiles                             []CodecProfile       `json:"CodecProfiles"`
+		MaxWidth                                  json.RawMessage      `json:"MaxWidth"`
+		MaxHeight                                 json.RawMessage      `json:"MaxHeight"`
 		MaxStreamingBitrate                       FlexInt              `json:"MaxStreamingBitrate"`
 		AlwaysUseMostCompatibleTranscodingProfile FlexBool             `json:"AlwaysUseMostCompatibleTranscodingProfile"`
 		MaxStaticBitrate                          FlexInt              `json:"MaxStaticBitrate"`
@@ -271,6 +273,8 @@ func (p *DeviceProfile) UnmarshalJSON(data []byte) error {
 		SubtitleProfiles:    raw.SubtitleProfiles,
 		ContainerProfiles:   raw.ContainerProfiles,
 		CodecProfiles:       raw.CodecProfiles,
+		MaxWidth:            optionalVideoDimension(raw.MaxWidth),
+		MaxHeight:           optionalVideoDimension(raw.MaxHeight),
 		MaxStreamingBitrate: int(raw.MaxStreamingBitrate),
 		AlwaysUseMostCompatibleTranscodingProfile: bool(raw.AlwaysUseMostCompatibleTranscodingProfile),
 		MaxStaticBitrate:                 int(raw.MaxStaticBitrate),
@@ -278,6 +282,14 @@ func (p *DeviceProfile) UnmarshalJSON(data []byte) error {
 		MaxStaticMusicBitrate:            int(raw.MaxStaticMusicBitrate),
 	}
 	return nil
+}
+
+func optionalVideoDimension(raw json.RawMessage) int {
+	var n FlexInt
+	if err := json.Unmarshal(raw, &n); err != nil || n < 2 || n > 1<<31-1 {
+		return 0
+	}
+	return int(n)
 }
 
 func flexBoolPtr(p *FlexBool) *bool {

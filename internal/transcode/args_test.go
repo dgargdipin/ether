@@ -38,6 +38,19 @@ func baseSpec(info core.MediaInfo, d core.Decision) runSpec {
 	}
 }
 
+func TestAdaptiveH264UsesUnconstrainedHighDeclaration(t *testing.T) {
+	info := mustParse(t, "mkv_hevc_hdr10.json")
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "h264",
+		MaxHeight: 720, H264Level: 31, ToneMap: true}
+	s := baseSpec(info, d)
+	s.AdaptiveHLS = true
+	s.Features.bsfs = map[string]bool{"h264_metadata": true}
+	mustContain(t, buildArgs(s), "-bsf:v h264_metadata=zero_new_constraint_set_flags=1")
+	if got := HLSVariantAttributes(info, d); !strings.Contains(got, `CODECS="avc1.64001f`) {
+		t.Fatalf("unexpected High declaration: %s", got)
+	}
+}
+
 func TestVBVReservoirArgs(t *testing.T) {
 	info := mustParse(t, "mkv_truehd_atmos.json")
 	d := Decide(info, appleTV, allow(), Policy{})
@@ -281,7 +294,7 @@ func TestBuildArgsVAAPI(t *testing.T) {
 	s.Accel = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}, Device: "/dev/dri/renderD129"}
 	s.Features.vaapiToneMap = func(vaapiToneKey) vaapiToneMethod { return vaapiToneVPP }
 	args := buildArgs(s)
-	mustContain(t, args, "-init_hw_device vaapi=va:/dev/dri/renderD129 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi",
+	mustContain(t, args, "-vaapi_device /dev/dri/renderD129 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_device vaapi0 -hwaccel_output_format vaapi",
 		"scale_vaapi=w=1920:h=1080:format=p010le,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709", "-c:v h264_vaapi", "-rc_mode VBR")
 	s.Features.filters["tonemapx"] = true
 	s.vaapiToneDecision = &VAAPIToneDecision{Route: "cpu", cpuScale: true}
@@ -299,7 +312,7 @@ func TestBuildArgsVAAPI(t *testing.T) {
 	s.Accel = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}, Device: "/dev/dri/renderD128"}
 	s.Features.filters["scale_vaapi"] = true
 	args = buildArgs(s)
-	mustContain(t, args, "-init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi", "[0:0]scale_vaapi=w=1920:h=800:format=nv12,hwdownload,format=nv12[base];[0:2]scale=1920:800[sub];[base][sub]overlay=eof_action=pass,format=nv12,hwupload[vout]", "-c:v h264_vaapi")
+	mustContain(t, args, "-vaapi_device /dev/dri/renderD128 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_device vaapi0 -hwaccel_output_format vaapi", "[0:0]scale_vaapi=w=1920:h=800:format=nv12,hwdownload,format=nv12[base];[0:2]scale=1920:800[sub];[base][sub]overlay=eof_action=pass,format=nv12,hwupload[vout]", "-c:v h264_vaapi")
 	mustNotContain(t, args, "-color_primaries", "-color_trc", "-colorspace")
 }
 
@@ -518,8 +531,8 @@ func TestBuildArgsVAAPIWithoutGPUScale(t *testing.T) {
 	s := baseSpec(info, d)
 	s.Accel = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}, Device: "/dev/dri/renderD128", NoGPUScale: true}
 	args := buildArgs(s)
-	mustContain(t, args, "-vaapi_device /dev/dri/renderD128", "hwupload", "-c:v h264_vaapi")
-	mustNotContain(t, args, "scale_vaapi", "tonemap_vaapi", "-hwaccel_output_format vaapi")
+	mustContain(t, args, "-vaapi_device /dev/dri/renderD128 -filter_hw_device vaapi0", "format=nv12,hwupload", "-c:v h264_vaapi")
+	mustNotContain(t, args, "-init_hw_device", "scale_vaapi", "tonemap_vaapi", "-hwaccel_output_format vaapi")
 }
 
 func TestBuildArgsVAAPIRCModesAndNoGPUTonemap(t *testing.T) {
@@ -921,6 +934,48 @@ func TestChunkedMPEGTSToneMapSeeksBeforeTheKeyframe(t *testing.T) {
 	mustContain(t, args, "[0:0]trim=start=3231.958333333,", "atrim=start=3231.958333333", "-force_key_frames 3235.958 ")
 }
 
+func TestVAAPIDirectVulkanHDR10Args(t *testing.T) {
+	info := mustParse(t, "mkv_hevc_hdr10.json")
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "h264",
+		MaxHeight: 720, ToneMap: true, AudioCodec: "aac", AudioStream: 1, AudioChannels: 2, SubtitleStream: -1}
+	s := baseSpec(info, d)
+	s.Start, s.StartSeg, s.Protocol = 0, 0, core.ProtocolHLS
+	s.Accel = core.HWAccel{Name: AccelVAAPI, Device: DefaultVAAPIDevice, Encoders: []string{"h264_vaapi"}}
+	s.Features.filters["tonemapx"] = true
+	s.vaapiToneDecision = &VAAPIToneDecision{Route: "gpu", method: vaapiToneVulkanVPP}
+	s.SoftwareDecode = true
+	before := buildArgs(s)
+	mustNotContain(t, before, "-hwaccel ", "hwmap=")
+	mustContain(t, before, "format=p010le,hwupload=derive_device=vaapi,scale_vaapi=w=1280:h=720:format=p010le,hwdownload,format=p010le,"+
+		"libplacebo=w=1280:h=720:format=nv12:tonemapping=hable:color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=nv12,hwupload=derive_device=vaapi",
+		"-c:v h264_vaapi")
+
+	s.vaapiToneDecision.method = vaapiToneVulkanDirect
+	s.SoftwareDecode = false
+	after := buildArgs(s)
+	t.Logf("before argv = %q\nafter argv = %q", before, after)
+	mustContain(t, after, "-hwaccel vaapi -hwaccel_device vaapi0 -hwaccel_output_format vaapi",
+		"hwmap=derive_device=vulkan:mode=read+direct,format=vulkan,"+
+			"libplacebo=format=nv12:tonemapping=hable:color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,"+
+			"hwmap=derive_device=vaapi:mode=read+direct,format=vaapi,scale_vaapi=w=1280:h=720:format=nv12",
+		"-c:v h264_vaapi")
+	mustNotContain(t, after, "hwdownload", "hwupload")
+	const mapFailure = "[Parsed_hwmap_0 @ 0x1] Failed to map frame: -22."
+	if !hardwareInitCheckFor(after).vaapiMapFailed(mapFailure) || hardwareInitCheckFor(before).vaapiMapFailed(mapFailure) {
+		t.Fatal("frame mapping failure must only trigger a retry on the direct graph")
+	}
+
+	s.SoftwareDecode = true
+	if retry := joined(buildArgs(s)); retry != joined(before) {
+		t.Fatalf("software decode retry must use the copied Vulkan graph, got %s", retry)
+	}
+
+	s.vaapiToneDecision = &VAAPIToneDecision{Route: "cpu"}
+	cpu := buildArgs(s)
+	mustContain(t, cpu, "tonemapx=", "-c:v h264_vaapi")
+	mustNotContain(t, cpu, "libplacebo=", "hwmap=", "-hwaccel ")
+}
+
 func TestColdSourceLowResolutionX265KeepsHDRWithNoLookahead(t *testing.T) {
 	info := mustParse(t, "mkv_truehd_atmos.json")
 	info.Streams[0].ColorTransfer = "smpte2084"
@@ -935,4 +990,47 @@ func TestColdSourceLowResolutionX265KeepsHDRWithNoLookahead(t *testing.T) {
 	mustNotContain(t, args, "bframes=4")
 	s.LowLatencyHEVC = false
 	mustContain(t, buildArgs(s), "-preset veryfast", "bframes=4:b-pyramid=1")
+}
+
+func TestLiveHTTPMatroskaAndAudioSyncArgs(t *testing.T) {
+	httpArgs := httpMuxArgs(runSpec{
+		LiveInput: true,
+		Protocol:  core.ProtocolHTTP,
+		Decision:  core.Decision{Container: "mkv"},
+	})
+	joinedHTTP := strings.Join(httpArgs, " ")
+	for _, want := range []string{"-avoid_negative_ts make_zero", "-f matroska", "-live 1"} {
+		if !strings.Contains(joinedHTTP, want) {
+			t.Fatalf("live HTTP Matroska args missing %q: %v", want, httpArgs)
+		}
+	}
+
+	vodArgs := httpMuxArgs(runSpec{
+		LiveInput: false,
+		Protocol:  core.ProtocolHTTP,
+		Decision:  core.Decision{Container: "mkv"},
+	})
+	if strings.Contains(strings.Join(vodArgs, " "), "-live 1") {
+		t.Fatalf("non-live HTTP Matroska unexpectedly set -live 1: %v", vodArgs)
+	}
+
+	liveAAC := buildArgs(runSpec{
+		LiveInput: true,
+		Input:     "http://127.0.0.1/stream.ts",
+		Info: core.MediaInfo{
+			Container: "mpegts",
+			Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160},
+				{Index: 1, Type: "audio", Codec: "eac3", Channels: 6, SampleRate: 48000},
+			},
+		},
+		Decision: core.Decision{
+			Kind: core.DecisionTranscode, Container: ContainerMPEGTS,
+			VideoCopy: false, VideoCodec: "h264", MaxHeight: 1080,
+			AudioCopy: false, AudioCodec: "aac", AudioStream: 1, SubtitleStream: -1,
+		},
+	})
+	if !strings.Contains(strings.Join(liveAAC, " "), "aresample=48000:async=1") {
+		t.Fatalf("live MPEG-TS AAC transcode missing async audio sync filter: %v", liveAAC)
+	}
 }

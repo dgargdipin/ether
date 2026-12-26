@@ -20,12 +20,7 @@ const (
 // Even after that budget, the main play can join the same source flight.
 func PreparePreroll(ctx context.Context, prepare func(context.Context) error) func() bool {
 	deadline := time.Now().Add(prerollWait)
-	result := make(chan error, 1)
-	go func() {
-		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), prerollPreparationTimeout)
-		defer cancel()
-		result <- prepare(core.WithPrerollPreparation(work))
-	}()
+	result := startPrerollPreparation(context.WithoutCancel(ctx), prepare)
 	return func() bool {
 		select {
 		case err := <-result:
@@ -43,6 +38,29 @@ func PreparePreroll(ctx context.Context, prepare func(context.Context) error) fu
 			return true
 		}
 	}
+}
+
+// PreparePrerollAsync starts preparation and returns an immediate status check.
+func PreparePrerollAsync(ctx context.Context, prepare func(context.Context) error) func() bool {
+	result := startPrerollPreparation(ctx, prepare)
+	return func() bool {
+		select {
+		case err := <-result:
+			return !core.PrerollSourceFailed(err)
+		default:
+			return true
+		}
+	}
+}
+
+func startPrerollPreparation(ctx context.Context, prepare func(context.Context) error) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		work, cancel := context.WithTimeout(ctx, prerollPreparationTimeout)
+		defer cancel()
+		result <- prepare(core.WithPrerollPreparation(work))
+	}()
+	return result
 }
 
 func PrerollPreparation(ctx context.Context) bool {

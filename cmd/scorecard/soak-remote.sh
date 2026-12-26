@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Run the Prism soak on bb-worker-server. Caps: 2 CPUs, 4 GiB, 256 pids.
+# Run the Prism soak on the lab host. Caps: 2 CPUs, 4 GiB, 256 pids.
 # Mounts the lab media read-only. Does not start, stop or exec into
 # prism-jellyfin, prism-emby, prism-silo or prism-jf-lab-zbv.
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 host=${PRISM_TEST_HOST:?set PRISM_TEST_HOST to user@lab-host}
 profile=${1:-${SOAK_PROFILE:-shakedown}}
-manifest_src=${SOAK_MANIFEST:-/Users/braedonsaunders/.bb/thread-storage/prism-briefs/scorecard-qsb/verified-files.json}
-media_src=${SOAK_MEDIA:-/home/braedon/prism-reference-lab/media}
-ffmpeg_root=${PRISM_FFMPEG_ROOT:-/home/braedon/prism-test/.cache/ffmpeg}
+manifest_src=${SOAK_MANIFEST:?set SOAK_MANIFEST to the verified media manifest}
+media_src=${SOAK_MEDIA:?set SOAK_MEDIA to the media folder on the lab host}
+ffmpeg_root=${PRISM_FFMPEG_ROOT:?set PRISM_FFMPEG_ROOT to the FFmpeg cache on the lab host}
 test_root=${PRISM_TEST_ROOT:-/data/prism-test}
 build=$(git -C "$root" rev-parse --short=12 HEAD)
 name=prism-soak-${build}
@@ -32,7 +32,8 @@ if [[ -n "$steady" ]]; then
 fi
 diagnose=0
 if [[ "$profile" == diagnose ]]; then diagnose=1; profile=shakedown; fi
-slot_dir=/Users/braedonsaunders/.bb/thread-storage/prism-briefs/slots
+# Every caller must share this folder: its locks cap concurrent remote runs.
+slot_dir=${PRISM_SLOT_DIR:?set PRISM_SLOT_DIR to the shared slot folder}
 mkdir -p "$slot_dir"
 while :; do
   for i in $(seq 1 "${PRISM_REMOTE_SLOTS:-8}"); do

@@ -19,8 +19,10 @@ func (a AttemptResult) Finish(ctx context.Context) ([]core.Release, error) {
 	if a.Err == nil {
 		a.Err = ctx.Err()
 	}
-	if a.Err != nil {
+	if a.Err != nil && !core.NoteKeepMiss(ctx, a.Err) {
 		core.NoteSearchIncomplete(ctx)
+	}
+	if a.Err != nil {
 		if len(a.Releases) == 0 {
 			return nil, a.Err
 		}

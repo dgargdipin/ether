@@ -19,5 +19,10 @@ if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.0-beta\.[1-9][0-9]*$ ]]; then
       printf '/%s\n' "$path" >> "$(git rev-parse --git-path info/exclude)"
     fi
     printf '%s\n' "$notes" > "$path"
+    bytes=$(wc -c < "$path")
+    if [ "$bytes" -gt 65536 ]; then
+      echo "::error::$path is ${bytes} bytes and exceeds the 65536-byte limit. Trim the beta notes before tagging." >&2
+      exit 1
+    fi
   fi
 fi

@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
+	"github.com/braedonsaunders/ether/internal/partids"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -642,7 +643,10 @@ func TestStaleMediaSourceRejectsWithdrawnVersionsAndForgedHandles(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Withdraw rel-old so staleVer no longer resolves live.
+			if err := partids.Publish(ctx, db, key, []string{"rel-old"}); err != nil {
+				t.Fatal(err)
+			}
+			// Withdraw rel-old from the menu, keeping the published release identity.
 			variants = []core.ReleaseVariant{{ID: "rel-current"}}
 
 			// Issue detail sources for appletv and a foreign device, then expire them

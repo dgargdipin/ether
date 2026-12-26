@@ -250,8 +250,19 @@ func (m *CertManager) Close() {
 	})
 }
 
-func (m *CertManager) certPath() string  { return filepath.Join(m.o.Dir, "plexdirect.crt") }
-func (m *CertManager) keyPath() string   { return filepath.Join(m.o.Dir, "plexdirect.key") }
+const (
+	managedCertFile = "plexdirect.crt"
+	managedKeyFile  = "plexdirect.key"
+)
+
+// ManagedCertFiles returns the paths Ether uses for its managed Plex TLS pair.
+func ManagedCertFiles(dataDir string) (certFile, keyFile string) {
+	dir := filepath.Join(dataDir, "certs")
+	return filepath.Join(dir, managedCertFile), filepath.Join(dir, managedKeyFile)
+}
+
+func (m *CertManager) certPath() string  { return filepath.Join(m.o.Dir, managedCertFile) }
+func (m *CertManager) keyPath() string   { return filepath.Join(m.o.Dir, managedKeyFile) }
 func (m *CertManager) statePath() string { return filepath.Join(m.o.Dir, "cert-state.json") }
 
 func (m *CertManager) custom() bool {

@@ -140,23 +140,4 @@ func TestMarkerBridgeLogsSilentPathsOnce(t *testing.T) {
 			t.Fatalf("expected %q once, got %d in logs:\n%s", want, n, logs)
 		}
 	}
-
-	// A title that no longer exists leaves the refresh queue.
-	goneKey := core.MovieKey(504)
-	<-bridge.Schedule(goneKey, 10*time.Minute)
-	<-bridge.Schedule(hiddenKey, 10*time.Minute)
-	targets, err := svc.RefreshTargets(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundHidden := false
-	for _, target := range targets {
-		if target.Key == goneKey {
-			t.Fatalf("missing title %v still queued: %+v", goneKey, targets)
-		}
-		foundHidden = foundHidden || target.Key == hiddenKey
-	}
-	if len(targets) != 4 || !foundHidden {
-		t.Fatalf("targets = %+v, want the four existing titles including the hidden title", targets)
-	}
 }

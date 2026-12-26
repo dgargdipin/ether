@@ -245,7 +245,7 @@ func (s *Service) providerIDChildren(ctx context.Context, v *core.User, parentKe
 			out = append(out, *t)
 		}
 	}
-	return s.finishProviderIDPage(ctx, out, q)
+	return s.finishProviderIDPage(ctx, s.d.Visibility.Listed(core.WithCatalogViewer(ctx, v), out), q)
 }
 
 func (s *Service) finishProviderIDPage(ctx context.Context, out []core.Title, q frontend.ItemQuery) (core.Page, error) {

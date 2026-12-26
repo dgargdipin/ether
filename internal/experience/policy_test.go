@@ -15,11 +15,11 @@ func (denyPolicy) Allowed(*core.User, *core.Title) bool { return false }
 
 func TestTitleAllowed(t *testing.T) {
 	viewer := &core.User{}
-	if TitleAllowed(nil, viewer, nil) || TitleAllowed(nil, viewer, &core.Title{Adult: true}) {
+	if TitleAllowedContext(context.Background(), nil, viewer, nil) || TitleAllowedContext(context.Background(), nil, viewer, &core.Title{Adult: true}) {
 		t.Fatal("missing or adult titles must be denied")
 	}
 	title := &core.Title{}
-	if !TitleAllowed(nil, viewer, title) || TitleAllowed(denyPolicy{}, viewer, title) {
+	if !TitleAllowedContext(context.Background(), nil, viewer, title) || TitleAllowedContext(context.Background(), denyPolicy{}, viewer, title) {
 		t.Fatal("owner policy must restrict otherwise allowed titles")
 	}
 }

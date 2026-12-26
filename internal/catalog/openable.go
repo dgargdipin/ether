@@ -21,6 +21,8 @@ func (c *Catalog) InvalidatePlaybackPinVisibility() {
 	c.writeGen.Add(1)
 }
 
+func (c *Catalog) PlaybackPinGeneration() uint64 { return c.pinGen.Load() }
+
 func (c *Catalog) HasPlaybackPin(key core.RatingKey) bool {
 	pins := c.playbackPins.Load()
 	return pins != nil && (*pins)(key)
@@ -38,14 +40,18 @@ type pinVisibility struct {
 	seasons [][2]int64
 }
 
-func (c *Catalog) pinSnapshot() *pinVisibility {
+func (c *Catalog) pinSnapshot(ctx context.Context) *pinVisibility {
 	gen := c.pinGen.Load()
 	// The age bound covers pins changed on another cluster node.
 	if p := c.pinVisibility.Load(); p != nil && p.gen == gen && time.Since(p.at) < 30*time.Second {
 		return p
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	c.pinLoad.Lock()
+	defer c.pinLoad.Unlock()
+	gen = c.pinGen.Load()
+	if p := c.pinVisibility.Load(); p != nil && p.gen == gen && time.Since(p.at) < 30*time.Second {
+		return p
+	}
 	rows, err := c.db.QueryContext(ctx, `SELECT rp.rating_key, COALESCE(ct.type,''), COALESCE(ct.show_key,0), COALESCE(ct.season,0), COALESCE(ct.adult,0)
 		FROM resolver_pins rp LEFT JOIN catalog_titles ct ON ct.key=rp.rating_key`)
 	if err != nil {
@@ -81,11 +87,11 @@ func (c *Catalog) pinSnapshot() *pinVisibility {
 
 // orPlaybackPin wraps a release-only predicate. Access and library rules
 // must remain outside it.
-func (c *Catalog) orPlaybackPin(alias, predicate string) string {
+func (c *Catalog) orPlaybackPin(ctx context.Context, alias, predicate string) string {
 	if c.playbackPins.Load() == nil {
 		return predicate
 	}
-	p := c.pinSnapshot()
+	p := c.pinSnapshot(ctx)
 	if len(p.keys) == 0 {
 		return predicate
 	}

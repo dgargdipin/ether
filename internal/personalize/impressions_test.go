@@ -240,3 +240,52 @@ func TestSemanticRowKindUsesRegisteredProducer(t *testing.T) {
 		t.Fatalf("fallback %q", got)
 	}
 }
+
+func TestHomeDeliveryPacksShelvesAndKeepsAttribution(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	viewer := &core.User{ID: 7}
+	hc := hubContext(testNow, core.DeviceTV)
+	first := h.cat.titles[movieKey(0, 1)]
+	second := h.cat.titles[movieKey(0, 2)]
+	hubs := []core.Hub{{ID: "home.hiddengems", Items: []core.Title{first, second}}}
+	// Freeze the recorder's wall clock so the burst cannot straddle windows.
+	r := newRecorder(h.e.store, quietLogger(), 16, time.Hour)
+	r.now = func() time.Time { return testNow }
+	delivery := impression{userID: viewer.ID, home: true, app: "plex", at: hc.Now, hc: hc,
+		rows: []servedRow{{hubID: hubs[0].ID, kind: KindHiddenGems, keys: []core.RatingKey{first.Key, second.Key}}}}
+	for range 30 {
+		r.recordHome(delivery)
+	}
+	r.flushHome(ctx, viewer.ID)
+	r.recordHome(delivery)
+	r.flushHome(ctx, viewer.ID)
+
+	for query, expected := range map[string]int{
+		`SELECT COUNT(*) FROM personalize_home_impressions`:            1,
+		`SELECT COUNT(*) FROM personalize_home_rows`:                   1,
+		`SELECT COUNT(*) FROM personalize_home_items`:                  2,
+		`SELECT COUNT(*) FROM personalize_item_impressions`:            0,
+		`SELECT COUNT(*) FROM personalize_recommendation_observations`: 0,
+	} {
+		var count int
+		if err := h.db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != expected {
+			t.Fatalf("%s = %d, want %d: %v", query, count, expected, err)
+		}
+	}
+	shown, err := h.e.store.shownDays(ctx, viewer.ID, testNow.Add(-time.Hour))
+	if err != nil || shown[first.Key] != 1 || shown[second.Key] != 1 {
+		t.Fatalf("shown days = %v: %v", shown, err)
+	}
+
+	play := playRecord{userID: viewer.ID, key: first.Key, tasteKey: first.Key, started: testNow.Add(time.Minute), updated: testNow.Add(time.Minute)}
+	err = h.e.store.insertPlay(ctx, &play, []core.RatingKey{first.Key}, "plex")
+	if err != nil || play.hubID != hubs[0].ID || play.recommendation.cohortKind != KindHiddenGems {
+		t.Fatalf("play attribution = %+v: %v", play, err)
+	}
+	var impressions, plays int
+	err = h.db.QueryRowContext(ctx, `SELECT SUM(impressions), SUM(plays) FROM personalize_report_titles WHERE item_key=?`, first.Key).Scan(&impressions, &plays)
+	if err != nil || impressions != 1 || plays != 1 {
+		t.Fatalf("packed recommendation report = %d impressions, %d plays: %v", impressions, plays, err)
+	}
+}

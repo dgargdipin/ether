@@ -1,0 +1,148 @@
+{
+  "fields": [
+    {
+      "key": "preset",
+      "kind": "select",
+      "label": "$t:presetLabel",
+      "default": "ad",
+      "options": [
+        {
+          "value": "ad",
+          "label": "$t:option_ad"
+        },
+        {
+          "value": "openldap",
+          "label": "$t:option_openldap"
+        }
+      ]
+    },
+    {
+      "key": "directoryAddress",
+      "kind": "text",
+      "label": "$t:directoryAddressLabel",
+      "hint": "$t:directoryAddressHint",
+      "required": true
+    },
+    {
+      "key": "certificateAuthority",
+      "kind": "textarea",
+      "label": "$t:certificateAuthorityLabel",
+      "hint": "$t:certificateAuthorityHint"
+    },
+    {
+      "key": "skipVerify",
+      "kind": "bool",
+      "label": "$t:skipVerifyLabel",
+      "hint": "$t:skipVerifyHint",
+      "default": false
+    },
+    {
+      "key": "bindDN",
+      "kind": "text",
+      "label": "$t:bindDNLabel",
+      "hint": "$t:bindDNHint",
+      "required": true
+    },
+    {
+      "key": "bindPassword",
+      "kind": "secret",
+      "label": "$t:bindPasswordLabel",
+      "required": true
+    },
+    {
+      "key": "userBase",
+      "kind": "text",
+      "label": "$t:userBaseLabel",
+      "hint": "$t:userBaseHint",
+      "required": true
+    },
+    {
+      "key": "loginAttribute",
+      "kind": "text",
+      "label": "$t:loginAttributeLabel",
+      "hint": "$t:loginAttributeHint"
+    },
+    {
+      "key": "adUserFilter",
+      "kind": "text",
+      "label": "$t:userFilterLabel",
+      "hint": "$t:userFilterHint",
+      "default": "(&(objectCategory=person)(objectClass=user))",
+      "visibleWhen": {
+        "key": "preset",
+        "equals": "ad"
+      }
+    },
+    {
+      "key": "openLDAPUserFilter",
+      "kind": "text",
+      "label": "$t:userFilterLabel",
+      "hint": "$t:userFilterHint",
+      "default": "(objectClass=inetOrgPerson)",
+      "visibleWhen": {
+        "key": "preset",
+        "equals": "openldap"
+      }
+    },
+    {
+      "key": "groupBase",
+      "kind": "text",
+      "label": "$t:groupBaseLabel",
+      "hint": "$t:groupBaseHint"
+    },
+    {
+      "key": "adGroupFilter",
+      "kind": "text",
+      "label": "$t:groupFilterLabel",
+      "hint": "$t:groupFilterHint",
+      "default": "(objectClass=group)",
+      "visibleWhen": {
+        "key": "preset",
+        "equals": "ad"
+      }
+    },
+    {
+      "key": "openLDAPGroupFilter",
+      "kind": "text",
+      "label": "$t:groupFilterLabel",
+      "hint": "$t:groupFilterHint",
+      "default": "(|(objectClass=groupOfNames)(objectClass=groupOfUniqueNames))",
+      "visibleWhen": {
+        "key": "preset",
+        "equals": "openldap"
+      }
+    },
+    {
+      "key": "idAttribute",
+      "kind": "select",
+      "label": "$t:idAttributeLabel",
+      "default": "auto",
+      "options": [
+        {
+          "value": "auto",
+          "label": "$t:option_auto"
+        },
+        {
+          "value": "objectGUID",
+          "label": "$t:option_objectGUID"
+        },
+        {
+          "value": "entryUUID",
+          "label": "$t:option_entryUUID"
+        }
+      ]
+    },
+    {
+      "key": "nameAttribute",
+      "kind": "text",
+      "label": "$t:nameAttributeLabel",
+      "hint": "$t:nameAttributeHint"
+    },
+    {
+      "key": "emailAttribute",
+      "kind": "text",
+      "label": "$t:emailAttributeLabel",
+      "hint": "$t:emailAttributeHint"
+    }
+  ]
+}

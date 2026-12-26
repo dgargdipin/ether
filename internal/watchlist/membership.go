@@ -92,6 +92,11 @@ func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset,
 	page := frontend.PersonalListPage{Titles: map[core.RatingKey]core.Title{}, Badges: map[core.RatingKey]string{}}
 	seen := 0
 	labels, now := watchlistLabels(language), s.o.Now()
+	type listed struct {
+		title     core.Title
+		available bool
+	}
+	var read []listed
 	for rows.Next() {
 		if seen == limit {
 			page.NextOffset = offset + seen
@@ -108,14 +113,29 @@ func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset,
 		if err := json.Unmarshal([]byte(raw), &title); err != nil {
 			return frontend.PersonalListPage{}, err
 		}
-		if title.Key != key || !s.allowedForSet(viewer, &title) {
+		if title.Key == key {
+			read = append(read, listed{title, available})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return frontend.PersonalListPage{}, err
+	}
+	// The page's titles are checked against one read of policy evidence.
+	titles := make([]core.Title, len(read))
+	for i := range read {
+		titles[i] = read[i].title
+	}
+	policyCtx := s.policyFor(ctx, viewer, titles)
+	for _, item := range read {
+		title, key := item.title, item.title.Key
+		if !s.allowedForSet(policyCtx, viewer, &title) {
 			continue
 		}
 		page.Keys = append(page.Keys, key)
 		page.Titles[key] = title
-		if !available || !title.IsReleased(now) {
+		if !item.available || !title.IsReleased(now) {
 			page.Badges[key] = labels.badge
 		}
 	}
-	return page, rows.Err()
+	return page, nil
 }

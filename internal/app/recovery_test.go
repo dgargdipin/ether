@@ -93,6 +93,34 @@ func signIn(t *testing.T, h http.Handler, path, body string, header map[string]s
 	return w
 }
 
+func TestRecoveryCSRFChecksActualBody(t *testing.T) {
+	rc := &recovery{}
+	handler := rc.mutating(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	for _, tc := range []struct {
+		name, body, contentType, header string
+		want                            int
+	}{
+		{"empty stream", "", "", "1", http.StatusNoContent},
+		{"empty without header", "", "", "", http.StatusForbidden},
+		{"non-JSON stream", "x", "text/plain", "1", http.StatusForbidden},
+		{"JSON stream", "{}", "application/json", "1", http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			r.ContentLength = -1
+			r.Header.Set("Content-Type", tc.contentType)
+			r.Header.Set("X-Ether-Request", tc.header)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
+
 // Finding 4: after setup no address gets tokenless restore, the server's
 // own machine included (a same-host reverse proxy would admit anyone).
 func TestRecoveryAfterSetupAlwaysNeedsASignIn(t *testing.T) {
@@ -482,9 +510,7 @@ func TestNewRollsBackARestoreThatCannotStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Close()
-	blocker := filepath.Join(t.TempDir(), "file")
-	os.WriteFile(blocker, nil, 0o600)
-	name := writeBundle(t, dataDir, func(c *config.Config) { c.Transcode.TempDir = filepath.Join(blocker, "x") })
+	name := writeBundleWithFailingMigration(t, dataDir)
 	st, err := backup.StageLocal(context.Background(), dataDir, name)
 	if err != nil {
 		t.Fatal(err)
@@ -525,7 +551,7 @@ func TestPendingRestoreIsNotAppliedOnACluster(t *testing.T) {
 	before, _ := os.ReadFile(filepath.Join(dataDir, "config.json"))
 	t.Setenv(config.DatabaseURLEnv, "postgres://db.lan/ether")
 	a := &App{opts: Options{DataDir: dataDir}, log: quietLog(), tracker: startup.NewTracker("1", time.Now)}
-	if err := a.applyPendingRestore(); err != nil {
+	if err := a.applyPendingRestore(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if p, _ := backup.ReadPending(dataDir); p != nil {
@@ -585,7 +611,7 @@ func TestFailedRestoreCommitIsNotServed(t *testing.T) {
 	}
 	before, _ := os.ReadFile(filepath.Join(dataDir, "config.json"))
 	a := &App{opts: Options{DataDir: dataDir}, log: quietLog(), tracker: startup.NewTracker("1", time.Now)}
-	if err := a.applyPendingRestore(); err != nil || !a.restoreApplied() {
+	if err := a.applyPendingRestore(t.Context()); err != nil || !a.restoreApplied() {
 		t.Fatalf("apply: %v %+v", err, a.restored)
 	}
 	// The data directory is full or read-only: the record cannot go.
@@ -843,7 +869,7 @@ func TestUnreadableRestoreRecordIsNotServed(t *testing.T) {
 		}
 		before, _ := os.ReadFile(filepath.Join(dataDir, "config.json"))
 		a := &App{opts: Options{DataDir: dataDir}, log: quietLog(), tracker: startup.NewTracker("1", time.Now)}
-		if err := a.applyPendingRestore(); err != nil || !a.restoreApplied() {
+		if err := a.applyPendingRestore(t.Context()); err != nil || !a.restoreApplied() {
 			t.Fatalf("apply: %v %+v", err, a.restored)
 		}
 		return a, dataDir, before

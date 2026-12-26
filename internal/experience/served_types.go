@@ -60,7 +60,7 @@ func (s *Service) servedItemKinds(ctx context.Context, v *core.User) map[string]
 			continue
 		}
 		builtin(mt)
-		if lib.Source == core.LibraryLocalFolders {
+		if lib.HasFolderSources() {
 			out["folder"], out["video"] = true, true
 		}
 		if lib.Present.Plex != nil {

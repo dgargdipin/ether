@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +14,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/store"
-	"strconv"
 )
 
 func init() {
@@ -242,41 +242,31 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 		return nil
 	}
 	out := make(map[core.RatingKey]Cached, len(uniq))
-	const chunkSize = 200
-	for start := 0; start < len(uniq); start += chunkSize {
-		end := start + chunkSize
-		if end > len(uniq) {
-			end = len(uniq)
-		}
-		chunk := uniq[start:end]
-		var b strings.Builder
-		b.WriteString(`SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (`)
-		args := make([]any, 0, len(chunk))
-		for i, k := range chunk {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteByte('?')
-			args = append(args, int64(k))
-		}
-		b.WriteByte(')')
-		rows, err := s.db.QueryContext(ctx, b.String(), args...)
-		if err != nil {
+	dialect := store.DialectOf(s.db)
+	source, arg := store.IntegerKeyRows(dialect, uniq)
+	query := `SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (` + source + `)`
+	if dialect == store.SQLite {
+		// The keys are already distinct. Drive rowid lookups directly from
+		// the input instead of building a temporary index for IN.
+		query = `SELECT p.rating_key,p.guid,p.payload,p.fetched_at FROM (` + source + `) keys
+			CROSS JOIN plexmeta_titles p ON p.rating_key=keys.value`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), query, arg)
+	if err != nil {
+		return out
+	}
+	for rows.Next() {
+		var rk int64
+		var guid, raw string
+		var at int64
+		if err := rows.Scan(&rk, &guid, &raw, &at); err != nil {
 			continue
 		}
-		for rows.Next() {
-			var rk int64
-			var guid, raw string
-			var at int64
-			if err := rows.Scan(&rk, &guid, &raw, &at); err != nil {
-				continue
-			}
-			if cached, ok := decodeCached(raw, guid, at); ok {
-				out[core.RatingKey(rk)] = cached
-			}
+		if cached, ok := decodeCached(raw, guid, at); ok {
+			out[core.RatingKey(rk)] = cached
 		}
-		_ = rows.Close()
 	}
+	_ = rows.Close()
 	return out
 }
 

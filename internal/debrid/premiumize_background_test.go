@@ -73,3 +73,41 @@ func TestPremiumizeBackgroundValidatesViaCheckCachedWithoutWrites(t *testing.T) 
 		})
 	}
 }
+
+func TestPremiumizeSecondFileListRequiresTheChosenPath(t *testing.T) {
+	for _, present := range []bool{true, false} {
+		t.Run(fmt.Sprintf("exact file present=%t", present), func(t *testing.T) {
+			var lists atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/cache/check":
+					fmt.Fprint(w, `{"status":"success","response":[true]}`)
+				case "/transfer/directdl":
+					sibling := `{"path":"Sample/Movie.mkv","size":4096,"link":"https://cdn.example/sample"}`
+					feature := `{"path":"Feature/Movie.mkv","size":4096,"link":"https://cdn.example/feature"}`
+					if lists.Add(1) == 1 || present {
+						sibling += "," + feature
+					}
+					fmt.Fprintf(w, `{"status":"success","content":[%s]}`, sibling)
+				default:
+					t.Errorf("unexpected fixture request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			p := newPremiumize(testKey, fastOpts(srv.URL))
+			want := Payload{Kind: config.DebridDebrider, Path: "Feature/Movie.mkv", Size: 4096}
+			ctx := t.Context()
+			acq, err := p.Acquire(ctx, AcquireRequest{InfoHash: testHash, Magnet: bareMagnet(testHash), CachedOnly: true,
+				Choose: renewalFile(want, config.DebridPremiumize)})
+			if err != nil || acq.File.Path != want.Path {
+				t.Fatalf("initial exact selection failed: %v", err)
+			}
+			link, err := p.Link(ctx, Handle{Path: acq.File.Path, Size: acq.File.Size, Magnet: bareMagnet(testHash)})
+			if present && (err != nil || link.URL != "https://cdn.example/feature") ||
+				!present && (!errors.Is(err, errFileMissing) || link.URL != "") {
+				t.Fatalf("second listing gave the wrong link: %+v %v", link, err)
+			}
+		})
+	}
+}

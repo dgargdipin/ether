@@ -2,7 +2,8 @@
 # Authenticate to each reference server and query its discovery/home API.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-LAB_HOST="${LAB_HOST:-192.168.68.66}"
+source "$here/setting.sh"
+LAB_HOST="$(lab_setting LAB_HOST)"
 LAB_PORT_BASE="${LAB_PORT_BASE:-8096}"
 python3 - "$here/lab.env" "$LAB_HOST" "$LAB_PORT_BASE" <<'PY'
 import json, sys, urllib.error, urllib.request

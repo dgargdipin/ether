@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,7 +23,11 @@ func (f verifierFunc) VerifyRetired(ctx context.Context, g Fence, p string) erro
 }
 func fixture(t *testing.T) (*Service, *sql.DB) {
 	t.Helper()
-	db := store.OpenTest(t)
+	return fixtureForDB(t, store.OpenTest(t))
+}
+
+func fixtureForDB(t *testing.T, db *sql.DB) (*Service, *sql.DB) {
+	t.Helper()
 	s, err := New(db, Options{MaxSessions: 32, MaxLease: time.Minute, LockTimeout: 5 * time.Second}, verifierFunc(func(_ context.Context, _ Fence, p string) error {
 		if p != "authenticated-retirement" {
 			return ErrRetirement
@@ -41,6 +47,62 @@ func fixture(t *testing.T) (*Service, *sql.DB) {
 		t.Fatal(err)
 	}
 	return s, db
+}
+
+func TestLookupDoesNotWaitForUnrelatedPlacementMutation(t *testing.T) {
+	ctx := t.Context()
+	var db *sql.DB
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		db = store.OpenTest(t)
+	} else {
+		var err error
+		db, err = store.OpenPath(ctx, filepath.Join(t.TempDir(), "placement.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+	}
+	s, _ := fixtureForDB(t, db)
+	first := mustReserve(t, s, request("lookup"))
+	mutation, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mutation.Rollback()
+	if err := store.LockKey(ctx, store.DialectOf(db), mutation, "placement:all"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mutation.ExecContext(ctx, `UPDATE placement_pools SET capacity=capacity WHERE scope='gpu'`); err != nil {
+		t.Fatal(err)
+	}
+	read, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	got, err := s.Lookup(read, first.Session)
+	if err != nil || got.Fence != first.Fence || !got.Authority {
+		t.Fatalf("lookup during an unrelated mutation = %+v, err=%v", got, err)
+	}
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := mutation.ExecContext(ctx, `UPDATE placement_sessions SET deadline=1 WHERE session=?`, first.Session); err != nil {
+			t.Fatal(err)
+		}
+		sameRow, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		_, err := s.Lookup(sameRow, first.Session)
+		cancel()
+		var unknown *UnknownOutcome
+		if !errors.As(err, &unknown) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("lookup during a mutation of its own fence = %v", err)
+		}
+	}
+	if err := mutation.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retire(ctx, first.Fence, "authenticated-retirement"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Lookup(ctx, first.Session)
+	if err != nil || got.Fence != first.Fence || !got.Retired || got.Authority {
+		t.Fatalf("lookup after committed retirement = %+v, err=%v", got, err)
+	}
 }
 func request(session string) Request {
 	return Request{Session: session, Operation: "start", Controller: Controller{"coordinator", "cb1"}, Target: Target{"worker", "boot-1"}, Role: config.RoleTranscode, Claims: []Claim{{"gpu", 1}, {"streams", 1}}, Lease: 10 * time.Second}

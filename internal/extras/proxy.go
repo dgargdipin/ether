@@ -119,6 +119,10 @@ func (s *Service) httpClient(timeout time.Duration) *http.Client {
 	if s.cacheHTTP != nil {
 		return s.cacheHTTP
 	}
+	return newExtrasClient(timeout)
+}
+
+func newExtrasClient(timeout time.Duration) *http.Client {
 	return egress.Client(egress.CapExtras, timeout)
 }
 

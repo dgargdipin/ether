@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
@@ -18,8 +19,10 @@ import (
 type candidate struct {
 	cacheTier          int // local Usenet cache preference among eligible Auto choices
 	audioEvidence      core.AudioEvidence
+	audioWithinQuality bool
 	media              core.MediaInfo
 	rangeFit           int
+	hybridDV           bool
 	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
 	seasonEvidence     bool     // release names the requested season or episode of a named season
@@ -35,13 +38,16 @@ type candidate struct {
 	rel                core.Release
 	trace              int
 	verified           bool
-	langOK             bool            // declares no audio, or an accepted audio language (acceptedAudio)
+	langOK             bool // declares no audio, or an accepted audio language (acceptedAudio)
+	subtitlesProbed    bool
+	subtitlesMissing   bool
 	hasViewerSubtitles bool            // has evidence of subtitles in a configured viewer language
 	trackPreference    int             // evidence for the profile's preferred or original audio
 	audioKnownWrong    bool            // the release declares its audio languages and the wanted one is absent
 	langRank           int             // 1-based viewer-language rank (1 = first choice, 2 = second, ...; 0 = unmatched)
 	starved            bool            // below its resolution's bitrate floor (bitrateScore) or a presumed upscale
 	bandwidth          int             // fits client cap (+1), unknown (0), or exceeds hard cap / stall limit (-1)
+	sizeFit            int             // fits requested output box (+1), unknown (0), or exceeds it (-1)
 	delivery           int             // soft unverified source-delivery tie-break: fits/unknown (0) or above recent read rate (-1)
 	identityConflict   bool            // region evidence contradicts the original language
 	yearGuessed        bool            // accepted despite a series year that differs from the show's
@@ -51,6 +57,7 @@ type candidate struct {
 	graceStart         time.Time       // discovery start, set only when preparation overran the grace
 	fallbacks          []candidate     // quiet fallbacks inside the same near-duplicate repost group
 
+	playbackSlowness     int
 	preDeliveryBandwidth int
 	deliveryDemotion     core.AutoSelectionReason
 	autoReason           core.AutoSelectionReason
@@ -76,6 +83,7 @@ type validation struct {
 	healthy, healthChecked        bool
 	stagedHealth                  *core.StagedHealth
 	healthCached                  bool // answered by the verified cache, not a check
+	grabAttempted                 bool
 	fetchDuration, healthDuration time.Duration
 }
 
@@ -93,6 +101,11 @@ func (s *Service) Close() error {
 	s.bgClosed = true
 	s.bgCancel()
 	s.bgMu.Unlock()
+	s.relSets.mu.Lock()
+	if s.relSets.sweep != nil {
+		s.relSets.sweep.Stop()
+	}
+	s.relSets.mu.Unlock()
 	s.clearVersionPrechecks()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := s.flushBookkeeping(ctx)
@@ -123,6 +136,10 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 		// the availability ledger.
 		ctx = core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
 		r, extraKeys := s.learnReleaseContent(ctx, 0, r, nzb)
+		if r.ExecutablePayload {
+			s.rememberExecutableRelease(ctx, r)
+			return
+		}
 		ok, _, err := s.checkHealthCachedKeys(ctx, r.ID, s.allVerificationKeys(r, extraKeys...), nzb)
 		if ctx.Err() != nil {
 			return
@@ -132,6 +149,8 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 		}
 	}()
 }
+
+const hybridDolbyVisionReason = "Prefers Dolby Vision with HDR10 fallback"
 
 const verifiedReuseReason = "Ether reused this release because it passed an earlier playback check."
 
@@ -167,6 +186,11 @@ func (s *Service) resolution(key core.RatingKey, cands []candidate, winner int, 
 		res.SelectionDetail = tr.PlaybackReason
 	}
 	if tr.preferredRelease != cands[winner].rel.ID && !wct.Pinned {
+		if res.SelectionDetail == "" && cands[winner].hybridDV && slices.ContainsFunc(cands[winner+1:], func(peer candidate) bool {
+			return !tr.Candidates[peer.trace].Rejected && hybridRangeDecides(cands[winner], peer)
+		}) {
+			res.SelectionDetail = hybridDolbyVisionReason
+		}
 		if reason := preScoreWinnerReason(cands, winner, tr); reason != "" {
 			note := "ranked ahead of higher-scored release: " + reason
 			if !strings.Contains(wct.CompatibilityReason, note) {
@@ -245,6 +269,8 @@ func preScoreWinnerReason(cands []candidate, winner int, tr *Trace) string {
 		return "preferred by profile release rules"
 	case win.langOK && !best.langOK:
 		return "accepted audio language"
+	case win.sizeFit > 0 && best.sizeFit < 0:
+		return "fits requested video size"
 	case win.bandwidth > best.bandwidth:
 		return "fits client connection bandwidth"
 	case win.keys.sourceBand < best.keys.sourceBand:
@@ -316,17 +342,26 @@ func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winn
 			return a.cutRank - b.cutRank
 		}
 		x, y := cands[a.index], cands[b.index]
+		if xe, ye := min(core.AudioUnknown, x.audioEvidence), min(core.AudioUnknown, y.audioEvidence); xe != ye {
+			return int(ye - xe)
+		}
 		if x.autoVideo != y.autoVideo {
 			return int(x.autoVideo) - int(y.autoVideo)
 		}
-		if x.audioEvidence != y.audioEvidence {
-			return int(y.audioEvidence - x.audioEvidence)
+		if xe, ye := x.audioEvidenceRank(), y.audioEvidenceRank(); xe != ye {
+			return int(ye - xe)
 		}
 		if x.keys.position != y.keys.position {
 			return y.keys.position - x.keys.position
 		}
 		if x.keys.position == 0 && x.rel.Info.Height != y.rel.Info.Height {
 			return y.rel.Info.Height - x.rel.Info.Height
+		}
+		if order := compareAudioQualityHeight(x, y); order != 0 {
+			return order
+		}
+		if x.audioEvidence != y.audioEvidence {
+			return int(y.audioEvidence - x.audioEvidence)
 		}
 		if a.cutRank != b.cutRank {
 			return a.cutRank - b.cutRank
@@ -335,7 +370,8 @@ func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winn
 	})
 	limit := s.maxCandidates()
 	if cands[winner].autoVideo != autoVideoUnranked {
-		res.VideoCopyAlternates = make(map[string]bool, limit)
+		res.VideoCopyAlternates = make(map[string]bool, limit+1)
+		res.VideoCopyAlternates[res.Release.ID] = cands[winner].autoVideo == autoVideoCopy
 	}
 	for _, alt := range alternates {
 		if len(res.Alternates) >= limit {
@@ -359,6 +395,7 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 		if fv.trace >= 0 && fv.trace < len(tr.Candidates) {
 			ct := &tr.Candidates[fv.trace]
 			ct.Attempted = true
+			ct.grabAttempted = fv.val.grabAttempted
 			ct.FetchDuration = fv.val.fetchDuration
 			ct.HealthDuration = fv.val.healthDuration
 			ct.stagedHealth = fv.val.stagedHealth
@@ -374,7 +411,7 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 				}
 			}
 		}
-		if fv.val.healthy && fv.val.err == nil {
+		if errors.Is(fv.val.err, core.ErrReleaseIdentity) || fv.val.healthy && fv.val.err == nil {
 			continue
 		}
 		if fv.val.err != nil && !permanentFailure(fv.val.err) {
@@ -392,8 +429,71 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 // equivalent can then bypass a stalled preferred source without losing quality.
 // Losing checks are cancelled and joined, except an already-running fallback
 // retained by ready-source validation under the service shutdown lifecycle.
+// prepareUsenetBehindTorrent starts one backup without changing candidate
+// order. It also covers serial waves and repost groups whose members cannot
+// race the lead to become the winner.
+func (s *Service) prepareUsenetBehindTorrent(ctx context.Context, lead candidate, cands []candidate, checks *candidateChecks) {
+	if !core.ExplicitPlay(ctx) || !playbackSearch(ctx) || core.IsSpeculative(ctx) ||
+		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.DiscNavigation(ctx) ||
+		channelAvailabilityCheck(ctx) || s.usenetBackingOff() {
+		return
+	}
+	if protocolOf(lead.rel) != core.ProtocolTorrent || lead.rel.OpensOnDemand() || lead.keys.addonOrder != 0 {
+		return
+	}
+	start := func(c *candidate) bool {
+		if protocolOf(c.rel) != core.ProtocolUsenet || c.rel.OpensOnDemand() || c.keys.addonOrder != 0 {
+			return false
+		}
+		if c.prepared == nil {
+			c.prepared = checks.start(ctx, s, c.rel)
+			s.logger().DebugContext(ctx, "started Usenet check alongside debrid", "source", logredact.IndexerRef(c.rel.IndexerID))
+		}
+		return true
+	}
+	for i := range cands[:min(len(cands), 3)] {
+		c := &cands[i]
+		if start(c) {
+			return
+		}
+		for j := range c.fallbacks[:min(len(c.fallbacks), 2)] {
+			if start(&c.fallbacks[j]) {
+				return
+			}
+		}
+	}
+}
+
 func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr *Trace, race int) (int, []byte, error) {
 	defer core.MeasureWait(ctx, "resolver.validation")()
+	var backups candidateChecks
+	if len(cands) > 0 {
+		if choose := core.PlexTapCandidateFrom(ctx).Choose; choose != nil {
+			choose(cands[0].rel)
+		}
+		s.prepareUsenetBehindTorrent(ctx, cands[0], cands, &backups)
+	}
+	defer func() {
+		backups.close()
+		if len(backups.all) == 0 {
+			return
+		}
+		own := backups.all[0]
+		for i := range cands {
+			if cands[i].prepared == own {
+				cands[i].prepared = nil
+			}
+			for j := range cands[i].fallbacks {
+				if cands[i].fallbacks[j].prepared == own {
+					cands[i].fallbacks[j].prepared = nil
+				}
+			}
+		}
+	}()
+	if coldPlay(ctx) && race != 1 {
+		return s.validateRanked(ctx, cands, tr)
+	}
+	ownerRace := race
 	if core.PlaybackAudioSearch(ctx) != nil {
 		race = 1
 	} else if !core.IsSpeculative(ctx) && !channelAvailabilityCheck(ctx) {
@@ -419,7 +519,28 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 	}
 	var transient error
 	budgetHit := false
+	// With a preferred audio language the first copy runs alone. Once it has
+	// failed, the next ones share the places of any other Play.
+	share := width == 1 && ownerRace != 1 && languagePlay(ctx)
+	if share {
+		places := newCheckPlaces(ctx, coldPlayCheckWidth(ownerRace))
+		places.enter(true)
+		ctx = withCheckPlaces(ctx, places)
+	}
 	for base := 0; base < limit && !core.PlaybackAudioSearch(ctx).Exhausted(); {
+		if share && base > 0 {
+			winner, nzb, err := s.validateRankedFrom(ctx, cands, base, tr)
+			if winner < 0 {
+				if errors.Is(err, errHealthBudget) && transient != nil {
+					err = nil // as below, the temporary failure says more
+				}
+				err = errors.Join(transient, err)
+				if err == nil && budgetHit {
+					err = errHealthBudget
+				}
+			}
+			return winner, nzb, err
+		}
 		if core.IsSpeculative(ctx) && base >= speculativeHealthAttempts {
 			budgetHit = true
 			break
@@ -445,14 +566,14 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 			count = 1
 		} else {
 			// Keep a wave inside one policy tier and source band. It can
-			// sample several resolutions, but only quality peers can race
-			// each other to playback.
+			// sample several resolutions and picture ranges, but only
+			// quality peers can race each other to playback.
 			lead := cands[base]
 			same := 1
 			for same < count {
 				peer := cands[base+same]
 				if peer.rel.OpensOnDemand() || peer.keys.addonOrder > 0 ||
-					peer.keys.sourceBand != lead.keys.sourceBand || !samePreferenceTier(lead, peer) ||
+					peer.keys.sourceBand != lead.keys.sourceBand || !sameHealthRacePreferenceTier(lead, peer) ||
 					!releasepolicy.Equivalent(lead.policy, peer.policy) || !pluginKeysEqual(lead, peer) {
 					break
 				}
@@ -468,7 +589,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 			i := base + j
 			if j > 0 {
 				tierStarts[j] = tierStarts[j-1]
-				if !sameTier(cands[base+tierStarts[j]], cands[i]) {
+				if !sameStartupRankBand(cands[base+tierStarts[j]], cands[i]) {
 					tierStarts[j] = j
 				}
 			}
@@ -517,10 +638,12 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 			}
 			ct := &tr.Candidates[cands[v.index].trace]
 			ct.Attempted = true
+			ct.grabAttempted = v.grabAttempted
 			ct.FetchDuration = v.fetchDuration
 			ct.HealthDuration = v.healthDuration
 			ct.stagedHealth = v.stagedHealth
 			ct.HealthChecked = v.healthChecked
+			ct.reusedVerified = v.healthCached && preparedMatchesRelease(preparedAutoSource(ctx), cands[v.index].rel)
 			ct.Healthy = v.healthy && v.err == nil
 			if ctx.Err() != nil {
 				cancel()
@@ -553,6 +676,9 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 				ct.Reason = candidateErrorReason(v.err)
 			} else {
 				ct.Reason = "health: unhealthy"
+			}
+			if errors.Is(v.err, core.ErrReleaseIdentity) {
+				continue
 			}
 			if v.err != nil && !permanentFailure(v.err) {
 				if !errors.Is(v.err, errHealthBudget) {

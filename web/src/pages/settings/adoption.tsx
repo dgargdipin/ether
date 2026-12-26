@@ -2,7 +2,7 @@ import { FileUp } from "lucide-react";
 import { useCallback, useState } from "react";
 import { toast } from "@braedonsaunders/appkit-ui";
 import { t } from "../../i18n";
-import { apiFetch, errorMessage } from "../../lib/api";
+import { ApiError, apiFetch, errorMessage } from "../../lib/api";
 
 export const base = "/adoption";
 export const post = <T,>(path: string, body: unknown = {}) =>
@@ -17,9 +17,15 @@ export function saveBlob(blob: Blob, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function failure(res: Response): Promise<Error> {
-  const data = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-  return new Error(data.error?.message ?? t("Request failed ({status})", { status: res.status }));
+export async function failure(res: Response): Promise<ApiError> {
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: { code?: string; message?: string };
+  };
+  return new ApiError(
+    res.status,
+    data.error?.code ?? "http",
+    data.error?.message ?? t("Request failed ({status})", { status: res.status }),
+  );
 }
 
 /** Runs one action at a time, reporting failures as toasts. */

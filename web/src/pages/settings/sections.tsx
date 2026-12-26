@@ -13,9 +13,15 @@ import {
 import { SettingsRow } from "../../components/SettingsRow";
 import { localized, t, tn } from "../../i18n";
 import { api, ApiError, errorMessage } from "../../lib/api";
-import { formatDateTime, isPlainObject, parseTime, relativeTime } from "../../lib/format";
+import {
+  formatDate,
+  formatDateTime,
+  isPlainObject,
+  parseTime,
+  relativeTime,
+} from "../../lib/format";
 import { plexDirectHealth, remoteHealth } from "../../lib/health";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, type AsyncState } from "../../lib/hooks";
 import { phaseText } from "../../lib/startup-text";
 import type { StartupPhase } from "../../lib/ops";
 import type { UpdateStatus } from "../../lib/types";
@@ -196,7 +202,8 @@ function installPlanText(s: UpdateStatus): string | null {
   const a = s.available;
   if (!a || s.capability !== "self-apply" || s.state === "applying") return null;
   if (s.requested) return null; // the toast and state already say it
-  if (!s.autoUpdate) return t("Installs when you choose Update now.");
+  if (!s.autoUpdate || s.automaticUpdateHold || s.automaticUpdateStateUnavailable)
+    return t("Installs when you choose Update now.");
   if (a.critical) return t("Security fix: installs the next time nobody is watching.");
   if (s.channel === "beta") return null;
   if (a.installAfter)
@@ -320,25 +327,34 @@ function ManualUpdate({ s }: { s: UpdateStatus }) {
   }
 }
 
-export function UpdatesStatus({
-  savedRevision = 0,
-  onStatus,
-  openAvailableNotes = false,
-  onCloseAvailableNotes,
-}: {
-  savedRevision?: number;
-  onStatus?: (status: UpdateStatus | null) => void;
+/** The updater's status, refetched whenever `savedRevision` changes. */
+export function useUpdateStatus(savedRevision = 0) {
+  return useAsync(() => api.updateStatus(), [savedRevision]);
+}
+
+type UpdatesStatusProps = {
   openAvailableNotes?: boolean;
   onCloseAvailableNotes?: () => void;
-} = {}) {
+};
+
+/** The updater's status card, fetching its own status. */
+export function UpdatesStatus(props: UpdatesStatusProps = {}) {
+  return <UpdatesStatusView status={useUpdateStatus()} {...props} />;
+}
+
+/**
+ * The updater's status card for a status the caller loads, so the settings
+ * beside it render from the same answer in the same pass.
+ */
+export function UpdatesStatusView({
+  status,
+  openAvailableNotes = false,
+  onCloseAvailableNotes,
+}: UpdatesStatusProps & { status: AsyncState<UpdateStatus> }) {
   const app = useAppOptional();
-  const status = useAsync(() => api.updateStatus(), [savedRevision]);
   const [busy, setBusy] = useState(false);
   const [notes, setNotes] = useState<{ version: string; available?: boolean } | null>(null);
   const s = status.data;
-  useEffect(() => {
-    onStatus?.(s ?? null);
-  }, [onStatus, s]);
   const deepLinkVersion = s?.available?.version;
   const deepLinkHasNotes = Boolean(s?.available?.notes?.trim());
   useEffect(() => {
@@ -359,12 +375,17 @@ export function UpdatesStatus({
     const timer = setInterval(() => void status.reload(), 5000);
     return () => clearInterval(timer);
   }, [starting, reconnecting, status.reload]);
+  const updateInProgress =
+    s?.confirming ||
+    s?.checking ||
+    s?.requested ||
+    s?.state === "downloading" ||
+    s?.state === "applying";
   useEffect(() => {
-    if (!s || !(s.checking || s.requested || s.state === "downloading" || s.state === "applying"))
-      return;
+    if (!updateInProgress) return;
     const timer = setInterval(() => void status.reload(), 5000);
     return () => clearInterval(timer);
-  }, [s?.checking, s?.requested, s?.state]);
+  }, [updateInProgress, status.reload]);
   if (starting) {
     const phase = (status.error as ApiError).phase as StartupPhase;
     const text = phaseText({
@@ -403,6 +424,18 @@ export function UpdatesStatus({
       setBusy(false);
     }
   };
+  const resumeAutomaticUpdates = async () => {
+    setBusy(true);
+    try {
+      status.setData(await api.resumeAutomaticUpdates());
+      void app?.refreshDashboard();
+    } catch {
+      toast.error(t("Could not resume automatic updates."));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const hold = s.automaticUpdateHold;
   const canApply = s.capability === "self-apply" && s.state !== "applying";
   const lastError = describeUpdaterMessage(s.lastError);
   let availableText = t("Ether is up to date");
@@ -464,6 +497,39 @@ export function UpdatesStatus({
           </div>
         }
       />
+      {hold || s.automaticUpdateStateUnavailable ? (
+        <SettingsRow
+          title={t("Automatic updates")}
+          description={
+            s.automaticUpdateStateUnavailable
+              ? t(
+                  "Automatic updates are paused because Ether could not read or save its update settings.",
+                )
+              : hold?.reason === "restore"
+                ? t("Automatic updates are paused because you restored a backup on {date}.", {
+                    date: formatDate(hold.at),
+                  })
+                : t(
+                    "Automatic updates are paused because you switched to an older version on {date}.",
+                    {
+                      date: formatDate(hold?.at),
+                    },
+                  )
+          }
+          control={
+            hold && !s.automaticUpdateStateUnavailable ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void resumeAutomaticUpdates()}
+              >
+                {t("Resume automatic updates")}
+              </Button>
+            ) : null
+          }
+        />
+      ) : null}
       <SettingsRow
         title={t("Available")}
         description={
@@ -473,7 +539,7 @@ export function UpdatesStatus({
               <span className="block">
                 <button
                   type="button"
-                  className="underline"
+                  className="underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
                   onClick={() => setNotes({ version: availableVersion, available: true })}
                 >
                   {t("Release notes")}

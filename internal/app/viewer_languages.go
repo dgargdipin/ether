@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -12,33 +11,11 @@ import (
 // Track selection and every protocol read the trackprefs lists; the account
 // columns stay the same facts for callers that already load them from the
 // user row (release language ranking, Plex accounts, failover).
-func (a *App) syncLanguages(ctx context.Context, user int64, audio, subtitles []string) error {
-	if user <= 0 || a.users == nil {
+func (a *App) syncLanguages(ctx context.Context, user int64, _, _ []string) error {
+	if a.users == nil {
 		return nil
 	}
-	current, err := a.users.ActiveUser(ctx, user)
-	if err != nil {
-		return err
-	}
-	if sameLanguages(current.AudioLanguages, audio) && sameLanguages(current.SubtitleLanguages, subtitles) {
-		return nil
-	}
-	next := *current
-	next.AudioLanguages = append([]string(nil), audio...)
-	next.SubtitleLanguages = append([]string(nil), subtitles...)
-	return a.users.UpdateUser(ctx, next)
-}
-
-func sameLanguages(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !strings.EqualFold(strings.TrimSpace(a[i]), strings.TrimSpace(b[i])) {
-			return false
-		}
-	}
-	return true
+	return a.users.SyncTrackLanguages(context.WithoutCancel(ctx), user)
 }
 
 // withEffectiveLanguages applies the same saved language rules to picker

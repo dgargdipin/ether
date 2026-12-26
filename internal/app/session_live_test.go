@@ -498,12 +498,11 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 					t.Fatalf("wrong item accepted: %d", w.Code)
 				}
 				otherPeer := httptest.NewRequest("GET", segmentURL.RequestURI(), nil)
-				otherPeer.RemoteAddr = "198.51.100.40:1234"
-				otherPeer.Header.Set("X-Forwarded-For", "192.0.2.1")
+				otherPeer.RemoteAddr = "[2001:db8::40]:1234"
 				peerW := httptest.NewRecorder()
 				inst.Handler().ServeHTTP(peerW, otherPeer)
-				if peerW.Code != http.StatusNotFound {
-					t.Fatalf("wrong peer accepted: %d", peerW.Code)
+				if peerW.Code != http.StatusOK || !strings.HasPrefix(peerW.Body.String(), tcChan.wantSeg) {
+					t.Fatalf("segment hand-off to IPv6 peer: %d %q", peerW.Code, peerW.Body.String())
 				}
 				segW := requestPath("GET", segmentURL.RequestURI(), "", false)
 				if segW.Code != 200 || !strings.HasPrefix(segW.Body.String(), tcChan.wantSeg) {

@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -12,7 +13,13 @@ func DiscoverySearch(source *frontend.DiscoveryFeatures) func(context.Context, *
 		if source == nil || source.LLM == nil || source.Watchlist == nil || !source.Watchlist.NaturalSearchEnabled(ctx) {
 			return nil, false
 		}
-		items, err := source.LLM.NaturalSearch(ctx, viewer, query, limit)
+		suggest := source.LLM.NaturalSearch
+		if llm, ok := source.LLM.(interface {
+			NaturalSearchSuggestions(context.Context, *core.User, string, int) ([]core.Title, error)
+		}); ok {
+			suggest = llm.NaturalSearchSuggestions
+		}
+		items, err := suggest(ctx, viewer, query, limit)
 		if err != nil {
 			return nil, false
 		}

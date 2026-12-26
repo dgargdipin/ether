@@ -26,11 +26,7 @@ func (c *Client) SearchWith(ctx context.Context, req core.SearchRequest, arrived
 	var mu sync.Mutex
 	seen := map[string]bool{}
 	emit := func(rs []core.Release) {
-		if c.Config().UsesBackend() {
-			rs = c.bindReleases(rs)
-		} else {
-			rs = c.feedReleases(rs)
-		}
+		rs = c.bindReleases(rs)
 		mu.Lock()
 		defer mu.Unlock()
 		var batch []core.Release
@@ -61,11 +57,12 @@ func (c *Client) SearchWith(ctx context.Context, req core.SearchRequest, arrived
 func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([]core.Release), id config.Identity) ([]core.Release, error) {
 	ctx = c.withQuotaEndpoint(ctx)
 	forward := emit
+	firstOrigins := make(map[string]string)
 	emit = func(rs []core.Release) {
 		// Each parsed batch counts before it is filtered or forwarded,
 		// also when the response then fails.
 		core.NotePrivate(ctx, rs)
-		forward(rs)
+		forward(c.bindFeedBatch(rs, firstOrigins))
 	}
 	hctx, releaseHost, err := c.acquireHost(ctx, rawURL)
 	if err != nil {
@@ -79,6 +76,7 @@ func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([
 		return nil, redactURLError(err)
 	}
 	c.applyIdentity(req, id)
+	began := c.now()
 	resp, _, err := c.send(c.searchClient(hctx), req, id, "hit")
 	if err != nil {
 		return nil, redactURLError(err)
@@ -141,6 +139,7 @@ func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([
 		return nil, c.responseRefusal(hctx, resp, retryAfter, err)
 	}
 	applyHint()
+	c.throttleRecovered(hctx, began)
 	return rs, nil
 }
 

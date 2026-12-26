@@ -8,10 +8,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// skipMarkerReadBudget bounds the local marker read so a slow database can
-// never hold a playback response.
-const skipMarkerReadBudget = 100 * time.Millisecond
-
 // skipMarkers is PlaybackPlan.markers: SkipMarker[] where SkipMarker is
 // {kind: "intro"|"credits", startSeconds, endSeconds, final?}, on the plan's
 // timeline in seconds. It is the same data Plex serves as Marker elements
@@ -24,8 +20,6 @@ func (i *instance) skipMarkers(ctx context.Context, key frontend.RatingKey, medi
 	if i.host.SkipMarkers == nil || key == 0 || media.Estimated || media.Duration <= 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, skipMarkerReadBudget)
-	defer cancel()
 	ranges, _ := i.host.SkipMarkers.CachedMarkers(ctx, key, media)
 	return skipMarkerWire(ranges, media.Duration, recapPreview)
 }

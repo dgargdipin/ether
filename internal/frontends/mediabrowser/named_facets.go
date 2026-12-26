@@ -36,24 +36,13 @@ func (i *instance) addNamedFacets(r *http.Request, viewer *frontend.Viewer, deta
 		}
 		var compact map[string]int32
 		if i.protocol == "emby" {
-			// Genres and studios share one Emby number space
-			// (embyNamedFacetKind), keyed "kind:id".
-			refs := make([]string, 0, len(authorized))
+			keys := make([]string, 0, len(authorized))
 			for _, name := range names {
-				if id := authorized[name]; id != "" {
-					refs = append(refs, group.kind+":"+name)
+				if authorized[name] != "" {
+					keys = append(keys, name)
 				}
 			}
-			compact = make(map[string]int32, len(refs))
-			for start := 0; start < len(refs); start += 250 {
-				allocated, err := i.host.IDs.CompactBatch(r.Context(), "emby", embyNamedFacetKind, refs[start:min(start+250, len(refs))])
-				if err != nil {
-					continue
-				}
-				for ref, id := range allocated {
-					compact[ref] = id
-				}
-			}
+			compact = i.embyFacetNumbers(r.Context(), group.kind, keys)
 		}
 		result := make([]any, 0, len(names))
 		for _, name := range names {
@@ -62,12 +51,11 @@ func (i *instance) addNamedFacets(r *http.Request, viewer *frontend.Viewer, deta
 				continue
 			}
 			var wireID any = id
-			if compact != nil {
-				n := compact[group.kind+":"+name]
-				if n <= 0 {
-					continue
+			if i.protocol == "emby" {
+				wireID = embyFacetFallback(group.kind, name)
+				if n := compact[name]; n > 0 {
+					wireID = n
 				}
-				wireID = n
 			}
 			result = append(result, map[string]any{"Id": wireID, "Name": name})
 		}
@@ -80,7 +68,7 @@ func (i *instance) addNamedFacets(r *http.Request, viewer *frontend.Viewer, deta
 // Prefetch the same authorized IDs used by shapeJellyfinItem in a page-sized
 // batch. Non-catalogue kinds still use the scalar host fallback.
 func (i *instance) prefetchGenreItems(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) {
-	if i.protocol != "jellyfin" || (!fieldSet(r)["genres"] && jellyfinListFile(r)) {
+	if (i.protocol != "jellyfin" && i.protocol != "emby") || (!fieldSet(r)["genres"] && jellyfinListFile(r)) {
 		return
 	}
 	facets, ok := i.host.Experience.(interface {

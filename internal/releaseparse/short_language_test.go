@@ -12,7 +12,8 @@ func TestAudioLanguageCodesUseSharedLanguageNames(t *testing.T) {
 		{"RU", "russian"}, {"UK", "ukrainian"}, {"HI", "hindi"}, {"AR", "arabic"},
 		{"DA", "danish"}, {"NO", "norwegian"}, {"SV", "swedish"}, {"NL", "dutch"},
 		{"RO", "romanian"}, {"CA", "catalan"}, {"ZH", "chinese"},
-		{"PT-BR", "portuguese-brazil"}, {"ES-MX", "spanish-latino"}, {"FR-CA", "french"},
+		{"PT-BR", "portuguese-brazil"}, {"ES-MX", "spanish-latino"},
+		{"FR-CA", LanguageFrenchCanada}, {"FR-FR", LanguageFrenchFrance},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			for _, codec := range []string{"DD+ Atmos 5.1", "DDP5.1", "AAC", "DTS-HD", "OPUS"} {

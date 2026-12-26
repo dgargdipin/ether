@@ -3,7 +3,8 @@ import { toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Segmented } from "../../components/fields";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
-import { t } from "../../i18n";
+import { t, tn } from "../../i18n";
+import { PageStatusLine } from "../../components/PageHeader";
 import { useLocale } from "../../i18n/react";
 import { errorMessage } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
@@ -20,6 +21,7 @@ import {
   type GuideAppFilter,
 } from "./guide-filter";
 import {
+  hasListings,
   MINUTE,
   groupBy,
   isChannelSource,
@@ -144,7 +146,7 @@ export function GuidePage({
   // Coverage over live IPTV channels (virtual channels build their own).
   const live = useMemo(() => channels.filter((c) => c.kind === "iptv" && c.enabled), [channels]);
   const missing = useMemo(
-    () => live.filter((c) => coverage && (coverage.get(c.id)?.programmes ?? 0) === 0).length,
+    () => live.filter((c) => coverage && !hasListings(coverage.get(c.id))).length,
     [live, coverage],
   );
   const missingLabel = missingCount ?? missing;
@@ -282,6 +284,25 @@ export function GuidePage({
         </div>
       ) : null}
 
+      {sub === "grid" && missingCount ? (
+        <div className="shrink-0 border-b border-border bg-surface px-3 py-2 sm:px-4">
+          <PageStatusLine
+            active="guide"
+            status={[
+              {
+                id: "guide",
+                level: "warn",
+                summary: tn(
+                  missingCount,
+                  "{count} channel needs a guide",
+                  "{count} channels need a guide",
+                ),
+                onOpen: () => setSub("mapping"),
+              },
+            ]}
+          />
+        </div>
+      ) : null}
       {sub === "grid" ? (
         <TVGuide
           channels={guideChannels}
@@ -301,7 +322,7 @@ export function GuidePage({
           onToggleFavorite={onToggleFavorite}
         />
       ) : (
-        <div className="app-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto lg:grid lg:grid-cols-[272px_minmax(0,1fr)] lg:overflow-hidden">
+        <div className="app-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden lg:grid lg:grid-cols-[272px_minmax(0,1fr)] lg:overflow-hidden">
           <aside
             aria-label={t("Guide sources")}
             className="app-scroll shrink-0 border-b border-border bg-surface lg:min-h-0 lg:overflow-x-hidden lg:overflow-y-auto lg:border-b-0 lg:border-r"

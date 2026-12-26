@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/mcp"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -65,6 +66,8 @@ func (s *stubServices) LookupRelease(id string) (core.Release, bool) {
 	}
 	return core.Release{}, false
 }
+
+func (s *stubServices) PinnableRelease(id string) (core.Release, bool) { return s.LookupRelease(id) }
 func (s *stubServices) Block(ctx context.Context, req resolver.BlockRequest, reason string) (resolver.BlockEntry, error) {
 	s.blocked = append(s.blocked, req.ReleaseID)
 	return resolver.BlockEntry{ReleaseID: req.ReleaseID, Reason: reason}, nil
@@ -258,6 +261,140 @@ func postRPC(t *testing.T, h http.Handler, token string, method string, params a
 	return rec, body
 }
 
+func TestMCPApprovalInConsoleWithoutModel(t *testing.T) {
+	for _, decision := range []string{"approved", "rejected"} {
+		t.Run(decision, func(t *testing.T) {
+			services := &stubServices{}
+			catalogue := newTestCatalogue(t, services)
+			agentStore := agent.NewStore(store.OpenTest(t))
+			console := agent.New(agent.Options{
+				Model: llm.NewClient(llm.ClientOptions{}), Catalogue: catalogue, Store: agentStore,
+			}).Handler()
+			server, err := mcp.New(mcp.Options{
+				Catalogue: catalogue,
+				Approvals: agentStore,
+				ExternalOrigin: func(*http.Request) string {
+					return "https://ether.example.test"
+				},
+				Authenticate: func(context.Context, string) (tools.Principal, error) {
+					return tools.Principal{ViewerID: 1, IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, rpc := postRPC(t, server.Handler(), "tok-full", "tools/call", map[string]any{
+				"name":      "release_blocklist",
+				"arguments": map[string]any{"releaseId": "rel-1"},
+			})
+			result, _ := rpc["result"].(map[string]any)
+			proposal, _ := result["structuredContent"].(map[string]any)
+			if got := proposal["consoleUrl"]; got != "https://ether.example.test/ether/" {
+				t.Fatalf("approval link = %v", got)
+			}
+			id, _ := proposal["approvalId"].(string)
+			if proposal["status"] != "pending_approval" || id == "" || len(services.blocked) != 0 {
+				t.Fatalf("expected a pending proposal with no mutation, got %v, blocked %v", rpc, services.blocked)
+			}
+
+			request := func(method, path, body string, out any) {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				console.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s %s returned %d: %s", method, path, rec.Code, rec.Body)
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var status agent.Status
+			request(http.MethodGet, "/status", "", &status)
+			if status.Enabled {
+				t.Fatal("expected an unconfigured model")
+			}
+			var history struct{ Threads []agent.Thread }
+			request(http.MethodGet, "/threads", "", &history)
+			if len(history.Threads) != 1 || history.Threads[0].Title != "Blocklist a release" {
+				t.Fatalf("expected the proposal in history, got %+v", history.Threads)
+			}
+			messagesPath := "/threads/" + history.Threads[0].ID + "/messages"
+			assertApprovalCard := func(want string) {
+				t.Helper()
+				var thread struct{ Messages []agent.Message }
+				request(http.MethodGet, messagesPath, "", &thread)
+				if len(thread.Messages) != 1 {
+					t.Fatalf("expected one approval transcript message, got %d", len(thread.Messages))
+				}
+				var parts []struct{ Type, ApprovalID, Status string }
+				if err := json.Unmarshal(thread.Messages[0].Parts, &parts); err != nil {
+					t.Fatal(err)
+				}
+				for _, part := range parts {
+					if part.Type == "approval-request" && part.ApprovalID == id && part.Status == want {
+						return
+					}
+				}
+				t.Fatalf("expected a %s card for %s, got %s", want, id, thread.Messages[0].Parts)
+			}
+			assertApprovalCard("pending")
+			var decided struct{ Status string }
+			request(http.MethodPost, "/approvals/"+id, `{"decision":"`+decision+`"}`, &decided)
+			if decided.Status != decision {
+				t.Fatalf("decision status = %q, want %q", decided.Status, decision)
+			}
+			assertApprovalCard(decision)
+			if decision == "approved" {
+				if len(services.blocked) != 1 || services.blocked[0] != "rel-1" {
+					t.Fatalf("expected rel-1 to be blocklisted, got %v", services.blocked)
+				}
+			} else if len(services.blocked) != 0 {
+				t.Fatalf("rejected approval blocklisted %v", services.blocked)
+			}
+		})
+	}
+}
+
+func TestMCPConsoleNavigationOrigin(t *testing.T) {
+	for _, tc := range []struct{ name, external, want string }{
+		{"direct", "", "http://127.0.0.1:32400/ether/releases"},
+		{"proxy", "https://ether.example.test", "https://ether.example.test/ether/releases"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, err := mcp.New(mcp.Options{
+				Catalogue: newTestCatalogue(t, &stubServices{}),
+				ExternalOrigin: func(*http.Request) string {
+					return tc.external
+				},
+				Authenticate: func(context.Context, string) (tools.Principal, error) {
+					return tools.Principal{ViewerID: 1, IsOwner: true, Surface: "mcp", Scopes: []string{"read"}}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, _ := postRPC(t, server.Handler(), "fixture", "tools/call", map[string]any{
+				"name": "navigate", "arguments": map[string]any{"route": "/releases"},
+			})
+			var reply struct {
+				Result struct {
+					Structured struct {
+						URL   string `json:"consoleUrl"`
+						Links []struct{ URL string }
+					} `json:"structuredContent"`
+				}
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+				t.Fatal(err)
+			}
+			got := reply.Result.Structured
+			if rec.Code != http.StatusOK || got.URL != tc.want || len(got.Links) != 1 || got.Links[0].URL != tc.want {
+				t.Fatalf("expected navigation and quick link to %s: %d %s", tc.want, rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
 func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
@@ -351,8 +488,8 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 
 	_, resListBody := postRPC(t, h, "tok-read", "resources/list", nil)
 	resources := resListBody["result"].(map[string]any)["resources"].([]any)
-	if len(resources) != 5 {
-		t.Fatalf("expected 5 static resources, got %d", len(resources))
+	if len(resources) != 6 {
+		t.Fatalf("expected 6 static resources, got %d", len(resources))
 	}
 
 	_, schemaReadBody := postRPC(t, h, "tok-read", "resources/read", map[string]any{"uri": "ether://schemas/plugin-manifest"})
@@ -421,6 +558,18 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 	})
 	if explainReadBody["error"] != nil {
 		t.Fatalf("quality_explain failed for read token: %v", explainReadBody)
+	}
+
+	_, invalidRead := postRPC(t, h, "tok-read", "tools/call", map[string]any{
+		"name":      "title_details",
+		"arguments": map[string]any{},
+	})
+	invalidResult, _ := invalidRead["result"].(map[string]any)
+	if invalidResult["isError"] != true {
+		t.Fatalf("expected missing title key to fail: %v", invalidRead)
+	}
+	if len(audits) != 0 {
+		t.Fatalf("read and denied calls created audit events: %+v", audits)
 	}
 
 	// 5. Full scope sees every read tool plus the write tools; calling a write
@@ -501,7 +650,13 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 		t.Fatalf("expected pending_approval, got %v", secStructured)
 	}
 
-	if len(audits) == 0 {
-		t.Fatal("expected audit events to be recorded")
+	wantAudits := []string{"release_blocklist", "quality_rule_add", "collection_favorite_set", "source_add_stremio"}
+	if len(audits) != len(wantAudits) {
+		t.Fatalf("expected one audit event per write proposal: %+v", audits)
+	}
+	for i, want := range wantAudits {
+		if audits[i].Tool != want || audits[i].Status != "proposal" {
+			t.Fatalf("audit %d = %+v, want proposal for %s", i, audits[i], want)
+		}
 	}
 }

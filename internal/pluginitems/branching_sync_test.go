@@ -195,7 +195,7 @@ func TestBranchingSyncWalkParentTallyProjectionAndFilteredBrowse(t *testing.T) {
 	}
 }
 
-func TestBranchingParentTallyRebuiltOnChunkedReindexUpgradeAndStartup(t *testing.T) {
+func TestBranchingParentTallySurvivesChunkedReindex(t *testing.T) {
 	ctx := context.Background()
 	s, db := openTestService(t, Options{})
 	defer s.Close()
@@ -222,10 +222,7 @@ func TestBranchingParentTallyRebuiltOnChunkedReindexUpgradeAndStartup(t *testing
 		t.Fatal(err)
 	}
 
-	// Simulate missing parent tally before an additive level-tree upgrade (adding concert branch).
-	if _, err := db.ExecContext(ctx, `DELETE FROM plugin_item_parent_tally WHERE library_id = ?`, int64(libID)); err != nil {
-		t.Fatal(err)
-	}
+	// A new branch under an existing container leaves prior counts intact.
 	fullDecl := branchingMusicDecl()
 	if _, err := s.UpsertKind(ctx, pluginID, libID, fullDecl, false); err != nil {
 		t.Fatalf("UpsertKind adding concert branch: %v", err)
@@ -261,10 +258,7 @@ func TestBranchingParentTallyRebuiltOnChunkedReindexUpgradeAndStartup(t *testing
 		t.Fatalf("album PrimaryChildLevel = %q, want empty", albTitle.PrimaryChildLevel)
 	}
 
-	// 1. Chunked reindex must rebuild plugin_item_parent_tally.
-	if _, err := db.ExecContext(ctx, `DELETE FROM plugin_item_parent_tally WHERE library_id = ?`, int64(libID)); err != nil {
-		t.Fatal(err)
-	}
+	// Only the item writes maintain the parent tally. Reindex leaves it alone.
 	if err := s.reindexKindChunked(ctx, store.DialectOf(db) == store.Postgres, pluginID, kindKey, libID, fullDecl); err != nil {
 		t.Fatalf("reindexKindChunked: %v", err)
 	}
@@ -276,60 +270,4 @@ func TestBranchingParentTallyRebuiltOnChunkedReindexUpgradeAndStartup(t *testing
 		t.Fatalf("after chunked reindex art-1 = %+v, want ChildCount=2 LeafCount=3 album=1 concert=1", g)
 	}
 
-	// 2. Startup ensureParentTallies must detect and heal partial/missing parent tallies.
-	if _, err := db.ExecContext(ctx, `DELETE FROM plugin_item_parent_tally WHERE library_id = ? AND parent_ref = ?`, int64(libID), string(ref("art-1"))); err != nil {
-		t.Fatal(err)
-	}
-	s.ensureParentTallies(ctx)
-	afterStartup, err := s.ParentCountsMany(ctx, libID, []core.ItemRef{ref("art-1")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if g := afterStartup[ref("art-1")]; g.ChildCount != 2 || g.LeafCount != 3 || g.ByLevel["album"] != 1 || g.ByLevel["concert"] != 1 {
-		t.Fatalf("after ensureParentTallies art-1 = %+v, want ChildCount=2 LeafCount=3 album=1 concert=1", g)
-	}
-
-	// 3. The row-by-row repair leaves exactly what a full rebuild writes:
-	// stray rows deleted, wrong counts corrected, missing rows added.
-	tallyRows := func() map[string][2]int64 {
-		rows, err := db.QueryContext(ctx, `SELECT parent_ref, child_level, child_count, leaf_count FROM plugin_item_parent_tally WHERE library_id = ?`, int64(libID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		out := map[string][2]int64{}
-		for rows.Next() {
-			var parent, level string
-			var c, l int64
-			if err := rows.Scan(&parent, &level, &c, &l); err != nil {
-				t.Fatal(err)
-			}
-			out[parent+"|"+level] = [2]int64{c, l}
-		}
-		return out
-	}
-	for _, q := range []string{
-		`INSERT INTO plugin_item_parent_tally(library_id, parent_ref, child_level, child_count, leaf_count) VALUES(?, 'ghost', 'album', 5, 5)`,
-		`UPDATE plugin_item_parent_tally SET leaf_count = 99 WHERE library_id = ? AND child_level = 'track'`,
-		`DELETE FROM plugin_item_parent_tally WHERE library_id = ? AND child_level = 'concert'`,
-	} {
-		if _, err := db.ExecContext(ctx, q, int64(libID)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s.ensureParentTallies(ctx)
-	repaired := tallyRows()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rebuildKindParentTallyTx(ctx, tx, libID, fullDecl); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if rebuilt := tallyRows(); !maps.Equal(repaired, rebuilt) {
-		t.Fatalf("repaired tally = %v, full rebuild = %v", repaired, rebuilt)
-	}
 }

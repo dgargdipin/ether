@@ -32,12 +32,14 @@ const versionFlowDBTimeout = 5 * time.Second
 // Only the facts needed to render versions are shared. No descriptors, URLs,
 // credentials, full releases or viewer-authorized metadata are persisted.
 type storedVersion struct {
-	ID         string         `json:"i"`
-	Label      string         `json:"l2"`
-	Edition    string         `json:"e,omitempty"`
-	FixedLabel bool           `json:"fixedLabel,omitempty"`
-	Auto       bool           `json:"a,omitempty"`
-	Info       core.MediaInfo `json:"m"`
+	ID          string         `json:"i"`
+	Label       string         `json:"l2"`
+	Edition     string         `json:"e,omitempty"`
+	MenuEdition string         `json:"menuEdition,omitempty"`
+	EditionSlot bool           `json:"editionSlot,omitempty"`
+	FixedLabel  bool           `json:"fixedLabel,omitempty"`
+	Auto        bool           `json:"a,omitempty"`
+	Info        core.MediaInfo `json:"m"`
 }
 type versionFlowResult struct {
 	VersionSnapshot
@@ -88,14 +90,15 @@ func (v *VersionFlows) Call(ctx context.Context, k VersionFlowKey, vs []core.Rel
 		}
 		return VersionSnapshot{}, nil
 	}
-	// An explicit 3D or on-demand streaming entry can sit alongside the
-	// configured slots, including on titles that offer both.
-	if len(vs) > core.MaxVariants+2 {
-		return VersionSnapshot{}, errors.New("too many versions")
-	}
 	rows := make([]storedVersion, 0, len(vs))
 	for _, x := range vs {
-		rows = append(rows, storedVersion{ID: x.Release.ID, Label: x.Label, FixedLabel: x.FixedLabel, Edition: x.Edition, Auto: x.Auto, Info: x.Info})
+		rows = append(rows, storedVersion{
+			ID: x.Release.ID, Label: x.Label, FixedLabel: x.FixedLabel, Edition: x.Edition,
+			MenuEdition: x.MenuEdition, EditionSlot: x.EditionSlot, Auto: x.Auto, Info: x.Info,
+		})
+	}
+	if !validVersionFlowSize(rows) {
+		return VersionSnapshot{}, errors.New("too many versions")
 	}
 	b, err := json.Marshal(rows)
 	if err != nil {
@@ -218,7 +221,7 @@ ON CONFLICT(user_id,client_id,title_key) DO UPDATE SET
 	if err = json.Unmarshal([]byte(data), &rows); err != nil {
 		return VersionSnapshot{}, err
 	}
-	if len(rows) > core.MaxVariants+2 {
+	if !validVersionFlowSize(rows) {
 		return VersionSnapshot{}, fmt.Errorf("stored version count %d", len(rows))
 	}
 	out := make([]core.ReleaseVariant, len(rows))
@@ -233,9 +236,23 @@ ON CONFLICT(user_id,client_id,title_key) DO UPDATE SET
 				label = "Auto · " + label
 			}
 		}
-		out[i] = core.ReleaseVariant{ID: x.ID, Label: label, FixedLabel: x.FixedLabel, Edition: x.Edition, Auto: x.Auto, Release: core.Release{ID: x.ID}, Info: x.Info}
+		out[i] = core.ReleaseVariant{
+			ID: x.ID, Label: label, FixedLabel: x.FixedLabel, Edition: x.Edition, MenuEdition: x.MenuEdition,
+			EditionSlot: x.EditionSlot, Auto: x.Auto, Release: core.Release{ID: x.ID}, Info: x.Info,
+		}
 	}
 	return VersionSnapshot{Variants: out, Frozen: frozen != 0, Until: time.UnixMilli(expires)}, nil
+}
+
+func validVersionFlowSize(rows []storedVersion) bool {
+	editions := 0
+	for _, row := range rows {
+		if row.EditionSlot {
+			editions++
+		}
+	}
+	// A 3D version and More versions can sit alongside the ordinary menu.
+	return editions <= releaseparse.MaxVersionEditions && len(rows)-editions <= core.MaxVariants+2
 }
 
 type VersionFlowKey = frontend.VersionFlowKey

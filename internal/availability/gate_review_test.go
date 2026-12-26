@@ -278,7 +278,7 @@ func TestVerifyTitleDoesNotSynthesizePremiereForUnreleasedShowOrError(t *testing
 	})
 }
 
-func TestVerifyStopsWhenPlaybackBecomesActiveBetweenPasses(t *testing.T) {
+func TestVerifyYieldsToPlaybackStartAndResumesDuringPlayback(t *testing.T) {
 	x := setup(t)
 	ctx := context.Background()
 	x.c.Availability.Verify = false
@@ -306,14 +306,24 @@ func TestVerifyStopsWhenPlaybackBecomesActiveBetweenPasses(t *testing.T) {
 
 	active := false
 	x.s.d.Active = func() bool { return active }
+	var yield context.CancelFunc
+	x.s.d.VerifyContext = func(parent context.Context) (context.Context, func()) {
+		ctx, cancel := context.WithCancel(parent)
+		yield = cancel
+		return ctx, cancel
+	}
 	cacheCalls := 0
 	allCached := false
 	x.s.d.CacheCheck = func(_ context.Context, hashes []string) (map[string]bool, bool) {
 		cacheCalls++
 		if !allCached {
-			// Playback starts mid-RPC; budget cancels the provider call -> non-definitive empty result.
+			// An incoming playback reservation interrupts the first cache call.
 			active = true
-			return map[string]bool{}, false
+			yield()
+			return nil, false
+		}
+		if len(hashes) != 1 {
+			t.Fatalf("cache batch during playback = %d, want 1", len(hashes))
 		}
 		out := make(map[string]bool, len(hashes))
 		for _, h := range hashes {
@@ -338,14 +348,13 @@ func TestVerifyStopsWhenPlaybackBecomesActiveBetweenPasses(t *testing.T) {
 		t.Fatalf("playback pause deferred %d torrents by +1h, want 0", deferred)
 	}
 
-	// Once playback ends, the very next cycle (without advancing time) verifies and opens them.
-	active = false
+	// The next cycle verifies them while playback is open.
 	allCached = true
 	if err := x.s.Cycle(ctx); err != nil {
 		t.Fatal(err)
 	}
 	gp := x.s.currentGatePolicy()
 	if !x.s.isGateOpen(ctx, gp, core.MovieKey(9401)) || !x.s.isGateOpen(ctx, gp, core.MovieKey(9430)) {
-		t.Fatal("torrents did not verify immediately after playback ended")
+		t.Fatal("torrents did not verify while playback was open")
 	}
 }

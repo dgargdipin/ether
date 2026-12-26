@@ -43,7 +43,7 @@ func TestVelaDedicatedPortListenersAndValidation(t *testing.T) {
 
 	// Default (no dedicated port): shared /vela + /sessions/media only.
 	instDefault := &instance{ctx: context.Background(), host: frontend.Host{}}
-	if got := instDefault.Listeners(); len(got) != 2 || !got[0].Shared || got[0].PathPrefix != "/vela" || !got[1].Shared || got[1].PathPrefix != "/sessions/media" {
+	if got := instDefault.Listeners(); len(got) != 2 || !got[0].Shared || !got[0].SharedOnDedicated || got[0].PathPrefix != "/vela" || !got[1].Shared || !got[1].SharedOnDedicated || got[1].PathPrefix != "/sessions/media" {
 		t.Fatalf("default listeners = %+v, want shared /vela and /sessions/media", got)
 	}
 
@@ -59,7 +59,7 @@ func TestVelaDedicatedPortListenersAndValidation(t *testing.T) {
 		t.Fatalf("dedicated+shared listeners = %+v", gotBoth)
 	}
 
-	// Dedicated port + serveOnMainPort=false: dedicated ONLY (no /vela on main port).
+	// Disabling the main mount keeps Vela on its own port and on other dedicated ports.
 	instDedicatedOnly := &instance{
 		ctx: context.Background(),
 		host: frontend.Host{
@@ -69,8 +69,10 @@ func TestVelaDedicatedPortListenersAndValidation(t *testing.T) {
 		},
 	}
 	gotOnly := instDedicatedOnly.Listeners()
-	if len(gotOnly) != 1 || gotOnly[0].Shared || gotOnly[0].Address != ":8098" {
-		t.Fatalf("dedicated-only listeners = %+v, want single :8098 listener", gotOnly)
+	if len(gotOnly) != 3 || gotOnly[0].Shared || gotOnly[0].Address != ":8098" ||
+		gotOnly[1].Shared || !gotOnly[1].SharedOnDedicated || gotOnly[1].PathPrefix != "/vela" ||
+		gotOnly[2].Shared || !gotOnly[2].SharedOnDedicated || gotOnly[2].PathPrefix != "/sessions/media" {
+		t.Fatalf("dedicated-only listeners = %+v, want :8098 and both dedicated shared paths", gotOnly)
 	}
 
 	// Safety invariant: serveOnMainPort=false without dedicated port still keeps shared listeners

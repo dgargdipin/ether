@@ -79,7 +79,8 @@ type Service struct {
 	pending      map[pendingKey]bool
 	videoQueue   chan core.VideoLoudnessInput
 	videoMu      sync.RWMutex
-	video        map[videoTrackKey]core.Loudness
+	video        map[videoTrackKey]videoMeasurement
+	videoPage    map[core.RatingKey]videoTrackKey
 	videoPending map[videoTrackKey]bool
 }
 
@@ -107,7 +108,8 @@ func New(o Options) *Service {
 	}
 	return &Service{o: o, queue: make(chan job, 256), pending: map[pendingKey]bool{},
 		videoQueue:   make(chan core.VideoLoudnessInput, 16),
-		video:        make(map[videoTrackKey]core.Loudness),
+		video:        make(map[videoTrackKey]videoMeasurement),
+		videoPage:    make(map[core.RatingKey]videoTrackKey),
 		videoPending: make(map[videoTrackKey]bool),
 	}
 }

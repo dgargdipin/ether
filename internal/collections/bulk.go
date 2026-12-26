@@ -95,8 +95,3 @@ func (s *Service) queuedRebuilds(ctx context.Context) (map[int64]bool, error) {
 	}
 	return queued, rows.Err()
 }
-
-func (s *Service) invalidateBuildIndex() {
-	s.idx.invalidate()
-	s.notify("index")
-}

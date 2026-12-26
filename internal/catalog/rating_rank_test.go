@@ -7,7 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func TestRankRatingsCommitsBatchesBeforeMarkingDone(t *testing.T) {
+func TestRatingProjectionMigrationResumesCommittedBatches(t *testing.T) {
 	t.Setenv(store.TestPostgresEnv, "")
 	ctx := t.Context()
 	c := newChunkTestCatalog(t)
@@ -32,11 +32,12 @@ func TestRankRatingsCommitsBatchesBeforeMarkingDone(t *testing.T) {
 	if err := c.setMeta(ctx, ratingRankedKey, "previous"); err != nil {
 		t.Fatal(err)
 	}
+	exec(`DELETE FROM schema_migrations WHERE component='catalog_child_rating_projection'`)
 	exec(`CREATE TRIGGER abort_later_rank BEFORE UPDATE OF content_rating_rank ON catalog_titles
 		WHEN OLD.key=(SELECT MAX(key) FROM catalog_titles)
 		BEGIN SELECT RAISE(ABORT, 'later batch failed'); END`)
 
-	if err := c.rankRatings(ctx); err == nil {
+	if err := store.Migrate(ctx, c.db); err == nil {
 		t.Fatal("expected the later batch to fail")
 	}
 	wantRank := int(contentrating.Mature)
@@ -51,7 +52,7 @@ func TestRankRatingsCommitsBatchesBeforeMarkingDone(t *testing.T) {
 	exec(`CREATE TRIGGER abort_unchanged_rank BEFORE UPDATE OF content_rating_rank ON catalog_titles
 		WHEN OLD.content_rating_rank=NEW.content_rating_rank
 		BEGIN SELECT RAISE(ABORT, 'unchanged rank rewritten'); END`)
-	if err := c.rankRatings(ctx); err != nil {
+	if err := store.Migrate(ctx, c.db); err != nil {
 		t.Fatal(err)
 	}
 	checkRank(lastKey, wantRank)
@@ -61,7 +62,7 @@ func TestRankRatingsCommitsBatchesBeforeMarkingDone(t *testing.T) {
 
 	// A restart on the same level leaves title ranks alone.
 	exec(`UPDATE catalog_titles SET content_rating_rank=0 WHERE key=?`, lastKey)
-	if err := c.rankRatings(ctx); err != nil {
+	if err := store.Migrate(ctx, c.db); err != nil {
 		t.Fatal(err)
 	}
 	checkRank(lastKey, 0)

@@ -49,7 +49,7 @@ func TestTitleID(t *testing.T) {
 	}{
 		{&core.Title{Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt0133093"}}, "tt0133093"},
 		{episodeTitle(), "tt0213338:1:1"},
-		{&core.Title{Type: core.TypeEpisode, ShowIDs: core.IDs{IMDB: "tt0213338"}, Season: 0, Episode: 2}, ""},
+		{&core.Title{Type: core.TypeEpisode, ShowIDs: core.IDs{IMDB: "tt0213338"}, Season: 0, Episode: 2}, "tt0213338:0:2"},
 		{&core.Title{Type: core.TypeMovie, IDs: core.IDs{IMDB: "nm0000206"}}, ""},
 		{&core.Title{Type: core.TypeMovie, IDs: core.IDs{TMDB: 603}}, ""},
 		{&core.Title{Type: core.TypeShow, IDs: core.IDs{IMDB: "tt0213338"}}, ""},
@@ -105,8 +105,8 @@ func TestMediaInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := MediaInfo(versions[0])
-	if !info.Estimated {
-		t.Fatal("RemuxDB facts must stay Estimated")
+	if info.Estimated || !info.ExternalProbe {
+		t.Fatal("RemuxDB facts must have external provenance")
 	}
 	if info.Container != "mkv" || info.Size != 832971127 || info.BitrateKbps != 4496 || info.Duration.Round(time.Millisecond) != 1482143*time.Millisecond {
 		t.Fatalf("file facts %+v", info)
@@ -168,6 +168,22 @@ func TestMatch(t *testing.T) {
 	}
 }
 
+func TestSelectedFileSizeDisambiguates(t *testing.T) {
+	file := core.SelectedReleaseFile{InfoHash: packHash, Path: "episode.mkv", Size: 100}
+	source := Source{Kind: "torrent", TorrentInfoHash: packHash, Filename: "season/episode.mkv"}
+	versions := []Version{
+		{ContentHash: "other", Size: 200, Sources: []Source{source}},
+		{ContentHash: "exact", Size: 100, Sources: []Source{source}},
+	}
+	if got, ok := matchSelectedFile(versions, file, true); !ok || got.ContentHash != "exact" {
+		t.Fatalf("exact-size file match = %+v, %v", got, ok)
+	}
+	versions[0].Size = 100
+	if _, ok := matchSelectedFile(versions, file, true); ok {
+		t.Fatal("ambiguous same-size basenames matched")
+	}
+}
+
 func TestServiceLooksUpInBackground(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,33 +193,47 @@ func TestServiceLooksUpInBackground(t *testing.T) {
 	defer srv.Close()
 
 	var enabled atomic.Bool
-	updated := make(chan struct{}, 1)
+	updated := make(chan []DetailUpdate, 1)
 	svc := New(Options{
 		Config:   func() config.RemuxDB { return config.RemuxDB{Enabled: enabled.Load(), BaseURL: srv.URL} },
 		Client:   srv.Client(),
-		OnUpdate: func() { updated <- struct{}{} },
+		OnUpdate: func(_ context.Context, updates []DetailUpdate) { updated <- updates },
 	})
 	defer svc.Close()
 
-	rel := core.Release{ID: "pack", Protocol: core.ProtocolTorrent, InfoHash: packHash, Target: &core.ReleaseTarget{Season: 1, Episode: 1}}
-	if _, ok := svc.Lookup(episodeTitle(), rel, ""); ok || calls.Load() != 0 {
+	title := episodeTitle()
+	title.Key = 123
+	file := core.SelectedReleaseFile{InfoHash: packHash, Path: "show/show 01 [1080p].mkv", Size: 832971127}
+	if _, ok := svc.Lookup(context.Background(), title, file, 5); ok || calls.Load() != 0 {
 		t.Fatalf("disabled service looked up (calls=%d)", calls.Load())
 	}
 
 	enabled.Store(true)
-	if _, ok := svc.Lookup(episodeTitle(), rel, ""); ok {
+	ctx, pending := core.WithDetailPending(context.Background(), title.Key+1)
+	core.RebindDetailPending(ctx, title.Key+1, title.Key)
+	if _, ok := svc.Lookup(ctx, title, file, 5); ok {
 		t.Fatal("a cold title answered before its lookup finished")
 	}
+	if fields := pending.Fields(); len(fields) != 1 || fields[0] != "versions" {
+		t.Fatalf("cold detail pending = %v, want versions", fields)
+	}
 	select {
-	case <-updated:
+	case updates := <-updated:
+		if len(updates) != 1 || updates[0].ViewerID != 5 || updates[0].Item != title.Key {
+			t.Fatalf("unexpected detail updates: %+v", updates)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("lookup did not finish")
 	}
-	info, ok := svc.Lookup(episodeTitle(), rel, "")
-	if !ok || !info.Estimated || len(info.Streams) != 4 {
+	ctx, pending = core.WithDetailPending(context.Background(), title.Key)
+	info, ok := svc.Lookup(ctx, title, file, 5)
+	if fields := pending.Fields(); len(fields) != 0 {
+		t.Fatalf("completed detail still pending: %v", fields)
+	}
+	if !ok || info.Estimated || !info.ExternalProbe || len(info.Streams) != 4 {
 		t.Fatalf("lookup after fetch = %+v, %v", info, ok)
 	}
-	if _, ok := svc.Lookup(episodeTitle(), core.Release{ID: "other", InfoHash: movieHash}, ""); ok {
+	if _, ok := svc.Lookup(context.Background(), title, core.SelectedReleaseFile{InfoHash: movieHash, Path: file.Path, Size: file.Size}, 0); ok {
 		t.Fatal("a torrent RemuxDB doesn't list matched")
 	}
 	if calls.Load() != 1 {
@@ -229,24 +259,30 @@ func TestServiceKeepsFilesWhenARefreshFails(t *testing.T) {
 	svc := New(Options{
 		Config:   func() config.RemuxDB { return config.RemuxDB{Enabled: true, BaseURL: srv.URL} },
 		Client:   srv.Client(),
-		OnUpdate: func() { updated <- struct{}{} },
+		OnUpdate: func(context.Context, []DetailUpdate) { updated <- struct{}{} },
 		Now:      clock,
 	})
 	defer svc.Close()
-	rel := core.Release{ID: "pack", InfoHash: packHash}
+	file := core.SelectedReleaseFile{InfoHash: packHash, Path: "show/show 01 [1080p].mkv", Size: 832971127}
 
-	svc.Lookup(episodeTitle(), rel, "")
+	title := episodeTitle()
+	title.Key = 123
+	svc.Lookup(context.Background(), title, file, 5)
 	<-updated
 	fail.Store(true)
 	mu.Lock()
 	now = now.Add(hitTTL + time.Second)
 	mu.Unlock()
 
-	if _, ok := svc.Lookup(episodeTitle(), rel, ""); !ok {
+	ctx, pending := core.WithDetailPending(context.Background(), title.Key)
+	if _, ok := svc.Lookup(ctx, title, file, 5); !ok {
 		t.Fatal("a stale title stopped answering while it refreshes")
 	}
+	if fields := pending.Fields(); len(fields) != 0 {
+		t.Fatalf("stale detail reported pending: %v", fields)
+	}
 	waitIdle(t, svc)
-	if _, ok := svc.Lookup(episodeTitle(), rel, ""); !ok {
+	if _, ok := svc.Lookup(context.Background(), title, file, 5); !ok {
 		t.Fatal("a failed refresh dropped the files found earlier")
 	}
 }
@@ -267,29 +303,35 @@ func TestServiceCacheCompactionAndBaseURLSwitch(t *testing.T) {
 	svc := New(Options{
 		Config:   func() config.RemuxDB { return config.RemuxDB{Enabled: true, BaseURL: base.Load().(string)} },
 		Client:   second.Client(),
-		OnUpdate: func() { updated <- struct{}{} },
+		OnUpdate: func(context.Context, []DetailUpdate) { updated <- struct{}{} },
 	})
 	defer svc.Close()
 
-	rel := core.Release{ID: "pack", Protocol: core.ProtocolTorrent, InfoHash: packHash}
-	svc.Lookup(episodeTitle(), rel, "")
+	file := core.SelectedReleaseFile{InfoHash: packHash, Path: "show/show 01 [1080p].mkv", Size: 832971127}
+	title := episodeTitle()
+	title.Key = 123
+	svc.Lookup(context.Background(), title, file, 0)
 	waitIdle(t, svc)
-	if _, ok := svc.Lookup(episodeTitle(), rel, ""); ok {
+	ctx, pending := core.WithDetailPending(context.Background(), title.Key)
+	if _, ok := svc.Lookup(ctx, title, file, 0); ok {
 		t.Fatal("empty instance matched")
+	}
+	if fields := pending.Fields(); len(fields) != 0 {
+		t.Fatalf("completed miss still pending: %v", fields)
 	}
 
 	// Switching baseUrl invalidates the cached miss from the first instance.
 	base.Store(second.URL)
-	if _, ok := svc.Lookup(episodeTitle(), rel, ""); ok {
+	if _, ok := svc.Lookup(context.Background(), title, file, 5); ok {
 		t.Fatal("switched baseUrl answered before fetching")
 	}
 	<-updated
-	if _, ok := svc.Lookup(episodeTitle(), rel, ""); !ok {
+	if _, ok := svc.Lookup(context.Background(), title, file, 5); !ok {
 		t.Fatal("switched baseUrl did not load versions from new instance")
 	}
 
 	svc.mu.Lock()
-	e, ok := svc.titles.Peek("tt0213338:1:1")
+	e, ok := svc.titles.Peek(lookupKey{base: second.URL, id: "tt0213338:1:1"})
 	cost := svc.titles.Cost()
 	svc.mu.Unlock()
 	if !ok || len(e.versions) != 1 || len(e.versions[0].Tracks) != 4 || cost <= 0 || cost > maxCacheBytes {

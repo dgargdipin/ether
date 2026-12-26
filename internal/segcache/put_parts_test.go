@@ -163,7 +163,7 @@ func TestPutPartsChargesBothParts(t *testing.T) {
 
 type fixedFilePool struct{ accounted int64 }
 
-func (p *fixedFilePool) WithAllocation(fn func(int64, int64, FileCandidates) error) error {
+func (p *fixedFilePool) WithAllocation(_ context.Context, fn func(int64, int64, FileCandidates) error) error {
 	return fn(p.accounted, 0, nil)
 }
 

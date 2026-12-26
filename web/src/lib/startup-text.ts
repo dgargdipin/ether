@@ -42,6 +42,32 @@ function sentence(s: string): string {
   return s.charAt(0).toLocaleUpperCase() + s.slice(1);
 }
 
+/** What the old process is still waiting for before it can exit. */
+export function stopDetail(status: StartupStatus | null): string {
+  switch (status?.stopWork?.kind) {
+    case "backup":
+      return t("Waiting for the backup to finish");
+    case "catalogue":
+      return t("Finishing library updates");
+    case "clients":
+      return t("Disconnecting apps");
+    case "cluster":
+      return t("Leaving the cluster");
+    case "jobs":
+      return t("Finishing background work");
+    case "live_tv":
+      return t("Stopping live TV");
+    case "plays":
+      return t("Finishing playback");
+    case "plugins":
+      return t("Stopping add-ons");
+    case "services":
+      return t("Stopping services");
+    default:
+      return t("Finishing requests in progress…");
+  }
+}
+
 /** A starting server's phase as a headline and one line of detail. */
 export function phaseText(s: StartupStatus, now = Date.now()): { title: string; detail: string } {
   // A database update is counted (Step of Steps), not named.
@@ -104,6 +130,8 @@ export function phaseText(s: StartupStatus, now = Date.now()): { title: string; 
             ? t("Applying update {step} of {steps}…", { step: s.step, steps: s.steps })
             : t("Applying updates…"),
       };
+    case "rebuilding":
+      return { title: t("Rebuilding indexes"), detail: t("Rebuilding indexes") };
     case "importing":
       return {
         title: t("Importing your data"),
@@ -117,7 +145,7 @@ export function phaseText(s: StartupStatus, now = Date.now()): { title: string; 
     case "starting_services":
       return { title: t("Starting services"), detail: t("Almost ready…") };
     case "stopping":
-      return { title: t("Stopping Ether"), detail: t("Finishing requests in progress…") };
+      return { title: t("Stopping Ether"), detail: stopDetail(s) };
     case "ready":
       return { title: t("Ether is ready"), detail: "" };
     case "failed":
@@ -178,6 +206,20 @@ export function failureText(s: StartupStatus): { title: string; body: string } {
           "Ether couldn't put your original files back automatically. They are safe in the rollbacks folder in Ether's data folder.",
         ),
       };
+    case "restore_unfinished":
+      return {
+        title: t("A restore didn't finish"),
+        body: t(
+          "A restore into this database didn't finish. Restore the backup again, or point Ether at a new, empty database.",
+        ),
+      };
+    case "restore_unfinished_updated":
+      return {
+        title: t("A restore didn't finish"),
+        body: t(
+          "Ether was updated after this restore stopped. Restore the backup into a new, empty database.",
+        ),
+      };
     case "config":
       return {
         title: t("The settings can't be read"),
@@ -193,8 +235,45 @@ export function failureText(s: StartupStatus): { title: string; body: string } {
   }
 }
 
+/** Specific reason a restored backup failed to start on the startup page. */
+export function restoreRestartFailureReason(s: StartupStatus): string {
+  const code: StartupFailureCode = s.failure?.code ?? "unknown";
+  switch (code) {
+    case "database_corrupt":
+      return t("The restored backup's database is damaged and can't be read.");
+    case "migration_failed":
+      return t("This version of Ether couldn't update the restored backup's database.");
+    case "credential_key":
+      return t("The settings key in this backup doesn't match its database.");
+    case "config":
+      return t("The settings file in this backup is damaged or invalid.");
+    case "restore_failed":
+      return t(
+        "Ether couldn't finish restoring or put your original files back automatically. Your original files are safe in the rollbacks folder in Ether's data folder.",
+      );
+    case "restore_unfinished":
+      return t(
+        "A restore into this database didn't finish. Restore the backup again, or point Ether at a new, empty database.",
+      );
+    case "restore_unfinished_updated":
+      return t(
+        "Ether was updated after this restore stopped. Restore the backup into a new, empty database.",
+      );
+    case "database_unreachable":
+      return t("Ether couldn't reach the database server while starting the restored backup.");
+    case "database_rejected":
+      return t("The database server refused the connection while starting the restored backup.");
+    default:
+      return t("The restored backup couldn't start.");
+  }
+}
+
 export function workTitle(task: string): string {
   switch (task) {
+    case "restore_read":
+      return t("Restoring the database");
+    case "restore_components":
+      return t("Finishing the database");
     case "cluster_prepare":
       return t("Preparing the PostgreSQL database…");
     case "cluster_copy":

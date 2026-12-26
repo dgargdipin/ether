@@ -23,6 +23,18 @@ import (
 // ---------------------------------------------------------------------------
 // Estimate
 
+func TestCacheTitleForAudiobookPart(t *testing.T) {
+	part := core.Title{
+		Key: core.PluginKey(3), Type: core.TypeEpisode, Title: "The Abbey",
+		MediaClass: core.MediaClassAudiobook, MediaRole: core.MediaRolePart,
+		ParentTitle: "Northanger Abbey", Season: 1, Episode: 3,
+		MediaCredits: []core.MediaCredit{{Name: "Jane Austen", Role: "author"}},
+	}
+	if got, want := cacheTitle(part), "Jane Austen · Northanger Abbey · Part 3"; got != want {
+		t.Errorf("cacheTitle() = %q, want %q", got, want)
+	}
+}
+
 func TestEstimate(t *testing.T) {
 	q := config.DefaultQuality()
 	p4k, p1080, p720 := q.Profiles[0], q.Profiles[1], q.Profiles[2]
@@ -1157,7 +1169,7 @@ func TestReadFailuresRecoverWithoutPoisoningReleases(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := mkv("A", 100000, 100*time.Second), mkv("B", 100000, 100*time.Second)
-			h := newHarness(t, []*fakeRelease{a, b}, []string{"A", "B"})
+			h := newHarness(t, []*fakeRelease{a, b}, []string{"A", "B"}, withPlaybackDB)
 			ps := h.prepare(owner, movieKey, "reader")
 			a.setFail(5000, 10000, tc.err)
 			srv := directPlayServer(t, h.m, ps.ID)

@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // Cross-surface dedupe. A Movies or TV Shows page (with DedupeHome on, the
@@ -208,14 +210,63 @@ func (a *assembly) countHeld(out []core.HomeRow) {
 	a.homeDeduped = len(keys)
 }
 
+type appPageKeysOnlyKey struct{}
+
+// AppPageKeysOnly reports when the caller uses the rendered row identities
+// solely to deduplicate titles from the library's Recently Added feed.
+func AppPageKeysOnly(ctx context.Context) bool {
+	keysOnly, _ := ctx.Value(appPageKeysOnlyKey{}).(bool)
+	return keysOnly
+}
+
+// PlexMoviesHomeKeysOnly identifies the title lookup for a Movies section's
+// Recently Added overlap. Live guide rows cannot supply movie rating keys.
+func PlexMoviesHomeKeysOnly(ctx context.Context) bool {
+	return AppPageKeysOnly(ctx) && plexMoviesSectionScope(ctx)
+}
+
+func plexMoviesSectionScope(ctx context.Context) bool {
+	scope := frontend.SectionHubScopeFrom(ctx)
+	return scope.Library == core.LibraryMovies && scope.Media == core.TypeMovie
+}
+
+// RecentlyAddedHomeSkip returns the Home titles a library page's Recently
+// Added leaves out. A front end that builds its own bounded feed removes
+// them before taking its limit, as the engine's feed does, so the shelf
+// shows the next additions instead of losing the ones Home already shows.
+func (e *Engine) RecentlyAddedHomeSkip(ctx context.Context, user *core.User, hc core.HubContext, section string) map[core.RatingKey]bool {
+	if user == nil {
+		return nil
+	}
+	ctx = core.WithCatalogViewer(ctx, user)
+	if hc.Now.IsZero() {
+		hc.Now = e.now()
+	}
+	hc.Now = hc.Now.In(e.loc)
+	if section != "" && section != surfHome && !core.PageKey(section).Valid() && !strings.HasPrefix(section, "library:") {
+		section = e.pageSection(section, hc.SectionID)
+	}
+	return e.recentlyAddedHomeKeys(ctx, user, hc, e.planFor(ctx, user.ID, section))
+}
+
 // recentlyAddedHomeKeys finds the Home titles to skip before picking
-// the library's recency window.
+// the library's recency window. A request reads them once: the feed's
+// producer and the page layout both ask.
 func (e *Engine) recentlyAddedHomeKeys(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan) map[core.RatingKey]bool {
 	if pl.key == core.PageHome || !pl.skipHome() || e.opts.AppPageRows == nil {
 		return nil
 	}
 	hc.SectionID = 0
-	home, ok, err := e.opts.AppPageRows(core.WithRowPreviewObserver(ctx, nil), user, core.PageHome, hc, libraryCardWindow)
+	key := fmt.Sprintf("personalize:recently-added-home-keys:%p:%d:%d:%s:%t", e, user.ID, hc.Now.Unix(), hc.Daypart, hc.Weekend)
+	keys, _ := reqmemo.Do(ctx, key, func() (map[core.RatingKey]bool, error) {
+		return e.readRecentlyAddedHomeKeys(ctx, user, hc), nil
+	})
+	return keys
+}
+
+func (e *Engine) readRecentlyAddedHomeKeys(ctx context.Context, user *core.User, hc core.HubContext) map[core.RatingKey]bool {
+	ctx = context.WithValue(core.WithRowPreviewObserver(ctx, nil), appPageKeysOnlyKey{}, true)
+	home, ok, err := e.opts.AppPageRows(ctx, user, core.PageHome, hc, libraryCardWindow)
 	if !ok || err != nil {
 		return nil
 	}

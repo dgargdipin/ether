@@ -41,8 +41,14 @@ func (rule devicePlaybackRule) sourceDirectPlay(info frontend.MediaInfo, caps fr
 	if !opts.DirectPlay {
 		return textDirectPlayDisable, true
 	}
+	videoKbps := v.BitrateKbps
+	if videoKbps <= 0 {
+		videoKbps = info.BitrateKbps
+	}
 	if (caps.MaxBitrateKbps > 0 && info.BitrateKbps > caps.MaxBitrateKbps) ||
-		(caps.ExplicitMaxHeight && caps.MaxHeight > 0 && v.Height > caps.MaxHeight) {
+		(caps.VideoMaxBitrates[v.Codec] > 0 && videoKbps > caps.VideoMaxBitrates[v.Codec]) ||
+		(caps.ExplicitMaxHeight && caps.MaxHeight > 0 && v.Height > caps.MaxHeight) ||
+		(caps.VideoMaxHeights[v.Codec] > 0 && v.Height > caps.VideoMaxHeights[v.Codec]) {
 		return "source exceeds the requested picture or bitrate limit", true
 	}
 	if info.Estimated {
@@ -546,26 +552,131 @@ type profileDecisionError struct {
 
 func (e *profileDecisionError) Error() string { return e.message }
 
+// nativeAppleTVRule adds the enhanced player's formats to the legacy tvOS
+// profile. Request-local profile directives are applied after these defaults.
+func nativeAppleTVRule(rule devicePlaybackRule, p *playRequest, video *frontend.StreamInfo) devicePlaybackRule {
+	c := p.caps
+	if c.SupportsContainer(frontend.ContainerMatroska) {
+		rule.direct = append(slices.Clone(rule.direct), deviceMediaRule{
+			container: frontend.ContainerMatroska,
+			video:     strings.Join(c.VideoCodecs, ","),
+			audio:     strings.Join(c.AudioCodecs, ","),
+			subtitle:  strings.Join(c.SubtitleCodecs, ","),
+		})
+	}
+	if c.SupportsVideo("hevc") && !strings.HasPrefix(strings.ToLower(c.Model), "appletv5,") {
+		if video != nil && video.Codec == "hevc" && len(p.caps.HLSContainers) == 0 {
+			container := frontend.ContainerMatroska
+			if frontend.CanCopyDV81InFMP4HLS(video, c) {
+				container = frontend.ContainerFMP4
+			}
+			p.caps.HLSContainers = []string{container}
+		}
+		rule.output = append(slices.Clone(rule.output), deviceMediaRule{
+			container: frontend.ContainerMatroska,
+			video:     "hevc", audio: "aac,ac3,eac3", protocol: frontend.ProtocolHLS, context: "streaming",
+		})
+	}
+	return rule
+}
+
 func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend.PlaySession, p *playRequest) error {
-	if ps != nil && ps.Info.Video() == nil {
+	if ps == nil || ps.Info.Video() == nil {
 		return nil
 	}
+	video := ps.Info.Video()
+	profile := resolvedPlayerProfile(pr)
 	rule, ok := deviceProfile(pr)
+	nativeAppleTV := (profile == "tvOS" || profile == "Generic" || profile == "") &&
+		strings.EqualFold(pr.Product, "Plex for Apple TV") && p.protocol == frontend.ProtocolHLS
+	if nativeAppleTV {
+		rule, ok = devicePlaybackRules["tvOS"]
+	}
 	if !ok {
 		if !p.opts.DirectPlay && pr.ProfileExtra != "" {
 			applyExtraTranscodeTargetLimits(pr.ProfileExtra, p.protocol, nil, ps.Info, p)
 		}
 		return nil
 	}
+	// The Apple TV version picker requests converted delivery even if the
+	// selected picture can be carried in HLS. Keep Direct Play disabled and
+	// let the normal remux checks enforce the device and requested limits.
+	explicitVersionCopy := nativeAppleTV && !frontend.IsAutoVersionSelector(p.variantRelease) &&
+		!p.opts.DirectPlay && !p.opts.DirectStream &&
+		(video.Codec == "h264" || video.Codec == "hevc") && p.caps.SupportsVideo(video.Codec)
+	if nativeAppleTV {
+		rule = nativeAppleTVRule(rule, p, video)
+		if explicitVersionCopy {
+			p.opts.DirectStream = true
+		}
+		if p.mde && p.opts.DirectPlay && p.opts.DirectStream && slices.ContainsFunc(ParseProfileExtra(pr.ProfileExtra), func(d Directive) bool {
+			a := d.Args
+			target := deviceMediaRule{protocol: a["protocol"], context: a["context"]}
+			return d.Verb == "add-transcode-target" && (a["type"] == "" || a["type"] == "videoProfile") &&
+				target.streamsOver(frontend.ProtocolHLS) && slices.Contains(splitList(a["container"]), frontend.ContainerMatroska)
+		}) {
+			p.opts.PreferHLSCopyContainer = frontend.ContainerMatroska
+		}
+		if len(p.caps.TranscodeVideoCodecs) == 0 {
+			if target := profileTarget(rule, pr, p.protocol); target != nil {
+				p.caps.TranscodeVideoCodecs = splitList(target.video)
+			}
+		}
+	}
+	if profile == "Android" && (clientcaps.AndroidMobile(p.caps) || plexAndroidTVClient(pr)) && p.caps.MaxHeight > 1080 {
+		// The legacy named profile supplies fallback dimensions. Keep all
+		// request-local limits when extending it with the modern decoder profile.
+		rule.limits = slices.DeleteFunc(slices.Clone(rule.limits), func(l deviceLimit) bool {
+			return l.field == "video.width" || l.field == "video.height"
+		})
+	}
+	if profile == "Android" && plexAndroidTVClient(pr) && p.protocol == frontend.ProtocolHLS &&
+		(p.directPlayFallback || p.opts.ForceAudioEncode) {
+		// The implicit Android HLS target describes older phones. Use the
+		// TV decoder capabilities for this retry when the app gives no HLS
+		// codec list, leaving explicit target declarations in charge.
+		video := streamingVideoTarget(pr.ProfileExtra, p.protocol)
+		audio := streamingAudioTarget(pr.ProfileExtra, p.protocol)
+		rule.output = slices.Clone(rule.output)
+		for i, target := range rule.output {
+			if !target.streamsOver(p.protocol) {
+				continue
+			}
+			if len(video) == 0 && len(p.caps.VideoCodecs) > 0 {
+				rule.output[i].video = strings.Join(p.caps.VideoCodecs, ",")
+			}
+			if len(audio) == 0 && len(p.caps.TranscodeAudioCodecs) == 0 {
+				for _, codec := range []string{"ac3", "eac3"} {
+					if p.caps.SupportsAudio(codec) {
+						rule.output[i].audio = mergeProfileList(rule.output[i].audio, codec)
+					}
+				}
+			}
+		}
+	}
 	if p.mde {
 		if p.opts.DirectPlay {
+			audio := selectedAudioStream(ps.Info, frontend.Decision{AudioStream: p.opts.AudioStream})
+			if nativeAppleTV && !p.caps.ConvertSurroundAudio && len(p.caps.AudioCodecs) > 0 &&
+				!p.caps.SupportsAudio("dts") && pr.ClientCapabilities == "" && pr.ProfileExtra == "" &&
+				appleTVHEVCStereoDTS(ps.Info, audio) {
+				// PMS accepts the original MKV with stereo DTS. Keep the
+				// existing audio target for any segmented fallback.
+				if len(p.caps.TranscodeAudioCodecs) == 0 {
+					p.caps.TranscodeAudioCodecs = slices.Clone(p.caps.AudioCodecs)
+				}
+				p.caps.AudioCodecs = addUnique(p.caps.AudioCodecs, "dts")
+			}
+			if p.opts.ForceAudioEncode {
+				applyExtraTranscodeTargetLimits(pr.ProfileExtra, p.protocol, profileTarget(rule, pr, p.protocol), ps.Info, p)
+			}
 			return nil
 		}
 		target := profileTarget(rule, pr, p.protocol)
 		if s.dv5CannotConvert(ps.Info, target) {
 			return &profileDecisionError{direct: textDirectPlayDisable, code: 2003, message: "File is unplayable. DoVi (Profile 5) color space is not supported."}
 		}
-		if resolvedPlayerProfile(pr) != "Generic" {
+		if profile != "Generic" || nativeAppleTV {
 			// Profile-extra codec directives append to the named player's
 			// built-in target; they are not a complete replacement for it.
 			// Keep that merged output contract for MDE too. In particular,
@@ -573,7 +684,7 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 			// Roku-7.x supplies the baseline H.264 target. Treating the raw
 			// append as the whole target makes an H.264 source transcode
 			// instead of being copied.
-			if target != nil && target.video != "" {
+			if target != nil && target.video != "" && (!nativeAppleTV || len(p.caps.TranscodeVideoCodecs) == 0) {
 				p.caps.TranscodeVideoCodecs = splitList(target.video)
 			}
 			applyExtraTranscodeTargetLimits(pr.ProfileExtra, p.protocol, target, ps.Info, p)
@@ -587,15 +698,8 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 			return nil
 		}
 	}
-	if resolvedPlayerProfile(pr) == "Android" && clientcaps.AndroidMobile(p.caps) && p.caps.MaxHeight > 1080 {
-		// The legacy named profile supplies fallback dimensions. Keep all
-		// request-local limits when extending it with the modern decoder profile.
-		rule.limits = slices.DeleteFunc(slices.Clone(rule.limits), func(l deviceLimit) bool {
-			return l.field == "video.width" || l.field == "video.height"
-		})
-	}
 	rule = extendDeviceProfile(rule, pr.ProfileExtra)
-	if name := resolvedPlayerProfile(pr); (name == "Generic" || name == "Android") &&
+	if (profile == "Generic" || profile == "Android") &&
 		plexAndroidTVClient(pr) && p.caps.SupportsAudio("truehd") && androidTVTrueHDFileDecoder(pr) {
 		// Legacy Android describes an AAC-only MP4 player. Modern Android TV
 		// can read a Matroska file with declared TrueHD passthrough, even
@@ -699,7 +803,11 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 	}
 	// Output order is significant; the first declared codec is the preferred
 	// target, independently of direct-play codec compatibility.
-	if target.video != "" {
+	if nativeAppleTV && len(p.caps.TranscodeVideoCodecs) > 0 {
+		if !explicitVersionCopy {
+			p.caps.VideoCodecs = slices.Clone(p.caps.TranscodeVideoCodecs)
+		}
+	} else if target.video != "" {
 		p.caps.VideoCodecs = splitList(target.video)
 		if profileContains(target.video, "*") {
 			if v := ps.Info.Video(); v != nil {
@@ -816,6 +924,68 @@ func applyMDEAudioTarget(rule devicePlaybackRule, target *deviceMediaRule, p *pl
 	p.caps.TranscodeAudioCodecs = kept
 }
 
+func profileListHasWildcard(list string) bool {
+	for _, item := range strings.Split(list, ",") {
+		if strings.TrimSpace(item) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func codecListContains(list, codec string) bool {
+	want := normalizeCodec(strings.TrimSpace(codec))
+	if want == "" {
+		return false
+	}
+	if want == "*" {
+		return profileListHasWildcard(list)
+	}
+	if profileListHasWildcard(list) {
+		return true
+	}
+	return slices.Contains(splitList(list), want)
+}
+
+func codecListMatchesTarget(codecs, targetVideo string) bool {
+	if profileListHasWildcard(codecs) {
+		return true
+	}
+	limited := splitList(codecs)
+	if len(limited) == 0 {
+		return false
+	}
+	if profileListHasWildcard(targetVideo) {
+		return true
+	}
+	for _, codec := range limited {
+		if codecListContains(targetVideo, codec) {
+			return true
+		}
+	}
+	return false
+}
+
+func limitCoversAllTargetCodecs(codecs, targetVideo string) bool {
+	if profileListHasWildcard(codecs) {
+		return true
+	}
+	if profileListHasWildcard(targetVideo) {
+		return false
+	}
+	target := splitList(targetVideo)
+	if len(target) == 0 {
+		return false
+	}
+	limited := splitList(codecs)
+	for _, codec := range target {
+		if !slices.Contains(limited, codec) {
+			return false
+		}
+	}
+	return true
+}
+
 func applyDeviceTargetLimits(rule devicePlaybackRule, target *deviceMediaRule, info frontend.MediaInfo, p *playRequest) {
 	for _, l := range rule.limits {
 		n, err := strconv.Atoi(l.value)
@@ -824,63 +994,122 @@ func applyDeviceTargetLimits(rule devicePlaybackRule, target *deviceMediaRule, i
 		}
 		if l.scope == "audio" {
 			for _, codec := range strings.Split(l.codec, ",") {
-				if codec != "*" && !profileContains(target.audio, codec) {
+				if strings.TrimSpace(codec) != "*" && !codecListContains(target.audio, codec) {
 					continue
 				}
 				p.caps.AudioLimits = append(p.caps.AudioLimits, frontend.AudioLimit{Codec: normalizeCodec(codec), Name: l.field, Type: "upperBound", Value: n})
 			}
 			continue
 		}
-		if l.scope != "video" {
+		if l.scope != "video" || !codecListMatchesTarget(l.codec, target.video) {
 			continue
 		}
-		matches := l.codec == "*"
-		for _, codec := range strings.Split(l.codec, ",") {
-			matches = matches || profileContains(target.video, codec)
-		}
-		if !matches {
-			continue
-		}
-		height := 0
+		source := fmt.Sprintf("device profile target limit (%s=%s)", l.field, l.value)
 		switch l.field {
 		case "video.height":
-			height = n
+			limitTargetHeight(&p.caps, l.codec, target.video, n, false, source)
 		case "video.width":
 			if v := info.Video(); v != nil && v.Width > 0 {
-				height = v.Height * n / v.Width
+				limitTargetHeight(&p.caps, l.codec, target.video, v.Height*n/v.Width, false, source)
 			}
 		case "video.level":
-			if profileContains(l.codec, "h264") && profileContains(target.video, "h264") {
-				if p.caps.VideoLevels == nil {
-					p.caps.VideoLevels = map[string]int{}
-				}
-				if old := p.caps.VideoLevels["h264"]; old == 0 || n < old {
-					p.caps.VideoLevels["h264"] = n
-				}
-				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
-					targetCodecs := splitList(target.video)
-					if l.codec == "*" || (len(targetCodecs) == 1 && targetCodecs[0] == "h264") {
-						height = h
-					} else {
-						if p.caps.VideoMaxHeights == nil {
-							p.caps.VideoMaxHeights = map[string]int{}
-						}
-						if old := p.caps.VideoMaxHeights["h264"]; old == 0 || h < old {
-							p.caps.VideoMaxHeights["h264"] = h
-						}
-					}
-				}
-			}
+			limitTargetLevel(&p.caps, l.codec, target.video, n, false, source)
 		case "video.bitrate":
-			if p.caps.MaxBitrateKbps == 0 || n < p.caps.MaxBitrateKbps {
-				p.caps.MaxBitrateKbps = n
-				p.opts.MaxBitrateKbps = n
+			limitTargetBitrate(&p.caps, &p.opts, l.codec, target.video, n, false)
+		}
+	}
+}
+
+// limitTargetHeight applies a target's height bound to the codecs it names. A
+// bound on H.264 says nothing about HEVC or AV1 sent to the same target, so it
+// caps the whole picture only when it covers every codec the target carries.
+// decoderOnly keeps non-wildcard bounds on their named codecs.
+func limitTargetHeight(caps *frontend.ClientCaps, codecs, targetVideo string, height int, decoderOnly bool, source string) {
+	if height <= 0 {
+		return
+	}
+	if profileListHasWildcard(codecs) || (!decoderOnly && limitCoversAllTargetCodecs(codecs, targetVideo)) {
+		if caps.MaxHeight == 0 || height < caps.MaxHeight {
+			caps.MaxHeight = height
+			caps.ExplicitMaxHeight = true
+			caps.MaxHeightSource = source
+		}
+		return
+	}
+	for _, codec := range splitList(codecs) {
+		if !codecListContains(targetVideo, codec) {
+			continue
+		}
+		if caps.VideoMaxHeights == nil {
+			caps.VideoMaxHeights = map[string]int{}
+		}
+		if old := caps.VideoMaxHeights[codec]; old == 0 || height < old {
+			caps.VideoMaxHeights[codec] = height
+		}
+	}
+}
+
+// limitTargetLevel records codec-scoped video.level upper bounds and derives
+// each matched codec's height limit without letting a wildcard H.264 level
+// scale cap HEVC or AV1 pictures.
+func limitTargetLevel(caps *frontend.ClientCaps, codecs, targetVideo string, level int, decoderOnly bool, source string) {
+	if level <= 0 {
+		return
+	}
+	var matched []string
+	if profileListHasWildcard(codecs) {
+		if codecListContains(targetVideo, "h264") {
+			matched = []string{"h264"}
+		}
+	} else {
+		for _, codec := range splitList(codecs) {
+			if codecListContains(targetVideo, codec) {
+				matched = append(matched, codec)
 			}
 		}
-		if height > 0 && (p.caps.MaxHeight == 0 || height < p.caps.MaxHeight) {
-			p.caps.MaxHeight = height
-			p.caps.ExplicitMaxHeight = true
-			p.caps.MaxHeightSource = fmt.Sprintf("device profile target limit (%s=%s)", l.field, l.value)
+	}
+	for _, codec := range matched {
+		n := level
+		if clientcaps.AndroidMobile(*caps) {
+			n = androidDecoderLevel(codec, n)
+		}
+		if caps.VideoLevels == nil {
+			caps.VideoLevels = map[string]int{}
+		}
+		if old := caps.VideoLevels[codec]; old == 0 || n < old {
+			caps.VideoLevels[codec] = n
+		}
+		if h := clientcaps.DecoderLevelHeight(codec, n); h > 0 {
+			limitTargetHeight(caps, codec, targetVideo, h, decoderOnly, source)
+		}
+	}
+}
+
+// limitTargetBitrate applies a target's video.bitrate bound globally only when
+// it covers every codec the target carries; otherwise it scopes the cap to the
+// named codecs so split H.264/HEVC ceilings do not cap one another.
+func limitTargetBitrate(caps *frontend.ClientCaps, opts *frontend.DecideOptions, codecs, targetVideo string, kbps int, decoderOnly bool) {
+	if kbps <= 0 {
+		return
+	}
+	if profileListHasWildcard(codecs) || (!decoderOnly && limitCoversAllTargetCodecs(codecs, targetVideo)) {
+		if caps.MaxBitrateKbps == 0 || kbps < caps.MaxBitrateKbps {
+			caps.MaxBitrateKbps = kbps
+		}
+		if opts != nil && (opts.MaxBitrateKbps == 0 || kbps < opts.MaxBitrateKbps) {
+			opts.MaxBitrateKbps = kbps
+		}
+		return
+	}
+	for _, codec := range splitList(codecs) {
+		if !codecListContains(targetVideo, codec) {
+			continue
+		}
+		if caps.VideoMaxBitrates == nil {
+			caps.VideoMaxBitrates = map[string]int{}
+		}
+		if old := caps.VideoMaxBitrates[codec]; old == 0 || kbps < old {
+			caps.VideoMaxBitrates[codec] = kbps
 		}
 	}
 }
@@ -894,6 +1123,8 @@ func applyExtraTranscodeTargetLimits(extra, protocol string, target *deviceMedia
 	} else if len(p.caps.TranscodeVideoCodecs) > 0 {
 		targetVideo = strings.Join(p.caps.TranscodeVideoCodecs, ",")
 	}
+	// Android TV and Apple TV name a decoder here even when it is the target's only codec.
+	decoderOnly := plexAndroidTVProduct(p.caps.Product) || strings.EqualFold(p.caps.Product, "Plex for Apple TV")
 	for _, d := range ParseProfileExtra(extra) {
 		if d.Verb != "add-limitation" {
 			continue
@@ -917,55 +1148,23 @@ func applyExtraTranscodeTargetLimits(extra, protocol string, target *deviceMedia
 		if sn == "" {
 			sn = "*"
 		}
-		matches := sn == "*"
-		for _, codec := range strings.Split(sn, ",") {
-			matches = matches || profileContains(targetVideo, normalizeCodec(codec))
-		}
-		if !matches {
+		if !codecListMatchesTarget(sn, targetVideo) {
 			continue
 		}
-		height := 0
+		source := formatLimitationSource(a["scope"], a["scopeName"], a["name"], limitationValue(a))
 		switch a["name"] {
 		case "video.height":
-			height = n
+			limitTargetHeight(&p.caps, sn, targetVideo, n, decoderOnly, source)
 		case "video.width":
+			height := widthBoundHeight(n)
 			if v := info.Video(); v != nil && v.Width > 0 {
 				height = v.Height * n / v.Width
-			} else {
-				height = widthBoundHeight(n)
 			}
+			limitTargetHeight(&p.caps, sn, targetVideo, height, decoderOnly, source)
 		case "video.level":
-			if sn == "*" || profileContains(sn, "h264") {
-				if p.caps.VideoLevels == nil {
-					p.caps.VideoLevels = map[string]int{}
-				}
-				if old := p.caps.VideoLevels["h264"]; old == 0 || n < old {
-					p.caps.VideoLevels["h264"] = n
-				}
-				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
-					targetCodecs := splitList(targetVideo)
-					if sn == "*" || (len(targetCodecs) == 1 && targetCodecs[0] == "h264") {
-						height = h
-					} else {
-						if p.caps.VideoMaxHeights == nil {
-							p.caps.VideoMaxHeights = map[string]int{}
-						}
-						if old := p.caps.VideoMaxHeights["h264"]; old == 0 || h < old {
-							p.caps.VideoMaxHeights["h264"] = h
-						}
-					}
-				}
-			}
+			limitTargetLevel(&p.caps, sn, targetVideo, n, decoderOnly, source)
 		case "video.bitrate":
-			if p.caps.MaxBitrateKbps == 0 || n < p.caps.MaxBitrateKbps {
-				p.caps.MaxBitrateKbps = n
-				p.opts.MaxBitrateKbps = n
-			}
-		}
-		if height > 0 && (p.caps.MaxHeight == 0 || height < p.caps.MaxHeight) {
-			p.caps.MaxHeight = height
-			p.caps.ExplicitMaxHeight = true
-			p.caps.MaxHeightSource = formatLimitationSource(a["scope"], a["scopeName"], a["name"], limitationValue(a))
+			limitTargetBitrate(&p.caps, &p.opts, sn, targetVideo, n, decoderOnly)
 		}
 	}
 }

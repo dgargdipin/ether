@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 const (
@@ -856,7 +858,7 @@ func (b *liveHLSBuffer) serveInit(w http.ResponseWriter, r *http.Request, name s
 		http.NotFound(w, r)
 		return
 	}
-	writeBinary(w, r, "video/mp4", "private, max-age=60", data)
+	writeBinary(w, r, "video/mp4", "private, max-age=60", data, false)
 }
 
 func (b *liveHLSBuffer) serveCurrentInit(w http.ResponseWriter, r *http.Request) {
@@ -867,7 +869,7 @@ func (b *liveHLSBuffer) serveCurrentInit(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
-	writeBinary(w, r, "video/mp4", "no-store", data)
+	writeBinary(w, r, "video/mp4", "no-store", data, false)
 }
 
 func (b *liveHLSBuffer) serveSegment(w http.ResponseWriter, r *http.Request, name string) {
@@ -890,7 +892,7 @@ func (b *liveHLSBuffer) serveSegment(w http.ResponseWriter, r *http.Request, nam
 		http.NotFound(w, r)
 		return
 	}
-	writeBinary(w, r, "video/iso.segment", "private, max-age=60", data)
+	writeBinary(w, r, "video/iso.segment", "private, max-age=60", data, false)
 }
 
 func (b *liveHLSBuffer) servePart(w http.ResponseWriter, r *http.Request, name string) {
@@ -943,10 +945,11 @@ func (b *liveHLSBuffer) servePart(w http.ResponseWriter, r *http.Request, name s
 		http.NotFound(w, r)
 		return
 	}
-	writeBinary(w, r, "video/iso.segment", "private, max-age=60", data)
+	writeBinary(w, r, "video/iso.segment", "private, max-age=60", data, isFuture)
 }
 
-func writeBinary(w http.ResponseWriter, r *http.Request, contentType, cacheControl string, data []byte) {
+func writeBinary(w http.ResponseWriter, r *http.Request, contentType, cacheControl string, data []byte, paced bool) {
+	core.SetMediaPaced(w, paced)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))

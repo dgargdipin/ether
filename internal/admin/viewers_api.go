@@ -186,19 +186,7 @@ func (h *Handler) viewerByID(w http.ResponseWriter, r *http.Request) (*ViewerRec
 		writeError(w, http.StatusBadRequest, "bad_id", "viewer id must be a number")
 		return nil, false
 	}
-	users, err := h.storedViewers(r.Context())
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "users_failed", err.Error())
-		return nil, false
-	}
-	for i := range users {
-		if users[i].ID == id {
-			u := users[i]
-			return &u, true
-		}
-	}
-	writeError(w, http.StatusNotFound, "not_found", "no such viewer")
-	return nil, false
+	return h.recordByID(w, r, id)
 }
 
 func (h *Handler) handleViewers(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +238,12 @@ func (h *Handler) handleViewer(w http.ResponseWriter, r *http.Request) {
 		rv = append(rv, recentViewing{Title: homeCard(a.Title), At: a.At.UTC(), Completed: a.Completed, Progress: a.Progress})
 	}
 	var pinSet *bool
+	var defaultSkin *string
+	if h.profileConsoleOwner(r) && u.Origin != "dlna_guest" {
+		if _, ok := h.deps.Users.(viewerSkinSettings); ok {
+			defaultSkin = &u.DefaultVelaSkinID
+		}
+	}
 	if h.profileConsoleOwner(r) && h.deps.IdentityGrants != nil && u.Origin != "dlna_guest" {
 		if set, err := h.deps.IdentityGrants.ProfilePINSet(r.Context(), u.ID); err == nil {
 			pinSet = &set
@@ -259,7 +253,8 @@ func (h *Handler) handleViewer(w http.ResponseWriter, r *http.Request) {
 		viewer
 		Recent             []recentViewing `json:"recent"`
 		ProfilePINRequired *bool           `json:"profilePinRequired,omitempty"`
-	}{h.viewerSummary(*u, stats[u.ID]), rv, pinSet})
+		DefaultVelaSkinID  *string         `json:"defaultVelaSkinId,omitempty"`
+	}{h.viewerSummary(*u, stats[u.ID]), rv, pinSet, defaultSkin})
 }
 
 type viewerRecommendationLanguages interface {
@@ -380,6 +375,7 @@ type homeTitleCard struct {
 	Summary        string   `json:"summary,omitempty"`
 	Poster         string   `json:"poster,omitempty"`
 	Backdrop       string   `json:"backdrop,omitempty"`
+	NetworkTile    bool     `json:"networkTile,omitempty"`
 	Rating         float64  `json:"rating,omitempty"`
 	ContentRating  string   `json:"contentRating,omitempty"`
 	RuntimeMinutes int      `json:"runtimeMinutes,omitempty"`

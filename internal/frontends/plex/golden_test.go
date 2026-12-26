@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -65,6 +66,29 @@ func (f *fixture) getWarm(t *testing.T, target string, hdr ...string) *httptest.
 	f.get(t, target, hdr...)
 	f.srv.waitBackground()
 	return f.get(t, target, hdr...)
+}
+
+// loadBackdrops is a client focusing each title: it loads the title's
+// backdrop (/library/metadata/{key}/art), the use that computes its
+// UltraBlur colours, and waits for that work. A listing alone computes none,
+// so tests whose listings carry colours load the backdrops first. With no
+// keys it loads every movie's and show's backdrop in the fixture catalogue.
+func (f *fixture) loadBackdrops(t *testing.T, keys ...core.RatingKey) {
+	t.Helper()
+	if len(keys) == 0 {
+		for key, title := range f.catalog.titles {
+			if (title.Type == core.TypeMovie || title.Type == core.TypeShow) && title.BackdropPath != "" {
+				keys = append(keys, key)
+			}
+		}
+		slices.Sort(keys)
+	}
+	for _, key := range keys {
+		if rec := f.get(t, "/library/metadata/"+key.String()+"/art"); rec.Code != http.StatusOK {
+			t.Fatalf("backdrop of %s: status %d", key, rec.Code)
+		}
+	}
+	f.srv.waitBackground()
 }
 
 var jsonAccept = []string{"Accept", "application/json"}
@@ -131,6 +155,8 @@ func TestGolden(t *testing.T) {
 	defer f.srv.Close()
 	f.state.set(ownerUser.ID, ws(bbE1.Key, 600_000, 0))
 	f.state.set(ownerUser.ID, ws(alien.Key, 0, 2))
+	// The listings carry the colours of titles a client has focused.
+	f.loadBackdrops(t)
 
 	appleTV := []string{"X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS", "X-Plex-Client-Identifier", "atv-1"}
 	cases := []struct {

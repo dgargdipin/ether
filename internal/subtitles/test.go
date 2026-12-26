@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
@@ -20,17 +21,17 @@ import (
 // it logs in (which also validates the API key); otherwise it makes one
 // API-key-only request.
 func Test(ctx context.Context, cfg config.OpenSubtitles) error {
-	return test(ctx, &http.Client{Timeout: 10 * time.Second}, defaultBaseURL, cfg)
+	return test(ctx, egress.Client(egress.CapMetadata, 10*time.Second), defaultBaseURL, cfg)
 }
 
 // TestSubDL validates the owner's SubDL API key with one search request.
 func TestSubDL(ctx context.Context, cfg config.SubDL) error {
-	return testSubDL(ctx, &http.Client{Timeout: 10 * time.Second}, subdlBaseURL, cfg)
+	return testSubDL(ctx, egress.Client(egress.CapMetadata, 10*time.Second), subdlBaseURL, cfg)
 }
 
 // TestSubSource validates the owner's SubSource API key with one search request.
 func TestSubSource(ctx context.Context, cfg config.SubSource) error {
-	return testSubSource(ctx, &http.Client{Timeout: 10 * time.Second}, subsourceBaseURL, cfg)
+	return testSubSource(ctx, egress.Client(egress.CapMetadata, 10*time.Second), subsourceBaseURL, cfg)
 }
 
 func testSubSource(ctx context.Context, hc *http.Client, base string, cfg config.SubSource) error {

@@ -55,47 +55,6 @@ var catalogHDRBands = []catalogBandSpec{
 	{id: "sdr", name: "SDR", sqlCond: "ev.height > 0 AND ev.hdr = 0 AND ev.dv = 0"},
 }
 
-// ParseCatalogRatingBand maps a canonical rating band ID onto (min, max, maxExclusive).
-func ParseCatalogRatingBand(id string) (minR, maxR float64, maxExclusive, ok bool) {
-	id = strings.ToLower(strings.TrimSpace(id))
-	for _, b := range catalogRatingBands {
-		if b.id == id {
-			return b.minFloat, b.maxFloat, b.maxExcl, true
-		}
-	}
-	return 0, 0, false, false
-}
-
-// ParseCatalogRuntimeBand maps a canonical runtime band ID onto (minSec, maxSec).
-func ParseCatalogRuntimeBand(id string) (minSec, maxSec int64, ok bool) {
-	id = strings.ToLower(strings.TrimSpace(id))
-	for _, b := range catalogRuntimeBands {
-		if b.id == id {
-			return b.minSec, b.maxSec, true
-		}
-	}
-	return 0, 0, false
-}
-
-// ParseCatalogAddedMonth parses a canonical "YYYY-MM" bucket ID into inclusive UTC Unix bounds.
-func ParseCatalogAddedMonth(id string) (fromTS, toTS int64, ok bool) {
-	id = strings.TrimSpace(id)
-	if len(id) != 7 || id[4] != '-' {
-		return 0, 0, false
-	}
-	t, err := time.Parse("2006-01", id)
-	if err != nil {
-		return 0, 0, false
-	}
-	y, m, _ := t.UTC().Date()
-	if y < 1970 || y > 9999 {
-		return 0, 0, false
-	}
-	start := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC)
-	end := start.AddDate(0, 1, 0).Add(-time.Second)
-	return start.Unix(), end.Unix(), true
-}
-
 var catalogLanguageLabels = map[string]string{
 	"af":    "Afrikaans",
 	"am":    "Amharic",
@@ -200,7 +159,7 @@ func catalogLanguageDisplayName(code string) string {
 // entry, using precomputed tallies or bounded index lookups so large libraries
 // never scan catalog_titles.
 func (c *Catalog) HasStudioData(ctx context.Context, f core.Filter) bool {
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return false
 	}

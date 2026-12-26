@@ -2,11 +2,8 @@ package ig
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
-
-	"github.com/braedonsaunders/ether/internal/disc"
 )
 
 // IsIGPID reports whether pid is in the Blu-ray IG range 0x1400-0x141F.
@@ -167,36 +164,7 @@ func decodeTimestamp(b []byte) int64 {
 		int64(b[3])<<7 | int64(b[4]>>1&0x7F)
 }
 
-// LoadClip opens path (e.g. "BDMV/STREAM/00001.m2ts") from a disc Source and
-// demuxes its IG stream. pid 0 means any 0x14xx PID.
-func LoadClip(ctx context.Context, src disc.Source, path string, pid uint16) (*Stream, error) {
-	f, err := src.Open(ctx, path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	if pid != 0 {
-		return DemuxPID(f, pid)
-	}
-	return Demux(f)
-}
-
 // ClipPath formats a Blu-ray clip name: ClipPath("00001") = BDMV/STREAM/00001.m2ts.
 func ClipPath(clipID string) string { return "BDMV/STREAM/" + clipID + ".m2ts" }
 
 const SoundBDMVPath = "BDMV/AUXDATA/sound.bdmv"
-
-// LoadSounds reads BDMV/AUXDATA/sound.bdmv from src; returns (nil,nil) if absent
-// is not distinguishable here — callers check err for fs.ErrNotExist.
-func LoadSounds(ctx context.Context, src disc.Source) (*SoundData, error) {
-	f, err := src.Open(ctx, SoundBDMVPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, err
-	}
-	return ParseSoundBDMV(data)
-}

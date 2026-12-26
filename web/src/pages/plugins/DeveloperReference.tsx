@@ -1,5 +1,5 @@
 import { copyText } from "../../components/CopyButton";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 import { useUrlSearchDraft } from "../../lib/useUrlSearchDraft";
 import {
   useEffect,
@@ -11,14 +11,16 @@ import {
   type ReactNode,
   createElement,
 } from "react";
-import { Link, useParams, useSearchParams, useLocation } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams, useLocation } from "react-router-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Button, buttonVariants } from "@braedonsaunders/appkit-ui";
+import { Button, Popover, buttonVariants, cn } from "@braedonsaunders/appkit-ui";
+import { BookOpen, ChevronDown, Download, MoreHorizontal, Puzzle } from "lucide-react";
 import { DomainPage } from "../../components/layout";
 import { t } from "../../i18n";
 import { usePageTitle } from "../../lib/document-title";
-import OwnerApiReference, { DownloadOpenAPIFile, useOwnerApiSpec } from "./OwnerApiReference";
+import { MenuItem } from "./MenuItem";
+import OwnerApiReference, { downloadSpec, useOwnerApiSpec } from "./OwnerApiReference";
 import reference from "./developer-reference.json";
 import guides from "./reference-guides.json";
 import "./reference.css";
@@ -219,9 +221,12 @@ function revealActiveTopic(nav: HTMLElement | null) {
 }
 
 export default function DeveloperReference() {
+  const isPhone = useMediaQuery("(max-width: 767px)");
+  const navigate = useNavigate();
   const location = useLocation();
   const { topic = "getting-started" } = useParams();
   const ownerAPI = topic === "owner-api";
+  const [actionsOpen, setActionsOpen] = useState(false);
   const spec = useOwnerApiSpec(ownerAPI);
   const [params, setParams] = useSearchParams();
   const [query, setQuery] = useUrlSearchDraft(
@@ -229,6 +234,7 @@ export default function DeveloperReference() {
     (value, options) => setParams(value ? { q: value } : {}, options),
     150,
   );
+  const [topicsOpen, setTopicsOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const topics = useRef<HTMLElement>(null);
   const article = useRef<HTMLElement>(null);
@@ -324,16 +330,70 @@ export default function DeveloperReference() {
       actions={
         <>
           <AssistantCopy />
-          <Link
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-            to="/plugins/installed"
+          <Popover
+            open={actionsOpen}
+            onOpenChange={setActionsOpen}
+            align="end"
+            className="w-56 p-1"
+            trigger={
+              <Button
+                variant="ghost"
+                size="sm"
+                className="max-md:size-10"
+                aria-label={t("More actions")}
+                aria-haspopup="menu"
+                aria-expanded={actionsOpen}
+                onClick={() => setActionsOpen((open) => !open)}
+              >
+                <MoreHorizontal size={16} />
+              </Button>
+            }
           >
-            {t("Plugins")}
-          </Link>
+            <div role="menu" aria-label={t("More actions")}>
+              {ownerAPI ? (
+                <MenuItem
+                  icon={<Download size={14} />}
+                  label={t("Download OpenAPI file")}
+                  disabled={!spec.data}
+                  onClick={() => {
+                    if (spec.data) downloadSpec(spec.data);
+                    setActionsOpen(false);
+                  }}
+                />
+              ) : (
+                <MenuItem
+                  icon={<BookOpen size={14} />}
+                  label={t("Owner API docs")}
+                  onClick={() => {
+                    setActionsOpen(false);
+                    void navigate("/plugins/reference/owner-api");
+                  }}
+                />
+              )}
+              {isPhone ? (
+                <MenuItem
+                  icon={<Puzzle size={14} />}
+                  label={t("Plugins")}
+                  onClick={() => {
+                    setActionsOpen(false);
+                    void navigate("/plugins/installed");
+                  }}
+                />
+              ) : null}
+            </div>
+          </Popover>
+          {!isPhone ? (
+            <Link
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+              to="/plugins/installed"
+            >
+              {t("Plugins")}
+            </Link>
+          ) : null}
         </>
       }
     >
-      <div className="flex shrink-0 items-center justify-between gap-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <input
           ref={input}
           type="search"
@@ -344,13 +404,35 @@ export default function DeveloperReference() {
           placeholder={t("Search API reference")}
           className="h-9 w-full min-w-0 max-w-md rounded-md border border-border bg-surface px-3 text-sm"
         />
-        {ownerAPI ? <DownloadOpenAPIFile spec={spec.data} /> : null}
       </div>
-      <div className="grid flex-1 gap-6 lg:min-h-0 lg:grid-cols-[15rem_minmax(0,1fr)]">
+      <div className="grid flex-1 gap-4 lg:min-h-0 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-6">
+        <div className="lg:hidden">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-expanded={topicsOpen}
+            onClick={() => setTopicsOpen((open) => !open)}
+            className="w-full justify-between"
+          >
+            <span className="min-w-0 truncate">
+              {t("Topics")}
+              {ownerAPI || guide ? ` · ${ownerAPI ? t("Owner API docs") : guide?.title}` : ""}
+            </span>
+            <ChevronDown
+              size={15}
+              aria-hidden
+              className={cn("shrink-0 transition-transform", topicsOpen && "rotate-180")}
+            />
+          </Button>
+        </div>
         <nav
           ref={topics}
           aria-label={t("Topics")}
-          className="max-h-[40dvh] space-y-4 overflow-y-auto scroll-py-2 pb-16 pr-2 lg:max-h-none"
+          className={cn(
+            "space-y-4 scroll-py-2 lg:block lg:overflow-y-auto lg:border-0 lg:bg-transparent lg:p-0 lg:pb-16 lg:pr-2",
+            topicsOpen ? "block rounded-xl border border-border bg-surface p-3" : "hidden",
+          )}
         >
           {[...new Set(guides.map((g) => g.group))].map((group) => (
             <div key={group}>
@@ -361,8 +443,9 @@ export default function DeveloperReference() {
                   <Link
                     key={g.id}
                     to={`/plugins/reference/${g.id}`}
+                    onClick={() => setTopicsOpen(false)}
                     aria-current={topic === g.id ? "page" : undefined}
-                    className={`block rounded-md px-3 py-1.5 text-sm hover:bg-surface ${topic === g.id ? "bg-surface font-semibold text-accent" : "text-fg-muted"}`}
+                    className={`block rounded-md px-3 py-1.5 text-sm hover:bg-surface max-lg:py-2.5 ${topic === g.id ? "bg-surface font-semibold text-accent" : "text-fg-muted"}`}
                   >
                     {g.title}
                   </Link>
@@ -370,8 +453,9 @@ export default function DeveloperReference() {
               {group === "SDKs & examples" ? (
                 <Link
                   to="/plugins/reference/owner-api"
+                  onClick={() => setTopicsOpen(false)}
                   aria-current={ownerAPI ? "page" : undefined}
-                  className={`block rounded-md px-3 py-1.5 text-sm hover:bg-surface ${ownerAPI ? "bg-surface font-semibold text-accent" : "text-fg-muted"}`}
+                  className={`block rounded-md px-3 py-1.5 text-sm hover:bg-surface max-lg:py-2.5 ${ownerAPI ? "bg-surface font-semibold text-accent" : "text-fg-muted"}`}
                 >
                   {t("Owner API docs")}
                 </Link>

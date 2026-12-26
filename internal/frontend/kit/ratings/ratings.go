@@ -11,6 +11,7 @@ type Badge struct {
 	Source string  `json:"source"`
 	Value  float64 `json:"value"`
 	Scale  float64 `json:"scale"`
+	Mark   string  `json:"mark,omitempty"`
 	Votes  int64   `json:"votes,omitempty"`
 	// State preserves an explicit provider classification that cannot be
 	// derived from the score. Today MDBList uses it for Certified Fresh.

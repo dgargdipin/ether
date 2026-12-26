@@ -374,3 +374,68 @@ func TestLocalFreeSpaceFloorCountsPendingUnlinks(t *testing.T) {
 		t.Fatalf("disk=%d != used=%d after drain", du, mustUsed(c))
 	}
 }
+
+func TestTrimDiskSpaceForcesFreshMeasurement(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Unix(1_800_000_000, 0).UnixNano())
+	c, err := openLocal(t.TempDir(), 0, nil, func() time.Time { return time.Unix(0, clock.Load()) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	vol := &fakeVolume{total: 10000} // floor: 500 bytes
+	vol.cache = func() int64 { used, _ := c.Usage(); return used }
+	for i := 0; i < 3; i++ {
+		mustPut(t, c, "rel", i, payload("rel", i, 1, 1000))
+	}
+	c.SetDiskUsage(vol.usage)
+	if used, _ := c.Usage(); used != 3000 {
+		t.Fatalf("used = %d, want 3000", used)
+	}
+
+	// Fill below the 500-byte floor within floorStatEvery (< 2 s).
+	clock.Add(int64(10 * time.Millisecond))
+	vol.other.Store(6700) // 10000 - 6700 - 3000 = 300 free (200 short)
+	c.evict()
+	if used, _ := c.Usage(); used != 3000 {
+		t.Fatalf("ordinary evict bypassed floorStatEvery: used = %d, want 3000", used)
+	}
+	if err := c.TrimDiskSpace(false); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := c.Usage(); used != 2000 {
+		t.Fatalf("local TrimDiskSpace used = %d, want 2000", used)
+	}
+
+	db, err := store.OpenMemory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	shared, err := OpenShared(t.TempDir(), 0, db, "node-a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	shared.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	svol := &fakeVolume{total: 10000}
+	svol.cache = func() int64 { used, _ := shared.Usage(); return used }
+	for i := 0; i < 3; i++ {
+		if err := shared.Put("film", i, payload("film", i, 1, 1000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared.SetDiskUsage(svol.usage)
+	clock.Add(int64(10 * time.Millisecond))
+	svol.other.Store(6700)
+	shared.Sweep()
+	if used, _ := shared.Usage(); used != 3000 {
+		t.Fatalf("ordinary shared sweep bypassed floorStatEvery: used = %d, want 3000", used)
+	}
+	if err := shared.TrimDiskSpace(false); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := shared.Usage(); used != 2000 {
+		t.Fatalf("shared TrimDiskSpace used = %d, want 2000", used)
+	}
+}

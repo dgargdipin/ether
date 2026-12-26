@@ -61,3 +61,20 @@ func TestCounterfactualDoesNotHideBaselineNoise(t *testing.T) {
 		t.Fatalf("counterfactual hid a difference: n=%d err=%v report=%s", n, err, out.String())
 	}
 }
+
+func TestHeadersOnlyPermitValidBodyLengths(t *testing.T) {
+	a := capture{response: protocol.Response{Headers: http.Header{"Content-Length": {"3"}, "Cache-Control": {"no-cache"}}, Body: []byte("old")}}
+	b := capture{response: protocol.Response{Headers: http.Header{"Content-Length": {"4"}, "Cache-Control": {"no-cache"}}, Body: []byte("new!")}}
+	if !sameHeadersButLength(a, b) {
+		t.Fatal("expected matching headers with valid lengths")
+	}
+	b.response.Headers.Set("Cache-Control", "public")
+	if sameHeadersButLength(a, b) {
+		t.Fatal("unrelated header difference accepted")
+	}
+	b.response.Headers.Set("Cache-Control", "no-cache")
+	b.response.Headers.Set("Content-Length", "99")
+	if sameHeadersButLength(a, b) {
+		t.Fatal("invalid content length accepted")
+	}
+}

@@ -2,12 +2,10 @@ package sessions
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -15,13 +13,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
+	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const sourceOfferNamespace = "sessions.source-offer"
+const sourceOfferRevocationNamespace = "sessions.source-offer-revoked"
 const sourceOfferTTL = time.Hour
-const maxSourceOffers = 8192
-const maxSourceOfferID int64 = 1<<53 - 1
+const sourceOfferTokenPrefix = "so1_"
 
 type sourceOffers struct {
 	db       *sql.DB
@@ -30,6 +29,7 @@ type sourceOffers struct {
 	limits   capability.Limits
 	maxTotal int
 }
+
 type offerSelector struct{ kind, reference, revision string }
 
 func parseSourceOfferVersionReference(reference string) (handle, listed string, logicalAuto bool) {
@@ -44,40 +44,13 @@ func parseSourceOfferVersionReference(reference string) (handle, listed string, 
 	return handle, listed, logicalAuto
 }
 
-// siloOfferID allocates a bounded random wire identifier, distinct from the
-// durable offer ID. The admission lock serializes allocation across nodes.
-func siloOfferID(ctx context.Context, tx *sql.Tx, offerID int64) (int64, error) {
-	var id int64
-	err := tx.QueryRowContext(ctx, `SELECT id FROM silo_source_offer_ids WHERE offer_id=?`, offerID).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	for attempt := 0; attempt < 32; attempt++ {
-		n, err := rand.Int(rand.Reader, big.NewInt((1<<30)-1))
-		if err != nil {
-			return 0, err
-		}
-		id = n.Int64() + 1
-		result, err := tx.ExecContext(ctx, `INSERT INTO silo_source_offer_ids(id,offer_id) VALUES(?,?) ON CONFLICT DO NOTHING`, id, offerID)
-		if err != nil {
-			return 0, err
-		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		if count == 1 {
-			return id, nil
-		}
-	}
-	return 0, core.ErrNotAvailable
+type sourceOfferClaims struct {
+	Target  frontend.SourceOfferTarget
+	Expires int64
 }
 
 func NewSourceOffers(db *sql.DB, b *Broker, protocol frontend.Protocol) (frontend.SourceOffers, error) {
-	if db == nil || b == nil || protocol == "" {
+	if db == nil || b == nil || protocol != "silo" || len(b.versionHandles(protocol).key) < 16 {
 		return nil, errors.New("sessions: missing source offer dependency")
 	}
 	return &sourceOffers{db: db, broker: b, protocol: protocol, limits: capability.Limits{PerScope: 256, PerShard: 4096}, maxTotal: maxSourceOffers}, nil
@@ -94,8 +67,8 @@ func (s *sourceOffers) authorize(ctx context.Context, scope frontend.VersionScop
 	scope.Viewer = viewer
 	scope.Caps.Protocol = s.protocol
 	scope.Caps.ClientID = clientKey(s.protocol, scope.Device)
-	if !s.broker.permitted(viewer, scope.Caps) {
-		return scope, core.ErrUnauthorized
+	if err := s.broker.playbackAccess(viewer, scope.Caps); err != nil {
+		return scope, err
 	}
 	lookup := s.broker.deps.MediaLookup
 	if lookup == nil {
@@ -112,7 +85,11 @@ func (s *sourceOffers) headerScope(scope frontend.VersionScope) capability.Heade
 	return capability.HeaderScope{Namespace: sourceOfferNamespace, ViewerID: scope.Viewer.ID, Surface: string(s.protocol), DeviceID: scope.Device.ID}
 }
 
-func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.VersionScope, target frontend.SourceOfferTarget, allowed map[string]bool, validateOffer bool) (offerSelector, int64, error) {
+func (s *sourceOffers) selector(ctx context.Context, scope frontend.VersionScope, target frontend.SourceOfferTarget, allowed map[string]bool, validateOffer bool) (offerSelector, int64, error) {
+	return s.selectOffer(ctx, nil, scope, target, allowed, validateOffer)
+}
+
+func (s *sourceOffers) selectOffer(ctx context.Context, tx *sql.Tx, scope frontend.VersionScope, target frontend.SourceOfferTarget, allowed map[string]bool, validateOffer bool) (offerSelector, int64, error) {
 	until := s.broker.deps.Now().Add(sourceOfferTTL).UnixMilli()
 	now := s.broker.deps.Now().UnixMilli()
 	if (target.VersionHandle == "") == (target.DetailSource == "") {
@@ -120,50 +97,56 @@ func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.
 	}
 	kind, reference, revision := "version", normalizeVersionHandle(target.VersionHandle), ""
 	var item, expires int64
-	var lookup interface {
-		QueryRowContext(context.Context, string, ...any) *sql.Row
-	} = tx
-	if s.localOffers() {
-		// A queued selector can commit after the offer's quota snapshot
-		// starts. Use the latest committed selector if it left the queue.
-		lookup = s.db
+	var lookup versionRowReader = s.db
+	if tx != nil && !s.localOffers() {
+		lookup = tx
 	}
 	if target.DetailSource != "" {
-		kind, reference, revision = "detail", normalizeVersionHandle(target.DetailSource), target.ETag
-		if reference == "" || revision == "" || len(revision) > 512 || target.ListedRelease != "" {
+		kind, reference, revision = "detail", normalizeDetailSource(target.DetailSource), target.ETag
+		if reference == "" || revision == "" || len(revision) > 512 || target.ListedRelease != "" || target.EstimatedAudio != "" {
 			return offerSelector{}, 0, core.ErrNotFound
 		}
-		query := `SELECT item_id,expires FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=? AND revision=? AND expires>?`
-		if store.DialectOf(s.db) == store.Postgres {
-			query += ` FOR SHARE`
-		}
-		if p, pending := s.broker.pendingDetailSource(reference, scope.Viewer.ID, s.protocol, scope.Device.ID); pending && p.revision == revision && p.expires > now {
-			item, expires = int64(p.item), p.expires
-		} else {
-			err := lookup.QueryRowContext(ctx, query, reference, scope.Viewer.ID, string(s.protocol), scope.Device.ID, revision, now).Scan(&item, &expires)
+		if strings.HasPrefix(reference, detailSourceTokenPrefix) {
+			claims, err := s.broker.openDetailSourceToken(scope, reference)
 			if err != nil {
-				return offerSelector{}, 0, offerLookupError(err)
+				return offerSelector{}, 0, err
+			}
+			if claims.Revision != revision {
+				return offerSelector{}, 0, frontend.ErrSourceGone
+			}
+			item, expires = int64(claims.Item), claims.Expires
+		} else {
+			query := `SELECT item_id,expires FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=? AND revision=? AND expires>?`
+			if tx != nil && !s.localOffers() && store.DialectOf(s.db) == store.Postgres {
+				query += ` FOR SHARE`
+			}
+			if p, pending := s.broker.pendingDetailSource(reference, scope.Viewer.ID, s.protocol, scope.Device.ID); pending && p.revision == revision && p.expires > now {
+				item, expires = int64(p.item), p.expires
+			} else {
+				err := lookup.QueryRowContext(ctx, query, reference, scope.Viewer.ID, string(s.protocol), scope.Device.ID, revision, now).Scan(&item, &expires)
+				if err != nil {
+					return offerSelector{}, 0, offerLookupError(err)
+				}
 			}
 		}
 	} else {
 		if reference == "" || target.ETag != "" {
 			return offerSelector{}, 0, core.ErrNotFound
 		}
-		var release string
-		queued := false
-		if q := s.broker.versionWrites; q != nil {
-			if pending, ok := q.Pending(reference); ok && pending.surface == s.protocol {
-				item, release, queued = int64(pending.item), pending.release, true
-			}
+		handles := s.broker.versionHandles(s.protocol)
+		handles.db = s.db
+		release, versionExpires, err := handles.versionOfferSelector(ctx, lookup, target.Item, reference)
+		if errors.Is(err, core.ErrNotFound) {
+			return offerSelector{}, 0, frontend.ErrSourceGone
 		}
-		if !queued {
-			err := lookup.QueryRowContext(ctx, `SELECT item_id,release_id FROM sessions_version_ids WHERE handle=? AND surface=?`, reference, string(s.protocol)).Scan(&item, &release)
-			if err != nil {
-				return offerSelector{}, 0, offerLookupError(err)
-			}
+		if err != nil {
+			return offerSelector{}, 0, err
 		}
-		// Version ids do not expire; the offer's own TTL bounds it.
-		expires = until
+		listed := ""
+		item, expires = int64(target.Item), until
+		if versionExpires != 0 {
+			expires = min(expires, versionExpires)
+		}
 		if validateOffer && !allowed[release] {
 			// A concrete release shown for a slot stays resolvable under its
 			// scoped offer grant even after the slot menu reranks; admission
@@ -176,11 +159,19 @@ func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.
 			if s.protocol != "silo" || len(target.ListedRelease) > 512 || core.IsAutoVersionSelector(target.ListedRelease) || core.IsExplicitVersionSlotSelector(target.ListedRelease) {
 				return offerSelector{}, 0, core.ErrNotFound
 			}
-			// A version reference starts with a normalized UUID. Include the
-			// advertised release in its identity so reranking issues a new ID
+			// Include the advertised release in the identity so reranking issues a new ID
 			// and leaves the previous offer usable until it expires.
-			reference += "|" + target.ListedRelease
+			listed = "|" + target.ListedRelease
 		}
+		// The audio list is part of the identity too: once the version is
+		// probed it gets a new ID, and the previous one keeps its meaning.
+		if target.EstimatedAudio != "" {
+			if !validEstimatedAudio(target.EstimatedAudio) {
+				return offerSelector{}, 0, core.ErrNotFound
+			}
+			reference += "~" + target.EstimatedAudio
+		}
+		reference += listed
 		if target.LogicalAuto {
 			if s.protocol != "silo" {
 				return offerSelector{}, 0, core.ErrNotFound
@@ -231,140 +222,171 @@ func (s *sourceOffers) IssueBatch(ctx context.Context, scope frontend.VersionSco
 	var allowed map[string]bool
 	for _, target := range targets {
 		if target.VersionHandle != "" {
-			handles := &versionHandles{db: s.db, broker: s.broker, protocol: s.protocol}
-			_, allowed, err = handles.allowedOffers(ctx, scope, item)
+			handles := s.broker.versionHandles(s.protocol)
+			_, allowed, err = handles.allowedOffers(frontend.WithQuietIdentity(ctx), scope, item)
 			if err != nil {
 				return nil, err
 			}
 			break
 		}
 	}
-	if s.localOffers() {
-		return s.issueLocal(ctx, scope, targets, allowed)
+	return s.issueAuthorizedBatch(ctx, scope, item, targets, allowed)
+}
+
+func (s *sourceOffers) IssueListedSourceOffers(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, versions []frontend.Version) ([]frontend.Version, []frontend.SourceOffer, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if len(versions) == 0 || len(versions) > 128 {
+		return nil, nil, core.ErrNotAvailable
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	handles := s.broker.versionHandles(s.protocol)
+	_, allowed, err := handles.allowedOffers(frontend.WithQuietIdentity(ctx), scope, item)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil, nil
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer tx.Rollback()
-	if err = store.LockKey(ctx, store.DialectOf(s.db), tx, "sessions:source-offer-admission"); err != nil {
-		return nil, err
+	kept := make([]frontend.Version, 0, len(versions))
+	targets := make([]frontend.SourceOfferTarget, 0, len(versions))
+	week := versionWeek(s.broker.deps.Now())
+	for _, version := range versions {
+		if version.ID == "" || len(version.ID) > 512 || !allowed[version.ID] {
+			continue
+		}
+		target := frontend.SourceOfferTarget{Item: item,
+			VersionHandle:  encodeVersionHandle(handles.key, s.protocol, versionClaims{item: item, release: version.ID, week: week}),
+			EstimatedAudio: frontend.EstimatedAudioLanguages(version.Media)}
+		if version.ReleaseID != version.ID && !strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix) {
+			target.ListedRelease = version.ReleaseID
+		}
+		targets = append(targets, target)
+		kept = append(kept, version)
 	}
-	hs := s.headerScope(scope)
-	if err = capability.LockHeaderScopeInTx(ctx, s.db, tx, hs); err != nil {
-		return nil, err
+	if len(targets) == 0 {
+		return nil, nil, nil
 	}
-	now := s.broker.deps.Now().UnixMilli()
-	// Expired offers cannot be resolved. The existing maintenance pass
-	// retires their durable rows; admission charges only live offers.
-	limits := s.limits
-	limits.LiveAfterMillis = now
+	scope, err = s.authorize(ctx, scope, item)
+	if err != nil {
+		return nil, nil, err
+	}
+	offers, err := s.issueAuthorizedBatch(ctx, scope, item, targets, allowed)
+	if err != nil {
+		return nil, nil, err
+	}
+	return kept, offers, nil
+}
+
+func (s *sourceOffers) issueAuthorizedBatch(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, targets []frontend.SourceOfferTarget, allowed map[string]bool) ([]frontend.SourceOffer, error) {
+	if frontend.LegacySourceOffers(ctx) {
+		return s.issueLegacy(ctx, scope, targets, allowed)
+	}
+	// Batch validation is all-or-nothing. The batch limit bounds request work
+	// and there are no stored live offers to allocate or quota.
 	result := make([]frontend.SourceOffer, 0, len(targets))
+	issued := make(map[frontend.SourceOfferTarget]frontend.SourceOffer, len(targets))
 	for _, target := range targets {
-		selector, expires, err := s.selector(ctx, tx, scope, target, allowed, true)
+		selector, expires, err := s.selector(ctx, scope, target, allowed, true)
 		if err != nil {
 			return nil, err
 		}
-		var id int64
-		var digest string
-		err = tx.QueryRowContext(ctx, `SELECT o.id,h.digest FROM sessions_source_offers o JOIN capability_headers h ON h.namespace=o.namespace AND h.digest=o.digest WHERE o.item_id=? AND o.kind=? AND o.reference=? AND o.revision=? AND h.viewer_id=? AND h.surface=? AND h.device_id=? AND h.expires>?`, int64(item), selector.kind, selector.reference, selector.revision, scope.Viewer.ID, string(s.protocol), scope.Device.ID, now).Scan(&id, &digest)
-		if err == nil {
-			renewed, renewErr := capability.RenewHeaderInTx(ctx, s.db, tx, capability.Header{HeaderScope: hs, Digest: digest, ExpiresMillis: expires}, now)
-			if renewErr != nil {
-				return nil, renewErr
-			}
-			if !renewed {
-				return nil, frontend.ErrSourceGone
-			}
-		} else if errors.Is(err, sql.ErrNoRows) {
-			var count int
-			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM capability_headers WHERE namespace=? AND expires>?`, sourceOfferNamespace, now).Scan(&count); err != nil {
-				return nil, err
-			}
-			if count >= s.maxTotal {
-				return nil, &capability.CapacityError{Domain: "source-offer", Scope: "source-offers"}
-			}
-			token, tokenErr := randomUUID()
-			if tokenErr != nil {
-				return nil, tokenErr
-			}
-			sum := sha256.Sum256([]byte(token))
-			digest = hex.EncodeToString(sum[:])
-			if err = capability.AdmitHeadersInTx(ctx, s.db, tx, []capability.Header{{HeaderScope: hs, Digest: digest, ExpiresMillis: expires}}, limits); err != nil {
-				return nil, err
-			}
-			err = tx.QueryRowContext(ctx, `INSERT INTO sessions_source_offers(namespace,digest,item_id,kind,reference,revision) VALUES(?,?,?,?,?,?) RETURNING id`, sourceOfferNamespace, digest, int64(item), selector.kind, selector.reference, selector.revision).Scan(&id)
-			if err != nil {
-				return nil, err
-			}
-		} else {
+		target = selector.target(item)
+		if previous, ok := issued[target]; ok {
+			result = append(result, previous)
+			continue
+		}
+		id, err := sealSourceToken(s.broker.versionHandles(s.protocol).key, sourceOfferTokenPrefix, scope, sourceOfferClaims{Target: target, Expires: expires})
+		if err != nil {
 			return nil, err
 		}
-		if id <= 1<<31-1 || id > maxSourceOfferID {
-			return nil, core.ErrNotAvailable
-		}
-		if s.protocol == frontend.Protocol("silo") {
-			id, err = siloOfferID(ctx, tx, id)
-			if err != nil {
-				return nil, err
-			}
-		}
-		resolved := frontend.SourceOfferTarget{Item: item}
-		if selector.kind == "detail" {
-			resolved.DetailSource, resolved.ETag = selector.reference, selector.revision
-		} else {
-			resolved.VersionHandle, resolved.ListedRelease, resolved.LogicalAuto = parseSourceOfferVersionReference(selector.reference)
-		}
-		result = append(result, frontend.SourceOffer{ID: strconv.FormatInt(id, 10), ExpiresAt: time.UnixMilli(expires).UTC(), Target: resolved})
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
+		offer := frontend.SourceOffer{ID: id, Target: target, ExpiresAt: time.UnixMilli(expires).UTC()}
+		issued[target] = offer
+		result = append(result, offer)
 	}
 	return result, nil
 }
 
+func (s offerSelector) target(item core.RatingKey) frontend.SourceOfferTarget {
+	out := frontend.SourceOfferTarget{Item: item}
+	if s.kind == "detail" {
+		out.DetailSource, out.ETag = s.reference, s.revision
+	} else {
+		var version string
+		version, out.ListedRelease, _ = strings.Cut(s.reference, "|")
+		if listed, rest, ok := strings.Cut(out.ListedRelease, "|"); ok && rest == "auto" {
+			out.ListedRelease, out.LogicalAuto = listed, true
+		}
+		out.VersionHandle, out.EstimatedAudio, _ = strings.Cut(version, "~")
+	}
+	return out
+}
+
+func validEstimatedAudio(languages string) bool {
+	if len(languages) > 512 {
+		return false
+	}
+	for _, language := range strings.Split(languages, ",") {
+		if language == "" || langtag.CanonicalBCP47(language) != language {
+			return false
+		}
+	}
+	return true
+}
+
+func sourceOfferDigest(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:])
+}
+
+// read accepts existing numeric IDs for the remainder of their lifetime.
 func (s *sourceOffers) read(ctx context.Context, scope frontend.VersionScope, id string) (frontend.SourceOffer, capability.Header, error) {
+	var out frontend.SourceOffer
+	var header capability.Header
+	if scope.Protocol != s.protocol || scope.Viewer == nil || scope.Device.ID == "" || len(scope.Device.ID) > 512 {
+		return out, header, core.ErrNotFound
+	}
+	now := s.broker.deps.Now().UnixMilli()
+	if strings.HasPrefix(id, sourceOfferTokenPrefix) {
+		var claims sourceOfferClaims
+		if !openSourceToken(s.broker.versionHandles(s.protocol).key, sourceOfferTokenPrefix, scope, id, &claims) ||
+			!claims.Target.Item.Valid() || claims.Expires <= now {
+			return out, header, frontend.ErrSourceGone
+		}
+		var revoked bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capability_headers WHERE namespace=? AND digest=?)`,
+			sourceOfferRevocationNamespace, sourceOfferDigest(id)).Scan(&revoked); err != nil {
+			return out, header, err
+		}
+		if revoked {
+			return out, header, frontend.ErrSourceGone
+		}
+		return frontend.SourceOffer{ID: id, Target: claims.Target, ExpiresAt: time.UnixMilli(claims.Expires).UTC()}, header, nil
+	}
 	if s.localOffers() {
 		if pending, found := s.broker.sourceOfferWrites.Pending(id); found {
-			if pending.revoke || scope.Protocol != s.protocol || scope.Viewer == nil ||
-				pending.header.HeaderScope != s.headerScope(scope) ||
-				pending.header.ExpiresMillis <= s.broker.deps.Now().UnixMilli() {
-				return frontend.SourceOffer{}, capability.Header{}, frontend.ErrSourceGone
+			if pending.revoke || pending.header.HeaderScope != s.headerScope(scope) || pending.header.ExpiresMillis <= now {
+				return out, header, frontend.ErrSourceGone
 			}
 			return pending.offer(), pending.header, nil
 		}
 	}
-	var out frontend.SourceOffer
-	var h capability.Header
 	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil || strconv.FormatInt(n, 10) != id || (s.protocol == frontend.Protocol("silo") && (n <= 0 || n >= 1<<30)) || (s.protocol != frontend.Protocol("silo") && (n <= 1<<31-1 || n > maxSourceOfferID)) {
-		return out, h, frontend.ErrSourceGone
+	if err != nil || n <= 0 || n >= 1<<30 || strconv.FormatInt(n, 10) != id {
+		return out, header, frontend.ErrSourceGone
 	}
-	if s.protocol == frontend.Protocol("silo") {
-		if err = s.db.QueryRowContext(ctx, `SELECT offer_id FROM silo_source_offer_ids WHERE id=?`, n).Scan(&n); err != nil {
-			return out, h, offerLookupError(err)
-		}
-	}
-	if scope.Protocol != s.protocol || scope.Viewer == nil || scope.Device.ID == "" {
-		return out, h, core.ErrNotFound
-	}
-	var item, expires int64
-	var kind, reference, revision string
-	h.HeaderScope = s.headerScope(scope)
-	err = s.db.QueryRowContext(ctx, `SELECT o.item_id,o.kind,o.reference,o.revision,h.digest,h.expires FROM sessions_source_offers o JOIN capability_headers h ON h.namespace=o.namespace AND h.digest=o.digest WHERE o.id=? AND h.viewer_id=? AND h.surface=? AND h.device_id=? AND h.expires>?`, n, scope.Viewer.ID, string(s.protocol), scope.Device.ID, s.broker.deps.Now().UnixMilli()).Scan(&item, &kind, &reference, &revision, &h.Digest, &expires)
+	var item int64
+	var selector offerSelector
+	header.HeaderScope = s.headerScope(scope)
+	err = s.db.QueryRowContext(ctx, `SELECT o.item_id,o.kind,o.reference,o.revision,h.digest,h.expires
+		FROM silo_source_offer_ids w JOIN sessions_source_offers o ON o.id=w.offer_id
+		JOIN capability_headers h ON h.namespace=o.namespace AND h.digest=o.digest
+		WHERE w.id=? AND h.viewer_id=? AND h.surface=? AND h.device_id=? AND h.expires>?`,
+		n, scope.Viewer.ID, string(s.protocol), scope.Device.ID, now).
+		Scan(&item, &selector.kind, &selector.reference, &selector.revision, &header.Digest, &header.ExpiresMillis)
 	if err != nil {
-		return out, h, offerLookupError(err)
+		return out, header, offerLookupError(err)
 	}
-	out.ID, out.ExpiresAt, out.Target.Item = id, time.UnixMilli(expires).UTC(), core.RatingKey(item)
-	h.ExpiresMillis = expires
-	if kind == "detail" {
-		out.Target.DetailSource, out.Target.ETag = reference, revision
-	} else if kind == "version" {
-		out.Target.VersionHandle, out.Target.ListedRelease, out.Target.LogicalAuto = parseSourceOfferVersionReference(reference)
-	} else {
-		return frontend.SourceOffer{}, h, frontend.ErrSourceGone
-	}
-	return out, h, nil
+	return frontend.SourceOffer{ID: id, Target: selector.target(core.RatingKey(item)), ExpiresAt: time.UnixMilli(header.ExpiresMillis).UTC()}, header, nil
 }
 
 func (s *sourceOffers) Resolve(ctx context.Context, scope frontend.VersionScope, id string) (frontend.SourceOffer, error) {
@@ -388,61 +410,25 @@ func (s *sourceOffers) Resolve(ctx context.Context, scope frontend.VersionScope,
 	validateOffer := out.Target.VersionHandle != "" && s.broker.isKindKey(out.Target.Item)
 	var allowed map[string]bool
 	if validateOffer {
-		h := &versionHandles{db: s.db, broker: s.broker, protocol: s.protocol}
-		_, allowed, err = h.allowedOffers(ctx, scope, out.Target.Item)
+		h := s.broker.versionHandles(s.protocol)
+		_, allowed, err = h.allowedOffers(frontend.WithQuietIdentity(ctx), scope, out.Target.Item)
 		if err != nil {
 			return frontend.SourceOffer{}, err
 		}
 	}
-	// The selector and revocation checks are reads. SQLite's default
-	// transaction mode would acquire the writer for them.
-	opts := &sql.TxOptions{ReadOnly: store.DialectOf(s.db) == store.SQLite}
-	tx, err := s.db.BeginTx(ctx, opts)
+	if _, _, err = s.selector(ctx, scope, out.Target, allowed, validateOffer); err != nil {
+		return frontend.SourceOffer{}, err
+	}
+	// Recheck expiry and revocation after the policy/selector lookup. The
+	// legacy digest also fences replacement of a numeric ID by an older node.
+	current, currentHeader, err := s.read(ctx, scope, id)
 	if err != nil {
 		return frontend.SourceOffer{}, err
 	}
-	defer tx.Rollback()
-	if _, _, err = s.selector(ctx, tx, scope, out.Target, allowed, validateOffer); err != nil {
-		return frontend.SourceOffer{}, err
+	if currentHeader.Digest != header.Digest || current.Target != out.Target {
+		return frontend.SourceOffer{}, frontend.ErrSourceGone
 	}
-	if s.localOffers() {
-		if pending, found := s.broker.sourceOfferWrites.Pending(id); found {
-			if pending.revoke || pending.header.Digest != header.Digest ||
-				pending.header.ExpiresMillis <= s.broker.deps.Now().UnixMilli() {
-				return frontend.SourceOffer{}, frontend.ErrSourceGone
-			}
-			return out, nil
-		}
-		// The pending offer may have committed after this read transaction's
-		// snapshot. Recheck using a fresh read, including any queued revocation.
-		if err = tx.Commit(); err != nil {
-			return frontend.SourceOffer{}, err
-		}
-		_, current, err := s.read(ctx, scope, id)
-		if err != nil {
-			return frontend.SourceOffer{}, err
-		}
-		if current.Digest != header.Digest {
-			return frontend.SourceOffer{}, frontend.ErrSourceGone
-		}
-		return out, nil
-	}
-	// Recheck header revocation after policy/selector lookup before publishing.
-	var live int
-	number, _ := strconv.ParseInt(id, 10, 64)
-	if s.protocol == frontend.Protocol("silo") {
-		if err = tx.QueryRowContext(ctx, `SELECT offer_id FROM silo_source_offer_ids WHERE id=?`, number).Scan(&number); err != nil {
-			return frontend.SourceOffer{}, offerLookupError(err)
-		}
-	}
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM capability_headers WHERE namespace=? AND digest=? AND digest=(SELECT digest FROM sessions_source_offers WHERE id=?) AND viewer_id=? AND surface=? AND device_id=? AND expires>?`, sourceOfferNamespace, header.Digest, number, scope.Viewer.ID, string(s.protocol), scope.Device.ID, s.broker.deps.Now().UnixMilli()).Scan(&live)
-	if err != nil {
-		return frontend.SourceOffer{}, offerLookupError(err)
-	}
-	if err = tx.Commit(); err != nil {
-		return frontend.SourceOffer{}, err
-	}
-	return out, nil
+	return current, nil
 }
 
 func (s *sourceOffers) Revoke(ctx context.Context, scope frontend.VersionScope, id string) error {
@@ -453,16 +439,32 @@ func (s *sourceOffers) Revoke(ctx context.Context, scope frontend.VersionScope, 
 		return err
 	}
 	scope.Viewer = viewer
-	if s.localOffers() {
+	legacyLocal := !strings.HasPrefix(id, sourceOfferTokenPrefix) && s.localOffers()
+	if legacyLocal {
 		s.broker.sourceOfferMu.Lock()
 		defer s.broker.sourceOfferMu.Unlock()
 	}
-	_, header, err := s.read(ctx, scope, id)
+	out, header, err := s.read(ctx, scope, id)
 	if err != nil {
 		return err
 	}
-	if s.localOffers() {
-		if !s.broker.sourceOfferWrites.Enqueue(id, sourceOfferWrite{wire: id, header: header, revoke: true, cutoff: s.broker.deps.Now().UnixMilli()}) {
+	if strings.HasPrefix(id, sourceOfferTokenPrefix) {
+		res, err := s.db.ExecContext(ctx, `INSERT INTO capability_headers(namespace,digest,shard,viewer_id,surface,device_id,expires)
+			VALUES(?,?,0,?,?,?,?) ON CONFLICT DO NOTHING`, sourceOfferRevocationNamespace, sourceOfferDigest(id),
+			viewer.ID, string(s.protocol), scope.Device.ID, out.ExpiresAt.UnixMilli())
+		if err != nil {
+			return err
+		}
+		count, err := res.RowsAffected()
+		if err == nil && count == 0 {
+			return frontend.ErrSourceGone
+		}
+		return err
+	}
+	if legacyLocal {
+		if !s.broker.sourceOfferWrites.Enqueue(id, sourceOfferWrite{
+			wire: id, header: header, revoke: true, cutoff: s.broker.deps.Now().UnixMilli(),
+		}) {
 			return core.ErrNotAvailable
 		}
 		return nil
@@ -480,4 +482,17 @@ func (s *sourceOffers) Revoke(ctx context.Context, scope frontend.VersionScope, 
 		return frontend.ErrSourceGone
 	}
 	return tx.Commit()
+}
+
+// playbackAccess applies the viewer's playback access rules with a specific
+// refusal reason.
+func (b *Broker) playbackAccess(v *core.Viewer, caps core.ClientCaps) error {
+	at := b.deps.Now()
+	if b.deps.PlaybackAccessError != nil {
+		return b.deps.PlaybackAccessError(v, caps.Remote, at)
+	}
+	if b.deps.CanPlay != nil && !b.deps.CanPlay(v, caps.Remote, at) {
+		return core.PlaybackPolicyDenied
+	}
+	return nil
 }

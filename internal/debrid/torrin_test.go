@@ -191,9 +191,10 @@ func TestTorrinPendingOwnership(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 				}
 			})
-			req := AcquireRequest{InfoHash: torrinFixtureHash, CachedOnly: true, RemoveUncached: true}
+			req, settle := withClaims(t, AcquireRequest{InfoHash: torrinFixtureHash, CachedOnly: true, RemoveUncached: true}, config.DebridTorrin)
 			req.MayRemove = func(_ context.Context, id string) bool { return tc.mayRemove && id == torrinFixtureID }
-			_, err := p.Acquire(t.Context(), req)
+			acq, err := p.Acquire(t.Context(), req)
+			settle(acq, err)
 			if !errors.Is(err, core.ErrNotCached) || pendingTorrent(err) != tc.wantID || (len(deletes) != 0) != tc.wantClean {
 				t.Fatalf("pending job: id %q, deleted %d, error %v", pendingTorrent(err), len(deletes), err)
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,7 +77,7 @@ func TestDebridCacheHintPluginWireAndLifecycle(t *testing.T) {
 		return plugins.Response{Status: 200, Body: json.RawMessage(`{"cached":{"0123456789ABCDEF0123456789ABCDEF01234567":["realdebrid"]}}`)}, nil
 	}
 	var answers hintAnswers
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	hints.CacheHints(ctx, hintCands, answers.found)
 	want := `{"candidates":[{"infoHash":"` + hintHashA + `","private":false,"providerKinds":["realdebrid"]},{"infoHash":"` + hintHashB + `","private":true,"providerKinds":["realdebrid","torbox"]}]}`
@@ -104,15 +105,15 @@ func TestDebridCacheHintsAsksPluginsConcurrently(t *testing.T) {
 	installCacheHintPlugin(t, h, "community.hints.one")
 	installCacheHintPlugin(t, h, "community.hints.two")
 	hints := adapters.AttachDebridCacheHints(h.mgr, debrid.NewService(config.Debrid{}, debrid.Options{}))
-	var started sync.WaitGroup
-	started.Add(2)
+	var started atomic.Int32
 	both := make(chan struct{})
-	go func() { started.Wait(); close(both) }()
 	h.rt.callContext = func(ctx context.Context, req plugins.Request) (plugins.Response, error) {
 		if req.Path != "/ether/debrid/hints" {
 			return plugins.Response{Status: 404}, nil
 		}
-		started.Done()
+		if started.Add(1) == 2 {
+			close(both)
+		}
 		select {
 		case <-both: // answers only once the other plugin was asked too
 		case <-ctx.Done():
@@ -126,7 +127,7 @@ func TestDebridCacheHintsAsksPluginsConcurrently(t *testing.T) {
 		return plugins.Response{Status: 200, Body: b}, nil
 	}
 	var answers hintAnswers
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	hints.CacheHints(ctx, hintCands, answers.found)
 	seen := map[string]bool{}

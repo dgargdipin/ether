@@ -67,6 +67,14 @@ func (s *Server) handleLiveTimeline(w http.ResponseWriter, r *http.Request) bool
 		return false
 	}
 	pr := FromContext(r.Context())
+	// An owner stop reaches the player on its next timeline, as for a
+	// catalogue play.
+	if pr.User != nil {
+		if reason, killed := s.takeTermination(liveTerminationID(pr.User.ID, id)); killed {
+			s.write(w, r, &model.MediaContainer{Extra: []model.Attr{model.A("terminationCode", 2006), model.A("terminationText", reason)}})
+			return true
+		}
+	}
 	if _, err := s.svc().liveTV.Session(r.Context(), id, pr.User); err != nil {
 		if explicitLive {
 			s.writeErr(w, r, err)
@@ -75,10 +83,12 @@ func (s *Server) handleLiveTimeline(w http.ResponseWriter, r *http.Request) bool
 		return false
 	}
 	if q.Get("state") == "stopped" {
-		if err := s.svc().liveTV.Stop(r.Context(), id, pr.User); err != nil {
+		if err := s.stopLiveSession(r.Context(), id, pr); err != nil {
 			s.writeErr(w, r, err)
 			return true
 		}
+	} else {
+		s.noteLiveTimeline(id, pr, q.Get("state"), msParam(q.Get("time")))
 	}
 	s.writeEmpty(w, r)
 	return true

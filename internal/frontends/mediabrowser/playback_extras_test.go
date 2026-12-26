@@ -47,7 +47,7 @@ func (*extraCatalog) PrewarmBytes() int64 { return 0 }
 
 type cinemaCatalog struct{ clips []frontend.Extra }
 
-func (c cinemaCatalog) Trailers(context.Context, *core.Viewer, core.Device, core.RatingKey, int) ([]frontend.Extra, error) {
+func (c cinemaCatalog) Trailers(context.Context, *core.Viewer, core.Device, core.Title, int) ([]frontend.Extra, error) {
 	return c.clips, nil
 }
 
@@ -225,9 +225,20 @@ func TestExtraPlaybackInfoReturnsStreamWithoutPreparingSplitAudioVideo(t *testin
 		front frontend.Frontend
 	}{{"jellyfin", Jellyfin{MachineID: "test"}}, {"emby", Emby{MachineID: "test"}}} {
 		streams.opens, streams.resolves = 0, 0
+		reports, stops := 0, 0
+		sessions := frontendtest.Sessions{
+			ReportFunc: func(context.Context, frontend.SessionAccess, string, frontend.Timeline) error {
+				reports++
+				return nil
+			},
+			StopFunc: func(context.Context, frontend.SessionAccess, string) error {
+				stops++
+				return nil
+			},
+		}
 		inst, err := tc.front.Mount(context.Background(), frontend.Host{
 			Identity: identity, Experience: experience, ExtraStreams: streams,
-			Sessions: frontendtest.Sessions{}, Capabilities: frontendtest.Capabilities{},
+			Sessions: sessions, Capabilities: frontendtest.Capabilities{},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -258,6 +269,39 @@ func TestExtraPlaybackInfoReturnsStreamWithoutPreparingSplitAudioVideo(t *testin
 		path = "/Videos/" + ids.RatingKeyGUID(core.ExtraKey(4)) + "/stream?Static=true&MediaSourceId=" + source.ID
 		if source.ID == "" || source.DirectStreamURL != path || source.Container != "mp4" || !source.SupportsDirectPlay {
 			t.Fatalf("%s source %+v", tc.name, source)
+		}
+		featureID := ids.RatingKeyGUID(core.MovieKey(9))
+		extraID := ids.RatingKeyGUID(core.ExtraKey(4))
+		prerollID := ids.RatingKeyGUID(core.PrerollKey(1))
+		report := func(event, itemID, sourceID string) {
+			t.Helper()
+			body, err := json.Marshal(timelineRequest{
+				ItemId: itemID, MediaSourceId: sourceID, PlaySessionId: "feature-session",
+				PositionTicks: "0", Failed: event == "/Stopped" && sourceID != featureID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodPost, "/Sessions/Playing"+event, strings.NewReader(string(body)))
+			r.Header.Set("X-Emby-Token", "valid")
+			w := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(w, r)
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("%s timeline %s = %d %s", tc.name, event, w.Code, w.Body.String())
+			}
+		}
+		for _, event := range []string{"", "/Progress", "/Stopped"} {
+			report(event, extraID, "")
+			report(event, featureID, prerollID)
+			report(event, featureID, source.ID)
+		}
+		if reports != 0 || stops != 0 {
+			t.Fatalf("%s extras reached the feature session: %d reports, %d stops", tc.name, reports, stops)
+		}
+		report("", featureID, featureID)
+		report("/Stopped", featureID, featureID)
+		if reports != 2 || stops != 1 {
+			t.Fatalf("%s feature timeline: %d reports, %d stops", tc.name, reports, stops)
 		}
 	}
 }

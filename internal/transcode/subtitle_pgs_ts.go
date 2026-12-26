@@ -44,7 +44,7 @@ func (m *Manager) transportPGSWindow(ctx context.Context, input string, src io.R
 	args = append(args, "-read_intervals", interval, "-i", input)
 
 	var metadata bytes.Buffer
-	if err := m.runner.Run(ctx, Command{Path: m.hardware().ffprobe, Args: args, Stdout: &boundedImageSubtitle{buf: &metadata}, Stderr: stderr}); err != nil {
+	if err := m.runner.Run(ctx, Command{Path: m.currentHardware().ffprobe, Args: args, Stdout: &boundedImageSubtitle{buf: &metadata}, Stderr: stderr}); err != nil {
 		return nil, fmt.Errorf("probe subtitle packets: %w", err)
 	}
 	if stderr.String() != "" {

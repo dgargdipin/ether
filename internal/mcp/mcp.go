@@ -70,6 +70,8 @@ type Options struct {
 	// AllowedHosts and AllowedOrigins extend the boundary allowlists.
 	AllowedHosts   []string
 	AllowedOrigins []string
+	// ExternalOrigin supplies a trusted proxy origin, or "" for a direct request.
+	ExternalOrigin func(*http.Request) string
 	Audit          func(ctx context.Context, e AuditEvent)
 	ToolTimeout    time.Duration // default 30s
 	Now            func() time.Time
@@ -136,19 +138,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Request-ID", requestID)
 	w.Header().Set("Cache-Control", "no-store")
 
+	base := requestOrigin(r, s.opts.ExternalOrigin)
+	boundary := checkBoundary(r, base, s.opts.AllowedHosts, s.opts.AllowedOrigins)
 	if r.Method == http.MethodOptions {
-		s.preflight(w, r)
+		s.preflight(w, r, boundary == nil)
 		return
 	}
-	if v := checkBoundary(r, s.opts.AllowedHosts, s.opts.AllowedOrigins); v != nil {
-		s.writeRPC(w, r, v.status, rpcResponse{
-			JSONRPC: "2.0", ID: nullID, Error: &rpcError{Code: v.code, Message: v.message},
+	if boundary != nil {
+		s.writeRPC(w, r, boundary.status, rpcResponse{
+			JSONRPC: "2.0", ID: nullID, Error: &rpcError{Code: boundary.code, Message: boundary.message},
 		})
 		return
 	}
 	principal, err := s.authenticate(r)
 	if err != nil {
-		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+absoluteURL(r, "/.well-known/oauth-protected-resource/ether/mcp")+`"`)
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+base+"/.well-known/oauth-protected-resource/ether/mcp\"")
 		s.writeRPC(w, r, http.StatusUnauthorized, rpcResponse{
 			JSONRPC: "2.0", ID: nullID, Error: &rpcError{Code: -32001, Message: "Unauthorized"},
 		})
@@ -192,7 +196,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if pv := r.Header.Get("MCP-Protocol-Version"); pv != "" {
 		w.Header().Set("MCP-Protocol-Version", pv)
 	}
-	result, rpcErr := s.dispatch(r.Context(), r, principal, req, requestID)
+	result, rpcErr := s.dispatch(r.Context(), principal, req, requestID, base)
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rpcErr}
 	s.writeRPC(w, r, http.StatusOK, resp)
 }
@@ -207,7 +211,7 @@ func (s *Server) authenticate(r *http.Request) (tools.Principal, error) {
 	return s.opts.Authenticate(r.Context(), strings.TrimSpace(token))
 }
 
-func (s *Server) dispatch(ctx context.Context, r *http.Request, p tools.Principal, req rpcRequest, requestID string) (any, *rpcError) {
+func (s *Server) dispatch(ctx context.Context, p tools.Principal, req rpcRequest, requestID, base string) (any, *rpcError) {
 	switch req.Method {
 	case "initialize":
 		var params struct {
@@ -234,7 +238,7 @@ func (s *Server) dispatch(ctx context.Context, r *http.Request, p tools.Principa
 	case "tools/list":
 		return s.listTools(ctx, p), nil
 	case "tools/call":
-		return s.callTool(ctx, r, p, req.Params, requestID)
+		return s.callTool(ctx, p, req.Params, requestID, base)
 	case "resources/list":
 		out := make([]any, 0, len(s.opts.Resources))
 		for _, res := range s.opts.Resources {
@@ -283,7 +287,7 @@ func (s *Server) listTools(ctx context.Context, p tools.Principal) map[string]an
 	return map[string]any{"tools": out}
 }
 
-func (s *Server) callTool(ctx context.Context, r *http.Request, p tools.Principal, rawParams json.RawMessage, requestID string) (any, *rpcError) {
+func (s *Server) callTool(ctx context.Context, p tools.Principal, rawParams json.RawMessage, requestID, base string) (any, *rpcError) {
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -299,21 +303,19 @@ func (s *Server) callTool(ctx context.Context, r *http.Request, p tools.Principa
 			return nil, &rpcError{Code: -32602, Message: "arguments must be an object"}
 		}
 	}
-	start := s.now()
-	audit := AuditEvent{Tool: params.Name, ViewerID: p.ViewerID, Scopes: p.Scopes, RequestID: requestID}
-	defer func() {
-		audit.Duration = s.now().Sub(start)
-		if s.opts.Audit != nil {
-			s.opts.Audit(ctx, audit)
-		}
-	}()
-
 	tool, ok := s.opts.Catalogue.Lookup(ctx, p, params.Name)
 	if !ok {
-		audit.Status = "denied"
 		// A read-scope token never sees write tools, exactly like the
 		// agent loop: unknown and forbidden look the same.
 		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + params.Name}
+	}
+	audit := AuditEvent{Tool: params.Name, ViewerID: p.ViewerID, Scopes: p.Scopes, RequestID: requestID}
+	if !tool.ReadOnly && s.opts.Audit != nil {
+		start := s.now()
+		defer func() {
+			audit.Duration = s.now().Sub(start)
+			s.opts.Audit(ctx, audit)
+		}()
 	}
 	callCtx, cancel := context.WithTimeout(ctx, s.opts.ToolTimeout)
 	defer cancel()
@@ -328,10 +330,10 @@ func (s *Server) callTool(ctx context.Context, r *http.Request, p tools.Principa
 	switch {
 	case result.Proposal != nil:
 		audit.Status = "proposal"
-		return s.proposalResult(ctx, r, p, tool, result.Proposal), nil
+		return s.proposalResult(ctx, base, tool, result.Proposal), nil
 	case result.Secret != nil:
 		audit.Status = "proposal"
-		return s.proposalResult(ctx, r, p, tool, &tools.Proposal{
+		return s.proposalResult(ctx, base, tool, &tools.Proposal{
 			Category:    tool.Title,
 			Description: result.Secret.Purpose + " After approval, enter the address in the secret card to add the source.",
 			Input:       input,
@@ -344,12 +346,12 @@ func (s *Server) callTool(ctx context.Context, r *http.Request, p tools.Principa
 		}
 		if result.Navigate != "" {
 			structured["status"] = "navigate"
-			structured["consoleUrl"] = consoleURL(r, result.Navigate)
+			structured["consoleUrl"] = consoleURL(base, result.Navigate)
 		}
 		if len(result.Links) > 0 {
 			links := make([]any, 0, len(result.Links))
 			for _, l := range result.Links {
-				links = append(links, map[string]any{"label": l.Label, "url": consoleURL(r, l.Route)})
+				links = append(links, map[string]any{"label": l.Label, "url": consoleURL(base, l.Route)})
 			}
 			structured["links"] = links
 		}
@@ -357,7 +359,7 @@ func (s *Server) callTool(ctx context.Context, r *http.Request, p tools.Principa
 	}
 }
 
-func (s *Server) proposalResult(ctx context.Context, r *http.Request, p tools.Principal, tool tools.Tool, prop *tools.Proposal) any {
+func (s *Server) proposalResult(ctx context.Context, base string, tool tools.Tool, prop *tools.Proposal) any {
 	if s.opts.Approvals == nil {
 		return toolResult(map[string]any{
 			"error": "Approvals are not available on this server yet, so this change cannot be queued.",
@@ -395,16 +397,16 @@ func (s *Server) proposalResult(ctx context.Context, r *http.Request, p tools.Pr
 		return toolResult(map[string]any{"error": tools.SafeMessage(err)}, true)
 	}
 	if hasTranscript && messageID != "" {
-		detailParts := make([]any, 0, len(prop.Details))
-		for _, d := range prop.Details {
-			detailParts = append(detailParts, map[string]any{"label": d.Label, "value": d.Value})
+		transcriptInput := prop.TranscriptInput
+		if transcriptInput == nil {
+			transcriptInput = input
 		}
 		parts := []map[string]any{
 			{
 				"type":       "tool-" + tool.Name,
 				"toolCallId": "call_" + appr.ID,
 				"state":      "output-available",
-				"input":      input,
+				"input":      transcriptInput,
 				"output": map[string]any{
 					"status":     "pending_approval",
 					"approvalId": appr.ID,
@@ -416,7 +418,7 @@ func (s *Server) proposalResult(ctx context.Context, r *http.Request, p tools.Pr
 				"approvalId":    appr.ID,
 				"categoryLabel": prop.Category,
 				"description":   prop.Description,
-				"details":       detailParts,
+				"details":       json.RawMessage(details),
 				"status":        "pending",
 			},
 		}
@@ -430,7 +432,7 @@ func (s *Server) proposalResult(ctx context.Context, r *http.Request, p tools.Pr
 	return toolResult(map[string]any{
 		"status":      "pending_approval",
 		"approvalId":  appr.ID,
-		"consoleUrl":  consoleURL(r, "/"),
+		"consoleUrl":  consoleURL(base, "/"),
 		"category":    prop.Category,
 		"description": prop.Description,
 		"message":     "This change is waiting for the owner's approval in the Ether console. It has not been applied. Poll approval_status with the approvalId to learn the decision.",
@@ -450,15 +452,11 @@ func toolResult(structured map[string]any, isError bool) map[string]any {
 }
 
 // consoleURL builds an absolute console link for a console route.
-func consoleURL(r *http.Request, route string) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
+func consoleURL(base, route string) string {
 	if !strings.HasPrefix(route, "/") {
 		route = "/" + route
 	}
-	return scheme + "://" + r.Host + "/ether" + route
+	return base + "/ether" + route
 }
 
 func (s *Server) now() time.Time {
@@ -489,8 +487,8 @@ func (s *Server) writeRPC(w http.ResponseWriter, r *http.Request, status int, re
 	_, _ = w.Write(body)
 }
 
-func (s *Server) preflight(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" && originAllowed(r, origin, s.opts.AllowedOrigins) {
+func (s *Server) preflight(w http.ResponseWriter, r *http.Request, allowed bool) {
+	if origin := r.Header.Get("Origin"); origin != "" && allowed {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
 	}

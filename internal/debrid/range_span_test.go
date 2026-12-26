@@ -753,35 +753,29 @@ func TestSeekSpanFallsBackOnClippedRetry(t *testing.T) {
 
 func clippedRetry(t *testing.T, drop int64) {
 	const size, seek, clip = 96 << 20, 4 << 20, 8 << 20
+	const spanEnd = seek + maxAdaptiveSpan - 1
 	r := newEngineRig(t, size, -1)
 	payload, err := DecodePayload(r.pl)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.eng.spans.record(urlHost(payload.URL), r.eng.now(), 1200*time.Millisecond, 160*time.Millisecond, 8<<20)
-	var mu sync.Mutex
-	var ranges []string
-	var clipped int
+	log := &clipLog{}
 	client := *r.eng.hc
 	transport := client.Transport
 	client.Transport = deliveryTransport(func(req *http.Request) (*http.Response, error) {
-		rng := req.Header.Get("Range")
-		var start, end int64
-		fmt.Sscanf(rng, "bytes=%d-%d", &start, &end)
-		mu.Lock()
-		ranges = append(ranges, rng)
-		firstSpan := start == seek && end-start+1 > clip
-		if !firstSpan && end-start+1 > clip {
-			// At the default setting, read-ahead past the span may start a
-			// long request before the clip is known; it falls back on its
-			// own (TestReadAheadSpanFallsBack*). Count the seek's requests.
-			if start < seek+maxAdaptiveSpan {
-				clipped++
-			}
+		q := clipRequest{}
+		fmt.Sscanf(req.Header.Get("Range"), "bytes=%d-%d", &q.start, &q.end)
+		q.mode, _ = req.Context().Value(fetchModeKey{}).(fetchMode)
+		firstSpan := q.mode == fetchUrgent && q.start == seek && q.end == spanEnd
+		if !firstSpan && q.end-q.start+1 > clip {
+			q.clipped = true
 			req = req.Clone(req.Context())
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+clip-1))
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", q.start, q.start+clip-1))
 		}
-		mu.Unlock()
+		log.mu.Lock()
+		log.reqs = append(log.reqs, q)
+		log.mu.Unlock()
 		resp, err := transport.RoundTrip(req)
 		if err == nil && firstSpan {
 			resp.Body = &droppedAfter{ReadCloser: resp.Body, n: drop}
@@ -789,7 +783,7 @@ func clippedRetry(t *testing.T, drop int64) {
 		return resp, err
 	})
 	r.eng.hc = &client
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := newSeekEpoch(t.Context())
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {
@@ -800,51 +794,54 @@ func clippedRetry(t *testing.T, drop int64) {
 	// per-file memory LRU (24 blocks of 64 KiB here) it could drop one first,
 	// and the read would fetch it again. Hold every block of the run so the
 	// check below sees only requests the run itself makes.
-	f := src.(*httpSource).f
+	s := src.(*httpSource)
+	f := s.f
 	f.bmu.Lock()
 	f.mem = lru.New(lru.Options[int64, []byte]{MaxEntries: 1024})
 	f.bmu.Unlock()
 	buf := make([]byte, 3<<20)
-	if _, err := src.(core.ConcurrentRangeReaderAt).ReadAtConcurrentContext(ctx, buf, seek); err != nil {
-		mu.Lock()
-		got := slices.Clone(ranges)
-		mu.Unlock()
-		t.Fatalf("read: %v (ranges %v)", err, got)
+	if _, err := s.ReadAtConcurrentContext(ctx, buf, seek); err != nil {
+		t.Fatalf("read: %v (requests %v)", err, log.snapshot())
 	}
 	if !bytes.Equal(buf, r.media.data[seek:seek+len(buf)]) {
 		t.Fatal("content differs")
 	}
-	// A drop past the read happens after it returns.
-	waitFor(t, "the clipped retry", func() bool { mu.Lock(); defer mu.Unlock(); return clipped > 0 })
-	mu.Lock()
-	seen, clips := slices.Clone(ranges), clipped
-	mu.Unlock()
-	t.Log(seen)
-	if clips != 1 {
-		t.Fatalf("%d requests clipped, want 1: %v", clips, seen)
-	}
+	// A drop past the demanded blocks can happen after the read returns.
+	// Join the foreground request and the read-ahead it started before
+	// inspecting the complete request log.
+	ctx.Value(seekRunsKey{}).(*seekRuns).wait()
+	s.raCtx.Value(seekRunsKey{}).(*seekRuns).wait()
 	resume := seek + drop/testBlock*testBlock
-	// The first request a seek made before covers the read (3 MiB here).
-	want := fmt.Sprintf("bytes=%d-%d", resume, seek+max(freshRunBlocks*testBlock, len(buf))-1)
-	var resumed, again int
-	for _, rng := range seen[1:] {
-		var start, end int64
-		fmt.Sscanf(rng, "bytes=%d-%d", &start, &end)
-		if rng == want {
-			resumed++
+	// The seek requests the full span, retries from the first incomplete
+	// block, and falls back only if the ordinary request still needs bytes.
+	want := []clipRequest{
+		{start: seek, end: spanEnd, mode: fetchUrgent},
+		{start: resume, end: spanEnd, mode: fetchUrgent, clipped: true},
+	}
+	if end := seek + int64(len(buf)); resume < end {
+		want = append(want, clipRequest{start: resume, end: end - 1, mode: fetchUrgent})
+	}
+	seen := log.snapshot()
+	var demand []clipRequest
+	for _, q := range seen {
+		if q.mode == fetchUrgent {
+			demand = append(demand, q)
+			continue
 		}
-		if start >= seek && start < resume {
-			again++
+		if q.start >= seek && q.start < resume {
+			t.Fatalf("published blocks were fetched again: %v", seen)
+		}
+		// Read-ahead outside the original span can start before the clip
+		// is known. A gap inside it only opens after the seek learns the clip.
+		if q.mode == fetchReadAhead && q.clipped && q.start <= spanEnd {
+			t.Fatalf("read-ahead exceeded the learned clip inside the seek span: %v", seen)
 		}
 	}
-	if past := resume >= seek+int64(len(buf)); past && resumed != 0 || !past && resumed != 1 {
-		t.Fatalf("fallback request %s asked %d times: %v", want, resumed, seen)
-	}
-	if again != 0 {
-		t.Fatalf("published blocks were fetched again: %v", seen)
+	if !slices.Equal(demand, want) {
+		t.Fatalf("seek requests = %v, want %v (all requests %v)", demand, want, seen)
 	}
 	next := make([]byte, 1<<20)
-	if _, err := src.(core.ConcurrentRangeReaderAt).ReadAtConcurrentContext(ctx, next, seek+int64(len(buf))); err != nil {
+	if _, err := s.ReadAtConcurrentContext(ctx, next, seek+int64(len(buf))); err != nil {
 		t.Fatalf("read after the run: %v", err)
 	}
 	if !bytes.Equal(next, r.media.data[seek+len(buf):seek+len(buf)+len(next)]) {

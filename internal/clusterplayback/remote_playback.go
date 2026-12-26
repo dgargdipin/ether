@@ -35,6 +35,7 @@ type RemotePlayback struct {
 }
 type remotePreparation struct {
 	activity, sentActivity       time.Time
+	lastPreroll, sentPreroll     time.Time
 	position                     time.Duration
 	state                        string
 	mode, sentMode               uint64
@@ -316,6 +317,7 @@ func (p *RemotePlayback) entryLivenessLocked(e *remotePreparation, now time.Time
 		IsHLS:          e.request.Protocol == "hls" || e.snapshot.Decision == core.DecisionTranscode || e.snapshot.Decision == core.DecisionRemux,
 		ViewerState:    e.state,
 		LastActive:     e.activity,
+		LastPreroll:    e.lastPreroll,
 		IdleTimeout:    p.o.IdleTimeout,
 		PauseRetention: p.o.PauseRetention,
 	}

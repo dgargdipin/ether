@@ -13,6 +13,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
+	"github.com/braedonsaunders/ether/internal/homepublish"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Owner-facing API (internal/admin: viewers, Home Designer, insights).
@@ -52,16 +54,13 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	wctx, cancel := context.WithTimeout(ctx, previewWait)
 	defer cancel()
 	_, pagePreview := previewKey(ctx)
-	// Everyone has no viewer build to wait for. Give the shared catalog
-	// model time to publish on the first preview, just as a new viewer uses
-	// it once it is ready.
-	p := e.home(wctx, user, hc, section, limit, !pagePreview || user.ID == 0)
+	p := e.home(wctx, user, hc, section, limit, !pagePreview)
 	if limit <= 0 {
 		limit = 12
 	}
 	if !inLibrary {
 		for _, hub := range e.CollectionCardHubs(wctx, user, hc, limit) {
-			p.Rows = append(p.Rows, core.HomeRow{HubID: hub.ID, Title: hub.Title, Kind: SourceCollectionCards, Source: core.RowSourceOwner, Hub: hub})
+			p.Rows = append(p.Rows, core.HomeRow{HubID: hub.ID, Title: hub.Title, Kind: e.kindOfHub(hub.ID), Source: core.RowSourceOwner, Hub: hub})
 		}
 		// The front end puts Continue Watching first when the engine did
 		// not place it, and appends Recent Playlists.
@@ -71,7 +70,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 				hasCW = true
 			}
 		}
-		if !hasCW {
+		if !hasCW && e.HomeRowEnabled(ctx, user, hc, "home.continue") {
 			items := e.continueItems(ctx, user, limit)
 			p.Rows = append([]core.HomeRow{legacyRow("home.continue", "Continue Watching", KindContinue,
 				"Titles you're part-way through (Plex's own row).", oneResumePerShow(items))}, p.Rows...)
@@ -90,6 +89,12 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	observe := core.ObserveSkippedRowTitles(ctx)
 	emptiedByRestrictions := map[string]bool{}
 	if e.opts.Allowed != nil {
+		var page []core.Title
+		for i := range p.Rows {
+			page = append(page, p.Rows[i].Items...)
+			page = append(page, p.Rows[i].Hub.Backfill...)
+		}
+		allowed := e.policyFor(ctx, user, page)
 		kept := p.Rows[:0]
 		for i := range p.Rows {
 			row := p.Rows[i]
@@ -97,7 +102,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 			items := make([]core.Title, 0, len(row.Items))
 			reasons := map[core.RatingKey]string{}
 			for _, title := range row.Items {
-				if title.Type == "playlist" || e.opts.Allowed(user, &title) {
+				if title.Type == "playlist" || allowed(&title) {
 					items = append(items, title)
 					if reason, ok := row.ItemReasons[title.Key]; ok {
 						reasons[title.Key] = reason
@@ -109,7 +114,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 			row.Items = items
 			row.Hub.Items = items
 			row.Hub.Backfill = slices.DeleteFunc(slices.Clone(row.Hub.Backfill), func(title core.Title) bool {
-				return !e.opts.Allowed(user, &title)
+				return !allowed(&title)
 			})
 			row.ItemReasons = reasons
 			if before > 0 && len(items) == 0 && (inLibrary || row.Kind != KindContinue) && row.Kind != KindPlaylists {
@@ -194,11 +199,7 @@ func (e *Engine) pageRowIdentity(r *rule, user *core.User, hc core.HubContext, s
 	}
 	switch {
 	case strings.HasPrefix(r.Source, "plugin:"):
-		kind, hubID, source, title = r.Source, r.Source, core.RowSourceOwner, e.sourceTitle(r.Source)
-		if cr, ok := e.cachedOwnerCollection(user, hc, pl, core.PluginListRowID(r.Source, r.row.Source.Params)); ok && cr.Hub.Title != "" {
-			title = cr.Hub.Title
-		}
-		return hubID, kind, title, source
+		return r.Source, r.Source, e.pickedSourceTitle(r, user, hc, pl, spec), core.RowSourceOwner
 	case r.Source == SourceCollection:
 		collID := r.row.Source.Param("collection", "")
 		kind, hubID, source, title = KindCollectionPrefix+collID, "collection."+collID, core.RowSourceOwner, collID
@@ -227,8 +228,8 @@ func (e *Engine) pageRowIdentity(r *rule, user *core.User, hc core.HubContext, s
 	default:
 		hubID = sectionPrefix(section) + "." + info.slug
 	}
-	if r.Name != "" {
-		title = r.Name
+	if name := core.FillRowLibraryName(r.Name, r.libraryName); name != "" {
+		title = name
 	}
 	return hubID, kind, title, source
 }
@@ -239,9 +240,11 @@ func (e *Engine) pageRowIdentity(r *rule, user *core.User, hc core.HubContext, s
 func (e *Engine) pickedSourceTitle(r *rule, user *core.User, hc core.HubContext, pl *pagePlan, spec *core.CollectionSpec) string {
 	switch {
 	case strings.HasPrefix(r.Source, "plugin:"):
+		var cachedTitle string
 		if cr, ok := e.cachedOwnerCollection(user, hc, pl, core.PluginListRowID(r.Source, r.row.Source.Params)); ok {
-			return cr.Hub.Title
+			cachedTitle = cr.Hub.Title
 		}
+		return e.pluginListTitle(r.Source, cachedTitle)
 	case r.Source == SourceCollection:
 		collID := r.row.Source.Param("collection", "")
 		if cr, ok := e.cachedOwnerCollection(user, hc, pl, collID); ok && cr.Hub.Title != "" {
@@ -374,6 +377,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 					}
 				}
 				allowed := e.allowedFor(user)
+				policy := e.policyFor(ctx, user, libScoped)
 				restrictedOut := true
 				for _, it := range libScoped {
 					typ := it.Type
@@ -386,7 +390,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 					if user != nil && !contentrating.Allowed(it.ContentRating, user.MaxContentRating) {
 						continue
 					}
-					if e.opts.Allowed != nil && !e.opts.Allowed(user, &it) {
+					if policy != nil && !policy(&it) {
 						continue
 					}
 					restrictedOut = false
@@ -586,8 +590,10 @@ func (e *Engine) utilityRowsForPlan(ctx context.Context, user *core.User, sectio
 	progressID := prefix + ".inprogress." + suffix
 	if active(progressID, KindContinue) {
 		var progress []candItem
-		for _, it := range e.continueItems(ctx, user, max(50, limit)) {
-			if (section == "" || (section == core.TypeMovie) == (it.t.Type == core.TypeMovie)) && (allow == nil || allow(ctx, user, &it.t)) {
+		items := e.continueItems(ctx, user, max(50, limit))
+		policyCtx := prepareCandidateItems(ctx, user, items)
+		for _, it := range items {
+			if (section == "" || (section == core.TypeMovie) == (it.t.Type == core.TypeMovie)) && (allow == nil || allow(policyCtx, user, &it.t)) {
 				progress = append(progress, it)
 			}
 		}
@@ -654,26 +660,43 @@ func (e *Engine) playlistsRow(ctx context.Context, user *core.User) (core.HomeRo
 	return r, true
 }
 
-func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t core.MediaType, sectionID, limit int, skip map[core.RatingKey]bool, allow func(context.Context, *core.User, *core.Title) bool) []candItem {
-	ctx = core.WithCatalogViewer(ctx, user)
-	fetchLimit := limit + len(skip)
-	if sectionID > 0 && e.opts.LibraryMembers != nil {
-		fetchLimit = max(fetchLimit*4, 50)
+func prepareCandidateItems(ctx context.Context, user *core.User, items []candItem) context.Context {
+	prepare := core.CandidateTitlePreparation(ctx)
+	if prepare == nil {
+		return ctx
 	}
-	q := core.BrowseQuery{Filter: core.Filter{Type: t, KnownAddedDate: true, MaxContentRating: user.MaxContentRating}, Sort: core.SortAdded, Desc: true, Limit: fetchLimit, NoTotal: true, ListDisplayFacts: true}
-	pool, scoped := e.scopedLibraryPool(ctx, core.LibraryID(sectionID), t)
-	var titles []core.Title
-	if scoped {
-		if pool == nil {
-			return nil
+	titles := make([]core.Title, 0, len(items))
+	for _, item := range items {
+		titles = append(titles, item.t)
+	}
+	return prepare(ctx, user, titles)
+}
+
+func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t core.MediaType, sectionID, limit int, skip map[core.RatingKey]bool, allow func(context.Context, *core.User, *core.Title) bool) []candItem {
+	ctx = core.WithSearchLocalOnly(core.WithLocalResponse(core.WithCatalogViewer(ctx, user)))
+	prefix := limit + len(skip)
+	fetchLimit := prefix
+	if sectionID > 0 && e.opts.LibraryMembers != nil {
+		fetchLimit = max(prefix*4, libraryPoolPageSize)
+	}
+	var personal []core.Title
+	if sectionID > 0 && e.opts.PersonalRecent != nil {
+		var err error
+		personal, err = e.opts.PersonalRecent(ctx, user, core.LibraryID(sectionID), fetchLimit)
+		if err != nil {
+			personal = nil
 		}
-		titles = pool.recent
-	} else {
-		var page core.Page
+	}
+	if allow == nil && len(personal) == 0 && prefix > 0 && e.opts.BrowsePageLibrary != nil {
+		// The catalogue already applies the library and rating predicates.
+		// Only the known Home overlaps can consume positions in this window.
+		fetchLimit = prefix
+	}
+	var page core.Page
+	if t != core.TypeHomeVideo {
+		q := core.BrowseQuery{Filter: core.Filter{Type: t, KnownAddedDate: true, MaxContentRating: user.MaxContentRating}, Sort: core.SortAdded, Desc: true, Limit: fetchLimit, NoTotal: true}
 		var err error
 		if sectionID > 0 && e.opts.BrowsePageLibrary != nil {
-			// Mixed libraries have no per-media pool. Page their stored
-			// membership directly so older local titles still reach this row.
 			page, err = e.opts.BrowsePageLibrary(ctx, core.LibraryID(sectionID), q)
 		} else {
 			page, err = e.catalog.Browse(ctx, q)
@@ -681,38 +704,25 @@ func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t
 		if err != nil {
 			return nil
 		}
-		titles = page.Items
 	}
-	out := make([]candItem, 0, len(titles))
-	for _, it := range titles {
-		if !scoped || titleAllowedByRating(&it, user.MaxContentRating) && (e.opts.Allowed == nil || e.opts.Allowed(user, &it)) {
+	out := make([]candItem, 0, len(page.Items))
+	allowed := e.policyFor(ctx, user, page.Items)
+	for _, it := range page.Items {
+		if titleAllowedByRating(&it, user.MaxContentRating) && (allowed == nil || allowed(&it)) {
 			out = append(out, candItem{t: it})
 		}
 	}
-	if scoped {
-		keys := make([]core.RatingKey, 0, len(out))
-		for _, item := range out {
-			keys = append(keys, item.t.Key)
+	out = e.filterLibraryCandItems(ctx, sectionID, out)
+	if len(personal) > 0 {
+		for _, it := range personal {
+			out = append(out, candItem{t: it})
 		}
-		members, _, stillScoped, err := e.opts.LibraryMembers(ctx, core.LibraryID(sectionID), keys)
-		if err != nil || !stillScoped {
-			return nil
-		}
-		out = slices.DeleteFunc(out, func(item candItem) bool { return !members[item.t.Key] })
-	} else {
-		out = e.filterLibraryCandItems(ctx, sectionID, out)
-	}
-	if sectionID > 0 && e.opts.PersonalRecent != nil {
-		if personal, perr := e.opts.PersonalRecent(ctx, user, core.LibraryID(sectionID), fetchLimit); perr == nil && len(personal) > 0 {
-			for _, it := range personal {
-				out = append(out, candItem{t: it})
-			}
-			slices.SortStableFunc(out, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
-		}
+		slices.SortStableFunc(out, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
 	}
 	removedOverlap := false
+	policyCtx := prepareCandidateItems(ctx, user, out)
 	out = slices.DeleteFunc(out, func(item candItem) bool {
-		if allow != nil && !allow(ctx, user, &item.t) {
+		if allow != nil && !allow(policyCtx, user, &item.t) {
 			return true
 		}
 		if skip[item.t.Key] {
@@ -770,21 +780,20 @@ func (e *Engine) Refresh(ctx context.Context, user *core.User) error {
 // Taste returns the viewer's taste profile (from the cached model when
 // there is one).
 func (e *Engine) Taste(ctx context.Context, user *core.User) (*core.TasteProfile, error) {
-	ctx = core.WithCatalogViewer(ctx, user)
+	ctx = withTasteDetail(core.WithCatalogViewer(ctx, user))
 	if user == nil {
 		return nil, fmt.Errorf("personalize: no user")
 	}
-	e.mu.Lock()
-	var ts *Taste
-	if m := e.models[user.ID]; m != nil {
-		ts = m.taste
-	}
-	e.mu.Unlock()
+	ts := e.detailedTaste(ctx, e.readyViewerModel(ctx, user))
 	if ts == nil {
-		var err error
-		if ts, _, err = e.buildTaste(ctx, *user); err != nil {
+		e.ensureModel(user.ID)
+		// The editor still needs the saved corrections to compute its
+		// conditional-write token while the taste publication is pending.
+		overrides, err := e.store.overrides(ctx, user.ID)
+		if err != nil {
 			return nil, err
 		}
+		ts = &Taste{UserID: user.ID, Overrides: overrides}
 	}
 	return ts.Profile(e.opts.ImageURL), nil
 }
@@ -863,6 +872,7 @@ type lightCollectionSpecSource interface {
 
 type activityResult struct {
 	since time.Time
+	users []core.User
 	views map[int64][]viewing
 }
 
@@ -876,11 +886,20 @@ func (e *Engine) activity(ctx context.Context, since time.Time) (*activityResult
 	if e.actRes != nil && !e.actRes.since.After(since) && e.now().Sub(e.actAt) < activityTTL {
 		return e.actRes, nil
 	}
+	res, err := e.collectActivity(ctx, since)
+	if err != nil {
+		return nil, err
+	}
+	e.actRes, e.actAt = res, e.now()
+	return res, nil
+}
+
+func (e *Engine) collectActivity(ctx context.Context, since time.Time) (*activityResult, error) {
 	users, err := e.allUsers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	res := &activityResult{since: since, views: map[int64][]viewing{}}
+	res := &activityResult{since: since, users: users, views: map[int64][]viewing{}}
 	plays, err := e.store.plays(ctx, 0, since)
 	if err != nil {
 		return nil, err
@@ -941,7 +960,6 @@ func (e *Engine) activity(ctx context.Context, since time.Time) (*activityResult
 		}
 		res.views[u.ID] = viewingsFrom(in)
 	}
-	e.actRes, e.actAt = res, e.now()
 	return res, nil
 }
 
@@ -1008,14 +1026,74 @@ func (e *Engine) Activity(ctx context.Context, days int) ([]core.ActivityDay, er
 	return out, nil
 }
 
-// ViewerStats summarises each viewer's last 30 days.
+// ViewerStats returns a snapshot for the requested viewers. Refreshing the
+// aggregate never queries history on this path. A cold read signals the
+// scheduler and returns the usual empty totals while the snapshot is built.
+const viewerStatsOutputKind = "viewer-stats-v1"
+
+// ViewerStats reads the last published aggregates by viewer. On first use,
+// the scheduler refreshes missing or stale statistics off the request path.
 func (e *Engine) ViewerStats(ctx context.Context, userIDs []int64) (map[int64]core.ViewerStats, error) {
-	since := e.now().AddDate(0, 0, -30)
-	res, err := e.activity(ctx, since)
+	scopes := make([]string, len(userIDs))
+	for i, id := range userIDs {
+		scopes[i] = modelOutputScope(id)
+	}
+	// One statement reads the aggregate stamp and every requested viewer, so
+	// a list of viewers costs the same number of queries at any size.
+	var present bool
+	stamp, published, err := homepublish.ReadScopes[bool, core.ViewerStats](ctx, e.opts.DB, viewerStatsOutputKind, scopes, &present)
 	if err != nil {
 		return nil, err
 	}
-	e.rec.flush(ctx)
+	stale := !present || e.now().Sub(stamp.At) >= e.opts.RefreshEvery
+	repair := stamp.Invalid
+	out := make(map[int64]core.ViewerStats, len(userIDs))
+	for i, id := range userIDs {
+		stats := published[scopes[i]]
+		stats.UserID = id
+		out[id] = stats
+	}
+	if repair {
+		e.viewerStatsRepair.Store(true)
+	}
+	if e.viewerStatsWake != nil && (stale || repair) {
+		select {
+		case e.viewerStatsWake <- struct{}{}:
+		default:
+		}
+	}
+	return out, nil
+}
+
+func (e *Engine) refreshViewerStats(ctx context.Context, first bool) error {
+	ctx = homeBuildDB(ctx, first)
+	unlock, acquired, err := store.TrySessionLock(ctx, e.opts.DB, "home-viewer-stats")
+	if err != nil || !acquired {
+		return err
+	}
+	if unlock != nil {
+		defer unlock()
+	}
+	stats, err := e.collectViewerStats(ctx)
+	if err != nil {
+		return err
+	}
+	artifacts := make([]homepublish.Artifact, 0, len(stats)+1)
+	artifacts = append(artifacts, homepublish.Artifact{Kind: viewerStatsOutputKind, Value: true})
+	for id, snapshot := range stats {
+		artifacts = append(artifacts, homepublish.Artifact{Kind: viewerStatsOutputKind, Scope: modelOutputScope(id),
+			Value: snapshot, ViewerID: id})
+	}
+	_, err = homepublish.ReplaceKind(ctx, e.opts.DB, viewerStatsOutputKind, e.now(), artifacts...)
+	return err
+}
+
+func (e *Engine) collectViewerStats(ctx context.Context) (map[int64]core.ViewerStats, error) {
+	since := e.now().AddDate(0, 0, -30)
+	res, err := e.collectActivity(ctx, since)
+	if err != nil {
+		return nil, err
+	}
 	seen, err := e.store.lastSeen(ctx)
 	if err != nil {
 		return nil, err
@@ -1024,8 +1102,18 @@ func (e *Engine) ViewerStats(ctx context.Context, userIDs []int64) (map[int64]co
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[int64]core.ViewerStats, len(userIDs))
-	for _, id := range userIDs {
+	ids := make(map[int64]bool, len(res.users))
+	for _, user := range res.users {
+		ids[user.ID] = true
+	}
+	for id := range seen {
+		ids[id] = true
+	}
+	for id := range delivered {
+		ids[id] = true
+	}
+	out := make(map[int64]core.ViewerStats, len(ids))
+	for id := range ids {
 		delivery := delivered[id]
 		st := core.ViewerStats{UserID: id, LastActive: seen[id], Plays30d: delivery.plays}
 		if delivery.last.After(st.LastActive) {

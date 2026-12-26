@@ -49,6 +49,7 @@ func (d frameNotifyingDecoder) Next(ctx context.Context) (transcode.RawFrame, er
 // Reopening that playlist must not replay old source PTS. The screen remains
 // until the same live playlist publishes genuinely new media.
 func TestBroadcastStaleLivePlaylistDoesNotReplay(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real ffmpeg stale live HLS")
 	}

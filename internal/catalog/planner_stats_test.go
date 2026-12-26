@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -74,4 +75,41 @@ func TestCatalogTitlesKeepCompleteStatisticsAsTheyGrow(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(db, "after Maintain", 40000)
+}
+
+// A new library gets its first statistics at the first look that its titles
+// wake, in whatever batches they come.
+func TestNewLibraryGetsStatisticsAtItsFirstLook(t *testing.T) {
+	for _, batch := range []int{1, 64, 250} {
+		c := newChunkTestCatalog(t)
+		if store.DialectOf(c.db) != store.SQLite {
+			t.Skip("PostgreSQL analyses its tables itself")
+		}
+		ctx := t.Context()
+		c.plannerStatsWake = make(chan struct{}, 1)
+		for n := 0; ; {
+			titles := make([]core.Title, batch)
+			for i := range titles {
+				n++
+				titles[i] = core.Title{Key: core.MovieKey(int64(n)), Type: core.TypeMovie, Title: "Film " + strconv.Itoa(n)}
+			}
+			if err := c.upsertMany(ctx, titles, upsertOpts{browsable: true}); err != nil {
+				t.Fatal(err)
+			}
+			if len(c.plannerStatsWake) == 0 {
+				if n > 2000 {
+					t.Fatalf("batches of %d: %d titles woke nobody", batch, n)
+				}
+				continue
+			}
+			if err := c.refreshGrownTitleStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var rows int
+			if err := c.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 WHERE tbl='catalog_titles' AND idx='catalog_titles_sort'),0)`).Scan(&rows); err != nil || rows != n {
+				t.Fatalf("batches of %d: statistics of %d rows after the look at %d titles: %v", batch, rows, n, err)
+			}
+			break
+		}
+	}
 }

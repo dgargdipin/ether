@@ -11,6 +11,7 @@ import (
 // StepAside explain causes, as the console shows them. Each names one concrete
 // reason a title is or is not hidden, so the owner never has to guess.
 const (
+	StepAsideCauseServerOffline   = "server_offline"
 	StepAsideCauseHeld            = "held"             // a step-aside server holds it; Ether hides it
 	StepAsideCauseMissingEpisodes = "missing_episodes" // the server is missing aired episodes; the show stays visible
 	StepAsideCauseNoEpisodeList   = "no_episode_list"  // Ether has not loaded this show's episode list yet
@@ -40,7 +41,8 @@ type StepAsideExplanation struct {
 	Missing      []string `json:"missing"`
 	MissingMore  int      `json:"missingMore"`
 	// Scan state of the servers consulted (worst of them).
-	ScanState string `json:"scanState"`
+	ScanState        string `json:"scanState"`
+	UnreachableSince int64  `json:"unreachableSince,omitempty"`
 }
 
 const stepAsideExplainMissingCap = 50
@@ -83,26 +85,31 @@ func (s *Servers) ExplainStepAside(ctx context.Context, key core.RatingKey) (Ste
 }
 
 type explainServer struct {
-	id    int64
-	name  string
-	state string
+	id           int64
+	name         string
+	state        string
+	offlineSince int64
 }
 
 func (s *Servers) stepAsideServers(ctx context.Context) ([]explainServer, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,held_synced_at,held_capped,held_failures,problem
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,held_synced_at,held_capped,held_failures,problem,unreachable_since
 		FROM plexwatch_pms WHERE step_aside<>0 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []explainServer
+	cutoff := core.StepAsideOfflineCutoff(s.now())
 	for rows.Next() {
 		var e explainServer
 		var syncedAt int64
 		var failures, capped int
 		var problem string
-		if err := rows.Scan(&e.id, &e.name, &syncedAt, &capped, &failures, &problem); err != nil {
+		if err := rows.Scan(&e.id, &e.name, &syncedAt, &capped, &failures, &problem, &e.offlineSince); err != nil {
 			return nil, err
+		}
+		if e.offlineSince > cutoff {
+			e.offlineSince = 0
 		}
 		e.state = stepAsideStateFrom(syncedAt, capped != 0, failures, problem)
 		out = append(out, e)
@@ -133,15 +140,23 @@ func (s *Servers) explainMovie(ctx context.Context, out StepAsideExplanation, ke
 	if err != nil {
 		return out, err
 	}
+	var offline explainServer
 	for _, e := range servers {
-		if _, ok := holders[e.id]; ok {
+		if _, ok := holders[e.id]; !ok {
+			continue
+		}
+		if e.offlineSince == 0 {
 			out.Servers = append(out.Servers, e.name)
+		} else if offline.id == 0 {
+			offline = e
 		}
 	}
 	switch {
 	case len(out.Servers) > 0:
 		out.Hidden = true
 		out.Cause = StepAsideCauseHeld
+	case offline.id != 0:
+		out.setOffline(offline)
 	case out.ScanState == StepAsideStateFailed:
 		out.Cause = StepAsideCauseScanFailed
 	case out.ScanState == StepAsideStateMatching:
@@ -162,13 +177,39 @@ func (s *Servers) explainShow(ctx context.Context, out StepAsideExplanation, key
 	copies := make(map[int64]core.StepAsideShowCopy)
 	if snapshot != nil {
 		for _, server := range servers {
-			if copy, ok := snapshot.ShowCopies[key][server.id]; ok {
+			if copy, ok := snapshot.ShowCopies[key][server.id]; ok && server.offlineSince == 0 {
 				copies[server.id] = copy
 			}
 		}
 	}
+	var schedule core.StepAsideSchedule
+	var serverID int64
+	var best core.StepAsideCounts
+	if len(copies) > 0 || hasOfflineStepAsideServer(servers) {
+		var err error
+		schedule, err = s.stepAsideAiredForExplanation(ctx, key)
+		if err != nil {
+			return out, err
+		}
+		serverID, best = schedule.BestCopy(copies, 0)
+		if !best.Complete() && len(schedule.Aired) > 0 {
+			for _, server := range servers {
+				if server.offlineSince == 0 {
+					continue
+				}
+				copy, err := s.retainedShowCopy(ctx, server.id, key)
+				if err != nil {
+					return out, err
+				}
+				if counts := schedule.Counts(copy); counts.Complete() {
+					out.setOffline(server)
+					out.AiredRegular, out.HeldEpisodes = counts.Aired, counts.Held
+					return out, nil
+				}
+			}
+		}
+	}
 	if len(copies) == 0 {
-		// No step-aside server holds any episode of this show.
 		switch out.ScanState {
 		case StepAsideStateFailed:
 			out.Cause = StepAsideCauseScanFailed
@@ -182,11 +223,6 @@ func (s *Servers) explainShow(ctx context.Context, out StepAsideExplanation, key
 		return out, nil
 	}
 
-	schedule, err := s.stepAsideAiredForExplanation(ctx, key)
-	if err != nil {
-		return out, err
-	}
-	serverID, best := schedule.BestCopy(copies, 0)
 	held := copies[serverID]
 	for _, server := range servers {
 		if server.id == serverID {
@@ -230,6 +266,42 @@ func (s *Servers) explainShow(ctx context.Context, out StepAsideExplanation, key
 	}
 	out.Cause = StepAsideCauseMissingEpisodes
 	return out, nil
+}
+
+func (out *StepAsideExplanation) setOffline(server explainServer) {
+	out.Cause = StepAsideCauseServerOffline
+	out.UnreachableSince = server.offlineSince
+	out.Servers = []string{server.name}
+}
+
+func hasOfflineStepAsideServer(servers []explainServer) bool {
+	for _, server := range servers {
+		if server.offlineSince > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Servers) retainedShowCopy(ctx context.Context, serverID int64, show core.RatingKey) (core.StepAsideShowCopy, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT h.rating_key FROM `+heldWithAncestry+`
+		WHERE h.server_id=? AND h.show_key=? AND `+heldShowKey+`=? AND `+heldKeyKind+`=4
+		UNION
+		SELECT h.rating_key FROM catalog_allocated_child a JOIN plexwatch_pms_held h ON h.rating_key=a.key
+		WHERE a.show_key=? AND h.server_id=? AND `+heldKeyKind+`=4`, serverID, show, show, show, serverID)
+	if err != nil {
+		return core.StepAsideShowCopy{}, err
+	}
+	defer rows.Close()
+	copy := core.StepAsideShowCopy{Episodes: make(map[core.RatingKey]struct{})}
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return core.StepAsideShowCopy{}, err
+		}
+		copy.Episodes[key] = struct{}{}
+	}
+	return copy, rows.Err()
 }
 
 // movieHolders returns the ids of step-aside servers holding key.

@@ -23,9 +23,46 @@ func (i *instance) versionScope(r *http.Request, viewer *frontend.Viewer) (front
 	return scope, err
 }
 
-// In resolveSourceStored, notStored reports that a stored
-// lookup in this request already found no row for handle: Resolve reads
-// that same row first, so it is skipped and fails as it would have.
+// resolveItem resolves a catalogue ID for an authenticated request. A stale
+// version can name its title, but only a current version supplies a release
+// for detail pages. Callers still apply the route's own item policy.
+func (i *instance) resolveItem(r *http.Request, viewer *frontend.Viewer, id string) (frontend.VersionTarget, bool, error) {
+	key, err := ids.ParseRatingKeyGUID(id)
+	if err == nil || i.host.VersionHandles == nil || viewer == nil || id == "" {
+		return frontend.VersionTarget{Item: key}, false, err
+	}
+	scope, ok := i.listScope(r, viewer)
+	if !ok {
+		return frontend.VersionTarget{}, false, err
+	}
+	if target, ok := i.resolveItemVersion(r, scope, id); ok {
+		return target, true, nil
+	}
+	if stale, ok := i.host.VersionHandles.(frontend.StaleVersionResolver); ok {
+		if item, e := stale.ResolveStaleParent(i.identityContext(r), scope, id); e == nil && item != 0 {
+			return frontend.VersionTarget{Item: item}, false, nil
+		}
+	}
+	return frontend.VersionTarget{}, false, err
+}
+
+func (i *instance) resolveItemKey(r *http.Request, viewer *frontend.Viewer, id string) (frontend.RatingKey, error) {
+	target, _, err := i.resolveItem(r, viewer, id)
+	return target.Item, err
+}
+
+func (i *instance) resolveItemVersion(r *http.Request, scope frontend.VersionScope, handle string) (frontend.VersionTarget, bool) {
+	if i.host.VersionHandles == nil {
+		return frontend.VersionTarget{}, false
+	}
+	if target, err := i.host.VersionHandles.Resolve(i.identityContext(r), scope, handle); err == nil && target.Item != 0 {
+		return target, true
+	}
+	return i.resolveListedItem(r, scope, handle)
+}
+
+// In resolveSourceStored, notStored reports that this request already
+// found no selector for the handle.
 func (i *instance) resolveSourceStored(r *http.Request, scope frontend.VersionScope, handle string, notStored bool) (frontend.RatingKey, string, string, error) {
 	// Item lists hand out version handles. Check those before detail handles so
 	// a play does not pay for a detail-source miss on every start.
@@ -83,9 +120,8 @@ type storedSourceLookup struct {
 	err    error
 }
 
-// lookupStoredSource maps handle through its stored row only: one quiet read,
-// no offer listing and no write, so it may run before or alongside the item
-// authorization without changing what the request does.
+// lookupStoredSource maps the selector without preparing a source. This can
+// run alongside item authorization.
 func (i *instance) lookupStoredSource(r *http.Request, scope frontend.VersionScope, handle string) storedSourceLookup {
 	stored, ok := i.host.VersionHandles.(frontend.StoredVersionLookup)
 	if !ok {

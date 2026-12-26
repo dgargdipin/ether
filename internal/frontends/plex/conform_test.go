@@ -274,6 +274,9 @@ func TestDetailConformsToPMS(t *testing.T) {
 				related := fightClub
 				related.CollectionID, related.CollectionName = 1, "Fincher"
 				f.srv.recommender().(*fakeRecommender).related = []core.Hub{{ID: "movie.similar", Title: "More Like This", Type: core.TypeMovie, Context: "hub.movie.similar", Items: []core.Title{related}}}
+				// The related row carries the colours of a title a client
+				// has focused.
+				f.loadBackdrops(t, related.Key)
 				hdr := []string{"Accept", "application/xml"}
 				if jsonMode {
 					hdr = jsonAccept

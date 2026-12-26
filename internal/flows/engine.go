@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/jsonvalue"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
@@ -47,6 +48,10 @@ type EngineOptions struct {
 	Logger     *slog.Logger
 	Now        func() time.Time
 
+	// TickInterval is the first retry delay after a failed sweep (doubling
+	// to a minute). The leader never polls: it sleeps until the next stored
+	// deadline or a wake. Only a Store that cannot report its next deadline
+	// (no NextDueAt) is swept every TickInterval.
 	TickInterval  time.Duration
 	LeaseDuration time.Duration
 	MaxWorkers    int
@@ -103,6 +108,13 @@ type Engine struct {
 	workCh   chan struct{}
 	outboxCh chan struct{}
 	reloadCh chan struct{}
+
+	// outboxRetry is set when a drain left rows behind; the next sweep or
+	// retry drains again.
+	outboxRetry atomic.Bool
+	// idleHook, in tests, is called each time the leader loop is about to
+	// block, with the deadline it armed (zero: none).
+	idleHook func(at time.Time)
 }
 
 var _ Runtime = (*Engine)(nil)
@@ -236,6 +248,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	if e.store == nil {
 		return errors.New("flows: Engine requires a non-nil Store")
 	}
+	// Automation is background work: its writes queue behind requests and
+	// never preempt online upgrade work.
+	ctx = store.WithBackgroundDB(ctx)
 
 	useBridge := e.bridge != nil && (e.opts.EnableBridge || (e.opts.Cluster != nil && e.opts.Cluster.Mode() != cluster.ModeSolo))
 	var bridgeWG sync.WaitGroup
@@ -311,58 +326,136 @@ func (e *Engine) runLeader(ctx context.Context) {
 	var workerWG sync.WaitGroup
 	defer workerWG.Wait()
 
-	// Immediate startup sweep: drain any unacked outbox rows and recover any
-	// runs/waiters/schedules left over from a previous leader.
-	e.drainOutbox(ctx)
-	e.stepLeaderWork(ctx, sem, &workerWG)
-
-	ticker := time.NewTicker(e.opts.TickInterval)
-	defer ticker.Stop()
-
-	var prune <-chan time.Time
+	// The loop sleeps until the earliest stored deadline (a delayed run, a
+	// waiter's timeout, a schedule, a lease), a retry after a failed sweep,
+	// or a wake: an event, an outbox ping, a definition change, a cluster
+	// resync, a run created or finished. An idle runtime arms no timer and
+	// makes no query.
+	var (
+		nextDue time.Time // earliest stored deadline at the last sweep
+		retryAt time.Time // a failed or unfinished sweep runs again here
+		retries int
+		pruneAt time.Time // retention runs here; zero while nothing changed
+	)
 	if !e.opts.ScheduleRetentionExternally {
-		ticker := time.NewTicker(e.opts.PruneInterval)
-		defer ticker.Stop()
-		prune = ticker.C
+		// History left by an earlier run of this server is pruned once;
+		// after that only work the engine does arms another prune.
+		pruneAt = e.now().Add(e.opts.PruneInterval)
+	}
+	failed := func(outbox bool) {
+		if outbox {
+			e.outboxRetry.Store(true)
+		}
+		retryAt = e.now().Add(min(e.opts.TickInterval<<min(retries, 6), time.Minute))
+		retries++
+	}
+	sweep := func(drain bool) {
+		if drain || e.outboxRetry.Swap(false) {
+			if !e.drainOutbox(ctx) {
+				failed(true)
+			}
+		}
+		res := e.stepLeaderWork(ctx, sem, &workerWG)
+		if res.worked && !e.opts.ScheduleRetentionExternally && pruneAt.IsZero() {
+			pruneAt = e.now().Add(e.opts.PruneInterval)
+		}
+		if res.more {
+			e.kickWork()
+		}
+		next, err := e.nextDue(ctx)
+		if err != nil && ctx.Err() == nil {
+			e.logger.Warn("flows: read next due time failed", "err", err)
+		}
+		nextDue = next
+		switch {
+		case res.failed || err != nil:
+			failed(false)
+		case !e.outboxRetry.Load():
+			retryAt, retries = time.Time{}, 0
+		}
 	}
 
+	// Immediate startup sweep: drain any unacked outbox rows and recover any
+	// runs/waiters/schedules left over from a previous leader.
+	sweep(true)
+
 	for {
+		var fired <-chan time.Time
+		var timer *time.Timer
+		if at := earliest(nextDue, retryAt, pruneAt); !at.IsZero() {
+			timer = time.NewTimer(max(at.Sub(e.now()), 0))
+			fired = timer.C
+		}
+		if e.idleHook != nil {
+			e.idleHook(earliest(nextDue, retryAt, pruneAt))
+		}
 		select {
 		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
 			return
 
 		case ev, ok := <-busCh:
 			if !ok {
 				busCh = nil
-				continue
+				break
 			}
 			e.handleLocalBusEvent(ctx, ev)
 
 		case <-e.outboxCh:
-			e.drainOutbox(ctx)
+			if !e.drainOutbox(ctx) {
+				failed(true)
+			}
 
 		case <-e.reloadCh:
 			if err := e.ReloadFlows(ctx); err != nil && ctx.Err() == nil {
 				e.logger.Warn("flows: reload failed", "err", err)
 			}
 			e.broadcastSubscriptions(ctx)
-			e.kickWork()
+			sweep(false)
 
 		case <-e.workCh:
-			e.stepLeaderWork(ctx, sem, &workerWG)
+			sweep(false)
 
-		case <-ticker.C:
-			// Periodic fallback sweep handles delays, waiter timeouts, schedules,
-			// lease expiry recovery, and any missed clusterbus wake pings.
-			e.drainOutbox(ctx)
-			e.stepLeaderWork(ctx, sem, &workerWG)
-
-		case <-prune:
-			if err := e.Prune(ctx); err != nil && ctx.Err() == nil {
-				e.logger.Warn("flows: retention failed", "err", err)
+		case <-fired:
+			now := e.now()
+			if !pruneAt.IsZero() && !now.Before(pruneAt) {
+				pruneAt = time.Time{}
+				if err := e.Prune(ctx); err != nil && ctx.Err() == nil {
+					e.logger.Warn("flows: retention failed", "err", err)
+				}
+			}
+			if (!nextDue.IsZero() && !now.Before(nextDue)) || (!retryAt.IsZero() && !now.Before(retryAt)) {
+				sweep(false)
 			}
 		}
+		if timer != nil {
+			timer.Stop()
+		}
 	}
+}
+
+// earliest returns the earliest non-zero time, or zero.
+func earliest(times ...time.Time) time.Time {
+	var at time.Time
+	for _, t := range times {
+		if !t.IsZero() && (at.IsZero() || t.Before(at)) {
+			at = t
+		}
+	}
+	return at
+}
+
+// nextDue reads the earliest stored deadline ahead. A store without one
+// is swept every TickInterval, the way every store used to be.
+func (e *Engine) nextDue(ctx context.Context) (time.Time, error) {
+	now := e.now().UTC()
+	ds, ok := e.store.(dueStore)
+	if !ok {
+		return now.Add(e.opts.TickInterval), nil
+	}
+	return ds.NextDueAt(ctx, now)
 }
 
 func (e *Engine) handleLocalBusEvent(ctx context.Context, ev events.Envelope) {
@@ -374,7 +467,10 @@ func (e *Engine) handleLocalBusEvent(ctx context.Context, ev events.Envelope) {
 			e.logger.Warn("flows: failed to persist durable local event to outbox", "event", ev.Type, "err", err)
 			// Fall through to direct ingestion so the event is still processed.
 		} else {
-			e.drainOutbox(ctx)
+			if !e.drainOutbox(ctx) {
+				e.outboxRetry.Store(true)
+				e.kickWork()
+			}
 			return
 		}
 	}
@@ -522,6 +618,10 @@ type outcomeStore interface {
 	RecordFlowOutcome(ctx context.Context, flowID string, status RunStatus, finishedAt time.Time, autoDisableAfter int, errMsg string) (streak int, autoDisabled bool, disabledReason string, err error)
 }
 
+type dueStore interface {
+	NextDueAt(ctx context.Context, now time.Time) (time.Time, error)
+}
+
 type scheduleStore interface {
 	SyncFlowSchedules(ctx context.Context, f Flow, now time.Time) error
 	ListDueSchedules(ctx context.Context, now time.Time, limit int) ([]ScheduleEntry, error)
@@ -534,29 +634,37 @@ type outboxCommitStore interface {
 
 // --- Outbox draining & event ingestion ---
 
-func (e *Engine) drainOutbox(ctx context.Context) {
+// drainOutbox ingests pending outbox rows. It reports false when rows are
+// left behind (a store error, or more than one drain's worth), so the
+// leader drains again.
+func (e *Engine) drainOutbox(ctx context.Context) (done bool) {
 	if e.outbox == nil {
-		return
+		return true
 	}
 	woke := false
+	defer func() {
+		if woke {
+			e.kickWork()
+		}
+	}()
 	// Bounded batches per drain call so other leader work is never starved.
 	for range 16 {
 		if ctx.Err() != nil {
-			return
+			return true
 		}
 		rows, err := e.outbox.ListPending(ctx, defaultOutboxBatch)
 		if err != nil {
 			if ctx.Err() == nil {
 				e.logger.Warn("flows: list pending outbox failed", "err", err)
 			}
-			return
+			return false
 		}
 		if len(rows) == 0 {
-			break
+			return true
 		}
 		for _, row := range rows {
 			if ctx.Err() != nil {
-				return
+				return true
 			}
 			var ev events.Envelope
 			if err := json.Unmarshal(row.Envelope, &ev); err != nil {
@@ -566,22 +674,22 @@ func (e *Engine) drainOutbox(ctx context.Context) {
 			}
 			runsCreated, waitersMatched, err := e.ingestEvent(ctx, ev, row.ID)
 			if err != nil {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && !errors.Is(err, errAdmissionPending) {
 					e.logger.Warn("flows: ingest outbox event failed", "outboxId", row.ID, "event", ev.Type, "err", err)
 				}
-				return
+				return false
 			}
 			if runsCreated > 0 || waitersMatched > 0 {
 				woke = true
 			}
 		}
 		if len(rows) < defaultOutboxBatch {
-			break
+			return true
 		}
 	}
-	if woke {
-		e.kickWork()
-	}
+	// More rows than one drain takes: drain again after other work.
+	e.kickOutbox()
+	return true
 }
 
 func (e *Engine) ingestEvent(ctx context.Context, ev events.Envelope, outboxID int64) (runsCreated int, waitersMatched int, err error) {
@@ -688,7 +796,7 @@ func (e *Engine) ingestEvent(ctx context.Context, ev events.Envelope, outboxID i
 						}
 					}
 					if _, ok := e.store.(outboxCommitStore); ok {
-						admission = &eventAdmission{id: runID}
+						admission = &eventAdmission{id: runID, eventID: ev.ID}
 					}
 				}
 
@@ -840,16 +948,28 @@ func (e *Engine) buildThrottledRun(f Flow, kind NodeKind, ev events.Envelope, no
 
 // --- Due-work orchestration (waiter expiry, schedules, run claiming & worker pool) ---
 
-func (e *Engine) stepLeaderWork(ctx context.Context, sem chan struct{}, wg *sync.WaitGroup) {
+// stepResult is how one leader sweep ended.
+type stepResult struct {
+	failed bool // a store call failed or admission was pending: retry later
+	more   bool // a full batch was claimed: sweep again at once
+	worked bool // the sweep expired, scheduled or claimed something
+}
+
+func (e *Engine) stepLeaderWork(ctx context.Context, sem chan struct{}, wg *sync.WaitGroup) (res stepResult) {
 	if ctx.Err() != nil {
-		return
+		return res
 	}
-	e.expireDueWaiters(ctx)
-	e.processDueSchedules(ctx)
+	expired, ok := e.expireDueWaiters(ctx)
+	res.failed = !ok
+	res.worked = expired
+	scheduled, ok := e.processDueSchedules(ctx)
+	res.failed = res.failed || !ok
+	res.worked = res.worked || scheduled
 
 	avail := cap(sem) - len(sem)
 	if avail <= 0 {
-		return
+		// Every worker is busy; each one kicks a sweep when it finishes.
+		return res
 	}
 	claimLimit := min(avail, defaultClaimBatch)
 	runs, err := e.store.ClaimDueRuns(ctx, e.nodeID, e.now().UTC(), e.opts.LeaseDuration, claimLimit)
@@ -857,13 +977,16 @@ func (e *Engine) stepLeaderWork(ctx context.Context, sem chan struct{}, wg *sync
 		if ctx.Err() == nil {
 			e.logger.Warn("flows: claim due runs failed", "err", err)
 		}
-		return
+		res.failed = true
+		return res
 	}
+	res.more = len(runs) == claimLimit
+	res.worked = res.worked || len(runs) > 0
 	for _, r := range runs {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			return
+			return res
 		}
 		wg.Add(1)
 		go func(run Run) {
@@ -876,6 +999,7 @@ func (e *Engine) stepLeaderWork(ctx context.Context, sem chan struct{}, wg *sync
 			e.runClaimed(ctx, run)
 		}(r)
 	}
+	return res
 }
 
 // ProcessPending performs one deterministic, synchronous sweep of the outbox,
@@ -920,20 +1044,23 @@ func (e *Engine) runClaimed(ctx context.Context, run Run) {
 	}
 }
 
-func (e *Engine) expireDueWaiters(ctx context.Context) {
+// expireDueWaiters reports whether it expired a waiter, and false in ok when
+// the store failed.
+func (e *Engine) expireDueWaiters(ctx context.Context) (expired bool, ok bool) {
 	now := e.now().UTC()
-	expired, err := e.store.ExpireWaiters(ctx, now, 64)
+	rows, err := e.store.ExpireWaiters(ctx, now, 64)
 	if err != nil {
 		if ctx.Err() == nil {
 			e.logger.Warn("flows: expire waiters failed", "err", err)
 		}
-		return
+		return false, false
 	}
-	if len(expired) == 0 {
-		return
+	if len(rows) == 0 {
+		return false, true
 	}
 	e.broadcastSubscriptions(ctx)
 	e.kickWork()
+	return true, true
 }
 
 var errSkipWake = errors.New("flows: skip wake")
@@ -957,10 +1084,12 @@ func timeoutWaitResultForNode(raw json.RawMessage, nodeID string, repair bool) (
 	return encodeRunState(st)
 }
 
-func (e *Engine) processDueSchedules(ctx context.Context) {
-	schedStore, ok := e.store.(scheduleStore)
-	if !ok {
-		return
+// processDueSchedules reports whether it fired a schedule, and false in ok
+// when the store failed or a due schedule was left for a pending admission.
+func (e *Engine) processDueSchedules(ctx context.Context) (fired bool, ok bool) {
+	schedStore, isSched := e.store.(scheduleStore)
+	if !isSched {
+		return false, true
 	}
 	now := e.now().UTC()
 	due, err := schedStore.ListDueSchedules(ctx, now, 64)
@@ -968,8 +1097,9 @@ func (e *Engine) processDueSchedules(ctx context.Context) {
 		if ctx.Err() == nil {
 			e.logger.Warn("flows: list due schedules failed", "err", err)
 		}
-		return
+		return false, false
 	}
+	ok = true
 	createdAny := false
 	for _, entry := range due {
 		flow, err := e.lookupFlow(ctx, entry.FlowID)
@@ -1014,6 +1144,8 @@ func (e *Engine) processDueSchedules(ctx context.Context) {
 		if backoffUntil.IsZero() || !now.Before(backoffUntil) {
 			reservation, err = e.reserveRate(flow.ID, runID, flow.Limits.Effective().RateLimitPerMin, now, nil)
 			if errors.Is(err, errAdmissionPending) {
+				// Still due: the retry after this sweep picks it up.
+				ok = false
 				continue
 			}
 		} else {
@@ -1073,8 +1205,10 @@ func (e *Engine) processDueSchedules(ctx context.Context) {
 			if ctx.Err() == nil {
 				e.logger.Warn("flows: advance schedule failed", "flowId", flow.ID, "nodeId", trigNode.ID, "err", err)
 			}
+			ok = false
 			continue
 		}
+		fired = true
 		if created {
 			createdAny = true
 		}
@@ -1082,6 +1216,7 @@ func (e *Engine) processDueSchedules(ctx context.Context) {
 	if createdAny {
 		e.kickWork()
 	}
+	return fired, ok
 }
 
 // Prune removes old flow history and acknowledged outbox entries.
@@ -1429,6 +1564,11 @@ func (e *Engine) TestRun(ctx context.Context, req TestRunRequest) (*TestRunResul
 	}
 
 	finalRun, steps, err := e.executeRun(ctx, run, flow, mode, persist, admission)
+	if persist {
+		// A persisted test run may stop at a delay or a wait: the leader
+		// reads its new deadline on the wake.
+		e.wakeClusterOrLocal(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1483,6 +1623,9 @@ func (e *Engine) CancelRun(ctx context.Context, runID string) error {
 	if e.IsLeading() {
 		e.broadcastSubscriptions(ctx)
 	}
+	// A run held behind the cancelled one (concurrency, ordered keys) is
+	// claimable now.
+	e.wakeClusterOrLocal(ctx)
 	return nil
 }
 

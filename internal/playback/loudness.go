@@ -12,8 +12,9 @@ func (m *Manager) queueVideoLoudness(s *session, before, at time.Duration) {
 	}
 	s.mu.Lock()
 	g, decision := s.cur, s.deliveryDecision
+	delivered := s.mediaDeliveredLocked()
 	s.mu.Unlock()
-	if g == nil || g.src == nil || (decision == nil && s.mediaBytes.Load() == 0) {
+	if g == nil || g.src == nil || (decision == nil && !delivered) {
 		return
 	}
 	g.mu.Lock()
@@ -24,17 +25,14 @@ func (m *Manager) queueVideoLoudness(s *session, before, at time.Duration) {
 		return
 	}
 
-	index := -1
-	for _, stream := range g.info.Streams {
-		if stream.Type != "audio" || stream.External {
-			continue
-		}
-		if decision != nil && stream.Index == decision.AudioStream {
-			index = stream.Index
-			break
-		}
-		if index < 0 || stream.Default {
-			index = stream.Index
+	defaultIndex := g.info.DefaultEmbeddedAudioIndex()
+	index := defaultIndex
+	if decision != nil {
+		for _, stream := range g.info.Streams {
+			if stream.Type == "audio" && !stream.External && stream.Index == decision.AudioStream {
+				index = stream.Index
+				break
+			}
 		}
 	}
 	g.mu.Unlock()
@@ -42,7 +40,7 @@ func (m *Manager) queueVideoLoudness(s *session, before, at time.Duration) {
 		return
 	}
 	m.deps.QueueVideoLoudness(core.VideoLoudnessInput{
-		Key: s.ident.key, Size: g.src.Size(), Stream: index, Duration: duration,
+		Key: s.ident.key, Size: g.src.Size(), Stream: index, Default: index == defaultIndex, Duration: duration,
 		Open: func() (core.MediaSource, func(), bool) {
 			if !g.acquire() {
 				return nil, nil, false

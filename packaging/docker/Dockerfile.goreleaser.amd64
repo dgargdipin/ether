@@ -31,7 +31,7 @@ FROM debian:trixie-slim
 RUN sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata fontconfig fonts-dejavu-core libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
+      tini ca-certificates tzdata fontconfig fonts-dejavu-core libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
       libva2 libva-drm2 vainfo mesa-va-drivers ocl-icd-libopencl1 \
       intel-media-va-driver-non-free i965-va-driver-shaders libmfx-gen1.2 \
  && rm -rf /var/lib/apt/lists/* \

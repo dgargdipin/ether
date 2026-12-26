@@ -76,8 +76,8 @@ type Track struct {
 }
 
 // TitleID is the id RemuxDB files a title under: the IMDb id for a movie,
-// the show's IMDb id plus season and episode for an episode. Specials are
-// left out because IMDb numbers them differently from TMDB.
+// the show's IMDb id plus season and episode for an episode. Season zero
+// can match when the service has that special under the same number.
 func TitleID(t *core.Title) string {
 	if t == nil {
 		return ""
@@ -87,7 +87,7 @@ func TitleID(t *core.Title) string {
 		return imdbID(t.IDs.IMDB)
 	case core.TypeEpisode:
 		show := imdbID(t.ShowIDs.IMDB)
-		if show == "" || t.Season <= 0 || t.Episode <= 0 {
+		if show == "" || t.Season < 0 || t.Episode <= 0 {
 			return ""
 		}
 		return show + ":" + strconv.Itoa(t.Season) + ":" + strconv.Itoa(t.Episode)

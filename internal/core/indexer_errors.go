@@ -27,14 +27,6 @@ type IndexerBudgetError struct {
 func (*IndexerBudgetError) Error() string   { return ErrBudgetExhausted.Error() }
 func (e *IndexerBudgetError) Unwrap() error { return e.Cause }
 
-// IndexerBudgetNames collects display labels across searches and grabs.
-func IndexerBudgetNames(err error) []string {
-	daily, waiting := indexerBudgetNames(err)
-	names := append(daily, waiting...)
-	slices.Sort(names)
-	return slices.Compact(names)
-}
-
 func indexerBudgetNames(err error) (daily, waiting []string) {
 	var visit func(error)
 	visit = func(err error) {

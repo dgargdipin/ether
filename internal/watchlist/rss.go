@@ -529,8 +529,9 @@ func (s *Service) addAttributedRSSItems(ctx context.Context, revision string, vi
 	}
 	var added []core.RatingKey
 	changed := false
+	policyCtx := s.policyFor(ctx, viewer, titles)
 	for _, title := range titles {
-		if !s.allowed(viewer, &title) {
+		if !s.allowed(policyCtx, viewer, &title) {
 			continue
 		}
 		var active bool
@@ -862,11 +863,12 @@ func (s *Service) replaceFeedSnapshot(ctx context.Context, source string, owner 
 	if owner != nil {
 		scope.viewer = owner.ID
 	}
+	policyCtx := s.policyFor(ctx, owner, snapshot.Titles)
 	diff, err := s.reconcileSource(ctx, tx, scope, snapshot, func(t *core.Title) bool {
 		if household {
 			return !t.Adult
 		}
-		return s.allowed(owner, t)
+		return s.allowed(policyCtx, owner, t)
 	}, true)
 	if err != nil {
 		return 0, err

@@ -107,7 +107,7 @@ func runClusterPair(ctx context.Context, baseline, candidate, seedDir string, ou
 		return err
 	}
 	if n != 0 {
-		return fmt.Errorf("%d unapproved cluster response differences", n)
+		return fmt.Errorf("%d cluster response differences", n)
 	}
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -138,6 +139,11 @@ func (i *instance) projectDownloadOptions(w http.ResponseWriter, r *http.Request
 	if version != "" {
 		if stored, ok := i.host.VersionHandles.(frontend.StoredVersionLookup); ok {
 			target, err := stored.LookupStoredVersion(ctx, scope, version)
+			if errors.Is(err, frontend.ErrVersionNotStored) {
+				if listed, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
+					target, err = listed.ResolveListed(frontend.WithQuietIdentity(ctx), scope, k, version)
+				}
+			}
 			if err != nil || target.Item != k {
 				i.downloadError(w, r, 409, "source", "quality_changed", 0)
 				return out, false

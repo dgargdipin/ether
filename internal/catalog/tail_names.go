@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"time"
@@ -19,12 +17,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
-// The export carries only a title's original name. The names file adds,
-// for the titles Ether has read from TMDB, the display title, the release
-// date and the poster path (or that TMDB has none). It is filled by the
-// names walk, a background /discover walk over every dated title (about
-// 64k requests, monthly), and by lean fetches of ids new since the walk.
-// It is read only when the tail index is built.
+// The export carries each title's original name. The names file from an
+// older mirror can supply display names, dates and posters for titles beyond
+// the catalogue. Current mirror rows take precedence during an index build.
 //
 // File: <dir>/tail-names.json.gz, gzip JSON lines sorted by key:
 //
@@ -32,6 +27,11 @@ import (
 //	{"k":...,"n":1}   flags: 1 no poster, 2 no date
 
 const tailNamesFile = "tail-names.json.gz"
+
+const (
+	namesPosterNone uint8 = 1 << iota
+	namesUndated
+)
 
 // tailNames is the names file in memory, sorted by key.
 type tailNames struct {
@@ -194,154 +194,72 @@ func loadTailNames(path string) (*tailNames, error) {
 		} else if err != nil {
 			return nil, fmt.Errorf("catalog: tail names: %w", err)
 		}
-		b.add(core.RatingKey(l.Key), l.Title, tmdb.ParseDate(l.Date), l.Poster, l.Flags)
+		// Older writers also stored the index bits directly. Accept both
+		// encodings and use only index bits in memory.
+		var flags uint8
+		if l.Flags&(namesPosterNone|tailPosterNone) != 0 {
+			flags |= tailPosterNone
+		}
+		if l.Flags&(namesUndated|tailUndated) != 0 {
+			flags |= tailUndated
+		}
+		b.add(core.RatingKey(l.Key), l.Title, tmdb.ParseDate(l.Date), l.Poster, flags)
 	}
 	return b.build(), nil
 }
 
-// writeTailNames replaces the names file, through a temporary file.
-func writeTailNames(path string, n *tailNames) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tail-names-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	bw := bufio.NewWriterSize(f, 1<<20)
-	zw := gzip.NewWriter(bw)
-	enc := json.NewEncoder(zw)
-	for i := 0; i < n.len(); i++ {
-		l := namesLine{Key: n.keys[i], Title: blobAt(n.titleBlob, n.titleAt, i), Poster: blobAt(n.posterBlob, n.posterAt, i), Flags: n.flags[i]}
-		if d := n.released[i]; d > 0 {
-			l.Date = dayTime(d).Format("2006-01-02")
-		}
-		if err := enc.Encode(l); err != nil {
-			f.Close()
-			return err
-		}
-	}
-	if err := zw.Close(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := bw.Flush(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// namesSink collects a /discover walk's titles into a names builder.
-type namesSink struct {
-	b    *namesBuilder
-	hook func(context.Context) error
-}
-
-func (s *namesSink) add(_ context.Context, t core.Title, _ bool) error {
-	s.b.addTitle(t)
-	return nil
-}
-func (s *namesSink) pending() int { return 0 }
-func (s *namesSink) flush(ctx context.Context) error {
-	if s.hook != nil {
-		return s.hook(ctx)
-	}
-	return nil
-}
-func (s *namesSink) setFlushHook(fn func(context.Context) error) { s.hook = fn }
-
-// tailNamesEvery is how often the names walk re-reads TMDB, for titles
-// renamed, redated or given a poster since.
-const tailNamesEvery = 30 * 24 * time.Hour
-
-// namesWalk reads the display title, date and poster of every dated title
-// from /discover, sorted by original title (a popularity order shifts
-// while a 30-minute walk pages through it), and rewrites the names file.
-// Records the walk did not see (undated titles read by a lean fetch) are
-// kept.
-func (c *Catalog) namesWalk(ctx context.Context, dir string, types TMDBDemand) error {
-	path := filepath.Join(dir, tailNamesFile)
-	old, err := loadTailNames(path)
-	if err != nil {
-		c.log.Warn("catalog: tail names unreadable; rebuilding", "err", err)
-		old = nil
-	}
+// overlayStoredTailNames copies the current database names over any retained
+// legacy names, with short primary-key reads so rebuilding the index does not
+// hold a catalogue snapshot for the duration of the export walk.
+func (c *Catalog) overlayStoredTailNames(ctx context.Context, old *tailNames, demand TMDBDemand) (*tailNames, error) {
 	b := &namesBuilder{}
 	b.addAll(old)
-	sink := &namesSink{b: b}
-	cfg := c.config()
 	for _, tv := range []bool{false, true} {
-		if !types.of(tv) {
+		if !demand.of(tv) {
 			continue
 		}
-		spec := walkSpec{tv: tv, pass: "names", video: true, keep: func(t core.Title) bool { return !t.Adult || cfg.IncludeAdult },
-			params: tmdb.DiscoverParams{SortBy: "original_title.asc", IncludeAdult: cfg.IncludeAdult, Extra: url.Values{"include_video": {"true"}}}}
-		if err := c.walkDiscover(ctx, spec, sink); err != nil {
-			return err
-		}
-	}
-	names := b.build()
-	if err := writeTailNames(path, names); err != nil {
-		return err
-	}
-	c.log.Info("catalog: tail names walk", "titles", names.len())
-	stamp := c.now().UTC().Format(time.RFC3339)
-	for _, tv := range []bool{false, true} {
-		if types.of(tv) {
-			if err := c.setMeta(ctx, namesWalkedKey(tv), stamp); err != nil {
-				return err
+		lo, hi := kindRange(tv)
+		last := int64(lo)
+		for {
+			rows, err := c.db.QueryContext(ctx, `SELECT key,title,released_ts,poster,detail FROM catalog_titles
+				WHERE key>? AND key<? ORDER BY key LIMIT ?`, last, int64(hi), storedSetChunk)
+			if err != nil {
+				return nil, err
+			}
+			n := 0
+			for rows.Next() {
+				var title core.Title
+				var released int64
+				var detail int
+				if err := rows.Scan(&last, &title.Title, &released, &title.PosterPath, &detail); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				title.Key = core.RatingKey(last)
+				if released != 0 {
+					title.Released = time.Unix(released, 0).UTC()
+				}
+				n++
+				if released != 0 || detail != 0 {
+					b.addTitle(title)
+					continue
+				}
+				// A summary may omit the date. Keep any retained evidence.
+				prior, _ := old.lookup(title.Key)
+				flags := prior.flags & tailUndated
+				if title.PosterPath == "" {
+					flags |= tailPosterNone
+				}
+				b.add(title.Key, title.Title, dayTime(prior.released), title.PosterPath, flags)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			if n < storedSetChunk {
+				break
 			}
 		}
 	}
-	return nil
-}
-
-// tailNamesBudget bounds the lean fetches a build makes for ids the names
-// file does not know: the ids new since the walk (about 670 a day) and the
-// undated ones no /discover query returns (about 230k, read over two
-// weeks). 20,000 is about 8 minutes of TMDB at 40 requests a second.
-const tailNamesBudget = 20000
-
-// fillNewNames lean-fetches export ids the names file lacks, newest ids
-// first, and adds them to the names file. Before the first names walk it
-// does nothing: that walk reads them 20 a request.
-func (c *Catalog) fillNewNames(ctx context.Context, dir string, names *tailNames, missing []core.RatingKey) (*tailNames, error) {
-	if names.len() == 0 || len(missing) == 0 || !c.canEnrichTail() {
-		return names, nil
-	}
-	slices.SortFunc(missing, func(a, b core.RatingKey) int { return int(b.TMDB() - a.TMDB()) })
-	missing = missing[:min(len(missing), tailNamesBudget)]
-	b := &namesBuilder{}
-	b.addAll(names)
-	added := 0
-	for _, k := range missing {
-		if ctx.Err() != nil {
-			break
-		}
-		t, err := c.fetchSummary(ctx, k.Kind() == core.KindShow, k.TMDB())
-		if errors.Is(err, core.ErrNotFound) {
-			b.add(k, "", time.Time{}, "", tailPosterNone|tailUndated)
-			continue
-		}
-		if err != nil {
-			break // TMDB unavailable: the next build carries on
-		}
-		b.addTitle(t)
-		added++
-	}
-	if added == 0 {
-		return names, nil
-	}
-	out := b.build()
-	if err := writeTailNames(filepath.Join(dir, tailNamesFile), out); err != nil {
-		return names, err
-	}
-	return out, nil
+	return b.build(), nil
 }

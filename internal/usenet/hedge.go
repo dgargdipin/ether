@@ -3,6 +3,7 @@ package usenet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,7 +24,9 @@ import (
 // playback stream (core.StreamKey) has already completed, one duplicate goes out on a separate, never-coalesced
 // connection: to another provider with spare capacity first, else to a fresh
 // connection of the same provider while it has spare slots, else nowhere.
-// The first CRC-verified result wins and the other side is cancelled.
+// A foreground article blocking delivery behind a full near read-ahead
+// window also qualifies for the shorter threshold. The first verified
+// result wins and the other side is cancelled.
 // Speculative lanes are never hedged, block accounts only once the primary
 // path has already fallen back to them, and a small fetcher-wide cap bounds
 // concurrent hedges so a slow network cannot double its own load.
@@ -175,6 +178,40 @@ type hedgeRace struct {
 	mu      sync.Mutex
 	settled bool
 	target  *pool
+
+	startup            bool
+	startupHedgeClosed bool
+	startupHedge       chan struct{}
+}
+
+// beginRefusalRace lets one parallel strategy own a startup fetch.
+func (r *hedgeRace) beginRefusalRace() bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.startupHedge != nil {
+		return false
+	}
+	r.startupHedgeClosed = true
+	return true
+}
+
+// beforePaid closes hedge admission and lets any admitted unmetered hedge
+// settle before paid fallback can start.
+func (r *hedgeRace) beforePaid(ctx context.Context) error {
+	r.mu.Lock()
+	r.startupHedgeClosed = true
+	done := r.startupHedge
+	r.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	return ctxErr(ctx)
 }
 
 // claim reports whether the caller is first to settle the race.
@@ -204,11 +241,23 @@ func (r *hedgeRace) wasted(n int64) {
 	}
 }
 
-var errBodyRaceSettled = errors.New("usenet: another attempt delivered the article")
+var errHedgeDialSkipped = errors.New("usenet: no spare handshake slot for hedge")
+
+var (
+	errBodyRaceSettled = errors.New("usenet: another attempt delivered the article")
+	errPrimaryHedged   = fmt.Errorf("usenet: hedge overtook primary: %w", errBodyRaceSettled)
+)
 
 type hedgeResult struct {
 	part *yenc.Part
 	err  error
+}
+
+type throughputPromotionKey struct{}
+
+type bodyServing struct {
+	pool     *pool
+	promoted bool
 }
 
 // bodyLive is BodyPart's live path: the ordinary provider chain, raced by at
@@ -216,15 +265,22 @@ type hedgeResult struct {
 // and goroutine; nothing waits on the hedge machinery.
 func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, progress *core.ArticleProgress) (*yenc.Part, error) {
 	h := f.live
-	if h.policy.off {
-		return f.bodyChain(ctx, id, groups, core.PriorityLive, nil, progress)
+	opening := core.IsStartupArticle(ctx)
+	if h.policy.off || core.IsUsenetCacheFill(ctx) || (opening && core.MeteredUsenetBody(ctx)) {
+		return f.bodyChain(ctx, id, groups, core.PriorityLive, nil, progress, nil)
 	}
 	lf := h.begin(core.StreamKey(ctx))
 	ok := false
 	defer func() { h.end(lf, ok) }()
 
-	race := &hedgeRace{}
-	var serving atomic.Pointer[pool]
+	race := &hedgeRace{startup: opening}
+	var startup *hedgeRace
+	var primaryDone chan struct{}
+	if race.startup {
+		startup = race
+		primaryDone = make(chan struct{})
+	}
+	var serving atomic.Pointer[bodyServing]
 	// Ending the fetch passes on why the caller cancelled, if it did: the
 	// provider fetch may drain a reply already sent for an article another
 	// fetch delivered. ctx.Done can close before its cause reaches pctx.
@@ -237,7 +293,10 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 	}
 	primary := make(chan hedgeResult, 1)
 	go func() {
-		part, err := f.bodyChain(pctx, id, groups, core.PriorityLive, &serving, progress)
+		if primaryDone != nil {
+			defer close(primaryDone)
+		}
+		part, err := f.bodyChain(pctx, id, groups, core.PriorityLive, &serving, progress, startup)
 		if err == nil && !race.claim() {
 			if !superseded(pctx, ctx) {
 				race.wasted(int64(len(part.Data)))
@@ -260,13 +319,23 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			hcancel(context.Cause(ctx))
 		}
 	}()
+	windowHead := core.UsenetWindowHead(ctx)
 	consider := func() {
-		if wait := h.threshold(serving.Load(), isOvertaken) - time.Since(start); wait > 0 {
+		blocksWindow := windowHead != nil && windowHead()
+		var p *pool
+		var promoted bool
+		if current := serving.Load(); current != nil {
+			p, promoted = current.pool, current.promoted
+		}
+		if wait := h.threshold(p, isOvertaken || blocksWindow) - time.Since(start); wait > 0 {
+			if windowHead != nil && !blocksWindow {
+				wait = min(wait, h.policy.recheck)
+			}
 			timer.Reset(wait)
 			timerC = timer.C
 			return
 		}
-		if ch, cancel := f.startHedge(ctx, id, groups, serving.Load(), race); ch != nil {
+		if ch, cancel := f.startHedge(ctx, id, groups, p, race, blocksWindow, promoted, pcancelCause); ch != nil {
 			if hedgedFlag != nil {
 				hedgedFlag.Store(true)
 				noteHedgeStarted(ctx, race)
@@ -294,7 +363,7 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			primary, primaryErr, timerC = nil, r.err, nil
 		case r := <-hedged:
 			if r.err == nil {
-				pcancelCause(errBodyRaceSettled)
+				pcancelCause(errPrimaryHedged)
 				ok = true
 				return r.part, nil
 			}
@@ -302,6 +371,12 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 				return nil, primaryErr
 			}
 			hedged = nil
+			if errors.Is(r.err, errHedgeDialSkipped) {
+				hcancel(nil)
+				hcancel = nil
+				timer.Reset(h.policy.recheck)
+				timerC = timer.C
+			}
 		case <-timerC:
 			timerC = nil
 			consider()
@@ -312,6 +387,10 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			}
 		case <-ctx.Done():
 			race.claim()
+			if primaryDone != nil {
+				// Persist any refusals the startup race already accepted.
+				<-primaryDone
+			}
 			return nil, ctx.Err()
 		}
 	}
@@ -319,29 +398,55 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 
 // startHedge sends the one duplicate a stalled live fetch may have. It
 // returns nil when the bounds or spare capacity do not allow one now.
-func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, primary *pool, race *hedgeRace) (chan hedgeResult, context.CancelCauseFunc) {
+func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, primary *pool, race *hedgeRace, blocksWindow, promoted bool, cancelPrimary context.CancelCauseFunc) (chan hedgeResult, context.CancelCauseFunc) {
+	assist := core.UsenetThroughputRouteFrom(ctx)
 	h := f.live
 	if !h.admit(id, f.hedgeLimit()) {
 		return nil, nil
 	}
 	hint := core.ProviderMissHintFrom(ctx)
-	target := f.hedgeTarget(id, primary, hint)
+	primaryOnly := assist.PrimaryOnly != nil && assist.PrimaryOnly()
+	var startupDone chan struct{}
+	if race.startup {
+		race.mu.Lock()
+		if race.startupHedgeClosed {
+			race.mu.Unlock()
+			h.release(id)
+			return nil, nil
+		}
+	}
+	target := f.hedgeTarget(id, primary, hint, blocksWindow, promoted, primaryOnly, race.startup)
+	if race.startup {
+		if target != nil {
+			startupDone = make(chan struct{})
+			race.startupHedge = startupDone
+		}
+		race.mu.Unlock()
+	}
 	if target == nil {
 		h.release(id)
 		return nil, nil
 	}
 	race.setTarget(target)
-	target.hedges.Add(1)
 	hctx, hcancel := context.WithCancelCause(ctx)
 	// A provider reload or shutdown abandons the hedge rather than waiting.
 	stop := context.AfterFunc(target.ctx, func() { hcancel(context.Cause(target.ctx)) })
 	out := make(chan hedgeResult, 1)
 	go func() {
+		if startupDone != nil {
+			defer close(startupDone)
+		}
 		defer target.bodyWG.Done()
 		defer stop()
 		defer h.release(id)
 		start := debuggate.Start(hctx, f.log)
 		part, wire, err := target.hedgeBody(hctx, id, groups)
+		if errors.Is(err, errHedgeDialSkipped) {
+			race.setTarget(nil)
+			out <- hedgeResult{err: err}
+			return
+		}
+		target.hedges.Add(1)
 		target.reportPlaybackTimeout(hctx, err)
 		if err == nil {
 			err = validateArticleSlot(hctx, part)
@@ -360,6 +465,9 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 			}
 			core.ReleaseEvidenceFrom(hctx).NoteHost(target.cfg.Host)
 			target.hedgeWins.Add(1)
+			if race.startup {
+				cancelPrimary(errPrimaryHedged)
+			}
 			out <- hedgeResult{part: part}
 			return
 		}
@@ -400,20 +508,31 @@ func (f *Fetcher) hedgeLimit() int {
 // hedgeTarget reserves a spare live slot for a hedge: another provider in the
 // usual order first, then the primary's own pool. Block accounts qualify only
 // when the primary path has already fallen back to one.
-func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissHint) *pool {
+func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissHint, blocksWindow, blockThroughput, primaryOnly, unmeteredOnly bool) *pool {
+	if primary != nil && (primary.cfg.Backfill || primary.cfg.Metered) && blockThroughput {
+		// A block account engaged for speed must not start a second block
+		// transfer. The existing hedge can still use a regular account.
+		primary = nil
+	}
 	known := f.misses.get(id)
-	backfill := primary != nil && primary.cfg.Backfill
-	pools, balanced := f.orderSnapshot()
+	backfill := !unmeteredOnly && primary != nil && primary.cfg.Backfill
 	minSamples := f.live.policy.minSamples
-	for _, p := range demoteMissed(hint, pools, balanced) {
-		if p == primary || (p.cfg.Backfill && !backfill) || slices.Contains(known, p.key) {
-			continue
-		}
-		if p.reserveHedge(minSamples) {
-			return p
+	if !primaryOnly {
+		pools, balanced := f.orderSnapshot()
+		for _, p := range demoteMissed(hint, pools, balanced) {
+			if p == primary || ((p.cfg.Backfill || p.cfg.Metered) && !backfill) || slices.Contains(known, p.key) {
+				continue
+			}
+			if hint != nil && hint.LacksWholeFile(p.key) {
+				continue // the sequential fallback still asks this provider
+			}
+			if p.reserveHedge(minSamples, blocksWindow) {
+				return p
+			}
 		}
 	}
-	if primary != nil && !slices.Contains(known, primary.key) && primary.reserveHedge(minSamples) {
+	if primary != nil && (!(primaryOnly || unmeteredOnly) || (!primary.cfg.Backfill && !primary.cfg.Metered)) &&
+		!slices.Contains(known, primary.key) && primary.reserveHedge(minSamples, blocksWindow) {
 		return primary
 	}
 	return nil
@@ -425,7 +544,7 @@ func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissH
 // limit (counting sockets still in server teardown grace) or while dials are
 // paused, and a cold pool runs at most one hedge at a time until its latency
 // is measured.
-func (p *pool) reserveHedge(minSamples int) bool {
+func (p *pool) reserveHedge(minSamples int, blocksWindow bool) bool {
 	if p.brk.allow() != nil {
 		return false
 	}
@@ -435,7 +554,7 @@ func (p *pool) reserveHedge(minSamples int) bool {
 	p.bodyMu.Lock()
 	queued := len(p.bodyQueue[core.PriorityLive])
 	p.bodyMu.Unlock()
-	if queued > 0 || !p.sem.tryAcquireSpare() {
+	if queued > 0 || !p.sem.tryAcquireSpare(blocksWindow) {
 		return false
 	}
 	if probe, err := p.brk.admit(); err != nil || probe != 0 {
@@ -452,7 +571,8 @@ func (p *pool) reserveHedge(minSamples int) bool {
 	}
 	neededDials := max(0, p.limit.hedgeReserved+1-len(p.idle))
 	if neededDials > 0 {
-		if now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
+		if p.handshakesLocked()+neededDials > maxPoolHandshakes || p.limit.liveDialWaiters > 0 ||
+			now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
 			p.live+p.closingLocked(now)+neededDials > p.effectiveLocked() {
 			p.mu.Unlock()
 			p.sem.Release(core.PriorityLive)
@@ -555,7 +675,10 @@ func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part,
 		}
 	})
 	defer stop()
-	stopPool := context.AfterFunc(p.ctx, cancel)
+	stopPool := context.AfterFunc(p.ctx, func() {
+		cancel()
+		_ = c.nc.SetDeadline(aLongTimeAgo)
+	})
 	defer stopPool()
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
@@ -566,7 +689,9 @@ func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part,
 		return nil, err
 	}
 	limit := articleDecodeLimit(ctx)
-	part, err := c.BodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)})
+	part, err := c.bodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)}, func() bool {
+		return ctx.Err() != nil || readCtx.Err() != nil
+	}, p.canDrainBody)
 	return part, articleDecodeError(err, p.o.MaxArticleSize, limit)
 }
 

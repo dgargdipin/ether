@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -15,9 +17,159 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/braedonsaunders/ether/internal/overlays"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
+
+func TestRestrictedPlexWebSectionHubsTraceStages(t *testing.T) {
+	const privateText = "private-dependency-detail"
+	const token = "restricted-section-token"
+	viewer := core.User{ID: 3, Username: "restricted", AllowedLibraries: []core.LibraryID{core.LibraryMovies}}
+	for _, tt := range []struct {
+		name     string
+		readErr  error
+		status   int
+		phase    string
+		previous []string
+	}{
+		{
+			name: "cold response", status: http.StatusOK, phase: "section_hubs_response",
+			previous: []string{"section_hubs_revision", "section_hubs_cache_validation", "section_hubs_scope",
+				"section_hubs_continue_watching", "section_hubs_recently_added", "section_hubs_playlists",
+				"section_recommendations", "section_hubs_discovery", "section_hubs_candidate_facts",
+				"section_hubs_shelf_preparation", "section_hubs_shelf_render", "section_hubs_layout", "section_hubs_finalize"},
+		},
+		{
+			name: "revision read failed", readErr: fmt.Errorf("%s: %w", privateText, context.DeadlineExceeded),
+			status: http.StatusServiceUnavailable, phase: "section_hubs_revision_failed",
+			previous: []string{"section_hubs_revision"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(func(d *testServerDeps) {
+				setDepsAuth(d, &fakeAuth{users: map[string]core.User{token: viewer}})
+				d.HomeCache = &testHomeCache{Revision: func(context.Context, *frontend.User) (frontend.HomeRevision, error) {
+					return frontend.HomeRevision{Viewer: "stable"}, tt.readErr
+				}}
+			})
+			defer f.srv.Close()
+			ctx, timing := perftrace.WithCatalogueTiming(t.Context())
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/sections/1?count=12&includeMeta=1&excludeFields=summary&includeLibraryPlaylists=1", nil)
+			req.RemoteAddr = "192.168.1.50:51000"
+			req.Header.Set("X-Plex-Token", token)
+			req.Header.Set("X-Plex-Client-Identifier", "client-1")
+			req.Header.Set("X-Plex-Product", "Plex Web")
+			req.Header.Set("X-Plex-Platform", "Chrome")
+			req.Header.Set("Accept", "application/json")
+			rec := httptest.NewRecorder()
+			f.srv.ServeHTTP(rec, req)
+
+			if rec.Code != tt.status {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.status)
+			}
+			if tt.readErr != nil && (rec.Header().Get("Retry-After") != notAvailableRetryAfter || rec.Header().Get("X-Ether-Home-Partial") != "") {
+				t.Errorf("failure response headers = %v", rec.Header())
+			}
+			phase, phases := timing.Snapshot()
+			if phase != tt.phase {
+				t.Errorf("final phase = %q, want %q", phase, tt.phase)
+			}
+			for _, want := range tt.previous {
+				if _, ok := phases[want]; !ok {
+					t.Errorf("phase timings are missing %q: %v", want, phases)
+				}
+			}
+			for name := range phases {
+				if strings.Contains(name, privateText) || strings.Contains(name, token) {
+					t.Errorf("phase contains dependency or request data: %q", name)
+				}
+			}
+			if strings.Contains(rec.Body.String(), privateText) {
+				t.Error("response contains dependency error text")
+			}
+		})
+	}
+}
+
+type pendingMovieSectionRecommender struct {
+	*fakeRecommender
+	builds atomic.Int64
+}
+
+func (r *pendingMovieSectionRecommender) SectionHubs(ctx context.Context, viewer *core.User, media core.MediaType, count int) ([]core.Hub, error) {
+	if r.builds.Add(1) == 1 {
+		frontend.ReportHomeWorkPending(ctx)
+		return nil, nil
+	}
+	return r.fakeRecommender.SectionHubs(ctx, viewer, media, count)
+}
+
+func TestRestrictedPlexWebMovieSectionRebuildsAfterPendingWork(t *testing.T) {
+	const token = "restricted-movies-token"
+	const path = "/hubs/sections/1?count=12&includeMeta=1&excludeFields=summary&includeLibraryPlaylists=1"
+	viewer := core.User{ID: 3, Username: "restricted", AllowedLibraries: []core.LibraryID{core.LibraryMovies}}
+	blocked := alien
+	blocked.Adult = true
+	recommender := &pendingMovieSectionRecommender{fakeRecommender: &fakeRecommender{
+		section: map[core.MediaType][]core.Hub{
+			core.TypeMovie: {{ID: "movie.toprated", Title: "Top Rated", Type: core.TypeMovie, Items: []core.Title{blocked, fightClub}}},
+		},
+	}}
+	f := newFixture(func(d *testServerDeps) {
+		setDepsAuth(d, &fakeAuth{users: map[string]core.User{token: viewer}})
+		d.Recommender = recommender
+		d.HomeCache = &testHomeCache{Revision: func(context.Context, *frontend.User) (frontend.HomeRevision, error) {
+			return frontend.HomeRevision{Viewer: "stable", ScopedSectionHubs: true}, nil
+		}}
+	})
+	defer f.srv.Close()
+	f.catalog.titles[blocked.Key] = blocked
+	if _, err := f.pls.Create(t.Context(), viewer.ID, "Movie night", []core.RatingKey{fightClub.Key}); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(wantPartial string, wantBuilds int64, wantIDs []string) string {
+		t.Helper()
+		res := f.get(t, path, "Accept", "application/json", "X-Plex-Token", token, "X-Plex-Product", "Plex Web", "X-Plex-Platform", "Chrome")
+		if res.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", res.Code, http.StatusOK)
+		}
+		if got := res.Header().Get("X-Ether-Home-Partial"); got != wantPartial || wantPartial == "1" && res.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("partial = %q, cache control = %q, want partial %q", got, res.Header().Get("Cache-Control"), wantPartial)
+		}
+		if got := recommender.builds.Load(); got != wantBuilds {
+			t.Fatalf("section builds = %d, want %d", got, wantBuilds)
+		}
+		var body struct{ MediaContainer model.MediaContainer }
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		mc := body.MediaContainer
+		if len(mc.Hub) != len(wantIDs) || mc.Size != len(wantIDs) {
+			t.Fatalf("section has %d hubs and size %d, want %v", len(mc.Hub), mc.Size, wantIDs)
+		}
+		for i, hub := range mc.Hub {
+			if hub.HubIdentifier != wantIDs[i] || len(hub.Metadata) != 1 {
+				t.Fatalf("hub %d = %q with %d cards, want %q with one card", i, hub.HubIdentifier, len(hub.Metadata), wantIDs[i])
+			}
+			if item := hub.Metadata[0]; hub.Type == "movie" && (item.RatingKey != fightClub.Key.String() || item.Summary != "") {
+				t.Errorf("movie card in %s has key %q and summary %q", hub.HubIdentifier, item.RatingKey, item.Summary)
+			}
+		}
+		return res.Body.String()
+	}
+
+	partial := []string{"movie.recentlyadded.1", "recent.library.playlists.1"}
+	read("1", 1, partial)
+	read("1", 1, partial)
+	frontend.HomeWorkSettled()
+	complete := append(partial, "movie.toprated")
+	first := read("", 2, complete)
+	if warm := read("", 2, complete); warm != first {
+		t.Fatal("warm Movies response differs from the completed response")
+	}
+}
 
 func saveAutomaticMoviesPage(t *testing.T, engine *personalize.Engine, extra ...string) {
 	t.Helper()
@@ -152,7 +304,8 @@ func TestSectionHubsUseTheVisibleCardWindow(t *testing.T) {
 
 // A warm response for the reporter's exact Plex Web URL must be retired
 // when the installed recommendation model changes, even if the viewer and
-// Designer layout have not changed.
+// Designer layout have not changed. It is shown once more while the new one
+// is built.
 func TestPlexWebSectionHubsFollowRecommendationRevision(t *testing.T) {
 	var revision atomic.Uint64
 	revision.Store(1)
@@ -195,19 +348,13 @@ func TestPlexWebSectionHubsFollowRecommendationRevision(t *testing.T) {
 	if got := read(exact); !slices.Equal(got, old) || recommender.builds.Load() != 1 {
 		t.Fatalf("exact request missed the warm cache: %v", got)
 	}
-	cache := f.srv.homeCache()
-	cache.mu.Lock()
-	var oldKey string
-	for key := range cache.entries {
-		oldKey = key
-	}
-	cache.mu.Unlock()
-
 	revision.Store(2)
-	f.srv.refreshHome(oldKey)
-	if got := recommender.builds.Load(); got != 1 {
-		t.Fatalf("superseded background refresh built %d screens", got)
+	ageHome(f.srv, homeRefreshAfter)
+	// The finished rows are shown at once, and the new ones are built behind them.
+	if got := read(exact); !slices.Equal(got, old) {
+		t.Fatalf("the finished rows were not shown: %v", got)
 	}
+	homeQuiet(f.srv)
 	refreshed := read(exact)
 	if len(refreshed) != 14 || refreshed[0] != "movie.trending" || !slices.Contains(refreshed, "movie.top10") {
 		t.Fatalf("same URL kept the old rows: %v", refreshed)

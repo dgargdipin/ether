@@ -155,6 +155,9 @@ func (s *Service) startHTTPStream(ctx context.Context, ss *session, id string, i
 	if err != nil {
 		return nil, err
 	}
+	if copyInfo.Container == "mpegts" {
+		input += "?" + relayJoinQuery + "=keyframe"
+	}
 
 	hs, err := s.transcoder().StartHLS(s.serviceContext(), core.HLSRequest{
 		SessionID: "livetv-http-" + id, InputURL: input, LiveInput: liveInput,

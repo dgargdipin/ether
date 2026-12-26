@@ -75,9 +75,9 @@ func TestPlaybackCDNSourceGrants(t *testing.T) {
 	if _, _, err := s.resolveStreamSource(t.Context(), Channel{SourceID: "b"}, &input); err != nil {
 		t.Fatalf("first URL on merged source: %v", err)
 	}
-	probe := &session{info: SessionInfo{Channel: Channel{SourceID: "b"}}, sweepEvidence: &sweepProbeEvidence{}}
-	if err := s.grantInputForContext(t.Context(), probe, input, nil, false, 0); !errors.Is(err, errStreamDestination) {
-		t.Fatalf("background sweep used a playback-only grant: %v", err)
+	probe := &session{info: SessionInfo{Channel: Channel{SourceID: "b"}}}
+	if err := s.grantInputForContext(t.Context(), probe, input, nil, false, 0); errors.Is(err, errStreamDestination) {
+		t.Fatalf("a merged source ignored its grant: %v", err)
 	}
 	policy := *input.resolvedPolicy
 	other, err := s.streamPolicy(t.Context(), Channel{SourceID: "b"}, StreamSource{URL: edge})
@@ -87,7 +87,10 @@ func TestPlaybackCDNSourceGrants(t *testing.T) {
 	if err := other.checkRaw(t.Context(), edge); !errors.Is(err, errStreamDestination) {
 		t.Fatalf("another source for the same plugin inherited the grant: %v", err)
 	}
-	for _, raw := range []string{"http://edge.cdn.example.com/segment", "https://cdn.example.com", "https://edge.cdn.example.com.other.net", "https://sub.exact.example.com"} {
+	if err := policy.checkRaw(t.Context(), "http://edge.cdn.example.com/segment"); err != nil {
+		t.Errorf("source grant refused an http:// redirect: %v", err)
+	}
+	for _, raw := range []string{"http://192.168.1.20/segment", "https://cdn.example.com", "https://edge.cdn.example.com.other.net", "https://sub.exact.example.com"} {
 		if err := policy.checkRaw(t.Context(), raw); !errors.Is(err, errStreamDestination) {
 			t.Errorf("unexpected grant for %s: %v", raw, err)
 		}

@@ -72,6 +72,7 @@ type flowExecution struct {
 // transaction, independently of whether a history row is sampled.
 type eventAdmission struct {
 	id       string
+	eventID  string
 	inserted bool
 }
 

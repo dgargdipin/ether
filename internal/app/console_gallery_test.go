@@ -26,12 +26,16 @@ import (
 
 type consoleGallery struct {
 	*cluster.Solo
+	pendingJoin
 	mu       sync.Mutex
 	scenario string
 }
 
-func (f *consoleGallery) Mode() string { return cluster.ModePostgres }
-func (f *consoleGallery) AllNodes(context.Context) ([]cluster.Node, error) {
+func (f *consoleGallery) Mode() string { return f.mode() }
+func (f *consoleGallery) AllNodes(ctx context.Context) ([]cluster.Node, error) {
+	if f.pending.Load() {
+		return f.Solo.AllNodes(ctx)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := time.Now().UTC()
@@ -108,13 +112,15 @@ func TestConsoleGallery(t *testing.T) {
 	if err = cfg.Update(func(c *config.Config) error { c.Transcode.FFmpegPath = "/not-installed/ffmpeg"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(context.Background(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	f := &consoleGallery{Solo: cluster.NewSolo(cluster.Local{Identity: cluster.Identity{NodeID: "server", Name: "Controller"}}, nil), scenario: "healthy"}
+	f.holdJoin()
+	a, err := New(context.Background(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		fixtureCluster: func(cluster.Cluster) cluster.Cluster { return f }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	f := &consoleGallery{Solo: cluster.NewSolo(cluster.Local{Identity: cluster.Identity{NodeID: "server", Name: "Controller"}}, nil), scenario: "healthy"}
-	a.cluster = f
+	f.join()
 	a.deployment = &deploymentRuntime{playback: f, settings: clusterconfig.Deployment{Roles: config.NodeRoles{config.RoleServer}}}
 	a.deployment.ready.Store(true)
 	a.deployment.quotaOpen.Store(true)

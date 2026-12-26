@@ -80,11 +80,11 @@ func TestCachedCreditTitlesUsesOwnedConfigAndTime(t *testing.T) {
 		t.Fatalf("open snapshot %+v %v", rows, err)
 	}
 	cfg := config.Catalog{}
-	if err := c.SetLibraryPolicies(catalog.LibraryPolicies{MovieRules: []core.LibraryExclusion{{Name: "Blocked genre", MediaType: "movie", Match: "all", Rules: []core.CollectionRule{{Field: "genre", Op: "is", Value: json.RawMessage(`"Thriller"`)}}}}}); err != nil {
+	if err := c.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{MovieRules: []core.LibraryExclusion{{Name: "Blocked genre", MediaType: "movie", Match: "all", Rules: []core.CollectionRule{{Field: "genre", Op: "is", Value: json.RawMessage(`"Thriller"`)}}}}}); err != nil {
 		t.Fatal(err)
 	}
 	rows, err = c.CachedCreditTitles(ctx, keys, cfg, now)
-	_ = c.SetLibraryPolicies(catalog.LibraryPolicies{})
+	_ = c.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{})
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("leased exclusion ignored %+v %v", rows, err)
 	}

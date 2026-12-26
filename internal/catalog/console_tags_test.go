@@ -3,9 +3,34 @@ package catalog
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/core"
+	"slices"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestBrowseMatchesAnyOwnerTag(t *testing.T) {
+	c := largeCatalogue(t, 4)
+	ctx := context.Background()
+	want := []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)}
+	for i, tags := range [][]string{{"A"}, {"B"}, {"A", "B"}} {
+		if err := c.SetTitleTags(ctx, want[i], tags); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := c.Browse(ctx, core.BrowseQuery{
+		Filter: core.Filter{Type: core.TypeMovie, Tags: []string{" A ", "b"}},
+		Sort:   core.SortTitle,
+		Limit:  10,
+	})
+	var got []core.RatingKey
+	for _, item := range page.Items {
+		got = append(got, item.Key)
+	}
+	if err != nil || page.Total != len(want) || !slices.Equal(got, want) {
+		t.Fatalf("tag filter: got %v (total %d, err %v), want %v", got, page.Total, err, want)
+	}
+}
 
 func TestOwnerTagsAndMetadataFlags(t *testing.T) {
 	c := largeCatalogue(t, 3)

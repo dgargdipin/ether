@@ -22,6 +22,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowDown,
+  ArrowDownUp,
   ArrowUp,
   CheckCircle2,
   ChevronLeft,
@@ -46,6 +47,8 @@ import {
 } from "react";
 import { t } from "../i18n";
 import { Section } from "../components/layout";
+import { ToolbarPicker } from "../components/ToolbarPicker";
+import { useMediaQuery } from "../lib/hooks";
 import { CellView, safeHref, toneClass } from "./cells";
 import {
   numberIn,
@@ -172,7 +175,7 @@ function FilterBarView({
         </div>
       ) : null}
       {block.controls.search ? (
-        <div className="relative min-w-48 flex-1 sm:max-w-xs">
+        <div className="relative w-full min-w-0 flex-1 sm:w-auto sm:min-w-48 sm:max-w-xs">
           <Search
             size={14}
             className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
@@ -203,6 +206,7 @@ function alignClass(align: "left" | "right" | "center" | undefined): string {
 }
 
 function TableView({ block, scope, root }: { block: TableBlock; scope: unknown; root: unknown }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const view = usePluginView();
   const pageKey = useContext(PageParamContext);
   const allRows = rowsIn(block.rows, scope, root);
@@ -236,70 +240,203 @@ function TableView({ block, scope, root }: { block: TableBlock; scope: unknown; 
       ))}
     </TableRow>
   );
-  return (
-    <div className="space-y-2">
-      <Table>
-        <TableHeader>
-          <TableRow noAnimate>
-            {block.columns.map((column, i) => {
-              const label = textIn(column.header, scope, root);
-              const sortable = Boolean(sorting && column.sort);
-              const active = sortable && activeSort === column.sort;
-              return (
-                <TableHead key={i} className={alignClass(column.align)}>
-                  {sortable ? (
-                    <button
-                      type="button"
-                      onClick={() => toggleSort(column.sort!)}
-                      aria-label={t("Sort by {column}", { column: label })}
-                      className="inline-flex items-center gap-1 font-medium uppercase tracking-wide hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded-sm"
-                    >
-                      {column.srOnlyHeader ? <span className="sr-only">{label}</span> : label}
-                      {active ? (
-                        activeDir === "desc" ? (
-                          <ArrowDown size={12} aria-hidden />
-                        ) : (
-                          <ArrowUp size={12} aria-hidden />
-                        )
-                      ) : null}
-                    </button>
-                  ) : column.srOnlyHeader ? (
-                    <span className="sr-only">{label}</span>
-                  ) : (
-                    label
-                  )}
-                </TableHead>
-              );
-            })}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {(block.leading ?? []).map((row, i) => spanRow(row, `lead-${i}`))}
-          {rows.map((row, i) => {
-            const key = resolveIn(row, root, block.rowKey);
+  const sortableColumns = sorting
+    ? block.columns
+        .filter((col): col is typeof col & { sort: string } => Boolean(col.sort))
+        .map((col) => ({
+          value: col.sort,
+          label: textIn(col.header, scope, root) || col.sort,
+        }))
+    : [];
+  const mobileSpanRow = (row: NonNullable<TableBlock["leading"]>[number], key: string) => (
+    <div key={key} className="space-y-1.5 bg-bg-subtle px-3.5 py-2.5 text-sm font-medium">
+      <div className="min-w-0 break-words text-fg">{textIn(row.label, scope, root)}</div>
+      {row.cells.length > 0 ? (
+        <dl className="space-y-1">
+          {row.cells.map((entry, i) => {
+            const col = block.columns[row.labelColSpan + i];
+            const headerLabel = col && !col.srOnlyHeader ? textIn(col.header, scope, root) : "";
             return (
-              <TableRow key={key != null && key !== "" ? String(key) : `row-${i}`}>
-                {block.columns.map((column, j) => (
-                  <TableCell key={j} className={alignClass(column.align)}>
-                    <CellView cell={column.cell} scope={row} root={root} />
-                  </TableCell>
-                ))}
-              </TableRow>
+              <div
+                key={i}
+                className={cn(
+                  "flex min-w-0 items-baseline gap-3",
+                  headerLabel ? "justify-between" : "justify-start",
+                )}
+              >
+                {headerLabel ? (
+                  <dt className="shrink-0 text-xs font-normal text-fg-muted">{headerLabel}</dt>
+                ) : null}
+                <dd
+                  className={cn(
+                    "min-w-0 break-words text-xs text-fg",
+                    headerLabel && "text-right",
+                    entry.align === "right" && "tabular-nums",
+                  )}
+                >
+                  <CellView cell={entry.cell} scope={scope} root={root} />
+                </dd>
+              </div>
             );
           })}
-          {allRows.length === 0 ? (
-            <TableRow noAnimate>
-              <TableCell
-                colSpan={block.emptyRow?.colSpan ?? block.columns.length}
-                className="py-6 text-center text-fg-muted"
-              >
-                {block.emptyRow ? textIn(block.emptyRow.text, scope, root) : t("Nothing to show")}
-              </TableCell>
-            </TableRow>
+        </dl>
+      ) : null}
+    </div>
+  );
+  return (
+    <div className="space-y-2">
+      {isPhone ? (
+        <>
+          {sortableColumns.length > 0 ? (
+            <div className="flex items-center gap-1.5">
+              <ToolbarPicker
+                ariaLabel={t("Sort by")}
+                value={activeSort || sortableColumns[0]!.value}
+                options={sortableColumns}
+                onChange={(key) => toggleSort(key)}
+                trigger={
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <ArrowDownUp size={14} className="shrink-0 text-fg-muted" aria-hidden />
+                    <span className="truncate">
+                      {sortableColumns.find((o) => o.value === activeSort)?.label ?? t("Sort by")}
+                    </span>
+                  </span>
+                }
+                className="max-w-[13rem]"
+              />
+              {activeSort ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  className="size-10 shrink-0"
+                  aria-label={t("Order")}
+                  onClick={() => toggleSort(activeSort)}
+                >
+                  {activeDir === "desc" ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
-          {(block.trailing ?? []).map((row, i) => spanRow(row, `trail-${i}`))}
-        </TableBody>
-      </Table>
+          <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface shadow-sm">
+            {(block.leading ?? []).map((row, i) => mobileSpanRow(row, `lead-${i}`))}
+            {rows.map((row, i) => {
+              const key = resolveIn(row, root, block.rowKey);
+              const [primaryCol, ...restCols] = block.columns;
+              return (
+                <div
+                  key={key != null && key !== "" ? String(key) : `row-${i}`}
+                  className="min-w-0 space-y-2 px-3.5 py-3 text-sm"
+                >
+                  {primaryCol ? (
+                    <div className="min-w-0 break-words font-medium text-fg">
+                      <CellView cell={primaryCol.cell} scope={row} root={root} />
+                    </div>
+                  ) : null}
+                  {restCols.length > 0 ? (
+                    <dl className="space-y-1.5">
+                      {restCols.map((column, j) => {
+                        const label = column.srOnlyHeader ? "" : textIn(column.header, scope, root);
+                        return (
+                          <div
+                            key={j}
+                            className={cn(
+                              "flex min-w-0 items-baseline gap-3",
+                              label ? "justify-between" : "justify-start",
+                            )}
+                          >
+                            {label ? (
+                              <dt className="shrink-0 text-xs text-fg-muted">{label}</dt>
+                            ) : null}
+                            <dd
+                              className={cn(
+                                "min-w-0 break-words text-xs text-fg",
+                                label && "text-right",
+                                column.align === "right" && "tabular-nums",
+                              )}
+                            >
+                              <CellView cell={column.cell} scope={row} root={root} />
+                            </dd>
+                          </div>
+                        );
+                      })}
+                    </dl>
+                  ) : null}
+                </div>
+              );
+            })}
+            {allRows.length === 0 ? (
+              <div className="px-4 py-6 text-center text-sm text-fg-muted">
+                {block.emptyRow ? textIn(block.emptyRow.text, scope, root) : t("Nothing to show")}
+              </div>
+            ) : null}
+            {(block.trailing ?? []).map((row, i) => mobileSpanRow(row, `trail-${i}`))}
+          </div>
+        </>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow noAnimate>
+              {block.columns.map((column, i) => {
+                const label = textIn(column.header, scope, root);
+                const sortable = Boolean(sorting && column.sort);
+                const active = sortable && activeSort === column.sort;
+                return (
+                  <TableHead key={i} className={alignClass(column.align)}>
+                    {sortable ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleSort(column.sort!)}
+                        aria-label={t("Sort by {column}", { column: label })}
+                        className="inline-flex items-center gap-1 font-medium uppercase tracking-wide hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded-sm"
+                      >
+                        {column.srOnlyHeader ? <span className="sr-only">{label}</span> : label}
+                        {active ? (
+                          activeDir === "desc" ? (
+                            <ArrowDown size={12} aria-hidden />
+                          ) : (
+                            <ArrowUp size={12} aria-hidden />
+                          )
+                        ) : null}
+                      </button>
+                    ) : column.srOnlyHeader ? (
+                      <span className="sr-only">{label}</span>
+                    ) : (
+                      label
+                    )}
+                  </TableHead>
+                );
+              })}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {(block.leading ?? []).map((row, i) => spanRow(row, `lead-${i}`))}
+            {rows.map((row, i) => {
+              const key = resolveIn(row, root, block.rowKey);
+              return (
+                <TableRow key={key != null && key !== "" ? String(key) : `row-${i}`}>
+                  {block.columns.map((column, j) => (
+                    <TableCell key={j} className={alignClass(column.align)}>
+                      <CellView cell={column.cell} scope={row} root={root} />
+                    </TableCell>
+                  ))}
+                </TableRow>
+              );
+            })}
+            {allRows.length === 0 ? (
+              <TableRow noAnimate>
+                <TableCell
+                  colSpan={block.emptyRow?.colSpan ?? block.columns.length}
+                  className="py-6 text-center text-fg-muted"
+                >
+                  {block.emptyRow ? textIn(block.emptyRow.text, scope, root) : t("Nothing to show")}
+                </TableCell>
+              </TableRow>
+            ) : null}
+            {(block.trailing ?? []).map((row, i) => spanRow(row, `trail-${i}`))}
+          </TableBody>
+        </Table>
+      )}
       {allRows.length > MAX_TABLE_ROWS ? (
         <p className="text-xs text-fg-muted">
           {t("Showing the first {shown} of {total} rows", {

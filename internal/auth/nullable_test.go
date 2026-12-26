@@ -38,12 +38,22 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN plex_home_pin`); err != nil {
 		t.Fatal(err)
 	}
-	for _, column := range []string{"profile_name", "profile_photo_tag", "profile_photo"} {
+	// Restore the historical layout and let auth/17 add the skin setting on replay.
+	for _, column := range []string{"profile_name", "profile_photo_tag", "profile_photo", "inherits_languages", "cast_generation", "default_vela_skin_id"} {
 		if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN ` + column); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version IN (10,11,12,13)`); err != nil {
+	if _, err := db.Exec(`DROP VIEW auth_language_defaults`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TABLE auth_language_fallback`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TABLE auth_cast_signing_key`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version IN (10,11,12,13,14,16,17)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version=6`); err != nil {
@@ -80,6 +90,9 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	s, err := New(ctx, db, Options{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if skin, err := s.ProfileDefaultVelaSkin(ctx, 41); err != nil || skin != "" {
+		t.Fatalf("migrated viewer default skin=%q err=%v", skin, err)
 	}
 	users, err := s.Users(ctx)
 	if err != nil || len(users) != 3 {

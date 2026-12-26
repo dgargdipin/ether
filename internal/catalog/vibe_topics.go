@@ -47,10 +47,7 @@ func (c *Catalog) topicMatch(topic string) (string, []any) {
 	}
 	var popular []string
 	for _, typ := range []string{"movie", "show"} {
-		if !c.rankReady.Load() && c.titleIndexesSwapped.Load() {
-			continue
-		}
-		q := `SELECT key FROM catalog_titles WHERE type='` + typ + `' AND browsable=1 ORDER BY popularity DESC LIMIT 512`
+		q := `SELECT key FROM catalog_titles WHERE type='` + typ + `' AND type IN ('movie','show') AND browsable=1 ORDER BY popularity DESC LIMIT 512`
 		if c.rankReady.Load() {
 			q = `SELECT key FROM catalog_rank WHERE type='` + typ + `' AND browsable=1 AND adult=0 ORDER BY rk,key LIMIT 512`
 		}
@@ -71,6 +68,11 @@ func (c *Catalog) browseIndexHint(f core.Filter) string {
 		return hint
 	}
 	if store.DialectOf(c.db) != store.Postgres {
+		for _, credit := range f.Credits {
+			if !credit.Exclude && len(credit.People) == 1 && len(credit.Names) == 0 {
+				return " NOT INDEXED"
+			}
+		}
 		for _, leaf := range mandatoryConsoleFilters(f) {
 			if leaf.Topic != "" {
 				return " NOT INDEXED"

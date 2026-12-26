@@ -78,7 +78,7 @@ func TestVelaLocalCatalogueSearch(t *testing.T) {
 		if scope != "" {
 			rules = []core.LibraryExclusion{{Scope: scope, MediaType: "movie", Match: "all", Rules: []core.CollectionRule{{Field: "year", Op: "gte", Value: json.RawMessage(`1900`)}}}}
 		}
-		if err := cat.SetLibraryPolicies(catalog.LibraryPolicies{MovieRules: rules}); err != nil {
+		if err := cat.SetLibraryPolicies(t.Context(), catalog.LibraryPolicies{MovieRules: rules}); err != nil {
 			t.Fatal(err)
 		}
 		r := httptest.NewRequest("POST", "/vela/v0/search", strings.NewReader(`{"query":"heat","mode":"fast","generation":2,"idempotencyKey":"heat-`+scope+`"}`))

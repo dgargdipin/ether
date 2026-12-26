@@ -432,7 +432,7 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 			t.Fatalf("PrepareQuality(2160p24000k-hevc-sdr) = %v, want ErrNotAvailable", err)
 		}
 
-		// Another session contended by active-sess's slot gets encoder_tonemap_capacity on 720p too.
+		// Another session contended by active-sess's slot gets encoder_busy on 720p.
 		other := &brokerSession{
 			public:   frontend.Session{ID: "other-sess", Protocol: "vela", ViewerID: viewer.ID, Device: dev, Item: core.MovieKey(1)},
 			playID:   "source",
@@ -446,12 +446,12 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 		}
 		var saw720Contended bool
 		for _, l := range otherLimits {
-			if l.Height == 720 && l.Reason == transcode.ReasonEncoderToneMapCapacity {
+			if l.Height == 720 && l.Reason == transcode.ReasonEncoderBusy {
 				saw720Contended = true
 			}
 		}
 		if !saw720Contended {
-			t.Fatalf("expected contended 720p limitation with encoder_tonemap_capacity, got %+v", otherLimits)
+			t.Fatalf("expected contended 720p limitation with encoder_busy, got %+v", otherLimits)
 		}
 	})
 }

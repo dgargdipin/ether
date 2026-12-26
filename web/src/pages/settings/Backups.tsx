@@ -3,25 +3,27 @@ import {
   AlertDescription,
   Button,
   Input,
-  PagedTable,
   SettingsSection,
   Switch,
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { Download, Plus, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { useClustered } from "./Cluster";
 import { NumberInput, PasswordInput } from "../../components/fields";
 import { Section } from "../../components/layout";
+import { PagedTable } from "../../components/PagedTable";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
-import { restoreApi, type RestoreState } from "../../lib/ops";
+import { restoreApi, restoreErrorMessage, type RestoreState } from "../../lib/ops";
+import { StartFreshDrawer } from "./StartFreshDrawer";
 import { PendingRestore, RestoreReportPanel } from "./RestoreReport";
-import { RestoreDrawer, type RestoreSource } from "./RestoreDrawer";
-import { getLocale, t } from "../../i18n";
+import { BackupCard, RestoreDrawer, type RestoreSource } from "./RestoreDrawer";
+import { t } from "../../i18n";
 import { apiFetch, API_BASE, getToken, SESSION_HEADER } from "../../lib/api";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, formatDateTime } from "../../lib/format";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 
 import { base, failure, FilePick, post, saveBlob, useBusy } from "./adoption";
@@ -34,6 +36,7 @@ type Schedule = {
   skipOnAirMedia?: boolean;
 };
 type Snapshot = {
+  etherVersion?: string;
   name: string;
   size: number;
   created: string;
@@ -80,14 +83,20 @@ export function Backups() {
   const clustered = useClustered();
   const [data, setData] = useState<Backups | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
-  // The guided restore: what the drawer restores, and this server's restore state.
+  // Snapshot detail drawer (Restore & Download in footer) and the guided restore drawer.
+  const [selectedSnapshot, setSelectedSnapshot] = useState<Snapshot | null>(null);
+  const lastSnapshot = useRef<Snapshot | null>(null);
+  if (selectedSnapshot) lastSnapshot.current = selectedSnapshot;
+  const activeSnapshot = selectedSnapshot ?? lastSnapshot.current;
   const [restoring, setRestoring] = useState<RestoreSource | null>(null);
+  const [startingFresh, setStartingFresh] = useState(false);
   const [restore, setRestore] = useState<RestoreState | null>(null);
   // Held in memory only: never saved, and gone when the page closes.
   const [password, setPassword] = useState("");
   const passwordOK = password.length >= MIN_BACKUP_PASSWORD;
-  const passwordInput = useRef<HTMLInputElement>(null);
+  const drawerPasswordInput = useRef<HTMLInputElement>(null);
   const [passwordPrompt, setPasswordPrompt] = useState(false);
+  const [exportError, setExportError] = useState<unknown>(null);
   const [saveError, setSaveError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
   const { busy, run } = useBusy();
@@ -106,6 +115,40 @@ export function Backups() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const openSnapshot = (s: Snapshot) => {
+    setPasswordPrompt(false);
+    setExportError(null);
+    setSelectedSnapshot(s);
+  };
+
+  const closeSnapshot = () => {
+    setSelectedSnapshot(null);
+    setPasswordPrompt(false);
+    setExportError(null);
+  };
+
+  const downloadSnapshot = async (s: Snapshot) => {
+    if (!passwordOK) {
+      setPasswordPrompt(true);
+      drawerPasswordInput.current?.focus();
+      drawerPasswordInput.current?.scrollIntoView?.({ block: "center" });
+      return;
+    }
+    setExportError(null);
+    try {
+      await run(async () => {
+        try {
+          await exportBackup(s.name, password);
+        } catch (e) {
+          setExportError(e);
+          throw new Error(restoreErrorMessage(e));
+        }
+      });
+    } catch {
+      // Handled via setExportError and toast.
+    }
+  };
 
   const saveSchedule = async () => {
     if (!draft) return;
@@ -127,7 +170,10 @@ export function Backups() {
     }
   };
 
-  const undoRestoredAt = restore?.oneClick && restore.undoable ? restore.undoRestoredAt : undefined;
+  const undoRestoredAt =
+    (restore?.oneClick || restore?.freshUndo) && restore.undoable
+      ? restore.undoRestoredAt
+      : undefined;
   return (
     <>
       <div className="space-y-6">
@@ -265,123 +311,76 @@ export function Backups() {
               >
                 <PasswordInput
                   id="backup-password"
-                  ref={passwordInput}
-                  aria-invalid={passwordPrompt && !passwordOK}
-                  aria-describedby={
-                    passwordPrompt && !passwordOK ? "backup-password-prompt" : undefined
-                  }
                   autoComplete="new-password"
                   spellCheck={false}
                   value={password}
                   onChange={(e) => setPassword(e.currentTarget.value)}
                 />
               </SettingsRow>
-              {passwordPrompt && !passwordOK ? (
-                <div className="px-5 py-4">
-                  <Alert variant="warning" role="alert" id="backup-password-prompt">
-                    <AlertDescription>
-                      {t("Enter a backup password to download")}
-                      {". "}
-                      {t(
-                        "Downloads are encrypted with it and restoring one asks for it again. At least {min} characters; Ether does not keep it.",
-                        { min: MIN_BACKUP_PASSWORD },
-                      )}
-                    </AlertDescription>
-                  </Alert>
-                </div>
-              ) : null}
               {data ? (
-                <PagedTable
-                  rows={data.snapshots ?? []}
-                  rowKey={(s) => s.name}
-                  pageSize={10}
-                  empty={
-                    <p className="px-5 py-4 text-sm text-fg-muted">
-                      {t(
-                        "No snapshots available here. If you saved a backup elsewhere, choose it below.",
-                      )}
-                    </p>
-                  }
-                  defaultSort={{ key: "created", dir: "desc" }}
-                  labels={pagedTableLabels({ searchLabel: t("Search backups") })}
-                  columns={[
-                    {
-                      key: "created",
-                      header: t("Created"),
-                      search: (s) => s.name,
-                      sortValue: (s) => s.created,
-                      cell: (s) => new Date(s.created).toLocaleString(getLocale()),
-                    },
-                    {
-                      key: "size",
-                      header: t("Size"),
-                      align: "right",
-                      sortValue: (s) => s.size,
-                      cell: (s) => <span className="tabular-nums">{formatBytes(s.size)}</span>,
-                    },
-                    ...((data.snapshots ?? []).some((s) => snapshotLocation(s))
-                      ? [
-                          {
-                            key: "location",
-                            header: t("Location"),
-                            search: snapshotLocation,
-                            sortValue: snapshotLocation,
-                            cell: (s: Snapshot) => (
-                              <span className="text-fg-muted">{snapshotLocation(s) || "—"}</span>
-                            ),
-                          },
-                        ]
-                      : []),
-                    {
-                      key: "download",
-                      header: "",
-                      align: "right",
-                      cell: (s) => (
-                        <div className="flex flex-col items-end gap-1">
-                          <div className="flex flex-wrap justify-end gap-2">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={busy || s.remote || restoring !== null}
-                              aria-label={t("Restore {name}", { name: s.name })}
-                              onClick={() => setRestoring({ kind: "snapshot", name: s.name })}
-                            >
-                              <RotateCcw size={14} /> {t("Restore")}
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={busy || s.remote}
-                              aria-label={t("Download {name}", { name: s.name })}
-                              onClick={() => {
-                                if (!passwordOK) {
-                                  setPasswordPrompt(true);
-                                  passwordInput.current?.focus();
-                                  passwordInput.current?.scrollIntoView?.({ block: "center" });
-                                  return;
-                                }
-                                void run(() => exportBackup(s.name, password));
-                              }}
-                            >
-                              <Download size={14} /> {t("Download")}
-                            </Button>
-                          </div>
-                          {s.remote ? (
-                            <p className="max-w-xs text-xs text-fg-muted">
-                              {s.node
-                                ? t("Stored on {node}: download it from that node's admin page", {
-                                    node: s.node,
-                                  })
-                                : t(
-                                    "Stored on another node: download it from that node's admin page",
-                                  )}
-                            </p>
-                          ) : null}
-                        </div>
-                      ),
-                    },
-                  ]}
-                />
+                <div className="max-md:p-3">
+                  <PagedTable
+                    rows={data.snapshots ?? []}
+                    rowKey={(s) => s.name}
+                    pageSize={10}
+                    onRowClick={openSnapshot}
+                    empty={
+                      <p className="px-5 py-4 text-sm text-fg-muted">
+                        {t(
+                          "No snapshots available here. If you saved a backup elsewhere, choose it below.",
+                        )}
+                      </p>
+                    }
+                    defaultSort={{ key: "created", dir: "desc" }}
+                    labels={pagedTableLabels({ searchLabel: t("Search backups") })}
+                    columns={[
+                      {
+                        key: "created",
+                        header: t("Created"),
+                        mobileRole: "primary",
+                        search: (s) => [s.name, s.etherVersion].filter(Boolean).join(" "),
+                        sortValue: (s) => s.created,
+                        cell: (s) => (
+                          <button
+                            type="button"
+                            className="rounded text-left font-medium text-fg hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openSnapshot(s);
+                            }}
+                          >
+                            {formatDateTime(s.created)}
+                            {s.etherVersion
+                              ? ` · ${t("Ether {version}", { version: s.etherVersion })}`
+                              : null}
+                          </button>
+                        ),
+                      },
+                      {
+                        key: "size",
+                        header: t("Size"),
+                        mobileRole: "badge",
+                        align: "right",
+                        sortValue: (s) => s.size,
+                        cell: (s) => <span className="tabular-nums">{formatBytes(s.size)}</span>,
+                      },
+                      ...((data.snapshots ?? []).some((s) => snapshotLocation(s))
+                        ? [
+                            {
+                              key: "location",
+                              header: t("Location"),
+                              mobileRole: "meta" as const,
+                              search: snapshotLocation,
+                              sortValue: snapshotLocation,
+                              cell: (s: Snapshot) => (
+                                <span className="text-fg-muted">{snapshotLocation(s) || "—"}</span>
+                              ),
+                            },
+                          ]
+                        : []),
+                    ]}
+                  />
+                </div>
               ) : (
                 <div className="px-5 py-4">
                   <LoadingRows rows={3} />
@@ -410,9 +409,128 @@ export function Backups() {
                 onFile={(file) => setRestoring({ kind: "upload", file, password })}
               />
             </Section>
+            <Section
+              title={t("Start fresh")}
+              description={t(
+                "Set up Ether again while keeping your viewers and their watch progress.",
+              )}
+            >
+              <Button
+                variant="outline"
+                disabled={
+                  busy || restoring !== null || !!restore?.pending || !!restore?.pendingUnreadable
+                }
+                onClick={() => setStartingFresh(true)}
+              >
+                {t("Start fresh")}
+              </Button>
+            </Section>
           </>
         )}
       </div>
+
+      <StartFreshDrawer open={startingFresh} onClose={() => setStartingFresh(false)} />
+
+      <Drawer
+        open={selectedSnapshot !== null}
+        onClose={closeSnapshot}
+        title={t("Snapshot")}
+        size="md"
+        footer={
+          activeSnapshot ? (
+            <div className="flex w-full flex-wrap justify-end gap-2">
+              <Button
+                variant="outline"
+                disabled={busy || activeSnapshot.remote}
+                onClick={() => void downloadSnapshot(activeSnapshot)}
+              >
+                <Download size={14} /> {t("Download")}
+              </Button>
+              <Button
+                disabled={busy || activeSnapshot.remote || restoring !== null}
+                onClick={() => {
+                  const snap = activeSnapshot;
+                  closeSnapshot();
+                  setRestoring({
+                    kind: "snapshot",
+                    name: snap.name,
+                    created: snap.created,
+                    size: snap.size,
+                  });
+                }}
+              >
+                <RotateCcw size={14} /> {t("Restore")}
+              </Button>
+            </div>
+          ) : null
+        }
+      >
+        {activeSnapshot ? (
+          <div className="space-y-5">
+            <BackupCard
+              title={activeSnapshot.name}
+              created={activeSnapshot.created}
+              etherVersion={activeSnapshot.etherVersion}
+              size={activeSnapshot.size}
+              location={snapshotLocation(activeSnapshot) || undefined}
+            />
+            {activeSnapshot.remote ? (
+              <Alert variant="info">
+                <AlertDescription>
+                  {activeSnapshot.node
+                    ? t("Stored on {node}: download it from that node's admin page", {
+                        node: activeSnapshot.node,
+                      })
+                    : t("Stored on another node: download it from that node's admin page")}
+                </AlertDescription>
+              </Alert>
+            ) : (
+              <div className="space-y-2">
+                <label htmlFor="snapshot-backup-password" className="text-sm font-medium text-fg">
+                  {t("Backup password")}
+                </label>
+                <PasswordInput
+                  id="snapshot-backup-password"
+                  ref={drawerPasswordInput}
+                  aria-invalid={passwordPrompt && !passwordOK ? true : undefined}
+                  aria-describedby={
+                    passwordPrompt && !passwordOK
+                      ? "snapshot-backup-password-prompt"
+                      : "snapshot-backup-password-help"
+                  }
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  value={password}
+                  onChange={(e) => setPassword(e.currentTarget.value)}
+                />
+                <p id="snapshot-backup-password-help" className="text-xs text-fg-muted">
+                  {t(
+                    "Downloads are encrypted with it and restoring one asks for it again. At least {min} characters; Ether does not keep it.",
+                    { min: MIN_BACKUP_PASSWORD },
+                  )}
+                </p>
+                {passwordPrompt && !passwordOK ? (
+                  <Alert variant="warning" role="alert" id="snapshot-backup-password-prompt">
+                    <AlertDescription>
+                      {t("Enter a backup password to download")}
+                      {". "}
+                      {t(
+                        "Downloads are encrypted with it and restoring one asks for it again. At least {min} characters; Ether does not keep it.",
+                        { min: MIN_BACKUP_PASSWORD },
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+                {exportError ? (
+                  <Alert variant="destructive" role="alert">
+                    <AlertDescription>{restoreErrorMessage(exportError)}</AlertDescription>
+                  </Alert>
+                ) : null}
+              </div>
+            )}
+          </div>
+        ) : null}
+      </Drawer>
 
       <RestoreDrawer
         source={restoring}

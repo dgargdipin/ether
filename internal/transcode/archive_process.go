@@ -43,9 +43,18 @@ func (m *Manager) startArchiveRunFor(ctx context.Context, ffmpeg string, spec ru
 		args := append(buildCodecArgs(spec),
 			"-bsf:v", "h264_mp4toannexb", "-streamid", fmt.Sprintf("0:%d", archiveVideoPID),
 			"-muxdelay", "0", "-f", "mpegts", "pipe:1")
+		diagnostics := newTailBuffer(24)
+		lines := &lineWriter{fn: func(line string) {
+			diagnostics.add(line)
+			stderr.fn(line)
+		}}
 		proc, err := startHardwareCommand(ctx, m.runner, Command{Path: ffmpeg, Args: args, Dir: dir, Stdout: filter,
-			hardwareLoad: spec.hardwareLoad(), hardwareDevice: spec.Accel.Device, hardwareTry: true,
-			Stderr: &lineWriter{fn: stderr.fn}, Background: true})
+			hardwareLoad: spec.hardwareLoad(), hardwareOwner: spec.hardwareOwner, hardwareDevice: spec.Accel.Device, hardwareTry: true,
+			hardwareRejectedParameters: func() bool {
+				lines.Flush()
+				return hasHardwareDecode(args) && unsupportedHardwareDecode(diagnostics.String())
+			},
+			Stderr: lines, Background: true})
 		return proc, args, err
 	}
 	producer, producerArgs, err := startProducer(spec)

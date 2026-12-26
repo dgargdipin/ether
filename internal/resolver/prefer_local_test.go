@@ -453,3 +453,30 @@ func TestLocalFirstRespectsPreferredOwnerPinAndSpecialModes(t *testing.T) {
 		}
 	})
 }
+
+type cinemaLocalIndexer struct{ localFirstIndexer }
+
+func (*cinemaLocalIndexer) MissingSources() error { return core.ErrNoSources }
+
+func TestCinemaResolveUsesLocalSourceWithoutIndexers(t *testing.T) {
+	local := withParsed(rel("local", "The.Signal.1999.480p.WEB-DL.AAC2.0.H264-GRP.mkv", 900))
+	local.Protocol, local.GUID = "direct", "plugin:folders:file:/media/signal.mkv"
+	idx := &cinemaLocalIndexer{localFirstIndexer: localFirstIndexer{folders: []core.Release{local}}}
+	s := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), User: &core.User{ID: 7}}
+	ctx := core.WithPrerollPreparation(core.WithCachedIndexerSearch(t.Context()))
+	got, err := s.Resolve(ctx, req)
+	if err != nil || got == nil || got.Release.ID != local.ID {
+		t.Fatalf("cache-only cinema warm-up = %+v, %v, want local release %q", got, err, local.ID)
+	}
+
+	// An exact choice already carries a release; it needs no indexer search
+	// even when it has not appeared in the resolver's library candidates.
+	req.Prefer, req.PreferredOnly = local.ID, true
+	ctx = core.WithExactReleaseChoice(core.WithExplicitPlay(t.Context()), local)
+	got, err = s.Resolve(ctx, req)
+	if err != nil || got == nil || got.Release.ID != local.ID {
+		t.Fatalf("exact local playback = %+v, %v, want local release %q", got, err, local.ID)
+	}
+}

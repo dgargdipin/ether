@@ -139,7 +139,7 @@ func (r *KindResolver) MaterializeLaunchRelease(ctx context.Context, library str
 		}
 	}
 	return cacheSelectedLaunchRelease(ctx, deps.Cache, materializedKey(itemRef, release), release.MaxBytes, extract, func(ctx context.Context) (kindstream.ByteSource, error) {
-		media, err := r.openSingleSource(ctx, rec, lib, item, nil, source, allowQueue, nil, nil)
+		media, err := r.openSingleSource(ctx, rec, lib, item, nil, source, allowQueue, kindResolveResult{})
 		if err != nil {
 			return nil, err
 		}

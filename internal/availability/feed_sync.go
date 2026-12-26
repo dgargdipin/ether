@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -76,21 +78,45 @@ type feedMatch struct {
 	title   core.RatingKey
 }
 
+type feedMatchBatch struct {
+	query string
+	args  []any
+}
+
 func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feedCheckpoint, message string, matches []feedMatch, complete bool) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	var batches []feedMatchBatch
+	for batch := range slices.Chunk(matches, 64) {
+		args := make([]any, 0, len(batch)*4)
+		for _, match := range batch {
+			args = append(args, f.ID, f.Generation, match.release, match.title)
+		}
+		values := strings.TrimSuffix(strings.Repeat("(?,?,?,?),", len(batch)), ",")
+		batches = append(batches, feedMatchBatch{`INSERT INTO availability_feed_matches(source_id,generation,release_id,rating_key) VALUES ` +
+			values + ` ON CONFLICT(source_id,generation,release_id,rating_key) DO NOTHING`, args})
+	}
+	// Match insertion and cursor publication have to commit together:
+	// discovered counts only rows this checkpoint actually inserted.
+	err := store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
+		return s.writeCheckpoint(ctx, tx, f, c, message, batches, complete)
+	})
+	if errors.Is(err, errFeedGenerationMigrated) {
+		return nil
+	}
+	return err
+}
+
+func (s *Service) writeCheckpoint(ctx context.Context, tx *sql.Tx, f core.ReleaseFeed, c feedCheckpoint, message string, batches []feedMatchBatch, complete bool) error {
+	if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
 		return err
 	}
-	defer tx.Rollback()
 	if !c.stored {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM availability_feed_matches WHERE source_id=? AND generation<>?`, f.ID, f.Generation); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM availability_feed_matches WHERE source_id=? AND generation<>?`, f.ID, f.Generation); err != nil {
 			return err
 		}
 	}
 	var count int64
-	for _, match := range matches {
-		result, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_matches(source_id,generation,release_id,rating_key) VALUES(?,?,?,?)
- ON CONFLICT(source_id,generation,release_id,rating_key) DO NOTHING`, f.ID, f.Generation, match.release, match.title)
+	for _, batch := range batches {
+		result, err := tx.ExecContext(ctx, batch.query, batch.args...)
 		if err != nil {
 			return err
 		}
@@ -104,7 +130,7 @@ func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feed
 	if complete {
 		synced = s.now().Unix()
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO availability_feeds(source_id,generation,anchor,checked_at,synced_at,gap,message,discovered,catchup_target,catchup_tail,catchup_offset,catchup_oldest,catchup_started,last_new_at,catchup_bridge,catchup_front_tail,catchup_front_offset) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := tx.ExecContext(ctx, `INSERT INTO availability_feeds(source_id,generation,anchor,checked_at,synced_at,gap,message,discovered,catchup_target,catchup_tail,catchup_offset,catchup_oldest,catchup_started,last_new_at,catchup_bridge,catchup_front_tail,catchup_front_offset) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,anchor=excluded.anchor,checked_at=excluded.checked_at,
  synced_at=CASE WHEN excluded.synced_at>0 THEN excluded.synced_at WHEN availability_feeds.generation<>excluded.generation THEN 0 ELSE availability_feeds.synced_at END,
  gap=excluded.gap,message=excluded.message,discovered=CASE WHEN availability_feeds.generation=excluded.generation THEN availability_feeds.discovered ELSE 0 END+excluded.discovered,
@@ -112,10 +138,7 @@ func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feed
  catchup_target=excluded.catchup_target,catchup_tail=excluded.catchup_tail,catchup_offset=excluded.catchup_offset,
  catchup_oldest=excluded.catchup_oldest,catchup_started=excluded.catchup_started,
  catchup_bridge=excluded.catchup_bridge,catchup_front_tail=excluded.catchup_front_tail,catchup_front_offset=excluded.catchup_front_offset`, f.ID, f.Generation, c.head, s.now().Unix(), synced, store.BoolInt(c.target != ""), message, count, c.target, c.tail, c.offset, c.oldest, c.started, observedNewAt(c.head, s.now()), c.bridge, c.front.tail, c.front.offset)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }
 
 func observedNewAt(head string, now time.Time) int64 {
@@ -135,6 +158,7 @@ func pageSize(f core.ReleaseFeed) int {
 // syncFeed spends at most MaxPages on a scheduled head poll and catch-up.
 // A one-page budget leaves continuation to the cycles between head polls.
 func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled bool) error {
+	parent = store.WithSQLiteBackgroundWriter(parent)
 	c, err := s.checkpoint(parent, f)
 	if err != nil {
 		return err
@@ -193,7 +217,7 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 		}
 		if atHead && len(releases) < size && !f.SinglePage {
 			// Recent may have loaded page limits after the descriptor was read.
-			for _, source := range s.d.Feeds.FeedSources() {
+			for _, source := range s.feedSources() {
 				if source.ID == f.ID {
 					size = min(size, pageSize(source))
 					break

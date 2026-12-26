@@ -73,7 +73,7 @@ func TestSupportPlaybackCaptureIdentityAndAdmission(t *testing.T) {
 	}{
 		{"identified", "iOS", "", 2160},
 		{"thin-media", "", "", 1080},
-		{"explicit-limit", "iOS", "add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=720)", 720},
+		{"explicit-limit", "iOS", "add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=720)", 720},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := diagnostics.New(diagnostics.Deps{Now: func() time.Time { return fixedNow }, Secrets: func() []string { return []string{ownerToken, friendToken} }})

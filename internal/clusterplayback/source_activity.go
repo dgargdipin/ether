@@ -57,6 +57,8 @@ func (r *Runtime) sourceActivity(ctx context.Context, peer nodewire.Identity, m 
 		if !r.o.Playback.MarkSurfacePrepared(prepared.PlayID) {
 			return sourceResponse{}, ErrDenied
 		}
+	case "prepare-preroll":
+		r.o.Playback.KeepPrerollAlive(prepared.PlayID)
 	case "prepare-activity":
 		if m.Position < 0 || (m.State != "playing" && m.State != "paused") {
 			return sourceResponse{}, ErrDenied
@@ -158,6 +160,19 @@ func (p *RemotePlayback) recordSessionProgress(e *remotePreparation, position ti
 	e.mode++
 }
 
+// KeepPrerollAlive coalesces intro reports in the same tick as source
+// activity, without sending the feature a playback position.
+func (p *RemotePlayback) KeepPrerollAlive(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[id]
+	if e == nil || e.retiring || e.retired || e.snapshot == nil || e.state == "paused" || e.position != 0 {
+		return false
+	}
+	e.lastPreroll = p.o.Now()
+	return true
+}
+
 func (p *RemotePlayback) tickActivity(ctx context.Context) error {
 	type pending struct {
 		entry            *remotePreparation
@@ -165,6 +180,8 @@ func (p *RemotePlayback) tickActivity(ctx context.Context) error {
 		operation, state string
 		position         time.Duration
 		activity         time.Time
+		preroll          time.Time
+		updateMode       bool
 		hide             bool
 		mode             uint64
 		version          uint64
@@ -175,10 +192,18 @@ func (p *RemotePlayback) tickActivity(ctx context.Context) error {
 		if e.retired || e.retiring || e.preparing || e.uses > 0 || e.snapshot == nil {
 			continue
 		}
-		if e.mode > e.sentMode || e.activity.After(e.sentActivity) {
-			e.activityVersion += 2
+		updateMode := e.mode > e.sentMode || e.activity.After(e.sentActivity)
+		if updateMode || e.lastPreroll.After(e.sentPreroll) {
+			e.activityVersion += 3
 			e.uses++
-			list = append(list, pending{version: e.activityVersion - 1, entry: e, owner: e.owner, operation: e.operation, state: e.state, position: e.position, activity: e.activity, hide: e.snapshot.PreparedOnly, mode: e.mode})
+			list = append(list, pending{
+				version: e.activityVersion - 2, entry: e, owner: e.owner, operation: e.operation,
+				state: e.state, position: e.position, activity: e.activity, hide: e.snapshot.PreparedOnly,
+				mode: e.mode, updateMode: updateMode,
+			})
+			if e.lastPreroll.After(e.sentPreroll) {
+				list[len(list)-1].preroll = e.lastPreroll
+			}
 		}
 	}
 	p.mu.Unlock()
@@ -191,20 +216,31 @@ func (p *RemotePlayback) tickActivity(ctx context.Context) error {
 			p.endUse(item.entry)
 			continue
 		}
-		op := "prepare-open"
-		if item.hide {
-			op = "prepare-hidden"
-		}
-		if _, err := p.r.sourceCall(ctx, Route{Source: item.owner}, sourceRequest{Op: op, ActivityVersion: item.version, Prepare: &PrepareRequest{Operation: item.operation}}); err != nil {
-			result = err
-			p.endUse(item.entry)
-			continue
-		}
-		if !item.activity.IsZero() {
-			if item.state == "" {
-				item.state = "playing"
+		if item.updateMode {
+			op := "prepare-open"
+			if item.hide {
+				op = "prepare-hidden"
 			}
-			if _, err := p.r.sourceCall(ctx, Route{Source: item.owner}, sourceRequest{Op: "prepare-activity", ActivityVersion: item.version + 1, Prepare: &PrepareRequest{Operation: item.operation}, Position: item.position, State: item.state}); err != nil {
+			if _, err := p.r.sourceCall(ctx, Route{Source: item.owner}, sourceRequest{Op: op, ActivityVersion: item.version, Prepare: &PrepareRequest{Operation: item.operation}}); err != nil {
+				result = err
+				p.endUse(item.entry)
+				continue
+			}
+			if !item.activity.IsZero() {
+				if item.state == "" {
+					item.state = "playing"
+				}
+				if _, err := p.r.sourceCall(ctx, Route{Source: item.owner}, sourceRequest{Op: "prepare-activity", ActivityVersion: item.version + 1, Prepare: &PrepareRequest{Operation: item.operation}, Position: item.position, State: item.state}); err != nil {
+					result = err
+					p.endUse(item.entry)
+					continue
+				}
+			}
+		}
+		if !item.preroll.IsZero() {
+			if _, err := p.r.sourceCall(ctx, Route{Source: item.owner}, sourceRequest{
+				Op: "prepare-preroll", ActivityVersion: item.version + 2, Prepare: &PrepareRequest{Operation: item.operation},
+			}); err != nil {
 				result = err
 				p.endUse(item.entry)
 				continue
@@ -212,6 +248,9 @@ func (p *RemotePlayback) tickActivity(ctx context.Context) error {
 		}
 		p.mu.Lock()
 		item.entry.sentMode = max(item.entry.sentMode, item.mode)
+		if item.preroll.After(item.entry.sentPreroll) {
+			item.entry.sentPreroll = item.preroll
+		}
 		if item.activity.After(item.entry.sentActivity) {
 			item.entry.sentActivity = item.activity
 		}

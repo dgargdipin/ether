@@ -9,11 +9,57 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	_ "github.com/braedonsaunders/ether/internal/favorites"
+	"github.com/braedonsaunders/ether/internal/homepublish"
 	_ "github.com/braedonsaunders/ether/internal/notinterested"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 	_ "github.com/braedonsaunders/ether/internal/watchlist"
 )
+
+func TestVelaHomeRevisionSharesOnlyTheCurrentReadPhase(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	// Experience is tested without the personalization engine. The app
+	// normally supplies this table through that engine's migrations.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS personalize_pages (page TEXT PRIMARY KEY, document TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO personalize_pages(page,document) VALUES ('home','{}')"); err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 1, AllowedLibraries: []core.LibraryID{core.LibraryMovies}}
+	d := RuntimeRowViews{DB: db, Protocol: "vela"}
+	read := func() (HomeRevision, string) {
+		t.Helper()
+		phase, stats := store.WithQueryStats(reqmemo.With(ctx))
+		home, err := ReadVelaHomeRevision(phase, db, viewer.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := d.rowViewRevision(phase, viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.Queries() != 1 {
+			t.Fatalf("Home and row validation used %d statements in one phase", stats.Queries())
+		}
+		return home, rows
+	}
+	before, rowsBefore := read()
+	if _, err := db.ExecContext(ctx, "UPDATE personalize_pages SET revision=2 WHERE page='home'"); err != nil {
+		t.Fatal(err)
+	}
+	revision, err := homepublish.Publish(ctx, db, "test-ranking", "", time.Unix(20, 0), []string{"updated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, rowsAfter := read()
+	if before.Recommendations == after.Recommendations || after.Recommendations != revision || rowsBefore == rowsAfter {
+		t.Fatalf("fresh phase missed a publication or layout edit: home=%d→%d layout_changed=%t",
+			before.Recommendations, after.Recommendations, rowsBefore != rowsAfter)
+	}
+}
 
 // A catalogue preference change is a hard Home input for exactly one viewer,
 // even when that viewer has no safety restrictions, and also fences row views.

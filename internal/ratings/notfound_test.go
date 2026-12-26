@@ -2,6 +2,7 @@ package ratings
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,7 +15,7 @@ import (
 // A title the provider does not have is cached as "no ratings" for the
 // cache interval: the background worker must not spend the owner's
 // metered API quota asking again every retry. Key and quota errors are
-// still errors (retried later).
+// still reported as errors.
 func TestProviderMissCachedAsNoRatings(t *testing.T) {
 	for _, tc := range []struct {
 		name, provider string
@@ -62,10 +63,23 @@ func TestProviderMissCachedAsNoRatings(t *testing.T) {
 			if err == nil {
 				t.Fatalf("provider error not reported: %v", bs)
 			}
-			// Key and quota failures pause this provider for an hour.
 			now = now.Add(time.Hour)
+			switch tc.name {
+			case "omdb quota":
+				var failure *ProviderError
+				if _, err := s.Refresh(ctx, title); !errors.As(err, &failure) || failure.Code != ProviderDailyLimit || calls != 1 {
+					t.Fatalf("expected daily pause: calls=%d, err=%v", calls, err)
+				}
+				now = nextQuotaDay(now)
+			case "omdb key":
+				var failure *ProviderError
+				if _, err := s.Refresh(ctx, title); !errors.As(err, &failure) || failure.Code != ProviderKeyRejected || calls != 1 {
+					t.Fatalf("expected pause until settings are corrected: calls=%d, err=%v", calls, err)
+				}
+				return
+			}
 			if _, err := s.Refresh(ctx, title); err == nil || calls != 2 {
-				t.Fatalf("transient error cached: calls = %d, err %v", calls, err)
+				t.Fatalf("expected another attempt: calls=%d, err=%v", calls, err)
 			}
 		})
 	}

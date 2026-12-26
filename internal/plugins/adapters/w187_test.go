@@ -299,7 +299,7 @@ func TestContainerHydrationOnOpenDedupeTTLFallbackAndNeverOnListRender(t *testin
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	// Build a harness with an injectable clock so TTL expiry is tested deterministically.
+	// The store clock supplies both the expansion timestamps and the TTL check.
 	nowVal := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	var nowMu sync.Mutex
 	clockNow := func() time.Time {
@@ -396,9 +396,9 @@ func TestContainerHydrationOnOpenDedupeTTLFallbackAndNeverOnListRender(t *testin
 
 	var expandCalls atomic.Int32
 	var browseCalls atomic.Int32
-	expandStarted := make(chan struct{}, 4)
-	releaseExpand := make(chan struct{})
-	page2Done := make(chan struct{}, 2)
+	page2 := make(chan struct{})
+	releasePage2 := sync.OnceFunc(func() { close(page2) })
+	defer releasePage2()
 
 	rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
 		var in core.KindExpandRequest
@@ -408,25 +408,18 @@ func TestContainerHydrationOnOpenDedupeTTLFallbackAndNeverOnListRender(t *testin
 		}
 		if in.ParentID == "al-expand" {
 			if in.Cursor == "" {
-				n := expandCalls.Add(1)
-				if n == 1 {
-					expandStarted <- struct{}{}
-					<-releaseExpand
-				}
+				expandCalls.Add(1)
 				body, _ := json.Marshal(core.KindExpandResponse{
 					Items:      []core.KindItem{{ID: "t1", Level: "track", ParentID: "al-expand", Title: "Track 1", Playable: true, Index: 1}},
 					NextCursor: "p2",
 				})
 				return plugins.Response{Status: http.StatusOK, Body: body}, nil
 			}
-			// Second page continues in background.
+			// Hold page 2 until both opens have returned page 1.
+			<-page2
 			body, _ := json.Marshal(core.KindExpandResponse{
 				Items: []core.KindItem{{ID: "t2", Level: "track", ParentID: "al-expand", Title: "Track 2", Playable: true, Index: 2}},
 			})
-			select {
-			case page2Done <- struct{}{}:
-			default:
-			}
 			return plugins.Response{Status: http.StatusOK, Body: body}, nil
 		}
 		return plugins.Response{Status: http.StatusNotFound}, nil
@@ -484,8 +477,6 @@ func TestContainerHydrationOnOpenDedupeTTLFallbackAndNeverOnListRender(t *testin
 			results[slot], errs[slot] = kc.Children(ctx, alExpand.Key, false, "", 20)
 		}(idx)
 	}
-	<-expandStarted
-	close(releaseExpand)
 	wg.Wait()
 
 	if errs[0] != nil || errs[1] != nil {
@@ -498,30 +489,36 @@ func TestContainerHydrationOnOpenDedupeTTLFallbackAndNeverOnListRender(t *testin
 		t.Fatalf("concurrent opens must see hydrated first page: %+v / %+v", results[0], results[1])
 	}
 
-	// Wait for background page 2 to commit and verify both tracks are stored.
-	<-page2Done
-	// Poll briefly for background page-2 upsert + FinishFacetExpansion commit.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		expRec, ok, _ := items.GetFacetExpansion(ctx, pluginID, "music", "__container__", "al-expand")
-		if ok && expRec.State == pluginitems.ExpansionStateDone {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Wait for page 2 to commit and for the first job to release its dedup key.
+	releasePage2()
+	dedupKey := adapters.ContainerExpandDedupKey(pluginID, "music", alExpand.Ref)
+	if err := mgr.WaitForExpandJob(ctx, pluginID, dedupKey); err != nil {
+		t.Fatal(err)
 	}
+	expRec, ok, err := items.GetFacetExpansion(ctx, pluginID, "music", "__container__", "al-expand")
+	if err != nil || !ok || expRec.State != pluginitems.ExpansionStateDone || !expRec.FinishedAt.Equal(clockNow()) {
+		t.Fatalf("completed expansion = (%+v, %v, %v), want done at %v", expRec, ok, err, clockNow())
+	}
+
+	// 4. Re-opening within TTL must return both tracks without calling /expand.
+	advanceClock(12 * time.Hour)
 	fullKids, err := kc.Children(ctx, alExpand.Key, false, "", 20)
 	if err != nil || len(fullKids.Items) != 2 {
 		t.Fatalf("after background continuation: children = %+v, err=%v (want 2 tracks)", fullKids, err)
 	}
-
-	// 4. Re-opening within TTL must NOT call /expand again.
+	if err := mgr.WaitForExpandJob(ctx, pluginID, dedupKey); err != nil {
+		t.Fatal(err)
+	}
 	if expandCalls.Load() != 1 {
 		t.Fatalf("re-open within TTL must not re-call /expand, got %d", expandCalls.Load())
 	}
 
 	// 5. Advancing clock past TTL (24h) triggers a fresh hydration on next open.
-	advanceClock(25 * time.Hour)
+	advanceClock(13 * time.Hour)
 	if _, err := kc.Children(ctx, alExpand.Key, false, "", 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.WaitForExpandJob(ctx, pluginID, dedupKey); err != nil {
 		t.Fatal(err)
 	}
 	if expandCalls.Load() != 2 {
@@ -533,6 +530,9 @@ func TestContainerHydrationOnOpenDedupeTTLFallbackAndNeverOnListRender(t *testin
 	fallbackKids, err := kc.Children(ctx, alBrowse.Key, false, "", 20)
 	if err != nil {
 		t.Fatalf("Children(al-browse): %v", err)
+	}
+	if err := mgr.WaitForExpandJob(ctx, pluginID, adapters.ContainerExpandDedupKey(pluginID, "music", alBrowse.Ref)); err != nil {
+		t.Fatal(err)
 	}
 	if browseCalls.Load() != 1 {
 		t.Fatalf("expected 1 fallback /browse call, got %d", browseCalls.Load())

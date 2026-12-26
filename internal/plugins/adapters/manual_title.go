@@ -2,13 +2,12 @@ package adapters
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/partids"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
@@ -129,7 +128,7 @@ func (s *StreamSources) manualReleases(ctx context.Context, req core.SearchReque
 		rel.Info.Seasons, rel.Info.Episodes = []int{req.Season}, []int{req.Episode}
 		rel.Info.AirDate = ""
 	}
-	rel.ID = fmt.Sprintf("attached:%x", sha256.Sum256([]byte(rel.GUID)))
+	rel.ID = partids.AttachedReleaseID(src)
 	rel.Indexer = rec.Name
 	return []core.Release{rel}, nil
 }

@@ -59,36 +59,92 @@ func explainPlanLines(t *testing.T, ctx context.Context, c *Catalog, query strin
 	return strings.Join(details, " | ")
 }
 
-func assertEpisodeReleasePlan(t *testing.T, isPostgres bool, plan string, ordered bool) {
+// postgresIndexSeek checks the condition of the named relation's own index
+// node, rather than an Index Cond belonging to a neighboring join input.
+func postgresIndexSeek(plan, relation string, accepts func(index, condition string) bool) bool {
+	lines := strings.Split(plan, "\n")
+	for i, line := range lines[:len(lines)-1] {
+		node := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "->"))
+		kind, scan, ok := strings.Cut(node, " using ")
+		if !ok || kind != "Index Scan" && kind != "Index Only Scan" {
+			continue
+		}
+		index, target, ok := strings.Cut(scan, " on ")
+		if !ok || !strings.HasPrefix(target, relation+" ") {
+			continue
+		}
+		cond, ok := strings.CutPrefix(strings.TrimSpace(lines[i+1]), "Index Cond: ")
+		if ok && accepts(index, cond) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertEpisodeReleasePlan(t *testing.T, ctx context.Context, c *Catalog, plan string, ordered bool) {
 	t.Helper()
+	isPostgres := store.DialectOf(c.db) == store.Postgres
 	if isPostgres {
 		if ordered {
 			// The partial episode index and the type-leading shelf index
 			// both support an ordered seek on the episode release date.
-			episodeSeek := false
-			lines := strings.Split(plan, "\n")
-			for i, line := range lines[:len(lines)-1] {
-				if strings.Contains(line, "Scan using ") && strings.Contains(line, " on catalog_titles e ") &&
-					strings.Contains(lines[i+1], "Index Cond:") && strings.Contains(lines[i+1], "released_ts") {
-					episodeSeek = true
-				}
-			}
+			episodeSeek := postgresIndexSeek(plan, "catalog_titles e", func(_, condition string) bool {
+				return strings.Contains(condition, "released_ts <=")
+			})
 			if !episodeSeek || strings.Contains(plan, "Sort Key: e.released_ts") {
 				t.Fatalf("expected PostgreSQL ordered episode release seek, got:\n%s", plan)
 			}
-		} else if !(strings.Contains(plan, "catalog_titles_episode_release") || strings.Contains(plan, "catalog_titles_episode_recent")) {
-			t.Fatalf("expected PostgreSQL count plan to use a partial episode release index, got:\n%s", plan)
+		} else if !postgresIndexSeek(plan, "catalog_titles e", func(_, condition string) bool {
+			return strings.Contains(condition, "released_ts >")
+		}) && !strings.Contains(plan, "Bitmap Index Scan on "+titleReleasedIndex) {
+			t.Fatalf("expected PostgreSQL count plan to seek the episodes by release date, got:\n%s", plan)
 		}
-	} else if !(strings.Contains(plan, "catalog_titles_episode_release") || strings.Contains(plan, "catalog_titles_episode_recent") || strings.Contains(plan, "catalog_plex_shelf_order") || strings.Contains(plan, "catalog_titles_episode_date_desc (released_ts<")) {
-		t.Fatalf("expected SQLite plan to use an episode release index, got:\n%s", plan)
+	} else {
+		bound := "released_ts>"
+		if ordered {
+			bound = "released_ts<"
+		}
+		// The Plex covering release index can also serve this query: type
+		// and adult are equalities before released_ts. Require the release
+		// bound on the episode lookup itself, even for a covering index.
+		episodeSeek := false
+		for _, step := range strings.Split(plan, " | ") {
+			if strings.HasPrefix(step, "SEARCH e USING ") && strings.Contains(step, bound) {
+				episodeSeek = true
+				break
+			}
+		}
+		if !episodeSeek {
+			t.Fatalf("expected SQLite plan to seek an episode release range, got:\n%s", plan)
+		}
 	}
 	if strings.Contains(plan, "Seq Scan on catalog_titles") || strings.Contains(plan, "Hash Join") ||
 		strings.Contains(plan, "hashed SubPlan") || strings.Contains(plan, "USE TEMP B-TREE") {
 		t.Fatalf("unexpected catalogue scan, hash, or temp sort:\n%s", plan)
 	}
 	if isPostgres {
-		if !(strings.Contains(plan, "catalog_titles_pkey") || strings.Contains(plan, "catalog_titles_type_key_page")) {
+		var showIndex string
+		if !postgresIndexSeek(plan, "catalog_titles episode_parent", func(index, condition string) bool {
+			if condition != "(key = e.show_key)" && condition != "(episode_parent.key = e.show_key)" {
+				return false
+			}
+			showIndex = index
+			return true
+		}) {
 			t.Fatalf("expected PostgreSQL plan to probe show by key index, got:\n%s", plan)
+		}
+		// The isolated show probe only constrains the key. An Index Cond can
+		// reference a trailing column while still walking the index's
+		// unconstrained prefixes (for example the rating index).
+		var firstColumn, method string
+		err := c.db.QueryRowContext(ctx, `SELECT a.attname, am.amname
+ FROM pg_catalog.pg_index i
+ JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
+ JOIN pg_catalog.pg_am am ON am.oid=idx.relam
+ JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+ WHERE i.indrelid='catalog_titles'::regclass AND idx.relname=?`, showIndex).Scan(&firstColumn, &method)
+		if err != nil || firstColumn != "key" || method != "btree" {
+			t.Fatalf("show probe index %q leads with %q using %q (%v), want key-leading btree:\n%s", showIndex, firstColumn, method, err, plan)
 		}
 		return
 	}
@@ -106,8 +162,8 @@ func assertEpisodeReleasePlan(t *testing.T, isPostgres bool, plan string, ordere
 func TestEpisodeReleasePlansAndParity(t *testing.T) {
 	ctx := context.Background()
 	c := newChunkTestCatalog(t)
-	isPG := store.DialectOf(c.db) == store.Postgres
-	now := c.now()
+	now := c.now().Truncate(time.Second)
+	c.SetNow(func() time.Time { return now })
 
 	for i := int64(1); i <= 20; i++ {
 		if err := c.upsert(ctx, core.Title{
@@ -159,9 +215,10 @@ func TestEpisodeReleasePlansAndParity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		filter core.Filter
+		total  int
 	}{
-		{name: "unrestricted", filter: core.Filter{Type: core.TypeEpisode}},
-		{name: "restricted", filter: core.Filter{Type: core.TypeEpisode, MaxContentRating: "TV-14", ChildVisibility: restricted}},
+		{name: "unrestricted", filter: core.Filter{Type: core.TypeEpisode}, total: 18 * 4},
+		{name: "restricted", filter: core.Filter{Type: core.TypeEpisode, MaxContentRating: "TV-14", ChildVisibility: restricted}, total: 12 * 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			relPage, err := c.BrowseStoredEpisodes(ctx, core.BrowseQuery{
@@ -173,12 +230,12 @@ func TestEpisodeReleasePlansAndParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantTotal, err := c.CountStoredEpisodes(ctx, tc.filter)
+			count, err := c.CountStoredEpisodes(ctx, tc.filter)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if relPage.Total != wantTotal || wantTotal == 0 {
-				t.Fatalf("BrowseStoredEpisodes total=%d want=%d", relPage.Total, wantTotal)
+			if relPage.Total != tc.total || count != tc.total {
+				t.Fatalf("BrowseStoredEpisodes total=%d, CountStoredEpisodes=%d, want both %d", relPage.Total, count, tc.total)
 			}
 			for i, item := range relPage.Items {
 				if item.Released.After(now) {
@@ -193,37 +250,37 @@ func TestEpisodeReleasePlansAndParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(recent.Items) != 8 || recent.Total <= wantTotal {
-				t.Fatalf("RecentPage len=%d total=%d wantTotal>%d", len(recent.Items), recent.Total, wantTotal)
+			if len(recent.Items) != 8 || recent.Total <= tc.total {
+				t.Fatalf("RecentPage len=%d total=%d wantTotal>%d", len(recent.Items), recent.Total, tc.total)
 			}
 
-			probeWhere, probeArgs, err := c.storedEpisodesProbeWhere(tc.filter)
+			probeWhere, probeArgs, err := c.storedEpisodesProbeWhere(ctx, tc.filter)
 			if err != nil {
 				t.Fatal(err)
 			}
 			pageSQL := `SELECT ` + prefixedCols("e") + ` FROM catalog_titles e WHERE ` + probeWhere + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT ? OFFSET ?`
 			pagePlan := explainPlanLines(t, ctx, c, pageSQL, append(append([]any{}, probeArgs...), 20, 0)...)
-			assertEpisodeReleasePlan(t, isPG, pagePlan, true)
+			assertEpisodeReleasePlan(t, ctx, c, pagePlan, true)
 
 			recentBranchSQL := `SELECT key,stamp FROM (SELECT e.key AS key,e.released_ts AS stamp FROM catalog_titles e WHERE ` + probeWhere + ` ORDER BY e.released_ts DESC,e.key ASC LIMIT ?) recent_ep`
 			recentPlan := explainPlanLines(t, ctx, c, recentBranchSQL, append(append([]any{}, probeArgs...), 20)...)
-			assertEpisodeReleasePlan(t, isPG, recentPlan, true)
+			assertEpisodeReleasePlan(t, ctx, c, recentPlan, true)
 
 			showFilter, _ := splitStoredFilter(tc.filter, core.KindEpisode)
-			showWhere, showArgs, err := c.browseWhere(showFilter)
+			showWhere, showArgs, err := c.browseWhere(ctx, showFilter)
 			if err != nil {
 				t.Fatal(err)
 			}
 			vis, visArgs := c.childVisibilityConds(tc.filter.ChildVisibility)
-			probeCond := `t.key=e.show_key AND ` + showWhere
+			probeCond := showWhere
 			epArgs := append([]any{now.Unix()}, showArgs...)
 			if len(vis) > 0 {
 				probeCond += ` AND ` + strings.Join(vis, " AND ")
 				epArgs = append(epArgs, visArgs...)
 			}
-			unairedSQL := `SELECT COUNT(*) FROM catalog_titles e WHERE e.type='episode' AND e.release_known=1 AND e.released_ts>? AND e.adult=0 AND e.show_key<>0 AND EXISTS(SELECT 1 FROM catalog_titles t WHERE ` + probeCond + ` LIMIT 1 OFFSET 0)`
+			unairedSQL := `SELECT COUNT(*) FROM catalog_titles e WHERE e.type='episode' AND e.release_known=1 AND e.released_ts>? AND e.adult=0 AND e.show_key<>0 AND ` + c.storedEpisodeShowProbe(probeCond)
 			unairedPlan := explainPlanLines(t, ctx, c, unairedSQL, epArgs...)
-			assertEpisodeReleasePlan(t, isPG, unairedPlan, false)
+			assertEpisodeReleasePlan(t, ctx, c, unairedPlan, false)
 		})
 	}
 }

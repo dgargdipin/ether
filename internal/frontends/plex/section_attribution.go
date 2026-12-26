@@ -225,3 +225,55 @@ func (s *Server) playbackSections(ctx context.Context, u *frontend.User, titles 
 	}
 	return a, a.resolver.Resolve(frontend.WithCatalogViewer(ctx, u), titles)
 }
+
+type playbackTitleScopesKey struct{}
+
+type playbackTitleScope struct {
+	filter  frontend.Filter
+	scoped  bool
+	allowed bool
+}
+
+type playbackTitleScopes struct {
+	viewer *frontend.User
+	titles map[frontend.RatingKey]playbackTitleScope
+}
+
+// preparePlaybackTitleScopes resolves candidate membership in one pass and
+// reads each matched section's visibility filter once. Include parents so the
+// inherited Plex check can use the same batch while retaining its own scope.
+func (s *Server) preparePlaybackTitleScopes(ctx context.Context, u *frontend.User, titles []frontend.Title) context.Context {
+	if !frontend.LibraryRestricted(u) || len(titles) == 0 {
+		return ctx
+	}
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
+	// Parent visibility still uses the ordinary series lookup. A show's
+	// library membership needs only its key and media type.
+	candidates := slices.Clone(titles)
+	for _, title := range titles {
+		if title.ShowKey != 0 {
+			candidates = append(candidates, frontend.Title{Key: title.ShowKey, Type: frontend.TypeShow})
+		}
+	}
+	attribution, libs := s.playbackSections(ctx, u, candidates)
+	byLibrary := make(map[frontend.LibraryID]playbackTitleScope)
+	proofs := make(map[frontend.RatingKey]playbackTitleScope, len(candidates))
+	for _, title := range candidates {
+		lib := libs[title.Key]
+		section, allowed := attribution.byLib[lib]
+		if !allowed {
+			proofs[title.Key] = playbackTitleScope{}
+			continue
+		}
+		proof, ready := byLibrary[lib]
+		if !ready {
+			filter, scoped := s.sectionVisibilityFilter(ctx, section, u)
+			proof = playbackTitleScope{filter: filter, scoped: scoped, allowed: true}
+			byLibrary[lib] = proof
+		}
+		proofs[title.Key] = proof
+	}
+	return context.WithValue(ctx, playbackTitleScopesKey{}, playbackTitleScopes{viewer: u, titles: proofs})
+}

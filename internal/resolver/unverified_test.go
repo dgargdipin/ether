@@ -153,7 +153,7 @@ func TestFetchTimeoutIsNoLastResort(t *testing.T) {
 	s := New(idx, timeoutHealth(map[string]error{}), nil, testCfg(), Options{})
 	defer s.Close()
 	if res, err := s.Resolve(context.Background(), core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("fetch timeout: %+v %v", res, err)
+		t.Fatalf("fetch timeout: %+v %v, want DeadlineExceeded", res, err)
 	}
 }
 
@@ -439,5 +439,62 @@ func TestCappedValidationCarriesOnlyEligibleTimeoutsToFinalPass(t *testing.T) {
 				t.Fatalf("second pass retained failed NZBs: %v", err)
 			}
 		}
+	}
+}
+
+type connectDelayHealth struct {
+	connectDelay time.Duration
+	failure      map[string]error
+}
+
+func (h connectDelayHealth) Check(ctx context.Context, nzb []byte) (bool, error) {
+	return h.CheckRelease(ctx, "", nzb)
+}
+
+func (h connectDelayHealth) CheckRelease(ctx context.Context, releaseID string, _ []byte) (bool, error) {
+	if h.connectDelay > 0 {
+		finish := core.BeginUsenetConnect(ctx)
+		timer := time.NewTimer(h.connectDelay)
+		select {
+		case <-timer.C:
+			finish()
+		case <-ctx.Done():
+			timer.Stop()
+			finish()
+			return false, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := h.failure[releaseID]; err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// High-RTT NNTP connection setup (TCP+TLS+greeting+AUTHINFO taking >1.25s)
+// must never consume the release health-check budget or trigger an unverified
+// play on a dead lead candidate, including during Plex Play-tap preparation.
+func TestHealthCheckVerdictIndependentOfUsenetConnectLatency(t *testing.T) {
+	h := connectDelayHealth{
+		connectDelay: 1500 * time.Millisecond,
+		failure: map[string]error{
+			"source00": core.ErrArticleMissing,
+		},
+	}
+	s := New(&fakeIndexer{releases: continuationReleases(2)}, h, nil, testCfg(), Options{})
+	defer s.Close()
+
+	ctx := core.WithPlexTapPreparation(core.WithExplicitPlay(t.Context()))
+	res, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if res.Release.ID != "source01" || !res.HealthVerified {
+		t.Fatalf("got release=%q verified=%v, want verified source01", res.Release.ID, res.HealthVerified)
+	}
+	if tr := s.Traces()[0]; tr.Unverified {
+		t.Fatalf("trace marked unverified despite verified source01: %+v", tr)
 	}
 }

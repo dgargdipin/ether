@@ -172,6 +172,10 @@ func (h *DebridCacheHints) SearchReady(key string) bool {
 // of an ask that never started (the plugin busy) is handed back through
 // core.SettleBackground (the availability budget keeps it spent).
 func (h *DebridCacheHints) SearchCacheHints(ctx context.Context, key string, cands []debrid.CacheHintCandidate, found func(map[string][]string)) {
+	// Keep must not claim a plugin or title reservation needed by Play.
+	if core.KeepWork(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposeKeep {
+		return
+	}
 	_, charged := core.CacheHintSearchPurpose(ctx)
 	if h == nil || key == "" || len(cands) == 0 || (charged && !core.HasQuotaBudget(ctx)) {
 		return

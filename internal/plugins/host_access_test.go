@@ -2,7 +2,9 @@ package plugins
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -64,6 +66,58 @@ func TestHostAccessCacheInvalidatesOnWrites(t *testing.T) {
 	}
 	if _, _, err := h.KVGet(ctx, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("first host call after uninstall: %v, want not found", err)
+	}
+}
+
+func TestHostAccessPublicIPGrantsDuringBackfill(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	s := env.m.store
+
+	// Model a legacy install with IP declarations and no local host grants.
+	const publicHost = "8.8.8.8:8443"
+	rec.Manifest.Ether.Permissions.Network = []string{publicHost, "10.0.0.1"}
+	raw, err := json.Marshal(rec.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.ManifestRaw = raw
+	if err := s.upsert(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component=? AND version=1`, publicIPGrantsBackfill); err != nil {
+		t.Fatal(err)
+	}
+
+	reads, stats := store.WithQueryStats(ctx)
+	_, grants, err := s.hostAccess(reads, rec.ID)
+	if err != nil || !slices.Equal(grants.LocalHosts, []string{publicHost}) {
+		t.Fatalf("grants while backfill is pending = %v, err %v, want only %s", grants.LocalHosts, err, publicHost)
+	}
+	if got := stats.Queries(); got != 1 {
+		t.Fatalf("host access with pending backfill ran %d queries, want 1", got)
+	}
+
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{Revoked: []string{"network"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, grants, err = s.hostAccess(ctx, rec.ID)
+	if err != nil || !grants.revoked("network") || len(grants.LocalHosts) != 0 {
+		t.Fatalf("grants after network revoke = %+v, err %v", grants, err)
+	}
+
+	// The backfill leaves revoked plugins alone. Once recorded complete, an
+	// explicit grant edit must be honored without restoring legacy entries.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO schema_migrations(component, version) VALUES (?, 1)`, publicIPGrantsBackfill); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{LocalHosts: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	_, grants, err = s.hostAccess(ctx, rec.ID)
+	if err != nil || grants.revoked("network") || len(grants.LocalHosts) != 0 {
+		t.Fatalf("grants after backfill and explicit edit = %+v, err %v", grants, err)
 	}
 }
 

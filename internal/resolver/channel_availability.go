@@ -32,7 +32,9 @@ func (s *Service) CheckChannelAvailability(ctx context.Context, title *core.Titl
 		return false, false
 	}
 	ctx, coverage := core.WithSearchCoverage(context.WithValue(ctx, channelAvailabilityKey{}, true))
-	_, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: feedClient})
+	caps := feedClient
+	caps.NoDeviceFit = true
+	_, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: caps})
 	if err == nil {
 		return true, true
 	}

@@ -25,6 +25,11 @@ func (i deviceTestIdentity) ResolveDevice(ctx context.Context, token string, d f
 	return i.resolveDevice(ctx, token, d)
 }
 
+func (i deviceTestIdentity) RefreshDevice(ctx context.Context, token string, d frontend.Device) (string, string, time.Time, error) {
+	access, refresh, err := i.Refresh(ctx, token, d)
+	return access, refresh, time.Now().Add(73 * time.Second), err
+}
+
 func testDeviceIdentity(i frontendtest.Identity, v *frontend.Viewer) deviceTestIdentity {
 	return deviceTestIdentity{Identity: i, resolveDevice: func(_ context.Context, token string, d frontend.Device) (*frontend.Viewer, time.Time, error) {
 		if d.ID != "tv" || (token != "access" && token != "next" && token != "account-secret" && token != "grant") {
@@ -59,7 +64,15 @@ func TestPasswordAndRefresh(t *testing.T) {
 		}
 		return "next", "next-refresh", nil
 	}, RevokeFunc: func(_ context.Context, token string) error { revoked = token; return nil }}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: testDeviceIdentity(ident, v), ClientIP: func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.0.2.1"), true }})
+	deviceIdentity := testDeviceIdentity(ident, v)
+	resolve := deviceIdentity.resolveDevice
+	deviceIdentity.resolveDevice = func(ctx context.Context, token string, d frontend.Device) (*frontend.Viewer, time.Time, error) {
+		if token == "next" {
+			t.Fatal("refresh looked up the grant after rotation committed")
+		}
+		return resolve(ctx, token, d)
+	}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: deviceIdentity, ClientIP: func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.0.2.1"), true }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,6 +103,9 @@ func TestPasswordAndRefresh(t *testing.T) {
 	w = call("/api/v2/auth/refresh", `{"refresh_token":"refresh"}`, "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"access_token":"next"`) {
 		t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
+	}
+	if revoked != "" {
+		t.Fatalf("refresh unexpectedly revoked %q", revoked)
 	}
 	var refreshed struct {
 		ExpiresIn int64 `json:"expires_in"`
@@ -183,7 +199,15 @@ func TestDevicePairing(t *testing.T) {
 			return "refresh", nil
 		},
 	}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: testDeviceIdentity(ident, &frontend.Viewer{ID: 7, Username: "alice"}), ViewerPortalURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/ether/me", nil }})
+	devices, locked := testDeviceIdentity(ident, &frontend.Viewer{ID: 7, Username: "alice"}), false
+	answer := devices.resolveDevice
+	devices.resolveDevice = func(ctx context.Context, token string, d frontend.Device) (*frontend.Viewer, time.Time, error) {
+		if locked {
+			return nil, time.Time{}, frontend.ErrIdentityUnavailable
+		}
+		return answer(ctx, token, d)
+	}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: devices, ViewerPortalURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/ether/me", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +232,11 @@ func TestDevicePairing(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"pending"`) {
 		t.Fatalf("pending %d %s", w.Code, w.Body.String())
 	}
-	approved = true
+	approved, locked = true, true // the database can't say whose sign-in it is
+	if w = call("/api/v2/auth/device/poll", `{"device_code":"secret"}`); w.Code != 503 {
+		t.Fatalf("locked database %d %s", w.Code, w.Body.String())
+	}
+	locked = false
 	w = call("/api/v2/auth/device/poll", `{"device_code":"secret"}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"refresh_token":"refresh"`) {
 		t.Fatalf("approved %d %s", w.Code, w.Body.String())

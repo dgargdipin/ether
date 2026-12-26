@@ -39,9 +39,9 @@ type surfaceTitleDetails struct{ app *App }
 
 var _ frontend.TitleDetailSource = surfaceTitleDetails{}
 
-func (s surfaceTitleDetails) TitleDetails(_ context.Context, viewer *core.Viewer, title core.Title) []frontend.TitleDetail {
+func (s surfaceTitleDetails) TitleDetails(_ context.Context, viewer *core.Viewer, title core.Title) ([]frontend.TitleDetail, bool) {
 	if s.app == nil || s.app.pluginsRT == nil || s.app.pluginsRT.titleDetails == nil {
-		return nil
+		return nil, false
 	}
 	return s.app.pluginsRT.titleDetails.TitleDetails(viewer, title)
 }
@@ -260,11 +260,11 @@ func titleDetailQuery(title core.Title) map[string]string {
 	return query
 }
 
-func (c *titleDetailCache) TitleDetails(viewer *core.Viewer, title core.Title) []frontend.TitleDetail {
+func (c *titleDetailCache) TitleDetails(viewer *core.Viewer, title core.Title) ([]frontend.TitleDetail, bool) {
 	if c == nil || viewer == nil ||
 		(title.Type != core.TypeMovie && title.Type != core.TypeShow) ||
 		(title.IDs.IMDB == "" && title.IDs.TMDB <= 0) {
-		return nil
+		return nil, false
 	}
 	now := c.now()
 	titleKey := titleDetailIdentity(title)
@@ -279,9 +279,10 @@ func (c *titleDetailCache) TitleDetails(viewer *core.Viewer, title core.Title) [
 	targets := c.ordered
 	if len(targets) == 0 {
 		c.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	var out []frontend.TitleDetail
+	firstLookupPending := false
 	var pending []pendingLookup
 	for _, target := range targets {
 		key := titleDetailCacheKey{
@@ -305,6 +306,7 @@ func (c *titleDetailCache) TitleDetails(viewer *core.Viewer, title core.Title) [
 			}
 		} else {
 			needsRefresh = true
+			firstLookupPending = firstLookupPending || (c.call != nil && c.start != nil)
 		}
 		if needsRefresh && c.call != nil && c.start != nil {
 			if _, busy := c.inflight[key]; !busy {
@@ -325,7 +327,7 @@ func (c *titleDetailCache) TitleDetails(viewer *core.Viewer, title core.Title) [
 			c.scheduleLookup(item.target, item.key, item.epoch, cloneQuery(query))
 		}
 	}
-	return out
+	return out, firstLookupPending
 }
 
 func (c *titleDetailCache) scheduleLookup(target titleDetailTarget, key titleDetailCacheKey, startEpoch uint64, query map[string]string) {

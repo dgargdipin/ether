@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/releasename"
 )
 
 // Kind classifies a posted file by its name.
@@ -64,6 +66,9 @@ type FileInfo struct {
 	// Sample and Extra flag short clips that are not the feature.
 	Sample bool
 	Extra  bool
+	// PossibleExtra is an ambiguous label, such as a top-level Extras
+	// folder. Keep a lone video carrying this label as a fallback.
+	PossibleExtra bool
 }
 
 var videoExts = map[string]bool{
@@ -87,33 +92,67 @@ var otherExts = map[string]bool{
 func IsVideoExt(ext string) bool { return videoExts[strings.ToLower(ext)] }
 
 var (
-	rePartRAR  = regexp.MustCompile(`(?i)^(.*)\.part(\d{1,4})\.rar$`)
-	reOldRAR   = regexp.MustCompile(`(?i)^(.*)\.([r-y])(\d{2})$`)
-	reOldRAR3  = regexp.MustCompile(`(?i)^(.*)\.r(\d{3})$`)
-	rePlainRAR = regexp.MustCompile(`(?i)^(.*)\.rar$`)
-	re7zVol    = regexp.MustCompile(`(?i)^(.*)\.7z\.(\d{1,4})$`)
-	re7z       = regexp.MustCompile(`(?i)^(.*)\.7z$`)
-	reZipVol   = regexp.MustCompile(`(?i)^(.*)\.zip\.(\d{1,4})$`)
-	reZSplit   = regexp.MustCompile(`(?i)^(.*)\.z(\d{2,4})$`)
-	reZip      = regexp.MustCompile(`(?i)^(.*)\.zip$`)
-	reSplit    = regexp.MustCompile(`(?i)^(.*)\.(\d{3,4})$`)
-	rePar2     = regexp.MustCompile(`(?i)^(.*?)(\.vol\d+[+-]\d+)?\.par2$`)
-	reSample   = regexp.MustCompile(`(?i)(^|[^a-z0-9])(sample|proof)([^a-z0-9]|$)`)
-	reExtra    = regexp.MustCompile(`(?i)(^|[^a-z0-9])(trailer|featurette|extras?|behind[ ._-]the[ ._-]scenes|deleted[ ._-]scenes?|bonus|interview|making[ ._-]of)([^a-z0-9]|$)`)
+	rePartRAR   = regexp.MustCompile(`(?i)^(.*)\.part(\d{1,4})\.rar$`)
+	reOldRAR    = regexp.MustCompile(`(?i)^(.*)\.([r-y])(\d{2})$`)
+	reOldRAR3   = regexp.MustCompile(`(?i)^(.*)\.r(\d{3})$`)
+	rePlainRAR  = regexp.MustCompile(`(?i)^(.*)\.rar$`)
+	re7zVol     = regexp.MustCompile(`(?i)^(.*)\.7z\.(\d{1,4})$`)
+	re7z        = regexp.MustCompile(`(?i)^(.*)\.7z$`)
+	reZipVol    = regexp.MustCompile(`(?i)^(.*)\.zip\.(\d{1,4})$`)
+	reZSplit    = regexp.MustCompile(`(?i)^(.*)\.z(\d{2,4})$`)
+	reZip       = regexp.MustCompile(`(?i)^(.*)\.zip$`)
+	reSplit     = regexp.MustCompile(`(?i)^(.*)\.(\d{3,4})$`)
+	rePar2      = regexp.MustCompile(`(?i)^(.*?)(\.vol\d+[+-]\d+)?\.par2$`)
+	reSample    = regexp.MustCompile(`^samples?[-_]|(^|[ ._\[(\-])samples?(?:-[a-z0-9]+)?[])]?$`)
+	reExtra     = regexp.MustCompile(`(^|[ ._\[(\-])(trailers?|featurettes?|behind[ ._-]the[ ._-]scenes|deleted[ ._-]scenes?|making[ ._-]of)[])]?$`)
+	reClipLabel = regexp.MustCompile(`(^|[ ._\[(\-])(proof|extras?|bonus|interviews?)[])]?$`)
 )
 
 // Classify interprets a file name (a base name or a path inside an archive).
 func Classify(name string) FileInfo {
-	base := path.Base(strings.ReplaceAll(strings.TrimSpace(name), `\`, "/"))
+	name = strings.ReplaceAll(strings.TrimSpace(name), `\`, "/")
+	base := path.Base(name)
 	if base == "." || base == "/" {
 		base = ""
 	}
+	info := classifyBase(strings.ToLower(base))
+	stem := info.SetName
+	if info.Kind == KindUnknown {
+		stem = strings.ToLower(base)
+	}
+	if reSample.MatchString(stem) || info.Kind == KindImage && strings.HasSuffix(stem, ".proof") {
+		info.Sample = true
+	} else if reExtra.MatchString(stem) {
+		info.Extra = true
+	} else {
+		info.PossibleExtra = reClipLabel.MatchString(stem)
+	}
+	// A folder can label a supplement, but the words in a full title
+	// directory (like Trailer.Park.Boys.S01) carry no such signal.
+	for remaining := strings.Trim(name, "/"); ; {
+		dir, tail, ok := strings.Cut(remaining, "/")
+		if !ok {
+			break
+		}
+		switch strings.ToLower(dir) {
+		case "sample", "samples":
+			info.Sample = true
+		case "trailer", "trailers", "featurette", "featurettes":
+			info.Extra = true
+		case "extra", "extras", "bonus", "interview", "interviews", "proof":
+			// "Extras/Extras.S01E01.mkv" repeats the series title.
+			prefixEnd := strings.IndexAny(stem, " ._-")
+			if prefixEnd < 0 || stem[:prefixEnd] != strings.ToLower(dir) {
+				info.PossibleExtra = true
+			}
+		}
+		remaining = tail
+	}
+	return info
+}
+
+func classifyBase(lower string) FileInfo {
 	info := FileInfo{Volume: -1}
-	lower := strings.ToLower(base)
-	// Sample/extra detection looks at the whole path: "Sample/x.mkv".
-	full := strings.ToLower(name)
-	info.Sample = reSample.MatchString(full)
-	info.Extra = !info.Sample && reExtra.MatchString(full)
 
 	switch {
 	case rePar2.MatchString(lower):
@@ -196,7 +235,7 @@ func Classify(name string) FileInfo {
 		info.Kind = KindSubtitle
 	case imageExts[ext]:
 		info.Kind = KindImage
-	case otherExts[ext]:
+	case otherExts[ext] || releasename.IsExecutableFile(lower):
 		info.Kind = KindOther
 	default:
 		info.Kind = KindUnknown
@@ -336,7 +375,7 @@ func extractUnquotedName(stripped string) (string, bool) {
 	if len(locs) == 0 {
 		return "", false
 	}
-	var fallback string
+	var fallback, executable string
 	for i := len(locs) - 1; i >= 0; i-- {
 		piece := strings.TrimSpace(cand[:locs[i][1]])
 		if piece == "" || strings.HasPrefix(piece, ".") {
@@ -349,9 +388,27 @@ func extractUnquotedName(stripped string) (string, bool) {
 		if fallback == "" {
 			fallback = cleaned
 		}
-		if Classify(cleaned).Kind != KindUnknown {
-			return cleaned, true
+		kind := Classify(cleaned).Kind
+		if executable != "" {
+			media := kind == KindVideo || kind == KindISO || kind.IsArchive() || IsNonVideoFile(cleaned)
+			if media && !releasename.IsExecutableFile(cleaned) {
+				return cleaned, true
+			}
+			continue
 		}
+		if kind == KindUnknown {
+			continue
+		}
+		if i > 0 && (kind == KindOther || kind == KindSplit) && releasename.IsExecutableFile(cleaned) {
+			// A whitespace-separated tail such as "- Visit Site.com" can look
+			// executable. Keep it only if no earlier match is a media filename.
+			executable = cleaned
+			continue
+		}
+		return cleaned, true
+	}
+	if executable != "" {
+		return executable, true
 	}
 	return fallback, false
 }

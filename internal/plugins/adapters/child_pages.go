@@ -53,6 +53,9 @@ func (c *KindCatalog) readChildParts(ctx context.Context, rec pluginitems.KindRe
 		experience.SortBrowseTimes(titles, q)
 	}
 	offset, _ := strconv.Atoi(strings.TrimPrefix(cursor, prefix))
+	if core.ExactListingTotal(ctx) && cursor == "" {
+		offset = q.Offset
+	}
 	if limit <= 0 {
 		limit = pluginitems.DefaultBrowseLimit
 	}

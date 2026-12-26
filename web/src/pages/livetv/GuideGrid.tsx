@@ -557,7 +557,7 @@ export function GuideGrid({
                 ) : null}
                 {/* Every control in this bar is 32px tall (h-8), so the time
                     cluster's frame is 1px with 28px children. */}
-                <div className="flex h-8 items-center gap-0.5 rounded-lg border border-border bg-bg p-px">
+                <div className="flex min-h-8 items-center gap-0.5 rounded-lg border border-border bg-bg p-px">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -630,7 +630,7 @@ export function GuideGrid({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="w-8 px-0"
+                  className="size-8 px-0"
                   aria-label={full ? t("Exit full screen") : t("Full screen guide")}
                   aria-pressed={full}
                   onClick={() => void toggleFull()}
@@ -663,7 +663,8 @@ export function GuideGrid({
             width: clientWidth || prev.width,
           }));
         }}
-        className="app-scroll relative min-h-0 flex-1 overflow-auto bg-bg"
+        data-keep-inner-scroll=""
+        className="app-scroll relative min-h-[60dvh] flex-1 overflow-auto bg-bg lg:min-h-0"
       >
         {channels.length > 0 ? (
           <div

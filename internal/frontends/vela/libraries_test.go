@@ -234,7 +234,7 @@ func TestVelaLibrariesPolicyAndPaging(t *testing.T) {
 		t.Fatal("changed library definition reused cursor", status)
 	}
 	status, page := request("/vela/v0/libraries/23/items?limit=2&year=2025&played=false", "23", true)
-	if status != 200 || page["continuation"] != "more" || calls != 2 {
+	if status != 200 || page["continuation"] != "more" || calls != 1 {
 		t.Fatal("bounded lookahead failed", status, page, calls)
 	}
 	entries := page["items"].([]any)

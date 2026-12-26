@@ -433,21 +433,24 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 		{"/hubs?excludeContinueWatching=1", []string{"home.trending"}},
 		{"/hubs/promoted?excludeContinueWatching=1", []string{"home.trending"}},
 	} {
-		res := f.get(t, test.path, iosHomeHeaders()...)
+		res := f.get(t, test.path, jsonAccept...)
 		if got := hubIDs(t, res.Body.Bytes()); !slices.Equal(got, test.want) {
 			t.Errorf("%s = %v, want %v", test.path, got, test.want)
 		}
 	}
 
-	// These TV apps assemble Home from the dedicated deck and promoted
-	// directory, even when the desired row is in a later slot.
+	// Plex Web, Desktop, mobile and Apple TV still receive the moved shelf
+	// in Designer order through promoted Home.
 	const projection = "contentDirectoryID=1&excludeElements=Actor,Collection&excludeFields=file,tagline"
-	products := []string{"Plex for Android (TV)", "Plex for Amazon FireTV"}
+	products := []string{
+		"Plex Web",
+		"Plex Desktop",
+		"Plex for iOS",
+		"Plex for Android (Mobile)",
+		"Plex for Apple TV",
+	}
 	for _, product := range products {
 		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
-		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+projection, headers...).Body.Bytes()); len(got) != 0 {
-			t.Errorf("%s returned a second Continue Watching deck: %v", product, got)
-		}
 		home := projection + "&pinnedContentDirectoryID=1,2&count=20"
 		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+home, headers...).Body.Bytes()); len(got) != 0 {
 			t.Errorf("%s returned a standalone Continue Watching deck with explicit pins: %v", product, got)
@@ -467,9 +470,13 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 			row.Metadata[0].RatingKey != fightClub.Key.String() || row.Metadata[0].ViewOffset != resume.ViewOffset.Milliseconds() {
 			t.Fatalf("%s did not return the ordinary shelf with the expected resume card", product)
 		}
-		// lab.15 logged this pins-only Home form. A request without
-		// projection flags still needs the ordinary shelf and an empty deck.
-		for _, query := range []string{"?pinnedContentDirectoryID=1", "", "?contentDirectoryID=1&excludeContinueWatching=1"} {
+		queries := []string{
+			"?pinnedContentDirectoryID=1",
+			"",
+			"?contentDirectoryID=1,2&pinnedContentDirectoryID=1,2&excludeContinueWatching=1",
+			"?contentDirectoryID=1,2&excludeContinueWatching=1",
+		}
+		for _, query := range queries {
 			if got := hubIDs(t, f.get(t, "/hubs/promoted"+query, headers...).Body.Bytes()); len(got) < 2 || got[1] != movedContinueHubID {
 				t.Errorf("%s promoted hubs %q = %v", product, query, got)
 			}
@@ -483,13 +490,49 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 			}
 		}
 
-		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?contentDirectoryID=1", headers...).Body.Bytes()); !slices.Equal(got, []string{"continueWatching"}) {
-			t.Errorf("%s dedicated refresh hubs = %v", product, got)
+		// Plex Web and Desktop send their only pin this way for Home, which
+		// already shows the moved row. In the other apps the same request may
+		// be a library's own page.
+		var want []string
+		if product != "Plex Web" && product != "Plex Desktop" {
+			want = []string{"continueWatching"}
+		}
+		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?contentDirectoryID=1", headers...).Body.Bytes()); !slices.Equal(got, want) {
+			t.Errorf("%s one directory: Continue Watching = %v, want %v", product, got, want)
 		}
 		items := row.Key + "?X-Plex-Container-Start=0&X-Plex-Container-Size=12"
 		before := decodeJSON(t, f.get(t, items, headers...))
 		if before["totalSize"] != float64(1) {
 			t.Errorf("%s item refresh has totalSize %v, want 1", product, before["totalSize"])
+		}
+	}
+
+	tvProducts := []string{"Plex for Android (TV)", "Plex for Amazon FireTV", "Plex for Fire TV"}
+	for _, product := range tvProducts {
+		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
+		for _, query := range []string{
+			"",
+			"?pinnedContentDirectoryID=1",
+			"?" + projection,
+			"?" + projection + "&pinnedContentDirectoryID=1,2&count=20&excludeContinueWatching=1",
+			"?contentDirectoryID=1&excludeContinueWatching=1",
+			"?contentDirectoryID=1,2&excludeContinueWatching=1",
+		} {
+			response := f.get(t, "/hubs/continueWatching"+query, headers...)
+			var envelope struct{ MediaContainer model.MediaContainer }
+			if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			deck := envelope.MediaContainer.Hub
+			if len(deck) != 1 || deck[0].HubIdentifier != "continueWatching" || len(deck[0].Metadata) != 1 ||
+				deck[0].Metadata[0].RatingKey != fightClub.Key.String() ||
+				deck[0].Metadata[0].ViewOffset != resume.ViewOffset.Milliseconds() {
+				t.Errorf("%s native deck %q did not return the expected resume card", product, query)
+			}
+			promoted := hubIDs(t, f.get(t, "/hubs/promoted"+query, headers...).Body.Bytes())
+			if len(promoted) == 0 || slices.Contains(promoted, "home.continue") || slices.Contains(promoted, movedContinueHubID) {
+				t.Errorf("%s promoted hubs %q = %v, want other Home rows without Continue Watching", product, query, promoted)
+			}
 		}
 	}
 	if rec := f.get(t, "/:/scrobble?key="+fightClub.Key.String()+"&identifier=com.plexapp.plugins.library"); rec.Code != http.StatusOK {
@@ -506,7 +549,7 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.state.set(ownerUser.ID, resume)
-	for _, product := range products {
+	for _, product := range append(products, tvProducts...) {
 		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
 		home := projection + "&pinnedContentDirectoryID=1,2&count=20"
 		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+home, headers...).Body.Bytes()); !slices.Equal(got, []string{"continueWatching"}) {

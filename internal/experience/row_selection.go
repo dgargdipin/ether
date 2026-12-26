@@ -30,7 +30,7 @@ func (s RowSelection) Items(ctx context.Context, viewer *core.User, row core.Hub
 	items := s.Visibility.TitlesAllowedContext(ctx, viewer, row.Items)
 	// Page placements can replace a collection's ID with home.<rowID> or
 	// movie.<rowID>. The context still identifies its source-ordered items.
-	if s.PrioritizeAvailable != nil && !strings.HasSuffix(row.Context, ".collection") && DiscoveryAvailabilityRow(row.ID) {
+	if s.PrioritizeAvailable != nil && !strings.HasSuffix(row.Context, ".collection") && !core.IsTMDBMatchRow(row.ID) && DiscoveryAvailabilityRow(row.ID) {
 		items = s.PrioritizeAvailable(ctx, items)
 	}
 	if s.SameDayUnavailable != nil && (strings.HasSuffix(row.ID, ".ondeck") || row.ID == "tv.upnext") {

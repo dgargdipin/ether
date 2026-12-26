@@ -20,6 +20,7 @@ import (
 // across restarts and is distinct for each protocol surface.
 type PublicInfo struct {
 	ID, ServerName, LocalAddress, Version, ProductName string
+	SetupComplete                                      bool
 	// LoginHint, when set, returns the text the login screen shows under the
 	// form (Branding LoginDisclaimer), such as where to approve Quick Connect.
 	LoginHint func(*http.Request) string
@@ -82,7 +83,7 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 				ProductName            string `json:"ProductName"`
 				OperatingSystem        string `json:"OperatingSystem"`
 				StartupWizardCompleted bool   `json:"StartupWizardCompleted"`
-			}{info.ID, info.ServerName, address, info.Version, info.ProductName, "", true})
+			}{info.ID, info.ServerName, address, info.Version, info.ProductName, "", info.SetupComplete})
 		}},
 		{"GET", "/Branding/Configuration", func(w http.ResponseWriter, r *http.Request) {
 			out := map[string]any{}

@@ -1,53 +1,11 @@
 import { Alert, AlertDescription, AlertTitle, Spinner, cn } from "@braedonsaunders/appkit-ui";
-import { AlertTriangle, ChevronRight, Film } from "lucide-react";
-import { useId, useState, type ReactNode } from "react";
+import { AlertTriangle, Film } from "lucide-react";
 import { Artwork } from "../../components/Artwork";
 import { t } from "../../i18n";
 import { mediaUrl, type Preroll } from "./prerolls-api";
 import { videoState, type PlainError } from "./prerolls-copy";
 
-/** A collapsed group of rarely needed controls. */
-export function Disclosure({
-  label,
-  children,
-  flush = false,
-}: {
-  label: string;
-  children: ReactNode;
-  flush?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const id = useId();
-  return (
-    <div>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={id}
-        onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1 rounded-md text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-      >
-        <ChevronRight
-          size={14}
-          aria-hidden
-          className={cn("transition-transform", open && "rotate-90")}
-        />
-        {label}
-      </button>
-      {open ? (
-        <div
-          id={id}
-          className={cn(
-            "mt-3 space-y-4",
-            !flush && "rounded-lg border border-border-subtle bg-bg-subtle p-3",
-          )}
-        >
-          {children}
-        </div>
-      ) : null}
-    </div>
-  );
-}
+export { Disclosure } from "../../components/Disclosure";
 
 /** A request that failed, in plain words, with the server's detail beneath. */
 export function ErrorNote({ error }: { error: PlainError | null }) {

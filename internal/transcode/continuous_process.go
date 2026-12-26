@@ -101,9 +101,9 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 		}
 	}
 	if cmd.Path == "" {
-		cmd.Path = m.hardware().ffmpeg
+		cmd.Path = m.currentHardware().ffmpeg
 	}
-	cmd.Stderr = &lineWriter{fn: func(line string) {
+	stderrLines := &lineWriter{fn: func(line string) {
 		for _, observe := range observers {
 			observe(line)
 		}
@@ -111,6 +111,16 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 			stderr.add((redactingRunner{input: input}).redact(line))
 		}
 	}}
+	cmd.Stderr = stderrLines
+	rejected := cmd.hardwareRejectedParameters
+	if rejected != nil {
+		cmd.hardwareRejectedParameters = func() bool {
+			stderrLines.Flush()
+			return rejected()
+		}
+	}
+	cmd.channelWork, cmd.measuring = true, ctx.Value(measuringKey{}) != nil
+	cmd.Background = cmd.Background || besideViewers(ctx)
 	p, e := startHardwareCommand(ctx, m.runner, cmd)
 	if e != nil {
 		cancel()
@@ -122,7 +132,7 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 		defer m.continuousWG.Done()
 		select {
 		case <-ctx.Done():
-			if ctx.Err() == context.DeadlineExceeded {
+			if ctx.Err() == context.DeadlineExceeded && (rejected == nil || !rejected()) {
 				coolDownHardwareProcess(p)
 			}
 		case <-m.stop:

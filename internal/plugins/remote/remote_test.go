@@ -2041,6 +2041,60 @@ func TestRemoteHostFrontendStreamURLSourceOption(t *testing.T) {
 	}
 }
 
+type artworkHost struct {
+	plugins.Host
+	artURL func(context.Context, string, plugins.ArtURLOptions) (string, error)
+}
+
+func (h artworkHost) ArtURL(ctx context.Context, ref string, opts plugins.ArtURLOptions) (string, error) {
+	return h.artURL(ctx, ref, opts)
+}
+
+func TestRemoteHostArtworkRequiresActiveAdapterToken(t *testing.T) {
+	t.Parallel()
+	const ref = "pk:plug.a:book:1"
+	const result = "/books/.ether-art/fixture"
+	called := false
+	adapter := HostAdapter{
+		HostFor: func(string) plugins.Host {
+			return artworkHost{artURL: func(ctx context.Context, item string, opts plugins.ArtURLOptions) (string, error) {
+				called = true
+				viewer, _ := plugins.ViewerFromContext(ctx)
+				key, _ := plugins.AdapterKeyFromContext(ctx)
+				if viewer != 7 || key != "books" || item != ref || opts.Role != "poster" || !opts.Absolute {
+					t.Errorf("forwarded scope: viewer=%d adapter=%q item=%q options=%+v", viewer, key, item, opts)
+				}
+				return result, nil
+			}}
+		},
+		ResolveAdapterCallToken: func(pluginID, token string) (plugins.AdapterCallInfo, bool) {
+			return plugins.AdapterCallInfo{ViewerID: 7, Path: "/ether/v1/frontend/books/item"}, pluginID == "plug.a" && token == "viewer-call"
+		},
+	}
+	post := func(host Host, credential, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/ether/plugin-host/frontend/art-url", strings.NewReader(`{"itemRef":"`+ref+`","role":"poster","absolute":true}`))
+		r.Header.Set(HeaderCredential, credential)
+		r.Header.Set(HeaderViewerToken, token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		NewHostHandler(HostOptions{Host: host, Auth: remotetest.Credentials{"cred-a": "plug.a", "cred-b": "plug.b"}}).ServeHTTP(w, r)
+		return w
+	}
+	for _, tc := range [][2]string{{"cred-a", ""}, {"cred-a", "forged"}, {"cred-b", "viewer-call"}} {
+		if w := post(adapter, tc[0], tc[1]); w.Code != http.StatusForbidden || called {
+			t.Fatalf("invalid scope returned %d and called backend=%v", w.Code, called)
+		}
+	}
+	if w := post(newFakeHost(), "cred-a", "viewer-call"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("host without artwork returned %d", w.Code)
+	}
+	w := post(adapter, "cred-a", "viewer-call")
+	var response map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusOK || !called || response["url"] != result {
+		t.Fatalf("valid scope returned %d, backend called=%v, decoding error=%v", w.Code, called, err)
+	}
+}
+
 type fakeAIHost struct {
 	*fakeHost
 	fn func(ctx context.Context, pluginID, viewerToken string, req plugins.AICompleteRequest) (plugins.AICompleteResponse, error)

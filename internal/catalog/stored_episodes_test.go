@@ -68,6 +68,25 @@ func TestStoredEpisodesByKey(t *testing.T) {
 	if ok, err := c.EpisodesUnranked(ctx); err != nil || ok {
 		t.Fatalf("a ranked episode: %v %v", ok, err)
 	}
+	if store.DialectOf(c.db) != store.SQLite {
+		return
+	}
+	// While an upgrade has still to build the index, the answer is the same.
+	exec(`DROP INDEX ` + rankedChildrenIndex)
+	c.titleIndexesMissing.Store(&map[string]bool{})
+	if err := c.LoadTitleIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := c.titleIndexReady(ctx, rankedChildrenIndex); ready {
+		t.Fatal("the dropped index counts as ready")
+	}
+	if ok, err := c.EpisodesUnranked(ctx); err != nil || ok {
+		t.Fatalf("a ranked episode without the index: %v %v", ok, err)
+	}
+	exec(`UPDATE catalog_titles SET popularity=0`)
+	if ok, err := c.EpisodesUnranked(ctx); err != nil || !ok {
+		t.Fatalf("unranked without the index: %v %v", ok, err)
+	}
 }
 
 func TestBrowseStoredSeasonsAndEpisodesAndStableFetchedAt(t *testing.T) {
@@ -324,12 +343,12 @@ func TestCollectionBrowseSortAddedAndScopedEpisodes(t *testing.T) {
 	// Query plans for collection shows and episodes must drive from
 	// collections_members rather than scanning the full catalogue.
 	showFrom, showFilter, showFromArgs := c.collectionBrowseScope(core.Filter{Type: core.TypeShow, KnownAddedDate: true, CollectionMembers: 7})
-	showWhere, showArgs, err := c.browseWhere(showFilter)
+	showWhere, showArgs, err := c.browseWhere(ctx, showFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
 	epFrom, epFilter, epFromArgs := c.storedEpisodePageScope(core.Filter{Type: core.TypeEpisode, KnownAddedDate: true, CollectionMembers: 7})
-	epWhere, epArgs, err := c.storedEpisodesWhere(epFilter)
+	epWhere, epArgs, err := c.storedEpisodesWhere(ctx, epFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,8 +361,13 @@ func TestCollectionBrowseSortAddedAndScopedEpisodes(t *testing.T) {
 		{"collection episodes", `SELECT e.key` + epFrom + epWhere + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT 10`, append(epFromArgs, epArgs...)},
 	} {
 		plan := explainPlanLines(t, ctx, c, tc.sql, tc.args...)
-		keyedProbe := strings.Contains(plan, "LIST SUBQUERY") &&
-			(strings.Contains(plan, "SEARCH t USING INTEGER PRIMARY KEY") || strings.Contains(plan, "key=?"))
+		membership := strings.Index(plan, "SEARCH collections_members USING")
+		parent := strings.Index(plan, "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)")
+		keyedProbe := membership >= 0 && parent > membership
+		if tc.name == "collection episodes" {
+			child := strings.Index(plan, " (show_key=?")
+			keyedProbe = keyedProbe && child > parent
+		}
 		if store.DialectOf(c.db) == store.Postgres {
 			keyedProbe = false
 			episodeProbe := tc.name != "collection episodes"
@@ -459,14 +483,14 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 			var args []any
 			var err error
 			if tt.kind == core.TypeEpisode {
-				where, args, err = c.storedEpisodesProbeWhere(q.Filter)
+				where, args, err = c.storedEpisodesProbeWhere(ctx, q.Filter)
 				alias = "e"
 				query = `SELECT ` + prefixedCols(alias) + ` FROM catalog_titles e WHERE e.key>? AND e.key<? AND ` + where + ` ORDER BY e.key LIMIT ?`
 				args = append([]any{episodeKeyStart, c.storedEpisodeKeyEnd()}, args...)
 			} else {
-				where, args, err = c.storedSeasonsWhere(q.Filter, false)
+				where, args, err = c.storedSeasonsWhere(ctx, q.Filter, false)
 				alias = "s"
-				query = `SELECT ` + prefixedCols(alias) + ` FROM catalog_titles s JOIN catalog_titles t ON t.key=s.show_key WHERE s.key>? AND s.key<? AND ` + where + ` ORDER BY s.key ASC LIMIT ?`
+				query = `SELECT ` + prefixedCols(alias) + ` FROM ` + c.storedSeasonParentJoin(q.Filter) + ` WHERE s.key>? AND s.key<? AND ` + where + ` ORDER BY s.key ASC LIMIT ?`
 				args = append([]any{seasonKeyStart, seasonKeyEnd}, args...)
 			}
 			if err != nil {
@@ -474,11 +498,14 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 			}
 			plan := explainPlanLines(t, ctx, c, query, append(args, q.Limit)...)
 			t.Logf("%s inclusion: %s", tt.kind, plan)
-			childSeek := strings.HasPrefix(plan, "SEARCH "+alias+" USING INTEGER PRIMARY KEY (rowid=?)") ||
-				(alias == "s" && strings.HasPrefix(plan, "SEARCH s USING INDEX catalog_titles_season_key (key=? AND rowid=?)"))
-			if !childSeek ||
+			// SQLite can seek the requested keys by rowid or through a
+			// child index. A range scan across all child keys still fails.
+			child, _, _ := strings.Cut(plan, " | ")
+			_, constraints, _ := strings.Cut(child, " (")
+			if !strings.HasPrefix(child, "SEARCH "+alias+" USING ") ||
+				!(strings.Contains(constraints, "rowid=?") || strings.HasPrefix(constraints, "key=?") || strings.Contains(constraints, " AND key=?")) ||
 				!strings.Contains(plan, "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)") {
-				t.Fatalf("expected child-key and parent primary-key lookups: %s", plan)
+				t.Fatalf("expected child-key equality and parent primary-key lookups: %s", plan)
 			}
 		}
 		q.Filter.IncludeKeys = []core.RatingKey{}
@@ -591,7 +618,7 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 }
 
 func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
-	for _, boundary := range []string{"clock and gate publication", "page cache eviction", "different client", "different filter"} {
+	for _, boundary := range []string{"clock and gate publication", "catalogue write", "page cache eviction", "different client", "different filter"} {
 		t.Run(boundary, func(t *testing.T) {
 			ctx := core.WithBrowseScope(context.Background(), "tracearr|/library/sections/2/allLeaves|")
 			c := newChunkTestCatalog(t)
@@ -622,7 +649,9 @@ func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
 					t.Fatalf("page at offset %d: %+v", q.Offset, page.Items)
 				}
 				for _, st := range stats.Statements() {
-					if strings.HasPrefix(st.SQL, "SELECT e.key,e.type,") {
+					// PostgreSQL records the key window separately from title hydration.
+					if strings.HasPrefix(st.SQL, "SELECT e.key,e.type,") ||
+						strings.HasPrefix(st.SQL, "SELECT e.key FROM catalog_titles e WHERE ") {
 						if usedOffset := strings.Contains(st.SQL, "LIMIT ? OFFSET ?"); usedOffset != wantOffset {
 							t.Fatalf("page at offset %d used OFFSET = %v, want %v", q.Offset, usedOffset, wantOffset)
 						}
@@ -639,6 +668,7 @@ func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
 				now = now.Add(time.Minute)
 				q.Filter.GateNow = now.Unix()
 				q.Filter.GateRev++
+			case "catalogue write":
 				c.writeGen.Add(1)
 			case "page cache eviction":
 				c.cacheMu.Lock()
@@ -652,7 +682,7 @@ func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
 			if boundary == "different filter" {
 				checkPage(ctx, 4, true)
 			} else {
-				checkPage(ctx, 3, boundary == "different client")
+				checkPage(ctx, 3, boundary == "different client" || boundary == "catalogue write")
 			}
 		})
 	}

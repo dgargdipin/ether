@@ -70,6 +70,10 @@ func Check(ctx context.Context, pkg *Package) (rep Report) {
 
 	stringsByLocale := checkPackageFiles(ctx, &rep, man, pkg.Files)
 	checkMediaKinds(&rep, man)
+	if search := man.SourceSearch(); search != nil && !search.Background {
+		rep.addWarn("source-search", "ether.contributes.source.search.background",
+			"Set this to true to allow scheduled and warm-up searches if your source has no search quota or manages its own.")
+	}
 
 	// 5. Runtime checks (hosted WASM/JS/TS or remote with local entry).
 	if man.Ether.Runtime.Kind == "hosted" {
@@ -1125,7 +1129,7 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 	}
 
 	// Stream source routes.
-	if man.HasCapability(plugins.CapStreamSource) {
+	if man.HasCapability(plugins.CapStreamSource) && !man.SearchOnlySource() {
 		fixtures = append(fixtures, routeFixture{
 			method: "GET",
 			path:   "/stream/movie/tt0012349.json",

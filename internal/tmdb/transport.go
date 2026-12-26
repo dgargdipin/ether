@@ -91,10 +91,10 @@ func Background(ctx context.Context) context.Context {
 
 type backgroundKey struct{}
 
-// IsBackground reports whether ctx carries Background.
+// IsBackground reports whether the request must preserve the viewer reserve.
 func IsBackground(ctx context.Context) bool {
 	b, _ := ctx.Value(backgroundKey{}).(bool)
-	return b
+	return b || core.KeepWork(ctx)
 }
 
 // reserveLocked is the tokens background requests leave for viewer-facing
@@ -175,19 +175,14 @@ func (c *Client) Close() {
 	}
 }
 
-func playbackLookup(ctx context.Context) bool {
-	return core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback
-}
-
-func (c *Client) saveDiskResponse(ctx context.Context, digest [32]byte, entry cacheEntry) {
-	if c.disk == nil {
+func (c *Client) saveDiskResponse(ctx context.Context, digest [32]byte, entry cacheEntry, seed bool) {
+	// Catalogue jobs consume these responses into the mirror. Letting bulk
+	// walks fill the disk cache also evicts the entries viewers reuse.
+	bulk, _ := ctx.Value(backgroundKey{}).(bool)
+	if c.disk == nil || bulk {
 		return
 	}
-	if playbackLookup(ctx) {
-		c.disk.queuePut(digest, entry)
-		return
-	}
-	c.disk.put(digest, entry)
+	c.disk.queuePut(digest, entry, seed)
 }
 
 func (c *Client) buildURLs(path string, q url.Values, cfg clientSettings) (fullURL, sanitizedURL string) {
@@ -306,12 +301,8 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, validate fu
 		}
 
 		if !cached && c.disk != nil {
-			if de, ok := c.disk.get(digest); ok {
-				if !valid(de.body) {
-					if !playbackLookup(ctx) {
-						c.disk.remove(digest, de.body)
-					}
-				} else if now.Before(de.expires) {
+			if de, ok := c.disk.get(digest); ok && valid(de.body) {
+				if now.Before(de.expires) {
 					c.mu.Lock()
 					if c.generation == cfg.generation && c.cacheEpoch == epoch {
 						c.cache.put(cacheKey, de, now)
@@ -354,7 +345,7 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, validate fu
 		}
 		c.mu.Unlock()
 		if shouldStore {
-			c.saveDiskResponse(ctx, digest, entry)
+			c.saveDiskResponse(ctx, digest, entry, false)
 		}
 		return body, nil
 	})
@@ -395,14 +386,98 @@ func (c *Client) logAttempt(ctx context.Context, start time.Time, message, path 
 		"status", status, "duration", time.Since(start), "retry_in", retryIn, "outcome", logredact.ErrorKind(err))
 }
 
-func (c *Client) doWithRetry(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
-	if c.brk.open(time.Now()) {
+type wireResponse struct {
+	body        []byte
+	etag        string
+	notModified bool
+}
+
+const (
+	// negativeTTL is how long background work takes TMDB's "not found" for
+	// granted. A sync meets the same missing titles again and again.
+	negativeTTL = 6 * time.Hour
+	// openedNegativeTTL is the same for somebody who opens a title: TMDB can
+	// have added it a moment ago.
+	openedNegativeTTL = 2 * time.Minute
+)
+
+type freshRequestKey struct{}
+
+// asksAgain reports whether a request under ctx goes to TMDB although it
+// answered "not found" before; the answer is remembered until expires.
+// "Refresh metadata" always does.
+func asksAgain(ctx context.Context, now, expires time.Time) bool {
+	if ctx.Value(freshRequestKey{}) != nil || core.MetadataRefreshRequested(ctx) {
+		return true
+	}
+	return !IsBackground(ctx) && now.Sub(expires.Add(-negativeTTL)) >= openedNegativeTTL
+}
+
+// Share wire work across cached, fresh and sync reads when they use the same
+// representation and validator. Store misses in the bounded response cache.
+func (c *Client) doWithRetry(ctx context.Context, path, full, etag string, cfg clientSettings) ([]byte, string, bool, error) {
+	key := "wire:" + strconv.FormatUint(cfg.generation, 10) + ":" + fmt.Sprintf("%x", cacheDigest(full))
+	again := false
+	readMiss := func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		now := time.Now()
+		entry, ok := c.cache.get(key)
+		if !ok || entry.miss == nil || !now.Before(entry.expires) {
+			return nil
+		}
+		if asksAgain(ctx, now, entry.expires) {
+			again = true
+			return nil
+		}
+		return entry.miss
+	}
+	if err := readMiss(); err != nil {
+		return nil, "", false, err
+	}
+	flightKey := key + ":" + etag
+	if again {
+		// Not together with a caller that takes the remembered answer.
+		flightKey += ":again"
+	}
+	if core.KeepWork(ctx) {
+		flightKey += ":keep"
+	}
+	response, err := c.wireFlights.Do(ctx, flightKey, func(ctx context.Context) (wireResponse, error) {
+		if err := readMiss(); err != nil {
+			return wireResponse{}, err
+		}
+		body, etag, unchanged, err := c.requestWithRetry(ctx, path, full, etag, cfg)
+		if err == nil || errors.Is(err, core.ErrNotFound) {
+			c.mu.Lock()
+			if c.generation == cfg.generation {
+				if err == nil {
+					c.cache.lru.Remove(key)
+				} else {
+					now := time.Now()
+					c.cache.put(key, cacheEntry{expires: now.Add(negativeTTL), miss: err}, now)
+				}
+			}
+			c.mu.Unlock()
+		}
+		return wireResponse{body, etag, unchanged}, err
+	})
+	return response.body, response.etag, response.notModified, err
+}
+
+func (c *Client) requestWithRetry(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+	// Keep observes a viewer outage but only updates its own failure state.
+	brk := &c.brk
+	if core.KeepWork(ctx) {
+		brk = &c.keepBrk
+	}
+	if c.brk.open(time.Now()) || (brk == &c.keepBrk && brk.open(time.Now())) {
 		if debuggate.Enabled(ctx, c.log) {
 			c.log.DebugContext(ctx, "tmdb: circuit open", "endpoint", endpointGroup(path))
 		}
 		return nil, "", false, ErrUnavailable
 	}
-	body, newETag, notModified, err = c.doAttempts(ctx, path, full, etag, cfg)
+	body, newETag, notModified, err = c.doAttempts(ctx, path, full, etag, cfg, brk)
 	switch {
 	case err != nil && ctx.Err() != nil:
 		// The caller gave up; that says nothing about TMDB.
@@ -411,11 +486,11 @@ func (c *Client) doWithRetry(ctx context.Context, path, full, etag string, cfg c
 		if errors.As(err, &he) {
 			// Transport failures were counted per attempt; an exhausted
 			// 429/5xx ladder counts once.
-			c.brk.failure(time.Now())
+			brk.failure(time.Now())
 		}
 	default:
 		// A definite answer (data, 304, 404, 401) proves TMDB is reachable.
-		c.brk.success()
+		brk.success()
 	}
 	return body, newETag, notModified, err
 }
@@ -429,15 +504,40 @@ func retryableFailure(err error) bool {
 	return true
 }
 
-func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg clientSettings, brk *breaker) (body []byte, newETag string, notModified bool, err error) {
 	if cfg.operator {
 		ctx = egress.WithOperatorCredential(ctx)
 	}
 	var lastErr error
 	backoff := 500 * time.Millisecond
+	group := endpointGroup(path)
+	if strings.HasSuffix(path, "/changes") {
+		group += "/changes"
+	}
+	counter := requestCounter(group)
+	// Keep stops when either breaker opens during its ladder: before a
+	// retry sleep, before taking a token and after the wait.
+	keep := brk == &c.keepBrk
+	stopped := func() bool {
+		now := time.Now()
+		return brk.open(now) || keep && c.brk.open(now)
+	}
+	// A ladder cut short reports its most recent failure, or unavailable.
+	stop := func() error {
+		if lastErr != nil {
+			return lastErr
+		}
+		return ErrUnavailable
+	}
 	for attempt := 0; attempt <= c.opts.maxRetries; attempt++ {
+		if keep && stopped() {
+			return nil, "", false, stop()
+		}
 		if err := c.lim.wait(ctx); err != nil {
 			return nil, "", false, err
+		}
+		if keep && stopped() {
+			return nil, "", false, stop()
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, full, nil)
 		if err != nil {
@@ -452,6 +552,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 			req.Header.Set("If-None-Match", etag)
 		}
 		start := debuggate.Start(ctx, c.log)
+		counter.Add(1)
 		resp, err := c.opts.httpClient.Do(req)
 		if err != nil {
 			lastErr = redactURLError(err)
@@ -461,7 +562,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 			}
 			// Every unreachable attempt counts, so an outage opens the
 			// breaker within the first request's retries.
-			c.brk.failure(time.Now())
+			brk.failure(time.Now())
 		} else {
 			b, rerr := io.ReadAll(io.LimitReader(resp.Body, (32<<20)+1))
 			resp.Body.Close()
@@ -490,10 +591,10 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 					lastErr = he
 					wait := backoff
-					if ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), time.Now(), 0); ra > 0 {
+					if ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), time.Now(), time.Minute); ra > 0 {
 						wait = ra
 					}
-					if attempt < c.opts.maxRetries && !c.brk.open(time.Now()) {
+					if attempt < c.opts.maxRetries && !stopped() {
 						c.logAttempt(ctx, start, "tmdb: rate-limit backoff", path, attempt+1, resp.StatusCode, wait, he)
 						if err := sleepCtx(ctx, wait); err != nil {
 							return nil, "", false, err
@@ -508,7 +609,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 				return nil, "", false, he
 			}
 		}
-		if attempt < c.opts.maxRetries && !c.brk.open(time.Now()) {
+		if attempt < c.opts.maxRetries && !stopped() {
 			if err := sleepCtx(ctx, backoff); err != nil {
 				return nil, "", false, err
 			}
@@ -540,6 +641,7 @@ func redactURLError(err error) error {
 
 func parseHTTPError(code int, b []byte) *HTTPError {
 	var payload struct {
+		StatusCode    int    `json:"status_code"`
 		StatusMessage string `json:"status_message"`
 	}
 	_ = json.Unmarshal(b, &payload)
@@ -547,7 +649,7 @@ func parseHTTPError(code int, b []byte) *HTTPError {
 	if len(body) > 512 {
 		body = textclip.Bytes(body, 512)
 	}
-	return &HTTPError{StatusCode: code, StatusMsg: payload.StatusMessage, Body: body}
+	return &HTTPError{StatusCode: code, TMDBCode: payload.StatusCode, StatusMsg: payload.StatusMessage, Body: body}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -585,6 +687,7 @@ func pageQ(q url.Values, page int) url.Values {
 
 // getFreshJSON contacts TMDB and replaces the ordinary cached response.
 func (c *Client) getFreshJSON(ctx context.Context, path string, q url.Values, out any) error {
+	ctx = context.WithValue(ctx, freshRequestKey{}, true)
 	cfg := c.settings()
 	if cfg.key == "" {
 		return ErrNoKey
@@ -618,7 +721,7 @@ func (c *Client) getFreshJSON(ctx context.Context, path string, q url.Values, ou
 		}
 		c.mu.Unlock()
 		if shouldStore {
-			c.saveDiskResponse(ctx, cacheDigest(sanitized), entry)
+			c.saveDiskResponse(ctx, cacheDigest(sanitized), entry, false)
 		}
 		return body, nil
 	})

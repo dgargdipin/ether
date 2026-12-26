@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasename"
 )
 
 // memoCorpus is every string literal in this package's and the resolver's
@@ -96,7 +97,7 @@ func referenceEpisodeSeriesYear(name string, parsedYear int) int {
 }
 
 func referenceIsNonVideoRelease(name, fileName string, expectedTitles ...string) bool {
-	if IsBaitFile(name) || IsBaitFile(fileName) {
+	if reBaitDoubleExt.MatchString(name) || releasename.IsExecutable(name) || IsBaitFile(fileName) {
 		return true
 	}
 	if fileName != "" && nonVideoFileExts[trailingExt(cleanReleaseExtTarget(fileName))] && !hasVideoEvidence(fileName) {

@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"testing"
@@ -51,5 +52,36 @@ func TestScorecardSessionsForwardAdaptiveCheck(t *testing.T) {
 	}
 	if _, err := scorecardSessions(&App{}, frontendtest.Sessions{}).(check).AdaptiveHLSUnavailable(context.Background(), frontend.SessionAccess{}, "s"); err == nil {
 		t.Fatal("a session service without the check vouched for adaptive HLS")
+	}
+}
+
+type scorecardKindRuntime struct {
+	scorecardFakeSessions
+	frontend.SessionRuntime
+	open func(context.Context, *core.Viewer, core.RatingKey) (context.Context, error)
+}
+
+func (r scorecardKindRuntime) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
+	return r.open(ctx, viewer, key)
+}
+
+func TestScorecardSessionsForwardKindSource(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	viewer := &core.Viewer{ID: 42}
+	key := core.MovieKey(198)
+	underlying := scorecardKindRuntime{open: func(got context.Context, v *core.Viewer, k core.RatingKey) (context.Context, error) {
+		if got != t.Context() || v != viewer || k != key {
+			t.Fatal("scorecard changed the kind source request")
+		}
+		return ctx, nil
+	}}
+	wrapped := scorecardSessions(&App{}, underlying).(frontend.SessionRuntime)
+	if opened, err := wrapped.AwaitKindSource(t.Context(), viewer, key); opened != ctx || err != nil {
+		t.Fatalf("wrapped kind source returned %v, %v", opened, err)
+	}
+	withoutRuntime := scorecardSessions(&App{}, frontendtest.Sessions{}).(frontend.SessionRuntime)
+	if _, err := withoutRuntime.AwaitKindSource(ctx, viewer, key); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("missing kind source runtime returned %v", err)
 	}
 }

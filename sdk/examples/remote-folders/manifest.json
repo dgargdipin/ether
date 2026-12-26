@@ -1,0 +1,313 @@
+{
+  "id": "ether.remote-folders",
+  "name": "Remote folders",
+  "version": "0.1.0",
+  "description": "Add movies and TV shows from folders on another server.",
+  "types": [],
+  "resources": [],
+  "catalogs": [],
+  "idPrefixes": [],
+  "ether": {
+    "protocol": 1,
+    "kind": "content",
+    "capabilities": ["catalog_provider", "kind_resolver"],
+    "summary": "$t:summary",
+    "author": {
+      "name": "Ether"
+    },
+    "runtime": {
+      "kind": "hosted",
+      "entry": "src/index.ts"
+    },
+    "permissions": {
+      "network": ["operator"],
+      "catalog": "read",
+      "secrets": [
+        "webdavUser",
+        "webdavPassword",
+        "sftpUser",
+        "sftpPassword",
+        "sftpPrivateKey",
+        "sftpPassphrase"
+      ],
+      "tcp": {
+        "destinations": ["operator"],
+        "playback": true
+      }
+    },
+    "settings": {
+      "$ref": "settings.schema.json"
+    },
+    "strings": {
+      "cs": "i18n/cs.json",
+      "da": "i18n/da.json",
+      "de": "i18n/de.json",
+      "en": "i18n/en.json",
+      "es": "i18n/es.json",
+      "fi": "i18n/fi.json",
+      "fr": "i18n/fr.json",
+      "it": "i18n/it.json",
+      "ja": "i18n/ja.json",
+      "ko": "i18n/ko.json",
+      "nb": "i18n/nb.json",
+      "nl": "i18n/nl.json",
+      "pl": "i18n/pl.json",
+      "pt-BR": "i18n/pt-BR.json",
+      "ru": "i18n/ru.json",
+      "sv": "i18n/sv.json",
+      "tr": "i18n/tr.json",
+      "uk": "i18n/uk.json",
+      "zh-CN": "i18n/zh-CN.json",
+      "zh-TW": "i18n/zh-TW.json"
+    },
+    "contributes": {
+      "mediaKinds": [
+        {
+          "key": "remote-movies",
+          "label": "$t:movies",
+          "media": "video",
+          "library": {
+            "name": "$t:movies",
+            "catalogueField": "catalogue"
+          },
+          "levels": [
+            {
+              "key": "movie",
+              "label": "$t:movie",
+              "role": "movie",
+              "playable": true
+            }
+          ],
+          "fields": [
+            {
+              "key": "catalogue",
+              "type": "string",
+              "label": "$t:catalogue",
+              "indexed": true,
+              "fact": false
+            },
+            {
+              "key": "tmdb",
+              "type": "string",
+              "label": "$t:tmdb",
+              "indexed": false,
+              "fact": false
+            },
+            {
+              "key": "imdb",
+              "type": "string",
+              "label": "$t:imdb",
+              "indexed": false,
+              "fact": false
+            },
+            {
+              "key": "tvdb",
+              "type": "string",
+              "label": "$t:tvdb",
+              "indexed": false,
+              "fact": false
+            }
+          ],
+          "present": {
+            "vela": {
+              "type": "movies"
+            },
+            "plex": {
+              "base": "movie"
+            },
+            "mediaBrowser": {
+              "collectionType": "movies"
+            }
+          },
+          "sync": {
+            "mode": "push",
+            "undo": "ids"
+          },
+          "browse": {
+            "sorts": ["title", "index"],
+            "search": true
+          }
+        },
+        {
+          "key": "remote-shows",
+          "label": "$t:shows",
+          "media": "video",
+          "library": {
+            "name": "$t:shows",
+            "catalogueField": "catalogue"
+          },
+          "levels": [
+            {
+              "key": "show",
+              "label": "$t:show",
+              "role": "show"
+            },
+            {
+              "key": "season",
+              "label": "$t:season",
+              "role": "season"
+            },
+            {
+              "key": "episode",
+              "label": "$t:episode",
+              "role": "episode",
+              "playable": true
+            }
+          ],
+          "fields": [
+            {
+              "key": "catalogue",
+              "type": "string",
+              "label": "$t:catalogue",
+              "indexed": true,
+              "fact": false
+            },
+            {
+              "key": "tmdb",
+              "type": "string",
+              "label": "$t:tmdb",
+              "indexed": false,
+              "fact": false
+            },
+            {
+              "key": "imdb",
+              "type": "string",
+              "label": "$t:imdb",
+              "indexed": false,
+              "fact": false
+            },
+            {
+              "key": "tvdb",
+              "type": "string",
+              "label": "$t:tvdb",
+              "indexed": false,
+              "fact": false
+            }
+          ],
+          "present": {
+            "vela": {
+              "type": "shows"
+            },
+            "plex": {
+              "base": "show"
+            },
+            "mediaBrowser": {
+              "collectionType": "tvshows"
+            }
+          },
+          "sync": {
+            "mode": "push",
+            "undo": "ids"
+          },
+          "browse": {
+            "sorts": ["title", "index"],
+            "search": true
+          }
+        }
+      ],
+      "integrations": [
+        {
+          "key": "webdav",
+          "role": "catalog",
+          "label": "$t:webdav",
+          "description": "$t:webdavDescription",
+          "mediaKinds": ["remote-movies", "remote-shows"],
+          "requiredFields": ["webdavAddress", "webdavUser", "webdavPassword"],
+          "settings": [
+            "webdavFolderPicks",
+            "webdavFolders",
+            "webdavConnections",
+            "webdavArrFolder"
+          ],
+          "testRoute": "/ether/v1/setup/check-webdav",
+          "job": "/ether/job/refresh-folders",
+          "jobRefreshHours": 6
+        },
+        {
+          "key": "sftp",
+          "role": "catalog",
+          "label": "$t:sftp",
+          "description": "$t:sftpDescription",
+          "mediaKinds": ["remote-movies", "remote-shows"],
+          "requiredFields": ["sftpAddress", "sftpFingerprint", "sftpUser"],
+          "settings": [
+            "sftpSignIn",
+            "sftpPassword",
+            "sftpPrivateKey",
+            "sftpPassphrase",
+            "sftpFolderPicks",
+            "sftpFolders",
+            "sftpConnections",
+            "sftpArrFolder"
+          ],
+          "testRoute": "/ether/v1/setup/check-sftp",
+          "job": "/ether/job/refresh-sftp-folders",
+          "jobRefreshHours": 6
+        }
+      ],
+      "setup": {
+        "steps": [
+          {
+            "key": "webdav",
+            "label": "$t:setup",
+            "hint": "$t:setupHint",
+            "fields": ["webdavAddress", "webdavUser", "webdavPassword"],
+            "test": "/ether/v1/setup/check-webdav",
+            "required": false,
+            "optional": true
+          },
+          {
+            "key": "folders",
+            "label": "$t:pickFolders",
+            "hint": "$t:pickHint",
+            "fields": [
+              "webdavFolderPicks",
+              "webdavFolders",
+              "webdavConnections",
+              "webdavArrFolder"
+            ],
+            "test": "/ether/v1/setup/check-folders",
+            "required": false,
+            "optional": true
+          },
+          {
+            "key": "sftp-server",
+            "label": "$t:sftpSetup",
+            "hint": "$t:sftpAddressHint",
+            "fields": ["sftpAddress"],
+            "test": "/ether/v1/setup/check-sftp-server",
+            "optional": true
+          },
+          {
+            "key": "sftp-signin",
+            "label": "$t:sftpSignIn",
+            "hint": "$t:sftpPinHint",
+            "fields": [
+              "sftpFingerprint",
+              "sftpUser",
+              "sftpSignIn",
+              "sftpPassword",
+              "sftpPrivateKey",
+              "sftpPassphrase"
+            ],
+            "test": "/ether/v1/setup/check-sftp",
+            "optional": true
+          },
+          {
+            "key": "sftp-folders",
+            "label": "$t:pickFolders",
+            "hint": "$t:pickHint",
+            "fields": [
+              "sftpFolderPicks",
+              "sftpFolders",
+              "sftpConnections",
+              "sftpArrFolder"
+            ],
+            "test": "/ether/v1/setup/check-sftp-folders",
+            "optional": true
+          }
+        ]
+      }
+    }
+  }
+}

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/collections"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"io"
 	"net/http"
-	"net/url"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -26,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/httpjson"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
@@ -42,6 +46,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/remote"
 	"github.com/braedonsaunders/ether/internal/plugins/studio"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/screens"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -51,7 +56,7 @@ import (
 type pluginRuntime struct {
 	librarySchedules *librarySchedules
 	mgr              *plugins.Manager
-	cat              *catalogue.Service
+	cat              *catalogue.Marketplaces
 	studio           *studio.Studio
 	tunnel           *remote.TunnelServer
 	pairing          *remote.Pairing
@@ -112,13 +117,22 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			return func() { timer.Stop() }
 		},
 	}
-	a.libraries.SetChangeHook(schedules.check)
+	a.libraries.SetChangeHook(func() {
+		schedules.check()
+		if a.personalize != nil {
+			a.personalize.LibraryChanged()
+		}
+	})
 	a.closers = append(a.closers, func() {
 		a.libraries.SetChangeHook(nil)
 		schedules.close()
 	})
 	var titleDetails *titleDetailCache
 	var mgr *plugins.Manager
+	var pluginBus clusterbus.Bus
+	if a.cluster != nil && a.cluster.Mode() != cluster.ModeSolo {
+		pluginBus = clusterbus.FromCluster(a.cluster)
+	}
 	mgr, err = plugins.New(plugins.Deps{
 		Background: &a.background,
 		OnRecordsChanged: func() {
@@ -163,7 +177,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			busyAt = time.Now()
 			busyValue = false
 			check := func() bool {
-				if a.playback != nil && len(a.playback.Sessions()) > 0 {
+				if a.somebodyWatches() {
 					return true
 				}
 				if a.livetv != nil {
@@ -194,8 +208,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		Registry:     a.extendRT.registry, Tools: a.extendRT.tools, Notifications: a.notifications,
 		Logger:   a.log.With("component", "plugins"),
 		IsLeader: func() bool { return a.cluster == nil || a.cluster.IsLeader() },
-		Bus:      clusterbus.FromCluster(a.cluster),
+		Bus:      pluginBus,
 		Backends: plugins.Backends{
+			IdentifyListing:   a.identifyPluginListing,
 			CollectionsUpsert: a.pluginCollectionUpsert,
 			CollectionsDelete: a.pluginCollectionDelete,
 			ResolveBadgeTitles: func(ctx context.Context, refs []plugins.BadgeTitleRef) ([]string, error) {
@@ -354,28 +369,27 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		return nil, err
 	}
 	titleDetails = newTitleDetailCache(mgr, &a.background, now)
-	indexURL, indexKey := cfg.Plugins.Catalogue()
-	cat, err := catalogue.New(catalogue.Options{
+	cat := catalogue.NewMarketplaces(a.cfg, catalogue.Options{
 		OperatorPolicy: a.cfg.OperatorPolicy(),
 		DB:             a.db,
 		Manager:        mgr,
-		IndexURL:       indexURL,
-		PublicKey:      indexKey,
 		Log:            a.log.With("component", "plugins-catalogue"),
+	}, func(ctx context.Context) {
+		if a.streamRT != nil {
+			_ = a.streamRT.Publish(ctx, admin.StreamPluginsChange, map[string]any{"marketplaces": true})
+		}
 	})
-	if err != nil {
-		return nil, err
-	}
 	mgr.SetCatalogue(cat)
 
 	// Hosted plugins run sandboxed in-process (SPEC §5.2).
 	engine := wasm.NewEngine(a.log.With("component", "plugins-wasm"))
 	mgr.RegisterRuntime("hosted", plugins.HostedRuntimeFactory(engine))
 	if err := cat.EnforceCachedRevocations(ctx); err != nil {
+		cat.Close()
 		_ = engine.Close()
 		return nil, err
 	}
-	a.closers = append(a.closers, func() { _ = engine.Close() })
+	a.closers = append(a.closers, func() { _ = engine.Close() }, cat.Close)
 	grants, err := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil)
 	if err != nil {
 		a.log.Warn("plugin credentials unavailable", "err", err)
@@ -399,7 +413,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	})
 	log := a.log.With("component", "plugins-remote")
 	tunnel := remote.NewTunnelServer(remote.TunnelOptions{Auth: auth, Logger: log})
-	factory := &remote.Factory{Tunnel: tunnel, TrustedLAN: remote.GrantsLAN(mgr.GrantsOf), LocalHosts: remote.GrantsLocalHosts(mgr.GrantsOf), CheckHost: mgr.CheckIndexerNetwork, Logger: log}
+	factory := &remote.Factory{Tunnel: tunnel, TrustedLAN: remote.GrantsLAN(mgr.GrantsOf), LocalHosts: remote.GrantsLocalHosts(mgr.GrantsOf), CheckURL: mgr.CheckIndexerURL, Logger: log}
 	mgr.RegisterRuntime("remote", factory.RuntimeFactory())
 	mgr.SetSidecarState(factory.SidecarState)
 	mgr.SetConnectionEndpoint(factory.ConnectionEndpoint)
@@ -503,7 +517,11 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	runCtx, cancelRun := context.WithCancel(context.Background())
 
 	itemsSvc, err := pluginitems.New(ctx, a.db, pluginitems.Options{
+		Started:                 a.listening.channel(),
 		DisableWriteChunkBudget: a.opts.fixtureDisablePluginWriteChunkBudget,
+		OnPushCatalogueWrite:    a.publishPluginShelfAdmissionOnFirstPush,
+		PublishShelves:          a.publishUnpublishedPluginShelves,
+		Now:                     a.fixtureClock(),
 
 		Caller:            mgr,
 		Health:            mgr,
@@ -517,14 +535,20 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		return nil, err
 	}
 	a.closers = append(a.closers, itemsSvc.Close)
+	itemsSvc.SetGenresUnknown(a.recordingGenresUnknown)
+	if a.safety != nil {
+		a.safety.SetPluginAncestors(itemsSvc.BlockedByAncestor)
+	}
 
 	blobDir := filepath.Join(a.cache.Directory(), "plugin-media")
 	blobs := a.mediaFiles
 
 	kindCatalog := adapters.AttachKindCatalog(runCtx, adapters.KindCatalogDeps{
-		Background:       &a.background,
-		ScheduleNow:      schedules.localNow,
-		CachedAudioProbe: a.playback.CachedItemProbe,
+		OnKindPublished:   a.publishPluginShelfAdmissionForLibrary,
+		Background:        &a.background,
+		ScheduleNow:       schedules.localNow,
+		CachedAudioProbe:  a.playback.CachedItemProbe,
+		CachedAudioProbes: a.playback.CachedItemProbes,
 		TitleInLibrary: func(ctx context.Context, lib core.Library, key core.RatingKey) (bool, error) {
 			if lib.IsPluginBacked() {
 				members, err := a.pluginTitlesInLibrary(ctx, lib, []core.RatingKey{key}, true)
@@ -596,6 +620,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			_, err := a.pluginPlayableTitle(ctx, kindCatalog, viewer, key)
 			return err
 		},
+		AuthorizeViews: func(ctx context.Context, viewer *core.Viewer, views map[core.RatingKey]experience.PluginItemView) (map[core.RatingKey]bool, error) {
+			return a.pluginPlayableViews(ctx, kindCatalog, viewer, views), nil
+		},
 		ProbeCache:  a.playback,
 		ProbeStream: probeStream,
 		FFmpegPath: func() string {
@@ -606,15 +633,18 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			path, _, _ := transcode.FindMediaTools(cfg.FFmpegPath, cfg.FFprobePath)
 			return path
 		},
-		Logger:        a.log.With("component", "kind-resolver"),
-		PreparingWait: adapters.DefaultKindPreparingWait,
+		Logger:         a.log.With("component", "kind-resolver"),
+		SubtitleSealer: a.cfg,
+		PreparingWait:  adapters.DefaultKindPreparingWait,
 	})
 	cachePut, cacheOpen, cacheDelete := blobs.HostBackends(kindCatalog.QuotaFor)
 	cachePartial := blobs.HostPartialBackend(kindCatalog.QuotaFor)
 	adapterTickets := frontendadapter.NewTicketIssuer()
-	var admitUsenetCheck func(ctx context.Context, pluginID string) (context.Context, func(), time.Time, error)
-	if a.availability != nil {
-		admitUsenetCheck = a.availability.AdmitPluginUsenetCheck
+	admitUsenetCheck := func(ctx context.Context, pluginID string) (context.Context, func(), time.Time, error) {
+		if avail := a.availabilityLive.Load(); avail != nil {
+			return avail.AdmitPluginUsenetCheck(ctx, pluginID)
+		}
+		return nil, nil, time.Time{}, plugins.ErrUnavailable
 	}
 	mgr.SetKindBackends(plugins.KindBackends{
 		CacheLimit: func(pluginID, libraryKey string) int64 {
@@ -665,6 +695,8 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		StreamURL:        a.adapterStreamURL(adapterTickets),
 		StreamPartURL:    a.adapterStreamPartURL(adapterTickets),
 		StreamURLOptions: a.adapterStreamURLOptions(adapterTickets),
+		ArtURL:           a.adapterArtURL(adapterTickets),
+		ReportPlayback:   a.reportAdapterPlayback,
 		MediaProbe:       kindResolver.ProbeMedia,
 	})
 	mgr.SetKindViewerState(adapterViewerState{app: a})
@@ -691,7 +723,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 			}
 		}
-		if r.Manifest.IsStremioOnly() || r.Manifest.HasCapability(plugins.CapStreamSource) {
+		if r.Manifest.IsStremioOnly() || slices.Contains(r.Manifest.AddonRoles(), plugins.CapStreamSource) {
 			a.reapplyAddonIndexers()
 		}
 		if r.Manifest.Ether != nil && len(r.Manifest.Ether.Contributes.MediaKinds) > 0 {
@@ -741,10 +773,10 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			},
 		})
 
-		if err := studioSvc.OpenStorage(ctx, a.db); err != nil {
-			cancelRun()
-			unsubscribe()
-			return nil, err
+		err := studioSvc.OpenStorage(ctx, a.db)
+		a.optionalStartup(ctx, "studio-storage", "Add-on Studio", err)
+		if err != nil {
+			studioSvc = nil
 		}
 	}
 	// Auto-import Live TV channels when a native channels plugin is newly installed.
@@ -759,8 +791,8 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	}
 
 	// Event sources (SPEC §5.7): playback, watch state and notifications.
-	publish := func(ev plugins.Event) {
-		pctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	publish := func(ctx context.Context, ev plugins.Event) {
+		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		mgr.Publish(pctx, ev)
 	}
@@ -788,7 +820,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 					"kind": ev.Kind, "ratingKey": int64(ev.Session.Key),
 				})
 			}
-			publish(plugins.Event{Name: name, At: ev.At, ViewerID: viewer, Payload: payload})
+			publish(context.Background(), plugins.Event{Name: name, At: ev.At, ViewerID: viewer, Payload: payload})
 		})
 	}
 	stopState := func() {}
@@ -812,7 +844,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				return
 			}
 			payload, _ := json.Marshal(map[string]any{"ratingKey": int64(ev.Key), "completed": ev.Completed})
-			publish(plugins.Event{Name: name, At: ev.At, ViewerID: ev.UserID, Payload: payload})
+			publish(ev.WithQueryStats(context.Background()), plugins.Event{Name: name, At: ev.At, ViewerID: ev.UserID, Payload: payload})
 		})
 	}
 	stopNotify := func() {}
@@ -825,26 +857,37 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			if ev.Kind == "title.available" {
 				payload, _ = json.Marshal(map[string]any{"title": ev.Title, "message": ev.Message})
 			}
-			publish(plugins.Event{Name: plugins.NormalizeNotify(ev.Kind), At: ev.At, Payload: payload})
+			publish(context.Background(), plugins.Event{Name: plugins.NormalizeNotify(ev.Kind), At: ev.At, Payload: payload})
 		})
 	}
 
 	var pluginWorkers backgroundGroup
+	// The scheduler syncs plugins and the revocation refresh fetches and
+	// writes on their own timers. Neither starts before the server listens.
 	if !a.opts.fixtureDisablePluginScheduler {
-		pluginWorkers.start(func() { mgr.Run(runCtx) })
+		pluginWorkers.run(runCtx, "plugin lifecycle", func(ctx context.Context) {
+			if a.listening.wait(ctx) {
+				mgr.Run(ctx)
+			}
+		})
 	}
-	if a.cfg.OperatorPolicy().Allows(operatorpolicy.Marketplace) {
-		pluginWorkers.start(func() { cat.RunRevocations(runCtx, catalogue.DefaultRefreshInterval) })
+	if !a.opts.fixtureDisablePluginScheduler && a.cfg.OperatorPolicy().Allows(operatorpolicy.Marketplace) {
+		pluginWorkers.run(runCtx, "plugin revocations", func(ctx context.Context) {
+			if a.listening.wait(ctx) {
+				cat.RunRevocations(ctx, catalogue.DefaultRefreshInterval)
+			}
+		})
 	}
-	a.closers = append(a.closers, func() {
+	a.closers = append(a.closers, a.shutdownCloser("plugin runtime", "plugins", func() {
 		cancelRun()
-		kindResolver.Close()
+		a.shutdownCloser("plugin catalogue refresh", "plugins", cat.Close)()
+		a.shutdownCloser("plugin media sources", "plugins", kindResolver.Close)()
 		stopPlayback()
 		stopState()
 		stopNotify()
 		unsubscribe()
-		pluginWorkers.Wait()
-	})
+		a.shutdownCloser("plugin scheduler and runtimes", "plugins", pluginWorkers.Wait)()
+	}))
 	mgr.SetSeasonInstallDate(a.serverInstallDate)
 	return &pluginRuntime{
 		librarySchedules: schedules,
@@ -875,6 +918,12 @@ func (a *App) pluginHandlers(m map[string]http.Handler) {
 			h = a.pluginsRT.studio.WrapPluginHandler(h)
 		}
 		h = a.wrapPluginLiveEventsHandler(h)
+		if a.stats != nil {
+			activity := route.NewSwitch(route.TrimmedSegments, h)
+			activity.HandleFunc(http.MethodGet, "/{id}/indexer-activity", a.servePluginIndexerActivity)
+			activity.HandleFunc(http.MethodHead, "/{id}/indexer-activity", a.servePluginIndexerActivity)
+			h = activity
+		}
 		if a.pluginsRT.pairing != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PluginCode) {
 			h = route.Wrap(a.pluginsRT.pairing.WrapOwner(h), func(wrapped http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -905,6 +954,25 @@ func (a *App) pluginHandlers(m map[string]http.Handler) {
 			})
 		}
 	}
+}
+
+func (a *App) servePluginIndexerActivity(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	name, err := a.pluginsRT.mgr.IndexerActivityName(ctx, r.PathValue("id"))
+	if errors.Is(err, plugins.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err == nil {
+		activity, readErr := a.stats.IndexerActivityThisMonth(ctx, name)
+		if readErr == nil {
+			httpjson.Write(w, http.StatusOK, activity)
+			return
+		}
+		err = readErr
+	}
+	a.log.Warn("read plugin indexer activity", "plugin", r.PathValue("id"), "err", err)
+	http.Error(w, "Could not load search and download activity", http.StatusInternalServerError)
 }
 
 // publicExtensionHandlers are console API subtrees that authorise each
@@ -957,24 +1025,19 @@ func (a *App) startPluginLiveTV(rec plugins.Record) {
 	if a.livetv == nil || !rec.Manifest.HasCapability(plugins.CapLiveTV) {
 		return
 	}
-	kind := extend.PluginID(rec.ID, "channels")
 	a.background.Start(func(context.Context) {
-		a.pluginLiveTVMu.Lock()
-		defer a.pluginLiveTVMu.Unlock()
 		// Finish adding the source for an install already acknowledged to the owner.
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		// The source kind registers when the install syncs; wait for it.
 		for attempt := 0; attempt < 10; attempt++ {
-			sources, err := a.livetv.Sources(ctx)
-			if err == nil {
-				for _, s := range sources {
-					if s.Kind == kind {
-						return
-					}
-				}
+			var err error
+			if a.liveTVRemote() {
+				_, err = callLiveTVWorker[any](ctx, a, "plugin-import", liveTVWorkRequest{ID: rec.ID})
+			} else {
+				err = a.ensurePluginLiveSource(ctx, rec)
 			}
-			if _, err = a.livetv.ImportSource(ctx, livetv.Source{Name: rec.Name, Kind: kind}); err == nil {
+			if err == nil {
 				return
 			}
 			a.log.Debug("plugin live tv source not ready", "plugin", rec.ID, "err", err)
@@ -985,6 +1048,26 @@ func (a *App) startPluginLiveTV(rec plugins.Record) {
 			}
 		}
 	})
+}
+
+func (a *App) ensurePluginLiveSource(ctx context.Context, rec plugins.Record) error {
+	if !rec.Manifest.HasCapability(plugins.CapLiveTV) || !a.liveTVWorkAllowed() {
+		return core.ErrNotAvailable
+	}
+	a.pluginLiveTVMu.Lock()
+	defer a.pluginLiveTVMu.Unlock()
+	kind := extend.PluginID(rec.ID, "channels")
+	sources, err := a.livetv.Sources(ctx)
+	if err != nil {
+		return err
+	}
+	for _, source := range sources {
+		if source.Kind == kind {
+			return nil
+		}
+	}
+	_, err = a.livetv.ImportSource(ctx, livetv.Source{Name: rec.Name, Kind: kind})
+	return err
 }
 
 // pluginPlayableTitle is the viewer check for a plugin library item: the
@@ -1003,17 +1086,45 @@ func (a *App) pluginPlayableTitle(ctx context.Context, kindCatalog *adapters.Kin
 	if err != nil {
 		return nil, core.ErrNotFound
 	}
-	if !a.pluginLibraryGrantsItem(ctx, kindCatalog, u, piv) {
-		return nil, core.ErrNotFound
-	}
-	if u.MaxContentRating != "" && piv.Title.ContentRating != "" && contentrating.Exceeds(piv.Title.ContentRating, u.MaxContentRating) {
-		return nil, core.ErrNotFound
-	}
-	if !experience.TitleAllowed(a.safety, u, &piv.Title) {
+	if !a.pluginLibraryGrantsItem(ctx, kindCatalog, u, piv) || !a.pluginTitlePolicyAllows(ctx, u, &piv.Title) {
 		return nil, core.ErrNotFound
 	}
 	t := piv.Title
 	return &t, nil
+}
+
+// pluginPlayableViews is pluginPlayableTitle for a page of items the caller
+// already read: the viewer's policy and the library grants are each read
+// once for the page, so a listing's statements do not grow with its card
+// count.
+func (a *App) pluginPlayableViews(ctx context.Context, kindCatalog *adapters.KindCatalog, viewer *core.Viewer, views map[core.RatingKey]experience.PluginItemView) map[core.RatingKey]bool {
+	allowed := make(map[core.RatingKey]bool, len(views))
+	if viewer == nil || viewer.ID <= 0 || a.users == nil || kindCatalog == nil || len(views) == 0 {
+		return allowed
+	}
+	// A catalog page checks several windows or rows; the request reads the
+	// viewer's durable policy once for all of them.
+	u, err := reqmemo.Do(ctx, "plugin-playable:policy:"+strconv.FormatInt(viewer.ID, 10), func() (*core.User, error) {
+		return a.users.PolicyUser(ctx, viewer.ID)
+	})
+	if err != nil || u == nil {
+		return allowed
+	}
+	for key, granted := range a.pluginLibraryGrants(ctx, kindCatalog, u, views) {
+		if view := views[key]; granted && a.pluginTitlePolicyAllows(ctx, u, &view.Title) {
+			allowed[key] = true
+		}
+	}
+	return allowed
+}
+
+// pluginTitlePolicyAllows applies the viewer's rating limit and safety
+// policy to a plugin item the viewer's libraries already grant.
+func (a *App) pluginTitlePolicyAllows(ctx context.Context, u *core.User, title *core.Title) bool {
+	if u.MaxContentRating != "" && title.ContentRating != "" && contentrating.Exceeds(title.ContentRating, u.MaxContentRating) {
+		return false
+	}
+	return experience.TitleAllowedContext(ctx, a.safety, u, title)
 }
 
 // pluginLibraryGrantsItem applies app publication and library membership to
@@ -1078,17 +1189,17 @@ func (a *App) pluginLibraryGrants(ctx context.Context, catalog *adapters.KindCat
 }
 
 // isConfiguredIndexerHost reserves plugin egress to configured API hosts.
-func (a *App) isConfiguredIndexerHost(host string) bool {
+func (a *App) isConfiguredIndexerHost(host, port string) bool {
 	if a.cfg == nil {
 		return false
 	}
-	if matchesIndexerHost(a.cfg.Read().Prowlarr.URL, host) {
+	if newznab.ServesAt(a.cfg.Read().Prowlarr.URL, host, port) {
 		return true
 	}
 	if a.indexers == nil {
 		return false
 	}
-	if a.indexers.IsIndexerHost(host) {
+	if a.indexers.IsIndexerHost(host, port) {
 		return true
 	}
 	if a.sites == nil {
@@ -1106,15 +1217,10 @@ func (a *App) isConfiguredIndexerHost(host string) bool {
 			continue
 		}
 		for _, link := range site.Links {
-			if matchesIndexerHost(link, host) {
+			if newznab.ServesAt(link, host, port) {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func matchesIndexerHost(rawURL, host string) bool {
-	u, err := url.Parse(rawURL)
-	return err == nil && u.Hostname() != "" && strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), strings.TrimSuffix(host, "."))
 }

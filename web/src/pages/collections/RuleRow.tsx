@@ -120,7 +120,7 @@ export function RuleRow({
       aria-label={label}
     >
       <div className={cn("flex flex-wrap items-center gap-2", inline && "items-center")}>
-        <div className={inline ? "w-36 shrink-0" : "w-full sm:w-48"}>
+        <div className={inline ? "w-full sm:w-36 sm:shrink-0" : "w-full sm:w-48"}>
           <SearchSelect
             value={rule.field}
             onChange={(v) => {
@@ -142,7 +142,7 @@ export function RuleRow({
           />
         </div>
         {meta && meta.kind !== "text" ? (
-          <div className={inline ? "w-32 shrink-0" : "w-full sm:w-40"}>
+          <div className={inline ? "w-full sm:w-32 sm:shrink-0" : "w-full sm:w-40"}>
             <SearchSelect
               value={selectedOp}
               onChange={(v) => v && onChange(withOp(rule, v as RuleOp))}
@@ -154,7 +154,10 @@ export function RuleRow({
           </div>
         ) : null}
         {!stackValue && meta ? (
-          <OpenOnMount active={openValue} className="min-w-40 flex-1">
+          <OpenOnMount
+            active={openValue}
+            className="w-full min-w-0 sm:w-auto sm:min-w-40 sm:flex-1"
+          >
             <ValueEditor
               facetLibraryId={facetLibraryId}
               facetFields={facetFields}
@@ -325,7 +328,7 @@ function LookupRule({
         refs.map((ref) => (
           <div key={ref.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span>{ref.name}</span>
-            <div className="min-w-36">
+            <div className="w-full min-w-0 sm:w-auto sm:min-w-36">
               <SearchSelect
                 ariaLabel={t("Role for {name}", { name: ref.name })}
                 value={ref.role ?? ""}
@@ -398,7 +401,7 @@ function ValueEditor({
       return (
         <Input
           value={String(rule.value ?? "")}
-          minLength={3}
+          minLength={rule.field === "seasonTitle" ? 1 : 3}
           maxLength={256}
           onChange={(event) => onChange({ ...rule, value: event.target.value })}
           aria-label={t("{label} value", { label })}
@@ -492,7 +495,7 @@ function ValueEditor({
       if (rule.op === "between") {
         const [lo, hi] = Array.isArray(rule.value) ? rule.value : [0, 0];
         return (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <NumberInput
               aria-label={t("{label} minimum", { label })}
               value={Number(lo)}
@@ -515,7 +518,7 @@ function ValueEditor({
         );
       }
       return (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <NumberInput
             aria-label={t("{label} value", { label })}
             value={Number(rule.value)}
@@ -534,7 +537,7 @@ function ValueEditor({
               value={Number(rule.value)}
               aria-label={t("{label} slider", { label })}
               onChange={(e) => onChange({ ...rule, value: e.currentTarget.valueAsNumber })}
-              className="ml-2 flex-1"
+              className="min-w-28 flex-1 sm:ml-2"
             />
           ) : null}
         </div>
@@ -544,7 +547,7 @@ function ValueEditor({
       if (rule.op === "within") {
         const w = parseWithin(rule.value);
         return (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <NumberInput
               aria-label={t("{label} amount", { label })}
               value={w.n}
@@ -577,7 +580,7 @@ function ValueEditor({
               aria-label={t("{label} from", { label })}
               value={a}
               onChange={(e) => onChange({ ...rule, value: [e.currentTarget.value, b] })}
-              className="w-44"
+              className="w-full sm:w-44"
             />
             <span className="text-sm text-fg-muted">{t("and")}</span>
             <Input
@@ -585,7 +588,7 @@ function ValueEditor({
               aria-label={t("{label} to", { label })}
               value={b}
               onChange={(e) => onChange({ ...rule, value: [a, e.currentTarget.value] })}
-              className="w-44"
+              className="w-full sm:w-44"
             />
           </div>
         );
@@ -596,7 +599,7 @@ function ValueEditor({
           aria-label={t("{label} date", { label })}
           value={String(rule.value ?? "")}
           onChange={(e) => onChange({ ...rule, value: e.currentTarget.value })}
-          className="w-44"
+          className="w-full sm:w-44"
         />
       );
     }

@@ -131,25 +131,27 @@ func (h controlledHealth) Check(ctx context.Context, nzb []byte) (bool, error) {
 	return true, nil
 }
 func TestHealthRaceCancelsSlowPreferredCandidate(t *testing.T) {
-	cfg := testCfg()
-	cfg.Resolver.HealthRace = 2
-	h := controlledHealth{make(chan struct{}), make(chan struct{})}
-	releases := movieReleases()
-	releases[1].Name = "The.Signal.1999.2160p.UHD.BluRay.REMUX.DV.HEVC.TrueHD.7.1-ALT"
-	releases[1].Size = 35000 << 20
-	svc := New(&fakeIndexer{releases: releases}, h, nil, cfg, Options{})
-	defer svc.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()})
-	if err != nil || res.Release.ID != "hd" {
-		t.Fatalf("race got %+v %v", res, err)
-	}
-	select {
-	case <-h.slowCancelled:
-	default:
-		t.Fatal("slow loser not joined")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testCfg()
+		cfg.Resolver.HealthRace = 2
+		h := controlledHealth{make(chan struct{}), make(chan struct{})}
+		releases := movieReleases()
+		releases[1].Name = "The.Signal.1999.2160p.UHD.BluRay.REMUX.DV.HEVC.TrueHD.7.1-ALT"
+		releases[1].Size = 35000 << 20
+		svc := New(&fakeIndexer{releases: releases}, h, nil, cfg, Options{})
+		defer svc.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()})
+		if err != nil || res.Release.ID != "hd" {
+			t.Fatalf("race got %+v %v", res, err)
+		}
+		select {
+		case <-h.slowCancelled:
+		default:
+			t.Fatal("slow loser not joined")
+		}
+	})
 }
 func TestHealthRaceLetsHigherTierFinish(t *testing.T) {
 	for _, healthy := range []bool{true, false} {
@@ -346,6 +348,39 @@ func TestNativeLanguageSpecifications(t *testing.T) {
 	}
 	if got := originalLanguage(&core.Title{Language: "ko"}); got != "korean" {
 		t.Fatalf("originalLanguage(ko) = %q", got)
+	}
+}
+
+func TestFrenchRegionsMatchImportedFrenchFormat(t *testing.T) {
+	defs, err := ImportCustomFormats([]byte(`[
+		{"trash_id":"french","name":"French","trash_scores":{"default":10},"specifications":[{"name":"French","implementation":"LanguageSpecification","fields":{"value":2}}]}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scorer, err := NewFormatScorer(defs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		tag, language string
+	}{
+		{"VFF", "french-france"},
+		{"VFQ", "french-canada"},
+	} {
+		release := withParsed(rel("audio", "The.Signal.1999.1080p.WEB-DL."+tc.tag+".x264-GRP", 4000))
+		score, matches, err := scorer.ScoreForProfile(release, map[string]int{"french": 10}, matrixTitle())
+		if err != nil || score != 10 {
+			t.Errorf("%s scored %d, matches %v, err %v; want 10", tc.tag, score, matches, err)
+		}
+		if id, ok := dictionarryLanguageEnum(tc.language); !ok || id != 2 {
+			t.Errorf("Dictionarry %s = %d, %v; want French enum 2", tc.language, id, ok)
+		}
+		var profile QualityImport
+		applyDictionarryLanguages(&profile, []dictionarryLangRule{{name: tc.language, kind: "must"}})
+		if profile.Profile.Language != "french" || len(profile.Warnings) != 0 {
+			t.Errorf("Dictionarry profile imported %q and warnings %v, want French", profile.Profile.Language, profile.Warnings)
+		}
 	}
 }
 

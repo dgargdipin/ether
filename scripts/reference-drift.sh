@@ -11,8 +11,8 @@ case "$mode" in
     exec "$bin" drift -protocol "$protocol" -fixtures "testdata/conform/$protocol" -candidate "$candidate"
     ;;
   record)
-    # Lab Keeper supplies the address during an allocated reference window.
-    [[ ${CONFORM_ALLOW_RECORD:-0} == 1 ]] || { echo 'record requires CONFORM_ALLOW_RECORD=1 and a Lab Keeper window' >&2; exit 2; }
+    # The caller supplies the reference address.
+    [[ ${CONFORM_ALLOW_RECORD:-0} == 1 ]] || { echo 'record requires CONFORM_ALLOW_RECORD=1' >&2; exit 2; }
     : "${CONFORM_REFERENCE_URL:?reference URL required}"
     [[ ! -e "$candidate" ]] || { echo 'candidate directory must not exist; preserve previous recordings' >&2; exit 2; }
     mkdir -p "$candidate"

@@ -32,13 +32,13 @@ func TestReleaseCarriesLanguage(t *testing.T) {
 		{"bare multi names no dub", langRel("a", "multi"), "italian", false},
 		{"multi carries original", langRel("a", "multi"), "japanese", true},
 	} {
-		if got := languageCovered(svc.releaseAudioLanguages(tc.rel, "ja"), tc.lang); got != tc.want {
+		if got := languageCovered(svc.releaseAudioLanguages(t.Context(), tc.rel, "ja"), tc.lang); got != tc.want {
 			t.Errorf("%s: carries(%v, %s) = %v, want %v", tc.name, tc.rel.Info.Languages, tc.lang, got, tc.want)
 		}
 	}
 	dub := langRel("a", "dual")
 	dub.SourceLanguage = "it"
-	if !languageCovered(svc.releaseAudioLanguages(dub, "ja"), "italian") {
+	if !languageCovered(svc.releaseAudioLanguages(t.Context(), dub, "ja"), "italian") {
 		t.Error("indexer source language should name a bare DUAL dub")
 	}
 }
@@ -57,7 +57,7 @@ func TestLanguageVersionPicksBestPerLanguage(t *testing.T) {
 	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
 	defer svc.Close()
 	versions := []core.ReleaseVariant{{ID: auto.ID, Release: auto, Auto: true}}
-	picks := svc.insertLanguageVersions(core.ResolveRequest{Title: title}, versions, ranked, []string{"english", "italian", "japanese", "french"}, core.QualityProfile{}, false, nil, core.MaxVariants, map[string]string{})
+	picks := svc.insertLanguageVersions(t.Context(), core.ResolveRequest{Title: title}, versions, ranked, []string{"english", "italian", "japanese", "french"}, core.QualityProfile{}, false, nil, core.MaxVariants, map[string]string{})
 	var ids []string
 	for _, p := range picks[1:] {
 		ids = append(ids, p.ID)
@@ -110,12 +110,12 @@ func TestLanguageSlotsOnlyFillMissingAudio(t *testing.T) {
 	dub := langRel("dub", "english", "italian", "french")
 	dub.Info.Height = 720
 	pool := []candidate{{rel: auto}, {rel: alt}, {rel: dub}}
-	slots, picks := svc.menuSlotPicks(core.QualityProfile{}, req, 4, langs, pool, auto, nil)
+	slots, picks := svc.menuSlotPicks(t.Context(), core.QualityProfile{}, req, 4, langs, pool, auto, nil)
 	if len(slots) != 3 || slots[1].Language != "french" || picks[1].ID != dub.ID || picks[2].ID != alt.ID {
 		t.Fatalf("slots %+v, picks %+v, want Auto, French and the ordinary Italian alternative", slots, picks)
 	}
 	req.PresentedAudioLanguages = []string{"fr"}
-	slots, _ = svc.menuSlotPicks(core.QualityProfile{}, req, 4, langs, pool, auto, nil)
+	slots, _ = svc.menuSlotPicks(t.Context(), core.QualityProfile{}, req, 4, langs, pool, auto, nil)
 	if len(slots) != 2 || slots[1].Kind != "alternative" {
 		t.Fatalf("already presented French audio left a redundant slot: %+v", slots)
 	}
@@ -139,7 +139,10 @@ func TestLanguageVersionsMenu(t *testing.T) {
 		t.Helper()
 		cfg := testCfg()
 		cfg.Resolver.LanguageVersions = on
-		svc := New(&fakeIndexer{releases: releases}, fakeHealth{}, nil, cfg, Options{})
+		// Plex rows come from saved (verified or cached) copies; every
+		// release here is one.
+		saved := func(context.Context, *core.Title) []core.Release { return slices.Clone(releases) }
+		svc := New(&fakeIndexer{releases: releases}, fakeHealth{}, nil, cfg, Options{SavedVersionCandidates: saved})
 		defer svc.Close()
 		primeSearchCache(t, svc, appleTVCaps())
 		req := core.ResolveRequest{Title: title, Client: appleTVCaps(), User: user}
@@ -206,5 +209,49 @@ func TestLanguageVersionsMenu(t *testing.T) {
 			t.Errorf("duplicate release %s", v.Release.ID)
 		}
 		seen[v.Release.ID] = true
+	}
+}
+
+func TestLanguageSlotFallsBackToUntaggedRelease(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.LanguageVersions = true
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+
+	title := matrixTitle()
+	title.Language = "ro"
+	req := core.ResolveRequest{Title: title, Client: webCaps()}
+	slot := versionSlot{Kind: "language", Language: "english"}
+	dub := langRel("dub", "multi", "french")
+	untagged := langRel("untagged")
+	probedFrench := langRel("probed-french")
+	svc.SetProbedMedia(func(r core.Release) (core.MediaInfo, bool) {
+		return core.MediaInfo{Streams: []core.StreamInfo{{Type: "audio", Language: "fra"}}}, r.ID == probedFrench.ID
+	})
+	ranked := []candidate{{rel: dub, langOK: true}, {rel: probedFrench}, {rel: untagged}, {rel: langRel("second-untagged")}}
+	pool := svc.menuAudioCandidates(t.Context(), ranked, []string{slot.Language}, title)
+	slots, picks := svc.menuSlotPicks(t.Context(), core.QualityProfile{}, req, core.MaxVariants, []string{slot.Language}, pool, dub, nil)
+	i := slices.Index(slots, slot)
+	if i >= 0 && picks[i].ID != "" {
+		t.Fatalf("menu should have no English pick, got %v", picks[i])
+	}
+	if len(pool) != 1 || pool[0].rel.ID != dub.ID {
+		t.Fatalf("shared menu pool should only contain the admitted copy, got %+v", pool)
+	}
+	// A previously listed file is still subject to today's audio evidence.
+	stalePicks := []core.Release{dub}
+	matcher := svc.newSlotMatcher(t.Context(), slot, 0, stalePicks, core.Release{}, title.Language)
+	got, _, _ := partitionSlotCandidates(matcher, 0, stalePicks, pool, ranked)
+	if len(got) != 2 || got[0].rel.ID != untagged.ID || got[1].rel.ID != "second-untagged" {
+		t.Fatalf("expected only the untagged copies in ranked order, got %+v", got)
+	}
+	got, _, _ = partitionSlotCandidates(matcher, 0, stalePicks, pool, ranked[:2])
+	if len(got) != 0 {
+		t.Fatalf("French copies must not fill the English slot, got %+v", got)
+	}
+	english := langRel("english", "english")
+	got, _, _ = partitionSlotCandidates(matcher, 0, stalePicks, append(pool, candidate{rel: english}), ranked)
+	if len(got) != 1 || got[0].rel.ID != english.ID {
+		t.Fatalf("a match should take precedence over untagged copies, got %+v", got)
 	}
 }

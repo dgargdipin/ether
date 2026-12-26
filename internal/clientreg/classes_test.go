@@ -37,6 +37,10 @@ func TestClassPlacesEveryKnownApp(t *testing.T) {
 		{Identity{Product: "Plex for Mac", Platform: "macOS"}, ClassComputer, "Mac"},
 		{Identity{Product: "PM4K", Device: "Kodi"}, ClassComputer, ""},
 		{Identity{Product: "JellyCon"}, ClassComputer, ""},
+		// Vela in a browser reports "web"; its TV and phone apps their own.
+		{Identity{Product: "Vela", Platform: "web"}, ClassComputer, ""},
+		{Identity{Product: "Vela", Platform: "tvOS"}, ClassTV, "Apple TV"},
+		{Identity{Product: "Vela", Platform: "iOS"}, ClassMobile, "iOS"},
 	} {
 		if got := Class(tc.id); got != tc.class {
 			t.Errorf("Class(%+v) = %q, want %q", tc.id, got, tc.class)

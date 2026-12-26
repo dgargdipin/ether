@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
@@ -18,6 +19,17 @@ type TrackPreferences = frontend.PlaybackTrackPreferences
 type MarkerProvider = frontend.MarkerRanges
 
 func (s *Server) trackScope(ctx context.Context, key frontend.RatingKey) frontend.TrackScope {
+	return s.trackScopeWithShow(ctx, key, 0)
+}
+
+func (s *Server) trackScopeWithShow(ctx context.Context, key, showHint frontend.RatingKey) frontend.TrackScope {
+	scope, _ := reqmemo.Do(ctx, "plex:track-scope:"+key.String()+":"+FromContext(ctx).ClientID, func() (frontend.TrackScope, error) {
+		return s.readTrackScope(ctx, key, showHint), nil
+	})
+	return scope
+}
+
+func (s *Server) readTrackScope(ctx context.Context, key, showHint frontend.RatingKey) frontend.TrackScope {
 	scope := frontend.TrackScope{Device: FromContext(ctx).ClientID}
 	wanted := frontend.TypeMovie
 	switch key.Kind() {
@@ -31,6 +43,10 @@ func (s *Server) trackScope(ctx context.Context, key frontend.RatingKey) fronten
 			show = show.Parent()
 		}
 		if show == 0 {
+			show = showHint
+		}
+		parents, _ := ctx.Value(streamEpisodeParentsKey{}).(map[frontend.RatingKey]frontend.RatingKey)
+		if _, covered := parents[key]; show == 0 && !covered {
 			if local, ok := s.catalog().(frontend.StoredTitleLookup); ok {
 				if title, err := local.StoredTitle(ctx, key); err == nil && title != nil {
 					show = titleShow(title)
@@ -50,12 +66,19 @@ func (s *Server) trackScope(ctx context.Context, key frontend.RatingKey) fronten
 	return scope
 }
 
+type streamEpisodeParentsKey struct{}
+
 func (s *Server) trackPreferences() frontend.TrackPreferenceSelector {
 	return s.exp().NewTrackPreferenceSelector(frontend.TrackPreferenceSelectorOptions{Source: s.svc().trackPrefs, GetTitle: func(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
 		if s.catalog() == nil {
 			return nil, frontend.ErrNotAvailable
 		}
 		if key.Kind() == frontend.KindEpisode {
+			if parents, ok := ctx.Value(streamEpisodeParentsKey{}).(map[frontend.RatingKey]frontend.RatingKey); ok {
+				if show, found := parents[key]; found {
+					return &frontend.Title{Key: key, ShowKey: show}, nil
+				}
+			}
 			if local, ok := s.catalog().(frontend.StoredTitleLookup); ok {
 				return local.StoredTitle(ctx, key)
 			}
@@ -65,17 +88,34 @@ func (s *Server) trackPreferences() frontend.TrackPreferenceSelector {
 	}})
 }
 func (s *Server) preferredSelection(ctx context.Context, u *frontend.Viewer, key frontend.RatingKey, info frontend.MediaInfo, original string, sel selection) selection {
-	if s.svc().trackPrefs == nil || u == nil {
+	if s.svc().trackPrefs == nil || u == nil || (sel.audioSet && sel.subtitleSet) {
 		return sel
 	}
-	selected, err := s.trackPreferences().SelectScoped(ctx, u, key, info, original, s.trackScope(ctx, key), frontend.TrackSelection{Audio: sel.audio, AudioSet: sel.audioSet, Subtitle: sel.subtitle, SubtitleSet: sel.subtitleSet}, func(err error) { s.log.Warn("scoped stream preferences unavailable", "error", err) })
+	start := time.Now()
+	pr := FromContext(ctx)
+	selected, err := s.trackPreferences().SelectScoped(ctx, u, key, info, original, s.trackScope(ctx, key), frontend.TrackSelection{Audio: sel.audio, AudioSet: sel.audioSet, Subtitle: sel.subtitle, SubtitleSet: sel.subtitleSet}, func(err error) {
+		s.warnStreamPreferences(ctx, pr, "scoped stream preferences unavailable", start, err)
+		pr.requireEnrichment(key)
+	})
 	if err != nil {
-		s.log.Warn("stream preferences unavailable", "error", err)
+		s.warnStreamPreferences(ctx, pr, "stream preferences unavailable", start, err)
+		pr.requireEnrichment(key)
 		return sel
 	}
 	sel.audio, sel.audioSet = selected.Audio, selected.AudioSet
 	sel.subtitle, sel.subtitleSet = selected.Subtitle, selected.SubtitleSet
 	return sel
+}
+
+func (s *Server) warnStreamPreferences(ctx context.Context, pr *Request, msg string, start time.Time, err error) {
+	if !reqmemo.PageSnapshot(ctx) {
+		s.warnEnrichment(ctx, pr, msg, start, err)
+		return
+	}
+	_, _ = reqmemo.Do(ctx, "plex:track-warning:"+msg, func() (bool, error) {
+		s.warnEnrichment(ctx, pr, msg, start, err)
+		return true, nil
+	})
 }
 
 // languageVersionSelection points a per-language version's selected
@@ -183,8 +223,22 @@ func parseAudioProcessing(q url.Values) frontend.AudioProcessing {
 		volume = 0
 	}
 	return frontend.AudioProcessing{
-		Dialogue: audioToggle(q.Get("boostDialog")), Loudness: audioToggle(q.Get("normalizeLoudness")),
-		VolumePercent: int(max(0, volume)),
+		PlexBoostDialog: audioToggle(q.Get("boostDialog")),
+		Loudness:        audioToggle(q.Get("normalizeLoudness")),
+		VolumePercent:   int(max(0, volume)),
+	}
+}
+
+// Start requests can omit controls already supplied on the decision request.
+func (p *playRequest) inheritAudioProcessing(previous frontend.AudioProcessing) {
+	if p.audioProcessing.PlexBoostDialog == nil {
+		p.audioProcessing.PlexBoostDialog = previous.PlexBoostDialog
+	}
+	if p.audioProcessing.Loudness == nil {
+		p.audioProcessing.Loudness = previous.Loudness
+	}
+	if p.audioProcessing.VolumePercent == 0 {
+		p.audioProcessing.VolumePercent = previous.VolumePercent
 	}
 }
 
@@ -193,23 +247,26 @@ func (s *Server) applyAudioProcessing(ctx context.Context, pr *Request, p *playR
 		return
 	}
 	prefs := s.trackPreferences()
-	if prefs == nil || p.audioSel < 0 {
+	if prefs == nil || p.audioSel < 0 || p.audioSel >= len(info.Streams) {
+		return
+	}
+	stream := info.Streams[p.audioSel]
+	if stream.Type != "audio" || stream.External {
 		return
 	}
 	processing := p.audioProcessing
-	if processing.Loudness != nil && *processing.Loudness {
-		stream := info.Streams[p.audioSel]
-		measurement, ok := s.videoLoudness(info, p.key, stream)
-		processing.Loudness = &ok
-		if ok {
+	if processing.Loudness == nil || *processing.Loudness {
+		if measurement, ok := s.videoLoudness(info, p.key, stream); ok {
 			processing.Measurement = &measurement
 		}
 	}
 	filters, _ := prefs.AudioFilters(ctx, pr.User, info, frontend.TrackSelection{Audio: p.audioSel}, processing)
 	p.opts.AudioFilters = filters
-	p.opts.PreserveVideoForAudioFilters = (processing.Dialogue != nil && *processing.Dialogue) ||
-		(processing.Loudness != nil && *processing.Loudness) ||
-		(processing.VolumePercent > 0 && processing.VolumePercent != 100)
+	if len(filters) > 0 && processing.RequestsFilters() {
+		// If the original was allowed, also consider keeping its video
+		// while encoding the audio. The transport and codec checks still apply.
+		p.opts.DirectStream = p.opts.DirectStream || p.opts.DirectPlay
+	}
 }
 
 func (s *Server) rememberStreamRequest(r *http.Request, user *frontend.Viewer, key frontend.RatingKey) {
@@ -386,7 +443,7 @@ func (s *Server) preloadPageStreams(ctx context.Context, pr *Request, ts []front
 		} else if pre, ok := s.playback().(resumePagePreloader); ok {
 			ctx, probedKeys = pre.PreloadResumes(ctx, pr.User, playable)
 		}
-		if !o.detail && !o.detailEpisodes {
+		if !reqmemo.PageSnapshot(ctx) && !o.detail && !o.detailEpisodes {
 			seen := make(map[frontend.RatingKey]bool, len(probedKeys))
 			for _, k := range probedKeys {
 				seen[k] = true
@@ -410,6 +467,25 @@ func (s *Server) preloadPageStreams(ctx context.Context, pr *Request, ts []front
 			}
 		}
 	}
+	if reqmemo.PageSnapshot(ctx) {
+		// A warm probe can appear after preparation or from a version slot.
+		// Prime every eligible title so that transition stays in memory.
+		o.detail, o.storedOnly = true, true
+		parents := make(map[frontend.RatingKey]frontend.RatingKey)
+		var episodes []frontend.RatingKey
+		for i := range ts {
+			if key := ts[i].Key; key.Kind() == frontend.KindEpisode {
+				episodes = append(episodes, key)
+				if key.Parent().Parent() == 0 {
+					parents[key] = titleShow(&ts[i])
+				}
+			}
+		}
+		ctx = context.WithValue(ctx, streamEpisodeParentsKey{}, parents)
+		if source, ok := s.host.SkipMarkers.(frontend.CachedMarkerPageReader); ok {
+			ctx = source.WithCachedMarkerPage(ctx, episodes)
+		}
+	}
 	s.preloadShowLanguages(ctx, pr, ts, o, probedKeys...)
 	s.preloadTrackChoices(ctx, pr, ts, o, probedKeys...)
 	return ctx
@@ -418,13 +494,22 @@ func (s *Server) preloadPageStreams(ctx context.Context, pr *Request, ts []front
 // preloadShowLanguages resolves, in one batch, the series of every episode
 // whose streams this render selects without a language of its own. A list
 // of episodes from distinct shows otherwise loaded each show on its own
-// (On Deck: hundreds). Shows the batch cannot vouch for are left to Get.
+// (On Deck: hundreds). Stored-only renders keep the lookup in the mirror.
 func (s *Server) preloadShowLanguages(ctx context.Context, pr *Request, ts []frontend.Title, o renderOpts, probedKeys ...frontend.RatingKey) {
 	if !reqmemo.Active(ctx) || s.svc().trackPrefs == nil || s.catalog() == nil || pr == nil || pr.User == nil || !o.media || (!o.detail && !o.detailEpisodes && len(probedKeys) == 0) {
 		return
 	}
-	resolver, ok := s.catalog().(frontend.ShowParentResolver)
-	if !ok {
+	var readParents func(context.Context, []frontend.RatingKey) (map[frontend.RatingKey]frontend.Title, error)
+	if o.storedOnly {
+		if resolver, ok := s.catalog().(frontend.StoredShowParentResolver); ok {
+			readParents = resolver.ResolveStoredShowParents
+		} else if reader, ok := s.catalog().(frontend.CachedTitleBatchReader); ok {
+			readParents = reader.CachedGetMany
+		}
+	} else if resolver, ok := s.catalog().(frontend.ShowParentResolver); ok {
+		readParents = resolver.ResolveShowParents
+	}
+	if readParents == nil {
 		return
 	}
 	var allowed map[frontend.RatingKey]bool
@@ -449,15 +534,19 @@ func (s *Server) preloadShowLanguages(ctx context.Context, pr *Request, ts []fro
 			shows = append(shows, show)
 		}
 	}
-	if len(shows) < 2 {
+	if len(shows) == 0 || (!o.storedOnly && len(shows) < 2) {
 		return
 	}
-	got, err := resolver.ResolveShowParents(ctx, shows)
-	if err != nil {
+	got, err := readParents(ctx, shows)
+	if err != nil && !o.storedOnly {
 		return
 	}
-	for key, t := range got {
-		lang := t.Language
+	for _, key := range shows {
+		title, found := got[key]
+		if !found && !o.storedOnly {
+			continue
+		}
+		lang := title.Language
 		_, _ = reqmemo.Do(ctx, showLanguageMemoKey(key), func() (string, error) { return lang, nil })
 	}
 }
@@ -480,7 +569,25 @@ func (s *Server) preloadTrackChoices(ctx context.Context, pr *Request, ts []fron
 	if len(keys) == 0 {
 		return
 	}
+	start := time.Now()
+	if scopes, ok := s.svc().trackPrefs.(frontend.PlaybackPreferenceScopePreloader); ok {
+		page := make([]frontend.PlaybackPreferenceScope, 0, len(keys))
+		selected := make(map[frontend.RatingKey]bool, len(keys))
+		for _, key := range keys {
+			selected[key] = true
+		}
+		for _, title := range ts {
+			if selected[title.Key] && isPlayable(title.Type) {
+				scope := s.trackScopeWithShow(ctx, title.Key, titleShow(&title))
+				page = append(page, frontend.PlaybackPreferenceScope(scope))
+			}
+		}
+		if err := scopes.PreloadScopes(ctx, pr.User.ID, page); err != nil {
+			s.warnEnrichment(ctx, pr, "preload scoped stream preferences", start, err)
+		}
+	}
+	start = time.Now()
 	if err := s.svc().trackPrefs.PreloadChoices(ctx, pr.User.ID, keys); err != nil {
-		s.log.Warn("preload stream preferences", "err", err)
+		s.warnEnrichment(ctx, pr, "preload stream preferences", start, err)
 	}
 }

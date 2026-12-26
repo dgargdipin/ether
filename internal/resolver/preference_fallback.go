@@ -16,7 +16,7 @@ func (s *Service) RecordPreferenceFallback(ctx context.Context, req core.Resolve
 	if req.Title == nil {
 		return
 	}
-	tr := Trace{At: s.now(), TitleKey: req.Title.Key, TitleName: consoleTitleName(req.Title), Winner: played, Chooser: chooserAuto,
+	tr := Trace{At: s.now(), TitleKey: req.Title.Key, ShowKey: req.Title.EpisodeShowKey(), TitleName: consoleTitleName(req.Title), Winner: played, Chooser: chooserAuto,
 		Downgrade: fmt.Sprintf("Picked version %s is using Auto: %s; retry after %s", req.Prefer, reason, retry)}
 	// Error is surfaced by the history list; Downgrade retains the explanation
 	// in the detailed decision, including successful automatic playback.
@@ -30,7 +30,7 @@ func (s *Service) RecordPreferenceFallback(ctx context.Context, req core.Resolve
 // PreferredVersionRecovered never searches, ranks the library, or reads storage.
 // A newly discovered matching candidate warrants retrying the pick; admission
 // still applies profile, identity, owner policy, and health checks normally.
-func (s *Service) PreferredVersionRecovered(title *core.Title, prefer, played string, since time.Time) bool {
+func (s *Service) PreferredVersionRecovered(ctx context.Context, title *core.Title, prefer, played string, since time.Time) bool {
 	if title == nil {
 		return false
 	}
@@ -77,6 +77,6 @@ func (s *Service) PreferredVersionRecovered(title *core.Title, prefer, played st
 		v.Ordinal = n
 		slots = append(slots, v)
 	}
-	picks := s.slotChoices(slots, ranked, auto)
+	picks := s.slotChoices(ctx, slots, ranked, auto)
 	return picks[len(picks)-1].ID != ""
 }

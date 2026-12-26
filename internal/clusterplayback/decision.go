@@ -44,3 +44,4 @@ func (d decisionTranscoder) StartHLS(context.Context, core.HLSRequest) (core.HLS
 }
 func (d decisionTranscoder) Session(id string) (core.HLSSession, bool) { return d.r.Session(id) }
 func (d decisionTranscoder) Stop(id string)                            { d.r.Stop(id) }
+func (decisionTranscoder) CanTranscodeLocally() bool                   { return false }

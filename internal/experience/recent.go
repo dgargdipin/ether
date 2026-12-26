@@ -51,8 +51,12 @@ func (r Recent) Added(ctx context.Context, viewer *core.User, kind core.MediaTyp
 		if err != nil {
 			return nil, false, err
 		}
+		// Prepare the page's policy evidence once so the restricted walk
+		// can check each candidate without a separate share-label read.
+		pageCtx := r.Visibility.PrepareTitles(ctx, viewer, page.Items)
+		pageCtx = core.WithPublishedShowPage(pageCtx, page.Items)
 		for i := range page.Items {
-			if r.Visibility.Visible(ctx, viewer, &page.Items[i]) {
+			if r.Visibility.Visible(pageCtx, viewer, &page.Items[i]) {
 				items = append(items, page.Items[i])
 				if len(items) > count {
 					return items[:count], true, nil

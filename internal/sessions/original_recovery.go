@@ -57,6 +57,7 @@ func (b *Broker) recoverOriginal(ctx context.Context, observed *brokerSession, v
 	caps := s.caps
 	b.stampViewerTranscoding(viewer, &caps)
 	req := frontend.PlanRequest{Protocol: s.public.Protocol, Viewer: viewer, Device: s.public.Device, Item: s.public.Item, Caps: caps, Intent: entry.Requested}
+	req.VelaClientOpening = req.Protocol == "vela" && s.opts.DirectStream
 	req.Intent.AllowTranscoding = s.allowTranscoding
 	audio, subtitle := s.decision.AudioStream, s.opts.SubtitleStream
 	if s.originalAudio != nil {

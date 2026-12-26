@@ -60,7 +60,7 @@ func (c CandidateComposer) Rows(ctx context.Context, req frontend.RowRequest, si
 	restricted := !req.Viewer.IsOwner && (req.Viewer.MaxContentRating != "" || len(req.Viewer.AllowedLibraries) > 0 || c.Restricted == nil || c.Restricted(req.Viewer))
 	var allow func(context.Context, *core.User, *core.Title) bool
 	if restricted {
-		allow = c.Visibility.Visible
+		ctx, allow = CandidateVisibility(ctx, c.Visibility)
 	}
 	switch req.Placement {
 	case frontend.PlacementHome:

@@ -168,12 +168,13 @@ func (s *hlsTextTestSession) ServeTextSubtitleSegment(w http.ResponseWriter, _ *
 // references, with the viewer's selection as the default.
 func TestMasterListsTextRenditions(t *testing.T) {
 	info := hlsTestMedia()
+	info.Streams = append(info.Streams, core.StreamInfo{Index: 16, Type: "subtitle", Codec: "subrip", Language: "en", Title: "SDH"})
 	play := &fakePlayback{sessions: map[string]*core.PlaySession{"p": {ID: "p", Info: info}}}
 	bindings := NewBindingTable[frontend.PlayIntent]()
 	bindings.Put(&Binding[frontend.PlayIntent]{ID: "s", Decision: core.Decision{Container: "fmp4"}})
 	broker := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Playback: play}, bindings: bindings}
 	session := &brokerSession{public: frontend.Session{ID: "s", Protocol: "jellyfin"}, playID: "p", caps: swiftfinAVPlayerCaps(), format: frontend.StreamHLS, opts: core.DecideOptions{SubtitleStream: 12}}
-	hs := &hlsTextTestSession{tracks: []int{3, 12, 14}}
+	hs := &hlsTextTestSession{tracks: []int{3, 12, 14, 16}}
 	w := httptest.NewRecorder()
 	broker.serveMaster(w, httptest.NewRequest(http.MethodGet, "/", nil), session, hs)
 	body := w.Body.String()
@@ -181,9 +182,10 @@ func TestMasterListsTextRenditions(t *testing.T) {
 		t.Fatalf("status %d %q", w.Code, body)
 	}
 	for _, want := range []string{
-		`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Brazilian (Forced) (3)",LANGUAGE="por",DEFAULT=NO,AUTOSELECT=YES,FORCED=YES,URI="text-3/index.m3u8"`,
-		`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="SDH (12)",LANGUAGE="eng",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI="text-12/index.m3u8"`,
+		`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Brazilian (Forced) (3)",LANGUAGE="pt",DEFAULT=NO,AUTOSELECT=YES,FORCED=YES,URI="text-3/index.m3u8"`,
+		`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="SDH (12)",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI="text-12/index.m3u8"`,
 		`NAME="nob (14)"`,
+		`NAME="SDH (16)",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,URI="text-16/index.m3u8"`,
 		`,SUBTITLES="subs"` + "\nbase/index.m3u8\n",
 	} {
 		if !strings.Contains(body, want) {

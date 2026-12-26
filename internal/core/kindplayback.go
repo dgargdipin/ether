@@ -2,6 +2,25 @@ package core
 
 import "context"
 
+type kindStereoPolicyKey struct{}
+
+// KindStereoPolicy carries a trusted client and optional selected profile
+// through plugin candidate lookup and reuse.
+type KindStereoPolicy struct {
+	Client          ClientCaps
+	Mode            string
+	ProfileSelected bool
+}
+
+func WithKindStereoPolicy(ctx context.Context, policy KindStereoPolicy) context.Context {
+	return context.WithValue(ctx, kindStereoPolicyKey{}, policy)
+}
+
+func KindStereoPolicyFrom(ctx context.Context) KindStereoPolicy {
+	policy, _ := ctx.Value(kindStereoPolicyKey{}).(KindStereoPolicy)
+	return policy
+}
+
 // KindInput is a non-catalogue playback input: a plugin kind leaf or native
 // local personal video whose bytes arrive as a random-access MediaSource rather
 // than through the release pipeline. It exists so non-catalogue video/audio

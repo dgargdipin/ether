@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,11 +59,13 @@ type Grants struct {
 	external       *SignInProviders
 	sealer         config.FieldSealer
 	db             *sql.DB
+	authReader     *sql.DB
 	viewers        ActiveViewer
 	times          *ViewerTimes
 	ttl            time.Duration
 	now            func() time.Time
 	gen            atomic.Uint64
+	revocations    atomic.Uint64
 	profileWatchMu sync.Mutex
 	profileWatch   map[string]*profileRevocationWatch
 	touchMu        sync.Mutex
@@ -72,6 +75,17 @@ type Grants struct {
 	background     *backgroundWrites
 	onRevoked      atomic.Pointer[func(viewerID int64, grantKind, reason string)]
 	onDeviceIssued atomic.Pointer[func(viewerID int64, surface string, device core.Device, isFirstSeen bool)]
+}
+
+// SetAuthenticationReader installs a separate read pool before serving requests.
+// Writes and revocation continue to use the primary pool.
+func (g *Grants) SetAuthenticationReader(db *sql.DB) { g.authReader = db }
+
+func (g *Grants) authenticationReader() *sql.DB {
+	if g.authReader != nil {
+		return g.authReader
+	}
+	return g.db
 }
 
 // SetOnRevoked installs an optional non-blocking observer for grant revocations.
@@ -108,12 +122,28 @@ func (g *Grants) SetOnDeviceIssued(fn func(viewerID int64, surface string, devic
 	g.onDeviceIssued.Store(&fn)
 }
 
-// Generation changes when a credential is revoked.
+// Generation changes when a credential stops working, also when a renewal or a
+// change of the profile puts another one in its place.
 func (g *Grants) Generation() uint64 {
 	if g == nil {
 		return 0
 	}
 	return g.gen.Load()
+}
+
+// Revocations changes when somebody loses a sign-in. Pages that are kept for a
+// viewer hang on it. A sign-in that only renews its credentials, or changes the
+// profile, says nothing about what anybody may see.
+func (g *Grants) Revocations() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.revocations.Load()
+}
+
+func (g *Grants) noteRevocation() {
+	g.gen.Add(1)
+	g.revocations.Add(1)
 }
 
 func NewGrants(db *sql.DB, viewers ActiveViewer, ttl time.Duration, now func() time.Time, sealers ...config.FieldSealer) (*Grants, error) {
@@ -204,20 +234,20 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	if login || identityID != nil {
 		tx, err = g.db.BeginTx(ctx, nil)
 		if err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		defer tx.Rollback()
 		exec = tx
 	}
 	if identityID != nil {
 		if err := lockRefreshViewer(ctx, tx, viewerID); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		var current bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM identity_links i JOIN auth_users u ON u.id=i.viewer_id
 			WHERE i.id=? AND u.id=? AND ((u.origin='sign_in' AND i.provider LIKE 'plugin:%') OR
 				(u.origin<>'sign_in' AND i.provider NOT LIKE 'plugin:%')))`, *identityID, viewerID).Scan(&current); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		if !current {
 			return "", core.ErrUnauthorized
@@ -229,11 +259,11 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	}
 	result, err := exec.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires,xtream_username,xtream_password) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1 AND (?=0 OR is_owner=1) AND (origin<>'dlna_guest' OR ?='dlna')) ON CONFLICT(xtream_username) DO NOTHING`, hash, viewerID, identityID, surface, device.ID, device.Client, device.Product, device.Version, now, now, now+g.ttl.Milliseconds(), nullableXtreamUsername(xtreamUsername), sealedPassword, viewerID, ownerFlag, surface)
 	if err != nil {
-		return "", err
+		return "", notJudged(err)
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return "", err
+		return "", notJudged(err)
 	}
 	if n != 1 {
 		if xtreamUsername != "" {
@@ -243,12 +273,12 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	}
 	if login {
 		if err := recordLogin(ctx, tx, viewerID, now); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 	}
 	if fn := g.onDeviceIssued.Load(); fn != nil && *fn != nil && strings.TrimSpace(device.ID) != "" {
@@ -280,6 +310,9 @@ func (g *Grants) SignInWithGrant(ctx context.Context, surface, username, credent
 	}
 	var stored core.Device
 	err = g.db.QueryRowContext(ctx, `SELECT device_id,client,product,version FROM identity_grants WHERE hash=? AND surface=? AND revoked=0`, hash, surface).Scan(&stored.ID, &stored.Client, &stored.Product, &stored.Version)
+	if errors.Is(notJudged(err), ErrNotJudged) {
+		return "", notJudged(err)
+	}
 	if err != nil {
 		return "", core.ErrUnauthorized
 	}
@@ -303,7 +336,7 @@ func (g *Grants) SignInWithGrant(ctx context.Context, surface, username, credent
 		now := g.now().UnixMilli()
 		res, err := g.db.ExecContext(ctx, `UPDATE identity_grants SET device_id=?,client=?,product=?,version=?,last_used=?,expires=? WHERE hash=? AND surface=? AND revoked=0 AND expires>?`, deviceID, client, product, version, now, now+g.ttl.Milliseconds(), hash, surface, now)
 		if err != nil {
-			return "", err
+			return "", notJudged(err)
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return "", core.ErrUnauthorized
@@ -336,33 +369,31 @@ func (g *Grants) viewerMatchesUsername(ctx context.Context, viewer *core.Viewer,
 
 // Resolve rejects malformed, expired, revoked, inactive and cross-surface grants.
 // Owner API tokens resolve only through ResolveOwnerAPI, which checks scope.
+// The plain owner resolver grants full console authority. An explicitly
+// scoped owner credential must grant full access to use it.
 func (g *Grants) Resolve(ctx context.Context, surface, credential string) (*core.Viewer, error) {
 	if surface == SurfaceOwnerAPI {
 		return nil, core.ErrUnauthorized
 	}
-	return g.resolve(ctx, surface, credential)
+	return g.resolve(ctx, surface, credential, true)
 }
 
-func (g *Grants) resolve(ctx context.Context, surface, credential string) (*core.Viewer, error) {
+func (g *Grants) resolve(ctx context.Context, surface, credential string, requireFullOwner bool) (*core.Viewer, error) {
 	hash, ok := grantHash(credential)
 	if !ok || surface == "" || surface == SurfaceOwnerAPI {
 		return nil, core.ErrUnauthorized
 	}
 	now := g.now().UnixMilli()
-	var stored string
-	var id, lastUsed, expires int64
-	var owner int
-	// Expiry is checked in Go, not SQL: a queued sliding refresh that
-	// has not reached the writer already extends this grant (#648). Read
-	// the queue before the row: the drainer drops a touch only after its
-	// write commits, so a touch missing from the queue is in the row.
+	// Read queued bookkeeping first. A touch removed from the queue has
+	// already committed, so a fresh grant row will include it.
 	touch, pending := g.pendingTouch(grantTouchKey{hash: hash, surface: surface})
-	err := g.db.QueryRowContext(ctx, `SELECT g.hash,g.viewer_id,u.is_owner,g.last_used,g.expires FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.surface=? AND g.revoked=0 AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, hash, surface).Scan(&stored, &id, &owner, &lastUsed, &expires)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, core.ErrUnauthorized
-	}
+	row, err := g.readGrant(ctx, surface, hash)
 	if err != nil {
 		return nil, err
+	}
+	id, lastUsed, expires := row.viewerID, row.lastUsed, row.expires
+	if requireFullOwner && surface == "owner" && row.scopes != "" && !slices.Contains(ParseScopes(row.scopes), ScopeFull) {
+		return nil, core.ErrUnauthorized
 	}
 	if pending {
 		if touch.now > lastUsed {
@@ -375,7 +406,7 @@ func (g *Grants) resolve(ctx context.Context, surface, credential string) (*core
 	if expires <= now {
 		return nil, core.ErrUnauthorized
 	}
-	if subtle.ConstantTimeCompare([]byte(stored), []byte(hash)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(row.hash), []byte(hash)) != 1 {
 		return nil, core.ErrUnauthorized
 	}
 	viewer, err := g.viewers.ActiveUser(ctx, id)
@@ -385,7 +416,7 @@ func (g *Grants) resolve(ctx context.Context, surface, credential string) (*core
 	// Owner privileges follow the shared database even if a node's viewer
 	// cache has not yet received a role-change invalidation.
 	copyViewer := *viewer
-	copyViewer.IsOwner = owner == 1
+	copyViewer.IsOwner = row.owner == 1
 	viewer = &copyViewer
 	window := int64((30 * time.Second).Milliseconds())
 	if now-lastUsed >= window || expires < now+g.ttl.Milliseconds()-window {
@@ -509,7 +540,7 @@ func (g *Grants) revoke(ctx context.Context, viewerID int64, kind, reason, grant
 		return 0, err
 	}
 	if total > 0 {
-		g.gen.Add(1)
+		g.noteRevocation()
 		g.emitRevoked(viewerID, kind, reason)
 	}
 	return total, nil

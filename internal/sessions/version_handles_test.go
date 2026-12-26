@@ -25,13 +25,14 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 	}
 	events := NewEventBus(nil, active)
 	defer events.Close()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	offered := true
 	local := core.LocalKey(1)
 	// These release IDs have the same eight-hex handle prefix for this item
 	// and test key. Admission must reject the prefix when both are offered.
-	localOffers := []core.ReleaseVariant{{ID: "collision-80568"}}
+	localOffers := []core.ReleaseVariant{{ID: "collision-2173"}}
 	playback := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}
-	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Events: events, Playback: playback, Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Now: func() time.Time { return now }, Events: events, Playback: playback, Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: k}, nil
 	}, Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
 		if !offered {
@@ -91,6 +92,50 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(handle) {
 		t.Fatalf("version handle is not a canonical UUIDv4: %q", handle)
 	}
+	otherNode, err := NewBroker(b.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherNode.Close(ctx)
+	remote, err := NewVersionHandles(nil, otherNode, "jellyfin", testVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target, err := remote.Resolve(ctx, scope, handle); err != nil || target.Item != item || target.Release != "release-secret" {
+		t.Fatalf("cross-node version lookup: %+v %v", target, err)
+	}
+	vela, err := NewVersionHandles(nil, b, "vela", testVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteVela, err := NewVersionHandles(nil, otherNode, "vela", testVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	velaScope := scope
+	velaScope.Protocol = "vela"
+	longSelector := strings.Repeat("r", 512)
+	issued, err := vela.(frontend.ProjectedVersionHandles).IssueProjectedVersions(ctx, velaScope, item, []string{longSelector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	velaHandle := issued[longSelector]
+	if len(velaHandle) != frontend.MaxVersionHandleLength {
+		t.Fatalf("long selector produced %d bytes", len(velaHandle))
+	}
+	remoteLookup := remoteVela.(frontend.StoredVersionLookup)
+	if target, err := remoteLookup.LookupStoredVersion(ctx, velaScope, velaHandle); err != nil || target.Item != item || target.Release != longSelector {
+		t.Fatalf("cross-node full selector: %+v %v", target, err)
+	}
+	replacement := "A"
+	if velaHandle[len(versionTokenPrefix)] == 'A' {
+		replacement = "B"
+	}
+	tampered := velaHandle[:len(versionTokenPrefix)] + replacement + velaHandle[len(versionTokenPrefix)+1:]
+	if _, err := remoteLookup.LookupStoredVersion(ctx, velaScope, tampered); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("tampered token resolved: %v", err)
+	}
+
 	if playback.prepares != 0 {
 		t.Fatal("handle issuance resolved a release")
 	}
@@ -166,7 +211,7 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 	if _, _, err := resolver.ResolveListedPrefix(ctx, infuse, core.LocalKey(2), prefix); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("prefix crossed items: %v", err)
 	}
-	localOffers = append(localOffers, core.ReleaseVariant{ID: "collision-114937"})
+	localOffers = append(localOffers, core.ReleaseVariant{ID: "collision-72290"})
 	if _, _, err := resolver.ResolveListedPrefix(ctx, infuse, local, prefix); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("ambiguous prefix resolved: %v", err)
 	}

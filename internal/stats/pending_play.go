@@ -28,7 +28,7 @@ func (s *Service) pendingPlays() []playSnapshot {
 	writes := s.playObservations.PendingValues()
 	out := make([]playSnapshot, 0, len(writes))
 	for _, q := range writes {
-		if s.playStillPending(q) {
+		if (q.snapshot.cancellation == nil || !q.snapshot.cancellation.done.Load()) && s.playStillPending(q) {
 			out = append(out, q.snapshot)
 		}
 	}
@@ -44,12 +44,16 @@ func (r playSnapshot) historyPlay() Play {
 	row := Play{
 		ID: p.ID, UserID: p.UserID, Key: int64(p.Key), Username: p.Username, Title: p.TitleName,
 		Platform: p.Client.Platform, Device: cmp.Or(p.Client.DeviceName, p.Client.Device),
-		Decision: string(p.Decision), ClientProtocol: p.Client.Protocol, DeliveryKind: sessionDeliveryKind(p), Started: start.Unix(), Updated: r.at.Unix(),
+		Decision: string(p.Decision), ClientProtocol: p.Client.Protocol, DeliveryKind: sessionDeliveryKind(p), TranscodeNodeID: p.TranscodeNodeID, Started: start.Unix(), Updated: r.at.Unix(),
 		Bytes: p.BytesServed, DurationMS: p.Info.Duration.Milliseconds(), Completed: r.completed,
 		Failovers: p.Failovers, Error: r.problem, ReleaseID: r.releaseID, ReleaseName: r.measure.release,
-		QualityFallback: p.QualityFallback, Screen: p.Screen, ChannelID: r.channelID, ChannelName: r.channelName,
+		AudioEffects: p.AudioEffects, ReasonKind: r.measure.reasonKind, QualityFallback: p.QualityFallback, ChannelID: r.channelID, ChannelName: r.channelName,
 		ChannelNumber: r.channelNumber, LiveSourceName: r.liveSourceName,
 		LiveLoginLabel: r.liveLoginLabel, LiveLoginNumber: r.liveLoginNumber,
+	}
+	if r.sourceKind != nil {
+		row.SourceKind = *r.sourceKind
+		row.sourceKindKnown = true
 	}
 	if p.Client.ClientIP != "" {
 		row.IP = &p.Client.ClientIP
@@ -64,8 +68,7 @@ func (r playSnapshot) historyPlay() Play {
 	if m.ttffMS >= 0 && m.pictured != 0 {
 		row.StartMS = &m.ttffMS
 	}
-	row.FailedStart = m.startFailed != 0 && m.pictured == 0 ||
-		r.ended && m.played != 0 && r.channelID == "" && p.Origin != "Catch-up" && row.WatchedMS == 0 && !row.Completed
+	row.FailedStart = r.historyFailedStart()
 	outcome := p.AttemptOutcome
 	if outcome.IsZero() {
 		outcome = decodeAttemptOutcome(encodeAttemptOutcome(outcome, row.Error, m.pictured != 0 || row.Bytes > 0, r.ended))
@@ -74,10 +77,19 @@ func (r playSnapshot) historyPlay() Play {
 	return row
 }
 
-func pendingHistoryRows(pending []playSnapshot, since, until time.Time, user int64, needle string) []Play {
+func (r playSnapshot) historyFailedStart() bool {
+	m, p := r.measure, r.p
+	return (m.startFailed != 0 ||
+		m.pictured == 0 && r.ended && m.played != 0 && r.channelID == "" && p.Origin != "Catch-up" && r.watchedMS == 0 && !r.completed) &&
+		!(p.MediaDelivered() && strings.HasPrefix(string(p.Client.Protocol), "plugin:"))
+}
+
+func (s *Service) pendingHistoryRows(pending []playSnapshot, since, until time.Time, user int64, needle string) []Play {
 	rows := make([]Play, 0, len(pending))
 	for _, r := range pending {
 		row := r.historyPlay()
+		row.TranscodeNodeID = s.effectiveTranscodeNodeID(&r.p)
+		row.TranscodeNodeName = s.resolveNodeName(row.TranscodeNodeID)
 		if row.Started < since.Unix() || row.Started >= until.Unix() || user != 0 && user != row.UserID {
 			continue
 		}
@@ -125,6 +137,13 @@ func mergeHistory(rows, pending []Play, limit int) []Play {
 			row.Completed = row.Completed || old.Completed
 			row.ReleaseID = cmp.Or(row.ReleaseID, old.ReleaseID)
 			row.ReleaseName = cmp.Or(row.ReleaseName, old.ReleaseName)
+			if !row.sourceKindKnown {
+				row.SourceKind = old.SourceKind
+			}
+			if row.TranscodeNodeID == "" {
+				row.TranscodeNodeID = old.TranscodeNodeID
+				row.TranscodeNodeName = old.TranscodeNodeName
+			}
 			rows[i] = row
 			continue
 		}

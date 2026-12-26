@@ -1,8 +1,15 @@
 package plugins
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -85,5 +92,70 @@ func TestAddonConfigRoundTrip(t *testing.T) {
 	// An opaque (encrypted) segment is not mistaken for settings.
 	if _, ok := decodeSegment("D-mSYoc6t9wPXbV0sGnTXoeqtnYkqvz3l0dA"); ok {
 		t.Fatal("opaque segment decoded as settings")
+	}
+}
+
+func TestStremioManifestOnlyPreview(t *testing.T) {
+	m := newTestEnv(t).m
+	src := Source{
+		Kind: "url", URL: "https://addon.example/manifest.json", stremioOnly: true,
+		Manifest: []byte(`{"id":"fixture","version":"1.0.0","name":"Fixture","ether":{}}`),
+	}
+	var validation *ValidationError
+	if _, err := m.PreviewInstall(context.Background(), src); !errors.As(err, &validation) {
+		t.Fatalf("expected a manifest validation error, got %v", err)
+	}
+}
+
+func TestAddonConfigSaveKeepsPlainStremioRecord(t *testing.T) {
+	m := newTestEnv(t).m
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var name string
+		switch r.URL.EscapedPath() {
+		case "/lang=en/manifest.json":
+			name = "Original"
+		case "/lang=fr/manifest.json":
+			name = "Updated"
+		case "/lang=fr/catalog/movie/films%2Fsample.json":
+			if r.URL.Query().Get("mode") != "fixture" {
+				t.Error("sample lost add-on query")
+			}
+			fmt.Fprint(w, `{"metas":[]}`)
+			return
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintf(w, `{"id":"fixture","version":"1.0.0","name":%q,"resources":["catalog"],"types":["movie"],"catalogs":[{"type":"movie","id":"films/sample","name":"Films"}]}`, name)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	original := srv.URL + "/lang=en/manifest.json"
+	if _, err := m.InstallAddon(ctx, AddonInstall{Link: original}); err == nil || hits.Load() != 0 {
+		t.Fatalf("unapproved localhost install: hits=%d err=%v", hits.Load(), err)
+	}
+	rec, err := m.InstallAddon(ctx, AddonInstall{Link: original, LAN: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := hits.Load()
+	next := srv.URL + "/lang=fr/manifest.json?mode=fixture"
+	otherScheme := "https://" + strings.TrimPrefix(next, "http://")
+	if _, err := m.TestAddonConfig(ctx, rec.ID, AddonConfigChange{Link: otherScheme}); err == nil || hits.Load() != before {
+		t.Fatalf("cross-origin configuration: hits=%d err=%v", hits.Load()-before, err)
+	}
+	change := AddonConfigChange{Link: next}
+	result, err := m.TestAddonConfig(ctx, rec.ID, change)
+	if err != nil || !strings.Contains(result.Sample, "lists 0 titles") {
+		t.Fatalf("LAN sample = %q, err=%v", result.Sample, err)
+	}
+	saved, err := m.SaveAddonConfig(ctx, rec.ID, change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ID != rec.ID || saved.Name != "Updated" || !saved.Manifest.IsStremioOnly() {
+		t.Fatalf("unexpected saved record: %s %s", saved.ID, saved.Name)
 	}
 }

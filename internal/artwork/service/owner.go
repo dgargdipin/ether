@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -14,11 +15,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 	_ "golang.org/x/image/webp"
 )
 
@@ -30,15 +34,23 @@ func (a Source) ownerPath(key core.RatingKey, kind string) string {
 	return filepath.Join(a.OwnerDir, key.String()+"-"+kind)
 }
 func (a Source) ownerImage(ctx context.Context, key core.RatingKey, kind string) ([]byte, string) {
-	p := a.selectedOwnerPath(ctx, key, kind)
+	path := a.selectedOwnerPath(ctx, key, kind)
+	stamp := ownerFileStamp(path)
+	if stamp != "" && path != a.ownerPath(key, kind) {
+		stamp += "\x00" + path
+	}
+	return nil, stamp
+}
+
+func ownerFileStamp(p string) string {
 	if p == "" {
-		return nil, ""
+		return ""
 	}
 	info, err := os.Stat(p)
-	if err != nil || info.Size() > MaxImageBytes {
-		return nil, ""
+	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxImageBytes {
+		return ""
 	}
-	return nil, fmt.Sprintf("owner:%d:%d", info.ModTime().UnixNano(), info.Size())
+	return fmt.Sprintf("owner:%d:%d", info.ModTime().UnixNano(), info.Size())
 }
 func (a Source) Upload(ctx context.Context, req frontend.ArtworkRequest, kind string, data []byte, ct string) error {
 	return a.upload(ctx, req, kind, data, ct, false)
@@ -60,11 +72,29 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 	if !manualArtworkKind(kind) {
 		return core.ErrNotAvailable
 	}
+
+	if artworkCollectionKey(req.Item) {
+		if initial || kind == frontend.ImageStill || a.ManualArtworkDB == nil || !validArtworkUpload(data, ct) {
+			return core.ErrUnsupported
+		}
+		if _, err := a.collection(ctx, req); err != nil {
+			return err
+		}
+		return a.uploadSharedArtwork(ctx, req.Item, kind, ownerArtworkRow{data, ct, a.ownerUploadStamp(data)}, false)
+	}
 	var (
 		t   *core.Title
 		err error
 	)
-	if a.isPersonalKey(req.Item) {
+	if req.Item.IsPluginKey() {
+		if a.PluginItem == nil {
+			return core.ErrNotFound
+		}
+		t, _, err = a.PluginItem(ctx, req.Viewer, req.Device, req.Item)
+		if err != nil || t == nil || t.Key != req.Item {
+			return core.ErrNotFound
+		}
+	} else if a.isPersonalKey(req.Item) {
 		t, err = a.PersonalItem(ctx, req.Viewer, req.Device, req.Item)
 		if err != nil || t == nil {
 			return core.ErrNotFound
@@ -81,59 +111,9 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 	if !validArtworkUpload(data, ct) {
 		return core.ErrNotAvailable
 	}
-	if (t.ManualType != "" || kind == frontend.ImageStill && t.Type == core.TypeEpisode) && a.ManualArtworkDB != nil {
-		tx, err := a.ManualArtworkDB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		bits := map[string]int{frontend.ImagePoster: core.ManualPoster, frontend.ImageBackdrop: core.ManualBackdrop, frontend.ImageLogo: core.ManualLogo, frontend.ImageStill: core.ManualStill}
-		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET manual_artwork=manual_artwork | ? WHERE key=? AND (manual_type<>'' OR type='episode' AND ?='still')`, bits[kind], req.Item, kind)
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return core.ErrNotFound
-		}
-		stamp := fmt.Sprintf("owner:%x", sha256.Sum256(data))
-		if initial {
-			var overridden bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=? AND field='stillImage')`, req.Item).Scan(&overridden); err != nil {
-				return err
-			}
-			if overridden {
-				return nil
-			}
-			res, err := tx.ExecContext(ctx, `INSERT INTO catalog_manual_artwork(key,kind,data,content_type,stamp)
- VALUES(?,'still-source',?,?,?) ON CONFLICT DO NOTHING`, req.Item, data, ct, stamp)
-			if err != nil {
-				return err
-			}
-			n, err := res.RowsAffected()
-			if err != nil || n == 0 {
-				return err
-			}
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO catalog_manual_artwork(key,kind,data,content_type,stamp)
-		VALUES(?,?,?,?,?)
-		ON CONFLICT(key,kind) DO UPDATE SET data=excluded.data,content_type=excluded.content_type,stamp=excluded.stamp`,
-			req.Item, kind, data, ct, stamp)
-		if err != nil {
-			return err
-		}
-		if kind == frontend.ImageStill && !initial {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value)
- VALUES(?,'stillImage','','') ON CONFLICT DO NOTHING`, req.Item); err != nil {
-				return err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		if a.ManualArtworkChanged != nil {
-			a.ManualArtworkChanged()
-		}
-		return nil
+	if (req.Item.IsTitleKey() || t.Type == core.TypeSeason || t.Type == core.TypeEpisode) &&
+		!req.Item.IsPluginKey() && !a.isPersonalKey(req.Item) && a.ManualArtworkDB != nil {
+		return a.uploadSharedArtwork(ctx, req.Item, kind, ownerArtworkRow{data, ct, a.ownerUploadStamp(data)}, initial)
 	}
 	if kind == frontend.ImageLogo {
 		return core.ErrNotAvailable
@@ -157,7 +137,11 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), p)
+	if err := os.Rename(f.Name(), p); err != nil {
+		return err
+	}
+	ownerFolder(a.OwnerDir).add(filepath.Base(p))
+	return nil
 }
 
 func validArtworkUpload(data []byte, ct string) bool {
@@ -179,6 +163,10 @@ func (a Source) checkArtworkUploader(req frontend.ArtworkRequest, kind string) e
 		return core.ErrUnauthorized
 	}
 	return nil
+}
+
+func (a Source) ownerUploadStamp(data []byte) string {
+	return "owner:" + strconv.FormatInt(a.now().Unix(), 10) + ":" + artworkDigest(data)
 }
 
 func requestContentType(r *http.Request) (string, bool) {
@@ -283,6 +271,13 @@ func (a Source) OwnerArtwork(ctx context.Context, req frontend.ArtworkRequest, k
 		}
 		return a.ReadPlaylistPoster(ctx, req, "")
 	}
+	if artworkCollectionKey(req.Item) {
+		collection, err := a.collection(ctx, req)
+		if err != nil {
+			return nil, "", err
+		}
+		return a.ReadTitleOwnerArtwork(ctx, &core.Title{Key: req.Item, Title: collection.Title}, kind)
+	}
 	var t *core.Title
 	var err error
 	personal := a.isPersonalKey(req.Item)
@@ -299,26 +294,37 @@ func (a Source) OwnerArtwork(ctx context.Context, req frontend.ArtworkRequest, k
 			return nil, "", core.ErrNotFound
 		}
 	}
-	if err != nil || t == nil || t.Key != req.Item || (!personal && !t.IsReleased(a.now())) {
+	if err != nil || t == nil || t.Key != req.Item || (!personal && !t.IsReleased(a.now()) && !frontend.LocalMovieArtworkAllowed(ctx, req.Viewer, req.Item) &&
+		!a.undatedOwnerSeason(ctx, t)) {
 		return nil, "", core.ErrNotFound
 	}
-	if !manualArtworkKind(kind) {
+	return a.ReadTitleOwnerArtwork(ctx, t, kind)
+}
+
+// ReadTitleOwnerArtwork reads owner art for a title the caller has authorized.
+func (a Source) ReadTitleOwnerArtwork(ctx context.Context, t *core.Title, kind string) ([]byte, string, error) {
+	if !manualArtworkKind(kind) || t == nil {
 		return nil, "", core.ErrNotFound
 	}
-	if t.ManualArtwork != 0 && a.ManualArtworkDB != nil && (a.OwnerEnabled == nil || a.OwnerEnabled()) {
+	ctx = frontend.WithArtworkTitle(ctx, t)
+	if (t.ManualArtwork != 0 || artworkCollectionKey(t.Key)) && a.ManualArtworkDB != nil && (a.OwnerEnabled == nil || a.OwnerEnabled()) {
 		var data []byte
 		var ct string
-		err := a.ManualArtworkDB.QueryRowContext(ctx, `SELECT data,content_type FROM catalog_manual_artwork WHERE key=? AND kind=?`, req.Item, kind).Scan(&data, &ct)
+		err := a.ManualArtworkDB.QueryRowContext(ctx, `SELECT data,content_type FROM catalog_manual_artwork WHERE key=? AND kind=?`, ownerStorageKey(t.Key), kind).Scan(&data, &ct)
 		if err == nil {
 			return data, ct, nil
 		}
 	}
-	p := a.selectedOwnerPath(ctx, req.Item, kind)
+	return a.readOwnerPath(t.Key, kind, a.selectedOwnerPath(ctx, t.Key, kind))
+}
+
+func (a Source) readOwnerPath(key core.RatingKey, kind, p string) ([]byte, string, error) {
 	if p == "" {
 		return nil, "", core.ErrNotFound
 	}
 	var f *os.File
-	if p != a.ownerPath(req.Item, kind) && a.AssetFolder != nil {
+	var err error
+	if p != a.ownerPath(key, kind) && a.AssetFolder != nil {
 		folder := a.AssetFolder()
 		root, e := os.OpenRoot(folder)
 		if e != nil {
@@ -329,9 +335,9 @@ func (a Source) OwnerArtwork(ctx context.Context, req frontend.ArtworkRequest, k
 		if e != nil {
 			return nil, "", e
 		}
-		f, err = root.Open(relative)
+		f, err = encguard.KeepOpen(root.Open(relative))
 	} else {
-		f, err = os.Open(p)
+		f, err = encguard.KeepOpen(os.Open(p))
 	}
 	if err != nil {
 		return nil, "", err
@@ -354,42 +360,109 @@ func (a Source) selectedOwnerPath(ctx context.Context, key core.RatingKey, kind 
 		return ""
 	}
 	p := a.ownerPath(key, kind)
-	if p != "" {
+	if p != "" && ownerFolder(a.OwnerDir).mayExist(a.OwnerDir, filepath.Base(p)) {
 		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 			return p
 		}
 	}
-	if kind == frontend.ImagePoster && a.Assets != nil && a.AssetFolder != nil && key.IsTitleKey() {
-		if t, err := a.title(ctx, key); err == nil {
-			return a.Assets.Path(a.AssetFolder(), t)
+	if a.Assets == nil || a.AssetFolder == nil || !manualArtworkKind(kind) {
+		return ""
+	}
+	folder := a.AssetFolder()
+	if folder == "" {
+		return ""
+	}
+	if c, ok := frontend.ArtworkCollection(ctx, key); ok {
+		return a.Assets.PathFor(ctx, folder, &core.Title{Key: c.Key, Title: c.Title}, nil, kind)
+	}
+	if !key.IsTitleKey() && key.Kind() != core.KindSeason && key.Kind() != core.KindEpisode && !artworkCollectionKey(key) {
+		return ""
+	}
+	t, err := a.title(ctx, key)
+	if err != nil || t == nil {
+		return ""
+	}
+	var parent *core.Title
+	if t.Type == core.TypeSeason || t.Type == core.TypeEpisode {
+		showKey := t.ShowKey
+		if showKey == 0 {
+			showKey = t.Key.Parent()
+			if t.Type == core.TypeEpisode {
+				showKey = showKey.Parent()
+			}
+		}
+		if showKey != 0 {
+			parent, _ = a.title(ctx, showKey)
 		}
 	}
-	return ""
+	return a.Assets.PathFor(ctx, folder, t, parent, kind)
 }
 
 // OwnerArtworkVersion uses file metadata, never reading image bytes on a list.
 func (a Source) OwnerArtworkVersion(t *core.Title, kind string) string {
+	return a.OwnerArtworkVersionContext(context.Background(), t, kind)
+}
+
+func (a Source) OwnerArtworkVersionContext(ctx context.Context, t *core.Title, kind string) string {
 	if t == nil {
 		return ""
 	}
-	ctx := frontend.WithArtworkTitle(context.Background(), t)
+	ctx = frontend.WithArtworkTitle(ctx, t)
 	stamp := ""
-	if t.ManualArtwork != 0 {
-		stamp = a.manualArtworkStamp(ctx, t.Key, kind)
+	if t.ManualArtwork&artworkBit(kind) != 0 {
+		stamp = a.manualArtworkRevision(ctx, t.Key, kind).renderVersion()
 	}
 	if stamp == "" {
 		_, stamp = a.ownerImage(ctx, t.Key, kind)
-		if stamp == "" {
-			return ""
-		}
+	}
+	return opaqueOwnerArtworkVersion(stamp)
+}
+
+func opaqueOwnerArtworkVersion(stamp string) string {
+	if stamp == "" {
+		return ""
 	}
 	sum := sha256.Sum256([]byte(stamp))
-	return fmt.Sprintf("%x", sum[:8])
+	return fmt.Sprintf("%x", sum[:16])
 }
 
 // OwnerStatus only runs when an owner opens the integration. Work is bounded;
 // it never walks the catalog or reads image bytes.
 func (a Source) OwnerStatus() (count int, last time.Time, limited bool, err error) {
+	count, last, limited, err = a.OwnerLocalStatus()
+	if err != nil {
+		return
+	}
+	if a.ManualArtworkDB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		rows, queryErr := a.ManualArtworkDB.QueryContext(ctx, `SELECT stamp FROM catalog_manual_artwork
+			WHERE kind='poster' AND stamp LIKE 'owner:%' LIMIT 10001`)
+		if queryErr != nil {
+			return 0, time.Time{}, false, queryErr
+		}
+		for rows.Next() {
+			var stamp string
+			if err := rows.Scan(&stamp); err != nil {
+				rows.Close()
+				return count, last, limited, err
+			}
+			count++
+			sec, _, _ := strings.Cut(strings.TrimPrefix(stamp, "owner:"), ":")
+			if seconds, err := strconv.ParseInt(sec, 10, 64); err == nil && seconds > last.Unix() {
+				last = time.Unix(seconds, 0)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return count, last, limited, err
+		}
+		limited = limited || count > 10000
+	}
+	return
+}
+
+func (a Source) OwnerLocalStatus() (count int, last time.Time, limited bool, err error) {
 	if a.OwnerDir == "" {
 		return
 	}
@@ -405,7 +478,7 @@ func (a Source) OwnerStatus() (count int, last time.Time, limited bool, err erro
 	if err == io.EOF {
 		err = nil
 	}
-	limited = len(entries) > 10000
+	limited = limited || len(entries) > 10000
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), "-"+frontend.ImagePoster) {
 			continue
@@ -422,9 +495,16 @@ func (a Source) OwnerStatus() (count int, last time.Time, limited bool, err erro
 	return
 }
 
-// ClearOwner removes only upload filenames in the private owner directory.
-// A bounded batch keeps this administrative request from monopolizing I/O.
+// ClearOwner removes uploaded posters and backgrounds in bounded batches.
 func (a Source) ClearOwner() (bool, error) {
+	if a.ManualArtworkDB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		more, err := a.clearSharedOwnerUploads(ctx)
+		if more || err != nil {
+			return more, err
+		}
+	}
 	if a.OwnerDir == "" {
 		return false, nil
 	}
@@ -448,6 +528,7 @@ func (a Source) ClearOwner() (bool, error) {
 		if err := os.Remove(filepath.Join(a.OwnerDir, entry.Name())); err != nil && !os.IsNotExist(err) {
 			return false, err
 		}
+		ownerFolder(a.OwnerDir).remove(entry.Name())
 		removed++
 	}
 	return len(entries) == 256 && removed > 0, nil
@@ -457,17 +538,117 @@ func manualArtworkKind(kind string) bool {
 	return kind == frontend.ImagePoster || kind == frontend.ImageBackdrop || kind == frontend.ImageLogo || kind == frontend.ImageStill
 }
 
+type manualArtworkPageKey struct{}
+
+type ownerArtworkRevision struct {
+	stamp  string
+	titled bool
+	skip   bool
+}
+
+func (r ownerArtworkRevision) renderVersion() string {
+	if r.titled && r.skip {
+		return r.stamp + "\x00skip-title-layers"
+	}
+	return r.stamp
+}
+
+func (a Source) ownerArtworkRevisions() string {
+	titled := `COALESCE(json_extract(asset.payload,'$.Source.art.language'),'')<>'xx'`
+	skip := `json_extract(app.payload,'$.SkipTitleOverlays')=1`
+	if store.DialectOf(a.ManualArtworkDB) == store.Postgres {
+		titled = `COALESCE(CAST(asset.payload AS JSON)->'Source'->'art'->>'language','')<>'xx'`
+		skip = `CAST(app.payload AS JSON)->>'SkipTitleOverlays'='true'`
+	}
+	return `SELECT current.key,current.kind,current.stamp,
+		CASE WHEN asset.asset IS NOT NULL AND ` + titled + ` THEN 1 ELSE 0 END,
+		CASE WHEN ` + skip + ` THEN 1 ELSE 0 END
+		FROM catalog_manual_artwork current
+		LEFT JOIN artwork_mediux_asset asset ON current.stamp LIKE 'mediux:%' AND
+			asset.target=current.key AND asset.kind=current.kind AND asset.applied=current.stamp AND asset.reverted=0
+		LEFT JOIN artwork_mediux_application app ON app.id=asset.application`
+}
+
+func (a Source) WithOwnerCollectionArtworkPage(ctx context.Context, keys []core.RatingKey) context.Context {
+	return a.withOwnerArtworkKeys(ctx, keys)
+}
+
+func (a Source) WithOwnerArtworkPage(ctx context.Context, titles []core.Title) context.Context {
+	keys := make([]core.RatingKey, 0, len(titles))
+	for _, title := range titles {
+		if title.ManualArtwork != 0 {
+			keys = append(keys, title.Key)
+		}
+	}
+	return a.withOwnerArtworkKeys(ctx, keys)
+}
+
+func (a Source) withOwnerArtworkKeys(ctx context.Context, keys []core.RatingKey) context.Context {
+	if a.ManualArtworkDB == nil || a.OwnerEnabled != nil && !a.OwnerEnabled() {
+		return ctx
+	}
+	stamps := make(map[core.RatingKey]map[string]ownerArtworkRevision)
+	for _, key := range keys {
+		stamps[ownerStorageKey(key)] = make(map[string]ownerArtworkRevision)
+	}
+	if len(stamps) == 0 {
+		return ctx
+	}
+	normalized := make([]core.RatingKey, 0, len(stamps))
+	for key := range stamps {
+		normalized = append(normalized, key)
+	}
+	encoded, err := json.Marshal(normalized)
+	if err != nil {
+		return ctx
+	}
+	base := a.ownerArtworkRevisions()
+	query := base + ` WHERE current.key IN (SELECT value FROM json_each(?))`
+	if store.DialectOf(a.ManualArtworkDB) == store.Postgres {
+		query = base + ` WHERE current.key IN (SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON)))`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, a.ManualArtworkDB), query, string(encoded))
+	if err != nil {
+		return ctx
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var kind, stamp string
+		var titled, skip int
+		if err := rows.Scan(&key, &kind, &stamp, &titled, &skip); err != nil {
+			return ctx
+		}
+		stamps[key][kind] = ownerArtworkRevision{stamp, titled != 0, skip != 0}
+	}
+	if rows.Err() != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, manualArtworkPageKey{}, stamps)
+}
+
 func (a Source) manualArtworkStamp(ctx context.Context, key core.RatingKey, kind string) string {
+	return a.manualArtworkRevision(ctx, key, kind).stamp
+}
+
+func (a Source) manualArtworkRevision(ctx context.Context, key core.RatingKey, kind string) ownerArtworkRevision {
 	if a.ManualArtworkDB == nil || !manualArtworkKind(kind) || a.OwnerEnabled != nil && !a.OwnerEnabled() {
-		return ""
+		return ownerArtworkRevision{}
+	}
+	key = ownerStorageKey(key)
+	page, _ := ctx.Value(manualArtworkPageKey{}).(map[core.RatingKey]map[string]ownerArtworkRevision)
+	if stamps, ok := page[key]; ok {
+		return stamps[kind]
 	}
 	var stamp string
-	_ = a.ManualArtworkDB.QueryRowContext(ctx, `SELECT stamp FROM catalog_manual_artwork WHERE key=? AND kind=?`, key, kind).Scan(&stamp)
-	return stamp
+	var titled, skip int
+	_ = a.ManualArtworkDB.QueryRowContext(ctx, a.ownerArtworkRevisions()+` WHERE current.key=? AND current.kind=?`,
+		key, kind).Scan(&key, &kind, &stamp, &titled, &skip)
+	return ownerArtworkRevision{stamp, titled != 0, skip != 0}
 }
 
 func (a Source) UploadManualArtwork(w http.ResponseWriter, r *http.Request, viewer *core.Viewer, key core.RatingKey, kind string) error {
-	if r.URL.Query().Get("url") == "" {
+	if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); r.URL.Query().Get("url") == "" && mediaType != "multipart/form-data" {
 		// The console posts a bounded binary body and lets the image service
 		// identify and validate the actual file format.
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxImageBytes))

@@ -168,7 +168,8 @@ func (s *Service) setAvailability(ctx context.Context, key int64, available bool
 	if backgroundNextEpisode(ctx) {
 		return // a preparation sample carries no foreground availability verdict
 	}
-	if route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting); !available && route != nil && !route.only && !route.fallback {
+	if route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting); !available && route != nil &&
+		(!route.only && !route.fallback || route.qualityFallback != nil) {
 		return
 	}
 	now := s.now()

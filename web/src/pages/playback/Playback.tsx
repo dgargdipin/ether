@@ -3,12 +3,14 @@ import { useMemo } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ConfigSection } from "../../components/ConfigSection";
-import { DomainPage, SubtabNav, useRouteTab } from "../../components/layout";
+import { DomainPage, useRouteTab } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import { localized, t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { DeviceCapabilities } from "./Devices";
 import {
   HardwareStatus,
+  automaticEncoderLimitText,
   canUseRtxVideo,
   canUseVaapi,
   useHardwareStatus,
@@ -80,6 +82,7 @@ export default function Playback() {
   const hwData = hw.data ?? (dashboard?.sections?.hwaccel as Hardware | undefined) ?? null;
   const showVaapi = canUseVaapi(hwData);
   const showRtx = canUseRtxVideo(hwData);
+  const automaticLimitLabel = automaticEncoderLimitText(hwData);
   const transcodeGroups = useMemo(
     () =>
       S.TRANSCODE.filter((g) => g.id !== "enhance" || (videoEncode && showRtx)).map((g) => {
@@ -93,11 +96,18 @@ export default function Playback() {
             more: g.more?.filter((field) => !VIDEO_TRANSCODING_OFF_DISABLED.has(field.key)),
           };
         }
-        return showVaapi
-          ? g
-          : { ...g, more: g.more?.filter((field) => field.key !== "vaapiDevice") };
+        return {
+          ...g,
+          more: g.more
+            ?.filter((field) => showVaapi || field.key !== "vaapiDevice")
+            .map((field) =>
+              field.key === "maxTranscodes" && field.kind === "number"
+                ? { ...field, automaticLabel: automaticLimitLabel }
+                : field,
+            ),
+        };
       }),
-    [locale, showRtx, showVaapi, videoEncode],
+    [automaticLimitLabel, locale, showRtx, showVaapi, videoEncode],
   );
   return (
     <DomainPage title={t("Playback")} base="/playback" tabs={TABS} active={tab}>
@@ -162,7 +172,7 @@ export default function Playback() {
       ) : null}
       {tab === "devices" ? <DeviceCapabilities /> : null}
       {tab === "prerolls" ? (
-        <SubtabNav
+        <PageSections
           ariaLabel={t("Pre-rolls")}
           active={prerollsPart}
           onSelect={(key) =>
@@ -200,7 +210,7 @@ export default function Playback() {
         label={t("Extras")}
       />
       {tab === "subtitles" ? (
-        <SubtabNav
+        <PageSections
           ariaLabel={t("Subtitles sections")}
           active={subtitlesPart}
           onSelect={(key) =>

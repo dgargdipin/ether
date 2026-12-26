@@ -2,21 +2,546 @@ package stats
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestPlexDecisionTimelineLogsUseDeliveryAccounting(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	svc := New(db, Options{})
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+	sink := NewSessionLogSink()
+	svc.AttachLogSink(sink)
+	var out bytes.Buffer
+	logger := slog.New(sink.Wrap(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	var logs core.PlexDecisionLogs
+	decision, decisionStats := store.WithQueryStats(core.WithPlexDecision(ctx, false))
+	decision = core.WithPlexDecisionLogs(decision, &logs)
+	logger.DebugContext(decision, "candidate checked", "session", "encoder")
+	logger.WarnContext(decision, "candidate skipped", "session", "encoder")
+	head := core.WithPlexDecision(ctx, true)
+	logger.WarnContext(head, "HEAD probe warning", "session", "encoder")
+	if !strings.Contains(out.String(), "candidate skipped") || !strings.Contains(out.String(), "HEAD probe warning") {
+		t.Fatal("negotiation diagnostics did not reach the server log")
+	}
+
+	countRows := func() (total, bound int) {
+		t.Helper()
+		if err := svc.FlushTimeline(ctx); err != nil {
+			t.Fatal(err)
+		}
+		err := db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN play_id = 'source' THEN 1 END)
+			FROM stats_play_timeline`).Scan(&total, &bound)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return total, bound
+	}
+	if rows, _ := countRows(); rows != 0 {
+		t.Fatalf("negotiation wrote %d timeline rows", rows)
+	}
+
+	delivery, deliveryStats := store.WithQueryStats(ctx)
+	logs.Publish(delivery, "source")
+	logs.Publish(delivery, "source")
+	if rows, bound := countRows(); rows != 2 || bound != 2 {
+		t.Fatalf("delivery stored %d rows, %d for the bound source, want 2 and 2", rows, bound)
+	}
+	if decisionStats.Writes() != 0 || deliveryStats.Writes() != 2 {
+		t.Fatalf("decision wrote %d and delivery wrote %d, want 0 and 2", decisionStats.Writes(), deliveryStats.Writes())
+	}
+}
+
+func TestPlaybackFailurePublisherOwnsTimelineRekey(t *testing.T) {
+	for _, protocol := range []core.Protocol{"emby", "jellyfin"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			ctx := t.Context()
+			db := store.OpenTest(t)
+			now := time.Date(2026, 12, 20, 20, 0, 0, 0, time.UTC)
+			svc := New(db, Options{Now: func() time.Time { return now }})
+			t.Cleanup(func() { _ = svc.Close(context.Background()) })
+			sink := NewSessionLogSink()
+			svc.AttachLogSink(sink)
+
+			started := now.Add(-time.Second)
+			caps := core.ClientCaps{Protocol: protocol, ClientID: "player"}
+			play := &core.PlaySession{
+				ID: "failed-source", UserID: 7, Key: core.MovieKey(42), ClientID: caps.ClientID, Client: caps,
+				StartedAt: started,
+				Experience: &core.PlayExperience{
+					Requested: true, RequestedAt: started, StartTime: -1, StartFailure: core.ErrNotAvailable.Error(),
+				},
+			}
+			if err := svc.Record(ctx, play, true, core.ErrNotAvailable.Error()); err != nil {
+				t.Fatal(err)
+			}
+
+			bus := events.NewBus(events.BusOptions{Now: func() time.Time { return now }})
+			defer bus.Close()
+			sub := bus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventPlaybackSessionFailed}})
+			origin := "http " + string(protocol)
+			requestCtx, cancelRequest := context.WithCancel(perftrace.WithOrigin(ctx, origin))
+			defer cancelRequest()
+			requestCtx, requestStats := store.WithQueryStats(requestCtx)
+			bus.PublishPlaybackAttemptFailure(requestCtx, "plan", &core.User{ID: play.UserID}, play.Key, nil, caps,
+				core.ErrNotAvailable, core.ErrNotAvailable.Error(), started)
+			cancelRequest()
+			var ev events.Envelope
+			select {
+			case ev = <-sub.C():
+			default:
+				t.Fatal("playback attempt failure was not delivered")
+			}
+			if got := perftrace.Origin(ev.CarryPlaybackQueryStats(ctx)); got != origin {
+				t.Fatalf("published origin = %q, want %q", got, origin)
+			}
+
+			// The refusal has a queued entry of its own when Activity learns
+			// that the failure belongs to the already recorded session.
+			alias := refusalRowPrefix + cmp.Or(ev.Meta.PlaybackAttemptID, ev.ID)
+			logCtx, logStats := store.WithQueryStats(ctx)
+			logger := slog.New(sink.Wrap(slog.NewTextHandler(io.Discard, nil)))
+			logger.InfoContext(logCtx, "Source failed", "session", alias)
+
+			observerCtx, observerStats := store.WithQueryStats(ctx)
+			svc.ObservePlaybackFailure(observerCtx, ev)
+			if err := svc.FlushTimeline(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			count := func(stats *store.QueryStats, prefix string) int64 {
+				var n int64
+				for _, stmt := range stats.Statements() {
+					if strings.HasPrefix(stmt.SQL, prefix) && strings.Contains(stmt.SQL, "stats_play_timeline") {
+						n += stmt.Count
+					}
+				}
+				return n
+			}
+			if reads, inserts := count(requestStats, "SELECT at_ms"), count(requestStats, "INSERT"); reads != 1 || inserts != 1 {
+				t.Errorf("publisher rekey reads = %d, inserts = %d, want 1 each", reads, inserts)
+			}
+			if inserts := count(logStats, "INSERT"); inserts != 1 {
+				t.Errorf("original log inserts = %d, want 1", inserts)
+			}
+			if reads := count(observerStats, "SELECT at_ms"); reads != 0 {
+				t.Errorf("observer rekey reads = %d, want 0", reads)
+			}
+			var playID string
+			if err := db.QueryRowContext(ctx, `SELECT play_id FROM stats_play_timeline WHERE message=?`, "Source failed").Scan(&playID); err != nil || playID != play.ID {
+				t.Fatalf("rekeyed timeline play = %q, err = %v, want %q", playID, err, play.ID)
+			}
+		})
+	}
+}
+
+func TestTimelineKeepsCallerAccountingThroughCoalescing(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Date(2026, 11, 18, 1, 0, 0, 0, time.UTC)
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	defer svc.Close(ctx)
+
+	sink := NewSessionLogSink()
+	svc.AttachLogSink(sink)
+	logger := slog.New(sink.Wrap(slog.NewTextHandler(io.Discard, nil)))
+	first := core.PlaySession{ID: "first", UserID: 9, ClientID: "shield", Key: 3003, StartedAt: now.Add(-2 * time.Second), BytesServed: 2 << 20}
+	if err := svc.Record(ctx, &first, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.ID, second.StartedAt = "second", now
+
+	eventCtx, cancelEvent := context.WithCancel(ctx)
+	eventCtx, eventStats := store.WithQueryStats(eventCtx)
+	cancelEvent()
+	svc.ObserveTimeline(playback.TimelineEvent{
+		Context: eventCtx, SessionID: second.ID, Kind: "quality", Message: "Switched quality",
+	})
+	debugCtx, cancelDebug := context.WithCancel(ctx)
+	debugCtx, debugStats := store.WithQueryStats(debugCtx)
+	logger.With("session", second.ID).DebugContext(debugCtx, "Opened replacement source")
+	cancelDebug()
+
+	// A failing destination promotes the replacement's buffered debug record
+	// during aliasing. Its insert still belongs to the original logger.
+	warnCtx, warnStats := store.WithQueryStats(ctx)
+	logger.WarnContext(warnCtx, "Source stalled", "session", first.ID)
+	aliasCtx, cancelAlias := context.WithCancel(ctx)
+	aliasCtx, aliasStats := store.WithQueryStats(aliasCtx)
+	err = svc.Record(aliasCtx, &second, true, "")
+	cancelAlias()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	flushCtx, flushStats := store.WithQueryStats(ctx)
+	if err := svc.FlushTimeline(flushCtx); err != nil {
+		t.Fatal(err)
+	}
+	count := func(stats *store.QueryStats, prefix string) int64 {
+		var n int64
+		for _, stmt := range stats.Statements() {
+			if strings.HasPrefix(stmt.SQL, prefix) && strings.Contains(stmt.SQL, "stats_play_timeline") {
+				n += stmt.Count
+			}
+		}
+		return n
+	}
+	for _, caller := range []struct {
+		name  string
+		stats *store.QueryStats
+	}{
+		{"event", eventStats}, {"buffered debug", debugStats}, {"warning", warnStats}, {"alias", aliasStats},
+	} {
+		if n := count(caller.stats, "INSERT INTO"); n != 1 {
+			t.Errorf("%s: timeline inserts = %d, want 1", caller.name, n)
+		}
+	}
+	if n := count(eventStats, "SELECT CAST(COALESCE(MAX(seq)"); n != 1 {
+		t.Errorf("event: timeline sequence reads = %d, want 1", n)
+	}
+	if reads, deletes := count(aliasStats, "SELECT at_ms"), count(aliasStats, "DELETE FROM"); reads != 1 || deletes != 1 {
+		t.Errorf("alias: timeline rekey reads = %d, deletes = %d, want 1 each", reads, deletes)
+	}
+	if n := flushStats.Queries(); n != 0 {
+		t.Errorf("flush: queries = %d, want 0", n)
+	}
+	var canonical, orphaned int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM stats_play_timeline WHERE play_id=?`, first.ID).Scan(&canonical); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM stats_play_timeline WHERE play_id=?`, second.ID).Scan(&orphaned); err != nil {
+		t.Fatal(err)
+	}
+	if canonical != 3 || orphaned != 0 {
+		t.Fatalf("timeline rows after coalescing = %d canonical, %d orphaned, want 3 and 0", canonical, orphaned)
+	}
+}
+
+func TestTimelineAliasBeforeFirstWrite(t *testing.T) {
+	for _, scenario := range []string{"pending source", "destination sequence conflict", "committed source", "destination rejects write"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			db := store.OpenTest(t)
+			if store.DialectOf(db) != store.SQLite {
+				t.Skip("direct persistence at alias time uses SQLite transaction isolation")
+			}
+			svc := &Service{db: db}
+			seedTimelineRekeyRows(t, db, "into", 1, 2, 1000)
+			destination := readTimelineRekeyRows(t, db, "into")
+			if scenario == "committed source" {
+				seedTimelineRekeyRows(t, db, "from", 1, 1, 2000)
+			}
+			source := readTimelineRekeyRows(t, db, "from")
+			if scenario == "destination rejects write" {
+				if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_timeline_destination BEFORE INSERT ON stats_play_timeline
+					WHEN NEW.play_id='into' AND NEW.message='entry 3' BEGIN SELECT RAISE(ABORT, 'rejected'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			request, cancel := context.WithCancel(perftrace.WithOrigin(ctx, "http plex"))
+			request, requestStats := store.WithQueryStats(request)
+			alias := timelineCmd{aliasFrom: "from", aliasInto: "into", aliasAttribution: captureTimelineAttribution(request)}
+			var batch []TimelineWrite
+			for i := int64(1); i <= 5; i++ {
+				entry := TimelineEntry{
+					Seq: int64(len(source) + 1), AtMS: 3000 - i,
+					Type: "event", Kind: "decision", Level: "info", Message: fmt.Sprintf("entry %d", i), Detail: "details",
+				}
+				source = append(source, entry)
+				batch = append(batch, TimelineWrite{
+					PlayID: "from", At: time.UnixMilli(entry.AtMS), Type: entry.Type, Kind: entry.Kind,
+					Level: entry.Level, Message: entry.Message, Detail: entry.Detail, attribution: captureTimelineAttribution(request),
+				})
+			}
+			cancel()
+			flushCtx, flushStats := store.WithQueryStats(ctx)
+			seqByPlay := map[string]int64{"into": 2}
+			wantWrites := int64(5)
+			if scenario == "destination sequence conflict" {
+				seqByPlay["into"] = 1 // A peer already wrote sequence 2.
+				wantWrites++
+			}
+			moved, err := svc.flushTimelineBatch(flushCtx, batch, seqByPlay, func(id string) string { return id }, alias)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if moved != (scenario == "pending source" || scenario == "destination sequence conflict") {
+				t.Fatalf("moved directly = %t in %s", moved, scenario)
+			}
+			if flushStats.Queries() != 0 || flushStats.WriteTransactions() != 0 {
+				t.Errorf("timeline SQL was charged to the flush caller")
+			}
+			if moved {
+				if requestStats.Writes() != wantWrites || requestStats.WriteTransactions() != 1 {
+					t.Fatalf("request writes = %d in %d transactions, want %d in 1", requestStats.Writes(), requestStats.WriteTransactions(), wantWrites)
+				}
+			} else {
+				if got := readTimelineRekeyRows(t, db, "from"); !slices.Equal(got, source) {
+					t.Fatalf("source before rekey = %+v, want %+v", got, source)
+				}
+				err := svc.rekeyTimelineRows(timelineStatementContext(ctx, alias.aliasAttribution), "from", "into", seqByPlay)
+				if scenario == "destination rejects write" {
+					if err == nil {
+						t.Fatal("rekey should fail while destination rejects a row")
+					}
+					if got := readTimelineRekeyRows(t, db, "from"); !slices.Equal(got, source) {
+						t.Fatalf("source after rejected rekey = %+v, want %+v", got, source)
+					}
+					if got := readTimelineRekeyRows(t, db, "into"); !slices.Equal(got, destination) {
+						t.Fatalf("destination after rejected rekey = %+v, want %+v", got, destination)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range source {
+				source[i].Seq = int64(len(destination) + i + 1)
+			}
+			if want, got := append(destination, source...), readTimelineRekeyRows(t, db, "into"); !slices.Equal(got, want) {
+				t.Fatalf("destination = %+v, want %+v", got, want)
+			}
+			if got := readTimelineRekeyRows(t, db, "from"); len(got) != 0 {
+				t.Fatalf("source still has %d rows", len(got))
+			}
+		})
+	}
+}
+
+func TestTimelineRekeyBatchesWithAliasAttribution(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	svc := New(db, Options{})
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+	seedTimelineRekeyRows(t, db, "from", 2, 10, 2000)
+	seedTimelineRekeyRows(t, db, "into", 1, 2, 1000)
+	svc.ObserveTimeline(playback.TimelineEvent{Context: ctx, SessionID: "into", Message: "Destination ready"})
+	if err := svc.FlushTimeline(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := readTimelineRekeyRows(t, db, "into")
+	moved := readTimelineRekeyRows(t, db, "from")
+	if len(moved) != 9 || len(want) != 3 {
+		t.Fatalf("seeded rows = %d source, %d destination, want 9 and 3", len(moved), len(want))
+	}
+	for i := range moved {
+		moved[i].Seq = int64(4 + i)
+	}
+	want = append(want, moved...)
+
+	var work lifecycle.Activity
+	aliasCtx, cancel := context.WithCancel(perftrace.WithBackgroundWork(perftrace.WithOrigin(ctx, "http plex"), &work))
+	aliasCtx, aliasStats := store.WithQueryStats(aliasCtx)
+	aliasStats.TrackOpenStatements()
+	cancel()
+	svc.aliasTimelineSession(aliasCtx, "from", "into")
+	if idle := work.Idle(); idle != nil {
+		select {
+		case <-idle:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeline rekey did not settle")
+		}
+	}
+	for _, stmt := range aliasStats.Statements() {
+		if stmt.Open != 0 {
+			t.Fatalf("settled rekey has an open statement: %s", stmt.SQL)
+		}
+	}
+	if aliasStats.Writes() != 2 {
+		t.Fatalf("settled rekey writes = %d, want 2", aliasStats.Writes())
+	}
+	flushCtx, flushStats := store.WithQueryStats(ctx)
+	if err := svc.FlushTimeline(flushCtx); err != nil {
+		t.Fatal(err)
+	}
+	var inserts int64
+	for _, stmt := range aliasStats.Statements() {
+		if strings.HasPrefix(stmt.SQL, "INSERT INTO stats_play_timeline") {
+			inserts += stmt.Count
+		}
+		if strings.HasPrefix(stmt.SQL, "SELECT CAST(COALESCE(MAX(seq)") {
+			t.Errorf("warm destination read its sequence from the database: %s", stmt.SQL)
+		}
+	}
+	if inserts != 1 || aliasStats.Writes() != 2 || aliasStats.WriteTransactions() != 1 || flushStats.Queries() != 0 {
+		t.Fatalf("alias inserts=%d writes=%d transactions=%d flush queries=%d, want 1, 2, 1, 0",
+			inserts, aliasStats.Writes(), aliasStats.WriteTransactions(), flushStats.Queries())
+	}
+	if got := readTimelineRekeyRows(t, db, "into"); !slices.Equal(got, want) {
+		t.Fatalf("destination rows = %+v, want %+v", got, want)
+	}
+	if got := readTimelineRekeyRows(t, db, "from"); len(got) != 0 {
+		t.Fatalf("source still has %d rows", len(got))
+	}
+}
+
+func TestTimelineSettlementReleasesDroppedAndRejectedCommands(t *testing.T) {
+	var aliasWork, writeWork, rejectedWork lifecycle.Activity
+	svc := &Service{
+		opts:       Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
+		timelineCh: make(chan timelineCmd, 1),
+	}
+	svc.aliasTimelineSession(perftrace.WithBackgroundWork(t.Context(), &aliasWork), "from", "into")
+	if aliasWork.Idle() == nil {
+		t.Fatal("queued alias did not register with its request")
+	}
+	writeCtx := perftrace.WithBackgroundWork(t.Context(), &writeWork)
+	svc.enqueueTimelineWrite(TimelineWrite{PlayID: "into", Message: "Source ready", At: time.Now(), attribution: captureTimelineAttribution(writeCtx)})
+	if aliasWork.Idle() != nil || writeWork.Idle() == nil {
+		t.Fatal("queue replacement did not transfer pending work to the surviving request")
+	}
+	svc.timelineClosed = true
+	svc.aliasTimelineSession(perftrace.WithBackgroundWork(t.Context(), &rejectedWork), "old", "new")
+	if rejectedWork.Idle() != nil {
+		t.Fatal("rejected alias left its request waiting")
+	}
+	(<-svc.timelineCh).settle()
+	if writeWork.Idle() != nil {
+		t.Fatal("completed timeline write left its request waiting")
+	}
+}
+
+func TestTimelineRekeyReplaysSequenceConflictsInOrder(t *testing.T) {
+	db := store.OpenTest(t)
+	svc := &Service{db: db}
+	seedTimelineRekeyRows(t, db, "from", 1, 3, 2000)
+	for _, seq := range []int64{1, 3, 5} {
+		seedTimelineRekeyRows(t, db, "into", seq, seq, 1000)
+	}
+	destination := readTimelineRekeyRows(t, db, "into")
+	moved := readTimelineRekeyRows(t, db, "from")
+	// A cached head of 1 allows the first insert at 2. The collision at 3
+	// makes the next insert advance past 5, even though 4 was free.
+	seqByPlay := map[string]int64{"from": 3, "into": 1}
+	if err := svc.rekeyTimelineRows(t.Context(), "from", "into", seqByPlay); err != nil {
+		t.Fatal(err)
+	}
+	moved[0].Seq, moved[1].Seq, moved[2].Seq = 2, 6, 7
+	want := []TimelineEntry{destination[0], moved[0], destination[1], destination[2], moved[1], moved[2]}
+	if got := readTimelineRekeyRows(t, db, "into"); !slices.Equal(got, want) {
+		t.Fatalf("destination rows = %+v, want %+v", got, want)
+	}
+	if _, cached := seqByPlay["from"]; cached || seqByPlay["into"] != 7 {
+		t.Fatalf("sequence cache after rekey = %v", seqByPlay)
+	}
+	if got := readTimelineRekeyRows(t, db, "from"); len(got) != 0 {
+		t.Fatalf("source still has %d rows", len(got))
+	}
+}
+
+func TestTimelineRekeyRollsBackChunksAndKeepsRetentionOnRetry(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	svc := &Service{db: db}
+	const movedCount = timelineBatchMax + 1
+	seedTimelineRekeyRows(t, db, "from", 1, movedCount, 2000)
+	seedTimelineRekeyRows(t, db, "into", 1, TimelineCap, 1000)
+	moved := readTimelineRekeyRows(t, db, "from")
+	destination := readTimelineRekeyRows(t, db, "into")
+
+	// A test-only constraint rejects the last moved row in the second chunk.
+	seedTimelineRekeyRows(t, db, "blocker", TimelineCap+movedCount, TimelineCap+movedCount, 2000+TimelineCap)
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX timeline_rekey_test_reject ON stats_play_timeline(seq,at_ms)`); err != nil {
+		t.Fatal(err)
+	}
+	seqByPlay := map[string]int64{"from": movedCount, "into": TimelineCap}
+	if err := svc.rekeyTimelineRows(ctx, "from", "into", seqByPlay); err == nil {
+		t.Fatal("rekey succeeded despite the second chunk's constraint failure")
+	}
+	if got := readTimelineRekeyRows(t, db, "from"); !slices.Equal(got, moved) {
+		t.Fatalf("source changed after rollback, got %d rows, want %d unchanged", len(got), len(moved))
+	}
+	if got := readTimelineRekeyRows(t, db, "into"); !slices.Equal(got, destination) {
+		t.Fatalf("destination changed after rollback, got %d rows, want %d unchanged", len(got), len(destination))
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM stats_play_timeline WHERE play_id='blocker'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.rekeyTimelineRows(ctx, "from", "into", seqByPlay); err != nil {
+		t.Fatal(err)
+	}
+	for i := range moved {
+		moved[i].Seq += TimelineCap
+	}
+	want := append(slices.Clone(destination[:timelineKeepHead]), destination[timelineKeepHead+movedCount:]...)
+	want = append(want, moved...)
+	if got := readTimelineRekeyRows(t, db, "into"); !slices.Equal(got, want) {
+		t.Fatalf("retention after retry differs, got %d rows, want %d with the original head and newest tail", len(got), len(want))
+	}
+	if got := readTimelineRekeyRows(t, db, "from"); len(got) != 0 {
+		t.Fatalf("source still has %d rows", len(got))
+	}
+	if got := seqByPlay["into"]; got != TimelineCap+movedCount {
+		t.Fatalf("destination sequence after retry = %d, want %d", got, TimelineCap+movedCount)
+	}
+}
+
+func seedTimelineRekeyRows(t *testing.T, db *sql.DB, play string, first, last, baseMS int64) {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), `
+		WITH RECURSIVE entries(seq) AS (
+			SELECT CAST(? AS BIGINT)
+			UNION ALL SELECT seq+1 FROM entries WHERE seq<?
+		)
+		INSERT INTO stats_play_timeline(play_id,seq,at_ms,entry_type,kind,level,message,detail)
+		SELECT CAST(? AS TEXT),seq,CAST(? AS BIGINT)-seq,'log','decision','warn','entry ' || CAST(seq AS TEXT),'details' FROM entries`,
+		first, last, play, baseMS,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readTimelineRekeyRows(t *testing.T, db *sql.DB, play string) []TimelineEntry {
+	t.Helper()
+	rows, err := db.QueryContext(t.Context(), `
+		SELECT seq,at_ms,entry_type,kind,level,message,detail FROM stats_play_timeline WHERE play_id=? ORDER BY seq`, play)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var entries []TimelineEntry
+	for rows.Next() {
+		var row TimelineEntry
+		if err := rows.Scan(&row.Seq, &row.AtMS, &row.Type, &row.Kind, &row.Level, &row.Message, &row.Detail); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
 
 func TestPlayTimelineCaptureCapRetentionAndEmptyState(t *testing.T) {
 	ctx := context.Background()
@@ -271,5 +796,89 @@ func TestPlayTimelineCaptureCapRetentionAndEmptyState(t *testing.T) {
 	}
 	if orphanCount != 0 {
 		t.Fatalf("orphan timeline rows remaining after Prune = %d, want 0", orphanCount)
+	}
+}
+
+func TestPlayTimelineHandlesConcurrentPeerSeqAdvance(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	now := time.Date(2026, 12, 14, 20, 0, 0, 0, time.UTC)
+	svc := New(db, Options{Now: func() time.Time { return now }, Logger: logger})
+	defer svc.Close(ctx)
+
+	play := &core.PlaySession{
+		ID:          "sess-cluster-1",
+		UserID:      7,
+		ClientID:    "web",
+		Key:         1001,
+		Username:    "Sam",
+		TitleName:   "Dune (2021)",
+		Client:      core.ClientCaps{ClientID: "web", DeviceName: "Browser", Platform: "Web"},
+		Decision:    core.DecisionTranscode,
+		StartedAt:   now,
+		BytesServed: 8 << 20,
+	}
+	if err := svc.Record(ctx, play, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	svc.ObserveTimeline(playback.TimelineEvent{
+		SessionID: play.ID,
+		At:        now,
+		Kind:      "started",
+		Level:     "info",
+		Message:   "Playback requested",
+	})
+	if err := svc.FlushTimeline(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a peer cluster node inserting rows for the same play_id in the
+	// shared database while this node holds a cached seqByPlay[play.ID] == 1.
+	for _, seq := range []int64{2, 3} {
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO stats_play_timeline(play_id,seq,at_ms,entry_type,kind,level,message,detail) VALUES(?,?,?,?,?,?,?,?)`,
+			play.ID, seq, now.Add(time.Duration(seq)*time.Second).UnixMilli(), "log", "", "info", fmt.Sprintf("peer-entry-%d", seq), "",
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc.ObserveTimeline(playback.TimelineEvent{
+		SessionID: play.ID,
+		At:        now.Add(4 * time.Second),
+		Kind:      "fallback",
+		Level:     "info",
+		Message:   "Switched to local transcode",
+	})
+	svc.ObserveTimeline(playback.TimelineEvent{
+		SessionID: play.ID,
+		At:        now.Add(5 * time.Second),
+		Kind:      "playing",
+		Level:     "info",
+		Message:   "Local playback active",
+	})
+	if err := svc.FlushTimeline(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "playback timeline batch unfinished") {
+		t.Fatalf("unexpected timeline batch warning after peer seq advance: %s", logs.String())
+	}
+
+	tl, err := svc.PlayTimeline(ctx, play.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tl == nil || len(tl.Entries) != 5 {
+		t.Fatalf("timeline entries = %+v, want 5 entries", tl)
+	}
+	if tl.Entries[3].Seq != 4 || tl.Entries[3].Message != "Switched to local transcode" || tl.Entries[4].Seq != 5 || tl.Entries[4].Message != "Local playback active" {
+		t.Fatalf("local entries after peer advance = %+v", tl.Entries[3:])
 	}
 }

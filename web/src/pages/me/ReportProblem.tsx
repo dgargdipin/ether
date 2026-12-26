@@ -1,5 +1,6 @@
-import { Badge, Button, Drawer, Label, Select, Textarea, toast } from "@braedonsaunders/appkit-ui";
-import { Flag } from "lucide-react";
+import { Badge, Button, Label, Select, Textarea, toast } from "@braedonsaunders/appkit-ui";
+import { Drawer } from "../../components/Drawer";
+import { ChevronRight, Flag } from "lucide-react";
 import { useState } from "react";
 import { t } from "../../i18n";
 import { formatDateTime, isPlainObject } from "../../lib/format";
@@ -26,7 +27,7 @@ function isReportablePlay(value: unknown): value is Play {
   );
 }
 
-export function ReportProblem({ token }: { token: string }) {
+export function ReportProblem({ token, asRow = false }: { token: string; asRow?: boolean }) {
   const [open, setOpen] = useState(false);
   const [plays, setPlays] = useState<Play[] | null>(null);
   const [error, setError] = useState("");
@@ -85,17 +86,36 @@ export function ReportProblem({ token }: { token: string }) {
     }
   }
 
+  function openReport() {
+    setPlay(null);
+    void load();
+  }
+
   return (
     <>
-      <Button
-        variant="outline"
-        onClick={() => {
-          setPlay(null);
-          void load();
-        }}
-      >
-        <Flag size={16} /> {t("Report a problem")}
-      </Button>
+      {asRow ? (
+        <button
+          type="button"
+          aria-label={t("Report a problem")}
+          className="flex w-full min-w-0 items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
+          onClick={openReport}
+        >
+          <span className="flex min-w-0 items-center gap-3">
+            <Flag size={16} aria-hidden="true" className="shrink-0 text-fg-muted" />
+            <span className="min-w-0">
+              <span className="block text-sm font-medium text-fg">{t("Report a problem")}</span>
+              <span className="block text-sm text-fg-muted">
+                {t("Let the server owner know about a playback problem.")}
+              </span>
+            </span>
+          </span>
+          <ChevronRight size={16} aria-hidden="true" className="shrink-0 text-fg-subtle" />
+        </button>
+      ) : (
+        <Button variant="outline" onClick={openReport}>
+          <Flag size={16} /> {t("Report a problem")}
+        </Button>
+      )}
       <Drawer
         open={open}
         size="md"

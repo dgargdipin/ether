@@ -78,7 +78,10 @@ func indexStats(ctx context.Context, db *sql.DB) map[string][]int64 {
 // large tables, temporary sort trees, automatic indexes, correlated
 // subqueries and statements repeated within one request.
 func Audit(ctx context.Context, dbPath string, trace map[string]TraceRecord, w io.Writer) error {
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(10000)")
+	// The plan reader gives each connection the commit work's TEMP queue
+	// tables (store.SQLiteCommitWork), so the statements a write runs at
+	// commit are planned and audited like the rest of the request.
+	db, err := store.OpenSQLitePlanReader(dbPath, 2)
 	if err != nil {
 		return err
 	}

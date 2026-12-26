@@ -10,6 +10,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import {
   ArrowUpCircle,
+  BookOpen,
   Code2,
   Eye,
   FolderSearch,
@@ -23,7 +24,9 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel } from "../../components/feedback";
-import { DomainPage, useRouteTab, type PageTab } from "../../components/layout";
+import { DomainPage, useRouteTab } from "../../components/layout";
+import type { PageTab } from "../../components/PageHeader";
+import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { LevelBadge } from "../../components/status";
 import { t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
@@ -64,7 +67,10 @@ export default function Plugins() {
       setParams(next, { replace: true });
     }
   };
-  const [installUrl, setInstallUrl] = useState<string | null>(null);
+  // ?add=link opens the drawer that adds one from its address (the library picker links here).
+  const [installUrl, setInstallUrl] = useState<string | null>(() =>
+    params.get("add") === "link" ? "" : null,
+  );
   const [installMode, setInstallMode] = useState<"link" | "file">("link");
   const [browsing, setBrowsing] = useState(false);
   const [logRevision, setLogRevision] = useState(0);
@@ -139,27 +145,40 @@ export default function Plugins() {
       tabs={tabs}
       active={active}
       actions={
-        <>
-          <Link
-            to="/plugins/reference/getting-started"
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            {t("Reference")}
-          </Link>
-          <AddPluginMenu
-            onBrowse={() => setBrowsing(true)}
-            onLink={() => {
-              setInstallMode("link");
-              setInstallUrl("");
-            }}
-            onUpload={() => {
-              setInstallMode("file");
-              setInstallUrl("");
-            }}
-            onCode={pluginCode ? () => navigate("/plugins/studio?view=code") : undefined}
-            onAI={pluginCode ? () => navigate("/plugins/studio") : undefined}
-          />
-        </>
+        <ResponsiveActions
+          breakpoint="md"
+          primary={
+            <AddPluginMenu
+              onBrowse={() => setBrowsing(true)}
+              onLink={() => {
+                setInstallMode("link");
+                setInstallUrl("");
+              }}
+              onUpload={() => {
+                setInstallMode("file");
+                setInstallUrl("");
+              }}
+              onCode={pluginCode ? () => navigate("/plugins/studio?view=code") : undefined}
+              onAI={pluginCode ? () => navigate("/plugins/studio") : undefined}
+            />
+          }
+          secondary={
+            <Link
+              to="/plugins/reference/getting-started"
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              {t("Reference")}
+            </Link>
+          }
+          menuItems={[
+            {
+              key: "reference",
+              label: t("Reference"),
+              icon: BookOpen,
+              onSelect: () => navigate("/plugins/reference/getting-started"),
+            },
+          ]}
+        />
       }
     >
       {active === "installed" ? (
@@ -213,6 +232,7 @@ export default function Plugins() {
       ) : (
         <CatalogueTab
           onInstalled={(id) => void installed(id)}
+          onUpdated={() => void load(true)}
           onSelectInstalled={(id) => {
             navigate("/plugins/installed");
             setOpen(id);
@@ -237,7 +257,10 @@ export default function Plugins() {
         open={installUrl !== null}
         initialUrl={installUrl ?? ""}
         mode={installMode}
-        onClose={() => setInstallUrl(null)}
+        onClose={() => {
+          setInstallUrl(null);
+          if (params.has("add")) navigate("/plugins", { replace: true });
+        }}
         onInstalled={(id) => void installed(id)}
       />
       {browsing ? (
@@ -291,7 +314,7 @@ function AddPluginMenu({
       open={open}
       onOpenChange={setOpen}
       align="end"
-      className="w-80 p-1"
+      className="w-80 max-w-[calc(100vw-2rem)] p-1"
       trigger={
         <Button
           size="sm"

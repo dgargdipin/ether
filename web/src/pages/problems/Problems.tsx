@@ -1,21 +1,27 @@
-import { Button } from "@braedonsaunders/appkit-ui";
-import { CircleDot, ShieldCheck } from "lucide-react";
+import { Button, confirmDialog, toast } from "@braedonsaunders/appkit-ui";
+import { CheckCheck, CircleDot, HeartPulse, ShieldCheck } from "lucide-react";
 import { useCallback, useState } from "react";
 import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
-import { DomainPage, useRouteTab, type PageTab } from "../../components/layout";
-import { t, tc } from "../../i18n";
+import { useMediaQuery } from "../../lib/hooks";
+import { ActionMenu } from "../../components/ActionMenu";
+import { DomainPage, useRouteTab } from "../../components/layout";
+import type { PageTab } from "../../components/PageHeader";
+import { t, tc, tn } from "../../i18n";
+import { errorMessage } from "../../lib/api";
 import {
   canReadProblems,
+  problemsApi,
   refreshProblemSummary,
   useProblemCounts,
   type ProblemList as Counts,
 } from "../../lib/problems";
 import AuditLog from "../AuditLog";
 import Logs from "../Logs";
-import { ProblemList } from "./ProblemList";
+import { ProblemList, type ProblemFilters } from "./ProblemList";
 import { RecordProblem } from "./RecordProblem";
-import { ServerChecksDrawer, ServerChecksStatus } from "./ServerChecks";
+import { ServerChecksDrawer } from "./ServerChecks";
+import { HealthDrawer, HealthPill, useServerVerdict } from "../../components/HealthPill";
 
 type ProblemsTab = "open" | "resolved" | "logs" | "audit-log";
 
@@ -24,7 +30,8 @@ type ProblemsTab = "open" | "resolved" | "logs" | "audit-log";
  * resolved, plus the live server logs.
  */
 export default function Problems() {
-  const { boot } = useApp();
+  const { boot, health } = useApp();
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const admins = boot.admins;
   const owner = !admins;
   const canList = canReadProblems(admins);
@@ -56,9 +63,36 @@ export default function Problems() {
   const navigate = useNavigate();
   const checksOpen = owner && params.get("checks") === "1";
   const recordOpen = canReadLogs && params.get("record") === "1";
-  const [checksRevision, setChecksRevision] = useState(0);
+  const verdict = useServerVerdict();
+  const healthOpen = owner && params.get("health") === "1";
   const [listRevision, setListRevision] = useState(0);
-  const setFlag = (key: "checks" | "record", on: boolean) =>
+  const [resolveRevision, setResolveRevision] = useState(0);
+  const [filters, setFilters] = useState<ProblemFilters>({});
+  const [resolvingAll, setResolvingAll] = useState(false);
+  const canResolveAll = tab === "open" && canChange && (open ?? 0) > 0;
+  const resolveAll = async () => {
+    setResolvingAll(true);
+    try {
+      const filtered = Boolean(filters.q || filters.severity || filters.area);
+      if (
+        !(await confirmDialog({
+          title: filtered ? t("Resolve the matching problems?") : t("Resolve all open problems?"),
+          message: t("They move to Resolved. If one happens again, Ether reopens it."),
+          confirmLabel: t("Resolve all"),
+        }))
+      )
+        return;
+      const r = await problemsApi.resolveAll(filters);
+      toast.success(tn(r.resolved, "{count} problem resolved", "{count} problems resolved"));
+      setResolveRevision((revision) => revision + 1);
+      void refreshProblemSummary();
+    } catch (e) {
+      toast.error(t("That didn't work"), { description: errorMessage(e) });
+    } finally {
+      setResolvingAll(false);
+    }
+  };
+  const setFlag = (key: "checks" | "record" | "health", on: boolean) =>
     setParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -68,10 +102,7 @@ export default function Problems() {
       },
       { preventScrollReset: true },
     );
-  const setChecks = (on: boolean) => {
-    if (!on) setChecksRevision((r) => r + 1);
-    setFlag("checks", on);
-  };
+  const setChecks = (on: boolean) => setFlag("checks", on);
   if (tabs.length === 0) return <Navigate to="/" replace />;
   return (
     <DomainPage
@@ -80,8 +111,15 @@ export default function Problems() {
       tabs={tabs}
       active={tab}
       actions={
-        canReadLogs || owner ? (
+        canReadLogs || owner || canResolveAll ? (
           <>
+            {owner && !isPhone ? (
+              <HealthPill
+                items={health}
+                verdict={{ ...verdict, label: t("Services: {status}", { status: verdict.label }) }}
+                label={() => t("Server health: {status}", { status: verdict.label })}
+              />
+            ) : null}
             {canReadLogs ? (
               <Button
                 variant="outline"
@@ -92,7 +130,7 @@ export default function Problems() {
                 <CircleDot size={14} /> {t("Record a problem")}
               </Button>
             ) : null}
-            {owner ? (
+            {owner && !isPhone ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -102,12 +140,44 @@ export default function Problems() {
                 <ShieldCheck size={14} /> {t("Server checks")}
               </Button>
             ) : null}
+            {(owner && isPhone) || canResolveAll ? (
+              <ActionMenu
+                label={t("More actions")}
+                variant="outline"
+                size={isPhone ? "icon" : "sm"}
+                className={isPhone ? "size-10" : undefined}
+                items={[
+                  ...(owner && isPhone
+                    ? [
+                        {
+                          key: "health",
+                          label: t("Server health"),
+                          icon: HeartPulse,
+                          onSelect: () => setFlag("health", true),
+                        },
+                        {
+                          key: "checks",
+                          label: t("Server checks"),
+                          icon: ShieldCheck,
+                          onSelect: () => setChecks(true),
+                        },
+                      ]
+                    : []),
+                  ...(canResolveAll
+                    ? [
+                        {
+                          key: "resolve-all",
+                          label: t("Resolve all"),
+                          icon: CheckCheck,
+                          disabled: resolvingAll,
+                          onSelect: () => void resolveAll(),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            ) : null}
           </>
-        ) : undefined
-      }
-      status={
-        owner ? (
-          <ServerChecksStatus onOpen={() => setChecks(true)} revision={checksRevision} />
         ) : undefined
       }
     >
@@ -117,10 +187,18 @@ export default function Problems() {
           status={tab}
           canChange={canChange}
           onCounts={onCounts}
+          onFilters={tab === "open" ? setFilters : undefined}
+          revision={resolveRevision}
         />
       ) : null}
       {tab === "logs" ? <Logs /> : null}
       {tab === "audit-log" ? <AuditLog /> : null}
+      <HealthDrawer
+        open={healthOpen}
+        onClose={() => setFlag("health", false)}
+        items={health}
+        verdict={verdict}
+      />
       {owner ? <ServerChecksDrawer open={checksOpen} onClose={() => setChecks(false)} /> : null}
       {canReadLogs ? (
         <RecordProblem

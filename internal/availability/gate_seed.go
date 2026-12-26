@@ -51,8 +51,10 @@ func (s *Service) requestGateSeed(input discoverySnapshot) bool {
 	}
 	s.gateSeeds[policy] = gateSeedState{running: true}
 	s.bg.Add(1)
+	s.gateSeedWork.Add()
 	go func() {
 		defer s.bg.Done()
+		defer s.gateSeedWork.Done()
 		complete, err := s.seedGatePolicy(core.WithLocalResponse(s.bgCtx), input)
 		if err != nil && s.bgCtx.Err() == nil {
 			s.log.Warn("availability gate seeding paused", "error", err)
@@ -127,7 +129,7 @@ func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (
 		admitted += len(open)
 		// Gates commit first. A restart between commits only replays one
 		// batch and sees its previously opened gates.
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO availability_gate_seed(policy,cursor_key,scanned,admitted) VALUES(?,?,?,?)
+		if _, err := s.execPolicyWrite(ctx, policy, `INSERT INTO availability_gate_seed(policy,cursor_key,scanned,admitted) VALUES(?,?,?,?)
  ON CONFLICT(policy) DO UPDATE SET cursor_key=excluded.cursor_key,scanned=excluded.scanned,admitted=excluded.admitted`, policy, int64(cursor), scanned, admitted); err != nil {
 			return false, err
 		}
@@ -135,7 +137,7 @@ func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (
 			s.log.Info("availability gate seeding progress", "scanned", scanned, "admitted", admitted, "duration", time.Since(start))
 		}
 	}
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, policy)
 	if err != nil {
 		return false, err
 	}
@@ -221,23 +223,21 @@ func (s *Service) provisionalGateKeys(ctx context.Context, titles map[core.Ratin
 	if len(keys) == 0 {
 		return
 	}
-	for batch := range store.Chunks(keys, 500) {
-		args := []any{input.gatePolicy, input.retentionCutoff().Unix(), input.gatePolicy}
-		for _, key := range batch {
-			args = append(args, int64(key))
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT ap.rating_key FROM availability_releases ap
+	source, encoded := s.discoveryKeys(keys)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT DISTINCT ap.rating_key FROM availability_releases ap
  WHERE NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=?)
- AND ap.last_seen>=? AND ap.state='verified' AND `+store.AvailabilityGateNotClosedSQL("ap.rating_key")+` AND ap.rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
-		if err != nil {
-			return
-		}
-		for rows.Next() {
-			var key core.RatingKey
-			if rows.Scan(&key) == nil {
-				acceptable[key] = true
-			}
-		}
-		rows.Close()
+ AND ap.last_seen>=? AND ap.state='verified' AND `+store.AvailabilityGateNotClosedSQL("ap.rating_key")+` AND ap.rating_key IN (`+source+`)`, input.gatePolicy, input.retentionCutoff().Unix(), input.gatePolicy, encoded)
+	if err != nil {
+		return
 	}
+	for rows.Next() {
+		var key core.RatingKey
+		if rows.Scan(&key) == nil {
+			acceptable[key] = true
+		}
+	}
+	rows.Close()
 }
+
+// GateSeedsIdle signals when all active gate policy seeds finish.
+func (s *Service) GateSeedsIdle() <-chan struct{} { return s.gateSeedWork.Idle() }

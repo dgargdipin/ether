@@ -53,6 +53,7 @@ func (r *slowRemoteBroadcastRunner) StartDecoder(ctx context.Context, req transc
 // the replacement has spent 48 broadcast ticks on standby. The first decoder
 // stalls so the replacement must get its own startup grace.
 func TestBroadcastSlowStartLargeOffsetRemote(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real ffmpeg slow remote seek")
 	}
@@ -67,7 +68,9 @@ func TestBroadcastSlowStartLargeOffsetRemote(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "long.mkv")
-	if out, e := mediaproc.CommandContext(ctx, 2*time.Minute, ff, "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=64x36:rate=1", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "6104", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10", "-c:a", "aac", "-b:a", "16k", path).CombinedOutput(); e != nil {
+	// The large offset depends on the container timeline. Keep the entire
+	// duration and AAC track with a smaller silent source.
+	if out, e := mediaproc.CommandContext(ctx, 2*time.Minute, ff, "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=64x36:rate=1", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=stereo", "-t", "6104", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10", "-c:a", "aac", "-b:a", "16k", path).CombinedOutput(); e != nil {
 		t.Fatalf("fixture:%v %s", e, out)
 	}
 	data, err := os.ReadFile(path)
@@ -100,7 +103,7 @@ func TestBroadcastSlowStartLargeOffsetRemote(t *testing.T) {
 	defer manager.Close()
 	runner := &slowRemoteBroadcastRunner{Manager: manager, encoder: &remoteSampleEncoder{broadcastFakeEncoder: broadcastFakeEncoder{updated: make(chan struct{}, 1)}}, origin: time.Now()}
 	s := testService(t, Options{Playback: &lookDemoPlayback{path: server.URL + "/long.mkv"}, StyleScreens: func(string) *config.LiveTVScreens { return &config.LiveTVScreens{NoSignal: "static", ApplyTo: "all"} }})
-	format := transcode.RawFormat{Width: 1920, Height: 1080, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+	format := transcode.RawFormat{Width: 64, Height: 36, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
 	origin := time.Now()
 	c := testChannel()
 	c.Look = &ChannelLook{LookID: "signal-test"}

@@ -21,6 +21,7 @@ import {
 import { Segmented } from "../../components/fields";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Kpi, KpiRow } from "../../components/Kpi";
+import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { getLocale, t, tn } from "../../i18n";
 import { flowsApi } from "../../lib/flowsApi";
 import { formatMinutes, formatNanos, formatNumber, relativeTime } from "../../lib/format";
@@ -52,19 +53,31 @@ export function useStatsRange(): [StatsRange, (r: StatsRange) => void] {
   ];
 }
 
-export function StatsRangePicker() {
+export function StatsRangePicker({ compact = false }: { compact?: boolean }) {
   const [range, setRange] = useStatsRange();
+  const options: { value: StatsRange; label: string }[] = [
+    { value: "24h", label: t("Last 24 hours") },
+    { value: "7d", label: tn(7, "Last {count} day", "Last {count} days") },
+    { value: "30d", label: tn(30, "Last {count} day", "Last {count} days") },
+  ];
+  if (compact) {
+    return (
+      <ToolbarPicker
+        ariaLabel={t("Period")}
+        value={range}
+        onChange={setRange}
+        options={options}
+        searchable={false}
+      />
+    );
+  }
   return (
     <Segmented
       ariaLabel={t("Period")}
       size="sm"
       value={range}
       onChange={setRange}
-      options={[
-        { value: "24h", label: t("Last 24 hours") },
-        { value: "7d", label: tn(7, "Last {count} day", "Last {count} days") },
-        { value: "30d", label: tn(30, "Last {count} day", "Last {count} days") },
-      ]}
+      options={options}
     />
   );
 }
@@ -297,7 +310,7 @@ function OverviewCharts({
       icon={<BarChart3 size={16} />}
       className="h-80 lg:h-auto"
       actions={
-        <span className="truncate text-xs tabular-nums text-fg-muted">
+        <span className="text-xs tabular-nums text-fg-muted md:truncate">
           {tn(stats.totals.runs, "{count} run", "{count} runs")}
           {stats.totals.active
             ? ` · ${t("{count} in progress", { count: stats.totals.active })}`
@@ -322,7 +335,7 @@ function OverviewCharts({
     <DashboardPanel
       title={t("Recent failures")}
       icon={<TriangleAlert size={16} />}
-      className="h-64 lg:h-auto"
+      className="lg:h-auto"
       actions={
         stats.totals.failed ? (
           <Link
@@ -438,7 +451,7 @@ function OverviewCharts({
             <span className="text-2xl font-semibold tabular-nums text-fg">
               {formatRunDuration(stats.totals.avgDurationMs)}
             </span>
-            <span className="truncate text-xs text-fg-muted">
+            <span className="text-xs text-fg-muted md:truncate">
               {t("trigger to last step, waits included")}
             </span>
           </div>
@@ -493,11 +506,14 @@ function FitRanked({
 const FAIL_ROW = 50;
 
 function RecentFailures({ stats, range }: { stats: RunStats; range: StatsRange }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [ref, size] = useElementSize<HTMLDivElement>();
-  const fit = Math.max(1, Math.floor((size.height || 200) / FAIL_ROW));
+  const fit = isPhone
+    ? Math.min(stats.recentFailures.length, 5)
+    : Math.max(1, Math.floor((size.height || 200) / FAIL_ROW));
   const items = stats.recentFailures.slice(0, fit);
   return (
-    <div ref={ref} className="h-full min-h-0 overflow-hidden">
+    <div ref={ref} className="lg:h-full lg:min-h-0 lg:overflow-hidden">
       {items.length === 0 ? (
         <p className="text-sm text-fg-muted">
           {t("No failures {period}", { period: periodPhrase(range) })}
@@ -508,19 +524,22 @@ function RecentFailures({ stats, range }: { stats: RunStats; range: StatsRange }
             <li key={run.id}>
               <Link
                 to={`/flows/runs?run=${encodeURIComponent(run.id)}`}
-                className="group flex items-start gap-2.5 py-1.5"
+                className="group flex items-start gap-2.5 py-2 md:py-1.5"
               >
                 <FailureIcon icon={TriangleAlert} />
                 <span className="min-w-0 flex-1">
-                  <span className="flex items-baseline justify-between gap-2">
-                    <span className="truncate text-sm font-medium text-fg group-hover:underline">
+                  <span className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 md:flex-nowrap">
+                    <span className="min-w-0 break-words text-sm font-medium text-fg group-hover:underline md:truncate">
                       {run.flowName || t("Deleted flow")}
                     </span>
                     <span className="shrink-0 text-xs tabular-nums text-fg-subtle">
                       {relativeTime(run.startedAt)}
                     </span>
                   </span>
-                  <span className="block truncate text-xs text-fg-muted" title={run.error}>
+                  <span
+                    className="block break-words text-xs text-fg-muted md:truncate"
+                    title={run.error}
+                  >
                     {run.error || t("Open the trace to see which step failed")}
                   </span>
                 </span>

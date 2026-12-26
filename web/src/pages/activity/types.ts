@@ -1,4 +1,3 @@
-import type { ScreenSize } from "../../lib/screen";
 import { t } from "../../i18n";
 import type { EtherUser } from "../../lib/types";
 
@@ -44,6 +43,7 @@ export type AttemptOutcome = {
   state: "pending" | "succeeded" | "failed" | "deferred" | "canceled" | "rejected" | "empty";
   code?: string;
   detail?: string;
+  subject?: string;
   stage?: string;
   releaseDate?: string;
   profile?: string;
@@ -53,14 +53,17 @@ export type AttemptOutcome = {
 };
 
 export type Play = {
+  audioEffects?: number;
   attemptOutcome?: AttemptOutcome;
-  screen?: ScreenSize;
   id: string;
   releaseId?: string;
   releaseName?: string;
+  /** Whether the release that played came from Usenet or a torrent. */
+  sourceKind?: "usenet" | "torrent";
   qualityFallback?: string;
   userId: number;
   ratingKey?: number;
+  pluginItem?: boolean;
   username: string;
   title: string;
   channelId?: string;
@@ -73,6 +76,12 @@ export type Play = {
   platform: string;
   decision: string;
   deliveryKind?: string;
+  reasonKind?: ReasonKind;
+  deliveryProcessor?: string;
+  softwareEncodeReason?: string;
+  deliveryHeight?: number;
+  transcodeNodeId?: string;
+  transcodeNodeName?: string;
   started: number;
   ended: number;
   bytes: number;
@@ -124,7 +133,10 @@ export type ReasonKind =
   | "subtitles"
   | "container"
   | "hdr"
+  | "startup_recovery"
   | "client_setting"
+  | "server_delivery"
+  | "mp4_interleave"
   | "other";
 
 /** Viewer-experience measures for one household or viewer over a window. */
@@ -251,6 +263,8 @@ export type TimelineEntry = {
   level: TimelineLevel;
   message: string;
   detail?: string;
+  reasonKind?: ReasonKind;
+  reasonDetail?: string;
 };
 
 export type PlayTimeline = {
@@ -267,6 +281,17 @@ export function networkReasonLabel(reason?: string): string {
   return match
     ? t("Home network (source {ip}, listed in Home networks)", { ip: match[1] ?? "" })
     : (reason ?? "");
+}
+
+const mp4InterleaveReason = "Remuxed because the file's audio and video are stored far apart";
+
+export function mp4InterleaveRemuxLabel(): string {
+  return t("Remuxed because the file's audio and video are stored far apart");
+}
+
+export function streamDeliveryReasonLabel(reason: string): string {
+  if (reason.includes(mp4InterleaveReason)) return mp4InterleaveRemuxLabel();
+  return reason.replace("Ether chose HLS delivery", t("Ether chose how to stream this video"));
 }
 
 export function decisionReasonLabel(reason: string): string {
@@ -286,9 +311,22 @@ export function decisionReasonLabel(reason: string): string {
         "The original file stopped working. Direct Stream lets playback continue with another copy.",
       );
     default:
-      return reason.replace(
+      return streamDeliveryReasonLabel(reason).replace(
         "tone-map speed at higher quality has not been confirmed yet",
         t("tone-map speed at higher quality has not been confirmed yet"),
       );
   }
+}
+
+// These flags mirror core.AudioEffects in playback and history responses.
+export function audioEffectsLabel(effects = 0): string {
+  const labels: string[] = [];
+  const append = (effect: string, server: number, device: number) => {
+    if (effects & server) labels.push(effect);
+    if (effects & device) labels.push(t("{effect} · on device", { effect }));
+  };
+  append(t("Dialogue boost"), 1, 8);
+  append(t("Loudness levelling"), 2, 16);
+  append(t("Night mode"), 4, 32);
+  return labels.join(" · ");
 }

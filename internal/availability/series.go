@@ -2,13 +2,42 @@ package availability
 
 import (
 	"context"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func (s *Service) hasPlaybackPin(key core.RatingKey) bool {
 	pins, ok := s.d.Validator.(interface{ HasPlaybackPin(core.RatingKey) bool })
 	return ok && pins.HasPlaybackPin(key)
+}
+
+// GatedEpisodes identifies aired episodes eligible for a metadata-only slot
+// in an explicit episode list. Discovery still requires release evidence.
+func (s *Service) GatedEpisodes(ctx context.Context, items []core.Title) []core.Title {
+	now := s.now()
+	var aired []core.Title
+	for _, ep := range items {
+		if ep.Type == core.TypeEpisode && !ep.Released.IsZero() && ep.IsReleased(now) {
+			aired = append(aired, ep)
+		}
+	}
+	available := s.FilterDiscovery(core.WithPublishedAvailability(ctx), aired)
+	if len(available) == len(aired) {
+		return nil
+	}
+	seen := make(map[core.RatingKey]bool, len(available))
+	for _, ep := range available {
+		seen[ep.Key] = true
+	}
+	var waiting []core.Title
+	for _, ep := range aired {
+		if !seen[ep.Key] {
+			waiting = append(waiting, ep)
+		}
+	}
+	return waiting
 }
 
 // A first-day series is a navigation container, not release evidence itself.
@@ -30,13 +59,34 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 			releases = append(releases, t)
 		}
 	}
-	for _, t := range s.filterReleaseDiscovery(ctx, releases, input) {
+	publishedRead := core.PublishedAvailability(ctx) || frontend.CalendarArtwork(ctx)
+	var published map[core.RatingKey]core.PublishedDiscoveryEvidence
+	if reader, ok := s.d.Catalog.(publishedEvidenceReader); ok && s.hasGateTable && publishedRead {
+		var releaseKeys []core.RatingKey
+		for _, t := range releases {
+			if input.needsEvidence(t) && !input.upcomingMovie(t) {
+				releaseKeys = append(releaseKeys, t.Key)
+			}
+		}
+		if len(keys)+len(releaseKeys) > 0 {
+			if f, err := s.pagingFilterFor(ctx, core.Filter{Type: core.TypeShow}, input); err == nil {
+				if evidence, err := s.readPublishedEvidence(ctx, reader, keys, releaseKeys, f, input); err == nil {
+					published = evidence
+				}
+			}
+		}
+	}
+	for _, t := range s.filterReleaseDiscovery(ctx, releases, input, published) {
 		allowed[t.Key] = true
 	}
-	if c, ok := s.d.Catalog.(interface {
+	if published != nil {
+		for _, show := range shows {
+			allowed[show.Key] = !show.Adult && show.IsReleased(input.now) && published[show.Key].Admitted
+		}
+	} else if c, ok := s.d.Catalog.(interface {
 		PublishedDiscoveryShows(context.Context, []core.RatingKey, core.Filter) (map[core.RatingKey]bool, error)
-	}); len(shows) > 0 && ok && (noTVFeed || s.hasGateTable && core.PublishedAvailability(ctx)) {
-		filter, err := s.PagingFilter(ctx, core.Filter{Type: core.TypeShow})
+	}); len(shows) > 0 && ok && (noTVFeed || s.hasGateTable && publishedRead) {
+		filter, err := s.pagingFilterFor(ctx, core.Filter{Type: core.TypeShow}, input)
 		if err == nil {
 			visible, _ := c.PublishedDiscoveryShows(ctx, keys, filter)
 			for _, show := range shows {
@@ -44,11 +94,35 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 			}
 		}
 	} else if len(shows) > 0 {
+		if reader, ok := s.d.Catalog.(interface {
+			ShowsWithSettledDiscoveryEpisode(context.Context, []core.RatingKey, time.Time) (map[core.RatingKey]bool, error)
+		}); ok && !noTVFeed {
+			cutoff := input.episodeGateCutoff
+			if cutoff.IsZero() {
+				cutoff = initialEpisodeGateCutoff(input.now)
+			}
+			if cutoff.After(input.now) {
+				cutoff = input.now
+			}
+			if settled, err := reader.ShowsWithSettledDiscoveryEpisode(ctx, keys, cutoff); err == nil {
+				remaining := shows[:0]
+				keys = keys[:0]
+				for _, show := range shows {
+					if !show.Adult && show.IsReleased(input.now) && show.Key.Kind() == core.KindShow && settled[show.Key] {
+						allowed[show.Key] = true
+						continue
+					}
+					remaining = append(remaining, show)
+					keys = append(keys, show.Key)
+				}
+				shows = remaining
+			}
+		}
 		children := map[core.RatingKey][]core.Title{}
 		var err error
 		if c, ok := s.d.Catalog.(interface {
 			CachedDiscoveryEpisodes(context.Context, []core.RatingKey) (map[core.RatingKey][]core.Title, error)
-		}); ok {
+		}); ok && len(keys) > 0 {
 			children, err = c.CachedDiscoveryEpisodes(ctx, keys)
 		}
 		var episodes []core.Title
@@ -108,7 +182,7 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 				}
 			}
 		} else {
-			for _, ep := range s.filterReleaseDiscovery(ctx, episodes, input) {
+			for _, ep := range s.filterReleaseDiscovery(ctx, episodes, input, nil) {
 				allowed[parents[ep.Key]] = true
 			}
 		}

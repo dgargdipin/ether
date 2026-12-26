@@ -112,6 +112,10 @@ var fixtures = []fx{
 	{id: 126, title: "Future Blockbuster", date: "+30", genres: []int{gAction, gAdventure}, lang: "en", votes: 0, rating: 0, pop: 120, inCatalog: false},
 	{id: 127, title: "Joined From TMDB", date: "2012-05-04", genres: []int{gAction, gAdventure, gSciFi}, lang: "en", votes: 30000, rating: 8.0, pop: 92, runtime: 143, cert: "PG-13", inCatalog: false, keywords: []int64{180547, 1004}, companies: []int64{420}, providers: []int64{8, 337}},
 	{id: 128, title: "Indie Darling", date: "2018-04-06", genres: []int{gDrama, gHorror}, lang: "en", votes: 6000, rating: 7.4, pop: 30, runtime: 127, cert: "R", inCatalog: true, companies: []int64{41077}, providers: []int64{9}},
+	// A well-reviewed recent film on HBO Max, and an obscure new one with a
+	// high score from a handful of votes (Home quality floors drop it).
+	{id: 129, title: "Prestige Premiere", date: "-60", genres: []int{gDrama}, lang: "en", votes: 900, rating: 7.8, pop: 55, runtime: 118, cert: "R", inCatalog: true, providers: []int64{1899}},
+	{id: 130, title: "Tiny Premiere", date: "-15", genres: []int{gDrama}, lang: "en", votes: 20, rating: 8.5, pop: 98, runtime: 95, inCatalog: true},
 	// Shows.
 	{id: 501, tv: true, title: "Chemistry Teacher", date: "2008-01-20", genres: []int{gDrama, gCrime}, lang: "en", votes: 15000, rating: 8.9, pop: 120, inCatalog: true, networks: []int64{174}, providers: []int64{8}},
 	{id: 502, tv: true, title: "Office Life", date: "2005-03-24", genres: []int{gComedy}, lang: "en", votes: 4000, rating: 8.6, pop: 110, inCatalog: true, providers: []int64{1899, 15}},
@@ -122,6 +126,7 @@ var fixtures = []fx{
 	{id: 507, tv: true, title: "Late Night Talk", date: "2014-02-17", genres: []int{gTalk, gComedy}, lang: "en", votes: 400, rating: 7.6, pop: 70, inCatalog: true, providers: []int64{8}},
 	{id: 508, tv: true, title: "Fresh Series", date: "-20", genres: []int{gDrama}, lang: "en", votes: 50, rating: 7.4, pop: 90, inCatalog: true},
 	{id: 509, tv: true, title: "Space Show", date: "2013-12-02", genres: []int{gAnimation, gComedy, gSciFiTV}, lang: "en", votes: 9000, rating: 8.7, pop: 100, inCatalog: true, providers: []int64{1899}},
+	{id: 510, tv: true, title: "Breakout Drama", date: "-40", genres: []int{gDrama}, lang: "en", votes: 400, rating: 7.9, pop: 85, inCatalog: true},
 }
 
 func fixtureByID(id int64, tv bool) (fx, bool) {
@@ -615,7 +620,7 @@ func newEnv(t *testing.T, eo ...envOpt) *env {
 		}
 	}
 	seeding.Store(false)
-	opts := []collections.Option{collections.WithIndexTTL(0), collections.WithLiveTTL(0),
+	opts := []collections.Option{collections.WithLiveTTL(0),
 		collections.WithCatalogConfig(func() config.Catalog { return cfg }), collections.WithExternalBases(collections.ExternalBases{MDBList: ft.srv.URL})}
 	if client != nil {
 		opts = append(opts, collections.WithTMDB(client))

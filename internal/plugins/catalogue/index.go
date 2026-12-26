@@ -24,6 +24,10 @@ var ErrSignatureInvalid = errors.New("catalogue: index signature verification fa
 
 // Index is the signed catalogue index (index.json).
 type Index struct {
+	Name     string `json:"name,omitempty" yaml:"name,omitempty"`
+	Metadata struct {
+		Name string `json:"name,omitempty" yaml:"name,omitempty"`
+	} `json:"metadata,omitzero" yaml:"metadata,omitempty"`
 	Schema      int     `json:"schema" yaml:"schema"`
 	GeneratedAt string  `json:"generatedAt,omitempty" yaml:"generatedAt,omitempty"`
 	Entries     []Entry `json:"entries" yaml:"entries"`
@@ -31,6 +35,7 @@ type Index struct {
 
 // Entry is one reviewed plugin in the catalogue.
 type Entry struct {
+	Adult        bool                `json:"adult,omitempty" yaml:"adult,omitempty"`
 	ID           string              `json:"id" yaml:"id"`
 	Name         string              `json:"name" yaml:"name"`
 	Summary      string              `json:"summary" yaml:"summary"`

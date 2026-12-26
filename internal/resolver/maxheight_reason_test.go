@@ -62,7 +62,7 @@ func TestMaxHeightRejectionNamesLimiter(t *testing.T) {
 				t.Fatalf("any profile effective=%d traced=%d, want 0/0 (Any)",
 					profile.MaxHeight, derefCeiling(traceConfiguredMaxHeight(profile)))
 			}
-			got := s.rejectReason(r, matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), caps, nil, tc.preferred)
+			got := s.rejectReason(t.Context(), r, matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), caps, nil, tc.preferred)
 			if got != tc.want {
 				t.Fatalf("reason=%q want %q", got, tc.want)
 			}

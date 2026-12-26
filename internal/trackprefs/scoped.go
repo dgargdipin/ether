@@ -267,34 +267,85 @@ func LimitBitrate(existing, preference int) int {
 type scopedRow struct{ field, raw string }
 type scopedLookupKey struct{ kind, id string }
 
-// scopedRows reads one scope's overrides. Within a request memo, all of the
-// viewer's scoped overrides are read once per generation so a hub or shelf of 20+ items never
-// issues one trackprefs_scoped query per item.
-func (s *Service) scopedRows(ctx context.Context, generation uint64, user int64, kind, id string) ([]scopedRow, error) {
-	if reqmemo.Active(ctx) {
-		all, err := reqmemo.Do(ctx, s.rulesMemoKey("scoped-all", generation, user), func() (map[scopedLookupKey][]scopedRow, error) {
-			rows, err := s.db.QueryContext(ctx, `SELECT scope,scope_id,field,value FROM trackprefs_scoped WHERE user_id=?`, user)
-			if err != nil {
-				return nil, err
-			}
-			defer rows.Close()
-			out := map[scopedLookupKey][]scopedRow{}
-			for rows.Next() {
-				var k scopedLookupKey
-				var row scopedRow
-				if err := rows.Scan(&k.kind, &k.id, &row.field, &row.raw); err != nil {
-					return nil, err
-				}
-				out[k] = append(out[k], row)
-			}
-			return out, rows.Err()
-		})
-		if err != nil {
-			return nil, err
-		}
-		return all[scopedLookupKey{kind: kind, id: id}], nil
+type scopedRead struct {
+	rows []scopedRow
+	err  error
+}
+
+func (s *Service) scopedMemoKey(generation uint64, user int64, kind, id string) string {
+	return s.rulesMemoKey("scope:"+kind+":"+id, generation, user)
+}
+
+// PreloadScopes loads only overrides for the device, libraries and series
+// represented by this page. The indexed lookup also memoizes known absences.
+func (s *Service) PreloadScopes(ctx context.Context, user int64, scopes []Scope) error {
+	if !reqmemo.Active(ctx) {
+		return nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT field,value FROM trackprefs_scoped WHERE user_id=? AND scope=? AND scope_id=?`, user, kind, id)
+	seen := map[scopedLookupKey]bool{}
+	var keys [][2]string
+	for _, scope := range scopes {
+		for _, key := range []scopedLookupKey{{"device", scope.Device}, {"library", scope.Library}, {"series", scope.Series}} {
+			if key.id != "" && !seen[key] {
+				seen[key] = true
+				keys = append(keys, [2]string{key.kind, key.id})
+			}
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	generation := s.currentRulesGeneration()
+	s.mu.Unlock()
+	encoded, _ := json.Marshal(keys)
+	ids := "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		ids = "SELECT value->>0, value->>1 FROM json_array_elements(CAST(? AS JSON))"
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db),
+		`SELECT scope,scope_id,field,value FROM trackprefs_scoped WHERE user_id=? AND (scope,scope_id) IN (`+ids+`)`, user, string(encoded))
+	values := make(map[scopedLookupKey][]scopedRow)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var key scopedLookupKey
+			var row scopedRow
+			if err = rows.Scan(&key.kind, &key.id, &row.field, &row.raw); err != nil {
+				break
+			}
+			values[key] = append(values[key], row)
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+	}
+	for key := range seen {
+		_, _ = reqmemo.Do(ctx, s.scopedMemoKey(generation, user, key.kind, key.id), func() (scopedRead, error) {
+			return scopedRead{rows: values[key], err: err}, nil
+		})
+	}
+	return err
+}
+
+func (s *Service) scopedRows(ctx context.Context, generation uint64, user int64, kind, id string) ([]scopedRow, error) {
+	read, err := reqmemo.Do(ctx, s.scopedMemoKey(generation, user, kind, id), func() (scopedRead, error) {
+		rows, err := s.loadScopedRows(ctx, generation, user, kind, id)
+		return scopedRead{rows: rows}, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return read.rows, read.err
+}
+
+// loadScopedRows reads one exact scope through the primary key. Pages preload
+// the scopes they show (PreloadScopes), so a shelf never reads per item and
+// never loads unrelated rules saved for this viewer.
+func (s *Service) loadScopedRows(ctx context.Context, generation uint64, user int64, kind, id string) ([]scopedRow, error) {
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT field,value FROM trackprefs_scoped
+		WHERE user_id=? AND scope=? AND scope_id=?
+		AND field IN ('audio','subtitle','subtitle_mode','appearance','bitrate','height')`, user, kind, id)
 	if err != nil {
 		return nil, err
 	}

@@ -13,8 +13,9 @@ Go authoring package (`github.com/braedonsaunders/ether/sdk/go`) for Ether Plugi
 Return a `SourceSearchResponse` with a `StreamEtherExt` per result. Set
 `ReleaseName` and one of `NZBXML` (inline XML), `NZBRef` (a permanent vault
 reference), or `NZB` (an ID). For IDs, set `Routes.SourceNZB` to return the
-XML document for `SourceNZBRequest.ID`. Set `Password` when the archive needs
-one. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
+XML document for `SourceNZBRequest.ID`, or set `Routes.SourceNZBURL` to return
+a `SourceNZBDownload` from an approved host. Set `Password` when the archive
+needs one. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
 
 ## Usage
 

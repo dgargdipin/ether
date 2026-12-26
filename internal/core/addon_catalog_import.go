@@ -110,6 +110,7 @@ type AddonCatalogImportList struct {
 type AddonCatalogPreviewRequest struct {
 	URL     string `json:"url,omitempty"`
 	AddonID string `json:"addonId,omitempty"`
+	LAN     bool   `json:"lan,omitempty"`
 }
 
 // AddonCatalogPreview is returned by POST /api/collections/addon-imports/preview.
@@ -140,6 +141,7 @@ type AddonCatalogImportItem struct {
 type AddonCatalogImportRequest struct {
 	URL            string                   `json:"url,omitempty"`
 	AddonID        string                   `json:"addonId,omitempty"`
+	LAN            bool                     `json:"lan,omitempty"`
 	Folder         string                   `json:"folder,omitempty"`
 	NameMode       string                   `json:"nameMode,omitempty"`
 	NameAffix      string                   `json:"nameAffix,omitempty"`

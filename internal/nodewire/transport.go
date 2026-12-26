@@ -168,16 +168,6 @@ func (g *Guard) Request(r *http.Request) (Identity, error) {
 	return g.check(r.Context(), *r.TLS, Identity{}, "", x509.ExtKeyUsageClientAuth)
 }
 
-// RemoteAuthenticate maps the existing remotetranscode boot-only Controller DTO.
-// Its separate Security.Authorize callback remains mandatory.
-func (g *Guard) RemoteAuthenticate(r *http.Request) (string, error) {
-	id, e := g.Request(r)
-	if e != nil {
-		return "", e
-	}
-	return id.Boot, nil
-}
-
 // BindServer is also usable as nodesource.ClientOptions.BindServer. That hook
 // alone runs at handshake: use RecheckServer on every subsequent operation.
 func (g *Guard) BindServer(expected Identity, hostname string) func(tls.ConnectionState) error {

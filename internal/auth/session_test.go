@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestOwnerSessionIsHashedScopedAndRevocable(t *testing.T) {
@@ -226,5 +227,58 @@ func TestOwnerSessionCapHoldsUnderConcurrentIssuance(t *testing.T) {
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM auth_sessions`).Scan(&n); err != nil || n != maxOwnerSessions {
 		t.Fatalf("sessions=%d err=%v", n, err)
+	}
+}
+
+func TestReadOwnerDoesNotReconcilePlexShares(t *testing.T) {
+	s, validator, clock := setup(t)
+	t.Cleanup(s.Close)
+	account := validator.accounts["owner-device"]
+	account.Thumb = "https://example.test/owner.png"
+	validator.accounts["owner-device"] = account
+	s.SetUnknownTokenRefresher(func(context.Context) error {
+		t.Error("owner read attempted to sync Plex shares")
+		return nil
+	})
+	for _, token := range []string{"server-token", "owner-access", "owner-device", "owner-device"} {
+		ctx, queries := store.WithQueryStats(t.Context())
+		owner, err := s.ReadOwner(ctx, token)
+		if err != nil || owner == nil || !owner.IsOwner || owner.PlexID != 42 {
+			t.Fatalf("owner lookup = %+v, %v", owner, err)
+		}
+		if queries.Writes() != 0 || queries.WriteTransactions() != 0 {
+			t.Fatalf("owner lookup wrote to the database: %+v", queries.Statements())
+		}
+	}
+	if calls := validator.calls.Load(); calls != 1 {
+		t.Fatalf("Plex account calls = %d, want 1", calls)
+	}
+	for _, token := range []string{"alice-access", "alice-device", "stranger"} {
+		if _, err := s.ReadOwner(t.Context(), token); !errors.Is(err, core.ErrUnauthorized) {
+			t.Fatalf("non-owner lookup = %v", err)
+		}
+	}
+	if calls := validator.hasCalls.Load(); calls != 0 {
+		t.Fatalf("Plex server access calls = %d, want 0", calls)
+	}
+	// A session old enough to slide must still authenticate without a write
+	// on the request. Revocation must win even if the renewal is pending.
+	token, _, err := s.IssueOwnerSession(t.Context(), "server-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.add(2 * ownerSessionRenewGap)
+	ctx, queries := store.WithQueryStats(t.Context())
+	if _, err := s.ReadOwner(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if queries.Writes() != 0 || queries.WriteTransactions() != 0 {
+		t.Fatalf("session lookup wrote to the database: %+v", queries.Statements())
+	}
+	if err := s.RevokeOwnerSession(t.Context(), token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadOwner(t.Context(), token); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("revoked session lookup = %v", err)
 	}
 }

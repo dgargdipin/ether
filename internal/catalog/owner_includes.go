@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -168,10 +169,14 @@ func (c *Catalog) OwnerIncluded(ctx context.Context, key core.RatingKey) (bool, 
 	return true, nil
 }
 
-// policySQLShown keeps visible rows and includes the owner's overrides where
-// they apply. A typed browse exposes just that media type's indexed rules.
-func (c *Catalog) policySQLShown(f core.Filter, policy *libraryfilter.Filter) (string, []any) {
+// policySQLShownMode keeps visible rows and includes the owner's overrides
+// where they apply. A typed browse exposes just that media type's indexed
+// rules. probe narrows the policy to its index-only membership form.
+func (c *Catalog) policySQLShownMode(f core.Filter, policy *libraryfilter.Filter, probe bool) (string, []any) {
 	policy = policy.ForDialect(store.DialectOf(c.db))
+	if probe {
+		policy = policy.ForProbe()
+	}
 	var q string
 	var a []any
 	switch f.Type {
@@ -295,19 +300,10 @@ func (c *Catalog) evaluateBrowsability(ctx context.Context, st *storedTitle, t c
 	}
 
 	if released && !pinned {
-		digitalGated := cfg.ReleaseMode == config.ModeDigital && !homeReleaseVisible(&t, now, cfg.HomeReleaseOffsetDays)
-		availGated := false
-		if gate := c.releaseGate.Load(); gate != nil && *gate != nil {
-			availGated = !(*gate)(ctx, t)
-		}
-		if digitalGated || availGated {
+		if hold := c.releaseHold(ctx, t, cfg, now); hold.Code != "" {
 			hardBlocked = true
 			releaseGated = true
-			if t.Type == core.TypeMovie {
-				add(BrowsabilityReason{Code: "release_gate_movie", Message: "Waiting for a playable release (new movie)"})
-			} else {
-				add(BrowsabilityReason{Code: "release_gate_show", Message: "Waiting for a playable release"})
-			}
+			add(hold)
 		}
 	}
 
@@ -344,7 +340,7 @@ func (c *Catalog) evaluateBrowsability(ctx context.Context, st *storedTitle, t c
 				add(BrowsabilityReason{Code: "search_only", Message: "In the search-only index"})
 			}
 		}
-		if hidden, idx, byFallback := vis.MatchedHideRule(&t); hidden {
+		if hidden, idx, byFallback := vis.MatchedHideRule(ctx, &t); hidden {
 			switch {
 			case byFallback:
 				add(BrowsabilityReason{Code: "catalog_default_hide", Message: "Hidden by your default catalogue visibility"})
@@ -379,6 +375,36 @@ func (c *Catalog) evaluateBrowsability(ctx context.Context, st *storedTitle, t c
 	}
 }
 
+// MovieReleaseHold reports the same release hold used by library inclusion
+// and the title drawer. The availability verdict uses it independently of
+// popularity and content rules.
+func (c *Catalog) MovieReleaseHold(ctx context.Context, t core.Title) BrowsabilityReason {
+	now := c.now()
+	if t.Type != core.TypeMovie || !t.IsReleased(now) || c.HasPlaybackPin(t.Key) {
+		return BrowsabilityReason{}
+	}
+	return c.releaseHold(ctx, t, c.config(), now)
+}
+
+func (c *Catalog) releaseHold(ctx context.Context, t core.Title, cfg config.Catalog, now time.Time) BrowsabilityReason {
+	if t.Type == core.TypeMovie && cfg.ReleaseMode == config.ModeDigital {
+		if !c.homeVisibleAt(ctx, &t, now, cfg.HomeReleaseOffsetDays) {
+			return BrowsabilityReason{Code: "release_gate_home", Message: "Waiting for a home release"}
+		}
+		return BrowsabilityReason{}
+	}
+	if HomeReleaseAgeAdmitted(&t, now) {
+		return BrowsabilityReason{}
+	}
+	if gate := c.releaseGate.Load(); gate != nil && *gate != nil && !(*gate)(ctx, t) {
+		if t.Type == core.TypeMovie {
+			return BrowsabilityReason{Code: "release_gate_movie", Message: "Waiting for a playable release (new movie)"}
+		}
+		return BrowsabilityReason{Code: "release_gate_show", Message: "Waiting for a playable release"}
+	}
+	return BrowsabilityReason{}
+}
+
 func (c *Catalog) hardBlockReason(ctx context.Context, t core.Title) string {
 	now := c.now()
 	cfg := c.config()
@@ -388,12 +414,10 @@ func (c *Catalog) hardBlockReason(ctx context.Context, t core.Title) string {
 	if !t.IsReleased(now) {
 		return "This title is not released yet and will appear once a playable release exists"
 	}
-	digitalGated := cfg.ReleaseMode == config.ModeDigital && !homeReleaseVisible(&t, now, cfg.HomeReleaseOffsetDays)
-	availGated := false
-	if gate := c.releaseGate.Load(); gate != nil && *gate != nil {
-		availGated = !(*gate)(ctx, t)
-	}
-	if digitalGated || availGated {
+	switch hold := c.releaseHold(ctx, t, cfg, now); hold.Code {
+	case "release_gate_home":
+		return hold.Message
+	case "release_gate_movie", "release_gate_show":
 		return "This title is waiting for a playable release and cannot be added early"
 	}
 	if policy := c.ownerPolicy.Load(); policy != nil && *policy != nil && !(*policy)(ctx, &t) {
@@ -409,7 +433,7 @@ func (c *Catalog) IncludeTitle(ctx context.Context, key core.RatingKey) (Browsab
 	if key.Kind() != core.KindMovie && key.Kind() != core.KindShow {
 		return BrowsabilityStatus{}, core.ErrNotFound
 	}
-	key, err := c.canonicalSourceKey(ctx, key)
+	key, err := c.ResolveTitleAlias(ctx, key)
 	if err != nil {
 		return BrowsabilityStatus{}, err
 	}
@@ -529,6 +553,11 @@ func (c *Catalog) IncludeTitle(ctx context.Context, key core.RatingKey) (Browsab
 		c.configUpdateMu.Unlock()
 		return BrowsabilityStatus{}, err
 	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), key); err != nil {
+		_ = tx.Rollback()
+		c.configUpdateMu.Unlock()
+		return BrowsabilityStatus{}, err
+	}
 	if err = tx.Commit(); err != nil {
 		c.configUpdateMu.Unlock()
 		return BrowsabilityStatus{}, err
@@ -583,6 +612,11 @@ func (c *Catalog) RemoveInclude(ctx context.Context, key core.RatingKey) (Browsa
 			c.configUpdateMu.Unlock()
 			return BrowsabilityStatus{}, err
 		}
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), key); err != nil {
+		_ = tx.Rollback()
+		c.configUpdateMu.Unlock()
+		return BrowsabilityStatus{}, err
 	}
 	if err = tx.Commit(); err != nil {
 		c.configUpdateMu.Unlock()

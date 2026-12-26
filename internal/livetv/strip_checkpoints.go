@@ -223,8 +223,9 @@ func (s *Service) channelStripPlan(ctx context.Context, c Channel, from, until t
 }
 
 // The owner can ask for a window outside published guide ranges. Share cold
-// work with identical previews, use the normal prep concurrency limit, and
-// bound the caller's wait independently of the amount of history to prepare.
+// work with identical previews and use the normal prep concurrency limit. The
+// caller waits for the preview it asked for; the work itself is bounded by
+// virtualGuideRefreshLimit and the caller's context.
 func (s *Service) waitForStripPreview(ctx context.Context, c Channel, recipe string, anchor, target time.Time) error {
 	key := "\x00strip:" + c.ID + ":" + recipe
 	lifetime := s.serviceContext()
@@ -258,13 +259,9 @@ func (s *Service) waitForStripPreview(ctx context.Context, c Channel, recipe str
 		}()
 	}
 	s.virtualGuide.mu.Unlock()
-	timer := s.newTimer(virtualGuideColdWait)
-	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-timer.C:
-		return errVirtualGuidePreparing
 	case <-flight.done:
 		if flight.err != nil {
 			return errVirtualGuidePreparing

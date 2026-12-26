@@ -20,7 +20,7 @@ describe("Library tabs page", () => {
       within(nav)
         .getAllByRole("tab")
         .map((el) => el.textContent),
-    ).toEqual(["Browse", "Rules", "Tabs", "Settings"]);
+    ).toEqual(["Browse", "Sources", "Rules", "Tabs", "Settings"]);
     expect(screen.queryByRole("button", { name: "Edit Recommendations tab" })).toBeNull();
 
     fireEvent.click(within(nav).getByRole("tab", { name: "Tabs" }));

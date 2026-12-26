@@ -52,7 +52,7 @@ func TestBitmapHDRHardwareRoutes(t *testing.T) {
 			args := buildArgs(s)
 			graph := filterGraph(args)
 			if tc.mapper == "libplacebo" {
-				mustContain(t, args, "-init_hw_device vulkan=vk@va -filter_hw_device vk", "color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+				mustContain(t, args, "-init_hw_device vulkan=vk@vaapi0 -filter_hw_device vk", "color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
 			} else {
 				mustContain(t, args, "t=bt709:m=bt709:p=bt709")
 			}
@@ -207,7 +207,7 @@ func TestNonNVIDIABitmapHardwareOverlays(t *testing.T) {
 			mustContain(t, args, tc.overlay, tc.upload, "[0:2]setpts=PTS-STARTPTS,scale=1728:720")
 			mustNotContain(t, args, "[base][sub]overlay=eof_action=pass")
 			if tc.vulkan {
-				mustContain(t, args, "-init_hw_device vulkan=vk@va", "hwmap=derive_device=vulkan", "hwmap=derive_device=vaapi")
+				mustContain(t, args, "-init_hw_device vulkan=vk@vaapi0", "hwmap=derive_device=vulkan", "hwmap=derive_device=vaapi")
 				mustNotContain(t, args, "-filter_hw_device va")
 			}
 

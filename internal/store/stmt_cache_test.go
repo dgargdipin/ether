@@ -24,7 +24,7 @@ func TestStatementCacheBoundAndHotSurvivesOneOffQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &stmtConn{inner: inner, free: map[string][]driver.Stmt{}}
+	c := &stmtConn{sqliteConn: &sqliteConn{inner: inner, free: map[string][]driver.Stmt{}}}
 	defer c.Close()
 	hot := "SELECT 42"
 	for i := 0; i < 10; i++ {
@@ -78,7 +78,7 @@ func TestStatementCacheAdmitsReturningStatementAtCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &stmtConn{inner: inner, free: map[string][]driver.Stmt{}}
+	c := &stmtConn{sqliteConn: &sqliteConn{inner: inner, free: map[string][]driver.Stmt{}}}
 	defer c.Close()
 
 	prepareAndRelease := func(query string) {
@@ -133,7 +133,7 @@ func TestStatementCacheReservationsAreProcessBounded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c := &stmtConn{inner: inner, free: map[string][]driver.Stmt{}}
+		c := &stmtConn{sqliteConn: &sqliteConn{inner: inner, free: map[string][]driver.Stmt{}}}
 		conns = append(conns, c)
 		s, err := c.Prepare("SELECT 1")
 		if err != nil {

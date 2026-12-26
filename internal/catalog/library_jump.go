@@ -3,6 +3,10 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,7 +14,138 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-const tallyOnlyBudget = 2048
+const (
+	tallyOnlyBudget    = 2048
+	jumpDeltaComponent = "catalog_jump_delta"
+	jumpDeltaPending   = `"pending"`
+	jumpDeltaRestored  = `"restored"`
+)
+
+// Keep every bucket for each jump type, including empty ones. Reading the
+// SQLite summary costs the same whether one title or a batch changed. Keep
+// the raw delta count as well as the net change so the same backlog still
+// exhausts the jump budget, even when its changes cancel each other out.
+const seedJumpDeltaBuckets = `
+WITH RECURSIVE letters(code) AS (SELECT 65 UNION ALL SELECT code+1 FROM letters WHERE code<90),
+buckets(value) AS (SELECT '#' UNION ALL SELECT char(code) FROM letters UNION ALL SELECT '~'),
+types(type) AS (VALUES ('movie'),('show'),('` + tallyUnairedType + `'))
+INSERT INTO catalog_jump_delta(type,value,pending,d)
+ SELECT type,value,0,0 FROM types CROSS JOIN buckets;`
+
+func addJumpDeltaBuckets(source string) string {
+	return `INSERT INTO catalog_jump_delta(type,value,pending,d)
+ SELECT type,value,COUNT(*),SUM(d) FROM ` + source + ` WHERE facet='first'
+ AND type IN ('movie','show','` + tallyUnairedType + `') GROUP BY type,value
+ ON CONFLICT(type,value) DO UPDATE SET pending=catalog_jump_delta.pending+excluded.pending,d=catalog_jump_delta.d+excluded.d;`
+}
+
+const jumpDeltaSchema = `
+CREATE TABLE catalog_jump_delta (
+ type TEXT NOT NULL, value TEXT NOT NULL, pending INTEGER NOT NULL, d INTEGER NOT NULL,
+ PRIMARY KEY(type,value)
+) WITHOUT ROWID;
+` + seedJumpDeltaBuckets
+
+const jumpDeltaMigrationKey = `component='` + jumpDeltaComponent + `' AND version=1`
+
+func jumpDeltaTriggers(backfilling bool) string {
+	// The cursor holds the inclusive interval that still needs to be counted.
+	// Writes there will be reflected when the backfill reaches them. The
+	// ID test also handles SQLite reusing an ID after its previous row is gone.
+	guard := func(row string) string {
+		if !backfilling {
+			return ""
+		}
+		return ` AND NOT EXISTS(SELECT 1 FROM schema_migration_progress WHERE ` + jumpDeltaMigrationKey + `
+ AND (cursor='` + jumpDeltaPending + `' OR ` + row + `.id BETWEEN json_extract(cursor,'$[0]') AND json_extract(cursor,'$[1]')))`
+	}
+	return `CREATE TRIGGER catalog_jump_delta_insert AFTER INSERT ON catalog_facet_tally_delta
+ WHEN NEW.facet='first'` + guard("NEW") + ` BEGIN
+ UPDATE catalog_jump_delta SET pending=pending+1,d=d+NEW.d WHERE type=NEW.type AND value=NEW.value;
+END;
+CREATE TRIGGER catalog_jump_delta_delete AFTER DELETE ON catalog_facet_tally_delta
+ WHEN OLD.facet='first'` + guard("OLD") + ` BEGIN
+ UPDATE catalog_jump_delta SET pending=pending-1,d=d-OLD.d WHERE type=OLD.type AND value=OLD.value;
+END;`
+}
+
+func migrateJumpDeltaChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	if cursor == "" {
+		// Only install the schema and fixed buckets before listening.
+		_, err := tx.ExecContext(ctx, jumpDeltaSchema+jumpDeltaTriggers(true))
+		return jumpDeltaPending, false, err
+	}
+	finish := func() (string, bool, error) {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER catalog_jump_delta_insert;
+ DROP TRIGGER catalog_jump_delta_delete;`+jumpDeltaTriggers(false))
+		return "", true, err
+	}
+	if cursor == jumpDeltaRestored {
+		return finish()
+	}
+	var remaining [2]int64
+	if cursor == jumpDeltaPending {
+		// Freeze the upper ID so appends cannot keep the backfill running.
+		var last sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM catalog_facet_tally_delta`).Scan(&last); err != nil {
+			return "", false, err
+		}
+		if !last.Valid {
+			return finish()
+		}
+		remaining = [2]int64{math.MinInt64, last.Int64}
+	} else if err := json.Unmarshal([]byte(cursor), &remaining); err != nil {
+		return "", false, err
+	}
+	var last sql.NullInt64
+	// Page by the primary key before filtering by facet, bounding reads even
+	// if these IDs contain very few first-letter deltas.
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM (
+ SELECT id FROM catalog_facet_tally_delta WHERE id BETWEEN ? AND ? ORDER BY id LIMIT ?)`,
+		remaining[0], remaining[1], store.ChunkRows(ctx, 512)).Scan(&last); err != nil {
+		return "", false, err
+	}
+	if !last.Valid {
+		return finish()
+	}
+	if _, err := tx.ExecContext(ctx, addJumpDeltaBuckets(`(
+ SELECT type,facet,value,d FROM catalog_facet_tally_delta NOT INDEXED WHERE id BETWEEN ? AND ?)`),
+		remaining[0], last.Int64); err != nil {
+		return "", false, err
+	}
+	if last.Int64 == remaining[1] {
+		return finish()
+	}
+	return fmt.Sprintf("[%d,%d]", last.Int64+1, remaining[1]), false, nil
+}
+
+func init() {
+	const component = jumpDeltaComponent
+	store.RegisterAfterVersion(component, 1, "catalog", 50)
+	store.Register(component, 1, jumpDeltaSchema+jumpDeltaTriggers(true))
+	store.RegisterSQLiteChunks(component, 1, migrateJumpDeltaChunk)
+	// Keep PostgreSQL's background fold and bounded delta read. The
+	// SQLite summary relies on serialized writers to update shared buckets.
+	store.RegisterDialect(component, 1, store.Postgres, "")
+	store.RegisterLocalTable(component)
+	store.RegisterRestore(component, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if store.RestoreDialect(ctx) != store.SQLite {
+				return nil
+			}
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, component).Scan(&exists); err != nil || !exists {
+				return err
+			}
+			// Restore rebuilds from the final raw deltas. If it ran during
+			// the backfill, its next turn only needs to switch the triggers.
+			_, err := tx.ExecContext(ctx, `DELETE FROM catalog_jump_delta;`+seedJumpDeltaBuckets+
+				addJumpDeltaBuckets("catalog_facet_tally_delta")+`
+ UPDATE schema_migration_progress SET cursor='`+jumpDeltaRestored+`' WHERE `+jumpDeltaMigrationKey)
+			return err
+		}, nil
+	}, component)
+}
 
 func (c *Catalog) jumpShape(f core.Filter) (tallyShape, bool) {
 	shape, ok := c.tallyShape(f)
@@ -18,7 +153,7 @@ func (c *Catalog) jumpShape(f core.Filter) (tallyShape, bool) {
 		len(f.ExcludeKeys)+len(f.AvailabilityKeepKeys) <= tallyOnlyBudget
 }
 
-func (c *Catalog) jumpCorrectionInputs(shape tallyShape, f core.Filter) (string, []any, bool) {
+func (c *Catalog) jumpCorrectionInputs(ctx context.Context, shape tallyShape, f core.Filter) (string, []any, bool) {
 	var sources []string
 	var args []any
 	add := func(query string, params ...any) {
@@ -27,6 +162,16 @@ func (c *Catalog) jumpCorrectionInputs(shape tallyShape, f core.Filter) (string,
 		args = append(args, tallyOnlyBudget+1)
 	}
 	cutoff := c.now().Add(-time.Hour).Unix()
+	if shape.staged {
+		// The release cut (tally_pending.go): the pending rows due by now
+		// and the settled titles released within the hour.
+		arms, armArgs := c.pendingArms(shape.types, c.config().ShowUpcomingMovies)
+		for _, arm := range arms {
+			n := strings.Count(arm, "?")
+			add(arm, armArgs[:n]...)
+			armArgs = armArgs[n:]
+		}
+	}
 	for _, typ := range shape.types {
 		gate, hidden := f.MovieGateCutoff, f.HiddenMovieSeq
 		if typ == string(core.TypeShow) {
@@ -36,7 +181,14 @@ func (c *Catalog) jumpCorrectionInputs(shape tallyShape, f core.Filter) (string,
 		if f.GatePolicy != "" && gate != 0 {
 			from = min(from, gate)
 		}
-		add(`SELECT key FROM catalog_titles`+c.indexedBy("catalog_plex_shelf_order")+` WHERE type=? AND released_ts>? ORDER BY released_ts DESC,key`, typ, from)
+		if shape.staged {
+			if from < cutoff {
+				// The gate's evidence window up to the hour pendingArms reads.
+				add(`SELECT key FROM catalog_titles`+c.indexedBy("catalog_plex_shelf_order")+` WHERE type=? AND released_ts>? AND released_ts<=? ORDER BY released_ts DESC,key`, typ, from, cutoff)
+			}
+		} else {
+			add(`SELECT key FROM catalog_titles`+c.indexedBy("catalog_plex_shelf_order")+` WHERE type=? AND released_ts>? ORDER BY released_ts DESC,key`, typ, from)
+		}
 		if hidden != 0 {
 			add(`SELECT rating_key AS key FROM availability_hidden`+c.indexedBy("availability_hidden_toseq")+` WHERE kind=? AND to_seq>? ORDER BY to_seq,rating_key`, typ, hidden)
 		}
@@ -44,9 +196,20 @@ func (c *Catalog) jumpCorrectionInputs(shape tallyShape, f core.Filter) (string,
 			add(`SELECT key FROM catalog_titles`+c.indexedBy("catalog_manual_titles_by_type")+` WHERE type=? AND manual_type<>'' ORDER BY key`, typ)
 		}
 	}
+	if shape.airedShows {
+		// The "has aired" gate's series (tallyUnsettled): before every
+		// unaired series is marked, more than the budget on any library
+		// with announced series, and the listing counts directly.
+		arms, armArgs := c.airedArms(shape, f)
+		for _, arm := range arms {
+			n := strings.Count(arm, "?")
+			add(arm, armArgs[:n]...)
+			armArgs = armArgs[n:]
+		}
+	}
 	keys := append(append([]core.RatingKey{}, f.ExcludeKeys...), f.AvailabilityKeepKeys...)
 	if c.playbackPins.Load() != nil {
-		pins := c.pinSnapshot()
+		pins := c.pinSnapshot(ctx)
 		if len(keys)+len(pins.keys)+len(pins.shows) > tallyOnlyBudget {
 			return "", nil, false
 		}
@@ -84,17 +247,46 @@ func (c *Catalog) jumpTallyCTEs(shape tallyShape, where string, whereArgs []any)
 	}
 	var deltas []string
 	var args []any
-	for _, typ := range shape.types {
-		deltas = append(deltas, `SELECT value,d FROM (
- SELECT value,d FROM catalog_facet_tally_delta`+c.indexedBy("catalog_facet_tally_delta_dims")+`
- WHERE type=? AND facet='first' ORDER BY value,rating_rank LIMIT ?) jump_type_delta`)
+	types := shape.types
+	if shape.unaired {
+		types = append(slices.Clone(types), tallyUnairedType)
+	}
+	sqlite := store.DialectOf(c.db) == store.SQLite
+	var summaryReady, rawPending string
+	deltaCount := `COUNT(*)`
+	deltaSource := "catalog_facet_tally_delta"
+	rawLimit := "?"
+	if sqlite {
+		// One read snapshot chooses the source. The raw branch's LIMIT 0
+		// keeps its row work out of reads once the summary is ready.
+		summaryReady = `jump_summary_ready AS MATERIALIZED (
+ SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE ` + jumpDeltaMigrationKey + `) AS ready
+ ), `
+		rawLimit = `CASE WHEN (SELECT ready FROM jump_summary_ready) THEN 0 ELSE ? END`
+		rawPending = `,1 AS pending`
+		deltaCount = `COALESCE(SUM(pending),0)`
+		deltaSource += c.indexedBy("catalog_facet_tally_delta_dims")
+	}
+	for _, typ := range types {
+		d := "d"
+		if typ == tallyUnairedType {
+			d = "-d"
+		}
+		if sqlite {
+			deltas = append(deltas, `SELECT value,`+d+` AS d,pending FROM catalog_jump_delta
+ WHERE type=? AND (SELECT ready FROM jump_summary_ready)`)
+			args = append(args, typ)
+		}
+		deltas = append(deltas, `SELECT value,`+d+` AS d`+rawPending+` FROM (
+ SELECT value,d FROM `+deltaSource+`
+ WHERE type=? AND facet='first' ORDER BY value,rating_rank LIMIT `+rawLimit+`) jump_type_delta`)
 		args = append(args, typ, tallyOnlyBudget+1)
 	}
 	bucket := jumpBucketSQL("t.")
-	query := `jump_delta AS MATERIALIZED (
+	query := summaryReady + `jump_delta AS MATERIALIZED (
  ` + strings.Join(deltas, ` UNION ALL `) + `
  ), jump_exact AS MATERIALIZED (
- SELECT ready AND (SELECT COUNT(*) FROM jump_delta)<=? AS exact FROM jump_ready
+ SELECT ready AND (SELECT ` + deltaCount + ` FROM jump_delta)<=? AS exact FROM jump_ready
  ), jump_counts AS (
  SELECT value,CAST(SUM(n) AS BIGINT) AS n FROM (
  SELECT value,n FROM catalog_facet_tally WHERE ` + dims + ` AND (SELECT exact FROM jump_exact)
@@ -105,13 +297,19 @@ func (c *Catalog) jumpTallyCTEs(shape tallyShape, where string, whereArgs []any)
 		query += ` AND value IN (` + placeholders(len(shape.first)) + `)`
 		args = append(args, shape.first...)
 	}
+	if shape.unaired {
+		udims, uargs := shape.unairedDims(dims, dimArgs)
+		query += `
+ UNION ALL SELECT value,-n FROM catalog_facet_tally WHERE ` + udims + ` AND (SELECT exact FROM jump_exact)`
+		args = append(args, uargs...)
+	}
 	query += `
- UNION ALL SELECT ` + bucket + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END)
+ UNION ALL SELECT ` + bucket + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END)` + shape.unairedTerm(member) + `
  FROM ` + c.jumpTitleLookup("jump_recheck r", "(SELECT exact FROM jump_exact)") + `
  ) s GROUP BY value HAVING SUM(n)>0
  )`
 	args = append(args, whereArgs...)
-	return query, append(args, memberArgs...)
+	return query, append(append(args, memberArgs...), shape.unairedArgs(memberArgs)...)
 }
 
 func (c *Catalog) jumpTally(ctx context.Context, f core.Filter) ([]core.FacetValue, bool, error) {
@@ -119,11 +317,11 @@ func (c *Catalog) jumpTally(ctx context.Context, f core.Filter) ([]core.FacetVal
 	if !ok || shape.first != nil {
 		return []core.FacetValue{}, false, nil
 	}
-	inputs, args, ok := c.jumpCorrectionInputs(shape, f)
+	inputs, args, ok := c.jumpCorrectionInputs(ctx, shape, f)
 	if !ok {
 		return []core.FacetValue{}, false, nil
 	}
-	where, whereArgs, err := c.browseWhere(f)
+	where, whereArgs, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return nil, false, err
 	}
@@ -154,11 +352,11 @@ func (c *Catalog) browseJumpPage(ctx context.Context, q core.BrowseQuery) (core.
 	if !ok || q.Sort != core.SortTitle || q.Desc || q.SortLastViewed || q.AfterKey != 0 || len(q.SecondarySorts) != 0 || q.Offset < 0 || q.Offset > 10000 || q.Limit < 1 || q.Limit > 100 {
 		return core.Page{}, core.ErrNotAvailable
 	}
-	inputs, args, ok := c.jumpCorrectionInputs(shape, q.Filter)
+	inputs, args, ok := c.jumpCorrectionInputs(ctx, shape, q.Filter)
 	if !ok {
 		return core.Page{}, core.ErrNotAvailable
 	}
-	where, whereArgs, err := c.browseWhere(q.Filter)
+	where, whereArgs, err := c.browseWhere(ctx, q.Filter)
 	if err != nil {
 		return core.Page{}, err
 	}

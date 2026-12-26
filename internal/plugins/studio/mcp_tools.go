@@ -317,7 +317,7 @@ func viewspecRenderTool(deps ToolDeps) tools.Tool {
 				if route == "" {
 					return tools.Result{}, tools.Userf("Page %q was not found on plugin %q.", pageKey, pluginID)
 				}
-				resp, err := deps.Manager.Call(ctx, pluginID, plugins.Request{
+				resp, err := deps.Manager.Call(plugins.WithDeferredCallRecords(ctx), pluginID, plugins.Request{
 					PluginID: pluginID,
 					Method:   "GET",
 					Path:     route,

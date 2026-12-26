@@ -15,20 +15,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// LibraryCreator creates Local folders libraries (internal/libraries).
-type LibraryCreator interface {
-	CreateLocalFolders(ctx context.Context, name string) (core.Library, error)
-}
-
 // HandlerDeps wires the owner API. Identifier and Scanner are wave 2's to
 // supply; both may be nil (preview/rescan then explain themselves).
 // ServiceFunc allows late-bound lookup when Service is nil.
 type HandlerDeps struct {
-	Service     *Service
-	ServiceFunc func() *Service
-	Libraries   LibraryCreator
-	Identifier  Identifier
-	Scanner     Scanner
+	Service        *Service
+	ServiceFunc    func() *Service
+	FolderLibrary  func(context.Context, core.LibraryID) error
+	FolderManagers func(context.Context, []Root) map[int64]string
+	Identifier     Identifier
+	Scanner        Scanner
 }
 
 // Handler is the owner console API for Local folders. The app mounts it as
@@ -37,7 +33,6 @@ type HandlerDeps struct {
 //
 // Routes (relative to the extension mount):
 //
-//	POST /libraries            {name}                      create a Local folders library
 //	POST /roots                {libraryId, path}           add a root
 //	GET  /roots?libraryId=                                 list roots
 //	POST /roots/{id}/edit      {path}                      change the folder
@@ -53,10 +48,10 @@ type HandlerDeps struct {
 func Handler(deps HandlerDeps) *http.ServeMux {
 	h := &handler{deps: deps}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /libraries", h.createLibrary)
 	mux.HandleFunc("POST /roots", h.createRoot)
 	mux.HandleFunc("GET /roots", h.listRoots)
 	mux.HandleFunc("POST /roots/{id}/edit", h.editRoot)
+	mux.HandleFunc("POST /roots/{id}/link-mount", h.setLinkMount)
 	mux.HandleFunc("POST /roots/{id}/remove", h.removeRoot)
 	mux.HandleFunc("POST /roots/{id}/rescan", h.rescanRoot)
 	mux.HandleFunc("POST /preview", h.preview)
@@ -93,10 +88,15 @@ func writeErr(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	msg := "Something went wrong"
 	switch {
-	case errors.Is(err, ErrNotFound):
+	case errors.Is(err, ErrNotFound), errors.Is(err, core.ErrNotFound):
 		status, msg = http.StatusNotFound, "Not found"
+	case errors.Is(err, core.ErrNotAvailable):
+		status, msg = http.StatusServiceUnavailable, "Local folders are not available"
 	case errors.Is(err, errEpisodeMapping):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errEpisodeMapping.Error(), "code": "invalid_episode_mapping"})
+		return
+	case errors.Is(err, ErrUnsafeLinkMount):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrUnsafeLinkMount.Error(), "code": "unsafe_link_folder"})
 		return
 	case errors.Is(err, ErrInvalid):
 		status, msg = http.StatusBadRequest, err.Error()
@@ -133,25 +133,6 @@ func queryInt(r *http.Request, name string) int {
 	return n
 }
 
-func (h *handler) createLibrary(w http.ResponseWriter, r *http.Request) {
-	if h.deps.Libraries == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Libraries are not available"})
-		return
-	}
-	var body struct {
-		Name string `json:"name"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	lib, err := h.deps.Libraries.CreateLocalFolders(r.Context(), body.Name)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"library": lib})
-}
-
 func (h *handler) createRoot(w http.ResponseWriter, r *http.Request) {
 	svc := h.service(w)
 	if svc == nil {
@@ -164,7 +145,7 @@ func (h *handler) createRoot(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	root, err := svc.CreateRoot(r.Context(), body.LibraryID, body.Path)
+	root, err := svc.createRoot(r.Context(), body.LibraryID, body.Path, h.deps.FolderLibrary)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -210,14 +191,19 @@ func (h *handler) listRoots(w http.ResponseWriter, r *http.Request) {
 	}
 	type rootStatus struct {
 		Root
-		Progress *ScanProgress `json:"progress"`
+		Progress      *ScanProgress `json:"progress"`
+		FolderManager string        `json:"folderManager,omitempty"`
 	}
 	statuses := make([]rootStatus, 0, len(roots))
+	var managers map[int64]string
+	if h.deps.FolderManagers != nil {
+		managers = h.deps.FolderManagers(r.Context(), roots)
+	}
 	scanner, _ := h.deps.Scanner.(interface {
 		ScanProgress(int64) *ScanProgress
 	})
 	for _, root := range roots {
-		status := rootStatus{Root: root}
+		status := rootStatus{Root: root, FolderManager: managers[root.ID]}
 		if scanner != nil {
 			status.Progress = scanner.ScanProgress(root.ID)
 		}
@@ -254,6 +240,34 @@ func (h *handler) editRoot(w http.ResponseWriter, r *http.Request) {
 	// A moved root scans its new folder straight away.
 	h.registerAndKick(r, root)
 	writeJSON(w, http.StatusOK, map[string]any{"root": root})
+}
+
+func (h *handler) setLinkMount(w http.ResponseWriter, r *http.Request) {
+	svc := h.service(w)
+	if svc == nil {
+		return
+	}
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeErr(w, ErrNotFound)
+		return
+	}
+	var body struct {
+		Path *string `json:"path"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.Path == nil {
+		writeErr(w, ErrInvalid)
+		return
+	}
+	if err := svc.SetLinkMount(r.Context(), id, *body.Path); err != nil {
+		writeErr(w, err)
+		return
+	}
+	h.kickScan(r, id)
+	writeJSON(w, http.StatusOK, map[string]bool{"saved": true})
 }
 
 func (h *handler) removeRoot(w http.ResponseWriter, r *http.Request) {
@@ -343,7 +357,7 @@ func (h *handler) needsLook(w http.ResponseWriter, r *http.Request) {
 	if svc == nil {
 		return
 	}
-	items, err := svc.NeedsLook(r.Context(), queryLibrary(r), queryInt(r, "limit"))
+	items, err := svc.needsLook(r.Context(), queryLibrary(r), int64(queryInt(r, "rootId")), queryInt(r, "limit"))
 	if err != nil {
 		writeErr(w, err)
 		return

@@ -26,6 +26,7 @@ type versionsEditionsFake struct {
 	clearCalls   int
 	lastCleared  string
 	slotRequests int
+	awaitPicker  bool
 }
 
 func (f *versionsEditionsFake) Editions(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey) ([]frontend.Version, error) {
@@ -47,10 +48,14 @@ func (f *versionsEditionsFake) Variants(ctx context.Context, req frontend.Resolv
 	return f.VersionSlots(ctx, req, max, true)
 }
 
-func (f *versionsEditionsFake) VersionSlots(_ context.Context, _ frontend.ResolveRequest, _ int, _ bool) ([]frontend.ReleaseVariant, error) {
+func (f *versionsEditionsFake) VersionSlots(ctx context.Context, _ frontend.ResolveRequest, _ int, _ bool) ([]frontend.ReleaseVariant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.slotRequests++
+	if f.awaitPicker && frontend.LocalResponse(ctx) {
+		return nil, nil
+	}
+	f.awaitPicker = false
 	out := append([]frontend.ReleaseVariant(nil), f.slots...)
 	if f.choice == nil {
 		for i := range out {
@@ -758,6 +763,67 @@ func TestPluginVersionsEndpointW152ShapeAndClearChoice(t *testing.T) {
 	}
 }
 
+func TestPluginVideoPickerFillsColdSessionVersions(t *testing.T) {
+	key := frontend.PluginKey(77)
+	const (
+		playingID = "rel-dv-remux"
+		otherID   = "kind:1080p"
+		playing   = "00000000-0000-4000-8000-000000000201"
+		other     = "00000000-0000-4000-8000-000000000202"
+	)
+	editions := &versionsEditionsFake{
+		awaitPicker: true,
+		slots: []frontend.ReleaseVariant{
+			{ID: playingID, Release: frontend.Release{ID: playingID, Info: frontend.ReleaseInfo{Height: 2160}}},
+			{ID: otherID, Release: frontend.Release{ID: otherID, Info: frontend.ReleaseInfo{Height: 1080}}},
+		},
+	}
+	handles := &versionsHandlesFake{item: key, toUUID: map[string]string{playingID: playing, otherID: other}}
+	handler := mountVersionsVela(t, key, editions, handles, &versionsSessionsFake{})
+	titleID := ids.RatingKeyGUID(key)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, velaReq("POST", "/vela/v0/playback", `{"idempotencyKey":"plugin-play","titleId":"`+titleID+`","client":{"device":{"id":"dev-1"},"hls":true}}`))
+	if w.Code != 200 {
+		t.Fatalf("POST playback %d: %s", w.Code, w.Body.String())
+	}
+	var plan struct{ SessionID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	sessionPath := "/vela/v0/sessions/" + plan.SessionID
+	// Let the initial cold, local projection run before the picker refresh.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		editions.mu.Lock()
+		coldRead := editions.slotRequests != 0 && editions.awaitPicker
+		editions.mu.Unlock()
+		if coldRead {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session did not read the cold menu locally")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, velaReq("GET", "/vela/v0/titles/"+titleID+"/versions", ""))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), other) {
+		t.Fatalf("title picker %d: %s", w.Code, w.Body.String())
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		w = httptest.NewRecorder()
+		handler.ServeHTTP(w, velaReq("GET", sessionPath, ""))
+		if w.Code == 200 && strings.Contains(w.Body.String(), other) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session did not publish the refreshed version menu: %d %s", w.Code, w.Body.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type versionHealthEditionsFake struct {
 	*versionsEditionsFake
 	failed string
@@ -1020,5 +1086,62 @@ func TestVelaDiscVersionsUseDistinctMediaLabels(t *testing.T) {
 	}
 	if got := reply.Versions[1]["label"]; got != "DVD · SD · 9.4 GB · Version 2" {
 		t.Errorf("second label = %q", got)
+	}
+}
+
+// The resolver's rows for a title with two cuts reach Vela's version sheet
+// with each cut named: every row's label leads with its cut and carries it as
+// the edition, and Auto names its pick's cut once.
+func TestVelaVersionsNameEachCut(t *testing.T) {
+	movieKey := frontend.MovieKey(603)
+	movieGUID := ids.RatingKeyGUID(movieKey)
+	uhd := func(id, name, edition string, sizeGB int64) frontend.Release {
+		return frontend.Release{ID: id, Name: name, Size: sizeGB << 30, Info: frontend.ReleaseInfo{
+			Height: 2160, Source: frontend.Source("bluray"), VideoCodec: "hevc", AudioCodec: "dts", Channels: "5.1", Edition: edition,
+		}}
+	}
+	theatricalA := uhd("theatrical-a", "The.Martian.2015.2160p.UHD.BluRay.x265.DTS-HD.MA.5.1-GRP", "", 40)
+	theatricalB := uhd("theatrical-b", "The.Martian.2015.2160p.UHD.BluRay.x265.DTS-HD.MA.5.1-OTHER", "", 38)
+	extendedA := uhd("extended-a", "The.Martian.2015.EXTENDED.2160p.UHD.BluRay.x265.DTS-HD.MA.5.1-GRP", "Extended", 35)
+	estimated := frontend.MediaInfo{Estimated: true}
+	editions := &versionsEditionsFake{slots: []frontend.ReleaseVariant{
+		{ID: "slot:auto", Auto: true, Availability: frontend.VersionCached, Release: theatricalA, Info: estimated, MenuEdition: "Theatrical"},
+		{ID: "theatrical-b", Availability: frontend.VersionCached, Release: theatricalB, Info: estimated, MenuEdition: "Theatrical"},
+		{ID: "extended-a", Availability: frontend.VersionFetch, Release: extendedA, Info: estimated, Edition: "Extended", MenuEdition: "Extended", EditionSlot: true},
+	}}
+	handles := &versionsHandlesFake{item: movieKey, toUUID: map[string]string{
+		"slot:auto":    "11111111-1111-4111-8111-111111111111",
+		"theatrical-b": "22222222-2222-4222-8222-222222222222",
+		"extended-a":   "33333333-3333-4333-8333-333333333333",
+	}}
+	handler := mountVersionsVela(t, movieKey, editions, handles, &versionsSessionsFake{})
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, velaReq("GET", "/vela/v0/titles/"+movieGUID+"/versions", ""))
+	if w.Code != 200 {
+		t.Fatalf("GET versions %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Versions []struct {
+			ID      string `json:"id"`
+			Label   string `json:"label"`
+			Edition string `json:"edition"`
+		} `json:"versions"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Versions) != 3 {
+		t.Fatalf("versions = %+v, want Auto and one row per listed copy", resp.Versions)
+	}
+	auto, theatrical, extended := resp.Versions[0], resp.Versions[1], resp.Versions[2]
+	if !strings.HasPrefix(auto.Label, "Auto · Theatrical · ") || strings.Count(auto.Label, "Auto") != 1 || auto.Edition != "Theatrical" {
+		t.Fatalf("Auto = %+v, want its pick's cut named once", auto)
+	}
+	if !strings.HasPrefix(theatrical.Label, "Theatrical · 2160p") || theatrical.Edition != "Theatrical" {
+		t.Fatalf("Theatrical row = %+v", theatrical)
+	}
+	if !strings.HasPrefix(extended.Label, "Extended · 2160p") || extended.Edition != "Extended" {
+		t.Fatalf("Extended row = %+v", extended)
 	}
 }

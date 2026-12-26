@@ -84,10 +84,11 @@ func (s *httpSource) readAheadDialUrgent(epoch context.Context) bool {
 		lowWater = minReadAheadBytes
 	}
 	end := min(f.size, playhead+lowWater)
-	f.bmu.Lock()
-	defer f.bmu.Unlock()
 	for idx := playhead / f.e.block; idx*f.e.block < end; idx++ {
-		if f.edges[idx] == nil && !f.mem.Contains(idx) && !f.presentOnDiskLocked(idx) {
+		f.bmu.Lock()
+		held := f.edges[idx] != nil || f.mem.Contains(idx)
+		f.bmu.Unlock()
+		if !held && !f.onDisk(idx) {
 			return true
 		}
 	}
@@ -101,6 +102,7 @@ type sourceSustain struct {
 	rateBytes           int64
 	logAt               time.Time
 	logBytes, delivered int64
+	sequentialBytes     int64 // forward bytes delivered since the last seek
 	playhead            int64 // completed forward bytes within the current seek epoch
 }
 
@@ -128,7 +130,13 @@ func (s *httpSource) recordConsumption(n int, off int64, epoch context.Context) 
 	s.mu.Lock()
 	m := &s.sustain
 	if epoch == s.raCtx {
-		m.playhead = max(m.playhead, off+int64(n))
+		end := off + int64(n)
+		if off <= m.playhead {
+			m.sequentialBytes += max(0, end-m.playhead)
+		} else {
+			m.sequentialBytes = 0
+		}
+		m.playhead = max(m.playhead, end)
 	}
 	// HLS and DASH pull in bursts and can overlap byte ranges. Keep the
 	// byte counter across range epochs and idle gaps, and use epochs only
@@ -155,19 +163,21 @@ func (s *httpSource) recordConsumption(n int, off int64, epoch context.Context) 
 	last := (end - 1) / f.e.block
 	var inFlight, buffered int64
 	contiguous := true
-	f.bmu.Lock()
 	for idx := playhead / f.e.block; idx <= last; idx++ {
 		bytes := min(end, idx*f.e.block+f.blockLen(idx)) - max(playhead, idx*f.e.block)
-		ready := f.edges[idx] != nil || f.mem.Contains(idx) || f.presentOnDiskLocked(idx)
-		if fl := f.flights[idx]; fl != nil {
+		f.bmu.Lock()
+		ready, flying := f.edges[idx] != nil || f.mem.Contains(idx), f.flights[idx] != nil
+		f.bmu.Unlock()
+		if flying {
 			inFlight += bytes
 		}
-		if contiguous && ready {
+		if contiguous && (ready || f.onDisk(idx)) {
 			buffered += bytes
 		} else {
 			contiguous = false
 		}
 	}
+	f.bmu.Lock()
 	runs, tput := f.runCount, f.tput
 	var samples [32]time.Duration
 	count := int(min(f.ttfbNext, uint64(len(samples))))

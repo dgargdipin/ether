@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -107,13 +108,41 @@ func matchFilter(t core.Title, f core.Filter) bool {
 	if f.Type != "" && f.Type != t.Type {
 		return false
 	}
+	if t.Adult || slices.Contains(f.ExcludeKeys, t.Key) || (f.IncludeKeys != nil && !slices.Contains(f.IncludeKeys, t.Key)) {
+		return false
+	}
+	// Test files are unrated and have no viewer tags or collection labels.
+	if f.MaxContentRating != "" || f.MinContentRating != "" || len(f.RequireViewerTags) > 0 ||
+		len(f.RequireAnyTags) > 0 || len(f.IncludeCollectionNames) > 0 {
+		return false
+	}
+	unrated := func(rating string) bool {
+		return strings.EqualFold(strings.TrimSpace(rating), "NR") || strings.EqualFold(strings.TrimSpace(rating), "None")
+	}
+	if (len(f.ContentRatings) > 0 && !slices.ContainsFunc(f.ContentRatings, unrated)) || slices.ContainsFunc(f.ExcludeContentRatings, unrated) {
+		return false
+	}
+	for _, blocked := range f.ExcludeKeywords {
+		for _, keyword := range t.Keywords {
+			if strings.EqualFold(strings.TrimSpace(blocked), strings.TrimSpace(keyword)) {
+				return false
+			}
+		}
+	}
+	for _, blocked := range f.ExcludeGenres {
+		for _, genre := range t.Genres {
+			if strings.EqualFold(strings.TrimSpace(blocked), strings.TrimSpace(genre)) {
+				return false
+			}
+		}
+	}
 	if f.YearFrom > 0 && t.Year < f.YearFrom || f.YearTo > 0 && t.Year > f.YearTo {
 		return false
 	}
 	if f.Query != "" && !strings.Contains(strings.ToLower(t.Title), strings.ToLower(f.Query)) {
 		return false
 	}
-	if len(f.Genres) > 0 || len(f.Countries) > 0 || len(f.ContentRatings) > 0 || f.Collection != 0 || f.Person != 0 || f.Studio != "" {
+	if len(f.Genres) > 0 || len(f.Countries) > 0 || f.Collection != 0 || f.Person != 0 || f.Studio != "" {
 		return false // local files carry no such metadata
 	}
 	if f.MaxRuntime > 0 && t.Runtime > f.MaxRuntime || f.MinRuntime > 0 && t.Runtime < f.MinRuntime {
@@ -122,7 +151,10 @@ func matchFilter(t core.Title, f core.Filter) bool {
 	return true
 }
 
-func (c catalog) Browse(_ context.Context, q core.BrowseQuery) (core.Page, error) {
+func (c catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+	if err := ctx.Err(); err != nil {
+		return core.Page{}, err
+	}
 	var all []core.Title
 	for _, f := range c.lib.files() {
 		if matchFilter(f.title, q.Filter) && (!q.Filter.KnownAddedDate || (!f.title.Released.IsZero() && !f.title.Released.After(time.Now()))) {
@@ -155,7 +187,7 @@ func (c catalog) Browse(_ context.Context, q core.BrowseQuery) (core.Page, error
 	if q.Limit > 0 {
 		hi = min(lo+q.Limit, total)
 	}
-	return core.Page{Items: all[lo:hi], Total: total}, nil
+	return core.Page{Items: all[lo:hi], Total: total, TotalExact: true}, nil
 }
 
 func (c catalog) Search(_ context.Context, query string, types []core.MediaType, limit int) ([]core.Title, error) {

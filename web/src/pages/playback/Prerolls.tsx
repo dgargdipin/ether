@@ -1,7 +1,6 @@
 import {
   Badge,
   Button,
-  PagedTable,
   SettingsRow,
   SettingsSection,
   Switch,
@@ -13,6 +12,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Field, Segmented } from "../../components/fields";
+import { PagedTable, type PagedColumn } from "../../components/PagedTable";
 import "../../components/paged-table-toolbar.css";
 import { useViewers, viewerName } from "../../components/pickers";
 import { t, tn } from "../../i18n";
@@ -132,11 +132,12 @@ export function Prerolls({ part }: { part: "settings" | "list" }) {
   const open = (id?: string) => setDrawer((d) => ({ open: true, id, n: d.n + 1 }));
   const entry = drawer.id ? items?.find((p) => p.id === drawer.id) : undefined;
 
-  const columns = useMemo(
+  const columns = useMemo<PagedColumn<Preroll>[]>(
     () => [
       {
         key: "video",
         header: t("Video"),
+        mobileRole: "primary",
         search: (p: Preroll) => p.name,
         sortValue: (p: Preroll) => p.name.toLowerCase(),
         cell: (p: Preroll) => <VideoCell preroll={p} />,
@@ -144,8 +145,9 @@ export function Prerolls({ part }: { part: "settings" | "list" }) {
       {
         key: "before",
         header: t("Plays before"),
+        mobileRole: "meta",
         cell: (p: Preroll) => (
-          <span className="block max-w-64 text-sm text-fg">
+          <span className="block text-sm text-fg md:max-w-64">
             {describePlaysBefore(p, nameOfCollection)}
           </span>
         ),
@@ -153,8 +155,9 @@ export function Prerolls({ part }: { part: "settings" | "list" }) {
       {
         key: "who",
         header: t("Who"),
+        mobileRole: "meta",
         cell: (p: Preroll) => (
-          <span className="block max-w-56 text-sm text-fg-muted">
+          <span className="block text-sm text-fg-muted md:max-w-56">
             {describeWho(p, nameOfViewer)}
           </span>
         ),
@@ -162,6 +165,7 @@ export function Prerolls({ part }: { part: "settings" | "list" }) {
       {
         key: "often",
         header: t("How often"),
+        mobileRole: "meta",
         cell: (p: Preroll) => (
           <span className="text-sm text-fg-muted">{describeFrequency(p.frequency)}</span>
         ),
@@ -169,6 +173,7 @@ export function Prerolls({ part }: { part: "settings" | "list" }) {
       {
         key: "plays",
         header: t("Last 30 days"),
+        mobileRole: "meta",
         align: "right" as const,
         sortValue: (p: Preroll) => p.plays30d,
         cell: (p: Preroll) => (
@@ -180,6 +185,7 @@ export function Prerolls({ part }: { part: "settings" | "list" }) {
       {
         key: "on",
         header: t("On"),
+        mobileRole: "badge",
         align: "right" as const,
         cell: (p: Preroll) => (
           // The row opens the drawer; the switch only turns the pre-roll on or off.

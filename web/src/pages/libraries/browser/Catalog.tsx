@@ -1,11 +1,14 @@
 import { SubtabNav } from "../../../components/layout";
-import { Button, EmptyState, Popover, toast } from "@braedonsaunders/appkit-ui";
+import { Button, EmptyState, Popover, Select, toast } from "@braedonsaunders/appkit-ui";
 import {
   ArrowRight,
   ChevronDown,
+  Ellipsis,
   FolderPlus,
   LayoutGrid,
   List,
+  ListChecks,
+  ListFilter,
   ListMinus,
   LoaderCircle,
   Plus,
@@ -29,7 +32,7 @@ import { ErrorPanel, PosterSkeletons } from "../../../components/feedback";
 import { ToolbarPicker } from "../../../components/ToolbarPicker";
 import { localized, t, tn, tx } from "../../../i18n";
 import { api, apiFetch, errorMessage } from "../../../lib/api";
-import { useAsync, useDebouncedValue } from "../../../lib/hooks";
+import { useAsync, useDebouncedValue, useMediaQuery } from "../../../lib/hooks";
 import type { CollectionSpec } from "../../../lib/contract";
 import { normalizeSpec } from "../../../lib/rules";
 import { editCollectionMembers } from "../../collections/members";
@@ -37,6 +40,7 @@ import { newCollectionHref } from "../../collections/links";
 import { CreateTitleDrawer, type ManualTitleSeed } from "./CreateTitleDrawer";
 import { UnmatchedFiles } from "./UnmatchedFiles";
 import { useCatalogWatchlist } from "./useCatalogWatchlist";
+import { LibraryPicks } from "./LibraryPicks";
 import { TitleInspector } from "./TitleInspector";
 import { CatalogueResults, type CatalogueCard } from "./CatalogueResults";
 import { BulkTitleTags } from "./BulkTitleTags";
@@ -174,7 +178,7 @@ function AddToCollectionPicker({
               role="menuitem"
               disabled={saving}
               onClick={() => void pickCollection(choice)}
-              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50 max-md:min-h-10"
             >
               <span className="min-w-0 flex-1 truncate font-medium">{choice.name}</span>
             </button>
@@ -186,7 +190,7 @@ function AddToCollectionPicker({
           role="menuitem"
           disabled={saving}
           onClick={createNew}
-          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm font-medium text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm font-medium text-fg transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50 max-md:min-h-10"
         >
           <Plus size={14} className="shrink-0 text-fg-muted" aria-hidden />
           <span className="min-w-0 flex-1 truncate">{t("New collection")}</span>
@@ -228,6 +232,8 @@ export function CatalogBrowser({
   libraryScope?: {
     id?: number;
     type: string;
+    name?: string;
+    acceptsPickedTitles?: boolean;
     arrSource?: string;
     hasLocalFiles?: boolean;
     collectionId?: number;
@@ -240,6 +246,9 @@ export function CatalogBrowser({
   refreshHealth: () => Promise<void>;
 }) {
   const { dashboard } = useApp();
+  const isPhone = useMediaQuery("(max-width: 767px)");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [filterPickerOpen, setFilterPickerOpen] = useState(false);
   const [removingMembers, setRemovingMembers] = useState(false);
   const removeMembers = async (keys: string[], onDone: () => void) => {
     if (!libraryScope?.collectionId || removingMembers) return;
@@ -264,7 +273,7 @@ export function CatalogBrowser({
     }
   }, []);
   const query = params.get("q") ?? "";
-  const debouncedQuery = useDebouncedValue(query, 300);
+  const debouncedQuery = useDebouncedValue(query, 150);
   const type = libraryScope
     ? libraryScope.type
     : ["movie", "show"].includes(params.get("type") ?? "")
@@ -308,6 +317,7 @@ export function CatalogBrowser({
   const canBrowseUnmatched = canAdd && libraryScope?.hasLocalFiles === true;
   const unmatched = canBrowseUnmatched && params.get("unmatched") === "1";
   const [lookupOpen, setLookupOpen] = useState(false);
+  const [picking, setPicking] = useState(false);
   // Router transitions can update the URL before the previous controls commit.
   // Merge rapid interactions into the latest requested state, not a stale render.
   const latestParams = useRef(params);
@@ -363,6 +373,7 @@ export function CatalogBrowser({
                 ...ruleFilter,
                 libraryId,
                 q: debouncedQuery,
+                lexical: "1",
                 type,
                 genre,
                 decade,
@@ -475,9 +486,24 @@ export function CatalogBrowser({
   const regularResults = collection
     ? { ...members, data: collectionPage }
     : { ...browsed, data: browsed.data ?? undefined };
+  const currentBrowse = browsed.data?.requestKey === browseRequestKey ? browsed.data : undefined;
   const regularBusy =
-    regularResults.loading || query !== debouncedQuery || advancedRaw !== advanced;
-  const ai = useCatalogAISearch(cursorIdentity, query, type);
+    regularResults.loading ||
+    query !== debouncedQuery ||
+    advancedRaw !== advanced ||
+    (!collection && !currentBrowse && !regularResults.error);
+  const describeParams = new URLSearchParams({
+    ...ruleFilter,
+    describe: "1",
+    q: query,
+    type,
+    genre,
+    decade,
+    waiting: waiting ? "1" : "",
+  });
+  if (libraryId) describeParams.set("libraryId", String(libraryId));
+  if (filterParam) describeParams.set("filter", filterParam);
+  const ai = useCatalogAISearch(cursorIdentity, query, `/catalog/browse?${describeParams}`);
   const requestedAIQuery = useRef<string | null>(null);
   const startAISearch = (text: string) => {
     if (text === query) void ai.start();
@@ -485,65 +511,75 @@ export function CatalogBrowser({
   };
   const aiResult = !collection ? ai.result : null;
   const aiActive = !!aiResult;
+  const titleQuery = currentBrowse?.titleQuery === true;
+  const mayDescribe =
+    !collection &&
+    (!type || type === "movie" || type === "show") &&
+    page === 1 &&
+    !!query.trim() &&
+    !regularResults.error &&
+    !titleQuery &&
+    (query.trim().split(/\s+/).length >= 2 || currentBrowse?.items.length === 0);
+  const waitingForDescription =
+    !aiResult && mayDescribe && (ai.checking || (ai.enabled && !regularBusy && !!currentBrowse));
   useEffect(() => {
+    if (!ai.enabled) return;
     if (requestedAIQuery.current === query) {
       requestedAIQuery.current = null;
       void ai.start();
-      return;
-    }
-    if (
-      !collection &&
-      ai.enabled &&
-      !aiResult &&
-      query.trim() &&
-      !regularBusy &&
-      !regularResults.error &&
-      page === 1 &&
-      browsed.data?.requestKey === browseRequestKey &&
-      browsed.data.items.length === 0
-    )
+    } else if (mayDescribe && ai.enabled && !aiResult && !regularBusy && currentBrowse) {
       void ai.start();
-  }, [
-    collection,
-    ai.enabled,
-    aiResult,
-    query,
-    regularBusy,
-    regularResults.error,
-    page,
-    browsed.data,
-    browseRequestKey,
-    ai.start,
-  ]);
+    }
+  }, [ai.enabled, aiResult, ai.start, currentBrowse, mayDescribe, query, regularBusy]);
+
+  const mergedItems = useMemo(() => {
+    const titleItems = currentBrowse?.items ?? [];
+    if (!aiResult) return titleItems;
+    const describedItems = page === 1 ? (aiResult.items ?? []) : [];
+    const rankedItems = titleQuery
+      ? [...titleItems, ...describedItems]
+      : [...describedItems, ...titleItems];
+    const seen = new Set<string>();
+    return rankedItems.filter((item) => {
+      if (seen.has(item.key)) return false;
+      seen.add(item.key);
+      return true;
+    });
+  }, [aiResult, currentBrowse, page, titleQuery]);
   const results = aiResult
     ? {
-        data: aiResult.preview,
+        data: { items: mergedItems, total: mergedItems.length },
         loading: aiResult.busy,
-        error: aiResult.error
-          ? new Error(
-              t(
-                "AI search is unavailable or could not interpret this request. Try again or use filters.",
-              ),
-            )
-          : null,
+        error:
+          aiResult.error && mergedItems.length === 0
+            ? new Error(
+                t(
+                  "AI search is unavailable or could not interpret this request. Try again or use filters.",
+                ),
+              )
+            : null,
         reload: ai.start,
       }
     : regularResults;
-  const busy = aiResult ? aiResult.busy : regularBusy;
+  const busy = aiResult ? aiResult.busy : regularBusy || waitingForDescription;
   const currentCount = count.data?.key === countKey ? count.data : null;
   const total = aiResult
-    ? (aiResult.preview?.total ?? 0)
+    ? mergedItems.length
     : (currentCount?.total ??
       (results.data?.total ?? 0) + (collection ? 0 : (page - 1) * PAGE_SIZE));
   const totalExact =
     aiActive || collection || currentCount?.totalExact || browsed.data?.totalExact !== false;
-  const items = results.data?.items ?? [];
+  const items = aiResult || collection ? (results.data?.items ?? []) : (currentBrowse?.items ?? []);
+  const libraryToolbar = !!libraryScope?.id;
   const [visibleKeys, setVisibleKeys] = useState<string[]>([]);
-  const keys = Array.from(new Set([...visibleKeys, ...(selected ? [selected] : [])]));
+  const keys = Array.from(
+    new Set([...(libraryToolbar ? [] : visibleKeys), ...(selected ? [selected] : [])]),
+  );
   const {
     viewers,
     error: watchlistError,
     watchButton,
+    watchlistAction,
     watchlistPicker,
     addBulkWatchlist,
   } = useCatalogWatchlist(keys);
@@ -560,13 +596,220 @@ export function CatalogBrowser({
     latestParams.current = next;
     setParams(next);
   };
-  const libraryToolbar = !!libraryScope?.id;
+  const adaptiveToolbar = embedded && libraryToolbar && !isPhone;
+  const compactMobileToolbar = isPhone && libraryToolbar && !unmatched;
+  const addTitle = () => {
+    if (libraryScope?.acceptsPickedTitles) {
+      setPicking(true);
+      return;
+    }
+    setCreate({
+      libraryId: libraryScope?.id,
+      libraryType: libraryScope?.type === "show" ? "show" : "movie",
+      type: libraryScope?.type === "show" ? "show" : "movie",
+    });
+  };
   const [selectionToolbar, setSelectionToolbar] = useState<HTMLDivElement | null>(null);
+  const [moreToolsOpen, setMoreToolsOpen] = useState(false);
+  const selectionControlRef = useRef<{
+    selectLoaded: () => void;
+    enterSelectionMode: () => void;
+  } | null>(null);
   const reverseSortLabel = t("Reverse sort direction");
   const reverseSecondarySortLabel = t("Reverse secondary sort");
+  const resolvedHeaderActions =
+    typeof headerActions === "function"
+      ? headerActions(
+          aiResult ? (aiResult.items?.length && !aiResult.busy ? aiResult.spec : undefined) : null,
+        )
+      : headerActions;
+  const hasActiveViewers = (viewers ?? []).some((v) => v.accessStatus !== "inactive");
+  const mobileMoreMenu = (
+    <Popover
+      open={moreOpen}
+      onOpenChange={setMoreOpen}
+      align="end"
+      side="bottom"
+      className="w-72 max-w-[calc(100vw-2rem)] max-h-[min(75dvh,32rem)] overflow-y-auto space-y-3 p-3"
+      trigger={
+        <Button
+          size="icon"
+          variant="outline"
+          className="shrink-0 max-md:h-10 max-md:w-10"
+          aria-label={t("More")}
+          aria-expanded={moreOpen}
+          onClick={() => setMoreOpen((v) => !v)}
+        >
+          <Ellipsis size={16} aria-hidden />
+        </Button>
+      }
+    >
+      <div className="grid grid-cols-2 gap-1.5" role="group" aria-label={t("Catalog layout")}>
+        <Button
+          size="sm"
+          variant={!list ? "secondary" : "outline"}
+          className="max-md:min-h-10"
+          aria-pressed={!list}
+          onClick={() => {
+            update("view", "");
+            setMoreOpen(false);
+          }}
+        >
+          <LayoutGrid size={14} aria-hidden />
+          {t("Poster view")}
+        </Button>
+        <Button
+          size="sm"
+          variant={list ? "secondary" : "outline"}
+          className="max-md:min-h-10"
+          aria-pressed={list}
+          onClick={() => {
+            update("view", "list");
+            setMoreOpen(false);
+          }}
+        >
+          <List size={14} aria-hidden />
+          {t("List view")}
+        </Button>
+      </div>
+      {!collection && canAdd ? (
+        <Button
+          size="sm"
+          variant="outline"
+          className="w-full justify-start gap-2 max-md:min-h-10"
+          aria-expanded={filterPickerOpen}
+          onClick={() => {
+            setMoreOpen(false);
+            setFilterPickerOpen((v) => !v);
+          }}
+        >
+          <ListFilter size={14} aria-hidden />
+          {t("Filter")}
+        </Button>
+      ) : null}
+      {!collection ? (
+        <div className="space-y-2 border-t border-border pt-2.5">
+          <div className="flex items-center gap-1.5">
+            <Select
+              sheetTitle={t("Sort titles")}
+              aria-label={t("Sort titles")}
+              className="min-w-0 flex-1"
+              value={sort}
+              onChange={(e) => update("sort", e.target.value)}
+            >
+              {SORTS.map((s) => (
+                <option key={s.value} value={s.value}>
+                  {s.label}
+                </option>
+              ))}
+            </Select>
+            <Button
+              size="icon"
+              variant="outline"
+              className="shrink-0 max-md:h-10 max-md:w-10"
+              aria-label={reverseSortLabel}
+              onClick={() => update("desc", desc ? "0" : "1")}
+            >
+              <ArrowRight size={14} className={desc ? "rotate-90" : "-rotate-90"} aria-hidden />
+            </Button>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Select
+              sheetTitle={t("Secondary sort")}
+              aria-label={t("Secondary sort")}
+              className="min-w-0 flex-1"
+              value={params.get("secondarySort") || ""}
+              onChange={(e) => update("secondarySort", e.target.value)}
+            >
+              <option value="">{t("Then by…")}</option>
+              {SORTS.map((s) => (
+                <option key={s.value} value={s.value}>
+                  {s.label}
+                </option>
+              ))}
+            </Select>
+            {secondarySort ? (
+              <Button
+                size="icon"
+                variant="outline"
+                className="shrink-0 max-md:h-10 max-md:w-10"
+                aria-label={reverseSecondarySortLabel}
+                onClick={() => update("secondaryDesc", secondaryDesc ? "0" : "1")}
+              >
+                <ArrowRight
+                  size={14}
+                  className={secondaryDesc ? "rotate-90" : "-rotate-90"}
+                  aria-hidden
+                />
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      {aiResult?.busy ? (
+        <Button
+          size="sm"
+          variant="outline"
+          className="w-full max-md:min-h-10"
+          onClick={() => {
+            ai.stop();
+            setMoreOpen(false);
+          }}
+        >
+          {t("Stop")}
+        </Button>
+      ) : null}
+      {hasActiveViewers ? (
+        <div className="border-t border-border pt-2.5">{watchlistPicker(false, true)}</div>
+      ) : null}
+      <div className="grid gap-1.5 border-t border-border pt-2.5">
+        <Button
+          size="sm"
+          variant="outline"
+          className="w-full justify-start gap-2 max-md:min-h-10"
+          onClick={() => {
+            setMoreOpen(false);
+            setLookupOpen(true);
+          }}
+        >
+          <Search size={14} aria-hidden />
+          {t("Find on TMDB")}
+        </Button>
+        {canBrowseUnmatched ? (
+          <Button
+            size="sm"
+            variant="outline"
+            className="w-full justify-start gap-2 max-md:min-h-10"
+            aria-pressed={unmatched}
+            onClick={() => {
+              setMoreOpen(false);
+              update("unmatched", unmatched ? "" : "1");
+            }}
+          >
+            {t("Unmatched files")}
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          variant="outline"
+          className="w-full justify-start gap-2 max-md:min-h-10"
+          disabled={busy}
+          onClick={() => {
+            setMoreOpen(false);
+            void results.reload();
+            void refreshHealth();
+          }}
+        >
+          <RefreshCw size={14} className={busy ? "animate-spin" : ""} aria-hidden />
+          {t("Reload catalog")}
+        </Button>
+        {resolvedHeaderActions}
+      </div>
+    </Popover>
+  );
   const viewTools = (
     <div className="catalog-tools catalog-view-tools">
-      {watchlistPicker(libraryToolbar && list)}
+      {watchlistPicker(adaptiveToolbar)}
       <CatalogToolbarAction
         collapse="find"
         variant="ghost"
@@ -628,7 +871,7 @@ export function CatalogBrowser({
           {t("Stop")}
         </Button>
       ) : null}
-      {collection || aiActive ? null : (
+      {collection ? null : (
         <ToolbarPicker
           className="catalog-sort-picker"
           ariaLabel={t("Sort titles")}
@@ -637,15 +880,17 @@ export function CatalogBrowser({
           onChange={(v) => update("sort", v)}
         />
       )}
-      {!collection && !aiActive ? (
+      {!collection ? (
         <>
-          <ToolbarPicker
-            className="catalog-sort-picker"
-            ariaLabel={t("Secondary sort")}
-            value={params.get("secondarySort") || ""}
-            onChange={(v) => update("secondarySort", v)}
-            options={[{ value: "", label: t("Then by…") }, ...SORTS]}
-          />
+          {!libraryToolbar ? (
+            <ToolbarPicker
+              className="catalog-sort-picker"
+              ariaLabel={t("Secondary sort")}
+              value={params.get("secondarySort") || ""}
+              onChange={(v) => update("secondarySort", v)}
+              options={[{ value: "", label: t("Then by…") }, ...SORTS]}
+            />
+          ) : null}
           <CatalogToolbarTooltip label={reverseSortLabel}>
             <Button
               size="sm"
@@ -657,7 +902,7 @@ export function CatalogBrowser({
               <ArrowRight size={14} className={desc ? "rotate-90" : "-rotate-90"} aria-hidden />
             </Button>
           </CatalogToolbarTooltip>
-          {secondarySort ? (
+          {!libraryToolbar && secondarySort ? (
             <CatalogToolbarTooltip label={reverseSecondarySortLabel}>
               <Button
                 size="sm"
@@ -676,6 +921,86 @@ export function CatalogBrowser({
           ) : null}
         </>
       ) : null}
+      {libraryToolbar && (!collection || items.length > 0) ? (
+        <Popover
+          open={moreToolsOpen}
+          onOpenChange={setMoreToolsOpen}
+          align="end"
+          side="bottom"
+          className="w-64 p-3"
+          trigger={
+            <CatalogToolbarTooltip label={t("More options")}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="catalog-toolbar-icon"
+                aria-label={t("More options")}
+                aria-haspopup="dialog"
+                aria-expanded={moreToolsOpen}
+                onClick={() => setMoreToolsOpen((open) => !open)}
+              >
+                <Ellipsis size={16} aria-hidden />
+              </Button>
+            </CatalogToolbarTooltip>
+          }
+        >
+          <div className="space-y-3">
+            {!collection ? (
+              <div className="space-y-2">
+                <label className="grid gap-1 text-xs font-medium text-fg-muted">
+                  <span>{t("Then by…")}</span>
+                  <Select
+                    sheetTitle={t("Secondary sort")}
+                    aria-label={t("Secondary sort")}
+                    value={params.get("secondarySort") || ""}
+                    onChange={(event) => update("secondarySort", event.target.value)}
+                  >
+                    <option value="">{t("None")}</option>
+                    {SORTS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                {secondarySort ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full justify-start"
+                    onClick={() => update("secondaryDesc", secondaryDesc ? "0" : "1")}
+                  >
+                    <ArrowRight
+                      size={14}
+                      className={secondaryDesc ? "rotate-90" : "-rotate-90"}
+                      aria-hidden
+                    />
+                    {reverseSecondarySortLabel}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+            {!collection && items.length > 0 ? (
+              <div role="separator" className="border-t border-border" />
+            ) : null}
+            {items.length > 0 ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="w-full justify-start"
+                onClick={() => {
+                  setMoreToolsOpen(false);
+                  if (list) selectionControlRef.current?.enterSelectionMode();
+                  else selectionControlRef.current?.selectLoaded();
+                }}
+              >
+                <ListChecks size={14} aria-hidden />
+                {list ? t("Select") : t("Select loaded titles")}
+              </Button>
+            ) : null}
+          </div>
+        </Popover>
+      ) : null}
     </div>
   );
   return (
@@ -686,57 +1011,59 @@ export function CatalogBrowser({
     >
       <CatalogFilterBar
         unified={libraryToolbar}
-        adaptiveToolbar={embedded && libraryToolbar && list}
+        compactMobile={compactMobileToolbar}
+        adaptiveToolbar={adaptiveToolbar}
+        hideFilterButton={compactMobileToolbar && canAdd}
+        pickerOpen={compactMobileToolbar ? filterPickerOpen : undefined}
+        onPickerOpenChange={compactMobileToolbar ? setFilterPickerOpen : undefined}
         leading={heading ? <h1 className="catalog-page-title">{heading}</h1> : undefined}
         actions={
-          <>
-            {canBrowseUnmatched ? (
-              <Button
-                variant="outline"
-                size="sm"
-                aria-pressed={unmatched}
-                onClick={() => update("unmatched", unmatched ? "" : "1")}
-              >
-                {t("Unmatched files")}
-              </Button>
-            ) : null}
-            {typeof headerActions === "function"
-              ? headerActions(
-                  aiResult
-                    ? aiResult.preview && !aiResult.busy
-                      ? aiResult.spec
-                      : undefined
-                    : null,
-                )
-              : headerActions}
-            {canAdd ? (
-              <CatalogToolbarAction
-                collapse="add"
-                label={t("Add title")}
-                icon={<Plus size={15} />}
-                onClick={() =>
-                  setCreate({
-                    libraryId: libraryScope?.id,
-                    libraryType: libraryScope?.type === "show" ? "show" : "movie",
-                    type: libraryScope?.type === "show" ? "show" : "movie",
-                  })
-                }
-              >
-                <Plus size={15} />
-                {t("Add title")}
-              </CatalogToolbarAction>
-            ) : null}
-            {libraryToolbar && !unmatched ? (
-              <>
-                {viewTools}
-                {sortTools}
-                <div
-                  ref={setSelectionToolbar}
-                  className={list ? "catalog-toolbar-selection ms-auto" : undefined}
-                />
-              </>
-            ) : null}
-          </>
+          compactMobileToolbar ? (
+            <>
+              {libraryScope?.acceptsPickedTitles || canAdd ? (
+                <Button size="sm" className="shrink-0 max-md:min-h-10" onClick={addTitle}>
+                  <Plus size={15} aria-hidden />
+                  {t("Add title")}
+                </Button>
+              ) : null}
+              {mobileMoreMenu}
+            </>
+          ) : (
+            <>
+              {canBrowseUnmatched ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-pressed={unmatched}
+                  onClick={() => update("unmatched", unmatched ? "" : "1")}
+                >
+                  {t("Unmatched files")}
+                </Button>
+              ) : null}
+              {resolvedHeaderActions}
+              {libraryScope?.acceptsPickedTitles || canAdd ? (
+                <CatalogToolbarAction
+                  collapse="add"
+                  label={t("Add title")}
+                  icon={<Plus size={15} />}
+                  onClick={addTitle}
+                >
+                  <Plus size={15} />
+                  {t("Add title")}
+                </CatalogToolbarAction>
+              ) : null}
+              {libraryToolbar && !unmatched ? (
+                <>
+                  {viewTools}
+                  {sortTools}
+                  <div
+                    ref={setSelectionToolbar}
+                    className={adaptiveToolbar ? "catalog-toolbar-selection ms-auto" : undefined}
+                  />
+                </>
+              ) : null}
+            </>
+          )
         }
         params={params}
         viewers={viewers ?? []}
@@ -813,7 +1140,7 @@ export function CatalogBrowser({
                   <LoaderCircle size={20} className="animate-spin" aria-hidden />
                 ) : null}
                 {busy
-                  ? aiActive
+                  ? aiActive || waitingForDescription
                     ? t("Searching with AI…")
                     : t("Loading titles…")
                   : results.error
@@ -847,7 +1174,7 @@ export function CatalogBrowser({
                 else void results.reload();
               }}
             />
-          ) : busy && (aiActive ? !items.length : page === 1) ? (
+          ) : busy && !items.length && page === 1 ? (
             <PosterSkeletons count={12} className="catalog-grid" />
           ) : !items.length && !busy ? (
             <EmptyState
@@ -885,15 +1212,14 @@ export function CatalogBrowser({
               queryKey={
                 aiActive ? `${resultQueryKey}|ai|${JSON.stringify(aiResult.spec)}` : resultQueryKey
               }
-              page={aiActive ? 1 : page}
+              page={page}
               hasMore={
-                aiActive
-                  ? false
-                  : collection
-                    ? page * PAGE_SIZE < total
-                    : (browsed.data?.hasMore ?? page * PAGE_SIZE < total)
+                !aiResult?.busy &&
+                (collection
+                  ? page * PAGE_SIZE < total
+                  : (browsed.data?.hasMore ?? page * PAGE_SIZE < total))
               }
-              loading={aiActive ? false : busy}
+              loading={regularBusy && (page > 1 || !items.length)}
               onLoadMore={() => {
                 if (collection) update("page", String(page + 1));
                 else if (browsed.data?.nextCursor)
@@ -904,9 +1230,11 @@ export function CatalogBrowser({
                   });
               }}
               onInspect={(key) => update("title", key)}
-              renderAction={libraryToolbar && list ? undefined : watchButton}
-              toolbarTarget={selectionToolbar}
-              onVisibleKeys={setVisibleKeys}
+              renderAction={libraryToolbar ? undefined : watchButton}
+              toolbarTarget={compactMobileToolbar ? null : selectionToolbar}
+              hideIdleSelect={libraryToolbar && !compactMobileToolbar}
+              selectionControlRef={selectionControlRef}
+              onVisibleKeys={libraryToolbar ? undefined : setVisibleKeys}
               onBulkWatchlist={addBulkWatchlist}
               renderSelectionAction={
                 !collection
@@ -979,6 +1307,7 @@ export function CatalogBrowser({
         </p>
         <TitleSearch
           action="open"
+          autoFocus
           includeUnbrowsable
           placeholder={t("Search movies and shows…")}
           onPick={(title) => {
@@ -987,6 +1316,27 @@ export function CatalogBrowser({
           }}
         />
       </Drawer>
+      {picking && libraryScope?.id && libraryScope.name ? (
+        <LibraryPicks
+          target={{ id: libraryScope.id, name: libraryScope.name, mediaType: libraryScope.type }}
+          existingKeys={items.map((item) => item.key)}
+          onCreateTitle={
+            canAdd
+              ? () =>
+                  setCreate({
+                    libraryId: libraryScope.id,
+                    libraryType: libraryScope.type === "show" ? "show" : "movie",
+                    type: libraryScope.type === "show" ? "show" : "movie",
+                  })
+              : undefined
+          }
+          onClose={() => setPicking(false)}
+          onAdded={() => {
+            void browsed.reload();
+            void count.reload();
+          }}
+        />
+      ) : null}
       {selected ? (
         <TitleInspector
           key={selected}
@@ -1012,24 +1362,20 @@ export function CatalogBrowser({
             void browsed.reload();
             void count.reload();
           }}
-          watchlistAction={
+          watchlistAction={watchlistAction(selected)}
+          memberAction={
             libraryScope?.collectionId ? (
-              <>
-                {watchButton(selected)}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={removingMembers}
-                  onClick={() => void removeMembers([selected], () => update("title", ""))}
-                >
-                  {t("Remove from this library")}
-                </Button>
-              </>
-            ) : (
-              watchButton(selected)
-            )
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={removingMembers}
+                onClick={() => void removeMembers([selected], () => update("title", ""))}
+              >
+                {t("Remove from this library")}
+              </Button>
+            ) : undefined
           }
-          watchlistViewers={watchlistPicker()}
+          watchlistViewers={watchlistPicker(false, "drawer")}
         />
       ) : null}
     </div>

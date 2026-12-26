@@ -1,17 +1,21 @@
-import { AgentPanel, type AgentMessage } from "@braedonsaunders/appkit-ai/react";
+import { SaveBar } from "../../components/SaveBar";
+import type { AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Badge, Button, Dialog, cn, toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, LayoutTemplate, Library, Sparkles } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Segmented } from "../../components/fields";
+import { ActionMenu } from "../../components/ActionMenu";
 import { Workspace } from "../../components/workspace";
 import {
   decideAgentApproval,
   fetchAgentMessages,
   fetchAgentStatus,
 } from "../../components/agent/agentApi";
+import EtherAgentPanel from "../../components/agent/EtherAgentPanel";
 import { approvalRequestLabels } from "../../components/agent/approvalLabels";
 import { apiFetch, apiStream, errorMessage } from "../../lib/api";
+import { useMediaQuery } from "../../lib/hooks";
 import { usePageTitle } from "../../lib/document-title";
 import { PluginView } from "../../viewspec/PluginView";
 import { formatDateTime } from "../../lib/format";
@@ -106,6 +110,7 @@ export default function Studio() {
         const calls = new Map<string, { name: string; input: Record<string, unknown> }>();
         let said = "";
         let streamError = "";
+        let paused = false;
         const res = await apiStream("/agent/turn", {
           method: "POST",
           signal: ctl.signal,
@@ -147,6 +152,8 @@ export default function Studio() {
                   setMoments((all) => [...all, ...m]),
                 ),
               );
+          } else if (c.type === "data-system-notice") {
+            paused = true;
           } else if (c.type === "error" && c.errorText) {
             streamError = c.errorText;
             setStageError(c.errorText);
@@ -158,8 +165,13 @@ export default function Studio() {
           // Keep the failed stage and its error visible; never announce success.
           return;
         }
-        const summary = said.trim().split(/(?<=[.!?])\s/)[0];
-        setMoments((all) => [...all, { kind: "done", text: summary || t("Your draft is ready") }]);
+        if (!paused) {
+          const summary = said.trim().split(/(?<=[.!?])\s/)[0];
+          setMoments((all) => [
+            ...all,
+            { kind: "done", text: summary || t("Your draft is ready") },
+          ]);
+        }
         next = queued.current.shift();
         setQueuedCount(queued.current.length);
         const followup = next;
@@ -250,7 +262,7 @@ export default function Studio() {
       }
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
+        <div className="app-scroll min-h-0 flex-1 lg:overflow-y-auto">
           {phase === "stage" ? (
             <>
               <LiveStageView moments={moments} narration={narration} />
@@ -426,6 +438,7 @@ function LiveWorkspace({
   onProject: (id: string) => void;
   onOpenDraft: (id: string) => void;
 }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const thread = useRef<string | undefined>(
     sessionStorage.getItem("ether-studio-thread") || undefined,
@@ -698,58 +711,137 @@ function LiveWorkspace({
       leading={<BackToPlugins />}
       title={t("Studio")}
       actions={
-        <>
-          {mode === "code" && project ? <ReferenceButton template={project.template} /> : null}
-          <div className="flex items-center gap-2">
-            <DraftsMenu
-              drafts={drafts}
-              current={project?.id ?? initialProject}
-              disabled={saving || running || installBusy || actionBusy || !!installing}
-              onOpen={(id) => {
-                if (id === (project?.id ?? initialProject)) return true;
-                if (dirty && !window.confirm(t("Discard unsaved changes?"))) return false;
-                onOpenDraft(id);
-                return true;
-              }}
-              onDiscarded={(ids) => {
-                if (!active.current) return;
-                revision.current++;
-                setDrafts((list) => list.filter((draft) => !ids.includes(draft.id)));
-                const current = project?.id ?? initialProject;
-                if (current && ids.includes(current)) onNew();
-              }}
-              onDiscarding={setDiscarding}
+        isPhone ? (
+          <>
+            <ActionMenu
+              variant="outline"
+              size="icon"
+              className="size-10"
+              items={[
+                ...(project
+                  ? [
+                      {
+                        key: "switch-mode",
+                        label: mode === "ai" ? t("Code") : t("Describe"),
+                        onSelect: () => onMode(mode === "ai" ? "code" : "ai"),
+                      },
+                    ]
+                  : []),
+                ...(mode === "code" && project
+                  ? [
+                      {
+                        key: "reference",
+                        label: t("Reference"),
+                        onSelect: () => navigate("/plugins/reference/getting-started"),
+                      },
+                    ]
+                  : []),
+                ...(mode === "ai" && hideConversation
+                  ? [
+                      {
+                        key: "conversation",
+                        label: t("Studio conversation"),
+                        onSelect: () => setHideConversation(false),
+                      },
+                    ]
+                  : []),
+                ...(mode === "ai" && hidePreview
+                  ? [
+                      {
+                        key: "preview",
+                        label: t("Preview"),
+                        onSelect: () => setHidePreview(false),
+                      },
+                    ]
+                  : []),
+                ...drafts
+                  .filter((draft) => draft.id !== (project?.id ?? initialProject))
+                  .map((draft) => ({
+                    key: `draft:${draft.id}`,
+                    label: draft.name,
+                    disabled: saving || running || installBusy || actionBusy || !!installing,
+                    onSelect: () => {
+                      if (dirty && !window.confirm(t("Discard unsaved changes?"))) return;
+                      onOpenDraft(draft.id);
+                    },
+                  })),
+                {
+                  key: "close-draft",
+                  label: t("Close draft"),
+                  disabled: saving || discarding || installBusy || actionBusy,
+                  onSelect: () => {
+                    if (!dirty || window.confirm(t("Discard unsaved changes?"))) onNew();
+                  },
+                },
+              ]}
             />
-            <ModeSwitch mode={mode} onMode={onMode} />
-          </div>
-          {project ? (
-            <StudioActions
-              project={project}
-              dirty={dirty}
+            {project ? (
+              <StudioActions
+                project={project}
+                dirty={dirty}
+                disabled={saving || discarding || installBusy || actionBusy}
+                onBusyChange={setActionBusy}
+                onInstall={() => void openInstall()}
+                onGone={onNew}
+              />
+            ) : (
+              <ModeSwitch mode={mode} onMode={onMode} />
+            )}
+          </>
+        ) : (
+          <>
+            {mode === "code" && project ? <ReferenceButton template={project.template} /> : null}
+            <div className="flex flex-wrap items-center gap-2">
+              <DraftsMenu
+                drafts={drafts}
+                current={project?.id ?? initialProject}
+                disabled={saving || running || installBusy || actionBusy || !!installing}
+                onOpen={(id) => {
+                  if (id === (project?.id ?? initialProject)) return true;
+                  if (dirty && !window.confirm(t("Discard unsaved changes?"))) return false;
+                  onOpenDraft(id);
+                  return true;
+                }}
+                onDiscarded={(ids) => {
+                  if (!active.current) return;
+                  revision.current++;
+                  setDrafts((list) => list.filter((draft) => !ids.includes(draft.id)));
+                  const current = project?.id ?? initialProject;
+                  if (current && ids.includes(current)) onNew();
+                }}
+                onDiscarding={setDiscarding}
+              />
+              <ModeSwitch mode={mode} onMode={onMode} />
+            </div>
+            {project ? (
+              <StudioActions
+                project={project}
+                dirty={dirty}
+                disabled={saving || discarding || installBusy || actionBusy}
+                onBusyChange={setActionBusy}
+                onInstall={() => void openInstall()}
+                onGone={onNew}
+              />
+            ) : null}
+            {mode === "ai" && hideConversation ? (
+              <Button size="sm" variant="outline" onClick={() => setHideConversation(false)}>
+                {t("Studio conversation")}
+              </Button>
+            ) : null}
+            {mode === "ai" && hidePreview ? (
+              <Button size="sm" variant="outline" onClick={() => setHidePreview(false)}>
+                {t("Preview")}
+              </Button>
+            ) : null}
+            <StudioClose
+              label={t("Close draft")}
               disabled={saving || discarding || installBusy || actionBusy}
-              onBusyChange={setActionBusy}
-              onInstall={() => void openInstall()}
-              onGone={onNew}
+              onClick={() => {
+                if (!dirty || window.confirm(t("Discard unsaved changes?"))) onNew();
+              }}
             />
-          ) : null}
-          {mode === "ai" && hideConversation ? (
-            <Button size="sm" variant="outline" onClick={() => setHideConversation(false)}>
-              {t("Studio conversation")}
-            </Button>
-          ) : null}
-          {mode === "ai" && hidePreview ? (
-            <Button size="sm" variant="outline" onClick={() => setHidePreview(false)}>
-              {t("Preview")}
-            </Button>
-          ) : null}
-          <StudioClose
-            label={t("Close draft")}
-            disabled={saving || discarding || installBusy || actionBusy}
-            onClick={() => {
-              if (!dirty || window.confirm(t("Discard unsaved changes?"))) onNew();
-            }}
-          />
-        </>
+          </>
+        )
       }
     >
       {mode === "code" ? (
@@ -798,7 +890,6 @@ function LiveWorkspace({
             onChange={(value) => {
               if (!saving && !discarding) setEdits((current) => ({ ...current, [file]: value }));
             }}
-            onSave={() => void save()}
           />
         </>
       ) : (
@@ -812,7 +903,7 @@ function LiveWorkspace({
         >
           <section
             className={cn(
-              "order-2 flex min-h-[500px] flex-col border-t border-border lg:order-1 lg:border-r lg:border-t-0",
+              "order-2 flex min-h-[320px] flex-col border-t border-border lg:order-1 lg:min-h-[500px] lg:border-r lg:border-t-0",
               hideConversation && "hidden",
             )}
             aria-label={t("Studio conversation")}
@@ -824,7 +915,7 @@ function LiveWorkspace({
                 <StudioClose onClick={() => setHideConversation(true)} />
               </div>
             </div>
-            <AgentPanel
+            <EtherAgentPanel
               enabled={enabled}
               initialMessages={messages}
               send={send}
@@ -849,7 +940,7 @@ function LiveWorkspace({
           </section>
           <section
             className={cn(
-              "order-1 min-h-[420px] overflow-auto p-5 lg:order-2",
+              "order-1 min-h-[260px] p-5 lg:order-2 lg:min-h-[420px] lg:overflow-auto",
               hidePreview && "hidden",
             )}
             aria-label={t("Draft workspace")}
@@ -914,6 +1005,16 @@ function LiveWorkspace({
           </section>
         </div>
       )}
+      <SaveBar
+        dirty={dirty}
+        saving={saving}
+        disabled={discarding || actionBusy || installBusy}
+        hidden={Boolean(installing)}
+        onSave={save}
+        onDiscard={() => setEdits({})}
+        saveLabel={t("Save and run")}
+        reserveSpace
+      />
       {installing ? (
         <Dialog
           open

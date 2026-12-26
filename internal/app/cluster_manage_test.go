@@ -8,8 +8,13 @@ import (
 )
 
 func TestClusterNodeControlsValidateAndPreserveExistingPlayback(t *testing.T) {
-	a := setupTestApp(t, true)
-	a.cluster = &fakeMembers{Solo: a.cluster.(*cluster.Solo)}
+	var members *fakeMembers
+	a := setupTestAppWith(t, true, Options{fixtureCluster: func(c cluster.Cluster) cluster.Cluster {
+		members = &fakeMembers{Solo: c.(*cluster.Solo)}
+		members.holdJoin()
+		return members
+	}})
+	members.join()
 	for _, test := range []struct {
 		body     string
 		code     int

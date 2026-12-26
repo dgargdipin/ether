@@ -3,50 +3,18 @@
 // URLs that arrive in remote data (an indexer's feed, a definitions
 // listing) can point at cloud metadata endpoints, loopback services or
 // LAN hosts that the remote peer has no business reaching through Ether.
-// A Guard client therefore binds every request to the destination it
-// validated, before any transport sees it:
+// Direct fetches resolve and validate every address before dialing, then pin
+// the connection to that set. A separate pool allows an explicitly trusted
+// local origin, such as an owner-configured LAN indexer.
 //
-//   - O destino é resolvido e validado UMA vez por RoundTrip (cada hop
-//     de redirect é um novo RoundTrip e decide de novo): todo endereço
-//     candidato precisa ser público — qualquer um não-público recusa a
-//     requisição — e os endereços validados são preservados para o dial direto.
-//   - Direct connections use a pool key containing the original hostname
-//     and validated address set. The dial hook connects only to that set,
-//     and TLS uses the
-//     original hostname. Proxy requests carry the IP in the absolute URI
-//     or CONNECT target; their Host header and TLS name remain original.
-//     HTTP proxy requests and HTTPS CONNECT tunnels use dedicated connections.
+// A configured outbound source proxy resolves its own destinations. For
+// those requests the guard rejects local hostnames and non-public address
+// literals before forwarding the hostname. The proxy is responsible for
+// restricting the addresses it can reach after resolution. Ambient proxies
+// and caller-supplied proxy selectors retain the IP-pinned behavior.
 //
-// The one exception is the owner-configured origin: an indexer or a
-// definitions source the owner deliberately pointed at a LAN host must
-// keep working. Callers mark that origin with WithTrustedOrigin; dials
-// to exactly that host:port are allowed whatever address it resolves to.
-// Any other destination — including every redirect hop away from the
-// trusted origin — must be public. Redirects are revalidated on each hop
-// both by CheckRedirect (scheme/length) and by the dialer (address).
-//
-// Proxy handling is explicit, never a silent bypass of the owner's
-// network setup:
-//
-//   - A rota é selecionada UMA vez por requisição: a função Proxy do
-//     transporte base (configurada ou do ambiente) é chamada uma única
-//     vez, a decisão (proxy ou direto, IP validado, hostname original)
-//     é guardada no contexto do clone da requisição, e a Proxy func do
-//     transporte interno apenas CONSOME essa decisão — nunca chama o
-//     seletor de novo. Um seletor stateful não pode mudar a rota entre
-//     a validação e o uso.
-//   - Sem proxy: o dial é direto, no IP já validado (pinado).
-//   - Com proxy: a rota do dono é PRESERVADA, mas o destino já vai
-//     reescrito para o IP validado (acima), e destino não-público é
-//     recusado antes de o proxy ser chamado. O host do proxy em si pode
-//     ser privado: é a origem de rede que o dono escolheu.
-//   - http, https and socks5 proxies are pinned to the validated IP.
-//     socks5 is not allowed to resolve the name (the address type is the
-//     IP, not a domain). Any other scheme, or a proxy with no host,
-//     returns ErrUnsupportedTransport. A failed proxy dial is not retried
-//     as a direct connection. A destination the guard has already allowed
-//     that is not public (the trusted-origin exception) stays direct, so
-//     a LAN indexer is not sent to the proxy.
+// Route selection and validation apply on each redirect hop. A failed proxy
+// request is never retried directly.
 //
 // Two further invariants keep the check from being bypassed:
 //
@@ -83,6 +51,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/egress"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -169,6 +138,10 @@ func IsPrivateLANIP(ip netip.Addr) bool {
 // LookupIP and Dial exist so tests can map fake public host names onto
 // local test servers.
 type Guard struct {
+	// RequireProxyDNSOrigin limits proxy-side resolution to origins vouched
+	// for by the caller. Set for provider media clients receiving dynamic URLs.
+	RequireProxyDNSOrigin bool
+
 	// LookupIP resolves host to addresses; nil uses the system resolver.
 	LookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
 	// Dial opens a connection to a validated "IP:port" address; nil uses
@@ -302,6 +275,14 @@ func allowedTrustedIP(ip netip.Addr, host string, allowLoopback bool) bool {
 	return true
 }
 
+type blockLinkLocalKey struct{}
+
+// WithLinkLocalBlocked disallows link-local and special cloud service
+// addresses, even for an explicitly trusted local origin.
+func WithLinkLocalBlocked(ctx context.Context) context.Context {
+	return context.WithValue(ctx, blockLinkLocalKey{}, true)
+}
+
 // resolveValidatedIPs resolves host and returns the validated addresses.
 // Unless trusted (an owner-configured origin or explicitly granted local
 // host), EVERY candidate must be public: a mixed answer is refused rather
@@ -315,6 +296,9 @@ func (g *Guard) resolveValidatedIPs(ctx context.Context, host string, trusted, a
 		return nil, err
 	}
 	for _, ip := range ips {
+		if ctx.Value(blockLinkLocalKey{}) == true && (ip.Unmap().IsLinkLocalUnicast() || isCloudServiceIP(ip.Unmap())) {
+			return nil, &BlockedAddressError{Host: host, Addr: ip}
+		}
 		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
 			return nil, &BlockedAddressError{Host: host, Addr: ip}
 		}
@@ -352,6 +336,12 @@ type routeDecisionKey struct{}
 func decisionFromContext(ctx context.Context) (*routeDecision, bool) {
 	dec, ok := ctx.Value(routeDecisionKey{}).(*routeDecision)
 	return dec, ok && dec != nil
+}
+
+// UsesProxy reports whether this guarded dial goes through a proxy.
+func UsesProxy(ctx context.Context) bool {
+	dec, ok := decisionFromContext(ctx)
+	return ok && dec.proxy != nil
 }
 
 // OriginalDialAddress returns the hostname and port for a direct guarded
@@ -437,6 +427,14 @@ func urlOrigin(u *url.URL) requestOrigin {
 	return requestOrigin{u.Scheme, strings.ToLower(u.Hostname()), urlDefaultPort(u)}
 }
 
+type privateHTTPDirectKey struct{}
+
+// WithPrivateHTTPDirect keeps an already trusted private HTTP share off proxies.
+// It does not grant network access or bypass destination validation.
+func WithPrivateHTTPDirect(ctx context.Context) context.Context {
+	return context.WithValue(ctx, privateHTTPDirectKey{}, true)
+}
+
 // WithTrustedOrigin marks rawURL's origin (scheme, host and port, including
 // the default port when omitted) as owner-configured and allowed to resolve
 // to private addresses. Other destinations must still be public.
@@ -500,6 +498,10 @@ func validDNSName(name string) bool {
 		return false
 	}
 	labels := strings.Split(name, ".")
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(strings.ToLower(last), "0x") {
+		return false
+	}
 	for _, label := range labels {
 		if label == "" || len(label) > 63 {
 			return false
@@ -685,14 +687,21 @@ func trustsOrigin(ctx context.Context, u *url.URL) bool {
 	return trustedOrigin(ctx) == urlOrigin(u)
 }
 
-// CopyTrustedOriginFor carries the origin grant for this URL onto a new
-// context, without retaining any other request values.
-func CopyTrustedOriginFor(dst, src context.Context, rawURL string) (context.Context, bool) {
+// CopyTrustFor carries the grant that covers this URL, its origin or a trusted
+// host, onto a new context without retaining any other request values.
+func CopyTrustFor(dst, src context.Context, rawURL string) (context.Context, bool) {
 	u, err := url.Parse(rawURL)
-	if err != nil || !trustsOrigin(src, u) {
+	if err != nil {
 		return dst, false
 	}
-	return WithTrustedOrigin(dst, rawURL), true
+	if trustsOrigin(src, u) {
+		return WithTrustedOrigin(dst, rawURL), true
+	}
+	list := trustedHostsFromContext(src)
+	if trusted, _ := matchTrustedHostList(list, u.Hostname(), urlDefaultPort(u)); trusted {
+		return context.WithValue(dst, trustedHostsKey{}, list), true
+	}
+	return dst, false
 }
 
 func trustedRequestPolicy(req *http.Request) (trusted, allowLoopback bool) {
@@ -717,14 +726,9 @@ func isTrustedRequest(req *http.Request) bool {
 }
 
 // DialContext resolves the host in addr, refuses non-public addresses
-// (unless addr is covered by the context's trusted origin or hosts) and
-// dials a validated address. Because the check happens here, it applies to
-// the initial request and to every redirect hop alike.
+// (unless addr is covered by the context's trusted origin or hosts),
+// then dials only after validating the full answer.
 func (g *Guard) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return g.dialChecked(ctx, network, addr, false)
-}
-
-func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPool bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -737,45 +741,17 @@ func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPo
 	} else if list := trustedHostsFromContext(ctx); len(list) > 0 {
 		trusted, allowLoopback = matchTrustedHostList(list, host, port)
 	}
-	if dec, ok := decisionFromContext(ctx); ok {
-		// After the rewrite addr is the validated IP:port, not the
-		// original hostname the trusted origin names. Trust then comes
-		// from the decision made for exactly this target address.
-		if decHost, decPort, err := net.SplitHostPort(dec.targetAddr); err == nil &&
-			hostPortKey(decHost, decPort) == hostPortKey(host, port) {
-			trusted = dec.trusted
-			allowLoopback = dec.allowLoopback
-		}
-	}
-	if trustedPool && !trusted {
-		return nil, fmt.Errorf("%w: %s is not the trusted origin", ErrBlocked, addr)
-	}
-	if !trustedPool {
-		// The public pool ignores any trusted origin in the context.
-		trusted = false
-		allowLoopback = false
-	}
-	ips, err := g.resolve(ctx, host)
+	ips, err := g.resolveValidatedIPs(ctx, host, trusted, allowLoopback)
 	if err != nil {
 		return nil, err
 	}
 	var lastErr error
-	blocked := false
 	for _, ip := range ips {
-		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
-			blocked = true
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		ip = ip.Unmap()
 		if network == "tcp4" && ip.Is6() || network == "tcp6" && ip.Is4() {
-			continue
-		}
-		if !trusted {
-			if !IsPublicIP(ip) {
-				blocked = true
-				continue
-			}
-		} else if !allowedTrustedIP(ip, host, allowLoopback) {
-			blocked = true
 			continue
 		}
 		conn, err := g.dial(ctx, "tcp", net.JoinHostPort(ip.String(), port))
@@ -783,9 +759,6 @@ func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPo
 			return conn, nil
 		}
 		lastErr = err
-	}
-	if blocked {
-		return nil, fmt.Errorf("%w: %s resolves to a non-public address", ErrBlocked, host)
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -955,26 +928,9 @@ func (u unsupportedTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("%w: %T, want *http.Transport", ErrUnsupportedTransport, u.base)
 }
 
-// policyTransport is one policy's pool pair. Per request (per
-// RoundTrip, so per redirect hop) it decides the route ONCE, in this
-// order:
-//
-//  1. Resolve e valida todos os endereços: público (qualquer
-//     candidato não-público recusa), ou — só nesta pool confiável e só
-//     para exatamente a origem do dono — endereços mesmo privados.
-//     Destino recusado aqui nunca toca seletor, proxy nem destino.
-//  2. Chama o seletor do dono (selector: a Proxy func do transporte
-//     base, que em http.DefaultTransport é ProxyFromEnvironment) UMA
-//     vez, com a requisição original. Proxy com scheme não-http ou sem
-//     host não pode ser amarrado ao IP validado: ErrUnsupportedTransport.
-//  3. Guarda a decisão no contexto de um clone da requisição, reescreve
-//     o host do clone para o IP validado (IP:port literal) preservando
-//     req.Host, e entrega o clone à variante da rota decidida. A Proxy
-//     func da variante via-proxy (proxyFromDecision) só devolve o proxy
-//     já decidido do contexto — o seletor não roda de novo — e, direto,
-//     o DialContext/DialTLSContext recebem o IP literal, sem nova
-//     resolução. Via proxy, CONNECT/forma absoluta levam o IP literal:
-//     o proxy não resolve o hostname.
+// policyTransport selects one route per request. It pins validated addresses
+// for direct and generic proxy routes, or forwards a checked hostname to a
+// configured outbound source proxy.
 type policyTransport struct {
 	guard   *Guard
 	trusted bool
@@ -1016,22 +972,42 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		allowLoopback = false
 	}
 	ctx := req.Context()
-	// 1) Resolver+validar o destino ANTES de seletor/proxy/dial.
+	var proxyURL *url.URL
+	var category egress.Capability
+	var proxyErr error
+	if p.selector != nil {
+		proxyURL, category, proxyErr = egress.SelectGuardedProxy(req, p.selector)
+	}
+	// An explicit LAN grant preserves the direct route for local names.
+	directShare, _ := ctx.Value(privateHTTPDirectKey{}).(bool)
+	directShare = directShare && req.URL.Scheme == "http" && privateIPLiteral(req.URL.Hostname())
+	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) &&
+		(isLocalDNSName(strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")) || directShare) {
+		proxyURL, category, proxyErr = nil, egress.CapDirect, nil
+	}
+	if category != egress.CapDirect && proxyErr != nil {
+		return nil, proxyErr
+	}
+	if proxyURL != nil && category != egress.CapDirect &&
+		ctx.Value(blockLinkLocalKey{}) != true &&
+		(!p.guard.RequireProxyDNSOrigin || hasProxyDNSOrigin(req)) {
+		if err := supportedProxy(proxyURL); err != nil {
+			return nil, err
+		}
+		return p.roundTripWithProxyDNS(req, proxyURL, category)
+	}
+
+	// Direct connections and generic proxies keep address validation and
+	// pinning. Configured LAN origins stay direct when this check permits them.
 	ips, err := p.guard.resolveValidatedIPs(ctx, req.URL.Hostname(), p.trusted, allowLoopback)
 	if err != nil {
 		return nil, err
 	}
 	ip := ips[0]
-	// 2) Selecionar a rota UMA vez, sobre a requisição original.
-	// A trusted destination that is not public stays direct: the proxy
-	// must not be asked to dial a LAN address the guard already accepted.
-	var proxyURL *url.URL
-	if IsPublicIP(ip) && p.selector != nil {
-		u, err := p.selector(req)
-		if err != nil {
-			return nil, err
-		}
-		proxyURL = u
+	if !IsPublicIP(ip) {
+		proxyURL = nil
+	} else if proxyErr != nil {
+		return nil, proxyErr
 	}
 	if err := supportedProxy(proxyURL); err != nil {
 		return nil, err
@@ -1099,8 +1075,8 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-// roundTripViaHTTPProxy sends one plain-HTTP request through the
-// decided http proxy on a dedicated connection. It exists because
+// roundTripViaHTTPProxy sends a pinned plain-HTTP request through an
+// HTTP proxy on a dedicated connection. It exists because
 // net/http's WriteProxy builds the absolute-form URI from req.Host:
 // delegating to http.Transport would either send the hostname to the
 // proxy (which would resolve it — the v4 hole) or lose the original
@@ -1174,6 +1150,12 @@ func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDe
 			bound.Body.Close()
 		}
 		return nil, err
+	}
+	if trace := httptrace.ContextClientTrace(bound.Context()); trace != nil && trace.GotConn != nil {
+		trace.GotConn(httptrace.GotConnInfo{Conn: conn})
+		if err := context.Cause(bound.Context()); err != nil {
+			return fail(err)
+		}
 	}
 	method := bound.Method
 	if method == "" {
@@ -1345,4 +1327,22 @@ func (g *Guard) Client(base *http.Client) *http.Client {
 		return nil
 	}
 	return &c
+}
+
+// PluginTCPIPAllowed validates one resolved address before a pinned TCP dial.
+func PluginTCPIPAllowed(ip netip.Addr, listedOwnerIP, dialedLiteral bool) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if PluginTCPRequiresExactIP(ip) {
+		return listedOwnerIP && (dialedLiteral || IsPrivateLANIP(ip) && !isCloudServiceIP(ip))
+	}
+	return IsPublicIP(ip)
+}
+
+// PluginTCPRequiresExactIP identifies addresses the owner must type explicitly.
+func PluginTCPRequiresExactIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return IsPrivateLANIP(ip) || ip.IsLoopback() || ip.IsLinkLocalUnicast() || isCloudServiceIP(ip)
 }

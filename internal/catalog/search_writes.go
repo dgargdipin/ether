@@ -31,7 +31,7 @@ func (c *Catalog) readSearchRecords(ctx context.Context, where string, args ...a
 		) THEN COALESCE(NULLIF(t.collection_name,''), (
 			SELECT f.name FROM catalog_franchises f WHERE f.collection_id=t.collection_id AND f.member_count>=2
 		), '') ELSE '' END
-		FROM catalog_titles t WHERE t.type IN ('movie','show') AND t.adult=0 AND `+where, args...)
+		FROM catalog_titles t WHERE t.type IN ('movie','show') AND t.adult=0 AND `+searchWithoutAlias("t.key")+` AND `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -81,6 +81,12 @@ func (c *Catalog) readSearchRecords(ctx context.Context, where string, args ...a
 }
 
 func buildTitleIndex(records []*searchRecord) *titleIndex {
+	return buildTitleSnapshot(records, false)
+}
+
+// Full builds can release input names as they go. Write segments still
+// need their sorted records for compaction.
+func buildTitleSnapshot(records []*searchRecord, consume bool) *titleIndex {
 	slices.SortFunc(records, func(a, b *searchRecord) int {
 		if a.pop > b.pop || (a.pop == b.pop && a.key < b.key) {
 			return -1
@@ -92,7 +98,10 @@ func buildTitleIndex(records []*searchRecord) *titleIndex {
 	})
 	ix := &titleIndex{}
 	b := newTitleIndexBuilder()
-	for _, r := range records {
+	for i, r := range records {
+		if consume {
+			records[i] = nil
+		}
 		ix.keys = append(ix.keys, r.key)
 		ix.kinds = append(ix.kinds, r.kind)
 		ix.pops = append(ix.pops, float32(r.pop))
@@ -221,40 +230,41 @@ func (st *searchIndexState) recordSearchKeys(keys []int64, seq uint64) {
 
 // searchKeys ranks the snapshot and its updates in one result list.
 func (c *Catalog) searchKeys(q searchQuery, wantMovie, wantShow bool, n int, scoped bool) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string) {
-	// Only local catalogue matching requires literal sequel terms.
-	// Provider results can answer aliases absent from the local names.
-	q.literalSequels = true
-	if q.yearless != nil {
-		yearless := *q.yearless
-		yearless.literalSequels = true
-		q.yearless = &yearless
-	}
-	st := &c.searchIx
+	keys, scores, exact, _ := c.searchIx.searchKeyRanks(q, wantMovie, wantShow, n, scoped, nil)
+	return keys, scores, exact
+}
+
+func (st *searchIndexState) searchKeyRanks(q searchQuery, wantMovie, wantShow bool, n int, scoped bool, names func(core.Title) TitleNameRank) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string, bool) {
 	st.freshMu.RLock()
 	defer st.freshMu.RUnlock()
 	ix := st.ix.Load()
+	hits := st.rankedLexiconHits(ix, q, wantMovie, wantShow, n, names != nil)
 	baseVisible := func(t uint32) bool { return st.latest[ix.keys[t]] == 0 }
 	segmentVisible := func(segment *searchSegment, t uint32) bool {
 		return st.latest[segment.ix.keys[t]] == segment.version[t]
 	}
-	hits := rankTitleHits(q, n, func(query searchQuery) []indexHit {
-		hits := ix.titleHits(query, wantMovie, wantShow, baseVisible)
-		for _, segment := range st.fresh {
-			hits = append(hits, segment.ix.titleHits(query, wantMovie, wantShow, func(t uint32) bool {
-				return segmentVisible(segment, t)
-			})...)
-		}
-		return hits
-	})
 	scores := make(map[core.RatingKey]float64, len(hits))
 	exact := make(map[core.RatingKey]string)
 	keys := make([]core.RatingKey, 0, len(hits))
+	requiresTitleRows := false
 	for _, h := range hits {
 		k := core.RatingKey(h.ix.keys[h.title])
 		scores[k] = h.score
 		keys = append(keys, k)
 		if h.exactName != "" {
 			exact[k] = h.exactName
+		}
+		if names != nil && !requiresTitleRows &&
+			names(core.Title{SearchExactName: h.exactName}) != ExactTitleName {
+			// The page query can promote an exact name the index reports.
+			// Other name promotions still need the title facts used by the
+			// ordinary ranking path.
+			for i := h.ix.nameAt[h.title]; i < h.ix.nameAt[h.title+1]; i++ {
+				if names(core.Title{Title: h.ix.name(i), Year: int(h.ix.years[h.title])}) != UnmatchedTitleName {
+					requiresTitleRows = true
+					break
+				}
+			}
 		}
 	}
 	if scoped {
@@ -266,5 +276,33 @@ func (c *Catalog) searchKeys(q searchQuery, wantMovie, wantShow bool, n int, sco
 			}, limit)
 		}
 	}
-	return keys, scores, exact
+	return keys, scores, exact, requiresTitleRows
+}
+
+// rankedLexiconHits reads an already-published lexicon and its write
+// segments. The caller holds freshMu for the lifetime of this lookup.
+func (st *searchIndexState) rankedLexiconHits(ix *titleIndex, q searchQuery, wantMovie, wantShow bool, n int, all bool) []indexHit {
+	// Local matching requires literal sequel terms. Providers may know
+	// aliases absent from the lexicon.
+	q.literalSequels = true
+	if q.yearless != nil {
+		yearless := *q.yearless
+		yearless.literalSequels = true
+		q.yearless = &yearless
+	}
+	gather := func(query searchQuery) []indexHit {
+		hits := ix.titleHits(query, wantMovie, wantShow, func(t uint32) bool {
+			return st.latest[ix.keys[t]] == 0
+		})
+		for _, segment := range st.fresh {
+			hits = append(hits, segment.ix.titleHits(query, wantMovie, wantShow, func(t uint32) bool {
+				return st.latest[segment.ix.keys[t]] == segment.version[t]
+			})...)
+		}
+		return hits
+	}
+	if all {
+		return rankAllTitleHits(q, gather)
+	}
+	return rankTitleHits(q, n, gather)
 }

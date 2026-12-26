@@ -329,8 +329,10 @@ func forEachIndexedGram(key string, fn func(uint64)) {
 	}
 }
 
+var searchSubstringScripts = []*unicode.RangeTable{unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai}
+
 func isUnspacedSearchRune(r rune) bool {
-	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai)
+	return unicode.In(r, searchSubstringScripts...)
 }
 
 func shortSubstringGram(first, second rune) uint64 {

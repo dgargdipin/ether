@@ -160,13 +160,13 @@ func eventPlaylist(done []int, segDur time.Duration, container string, ended boo
 }
 
 // planPlaylist renders a Timeline as a media playlist: exact per-segment
-// #EXTINF durations, the timeline's target duration, and a
+// #EXTINF durations, the supplied target duration, and a
 // #EXT-X-DISCONTINUITY (plus a fresh #EXT-X-MAP for fMP4) wherever boundary
 // signals a decoder reset. With event set it renders an EVENT
 // playlist of the full timeline without ENDLIST until ended, so clients
 // that reload it pick up re-planned segments ahead of the playhead; with
 // total==0 timelines only the first limit segments are listed.
-func planPlaylist(tl *Timeline, container string, name func(n int) string, boundary playlistBoundary, event, ended bool, limit int, independent bool) []byte {
+func planPlaylist(tl *Timeline, target time.Duration, container string, name func(n int) string, boundary playlistBoundary, event, ended bool, limit int, independent bool) []byte {
 	var b bytes.Buffer
 	version := 3
 	if hasInitSegment(container) {
@@ -174,7 +174,7 @@ func planPlaylist(tl *Timeline, container string, name func(n int) string, bound
 	}
 	b.WriteString("#EXTM3U\n")
 	fmt.Fprintf(&b, "#EXT-X-VERSION:%d\n", version)
-	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(tl.TargetDuration().Seconds()))
+	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(target.Seconds()))
 	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
 	if event {
 		b.WriteString("#EXT-X-PLAYLIST-TYPE:EVENT\n")

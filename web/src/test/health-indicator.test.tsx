@@ -5,7 +5,9 @@ import { renderApp } from "./harness";
 /** Follow the header pill to Problems, then open the full health detail from its status line. */
 async function openHealthDetail(status: string): Promise<HTMLElement> {
   fireEvent.click(await screen.findByRole("link", { name: `Server health: ${status}` }));
-  fireEvent.click(await screen.findByRole("button", { name: `Server health: ${status}` }));
+  // A label that counts health items opens them at once.
+  if (!/^\d/.test(status))
+    fireEvent.click(await screen.findByRole("button", { name: `Server health: ${status}` }));
   return screen.findByRole("dialog");
 }
 
@@ -57,6 +59,26 @@ describe("health reporting", () => {
       ),
     ).toBeNull();
     expect(screen.queryByRole("link", { name: "Server health: Checking…" })).toBeNull();
+  });
+
+  it("reports an open problem on Overview even when the live checks are healthy", async () => {
+    renderApp("/", {}, (fake) => {
+      const original = fake.fetch;
+      fake.fetch = async (input, init) =>
+        String(input).endsWith("/problems/summary")
+          ? Response.json({ open: 1, critical: 1 })
+          : original(input, init);
+    });
+    expect(
+      await screen.findByRole("link", { name: "Server health: 1 problem" }),
+    ).toBeInTheDocument();
+    const health = (await screen.findByText("Health")).closest("section")!;
+    fireEvent.click(within(health).getByRole("button", { name: "1 problem" }));
+    const detail = await screen.findByRole("dialog", { name: "Server health" });
+    expect(within(detail).getByRole("link", { name: "Problems" })).toHaveAttribute(
+      "href",
+      "/problems",
+    );
   });
 
   it("shows Checking only until the initial dashboard response arrives", async () => {
@@ -263,7 +285,11 @@ describe("health reporting", () => {
       };
     });
     const detail = await openHealthDetail("2 things to set up");
-    expect(within(detail).getByRole("region", { name: "To set up" })).toBeInTheDocument();
+    const setUp = within(detail).getByRole("region", { name: "To set up" });
+    expect(within(setUp).getAllByRole("link")).toHaveLength(2);
     expect(screen.queryByRole("link", { name: "Server health: Problem" })).toBeNull();
+    // An item closes the detail and leads to its own page.
+    fireEvent.click(within(setUp).getByRole("link", { name: /Catalog/ }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Libraries" })).toBeInTheDocument();
   });
 });

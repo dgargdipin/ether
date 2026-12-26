@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -261,7 +263,7 @@ func TestGapFailureAndRestart(t *testing.T) {
 		t.Fatal("restart lost durable cursor")
 	}
 }
-func TestNoProvidersOffAndActiveAreCheap(t *testing.T) {
+func TestVerificationAdmission(t *testing.T) {
 	for _, mode := range []string{"off", "no-provider", "active", "zero"} {
 		t.Run(mode, func(t *testing.T) {
 			x := setup(t)
@@ -280,8 +282,12 @@ func TestNoProvidersOffAndActiveAreCheap(t *testing.T) {
 			if e := x.s.Cycle(t.Context()); e != nil {
 				t.Fatal(e)
 			}
-			if x.v.calls != 0 {
-				t.Fatal("performed forbidden background check")
+			wantChecks := 0
+			if mode == "active" {
+				wantChecks = 1
+			}
+			if x.v.calls != wantChecks {
+				t.Fatalf("verification calls = %d, want %d", x.v.calls, wantChecks)
 			}
 			if mode == "off" && x.f.calls != 0 {
 				t.Fatal("off spent requests")
@@ -508,5 +514,35 @@ func TestCycleSeedsDiscoveryOnlyAfterUse(t *testing.T) {
 	}
 	if !x.s.cacheSeeded || x.s.discoveryDemand.Load() {
 		t.Fatal("viewer demand was not serviced and consumed")
+	}
+}
+
+func TestReleaseCheckWaitsForTheStartToSettle(t *testing.T) {
+	x := setup(t)
+	defer x.s.Close()
+	settled := make(chan struct{})
+	x.s.d.Settled = settled
+	checked := func(run func(context.Context) error) bool {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(t.Context())
+		stats.TrackAllStatements()
+		if err := run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(stats.Statements(), func(s store.StatementStat) bool { return strings.Contains(s.SQL, "WITH due AS") })
+	}
+	background := func(ctx context.Context) error { return x.s.cycle(ctx, false) }
+	if checked(background) {
+		t.Fatal("saved releases were checked beside the first pages")
+	}
+	if x.f.calls != 1 {
+		t.Fatalf("feed polls = %d, want 1: only the check waits", x.f.calls)
+	}
+	if !checked(x.s.Cycle) {
+		t.Fatal("an explicit check waited")
+	}
+	close(settled)
+	if !checked(background) {
+		t.Fatal("saved releases are not checked after the start")
 	}
 }

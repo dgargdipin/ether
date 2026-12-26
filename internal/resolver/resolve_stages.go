@@ -97,23 +97,50 @@ func (s *Service) validateAutoSlate(ctx context.Context, candidates []candidate,
 	return -1, nil, errors.Join(retryErr, err)
 }
 
-// rescueCandidates is the single discovery/ranking path for both empty-search
-// and failed-health rescues. It never reconsiders already observed releases.
+// rescueCandidates runs the slot's rescue without reconsidering releases
+// the primary search already saw.
 func (s *Service) rescueCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, seen []core.Release, trace *Trace, pinID, trigger string) ([]candidate, []core.Release, bool, error) {
+	return s.rankRescue(ctx, req, search, profile, seen, trace, pinID, trigger, s.discoverRescue(ctx, search, false, nil))
+}
+
+type rescueAnswer struct {
+	releases []core.Release
+	path     string
+	elapsed  time.Duration
+}
+
+const rescueSkippedPath = "rescue-skipped"
+
+func (a rescueAnswer) shareable() bool {
+	return a.path != rescueSkippedPath && a.path != "budget-exhausted"
+}
+
+func (s *Service) discoverRescue(ctx context.Context, search core.SearchRequest, freshBudget bool, skipLive func() bool) rescueAnswer {
 	started := time.Now()
-	rescueCtx := ctx
-	if pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool); pool != nil && !pool.playDeadline.IsZero() {
+	if deadline := usenetDiscoveryDeadline(ctx); !deadline.IsZero() {
 		var cancel context.CancelFunc
-		rescueCtx, cancel = context.WithDeadline(ctx, pool.playDeadline)
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	} else if freshBudget {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, playStartDeadline)
+		defer cancel()
+	} else if pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool); pool != nil && !pool.playDeadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, pool.playDeadline)
 		defer cancel()
 	}
-	rescued, path := s.searchRescue(rescueCtx, search)
+	releases, path := s.searchRescueWithPolicy(ctx, search, skipLive)
+	return rescueAnswer{releases: releases, path: path, elapsed: time.Since(started)}
+}
+
+func (s *Service) rankRescue(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, seen []core.Release, trace *Trace, pinID, trigger string, answer rescueAnswer) ([]candidate, []core.Release, bool, error) {
 	trace.RescueTrigger = trigger
-	trace.RescueDuration = time.Since(started)
-	if path != "" {
-		trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: path, Count: len(rescued), Rescue: true})
+	trace.RescueDuration = answer.elapsed
+	if answer.path != "" {
+		trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: answer.path, Count: len(answer.releases), Rescue: true})
 	}
-	extra := novelReleases(seen, rescued)
+	extra := novelReleases(seen, answer.releases)
 	if len(extra) == 0 {
 		return nil, seen, false, nil
 	}
@@ -134,9 +161,9 @@ func (s *Service) acceptResolution(ctx context.Context, key core.RatingKey, cand
 // fetchOptimisticUsenet fetches an explicit Usenet candidate's NZB, rejects
 // payloads that match known-bad, title-rejected, recently-failed, or negative
 // Usenet verdicts. A fixed Play queues health after admitting the opening.
-func (s *Service) fetchOptimisticUsenet(ctx context.Context, key core.RatingKey, cand candidate, trace *Trace, deferHealth bool) (candidate, []byte, error) {
+func (s *Service) fetchOptimisticUsenet(ctx context.Context, key core.RatingKey, cand candidate, trace *Trace, deferHealth bool) sourceAttemptResult {
 	if !reserveSpeculativeCheck(ctx) {
-		return cand, nil, errHealthBudget
+		return describeSourceAttempt(ctx, validation{rel: cand.rel, err: errHealthBudget})
 	}
 	budget := candidateBudget
 	if deferHealth {
@@ -148,46 +175,65 @@ func (s *Service) fetchOptimisticUsenet(ctx context.Context, key core.RatingKey,
 	nzb, err := attempt.nzb, attempt.err
 	ct := &trace.Candidates[cand.trace]
 	ct.Attempted = true
+	ct.grabAttempted = attempt.grabAttempted
 	ct.FetchDuration = attempt.fetchDuration
-	if err != nil {
+	if attempt.outcome != attemptReady {
 		if ctx.Err() != nil {
 			ct.err = ctx.Err()
-			return cand, nil, ctx.Err()
+			attempt.err = ct.err
+			return describeSourceAttempt(ctx, attempt.validation)
 		}
 		ct.Rejected = rejectsCandidate(err)
 		ct.Reason = "nzb fetch: " + err.Error()
-		ct.err = err
-		if permanentGrabFailure(err) {
-			s.recordFailedValidation(ctx, cand.rel, attempt)
+		if errors.Is(err, core.ErrNotMediaFile) {
+			ct.Reason = core.ReasonNotMediaFile
 		}
-		return cand, nil, err
+		ct.err = err
+		if attempt.permanentGrab() {
+			s.recordFailedValidation(ctx, cand.rel, attempt.validation)
+		}
+		return attempt
 	}
-	winner := cand
-	var extraKeys []string
-	winner.rel, extraKeys = s.learnGrabbedContent(ctx, key, winner.rel, nzb)
+	attempt.rel, attempt.extraContentKeys = s.learnGrabbedContent(ctx, key, cand.rel, nzb)
 	var rejectErr error
+	var reason string
+	if key != 0 {
+		reason = s.rankRejection(ctx, rankEnv{}, key, attempt.rel)
+	}
 	switch {
-	case key != 0 && s.rejectedFor(key, winner.rel):
+	case s.ExecutableRelease(attempt.rel):
+		reason = core.ReasonNotMediaFile
+		rejectErr = core.ErrNotMediaFile
+		s.rememberExecutableRelease(ctx, attempt.rel)
+	case reason != "":
 		rejectErr = core.ErrReleaseRejected
-	case s.isBadRelease(winner.rel, extraKeys...):
+	case s.isBadRelease(attempt.rel, attempt.extraContentKeys...):
 		rejectErr = core.ErrReleaseRejected
-	case !s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(winner.rel, extraKeys...)) && s.recentlyFailedRelease(winner.rel, extraKeys...):
+	case !s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(attempt.rel, attempt.extraContentKeys...)) && s.recentlyFailedRelease(attempt.rel, attempt.extraContentKeys...):
 		rejectErr = core.ErrArticleMissing
-	case s.usenetVerdictRejected(winner.rel, nzb):
+	case s.usenetVerdictRejected(attempt.rel, nzb):
 		rejectErr = core.ErrArticleMissing
 	}
 	if rejectErr != nil {
 		ct.Rejected = true
-		ct.Reason = candidateErrorReason(rejectErr)
+		ct.Reason = reason
+		if ct.Reason == "" {
+			ct.Reason = candidateErrorReason(rejectErr)
+		}
 		ct.err = rejectErr
-		return winner, nil, rejectErr
+		attempt.err = rejectErr
+		return describeSourceAttempt(ctx, attempt.validation)
 	}
-	trace.Winner = winner.rel.ID
+	if hooks := core.PlexTapCandidateFrom(ctx); hooks.Choose != nil && hooks.Payload != nil {
+		hooks.Choose(attempt.rel)
+		hooks.Payload(attempt.rel, nzb)
+	}
+	trace.Winner = attempt.rel.ID
 	ct.Reason = "optimistic start: health check pending"
 	if !deferHealth {
-		s.optimisticCheck(winner.rel, nzb)
+		s.optimisticCheck(attempt.rel, nzb)
 	}
-	return winner, nzb, nil
+	return attempt
 }
 
 type preferredOutcome struct {
@@ -231,7 +277,7 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 		reason := candidateReason(trace, pinID)
 		note(PinRejected, reason, "rejected: "+reason)
 		if req.PreferredOnly {
-			return out, core.ErrNotAvailable
+			return out, missingPreferredError(ctx, req.Prefer, trace)
 		}
 		s.log.Info("preferred release not among candidates; using normal ranking", "title", req.Title.Key, "preferred_ref", logredact.Fingerprint(prefer))
 		return out, nil
@@ -240,10 +286,11 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 	cand := candidates[index]
 	mode := s.explicitPickHealthMode(ctx, s.resolverCfg(), pin, cand.rel)
 	deferHealth := s.deferFixedUsenetHealth(ctx, req, pin, cand.rel)
-	if mode == explicitHealthOptimistic || deferHealth {
-		winner, nzb, fetchErr := s.fetchOptimisticUsenet(ctx, req.Title.Key, cand, trace, deferHealth)
-		if fetchErr == nil {
-			candidates[index] = winner
+	if (mode == explicitHealthOptimistic || deferHealth) && !cand.fetchedBesideSaved() {
+		attempt := s.fetchOptimisticUsenet(ctx, req.Title.Key, cand, trace, deferHealth)
+		if attempt.outcome == attemptReady {
+			candidates[index].rel = attempt.rel
+			nzb := attempt.nzb
 			out.optimistic = true
 			deferred := deferHealth && !debrid.IsPayload(nzb)
 			if deferred {
@@ -257,10 +304,11 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 			out.resolution = res
 			return out, nil
 		}
-		if ctx.Err() != nil || errors.Is(fetchErr, errHealthBudget) {
+		fetchErr := attempt.err
+		if ctx.Err() != nil || attempt.reason == attemptValidationLimit {
 			return out, fetchErr
 		}
-		if !permanentFailure(fetchErr) && !permanentGrabFailure(fetchErr) {
+		if !attempt.permanentGrab() {
 			if req.PreferredOnly || len(candidates) == 1 {
 				trace.Err = fetchErr.Error()
 				return out, fetchErr
@@ -308,6 +356,9 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 			}
 			return out, queueErr
 		}
+	}
+	if winner < 0 && req.PreferredOnly && errors.Is(trace.Candidates[candidates[index].trace].err, core.ErrLocalRootOffline) {
+		return out, core.ErrLocalRootOffline
 	}
 	switch {
 	case err != nil:

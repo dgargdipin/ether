@@ -70,6 +70,19 @@ func (c *Catalog) titleSourceRef(ctx context.Context, title *core.Title, source 
 		if title.IDs.TVDB > 0 {
 			ref.ID = strconv.FormatInt(title.IDs.TVDB, 10)
 		}
+	case core.MetadataFanart:
+		switch title.Type {
+		case core.TypeMovie:
+			if title.IDs.TMDB > 0 {
+				ref.ID = strconv.FormatInt(title.IDs.TMDB, 10)
+			} else if title.IDs.IMDB != "" {
+				ref.ID = title.IDs.IMDB
+			}
+		case core.TypeSeason:
+			if title.ShowIDs.TVDB > 0 {
+				ref.ID = fmt.Sprintf("%d:%d", title.ShowIDs.TVDB, title.Season)
+			}
+		}
 	}
 	if ref.ID != "" {
 		return ref, nil
@@ -209,5 +222,6 @@ func (c *Catalog) refreshSourceTree(ctx context.Context, t *core.Title, source c
 	if err := c.storeOrderTree(ctx, fresh, order.Order, rows, episodes); err != nil {
 		return nil, err
 	}
+	c.cacheReleaseCrosswalk(ctx, fresh, order.Order)
 	return fresh, nil
 }

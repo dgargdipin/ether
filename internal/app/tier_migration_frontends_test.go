@@ -169,12 +169,7 @@ func TestTierMigratedKeysOpenOnEveryFrontend(t *testing.T) {
 			if s == "xtream" {
 				wantCode = http.StatusTemporaryRedirect
 			}
-			// A client retries a title that is still being fetched (Plex
-			// gets a "not ready" at the 2 s wait); two tries cover it.
-			var code int
-			var body []byte
-			var location string
-			for try := 0; try < 2; try++ {
+			do := func() (code int, body []byte, location string) {
 				req, err := http.NewRequest(o.method, server.URL+o.path, strings.NewReader(o.body))
 				if err != nil {
 					t.Fatal(err)
@@ -189,14 +184,18 @@ func TestTierMigratedKeysOpenOnEveryFrontend(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				defer res.Body.Close()
 				body, _ = io.ReadAll(res.Body)
-				res.Body.Close()
-				code = res.StatusCode
-				location = res.Header.Get("Location")
-				if code == wantCode {
-					break
-				}
-				time.Sleep(500 * time.Millisecond)
+				return res.StatusCode, body, res.Header.Get("Location")
+			}
+			code, body, location := do()
+			if code != wantCode {
+				// A direct open waits for the title's fetch only within the
+				// catalogue's bounded wait (Plex answers "not ready" past
+				// it); the fetch carries on. A client opens it again once
+				// it has landed: wait for every running fetch, not a clock.
+				a.catalog.WaitRefreshes()
+				code, body, location = do()
 			}
 			if code != wantCode {
 				t.Fatalf("open %s %s: %d %.300s", o.method, o.path, code, body)
@@ -204,15 +203,18 @@ func TestTierMigratedKeysOpenOnEveryFrontend(t *testing.T) {
 			if s == "xtream" && (!strings.Contains(location, "/sessions/lazy/") || strings.Contains(location, tokens[s])) {
 				t.Fatalf("Xtream playback did not return a scoped broker redirect: %q", location)
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			for !stored(k) && time.Now().Before(deadline) {
-				time.Sleep(50 * time.Millisecond)
-			}
+			a.catalog.WaitRefreshes()
 			if !stored(k) {
 				t.Fatalf("opening %d did not store it again", k)
 			}
 			if fake.fetches.Load() == before {
 				t.Fatalf("opening %d did not fetch it from TMDB", k)
+			}
+			// The frontend waited for the title it was handed: its fetch
+			// ran for a direct open, not as a background refresh behind a
+			// "not found". The console's catalogue read always waits.
+			if direct, _ := fake.direct.Load(k.TMDB()); s != "console" && direct != true {
+				t.Fatalf("%s answered %d without opening it directly; its fetch ran in the background", s, k)
 			}
 			if name := fmt.Sprintf("Film %d", k.TMDB()); !strings.Contains(string(body), name) && s != "xtream" && s != "dlna" {
 				t.Errorf("response does not carry the title %q: %.300s", name, body)

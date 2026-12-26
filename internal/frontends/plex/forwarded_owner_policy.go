@@ -41,8 +41,9 @@ func (s *Server) forwardedOwnerPolicy(r *http.Request, pr *Request) bool {
 	if policy, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !policy.CanPlay(viewer, pr.Remote, s.now()) {
 		return false
 	}
-	title, err := s.catalog().Get(r.Context(), entry.key)
-	if err != nil || title == nil || title.Key != entry.key || !s.playableTitle(r.Context(), viewer, title) {
+	ctx := frontend.WithCatalogViewer(r.Context(), viewer)
+	title, err := s.catalog().Get(ctx, entry.key)
+	if err != nil || title == nil || title.Key != entry.key || !s.playableTitle(ctx, viewer, title) {
 		return false
 	}
 	source, ok := s.playback().Session(entry.playID)

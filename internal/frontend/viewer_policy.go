@@ -3,6 +3,8 @@ package frontend
 import (
 	"context"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // ViewerPolicy evaluates and mutates household policy with host-side authorization.
@@ -20,6 +22,19 @@ type ReleaseChoicePolicy interface {
 // policy may expose. Absence means the caller applies no extra restriction.
 type PlaybackAccessPolicy interface {
 	CanPlay(*User, bool, time.Time) bool
+}
+
+// PlaybackAccessError uses the policy's diagnostic when it provides one.
+func PlaybackAccessError(policy PlaybackAccessPolicy, viewer *User, remote bool, now time.Time) error {
+	if detailed, ok := policy.(interface {
+		PlaybackAccessError(*User, bool, time.Time) error
+	}); ok {
+		return detailed.PlaybackAccessError(viewer, remote, now)
+	}
+	if policy.CanPlay(viewer, remote, now) {
+		return nil
+	}
+	return core.PlaybackPolicyDenied
 }
 
 // PlaybackConfirmationPolicy is the optional live-policy confirmation check an
@@ -71,4 +86,13 @@ type BrowseBlocksPolicy interface {
 // expose for child visibility in browse queries.
 type BrowseShareFilterPolicy interface {
 	BrowseShareFilter(*User, MediaType) Filter
+}
+
+// ListingPolicy declares the viewer restrictions a frontend's catalogue listing
+// passes down. The host's catalogue adds published availability, Step Aside and
+// stored season policy to the same page and count predicates.
+type ListingPolicy interface {
+	BrowseBlocksPolicy
+	BrowseShareFilterPolicy
+	BrowseExcludedKeys(context.Context, *User) ([]RatingKey, error)
 }

@@ -299,6 +299,43 @@ func TestHostedResponseCapRejectsLargeBody(t *testing.T) {
 
 // TestTicketExpiryAndScope proves a stream ticket is short-lived and bound
 // to (viewer, item, adapter).
+func TestArtworkTicketExpiryAndScope(t *testing.T) {
+	now := time.Unix(1000, 0)
+	issuer := NewTicketIssuerWithClock(func() time.Time { return now })
+	grant := ArtworkGrant{
+		ViewerID: 7, LibraryID: 45, PluginID: "test.artwork", AdapterKey: "feed", Mount: "/feed",
+		ItemRef: core.NewItemRef("test.artwork", "video", "one"),
+		Artwork: core.KindArtRef{Role: "poster", URL: "https://art.example/poster.png", Revision: "revision-one"},
+	}
+	token, err := issuer.IssueArtwork(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := issuer.RedeemArtwork(token, grant.PluginID, grant.AdapterKey, grant.Mount); got != grant || err != nil {
+		t.Fatalf("valid artwork grant rejected: %v", err)
+	}
+	for _, scope := range [][3]string{
+		{"other.artwork", "feed", "/feed"},
+		{"test.artwork", "other", "/feed"},
+		{"test.artwork", "feed", "/other"},
+	} {
+		if _, err := issuer.RedeemArtwork(token, scope[0], scope[1], scope[2]); !errors.Is(err, ErrTicketInvalid) {
+			t.Fatalf("wrong artwork scope accepted: %+v, %v", scope, err)
+		}
+	}
+	if _, err := issuer.Redeem(token); !errors.Is(err, ErrTicketInvalid) {
+		t.Fatalf("image ticket accepted as a stream ticket: %v", err)
+	}
+	now = now.Add(19 * time.Minute)
+	if _, err := issuer.RedeemArtwork(token, grant.PluginID, grant.AdapterKey, grant.Mount); err != nil {
+		t.Fatalf("artwork expired before 20 minutes: %v", err)
+	}
+	now = now.Add(time.Minute)
+	if _, err := issuer.RedeemArtwork(token, grant.PluginID, grant.AdapterKey, grant.Mount); !errors.Is(err, ErrTicketInvalid) {
+		t.Fatalf("expired artwork accepted: %v", err)
+	}
+}
+
 func TestTicketExpiryAndScope(t *testing.T) {
 	issuer := NewTicketIssuer()
 	now := time.Unix(1000, 0)

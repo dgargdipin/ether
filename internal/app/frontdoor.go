@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/sockerr"
 	"github.com/braedonsaunders/ether/internal/startup"
 )
@@ -35,10 +36,12 @@ import (
 // recovery page. If binding the dedicated console port fails, frontDoor falls
 // back to the main port and logs it so the owner is never locked out.
 type frontDoor struct {
-	proxyAuth *admin.ProxyAuth
-	tracker   *startup.Tracker
-	gate      *startup.Gate
-	log       *slog.Logger
+	lanRefusals *lanRefusalLogLimiter
+	proxyAuth   *admin.ProxyAuth
+	tracker     *startup.Tracker
+	gate        *startup.Gate
+	dbOutage    atomic.Pointer[startup.DatabaseOutage]
+	log         *slog.Logger
 
 	ln   net.Listener
 	srv  *http.Server
@@ -72,6 +75,10 @@ type frontDoor struct {
 	consoleBindErr  string
 	consoleOnMain   atomic.Bool
 	listenConsole   func(network, address string) (net.Listener, error)
+
+	// keeper keeps the App's dedicated client ports bound across an
+	// in-place App swap (hold).
+	keeper *listenerKeeper
 }
 
 func newFrontDoor(tracker *startup.Tracker, log *slog.Logger) *frontDoor {
@@ -80,15 +87,18 @@ func newFrontDoor(tracker *startup.Tracker, log *slog.Logger) *frontDoor {
 
 func newFrontDoorWithProxyAuth(tracker *startup.Tracker, log *slog.Logger, proxyAuth *admin.ProxyAuth) *frontDoor {
 	f := &frontDoor{
-		proxyAuth: proxyAuth,
-		tracker:   tracker,
-		log:       log,
-		errc:      make(chan error, 1),
-		retry:     make(chan struct{}, 1),
+		lanRefusals: new(lanRefusalLogLimiter),
+		proxyAuth:   proxyAuth,
+		tracker:     tracker,
+		log:         log,
+		errc:        make(chan error, 1),
+		retry:       make(chan struct{}, 1),
+		keeper:      newListenerKeeper(),
 	}
 	f.consoleOnMain.Store(true)
 	f.gate = &startup.Gate{
 		Tracker:        f.tracker,
+		DatabaseOutage: f.dbOutage.Load,
 		Shell:          admin.Shell(),
 		Console:        f.consoleNetwork,
 		DisableConsole: func() bool { return !f.consoleOnMain.Load() },
@@ -105,10 +115,11 @@ func newFrontDoorWithProxyAuth(tracker *startup.Tracker, log *slog.Logger, proxy
 
 func (f *frontDoor) newConsoleGate() *startup.Gate {
 	return &startup.Gate{
-		Tracker:      f.tracker,
-		Shell:        admin.Shell(),
-		Console:      f.consoleNetwork,
-		RedirectRoot: true,
+		Tracker:        f.tracker,
+		DatabaseOutage: f.dbOutage.Load,
+		Shell:          admin.Shell(),
+		Console:        f.consoleNetwork,
+		RedirectRoot:   true,
 		Recovery: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if h := f.recovery.Load(); h != nil {
 				(*h).ServeHTTP(w, r)
@@ -123,7 +134,7 @@ func (f *frontDoor) consoleNetwork(h http.Handler) http.Handler {
 	if f.proxyAuth != nil {
 		return f.proxyAuth.Require(h, func() []netip.Prefix { return identity.ProxyPrefixes(f.trustedProxies()) })
 	}
-	return lanOnly(h, f.trustedProxies, f.remoteConsole)
+	return lanOnly(f.log, f.lanRefusals, h, f.trustedProxies, f.remoteConsole)
 }
 
 func (f *frontDoor) bound() bool { return f.ln != nil }
@@ -175,8 +186,11 @@ func (f *frontDoor) serve(ln net.Listener) {
 		return nil // no certificates until a server is ready
 	})
 	f.srv = &http.Server{
-		Handler:           readClosingPOSTBody(f.gate),
-		ConnContext:       sockerr.WithConn,
+		Handler:     readClosingPOSTBody(f.gate),
+		ConnContext: sockerr.WithConn,
+		// Work a request does is the request's: the database census
+		// names it so (perf.wrap names the surface when it knows it).
+		BaseContext:       func(net.Listener) context.Context { return perftrace.WithOrigin(context.Background(), "http") },
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		ErrorLog:          slog.NewLogLogger(f.log.Handler(), slog.LevelDebug),
@@ -380,22 +394,77 @@ func (f *frontDoor) open(mainHandler, consoleHandler http.Handler) {
 		cg.Open(consoleHandler)
 	}
 	f.gate.Open(mainHandler)
+	f.keeper.open()
+}
+
+// hold keeps every client waiting while the App behind the front door is
+// replaced in place (a database move's switch): requests on the main and
+// console ports wait for the next open instead of getting 503, and the
+// App's dedicated client ports stay bound, their new connections queued.
+// open or release ends it.
+func (f *frontDoor) hold() {
+	f.consoleMu.Lock()
+	cg := f.consoleGate
+	f.consoleMu.Unlock()
+	f.gate.Hold()
+	if cg != nil {
+		cg.Hold()
+	}
+	f.keeper.keep()
+}
+
+// release ends a hold without opening.
+func (f *frontDoor) release() {
+	f.consoleMu.Lock()
+	cg := f.consoleGate
+	f.consoleMu.Unlock()
+	f.gate.Release()
+	if cg != nil {
+		cg.Release()
+	}
+	f.keeper.open()
 }
 
 // closeGates drains both the main gate and (when bound) the console gate.
 func (f *frontDoor) closeGates(ctx context.Context) {
+	mainIdle, consoleIdle := f.beginCloseGates()
+	drainGates(ctx, mainIdle, consoleIdle)
+}
+
+func (f *frontDoor) beginCloseGates() (mainIdle, consoleIdle <-chan struct{}) {
 	f.consoleMu.Lock()
 	f.consoleApp = nil
 	cg := f.consoleGate
 	f.consoleMu.Unlock()
+	mainIdle = f.gate.BeginClose()
 	if cg != nil {
-		cg.Close(ctx)
+		consoleIdle = cg.BeginClose()
 	}
-	f.gate.Close(ctx)
+	return mainIdle, consoleIdle
+}
+
+func drainGates(ctx context.Context, mainIdle, consoleIdle <-chan struct{}) {
+	if consoleIdle != nil {
+		select {
+		case <-consoleIdle:
+		case <-ctx.Done():
+			return
+		}
+	}
+	select {
+	case <-mainIdle:
+	case <-ctx.Done():
+	}
 }
 
 // setTLS serves TLS with the ready server's certificates.
-func (f *frontDoor) setTLS(fn func() *tls.Config) { f.tls.Store(&fn) }
+func (f *frontDoor) setTLS(fn func() *tls.Config) {
+	if fn == nil {
+		f.tls.Store(nil)
+		return
+	}
+	f.tls.Store(&fn)
+}
 
 // close stops listening. In-flight requests were drained by Gate.Close.
 func (f *frontDoor) close() {
@@ -411,6 +480,7 @@ func (f *frontDoor) close() {
 	if cs != nil {
 		_ = cs.Close()
 	}
+	f.release()
 }
 
 // retryNow wakes a failed start's wait.

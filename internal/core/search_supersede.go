@@ -39,13 +39,13 @@ type searchTurn struct {
 	last       time.Time
 }
 
-type searchTurnTable struct {
+// SearchTurnTable tracks search turns for one server or service instance.
+// Its zero value is ready to use. A nil table leaves the context unchanged.
+type SearchTurnTable struct {
 	mu    sync.Mutex
 	turns map[searchTurnKey]*searchTurn
 	seq   uint64
 }
-
-var searchTurns = &searchTurnTable{turns: map[searchTurnKey]*searchTurn{}}
 
 type searchTurnCtxKey struct{}
 
@@ -59,8 +59,8 @@ type searchTurnCtxKey struct{}
 // search) share one turn. Without a viewer or client nothing can be
 // superseded and ctx is returned as is. leave must be called when the
 // request finishes; a ctx that already entered a search is returned as is.
-func EnterSearch(ctx context.Context, viewerID int64, client, query string) (context.Context, func()) {
-	return EnterSearchGeneration(ctx, viewerID, client, query, 0)
+func (t *SearchTurnTable) EnterSearch(ctx context.Context, viewerID int64, client, query string) (context.Context, func()) {
+	return t.EnterSearchGeneration(ctx, viewerID, client, query, 0)
 }
 
 // EnterSearchGeneration is EnterSearch for a client that numbers its
@@ -68,11 +68,11 @@ func EnterSearch(ctx context.Context, viewerID int64, client, query string) (con
 // order: an older keystroke whose request arrives after a newer one's is
 // itself superseded at once (it answers empty) instead of superseding the
 // newer search.
-func EnterSearchGeneration(ctx context.Context, viewerID int64, client, query string, generation int64) (context.Context, func()) {
-	if viewerID == 0 || client == "" || ctx.Value(searchTurnCtxKey{}) != nil {
+func (t *SearchTurnTable) EnterSearchGeneration(ctx context.Context, viewerID int64, client, query string, generation int64) (context.Context, func()) {
+	if t == nil || viewerID == 0 || client == "" || ctx.Value(searchTurnCtxKey{}) != nil {
 		return ctx, func() {}
 	}
-	return searchTurns.enter(ctx, searchTurnKey{viewer: viewerID, client: client}, normalizeSearchTurn(query), max(generation, 0), time.Now())
+	return t.enter(ctx, searchTurnKey{viewer: viewerID, client: client}, normalizeSearchTurn(query), max(generation, 0), time.Now())
 }
 
 // SearchSuperseded returns a channel closed once a newer search from the
@@ -127,7 +127,7 @@ func normalizeSearchTurn(query string) string {
 	return strings.Join(strings.Fields(strings.ToLower(query)), " ")
 }
 
-func (t *searchTurnTable) enter(ctx context.Context, key searchTurnKey, query string, generation int64, now time.Time) (context.Context, func()) {
+func (t *SearchTurnTable) enter(ctx context.Context, key searchTurnKey, query string, generation int64, now time.Time) (context.Context, func()) {
 	var cancels []context.CancelCauseFunc
 	t.mu.Lock()
 	turn := t.turns[key]
@@ -152,6 +152,9 @@ func (t *searchTurnTable) enter(ctx context.Context, key searchTurnKey, query st
 		}
 		lifetime, supersede := context.WithCancel(context.Background())
 		turn = &searchTurn{query: query, generation: generation, lifetime: lifetime, supersede: supersede, running: map[uint64]context.CancelCauseFunc{}}
+		if t.turns == nil {
+			t.turns = make(map[searchTurnKey]*searchTurn)
+		}
 		t.turns[key] = turn
 	}
 	turn.generation = max(turn.generation, generation)
@@ -175,7 +178,7 @@ func (t *searchTurnTable) enter(ctx context.Context, key searchTurnKey, query st
 
 // evictLocked forgets idle turns; t.mu is held. A forgotten turn counts as
 // superseded: nothing it started is still wanted.
-func (t *searchTurnTable) evictLocked(now time.Time) {
+func (t *SearchTurnTable) evictLocked(now time.Time) {
 	for k, turn := range t.turns {
 		if len(turn.running) == 0 && now.Sub(turn.last) >= searchTurnIdle {
 			turn.supersede()

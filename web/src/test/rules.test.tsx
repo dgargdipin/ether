@@ -208,6 +208,23 @@ describe("Releases › Rules", () => {
     expect(screen.getByText("Stereo")).toBeInTheDocument();
   });
 
+  it("shows a bitrate limit as it is saved", async () => {
+    const { fake } = renderApp("/releases/rules", {}, (f) => {
+      f.state.config.quality.rules = [{ id: "r_slow", name: "Slow line", maxBitrateKbps: 1250 }];
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rule 1" }, WAIT));
+    const drawer = await screen.findByRole("dialog", { name: "Slow line" });
+    const field = within(drawer).getByLabelText("Max bitrate");
+    expect(field).toHaveValue(1.25);
+    fireEvent.change(field, { target: { value: "0.45" } });
+    fireEvent.blur(field);
+    expect(field).toHaveValue(0.45);
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/quality")).toHaveLength(1));
+    expect(fake.state.config.quality.rules?.[0]?.maxBitrateKbps).toBe(450);
+    expect(await screen.findByText("≤ 0.45 Mbps")).toBeInTheDocument();
+  });
+
   it("reorders rules with order buttons and saves the new order", async () => {
     const { fake } = renderApp("/releases/rules", {}, (f) => {
       f.state.config.quality.rules = [

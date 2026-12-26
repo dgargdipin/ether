@@ -3,6 +3,7 @@ package personalize
 import (
 	"context"
 	"maps"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -20,10 +21,10 @@ var (
 	trendingWeek = templateRow{kind: KindTrending, params: map[string]string{"window": "week"}, name: "Trending This Week"}
 
 	homeTemplate = []templateRow{
-		{kind: KindContinue}, {kind: KindUpNext}, {kind: KindTop10Today}, {kind: KindNewReleases}, trendingWeek,
+		{kind: KindContinue}, {kind: KindUpNext}, {kind: KindTop10Today}, {kind: KindNewReleases}, trendingWeek, {kind: SourceNetworks},
 		{kind: KindTop10}, {kind: KindBecause}, {kind: KindNewThisWeek},
 		{kind: KindNewSeasons}, {kind: KindWatchlist}, {kind: KindPopular}, {kind: KindPopularServer}, {kind: KindRecentlyAdded},
-		{kind: KindCrowd}, {kind: KindShowcase}, {kind: KindComfort}, {kind: KindShortOnTime}, {kind: KindLive},
+		{kind: KindCrowd}, {kind: KindShowcase}, {kind: KindComfort}, {kind: KindShortOnTime}, {kind: core.LiveHomeFavourites}, {kind: core.LiveHomeForYou},
 	}
 	moviesTemplate = []templateRow{
 		{kind: KindContinue}, {kind: KindTop10Today}, {kind: KindNewReleases}, trendingWeek, {kind: KindTrendingTaste}, {kind: KindTop10},
@@ -42,6 +43,43 @@ var (
 // TemplatePage returns the same rows that an unsaved page starts with.
 func (e *Engine) TemplatePage(ctx context.Context, key core.PageKey) (core.RowPage, error) {
 	return e.NormalizePage(ctx, e.editableDefaultPage(ctx, e.defaultPage(ctx, key)))
+}
+
+// SaveInitialHome replaces overlapping discovery suggestions on a never-saved
+// Home with the curated first-run shelves. The ordinary unsaved template still
+// serves existing installations.
+func (e *Engine) SaveInitialHome(ctx context.Context, collections []string) error {
+	page := e.defaultPage(ctx, core.PageHome)
+	rows := slices.DeleteFunc(starterRows(core.PageHome, homeTemplate), func(row core.Row) bool {
+		switch row.Source.Kind {
+		case KindTop10Today, KindNewReleases, KindTrending, KindTop10, KindNewThisWeek, KindPopular:
+			return true
+		}
+		return false
+	})
+	starter := make([]core.Row, 0, len(collections))
+	for _, id := range collections {
+		starter = append(starter, core.Row{
+			ID:        stableRowID(core.PageHome, "setup-collection:"+id),
+			Source:    core.RowSource{Kind: SourceCollection, Params: map[string]string{"collection": id}},
+			Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}},
+			Look:      core.RowLook{HideWatched: true},
+		})
+	}
+	rows = slices.Insert(rows, 2, starter...)
+	insertAt := 1
+	for _, row := range page.Rows {
+		if row.Source.Kind == SourceSurface {
+			rows = slices.Insert(rows, insertAt, row)
+			insertAt++
+		}
+	}
+	for i := range rows {
+		clearPosition(&rows[i].Placement)
+	}
+	page.Rows = rows
+	_, err := e.SavePage(ctx, page)
+	return err
 }
 
 func starterRows(key core.PageKey, rows []templateRow) []core.Row {

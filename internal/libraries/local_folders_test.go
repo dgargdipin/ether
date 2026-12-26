@@ -21,12 +21,11 @@ func TestCreateLocalFoldersLibrary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lib.Source != core.LibraryLocalFolders || lib.MediaType != "" {
+	if lib.Source != core.LibraryCatalog || lib.MediaType != "" {
 		t.Fatalf("lib = %+v", lib)
 	}
-	want := core.LocalCatalogueSource(lib.ID)
-	if len(lib.Sources) != 1 || lib.Sources[0] != want {
-		t.Fatalf("sources = %v, want [%s]", lib.Sources, want)
+	if len(lib.Sources) != 0 {
+		t.Fatalf("sources = %v, want no folders yet", lib.Sources)
 	}
 	if lib.Present.Vela == nil || lib.Present.Vela.Type != "mixed" {
 		t.Fatalf("Present.Vela = %+v, want mixed", lib.Present.Vela)
@@ -49,7 +48,7 @@ func TestCreateLocalFoldersLibrary(t *testing.T) {
 		t.Fatalf("savedTabs missing folders tab: %+v", savedTabs)
 	}
 	got, err := svc.Get(ctx, lib.ID)
-	if err != nil || got.Source != core.LibraryLocalFolders || len(got.Tabs) != len(tabs) {
+	if err != nil || got.Source != core.LibraryCatalog || len(got.Tabs) != len(tabs) {
 		t.Fatalf("reload = %+v, %v", got, err)
 	}
 	resolved := libraries.ResolveLocalFoldersPresentations(got.Present, got.PresentOverrides)

@@ -6,6 +6,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -122,7 +123,7 @@ func singleHLSParam(query url.Values, key string) string {
 }
 
 // Video aliases can resolve an authenticated or peer-bound session without a
-// redirect. Keep the broker's grant, item and peer checks on the internal hop.
+// redirect. Keep the broker's grant and item checks on the internal hop.
 func (i *instance) serveAliasVideoHLS(w http.ResponseWriter, r *http.Request, item, mediaPath string, vod bool) bool {
 	if item == "" || !strings.HasPrefix(strings.ToLower(r.URL.Path), "/videos/") {
 		return false
@@ -138,15 +139,24 @@ func (i *instance) serveAliasVideoHLS(w http.ResponseWriter, r *http.Request, it
 	if vod && resource == "master.m3u8" && strings.EqualFold(r.PathValue("name"), "main.m3u8") {
 		resource = "base/index.m3u8"
 	}
-	i.serveScopedVideoHLS(w, r, item, session, grant, resource, url.Values{}, false)
+	query := url.Values{}
+	for _, name := range []string{"MaxWidth", "MaxHeight", "Width", "Height", "MaxStreamingBitrate", "VideoBitrate", "Static", "AllowVideoStreamCopy", "EnableAutoStreamCopy"} {
+		if value := singleHLSParam(r.URL.Query(), name); value != "" {
+			query.Set(name, value)
+		}
+	}
+	i.serveScopedVideoHLS(w, r, item, session, grant, resource, query, false)
 	return true
 }
 
 func (i *instance) serveScopedVideoHLS(w http.ResponseWriter, r *http.Request, item, session, grant, resource string, query url.Values, legacy bool) {
-	// Carry the item and verified peer through the broker's media delivery hop.
+	if !legacy {
+		if path := i.introMediaPath(r, item, session, grant, resource); path != "" {
+			session, grant, resource, _ = splitVideoMedia(strings.TrimPrefix(path, "/sessions/media/"))
+		}
+	}
+	// Carry the item through the broker's media delivery hop.
 	query.Set(frontend.MediaBrowserHLSItemParam, item)
-	peer, _ := frontend.ClientIP(i.identityContext(r))
-	query.Set(frontend.MediaBrowserHLSPeerParam, peer.Unmap().String())
 	forward := r.Clone(r.Context())
 	forward.URL.Path = "/sessions/media/" + session + "/" + grant + "/" + resource
 	forward.URL.RawPath = ""
@@ -155,8 +165,13 @@ func (i *instance) serveScopedVideoHLS(w http.ResponseWriter, r *http.Request, i
 		i.serveSessionMedia(w, forward)
 		return
 	}
-	if i.protocol == "jellyfin" && strings.HasSuffix(resource, ".m3u8") {
+	isPlaylist := strings.HasSuffix(resource, ".m3u8")
+	if i.protocol == "jellyfin" && isPlaylist {
 		w = jellyfinHLSResponse{w}
+	}
+	var playlistStarted time.Time
+	if isPlaylist {
+		playlistStarted = time.Now()
 	}
 	i.serveHLSPlaylist(w, forward, func(body string) string {
 		base := url.URL{Path: forward.URL.Path}
@@ -173,6 +188,16 @@ func (i *instance) serveScopedVideoHLS(w http.ResponseWriter, r *http.Request, i
 			return videoHLSReference(session, grant, resource, "main.m3u8", target.Query())
 		})
 	})
+	if isPlaylist && i.host.Log != nil {
+		playlistWait := time.Since(playlistStarted)
+		i.host.Log.Info("mediabrowser playlist timing",
+			"frontend", i.protocol,
+			"session", session,
+			"resource", resource,
+			"playlist_wait_ms", playlistWait.Milliseconds(),
+			"total_ms", playlistWait.Milliseconds(),
+		)
+	}
 }
 
 // Jellyfin 10.10 serves .m3u8 as application/x-mpegURL. Leave media segment

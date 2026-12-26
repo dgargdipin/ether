@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -85,6 +86,12 @@ func (s *Service) animeHashMatcher(entries, targets []animemap.Entry) func(conte
 			for id, target := range ids {
 				entry := s.cachedSeaDexEntry(ctx, id, now)
 				if entry == nil {
+					if core.KeepWork(ctx) {
+						core.NoteKeepEvidenceGap(ctx)
+						if !core.LocalResponse(ctx) {
+							s.enqueueSeaDexJob(true, seaDexJob{dedupKey: "a:" + strconv.FormatInt(id, 10), alID: id})
+						}
+					}
 					continue
 				}
 				for h := range entry.bestHashes {
@@ -247,7 +254,7 @@ func animeTitleStem(raw string) string {
 }
 
 func (a animeReleaseIdentity) targetRelease(rel core.Release, req core.SearchRequest) core.Release {
-	if a.fileEpisode == 0 {
+	if a.fileEpisode == 0 || req.EpisodeCrosswalk != nil {
 		return withSeasonShowTitle(withTarget(rel, req), req, a.title)
 	}
 	if rel.Info.FullSeason {

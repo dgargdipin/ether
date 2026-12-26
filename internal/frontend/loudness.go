@@ -26,6 +26,12 @@ type VideoLoudnessReader interface {
 	VideoTrackLoudness(key core.RatingKey, source string, stream int) (core.Loudness, bool)
 }
 
+// VideoPageLoudnessReader returns a measured track for each requested video
+// title, preferring a known default audio track.
+type VideoPageLoudnessReader interface {
+	PageVideoLoudness(keys []core.RatingKey) map[core.RatingKey]core.Loudness
+}
+
 // Loudness re-exports core.Loudness for frontends.
 type Loudness = core.Loudness
 
@@ -34,6 +40,17 @@ const (
 	LoudnessMeasured = core.LoudnessMeasured
 	LoudnessProvider = core.LoudnessProvider
 )
+
+// AudioShapingState describes the effects applied to playback.
+type AudioShapingState = core.AudioShapingState
+
+// LiveAudioShapingReport carries a sequenced audio shaping observation.
+type LiveAudioShapingReport = core.LiveAudioShapingReport
+
+// WithLiveAudioShaping attaches an observation to the live playback heartbeat.
+func WithLiveAudioShaping(ctx context.Context, report *LiveAudioShapingReport) context.Context {
+	return core.WithLiveAudioShaping(ctx, report)
+}
 
 // QueuedHandover is how long an item a queued successor took over may keep
 // playing out (a crossfade) before the server retires its session.

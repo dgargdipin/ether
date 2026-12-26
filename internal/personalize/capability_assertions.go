@@ -10,4 +10,6 @@ var (
 	_ core.HomeLayoutSource        = (*Engine)(nil)
 	_ core.HubItemSource           = (*Engine)(nil)
 	_ core.CollectionArtworkSource = (*reviewCollections)(nil)
+	// The experience reads Silo collection lists through this source.
+	_ collectionReadBase = (*reviewCollections)(nil)
 )

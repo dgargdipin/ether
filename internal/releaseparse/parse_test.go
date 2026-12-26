@@ -97,6 +97,24 @@ func check(t *testing.T, name string, e expect) {
 	}
 }
 
+func TestParseLeadingSiteWatermark(t *testing.T) {
+	for _, name := range []string{
+		"www.5MovieRulz.company - ENE Repeat (2026) 4K HQ TRUE WEB-DL - HEVC",
+		"www.1TamilMV.de - ENE Repeat (2026) TRUE WEB-DL - 4K SDR - HEVC",
+	} {
+		check(t, name, expect{title: "ENE Repeat", year: 2026, height: 2160, source: core.SourceWEBDL, codec: "hevc"})
+	}
+	for _, tc := range []struct{ name, title string }{
+		{"WWW.1TAMILMV.DE — Spider-Man: No Way Home (2021) 1080p WEB-DL", "Spider-Man: No Way Home"},
+		{"[www.example.com] - Spider-Man: No Way Home (2021) 1080p WEB-DL", "Spider-Man: No Way Home"},
+		{"www.example.com - A Love Story (2021) 1080p WEB-DL", "www example com - A Love Story"},
+		{"www.1TamilMV.de: A Love Story (2021) 1080p WEB-DL", "www 1TamilMV de: A Love Story"},
+		{"A Love Story - www.5MovieRulz.company (2021) 1080p WEB-DL", "A Love Story - www 5MovieRulz company"},
+	} {
+		check(t, tc.name, expect{title: tc.title, year: 2021})
+	}
+}
+
 func TestParseGolden(t *testing.T) {
 	cases := []struct {
 		name string
@@ -117,6 +135,34 @@ func TestParseGolden(t *testing.T) {
 		{"Movie.Name.2020.HDCAM.720p-GRP", expect{source: core.SourceCam, height: 720}},
 		{"Movie.Name.2020.HDTS.x264-GRP", expect{source: core.SourceCam}},
 		{"Movie.Name.2020.TELESYNC-GRP", expect{source: core.SourceCam}},
+		{"Ti.Presento.I.Fotter.2026.(Clean-NoADS).1080p.10bit.x265.MD-AAC5.1.ITA-ENG.MTRx", expect{year: 2026, height: 1080, source: core.SourceCam}},
+		{"Movie.Name.2026.1080p.WEB-DL.x264.iTA.MD.AC3-GRP", expect{source: core.SourceCam, height: 1080}},
+		{"Movie.Name.2026.iTALiAN.MD.720p.x264-GRP", expect{source: core.SourceCam, height: 720}},
+		{"MD.Movie.2021.1080p.WEB-DL.x264-GRP", expect{source: core.SourceWEBDL, height: 1080}},
+		{"Movie.Name.2021.1080p.WEB-DL.x264-MD", expect{source: core.SourceWEBDL, height: 1080}},
+		{"Movie.Name.2021.1080p.WEB-DL.MDR.x264-GRP", expect{source: core.SourceWEBDL, height: 1080}},
+		{"Movie.Name.2026.German.LD.1080p.WEB-DL.x264-GRP", expect{source: core.SourceCam, height: 1080}},
+		{"Movie.Name.2026.HD-CAM.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.HQ-CAM.720p.x264-GRP", expect{source: core.SourceCam, height: 720}},
+		{"Movie.Name.2026.NEWCAM.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.TS-Rip.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.TCRip.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.TC-Rip.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.Hindi.PDVD.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.PreDVD.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.Pre-DVD.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.PreDVDRip.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.HDPRE.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2021.1080p.WEB-DL.x264-LD", expect{source: core.SourceWEBDL, height: 1080}},
+		{"Movie.Name.1985.LDRip.x264-GRP", expect{source: core.SourceDVD}},
+		{"Movie.Name.1985.LaserDisc.x264-GRP", expect{source: core.SourceDVD}},
+		{"Movie.Name.2026.1080p.WEB-DL.LiNE.AAC-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.1080p.WEB-DL.MiC.AAC-GRP", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.1080p.WEB-DL.x264-MiC", expect{source: core.SourceWEBDL, group: "MiC"}},
+		{"The.Thin.Red.Line.1998.1080p.BluRay.x264-GRP", expect{title: "The Thin Red Line", source: core.SourceBluRay}},
+		{"The.Thin.Red.Line.1080p.BluRay.x264-GRP", expect{title: "The Thin Red Line", source: core.SourceBluRay}},
+		{"Movie.Name.2026.1080p.WEB-DL.R6.x264-GRP", expect{source: core.SourceScreener}},
+		{"HD.Cam.Movie.2021.1080p.WEB-DL.x264-GRP", expect{source: core.SourceWEBDL, height: 1080}},
 		{"Movie.Name.2019.DVDSCR.x264-GRP", expect{source: core.SourceScreener, year: 2019}},
 		{"Movie.Name.2018.DVDRip.XviD.AC3-GRP", expect{source: core.SourceDVD, audio: "ac3", codec: "xvid"}},
 		{"Movie.Name.2021.720p.WEBRip.x264.AAC-GRP", expect{source: core.SourceWEBRip, audio: "aac", height: 720}},

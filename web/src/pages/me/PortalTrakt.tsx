@@ -151,10 +151,11 @@ function PortalTraktSession({ token }: { token: string }) {
   const activateUrl = safeActivateUrl(device?.verificationUrl);
 
   return (
-    <SettingsSection title="Trakt">
+    <SettingsSection>
       <SettingsRow
         setting="me-trakt"
-        title="Trakt"
+        className="max-sm:flex-row max-sm:items-center"
+        title={<h2 className="inline font-semibold">Trakt</h2>}
         description={
           status.connected
             ? status.username

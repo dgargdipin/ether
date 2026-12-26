@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -80,6 +81,22 @@ func (b *Broker) qualityPlan(ctx context.Context, s *brokerSession, viewer *core
 		return nil, nil, nil
 	}
 	variants, limits := b.qualityVariants(ps.Info, dec, s, s.caps, b.qualityBitrateCap(ctx, s, viewer, ps.Info.BitrateKbps), fixedQuality)
+	if hs, ok := b.transcodeSession(s.public.ID); ok {
+		if output, ok := hs.(interface{ Decision() core.Decision }); ok {
+			actual := output.Decision()
+			if actual.ReasonCode == transcode.ReasonEncoderBusy && actual.MaxHeight > 0 {
+				dr := transcode.OutputDynamicRange(ps.Info, actual)
+				_, height := transcode.DecisionOutputSize(ps.Info.Video(), actual)
+				seen := map[int]bool{}
+				for _, v := range variants {
+					if v.Rung.Height > height && v.Rung.DynamicRange == dr && v.Rung.Codec == actual.VideoCodec && v.StepHeight > 0 && !seen[v.StepHeight] {
+						limits = append(limits, core.QualityLimitation{Height: v.StepHeight, Reason: transcode.ReasonEncoderBusy})
+						seen[v.StepHeight] = true
+					}
+				}
+			}
+		}
+	}
 	return variants, limits, nil
 }
 
@@ -130,6 +147,11 @@ func (b *Broker) addVelaQualityRungs(ctx context.Context, request *core.HLSReque
 	return nil
 }
 
+func uhdVideoCopy(info core.MediaInfo, d core.Decision) bool {
+	v := info.Video()
+	return d.VideoCopy && v != nil && (v.Width >= 3800 || v.Height >= 2000)
+}
+
 // Media3's cold bandwidth estimate can select an SD encode even when the
 // copy leads the master. Keep the source video for uncapped local Android
 // TV playback (Android, Google and Fire TV all use Media3), with separate
@@ -151,21 +173,49 @@ func prefersVelaLocalCopy(s *brokerSession, d core.Decision, maxKbps int) bool {
 // without starting it: the shared base and its variants, or why it would
 // carry a single variant.
 func (b *Broker) adaptiveSet(ps *core.PlaySession, s *brokerSession, dec core.Decision, maxKbps int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
-	switch {
-	case s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps):
+	if s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps) {
 		return dec, nil, nil, "transcoding_disabled"
-	case prefersVelaLocalCopy(s, dec, maxKbps):
+	}
+	copyPeak := 0
+	if dec.VideoCopy {
+		copyPeak = transcode.HLSCopyPeakKbps(ps.Info, 0)
+	}
+	if uhdVideoCopy(ps.Info, dec) && (maxKbps == 0 || copyPeak > 0 && copyPeak <= maxKbps) {
+		base, variants, limits, reason := b.adaptiveVariants(ps, s, dec, maxKbps)
+		codecs := s.caps.DeliveryVideoCodecs()
+		if reason == "" && slices.ContainsFunc(variants, func(v core.QualityVariant) bool {
+			return slices.Contains(codecs, v.Decision.VideoCodec) && (copyPeak == 0 || v.Rung.Bandwidth < copyPeak*1000)
+		}) {
+			return base, variants, limits, ""
+		}
+	}
+	if prefersVelaLocalCopy(s, dec, maxKbps) {
 		return dec, nil, nil, "local_video_copy"
 	}
+	// Decoder support for both codecs does not promise switching across
+	// them. Keep the fallback ladder in the re-negotiated decoder family.
 	base := b.adaptiveVideoDecision(ps, s, dec)
+	if maxKbps > 0 && copyPeak > maxKbps && transcode.OutputDynamicRange(ps.Info, dec) == "dv" {
+		if encoded, ok := b.budgetedHLSEncode(ps, s, dec, maxKbps); ok {
+			base = encoded
+		}
+	}
+	planned, variants, limits, reason := b.adaptiveVariants(ps, s, base, maxKbps)
+	if reason != "" {
+		return dec, nil, nil, reason
+	}
+	return planned, variants, limits, ""
+}
+
+func (b *Broker) adaptiveVariants(ps *core.PlaySession, s *brokerSession, base core.Decision, maxKbps int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
 	var shared bool
 	if s.public.Protocol == "vela" {
-		base, shared = transcode.VelaAdaptiveBaseAudio(ps.Info, base, s.caps, maxKbps)
+		base, shared = transcode.VelaAdaptiveSelectedAudio(ps.Info, base, s.caps, maxKbps)
 	} else {
 		base, shared = transcode.AdaptiveAudio(ps.Info, base, s.caps)
 	}
 	if !shared || !profileDeliveryAllowed(s.caps.Profiles, base, ps.Info, "hls") {
-		return dec, nil, nil, "shared_audio_unavailable"
+		return base, nil, nil, "shared_audio_unavailable"
 	}
 	variants, limits := b.qualityVariants(ps.Info, base, s, s.caps, maxKbps, adaptiveQuality)
 	return base, variants, limits, ""
@@ -273,9 +323,21 @@ const (
 
 func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brokerSession, caps core.ClientCaps, kbps int, mode qualityMode) ([]core.QualityVariant, []core.QualityLimitation) {
 	adaptive := mode == adaptiveQuality
-	width, height := s.opts.MaxWidth, stricterLimit(s.opts.MaxHeight, caps.MaxHeight)
+	// This ladder is for encoded alternatives. The original copy is offered separately.
+	width := stricterLimit(s.opts.MaxWidth, s.opts.EncodeMaxWidth)
+	height := stricterLimit(stricterLimit(s.opts.MaxHeight, caps.MaxHeight), s.opts.EncodeMaxHeight)
+	height = stricterLimit(height, transcode.SDROutputHeightLimit(info.Video(), s.opts, adaptive && dec.ToneMap))
 	if adaptive && dec.ToneMap {
-		height = stricterLimit(height, stricterLimit(s.opts.ToneMapMaxHeight, dec.MaxHeight))
+		// A speed-based starting size belongs to the base encode. The
+		// other variants still have to fit the requested and decoder limits.
+		switch dec.ReasonCode {
+		case transcode.ReasonEncoderToneMapCapacity, transcode.ReasonEncoderToneMapCalibrationPending:
+			if s.opts.QualityPinned {
+				height = stricterLimit(height, dec.MaxHeight)
+			}
+		default:
+			height = stricterLimit(height, dec.MaxHeight)
+		}
 	}
 	support := transcode.QualitySupport{}
 	if provider, ok := b.deps.Transcoder.(interface {
@@ -305,7 +367,7 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 		if limitHeight <= 0 {
 			limitHeight = variant.Rung.Height
 		}
-		if variant.Decision.ToneMap && s.opts.ToneMapMaxHeight > 0 && variant.Rung.Height > s.opts.ToneMapMaxHeight {
+		if limit := transcode.SDROutputHeightLimit(info.Video(), s.opts, variant.Decision.ToneMap); limit > 0 && variant.Rung.Height > limit {
 			limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: "resolution_limit"})
 			continue
 		}
@@ -321,14 +383,18 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 					reason = "encoder_tonemap_unavailable"
 				}
 				if errors.Is(err, transcode.ErrVAAPIToneCapacity) {
-					reason = transcode.ReasonEncoderToneMapCapacity
+					reason = transcode.ReasonEncoderBusy
 				}
 				var graph *transcode.GraphError
 				if errors.As(err, &graph) && graph.Code != "" {
 					reason = graph.Code
 				}
-				limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: reason})
-				continue
+				// A tone-map speed estimate or temporary load can change
+				// by the time the player requests the variant.
+				if !adaptive || (reason != transcode.ReasonEncoderToneMapCapacity && reason != transcode.ReasonEncoderBusy) {
+					limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: reason})
+					continue
+				}
 			}
 		}
 		variant.Decision = d
@@ -395,7 +461,10 @@ func (b *Broker) PrepareQuality(ctx context.Context, a frontend.SessionAccess, i
 	if hs, ok := b.transcodeSession(id); ok && hs != nil {
 		origin = s.streamPosition
 	}
-	url, err := b.StartStream(ctx, a, id, frontend.StreamRequest{Format: frontend.StreamHLS, Position: origin, LazyStart: true, Continuous: true, PrepareOnly: true})
+	url, err := b.StartStream(ctx, a, id, frontend.StreamRequest{
+		Format: frontend.StreamHLS, Position: origin, SegmentDuration: s.segmentDuration,
+		LazyStart: true, Continuous: true, PrepareOnly: true,
+	})
 	if err != nil {
 		return "", 0, err
 	}

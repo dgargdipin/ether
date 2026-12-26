@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -34,6 +35,40 @@ func (playlistScopedExperience) LibraryMembers(_ context.Context, id core.Librar
 		}
 	}
 	return m, id == 1001, nil
+}
+
+type unavailableMembershipExperience struct{ playlistScopedExperience }
+
+func (unavailableMembershipExperience) LibraryMembers(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, bool, error) {
+	return nil, true, errors.New("membership unavailable")
+}
+
+func TestSectionMembershipFiltering(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	items := []core.Title{
+		{Key: core.MovieKey(77001), Type: core.TypeMovie},
+		{Key: core.MovieKey(77002), Type: core.TypeMovie},
+	}
+	reader := playlistScopedExperience{f.srv.exp()}
+	for _, tc := range []struct {
+		name string
+		id   core.LibraryID
+		exp  frontend.Experience
+		want int
+	}{
+		{"scoped", 1001, reader, 1},
+		{"unscoped", core.LibraryMovies, reader, 2},
+		{"error", 1001, unavailableMembershipExperience{reader}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.srv.bindHost(frontend.Host{Experience: tc.exp})
+			got := f.srv.filterSectionMembers(context.Background(), Section{LibraryID: tc.id}, items)
+			if len(got) != tc.want || (tc.want == 1 && got[0].Key != items[0].Key) {
+				t.Fatalf("got %v, want %d titles", titleKeys(got), tc.want)
+			}
+		})
+	}
 }
 
 func TestSectionPlayQueueAndSmartPlaylistRespectLibraryScope(t *testing.T) {

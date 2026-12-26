@@ -51,7 +51,7 @@ func (c *Catalog) promoteTitles(ctx context.Context, keys []core.RatingKey) (int
 			args = append(args, int64(k))
 		}
 		args = append(args, now, homeDeadline)
-		res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles
+		res, err := c.execTitleUpdate(ctx, chunk, nil, `UPDATE catalog_titles
 SET browsable = 1,
     added_at = CASE WHEN added_at = 0 THEN ? ELSE added_at END
 WHERE key IN (`+placeholders(len(chunk))+`)

@@ -2,7 +2,7 @@
 
 package app
 
-// Opt-in measurement harness: never runs in CI. See docs/acceptance/upgrade-performance.md.
+// Opt-in measurement harness: never runs in CI.
 import (
 	"context"
 	"database/sql"

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/events"
 )
 
@@ -80,7 +81,8 @@ type Affected struct {
 
 // Summary is one row of the Problems list.
 type Summary struct {
-	ID string `json:"id"`
+	Client *diagnostics.ClientCaptureInfo `json:"client,omitempty"`
+	ID     string                         `json:"id"`
 	// Ref is the short reference the console shows ("P-12"). It never
 	// reaches a player.
 	Ref      string `json:"ref,omitempty"`
@@ -223,37 +225,62 @@ type Options struct {
 	Changed func()
 	// Actions are the fixes Ether can run itself, by name.
 	Actions map[string]Action
+	// ResolveLibrarySyncName looks up the display name for a stored plugin label.
+	ResolveLibrarySyncName  func(ctx context.Context, libraryID, label string) string
+	ResolveLibrarySyncNames func(context.Context, []Subject) map[string]map[string]string
 	// RunMarker is a file whose presence at start means the last run ended
 	// without a clean stop. Empty skips the check.
-	RunMarker   string
+	RunMarker string
+	// Installation selects local shutdown advice using the service manager name.
+	Installation string
+	// Version is this build's version, kept in the run marker so the next
+	// start can tell an update from other stops.
+	Version     string
 	ActivePlays func() []InterruptedPlay
-	Now         func() time.Time
-	Logger      *slog.Logger
+	// BootID identifies the host's current boot, so the start check can tell
+	// a host restart from an Ether crash. "" means the host can't say.
+	// Defaults to the host's own boot identity.
+	BootID func(context.Context) string
+	Now    func() time.Time
+	Logger *slog.Logger
 }
 
 // Service detects, stores and serves problems.
 type Service struct {
-	opts Options
-	db   *sql.DB
-	log  *slog.Logger
-	now  func() time.Time
+	opts        Options
+	db          *sql.DB
+	log         *slog.Logger
+	now         func() time.Time
+	readBootIDs func(context.Context) (boot, session string)
 
 	mu           sync.Mutex
 	mutes        map[string]bool
 	pending      map[string]pendingSignals
 	playFailures map[string]Occurrence
+	sourceHealth map[string]record
 	focus        map[string]focusState
+	// slowStarts holds the Plays reported as slow starts in the last
+	// SlowStartWindow per device and title, so one Play counts once.
+	slowStarts map[string][]slowStartPlay
 
 	badge   atomic.Pointer[Badge]
 	badgeAt atomic.Int64
 	// recordMu serializes occurrences so two sources never open the same
 	// problem twice.
-	recordMu  sync.Mutex
-	snapshots chan snapshotJob
-	stop      context.CancelFunc
-	wg        sync.WaitGroup
-	started   bool
-	sub       *events.Subscription
+	recordMu sync.Mutex
+	// recoverable holds the open subjects of the recovery snapshot kinds,
+	// read once on the first recovery (recover_snapshot.go); recordMu.
+	recoverable map[string]bool
+	snapshots   chan snapshotJob
+	stop        context.CancelFunc
+	wg          sync.WaitGroup
+	started     bool
+	sub         *events.Subscription
+
+	// markerMu guards the run marker and the stop request it records.
+	markerMu sync.Mutex
+	marker   *runMarker
+	stopping time.Time
 }
 
 type focusState struct {
@@ -266,11 +293,15 @@ func New(opts Options) *Service {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	readBootIDs := hostBootIDs
+	if bootID := opts.BootID; bootID != nil {
+		readBootIDs = func(ctx context.Context) (string, string) { return bootID(ctx), "" }
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
 	s := &Service{
-		opts: opts, db: opts.DB, log: opts.Logger, now: opts.Now,
+		opts: opts, db: opts.DB, log: opts.Logger, now: opts.Now, readBootIDs: readBootIDs,
 		mutes: map[string]bool{}, pending: map[string]pendingSignals{}, playFailures: map[string]Occurrence{}, focus: map[string]focusState{},
 		snapshots: make(chan snapshotJob, 64),
 	}

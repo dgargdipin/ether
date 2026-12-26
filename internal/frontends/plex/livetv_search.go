@@ -25,6 +25,11 @@ func liveProgrammeOnAir(p frontend.LiveTVProgramme, now time.Time) bool {
 func (s *Server) liveSearchProgrammeMetadata(r *http.Request, c frontend.LiveTVChannel, p frontend.LiveTVProgramme, now time.Time, source string) (model.Metadata, bool) {
 	onAir := liveProgrammeOnAir(p, now)
 	md := s.liveProgrammeMetadata(c, p, onAir, s.liveGuideLogo(r, c))
+	if md.Type == "movie" {
+		// Plex groups search hits by GUID. Use the airing identity so a
+		// scheduled showing stays separate from the same film in a library.
+		md.GUID = "ether://livetv/" + p.ID
+	}
 	if source != "" {
 		md.Extra = append(md.Extra, model.A("source", source))
 	}
@@ -127,8 +132,25 @@ func (s *Server) handleLiveChannelSearch(w http.ResponseWriter, r *http.Request)
 		s.write(w, r, mc)
 		return
 	}
+	parents := make(map[string]frontend.LiveTVChannel, len(results.ProgrammeChannels))
+	for _, c := range results.ProgrammeChannels {
+		parents[c.ID] = c
+	}
+	pr := FromContext(r.Context())
+	if cloudGuideLogoClient(pr) && r.Host != "" {
+		channels := make([]frontend.LiveTVChannel, 0, len(results.Channels)+len(results.Programmes))
+		channels = append(channels, results.Channels...)
+		// Multiple airings can render the same channel logo. Pass each hit so
+		// the batch also handles repeated reads on a single channel.
+		for _, p := range results.Programmes {
+			if c, ok := parents[p.ChannelID]; ok {
+				channels = append(channels, c)
+			}
+		}
+		r = s.withGuideLogos(r, channels)
+	}
 	source := s.liveProviderSource()
-	noChannel := searchChannelUnsupported(FromContext(r.Context()))
+	noChannel := searchChannelUnsupported(pr)
 	for _, c := range results.Channels {
 		if noChannel {
 			md := s.liveChannelSearchMetadata(r, c, source)
@@ -136,10 +158,6 @@ func (s *Server) handleLiveChannelSearch(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		mc.SearchResult = append(mc.SearchResult, model.SearchResult{Score: 1, Channel: s.liveSearchChannel(r, c)})
-	}
-	parents := map[string]frontend.LiveTVChannel{}
-	for _, c := range results.ProgrammeChannels {
-		parents[c.ID] = c
 	}
 	now := s.now()
 	for _, p := range results.Programmes {

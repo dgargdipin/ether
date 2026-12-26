@@ -14,10 +14,64 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/plextv"
 )
 
 const configDefaultsFixture = "../../web/src/test/fixtures/config-defaults.json"
 const configPathsFixture = "../../web/src/test/fixtures/config-paths.json"
+
+func TestConfigComparisonDefaults(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := config.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	managedCert, managedKey := plextv.ManagedCertFiles(dataDir)
+	customCert, customKey := filepath.Join(dataDir, "custom.crt"), filepath.Join(dataDir, "custom.key")
+	for _, tc := range []struct {
+		name, cert, key, defaultCert, defaultKey string
+	}{
+		{name: "unset"},
+		{name: "managed", cert: managedCert, key: managedKey, defaultCert: managedCert, defaultKey: managedKey},
+		{name: "custom", cert: customCert, key: customKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.Update(func(c *config.Config) error {
+				seededConfig(c)
+				c.SetupComplete = true
+				c.Plex.CertFile, c.Plex.KeyFile = tc.cert, tc.key
+				c.Server.FriendlyName = "Owner's server"
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r := req(http.MethodGet, "/ether/api/config?include=defaults", "")
+			r.Header.Set("X-Plex-Token", ownerToken)
+			rec := serve(h, r)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET config with defaults: %d %s", rec.Code, rec.Body)
+			}
+			var body struct {
+				Config   config.Config `json:"config"`
+				Defaults config.Config `json:"defaults"`
+			}
+			decode(t, rec, &body)
+			if body.Config.Server.MachineIdentifier == "" ||
+				body.Config.Server.MachineIdentifier != body.Defaults.Server.MachineIdentifier ||
+				body.Config.Plex.ClientIdentifier != body.Defaults.Plex.ClientIdentifier {
+				t.Fatal("comparison defaults must retain the generated identities")
+			}
+			if body.Config.Plex.CertFile != tc.cert || body.Config.Plex.KeyFile != tc.key ||
+				body.Defaults.Plex.CertFile != tc.defaultCert || body.Defaults.Plex.KeyFile != tc.defaultKey {
+				t.Fatalf("unexpected TLS paths in config or defaults: %+v", tc)
+			}
+			if body.Config.Server.FriendlyName == body.Defaults.Server.FriendlyName {
+				t.Fatal("the owner-edited server name must differ from the default")
+			}
+		})
+	}
+}
 
 func TestConfigDefaultsEndpoint(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")

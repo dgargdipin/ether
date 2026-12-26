@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,7 @@ type broadcastLease struct {
 	mu                sync.Mutex
 	closed            bool
 	height            int
+	audioEffects      core.AudioEffects // fixed across rendition fallback
 	registry          *broadcastRegistry
 	broadcast         *broadcast
 	rendition         string
@@ -39,6 +41,10 @@ type broadcastLease struct {
 	joined            bool
 	reusedRendition   bool
 	discardWhenUnused bool
+	limit             int   // the viewer's bitrate limit on a shared picture; 0 for none
+	from              int64 // first segment within it, once fromSet
+	fromSet           bool
+	startBefore       int64 // media before this existed when the limit was set
 }
 
 func (r *broadcastRegistry) hasActive() bool {
@@ -155,6 +161,9 @@ func (r *broadcastRegistry) acquireOutput(ctx context.Context, key broadcastKey,
 		if r.yieldIdleForCapacity(ctx, b) || reclaimed {
 			rendition, reused, err = b.attachRendition(ctx, id, decision, caps...)
 		}
+		if errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil && len(caps) > 0 {
+			rendition, err = b.attachReduced(ctx, decision, caps[0], err)
+		}
 	}
 	b.mu.Lock()
 	if b.attaching > 0 {
@@ -170,12 +179,139 @@ func (r *broadcastRegistry) acquireOutput(ctx context.Context, key broadcastKey,
 		}
 		return nil, err
 	}
-	b.logger.Debug("broadcast viewer attached", "running", running, "rendition", id)
-	return &broadcastLease{
-		registry: r, broadcast: b, rendition: id, height: decision.MaxHeight,
+	b.logger.Debug("broadcast viewer attached", "running", running, "rendition", rendition.id, "requested", id)
+	lease := &broadcastLease{
+		registry: r, broadcast: b, rendition: rendition.id, height: decision.MaxHeight, audioEffects: decision.AppliedAudioEffects(),
 		attached: rendition, joined: running, reusedRendition: reused, discardWhenUnused: key.recoveryID != "",
-	}, nil
+	}
+	if b.shared() && len(caps) > 0 {
+		lease.height, lease.limit = rendition.own.height, caps[0].MaxBitrateKbps
+	}
+	lease.startBefore = nextSegment(rendition)
+	lease.fromSet = lease.limit <= 0 || lease.limit >= rendition.own.kbps
+	return lease, nil
 }
+
+// awaitLimit waits until a shared picture has media within the viewer's bitrate
+// limit, so they are never started on what it was before.
+func (l *broadcastLease) awaitLimit(ctx context.Context) error {
+	for {
+		// Looked up first: a segment that arrives during the check ends the wait.
+		index := l.attached.encoder.Segments()
+		after := int64(-1)
+		if latest, ok := index.Latest(); ok {
+			after = latest.Seq
+		}
+		_, ready, change, err := l.firstAllowed()
+		if ready || err != nil {
+			return err
+		}
+		// Whichever comes first: the change, or the next segment.
+		wait, cancel := context.WithCancel(ctx)
+		if change != nil {
+			go func() {
+				select {
+				case <-change.done:
+					cancel()
+				case <-wait.Done():
+				}
+			}()
+		}
+		_, err = index.Wait(wait, after)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil && change == nil {
+			return err
+		}
+	}
+}
+
+// firstAllowed is the first segment within the viewer's bitrate limit. A lowered
+// encoder's media is, from its first segment. Before that, so is whatever turned
+// out that small: an encoder's bitrate is a ceiling, and most media is under it.
+func (l *broadcastLease) firstAllowed() (from int64, ready bool, change *stepChange, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fromSet {
+		return l.from, true, nil, nil
+	}
+	b, r := l.broadcast, l.attached
+	b.mu.Lock()
+	change = r.change
+	refused := change == nil && l.limit > 0 && r.now.kbps > l.limit
+	gone := b.closed || b.renditions[r.id] != r
+	b.mu.Unlock()
+	if gone {
+		return 0, false, nil, errBroadcastRetired // it ended for another reason; join again
+	}
+	allowed := l.allowanceLocked()
+	segments := r.encoder.Segments().Window(time.Time{}, deliveryEnd)
+	found := -1
+	for i := len(segments) - 1; i >= 0; i-- {
+		if !allowed(segments[i]) {
+			break
+		}
+		found = i
+	}
+	if found < 0 {
+		if len(segments) > 0 && refused {
+			return 0, false, nil, fmt.Errorf("channel bitrate could not be lowered: %w", transcode.ErrTooManyTranscodes)
+		}
+		return 0, false, change, nil
+	}
+	l.from, l.fromSet = segments[found].Seq, true
+	return l.from, true, nil, nil
+}
+
+// startExcess is how far above a viewer's limit the media they start on may be.
+// It is there at once, and on a line that only just carries the limit it takes no
+// longer to fetch than the lowered media takes to be made.
+const startExcess = 2
+
+func nextSegment(r *broadcastRendition) int64 {
+	if latest, ok := r.encoder.Segments().Latest(); ok {
+		return latest.Seq + 1
+	}
+	return 0
+}
+
+// allowanceLocked reports which segments the viewer may be sent. Until a lowered
+// encoder's own media arrives, that is what measures within their limit, and what
+// was already there and is not far above it.
+func (l *broadcastLease) allowanceLocked() func(transcode.Segment) bool {
+	b, r := l.broadcast, l.attached
+	if r == nil || l.limit <= 0 || !b.shared() {
+		return func(transcode.Segment) bool { return true }
+	}
+	b.mu.Lock()
+	limit, own, now, seq, startBefore := l.limit, r.own.kbps, r.now.kbps, r.stepSeq, l.startBefore
+	b.mu.Unlock()
+	return func(segment transcode.Segment) bool {
+		if own <= limit || now <= limit && segment.Seq >= seq {
+			return true
+		}
+		most := limit
+		if segment.Seq < startBefore {
+			most *= startExcess
+		}
+		return segment.Bytes > 0 && segment.Duration > 0 && float64(segment.Bytes)*8/1000 <= float64(most)*segment.Duration.Seconds()
+	}
+}
+
+// keyOf is the key a running output is registered under.
+func (r *broadcastRegistry) keyOf(b *broadcast) (broadcastKey, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, output := range r.outputs {
+		if output == b {
+			return key, true
+		}
+	}
+	return broadcastKey{}, false
+}
+
 func (l *broadcastLease) output() (transcode.SegmentIndex, error) {
 	return l.renditionOutput(true)
 }
@@ -200,19 +336,26 @@ func (l *broadcastLease) renditionOutput(allowFallback bool) (transcode.SegmentI
 	}
 	var fallback *broadcastRendition
 	for _, r := range b.renditions {
-		if l.height > 0 && r.height > l.height {
+		if r.audioEffects != l.audioEffects || (l.height > 0 && r.height > l.height) {
 			continue
 		}
-		if fallback == nil || r.height < fallback.height {
+		if b.shared() {
+			// Only the same size, within the limit. Anything else joins again.
+			if h, _ := r.headingLocked(); r.height != l.height || l.limit > 0 && h.kbps > l.limit || r.change != nil && r.now.kbps > h.kbps {
+				continue
+			}
+		}
+		if fallback == nil || r.height < fallback.height || r.height == fallback.height && r.kbps > fallback.kbps {
 			fallback = r
 		}
 	}
 	if fallback == nil {
 		return nil, core.ErrNotAvailable
 	}
-	fallback.viewers++
+	b.watchLocked(fallback, l.limit)
 	l.rendition = fallback.id
 	l.attached = fallback
+	l.startBefore = 0
 	return fallback.encoder.Segments(), nil
 }
 func (l *broadcastLease) close() {
@@ -220,7 +363,7 @@ func (l *broadcastLease) close() {
 		l.once.Do(func() {
 			l.mu.Lock()
 			l.closed = true
-			l.broadcast.releaseRendition(l.rendition, l.attached)
+			l.broadcast.releaseRendition(l.rendition, l.attached, l.limit)
 			l.mu.Unlock()
 			if l.registry != nil && (l.broadcast.providerBacked || l.discardWhenUnused) {
 				l.registry.discardCold(l.broadcast)
@@ -404,7 +547,13 @@ func (r *broadcastRegistry) yieldIdleForCapacity(ctx context.Context, except *br
 // A failed cold tune keeps no grace-period encoder running for an absent viewer.
 func (r *broadcastRegistry) discardCold(b *broadcast) {
 	r.mu.Lock()
-	b.startMu.Lock()
+	// An encoder start holds startMu and may wait for a graphics card. Someone
+	// is attaching then, and every other channel needs r.mu meanwhile. If they
+	// fail too, the idle check ends the channel.
+	if !b.startMu.TryLock() {
+		r.mu.Unlock()
+		return
+	}
 	b.mu.Lock()
 	unused := b.viewers == 0 && b.attaching == 0
 	if unused {

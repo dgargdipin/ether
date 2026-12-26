@@ -75,8 +75,18 @@ func (f historyFilter) listClause() string {
 	return f.clause
 }
 
-func (s *Service) historySearch(ctx context.Context, tx *sql.Tx, d store.Dialect, needle string) (historyFilter, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT dimension,label,folded,plays FROM stats_history_labels`)
+// labels says the label dictionary counts every play (historyLabelsBackfill),
+// asked before tx began.
+func (s *Service) historySearch(ctx context.Context, tx *sql.Tx, d store.Dialect, needle string, labels bool) (historyFilter, error) {
+	query := `SELECT dimension,label,folded,plays FROM stats_history_labels`
+	if !labels { // An upgrade is still counting the labels.
+		var labels []string
+		for _, dim := range historyDimensions {
+			labels = append(labels, `SELECT '`+dim.name+`' AS dimension,`+dim.expression("")+` AS label,CAST(NULL AS TEXT) AS folded,COUNT(*) AS plays FROM stats_plays GROUP BY 2`)
+		}
+		query = strings.Join(labels, " UNION ALL ")
+	}
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return historyFilter{}, err
 	}

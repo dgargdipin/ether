@@ -31,6 +31,14 @@ import (
 
 const maxSVGBytes = 512 << 10
 
+type svgGeometryLimits struct {
+	pathBytes      int
+	totalPathBytes int
+	pathNumbers    int
+}
+
+var defaultSVGGeometryLimits = svgGeometryLimits{pathBytes: 8192, totalPathBytes: 32768, pathNumbers: 2048}
+
 // MaxSVGBytes is the largest SVG document Rasterize accepts.
 const MaxSVGBytes = maxSVGBytes
 
@@ -53,18 +61,36 @@ type rasterResult struct {
 // SVGRasterizer bounds work on untrusted SVG and caches raster variants. It is
 // shared by a runtime, not global. References are never authorization tokens.
 type SVGRasterizer struct {
-	mu    sync.Mutex
-	cache *lru.Cache[string, rasterResult]
-	slots chan struct{}
+	geometryLimits svgGeometryLimits
+	mu             sync.Mutex
+	cache          *lru.Cache[string, rasterResult]
+	slots          chan struct{}
 }
 
 func NewSVGRasterizer() *SVGRasterizer {
-	return &SVGRasterizer{slots: make(chan struct{}, 2), cache: lru.New(lru.Options[string, rasterResult]{MaxEntries: 512, MaxCost: 32 << 20, Cost: func(_ string, r rasterResult) int64 { return int64(len(r.data)) }})}
+	return &SVGRasterizer{geometryLimits: defaultSVGGeometryLimits, slots: make(chan struct{}, 2), cache: lru.New(lru.Options[string, rasterResult]{MaxEntries: 512, MaxCost: 32 << 20, Cost: func(_ string, r rasterResult) int64 { return int64(len(r.data)) }})}
+}
+
+// NewEmbeddedSVGRasterizer allows more complex outlines in trusted,
+// source-controlled SVGs. Content checks and raster size limits still apply.
+func NewEmbeddedSVGRasterizer() *SVGRasterizer {
+	r := NewSVGRasterizer()
+	r.geometryLimits = svgGeometryLimits{pathBytes: 24 << 10, totalPathBytes: 96 << 10, pathNumbers: 4096}
+	return r
+}
+
+// ValidateSVG checks that an SVG is safe to hand to the rasterizer.
+func ValidateSVG(data []byte) error {
+	return validateSVG(data)
 }
 
 // validateSVG rejects active content, external references, expansion and large
 // inputs before handing the bounded document to the SVG parser.
 func validateSVG(data []byte) error {
+	return validateSVGGeometry(data, defaultSVGGeometryLimits)
+}
+
+func validateSVGGeometry(data []byte, geometryLimits svgGeometryLimits) error {
 	if len(data) == 0 || len(data) > maxSVGBytes {
 		return ErrSVG
 	}
@@ -111,21 +137,22 @@ func validateSVG(data []byte) error {
 			}
 			for _, attr := range node.Attr {
 				key, value := strings.ToLower(attr.Name.Local), strings.TrimSpace(attr.Value)
-				if len(value) > 16384 {
-					return ErrSVG
-				}
 				if strings.HasPrefix(key, "on") || key == "href" {
 					return ErrSVG
 				}
+				maxNumbers := defaultSVGGeometryLimits.pathNumbers
 				if (name == "path" && key == "d") || key == "points" {
 					pathBytes += len(value)
-					if len(value) > 8192 || pathBytes > 32768 {
+					if len(value) > geometryLimits.pathBytes || pathBytes > geometryLimits.totalPathBytes {
 						return ErrSVG
 					}
+					maxNumbers = geometryLimits.pathNumbers
+				} else if len(value) > 16384 {
+					return ErrSVG
 				}
 				switch key {
 				case "d", "points", "transform", "viewbox", "x", "y", "x1", "x2", "y1", "y2", "cx", "cy", "r", "rx", "ry", "width", "height", "stroke-width":
-					if !safeSVGNumbers(value) {
+					if !safeSVGNumbers(value, maxNumbers) {
 						return ErrSVG
 					}
 				}
@@ -147,7 +174,7 @@ func validateSVG(data []byte) error {
 }
 
 // Bound numeric values and token counts before fixed-point rasterization.
-func safeSVGNumbers(s string) bool {
+func safeSVGNumbers(s string, maxNumbers int) bool {
 	lower := strings.ToLower(s)
 	if strings.Contains(lower, "nan") || strings.Contains(lower, "inf") {
 		return false
@@ -196,7 +223,7 @@ func safeSVGNumbers(s string) bool {
 			return false
 		}
 		count++
-		if count > 2048 {
+		if count > maxNumbers {
 			return false
 		}
 	}
@@ -284,7 +311,7 @@ func rasterKey(reference string, data []byte, opts RasterOptions) string {
 
 // Rasterize validates and renders an SVG without resolving external resources.
 func (r *SVGRasterizer) Rasterize(ctx context.Context, reference string, data []byte, opts RasterOptions) ([]byte, string, error) {
-	if err := validateSVG(data); err != nil {
+	if err := validateSVGGeometry(data, r.geometryLimits); err != nil {
 		return nil, "", err
 	}
 	// A timed-out render may finish after its caller returns; it must not

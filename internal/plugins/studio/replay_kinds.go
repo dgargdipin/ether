@@ -97,7 +97,7 @@ func (r *Runner) replayKinds(ctx context.Context, target *resolvedTarget, _ Repl
 		preview.Issues = kit.CheckKindProvider(ctx, decl, hasResolver, call)
 		sample, playable := r.sampleKind(ctx, target, decl)
 		preview.Sample = sample
-		if hasResolver && playable != nil {
+		if hasResolver && !decl.MetadataOnly && playable != nil {
 			preview.DryRun = r.dryRunResolve(ctx, target, decl, *playable)
 		}
 		report.Kinds = append(report.Kinds, preview)

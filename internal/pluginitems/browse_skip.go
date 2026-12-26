@@ -61,6 +61,14 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 			return "", 0, false, nil
 		}
 	}
+	if !q.ProjectedReleaseOldest.IsZero() || (q.OrderedLibrary && store.DialectOf(s.db) == store.Postgres) {
+		var done func()
+		ctx, done, err = s.beginCatalogueRead(ctx)
+		if err != nil {
+			return "", 0, false, err
+		}
+		defer done()
+	}
 	tally, err := s.browseTallyProbe(ctx, q, parentRef, level)
 	if err != nil {
 		return "", 0, false, err
@@ -87,6 +95,18 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	}
 	if plan.empty {
 		return "", 0, true, nil
+	}
+	restore := func() error { return nil }
+	if q.OrderedLibrary {
+		restore, err = s.preferLibraryOrder(ctx, plan)
+		if err != nil {
+			return "", 0, false, err
+		}
+		defer func() {
+			if restoreErr := restore(); err == nil && restoreErr != nil {
+				err = restoreErr
+			}
+		}()
 	}
 	if col == "released" {
 		return s.skipReleased(ctx, plan, parsed, desc, n)
@@ -123,7 +143,7 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	}
 	querySQL := browseBoundarySQL(col, desc, pageWhere)
 	queryArgs := append(append([]any(nil), pageArgs...), n-1)
-	if q.CollectionID > 0 || col == "seq" {
+	if q.CollectionID > 0 || col == "seq" || q.OrderedLibrary && plan.driver == nil {
 		// A cold numeric offset is relative to the filtered order. Use the
 		// same indexed scope as Browse and read just its two boundary keys.
 		isPG := store.DialectOf(s.db) == store.Postgres
@@ -143,6 +163,10 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 		if err := rows.Err(); err != nil {
 			return "", 0, false, err
 		}
+		rows.Close()
+		if err := restore(); err != nil {
+			return "", 0, false, err
+		}
 		// The offset was past the end. The caller needs the exact number
 		// of rows between its starting cursor and the end.
 		if !hasCursor && tally.totalExact {
@@ -150,12 +174,12 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 		}
 		var total int
 		countSQL := "SELECT COUNT(*) FROM plugin_items i WHERE " + pageWhere
-		if q.CollectionID > 0 && col != "rating_key" {
+		if q.CollectionID > 0 && col != "rating_key" && q.TitleFilter == nil {
 			// A policy-filtered EOF has no cheap count. The collection
 			// caller treats the returned position as an unknown total.
 			return "", 0, true, nil
 		}
-		if col == "rating_key" {
+		if q.CollectionID > 0 {
 			where, scopeArgs := collectionPredicate(q.CollectionID, q.LibraryID)
 			countSQL = "SELECT COUNT(*) FROM " + collectionIndexSource(store.DialectOf(s.db) == store.Postgres, "") + " WHERE " + where + " AND " + pageWhere
 			pageArgs = append(scopeArgs, pageArgs...)

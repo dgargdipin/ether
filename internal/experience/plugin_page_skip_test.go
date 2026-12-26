@@ -118,7 +118,7 @@ func TestDeepPageSkipDoesNotLoadSkippedRows(t *testing.T) {
 	f := newSkipFake()
 	s := newSkipService(t, f, true)
 	q := frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600}
-	page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q, nil)
+	page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestDeepPageSkipDoesNotLoadSkippedRows(t *testing.T) {
 	// The next page reuses the cursor cached after the page.
 	loaded := f.loaded
 	q.Offset = 620
-	if _, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q, nil); err != nil {
+	if _, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q); err != nil {
 		t.Fatal(err)
 	}
 	if f.loaded-loaded > 20 {
@@ -150,7 +150,7 @@ func TestDeepPageSkipFallsBackWithoutCapability(t *testing.T) {
 	f := newSkipFake()
 	s := newSkipService(t, f, false)
 	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib,
-		frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600}, nil)
+		frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestDeepPageSkipDeclinedFallsBack(t *testing.T) {
 	s := newSkipService(t, f, false)
 	s.d.PluginLibraries = declineSkipper{f}
 	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib,
-		frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600}, nil)
+		frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestDeepPageSkipErrorDoesNotWalkFullRows(t *testing.T) {
 	s := newSkipService(t, f, false)
 	s.d.PluginLibraries = failSkipper{f}
 	_, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib,
-		frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600}, nil)
+		frontend.ItemQuery{Level: "album", Limit: 20, Offset: 600})
 	if err == nil || err.Error() != "skip failed" || f.loaded != 0 {
 		t.Fatalf("skip error = %v, loaded %d full rows", err, f.loaded)
 	}
@@ -223,7 +223,7 @@ func TestDeepPageSkipRestrictedViewerSameItems(t *testing.T) {
 	}
 	read := func(s *Service) core.Page {
 		t.Helper()
-		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q, nil)
+		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -263,7 +263,7 @@ func TestDeepPageSkipNotUsedByWalk(t *testing.T) {
 	f := newSkipFake()
 	s := newSkipService(t, f, true)
 	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib,
-		frontend.ItemQuery{Limit: 10, Offset: 5}, nil) // artist level, Horror rule
+		frontend.ItemQuery{Limit: 10, Offset: 5}) // artist level, Horror rule
 	if err != nil {
 		t.Fatal(err)
 	}

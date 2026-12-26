@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/discovery"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/langfeat"
@@ -23,8 +24,18 @@ import (
 	"unicode"
 )
 
+func discoveryLibraryAllowed(vis experience.Visibility) func(context.Context, *core.User, []core.Title) map[core.RatingKey]bool {
+	return func(ctx context.Context, u *core.User, titles []core.Title) map[core.RatingKey]bool {
+		allowed := make(map[core.RatingKey]bool)
+		for _, title := range vis.TitlesAllowedContext(ctx, u, titles) {
+			allowed[title.Key] = true
+		}
+		return allowed
+	}
+}
+
 func (a *App) buildDiscovery() {
-	a.ratings = ratings.New(a.db, ratings.Options{Sealer: a.cfg, Certification: a.catalog.ApplyProviderCertification, Unrated: a.catalog.UnratedTitles})
+	a.ratings = ratings.New(a.db, ratings.Options{Sealer: a.cfg, Certification: a.catalog.ApplyProviderCertification, Unrated: a.catalog.UnratedTitles, PosterSources: a.explicitPosterRatings})
 	var sourceResolver core.Resolver
 	var sourceEngine core.Engine
 	var sourceCache core.CacheProvenanceRecorder
@@ -63,6 +74,16 @@ func (a *App) buildDiscovery() {
 			}
 			return a.personalize.WatchlistRows(ctx, viewer)
 		},
+		HomeMembership: func(ctx context.Context, id core.LibraryID) (string, []any, error) {
+			if a.libraries == nil || a.catalog == nil {
+				return "", nil, nil
+			}
+			lib, err := a.libraries.Get(ctx, id)
+			if err != nil {
+				return "", nil, err
+			}
+			return a.catalog.HomeMembershipWhere(ctx, libraryScopeFilter(lib, core.Filter{}))
+		},
 		HomeScopes: func(ctx context.Context, viewer *core.User, row core.Row) []watchlist.RowScope {
 			if a.personalize == nil {
 				return nil
@@ -73,10 +94,11 @@ func (a *App) buildDiscovery() {
 			}
 			return out
 		},
-		Allowed:    a.safety.Allowed,
-		Notifier:   a.notifications,
-		Tokens:     a.discoveryToken,
-		OwnerToken: func(context.Context) (string, error) { return a.cfg.Read().Plex.Token, nil },
+		Allowed:       a.safety.ScheduledAllowedInContext,
+		PreparePolicy: a.safety.PrepareVisibilityEvidence,
+		Notifier:      a.notifications,
+		Tokens:        a.discoveryToken,
+		OwnerToken:    func(context.Context) (string, error) { return a.cfg.Read().Plex.Token, nil },
 		PlexLookup: func(ctx context.Context, guid string) (core.RatingKey, error) {
 			if a.plexGUID == nil {
 				return 0, core.ErrNotFound
@@ -92,7 +114,12 @@ func (a *App) buildDiscovery() {
 			}
 			return a.availability.WatchlistEvidence(ctx, title)
 		},
-		OnAdded:        a.cachefill.Wake,
+		OnAdded: func() {
+			a.cachefill.WakeIntents()
+			if a.calendar != nil {
+				a.calendar.Wake()
+			}
+		},
 		ResumeSchedule: a.clustered(), // a new leader continues the schedule
 		OnAvailable: func(ctx context.Context, userID int64, key core.RatingKey) {
 			warmKey := key
@@ -109,7 +136,7 @@ func (a *App) buildDiscovery() {
 			if err != nil {
 				a.log.Warn("queue watchlist warm intent", "err", err)
 			}
-			a.cachefill.Wake()
+			a.cachefill.WakeIntents()
 			a.onWatchlistAvailable(ctx, userID, key)
 			if a.personalize != nil {
 				a.personalize.InvalidateViewerOwnerRows(userID)
@@ -153,11 +180,22 @@ func (a *App) buildDiscovery() {
 		}
 		cancel()
 	}
-	a.discoveryPersonal = personalize.NewDiscovery(a.db, a.catalog, a.state, a.safety.Allowed)
+	a.discoveryPersonal = personalize.NewDiscovery(a.db, a.catalog, a.state, a.safety.ScheduledAllowedInContext)
+	a.discoveryPersonal.PreparePolicy = a.safety.PrepareVisibilityEvidence
 	a.discoveryPersonal.HomeLayout = a.personalize
 	a.discoveryPersonal.NotInterested = a.notInterestedSignals
 	a.discoveryPersonal.AllowedFacts = a.safety.TitleFacts
-	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.opts.DataDir, "cache", "overlays"), Images: a.images, Allowed: a.safety.Allowed, Ratings: a.ratings, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, Variants: a.artworkVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
+	a.discoveryPersonal.LibraryAllowed = func(ctx context.Context, u *core.User, titles []core.Title) map[core.RatingKey]bool {
+		protocol := core.Protocol(core.LiveApp(ctx))
+		if protocol == "" {
+			protocol = designerProtocol
+		}
+		vis := frontend.Visibility{Policy: surfaceViewerPolicy{app: a}}
+		deps := a.experienceLibraryDeps(protocol)
+		deps.Visibility = vis
+		return discoveryLibraryAllowed(experience.BindLibraryTitleScope(vis, deps))(ctx, u, titles)
+	}
+	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerArtworkVersion: a.studioOwnerArtworkVersion, OwnerArtwork: a.studioOwnerArtwork, MediuxAttribution: a.studioMediuxAttribution, SkipTitleLayers: a.studioSkipTitleLayers, CollectionSubject: a.studioCollectionSubject, Allowed: a.safety.ScheduledAllowedInContext, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PickerVariants: a.posterPickerVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
 		p, err := a.personalize.Taste(ctx, u)
 		if err != nil {
 			return nil
@@ -180,9 +218,10 @@ func (a *App) buildDiscovery() {
 		}
 		return tags
 	}})
+	a.closers = append(a.closers, a.ratings.CacheSettings(a.clusterNode()), a.overlays.CacheSettings(a.clusterNode()), a.overlays.Close)
 	a.discoveryFeatures = &discovery.Features{Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal, LLM: a.llm, Localize: a.localizedMetadata}
 	a.lang = langfeat.New(langfeat.Options{
-		Dir:           filepath.Join(a.opts.DataDir, "cache", "langfeat"),
+		Dir:           filepath.Join(a.localCacheRoot(), "langfeat"),
 		Gates:         a.languageGates,
 		Translate:     a.languageChat,
 		Transcribe:    a.languageTranscribe,
@@ -239,6 +278,28 @@ type overlayPageFacts struct {
 	showStatus     map[core.RatingKey]overlayShowStatus
 	qualityChecked map[core.RatingKey]bool
 	qualityInfo    map[core.RatingKey]core.MediaInfo
+}
+
+func (a *App) posterReleaseEvidence(ctx context.Context, titles []core.Title) (map[core.RatingKey]bool, map[core.RatingKey]bool) {
+	awaiting, _ := a.availability.AwaitingDigitalReleases(ctx, titles)
+	var keys []core.RatingKey
+	playable := make(map[core.RatingKey]bool)
+	now := time.Now()
+	for _, t := range titles {
+		if t.Key.IsPluginKey() || (!awaiting[t.Key] && !t.IsFutureRelease(now)) {
+			continue
+		}
+		if t.AttachedSource || a.catalog.HasPlaybackPin(t.Key) {
+			playable[t.Key] = true
+		} else {
+			keys = append(keys, t.Key)
+		}
+	}
+	local, _ := a.catalog.ArrLibraryDownloadedMany(ctx, keys)
+	for key := range local {
+		playable[key] = true
+	}
+	return awaiting, playable
 }
 
 func (a *App) prepareOverlayPage(ctx context.Context, u *core.User, titles []core.Title, status, quality bool) context.Context {
@@ -413,6 +474,13 @@ func (a *App) discoveryHandlers(m map[string]http.Handler) {
 	m["discovery"] = discovery
 	m["discovery/ratings"] = a.ratings.Router(a.catalog)
 	m["discovery/overlays"] = a.overlays.Router(a.catalog, func(r *http.Request, id int64) (*core.User, error) {
+		if id == 0 {
+			owner, err := a.users.Owner(r.Context())
+			if err != nil {
+				return nil, err
+			}
+			return a.safety.UserPolicy(owner), nil
+		}
 		u, err := a.users.User(r.Context(), id)
 		if err != nil {
 			return nil, err
@@ -471,7 +539,7 @@ func (a *App) sourceArtworkVariants(ctx context.Context, t *core.Title, source c
 		return nil
 	}
 	got, err := source.Images(ctx, ref)
-	if err != nil || (len(got.Posters) == 0 && len(got.Backdrops) == 0) {
+	if err != nil || (len(got.Posters) == 0 && len(got.Backdrops) == 0 && len(got.Thumbs) == 0) {
 		return nil
 	}
 	return &got
@@ -509,7 +577,7 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 		default:
 			if t != nil && a.catalog != nil {
 				for _, source := range a.catalog.MetadataSources().Configured() {
-					if source.ID() == core.MetadataTMDB || source.ID() == core.MetadataTVDB {
+					if source.ID() == core.MetadataTMDB || source.ID() == core.MetadataTVDB || source.ID() == core.MetadataFanart {
 						continue
 					}
 					if got := a.sourceArtworkVariants(ctx, t, source); got != nil {
@@ -530,7 +598,43 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 	for _, img := range images.Backdrops {
 		out.Backdrops = append(out.Backdrops, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
 	}
+	for _, img := range images.Still {
+		out.Stills = append(out.Stills, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
+	}
 	return out, nil
+}
+
+// The Studio picker can offer manual pins from Fanart.tv even when it is not
+// in the automatic poster order.
+func (a *App) posterPickerVariants(ctx context.Context, t *core.Title, lang string) (overlays.Artwork, error) {
+	out, err := a.artworkVariants(ctx, t, lang)
+	if t == nil || t.Type != core.TypeMovie && t.Type != core.TypeShow && t.Type != core.TypeSeason {
+		return out, err
+	}
+	source := a.catalog.MetadataSources().Get(core.MetadataFanart)
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	images := a.sourceArtworkVariants(bounded, t, source)
+	if images == nil || len(images.Posters) == 0 && len(images.Backdrops) == 0 {
+		return out, err
+	}
+	out.Posters = appendFanartVariants(out.Posters, images.Posters)
+	out.Backdrops = appendFanartVariants(out.Backdrops, images.Backdrops)
+	return out, nil
+}
+
+func appendFanartVariants(dst []overlays.Variant, images []core.ArtworkImageFile) []overlays.Variant {
+	seen := make(map[string]bool, len(dst)+len(images))
+	for _, variant := range dst {
+		seen[variant.Path] = true
+	}
+	for _, image := range images {
+		if !seen[image.FilePath] {
+			dst = append(dst, overlays.Variant{Path: image.FilePath, Language: image.ISO639})
+			seen[image.FilePath] = true
+		}
+	}
+	return dst
 }
 
 // Keep one release's facts together: never combine 4K from one stream/release
@@ -570,12 +674,14 @@ func (a *App) overlayPluginBadgeSets(ctx context.Context) []overlays.PluginBadge
 	out := make([]overlays.PluginBadgeSet, len(active))
 	for i, ps := range active {
 		out[i] = overlays.PluginBadgeSet{
-			PluginID:    ps.PluginID,
-			PluginName:  ps.PluginName,
-			Key:         ps.Key,
-			LayerKey:    ps.LayerKey,
-			Label:       ps.Label,
-			Description: ps.Description,
+			RatingMark:    ps.RatingMark,
+			RatingIconSVG: ps.RatingIconSVG,
+			PluginID:      ps.PluginID,
+			PluginName:    ps.PluginName,
+			Key:           ps.Key,
+			LayerKey:      ps.LayerKey,
+			Label:         ps.Label,
+			Description:   ps.Description,
 		}
 	}
 	return out

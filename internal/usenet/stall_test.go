@@ -129,3 +129,28 @@ func TestIdleDeadlineRenewsWithProgress(t *testing.T) {
 		}
 	})
 }
+
+func TestHungBodyStatusTripsBreakerAtDefaultTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var active atomic.Int32
+		opts := Options{MinIdle: -1, KeepAlive: -1, DialContext: stallTestDial(&active, func(string) string {
+			return ""
+		})}
+		opts.withDefaults()
+		p := newPool("test", stallTestProvider("test", false), &opts, opts.Logger, -1, nil)
+		defer p.close()
+		for i := 1; i <= minCommandSocketFailures; i++ {
+			_, _, err := p.body(t.Context(), "slow@test", nil, core.PriorityLive, nil)
+			if !errors.Is(err, errBodyResponseTimeout) || !isTimeoutError(err) {
+				t.Fatalf("BODY error = %v", err)
+			}
+			want := StateOK
+			if i == minCommandSocketFailures {
+				want = StateBackoff
+			}
+			if state := stateOf(p); state != want {
+				t.Fatalf("breaker after %d hung BODY commands = %s, want %s", i, state, want)
+			}
+		}
+	})
+}

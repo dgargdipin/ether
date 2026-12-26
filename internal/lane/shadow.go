@@ -141,15 +141,44 @@ type event struct {
 	pc           [maxFrames]uintptr
 }
 
+// The fields of a shadow key, low bit first: the unmarked flag at bit 0,
+// then each field at the bit after the one before it, and bit 63 always
+// set so no key is zero. Marks take their whole type, so a new mark needs
+// no change here.
+const (
+	keyCellBits    = 5
+	keyClassBits   = 3
+	keyPurposeBits = 4
+	keyMarkBits    = 16 // Marks is a uint16
+	keyLaneBits    = 3
+	keySiteBits    = 5
+	keyActionBits  = 5
+
+	keyTableShift   = 1
+	keyTodayShift   = keyTableShift + keyCellBits
+	keyClassShift   = keyTodayShift + keyCellBits
+	keyPurposeShift = keyClassShift + keyClassBits
+	keyMarksShift   = keyPurposeShift + keyPurposeBits
+	keyLaneShift    = keyMarksShift + keyMarkBits
+	keySiteShift    = keyLaneShift + keyLaneBits
+	keyActionShift  = keySiteShift + keySiteBits
+	keyFlagsShift   = keyActionShift + keyActionBits
+	keyFlagCount    = 4
+)
+
+// The key must fit below bit 63.
+var _ [63 - keyFlagsShift - keyFlagCount]struct{}
+
 func packKey(unmarked bool, site Site, r Read, a Action, c Class, today, table Cell) uint64 {
-	k := uint64(1)<<63 | uint64(table)<<1 | uint64(today)<<6 | uint64(c)<<11 | uint64(r.Purpose)<<14 |
-		uint64(r.Marks)<<18 | uint64(r.Lane)<<29 | uint64(site)<<32 | uint64(a)<<37
+	k := uint64(1)<<63 | uint64(table)<<keyTableShift | uint64(today)<<keyTodayShift | uint64(c)<<keyClassShift |
+		uint64(r.Purpose)<<keyPurposeShift | uint64(r.Marks)<<keyMarksShift | uint64(r.Lane)<<keyLaneShift |
+		uint64(site)<<keySiteShift | uint64(a)<<keyActionShift
 	if unmarked {
 		k |= 1
 	}
-	for i, on := range [...]bool{r.Live, r.Asked, r.Granted, r.CachedOnly} {
+	for i, on := range [keyFlagCount]bool{r.Live, r.Asked, r.Granted, r.CachedOnly} {
 		if on {
-			k |= 1 << (42 + i)
+			k |= 1 << (keyFlagsShift + i)
 		}
 	}
 	return k
@@ -201,15 +230,6 @@ func (rc *recorder) note(unmarked bool, site Site, r Read, a Action, c Class, to
 		s.held.Add(ev.held + 1)
 		rc.dropped.Add(1)
 	}
-}
-
-// Counts reports how many comparisons at site for lane l matched and
-// differed so far.
-func Counts(site Site, l Lane) (same, differ uint64) {
-	if site >= numSites || l >= numLanes {
-		return 0, 0
-	}
-	return shadow.same[site][l].Load(), shadow.differ[site][l].Load()
 }
 
 // Unmarked reports how many comparisons at site were a Play no marker

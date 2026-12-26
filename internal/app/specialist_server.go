@@ -33,7 +33,7 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	if err = a.buildCatalogue(ctx, cfg); err != nil {
 		return err
 	}
-	a.safety.SetCatalogPolicy(a.catalog.VisibleForViewer, a.catalog.DiscoveryVisibleForViewer)
+	a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext, a.catalog.PrepareVisibilityEvidence)
 	a.safety.SetOwnerTags(a.catalog)
 	if err = a.buildIdentity(ctx, cfg); err != nil {
 		return err
@@ -45,6 +45,7 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 		return err
 	}
 	a.buildPlaybackPresentation()
+	a.optionalStartup(ctx, "live-tv", "Live TV", a.buildLiveTV())
 	if err = a.buildPrivateCredentials(); err != nil {
 		return err
 	}
@@ -64,6 +65,7 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	}
 	a.buildDiscovery()
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
+	a.closers = append(a.closers, a.episodeorder.StartGroupWrites(a.log))
 	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
 	a.buildExtras()
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
@@ -75,7 +77,11 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	a.closers = append(a.closers, a.frontends.close)
 	a.buildFlows()
 	consoleMux := http.NewServeMux()
-	consoleMux.Handle("/ether/", a.perf.wrap("console", a.buildAdmin()))
+	console := a.buildAdmin()
+	if a.clustered() && a.catalog != nil {
+		console = withCatalogueRevision(console, a.catalog.PrepareCatalogueRequest)
+	}
+	consoleMux.Handle("/ether/", a.perf.wrap("console", console))
 	consoleRedirect := a.consoleRedirect()
 	consoleMux.Handle("/ether", consoleRedirect)
 	consoleMux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -27,6 +27,7 @@ import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { api, errorMessage, newId } from "../../lib/api";
+import { useMediaQuery } from "../../lib/hooks";
 import type {
   IdentityMediaType,
   IdentityRule,
@@ -567,7 +568,7 @@ function OverrideList({
                 }}
               />
               <Input
-                className="min-w-0 flex-1"
+                className="w-full sm:w-auto sm:min-w-0 sm:flex-1"
                 aria-label={kind === "header" ? t("Header value") : t("Parameter value")}
                 placeholder={ov.remove ? t("Removed") : valuePlaceholder}
                 value={ov.value ?? ""}
@@ -763,7 +764,7 @@ function RuleEditorDrawer({
 
       size="lg"
       footer={
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <div>
             {!isNew && onRemove ? (
               <Button
@@ -777,7 +778,7 @@ function RuleEditorDrawer({
               </Button>
             ) : null}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2 sm:ml-0">
             <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={saving}>
               {t("Cancel")}
             </Button>
@@ -1058,7 +1059,10 @@ export function IdentityRulesCard({
             </Badge>
           </div>
           {defaultUserAgent ? (
-            <p className="truncate font-mono text-xs text-fg-subtle" title={defaultUserAgent}>
+            <p
+              className="break-all font-mono text-xs text-fg-subtle sm:truncate"
+              title={defaultUserAgent}
+            >
               {defaultUserAgent}
             </p>
           ) : null}
@@ -1189,6 +1193,7 @@ export function IdentityRulesDrawer({
   onClose: () => void;
   onSaved: () => Promise<void> | void;
 }) {
+  const isNarrow = useMediaQuery("(max-width: 639px)");
   const [editing, setEditing] = useState<{ index: number; rule: IdentityRule } | null>(null);
   const [openPreviews, setOpenPreviews] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
@@ -1332,8 +1337,8 @@ export function IdentityRulesDrawer({
           {error && !editing ? <MutationError error={error} /> : null}
 
           <div className="space-y-3">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 basis-52 space-y-0.5">
                 <h3 className="text-sm font-semibold text-fg">{t("Identity rules")}</h3>
                 <p className="text-xs text-fg-muted">
                   {t(
@@ -1367,7 +1372,7 @@ export function IdentityRulesDrawer({
                   const previewOpen = Boolean(openPreviews[rule.id]);
                   return (
                     <article className="rounded-xl border border-border bg-surface p-3.5">
-                      <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 sm:gap-y-1">
+                      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-2 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:gap-y-1">
                         <div className="col-start-1 row-start-1 flex shrink-0 items-center sm:row-span-2 sm:self-start sm:pt-0.5">
                           <DragHandle
                             handle={handle}
@@ -1381,22 +1386,46 @@ export function IdentityRulesDrawer({
                           <h4 className="min-w-0 break-words font-semibold text-fg">
                             {baseTargetName}
                           </h4>
+                          {!isNarrow ? (
+                            <>
+                              <Badge variant="outline" className="whitespace-nowrap">
+                                {targetKindBadge(rule.target)}
+                              </Badge>
+                              {mediaLabel ? (
+                                <Badge variant="outline" className="whitespace-nowrap">
+                                  {mediaLabel}
+                                </Badge>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </div>
+                        <div className="col-span-full row-start-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-fg-muted sm:col-span-1 sm:col-start-2">
+                          {isNarrow ? (
+                            <>
+                              <Badge variant="outline" className="whitespace-nowrap">
+                                {targetKindBadge(rule.target)}
+                              </Badge>
+                              {mediaLabel ? (
+                                <Badge variant="outline" className="whitespace-nowrap">
+                                  {mediaLabel}
+                                </Badge>
+                              ) : null}
+                            </>
+                          ) : null}
+                          <span>{t("Identifies as")}</span>
                           <Badge
-                            variant="outline"
-                            className="hidden whitespace-nowrap sm:inline-flex"
+                            variant={rule.profile === "ether" ? "success" : "secondary"}
+                            className="whitespace-nowrap"
                           >
-                            {targetKindBadge(rule.target)}
+                            {idLabel}
                           </Badge>
-                          {mediaLabel ? (
-                            <Badge
-                              variant="outline"
-                              className="hidden whitespace-nowrap sm:inline-flex"
-                            >
-                              {mediaLabel}
+                          {edits > 0 ? (
+                            <Badge variant="outline" className="whitespace-nowrap">
+                              {tn(edits, "+{count} edit", "+{count} edits")}
                             </Badge>
                           ) : null}
                         </div>
-                        <div className="col-start-3 row-start-1 flex shrink-0 items-center gap-1 sm:row-span-2 sm:self-start">
+                        <div className="col-span-full flex flex-wrap items-center justify-end gap-1 sm:col-span-1 sm:col-start-3 sm:row-span-2 sm:row-start-1 sm:flex-nowrap sm:self-start">
                           <OrderButtons
                             label={targetName}
                             i={i}
@@ -1414,7 +1443,7 @@ export function IdentityRulesDrawer({
                             }}
                           >
                             <Pencil size={13} />
-                            <span className="hidden sm:inline">{t("Edit")}</span>
+                            <span>{t("Edit")}</span>
                           </Button>
                           <Button
                             type="button"
@@ -1426,34 +1455,12 @@ export function IdentityRulesDrawer({
                             <Trash2 size={14} />
                           </Button>
                         </div>
-                        <div className="col-span-full row-start-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-fg-muted sm:col-span-1 sm:col-start-2">
-                          <Badge variant="outline" className="whitespace-nowrap sm:hidden">
-                            {targetKindBadge(rule.target)}
-                          </Badge>
-                          {mediaLabel ? (
-                            <Badge variant="outline" className="whitespace-nowrap sm:hidden">
-                              {mediaLabel}
-                            </Badge>
-                          ) : null}
-                          <span>{t("Identifies as")}</span>
-                          <Badge
-                            variant={rule.profile === "ether" ? "success" : "secondary"}
-                            className="whitespace-nowrap"
-                          >
-                            {idLabel}
-                          </Badge>
-                          {edits > 0 ? (
-                            <Badge variant="outline" className="whitespace-nowrap">
-                              {tn(edits, "+{count} edit", "+{count} edits")}
-                            </Badge>
-                          ) : null}
-                        </div>
                       </div>
 
                       <div className="mt-2.5 border-t border-border/70 pt-2">
                         <button
                           type="button"
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline max-md:min-h-10"
                           aria-expanded={previewOpen}
                           onClick={() => togglePreview(rule.id)}
                         >
@@ -1493,7 +1500,7 @@ export function IdentityRulesDrawer({
                 </div>
                 <button
                   type="button"
-                  className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-primary hover:underline"
+                  className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-primary hover:underline max-md:min-h-10"
                   aria-expanded={Boolean(openPreviews.__default__)}
                   onClick={() => togglePreview("__default__")}
                 >

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -16,18 +17,19 @@ import (
 
 // ContentIntegration contributes a catalogue, an enrichment provider, or a playback source.
 type ContentIntegration struct {
-	Key            string   `json:"key"`
-	Role           string   `json:"role"`
-	Label          string   `json:"label"`
-	Description    string   `json:"description"`
-	Logo           string   `json:"logo,omitempty"`
-	MediaKinds     []string `json:"mediaKinds"`
-	RequiredFields []string `json:"requiredFields,omitempty"`
-	Settings       []string `json:"settings,omitempty"`
-	TestRoute      string   `json:"testRoute,omitempty"`
-	Job            string   `json:"job,omitempty"`
-	DefaultEnabled bool     `json:"defaultEnabled,omitempty"`
-	Local          bool     `json:"local,omitempty"`
+	Key             string   `json:"key"`
+	Role            string   `json:"role"`
+	Label           string   `json:"label"`
+	Description     string   `json:"description"`
+	Logo            string   `json:"logo,omitempty"`
+	MediaKinds      []string `json:"mediaKinds"`
+	RequiredFields  []string `json:"requiredFields,omitempty"`
+	Settings        []string `json:"settings,omitempty"`
+	TestRoute       string   `json:"testRoute,omitempty"`
+	Job             string   `json:"job,omitempty"`
+	JobRefreshHours int      `json:"jobRefreshHours,omitempty"`
+	DefaultEnabled  bool     `json:"defaultEnabled,omitempty"`
+	Local           bool     `json:"local,omitempty"`
 }
 
 func (d ContentIntegration) enabledKey() string { return "integration." + d.Key + ".enabled" }
@@ -75,6 +77,9 @@ func validateContentIntegrations(c Contributes, add func(string, string), label 
 			if d.Role != "catalog" || !ok || !validViewJobName(name) {
 				add(at+".job", "must be a catalogue job route in this plugin")
 			}
+		}
+		if d.JobRefreshHours < 0 || d.JobRefreshHours > 168 || d.JobRefreshHours > 0 && d.Job == "" {
+			add(at+".jobRefreshHours", "requires a catalogue job and must be between 1 and 168 hours")
 		}
 		if d.Logo != "" && unsafePath(d.Logo) {
 			add(at+".logo", "must be a package-relative file")
@@ -146,15 +151,30 @@ func integrationFields(m Manifest) map[string]bool {
 	return result
 }
 
+// IntegrationSettingPresence supplies read-only visibility inputs from the
+// owner settings view. Saved credentials are already masked there.
+func (m Manifest) IntegrationSettingPresence(settings map[string]any) map[string]bool {
+	presence := make(map[string]bool)
+	for key := range integrationFields(m) {
+		value := settings[key]
+		presence[key] = value != nil && value != "" || os.Getenv(pluginEnvName(m.ID, key)) != ""
+	}
+	return presence
+}
+
 // The environment namespace is derived from the plugin ID. Package authors
 // cannot select arbitrary environment variables.
 func contentEnvironment(m Manifest, field string) (string, string) {
 	if !integrationFields(m)[field] {
 		return "", ""
 	}
-	replacer := strings.NewReplacer(".", "_DOT_", "-", "_DASH_")
-	name := "ETHER_PLUGIN_" + strings.ToUpper(replacer.Replace(m.ID)) + "_" + strings.ToUpper(replacer.Replace(field))
+	name := pluginEnvName(m.ID, field)
 	return name, os.Getenv(name)
+}
+
+func pluginEnvName(id, field string) string {
+	replacer := strings.NewReplacer(".", "_DOT_", "-", "_DASH_")
+	return "ETHER_PLUGIN_" + strings.ToUpper(replacer.Replace(id)) + "_" + strings.ToUpper(replacer.Replace(field))
 }
 
 func contentFieldValue(field map[string]any, raw string) any {
@@ -315,12 +335,12 @@ func (m *Manager) PrepareLibraryCatalogues(ctx context.Context, lib core.Library
 	if err != nil || !rec.Enabled {
 		return false, false
 	}
-	row, err := m.store.settings(ctx, rec.ID)
+	row, err := m.store.requestSettings(ctx, rec.ID)
 	if err != nil {
 		return false, false
 	}
 	settings := runtimeContentSettings(rec, row)
-	jobs := make(map[string]bool)
+	jobs := make(map[string]time.Duration)
 	for _, d := range contentIntegrations(rec.Manifest) {
 		if d.Job == "" || !slices.Contains(d.MediaKinds, lib.KindKey) ||
 			!slices.Contains(lib.Sources, core.PluginCatalogueSourceID(rec.ID, lib.KindKey, d.Key)) {
@@ -328,13 +348,14 @@ func (m *Manager) PrepareLibraryCatalogues(ctx context.Context, lib core.Library
 		}
 		on, _ := settings[d.enabledKey()].(bool)
 		if on {
-			jobs[d.Job] = true
+			jobs[d.Job] = time.Duration(d.JobRefreshHours) * time.Hour
 		}
 	}
-	for path := range jobs {
+	for path, refresh := range jobs {
 		if current, ok := m.jobs.Load(rec.ID + "|" + path); ok {
 			state := current.(*actionJob).snapshot()
-			if state.State == "done" || state.State != "running" && time.Since(state.Finished) < time.Minute {
+			age := time.Since(state.Finished)
+			if state.State == "done" && (refresh == 0 || age < refresh) || state.State != "running" && age < time.Minute {
 				failed = failed || state.State == "error"
 				continue
 			}
@@ -355,7 +376,7 @@ func (m *Manager) ContentIntegrationStatuses(ctx context.Context, rec Record, lo
 	if len(integrations) == 0 {
 		return nil, nil
 	}
-	row, err := m.ownerSettings(ctx, rec)
+	row, err := m.requestOwnerSettings(ctx, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -396,9 +417,66 @@ func (m *Manager) handleContentIntegration(w http.ResponseWriter, r *http.Reques
 		if err != nil || resp.Status != 200 || json.Unmarshal(resp.Body, &test) != nil {
 			test = TestResult{Message: "The integration did not pass its connection test."}
 		}
-		// Test responses may only communicate a verdict. Providers can include
-		// authentication material in their error messages.
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": test.OK})
+		result := map[string]any{"ok": test.OK}
+		// Dynamic settings may expose bounded choices from their own setup
+		// test. Other test output remains private.
+		if test.OK && len(resp.Body) <= 256*1024 {
+			type choice struct {
+				Value string `json:"value"`
+				Label string `json:"label"`
+			}
+			var dynamic struct {
+				Options map[string][]choice `json:"options"`
+			}
+			if json.Unmarshal(resp.Body, &dynamic) == nil {
+				var secrets []setupOptionSecret
+				addSecret := func(value string) {
+					if value != "" && len(value) <= 256 {
+						secrets = append(secrets, setupOptionSecret{value, url.QueryEscape(value)})
+					}
+				}
+				host := m.HostFor(rec.ID)
+				for _, name := range settingsSecrets(rec) {
+					value, err := host.SecretGet(ctx, name)
+					if err != nil || value == "" {
+						continue
+					}
+					addSecret(value)
+					var credential querySecretCredential
+					if json.Unmarshal([]byte(value), &credential) == nil {
+						for _, derived := range credential.Query {
+							addSecret(derived)
+						}
+					}
+				}
+				options := make(map[string][]choice)
+				for _, field := range status.Fields {
+					name, _ := field["optionsFrom"].(string)
+					choices, ok := dynamic.Options[name]
+					if name == "" || !ok || len(choices) > 500 {
+						continue
+					}
+					options[name] = []choice{}
+					for _, opt := range choices {
+						if len(opt.Value) == 0 || len(opt.Value) > 128 || len(opt.Label) == 0 || len(opt.Label) > 256 {
+							continue
+						}
+						valueForms := setupOptionForms(opt.Value)
+						labelForms := setupOptionForms(opt.Label)
+						if slices.ContainsFunc(secrets, func(secret setupOptionSecret) bool {
+							return secret.matches(valueForms) || secret.matches(labelForms)
+						}) {
+							continue
+						}
+						options[name] = append(options[name], opt)
+					}
+				}
+				if len(options) > 0 {
+					result["options"] = options
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	var patch struct {
@@ -495,4 +573,28 @@ func publicPluginSettings(man Manifest, settings map[string]any, schema json.Raw
 		return settings, schema
 	}
 	return settings, out
+}
+
+// A setup choice may contain a credential as text, a URL query value, or a
+// URL path segment. Decode both URL forms because only query decoding treats
+// '+' as a space.
+func setupOptionForms(s string) [3]string {
+	query, _ := url.QueryUnescape(s)
+	path, _ := url.PathUnescape(s)
+	return [3]string{s, query, path}
+}
+
+type setupOptionSecret struct {
+	raw     string
+	escaped string
+}
+
+func (s setupOptionSecret) matches(forms [3]string) bool {
+	for _, form := range forms {
+		if s.raw == form || s.escaped == form ||
+			len(s.raw) >= 4 && (strings.Contains(form, s.raw) || strings.Contains(form, s.escaped)) {
+			return true
+		}
+	}
+	return false
 }

@@ -81,6 +81,13 @@ func (m *SpecialMapper) LookupSpecial(ctx context.Context, req core.SearchReques
 			m.mu.Unlock()
 			return matchSpecialTitle(req, entry.videos)
 		}
+		// Keep can use a warm mapping but must never start or join the
+		// metadata flight. Other stream prefixes can still answer.
+		if core.KeepWork(ctx) {
+			m.mu.Unlock()
+			core.NoteSearchIncomplete(ctx)
+			return 0, false
+		}
 		if load := m.loading[id]; load != nil {
 			m.mu.Unlock()
 			select {

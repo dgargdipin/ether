@@ -101,6 +101,28 @@ func TestFilenamePreviewDoesNotInventUsenet(t *testing.T) {
 	}
 }
 
+func TestFilenamePreviewRejectsExecutablesWithoutRules(t *testing.T) {
+	f := newConsoleFixture(t)
+	defer f.svc.Close()
+	var preview struct {
+		Releases []ConsoleRelease `json:"releases"`
+	}
+	body := `{"names":["Video.mkv.exe","Book.epub","Startup.com","Movie.Name.JS","Album.flac.JS.vol00+01.par2"]}`
+	if f.do(t, "POST", "/rules/preview", body, &preview) != 200 || len(preview.Releases) != 5 {
+		t.Fatalf("preview %+v", preview)
+	}
+	for i, want := range []string{"Book.epub", "Startup.com", "Movie.Name.JS"} {
+		if row := preview.Releases[i]; row.Release.Name != want || row.Rejected || row.Rank != i+1 {
+			t.Errorf("eligible row %+v, want %q at rank %d", row, want, i+1)
+		}
+	}
+	for _, row := range preview.Releases[3:] {
+		if !row.Rejected || row.Reason != core.ReasonNotMediaFile || row.Rank != 0 {
+			t.Errorf("executable row %+v", row)
+		}
+	}
+}
+
 // rulesFirst ranks p's Prefer rules before resolution: every quality in
 // one group, and each Prefer rule a score above everything after it.
 func rulesFirst(p core.QualityProfile) core.QualityProfile {

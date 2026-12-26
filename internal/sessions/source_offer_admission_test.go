@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -19,10 +20,22 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-type offerAdmissionIdentity struct{ frontendtest.Identity }
+func setupSiloVersionHandles(t *testing.T, db *sql.DB, broker *Broker) frontend.VersionHandles {
+	t.Helper()
+	handles, err := NewVersionHandles(db, broker, "silo", testVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handles
+}
 
-func (offerAdmissionIdentity) ResolveDevice(context.Context, string, frontend.Device) (*core.Viewer, time.Time, error) {
-	return &core.Viewer{ID: 1}, time.Now().Add(time.Hour), nil
+type offerAdmissionIdentity struct {
+	frontendtest.Identity
+	expires time.Time
+}
+
+func (i offerAdmissionIdentity) ResolveDevice(context.Context, string, frontend.Device) (*core.Viewer, time.Time, error) {
+	return &core.Viewer{ID: 1}, i.expires, nil
 }
 
 // Hooks stop the actual HTTP admission at completed broker boundaries. The
@@ -63,9 +76,11 @@ func (b *offerAdmissionBroker) StartStream(ctx context.Context, access frontend.
 
 func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 	for _, kind := range []string{"detail", "version", "listed-version"} {
-		for _, change := range []string{"expiry", "revocation", "offer-revocation", "source-replacement", "request-cancel"} {
+		for _, change := range []string{"expiry", "detail-expiry", "version-expiry", "revocation", "offer-revocation", "source-replacement", "request-cancel"} {
 			for _, boundary := range []string{"before-plan", "before-match", "before-publication", "after-publication"} {
-				if (change == "source-replacement" && (kind != "detail" || boundary == "after-publication")) || (change == "request-cancel" && boundary == "after-publication") {
+				if (change == "detail-expiry" && kind != "detail") || (change == "version-expiry" && kind == "detail") ||
+					(change == "source-replacement" && (kind != "detail" || boundary == "after-publication")) ||
+					(change == "request-cancel" && boundary == "after-publication") {
 					continue
 				}
 				t.Run(kind+"/"+change+"/"+boundary, func(t *testing.T) {
@@ -73,6 +88,16 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					admissionCtx, cancelAdmission := context.WithCancel(ctx)
 					defer cancelAdmission()
 					db := store.OpenTest(t)
+					stopBookkeeping := store.TrackBookkeeping(db)
+					defer stopBookkeeping()
+					now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+					versionIssued := now
+					versionExpires := (versionClaims{week: versionWeek(versionIssued)}).expires()
+					if change == "version-expiry" {
+						now = versionExpires.Add(-time.Millisecond)
+					}
+					var advance atomic.Int64
+					clock := func() time.Time { return now.Add(time.Duration(advance.Load())) }
 					path := filepath.Join(t.TempDir(), "source.mp4")
 					if err := os.WriteFile(path, []byte("immutable source"), 0600); err != nil {
 						t.Fatal(err)
@@ -97,7 +122,7 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					}
 					slot := core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUiLCJvIjoxfQ"
 					changedSlot := []core.ReleaseVariant{{ID: slot, Release: core.Release{ID: "local:other"}}}
-					broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, DB: db, Events: events, Playback: playback, Lookup: lookup, MediaLookup: lookup, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, Progress: &fakeProgress{}, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
+					broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, DB: db, Now: clock, Events: events, Playback: playback, Lookup: lookup, MediaLookup: lookup, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, Progress: &fakeProgress{}, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
 						return append([]core.ReleaseVariant{{ID: "local:test"}}, changedSlot...), nil
 					}, ProjectVersionSlots: func(context.Context, core.ResolveRequest, int, bool) ([]core.ReleaseVariant, error) {
 						return changedSlot, nil
@@ -108,10 +133,7 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					defer broker.Close(ctx)
 					scope := frontend.VersionScope{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "tv"}, Protocol: "silo"}
 					item := core.MovieKey(1)
-					versionAPI, err := NewVersionHandles(db, broker, "silo", testVersionKey)
-					if err != nil {
-						t.Fatal(err)
-					}
+					versionAPI := setupSiloVersionHandles(t, db, broker)
 					target := frontend.SourceOfferTarget{Item: item}
 					if kind == "detail" {
 						detail, err := broker.DetailPlan(ctx, frontend.PlanRequest{Viewer: scope.Viewer, Device: scope.Device, Protocol: "silo", Item: item, Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, AudioStream: -1, SubtitleStream: -1}}})
@@ -119,15 +141,24 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 							t.Fatal(err)
 						}
 						target.DetailSource, target.ETag = detail.DetailSource, detail.ETag
+						if change == "revocation" || change == "detail-expiry" {
+							target.DetailSource = seedLegacySiloDetailSource(t, db, scope, item, "local:test", detail.ETag, now.Add(time.Hour))
+						}
 					} else {
+						if change == "version-expiry" {
+							advance.Store(int64(versionIssued.Sub(now)))
+						}
 						selector := "local:test"
 						if kind == "listed-version" {
-							selector, target.ListedRelease = slot, "local:test"
+							target.VersionHandle = versionAPI.(frontend.ListedVersionHandles).ListedHandle(scope, item, slot)
+							target.ListedRelease = "local:test"
+						} else {
+							target.VersionHandle, err = versionAPI.Issue(ctx, scope, item, selector)
+							if err != nil {
+								t.Fatal(err)
+							}
 						}
-						target.VersionHandle, err = versionAPI.Issue(ctx, scope, item, selector)
-						if err != nil {
-							t.Fatal(err)
-						}
+						advance.Store(0)
 					}
 					offers, err := NewSourceOffers(db, broker, "silo")
 					if err != nil {
@@ -137,6 +168,24 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					if change == "version-expiry" {
+						if !offer.ExpiresAt.Equal(versionExpires) {
+							t.Fatalf("offer expires at %v, want version expiry %v", offer.ExpiresAt, versionExpires)
+						}
+						// Exercise selector expiry even for an offer carrying a later expiry.
+						offer.ID, err = sealSourceToken(testVersionKey, sourceOfferTokenPrefix, scope,
+							sourceOfferClaims{Target: offer.Target, Expires: now.Add(time.Hour).UnixMilli()})
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else if change == "expiry" {
+						// Keep the mock clock movement below session and grant TTLs.
+						offer.ID, err = sealSourceToken(testVersionKey, sourceOfferTokenPrefix, scope,
+							sourceOfferClaims{Target: offer.Target, Expires: now.Add(time.Millisecond).UnixMilli()})
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
 					if kind == "listed-version" {
 						target.ListedRelease = "local:other"
 						updated, err := offers.Issue(ctx, scope, target)
@@ -145,7 +194,7 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 						}
 					}
 					wrapped := &offerAdmissionBroker{Broker: broker, boundary: boundary, reached: make(chan struct{}), resume: make(chan struct{})}
-					inst, err := (silo.Frontend{MachineID: "admission-test"}).Mount(ctx, frontend.Host{Identity: offerAdmissionIdentity{frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return scope.Viewer, nil }}}, Sessions: wrapped, Capabilities: frontendtest.Capabilities{}, VersionHandles: versionAPI, SourceOffers: offers})
+					inst, err := (silo.Frontend{MachineID: "admission-test", AuthNow: clock}).Mount(ctx, frontend.Host{Identity: offerAdmissionIdentity{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return scope.Viewer, nil }}, expires: now.Add(time.Hour)}, Sessions: wrapped, Capabilities: frontendtest.Capabilities{}, VersionHandles: versionAPI, SourceOffers: offers})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -169,16 +218,17 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					}
 					raw, _ := json.Marshal(map[string]any{"protocol_version": 3, "file_id": offer.ID, "installation_id": discovery.Installation, "playback_attempt_id": "attempt", "allow_alternate_versions": false})
 					result := make(chan *httptest.ResponseRecorder, 1)
-					go func() { result <- request("POST", "/api/v2/playback/start", string(raw)) }()
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						result <- request("POST", "/api/v2/playback/start", string(raw))
+					}()
 					resumed := false
 					defer func() {
 						if !resumed {
 							close(wrapped.resume)
 						}
-						select {
-						case <-result:
-						case <-time.After(5 * time.Second):
-						}
+						<-done
 					}()
 					var response *httptest.ResponseRecorder
 					select {
@@ -187,8 +237,6 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 						if boundary != "after-publication" {
 							t.Fatalf("admission never reached boundary %d %s", response.Code, response.Body.String())
 						}
-					case <-time.After(5 * time.Second):
-						t.Fatal("admission boundary timeout")
 					}
 					if change == "source-replacement" {
 						skipOpenFileReplaceOnWindows(t)
@@ -201,16 +249,16 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 						if err = offers.Revoke(ctx, scope, offer.ID); err != nil {
 							t.Fatal(err)
 						}
-					} else if kind == "detail" {
-						if change == "expiry" {
-							_, err = db.Exec(`UPDATE sessions_detail_sources SET expires=1 WHERE handle=?`, target.DetailSource)
-						} else {
+					} else if change == "expiry" || change == "version-expiry" {
+						advance.Store(int64(time.Millisecond))
+					} else if change == "detail-expiry" {
+						_, err = db.Exec(`UPDATE sessions_detail_sources SET expires=? WHERE handle=?`, now.UnixMilli(), target.DetailSource)
+					} else if change == "revocation" {
+						if kind == "detail" {
 							_, err = db.Exec(`DELETE FROM sessions_detail_sources WHERE handle=?`, target.DetailSource)
+						} else {
+							err = versionAPI.(frontend.VersionHandleRevoker).RevokeVersionHandle(ctx, target.VersionHandle)
 						}
-					} else {
-						// A version id has no lifetime of its own; it retires
-						// when retention prunes its row.
-						_, err = db.Exec(`DELETE FROM sessions_version_ids WHERE handle=?`, target.VersionHandle)
 					}
 					if err != nil {
 						t.Fatal(err)
@@ -218,14 +266,8 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					close(wrapped.resume)
 					resumed = true
 					if response == nil {
-						select {
-						case response = <-result:
-						case <-time.After(5 * time.Second):
-							t.Fatal("admission did not finish")
-						}
+						response = <-result
 					}
-					// Put the consumed result back for the deferred completion check.
-					result <- response
 					if boundary == "after-publication" {
 						if response.Code != http.StatusCreated {
 							t.Fatalf("healthy admission failed: %d %s", response.Code, response.Body.String())

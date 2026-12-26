@@ -18,17 +18,6 @@ const (
 	LiveEventStateCanceled  = "canceled"
 )
 
-// ValidLiveEventState reports whether s is a defined LiveEventStatus.State value.
-func ValidLiveEventState(s string) bool {
-	switch s {
-	case LiveEventStatePre, LiveEventStateIn, LiveEventStatePost,
-		LiveEventStateDelayed, LiveEventStatePostponed, LiveEventStateCanceled:
-		return true
-	default:
-		return false
-	}
-}
-
 // LiveEvent broadcast kind values.
 const (
 	LiveEventBroadcastTV     = "tv"

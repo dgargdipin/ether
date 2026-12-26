@@ -53,6 +53,35 @@ type bookkeepingJob struct {
 	write   func(context.Context) error
 	history []historyWork
 	choice  bool
+	// keep marks a write that is never displaced from a full queue (a
+	// title's release set: one queued job per title at most).
+	keep bool
+}
+
+// units weighs a job in the queue bound; a stored search weighs by its size.
+func (j bookkeepingJob) units() int {
+	n := 0
+	for _, h := range j.history {
+		n++
+		if !h.skipSearch {
+			n += len(h.trace.Candidates) / historySearchUnit
+		}
+	}
+	return max(1, n)
+}
+
+// backgroundOnly reports a job of background search rows only, a write
+// stream full search history added.
+func (j bookkeepingJob) backgroundOnly() bool {
+	return len(j.history) > 0 && !slices.ContainsFunc(j.history, func(h historyWork) bool { return !h.trace.Speculative })
+}
+
+func (j bookkeepingJob) withoutSearch() bookkeepingJob {
+	j.history = slices.Clone(j.history)
+	for i := range j.history {
+		j.history[i].skipSearch = true
+	}
+	return j
 }
 
 // Client admission must not wait for optional evidence/history writes behind
@@ -100,19 +129,37 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) {
 		return
 	}
 	const limit = 256
-	units := max(1, len(job.history))
-	for s.bookkeepingSize+units > limit {
+	units := job.units()
+	for s.bookkeepingSize+units > limit && len(s.bookkeeping) > 0 {
 		// Prefer to replace old diagnostics before a selected release.
-		index := 0
+		// A kept write is never replaced.
+		index := slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.keep })
+		if index < 0 {
+			break
+		}
 		if !job.choice {
-			for i, pending := range s.bookkeeping {
-				if !pending.choice {
-					index = i
-					break
-				}
+			index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.choice && !pending.keep })
+			// What full search history adds never displaces a selected
+			// release: a background row is dropped, a stored search is shed
+			// down to the history row older versions wrote. Other writes keep
+			// replacing the oldest selected release, as before.
+			switch {
+			case index >= 0:
+			case job.backgroundOnly():
+				s.historyDropped.Add(int64(len(job.history)))
+				s.bgMu.Unlock()
+				s.log.Warn("resolver bookkeeping queue full of selected releases; dropped a background search", "capacity", limit)
+				return
+			case units > max(1, len(job.history)):
+				job = job.withoutSearch()
+				units = job.units()
+				continue
+			default:
+				index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.keep })
 			}
 		}
-		s.bookkeepingSize -= max(1, len(s.bookkeeping[index].history))
+		s.bookkeepingSize -= s.bookkeeping[index].units()
+		s.historyDropped.Add(int64(len(s.bookkeeping[index].history)))
 		copy(s.bookkeeping[index:], s.bookkeeping[index+1:])
 		s.bookkeeping[len(s.bookkeeping)-1] = bookkeepingJob{}
 		s.bookkeeping = s.bookkeeping[:len(s.bookkeeping)-1]
@@ -150,7 +197,7 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) {
 				return
 			}
 			next := s.bookkeeping[0]
-			s.bookkeepingSize -= max(1, len(next.history))
+			s.bookkeepingSize -= next.units()
 			s.bookkeeping[0] = bookkeepingJob{}
 			s.bookkeeping = s.bookkeeping[1:]
 			s.bgMu.Unlock()
@@ -159,6 +206,7 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) {
 				write = func(ctx context.Context) error { return s.writeHistory(ctx, next.history) }
 			}
 			if err := store.RetryWrite(s.bookkeepingCtx, 2*time.Second, write); err != nil {
+				s.historyDropped.Add(int64(len(next.history)))
 				s.log.Warn("resolver bookkeeping write unfinished", "err", err)
 			}
 		}

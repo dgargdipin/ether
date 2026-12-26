@@ -1,6 +1,7 @@
 package libraryfilter
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -25,17 +26,17 @@ func TestCompileLibraryPolicies(t *testing.T) {
 	dramaShow := &core.Title{Type: core.TypeShow, Genres: []string{"Drama"}}
 	comedyShow := &core.Title{Type: core.TypeShow, Genres: []string{"Comedy"}}
 
-	if !f.Hidden(frMovie) || f.Hidden(enMovie) {
+	if !f.Hidden(context.Background(), frMovie) || f.Hidden(context.Background(), enMovie) {
 		t.Fatal("movie rules/default mismatch")
 	}
-	if f.Hidden(dramaShow) || !f.Hidden(comedyShow) {
+	if f.Hidden(context.Background(), dramaShow) || !f.Hidden(context.Background(), comedyShow) {
 		t.Fatal("show rules/default mismatch")
 	}
-	if hidden, idx, byFallback := f.MatchedHideRule(frMovie); !hidden || byFallback || f.RuleName(idx) != "Hide French Movies" {
-		t.Fatalf("MatchedHideRule(frMovie) = %v, %d (%q), %v", hidden, idx, f.RuleName(idx), byFallback)
+	if hidden, idx, byFallback := f.MatchedHideRule(context.Background(), frMovie); !hidden || byFallback || f.RuleName(idx) != "Hide French Movies" {
+		t.Fatalf("MatchedHideRule(context.Background(), frMovie) = %v, %d (%q), %v", hidden, idx, f.RuleName(idx), byFallback)
 	}
-	if hidden, _, byFallback := f.MatchedHideRule(comedyShow); !hidden || !byFallback {
-		t.Fatalf("MatchedHideRule(comedyShow) = %v, byFallback=%v", hidden, byFallback)
+	if hidden, _, byFallback := f.MatchedHideRule(context.Background(), comedyShow); !hidden || !byFallback {
+		t.Fatalf("MatchedHideRule(context.Background(), comedyShow) = %v, byFallback=%v", hidden, byFallback)
 	}
 }
 
@@ -64,10 +65,10 @@ func TestLibraryScopedRulesDecompositionAndHiddenKeys(t *testing.T) {
 	naruto := &core.Title{Key: core.ShowKey(46260), Type: core.TypeShow, Keywords: []string{"anime"}}
 	aot := &core.Title{Key: aotKey, Type: core.TypeShow, Keywords: []string{"anime"}}
 	reality := &core.Title{Key: core.ShowKey(999), Type: core.TypeShow, Genres: []string{"Reality"}}
-	if canon.Hidden(naruto) {
+	if canon.Hidden(context.Background(), naruto) {
 		t.Fatal("library-scoped hide rule leaked into canonical policy")
 	}
-	if !canon.Hidden(reality) {
+	if !canon.Hidden(context.Background(), reality) {
 		t.Fatal("canonical everywhere rule must stay active")
 	}
 
@@ -89,13 +90,13 @@ func TestLibraryScopedRulesDecompositionAndHiddenKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !extra.Hidden(naruto) {
+	if !extra.Hidden(context.Background(), naruto) {
 		t.Fatal("expected anime show to be hidden by library-scoped extra overlay")
 	}
-	if extra.Hidden(aot) {
+	if extra.Hidden(context.Background(), aot) {
 		t.Fatal("expected preceding show rule to exempt Attack on Titan from library-scoped hide rule")
 	}
-	if extra.Hidden(reality) {
+	if extra.Hidden(context.Background(), reality) {
 		t.Fatal("canonical hide rule should not be duplicated into library-scoped extra overlay")
 	}
 

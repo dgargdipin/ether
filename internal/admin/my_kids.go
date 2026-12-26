@@ -106,7 +106,7 @@ func (h *Handler) handleMyContentGuide(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method != http.MethodPut {
 		v, err := h.deps.MyKids.SelfContentGuide(r.Context(), viewer.ID)
 		h.myKidsReply(w, r, v, err)
 		return

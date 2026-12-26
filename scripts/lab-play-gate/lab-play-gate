@@ -24,6 +24,8 @@ JELLYFIN = "org.jellyfin.androidtv"
 FINDROID = "dev.jdtech.jellyfin"
 TVS = ("googletv-streamer", "firetv-4k")
 JELLYFIN_DEVICES = ("firetv-4k", "googletv-streamer", "tx1-box", "tab-a11", "reno11-phone")
+# The Plex Home user to pick when Plex asks who is watching.
+PLEX_PROFILE = os.environ.get("LAB_PLEX_PROFILE", "")
 LOCAL_TITLE = "Big Buck Bunny"
 COLD_DAYS = 7
 PLAY_SECONDS = 60
@@ -409,7 +411,7 @@ def plex_library(lab, device, tree, server, library, name):
     for _ in range(8):
         if locate(tree, marker=more_marker):
             break
-        profile = locate(tree, marker="id=switch-user-item-0 ", label="Braedon Saunders")
+        profile = locate(tree, marker="id=switch-user-item-0 ", label=PLEX_PROFILE)
         if profile:
             selected = next((line for line, _, _ in nodes(tree)
                              if "id=switch-user-item-0 " in line and ",focused" in line), None)
@@ -779,6 +781,8 @@ def main():
         report = dict(sha=None, version=None, passed=False, finishedAt=None, details=[])
         details = report["details"]
         try:
+            if not PLEX_PROFILE:
+                raise Unavailable("Set LAB_PLEX_PROFILE to the lab's Plex Home user")
             ether = Ether(token)
             report["sha"], report["version"] = ether.build()
             run_clients(ether, lab, details)

@@ -154,13 +154,5 @@ func (s *Service) DeleteRetired(ctx context.Context, slugs []string) error {
 	for i, id := range slugs {
 		args[i], marks[i] = id, "?"
 	}
-	in := strings.Join(marks, ",")
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id IN (SELECT id FROM collections_specs WHERE builtin=1 AND slug IN (`+in+`))`, args...); err != nil {
-		return err
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM collections_specs WHERE builtin=1 AND slug IN (`+in+`)`, args...); err != nil {
-		return err
-	}
-	s.forgetRowMemo(ctx)
-	return nil
+	return s.purgeSpecs(ctx, `builtin=1 AND slug IN (`+strings.Join(marks, ",")+`)`, args...)
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/updater"
 )
 
 func fixedNow() time.Time { return time.Date(2026, 10, 31, 10, 15, 0, 0, time.UTC) }
@@ -84,6 +85,10 @@ func TestApplyPendingSwapsAndKeepsRollback(t *testing.T) {
 	rep, err := ApplyPending(dataDir, fixedNow)
 	if err != nil || rep == nil || rep.Status != "applied" {
 		t.Fatalf("ApplyPending = %+v, %v", rep, err)
+	}
+	hold, err := updater.ReadAutomaticUpdateHold(filepath.Join(dataDir, "updates"))
+	if err != nil || hold == nil || hold.Reason != "restore" || !hold.At.Equal(rep.RestoredAt) {
+		t.Fatalf("restore update hold = %+v, %v", hold, err)
 	}
 	assertLive(t, dataDir, "staged")
 	// Applied is not restored: no report until the server is ready.

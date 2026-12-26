@@ -245,7 +245,7 @@ package main
 import ("context"; "fmt"; "os")
 func main() {if len(os.Args)!=2 {os.Exit(2)}; if err:=seed(context.Background(),os.Args[1]);err!=nil {fmt.Fprintln(os.Stderr,err);os.Exit(1)}}
 GO
-ffmpeg_cache=/home/braedon/prism-test/.cache/ffmpeg
+ffmpeg_cache=$HOME/prism-test/.cache/ffmpeg
 [ -d "$ffmpeg_cache" ] && [ "$(realpath -e "$ffmpeg_cache")" = "$ffmpeg_cache" ] && [ -x "$ffmpeg_cache/linux-amd64/ffmpeg" ] && [ -x "$ffmpeg_cache/linux-amd64/ffprobe" ] || { echo 'CI-pinned FFmpeg fixture missing or redirected' >&2; exit 1; }
 network=none
 network_created=0

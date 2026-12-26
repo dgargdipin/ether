@@ -28,7 +28,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 	if err = a.buildCatalogue(ctx, cfg); err != nil {
 		return err
 	}
-	a.safety.SetCatalogPolicy(a.catalog.VisibleForViewer, a.catalog.DiscoveryVisibleForViewer)
+	a.safety.SetContextCatalogPolicy(a.catalog.VisibleForViewerContext, a.catalog.DiscoveryVisibleForViewerContext, a.catalog.PrepareVisibilityEvidence)
 	a.safety.SetOwnerTags(a.catalog)
 	a.users, err = auth.New(ctx, a.db, auth.Options{Logger: a.log.With("component", "auth")})
 	if err != nil {
@@ -55,7 +55,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 		if err != nil {
 			return false
 		}
-		return a.safety.PolicyAllowed(owner, t)
+		return a.safety.PolicyAllowedContext(ctx, owner, t)
 	})
 	bus := a.clusterNode()
 	a.users.SetBus(bus)
@@ -72,6 +72,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 	if err = a.buildSources(ctx, cfg); err != nil {
 		return err
 	}
+	cfg.Cache = a.runningCacheConfig()
 	a.resolver.SetBus(bus)
 	// This node adds and removes torrents on the shared debrid accounts, so it
 	// joins their add claims, removal checks and streaming leases.
@@ -118,11 +119,12 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 		},
 		ReadMatroskaTracks: transcode.ReadMatroskaTracks,
 		FetchNZB:           playbackFetchNZB(a, a.opts.DataDir),
+		UnreachableRelease: a.debrid.UnreachableRelease,
 		SelectTitleProfile: a.playbackProfile,
 		SelectProfile: func(caps core.ClientCaps, u *core.User, media string) core.QualityProfile {
 			return resolver.SelectProfileForMedia(a.cfg.Read().Quality, caps, u, media)
 		},
-	}, cfg, playback.Options{SessionSurface: sessionSurface, IdleTimeout: specialistPlaybackIdleTimeout, DataDir: a.opts.DataDir, PayloadReplayGrace: 5 * time.Second})
+	}, cfg, playback.Options{EtherVersion: a.opts.Version, SessionSurface: sessionSurface, IdleTimeout: specialistPlaybackIdleTimeout, DataDir: a.opts.DataDir, PayloadReplayGrace: 5 * time.Second})
 	if err != nil {
 		return err
 	}
@@ -133,6 +135,9 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 	a.cache.Protect(a.protectedReleases)
 	a.cache.SetBlockCheck(a.resolver.LocalReleaseBlocked)
 	a.connectBadReleaseBus()
+	if a.cfg != nil && a.cluster != nil {
+		a.cfg.SetNotifier(a.cluster)
+	}
 	a.cfg.Subscribe(a.applySourceConfig)
 	// Stop shared settings callbacks before tearing down their source services.
 	a.closers = append(a.closers, a.cfg.Close)
@@ -148,11 +153,13 @@ func (a *App) applySourceConfig(c config.Config) {
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.catalog.UpdateConfig(c.Catalog)
 	a.fetcher.UpdateConfig(c.Usenet)
+	a.syncProviderScope()
 	a.sites.ApplyConfig(c)
 	// Plugin sources join the search manager and the resolver in the one
 	// search order, so fan-out and ranking ties follow the same priorities.
 	sources := a.withAddonIndexers(c)
 	a.indexers.ApplyConfig(sources)
+	a.syncVaultSourceNames(context.Background(), c.Indexers)
 	a.engine.UpdateRepair(c.Usenet.Repair)
 	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.engine.UpdateArticlePrefix(c.Usenet.ServeArticlePrefix)

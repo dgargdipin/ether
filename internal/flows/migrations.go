@@ -9,6 +9,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const eventDispositionIndex = "flows_event_dispositions_recorded"
+
 func init() {
 	store.RegisterLocalTable("flows_enqueue_sequence")
 	store.RegisterRestore("flows", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
@@ -59,6 +61,16 @@ UPDATE flows_runs AS r SET deadline_at_ms=r.started_at_ms+1000*(
 	store.RegisterDialect("flows", 5, store.Postgres, deadlineSchema+backfillDeadline("CAST(f.limits_json::json->>'maxRunDurationSec' AS BIGINT)", "least"))
 
 	store.Register("flows", 6, `ALTER TABLE flows_runs ADD COLUMN execution_json TEXT NOT NULL DEFAULT '';`)
+	// PostgreSQL: flows_run_steps_run is the same index as the UNIQUE (run_id, seq) constraint index; every write
+	// to the table kept both. PostgreSQL takes no index hints, so it goes,
+	// concurrently and after the server listens on a populated database.
+	store.RegisterPostgresIndexDrop("flows", 7, "flows_run_steps_run")
+	store.RegisterAfterVersion("flows", 8, "events", 1)
+	store.Register("flows", 8, `
+ALTER TABLE flows_event_dispositions ADD COLUMN recorded_at_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE flows_event_dispositions ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX `+eventDispositionIndex+` ON flows_event_dispositions(recorded_at_ms, id);
+`)
 }
 
 // Restore preserves each run's enqueue position. Resume issuing positions

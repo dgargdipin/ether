@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestTemplatesAreCompleteAndPreviewNonEmpty(t *testing.T) {
@@ -523,5 +524,67 @@ func TestDirectorPersonRulePreviewAndPublishedMembership(t *testing.T) {
 	want := []core.RatingKey{core.MovieKey(106), core.MovieKey(107), core.MovieKey(114)}
 	if !slices.Equal(keys(preview.Items), want) || !slices.Equal(keys(published.Items), want) {
 		t.Fatalf("director rule produced preview %v and published %v, want %v", keys(preview.Items), keys(published.Items), want)
+	}
+}
+
+func TestDraftPreviewReadsCreditsOnlyForPersonRules(t *testing.T) {
+	e := newEnv(t)
+	director := core.Person{TMDB: 31, Name: "Test Director"}
+	for _, f := range fixtures {
+		title := fixtureTitle(f, e.tmdb.now)
+		switch f.id {
+		case 106, 107, 114:
+			title.Directors = []core.Person{director}
+		case 101:
+			title.Cast = []core.Person{director}
+		default:
+			continue
+		}
+		if err := e.cat.UpsertTitle(t.Context(), title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	person := rl("person", "is", map[string]any{"id": 31, "role": "director"})
+	draft := spec("", "movie", catalogSource())
+	draft.LocalOnly = true
+	draft.Sort = "title"
+
+	preview := func(sp core.CollectionSpec, withCredits bool) *core.CollectionPreview {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(t.Context())
+		stats.TrackAllStatements()
+		p, err := e.svc.PreviewBuild(ctx, sp, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var credits int64
+		for _, stmt := range stats.Statements() {
+			if strings.Contains(stmt.SQL, "FROM catalog_credits c JOIN catalog_titles t") {
+				credits += stmt.Rows
+			}
+		}
+		if (credits > 0) != withCredits {
+			t.Fatalf("preview loaded %d credit rows, want credits=%v", credits, withCredits)
+		}
+		if len(p.Items) != 1 || len(p.BuildItems) != p.Total || len(p.BuildItems) == 0 || p.BuildItems[0].Key != p.Items[0].Key || p.MatchedTotal != p.Total {
+			t.Fatalf("preview lost count, first item or build comparison: %+v", p)
+		}
+		t.Logf("preview matched %d, loaded %d credit rows", p.Total, credits)
+		return p
+	}
+
+	all := preview(draft, false)
+	draft.Rules = []core.CollectionRule{person}
+	matches := preview(draft, true)
+	draft.Rules = nil
+	draft.Exclude = []core.CollectionRule{person}
+	others := preview(draft, true)
+	for _, item := range matches.BuildItems {
+		if slices.ContainsFunc(others.BuildItems, func(other core.Title) bool { return item.Key == other.Key }) {
+			t.Fatalf("person exclusion kept %s", item.Title)
+		}
+	}
+	if matches.Total != 3 || all.Total != matches.Total+others.Total {
+		t.Fatalf("draft counts: all=%d, with director=%d, without=%d", all.Total, matches.Total, others.Total)
 	}
 }

@@ -1,19 +1,13 @@
-import {
-  Button,
-  Checkbox,
-  Input,
-  Label,
-  PagedTable,
-  Spinner,
-  confirmDialog,
-} from "@braedonsaunders/appkit-ui";
+import { Button, Checkbox, Input, Label, Spinner, confirmDialog } from "@braedonsaunders/appkit-ui";
 import { Plus } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useId, useState, type FormEvent } from "react";
 import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
-import { DomainPage, type PageTab } from "../../components/layout";
+import { DomainPage } from "../../components/layout";
+import type { PageTab } from "../../components/PageHeader";
+import { PagedTable } from "../../components/PagedTable";
 import { loadViewers, viewerName } from "../../components/pickers";
 import { t } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
@@ -77,7 +71,7 @@ export function ViewerGroups({
       tabs={tabs}
       tabHref={tabHref}
       active="groups"
-      tabActions={
+      actions={
         <Button size="sm" disabled={!data || !!state.error} onClick={() => setEditing(newGroup)}>
           <Plus size={14} /> {t("New group")}
         </Button>
@@ -100,6 +94,7 @@ export function ViewerGroups({
             {
               key: "name",
               header: t("Name"),
+              mobileRole: "primary",
               sortValue: (group) => group.name.toLocaleLowerCase(),
               cell: (group) => (
                 <button
@@ -117,6 +112,7 @@ export function ViewerGroups({
             {
               key: "members",
               header: t("Members"),
+              mobileRole: "meta",
               sortValue: (group) => group.viewerIds.length,
               cell: (group) => {
                 const members = group.viewerIds
@@ -144,6 +140,7 @@ export function ViewerGroups({
             {
               key: "updated",
               header: t("Last changed"),
+              mobileRole: "meta",
               sortValue: (group) => group.updatedAt ?? null,
               cell: (group) => {
                 const changed = group.updatedAt ? new Date(group.updatedAt) : null;

@@ -35,6 +35,25 @@ CREATE TRIGGER collections_tab_revision_insert_delete AFTER INSERT OR DELETE ON 
 FOR EACH STATEMENT EXECUTE FUNCTION collections_bump_tab_revision();
 CREATE TRIGGER collections_tab_revision_update AFTER UPDATE OF `+columns+` ON collections_specs
 FOR EACH ROW WHEN (`+changed+`) EXECUTE FUNCTION collections_bump_tab_revision();`)
+	// A PostgreSQL statement trigger fires for a statement that changes no
+	// row too: every start's INSERT ... ON CONFLICT DO NOTHING of the
+	// built-in rows bumped the revision once each. Bump only when the
+	// statement inserted or deleted a row, as SQLite's row triggers do.
+	store.Register("collections", 36, `SELECT 1;`)
+	store.RegisterDialect("collections", 36, store.Postgres, `
+DROP TRIGGER collections_tab_revision_insert_delete ON collections_specs;
+CREATE FUNCTION collections_bump_tab_revision_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF EXISTS (SELECT 1 FROM changed_rows) THEN
+		`+bump+`
+	END IF;
+	RETURN NULL;
+END;
+$$;
+CREATE TRIGGER collections_tab_revision_insert AFTER INSERT ON collections_specs
+REFERENCING NEW TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION collections_bump_tab_revision_rows();
+CREATE TRIGGER collections_tab_revision_delete AFTER DELETE ON collections_specs
+REFERENCING OLD TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION collections_bump_tab_revision_rows();`)
 }
 
 func (s *Service) CollectionTabState(ctx context.Context) (core.CollectionTabOrder, string, error) {

@@ -108,6 +108,6 @@ func (m *Manager) ProbeLiveWithHeaders(ctx context.Context, input string, header
 		secrets = append(secrets, v)
 	}
 	r := redactingRunner{Runner: probeHeaderRunner{Runner: m.runner, headers: normalized}, input: input, secrets: secrets}
-	info, err := probeMode(ctx, r, m.hardware().ffprobe, input, true)
+	info, err := probeMode(ctx, r, m.currentHardware().ffprobe, input, true)
 	return info, r.liveProbeError(err)
 }

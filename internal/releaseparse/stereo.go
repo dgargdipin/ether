@@ -181,6 +181,19 @@ func AutoStereo(layout string, mode string, caps core.ClientCaps) bool {
 
 func IsStereo(layout string) bool { return layout != "" && layout != "2D" }
 
+// KindAutoSource permits an opted-in plugin item to use stereo on an unset
+// profile. Explicit modes and device restrictions retain their usual meaning.
+func KindAutoSource(layout string, allowStereo bool, policy core.KindStereoPolicy) bool {
+	if !IsStereo(layout) {
+		return !allowStereo || policy.Mode != core.ThreeDRequire
+	}
+	mode := policy.Mode
+	if allowStereo && mode == "" {
+		mode = core.ThreeDPrefer
+	}
+	return AutoStereo(layout, mode, policy.Client)
+}
+
 // StereoName recognizes layout metadata in a release or a file's basename.
 func StereoName(name string) string {
 	return stereoParsedName(path.Base(strings.ReplaceAll(name, "\\", "/")))

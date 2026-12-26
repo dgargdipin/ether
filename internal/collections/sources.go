@@ -727,7 +727,7 @@ func (s *Service) searchExact(ctx context.Context, r extRef) core.RatingKey {
 	return 0
 }
 
-// titlesFor returns catalogue titles for keys, from the index, the mirror,
+// titlesFor returns catalogue titles for keys, from the mirror,
 // or (for titles the mirror has never seen) an on-demand TMDB fetch.
 func (s *Service) titlesFor(ctx context.Context, keys []core.RatingKey) []core.Title {
 	var mu sync.Mutex

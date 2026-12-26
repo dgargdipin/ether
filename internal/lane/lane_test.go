@@ -57,6 +57,12 @@ func TestOfFromMarkers(t *testing.T) {
 		{"release check", core.WithReleaseHealthCheck(base), Ask, false, false},
 		{"look-only probe on a Play", core.WithBackgroundBudget(core.WithExplicitPlay(base), nopBudget), Background, false, false},
 		{"background analysis", core.WithBackgroundAnalysis(base), Background, false, false},
+		{"keep add", core.WithKeepAdd(base), Ask, false, false},
+		{"keep add, console purpose", core.WithKeepAdd(purpose(base, core.IndexerPurposeConsole)), Ask, false, false},
+		{"explicit Play with keep mark", core.WithExplicitPlay(core.WithKeepAdd(purpose(base, core.IndexerPurposeConsole))), Play, true, false},
+		{"keep add under a background check", core.WithBackgroundBudget(core.WithKeepAdd(base), nopBudget), Background, false, false},
+		{"kept background", core.WithKeptBackground(base), BackgroundKept, false, false},
+		{"kept background, explicit play", core.WithKeptBackground(core.WithExplicitPlay(base)), Play, true, false},
 		{"analysis of a next episode", core.WithBackgroundAnalysis(nextEp(base, panicking)), Background, false, false},
 	} {
 		r := Of(tc.ctx)

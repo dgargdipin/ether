@@ -74,8 +74,10 @@ func prerollStamp(clip frontend.PrerollClip) string {
 }
 
 // prerollMetadata renders a pre-roll as a trailer clip with its own
-// thumbnail; it has no parent.
-func (s *Server) prerollMetadata(e frontend.ExtraClip, clip frontend.PrerollClip, withMedia bool) model.Metadata {
+// thumbnail; it has no parent. With media it carries the analyzed
+// Media/Part/Stream description PMS gives a local file: Plex apps refuse an
+// item whose Part has no streams as one "the server hasn't analyzed" (#1691).
+func (s *Server) prerollMetadata(pr *Request, e frontend.ExtraClip, clip frontend.PrerollClip, withMedia bool) model.Metadata {
 	key := e.Key.String()
 	thumb := "/library/metadata/" + key + "/thumb/" + prerollStamp(clip)
 	md := model.Metadata{
@@ -94,7 +96,13 @@ func (s *Server) prerollMetadata(e frontend.ExtraClip, clip frontend.PrerollClip
 		syn := &frontend.Title{Key: e.Key, Type: frontend.TypeMovie, Title: e.Title, Runtime: e.Duration}
 		info := frontend.PrerollMediaInfo(clip)
 		file := displayPartFile(syn, "", frontend.ReleaseVariant{Info: info})
-		md.Media = []model.Media{buildFileMedia(syn, info, 1, file)}
+		media := buildFileMedia(syn, info, 1, file)
+		var viewer *frontend.User
+		if pr != nil {
+			viewer = pr.User
+		}
+		media.Part[0].Stream = s.issuedStreams(e.Key, playIdentityKey{}, media.ID, info, selection{subtitle: -1}, viewer, pr)
+		md.Media = []model.Media{media}
 	}
 	return md
 }
@@ -129,7 +137,7 @@ func (s *Server) prerollPart(w http.ResponseWriter, r *http.Request, key fronten
 		writeHTTPError(w, http.StatusForbidden)
 		return
 	}
-	f, err := os.Open(clip.Path)
+	f, err := frontend.KeepOpen(os.Open(clip.Path))
 	if err != nil {
 		writeHTTPError(w, http.StatusNotFound)
 		return
@@ -140,7 +148,9 @@ func (s *Server) prerollPart(w http.ResponseWriter, r *http.Request, key fronten
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
-	s.prewarmFeature(ctx, pr, s.featureForExtra(pr, e), s.clientCaps(pr))
+	feature := s.featureForExtra(pr, e)
+	s.rememberPlayingExtra(pr, feature, e.Key)
+	s.prewarmFeature(ctx, pr, feature, s.clientCaps(pr))
 	w = rangefile.OnMediaBytes(w, r, func() { s.prerollStarted(ctx, pr, e) })
 	w.Header().Set("Content-Type", "video/mp4")
 	rangefile.Serve(w, r, "", filepath.Base(clip.Path), st.Size(), st.ModTime(), f)
@@ -207,7 +217,7 @@ func (s *Server) prerollThumb(w http.ResponseWriter, r *http.Request, key fronte
 		writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
 		return true
 	}
-	f, err := os.Open(path)
+	f, err := frontend.KeepOpen(os.Open(path))
 	if err != nil {
 		writeHTTPError(w, http.StatusNotFound)
 		return true

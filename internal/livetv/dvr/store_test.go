@@ -85,6 +85,15 @@ func TestStoreRulesAndPlanner(t *testing.T) {
 	if err != nil || len(left) != 1 || left[0].ID != running.ID {
 		t.Fatalf("after delete = %+v, %v", left, err)
 	}
+	if owner, err := st.RemovedOwner(ctx, "rule", rule.ID); err != nil || owner != rule.UserID {
+		t.Fatalf("removed rule owner = %d, %v", owner, err)
+	}
+	if owner, err := st.RemovedOwner(ctx, "job", jobs[0].ID); err != nil || owner != jobs[0].UserID {
+		t.Fatalf("removed job owner = %d, %v", owner, err)
+	}
+	if _, err := st.RemovedOwner(ctx, "job", running.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("active job was marked removed: %v", err)
+	}
 }
 
 func TestStoreScheduleOnceAndGuideErrors(t *testing.T) {
@@ -284,5 +293,68 @@ func TestRecordingsPageAndTotals(t *testing.T) {
 	one, err := st.Totals(ctx, 1)
 	if err != nil || one != (RecordingTotals{Count: 4, Bytes: 140}) {
 		t.Fatalf("user totals = %+v, %v", one, err)
+	}
+}
+
+type movingGuide struct{ programmes []Programme }
+
+func (g movingGuide) DVRGuide(context.Context, int64, time.Time, time.Time) ([]Programme, error) {
+	return g.programmes, nil
+}
+func (movingGuide) PlanMoves(string) bool             { return true }
+func (movingGuide) MovedProgrammeID(id string) string { return id }
+
+// A one-off whose title left an own channel comes back with it, but not when the
+// viewer asked for the same title since, whatever became of that.
+func TestOneOffReturnsUnlessWishedForAgain(t *testing.T) {
+	for _, second := range []JobStatus{"", JobScheduled, JobCompleted, JobCancelled} {
+		t.Run("then "+string(second), func(t *testing.T) {
+			now := t0
+			s := NewStore(store.OpenTest(t), func() time.Time { return now })
+			film, other := airing("a", "Film", 5*time.Hour, 2*time.Hour), airing("a", "Other", 5*time.Hour, 2*time.Hour)
+			first, err := s.ScheduleOnce(t.Context(), 1, film, 0, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := func(guide ...Programme) {
+				t.Helper()
+				if err := (&Planner{Store: s, Guide: movingGuide{guide}, Location: time.UTC, Now: func() time.Time { return now }}).RunViewer(t.Context(), 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			status := func(id string) JobStatus {
+				t.Helper()
+				job, err := s.Job(t.Context(), id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return job.Status
+			}
+			run(other)
+			if got := status(first.ID); got != JobSkipped {
+				t.Fatalf("its place has another film, and it is %s", got)
+			}
+			now = now.Add(20 * time.Hour)
+			if second != "" {
+				again, err := s.ScheduleOnce(t.Context(), 1, airing("a", "Film", 40*time.Hour, 2*time.Hour), 0, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				again.Status = second
+				if err := s.UpdateJob(t.Context(), &again); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now = now.Add(5 * 24 * time.Hour)
+			back := airing("a", "Film", 7*24*time.Hour, 2*time.Hour)
+			run(back)
+			want := JobSkipped
+			if second == "" {
+				want = JobScheduled
+			}
+			if got := status(first.ID); got != want {
+				t.Errorf("it is %s, want %s", got, want)
+			}
+		})
 	}
 }

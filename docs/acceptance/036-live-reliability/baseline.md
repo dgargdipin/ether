@@ -15,7 +15,7 @@ go run ./cmd/transcodechaos -live full -live-parallel 4 \
   -report baseline.json -live-markdown baseline.md
 ```
 
-Run it outside any sandbox on macOS, or AVPlayer fails every item with -9405. The quick subset is `-live quick -live-parallel 6`; its result is `baseline-quick.{json,md}`. To compare a later run with this baseline, add `-live-baseline docs/acceptance/036-live-reliability/baseline.json`.
+Run it outside any sandbox on macOS, or AVPlayer fails every item with -9405. The quick subset is `-live quick -live-parallel 6`. To compare a later run with this baseline, add `-live-baseline docs/acceptance/036-live-reliability/baseline.json`.
 
 ## Judge corrections since this baseline
 

@@ -10,7 +10,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-type forwardedPolicy struct{ denyWAN, denyTitle bool }
+type forwardedPolicy struct {
+	testListingDefaults
+	denyWAN, denyTitle bool
+}
 
 func (forwardedPolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized

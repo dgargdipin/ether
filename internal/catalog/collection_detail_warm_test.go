@@ -21,7 +21,8 @@ func openCollectionLibraryCatalogDB(t *testing.T) *sql.DB {
 	t.Helper()
 	db := store.OpenTest(t)
 	for _, query := range []string{
-		`CREATE TABLE collections_specs (id BIGINT PRIMARY KEY, spec_json TEXT NOT NULL, owner_user_id BIGINT NOT NULL DEFAULT 0, builtin INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE collections_specs (id BIGINT PRIMARY KEY, spec_json TEXT NOT NULL, owner_user_id BIGINT NOT NULL DEFAULT 0, builtin INTEGER NOT NULL DEFAULT 0,
+			last_built_at BIGINT NOT NULL DEFAULT 0)`,
 		`CREATE TABLE collections_members (spec_id BIGINT NOT NULL, pos INTEGER NOT NULL, key BIGINT NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`,
 		`INSERT INTO schema_migrations(component,version) VALUES('collections',3)`,
 	} {
@@ -132,7 +133,7 @@ func TestPlexShareLabelsMatchOwnerCollectionMembership(t *testing.T) {
 		if err != nil || (len(page.Items) == 1) != want {
 			t.Fatalf("viewer %d browse: %+v, %v, want visible=%t", u.ID, page, err, want)
 		}
-		if got := policy.PolicyAllowed(u, &title); got != want {
+		if got := policy.PolicyAllowedContext(t.Context(), u, &title); got != want {
 			t.Fatalf("viewer %d title policy=%t, want %t", u.ID, got, want)
 		}
 	}

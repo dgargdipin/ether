@@ -226,7 +226,7 @@ export function createOnAirMock(
         return {
           body: {
             channel: { name: channel?.name || "Your TV" },
-            viewer: { name: q.get("viewer") === "2" ? "Alex" : "Braedon" },
+            viewer: { name: q.get("viewer") === "2" ? "Alex" : "Morgan" },
             now: { title: guide[0]?.item.title || "Severance" },
             next: {
               title: guide[1]?.item.title || "Arrival",

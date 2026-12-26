@@ -144,7 +144,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 	if header := strings.TrimSpace(r.Header.Get("Idempotency-Key")); header != "" {
 		req.IdempotencyKey = header
 	}
-	if req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 || len(req.VersionID) > 512 {
+	if req.IdempotencyKey == "" || len(req.IdempotencyKey) > 256 || len(req.VersionID) > frontend.MaxVersionHandleLength {
 		refuse(http.StatusBadRequest, "request", "invalid_request", 0)
 		return
 	}

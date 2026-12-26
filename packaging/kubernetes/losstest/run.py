@@ -94,10 +94,24 @@ def recovery_seconds(player, kill):
         return None
 
 
+def retry_barrier_file_operation(operation):
+    delay_ms = 1
+    while True:
+        try:
+            return operation()
+        except OSError as exc:
+            # Windows may still have the renamed file open with delete access.
+            if getattr(exc, 'winerror', None) not in (5, 32) or delay_ms > 256:
+                raise
+            time.sleep(delay_ms / 1000)
+            delay_ms *= 2
+
+
 def boundary_ready(path, session, index, segments):
-    if not path.exists():
+    try:
+        ready = json.loads(retry_barrier_file_operation(path.read_text))
+    except FileNotFoundError:
         return None
-    ready = json.loads(path.read_text())
     if (ready.get('session') != session or ready.get('index') != index
             or ready.get('lastReceivedIndex') != index-1
             or not isinstance(ready.get('playlistSHA256'), str)
@@ -137,7 +151,7 @@ def release_boundary(directory, ready, target, proof):
                    faultVerified=True, releasedAt=stamp())
     temp = directory/'release.tmp'
     temp.write_text(json.dumps(release)+'\n')
-    temp.rename(directory/'release.json')
+    retry_barrier_file_operation(lambda: temp.replace(directory/'release.json'))
     return release
 
 
@@ -279,7 +293,7 @@ def run(c, out):
                 boundary_path = barrier_dir/'ready.json'
                 # Observe the marker first, then the events it follows. This also
                 # observes a MediaBrowser's admitted session before binding it.
-                boundary_visible = phase == 'boundary' and boundary_path.exists()
+                boundary_visible = phase == 'boundary' and retry_barrier_file_operation(boundary_path.exists)
                 if boundary_visible:
                     rows = read_events(events)
                 server_sessions = [r['session'] for r in rows if r.get('kind') == 'session']

@@ -12,17 +12,17 @@ import (
 const (
 	confirmedDelivery = "(pictured=1 OR bytes>0)"
 	advancedPlayback  = "(watched_ms>0 OR completed=1)"
-	failedStart       = "(start_failed=1 AND pictured=0)"
+	adapterDelivery   = "(substr(client_protocol,1,7)='plugin:' AND bytes>0)"
+	failedStart       = "(start_failed=1 AND pictured=0 AND NOT " + adapterDelivery + ")"
 	summaryPlayFilter = "(attempt_ms IS NULL AND NOT " + failedStart + " AND (" + confirmedDelivery + " OR " + advancedPlayback + "))"
 
 	// Experience treats a measured request that ended without a picture as
 	// a failed start even when the client supplied no explicit refusal.
-	experienceFailedStart = "(" + failedStart + " OR (ended<>0 AND measured=1 AND played=1 AND pictured=0))"
+	experienceFailedStart = "(" + failedStart + " OR (ended<>0 AND measured=1 AND played=1 AND pictured=0 AND NOT " + adapterDelivery + "))"
 
-	// A measured, ended title with a picture but no progress still shows
-	// the existing History stall indicator. Archive clients can deliver
-	// successfully without reporting a timeline.
-	historyFailedStart = "(" + failedStart + " OR (ended<>0 AND played=1 AND channel_id='' AND origin<>'Catch-up' AND watched_ms=0 AND completed=0))"
+	// An unpictured attempt can fail without a reported reason. Once a
+	// picture appeared, History requires a recorded failure or stall.
+	historyFailedStart = "((start_failed=1 OR (pictured=0 AND ended<>0 AND played=1 AND channel_id='' AND origin<>'Catch-up' AND watched_ms=0 AND completed=0)) AND NOT " + adapterDelivery + ")"
 )
 
 // Match the audio-specific copy rule first. Legacy copy rows have no
@@ -74,7 +74,7 @@ func playbackCauseRank(reason string) int {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "":
 		return 0
-	case strings.ToLower(core.AppStoppedWaiting), "session stopped", "playback stopped", "context canceled":
+	case strings.ToLower(core.AppStoppedWaiting), "session stopped", "playback stopped", "context canceled", "playback failed", "playback failed; see server logs":
 		return 1
 	default:
 		return 2

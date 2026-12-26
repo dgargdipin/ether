@@ -48,7 +48,7 @@ func mergeRefreshedProfile(saved core.QualityProfile, guide core.QualityProfile)
 	next.MinCustomFormatScore = guide.MinCustomFormatScore
 	next.MinHeight, next.MaxHeight = guide.MinHeight, guide.MaxHeight
 	next.AllowHDR, next.AllowDolbyVision = guide.AllowHDR, guide.AllowDolbyVision
-	next.ConfiguredMaxHeight, next.CeilingSource, next.SelectionKey = 0, "", ""
+	next.ConfiguredMinHeight, next.ConfiguredMaxHeight, next.CeilingSource, next.SelectionKey = 0, 0, "", ""
 
 	localScore := func(id string) bool {
 		return strings.HasPrefix(id, core.BuiltinFormatPrefix) || strings.HasPrefix(id, core.RuleFormatPrefix)

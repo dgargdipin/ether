@@ -54,7 +54,7 @@ func TestLibrariesConsoleCRUDAndFilterBrowse(t *testing.T) {
 		t.Fatalf("list %d %s", w.Code, w.Body)
 	}
 
-	// Create a console-only filter library (spec §15.3).
+	// New filter libraries are published to fitting apps by default when present is omitted.
 	w = call("POST", "/", `{"name":"Dramas","mediaType":"movie","rules":[{"action":"show","mediaType":"movie","match":"all","rules":[{"field":"genre","op":"in","value":["Drama"]}]}],"visibilityDefault":"hide"}`)
 	if w.Code != 201 {
 		t.Fatalf("create %d %s", w.Code, w.Body)
@@ -63,8 +63,9 @@ func TestLibrariesConsoleCRUDAndFilterBrowse(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &lib); err != nil {
 		t.Fatal(err)
 	}
-	if lib.Source != core.LibraryCatalog || lib.Present.Vela != nil || lib.Present.Plex != nil || lib.Present.MediaBrowser != nil {
-		t.Fatalf("new filter library must be console-only: %+v", lib.Present)
+	if lib.Source != core.LibraryCatalog || lib.Present.Vela == nil || lib.Present.Plex == nil || lib.Present.MediaBrowser == nil ||
+		lib.Present.Stremio == nil || lib.Present.Xtream == nil || lib.Present.Silo == nil {
+		t.Fatalf("new filter library must default to all fitting apps: %+v", lib.Present)
 	}
 	id := strconv.FormatInt(int64(lib.ID), 10)
 
@@ -160,8 +161,9 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 	if lib.Source != core.LibraryCollection || lib.CollectionID != 31 || lib.MediaType != core.TypeMovie {
 		t.Fatalf("created library = %+v", lib)
 	}
-	if lib.Present.Vela != nil || lib.Present.Plex != nil || lib.Present.MediaBrowser != nil {
-		t.Fatalf("new collection library must be console-only: %+v", lib.Present)
+	if lib.Present.Vela == nil || lib.Present.Plex == nil || lib.Present.MediaBrowser == nil ||
+		lib.Present.Stremio == nil || lib.Present.Xtream == nil || lib.Present.Silo == nil {
+		t.Fatalf("new collection library must default to all fitting apps: %+v", lib.Present)
 	}
 	id := strconv.FormatInt(int64(lib.ID), 10)
 	w = call("POST", "/"+id+"/items", "")
@@ -1029,4 +1031,233 @@ func withoutDVRViews(views []frontend.View) []frontend.View {
 		}
 	}
 	return out
+}
+
+func TestLibrariesConsoleDefaultsMixedAndArrGuard(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := context.Background()
+	c := &librariesConsole{app: a}
+	h := c.handler()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var r *http.Request
+		if body != "" {
+			r = httptest.NewRequest(method, path, strings.NewReader(body))
+		} else {
+			r = httptest.NewRequest(method, path, nil)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// 1. Folder library with omitted present defaults to Vela, Plex, and Jellyfin/Emby.
+	folderDir := t.TempDir()
+	w := call("POST", "/", fmt.Sprintf(`{"name":"Media Disk","mediaType":"","folderPaths":[%q]}`, folderDir))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create folder library = %d %s", w.Code, w.Body)
+	}
+	var folderDTO libraryDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &folderDTO); err != nil {
+		t.Fatal(err)
+	}
+	if folderDTO.MediaType != "" {
+		t.Fatalf("folder library mediaType = %q, want empty (mixed)", folderDTO.MediaType)
+	}
+	if folderDTO.Present.Vela == nil || folderDTO.Present.Plex == nil || folderDTO.Present.MediaBrowser == nil {
+		t.Fatalf("new folder library must default to Vela/Plex/MediaBrowser: %+v", folderDTO.Present)
+	}
+
+	// Explicit empty present object remains console-only.
+	w = call("POST", "/", `{"name":"Console Only","mediaType":"movie","present":{}}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create console-only = %d %s", w.Code, w.Body)
+	}
+	var consoleDTO libraryDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &consoleDTO); err != nil {
+		t.Fatal(err)
+	}
+	if consoleDTO.Present.Vela != nil || consoleDTO.Present.Plex != nil || consoleDTO.Present.MediaBrowser != nil {
+		t.Fatalf("explicit empty present must stay console-only: %+v", consoleDTO.Present)
+	}
+
+	// 2. Mixed movie+TV catalogue libraries work via mediaType "" or "mixed".
+	for _, rawType := range []string{"", "mixed"} {
+		w = call("POST", "/", fmt.Sprintf(`{"name":"All Video %s","mediaType":%q,"sources":["tmdb-movies","tmdb-tv"]}`, rawType, rawType))
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create mixed (%q) = %d %s", rawType, w.Code, w.Body)
+		}
+		var mixedDTO libraryDTO
+		if err := json.Unmarshal(w.Body.Bytes(), &mixedDTO); err != nil {
+			t.Fatal(err)
+		}
+		if mixedDTO.MediaType != "" || mixedDTO.Present.Vela == nil || mixedDTO.Present.Plex == nil || mixedDTO.Present.MediaBrowser == nil {
+			t.Fatalf("mixed (%q) dto = %+v", rawType, mixedDTO)
+		}
+	}
+	if _, err := a.libraries.CreateWithSources(ctx, "Bad Kind", "bogus", nil, "show", core.Presentations{}, nil); err == nil ||
+		!strings.Contains(err.Error(), "movie, show, home-video, or empty for mixed") {
+		t.Fatalf("invalid mediaType error = %v, want updated kinds list", err)
+	}
+
+	// 3. Arr PATCH guard rejects replacing an Arr source or adding one to another library.
+	arrLib, err := a.libraries.CreateWithSources(ctx, "Radarr Movies", core.TypeMovie, nil, "show",
+		libraries.DefaultCataloguePresentations(core.TypeMovie), nil,
+		libraries.WithCatalogueSources([]string{"arr:1"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrPath := "/" + strconv.FormatInt(int64(arrLib.ID), 10)
+	w = call("PATCH", arrPath, `{"sources":["tmdb-movies"]}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "This library keeps its original integration source") {
+		t.Fatalf("patch arr library sources = %d %s, want 400 Arr guard", w.Code, w.Body)
+	}
+	consolePath := "/" + strconv.FormatInt(int64(consoleDTO.ID), 10)
+	w = call("PATCH", consolePath, `{"sources":["arr:1"]}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "This library keeps its original integration source") {
+		t.Fatalf("patch adding arr source = %d %s, want 400 Arr guard", w.Code, w.Body)
+	}
+}
+
+func TestLibrariesConsoleManualPicksAreScoped(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	movie := core.Title{
+		Key: core.MovieKey(701), Title: "Picked movie", Type: core.TypeMovie,
+		Released:     time.Date(2004, 1, 1, 0, 0, 0, 0, time.UTC),
+		HomeReleased: time.Date(2004, 6, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if err := a.catalog.UpsertTitle(ctx, movie, true); err != nil {
+		t.Fatal(err)
+	}
+	c := &librariesConsole{app: a}
+	makeLibrary := func(name string) core.Library {
+		t.Helper()
+		lib, err := a.libraries.Create(ctx, name, core.TypeMovie, nil, "", core.Presentations{}, libraries.WithCatalogueSources([]string{"manual"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lib
+	}
+	picked, other := makeLibrary("Picked"), makeLibrary("Other")
+	read := func(lib core.Library) []core.Title {
+		t.Helper()
+		page, err := c.browseTitles(ctx, lib, core.Filter{}, core.BrowseQuery{Limit: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page.Items
+	}
+	if items := read(picked); len(items) != 0 {
+		t.Fatalf("new manual library contains %v", items)
+	}
+	path := "/" + strconv.FormatInt(int64(picked.ID), 10) + "/titles/" + movie.Key.String()
+	for range 2 {
+		w := httptest.NewRecorder()
+		c.handler().ServeHTTP(w, httptest.NewRequest(http.MethodPut, path, nil))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("add: %d %s", w.Code, w.Body)
+		}
+	}
+	if items := read(picked); len(items) != 1 || items[0].Key != movie.Key {
+		t.Fatalf("picked library contains %v", items)
+	}
+	if items := read(other); len(items) != 0 {
+		t.Fatalf("other manual library contains %v", items)
+	}
+}
+
+func TestLibrariesConsolePickableAndCollectionPicks(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	movie := core.Title{
+		Key: core.MovieKey(702), Title: "Curated Pick", Type: core.TypeMovie,
+		IDs:          core.IDs{TMDB: 702},
+		Released:     time.Date(2012, 1, 1, 0, 0, 0, 0, time.UTC),
+		HomeReleased: time.Date(2012, 6, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if err := a.catalog.UpsertTitle(ctx, movie, true); err != nil {
+		t.Fatal(err)
+	}
+	manualLib, err := a.libraries.Create(ctx, "Manual Picks", core.TypeMovie, nil, "", core.Presentations{}, libraries.WithCatalogueSources([]string{"manual"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := a.collections.CreateSpec(ctx, core.CollectionSpec{
+		Name: "Weekend Picks", MediaType: "movie",
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{movie.Key.String()}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := (&librariesConsole{app: a}).handler()
+	created := httptest.NewRecorder()
+	h.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"Weekend Library","collectionId":`+spec.ID+`,"mediaType":"movie"}`)))
+	var collLib libraryDTO
+	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &collLib) != nil {
+		t.Fatalf("create collection library: %d %s", created.Code, created.Body)
+	}
+
+	pickable := httptest.NewRecorder()
+	h.ServeHTTP(pickable, httptest.NewRequest(http.MethodGet, "/pickable", nil))
+	var choices []struct {
+		ID        core.LibraryID `json:"id"`
+		Name      string         `json:"name"`
+		MediaType core.MediaType `json:"mediaType"`
+	}
+	if pickable.Code != http.StatusOK || json.Unmarshal(pickable.Body.Bytes(), &choices) != nil {
+		t.Fatalf("pickable: %d %s", pickable.Code, pickable.Body)
+	}
+	var gotIDs []core.LibraryID
+	for _, ch := range choices {
+		gotIDs = append(gotIDs, ch.ID)
+	}
+	if len(gotIDs) != 2 || gotIDs[0] != manualLib.ID || gotIDs[1] != collLib.ID {
+		t.Fatalf("pickable choices = %+v, want manual (%d) and collection (%d)", choices, manualLib.ID, collLib.ID)
+	}
+
+	addReq := httptest.NewRequest(http.MethodPut, "/"+strconv.FormatInt(int64(collLib.ID), 10)+"/titles/"+movie.Key.String(), nil)
+	addRec := httptest.NewRecorder()
+	h.ServeHTTP(addRec, addReq)
+	if addRec.Code != http.StatusNoContent {
+		t.Fatalf("add to collection library: %d %s", addRec.Code, addRec.Body)
+	}
+	// Membership check and pickable ?title= report the added title.
+	memReq := httptest.NewRequest(http.MethodPost, "/"+strconv.FormatInt(int64(collLib.ID), 10)+"/titles/membership", strings.NewReader(`{"keys":["`+movie.Key.String()+`"]}`))
+	memRec := httptest.NewRecorder()
+	h.ServeHTTP(memRec, memReq)
+	var mem map[string]bool
+	if memRec.Code != http.StatusOK || json.Unmarshal(memRec.Body.Bytes(), &mem) != nil || !mem[movie.Key.String()] {
+		t.Fatalf("membership after add: %d %s", memRec.Code, memRec.Body)
+	}
+	pickWithTitle := httptest.NewRecorder()
+	h.ServeHTTP(pickWithTitle, httptest.NewRequest(http.MethodGet, "/pickable?title="+movie.Key.String(), nil))
+	var withTitle []struct {
+		ID       core.LibraryID `json:"id"`
+		Included bool           `json:"included"`
+	}
+	if pickWithTitle.Code != http.StatusOK || json.Unmarshal(pickWithTitle.Body.Bytes(), &withTitle) != nil {
+		t.Fatalf("pickable?title: %d %s", pickWithTitle.Code, pickWithTitle.Body)
+	}
+	if len(withTitle) != 2 || withTitle[0].Included || !withTitle[1].Included {
+		t.Fatalf("pickable?title = %+v, want manual=false collection=true", withTitle)
+	}
+	// Removing the title clears membership.
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, httptest.NewRequest(http.MethodDelete, "/"+strconv.FormatInt(int64(collLib.ID), 10)+"/titles/"+movie.Key.String(), nil))
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("remove from collection library: %d %s", delRec.Code, delRec.Body)
+	}
+	memRec2 := httptest.NewRecorder()
+	h.ServeHTTP(memRec2, httptest.NewRequest(http.MethodPost, "/"+strconv.FormatInt(int64(collLib.ID), 10)+"/titles/membership", strings.NewReader(`{"keys":["`+movie.Key.String()+`"]}`)))
+	var mem2 map[string]bool
+	if memRec2.Code != http.StatusOK || json.Unmarshal(memRec2.Body.Bytes(), &mem2) != nil || mem2[movie.Key.String()] {
+		t.Fatalf("membership after remove: %d %s", memRec2.Code, memRec2.Body)
+	}
+	// Wrong media type is rejected with 400.
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, httptest.NewRequest(http.MethodPut, "/"+strconv.FormatInt(int64(collLib.ID), 10)+"/titles/"+core.ShowKey(99).String(), nil))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong type status = %d, want 400", badRec.Code)
+	}
 }

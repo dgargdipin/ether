@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/trackmatch"
@@ -34,7 +35,8 @@ type Rules struct {
 	Loudness           bool            `json:"loudness"`
 	NightMode          bool            `json:"nightMode"`
 	DialogueBoost      bool            `json:"dialogueBoost"`
-	MaxBitrateKbps     int             `json:"maxBitrateKbps,omitempty"` // 0 means no viewer preference
+	PlexBoostDialog    string          `json:"plexBoostDialog,omitempty"` // dialogue, night, both; empty inherits
+	MaxBitrateKbps     int             `json:"maxBitrateKbps,omitempty"`  // 0 means no viewer preference
 	MaxHeight          int             `json:"maxHeight,omitempty"`
 	PreferredQuality   string          `json:"preferredQuality,omitempty"`
 }
@@ -56,6 +58,8 @@ type Options struct {
 	// viewer's rules, with empty lists when the rules are deleted. User 0 is
 	// the shared default and is not an account row.
 	SyncLanguages func(ctx context.Context, user int64, audio, subtitles []string) error
+	// SharedRulesCommitted refreshes account readers after a user-zero write.
+	SharedRulesCommitted func(context.Context) error
 	// ServerLanguage is the catalog metadata language (config catalog.language,
 	// for example en-US). It is not the console locale.
 	ServerLanguage func() string
@@ -93,6 +97,10 @@ type Service struct {
 	rulesCache       map[rulesCacheKey]cachedRules
 	rulesGeneration  uint64
 	viewerGeneration uint64
+
+	choiceMu         sync.Mutex
+	choiceGeneration uint64
+	choices          *lru.Cache[string, storedValue]
 }
 
 type cachedRules struct {
@@ -131,14 +139,14 @@ func cloneRules(r Rules) Rules {
 }
 
 func New(db *sql.DB, opts ...Options) *Service {
-	s := &Service{db: db}
+	s := &Service{db: db, choices: lru.New(lru.Options[string, storedValue]{MaxEntries: 8192})}
 	if len(opts) > 0 {
 		s.options = opts[0]
 	}
 	return s
 }
 func Default() Rules {
-	return Rules{AudioLanguages: []string{}, SubtitleLanguages: []string{}, SubtitleMode: "off", SubtitleStyle: "normal"}
+	return Rules{AudioLanguages: []string{}, SubtitleLanguages: []string{}, SubtitleMode: "off", SubtitleStyle: "normal", PlexBoostDialog: "dialogue"}
 }
 
 // canonicalizeLanguages folds the viewer's stored audio and subtitle language
@@ -151,6 +159,11 @@ func (r *Rules) canonicalizeLanguages() {
 }
 
 func (r Rules) Validate() error {
+	switch r.PlexBoostDialog {
+	case "", "dialogue", "night", "both":
+	default:
+		return errors.New("invalid Plex Boost Dialog setting")
+	}
 	if r.MaxBitrateKbps < 0 || r.MaxHeight < 0 {
 		return errors.New("invalid bitrate preference")
 	}
@@ -184,6 +197,51 @@ func (s *Service) PutRules(ctx context.Context, user int64, r Rules) error {
 	if user < 0 {
 		return errors.New("invalid user")
 	}
+	if err := writeRules(ctx, s.db, user, &r); err != nil {
+		return err
+	}
+	s.forgetRules()
+	return s.syncLanguages(ctx, user, r)
+}
+
+// InitialRules fills omitted subtitle settings and validates a new viewer's rules.
+func InitialRules(r Rules) (Rules, error) {
+	defaults := Default()
+	if r.SubtitleMode == "" {
+		r.SubtitleMode = defaults.SubtitleMode
+	}
+	if r.SubtitleStyle == "" {
+		r.SubtitleStyle = defaults.SubtitleStyle
+	}
+	r.canonicalizeLanguages()
+	return r, r.Validate()
+}
+
+// WriteInitialRules persists rules and their language mirror before membership
+// is published. The subsequent membership refresh invalidates cached defaults.
+func WriteInitialRules(ctx context.Context, tx *sql.Tx, user int64, r Rules) error {
+	r, err := InitialRules(r)
+	if err != nil {
+		return err
+	}
+	if err := writeRules(ctx, tx, user, &r); err != nil {
+		return err
+	}
+	mirror := func(languages []string) string {
+		values := make([]string, len(languages))
+		for i, language := range languages {
+			values[i] = strings.ToLower(language)
+		}
+		data, _ := json.Marshal(values)
+		return string(data)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, inherits_languages=0 WHERE id=?`, mirror(r.AudioLanguages), mirror(r.SubtitleLanguages), user)
+	return err
+}
+
+func writeRules(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, user int64, r *Rules) error {
 	r.canonicalizeLanguages()
 	if err := r.Validate(); err != nil {
 		return err
@@ -192,12 +250,8 @@ func (s *Service) PutRules(ctx context.Context, user int64, r Rules) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO trackprefs_rules(user_id,rules) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET rules=excluded.rules`, user, string(b))
-	if err != nil {
-		return err
-	}
-	s.forgetRules()
-	return s.syncLanguages(ctx, user, r)
+	_, err = db.ExecContext(ctx, `INSERT INTO trackprefs_rules(user_id,rules) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET rules=excluded.rules`, user, string(b))
+	return err
 }
 
 // HasViewerRules reports whether this viewer stored their own rules. GetRules
@@ -208,7 +262,7 @@ func (s *Service) HasViewerRules(ctx context.Context, user int64) (bool, error) 
 		return false, nil
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM trackprefs_rules WHERE user_id=?`, user).Scan(&n)
+	err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT COUNT(*) FROM trackprefs_rules WHERE user_id=?`, []any{user}, &n)
 	return n > 0, err
 }
 
@@ -218,21 +272,47 @@ type storedValue struct {
 	found bool
 }
 
+type viewerRulesSnapshotKey struct{}
+
+// WithStoredViewerRules attaches rows from a single managed-viewer read.
+// Normal rule layering still applies, including absent viewer overrides.
+func WithStoredViewerRules(ctx context.Context, rows map[int64]sql.NullString) context.Context {
+	return context.WithValue(ctx, viewerRulesSnapshotKey{}, rows)
+}
+
 func (s *Service) storedRules(ctx context.Context, generation uint64, user int64) (Rules, bool, error) {
-	row, err := reqmemo.Do(ctx, s.rulesMemoKey("stored", generation, user), func() (storedValue, error) {
-		var v storedValue
-		err := s.db.QueryRowContext(ctx, `SELECT rules FROM trackprefs_rules WHERE user_id=?`, user).Scan(&v.raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return v, nil
-		}
-		v.found = err == nil
-		return v, err
-	})
-	if err != nil || !row.found {
+	read := func() (storedValue, error) {
+		return reqmemo.Snapshot(ctx, s.rulesMemoKey("stored", generation, user), func() (storedValue, error) {
+			var v storedValue
+			err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT rules FROM trackprefs_rules WHERE user_id=?`, []any{user}, &v.raw)
+			if errors.Is(err, sql.ErrNoRows) {
+				return v, nil
+			}
+			v.found = err == nil
+			return v, err
+		})
+	}
+	var row storedValue
+	var err error
+	snapshot, _ := ctx.Value(viewerRulesSnapshotKey{}).(map[int64]sql.NullString)
+	if raw, ok := snapshot[user]; ok {
+		row = storedValue{raw: raw.String, found: raw.Valid}
+	} else {
+		row, err = read()
+	}
+	if err != nil {
 		return Default(), false, err
 	}
+	return decodeStoredRules(row)
+}
+
+func decodeStoredRules(row storedValue) (Rules, bool, error) {
+	if !row.found {
+		return Default(), false, nil
+	}
 	r := Default()
-	if err = json.Unmarshal([]byte(row.raw), &r); err != nil {
+	r.PlexBoostDialog = "" // Rows written before this setting inherit it.
+	if err := json.Unmarshal([]byte(row.raw), &r); err != nil {
 		return r, false, err
 	}
 	if r.AudioLanguages == nil {
@@ -251,9 +331,80 @@ func (s *Service) GetRules(ctx context.Context, user int64) (Rules, error) {
 	return s.getRules(ctx, generation, user)
 }
 
+// GetRulesMany reads a directory's viewer and household rules together.
+func (s *Service) GetRulesMany(ctx context.Context, users []int64) (map[int64]Rules, error) {
+	out := make(map[int64]Rules, len(users))
+	if len(users) == 0 {
+		return out, nil
+	}
+	targets := append([]int64{0}, users...)
+	encoded, _ := json.Marshal(targets)
+	ids := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		ids = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db),
+		`SELECT user_id, rules FROM trackprefs_rules WHERE user_id IN (`+ids+`)`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stored := make(map[int64]storedValue)
+	for rows.Next() {
+		var user int64
+		var raw string
+		if err := rows.Scan(&user, &raw); err != nil {
+			return nil, err
+		}
+		stored[user] = storedValue{raw: raw, found: true}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	shared, hasShared, sharedErr := decodeStoredRules(stored[0])
+	for _, user := range users {
+		r := s.fillAccountLayer(ctx, user, Default())
+		if user > 0 {
+			if sharedErr != nil {
+				continue
+			}
+			if hasShared {
+				r = overlayRules(r, shared)
+			}
+			r = s.overlayViewerAudio(ctx, user, r)
+		}
+		own, ok, err := decodeStoredRules(stored[user])
+		if err != nil {
+			continue
+		}
+		if ok {
+			r = overlayRules(r, own)
+		}
+		out[user] = r
+	}
+	return out, nil
+}
+
 // getRules layers the viewer's own rules over the inherited ones, reading
 // every stored layer at one rules generation.
 func (s *Service) getRules(ctx context.Context, generation uint64, user int64) (Rules, error) {
+	if reqmemo.PageSnapshot(ctx) {
+		type ruleRead struct {
+			rules Rules
+			err   error
+		}
+		read, _ := reqmemo.Do(ctx, s.rulesMemoKey("merged", generation, user), func() (ruleRead, error) {
+			rules, err := s.loadRules(ctx, generation, user)
+			// A deadline belongs to the page read. Retain it so subsequent
+			// items and the unscoped fallback do not repeat the lookup.
+			return ruleRead{rules, err}, nil
+		})
+		return cloneRules(read.rules), read.err
+	}
+	return s.loadRules(ctx, generation, user)
+}
+
+func (s *Service) loadRules(ctx context.Context, generation uint64, user int64) (Rules, error) {
 	r, err := s.inheritedRulesAt(ctx, generation, user)
 	if err != nil {
 		return r, err
@@ -281,13 +432,18 @@ func (s *Service) inheritedRulesAt(ctx context.Context, generation uint64, user 
 		} else if ok {
 			r = overlayRules(r, shared)
 		}
-		if s.options.ViewerAudioLanguages != nil {
-			if langs := canonicalLanguages(s.options.ViewerAudioLanguages(ctx, user)); len(langs) > 0 {
-				r.AudioLanguages = langs
-			}
-		}
+		r = s.overlayViewerAudio(ctx, user, r)
 	}
 	return r, nil
+}
+
+func (s *Service) overlayViewerAudio(ctx context.Context, user int64, r Rules) Rules {
+	if s.options.ViewerAudioLanguages != nil {
+		if langs := canonicalLanguages(s.options.ViewerAudioLanguages(ctx, user)); len(langs) > 0 {
+			r.AudioLanguages = langs
+		}
+	}
+	return r
 }
 
 func overlayRules(base, over Rules) Rules {
@@ -306,6 +462,9 @@ func overlayRules(base, over Rules) Rules {
 	base.Loudness = over.Loudness
 	base.NightMode = over.NightMode
 	base.DialogueBoost = over.DialogueBoost
+	if over.PlexBoostDialog != "" {
+		base.PlexBoostDialog = over.PlexBoostDialog
+	}
 	base.MaxBitrateKbps = over.MaxBitrateKbps
 	base.MaxHeight = over.MaxHeight
 	base.PreferredQuality = over.PreferredQuality
@@ -357,6 +516,9 @@ func (s *Service) Remember(ctx context.Context, user int64, key core.RatingKey, 
 	}
 	b, _ := json.Marshal(c)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO trackprefs_memory VALUES(?,?,?,?,?) ON CONFLICT(user_id,show_id,kind) DO UPDATE SET choice=excluded.choice,updated_at=excluded.updated_at`, user, target, kind, string(b), time.Now().Unix())
+	if err == nil {
+		s.invalidateChoices(ctx, user, target, kind)
+	}
 	return err
 }
 
@@ -371,6 +533,9 @@ func (s *Service) ForgetChoice(ctx context.Context, user int64, key core.RatingK
 		return errors.New("invalid stream memory")
 	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM trackprefs_memory WHERE user_id=? AND show_id=? AND kind=?`, user, target, kind)
+	if err == nil {
+		s.invalidateChoices(ctx, user, target, kind)
+	}
 	return err
 }
 
@@ -383,6 +548,9 @@ func (s *Service) SubtitleOff(ctx context.Context, user int64, key core.RatingKe
 
 func (s *Service) Forget(ctx context.Context, user, show int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM trackprefs_memory WHERE user_id=? AND show_id=?`, user, show)
+	if err == nil {
+		s.invalidateChoices(ctx, user, show, "audio", "subtitle")
+	}
 	return err
 }
 
@@ -401,45 +569,84 @@ func (s *Service) PreloadChoices(ctx context.Context, user int64, keys []core.Ra
 			targets = append(targets, target)
 		}
 	}
-	for len(targets) > 0 {
-		n := min(len(targets), 500)
-		batch := targets[:n]
-		targets = targets[n:]
-		args := []any{user}
-		for _, target := range batch {
-			args = append(args, target)
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT show_id,kind,choice FROM trackprefs_memory WHERE user_id=? AND show_id IN (?`+strings.Repeat(",?", n-1)+`)`, args...)
-		if err != nil {
-			return err
-		}
-		values := map[string]storedValue{}
+	if len(targets) == 0 {
+		return nil
+	}
+	gen := s.choiceSnapshotGeneration()
+	encoded, _ := json.Marshal(targets)
+	ids := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		ids = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db),
+		`SELECT show_id,kind,choice FROM trackprefs_memory WHERE user_id=? AND show_id IN (`+ids+`)`, user, string(encoded))
+	values := map[string]storedValue{}
+	if err == nil {
+		defer rows.Close()
 		for rows.Next() {
 			var target int64
 			var kind, raw string
 			if err = rows.Scan(&target, &kind, &raw); err != nil {
-				rows.Close()
-				return err
+				break
 			}
 			values[memoryMemoKey(user, target, kind)] = storedValue{raw: raw, found: true}
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, target := range batch {
-			for _, kind := range []string{"audio", "subtitle"} {
-				key := memoryMemoKey(user, target, kind)
-				_, _ = reqmemo.Do(ctx, key, func() (storedValue, error) { return values[key], nil })
-			}
+		if err == nil {
+			err = rows.Err()
 		}
 	}
-	return nil
+	for _, target := range targets {
+		for _, kind := range []string{"audio", "subtitle"} {
+			key := memoryMemoKey(user, target, kind)
+			value := values[key]
+			choiceErr := err
+			if err == nil {
+				s.cacheChoice(gen, key, value)
+			} else if cached, ok := s.choices.Get(key); ok {
+				value, choiceErr = cached, nil
+			}
+			// Keep the batch outcome for the render, even on failure. A
+			// failed batch must not turn into two DB retries per title.
+			_, _ = reqmemo.Do(ctx, key, func() (choiceRead, error) {
+				return choiceRead{value: value, err: choiceErr}, nil
+			})
+		}
+	}
+	return err
 }
 
 func memoryMemoKey(user, target int64, kind string) string {
 	return fmt.Sprintf("trackprefs:memory:%d:%v:%s", user, target, kind)
+}
+
+type choiceRead struct {
+	value storedValue
+	err   error
+}
+
+func (s *Service) choiceSnapshotGeneration() uint64 {
+	s.choiceMu.Lock()
+	defer s.choiceMu.Unlock()
+	return s.choiceGeneration
+}
+
+func (s *Service) cacheChoice(gen uint64, key string, value storedValue) {
+	s.choiceMu.Lock()
+	defer s.choiceMu.Unlock()
+	if gen == s.choiceGeneration {
+		s.choices.Add(key, value)
+	}
+}
+
+func (s *Service) invalidateChoices(ctx context.Context, user, target int64, kinds ...string) {
+	s.choiceMu.Lock()
+	defer s.choiceMu.Unlock()
+	s.choiceGeneration++
+	for _, kind := range kinds {
+		key := memoryMemoKey(user, target, kind)
+		s.choices.Remove(key)
+		reqmemo.Forget(ctx, key)
+	}
 }
 
 func (s *Service) choice(ctx context.Context, user int64, key core.RatingKey, kind string) (Choice, bool, error) {
@@ -448,22 +655,25 @@ func (s *Service) choice(ctx context.Context, user int64, key core.RatingKey, ki
 	if !ok {
 		return c, false, nil
 	}
-	row, err := reqmemo.Do(ctx, memoryMemoKey(user, target, kind), func() (storedValue, error) {
+	memoKey := memoryMemoKey(user, target, kind)
+	read, err := reqmemo.Do(ctx, memoKey, func() (choiceRead, error) {
+		gen := s.choiceSnapshotGeneration()
 		var v storedValue
-		err := s.db.QueryRowContext(ctx, `SELECT choice FROM trackprefs_memory WHERE user_id=? AND show_id=? AND kind=?`, user, target, kind).Scan(&v.raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return v, nil
+		err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT choice FROM trackprefs_memory WHERE user_id=? AND show_id=? AND kind=?`, []any{user, target, kind}, &v.raw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return choiceRead{}, err
 		}
 		v.found = err == nil
-		return v, err
+		s.cacheChoice(gen, memoKey, v)
+		return choiceRead{value: v}, nil
 	})
 	if err != nil {
 		return c, false, err
 	}
-	if !row.found {
-		return c, false, nil
+	if read.err != nil || !read.value.found {
+		return c, false, read.err
 	}
-	err = json.Unmarshal([]byte(row.raw), &c)
+	err = json.Unmarshal([]byte(read.value.raw), &c)
 	return c, err == nil, err
 }
 
@@ -664,13 +874,14 @@ func (s *Service) Select(ctx context.Context, user int64, key core.RatingKey, in
 	return s.selectRules(ctx, user, key, info, original, r)
 }
 
-// SelectScoped falls back to Select unchanged when no scoped preference applies.
+// SelectScoped can use the merged profile from the catalogue's rules cache
+// even when none of the requested scopes override it.
 func (s *Service) SelectScoped(ctx context.Context, user int64, key core.RatingKey, info core.MediaInfo, original string, scope Scope) (Selection, bool, error) {
 	rules, changed, err := s.ScopedRules(ctx, user, scope)
 	if err != nil {
 		return Selection{-1, -1}, false, err
 	}
-	if !changed {
+	if !changed && !store.CatalogueRead(ctx) {
 		return Selection{}, false, nil
 	}
 	selection, err := s.selectRules(ctx, user, key, info, original, rules)
@@ -910,17 +1121,25 @@ func (r Rules) AudioFilters(channels int) []string {
 	return r.AudioFiltersForPlayback(channels, AudioProcessing{})
 }
 
-// AudioProcessing carries playback-only overrides. Nil toggles use the stored rules.
-type AudioProcessing struct {
-	Dialogue      *bool
-	Loudness      *bool
-	VolumePercent int
-	Measurement   *core.Loudness
-}
+type AudioProcessing = core.AudioProcessing
 
 // AudioFiltersForPlayback combines client controls with the owner's defaults.
 func (r Rules) AudioFiltersForPlayback(channels int, request AudioProcessing) []string {
-	dialogue, loudness := r.DialogueBoost, r.Loudness
+	nightMode, dialogue, loudness := r.NightMode, r.DialogueBoost, r.Loudness
+	if request.NightMode != nil {
+		nightMode = *request.NightMode
+	}
+	if request.PlexBoostDialog != nil {
+		switch r.PlexBoostDialog {
+		case "night":
+			nightMode = *request.PlexBoostDialog
+		case "both":
+			nightMode = *request.PlexBoostDialog
+			request.Dialogue = request.PlexBoostDialog
+		default:
+			request.Dialogue = request.PlexBoostDialog
+		}
+	}
 	if request.Dialogue != nil {
 		dialogue = *request.Dialogue
 	}
@@ -931,15 +1150,15 @@ func (r Rules) AudioFiltersForPlayback(channels int, request AudioProcessing) []
 	switch {
 	case dialogue && channels >= 6:
 		f = append(f, "pan=stereo|FL=0.7*FL+0.7*FC|FR=0.7*FR+0.7*FC")
-	case dialogue && channels > 0 && request.Dialogue != nil:
+	case dialogue && request.Dialogue != nil:
 		// A separate center channel is unavailable for the surround mix.
 		f = append(f, "speechnorm=l=1")
 	}
-	if r.NightMode {
+	if nightMode {
 		f = append(f, "acompressor=threshold=0.125:ratio=4:attack=20:release=250:makeup=2")
 	}
 	if loudness {
-		filter := "loudnorm=I=-16:TP=-1.5:LRA=11"
+		filter := "loudnorm=I=-16:TP=-1.5:LRA=11:linear=false"
 		if m := request.Measurement; m != nil && len(f) == 0 {
 			gain := -16 - m.LUFS
 			if m.PeakDBTP+gain <= -1.5 && m.RangeLU <= 11 {
@@ -1006,6 +1225,15 @@ func (s *Service) SetAudioPreferences(ctx context.Context, user int64, languages
 	return s.updateViewerRules(ctx, user, func(r *Rules) { r.AudioLanguages = append([]string(nil), languages...) })
 }
 
+// SetPlexBoostDialog updates only the Plex switch mapping. User zero sets the
+// household default and an empty mapping restores inheritance.
+func (s *Service) SetPlexBoostDialog(ctx context.Context, user int64, mapping string) error {
+	if user < 0 {
+		return errors.New("invalid user")
+	}
+	return s.updateRules(ctx, user, func(r *Rules) { r.PlexBoostDialog = mapping })
+}
+
 func (s *Service) SetSubtitleLanguage(ctx context.Context, user int64, languages []string) error {
 	return s.updateViewerRules(ctx, user, func(r *Rules) { r.SubtitleLanguages = append([]string(nil), languages...) })
 }
@@ -1037,6 +1265,10 @@ func (s *Service) updateViewerRules(ctx context.Context, user int64, update func
 	if user <= 0 {
 		return errors.New("invalid user")
 	}
+	return s.updateRules(ctx, user, update)
+}
+
+func (s *Service) updateRules(ctx context.Context, user int64, update func(*Rules)) error {
 	rules, err := updateViewerRules(ctx, s.db, user, func() (Rules, error) {
 		return s.GetRules(ctx, user)
 	}, update)
@@ -1080,8 +1312,10 @@ func updateViewerRules(ctx context.Context, db viewerRulesWriter, user int64, de
 		var rules Rules
 		if errors.Is(err, sql.ErrNoRows) {
 			rules, err = defaults()
+			rules.PlexBoostDialog = ""
 		} else if err == nil {
 			rules = Default()
+			rules.PlexBoostDialog = ""
 			err = json.Unmarshal([]byte(old), &rules)
 		}
 		if err != nil {
@@ -1098,9 +1332,9 @@ func updateViewerRules(ctx context.Context, db viewerRulesWriter, user int64, de
 		}
 		var res sql.Result
 		if exists {
-			res, err = db.ExecContext(ctx, `UPDATE trackprefs_rules SET rules=? WHERE user_id=? AND rules=? AND EXISTS(SELECT 1 FROM auth_users WHERE id=? AND active=1)`, string(data), user, old, user)
+			res, err = db.ExecContext(ctx, `UPDATE trackprefs_rules SET rules=? WHERE user_id=? AND rules=? AND (user_id=0 OR EXISTS(SELECT 1 FROM auth_users WHERE id=? AND active=1))`, string(data), user, old, user)
 		} else {
-			res, err = db.ExecContext(ctx, `INSERT INTO trackprefs_rules(user_id,rules) SELECT ?,? WHERE EXISTS(SELECT 1 FROM auth_users WHERE id=? AND active=1) ON CONFLICT(user_id) DO NOTHING`, user, string(data), user)
+			res, err = db.ExecContext(ctx, `INSERT INTO trackprefs_rules(user_id,rules) SELECT ?,? WHERE CAST(? AS BIGINT)=0 OR EXISTS(SELECT 1 FROM auth_users WHERE id=? AND active=1) ON CONFLICT(user_id) DO NOTHING`, user, string(data), user, user)
 		}
 		if err != nil {
 			return Rules{}, err
@@ -1111,6 +1345,9 @@ func updateViewerRules(ctx context.Context, db viewerRulesWriter, user int64, de
 		}
 		if n == 1 {
 			return rules, nil
+		}
+		if user == 0 {
+			continue
 		}
 		var active int
 		if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_users WHERE id=? AND active=1`, user).Scan(&active); err != nil {
@@ -1124,6 +1361,9 @@ func updateViewerRules(ctx context.Context, db viewerRulesWriter, user int64, de
 }
 
 func (s *Service) syncLanguages(ctx context.Context, user int64, r Rules) error {
+	if user == 0 && s.options.SharedRulesCommitted != nil {
+		return s.options.SharedRulesCommitted(context.WithoutCancel(ctx))
+	}
 	if user <= 0 || s.options.SyncLanguages == nil {
 		return nil
 	}

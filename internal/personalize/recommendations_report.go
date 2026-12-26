@@ -106,7 +106,7 @@ func (s *sqlStore) recommendationRows(ctx context.Context, from, to int, viewer 
 	result := core.RecommendationReport{Rows: []core.RecommendationRow{}}
 	where, args := recommendationFilter(from, to, viewer)
 	err := queryRecommendations(ctx, s.db, `SELECT kind, MIN(title), MAX(title), COUNT(DISTINCT user_id), `+
-		recommendationCountsSQL+` FROM personalize_recommendation_days`+where+` GROUP BY kind`, args, func(rows *sql.Rows) error {
+		recommendationCountsSQL+` FROM personalize_report_cohorts`+where+` GROUP BY kind`, args, func(rows *sql.Rows) error {
 		var row core.RecommendationRow
 		var first, last string
 		if err := rows.Scan(&row.Kind, &first, &last, &row.Viewers, &row.Impressions, &row.Plays, &row.Measured, &row.Completed, &row.WatchedMS); err != nil {
@@ -167,7 +167,7 @@ func (e *Engine) RecommendationReport(ctx context.Context, days int, viewer int6
 		daysByIndex[dayOf(end.AddDate(0, 0, i+1-days), time.UTC)] = i
 	}
 	err = queryRecommendations(ctx, e.store.db, `SELECT kind, day, COUNT(*), COUNT(CASE WHEN play_id <> 0 THEN 1 END)
-		FROM personalize_recommendation_days`+where+` GROUP BY kind, day`, args, func(rows *sql.Rows) error {
+		FROM personalize_report_cohorts`+where+` GROUP BY kind, day`, args, func(rows *sql.Rows) error {
 		var kind string
 		var day, impressions, plays int
 		if err := rows.Scan(&kind, &day, &impressions, &plays); err != nil {
@@ -199,7 +199,7 @@ func (e *Engine) RecommendationDetail(ctx context.Context, days int, kind string
 	} {
 		*field.out = []core.RecommendationGroup{}
 		err := queryRecommendations(ctx, e.store.db, `SELECT `+field.key+`, `+recommendationCountsSQL+
-			` FROM personalize_recommendation_days`+where+field.filter+
+			` FROM personalize_report_cohorts`+where+field.filter+
 			` GROUP BY `+field.key+` ORDER BY `+field.order+` LIMIT 100`, args, func(rows *sql.Rows) error {
 			var item core.RecommendationGroup
 			if err := rows.Scan(&item.Key, &item.Impressions, &item.Plays, &item.Measured, &item.Completed, &item.WatchedMS); err != nil {
@@ -220,7 +220,7 @@ func (e *Engine) RecommendationDetail(ctx context.Context, days int, kind string
 	var results []titleResult
 	err := queryRecommendations(ctx, e.store.db, `WITH totals AS (
 		SELECT item_key, CAST(SUM(impressions) AS BIGINT) AS impressions, CAST(SUM(plays) AS BIGINT) AS plays
-		FROM personalize_recommendation_titles`+where+` GROUP BY item_key
+		FROM personalize_report_titles`+where+` GROUP BY item_key
 	), top AS (SELECT * FROM totals WHERE plays > 0 ORDER BY plays DESC, item_key LIMIT 8),
 	unplayed AS (SELECT * FROM totals WHERE plays = 0 ORDER BY impressions DESC, item_key LIMIT 8)
 	SELECT * FROM top UNION ALL SELECT * FROM unplayed ORDER BY plays DESC, impressions DESC, item_key`,

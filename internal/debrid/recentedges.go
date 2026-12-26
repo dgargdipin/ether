@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 )
 
@@ -27,7 +29,11 @@ import (
 // the same strict probe before adoption.
 type recentEdges struct {
 	mu sync.Mutex
-	at map[string]map[string]time.Time // provider account -> edge host -> block completion
+	at map[string]map[string]edgeDelivery // provider account -> edge host -> delivery evidence
+}
+
+type edgeDelivery struct {
+	received, flowing time.Time
 }
 
 const (
@@ -50,20 +56,36 @@ const (
 // never delivered a block — a 403 turning the token away, headers nobody
 // read — must not earn a replay of the token in turn.
 func (r *recentEdges) record(provider, host string, now time.Time) {
+	r.recordDelivery(provider, host, now, false)
+}
+
+func (r *recentEdges) recordDelivery(provider, host string, now time.Time, flowing bool) {
 	if provider == "" || host == "" {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.at == nil {
-		r.at = map[string]map[string]time.Time{}
+		r.at = map[string]map[string]edgeDelivery{}
 	}
 	edges := r.at[provider]
 	if edges == nil {
-		edges = map[string]time.Time{}
+		edges = map[string]edgeDelivery{}
 		r.at[provider] = edges
 	}
-	edges[host] = now // pruning waits for freshest, which walks the map anyway
+	sample := edges[host]
+	sample.received = now
+	if flowing {
+		sample.flowing = now
+	}
+	edges[host] = sample // pruning waits for freshest, which walks the map anyway
+}
+
+func (r *recentEdges) flows(provider, host string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := r.at[provider][host].flowing
+	return !at.IsZero() && now.Sub(at) <= recentEdgeTTL
 }
 
 // freshest lists the hosts recorded for provider, freshest first, dropping
@@ -77,7 +99,8 @@ func (r *recentEdges) freshest(provider, exclude string, down func(string) bool,
 		at   time.Time
 	}
 	fresh := make([]seen, 0, len(r.at[provider]))
-	for k, t := range r.at[provider] {
+	for k, sample := range r.at[provider] {
+		t := sample.received
 		if now.Sub(t) > recentEdgeTTL {
 			delete(r.at[provider], k) // this walk is the ledger's one prune
 			continue
@@ -205,6 +228,12 @@ const probeEligible int64 = 64
 // from the approved edge itself and the link's token never hops to a host
 // the provider never approved.
 func (e *Engine) probeLink(ctx context.Context, raw string, off, size int64) probeVerdict {
+	ctx = core.WithPlaybackProbe(ctx)
+	done, err := e.admitProviderRequest(ctx)
+	if err != nil {
+		return probeRejected
+	}
+	defer done()
 	end := min(off+probeSample-1, size-1)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
@@ -212,7 +241,8 @@ func (e *Engine) probeLink(ctx context.Context, raw string, off, size int64) pro
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, end))
 	req.Header.Set("User-Agent", httpclient.UserAgent())
-	resp, err := e.hcReplay.Do(req) // the probe, like the read, answers no redirects
+	req = req.WithContext(context.WithValue(req.Context(), fetchModeKey{}, fetchEdgeProbe))
+	resp, err := e.doMediaRequest(e.hcReplay, req) // the probe, like the read, answers no redirects
 	if err != nil {
 		return probeRejected
 	}
@@ -223,6 +253,8 @@ func (e *Engine) probeLink(ctx context.Context, raw string, off, size int64) pro
 	}
 	want := end - off + 1
 	n, err := io.CopyN(io.Discard, resp.Body, want)
+	e.rangeTraffic[fetchEdgeProbe].discarded.Add(n)
+	e.logRangeTraffic(ctx, fetchEdgeProbe)
 	switch {
 	case err == nil && n == want:
 		return probeApproved
@@ -272,6 +304,48 @@ func cdnReplayApproval(impl Provider) (cdnEdgeApprover, bool) {
 	return approver, true
 }
 
+var errDeadHostCandidate = errors.New("replacement CDN link did not serve the requested range")
+
+// refreshDeadHostLink keeps failed background reads on their existing
+// account and torrent. A new authority must deliver bytes before we use it.
+func (f *remoteFile) refreshDeadHostLink(ctx context.Context, p Payload, recovery deadHostRecovery) (Payload, error) {
+	if PlayCacheOnly(ctx) {
+		return p, ErrPlayCacheDeferred
+	}
+	account := f.e.svc.entryByID(p.Provider)
+	if account == nil {
+		return p, core.ErrSourceUnavailable
+	}
+	if err := account.blocked(f.e.now()); err != nil {
+		return p, err
+	}
+	return f.e.svc.relinkWithValidation(ctx, account, p, func(out Payload) error {
+		host := urlHost(out.URL)
+		if host == "" {
+			return errDeadHostCandidate
+		}
+		// A new token on the original node can still be replayed to a
+		// provider-approved edge when the link refresh wave is exhausted.
+		if dialAddr(out.URL) == dialAddr(recovery.failed) {
+			return nil
+		}
+		if f.e.backoff.down(host) || f.e.torBoxHostPaused(out.Provider, out.URL) {
+			return errDeadHostCandidate
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, edgeProbeBudget)
+		defer cancel()
+		probeCtx = f.e.providerMediaContext(probeCtx, out.Provider, out.URL)
+		probeCtx = f.e.svc.withProviderLinkDNS(probeCtx, out, out.URL)
+		off := min(max(recovery.start, 0), f.size-1)
+		wireOff, _, wireSize := out.wireRange(off, off)
+		if f.e.probeLink(probeCtx, out.URL, wireOff, wireSize) != probeApproved {
+			return errDeadHostCandidate
+		}
+		f.e.recent.recordDelivery(out.Provider, host, f.e.now(), true)
+		return nil
+	})
+}
+
 // resumeOnAnotherEdge replays the file's current link onto a candidate
 // edge: recent completed-block hosts (recentEdges) are preferred,
 // followed by persisted provider-issued authorities from the same account
@@ -295,7 +369,7 @@ func cdnReplayApproval(impl Provider) (cdnEdgeApprover, bool) {
 // remembered edge (Payload.OnReplayEdge): the media read that follows will
 // refuse redirects, keeping the token inside the approved CDN.
 func (f *remoteFile) resumeOnAnotherEdge(ctx context.Context, failed string, usable func(string) bool, start int64) (moved, replayed bool) {
-	return f.rerouteWave(ctx, failed, usable, start, nil)
+	return f.rerouteWave(ctx, failed, usable, start, nil, false, recentEdgeTries)
 }
 
 // rerouteWave is the replay wave; a non-nil visit map selects DISCOVERY
@@ -303,19 +377,25 @@ func (f *remoteFile) resumeOnAnotherEdge(ctx context.Context, failed string, usa
 // without spending attempts, every probe records its candidate, and only
 // a flowing (approved) route is adopted — a discovery wave that merely
 // dribbles ends empty-handed, leaving the degraded route in place.
-func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func(string) bool, start int64, visit map[string]bool) (moved, replayed bool) {
+func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func(string) bool, start int64, visit map[string]bool, dead bool, probeLimit int) (moved, replayed bool) {
 	p, gen := f.payload()
 	off := min(max(start, 0), f.size-1)
 	changed := true // the first pass always runs; later ones only once the link moved under us
 	for round := 0; round < rerouteLinks && changed; round++ {
 		changed = false
-		fallback := "" // first candidate whose probe earned old main's evidence, kept for last resort
+		var fallback Payload // first candidate whose probe earned old main's evidence, kept for last resort
 		approver, ok := cdnReplayApproval(f.e.providerImpl(p.Provider))
 		if p.URL == "" || p.IsDirect() || p.IsPluginProvider() || !ok {
 			return false, false
 		}
 		hosts := f.e.recent.freshest(p.Provider, urlHost(failed), f.e.backoff.down, f.e.now())
-		hosts = append(hosts, f.e.svc.knownCDNHosts(ctx, p.Provider)...)
+		background := f.e.torBoxBackground(ctx, p.Provider)
+		// A dead route can be replaced by a provider-issued edge after a
+		// strict probe. Recovering from throttling still requires known flow.
+		requireKnownFlow := background && !dead
+		if !requireKnownFlow {
+			hosts = append(hosts, f.e.svc.knownCDNHosts(ctx, p.Provider)...)
+		}
 		seen := make(map[string]bool)
 		unique := make([]string, 0, len(hosts))
 		for _, host := range hosts {
@@ -343,17 +423,26 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 		}
 		tries := 0
 		for _, host := range hosts {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || f.e.accountMediaRefusal(p.Provider) != nil {
 				return false, false
 			}
-			if host == urlHost(failed) || f.e.backoff.down(host) {
+			if host == urlHost(failed) || f.e.backoff.down(host) ||
+				requireKnownFlow && !f.e.recent.flows(p.Provider, host, f.e.now()) {
 				continue
 			}
-			if !approver.approvesCDNEdge(p.URL, host) {
-				continue // never hand the token to a host outside this provider's CDN
-			}
 			u := withHost(p.URL, host)
-			if u == "" || u == p.URL {
+			if u == "" || u == p.URL || f.e.torBoxHostPaused(p.Provider, u) {
+				continue
+			}
+			if p.TorBoxTokenHost != "" {
+				if !torBoxRelayEdge(p.TorBoxTokenHost, u) {
+					continue
+				}
+			} else if !approver.approvesCDNEdge(p.URL, host) {
+				continue
+			}
+			candidate := f.e.svc.replayProviderLink(p, u)
+			if candidate.URL == "" {
 				continue
 			}
 			key := p.Provider + "|" + u
@@ -372,7 +461,7 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			if visit != nil && visit[key] {
 				continue // already probed in this exploration: discovery must progress, not re-kiss
 			}
-			if tries >= recentEdgeTries {
+			if tries >= probeLimit {
 				break
 			}
 			tries++
@@ -381,7 +470,9 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			f.mu.Unlock()
 			pctx, cancel := context.WithTimeout(ctx, edgeProbeBudget)
 			wireOff, _, wireSize := p.wireRange(off, off)
-			verdict := f.e.probeLink(f.e.providerMediaContext(pctx, p.Provider, u), u, wireOff, wireSize)
+			pctx = f.e.providerMediaContext(pctx, p.Provider, u)
+			pctx = f.e.svc.withProviderLinkDNS(pctx, candidate, u)
+			verdict := f.e.probeLink(pctx, u, wireOff, wireSize)
 			timedOut := pctx.Err() != nil && ctx.Err() == nil
 			cancel()
 			f.mu.Lock()
@@ -396,7 +487,7 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 				}
 				p, gen = f.pl, f.gen
 				f.mu.Unlock()
-				if usable(p.URL) { // whoever moved the file took it to a live route: they won
+				if usable(p.URL) && (!background || f.e.recent.flows(p.Provider, urlHost(p.URL), f.e.now())) { // a concurrent recovery won
 					return true, false
 				}
 				// The next request must be vetted and minted by the NEW
@@ -419,8 +510,8 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 					// Old main's evidence: remembered as the wave's last
 					// resort, and cooled down like a timeout so the next
 					// wave advances instead of re-kissing the dribbler.
-					if fallback == "" {
-						fallback = u
+					if !background && fallback.URL == "" {
+						fallback = candidate
 					}
 					if len(f.edgeProbeAfter) < knownEdgeLimit {
 						f.edgeProbeAfter[key] = f.e.now().Add(edgeProbeCooldown)
@@ -435,9 +526,10 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 				f.mu.Unlock()
 				return false, false // a hunt does not move a closed file: drop the verdict
 			}
-			f.pl.URL = u
-			f.pl.OnReplayEdge = true // the read that follows must not hop off this edge
-			f.routeDegraded = false  // a flowed route outvotes any degraded one, from a replay or a hunt
+			f.e.recent.recordDelivery(p.Provider, host, f.e.now(), true)
+			f.pl.URL, f.pl.ProviderLinkProof, f.pl.OnReplayEdge = candidate.URL, candidate.ProviderLinkProof, candidate.OnReplayEdge
+			f.pl.TorBoxTokenHost = candidate.TorBoxTokenHost
+			f.routeDegraded = false // a flowed route outvotes any degraded one, from a replay or a hunt
 			f.gen++
 			f.mu.Unlock()
 			return true, true
@@ -447,12 +539,12 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 		// only while this wave is still valid to hand it to. An expired
 		// parent adopts nothing, exactly as a strict verdict would not,
 		// and a snapshot that moved under the wave owns the file now.
-		if visit == nil && fallback != "" && ctx.Err() == nil {
+		if visit == nil && fallback.URL != "" && ctx.Err() == nil {
 			f.mu.Lock()
 			adopt := f.gen == gen
 			if adopt {
-				f.pl.URL = fallback
-				f.pl.OnReplayEdge = true
+				f.pl.URL, f.pl.ProviderLinkProof, f.pl.OnReplayEdge = fallback.URL, fallback.ProviderLinkProof, fallback.OnReplayEdge
+				f.pl.TorBoxTokenHost = fallback.TorBoxTokenHost
 				f.routeDegraded = true // flow unproven: block deliveries will drive a bounded hunt
 				f.discoverLeft = routeDiscoveryWaves
 				f.discovered = make(map[string]bool)

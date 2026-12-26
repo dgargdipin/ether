@@ -6,16 +6,12 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
-const (
-	liveSearchLimit  = 100
-	liveSearchBudget = 100 * time.Millisecond
-)
+const liveSearchLimit = 100
 
 type liveSearchSources struct {
 	channels, programmes, catchUp bool
@@ -48,8 +44,7 @@ func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, tok
 	if sources == (liveSearchSources{}) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), liveSearchBudget)
-	defer cancel()
+	ctx := r.Context()
 	var out []any
 	var results frontend.LiveSearchResults
 	if search, ok := i.host.LiveTV.(frontend.LiveTVSearch); ok && (sources.channels || sources.programmes) {

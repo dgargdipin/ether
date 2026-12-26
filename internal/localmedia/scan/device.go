@@ -63,22 +63,6 @@ func (s *Scanner) acquire(device string, class DeviceClass) func() {
 	return func() { <-sem }
 }
 
-// LimitFor reports the I/O budget for a root's device.
-func (s *Scanner) LimitFor(rootID string) int {
-	r, ok := s.root(rootID)
-	if !ok {
-		return ClassUnknown.Limit()
-	}
-	st, online := s.rootOnline(r, RootRecord{}, false)
-	if !online {
-		return ClassUnknown.Limit()
-	}
-	if st.Network {
-		return ClassNetwork.Limit()
-	}
-	return deviceClassFor(r.Path).Limit()
-}
-
 // windowsLongPath adds the \\?\ prefix so Windows API paths past MAX_PATH
 // open. UNC paths become \\?\UNC\server\share. Relative paths are left alone
 // because Win32 disables normalization once \\?\ is prepended.

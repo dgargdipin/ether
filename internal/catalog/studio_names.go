@@ -102,6 +102,10 @@ func (c *Catalog) studioNamesLike(like, value string) (string, []any) {
 // or more than one (which the tally cannot express). It mirrors browseWhere's
 // studio block so the tally membership equals the listing's predicate.
 func (c *Catalog) positiveStudioNames(f core.Filter) (string, []any, bool) {
+	if len(f.Studios) > 0 {
+		from, args := c.studioAnyOfWhere(f.Studios)
+		return `SELECT n.studio` + from, args, true
+	}
 	if len(f.StudioFilters) == 0 {
 		if f.Studio == "" {
 			return "", nil, false
@@ -128,4 +132,45 @@ func (c *Catalog) positiveStudioNames(f core.Filter) (string, []any, bool) {
 		return names, args, true
 	}
 	return "", nil, false
+}
+
+func (c *Catalog) studioAnyOfWhere(names []string) (string, []any) {
+	folded := make([]string, len(names))
+	for i, name := range names {
+		folded[i] = strings.ToLower(name)
+	}
+	pred, args := store.FoldShadowInSQL(store.DialectOf(c.db), "n.studio", "n.studio_fold", folded)
+	return ` FROM catalog_studio_names n WHERE n.titles>0 AND ` + pred, args
+}
+
+// resolveRareStudios gives PostgreSQL the stored names as bound IN values so
+// it can estimate the posting list from catalog_studios' statistics. Estimating
+// through the folded vocabulary join can make an ordered page walk the library.
+// A nil result leaves the existing predicate in place; an empty result matches
+// nothing. Positive tallies bound both the result size and the posting count.
+func (c *Catalog) resolveRareStudios(ctx context.Context, names []string) ([]any, error) {
+	if len(names) == 0 || store.DialectOf(c.db) != store.Postgres {
+		return nil, nil
+	}
+	from, args := c.studioAnyOfWhere(names)
+	rows, err := c.db.QueryContext(ctx, `SELECT n.studio, n.titles`+from+` LIMIT ?`, append(args, studioProbeMinTitles)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	resolved := []any{}
+	var titles int64
+	for rows.Next() {
+		var name string
+		var count int64
+		if err := rows.Scan(&name, &count); err != nil {
+			return nil, err
+		}
+		titles += count
+		if titles >= studioProbeMinTitles {
+			return nil, nil
+		}
+		resolved = append(resolved, name)
+	}
+	return resolved, rows.Err()
 }

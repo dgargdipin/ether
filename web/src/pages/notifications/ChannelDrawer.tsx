@@ -168,7 +168,7 @@ export function ChannelDrawer({
       )}
       size="lg"
       footer={
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <Button variant="ghost" onClick={onClose} disabled={saving}>
             {t("Cancel")}
           </Button>
@@ -316,7 +316,10 @@ export function ChannelDrawer({
               const lbl = textOf(ev.label);
               const allowed = eventAllowedForKind(ev, channel.kind);
               return (
-                <label key={k} className="flex items-center justify-between gap-3 py-1 text-sm">
+                <label
+                  key={k}
+                  className="flex items-center justify-between gap-3 py-1 text-sm max-md:min-h-10"
+                >
                   <span className="text-fg">
                     {lbl}
                     <span className="block text-xs text-fg-muted">{textOf(ev.hint)}</span>

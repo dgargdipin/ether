@@ -33,9 +33,20 @@ func (a *App) validateExtraScoped(c config.Config, sections []string) []admin.Fi
 			}
 		}
 	}
-	if check("cache") && c.Cache.Storage == "shared" {
-		if err := segcache.ValidateSharedMount(c.Cache.Dir, a.db); err != nil {
-			errs = append(errs, admin.FieldError{Field: "cache.dir", Message: err.Error()})
+	c.Cache = c.EffectiveCache()
+	if check("cache") && (c.Cache.Storage != "shared" || c.Cache.Dir != "" || c.Cache.NASShare != "") {
+		var err error
+		field := "cache.dir"
+		if c.Cache.Storage == "shared" && c.Cache.NASShare != "" {
+			field = "cache.nasShare"
+			err = segcache.ValidateNAS(cacheNAS(c.Cache), a.db)
+		} else if c.Cache.Storage == "shared" {
+			err = segcache.ValidateSharedMount(c.Cache.Dir, a.db)
+		} else {
+			err = segcache.ValidateLocalMount(c.Cache.Dir)
+		}
+		if err != nil {
+			errs = append(errs, admin.FieldError{Field: field, Message: err.Error()})
 		}
 	}
 	return errs

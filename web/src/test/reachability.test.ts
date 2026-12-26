@@ -31,18 +31,18 @@ describe("app reachability copy", () => {
     const status = {
       lan: "unknown",
       connectUrls: [
-        "http://192.168.68.65:32400/jellyfin",
-        "http://192.168.68.65:8098",
+        "http://192.168.1.65:32400/jellyfin",
+        "http://192.168.1.65:8098",
         "http://[fd79:f184::1]:32400/jellyfin",
         "http://100.65.221.123:8098",
         "http://10.255.0.2:32400/jellyfin",
       ],
     };
     const detail = homeSummary(status).detail;
-    expect(detail).toContain("http://192.168.68.65:8098");
+    expect(detail).toContain("http://192.168.1.65:8098");
     expect(detail).not.toMatch(/fd79|100\.65|10\.255|32400\/jellyfin/);
-    const chosen = homeSummary(status, "http://192.168.68.65:32400/jellyfin").detail;
-    expect(chosen).toContain("http://192.168.68.65:32400/jellyfin");
+    const chosen = homeSummary(status, "http://192.168.1.65:32400/jellyfin").detail;
+    expect(chosen).toContain("http://192.168.1.65:32400/jellyfin");
     expect(chosen).not.toContain(":8098");
   });
 

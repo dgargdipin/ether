@@ -33,7 +33,7 @@ func testPolicies(rules []core.LibraryExclusion, def string) LibraryPolicies {
 
 func setTestPolicies(t testing.TB, c *Catalog, rules []core.LibraryExclusion, def string) {
 	t.Helper()
-	if err := c.SetLibraryPolicies(testPolicies(rules, def)); err != nil {
+	if err := c.SetLibraryPolicies(t.Context(), testPolicies(rules, def)); err != nil {
 		t.Fatal(err)
 	}
 }

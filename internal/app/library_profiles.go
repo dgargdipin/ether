@@ -273,13 +273,13 @@ func libraryProfileFilter(lib core.Library, t *core.Title, key core.RatingKey) (
 		}
 		return libraryScopeFilter(lib, core.Filter{}), true, false
 	}
-	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection && lib.Source != core.LibraryLocalFolders {
+	if lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
 		return core.Filter{}, false, false
 	}
 	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
 		return core.Filter{}, false, false
 	}
-	if (lib.ArrBacked() || lib.Source == core.LibraryLocalFolders) && t.Key != 0 {
+	if (lib.ArrBacked() || lib.FolderOnly()) && t.Key != 0 {
 		return libraryTitleAccessFilter(lib, key), true, false
 	}
 	return libraryScopeFilter(lib, core.Filter{}), true, false
@@ -389,7 +389,7 @@ func titleMedia(t *core.Title) string {
 // libraries. Other TV libraries match and cache membership on the show.
 func libraryMembershipKey(lib core.Library, itemKey, parentKey core.RatingKey) core.RatingKey {
 	if itemKey != 0 && !core.IsBuiltinLibrary(lib.ID) &&
-		(lib.ArrBacked() || lib.Source == core.LibraryLocalFolders || lib.Source == core.LibraryPlugin) {
+		(lib.ArrBacked() || lib.FolderOnly() || lib.Source == core.LibraryPlugin) {
 		return itemKey
 	}
 	return parentKey
@@ -469,7 +469,10 @@ func (l *libraryProfiles) PolicyKey(ctx context.Context) string {
 }
 
 func (a *App) playbackProfile(caps core.ClientCaps, user *core.User, key core.RatingKey) core.QualityProfile {
-	ctx := context.Background()
+	return a.playbackProfileContext(context.Background(), caps, user, key)
+}
+
+func (a *App) playbackProfileContext(ctx context.Context, caps core.ClientCaps, user *core.User, key core.RatingKey) core.QualityProfile {
 	// Plugin items open their own ByteSource; video release filters have no meaning.
 	if key.IsPluginKey() || a.isPersonalLocalKey(key) {
 		return core.QualityProfile{}

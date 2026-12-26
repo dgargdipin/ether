@@ -48,7 +48,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 	var after []any
 	if useRank && q.AfterKey != 0 {
 		var rk float64
-		if err := c.db.QueryRowContext(ctx, `SELECT rk FROM catalog_rank WHERE key=?`, int64(q.AfterKey)).Scan(&rk); err != nil {
+		if err := c.db.QueryRowContext(ctx, rankByKey, int64(q.AfterKey)).Scan(&rk); err != nil {
 			return core.Page{}, fmt.Errorf("catalog: cursor title unavailable; restart browsing: %w", err)
 		}
 		after = []any{rk}
@@ -74,7 +74,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 	for _, typ := range types {
 		typed := q.Filter
 		typed.Type = typ
-		where, args, err := c.browseWhere(typed)
+		where, args, err := c.browseWhere(ctx, typed)
 		if err != nil {
 			return core.Page{}, err
 		}
@@ -95,7 +95,10 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 				from, columns[0] = "catalog_rank t", "t.rk"
 			} else {
 				from, columns[0] = "catalog_rank r"+c.orderedJoin()+"catalog_titles t ON t.key=r.key", "r.rk"
-				where += " AND r.type='" + string(typ) + "' AND r.browsable=1 AND r.adult=0"
+				where += " AND r.type='" + string(typ) + "' AND r.adult=0"
+				if localLibrarySource(typed) == "" {
+					where += " AND r.browsable=1"
+				}
 			}
 			orders[0] = columns[0] + " ASC"
 			if specs[0].Desc {
@@ -108,10 +111,10 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 		selectiveEvidence := typed.Playable != "" || typed.DebridCached != "" || len(typed.Qualities) > 0 || len(typed.EvidenceResolutions) > 0 || len(typed.EvidenceHDR) > 0 || len(typed.EvidenceAudioLanguages) > 0 || typed.ReleaseGate != ""
 		if store.DialectOf(c.db) != store.Postgres && !selectiveEvidence && !consoleHasSparseCandidates(typed) && !useRank {
 			if specs[0].Sort == core.SortPopularity && specs[0].Desc && len(specs) == 1 {
-				hint = c.indexHint("catalog_titles_console_pop_page")
+				hint = c.indexedBy("catalog_titles_console_pop_page")
 			}
 			if len(specs) == 2 && specs[0].Sort == core.SortYear && specs[0].Desc && specs[1].Sort == core.SortTitle && !specs[1].Desc {
-				hint = c.indexHint("catalog_titles_console_year_title_page")
+				hint = c.indexedBy("catalog_titles_console_year_title_page")
 			}
 		}
 		if specs[0].Sort == core.SortReleased {
@@ -122,9 +125,19 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 			all = append(all, got...)
 			continue
 		}
-		for _, seek := range consoleSeekRanges(columns, specs, after, q.AfterKey) {
+		seeks := consoleSeekRanges(columns, specs, after, q.AfterKey)
+		projection := strings.Join(columns, ",")
+		if useRank {
+			projection = "CAST(" + columns[0] + " AS DOUBLE PRECISION)"
+			if q.AfterKey != 0 {
+				for i := range seeks {
+					seeks[i].predicate = strings.Replace(seeks[i].predicate, "?", "CAST(? AS DOUBLE PRECISION)", 1)
+				}
+			}
+		}
+		for _, seek := range seeks {
 			orderBy := strings.Join(orders, ",") + ",t.key ASC"
-			if !useRank && !ownedLibrarySource(typed) && store.DialectOf(c.db) != store.Postgres && consolePositiveEvidence(typed) && len(specs) == 1 && specs[0].Sort == core.SortPopularity && specs[0].Desc && !c.config().ShowUpcomingMovies && c.indexHint("catalog_titles_console_pop_page") != "" {
+			if !useRank && !ownedLibrarySource(typed) && store.DialectOf(c.db) != store.Postgres && consolePositiveEvidence(typed) && len(specs) == 1 && specs[0].Sort == core.SortPopularity && specs[0].Desc && !c.config().ShowUpcomingMovies && c.indexedBy("catalog_titles_console_pop_page") != "" {
 				matches, complete, err := c.consoleEvidencePilot(ctx, typ, where, args, seek, limit)
 				if err != nil {
 					return core.Page{}, err
@@ -139,7 +152,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 			sqlArgs := append(append([]any{}, args...), string(typ))
 			sqlArgs = append(sqlArgs, seek.args...)
 			sqlArgs = append(sqlArgs, limit)
-			rows, err := c.db.QueryContext(ctx, `SELECT t.key,`+strings.Join(columns, ",")+` FROM `+from+hint+` WHERE `+where+` AND t.type=?`+seek.predicate+` ORDER BY `+orderBy+` LIMIT ?`, sqlArgs...)
+			rows, err := c.db.QueryContext(ctx, `SELECT t.key,`+projection+` FROM `+from+hint+` WHERE `+where+` AND t.type=?`+seek.predicate+` ORDER BY `+orderBy+` LIMIT ?`, sqlArgs...)
 			if err != nil {
 				return core.Page{}, err
 			}

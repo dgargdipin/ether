@@ -117,15 +117,11 @@ func (c *Catalog) stampListMirrored(list string) {
 	c.listMirrored[list] = c.now()
 }
 
-// saveCollection stores a franchise's own fields when they are new or
-// changed; a view of an unchanged franchise writes nothing.
-func (c *Catalog) saveCollection(ctx context.Context, id int64, name, summary, poster, backdrop string) {
-	var oldName, oldSummary, oldPoster, oldBackdrop string
-	err := c.db.QueryRowContext(ctx, `SELECT name,summary,poster,backdrop FROM catalog_collections WHERE tmdb_id=?`, id).Scan(&oldName, &oldSummary, &oldPoster, &oldBackdrop)
-	if err == nil && oldName == name && oldSummary == summary && oldPoster == poster && oldBackdrop == backdrop {
-		return
-	}
-	_, _ = c.db.ExecContext(ctx, `INSERT INTO catalog_collections(tmdb_id,name,summary,poster,backdrop,fetched_at) VALUES(?,?,?,?,?,?)
+// saveCollection records the last successful provider fetch, including names
+// and artwork that have stayed the same since the previous refresh.
+func (c *Catalog) saveCollection(ctx context.Context, id int64, name, summary, poster, backdrop string) error {
+	_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_collections(tmdb_id,name,summary,poster,backdrop,fetched_at) VALUES(?,?,?,?,?,?)
 		ON CONFLICT(tmdb_id) DO UPDATE SET name=excluded.name,summary=excluded.summary,poster=excluded.poster,backdrop=excluded.backdrop,fetched_at=excluded.fetched_at`,
 		id, name, summary, poster, backdrop, c.now().Unix())
+	return err
 }

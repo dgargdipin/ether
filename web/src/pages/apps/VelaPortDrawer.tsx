@@ -89,7 +89,7 @@ export function VelaPortDrawer({
 
       size="md"
       footer={
-        <div className="flex w-full justify-end gap-2">
+        <div className="flex w-full flex-wrap justify-end gap-2">
           <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
             {t("Cancel")}
           </Button>

@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,13 +32,7 @@ func classifyAudioVerification(
 		required = append(required, langs...)
 		policyResult.Rejected = false
 	}
-	if specific := releasepolicy.RequiredProfileLanguage(profile); specific != "" {
-		if !releasepolicy.DeclaresConcreteLanguage(rel.Info, specific, title) {
-			if !slices.Contains(required, specific) {
-				required = append(required, specific)
-			}
-		}
-	}
+	required = releasepolicy.AppendUnverifiedProfileLanguage(required, profile, rel.Info, title)
 	if len(required) == 0 {
 		return nil, false
 	}
@@ -117,7 +110,7 @@ func capUnverifiedAudioCandidates(
 	cands []candidate,
 	results []core.Release,
 	sreq core.SearchRequest,
-	exclude map[string]bool,
+	exclusions core.ReleaseExclusions,
 	policy *releasepolicy.Policy,
 	policyCtx releasepolicy.Context,
 	profile core.QualityProfile,
@@ -125,10 +118,10 @@ func capUnverifiedAudioCandidates(
 	trace *Trace,
 ) ([]candidate, bool) {
 	alreadyProbed := 0
-	if len(exclude) > 0 {
+	if exclusions.IsFailover() {
 		for _, rel := range results {
 			rel = withTarget(rel, sreq)
-			if !exclude[rel.ID] {
+			if exclusions.ID(rel.ID) != core.ReleaseAlreadyTried {
 				continue
 			}
 			if profileLanguageRejection(rel.Info, profile, title) != "" {

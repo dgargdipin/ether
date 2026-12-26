@@ -35,7 +35,7 @@ type Factory struct {
 	TrustedLAN func(pluginID string) bool
 	// LocalHosts returns the owner-granted local network hosts for one plugin.
 	LocalHosts func(pluginID string) []string
-	CheckHost  func(string) error
+	CheckURL   func(*url.URL) error
 	// Credential returns the credential Ether presents to the plugin
 	// on URL calls, or "" for none (plain Stremio add-ons).
 	Credential func(pluginID string) string
@@ -80,7 +80,7 @@ func (f *Factory) RuntimeFactory() plugins.RuntimeFactory {
 			}
 			opts := URLOptions{
 				Base:                 base,
-				CheckHost:            f.CheckHost,
+				CheckURL:             f.CheckURL,
 				AllowPublicRedirects: inst.Manifest.IsStremioOnly(),
 				Plain:                inst.Manifest.IsStremioOnly(),
 				Guard:                f.Guard,
@@ -212,7 +212,7 @@ type contractRuntime struct {
 
 func (r *contractRuntime) Call(ctx context.Context, req plugins.Request) (plugins.Response, error) {
 	request := toRequest(req)
-	if attach := plugins.ResolveCallback(ctx); attach != nil && r.factory != nil && r.plugin != "" && isKindResolve(request) {
+	if attach := plugins.ResolveCallback(ctx); attach != nil && r.factory != nil && r.plugin != "" && (isKindResolve(request) || req.SourceConsumer) {
 		token := r.factory.registerResolveCallback(ctx, r.plugin, attach)
 		defer r.factory.resolveCallbacks.Delete(token)
 		request.Headers[headerResolveToken] = []string{token}
@@ -686,6 +686,44 @@ func (a HostAdapter) StreamURLWithOptions(ctx context.Context, pluginID string, 
 	}
 	u, err := h.StreamURLWithOptions(plugins.WithViewer(ctx, viewerID), itemRef, opts)
 	return u, mapHostErr(err)
+}
+
+func (a HostAdapter) ArtURL(ctx context.Context, pluginID, viewerToken, itemRef string, opts plugins.ArtURLOptions) (string, error) {
+	if a.ResolveAdapterCallToken == nil || viewerToken == "" {
+		return "", ErrPermissionDenied
+	}
+	info, ok := a.ResolveAdapterCallToken(pluginID, viewerToken)
+	if !ok || info.ViewerID <= 0 {
+		return "", ErrPermissionDenied
+	}
+	h, err := a.host(pluginID)
+	if err != nil {
+		return "", err
+	}
+	service, ok := h.(plugins.ArtURLHost)
+	if !ok {
+		return "", plugins.ErrUnavailable
+	}
+	ctx = plugins.WithViewer(plugins.WithCallContext(ctx, info.Path, info.SearchQuery), info.ViewerID)
+	ctx = plugins.WithAdapterOrigin(ctx, info.Origin)
+	u, err := service.ArtURL(ctx, itemRef, opts)
+	return u, mapHostErr(err)
+}
+
+func (a HostAdapter) ReportPlayback(ctx context.Context, pluginID, viewerToken string, report plugins.FrontendPlaybackReport) error {
+	if a.ResolveAdapterCallToken == nil || strings.TrimSpace(viewerToken) == "" {
+		return ErrPermissionDenied
+	}
+	info, ok := a.ResolveAdapterCallToken(pluginID, viewerToken)
+	if !ok || info.ViewerID <= 0 {
+		return ErrPermissionDenied
+	}
+	ctx = plugins.WithViewer(plugins.WithCallContext(ctx, info.Path, info.SearchQuery), info.ViewerID)
+	h, err := a.host(pluginID)
+	if err != nil {
+		return err
+	}
+	return mapHostErr(h.ReportPlayback(ctx, report))
 }
 
 func (a HostAdapter) Settings(ctx context.Context, pluginID string) (map[string]any, error) {

@@ -10,7 +10,7 @@ import (
 
 // orderedUpgradeWriter leaves handshake validation and websocket framing to the
 // websocket library. Only the successful HTTP/1 upgrade envelope is reordered
-// to the recorded PMS header sequence (findings.md, cycle 35).
+// to the recorded PMS header sequence.
 type orderedUpgradeWriter struct{ http.ResponseWriter }
 
 func (w orderedUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {

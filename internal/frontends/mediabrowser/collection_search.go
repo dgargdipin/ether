@@ -62,28 +62,39 @@ func (i *instance) searchPage(r *http.Request, v *frontend.Viewer, term string, 
 	if limit <= 0 {
 		limit = 50
 	}
+	if q.CountOnly {
+		limit = 0
+	}
 	if !titlesWithBoxSets {
 		return i.searchBoxSets(r, v, term, q, offset, limit)
 	}
-	start, window := paging.Bounds(searchTitleWindow, offset, limit)
+	start, end := paging.Bounds(maxPageOffset+maxPageSize, offset, limit)
 	titleQuery := q
-	titleQuery.Offset, titleQuery.Limit = 0, window
+	titleQuery.Offset, titleQuery.Limit = start, end-start
 	titleQuery.SearchView = collectionView(r)
+	ctx := r.Context()
+	if start == end {
+		// Search returns its candidate count alongside a positive limit.
+		titleQuery.Offset, titleQuery.Limit = 0, 1
+		titleQuery.CountOnly = true
+		ctx = frontend.WithSearchSummaryFacts(ctx)
+	}
 	req := frontend.SearchRequest{Term: term, Options: titleQuery}
-	result, err := req.Read(r.Context(), i.host.Experience, v, device(r))
+	result, err := req.Read(ctx, i.host.Experience, v, device(r))
 	if err != nil && !errors.Is(err, frontend.ErrNotFound) {
 		return result, err
 	}
-	// Read the collection count even when titles fill this page.
-	remaining := max(0, window-len(result.Page.Items))
-	collections, err := i.searchBoxSets(r, v, term, q, 0, max(1, remaining))
+	// The merged sequence has all title hits first. Translate the requested
+	// range into collection coordinates using the title source's count.
+	titleTotal := result.Page.Total
+	collectionStart := max(0, start-titleTotal)
+	collectionEnd := max(0, end-titleTotal)
+	collections, err := i.searchBoxSets(r, v, term, q, collectionStart, collectionEnd-collectionStart)
 	if err != nil {
 		return result, err
 	}
-	result.Page.Items = append(result.Page.Items, paging.Slice(collections.Page.Items, 0, remaining)...)
-	result.Page.Total += collections.Page.Total
-	result.Page.Total = min(searchTitleWindow, result.Page.Total)
-	result.Page.Items = paging.Slice(result.Page.Items, start, window-start)
+	result.Page.Items = append(paging.Slice(result.Page.Items, 0, end-start), paging.Slice(collections.Page.Items, 0, collectionEnd-collectionStart)...)
+	result.Page.Total = titleTotal + collections.Page.Total
 	return result, nil
 }
 
@@ -94,7 +105,7 @@ func (i *instance) searchBoxSets(r *http.Request, v *frontend.Viewer, term strin
 	}
 	view := collectionView(r)
 	collections, err := i.host.Experience.Collections(r.Context(), v, device(r), frontend.CollectionQuery{
-		ViewID: view, IndexedOnly: view != "", Query: term, Offset: offset, Limit: limit,
+		ViewID: view, IndexedOnly: view != "", Query: term, Offset: offset, Limit: limit, CountOnly: limit == 0,
 	})
 	if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrNotFound) {
 		return result, nil

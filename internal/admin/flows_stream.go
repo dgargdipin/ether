@@ -1,13 +1,11 @@
 package admin
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flows"
 )
 
@@ -39,86 +37,6 @@ type FlowRunEvent struct {
 	StartedAt  time.Time       `json:"startedAt,omitzero"`
 	UpdatedAt  time.Time       `json:"updatedAt,omitzero"`
 	FinishedAt time.Time       `json:"finishedAt,omitzero"`
-}
-
-// PublishFlowChanged pushes a flows.changed SSE event to hub without blocking.
-func PublishFlowChanged(hub *StreamHub, ev FlowChangedEvent) error {
-	if hub == nil {
-		return nil
-	}
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	_, err = hub.Publish(StreamFlowsChanged, raw)
-	return err
-}
-
-// PublishFlowRun pushes a flows.run SSE event to hub without blocking.
-func PublishFlowRun(hub *StreamHub, ev FlowRunEvent) error {
-	if hub == nil {
-		return nil
-	}
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	_, err = hub.Publish(StreamFlowRun, raw)
-	return err
-}
-
-// BridgeFlowEventsToStream subscribes asynchronously to flows.* events on bus
-// and forwards them to the console SSE publisher (e.g. consoleStreamRuntime.Publish
-// or a StreamHub wrapper). Publishers are never blocked.
-func BridgeFlowEventsToStream(ctx context.Context, bus *events.Bus, publish func(context.Context, string, any) error) *events.Subscription {
-	if bus == nil || publish == nil {
-		return nil
-	}
-	return bus.SubscribeFunc(ctx, events.SubscriptionOptions{
-		Name:     "flows-console-stream",
-		Patterns: []string{"flows.*"},
-	}, func(subCtx context.Context, env events.Envelope) {
-		var payload map[string]any
-		if len(env.Payload) > 0 {
-			_ = json.Unmarshal(env.Payload, &payload)
-		}
-		str := func(key string) string {
-			if payload == nil {
-				return ""
-			}
-			v, _ := payload[key].(string)
-			return v
-		}
-		switch env.Type {
-		case "flows.flow.auto_disabled":
-			enabled := false
-			_ = publish(subCtx, StreamFlowsChanged, FlowChangedEvent{
-				Action:  "auto_disabled",
-				FlowID:  str("flowId"),
-				Name:    str("flowName"),
-				Enabled: &enabled,
-				Reason:  str("reason"),
-				At:      env.OccurredAt,
-			})
-		case "flows.run.started", "flows.run.completed", "flows.run.failed", "flows.run.cancelled", "flows.run.throttled", "flows.run.waiting":
-			status := flows.RunStatus(strings.TrimPrefix(env.Type, "flows.run."))
-			if status == "started" {
-				status = flows.RunRunning
-			}
-			if rawStatus := str("status"); rawStatus != "" {
-				status = flows.RunStatus(rawStatus)
-			}
-			_ = publish(subCtx, StreamFlowRun, FlowRunEvent{
-				RunID:     str("runId"),
-				FlowID:    str("flowId"),
-				FlowName:  str("flowName"),
-				EventType: str("eventType"),
-				Status:    status,
-				Error:     str("error"),
-				UpdatedAt: env.OccurredAt,
-			})
-		}
-	})
 }
 
 // flowStreamMeta is the minimal subset extracted from a StreamEvent payload to

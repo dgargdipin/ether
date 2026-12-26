@@ -77,11 +77,17 @@ func (c *Cache) PassThrough() bool {
 }
 
 func (c *Cache) SetPolicy(p Policy) {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			fallback.SetPolicy(p)
+		}
+	}
 	if c.passThrough {
 		return
 	}
 	c.mu.Lock()
 	c.policy = p
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	c.Sweep()
 }
@@ -171,12 +177,16 @@ func (c *Cache) queueExperience(dir string, body []byte) {
 			c.logger.Warn("save cache playback metadata", "err", err)
 			return
 		}
-		if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body, false); err != nil {
+		if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body); err != nil {
 			c.logger.Warn("save cache playback metadata", "err", err)
 		}
 		return
 	}
 	c.expMu.Lock()
+	if c.expClosed {
+		c.expMu.Unlock()
+		return
+	}
 	if c.expPending == nil {
 		c.expPending = map[string][]byte{}
 	}
@@ -192,7 +202,7 @@ func (c *Cache) drainExperience() {
 	for {
 		c.expMu.Lock()
 		batch := c.expPending
-		c.expPending = nil
+		c.expPending, c.expActive = nil, batch
 		if len(batch) == 0 {
 			c.expWriting = false
 			c.expCond.Broadcast()
@@ -205,18 +215,21 @@ func (c *Cache) drainExperience() {
 				c.logger.Warn("save cache playback metadata", "err", err)
 				continue
 			}
-			if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body, false); err != nil {
+			if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body); err != nil {
 				c.logger.Warn("save cache playback metadata", "err", err)
 			}
 		}
 	}
 }
 
-func (c *Cache) flushExperience() {
+// closeExperience waits for queued metadata writes and drops any queued
+// later, so none reaches the disk after Close returns.
+func (c *Cache) closeExperience() {
 	if c.expCond == nil {
 		return
 	}
 	c.expMu.Lock()
+	c.expClosed = true
 	for c.expWriting {
 		c.expCond.Wait()
 	}
@@ -281,17 +294,29 @@ func (c *Cache) SweepContext(ctx context.Context) error {
 // Run expires idle bytes even when no new streams arrive.
 func (c *Cache) Run(ctx context.Context) { c.run(ctx, true) }
 
-// RunAccounting keeps the volume heartbeat and capacity enforcement live.
-// The host invokes age-based expiration from scheduled maintenance.
+// Account completes one initial local disk-accounting pass synchronously.
+func (c *Cache) Account(ctx context.Context) error {
+	if c.passThrough {
+		return nil
+	}
+	if c.shared == nil {
+		return c.accountLocal(ctx)
+	}
+	if fallback := c.shared.localFallback(); fallback != nil && !fallback.passThrough {
+		return fallback.accountLocal(ctx)
+	}
+	return nil
+}
+
+// RunAccounting starts disk accounting and keeps the shared-cache heartbeat live.
+// Writes enforce capacity. The host schedules age-based expiration separately.
 func (c *Cache) RunAccounting(ctx context.Context) { c.run(ctx, false) }
 
 func (c *Cache) run(ctx context.Context, expire bool) {
 	if c.passThrough {
 		return
 	}
-	if c.shared == nil {
-		c.accountLocal(ctx)
-	}
+	_ = c.Account(ctx)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -301,27 +326,29 @@ func (c *Cache) run(ctx context.Context, expire bool) {
 		case <-t.C:
 			if c.shared != nil {
 				c.shared.heartbeat()
+				if fallback := c.shared.localFallback(); fallback != nil && !fallback.passThrough && !fallback.indexed.Load() {
+					_ = fallback.accountLocal(ctx)
+				}
 			} else if !c.indexed.Load() {
-				c.accountLocal(ctx)
+				_ = c.accountLocal(ctx)
 			}
 			if expire {
 				_ = c.SweepContext(ctx)
-			} else {
-				c.trimPool()
 			}
 		}
 	}
 }
 
 // accountLocal reconciles the pooled budget only after a complete walk.
-func (c *Cache) accountLocal(ctx context.Context) {
+func (c *Cache) accountLocal(ctx context.Context) error {
 	if err := c.indexDisk(ctx); err != nil {
 		if ctx.Err() == nil {
 			c.logger.Warn("cache accounting directory", "err", err)
 		}
-		return
+		return err
 	}
 	c.trimPool()
+	return nil
 }
 
 const maxReplayCredits = 8

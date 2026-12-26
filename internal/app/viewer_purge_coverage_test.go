@@ -21,7 +21,11 @@ func TestViewerPurgeCoverage(t *testing.T) {
 	holders := map[string][]string{} // table -> viewer columns
 	tables := map[string]bool{}
 	if store.DialectOf(db) == store.Postgres {
-		rows, err := db.QueryContext(ctx, `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY table_name, column_name`)
+		rows, err := db.QueryContext(ctx, `SELECT c.table_name, c.column_name
+			FROM information_schema.columns c
+			JOIN information_schema.tables t USING (table_catalog, table_schema, table_name)
+			WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE'
+			ORDER BY c.table_name, c.column_name`)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -66,6 +66,7 @@ func (s *Server) writeCollectionCardPage(w http.ResponseWriter, r *http.Request,
 		if len(rows) == 0 {
 			return false
 		}
+		applyWideCollectionArt(pr, &rows[0])
 		mc := hubContainer()
 		dirs := rows[0].Directory
 		start, end := pr.window(len(dirs))

@@ -93,7 +93,7 @@ func (a *App) setPluginWatchState(ctx context.Context, pluginID string, viewerID
 	return previous, a.state.Unscrobble(ctx, viewerID, key)
 }
 
-func (a *App) publishViewerWatchEvent(ev state.Event) {
+func (a *App) publishViewerWatchEvent(ctx context.Context, ev state.Event) {
 	imported := ev.Imported || ev.Account
 	// Reviewed imports also emit synthetic historical scrobbles. Only the
 	// current-state update (EventProgress) should trigger watch sync.
@@ -104,7 +104,7 @@ func (a *App) publishViewerWatchEvent(ev state.Event) {
 	if ev.Kind == state.EventProgress && !imported && (!ev.ResumeSet || ev.Completed || ev.State == "playing") {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	payload := events.ViewerWatchScrobbledPayload{
 		ViewerID:  ev.UserID,
@@ -159,9 +159,10 @@ func (a *App) publishViewerWatchEvent(ev state.Event) {
 	}
 	a.enrichViewerWatchEvent(ctx, ev.Key, &payload)
 	correlation := events.WithCorrelation(events.Correlation{ViewerID: ev.UserID, TitleID: payload.TitleKey})
-	a.publishEvent(eventType, payload, events.WithSource(busSource), correlation)
+	accounting := events.WithQueryStats(ctx)
+	a.publishEvent(eventType, payload, events.WithSource(busSource), correlation, accounting)
 	if !imported && ev.Kind != state.EventProgress {
-		a.publishEvent(events.EventViewerWatchScrobbled, payload, events.WithSource(busSource), correlation)
+		a.publishEvent(events.EventViewerWatchScrobbled, payload, events.WithSource(busSource), correlation, accounting)
 	}
 }
 

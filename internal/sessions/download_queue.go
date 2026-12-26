@@ -36,6 +36,11 @@ type DownloadQueueStore struct {
 	workers    map[*DownloadItem]struct{}
 	restarting map[*DownloadItem]struct{}
 	empty      *lru.Cache[int64, *DownloadQueue]
+	// stored is the snapshot the database holds, as last read or written
+	// (storedKnown); the writer skips a snapshot equal to it.
+	storeMu     sync.Mutex
+	stored      []byte
+	storedKnown bool
 }
 
 func NewDownloadQueueStore() *DownloadQueueStore {

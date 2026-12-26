@@ -75,7 +75,7 @@ func matchBinding(b TitleBinding, name string, year int, rematch bool) (string, 
 	if len(lookups) == 0 {
 		return "1=0", nil
 	}
-	where := "key IN (" + strings.Join(lookups, " UNION ALL ") + ")"
+	where := "key IN (" + strings.Join(lookups, " UNION ALL ") + ") AND NOT (" + pluginNZBKeyFilter + ")"
 	if b.Key != 0 {
 		compatible = append([]string{"catalog_key=0"}, compatible...)
 		where += " AND (catalog_key=? OR (" + strings.Join(compatible, " AND ") + "))"
@@ -106,12 +106,28 @@ func RekeyTitle(ctx context.Context, tx *sql.Tx, old, next *core.Title, explicit
 	values := []any{next.Key, next.Type, next.IDs.TMDB, next.IDs.TVDB, strings.ToLower(strings.TrimSpace(next.IDs.IMDB)), releaseparse.NormalizeTitle(next.Title), next.Year}
 	if !explicit {
 		set = "catalog_key=?"
-		if _, err := tx.ExecContext(ctx, "UPDATE vault_releases SET "+set+" WHERE owner_match=1 AND "+where, append([]any{next.Key}, args...)...); err != nil {
+		if err := rekeyVaultParts(ctx, tx, "UPDATE vault_releases SET "+set+" WHERE owner_match=1 AND "+where, append([]any{next.Key}, args...)...); err != nil {
 			return err
 		}
 		set = "catalog_key=?, title_type=?, tmdb=?, tvdb=?, imdb=?, title_key=?, year=?"
 		where = "owner_match=0 AND " + where
 	}
-	_, err := tx.ExecContext(ctx, "UPDATE vault_releases SET "+set+" WHERE "+where, append(values, args...)...)
-	return err
+	return rekeyVaultParts(ctx, tx, "UPDATE vault_releases SET "+set+" WHERE "+where, append(values, args...)...)
+}
+
+func rekeyVaultParts(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query+" RETURNING key", args...)
+	if err != nil {
+		return err
+	}
+	keys, err := readVaultPartKeys(rows)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := publishVaultParts(ctx, tx, key, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -105,20 +105,6 @@ type Exports struct {
 // ExportOption customises Exports.
 type ExportOption func(*Exports)
 
-// WithExportBaseURL points Exports at another host (tests, mirrors).
-func WithExportBaseURL(u string) ExportOption {
-	return func(e *Exports) { e.base = strings.TrimRight(u, "/") }
-}
-
-// WithExportHTTPClient replaces the download client.
-func WithExportHTTPClient(c *http.Client) ExportOption { return func(e *Exports) { e.client = c } }
-
-// WithExportClock sets the clock that picks the export day.
-func WithExportClock(now func() time.Time) ExportOption { return func(e *Exports) { e.now = now } }
-
-// WithExportBackoff sets the first retry delay of a failed download.
-func WithExportBackoff(d time.Duration) ExportOption { return func(e *Exports) { e.backoff = d } }
-
 // NewExports keeps downloaded exports in dir (created on first use).
 func NewExports(dir string, log *slog.Logger, opts ...ExportOption) *Exports {
 	if log == nil {
@@ -359,6 +345,7 @@ func (e *Exports) fetchOnce(ctx context.Context, cache *exportCache, url, final 
 		return err
 	}
 	req.Header.Set("User-Agent", httpclient.UserAgent())
+	requestCounter("export").Add(1)
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return err
@@ -424,20 +411,6 @@ func (e *Exports) fetchOnce(ctx context.Context, cache *exportCache, url, final 
 }
 
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
-
-// ParseExport streams a gzip JSON Lines export, calling fn (if not nil) for
-// each well-formed row with a positive id. Blank lines are skipped; lines
-// that do not decode, or are longer than 64 KiB, are counted as malformed
-// and skipped. A UTF-8 BOM and CRLF line ends are accepted. A truncated or
-// corrupt gzip stream is an error (the gzip trailer's CRC and length are
-// checked at the end). Memory is bounded by one line.
-func ParseExport(r io.Reader, fn func(ExportRow) error) (rows, malformed int, err error) {
-	var named func(ExportRow, string) error
-	if fn != nil {
-		named = func(row ExportRow, _ string) error { return fn(row) }
-	}
-	return parseExport(context.Background(), r, named, false)
-}
 
 // ParseExportNamed is ParseExport that also passes each row's original
 // title (movies) or original name (series).

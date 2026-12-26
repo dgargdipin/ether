@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -31,7 +30,7 @@ func (i *instance) audioLyrics(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.resolveItemKey(r, v, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -207,10 +206,11 @@ func (i *instance) embyItemSubtitle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	key := i.embyLyricItemKey(r, v, r.PathValue("id"))
+	key, keyErr := i.resolveItemKey(r, v, r.PathValue("id"))
+	sourceKey, sourceErr := i.resolveItemKey(r, v, r.PathValue("source"))
 	index, err := strconv.Atoi(r.PathValue("index"))
-	if !key.IsPluginKey() || err != nil || index < 0 ||
-		i.embyLyricItemKey(r, v, r.PathValue("source")) != key {
+	// Every version of an item shares one lyric resource.
+	if keyErr != nil || sourceErr != nil || !key.IsPluginKey() || err != nil || index < 0 || sourceKey != key {
 		http.NotFound(w, r)
 		return
 	}
@@ -233,26 +233,6 @@ func (i *instance) embyItemSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonReply(w, map[string]any{"TrackEvents": embyLyricTrackEvents(lyrics)})
-}
-
-// Each version of an item shares one lyric resource. The index is local to
-// the detail response and may change as media stream facts become available.
-func (i *instance) embyLyricItemKey(r *http.Request, viewer *frontend.Viewer, id string) frontend.RatingKey {
-	if key, err := ids.ParseRatingKeyGUID(id); err == nil {
-		return key
-	}
-	if i.host.VersionHandles == nil {
-		return 0
-	}
-	scope, err := i.versionScope(r, viewer)
-	if err != nil {
-		return 0
-	}
-	version, err := i.host.VersionHandles.Resolve(i.identityContext(r), scope, id)
-	if err != nil {
-		return 0
-	}
-	return version.Item
 }
 
 // embyLyricTrackEvents renders lyrics as Emby subtitle events. Synced lines

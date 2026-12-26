@@ -146,10 +146,10 @@ func TestSystemEventsViewerAndAuthDomains(t *testing.T) {
 	a.onAuthViewerEvent(auth.ViewerEvent{Kind: "merged", FromViewerID: 9, IntoViewerID: 7, Actor: "owner"})
 	a.onAuthViewerEvent(auth.ViewerEvent{Kind: "grant_revoked", ViewerID: 7, Reason: "sign_out", Actor: "owner"})
 	a.onSafetyPolicyUpdated(7, safety.Policy{RemoteDisabled: true, MaxBitrateKbps: 8000, BlockedGenres: []string{"Horror"}, Bedtime: &core.Bedtime{Time: "22:00", WakeTime: "07:00"}})
-	a.onStateEvent(state.Event{Kind: state.EventScrobble, UserID: 7, Key: core.MovieKey(603), Completed: true})
-	a.onStateEvent(state.Event{Kind: state.EventRated, UserID: 7, Key: core.MovieKey(603), Rating: 9.0})
+	a.onStateEvent(t.Context(), state.Event{Kind: state.EventScrobble, UserID: 7, Key: core.MovieKey(603), Completed: true})
+	a.onStateEvent(t.Context(), state.Event{Kind: state.EventRated, UserID: 7, Key: core.MovieKey(603), Rating: 9.0})
 	// Imported watch history must NOT fire viewer.watch.scrobbled.
-	a.onStateEvent(state.Event{Kind: state.EventScrobble, UserID: 7, Key: core.MovieKey(604), Imported: true})
+	a.onStateEvent(t.Context(), state.Event{Kind: state.EventScrobble, UserID: 7, Key: core.MovieKey(604), Imported: true})
 
 	// Auth login, device registration (dedup), new IP detection, token expired, cert renewed.
 	a.emitLoginSucceeded(7, "alex", "password", "Vela", "tvOS", "192.168.1.10")
@@ -451,5 +451,26 @@ func TestObserveClusterMembershipCoalescesBursts(t *testing.T) {
 	}
 	if got := len(rec.OfType(events.EventClusterNodeJoined)); got != 1 {
 		t.Fatalf("EventClusterNodeJoined emitted %d times, want 1", got)
+	}
+}
+
+// The watchlist availability event counts every viewer who saved the title.
+func TestWatchlistAvailableCountsViewers(t *testing.T) {
+	a, rec := newSystemEventsTestApp(t)
+	a.db = store.OpenTest(t)
+	ctx := context.Background()
+	key := core.MovieKey(603)
+	for _, row := range []struct {
+		user   int64
+		source string
+	}{{7, "manual"}, {7, "plex"}, {8, "manual"}, {9, "plex"}, {0, "plex-friends-rss"}} {
+		if _, err := a.db.ExecContext(ctx, `INSERT INTO watchlist_items(user_id,item_key,source,title,added) VALUES(?,?,?,'{}',1)`, row.user, int64(key), row.source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.onWatchlistAvailable(ctx, 7, key)
+	p := decodePayload[events.LibraryTitleAvailablePayload](t, rec.WaitFor(t, events.EventLibraryTitleAvailable, 2*time.Second))
+	if p.WatchedByCount != 3 {
+		t.Fatalf("WatchedByCount = %d, want 3", p.WatchedByCount)
 	}
 }

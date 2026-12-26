@@ -10,11 +10,29 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-// preferVideoCopy holds the primary while verifying compatible alternatives
-// within the existing alternate preparation budget. It can also verify an
-// alternate that avoids tone mapping a 4K source.
+const (
+	optionalVideoCopyBudget = 200 * time.Millisecond
+	// videoCopyBudget is for a source that would not play, or not in real
+	// time, as it is.
+	videoCopyBudget = 3 * time.Second
+)
+
+// toneMapsOnProcessor reports that no graphics card takes the HDR out of this
+// 4K film. That can be slower than the film: a server with two cores needed 6
+// seconds for the first piece and 23 for a later one.
+func (m *Manager) toneMapsOnProcessor(info core.MediaInfo, d core.Decision) bool {
+	tc, ok := m.deps.Transcoder.(interface {
+		ToneMapsOnProcessor(core.MediaInfo, core.Decision) bool
+	})
+	return ok && tc.ToneMapsOnProcessor(info, d)
+}
+
+// preferVideoCopy gives a fast compatible alternative a chance to avoid a
+// video encode. A source that cannot use an encoder, or only the processor for
+// 4K HDR, still needs the full alternate budget to find a playable copy.
 func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.QualityProfile, primary *generation, tried []string) *generation {
 	videoOff := m.videoOff(s.caps)
 	// A disc open keeps the authored disc it resolved. A video file that copies
@@ -40,6 +58,15 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		return nil
 	}
 
+	// The viewport is an Auto output preference. Preserve the saved source
+	// even when SDR delivery of that source still requires tone mapping.
+	if s.caps.Protocol == "vela" && opts.SDRViewportMaxWidth >= 2 && opts.SDRViewportMaxHeight >= 2 {
+		_, remembered := m.rememberedChoiceMatch(ctx, s, primary.releaseID())
+		if remembered || m.RememberedVersionMatches(ctx, s.user.ID, s.title, primary.res.Release) {
+			return nil
+		}
+	}
+
 	decide := selection.Decide
 	if decide == nil {
 		decide = func(info core.MediaInfo, _ *core.Resolution) core.Decision {
@@ -57,9 +84,15 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	slot, _ := m.deps.Transcoder.(interface{ VideoEncoderBusy(string) bool })
 	encoderBusy := slot != nil && slot.VideoEncoderBusy(s.caps.MultiviewGroup)
 	v := info.Video()
-	avoidToneMapping := d.ToneMap && warmResolutionHeight(v.Width, v.Height) >= 2160
+	uhdSource := v != nil && core.ResolutionTier(v.Width, v.Height) == 2160
+	avoidToneMapping := d.ToneMap && uhdSource
+	// Even with free encoder slots, keeping HDR in a 4K encode can be
+	// too slow to start. Prefer a verified 4K copy over that work without
+	// depending on the hardware route the encoder eventually takes.
+	preferUHDHDRCopy := s.caps.Protocol == "vela" && uhdSource && !s.caps.EffectiveAlwaysEncodeVideo() &&
+		m.config().Resolver.PreferDirectVersions != "off" && transcode.HDROutput(info, d)
 	canUseEncoder := !videoOff && !encoderBusy
-	if (canUseEncoder && !avoidToneMapping) || (!canUseEncoder && !opts.DirectPlay && !opts.DirectStream) {
+	if (!opts.DirectPlay && !opts.DirectStream) || (canUseEncoder && !avoidToneMapping && !preferUHDHDRCopy) {
 		return nil
 	}
 	wanted, _ := m.wantedAudioLanguages(s, profile)
@@ -74,7 +107,8 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	keepPreferredAudio := !info.Estimated && preferredAudio(info)
 	compatible := func(info core.MediaInfo, res *core.Resolution) bool {
 		if v := info.Video(); v == nil || v.Codec == "" ||
-			profile.MinHeight > 0 && warmResolutionHeight(v.Width, v.Height) < profile.MinHeight {
+			profile.MinHeight > 0 && warmResolutionHeight(v.Width, v.Height) < profile.MinHeight ||
+			canUseEncoder && preferUHDHDRCopy && core.ResolutionTier(v.Width, v.Height) != 2160 {
 			return false
 		}
 		d := decide(info, res)
@@ -85,7 +119,19 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 			(opts.DirectStream && d.Kind != "" && d.Kind != core.DecisionDirectPlay && d.VideoCopy)
 	}
 
-	ctx, cancel := context.WithTimeout(withDeferredGenerationFills(ctx), 3*time.Second)
+	budget := optionalVideoCopyBudget
+	if !canUseEncoder || avoidToneMapping && m.toneMapsOnProcessor(info, d) {
+		budget = videoCopyBudget
+	}
+	if deadline, ok := ctx.Deadline(); ok && canUseEncoder {
+		// Leave time for the primary's own admission near the flight deadline.
+		left := time.Until(deadline)
+		if left <= 2*optionalVideoCopyBudget {
+			return nil
+		}
+		budget = min(budget, left/2)
+	}
+	ctx, cancel := context.WithTimeout(withDeferredGenerationFills(ctx), budget)
 	defer cancel()
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
 	estimator, _ := m.deps.Resolver.(interface {
@@ -94,7 +140,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	alternates := primary.res.Alternates
 	if ranked, ok := m.deps.Resolver.(interface {
 		PlaybackAlternates(context.Context, core.ResolveRequest, core.QualityProfile, *core.Resolution) []core.Release
-	}); ok {
+	}); ok && ctx.Value(velaReplayAlternatesKey{}) != true {
 		user := m.effectiveResolveUser(ctx, s.user)
 		req := core.ResolveRequest{Title: s.title, Client: s.caps, User: &user, Exclude: tried}
 		alternates = ranked.PlaybackAlternates(ctx, req, profile, primary.res)
@@ -120,6 +166,9 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		}
 	}
 	ctx = m.withPreloadedReleaseProbes(ctx, pool)
+	if len(primary.res.VerifiedAlternates) > 0 {
+		ctx = context.WithValue(ctx, verifiedAlternatesKey{}, primary.res.VerifiedAlternates)
+	}
 	var candidates []core.Release
 	for _, alt := range pool {
 		if ctx.Err() != nil || len(candidates) >= failoverRaceWidth {
@@ -174,13 +223,23 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	fallback := func(size int64) core.MediaInfo { return core.MediaInfo{Size: size, Estimated: true} }
 	g, _, err := m.raceGenerations(ctx, s, tried, candidates, fallback, failoverRaceWidth, verify, nil, false, nil)
 	if g == nil {
-		m.log.Warn("keeping the selected version after checking alternatives", "session", s.id, "candidates", len(candidates), "err", err, "reason", d.Reason)
+		if ctx.Err() != nil {
+			m.log.Debug("alternative checks did not finish before playback", "session", s.id, "candidates", len(candidates))
+			if canUseEncoder && !info.Estimated && primary.res.SelectionDetail == "" {
+				kept := *primary.res
+				kept.SelectionDetail = readyWhileCheckingReason
+				primary.res = &kept
+			}
+			return nil
+		}
+		m.log.Debug("keeping the selected version after checking alternatives", "session", s.id, "candidates", len(candidates), "err", err, "reason", d.Reason)
 		return nil
 	}
 	g.res.VersionSelector = primary.res.VersionSelector
 	switch {
 	case canUseEncoder:
 		g.res.AutoSelectionReason = core.AutoSourceSelection
+		g.res.SelectionDetail = "This release can play with less video processing."
 	case videoOff:
 		g.res.AutoSelectionReason = core.AutoEncoderDisabled
 		g.res.SelectionDetail = "The higher-ranked version needed video encoding and video transcoding was disabled"

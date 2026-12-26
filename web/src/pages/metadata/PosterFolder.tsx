@@ -53,7 +53,7 @@ export function PosterFolder({
   return (
     <div className="space-y-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="min-w-40 flex-1">
+        <div className="min-w-0 flex-1 sm:min-w-40">
           <Input
             aria-label={t("Poster folder")}
             readOnly
@@ -91,7 +91,7 @@ export function PosterFolder({
         }}
         title={t("Choose folder")}
         footer={
-          <div className="flex w-full justify-end gap-2">
+          <div className="flex w-full flex-wrap justify-end gap-2">
             <Button variant="ghost" size="sm" disabled={busy} onClick={() => setOpen(false)}>
               {t("Cancel")}
             </Button>
@@ -135,7 +135,7 @@ export function PosterFolder({
                       )}
                       <button
                         type="button"
-                        className="text-fg-muted hover:text-fg hover:underline disabled:opacity-50"
+                        className="text-fg-muted hover:text-fg hover:underline disabled:opacity-50 max-md:inline-flex max-md:min-h-10 max-md:items-center"
                         disabled={disabled || busy}
                         onClick={() => void browse(crumb.path)}
                       >
@@ -152,7 +152,7 @@ export function PosterFolder({
                 {t("Found {count} posters", { count: listing.posters })}
                 {listing.limited ? "+" : ""}
               </p>
-              <div className="max-h-96 overflow-auto divide-y divide-border rounded-xl border border-border">
+              <div className="divide-y divide-border rounded-xl border border-border md:max-h-96 md:overflow-auto">
                 {listing.directories.map((name) => (
                   <button
                     type="button"

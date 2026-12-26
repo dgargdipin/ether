@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -13,6 +14,7 @@ import (
 type NodeControlRecord struct {
 	Version  int64
 	Document []byte
+	SeenAt   time.Time
 }
 
 var ErrNodeControlConflict = errors.New("node control conflict")
@@ -29,8 +31,21 @@ type NodeControls struct{ db *sql.DB }
 func NewNodeControls(db *sql.DB) *NodeControls { return &NodeControls{db: db} }
 func (s *NodeControls) Load(ctx context.Context, node, boot string) (NodeControlRecord, error) {
 	var r NodeControlRecord
-	err := s.db.QueryRowContext(ctx, `SELECT version,document FROM clusterconfig_node_control WHERE node_id=? AND boot=?`, node, boot).Scan(&r.Version, &r.Document)
+	var milliseconds int64
+	err := s.db.QueryRowContext(ctx, `SELECT version,document,`+store.ClockMillisSQL(store.DialectOf(s.db))+
+		` FROM clusterconfig_node_control WHERE node_id=? AND boot=?`, node, boot).Scan(&r.Version, &r.Document, &milliseconds)
+	if err == nil {
+		r.SeenAt = time.UnixMilli(milliseconds).UTC()
+	}
 	return r, err
+}
+
+func (s *NodeControls) Now(ctx context.Context) (time.Time, error) {
+	ms, err := store.ClockMillis(ctx, store.DialectOf(s.db), s.db)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(ms).UTC(), nil
 }
 func (s *NodeControls) Initialize(ctx context.Context, node, boot string, doc []byte) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO clusterconfig_node_control(node_id,boot,version,document) VALUES(?,?,0,?) ON CONFLICT(node_id,boot) DO NOTHING`, node, boot, string(doc))

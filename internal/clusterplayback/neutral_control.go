@@ -69,6 +69,9 @@ func (r *Runtime) forwardNeutralControlOnce(ctx context.Context, a frontend.Sess
 	if !r.policy(a.Protocol).DistributedBindings {
 		return "", false, nil
 	}
+	if r.isLocalFallbackExecution(id) {
+		return "", false, nil
+	}
 	if !r.Allocated(id) {
 		return "", false, nil
 	}

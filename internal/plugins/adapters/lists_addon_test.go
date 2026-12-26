@@ -230,9 +230,10 @@ func TestAddonCatalogForeignIDFallbackPartialSkipAndHomeDesignerRow(t *testing.T
 	user := &core.User{ID: 1, Username: "owner", IsOwner: true}
 	// First read triggers the non-blocking background build; once built,
 	// SetOnBuilt invalidates personalize owner-row caches so Home serves it.
+	// Wait for that outcome itself: a loaded race runner can take longer
+	// than any fixed allowance, and the package timeout still bounds a miss.
 	var foundRow *core.HomeRow
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	for t.Context().Err() == nil {
 		homePrev, err := h.pers.PreviewHome(ctx, user, core.HubContext{Device: "tv"}, "home", 20)
 		if err != nil {
 			t.Fatal(err)

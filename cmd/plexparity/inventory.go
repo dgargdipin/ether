@@ -40,6 +40,13 @@ func missingRoutes() []string {
 	paths = append(paths, "/downloadQueue/1", "/downloadQueue/1/items", "/downloadQueue/1/items/1", "/downloadQueue/1/item/1/decision", "/downloadQueue/1/item/1/media", "/transcode/sessions/1")
 	paths = append(paths, "/library/parts/1/indexes/sd", "/library/parts/1/indexes/sd/0", "/library/metadata/1/subtitles", "/library/streams/1", "/video/:/transcode/universal/subtitles")
 	paths = append(paths, "/livetv/sessions/1/0/dash/0/header", "/livetv/sessions/1/0/relay/0.ts", "/livetv/sessions/1/0/resource/1")
+	// These Plex client routes have no offline PMS
+	// capture. Match their concrete paths in the inventory audit.
+	paths = append(paths,
+		"/hubs/sections/1/manage",
+		"/library/sections/1/recommended",
+		"/tv.plex.providers.epg.xmltv:1/watchnow/categories/1/channels",
+	)
 	var missing []string
 	for _, route := range server.RouteInventory().Routes {
 		if route.Method != http.MethodGet || unprobedRoutes[route.Pattern] != "" {
@@ -95,7 +102,11 @@ var unprobedRoutes = map[string]string{
 	"/tv.plex.providers.epg.xmltv:1/lineups/dvr/channels/featured": "owner guide featured channels have no recorded PMS baseline",
 	"/tv.plex.providers.epg.xmltv:1/sections":                      "owner guide sections have no recorded PMS baseline",
 	"/tv.plex.providers.epg.xmltv:1/watchnow/tonight":              "current programme window has no recorded PMS baseline",
-	"/library/metadata/{key}/theme/{version}":                      "theme audio requires an owner-enabled cache and version digest absent from the offline world",
+	// Themed Live now shelves (beta 5) page through Ether's own Home rows;
+	// PMS has no such provider route. internal/frontends/plex
+	// TestLiveHomeRowRoute covers the listing and the unknown-row answer.
+	"/tv.plex.providers.epg.xmltv:1/home/{row}": "Ether Live now shelf paging; no PMS equivalent",
+	"/library/metadata/{key}/theme/{version}":   "theme audio requires an owner-enabled cache and version digest absent from the offline world",
 	// These 0.3.26 routes have no offline baseline. The provider search
 	// alias and local programme artwork are covered by the Plex frontend's
 	// Live TV search and API tests.

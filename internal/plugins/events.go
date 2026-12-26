@@ -150,7 +150,7 @@ func (m *Manager) HandleBusEvent(ctx context.Context, env events.Envelope) {
 	if len(payload) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
-	m.fanOutEvent(ctx, env.Type, names, Event{
+	m.fanOutEvent(env.CarryQueryStats(ctx), env.Type, names, Event{
 		ID:       id,
 		Name:     env.Type,
 		At:       at,
@@ -496,6 +496,9 @@ func (m *Manager) runScheduledCall(ctx context.Context, flight *scheduleFlight, 
 	if m.scheduleInFlight[key] == flight {
 		delete(m.scheduleInFlight, key)
 		if started != nil {
+			started.mu.Lock()
+			started.status.scheduleCall = callPath
+			started.mu.Unlock()
 			if m.scheduleJobs == nil {
 				m.scheduleJobs = map[string]*actionJob{}
 			}
@@ -515,7 +518,7 @@ func (m *Manager) runScheduledCall(ctx context.Context, flight *scheduleFlight, 
 	switch {
 	case err != nil && ctx.Err() == nil:
 		jobErr = m.store.redactKnown(context.Background(), pluginID, err.Error())
-	case startErr != nil:
+	case startErr != nil && ctx.Err() == nil && !errors.Is(startErr, ErrBusy):
 		jobErr = m.store.redactKnown(context.Background(), pluginID, startErr.Error())
 	case err == nil && resp.Status >= 400:
 		redact := func(s string) string {
@@ -544,7 +547,7 @@ func (m *Manager) Run(ctx context.Context) {
 	inspectorTick := time.NewTicker(250 * time.Millisecond)
 	defer inspectorTick.Stop()
 	defer func() {
-		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		m.flushFetchTraffic(flushCtx)
 		m.flushAdapterCalls(flushCtx)
@@ -620,6 +623,7 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 	}
 	cancelRetries()
 	m.refreshOnAir(ctx, recs, now)
+	var pendingOutbox map[string]bool
 	for _, r := range recs {
 		if !m.deps.ScheduleManifestRefreshExternally && r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" && m.isLeader() {
 			// Stremio add-ons change catalogs and resources without a
@@ -684,7 +688,7 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 				m.mu.Unlock()
 				return
 			}
-			if m.scheduleBusyLocked(r.ID, job.Call) {
+			if m.runtimeReplacing[r.ID] || m.scheduleBusyLocked(r.ID, job.Call) {
 				m.mu.Unlock()
 				continue
 			}
@@ -707,7 +711,14 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 			m.mu.Unlock()
 			go m.runScheduledCall(callCtx, flight, r.ID, job.Call, key)
 		}
-		_ = m.DeliverOutbox(ctx, r.ID)
+		// Read the durable queue once per pass. Old events and events queued
+		// by another node are picked up even without a local subscription.
+		if pendingOutbox == nil {
+			pendingOutbox = m.store.pendingOutboxPlugins(ctx)
+		}
+		if pendingOutbox[r.ID] {
+			_ = m.DeliverOutbox(ctx, r.ID)
+		}
 		// Capability refreshes ride the schedule: list sources and
 		// channels declare their own refresh in contributes.
 		m.maybeRefresh(ctx, r, now)

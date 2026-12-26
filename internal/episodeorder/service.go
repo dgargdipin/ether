@@ -10,12 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -39,6 +39,7 @@ type Preference struct {
 type cachedLayout struct {
 	value   *layout
 	expires time.Time
+	local   bool
 }
 type Service struct {
 	db          *sql.DB
@@ -47,6 +48,7 @@ type Service struct {
 	mu          sync.Mutex
 	cache       map[string]cachedLayout
 	groupsCache map[string]groupSnapshot
+	groupWrites *store.Outbox[string, groupWrite]
 	generation  uint64 // changes whenever preferences or groups invalidate in-flight layouts
 
 	invalMu sync.Mutex
@@ -102,52 +104,24 @@ func (s *Service) groups(ctx context.Context, key core.RatingKey) ([]tmdb.Episod
 	return groups, err
 }
 
-func (s *Service) userPreferences(ctx context.Context, user int64) (map[core.RatingKey]Preference, error) {
+func (s *Service) preferenceMemoPrefix(user int64) string {
 	s.mu.Lock()
 	gen := s.generation
 	s.mu.Unlock()
-	key := fmt.Sprintf("episodeorder:prefs:%p:%d:%d", s, gen, user)
-	return reqmemo.Do(ctx, key, func() (map[core.RatingKey]Preference, error) {
-		rows, err := s.db.QueryContext(ctx, `SELECT user_id,show_key,group_id,specials FROM episodeorder_preferences WHERE user_id IN (0,?) ORDER BY user_id ASC`, user)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		out := map[core.RatingKey]Preference{}
-		for rows.Next() {
-			var uid, show int64
-			var p Preference
-			if err := rows.Scan(&uid, &show, &p.GroupID, &p.Specials); err != nil {
-				return nil, err
-			}
-			p.Inherited = user != 0 && uid == 0
-			out[core.RatingKey(show)] = p
-		}
-		return out, rows.Err()
-	})
+	return fmt.Sprintf("episodeorder:prefs:%p:%d:%d:", s, gen, user)
 }
 
 func (s *Service) Preference(ctx context.Context, user int64, show core.RatingKey) (Preference, error) {
-	p := Preference{Specials: "last"}
-	// A list or detail page asks for many series' preferences; one indexed read
-	// per request answers Preference and Grouped for every series.
-	if reqmemo.Active(ctx) {
-		prefs, err := s.userPreferences(ctx, user)
-		if err != nil {
-			return p, err
+	return reqmemo.Do(ctx, s.preferenceMemoPrefix(user)+show.String(), func() (Preference, error) {
+		p := Preference{Specials: "last"}
+		var id int64
+		err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT user_id,group_id,specials FROM episodeorder_preferences WHERE show_key=? AND user_id IN (0,?) ORDER BY user_id DESC LIMIT 1`, []any{int64(show), user}, &id, &p.GroupID, &p.Specials)
+		if errors.Is(err, sql.ErrNoRows) {
+			return p, nil
 		}
-		if got, ok := prefs[show]; ok {
-			return got, nil
-		}
-		return p, nil
-	}
-	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT user_id,group_id,specials FROM episodeorder_preferences WHERE show_key=? AND user_id IN (0,?) ORDER BY user_id DESC LIMIT 1`, int64(show), user).Scan(&id, &p.GroupID, &p.Specials)
-	if errors.Is(err, sql.ErrNoRows) {
-		return p, nil
-	}
-	p.Inherited = user != 0 && id == 0
-	return p, err
+		p.Inherited = user != 0 && id == 0
+		return p, err
+	})
 }
 
 // Customized reports that the viewer's preferences, or the owner's
@@ -164,12 +138,12 @@ func (s *Service) Customized(ctx context.Context, u *core.User) (bool, error) {
 		s.mu.Unlock()
 		return reqmemo.Do(ctx, fmt.Sprintf("episodeorder:custom:%p:%d:%d", s, gen, uid), func() (bool, error) {
 			var custom bool
-			err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodeorder_preferences WHERE user_id IN (0,?) AND (group_id<>'' OR specials='hidden'))`, uid).Scan(&custom)
+			err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT EXISTS (SELECT 1 FROM episodeorder_preferences WHERE user_id IN (0,?) AND (group_id<>'' OR specials='hidden'))`, []any{uid}, &custom)
 			return custom, err
 		})
 	}
 	var custom bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodeorder_preferences WHERE user_id IN (0,?) AND (group_id<>'' OR specials='hidden'))`, uid).Scan(&custom)
+	err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT EXISTS (SELECT 1 FROM episodeorder_preferences WHERE user_id IN (0,?) AND (group_id<>'' OR specials='hidden'))`, []any{uid}, &custom)
 	return custom, err
 }
 
@@ -180,7 +154,7 @@ func (s *Service) HiddenSpecials(ctx context.Context, u *core.User) ([]core.Rati
 	if !s.groupsConfigured() {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT e.key, e.show_key
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT e.key, e.show_key
  FROM episodeorder_preferences p
  CROSS JOIN catalog_titles e
  LEFT JOIN catalog_episode_order o ON o.show_key=p.show_key
@@ -233,56 +207,105 @@ func (s *Service) HiddenSpecials(ctx context.Context, u *core.User) ([]core.Rati
 // the viewer: their own preference, else the owner's default. A show without
 // one keeps the canonical season tree, so a list can render it from the
 // catalogue without loading its layout title by title.
+type homeOrderReadKey struct{}
+
+func (s *Service) HomeGrouped(ctx context.Context, u *core.User, shows []core.RatingKey) (map[core.RatingKey]bool, error) {
+	return s.Grouped(context.WithValue(ctx, homeOrderReadKey{}, true), u, shows)
+}
+
 func (s *Service) Grouped(ctx context.Context, u *core.User, shows []core.RatingKey) (map[core.RatingKey]bool, error) {
 	grouped := map[core.RatingKey]bool{}
 	if len(shows) == 0 || !s.groupsConfigured() {
 		return grouped, nil
 	}
-	if reqmemo.Active(ctx) {
-		prefs, err := s.userPreferences(ctx, userID(u))
+	user := userID(u)
+	prefix := s.preferenceMemoPrefix(user)
+	unique := make(map[core.RatingKey]bool, len(shows))
+	keys := make([]core.RatingKey, 0, len(shows))
+	for _, key := range shows {
+		show := showKey(key)
+		if unique[show] {
+			continue
+		}
+		unique[show] = true
+		if p, ok := reqmemo.Lookup[Preference](ctx, prefix+show.String()); ok {
+			if p.GroupID != "" {
+				grouped[show] = true
+			}
+			continue
+		}
+		keys = append(keys, show)
+	}
+	// One indexed point read per requested show and preference owner. The
+	// viewer's row overrides the owner's row even if its group is empty.
+	requested := `SELECT DISTINCT CAST(value AS BIGINT) FROM json_each(?)`
+	join := ` LEFT JOIN episodeorder_preferences own ON own.show_key=k.show_key AND own.user_id=?
+ LEFT JOIN episodeorder_preferences def ON def.show_key=k.show_key AND def.user_id=0`
+	if store.DialectOf(s.db) == store.Postgres {
+		requested = `SELECT DISTINCT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+		join = ` LEFT JOIN LATERAL (SELECT * FROM episodeorder_preferences WHERE show_key=k.show_key AND user_id=? LIMIT 1) own ON true
+ LEFT JOIN LATERAL (SELECT * FROM episodeorder_preferences WHERE show_key=k.show_key AND user_id=0 LIMIT 1) def ON true`
+	}
+	if len(keys) > 0 {
+		encoded, err := json.Marshal(keys)
 		if err != nil {
-			return nil, err
+			return s.cachedGrouped(user, shows), err
 		}
-		for _, k := range shows {
-			sk := showKey(k)
-			if prefs[sk].GroupID != "" {
-				grouped[sk] = true
-			}
+		query := `WITH requested(show_key) AS (` + requested + `)
+ SELECT k.show_key,COALESCE(own.group_id,def.group_id,''),COALESCE(own.specials,def.specials,'last'),
+ own.show_key IS NULL AND def.show_key IS NOT NULL
+ FROM requested k` + join
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), query, string(encoded), user)
+		if err != nil {
+			return s.cachedGrouped(user, shows), err
 		}
-		return s.effectiveViewerGroups(ctx, grouped)
-	}
-	for len(shows) > 0 {
-		n := min(len(shows), 500)
-		args := []any{userID(u)}
-		for _, k := range shows[:n] {
-			args = append(args, int64(showKey(k)))
-		}
-		shows = shows[n:]
-		// Ascending, so the viewer's own row replaces the owner's default.
-		rows, e := s.db.QueryContext(ctx, `SELECT show_key,group_id FROM episodeorder_preferences WHERE user_id IN (0,?) AND show_key IN (?`+strings.Repeat(",?", n-1)+`) ORDER BY user_id ASC`, args...)
-		if e != nil {
-			return nil, e
-		}
+		prefs := make(map[core.RatingKey]Preference, len(keys))
 		for rows.Next() {
-			var show int64
-			var group string
-			if e = rows.Scan(&show, &group); e != nil {
+			var show core.RatingKey
+			var p Preference
+			if err := rows.Scan(&show, &p.GroupID, &p.Specials, &p.Inherited); err != nil {
 				rows.Close()
-				return nil, e
+				return s.cachedGrouped(user, shows), err
 			}
-			grouped[core.RatingKey(show)] = group != ""
+			prefs[show] = p
 		}
+		err = rows.Err()
 		rows.Close()
-		if e = rows.Err(); e != nil {
-			return nil, e
+		if err != nil {
+			return s.cachedGrouped(user, shows), err
+		}
+		for show, p := range prefs {
+			saved, _ := reqmemo.Do(ctx, prefix+show.String(), func() (Preference, error) { return p, nil })
+			if saved.GroupID != "" {
+				grouped[show] = true
+			}
 		}
 	}
-	for k, ok := range grouped {
-		if !ok {
-			delete(grouped, k)
+	effective, err := s.effectiveViewerGroups(ctx, grouped)
+	if err != nil {
+		return s.cachedGrouped(user, shows), err
+	}
+	if reqmemo.PageSnapshot(ctx) && ctx.Value(homeOrderReadKey{}) == nil {
+		s.preloadGroupLayouts(ctx, user, effective)
+	}
+	return effective, nil
+}
+
+// cachedGrouped uses only layouts already resolved for this viewer. Preference
+// changes invalidate these layouts along with their positions.
+func (s *Service) cachedGrouped(user int64, shows []core.RatingKey) map[core.RatingKey]bool {
+	out := make(map[core.RatingKey]bool)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for _, key := range shows {
+		show := showKey(key)
+		cached := s.cache[fmt.Sprintf("%d:%d", user, show)]
+		if cached.value != nil && now.Before(cached.expires) {
+			out[show] = true
 		}
 	}
-	return s.effectiveViewerGroups(ctx, grouped)
+	return out
 }
 
 func (s *Service) effectiveViewerGroups(ctx context.Context, grouped map[core.RatingKey]bool) (map[core.RatingKey]bool, error) {
@@ -303,7 +326,19 @@ func (s *Service) effectiveViewerGroups(ctx context.Context, grouped map[core.Ra
 	if err != nil {
 		return nil, err
 	}
+	if ctx.Value(homeOrderReadKey{}) != nil {
+		for _, key := range keys {
+			if _, found := shows[key]; !found {
+				delete(grouped, key)
+			}
+		}
+	}
 	for key, title := range shows {
+		if reqmemo.PageSnapshot(ctx) {
+			_, _ = reqmemo.Do(ctx, s.overlayShowMemoKey(key), func() (*core.Title, error) {
+				return &title, nil
+			})
+		}
 		if !allowsViewerOrder(title) {
 			delete(grouped, key)
 		}
@@ -346,19 +381,6 @@ func (s *Service) Reset(ctx context.Context, user int64, show core.RatingKey) er
 	return e
 }
 
-// MetadataGroup reads the shared group cache after verifying show ownership.
-func (s *Service) MetadataGroup(ctx context.Context, id int64, groupID string) (*tmdb.EpisodeGroup, error) {
-	g, err := s.metadataGroup(ctx, id, groupID)
-	if err != nil {
-		return nil, err
-	}
-	var raw tmdb.EpisodeGroup
-	if err := json.Unmarshal([]byte(g.body), &raw); err != nil {
-		return nil, err
-	}
-	return &raw, nil
-}
-
 func (s *Service) MetadataGroupMapping(ctx context.Context, id int64, groupID string) (*tmdb.GroupMapping, error) {
 	g, err := s.metadataGroup(ctx, id, groupID)
 	return g.mapping, err
@@ -385,15 +407,101 @@ type groupSnapshot struct {
 	mapping *tmdb.GroupMapping
 }
 
+type groupBody struct {
+	body string
+	at   int64
+}
+
+func (s *Service) groupBodyMemoKey(id string) string {
+	return fmt.Sprintf("episodeorder:group-body:%p:%s", s, id)
+}
+
+func (s *Service) groupEpisodesMemoKey(show core.RatingKey) string {
+	return fmt.Sprintf("episodeorder:group-episodes:%p:%d", s, show)
+}
+
+func (s *Service) preloadGroupLayouts(ctx context.Context, user int64, grouped map[core.RatingKey]bool) {
+	var shows []core.RatingKey
+	s.mu.Lock()
+	for show := range grouped {
+		cached, ok := s.cache[fmt.Sprintf("%d:%d", user, show)]
+		if !ok || !time.Now().Before(cached.expires) {
+			shows = append(shows, show)
+		}
+	}
+	s.mu.Unlock()
+	if len(shows) == 0 {
+		return
+	}
+	prefix := s.preferenceMemoPrefix(user)
+	var groups []string
+	seen := make(map[string]bool)
+	for _, show := range shows {
+		if pref, ok := reqmemo.Lookup[Preference](ctx, prefix+show.String()); ok && pref.GroupID != "" && !seen[pref.GroupID] {
+			groups = append(groups, pref.GroupID)
+			seen[pref.GroupID] = true
+		}
+	}
+	s.preloadGroupBodies(ctx, groups)
+	if catalog, ok := s.catalog.(interface {
+		StoredGrandchildren(context.Context, []core.RatingKey) (map[core.RatingKey][]core.Title, error)
+	}); ok {
+		if stored, err := catalog.StoredGrandchildren(ctx, shows); err == nil {
+			for show, episodes := range stored {
+				_, _ = reqmemo.Do(ctx, s.groupEpisodesMemoKey(show), func() ([]core.Title, error) {
+					return episodes, nil
+				})
+			}
+		}
+	}
+}
+
+func (s *Service) preloadGroupBodies(ctx context.Context, groups []string) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	encoded, _ := json.Marshal(groups)
+	keys := `SELECT value FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		keys = `SELECT value FROM json_array_elements_text(CAST(? AS JSON))`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db),
+		`SELECT id,body,updated_at FROM episodeorder_groups WHERE id IN (`+keys+`)`, string(encoded))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	found := make(map[string]groupBody)
+	for rows.Next() {
+		var id string
+		var body groupBody
+		if err := rows.Scan(&id, &body.body, &body.at); err != nil {
+			return err
+		}
+		found[id] = body
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range groups {
+		_, _ = reqmemo.Do(ctx, s.groupBodyMemoKey(id), func() (groupBody, error) {
+			return found[id], nil
+		})
+	}
+	return nil
+}
+
 // group reads the database before using the parsed cache, so a node always
 // validates the body currently committed by any writer.
 func (s *Service) group(ctx context.Context, id string, cachedOnly bool) (groupSnapshot, error) {
-	var body string
-	var at int64
-	err := s.db.QueryRowContext(ctx, `SELECT body,updated_at FROM episodeorder_groups WHERE id=?`, id).Scan(&body, &at)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return groupSnapshot{}, err
+	row, preloaded := reqmemo.Lookup[groupBody](ctx, s.groupBodyMemoKey(id))
+	if !preloaded {
+		err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT body,updated_at FROM episodeorder_groups WHERE id=?`, []any{id}, &row.body, &row.at)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return groupSnapshot{}, err
+		}
 	}
+	body, at := row.body, row.at
 	cached := s.decodeGroup(id, body)
 	force := core.MetadataRefreshRequested(ctx)
 	if cachedOnly || (cached.mapping != nil && !force && time.Since(time.Unix(at, 0)) < 24*time.Hour) {
@@ -419,6 +527,12 @@ func (s *Service) group(ctx context.Context, id string, cachedOnly bool) (groupS
 	}
 	next := groupSnapshot{body: string(encoded), mapping: mapping}
 	now := time.Now().Unix()
+	if s.groupWrites != nil && core.LocalResponse(ctx) {
+		// A browse can use the fetched mapping immediately. Its publication
+		// is independent of the request and checks the previously read body.
+		s.groupWrites.Enqueue(id, groupWrite{body: next.body, previous: body, at: now})
+		return next, nil
+	}
 	// A concurrent writer may have replaced the body while we were fetching.
 	// Keep its result rather than overwrite it with an older response.
 	result, err := s.db.ExecContext(ctx, `INSERT INTO episodeorder_groups(id,body,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at WHERE episodeorder_groups.body=? AND episodeorder_groups.body<>excluded.body`, id, next.body, now, body)
@@ -493,6 +607,12 @@ type layout struct {
 	positions  map[core.RatingKey]position
 	seasons    []core.Title
 	preference Preference
+	partial    bool
+}
+
+type episodeSnapshot struct {
+	items   []core.Title
+	partial bool
 }
 
 func userID(u *core.User) int64 {
@@ -518,8 +638,12 @@ func allowsViewerOrder(t core.Title) bool {
 		t.EpisodeOrder.Source == core.MetadataTMDB && t.EpisodeOrder.Kind == core.OrderAired)
 }
 
+func (s *Service) overlayShowMemoKey(key core.RatingKey) string {
+	return fmt.Sprintf("episodeorder:overlay-show:%p:%d", s, key)
+}
+
 func (s *Service) overlayShow(ctx context.Context, key core.RatingKey) (*core.Title, error) {
-	return reqmemo.Do(ctx, fmt.Sprintf("episodeorder:overlay-show:%p:%d", s, key), func() (*core.Title, error) {
+	return reqmemo.Do(ctx, s.overlayShowMemoKey(key), func() (*core.Title, error) {
 		if local, ok := s.catalog.(interface {
 			CachedGet(context.Context, core.RatingKey) (*core.Title, error)
 		}); ok {
@@ -532,7 +656,7 @@ func (s *Service) layout(ctx context.Context, u *core.User, k core.RatingKey) (*
 	l, _, err := s.layoutWithPref(ctx, u, k, nil)
 	return l, err
 }
-func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.RatingKey, loadEpisodes func() ([]core.Title, error)) (*layout, Preference, error) {
+func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.RatingKey, loadEpisodes func() (episodeSnapshot, error)) (*layout, Preference, error) {
 	if k.Allocated() || !s.groupsConfigured() {
 		return nil, Preference{Specials: "last"}, nil
 	}
@@ -545,8 +669,15 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	cached, ok := s.cache[cacheKey]
 	generation := s.generation
 	s.mu.Unlock()
-	if ok && time.Now().Before(cached.expires) {
+	local := core.LocalResponse(ctx)
+	if ctx.Value(homeOrderReadKey{}) == nil && ok && cached.value != nil && !cached.value.partial &&
+		time.Now().Before(cached.expires) && (!cached.local || local || !core.ColdDetail(ctx, show)) {
 		st, err := s.overlayShow(ctx, show)
+		if err != nil && store.CatalogueRead(ctx) &&
+			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			// The layout was already validated and is invalidated on preference changes.
+			return cached.value, cached.value.preference, nil
+		}
 		if err != nil || st == nil || !allowsViewerOrder(*st) {
 			return nil, Preference{}, err
 		}
@@ -563,21 +694,22 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	if e != nil || st == nil || !allowsViewerOrder(*st) {
 		return nil, Preference{}, e
 	}
-	g, e := s.group(ctx, p.GroupID, false)
+	g, e := s.group(ctx, p.GroupID, ctx.Value(homeOrderReadKey{}) != nil)
 	if errors.Is(e, tmdb.ErrNoKey) {
 		return nil, p, nil
 	}
-	if e != nil {
+	if e != nil || g.mapping == nil {
 		return nil, p, e
 	}
 	if loadEpisodes == nil {
 		loadEpisodes = s.episodeLoader(ctx, show)
 	}
-	eps, e := loadEpisodes()
+	snapshot, e := loadEpisodes()
 	if e != nil {
 		return nil, p, e
 	}
-	out := &layout{positions: map[core.RatingKey]position{}, preference: p}
+	eps := snapshot.items
+	out := &layout{positions: map[core.RatingKey]position{}, preference: p, partial: snapshot.partial}
 	byKey := map[core.RatingKey]core.Title{}
 	byID := map[int64]core.Title{}
 	for _, ep := range eps {
@@ -651,11 +783,11 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 		}
 	}
 	s.mu.Lock()
-	if s.generation == generation {
+	if s.generation == generation && len(out.seasons) != 0 && ctx.Value(homeOrderReadKey{}) == nil && !out.partial {
 		if len(s.cache) > 64 {
 			s.cache = map[string]cachedLayout{}
 		}
-		s.cache[cacheKey] = cachedLayout{out, time.Now().Add(time.Minute)}
+		s.cache[cacheKey] = cachedLayout{value: out, expires: time.Now().Add(time.Minute), local: local}
 	}
 	s.mu.Unlock()
 	return out, p, nil
@@ -715,9 +847,18 @@ func (s *Service) CachedVirtualSeason(ctx context.Context, u *core.User, k core.
 
 // The cold layout and its caller can share one read. A warm layout only
 // supplies coordinates and season summaries, never cached episode titles.
-func (s *Service) episodeLoader(ctx context.Context, show core.RatingKey) func() ([]core.Title, error) {
-	return sync.OnceValues(func() ([]core.Title, error) {
-		return s.catalog.Grandchildren(ctx, show)
+func (s *Service) episodeLoader(ctx context.Context, show core.RatingKey) func() (episodeSnapshot, error) {
+	return sync.OnceValues(func() (episodeSnapshot, error) {
+		if !core.CompleteEpisodeList(ctx, show) && !core.ColdDetail(ctx, show) {
+			if titles, found := reqmemo.Lookup[[]core.Title](ctx, s.groupEpisodesMemoKey(show)); found {
+				// A batch preload supplies stored rows without checking publication.
+				core.ReportPendingEpisodeList(ctx, show)
+				return episodeSnapshot{items: slices.Clone(titles), partial: true}, nil
+			}
+		}
+		readCtx, pending := core.TrackEpisodeList(ctx, show)
+		items, err := s.catalog.Grandchildren(readCtx, show)
+		return episodeSnapshot{items: items, partial: pending()}, err
 	})
 }
 
@@ -727,10 +868,15 @@ func (s *Service) Children(ctx context.Context, u *core.User, k core.RatingKey) 
 	}
 	load := s.episodeLoader(ctx, showKey(k))
 	l, pref, err := s.layoutWithPref(ctx, u, k, load)
+	coldShow := k.Kind() == core.KindShow && core.ColdDetail(ctx, k)
 	if err != nil {
+		if coldShow && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, core.ErrDetailPending) || errors.Is(err, core.ErrNotAvailable)) {
+			return s.canonicalChildren(ctx, k, pref)
+		}
 		return nil, err
 	}
-	if l == nil {
+	if l == nil || (coldShow && len(l.seasons) == 0) {
 		return s.canonicalChildren(ctx, k, pref)
 	}
 	if k.Kind() == core.KindShow {
@@ -741,7 +887,7 @@ func (s *Service) Children(ctx context.Context, u *core.User, k core.RatingKey) 
 		return nil, err
 	}
 	var children []core.Title
-	for _, ep := range items {
+	for _, ep := range items.items {
 		if pos, ok := l.positions[ep.Key]; ok && pos.season == k.Season() {
 			children = append(children, ep)
 		}
@@ -766,6 +912,65 @@ func (s *Service) canonicalChildren(ctx context.Context, k core.RatingKey, p Pre
 	return items, nil
 }
 
+// HomeGroups presents the stored episode groups for one candidate set.
+func (s *Service) HomeGroups(ctx context.Context, u *core.User, shows []core.RatingKey) (map[core.RatingKey]frontend.HomeEpisodeGroup, error) {
+	catalog, ok := s.catalog.(interface {
+		HomeGroupEpisodes(context.Context, []core.RatingKey) (map[core.RatingKey][]core.Title, error)
+	})
+	if !ok {
+		return nil, core.ErrUnsupported
+	}
+	out := make(map[core.RatingKey]frontend.HomeEpisodeGroup, len(shows))
+	memoKey := func(show core.RatingKey) string {
+		return fmt.Sprintf("episodeorder:home-group:%p:%d:%d", s, userID(u), show)
+	}
+	var missing []core.RatingKey
+	for _, show := range shows {
+		if group, ok := reqmemo.Lookup[frontend.HomeEpisodeGroup](ctx, memoKey(show)); ok {
+			out[show] = group
+		} else {
+			missing = append(missing, show)
+		}
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	episodes, err := catalog.HomeGroupEpisodes(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+	ctx = context.WithValue(ctx, homeOrderReadKey{}, true)
+	prefix := s.preferenceMemoPrefix(userID(u))
+	var groups []string
+	for _, show := range missing {
+		if p, ok := reqmemo.Lookup[Preference](ctx, prefix+show.String()); ok && p.GroupID != "" {
+			groups = append(groups, p.GroupID)
+		}
+	}
+	if err := s.preloadGroupBodies(ctx, groups); err != nil {
+		return nil, err
+	}
+	for _, show := range missing {
+		items := episodes[show]
+		l, pref, err := s.layoutWithPref(ctx, u, show, func() (episodeSnapshot, error) {
+			return episodeSnapshot{items: items, partial: true}, nil
+		})
+		if err != nil {
+			continue
+		}
+		group := frontend.HomeEpisodeGroup{Episodes: orderTitles(pref, items, l.episodePositions())}
+		if l != nil {
+			group.Seasons = slices.Clone(l.seasons)
+			group.Positions = make(map[core.RatingKey]frontend.HomeEpisodePosition, len(l.positions))
+			for key, pos := range l.positions {
+				group.Positions[key] = frontend.HomeEpisodePosition{Season: pos.season, Episode: pos.episode, Name: pos.name}
+			}
+		}
+		out[show], _ = reqmemo.Do(ctx, memoKey(show), func() (frontend.HomeEpisodeGroup, error) { return group, nil })
+	}
+	return out, nil
+}
+
 func (s *Service) Grandchildren(ctx context.Context, u *core.User, k core.RatingKey) ([]core.Title, error) {
 	load := s.episodeLoader(ctx, showKey(k))
 	l, pref, err := s.layoutWithPref(ctx, u, k, load)
@@ -779,7 +984,7 @@ func (s *Service) Grandchildren(ctx context.Context, u *core.User, k core.Rating
 	if err != nil {
 		return nil, err
 	}
-	return orderTitles(pref, items, l.episodePositions()), nil
+	return orderTitles(pref, items.items, l.episodePositions()), nil
 }
 
 // OrderStoredGrandchildren presents only the canonical episodes supplied by the caller.

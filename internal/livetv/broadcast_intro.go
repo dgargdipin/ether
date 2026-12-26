@@ -39,6 +39,7 @@ func (b *broadcast) blendIntro(now time.Time, target *transcode.RawFrame, fresh 
 	}
 	select {
 	case frame, ok := <-b.introFade.frames:
+		b.introFade.took()
 		if ok && validRawFrame(b.format, frame) {
 			b.introFadeFrame.ReleaseVideo()
 			b.introFadeFrame = frame

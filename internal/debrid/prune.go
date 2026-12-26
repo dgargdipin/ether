@@ -34,9 +34,23 @@ const (
 //     CachedTTL and UncachedTTL (knownFor ignores them), only when the row
 //     records no torrent id on the account (reuse, removal and streaming
 //     leases key on that id) and holds no live add claim;
-//   - debrid_leases and idle Real-Debrid add pacing rows past their retention margin.
+//   - debrid_leases and idle Real-Debrid add pacing rows past their retention margin;
+//   - add claims, after claimRetention, that were refused (no add was
+//     sent, or the provider refused it), whose item's removal is recorded,
+//     or that named a stream or a transfer. Every other claim may still
+//     name an item held on the account and is kept.
 func (s *Service) Prune(ctx context.Context) (int64, error) {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return 0, nil
+	}
+	for _, e := range s.active() {
+		if p := e.api; p != nil {
+			p.mu.Lock()
+			p.pruneKeepSends(p.clock())
+			p.mu.Unlock()
+		}
+	}
+	if s.db == nil {
 		return 0, nil
 	}
 	now := s.now()
@@ -47,12 +61,16 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		return total, err
 	}
 	ttl := max(s.opts.CachedTTL, s.opts.UncachedTTL)
-	// claimed_at is 0 when unclaimed; a claim older than the cutoff is long
-	// past claimStale, so its holder is gone.
+	// PostgreSQL can wait for a writer after choosing a batch. Check the
+	// current row again before deleting a newly claimed or confirmed item.
+	const eligible = `torrent_id='' AND checked_at<? AND (claimed_at<? OR
+ ((claimed_by LIKE 'sent/keep/%' OR claimed_by LIKE 'reconcile/%') AND claimed_at<?))`
 	cutoff := now.Add(-ttl - pruneMargin).Unix()
+	sentCutoff := now.Add(-keepSendWindow).Unix()
 	n, err := store.PruneBatched(ctx, s.db,
-		`DELETE FROM debrid_torrents WHERE (provider_id, info_hash) IN (SELECT provider_id, info_hash FROM debrid_torrents WHERE torrent_id='' AND checked_at<? AND claimed_at<? ORDER BY checked_at LIMIT ?)`,
-		cutoff, cutoff)
+		`DELETE FROM debrid_torrents WHERE `+eligible+` AND (provider_id, info_hash) IN
+ (SELECT provider_id, info_hash FROM debrid_torrents WHERE `+eligible+` ORDER BY checked_at LIMIT ?)`,
+		cutoff, cutoff, sentCutoff, cutoff, cutoff, sentCutoff)
 	total += n
 	if err != nil {
 		return total, err
@@ -71,6 +89,13 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 	if err != nil {
 		return total, err
 	}
+	n, err = store.PruneBatched(ctx, s.db,
+		`DELETE FROM debrid_keep_admission WHERE expires_at<? AND account IN (SELECT account FROM debrid_keep_admission WHERE expires_at<? ORDER BY expires_at LIMIT ?)`,
+		now.Add(-pruneMargin).Unix(), now.Add(-pruneMargin).Unix())
+	total += n
+	if err != nil {
+		return total, err
+	}
 	// Verification reads already ignore expired answers. Reclaim them
 	// and enforce the cache's count limit on maintenance, outside adds.
 	n, err = store.PruneBatched(ctx, s.db,
@@ -84,5 +109,10 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		`DELETE FROM debrid_answers WHERE (account,info_hash,file_key) IN
 		(SELECT account,info_hash,file_key FROM debrid_answers ORDER BY expires_at DESC,account DESC,info_hash DESC,file_key DESC
 		LIMIT ? OFFSET `+strconv.Itoa(answerLimit)+`)`)
-	return total + n, err
+	total += n
+	if err != nil {
+		return total, err
+	}
+	s.claims.prune(now.Add(-claimRetention))
+	return total, nil
 }

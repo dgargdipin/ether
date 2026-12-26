@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 // A large series must never turn a detail-family GET into per-season or
@@ -116,7 +117,7 @@ func TestDetailFamilyQueryBudget(t *testing.T) {
 				for _, s := range stats.Statements() {
 					t.Logf("x%d %s", s.Count, s.SQL)
 				}
-				t.Errorf("budget=%d queries=%d writes=%d", budget, stats.Queries(), stats.Writes())
+				perfbudget.Exceeded(t, "query limit=%d queries=%d writes=%d (want 0 writes)", budget, stats.Queries(), stats.Writes())
 			}
 		})
 	}
@@ -169,8 +170,11 @@ func detailBudgetMediaBrowser(t *testing.T, db *sql.DB, watch *state.State, show
 				w := httptest.NewRecorder()
 				inst.Handler().ServeHTTP(w, r)
 				t.Logf("status=%d queries=%d writes=%d rows=%d", w.Code, stats.Queries(), stats.Writes(), stats.Rows())
-				if w.Code != 200 || stats.Queries() > budget || stats.Writes() != 0 {
-					t.Fatalf("status=%d queries=%d writes=%d body=%s", w.Code, stats.Queries(), stats.Writes(), w.Body)
+				if w.Code != 200 {
+					t.Fatalf("status=%d body=%s", w.Code, w.Body)
+				}
+				if stats.Queries() > budget || stats.Writes() != 0 {
+					perfbudget.Exceeded(t, "query limit=%d queries=%d writes=%d (want 0 writes)", budget, stats.Queries(), stats.Writes())
 				}
 			})
 		}

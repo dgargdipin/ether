@@ -14,7 +14,7 @@ export ETHER_LAB_PREFIX="$prefix" ETHER_LAB_NAMESPACE="$namespace"
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 export KUBECONFIG="$state/kubeconfig" PATH="$state/bin:$PATH"
 [[ $(kubectl config current-context) == "$context" ]] || exit 64
-[[ ! -e /data/bb/thread-storage/batch-gate.active ]] || { echo 'batch gate has priority' >&2; exit 75; }
+[[ ! -e ${ETHER_HEAVY_IO_DIR:?}/batch-gate.active ]] || { echo 'batch gate has priority' >&2; exit 75; }
 kubectl -n "$namespace" get statefulset ${namespace}-pg -o json > "$state/pg-before-tmpfs.json"
 # Refuse a repeat migration: a tmpfs pod replacement would destroy its live DB.
 python3 - "$state/pg-before-tmpfs.json" "$namespace" <<'PY'

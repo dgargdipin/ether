@@ -20,6 +20,10 @@ func (s *Service) PatchItemPlayback(ctx context.Context, viewer *core.Viewer, ke
 	if err != nil {
 		return err
 	}
+	key, err = s.resolveTitleAlias(ctx, key)
+	if err != nil {
+		return err
+	}
 	title, err := s.playable(ctx, v, key)
 	if err != nil {
 		return err

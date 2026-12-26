@@ -563,8 +563,8 @@ function VideoSection({
             htmlFor="preroll-path"
             hint={t("The full path to a video Ether can read. Ether uses it when you save.")}
           >
-            <div className="flex gap-2">
-              <div className="relative flex-1">
+            <div className="flex flex-wrap gap-2">
+              <div className="relative min-w-0 flex-1">
                 <Server
                   size={14}
                   aria-hidden
@@ -597,7 +597,7 @@ function VideoSection({
             type="button"
             variant="link"
             size="sm"
-            className="h-auto px-0"
+            className="h-auto px-0 max-md:min-h-10"
             onClick={() => setUsePath(true)}
           >
             <Server size={14} aria-hidden /> {t("Use a file on the server instead")}
@@ -926,7 +926,7 @@ function MonthDay({
     <span role="group" aria-label={label} className="inline-flex gap-1.5">
       <Select
         aria-label={t("{date}: month", { date: label })}
-        className="w-36"
+        className="w-36 max-md:h-10"
         value={String(m)}
         onChange={(e) => emit(Number(e.currentTarget.value), d)}
       >
@@ -938,7 +938,7 @@ function MonthDay({
       </Select>
       <Select
         aria-label={t("{date}: day", { date: label })}
-        className="w-20"
+        className="w-20 max-md:h-10"
         value={String(d)}
         onChange={(e) => emit(m, Number(e.currentTarget.value))}
       >

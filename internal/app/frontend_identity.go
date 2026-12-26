@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ type surfaceIdentity struct {
 	quick       *identity.QuickConnect
 	times       *identity.ViewerTimes
 	login, poll *identity.LoginLimiter
+	appLogin    *identity.LoginLimiter
 }
 
 func (s surfaceIdentity) Resolve(ctx context.Context, credential string) (*core.Viewer, error) {
@@ -140,22 +142,39 @@ func (s surfaceIdentity) ViewerTimes(ctx context.Context, credential string, tar
 	if s.times == nil || target <= 0 {
 		return frontend.ViewerTimes{}, core.ErrUnauthorized
 	}
-	var (
-		viewer *core.Viewer
-		err    error
-	)
+	actor, err := s.viewerTimesActor(ctx, credential)
+	if err != nil {
+		return frontend.ViewerTimes{}, err
+	}
+	return s.times.Get(ctx, actor, target)
+}
+
+func (s surfaceIdentity) ViewerTimesMany(ctx context.Context, credential string, targets []int64) (map[int64]frontend.ViewerTimes, error) {
+	if s.times == nil {
+		return nil, core.ErrUnauthorized
+	}
+	actor, err := s.viewerTimesActor(ctx, credential)
+	if err != nil {
+		return nil, err
+	}
+	return s.times.GetMany(ctx, actor, targets)
+}
+
+func (s surfaceIdentity) viewerTimesActor(ctx context.Context, credential string) (int64, error) {
+	var viewer *core.Viewer
+	var err error
 	if core.IsAPIKeyCredential(credential) {
 		viewer, _, err = s.ResolveAPIKey(frontend.WithQuietIdentity(ctx), credential)
 	} else {
 		viewer, err = s.Resolve(ctx, credential)
 	}
 	if err != nil {
-		return frontend.ViewerTimes{}, err
+		return 0, err
 	}
 	if viewer == nil {
-		return frontend.ViewerTimes{}, core.ErrUnauthorized
+		return 0, core.ErrUnauthorized
 	}
-	return s.times.Get(ctx, viewer.ID, target)
+	return viewer.ID, nil
 }
 
 // ResolveDevice binds validation to the stored surface and device without writes.
@@ -276,9 +295,25 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	appName := s.surfaceAppName(device)
 	origUsername := username
-	if err := s.allowAttempt(ctx, s.login.AllowPasswordWithRetry, origUsername, appName); err != nil {
+	var attempt identity.PasswordAttempt
+	admit := func(ctx context.Context, name string, ip netip.Addr) (allowed bool, retry time.Duration, err error) {
+		attempt, allowed, retry, err = s.login.AdmitPassword(ctx, name, ip)
+		return allowed, retry, err
+	}
+	if err := s.allowAttempt(ctx, admit, origUsername, appName); err != nil {
 		s.app.emitLoginFailed(username, "password", "rate_limited", clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", identityLookupErr(err) // a locked database could not count it, and nobody looked at the password
+	}
+	failed := func(err error, method, reason string) error {
+		if errors.Is(err, identity.ErrNotJudged) {
+			attempt.Refund(ctx)
+			err = fmt.Errorf("%w: %w", frontend.ErrIdentityUnavailable, err)
+		}
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			reason = "unavailable"
+		}
+		s.app.emitLoginFailed(username, method, reason, clientName, string(s.surface), remoteIP)
+		return err
 	}
 	if core.IsGrantCredential(password) {
 		if s.grants == nil {
@@ -287,8 +322,7 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 		}
 		tok, err := s.grants.SignInWithGrant(ctx, string(s.surface), username, password, device)
 		if err != nil {
-			s.app.emitLoginFailed(username, "grant", "invalid_credentials", clientName, string(s.surface), remoteIP)
-			return "", err
+			return "", failed(err, "grant", "invalid_credentials")
 		}
 		s.resetIdentity(ctx, origUsername)
 		var viewerID int64
@@ -303,19 +337,13 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	viewer, link, err := s.local.SignInPassword(ctx, username, password)
 	if err != nil {
-		reason := "invalid_credentials"
-		if errors.Is(err, frontend.ErrIdentityUnavailable) {
-			reason = "unavailable"
-		}
-		s.app.emitLoginFailed(username, "password", reason, clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", failed(err, "password", "invalid_credentials")
 	}
 	// The grant is the sign-in. Login timestamps are recorded after the
 	// response so a large catalogue database cannot hold the client open.
 	tok, err := s.grants.Issue(ctx, viewer, &link, string(s.surface), device)
 	if err != nil {
-		s.app.emitLoginFailed(username, "password", "grant_issue_failed", clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", failed(err, "password", "grant_issue_failed")
 	}
 	s.resetIdentity(ctx, origUsername)
 	s.app.emitLoginSucceeded(viewer, username, "password", clientName, string(s.surface), remoteIP)
@@ -410,20 +438,25 @@ func (s surfaceIdentity) SignInWithPlex(ctx context.Context, plexToken string, d
 	return tok, nil
 }
 func (s surfaceIdentity) IssueRefresh(ctx context.Context, access string, device core.Device) (string, error) {
-	return s.grants.IssueRefresh(ctx, string(s.surface), access, device)
+	refresh, err := s.grants.IssueRefresh(ctx, string(s.surface), access, device)
+	return refresh, identityLookupErr(err)
 }
 func (s surfaceIdentity) VerifyRefreshDevice(ctx context.Context, token string, device core.Device) (bool, error) {
 	return s.grants.VerifyRefreshDevice(ctx, string(s.surface), token, device)
 }
 func (s surfaceIdentity) Refresh(ctx context.Context, token string, device core.Device) (string, string, error) {
-	if err := s.allowApp(ctx, s.poll, "refresh", s.surfaceAppName(device)); err != nil {
-		return "", "", err
-	}
-	access, refresh, err := s.grants.Refresh(ctx, string(s.surface), token, device)
+	access, refresh, _, err := s.RefreshDevice(ctx, token, device)
 	if err == nil {
 		_, _ = s.Resolve(ctx, access)
 	}
 	return access, refresh, err
+}
+
+func (s surfaceIdentity) RefreshDevice(ctx context.Context, token string, device core.Device) (string, string, time.Time, error) {
+	if err := s.allowApp(ctx, s.poll, "refresh", s.surfaceAppName(device)); err != nil {
+		return "", "", time.Time{}, err
+	}
+	return s.grants.RefreshWithExpiry(ctx, string(s.surface), token, device)
 }
 func (s surfaceIdentity) QuickConnectInitiate(ctx context.Context, device core.Device) (string, string, error) {
 	if s.policy.ExternalIdentity {
@@ -475,7 +508,7 @@ func (s surfaceIdentity) QuickConnectStatus(ctx context.Context, secret string) 
 	if s.policy.ExternalIdentity {
 		return false, core.ErrUnauthorized
 	}
-	if err := s.allow(ctx, s.poll, secret); err != nil {
+	if err := s.allowAttempt(ctx, s.poll.AllowReadPoll, secret, ""); err != nil {
 		return false, err
 	}
 	return s.quick.StatusSurface(ctx, string(s.surface), secret)
@@ -485,7 +518,7 @@ func (s surfaceIdentity) QuickConnectDetails(ctx context.Context, secret string)
 	if s.policy.ExternalIdentity {
 		return frontend.QuickConnectDetails{}, core.ErrUnauthorized
 	}
-	if err := s.allow(ctx, s.poll, secret); err != nil {
+	if err := s.allowAttempt(ctx, s.poll.AllowReadPoll, secret, ""); err != nil {
 		return frontend.QuickConnectDetails{}, err
 	}
 	details, err := s.quick.DetailsSurface(ctx, string(s.surface), secret)
@@ -538,13 +571,25 @@ func appLoginSurface(surface frontend.Protocol) bool {
 	return surface == "xtream" || strings.HasPrefix(string(surface), "plugin:")
 }
 
+func (s surfaceIdentity) checkAppLogin(ctx context.Context) error {
+	ip, ok := frontend.ClientIP(ctx)
+	if !appLoginSurface(s.surface) || s.appLogin == nil || !ok || ip.IsUnspecified() || ip.IsMulticast() {
+		return core.ErrUnauthorized
+	}
+	retry, err := s.appLogin.RetryAfter(ctx, string(s.surface), ip)
+	if err != nil {
+		return err
+	}
+	if retry > 0 {
+		return &frontend.IdentityRateLimitError{RetryAfter: retry}
+	}
+	return nil
+}
+
 // AuthenticateAppPassword never accepts a household password or issues a new grant.
 func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, password string) (*core.Viewer, error) {
-	if !appLoginSurface(s.surface) || s.login == nil {
-		return nil, core.ErrUnauthorized
-	}
-	if ip, ok := frontend.ClientIP(ctx); !ok || ip.IsUnspecified() || ip.IsMulticast() {
-		return nil, core.ErrUnauthorized
+	if err := s.checkAppLogin(ctx); err != nil {
+		return nil, err
 	}
 	// Valid app passwords authenticate each API/Range request. Charging those
 	// against the interactive sign-in budget would lock out a normal startup.
@@ -558,7 +603,7 @@ func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, 
 			return viewer, nil
 		}
 	}
-	if err := s.allow(ctx, s.login, string(s.surface)); err != nil {
+	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
 		return nil, err
 	}
 	return nil, core.ErrUnauthorized
@@ -568,11 +613,11 @@ func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, 
 // Like AuthenticateAppPassword it never accepts a household password, and only
 // failed proofs charge the login limiter.
 func (s surfaceIdentity) AuthenticateAppToken(ctx context.Context, username, token, salt string) (*core.Viewer, error) {
-	if !appLoginSurface(s.surface) || s.login == nil || s.grants == nil {
+	if s.grants == nil {
 		return nil, core.ErrUnauthorized
 	}
-	if ip, ok := frontend.ClientIP(ctx); !ok || ip.IsUnspecified() || ip.IsMulticast() {
-		return nil, core.ErrUnauthorized
+	if err := s.checkAppLogin(ctx); err != nil {
+		return nil, err
 	}
 	if credential, ok := s.grants.AppLoginTokenCredential(ctx, string(s.surface), username, token, salt); ok {
 		viewer, err := s.Resolve(ctx, credential)
@@ -580,7 +625,7 @@ func (s surfaceIdentity) AuthenticateAppToken(ctx context.Context, username, tok
 			return viewer, nil
 		}
 	}
-	if err := s.allow(ctx, s.login, string(s.surface)); err != nil {
+	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
 		return nil, err
 	}
 	return nil, core.ErrUnauthorized

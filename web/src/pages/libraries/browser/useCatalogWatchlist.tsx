@@ -11,16 +11,49 @@ function WatchlistViewerPicker({
   targets,
   onChange,
   compact,
+  inline = false,
 }: {
   viewers: Awaited<ReturnType<typeof api.viewers>>;
   targets: number[];
   onChange: (ids: number[]) => void;
   compact: boolean;
+  inline?: boolean | "drawer";
 }) {
   const [open, setOpen] = useState(false);
   const active = viewers.filter((v) => v.accessStatus !== "inactive");
   if (!active.length) return null;
   const hint = t("Plex watchlist changes stay in Ether. Plex sync may restore removed titles.");
+  const checkboxes = active.map((v) => (
+    <label key={v.id} className="flex items-center gap-2 max-md:min-h-10">
+      <input
+        type="checkbox"
+        checked={targets.includes(v.id)}
+        disabled={!targets.includes(v.id) && targets.length >= 10}
+        onChange={(e) =>
+          onChange(e.target.checked ? [...targets, v.id] : targets.filter((id) => id !== v.id))
+        }
+      />
+      <span className="min-w-0 break-words">{v.title || v.username}</span>
+    </label>
+  ));
+  if (inline) {
+    const inDrawer = inline === "drawer";
+    return (
+      <div className="space-y-1.5">
+        {inDrawer ? null : (
+          <div className="text-xs font-medium text-fg-muted">{t("Watchlist viewers")}</div>
+        )}
+        <div
+          className={
+            inDrawer ? "grid gap-2 text-sm" : "grid max-h-48 gap-1 overflow-y-auto text-sm"
+          }
+        >
+          {checkboxes}
+        </div>
+        {inDrawer ? <p className="text-xs text-fg-muted">{hint}</p> : null}
+      </div>
+    );
+  }
   return (
     <Popover
       open={open}
@@ -50,22 +83,8 @@ function WatchlistViewerPicker({
         )
       }
     >
-      <div className="grid max-h-72 min-w-48 gap-2 overflow-y-auto p-3 text-sm">
-        {active.map((v) => (
-          <label key={v.id} className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={targets.includes(v.id)}
-              disabled={!targets.includes(v.id) && targets.length >= 10}
-              onChange={(e) =>
-                onChange(
-                  e.target.checked ? [...targets, v.id] : targets.filter((id) => id !== v.id),
-                )
-              }
-            />
-            {v.title || v.username}
-          </label>
-        ))}
+      <div className="grid max-h-72 min-w-48 max-w-[calc(100vw-2rem)] gap-2 overflow-y-auto p-3 text-sm">
+        {checkboxes}
         {compact && <p className="max-w-64 text-xs text-fg-muted">{hint}</p>}
       </div>
     </Popover>
@@ -124,34 +143,48 @@ export function useCatalogWatchlist(keys: string[]) {
       setWriting(false);
     }
   };
-  const watchlistPicker = (compact = false) => (
-    <WatchlistViewerPicker
-      viewers={viewers.data ?? []}
-      targets={targets}
-      onChange={setChosen}
-      compact={compact}
-    />
-  );
-  const watchButton = (key: string) => (
-    <div className="catalog-watchlist-action">
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!targets.length || membership.loading || !!membership.error || writing}
-        aria-pressed={allSaved(key)}
-        onClick={() => void toggleWatchlist(key)}
-      >
-        <Bookmark size={14} fill={allSaved(key) ? "currentColor" : "none"} />
-        {allSaved(key) ? t("Remove from Watchlist") : t("Add to Watchlist")}
-      </Button>
-      {targets.length > 1 && !membership.loading && !membership.error ? (
-        <span>
-          {t("Watchlist")} {targets.filter((id) => membership.data?.[id]?.[key]).length}/
-          {targets.length}
-        </span>
-      ) : null}
-    </div>
-  );
+  const watchlistPicker = (compact = false, inline: boolean | "drawer" = false) =>
+    viewers.data?.some((viewer) => viewer.accessStatus !== "inactive") ? (
+      <WatchlistViewerPicker
+        viewers={viewers.data}
+        targets={targets}
+        onChange={setChosen}
+        compact={compact}
+        inline={inline}
+      />
+    ) : null;
+  const watchlistAction = (key: string) => {
+    const saved = allSaved(key);
+    return {
+      saved,
+      label: saved ? t("Remove from Watchlist") : t("Add to Watchlist"),
+      disabled: !targets.length || membership.loading || !!membership.error || writing,
+      toggle: () => void toggleWatchlist(key),
+    };
+  };
+  const watchButton = (key: string) => {
+    const { saved, label, disabled, toggle } = watchlistAction(key);
+    return (
+      <div className="catalog-watchlist-action">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={disabled}
+          aria-pressed={saved}
+          onClick={toggle}
+        >
+          <Bookmark size={14} fill={saved ? "currentColor" : "none"} />
+          <span>{label}</span>
+        </Button>
+        {targets.length > 1 && !membership.loading && !membership.error ? (
+          <span>
+            {t("Watchlist")} {targets.filter((id) => membership.data?.[id]?.[key]).length}/
+            {targets.length}
+          </span>
+        ) : null}
+      </div>
+    );
+  };
   const addBulkWatchlist = async (titleKeys: string[]) => {
     setWriting(true);
     let failed = false;
@@ -182,6 +215,7 @@ export function useCatalogWatchlist(keys: string[]) {
     viewers: viewers.data,
     error: viewers.error || membership.error,
     watchButton,
+    watchlistAction,
     watchlistPicker,
     addBulkWatchlist: targets.length ? addBulkWatchlist : undefined,
   };

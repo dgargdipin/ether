@@ -21,3 +21,14 @@ type PlaybackTrackPreferences interface {
 	SubtitleOff(context.Context, int64, RatingKey) (bool, error)
 	PreloadChoices(context.Context, int64, []RatingKey) error
 }
+
+// PlaybackPreferenceRulesBatch reads saved rules for multiple viewers together.
+type PlaybackPreferenceRulesBatch interface {
+	GetRulesMany(context.Context, []int64) (map[int64]PlaybackPreferenceRules, error)
+}
+
+// PlaybackPreferenceScopePreloader loads scoped preference rows for a page of
+// titles in one read, so per-title selection does not query each scope.
+type PlaybackPreferenceScopePreloader interface {
+	PreloadScopes(context.Context, int64, []PlaybackPreferenceScope) error
+}

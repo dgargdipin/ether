@@ -98,6 +98,7 @@ type HTTPReaderAt struct {
 	keepHeadersOnRedirect []safefetch.RedirectHeaderPattern
 	itemIndex             int
 	size                  int64
+	sizeVerified          bool // the range response independently reported the total
 	name                  string
 	mime                  string
 	client                *http.Client
@@ -198,6 +199,8 @@ func (r *HTTPReaderAt) probe(ctx context.Context) error {
 		return fmt.Errorf("kindstream: read probe body: %w", err)
 	}
 	r.size = plan.size
+	_, total, hasTotal := strings.Cut(resp.Header.Get("Content-Range"), "/")
+	r.sizeVerified = hasTotal && total != "*"
 	r.head = head
 	if !r.tmpl.UsesRangePlaceholders() {
 		r.validatorHeader, r.validator = safefetch.RangeValidator(resp.Header)

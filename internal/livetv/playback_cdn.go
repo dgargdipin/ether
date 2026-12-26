@@ -108,5 +108,9 @@ func (s *Service) setPlaybackDomains(ctx context.Context, id string, domains []s
 	if _, err := tx.ExecContext(ctx, query, string(encoded), id); err != nil {
 		return nil, err
 	}
-	return domains, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.forgetSourceAuth(id)
+	return domains, nil
 }

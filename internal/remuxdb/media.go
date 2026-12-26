@@ -10,16 +10,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/langtag"
 )
 
-// MediaInfo describes v in Ether's terms. The result stays Estimated: it is
-// another server's probe, so nothing that relies on Ether's own probes
-// (checks on open, availability, probe caches) treats it as probed.
+// MediaInfo converts the observed file facts without granting them Ether's
+// playback verification.
 func MediaInfo(v Version) core.MediaInfo {
 	info := core.MediaInfo{
-		Container:   strings.ToLower(v.Container),
-		Duration:    time.Duration(v.Duration * float64(time.Second)),
-		Size:        v.Size,
-		BitrateKbps: int(v.Bitrate / 1000),
-		Estimated:   true,
+		Container:     strings.ToLower(v.Container),
+		Duration:      time.Duration(v.Duration * float64(time.Second)),
+		Size:          v.Size,
+		BitrateKbps:   int(v.Bitrate / 1000),
+		ExternalProbe: true,
+		FileSize:      v.Size,
 	}
 	for _, t := range v.Tracks {
 		if s, ok := stream(t); ok {
@@ -53,6 +53,7 @@ func stream(t Track) (core.StreamInfo, bool) {
 	if t.IsHearingImpaired {
 		s.HearingImpaired = new(true)
 	}
+	s.InferSubtitleHearingImpaired()
 	switch t.Kind {
 	case "video":
 		s.Width, s.Height, s.FrameRate = t.Width, t.Height, t.FPS

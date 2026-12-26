@@ -161,8 +161,8 @@ func (s *Service) ServeResource(w http.ResponseWriter, r *http.Request, id, key 
 		return
 	}
 	if shared {
-		if key == transcode.InitSegmentName {
-			s.serveBroadcastInit(w, r, ss)
+		if _, ok := deliveryInitNumber(key); ok {
+			s.serveBroadcastInit(w, r, ss, key)
 			return
 		}
 		writeStreamError(w, core.ErrNotFound)
@@ -177,6 +177,7 @@ func (s *Service) ServeResource(w http.ResponseWriter, r *http.Request, id, key 
 		writeStreamError(w, core.ErrNotFound)
 		return
 	}
+	core.SetMediaPaced(w, false)
 	w.Header().Set("Content-Type", res.ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(res.data)))
 	w.Header().Set("Cache-Control", "private, max-age=60")

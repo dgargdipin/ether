@@ -325,9 +325,20 @@ func tailFileName(day time.Time, seq int) string {
 	return fmt.Sprintf("tail-%s-%03d.idx", day.UTC().Format("2006-01-02"), seq)
 }
 
-// parseTailFile checks data (a whole file) and slices a tailIndex out of
-// it. The index aliases data: data must stay mapped while it is used.
-func parseTailFile(data []byte) (*tailIndex, error) {
+// pacedTailChecksum leaves time for other disk reads between checksum chunks.
+func pacedTailChecksum(data []byte) uint32 {
+	const chunk = 4 << 20
+	var sum uint32
+	for len(data) > chunk {
+		sum = crc32.Update(sum, crc32.IEEETable, data[:chunk])
+		data = data[chunk:]
+		time.Sleep(time.Millisecond)
+	}
+	return crc32.Update(sum, crc32.IEEETable, data)
+}
+
+// parseTailFile checks the entire file. The index aliases the mapped data.
+func parseTailFile(data []byte, checksum func([]byte) uint32) (*tailIndex, error) {
 	if len(data) < tailHeaderLen || string(data[:8]) != tailMagic {
 		return nil, errTailFile
 	}
@@ -350,7 +361,7 @@ func parseTailFile(data []byte) (*tailIndex, error) {
 		return nil, fmt.Errorf("%w: truncated", errTailFile)
 	}
 	bodyStart := align8(int64(tableEnd))
-	if crc32.ChecksumIEEE(data[bodyStart:end]) != binary.LittleEndian.Uint32(data[40:]) {
+	if uint64(bodyStart) > end || checksum(data[bodyStart:end]) != binary.LittleEndian.Uint32(data[40:]) {
 		return nil, fmt.Errorf("%w: checksum", errTailFile)
 	}
 	for i, s := range secs {
@@ -408,11 +419,15 @@ func (t *tailIndex) bytes() int64 {
 
 // openTailFile maps path and parses it. close unmaps (it does not delete).
 func openTailFile(path string) (*tailIndex, func() error, error) {
+	return openTailFileWithChecksum(path, crc32.ChecksumIEEE)
+}
+
+func openTailFileWithChecksum(path string, checksum func([]byte) uint32) (*tailIndex, func() error, error) {
 	data, unmap, err := mapFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	t, err := parseTailFile(data)
+	t, err := parseTailFile(data, checksum)
 	if err != nil {
 		_ = unmap()
 		return nil, nil, err

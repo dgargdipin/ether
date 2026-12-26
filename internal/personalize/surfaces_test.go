@@ -448,7 +448,8 @@ func TestKindShowsCountDistinctDaysPerSurface(t *testing.T) {
 		t.Fatalf("surface shows = %v %v", surf, err)
 	}
 	h.e.invalidateStats()
-	st := h.e.statsFor(ctx)
+	h.e.refreshPublishedStats(ctx)
+	st := h.e.statsFor(ctx, u.ID)
 	if st.users[u.ID][surfaceKey(surfMovies, KindBecause)].shows != 3 || st.global[surfaceKey(surfHome, KindBecause)].shows != 3 {
 		t.Fatalf("stats arms = %+v / %+v", st.users[u.ID], st.global)
 	}

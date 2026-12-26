@@ -59,13 +59,14 @@ func (i *instance) suggestions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	r = r.WithContext(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
 	var rows []frontend.Row
 	if scoped {
 		if viewID == "" {
 			i.pageWithCount(w, r, v, frontend.Page{Items: []frontend.Title{}, Total: 0}, offset, 0, "", &count)
 			return
 		}
-		rows, _, err = i.personalLibraryRows(r.Context(), v, device(r), viewID)
+		rows, _, err = i.personalLibraryRows(r.Context(), v, device(r), viewID, nil)
 		if errors.Is(err, frontend.ErrNotFound) {
 			i.pageWithCount(w, r, v, frontend.Page{Items: []frontend.Title{}, Total: 0}, offset, 0, "", &count)
 			return

@@ -65,3 +65,24 @@ func TestPrepareKindOnlyCandidateBlockedIsNotAvailable(t *testing.T) {
 		t.Fatalf("OpenCandidate calls = %v, want 2 (initial and one retry)", seen)
 	}
 }
+
+func TestPrepareKindDoesNotPublishUnavailableSource(t *testing.T) {
+	rel := mkv("unavailable-descriptor", 200_000, 100*time.Second)
+	rel.OpenErr = core.ErrSourceUnavailable
+	h := newHarness(t, []*fakeRelease{rel}, nil)
+	key := core.PluginKey(104)
+	in := kindCandidateInput(key, []kindCandidateSpec{{fake: rel, protocol: core.ProtocolUsenet}}, nil)
+	caps := defaultCaps("kind-unavailable-descriptor")
+	ps, err := h.m.PrepareKind(t.Context(), owner, in, caps)
+	if ps != nil || !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("unavailable source returned session=%v, err=%v", ps, err)
+	}
+	if _, ok := h.m.SessionForKind(owner.ID, caps.ClientID, key); ok {
+		t.Fatal("unavailable source registered a live session")
+	}
+	rel.OpenErr = nil
+	ps, err = h.m.PrepareKind(t.Context(), owner, in, caps)
+	if err != nil || ps == nil || ps.Resolution.Release.ID != rel.ID {
+		t.Fatalf("retry did not open the available descriptor: session=%v, err=%v", ps, err)
+	}
+}

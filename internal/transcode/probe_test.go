@@ -53,7 +53,7 @@ func TestParseProbeGolden(t *testing.T) {
 					{Index: 2, Type: "audio", Codec: "ac3", Language: "fre", Title: "French AC3 5.1",
 						Channels: 6, ChannelLayout: "5.1(side)", SampleRate: 48000, BitrateKbps: 448},
 					{Index: 3, Type: "subtitle", Codec: "subrip", Language: "eng", Title: "Forced", Forced: true},
-					{Index: 4, Type: "subtitle", Codec: "subrip", Language: "eng", Title: "SDH"},
+					{Index: 4, Type: "subtitle", Codec: "subrip", Language: "eng", Title: "SDH", HearingImpaired: boolean(true)},
 				},
 			},
 		},

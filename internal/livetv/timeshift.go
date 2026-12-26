@@ -45,7 +45,7 @@ func (s *Service) enableOwnedTimeshift(t *ownedTimeline, c Channel) {
 }
 
 // LiveTimeshiftMinutes returns the configured limit for an already published
-// IPTV window, or zero when only its live suffix is currently playable.
+// rewind window, or zero when only its live suffix is currently playable.
 func (s *Service) LiveTimeshiftMinutes(ctx context.Context, id string) int {
 	if ctx.Err() != nil {
 		return 0
@@ -85,6 +85,23 @@ func (s *Service) LiveTimeshiftMinutes(ctx context.Context, id string) int {
 		}
 	}
 	return 0
+}
+
+// setBroadcastTimeshift sizes a new broadcast's rewind window: the owner's
+// timeshift (or the channel's own) for IPTV, a channel's own DVR minutes
+// for every other kind. Each window is budgeted the same way: the encoder
+// always keeps the live suffix, keeps older segments while the node's DVR
+// budget allows, and broadcastTimeshift serves all it keeps.
+func (s *Service) setBroadcastTimeshift(b *broadcast, c Channel) {
+	switch {
+	case c.Kind == "iptv":
+		b.dvr = s.timeshiftWindow(c)
+	case c.DVRMinutes > 0:
+		b.dvr = time.Duration(c.DVRMinutes) * time.Minute
+	default:
+		return
+	}
+	b.dvrLiveWindow = s.latencyPolicy().PlaylistWindow()
 }
 
 func (s *Service) broadcastTimeshift(lease *broadcastLease) time.Duration {

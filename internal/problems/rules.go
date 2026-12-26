@@ -7,7 +7,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/events"
 )
 
@@ -195,6 +198,7 @@ var rules = map[string]rule{
 		dev := p.device()
 		o := Occurrence{Type: TypePlaybackStalls, Subject: deviceSubject(dev), Device: dev, Viewer: p.viewer(), Title: p.title(),
 			Detail:    p.detail("stallCount", "bufferMs", "positionMs", "stream.delivery", "stream.bitrateKbps", "network.location"),
+			Facts:     map[string]string{"network": p.str("network.location")},
 			Correlate: []string{p.str("sessionId"), p.str("playId")}}
 		o.Text = fmt.Sprintf("%s paused to buffer during %s", o.Subject.Name, titleName(o.Title))
 		return o, true
@@ -210,10 +214,24 @@ var rules = map[string]rule{
 			return Occurrence{}, false
 		}
 		hw := cmp.Or(p.str("fromHWAccel"), "hardware")
+		reason := p.str("reason")
+		// RTX Video selects ordinary FFmpeg for this seek before launching a native encoder.
+		if hw == "nvenc-ngx-vsr" && p.str("toEncoder") == "ffmpeg" &&
+			reason == "RTX Video: fractional-rate seek trimming disables native keyframe scheduling; ordinary transcoder required" {
+			return Occurrence{}, false
+		}
 		o := Occurrence{Type: TypeTranscodeFallback, Subject: Subject{Kind: "encoder", ID: hw, Name: hwName(hw)}, Device: p.device(), Viewer: p.viewer(), Title: p.title(),
-			Detail: p.detail("fromHWAccel", "toEncoder", "reason", "activeTranscodes"), Facts: map[string]string{"reason": p.str("reason")},
+			Detail: p.detail("fromHWAccel", "toEncoder", "reason", "activeTranscodes", "sourceVideo"), Facts: map[string]string{"reason": reason},
 			Correlate: []string{p.str("sessionId"), p.str("playId")}}
-		o.Text = fmt.Sprintf("Video conversion fell back from %s to the processor: %s", hwName(hw), cmp.Or(p.str("reason"), "the graphics chip failed"))
+		// The complete failing command and FFmpeg's error, already redacted
+		// by the transcoder: a support bundle must confirm the cause alone.
+		if v := p.str("ffmpegError"); v != "" {
+			o.Detail["ffmpegError"] = clip(Scrub(v), 1000)
+		}
+		if v := p.str("ffmpegArgs"); v != "" {
+			o.Detail["ffmpegArgs"] = clip(Scrub(v), 6000)
+		}
+		o.Text = fmt.Sprintf("Video conversion fell back from %s to the processor: %s", hwName(hw), cmp.Or(reason, "the graphics chip failed"))
 		return o, true
 	}},
 	events.EventIndexerServiceOutage: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -257,6 +275,11 @@ var rules = map[string]rule{
 	events.EventProviderQuotaExhausted: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := providerSubject(p)
 		if p.str("metric") == "rate_limit" {
+			// Account cooldowns are also recorded for unattended calls.
+			// A Play blocked by a cooldown reports its impact separately.
+			if ev.Correlation.PlayID == "" {
+				return Occurrence{}, false
+			}
 			until, err := time.Parse(time.RFC3339, p.str("resetsAt"))
 			if err != nil {
 				return Occurrence{}, false
@@ -265,6 +288,29 @@ var rules = map[string]rule{
 		}
 		o := Occurrence{Type: TypeProviderQuota, Subject: s, Detail: p.detail("kind", "metric", "used", "limit"), Facts: map[string]string{"kind": p.str("kind"), "metric": p.str("metric")}, Correlate: []string{s.Name}}
 		o.Text = fmt.Sprintf("%s ran out of its allowance", s.Name)
+		return o, true
+	}},
+	events.EventSourceThrottlePlayAffected: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
+		s, kind := throttleSubject(p)
+		playID := ev.Correlation.PlayID
+		until, err := time.Parse(time.RFC3339Nano, p.str("retryAt"))
+		if kind == "" || playID == "" || err != nil {
+			return Occurrence{}, false
+		}
+		o := rateLimitOccurrence(kind, s, until)
+		o.Play = true
+		o.Text = throttlePlayText
+		o.attemptID = kind + ":" + s.ID + ":" + playID
+		o.Detail = map[string]string{"playId": playID}
+		if titleID := ev.Correlation.TitleID; titleID != "" {
+			o.Title = &TitleRef{Key: titleID, Title: cmp.Or(p.str("titleName"), "A title")}
+		}
+		if id := ev.Correlation.ViewerID; id != 0 {
+			o.Viewer = &Ref{ID: strconv.FormatInt(id, 10), Name: cmp.Or(p.str("viewerName"), "A viewer")}
+		}
+		if id := ev.Correlation.DeviceID; id != "" {
+			o.Device = &Ref{ID: id, Name: cmp.Or(p.str("deviceName"), "A device")}
+		}
 		return o, true
 	}},
 	events.EventProviderPlaybackTimeout: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -384,8 +430,8 @@ var rules = map[string]rule{
 	events.EventSystemDiskLow: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		vol := cmp.Or(p.str("volume"), p.str("path"), "disk")
 		s := Subject{Kind: "disk", ID: vol, Name: cmp.Or(p.str("volume"), "The server's disk")}
-		o := Occurrence{Type: TypeDiskLow, Subject: s, Detail: p.detail("path", "freeBytes", "totalBytes", "percentUsed"), Facts: map[string]string{"percent": p.str("percentUsed")}}
-		o.Text = fmt.Sprintf("%s is %s%% full", s.Name, cmp.Or(trimFloat(p.str("percentUsed")), "almost"))
+		o := Occurrence{Type: TypeDiskLow, Subject: s, Detail: p.detail("volume", "path", "freeBytes", "totalBytes", "percentUsed", "cacheBlocked"), Facts: map[string]string{"percent": p.str("percentUsed"), "cacheBlocked": strconv.FormatBool(p.str("cacheBlocked") == "true")}}
+		o.Text = problemHeadline(&record{Type: o.Type, Subject: s, Facts: o.Facts}).english
 		return o, true
 	}},
 	events.EventClusterNodeLost: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -428,15 +474,25 @@ var rules = map[string]rule{
 			return Occurrence{}, false
 		}
 		comp := cmp.Or(p.str("component"), "server")
+		if strings.HasPrefix(comp, "disk:") {
+			return Occurrence{}, false // The disk detector records the storage problem directly.
+		}
 		s := Subject{Kind: "component", ID: comp, Name: componentName(comp)}
 		o := Occurrence{Type: TypeHealth, Subject: s, Detail: p.detail("component", "fromStatus", "toStatus", "summary"), Facts: map[string]string{"summary": p.str("summary")}}
-		o.Text = fmt.Sprintf("%s is %s", s.Name, cmp.Or(p.str("summary"), to))
+		o.Text = healthTimelineText(s.Name, to, p.str("summary"))
 		return o, true
 	}},
 }
 
 // recoveries maps recovery events to the problems they resolve.
 var recoveries = map[string]func(p payload) []Recovery{
+	events.EventSourceThrottleRecovered: func(p payload) []Recovery {
+		subject, kind := throttleSubject(p)
+		if kind == "" {
+			return nil
+		}
+		return []Recovery{{kind, subject.ID, throttleRecoveredText}}
+	},
 	events.EventIndexerServiceRecovered: func(p payload) []Recovery {
 		id := indexerSubject(p).ID
 		text := indexerSubject(p).Name + " is answering again"
@@ -528,16 +584,39 @@ func indexerSubject(p payload) Subject {
 }
 
 func rateLimitOccurrence(kind string, subject Subject, until time.Time) Occurrence {
-	at := until.Local().Format("15:04")
+	at := throttleRetryTime(until)
 	return Occurrence{
 		Type: kind, Subject: subject, Text: subject.Name + " asked Ether to slow down until " + at,
-		Facts: map[string]string{"retryTime": at},
+		Facts: map[string]string{"retryTime": at, throttleRetryAt: until.UTC().Format(time.RFC3339Nano)},
 	}
 }
 
 func providerSubject(p payload) Subject {
-	name := cmp.Or(p.str("providerName"), p.str("providerId"), "A provider")
-	return Subject{Kind: "provider", ID: cmp.Or(p.str("providerId"), name), Name: name}
+	id := p.str("providerId")
+	return Subject{Kind: "provider", ID: cmp.Or(id, p.str("providerName")), Name: providerDisplayName(id, p.str("kind"), p.str("providerName"))}
+}
+
+func providerDisplayName(id, kind, name string) string {
+	if name != "" && !strings.EqualFold(name, id) && !strings.EqualFold(name, kind) {
+		return name
+	}
+	if info, ok := debrid.LookupKind(strings.ToLower(cmp.Or(kind, id))); ok {
+		return info.Label
+	}
+	return cmp.Or(name, "A provider")
+}
+
+func throttleSubject(p payload) (Subject, string) {
+	s := Subject{Kind: p.str("sourceKind"), ID: p.str("sourceId"), Name: p.str("sourceName")}
+	switch s.Kind {
+	case "provider":
+		s.Name = providerDisplayName(s.ID, "", s.Name)
+		return s, TypeProviderThrottled
+	case "indexer":
+		return s, TypeIndexerRateLimited
+	default:
+		return s, ""
+	}
 }
 
 func channelSubject(p payload) Subject {
@@ -577,6 +656,18 @@ func metricName(m string) string {
 		return "downloads"
 	}
 	return "searches"
+}
+
+func healthTimelineText(name, status, summary string) string {
+	summary = strings.TrimSpace(summary)
+	switch word := strings.ToLower(summary); word {
+	case "":
+		return name + " is " + status
+	case status, "degraded", "down", "unknown":
+		return name + " is " + word
+	}
+	first, size := utf8.DecodeRuneInString(summary)
+	return string(unicode.ToUpper(first)) + summary[size:]
 }
 
 func componentName(c string) string {

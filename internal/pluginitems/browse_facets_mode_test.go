@@ -7,7 +7,67 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
+
+func TestSparsePresenceAndEnumFacetPickerScope(t *testing.T) {
+	ctx := t.Context()
+	s, db := openTestService(t, Options{})
+	const lib = core.LibraryID(92)
+	const plugin = "test.presence"
+	decl := sampleBookDecl()
+	decl.Fields = append(decl.Fields,
+		plugins.KindField{Key: "local", Label: "Local file", Type: "bool", Indexed: true, Presence: true},
+		plugins.KindField{Key: "legacy", Label: "Legacy flag", Type: "bool", Indexed: true},
+		plugins.KindField{Key: "availability", Label: "Availability", Type: "enum", Indexed: true, Enum: []string{"yes", "no"}, FacetValues: []string{"yes"}},
+	)
+	decl.Browse.Facets = append(decl.Browse.Facets, "local", "availability")
+	if _, err := s.UpsertKind(ctx, plugin, lib, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.UpsertItems(ctx, plugin, decl.Key, []core.KindItem{
+		{ID: "yes", Level: "series", Title: "Yes", Fields: map[string]json.RawMessage{
+			"local": rawJSON(t, true), "availability": rawJSON(t, "yes"),
+		}},
+		{ID: "no", Level: "series", Title: "No", Fields: map[string]json.RawMessage{
+			"local": rawJSON(t, false), "legacy": rawJSON(t, false), "availability": rawJSON(t, "no"),
+		}},
+		{ID: "omitted", Level: "series", Title: "Omitted"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var indexed int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM plugin_item_fields WHERE field='local'").Scan(&indexed); err != nil || indexed != 1 {
+		t.Fatalf("presence index rows = %d, %v", indexed, err)
+	}
+	checkTotal := func(q BrowseQuery, want int) {
+		t.Helper()
+		q.LibraryID, q.Level = lib, "series"
+		p, err := s.Browse(ctx, q)
+		if err != nil || p.Total != want || len(p.Items) != want {
+			t.Fatalf("browse %+v = %+v, %v, want %d", q, p, err, want)
+		}
+	}
+	checkTotal(BrowseQuery{Empty: map[string]bool{"local": true}}, 2)
+	checkTotal(BrowseQuery{Facets: map[string][]string{"local": {"true"}}}, 1)
+	checkTotal(BrowseQuery{Facets: map[string][]string{"legacy": {"false"}}}, 1)
+	checkTotal(BrowseQuery{Facets: map[string][]string{"availability": {"no"}}}, 1)
+	for _, field := range []struct{ key, value string }{{"local", "true"}, {"availability", "yes"}} {
+		p, err := s.Facets(ctx, lib, "series", field.key, 1)
+		if err != nil || p.Truncated || len(p.Values) != 1 || p.Values[0].Value != field.value || p.Values[0].Count != 1 {
+			t.Fatalf("facet %s = %+v, %v", field.key, p, err)
+		}
+	}
+	rules, err := s.FieldValues(ctx, FieldValuesQuery{LibraryID: lib, Level: "series", FieldKey: "availability", IncludeDeclared: true})
+	if err != nil || len(rules.Values) != 2 {
+		t.Fatalf("Rules vocabulary = %+v, %v", rules, err)
+	}
+	collections, err := s.FacetCollections(ctx, FacetCollectionsQuery{LibraryID: lib, Level: "series", FieldKey: "availability", Limit: 1})
+	if err != nil || collections.More || len(collections.Items) != 1 || collections.Items[0].ID != "yes" {
+		t.Fatalf("facet collections = %+v, %v", collections, err)
+	}
+}
 
 func TestBrowseFacetAllAndNoneModes(t *testing.T) {
 	ctx := context.Background()

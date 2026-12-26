@@ -28,7 +28,7 @@ func (f *fakeLLM) CachedMoreLikeThis(context.Context, *core.Title, int) ([]core.
 	return f.more, nil
 }
 
-func TestRelatedEpisodeAndLLMInterleave(t *testing.T) {
+func TestRelatedEpisodeKeepsTMDBAndModelRowsSeparate(t *testing.T) {
 	ctx := context.Background()
 	ll := &fakeLLM{more: []core.Title{sicario}}
 	r, _, user, cat := fixtureWith(t, func(o *Options) { o.LLM = ll })
@@ -44,12 +44,12 @@ func TestRelatedEpisodeAndLLMInterleave(t *testing.T) {
 	if h == nil || h.Context != "hub.tv.similar" || h.Type != core.TypeShow {
 		t.Fatalf("episode related: %+v", rel)
 	}
-	keys := map[core.RatingKey]bool{}
-	for _, it := range h.Items {
-		keys[it.Key] = true
+	if len(h.Items) != 2 || h.Items[0].Key != arrival.Key || h.Items[1].Key != dune2.Key {
+		t.Fatalf("show similarity in source order: %+v", h.Items)
 	}
-	if !keys[dune2.Key] || !keys[sicario.Key] || keys[arrival.Key] {
-		t.Fatalf("similar via show + llm, minus watched: %+v", h.Items)
+	model := findHub(rel, "tv.morelikethis")
+	if model == nil || len(model.Items) != 1 || model.Items[0].Key != sicario.Key {
+		t.Fatalf("separate cached model row: %+v", model)
 	}
 	if _, err := r.Related(ctx, user, core.MovieKey(424242), 10); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("unknown title: %v", err)

@@ -23,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
@@ -74,6 +75,18 @@ func (f *fakeCatalogAddonServer) handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, body)
 	})
+}
+
+// waitCollectionsIdle waits for every detached collection build to finish.
+func waitCollectionsIdle(t *testing.T, cols *collections.Service) {
+	t.Helper()
+	for idle := cols.BackgroundIdle(); idle != nil; idle = cols.BackgroundIdle() {
+		select {
+		case <-idle:
+		case <-t.Context().Done():
+			t.Fatal("collection builds did not finish")
+		}
+	}
 }
 
 func (f *fakeCatalogAddonServer) countPath(substr string) int {
@@ -155,9 +168,12 @@ func newImportTestHarness(t *testing.T, colOpts ...collections.Option) *importTe
 		}
 	}
 
+	// Track detached builds so steps can wait for them and none outlive the test.
+	background := &lifecycle.Group{}
+	t.Cleanup(background.Close)
 	opts := append([]collections.Option{
-		collections.WithIndexTTL(time.Hour),
 		collections.WithLiveTTL(time.Hour),
+		collections.WithBackground(background),
 	}, colOpts...)
 	cols, err := collections.New(db, cat, log, opts...)
 	if err != nil {
@@ -289,7 +305,7 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 
 	// 1. Preview via admin API never installs yet and never leaks the secret URL.
 	prevBody := mustAdminJSON(t, h.adminH, http.MethodPost, "/ether/api/collections/addon-imports/preview",
-		map[string]any{"url": adultsURL})
+		core.AddonCatalogPreviewRequest{URL: adultsURL, LAN: true})
 	if strings.Contains(string(prevBody), secretAdults) {
 		t.Fatalf("preview response leaked secret token: %s", prevBody)
 	}
@@ -318,6 +334,7 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 	applyBody := mustAdminJSON(t, h.adminH, http.MethodPost, "/ether/api/collections/addon-imports",
 		core.AddonCatalogImportRequest{
 			URL:            adultsURL,
+			LAN:            true,
 			Folder:         "AIOMetadata",
 			NameMode:       core.AddonImportNameAutoType,
 			FollowManifest: true,
@@ -383,12 +400,13 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 	}
 
 	// 3. Second config of the SAME add-on for kids (targets.users = [2]) stays completely independent.
-	kidsPrev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: kidsURL})
+	kidsPrev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: kidsURL, LAN: true})
 	if err != nil || kidsPrev.AddonID == applied.AddonID {
 		t.Fatalf("kids preview should yield distinct addon ID: %+v err=%v", kidsPrev, err)
 	}
 	kidsApplied, err := h.importer.Apply(ctx, core.AddonCatalogImportRequest{
 		URL:            kidsURL,
+		LAN:            true,
 		Folder:         "Kids",
 		FollowManifest: false,
 		Refresh:        collections.RefreshDaily,
@@ -535,6 +553,8 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 	}
 
 	// 6. Rate-limit backoff: HTTP 429 pauses subsequent background builds for that add-on.
+	// Builds started by the manifest sync above must finish before counting.
+	waitCollectionsIdle(t, h.cols)
 	h.fake.mu.Lock()
 	h.fake.rateLimitOn = true
 	h.fake.retryAfter = "120"
@@ -589,7 +609,7 @@ func TestScheduledRunDueRespectsPerAddonBuildBudget(t *testing.T) {
 		h.fake.catalogs[fmt.Sprintf("/bulk/catalog/movie/c%d.json", i)] = `{"metas":[{"id":"tt0133093","type":"movie"}]}`
 	}
 
-	prev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: h.srv.URL + "/bulk/manifest.json"})
+	prev, err := h.importer.Preview(ctx, core.AddonCatalogPreviewRequest{URL: h.srv.URL + "/bulk/manifest.json", LAN: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,6 +619,7 @@ func TestScheduledRunDueRespectsPerAddonBuildBudget(t *testing.T) {
 	}
 	res, err := h.importer.Apply(ctx, core.AddonCatalogImportRequest{
 		URL:     h.srv.URL + "/bulk/manifest.json",
+		LAN:     true,
 		Folder:  "Bulk",
 		Refresh: collections.RefreshDaily,
 

@@ -92,7 +92,7 @@ func (r *Runtime) newBufferedSession(route Route, q core.HLSRequest, s *remotetr
 }
 
 func (r *Runtime) bufferedHandle(route Route, session *remotetranscode.Session, output *bufferedOutput) *bufferedSession {
-	return &bufferedSession{controlledSession: &controlledSession{Session: session, r: r}, r: r, route: route, bufferedOutput: output}
+	return &bufferedSession{controlledSession: &controlledSession{Session: session, r: r, sessionID: route.Fence.Session}, r: r, route: route, bufferedOutput: output}
 }
 
 const (
@@ -208,6 +208,11 @@ func (r *Runtime) releaseObsoleteOutput(ctx context.Context, x *execution) {
 }
 
 func (s *bufferedSession) LastAccess() time.Time {
+	if s.controlledSession != nil {
+		if local := s.controlledSession.localFallbackSession(); local != nil {
+			return local.LastAccess()
+		}
+	}
 	access := time.Unix(0, s.access.Load())
 	if original := s.Session.LastAccess(); original.After(access) {
 		return original
@@ -270,11 +275,17 @@ func (s *bufferedSession) degrade(reason string) {
 }
 
 func (s *bufferedSession) ServeSegment(w http.ResponseWriter, q *http.Request, n int) {
+	if (&recoverySession{s}).serveLocalFallbackSegment(w, q, "", n) {
+		return
+	}
 	s.serveSegment(w, q, n, func(out http.ResponseWriter, request *http.Request) remotetranscode.RepresentationCompletion {
 		return s.Session.ServeSegmentObserved(out, request, n)
 	})
 }
 func (s *bufferedSession) ServeRungSegment(w http.ResponseWriter, q *http.Request, rung string, n int) {
+	if (&recoverySession{s}).serveLocalFallbackSegment(w, q, rung, n) {
+		return
+	}
 	if rung != "base" {
 		s.Session.ServeRungSegment(w, q, rung, n)
 		return
@@ -491,6 +502,20 @@ func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, 
 		}
 		if err == nil {
 			defer lease.Close()
+			if s.r.hasActiveLocalFallback(s.route.Fence.Session) {
+				*retained = true
+				s.access.Store(time.Now().UnixNano())
+				for name, values := range headers {
+					w.Header()[name] = values
+				}
+				core.SetMediaPaced(w, false)
+				length, _ := strconv.ParseInt(headers.Get("Content-Length"), 10, 64)
+				w.WriteHeader(http.StatusOK)
+				if q.Method != http.MethodHead {
+					_, _ = io.Copy(w, io.NewSectionReader(lease, 0, length))
+				}
+				return true
+			}
 			// The outer authenticated broker owns current viewer/media policy. Cache
 			// delivery additionally requires the exact current controller authority.
 			record, err := s.r.o.Placement.Lookup(q.Context(), s.route.Fence.Session)
@@ -511,6 +536,7 @@ func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, 
 			for name, values := range headers {
 				w.Header()[name] = values
 			}
+			core.SetMediaPaced(w, false)
 			length, _ := strconv.ParseInt(headers.Get("Content-Length"), 10, 64)
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.Copy(w, io.NewSectionReader(lease, 0, length))

@@ -79,33 +79,26 @@ func (v *surfaceViewerAdmin) GetViewer(ctx context.Context, id int64) (*frontend
 	if id <= 0 {
 		return nil, core.ErrNotFound
 	}
-	all, err := v.app.users.AllUsers(ctx)
+	u, err := v.app.users.UserInfoByID(id)
 	if err != nil {
 		return nil, err
 	}
-	pwSet, err := v.local.LocalPasswordViewerIDs(ctx)
+	if u.Origin == "dlna_guest" {
+		return nil, core.ErrNotFound
+	}
+	hasPassword, err := v.local.ManagedViewerHasPassword(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	for _, u := range all {
-		if u.ID != id {
-			continue
-		}
-		if u.Origin == "dlna_guest" {
-			return nil, core.ErrNotFound
-		}
-		mv := frontend.ManagedViewer{
-			User:             u.User,
-			Active:           u.Active,
-			OwnerEnabled:     u.OwnerEnabled,
-			HasPlex:          u.HasPlex,
-			Origin:           u.Origin,
-			HasLocalPassword: pwSet[u.ID],
-			LastSeen:         u.LastSeen,
-		}
-		return &mv, nil
-	}
-	return nil, core.ErrNotFound
+	return &frontend.ManagedViewer{
+		User:             u.User,
+		Active:           u.Active,
+		OwnerEnabled:     u.OwnerEnabled,
+		HasPlex:          u.HasPlex,
+		Origin:           u.Origin,
+		HasLocalPassword: hasPassword,
+		LastSeen:         u.LastSeen,
+	}, nil
 }
 
 func (v *surfaceViewerAdmin) CreateLocalViewer(ctx context.Context, username, password string) (*frontend.ManagedViewer, error) {
@@ -122,7 +115,7 @@ func (v *surfaceViewerAdmin) CreateLocalViewer(ctx context.Context, username, pa
 	if err != nil {
 		return nil, mapViewerAdminError(err)
 	}
-	if err := v.app.users.RefreshViewers(ctx); err != nil {
+	if err := v.app.users.RefreshViewer(ctx, id); err != nil {
 		return nil, err
 	}
 	return v.GetViewer(ctx, id)

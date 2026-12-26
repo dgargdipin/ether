@@ -43,6 +43,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 	if !betterOnly || preferredHeight >= 720 {
 		libraryReq := req
 		libraryReq.Exclude = nil
+		libraryReq.SetAsideSlow = nil
 		library, _, _, _ = s.libraryCandidates(ctx, libraryReq, search, profile, "", nil, true)
 		viewerCtx := ctx
 		if req.User != nil {
@@ -63,7 +64,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 				if ctx.Err() != nil || len(pool) >= maxPool {
 					return
 				}
-				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) ||
+				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) || slices.Contains(req.SetAsideSlow, r.ID) ||
 					!core.SameReleaseCut(r.Info, primary.Release.Info) ||
 					(include != nil && !include(r)) {
 					continue
@@ -78,11 +79,20 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 		if len(req.Client.VideoCodecs) > 0 {
 			// A large queue of HD encodes must not fill the pool before
 			// we see the releases that could copy video on this device.
+			var releases []core.Release
+			for _, list := range results {
+				for _, rel := range list {
+					if hd(rel) {
+						releases = append(releases, rel)
+					}
+				}
+			}
+			probeCtx := s.withProbePage(ctx, releases)
 			add(func(r core.Release) bool {
 				if !hd(r) {
 					return false
 				}
-				if info, ok := s.probedMediaFor(r); ok {
+				if info, ok := s.probedMediaIn(probeCtx, r); ok {
 					if v := info.Video(); v != nil {
 						return req.Client.SupportsVideo(v.Codec)
 					}
@@ -205,6 +215,14 @@ func (s *Service) RecheckPreparedAuto(ctx context.Context, req core.ResolveReque
 	return s.Resolve(context.WithValue(ctx, preparedAutoKey{}, primary), req)
 }
 
+type playProbeRecheckKey struct{}
+
+// RecheckPlayProbeAuto keeps delivery-time ranking and source admission,
+// using the probe's candidates and the cache for discovery.
+func (s *Service) RecheckPlayProbeAuto(ctx context.Context, req core.ResolveRequest, primary *core.Resolution) (*core.Resolution, error) {
+	return s.RecheckPreparedAuto(context.WithValue(ctx, playProbeRecheckKey{}, true), req, primary)
+}
+
 // preparedHDRRefresh keeps lower-range replay sources from relying on a
 // successful but incomplete-in-practice search for its full cache lifetime.
 // Preserve the previous results as candidates if the refresh is incomplete.
@@ -222,9 +240,10 @@ func (s *Service) preparedHDRRefresh(ctx context.Context, req core.ResolveReques
 	if !ok || !cached.serves(search) || !s.now().Before(cached.expires) || s.now().Sub(cached.refreshed) < freshReleaseCooloff {
 		return nil, false
 	}
-	probe, probed := s.probedMediaFor(prepared.Release)
+	probe, probed := s.probedMediaIn(ctx, prepared.Release)
 	caps, _ := devicePlaybackCaps(req.Client, 0, false)
-	if velaRangeFit(prepared.Release, req.Title, caps, probe, probed, profile) >= want {
+	hybrid := hasHybridDolbyVision(prepared.Release.Name, probe, probed)
+	if deviceRangeFit(prepared.Release, req.Title, caps, probe, probed, profile, hybrid) >= want {
 		return nil, false
 	}
 	core.NotePrivateHashes(ctx, cached.private)

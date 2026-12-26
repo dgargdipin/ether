@@ -1,6 +1,6 @@
 # Ether on Kubernetes
 
-This chart packages the v0.3.5 deployment runtime. Use an image that implements
+This chart needs the deployment runtime from v0.3.5 or newer. Use an image that implements
 `ETHER_DEPLOYMENT_FILE`, role isolation, authenticated private transport and the
 probe/drain contract below. Older Ether images are incompatible. The integration
 runtime composes server,
@@ -41,7 +41,8 @@ its CA is private. Database TLS roots and Ether's private transport roots are
 independent. The chart does not configure an external database or provision its
 CA. Use a direct database connection or a session-mode pool: bootstrap/migrations
 use PostgreSQL **session** advisory locks, so transaction-mode pooling is unsafe.
-Budget database connections for all pool replicas and migrations.
+Include all role replicas and any overlapping replacements in the
+[PostgreSQL connection budget](install.md#budget-postgresql-connections).
 
 `cluster-key` must be exactly 32 raw random bytes, not base64 text, a hex string,
 or a PEM file. `ca.key` is an independent PKCS8 Ed25519 issuer private key;
@@ -263,13 +264,15 @@ was left (p50 from 2.5 ms to about 1 s on a busy disk); at 1 GiB the whole index
 stays resident (p50 1.5 ms, p99 8 ms). Budget the app's heap plus about 250 MiB
 for a resident index, and additional headroom for the build and runtime. The
 daily build streams the index to its file section by section; its live heap is
-about 250–300 MiB above the app's own,
-which the kernel cannot reclaim. The chart exports `GOMEMLIMIT` at 90% of the
-container memory limit. In the measured workload, at a 1 GiB limit the build
-completed beside up to 600 MiB of other live heap with
-`GOMEMLIMIT`, and was OOM-killed beside 500 MiB without it. Full and server pools
-default to a 2 GiB limit for headroom; keep `GOMEMLIMIT` (or set your own) if you
-override their `resources`.
+about 250–300 MiB above the app's own. The kernel cannot reclaim that heap.
+Full and server pools default to a 2 GiB memory limit. Ether reads the
+container's memory limit at startup and reserves space for video processing,
+the system, and file cache. At the default 2 GiB limit, the Go soft limit is
+1 GiB. The reserve starts at 2 GiB or a quarter of the container's memory,
+whichever is larger. When swap is available or its availability is unknown,
+Ether adds 512 MiB to the reserve and brings it up to at least one third of
+the container's memory. The final reserve is capped at half the container's
+memory. An explicit `GOMEMLIMIT` overrides the automatic value.
 
 Private mTLS listens on 32401 and advertises
 `https://POD.RELEASE-ether-private.NAMESPACE.svc.cluster.local:32401`.

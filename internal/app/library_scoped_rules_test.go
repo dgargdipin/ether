@@ -147,12 +147,12 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 		}
 		for _, op := range []string{"is", "isNot"} {
 			showRules[1].Rules[0] = core.CollectionRule{Field: core.RuleFieldLibrary, Op: op, Value: value}
-			policy, err := a.catalog.CompileLibraryRules(showRules, "show")
+			policy, err := a.catalog.CompileLibraryRules(context.Background(), showRules, "show")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if policy.Hidden(&core.Title{Key: narutoKey, Type: core.TypeShow}) != (op == "is") ||
-				policy.Hidden(&core.Title{Key: bbKey, Type: core.TypeShow}) != (op == "isNot") {
+			if policy.Hidden(context.Background(), &core.Title{Key: narutoKey, Type: core.TypeShow}) != (op == "is") ||
+				policy.Hidden(context.Background(), &core.Title{Key: bbKey, Type: core.TypeShow}) != (op == "isNot") {
 				t.Fatalf("downloaded membership was not applied for %s", op)
 			}
 		}
@@ -172,7 +172,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 					tv := core.Filter{Type: core.TypeShow}
 					canonical := home == "canonical"
 					if canonical {
-						if err := a.catalog.SetLibraryPolicies(catalog.LibraryPolicies{ShowRules: rules}); err != nil {
+						if err := a.catalog.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{ShowRules: rules}); err != nil {
 							t.Fatal(err)
 						}
 					} else {
@@ -210,7 +210,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 					if err != nil || slices.ContainsFunc(hits, func(title core.Title) bool { return title.Key == narutoKey }) != searchable {
 						t.Errorf("global search: %+v, %v", hits, err)
 					}
-					if err := a.catalog.SetLibraryPolicies(catalog.LibraryPolicies{}); err != nil {
+					if err := a.catalog.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{}); err != nil {
 						t.Fatal(err)
 					}
 				})
@@ -305,7 +305,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 		t.Fatalf("libraryAccessFilter(TV Shows) must keep Naruto playable, got ok=%v err=%v", ok, err)
 	}
 
-	// Xtream export (ExportLibraryPage & ExportPolicy) excludes Naruto from TV Shows and includes it in Anime.
+	// Xtream export (ExportLibraryPage) excludes Naruto from TV Shows and includes it in Anime.
 	xtExp, err := a.newSurfaceExperience(core.Protocol("xtream"))
 	if err != nil {
 		t.Fatal(err)
@@ -332,14 +332,6 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 	}
 	if len(animeExport.Items) != 2 {
 		t.Fatalf("Xtream Anime export count = %d, want 2", len(animeExport.Items))
-	}
-	expPol, ok := xtExp.(frontend.LibraryExportPolicy)
-	if !ok {
-		t.Fatal("xtream experience does not implement LibraryExportPolicy")
-	}
-	polWithRule, err := expPol.ExportPolicy(ctx, owner, core.Device{}, "2")
-	if err != nil || !polWithRule.TitleJudged {
-		t.Fatalf("Xtream ExportPolicy = %+v, %v; want TitleJudged=true", polWithRule, err)
 	}
 
 	// 2) Live frontend HTTP tests: Plex, Jellyfin, Vela, Silo, Stremio.
@@ -533,7 +525,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 		return
 	}
 	showRules[1].Scope = core.VisibilityEverywhere
-	if err := a.catalog.SetLibraryPolicies(catalog.LibraryPolicies{ShowRules: showRules}); err != nil {
+	if err := a.catalog.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{ShowRules: showRules}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := exp.Item(ctx, frontend.ItemRequest{Viewer: owner, Key: narutoKey}); err != nil {
@@ -632,7 +624,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 			{Field: "genre", Op: "in", Value: json.RawMessage(`["Drama"]`)},
 		},
 	}}
-	if err := a.catalog.SetLibraryPolicies(catalog.LibraryPolicies{ShowRules: mixedOrRules}); err != nil {
+	if err := a.catalog.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{ShowRules: mixedOrRules}); err != nil {
 		t.Fatal(err)
 	}
 	arrFilter := core.Filter{Type: core.TypeShow, CatalogueSources: []string{"arr:test-sonarr"}}
@@ -669,7 +661,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 	}
 
 	// Viewer AllowedLibraries, hidden Arr libraries, and cancelled context are enforced.
-	if err := a.catalog.SetLibraryPolicies(catalog.LibraryPolicies{ShowRules: showRules}); err != nil {
+	if err := a.catalog.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{ShowRules: showRules}); err != nil {
 		t.Fatal(err)
 	}
 	limitedUser := &core.User{ID: 99, Username: "restricted", AllowedLibraries: []core.LibraryID{core.LibraryShows}}
@@ -738,7 +730,13 @@ func TestFilteredLibraryFillsRecentAndRatedRows(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	viewer := &core.User{ID: 42, IsOwner: true}
+	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "test-owner"); err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := a.users.Owner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := a.personalize.Rebuild(ctx, viewer); err != nil {
 		t.Fatal(err)
 	}

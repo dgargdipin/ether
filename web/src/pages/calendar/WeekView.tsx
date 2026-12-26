@@ -14,7 +14,7 @@ import {
 
 /**
  * Seven rich day columns: big artwork tiles for every release. Below `lg`
- * each day becomes a horizontal shelf, Silo-style.
+ * each day becomes a horizontal shelf on tablet or a stacked grid on phone.
  */
 export function WeekView({
   from,
@@ -46,7 +46,7 @@ export function WeekView({
           >
             <header
               className={cn(
-                "sticky top-0 z-10 flex items-center gap-2.5 border-b border-border/70 px-3 py-2.5 backdrop-blur lg:flex-col lg:items-start lg:gap-1",
+                "z-10 flex items-center gap-2.5 border-b border-border/70 px-3 py-2.5 backdrop-blur lg:sticky lg:top-0 lg:flex-col lg:items-start lg:gap-1",
                 isToday ? "bg-primary/[0.08]" : "bg-surface/90",
               )}
             >
@@ -80,9 +80,9 @@ export function WeekView({
                 <Moon size={13} aria-hidden /> {t("Quiet day")}
               </p>
             ) : (
-              <ul className="app-scroll flex gap-2.5 overflow-x-auto p-2.5 lg:flex-col lg:overflow-y-auto lg:overflow-x-visible">
+              <ul className="app-scroll grid grid-cols-1 gap-2.5 p-2.5 min-[520px]:grid-cols-2 md:flex md:overflow-x-auto lg:flex-col lg:overflow-y-auto lg:overflow-x-visible">
                 {list.map((e) => (
-                  <li key={e.id} className="w-56 shrink-0 lg:w-auto">
+                  <li key={e.id} className="w-full md:w-56 md:shrink-0 lg:w-auto">
                     <Tile entry={e} today={today} viewers={viewers} onOpen={onOpen} />
                   </li>
                 ))}
@@ -138,17 +138,21 @@ function Tile({
         </span>
       </span>
       <span className="block px-2.5 pt-2">
-        <span className="line-clamp-2 text-[13px] font-semibold leading-snug text-fg">
+        <span className="text-[13px] font-semibold leading-snug text-fg max-md:break-words md:line-clamp-2">
           {entry.title}
         </span>
         {entry.kind === "episode" && entry.episodeTitle ? (
-          <span className="block truncate text-[11px] text-fg-muted">{entry.episodeTitle}</span>
+          <span className="block text-[11px] text-fg-muted max-md:whitespace-normal max-md:break-words md:truncate">
+            {entry.episodeTitle}
+          </span>
         ) : null}
       </span>
       <span className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 pb-2 pt-1.5">
         <span className="flex min-w-0 max-w-full items-center gap-1.5 text-[11px] font-medium text-fg-muted">
           <span className={cn("size-2 shrink-0 rounded-full", meta.dot)} aria-hidden />
-          <span className="truncate">{meta.label}</span>
+          <span className="max-md:whitespace-normal max-md:break-words md:truncate">
+            {meta.label}
+          </span>
         </span>
         <ViewerStack entry={entry} viewers={viewers} size={18} max={3} className="shrink-0" />
       </span>

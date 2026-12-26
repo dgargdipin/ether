@@ -35,7 +35,7 @@ func (h *Handler) handleCatalogTitleLibrary(w http.ResponseWriter, r *http.Reque
 	}
 	var status catalog.BrowsabilityStatus
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		status, err = ctrl.TitleLibraryStatus(r.Context(), key)
 	case http.MethodPut:
 		status, err = ctrl.IncludeTitle(r.Context(), key)

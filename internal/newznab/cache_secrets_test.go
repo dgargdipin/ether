@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -121,32 +123,115 @@ func TestCachedResultsHoldNoAPIKeyAndStillDownload(t *testing.T) {
 }
 
 func TestLegacyCacheRowsPurged(t *testing.T) {
-	ctx := context.Background()
-	db, err := store.OpenMemory(ctx)
-	if err != nil {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	const legacy = `[{"id":"1","nzbUrl":"https://x/api?t=get&apikey=legacy-key"}]`
+	insert := func(key, results string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `INSERT INTO newznab_cache(cache_key, indexer_id, results, expires_at) VALUES(?,'idx1',?,9999999999)`, key, results); err != nil {
+			t.Fatal(err)
+		}
+	}
+	packed := packSearchCache([]byte(`{"format":4,"releases":[{"name":"` + strings.Repeat("a", 9<<10) + `"}]}`))
+	if !strings.HasPrefix(packed, store.CompressedJSONPrefix) {
+		t.Fatal("expected a compressed cache row")
+	}
+	insert("old", legacy)
+	insert("compressed", packed)
+	insert("split", searchCachePartsMarker)
+	if _, err := db.ExecContext(ctx, `INSERT INTO newznab_cache_parts(cache_key, part, data) VALUES('split',0,?)`, packed); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if _, err := db.Exec(`INSERT INTO newznab_cache(cache_key, indexer_id, results, expires_at) VALUES('old','idx1',?,9999999999)`,
-		`[{"id":"1","nzbUrl":"https://x/api?t=get&apikey=legacy-key"}]`); err != nil {
-		t.Fatal(err)
-	}
+
 	c := New(config.Indexer{ID: "idx1", URL: "https://x", APIKey: "legacy-key"}, db, Options{})
+	defer c.cacheWriter.close()
 	c.cachePut(ctx, "new", []core.Release{{ID: "2", NZBURL: "https://x/api?t=get&apikey=legacy-key"}})
 	waitSearchCache(t, c.cacheWriter)
 	// Bare arrays must never be returned to callers, even before startup purge.
-	if _, ok := c.decodeCached(`[{"id":"1","nzbUrl":"https://x/api?t=get&apikey=legacy-key"}]`); ok {
+	if _, ok := c.decodeCached(legacy); ok {
 		t.Fatal("legacy cache row accepted")
 	}
 	m := NewManager(db, nil, Options{})
+	defer m.Close()
 	if n, err := m.PurgeLegacyCache(ctx); err != nil || n != 1 {
 		t.Fatalf("purge: %d %v", n, err)
 	}
 	if got, ok := c.cacheGet(ctx, "new"); !ok || got[0].NZBURL != "https://x/api?t=get&apikey=legacy-key" {
 		t.Fatal("current row purged or not hydrated")
 	}
-	if n, _ := m.PurgeLegacyCache(ctx); n != 0 {
-		t.Fatal("purge not idempotent")
+	cleanCtx, stats := store.WithQueryStats(ctx)
+	if n, err := m.PurgeLegacyCache(cleanCtx); err != nil || n != 0 || stats.Reads() != 1 || stats.Writes() != 0 {
+		t.Fatalf("clean cache purge: removed=%d reads=%d writes=%d err=%v", n, stats.Reads(), stats.Writes(), err)
+	}
+
+	// An older peer can write more legacy rows after a successful purge.
+	insert("late", legacy)
+	if n, err := m.PurgeLegacyCache(ctx); err != nil || n != 1 {
+		t.Fatalf("purge after a legacy write: %d %v", n, err)
+	}
+	var retained int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM newznab_cache WHERE cache_key IN ('compressed','split') AND `+searchCacheResultsSQL+`=?`, packed).Scan(&retained); err != nil || retained != 2 {
+		t.Fatalf("compressed and split cache rows retained: %d %v", retained, err)
+	}
+}
+
+func TestPostgresLegacyCachePurgePreservesConcurrentRefresh(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) == "" {
+		t.Skip("set " + store.TestPostgresEnv + " to run PostgreSQL tests")
+	}
+	db := store.OpenTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, `INSERT INTO newznab_cache(cache_key, indexer_id, results, expires_at) VALUES('refresh','idx1','[]',9999999999)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const refreshed = `{"format":4,"releases":[]}`
+	if _, err := tx.ExecContext(ctx, `UPDATE newznab_cache SET results=? WHERE cache_key='refresh'`, refreshed); err != nil {
+		t.Fatal(err)
+	}
+
+	purgeCtx, stats := store.WithQueryStats(ctx)
+	stats.TrackOpenStatements()
+	m := &Manager{db: db}
+	done := make(chan error, 1)
+	go func() {
+		n, err := m.PurgeLegacyCache(purgeCtx)
+		if err == nil && n != 0 {
+			err = fmt.Errorf("purge removed %d rows during the refresh", n)
+		}
+		done <- err
+	}()
+
+	// Let the purge observe the committed legacy row before making the
+	// refresh visible. DELETE must check the replacement before removing it.
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deleteStarted := func(st store.StatementStat) bool {
+		return st.Open != 0 && strings.HasPrefix(st.SQL, "DELETE FROM newznab_cache ")
+	}
+	for !slices.ContainsFunc(stats.Statements(), deleteStarted) {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for cache DELETE: %v", ctx.Err())
+		case err := <-done:
+			t.Fatalf("cache purge returned before the refresh committed: %v", err)
+		case <-ticker.C:
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := db.QueryRowContext(ctx, `SELECT results FROM newznab_cache WHERE cache_key='refresh'`).Scan(&stored); err != nil || stored != refreshed {
+		t.Fatalf("refreshed row = %q: %v", stored, err)
 	}
 }
 
@@ -166,7 +251,10 @@ func TestRedactLinkRoundTrip(t *testing.T) {
 	if _, ok := redactLink("bad\x00link", secrets); ok {
 		t.Fatal("NUL accepted")
 	}
-	if _, ok := hydrateLink("x\x00unknown|raw\x00y", secrets); ok {
+	if _, ok := redactLink("bad\uffffmark", secrets); ok {
+		t.Fatal("token mark accepted")
+	}
+	if _, ok := hydrateLink("x\uffffunknown|raw\uffffy", secrets); ok {
 		t.Fatal("unknown token hydrated")
 	}
 }

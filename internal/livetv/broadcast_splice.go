@@ -81,7 +81,7 @@ type starving interface {
 }
 
 type slowLiveVideoRetrier interface {
-	RetrySlowLiveVideo() bool
+	RetrySlowLiveVideo() (requested, hardwareTrial bool)
 }
 
 // pull is the next picture of the current decoder, splicing a live-edge
@@ -104,13 +104,37 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 				return transcode.RawFrame{}, errSteadyStarved
 			}
 		}
-		if !failed && d.cand == nil && d.slowVideo.Swap(false) {
-			if source, ok := d.cur.dec.(slowLiveVideoRetrier); ok && source.RetrySlowLiveVideo() {
+		if !failed && d.cand == nil {
+			if epoch := d.slowVideo.Swap(0); epoch == d.decodeEpoch.Load()+1 {
+				if source, ok := d.cur.dec.(slowLiveVideoRetrier); ok {
+					d.slowPending, d.hardwareTrial = source.RetrySlowLiveVideo()
+				}
+			}
+			if d.slowPending && (d.slowAttempts == 0 || time.Since(d.lastCandidate) >= spliceRetryAfter) {
 				d.lastCandidate = time.Now()
-				if dec, err := d.reopen(); err == nil {
+				d.slowAttempts++
+				d.slowPending = !d.hardwareTrial && d.slowAttempts < 2
+				open := d.reopen
+				if d.reopenSlow != nil {
+					open = func() (transcode.Decoder, error) { return d.reopenSlow(d.lastDecodedPTS) }
+				}
+				if dec, err := open(); err == nil {
 					d.cand = startPump(d.life, dec)
 					d.cand.forSlowVideo = true
 				}
+			}
+		}
+		// The outgoing pump may have queued pictures well ahead of playout.
+		// Match the incoming PCM to its last queued tick, not the aired one.
+		if d.cand != nil && d.cand.forSlowVideo && d.cand.held != nil && !failed {
+			delta := d.cand.held.frame.SourcePTS - (d.lastDecodedPTS + d.frame)
+			const tolerance = time.Second / 48000 // one sample of timestamp rounding
+			switch {
+			case delta < -tolerance:
+				d.cand.held.frame.ReleaseVideo()
+				d.cand.held = nil
+			case delta <= tolerance:
+				return d.switchPump(false, 0), nil
 			}
 		}
 		var candidate chan pumped
@@ -129,13 +153,20 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			if !errors.Is(r.err, transcode.ErrInputChanged) {
 				return r.frame, r.err
 			}
-			if d.noteChange(d.cur) {
-				return transcode.RawFrame{}, errSteadyChangeStorm
-			}
 			// Even an early change belongs to this splice, not to a new
 			// planner attempt. Keep the output clock and source grant alive.
 			failed = true
 			d.cur.ch = nil
+			if d.cand != nil && d.cand.forSlowVideo && d.cand.held != nil && d.replayed(d.cand.held.frame) {
+				d.cand.held.frame.ReleaseVideo()
+				d.cand.held = nil
+			}
+			if d.cand != nil && d.cand.held != nil {
+				return d.switchPump(true, 0), nil
+			}
+			if d.noteChange(d.cur) {
+				return transcode.RawFrame{}, errSteadyChangeStorm
+			}
 		case r := <-candidate:
 			if r.err != nil {
 				storm := !d.cand.forSlowVideo && errors.Is(r.err, transcode.ErrInputChanged) && d.noteChange(d.cand)
@@ -149,8 +180,11 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 				}
 				continue
 			}
-			if !d.replayed(r.frame) {
+			if r.frame.SourcePTSValid && (d.cand.forSlowVideo && !failed || !d.replayed(r.frame)) {
 				d.cand.held = &r
+				if d.cand.forSlowVideo && !failed {
+					continue
+				}
 			} else {
 				r.frame.ReleaseVideo()
 			}
@@ -166,22 +200,10 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			open, switchAfter = spliceOpenAfter, spliceSwitchAfter
 		}
 		switch {
-		case d.cand != nil && d.cand.held != nil && (d.cand.forSlowVideo || failed || starved >= switchAfter):
-			reason := "stream change"
-			if d.cand.forSlowVideo && !failed {
-				reason = "decoder could not keep up with live video"
-			} else if d.noteChange(d.cur) {
-				return transcode.RawFrame{}, errSteadyChangeStorm
-			}
-			frame := d.cand.held.frame
-			d.cand.held = nil
-			d.cur.close()
-			d.decoderMu.Lock()
-			d.decoder = d.cand.dec
-			d.decoderMu.Unlock()
-			d.cur, d.cand = d.cand, nil
-			d.planner.logger().Info("live input spliced to a new decoder", "input", d.sourceID, "reason", reason, "starved", starved, "confirmed", failed)
-			return frame, nil
+		case d.cand != nil && d.cand.held != nil && (failed || !d.cand.forSlowVideo && starved >= switchAfter):
+			// The replacement already has a usable picture. Count only
+			// changes for which no decoder can deliver a new picture.
+			return d.switchPump(failed, starved), nil
 		case d.cand == nil && (failed || starved >= open) && time.Since(d.lastCandidate) >= spliceRetryAfter:
 			d.lastCandidate = time.Now()
 			if dec, err := d.reopen(); err == nil {
@@ -196,6 +218,29 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 	}
 }
 
+// switchPump preserves the output-facing decoder and its PCM clock.
+func (d *providerBroadcastDecoder) switchPump(failed bool, starved time.Duration) transcode.RawFrame {
+	reason := "stream change"
+	if d.cand.forSlowVideo && !failed {
+		reason = "decoder could not keep up with live video"
+		if d.hardwareTrial {
+			reason = "CPU could not keep up with live video"
+		}
+	}
+	frame := d.cand.held.frame
+	d.cand.held = nil
+	d.cur.close()
+	d.decoderMu.Lock()
+	d.decoder = d.cand.dec
+	d.decodeEpoch.Add(1)
+	d.decoderMu.Unlock()
+	d.cur, d.cand = d.cand, nil
+	d.slowPending = false
+	d.slowAttempts = 0
+	d.planner.logger().Info("live input spliced to a new decoder", "input", d.sourceID, "reason", reason, "starved", starved, "confirmed", failed)
+	return frame
+}
+
 // noteChange debounces repeated observations of the same failed selected
 // streams on one decoder. Extra PIDs and PMT versions never enter this path:
 // only starvation of the mapped video/audio or ErrInputChanged does. A new
@@ -205,13 +250,9 @@ func (d *providerBroadcastDecoder) noteChange(pump *decoderPump) bool {
 		return false
 	}
 	pump.changeNoted = true
-	aired := d.aired.Load()
-	productive := time.Duration(aired-d.changeAired)*d.frame >= steadyDelivered
-	// Accumulate delivered media across short splices too: several changes
-	// with moving pictures between them must not look like no playback.
-	if productive {
-		d.changeAired = aired
-	}
+	pictures := d.decodedPairs.Load()
+	productive := pictures > d.changePictures
+	d.changePictures = pictures
 	p := d.planner
 	p.mu.Lock()
 	defer p.mu.Unlock()

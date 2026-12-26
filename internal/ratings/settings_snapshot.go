@@ -2,8 +2,10 @@ package ratings
 
 import (
 	"context"
+	"maps"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	ratingkit "github.com/braedonsaunders/ether/internal/frontend/kit/ratings"
 )
 
 type settingsSnapshotKey struct{ service *Service }
@@ -15,8 +17,7 @@ type settingsSnapshot struct {
 type pageSnapshotKey struct{ service *Service }
 type pageSnapshot struct {
 	provider string
-	checked  map[core.RatingKey]sourceFingerprint
-	badges   map[core.RatingKey][]Badge
+	rows     map[core.RatingKey]cacheRow
 }
 
 // WithSettingsSnapshot reads settings once for a bounded render. It avoids a
@@ -41,66 +42,65 @@ func (s *Service) WithPage(ctx context.Context, titles []core.Title) context.Con
 		return ctx
 	}
 	provider := cacheProvider(cfg)
-	prev, hasPrev := ctx.Value(pageSnapshotKey{s}).(pageSnapshot)
-	if hasPrev && prev.provider != provider {
-		hasPrev = false
+	prev, _ := ctx.Value(pageSnapshotKey{s}).(pageSnapshot)
+	if prev.provider != provider {
+		prev = pageSnapshot{}
 	}
-	var missing []core.Title
-	positions := make(map[core.RatingKey]int, len(titles))
-	for i := range titles {
-		title := &titles[i]
-		k := title.Key
-		if k == 0 {
-			continue
-		}
-		if pos, seen := positions[k]; seen {
-			missing[pos] = *title
-			continue
-		}
-		positions[k] = len(missing)
-		missing = append(missing, *title)
-	}
-	toRead := missing[:0]
-	for _, title := range missing {
-		source, checked := prev.checked[title.Key]
-		if !hasPrev || !checked || source != sourceOf(&title) {
-			toRead = append(toRead, title)
+	var missing []core.RatingKey
+	seen := make(map[core.RatingKey]bool, len(titles))
+	for _, title := range titles {
+		key := title.Key
+		if _, checked := prev.rows[key]; key != 0 && !checked && !seen[key] {
+			missing = append(missing, key)
+			seen[key] = true
 		}
 	}
-	missing = toRead
 	if len(missing) == 0 {
 		return ctx
 	}
-	batch, err := s.CachedMany(ctx, missing)
+	rows, err := s.readCachePage(ctx, missing, provider)
 	if err != nil {
 		return ctx
 	}
-	checkedCap := len(missing)
-	badgesCap := len(batch)
-	if hasPrev {
-		checkedCap += len(prev.checked)
-		badgesCap += len(prev.badges)
-	}
-	checked := make(map[core.RatingKey]sourceFingerprint, checkedCap)
-	badges := make(map[core.RatingKey][]Badge, badgesCap)
-	if hasPrev {
-		for k, v := range prev.checked {
-			checked[k] = v
-		}
-		for k, v := range prev.badges {
-			badges[k] = v
+	for _, key := range missing {
+		// A missing row is also a complete answer. Each card's identity
+		// is validated when it reads this snapshot, even if other shelves
+		// carry different metadata for the same title key.
+		if _, found := rows[key]; !found {
+			rows[key] = cacheRow{}
 		}
 	}
-	for i := range missing {
-		checked[missing[i].Key] = sourceOf(&missing[i])
-		delete(badges, missing[i].Key)
+	maps.Copy(rows, prev.rows)
+	return context.WithValue(ctx, pageSnapshotKey{s}, pageSnapshot{provider: provider, rows: rows})
+}
+
+// NeedsPosterLookup uses the render's existing cache snapshot. A fresh empty
+// result is a provider answer, so it does not keep demanding new lookups.
+func (s *Service) NeedsPosterLookup(ctx context.Context, title *core.Title, sources []string) bool {
+	snapshot, _ := ctx.Value(pageSnapshotKey{s}).(pageSnapshot)
+	row, checked := snapshot.rows[title.Key]
+	if !checked {
+		return false
 	}
-	for k, v := range batch {
-		badges[k] = v
+	cfg, err := s.settings(ctx)
+	if err != nil || !cfg.Enabled || snapshot.provider != cacheProvider(cfg) || row.servable(cfg, sourceOf(title), s.o.Now()) {
+		return false
 	}
-	return context.WithValue(ctx, pageSnapshotKey{s}, pageSnapshot{
-		provider: provider,
-		checked:  checked,
-		badges:   badges,
-	})
+	if sources == nil {
+		sources = []string{cfg.Critic, cfg.Audience}
+	}
+	for _, provider := range []string{cfg.Provider, cfg.BackupProvider} {
+		if !eligible(title, provider) {
+			continue
+		}
+		for _, source := range sources {
+			if source == CataloguePosterSource() && ratingkit.CatalogueBadge(title) != nil {
+				continue
+			}
+			if suppliesPosterRating(provider, source) {
+				return true
+			}
+		}
+	}
+	return false
 }

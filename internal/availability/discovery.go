@@ -6,8 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -28,10 +30,11 @@ func evidenceWindow(t core.Title, now time.Time, cfg config.Availability) bool {
 		case config.ModeImmediate:
 			return false
 		case config.ModeDigital:
-			adm := catalogHomeReleaseAdmission(t.HomeReleased, cfg.HomeReleaseOffsetDays)
+			adm := catalog.HomeReleaseAdmission(t.HomeReleased, cfg.HomeReleaseOffsetDays)
 			return adm.IsZero() || now.Sub(adm) < time.Duration(cfg.EffectiveMovieEvidenceDays())*24*time.Hour
 		default:
-			return !cfg.DisableMovieEvidenceGate && age < time.Duration(cfg.EffectiveMovieEvidenceDays())*24*time.Hour
+			return !cfg.DisableMovieEvidenceGate && !catalog.HomeReleaseAgeAdmitted(&t, now) &&
+				age < time.Duration(cfg.EffectiveMovieEvidenceDays())*24*time.Hour
 		}
 	case core.TypeEpisode:
 		return cfg.ModeFor(hiddenShows) == config.ModePlayable && t.Released.After(initialEpisodeGateCutoff(now))
@@ -84,7 +87,7 @@ func (s *Service) EpisodesSettledBefore(ctx context.Context) time.Time {
 // dates when configured) for in-window movies and episodes, matching any
 // newly arrived retained feed items on ungated titles without rescanning
 // already-opened titles.
-func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title, input discoverySnapshot) []core.Title {
+func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title, input discoverySnapshot, publishedEvidence map[core.RatingKey]core.PublishedDiscoveryEvidence) []core.Title {
 	titles := map[core.RatingKey]*core.Title{}
 	var keys []core.RatingKey
 	for i := range items {
@@ -101,7 +104,20 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 		return s.filterLegacyReleaseEvidence(ctx, items, titles, keys, input)
 	}
 
-	seeding := s.requestGateSeed(input)
+	if publishedEvidence != nil {
+		out := make([]core.Title, 0, len(items))
+		for _, t := range items {
+			if titles[t.Key] == nil || (!t.IsFutureRelease(input.now) && input.admitsPublishedRelease(*titles[t.Key], publishedEvidence[t.Key])) {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+
+	calendar := frontend.CalendarArtwork(ctx)
+	// Calendar cards consume the published gate and its existing seed fallback.
+	// The calendar request does not start a seed or rejudge retained releases.
+	seeding := calendar || s.requestGateSeed(input)
 	movieMode := input.availability.ModeFor(hiddenMovies)
 	acceptable := map[core.RatingKey]bool{}
 	var digitalMovies []core.RatingKey
@@ -115,12 +131,10 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 		playableKeys = append(playableKeys, k)
 	}
 
-	if len(digitalMovies) > 0 && input.availability.DigitalDateEvidence {
-		s.acceptDigitalReleases(ctx, digitalMovies, input.now, input.availability.HomeReleaseOffsetDays, acceptable)
-	}
+	s.acceptDigitalMovies(ctx, digitalMovies, titles, input, acceptable)
 
 	if len(playableKeys) > 0 {
-		published := core.PublishedAvailability(ctx)
+		published := calendar || core.PublishedAvailability(ctx)
 		var open, rejected map[core.RatingKey]bool
 		if published {
 			open = s.visibleGateKeys(ctx, input.gatePolicy, playableKeys)
@@ -178,12 +192,44 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 	return out
 }
 
+func (input discoverySnapshot) admitsPublishedRelease(t core.Title, evidence core.PublishedDiscoveryEvidence) bool {
+	digital := t.Type == core.TypeMovie && input.availability.ModeFor(hiddenMovies) == config.ModeDigital
+	if !digital && evidence.Admitted {
+		return true
+	}
+	home := evidence.HomeReleased
+	if digital {
+		// The catalogue's own rule, as in acceptDigitalMovies.
+		if evidence.HomeObserved {
+			return true
+		}
+		if !evidence.HomeChecked {
+			home = time.Time{}
+			if t.HomeReleaseChecked {
+				home = t.HomeReleased
+			}
+		}
+		return catalog.MovieHomeReleaseAdmitted(&t, home, input.now, input.availability.HomeReleaseOffsetDays)
+	}
+	return t.Type == core.TypeMovie && input.availability.DigitalDateEvidence && !home.IsZero() &&
+		!catalog.HomeReleaseAdmission(home, input.availability.HomeReleaseOffsetDays).After(input.now)
+}
+
 // filterLegacyReleaseEvidence supports read-only databases opened before the
 // availability_gate migration without issuing writes.
 func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.Title, titles map[core.RatingKey]*core.Title, keys []core.RatingKey, input discoverySnapshot) []core.Title {
 	feeds := input.sources.byID
 	acceptable := map[core.RatingKey]bool{}
-	if input.availability.DigitalDateEvidence || input.availability.ModeFor(hiddenMovies) == config.ModeDigital {
+	digital := input.availability.ModeFor(hiddenMovies) == config.ModeDigital
+	if digital {
+		var movies []core.RatingKey
+		for _, key := range keys {
+			if titles[key].Type == core.TypeMovie {
+				movies = append(movies, key)
+			}
+		}
+		s.acceptDigitalMovies(ctx, movies, titles, input, acceptable)
+	} else if input.availability.DigitalDateEvidence {
 		s.acceptDigitalReleases(ctx, keys, input.now, input.availability.HomeReleaseOffsetDays, acceptable)
 	}
 	var pairs []feedPair
@@ -314,7 +360,7 @@ func (s *Service) recent(ctx context.Context, kind string, input discoverySnapsh
 }
 
 func hiddenKey(kind string, input discoverySnapshot) string {
-	return fmt.Sprintf("%s:%s:%+v:%+v:%t", kind, input.policy, input.availability, input.sources.all, input.showUpcomingMovies)
+	return fmt.Sprintf("%s:%s:%+v:%t:%t", kind, input.gatePolicy, input.availability, input.usesReleaseDate(core.MediaType(kind)), input.showUpcomingMovies)
 }
 
 func (s *Service) hidden(ctx context.Context, kind string, input discoverySnapshot) []core.RatingKey {

@@ -20,6 +20,7 @@ type fakeCatalog struct {
 	filters  []core.Filter // Browse filters seen
 	byKey    map[core.RatingKey]core.Title
 	similar  map[core.RatingKey][]core.RatingKey
+	recs     map[core.RatingKey][]core.RatingKey
 	lists    map[string][]core.RatingKey // "trending_week:movie"
 	colls    map[int64][]core.RatingKey
 	collName map[int64]string
@@ -27,7 +28,7 @@ type fakeCatalog struct {
 
 func newFake() *fakeCatalog {
 	return &fakeCatalog{byKey: map[core.RatingKey]core.Title{}, similar: map[core.RatingKey][]core.RatingKey{},
-		lists: map[string][]core.RatingKey{}, colls: map[int64][]core.RatingKey{}, collName: map[int64]string{}}
+		recs: map[core.RatingKey][]core.RatingKey{}, lists: map[string][]core.RatingKey{}, colls: map[int64][]core.RatingKey{}, collName: map[int64]string{}}
 }
 
 func (f *fakeCatalog) add(t core.Title) core.Title { f.byKey[t.Key] = t; return t }
@@ -98,6 +99,9 @@ func (f *fakeCatalog) List(_ context.Context, name string, t core.MediaType, lim
 func (f *fakeCatalog) Similar(_ context.Context, k core.RatingKey, _ int) ([]core.Title, error) {
 	return f.resolve(f.similar[k]), nil
 }
+func (f *fakeCatalog) DetailMatches(_ context.Context, _ *core.User, k core.RatingKey) ([]core.Title, []core.Title, error) {
+	return f.resolve(f.similar[k]), f.resolve(f.recs[k]), nil
+}
 func (f *fakeCatalog) Collection(_ context.Context, id int64) (string, []core.Title, error) {
 	return f.collName[id], f.resolve(f.colls[id]), nil
 }
@@ -131,12 +135,6 @@ var (
 	newMovie = core.Title{Key: core.MovieKey(7), Type: core.TypeMovie, Title: "Brand New", Year: 2026, Genres: []string{"Drama"}, Popularity: 5, Released: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), ContentRating: "PG-13"}
 	sicario  = core.Title{Key: core.MovieKey(8), Type: core.TypeMovie, Title: "Sicario", Year: 2015, Genres: []string{"Thriller", "Drama"}, Directors: []core.Person{{TMDB: 100, Name: "Villeneuve"}}, Language: "en", Rating: 7.4, Popularity: 40, Released: time.Date(2015, 9, 1, 0, 0, 0, 0, time.UTC), ContentRating: "PG-13"}
 )
-
-func fixture(t *testing.T) (*Recommender, *state.State, *core.User) {
-	t.Helper()
-	r, st, user, _ := fixtureWith(t, nil)
-	return r, st, user
-}
 
 // fixtureWith builds the standard scenario; tweak adjusts Options before
 // the Recommender is constructed.
@@ -200,25 +198,33 @@ func findHub(hubs []core.Hub, idPrefix string) *core.Hub {
 
 func TestRelatedHubs(t *testing.T) {
 	ctx := context.Background()
-	r, _, user := fixture(t)
+	r, _, user, cat := fixtureWith(t, nil)
+	cat.similar[dune.Key] = []core.RatingKey{dune2.Key, dune2.Key, arrival.Key}
+	cat.recs[dune.Key] = []core.RatingKey{arrival.Key, arrival.Key, dune2.Key}
 
 	rel, err := r.Related(ctx, user, dune.Key, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if findHub(rel, "movie.similar") == nil {
-		t.Fatalf("related: %v", hubIDs(rel))
+	if len(rel) < 2 || rel[0].ID != "movie.similar" || rel[1].ID != "movie.recommendations" {
+		t.Fatalf("related row order: %v", hubIDs(rel))
+	}
+	if len(rel[0].Items) != 2 || rel[0].Items[0].Key != dune2.Key || rel[0].Items[1].Key != arrival.Key {
+		t.Fatalf("similarity source order: %+v", rel[0].Items)
+	}
+	if len(rel[1].Items) != 2 || rel[1].Items[0].Key != arrival.Key || rel[1].Items[1].Key != dune2.Key {
+		t.Fatalf("recommendation source order: %+v", rel[1].Items)
 	}
 	fr := findHub(rel, "movie.collection")
-	if fr == nil || len(fr.Items) != 1 || fr.Items[0].Key != dune2.Key {
-		t.Fatalf("franchise related (self excluded): %+v", fr)
+	if fr == nil || len(fr.Items) != 2 || fr.Items[0].Key != dune2.Key || fr.Items[1].Key != dune.Key {
+		t.Fatalf("franchise related (newest first, including the opened film): %+v", fr)
 	}
 	if findHub(rel, "movie.by.actor.or.director.100") == nil {
 		t.Fatalf("director related missing: %v", hubIDs(rel))
 	}
 	for _, h := range rel {
 		for _, it := range h.Items {
-			if it.Key == dune.Key {
+			if h.ID != "movie.collection" && it.Key == dune.Key {
 				t.Fatal("related hub contains the title itself")
 			}
 		}

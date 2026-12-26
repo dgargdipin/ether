@@ -1,0 +1,155 @@
+# Package.Type.field treatment reason
+adapters.KindCatalog.liveSems outside Other plugin features do not run in indexer search or release scoring.
+adapters.KindResolver.fileProbes outside Other plugin features do not run in indexer search or release scoring.
+adapters.MarkerBridge.done outside Other plugin features do not run in indexer search or release scoring.
+adapters.SubtitleProbe.slots outside Other plugin features do not run in indexer search or release scoring.
+adapters.expandWaitState.firstPage outside Other plugin features do not run in indexer search or release scoring.
+adapters.liveSearchCall.done outside Other plugin features do not run in indexer search or release scoring.
+adapters.liveSearchCall.running outside Other plugin features do not run in indexer search or release scoring.
+adapters.markerWork.done outside Other plugin features do not run in indexer search or release scoring.
+adapters.relatedMemo.done outside Other plugin features do not run in indexer search or release scoring.
+adapters.resolveFlight.done outside Other plugin features do not run in indexer search or release scoring.
+adapters.resolveUnitGate.slot outside Other plugin features do not run in indexer search or release scoring.
+adapters.sourceWorkFlight.done outside Other plugin features do not run in indexer search or release scoring.
+adapters.streamSearchSession.wakeCh outside Other plugin features do not run in indexer search or release scoring.
+animemap.Service.loading lane Independent Keep refresh and retry interval, complete maps only.
+app.App.remoteCheck outside Update checks are unrelated to search.
+cardigann.keyedMutex.locks outside Keep refuses login and reauthentication before the session lock.
+catalog.Catalog.hydrationChanged outside Keep does not wait for catalogue hydration slots.
+catalog.Catalog.plannerStatsWake outside Keep must not start catalogue background work.
+catalog.Catalog.sortTitleDemand outside Release-name lookups do not request sort-title repair.
+catalog.catalogWriteRuns.live outside A catalogue write whose transaction aborted waits, with no timer and bounded by its context, for the writes that overlapped it to commit or roll back before it retries; Keep reads the catalogue and never waits on another writer.
+catalog.catalogueWriteGeneration.folds outside Catalogue writes coalesce nonblocking notices. Only the tally worker waits, with its own cancellation and a one-shot timer for pending releases. Browse reads include queued deltas without joining the fold. Keep's release checks never wait on it.
+catalog.counterFold.wake outside The background fold goroutine waits, with no timer, for a commit notice before it moves queued counter changes; writers only signal it without blocking and readers add the queue themselves, so no request path waits on it.
+catalog.fillState.wake outside Keep must not start catalogue background work.
+catalog.hydration.done outside Only cached title metadata is needed.
+catalog.hydration.published outside Keep does not wait for catalogue metadata publication.
+catalog.posterResolver.workers outside Keep does not fetch artwork.
+catalog.searchIndexState.building outside Local namesake SQL does not rebuild the search index.
+catalog.showTurn.taken outside Writes of one series wait for each other, bounded by their context and holding no connection; Keep writes no catalogue seasons.
+catalog.tailState.loaded outside Indexed year checks bypass long-tail search loading.
+catalog.tierMigrationState.wake outside Keep must not start catalogue background work.
+catalogue.refreshResult.done outside Marketplace index fetches and plugin update refreshes do not run in Keep search or release scoring.
+debrid.Engine.backgroundRange outside No media streaming, acquisition or add claims during matching.
+debrid.Engine.clearingDisk outside No media streaming, acquisition or add claims during matching.
+debrid.Engine.leaseDone outside No media streaming, acquisition or add claims during matching.
+debrid.Engine.leaseKick outside No media streaming, acquisition or add claims during matching.
+debrid.Engine.memoryDone outside Engine shutdown waits for the playback cache trim loop to exit.
+debrid.PlayTrials.idle outside Matching never acquires candidates or settles playback trials.
+debrid.analysisLease.done outside No media streaming, acquisition or add claims during matching.
+debrid.blockFlight.done outside No media streaming, acquisition or add claims during matching.
+debrid.connCap.freed outside No media streaming, acquisition or add claims during matching.
+debrid.connWatch.ready outside No media streaming, acquisition or add claims during matching.
+debrid.gateWaiter.ready outside No media streaming, acquisition or add claims during matching.
+debrid.hashOwner.done outside No media streaming, acquisition or add claims during matching.
+debrid.laneGroup.settled outside A direct play waits for the server's answer to its own requests; matching opens no media.
+debrid.hostBackoffState.recovered outside Requests to a debrid media host wait out its backoff, with ctx cancellation, or leave when another one succeeds; matching never streams media.
+debrid.limiter.wake quota Spare provider capacity and upstream throttles.
+debrid.listFlight.done outside Inventory reads list directly without shared Find.
+debrid.providerMediaBudget.changed outside Inventory reads do not open media streams or wait for media connections.
+debrid.rdRead.done outside Inventory reads pages directly without shared Find.
+debrid.remoteFile.addonChanged outside No media streaming, acquisition or add claims during matching.
+debrid.remoteFile.conns outside No media streaming, acquisition or add claims during matching.
+debrid.remoteFile.linkGate outside No media streaming, acquisition or add claims during matching.
+debrid.remoteFile.raSlots outside No media streaming, acquisition or add claims during matching.
+debrid.remoteFile.rerouteSem outside No media streaming, acquisition or add claims during matching.
+debrid.remoteFile.sustainSlot outside No media streaming, acquisition or add claims during matching.
+debrid.remoteFile.yieldSig outside No media streaming, acquisition or add claims during matching.
+debrid.serverErrors.changed outside Reads of a film wait for one request's answer while a TorBox server fails, with ctx cancellation, a try a second and two seconds of patience; matching never streams media.
+debrid.torBoxMediaHost.changed outside Inventory reads do not open media streams or wait for media connections.
+debrid.verdictWriter.done outside No media streaming, acquisition or add claims during matching.
+debrid.warmAdmission.released outside Playback range admission waits for a preempted warm slot with ctx cancellation; matching never streams media.
+livetv.Options.Settled outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.activityWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.appAvailabilityDone outside Service shutdown cancels and joins the Live TV availability worker. Its exit also releases explicit availability waiters. Torrent matching never joins it.
+livetv.Service.breakWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.graphicsWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.guideCleanupDone outside Service shutdown cancels and joins the worker that removes old Live TV guides. Torrent matching never joins it.
+livetv.Service.guideCleanupWake outside Imports and source deletions signal without blocking. Only the worker that removes old Live TV guides waits on this signal, with its own cancellation. Torrent matching never uses it.
+livetv.Service.lengthsWake outside Saving a channel signals without blocking. Only the loop that gives channels the lengths of their titles waits on this signal, with service cancellation. Torrent matching never uses it.
+livetv.Service.lifetimeDone outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.lifetimeStop outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.lifetimeWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.maintainWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.personalWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.pluginStreamOpen outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.readinessWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.searchDone outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.sourceWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.vodDetailFetch outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.vodWake outside No live stream, guide or VOD work in torrent matching.
+livetv.appAvailabilityCache.wake outside Request handlers queue a viewer check and signal without blocking. Only the first Live TV availability worker waits on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
+livetv.appAvailabilityCache.wakeAwaited outside Requests signal without blocking that a page waits for a check. Only the two Live TV availability workers wait on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
+livetv.appAvailabilityCheck.done outside Explicit availability waiters select on check completion, their own cancellation and worker exit. Ordinary app and Home reads use cached availability while a check is pending. The separate idle signal can remain open if shutdown leaves queued checks behind.
+livetv.authCache.loads outside Concurrent Live TV callers share one database read per source and cache generation. Each caller can cancel its wait. The read uses the initiating caller's context, and a caller whose context is still live retries a canceled read itself. Torrent matching never reads these settings.
+livetv.broadcast.retryRequests outside No live stream, guide or VOD work in torrent matching.
+livetv.broadcastFrameQueue.ready outside No live stream, guide or VOD work in torrent matching.
+livetv.broadcastHTTPSource.done outside No live stream, guide or VOD work in torrent matching.
+livetv.broadcastInput.activate outside No live stream, guide or VOD work in torrent matching.
+livetv.broadcastInput.runDone outside No live stream, guide or VOD work in torrent matching.
+livetv.broadcastRendition.originDone outside No live stream, guide or VOD work in torrent matching.
+livetv.copyObject.done outside No live stream, guide or VOD work in torrent matching.
+livetv.directResolveCall.done outside No live stream, guide or VOD work in torrent matching.
+livetv.dvrRuntime.replan outside No live stream, guide or VOD work in torrent matching.
+livetv.dvrRuntime.wake outside No live stream, guide or VOD work in torrent matching.
+livetv.guideCompileResult.ready outside No live stream, guide or VOD work in torrent matching.
+livetv.hlsAlignCall.done outside No live stream, guide or VOD work in torrent matching.
+livetv.hlsFetch.done outside No live stream, guide or VOD work in torrent matching.
+livetv.hlsInput.renewalIdle outside No live stream, guide or VOD work in torrent matching.
+livetv.inputGrant.slots outside No live stream, guide or VOD work in torrent matching.
+livetv.loginPool.claiming outside No live stream, guide or VOD work in torrent matching.
+livetv.ownedShared.done outside No live stream, guide or VOD work in torrent matching.
+livetv.ownedTimeline.notify outside No live stream, guide or VOD work in torrent matching.
+livetv.providerBroadcastPlanner.guideDone outside No live stream, guide or VOD work in torrent matching.
+livetv.scheduleBroadcastPlanner.workerDone outside No live stream, guide or VOD work in torrent matching.
+livetv.session.httpStart outside No live stream, guide or VOD work in torrent matching.
+livetv.session.rejoinDone outside No live stream, guide or VOD work in torrent matching.
+livetv.sharedCopyInput.paceDone outside No live stream, guide or VOD work in torrent matching.
+livetv.sharedCopyInput.retired outside No live stream, guide or VOD work in torrent matching.
+livetv.sharedRelay.ready outside No live stream, guide or VOD work in torrent matching.
+livetv.sharedRelay.stopping outside No live stream, guide or VOD work in torrent matching.
+livetv.signalInputDecoder.closed outside No live stream, guide or VOD work in torrent matching.
+livetv.slateCache.encode outside No live stream, guide or VOD work in torrent matching.
+livetv.slateEntry.done outside No live stream, guide or VOD work in torrent matching.
+livetv.sourceHistoryStore.wake outside No live stream, guide or VOD work in torrent matching.
+livetv.steadyStandby.done outside No live stream, guide or VOD work in torrent matching.
+livetv.stepChange.done outside A channel's bitrate change closes it once the encoder applied or refused the change, or ended. A viewer being limited also stops waiting on their own cancellation, the encoder's watcher when that encoder stops. Torrent matching never changes a channel's bitrate.
+livetv.upstreamTap.closedDone outside No live stream, guide or VOD work in torrent matching.
+livetv.upstreamTap.opening outside No live stream, guide or VOD work in torrent matching.
+livetv.upstreamTap.raceDone outside No live stream, guide or VOD work in torrent matching.
+livetv.upstreamTap.ready outside No live stream, guide or VOD work in torrent matching.
+livetv.virtualGuideCache.prepSem outside No live stream, guide or VOD work in torrent matching.
+livetv.virtualGuideCache.wake outside No live stream, guide or VOD work in torrent matching.
+livetv.virtualGuideFlight.done outside No live stream, guide or VOD work in torrent matching.
+mediux.Client.reading outside Keep searches do not fetch MediUX artwork or look up shows on MediUX.
+newznab.Client.identityDone quota Account identity usage writer lifecycle.
+newznab.fetchLog.idle outside The NZB download record is written after the grab, outside Keep search.
+newznab.nzbFlight.done outside NZB grabs are outside Keep search.
+newznab.paceWaiter.ready quota Required site spacing and rate limits.
+newznab.rejectedKeeper.idle outside Unplayable NZB retention is written after the grab, outside Keep search.
+newznab.searchCacheWriter.idle shared Only equivalent complete answers may be published.
+newznab.searchFlight.done lane Independent Keep search and recent-answer keys.
+newznab.sqliteBudgetWrites.idle quota Shared daily request accounting.
+overlays.posterCache.decoding outside Poster decoding runs only during artwork rendering.
+resolver.QualitySyncer.sem outside No acquisition, health race, refill or background discovery.
+resolver.Service.bookkeepingIdle outside No acquisition, health race, refill or background discovery.
+resolver.Service.refills outside No acquisition, health race, refill or background discovery.
+resolver.Service.releaseTitleIdle outside No acquisition, health race, refill or background discovery.
+resolver.seaDexWork.idle lane Independent bounded workers and failure state.
+resolver.autoPlayChecks.slots outside Explicit Auto Play health checks only; Keep never plays.
+resolver.candidateCheck.done outside No acquisition, health race, refill or background discovery.
+resolver.candidateCheck.startNow outside No acquisition, health race, refill or background discovery.
+resolver.checkPlaces.finished outside Only the copy checks of one press of Play wait for each other; Keep never plays.
+resolver.inflight.done outside No acquisition, health race, refill or background discovery.
+resolver.liveSearch.changed outside No acquisition, health race, refill or background discovery.
+state.State.hiddenLoads outside A viewer's hidden recordings: the painters of one response wait on one state_recording_hidden read per viewer and cache generation, each leaving on its own request context; no timer, and not on indexer search or release scoring.
+stremio.specialLoad.done cached A missing special mapping cannot start or join a lookup.
+tmdb.diskCache.idle quota Metadata service pacing and disk cache writer lifecycle.
+tmdb.diskCache.legacyDone quota Shutdown-only wait for lazy first-use removal of legacy cache shards; requests never wait on it.
+tmdb.diskCache.stopping quota Metadata disk cache shutdown wakes the batch writer and stops legacy shard removal without blocking requests.
+tmdb.exportCache.gate outside No metadata export downloads.
+tmdb.rateLimiter.stop quota Metadata service pacing and disk cache writer lifecycle.
+tvdb.Client.fetch outside No live TVDB fallback or login in Keep verification.
+tvdb.Client.login outside No live TVDB fallback or login in Keep verification.
+tvdb.transport.dispatch outside No live TVDB fallback or login in Keep verification.
+tvdb.transport.inFlight outside No live TVDB fallback or login in Keep verification.

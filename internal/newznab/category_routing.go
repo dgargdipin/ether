@@ -16,7 +16,7 @@ const animeCategory = 5070
 func namedAnimeSource(cfg config.Indexer) bool {
 	const name = "animetosho"
 	normalized := strings.NewReplacer(" ", "", "-", "", "_", "", ".", "").Replace(strings.ToLower(cfg.Name))
-	u, _ := url.Parse(cfg.URL)
+	u, _ := url.Parse(strings.TrimSpace(cfg.URL))
 	if u != nil {
 		host := strings.ToLower(u.Hostname())
 		if host == "animetosho.org" || strings.HasSuffix(host, ".animetosho.org") {

@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -31,8 +32,10 @@ func (m *Manager) startMatroskaTrackRead(ctx context.Context, g *generation, src
 	return result
 }
 
-// A slow header read may use the FFprobe window, with at most this much
-// additional time when FFprobe needs help identifying the subtitle streams.
+// Only a Plex player building its first track menu supplies this deadline.
+// Other reads keep the short grace period after FFprobe.
+type queueTrackDeadline struct{}
+
 const matroskaTrackReadGrace = 25 * time.Millisecond
 
 func awaitMatroskaTracks(ctx context.Context, result <-chan []core.StreamInfo) []core.StreamInfo {
@@ -44,7 +47,11 @@ func awaitMatroskaTracks(ctx context.Context, result <-chan []core.StreamInfo) [
 		return tracks
 	default:
 	}
-	timer := time.NewTimer(matroskaTrackReadGrace)
+	grace := matroskaTrackReadGrace
+	if deadline, ok := ctx.Value(queueTrackDeadline{}).(time.Time); ok {
+		grace = time.Until(deadline)
+	}
+	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
 	case tracks := <-result:
@@ -72,10 +79,16 @@ func (m *Manager) startTrackProbe(parent context.Context, g *generation) {
 	g.fills.Add(1)
 	m.wg.Add(1)
 	m.mu.Unlock()
+	done := make(chan struct{})
+	g.mu.Lock()
+	g.trackProbeDone = done
+	g.mu.Unlock()
 	go func() {
 		defer g.release()
 		defer m.wg.Done()
 		defer g.fills.Done()
+		notify := sync.OnceFunc(func() { close(done) })
+		defer notify()
 		ctx, cancel := context.WithTimeout(parent, m.opts.ProbeTimeout)
 		defer cancel()
 		if core.IsWarmExtras(ctx) {
@@ -115,8 +128,40 @@ func (m *Manager) startTrackProbe(parent context.Context, g *generation) {
 			info.Duration, info.DurationEstimated = g.info.Duration, false
 		}
 		info.Keyframes, info.KeyframesSource = g.info.Keyframes, g.info.KeyframesSource
+		if info.StartupMedia.End <= info.StartupMedia.Start {
+			info.StartupMedia = g.info.StartupMedia
+		}
 		g.info = core.CloneMediaInfo(*info)
 		g.mu.Unlock()
+		notify() // Metadata readers need the snapshot, not a database write.
 		m.persistReleaseProbe(ctx, g.res.Release, g.res.NZB, *info)
 	}()
+}
+
+// waitPlexTracks joins only the accepted file's existing track read. Neither a
+// queue timeout nor a disconnected metadata client cancels that shared work.
+func (s *session) waitPlexTracks(ctx context.Context) error {
+	g := s.current()
+	if g == nil {
+		return core.ErrPrepareSlow
+	}
+	g.mu.Lock()
+	done := g.trackProbeDone
+	g.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if s.current() != g {
+		return core.ErrPrepareSlow
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.retired || g.info.Estimated || g.info.ExternalProbe || g.info.StreamListIncomplete || !g.info.HasPlayableMedia() {
+		return core.ErrPrepareSlow
+	}
+	return nil
 }

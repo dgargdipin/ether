@@ -26,10 +26,6 @@ func (s *Service) ScopedHubs(ctx context.Context, u *core.User, limit int, langu
 	if u.ID <= 0 {
 		return nil, nil
 	}
-	items, err := s.itemsForUser(ctx, u.ID, u, 0, true)
-	if err != nil || len(items) == 0 {
-		return nil, err
-	}
 	if limit <= 0 {
 		limit = 12
 	}
@@ -47,6 +43,14 @@ func (s *Service) ScopedHubs(ctx context.Context, u *core.User, limit int, langu
 			scopes = s.homeScopes(ctx, u, row)
 		}
 		for _, partition := range scopes {
+			libraries := row.Scope.Libraries
+			if partition.Library != 0 {
+				libraries = []core.LibraryID{partition.Library}
+			}
+			items, err := s.homeItems(ctx, u, min(limit*4+1, 512), libraries)
+			if err != nil {
+				return nil, err
+			}
 			kept := items
 			if partition.Filter != nil {
 				titles := make([]core.Title, 0, len(items))

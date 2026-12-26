@@ -1,17 +1,11 @@
 import { changeSceneTiming, roleDuration } from "./scene-timing";
 import { sceneDisplayName } from "./scene-names";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Button, Input, Select, Textarea, Popover } from "@braedonsaunders/appkit-ui";
-import {
-  ChevronDown,
-  Link2,
-  Plus,
-  SlidersHorizontal,
-  Type,
-  Layers,
-  Volume2,
-  Minus,
-} from "lucide-react";
+import { Link2, Plus, SlidersHorizontal, Type, Layers, Volume2, Minus } from "lucide-react";
+import { NumberInput } from "../../../../components/fields";
+import { InspectorSection, ScrubNumber } from "../../../../components/studio";
+import { NativeColorPicker } from "../../../../components/ColorPicker";
 import { t } from "../../../../i18n";
 import {
   studio,
@@ -28,17 +22,7 @@ import { findLayer, updateLayer, sharedTextLayers, updateSharedText } from "./sc
 import { isAnimated, setKeyframe } from "./keyframes";
 import { propertyName } from "./Timeline";
 import { VideoPicker } from "./VideoPicker";
-function Section(p: { title: string; children: ReactNode; open?: boolean }) {
-  return (
-    <details open={p.open} className="group/section border-b border-border py-4">
-      <summary className="mb-3 flex cursor-pointer list-none items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
-        {p.title}
-        <ChevronDown size={12} className="transition-transform group-open/section:rotate-180" />
-      </summary>
-      <div className="space-y-3">{p.children}</div>
-    </details>
-  );
-}
+
 export function Inspector(p: {
   style: Style;
   scene: StyleScene;
@@ -51,7 +35,6 @@ export function Inspector(p: {
     [animProp, setAnimProp] = useState<keyof Layer>("opacity"),
     [binding, setBinding] = useState(""),
     [gradient, setGradient] = useState("");
-  const scrub = useRef<{ key: keyof Layer; x: number; value: number; layer: Layer } | null>(null);
   useEffect(() => {
     void studio.library().then(setAssets);
   }, []);
@@ -97,7 +80,7 @@ export function Inspector(p: {
         <p className="mb-2 text-xs text-fg-muted">
           {t("Select a layer on the canvas to edit its properties.")}
         </p>
-        <Section title={t("Scene")} open>
+        <InspectorSection title={t("Scene")} open>
           <label className="block space-y-1 text-xs text-fg-muted">
             {t("Name")}
             <Input
@@ -163,11 +146,11 @@ export function Inspector(p: {
               </Button>
             </div>
           </div>
-        </Section>
-        <Section title={t("Background video")} open>
+        </InspectorSection>
+        <InspectorSection title={t("Background video")} open>
           <VideoPicker scene={p.scene} onChange={changeScene} />
-        </Section>
-        <Section title={t("Sound")} open>
+        </InspectorSection>
+        <InspectorSection title={t("Sound")} open>
           <div className="flex items-center gap-2 text-xs text-fg-muted">
             <Volume2 size={15} />
             {t("{count} sound tracks", { count: p.scene.sounds.length })}
@@ -183,7 +166,7 @@ export function Inspector(p: {
           <p className="text-[11px] text-fg-muted">
             {t("Arrange sound and animation in the timeline.")}
           </p>
-        </Section>
+        </InspectorSection>
       </section>
     );
   const patch = (data: Partial<Layer>) => {
@@ -254,57 +237,36 @@ export function Inspector(p: {
       }
       set(key, v / factor);
     };
+    const unit =
+      key === "rotate"
+        ? "°"
+        : percent
+          ? "%"
+          : [
+                "x",
+                "y",
+                "w",
+                "h",
+                "size",
+                "track",
+                "maxWidth",
+                "blur",
+                "glow",
+                "strokeWidth",
+              ].includes(key)
+            ? t("px")
+            : undefined;
+    const label = labels[key] ?? t("Value");
     return (
-      <div
+      <ScrubNumber
         key={key}
-        className="flex h-8 min-w-0 items-center gap-1 rounded-md border border-border bg-bg-subtle px-2 focus-within:border-primary"
-      >
-        <span
-          className="shrink-0 cursor-ew-resize select-none text-[10px] text-fg-muted"
-          title={t("Drag to adjust")}
-          onPointerDown={(e) => {
-            scrub.current = { key, x: e.clientX, value: value * factor, layer };
-            e.currentTarget.setPointerCapture(e.pointerId);
-          }}
-          onPointerMove={(e) => {
-            if (e.currentTarget.hasPointerCapture(e.pointerId) && scrub.current)
-              write(scrub.current.value + (e.clientX - scrub.current.x) * (e.shiftKey ? 10 : 1));
-          }}
-          onPointerUp={() => {
-            scrub.current = null;
-          }}
-        >
-          {labels[key] ?? t("Value")}
-        </span>
-        <Input
-          className="h-6 min-w-0 border-0 bg-transparent px-1 text-right text-xs shadow-none focus:ring-0"
-          type="number"
-          step={percent ? 1 : key === "rotate" ? 1 : 0.1}
-          aria-label={labels[key] ?? t("Value")}
-          value={Number.isFinite(value) ? Number((value * factor).toFixed(2)) : 0}
-          onChange={(e) => write(Number(e.target.value))}
-        />
-        <span className="text-[9px] text-fg-muted">
-          {key === "rotate"
-            ? "°"
-            : percent
-              ? "%"
-              : [
-                    "x",
-                    "y",
-                    "w",
-                    "h",
-                    "size",
-                    "track",
-                    "maxWidth",
-                    "blur",
-                    "glow",
-                    "strokeWidth",
-                  ].includes(key)
-                ? t("px")
-                : ""}
-        </span>
-      </div>
+        label={label}
+        ariaLabel={label}
+        value={Number.isFinite(value) ? value * factor : 0}
+        step={percent ? 1 : key === "rotate" ? 1 : 0.1}
+        unit={unit}
+        onChange={write}
+      />
     );
   };
   const tokens = [
@@ -422,22 +384,22 @@ export function Inspector(p: {
     const g = raw && typeof raw === "object" && "stops" in raw ? raw : undefined;
     return (
       <div className="space-y-2">
-        <div className="flex h-9 items-center gap-2 rounded-md border border-border bg-bg-subtle px-2">
-          <input
-            type="color"
-            className="h-5 w-5 shrink-0 cursor-pointer overflow-hidden rounded border-0 bg-transparent p-0"
-            aria-label={t("Choose {field}", { field: label })}
+        <div className="flex min-w-0 items-center gap-2">
+          <NativeColorPicker
+            label={label}
+            ariaLabel={t("Choose {field}", { field: label })}
+            className="max-w-[45%]"
             value={/^#[\da-f]{6}$/i.test(value) ? value : "#ffffff"}
-            onChange={(e) => set(key, e.target.value)}
+            onChange={(next) => set(key, next)}
           />
-          <span className="w-10 text-[10px] text-fg-muted">{label}</span>
           <Popover
             open={gradient === key}
             onOpenChange={(open) => setGradient(open ? key : "")}
             className="w-64 space-y-3 p-3"
             trigger={
               <button
-                className="min-w-0 flex-1 truncate text-left text-[11px]"
+                type="button"
+                className="h-8 min-w-0 flex-1 truncate rounded-md border border-border bg-bg-subtle px-1.5 text-left text-[11px] hover:bg-surface-hover"
                 onClick={() => setGradient(gradient === key ? "" : key)}
               >
                 {g
@@ -452,21 +414,18 @@ export function Inspector(p: {
             {g ? (
               g.stops.map((stop, index) => (
                 <div key={index} className="flex gap-2">
-                  <Input
+                  <NumberInput
                     className="h-8 w-16 text-xs"
-                    type="number"
-                    step=".01"
-                    min="0"
-                    max="1"
+                    step={0.01}
+                    min={0}
+                    max={1}
                     aria-label={t("Stop position")}
                     value={stop[0]}
-                    onChange={(e) =>
+                    onChange={(n) =>
                       patch({
                         [key]: {
                           ...g,
-                          stops: g.stops.map((s, i) =>
-                            i === index ? [Number(e.target.value), s[1]] : s,
-                          ),
+                          stops: g.stops.map((s, i) => (i === index ? [n, s[1]] : s)),
                         },
                       })
                     }
@@ -529,12 +488,12 @@ export function Inspector(p: {
           {t("{count} layers selected", { count: p.selected.length })}
         </p>
       )}
-      <Section title={t("Layout")} open>
+      <InspectorSection title={t("Layout")} open>
         <div className="grid grid-cols-2 gap-2">
           {(["x", "y", "w", "h", "rotate", "opacity", "scaleX", "scaleY"] as const).map(number)}
         </div>
-      </Section>
-      <Section title={t("Appearance")} open>
+      </InspectorSection>
+      <InspectorSection title={t("Appearance")} open>
         {layer.type !== "group" && color("fill", t("Fill"))}
         {layer.type !== "group" && color("stroke", t("Stroke"))}
         <div className="grid grid-cols-2 gap-2">
@@ -562,9 +521,9 @@ export function Inspector(p: {
             ["square", t("Square")],
           ])}
         </div>
-      </Section>
+      </InspectorSection>
       {(layer.type === "text" || stack.length > 0) && (
-        <Section title={t("Text")} open>
+        <InspectorSection title={t("Text")} open>
           <div className="flex items-start gap-1">
             <Textarea
               className="min-h-20 text-xs"
@@ -611,20 +570,20 @@ export function Inspector(p: {
               ["clip", t("Clip")],
             ])}
           </div>
-        </Section>
+        </InspectorSection>
       )}
       {["image", "art", "logo"].includes(layer.type) && (
-        <Section title={t("Image")} open>
+        <InspectorSection title={t("Image")} open>
           {text("src", t("Source"), "image")}
           {choice("fit", t("Fit"), [
             ["cover", t("Cover")],
             ["contain", t("Contain")],
           ])}
           {color("tint", t("Tint"))}
-        </Section>
+        </InspectorSection>
       )}
       {layer.type === "path" && (
-        <Section title={t("Shape")}>
+        <InspectorSection title={t("Shape")}>
           <Textarea
             className="text-xs"
             aria-label={t("Path")}
@@ -634,16 +593,16 @@ export function Inspector(p: {
           <p className="text-[11px] text-fg-muted">
             {t("Drag path nodes on the canvas to reshape.")}
           </p>
-        </Section>
+        </InspectorSection>
       )}
       {["particles", "noise"].includes(layer.type) && (
-        <Section title={t("Texture")} open>
+        <InspectorSection title={t("Texture")} open>
           <div className="grid grid-cols-2 gap-2">
             {(["count", "seed", "repeat"] as const).map(number)}
           </div>
-        </Section>
+        </InspectorSection>
       )}
-      <Section title={t("Animation")}>
+      <InspectorSection title={t("Animation")}>
         <label className="block space-y-1 text-[10px] text-fg-muted">
           {t("Animated property")}
           <Select
@@ -733,22 +692,19 @@ export function Inspector(p: {
             {(["from", "to"] as const).map((key) => (
               <label key={key} className="space-y-1 text-[10px] text-fg-muted">
                 {key === "from" ? t("Start") : t("End")}
-                <Input
-                  type="number"
-                  step=".1"
+                <NumberInput
+                  step={0.1}
                   className="h-8 text-xs"
                   value={layer.reveal![key]}
                   aria-label={key === "from" ? t("Reveal start") : t("Reveal end")}
-                  onChange={(e) =>
-                    patch({ reveal: { ...layer.reveal!, [key]: Number(e.target.value) } })
-                  }
+                  onChange={(n) => patch({ reveal: { ...layer.reveal!, [key]: n } })}
                 />
               </label>
             ))}
           </div>
         )}
-      </Section>
-      <Section title={t("Data binding")}>
+      </InspectorSection>
+      <InspectorSection title={t("Data binding")}>
         <p className="text-[11px] text-fg-muted">
           {t(
             "Use the link beside a field to connect your brand, live data, or an exposed control.",
@@ -774,7 +730,7 @@ export function Inspector(p: {
               )}
             </div>
           ))}
-      </Section>
+      </InspectorSection>
     </section>
   );
 }

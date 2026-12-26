@@ -68,9 +68,23 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Listen address",
                 },
                 help: {
-                  source: "0.0.0.0 listens on every network interface.",
+                  source:
+                    "0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.",
                 },
                 kind: "text",
+              },
+              {
+                key: "privatePort",
+                label: {
+                  source: "Cluster transcode port",
+                },
+                help: {
+                  source: "Fixed port for cluster transcode offload. 0 picks a port automatically.",
+                },
+                kind: "number",
+                min: 0,
+                max: 65535,
+                step: 1,
               },
               {
                 key: "machineIdentifier",
@@ -394,7 +408,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
               {
                 help: {
                   source:
-                    "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats.",
+                    "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. TorBox files always play through Ether.",
                 },
                 key: "mediaDelivery",
                 kind: "select",
@@ -989,11 +1003,12 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "How many videos can be converted at once. Leave the default unless several people watch together and the computer struggles.",
+                    "Choose how many videos Ether can convert at once. Automatic uses the hardware test.",
                 },
                 kind: "number",
                 min: 0,
                 step: 1,
+                automaticValue: -1,
               },
               {
                 key: "pauseReleaseMinutes",
@@ -1384,7 +1399,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "When the viewer's settings call for subtitles, Ether looks for each missing preferred language after playback starts. OpenSubtitles downloads count toward the daily quota.",
+                    "When the viewer's settings call for subtitles, Ether looks for each missing preferred language when playback starts. OpenSubtitles downloads count toward the daily quota.",
                 },
                 kind: "bool",
               },
@@ -1514,19 +1529,13 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
             },
             fields: [
               {
-                key: "enabled",
-                label: {
-                  source: "Serve test files",
-                },
-                kind: "bool",
-              },
-              {
                 key: "localFiles",
                 label: {
                   source: "Test files",
                 },
                 help: {
-                  source: "Full paths to video files on this computer.",
+                  source:
+                    "Add full paths to video files on this computer. Restart Ether after changing the list.",
                 },
                 kind: "list",
                 placeholder: "/path/to/movie.mkv",
@@ -1654,7 +1663,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request.",
+                    "Leave at 0 to let Ether choose. When playback is smooth, Ether can ask for 8, 16, 32, then 64 MiB at a time. Downloads and background work can use up to 128 MiB at a time. Ether spaces out TorBox requests to the same server. Set a value above 0, up to 64 MiB, to limit how much Ether asks for in each request.",
                 },
                 kind: "bytes",
                 unit: {
@@ -2139,9 +2148,23 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Listen address",
                 },
                 help: {
-                  source: "0.0.0.0 listens on every network interface.",
+                  source:
+                    "0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.",
                 },
                 kind: "text",
+              },
+              {
+                key: "privatePort",
+                label: {
+                  source: "Cluster transcode port",
+                },
+                help: {
+                  source: "Fixed port for cluster transcode offload. 0 picks a port automatically.",
+                },
+                kind: "number",
+                min: 0,
+                max: 65535,
+                step: 1,
               },
               {
                 key: "machineIdentifier",

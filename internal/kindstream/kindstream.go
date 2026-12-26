@@ -30,6 +30,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/stream"
@@ -38,6 +39,7 @@ import (
 // Retrieval pattern constants (spec §4.1, §4.3).
 const (
 	PatternFile      = "file"
+	PatternPlugin    = "plugin"
 	PatternRange     = "range"
 	PatternDownload  = "download"
 	PatternDirect    = "direct"
@@ -126,14 +128,16 @@ const DefaultMaxNonVideoReleaseGrabs = 3
 // Deps supplies the runtime dependencies needed by Open and OpenSources
 // (spec §5.1).
 type Deps struct {
+	OpenPlugin func(context.Context, string, int64) (func(context.Context, int64, int) ([]byte, error), func(), error)
 	// LimitRangeTransport applies the plugin manager’s shared per-origin connection limit.
 	LimitRangeTransport func(http.RoundTripper) http.RoundTripper
 	// RangeBasicAuth resolves settings and supplies the transport for a signed-in share.
-	RangeBasicAuth func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error)
-	OpenFile       func(context.Context, core.PlayableSource) (ByteSource, error)
-	HTTP           *http.Client
-	Cache          *blobcache.Namespace
-	OpenRelease    func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
+	RangeBasicAuth   func(context.Context, string, core.HTTPBasicAuth, int) (func(http.RoundTripper) http.RoundTripper, int, error)
+	RangeQuerySecret func(string, http.RoundTripper) http.RoundTripper
+	OpenFile         func(context.Context, core.PlayableSource) (ByteSource, error)
+	HTTP             *http.Client
+	Cache            *blobcache.Namespace
+	OpenRelease      func(ctx context.Context, r core.ReleaseHint) (core.MediaSource, error)
 	// OpenReleaseSource, when set, is preferred over OpenRelease so release
 	// opening receives the full PlayableSource (MIME, Container, Release).
 	OpenReleaseSource func(ctx context.Context, src core.PlayableSource) (core.MediaSource, error)
@@ -258,7 +262,7 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 
 	// Fast path: if BlobRef is already populated on a non-container source, open
 	// directly from the library's blobcache namespace.
-	if strings.TrimSpace(src.BlobRef) != "" && pattern != PatternContainer && pattern != PatternFile {
+	if strings.TrimSpace(src.BlobRef) != "" && pattern != PatternContainer && pattern != PatternFile && pattern != PatternPlugin {
 		if deps.Cache == nil {
 			return nil, errors.New("kindstream: source specifies blobRef but Cache is nil")
 		}
@@ -280,6 +284,8 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 	}
 
 	switch pattern {
+	case PatternPlugin:
+		return openPluginSource(ctx, src, digests, deps)
 	case PatternFile:
 		if deps.OpenFile == nil {
 			return nil, core.ErrSourceUnavailable
@@ -381,6 +387,9 @@ func ReleaseForSource(src core.PlayableSource) core.Release {
 	}
 	if effectivePattern(src) != PatternRelease || src.Release == nil || strings.TrimSpace(src.BlobRef) != "" {
 		rel.Protocol = core.ProtocolHTTP
+		if u, err := url.Parse(src.URL); err == nil {
+			rel.PlaybackHTTPHost = u.Host
+		}
 		if rel.ID == "" {
 			rel.ID = firstNonEmptyStr(src.URL, src.Path, src.BlobRef)
 		}
@@ -449,6 +458,10 @@ func ReleaseForSource(src core.PlayableSource) core.Release {
 	}
 	if rel.ID == "" {
 		rel.ID = firstNonEmptyStr(rel.InfoHash, rel.NZBRef, rel.TorrentRef, rel.MagnetURL)
+	}
+	rel.Info = releaseparse.Parse(rel.Name)
+	if r.Candidate != nil && r.Candidate.Resolution > 0 {
+		rel.Info.Height = r.Candidate.Resolution
 	}
 	return rel
 }
@@ -542,7 +555,7 @@ func sourceGraceFor(lead, other core.PlayableSource) time.Duration {
 // Tier using Ether's resolver routing (auto/usenet/debrid, measured startup,
 // and stall demotion). Untiered sources (Tier == nil) keep exact plugin order,
 // and distinct tiers never cross boundaries.
-func routeTieredSources(sources []core.PlayableSource, router SourceRouter, relFor func(core.PlayableSource) core.Release, title *core.Title) []core.PlayableSource {
+func routeTieredSources(ctx context.Context, sources []core.PlayableSource, router SourceRouter, relFor func(core.PlayableSource) core.Release, title *core.Title) []core.PlayableSource {
 	if len(sources) < 2 || router == nil {
 		return sources
 	}
@@ -556,8 +569,10 @@ func routeTieredSources(sources []core.PlayableSource, router SourceRouter, relF
 			continue
 		}
 		tier := *sources[i].Tier
+		picture := relFor(sources[i]).Info
 		j := i + 1
-		for j < len(sources) && sources[j].Tier != nil && *sources[j].Tier == tier {
+		for j < len(sources) && sources[j].Tier != nil && *sources[j].Tier == tier &&
+			resolver.SameVideoTier(picture, relFor(sources[j]).Info) {
 			j++
 		}
 		if j-i < 2 {
@@ -588,7 +603,14 @@ func routeTieredSources(sources []core.PlayableSource, router SourceRouter, relF
 				tierTitle = &t
 			}
 		}
-		order := router.RoutePlayableTier(cands, tierTitle)
+		var order []int
+		if contextual, ok := router.(interface {
+			RoutePlayableTierContext(context.Context, []resolver.PlayableRouteCandidate, *core.Title) []int
+		}); ok {
+			order = contextual.RoutePlayableTierContext(ctx, cands, tierTitle)
+		} else {
+			order = router.RoutePlayableTier(cands, tierTitle)
+		}
 		if len(order) != len(run) {
 			out = append(out, run...)
 		} else {
@@ -641,7 +663,7 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 	if relFor == nil {
 		relFor = ReleaseForSource
 	}
-	ordered := routeTieredSources(sources, deps.SourceRouter, relFor, deps.Title)
+	ordered := routeTieredSources(ctx, sources, deps.SourceRouter, relFor, deps.Title)
 
 	maxUsenetGrabs := deps.MaxNonVideoReleaseGrabs
 	if maxUsenetGrabs == 0 {
@@ -665,6 +687,7 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 	attempts := make([]*sourceAttempt, len(ordered))
 	skipErrs := make([]error, len(ordered))
 	usenetNonVideoGrabs := 0
+	audio := strings.HasPrefix(deps.DefaultReleaseMIME, "audio/")
 
 	outcome := resolver.RunRankedWindow(ctx, resolver.RankedWindowConfig[sourceAttempt]{
 		Count:     len(ordered),
@@ -672,10 +695,13 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		WideWidth: 4,
 		Grace:     resolver.RankedSourceGrace,
 		GraceFor: func(lead, other int) time.Duration {
-			if !strings.HasPrefix(deps.DefaultReleaseMIME, "audio/") {
-				return 0
+			if audio {
+				return sourceGraceFor(ordered[lead], ordered[other])
 			}
-			return sourceGraceFor(ordered[lead], ordered[other])
+			if !resolver.SameVideoTier(rels[lead].Info, rels[other].Info) {
+				return resolver.RankedVideoLeadGrace
+			}
+			return 0
 		},
 		Run: func(workCtx context.Context, i int, _ bool) sourceAttempt {
 			candCtx := workCtx
@@ -699,6 +725,15 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		},
 		Equivalent: func(lead, other int) bool {
 			return sourcesEquivalent(ordered[lead], ordered[other])
+		},
+		BackupDeadline: func(lead, other int, _ sourceAttempt, launched, _ time.Time) time.Time {
+			// A clearly lower, ready picture can rescue a stalled start even
+			// when the plugin assigned the releases different tiers.
+			low := rels[other].Info.ResolutionTier()
+			if !audio && low > 0 && rels[lead].Info.ResolutionTier() > low {
+				return launched.Add(resolver.RankedVideoLeadGrace)
+			}
+			return time.Time{}
 		},
 		SpendsGrab: func(i int) bool {
 			return grabs[i]
@@ -752,6 +787,13 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		var failures []SourceFailure
 		for i := 0; i < winIdx; i++ {
 			a := attempts[i]
+			if a == nil && i == outcome.Lead && outcome.LeadAge >= resolver.RankedVideoLeadGrace &&
+				!audio &&
+				!resolver.SameVideoTier(rels[i].Info, rels[winIdx].Info) {
+				// The healthy fallback reached the video grace before the
+				// lead finished. Pause startup retries and leave content health alone.
+				failures = append(failures, SourceFailure{Source: ordered[i], Err: context.DeadlineExceeded})
+			}
 			if a == nil || a.err == nil {
 				continue
 			}
@@ -915,10 +957,22 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, digests expec
 	if connections > 1 {
 		client, closeIdleConnections = safefetch.CloneRangeHTTPClient(client, connections)
 	}
-	if wrapTransport != nil {
+	if wrapTransport != nil || src.HTTPBasicAuth != nil {
 		limited := *client
-		limited.Transport = wrapTransport(client.Transport)
+		if wrapTransport != nil {
+			limited.Transport = wrapTransport(client.Transport)
+		}
+		if src.HTTPBasicAuth != nil {
+			limited.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return safefetch.ErrBlocked
+			}
+		}
 		client = &limited
+	}
+	if deps.RangeQuerySecret != nil {
+		signed := *client
+		signed.Transport = deps.RangeQuerySecret(src.URL, client.Transport)
+		client = &signed
 	}
 	hr, err := newHTTPReaderAt(ctx, httpReaderConfig{
 		Connections:           connections,
@@ -943,7 +997,11 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, digests expec
 		}
 		hr.mime = resolvedMIME
 		key := downloadCacheKey(src.URL, deps.ItemIndex)
-		return applyDigests(ctx, hr, digests, src.MaxBytes, key, deps)
+		bs, err := applyDigests(ctx, hr, digests, src.MaxBytes, key, deps)
+		if err != nil || bs != hr {
+			return bs, err
+		}
+		return startRangeAudio(ctx, hr, src), nil
 	}
 
 	var noRange *noRangeSupportError
@@ -1916,37 +1974,6 @@ func compatibleBookMIME(declared, sniffed string) bool {
 // ---------------------------------------------------------------------------
 // Transcode bridge & HTTP serving helpers for Slice J (spec §15.1)
 
-// Seeker wraps any ByteSource as an io.ReadSeekCloser so it can be passed to
-// http.ServeContent, standard library readers, or transcode pipelines.
-func Seeker(src ByteSource) io.ReadSeekCloser {
-	if rsc, ok := src.(io.ReadSeekCloser); ok {
-		return rsc
-	}
-	return &byteSourceSeeker{
-		src:  src,
-		sr:   io.NewSectionReader(src, 0, src.Size()),
-		size: src.Size(),
-	}
-}
-
-type byteSourceSeeker struct {
-	src  ByteSource
-	sr   *io.SectionReader
-	size int64
-}
-
-func (b *byteSourceSeeker) Read(p []byte) (int, error) {
-	return b.sr.Read(p)
-}
-
-func (b *byteSourceSeeker) Seek(offset int64, whence int) (int64, error) {
-	return b.sr.Seek(offset, whence)
-}
-
-func (b *byteSourceSeeker) Close() error {
-	return b.src.Close()
-}
-
 // Handler returns an http.Handler that serves a ByteSource with full HTTP Range
 // support (206 Partial Content, Accept-Ranges: bytes, Content-Type, and
 // Content-Length).
@@ -2019,9 +2046,18 @@ type byteSourceMediaAdapter struct {
 
 func (a *byteSourceMediaAdapter) ReleaseID() string { return a.releaseID }
 
+func (a *byteSourceMediaAdapter) VerifiedPluginAudio() *core.MediaInfo {
+	return VerifiedPluginAudio(a.ByteSource)
+}
+
 func (a *byteSourceMediaAdapter) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if cr, ok := a.ByteSource.(core.ContextReaderAt); ok {
 		return cr.ReadAtContext(ctx, p, off)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
 	return a.ByteSource.ReadAt(p, off)
 }

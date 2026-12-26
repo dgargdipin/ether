@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -10,24 +11,71 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func TestPendingDiscTimelinePreservesEarlyResume(t *testing.T) {
+func TestPendingScrobbleRetriesExpiredTransaction(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s := New(store.OpenTest(t), Options{PendingSQLite: true})
+	t.Cleanup(func() {
+		if err := s.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	firstAttempt := true
+	s.SetJournalGate(func(ctx context.Context, tx *sql.Tx, _ int64) (int64, bool, error) {
+		if firstAttempt {
+			firstAttempt = false
+			<-ctx.Done()
+			// Ensure the attempt reaches Commit after rollback has started.
+			_ = tx.Rollback()
+		}
+		return 0, false, nil
+	})
+	key := core.EpisodeKey(77242, 1, 1)
+	committed := make(chan Event, 1)
+	defer s.Subscribe(func(ev Event) {
+		if ev.Kind == EventScrobble {
+			committed <- ev
+		}
+	})()
+	if err := s.Scrobble(ctx, 1, key); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-committed:
+	case <-ctx.Done():
+		t.Fatalf("scrobble did not commit after the expired attempt: %v", ctx.Err())
+	}
+	ws, err := s.Get(ctx, 1, key)
+	if err != nil || ws.ViewCount != 1 {
+		t.Fatalf("watch state after retry: %+v, %v", ws, err)
+	}
+}
+
+func TestPendingTimelinePreservesEarlyResume(t *testing.T) {
 	const resumeAfter = 4 * time.Minute
 	ws := core.WatchStatus{ViewOffset: 9 * time.Minute, Duration: time.Hour}
 	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	for _, authored := range []bool{true, false} {
-		for _, offset := range []time.Duration{0, 3 * time.Minute} {
-			write := pendingWrite{kind: "progress", progress: progressWrite{
-				at: at, state: "stopped", offset: offset, discAuthored: authored,
-			}}
-			got := overlayPending(ws, write, false, time.Time{}, resumeAfter)
-			want := time.Duration(0)
-			if authored {
-				want = ws.ViewOffset
+	for _, tc := range []struct {
+		name   string
+		origin Origin
+		disc   bool
+		want   time.Duration
+	}{
+		{name: "standalone"},
+		{name: "live", origin: Origin{Surface: "vela", SessionID: "restart"}, want: ws.ViewOffset},
+		{name: "disc", disc: true, want: ws.ViewOffset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, offset := range []time.Duration{0, 3 * time.Minute} {
+				write := pendingWrite{kind: watchProgress, progress: progressWrite{
+					at: at, state: "stopped", offset: offset, origin: tc.origin, discAuthored: tc.disc,
+				}}
+				got := overlayPending(ws, write, false, time.Time{}, resumeAfter)
+				if got.ViewOffset != tc.want {
+					t.Errorf("at %s: resume = %s, want %s", offset, got.ViewOffset, tc.want)
+				}
 			}
-			if got.ViewOffset != want {
-				t.Errorf("disc-authored %t at %s: resume = %s, want %s", authored, offset, got.ViewOffset, want)
-			}
-		}
+		})
 	}
 }
 

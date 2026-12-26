@@ -56,7 +56,10 @@ function FieldMenu({ onPick }: { onPick: (field: RuleField) => void }) {
         value={query}
         onChange={(event) => setQuery(event.currentTarget.value)}
       />
-      <div role="menu" className="grid max-h-64 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
+      <div
+        role="menu"
+        className="grid grid-cols-1 gap-1 sm:grid-cols-2 md:max-h-64 md:overflow-y-auto"
+      >
         {fields.map((field) => (
           <Button
             key={field.field}
@@ -64,7 +67,7 @@ function FieldMenu({ onPick }: { onPick: (field: RuleField) => void }) {
             variant="ghost"
             size="sm"
             role="menuitem"
-            className="h-auto min-h-8 min-w-0 justify-start py-1.5 text-start whitespace-normal [overflow-wrap:anywhere]"
+            className="h-auto min-h-8 min-w-0 justify-start whitespace-normal py-1.5 text-start [overflow-wrap:anywhere]"
             onClick={() => onPick(field.field)}
           >
             {field.label}
@@ -208,7 +211,7 @@ export function BuildPanel({
       {field === "person" && filmography && !tmdbUnavailable && (
         <button
           type="button"
-          className="px-2 pt-1 text-xs text-primary underline"
+          className="px-2 pt-1 text-left text-xs text-primary underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
           onClick={() => {
             if (!spec.sources.some((source) => source.kind === "tmdbPerson"))
               addSource(filmography);
@@ -388,7 +391,6 @@ export function BuildPanel({
         <SectionHeading
           id="rules-h"
           title={t("Include")}
-
           actions={
             <Button
               variant="outline"
@@ -464,7 +466,6 @@ export function BuildPanel({
         <SectionHeading
           id="exclude-h"
           title={t("Exclude")}
-
           actions={
             <Button
               variant="outline"
@@ -518,7 +519,7 @@ export function BuildPanel({
 
       <section id="sort-section" aria-labelledby="sort-h" className="scroll-mt-28 space-y-4">
         <SectionHeading id="sort-h" title={t("Order and size")} />
-        <div className="flex items-end gap-2">
+        <div className="flex flex-wrap items-end gap-2">
           <Field label={t("Sort by")} className="min-w-0 flex-1">
             <SearchSelect
               value={spec.sort}
@@ -614,13 +615,11 @@ export function BuildPanel({
         </Field>
       </section>
       <details className="rounded-lg border border-border p-3">
-        <summary className="cursor-pointer text-sm font-medium">{t("More options")}</summary>
+        <summary className="cursor-pointer text-sm font-medium max-md:flex max-md:min-h-10 max-md:items-center">
+          {t("More options")}
+        </summary>
         <div className="mt-4 space-y-4">
-          <Field
-            label={t("Description")}
-
-            htmlFor="collection-description"
-          >
+          <Field label={t("Description")} htmlFor="collection-description">
             <Textarea
               id="collection-description"
               rows={2}

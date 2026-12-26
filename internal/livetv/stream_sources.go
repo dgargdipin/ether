@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,11 +21,13 @@ import (
 // StreamSource is one independently replaceable input to a channel. EPG,
 // numbering, favourites and viewer policy belong to Channel, never to an input.
 type StreamSource struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	URL      string `json:"url"`
-	Enabled  bool   `json:"enabled"`
-	Priority int    `json:"priority"` // smaller first; equal priorities retain list order
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	URL         string `json:"url"`
+	Enabled     bool   `json:"enabled"`
+	Priority    int    `json:"priority"` // smaller first; equal priorities retain list order
+	ArchiveDays int    `json:"archiveDays,omitempty"`
+	archive     *streamArchive
 	// AuthSourceID names the source whose provider credentials this input
 	// uses; empty means the channel's own source.
 	AuthSourceID string `json:"authSourceId,omitempty"`
@@ -106,6 +109,7 @@ type StreamSourceStatus struct {
 
 type streamSourceHealth struct {
 	StreamSourceStatus
+	gone bool // the provider's last answer (streamGone)
 }
 
 func validStreamURL(raw string) bool {
@@ -172,39 +176,255 @@ func normalizeStreamSources(c *Channel) error {
 	return nil
 }
 
-func mergeImportedStreams(imported, previous Channel) []StreamSource {
-	if len(previous.StreamSources) == 0 {
-		return imported.StreamSources
+// importedInput is one input a source supplied at an import. URL is a
+// fingerprint of the address, never the address: it can carry credentials.
+type importedInput struct {
+	ID   string `json:"id"`
+	URL  string `json:"url"`
+	Name string `json:"name,omitempty"`
+}
+
+func importedURLKey(raw string) string { return stableID("input-url", strings.TrimSpace(raw)) }
+
+// recordImportedInputs is what c's import supplied, kept for the next
+// refresh. A lone playlist entry needs no record: its stable ID says it all.
+func recordImportedInputs(c Channel) []importedInput {
+	if len(c.StreamSources) == 0 || len(c.StreamSources) == 1 && c.StreamSources[0].ID == stableID(c.ID, "playlist") {
+		return nil
 	}
-	out := append([]StreamSource(nil), previous.StreamSources...)
-	// Only the import-owned entry follows refreshed playlist URLs. Removing that
-	// entry is an explicit owner override; refresh must not recreate it.
-	previousPlaylistID := stableID(previous.ID, "playlist")
-	importedPlaylistID := stableID(imported.ID, "playlist")
+	out := make([]importedInput, len(c.StreamSources))
+	for i, src := range c.StreamSources {
+		out[i] = importedInput{ID: src.ID, URL: importedURLKey(src.URL), Name: strings.TrimSpace(src.Name)}
+	}
+	return out
+}
+
+// importedInputKind says how a source names its inputs, which is how inputs
+// stored before ImportedInputs was recorded are recognised as the source's.
+type importedInputKind int
+
+const (
+	// importedPlaylist sources (M3U, Xtream) supply one playlist entry.
+	importedPlaylist importedInputKind = iota
+	// importedPluginStreams sources (native plugins) supply a playlist entry
+	// and backups whose IDs come from their addresses.
+	importedPluginStreams
+	// importedAddonInputs sources (add-ons) supply AddonInputPrefix inputs.
+	importedAddonInputs
+)
+
+// defaultInputName reports a name Ether gave an input, not one the owner chose.
+func defaultInputName(name string) bool {
+	name = strings.TrimSpace(name)
+	if n, ok := strings.CutPrefix(name, "Stream "); ok {
+		_, err := strconv.Atoi(n)
+		return err == nil
+	}
+	return name == "" || name == "Imported stream" || name == "Primary stream"
+}
+
+// mergeImportedInputs refreshes the inputs a source supplies to one channel
+// and keeps the owner's state:
+//
+//   - the source's inputs follow the import: new ones are added, the rest take
+//     the new address, headers and name, and ones it stopped listing go;
+//   - the owner's enabled flags, names and order of those inputs stay, and
+//     an input the owner removed stays removed while the source lists it;
+//   - inputs the owner added, automatic backups and merged inputs stay where
+//     they are. When the source now lists an address the owner added, the
+//     owner's input is kept and the source's copy is left out.
+//
+// An input is followed by its address, so its state moves with it when the
+// source moves it to another slot; one whose address changed (a rotated
+// token) is followed by its ID.
+func mergeImportedInputs(imported, previous Channel, kind importedInputKind) []StreamSource {
+	fresh := imported.StreamSources
+	if len(fresh) == 0 && strings.TrimSpace(imported.StreamURL) != "" {
+		fresh = []StreamSource{{ID: stableID(imported.ID, "playlist"), Name: "Imported stream", URL: imported.StreamURL, Enabled: true}}
+	}
+	if len(previous.StreamSources) == 0 {
+		return slices.Clone(fresh)
+	}
+	address := func(src StreamSource) string { return strings.TrimSpace(src.URL) }
+	prevPlaylist, freshPlaylist := stableID(previous.ID, "playlist"), stableID(imported.ID, "playlist")
+	record := previous.ImportedInputs
+	recorded := make(map[string]importedInput, len(record)+2)
+	recordedURL := make(map[string]string, len(record))
+	recordPos := make(map[string]int, len(record))
+	for i, in := range record {
+		recorded[in.ID], recordedURL[in.URL], recordPos[in.ID] = in, in.ID, i
+	}
+	freshIDs := make(map[string]bool, len(fresh))
+	for _, f := range fresh {
+		freshIDs[f.ID] = true
+	}
+	if record == nil {
+		// Without a record only the playlist entry is known to be the
+		// source's own; removing it is an explicit owner override.
+		recorded[prevPlaylist] = importedInput{ID: prevPlaylist}
+		recorded[freshPlaylist] = importedInput{ID: freshPlaylist}
+	}
+	owned := func(p StreamSource) bool {
+		if p.AutoFrom != "" || p.MergedFrom != "" {
+			return false
+		}
+		if record != nil {
+			_, ok := recorded[p.ID]
+			return ok
+		}
+		switch {
+		case p.ID == prevPlaylist || freshIDs[p.ID]:
+			return true
+		case kind == importedAddonInputs:
+			return isAddonInput(p.ID)
+		case kind == importedPluginStreams:
+			return p.ID == stableID(previous.ID, address(p))
+		}
+		return false
+	}
+
+	prev := previous.StreamSources
+	storedOwned := make(map[string]bool, len(prev))
+	for _, p := range prev {
+		if owned(p) {
+			storedOwned[p.ID] = true
+		}
+	}
+	// The owner removed an input the source supplied last time when no stored
+	// input carries the ID it had then.
+	removed := func(f StreamSource) bool {
+		if _, ok := recorded[f.ID]; ok && !storedOwned[f.ID] {
+			return true
+		}
+		id, ok := recordedURL[importedURLKey(f.URL)]
+		return ok && !storedOwned[id]
+	}
+	matched := make([]int, len(fresh))
+	used := make([]bool, len(prev))
+	for i := range matched {
+		matched[i] = -1
+	}
+	for i, f := range fresh {
+		for j, p := range prev {
+			if !used[j] && owned(p) && address(p) == address(f) {
+				matched[i], used[j] = j, true
+				break
+			}
+		}
+	}
+	for i, f := range fresh {
+		if matched[i] >= 0 {
+			continue
+		}
+		for j, p := range prev {
+			if !used[j] && owned(p) && (p.ID == f.ID || p.ID == prevPlaylist && f.ID == freshPlaylist) {
+				matched[i], used[j] = j, true
+				break
+			}
+		}
+	}
+
+	// The owner reordered the source's inputs when they are stored out of
+	// the order the source last gave them.
+	reordered, last := false, -1
+	for _, p := range prev {
+		if pos, ok := recordPos[p.ID]; ok && owned(p) {
+			reordered = reordered || pos < last
+			last = pos
+		}
+	}
+
+	ownerURL, keptID := map[string]bool{}, map[string]bool{}
+	for _, p := range prev {
+		if owned(p) || p.AutoFrom != "" {
+			continue
+		}
+		keptID[p.ID] = true
+		if p.MergedFrom == "" {
+			ownerURL[address(p)] = true
+		}
+	}
+	type entry struct {
+		src  StreamSource
+		from int // stored position; -1 when new
+	}
+	var seq []entry
+	outURL, outID := map[string]bool{}, map[string]bool{}
+	for i, f := range fresh {
+		u := address(f)
+		if u == "" || ownerURL[u] || keptID[f.ID] || outURL[u] || outID[f.ID] {
+			continue
+		}
+		var e StreamSource
+		if j := matched[i]; j >= 0 {
+			p := prev[j]
+			e = p
+			e.ID, e.URL = f.ID, u
+			e.setArchive(f.archive)
+			if e.AuthSourceID == "" {
+				e.AuthSourceID = f.AuthSourceID
+			}
+			if imported.PlaylistIdentity != nil {
+				e.Headers = refreshPlaylistHeaders(p, f.Headers)
+			} else {
+				e.Headers = CleanInputHeaders(f.Headers)
+			}
+			renamed := !defaultInputName(p.Name) && kind != importedAddonInputs
+			if rec, ok := recorded[p.ID]; ok && record != nil {
+				renamed = strings.TrimSpace(p.Name) != rec.Name
+			}
+			if !renamed {
+				e.Name = f.Name
+			}
+		} else if removed(f) {
+			continue
+		} else {
+			e = f
+			e.URL, e.Headers = u, CleanInputHeaders(f.Headers)
+		}
+		outURL[u], outID[e.ID] = true, true
+		seq = append(seq, entry{src: e, from: matched[i]})
+	}
+	if reordered {
+		// Keep the owner's order; the source's new inputs follow it.
+		sort.SliceStable(seq, func(a, b int) bool {
+			if (seq[a].from < 0) != (seq[b].from < 0) {
+				return seq[b].from < 0
+			}
+			return seq[a].from < seq[b].from
+		})
+	}
+
+	// The source's inputs fill the slots its inputs held, so the owner's
+	// inputs keep their places; extra ones go after the last such slot.
+	out := make([]StreamSource, 0, len(prev)+len(seq))
+	next, after := 0, -1
+	for _, p := range prev {
+		if owned(p) {
+			if next < len(seq) {
+				out = append(out, seq[next].src)
+				next++
+			}
+			after = len(out)
+			continue
+		}
+		if p.AutoFrom != "" && outURL[address(p)] {
+			continue // the source lists this backup's stream itself now
+		}
+		out = append(out, p)
+	}
+	if next < len(seq) {
+		if after < 0 {
+			after = len(out)
+		}
+		rest := make([]StreamSource, 0, len(seq)-next)
+		for _, e := range seq[next:] {
+			rest = append(rest, e.src)
+		}
+		out = slices.Insert(out, after, rest...)
+	}
 	for i := range out {
-		playlist := out[i].ID == previousPlaylistID
-		importedID := out[i].ID
-		if playlist {
-			out[i].URL = imported.StreamURL
-			// The parsed input's provisional ID can change with its headers.
-			importedID = importedPlaylistID
-		}
-		for _, src := range imported.StreamSources {
-			if src.ID != importedID {
-				continue
-			}
-			if out[i].AuthSourceID == "" && src.AuthSourceID != "" {
-				out[i].AuthSourceID = src.AuthSourceID
-			}
-			if playlist {
-				if imported.PlaylistIdentity != nil {
-					out[i].Headers = refreshPlaylistHeaders(out[i], src.Headers)
-				} else {
-					out[i].Headers = CleanInputHeaders(src.Headers)
-				}
-			}
-			break
-		}
+		out[i].Priority = i
 	}
 	return out
 }
@@ -244,13 +464,18 @@ func (s *Service) autoDonorActive(donorID string) bool {
 	return true
 }
 
+// sourceFailureCounts is how long a failure holds an input back from the place
+// the owner gave it. Nothing checks the inputs of a provider with a stream limit
+// in the background, so without an end the input would never get its turn again.
+const sourceFailureCounts = 10 * time.Minute
+
 // orderedSourceCandidates lists a channel's enabled inputs, best first. Health
 // only orders them: a cooling-down source still appears, after every source
 // that is not, so recovery never waits out a cooldown while any input remains.
-// Unless the owner manually ordered streamSources, the channel's own healthy or
-// unchecked primary inputs always precede automatic duplicate backups, and
-// automatic backups rank by measured stall history, resolution closeness and
-// source affinity. exclude skips source IDs (typically the one that just failed).
+// An order the owner gave counts: only an input that is failing now steps back
+// from its place. Otherwise the channel's own healthy or unchecked primary inputs
+// always precede automatic duplicate backups, and automatic backups rank by
+// measured stall history, resolution closeness and source affinity. exclude skips source IDs (typically the one that just failed).
 func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []StreamSource {
 	if err := normalizeStreamSources(&c); err != nil {
 		return nil
@@ -284,6 +509,9 @@ func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []Stream
 		case "cooling_down":
 			band = 4
 		}
+		if c.OwnerStreamSources && (band < 3 || band == 3 && s.o.Now().Sub(st.LastChecked) >= sourceFailureCounts) {
+			band = 0
+		}
 		out = append(out, ranked{src: src, band: band, retry: st.RetryAfter, played: st.LastPlayed})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -298,7 +526,7 @@ func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []Stream
 				return cmp < 0
 			}
 		}
-		if out[i].band == 0 && !out[i].played.Equal(out[j].played) {
+		if !c.OwnerStreamSources && out[i].band == 0 && !out[i].played.Equal(out[j].played) {
 			return out[i].played.After(out[j].played)
 		}
 		return out[i].band == 4 && out[i].retry.Before(out[j].retry)
@@ -345,6 +573,7 @@ func (s *Service) recordSourceHealth(channelID string, src StreamSource, err err
 	key := sourceHealthKey(channelID, src)
 	h := s.sourceHealth[key]
 	h.ID, h.LastChecked = src.ID, s.o.Now()
+	h.gone = streamGone(err)
 	if err != nil {
 		h.Failures++
 		cooldown := 15 * time.Second
@@ -388,6 +617,7 @@ func (s *Service) recordSourceHealth(channelID string, src StreamSource, err err
 	failures, retryAfter, checkedAt := h.Failures, h.RetryAfter, h.LastChecked
 	s.sourceMu.Unlock()
 	s.bumpHealthRevision()
+	s.noteChannelHealth(channelID, err)
 	if err != nil {
 		expiry := retryAfter
 		if failures >= watchConsecutiveOpenFailures {
@@ -591,14 +821,22 @@ func (p streamURLPolicy) authorizeURL(ctx context.Context, u *url.URL) (context.
 		return ctx, false, errStreamDestination
 	}
 	authorized, guarded, err := p.authorize(ctx, p.pluginID, u, func() bool {
-		return u.Scheme == "https" && p.allowCDN != nil && p.allowCDN(ctx, u.Hostname())
+		// The owner's Playback CDN domains cover http:// and https:// alike;
+		// the grant only lifts the plugin's host list, never the public-only
+		// transport (private, LAN and loopback stay blocked).
+		return p.allowCDN != nil && p.allowCDN(ctx, u.Hostname())
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ctx, false, err
+		}
 		var blocked interface{ BlockedHost() string }
+		var grantable interface{ PlaybackCDNGrantable() bool }
 		detail := Diagnose("stream_destination", errStreamDestination)
 		if errors.As(err, &blocked) {
 			detail.BlockedHost = blocked.BlockedHost()
 		}
+		detail.PlaybackCDN = errors.As(err, &grantable) && grantable.PlaybackCDNGrantable()
 		return ctx, false, detail
 	}
 	return authorized, guarded, nil
@@ -835,7 +1073,7 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 		admissionElapsed := time.Since(admissionStarted)
 		if err == nil {
 			probeStarted := time.Now()
-			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, primaryCount > 1 && index < primaryCount)
+			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, primaryCount > 1 && index < primaryCount, primaryCount == 1)
 			spent = time.Since(probeStarted)
 			if err == nil {
 				openingStarted := time.Now()

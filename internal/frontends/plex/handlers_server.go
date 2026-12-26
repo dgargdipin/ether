@@ -43,6 +43,9 @@ func (s *Server) serverInfoAttrs(ctx context.Context, providers bool, viewer *fr
 	active := 0
 	if tc != nil && pb != nil {
 		for _, ps := range pb.Sessions() {
+			if ps.Liveness == frontend.SessionLivenessAway {
+				continue
+			}
 			if len(s.transcodes.forClient(ps.UserID, ps.ClientID, ps.Key)) > 0 {
 				active++
 			}
@@ -213,7 +216,9 @@ func agentFor(t frontend.MediaType) (agent, scanner string) {
 }
 
 func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
-	u := FromContext(r.Context()).User
+	pr := FromContext(r.Context())
+	defer s.homeAhead(pr) // the next question is for Home
+	u := pr.User
 	now := s.now().Unix()
 	includePrefs := r.URL.Query().Get("includePreferences") == "1"
 	userSecs := s.viewerSections(r)
@@ -258,28 +263,33 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	features := []model.Feature{
+		{Key: "/library/sections", Type: "content", Directory: dirs},
+		{Key: "/hubs/search", Type: "search"},
+		{Key: "/library/matches", Type: "match"},
+		{Key: "/library/metadata", Type: "metadata"},
+		{Key: "/:/rate", Type: "rate"},
+		{Key: "/photo/:/transcode", Type: "imagetranscoder"},
+		{Key: "/hubs/promoted", Type: "promoted"},
+	}
+	if s.homeContinueEnabled(r.Context(), pr) {
+		features = append(features, model.Feature{Key: "/hubs/continueWatching", Type: "continuewatching"})
+	}
+	features = append(features,
+		model.Feature{Key: "/actions", Type: "actions", Action: []model.Action{{ID: "removeFromContinueWatching", Key: "/actions/removeFromContinueWatching"}}},
+		model.Feature{Flavor: "universal", Key: "/playlists", Type: "playlist"},
+		model.Feature{Flavor: "universal", Key: "/playQueues", Type: "playqueue"},
+		model.Feature{Key: "/library/collections", Type: "collection"},
+		model.Feature{ScrobbleKey: "/:/scrobble", UnscrobbleKey: "/:/unscrobble", Key: "/:/timeline", Type: "timeline"},
+		model.Feature{Type: "queryParser"},
+		model.Feature{Key: "/library/search", Type: "universalsearch"},
+	)
 	provider := model.MediaProvider{
 		Identifier: model.LibraryIdentifier,
 		Title:      "Library",
 		Types:      providerTypes(userSecs),
 		Protocols:  "stream,download",
-		Feature: []model.Feature{
-			{Key: "/library/sections", Type: "content", Directory: dirs},
-			{Key: "/hubs/search", Type: "search"},
-			{Key: "/library/matches", Type: "match"},
-			{Key: "/library/metadata", Type: "metadata"},
-			{Key: "/:/rate", Type: "rate"},
-			{Key: "/photo/:/transcode", Type: "imagetranscoder"},
-			{Key: "/hubs/promoted", Type: "promoted"},
-			{Key: "/hubs/continueWatching", Type: "continuewatching"},
-			{Key: "/actions", Type: "actions", Action: []model.Action{{ID: "removeFromContinueWatching", Key: "/actions/removeFromContinueWatching"}}},
-			{Flavor: "universal", Key: "/playlists", Type: "playlist"},
-			{Flavor: "universal", Key: "/playQueues", Type: "playqueue"},
-			{Key: "/library/collections", Type: "collection"},
-			{ScrobbleKey: "/:/scrobble", UnscrobbleKey: "/:/unscrobble", Key: "/:/timeline", Type: "timeline"},
-			{Type: "queryParser"},
-			{Key: "/library/search", Type: "universalsearch"},
-		},
+		Feature:    features,
 	}
 	if s.downloadsAllowed(u) {
 		provider.Feature = append(provider.Feature, downloadSubscribeFeature)
@@ -438,7 +448,7 @@ func (s *Server) handlePrefs(w http.ResponseWriter, r *http.Request) {
 		{ID: "WanPerStreamMaxUploadRate", Label: "Limit remote stream bitrate", Summary: "", Type: "int", Default: 0, Value: c.Transcode.RemoteMaxBitrateKbps, Group: "network"},
 		{ID: "TranscoderTempDirectory", Label: "Transcoder temporary directory", Summary: "", Type: "text", Default: "", Value: c.Transcode.TempDir, Group: "transcoder", Advanced: true},
 		{ID: "HardwareAcceleratedCodecs", Label: "Use hardware acceleration when available", Summary: "", Type: "bool", Default: true, Value: c.Transcode.HWAccel != "none", Group: "transcoder"},
-		{ID: "TranscodeCountLimit", Label: "Maximum simultaneous video transcode", Summary: "", Type: "int", Default: 0, Value: c.Transcode.MaxTranscodes, Group: "transcoder", Advanced: true},
+		{ID: "TranscodeCountLimit", Label: "Maximum simultaneous video transcode", Summary: "", Type: "int", Default: 0, Value: max(0, c.Transcode.MaxTranscodes), Group: "transcoder", Advanced: true},
 		{ID: "sendCrashReports", Label: "Send crash reports to Plex", Summary: "", Type: "bool", Default: true, Value: false, Group: "general"},
 		{ID: "logDebug", Label: "Enable Plex Media Server debug logging", Summary: "", Type: "bool", Default: true, Value: c.Server.LogLevel == "debug", Group: "general", Advanced: true},
 	}
@@ -471,6 +481,15 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) modelAccount(ctx context.Context, u frontend.User) model.Account {
+	if tp := s.svc().trackPrefs; tp != nil {
+		if rules, err := tp.GetRules(ctx, u.ID); err == nil {
+			return modelAccountWithRules(u, &rules)
+		}
+	}
+	return modelAccountWithRules(u, nil)
+}
+
+func modelAccountWithRules(u frontend.User, rules *frontend.PlaybackPreferenceRules) model.Account {
 	id := plexAccountID(u)
 	a := model.Account{
 		ID:              id,
@@ -485,22 +504,13 @@ func (s *Server) modelAccount(ctx context.Context, u frontend.User) model.Accoun
 	if len(u.SubtitleLanguages) > 0 {
 		a.DefaultSubtitleLang = u.SubtitleLanguages[0]
 	}
-	if tp := s.svc().trackPrefs; tp != nil {
-		if rules, err := tp.GetRules(ctx, u.ID); err == nil {
-			// Project the effective (layered) preferences: account,
-			// household (user 0) and viewer rules all count, so a viewer
-			// who inherits Always-on/English reads the same here as one
-			// who saved it themselves (#617). With nothing configured at
-			// any layer GetRules returns the defaults (mode off, no
-			// languages), which leaves this document unchanged.
-			// Plex account subtitleMode: 0 manual, 1 with foreign audio, 2 always.
-			a.SubtitleMode = plexSubtitleMode(rules.SubtitleMode)
-			if len(rules.SubtitleLanguages) > 0 {
-				a.DefaultSubtitleLang = rules.SubtitleLanguages[0]
-			}
-			if len(rules.AudioLanguages) > 0 {
-				a.DefaultAudioLanguage = rules.AudioLanguages[0]
-			}
+	if rules != nil {
+		a.SubtitleMode = plexSubtitleMode(rules.SubtitleMode)
+		if len(rules.SubtitleLanguages) > 0 {
+			a.DefaultSubtitleLang = rules.SubtitleLanguages[0]
+		}
+		if len(rules.AudioLanguages) > 0 {
+			a.DefaultAudioLanguage = rules.AudioLanguages[0]
 		}
 	}
 	return a
@@ -516,8 +526,24 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	mc := &model.MediaContainer{Identifier: "com.plexapp.system.accounts"}
+	batch, canBatch := s.svc().trackPrefs.(frontend.PlaybackPreferenceRulesBatch)
+	var accountRules map[int64]frontend.PlaybackPreferenceRules
+	if canBatch {
+		ids := make([]int64, 0, len(users))
+		for _, u := range users {
+			ids = append(ids, u.ID)
+		}
+		accountRules, _ = batch.GetRulesMany(r.Context(), ids)
+	}
 	for _, u := range users {
-		account := s.modelAccount(r.Context(), u)
+		var account model.Account
+		if !canBatch {
+			account = s.modelAccount(r.Context(), u)
+		} else if rules, ok := accountRules[u.ID]; ok {
+			account = modelAccountWithRules(u, &rules)
+		} else {
+			account = modelAccountWithRules(u, nil)
+		}
 		account.Thumb = s.accountAvatarURL(r, &u)
 		mc.Account = append(mc.Account, account)
 	}
@@ -570,7 +596,7 @@ func (s *Server) handleSecurityToken(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusForbidden)
 		return
 	}
-	token, err := id.IssueDelegation(r.Context(), pr.User.ID)
+	token, err := id.IssueDelegation(frontend.WithDelegationDevice(r.Context(), pr.ClientID), pr.User.ID)
 	if errors.Is(err, frontend.ErrUnauthorized) {
 		writeHTTPError(w, http.StatusForbidden)
 		return

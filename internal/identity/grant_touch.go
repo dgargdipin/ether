@@ -2,18 +2,16 @@ package identity
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// Sliding-expiry refresh of a grant Resolve already validated is
-// bookkeeping, never part of the auth decision (#648). Resolve enqueues
-// the touch and returns; one background drainer per Grants coalesces
-// touches by (hash, surface) and applies them off the request path, so a
-// valid token can never answer 401 — or wait out the SQLite write gate —
-// because another writer holds the database. A touch whose write fails
-// (still locked) stays queued: it keeps extending its grant in memory
-// until the background drainer commits the write.
+// Resolve only records the observation. The application database's shared
+// bookkeeping writer batches grant, API-key and viewer activity on its timer
+// and before shutdown. Pending grant refreshes preserve sliding expiry locally.
 type grantTouchKey struct {
 	hash    string
 	surface string
@@ -25,9 +23,18 @@ type grantTouch struct {
 	expires  int64
 }
 
-// enqueueTouch records a pending last_used/expires refresh, coalescing
-// repeats for the same grant, and starts the drainer if it is not running.
+func (key grantTouchKey) bookkeepingKey() store.BookkeepingKey {
+	return store.BookkeepingKey{Kind: "grant activity " + key.surface, ID: key.hash}
+}
+
 func (g *Grants) enqueueTouch(key grantTouchKey, touch grantTouch) {
+	if store.HasBookkeeping(g.db) {
+		store.QueueBookkeeping(g.db, key.bookkeepingKey(), store.BookkeepingWrite{
+			Value: touch, ObservedAt: touch.now,
+			Apply: func(ctx context.Context, tx *sql.Tx) error { return writeGrantTouch(ctx, tx, key, touch) },
+		})
+		return
+	}
 	g.touchMu.Lock()
 	if g.touchPending == nil {
 		g.touchPending = map[grantTouchKey]grantTouch{}
@@ -116,22 +123,7 @@ func (g *Grants) snapshotTouches() (map[grantTouchKey]grantTouch, uint64) {
 // grant replaced them meanwhile); failed ones remain queued.
 func (g *Grants) applyTouches(ctx context.Context, batch map[grantTouchKey]grantTouch) (retry, closed bool) {
 	for key, touch := range batch {
-		// No expires>now guard: Resolve already validated the grant's
-		// effective expiry when it queued this touch, and a chained
-		// touch may legitimately land after the stored expiry passed.
-		// The monotonic guard keeps a stale touch from shortening a
-		// grant a newer touch already extended.
-		var err error
-		if key.surface == SurfaceOwnerAPI {
-			// Owner API tokens have no idle expiry: the touch moves
-			// last_used alone, and only while the row's own viewer is
-			// still an active owner.
-			_, err = g.db.ExecContext(ctx, `UPDATE identity_grants SET last_used=? WHERE hash=? AND surface=? AND revoked=0 AND last_used<? AND EXISTS (SELECT 1 FROM auth_users WHERE id=identity_grants.viewer_id AND active=1 AND is_owner=1 AND origin<>'dlna_guest')`,
-				touch.now, key.hash, key.surface, touch.now)
-		} else {
-			_, err = g.db.ExecContext(ctx, `UPDATE identity_grants SET last_used=?,expires=? WHERE hash=? AND surface=? AND revoked=0 AND expires<? AND EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1 AND (origin<>'dlna_guest' OR ?='dlna'))`,
-				touch.now, touch.expires, key.hash, key.surface, touch.expires, touch.viewerID, key.surface)
-		}
+		err := writeGrantTouch(ctx, g.db, key, touch)
 		if err != nil {
 			// Keep last-used visible until the write succeeds. A trigger or
 			// statement failure can clear independently of the connection.
@@ -154,6 +146,28 @@ func (g *Grants) applyTouches(ctx context.Context, batch map[grantTouchKey]grant
 	return retry, false
 }
 
+func writeGrantTouch(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, key grantTouchKey, touch grantTouch) error {
+	// No expires>now guard: Resolve already validated the grant's
+	// effective expiry when it queued this touch, and a chained
+	// touch may legitimately land after the stored expiry passed.
+	// The monotonic guard keeps a stale touch from shortening a
+	// grant a newer touch already extended.
+	var err error
+	if key.surface == SurfaceOwnerAPI {
+		// Owner API tokens have no idle expiry: the touch moves
+		// last_used alone, and only while the row's own viewer is
+		// still an active owner.
+		_, err = db.ExecContext(ctx, `UPDATE identity_grants SET last_used=? WHERE hash=? AND surface=? AND revoked=0 AND last_used<? AND EXISTS (SELECT 1 FROM auth_users WHERE id=identity_grants.viewer_id AND active=1 AND is_owner=1 AND origin<>'dlna_guest')`,
+			touch.now, key.hash, key.surface, touch.now)
+	} else {
+		_, err = db.ExecContext(ctx, `UPDATE identity_grants SET last_used=?,expires=? WHERE hash=? AND surface=? AND revoked=0 AND expires<? AND EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1 AND (origin<>'dlna_guest' OR ?='dlna'))`,
+			touch.now, touch.expires, key.hash, key.surface, touch.expires, touch.viewerID, key.surface)
+	}
+	return err
+}
+
 // flushTouches applies every queued touch synchronously; tests use it to
 // observe the sliding-expiry write deterministically.
 func (g *Grants) flushTouches(ctx context.Context) {
@@ -174,6 +188,11 @@ func (g *Grants) queuedExpiry(hash, surface string) int64 {
 }
 
 func (g *Grants) pendingTouch(key grantTouchKey) (grantTouch, bool) {
+	if store.HasBookkeeping(g.db) {
+		value, _ := store.PendingBookkeeping(g.db, key.bookkeepingKey())
+		touch, ok := value.(grantTouch)
+		return touch, ok
+	}
 	g.touchMu.Lock()
 	defer g.touchMu.Unlock()
 	touch, ok := g.touchPending[key]

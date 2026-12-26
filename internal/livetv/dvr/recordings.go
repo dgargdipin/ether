@@ -305,18 +305,67 @@ func (s *Store) HasProgrammeRecording(ctx context.Context, userID int64, p Progr
 }
 
 func (s *Store) HasRecording(ctx context.Context, userID int64, key string) (bool, error) {
-	return hasRecording(ctx, s.db, userID, key)
+	ready, err := store.Applied(ctx, s.db, recordingIdentityBackfill, 1)
+	if err != nil {
+		return false, err
+	}
+	if ready {
+		return hasRecording(ctx, s.db, userID, key)
+	}
+	find, err := recordingMatcher(ctx, s.db, userID)
+	if err != nil {
+		return false, err
+	}
+	return find(key)
 }
 
-func hasRecording(ctx context.Context, db interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, userID int64, key string) (bool, error) {
+func hasRecording(ctx context.Context, db store.Querier, userID int64, key string) (bool, error) {
 	var found int
 	err := db.QueryRowContext(ctx, `SELECT 1 FROM livetv_dvr_recordings WHERE user_id=? AND match_key=? AND status='completed' AND size_bytes>0 LIMIT 1`, userID, key).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return found != 0, err
+}
+
+// While the upgrade is filling the index, derive this viewer's recording
+// keys from the programme data once per plan. A stale key must not stop
+// the planner recording a different programme.
+func recordingMatcher(ctx context.Context, db store.Querier, userID int64) (func(string) (bool, error), error) {
+	var pending bool
+	if err := db.QueryRowContext(ctx, recordingIdentityPending).Scan(&pending); err != nil {
+		return nil, err
+	}
+	if !pending {
+		return func(key string) (bool, error) {
+			return hasRecording(ctx, db, userID, key)
+		}, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT match_key,data FROM livetv_dvr_recordings WHERE user_id=? AND status='completed' AND size_bytes>0`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make(map[string]bool)
+	for rows.Next() {
+		var key string
+		var data []byte
+		if err := rows.Scan(&key, &data); err != nil {
+			return nil, err
+		}
+		var rec Recording
+		if err := json.Unmarshal(data, &rec); err != nil {
+			return nil, err
+		}
+		if !rec.Programme.Start.IsZero() {
+			key = EpisodeKey(rec.Programme)
+		}
+		keys[key] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return func(key string) (bool, error) { return keys[key], nil }, nil
 }
 
 func (s *Store) RecordingForJob(ctx context.Context, id string) (Recording, error) {

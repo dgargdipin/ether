@@ -203,7 +203,8 @@ func (s *Server) extrasFor(ctx context.Context, pr *Request, parent *frontend.Ti
 }
 
 // extraEstimateInfo is the virtual media info of an extra before (or
-// without) a probe: hosted trailers are overwhelmingly H.264/AAC MP4.
+// without) a probe. What the extra's source reported is used; the rest is
+// estimated: hosted trailers are overwhelmingly H.264/AAC MP4.
 func extraEstimateInfo(e frontend.ExtraClip) frontend.MediaInfo {
 	h := e.Size
 	if h <= 0 {
@@ -211,19 +212,59 @@ func extraEstimateInfo(e frontend.ExtraClip) frontend.MediaInfo {
 	}
 	w := h * 16 / 9
 	return frontend.MediaInfo{
-		Container: "mp4", Duration: e.Duration, BitrateKbps: 8000, Estimated: true,
+		Container: cmp.Or(e.Container, "mp4"), Duration: e.Duration, BitrateKbps: cmp.Or(max(e.BitrateKbps, 0), 8000), Estimated: true,
 		Streams: []frontend.StreamInfo{
-			{Index: 0, Type: "video", Codec: "h264", Width: w, Height: h, Default: true},
-			{Index: 1, Type: "audio", Codec: "aac", Channels: 2, Default: true, Language: e.Language},
+			{Index: 0, Type: "video", Codec: cmp.Or(e.VideoCodec, "h264"), Width: w, Height: h, Default: true},
+			{Index: 1, Type: "audio", Codec: cmp.Or(e.AudioCodec, "aac"), Channels: 2, Default: true, Language: e.Language},
 		},
 	}
+}
+
+// extraReportedInfo is what an extra's source reported about its streams,
+// and nothing more: the picture height, the codecs and the audio language
+// when the source gave them. The layout is the one the Media element already
+// describes: one video stream, then one audio stream (the trailer muxer
+// writes exactly 0:v:0 and 1:a:0). A field the source did not report is left
+// out rather than estimated.
+func extraReportedInfo(e frontend.ExtraClip) frontend.MediaInfo {
+	return frontend.MediaInfo{
+		Container: e.Container, Duration: e.Duration, Estimated: true,
+		Streams: []frontend.StreamInfo{
+			{Index: 0, Type: "video", Codec: e.VideoCodec, Height: max(e.Size, 0), Default: true},
+			{Index: 1, Type: "audio", Codec: e.AudioCodec, Language: e.Language, Default: true},
+		},
+	}
+}
+
+// describeExtraStreams gives a hosted extra's Part the Stream elements PMS
+// gives an analyzed file. Plex apps refuse a play queue item whose Part has
+// none as one "the server hasn't analyzed" (#1691), so a Cinema Trailer is
+// described like a pre-roll. Only stored facts are read; nothing is probed.
+func (s *Server) describeExtraStreams(pr *Request, e frontend.ExtraClip, md *model.Metadata) {
+	if len(md.Media) == 0 || len(md.Media[0].Part) == 0 {
+		return
+	}
+	var viewer *frontend.User
+	if pr != nil {
+		viewer = pr.User
+	}
+	media := &md.Media[0]
+	// Every reported stream is listed: a language from the source is not a
+	// reason to hide the only audio track.
+	media.Part[0].Stream, _ = s.issuedStreamsWithSourcesMode(e.Key, playIdentityKey{}, media.ID, extraReportedInfo(e),
+		selection{subtitle: -1}, viewer, estimatedAudioAll, pr)
 }
 
 // extraMetadata renders one extra as PMS does: a clip Video with a
 // subtype and numeric extra type, carrying a single Media/Part.
 func (s *Server) extraMetadata(ctx context.Context, e frontend.ExtraClip, parent *frontend.Title, withMedia bool) model.Metadata {
+	sec, _ := s.sectionForTitle(ctx, parent)
+	return s.extraMetadataInSection(e, parent, withMedia, sec)
+}
+
+func (s *Server) extraMetadataInSection(e frontend.ExtraClip, parent *frontend.Title, withMedia bool, sec Section) model.Metadata {
 	if e.Source == prerollSource {
-		return s.prerollMetadata(e, frontend.PrerollClip{UpdatedAt: e.PublishedAt}, false)
+		return s.prerollMetadata(nil, e, frontend.PrerollClip{UpdatedAt: e.PublishedAt}, false)
 	}
 	thumb := s.thumbURL(parent)
 	if parent.BackdropPath != "" {
@@ -250,7 +291,7 @@ func (s *Server) extraMetadata(ctx context.Context, e frontend.ExtraClip, parent
 		md.OriginallyAvailableAt = e.PublishedAt.Format("2006-01-02")
 		md.AddedAt = e.PublishedAt.Unix()
 	}
-	if sec, ok := s.sectionForTitle(ctx, parent); ok {
+	if sec.ID != 0 {
 		md.LibrarySectionID = sec.ID
 		md.LibrarySectionKey = "/library/sections/" + strconv.Itoa(sec.ID)
 		md.LibrarySectionTitle = sec.Title
@@ -275,7 +316,7 @@ func (s *Server) extraMetadataByKey(ctx context.Context, pr *Request, key fronte
 		if !ok {
 			return model.Metadata{}, false
 		}
-		return s.prerollMetadata(e, clip, true), true
+		return s.prerollMetadata(pr, e, clip, true), true
 	}
 	if s.svc().extras == nil {
 		return model.Metadata{}, false
@@ -288,7 +329,9 @@ func (s *Server) extraMetadataByKey(ctx context.Context, pr *Request, key fronte
 	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		return model.Metadata{}, false
 	}
-	return s.extraMetadata(ctx, e, parent, true), true
+	md := s.extraMetadata(ctx, e, parent, true)
+	s.describeExtraStreams(pr, e, &md)
+	return md, true
 }
 
 // handleExtras serves /library/metadata/{key}/extras.
@@ -405,7 +448,7 @@ func (s *Server) handleExtraPlayback(w http.ResponseWriter, r *http.Request) boo
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
-	parent, err := s.catalog().Get(ctx, e.ParentKey)
+	parent, err := s.catalogueOrLocalTitle(ctx, pr, e.ParentKey)
 	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
@@ -428,16 +471,21 @@ func (s *Server) serveExtraPlayback(w http.ResponseWriter, r *http.Request, pr *
 			p.opts.MaxBitrateKbps = limit
 		}
 	}
-	// The trailer masks the feature's startup cost: warm it now.
-	feature := s.featureForExtra(pr, e)
-	// iOS can transition directly from a pre-roll decision to the feature's
-	// start URL without requesting another decision.
-	if feature != 0 {
-		s.armDecision(pr, feature)
+	decision := strings.HasSuffix(r.URL.Path, "/decision")
+	if r.Method != http.MethodHead {
+		// iOS can start the feature after a pre-roll without asking for another
+		// decision. Arm it and warm it while the trailer plays.
+		feature := s.featureForExtra(pr, e)
+		if feature != 0 {
+			s.armDecision(pr, feature)
+		}
+		if !decision {
+			s.rememberPlayingExtra(pr, feature, key)
+		}
+		s.prewarmFeature(ctx, pr, feature, p.caps)
 	}
-	s.prewarmFeature(ctx, pr, feature, p.caps)
 	switch {
-	case strings.HasSuffix(r.URL.Path, "/decision"):
+	case decision:
 		s.extraDecision(w, r, pr, p, e, parent)
 	case strings.HasSuffix(r.URL.Path, "/start.mpd"):
 		p.protocol = frontend.ProtocolDASH
@@ -451,17 +499,38 @@ func (s *Server) serveExtraPlayback(w http.ResponseWriter, r *http.Request, pr *
 	}
 }
 
-// prepareExtra records the decision for the start endpoints and transcode stop.
+// prepareExtra plans playback and records the decision for start and stop.
+// A HEAD probe checks ownership and plans without reserving or publishing a session.
 // Streamable extras can use their advertised tracks for a decision. A client
 // requesting conversion still gets a resolved, probed input at transcode start.
 func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, e frontend.ExtraClip, decisionOnly bool) (*extraSession, error) {
-	if !s.transcodes.claim(p.sessionID, pr.User.ID, pr.ClientID, s.now()) {
+	head := frontend.IsPlaybackProbe(ctx)
+	if head {
+		if s.transcodes.checkPlaybackOwner(p.sessionID, pr.User.ID, pr.ClientID) != nil {
+			return nil, frontend.ErrUnauthorized
+		}
+	} else if !s.transcodes.claim(p.sessionID, pr.User.ID, pr.ClientID, s.now()) {
 		return nil, frontend.ErrUnauthorized
 	}
 	info := extraEstimateInfo(e)
 	var resolved frontend.ResolvedExtra
 	progressive, ok := s.extrasSource().(frontend.ProgressiveExtraStreams)
-	if !decisionOnly || !ok || e.Source == prerollSource || !progressive.CanStreamExtra(e) {
+	advertised := decisionOnly && ok && e.Source != prerollSource && progressive.CanStreamExtra(e)
+	if head {
+		// Resolve can fill the trailer cache. Use the facts we already have.
+		if e.Source == prerollSource {
+			clip, ok := s.prerollsClip(ctx, e.Key)
+			if !ok {
+				return nil, frontend.ErrNotFound
+			}
+			info = frontend.PrerollMediaInfo(clip)
+		} else if !advertised && s.extraPlay != nil {
+			if prior, ok := s.extraPlay.get(p.sessionID); ok && prior.extra.Key == e.Key && prior.userID == pr.User.ID && prior.clientID == pr.ClientID && prior.resolved.Input() != "" &&
+				(prior.resolved.Expires.IsZero() || s.now().Before(prior.resolved.Expires)) {
+				info, resolved = prior.info, prior.resolved
+			}
+		}
+	} else if !advertised {
 		var err error
 		resolved, err = s.resolveExtra(ctx, e)
 		if err != nil {
@@ -504,9 +573,21 @@ func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, 
 	if extraCaps.NoVideoTranscode && info.Video() != nil && dec.Kind == frontend.DecisionTranscode && !dec.VideoCopy {
 		return nil, frontend.ErrVideoTranscodingDisabled
 	}
+	if head {
+		return &extraSession{info: info, decision: dec, resolved: resolved}, nil
+	}
+	sessionCaps := p.caps
+	if sessionCaps.Product == "" {
+		// Resolving a trailer at start can replace its decision-only session.
+		if prior, ok := s.transcodes.get(p.sessionID); ok && prior.key == e.Key && prior.userID == pr.User.ID {
+			if profile := mergeSessionProfile(pr, prior); joinsDASHAudio(profile) {
+				sessionCaps.Product = profile.Product
+			}
+		}
+	}
 	sess := &extraSession{
 		id: p.sessionID, userID: pr.User.ID, clientID: pr.ClientID, extra: e,
-		resolved: resolved, info: info, decision: dec, caps: p.caps, opts: p.opts,
+		resolved: resolved, info: info, decision: dec, caps: sessionCaps, opts: p.opts,
 		offset: p.offset, updatedAt: s.now(),
 	}
 	if s.extraPlay != nil {
@@ -516,7 +597,7 @@ func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, 
 		localOnly: frontend.LocalPlayback(ctx),
 		id:        p.sessionID, playID: "extra:" + p.sessionID, userID: pr.User.ID,
 		clientID: pr.ClientID, key: e.Key, decision: dec, info: info,
-		caps: p.caps, opts: p.opts, offset: p.offset, updatedAt: s.now(),
+		caps: sessionCaps, opts: p.opts, offset: p.offset, updatedAt: s.now(),
 	})
 	return sess, nil
 }
@@ -552,14 +633,16 @@ func redactProxyError(err error, proxy *url.URL) string {
 }
 
 // resolveExtra returns an extra's playable input; a pre-roll is its
-// converted local MP4.
+// converted local MP4. It is a local file, not a URL: a URL input goes
+// through the extras proxy check, which would skip the probe and refuse
+// the transcode start whenever trailers are routed through a proxy.
 func (s *Server) resolveExtra(ctx context.Context, e frontend.ExtraClip) (frontend.ResolvedExtra, error) {
 	if e.Source == prerollSource {
 		clip, ok := s.prerollsClip(ctx, e.Key)
 		if !ok {
 			return frontend.ResolvedExtra{}, frontend.ErrNotFound
 		}
-		return frontend.ResolvedExtra{URL: clip.Path, Container: "mp4"}, nil
+		return frontend.ResolvedExtra{LocalPath: clip.Path, Container: "mp4"}, nil
 	}
 	return s.extrasResolve(ctx, e)
 }
@@ -605,6 +688,19 @@ func (s *Server) extraDecision(w http.ResponseWriter, r *http.Request, pr *Reque
 		s.write(w, r, mc)
 		return
 	}
+	if r.Method == http.MethodHead {
+		if pr.versionErr != nil {
+			s.write(w, r, nil)
+			return
+		}
+		// Rendering the body binds stream IDs. Omit its length on a probe.
+		w.Header().Set("Content-Type", pr.Format.ContentType())
+		if w.Header().Get("Cache-Control") == "" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	syn := &frontend.Title{Key: e.Key, Type: frontend.TypeMovie, Title: e.Title, Runtime: sess.info.Duration}
 	ps := &frontend.PlaySession{ID: "extra:" + p.sessionID, UserID: pr.User.ID, ClientID: pr.ClientID, Key: e.Key, Info: sess.info, StartedAt: s.now()}
 	md := s.extraMetadata(ctx, e, parent, false)
@@ -637,6 +733,10 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 	ctx := r.Context()
 	if s.transcoder() == nil {
 		writeHTTPError(w, http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method == http.MethodHead {
+		s.extraStartHead(w, r, pr, p, e, dash)
 		return
 	}
 	unlockOwner, locked := s.lockPlaybackRequest(w, r)
@@ -729,6 +829,8 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 		activityCaps.ClientID, activityCaps.Product = client.ClientID, client.Product
 		activityCaps.DeviceName = cmp.Or(client.Model, client.Platform)
 	}
+	startPR := *pr
+	startPR.Product = cmp.Or(pr.Product, sess.caps.Product)
 	hs, err := s.transcoder().StartHLS(context.WithoutCancel(ctx), frontend.HLSRequest{
 		SessionID: p.sessionID, InputURL: sess.resolved.Input(), ShortMedia: true, EncoderViewer: pr.User.Username,
 		MediaOwnerAlive: s.mediaOwnerCheck(p.sessionID, "extra:"+p.sessionID, pr.User.ID, e.Key),
@@ -739,8 +841,9 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 		},
 		InputHeaders: sess.resolved.Headers, NoVideoTranscode: sess.caps.NoVideoTranscode,
 		Info: sess.info, Decision: dec, StartOffset: p.offset, Protocol: proto,
-		QualityPinned: p.opts.QualityPinned,
-		PMSDASH:       dash && !strings.EqualFold(strings.TrimSpace(pr.Product), "Plex Web"),
+		QualityPinned:      p.opts.QualityPinned,
+		PMSDASH:            dash && !strings.EqualFold(strings.TrimSpace(pr.Product), "Plex Web"),
+		JoinAudioFragments: dash && joinsDASHAudio(&startPR),
 	})
 	if err != nil {
 		s.log.Warn("start extra session", "session", p.sessionID, "key", e.Key, "err", err)
@@ -784,6 +887,42 @@ func (s *Server) extraStart(w http.ResponseWriter, r *http.Request, pr *Request,
 	writeMasterPlaylist(w, r, body)
 }
 
+// extraStartHead describes the output without starting or replacing an encoder.
+func (s *Server) extraStartHead(w http.ResponseWriter, r *http.Request, pr *Request, p playRequest, e frontend.ExtraClip, dash bool) {
+	ctx := r.Context()
+	sess, err := s.prepareExtra(ctx, pr, &p, e, false)
+	if err != nil {
+		switch {
+		case errors.Is(err, frontend.ErrUnauthorized):
+			writeHTTPError(w, http.StatusForbidden)
+		case e.Source == prerollSource:
+			s.writeErr(w, r, err)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return
+	}
+	if sess.resolved.LocalPath == "" && sess.resolved.URL != "" {
+		if proxy, err := s.extraRemoteProxy(sess.resolved.URL); err != nil || proxy != nil {
+			writeHTTPError(w, http.StatusBadGateway)
+			return
+		}
+	}
+	h := w.Header()
+	h.Set("Cache-Control", "no-cache")
+	switch {
+	case dash:
+		h.Set("Content-Type", "application/dash+xml")
+	case p.protocol == frontend.ProtocolHTTP:
+		h.Set("Content-Type", "video/x-matroska")
+		h.Set("Accept-Ranges", "none")
+		h.Set("Cache-Control", "no-store")
+	default:
+		h.Set("Content-Type", "application/vnd.apple.mpegurl")
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 // handleExtraPart serves complete cached extras with byte-range support,
 // or proxies a single-file resolved URL.
 // It returns false when the part is not an extra.
@@ -808,7 +947,7 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
-	parent, err := s.catalog().Get(ctx, e.ParentKey)
+	parent, err := s.catalogueOrLocalTitle(ctx, pr, e.ParentKey)
 	if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
@@ -818,7 +957,9 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	caps := s.clientCaps(pr)
-	s.prewarmFeature(ctx, pr, s.featureForExtra(pr, e), caps)
+	feature := s.featureForExtra(pr, e)
+	s.rememberPlayingExtra(pr, feature, e.Key)
+	s.prewarmFeature(ctx, pr, feature, caps)
 	w, r, finish := frontend.TrackExtraResponse(s.extrasSource(), w, r, frontend.PlaySession{
 		UserID: pr.User.ID, Username: pr.User.Username, ClientID: caps.ClientID, Client: caps, Key: key, TitleName: e.Title,
 	})
@@ -844,7 +985,7 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if resolved.LocalPath != "" {
-		file, err := os.Open(resolved.LocalPath)
+		file, err := frontend.KeepOpen(os.Open(resolved.LocalPath))
 		if err != nil {
 			w.WriteHeader(http.StatusNotFound)
 			return true
@@ -913,7 +1054,7 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 // Trailer's feature), else the extra's own parent when playable.
 func (s *Server) featureForExtra(pr *Request, e frontend.ExtraClip) frontend.RatingKey {
 	if pr.User != nil && s.queues != nil {
-		if key := s.queues.FollowingPlayable(pr.User.ID, e.Key, isPlayableKey); key != 0 {
+		if key := s.queues.FollowingPlayable(pr.User.ID, pr.ClientID, e.Key, isPlayableKey); key != 0 {
 			return key
 		}
 	}
@@ -995,4 +1136,39 @@ func (s *Server) cinemaTrailerKeys(ctx context.Context, pr *Request, feature fro
 		out = append(out, clip.Key)
 	}
 	return out
+}
+
+func (s *Server) rememberPlayingExtra(pr *Request, feature, clip frontend.RatingKey) {
+	if pr.User != nil && !s.introSequences.Feature(pr.User.ID, pr.ClientID, feature, s.now()) {
+		s.introSequences.Remember(pr.User.ID, pr.ClientID, feature, []frontend.RatingKey{clip}, s.now())
+	}
+}
+
+func (s *Server) keepIntroFeatureAlive(pr *Request, clip frontend.RatingKey) {
+	sequence, ok := s.introSequences.Report(pr.User.ID, pr.ClientID, clip, s.now())
+	if !ok {
+		return
+	}
+	playback := s.playback()
+	keeper, ok := playback.(frontend.PrerollSourceKeeper)
+	if !ok {
+		return
+	}
+	if sequence.Source != "" {
+		keeper.KeepPrerollAlive(sequence.Source)
+	}
+	if ps, ok := playback.SessionFor(pr.User.ID, pr.ClientID, sequence.Feature); ok && ps != nil && ps.ID != sequence.Source {
+		keeper.KeepPrerollAlive(ps.ID)
+	}
+	for _, id := range s.transcodes.forClient(pr.User.ID, pr.ClientID, sequence.Feature) {
+		entry, ok := s.transcodes.get(id)
+		if !ok || entry == nil || !keeper.KeepPrerollAlive(entry.playID) {
+			continue
+		}
+		if hs, ok := s.plexHLSSession(id); ok {
+			if activity, ok := hs.(frontend.TranscodeActivityToucher); ok {
+				activity.Touch()
+			}
+		}
+	}
 }

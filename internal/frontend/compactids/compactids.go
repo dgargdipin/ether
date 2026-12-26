@@ -4,8 +4,10 @@ package compactids
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -132,7 +134,6 @@ func (a *Allocator) CompactBatch(ctx context.Context, surface, kind string, refs
 	if err = a.lookupBatch(ctx, tx, surface, kind, refs, result); err != nil {
 		return nil, err
 	}
-	var args []any
 	missing := []string{}
 	seen := map[string]bool{}
 	for _, ref := range refs {
@@ -148,16 +149,33 @@ func (a *Allocator) CompactBatch(ctx context.Context, surface, kind string, refs
 			return nil, err
 		}
 		vals := make([]string, len(missing))
-		args = []any{}
+		args := make([]any, 0, 4*len(missing))
 		for j, ref := range missing {
 			id := last - int64(len(missing)) + int64(j) + 1
 			result[ref] = int32(id)
-			vals[j] = "(?,?,?,?)"
-			args = append(args, surface, kind, ref, id)
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO frontend_compact_ids(surface,kind,ref,id) VALUES `+strings.Join(vals, ","), args...)
+		if store.DialectOf(a.db) == store.Postgres {
+			// Match the catalogue publisher's C collation when locking refs.
+			sort.Strings(missing)
+		}
+		for j, ref := range missing {
+			vals[j] = "(?,?,?,?)"
+			args = append(args, surface, kind, ref, result[ref])
+		}
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO frontend_compact_ids(surface,kind,ref,id) VALUES `+strings.Join(vals, ",")+` ON CONFLICT(surface,kind,ref) DO NOTHING`, args...)
 		if err != nil {
 			return nil, err
+		}
+		count, err := inserted.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		// An import can publish refs without holding the counter lock.
+		// A new statement sees the committed IDs for any skipped rows.
+		if count != int64(len(missing)) {
+			if err := a.lookupBatch(ctx, tx, surface, kind, missing, result); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -201,4 +219,35 @@ func uniqueRefs(refs []string) map[string]bool {
 		out[ref] = true
 	}
 	return out
+}
+
+// LookupBatch reads the published identities. Missing references are left out.
+func (a *Allocator) LookupBatch(ctx context.Context, surface, kind string, refs []string) (map[string]int32, error) {
+	result := make(map[string]int32, len(refs))
+	if len(refs) == 0 {
+		return result, nil
+	}
+	encoded, err := json.Marshal(refs)
+	if err != nil {
+		return nil, err
+	}
+	values := "SELECT value FROM json_each(?)"
+	if store.DialectOf(a.db) == store.Postgres {
+		values = "SELECT jsonb_array_elements_text(CAST(? AS jsonb))"
+	}
+	rows, err := a.db.QueryContext(ctx, "SELECT ref,id FROM frontend_compact_ids WHERE surface=? AND kind=? AND ref IN ("+values+")",
+		surface, kind, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ref string
+		var id int32
+		if err := rows.Scan(&ref, &id); err != nil {
+			return nil, err
+		}
+		result[ref] = id
+	}
+	return result, rows.Err()
 }

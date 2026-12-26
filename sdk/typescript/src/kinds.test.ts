@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  artUrl,
   candidateRef,
   createHostedClient,
   createMockHostClient,
@@ -248,6 +249,50 @@ test("frontend stream url host service", async () => {
 
   const noViewer = { ether: host, headers: {} } as unknown as Parameters<typeof streamUrl>[0];
   await assert.rejects(() => streamUrl(noViewer, "pk:recordings:a"));
+});
+
+test("art URLs use the hosted bridge or a scoped remote viewer token", async () => {
+  const ref = "pk:plug.a:book:1";
+  const expected = "/books/.ether-art/fixture";
+  const options = { role: "poster", absolute: true };
+  const directory = { blobRef: "blob:" + "1".repeat(64), absolute: true };
+  const g = globalThis as Record<string, unknown>;
+  const previous = g.__ether_host;
+  g.__ether_host = (name: string, raw: string) => {
+    assert.equal(name, "frontend.artURL");
+    const args = JSON.parse(raw);
+    assert.deepEqual(args, args.length === 1 ? [directory] : [ref, options]);
+    return JSON.stringify({ url: expected });
+  };
+  try {
+    const hosted = { ether: createHostedClient() } as Parameters<typeof artUrl>[0];
+    assert.equal(await artUrl(hosted, ref, options), expected);
+    assert.equal(await artUrl(hosted, directory), expected);
+  } finally {
+    if (previous === undefined) delete g.__ether_host;
+    else g.__ether_host = previous;
+  }
+
+  let calls = 0;
+  const remoteOptions = {
+    baseUrl: "http://ether.local",
+    credential: "cred-1",
+    fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+      calls++;
+      assert.equal(String(url), "http://ether.local/ether/plugin-host/frontend/art-url");
+      assert.equal(new Headers(init?.headers).get(HEADER_VIEWER_TOKEN), "viewer-call");
+      assert.deepEqual(JSON.parse(String(init?.body)), calls === 1 ? { itemRef: ref, ...options } : directory);
+      return new Response(JSON.stringify({ url: expected }), { status: 200 });
+    }) as typeof fetch,
+  };
+  const noViewer = createRemoteHostClient(remoteOptions);
+  const denied = await Promise.resolve(noViewer.frontend!.artUrl!(ref, options)).then(() => "", String);
+  assert.ok(denied.includes("authenticated adapter request"));
+  assert.equal(calls, 0);
+  const remote = createRemoteHostClient({ ...remoteOptions, viewerToken: "viewer-call" });
+  assert.equal(await remote.frontend!.artUrl!(ref, options), expected);
+  assert.equal(await remote.frontend!.artUrl!(directory), expected);
+  assert.equal(calls, 2);
 });
 
 test("archive.extract wires hosted and remote clients", async () => {

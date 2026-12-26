@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -57,20 +58,41 @@ func TestReadAheadSkipsWhenDemandExhaustsHotBudget(t *testing.T) {
 
 func TestReadAheadProductionWindowUnaffectedByCacheCap(t *testing.T) {
 	// Arithmetic-only fixture: scheduling reaches EOF immediately, so this
-	// checks the cursor budget without allocating/fetching 64 MiB of data.
+	// checks the cursor budget without allocating/fetching 128 MiB of data.
 	f := newFakeFetcher()
 	doc := post(t, f, 256<<10, postFile{name: "default.mkv", data: mkvBytes(7, 512<<10)})
 	e := newTestEngine(t, f, nil, Options{})
 	src := openSource(t, e, "default", doc).(*source)
 	src.mu.Lock()
-	src.cursors = []*cursor{{next: 1 << 20, window: 64 << 20, frontier: 1 << 20}}
+	src.cursors = []*cursor{{next: 1 << 20, window: 128 << 20, frontier: 1 << 20}}
 	src.mu.Unlock()
 	src.readAhead(1<<20, 4<<20)
 	src.raWG.Wait()
 	src.mu.Lock()
 	window := src.cursors[0].window
 	src.mu.Unlock()
-	if window != 64<<20 {
+	if window != 128<<20 {
 		t.Fatalf("production read-ahead shrank to%d", window)
+	}
+	if _, share := src.readAheadShare(time.Now()); share != 128<<20 {
+		t.Fatalf("lone reader can schedule %d bytes, want 128 MiB", share)
+	}
+}
+
+func TestReadAheadDeliveryWindowWithoutPlaybackBitrate(t *testing.T) {
+	const part = 4 << 20
+	e := newTestEngine(t, newFakeFetcher(), nil, Options{ReadAheadParallel: 8})
+	s := &source{e: e, rel: &release{}}
+	s.rel.partSize.Store(part)
+	partSize, capacity := s.windowBudget(1 << 20)
+	if got := s.deliveryWindow(partSize, capacity, 8); got != 96<<20 {
+		t.Fatalf("article-based window = %d, want 96 MiB", got)
+	}
+	s.meter.perFetch = float64(4 << 20)
+	if got := s.deliveryWindow(partSize, capacity, 8); got != 128<<20 {
+		t.Fatalf("delivery-based window = %d, want 128 MiB", got)
+	}
+	if got := s.deliveryWindow(partSize, 40<<20, 8); got != 40<<20 {
+		t.Fatalf("bounded window = %d, want 40 MiB", got)
 	}
 }

@@ -173,13 +173,13 @@ func (h *host) MediaProbe(ctx context.Context, src core.PlayableSource) (core.Me
 	if r.Manifest.Ether != nil {
 		level = normLevel(r.Manifest.Ether.Permissions.Media)
 	}
-	if err := h.deny(r, g, "media", level, MediaPermissionAllowsProbe); err != nil {
+	if err := h.deny(ctx, r, g, "media", level, MediaPermissionAllowsProbe); err != nil {
 		return core.MediaProbeResult{}, err
 	}
 
 	if path := callPathFromContext(ctx); path != "" {
 		if !MediaProbeAllowedPath(r.Manifest, path, isBackgroundCall(ctx) || wasm.IsBackgroundCall(ctx)) {
-			h.noteDenied("media_client_path")
+			h.noteDenied(ctx, "media_client_path")
 			return core.MediaProbeResult{}, fmt.Errorf("%w: media.probe cannot run on viewer or client request path %s", ErrPermissionDenied, path)
 		}
 	}

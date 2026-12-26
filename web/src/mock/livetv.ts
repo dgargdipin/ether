@@ -517,6 +517,16 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
       addMockGroupChannel(regional.id, group, 500 + i),
     );
   }
+  // Opt-in: the last refresh couldn't use some channels' new streams.
+  if (new URLSearchParams(window.location.search).get("keptChannelsFixture")) {
+    Object.assign(
+      sources.find((s) => s.id === "demo-fast")!,
+      {
+        keptChannels: ["Sci-Fi 24/7", "Retro Cartoons"],
+        keptChannelCount: 2,
+      },
+    );
+  }
   if (empty) channels.length = 0;
   // Two channels have a guide id their own source doesn't carry.
   const unlisted = new Set(["iptv-4", "iptv-10", "iptv-11", "iptv-16"]);
@@ -1521,5 +1531,20 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
     return null;
   }
   const handleDVR = createDVRMock(empty, channels, schedule);
-  return { handle, handleDVR };
+  const vodSources = (includeDisabled = false) =>
+    sources
+      .filter((item) => {
+        const auth = item.auth as { type?: string } | undefined;
+        return (
+          auth?.type === "xtream" && Boolean(item.useVOD) && (includeDisabled || !item.disabled)
+        );
+      })
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        enabled: !item.disabled && Boolean(item.useVOD),
+        vodStatus: item.vodStatus as
+          { movies?: number; series?: number; updated?: number; error?: string } | undefined,
+      }));
+  return { handle, handleDVR, vodSources };
 }

@@ -34,6 +34,8 @@ type warmCall struct {
 	key  core.RatingKey
 	caps core.ClientCaps
 	opts core.PrewarmOptions
+
+	allowance *core.NextEpisodeAllowance
 }
 
 type fakePrewarmer struct {
@@ -41,10 +43,10 @@ type fakePrewarmer struct {
 	calls []warmCall
 }
 
-func (f *fakePrewarmer) Prewarm(_ context.Context, _ *core.User, key core.RatingKey, caps core.ClientCaps, opts core.PrewarmOptions) bool {
+func (f *fakePrewarmer) Prewarm(ctx context.Context, _ *core.User, key core.RatingKey, caps core.ClientCaps, opts core.PrewarmOptions) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, warmCall{key, caps, opts})
+	f.calls = append(f.calls, warmCall{key, caps, opts, core.NextEpisodeAllowanceFrom(ctx)})
 	return true
 }
 

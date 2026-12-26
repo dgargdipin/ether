@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"errors"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -78,7 +79,7 @@ func (s *Service) currentRescuePool(req core.SearchRequest) bool {
 func settledCandidateChecks(candidates []CandidateTrace) bool {
 	for _, candidate := range candidates {
 		if candidate.Attempted && candidate.Rejected &&
-			!permanentFailure(candidate.err) && (candidate.HealthChecked || !permanentGrabFailure(candidate.err)) {
+			!errors.Is(candidate.err, core.ErrReleaseIdentity) && !permanentFailure(candidate.err) && (candidate.HealthChecked || !permanentGrabFailure(candidate.err)) {
 			return false
 		}
 	}

@@ -7,8 +7,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -41,15 +43,16 @@ func (s *Service) ScanStateDir(ctx context.Context, rootID int64, rel string) (D
 		return DirFingerprint{}, false, err
 	}
 	var mt, count int64
-	err = s.db.QueryRowContext(ctx, `SELECT mtime, entry_count FROM local_dirs WHERE root_id=? AND relpath=?`,
-		rootID, normRel).Scan(&mt, &count)
+	var namesHash, diskRel string
+	err = s.db.QueryRowContext(ctx, `SELECT mtime, entry_count, names_hash, disk_relpath FROM local_dirs WHERE root_id=? AND relpath=?`,
+		rootID, normRel).Scan(&mt, &count, &namesHash, &diskRel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DirFingerprint{}, false, nil
 	}
 	if err != nil {
 		return DirFingerprint{}, false, err
 	}
-	return DirFingerprint{RelPath: normRel, ModTime: nanoOrZero(mt), EntryCount: count}, true, nil
+	return DirFingerprint{RelPath: normRel, ModTime: nanoOrZero(mt), EntryCount: count, NamesHash: namesHash, DiskRelPath: diskRel}, true, nil
 }
 
 // ScanStateFiles returns the entries recorded directly inside dirRel,
@@ -69,10 +72,42 @@ func (s *Service) ScanStateFiles(ctx context.Context, rootID int64, dirRel strin
 		out = append(out, Entry{
 			RootID: strconv.FormatInt(rootID, 10), RelPath: f.RelPath,
 			DiskRelPath: f.DiskRelPath, Size: f.Size, ModTime: f.ModTime,
-			Key: f.Key, Kind: f.Kind, Unreadable: f.Unreadable,
+			Key: f.Key, Kind: f.Kind, Unreadable: f.Unreadable, contentSample: f.contentSample, indexed: f.indexed,
 		})
 	}
 	return out, nil
+}
+
+// RecordedFilePaths returns known video and link paths for Arr mount alias
+// reconciliation without traversing the root.
+func (s *Service) RecordedFilePaths(ctx context.Context, rootID int64) ([]Entry, error) {
+	paths := []Entry{}
+	err := s.VisitRecordedFilePaths(ctx, rootID, func(entry Entry) error {
+		paths = append(paths, entry)
+		return nil
+	})
+	return paths, err
+}
+
+// VisitRecordedFilePaths streams known link candidates without retaining a
+// root-wide path list. The callback must not query this service's database.
+func (s *Service) VisitRecordedFilePaths(ctx context.Context, rootID int64, visit func(Entry) error) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT relpath, disk_relpath FROM local_files
+		WHERE root_id=? AND missing_since=0 AND kind IN (?,?,?)`, rootID, KindVideo, KindDisc, KindStrm)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var entry Entry
+		if err := rows.Scan(&entry.RelPath, &entry.DiskRelPath); err != nil {
+			return err
+		}
+		if err := visit(entry); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // ScanStateDirs returns the rel paths of directories recorded directly
@@ -181,7 +216,7 @@ func stampRootFileKeyVolume(ctx context.Context, tx *sql.Tx, rootID int64, st Ro
 			}
 		}
 		if previous != 0 && previous != current {
-			if _, err := tx.ExecContext(ctx, `UPDATE local_files SET key_volume=?
+			if _, err := tx.ExecContext(ctx, `UPDATE local_files SET `+keepIdentityVersion+`key_volume=?
 				WHERE root_id=? AND key_volume=? AND key_volume<>0 AND key_index<>0`, current, rootID, previous); err != nil {
 				return err
 			}
@@ -191,16 +226,22 @@ func stampRootFileKeyVolume(ctx context.Context, tx *sql.Tx, rootID int64, st Ro
 	return err
 }
 
-// ConfirmMissing removes struck rows whose strike predates the current
-// scan (missing_since < last_scan_started) and that have not reappeared —
-// the second half of the two-strike rule. dirPrefix limits confirmation
-// to one directory subtree (a targeted rescan); "" means the whole root.
-// It does nothing while the root is offline or when the last scan was
-// interrupted by an offline transition. MarkScanFinished calls it for the
-// whole root; wave 2 calls it with a prefix after a targeted rescan of one
-// directory.
+// Allow time for a disconnected share, a move or an interrupted copy to
+// recover before a complete walk can remove any inventory.
+const missingGrace = 24 * time.Hour
+
+func (s *Service) hasExpiredMissing(ctx context.Context, rootID int64) (bool, error) {
+	var due bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM local_files
+		WHERE root_id=? AND missing_since>0 AND missing_since<=?
+		AND manual=0 AND match_source NOT IN ('manual','owner') AND relpath NOT LIKE '/parked/%')`,
+		rootID, s.now().Add(-missingGrace).Unix()).Scan(&due)
+	return due, err
+}
+
+// ConfirmMissing is called after the caller completes a successful walk.
 func (s *Service) ConfirmMissing(ctx context.Context, rootID int64, dirPrefix string) (int, error) {
-	return s.confirmMissing(ctx, rootID, dirPrefix, nil)
+	return s.confirmMissing(ctx, rootID, dirPrefix)
 }
 
 // An unobserved cluster node has no completed or interrupted scan to inherit.
@@ -208,7 +249,7 @@ const scanStatusCols = RootOnlineSQL + `,
 	COALESCE(nr.scan_interrupted, r.scan_interrupted),
 	COALESCE(nr.last_scan_started, CASE WHEN ?='' THEN r.last_scan_started ELSE 0 END)`
 
-func (s *Service) confirmMissing(ctx context.Context, rootID int64, dirPrefix string, pending map[string]bool) (int, error) {
+func (s *Service) confirmMissing(ctx context.Context, rootID int64, dirPrefix string) (int, error) {
 	prefix, err := normalizeDirPrefix(dirPrefix)
 	if err != nil {
 		return 0, err
@@ -227,9 +268,11 @@ func (s *Service) confirmMissing(ctx context.Context, rootID int64, dirPrefix st
 		return 0, nil
 	}
 	libraryID := core.LibraryID(libID)
+	cutoff := min(started-1, s.now().Add(-missingGrace).Unix())
+	run, _ := ctx.Value(scanEpochKey{}).(*scanRunState)
 	q := `SELECT ` + fileCols + ` FROM local_files
-		WHERE root_id=? AND missing_since>0 AND missing_since<?`
-	args := []any{rootID, started}
+		WHERE root_id=? AND missing_since>0 AND missing_since<=? AND manual=0 AND match_source NOT IN ('manual','owner')`
+	args := []any{rootID, cutoff}
 	if prefix != "" {
 		q += ` AND (dir=? OR dir LIKE ? ESCAPE '\')`
 		args = append(args, prefix, escapeLike(prefix)+"/%")
@@ -245,9 +288,7 @@ func (s *Service) confirmMissing(ctx context.Context, rootID int64, dirPrefix st
 			_ = rows.Close()
 			return 0, err
 		}
-		if !pending[f.RelPath] {
-			struck = append(struck, f)
-		}
+		struck = append(struck, f)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -257,11 +298,42 @@ func (s *Service) confirmMissing(ctx context.Context, rootID int64, dirPrefix st
 	if len(struck) == 0 {
 		return 0, nil
 	}
+	if run != nil {
+		// A struck row can be outside normal walk coverage (an ignored path,
+		// a dangling link or a returning file waiting to settle). Require
+		// absence at its original on-disk path as well.
+		var absent []File
+		for _, f := range struck {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			diskRel, err := resolveDiskRelPath(f.RelPath, f.DiskRelPath)
+			if err != nil {
+				return 0, err
+			}
+			gone, err := scan.ConfirmPathAbsent(run.binding.Path, diskRel, f.Key.Volume)
+			if err != nil {
+				return 0, nil
+			}
+			if gone {
+				absent = append(absent, f)
+			}
+		}
+		struck = absent
+	}
 	removed := 0
 	aborted := false
 	err = s.inBatches(ctx, len(struck), func(ctx context.Context, lo, hi int) error {
 		if aborted {
 			return nil
+		}
+		if run != nil {
+			st, online := scan.ProbeRoot(scan.Root{ID: strconv.FormatInt(rootID, 10), Path: run.binding.Path},
+				scan.RootRecord{Device: run.verifiedDevice, Network: run.verifiedNetwork, FileCount: run.binding.FileCount})
+			if !online || st.Device != run.verifiedDevice {
+				aborted = true
+				return nil
+			}
 		}
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -285,6 +357,7 @@ func (s *Service) confirmMissing(ctx context.Context, rootID int64, dirPrefix st
 			aborted = true
 			return nil
 		}
+		batchRemoved := 0
 		var personal personalSearchBatch
 		if store.DialectOf(s.db) == store.Postgres {
 			ctx, personal, err = startPersonalPostgresBatch(ctx, tx)
@@ -295,27 +368,29 @@ func (s *Service) confirmMissing(ctx context.Context, rootID int64, dirPrefix st
 		for _, f := range struck[lo:hi] {
 			// Re-check inside the transaction: a file that reappeared
 			// since the read has missing_since=0 again.
-			var missing int64
-			if err := tx.QueryRowContext(ctx, `SELECT missing_since FROM local_files WHERE id=?`, f.ID).Scan(&missing); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					continue
-				}
+			current, found, err := s.getFileByIDTx(ctx, tx, f.ID)
+			if err != nil {
 				return err
 			}
-			if missing <= 0 || missing >= started {
+			if !found || current.Manual || current.RelPath != f.RelPath || current.DiskRelPath != f.DiskRelPath ||
+				current.MissingSince.IsZero() || current.MissingSince.Unix() > cutoff {
 				continue
 			}
-			if err := s.deleteFileTx(ctx, tx, f, libraryID); err != nil {
+			if err := s.deleteFileTx(ctx, tx, current, libraryID); err != nil {
 				return err
 			}
-			removed++
+			batchRemoved++
 		}
 		if personal != nil {
 			if err := personal.finishPostgres(ctx, tx); err != nil {
 				return err
 			}
 		}
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		removed += batchRemoved
+		return nil
 	})
 	if err != nil {
 		if removed > 0 {

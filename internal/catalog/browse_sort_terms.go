@@ -113,9 +113,9 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 		switch term.Sort {
 		case core.SortPlaylistMediaCount:
 			value = target + ".leaf_count"
-		case core.SortPlaylistViewCount:
+		case core.SortPlaylistViewCount, core.SortPlayCount:
 			value = fmt.Sprintf("COALESCE((SELECT w.view_count FROM state_watch w WHERE w.user_id=%d AND w.rating_key=%s.key), 0)", viewer, target)
-		case core.SortLastViewed:
+		case core.SortLastViewed, core.SortPlayed:
 			value = fmt.Sprintf("(SELECT w.last_viewed_at FROM state_watch w WHERE w.user_id=%d AND w.rating_key=%s.key AND w.last_viewed_at>0)", viewer, target)
 		case core.SortIndex:
 			if typ == core.TypeSeason {
@@ -155,6 +155,12 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 				value = "COALESCE(" + c.seasonDates(target, now).added + ",0)"
 			case core.TypeShow:
 				value = target + ".show_added_ts"
+			case "":
+				if alias == "t" && q.Filter.CollectionMembers != 0 {
+					value = "CASE WHEN " + target + ".type='show' THEN " + target + ".show_added_ts ELSE " + target + ".released_ts END"
+					break
+				}
+				fallthrough
 			default:
 				value = fmt.Sprintf("CASE WHEN %[1]s.release_known=1 AND %[1]s.released_ts<=%[2]d THEN %[1]s.released_ts ELSE 0 END", target, now)
 			}
@@ -229,8 +235,17 @@ func indexedBrowseSort(q core.BrowseQuery, alias string) indexedSortPage {
 	if first.Desc {
 		dir, suffix = " DESC", "_desc"
 	}
-	if len(q.SortTerms) == 1 && alias == "e" && first.Scope == core.TypeShow && first.Sort == core.SortTitle {
-		return indexedSortPage{"catalog_episode_show_title" + suffix, "e.episode_show_sort_title" + dir + ", e.key ASC"}
+	if alias == "e" && first.Scope == core.TypeShow && first.Sort == core.SortTitle {
+		order := "e.episode_show_sort_title" + dir
+		if len(q.SortTerms) == 1 {
+			return indexedSortPage{"catalog_episode_show_title" + suffix, order + ", e.key ASC"}
+		}
+		if len(q.SortTerms) == 2 {
+			second := q.SortTerms[1]
+			if second.Scope == "" && second.Sort == core.SortTitle && second.Desc == first.Desc {
+				return indexedSortPage{"catalog_episode_show_title_tie" + suffix, order + ", e.sort_title" + dir + ", e.key ASC"}
+			}
+		}
 	}
 	if first.Scope != "" {
 		return indexedSortPage{}
@@ -262,6 +277,27 @@ func indexedBrowseSort(q core.BrowseQuery, alias string) indexedSortPage {
 	return indexedSortPage{}
 }
 
+// indexedBrowseSort is indexedBrowseSort(q, alias) once the stored values
+// the index orders by are filled. An upgrade fills the season dates and
+// the episodes' series titles after the server listens; until then those
+// sorts compute the values.
+func (c *Catalog) indexedBrowseSort(ctx context.Context, q core.BrowseQuery, alias string) indexedSortPage {
+	sort := indexedBrowseSort(q, alias)
+	pending := ""
+	switch {
+	case strings.HasPrefix(sort.index, "catalog_season_added"), strings.HasPrefix(sort.index, "catalog_season_premiere"):
+		pending = seasonSortBackfillComponent
+	case strings.HasPrefix(sort.index, "catalog_episode_show_title"):
+		pending = episodeShowSortBackfillComponent
+	}
+	if pending != "" {
+		if ready, err := store.Applied(ctx, c.db, pending, 1); err != nil || !ready {
+			return indexedSortPage{}
+		}
+	}
+	return sort
+}
+
 func (c *Catalog) readIndexedSortPage(ctx context.Context, alias, where string, args []any, sort indexedSortPage, offset, limit int) ([]core.Title, error) {
 	query := "SELECT " + prefixedCols(alias) + " FROM " + c.sortPageFrom(alias, sort.index) +
 		" WHERE " + where + " ORDER BY " + sort.order + " LIMIT ? OFFSET ?"
@@ -273,7 +309,7 @@ func (c *Catalog) browseSortTermPage(ctx context.Context, q core.BrowseQuery, al
 	if len(q.SortTerms) == 1 && first.Sort == core.SortRandom && first.Scope == "" {
 		return c.browseShufflePage(ctx, q, alias, c.sortPageFrom(alias, shuffleIndex), where, args, offset, limit)
 	}
-	if sort := indexedBrowseSort(q, alias); sort.index != "" {
+	if sort := c.indexedBrowseSort(ctx, q, alias); sort.index != "" {
 		return c.readIndexedSortPage(ctx, alias, where, args, sort, offset, limit)
 	}
 	if alias == "t" && yearHistoryOrder(q) {

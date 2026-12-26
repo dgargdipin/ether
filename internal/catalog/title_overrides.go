@@ -150,8 +150,13 @@ func applyLockedValue(ctx context.Context, tx *sql.Tx, key core.RatingKey, field
 			}
 		}
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET `+strings.Join(assign, ",")+` WHERE key=?`, append(args, key)...)
-	return err
+	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET `+strings.Join(assign, ",")+` WHERE key=?`, append(args, key)...); err != nil {
+		return err
+	}
+	if !postgres && (field == "title" || field == "originalTitle") {
+		return shortLiteralTitle.indexKeys(ctx, tx, int64(key))
+	}
+	return nil
 }
 
 func encodeTitleEdit(field string, raw json.RawMessage, manual bool) (string, error) {
@@ -234,7 +239,18 @@ func encodeTitleEdit(field string, raw json.RawMessage, manual bool) (string, er
 }
 
 func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleEdit) error {
-	if (key.Kind() != core.KindMovie && key.Kind() != core.KindShow && key.Kind() != core.KindEpisode) || len(edit.Fields) > len(lockedColumns)+1 || len(edit.Reset) > len(lockedColumns)+1 {
+	var editType core.MediaType
+	switch key.Kind() {
+	case core.KindMovie:
+		editType = core.TypeMovie
+	case core.KindShow:
+		editType = core.TypeShow
+	case core.KindEpisode:
+		editType = core.TypeEpisode
+	default:
+		return core.ErrUnsupported
+	}
+	if len(edit.Fields) > len(lockedColumns)+1 || len(edit.Reset) > len(lockedColumns)+1 {
 		return core.ErrUnsupported
 	}
 	for _, fields := range [][]string{edit.Lock, edit.Unlock} {
@@ -247,98 +263,137 @@ func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleE
 			}
 		}
 	}
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	typ, manual, err := lockTitleRow(ctx, tx, key, store.DialectOf(c.db) == store.Postgres)
-	if err != nil {
-		return err
-	}
-	if typ == "" {
-		return core.ErrNotFound
-	}
-	locks, err := readTitleLocks(ctx, tx, key)
-	if err != nil {
-		return err
-	}
-	coordinatesChanged := false
-	for _, field := range edit.Unlock {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_title_overrides WHERE key=? AND field=?`, key, field); err != nil {
+	postgres := store.DialectOf(c.db) == store.Postgres
+	err := c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+		tx, err := c.db.BeginTx(ctx, nil)
+		if err != nil {
 			return err
 		}
-	}
-	for _, lock := range locks {
-		if !edit.ResetAll && !slices.Contains(edit.Reset, lock.field) {
-			continue
-		}
-		coordinatesChanged = coordinatesChanged || lock.field == "season" || lock.field == "episode"
-		if lock.field == "stillImage" {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_manual_artwork WHERE key=? AND kind='still'`, key); err != nil {
+		defer tx.Rollback()
+		var typ core.MediaType
+		var manual string
+		if postgres {
+			var showKey core.RatingKey
+			if editType == core.TypeEpisode {
+				err := tx.QueryRowContext(ctx, `SELECT show_key FROM catalog_titles WHERE key=?`, key).Scan(&showKey)
+				if err != nil && err != sql.ErrNoRows {
+					return err
+				}
+				if showKey == 0 && !key.Allocated() && key.TMDB() > 0 {
+					showKey = core.ShowKey(key.TMDB())
+				}
+			}
+			if err := lockUpsertShows(ctx, tx, []upsertItem{{t: core.Title{Key: key, Type: editType, ShowKey: showKey}}}, nil); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_manual_artwork(key,kind,data,content_type,stamp)
+			var currentShow core.RatingKey
+			err := tx.QueryRowContext(ctx, `SELECT type,manual_type,show_key FROM catalog_titles WHERE key=? FOR UPDATE`, key).Scan(&typ, &manual, &currentShow)
+			if err == sql.ErrNoRows {
+				return core.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if editType == core.TypeEpisode && currentShow != showKey {
+				return errAliasLockScopeChanged
+			}
+		} else {
+			typ, manual, err = lockTitleRow(ctx, tx, key, false)
+			if err != nil {
+				return err
+			}
+			if typ == "" {
+				return core.ErrNotFound
+			}
+		}
+		locks, err := readTitleLocks(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		coordinatesChanged := false
+		for _, field := range edit.Unlock {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_title_overrides WHERE key=? AND field=?`, key, field); err != nil {
+				return err
+			}
+		}
+		for _, lock := range locks {
+			if !edit.ResetAll && !slices.Contains(edit.Reset, lock.field) {
+				continue
+			}
+			coordinatesChanged = coordinatesChanged || lock.field == "season" || lock.field == "episode"
+			if lock.field == "stillImage" {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_manual_artwork WHERE key=? AND kind='still'`, key); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_manual_artwork(key,kind,data,content_type,stamp)
  SELECT key,'still',data,content_type,stamp FROM catalog_manual_artwork WHERE key=? AND kind='still-source'`, key); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET manual_artwork=manual_artwork & ~CAST(? AS BIGINT)
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET manual_artwork=manual_artwork & ~CAST(? AS BIGINT)
  WHERE key=? AND NOT EXISTS (SELECT 1 FROM catalog_manual_artwork WHERE key=? AND kind='still')`, core.ManualStill, key, key); err != nil {
+					return err
+				}
+			} else if err := applyLockedValue(ctx, tx, key, lock.field, lock.source, postgres); err != nil {
 				return err
 			}
-		} else if err := applyLockedValue(ctx, tx, key, lock.field, lock.source, store.DialectOf(c.db) == store.Postgres); err != nil {
-			return err
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_title_overrides WHERE key=? AND field=?`, key, lock.field); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_title_overrides WHERE key=? AND field=?`, key, lock.field); err != nil {
-			return err
-		}
-	}
-	for field, raw := range edit.Fields {
-		coordinate := field == "season" || field == "episode"
-		if coordinate && manual != "episode" || !coordinate && typ == core.TypeEpisode &&
-			field != "title" && field != "summary" && field != "releaseDate" && field != "runtimeMinutes" {
-			return core.ErrUnsupported
-		}
-		coordinatesChanged = coordinatesChanged || coordinate
-		value, err := encodeTitleEdit(field, raw, manual != "")
-		if err != nil {
-			return err
-		}
-		source, err := readLockedValue(ctx, tx, key, field)
-		if err != nil {
-			return err
-		}
-		if !slices.Contains(edit.Unlock, field) {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?)
+		for field, raw := range edit.Fields {
+			coordinate := field == "season" || field == "episode"
+			if coordinate && manual != "episode" || !coordinate && typ == core.TypeEpisode &&
+				field != "title" && field != "summary" && field != "releaseDate" && field != "runtimeMinutes" {
+				return core.ErrUnsupported
+			}
+			coordinatesChanged = coordinatesChanged || coordinate
+			if field == "runtimeMinutes" {
+				// An owner edit takes over the runtime and its provenance.
+				if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET runtime_before_consensus_sec=0 WHERE key=? AND runtime_before_consensus_sec<>0`, key); err != nil {
+					return err
+				}
+			}
+			value, err := encodeTitleEdit(field, raw, manual != "")
+			if err != nil {
+				return err
+			}
+			source, err := readLockedValue(ctx, tx, key, field)
+			if err != nil {
+				return err
+			}
+			if !slices.Contains(edit.Unlock, field) {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?)
 		 ON CONFLICT(key,field) DO UPDATE SET value=excluded.value`, key, field, source, value); err != nil {
+					return err
+				}
+			}
+			if err := applyLockedValue(ctx, tx, key, field, value, postgres); err != nil {
 				return err
 			}
 		}
-		if err := applyLockedValue(ctx, tx, key, field, value, store.DialectOf(c.db) == store.Postgres); err != nil {
+		for _, field := range edit.Lock {
+			value, err := readLockedValue(ctx, tx, key, field)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, key, field, value, value); err != nil {
+				return err
+			}
+		}
+		if coordinatesChanged {
+			if err := updateManualCoordinate(ctx, tx, key, postgres); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE key=?`, c.now().Unix(), key); err != nil {
 			return err
 		}
-	}
-	for _, field := range edit.Lock {
-		value, err := readLockedValue(ctx, tx, key, field)
-		if err != nil {
+		if err := updateReleaseNames(ctx, tx, int64(key), typ); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, key, field, value, value); err != nil {
-			return err
-		}
-	}
-	if coordinatesChanged {
-		if err := updateManualCoordinate(ctx, tx, key, store.DialectOf(c.db) == store.Postgres); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE key=?`, c.now().Unix(), key); err != nil {
-		return err
-	}
-	if err := updateReleaseNames(ctx, tx, int64(key), typ); err != nil {
-		return err
-	}
-	if err := c.commitOrderWrite(tx); err != nil {
+		return c.commitOrderWrite(tx)
+	})
+	if err != nil {
 		return err
 	}
 	if t, err := c.storedTitle(ctx, key); err == nil {

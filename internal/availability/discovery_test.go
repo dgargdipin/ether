@@ -123,6 +123,22 @@ func TestNewEpisodeStaysGatedAfterItsAirDate(t *testing.T) {
 	}
 }
 
+func TestGatedEpisodesKeepsOnlyAiredEpisodesWaitingForEvidence(t *testing.T) {
+	x := setup(t)
+	// Use yesterday's date-only air time, inside the first-run episode gate.
+	aired := core.Title{Key: core.EpisodeKey(7, 1, 10), Type: core.TypeEpisode, Released: x.now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)}
+	future := core.Title{Key: core.EpisodeKey(7, 1, 11), Type: core.TypeEpisode, Released: x.now.Add(48 * time.Hour)}
+	items := []core.Title{aired, future}
+	x.cat.titles[aired.Key] = aired
+	if waiting := x.s.GatedEpisodes(t.Context(), items); len(waiting) != 1 || waiting[0].Key != aired.Key {
+		t.Fatalf("waiting episodes = %+v", waiting)
+	}
+	x.s.Observe(t.Context(), &aired, x.release("ep10"))
+	if waiting := x.s.GatedEpisodes(t.Context(), items); len(waiting) != 0 {
+		t.Fatalf("verified episode still waiting: %+v", waiting)
+	}
+}
+
 func TestNewReleaseOverridesEarlierUnavailableWithoutSearching(t *testing.T) {
 	x := setup(t)
 	r := resolver.New(nil, nil, nil, x.c, resolver.Options{})
@@ -253,14 +269,15 @@ func TestCurrentDiscoveryBypassesRemoteObservationMemo(t *testing.T) {
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
 		t.Fatal("fixture unexpectedly visible without evidence")
 	}
-	// Another cluster node opens the sticky gate without clearing this node's memo.
+	// Another cluster node opens the sticky gate without clearing anything
+	// on this node. Decisions last one request, so the next one sees it.
 	gp := x.s.currentGatePolicy()
 	nowTS := x.now.Unix()
 	if _, err := x.s.db.Exec(`INSERT INTO availability_gate(policy,rating_key,first_playable_at,source_id,updated_at) VALUES(?,?,?,?,?)`, gp, int64(title.Key), nowTS, "f", nowTS); err != nil {
 		t.Fatal(err)
 	}
-	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
-		t.Fatal("fixture did not retain cached memo")
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
+		t.Fatal("next request reused a stale negative decision")
 	}
 	if got := x.s.FilterDiscoveryCurrent(t.Context(), []core.Title{title}); len(got) != 1 {
 		t.Fatal("current preflight reused stale negative memo")

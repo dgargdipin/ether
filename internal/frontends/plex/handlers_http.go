@@ -49,7 +49,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		writePlaybackStatus(w, http.StatusBadRequest)
 		return
 	}
-	if !s.decisionArmed(pr, p.key) {
+	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
 		writePlaybackStatus(w, http.StatusBadRequest)
 		return
@@ -91,7 +91,8 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.transcodes.claim(p.sessionID, pr.User.ID, pr.ClientID, s.now()) {
+	if err := s.transcodes.claimPlayback(p.sessionID, pr.User.ID, pr.ClientID, s.now()); err != nil {
+		s.reportPlaybackFailure(ctx, pr, &p, nil, err)
 		writePlaybackStatus(w, http.StatusForbidden)
 		return
 	}
@@ -107,14 +108,29 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && entry.key == p.key && entry.userID == pr.User.ID {
 		ps, ok = s.playback().Session(entry.playID)
 		if ok && ps != nil {
-			if !entry.matchesSource(ps) || olderStreamList(entry.info, ps.Info) {
+			if !entry.matchesSource(ps) {
 				ok = false
+			} else if olderStreamList(entry.info, ps.Info) {
+				ok = false
+				if entry.started && !entry.requested.restartEncoder && entry.offset == p.offset {
+					existing, live := s.plexHLSSession(p.sessionID)
+					if _, progressive := existing.(frontend.HTTPSession); live && progressive {
+						// Keep the stream list and sidecars used by this encoder.
+						// A seek or settings change prepares against the full probe.
+						ps = sessionWithPreparedInfo(ps, entry.info)
+						ok = true
+					}
+				}
 			} else {
 				ps = sessionWithInfo(ps, entry.info)
 			}
 		}
 	}
-	if !ok || ps == nil || !p.sameSettings(entryExpectedStart(entry)) {
+	expected := entryExpectedStart(entry)
+	if entry != nil && entry.key == p.key && entry.userID == pr.User.ID {
+		p.inheritAudioProcessing(expected.audioProcessing)
+	}
+	if !ok || ps == nil || !p.sameSettings(expected) {
 		_, ps, _, err = s.prepare(ctx, startPR, &p)
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
@@ -207,6 +223,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dec = liveSessionDecision(hs, dec)
+	s.notePlexStartOffset(ps.ID, startAt-ps.SegmentStart)
 	s.bindTranscodeStarted(entry, dec, p.offset)
 	s.progressiveStops.clear(pr.User.ID, pr.ClientID, pr.SessionID, p.key)
 	s.notePlexEncoder(p.sessionID, frontend.StreamHTTP, dec, p.offset)

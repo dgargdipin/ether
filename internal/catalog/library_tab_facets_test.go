@@ -195,7 +195,7 @@ func TestLibraryFacetNewestBatchesRepeatedBindings(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestStudioSearchUsesScopedTally(t *testing.T) {
 		}
 	}
 	f := core.Filter{Type: core.TypeMovie, LocalOnly: true}
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestStudioSearchScopedTallyHonorsOrderByNameAndPaginationBeyond200(t *testi
 		}
 	}
 	f := core.Filter{Type: core.TypeMovie, LocalOnly: true}
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		t.Fatal(err)
 	}

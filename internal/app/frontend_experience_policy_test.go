@@ -18,7 +18,7 @@ func TestExperienceVisibilityAppliesLibraryAndInheritedPolicy(t *testing.T) {
 	if v.Visible(context.Background(), viewer, episode) {
 		t.Fatal("episode with hidden parent was visible")
 	}
-	if v.TitleAllowed(viewer, &core.Title{Type: core.TypeMovie}) {
+	if v.TitleAllowedContext(context.Background(), viewer, &core.Title{Type: core.TypeMovie}) {
 		t.Fatal("hidden movie library was visible")
 	}
 }

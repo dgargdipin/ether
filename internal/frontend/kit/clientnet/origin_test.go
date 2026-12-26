@@ -57,6 +57,23 @@ func TestOriginIgnoresUntrustedProxyHeaders(t *testing.T) {
 	}
 }
 
+func TestOriginUsesNearestProxyAuthority(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Forwarded-Proto", "http, https")
+	req.Header.Add("X-Forwarded-Host", "upstream.example")
+	req.Header.Add("X-Forwarded-Host", "media.example")
+	req.Header.Set("X-Forwarded-Prefix", "/upstream, /media")
+	origin, ok := Origin(req)
+	if !ok || origin.BaseURL("") != "https://media.example/media" {
+		t.Fatalf("unexpected origin: %+v, %v", origin, ok)
+	}
+	req.Header.Set("X-Forwarded-Host", "upstream.example, invalid host")
+	if origin, ok := Origin(req); ok {
+		t.Fatalf("invalid authority was accepted: %+v", origin)
+	}
+}
+
 func TestOriginCanonicalBaseStripsDefaultPorts(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://Jellyfin.Example.com:443/", nil)
 	req.TLS = &tls.ConnectionState{}

@@ -30,7 +30,11 @@ describe("Sources › Debrid", () => {
     });
     renderApp("/sources/debrid");
     expect(await screen.findByRole("heading", { name: "Sources" }, WAIT)).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Debrid" })).toHaveAttribute("aria-selected", "true");
+    // One of the two accounts is failing: a dot on the tab, the words on its page.
+    expect(
+      await screen.findByRole("tab", { name: "Debrid Needs attention" }, WAIT),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("1 of 2 accounts need attention")).toBeInTheDocument();
     expect(
       await screen.findByRole("region", { name: "Debrid providers" }, WAIT),
     ).toBeInTheDocument();
@@ -173,6 +177,20 @@ describe("Sources › Debrid", () => {
     expect(await screen.findByRole("button", { name: "Edit Debridge" }, WAIT)).toBeInTheDocument();
   });
 
+  it("explains which providers can only play cached torrents", async () => {
+    renderApp("/sources/debrid");
+    fireEvent.click(await screen.findByRole("button", { name: "Add a debrid service" }, WAIT));
+    const drawer = within(await screen.findByRole("dialog", { name: "New debrid provider" }));
+    const note = "Plays cached torrents only. Uncached downloads are unavailable.";
+    for (const provider of ["EasyDebrid", "Debrider"]) {
+      await choose("Service", provider);
+      expect(drawer.getByText(note)).toBeVisible();
+      expect(drawer.queryByText("New", { exact: true })).toBeNull();
+    }
+    await choose("Service", "TorBox");
+    expect(drawer.queryByText(note)).toBeNull();
+  });
+
   it("tests a saved provider with its redacted key and shows its KPI strip", async () => {
     const { fake } = renderApp("/sources/debrid");
     fireEvent.click(await screen.findByRole("button", { name: "Edit Real-Debrid" }, WAIT));
@@ -299,7 +317,8 @@ describe("source cards and statistics charts", () => {
     const desc = screen.getByText("Tried first · 17 cached · 6 not cached");
     expect(desc.parentElement).toHaveClass("col-span-full", "row-start-2", "sm:col-span-1");
     const editBtn = screen.getByRole("button", { name: "Edit Real-Debrid" });
-    expect(within(editBtn).getByText("Edit")).toHaveClass("hidden", "sm:inline");
+    expect(editBtn.parentElement).toHaveClass("col-span-full", "sm:col-span-1", "sm:col-start-3");
+    expect(within(editBtn).getByText("Edit")).toBeVisible();
   });
 
   it("formats million-scale chart axis ticks compactly and widens gutters for long labels", () => {

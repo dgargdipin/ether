@@ -31,6 +31,12 @@ func (a liveTestIDs) Compact(_ context.Context, surface, kind, ref string) (int3
 	}
 	return 1, nil
 }
+func (a liveTestIDs) LookupBatch(_ context.Context, surface, kind string, refs []string) (map[string]int32, error) {
+	if surface == "silo" && kind == "live-channel" && len(refs) == 1 && refs[0] == a.guid {
+		return map[string]int32{a.guid: 1}, nil
+	}
+	return nil, nil
+}
 func (a liveTestIDs) Resolve(_ context.Context, surface, kind string, n int32) (string, error) {
 	if surface != "silo" || kind != "live-channel" || n != 1 {
 		return "", errors.New("unknown compact ID")
@@ -726,7 +732,7 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 		t.Fatalf("unexpected home sections: %+v", homeDoc)
 	}
 	card := homeDoc.Sections[0].Items[0]
-	if card["content_id"] != channelID || card["play_content_id"] != channelID || card["type"] != "episode" || card["item_source"] != "live" || card["title"] != "Evening News" || card["series_title"] != "2 News" {
+	if card["content_id"] != channelID || card["play_content_id"] != channelID || card["type"] != "movie" || card["item_source"] != "live" || card["title"] != "News" || card["series_title"] != "" || card["overview"] != "Evening News" {
 		t.Fatalf("unexpected On Now card: %+v", card)
 	}
 

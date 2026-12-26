@@ -187,6 +187,53 @@ func TestUltraBlurComputedLazilyAndPersisted(t *testing.T) {
 	}
 }
 
+// TestListingComputesNoUltraBlur: a listing shows only colours already
+// known. Listing a never-focused title fetches no backdrop and stores no
+// colours, however often it is listed; its first backdrop load computes
+// them, and the next listing carries them.
+func TestListingComputesNoUltraBlur(t *testing.T) {
+	db, err := store.OpenMemory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	f := newFixture()
+	f.srv.Close()
+	d := f.srv.currentTestDeps()
+	d.DB = db
+	f.srv = newTestServer(d)
+	defer f.srv.Close()
+	stored := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM plex_ultrablur WHERE key = ?`, int64(fightClub.Key)).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for range 2 {
+		rec := f.get(t, "/library/sections/1/all", jsonAccept...)
+		f.srv.waitBackground()
+		if strings.Contains(rec.Body.String(), "UltraBlurColors") {
+			t.Fatalf("a listing showed colours nobody computed: %s", rec.Body.String())
+		}
+	}
+	if n := f.art.count("/t/p/w300/backdrop550.jpg"); n != 0 {
+		t.Fatalf("listing fetched the backdrop %d times", n)
+	}
+	if n := stored(); n != 0 {
+		t.Fatalf("listing stored %d colour rows", n)
+	}
+	f.loadBackdrops(t, fightClub.Key)
+	if n := stored(); n != 1 {
+		t.Fatalf("after the backdrop load: %d colour rows, want 1", n)
+	}
+	rec := f.get(t, "/library/sections/1/all", jsonAccept...)
+	if !strings.Contains(rec.Body.String(), "UltraBlurColors") {
+		t.Fatalf("listing after the backdrop load has no colours: %s", rec.Body.String())
+	}
+}
+
 // blockingCDN never answers until the request's context ends.
 type blockingCDN struct{ started chan struct{} }
 
@@ -445,32 +492,56 @@ func TestRelatedHubsOmitSectionAndPromoted(t *testing.T) {
 	}
 }
 
+// failingRelatedSlots has no published version set for alien. A foreground
+// version read would fail, so the test can distinguish the two read paths.
 type failingRelatedSlots struct {
 	*fakeVariantResolver
-	calls atomic.Int32
+	calls, published atomic.Int32
 }
 
-func (s *failingRelatedSlots) VersionSlots(ctx context.Context, req core.ResolveRequest, _ int, _ bool) ([]core.ReleaseVariant, error) {
+var errRelatedSlots = errors.New("related version source unavailable")
+
+func (s *failingRelatedSlots) VersionSlots(_ context.Context, req core.ResolveRequest, _ int, _ bool) ([]core.ReleaseVariant, error) {
 	if req.Title.Key == alien.Key {
 		s.calls.Add(1)
-		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, errRelatedSlots
 	}
 	return nil, nil
 }
 
-func TestRelatedVersionTimeoutKeepsTitleDetail(t *testing.T) {
+func (s *failingRelatedSlots) PublishedVersionSlots(_ context.Context, req core.ResolveRequest, _ int) ([]core.ReleaseVariant, bool) {
+	if req.Title.Key == alien.Key {
+		s.published.Add(1)
+		return nil, false
+	}
+	return nil, true
+}
+
+func TestRelatedUnpublishedVersionsKeepTitleDetailAndBothShelves(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
-	f.srv.recommender().(*fakeRecommender).related = []core.Hub{{
-		ID: "movie.similar", Title: "More Like This", Type: core.TypeMovie, Items: []core.Title{alien},
-	}}
+	f.srv.recommender().(*fakeRecommender).related = []core.Hub{
+		{ID: "movie.similar", Title: "More Like This", Type: core.TypeMovie, Items: []core.Title{alien}},
+		{ID: "movie.recommendations", Title: "Recommendations", Type: core.TypeShow, Items: []core.Title{breakingBad}},
+	}
 	slots := &failingRelatedSlots{fakeVariantResolver: &fakeVariantResolver{}}
 	f.srv.setVariants(slots)
 
+	// Related shelves never wait on a title's versions: the shelf whose set
+	// is not published yet is listed without versions, next to the other.
 	rec := f.get(t, "/library/metadata/"+fightClub.Key.String()+"?includeRelated=1")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fightClub.Title) || slots.calls.Load() != 1 {
-		t.Fatalf("title detail status=%d related slot calls=%d body=%s", rec.Code, slots.calls.Load(), rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fightClub.Title) ||
+		slots.calls.Load() != 0 || slots.published.Load() == 0 {
+		t.Fatalf("title detail status=%d version reads=%d published reads=%d body=%s", rec.Code, slots.calls.Load(), slots.published.Load(), rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, hub := range []string{`hubIdentifier="movie.similar"`, `hubIdentifier="movie.recommendations"`} {
+		if !strings.Contains(body, hub) {
+			t.Fatalf("every related shelf must be listed, missing %s: %s", hub, body)
+		}
+	}
+	if !strings.Contains(body, alien.Title) {
+		t.Fatalf("the unpublished title's card is missing: %s", body)
 	}
 }
 

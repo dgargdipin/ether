@@ -2,15 +2,17 @@ package experience
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
-	"database/sql"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
@@ -22,20 +24,25 @@ func (s *Receipts) IssueBatch(ctx context.Context, viewer *core.User, device cor
 	return s.issueBatchChecked(ctx, viewer, device, protocol, subjects, nil, nil)
 }
 
-func (s *Receipts) issueBatchChecked(ctx context.Context, viewer *core.User, device core.Device, protocol core.Protocol, subjects []ReceiptSubject, current func() bool, fence func(*sql.Tx) error) ([]string, error) {
+func (s *Receipts) issueBatchChecked(ctx context.Context, viewer *core.User, device core.Device, protocol core.Protocol, subjects []ReceiptSubject, current func() bool, fence func(context.Context, *sql.Tx) error) ([]string, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	for attempt := 0; ; attempt++ {
 		tokens, err := s.issueBatchAttempt(ctx, viewer, device, protocol, subjects, current, fence)
+		// Once receipts are issued, retrying a sink error could count an
+		// already recorded delivery twice.
 		// A bootstrap proof is fixed to the visit. The outer assembly must
 		// restart to observe the new epoch.
-		if !errors.Is(err, viewerpolicy.ErrChanged) || attempt == 1 || ctx.Err() != nil ||
+		if tokens != nil || !errors.Is(err, viewerpolicy.ErrChanged) || attempt == 1 || ctx.Err() != nil ||
 			(viewer != nil && bootstrapProofFor(ctx, viewer.ID) != nil) {
 			return tokens, err
 		}
 	}
 }
 
-func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, device core.Device, protocol core.Protocol, subjects []ReceiptSubject, current func() bool, fence func(*sql.Tx) error) ([]string, error) {
+func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, device core.Device, protocol core.Protocol, subjects []ReceiptSubject, current func() bool, fence func(context.Context, *sql.Tx) error) ([]string, error) {
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if s.opts.PolicyLease != nil {
 		release, err := s.opts.PolicyLease(ctx)
@@ -57,7 +64,6 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 		return nil, viewerpolicy.ErrChanged
 	}
 	snapshots := make([]string, len(subjects))
-	encoded := make(map[*core.NeutralImpression]string)
 	for i, subject := range subjects {
 		if subject.Kind == "" || subject.ID == "" {
 			return nil, ErrReceipt
@@ -66,22 +72,22 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 			if !snapshotMatches(subject, imp) || len(imp.Items) > 1000 || len(imp.Entries) > 1000 || len(imp.Placement) > 128 || len(imp.ViewID) > 512 || len(imp.RowID) > 512 || len(imp.Kind) > 512 || len(imp.Title) > 2048 {
 				return nil, ErrReceipt
 			}
-			value, ok := encoded[imp]
-			if !ok {
-				b, err := json.Marshal(imp)
-				if err != nil || len(b) > 32768 {
-					return nil, ErrReceipt
-				}
-				value = string(b)
-				encoded[imp] = value
+			sealed := *imp
+			if subject.Kind != "row" {
+				sealed = entryImpression(subject, imp)
 			}
-			snapshots[i] = value
+			b, err := json.Marshal(sealed)
+			if err != nil || len(b) > 32768 {
+				return nil, ErrReceipt
+			}
+			snapshots[i] = string(b)
 		}
 	}
 	active, err := bootstrapActive(ctx, s.opts.Active, viewer.ID)
 	if err != nil || active == nil || active.ID != viewer.ID {
 		return nil, ErrReceipt
 	}
+	ctx = core.WithCatalogViewer(ctx, active)
 	if s.opts.Prefetch != nil {
 		// The titles the subjects and their rows' entries name, plus parent
 		// shows for episodes and seasons so inherited visibility never falls
@@ -141,91 +147,53 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 			return nil, ErrReceipt
 		}
 	}
+	tokens := make([]string, len(subjects))
+	viewerID := viewer.ID
+	expires := s.opts.Now().Add(s.opts.TTL).Unix()
+	if s.seal != nil {
+		binding := receiptBinding(viewerID, device.ID, protocol)
+		var deliveries []ReceiptSubject
+		var recordErr error
+		for i, subject := range subjects {
+			if subject.delivered {
+				if s.opts.AllowedAction(ctx, active, device, protocol, subject, frontend.RowImpression) {
+					deliveries = append(deliveries, subject)
+				} else {
+					subject.delivered = false
+					recordErr = ErrReceipt
+				}
+			}
+			tokens[i], err = s.sealReceipt(receiptToken{
+				Expires: expires, Generation: generation, Kind: subject.Kind, ID: subject.ID,
+				Purpose: string(subject.Purpose), Rank: subject.Rank, Snapshot: snapshots[i], Delivered: subject.delivered,
+			}, binding)
+			if err != nil {
+				return nil, err
+			}
+		}
+		// Recheck the visit after sealing and before returning the batch.
+		if current != nil && !current() {
+			return nil, ErrRowViewStale
+		}
+		if after, err := viewerpolicy.Read(ctx, s.opts.DB); err != nil || after != epoch {
+			if err != nil {
+				return nil, err
+			}
+			return nil, viewerpolicy.ErrChanged
+		}
+		// One server delivery owns the impression. Its private play receipt
+		// needs no impression claim, and retries before this fence record nothing.
+		interaction := frontend.RowInteraction{Device: device, Protocol: protocol, Kind: frontend.RowImpression}
+		for _, subject := range deliveries {
+			recordErr = errors.Join(recordErr, s.recordInteraction(ctx, active, interaction, subject))
+		}
+		return tokens, recordErr
+	}
 	if current != nil && !current() {
 		return nil, ErrRowViewStale
 	}
-	// Ranking a full device's authority sorts up to MaxPerDevice rows; do it
-	// as a plain read so the write transaction only deletes by digest.
-	plan, err := s.planEviction(ctx, viewer.ID, device.ID, protocol, generation, len(subjects))
-	if err != nil {
-		return nil, err
-	}
-	tx, err := s.opts.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if err = capability.LockHeaderScopeInTx(ctx, s.opts.DB, tx, capability.HeaderScope{Namespace: ReceiptCapabilityNamespace, ViewerID: viewer.ID, Surface: string(protocol), DeviceID: device.ID}); err != nil {
-		return nil, err
-	}
-	if err = store.LockKey(ctx, store.DialectOf(s.opts.DB), tx, fmt.Sprintf("experience:receipts:%d:%s", viewer.ID, device.ID)); err != nil {
-		return nil, err
-	}
-	// PostgreSQL must lock the shared epoch before admitting authority. On
-	// SQLite the first INSERT obtains the single writer; a concurrent policy
-	// commit after this transaction's read makes that upgrade fail, rather
-	// than allowing stale authority. Rechecking below needs no no-op UPDATE.
-	checkEpoch := func() error {
-		var actual int64
-		if e := tx.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&actual); e != nil {
-			return e
-		}
-		if actual != epoch {
-			return viewerpolicy.ErrChanged
-		}
-		return nil
-	}
-	if store.DialectOf(s.opts.DB) == store.Postgres {
-		err = viewerpolicy.Fence(ctx, s.opts.DB, tx, epoch)
-	} else {
-		err = checkEpoch()
-	}
-	if err != nil {
-		return nil, err
-	}
-	now := s.opts.Now().Unix()
-	if err = s.sweepExpired(ctx, tx, viewer.ID, device.ID, now); err != nil {
-		return nil, err
-	}
-	var count int
-	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND expires>?`, viewer.ID, device.ID, now).Scan(&count); err != nil {
-		return nil, err
-	}
-	if count+len(subjects) > s.opts.MaxPerDevice {
-		// Retire only this device's oldest dispensable authority, as planned
-		// before the transaction. The delete triggers retire headers and
-		// claims in the same transaction.
-		need := int64(count + len(subjects) - s.opts.MaxPerDevice)
-		removed, evictErr := s.evictPlanned(ctx, tx, viewer.ID, device.ID, now, plan, need)
-		if evictErr != nil {
-			return nil, evictErr
-		}
-		// A planned row that was claimed, or retired by another issue, since
-		// the read leaves a shortfall; rank in the transaction only then.
-		if removed < need {
-			more, evictErr := s.evictRanked(ctx, tx, viewer.ID, device.ID, now, protocol, generation, need-removed)
-			if evictErr != nil {
-				return nil, evictErr
-			}
-			removed += more
-		}
-		// Recount live authority after the bounded eviction.
-		if removed > 0 {
-			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND expires>?`, viewer.ID, device.ID, now).Scan(&count); err != nil {
-				return nil, err
-			}
-		}
-		if count+len(subjects) > s.opts.MaxPerDevice {
-			var earliest int64
-			if err = tx.QueryRowContext(ctx, `SELECT MIN(expires) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND expires>?`, viewer.ID, device.ID, now).Scan(&earliest); err != nil {
-				return nil, err
-			}
-			return nil, &frontend.ReceiptCapacityError{RetryAfter: time.Duration(max(1, earliest-now)) * time.Second}
-		}
-	}
-	tokens := make([]string, len(subjects))
 	hashes := make([]string, len(subjects))
-	expires := s.opts.Now().Add(s.opts.TTL).Unix()
+	pending := make(map[string]pendingReceipt, len(subjects))
 	millis, e := receiptExpiresMillis(expires)
 	if e != nil {
 		return nil, e
@@ -239,14 +207,12 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 
 	headers := make([]capability.Header, 0, len(hashes))
 	for _, hash := range hashes {
-		headers = append(headers, capability.Header{HeaderScope: capability.HeaderScope{Namespace: ReceiptCapabilityNamespace, ViewerID: viewer.ID, Surface: string(protocol), DeviceID: device.ID}, Digest: hash, ExpiresMillis: millis})
-	}
-	if err = s.bindHeaders(ctx, tx, headers); err != nil {
-		return nil, err
+		headers = append(headers, capability.Header{HeaderScope: capability.HeaderScope{Namespace: ReceiptCapabilityNamespace, ViewerID: viewerID, Surface: string(protocol), DeviceID: device.ID}, Digest: hash, ExpiresMillis: millis})
 	}
 	rows := make([][]any, 0, len(subjects))
 	for i, subject := range subjects {
-		rows = append(rows, []any{hashes[i], viewer.ID, device.ID, string(protocol), expires, subject.Kind, subject.ID, string(subject.Purpose), subject.Rank, snapshots[i], generation})
+		pending[hashes[i]] = pendingReceipt{expires: expires, kind: subject.Kind, id: subject.ID, purpose: string(subject.Purpose), rank: subject.Rank, snapshot: snapshots[i], generation: generation}
+		rows = append(rows, []any{hashes[i], viewerID, device.ID, string(protocol), expires, subject.Kind, subject.ID, string(subject.Purpose), subject.Rank, snapshots[i], generation})
 	}
 	b, err := json.Marshal(rows)
 	if err != nil {
@@ -265,21 +231,150 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 	if store.DialectOf(s.opts.DB) == store.Postgres {
 		source = "json_array_elements(CAST(? AS JSON))"
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO experience_receipts(hash,viewer_id,device_id,protocol,expires,kind,subject,purpose,rank,impression,generation) SELECT `+strings.Join(cols, ",")+` FROM `+source, string(b)); err != nil {
-		return nil, err
+	insert := `INSERT INTO experience_receipts(hash,viewer_id,device_id,protocol,expires,kind,subject,purpose,rank,impression,generation) SELECT ` + strings.Join(cols, ",") + ` FROM ` + source
+	publish := func(writeCtx context.Context, tx *sql.Tx, plan evictionPlan, queued bool) error {
+		return s.publishReceiptBatch(writeCtx, tx, viewerID, device.ID, protocol, epoch, generation, expires, headers, insert, string(b), plan, fence, queued)
 	}
-	if err = checkEpoch(); err != nil {
-		return nil, err
-	}
-	if fence != nil {
-		if err = fence(tx); err != nil {
+	if protocol == "vela" && store.DialectOf(s.opts.DB) == store.SQLite && store.HasBookkeeping(s.opts.DB) {
+		s.issueMu.Lock()
+		defer s.issueMu.Unlock()
+		queued, err := s.queueReceiptBatch(ctx, rowVisitScope{viewerID, device.ID, string(protocol)}, pending, publish)
+		if err != nil {
 			return nil, err
 		}
+		if queued {
+			return tokens, nil
+		}
+	}
+	// Ranking a full device's authority sorts up to MaxPerDevice rows; do it
+	// as a plain read so the write transaction only deletes by digest.
+	plan, err := s.planEviction(ctx, viewerID, device.ID, protocol, generation, len(subjects))
+	if err != nil {
+		return nil, err
+	}
+	// A shared receipt must be claimable immediately on another node. The
+	// local capacity-recovery path also needs an exact admission response.
+	var txOptions *sql.TxOptions
+	if store.DialectOf(s.opts.DB) == store.Postgres {
+		// The policy fence reads a fresh snapshot after taking its lock.
+		txOptions = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.opts.DB.BeginTx(ctx, txOptions)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err = publish(ctx, tx, plan, false); err != nil {
+		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.queueReceiptSweep(viewerID, device.ID, protocol)
 	return tokens, nil
+}
+
+func (s *Receipts) publishReceiptBatch(ctx context.Context, tx *sql.Tx, viewer int64, device string, protocol core.Protocol, epoch, generation, expires int64, headers []capability.Header, insert, payload string, plan evictionPlan, fence func(context.Context, *sql.Tx) error, queued bool) error {
+	var err error
+	if err = capability.LockHeaderScopeInTx(ctx, s.opts.DB, tx, capability.HeaderScope{Namespace: ReceiptCapabilityNamespace, ViewerID: viewer, Surface: string(protocol), DeviceID: device}); err != nil {
+		return err
+	}
+	if err = store.LockKey(ctx, store.DialectOf(s.opts.DB), tx, fmt.Sprintf("experience:receipts:%d:%s", viewer, device)); err != nil {
+		return err
+	}
+	// Reject a stale preflight before writing. On SQLite this establishes
+	// the snapshot that the first write must successfully upgrade.
+	checkEpoch := func() error {
+		var actual int64
+		if e := tx.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_generation WHERE id=1`).Scan(&actual); e != nil {
+			return e
+		}
+		if actual != epoch {
+			return viewerpolicy.ErrChanged
+		}
+		return nil
+	}
+	if err = checkEpoch(); err != nil {
+		if queued && errors.Is(err, viewerpolicy.ErrChanged) {
+			return nil
+		}
+		return err
+	}
+	now := s.opts.Now().Unix()
+	if expires <= now && queued {
+		return nil
+	}
+	if fence != nil && queued {
+		if err := fence(ctx, tx); err != nil {
+			if errors.Is(err, ErrRowViewStale) {
+				return nil
+			}
+			return err
+		}
+	}
+	if queued || !store.HasBookkeeping(s.opts.DB) {
+		if err = s.sweepExpired(ctx, tx, viewer, device, now); err != nil {
+			return err
+		}
+	}
+	var count int
+	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND expires>?`, viewer, device, now).Scan(&count); err != nil {
+		return err
+	}
+	if count+len(headers) > s.opts.MaxPerDevice {
+		// Retire only this device's oldest dispensable authority, as planned
+		// before the transaction. The delete triggers retire headers and
+		// claims in the same transaction.
+		need := int64(count + len(headers) - s.opts.MaxPerDevice)
+		removed, evictErr := s.evictPlanned(ctx, tx, viewer, device, now, plan, need)
+		if evictErr != nil {
+			return evictErr
+		}
+		// A planned row that was claimed, or retired by another issue, since
+		// the read leaves a shortfall; rank in the transaction only then.
+		if removed < need {
+			more, evictErr := s.evictRanked(ctx, tx, viewer, device, now, protocol, generation, need-removed)
+			if evictErr != nil {
+				return evictErr
+			}
+			removed += more
+		}
+		// Recount live authority after the bounded eviction.
+		if removed > 0 {
+			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND expires>?`, viewer, device, now).Scan(&count); err != nil {
+				return err
+			}
+		}
+		if count+len(headers) > s.opts.MaxPerDevice {
+			var earliest int64
+			if err = tx.QueryRowContext(ctx, `SELECT MIN(expires) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND expires>?`, viewer, device, now).Scan(&earliest); err != nil {
+				return err
+			}
+			return &frontend.ReceiptCapacityError{RetryAfter: time.Duration(max(1, earliest-now)) * time.Second}
+		}
+	}
+	if err = s.bindHeaders(ctx, tx, headers); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, insert, payload); err != nil {
+		return err
+	}
+	if fence != nil && !queued {
+		if err = fence(ctx, tx); err != nil {
+			return err
+		}
+	}
+	// Only authority publication needs a commit fence. Keep it after all
+	// receipt and row-view work so policy writers can progress during it.
+	if store.DialectOf(s.opts.DB) == store.Postgres {
+		err = viewerpolicy.Fence(ctx, s.opts.DB, tx, epoch)
+	} else {
+		err = checkEpoch()
+	}
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 // evictionPlan is a device's oldest dispensable live authority, read outside
@@ -386,13 +481,43 @@ func (s *Receipts) receiptsLive(ctx context.Context, viewer int64, device string
 	if len(tokens) > s.opts.MaxPerDevice {
 		return false, nil
 	}
-	hashes := make([]string, len(tokens))
-	for n, token := range tokens {
+	hashes := make([]string, 0, len(tokens))
+	verified := 0
+	scope := rowVisitScope{viewer, device, string(protocol)}
+	var batches []*pendingReceiptBatch
+	for _, value := range store.PendingBookkeepingValues(s.opts.DB, receiptBookkeepingKind) {
+		batch := value.(*pendingReceiptBatch)
+		if batch.scope == scope && batch.expires > s.opts.Now().Unix() {
+			batches = append(batches, batch)
+		}
+	}
+	for _, token := range tokens {
+		if strings.HasPrefix(token, velaReceiptPrefix) {
+			if _, _, ok := s.openReceipt(token, receiptBinding(viewer, device, protocol)); !ok {
+				return false, nil
+			}
+			verified++
+			continue
+		}
 		hash, ok := s.codec.Hash(token)
 		if !ok {
 			return false, nil
 		}
-		hashes[n] = hash
+		queued := false
+		for _, batch := range batches {
+			if _, ok := batch.receipts[hash]; ok {
+				queued = true
+				break
+			}
+		}
+		if queued {
+			verified++
+		} else {
+			hashes = append(hashes, hash)
+		}
+	}
+	if len(hashes) == 0 {
+		return true, nil
 	}
 	b, err := json.Marshal(hashes)
 	if err != nil {
@@ -404,5 +529,28 @@ func (s *Receipts) receiptsLive(ctx context.Context, viewer int64, device string
 	}
 	var count int
 	err = s.opts.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_receipts WHERE viewer_id=? AND device_id=? AND protocol=? AND expires>? AND hash IN (`+source+`)`, viewer, device, string(protocol), s.opts.Now().Unix(), string(b)).Scan(&count)
-	return count == len(tokens), err
+	return count+verified == len(tokens), err
+}
+
+// entryImpression is the snapshot a card's receipt carries: its row's
+// context and that one entry at its place in the row. Only the row's own
+// receipt holds every entry. Redeeming a card checks and records just that
+// card (RowInteractionPolicy.Allowed, RecordNeutralEntryImpression), and
+// sealing the whole row into each of its cards made a page's receipts grow
+// with the square of its row length. The caller has matched subject to imp.
+func entryImpression(subject ReceiptSubject, imp *core.NeutralImpression) core.NeutralImpression {
+	out := *imp
+	out.Entries, out.Items, out.EntryOffset = nil, nil, 0
+	for n, entry := range imp.Entries {
+		if entry.Kind != subject.Kind || subject.ID != imp.RowID+"/"+entry.Kind+"/"+entry.ID {
+			continue
+		}
+		out.Entries = []core.NeutralEntryRef{entry}
+		out.EntryOffset = imp.EntryOffset + n
+		if key, err := core.ParseRatingKey(entry.ID); err == nil && slices.Contains(imp.Items, key) {
+			out.Items = []core.RatingKey{key}
+		}
+		break
+	}
+	return out
 }

@@ -95,29 +95,30 @@ func TestSharedWholeFilesAcrossNodesAndRestart(t *testing.T) {
 }
 
 func TestSharedReservationsAndStagedAccounting(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
 	a, b := sharedFileStore(t, dir, 25), sharedFileStore(t, dir, 25)
-	pa, err := a.Namespace("games", Quota{}).OpenPartial(context.Background(), "game")
+	pa, err := a.Namespace("games", Quota{}).OpenPartial(ctx, "game")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pa.Close()
-	if err := pa.Reserve(20); err != nil {
+	if err := pa.Reserve(ctx, 20); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pa.Write([]byte("seven!!")); err != nil {
+	if _, err := pa.Writer(ctx).Write([]byte("seven!!")); err != nil {
 		t.Fatal(err)
 	}
-	pb, err := b.Namespace("other", Quota{}).OpenPartial(context.Background(), "another")
+	pb, err := b.Namespace("other", Quota{}).OpenPartial(ctx, "another")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pb.Close()
-	if err := pb.Reserve(6); !errors.Is(err, ErrQuotaFull) {
+	if err := pb.Reserve(ctx, 6); !errors.Is(err, ErrQuotaFull) {
 		t.Fatalf("oversubscription = %v", err)
 	}
 	// A waiting writer on node B must not hide node A's outstanding capacity.
-	waitCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, time.Second)
 	wait := make(chan error, 1)
 	go func() {
 		p, err := b.Namespace("games", Quota{}).OpenPartial(waitCtx, "game")
@@ -134,7 +135,7 @@ func TestSharedReservationsAndStagedAccounting(t *testing.T) {
 	if err := <-wait; !errors.Is(err, context.Canceled) {
 		t.Fatalf("unexpected wait %v", err)
 	}
-	if err := pb.Reserve(5); err != nil {
+	if err := pb.Reserve(ctx, 5); err != nil {
 		t.Fatal(err)
 	}
 	pa.Close()
@@ -152,17 +153,18 @@ func TestSharedReservationsAndStagedAccounting(t *testing.T) {
 }
 
 func TestFilePoolQuotaInheritanceAndDigest(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
 	a := sharedFileStore(t, dir, 128<<30)
 	ns := a.Namespace("games", Quota{})
 	if ns.Quota().MaxBytes != 0 {
 		t.Fatal("library should inherit media budget")
 	}
-	p, err := ns.OpenPartial(context.Background(), "large.iso")
+	p, err := ns.OpenPartial(ctx, "large.iso")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Reserve(32 << 30); err != nil {
+	if err := p.Reserve(ctx, 32<<30); err != nil {
 		t.Fatalf("large disc admission: %v", err)
 	}
 	p.Close()
@@ -175,13 +177,13 @@ func TestFilePoolQuotaInheritanceAndDigest(t *testing.T) {
 	if ns.Quota().MaxBytes != 8 {
 		t.Fatal("owner quota lost after bind")
 	}
-	if _, err := ns.Put(context.Background(), "bad", bytes.NewReader(make([]byte, 9)), 9); !errors.Is(err, ErrTooLarge) {
+	if _, err := ns.Put(ctx, "bad", bytes.NewReader(make([]byte, 9)), 9); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("limit ignored: %v", err)
 	}
 	if err := ns.SetOwnerQuota(Quota{}); err != nil || ns.Quota().MaxBytes != 64 {
 		t.Fatalf("failed to restore manifest quota: %v", err)
 	}
-	if _, err := ns.PutWithExpectedSHA256(context.Background(), "bad", strings.NewReader("no"), 2, strings.Repeat("0", 64), ""); err == nil {
+	if _, err := ns.PutWithExpectedSHA256(ctx, "bad", strings.NewReader("no"), 2, strings.Repeat("0", 64), ""); err == nil {
 		t.Fatal("accepted bad checksum")
 	}
 	if u, r, err := a.FileUsage(); u != 0 || r != 0 || err != nil {
@@ -190,9 +192,10 @@ func TestFilePoolQuotaInheritanceAndDigest(t *testing.T) {
 }
 
 func TestSharedIdleAdmissionUsesCompactCounter(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
 	a := sharedFileStore(t, dir, 1000)
-	if _, err := a.Namespace("games", Quota{}).Put(context.Background(), "disc", strings.NewReader("abc"), 3); err != nil {
+	if _, err := a.Namespace("games", Quota{}).Put(ctx, "disc", strings.NewReader("abc"), 3); err != nil {
 		t.Fatal(err)
 	}
 	b := sharedFileStore(t, dir, 1000)
@@ -232,7 +235,7 @@ func TestSharedIdleAdmissionUsesCompactCounter(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, ".idle-usage")); err != nil {
 		t.Fatalf(".idle-usage removed by read-only LookupKey/Quota: %v", err)
 	}
-	if err := b.WithAllocation(func(a, r int64, _ segcache.FileCandidates) error {
+	if err := b.WithAllocation(ctx, func(a, r int64, _ segcache.FileCandidates) error {
 		if a != 3 || r != 0 {
 			t.Fatalf("counter = %d+%d", a, r)
 		}
@@ -244,20 +247,21 @@ func TestSharedIdleAdmissionUsesCompactCounter(t *testing.T) {
 
 func TestLeaseReleasedOnProcessExit(t *testing.T) {
 	if dir := os.Getenv("ETHER_TEST_CRASH_CACHE"); dir != "" {
+		ctx := context.Background()
 		c := sharedFileStore(t, dir, 100)
 		open, err := c.Namespace("games", Quota{}).OpenByKey("leased-disc")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer open.Close()
-		p, err := c.Namespace("games", Quota{}).OpenPartial(context.Background(), "download")
+		p, err := c.Namespace("games", Quota{}).OpenPartial(ctx, "download")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := p.Reserve(90); err != nil {
+		if err := p.Reserve(ctx, 90); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.Write([]byte("data")); err != nil {
+		if _, err := p.Writer(ctx).Write([]byte("data")); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.Sync(); err != nil {
@@ -329,13 +333,14 @@ func TestLeaseReleasedOnProcessExit(t *testing.T) {
 }
 
 func BenchmarkSharedIdleAdmission(b *testing.B) {
+	ctx := context.Background()
 	c, err := Open(b.TempDir(), Options{Shared: true, SweepPeriod: -1})
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer c.Close()
 	for i := 0; i < 100; i++ {
-		_, err = c.Namespace("games", Quota{}).Put(context.Background(), strconv.Itoa(i), strings.NewReader(strconv.Itoa(i)), -1)
+		_, err = c.Namespace("games", Quota{}).Put(ctx, strconv.Itoa(i), strings.NewReader(strconv.Itoa(i)), -1)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -343,16 +348,17 @@ func BenchmarkSharedIdleAdmission(b *testing.B) {
 	c.FileUsage()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := c.WithAllocation(func(int64, int64, segcache.FileCandidates) error { return nil }); err != nil {
+		if err := c.WithAllocation(ctx, func(int64, int64, segcache.FileCandidates) error { return nil }); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func TestSharedPositionedTransferChargesHolesToDiskFloor(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
 	a, b := sharedFileStore(t, dir, 100), sharedFileStore(t, dir, 100)
-	p, err := a.Namespace("games", Quota{}).OpenPartial(context.Background(), "disc")
+	p, err := a.Namespace("games", Quota{}).OpenPartial(ctx, "disc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,10 +366,10 @@ func TestSharedPositionedTransferChargesHolesToDiskFloor(t *testing.T) {
 	if err := p.Reset(PartialMeta{ContentLength: 100, RangeProgress: make([]int64, 2)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Reserve(100); err != nil {
+	if err := p.Reserve(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.WriteRange(1, []byte("end")); err != nil {
+	if _, err := p.WriteRange(ctx, 1, []byte("end")); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Sync(); err != nil {
@@ -381,6 +387,7 @@ func TestSharedPositionedTransferChargesHolesToDiskFloor(t *testing.T) {
 }
 
 func TestSharedVolumeGuardRejectsMissingMount(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "nas", "plugin-media")
 	gone := errors.New("volume disconnected")
@@ -404,12 +411,12 @@ func TestSharedVolumeGuardRejectsMissingMount(t *testing.T) {
 	}
 	defer c.Close()
 	ns := c.Namespace("games", Quota{})
-	p, err := ns.OpenPartial(context.Background(), "disc")
+	p, err := ns.OpenPartial(ctx, "disc")
 	if err != nil {
 		t.Fatal(err)
 	}
 	online = false
-	if err := p.Reserve(20); !errors.Is(err, gone) {
+	if err := p.Reserve(ctx, 20); !errors.Is(err, gone) {
 		t.Fatalf("reserve %v", err)
 	}
 	if _, r, err := c.FileUsage(); !errors.Is(err, gone) || r != 0 {
@@ -491,5 +498,458 @@ func TestSharedLookupKeepsUnsavedLocalIndex(t *testing.T) {
 	nsA.mu.Unlock()
 	if !kept || !dirty {
 		t.Fatalf("unsaved local index entry dropped (kept=%v dirty=%v)", kept, dirty)
+	}
+}
+
+func TestSharedAllocationLockReopensAfterNilOrStaleFD(t *testing.T) {
+	dir := t.TempDir()
+	c := sharedFileStore(t, dir, 1<<20)
+	ns := c.Namespace("games", Quota{})
+
+	// Simulate an unlockFile failure having closed and cleared c.allocationFile.
+	c.poolMu.Lock()
+	if c.allocationFile == nil {
+		c.poolMu.Unlock()
+		t.Fatal("expected initial allocationFile")
+	}
+	_ = c.allocationFile.Close()
+	c.allocationFile = nil
+	c.poolMu.Unlock()
+
+	if _, err := ns.Put(context.Background(), "disc", strings.NewReader("data"), 4); err != nil {
+		t.Fatalf("Put after nil allocationFile: %v", err)
+	}
+
+	// Simulate a stale/broken fd after a shared mount reconnect without niling allocationFile.
+	c.poolMu.Lock()
+	if c.allocationFile == nil {
+		c.poolMu.Unlock()
+		t.Fatal("expected reopened allocationFile")
+	}
+	_ = c.allocationFile.Close()
+	c.poolMu.Unlock()
+
+	if u, r, err := c.FileUsage(); err != nil || u != 4 || r != 0 {
+		t.Fatalf("FileUsage after stale allocationFile = (%d, %d, %v), want (4, 0, nil)", u, r, err)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := c.lockPool(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("lockPool after Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestOpenMapsPendingAndExclusiveEvictionLeaseToNotFound(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	a, b := sharedFileStore(t, dir, 1<<20), sharedFileStore(t, dir, 1<<20)
+	a.BindPluginLibrary("plugin", "games")
+	b.BindPluginLibrary("plugin", "games")
+	_, openA, _ := a.HostBackends(nil)
+	_, openB, _ := b.HostBackends(nil)
+
+	nsA := a.Namespace("games", Quota{})
+	nsB := b.Namespace("games", Quota{})
+	ref, err := nsA.Put(ctx, "disc.iso", strings.NewReader("payload"), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, _ := ref.Hash()
+
+	// Local pending eviction must surface as a cache miss rather than ErrFileInUse.
+	nsA.mu.Lock()
+	if nsA.pendingBlobs == nil {
+		nsA.pendingBlobs = make(map[string]bool)
+	}
+	nsA.pendingBlobs[hash] = true
+	nsA.mu.Unlock()
+
+	if _, ok := nsA.LookupKey("disc.iso"); ok {
+		t.Fatal("LookupKey succeeded while blob was pending unlink")
+	}
+	if _, err := nsA.Open(ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Open during pending unlink = %v, want ErrNotFound", err)
+	}
+	if _, err := openA(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cacheOpen during pending unlink = %v, want ErrNotFound", err)
+	}
+	if _, err := a.OpenPluginBlobForStat(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("OpenPluginBlobForStat during pending unlink = %v, want ErrNotFound", err)
+	}
+
+	nsA.mu.Lock()
+	delete(nsA.pendingBlobs, hash)
+	nsA.mu.Unlock()
+
+	// Remote exclusive eviction lease must surface as ErrNotFound before opening the body.
+	evictLease, err := nsA.lease("read", hash, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nsB.Open(ref); !errors.Is(err, ErrNotFound) {
+		evictLease.Close()
+		t.Fatalf("Open against exclusive eviction lease = %v, want ErrNotFound", err)
+	}
+	if _, err := openB(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		evictLease.Close()
+		t.Fatalf("cacheOpen against exclusive eviction lease = %v, want ErrNotFound", err)
+	}
+	if _, err := b.OpenPluginBlobForStat(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		evictLease.Close()
+		t.Fatalf("OpenPluginBlobForStat against exclusive eviction lease = %v, want ErrNotFound", err)
+	}
+	evictLease.Close()
+	_ = os.Remove(nsA.leasePath("read", hash))
+
+	// A missing body on disk must release the tentative read lease before dropping the stale entry.
+	if err := os.Remove(nsB.blobPath(hash)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nsB.Open(ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Open missing file = %v, want ErrNotFound", err)
+	}
+	if u, _, err := b.FileUsage(); err != nil || u != 0 {
+		t.Fatalf("FileUsage after healing missing file = (%d, %v), want (0, nil)", u, err)
+	}
+	if _, err := os.Stat(nsB.leasePath("read", hash)); !os.IsNotExist(err) {
+		t.Fatalf("stale read lease survived failed Open: %v", err)
+	}
+}
+
+func TestEvictionPassesStopOnZeroProgressAndHonorContext(t *testing.T) {
+	ctx := context.Background()
+	calls := 0
+	var c *Cache
+	var ns *Namespace
+	var victimHash string
+
+	c, err := Open(t.TempDir(), Options{
+		Unified:      true,
+		SweepPeriod:  -1,
+		PoolCapacity: func() int64 { return 100 },
+		MakeFileRoom: func(accounted, _, additional int64, candidates segcache.FileCandidates) error {
+			if accounted+additional <= 100 {
+				return nil
+			}
+			calls++
+			list, err := candidates()
+			if err != nil {
+				return err
+			}
+			for _, cand := range list {
+				if _, err := cand.Evict(); err != nil {
+					return err
+				}
+			}
+			if victimHash != "" {
+				ns.mu.Lock()
+				ns.dropEntryLocked(victimHash)
+				ns.mu.Unlock()
+			}
+			return segcache.ErrFileUnlinkPending
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ns = c.Namespace("games", Quota{})
+	ref, err := ns.Put(ctx, "victim", strings.NewReader("0123456789"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimHash, _ = ref.Hash()
+	calls = 0
+
+	if err := c.WithAllocation(ctx, func(accounted int64, unwritten int64, candidates segcache.FileCandidates) error {
+		return c.options.MakeFileRoom(accounted, unwritten, 95, candidates)
+	}); !errors.Is(err, segcache.ErrPoolFull) {
+		t.Fatalf("WithAllocation zero-progress = %v, want ErrPoolFull", err)
+	}
+	if calls != 1 {
+		t.Fatalf("WithAllocation MakeFileRoom calls = %d, want 1", calls)
+	}
+
+	ref2, err := ns.Put(ctx, "victim2", strings.NewReader("9876543210"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimHash, _ = ref2.Hash()
+	calls = 0
+
+	p, err := ns.OpenPartial(ctx, "next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Reserve(ctx, 95); !errors.Is(err, ErrQuotaFull) {
+		t.Fatalf("Reserve zero-progress = %v, want ErrQuotaFull", err)
+	}
+	if calls != 1 {
+		t.Fatalf("Reserve MakeFileRoom calls = %d, want 1", calls)
+	}
+
+	// A sole selected partial whose os.Remove fails must be recorded in pass.skip
+	// and skipped so the next eligible candidate is evicted instead of returning ErrQuotaFull.
+	clock := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	seg, err := segcache.Open(t.TempDir(), 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+	skipCache, err := Open(t.TempDir(), Options{
+		Now:          func() time.Time { return clock },
+		Unified:      true,
+		SweepPeriod:  -1,
+		PoolCapacity: seg.MediaFileCapacity,
+		MakeFileRoom: seg.MakeFileRoom,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer skipCache.Close()
+	skipNS := skipCache.Namespace("games", Quota{})
+
+	stuck, err := skipNS.OpenPartial(ctx, "stuck")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stuck.Reset(PartialMeta{ETag: `"s1"`, ContentLength: 60}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stuck.Writer(ctx).Write(bytes.Repeat([]byte("s"), 40)); err != nil {
+		t.Fatal(err)
+	}
+	stuckID := stuck.id
+	if err := stuck.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	clock = clock.Add(time.Minute)
+	if _, err := skipNS.Put(ctx, "evictable", bytes.NewReader(bytes.Repeat([]byte("e"), 40)), 40); err != nil {
+		t.Fatal(err)
+	}
+
+	stuckData := skipNS.partialDataPath(stuckID)
+	if err := os.Remove(stuckData); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stuckData, "pin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	incoming, err := skipNS.OpenPartial(ctx, "incoming")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer incoming.Close()
+	if err := incoming.Reserve(ctx, 50); err != nil {
+		t.Fatalf("Reserve after skipping undeletable partial = %v, want nil", err)
+	}
+	if _, ok := skipNS.LookupKey("evictable"); ok {
+		t.Fatal("next candidate was not evicted after skipping undeletable partial")
+	}
+	if err := incoming.Reserve(ctx, 70); !errors.Is(err, ErrQuotaFull) {
+		t.Fatalf("Reserve with only undeletable partial remaining = %v, want ErrQuotaFull", err)
+	}
+
+	// Verify OpenPartial does not retain its caller context, while per-operation
+	// contexts bound WithAllocation, Reserve, Writer, and WriteRange.
+	sharedDir := t.TempDir()
+	sc := sharedFileStore(t, sharedDir, 100)
+	sns := sc.Namespace("games", Quota{})
+	openCtx, cancelOpen := context.WithCancel(ctx)
+	pSeq, err := sns.OpenPartial(openCtx, "stream-seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pSeq.Close()
+	pRange, err := sns.OpenPartial(openCtx, "stream-range")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pRange.Close()
+	if err := pRange.Reset(PartialMeta{ContentLength: 20, RangeProgress: make([]int64, 2)}); err != nil {
+		t.Fatal(err)
+	}
+	cancelOpen()
+
+	if _, err := pSeq.Writer(ctx).Write([]byte("ok")); err != nil {
+		t.Fatalf("Writer after openCtx cancel = %v, want nil", err)
+	}
+	if _, err := pRange.WriteRange(ctx, 0, []byte("ok")); err != nil {
+		t.Fatalf("WriteRange after openCtx cancel = %v, want nil", err)
+	}
+
+	lockFile, err := os.OpenFile(filepath.Join(sharedDir, ".allocation.lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockFile.Close()
+	if ok, err := tryFileLock(lockFile, true); err != nil || !ok {
+		t.Fatalf("tryFileLock = (%v, %v)", ok, err)
+	}
+	canceledCtx, cancelOp := context.WithCancel(ctx)
+	cancelOp()
+
+	if err := sc.WithAllocation(canceledCtx, func(int64, int64, segcache.FileCandidates) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WithAllocation(canceled) = %v, want context.Canceled", err)
+	}
+	if err := pSeq.Reserve(canceledCtx, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Reserve(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := pSeq.Writer(canceledCtx).Write([]byte("more")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Writer/ensureSpace(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := pRange.WriteRange(canceledCtx, 1, []byte("end")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteRange/ensureSpace(canceled) = %v, want context.Canceled", err)
+	}
+	lockFile.Close()
+}
+
+func TestPrepareFileRoomRunsOutsidePoolLockAcrossEvictionPasses(t *testing.T) {
+	ctx := context.Background()
+	var c *Cache
+	prepareCalls := 0
+	admitCalls := 0
+	chargedAdmits := 0
+
+	var err error
+	c, err = Open(t.TempDir(), Options{
+		Unified:      true,
+		SweepPeriod:  -1,
+		PoolCapacity: func() int64 { return 100 },
+		PrepareFileRoom: func(incoming int64) (segcache.PreparedFileRoom, error) {
+			if !c.poolMu.TryLock() {
+				t.Fatal("PrepareFileRoom ran while poolMu was held")
+			}
+			c.poolMu.Unlock()
+			prepareCalls++
+			sampleID := prepareCalls
+			seenPasses := 0
+			return func(staging bool, accounted, _, additional int64, candidates segcache.FileCandidates) error {
+				admitCalls++
+				seenPasses++
+				if sampleID != prepareCalls {
+					t.Fatalf("PreparedFileRoom sample replaced mid-admission: sample=%d current=%d", sampleID, prepareCalls)
+				}
+				// Match segcache.makeRoom: a staging admission is not charged
+				// against the file cap (only the disk floor, unbounded here).
+				// The cap is charged once, at commit, with staging=false.
+				if staging {
+					return nil
+				}
+				chargedAdmits++
+				if accounted+additional <= 100 {
+					return nil
+				}
+				list, err := candidates()
+				if err != nil {
+					return err
+				}
+				for _, cand := range list {
+					if !cand.Deferred {
+						t.Fatal("expected deferred candidate from eviction pass")
+					}
+					reclaimed, err := cand.Evict()
+					if err != nil {
+						return err
+					}
+					if reclaimed > 0 {
+						return segcache.ErrFileUnlinkPending
+					}
+				}
+				return segcache.ErrPoolFull
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ns := c.Namespace("games", Quota{})
+	if _, err := ns.Put(ctx, "old", bytes.NewReader(bytes.Repeat([]byte("a"), 60)), 60); err != nil {
+		t.Fatal(err)
+	}
+	prepareCalls, admitCalls, chargedAdmits = 0, 0, 0
+
+	// Put(size=-1) reserves nothing up front, but its first Write reserves the
+	// staged bytes (one staging prepare+admit, not charged against the cap).
+	// Commit then takes one more room measurement outside poolMu and reuses
+	// that single sample across both charged passes, around the deferred unlink.
+	if _, err := ns.Put(ctx, "replacement", bytes.NewReader(bytes.Repeat([]byte("b"), 60)), -1); err != nil {
+		t.Fatalf("Put replacement: %v", err)
+	}
+	if prepareCalls != 2 || admitCalls != 3 || chargedAdmits != 2 {
+		t.Fatalf("Put passes = (%d prepare, %d admit, %d charged), want (2, 3, 2)", prepareCalls, admitCalls, chargedAdmits)
+	}
+	if _, ok := ns.LookupKey("old"); ok {
+		t.Fatal("old file survived eviction")
+	}
+
+	prepareCalls, admitCalls, chargedAdmits = 0, 0, 0
+	p, err := ns.OpenPartial(ctx, "partial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Reserve(ctx, 60); err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	if prepareCalls != 1 || admitCalls != 2 || chargedAdmits != 2 {
+		t.Fatalf("Reserve passes = (%d prepare, %d admit, %d charged), want (1, 2, 2)", prepareCalls, admitCalls, chargedAdmits)
+	}
+}
+
+// The segment cache's admissible room counts whole files and a growing
+// partial's reservation as soon as they are admitted.
+func TestMediaCacheRoomCountsFileReservations(t *testing.T) {
+	ctx := context.Background()
+	seg, err := segcache.Open(t.TempDir(), 1000, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+	if err := seg.Account(ctx); err != nil {
+		t.Fatal(err)
+	}
+	files, err := Open(t.TempDir(), Options{
+		Unified:         true,
+		SweepPeriod:     -1,
+		PoolCapacity:    seg.MediaFileCapacity,
+		PrepareFileRoom: seg.PrepareFileRoom,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+	seg.SetFilePool(files)
+	ns := files.Namespace("games", Quota{})
+	if _, err := ns.Put(ctx, "whole", bytes.NewReader(bytes.Repeat([]byte("w"), 200)), 200); err != nil {
+		t.Fatal(err)
+	}
+	if got := seg.AdmissibleRoom(); got != 749 {
+		t.Fatalf("room with a 200-byte file: %d, want 749", got)
+	}
+	p, err := ns.OpenPartial(ctx, "growing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Reserve(ctx, 400); err != nil {
+		t.Fatal(err)
+	}
+	if got := seg.AdmissibleRoom(); got != 349 {
+		t.Fatalf("room with 400 bytes reserved: %d, want 349", got)
+	}
+	if err := p.Reserve(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	if got := seg.AdmissibleRoom(); got != 249 {
+		t.Fatalf("room after the reservation grew to 500: %d, want 249", got)
 	}
 }

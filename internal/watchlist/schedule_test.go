@@ -10,9 +10,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// runPasses runs Run until stop and counts its passes (Users calls).
+// runPasses runs Run, with watchlist sync on, until stop and counts its
+// passes (Users calls).
 func runPasses(t *testing.T, s *Service, passes *atomic.Int32) func() {
 	t.Helper()
+	if err := s.SaveSettings(context.Background(), Settings{Enabled: true, CheckHours: 6}); err != nil {
+		t.Fatal(err)
+	}
 	s.o.Users = func(context.Context) ([]core.User, error) {
 		passes.Add(1)
 		return nil, nil

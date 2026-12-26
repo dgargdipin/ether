@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -104,6 +105,47 @@ func TestNavigationRoutesDelegateToExperience(t *testing.T) {
 		inst.Handler().ServeHTTP(w, r)
 		if w.Code != tc.status || query.AdjacentTo != tc.adjacent || query.StartAt != tc.start || query.Recursive != tc.recursive {
 			t.Fatalf("%s: %d %+v", tc.path, w.Code, query)
+		}
+	}
+}
+
+func TestEpisodeListPendingScope(t *testing.T) {
+	show := core.ShowKey(701)
+	episode := core.EpisodeKey(show.TMDB(), 1, 1)
+	exp := frontendtest.Experience{
+		ChildrenFunc: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, key frontend.RatingKey, q frontend.ItemQuery) (frontend.Page, error) {
+			if key != show {
+				t.Fatalf("episode query addressed %v", key)
+			}
+			showWide := q.Season == nil && !q.FilterByProviderIDs
+			if got := core.ReportPendingEpisodeList(ctx, key); got != showWide {
+				t.Fatalf("pending reporter attached = %t, want %t", got, showWide)
+			}
+			return frontend.Page{}, nil
+		},
+	}
+	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+		return &frontend.Viewer{ID: 1}, nil
+	}}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(t.Context(), frontend.Host{Identity: identity, Experience: exp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/Shows/" + ids.RatingKeyGUID(show) + "/Episodes"
+	for _, tc := range []struct {
+		query   string
+		noStore bool
+	}{
+		{"", true},
+		{"?Season=1&StartItemId=" + ids.RatingKeyGUID(episode), false},
+		{"?AnyProviderIdEquals=Tmdb.701", false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, path+tc.query, nil)
+		r.Header.Set("X-Emby-Token", "grant")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK || (w.Header().Get("Cache-Control") == "no-store") != tc.noStore {
+			t.Fatalf("%s: status=%d cache-control=%q body=%s", tc.query, w.Code, w.Header().Get("Cache-Control"), w.Body)
 		}
 	}
 }

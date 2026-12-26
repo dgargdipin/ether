@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"path"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,6 +34,9 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 	}
 	if rec == nil || rec.NZB == nil {
 		return nil, ErrNoPlayableFile
+	}
+	if rec.NZB.HasExecutablePayload() {
+		return nil, core.ErrNotMediaFile
 	}
 	doc := *rec.NZB
 	if rec.Password != "" {
@@ -78,12 +82,14 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 		if err != nil {
 			return nil, err
 		}
-		if excluded := view.doc.MetaValue(nzb.MetaRuntimeExcluded); excluded != "" {
-			rel.doc.Meta = maps.Clone(rel.doc.Meta)
-			if rel.doc.Meta == nil {
-				rel.doc.Meta = make(map[string][]string)
+		rel.doc.Meta = maps.Clone(rel.doc.Meta)
+		for _, typ := range []string{nzb.MetaRuntimeExcluded, nzb.MetaNonVideo} {
+			if value := view.doc.MetaValue(typ); value != "" {
+				if rel.doc.Meta == nil {
+					rel.doc.Meta = make(map[string][]string)
+				}
+				rel.doc.Meta[typ] = []string{value}
 			}
-			rel.doc.Meta[nzb.MetaRuntimeExcluded] = []string{excluded}
 		}
 		err = rel.useTargetSlots(view)
 		e.release(view)
@@ -129,6 +135,7 @@ func (r *release) useTargetSlots(view *release) error {
 			}
 		}
 		selected[pf] = true
+		pf.file.RepairOnly = f.RepairOnly
 		if pf.file.Obfuscated && !f.Obfuscated && f.Info.Kind != nzb.KindUnknown {
 			pf.file.Name, pf.file.Info, pf.file.Obfuscated = f.Name, f.Info, false
 			r.archives.Store(nil)
@@ -137,7 +144,9 @@ func (r *release) useTargetSlots(view *release) error {
 		pf.segBase = v.segBase
 		base = v.segBase + f.SegmentCount() + 1
 	}
-	if _, ok := r.doc.EpisodeHint(); ok {
+	_, episode := r.doc.EpisodeHint()
+	hint, _ := r.doc.NonVideoHint()
+	if episode || hint.ExplicitFile {
 		r.targetFiles = selected
 	}
 	base = max(base, initialSegmentBase(r.doc))
@@ -179,6 +188,9 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		infos := append([]volInfo(nil), q.info...)
 		flags := append([]bool(nil), q.verified...)
 		q.mu.Unlock()
+		if snapshot == nil {
+			return nil
+		}
 		for i, pf := range q.vols {
 			if seen[pf.idx] {
 				continue
@@ -202,7 +214,11 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		m := vault.Member{Name: name, Size: q.size, Stored: true}
 		var prefix [256]byte
 		want := int(min(q.size, int64(len(prefix))))
-		if n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo); err == nil && n == want {
+		n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo)
+		if err != nil {
+			return nil
+		}
+		if n == want {
 			m.PrefixHash = fmt.Sprintf("%x", sha256.Sum256(prefix[:n]))
 		}
 		_, episodes := releaseparse.ParseEpisodeMember(name)
@@ -339,6 +355,11 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	p.member = m.Name
 	p.lay = lay
 	p.restored = true
+	if kind == kindRAR && slices.Contains(verified, false) {
+		p.uniformRAR = true
+		p.rarTail = len(verified)
+		p.extendRARAnchors()
+	}
 	first := m.Extents[0]
 	pf := b.rel.files[first.File]
 	seg, err := b.e.segment(ctx, b.rel, pf, 0, b.prio, b.fo)

@@ -184,12 +184,13 @@ func (a *App) flowsAdminDeps() *admin.FlowsDeps {
 		logger = a.log.With("component", "flows-api")
 	}
 	d := &admin.FlowsDeps{
-		Store:    a.flowsRT.store,
-		Runtime:  a.flowsRT.engine,
-		Events:   a.eventRegistry,
-		Actions:  a.flowsRT.actions,
-		Triggers: a.flowsRT.triggers,
-		Logger:   logger,
+		Store:     a.flowsRT.store,
+		Runtime:   a.flowsRT.engine,
+		ExportDir: a.flowExportsDir(),
+		Events:    a.eventRegistry,
+		Actions:   a.flowsRT.actions,
+		Triggers:  a.flowsRT.triggers,
+		Logger:    logger,
 	}
 	if a.cfg != nil {
 		d.TrustedProxyCIDRs = a.cfg.TrustedProxyCIDRs

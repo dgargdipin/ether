@@ -7,6 +7,7 @@ package libraryfilter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -22,7 +23,7 @@ import (
 )
 
 type condition struct {
-	predicateMatch func(*core.Title) bool
+	predicateMatch func(context.Context, *core.Title) bool
 	libraryID      core.LibraryID
 
 	children      []condition
@@ -51,10 +52,13 @@ type Filter struct {
 	pluginCatalogueSQL     string
 	pluginCatalogueArgs    []any
 	pluginCataloguePreview bool
+	pluginDiscoverySQL     string
 	dialect                store.Dialect
+	probe                  bool
 	rules                  []rule
-	movieFallback          string // show or hide
-	showFallback           string // show or hide
+	seasonRules            []seasonRule // core.RuleMediaSeason groups, evaluated on child rows
+	movieFallback          string       // show or hide
+	showFallback           string       // show or hide
 }
 
 // ForDialect returns a shallow copy of f that emits SQL for d (PostgreSQL uses
@@ -65,6 +69,18 @@ func (f *Filter) ForDialect(d store.Dialect) *Filter {
 	}
 	out := *f
 	out.dialect = d
+	return &out
+}
+
+// ForProbe returns a shallow copy of f that emits correlated EXISTS facet
+// predicates with LIMIT 1 OFFSET 0 so PostgreSQL probes each candidate key by
+// primary key instead of building hashed SubPlans over full facet tables.
+func (f *Filter) ForProbe() *Filter {
+	if f == nil || f.probe {
+		return f
+	}
+	out := *f
+	out.probe = true
 	return &out
 }
 
@@ -101,6 +117,14 @@ func compilePolicy(specs []core.LibraryExclusion, fallback string, browse Browse
 		}
 		if action != "show" && action != "hide" {
 			return nil, fmt.Errorf("group %d: action must be show or hide", i+1)
+		}
+		if s.MediaType == core.RuleMediaSeason {
+			sg, err := compileSeasonGroup(i, s, action, plugin)
+			if err != nil {
+				return nil, err
+			}
+			f.seasonRules = append(f.seasonRules, sg)
+			continue
 		}
 		if s.MediaType != "movie" && s.MediaType != "show" && s.MediaType != "mixed" {
 			return nil, fmt.Errorf("group %d: choose movies, shows or both", i+1)
@@ -147,7 +171,9 @@ func compilePolicy(specs []core.LibraryExclusion, fallback string, browse Browse
 func CompileLibraryPolicies(movies []core.LibraryExclusion, movieFallback string, shows []core.LibraryExclusion, showFallback string) (*Filter, error) {
 	mSpecs := make([]core.LibraryExclusion, len(movies))
 	for i, r := range movies {
-		r.MediaType = string(core.TypeMovie)
+		if !core.IsSeasonRule(r) {
+			r.MediaType = string(core.TypeMovie)
+		}
 		mSpecs[i] = r
 	}
 	mf, err := CompilePolicy(mSpecs, movieFallback)
@@ -156,7 +182,9 @@ func CompileLibraryPolicies(movies []core.LibraryExclusion, movieFallback string
 	}
 	sSpecs := make([]core.LibraryExclusion, len(shows))
 	for i, r := range shows {
-		r.MediaType = string(core.TypeShow)
+		if !core.IsSeasonRule(r) {
+			r.MediaType = string(core.TypeShow)
+		}
 		sSpecs[i] = r
 	}
 	sf, err := CompilePolicy(sSpecs, showFallback)
@@ -181,6 +209,7 @@ func CompileLibraryPolicies(movies []core.LibraryExclusion, movieFallback string
 		movieFallback: mf.movieFallback,
 		showFallback:  sf.showFallback,
 		rules:         make([]rule, 0, len(mf.rules)+len(sf.rules)),
+		seasonRules:   sf.seasonRules,
 	}
 	f.rules = append(f.rules, keepCanonical(mf.rules, mf.movieFallback)...)
 	f.rules = append(f.rules, keepCanonical(sf.rules, sf.showFallback)...)
@@ -598,10 +627,12 @@ func (f *Filter) ForSearch() *Filter {
 		movieFallback:          f.movieFallback,
 		showFallback:           f.showFallback,
 		dialect:                f.dialect,
+		probe:                  f.probe,
 		rules:                  make([]rule, 0, len(f.rules)),
 		pluginCatalogueSQL:     f.pluginCatalogueSQL,
 		pluginCatalogueArgs:    f.pluginCatalogueArgs,
 		pluginCataloguePreview: f.pluginCataloguePreview,
+		pluginDiscoverySQL:     f.pluginDiscoverySQL,
 	}
 	for _, g := range f.rules {
 		if !g.discovery {
@@ -621,14 +652,40 @@ func (f *Filter) ForSearch() *Filter {
 // If any rule was removed or rewritten, a new Filter is returned and indices
 // maps each retained rule to its original position for per-rule preview counts.
 func (f *Filter) ForArrLibrary() (policy *Filter, indices []int) {
+	return f.forOwnedLibrary(false)
+}
+
+// ForLocalLibrary waives saved country, language and release admission
+// rules for files already in the library, preserving explicit exclusions
+// and rating rules.
+func (f *Filter) ForLocalLibrary() (*Filter, []int) {
+	return f.forOwnedLibrary(true)
+}
+
+func (f *Filter) forOwnedLibrary(local bool) (*Filter, []int) {
 	if f == nil {
 		return nil, nil
 	}
+	out := *f
 	changed := false
 	outRules := make([]rule, 0, len(f.rules))
-	indices = make([]int, 0, len(f.rules))
+	indices := make([]int, 0, len(f.rules))
 	for i, r := range f.rules {
-		next, keep, ruleChanged := forArrRule(r)
+		// A positive discovery-only show rule with a hide default
+		// is another way to express an allow-list.
+		if local && r.action == "show" && discoveryAllowRule(r.rules) &&
+			(r.typ == "show" || f.movieFallback == "hide" && onlyDiscoveryAdmission(f.rules, "movie")) &&
+			(r.typ == "movie" || f.showFallback == "hide" && onlyDiscoveryAdmission(f.rules, "show")) {
+			changed = true
+			if r.typ != "show" {
+				out.movieFallback = "show"
+			}
+			if r.typ != "movie" {
+				out.showFallback = "show"
+			}
+			continue
+		}
+		next, keep, ruleChanged := forOwnedRule(r, local && (r.match == "any" || !hasContentRatingCondition(r.rules)))
 		if ruleChanged {
 			changed = true
 		}
@@ -640,18 +697,50 @@ func (f *Filter) ForArrLibrary() (policy *Filter, indices []int) {
 	if !changed {
 		return f, nil
 	}
-	out := *f
 	out.rules = outRules
 	return &out, indices
 }
 
-func forArrRule(r rule) (next rule, keep, changed bool) {
+func hasContentRatingCondition(conditions []condition) bool {
+	return slices.ContainsFunc(conditions, func(c condition) bool {
+		switch c.field {
+		case "contentRating", "browse:contentRatings", "browse:excludeContentRatings", "browse:maxContentRating":
+			return true
+		}
+		return hasContentRatingCondition(c.children)
+	})
+}
+
+func onlyDiscoveryAdmission(rules []rule, typ string) bool {
+	return !slices.ContainsFunc(rules, func(r rule) bool {
+		return r.action == "show" && (r.typ == typ || r.typ == "mixed") && !discoveryAllowRule(r.rules)
+	})
+}
+
+func discoveryAllowRule(conditions []condition) bool {
+	return len(conditions) > 0 && !slices.ContainsFunc(conditions, func(c condition) bool {
+		if c.field == "group" {
+			return c.op == "isNot" || !discoveryAllowRule(c.children)
+		}
+		return !isDiscoveryAdmissionField(c) || (c.op != "is" && c.op != "in")
+	})
+}
+
+func isDiscoveryAdmissionField(c condition) bool {
+	switch c.field {
+	case "country", "language", "browse:countries", "browse:languages", "browse:statuses", "browse:releasedFilters", "browse:releaseGate":
+		return true
+	}
+	return false
+}
+
+func forOwnedRule(r rule, local bool) (next rule, keep, changed bool) {
 	if r.action != "hide" {
 		return r, true, false
 	}
 	conds := make([]condition, 0, len(r.rules))
 	for _, c := range r.rules {
-		nc, cKeep, cChanged := forArrCondition(c)
+		nc, cKeep, cChanged := forOwnedCondition(c, local, r.discovery)
 		if cChanged {
 			changed = true
 		}
@@ -673,22 +762,26 @@ func forArrRule(r rule) (next rule, keep, changed bool) {
 	return r, true, true
 }
 
-func forArrCondition(c condition) (next condition, keep, changed bool) {
-	if c.libraryID != 0 {
+func forOwnedCondition(c condition, local, discovery bool) (next condition, keep, changed bool) {
+	if ownedDiscoveryCondition(c, local, discovery) {
 		return condition{}, false, true
 	}
 	if c.field != "group" {
 		return c, true, false
 	}
+	// A nested conjunction or negation can qualify a rating restriction.
+	if c.op != "in" && hasContentRatingCondition(c.children) {
+		local = false
+	}
 	if c.op == "isNot" {
-		if usesLibraryMembership(c) {
+		if containsOwnedDiscoveryCondition(c, local, discovery) {
 			return condition{}, false, true
 		}
 		return c, true, false
 	}
 	children := make([]condition, 0, len(c.children))
 	for _, child := range c.children {
-		nc, cKeep, cChanged := forArrCondition(child)
+		nc, cKeep, cChanged := forOwnedCondition(child, local, discovery)
 		if cChanged {
 			changed = true
 		}
@@ -713,8 +806,24 @@ func forArrCondition(c condition) (next condition, keep, changed bool) {
 	return c, true, true
 }
 
-func usesLibraryMembership(c condition) bool {
-	return c.libraryID != 0 || slices.ContainsFunc(c.children, usesLibraryMembership)
+func ownedDiscoveryCondition(c condition, local, discovery bool) bool {
+	if c.libraryID != 0 {
+		return true
+	}
+	if !local || !isDiscoveryAdmissionField(c) {
+		return false
+	}
+	switch c.field {
+	case "browse:statuses", "browse:releasedFilters", "browse:releaseGate":
+		return true
+	}
+	return discovery || c.op == "notIn" || c.op == "isNot" || c.op == "unknown" || c.op == "known"
+}
+
+func containsOwnedDiscoveryCondition(c condition, local, discovery bool) bool {
+	return ownedDiscoveryCondition(c, local, discovery) || slices.ContainsFunc(c.children, func(child condition) bool {
+		return containsOwnedDiscoveryCondition(child, local, discovery)
+	})
 }
 
 // Facts reports the facts outside a title's row that the rules read
@@ -751,7 +860,7 @@ func (f *Filter) Facts() core.TitleFacts {
 
 // Passive reports that the filter hides nothing.
 func (f *Filter) Passive() bool {
-	return f == nil || (f.pluginCatalogueSQL == "" && len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
+	return f == nil || (!f.hasPluginCatalogueScope() && len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
 }
 
 // FallbackForType returns "show" or "hide" for the given media type.
@@ -783,7 +892,7 @@ func (f *Filter) Fallback() string {
 // MatchedHideRule evaluates f's ordered rules against t and reports whether t
 // is hidden, along with the matching hide rule's index (index >= 0) or
 // byFallback == true when no rule matched and the default visibility is hide.
-func (f *Filter) MatchedHideRule(t *core.Title) (hidden bool, index int, byFallback bool) {
+func (f *Filter) MatchedHideRule(ctx context.Context, t *core.Title) (hidden bool, index int, byFallback bool) {
 	if f == nil || t == nil {
 		return false, -1, false
 	}
@@ -794,7 +903,7 @@ func (f *Filter) MatchedHideRule(t *core.Title) (hidden bool, index int, byFallb
 		if g.typ != "mixed" && g.typ != string(t.Type) {
 			continue
 		}
-		if g.hit(t) {
+		if g.hit(ctx, t) {
 			if g.action == "hide" {
 				return true, i, false
 			}
@@ -807,8 +916,8 @@ func (f *Filter) MatchedHideRule(t *core.Title) (hidden bool, index int, byFallb
 	return false, -1, false
 }
 
-func (f *Filter) Hidden(t *core.Title) bool {
-	hidden, _, _ := f.MatchedHideRule(t)
+func (f *Filter) Hidden(ctx context.Context, t *core.Title) bool {
+	hidden, _, _ := f.MatchedHideRule(ctx, t)
 	return hidden
 }
 
@@ -858,7 +967,7 @@ func (f *Filter) SQLUndecidable() string {
 			if c.op == "unknown" || c.op == "known" || c.field == "votes" || c.field == "title" {
 				continue
 			}
-			if q := c.knownSQL(); q != "" {
+			if q := c.knownSQLMode(f.probe); q != "" {
 				unknown = append(unknown, "NOT ("+q+")")
 			}
 		}
@@ -879,10 +988,10 @@ func (f *Filter) SQLUndecidable() string {
 	return "(" + strings.Join(parts, " OR ") + ")"
 }
 
-func (g rule) hit(t *core.Title) bool {
+func (g rule) hit(ctx context.Context, t *core.Title) bool {
 	yes := g.match == "all"
 	for _, c := range g.rules {
-		v := c.matches(t)
+		v := c.matches(ctx, t)
 		if g.match == "all" {
 			yes = yes && v
 		} else {
@@ -892,14 +1001,14 @@ func (g rule) hit(t *core.Title) bool {
 	return yes
 }
 
-func (c condition) matches(t *core.Title) bool {
+func (c condition) matches(ctx context.Context, t *core.Title) bool {
 	if c.field == "group" {
 		if len(c.children) == 0 {
 			return c.op != "isNot"
 		}
 		yes := c.op != "in"
 		for _, child := range c.children {
-			hit := child.matches(t)
+			hit := child.matches(ctx, t)
 			if c.op == "in" {
 				yes = yes || hit
 			} else {
@@ -915,7 +1024,7 @@ func (c condition) matches(t *core.Title) bool {
 		if c.predicateMatch == nil {
 			return false
 		}
-		yes := c.predicateMatch(t)
+		yes := c.predicateMatch(ctx, t)
 		if c.op == "isNot" {
 			yes = !yes
 		}
@@ -1105,7 +1214,7 @@ func (f *Filter) SQLHidden() (string, []any) {
 	var args []any
 	b.WriteString("CASE")
 	for _, g := range f.rules {
-		q, a := g.sql(f.dialect)
+		q, a := g.sqlMode(f.dialect, f.probe)
 		args = append(args, a...)
 		bit := "0"
 		if g.action == "hide" {
@@ -1149,7 +1258,7 @@ func (f *Filter) SQLShownForType(typ core.MediaType) (string, []any) {
 
 func (f *Filter) specializeForType(typ core.MediaType) *Filter {
 	fb := f.FallbackForType(typ)
-	cp := &Filter{movieFallback: fb, showFallback: fb, dialect: f.dialect}
+	cp := &Filter{movieFallback: fb, showFallback: fb, dialect: f.dialect, probe: f.probe}
 	for _, r := range f.rules {
 		if r.typ == "mixed" || r.typ == string(typ) {
 			r.typ = "mixed"
@@ -1175,7 +1284,7 @@ func (f *Filter) sqlOr() (string, []any) {
 	var groups []string
 	var args []any
 	for _, g := range f.rules {
-		q, a := g.sql(f.dialect)
+		q, a := g.sqlMode(f.dialect, f.probe)
 		args = append(args, a...)
 		groups = append(groups, "("+q+")")
 	}
@@ -1183,10 +1292,14 @@ func (f *Filter) sqlOr() (string, []any) {
 }
 
 func (g rule) sql(d store.Dialect) (string, []any) {
+	return g.sqlMode(d, false)
+}
+
+func (g rule) sqlMode(d store.Dialect, probe bool) (string, []any) {
 	var rules []string
 	var args []any
 	for _, c := range g.rules {
-		q, a := c.sql(d)
+		q, a := c.sqlMode(d, probe)
 		args = append(args, a...)
 		rules = append(rules, "("+q+")")
 	}
@@ -1206,11 +1319,15 @@ func (g rule) sql(d store.Dialect) (string, []any) {
 }
 
 func (c condition) sql(d store.Dialect) (string, []any) {
+	return c.sqlMode(d, false)
+}
+
+func (c condition) sqlMode(d store.Dialect, probe bool) (string, []any) {
 	if c.field == "group" {
 		parts := []string{}
 		args := []any{}
 		for _, child := range c.children {
-			q, a := child.sql(d)
+			q, a := child.sqlMode(d, probe)
 			parts = append(parts, "("+q+")")
 			args = append(args, a...)
 		}
@@ -1235,15 +1352,26 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 		if c.predicateSQL == "" {
 			return "0=1", nil
 		}
-		q := "(" + c.predicateSQL + ")"
+		predicate, args := c.predicateSQL, c.predicateArgs
+		if d == store.Postgres {
+			if facet, ok := c.pluginTextFacet(); ok {
+				var where strings.Builder
+				where.WriteString(pluginTextFacetExists)
+				args = []any{facet.Field}
+				AppendPluginTextMatch(&where, &args, facet.Values, true)
+				where.WriteByte(')')
+				predicate = where.String()
+			}
+		}
+		q := "(" + predicate + ")"
 		if c.op == "isNot" {
 			q = "NOT " + q
 		}
-		return q, c.predicateArgs
+		return q, args
 	}
 
 	if c.op == "unknown" || c.op == "known" {
-		q := c.knownSQL()
+		q := c.knownSQLMode(probe)
 		if c.op == "unknown" {
 			q = "NOT (" + q + ")"
 		}
@@ -1334,9 +1462,13 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 	}
 	switch c.field {
 	case "country", "genre", "studio", "keyword":
+		limit := ""
+		if probe {
+			limit = " LIMIT 1 OFFSET 0"
+		}
 		if c.allCountries {
 			pred, args := store.FoldShadowInSQL(d, "co.country", "co.country_fold", c.values)
-			return "EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key) AND NOT EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND NOT (" + pred + "))", args
+			return "EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key" + limit + ") AND NOT EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND NOT (" + pred + ")" + limit + ")", args
 		}
 		table, col := "catalog_countries", "country"
 		switch c.field {
@@ -1348,10 +1480,10 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 			table, col = "catalog_keywords", "keyword"
 		}
 		pred, args := store.FoldShadowInSQL(d, "lf."+col, "lf."+col+"_fold", c.values)
-		match := "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key AND " + pred + ")"
+		match := "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key AND " + pred + limit + ")"
 		if c.op == "notIn" || c.op == "isNot" {
 			// Known values only: a title with none of this facet is not hidden.
-			return "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key) AND NOT (" + match + ")", args
+			return "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key" + limit + ") AND NOT (" + match + ")", args
 		}
 		return match, args
 	default:
@@ -1363,7 +1495,7 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 	}
 }
 
-func (c condition) knownSQL() string {
+func (c condition) knownSQLMode(probe bool) string {
 	if c.predicate != nil || c.libraryID != 0 {
 		return "1=1"
 	}
@@ -1373,9 +1505,13 @@ func (c condition) knownSQL() string {
 			if child.op == "known" || child.op == "unknown" || child.field == "votes" || child.field == "title" {
 				continue
 			}
-			parts = append(parts, "("+child.knownSQL()+")")
+			parts = append(parts, "("+child.knownSQLMode(probe)+")")
 		}
 		return strings.Join(parts, " AND ")
+	}
+	limit := ""
+	if probe {
+		limit = " LIMIT 1 OFFSET 0"
 	}
 	switch c.field {
 	case "title":
@@ -1395,13 +1531,13 @@ func (c condition) knownSQL() string {
 	case "contentRating":
 		return "t.content_rating_rank>0"
 	case "country":
-		return "EXISTS (SELECT 1 FROM catalog_countries lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_countries lf WHERE lf.key=t.key" + limit + ")"
 	case "genre":
-		return "EXISTS (SELECT 1 FROM catalog_genres lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_genres lf WHERE lf.key=t.key" + limit + ")"
 	case "studio":
-		return "EXISTS (SELECT 1 FROM catalog_studios lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_studios lf WHERE lf.key=t.key" + limit + ")"
 	case "keyword":
-		return "EXISTS (SELECT 1 FROM catalog_keywords lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_keywords lf WHERE lf.key=t.key" + limit + ")"
 	}
 	return "0=1"
 }
@@ -1444,7 +1580,7 @@ func (f *Filter) CatchCountsSQL() (string, []any) {
 
 // BindCatalogue compiles compound conditions using the catalogue's indexed
 // browse compiler. It returns a copy; shared policies remain immutable.
-func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluate func(string, []any, *core.Title) bool, bindLibrary func(core.LibraryID, string) (string, []any, func(*core.Title) bool)) (*Filter, error) {
+func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluate func(context.Context, string, []any, *core.Title) bool, bindLibrary func(core.LibraryID, string) (string, []any, func(context.Context, *core.Title) bool)) (*Filter, error) {
 	if f == nil {
 		return f, nil
 	}
@@ -1452,7 +1588,7 @@ func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error),
 	out.rules = append([]rule(nil), f.rules...)
 	var bind func(condition) (condition, error)
 	bind = func(c condition) (condition, error) {
-		if c.libraryID != 0 {
+		if c.libraryID != 0 && bindLibrary != nil {
 			c.predicateSQL, c.predicateArgs, c.predicateMatch = bindLibrary(c.libraryID, c.op)
 			// The binder handles both operators so a removed library
 			// never matches, even for a negative comparison.
@@ -1465,7 +1601,7 @@ func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error),
 			}
 			c.predicateSQL = q
 			c.predicateArgs = a
-			c.predicateMatch = func(t *core.Title) bool { return evaluate(q, a, t) }
+			c.predicateMatch = func(ctx context.Context, t *core.Title) bool { return evaluate(ctx, q, a, t) }
 		}
 		c.children = append([]condition(nil), c.children...)
 		for i, child := range c.children {

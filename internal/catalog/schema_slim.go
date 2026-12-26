@@ -57,6 +57,11 @@ func init() {
 	}
 	store.Register("catalog", 47, `SELECT 1;`)
 	store.RegisterSQLiteApply("catalog", 47, slimCatalogSQLite)
+	// The indexes it drops. Its table rebuilds are not declared: a rebuild
+	// keeps every index it finds, with its statement and its statistics, on
+	// a table of the same columns, so an index an online upgrade builds
+	// after it is the index an offline upgrade carries through it.
+	store.RegisterSQLiteSchemaChanges("catalog", 47, drops.String())
 	store.RegisterDialect("catalog", 47, store.Postgres, `
 CREATE OR REPLACE FUNCTION catalog_genre_pairs_remove() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 IF TG_OP='UPDATE' THEN

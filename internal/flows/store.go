@@ -892,9 +892,13 @@ func (s *SQLStore) CancelFlowActiveRuns(ctx context.Context, flowID string, now 
 	defer tx.Rollback()
 
 	nowMS := timeToMS(now)
+	runs := `flow_id=? AND status IN ('pending', 'running', 'waiting')`
+	if s.dialect == store.Postgres {
+		runs = `id IN (SELECT id FROM flows_runs WHERE ` + runs + ` ORDER BY id FOR UPDATE)`
+	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE flows_runs SET status='cancelled', updated_at_ms=?, finished_at_ms=?, wake_at_ms=0, lease_owner='', lease_until_ms=0
-		 WHERE flow_id=? AND status IN ('pending', 'running', 'waiting')`,
+		 WHERE `+runs,
 		nowMS, nowMS, flowID,
 	)
 	if err != nil {
@@ -936,6 +940,22 @@ func (s *SQLStore) ClaimDueRuns(ctx context.Context, owner string, now time.Time
 	leaseUntil := now.UTC().Add(lease)
 	leaseUntilMS := timeToMS(leaseUntil)
 	scanLimit := min(limit*4, 512)
+
+	// Read before write: an idle runtime finds nothing due and never takes
+	// the writer (an idle write turn is what an online upgrade waits behind).
+	var probe int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM flows_runs
+		 WHERE status IN ('pending', 'running', 'waiting') AND (
+		       (status = 'pending' AND wake_at_ms <= ?)
+		    OR (status = 'waiting' AND ((wake_at_ms > 0 AND wake_at_ms <= ?) OR (deadline_at_ms > 0 AND deadline_at_ms <= ?)))
+		    OR (status = 'running' AND lease_until_ms <= ?)
+		 ) LIMIT 1`, nowMS, nowMS, nowMS, nowMS).Scan(&probe)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1399,6 +1419,23 @@ func (s *SQLStore) ExpireWaiters(ctx context.Context, now time.Time, limit int) 
 	}
 	nowMS := timeToMS(now)
 
+	// Read before write, as in ClaimDueRuns: the write transaction opens
+	// only when a waiter has timed out or a timed-out wait needs repair.
+	var probe int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM flows_waiters
+		 WHERE status = 'waiting' AND timeout_at_ms <= ?
+		 UNION ALL
+		 SELECT 1 FROM flows_runs r WHERE r.status='waiting' AND r.wake_at_ms=0
+		   AND NOT EXISTS (SELECT 1 FROM flows_waiters w WHERE w.run_id=r.id AND w.status='waiting')
+		   AND EXISTS (SELECT 1 FROM flows_waiters w WHERE w.run_id=r.id AND w.status='timed_out')
+		 LIMIT 1`, nowMS).Scan(&probe)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -1416,7 +1453,7 @@ func (s *SQLStore) ExpireWaiters(ctx context.Context, now time.Time, limit int) 
 		        AND NOT EXISTS (SELECT 1 FROM flows_waiters w WHERE w.run_id=r.id AND w.status='waiting')
 		    )
 		 ORDER BY timeout_at_ms ASC, id ASC
-		 LIMIT ?`+store.ForUpdate(s.dialect),
+		 LIMIT ?`,
 		nowMS, limit,
 	)
 	if err != nil {
@@ -1437,6 +1474,15 @@ func (s *SQLStore) ExpireWaiters(ctx context.Context, now time.Time, limit int) 
 	}
 	if len(due) == 0 {
 		return nil, nil
+	}
+	if s.dialect == store.Postgres {
+		runIDs := make([]string, 0, len(due))
+		for _, w := range due {
+			runIDs = append(runIDs, w.RunID)
+		}
+		if err := lockWaiterRuns(ctx, tx, runIDs); err != nil {
+			return nil, err
+		}
 	}
 
 	seenRunNode := make(map[string]bool, len(due))
@@ -1494,6 +1540,19 @@ type WaiterMatchCommit struct {
 	MutateContext func(raw json.RawMessage) (json.RawMessage, error)
 }
 
+// lockWaiterRuns locks PostgreSQL runs before any of their waiters, as
+// cancellation does. Batches use the same run order regardless of waiter order.
+func lockWaiterRuns(ctx context.Context, tx *sql.Tx, runIDs []string) error {
+	ids, err := json.Marshal(runIDs)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `SELECT id FROM flows_runs
+		WHERE id IN (SELECT json_array_elements_text(CAST(? AS JSON)))
+		ORDER BY id FOR UPDATE`, string(ids))
+	return err
+}
+
 // ResolveWaiterAndWakeRun atomically marks a waiting waiter as matched, cancels
 // sibling waiters for (runID, nodeID), updates the waiting run's context, and
 // transitions the run to pending so a worker claims it immediately.
@@ -1507,6 +1566,11 @@ func (s *SQLStore) ResolveWaiterAndWakeRun(ctx context.Context, commit WaiterMat
 	}
 	defer tx.Rollback()
 
+	if s.dialect == store.Postgres {
+		if err := lockWaiterRuns(ctx, tx, []string{commit.RunID}); err != nil {
+			return false, err
+		}
+	}
 	matched, err := resolveWaiterInTx(ctx, tx, s.dialect, commit, now)
 	if err != nil {
 		return false, err
@@ -1521,7 +1585,7 @@ func resolveWaiterInTx(ctx context.Context, tx *sql.Tx, dialect store.Dialect, c
 	var active int
 	err := tx.QueryRowContext(ctx,
 		`SELECT 1 FROM flows_waiters w WHERE id=? AND run_id=? AND node_id=? AND status='waiting' AND timeout_at_ms>?
-		 AND NOT EXISTS (SELECT 1 FROM flows_runs r WHERE r.id=w.run_id AND r.deadline_at_ms>0 AND r.deadline_at_ms<=?)`+store.ForUpdate(dialect),
+		 AND NOT EXISTS (SELECT 1 FROM flows_runs r WHERE r.id=w.run_id AND r.deadline_at_ms>0 AND r.deadline_at_ms<=?)`,
 		commit.WaiterID, commit.RunID, commit.NodeID, timeToMS(now), timeToMS(now),
 	).Scan(&active)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1640,12 +1704,33 @@ func (s *SQLStore) CommitOutboxEvent(ctx context.Context, outboxID int64, ackedA
 	}
 	defer tx.Rollback()
 
+	// The trigger snapshot can outlive a deleted definition. Skip only those
+	// candidates and keep processing the event for the remaining flows.
+	flowExists := make(map[string]bool)
+	flowQuery := `SELECT 1 FROM flows_definitions WHERE id=?`
+	if s.dialect == store.Postgres {
+		flowQuery += ` FOR KEY SHARE`
+	}
 	var inserted []*eventAdmission
 	for _, run := range runs {
+		exists, checked := flowExists[run.FlowID]
+		if !checked {
+			var one int
+			err := tx.QueryRowContext(ctx, flowQuery, run.FlowID).Scan(&one)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return 0, 0, err
+			}
+			exists = err == nil
+			flowExists[run.FlowID] = exists
+		}
+		if !exists {
+			continue
+		}
 		if run.admission != nil {
 			res, err := tx.ExecContext(ctx,
-				`INSERT INTO flows_event_dispositions(id, flow_id) VALUES(?, ?) ON CONFLICT(id) DO NOTHING`,
-				run.admission.id, run.FlowID,
+				`INSERT INTO flows_event_dispositions(id, flow_id, recorded_at_ms, event_id)
+				 VALUES(?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+				run.admission.id, run.FlowID, timeToMS(ackedAt), run.admission.eventID,
 			)
 			if err != nil {
 				return 0, 0, err
@@ -1675,6 +1760,15 @@ func (s *SQLStore) CommitOutboxEvent(ctx context.Context, outboxID int64, ackedA
 		}
 	}
 
+	if s.dialect == store.Postgres && len(waiters) > 0 {
+		runIDs := make([]string, 0, len(waiters))
+		for _, w := range waiters {
+			runIDs = append(runIDs, w.RunID)
+		}
+		if err := lockWaiterRuns(ctx, tx, runIDs); err != nil {
+			return 0, 0, err
+		}
+	}
 	for _, w := range waiters {
 		ok, err := resolveWaiterInTx(ctx, tx, s.dialect, w, ackedAt)
 		if err != nil {
@@ -2008,6 +2102,31 @@ func syncFlowSchedulesTx(ctx context.Context, tx *sql.Tx, f Flow, now time.Time,
 	return nil
 }
 
+// NextDueAt reports the earliest stored time after now at which the runtime
+// has work: a delayed or waiting run's wake or deadline, a running run's
+// lease expiry, a waiter's timeout, or an enabled schedule's next run. Zero
+// means nothing is scheduled; the runtime then sleeps until a wake. Work due
+// at or before now is not reported: it is run by the sweep that read this,
+// or waits for the wake its blocker sends (a finished run, a cancel).
+// It only reads.
+func (s *SQLStore) NextDueAt(ctx context.Context, now time.Time) (time.Time, error) {
+	nowMS := timeToMS(now)
+	var next sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MIN(t) FROM (
+		  SELECT MIN(wake_at_ms) AS t FROM flows_runs WHERE status = 'pending' AND wake_at_ms > ?
+		  UNION ALL SELECT MIN(wake_at_ms) FROM flows_runs WHERE status = 'waiting' AND wake_at_ms > ?
+		  UNION ALL SELECT MIN(deadline_at_ms) FROM flows_runs WHERE status = 'waiting' AND deadline_at_ms > 0 AND deadline_at_ms > ?
+		  UNION ALL SELECT MIN(lease_until_ms) FROM flows_runs WHERE status = 'running' AND lease_until_ms > ?
+		  UNION ALL SELECT MIN(timeout_at_ms) FROM flows_waiters WHERE status = 'waiting' AND timeout_at_ms > ?
+		  UNION ALL SELECT MIN(s.next_run_ms) FROM flows_schedules s JOIN flows_definitions d ON d.id = s.flow_id
+		            WHERE d.enabled = 1 AND s.next_run_ms > ?
+		) due`, nowMS, nowMS, nowMS, nowMS, nowMS, nowMS).Scan(&next)
+	if err != nil || !next.Valid {
+		return time.Time{}, err
+	}
+	return msToTime(next.Int64), nil
+}
+
 // ListDueSchedules returns enabled schedule entries whose next_run_ms <= now.
 func (s *SQLStore) ListDueSchedules(ctx context.Context, now time.Time, limit int) ([]ScheduleEntry, error) {
 	if now.IsZero() {
@@ -2159,5 +2278,49 @@ func (s *SQLStore) PruneHistory(ctx context.Context, olderThan time.Time, maxRun
 		)
 	}
 
-	return total, nil
+	return total, s.pruneEventDispositions(ctx, now)
+}
+
+func (s *SQLStore) eventDispositionIndexReady(ctx context.Context) (bool, error) {
+	if s.dialect == store.Postgres {
+		return store.PostgresIndexValid(ctx, s.db, eventDispositionIndex)
+	}
+	var ready bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_schema
+		WHERE type='index' AND tbl_name='flows_event_dispositions' AND name=?)`, eventDispositionIndex).Scan(&ready)
+	return ready, err
+}
+
+func (s *SQLStore) pruneEventDispositions(ctx context.Context, now time.Time) error {
+	// An online upgrade adds the columns before readiness and builds the
+	// index afterwards. Leave the rows alone until indexed batches can run.
+	if ready, err := s.eventDispositionIndexReady(ctx); err != nil || !ready {
+		return err
+	}
+	// Rows written by older versions have no timestamp. Adopt them a batch
+	// at a time and give them a full replay window before they can expire.
+	if _, err := store.ExecIfAny(ctx, s.db,
+		`SELECT 1 FROM flows_event_dispositions WHERE recorded_at_ms=0`, nil,
+		`UPDATE flows_event_dispositions SET recorded_at_ms=? WHERE id IN (
+			SELECT id FROM flows_event_dispositions WHERE recorded_at_ms=0 ORDER BY id LIMIT ?
+		)`, timeToMS(now), store.PruneBatch,
+	); err != nil {
+		return err
+	}
+
+	cutoff := timeToMS(now.Add(-defaultOutboxMaxAge))
+	// Keep dispositions that still have a run or an outbox envelope, even
+	// if the event was admitted long ago. Legacy rows have no event ID to
+	// match, so retain them while the pending outbox index has any entries.
+	const eligible = `FROM flows_event_dispositions d
+		WHERE d.recorded_at_ms>0 AND d.recorded_at_ms<?
+		  AND NOT EXISTS (SELECT 1 FROM flows_runs r WHERE r.id=d.id)
+		  AND NOT EXISTS (SELECT 1 FROM events_outbox o WHERE o.event_id=d.event_id)
+		  AND (d.event_id<>'' OR NOT EXISTS (SELECT 1 FROM events_outbox WHERE acked_at_ms=0))`
+	_, err := store.PruneBatchedIfAny(ctx, s.db, `SELECT 1 `+eligible, []any{cutoff},
+		`DELETE FROM flows_event_dispositions WHERE id IN (
+			SELECT d.id `+eligible+` ORDER BY d.recorded_at_ms, d.id LIMIT ?
+		)`, cutoff,
+	)
+	return err
 }

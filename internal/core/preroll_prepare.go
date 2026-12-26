@@ -20,7 +20,7 @@ func PrerollPreparation(ctx context.Context) bool {
 // or preparation that is still in progress.
 func PrerollSourceFailed(err error) bool {
 	if err == nil || errors.Is(err, ErrPreparing) || errors.Is(err, ErrPrepareSlow) ||
-		errors.Is(err, ErrDownloadQueued) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		errors.Is(err, ErrDownloadQueued) || errors.Is(err, ErrPlaybackSourceTimeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var pin *PinnedReleaseError

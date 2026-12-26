@@ -25,6 +25,7 @@ type Probe struct {
 	Info    core.MediaInfo `json:"info"`
 	Atmos   bool           `json:"atmos,omitempty"`
 	DTSX    bool           `json:"dtsx,omitempty"`
+	FromArr bool           `json:"fromArr,omitempty"`
 	// SignsSongs lists subtitle stream indexes (into Info.Streams)
 	// whose title marks them as signs-and-songs tracks.
 	SignsSongs []int `json:"signsSongs,omitempty"`
@@ -88,6 +89,9 @@ func ParseProbe(raw string) (Probe, bool) {
 	var p Probe
 	if json.Unmarshal([]byte(raw), &p) != nil || p.Version != ProbeVersion {
 		return Probe{}, false
+	}
+	for i := range p.Info.Streams {
+		p.Info.Streams[i].InferSubtitleHearingImpaired()
 	}
 	return p, true
 }
@@ -198,7 +202,6 @@ func (p Probe) ApplyTo(info *core.ReleaseInfo) {
 // propagating probe-level Atmos/DTS:X flags onto untagged primary audio streams.
 func (p Probe) ClientMediaInfo(fileSize int64) core.MediaInfo {
 	info := p.Info
-	info.Estimated = false
 	if info.Size <= 0 && fileSize > 0 {
 		info.Size = fileSize
 	}
@@ -271,13 +274,21 @@ func (s *Service) MediaInfoOf(ctx context.Context, fileID int64) (core.MediaInfo
 	if err != nil {
 		return core.MediaInfo{}, false, err
 	}
+	info, ok := localFileMediaInfo(f, stack)
+	return info, ok, nil
+}
+
+func localFileMediaInfo(f File, stack stackManifest) (core.MediaInfo, bool) {
+	if len(stack.members) > 0 {
+		return stack.mediaInfo()
+	}
 	p, ok := ParseProbe(f.Probe)
 	if !ok {
-		return core.MediaInfo{}, false, nil
+		return core.MediaInfo{}, false
 	}
 	info := p.ClientMediaInfo(f.Size)
 	info.UnmappedEpisodeTimeline = len(f.Episodes) > 1
-	return info, true, nil
+	return info, true
 }
 
 // ReleaseMediaInfo returns the stored MediaInfo for a native local-file
@@ -291,14 +302,58 @@ func (s *Service) ReleaseMediaInfo(ctx context.Context, rel core.Release) (core.
 	if !ok {
 		return core.MediaInfo{}, false
 	}
-	info, ok, err := s.MediaInfoOf(ctx, fileID)
-	if err != nil || !ok {
-		return core.MediaInfo{}, false
+	var info core.MediaInfo
+	var loaded bool
+	if page, ok := ctx.Value(releasePageKey{}).(releasePage); ok && page.service == s {
+		facts, found := page.media[fileID]
+		if found {
+			if !facts.found {
+				return core.MediaInfo{}, false
+			}
+			info, loaded = core.CloneMediaInfo(facts.info), true
+		}
+	}
+	if !loaded {
+		var err error
+		info, ok, err = s.MediaInfoOf(ctx, fileID)
+		if err != nil || !ok {
+			return core.MediaInfo{}, false
+		}
 	}
 	if rel.Size > info.Size {
 		info.Size = rel.Size
 		info.FileSize = rel.Size
 	}
+	return info, true
+}
+
+// ArrPlaybackFacts distinguishes an indexed recording from ordinary local
+// media. A managed recording with missing facts must wait for reconciliation.
+func (s *Service) ArrPlaybackFacts(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+	fileID, ok := ParseGUID(rel.GUID)
+	if !ok || !rel.GrantedLocalFile() {
+		return core.MediaInfo{}, false
+	}
+	file, err := s.GetFile(ctx, fileID)
+	if err != nil || !file.ArrManaged() || file.Kind != KindVideo {
+		return core.MediaInfo{}, false
+	}
+	stack, err := s.stackManifest(ctx, fileID)
+	if err != nil || s.validateRelease(ctx, file, stack, rel.GUID, rel.ID) != nil {
+		return core.MediaInfo{}, true
+	}
+	if len(stack.members) > 0 {
+		info, _ := stack.mediaInfo()
+		return info, true
+	}
+	probe, ok := ParseProbe(file.Probe)
+	if !ok {
+		// Arr described another version of this file. Its own facts are not
+		// stored yet, so this play reads them like any other local file's.
+		return core.MediaInfo{}, false
+	}
+	info := probe.ClientMediaInfo(file.Size)
+	info.UnmappedEpisodeTimeline = len(file.Episodes) > 1
 	return info, true
 }
 
@@ -317,10 +372,10 @@ func (s *Service) FilesNeedingProbe(ctx context.Context, rootID int64, limit int
 	if limit <= 0 || limit > 2000 {
 		limit = 500
 	}
-	return s.filesNeedingProbe(ctx, rootID, 0, limit, false, "")
+	return s.filesNeedingProbe(ctx, rootID, 0, limit, false, "", false)
 }
 
-func probeCandidateFilter(rootID int64, retryFailed bool, retryDir string) (string, []any) {
+func probeCandidateFilter(rootID int64, retryFailed bool, retryDir string, arrOnly bool) (string, []any) {
 	// Ignored files are skipped, except stacked parts (they are
 	// stored ignored) whose durations the release needs. The probe
 	// filter lives in SQL (with LIMIT) so a huge library never
@@ -328,12 +383,15 @@ func probeCandidateFilter(rootID int64, retryFailed bool, retryDir string) (stri
 	// the final guard. The version prefix mirrors Probe.Marshal.
 	q := ` FROM local_files f
 		WHERE f.root_id=? AND f.missing_since=0 AND f.unreadable=0 AND f.kind IN (?,?)
-		AND f.match_source<>'arr'
-		AND NOT (f.kind=? AND lower(f.relpath) LIKE '%.iso')
-		AND (f.probe IS NULL OR f.probe='' OR substr(f.probe,1,7)<>'{"v":1,')
+				AND NOT (f.kind=? AND lower(f.relpath) LIKE '%.iso')
+		AND (f.probe IS NULL OR f.probe='' OR substr(f.probe,1,7)<>'{"v":1,'
+			OR (f.arr_revision<>'' AND f.probe LIKE '%"estimated":true%'))
 		AND (f.match_state<>'ignored' OR EXISTS (SELECT 1 FROM local_file_parts p
 			JOIN local_files o ON o.id=p.file_id WHERE o.root_id=f.root_id AND p.relpath=f.relpath))`
 	args := []any{rootID, int(KindVideo), int(KindDisc), int(KindDisc)}
+	if arrOnly {
+		q += ` AND f.arr_revision<>''`
+	}
 	switch {
 	case !retryFailed:
 		q += ` AND f.probe_failed=0`
@@ -345,15 +403,15 @@ func probeCandidateFilter(rootID int64, retryFailed bool, retryDir string) (stri
 	return q, args
 }
 
-func (s *Service) countProbeCandidates(ctx context.Context, rootID int64, retryFailed bool, retryDir string) (int, error) {
-	filter, args := probeCandidateFilter(rootID, retryFailed, retryDir)
+func (s *Service) countProbeCandidates(ctx context.Context, rootID int64, retryFailed bool, retryDir string, arrOnly bool) (int, error) {
+	filter, args := probeCandidateFilter(rootID, retryFailed, retryDir, arrOnly)
 	var total int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)`+filter, args...).Scan(&total)
 	return total, err
 }
 
-func (s *Service) filesNeedingProbe(ctx context.Context, rootID, after int64, limit int, retryFailed bool, retryDir string) ([]File, error) {
-	filter, args := probeCandidateFilter(rootID, retryFailed, retryDir)
+func (s *Service) filesNeedingProbe(ctx context.Context, rootID, after int64, limit int, retryFailed bool, retryDir string, arrOnly bool) ([]File, error) {
+	filter, args := probeCandidateFilter(rootID, retryFailed, retryDir, arrOnly)
 	rows, err := s.db.QueryContext(ctx, `SELECT `+fileCols+filter+` AND f.id>? ORDER BY f.id LIMIT ?`, append(args, after, limit)...)
 	if err != nil {
 		return nil, err
@@ -365,7 +423,7 @@ func (s *Service) filesNeedingProbe(ctx context.Context, rootID, after int64, li
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := ParseProbe(f.Probe); ok {
+		if probe, ok := ParseProbe(f.Probe); ok && (!f.ArrManaged() || !probe.Info.Estimated) {
 			continue
 		}
 		out = append(out, f)
@@ -377,8 +435,8 @@ func (s *Service) filesNeedingProbe(ctx context.Context, rootID, after int64, li
 }
 
 // Recheck queued work after a concurrent scan may have changed the file.
-func (s *Service) isProbeCandidate(ctx context.Context, f File, retryFailed bool, retryDir string) (bool, error) {
-	filter, args := probeCandidateFilter(f.RootID, retryFailed, retryDir)
+func (s *Service) isProbeCandidate(ctx context.Context, f File, retryFailed bool, retryDir string, arrOnly bool) (bool, error) {
+	filter, args := probeCandidateFilter(f.RootID, retryFailed, retryDir, arrOnly)
 	var eligible bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+filter+` AND `+probeFileVersion+`)`,
 		append(args, probeVersionArgs(f)...)...).Scan(&eligible)
@@ -387,10 +445,10 @@ func (s *Service) isProbeCandidate(ctx context.Context, f File, retryFailed bool
 
 // Only write a result to the file version that was handed to the prober.
 const probeFileVersion = `id=? AND relpath=? AND disk_relpath=? AND size=? AND mtime=? AND key_volume=? AND key_index=?
-	AND missing_since=0 AND unreadable=0`
+	AND missing_since=0 AND unreadable=0 AND arr_revision=?`
 
 func probeVersionArgs(f File) []any {
-	return []any{f.ID, f.RelPath, f.DiskRelPath, f.Size, timeNano(f.ModTime), int64(f.Key.Volume), int64(f.Key.Index)} //nolint:gosec
+	return []any{f.ID, f.RelPath, f.DiskRelPath, f.Size, timeNano(f.ModTime), int64(f.Key.Volume), int64(f.Key.Index), f.indexed.IndexRevision} //nolint:gosec
 }
 
 type probeCompletion struct {
@@ -401,7 +459,7 @@ type probeCompletion struct {
 
 // persistProbe records either outcome against the snapshot handed to the
 // prober. A result overtaken by a version change or another write is ignored.
-func (s *Service) persistProbe(ctx context.Context, f File, raw json.RawMessage, background bool) (probeCompletion, error) {
+func (s *Service) persistProbe(ctx context.Context, f File, raw json.RawMessage) (probeCompletion, error) {
 	var set string
 	var args []any
 	failed := raw == nil
@@ -418,9 +476,6 @@ func (s *Service) persistProbe(ctx context.Context, f File, raw json.RawMessage,
 	args = append(args, probeVersionArgs(f)...)
 	q := `UPDATE local_files SET ` + set + `, updated_at=?
 		WHERE COALESCE(probe,'')=? AND probe_failed=? AND ` + probeFileVersion
-	if background {
-		q += ` AND match_source<>'arr'`
-	}
 	exec := s.db.ExecContext
 	var tx *sql.Tx
 	if scanEpoch(ctx) != 0 {

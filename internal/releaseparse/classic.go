@@ -37,9 +37,9 @@ func FolderSeasons(filePath string) []int {
 }
 
 // ClassicPackEpisodeMatches reports whether a file in a season pack names the
-// wanted episode the classic way, when no SxxExx is present: "Season 2/05 -
-// Title.mkv", "205 - Title.avi", or a miniseries "Part 2 - Title.mkv". A
-// season folder in the path must be the wanted season.
+// wanted episode the classic way, when the name gives no episode itself:
+// "Season 2/05 - Title.mkv", "205 - Title.avi", or a miniseries "Part 2 -
+// Title.mkv". A season folder in the path must be the wanted season.
 func ClassicPackEpisodeMatches(filePath string, wantSeason, wantEp int) bool {
 	if wantSeason == 0 {
 		return false
@@ -50,6 +50,9 @@ func ClassicPackEpisodeMatches(filePath string, wantSeason, wantEp int) bool {
 		return false
 	}
 	base := path.Base(normPath)
+	if len(Parse(base).Episodes) > 0 {
+		return false // "03 - Show.S01E02.mkv" is episode 2, whatever its place in the list
+	}
 	if wantSeason == 1 {
 		if m := reClassicPartEpisode.FindStringSubmatch(base); m != nil {
 			if ep, err := strconv.Atoi(m[1]); err == nil && ep == wantEp {

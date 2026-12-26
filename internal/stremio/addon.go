@@ -286,6 +286,9 @@ type Subtitle struct {
 	HashMatch   bool   `json:"hashMatch,omitempty"`
 	Format      string `json:"format,omitempty"`
 	Name        string `json:"name,omitempty"`
+	// AITranslated is an Ether plugin extension: the provider marks the
+	// file as AI or machine translated.
+	AITranslated bool `json:"aiTranslated,omitempty"`
 }
 
 // Subtitles lists subtitles/{type}/{id}[/extra].json. Listing only:

@@ -35,11 +35,13 @@ import { t, tn } from "../../i18n";
 import { ApiError, apiFetch } from "../../lib/api";
 import { invalidateRegistry, setPluginEnabled } from "../../lib/extend";
 import { relativeTime } from "../../lib/format";
+import { applyPluginUpdate } from "./applyPluginUpdate";
 import { confirmLibraryRebuild } from "./rebuildLibrary";
 import { PluginActivity } from "./drawer/PluginActivity";
 import { usePluginCalls } from "./drawer/calls";
 import { operatorPolicyReason, healthSummary } from "./drawer/health";
 import { contributionTab, primaryContribution } from "./drawer/kinds";
+import { isIndexerSource, useIndexerActivity } from "./drawer/IndexerActivity";
 import { PluginContributions } from "./drawer/PluginContributions";
 import { PluginOverview } from "./drawer/PluginOverview";
 import { PluginSetup } from "./drawer/PluginSetup";
@@ -303,45 +305,18 @@ export function InstalledPluginDrawer({
       );
     });
 
-  const applyUpdate = async () => {
-    if (!detail) return;
-    if (pendingPerms.length) {
-      const ok = await confirmDialog({
-        title: t("Update {name}?", { name: detail.name }),
-        message: t("Version {version} asks for new access: {access}", {
-          version: detail.updateVersion ?? "",
-          access: pendingPerms.map(translatePermissionLine).join(", "),
-        }),
-        confirmLabel: t("Allow and update"),
-      });
-      if (!ok) return;
-    }
-    await run("update", async () => {
-      const update = (rebuildConfirmation?: string) =>
-        apiFetch<PluginSummary>(`/plugins/${encodeURIComponent(detail.id)}/update`, {
-          method: "POST",
-          body: JSON.stringify({
-            acceptAddedPermissions: pendingPerms.length > 0,
-            replaceLibraries: rebuildConfirmation ? true : undefined,
-            rebuildConfirmation,
-          }),
-        });
-      try {
-        await update();
-      } catch (e) {
-        if (e instanceof ApiError && e.code === "permission_increase" && e.fields) {
-          setPendingPerms(e.fields.map((f) => f.message));
-          return;
-        }
-        const confirmation = await confirmLibraryRebuild(e);
-        if (!confirmation) throw e;
-        await update(confirmation);
-      }
+  const applyUpdate = () =>
+    run("update", async () => {
+      if (!detail?.updateVersion) return;
+      const updated = await applyPluginUpdate(
+        { id: detail.id, name: detail.name, version: detail.updateVersion },
+        pendingPerms,
+      );
+      if (!updated) return;
       setPendingPerms([]);
       await reload();
       toast.success(t("Updated {name}", { name: detail.name }));
     });
-  };
 
   const updateFromFile = (file: File) => {
     if (!detail) return;
@@ -465,6 +440,16 @@ export function InstalledPluginDrawer({
     { key: "activity", label: t("Activity") },
   ];
   const active = tabs.some((x) => x.key === tab) ? tab : "overview";
+  const indexerActivity = useIndexerActivity(
+    detail &&
+      detail.id === pluginId &&
+      setupStep === null &&
+      isIndexerSource(detail) &&
+      ((active === "overview" && primary === "stream_source") ||
+        (active === "adds" && detail.enabled))
+      ? detail.id
+      : undefined,
+  );
 
   if (setupStep !== null && detail?.id === pluginId && pluginId)
     return (
@@ -529,7 +514,7 @@ export function InstalledPluginDrawer({
               open={menu}
               onOpenChange={setMenu}
               align="end"
-              className="w-64 p-1"
+              className="w-64 max-w-[calc(100vw-2rem)] p-1"
               trigger={
                 <Button
                   variant="ghost"
@@ -756,6 +741,7 @@ export function InstalledPluginDrawer({
               <PluginOverview
                 detail={detail}
                 calls={calls}
+                indexerActivity={indexerActivity}
                 onClose={onClose}
                 onRetry={retry}
                 onLiveFeeds={setLiveFeeds}
@@ -765,12 +751,22 @@ export function InstalledPluginDrawer({
                 }}
                 onActivity={() => setTab("activity")}
               />
-              {active === "overview" && <PluginConnections pluginId={detail.id} detail={detail} />}
+              <PluginConnections pluginId={detail.id} detail={detail} />
+              {!primary && !!detail.roles?.length && (
+                <PluginContributions
+                  detail={detail}
+                  calls={calls}
+                  indexerActivity={indexerActivity}
+                  onClose={onClose}
+                  onChanged={() => void reload()}
+                />
+              )}
             </>
           ) : active === "adds" ? (
             <PluginContributions
               detail={detail}
               calls={calls}
+              indexerActivity={indexerActivity}
               onClose={onClose}
               onChanged={() => void reload()}
             />

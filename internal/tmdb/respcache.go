@@ -7,19 +7,29 @@ import (
 )
 
 // Bounds for the in-memory response cache. Every distinct GET URL is
-// cached and kept after expiry so its ETag can be revalidated cheaply, so
-// without a bound a long-running server that browses and refreshes the
-// catalogue accumulates every response it ever fetched.
+// cached, so without a bound a long-running server that browses and refreshes
+// the catalogue accumulates every response it ever fetched.
 const (
 	defaultCacheMaxEntries = 2_000
 	defaultCacheMaxBytes   = 32 << 20
-	// staleRetention is how long past expiry an entry is kept for ETag
-	// revalidation; older ones are swept even when the cache is not full.
+	// memoryStale is how long past expiry an entry stays in memory. It can
+	// only serve a revalidation then: the request is made either way, and
+	// without the entry a changed or unchanged body is sent again.
+	memoryStale = time.Hour
+	// staleRetention is the same for the copy on disk.
 	staleRetention = 7 * 24 * time.Hour
 	sweepInterval  = 10 * time.Minute
 	// entryOverhead approximates per-entry bookkeeping in the byte budget.
 	entryOverhead = 128
 )
+
+// DropStale gives back the memory of responses nothing asked for lately, also
+// while no request is made.
+func (c *Client) DropStale() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cache.sweep(time.Now())
+}
 
 // respCache is a size-bounded LRU of TMDB responses. It is not safe for
 // concurrent use; Client.mu guards it.
@@ -55,10 +65,10 @@ func (c *respCache) put(key string, e cacheEntry, now time.Time) {
 	c.lru.Add(key, e)
 }
 
-// sweep drops entries that expired more than staleRetention ago.
+// sweep drops entries that expired more than memoryStale ago.
 func (c *respCache) sweep(now time.Time) {
 	c.lastSweep = now
-	cutoff := now.Add(-staleRetention)
+	cutoff := now.Add(-memoryStale)
 	c.lru.RemoveFunc(func(_ string, e cacheEntry) bool {
 		return e.expires.Before(cutoff) || (e.etag == "" && !now.Before(e.expires))
 	})

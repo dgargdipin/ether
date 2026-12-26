@@ -20,8 +20,9 @@ const (
 )
 
 var (
-	recordingStarted  = extend.T("You started recording").Source
-	recordingFinished = extend.T("You finished recording").Source
+	recordingStarted       = extend.T("You started recording").Source
+	recordingFinished      = extend.T("You finished recording").Source
+	clientDiagnosticsLabel = extend.T("Diagnostics from this device").Source
 )
 
 // Add catalogue keys on read so recordings saved by earlier versions
@@ -31,7 +32,7 @@ func localizeRecordedTimeline(entries []TimelineEntry) {
 		e := &entries[i]
 		switch e.Kind {
 		case KindAction:
-			if e.Text == recordingStarted || e.Text == recordingFinished {
+			if e.Text == recordingStarted || e.Text == recordingFinished || e.Text == clientDiagnosticsLabel {
 				e.TextKey = e.Text
 			}
 		case KindEvent:
@@ -69,6 +70,10 @@ type Recorded struct {
 // problem's id. It does not group with other problems and ignores mutes:
 // the owner asked for it.
 func (s *Service) RecordOwner(ctx context.Context, rec Recorded) (string, error) {
+	return s.recordCapture(ctx, rec, nil)
+}
+
+func (s *Service) recordCapture(ctx context.Context, rec Recorded, client *clientRecording) (string, error) {
 	if s == nil || s.db == nil {
 		return "", errors.New("problems unavailable")
 	}
@@ -105,11 +110,14 @@ func (s *Service) RecordOwner(ctx context.Context, rec Recorded) (string, error)
 	earlier = earlier[max(0, len(earlier)-maxRecordedEarlierSteps):]
 	steps = steps[max(0, len(steps)-(MaxTimeline-2)):]
 	first := TimelineEntry{At: rec.Started, Kind: KindAction, Text: recordingStarted}
+	if client != nil {
+		first.Text = clientDiagnosticsLabel
+	}
 	if note := strings.TrimSpace(rec.Note); note != "" {
 		first.Detail = map[string]string{"note": clip(Scrub(note), 500)}
 	}
 	last := TimelineEntry{At: rec.Finished, Kind: KindAction, Text: recordingFinished}
-	if s.opts.Logs != nil {
+	if s.opts.Logs != nil && client == nil {
 		last.Logs = s.opts.Logs(rec.Started.Add(-logsBefore), rec.Finished, MaxLogLines, nil)
 		for i := range last.Logs {
 			last.Logs[i] = scrubLine(last.Logs[i])
@@ -119,25 +127,45 @@ func (s *Service) RecordOwner(ctx context.Context, rec Recorded) (string, error)
 
 	s.recordMu.Lock()
 	defer s.recordMu.Unlock()
-	if _, err := s.get(ctx, s.db, id); err == nil {
-		return id, nil
-	} else if !errors.Is(err, ErrNotFound) {
-		return "", err
+	if client == nil {
+		if _, err := s.get(ctx, s.db, id); err == nil {
+			return id, nil
+		} else if !errors.Is(err, ErrNotFound) {
+			return "", err
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
+	if client != nil {
+		if err := client.admit(ctx, tx); err != nil {
+			return "", err
+		}
+		info := client.view.Client
+		r.Facts["clientReport"] = info.ReportID
+		r.Facts["clientViewer"] = info.Viewer
+		r.Facts["clientDevice"] = info.Device
+		r.Facts["clientVersion"] = info.AppVersion
+		r.Headline = problemHeadline(r).english
+	}
 	if err := s.insert(ctx, tx, r); err != nil {
 		return "", err
 	}
 	timeline := append([]TimelineEntry{first}, earlier...)
 	timeline = append(timeline, steps...)
-	timeline = append(timeline, last)
-	for _, st := range timeline {
-		st.Detail = scrubDetail(st.Detail)
-		if _, err := s.addStep(ctx, tx, id, st); err != nil {
+	if client == nil {
+		timeline = append(timeline, last)
+	}
+	for i := range timeline {
+		timeline[i].Detail = scrubDetail(timeline[i].Detail)
+	}
+	if _, err := s.addSteps(ctx, tx, id, timeline); err != nil {
+		return "", err
+	}
+	if client != nil {
+		if err := client.save(ctx, tx, id, s.now()); err != nil {
 			return "", err
 		}
 	}

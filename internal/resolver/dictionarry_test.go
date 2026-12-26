@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -204,8 +205,11 @@ func dictionarryTestFiles() map[string]string {
 
 func TestDictionarryCompilesOrderedOpsAndResolvesProfiles(t *testing.T) {
 	tarBytes := buildDictionarryTarGz(t, dictionarryTestFiles())
+	corrupt := bytes.Clone(tarBytes)
+	corrupt[len(corrupt)-8] ^= 1 // gzip checksum
 	var fetches atomic.Int32
 	var down atomic.Bool
+	var damaged atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fetches.Add(1)
 		if down.Load() {
@@ -213,6 +217,10 @@ func TestDictionarryCompilesOrderedOpsAndResolvesProfiles(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-gzip")
+		if damaged.Load() {
+			_, _ = w.Write(corrupt)
+			return
+		}
 		_, _ = w.Write(tarBytes)
 	}))
 	t.Cleanup(srv.Close)
@@ -330,8 +338,15 @@ func TestDictionarryCompilesOrderedOpsAndResolvesProfiles(t *testing.T) {
 		t.Fatalf("unexpected score=%d matches=%+v", score, matches)
 	}
 
-	// Stale cache is served when upstream fails after TTL.
+	// A refresh with a damaged gzip trailer leaves the last good catalog in place.
+	good, lastGoodAt := d.cached, d.at
 	now = now.Add(2 * time.Hour)
+	damaged.Store(true)
+	if stale, err := d.catalog(t.Context()); stale != good || !errors.Is(err, ErrDictionarryUnavailable) || !strings.Contains(err.Error(), "corrupt gzip archive") || d.at != lastGoodAt {
+		t.Fatalf("refresh retained original=%t timestamp=%t error=%v", stale == good, d.at == lastGoodAt, err)
+	}
+
+	// Stale cache is served when upstream fails after TTL.
 	down.Store(true)
 	if stale, err := d.Profiles(context.Background(), AppRadarr); err != nil || len(stale) != 2 {
 		t.Fatalf("expected stale cache on upstream failure, got %v %v", stale, err)
@@ -352,11 +367,56 @@ func TestDictionarryRejectsUnsafeSQLAndDuplicateOps(t *testing.T) {
 	}
 }
 
+func TestDictionarryRejectsIncompleteCatalogs(t *testing.T) {
+	var profiles strings.Builder
+	for i := 0; i < dictionarryMaxProfiles; i++ {
+		fmt.Fprintf(&profiles, "INSERT INTO quality_profiles (name) VALUES ('Fixture %d');\n", i)
+	}
+	for _, tc := range []struct{ name, operation, want string }{
+		{"invalid column type", "UPDATE quality_profiles SET upgrades_allowed = 'invalid' WHERE name = '1080p Efficient';", "read profiles"},
+		{"invalid profile", "INSERT INTO quality_profiles (name) VALUES (' '); INSERT INTO quality_profile_qualities (quality_profile_name, quality_name, position) VALUES (' ', 'WEBDL-1080p', 0);", "name and items are required"},
+		{"oversized field", "UPDATE quality_profiles SET description = '" + strings.Repeat("x", dictionarryMaxCatalogField+1) + "';", "catalog text exceeds"},
+		{"too many profiles", profiles.String(), "profiles exceeds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := dictionarryTestFiles()
+			files["ops/2.fixture.sql"] = tc.operation
+			got, err := compileDictionarryArchive(t.Context(), buildDictionarryTarGz(t, files))
+			if got != nil || !errors.Is(err, ErrDictionarryUnavailable) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("catalog returned=%t error=%v, want %q", got != nil, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDictionarrySkipsProfilesWithoutPlayableQualities(t *testing.T) {
+	files := dictionarryTestFiles()
+	files["ops/2.legacy.sql"] = `
+		INSERT INTO quality_profiles (name) VALUES ('Legacy profile');
+		INSERT INTO quality_profile_qualities (quality_profile_name, quality_name, position)
+		VALUES ('Legacy profile', 'Raw-HD', 0);
+	`
+	cat, err := compileDictionarryArchive(t.Context(), buildDictionarryTarGz(t, files))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, app := range []string{AppRadarr, AppSonarr} {
+		if got := cat.profiles[app]; len(got) != 2 || got[0].ID != "2160p-remux" || got[1].ID != "1080p-efficient" {
+			t.Fatalf("%s profiles = %+v", app, got)
+		}
+	}
+}
+
 func TestDictionarryCompilesBaseSQLDataset(t *testing.T) {
-	basePath := "/Users/braedonsaunders/.bb/thread-storage/thr_v375b2ntiq/issue128/base.sql"
+	// Dictionarry-Hub/database, ops/0.rosettarr.sql at
+	// 857e0b9a46ca2f387e3ac2aae75875ef017ea96d (the issue #128 snapshot).
+	basePath := os.Getenv("ETHER_TEST_DICTIONARRY_BASE_SQL")
+	if basePath == "" {
+		t.Skip("set ETHER_TEST_DICTIONARRY_BASE_SQL to the issue #128 snapshot")
+	}
 	baseBytes, err := os.ReadFile(basePath)
 	if err != nil {
-		t.Skip("local base.sql fixture not present")
+		t.Fatal(err)
 	}
 	files := map[string]string{
 		"pcd.json":            `{"dependencies":{"https://github.com/Dictionarry-Hub/schema":"1.1.0"}}`,

@@ -295,6 +295,8 @@ func corpusRows() []row {
 		// ---- Episodes ----
 		{name: "sonarr default", entries: []string{"v:Breaking Bad/Season 01/Breaking Bad - S01E01 - Pilot.mkv"},
 			want: []want{{rel: "Breaking Bad/Season 01/Breaking Bad - S01E01 - Pilot.mkv", kind: "episode", tmdb: 1396, season: 1, eps: []int{1}}}},
+		{name: "sonarr numeric episode title", entries: []string{"v:Breaking Bad/Season 01/Breaking Bad - S01E01 - 24 Hours.mkv"},
+			want: []want{{rel: "Breaking Bad/Season 01/Breaking Bad - S01E01 - 24 Hours.mkv", kind: "episode", tmdb: 1396, season: 1, eps: []int{1}}}},
 		{name: "sonarr bare season folder", entries: []string{"v:Breaking Bad/01/Breaking Bad - S01E02 - Cat's in the Bag.mkv"},
 			want: []want{{rel: "Breaking Bad/01/Breaking Bad - S01E02 - Cat's in the Bag.mkv", kind: "episode", tmdb: 1396, season: 1, eps: []int{2}}}},
 		{name: "flat show folder", entries: []string{"v:Breaking Bad/Breaking Bad S02E03.mkv"},

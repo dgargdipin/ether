@@ -371,6 +371,13 @@ func (s *Service) seedShowcase(ctx context.Context) error {
 	return nil
 }
 
+// showcaseStored reports whether every showcase channel has programmes.
+func (s *Service) showcaseStored(ctx context.Context) bool {
+	var stored bool
+	err := s.o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_showcase) AND NOT EXISTS(SELECT 1 FROM livetv_showcase WHERE refreshed_ms=0)`).Scan(&stored)
+	return err == nil && stored
+}
+
 func (s *Service) showcaseLoop() {
 	defer s.wg.Done()
 	timer := s.newTimer(5 * time.Minute)
@@ -381,6 +388,14 @@ func (s *Service) showcaseLoop() {
 		}
 	}
 	defer timer.Stop()
+	if s.o.Settled != nil && s.showcaseStored(s.serviceContext()) {
+		// Its channels play what they hold until then.
+		select {
+		case <-s.o.Settled:
+		case <-s.serviceContext().Done():
+			return
+		}
+	}
 	for {
 		wait := s.refreshShowcaseNext(s.serviceContext())
 		timer.Reset(wait)

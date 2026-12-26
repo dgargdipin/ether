@@ -203,6 +203,7 @@ func (s *Service) AddGuideTabs(ctx context.Context, req GuideTabSelection) (Guid
 	if err := tx.Commit(); err != nil {
 		return result, err
 	}
+	s.forgetSourceAuth(src.ID)
 	if len(add) > 0 {
 		s.bumpLineup()
 	} else if preferenceChanged {

@@ -709,7 +709,10 @@ func TestPlezyPlayVersionProbesNonAutoAndKeepsPlayedVersionInOwnSlot(t *testing.
 		t.Fatal(err)
 	}
 
-	rs := resolver.New(idx, nil, nil, cfg, resolver.Options{Now: nowFn})
+	// These copies are saved (verified, or cached on the debrid): Plex
+	// configured rows are filled from saved copies only.
+	saved := func(context.Context, *core.Title) []core.Release { return []core.Release{rel1080, rel4K1, rel4K2} }
+	rs := resolver.New(idx, nil, nil, cfg, resolver.Options{Now: nowFn, SavedVersionCandidates: saved})
 	defer rs.Close()
 
 	db, err := store.Open(context.Background(), dir)
@@ -1035,7 +1038,10 @@ func TestPlezyFirstPlayProbesAutoAndVersionsConcurrentlyAsSlotsFill(t *testing.T
 		t.Fatal(err)
 	}
 
-	rs := resolver.New(idx, nil, nil, cfg, resolver.Options{Now: nowFn})
+	// These copies are saved (verified, or cached on the debrid). The rows
+	// a client sees wait for the whole search; the probes do not.
+	saved := func(context.Context, *core.Title) []core.Release { return []core.Release{rel1080, rel4K} }
+	rs := resolver.New(idx, nil, nil, cfg, resolver.Options{Now: nowFn, SavedVersionCandidates: saved})
 	defer rs.Close()
 
 	db, err := store.Open(context.Background(), dir)

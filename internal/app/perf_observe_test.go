@@ -13,7 +13,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -121,7 +124,8 @@ func TestPerfObserverTracesAndLogsChattyRequests(t *testing.T) {
 		t.Fatalf("statement breakdown = %+v", recs[0].Statements)
 	}
 	out := logs.String()
-	if !strings.Contains(out, "request over performance budget") || !strings.Contains(out, "route=/chatty") || strings.Contains(out, "route=/quiet") {
+	if !strings.Contains(out, "request over performance budget") || !strings.Contains(out, "route=/chatty") || strings.Contains(out, "route=/quiet") ||
+		!strings.Contains(out, "go_goroutines=") || !strings.Contains(out, "go_sched_latency_p99=") {
 		t.Fatalf("budget log = %s", out)
 	}
 	if strings.Contains(out, "secret") {
@@ -182,6 +186,92 @@ func TestPerfObserverRetainsLateRequestWork(t *testing.T) {
 	}
 }
 
+func TestSweepSettlementJoinsWorkHandedOffByAppWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var work lifecycle.Activity
+		passes := 0
+		completed := make(chan struct{})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if !settleSweepWork(ctx, &work, func(context.Context) bool {
+			passes++
+			if passes == 1 {
+				work.Add()
+				go func() {
+					time.Sleep(time.Second)
+					close(completed)
+					work.Done()
+				}()
+			}
+			return true
+		}) {
+			t.Fatal("sweep did not settle")
+		}
+		if passes != 2 {
+			t.Fatalf("settled after %d App checks, want 2", passes)
+		}
+		select {
+		case <-completed:
+		default:
+			t.Fatal("sweep settled before the follow-up completed")
+		}
+	})
+}
+
+func TestSweepSettlementKeepsDeadlineForOpenWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var work lifecycle.Activity
+		work.Add()
+		defer work.Done()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if settleSweepWork(ctx, &work, func(context.Context) bool { return true }) || ctx.Err() != context.DeadlineExceeded {
+			t.Fatal("sweep settled with a job still running")
+		}
+	})
+}
+
+func TestStreamingResponseClassifiesPlexCompanionLongPolls(t *testing.T) {
+	cases := []struct {
+		target string
+		want   bool
+	}{
+		{"/player/proxy/poll?deviceClass=stb&protocolVersion=3", true},
+		{"/player/timeline/poll?wait=1&commandID=4", true},
+		{"/player/timeline/poll?wait=true", true},
+		{"/player/timeline/poll?commandID=4", false},
+		{"/player/timeline/poll?wait=0", false},
+		{"/player/playback/play", false},
+		{"/player/proxy/response", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		if got := streamingResponse("text/xml", req); got != tc.want {
+			t.Errorf("streamingResponse(text/xml, %q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+}
+
+// A held remote-control poll is not slow server work and must not log.
+func TestBudgetIgnoresPlexCompanionLongPollWait(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		warns  bool
+	}{
+		{"/player/proxy/poll", false},
+		{"/player/timeline/poll?wait=1", false},
+		{"/player/timeline/poll", true},
+	} {
+		var logs bytes.Buffer
+		p := &perfObserver{log: slog.New(slog.NewTextHandler(&logs, nil)), lastWarn: map[string]time.Time{}}
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		p.budget("plex", req, "text/xml", 20*time.Second, &store.QueryStats{}, http.StatusOK, "", store.QueryWaitTimes{}, 0, 0, "", nil)
+		if got := strings.Contains(logs.String(), "request over performance budget"); got != tc.warns {
+			t.Errorf("%s: warned = %v, want %v: %s", tc.target, got, tc.warns, &logs)
+		}
+	}
+}
+
 func TestStreamingResponseClassifiesLiveSoftSubtitles(t *testing.T) {
 	cases := []struct {
 		ct, path string
@@ -198,5 +288,46 @@ func TestStreamingResponseClassifiesLiveSoftSubtitles(t *testing.T) {
 		if got := streamingResponse(tc.ct, req); got != tc.want {
 			t.Errorf("streamingResponse(%q, %q) = %v, want %v", tc.ct, tc.path, got, tc.want)
 		}
+	}
+}
+
+// Opening a screen must never write. A fast GET that writes is below every
+// budget, so it is named on its own line with the statement that wrote.
+func TestPerfObserverNamesWritesOnReadRequests(t *testing.T) {
+	db, err := store.OpenPath(t.Context(), filepath.Join(t.TempDir(), "perf.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE probe_writes(id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	p := newPerfObserver(slog.New(slog.NewTextHandler(&logs, nil)))
+	h := p.wrap("plex", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var one int
+		if err := db.QueryRowContext(r.Context(), `SELECT 1`).Scan(&one); err != nil {
+			t.Error(err)
+		}
+		if r.URL.Path != "/read" {
+			if _, err := db.ExecContext(r.Context(), `INSERT INTO probe_writes(id) VALUES(1)`); err != nil {
+				t.Error(err)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/read", nil),
+		httptest.NewRequest(http.MethodPost, "/save", nil),
+		httptest.NewRequest(http.MethodGet, "/writes", nil),
+	} {
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	p.close()
+	out := logs.String()
+	if strings.Count(out, "read request wrote to the database") != 1 || !strings.Contains(out, "route=/writes") ||
+		!strings.Contains(out, `write1="INSERT INTO probe_writes`) || strings.Contains(out, "route=/read") || strings.Contains(out, "route=/save") {
+		t.Fatalf("write log = %s", out)
 	}
 }

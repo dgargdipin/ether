@@ -56,7 +56,7 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 		Name:        "Primary IPTV",
 		Kind:        "m3u",
 		PlaylistURL: srv.URL + "/ok.m3u",
-	})
+	}, true)
 	if err != nil {
 		t.Fatalf("importSourceLogged ok: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gOK.SourceID != imported.ID || gOK.Channels != 1 {
+	if gOK.SourceID != imported.ID || gOK.Channels != 1 || !gOK.Scheduled {
 		t.Fatalf("unexpected guide refreshed: %+v", gOK)
 	}
 
@@ -80,7 +80,7 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 		Kind:        "m3u",
 		PlaylistURL: srv.URL + "/auth.m3u",
 		UpdatedAt:   prevUpdated,
-	}); err == nil {
+	}, false); err == nil {
 		t.Fatal("expected 401 import failure")
 	}
 	evAuth := rec.WaitFor(t, events.EventLiveTVProviderAuthFailed, time.Second)

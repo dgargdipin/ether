@@ -29,13 +29,13 @@ func TestPlexProxyPreservesDecisionQueryOrder(t *testing.T) {
 	}
 	proxy := httptest.NewServer(rec)
 	defer proxy.Close()
-	req, _ := http.NewRequest("GET", proxy.URL+"/video/:/transcode/universal/decision?hasMDE=1&path=%2Flibrary%2Fmetadata%2F11974&directPlay=0&protocol=hls&X-Plex-Client-Identifier=owner-client-id&X-Plex-Session-Identifier=owner-session-id&session=owner-session&X-Plex-Device-Name=Braedons-MacBook", nil)
+	req, _ := http.NewRequest("GET", proxy.URL+"/video/:/transcode/universal/decision?hasMDE=1&path=%2Flibrary%2Fmetadata%2F11974&directPlay=0&protocol=hls&X-Plex-Client-Identifier=owner-client-id&X-Plex-Session-Identifier=owner-session-id&session=owner-session&X-Plex-Device-Name=Owners-MacBook", nil)
 	req.Header.Set("Accept", "application/xml")
 	req.Header.Set("X-Plex-Product", "Plex Web")
 	req.Header.Set("X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)")
 	req.Header.Set("X-Plex-Token", "secret-token")
 	req.Header.Set("X-Plex-Client-Identifier", "owner-client-id")
-	req.Header.Set("X-Plex-Device-Name", "Braedons-MacBook")
+	req.Header.Set("X-Plex-Device-Name", "Owners-MacBook")
 	req.Header.Set("X-Plex-Model", "MacBookPro18,3")
 	resp, err := proxy.Client().Do(req)
 	if err != nil {
@@ -97,9 +97,9 @@ func TestPlexProxyRedactsOwnerIdentifiers(t *testing.T) {
 	}
 	proxy := httptest.NewServer(rec)
 	defer proxy.Close()
-	req, _ := http.NewRequest("GET", proxy.URL+"/library/sections?X-Plex-Client-Identifier=owner-client-id&X-Plex-Session-Identifier=owner-session-id&session=owner-session&X-Plex-Device-Name=Braedons-MacBook&X-Plex-Model=MacBookPro18%2C3", nil)
+	req, _ := http.NewRequest("GET", proxy.URL+"/library/sections?X-Plex-Client-Identifier=owner-client-id&X-Plex-Session-Identifier=owner-session-id&session=owner-session&X-Plex-Device-Name=Owners-MacBook&X-Plex-Model=MacBookPro18%2C3", nil)
 	req.Header.Set("X-Plex-Client-Identifier", "owner-client-id")
-	req.Header.Set("X-Plex-Device-Name", "Braedons-MacBook")
+	req.Header.Set("X-Plex-Device-Name", "Owners-MacBook")
 	req.Header.Set("X-Plex-Model", "MacBookPro18,3")
 	resp, err := proxy.Client().Do(req)
 	if err != nil {
@@ -107,7 +107,7 @@ func TestPlexProxyRedactsOwnerIdentifiers(t *testing.T) {
 	}
 	resp.Body.Close()
 	entry := readEntry(t, dir, 1)
-	leaks := []string{"owner-client-id", "owner-session-id", "owner-session", "Braedons-MacBook", "MacBookPro18,3"}
+	leaks := []string{"owner-client-id", "owner-session-id", "owner-session", "Owners-MacBook", "MacBookPro18,3"}
 	blob := entry.Request.Path + " " + entry.Request.Headers.Get("X-Plex-Client-Identifier") + " " + entry.Request.Headers.Get("X-Plex-Device-Name") + " " + entry.Request.Headers.Get("X-Plex-Model")
 	for _, leak := range leaks {
 		if strings.Contains(blob, leak) {

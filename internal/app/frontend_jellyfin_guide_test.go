@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 func TestMountedJellyfinAndroidTVGuide(t *testing.T) {
@@ -94,7 +95,7 @@ func TestMountedJellyfinAndroidTVGuide(t *testing.T) {
 				budget += 8
 			}
 			if queries > budget {
-				t.Fatalf("IsAiring=%s: used %d queries, budget %d", airing, queries, budget)
+				perfbudget.Exceeded(t, "IsAiring=%s, channels=%d: used %d queries, budget %d", airing, channels, queries, budget)
 			}
 		}
 		if channels != 200 {

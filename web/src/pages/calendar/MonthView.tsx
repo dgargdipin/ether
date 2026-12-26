@@ -96,7 +96,7 @@ export function MonthView({
         {weekdays.map((d) => (
           <div
             key={d}
-            className="px-2 py-2 text-[11px] font-semibold uppercase tracking-wider text-fg-subtle"
+            className="px-2 py-2 text-[11px] font-semibold uppercase tracking-wider text-fg-subtle max-sm:px-1 max-sm:text-center"
           >
             {formatDay.weekday(d)}
           </div>
@@ -150,7 +150,7 @@ export function MonthView({
                     }
                   }}
                   className={cn(
-                    "group/day relative flex min-h-0 min-w-0 flex-col gap-1 overflow-hidden p-1.5 outline-none transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60",
+                    "group/day relative flex min-h-0 min-w-0 flex-col gap-1 overflow-hidden p-1.5 outline-none transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60 max-sm:p-1",
                     "bg-bg",
                     !inMonth && "[&>*]:opacity-55",
                     isToday && "bg-primary/[0.06]",
@@ -164,9 +164,16 @@ export function MonthView({
                       aria-haspopup="dialog"
                       aria-label={t("Show {day}", { day: formatDay.long(day) })}
                       onClick={() => onSelectDay(day)}
-                      className={cn(dayNumber, "hover:ring-2 hover:ring-border-strong")}
+                      className="group/btn inline-flex items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 max-sm:min-h-10 max-sm:w-full"
                     >
-                      {label}
+                      <span
+                        className={cn(
+                          dayNumber,
+                          "group-hover/btn:ring-2 group-hover/btn:ring-border-strong",
+                        )}
+                      >
+                        {label}
+                      </span>
                     </button>
                     {list.length ? (
                       <span className="pointer-events-none hidden text-[10px] font-medium tabular-nums text-fg-subtle sm:inline">
@@ -175,7 +182,7 @@ export function MonthView({
                     ) : null}
                   </div>
                   {/* Narrow screens: a dot per release; tap the day for its list. */}
-                  <div className="pointer-events-none flex flex-wrap gap-1 sm:hidden">
+                  <div className="pointer-events-none flex flex-wrap justify-center gap-1 sm:hidden">
                     {list.slice(0, 6).map((e) => (
                       <StateDot key={e.id} state={stateOn(e, today)} />
                     ))}

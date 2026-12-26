@@ -2,6 +2,8 @@ package experience
 
 import (
 	"context"
+	"time"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -30,11 +32,50 @@ func (s PostPlaySelection) Row(ctx context.Context, viewer *core.User, count int
 	}
 	kept := items[:0:0]
 	for _, item := range items {
-		if s.Visibility.TitleAllowed(viewer, &item) {
+		if s.Visibility.TitleAllowedContext(ctx, viewer, &item) {
 			kept = append(kept, item)
 		}
 	}
 	return PostPlayRow{Purpose: "recommendation", Items: kept}
+}
+
+// PrepareRelatedRows reads candidates while the picks are loading. Apply
+// policy and deduplication later, when the higher-priority keys are known.
+func (s PostPlaySelection) PrepareRelatedRows(ctx context.Context, viewer *core.User, count int) func(map[core.RatingKey]bool) ([]core.Hub, error) {
+	if s.Related == nil {
+		return func(map[core.RatingKey]bool) ([]core.Hub, error) { return nil, nil }
+	}
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	sourceCtx := ctx
+	cancel := func() {}
+	if deadline, ok := ctx.Deadline(); ok {
+		sourceCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/4))
+	}
+	load := s.Related
+	hubs, err := load(sourceCtx, count)
+	cancel()
+	s.Related = func(ctx context.Context, fetch int) ([]core.Hub, error) {
+		if fetch == count {
+			return hubs, err
+		}
+		sourceCtx := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok {
+			sourceCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/2))
+		}
+		next, err := load(sourceCtx, fetch)
+		expired := sourceCtx.Err() != nil
+		cancel()
+		if err != nil || expired {
+			// The first page is still usable if the backfill timed out.
+			return hubs, nil
+		}
+		hubs = next
+		return hubs, nil
+	}
+	return func(seen map[core.RatingKey]bool) ([]core.Hub, error) {
+		return s.RelatedRows(ctx, viewer, count, seen)
+	}
 }
 
 func (s PostPlaySelection) RelatedRows(ctx context.Context, viewer *core.User, count int, seen map[core.RatingKey]bool) ([]core.Hub, error) {
@@ -84,31 +125,6 @@ func (s PostPlaySelection) RelatedRows(ctx context.Context, viewer *core.User, c
 		hub := hubs[row.Index]
 		hub.Items = row.Items
 		out = append(out, hub)
-	}
-	return out, nil
-}
-
-// AssemblePostPlay retains next-up, personal picks and related row ordering.
-// Rendering runs at each original boundary, before fetching the next source.
-func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, viewer *core.User, key core.RatingKey, count int,
-	next func() (core.RatingKey, P, bool), picks func(PostPlayRow) (P, bool), render func(core.Hub) P) ([]P, error) {
-	var out []P
-	seen := map[core.RatingKey]bool{key: true}
-	if key, row, ok := next(); ok {
-		out = append(out, row)
-		seen[key] = true
-	}
-	if row := selection.Row(ctx, viewer, count, seen); len(row.Items) > 0 {
-		if projected, ok := picks(row); ok {
-			out = append(out, projected)
-		}
-	}
-	related, err := selection.RelatedRows(ctx, viewer, count, seen)
-	if err != nil {
-		return out, err
-	}
-	for _, row := range related {
-		out = append(out, render(row))
 	}
 	return out, nil
 }

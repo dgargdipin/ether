@@ -14,11 +14,30 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/archive/archivetest"
 )
 
 // These invariants cover format-independent wire ranges, solid dependencies,
 // header-only enumeration, and refusal before allocating/decompressing input.
+func TestDataArchiveZstdZIP(t *testing.T) {
+	payload := []byte("local ZIP member compressed with Zstandard")
+	raw := dataZIP(t, "member.bin", archive.ZIPMethodZstd, payload)
+	a, err := openDataArchive(t.Context(), bytes.NewReader(raw), defaultDataLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := a.open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("member = %q, %v; want %q", got, err, payload)
+	}
+}
+
 func TestDataArchiveFormats(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{"lzma.7z", "lzma2.7z", "store4.rar", "store5.rar"} {

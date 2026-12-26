@@ -3,12 +3,19 @@ package core
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 // ErrPrepareSlow indicates that preparation continues after the caller's wait.
 var ErrPrepareSlow = errors.New("playback preparation is still running")
+
+// ErrPlaybackSourceTimeout means a startup deadline expired and preparation ended.
+var ErrPlaybackSourceTimeout = errors.New(CopyCheckTimeoutMessage)
+
+// PlayStartBudget bounds foreground source discovery and pre-open health work.
+const PlayStartBudget = 5 * time.Second
 
 // PlaybackPrepareWithin joins a shared source preparation. A positive wait
 // permits ErrPrepareSlow while preparation continues; a non-positive wait
@@ -56,6 +63,8 @@ type PrewarmOptions struct {
 	// MetadataOnly prepares tracks for an opened detail page without
 	// prefetching the playback window.
 	MetadataOnly bool `json:"-"`
+	// ExactVersion is a version explicitly selected for tap-time preparation.
+	ExactVersion string `json:"-"`
 }
 
 // Prewarmer is implemented by playback managers that can resolve, open,
@@ -160,6 +169,54 @@ type PlayMetadataProber interface {
 	ProbePlayMetadata(context.Context, *User, RatingKey, ClientCaps) error
 }
 
+// PlexTapCandidateHooks lets the playback manager read the ranked lead's
+// headers independently of the resolver's validation and the playback open.
+type PlexTapCandidateHooks struct {
+	Choose  func(Release)
+	Payload func(Release, []byte)
+}
+
+type plexTapCandidateKey struct{}
+
+func WithPlexTapCandidateHooks(ctx context.Context, hooks PlexTapCandidateHooks) context.Context {
+	return context.WithValue(ctx, plexTapCandidateKey{}, hooks)
+}
+
+func PlexTapCandidateFrom(ctx context.Context) PlexTapCandidateHooks {
+	hooks, _ := ctx.Value(plexTapCandidateKey{}).(PlexTapCandidateHooks)
+	return hooks
+}
+
+type missingUsenetCheckKey struct{}
+
+// WithMissingUsenetCheck observes a completed check that found missing
+// articles. The release ID is used only to deduplicate playback events.
+func WithMissingUsenetCheck(ctx context.Context, observe func(string, time.Duration)) context.Context {
+	return context.WithValue(ctx, missingUsenetCheckKey{}, observe)
+}
+
+func ReportMissingUsenetCheck(ctx context.Context, releaseID string, elapsed time.Duration) {
+	if observe, ok := ctx.Value(missingUsenetCheckKey{}).(func(string, time.Duration)); ok {
+		observe(releaseID, elapsed)
+	}
+}
+
+type plexTapPreparationKey struct{}
+
+// SelectedSourcePreparationTimeout bounds how long the queue and its track
+// menus wait for the selected file. The preparation can finish for Play.
+const SelectedSourcePreparationTimeout = 15 * time.Second
+
+// WithPlexTapPreparation marks a detached source resolve for a Plex Play tap.
+func WithPlexTapPreparation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, plexTapPreparationKey{}, true)
+}
+
+func PlexTapPreparation(ctx context.Context) bool {
+	tap, _ := ctx.Value(plexTapPreparationKey{}).(bool)
+	return tap
+}
+
 type queuePlayProbeKey struct{}
 
 // WithQueuePlayProbe marks a play probe whose caller supplies the shared
@@ -217,6 +274,64 @@ type nextEpisodePreparation struct {
 // of previous. Playback supplies the live session check before resolution.
 func WithNextEpisodePreparation(ctx context.Context, previous RatingKey, playing func() bool) context.Context {
 	return context.WithValue(ctx, nextEpisodePreparationKey{}, nextEpisodePreparation{previous, playing})
+}
+
+// NextEpisodeAllowance is what preparing one episode ahead may cost at the
+// indexers: one search and one NZB (or .torrent file). Every attempt for the
+// episode, from any device, shares it, so repeated progress reports cannot
+// spend more.
+type NextEpisodeAllowance struct {
+	searched, downloaded atomic.Bool
+}
+
+// TakeDownload claims the episode's one download. ReturnDownload gives it
+// back when no indexer was asked.
+func (a *NextEpisodeAllowance) TakeDownload() bool { return a.downloaded.CompareAndSwap(false, true) }
+func (a *NextEpisodeAllowance) ReturnDownload()    { a.downloaded.Store(false) }
+
+type nextEpisodeAllowanceKey struct{}
+
+func WithNextEpisodeAllowance(ctx context.Context, a *NextEpisodeAllowance) context.Context {
+	return context.WithValue(ctx, nextEpisodeAllowanceKey{}, a)
+}
+
+func NextEpisodeAllowanceFrom(ctx context.Context) *NextEpisodeAllowance {
+	a, _ := ctx.Value(nextEpisodeAllowanceKey{}).(*NextEpisodeAllowance)
+	return a
+}
+
+// WithNextEpisodeSearch claims the episode's one search and returns the
+// context to run it with: each indexer is asked its primary query once, as
+// background use. ok is false when the search is spent or not allowed.
+func WithNextEpisodeSearch(ctx context.Context) (_ context.Context, ok bool) {
+	a := NextEpisodeAllowanceFrom(ctx)
+	if !NextEpisodeDownload(ctx) || !a.searched.CompareAndSwap(false, true) {
+		return ctx, false
+	}
+	var mu sync.Mutex
+	asked := map[string]bool{}
+	ctx = context.WithValue(ctx, cachedIndexerSearchKey{}, false)
+	return WithAdmittedBackgroundSearch(WithQuotaBudget(ctx, func(ctx context.Context, resource, source string, n int64) error {
+		switch {
+		case n < 0, resource == "debrid", resource == "hit" && IndexerPurpose(ctx) == IndexerPurposeCaps:
+			return nil
+		case resource != "hit" && resource != "search":
+			return ErrBudgetExhausted
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if asked[source] {
+			return ErrBudgetExhausted
+		}
+		asked[source] = true
+		return nil
+	})), true
+}
+
+// NextEpisodeDownload reports next-episode preparation that may spend its
+// allowance: the owner has the preparation on (WithSpeculativeGrabs).
+func NextEpisodeDownload(ctx context.Context) bool {
+	return NextEpisodeAllowanceFrom(ctx) != nil && SpeculativeGrabsAllowed(ctx)
 }
 
 // NextEpisodePreparation returns the preceding episode and its live session check.

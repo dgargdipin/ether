@@ -64,25 +64,23 @@ func (s *Service) TitleMatchesChanged(ids []int64) {
 
 func (s *Service) applyRemote(_ context.Context, hints []string, all bool) {
 	if all {
-		s.idx.invalidate()
 		s.mu.Lock()
 		s.members = map[int64]*memberSet{}
 		s.personal = map[string]personalEntry{}
 		s.failed = map[buildKey]time.Time{}
+		s.scan.resetLocked()
 		s.mu.Unlock()
 		return
 	}
 	ids := make(map[int64]struct{})
 	for _, h := range hints {
 		kind, arg, _ := strings.Cut(h, ":")
-		switch kind {
-		case "index":
-			s.idx.invalidate()
-		case "collection":
-			for value := range strings.SplitSeq(arg, ",") {
-				if id, err := strconv.ParseInt(value, 10, 64); err == nil {
-					ids[id] = struct{}{}
-				}
+		if kind != "collection" {
+			continue
+		}
+		for value := range strings.SplitSeq(arg, ",") {
+			if id, err := strconv.ParseInt(value, 10, 64); err == nil {
+				ids[id] = struct{}{}
 			}
 		}
 	}

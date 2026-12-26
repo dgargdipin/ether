@@ -34,15 +34,15 @@ func TestUnlimitedDailyLimitBypassesAssumedBudgetAndSpeculativeShare(t *testing.
 		t.Fatalf("FeedSources() = %+v", feeds)
 	}
 
-	// Spend past AssumedDailyLimit (1000) in both warmup and background feed
+	// Spend past AssumedDailyLimit (1000) in availability and background feed
 	// contexts: an explicitly unlimited indexer must not be throttled by
 	// AssumedDailyLimit, maxDailyFeedHits, or ErrSpeculativeShare.
-	warmupCtx := core.WithUnattendedSearch(core.WithIndexerPurpose(context.Background(), core.IndexerPurposeWarmup))
+	availabilityCtx := core.WithIndexerPurpose(context.Background(), core.IndexerPurposeAvailability)
 	feedCtx := core.WithUnattendedSearch(core.WithIndexerPurpose(context.Background(), core.IndexerPurposeFeed))
 
 	for i := 0; i < config.AssumedDailyLimit+50; i++ {
-		if err := c.reserve(warmupCtx, "hit"); err != nil {
-			t.Fatalf("warmup reserve %d failed on unlimited indexer: %v", i, err)
+		if err := c.reserve(availabilityCtx, "hit"); err != nil {
+			t.Fatalf("availability reserve %d failed on unlimited indexer: %v", i, err)
 		}
 		if err := c.reserve(feedCtx, "hit"); err != nil {
 			t.Fatalf("background feed reserve %d failed on unlimited indexer: %v", i, err)

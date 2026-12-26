@@ -16,6 +16,14 @@ func (im *Images) HasCatalogPosterVariants() bool {
 	return im != nil && im.o.PosterVariants != nil
 }
 
+// ReadPluginItemArtwork reads an absolute URL from a projected plugin item.
+func (im *Images) ReadPluginItemArtwork(ctx context.Context, pluginID, path string) ([]byte, string, error) {
+	if im.o.PluginItemArtwork == nil {
+		return nil, "", core.ErrNotAvailable
+	}
+	return im.o.PluginItemArtwork(ctx, pluginID, path)
+}
+
 // GetCatalogPoster upgrades undersized automatic artwork on demand. Explicit
 // owner artwork and independently selected variants use their own read paths.
 func (im *Images) GetCatalogPoster(ctx context.Context, title *core.Title, path, language string, width int) ([]byte, string, error) {
@@ -23,6 +31,11 @@ func (im *Images) GetCatalogPoster(ctx context.Context, title *core.Title, path,
 	read := func(ctx context.Context, path string, width int) ([]byte, string, error) {
 		if ValidPath(path) {
 			return im.Get(ctx, path, width)
+		}
+		if title != nil && title.Key.IsPluginKey() && (strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://")) {
+			if pluginID := title.ItemRef.Plugin(); pluginID != "" && im.o.PluginItemArtwork != nil {
+				return im.ReadPluginItemArtwork(ctx, pluginID, path)
+			}
 		}
 		if sizePath, ok := im.tmdbKeyFromURL(path); ok {
 			_, filename, _ := strings.Cut(sizePath, "/")

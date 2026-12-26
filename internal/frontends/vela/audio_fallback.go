@@ -72,6 +72,7 @@ func (i *instance) audioFallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if selected := strconv.Itoa(track); s.plan["selectedAudioTrackId"] != selected {
 		s.plan["selectedAudioTrackId"] = selected
+		i.setVideoLoudness(s.plan, s.item, s.media, track)
 		s.publish("plan")
 	}
 	send(w, 200, object{"id": result.ID, "audioGeneration": result.Generation, "trackId": b.TrackID, "url": result.URL, "mimeType": "application/vnd.apple.mpegurl", "codec": "mp4a.40.2", "timelineOriginSeconds": float64(0)})

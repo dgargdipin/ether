@@ -189,7 +189,7 @@ export function PluginBrowse({
     <div className={embedded ? "library-catalog" : "catalog-scroll app-scroll"}>
       {liveTabs.length > 0 ? (
         <div
-          className="catalog-toolbar justify-start! py-1!"
+          className="catalog-toolbar flex-wrap justify-start! py-1!"
           role="tablist"
           aria-label={t("Browse views")}
         >
@@ -199,7 +199,7 @@ export function PluginBrowse({
             aria-selected={!activeLiveTab}
             onClick={() => update({ liveTab: "" })}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors",
+              "inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors max-md:min-h-10",
               !activeLiveTab
                 ? "border-primary bg-primary-subtle text-primary"
                 : "border-border bg-surface text-fg-muted hover:text-fg",
@@ -218,7 +218,7 @@ export function PluginBrowse({
                 aria-selected={selectedTab}
                 onClick={() => update({ liveTab: liveTab.key })}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors",
+                  "inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors max-md:min-h-10",
                   selectedTab
                     ? "border-primary bg-primary-subtle text-primary"
                     : "border-border bg-surface text-fg-muted hover:text-fg",

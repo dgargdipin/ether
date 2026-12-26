@@ -1,6 +1,6 @@
 {
   "name": "@ether/plugin-sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "TypeScript and JavaScript SDK for Ether plugins (hosted WASM/QuickJS and HTTP/tunnel sidecars).",
   "type": "module",

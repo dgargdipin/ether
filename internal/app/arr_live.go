@@ -133,6 +133,7 @@ type arrEvent struct {
 	EpisodeFile   arrEventFile   `json:"episodeFile"`
 	Renamed       []arrEventFile `json:"renamedEpisodeFiles"`
 	RenamedMovies []arrEventFile `json:"renamedMovieFiles"`
+	DeletedFiles  []arrEventFile `json:"deletedFiles"`
 }
 
 type arrEventFile struct {
@@ -140,6 +141,46 @@ type arrEventFile struct {
 	PreviousPath         string `json:"previousPath"`
 	RelativePath         string `json:"relativePath"`
 	PreviousRelativePath string `json:"previousRelativePath"`
+}
+
+type arrFileMove struct{ from, to string }
+
+func arrEventPath(folder, path, relativePath string) string {
+	if path != "" {
+		return slashArrPath(path)
+	}
+	if folder != "" && relativePath != "" {
+		return strings.TrimRight(slashArrPath(folder), "/") + "/" + slashArrPath(relativePath)
+	}
+	return ""
+}
+
+func (e arrEvent) fileMoves() []arrFileMove {
+	var moves []arrFileMove
+	add := func(folder string, file arrEventFile) {
+		from := arrEventPath(folder, file.PreviousPath, file.PreviousRelativePath)
+		to := arrEventPath(folder, file.Path, file.RelativePath)
+		if from != "" && to != "" && from != to {
+			moves = append(moves, arrFileMove{from: from, to: to})
+		}
+	}
+	for _, file := range e.Renamed {
+		add(e.Series.Path, file)
+	}
+	for _, file := range e.RenamedMovies {
+		add(e.Movie.FolderPath, file)
+	}
+	if e.Type == "Download" {
+		folder, file := e.Movie.FolderPath, e.MovieFile
+		if e.Series.ID > 0 {
+			folder, file = e.Series.Path, e.EpisodeFile
+		}
+		if file.PreviousPath == "" && file.PreviousRelativePath == "" && len(e.DeletedFiles) == 1 {
+			file.PreviousPath = arrEventPath(folder, e.DeletedFiles[0].Path, e.DeletedFiles[0].RelativePath)
+		}
+		add(folder, file)
+	}
+	return moves
 }
 
 // filePaths lists the Arr paths an event touched, so the local
@@ -224,7 +265,10 @@ func (a *App) receiveArrEvent(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	pending := queuedArrEvent{connection: row, itemID: itemID, event: event.Type, paths: event.filePaths()}
+	pending := queuedArrEvent{connection: row, itemID: itemID, event: event.Type, paths: event.filePaths(), moves: event.fileMoves()}
+	for _, move := range pending.moves {
+		pending.paths = append(pending.paths, move.from, move.to)
+	}
 	if !a.arrMu.TryLock() {
 		// An Arr can deliver a webhook while serving our Add request. Acknowledge
 		// it without waiting on the lock held by that same request.
@@ -246,6 +290,7 @@ type queuedArrEvent struct {
 	itemID     int
 	event      string
 	paths      []string
+	moves      []arrFileMove
 }
 
 func (a *App) drainArrEvents(ctx context.Context) {
@@ -282,7 +327,7 @@ func (a *App) applyArrEvent(parent context.Context, pending queuedArrEvent) int 
 		}
 	}
 	if err == nil {
-		err = a.refreshArrItem(ctx, row, itemID, item, nil)
+		err = a.refreshArrItemWithMoves(ctx, row, itemID, item, nil, pending.moves)
 	}
 	if err != nil {
 		if a.log != nil {
@@ -297,6 +342,10 @@ func (a *App) applyArrEvent(parent context.Context, pending queuedArrEvent) int 
 }
 
 func (a *App) refreshArrItem(ctx context.Context, row config.ArrIntegration, id int, item collections.ArrItem, title *core.Title) error {
+	return a.refreshArrItemWithMoves(ctx, row, id, item, title, nil)
+}
+
+func (a *App) refreshArrItemWithMoves(ctx context.Context, row config.ArrIntegration, id int, item collections.ArrItem, title *core.Title, moves []arrFileMove) error {
 	if a.catalog == nil || a.collections == nil {
 		return errors.New("Catalogue unavailable")
 	}
@@ -314,6 +363,16 @@ func (a *App) refreshArrItem(ctx context.Context, row config.ArrIntegration, id 
 		filesCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		item.EpisodeReadFailed = collections.ReadArrFiles(filesCtx, row, &item) != nil
 		cancel()
+		for _, move := range moves {
+			if sameArrPath(move.to, collections.ArrFilePath(item.Path, item.MovieFile)) && item.HasFile {
+				item.MovieFile.PreviousPath = move.from
+			}
+			for i := range item.EpisodePaths {
+				if sameArrPath(move.to, item.EpisodePaths[i].Path) {
+					item.EpisodePaths[i].PreviousPath = move.from
+				}
+			}
+		}
 		if err := a.catalog.UpsertCollectionTitles(ctx, []core.Title{*title}); err != nil {
 			return err
 		}

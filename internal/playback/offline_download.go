@@ -25,7 +25,7 @@ func (m *Manager) OpenOriginalDownload(ctx context.Context, viewer *core.Viewer,
 	defer cancel()
 	stop := context.AfterFunc(m.ctx, cancel)
 	defer stop()
-	ctx = withDeferredGenerationFills(ctx)
+	ctx = withDeferredGenerationFills(core.WithoutStartupArticle(ctx))
 
 	caps.Download, caps.OriginalDownload = true, true
 	caps.NoPlaybackTelemetry, caps.DeferSourceCodecValidation = true, true

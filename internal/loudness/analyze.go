@@ -76,6 +76,7 @@ func analyzeInput(ctx context.Context, ffmpeg, input, stream string, src io.Read
 	if err := cmd.Start(); err != nil {
 		return Result{}, err
 	}
+	defer cmd.Abort()
 	res, parseErr := parse(stderr)
 	_, _ = io.Copy(io.Discard, stderr)
 	waitErr := cmd.Wait()

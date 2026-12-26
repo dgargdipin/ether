@@ -25,5 +25,5 @@ func (m *Manager) AllowLaunchRelease(ctx context.Context, pluginID string) error
 	if !record.Manifest.HasCapability(CapKindResolver) {
 		return ErrPermissionDenied
 	}
-	return h.deny(record, grants, "sources", normLevel(record.Manifest.Ether.Permissions.Sources), SourcesPermissionAllowsAcquire)
+	return h.deny(ctx, record, grants, "sources", normLevel(record.Manifest.Ether.Permissions.Sources), SourcesPermissionAllowsAcquire)
 }

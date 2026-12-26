@@ -240,11 +240,27 @@ func TestRuntimeSettingsCacheAcrossNodes(t *testing.T) {
 	read("saved on another node")
 	hub.Kill("second")
 	write("saved during disconnect")
+	// While the second node's listener is down it cannot hear of the
+	// write, so it honestly keeps serving the stale value.
+	read("saved on another node")
 	hub.Node("second")
 	hub.Resync("second")
 	read("saved during disconnect")
 	hub.Kill("second")
 	write("saved without notification")
+	if store.DialectOf(db) == store.Postgres {
+		// On PostgreSQL this cache stays correct through NOTIFY plus a
+		// resync when the LISTEN connection reconnects. There is
+		// deliberately no TTL fallback: no amount of elapsed time may
+		// hide a missed invalidation, so the stale value is still
+		// served until the node reconnects and resyncs.
+		now = now.Add(time.Hour)
+		read("saved during disconnect")
+		hub.Node("second")
+		hub.Resync("second")
+		read("saved without notification")
+		return
+	}
 	now = now.Add(second.store.settingsCacheTTL)
 	read("saved without notification")
 }

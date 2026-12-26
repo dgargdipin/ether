@@ -36,6 +36,15 @@ func (s *Service) EnrichWithLocal(ctx context.Context, title *core.Title, user *
 				s.RememberVideoHash(title.Key, revision, hash, src.Size())
 			}
 		}
+		// NapiProjekt needs the first 10 MiB, read only from local files.
+		if title != nil && s.NapiProjektEnabled() {
+			if napi, err := NapiHash(src, src.Size()); err == nil {
+				s.RememberNapiHash(title.Key, release, napi)
+				if revision := core.SourceRevision(&core.PlaySession{Key: title.Key, Source: src}); revision != "" {
+					s.RememberNapiHash(title.Key, revision, napi)
+				}
+			}
+		}
 	}
 	sidecars, err := s.MergeReleaseSidecars(ctx, title, user, info.Streams, local, release, hash, pref)
 	if err != nil {

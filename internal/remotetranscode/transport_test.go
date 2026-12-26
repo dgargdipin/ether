@@ -96,7 +96,7 @@ func TestMutualTLSAdapterAndDisconnect(t *testing.T) {
 		t.Fatal("retry extended lease", err)
 	}
 	for _, protocol := range []string{core.ProtocolHLS, core.ProtocolDASH, core.ProtocolHTTP} {
-		req := core.HLSRequest{SessionID: "protocol-" + protocol, Protocol: protocol, Decision: start.Decision, PMSDASH: protocol == core.ProtocolDASH}
+		req := core.HLSRequest{SessionID: "protocol-" + protocol, Protocol: protocol, Decision: start.Decision, PMSDASH: protocol == core.ProtocolDASH, JoinAudioFragments: protocol == core.ProtocolDASH}
 		if protocol == core.ProtocolHLS {
 			index := 2
 			req.SoftSubtitleStream = &index
@@ -109,6 +109,9 @@ func TestMutualTLSAdapterAndDisconnect(t *testing.T) {
 		}
 		if protocol == core.ProtocolDASH && (f.request.ManifestSessionID != req.SessionID || f.request.SessionID == req.SessionID || !f.request.PMSDASH) {
 			t.Fatal("worker did not separate public DASH URLs from exact encoder ownership")
+		}
+		if f.request.JoinAudioFragments != req.JoinAudioFragments {
+			t.Fatalf("%s: worker got JoinAudioFragments %v", protocol, f.request.JoinAudioFragments)
 		}
 		checkRepresentations(t, next, protocol)
 		if protocol == core.ProtocolHLS {

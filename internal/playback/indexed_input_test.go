@@ -103,9 +103,13 @@ func TestIndexedMatroskaInputDecodesAtTarget(t *testing.T) {
 		t.Setenv("GORACE", strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 		target := 8500 * time.Millisecond
 		info := g.infoSnapshot()
+		deadline, _ := ctx.Deadline()
 		thumbs := transcode.NewThumbnails(transcode.ThumbOptions{
 			FFmpeg: ff, OnDemand: true, Interval: 500 * time.Millisecond,
 			Logger: slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})),
+			// Both FFmpeg launches share the remaining decode test budget.
+			// On a busy Windows runner the first alone can take over 4s.
+			SeekSheetTimeout: time.Until(deadline),
 			// Leave the regular reader unset to make the projected read
 			// mandatory. The fake fallback URL is deliberately unreadable.
 			IndexedPreviewInput: func(ctx context.Context, _ string, at time.Duration) (string, func(), error) {

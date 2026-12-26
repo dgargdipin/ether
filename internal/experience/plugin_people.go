@@ -12,10 +12,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// pluginPeopleTitleSearchScore is the relevance score assigned to plugin titles
+// PluginPeopleTitleSearchScore is the relevance score assigned to plugin titles
 // matched via cast member/people search so exact, prefix, and token title matches
 // always rank ahead of cast member-only matches.
-const pluginPeopleTitleSearchScore = 0.60
+const PluginPeopleTitleSearchScore = 0.60
 
 // PluginPersonMatch is one person matched in a plugin library along with their
 // role counts and visible credited titles.
@@ -115,31 +115,54 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 	byID := make(map[int64]*aggPerson)
 	var titles []core.Title
 
+	type peopleRead struct {
+		matches []PluginPersonMatch
+		err     error
+	}
+	reads := make([]<-chan peopleRead, 0, len(libs))
 	for _, lib := range libs {
-		matches, err := ppl.SearchPeople(ctx, lib, query, subQ, personCap, titleCap)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil, nil, err
+		reads = append(reads, frontend.StartSearchRead(ctx, func(ctx context.Context) peopleRead {
+			matches, err := ppl.SearchPeople(ctx, lib, query, subQ, personCap, titleCap)
+			return peopleRead{matches, err}
+		}))
+	}
+	for _, read := range reads {
+		result := frontend.ReadSearchResult(ctx, read)
+		if result.err != nil {
+			if errors.Is(result.err, context.Canceled) && ctx.Err() == nil {
+				return nil, nil, result.err
 			}
 			continue
 		}
+		matches := result.matches
+		matches = slices.DeleteFunc(slices.Clone(matches), func(m PluginPersonMatch) bool {
+			return !core.IsPluginPersonID(m.PersonID) || !personMatches(m.Name, terms)
+		})
+		var candidates []core.Title
 		for _, m := range matches {
-			if !core.IsPluginPersonID(m.PersonID) || !personMatches(m.Name, terms) {
-				continue
+			candidates = append(candidates, m.Titles...)
+		}
+		visible, err := s.filterPluginTitles(ctx, v, mergeRankedSearchTitles(ctx, candidates), subQ)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
 			}
-			visibleTitles, err := s.filterPluginTitles(ctx, v, m.Titles, subQ)
-			if err != nil {
-				return nil, nil, err
-			}
-			if len(visibleTitles) == 0 {
-				continue
-			}
+			return nil, nil, err
+		}
+		allowed := make(map[core.RatingKey]bool, len(visible))
+		for _, t := range visible {
+			allowed[t.Key] = true
+		}
+		for _, m := range matches {
 			ap := byID[m.PersonID]
 			if ap == nil {
 				ap = &aggPerson{roles: make(map[string]int)}
 				byID[m.PersonID] = ap
 			}
-			for _, t := range visibleTitles {
+			for _, t := range m.Titles {
+				if !allowed[t.Key] {
+					continue
+				}
 				matched := visitPluginPersonCredits(t, m.PersonID, func(dept string, p core.Person) {
 					ap.roles[dept]++
 					if merged, err := mergeVisiblePerson(ap.vis, p, t.Key); err == nil {
@@ -149,7 +172,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 				if matched {
 					// A full-name match ranks the person's titles like a
 					// catalogue person match: right after exact titles.
-					floor := pluginPeopleTitleSearchScore
+					floor := PluginPeopleTitleSearchScore
 					if strings.Join(peopleFoldedWords(m.Name), " ") == exactFolded {
 						floor = PersonMatchScore
 					}
@@ -162,7 +185,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 		}
 	}
 
-	titles = mergeRankedSearchTitles(titles)
+	titles = mergeRankedSearchTitles(ctx, titles)
 	if len(byID) == 0 {
 		return nil, titles, nil
 	}

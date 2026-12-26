@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Idempotently configure users, libraries and per-viewer state.
-# Run on the Mac; servers are reached directly at LAB_HOST (default
-# 192.168.68.66). For the SSH fallback, set LAB_HOST=127.0.0.1 and
-# LAB_PORT_BASE=18096 after starting tunnel.sh. Media is mounted read-only.
+# Servers are reached directly at LAB_HOST, from the environment or lab.env.
+# For the SSH fallback, set LAB_HOST=127.0.0.1 and LAB_PORT_BASE=18096 after
+# starting tunnel.sh. Media is mounted read-only.
 # Seed sources: Blender Foundation open movies (CC BY 3.0) and The Scene / The
 # Scene 2.0 from Internet Archive (CC BY-NC-ND 3.0); do not transcode those TV files.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-LAB_HOST="${LAB_HOST:-192.168.68.66}"
+source "$here/setting.sh"
+LAB_HOST="$(lab_setting LAB_HOST)"
 LAB_PORT_BASE="${LAB_PORT_BASE:-8096}"
 python3 - "$here/lab.env" "$LAB_HOST" "$LAB_PORT_BASE" <<'PY'
 import json,sys,urllib.error,urllib.parse,urllib.request

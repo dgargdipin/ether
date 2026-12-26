@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { extract } from "../../scripts/i18n-lib.mjs";
 import { api } from "../lib/api";
 import { descriptors } from "../mock/extend/descriptors/settings";
@@ -47,38 +47,46 @@ describe("served settings schemas", () => {
     expect(descriptors).toEqual(fromGo);
   });
 
-  it("extracts extend.T string literals from Go and flags non-literal arguments", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "ether-i18n-go-"));
-    try {
-      const sampleFile = path.join(dir, "sample.go");
-      writeFileSync(
-        sampleFile,
-        [
-          "package sample",
-          'import ext "github.com/braedonsaunders/ether/internal/extend"',
-          '// extend.T("ignored in line comment")',
-          '/* extend.T("ignored in block comment") */',
-          'const s = "extend.T(\\"ignored in string\\")"',
-          'var a = extend.T("Server name")',
-          "var b = ext.T(`Raw copy`)",
-          "var bad = extend.T(dynamicLabel)",
-        ].join("\n"),
-      );
-      const scanned = extract([sampleFile]);
-      expect([...scanned.messages.keys()]).toEqual(["Server name", "Raw copy"]);
-      expect(scanned.dynamic).toHaveLength(1);
-      expect(scanned.dynamic[0]).toMatch(/sample\.go:8$/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  describe("i18n extraction", () => {
+    // Scanning the whole repository is fixed work that takes seconds on a busy
+    // machine; it runs untimed (timeout 0) so no test budget depends on it.
+    let catalogue: ReturnType<typeof extract>;
+    beforeAll(() => {
+      catalogue = extract();
+    }, 0);
 
-    const catalogue = extract();
-    expect(
-      catalogue.messages
-        .get("Server name")
-        ?.refs.some((r) => r.startsWith("internal/config/schema/")),
-    ).toBe(true);
-    expect(catalogue.dynamic.filter((r) => r.startsWith("internal/"))).toEqual([]);
+    it("extracts extend.T string literals from Go and flags non-literal arguments", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "ether-i18n-go-"));
+      try {
+        const sampleFile = path.join(dir, "sample.go");
+        writeFileSync(
+          sampleFile,
+          [
+            "package sample",
+            'import ext "github.com/braedonsaunders/ether/internal/extend"',
+            '// extend.T("ignored in line comment")',
+            '/* extend.T("ignored in block comment") */',
+            'const s = "extend.T(\\"ignored in string\\")"',
+            'var a = extend.T("Server name")',
+            "var b = ext.T(`Raw copy`)",
+            "var bad = extend.T(dynamicLabel)",
+          ].join("\n"),
+        );
+        const scanned = extract([sampleFile]);
+        expect([...scanned.messages.keys()]).toEqual(["Server name", "Raw copy"]);
+        expect(scanned.dynamic).toHaveLength(1);
+        expect(scanned.dynamic[0]).toMatch(/sample\.go:8$/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+
+      expect(
+        catalogue.messages
+          .get("Server name")
+          ?.refs.some((r) => r.startsWith("internal/config/schema/")),
+      ).toBe(true);
+      expect(catalogue.dynamic.filter((r) => r.startsWith("internal/"))).toEqual([]);
+    });
   });
 
   it("renders and edits every field kind in SchemaGroups", async () => {

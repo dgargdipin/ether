@@ -2,7 +2,9 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,5 +93,41 @@ func TestPlaylistKnownDurationBeyondSmallPage(t *testing.T) {
 	}
 	if got := f.srv.playlistDuration(keys); got != 201*1800000 {
 		t.Fatalf("duration: %d", got)
+	}
+}
+
+type pendingPlaylistShowCatalog struct {
+	*fakeCatalog
+}
+
+func (c pendingPlaylistShowCatalog) Grandchildren(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
+	if key == breakingBad.Key {
+		return nil, errors.Join(core.ErrNotAvailable, core.ErrDetailPending)
+	}
+	return c.fakeCatalog.Grandchildren(ctx, key)
+}
+
+func TestPlaylistAddWithExplicitPendingShowRejectsWholeSelection(t *testing.T) {
+	f := newFixture(func(d *testServerDeps) {
+		d.Catalog = pendingPlaylistShowCatalog{d.Catalog.(*fakeCatalog)}
+	})
+	defer f.srv.Close()
+	ctx := t.Context()
+	original := []core.RatingKey{alien.Key}
+	pl, err := f.pls.Create(ctx, ownerUser.ID, "Mine", original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri := "/library/metadata/" + fightClub.Key.String() + "," + breakingBad.Key.String()
+	w := f.request(t, http.MethodPut, "/playlists/"+pl.Key.String()+"/items?uri="+urlEsc(uri), nil)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected retryable 503, got %d: %s", w.Code, w.Body)
+	}
+	stored, err := f.pls.Get(ctx, ownerUser.ID, pl.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Items, original) {
+		t.Fatalf("failed add changed playlist entries to %v", stored.Items)
 	}
 }

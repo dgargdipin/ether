@@ -209,7 +209,7 @@ func (b *builder) crowd() *crowdGraph {
 			}
 		}
 	}
-	cs, ok := b.e.catalog.(crowdSource)
+	cs, ok := b.catalogue().(crowdSource)
 	budget := crowdFetchBudget
 	for i, s := range seeds {
 		if b.ctx.Err() != nil {
@@ -263,7 +263,7 @@ func hubDamping(pop float64) float64 {
 // popularity hub damping. Pure 2-hop candidates require at least two
 // independent seed groups to converge on them.
 func (b *builder) addHop2(g *crowdGraph, isSeed map[core.RatingKey]bool) {
-	bs, ok := b.e.catalog.(crowdBatchSource)
+	bs, ok := b.catalogue().(crowdBatchSource)
 	if !ok || len(g.items) == 0 || b.ctx.Err() != nil {
 		return
 	}
@@ -485,7 +485,7 @@ func (b *builder) addHousehold(g *crowdGraph, isSeed map[core.RatingKey]bool) {
 			look = append(look, k)
 		}
 	}
-	preloadTitles(b.ctx, b.e.catalog, look)
+	preloadTitles(b.ctx, b.catalogue(), look)
 	looked := 0
 	for _, k := range keys {
 		h := house[k] / top
@@ -497,7 +497,7 @@ func (b *builder) addHousehold(g *crowdGraph, isSeed map[core.RatingKey]bool) {
 			continue
 		}
 		looked++
-		t, err := b.e.catalog.Get(b.ctx, k)
+		t, err := b.catalogue().Get(b.ctx, k)
 		if err != nil || t == nil || (t.Type != core.TypeMovie && t.Type != core.TypeShow) {
 			continue
 		}

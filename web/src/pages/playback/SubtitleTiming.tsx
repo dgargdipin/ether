@@ -3,7 +3,6 @@ import {
   AlertDescription,
   Button,
   EmptyState,
-  PagedTable,
   Switch,
   Textarea,
 } from "@braedonsaunders/appkit-ui";
@@ -13,6 +12,7 @@ import { Drawer } from "../../components/Drawer";
 import { Field, NumberInput } from "../../components/fields";
 import { ErrorPanel, LoadingRows, MutationError } from "../../components/feedback";
 import { Section } from "../../components/layout";
+import { PagedTable } from "../../components/PagedTable";
 import { t, tx } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { ApiError, apiFetch } from "../../lib/api";
@@ -83,6 +83,7 @@ export function SubtitleTiming() {
             {
               key: "title",
               header: t("Title"),
+              mobileRole: "primary",
               search: (s) => `${displayTitle(s)} ${s.showTitle ?? ""} ${s.release} ${s.language}`,
               sortValue: (s) => displayTitle(s).toLowerCase(),
               cell: (s) => (
@@ -99,12 +100,14 @@ export function SubtitleTiming() {
             {
               key: "language",
               header: t("Language"),
+              mobileRole: "badge",
               sortValue: (s) => s.language,
               cell: (s) => <span className="text-fg-muted">{s.language || t("Unknown")}</span>,
             },
             {
               key: "fetchedAt",
               header: t("Downloaded"),
+              mobileRole: "meta",
               sortValue: (s) => s.fetchedAt ?? "",
               cell: (s) => (
                 <span className="text-fg-muted" title={formatDateTime(s.fetchedAt)}>
@@ -115,6 +118,7 @@ export function SubtitleTiming() {
             {
               key: "action",
               header: "",
+              mobileRole: "hide",
               align: "right",
               cell: (s) => (
                 <Button

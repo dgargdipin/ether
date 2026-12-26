@@ -69,6 +69,10 @@ func schemaType(typ reflect.Type) map[string]any {
 			props["media"] = map[string]any{"enum": []string{"video", "music", "audiobook", "book", "podcast", "photo"}}
 		case reflect.TypeFor[plugins.KindField]():
 			props["type"] = map[string]any{"enum": []string{"string", "int", "float", "bool", "date", "duration", "enum", "strings", "people"}}
+			props["facetValues"] = map[string]any{
+				"type": "array", "items": map[string]any{"type": "string"},
+				"minItems": 1, "maxItems": plugins.MaxKindFacetValues, "uniqueItems": true,
+			}
 		case reflect.TypeFor[plugins.KindLibraryDecl]():
 			props["card"] = map[string]any{"enum": []string{"poster", "landscape", "square"}}
 			props["dateDisplay"] = map[string]any{"enum": []string{"year", "date"}}
@@ -96,6 +100,9 @@ func schemaType(typ reflect.Type) map[string]any {
 			props["direction"] = map[string]any{"enum": []string{"asc", "desc"}}
 		case reflect.TypeFor[plugins.KindSyncDecl]():
 			props["undo"] = map[string]any{"enum": []string{"snapshots", "ids"}}
+		case reflect.TypeFor[plugins.KindOpenSyncDecl]():
+			props["job"] = map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"}
+			return map[string]any{"type": "object", "properties": props, "additionalProperties": false}
 		case reflect.TypeFor[plugins.FrontendUploadPath]():
 			props["path"] = map[string]any{"type": "string", "pattern": "^/", "maxLength": 256}
 			props["maxBytes"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 536870912}
@@ -190,7 +197,7 @@ func TestPublishedManifestSchema(t *testing.T) {
 		"enum":        []string{"none", "probe"},
 	}
 	wantSources := map[string]any{
-		"description": "Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver capability.",
+		"description": "Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver or stream_source capability.",
 		"enum":        []string{"none", "search", "search+check", "acquire", "acquire+check"},
 	}
 	contrib := ether["contributes"].(map[string]any)["properties"].(map[string]any)

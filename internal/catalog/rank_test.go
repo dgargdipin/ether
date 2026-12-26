@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,6 +11,56 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestSQLiteRankPreservesMoveCapture(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("SQLite capture")
+	}
+	ctx := t.Context()
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startMove := func() {
+		exec(`INSERT INTO ether_move_capture(id,script,triggers) VALUES(1,'fixture','fixture')`)
+	}
+	stopMove := func() {
+		t.Helper()
+		if err := store.RemoveMoveCapture(ctx, c.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view := func() string { return liveRankSide(ctx, c.db) }
+	if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Ranked"}, true); err != nil {
+		t.Fatal(err)
+	}
+	live := view()
+	startMove()
+	if _, err := c.RebuildRank(ctx); !errors.Is(err, store.ErrMoveTableRebuildDeferred) || view() != live {
+		t.Fatalf("replacement while a move records changes: live=%s err=%v", view(), err)
+	}
+	stopMove()
+	// A move can also arm while the rebuild is filling its idle copy.
+	// Keep the original view and live rank so the target can restore it.
+	rankBuildHook = startMove
+	t.Cleanup(func() { rankBuildHook = nil })
+	if _, err := c.RebuildRank(ctx); !errors.Is(err, store.ErrMoveTableRebuildDeferred) || view() != live {
+		t.Fatalf("mid-build move must defer the view swap: live=%s err=%v", view(), err)
+	}
+	rankBuildHook = nil
+	var visible, building string
+	if err := c.db.QueryRowContext(ctx, `SELECT (SELECT title FROM catalog_titles WHERE key IN (SELECT key FROM catalog_rank)),
+		(SELECT v FROM catalog_meta WHERE k='rank_building')`).Scan(&visible, &building); err != nil || visible != "Ranked" || building != "" {
+		t.Fatalf("rank after deferral was not fully usable: title=%q building=%q err=%v", visible, building, err)
+	}
+	stopMove()
+	if result, err := c.RebuildRank(ctx); err != nil || result.Side == live {
+		t.Fatalf("a later rebuild should reclaim the old copy: %+v %v", result, err)
+	}
+}
 
 // The live rank copy must always hold exactly the stored movies and
 // shows, with their browse columns: through inserts, changes, deletes,
@@ -242,12 +293,8 @@ func TestTitleIndexSwapKeepsPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	ranked := pages()
-	if err := c.swapTitleIndexes(ctx); err != nil {
-		t.Fatal(err)
-	}
-	swapped := pages()
-	if before != ranked || before != swapped {
-		t.Fatalf("pages changed:\nbefore\n%s\nranked\n%s\nswapped\n%s", before, ranked, swapped)
+	if before != ranked {
+		t.Fatalf("pages changed:\nbefore\n%s\nranked\n%s", before, ranked)
 	}
 }
 

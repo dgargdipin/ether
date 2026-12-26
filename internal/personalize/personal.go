@@ -69,6 +69,11 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 			rows = append(rows, core.HomeRow{Kind: kind, Items: titles, Reason: "From your collection"})
 		}
 	}
+	var page []core.Title
+	for _, row := range rows {
+		page = append(page, row.Items...)
+	}
+	policy := e.policyFor(ctx, u, page)
 	var out []core.PersonalPick
 	seen := map[core.RatingKey]bool{}
 	for _, row := range rows {
@@ -99,7 +104,7 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 		for i, t := range row.Items {
 			originalKey := t.Key
 			if t.Type == core.TypeShow {
-				if excluded.contains(&t) || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (e.opts.Allowed != nil && !e.opts.Allowed(u, &t)) {
+				if excluded.contains(&t) || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (policy != nil && !policy(&t)) {
 					continue
 				}
 				episode, err := e.personalEpisode(ctx, u, t.Key, kind == "comfort")
@@ -111,7 +116,7 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 				}
 				t = *episode
 			}
-			if seen[t.Key] || excluded.contains(&t) || t.Adult || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (e.opts.Allowed != nil && !e.opts.Allowed(u, &t)) {
+			if seen[t.Key] || excluded.contains(&t) || t.Adult || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (policy != nil && !policy(&t)) {
 				continue
 			}
 			if t.Runtime > 24*60*60*1000000000 {

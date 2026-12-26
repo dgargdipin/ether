@@ -39,12 +39,15 @@ func (a *App) buildDeliveryRole(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	a.certs, err = plextv.NewCertManager(plextv.CertManagerOptions{Dir: filepath.Join(a.opts.DataDir, "certs"), Shared: a.sharedCerts(), CustomCertFile: cfg.Plex.CertFile, CustomKeyFile: cfg.Plex.KeyFile, Logger: a.log.With("component", "certs")})
-	if err != nil {
-		return err
+	a.optionalStartup(ctx, "certificates", "Secure connection certificates", err)
+	if a.certs != nil {
+		a.certs.SetRenewalAllowed(func() bool { return false })
+		a.certs.SetEventBus(a.cluster)
+		a.closers = append(a.closers, a.certs.Close)
 	}
-	a.certs.SetRenewalAllowed(func() bool { return false })
-	a.certs.SetEventBus(a.cluster)
-	a.closers = append(a.closers, a.certs.Close)
+	if a.cfg != nil && a.cluster != nil {
+		a.cfg.SetNotifier(a.cluster)
+	}
 	runtime := a.deployment.playback.(*clusterplayback.Runtime)
 	a.handler, err = runtime.NewPublicDelivery(a.authorizeDeliveryPlex)
 	return err

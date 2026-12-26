@@ -38,6 +38,16 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	if spec.LiveInput && v.MalformedHEVC && !spec.vaapiLiveOpening() {
 		spec.SoftwareDecode = true
 	}
+	if spec.SoftwareDecode || spec.Accel.Name != AccelVAAPI {
+		return
+	}
+	// The VCN 3 decoder can hang on a UHD Main10 VOD opening even at
+	// offset zero. Pick software decode before FFmpeg submits frames.
+	// The process watchdog cannot recover a wedged GPU.
+	if !spec.LiveInput && isUHDMain10HEVC(v) && spec.Features.drmGraphics(spec.Accel).main10Unsafe() {
+		spec.SoftwareDecode = true
+		return
+	}
 	if spec.Start <= 0 || (NormalizeCodec(v.Codec) != "hevc" && v.Codec != "h264") {
 		return
 	}
@@ -46,9 +56,6 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	// would discard inter frames for the whole run, so decode these restarts
 	// in software. Indexed containers and other accelerators rely on the
 	// corruption and stall watchdog instead, so resumes keep hardware decode.
-	if spec.Accel.Name != AccelVAAPI {
-		return
-	}
 	switch NormalizeContainer(strings.ToLower(spec.Info.Container)) {
 	case "mpegts", "m2ts", "ts", "mpeg", "hevc", "h264", "hls":
 		spec.SoftwareDecode = true
@@ -58,6 +65,22 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 func (s runSpec) vaapiLiveOpening() bool {
 	return s.LiveInput && s.Accel.Name == AccelVAAPI && s.Start == 0 &&
 		(s.LiveKeyframeInput || s.LiveKeyframeOpening && s.Info.Container == "mpegts")
+}
+
+// rememberUnsupportedSource records a hardware decoder's refusal of a source.
+// For a source whose chroma was only assumed to be 4:2:0 (its stored facts
+// carry codec and bit depth but no pixel format), the refusal most likely
+// means 4:2:2 or 4:4:4. It must not withdraw the format verdict that ordinary
+// 4:2:0 sources share, so the release alone starts in software from then on.
+func (m *Manager) rememberUnsupportedSource(spec runSpec, release string) {
+	v := spec.Info.Video()
+	if !sourceChromaAssumed(spec.Accel, v) {
+		spec.Features.rememberUnsupportedDecode(spec.Accel, v)
+		return
+	}
+	if release != "" {
+		m.softwareDecodeReleases.Store(release, struct{}{})
+	}
 }
 
 func (m *Manager) recordDecodeFallback(log *slog.Logger, spec runSpec, session, release, reason, line string) {
@@ -100,6 +123,10 @@ func (d *decodeCorruption) trigger() string {
 
 func corruptHardwareDecodeLine(line string) bool {
 	l := strings.ToLower(line)
+	if strings.Contains(l, "error during qsv decoding") &&
+		(strings.Contains(l, "gpu hang") || strings.Contains(l, "mfx_err_gpu_hang") || strings.Contains(l, "(-21)")) {
+		return true
+	}
 	if strings.Contains(l, "could not find ref with poc") ||
 		strings.Contains(l, "error constructing the frame rps") ||
 		strings.Contains(l, "first slice in a frame missing") ||
@@ -226,7 +253,7 @@ func (r *decodePipeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeCorruption, input decodeInput, timeout time.Duration) <-chan string {
+func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeCorruption, input decodeInput, timeout time.Duration, stderr *tailBuffer) <-chan string {
 	done := make(chan string, 1)
 	var tick <-chan time.Time
 	var ticker *time.Ticker
@@ -261,7 +288,9 @@ func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeC
 				if !flowing && reader.started.Load() {
 					continue
 				}
-				coolDownHardwareProcess(proc)
+				if !unsupportedHardwareDecode(stderr.String()) {
+					coolDownHardwareProcess(proc)
+				}
 				_ = reader.CloseWithError(errors.New("transcode: HTTP encoder stalled"))
 				proc.Stop()
 				reason := ""

@@ -25,6 +25,7 @@ import {
   Shield,
   Trash2,
   Tv,
+  UserCog,
 } from "lucide-react";
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
@@ -37,7 +38,7 @@ import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { t, tn } from "../../i18n";
 import { api, ApiError, apiFetch, errorMessage } from "../../lib/api";
 import type { Viewer, ViewerDetail } from "../../lib/contract";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
 import { PluginActionMenu } from "../../viewspec/slots/Slots";
 import { MIN_LOCAL_PASSWORD } from "../me/SignInMethods";
 import { ViewerContactDrawer } from "./ViewerContact";
@@ -75,6 +76,7 @@ export function ViewerActions({
   rebuilding,
   onPreviewHome,
   onOpenDetails,
+  showDetailsInMenu = false,
 }: {
   viewer: ViewerDetail;
   onChange: () => void;
@@ -83,7 +85,9 @@ export function ViewerActions({
   rebuilding: boolean;
   onPreviewHome: () => void;
   onOpenDetails: () => void;
+  showDetailsInMenu?: boolean;
 }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [panel, setPanel] = useState<Panel>(null);
   const navigate = useNavigate();
   const id = viewer.id;
@@ -176,6 +180,17 @@ export function ViewerActions({
   }
 
   const items: ContextMenuEntry[] = [
+    ...(isPhone && showDetailsInMenu
+      ? [
+          {
+            key: "details",
+            label: t("Details"),
+            icon: UserCog,
+            onSelect: onOpenDetails,
+          } satisfies ContextMenuEntry,
+          { key: "sep-details", separator: true } satisfies ContextMenuEntry,
+        ]
+      : []),
     {
       key: "rebuild",
       label: t("Rebuild rows"),
@@ -335,12 +350,17 @@ export function ViewerActions({
         items={items}
         onRefresh={onPluginRefresh}
         variant="outline"
-        size="sm"
+        size={isPhone ? "icon" : "sm"}
+        className={isPhone ? "size-10" : undefined}
         label={t("Actions")}
         scrollable
         separatePluginActions
       >
-        {t("Actions")} <ChevronDown size={14} />
+        {isPhone ? undefined : (
+          <>
+            {t("Actions")} <ChevronDown size={14} />
+          </>
+        )}
       </PluginActionMenu>
       {panel === "contact" && canSeeContact && (
         <ViewerContactDrawer viewerId={id} viewerName={name} onClose={() => setPanel(null)} />

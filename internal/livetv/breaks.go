@@ -65,7 +65,7 @@ func (s *Service) breakLoop() {
 				delete(retry, key)
 			}
 		}
-		s.analyzeUpcomingBreaks(retry)
+		s.analyzeUpcomingBreaks(retry, s.breakChannelViewed)
 		timer.Reset(time.Minute)
 		select {
 		case <-s.serviceContext().Done():
@@ -107,14 +107,33 @@ func channelHasNaturalBreakPolicy(c Channel) bool {
 	return false
 }
 
-func (s *Service) analyzeUpcomingBreaks(retry map[core.RatingKey]time.Time) {
+func (s *Service) breakChannelViewed(channelID string) bool {
+	if s.broadcasts.hasViewers(channelID) {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, session := range s.sessions {
+		if session.info.Channel.ID == channelID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) analyzeUpcomingBreaks(retry map[core.RatingKey]time.Time, viewerCheck ...func(string) bool) {
 	cs, err := s.virtualChannels(s.serviceContext())
 	if err != nil {
 		return
 	}
 	now := s.o.Now()
+	var viewed func(string) bool
+	if len(viewerCheck) != 0 {
+		viewed = viewerCheck[0]
+	}
 	type breakTask struct {
 		programme Programme
+		channelID string
 		ownerID   int64
 	}
 	var pending []breakTask
@@ -129,6 +148,8 @@ func (s *Service) analyzeUpcomingBreaks(retry map[core.RatingKey]time.Time) {
 		s.mu.Lock()
 		ownerID := s.breakOwners[c.ID]
 		s.mu.Unlock()
+		needsScan := viewed == nil || viewed(c.ID)
+		c.lengths = s.knownChannelLengths(c.ID)
 		for _, p := range Schedule(c, now, now.Add(2*time.Hour)) {
 			if p.Item.Key == 0 || !eligible[p.Item.Key] || (p.Item.Key.Kind() != core.KindEpisode && p.Item.ShowKey == 0 && p.Item.MediaType != "episode") || !p.Start.After(now.Add(time.Minute)) {
 				continue
@@ -138,10 +159,12 @@ func (s *Service) analyzeUpcomingBreaks(retry map[core.RatingKey]time.Time) {
 				s.publishBreaks(p.Item.Key, observed.points, observed.input.Info.Duration.Milliseconds(), observed.input.ReleaseID, observed.input.Revision)
 				// Retain bounded observations until all channels can publish safely.
 			}
-			if now.Before(retry[p.Item.Key]) {
+			// A guide request can publish saved observations. Opening a
+			// source for analysis needs a viewer on this channel.
+			if !needsScan || now.Before(retry[p.Item.Key]) {
 				continue
 			}
-			pending = append(pending, breakTask{programme: p, ownerID: ownerID})
+			pending = append(pending, breakTask{programme: p, channelID: c.ID, ownerID: ownerID})
 		}
 	}
 	sort.SliceStable(pending, func(i, j int) bool { return pending[i].programme.Start.Before(pending[j].programme.Start) })
@@ -152,7 +175,7 @@ func (s *Service) analyzeUpcomingBreaks(retry map[core.RatingKey]time.Time) {
 		if s.serviceContext().Err() != nil {
 			return
 		}
-		if done[p.Item.Key] || !p.Start.After(s.o.Now().Add(time.Minute)) {
+		if done[p.Item.Key] || !p.Start.After(s.o.Now().Add(time.Minute)) || viewed != nil && !viewed(task.channelID) {
 			continue
 		}
 		done[p.Item.Key] = true
@@ -161,11 +184,17 @@ func (s *Service) analyzeUpcomingBreaks(retry map[core.RatingKey]time.Time) {
 		}
 		admitted++
 		retry[p.Item.Key] = s.o.Now().Add(15 * time.Minute)
-		ctx, cancel := context.WithTimeout(s.serviceContext(), min(10*time.Minute, p.Start.Sub(s.o.Now())-time.Minute))
+		ctx, cancel := context.WithTimeout(core.WithUnattendedMedia(s.serviceContext()), min(10*time.Minute, p.Start.Sub(s.o.Now())-time.Minute))
 		in, e := s.o.BreakInput(ctx, p.Item.Key, task.ownerID)
 		if e != nil {
 			cancel()
 			continue
+		}
+		if viewed != nil {
+			shouldYield := in.ShouldYield
+			in.ShouldYield = func() bool {
+				return !viewed(task.channelID) || shouldYield != nil && shouldYield()
+			}
 		}
 		points, e := s.o.BreakAnalyzer.Analyze(ctx, in)
 		if in.Close != nil {

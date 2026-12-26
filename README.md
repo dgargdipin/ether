@@ -63,7 +63,7 @@ Ether is a Plex server to one app and a Jellyfin server to another, at the same 
 | **Stremio** | Main HTTPS port | Any Stremio app. Each viewer creates a private addon install link in the viewer portal (`/ether/me`). **Requires an `https://` server address** (except `http://127.0.0.1` on the same machine): use your `https://*.plex.direct:32400` address when Plex is claimed, Tailscale HTTPS, or a reverse proxy with TLS. |
 | **Files (WebDAV)** | Main port | Infuse, VLC, Kodi, and rclone. Each viewer creates a read-only WebDAV app password in `/ether/me`. |
 | **M3U & XMLTV** | Main port | Channels DVR, TiviMate, and IPTV players. Each viewer creates private `playlist.m3u` and `guide.xml` links in `/ether/me`. |
-| **IPTV apps (Xtream)** | Main port (`/xtream`) | TiviMate, Televizo, IPTV Smarters and other Xtream-compatible players get Live TV, movies and series. Off by default; turn it on under **Apps**, then create a revocable login per device (one connection each). No timeshift or catch-up. |
+| **IPTV apps (Xtream)** | Main port (`/xtream`) | TiviMate, Televizo, IPTV Smarters and other Xtream-compatible players get Live TV through the Xtream player API. To play allowed movies and TV episodes, load the `get.php` M3U playlist. Off by default. Turn it on under **Apps**, then create a revocable login per device (one connection each). No timeshift or catch-up. |
 | **DLNA** | Local network | LAN TVs and media players with a ContentDirectory browser, governed by the owner-selected guest viewer's library and rating rules. |
 
 - **Viewers are protocol-neutral:** Ether keeps its own viewer accounts, and Plex is optional. If you connect Plex, people you share your Plex server with appear automatically as Ether viewers and can approve Jellyfin Quick Connect or Silo device pairing in `/ether/me` using their Plex sign-in.
@@ -76,15 +76,15 @@ Ether is a Plex server to one app and a Jellyfin server to another, at the same 
 
 ## Alongside your local library
 
-Keep Plex Media Server, Jellyfin, or Emby and the tools that curate the files you own. Ether runs alongside them for on-demand titles outside your local disk collection. 
+Ether can play files from [folders on your server](docs/local-files.md) alongside on-demand titles. You can also keep running Plex Media Server, Jellyfin, or Emby and the tools you already use to organize your files.
 
 | If you run today | What Ether does instead |
 | :--- | :--- |
-| **Plex Media Server, Jellyfin, or Emby** *(for streaming)* | Clean-room implementation of the Plex, Jellyfin, Emby, Silo, Stremio, WebDAV, M3U/XMLTV, and DLNA protocols from one server. *(Keep your existing server for local files on disk.)* |
+| **Plex Media Server, Jellyfin, or Emby** *(for streaming)* | Clean-room implementation of the Plex, Jellyfin, Emby, Silo, Stremio, WebDAV, M3U/XMLTV, and DLNA protocols from one server. |
 | **Sonarr & Radarr** | Resolution happens at **Play** time (or during detail-page warmup) using your quality profiles, a draggable "What matters most" ranking ladder, Never play filters, edition rules, release pins, and **TRaSH Guides** or **Profilarr (Dictionarry)** profile imports. |
 | **Prowlarr & Jackett** | Native Newznab and Torznab manager with daily quota tracking, `Retry-After` backoff, result caching, 1-click **Prowlarr import with tag sync**, a built-in **Cardigann engine** for the definitions you add (no bundled definitions), and **Stremio stream addons** as sources. |
 | **SABnzbd, NZBGet, NzbDAV, AltMount** | Native NNTP connection pools, cross-tier busy spillover, learned connection limits, wire-pipelined `BODY` fetching, SWAR yEnc decoding, and direct byte-range seeking inside store-mode RAR4, RAR5, and 7z sets (including password-protected stored archives). |
-| **zurg, rclone, Riven, plex_debrid** | Native HTTPS range streaming for **Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, and Offcloud**, including single-episode extraction from torrent season packs without FUSE or WebDAV mounts. |
+| **zurg, rclone, Riven, plex_debrid** | Native HTTPS range streaming for **Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, Offcloud, Debridge, EasyDebrid, and Debrider**, including single-episode extraction from torrent season packs without FUSE or WebDAV mounts. |
 | **Overseerr & Jellyseerr** | Released titles need no requests. Viewers' Plex and Trakt Watchlists sync automatically; newly playable titles appear in a *Now available* row on that viewer's Home, and the owner can be alerted. |
 | **Kometa (Plex Meta Manager)** | Live visual poster studio and rule-based collection builder in the browser. Renders `4K / DV / Atmos` and rating badges in pure Go on demand from verified release facts. |
 | **Bazarr** | Automatic OpenSubtitles matching, on-pick subtitle timing correction (against embedded text tracks or speech audio), mojibake repair, and piecewise dialogue alignment across different cuts without downloading video. |
@@ -145,8 +145,8 @@ Everything is managed through `/ether/`, a fast, keyboard-friendly web console w
 
 The sidebar groups everything by what you are doing:
 - **Overview, Activity & Viewers** at the top for live sessions, 30-day playback history, and household accounts.
-- **Library:** **Catalog** (browser, three New releases modes, and ordered show/hide **Rules**), **Collections**, **Home** (Home Designer), **Live TV**, **Calendar**, and **Metadata** (Ratings, Artwork, Episode order).
-- **Streaming:** **Sources** (Debrid, Usenet, Indexers, Stats on one level), **Releases** (Profiles, Rules, Check quality, Searching, Blocklist, Pinned, History), **Cache**, and **Playback**.
+- **Library:** **Libraries** (browser and ordered show/hide **Rules**), **Collections**, **Home Screens** (Home Designer), **Live TV**, **Calendar**, and **Metadata** (Ratings, Artwork, Episode order).
+- **Streaming:** **Sources** (Debrid, Usenet, Indexers, Stats on one level), **Releases** (Profiles, Rules, Who gets what, Searching, Blocklist, Pinned, History), **Cache**, and **Playback**.
 - **Connect:** **Apps**, **Integrations**, and **Plugins**.
 - **Automate:** **Notifications** and **Flows**.
 - **System:** **General** (every app's port and address under **How apps connect**, plus an optional outbound HTTP/SOCKS5 proxy for source traffic, including Live TV/IPTV), **Cluster**, and **Maintenance** (Backups & import, Updates, Health, Logs). Press ⌘K (Ctrl+K elsewhere) to search pages and individual settings; choosing a setting opens its page, expands **More options** if needed, and highlights the row.
@@ -158,9 +158,9 @@ Each profile opens in a drawer organized in the order Ether evaluates candidates
 1. **Never play:** resolution and runtime-based size bounds for movies and episodes, *Allow CAM*, *Allow HDR*, *Allow Dolby Vision*, and *Only play* / *Never play* rules.
 2. **What matters most:** a single numbered, drag-to-reorder ranking ladder (*Prefer* rules, *Audio language*, *Connection fit*, *Resolution*, *Release type*, *HDR*, *Played fine recently*, *Video codec*, *Audio format*, *Larger file*).
 
-**Releases › Rules** pick a profile per device, app, platform or viewer (first match wins) and can apply to movies, shows or both; a rule for both uses the same-named profile of each media. **Check quality**, a tab of its own, shows the quality a viewer gets in a given app, at home or away, for a movie or a show, and which rule decided. A profile’s editor sets the Away default, and **Remote bitrate limit** sets a shared limit in Mbps. **Which source goes first** applies to every profile: *Start fastest*, *Usenet first*, *Debrid first*, *Always Usenet*, or *Always cached debrid*. The **Version menu** sets how many same-quality versions to offer.
+**Releases › Rules** pick a profile per device, app, platform or viewer (first match wins) and can apply to movies, shows or both; a rule for both uses the same-named profile of each media. **Releases › Who gets what** shows the quality a viewer gets in a given app, at home or away, for a movie or a show, and which rule decided. A profile’s editor sets the Away default, and **Remote bitrate limit** sets a shared limit in Mbps. **Which source goes first** applies to every profile: *Start fastest*, *Usenet first*, *Debrid first*, *Always Usenet*, or *Always cached debrid*. The **Version menu** sets how many same-quality versions to offer.
 
-In **Catalog › Settings**, **New releases** offers three modes: **When they can play** (recommended: new movies appear once Ether finds a playable release matching your quality profile), **On digital release** (a digital or physical release date has passed), or **Right away**. **Upcoming content** lists unreleased movies and episodes, and is off by default. Content ratings across **Catalog › Settings › Rules** and viewer content rating limits use a unified age-level model so equivalent ratings (`PG`, `TV-PG`, regional `6+`/`7+`) match together.
+In **Integrations › TMDB**, **New releases** offers three modes: **When they can play** (recommended: new movies appear once Ether finds a playable release matching your quality profile), **On digital release** (a digital or physical release date has passed), or **Right away**. **Upcoming content** lists unreleased movies and episodes, and is off by default. Content ratings across library **Rules** and viewer content rating limits use a unified age-level model so equivalent ratings (`PG`, `TV-PG`, regional `6+`/`7+`) match together.
 
 ### Taste intelligence and viewer accounts
 Inspect what the personalization engine has learned for each viewer alongside age-level rating limits, time windows, stream limits, cross-app subtitle preferences, and read-only **From Plex** defaults (language preferences, share filters, and download permissions synced from `plex.tv`). Add local viewers or share one-time invite links from the **Add viewer** drawer.
@@ -258,7 +258,9 @@ Plugins run sandboxed and ask for each permission up front. The catalogue Ether 
 | **Linux** | [`.deb` / `.rpm`](https://github.com/braedonsaunders/ether/releases/latest) (`amd64`, `arm64`) | Dedicated `ether` systemd service, hardware transcoding group setup (`render`/`video`), bundled FFmpeg. |
 | **Docker** | `ghcr.io/braedonsaunders/ether:latest` | Multi-arch (`amd64`, `arm64`). Ready-made templates for **Unraid, TrueNAS SCALE, and Proxmox**, plus Synology instructions, in [`packaging/community`](packaging/community/README.md). |
 
-PR previews (`linux/amd64` only) are published for PRs whose author has write access to this repository, from a branch here or in the author's own fork, as `ghcr.io/braedonsaunders/ether:pr-<number>`. **Previews are unreviewed PR code: only run one if you trust its author, and never in place of a release.** The `pr-<number>` tag moves with each new head. A second tag, `pr-<number>-<branch>-<12-char head SHA>`, is never replaced; for a strictly immutable reference, pull by the digest shown in the publish run. Eligibility is checked again before every publication, previews remain after a PR closes, and preview tags never collide with release tags.
+Use `:latest` for stable releases only or `:beta` to receive both beta and stable releases as they come out. To select a specific architecture on the beta channel, use `:beta-amd64` or `:beta-arm64`.
+
+Maintainers can publish a preview of a pull request (`linux/amd64` only) as `ghcr.io/braedonsaunders/ether:pr-<number>`. **Previews are unreviewed PR code: only run one if you trust its author, and never in place of a release.** The `pr-<number>` tag moves with each new build. A second tag, `pr-<number>-<12-char head SHA>`, names one exact commit. Previews are removed when the pull request closes, and preview tags never collide with release tags.
 
 ```yaml
 services:
@@ -270,7 +272,7 @@ services:
     environment:
       TZ: Etc/UTC
       # ETHER_PORT: "32450"       # already running Plex on 32400? pick another port
-      # ETHER_TMDB_API_KEY: ""    # optional: TMDB key from the environment (overrides Catalog settings)
+      # ETHER_TMDB_API_KEY: ""    # optional: TMDB key from the environment (overrides Integrations › TMDB)
       # ETHER_TVDB_API_KEY: ""    # optional: TheTVDB key from the environment (overrides the console)
       # ETHER_TRUSTED_PROXIES: "" # optional: reverse proxies to trust, e.g. "10.42.0.0/16" (replaces the console list)
       # ETHER_PUBLIC_URL: ""      # optional: the one public address behind a proxy, e.g. "https://alice.example.com:443" (replaces the saved Plex address settings)
@@ -289,24 +291,27 @@ services:
 
 > **Docker Desktop (Windows and macOS):** Docker Desktop runs containers inside a Linux VM where `network_mode: host` does not publish ports to your computer or LAN. Comment out `network_mode: host` and uncomment `ports: ["32400:32400/tcp"]` (plus `8096:8096/tcp` only if you want the dedicated Jellyfin port instead of `http://HOST:32400/jellyfin`).
 
+If hardware transcoding works but System Load shows no Intel GPU, see
+[Intel GPU load in Docker](docs/install.md#intel-gpu-load-in-docker).
+
 Open **`http://localhost:32400/ether/`** and complete the setup wizard. If Plex already uses 32400, Ether moves to 32450, and the log shows the address.
 
 1. **Choose your language** for the console and default household audio and subtitle tracks.
 2. **Choose your apps** (Plex, Jellyfin, Emby, Stremio, Silo, DLNA, Files/WebDAV, M3U & XMLTV) and **create your owner account**: sign in with Plex and claim the server, or create a local Ether owner account (password at least 12 characters).
-3. **Add a streaming source and indexer:** a debrid account (**Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, Offcloud**), a Usenet provider, or both, plus a Stremio addon link, Torznab/Newznab URL, or Prowlarr import (tracker sites can be added later under **Sources › Indexers**).
+3. **Add a streaming source and indexer:** a [debrid account](docs/user-guide.md#stream-torrents-through-debrid), a Usenet provider, or both, plus a Stremio addon link, Torznab/Newznab URL, or Prowlarr import (tracker sites can be added later under **Sources › Indexers**).
 4. **Choose a cache preset** (an SSD with 32–50 GiB is plenty to start).
 5. **Catalogue:** official builds include a TMDB key; custom builds without a bundled key need a free [TMDB API key](https://www.themoviedb.org/settings/api). Add Trakt, Simkl, OpenSubtitles, or a local language model (Ollama/LM Studio) later under **Integrations**.
 
-**Documentation:** [**Installation & Clustering Guide**](docs/install.md) · [**Owner & User Guide**](docs/user-guide.md) · [**Multi-App Architecture & Watch Party**](docs/apps.md) · [**Performance Architecture**](docs/performance.md) · [**NAS & Homelab Templates**](packaging/community/README.md) · [**Building from Source & Contributing**](CONTRIBUTING.md)
+**Documentation:** [**Installation & Clustering Guide**](docs/install.md) · [**Owner & User Guide**](docs/user-guide.md) · [**Add Local Files**](docs/local-files.md) · [**Multi-App Architecture & Watch Party**](docs/apps.md) · [**Performance Architecture**](docs/performance.md) · [**NAS & Homelab Templates**](packaging/community/README.md) · [**Building from Source & Contributing**](CONTRIBUTING.md)
 
 ---
 
 ## Things to know first
 
-- **What Ether is not:** Ether is not a local-file media server. It does not scan folders of video files on your disk, and it does not replace Plex Media Server, Jellyfin, or Emby for your personal media collection. Ether also ships no media content, no Usenet providers, no debrid accounts, no indexers, and no tracker definitions.
+- **Media and sources.** Ether scans the [local folders you add](docs/local-files.md) and can play their files alongside streaming sources. Ether ships no media content, Usenet access, debrid accounts, indexers, or tracker definitions.
 - **What accounts you need:**
   1. Catalogue metadata and artwork come from TMDB. Official builds include a TMDB key; custom builds without a bundled key need a free [**TMDB API key**](https://www.themoviedb.org/settings/api).
-  2. At least one **streaming source**: a Usenet provider, a debrid service (Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, or Offcloud), or both.
+  2. At least one **streaming source** (a Usenet provider, a [debrid account](docs/user-guide.md#stream-torrents-through-debrid), or both).
   3. At least one **indexer**: a Newznab or Torznab indexer, a Prowlarr instance, or a Stremio stream addon.
   4. **Optional:** a Plex account if you want to use official Plex apps. Jellyfin, Emby, Silo, Stremio, WebDAV, M3U/XMLTV, and DLNA work with local Ether accounts alone.
 - **System requirements:**
@@ -469,7 +474,7 @@ Thank you to the community contributors and reporters who shaped 0.3.0:
 
 Ether is an independent, clean-room implementation of the HTTP protocols used by compatible media client applications. It contains no proprietary Plex, Jellyfin, Emby, or Silo code, assets, binaries, or web clients. Ether ships **no media content, no Usenet providers, no indexers, no Cardigann site definitions, no debrid accounts, and no third-party API keys** other than the TMDB catalogue key built into official builds. Owners supply their own accounts and are solely responsible for their configuration and compliance with applicable laws and service terms. See [**LEGAL.md**](LEGAL.md).
 
-"Plex" is a trademark of Plex, Inc. "Jellyfin" is a trademark of the Jellyfin project. "Emby" is a trademark of Emby LLC. "Silo" and "Stremio" are trademarks of their respective owners. Ether is **not affiliated with, sponsored by, or endorsed by Plex, Inc., the Jellyfin project, Emby LLC, Silo, or Stremio.** This product uses the TMDB API but is not endorsed or certified by TMDB.
+"Plex" is a trademark of Plex, Inc. "Jellyfin" is a trademark of the Jellyfin project. "Emby" is a trademark of Emby LLC. "Silo" and "Stremio" are trademarks of their respective owners. Ether is **not affiliated with, sponsored by, or endorsed by Plex, Inc., the Jellyfin project, Emby LLC, Silo, or Stremio.** This product uses the TMDB API but is not endorsed or certified by TMDB. TV and movie metadata can also come from [TheTVDB](https://thetvdb.com); please consider adding missing information or subscribing.
 
 [**GPL-3.0 License**](LICENSE) · [**Contributing**](CONTRIBUTING.md) · [**Legal**](LEGAL.md) · [**Third-Party Notices**](THIRD_PARTY_NOTICES.md)
 

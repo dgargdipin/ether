@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -211,6 +212,110 @@ func TestExtraPlaybackDecisionStartPrewarm(t *testing.T) {
 	rec = f.get(t, "/video/:/transcode/universal/decision?path="+urlEsc("/library/metadata/"+core.ExtraKey(999).String())+"&session=ex2")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown extra: %d", rec.Code)
+	}
+}
+
+func TestExtraPlaybackHEADLeavesDeliveryUntouched(t *testing.T) {
+	f, _, wp := extrasFixture(t)
+	const root = "/video/:/transcode/universal/"
+	const session = "extra-head"
+	query := "?path=" + urlEsc("/library/metadata/"+fightClubTrailer.Key.String()) + "&session=" + session
+	headers := map[string]string{"X-Plex-Session-Identifier": "extra-head-viewer"}
+	viewer := &Request{User: &ownerUser, ClientID: "client-1", SessionID: "extra-head-viewer"}
+
+	for _, route := range []string{"decision", "start.m3u8", "start.mpd", "start"} {
+		head := f.request(t, http.MethodHead, root+route+query+"&videoBitrate=900&directPlay=0", headers)
+		if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Type") == "" {
+			t.Fatalf("HEAD %s: %d %v %q", route, head.Code, head.Header(), head.Body.String())
+		}
+		if opts := f.trans.lastOpts; opts.DirectPlay || opts.MaxBitrateKbps != 900 {
+			t.Fatalf("HEAD %s did not negotiate the requested settings: %+v", route, opts)
+		}
+		if _, ok := f.srv.transcodes.table.Get(session); ok {
+			t.Fatalf("HEAD %s left a transcode binding", route)
+		}
+		if _, ok := f.srv.extraPlay.get(session); ok {
+			t.Fatalf("HEAD %s left an extra session", route)
+		}
+		if _, ok := f.trans.Session(session); ok {
+			t.Fatalf("HEAD %s started an encoder", route)
+		}
+	}
+	if wp.count() != 0 || f.srv.decisionArmed(viewer, fightClub.Key) ||
+		f.srv.introSequences.Feature(ownerUser.ID, viewer.ClientID, fightClub.Key, f.srv.now()) {
+		t.Fatal("HEAD armed, warmed or remembered the feature")
+	}
+	if f.trans.probeCount() != 0 {
+		t.Fatal("HEAD resolved media for probing")
+	}
+
+	decision := f.request(t, http.MethodGet, root+"decision"+query, headers)
+	if decision.Code != http.StatusOK || !strings.Contains(decision.Body.String(), `generalDecisionCode="1000"`) ||
+		wp.count() != 1 || !f.srv.decisionArmed(viewer, fightClub.Key) {
+		t.Fatalf("GET decision did not arm and warm the feature: %d %s", decision.Code, decision.Body.String())
+	}
+	start := f.request(t, http.MethodGet, root+"start.m3u8"+query, headers)
+	if start.Code != http.StatusOK || !strings.Contains(start.Body.String(), "#EXTM3U") {
+		t.Fatalf("start: %d %s", start.Code, start.Body.String())
+	}
+	entry, bound := f.srv.transcodes.table.Get(session)
+	extra, prepared := f.srv.extraPlay.get(session)
+	encoder, running := f.trans.Session(session)
+	if !bound || !entry.Started || !prepared || !extra.started || !running {
+		t.Fatal("GET start did not publish a running delivery")
+	}
+	for _, route := range []string{"decision", "start.m3u8", "start.mpd", "start"} {
+		head := f.request(t, http.MethodHead, root+route+query+"&offset=25&directPlay=0", headers)
+		if head.Code != http.StatusOK || head.Body.Len() != 0 {
+			t.Fatalf("HEAD %s over running delivery: %d %q", route, head.Code, head.Body.String())
+		}
+		after, _ := f.srv.transcodes.table.Get(session)
+		clip, _ := f.srv.extraPlay.get(session)
+		current, _ := f.trans.Session(session)
+		if !reflect.DeepEqual(after, entry) || !reflect.DeepEqual(clip, extra) || current != encoder {
+			t.Fatalf("HEAD %s changed the running delivery", route)
+		}
+	}
+	segment := f.get(t, root+"session/"+session+"/base/00000.ts")
+	if segment.Code != http.StatusOK || segment.Body.String() != "segment-0" {
+		t.Fatalf("segment after HEAD: %d %q", segment.Code, segment.Body.String())
+	}
+	stop := f.request(t, http.MethodGet, root+"stop?session="+session, headers)
+	if _, running := f.trans.Session(session); stop.Code != http.StatusOK || running {
+		t.Fatalf("Stop did not end delivery: %d %s", stop.Code, stop.Body.String())
+	}
+}
+
+func TestExtraPlaybackHEADChecksBindingAndPolicy(t *testing.T) {
+	f, _, wp := extrasFixture(t)
+	const root = "/video/:/transcode/universal/"
+	const session = "extra-owned"
+	query := "?path=" + urlEsc("/library/metadata/"+fightClubTrailer.Key.String()) + "&session=" + session
+	if !f.srv.transcodes.claim(session, ownerUser.ID, "another-device", f.srv.now()) {
+		t.Fatal("could not reserve the other device's binding")
+	}
+	before, _ := f.srv.transcodes.table.Get(session)
+	head := f.request(t, http.MethodHead, root+"decision"+query, nil)
+	get := f.get(t, root+"decision"+query)
+	if head.Code != get.Code || head.Body.Len() != 0 || !strings.Contains(get.Body.String(), `generalDecisionCode="2000"`) ||
+		head.Header().Get("Content-Length") != get.Header().Get("Content-Length") {
+		t.Fatalf("HEAD did not return the same decision error as GET: %d %v, GET %d %v %q", head.Code, head.Header(), get.Code, get.Header(), get.Body.String())
+	}
+	if rec := f.request(t, http.MethodHead, root+"start.m3u8"+query, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("HEAD start on another device's binding: %d", rec.Code)
+	}
+	after, _ := f.srv.transcodes.table.Get(session)
+	if !reflect.DeepEqual(after, before) || f.trans.probeCount() != 0 {
+		t.Fatal("a conflicting request changed the binding or probed media")
+	}
+	f.srv.setTestPolicy(&attemptTestPolicy{denyPlay: true})
+	for _, route := range []string{"decision", "start.m3u8"} {
+		if rec := f.request(t, http.MethodHead, root+route+query, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("HEAD %s bypassed playback policy: %d", route, rec.Code)
+		}
+	}
+	if wp.count() != 1 {
+		t.Fatalf("prewarm calls = %d, want one from GET", wp.count())
 	}
 }
 

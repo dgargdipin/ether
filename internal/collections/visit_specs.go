@@ -27,15 +27,23 @@ func init() {
 		ON collections_specs (id) WHERE `+groupedSpecsPostgres+`;`)
 }
 
+// maxSpecBatch bounds one growing read of collection specs (and one
+// batch of collection headers built from them).
+const maxSpecBatch = 800
+
 // visitOwnedSpecs reads browse candidates in indexed display order.
 func (s *Service) visitCollectionSpecs(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, sharedOnly bool, visit func(*specRow) (bool, error)) (bool, error) {
 
-	order, err := s.tabOrder(ctx)
-	if err != nil {
-		return false, err
-	}
-	if order.Mode != core.CollectionOrderExisting {
-		return s.visitOrderedTabSpecs(ctx, order, user, typ, query, batchSize, after, sharedOnly, visit)
+	// Without a cursor an existence check can use the indexed default order
+	// regardless of the viewer's presentation sort.
+	if after != 0 || !core.RequestedCollectionListOptions(ctx).ExistsOnly {
+		order, err := s.tabOrder(ctx)
+		if err != nil {
+			return false, err
+		}
+		if order.Mode != core.CollectionOrderExisting {
+			return s.visitOrderedTabSpecs(ctx, order, user, typ, query, batchSize, after, sharedOnly, visit)
+		}
 	}
 
 	var userID int64
@@ -112,6 +120,9 @@ func (s *Service) visitCollectionSpecs(ctx context.Context, user *core.User, typ
 			if n < batchSize {
 				break
 			}
+			// A viewer who sees few of the collections walks the rest in
+			// growing reads: a few statements however many are hidden.
+			batchSize = max(batchSize, min(batchSize*2, maxSpecBatch))
 		}
 	}
 	return false, nil

@@ -65,7 +65,13 @@ class Server:
             self.token = ''
 
     def items(self):
-        q = urllib.parse.urlencode({'Recursive': 'true', 'IncludeItemTypes': 'Movie,Series,Episode', 'Fields': 'ProviderIds,UserData,SeriesId,IndexNumber,ParentIndexNumber,MediaSources,Path', 'Limit': '10000'})
+        q = urllib.parse.urlencode({
+            'Recursive': 'true',
+            'IncludeItemTypes': 'Movie,Series,Episode',
+            'CollapseBoxSetItems': 'false',
+            'Fields': 'ProviderIds,UserData,SeriesId,IndexNumber,ParentIndexNumber,MediaSources,Path',
+            'Limit': '10000',
+        })
         data = self.call('GET', '/Users/' + urllib.parse.quote(self.user, safe='') + '/Items?' + q)
         items = data.get('Items')
         if not isinstance(items, list) or data.get('TotalRecordCount', len(items)) > len(items):

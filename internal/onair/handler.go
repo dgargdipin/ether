@@ -22,7 +22,7 @@ import (
 // Agent look drafts/saves use the separate proposal-backed builtin tools.
 // Bindings is an ephemeral stage preview; it does not mutate server state.
 // ResourceRoutes mounts W6's font and family resource handlers on this router.
-func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
+func (s *Service) Handler(resources ...func(chi.Router)) *chi.Mux {
 	r := chi.NewRouter()
 	s.StudioRoutes(r)
 	r.Get("/downloader", func(w http.ResponseWriter, r *http.Request) {

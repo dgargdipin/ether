@@ -195,7 +195,7 @@ func (i *instance) endMultiviewSessions(viewerID int64, deviceID, groupID string
 // omitted/zero) through the shared StartStream replan path. It reports whether
 // the command succeeded and whether the plan changed. Caller holds s.mu and
 // s.commandMu.
-func (i *instance) replanLiveSession(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, id string, maxHeight *int) (ok bool, changed bool) {
+func (i *instance) replanLiveSession(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, id string, maxHeight *int, recoverDecoder bool) (ok bool, changed bool) {
 	if _, live := s.plan["live"]; !live {
 		i.unavailable(w, r)
 		return false, false
@@ -208,6 +208,12 @@ func (i *instance) replanLiveSession(w http.ResponseWriter, r *http.Request, v *
 	if maxHeight != nil {
 		targetHeight = *maxHeight
 	}
+	request := frontend.StreamRequest{
+		Format: frontend.StreamHLS, LazyStart: true, Continuous: true, ReencodeVideo: recoverDecoder,
+	}
+	if !recoverDecoder {
+		request.MaxHeight = &targetHeight
+	}
 	oldStart, oldEdge, hadOldWindow := liveWindowBounds(s.plan["live"])
 	oldPos := s.position
 	hadObserved := s.observedSource == s.source
@@ -215,12 +221,7 @@ func (i *instance) replanLiveSession(w http.ResponseWriter, r *http.Request, v *
 	var url string
 	var err error
 	if !s.port(w, func() {
-		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, frontend.StreamRequest{
-			Format:     frontend.StreamHLS,
-			LazyStart:  true,
-			Continuous: true,
-			MaxHeight:  &targetHeight,
-		})
+		url, err = i.host.Sessions.StartStream(r.Context(), i.access(r, v), id, request)
 	}) {
 		return false, false
 	}
@@ -237,8 +238,11 @@ func (i *instance) replanLiveSession(w http.ResponseWriter, r *http.Request, v *
 	if len(path) > 0 {
 		path["url"] = url
 		path["readiness"] = "ready"
+		if recoverDecoder {
+			path["kind"] = "transcode"
+		}
 	}
-	if mvDoc, ok := s.plan["multiview"].(object); ok {
+	if mvDoc, ok := s.plan["multiview"].(object); ok && !recoverDecoder {
 		effective := targetHeight
 		if effective == 0 {
 			effective = s.declaredCaps.MaxHeight

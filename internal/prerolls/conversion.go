@@ -15,7 +15,7 @@ import (
 func (s *Service) attach(ctx context.Context, previous Preroll, source, path, generation string) (Preroll, error) {
 	for {
 		p, err := scanPreroll(s.db.QueryRowContext(ctx, `UPDATE prerolls SET video_state=?,video_problem='',video_source=?,source_path=?,
-			video_owner=?,video_generation=?,thumb_ready=0,duration_ms=0,width=0,height=0,bitrate_kbps=0,size_bytes=0,updated_at=?
+			video_owner=?,video_generation=?,thumb_ready=0,duration_ms=0,width=0,height=0,bitrate_kbps=0,size_bytes=0,media_json='',updated_at=?
 			WHERE seq=? AND video_generation=? RETURNING `+prerollCols,
 			StateProcessing, source, path, s.owner, generation, s.now().UnixNano(), previous.seq, previous.generation))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -51,10 +51,15 @@ func (s *Service) signal() {
 
 // Run drains durable work at startup and after each attachment. A delayed
 // retry keeps transient failures resumable without spinning on a bad write.
+// The server starts it once it listens; alongside, it describes clips
+// published before their descriptions were stored (describeStored).
 func (s *Service) Run(ctx context.Context) {
 	if s.conv == nil {
 		return
 	}
+	var described sync.WaitGroup
+	described.Go(func() { s.describeStored(ctx) })
+	defer described.Wait()
 	for ctx.Err() == nil {
 		if err := s.drain(ctx); err != nil && ctx.Err() == nil {
 			s.log.Warn("pre-roll conversion queue", "err", err)
@@ -219,10 +224,10 @@ func (s *Service) publish(ctx context.Context, p Preroll, v videoUpdate, part, t
 	}
 	thumbReady := v.state == StateReady && thumbSize > 0
 	res, err := tx.ExecContext(ctx, `UPDATE prerolls SET video_state=?,video_problem=?,thumb_ready=?,
-		duration_ms=?,width=?,height=?,bitrate_kbps=?,size_bytes=?,updated_at=?,
+		duration_ms=?,width=?,height=?,bitrate_kbps=?,size_bytes=?,media_json=?,updated_at=?,
 		source_path=CASE WHEN video_source=? THEN '' ELSE source_path END
 		WHERE seq=? AND video_owner=? AND video_generation=? AND source_path=? AND video_state=?`,
-		v.state, v.problem, store.BoolInt(thumbReady), v.durationMs, v.width, v.height, v.bitrate, v.size,
+		v.state, v.problem, store.BoolInt(thumbReady), v.durationMs, v.width, v.height, v.bitrate, v.size, v.media(),
 		s.now().UnixNano(), SourceUpload, p.seq, s.owner, p.generation, p.sourcePath, StateProcessing)
 	if err != nil {
 		return err

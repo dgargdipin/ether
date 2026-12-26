@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -87,7 +88,7 @@ func (s *Service) Generate(ctx context.Context, prompt, mediaType string) (*core
 	case MediaMovie, MediaShow, MediaMixed:
 		user += " Media type: " + mediaType + "."
 	}
-	msgs := []llm.Message{{Role: "system", Content: generatorSystem}, {Role: "user", Content: user}}
+	msgs := []llm.Message{{Role: "system", Content: generatorSystem + HomeQualityDraftGuide()}, {Role: "user", Content: user}}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		out, err := chat.Chat(ctx, msgs, true)
@@ -106,6 +107,92 @@ func (s *Service) Generate(ctx context.Context, prompt, mediaType string) (*core
 			llm.Message{Role: "user", Content: "That reply could not be used (" + perr.Error() + "). Reply again with only the JSON object described."})
 	}
 	return nil, "", upstreamError{fmt.Errorf("the model's draft was not usable: %w", lastErr)}
+}
+
+// fastDescribe shares the Describe it rule schema and draft parser. A plot
+// clue can identify a specific title without asking the model to call a tool,
+// inspect the catalogue response, and then issue a second draft.
+func (s *Service) fastDescribe(ctx context.Context, prompt, mediaType, scope string, limit int) (*core.CollectionSpec, *core.CollectionPreview, error) {
+	chat := s.chatDep()
+	if chat == nil || !chat.Enabled() {
+		return nil, nil, ErrLLMDisabled
+	}
+	system := generatorSystem + `
+For catalogue search, return {"title":"exact title"} instead when the request describes the plot of a specific known movie or series. Use the actual release title, never the plot words as a title. For thematic searches, write a spec with meaningful rules. Do not return a generic popularity list for an unclear request. If the request has no clear interpretation, return {}.`
+	user := "Request: " + prompt + "\nToday is " + s.now().Format("2006-01-02") + "."
+	if mediaType != "" {
+		user += " Media type: " + mediaType + "."
+	}
+	out, err := chat.Chat(ctx, []llm.Message{{Role: "system", Content: system}, {Role: "user", Content: user}}, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	var answer struct {
+		Title string
+		Spec  json.RawMessage
+	}
+	if err := json.Unmarshal([]byte(extractObject(out)), &answer); err != nil {
+		return nil, nil, err
+	}
+	var sp *core.CollectionSpec
+	audienceCtx := WithDescribeAudience(ctx, []string{prompt})
+	if title := strings.TrimSpace(answer.Title); len(answer.Spec) == 0 && title != "" {
+		if audienceCtx.Value(describeAudienceKey{}) != nil {
+			// Audience limits must go through the full rule evaluator.
+			return nil, nil, core.ErrNothingDescribed
+		}
+		var types []core.MediaType
+		if mediaType == MediaMovie || mediaType == MediaShow {
+			types = []core.MediaType{coreType(mediaType)}
+		} else {
+			types = []core.MediaType{core.TypeMovie, core.TypeShow}
+		}
+		items, err := s.cat.Search(core.WithLocalResponse(core.WithSearchLocalOnly(ctx)), title, types, 20)
+		if err != nil {
+			return nil, nil, err
+		}
+		match := catalog.ExactTitleMatcher(title)
+		items = slices.DeleteFunc(items, func(item core.Title) bool { return !match(item) })
+		if len(items) == 0 {
+			return nil, nil, core.ErrNothingDescribed
+		}
+		sp = &core.CollectionSpec{Name: title, MediaType: MediaMixed, Sort: "source", Refresh: RefreshDaily,
+			Sources: []core.CollectionSource{{Kind: "titles"}}}
+		if mediaType == MediaMovie || mediaType == MediaShow {
+			sp.MediaType = mediaType
+		}
+		keys := make([]core.RatingKey, 0, len(items))
+		for _, item := range items {
+			keys = append(keys, item.Key)
+			sp.Sources[0].Keys = append(sp.Sources[0].Keys, item.Key.String())
+		}
+		if scope == "" {
+			return sp, &core.CollectionPreview{Items: items}, nil
+		}
+		sp.ContentScope = []string{scope}
+		members, err := s.scopedMembers(ctx, *sp, keys)
+		if err != nil {
+			return nil, nil, err
+		}
+		items = slices.DeleteFunc(items, func(item core.Title) bool { return !members[item.Key] })
+		return sp, &core.CollectionPreview{Items: items}, nil
+	}
+	sp, _, _, err = s.parseDraft(audienceCtx, out, mediaType)
+	if err != nil {
+		return nil, nil, err
+	}
+	if describesNothing(*sp) {
+		return nil, nil, core.ErrNothingDescribed
+	}
+	if scope != "" {
+		sp.ContentScope = []string{scope}
+	}
+	pool := *sp
+	if pool.Sort == "personal" {
+		pool.Limit = limit
+	}
+	preview, err := s.Preview(ctx, pool, limit)
+	return sp, preview, err
 }
 
 // Draft turns a model-written spec (or {"spec": …} envelope) into a clean,
@@ -132,6 +219,7 @@ func (s *Service) Draft(ctx context.Context, raw, mediaType string) (*core.Colle
 
 // draftSpec is the lenient shape models produce.
 type draftSpec struct {
+	TemplateID  string            `json:"templateId"`
 	Name        string            `json:"name"`
 	Title       string            `json:"title"`
 	Description string            `json:"description"`
@@ -170,6 +258,24 @@ func (s *Service) parseDraft(ctx context.Context, content, mediaType string) (*c
 	dec.UseNumber()
 	if err := dec.Decode(&d); err != nil {
 		return nil, "", nil, fmt.Errorf("spec is not an object: %v", err)
+	}
+	if id := strings.TrimSpace(d.TemplateID); id != "" {
+		sp := homeQualityDraft(id)
+		if sp == nil {
+			return nil, "", nil, fmt.Errorf("unknown Home template %q", id)
+		}
+		if (mediaType == MediaMovie || mediaType == MediaShow) && sp.MediaType != mediaType {
+			return nil, "", nil, errors.New("the Home template doesn't match the selected media type")
+		}
+		if ctx.Value(describeAudienceKey{}) != nil {
+			sp.TemplateID = ""
+			applyDescribeAudience(ctx, sp)
+		}
+		Normalize(sp)
+		if err := s.validate(sp); err != nil {
+			return nil, "", nil, err
+		}
+		return sp, strings.TrimSpace(explanation), nil, nil
 	}
 	var notes []string
 	sp := core.CollectionSpec{

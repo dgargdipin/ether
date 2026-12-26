@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Fallback only: from the Mac, forward localhost ports to bb-worker-server.
-# Direct access is the default: http://192.168.68.66:8096/8097/8098.
+# Fallback only: forward localhost ports to the lab host over SSH. LAB_SSH is
+# the login, from the environment or lab.env. Direct access is the default:
+# LAB_HOST ports 8096, 8097 and 8098.
 # Use a private port range, for example LAB_PORT_BASE=18396.
 set -euo pipefail
+source "$(dirname "$0")/setting.sh"
+LAB_SSH="$(lab_setting LAB_SSH)"
 
 action=start
 if [[ "${1:-}" == "down" ]]; then
@@ -45,7 +48,7 @@ if [[ "$action" == down ]]; then
   if [[ "$command_line" != *"-L ${port_jellyfin}:127.0.0.1:8096"* || \
         "$command_line" != *"-L ${port_emby}:127.0.0.1:8097"* || \
         "$command_line" != *"-L ${port_silo}:127.0.0.1:8098"* || \
-        "$command_line" != *"braedon@100.123.220.120"* ]]; then
+        "$command_line" != *" $LAB_SSH"* ]]; then
     echo "pid $ssh_pid does not match this lab tunnel; leaving it untouched" >&2
     exit 1
   fi
@@ -78,7 +81,7 @@ ssh -N -o ExitOnForwardFailure=yes \
   -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
   -L "${port_jellyfin}:127.0.0.1:8096" \
   -L "${port_emby}:127.0.0.1:8097" \
-  -L "${port_silo}:127.0.0.1:8098" braedon@100.123.220.120 &
+  -L "${port_silo}:127.0.0.1:8098" "$LAB_SSH" &
 ssh_pid=$!
 printf '%s\n' "$ssh_pid" > "$pidfile"
 

@@ -43,12 +43,6 @@ export interface CommandMeta {
   routePatterns?: string[];
 }
 
-export interface IntegrationSwitchMeta {
-  key: string;
-  label: ExtendText;
-  hint?: ExtendText;
-}
-
 /**
  * Search aliases for a descriptor text: the active language's terms plus the
  * English ones, as command search has always matched. Plugin keywords arrive

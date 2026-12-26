@@ -17,6 +17,7 @@ import (
 type aiSearchJob struct {
 	id, scope, query, status string
 	generation               int
+	scoped                   bool
 	page                     frontend.SearchPage
 	titles                   []object
 	err                      error
@@ -48,12 +49,25 @@ func (i *instance) startAISearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b struct {
-		Query, PreviousJobID string
-		Generation           int
+		Query, PreviousJobID, Kind string
+		Generation                 int
 	}
 	if body(r, &b) != nil || strings.TrimSpace(b.Query) == "" || len(b.Query) > 4096 || b.Generation < 0 {
 		problem(w, 400, "request", "invalid_request")
 		return
+	}
+	q := frontend.ItemQuery{Limit: 50, NoTotal: true}
+	kindLibrary, ok := i.applySearchKind(r, v, b.Kind, nil, &q)
+	if !ok {
+		problem(w, 400, "request", "invalid_kind")
+		return
+	}
+	if kindLibrary != 0 {
+		q.SearchView = i.viewForLibrary(r, v, kindLibrary)
+		if q.SearchView == "" {
+			problem(w, 400, "request", "invalid_kind")
+			return
+		}
 	}
 	scope, err := i.aiSearchScope(r, v, token)
 	if err != nil {
@@ -102,9 +116,9 @@ func (i *instance) startAISearch(w http.ResponseWriter, r *http.Request) {
 	}
 	// Preserve request metadata but detach the client connection. Shutdown and
 	// the job deadline still cancel all model/catalog work.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), frontend.DescriptiveSearchBudget)
 	stop := context.AfterFunc(i.ctx, cancel)
-	j := &aiSearchJob{id: base64.RawURLEncoding.EncodeToString(nonce[:]), scope: scope, query: b.Query, generation: b.Generation, status: "queued", cancel: cancel, expires: now.Add(10 * time.Minute)}
+	j := &aiSearchJob{id: base64.RawURLEncoding.EncodeToString(nonce[:]), scope: scope, query: b.Query, generation: b.Generation, scoped: q.SearchView != "", status: "queued", cancel: cancel, expires: now.Add(10 * time.Minute)}
 	i.aiJobs[j.id] = j
 	i.aiActive++
 	wire := aiJobWire(j)
@@ -130,7 +144,7 @@ func (i *instance) startAISearch(w http.ResponseWriter, r *http.Request) {
 		// model failure. There are at most four admitted jobs.
 		for {
 			if progressive, ok := source.(frontend.ProgressiveAISearcher); ok {
-				page, e = progressive.AISearchProgress(ctx, v, d, j.query, frontend.ItemQuery{Limit: 50, NoTotal: true}, func(partial frontend.SearchPage) {
+				page, e = progressive.AISearchProgress(ctx, v, d, j.query, q, func(partial frontend.SearchPage) {
 					if ctx.Err() != nil {
 						return
 					}
@@ -146,7 +160,7 @@ func (i *instance) startAISearch(w http.ResponseWriter, r *http.Request) {
 					i.aiMu.Unlock()
 				})
 			} else {
-				page, e = source.AISearch(ctx, v, d, j.query, frontend.ItemQuery{Limit: 50, NoTotal: true})
+				page, e = source.AISearch(ctx, v, d, j.query, q)
 			}
 			if e != nil || page.Descriptive == nil || (page.Descriptive.State != frontend.DescriptiveBusy && page.Descriptive.State != frontend.DescriptivePending && page.Descriptive.State != frontend.DescriptivePartial) {
 				break
@@ -277,7 +291,9 @@ func (i *instance) readAISearch(w http.ResponseWriter, r *http.Request, cancel b
 			fail(w, e, r)
 			return
 		}
-		visible = i.globalSearchTitles(r.Context(), visible)
+		if !j.scoped {
+			visible = i.globalSearchTitles(r.Context(), visible)
+		}
 		allowed := make(map[frontend.RatingKey]bool, len(visible))
 		for _, title := range visible {
 			allowed[title.Key] = true
@@ -292,7 +308,11 @@ func (i *instance) readAISearch(w http.ResponseWriter, r *http.Request, cancel b
 		if continuation == "" || continuation == frontend.ContinuationMore {
 			continuation = frontend.ContinuationUnknown
 		}
-		wire["results"] = object{"query": query, "generation": generation, "items": titles, "continuation": continuation, "descriptive": descriptiveWire(page.Descriptive)}
+		match := frontend.SearchMatchDescription
+		if page.Descriptive == nil && len(page.Rank) > 0 {
+			match = frontend.SearchMatchTitle
+		}
+		wire["results"] = object{"query": query, "generation": generation, "items": titles, "continuation": continuation, "match": match, "descriptive": descriptiveWire(page.Descriptive)}
 	}
 	send(w, 200, wire)
 }

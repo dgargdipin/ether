@@ -36,7 +36,7 @@ import {
   getToken,
   SESSION_HEADER,
 } from "../lib/api";
-import { useDebouncedValue } from "../lib/hooks";
+import { useDebouncedValue, useMediaQuery } from "../lib/hooks";
 import type { LogEntry, LogFacets, LogSnapshot, LogSummary } from "../lib/types";
 import { createStreamParser } from "../lib/stream";
 import { LOG_LEVEL, TELEMETRY } from "./settings/schema";
@@ -76,6 +76,7 @@ function levelVariant(entry: LogEntry): "destructive" | "warning" | "info" | "se
 }
 
 const LOG_LIMIT = 1000;
+const MOBILE_PAGE = 100;
 
 type LogUpdate =
   | { type: "snapshot"; snapshot: LogSnapshot }
@@ -302,7 +303,7 @@ export default function Logs() {
   return (
     <section aria-label={t("Logs")} className="space-y-3">
       <div className="flex flex-wrap items-center gap-2" role="search">
-        <div className="relative min-w-32 flex-1 sm:max-w-sm">
+        <div className="relative min-w-0 basis-full flex-1 sm:basis-auto sm:min-w-32 sm:max-w-sm">
           <Search
             size={14}
             className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
@@ -310,7 +311,7 @@ export default function Logs() {
           />
           <Input
             type="search"
-            className="h-9 pl-8"
+            className="h-9 pl-8 max-md:h-10"
             placeholder={t("Filter messages…")}
             value={q}
             onChange={(e) => setQ(e.currentTarget.value)}
@@ -320,7 +321,7 @@ export default function Logs() {
         <SearchSelect
           ariaLabel={t("Minimum level")}
           searchable={false}
-          className="w-28"
+          className="max-sm:min-w-28 max-sm:flex-1 sm:w-28"
           value={level || "all"}
           onChange={(value) => setFilter("level", value === "all" ? "" : value)}
           options={LEVELS}
@@ -376,7 +377,7 @@ export default function Logs() {
         </Popover>
         <SearchSelect
           ariaLabel={t("Component")}
-          className="w-36"
+          className="max-sm:min-w-36 max-sm:flex-1 sm:w-36"
           value={component ? `component:${component}` : "all"}
           onChange={(value) =>
             setFilter("component", value === "all" ? "" : value.slice("component:".length))
@@ -394,11 +395,11 @@ export default function Logs() {
               })),
           ]}
         />
-        <label className="flex items-center gap-2 text-sm text-fg-muted">
+        <label className="flex items-center gap-2 text-sm text-fg-muted max-md:min-h-10">
           <Switch checked={follow} onChange={(e) => setFollow(e.currentTarget.checked)} />
           {t("Live updates")}
         </label>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 max-sm:w-full max-sm:justify-end sm:ml-auto">
           <Button
             variant="outline"
             size="sm"
@@ -425,8 +426,8 @@ export default function Logs() {
           </Button>
           <ActionMenu
             variant="outline"
-            size="sm"
-            className="px-2 sm:hidden"
+            size="icon"
+            className="size-10 sm:hidden"
             items={[
               {
                 key: "download",
@@ -525,7 +526,7 @@ export default function Logs() {
               </time>
             </div>
             <p className="whitespace-pre-wrap">{selectedEntry.message}</p>
-            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 font-mono text-sm">
+            <dl className="grid grid-cols-1 gap-x-3 gap-y-1 font-mono text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
               {Object.entries(selectedEntry.attrs ?? {}).map(([key, value]) => (
                 <div key={key} className="contents">
                   <dt className="text-fg-muted">{key}</dt>
@@ -566,6 +567,7 @@ export default function Logs() {
 
 // Same viewport windowing approach as the guide/catalogue; measured heights
 // preserve wrapped messages and attributes without mounting the entire buffer.
+// On narrow/short viewports, flows with the page instead of trapping scroll.
 function VirtualLogs({
   entries,
   children,
@@ -573,6 +575,8 @@ function VirtualLogs({
   entries: LogEntry[];
   children: (entry: LogEntry) => ReactNode;
 }) {
+  const isCompact = useMediaQuery("(max-width: 1023px), (max-height: 512px)");
+  const [visibleCount, setVisibleCount] = useState(MOBILE_PAGE);
   const viewport = useRef<HTMLDivElement>(null);
   const heights = useRef(new Map<number, number>());
   const [view, setView] = useState({ top: 0, height: 640, revision: 0 });
@@ -584,6 +588,7 @@ function VirtualLogs({
   const edge = offsets.findIndex((offset) => offset > view.top + view.height);
   const end = edge < 0 ? entries.length : Math.min(entries.length, edge + 5);
   useLayoutEffect(() => {
+    if (isCompact) return;
     const el = viewport.current;
     if (!el) return;
     const measure = () =>
@@ -592,8 +597,9 @@ function VirtualLogs({
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(el);
     return () => observer?.disconnect();
-  }, []);
+  }, [isCompact]);
   useLayoutEffect(() => {
+    if (isCompact) return;
     const el = viewport.current;
     if (!el) return;
     const live = new Set(entries.map((entry) => entry.id));
@@ -614,7 +620,30 @@ function VirtualLogs({
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     el.querySelectorAll("[data-log-id]").forEach((row) => observer?.observe(row));
     return () => observer?.disconnect();
-  }, [entries, first, end, view.revision]);
+  }, [isCompact, entries, first, end, view.revision]);
+  if (isCompact) {
+    const shown = entries.slice(0, visibleCount);
+    return (
+      <div className="font-mono text-xs">
+        {shown.map((entry) => (
+          <div key={entry.id} data-log-id={entry.id}>
+            {children(entry)}
+          </div>
+        ))}
+        {entries.length > shown.length ? (
+          <div className="flex justify-center p-3">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setVisibleCount((n) => n + MOBILE_PAGE)}
+            >
+              {t("Show more")}
+            </Button>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <div
       ref={viewport}

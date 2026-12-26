@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,18 +23,24 @@ type Discovery struct {
 	db      *sql.DB
 	catalog core.Catalog
 	state   core.State
-	allowed func(*core.User, *core.Title) bool
+	allowed func(context.Context, *core.User, *core.Title) bool
 	now     func() time.Time
+	// PreparePolicy reads what allowed checks of a batch of titles at once
+	// (safety.Service.PrepareVisibilityEvidence), so a row checks its
+	// candidates against one read of evidence rather than one per title.
+	PreparePolicy func(context.Context, *core.User, []core.Title) context.Context
 	// NotInterested applies only to recommendation rows, never Continue.
 	NotInterested func(context.Context, *core.User) ([]NotInterestedSignal, error)
 	// AllowedFacts is what allowed reads of a title beyond its row for a
 	// viewer (safety.Service.TitleFacts). A light read loads only those;
 	// without it, every visibility fact.
 	AllowedFacts func(*core.User) core.TitleFacts
-	HomeLayout   *Engine
+	// LibraryAllowed checks a restricted viewer’s title window against published libraries and title policy.
+	LibraryAllowed func(context.Context, *core.User, []core.Title) map[core.RatingKey]bool
+	HomeLayout     *Engine
 }
 
-func NewDiscovery(db *sql.DB, cat core.Catalog, st core.State, allowed func(*core.User, *core.Title) bool) *Discovery {
+func NewDiscovery(db *sql.DB, cat core.Catalog, st core.State, allowed func(context.Context, *core.User, *core.Title) bool) *Discovery {
 	return &Discovery{db: db, catalog: cat, state: st, allowed: allowed, now: time.Now}
 }
 func discoveryIdentity(t *core.Title) core.RatingKey {
@@ -47,24 +52,87 @@ func discoveryIdentity(t *core.Title) core.RatingKey {
 	}
 	return t.Key
 }
-func (d *Discovery) visible(u *core.User, t *core.Title) bool {
-	if u == nil || t == nil || t.Adult || contentrating.Exceeds(t.ContentRating, u.MaxContentRating) {
+func (d *Discovery) libraryRestricted(u *core.User) bool {
+	return u != nil && !u.IsOwner && len(u.AllowedLibraries) > 0
+}
+
+func (d *Discovery) visible(ctx context.Context, u *core.User, t *core.Title, libraries map[core.RatingKey]bool) bool {
+	if u == nil || t == nil {
 		return false
 	}
-	section := core.LibraryMovies
-	if t.Type != core.TypeMovie {
-		section = core.LibraryShows
-	}
-	if len(u.AllowedLibraries) > 0 {
-		ok := false
-		for _, id := range u.AllowedLibraries {
-			ok = ok || id == section
+	if d.libraryRestricted(u) {
+		if d.LibraryAllowed != nil {
+			return libraries[t.Key] && !t.Adult && !contentrating.Exceeds(t.ContentRating, u.MaxContentRating)
 		}
-		if !ok {
+		section := core.LibraryShows
+		if t.Type == core.TypeMovie {
+			section = core.LibraryMovies
+		}
+		if !u.AllowsLibrary(section) {
 			return false
 		}
 	}
-	return d.allowed == nil || d.allowed(u, t)
+	return d.policyAllowed(ctx, u, t)
+}
+
+// prepareLibraryWindow resolves both the history key and the title that
+// represents it in a hub, including shows with allocated keys, and reads the
+// window's policy evidence once for the checks of its titles.
+func (d *Discovery) prepareLibraryWindow(ctx context.Context, u *core.User, keys []core.RatingKey, load func(core.RatingKey) (*core.Title, error)) (context.Context, func(core.RatingKey) (*core.Title, error), map[core.RatingKey]bool) {
+	libraries := d.LibraryAllowed != nil && d.libraryRestricted(u)
+	policy := d.preparesPolicy(u)
+	if !libraries && !policy {
+		return ctx, load, nil
+	}
+	found := make(map[core.RatingKey]*core.Title, len(keys))
+	var candidates []core.Title
+	add := func(k core.RatingKey) *core.Title {
+		if t, ok := found[k]; ok {
+			return t
+		}
+		t, err := load(k)
+		if err != nil {
+			t = nil
+		}
+		found[k] = t
+		if t != nil {
+			candidates = append(candidates, *t)
+		}
+		return t
+	}
+	for _, key := range keys {
+		if t := add(key); t != nil {
+			add(discoveryIdentity(t))
+		}
+	}
+	if policy {
+		ctx = d.PreparePolicy(ctx, u, candidates)
+	}
+	var allowed map[core.RatingKey]bool
+	if libraries {
+		allowed = d.LibraryAllowed(ctx, u, candidates)
+	}
+	return ctx, func(k core.RatingKey) (*core.Title, error) {
+		if t := found[k]; t != nil {
+			return t, nil
+		}
+		return nil, core.ErrNotFound
+	}, allowed
+}
+
+// preparesPolicy reports whether u's checks read policy evidence that a
+// batch can read first. An owner's never do.
+func (d *Discovery) preparesPolicy(u *core.User) bool {
+	return d.PreparePolicy != nil && d.allowed != nil && u != nil && !u.IsOwner
+}
+
+// policyAllowed checks rating and safety policy without library access. A title
+// can belong to a custom library, so its type alone does not name its library.
+func (d *Discovery) policyAllowed(ctx context.Context, u *core.User, t *core.Title) bool {
+	if u == nil || t == nil || t.Adult || contentrating.Exceeds(t.ContentRating, u.MaxContentRating) {
+		return false
+	}
+	return d.allowed == nil || d.allowed(ctx, u, t)
 }
 
 // RemoveContinue stores a sticky show-level dismissal, so the next episode or
@@ -94,22 +162,49 @@ func (d *Discovery) ContinueAllowed(ctx context.Context, uid int64, t *core.Titl
 	return e == nil && n == 0
 }
 
-// FilterContinue deduplicates episodes by their parent show's TMDB identity.
+// FilterContinue deduplicates episodes by their parent show's TMDB identity and
+// drops dismissed and disallowed titles. Callers have already checked that the
+// viewer can open a library holding each title.
 func (d *Discovery) FilterContinue(ctx context.Context, u *core.User, titles []core.Title) []core.Title {
+	return d.filterContinue(ctx, u, titles, false)
+}
+
+// FilterContinueScoped applies personal dismissals after a surface has
+// checked title policy inside the library that admitted each candidate.
+func (d *Discovery) FilterContinueScoped(ctx context.Context, u *core.User, titles []core.Title) []core.Title {
+	return d.filterContinue(ctx, u, titles, true)
+}
+
+func (d *Discovery) filterContinue(ctx context.Context, u *core.User, titles []core.Title, scoped bool) []core.Title {
 	out := []core.Title{}
 	if u == nil {
 		return out
 	}
-	// The viewer's hidden identities among the row's, in one read per 400
-	// titles instead of one per title.
+	// Episodes of the same show share a dismissal, even across batches.
 	hidden := map[core.RatingKey]bool{}
-	ids := make([]any, 0, len(titles))
+	ids := make([]core.RatingKey, 0, len(titles))
+	seen := make(map[core.RatingKey]bool, len(titles))
 	for i := range titles {
-		ids = append(ids, int64(discoveryIdentity(&titles[i])))
+		key := discoveryIdentity(&titles[i])
+		if !seen[key] {
+			ids = append(ids, key)
+			seen[key] = true
+		}
 	}
-	for start := 0; start < len(ids); start += 400 {
-		part := ids[start:min(start+400, len(ids))]
-		rows, e := d.db.QueryContext(ctx, `SELECT item_key FROM personalize_discovery_hidden WHERE user_id=? AND item_key IN (?`+strings.Repeat(",?", len(part)-1)+`)`, append([]any{u.ID}, part...)...)
+	dialect := store.DialectOf(d.db)
+	for part := range store.Chunks(ids, 400) {
+		source, arg := store.IntegerKeyRows(dialect, part)
+		query := `SELECT item_key FROM personalize_discovery_hidden WHERE user_id=? AND item_key IN (` + source + `)`
+		if dialect == store.SQLite {
+			// Start with one indexed viewer row. An empty dismissal list never
+			// expands the candidate keys, and a populated list probes only those keys.
+			query = store.SQLiteOnly + `SELECT hidden.item_key
+				FROM (SELECT user_id FROM personalize_discovery_hidden WHERE user_id=? LIMIT 1) AS viewer
+				CROSS JOIN json_each(?) AS wanted
+				CROSS JOIN personalize_discovery_hidden AS hidden
+				WHERE hidden.user_id=viewer.user_id AND hidden.item_key=wanted.value`
+		}
+		rows, e := d.db.QueryContext(ctx, query, u.ID, arg)
 		if e != nil {
 			return []core.Title{}
 		}
@@ -125,10 +220,13 @@ func (d *Discovery) FilterContinue(ctx context.Context, u *core.User, titles []c
 			return []core.Title{}
 		}
 	}
-	seen := map[core.RatingKey]bool{}
+	if !scoped && d.preparesPolicy(u) {
+		ctx = d.PreparePolicy(ctx, u, titles)
+	}
+	clear(seen)
 	for _, t := range titles {
 		k := discoveryIdentity(&t)
-		if seen[k] || !d.visible(u, &t) || hidden[k] {
+		if seen[k] || hidden[k] || t.Adult || contentrating.Exceeds(t.ContentRating, u.MaxContentRating) || (!scoped && d.allowed != nil && !d.allowed(ctx, u, &t)) {
 			continue
 		}
 		seen[k] = true
@@ -196,6 +294,9 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 	if !ok {
 		return hub, nil
 	}
+	if recommendation && maxKeys <= 0 {
+		maxKeys = 512
+	}
 	seen := map[core.RatingKey]bool{}
 	// Read the year a page at a time and hydrate a window at a time. The
 	// build stops at limit, so the rest of a long year is neither read nor
@@ -203,6 +304,9 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 	kinds := reviewKinds(want)
 	for offset := 0; len(hub.Items) < limit && (maxKeys <= 0 || offset < maxKeys); offset += reviewPage {
 		size := reviewPage
+		if recommendation {
+			size = maxKeys
+		}
 		if maxKeys > 0 {
 			size = min(size, maxKeys-offset)
 		}
@@ -213,7 +317,9 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 		if e != nil {
 			return hub, e
 		}
-		d.reviewWindows(ctx, u, page, limit, want, maxKeys > 0, excluded, seen, &hub)
+		if err := d.reviewWindows(ctx, u, page, limit, want, maxKeys > 0, excluded, seen, &hub); err != nil {
+			return hub, err
+		}
 		if len(page) < size {
 			break
 		}
@@ -226,8 +332,11 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 // titles of want. A light build (a listing's card) reads only the stored
 // rows a visibility decision needs, never credits or trailers, and skips a
 // key the catalogue does not hold instead of fetching it.
-func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []core.HistoryEntry, limit int, want core.MediaType, light bool, excluded excludedTitles, seen map[core.RatingKey]bool, hub *core.Hub) {
+func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []core.HistoryEntry, limit int, want core.MediaType, light bool, excluded excludedTitles, seen map[core.RatingKey]bool, hub *core.Hub) error {
 	size := min(64, max(8, limit))
+	if light {
+		size = max(1, len(entries))
+	}
 	for startAt := 0; startAt < len(entries) && len(hub.Items) < limit; startAt += size {
 		window := entries[startAt:min(startAt+size, len(entries))]
 		keys := make([]core.RatingKey, 0, len(window)*2)
@@ -246,7 +355,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 				facts = d.AllowedFacts(u)
 			}
 			if cached, err = rows.CachedVisibilityRows(ctx, keys, facts); err != nil {
-				return
+				return err
 			}
 		} else {
 			cached = d.reviewTitles(ctx, u.ID, keys)
@@ -260,6 +369,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 			}
 			return historyTitle(ctx, d.catalog, cached, k)
 		}
+		windowCtx, title, libraries := d.prepareLibraryWindow(ctx, u, keys, title)
 		for _, h := range window {
 			// Episode keys already identify their show. Once that show is in the
 			// row, do not hydrate every remaining watched episode just to discard it.
@@ -267,7 +377,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 				continue
 			}
 			t, e := title(h.Key)
-			if e != nil || !d.visible(u, t) || excluded.contains(t) {
+			if e != nil || !d.visible(windowCtx, u, t, libraries) || excluded.contains(t) {
 				continue
 			}
 			k := discoveryIdentity(t)
@@ -276,7 +386,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 			}
 			if k != t.Key {
 				t, e = title(k)
-				if e != nil || !d.visible(u, t) || excluded.contains(t) {
+				if e != nil || !d.visible(windowCtx, u, t, libraries) || excluded.contains(t) {
 					continue
 				}
 			}
@@ -290,6 +400,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 			}
 		}
 	}
+	return nil
 }
 
 type reviewProjectionKey struct{}
@@ -386,6 +497,9 @@ func (d *Discovery) Rediscover(ctx context.Context, u *core.User, limit int) (co
 			}
 		}
 		cached := mirroredTitles(ctx, d.catalog, keys)
+		windowCtx, title, libraries := d.prepareLibraryWindow(ctx, u, keys, func(k core.RatingKey) (*core.Title, error) {
+			return historyTitle(ctx, d.catalog, cached, k)
+		})
 		for _, st := range window {
 			if st.LastViewedAt.IsZero() || d.now().Sub(st.LastViewedAt) < 30*24*time.Hour || st.ViewCount > 0 {
 				continue
@@ -393,8 +507,8 @@ func (d *Discovery) Rediscover(ctx context.Context, u *core.User, limit int) (co
 			if seen[tasteKey(st.Key)] {
 				continue
 			}
-			t, e := historyTitle(ctx, d.catalog, cached, st.Key)
-			if e != nil || !d.visible(u, t) || excluded.contains(t) {
+			t, e := title(st.Key)
+			if e != nil || !d.visible(windowCtx, u, t, libraries) || excluded.contains(t) {
 				continue
 			}
 			k := discoveryIdentity(t)
@@ -402,8 +516,8 @@ func (d *Discovery) Rediscover(ctx context.Context, u *core.User, limit int) (co
 				continue
 			}
 			if k != t.Key {
-				t, e = historyTitle(ctx, d.catalog, cached, k)
-				if e != nil || !d.visible(u, t) || excluded.contains(t) {
+				t, e = title(k)
+				if e != nil || !d.visible(windowCtx, u, t, libraries) || excluded.contains(t) {
 					continue
 				}
 			}
@@ -474,6 +588,9 @@ func (d *Discovery) homeHubs(ctx context.Context, viewer *core.User, kind string
 			}
 			if len(hub.Items) > 0 {
 				hub.More = len(hub.Items) > limit
+				if hub.More && core.LiveApp(ctx) == "plex" {
+					hub.PublishedItems = hub.Items
+				}
 				hub.Items = hub.Items[:min(len(hub.Items), limit)]
 				out = append(out, hub)
 			}

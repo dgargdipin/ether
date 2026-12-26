@@ -123,6 +123,13 @@ func (d *dvrRuntime) removeRecording(ctx context.Context, dir string, r dvr.Reco
 		return err
 	}
 	defer root.Close()
+	if d.settings().Placed && r.SizeBytes > 0 {
+		_, finalErr := root.Lstat(rel)
+		_, partialErr := root.Lstat(rel + dvrPartialSuffix)
+		if os.IsNotExist(finalErr) && os.IsNotExist(partialErr) {
+			return errors.New("the recording file is unavailable on this node")
+		}
+	}
 	committed, err := d.store.DeleteRecordingFile(ctx, r, owner, policy, func() error {
 		return removeRecordingFiles(root, rel)
 	})

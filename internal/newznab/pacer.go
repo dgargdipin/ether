@@ -63,6 +63,7 @@ const (
 )
 
 type paceWaiter struct {
+	preview bool
 	class   paceClass
 	ready   chan struct{}
 	granted bool // under pacer.mu
@@ -271,6 +272,12 @@ func (p *pacer) queuedAheadLocked(cls paceClass) int {
 // higher-priority work pushes them past either bound. A waiter that leaves
 // gives its place back; departures stay at least interval apart.
 func (p *pacer) wait(ctx context.Context, cls paceClass, headroom time.Duration) error {
+	return p.waitTurn(ctx, cls, headroom, false)
+}
+
+// A Keep waiter first observes a possible turn without spending one.
+// Admission checks the clock and higher priorities again at dispatch.
+func (p *pacer) waitTurn(ctx context.Context, cls paceClass, headroom time.Duration, preview bool) error {
 	p.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		p.mu.Unlock()
@@ -279,7 +286,9 @@ func (p *pacer) wait(ctx context.Context, cls paceClass, headroom time.Duration)
 	now := time.Now()
 	free := p.readyAt(now, cls)
 	if p.queuedAheadLocked(cls) == 0 && !now.Before(free) {
-		p.depart(now)
+		if !preview {
+			p.depart(now)
+		}
 		p.mu.Unlock()
 		return nil
 	}
@@ -315,7 +324,7 @@ func (p *pacer) wait(ctx context.Context, cls paceClass, headroom time.Duration)
 		p.mu.Unlock()
 		return &PacedBusyError{RetryAfter: max(time.Millisecond, turn.Sub(now))}
 	}
-	w := &paceWaiter{class: cls, ready: make(chan struct{})}
+	w := &paceWaiter{preview: preview, class: cls, ready: make(chan struct{})}
 	p.queue[cls] = append(p.queue[cls], w)
 	p.rearmLocked(now)
 	p.mu.Unlock()
@@ -407,10 +416,28 @@ func (p *pacer) fire(id uint64) {
 		p.queue[cls] = p.queue[cls][1:]
 		w.granted = true
 		close(w.ready)
-		p.depart(now)
+		if !w.preview {
+			p.depart(now)
+		}
 		break
 	}
 	p.rearmLocked(now)
+}
+
+func (p *pacer) tryKeepDeparture(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := time.Now()
+	cls := paceClassFor(ctx)
+	if free := p.readyAt(now, cls); now.Before(free) || len(p.queue[paceForeground]) != 0 || (cls == paceSearch && len(p.queue[paceGrab]) != 0) {
+		return &PacedBusyError{RetryAfter: max(time.Millisecond, free.Sub(now))}
+	}
+	p.depart(now)
+	p.rearmLocked(now)
+	return nil
 }
 
 // paceClassFor returns the pacer class of a request made under ctx: the

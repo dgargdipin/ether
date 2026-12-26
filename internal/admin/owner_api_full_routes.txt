@@ -20,6 +20,7 @@ PATCH /api/catalog/title/{key}/edits
 PUT /api/catalog/title/{key}/episode-order
 DELETE /api/catalog/title/{key}/library
 GET /api/catalog/title/{key}/library
+HEAD /api/catalog/title/{key}/library
 PUT /api/catalog/title/{key}/library
 GET /api/catalog/title/{key}/manual-artwork/{kind}
 POST /api/catalog/title/{key}/manual-artwork/{kind}
@@ -91,7 +92,6 @@ POST /api/libraries/{id}/tabs/preview
 POST /api/libraries/{$}
 POST /api/local-folders/files/{fileId}/unmatch
 GET /api/local-folders/folders
-POST /api/local-folders/libraries
 GET /api/local-folders/needs-look
 POST /api/local-folders/needs-look/{fileId}
 GET /api/local-folders/personal
@@ -99,6 +99,7 @@ POST /api/local-folders/preview
 GET /api/local-folders/roots
 POST /api/local-folders/roots
 POST /api/local-folders/roots/{id}/edit
+POST /api/local-folders/roots/{id}/link-mount
 POST /api/local-folders/roots/{id}/remove
 POST /api/local-folders/roots/{id}/rescan
 POST /api/metadata/manual-episodes/preview
@@ -131,8 +132,10 @@ POST /api/discovery/rss/sync
 GET /api/discovery/overlays/artwork/{key}
 PUT /api/discovery/overlays/artwork/{key}
 GET /api/discovery/overlays/badge-sets
+DELETE /api/discovery/overlays/cache
 GET /api/discovery/overlays/cache
 GET /api/discovery/overlays/explain/{key}
+GET /api/discovery/overlays/presets
 GET /api/discovery/overlays/preview/{key}
 GET /api/discovery/overlays/sample
 GET /api/discovery/overlays/settings
@@ -168,6 +171,8 @@ GET /api/subtitle-sync/
 POST /api/subtitle-sync/
 POST /api/subtitle-sync/{id...}
 GET /api/users
+POST /api/users/local
+POST /api/users/invite
 DELETE /api/users/{id}
 GET /api/users/{id}
 PATCH /api/users/{id}
@@ -181,6 +186,8 @@ GET /api/viewers/{id}/catalog-rules
 PUT /api/viewers/{id}/catalog-rules
 GET /api/viewers/{id}/contact-info
 PUT /api/viewers/{id}/contact-info
+GET /api/viewers/{id}/default-vela-skin
+PUT /api/viewers/{id}/default-vela-skin
 GET /api/viewers/{id}/favorite-episode-alert
 GET /api/viewers/{id}/favorites-mirror
 POST /api/viewers/{id}/favorites-mirror
@@ -346,6 +353,7 @@ GET /api/stats/summary
 # Monitoring and maintenance
 GET /api/adoption/backups/{$}
 POST /api/adoption/backups/{$}
+POST /api/adoption/backups/start-fresh
 GET /api/cluster/nodes/{id}/control
 POST /api/cluster/nodes/{id}/control
 GET /api/cluster/nodes/{id}/role-preflight
@@ -357,8 +365,11 @@ GET /api/llm/providers
 GET /api/maintenance
 POST /api/maintenance/{task}
 GET /api/problems
+POST /api/problems/resolve-all
 GET /api/problems/summary
 GET /api/problems/{id}
+GET /api/support/captures/{id}
+GET /api/support/captures/{id}/archive
 POST /api/problems/{id}/mute
 POST /api/problems/{id}/reopen
 POST /api/problems/{id}/resolve
@@ -377,6 +388,7 @@ POST /api/updates/check
 POST /api/updates/dismiss-installed
 GET /api/updates/notes
 POST /api/updates/notes/dismiss
+POST /api/updates/resume-automatic
 GET /api/updates/{$}
 
 # Flows and installed plugins

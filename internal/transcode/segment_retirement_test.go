@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type observeSegmentWriter struct {
@@ -46,5 +48,34 @@ func TestSegmentDeliveryHoldsEncoderRetirementUntilFileCloses(t *testing.T) {
 	s.mu.Lock()
 	if !s.serveFilesLocked(late, r, files, 0, 71) || late.Code != http.StatusGone {
 		t.Fatalf("sealed output still accepted a file read: %d", late.Code)
+	}
+}
+
+func TestStartupEvidenceRequiresACompleteMediaSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		segment      int
+		full         bool
+		bytes        int64
+		want         bool
+	}{
+		{name: "init", method: http.MethodGet, segment: InitSegment, full: true, bytes: 1024},
+		{name: "truncated media", method: http.MethodGet, bytes: 512, full: true},
+		{name: "partial range", method: http.MethodGet, bytes: 1024},
+		{name: "head", method: http.MethodHead, bytes: 1024, full: true},
+		{name: "complete media", method: http.MethodGet, bytes: 1024, full: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Session{}
+			delivered := false
+			r := httptest.NewRequest(tc.method, "/segment", nil)
+			r = r.WithContext(core.WithStartupSegment(r.Context(), func() { delivered = true }))
+			s.completeSegmentDelivery(r, nil, 0, tc.segment, segmentDeliveryResult{
+				status: http.StatusOK, expected: 1024, accepted: tc.bytes, completeMedia: tc.full,
+			}, false)
+			if delivered != tc.want {
+				t.Fatalf("startup segment delivered = %v, want %v", delivered, tc.want)
+			}
+		})
 	}
 }

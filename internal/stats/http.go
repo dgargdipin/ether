@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/usenet"
 )
@@ -66,7 +67,8 @@ func (s *Service) Handler() http.Handler {
 			Message string `json:"message"`
 			Stop    bool   `json:"stop"`
 		}
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body) != nil {
+		// A valid 4096-byte message can expand sixfold when JSON-escaped.
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body) != nil {
 			fail(w, 400, "Invalid message")
 			return
 		}
@@ -86,6 +88,7 @@ func (s *Service) Handler() http.Handler {
 		if params.Get("include") == "year-range" {
 			span, err := s.historyRange(r.Context())
 			if err != nil {
+				s.opts.Logger.WarnContext(r.Context(), "read history year range", "err", err)
 				fail(w, 500, "History unavailable")
 				return
 			}
@@ -96,8 +99,12 @@ func (s *Service) Handler() http.Handler {
 		withTotals := params.Get("include") == "totals"
 		page, err := s.readHistory(r.Context(), since, until, user, params.Get("q"), withTotals)
 		if err != nil {
+			s.opts.Logger.WarnContext(r.Context(), "read playback history", "err", err)
 			fail(w, 500, "History unavailable")
 			return
+		}
+		for i := range page.Rows {
+			page.Rows[i].PluginItem = core.RatingKey(page.Rows[i].Key).IsPluginKey()
 		}
 		if withTotals {
 			reply(w, 200, page)
@@ -192,7 +199,7 @@ func (s *Service) infrastructureSnapshot(ctx context.Context, kind string) (infr
 	if s.db.QueryRowContext(ctx, `SELECT payload,at FROM stats_snapshots WHERE kind=?`, kind).Scan(&raw, &at) != nil || !json.Valid([]byte(raw)) {
 		return infrastructureSnapshot{}, false
 	}
-	return infrastructureSnapshot{Data: json.RawMessage(raw), At: at}, true
+	return infrastructureSnapshot{Data: json.RawMessage(raw), At: s.sampledAt(kind, raw, at)}, true
 }
 
 // ProviderSnapshot returns the Usenet sample shown in Sources usage.
@@ -276,7 +283,11 @@ func (s *Service) infrastructure(w http.ResponseWriter, r *http.Request) {
 	}
 	var monthPlays, failovers, failedPlays int64
 	monthStart, _ := time.Parse("2006-01-02", month)
-	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*), CAST(COALESCE(SUM(failovers),0) AS BIGINT), CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? AND attempt_ms IS NULL`, monthStart.Unix()).Scan(&monthPlays, &failovers, &failedPlays); err != nil {
+	hours, hoursArgs, err := s.sourcePlayHours(r.Context(), monthStart.Unix()/3600, 0)
+	if err == nil {
+		err = s.db.QueryRowContext(r.Context(), `SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT), CAST(COALESCE(SUM(failovers),0) AS BIGINT), CAST(COALESCE(SUM(failed),0) AS BIGINT) FROM `+hours, hoursArgs...).Scan(&monthPlays, &failovers, &failedPlays)
+	}
+	if err != nil {
 		fail(w, 500, "Monthly play count unavailable")
 		return
 	}

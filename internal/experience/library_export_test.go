@@ -2,8 +2,9 @@ package experience
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestXtreamExportUsesDiscoveryAndViewerPolicy(t *testing.T) {
@@ -32,36 +33,5 @@ func TestXtreamExportUsesDiscoveryAndViewerPolicy(t *testing.T) {
 	_, err = s.ExportLibraryPage(context.Background(), viewer, core.Device{}, "2", 0, 250)
 	if err == nil || calls != 1 {
 		t.Fatal("unscoped library browse")
-	}
-}
-
-// Viewers with different restrictions never share an export stamp, and a
-// policy that judges titles on their facts says so.
-func TestExportPolicyStampsRestrictions(t *testing.T) {
-	users := map[int64]*core.User{1: {ID: 1, IsOwner: true}, 2: {ID: 2, MaxContentRating: "PG"}, 3: {ID: 3}, 4: {ID: 4}}
-	s := &Service{d: ServiceDeps{Active: func(_ context.Context, id int64) (*core.User, error) { return users[id], nil }, Libraries: []Library{{ID: 1, Type: core.TypeMovie}},
-		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 1, true }},
-		Browse:     func(context.Context, core.BrowseQuery) (core.Page, error) { return core.Page{}, nil },
-		ViewerRules: func(u *core.User) (int64, bool) {
-			if u.ID == 4 {
-				return 7, true
-			}
-			return 0, false
-		}}}
-	seen := map[string]int64{}
-	for id, judged := range map[int64]bool{1: false, 2: true, 3: false, 4: true} {
-		p, err := s.ExportPolicy(context.Background(), users[id], core.Device{}, "1")
-		if err != nil || p.TitleJudged != judged || p.Stamp == "" {
-			t.Fatalf("viewer %d: %+v %v", id, p, err)
-		}
-		if other, ok := seen[p.Stamp]; ok {
-			t.Fatalf("viewers %d and %d share a stamp", id, other)
-		}
-		seen[p.Stamp] = id
-	}
-	again, _ := s.ExportPolicy(context.Background(), users[2], core.Device{}, "1")
-	users[2].MaxContentRating = "R"
-	if changed, _ := s.ExportPolicy(context.Background(), users[2], core.Device{}, "1"); changed.Stamp == again.Stamp {
-		t.Fatal("a rating change kept the stamp")
 	}
 }

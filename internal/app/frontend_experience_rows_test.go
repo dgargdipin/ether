@@ -2,19 +2,133 @@ package app
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestExperienceHubRowsKeepsSemanticData(t *testing.T) {
 	rows := experience.HubRows([]core.Hub{{ID: "home.continue", Context: "hub.home.continue", Items: []core.Title{{Key: core.MovieKey(1)}}}, {ID: "home.watchlist", Context: "hub.private", Title: "Saved"}})
 	if len(rows) != 2 || rows[0].Purpose != frontend.RowContinue || len(rows[0].Entries) != 1 || rows[0].Entries[0].Title.Key != core.MovieKey(1) || rows[1].Purpose != frontend.RowWatchlist {
 		t.Fatalf("unexpected rows: %+v", rows)
+	}
+}
+
+func TestVelaColdHomeWithHomeVideos(t *testing.T) {
+	dsn, _ := store.NewTestPostgresTarget(t)
+	t.Setenv(config.DatabaseURLEnv, dsn)
+	a := setupTestAppConfigured(t, true, Options{}, func(cfg *config.Config) {
+		cfg.Catalog.TMDBDisabled = true
+	})
+	ctx := t.Context()
+	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "test-owner"); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := a.users.Owner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.users.SyncFriends(ctx, []plextv.Friend{{PlexID: 43, Username: "restricted", AllLibs: true}}); err != nil {
+		t.Fatal(err)
+	}
+	users, err := a.users.Users(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restricted *core.User
+	for _, user := range users {
+		if user.PlexID == 43 {
+			restricted = &user
+			break
+		}
+	}
+	if restricted == nil {
+		t.Fatal("restricted viewer missing")
+	}
+	restricted.AllowedLibraries = []core.LibraryID{core.LibraryMovies}
+	if err := a.users.UpdateUser(ctx, *restricted); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := a.libraries.Create(ctx, "Family videos", core.TypeHomeVideo, nil, "show", core.Presentations{
+		Vela: &core.VelaPresentation{Type: "mixed"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := a.localMediaService()
+	root, err := svc.CreateRoot(ctx, lib.ID, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	personalID := "library.recent." + strconv.FormatInt(int64(lib.ID), 10)
+	exp, err := a.newSurfaceExperience("vela")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(viewer *core.User) []core.RatingKey {
+		t.Helper()
+		rows, err := exp.Rows(ctx, frontend.RowRequest{
+			Viewer: viewer, Device: core.Device{ID: "home-videos", Product: "Vela", Platform: "Web"},
+			Placement: frontend.PlacementHome, Limit: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []core.RatingKey
+		for _, row := range rows {
+			for _, entry := range row.Entries {
+				if entry.Title != nil {
+					keys = append(keys, entry.Title.Key)
+				}
+			}
+		}
+		return keys
+	}
+	if got := read(owner); slices.ContainsFunc(got, core.RatingKey.IsLocalFileKey) {
+		t.Fatalf("empty personal library produced a title: %v", got)
+	}
+	at := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := svc.ApplyChanges(ctx, root.ID, []localmedia.Change{
+		{Op: localmedia.OpAdded, Entry: localmedia.Entry{RelPath: "latest.mp4", Size: 2, ModTime: at.Add(time.Hour), Kind: localmedia.KindVideo, Key: localmedia.FileKey{Volume: 1, Index: 2}}},
+		{Op: localmedia.OpAdded, Entry: localmedia.Entry{RelPath: "older.mp4", Size: 1, ModTime: at, Kind: localmedia.KindVideo, Key: localmedia.FileKey{Volume: 1, Index: 1}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{{RelPath: "latest.mp4", Kind: "personal"}, {RelPath: "older.mp4", Kind: "personal"}}); err != nil {
+		t.Fatal(err)
+	}
+	items, err := svc.ListRecentPersonal(ctx, lib.ID, 2)
+	if err != nil || len(items) != 2 || items[0].Title != "latest" {
+		t.Fatalf("seeded personal videos = %v, error %v", items, err)
+	}
+	latest, older := core.LocalKey(items[0].FileID), core.LocalKey(items[1].FileID)
+	if got := read(owner); !slices.Contains(got, latest) {
+		t.Fatalf("owner Home = %v, want personal shelf with %v", got, latest)
+	}
+	libs := []experience.Library{{ID: int(lib.ID), Name: lib.Name, Type: lib.MediaType}}
+	fallback, err := a.experienceHomeFallback(core.WithLiveApp(ctx, "vela"), frontend.RowRequest{Viewer: owner, Limit: 1}, libs, experience.Visibility{}, false)
+	if err != nil || len(fallback) != 1 || fallback[0].ID != personalID || !fallback[0].More ||
+		len(fallback[0].Entries) != 1 || fallback[0].Entries[0].Title.Key != latest {
+		t.Fatalf("cold fallback = %+v, error %v", fallback, err)
+	}
+	if filtered, err := a.personalRecentTitlesExcluding(core.WithLiveApp(ctx, "vela"), owner, lib.ID, 1, []core.RatingKey{latest}); err != nil || len(filtered) != 1 || filtered[0].Key != older {
+		t.Fatalf("personal exclusions lost the next item: %+v, %v", filtered, err)
+	}
+	movie := core.Title{Key: core.MovieKey(78), Type: core.TypeMovie, Title: "Catalogue movie", Released: at}
+	if err := a.catalog.UpsertTitle(ctx, movie, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(restricted); slices.ContainsFunc(got, core.RatingKey.IsLocalFileKey) || !slices.Contains(got, movie.Key) {
+		t.Fatalf("restricted Home = %v, want only the permitted movie shelf", got)
 	}
 }
 

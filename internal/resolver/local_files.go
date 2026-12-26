@@ -61,6 +61,19 @@ func (s *Service) mayHaveLocalFileFor(ctx context.Context, search core.SearchReq
 	return hasFolders || hasNativeFiles
 }
 
+// WithNativeLocalFilePage builds the same search identities used by
+// nativeLocalFilesFor, including cached alternate episode numbering.
+func (s *Service) WithNativeLocalFilePage(ctx context.Context, titles []core.Title, load func(context.Context, []core.SearchRequest) context.Context) context.Context {
+	var requests []core.SearchRequest
+	for i := range titles {
+		key := titles[i].Key
+		if key.Kind() == core.KindMovie || key.Kind() == core.KindEpisode {
+			requests = append(requests, s.cachedSearchRequest(&titles[i]))
+		}
+	}
+	return load(ctx, requests)
+}
+
 // nativeLocalFilesFor reads viewer-scoped native local-file releases from the
 // database without running indexers or filesystem I/O, and records them in the
 // title release lookup table for subsequent explicit play/choice lookups.
@@ -108,11 +121,22 @@ func (s *Service) filterCachedLocalVariants(ctx context.Context, req core.Resolv
 	})
 }
 
+// localFirstPreparation includes the request paths that prepare an Auto
+// source for later delivery, even when their indexer searches are cache-only.
+func localFirstPreparation(ctx context.Context) bool {
+	return playbackSearch(ctx) || core.PrerollPreparation(ctx) || core.IsPlaybackProbe(ctx) ||
+		core.IsPlaybackDelivery(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposeWarmup
+}
+
 // resolveLocalFileFirst checks local sources before Auto can reuse a fetched
 // release or return early from discovery. Admission honors the caller deadline and allows
 // foreground playback time to wake a sleeping disk.
 func (s *Service) resolveLocalFileFirst(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, arr []core.Release, trace *Trace) (*core.Resolution, bool, []string) {
-	localCtx, cancel := context.WithTimeout(ctx, core.LocalFileProbeTimeout(ctx))
+	budget := core.LocalFileProbeTimeout(ctx)
+	if !playbackSearch(ctx) && !core.PrerollPreparation(ctx) && !core.IsPlaybackDelivery(ctx) {
+		budget = min(budget, core.BackgroundFileProbeTimeout)
+	}
+	localCtx, cancel := core.WithLocalStartupTimeout(ctx, budget, nil)
 	defer cancel()
 
 	files := slices.Clone(arr)
@@ -136,7 +160,7 @@ func (s *Service) resolveLocalFileFirst(ctx context.Context, req core.ResolveReq
 	if ctx.Err() != nil || localCtx.Err() != nil {
 		return nil, true, failed
 	}
-	if folders, ok := s.indexer.(core.LocalFileIndexer); ok {
+	if folders, ok := s.indexer.(core.LocalFileIndexer); ok && (!core.CachedIndexerSearch(ctx) || playbackSearch(ctx) || core.PrerollPreparation(ctx)) {
 		releases, complete := folders.LocalFileReleases(localCtx, search)
 		if res, tried := s.admitLocalFiles(localCtx, req, search, profile, releases, trace); res != nil {
 			return res, true, append(failed, tried...)
@@ -151,6 +175,27 @@ func (s *Service) resolveLocalFileFirst(ctx context.Context, req core.ResolveReq
 	return nil, true, failed
 }
 
+// ResolveOwnFile is the owner's own file for an Auto play, or nil when there is
+// none that fits. It asks nobody else.
+func (s *Service) ResolveOwnFile(ctx context.Context, req core.ResolveRequest) *core.Resolution {
+	if req.Title == nil || !core.IsAutoVersionSelector(req.Prefer) || !s.MayHaveLocalFile(ctx, req) {
+		return nil
+	}
+	if pin, _ := s.pinForResolve(req); pin != nil {
+		return nil
+	}
+	if req.User != nil {
+		ctx = core.WithCatalogViewer(ctx, req.User)
+	}
+	search := s.searchRequest(ctx, req.Title)
+	files := slices.DeleteFunc(slices.Clone(s.localFilesFor(ctx, search)), func(r core.Release) bool { return !r.OwnLocalFile() })
+	profile := SelectProfileForTitle(s.qualityCfg(), req.Client, req.User, req.Title, s.membershipFor(ctx, req.Title))
+	ctx, cancel := core.WithLocalStartupTimeout(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), core.LocalFileProbeTimeout(ctx), nil)
+	defer cancel()
+	res, _ := s.admitLocalFiles(ctx, req, search, profile, files, &Trace{})
+	return res
+}
+
 func (s *Service) admitLocalFiles(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, files []core.Release, trace *Trace) (*core.Resolution, []string) {
 	if len(files) == 0 || ctx.Err() != nil {
 		return nil, nil
@@ -158,7 +203,7 @@ func (s *Service) admitLocalFiles(ctx context.Context, req core.ResolveRequest, 
 	files = slices.DeleteFunc(s.normalizeSearchResults(search, files), func(r core.Release) bool {
 		return !r.GrantedLocalFile()
 	})
-	ranked, _, err := s.rankCandidatesLocal(ctx, req, search, profile, files, trace, "", false)
+	ranked, _, err := s.rankCandidatesLocal(ctx, req, search, ownFileProfile(profile), files, trace, "", false)
 	if err != nil {
 		return nil, nil
 	}
@@ -184,4 +229,12 @@ func (s *Service) admitLocalFiles(ctx context.Context, req core.ResolveRequest, 
 		}
 	}
 	return nil, failed
+}
+
+// ownFileProfile is the profile without the limits that choose among copies on
+// the net: size, score and release rules. They do not shut out a file the owner
+// already has. Resolution, language and what the device can play still count.
+func ownFileProfile(p core.QualityProfile) core.QualityProfile {
+	p.MinSizeMBPerMin, p.MaxSizeMBPerMin, p.MinCustomFormatScore, p.ReleaseRules = 0, 0, nil, nil
+	return p
 }

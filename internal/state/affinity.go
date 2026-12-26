@@ -3,7 +3,8 @@ package state
 import (
 	"context"
 	"encoding/json"
-	"strings"
+	"fmt"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -25,6 +26,45 @@ func init() {
 // stops at its first row, so the cost is the number of keys, never the
 // size of anyone's history.
 func (s *State) Familiar(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]int, error) {
+	cache := core.SearchMemoFrom(ctx)
+	if len(keys) == 0 || cache == nil {
+		return s.readFamiliar(ctx, userID, keys)
+	}
+	type affinityMemo struct {
+		mu    sync.Mutex
+		byKey map[core.RatingKey]int
+	}
+	id := fmt.Sprintf("state:search-affinity:%p:%d", s, userID)
+	memo := cache.LoadOrStore(id, &affinityMemo{byKey: make(map[core.RatingKey]int)}).(*affinityMemo)
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+	var missing []core.RatingKey
+	seen := make(map[core.RatingKey]bool, len(keys))
+	for _, key := range keys {
+		if _, known := memo.byKey[key]; !known && !seen[key] {
+			missing = append(missing, key)
+		}
+		seen[key] = true
+	}
+	if len(missing) > 0 {
+		found, err := s.readFamiliar(ctx, userID, missing)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range missing {
+			memo.byKey[key] = found[key]
+		}
+	}
+	out := make(map[core.RatingKey]int)
+	for key := range seen {
+		if level := memo.byKey[key]; level != 0 {
+			out[key] = level
+		}
+	}
+	return out, nil
+}
+
+func (s *State) readFamiliar(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]int, error) {
 	out := map[core.RatingKey]int{}
 	if len(keys) == 0 {
 		return out, nil
@@ -42,71 +82,52 @@ SELECT wanted.key, CASE WHEN wanted.series=0 THEN CASE
    UNION ALL SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
    WHERE a.show_key=wanted.key AND a.kind=4 AND ` + touched + `) THEN 1 ELSE 0 END END
 FROM wanted`
-	for chunk := range store.Chunks(keys, 100) {
-		values := make([]string, 0, len(chunk))
-		args := make([]any, 0, 4*len(chunk)+3)
-		var packed [][4]int64
-		for _, k := range chunk {
-			show := 0
-			var lo, hi core.RatingKey
-			switch k.Kind() {
-			case core.KindMovie:
-			case core.KindShow:
-				show = 1
-				if !k.Allocated() {
-					lo, hi = core.EpisodeKey(k.TMDB(), 0, 0), core.EpisodeKey(k.TMDB()+1, 0, 0)
-				}
-			default:
-				continue
+	packed := make([][4]int64, 0, len(keys))
+	for _, key := range keys {
+		var series int64
+		var lo, hi core.RatingKey
+		switch key.Kind() {
+		case core.KindMovie:
+		case core.KindShow:
+			series = 1
+			if !key.Allocated() {
+				lo, hi = core.EpisodeKey(key.TMDB(), 0, 0), core.EpisodeKey(key.TMDB()+1, 0, 0)
 			}
-			values = append(values, "(CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS INTEGER))")
-			args = append(args, int64(k), int64(lo), int64(hi), show)
-			packed = append(packed, [4]int64{int64(k), int64(lo), int64(hi), int64(show)})
-		}
-		if len(values) == 0 {
+		default:
 			continue
 		}
-		// Keep the probes in one query plan. Repeating the entire CASE and
-		// correlated subqueries per title made statement compilation dominate.
-		query := "WITH wanted(key, lo, hi, series) AS (VALUES " + strings.Join(values, ",") + ")"
-		// SQLite can read the bounded key window from one JSON parameter.
-		// Keep one cached plan across window sizes instead of compiling a
-		// different VALUES statement for every candidate count. JSON integer
-		// values retain the full signed rating key precision. Materializing
-		// extracts each field once rather than inside every correlated probe.
-		if store.DialectOf(s.db) == store.SQLite {
-			raw, err := json.Marshal(packed)
-			if err != nil {
-				return nil, err
-			}
-			query = `WITH wanted(key, lo, hi, series) AS MATERIALIZED (
-                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
-                       json_extract(value, '$[2]'), json_extract(value, '$[3]')
-                FROM json_each(?))`
-			args = []any{string(raw)}
-		}
-		// Ordinary matches need no affinity entry. Compute the indexed
-		// probes once and only send known titles back to the caller.
-		query += ", ranked(key, affinity) AS MATERIALIZED (" + affinitySQL + ") SELECT key, affinity FROM ranked WHERE affinity > 0"
-		args = append(args, userID, userID, userID)
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var k int64
-			var level int
-			if err := rows.Scan(&k, &level); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[core.RatingKey(k)] = level
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+		packed = append(packed, [4]int64{int64(key), int64(lo), int64(hi), series})
 	}
-	return out, nil
+	if len(packed) == 0 {
+		return out, nil
+	}
+	raw, err := json.Marshal(packed)
+	if err != nil {
+		return nil, err
+	}
+	// Bind the entire ranking window in one statement. Keep rating keys
+	// as integers on both dialects, including allocated child keys.
+	source := `SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+			json_extract(value, '$[2]'), json_extract(value, '$[3]') FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		source = `SELECT CAST(value->>0 AS BIGINT), CAST(value->>1 AS BIGINT),
+			CAST(value->>2 AS BIGINT), CAST(value->>3 AS INTEGER)
+			FROM json_array_elements(CAST(? AS JSON))`
+	}
+	query := "WITH wanted(key, lo, hi, series) AS MATERIALIZED (" + source + ")" +
+		", ranked(key, affinity) AS MATERIALIZED (" + affinitySQL + ") SELECT key, affinity FROM ranked WHERE affinity > 0"
+	rows, err := s.db.QueryContext(ctx, query, string(raw), userID, userID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var level int
+		if err := rows.Scan(&key, &level); err != nil {
+			return nil, err
+		}
+		out[key] = level
+	}
+	return out, rows.Err()
 }

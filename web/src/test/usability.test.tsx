@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { calls, renderApp } from "./harness";
 import { lazy, Suspense } from "react";
@@ -60,6 +61,39 @@ describe("Owner usability", () => {
     // The dialog unmounts before its exit animation releases the page from inert.
     await waitFor(() => expect(screen.getByRole("button", { name: trigger })).toBe(control), WAIT);
   });
+
+  it.each([
+    { path: "/viewers", trigger: "Add viewer", dialog: "Add viewer", close: "Cancel" },
+    { path: "/cache", trigger: "Edit policy", dialog: "Edit cache policy", close: "Escape" },
+    { path: "/viewers/admins/roles", trigger: "New role", dialog: "New role", close: "Cancel" },
+    { path: "/problems/logs", trigger: "Server checks", dialog: "Server checks", close: "Close" },
+    {
+      path: "/sources/debrid",
+      trigger: "Add a debrid service",
+      dialog: "New debrid provider",
+      close: "Escape",
+    },
+  ])(
+    "restores keyboard focus to $trigger after $close",
+    async ({ path, trigger, dialog, close }) => {
+      const user = userEvent.setup();
+      renderApp(path);
+      const opener = await screen.findByRole("button", { name: trigger }, WAIT);
+      opener.focus();
+      await user.keyboard("{Enter}");
+      const editor = await screen.findByRole("dialog", { name: dialog }, WAIT);
+      await waitFor(
+        () => expect(editor).toContainElement(document.activeElement as HTMLElement),
+        WAIT,
+      );
+
+      if (close === "Escape") await user.keyboard("{Escape}");
+      else await user.click(within(editor).getByRole("button", { name: close }));
+
+      await waitFor(() => expect(editor).not.toBeInTheDocument(), WAIT);
+      expect(opener).toHaveFocus();
+    },
+  );
 
   it("closes a nested collection assistant with Escape while keeping the editor open", async () => {
     const { fake } = renderApp("/collections/new?draft=nested-usability");

@@ -13,8 +13,11 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/fanart"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -24,6 +27,7 @@ import (
 var configSections = map[string]string{
 	"vela":         "vela",
 	"posters":      "posters",
+	"mediux":       "mediux",
 	"plexservers":  "plexServers",
 	"availability": "availability",
 	"downloads":    "downloads",
@@ -32,11 +36,12 @@ var configSections = map[string]string{
 	"markers":      "markers", "server": "server", "plex": "plex", "usenet": "usenet", "indexers": "indexers",
 	"cache": "cache", "catalog": "catalog", "resolver": "resolver", "quality": "quality",
 	"transcode": "transcode", "trakt": "trakt", "simkl": "simkl", "opensubtitles": "openSubtitles",
-	"subtitles": "subtitles", "openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "llm": "llm", "updates": "updates", "spike": "spike",
+	"subtitles": "subtitles", "openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "napisy24": "napisy24", "napiprojekt": "napiprojekt", "llm": "llm", "updates": "updates", "spike": "spike",
 	"debrid": "debrid", "indexerSites": "indexerSites", "outbound": "outbound", "clients": "clients",
 	"clientIdentity": "clientIdentity", "livetv": "liveTV", "mdblist": "mdblist", "remuxdb": "remuxdb",
 	"telemetry": "telemetry",
 	"prowlarr":  "prowlarr",
+	"database":  "database",
 }
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +59,28 @@ func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		response["environmentLocks"] = h.configEnvironmentLocks()
 		response["sourcesFile"] = cfg.SourceFileLocks()
 	}
+	if slices.Contains(include, "defaults") {
+		dataDir := filepath.Dir(h.deps.Config.Path())
+		response["defaults"] = effectiveRedacted(configComparisonDefaults(dataDir, cfg))
+	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func configComparisonDefaults(dataDir string, cfg config.Config) config.Config {
+	defaults := config.Defaults(dataDir)
+	// Ether assigns these identities when creating the config.
+	defaults.Server.MachineIdentifier = cfg.Server.MachineIdentifier
+	defaults.Plex.ClientIdentifier = cfg.Plex.ClientIdentifier
+	// The registrar saves Ether's managed paths in the same fields used for
+	// custom certificates. Both empty and managed paths are defaults.
+	certFile, keyFile := plextv.ManagedCertFiles(dataDir)
+	if filepath.Clean(cfg.Plex.CertFile) == certFile {
+		defaults.Plex.CertFile = cfg.Plex.CertFile
+	}
+	if filepath.Clean(cfg.Plex.KeyFile) == keyFile {
+		defaults.Plex.KeyFile = cfg.Plex.KeyFile
+	}
+	return defaults
 }
 
 // configEnvironmentLocks names deployment inputs without returning their
@@ -67,6 +93,11 @@ func (h *Handler) configEnvironmentLocks() map[string]string {
 	if tvdb.EnvKey() != "" {
 		locks["catalog.tvdbKey"] = tvdb.APIKeyEnv
 		locks["catalog.tvdbDisabled"] = tvdb.APIKeyEnv
+		locks["catalog.tvdbBuiltIn"] = tvdb.APIKeyEnv
+	}
+	if fanart.EnvKey() != "" {
+		locks["catalog.fanartKey"] = fanart.APIKeyEnv
+		locks["catalog.fanartDisabled"] = fanart.APIKeyEnv
 	}
 	if entries, _ := config.EnvTrustedProxies(); entries != nil {
 		locks["server.trustedProxyCIDRs"] = config.TrustedProxiesEnv
@@ -78,6 +109,9 @@ func (h *Handler) configEnvironmentLocks() map[string]string {
 	}
 	if _, set := config.EnvReleaseHealthHubURL(); set {
 		locks["usenet.releaseHealth.hubUrl"] = config.ReleaseHealthHubURLEnv
+	}
+	if config.HomeNetworkCollectionsEnvironmentSet() {
+		locks["personalize.homeNetworkCollections"] = config.HomeNetworkCollectionsEnv
 	}
 	return locks
 }
@@ -98,6 +132,9 @@ func (h *Handler) environmentLockedSettings() []string {
 	if tvdb.EnvKey() != "" {
 		paths = append(paths, "catalog.tvdbKey")
 	}
+	if fanart.EnvKey() != "" {
+		paths = append(paths, "catalog.fanartKey", "catalog.fanartDisabled")
+	}
 	if entries, _ := config.EnvTrustedProxies(); entries != nil {
 		paths = append(paths, "server.trustedProxyCIDRs")
 	}
@@ -117,6 +154,9 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		next, prepareErrs, err := prepare(prev)
 		if err != nil {
 			return err
+		}
+		if config.HomeNetworkCollectionsEnvironmentSet() {
+			next.Personalize.HomeNetworkCollections = prev.Personalize.HomeNetworkCollections
 		}
 		next.ArrIntegrations = prev.ArrIntegrations // Saved only through the integrations API.
 		if envErrs := h.validateEnvironmentLocks(next, prev); len(envErrs) > 0 {
@@ -160,7 +200,9 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 				}
 			}
 		}
-		rollPosters := bumpPosters(next, prev)
+		rollPosters := bumpPosters(next, prev) ||
+			slices.Contains(next.Posters.EffectiveOrder(), string(core.MetadataFanart)) &&
+				(next.Catalog.FanartKey != prev.Catalog.FanartKey || next.Catalog.FanartDisabled != prev.Catalog.FanartDisabled)
 		keepMachine, keepClient := c.Server.MachineIdentifier, c.Plex.ClientIdentifier
 		livePlex := c.Plex
 		oldPlex := livePlex
@@ -190,14 +232,16 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		if _, ok := plexFields["ownerusername"]; !ok || (staleEmptyIdentity && next.Plex.OwnerUsername == "") || next.Plex.OwnerUsername == oldPlex.OwnerUsername {
 			next.Plex.OwnerUsername = livePlex.OwnerUsername
 		}
-		// The database is node-local and chosen at startup (config file or
-		// ETHER_DATABASE_URL); the admin API shows it redacted, never edits it.
+		// Database driver, mode, and URL are node-local startup settings
+		// (config file or ETHER_DATABASE_URL) and are never editable via the
+		// admin API; only deferMigrations may be toggled here.
 		keepDatabase := c.Database
 		next.Server.PortExplicit = c.Server.PortExplicit || next.Server.Port != c.Server.Port
 		// Setup completion gates tokenless local-network access
 		// (requireAuth) and changes only through /api/setup/complete: a
 		// config document loaded before setup finished must not clear it.
 		keepSetup := c.SetupComplete
+		keepSetupOwner := c.Plex.SetupOwnerRetained
 		keepExtrasMigrated := c.Extras.DefaultOnMigrated
 		keepMigratedRules := c.Quality.MigratedRules
 		keepPosterGen := c.Posters.Generation
@@ -205,8 +249,10 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		keepLLMDefaultApplied := c.LLM.DefaultApplied
 		preserveQualityMigration(&next.Quality, c.Quality)
 		*c = next
+		keepDatabase.DeferMigrations = next.Database.DeferMigrations
 		c.Database = keepDatabase
 		c.SetupComplete = keepSetup
+		c.Plex.SetupOwnerRetained = keepSetupOwner
 		c.Extras.DefaultOnMigrated = keepExtrasMigrated || c.Extras.DefaultOnMigrated
 		c.LLM.OwnerConfigured = keepLLMOwnerConfigured || c.LLM.OwnerConfigured
 		c.LLM.DefaultApplied = keepLLMDefaultApplied || c.LLM.DefaultApplied
@@ -286,6 +332,15 @@ func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldErro
 	if tvdb.EnvKey() != "" && next.Catalog.TVDBDisabled != prev.Catalog.TVDBDisabled {
 		errs = append(errs, FieldError{Field: "catalog.tvdbDisabled", Message: "set by environment (" + tvdb.APIKeyEnv + ")"})
 	}
+	if tvdb.EnvKey() != "" && next.Catalog.TVDBBuiltIn != prev.Catalog.TVDBBuiltIn {
+		errs = append(errs, FieldError{Field: "catalog.tvdbBuiltIn", Message: "set by environment (" + tvdb.APIKeyEnv + ")"})
+	}
+	if fanart.EnvKey() != "" && next.Catalog.FanartKey != prev.Catalog.FanartKey {
+		errs = append(errs, FieldError{Field: "catalog.fanartKey", Message: "set by environment (" + fanart.APIKeyEnv + ")"})
+	}
+	if fanart.EnvKey() != "" && next.Catalog.FanartDisabled != prev.Catalog.FanartDisabled {
+		errs = append(errs, FieldError{Field: "catalog.fanartDisabled", Message: "set by environment (" + fanart.APIKeyEnv + ")"})
+	}
 	if env, _ := config.EnvTrustedProxies(); env != nil && !slices.Equal(next.Server.TrustedProxyCIDRs, prev.Server.TrustedProxyCIDRs) {
 		errs = append(errs, FieldError{Field: "server.trustedProxyCIDRs", Message: "set by environment (" + config.TrustedProxiesEnv + ")"})
 	}
@@ -326,6 +381,7 @@ func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldErro
 		{"outbound.metadata", next.Outbound.Metadata != prev.Outbound.Metadata},
 		{"outbound.extras", next.Outbound.Extras != prev.Outbound.Extras},
 		{"outbound.plextv", next.Outbound.PlexTV != prev.Outbound.PlexTV},
+		{"database.deferMigrations", next.Database.DeferMigrations != prev.Database.DeferMigrations},
 	} {
 		if !item.changed {
 			continue
@@ -379,7 +435,7 @@ func postersEqual(a, b config.Posters) bool {
 	}
 	a.OwnerEnabled, b.OwnerEnabled = nil, nil
 	a.Generation, b.Generation = 0, 0
-	return a == b
+	return config.PostersEqual(a, b)
 }
 
 func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
@@ -444,7 +500,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	hasCache, hasPlexServers, hasLLM, hasOutboundRules := false, false, false, false
+	hasCache, hasPlexServers, hasLLM, hasOutboundRules, hasDatabase, hasMediUX := false, false, false, false, false, false
 	for field, raw := range fields {
 		if strings.EqualFold(field, "outbound") {
 			var section map[string]json.RawMessage
@@ -458,6 +514,8 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		hasCache = hasCache || strings.EqualFold(field, "cache")
 		hasPlexServers = hasPlexServers || strings.EqualFold(field, "plexServers")
 		hasLLM = hasLLM || strings.EqualFold(field, "llm")
+		hasDatabase = hasDatabase || strings.EqualFold(field, "database")
+		hasMediUX = hasMediUX || strings.EqualFold(field, "mediux")
 	}
 	errs, err := h.saveConfig(func(prev config.Config) (config.Config, []FieldError, error) {
 		var candidate config.Config
@@ -475,6 +533,12 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if !hasOutboundRules {
 			candidate.Outbound.Rules = prev.Outbound.Rules
+		}
+		if !hasDatabase {
+			candidate.Database = prev.Database
+		}
+		if !hasMediUX {
+			candidate.MediUX = prev.MediUX
 		}
 		candidate, errs := UnredactConfig(candidate, prev)
 		if !hasLLM && prev.LLM.UsingBuiltIn() {
@@ -844,6 +908,7 @@ func mergeQualitySync(current, merged json.RawMessage) json.RawMessage {
 func effectiveRedacted(c config.Config) config.Config {
 	c.Cache = c.EffectiveCache()
 	out := RedactConfig(c)
+	out.Personalize.HomeNetworkCollections = c.Personalize.EffectiveHomeNetworkCollections()
 	out.LLM.OwnerConfigured = false
 	out.LLM.DefaultApplied = false
 	out.LLM.BuiltIn = false
@@ -894,7 +959,7 @@ func reconcileLLMWrite(prev, next config.LLM, llmSectionWrite bool) config.LLM {
 		speechChanged := next.SpeechBaseURL != prev.SpeechBaseURL ||
 			next.SpeechAPIKey != prev.SpeechAPIKey ||
 			next.SpeechModel != prev.SpeechModel
-		if !speechChanged {
+		if !speechChanged && next.AnswerTokens == prev.AnswerTokens {
 			next.OwnerConfigured = true
 		}
 	}

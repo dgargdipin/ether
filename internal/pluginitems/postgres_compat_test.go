@@ -80,9 +80,18 @@ func TestPostgresCompatQueries(t *testing.T) {
 		t.Fatalf("UpsertItems: %v", err)
 	}
 
-	// Exercise browseTallyProbe when plugin_item_tally is empty but plugin_items has rows.
+	// Keep an empty library distinct from one with items but no tally.
+	if st, err := s.libraryTally(ctx, libID+1); err != nil || !st.active || st.libTotal != 0 {
+		t.Fatalf("libraryTally(empty) = (%+v, %v), want active and empty", st, err)
+	}
+	if st, err := s.libraryTally(ctx, libID); err != nil || !st.active || st.libTotal != 2 || st.countFor("movie") != 2 {
+		t.Fatalf("libraryTally(populated) = (%+v, %v), want two tallied movies", st, err)
+	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM plugin_item_tally WHERE library_id = ?`, int64(libID)); err != nil {
 		t.Fatal(err)
+	}
+	if st, err := s.libraryTally(ctx, libID); err != nil || st.active || st.libTotal != 0 {
+		t.Fatalf("libraryTally(untallied) = (%+v, %v), want inactive and zero tallied items", st, err)
 	}
 	page, err := s.Browse(ctx, BrowseQuery{LibraryID: libID, Level: "movie", Limit: 10})
 	if err != nil {
@@ -380,8 +389,8 @@ func TestPostgresCompatQueries(t *testing.T) {
 			t.Fatalf("Browse(parent levels=album,concert) = (total=%d len=%d err=%v), want 2/2", multiKids.Total, len(multiKids.Items), err)
 		}
 
-		// Delete parent tallies and re-run Browse(ParentRef) with both single level
-		// and all levels to exercise browseTallyProbe's EXISTS() -> bool fallback.
+		// Delete parent tallies and exercise the fallback with level filters,
+		// across all levels, and for a parent with no children.
 		if _, err := db.ExecContext(ctx, `DELETE FROM plugin_item_parent_tally WHERE library_id = ?`, int64(musicLibID)); err != nil {
 			t.Fatal(err)
 		}
@@ -390,6 +399,12 @@ func TestPostgresCompatQueries(t *testing.T) {
 		}
 		if pg, err := s.Browse(ctx, BrowseQuery{LibraryID: musicLibID, ParentRef: artistRef, Limit: 10}); err != nil || len(pg.Items) != 2 {
 			t.Fatalf("Browse(parent fallback all levels) = (%d, %v), want 2", len(pg.Items), err)
+		}
+		if pg, err := s.Browse(ctx, BrowseQuery{LibraryID: musicLibID, ParentRef: artistRef, Levels: []string{"album", "track"}, Limit: 10}); err != nil || len(pg.Items) != 1 || pg.Items[0].Level != "album" {
+			t.Fatalf("Browse(parent fallback filtered levels) = (%+v, %v), want the album only", pg, err)
+		}
+		if pg, err := s.Browse(ctx, BrowseQuery{LibraryID: musicLibID, ParentRef: trackRef, Limit: 10}); err != nil || !pg.TotalExact || pg.Total != 0 || len(pg.Items) != 0 {
+			t.Fatalf("Browse(parent fallback no children) = (%+v, %v), want exact empty page", pg, err)
 		}
 
 		// CountPartsMany empty-table EXISTS() -> bool probe, then populated parts.
@@ -630,7 +645,6 @@ func TestUpsertBatchNamesOffendingItemOnDBError(t *testing.T) {
 	if isPG {
 		// This fixture needs exclusive DDL locks to inject write errors.
 		<-s.playlistIndexDone
-		<-s.searchUpgradeDone
 	}
 
 	const libID = core.LibraryID(98)

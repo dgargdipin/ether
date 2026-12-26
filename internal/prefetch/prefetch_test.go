@@ -15,7 +15,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type fakeCatalog struct {
@@ -128,6 +131,7 @@ func (e *fakeEngine) got() []call {
 }
 
 type fakeHints struct {
+	onResume   func(context.Context)
 	mu         sync.Mutex
 	points     map[[2]int64]*playback.ResumePoint
 	remembered []core.RatingKey
@@ -136,6 +140,9 @@ type fakeHints struct {
 }
 
 func (h *fakeHints) ResumePoint(ctx context.Context, userID int64, key core.RatingKey) (*playback.ResumePoint, error) {
+	if h.onResume != nil {
+		h.onResume(ctx)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.points[[2]int64{userID, int64(key)}], nil
@@ -746,5 +753,110 @@ func TestWarmResumeFollowsOwnerPreference(t *testing.T) {
 				t.Fatalf("preference request = %+v", q)
 			}
 		})
+	}
+}
+
+func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
+	db := store.OpenTest(t)
+	lookup := make(chan error, 1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	f := newFixture(t, Options{}, func(f *fixture) {
+		f.hints.onResume = func(ctx context.Context) {
+			close(entered)
+			<-release
+			var one int
+			lookup <- db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+		}
+	})
+	cfg := f.p.config()
+	cfg.KeepInProgressWarm = true
+	f.p.SetConfig(cfg)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	ctx, queries := store.WithQueryStats(ctx)
+	queries.TrackOpenStatements()
+	var work lifecycle.Activity
+	cancel()
+	f.p.OnTimelineContext(perftrace.WithBackgroundWork(ctx, &work), user, ep1, time.Second, time.Minute, "stopped")
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	select {
+	case <-entered:
+	case <-wait.Done():
+		t.Fatal("timeline stop never started looking up the resume point")
+	}
+	idle := work.Idle()
+	if idle == nil {
+		t.Fatal("request settled before its queued resume lookup completed")
+	}
+	var duplicate lifecycle.Activity
+	f.p.OnTimelineContext(perftrace.WithBackgroundWork(ctx, &duplicate), user, ep1, time.Second, time.Minute, "stopped")
+	if duplicate.Idle() != nil {
+		t.Fatal("duplicate resume lookup kept a measurement pending")
+	}
+	unblock()
+	select {
+	case <-idle:
+	case <-wait.Done():
+		t.Fatal("resume lookup never settled")
+	}
+	select {
+	case err := <-lookup:
+		if err != nil || queries.Queries() != 1 {
+			t.Fatalf("resume lookup = %v, request SQL = %d", err, queries.Queries())
+		}
+	default:
+		t.Fatal("timeline stop never looked up the resume point")
+	}
+	statements := queries.Statements()
+	if len(statements) != 1 || statements[0].Count != 1 || statements[0].Open != 0 {
+		t.Fatalf("settled resume statements = %+v", statements)
+	}
+}
+
+// Two devices and two viewers near the end of the same episode share what
+// preparing the next one may cost at the indexers.
+func TestNextEpisodeAllowanceIsPerEpisode(t *testing.T) {
+	start := time.Date(2026, 12, 22, 20, 0, 0, 0, time.UTC)
+	var passed atomic.Int64
+	f := newFixture(t, Options{Now: func() time.Time { return start.Add(time.Duration(passed.Load())) }}, nil)
+	w := &fakePrewarmer{}
+	f.p.deps.Prewarmer = w
+	near := func(u *core.User) {
+		f.p.OnTimeline(u, ep1, 41*time.Minute, 50*time.Minute, "playing")
+		f.wait(t)
+	}
+	near(user)
+	near(&core.User{ID: 77})
+	passed.Add(int64(2 * recheckInterval)) // the first attempt prepared nothing
+	near(user)
+	passed.Add(int64(6 * time.Hour))
+	near(user)
+	calls := w.got()
+	if len(calls) != 4 {
+		t.Fatalf("preparations = %d, want 4", len(calls))
+	}
+	first := calls[0].allowance
+	if first == nil || calls[1].allowance != first || calls[2].allowance != first {
+		t.Fatal("attempts for one episode do not share its allowance")
+	}
+	if calls[3].allowance == first {
+		t.Fatal("the allowance never renews")
+	}
+}
+
+func TestNextEpisodeHiddenFromTheViewerIsNotPrepared(t *testing.T) {
+	f := newFixture(t, Options{}, nil)
+	w := &fakePrewarmer{}
+	f.p.deps.Prewarmer = w
+	f.p.deps.Allowed = func(_ context.Context, u *core.User, title *core.Title) bool {
+		return u.ID != user.ID || title.Key != ep2
+	}
+	f.p.OnTimeline(user, ep1, 41*time.Minute, 50*time.Minute, "playing")
+	f.wait(t)
+	if calls := w.got(); len(calls) != 0 {
+		t.Fatalf("prepared %+v for a viewer who may not see it", calls)
 	}
 }

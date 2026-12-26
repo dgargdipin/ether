@@ -4,16 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/admin"
 	"path/filepath"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/favorites"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/plextimeline"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/mdblist"
@@ -27,6 +28,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/trakt"
 )
 
+func (a *App) startPersonalizationWorkers(ctx context.Context) error {
+	if a.built == nil {
+		return nil
+	}
+	close(a.built)
+	// Fixture warmup waits for the generic build, so it must follow readiness.
+	return parityWarmPersonalization(ctx, a)
+}
+
 func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error {
 	cfg = admin.RuntimeSourceConfig(cfg)
 	log := a.log
@@ -36,13 +46,16 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	// closed until buildPlexWatch installs per-viewer consent checks, so a
 	// server without Plex never accumulates undeliverable journal rows.
 	a.state = state.New(a.db, state.Options{
-		Now:                a.fixtureClock(),
-		Logger:             log.With("component", "state"),
-		Availability:       a.dbAvail,
-		PendingSQLite:      store.DialectOf(a.db) == store.SQLite,
-		RequireViewer:      true,
-		Ancestry:           a.watchAncestry,
-		ResumeAfterSeconds: cfg.Server.ResumeAfterSeconds,
+		Bus:                 a.clusterNode(),
+		Now:                 a.fixtureClock(),
+		Logger:              log.With("component", "state"),
+		Availability:        a.dbAvail,
+		PendingSQLite:       store.DialectOf(a.db) == store.SQLite,
+		RequireViewer:       true,
+		ResolveTitleAlias:   a.catalog.ResolveTitleAliasForWrite,
+		ResolveTitleAliases: a.catalog.ResolveTitleAliasesForWrite,
+		Ancestry:            a.watchAncestry,
+		ResumeAfterSeconds:  cfg.Server.ResumeAfterSeconds,
 	})
 	a.users.AddViewerParticipant(auth.ViewerParticipant{
 		Fence:     a.state.FenceViewerWrites,
@@ -57,6 +70,13 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	libs := []experience.Library{{ID: 1, Name: "Movies", Type: core.TypeMovie}, {ID: 2, Name: "TV Shows", Type: core.TypeShow}}
 	visibility := experienceVisibility(a.safety, a.catalog.Get, func(ctx context.Context, titles []core.Title) []core.Title {
+		protocol := titleProtocol(ctx)
+		if protocol == "" {
+			protocol = "plex"
+		}
+		if stepAside := a.newStepAsideFor(protocol); stepAside != nil {
+			titles = stepAside.FilterAvailable(ctx, titles)
+		}
 		avail := a.availabilityLive.Load()
 		if avail == nil {
 			return titles
@@ -66,15 +86,22 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		if a.playback == nil {
 			return nil
 		}
-		return a.playback.Sessions()
+		return a.playback.OpenSessions()
 	}, libs)
+	var allowedTitles func(context.Context, *core.User, []core.RatingKey) map[core.RatingKey]bool
+	if visibility.TitleScope == nil {
+		allowedTitles = func(ctx context.Context, u *core.User, keys []core.RatingKey) map[core.RatingKey]bool {
+			return a.favoriteListTitleKeys(ctx, u, keys, visibility)
+		}
+	}
 	a.favorites, err = favorites.New(favorites.Options{DB: a.db, Marked: marked, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, subject favorites.Subject) bool {
 			return a.favoriteAllowed(ctx, u, subject, visibility)
 		},
-		AllowedTitles: func(ctx context.Context, u *core.User, keys []core.RatingKey) (bool, error) {
+		AllTitlesAllowed: func(ctx context.Context, u *core.User, keys []core.RatingKey) (bool, error) {
 			return a.favoriteTitlesCached(ctx, u, keys, visibility)
 		},
+		AllowedTitles: allowedTitles,
 		PreloadTitles: a.catalog.PreloadStored,
 		TitleRole:     a.favoriteTitleRole,
 		Changed:       func(ctx context.Context, id int64, subject favorites.Subject) { a.favoriteChanged(ctx, id, subject) },
@@ -84,10 +111,10 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	a.notInterested, err = notinterested.New(notinterested.Options{DB: a.db, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, key core.RatingKey) bool {
-			return a.favoriteAllowed(ctx, u, favorites.Subject{Kind: favorites.KindTitle, ID: key.String()}, visibility)
+			return a.viewerTitleAllowed(ctx, u, key, visibility, false)
 		},
 		AllowedTitles: func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
-			return experience.FavoriteAllowedTitleKeys(ctx, u, keys, visibility, a.catalog.CachedGetMany)
+			return a.viewerTitleKeysCached(ctx, u, keys, visibility)
 		},
 		Changed: a.notInterestedChanged,
 	})
@@ -98,13 +125,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	if err != nil {
 		return fmt.Errorf("favorites playlists: %w", err)
 	}
-	a.closers = append(a.closers, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := a.state.Close(ctx); err != nil {
-			a.log.Warn("state: watch progress lost at shutdown", "err", err)
-		}
-	})
+	a.closers = append(a.closers, a.shutdownCloser("watch state", "clients", a.closeWatchState))
 	a.trakt = trakt.New(trakt.Options{
 		Config:           cfg.Trakt,
 		State:            a.state,
@@ -162,13 +183,13 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		}
 		out := make(map[int]core.MediaType, len(listed))
 		for _, l := range listed {
-			if !l.IsPluginBacked() && (l.MediaType == core.TypeMovie || l.MediaType == core.TypeShow || l.Source == core.LibraryLocalFolders) {
+			if !l.IsPluginBacked() && (l.MediaType == core.TypeMovie || l.MediaType == core.TypeShow || l.MediaType == "" || l.FolderOnly()) {
 				out[int(l.ID)] = l.MediaType
 			}
 		}
 		return out
 	}
-	collectionLibrarySections := func(ctx context.Context) map[int]core.MediaType {
+	collectionLibraries := func(ctx context.Context) []core.Library {
 		if a.libraries == nil {
 			return nil
 		}
@@ -176,16 +197,36 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		if err != nil {
 			return nil
 		}
+		return listed
+	}
+	collectionLibrarySections := func(ctx context.Context) map[int]core.MediaType {
+		listed := collectionLibraries(ctx)
+		if listed == nil {
+			return nil
+		}
 		out := make(map[int]core.MediaType, len(listed))
 		for _, l := range listed {
-			if ck := core.MediaType(l.ContentKind()); ck != "" || l.Source == core.LibraryLocalFolders {
+			if ck := core.MediaType(l.ContentKind()); ck != "" || l.FolderOnly() || (!l.IsPluginBacked() && l.MediaType == "") {
 				out[int(l.ID)] = ck
 			}
 		}
 		return out
 	}
 	a.built = make(chan struct{})
+	if a.opts.front != nil && a.db != nil && store.DialectOf(a.db) == store.SQLite && !a.opts.fixtureFakeClock {
+		// Run closes it. An App without Serve may never run.
+		a.settled = make(chan struct{})
+	}
+	var firstModelWait time.Duration
+	if a.opts.front != nil && !a.opts.fixtureFakeClock {
+		// Apps give up on Home after 14 to 15 seconds. The first rows come from
+		// stored titles alone; a page that waited this long takes those there are.
+		firstModelWait = 5 * time.Second
+	}
 	personalizeOptions := personalize.Options{
+		Settled:                       a.settled,
+		FirstModelWait:                firstModelWait,
+		CollectionTitlesWatched:       experience.NewTitleWatchLookup(a.state, a.catalog.CachedGetMany, a.catalog.WatchedTitles, a.catalog.AiredEpisodeTallies),
 		CatalogRegion:                 func() string { return a.cfg.Read().Catalog.Region },
 		ScheduleMaintenanceExternally: true,
 		Ready:                         a.built,
@@ -223,16 +264,45 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			if a.availability == nil {
 				return ts
 			}
-			return a.availability.FilterDiscovery(ctx, ts)
+			return a.availability.FilterDiscoveryAtRevision(ctx, ts, frontend.SectionHubScopeFrom(ctx).GateRevision)
 		},
 		CatalogRulesRevision: a.catalog.ViewerRulesRevision,
 		// A custom library's Recommended rows are scoped to that library's
 		// membership — the same filter its All browse runs (#549).
 		LibraryMembers:    a.libraryRecommendationMembers,
 		LibraryGeneration: a.libraries.Generation,
-		LibrarySections:   catalogueLibrarySections,
-		LibraryRowsTab:    a.libraryRowsTab,
-		PageLibraries:     a.pageLibraries,
+		LibraryCandidateGeneration: func() (uint64, uint64) {
+			var availability uint64
+			if service := a.availabilityLive.Load(); service != nil {
+				availability = service.PublishedVisibilityGeneration()
+			}
+			return a.catalog.ContentGeneration(), availability
+		},
+		SharedSectionGateRevisions: func(ctx context.Context) ([2]string, error) {
+			service := a.availabilityLive.Load()
+			if service == nil || a.db == nil || !frontend.PostgresDatabase(a.db) {
+				return [2]string{}, nil
+			}
+			policy := service.SectionHubGatePolicy()
+			fallback := service.SectionHubGateFallback()
+			var movieAdm, movieRev, showAdm, showRev int64
+			err := store.ScanRead(ctx, store.CatalogueReader(ctx, a.db), `SELECT
+				COALESCE((SELECT SUM(generation) FROM availability_section_hub_revision WHERE media='movie' AND policy IN ('',?)),0),
+				COALESCE((SELECT SUM(visibility) FROM availability_section_hub_revision WHERE media='movie' AND policy IN ('',?)),0),
+				COALESCE((SELECT SUM(generation) FROM availability_section_hub_revision WHERE media='show' AND policy IN ('',?)),0),
+				COALESCE((SELECT SUM(visibility) FROM availability_section_hub_revision WHERE media='show' AND policy IN ('',?)),0)`,
+				[]any{policy, policy, policy, policy}, &movieAdm, &movieRev, &showAdm, &showRev)
+			if err != nil {
+				return [2]string{}, err
+			}
+			return [2]string{
+				fmt.Sprintf("%s/%d/%d/%d/0/0", policy, fallback, movieAdm, movieRev),
+				fmt.Sprintf("%s/%d/0/0/%d/%d", policy, fallback, showAdm, showRev),
+			}, nil
+		},
+		LibrarySections: catalogueLibrarySections,
+		LibraryRowsTab:  a.libraryRowsTab,
+		PageLibraries:   a.pageLibraries,
 		BrowsePageLibrary: func(ctx context.Context, id core.LibraryID, q core.BrowseQuery) (core.Page, error) {
 			lib, err := a.libraries.Get(ctx, id)
 			if err != nil {
@@ -242,33 +312,49 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 				return core.Page{}, nil
 			}
 			q.Filter = libraryScopeFilter(lib, q.Filter)
+			if a.availability != nil {
+				q.Filter, err = a.availability.PagingFilter(ctx, q.Filter)
+				if err != nil {
+					return core.Page{}, err
+				}
+			}
 			return a.catalog.Browse(ctx, q)
 		},
 		Surfaces:        a.recommendationSurfaces,
 		PageCandidates:  a.pluginPageCandidates,
 		AppPageRows:     a.recommendationAppRows,
 		TVDiscoveryRows: a.tvDiscoveryRows,
-		UserPolicy:      a.safety.UserPolicy, Allowed: a.safety.Allowed,
-		LLM: a.llm, Trakt: a.trakt, Playlists: a.playlists, Favorites: a.favoriteSignals, FavoriteShowsFor: a.favorites.HasTitles, NotInterested: a.notInterestedSignals, NotInterestedSnapshot: a.notInterestedSnapshot,
+		UserPolicy:      a.safety.UserPolicy, Allowed: a.safety.ScheduledAllowedInContext, PreparePolicy: a.safety.PrepareVisibilityEvidence,
+		LLM: a.llm, Trakt: a.trakt, Playlists: a.playlists, Favorites: a.favoriteSignals, FavoriteShowsFor: a.favoriteShowsFor, NotInterested: a.notInterestedSignals, NotInterestedSnapshot: a.notInterestedSnapshot,
 		ExtraHomeRows: a.extraHomeRows,
 		Dependencies: func(scorer core.PersonalScorer) (core.Recommender, core.CollectionLayoutSource, error) {
 			exclusions := newLibraryPageExclusionsFor(a, nil, "")
-			cardFilter := collections.WithCollectionCardFilter(func(ctx context.Context, u *core.User, typ core.MediaType) (core.Filter, bool, error) {
-				if !u.IsOwner && len(u.AllowedLibraries) != 0 {
-					allowed := false
-					for id, sectionType := range collectionLibrarySections(ctx) {
-						if (sectionType == typ || sectionType == "") && u.AllowsLibrary(core.LibraryID(id)) {
-							allowed = true
-							break
-						}
-					}
-					if !allowed {
-						return core.Filter{}, false, nil
-					}
+			cardFilter := collections.WithCollectionCardFilter(experience.NewCollectionCardFilter(collectionLibraries, exclusions))
+			networks := collections.WithHomeNetworkCollections(func() []string {
+				return a.cfg.Read().Personalize.EffectiveHomeNetworkCollections()
+			}, func(ctx context.Context, u *core.User) ([]core.Filter, error) {
+				base, fits, err := experience.NewCollectionCardFilter(collectionLibraries, func(ctx context.Context, u *core.User, typ core.MediaType) experience.LibraryPageExclusions {
+					return libraryPageExclusions(ctx, a, nil, "", u, typ, false)
+				})(ctx, u, core.TypeShow)
+				if err != nil || !fits {
+					return nil, err
 				}
-				return experience.CollectionCardFilter(u, exclusions(ctx, u, typ), typ)
+				libraries, err := a.libraries.List(ctx)
+				if err != nil {
+					return nil, err
+				}
+				var filters []core.Filter
+				for _, lib := range libraries {
+					if lib.Hidden || lib.RulesBroken || lib.IsPluginBacked() || !frontend.SectionAllowed(u, int(lib.ID)) ||
+						lib.MediaType != "" && lib.MediaType != core.TypeShow ||
+						lib.Source == core.LibraryCollection && lib.CollectionID == 0 {
+						continue
+					}
+					filters = append(filters, libraryScopeFilter(lib, base))
+				}
+				return filters, nil
 			})
-			opts := append(a.collectionOptions(cfg), cardFilter, collections.WithBackground(&a.background), collections.WithState(a.state), collections.WithAuth(a.users), collections.WithScorer(scorer), collections.WithLibrarySections(collectionLibrarySections))
+			opts := append(a.collectionOptions(cfg), cardFilter, networks, collections.WithBackground(&a.background), collections.WithState(a.state), collections.WithAuth(a.users), collections.WithScorer(scorer), collections.WithLibrarySections(collectionLibrarySections))
 			var err error
 			a.collections, err = collections.New(a.db, a.catalog, log.With("component", "collections"), opts...)
 			if err != nil {
@@ -283,10 +369,10 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		OnBuilt:    a.refreshPersonalHomes,
 		// Background training waits while anyone is streaming.
 		Busy: func() bool {
-			if a.playback != nil && len(a.playback.Sessions()) > 0 {
+			if a.somebodyWatches() {
 				return true
 			}
-			return a.livetv != nil && len(a.livetv.ViewingSessions()) > 0
+			return len(a.placedViewingSessions()) > 0
 		},
 		// Netflix-style hooks (#31/#32) follow the owner's live switches.
 		IntentEnabled: func() bool { return a.cfg.Read().Personalize.SessionIntent },
@@ -301,9 +387,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	if a.opts.fixtureNow != nil {
 		personalizeOptions.Location = a.opts.fixtureNow().Location()
 	}
-	if err := personalizeOptions.UpgradeRecommendationHistory(ctx); err != nil {
-		return fmt.Errorf("personalization history: %w", err)
-	}
+	a.optionalStartup(ctx, "recommendation-history", "Recommendation history upgrade", personalizeOptions.UpgradeRecommendationHistory(ctx))
 	if a.personalize, err = personalize.New(personalizeOptions); err != nil {
 		return fmt.Errorf("personalization: %w", err)
 	}
@@ -315,30 +399,21 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	// One-time: the Home layout and collection rows become Recommendations
 	// pages (rows-pages-v1).
-	if err := a.migrateRowsPages(ctx); err != nil {
-		a.log.Warn("recommendations: could not move the Home layout onto Recommendations pages; retrying next start", "err", err)
-	}
-	if err := a.migrateFeaturedBannerSetting(ctx); err != nil {
-		a.personalize.Close()
-		return fmt.Errorf("featured banner setting: %w", err)
-	}
-	if err := a.personalize.InitializeEtherCollections(ctx); err != nil {
-		a.personalize.Close()
-		return fmt.Errorf("built-in row collections: %w", err)
-	}
-	if err := parityWarmPersonalization(ctx, a); err != nil {
-		a.personalize.Close()
-		return err
-	}
+	a.optionalStartup(ctx, "recommendation-pages", "Recommendation pages upgrade", a.migrateRowsPages(ctx))
+	a.optionalStartup(ctx, "featured-banner", "Featured banner upgrade", a.migrateFeaturedBannerSetting(ctx))
+	a.optionalStartup(ctx, "built-in-rows", "Built-in home screen rows", a.personalize.InitializeEtherCollections(ctx))
 	a.closers = append(a.closers, a.personalize.Close)
+	a.readHomeAhead()
 	a.subtitles = subtitles.New(subtitles.Options{
-		Config:    cfg.OpenSubtitles,
-		SubDL:     cfg.SubDL,
-		SubSource: cfg.SubSource,
-		Providers: cfg.Subtitles.Providers,
-		CacheDir:  filepath.Join(dataDir, "subtitles"),
-		Logger:    log.With("component", "subtitles"),
-		UserAgent: "Ether v" + a.opts.Version,
+		Config:      cfg.OpenSubtitles,
+		SubDL:       cfg.SubDL,
+		SubSource:   cfg.SubSource,
+		Napisy24:    cfg.Napisy24,
+		NapiProjekt: cfg.NapiProjekt,
+		Providers:   cfg.Subtitles.Providers,
+		CacheDir:    filepath.Join(dataDir, "subtitles"),
+		Logger:      log.With("component", "subtitles"),
+		UserAgent:   "Ether v" + a.opts.Version,
 
 		AddonSubtitleSealer: a.cfg,
 	})

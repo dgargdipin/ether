@@ -487,8 +487,16 @@ func TestFacetAndPersonTalliesInvariants(t *testing.T) {
 }
 
 func TestMigration17BackfillFromPre17Schema(t *testing.T) {
-	ctx := context.Background()
-	db := store.OpenTest(t)
+	ctx := t.Context()
+	pre17 := store.WithMigrationCeiling(ctx, map[string]int{
+		"pluginitems":                   16,
+		"plugin_shelf_projection_order": 0, // Its member index needs pluginitems/21.
+	})
+	db, err := store.OpenMemory(pre17)
+	if err != nil {
+		t.Fatalf("create pre-17 schema: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
 
 	const (
 		pluginID = "test.mig17"
@@ -499,58 +507,6 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 	declJSON, err := json.Marshal(decl)
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	// Restore the pre-17 schema used by this fixture.
-	if store.DialectOf(db) == store.Postgres {
-		if _, err := db.ExecContext(ctx, `
-DROP TRIGGER plugin_item_search_title ON plugin_items;
-ALTER TABLE plugin_items DROP COLUMN title_fold;
-DROP FUNCTION plugin_item_search_title();
-DROP FUNCTION plugin_search_vector(text, tsvector);
-`); err != nil {
-			t.Fatalf("rollback PostgreSQL Unicode search schema: %v", err)
-		}
-	}
-	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS plugin_item_person_tally`,
-		`DROP INDEX IF EXISTS plugin_item_field_tally_count`,
-		`DROP INDEX IF EXISTS plugin_item_field_tally_name`,
-		`DROP TABLE IF EXISTS plugin_item_field_tally`,
-		`CREATE TABLE plugin_item_field_tally (
-			library_id BIGINT  NOT NULL,
-			level      TEXT    NOT NULL,
-			field      TEXT    NOT NULL,
-			v_text     TEXT    NOT NULL,
-			cnt        BIGINT  NOT NULL,
-			PRIMARY KEY (library_id, level, field, v_text)
-		)`,
-		`CREATE INDEX plugin_item_field_tally_count ON plugin_item_field_tally(library_id, level, field, cnt DESC, v_text)`,
-		`DROP INDEX IF EXISTS plugin_items_recording`,
-		`DROP INDEX IF EXISTS plugin_item_fields_exact`,
-		`ALTER TABLE plugin_items DROP COLUMN recording`,
-		`ALTER TABLE plugin_facet_expansions DROP COLUMN decl_hash`,
-		`ALTER TABLE plugin_facet_expansions DROP COLUMN attempt_id`,
-		`ALTER TABLE plugin_facet_expansions DROP COLUMN kind_revision`,
-		`ALTER TABLE plugin_facet_expansions DROP COLUMN resume`,
-		`ALTER TABLE plugin_facet_expansions DROP COLUMN declared_children`,
-		`ALTER TABLE plugin_facet_expansions DROP COLUMN stored_children`,
-		`DROP INDEX plugin_items_presence_pending`,
-		`DROP TABLE plugin_item_field_presence`,
-		`ALTER TABLE plugin_items DROP COLUMN presence_counted`,
-		`ALTER TABLE plugin_sync_state DROP COLUMN failure_json`,
-		`DROP TABLE plugin_delta_pages`,
-		`ALTER TABLE plugin_sync_state DROP COLUMN delta_end`,
-		`ALTER TABLE plugin_sync_state DROP COLUMN delta_cursor`,
-		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_ready`,
-		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_level`,
-		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_field`,
-		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_id`,
-		fmt.Sprintf(`DELETE FROM schema_migrations WHERE component = 'pluginitems' AND version >= 17 AND version NOT IN (%d, %d, %d)`, numericFacetMigrationVersion, numericFacetBatchMigrationVersion, numericFacetGuardMigrationVersion),
-	} {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			t.Fatalf("rollback pre-17 (%s): %v", stmt, err)
-		}
 	}
 
 	if _, err := db.ExecContext(ctx, `

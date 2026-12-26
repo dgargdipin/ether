@@ -63,6 +63,8 @@ export interface RowLook {
   episodeCount?: boolean | null;
   skipRepeats?: boolean;
   bannerSource?: "visible-rows" | "first-row";
+  /** Use the bare backdrop without logo/title overlay on wide cards (`json:"cleanBackdrop,omitempty"`). */
+  cleanBackdrop?: boolean;
 }
 export interface DateRange {
   from: string;
@@ -420,12 +422,6 @@ export function hasOverride(page: RowPage, viewer: number | null, rowId: string)
   return Boolean(variantFor(page, viewer)?.rows.some((r) => r.row === rowId));
 }
 
-export function changeCount(page: RowPage, viewer: number): number {
-  const v = variantFor(page, viewer);
-  if (!v) return 0;
-  return v.rows.length;
-}
-
 // ---------------------------------------------------------------- draft helpers
 
 /** Stable JSON for comparing a draft with the saved page. */
@@ -433,10 +429,6 @@ export function pageFingerprint(page: RowPage): string {
   return JSON.stringify(page, (_k, v: unknown) =>
     v === null || v === undefined || (Array.isArray(v) && v.length === 0) ? undefined : v,
   );
-}
-
-export function samePage(a: RowPage, b: RowPage): boolean {
-  return pageFingerprint(a) === pageFingerprint(b);
 }
 
 const DRAFT_PREFIX = "ether.recommendations.draft.v2:";
@@ -506,16 +498,6 @@ export function clearSubmittedDrafts(key: PageKey, through: number): void {
 }
 
 // ---------------------------------------------------------------- page edits
-
-/** Moves a page row (and so its whole fan-out block) to sit before another row (null = end). */
-export function moveRow(page: RowPage, rowId: string, beforeId: string | null): RowPage {
-  const row = page.rows.find((r) => r.id === rowId);
-  if (!row || rowId === beforeId) return page;
-  const rest = page.rows.filter((r) => r.id !== rowId);
-  const at = beforeId ? rest.findIndex((r) => r.id === beforeId) : -1;
-  rest.splice(at < 0 ? rest.length : at, 0, row);
-  return { ...page, rows: rest };
-}
 
 export function insertRow(page: RowPage, row: PageRow, beforeId: string | null): RowPage {
   const rows = page.rows.filter((r) => r.id !== row.id);

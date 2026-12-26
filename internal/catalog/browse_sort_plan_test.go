@@ -23,10 +23,10 @@ func TestSectionBrowseSortQueryPlan(t *testing.T) {
 		typ                core.MediaType
 		terms              []core.BrowseSortTerm
 	}{
-		{"latest air date", "s", "catalog_season_added_desc", core.TypeSeason, []core.BrowseSortTerm{{Sort: core.SortAdded, Desc: true}}},
+		{"latest air date", "s", "catalog_season_added_asc", core.TypeSeason, []core.BrowseSortTerm{{Sort: core.SortAdded, Desc: true}}},
 		{"premiere", "s", "catalog_season_premiere_asc", core.TypeSeason, []core.BrowseSortTerm{{Sort: core.SortReleased, MissingLast: true}}},
 		{"show title", "e", "catalog_episode_show_title_asc", core.TypeEpisode, []core.BrowseSortTerm{{Sort: core.SortTitle, Scope: core.TypeShow}}},
-		{"title and episode number", "e", "catalog_episode_title_index", core.TypeEpisode, []core.BrowseSortTerm{{Sort: core.SortTitle}, {Sort: core.SortIndex}}},
+		{"title and episode number", "e", "catalog_plex_cover_sort_title_asc", core.TypeEpisode, []core.BrowseSortTerm{{Sort: core.SortTitle}, {Sort: core.SortIndex}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, stats := store.WithQueryStats(t.Context())
@@ -35,9 +35,9 @@ func TestSectionBrowseSortQueryPlan(t *testing.T) {
 			var args []any
 			var err error
 			if tc.typ == core.TypeSeason {
-				predicate, args, err = c.storedSeasonsWhere(q.Filter, false)
+				predicate, args, err = c.storedSeasonsWhere(ctx, q.Filter, false)
 			} else {
-				predicate, args, err = c.storedEpisodesWhere(q.Filter)
+				predicate, args, err = c.storedEpisodesWhere(ctx, q.Filter)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -67,7 +67,8 @@ func TestSectionBrowseSortQueryPlan(t *testing.T) {
 				if err := rows.Err(); err != nil {
 					t.Fatal(err)
 				}
-				if !strings.Contains(plan.String(), tc.index) || strings.Contains(plan.String(), "TEMP B-TREE") {
+				// Rows that tie are sorted among themselves; the page never is.
+				if !strings.Contains(plan.String(), tc.index) || strings.Contains(plan.String(), "TEMP B-TREE FOR ORDER BY") {
 					t.Fatalf("expected ordered walk of %s:\n%s", tc.index, &plan)
 				}
 				return
@@ -127,7 +128,7 @@ SELECT 1,key,100+key%3 FROM catalog_titles WHERE key%5<2`); err != nil {
 		if offset == 0 && store.DialectOf(db) == store.SQLite {
 			var indexedYear, indexedHistory bool
 			for _, stmt := range stats.Statements() {
-				indexedYear = indexedYear || strings.Contains(stmt.SQL, "INDEXED BY catalog_browse_mixed_year")
+				indexedYear = indexedYear || strings.Contains(stmt.SQL, "INDEXED BY catalog_plex_cover_year_asc")
 				indexedHistory = indexedHistory || strings.Contains(stmt.SQL, "INDEXED BY state_watch_last_viewed")
 			}
 			if !indexedYear || !indexedHistory {

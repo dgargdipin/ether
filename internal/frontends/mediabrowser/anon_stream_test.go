@@ -116,15 +116,22 @@ func TestAnonymousStreamRidesFreshSameIPSession(t *testing.T) {
 }
 
 func TestAnonymousStreamFromAnotherIPIsRejected(t *testing.T) {
-	state := &anonState{live: []frontend.Session{{ID: "session-1", Item: 5, Protocol: "jellyfin", Device: frontend.Device{ID: "tv"}, MediaPath: "/sessions/media/session-1/scoped/file"}}}
-	inst := mountAnonTest(t, "jellyfin", newAnonBroker(state, frontend.Device{ID: "tv"}))
-	openSession(t, inst, "jellyfin", 5, "192.0.2.1")
+	for _, peers := range []struct{ sender, receiver string }{
+		{"192.0.2.1", "198.51.100.9"},
+		{"2001:db8::1", "2001:db8::2"},
+	} {
+		t.Run(peers.receiver, func(t *testing.T) {
+			state := &anonState{live: []frontend.Session{{ID: "session-1", Item: 5, Protocol: "jellyfin", Device: frontend.Device{ID: "tv"}, MediaPath: "/sessions/media/session-1/scoped/file"}}}
+			inst := mountAnonTest(t, "jellyfin", newAnonBroker(state, frontend.Device{ID: "tv"}))
+			openSession(t, inst, "jellyfin", 5, peers.sender)
 
-	if w := anonymousStream(inst, "jellyfin", 5, "198.51.100.9", ""); w.Code != http.StatusUnauthorized {
-		t.Fatalf("other-IP stream = %d, want 401", w.Code)
-	}
-	if len(state.served) != 0 {
-		t.Fatalf("served paths = %v, want none", state.served)
+			if w := anonymousStream(inst, "jellyfin", 5, peers.receiver, ""); w.Code != http.StatusUnauthorized {
+				t.Fatalf("other-IP stream = %d, want 401", w.Code)
+			}
+			if len(state.served) != 0 {
+				t.Fatalf("served paths = %v, want none", state.served)
+			}
+		})
 	}
 }
 

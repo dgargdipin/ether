@@ -43,6 +43,7 @@ type viewerRuleCache struct {
 	sync.RWMutex
 	entries map[int64]compiledViewerRules
 	bus     *clusterbus.Invalidator
+	onWrite func(context.Context, int64)
 }
 
 func RuleIdentity(rule core.LibraryExclusion) string {
@@ -103,12 +104,12 @@ func compileViewerRulesDocument(p ViewerRules, pol LibraryPolicies) (*libraryfil
 
 // recompileViewerRules follows a library policy change using the already-loaded
 // documents. Policy callbacks must never wait for a database connection.
-func (c *Catalog) recompileViewerRules(pol LibraryPolicies) error {
+func (c *Catalog) recompileViewerRules(ctx context.Context, pol LibraryPolicies) error {
 	c.viewerRules.Lock()
 	defer c.viewerRules.Unlock()
 	entries := make(map[int64]compiledViewerRules, len(c.viewerRules.entries))
 	for id, v := range c.viewerRules.entries {
-		f, err := c.compileViewerRules(v.document, pol)
+		f, err := c.compileViewerRules(ctx, v.document, pol)
 		v.document.Broken = false
 		if err != nil || v.invalidJSON {
 			v.document.Broken = true
@@ -145,7 +146,7 @@ func (c *Catalog) reloadViewerRules(ctx context.Context) error {
 			v.document = ViewerRules{Mode: "custom", VisibilityDefault: "hide"}
 		}
 		if err == nil {
-			v.browse, err = c.compileViewerRules(v.document, pol)
+			v.browse, err = c.compileViewerRules(ctx, v.document, pol)
 		}
 		if err != nil {
 			v.document.Broken = true
@@ -215,6 +216,14 @@ func (c *Catalog) SetViewerRulesBus(bus clusterbus.Bus) {
 	c.viewerRules.Unlock()
 	old.Close()
 }
+
+// SetOnViewerRulesWrite observes published local rule changes.
+func (c *Catalog) SetOnViewerRulesWrite(fn func(context.Context, int64)) {
+	c.viewerRules.Lock()
+	c.viewerRules.onWrite = fn
+	c.viewerRules.Unlock()
+}
+
 func (c *Catalog) ViewerRules(id int64) ViewerRules {
 	c.viewerRules.RLock()
 	p, ok := c.viewerRules.entries[id]
@@ -235,15 +244,15 @@ func (c *Catalog) ViewerRules(id int64) ViewerRules {
 }
 
 // ValidateViewerRules applies the same checks as PutViewerRules to a draft.
-func (c *Catalog) ValidateViewerRules(p ViewerRules) error {
-	_, err := c.prepareViewerRules(p)
+func (c *Catalog) ValidateViewerRules(ctx context.Context, p ViewerRules) error {
+	_, err := c.prepareViewerRules(ctx, p)
 	return err
 }
 
-func (c *Catalog) prepareViewerRules(p ViewerRules) (ViewerRules, error) {
+func (c *Catalog) prepareViewerRules(ctx context.Context, p ViewerRules) (ViewerRules, error) {
 	p.Broken = false
 	p.Exclusions = core.NormalizeLibraryRules(p.Exclusions)
-	_, err := c.compileViewerRules(p, c.LibraryPolicies())
+	_, err := c.compileViewerRules(ctx, p, c.LibraryPolicies())
 	return p, err
 }
 
@@ -253,7 +262,7 @@ func (c *Catalog) PutViewerRules(ctx context.Context, id int64, p ViewerRules) e
 	if id <= 0 {
 		return fmt.Errorf("invalid viewer")
 	}
-	p, err := c.prepareViewerRules(p)
+	p, err := c.prepareViewerRules(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -281,9 +290,12 @@ func (c *Catalog) PutViewerRules(ctx context.Context, id int64, p ViewerRules) e
 		return err
 	}
 	c.viewerRules.RLock()
-	iv := c.viewerRules.bus
+	iv, onWrite := c.viewerRules.bus, c.viewerRules.onWrite
 	c.viewerRules.RUnlock()
 	iv.Notify(strconv.FormatInt(id, 10))
+	if onWrite != nil {
+		onWrite(context.WithoutCancel(ctx), id)
+	}
 	return nil
 }
 func (c *Catalog) viewerFilter(id int64, search bool) *libraryfilter.Filter {
@@ -309,8 +321,10 @@ func (c *Catalog) viewerFilterForScope(id int64, search, localFolders bool) *lib
 // libraryViewerPolicy keeps inherited discovery rules on the streamed
 // catalogue. Local folders already have playable files. Everywhere rules,
 // custom viewer rules and the library's own rules still apply.
-func (c *Catalog) libraryViewerPolicy(f core.Filter, id int64, search bool) *libraryfilter.Filter {
-	return libraryBrowsePolicy(f, c.viewerFilterForScope(id, search, localLibrarySource(f) != ""))
+func (c *Catalog) libraryViewerPolicy(ctx context.Context, f core.Filter, id int64, search bool) *libraryfilter.Filter {
+	f.CatalogViewerID = id
+	local := localLibrarySource(f) != ""
+	return c.libraryBrowsePolicy(ctx, f, c.viewerFilterForScope(id, search && !local, local))
 }
 
 func (c *Catalog) hasCustomViewerRules(id int64) bool {
@@ -334,6 +348,15 @@ func (c *Catalog) strictViewer(id int64, restricted bool) bool {
 	return c.hasCustomViewerRules(id)
 }
 
+// StrictViewer reports a viewer whose own catalogue rules (a custom rule set,
+// a rating cap or section limits) can hide a title the owner would see.
+func (c *Catalog) StrictViewer(u *core.User) bool {
+	if u == nil {
+		return true
+	}
+	return c.strictViewer(u.ID, userRestricted(u))
+}
+
 func userRestricted(u *core.User) bool {
 	return u != nil && (u.MaxContentRating != "" || len(u.AllowedLibraries) > 0)
 }
@@ -341,7 +364,7 @@ func userRestricted(u *core.User) bool {
 // undecided reports a title f cannot judge that the catalogue holds no
 // details for: a remote summary, or a stored row whose details were never
 // fetched. One indexed point read, only for titles that are undecidable.
-func (c *Catalog) undecided(f *libraryfilter.Filter, t *core.Title) bool {
+func (c *Catalog) undecided(ctx context.Context, f *libraryfilter.Filter, t *core.Title) bool {
 	if f.Passive() || f.Decidable(t) {
 		return false
 	}
@@ -351,27 +374,30 @@ func (c *Catalog) undecided(f *libraryfilter.Filter, t *core.Title) bool {
 	if t != nil && (t.Key.IsPluginKey() || t.Key.Kind() == core.KindLocal) {
 		return false
 	}
+	if fact, ok := c.visibilityEvidence(ctx, t.Key); ok && fact.detailChecked {
+		return !fact.detailed
+	}
 	var detail int
-	err := c.db.QueryRowContext(context.Background(), `SELECT detail FROM catalog_titles WHERE key=?`, int64(t.Key)).Scan(&detail)
+	err := c.db.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, int64(t.Key)).Scan(&detail)
 	return err != nil || detail == 0
 }
 
 // strictVisible is visibleWith plus the fail-closed rule for strict viewers.
-func (c *Catalog) strictVisible(f *libraryfilter.Filter, strict bool, t *core.Title) bool {
-	if strict && c.undecided(f, t) {
+func (c *Catalog) strictVisible(ctx context.Context, f *libraryfilter.Filter, strict bool, t *core.Title) bool {
+	if strict && c.undecided(ctx, f, t) {
 		return false
 	}
-	return c.visibleWith(f, t)
+	return c.visibleWithContext(ctx, f, t)
 }
 
-func (c *Catalog) strictOwnedVisible(f *libraryfilter.Filter, strict bool, t *core.Title) bool {
+func (c *Catalog) strictOwnedVisible(ctx context.Context, f *libraryfilter.Filter, strict bool, t *core.Title) bool {
 	if t == nil || t.Adult {
 		return false
 	}
-	if strict && c.undecided(f, t) {
+	if strict && c.undecided(ctx, f, t) {
 		return false
 	}
-	return !f.Hidden(t)
+	return !f.Hidden(ctx, t)
 }
 
 func (c *Catalog) VisibleForViewer(u *core.User, t *core.Title) bool {
@@ -387,26 +413,23 @@ func (c *Catalog) VisibleForViewerContext(ctx context.Context, u *core.User, t *
 		id = u.ID
 	}
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
-		return c.visibleWith(nil, t)
+		return c.visibleWithContext(ctx, nil, t)
 	}
 	// Direct lookup and playback retain browsing-only titles.
 	policy := c.viewerFilter(id, true)
 	strict := c.strictViewer(id, userRestricted(u))
-	if c.strictVisible(policy, strict, t) {
+	if c.strictVisible(ctx, policy, strict, t) {
 		return true
 	}
 	// Detail and playback requests can arrive with just a title key.
 	// Recover titles that can be opened from the viewer's Arr or Local libraries.
 	arrPolicy, _ := policy.ForArrLibrary()
 	return t != nil && (arrPolicy != policy || c.config().ReleaseMode == config.ModeDigital) &&
-		c.strictOwnedVisible(arrPolicy, strict, t) &&
+		c.strictOwnedVisible(ctx, arrPolicy, strict, t) &&
 		c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
 }
 
-// VisibleForLibrary applies the direct-access policy for a title already scoped
-// to library filter f, avoiding per-item Arr membership probes during scoped
-// list, export, and row rendering.
-func (c *Catalog) VisibleForLibrary(f core.Filter, u *core.User, t *core.Title) bool {
+func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u *core.User, t *core.Title) bool {
 	var id int64
 	if u != nil {
 		id = u.ID
@@ -415,14 +438,14 @@ func (c *Catalog) VisibleForLibrary(f core.Filter, u *core.User, t *core.Title) 
 		if localLibrarySource(f) != "" {
 			return !t.Adult
 		}
-		return c.visibleWith(nil, t)
+		return c.visibleWithContext(ctx, nil, t)
 	}
-	p := c.libraryViewerPolicy(f, id, true)
+	p := c.libraryViewerPolicy(ctx, f, id, true)
 	strict := c.strictViewer(id, userRestricted(u))
 	if ownedLibrarySource(f) {
-		return c.strictOwnedVisible(p, strict, t)
+		return c.strictOwnedVisible(ctx, p, strict, t)
 	}
-	return c.strictVisible(p, strict, t)
+	return c.strictVisible(ctx, p, strict, t)
 }
 func (c *Catalog) viewerPaging(ctx context.Context, f core.Filter) core.Filter {
 	f.CatalogCandidates = core.CatalogCandidates(ctx)
@@ -454,19 +477,20 @@ func (c *Catalog) ViewerRulesJudge(u *core.User) (int64, bool) {
 	return c.ViewerRulesRevision(u), !c.viewerFilter(u.ID, false).Passive()
 }
 
-// ReadViewerRulesRevision is an indexed point read, also used by durable Home snapshots.
-func ReadViewerRulesRevision(ctx context.Context, db *sql.DB, id int64) (int64, error) {
-	var revision int64
-	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT revision FROM catalog_viewer_rules WHERE viewer_id=?),0)`, id).Scan(&revision)
-	return revision, err
+func (c *Catalog) DiscoveryVisibleForViewer(u *core.User, t *core.Title) bool {
+	return c.DiscoveryVisibleForViewerContext(context.Background(), u, t)
 }
 
-func (c *Catalog) DiscoveryVisibleForViewer(u *core.User, t *core.Title) bool {
-	return c.DiscoveryVisibleForLibrary(core.Filter{}, u, t)
+func (c *Catalog) DiscoveryVisibleForViewerContext(ctx context.Context, u *core.User, t *core.Title) bool {
+	return c.DiscoveryVisibleForLibraryContext(ctx, core.Filter{}, u, t)
 }
 
 // DiscoveryVisibleForLibrary applies the browse policy for an already scoped row.
 func (c *Catalog) DiscoveryVisibleForLibrary(f core.Filter, u *core.User, t *core.Title) bool {
+	return c.DiscoveryVisibleForLibraryContext(context.Background(), f, u, t)
+}
+
+func (c *Catalog) DiscoveryVisibleForLibraryContext(ctx context.Context, f core.Filter, u *core.User, t *core.Title) bool {
 	var id int64
 	if u != nil {
 		id = u.ID
@@ -475,14 +499,14 @@ func (c *Catalog) DiscoveryVisibleForLibrary(f core.Filter, u *core.User, t *cor
 		if localLibrarySource(f) != "" {
 			return !t.Adult
 		}
-		return c.visibleWith(nil, t)
+		return c.visibleWithContext(ctx, nil, t)
 	}
-	p := c.libraryViewerPolicy(f, id, false)
+	p := c.libraryViewerPolicy(ctx, f, id, false)
 	strict := c.strictViewer(id, userRestricted(u))
 	if ownedLibrarySource(f) {
-		return c.strictOwnedVisible(p, strict, t)
+		return c.strictOwnedVisible(ctx, p, strict, t)
 	}
-	return c.strictVisible(p, strict, t)
+	return c.strictVisible(ctx, p, strict, t)
 }
 
 // RefreshViewerRules follows viewer removal or merge after the lifecycle transaction.
@@ -499,24 +523,24 @@ func (c *Catalog) RefreshViewerRules(ctx context.Context) error {
 	return nil
 }
 
-func (c *Catalog) compileLibraryPolicies(p LibraryPolicies) (*libraryfilter.Filter, error) {
+func (c *Catalog) compileLibraryPolicies(ctx context.Context, p LibraryPolicies) (*libraryfilter.Filter, error) {
 	f, err := libraryfilter.CompileLibraryPolicies(p.MovieRules, p.MovieDefault, p.ShowRules, p.ShowDefault)
 	if err != nil {
 		return nil, err
 	}
-	return c.bindLibraryRules(f)
+	return c.bindLibraryRules(ctx, f)
 }
-func (c *Catalog) compileViewerRules(p ViewerRules, pol LibraryPolicies) (*libraryfilter.Filter, error) {
+func (c *Catalog) compileViewerRules(ctx context.Context, p ViewerRules, pol LibraryPolicies) (*libraryfilter.Filter, error) {
 	f, err := compileViewerRulesDocument(p, pol)
 	if err != nil {
 		return nil, err
 	}
-	return c.bindLibraryRules(f)
+	return c.bindLibraryRules(ctx, f)
 }
 
 // Stored policies are independent recovery boundaries. Keep each broken
 // library closed, while allowing the owner to reach its rules drawer.
-func (c *Catalog) compileStoredLibraryPolicies(p LibraryPolicies) *libraryfilter.Filter {
+func (c *Catalog) compileStoredLibraryPolicies(ctx context.Context, p LibraryPolicies) *libraryfilter.Filter {
 	for _, movie := range []bool{true, false} {
 		one := LibraryPolicies{}
 		name := "TV Shows"
@@ -526,7 +550,7 @@ func (c *Catalog) compileStoredLibraryPolicies(p LibraryPolicies) *libraryfilter
 		} else {
 			one.ShowRules, one.ShowDefault = p.ShowRules, p.ShowDefault
 		}
-		if _, err := c.compileLibraryPolicies(one); err != nil {
+		if _, err := c.compileLibraryPolicies(ctx, one); err != nil {
 			c.log.Warn("catalog: broken library rules; hiding library until repaired", "library", name, "err", err)
 			if movie {
 				p.MovieRules = nil
@@ -537,6 +561,25 @@ func (c *Catalog) compileStoredLibraryPolicies(p LibraryPolicies) *libraryfilter
 			}
 		}
 	}
-	f, _ := c.compileLibraryPolicies(p)
+	f, _ := c.compileLibraryPolicies(ctx, p)
 	return f
+}
+
+// PluginTitleCataloguePolicy exposes the same direct-access policy used when
+// a plugin title is judged after projection.
+func (c *Catalog) PluginTitleCataloguePolicy(v *core.User) libraryfilter.PluginTitlePolicy {
+	now := c.now()
+	cfg := c.config()
+	var viewerID int64
+	if v != nil {
+		viewerID = v.ID
+	}
+	return libraryfilter.PluginTitlePolicy{
+		Rules:              c.viewerFilter(viewerID, true),
+		AllowOwnerIncludes: !c.hasCustomViewerRules(viewerID),
+		DigitalOnly:        cfg.ReleaseMode == config.ModeDigital,
+		AllowUpcoming:      cfg.ShowUpcomingMovies,
+		Now:                now.Unix(),
+		ReleaseCutoff:      homeReleaseCutoff(now),
+	}
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 // TestPlexSectionAllQueryBudget guards the query ceiling of
@@ -365,7 +366,7 @@ FROM seq`,
 		{2, "steady-shows-sec2"},
 	} {
 		if stats := doSectionAll(call.sec, call.label); stats.Queries() > queryCeiling {
-			t.Errorf("%s executed %d SQL statements (want <= %d)", call.label, stats.Queries(), queryCeiling)
+			perfbudget.Exceeded(t, "%s executed %d SQL statements (want <= %d)", call.label, stats.Queries(), queryCeiling)
 		}
 	}
 }

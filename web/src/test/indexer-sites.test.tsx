@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { Indexer } from "../lib/types";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 
 // Load the lazy route before DOM assertions start their timeout.
 beforeAll(async () => {
@@ -82,7 +82,7 @@ describe("Sources › Indexers sites", () => {
     ).toBeVisible();
     expect(within(list).getByText("Torrent site")).toBeVisible();
     // The definition now backs an indexer, so it leaves the unused list.
-    fireEvent.click(screen.getByRole("tab", { name: "Site definitions" }));
+    await openSection("Site definitions", "Indexers");
     const unused = await screen.findByRole("list", { name: "Unused definitions" });
     await waitFor(() => expect(within(unused).queryByText("Example Private")).toBeNull());
     expect(within(unused).getByText("Example Tracker")).toBeInTheDocument();
@@ -201,6 +201,18 @@ describe("Sources › Indexers sites", () => {
     const picker = await openAddSite();
     fireEvent.click(within(picker).getByRole("tab", { name: "From your definitions source" }));
     expect(await within(picker).findByText("Not configured")).toBeVisible();
+  });
+
+  it("points an empty site list at the definitions source setting", async () => {
+    renderApp("/sources/indexers", {}, (f) => {
+      f.sites.state.definitions = [];
+    });
+    const picker = await openAddSite();
+    const installed = within(picker).getByRole("region", { name: "Installed sites" });
+    expect(await within(installed).findByText(/No site list yet/)).toBeVisible();
+    fireEvent.click(within(installed).getByRole("button", { name: "Open site definitions" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add a site" })).toBeNull());
+    expect(await screen.findByText(/Prowlarr's public list works/, {}, WAIT)).toBeInTheDocument();
   });
 
   it("marks sites that are already indexers in the picker", async () => {

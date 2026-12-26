@@ -1,19 +1,12 @@
 import { ReleaseHealthSection } from "../sources/ReleaseHealthSettings";
-import {
-  Badge,
-  Button,
-  EmptyState,
-  Input,
-  PagedTable,
-  Select,
-  toast,
-} from "@braedonsaunders/appkit-ui";
+import { Badge, Button, EmptyState, Input, Select, toast } from "@braedonsaunders/appkit-ui";
 import { Ban, RefreshCw, Undo2 } from "lucide-react";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ConfigSection } from "../../components/ConfigSection";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Drawer } from "../../components/Drawer";
+import { PagedTable } from "../../components/PagedTable";
 import { t, tn } from "../../i18n";
 import { errorMessage } from "../../lib/api";
 import { formatDateTime, relativeTime } from "../../lib/format";
@@ -69,10 +62,10 @@ export function BlocklistTab() {
       aria-label={t("Blocked releases")}
       className="min-w-0 space-y-4 [&_th:nth-child(2)]:w-2/5 lg:[&_th:nth-child(2)]:w-1/2"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Input
           aria-label={t("Search")}
-          className="h-8 min-w-0 max-w-72"
+          className="h-8 min-w-0 flex-1 basis-44 sm:max-w-72"
           type="search"
           value={query}
           onChange={(e) => setQuery(e.currentTarget.value)}
@@ -80,7 +73,7 @@ export function BlocklistTab() {
         />
         <Select
           aria-label={t("Source")}
-          className="h-8 min-w-0 max-w-48"
+          className="h-8 min-w-0 max-w-full sm:max-w-48"
           value={source}
           onChange={(e) => setSource(e.target.value)}
         >
@@ -122,6 +115,7 @@ export function BlocklistTab() {
               {
                 key: "title",
                 header: t("Title"),
+                mobileRole: "primary",
                 sortValue: (e) => e.titleName ?? "",
                 cell: (e) =>
                   e.titleName && e.titleKey !== "0" ? (
@@ -139,9 +133,10 @@ export function BlocklistTab() {
               {
                 key: "release",
                 header: t("Release"),
+                mobileRole: "meta",
                 sortValue: (e) => e.name ?? e.releaseId,
                 cell: (e) => (
-                  <span className="block [contain:inline-size]">
+                  <span className="block md:[contain:inline-size]">
                     <Link
                       to={`?${entryParams(e.releaseId)}`}
                       preventScrollReset
@@ -158,11 +153,13 @@ export function BlocklistTab() {
               {
                 key: "reason",
                 header: t("Reason"),
+                mobileRole: "meta",
                 cell: (e) => <span className="text-sm text-fg-muted">{e.reason || "—"}</span>,
               },
               {
                 key: "source",
                 header: t("Source"),
+                mobileRole: "badge",
                 sortValue: (e) => e.source,
                 cell: (e) =>
                   e.manual ? (
@@ -174,12 +171,14 @@ export function BlocklistTab() {
               {
                 key: "health",
                 header: t("Health"),
+                mobileRole: "meta",
                 cell: (e) =>
                   e.health?.source === "check" ? <ReleaseHealthBadge health={e.health} /> : "—",
               },
               {
                 key: "at",
                 header: t("Blocked"),
+                mobileRole: "meta",
                 sortValue: (e) => e.updatedAt,
                 cell: (e) => (
                   <span className="text-fg-muted" title={formatDateTime(e.updatedAt)}>

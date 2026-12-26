@@ -177,8 +177,7 @@ const (
 
 // CapRole is the capability of a library with a level of the given role
 // ("role:playlist"); CapFacet of one with the given browse facet.
-func CapRole(role string) string   { return "role:" + role }
-func CapFacet(facet string) string { return "facet:" + facet }
+func CapRole(role string) string { return "role:" + role }
 
 // Level roles the row sources draw on.
 const RolePlaylist = "playlist"

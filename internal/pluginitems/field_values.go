@@ -57,8 +57,9 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 	orderByName := strings.EqualFold(strings.TrimSpace(q.Order), "name")
 
 	var (
-		isPeople bool
-		declared []string
+		isPeople     bool
+		declared     []string
+		pickerValues []string
 	)
 	if rec, err := s.GetKindByLibrary(ctx, q.LibraryID); err == nil {
 		for _, fd := range rec.Decl.Fields {
@@ -73,6 +74,8 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 				case "strings":
 					declared = fd.Values
 				}
+			} else {
+				pickerValues = fd.FacetValues
 			}
 			break
 		}
@@ -115,6 +118,7 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 	var where strings.Builder
 	where.WriteString(`library_id = ? AND level = ? AND field = ? AND cnt > 0`)
 	args := []any{int64(q.LibraryID), level, fieldKey}
+	where.WriteString(facetPickerPredicate(valCol, pickerValues, &args))
 	if len(terms) > 0 {
 		appendFoldedWordPrefixCol(&where, &args, foldCol, terms)
 	} else if trimmedQ != "" {
@@ -183,6 +187,18 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 		out = append(out, FacetCount{Value: v, Count: 0})
 	}
 	return FieldValuesPage{Values: out, More: end < len(unpopulated)}, nil
+}
+
+// facetPickerPredicate restricts display buckets before limits and paging.
+// Explicit lookups and Rules use the full underlying value set.
+func facetPickerPredicate(column string, values []string, args *[]any) string {
+	if len(values) == 0 {
+		return ""
+	}
+	for _, value := range values {
+		*args = append(*args, value)
+	}
+	return " AND " + column + " IN (" + store.Placeholders(len(values)) + ")"
 }
 
 func (s *Service) unpopulatedDeclaredValues(ctx context.Context, libraryID core.LibraryID, level, fieldKey string, declared []string, trimmedQ string, terms []string) ([]string, error) {

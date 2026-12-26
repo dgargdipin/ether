@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/logfile"
 	ksvc "github.com/kardianos/service"
 )
 
@@ -96,7 +97,8 @@ func InContainer() bool {
 // arguments and environment, for a process no service manager restarts. On
 // Unix it replaces the current process and only returns on failure; on
 // Windows it starts the new process and returns, and the caller exits. The
-// caller must have stopped serving and released the data directory first.
+// replacement can acquire the data directory after the old process exits
+// or is replaced.
 func RestartProcess() error {
 	exe := startExecutable
 	if exe == "" {
@@ -105,5 +107,6 @@ func RestartProcess() error {
 			return err
 		}
 	}
+	logfile.Flush()
 	return restartProcess(exe, os.Args, os.Environ())
 }

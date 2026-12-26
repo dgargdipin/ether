@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/articleprefix"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reading"
 )
@@ -55,7 +56,10 @@ type Backend interface {
 	Open(context.Context, Connection, string, int) (core.MediaSource, error)
 }
 
-type Handler struct{ Backend Backend }
+type Handler struct {
+	Backend              Backend
+	ArticlePrefixEnabled func() bool
+}
 
 func sign(secret, value string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
@@ -114,7 +118,12 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request, c Connection, pa
 		return
 	}
 	defer src.Close()
-	http.ServeContent(w, r, src.Name(), time.Time{}, io.NewSectionReader(reading.ContextReaderAt(r.Context(), src), 0, src.Size()))
+	content := io.NewSectionReader(reading.ContextReaderAt(r.Context(), src), 0, src.Size())
+	if prefix, ok := src.(core.ProvisionalReaderAt); ok && articleprefix.Allowed(r) &&
+		h.ArticlePrefixEnabled != nil && h.ArticlePrefixEnabled() {
+		w = &prefixResponse{ResponseWriter: w, ctx: r.Context(), content: content, source: prefix}
+	}
+	http.ServeContent(w, r, src.Name(), time.Time{}, content)
 }
 
 func form(r *http.Request) error {

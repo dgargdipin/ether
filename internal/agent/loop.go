@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/collections"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/llm"
 )
@@ -35,7 +36,7 @@ var routeGuidance = map[string]string{
 	"/livetv/look":            "This is Create, the live style builder. Use look_draft WITHOUT prompt to submit your own cumulative look: first submit the brand kit, roles for all 9 roles (ident, upnext, tonight, break, back, offair, welcome, lowerthird, bug), meaningful controls, and scenes: [], then submit the cumulative look adding 1–2 complete, richly layered scenes per call until missingRoles is empty. Never stop or say the style is finished while missingRoles is non-empty. When context draft.sceneId is set, pass sceneId to look_draft and revise only that scene while preserving every other scene and the brand. Preserve the context draft look IDs, channelIds, and unrelated content. Narrate each step in one short sentence before calling. Each call validates the full draft with scene.Decode and cost limits; repair any errors before proceeding. Keep lowerthird and bug as transparent overlays over live video (no full-screen background rect, post: []). Build three-plane depth, considered keyframe motion, safe-area layout and high-contrast typography using the renderer grammar in the tool description. Never invent assets. Finish with a complete 9-role style, never save: the owner chooses Keep this then Save. Never mention tools or JSON.",
 	"/plugins/studio":         "This is Studio, where the owner builds plugins that extend Ether by describing them. Start with studio_project_create using the closest starter. Use content_kind for a new library and list for Home rows and collections. Use the page starter when the owner explicitly asks for a console page. For a request that depends on a real service, use web_search and web_fetch as needed to verify its API, then replace example data and hosts with the requested source. Build a working draft straight away from the closest template instead of asking clarifying questions, keep real data sources (never typed-in sample titles or channels), check that it saves without diagnostics, preview problems or install-check errors, then summarise in two or three plain sentences what it adds and where it will appear, and offer one or two refinements. Talk to the owner in plain words: never mention plugin ids, runtimes, shadow mode, routes or tool names. Installing is the owner's choice through the install approval. Native hosted code reads non-secret settings with ether.settings.get() (a synchronous object); use defaults for missing values. Settings controls require both ether.settings: {\"$ref\": \"settings.schema.json\"} in manifest.json and that file with {\"fields\": [{\"key\": \"maxItems\", \"kind\": \"number\", \"label\": \"$t:max_items\"}]}. Define label text in i18n/en.json, read the value in the actual handler, and validate POST /ether/configure body fields with {status:200,body:{errors:{field:message}}}. Do not claim settings exist unless the referenced schema and consuming code are saved and validated. ether.kv.get(key) returns string or null; put(key,string), delete(key), and list(prefix) are synchronous. JSON-stringify objects before put and parse get results. Never probe guessed globals or private host calls; use the public APIs, and explain any remaining limitation instead of repeating checks. When the open draft was made from a Stremio add-on (template addon), it is the owner's real add-on as native code: read it with studio_project_read, then change it in place. Ether offers exactly the catalogues listed in manifest.json catalogs, so to drop catalogues save one edit to manifest.json with a JSON patch that removes their entries, using the paths in manifestOutline (highest index first); never resend the manifest whole. Reshape results in editCatalog, editMeta, editStreams or editSubtitles; it reaches the add-on only through ether.addon.get, whose link Ether keeps sealed. Never rewrite it from a template or add network permissions for the add-on.",
 	DescribeCollectionRoute:   collectionDraftGuidance,
-	CatalogSearchRoute:        collectionDraftGuidance + " This is a temporary catalogue search, not the collection editor. Return matching titles through the same drafts and previews. Do not offer to save or edit a collection, and do not ask the owner to choose filters. Explain how the results fit their request. Keep the final explanation about the titles and their tone, without discussing drafts, rules or internal steps.",
+	CatalogSearchRoute:        collectionDraftGuidance + " This is a temporary catalogue search, not the collection editor. Return matching titles through the same drafts and previews. Call collection_draft in the first response when the request is clear. If the request is an unrecognised name or cannot be turned into meaningful rules, return no matches. Do not draft a popularity list to fill an empty search. Do not offer to save or edit a collection, and do not ask the owner to choose filters. Explain how the results fit their request. Keep the final explanation about the titles and their tone, without discussing drafts, rules or internal steps.",
 }
 
 // routeTools narrows the catalogue on pages with one job. Studio builds and
@@ -54,8 +55,21 @@ var routeTools = map[string]map[string]bool{
 }
 
 // deadlineNote is the stored, visible reason a turn ran out of time.
-func deadlineNote(limit time.Duration) string {
-	return fmt.Sprintf("I stopped because this took longer than %d minutes. Send a message to continue from here, or ask for something simpler.", int(limit.Round(time.Minute).Minutes()))
+func deadlineNote(took time.Duration) string {
+	return fmt.Sprintf("I stopped because this ran in the background for %d minutes. Send a message to continue from here.", max(1, int(took.Round(time.Minute).Minutes())))
+}
+
+const cutOffNote = "This step was cut off and left out."
+
+// answerLimitNote ends an answer at the owner's limit. What was found and any
+// approval card stay.
+const answerLimitNote = "This answer reached the token limit in Language model settings."
+
+func answerLimitOf(model Model) int {
+	if m, ok := model.(interface{ AnswerLimit() int }); ok {
+		return m.AnswerLimit()
+	}
+	return 0
 }
 
 // Promises of immediate work must be backed by a tool result in this turn.
@@ -69,13 +83,15 @@ var errMissingToolCall = errors.New("model did not complete its promised tool ca
 const missingToolNote = "The model could not finish the requested step. Try again."
 
 type turnOutcome struct {
-	reason string
-	note   string
-	err    error
-	parts  []part
+	reason         string
+	workLimitSteps int
+	note           string
+	err            error
+	parts          []part
+	took           time.Duration
 }
 
-// loop runs the bounded tool-calling loop for one turn.
+// loop runs the tool-calling loop for one turn.
 func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID, ownerPrompt string, tc TurnContext, extra []llm.StreamMessage, emit func(Chunk) error) (outcome turnOutcome) {
 	started := time.Now()
 	iterations := 0
@@ -87,7 +103,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	persistProgress := func() error {
 		return s.saveTurnParts(ctx, turnID, append(parts, part{"type": "step-start", "turnStatus": "pending"}))
 	}
-	tokensUsed := 0
+	tokensUsed, previousInput := 0, 0
 	textSeq := 0
 
 	p.Route = tc.Route
@@ -123,7 +139,18 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	for len(stored) > 0 && stored[0].Role != "user" {
 		stored = stored[1:]
 	}
-	messages := historyToModel(stored)
+	book := &resultBook{off: s.headlessDescribe || tc.Route == DescribeCollectionRoute || tc.Route == CatalogSearchRoute}
+	limits := modelRoom(ctx, s.model)
+	if limits.context > 0 {
+		// A quarter of a small model's room, at four bytes a token.
+		book.part = min(maxToolOutputBytes, max(smallestPart, limits.context))
+	}
+	if !book.off {
+		read := book.tool()
+		defs = append(defs, llm.ToolDef{Name: read.Name, Description: read.Description, InputSchema: read.InputSchema})
+		byName[read.Name] = read
+	}
+	messages := historyToModel(stored, book)
 	if tc.Route == DescribeCollectionRoute || tc.Route == CatalogSearchRoute {
 		var requests []string
 		for _, message := range messages {
@@ -173,16 +200,16 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		}
 	}
 
-	maxSteps, budget := s.maxSteps, s.budget
-	if tc.Route == "/plugins/studio" {
-		// Building a plugin reads, writes and re-checks source: give Studio
-		// turns room to finish instead of stopping mid-draft.
-		maxSteps, budget = max(maxSteps, 32), max(budget, 600_000)
-	} else if tc.Route == "/livetv/look" || tc.Route == "/livetv/channel-builder" {
-		// Building all 9 On Air playout roles in cumulative stages plus
-		// catalogue lookups and channel proposals exceeds the 12-step default.
-		maxSteps, budget = max(maxSteps, 28), max(budget, 500_000)
+	question := max(0, len(messages)-1)
+	for question > 0 && messages[question].Role != "user" {
+		question--
 	}
+	request := llm.ToolRequest{System: system, Tools: defs, Temperature: 0.3}
+	tooLong := 0
+	// written is what all steps of this answer wrote, for the owner's limit.
+	written, answerLimit := 0, answerLimitOf(s.model)
+	var guard circleGuard
+	circling := false
 	missingCalls := 0
 	toolChoice := ""
 	pendingRepairs := map[string]int{}
@@ -201,9 +228,17 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	}
 	incompleteLookTool := ""
 	issuedApproval := false
-	for step := 0; step < maxSteps; step++ {
+	for step := 0; s.maxSteps <= 0 || step < s.maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			return turnOutcome{err: err}
+		}
+		if time.Since(started) >= longestTurn {
+			return turnOutcome{reason: "stop", note: stillThere}
+		}
+		if answerLimit > 0 {
+			if request.AnswerLeft = answerLimit - written; request.AnswerLeft < config.MinAnswerTokens {
+				return turnOutcome{reason: "stop", note: answerLimitNote}
+			}
 		}
 		if err := emit(chunkStartStep()); err != nil {
 			return turnOutcome{err: err}
@@ -215,9 +250,11 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		iterations++
 		modelStarted := time.Now()
 		streamCtx, stopStream := context.WithCancel(ctx)
-		ch, err := s.model.StreamTools(streamCtx, llm.ToolRequest{
-			System: system, Messages: messages, Tools: defs, Temperature: 0.3, ToolChoice: toolChoice,
-		})
+		request.Messages, request.ToolChoice = messages, toolChoice
+		book.fit(&request, &question, limits)
+		messages = request.Messages
+		estimate := llm.EstimateTokens(request)
+		ch, err := s.model.StreamTools(streamCtx, request)
 		if err != nil {
 			stopStream()
 			s.log.Debug("agent model step timings", "route", tc.Route, "step", step+1, "duration", time.Since(modelStarted), "tool_calls", 0)
@@ -226,7 +263,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		}
 		var text strings.Builder
 		textID := ""
-		stepInput, stepOutput := 0, 0
+		stepInput, stepCachedInput, stepOutput := 0, 0, 0
 		var calls []llm.ToolCall
 		var streamErr error
 		for ev := range ch {
@@ -247,6 +284,8 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 				_ = emit(chunkToolInputStart(ev.ToolCallID, ev.ToolName))
 			case llm.EventToolCallDelta:
 				_ = emit(chunkToolInputDelta(ev.ToolCallID, ev.InputDelta))
+			case llm.EventToolCallDropped:
+				_ = emit(chunkToolOutputError(ev.ToolCallID, cutOffNote))
 			case llm.EventToolCall:
 				calls = append(calls, llm.ToolCall{ID: ev.ToolCallID, Name: ev.ToolName, Input: ev.Input, Signature: ev.Signature})
 				var in any
@@ -258,6 +297,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			case llm.EventUsage:
 				if ev.InputTokens > 0 {
 					stepInput = ev.InputTokens
+					stepCachedInput = ev.CachedInputTokens
 				}
 				if ev.OutputTokens > 0 {
 					stepOutput = ev.OutputTokens
@@ -288,22 +328,62 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			}
 			stepOutput = (outputBytes + 3) / 4
 		}
-		tokensUsed += stepInput + stepOutput
-		budgetExhausted := tokensUsed >= budget
+		limits.learn(estimate, stepInput)
+		if stepInput > 0 {
+			inputAdded := max(0, stepInput-previousInput)
+			if stepCachedInput > 0 {
+				// Uncached work includes any new input that missed the cache.
+				// Charge the larger amount so that overlap is counted once.
+				inputAdded = max(inputAdded, stepInput-stepCachedInput)
+			}
+			tokensUsed += inputAdded
+			previousInput = stepInput
+		}
+		tokensUsed += stepOutput
+		written += stepOutput
+		budgetExhausted := s.budget > 0 && tokensUsed >= s.budget
 		if text.Len() > 0 || (streamErr == nil && len(calls) > 0) {
 			parts = append(parts, part{"type": "step-start"})
 		}
 		if text.Len() > 0 {
 			parts = append(parts, part{"type": "text", "text": text.String()})
 		}
+		if errors.Is(streamErr, llm.ErrQuestionTooLong) && text.Len() == 0 && len(calls) == 0 && tooLong < maxTooLong {
+			// The service knows better how much fits. Try again with less.
+			tooLong++
+			limits.tooLong(ctx, s.model, estimate)
+			_ = emit(chunkFinishStep())
+			continue
+		}
+		if streamErr != nil {
+			// They were shown as begun and will not run.
+			for _, call := range calls {
+				_ = emit(chunkToolOutputError(call.ID, cutOffNote))
+			}
+		}
+		if errors.Is(streamErr, llm.ErrAnswerLimit) {
+			_ = emit(chunkFinishStep())
+			return turnOutcome{reason: "stop", note: answerLimitNote}
+		}
 		if streamErr != nil {
 			_ = emit(chunkFinishStep())
 			return turnOutcome{err: streamErr}
 		}
+		tooLong = 0
+		if circling {
+			for _, call := range calls {
+				_ = emit(chunkToolOutputError(call.ID, circleNote))
+			}
+			_ = emit(chunkFinishStep())
+			if text.Len() == 0 {
+				return turnOutcome{reason: "stop", note: circleNote}
+			}
+			return turnOutcome{reason: "stop"}
+		}
 		if len(calls) == 0 {
 			_ = emit(chunkFinishStep())
 			if len(defs) > 0 && (toolChoice != "" || len(pendingRepairs) > 0 || len(incompleteLookRoles) > 0 || (!issuedApproval && announcesAction(text.String()))) {
-				if missingCalls >= 2 || step+1 >= maxSteps || budgetExhausted {
+				if missingCalls >= 2 || step+1 == s.maxSteps || budgetExhausted {
 					return turnOutcome{err: errMissingToolCall}
 				}
 				if err := persistProgress(); err != nil {
@@ -330,7 +410,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		toolChoice = ""
 		assistantMsg := llm.StreamMessage{Role: "assistant", Content: text.String(), ToolCalls: calls}
 		messages = append(messages, assistantMsg)
-		var results []llm.ToolResult
+		var results, whole []llm.ToolResult
 		// Describe tools are read-only and independent within a model batch.
 		// Bound concurrency and replay transcript outputs in model order.
 		type execution struct {
@@ -432,6 +512,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 					pendingRepairs[call.Name]++
 				}
 			} else {
+				missingCalls = 0
 				if retry {
 					pendingRepairs[call.Name]--
 					if pendingRepairs[call.Name] == 0 {
@@ -457,7 +538,8 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 					}
 				}
 			}
-			results = append(results, res)
+			whole = append(whole, res)
+			results = append(results, book.show(res))
 			if err := persistProgress(); err != nil {
 				_ = emit(chunkFinishStep())
 				return turnOutcome{err: err}
@@ -480,7 +562,19 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			if s.headlessDescribe {
 				return turnOutcome{reason: "tool-calls"}
 			}
-			return turnOutcome{reason: "other", note: "I stopped because this turn used its token budget. Ask me to continue, or narrow the request."}
+			return turnOutcome{reason: "other", workLimitSteps: iterations}
+		}
+		var pause time.Duration
+		if pause, circling = guard.step(calls, whole, time.Now()); circling {
+			s.log.Info("agent turn goes in circles; asking for the answer", "route", tc.Route, "rounds", iterations)
+			messages = append(messages, llm.StreamMessage{Role: "user", Content: circleMessage})
+			toolChoice = llm.ToolChoiceNone
+		} else if pause > 0 {
+			select {
+			case <-time.After(pause):
+			case <-ctx.Done():
+				return turnOutcome{err: ctx.Err()}
+			}
 		}
 	}
 	if len(pendingRepairs) > 0 || len(incompleteLookRoles) > 0 {
@@ -490,8 +584,8 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		return turnOutcome{reason: "tool-calls"}
 	}
 	return turnOutcome{
-		reason: "tool-calls",
-		note:   fmt.Sprintf("I stopped after %d steps without finishing. Ask me to continue and I will pick up from here.", maxSteps),
+		reason:         "tool-calls",
+		workLimitSteps: iterations,
 	}
 }
 
@@ -599,14 +693,10 @@ func (s *Service) executeTool(ctx context.Context, p tools.Principal, threadID, 
 		})
 		status = "proposal"
 		if aerr == nil {
-			detailParts := []any{}
-			for _, d := range prop.Details {
-				detailParts = append(detailParts, map[string]any{"label": d.Label, "value": d.Value})
-			}
 			toolPart["__extraPart"] = part{
 				"type": "approval-request", "approvalId": appr.ID,
 				"categoryLabel": prop.Category, "description": prop.Description,
-				"details": detailParts, "status": "pending",
+				"details": json.RawMessage(details), "status": "pending",
 			}
 			output["status"] = "pending_approval"
 			output["approvalId"] = appr.ID
@@ -725,7 +815,8 @@ func (s *Service) DecideApproval(ctx context.Context, p tools.Principal, id, dec
 }
 
 func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Approval) error {
-	tool, ok := s.catalogue.Lookup(ctx, p, appr.ToolName)
+	replayCtx := tools.WithApprovalReplay(ctx)
+	tool, ok := s.catalogue.Lookup(replayCtx, p, appr.ToolName)
 	if !ok {
 		return tools.Userf("The tool for this change is no longer available.")
 	}
@@ -742,7 +833,7 @@ func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Ap
 		return tools.Userf("The stored change no longer validates: %v", err)
 	}
 	start := time.Now()
-	result, err := tool.Execute(tools.WithApprovalReplay(ctx), p, input)
+	result, err := tool.Execute(replayCtx, p, input)
 	if err != nil {
 		_ = s.store.Audit(ctx, appr.ThreadID, appr.ToolName, principalLabel(p), "error", tools.SafeMessage(err), time.Since(start))
 		return err
@@ -775,6 +866,7 @@ func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Ap
 	applied, err := result.Proposal.Apply(ctx)
 	if err == nil {
 		appr.Result = applied.Data
+		appr.ConsoleInviteURL = applied.ConsoleInviteURL
 		appr.Undo = applied.Undo
 		if len(appr.Undo) > 0 {
 			appr.Result["canUndo"] = true

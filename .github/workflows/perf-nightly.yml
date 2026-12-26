@@ -3,7 +3,7 @@ name: Nightly full-mirror performance gate
 # The per-push gate (ci.yml, performance) compares a 54k and a 540k row
 # library. This one compares a full TMDB mirror (1.28M titles with long-tail
 # detail rows, 1.69M catalogue rows) against a tenth of it. It takes too long
-# for every push, so it runs nightly on main and on demand
+# for every push, so it measures beta nightly and can also run on demand
 # (docs/performance.md).
 on:
   schedule:
@@ -13,10 +13,10 @@ on:
       ref:
         description: Branch, tag or commit to measure
         required: false
-        default: main
+        default: beta
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.ref || 'main' }}
+  group: ${{ github.workflow }}-${{ inputs.ref || 'beta' }}
   cancel-in-progress: false
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref || 'main' }}
+          ref: ${{ inputs.ref || 'beta' }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -41,6 +41,9 @@ jobs:
           CGO_ENABLED: "0"
           ETHER_PERF_GATE: xlarge
           ETHER_PERF_GATE_REPORT: ${{ runner.temp }}/perf-gate-xlarge.md
+          # Goroutine stacks name every ancestor, so the gate traces work a
+          # request started to that request even after its starter exits.
+          GODEBUG: tracebackancestors=16
         run: go test ./internal/app -run '^TestPerformanceGate$' -count=1 -timeout 290m -v
       - name: Publish the gate report
         if: always()
@@ -73,7 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref || 'main' }}
+          ref: ${{ inputs.ref || 'beta' }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -85,6 +88,9 @@ jobs:
           ETHER_PERF_GATE: xlarge
           ETHER_PERF_GATE_PG: postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable
           ETHER_PERF_GATE_REPORT: ${{ runner.temp }}/perf-gate-xlarge-postgres.md
+          # Goroutine stacks name every ancestor, so the gate traces work a
+          # request started to that request even after its starter exits.
+          GODEBUG: tracebackancestors=16
         run: go test ./internal/app -run '^TestPerformanceGate$' -count=1 -timeout 330m -v
       - name: Publish the gate report
         if: always()

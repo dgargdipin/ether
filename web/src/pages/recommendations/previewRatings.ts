@@ -1,3 +1,4 @@
+import { isLiveRowKind } from "../../lib/recommendations";
 import { canonicalRating, RATING_LEVELS } from "../../lib/contentRatings";
 import type { PreviewRow } from "../../lib/pages";
 
@@ -7,7 +8,7 @@ export function checkLivePreview(row: PreviewRow, rating: string | undefined): P
   const level = (value: string) =>
     RATING_LEVELS.findIndex(({ value: standard }) => standard === canonicalRating(value));
   const maximum = level(rating);
-  const liveRow = row.kind === "live" || row.kind === "live-now";
+  const liveRow = isLiveRowKind(row.kind);
   const items = row.items.filter((item) => {
     if (!liveRow && String(item.type) !== "live") return true;
     const rated = level(item.contentRating ?? "");

@@ -197,7 +197,15 @@ func TestRetryWorkingProviderAfterSave(t *testing.T) {
 	title := core.Title{Key: core.MovieKey(42), Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt0000042", TMDB: 42}}
 	s.Queue(title)
 	waitRatingsIdle(t, s, title.Key)
-	if _, err = db.ExecContext(ctx, `CREATE TRIGGER reject_ratings_save BEFORE UPDATE ON ratings_settings BEGIN SELECT RAISE(ABORT, 'test write failure'); END`); err != nil {
+	reject := `CREATE TRIGGER reject_ratings_save BEFORE UPDATE ON ratings_settings BEGIN SELECT RAISE(ABORT, 'test write failure'); END`
+	allow := `DROP TRIGGER reject_ratings_save`
+	if store.DialectOf(db) == store.Postgres {
+		// Keep the saved settings readable while rejecting the next upsert.
+		// NOT VALID applies the check only to new writes.
+		reject = `ALTER TABLE ratings_settings ADD CONSTRAINT reject_ratings_save CHECK (FALSE) NOT VALID`
+		allow = `ALTER TABLE ratings_settings DROP CONSTRAINT reject_ratings_save`
+	}
+	if _, err = db.ExecContext(ctx, reject); err != nil {
 		t.Fatal(err)
 	}
 	cfg.Provider = "mdblist"
@@ -210,7 +218,7 @@ func TestRetryWorkingProviderAfterSave(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatal("failed database write cleared backoff")
 	}
-	if _, err = db.ExecContext(ctx, `DROP TRIGGER reject_ratings_save`); err != nil {
+	if _, err = db.ExecContext(ctx, allow); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.SaveSettings(ctx, cfg); err != nil {

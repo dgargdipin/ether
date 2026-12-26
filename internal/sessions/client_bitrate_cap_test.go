@@ -457,7 +457,7 @@ func TestVelaUHDCopyOpeningWithMissingOrFastLinkEvidence(t *testing.T) {
 		name string
 		kbps int
 		copy bool
-	}{{"unmeasured", 0, false}, {"fast", 120_000, true}} {
+	}{{"unmeasured", 0, true}, {"fast", 120_000, true}, {"slow", 30_000, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, encoder := capBrokerWithMedia(t, capUHD, 0, false)
 			b.deps.Playback = measuredClientPlayback{b.deps.Playback.(*sourceTrackPlayback), tc.kbps}

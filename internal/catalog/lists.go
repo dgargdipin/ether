@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -28,8 +29,7 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 	if browsable {
 		return c.upsertMany(ctx, titles, upsertOpts{browsable: true, preserveDetailed: preserveDetailed})
 	}
-	// Retain each title's threshold. Keep a single transaction in HA to
-	// avoid extra network round trips per tile.
+	// Retain each title's threshold.
 	if len(titles) == 0 {
 		return nil
 	}
@@ -38,31 +38,34 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 	titles = append([]core.Title(nil), titles...)
 	sort.SliceStable(titles, func(i, j int) bool { return titles[i].Key < titles[j].Key })
 	postgres := store.DialectOf(c.db) == store.Postgres
-	write := func(start, end int) (time.Duration, error) {
+	write := func(ctx context.Context, start, end int) error {
 		now := c.now().Unix()
 		items := make([]upsertItem, end-start)
 		for i, t := range titles[start:end] {
 			items[i] = upsertItem{t: t, o: upsertOpts{browsable: c.meetsThreshold(t), preserveDetailed: preserveDetailed, postgres: postgres}}
 		}
-		var budget time.Duration
-		if !postgres && len(items) > 1 {
-			budget = catalogWriteChunkBudget
-		}
-		held, err := c.runWriteChunk(ctx, budget, func(ctx context.Context, tx *sql.Tx) error {
+		var aliases []sourceAliasWrite
+		var aliasLocks sourceAliasLocks
+		packedKeys := packedWriteKeys(titles[start:end])
+		err := c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if postgres {
+				if err := lockUpsertShows(ctx, tx, items, aliasLocks); err != nil {
+					return err
+				}
+			}
 			for _, item := range items {
 				if err := upsertOne(ctx, tx, item.t, item.o, now); err != nil {
 					return err
 				}
 			}
-			return nil
+			var err error
+			aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys, &aliasLocks)
+			return err
 		})
 		if err == nil {
 			c.writeGen.Add(1)
+			c.publishSourceAliases(ctx, aliases, titles[start:end])
 		}
-		return held, err
-	}
-	if postgres {
-		_, err := write(0, len(titles))
 		return err
 	}
 	return c.writeSummaryChunks(ctx, len(titles), write)
@@ -79,66 +82,39 @@ func limitTitles(items []core.Title, limit int) []core.Title {
 }
 
 // reloadSummaries retains the source order and fallback used by the old
-// per-title reads, while hydrating all saved summaries in bounded batches.
+// per-title reads, while hydrating all saved summaries by key set.
 // It deliberately does not apply browse visibility: Collection may include
 // future members, and its caller applies its own policy.
 func (c *Catalog) reloadSummaries(ctx context.Context, titles []core.Title) []core.Title {
 	if len(titles) == 0 {
 		return titles
 	}
-	_, gen := c.snapshotTimeAndGeneration(ctx)
-	minute := c.minuteBucket()
-	byKey := make(map[core.RatingKey]core.Title, len(titles))
-	missing := make([]core.RatingKey, 0, len(titles))
-	seen := make(map[core.RatingKey]bool, len(titles))
-	for _, t := range titles {
-		if seen[t.Key] {
-			continue
-		}
-		seen[t.Key] = true
-		if cached, ok := c.snapshotTitle(ctx, t.Key, gen, minute); ok {
-			byKey[t.Key] = cached
-			continue
-		}
-		missing = append(missing, t.Key)
+	keys := make([]core.RatingKey, 0, len(titles))
+	for _, title := range titles {
+		keys = append(keys, title.Key)
 	}
-	if len(missing) > 0 {
-		const batch = 200
-		var hydrated []core.Title
-		for chunk := range store.Chunks(missing, batch) {
-			args := make([]any, len(chunk))
-			for i, key := range chunk {
-				args[i] = int64(key)
-			}
-			ph, bound := c.hydrationKeys(args)
-			rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+titleCols+` FROM catalog_titles WHERE key IN (`+ph+`)`, bound...)
-			if err != nil {
-				return c.reloadSummariesIndividually(ctx, titles)
-			}
-			var found []core.Title
-			for rows.Next() {
-				st, err := scanTitle(rows)
-				if err != nil {
-					rows.Close()
-					return c.reloadSummariesIndividually(ctx, titles)
-				}
-				found = append(found, st.t)
-			}
-			err = rows.Err()
+	filter, args := c.keyMembership("key", false, keys)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT "+titleCols+" FROM catalog_titles WHERE "+filter, args...)
+	if err != nil {
+		return c.reloadSummariesIndividually(ctx, titles)
+	}
+	var found []core.Title
+	for rows.Next() {
+		st, err := scanTitle(rows)
+		if err != nil {
 			rows.Close()
-			if err != nil || c.hydrateSlice(ctx, found) != nil {
-				return c.reloadSummariesIndividually(ctx, titles)
-			}
-			for _, t := range found {
-				byKey[t.Key] = t
-				hydrated = append(hydrated, t)
-			}
+			return c.reloadSummariesIndividually(ctx, titles)
 		}
-		if len(hydrated) > 0 {
-			if deferred, _ := ctx.Value(deferAiredCountsKey{}).(bool); !deferred {
-				c.rememberTitleSnapshots(ctx, gen, minute, hydrated)
-			}
-		}
+		found = append(found, st.t)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || c.hydrateSlice(ctx, found) != nil {
+		return c.reloadSummariesIndividually(ctx, titles)
+	}
+	byKey := make(map[core.RatingKey]core.Title, len(found))
+	for _, title := range found {
+		byKey[title.Key] = title
 	}
 	out := make([]core.Title, 0, len(titles))
 	for _, t := range titles {
@@ -152,6 +128,9 @@ func (c *Catalog) reloadSummaries(ctx context.Context, titles []core.Title) []co
 }
 
 func (c *Catalog) reloadSummariesIndividually(ctx context.Context, titles []core.Title) []core.Title {
+	if core.ExplicitSearch(ctx) || ctx.Err() != nil {
+		return titles
+	}
 	out := make([]core.Title, 0, len(titles))
 	for _, t := range titles {
 		if st, err := c.loadByKey(ctx, t.Key); err == nil {
@@ -243,9 +222,10 @@ func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core
 	}
 	coldCtx := ctx
 	if core.ColdSearch(ctx) && c.TMDBConfigured() {
-		// Share the allowance across provider search, an exact release
-		// check and any retry for a trailing year.
-		coldCtx = WithReadWaitBudget(core.WithoutLocalResponse(ctx), 75*time.Millisecond)
+		// A cold search with nothing local to show waits for the provider's
+		// answer: its search, an exact release check and any retry for a
+		// trailing year. Each provider request keeps its own allowance.
+		coldCtx = withAwaitedProvider(core.WithoutLocalResponse(ctx))
 	} else if core.ExplicitSearch(ctx) && !c.TMDBConfigured() {
 		// A query with a trailing year can take two passes. Both share
 		// the same provider allowance.
@@ -287,6 +267,11 @@ func searchTitleYear(query string) (string, int) {
 }
 
 func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, types []core.MediaType, limit, year int, unfiltered, skipTMDB bool) ([]core.Title, error) {
+	scope, localLibrary := localSearchScope(ctx)
+	mcpSummary := ctx.Value(mcpTitleSearchKey{}) == true
+	// Stored local files use the library's browse predicate before the
+	// result cut. Streamed release checks would discard them before then.
+	skipRelease := unfiltered || localLibrary
 	providerCtx := ctx
 	if core.ColdSearch(ctx) && c.TMDBConfigured() {
 		providerCtx = coldCtx
@@ -322,13 +307,27 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		windowFacts |= core.FactKeywords
 	}
 	sq := parseSearchQuery(query)
+	matchName := TitleNameMatcher(query)
 	tmdbLookupStarted := false
+	awaitedTMDB := false
+	externalID, personID := false, false
+	rankedRoots := false
 	finish := func(items []core.Title) ([]core.Title, error) {
 		defer core.MeasureSearch(ctx, "catalog_finish")()
 		doneVisibility := core.MeasureSearch(ctx, "catalog_policy")
-		if !unfiltered {
-			if !tmdbLookupStarted {
-				c.checkExactSearchMovieHomeRelease(providerCtx, sq, items)
+		if localLibrary {
+			var err error
+			items, err = c.filterLocalSearchTitles(ctx, scope, items)
+			if err != nil {
+				return nil, err
+			}
+		} else if !unfiltered {
+			if !externalID && (awaitedTMDB || !tmdbLookupStarted) {
+				checkCtx := providerCtx
+				if awaitedTMDB {
+					checkCtx = withAwaitedProvider(core.WithoutLocalResponse(ctx))
+				}
+				c.checkExactSearchMovieHomeRelease(checkCtx, sq, items)
 			}
 			var remote []core.Title
 			for _, item := range items {
@@ -365,8 +364,25 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				items = matching
 			}
 		}
-		applySearchAffinity(ctx, items)
+		if !personID {
+			if !rankedRoots {
+				applySearchAffinity(ctx, items)
+			}
+		} else if PersonSearchCandidatesRequested(ctx) {
+			limit = min(limit, PersonSearchCandidateLimit)
+		} else {
+			limit = min(limit, PersonSearchLimit)
+		}
+		named := core.ExplicitSearch(ctx) && !externalID
+		if named && !localLibrary {
+			if err := c.markOutsideTitles(ctx, items, localKeys); err != nil {
+				return nil, err
+			}
+		}
 		sortTitlesForSearch(items)
+		if named {
+			RankTitleNames(query, items)
+		}
 		items = limitTitles(items, limit)
 		if (deferredLocal || hydrateLocalLate) && cand != nil {
 			// The caller's candidate window: library rows stay partial,
@@ -374,7 +390,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			if err := c.finishCandidates(ctx, cand, items, partial, windowFacts, deferEpisodes); err != nil {
 				return nil, err
 			}
-		} else if deferredLocal || hydrateLocalLate {
+		} else if (deferredLocal || hydrateLocalLate) && !mcpSummary {
 			// The page's library titles in full, read once in a batch and
 			// cached as Get caches them, so the frontend's own reads of
 			// these titles (visibility, playability, a show's seasons) hit
@@ -395,6 +411,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 					if full, ok := loaded[t.Key]; ok && localKeys[t.Key] {
 						full.SearchScore = t.SearchScore
 						full.SearchExactName = t.SearchExactName
+						full.SearchOutside = t.SearchOutside
 						items[i] = full
 					}
 				}
@@ -408,6 +425,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 						full := st.t
 						full.SearchScore = t.SearchScore
 						full.SearchExactName = t.SearchExactName
+						full.SearchOutside = t.SearchOutside
 						items[i] = full
 					}
 				}
@@ -429,6 +447,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				if full, ok := byRemote[t.Key]; ok {
 					full.SearchScore = t.SearchScore
 					full.SearchExactName = t.SearchExactName
+					full.SearchOutside = t.SearchOutside
 					items[i] = full
 				}
 			}
@@ -438,7 +457,8 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		var stored []core.Title
 		var at []int
 		for i, t := range items {
-			if t.Type != core.TypeMovie && localKeys[t.Key] {
+			if t.Type != core.TypeMovie && localKeys[t.Key] &&
+				(t.Type != core.TypeShow || (!mcpSummary && !core.SearchSummaryFacts(ctx))) {
 				stored = append(stored, t)
 				at = append(at, i)
 			}
@@ -456,10 +476,14 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		// tail hit whose poster is unknown is looked up under posterWait;
 		// one that misses it shows Ether's generated poster this time.
 		wait := posterWait
-		if core.LocalResponse(ctx) || noReadWait(ctx) {
+		if externalID || core.LocalResponse(ctx) || noReadWait(ctx) {
 			wait = 0
 		}
-		c.FillPosters(ctx, items, func(t *core.Title) bool { return !localKeys[t.Key] && c.tailPosterUnknown(ctx, t) }, wait)
+		posterCtx := ctx
+		if core.ExplicitSearch(ctx) {
+			posterCtx = core.WithSearchLocalOnly(ctx)
+		}
+		c.FillPosters(posterCtx, items, func(t *core.Title) bool { return !localKeys[t.Key] && c.tailPosterUnknown(ctx, t) }, wait)
 		return items, nil
 	}
 	wantMovie, wantTV, wantSeason, wantEpisode := true, true, false, false
@@ -482,13 +506,13 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	var out []core.Title
 	add := func(ts []core.Title) {
 		for _, t := range ts {
-			if t.Adult || (!unfiltered && !t.IsReleased(c.now())) || t.Key == 0 || seen[t.Key] {
+			if t.Adult || (!skipRelease && !t.IsReleased(c.now()) && !c.upcomingMovie(&t)) || t.Key == 0 || seen[t.Key] {
 				continue
 			}
 			seen[t.Key] = true
 			if t.SearchScore == 0 {
 				t.SearchScore = scoreSearchText(sq, &t)
-				if t.Type == core.TypeSeason || t.Type == core.TypeEpisode {
+				if (t.Type == core.TypeSeason || t.Type == core.TypeEpisode) && matchName(t) == UnmatchedTitleName {
 					t.SearchScore *= searchChildDiscount
 				}
 			}
@@ -505,10 +529,16 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		return filtered
 	}
 	if core.ExplicitSearch(ctx) {
-		if id := parseSearchTitleID(query); id.valid() {
+		if id := parseSearchTitleID(query); id.valid() || id.rejectedLink {
+			externalID, personID = id.external(), id.person()
 			items, err := c.searchByTitleID(ctx, id, wantMovie, wantTV)
 			if err != nil {
 				return nil, err
+			}
+			if personID && cand != nil {
+				if err := c.hydrateFacts(ctx, items, cand.Facts|c.viewerPolicyFacts(ctx)); err != nil {
+					return nil, err
+				}
 			}
 			for i := range items {
 				items[i].SearchScore = 1
@@ -521,29 +551,260 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	// in-memory title index (search_titles.go); seasons and episodes, and
 	// every type until the index's first build, from the literal match.
 	var localErr error
-	ix := c.searchIndex(ctx, !noReadWait(ctx))
-	if ix == nil && c.searchIndexBuilding() {
-		// Just after startup the index is still being built: the literal
-		// match answers without franchises, aliases or spelling, so a
-		// client that can ask again (core.WithSearchPending) does.
-		core.SearchPendingFrom(ctx).Mark()
+	searchScope, scoped := searchLibraryScope(ctx)
+	leadingOnly := scoped && scopedLeadingOnly(query)
+	var ix *titleIndex
+	coldToolSearch := mcpSummary && c.searchIx.ix.Load() == nil
+	picker := (ctx.Value(titlePickerKey{}) != nil || coldToolSearch) && !scoped && !localLibrary && !core.ScopedSearch(ctx) &&
+		!wantSeason && !wantEpisode && (wantMovie || wantTV) && !joinedTitleSeparator.MatchString(query)
+	if picker {
+		ready, err := c.StoredSearchReady(ctx)
+		if err != nil {
+			return nil, err
+		}
+		picker = ready
+	}
+	if picker {
+		waitSearchLoads(ctx, nil, c.startTailLoad())
+	} else if !leadingOnly {
+		ix = c.searchIndexes(ctx, wantMovie || wantTV)
+		if ix == nil && c.searchIndexBuilding() {
+			// Just after startup the index is still being built: the literal
+			// match answers without franchises, aliases or spelling, so a
+			// client that can ask again (core.WithSearchPending) does.
+			core.SearchPendingFrom(ctx).Mark()
+		}
+	}
+	// Resolve a joined title query before fuzzy child and provider searches.
+	if core.ExplicitSearch(ctx) && (wantMovie || wantTV) && year == 0 {
+		keys, scores, tail, groups := c.joinedRootTitles(ctx, query, wantMovie, wantTV, ix != nil, skipRelease, unfiltered, min(max(limit, 4), 20))
+		if len(groups) > 0 {
+			local, err := c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := c.hydrateFacts(ctx, local, windowFacts); err != nil {
+				return nil, err
+			}
+			if scoped && !localLibrary {
+				local, err = c.filterJoinedTitleScope(ctx, searchScope, local)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if scoped {
+				// Provider-only summaries cannot prove stored membership.
+				tail = nil
+			}
+			for i := range local {
+				local[i].SearchScore = scores[local[i].Key]
+				localKeys[local[i].Key] = true
+				partial[local[i].Key] = true
+			}
+			for _, t := range tail {
+				remoteKeys[t.Key] = true
+			}
+			add(local)
+			add(tail)
+			hydrateLocalLate = true
+			// The indexes already answered this search. Skip the exact
+			// release lookup for the unsplit phrase.
+			tmdbLookupStarted = true
+			// Check policy before cutting the list, so several films of the
+			// same name cannot crowd out a different requested title.
+			pageLimit := limit
+			limit = len(out)
+			joined, err := finish(out)
+			limit = pageLimit
+			if err != nil {
+				return nil, err
+			}
+			if hasEveryJoinedTitle(joined, groups) {
+				return rankJoinedTitles(joined, groups, pageLimit, strings.Join(sq.words, " ")), nil
+			}
+			out = nil
+			clear(seen)
+			clear(partial)
+			clear(localKeys)
+			clear(remoteKeys)
+			tmdbLookupStarted = false
+		}
+	}
+	// Start the explicit provider read while local rows and policy facts
+	// are loaded. An exact local answer can leave the same lookup running.
+	type discoveryResult struct {
+		items   []core.Title
+		started bool
+	}
+	var discovery <-chan discoveryResult
+	tmdbConfigured := c.TMDBConfigured()
+	explicitTMDB := tmdbConfigured && boundedExplicitTMDB(ctx)
+	tmdbReady := tmdbConfigured && !skipTMDB
+	if (wantMovie || wantTV) && !core.IsShortSearch(query) && explicitTMDB && tmdbReady && !core.SearchLocalOnly(ctx) {
+		ch := make(chan discoveryResult, 1)
+		discovery = ch
+		language := c.config().Language
+		key := fmt.Sprintf("explicit-title:%t%t:%s:%q", wantMovie, wantTV, language, strings.ToLower(query))
+		go func() {
+			// Without a confident local answer the response waits for
+			// this lookup below, so it runs to TMDB's own answer.
+			items, started := c.awaitExplicitTMDBSearch(ctx, key, func(work context.Context) ([]core.Title, error) {
+				return c.fetchTitleSearch(work, query, wantMovie, wantTV, limit, 1)
+			})
+			ch <- discoveryResult{items, started}
+		}()
 	}
 	deferredLocal = year == 0 && !wantSeason && !wantEpisode && (unfiltered || (c.visibilityFor(ctx).Passive() && c.config().ReleaseMode != config.ModeDigital))
+	if scoped {
+		var supplemental []core.RatingKey
+		var scores map[core.RatingKey]float64
+		var exact map[core.RatingKey]string
+		if ix != nil && (wantMovie || wantTV) {
+			supplemental, scores, exact = c.searchKeys(sq, wantMovie, wantTV, searchMaxCandidates, true)
+		}
+		for _, target := range []struct {
+			kind core.MediaType
+			want bool
+		}{
+			{core.TypeMovie, wantMovie}, {core.TypeShow, wantTV},
+			{core.TypeSeason, wantSeason}, {core.TypeEpisode, wantEpisode},
+		} {
+			if !target.want {
+				continue
+			}
+			extra := supplemental
+			child := target.kind == core.TypeSeason || target.kind == core.TypeEpisode
+			if child {
+				extra = nil
+				if ix != nil {
+					extra, _ = ix.childShort.candidates(query, target.kind == core.TypeSeason, target.kind == core.TypeEpisode)
+				}
+			}
+			keys, err := c.scopedSearchTitleKeys(ctx, searchScope, target.kind, query, year, limit, skipRelease, extra)
+			if err != nil {
+				return nil, err
+			}
+			var hits []core.Title
+			if child && !deferEpisodes {
+				hits, err = c.searchCandidates(ctx, keys, skipRelease, cand != nil)
+			} else {
+				hits, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
+				if err == nil && child {
+					err = c.hydrateRows(ctx, hits, factSet(windowFacts)|factEpisodeAirLoaded, false)
+					if err == nil {
+						err = c.hydrateShowPolicy(ctx, hits)
+					}
+				} else if err == nil {
+					err = c.hydrateFacts(ctx, hits, windowFacts)
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+			for i := range hits {
+				hits[i].SearchScore = scores[hits[i].Key]
+				hits[i].SearchExactName = exact[hits[i].Key]
+			}
+			add(hits)
+			for _, hit := range hits {
+				if seen[hit.Key] {
+					localKeys[hit.Key] = true
+					if !child || deferEpisodes {
+						partial[hit.Key] = true
+					}
+				}
+			}
+		}
+		if !leadingOnly && year == 0 && (wantSeason || wantEpisode) && !slices.ContainsFunc(out, func(t core.Title) bool {
+			return matchName(t) != UnmatchedTitleName
+		}) {
+			fuzzyCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			for _, anchor := range childSearchAnchors(sq.words) {
+				for _, kind := range []core.MediaType{core.TypeSeason, core.TypeEpisode} {
+					if (kind == core.TypeSeason && !wantSeason) || (kind == core.TypeEpisode && !wantEpisode) {
+						continue
+					}
+					keys, err := c.scopedSearchTitleKeys(fuzzyCtx, searchScope, kind, anchor, 0, 32, skipRelease, nil)
+					if err != nil {
+						break
+					}
+					hits, err := c.searchCandidates(fuzzyCtx, keys, skipRelease, cand != nil)
+					if err != nil {
+						break
+					}
+					hits = slices.DeleteFunc(hits, func(t core.Title) bool { return matchName(t) == UnmatchedTitleName })
+					add(hits)
+					for _, hit := range hits {
+						if seen[hit.Key] {
+							localKeys[hit.Key] = true
+						}
+					}
+				}
+			}
+			cancel()
+		}
+		hydrateLocalLate = true
+	}
 	// Mixed searches reserve separate root and child windows even before the
 	// lexicon is published. Popular episode matches cannot crowd out a series.
 	mixed := cand != nil && (wantMovie || wantTV) && (wantSeason || wantEpisode)
-	if (ix != nil || mixed) && (wantMovie || wantTV) {
+	if !scoped && (ix != nil || picker || mixed) && (wantMovie || wantTV) {
 		var local []core.Title
 		var err error
 		var scores map[core.RatingKey]float64
 		var exact map[core.RatingKey]string
-		if ix != nil {
-			doneLexicon := core.MeasureSearch(ctx, "title_lexicon")
+		if picker {
 			var keys []core.RatingKey
-			keys, scores, exact = c.searchKeys(sq, wantMovie, wantTV, max(limit*3, 30), core.ScopedSearch(ctx))
+			keys, scores, exact, err = c.titlePickerRanks(ctx, sq, wantMovie, wantTV, limit)
+			if err == nil {
+				local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
+			}
+		} else if ix != nil {
+			doneLexicon := core.MeasureSearch(ctx, "title_lexicon")
+			// With no other title source and no title-name promotion, the
+			// index score and affinity completely determine root ordering.
+			// SQL can apply the row eligibility and take the page before
+			// sending title metadata to the caller.
+			generation := c.writeGen.Load()
+			c.searchIx.mu.Lock()
+			current := c.searchIx.gen == generation && c.searchIx.ix.Load() == ix
+			c.searchIx.mu.Unlock()
+			useRanked := current && deferredLocal && cand != nil && !unfiltered && !localLibrary &&
+				!core.ScopedSearch(ctx) && sq.yearless == nil && !tmdbConfigured &&
+				c.tail.cur.Load() == nil && len(c.sourceSearches(wantMovie, wantTV)) == 0
+			var names func(core.Title) TitleNameRank
+			if useRanked {
+				names = matchName
+			}
+			candidateWindow := limit
+			if core.ExplicitSearch(ctx) {
+				// Titles from outside the library move down after this cut.
+				candidateWindow = max(3*limit, 30)
+			}
+			keys, indexScores, exactNames, requiresTitleRows := c.searchIx.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
+				localLibrary || core.ScopedSearch(ctx), names)
+			scores, exact = indexScores, exactNames
 			doneLexicon()
-			local, err = c.searchCandidateRows(ctx, keys, unfiltered, cand != nil)
-		} else {
+			if useRanked && !requiresTitleRows {
+				local, err = c.readRankedRoots(ctx, keys, scores, limit)
+				rankedRoots = err == nil && c.writeGen.Load() == generation && c.tail.cur.Load() == nil &&
+					!c.TMDBConfigured() && len(c.sourceSearches(wantMovie, wantTV)) == 0
+				if rankedRoots {
+					for _, item := range local {
+						scores[item.Key] = item.SearchScore
+					}
+				}
+			}
+			if !rankedRoots {
+				if useRanked {
+					keys = keys[:min(len(keys), candidateWindow)]
+				}
+				local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
+			}
+		}
+		if (ix == nil && !picker) || (err == nil && len(local) == 0 && year > 0) {
+			// A year retry must still find an admitted title when the
+			// popularity-ranked lexicon cut held only future titles.
 			var roots []string
 			if wantMovie {
 				roots = append(roots, "'movie'")
@@ -551,7 +812,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			if wantTV {
 				roots = append(roots, "'show'")
 			}
-			local, err = c.searchLiteral(ctx, query, strings.Join(roots, ","), year, limit*2, unfiltered, false, true, !unfiltered, nil, false)
+			local, err = c.searchLiteral(ctx, query, strings.Join(roots, ","), year, limit*2, skipRelease, false, true, !unfiltered, nil, false)
 		}
 		if err == nil {
 			err = c.hydrateFacts(ctx, local, windowFacts)
@@ -571,17 +832,28 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				partial[item.Key] = true
 			}
 		}
-	}
-	if ix == nil || wantSeason || wantEpisode {
-		types := []string{}
-		if ix == nil && !mixed {
-			types = append(types, "'movie'", "'show'")
+		if rankedRoots {
+			return finish(out)
 		}
+	}
+	if !scoped && !picker && (ix == nil || wantSeason || wantEpisode) {
+		var children []string
 		if wantSeason {
-			types = append(types, "'season'")
+			children = append(children, "'season'")
 		}
 		if wantEpisode {
-			types = append(types, "'episode'")
+			children = append(children, "'episode'")
+		}
+		types := children
+		if ix == nil && !mixed {
+			var roots []string
+			if wantMovie {
+				roots = append(roots, "'movie'")
+			}
+			if wantTV {
+				roots = append(roots, "'show'")
+			}
+			types = append(roots, children...)
 		}
 		if len(types) > 0 {
 			// Deferred, or for a candidate search, the literal match reads
@@ -592,7 +864,33 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			if ix != nil && year == 0 {
 				keys, bounded = ix.childShort.candidates(query, wantSeason, wantEpisode)
 			}
-			local, err := c.searchLiteral(ctx, query, strings.Join(types, ","), year, limit*2, unfiltered, ix == nil && !mixed && !deferEpisodes, deferredLocal || deferEpisodes, cand != nil && !unfiltered, keys, bounded)
+			local, err := c.searchLiteral(ctx, query, strings.Join(types, ","), year, limit*2, skipRelease, ix == nil && !mixed && wantMovie && wantTV && len(children) == 0, deferredLocal || deferEpisodes, cand != nil && !unfiltered, keys, bounded)
+			if err == nil && !bounded && year == 0 && len(children) > 0 {
+				anchors := childSearchAnchors(sq.words)
+				named := func(t core.Title) bool { return matchName(t) != UnmatchedTitleName }
+				if len(anchors) > 0 && !slices.ContainsFunc(out, named) && !slices.ContainsFunc(local, named) {
+					// Reuse the literal indexes to find candidates with an
+					// unchanged part of the title. Score only bounded hits.
+					fuzzyCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+					seenChild := make(map[core.RatingKey]bool, len(local))
+					for _, t := range local {
+						seenChild[t.Key] = true
+					}
+					for _, anchor := range anchors {
+						hits, fuzzyErr := c.searchLiteral(fuzzyCtx, anchor, strings.Join(children, ","), 0, 32, skipRelease, false, deferredLocal || deferEpisodes, cand != nil && !unfiltered, nil, false)
+						if fuzzyErr != nil {
+							break
+						}
+						for _, hit := range hits {
+							if !seenChild[hit.Key] && named(hit) {
+								seenChild[hit.Key] = true
+								local = append(local, hit)
+							}
+						}
+					}
+					cancel()
+				}
+			}
 			if err == nil && rows {
 				hydrateLocalLate = true
 				if deferEpisodes {
@@ -642,12 +940,16 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	tailAnswered := false
 	if wantMovie || wantTV {
 		doneTail := core.MeasureSearch(ctx, "tail_lexicon")
-		hits, scores := c.searchTail(sq, wantMovie, wantTV, max(limit*3, 30))
+		hits, scores := c.searchTail(sq, wantMovie, wantTV, limit)
 		doneTail()
+		inLibrary, err := c.searchMembership(ctx, picker, len(hits), func(i int) core.RatingKey { return hits[i].Title.Key })
+		if err != nil {
+			return nil, err
+		}
 		tail := make([]core.Title, 0, len(hits))
 		for _, e := range hits {
 			t := e.Title
-			if seen[t.Key] || c.inLibrary(t.Key) || (!unfiltered && !e.DateUnknown && !t.IsReleased(c.now())) {
+			if seen[t.Key] || inLibrary(t.Key) || (!unfiltered && !e.DateUnknown && !t.IsReleased(c.now())) {
 				continue
 			}
 			tail = append(tail, t)
@@ -655,9 +957,6 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		}
 		tailAnswered = tailAnswers(tail, scores)
 		if len(tail) > 0 {
-			if prefetch := c.posterPrefetch; prefetch != nil && !core.IsShortSearch(query) && !core.SearchLocalOnly(ctx) {
-				prefetch(ctx, tail) // posters (L), overlapping the TMDB wait
-			}
 			out = mergeTailHits(out, tail, scores, limit)
 			for _, t := range out {
 				seen[t.Key] = true
@@ -681,9 +980,6 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	if (!wantMovie && !wantTV) || ((core.IsShortSearch(query) || core.SearchLocalOnly(ctx)) && !core.WantsSearchOffers(ctx)) {
 		return localAnswer()
 	}
-	tmdbConfigured := c.TMDBConfigured()
-	explicitTMDB := tmdbConfigured && boundedExplicitTMDB(ctx)
-	tmdbReady := tmdbConfigured && !skipTMDB
 	sources := c.sourceSearches(wantMovie, wantTV)
 	if !tmdbReady && len(sources) == 0 {
 		return localAnswer()
@@ -698,16 +994,41 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		return c.fetchTitleSearch(ctx, query, wantMovie, wantTV, limit, 3)
 	}
 	var remote []core.Title
-	if explicitTMDB && tmdbReady {
-		wait := time.Duration(0)
-		if !tailAnswered && !slices.ContainsFunc(out, func(t core.Title) bool { return t.SearchScore >= searchConfident }) {
-			wait = explicitTMDBSearchWait
+	if discovery != nil {
+		tmdbLookupStarted = true
+		if tailAnswered || slices.ContainsFunc(out, func(t core.Title) bool { return t.SearchScore >= searchConfident }) {
+			select {
+			case hit := <-discovery:
+				remote = hit.items
+				tmdbLookupStarted = hit.started
+			default:
+				core.SearchPendingFrom(ctx).Mark()
+			}
+		} else {
+			select {
+			case hit := <-discovery:
+				remote = hit.items
+				tmdbLookupStarted = hit.started
+				awaitedTMDB = len(remote) > 0
+			case <-ctx.Done():
+				core.SearchPendingFrom(ctx).Mark()
+			}
 		}
-		if wait > 0 || !core.SearchLocalOnly(ctx) {
+	} else if explicitTMDB && tmdbReady {
+		// Without a confident local answer the response holds for TMDB's
+		// answer; with one, TMDB runs detached for the next search.
+		wait := !tailAnswered && !slices.ContainsFunc(out, func(t core.Title) bool { return t.SearchScore >= searchConfident })
+		if wait || !core.SearchLocalOnly(ctx) {
 			key := fmt.Sprintf("explicit-title:%s:%s:%q", kinds, language, strings.ToLower(query))
-			remote, tmdbLookupStarted = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
+			fetch := func(work context.Context) ([]core.Title, error) {
 				return c.fetchTitleSearch(work, query, wantMovie, wantTV, limit, 1)
-			})
+			}
+			if wait {
+				remote, tmdbLookupStarted = c.awaitExplicitTMDBSearch(ctx, key, fetch)
+				awaitedTMDB = len(remote) > 0
+			} else {
+				remote, tmdbLookupStarted = c.cachedExplicitTMDBSearch(ctx, key, 0, fetch)
+			}
 		}
 	}
 	if core.SearchLocalOnly(ctx) {
@@ -785,7 +1106,19 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		// summaries in memory, never stored, so the mirror cannot.
 		providerHits, ok := c.remoteSearches.get(searchKey, c.now())
 		if !ok {
-			got, err := c.hydrateValue(providerCtx, searchKey, wait, fetch)
+			var got any
+			var err error
+			if wait > 0 && providerAwaited(providerCtx) {
+				// Nothing local answers this cold search: hold the response
+				// for the provider, bounded by its request allowance.
+				got, err = c.awaitHydrationValue(providerCtx, searchKey, func(work context.Context) (any, error) {
+					work, cancel := context.WithTimeout(work, explicitTMDBSearchWait)
+					defer cancel()
+					return fetch(work)
+				})
+			} else {
+				got, err = c.hydrateValue(providerCtx, searchKey, wait, fetch)
+			}
 			if err != nil {
 				if len(sources) > 0 && errors.Is(err, errHydrating) && c.refreshing(searchKey) {
 					core.SearchPendingFrom(ctx).Mark()
@@ -806,12 +1139,17 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	if deferredLocal {
 		loaded = c.reloadSearchRows
 	}
-	for _, t := range loaded(ctx, remote) {
+	reloaded := loaded(ctx, remote)
+	inLibrary, err := c.searchMembership(ctx, picker, len(reloaded), func(i int) core.RatingKey { return reloaded[i].Key })
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range reloaded {
 		if t.SearchScore = scoreSearchText(sq, &t); t.SearchScore == 0 {
 			// TMDB matched a name the catalogue does not hold.
 			t.SearchScore = searchRemoteOnly + popularityPrior(t.Popularity, t.VoteCount)
 		}
-		if !c.inLibrary(t.Key) {
+		if !inLibrary(t.Key) {
 			t.SearchScore = outsideScore(t.SearchScore)
 		}
 		if tailKeys[t.Key] {
@@ -833,6 +1171,18 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 }
 
 func (c *Catalog) queryTitlesUnfiltered(ctx context.Context, q string, args ...any) ([]core.Title, error) {
+	out, err := c.queryTitleRowsUnfiltered(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	out = slices.DeleteFunc(out, func(t core.Title) bool { return t.Adult })
+	if err := c.hydrateSlice(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Catalog) queryTitleRowsUnfiltered(ctx context.Context, q string, args ...any) ([]core.Title, error) {
 	rows, err := c.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -844,14 +1194,9 @@ func (c *Catalog) queryTitlesUnfiltered(ctx context.Context, q string, args ...a
 		if err != nil {
 			return nil, err
 		}
-		if !st.t.Adult {
-			out = append(out, st.t)
-		}
+		out = append(out, st.t)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := c.hydrateSlice(ctx, out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -876,10 +1221,17 @@ func sortTitlesForSearch(items []core.Title) {
 // (walk) a dense movie and show term is read from the popularity index.
 func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, n int, unfiltered, walk, deferFacts, partial bool, keys []core.RatingKey, bounded bool) ([]core.Title, error) {
 	defer core.MeasureSearch(ctx, "child_sql")()
-	if bounded && len(keys) == 0 {
+	if query == "" || bounded && len(keys) == 0 {
 		return nil, nil
 	}
-	if walk && year == 0 {
+	dialect := store.DialectOf(c.db)
+	shortSQLite := !bounded && dialect == store.SQLite && !sqliteTrigramMatch(query)
+	folded := c.pgSearchReady.Load() && !store.IsASCII(query)
+	shortPostgres := !bounded && dialect == store.Postgres && !postgresLiteralTrigram(query, folded)
+	// Client searches run the indexed literal query even if the in-memory
+	// index is still publishing. The density probe and popularity streams
+	// otherwise add several reads only when the term has many matches.
+	if walk && core.SearchMemoFrom(ctx) == nil && !core.ExplicitSearch(ctx) && year == 0 && !shortSQLite && !shortPostgres {
 		if keys, ok, err := c.searchByPopularity(ctx, query, n, unfiltered); err == nil && ok {
 			if deferFacts {
 				return c.searchCandidateRows(ctx, keys, unfiltered, partial)
@@ -895,7 +1247,7 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 	// snapshot, as the popularity walk does.
 	pop := "popularity"
 	if walk && c.rankReady.Load() {
-		pop = "COALESCE((SELECT -r.rk FROM catalog_rank r WHERE r.key=catalog_titles.key), popularity)"
+		pop = "COALESCE((SELECT CAST(-r.rk AS DOUBLE PRECISION) FROM catalog_rank r WHERE r.key=catalog_titles.key), popularity)"
 	}
 	gateWhere := ""
 	var gateArgs []any
@@ -903,6 +1255,13 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			gateWhere = " AND " + gc
 			gateArgs = ga
+		}
+		if year > 0 {
+			// Both literal root legs must discard unreleased titles
+			// before they pick their preferred-year/popularity prefix.
+			release, releaseArgs := c.searchRootReleaseSQL("catalog_titles")
+			gateWhere += " AND " + release
+			gateArgs = append(gateArgs, releaseArgs...)
 		}
 	}
 	var q string
@@ -912,12 +1271,20 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 	if memoRatings {
 		columns += ", " + storedEnforcementSQL("catalog_titles") + " AS _stored_enforcement"
 	}
-	folded := c.pgSearchReady.Load() && !store.IsASCII(query)
-	if store.DialectOf(c.db) == store.Postgres && !bounded && postgresTitleHasTrigrams(query, folded) {
+	if dialect == store.SQLite && !bounded && !shortSQLite && year == 0 && (!walk || core.SearchMemoFrom(ctx) != nil || core.ExplicitSearch(ctx)) {
+		q, args = searchLiteralSQLiteRanked(query, types, columns, gateWhere, gateArgs, n)
+	} else if dialect == store.Postgres && !bounded && !shortPostgres {
 		q, args = searchLiteralPostgresQuery(query, types, adult, pop, gateWhere, gateArgs, year, n, memoRatings, folded)
 	} else {
 		match, matchArgs := c.titleMatch("", query)
+		switch {
+		case shortSQLite:
+			match, matchArgs = sqliteShortLiteralMatch("catalog_titles.", query)
+		case shortPostgres:
+			match, matchArgs = postgresShortLiteralMatch("catalog_titles.", query, folded)
+		}
 		if bounded {
+			match, matchArgs = titleMatchRow(dialect, "catalog_titles.", query, folded)
 			match = "catalog_titles.key IN (" + placeholders(len(keys)) + ") AND " + match
 			keyArgs := make([]any, 0, len(keys)+len(matchArgs))
 			for _, key := range keys {
@@ -928,27 +1295,76 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 			args = matchArgs
 		}
 		table := "catalog_titles"
-		if store.DialectOf(c.db) == store.SQLite && (bounded || sqliteTrigramMatch(query)) {
+		if store.DialectOf(c.db) == store.SQLite && (bounded || shortSQLite || sqliteTrigramMatch(query)) {
 			// Drive this lookup from the matched rowids. A type index
 			// otherwise lets SQLite walk every episode to test membership.
 			table += " NOT INDEXED"
 		}
-		q = `SELECT ` + columns + ` FROM ` + table + ` WHERE ` + adult + `type IN (` + types + `) AND ` + match + gateWhere + ` ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, ` + pop + ` DESC, key ASC LIMIT ?`
+		q = `SELECT ` + columns + ` FROM ` + table + ` WHERE ` + adult + `type IN (` + types + `) AND ` + searchWithoutAlias("catalog_titles.key") + ` AND ` + match + gateWhere + ` ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, ` + pop + ` DESC, key ASC LIMIT ?`
 		args = append(args, gateArgs...)
 		args = append(args, year, year, n)
 	}
+	generation := c.writeGen.Load()
 	if deferFacts {
-		return c.querySearchRows(ctx, unfiltered, partial, memoRatings, q, args...)
+		titles, err := c.querySearchRows(ctx, unfiltered, partial, memoRatings, q, args...)
+		if err == nil && !unfiltered && gateWhere != "" {
+			c.rememberSearchShowEvidence(ctx, generation, titles)
+		}
+		return titles, err
 	}
 	if unfiltered {
 		return c.queryTitlesUnfiltered(ctx, q, args...)
 	}
-	if core.SearchSummaryFacts(ctx) && core.SearchCandidatesFrom(ctx) != nil {
+	if candidate := core.SearchCandidatesFrom(ctx); core.SearchSummaryFacts(ctx) && candidate != nil {
 		// Card and hint searches need episode ancestry and policy facts,
 		// but do not render credits, trailers or alternative titles.
-		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factsVisibility)
+		facts := candidate.Facts | c.viewerPolicyFacts(ctx) | c.policyFacts(c.visibilityFor(ctx))
+		// Inherited episode policy uses the child's keywords when present.
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts|core.FactKeywords))
 	}
-	return c.queryTitlesRows(ctx, false, partial, q, args...)
+	titles, err := c.queryTitlesRows(ctx, false, partial, q, args...)
+	if err == nil && gateWhere != "" {
+		c.rememberSearchShowEvidence(ctx, generation, titles)
+	}
+	return titles, err
+}
+
+// Intersect individual trigrams because upgraded SQLite indexes may use
+// detail=column, which cannot match a multi-trigram phrase. The LIKE
+// predicates still check the literal substring and its existing case rules.
+func searchLiteralSQLiteRanked(query, types, columns, gateWhere string, gateArgs []any, limit int) (string, []any) {
+	runes := []rune(query)
+	grams := make([]string, 0, len(runes)-2)
+	seen := make(map[string]bool, len(runes)-2)
+	for i := 0; i+3 <= len(runes); i++ {
+		gram := string(runes[i : i+3])
+		if !seen[gram] {
+			seen[gram] = true
+			grams = append(grams, `"`+strings.ReplaceAll(gram, `"`, `""`)+`"`)
+		}
+	}
+	match := strings.Join(grams, " AND ")
+	like := "%" + escapeLike(query) + "%"
+	eligible := "adult=0 AND type IN (" + types + ") AND " + searchWithoutAlias("catalog_titles.key") + gateWhere
+	primary := `SELECT catalog_titles.key AS key FROM catalog_titles_fts f
+		CROSS JOIN catalog_titles NOT INDEXED ON catalog_titles.key=f.rowid
+		WHERE catalog_titles_fts MATCH ? AND (catalog_titles.title LIKE ? OR catalog_titles.original_title LIKE ?)
+		AND ` + eligible + ` ORDER BY f.rank LIMIT ?`
+	alternate := `SELECT catalog_titles.key AS key FROM catalog_alt_titles_fts f
+		CROSS JOIN catalog_alt_titles a ON a.rowid=f.rowid
+		CROSS JOIN catalog_titles NOT INDEXED ON catalog_titles.key=a.key
+		WHERE catalog_alt_titles_fts MATCH ? AND a.title LIKE ?
+		AND NOT EXISTS (SELECT 1 FROM catalog_alt_titles prior
+			WHERE prior.key=a.key AND prior.rowid<a.rowid AND prior.title LIKE ?)
+		AND ` + eligible + ` ORDER BY f.rank LIMIT ?`
+	args := []any{match, like, like}
+	args = append(args, gateArgs...)
+	args = append(args, limit, match, like, like)
+	args = append(args, gateArgs...)
+	args = append(args, limit, limit)
+	return `SELECT ` + columns + ` FROM catalog_titles NOT INDEXED WHERE key IN (
+		SELECT key FROM (` + primary + `) UNION SELECT key FROM (` + alternate + `)
+	) ORDER BY popularity DESC,key LIMIT ?`, args
 }
 
 // searchLiteralPostgresQuery splits primary title matching from alternative-title
@@ -973,7 +1389,7 @@ func searchLiteralPostgresQuery(query, types, adult, pop, gateWhere string, gate
 	parts := make([]string, 0, len(legs))
 	args := make([]any, 0, len(legs)*(2+len(gateArgs)+3)+3)
 	for _, leg := range legs {
-		parts = append(parts, `(SELECT `+titleCols+`, `+pop+` AS _search_pop FROM catalog_titles WHERE `+adult+`type IN (`+types+`) AND `+leg.cond+gateWhere+` ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, `+pop+` DESC, key ASC LIMIT ?)`)
+		parts = append(parts, `(SELECT `+titleCols+`, `+pop+` AS _search_pop FROM catalog_titles WHERE `+adult+`type IN (`+types+`) AND `+searchWithoutAlias("catalog_titles.key")+` AND `+leg.cond+gateWhere+` ORDER BY CASE WHEN ?>0 AND year=? THEN 0 ELSE 1 END, `+pop+` DESC, key ASC LIMIT ?)`)
 		args = append(args, leg.args...)
 		args = append(args, gateArgs...)
 		args = append(args, year, year, n)
@@ -1056,7 +1472,7 @@ func (c *Catalog) list(ctx context.Context, list string, t core.MediaType, limit
 		retryTTL := min(c.listTTL, 5*time.Minute)
 		c.listMu.Lock()
 		if cur, ok := c.listCache[cacheKey]; !ok || len(cur.items) == 0 {
-			c.listCache[cacheKey] = listEntry{items: append([]core.Title(nil), staleItems...), expires: c.now().Add(retryTTL)}
+			c.keepListLocked(cacheKey, listEntry{items: append([]core.Title(nil), staleItems...), expires: c.now().Add(retryTTL)})
 		} else {
 			cur.expires = c.now().Add(retryTTL)
 			c.listCache[cacheKey] = cur
@@ -1065,6 +1481,57 @@ func (c *Catalog) list(ctx context.Context, list string, t core.MediaType, limit
 		return limitTitles(c.releasedTitles(ctx, c.FilterVisibility(ctx, staleItems)), limit), nil
 	}
 	return out, err
+}
+
+const (
+	// An expired list is still shown while a fresh one loads, so it stays for
+	// a day without use: the first page of the next morning has it.
+	listStale = 24 * time.Hour
+	// Expired similar titles are shown the same way. Without them a page shows
+	// the title's stored recommendations while they load.
+	similarStale = time.Hour
+	// maxListTitles bounds the titles all kept lists hold, about 3 KB each.
+	maxListTitles = 20_000
+)
+
+// keepListLocked stores a list. Past the bound it drops the lists that
+// expired first, down to three quarters of it. Callers hold listMu.
+func (c *Catalog) keepListLocked(key string, entry listEntry) {
+	c.listCache[key] = entry
+	held := 0
+	for _, e := range c.listCache {
+		held += 1 + len(e.items)
+	}
+	if held <= maxListTitles {
+		return
+	}
+	keys := slices.Collect(maps.Keys(c.listCache))
+	slices.SortFunc(keys, func(a, b string) int { return c.listCache[a].expires.Compare(c.listCache[b].expires) })
+	for _, old := range keys {
+		if held <= maxListTitles*3/4 {
+			return
+		}
+		if old != key {
+			held -= 1 + len(c.listCache[old].items)
+			delete(c.listCache, old)
+		}
+	}
+}
+
+// DropStaleLists forgets the lists nothing has asked for since they expired
+// listStale ago: also those of viewer rules that no longer exist. It also
+// forgets old similar titles, and the episode lists no request can use again.
+func (c *Catalog) DropStaleLists() {
+	c.listMu.Lock()
+	now := c.now()
+	maps.DeleteFunc(c.listCache, func(_ string, e listEntry) bool { return now.Sub(e.expires) >= listStale })
+	maps.DeleteFunc(c.similarCache, func(_ core.RatingKey, e listEntry) bool { return now.Sub(e.expires) >= similarStale })
+	c.listMu.Unlock()
+
+	c.cacheMu.Lock()
+	gen, minute := c.writeGen.Load(), c.minuteBucket()
+	maps.DeleteFunc(c.grandCache, func(_ core.RatingKey, e cachedBrowse) bool { return e.gen != gen || e.minute != minute })
+	c.cacheMu.Unlock()
 }
 
 func (c *Catalog) refreshCachedList(ctx context.Context, cacheKey string, tmdbReady bool, sources []core.MetadataSource, list string, t core.MediaType, limit int) ([]core.Title, error) {
@@ -1078,7 +1545,7 @@ func (c *Catalog) refreshCachedList(ctx context.Context, cacheKey string, tmdbRe
 			c.listMu.Unlock()
 			return limitTitles(c.releasedTitles(ctx, c.FilterVisibility(ctx, kept)), limit)
 		}
-		c.listCache[cacheKey] = listEntry{items: append([]core.Title(nil), items...), expires: c.now().Add(c.listTTL)}
+		c.keepListLocked(cacheKey, listEntry{items: append([]core.Title(nil), items...), expires: c.now().Add(c.listTTL)})
 		c.listMu.Unlock()
 		return items
 	}
@@ -1149,7 +1616,9 @@ func (c *Catalog) fetchList(ctx context.Context, list string, t core.MediaType, 
 				return out, err
 			}
 			for _, m := range res.Results {
-				out = append(out, c.movieToTitle(ctx, m))
+				if t := c.movieToTitle(ctx, m); !c.omitsVideo(t) {
+					out = append(out, t)
+				}
 			}
 			if p >= res.TotalPages || len(out) >= limit {
 				break
@@ -1193,7 +1662,9 @@ func (c *Catalog) fetchList(ctx context.Context, list string, t core.MediaType, 
 				}
 				for _, r := range res.Results {
 					if r.MediaType == "movie" {
-						out = append(out, c.movieToTitle(ctx, r.AsMovie()))
+						if t := c.movieToTitle(ctx, r.AsMovie()); !c.omitsVideo(t) {
+							out = append(out, t)
+						}
 					} else if r.MediaType == "tv" {
 						out = append(out, c.tvToTitle(ctx, r.AsTV()))
 					}
@@ -1259,19 +1730,7 @@ func (c *Catalog) similarCached(ctx context.Context, key core.RatingKey, limit i
 	cached, ok := c.similarCache[key]
 	c.listMu.Unlock()
 	if (!ok || !c.now().Before(cached.expires)) && !c.refreshMissed(cacheKey) {
-		items, err := c.hydrateValue(ctx, cacheKey, wait, func(bg context.Context) (any, error) {
-			items, err := c.fetchSimilar(core.WithoutCatalogViewer(bg), key)
-			if err != nil {
-				return nil, err
-			}
-			c.listMu.Lock()
-			if c.similarCache == nil || len(c.similarCache) >= listMirrorMax {
-				c.similarCache = make(map[core.RatingKey]listEntry)
-			}
-			c.similarCache[key] = listEntry{items: items, expires: c.now().Add(c.listTTL)}
-			c.listMu.Unlock()
-			return items, nil
-		})
+		items, err := c.refreshSimilar(ctx, key, wait)
 		if err == nil {
 			cached.items, _ = items.([]core.Title)
 		} else if wait > 0 && !ok {
@@ -1312,62 +1771,55 @@ func copySummaryTitles(items []core.Title) []core.Title {
 	return out
 }
 
-func (c *Catalog) fetchSimilar(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
-	id := key.TMDB()
-	var out []core.Title
-	seen := map[core.RatingKey]bool{key: true}
-	add := func(ts []core.Title) {
-		for _, t := range ts {
-			if !seen[t.Key] {
-				seen[t.Key] = true
-				out = append(out, t)
-			}
+func (c *Catalog) refreshSimilar(ctx context.Context, key core.RatingKey, wait time.Duration) (any, error) {
+	return c.hydrateValue(ctx, "similar:"+key.String(), wait, func(bg context.Context) (any, error) {
+		items, err := c.fetchSimilar(core.WithoutCatalogViewer(bg), key)
+		if err != nil {
+			return nil, err
 		}
-	}
+		c.listMu.Lock()
+		if c.similarCache == nil || len(c.similarCache) >= listMirrorMax {
+			c.similarCache = make(map[core.RatingKey]listEntry)
+		}
+		c.similarCache[key] = listEntry{items: items, expires: c.now().Add(c.listTTL)}
+		c.listMu.Unlock()
+		return items, nil
+	})
+}
+
+func (c *Catalog) fetchSimilar(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
+	recs, recErr := c.fetchCrowd(ctx, key, 1)
+	var similar []core.Title
+	var simErr error
 	switch key.Kind() {
 	case core.KindMovie:
-		if res, err := c.tmdb().MovieRecommendations(ctx, id, 1); err == nil {
-			for _, m := range res.Results {
-				add([]core.Title{c.movieToTitle(ctx, m)})
-			}
-		} else if res2, err2 := c.tmdb().MovieSimilar(ctx, id, 1); err2 != nil {
-			return nil, err
-		} else {
-			for _, m := range res2.Results {
-				add([]core.Title{c.movieToTitle(ctx, m)})
-			}
-			break
-		}
-		if res, err := c.tmdb().MovieSimilar(ctx, id, 1); err == nil {
-			for _, m := range res.Results {
-				add([]core.Title{c.movieToTitle(ctx, m)})
-			}
-		}
+		var result *tmdb.Paged[tmdb.Movie]
+		result, simErr = c.tmdb().MovieSimilar(ctx, key.TMDB(), 1)
+		similar = movieCrowdTitles(c, ctx, result)
 	case core.KindShow:
-		if res, err := c.tmdb().TVRecommendations(ctx, id, 1); err == nil {
-			for _, s := range res.Results {
-				add([]core.Title{c.tvToTitle(ctx, s)})
-			}
-		} else if res2, err2 := c.tmdb().TVSimilar(ctx, id, 1); err2 != nil {
-			return nil, err
-		} else {
-			for _, s := range res2.Results {
-				add([]core.Title{c.tvToTitle(ctx, s)})
-			}
-			break
-		}
-		if res, err := c.tmdb().TVSimilar(ctx, id, 1); err == nil {
-			for _, s := range res.Results {
-				add([]core.Title{c.tvToTitle(ctx, s)})
-			}
-		}
+		var result *tmdb.Paged[tmdb.TVShow]
+		result, simErr = c.tmdb().TVSimilar(ctx, key.TMDB(), 1)
+		similar = tvCrowdTitles(c, ctx, result)
 	default:
-		return nil, fmt.Errorf("%w: key %s", core.ErrNotFound, key)
+		return nil, core.ErrNotFound
 	}
-	if err := c.mirrorListSummaries(ctx, "similar:"+key.String(), out, false); err != nil {
-		return nil, err
+	similar = slices.DeleteFunc(similar, func(t core.Title) bool { return t.Key == key })
+	recs = slices.DeleteFunc(recs, func(t core.Title) bool { return t.Key == key })
+	if simErr == nil {
+		simErr = c.saveDetailList(ctx, "similar", int64(key), "", similar)
 	}
-	return c.reloadSummaries(ctx, out), nil
+	if recErr == nil {
+		recErr = c.saveDetailList(ctx, "recommendations", int64(key), "", recs)
+	}
+	if simErr != nil || recErr != nil {
+		c.noteRefreshMiss("similar:"+key.String(), errors.Join(simErr, recErr))
+		if simErr != nil && recErr != nil {
+			return nil, errors.Join(simErr, recErr)
+		}
+	}
+	// Legacy candidate consumers retain the recommendations-first union.
+	items := append(recs, similar...)
+	return c.readDetailListTitles(ctx, keyList(items))
 }
 
 // Collection returns a TMDB franchise and its parts sorted by release date.
@@ -1401,7 +1853,7 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 	if len(items) > 0 {
 		if c.TMDBConfigured() && c.now().Sub(time.Unix(fetchedAt, 0)) > collectionRefreshAfter {
 			_ = c.hydrate(ctx, fmt.Sprintf("collection-refresh:%d", tmdbCollection), 0, func(ctx context.Context) error {
-				_, _, err := c.fetchCollection(ctx, tmdbCollection)
+				_, _, err := c.fetchCollection(ctx, tmdbCollection, true)
 				return err
 			})
 		}
@@ -1412,12 +1864,12 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 	}
 	if c.TMDBConfigured() {
 		if !core.LocalResponse(ctx) {
-			return c.fetchCollection(ctx, tmdbCollection)
+			return c.fetchCollection(ctx, tmdbCollection, false)
 		}
 		refreshKey := fmt.Sprintf("collection-refresh:%d", tmdbCollection)
 		if !c.refreshMissed(refreshKey) {
 			_ = c.hydrate(ctx, refreshKey, 0, func(bg context.Context) error {
-				_, _, err := c.fetchCollection(bg, tmdbCollection)
+				_, _, err := c.fetchCollection(bg, tmdbCollection, true)
 				return err
 			})
 		}
@@ -1428,8 +1880,8 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 // collectionRefreshAfter spaces a mirrored franchise's TMDB refreshes.
 const collectionRefreshAfter = 24 * time.Hour
 
-// fetchCollection reads a franchise from TMDB and mirrors its parts.
-func (c *Catalog) fetchCollection(ctx context.Context, tmdbCollection int64) (string, []core.Title, error) {
+// fetchCollection reads TMDB parts. Only the detached fill writes them directly.
+func (c *Catalog) fetchCollection(ctx context.Context, tmdbCollection int64, background bool) (string, []core.Title, error) {
 	d, err := c.tmdb().CollectionDetails(ctx, tmdbCollection)
 	if err != nil {
 		if isNotFound(err) {
@@ -1437,7 +1889,6 @@ func (c *Catalog) fetchCollection(ctx context.Context, tmdbCollection int64) (st
 		}
 		return "", nil, core.ErrNotFound
 	}
-	c.saveCollection(ctx, d.ID, d.Name, d.Overview, d.PosterPath, d.BackdropPath)
 	var items []core.Title
 	for _, m := range d.Parts {
 		t := c.movieToTitle(ctx, m)
@@ -1446,8 +1897,19 @@ func (c *Catalog) fetchCollection(ctx context.Context, tmdbCollection int64) (st
 		items = append(items, t)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Released.Before(items[j].Released) })
-	if err := c.mirrorListSummaries(ctx, fmt.Sprintf("collection:%d", tmdbCollection), items, false); err != nil {
-		return d.Name, nil, err
+	save := func(ctx context.Context) error {
+		if err := c.saveCollection(ctx, d.ID, d.Name, d.Overview, d.PosterPath, d.BackdropPath); err != nil {
+			return err
+		}
+		return c.saveDetailList(ctx, "collection", tmdbCollection, d.Name, items)
+	}
+	if background {
+		if err := save(ctx); err != nil {
+			return d.Name, nil, err
+		}
+	} else {
+		c.rememberListSummaries(items)
+		_ = c.hydrate(ctx, fmt.Sprintf("collection-refresh:%d", tmdbCollection), 0, save)
 	}
 	out := c.reloadSummaries(ctx, items)
 	return d.Name, c.releasedTitles(ctx, out), nil
@@ -1757,35 +2219,32 @@ func (c *Catalog) releasedTitles(ctx context.Context, items []core.Title) []core
 // searchListRows reads keys' rows with their list facts (hydrateListSlice).
 func (c *Catalog) searchListRows(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 	out := make(map[core.RatingKey]core.Title, len(keys))
-	for part := range store.Chunks(keys, 200) {
-		args := make([]any, len(part))
-		for i, k := range part {
-			args[i] = int64(k)
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE key IN (`+placeholders(len(part))+`)`, args...)
+	if len(keys) == 0 {
+		return out, nil
+	}
+	filter, args := c.keyMembership("key", false, keys)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+titleCols+` FROM catalog_titles WHERE `+filter, args...)
+	if err != nil {
+		return nil, err
+	}
+	var items []core.Title
+	for rows.Next() {
+		st, err := scanTitle(rows)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		var items []core.Title
-		for rows.Next() {
-			st, err := scanTitle(rows)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			items = append(items, st.t)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		if err := c.hydrateListSlice(ctx, items); err != nil {
-			return nil, err
-		}
-		for _, t := range items {
-			out[t.Key] = t
-		}
+		items = append(items, st.t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.hydrateListSlice(ctx, items); err != nil {
+		return nil, err
+	}
+	for _, t := range items {
+		out[t.Key] = t
 	}
 	return out, nil
 }
@@ -1797,25 +2256,31 @@ func (c *Catalog) searchCandidateRows(ctx context.Context, keys []core.RatingKey
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	args := make([]any, len(keys))
-	for i, k := range keys {
-		args[i] = int64(k)
-	}
+	filter, args := c.keyMembership("key", false, keys)
 	columns := titleCols
 	memoRatings := !unfiltered && reqmemo.Active(ctx)
 	if memoRatings {
 		columns += ", " + storedEnforcementSQL("catalog_titles")
 	}
-	q := `SELECT ` + columns + ` FROM catalog_titles WHERE key IN (` + placeholders(len(keys)) + `)`
+	q := `SELECT ` + columns + ` FROM catalog_titles WHERE ` + filter + ` AND adult=0 AND ` + searchWithoutAlias("catalog_titles.key")
 	if !unfiltered {
+		// This projection reads raw title rows, before home release facts
+		// are hydrated. Match the raw release check in querySearchRows.
+		release, releaseArgs := c.searchRootReleaseSQL("catalog_titles")
+		q += " AND " + release
+		args = append(args, releaseArgs...)
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			q += " AND " + gc
 			args = append(args, ga...)
 		}
 	}
+	generation := c.writeGen.Load()
 	titles, err := c.querySearchRows(ctx, unfiltered, partial, memoRatings, q, args...)
 	if err != nil {
 		return nil, err
+	}
+	if !unfiltered {
+		c.rememberSearchShowEvidence(ctx, generation, titles)
 	}
 	byKey := make(map[core.RatingKey]core.Title, len(titles))
 	for _, t := range titles {
@@ -1888,13 +2353,14 @@ func (c *Catalog) searchCandidates(ctx context.Context, keys []core.RatingKey, u
 		args[i] = int64(k)
 		at[k] = i
 	}
-	q := `SELECT ` + titleCols + ` FROM catalog_titles WHERE key IN (` + placeholders(len(keys)) + `)`
+	q := `SELECT ` + titleCols + ` FROM catalog_titles WHERE key IN (` + placeholders(len(keys)) + `) AND ` + searchWithoutAlias("catalog_titles.key")
 	if !unfiltered {
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			q += " AND " + gc
 			args = append(args, ga...)
 		}
 	}
+	generation := c.writeGen.Load()
 	var titles []core.Title
 	var err error
 	if unfiltered {
@@ -1904,6 +2370,9 @@ func (c *Catalog) searchCandidates(ctx context.Context, keys []core.RatingKey, u
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !unfiltered {
+		c.rememberSearchShowEvidence(ctx, generation, titles)
 	}
 	sort.SliceStable(titles, func(i, j int) bool { return at[titles[i].Key] < at[titles[j].Key] })
 	return titles, nil

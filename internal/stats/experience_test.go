@@ -218,13 +218,15 @@ func writerCopy(p *core.PlaySession) (*core.PlaySession, bool) {
 
 func TestClassifyTranscodeReason(t *testing.T) {
 	for reason, want := range map[string][2]string{
-		"transcode; audio codec truehd not supported; video -> h264 1080p":          {"audio_codec", "truehd"},
-		"remux to HLS (mpegts); container avi not supported; video h264 copied":     {"container", "avi"},
-		"transcode; 2160p exceeds 1080p limit; video -> h264 1080p 8000 kbps":       {"resolution", "1080"},
-		"transcode; bitrate 40000 kbps exceeds 8000 kbps limit; video -> h264":      {"bitrate", ""},
-		"transcode; pgs subtitles must be burned in; video -> h264 1080p 8000 kbps": {"subtitles", "pgs"},
-		"transcode; client lacks HDR (HDR10 source); video -> h264":                 {"hdr", ""},
-		"transcode; video -> h264 1080p 8000 kbps":                                  {"other", ""},
+		core.StartupRecoveryReason: {"startup_recovery", ""},
+		core.StartupRecoveryReason + ". transcode; direct play not allowed by client": {"startup_recovery", ""},
+		"transcode; audio codec truehd not supported; video -> h264 1080p":            {"audio_codec", "truehd"},
+		"remux to HLS (mpegts); container avi not supported; video h264 copied":       {"container", "avi"},
+		"transcode; 2160p exceeds 1080p limit; video -> h264 1080p 8000 kbps":         {"resolution", "1080"},
+		"transcode; bitrate 40000 kbps exceeds 8000 kbps limit; video -> h264":        {"bitrate", ""},
+		"transcode; pgs subtitles must be burned in; video -> h264 1080p 8000 kbps":   {"subtitles", "pgs"},
+		"transcode; client lacks HDR (HDR10 source); video -> h264":                   {"hdr", ""},
+		"transcode; video -> h264 1080p 8000 kbps":                                    {"other", ""},
 	} {
 		if k, d := classifyReason(reason); k != want[0] || d != want[1] {
 			t.Errorf("%q: %s %s", reason, k, d)

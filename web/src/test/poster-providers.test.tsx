@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, cleanup } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within, cleanup } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { PosterAccounts } from "../pages/settings/PosterAccounts";
@@ -11,14 +11,52 @@ vi.mock("../lib/api", async (importOriginal) => ({
 }));
 afterEach(cleanup);
 it("sets up RPDB and Custom from a fresh config before choosing either in Artwork", async () => {
-  let stored: Record<string, unknown> = {};
+  type StoredPosters = {
+    order?: string[];
+    accounts?: Record<string, { enabled?: boolean; apiKey?: string; urlTemplate?: string }>;
+    [key: string]: unknown;
+  };
+  let stored: { posters?: StoredPosters } = {};
   vi.mocked(api.getConfig).mockImplementation(
     async () => stored as unknown as Awaited<ReturnType<typeof api.getConfig>>,
   );
-  vi.mocked(apiFetch).mockImplementation(async (_url, opts) => {
-    const value = JSON.parse(opts!.body as string);
-    stored = { posters: value };
-    return { value } as never;
+  vi.mocked(apiFetch).mockImplementation(async (url, opts) => {
+    if (url === "/discovery/overlays/poster-sources") {
+      const accounts = stored.posters?.accounts;
+      return {
+        order: stored.posters?.order ?? ["owner", "tmdb"],
+        sources: [
+          {
+            id: "owner",
+            label: "Your posters",
+            configured: true,
+            setup: "/services/overview?search=PosterFlow",
+          },
+          {
+            id: "tmdb",
+            label: "TMDB",
+            configured: true,
+            setup: "/services/overview?search=TMDB",
+          },
+          {
+            id: "rpdb",
+            label: "RPDB",
+            configured: Boolean(accounts?.rpdb?.enabled),
+            setup: "/services/overview?search=RPDB",
+          },
+          {
+            id: "custom",
+            label: "Custom posters",
+            configured: Boolean(accounts?.custom?.enabled),
+            setup: "/services/overview?search=Custom%20posters",
+          },
+        ],
+      } as never;
+    }
+    const value = JSON.parse(opts!.body as string) as StoredPosters;
+    const merged: StoredPosters = { ...stored.posters, ...value };
+    stored = { posters: merged };
+    return { value: merged } as never;
   });
   const view = render(
     <MemoryRouter>
@@ -54,25 +92,37 @@ it("sets up RPDB and Custom from a fresh config before choosing either in Artwor
       <PosterProviders onSaved={() => {}} />
     </MemoryRouter>,
   );
-  const picker = await screen.findByRole("button", { name: "Poster source" });
-  await waitFor(() => expect(picker).toBeEnabled());
+  const group = await screen.findByRole("group", { name: "Poster source" });
   expect(screen.queryByText(reloadNote)).not.toBeInTheDocument();
-  fireEvent.click(picker);
-  expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
-    "TMDB",
-    "Your posters (PosterFlow/folder), then TMDB",
-    "RPDB",
-    "Custom posters",
-  ]);
-  fireEvent.click(screen.getByRole("option", { name: "RPDB" }));
-  await waitFor(() => expect(picker).toBeEnabled());
+  expect(within(group).queryByRole("link", { name: "Set up" })).not.toBeInTheDocument();
+  expect(within(group).getAllByRole("checkbox")).toHaveLength(4);
+  expect(within(group).getByRole("checkbox", { name: "Your posters" })).toBeChecked();
+  expect(within(group).getByRole("checkbox", { name: "TMDB" })).toBeChecked();
+  expect(within(group).getByRole("checkbox", { name: "RPDB" })).not.toBeChecked();
+  expect(within(group).getByRole("checkbox", { name: "Custom posters" })).not.toBeChecked();
+
+  fireEvent.click(within(group).getByRole("checkbox", { name: "RPDB" }));
+  await waitFor(() => {
+    expect(within(group).getByRole("checkbox", { name: "RPDB" })).toBeChecked();
+    expect(within(group).getByRole("checkbox", { name: "RPDB" })).toBeEnabled();
+  });
+  expect(apiFetch).toHaveBeenCalledWith("/config/posters", {
+    method: "PUT",
+    body: JSON.stringify({ order: ["owner", "tmdb", "rpdb"] }),
+  });
+  expect(stored.posters?.order).toEqual(["owner", "tmdb", "rpdb"]);
   expect(screen.getByText(reloadNote)).toBeInTheDocument();
-  for (const source of ["RPDB", "Custom posters"]) {
-    fireEvent.click(picker);
-    fireEvent.click(screen.getByRole("option", { name: source }));
-    await waitFor(() => expect(picker).toBeEnabled());
-    expect(picker).toHaveTextContent(source);
-  }
+
+  fireEvent.click(within(group).getByRole("checkbox", { name: "Custom posters" }));
+  await waitFor(() => {
+    expect(within(group).getByRole("checkbox", { name: "Custom posters" })).toBeChecked();
+    expect(within(group).getByRole("checkbox", { name: "Custom posters" })).toBeEnabled();
+  });
+  expect(apiFetch).toHaveBeenCalledWith("/config/posters", {
+    method: "PUT",
+    body: JSON.stringify({ order: ["owner", "tmdb", "rpdb", "custom"] }),
+  });
+  expect(stored.posters?.order).toEqual(["owner", "tmdb", "rpdb", "custom"]);
   expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
 });
 

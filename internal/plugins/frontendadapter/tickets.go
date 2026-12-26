@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Stream tickets (spec §6.5). A plugin's adapter response points media at
@@ -37,9 +39,10 @@ type StreamGrant struct {
 	Source     string
 	Fallback   bool
 	Wait       time.Duration
+	DeviceName string
 }
 
-// TicketIssuer mints and validates scoped, short-lived stream tickets.
+// TicketIssuer mints and validates scoped, short-lived stream and artwork tickets.
 // It is safe for concurrent use.
 type TicketIssuer struct {
 	mu        sync.Mutex
@@ -48,6 +51,30 @@ type TicketIssuer struct {
 	now       func() time.Time
 	nextSweep time.Time
 	waits     mediaWaitSlots
+	artworks  map[string]artworkTicket
+	artSweep  time.Time
+}
+
+const AdapterArtworkPath = "/.ether-art/"
+const maxArtworkTickets = 4096
+const artworkTicketTTL = 20 * time.Minute
+const artworkTicketPrefix = "ea1_"
+
+// ArtworkGrant authorizes a single stored image on the originating adapter.
+type ArtworkGrant struct {
+	ViewerID   int64
+	LibraryID  core.LibraryID
+	PluginID   string
+	AdapterKey string
+	Mount      string
+	ItemRef    core.ItemRef
+	BlobKind   string // Kind owning a directory cache blob. Empty for durable blobs.
+	Artwork    core.KindArtRef
+}
+
+type artworkTicket struct {
+	grant   ArtworkGrant
+	expires time.Time
 }
 
 type ticket struct {
@@ -65,9 +92,10 @@ func NewTicketIssuer() *TicketIssuer {
 // NewTicketIssuerWithClock builds an issuer using the supplied clock.
 func NewTicketIssuerWithClock(now func() time.Time) *TicketIssuer {
 	return &TicketIssuer{
-		tickets: make(map[string]ticket),
-		ttl:     DefaultStreamTicketTTL,
-		now:     now,
+		tickets:  make(map[string]ticket),
+		artworks: make(map[string]artworkTicket),
+		ttl:      DefaultStreamTicketTTL,
+		now:      now,
 	}
 }
 
@@ -123,6 +151,78 @@ func ticketKey(token string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+func newOpaqueTicket() (string, error) {
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// IssueArtwork uses the same opaque ticket credential as media, with a
+// separate fixed lifetime and capacity because images never renew.
+func (t *TicketIssuer) IssueArtwork(grant ArtworkGrant) (string, error) {
+	if grant.ViewerID <= 0 || grant.PluginID == "" || grant.AdapterKey == "" ||
+		grant.Mount == "" || grant.Artwork.Source() == "" || len(grant.Artwork.Source()) > 8192 {
+		return "", ErrTicketInvalid
+	}
+	if grant.ItemRef != "" {
+		if grant.LibraryID <= 0 || grant.ItemRef.Plugin() != grant.PluginID || grant.Artwork.Role == "" || grant.BlobKind != "" {
+			return "", ErrTicketInvalid
+		}
+	} else if grant.Artwork.BlobRef == "" || grant.Artwork.URL != "" || grant.Artwork.Role != "" ||
+		grant.Artwork.Revision == "" || (grant.BlobKind == "") != (grant.LibraryID == 0) {
+		return "", ErrTicketInvalid
+	}
+	token, err := newOpaqueTicket()
+	if err != nil {
+		return "", err
+	}
+	token = artworkTicketPrefix + token
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	if !now.Before(t.artSweep) {
+		t.sweepArtworkLocked(now)
+	}
+	if len(t.artworks) >= maxArtworkTickets {
+		return "", ErrTicketInvalid
+	}
+	t.artworks[ticketKey(token)] = artworkTicket{grant: grant, expires: now.Add(artworkTicketTTL)}
+	return token, nil
+}
+
+func (t *TicketIssuer) RedeemArtwork(token, pluginID, adapterKey, mount string) (ArtworkGrant, error) {
+	if len(token) != len(artworkTicketPrefix)+48 || !strings.HasPrefix(token, artworkTicketPrefix) {
+		return ArtworkGrant{}, ErrTicketInvalid
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := ticketKey(token)
+	ticket, ok := t.artworks[key]
+	if !ok {
+		return ArtworkGrant{}, ErrTicketInvalid
+	}
+	if !t.now().Before(ticket.expires) {
+		delete(t.artworks, key)
+		return ArtworkGrant{}, ErrTicketInvalid
+	}
+	g := ticket.grant
+	if g.PluginID != pluginID || g.AdapterKey != adapterKey || g.Mount != mount {
+		return ArtworkGrant{}, ErrTicketInvalid
+	}
+	return g, nil
+}
+
+func (t *TicketIssuer) sweepArtworkLocked(now time.Time) {
+	t.artSweep = now.Add(15 * time.Second)
+	for key, ticket := range t.artworks {
+		if !now.Before(ticket.expires) {
+			delete(t.artworks, key)
+		}
+	}
+}
+
 // Issue mints a ticket for the given grant and returns its opaque token.
 func (t *TicketIssuer) Issue(grant StreamGrant) (string, error) {
 	if grant.ViewerID == 0 || grant.ItemID == "" || grant.Adapter == "" {
@@ -137,11 +237,10 @@ func (t *TicketIssuer) Issue(grant StreamGrant) (string, error) {
 	if err := ValidateSource(grant.Source); err != nil {
 		return "", err
 	}
-	var raw [24]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	token, err := newOpaqueTicket()
+	if err != nil {
 		return "", err
 	}
-	token := hex.EncodeToString(raw[:])
 	t.mu.Lock()
 	now := t.now()
 	if !now.Before(t.nextSweep) {
@@ -159,12 +258,6 @@ func (t *TicketIssuer) Issue(grant StreamGrant) (string, error) {
 // ErrTicketInvalid and is forgotten.
 func (t *TicketIssuer) Validate(token string, viewerID int64, itemID, adapter string) (StreamGrant, error) {
 	return t.ValidateScope(token, viewerID, itemID, adapter, nil, "")
-}
-
-// ValidatePart checks that token is live and matches the presented viewer,
-// item, adapter and optional part scope.
-func (t *TicketIssuer) ValidatePart(token string, viewerID int64, itemID, adapter string, partIndex *int) (StreamGrant, error) {
-	return t.ValidateScope(token, viewerID, itemID, adapter, partIndex, "")
 }
 
 // ValidateScope checks that token is live and matches the presented viewer,
@@ -259,6 +352,7 @@ func (t *TicketIssuer) Sweep() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.sweepLocked(t.now())
+	t.sweepArtworkLocked(t.now())
 }
 
 func (t *TicketIssuer) sweepLocked(now time.Time) {

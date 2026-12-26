@@ -2,8 +2,6 @@ package mediabrowser
 
 import (
 	"net/http"
-
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 // refreshItem answers POST /Items/{itemId}/Refresh ("Refresh metadata" in
@@ -16,7 +14,7 @@ func (i *instance) refreshItem(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
+	key, err := i.resolveItemKey(r, viewer, r.PathValue("itemId"))
 	if err != nil || key == 0 {
 		http.NotFound(w, r)
 		return

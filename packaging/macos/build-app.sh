@@ -36,11 +36,12 @@ RES="$CONTENTS/Resources"
 cd "$ROOT"
 mkdir -p "$MACOS" "$RES" "$ROOT/dist/tmp-mac"
 
-LDFLAGS="-s -w \
+LDFLAGS="-s -w -buildid= \
   -X github.com/braedonsaunders/ether/internal/updater.Version=$VERSION \
   -X github.com/braedonsaunders/ether/internal/updater.Commit=${COMMIT:-} \
   -X github.com/braedonsaunders/ether/internal/updater.PublicKeyB64=${ETHER_UPDATE_PUBLIC_KEY:-} \
-  -X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=${ETHER_TMDB_BUNDLED_KEY:-}"
+  -X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=${ETHER_TMDB_BUNDLED_KEY:-} \
+  -X github.com/braedonsaunders/ether/internal/tvdb.BundledKey=${ETHER_TVDB_BUNDLED_KEY:-}"
 
 echo "==> building web console (embedded by go:embed)"
 "$ROOT/scripts/build-web.sh"
@@ -94,14 +95,7 @@ print("All bundled architectures have a macOS deployment target <= 13.0")
 PY
 
 if [ -n "${SIGN_IDENTITY:-}" ]; then
-  echo "==> codesigning ($SIGN_IDENTITY)"
-  # Sign nested binaries first, then the bundle. Hardened runtime +
-  # timestamp are required for notarisation.
-  for bin in "$RES/ether" "$RES/ffmpeg" "$RES/ffprobe" "$RES/dovi_tool" "$MACOS/ether-tray"; do
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$bin"
-  done
-  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
-  codesign --verify --deep --strict "$APP"
+  packaging/macos/sign-app.sh "$APP"
 else
   # lipo invalidates input signatures. Apple Silicon needs a valid ad-hoc
   # signature even when no Developer ID is available for distribution.

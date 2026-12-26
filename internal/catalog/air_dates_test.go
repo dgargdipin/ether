@@ -166,7 +166,7 @@ func TestMatchingAirDateShowsAndIndexPlan(t *testing.T) {
 		scan := "SCAN catalog_titles"
 		want := []string{"released_ts>? AND released_ts<?"}
 		if premiere {
-			want = append(want, "catalog_titles_show_seasons", "catalog_titles_season_episode_aired")
+			want = append(want, "catalog_titles_children (show_key=?")
 		} else {
 			want = append(want, "catalog_titles_show_last_air")
 		}

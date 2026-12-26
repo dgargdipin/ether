@@ -3,6 +3,7 @@ package pluginitems
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,6 +94,53 @@ func TestUpsertSkipsUnchangedItems(t *testing.T) {
 
 // #766: KindUpsertWithUndo skips snapshots for unchanged items and skips all
 // snapshot reads when snapshotPrevious is false (sync.undo: "ids").
+func TestKindArtworkRevisionTracksStoredBlob(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestService(t, Options{})
+	const plugin, kind = "community.books", "book"
+	if _, err := s.UpsertKind(ctx, plugin, 10, sampleBookDecl(), false); err != nil {
+		t.Fatal(err)
+	}
+	blob := "blob:" + strings.Repeat("a", 64)
+	item := core.KindItem{ID: "series", Level: "series", Title: "Series", ETag: "same-etag",
+		Art: []core.KindArtRef{{Role: "poster", BlobRef: blob}},
+	}
+	upsert := func() {
+		t.Helper()
+		if _, err := s.UpsertItems(ctx, plugin, kind, []core.KindItem{item}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() (core.KindItem, core.KindArtRef) {
+		t.Helper()
+		stored, _, err := s.GetByExternal(ctx, plugin, kind, item.ID)
+		if err != nil || len(stored.Art) != 1 {
+			t.Fatalf("stored art count=%d error=%v", len(stored.Art), err)
+		}
+		return stored, stored.Art[0]
+	}
+	upsert()
+	first, art := read()
+	if art.BlobRef != blob || art.URL != "" || art.Revision == "" {
+		t.Fatalf("blob artwork did not round trip: %+v", art)
+	}
+	upsert()
+	if _, same := read(); same.Revision != art.Revision {
+		t.Fatal("unchanged upsert rotated the revision")
+	}
+	item.Art[0] = core.KindArtRef{Role: "poster", URL: "https://example.invalid/cover.png"}
+	upsert()
+	if _, urlArt := read(); urlArt.URL != item.Art[0].URL || urlArt.BlobRef != "" {
+		t.Fatalf("legacy URL artwork did not round trip: %+v", urlArt)
+	}
+	item.Art[0] = core.KindArtRef{Role: "poster", BlobRef: blob}
+	upsert()
+	last, restored := read()
+	if first.Key != last.Key || restored.Revision == art.Revision || restored.BlobRef != blob {
+		t.Fatalf("artwork replacement lost item identity or reused a revision: key=%v art=%+v", last.Key, restored)
+	}
+}
+
 func TestKindUpsertWithUndoSkipsUnchangedSnapshots(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0)

@@ -30,3 +30,8 @@ type RemoteMarkerWarmer interface {
 	CanWarmMarkers(Title) bool
 	WarmMarkers(Title, MediaInfo) []<-chan struct{}
 }
+
+// CachedMarkerPageReader loads locally cached skip markers for a page in one batch.
+type CachedMarkerPageReader interface {
+	WithCachedMarkerPage(context.Context, []RatingKey) context.Context
+}

@@ -38,7 +38,10 @@ func TestNativeDebridSelectsWantedEpisodeAndKeepsCallbacksInHost(t *testing.T) {
 		t.Fatalf("got=%+v err=%v", got, err)
 	}
 }
-func TestNativeDebridOnlyRemovesNewUncachedTransfersWhenAllowed(t *testing.T) {
+
+// A plugin's answer cannot prove its add made the item (its added flag is
+// not proof), so the removal rule keeps every uncached transfer.
+func TestNativeDebridKeepsUncachedTransfers(t *testing.T) {
 	for _, added := range []bool{false, true} {
 		for _, allowed := range []bool{false, true} {
 			removed := 0
@@ -51,7 +54,7 @@ func TestNativeDebridOnlyRemovesNewUncachedTransfersWhenAllowed(t *testing.T) {
 				return plugins.Response{Status: 200, Body: b}, nil
 			})}
 			_, err := p.Acquire(context.Background(), debrid.AcquireRequest{CachedOnly: true, RemoveUncached: true, MayRemove: func(context.Context, string) bool { return allowed }})
-			if !errors.Is(err, core.ErrNotCached) || removed != map[bool]int{false: 0, true: 1}[added && allowed] {
+			if !errors.Is(err, core.ErrNotCached) || removed != 0 {
 				t.Fatalf("added=%v allowed=%v removed=%d err=%v", added, allowed, removed, err)
 			}
 		}

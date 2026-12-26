@@ -3,6 +3,8 @@ package transcode
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -36,11 +38,21 @@ func (s *Session) WaitForReplacementOutput(ctx context.Context, input string) er
 			return core.ErrReplacementSuperseded
 		}
 		if s.inputFailed {
+			cause := s.failErr
 			s.mu.Unlock()
+			if cause != nil {
+				return fmt.Errorf("transcode: replacement input failed: %w", cause)
+			}
 			return errors.New("transcode: replacement input failed")
 		}
 		b := s.recoveryBufferLocked()
-		if b.ReadyUntil > max(b.Position, s.segStart(s.swapBoundary)) {
+		track := min(max(0, s.wantTrack), len(s.completedDeliveries)-1)
+		delivered := track >= 0 && b.Position > s.segStart(s.swapBoundary) && s.completedDeliveries[track][s.swapBoundary]
+		if delivered || b.ReadyUntil > max(b.Position, s.segStart(s.swapBoundary)) {
+			if s.inputRecoveryPending {
+				s.inputRecoveryPending = false
+				s.broadcastLocked()
+			}
 			s.mu.Unlock()
 			return nil
 		}
@@ -92,4 +104,38 @@ func (s *Session) recoveryBufferLocked() core.RecoveryBuffer {
 		b.DeliveredUntil = s.segStart(n + 1)
 	}
 	return b
+}
+
+type stalledEncoderInput struct {
+	url      string
+	position time.Duration
+	seekAt   time.Time
+	pending  func() bool
+}
+
+// NoteStalledInput wakes requests waiting for unpublished media. Published
+// segments remain usable while playback opens a replacement.
+func (s *Session) NoteStalledInput(input string, position time.Duration, seekAt time.Time, pending func() bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && input == s.input && seekAt == s.recoverySeekAt {
+		s.stalledInput = stalledEncoderInput{input, position, seekAt, pending}
+		if s.changed != nil {
+			s.broadcastLocked()
+		}
+	}
+}
+
+func (s *Session) stalledInputLocked(segment int) bool {
+	stall := s.stalledInput
+	if stall.pending == nil || stall.url != s.input || stall.seekAt != s.recoverySeekAt {
+		return false
+	}
+	if segment != InitSegment {
+		at := s.segForOffsetLocked(stall.position)
+		if segment < at-s.restartLimit() || segment > at+s.restartLimit() {
+			return false // let an independent seek move the encoder
+		}
+	}
+	return stall.pending()
 }

@@ -90,7 +90,7 @@ func (d *dvrRuntime) yieldSession(ctx context.Context, capacity viewerCapacity) 
 		ss.closed = true
 		s.mu.Unlock()
 		ss.cancelWork()
-		ss.releaseClosedLocked(s, false)
+		ss.releaseClosedLocked(s, false, false)
 		if broadcast != nil && capacity.encoder {
 			s.broadcasts.discardCold(broadcast.broadcast)
 		}

@@ -17,12 +17,15 @@ func (a *App) buildPrivateEncoder(cfg config.Config) error {
 		return nil
 	}
 	tc := privateEncoderConfig(cfg, p.settings.Capacity)
-	manager, err := transcode.New(tc, a.log.With("component", "private-encoder"), transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithRuntimeDir(filepath.Join(a.opts.DataDir, "tools")))
+	manager, err := transcode.New(tc, a.log.With("component", "private-encoder"), transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithHardwareCapabilityCache(transcode.CapabilityCachePath(a.opts.DataDir, "private-encoder.json")), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithRuntimeDir(filepath.Join(a.opts.DataDir, "tools")))
 	if err != nil {
 		return errors.New("private transcode role requires a working encoder")
 	}
 	p.encoder = manager
 	if a.cfg != nil {
+		if a.cluster != nil {
+			a.cfg.SetNotifier(a.cluster)
+		}
 		capacity := p.settings.Capacity
 		a.cfg.Subscribe(func(c config.Config) {
 			manager.UpdateConfig(privateEncoderConfig(c, capacity))

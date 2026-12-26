@@ -14,8 +14,14 @@ import (
 // image path, and records every lookup so the test can prove the route asked
 // for the image the url named.
 type fakePalette struct {
-	colors  map[string]frontend.ArtworkPalette
-	lookups []string
+	colors   map[string]frontend.ArtworkPalette
+	lookups  []string
+	requests []string
+}
+
+func (p *fakePalette) Request(key frontend.RatingKey, path string) *frontend.ArtworkPalette {
+	p.requests = append(p.requests, key.String()+"|"+path)
+	return p.Lookup(key, path)
 }
 
 func (p *fakePalette) Lookup(key frontend.RatingKey, path string) *frontend.ArtworkPalette {
@@ -79,13 +85,22 @@ func TestUltraBlurColorsRoute(t *testing.T) {
 		t.Fatalf("episode still colours (xml): %d %s", xmlRec.Code, xmlRec.Body.String())
 	}
 	found := false
-	for _, l := range pal.lookups {
+	for _, l := range pal.requests {
 		if l == bbE1.Key.String()+"|/pilot.jpg" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("episode still was not looked up: %v", pal.lookups)
+		t.Fatalf("episode still colours were not requested: %v", pal.requests)
+	}
+
+	// A listing reads known colours and never asks for missing ones.
+	requested := len(pal.requests)
+	if rec := f.get(t, "/hubs", jsonAccept...); rec.Code != 200 {
+		t.Fatalf("/hubs status %d", rec.Code)
+	}
+	if len(pal.requests) != requested {
+		t.Fatalf("a listing requested colours: %v", pal.requests[requested:])
 	}
 
 	// Unknown, off-server, and non-image urls are all 404.

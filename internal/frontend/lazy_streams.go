@@ -3,7 +3,21 @@ package frontend
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"strings"
 )
+
+// LazyStreamPathPrefix is the route prefix for tokenized lazy playback.
+const LazyStreamPathPrefix = "/sessions/lazy/"
+
+// LazyStreamURL attaches an issued lazy playback path to the surface URL at mountPath.
+func LazyStreamURL(base url.URL, mountPath, path string) (string, bool) {
+	if !strings.HasPrefix(path, LazyStreamPathPrefix) {
+		return "", false
+	}
+	base.Path = mountPath + path
+	return base.String(), true
+}
 
 // LazyStreams issues reusable, short-lived playback capabilities without opening
 // a playback session. The issuing credential never appears in the returned URL.
@@ -19,6 +33,13 @@ type LazyStreams interface {
 // blocks on the resolve, and never opens a session or consumes a stream.
 type LazyStreamWarmer interface {
 	Warm(context.Context, string, PlanRequest)
+}
+
+// WarmLazyStream starts a best-effort warm-up when the issuer supports it.
+func WarmLazyStream(ctx context.Context, issuer LazyStreams, credential string, plan PlanRequest) {
+	if warm, ok := issuer.(LazyStreamWarmer); ok {
+		warm.Warm(ctx, credential, plan)
+	}
 }
 
 // DetailWarmer is optionally implemented by Host.Sessions. WarmDetail starts

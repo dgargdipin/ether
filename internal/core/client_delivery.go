@@ -49,3 +49,20 @@ func (c ClientCaps) BitrateLimitReason(sourceKbps, limitKbps int) string {
 		return fmt.Sprintf("bitrate %d kbps exceeds %d kbps limit", sourceKbps, limitKbps)
 	}
 }
+
+// PlaybackBitrateLimit identifies the effective limit on original-file delivery.
+type PlaybackBitrateLimit struct {
+	Kbps            int
+	Source          PlaybackBitrateLimitSource
+	RejectsOriginal bool
+}
+
+type PlaybackBitrateLimitSource string
+
+const (
+	PlaybackBitrateRequest      PlaybackBitrateLimitSource = "request"
+	PlaybackBitrateCapabilities PlaybackBitrateLimitSource = "capabilities"
+	PlaybackBitrateRemote       PlaybackBitrateLimitSource = "remote_limit"
+	PlaybackBitrateQualityRule  PlaybackBitrateLimitSource = "quality_rule"
+	PlaybackBitrateUploadBudget PlaybackBitrateLimitSource = "upload_budget"
+)

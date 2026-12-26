@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -32,6 +33,12 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("GET /", m.handleList)
 	mux.HandleFunc("GET /catalogue", m.handleCatalogue)
 	mux.HandleFunc("POST /catalogue/refresh", m.handleCatalogue)
+	mux.HandleFunc("GET /catalogue/entries/{entry}", m.handleCatalogue)
+	mux.HandleFunc("GET /marketplaces", m.handleMarketplaceSettings)
+	mux.HandleFunc("POST /marketplaces", m.handleMarketplaceSettings)
+	mux.HandleFunc("DELETE /marketplaces/{marketplace}", m.handleMarketplaceSettings)
+	mux.HandleFunc("PUT /marketplaces/adult-content", m.handleMarketplaceSettings)
+
 	mux.HandleFunc("POST /install/preview", m.handlePreview)
 	mux.HandleFunc("POST /install", m.handleInstall)
 	mux.HandleFunc("GET /{id}", m.handleGet)
@@ -55,6 +62,7 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("GET /{id}/auto-update", m.handleGetAutoUpdate)
 	mux.HandleFunc("PUT /{id}/auto-update", m.handlePutAutoUpdate)
 	mux.HandleFunc("PUT /{id}/roles", m.handlePutRoles)
+	mux.HandleFunc("PUT /{id}/source-scope", m.handlePutSourceScope)
 	mux.HandleFunc("POST /addons/preview", m.handleAddonPreview)
 	mux.HandleFunc("POST /addons/configure-page", m.handleAddonLinkConfigPage)
 	mux.HandleFunc("GET /{id}/addon-config", m.handleGetAddonConfig)
@@ -90,6 +98,19 @@ func (m *Manager) handleCatalogue(w http.ResponseWriter, r *http.Request) {
 	cat.ServeHTTP(w, r)
 }
 
+func (m *Manager) handleMarketplaceSettings(w http.ResponseWriter, r *http.Request) {
+	if !m.deps.OperatorPolicy.AdmitHTTP(w, operatorpolicy.Marketplace) {
+		return
+	}
+	if cat, ok := m.getCatalogue().(interface {
+		SettingsHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		cat.SettingsHTTP(w, r)
+		return
+	}
+	http.NotFound(w, r)
+}
+
 // Summary is one row of the installed list.
 type Summary struct {
 	ID            string `json:"id"`
@@ -117,8 +138,8 @@ type Summary struct {
 	// Roles and Host describe a Stremio add-on: what it can do, which of
 	// that is switched on, and the host it is reached at (never the link,
 	// which carries the owner's configuration).
-	Roles []RoleState `json:"roles,omitempty"`
-	Host  string      `json:"host,omitempty"`
+	PluginRoleSettings
+	Host string `json:"host,omitempty"`
 }
 
 func (m *Manager) summary(ctx context.Context, r Record, h Health) Summary {
@@ -129,10 +150,8 @@ func (m *Manager) summary(ctx context.Context, r Record, h Health) Summary {
 		Verified: r.Verified, Shadow: r.Shadow, AutoUpdate: r.AutoUpdate, UpdateVersion: r.UpdateVersion,
 		PrevVersion: r.PrevVersion, Health: h.Status, HealthReason: h.Reason, HealthSidecar: h.Sidecar, SourceKind: r.SourceKind,
 		StremioOnly: r.Manifest.IsStremioOnly(), InstalledAt: r.InstalledAt.Unix()}
+	s.PluginRoleSettings = r.RoleSettings()
 	if r.Manifest.SpeaksStremio() {
-		// Roles and the add-on's host belong to every plugin that answers
-		// as an add-on, whether it came from a link or was edited in Studio.
-		s.Roles = roleState(r)["roles"].([]RoleState)
 		if u, err := url.Parse(r.SourceURL); err == nil {
 			s.Host = displayHost(u.Hostname())
 		}
@@ -190,7 +209,11 @@ func (m *Manager) resolveIconURL(ctx context.Context, r Record) string {
 	if logo := strings.TrimSpace(r.Manifest.Logo); r.Manifest.Ether == nil && isHTTPURL(logo) {
 		return logo
 	}
-	if cat, ok := m.getCatalogue().(interface{ EntryIcon(string) string }); ok {
+	if cat, ok := m.getCatalogue().(interface{ EntryIconFor(Record) string }); ok {
+		if icon := strings.TrimSpace(cat.EntryIconFor(r)); isHTTPURL(icon) {
+			return icon
+		}
+	} else if cat, ok := m.getCatalogue().(interface{ EntryIcon(string) string }); ok {
 		if catIcon := strings.TrimSpace(cat.EntryIcon(r.ID)); isHTTPURL(catIcon) {
 			return catIcon
 		}
@@ -260,7 +283,7 @@ func (m *Manager) CatalogueIconURL(ctx context.Context, r Record, kindKey string
 }
 
 func (m *Manager) handleIcon(w http.ResponseWriter, r *http.Request) {
-	rec, err := m.store.record(r.Context(), r.PathValue("id"))
+	rec, err := m.store.cachedRecord(r.Context(), r.PathValue("id"))
 	if err != nil || rec.Manifest.Ether == nil {
 		http.NotFound(w, r)
 		return
@@ -419,6 +442,8 @@ func (m *Manager) fail(w http.ResponseWriter, err error) {
 		}})
 	case errors.Is(err, ErrNoUpdateSource):
 		writeErr(w, http.StatusConflict, "no_update_source", "This plugin was installed from a file and the marketplace doesn't list it, so there's nothing to check for updates. Install a newer package file to update it.", nil)
+	case errors.Is(err, ErrMarketplaceFileUpdate):
+		writeErr(w, http.StatusConflict, "marketplace_file_update", err.Error(), nil)
 	case errors.Is(err, ErrDigestMismatch):
 		writeErr(w, http.StatusBadRequest, "digest_mismatch", "The downloaded package did not match its expected digest.", nil)
 	case errors.Is(err, ErrRevoked):
@@ -459,7 +484,7 @@ func (m *Manager) handleList(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	rec, err := m.store.record(r.Context(), id)
+	rec, err := m.store.cachedRecord(r.Context(), id)
 	if err != nil {
 		m.fail(w, err)
 		return
@@ -478,13 +503,26 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 	d.Permissions.Lines, d.Permissions.NeedsViewers, d.Permissions.NeedsFolders = PermissionSheet(rec.Manifest)
 	if rec.Manifest.Ether != nil {
 		d.Permissions.Declared = rec.Manifest.Ether.Permissions
-		d.Privacy.DeclaredHosts = rec.Manifest.Ether.Permissions.Network
+		d.Privacy.DeclaredHosts = slices.DeleteFunc(slices.Clone(d.Permissions.Declared.Network), func(entry string) bool {
+			return strings.EqualFold(strings.TrimSpace(entry), OperatorNetworkEntry)
+		})
 	}
 	d.Permissions.Grants = g
-	d.Permissions.NeedsOperatorHosts = DeclaresOperatorHosts(rec.Manifest)
+	d.Permissions.NeedsOperatorHosts = needsOperatorAddresses(rec.Manifest)
 	d.BlockedLocalHosts = m.BlockedLocalHosts(id)
 	if d.Permissions.NeedsOperatorHosts {
-		row, _ := m.store.settings(r.Context(), id)
+		// Privacy reports hostnames, like ObservedHosts. The original grants,
+		// including any port restrictions, are returned in Permissions.Grants.
+		for _, entry := range g.OperatorHosts {
+			host := entry
+			if name, _, err := net.SplitHostPort(entry); err == nil {
+				host = name
+			}
+			if !strings.EqualFold(host, OperatorNetworkEntry) && !slices.Contains(d.Privacy.DeclaredHosts, host) {
+				d.Privacy.DeclaredHosts = append(d.Privacy.DeclaredHosts, host)
+			}
+		}
+		row, _ := m.store.requestSettings(r.Context(), id)
 		d.PendingOperatorHosts = PendingOperatorHosts(rec.Manifest, g, row.Settings, row.Schema, m.BlockedOperatorHosts(id), false)
 	}
 	d.Privacy.ObservedHosts = h.Observed
@@ -512,6 +550,7 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type installRequest struct {
+	MarketplaceID          string                     `json:"marketplaceId,omitempty"`
 	ReviewFingerprint      string                     `json:"reviewFingerprint,omitempty"`
 	ID                     string                     `json:"id,omitempty"`
 	Version                string                     `json:"version,omitempty"`
@@ -533,7 +572,7 @@ type installRequest struct {
 }
 
 func (req installRequest) source() Source {
-	src := Source{Kind: req.Kind, ID: req.ID, Version: req.Version, SHA256: req.SHA256, URL: req.URL, LAN: req.LAN}
+	src := Source{Kind: req.Kind, ID: req.ID, MarketplaceID: req.MarketplaceID, Version: req.Version, SHA256: req.SHA256, URL: req.URL, LAN: req.LAN}
 	if len(req.Manifest) > 0 {
 		src.Kind = "studio"
 		src.Manifest = req.Manifest
@@ -653,7 +692,7 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleGetAutoUpdate(w http.ResponseWriter, r *http.Request) {
-	rec, err := m.store.record(r.Context(), r.PathValue("id"))
+	rec, err := m.store.cachedRecord(r.Context(), r.PathValue("id"))
 	if err != nil {
 		m.fail(w, err)
 		return
@@ -697,7 +736,7 @@ func (m *Manager) handlePutRoles(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, roleState(rec))
+	writeJSON(w, http.StatusOK, rec.RoleSettings())
 }
 
 // AddonPreview is what the console shows before adding a Stremio add-on:
@@ -737,10 +776,11 @@ func addonCats(man Manifest) []AddonCat {
 }
 
 // handleAddonPreview reads an add-on link without installing it:
-// {"url": "..."}.
+// {"url": "...", "lan": true} when the owner enables local access.
 func (m *Manager) handleAddonPreview(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL string `json:"url"`
+		LAN bool   `json:"lan"`
 	}
 	if err := decode(r, &body); err != nil || strings.TrimSpace(body.URL) == "" {
 		writeErr(w, http.StatusBadRequest, "invalid", "Paste the plugin's install link.", nil)
@@ -758,18 +798,14 @@ func (m *Manager) handleAddonPreview(w http.ResponseWriter, r *http.Request) {
 	if rec, err := m.Get(r.Context(), id); err == nil {
 		out.AlreadyInstalled = true
 		out.Name, out.Description, out.Logo, out.Version = rec.Name, rec.Manifest.Description, rec.Manifest.Logo, rec.Version
-		out.Roles = roleState(rec)["roles"].([]RoleState)
+		out.Roles = rec.RoleSettings().Roles
 		out.Catalogs = addonCats(rec.Manifest)
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	p, err := m.PreviewInstall(r.Context(), Source{Kind: "url", URL: base, LAN: privateHost(base)})
+	p, err := m.PreviewInstall(r.Context(), Source{Kind: "url", URL: base, LAN: body.LAN, stremioOnly: true})
 	if err != nil {
 		m.failAddon(w, err)
-		return
-	}
-	if !p.Manifest.IsStremioOnly() {
-		writeErr(w, http.StatusBadRequest, "invalid", "This link is an Ether plugin, not a Stremio one. Install it from Plugins.", nil)
 		return
 	}
 	man := p.Manifest
@@ -789,12 +825,13 @@ func (m *Manager) handleAddonInstall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL   string       `json:"url"`
 		Roles []Capability `json:"roles"`
+		LAN   bool         `json:"lan"`
 	}
 	if err := decode(r, &body); err != nil || strings.TrimSpace(body.URL) == "" {
 		writeErr(w, http.StatusBadRequest, "invalid", "Paste the plugin's install link.", nil)
 		return
 	}
-	rec, err := m.InstallAddon(r.Context(), AddonInstall{Link: body.URL, Roles: body.Roles, Exclusive: len(body.Roles) > 0})
+	rec, err := m.InstallAddon(r.Context(), AddonInstall{Link: body.URL, Roles: body.Roles, LAN: body.LAN, Exclusive: len(body.Roles) > 0})
 	if err != nil {
 		m.failAddon(w, err)
 		return
@@ -821,16 +858,20 @@ type RoleState struct {
 	On   bool       `json:"on"`
 }
 
-func roleState(rec Record) map[string]any {
-	off := map[Capability]bool{}
-	for _, c := range rec.RolesOff {
-		off[c] = true
+func (m *Manager) handlePutSourceScope(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Scope *string `json:"scope"`
 	}
-	roles := []RoleState{}
-	for _, c := range rec.Manifest.AddonRoles() {
-		roles = append(roles, RoleState{Role: c, On: !off[c]})
+	if err := decode(r, &body); err != nil || body.Scope == nil {
+		writeErr(w, http.StatusBadRequest, "invalid", "The request was not understood.", nil)
+		return
 	}
-	return map[string]any{"roles": roles}
+	rec, err := m.SetSourceScope(r.Context(), r.PathValue("id"), *body.Scope)
+	if err != nil {
+		m.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec.RoleSettings())
 }
 
 func (m *Manager) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -839,9 +880,13 @@ func (m *Manager) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, err)
 		return
 	}
-	if rec, e := m.store.record(r.Context(), r.PathValue("id")); e == nil {
-		settings, schema = publicPluginSettings(rec.Manifest, settings, schema)
+	rec, err := m.store.cachedRecord(r.Context(), r.PathValue("id"))
+	if err != nil {
+		m.fail(w, err)
+		return
 	}
+	presence := rec.Manifest.IntegrationSettingPresence(settings)
+	settings, schema = publicPluginSettings(rec.Manifest, settings, schema)
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
@@ -854,7 +899,7 @@ func (m *Manager) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "schema": schema})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "schema": schema, "integrationSettingPresence": presence})
 }
 
 func (m *Manager) handlePutSettings(w http.ResponseWriter, r *http.Request) {
@@ -962,7 +1007,7 @@ func (m *Manager) handleShadowReport(w http.ResponseWriter, r *http.Request) {
 // Journal returns a plugin's journal (liveOnly: applied and not undone;
 // shadowOnly is handled by the caller through Journal).
 func (m *Manager) Journal(ctx context.Context, id string, limit int, shadowOnly bool) ([]JournalEntry, error) {
-	if _, err := m.store.record(ctx, id); err != nil {
+	if _, err := m.store.cachedRecord(ctx, id); err != nil {
 		return nil, err
 	}
 	entries, err := m.store.journalList(ctx, id, limit, false)
@@ -1012,7 +1057,7 @@ func (m *Manager) handleUndo(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) handleLogs(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := m.store.record(r.Context(), id); err != nil {
+	if _, err := m.store.cachedRecord(r.Context(), id); err != nil {
 		m.fail(w, err)
 		return
 	}
@@ -1029,7 +1074,7 @@ func (m *Manager) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) handleCalls(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := m.store.record(r.Context(), id); err != nil {
+	if _, err := m.store.cachedRecord(r.Context(), id); err != nil {
 		m.fail(w, err)
 		return
 	}
@@ -1057,10 +1102,19 @@ func (m *Manager) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 			m.fail(w, err)
 			return
 		}
-		if cat, ok := m.getCatalogue().(interface {
+		var refresh func(context.Context) (*time.Time, error)
+		switch cat := m.getCatalogue().(type) {
+		case interface {
+			RefreshPluginSource(context.Context, Record) (*time.Time, error)
+		}:
+			refresh = func(ctx context.Context) (*time.Time, error) { return cat.RefreshPluginSource(ctx, rec) }
+		case interface {
 			RefreshForUpdateCheck(context.Context) (*time.Time, error)
-		}); ok {
-			cachedCatalogueAt, err = cat.RefreshForUpdateCheck(ctx)
+		}:
+			refresh = cat.RefreshForUpdateCheck
+		}
+		if refresh != nil {
+			cachedCatalogueAt, err = refresh(ctx)
 			if err != nil {
 				m.log.Warn("plugin update check catalogue refresh failed", "err", err, "using_cache", cachedCatalogueAt != nil)
 				if cachedCatalogueAt == nil {
@@ -1084,8 +1138,14 @@ func (m *Manager) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, err)
 		return
 	}
+	applied := false
+	if available && (rec.AutoUpdate || rec.Manifest.IsStremioOnly()) {
+		if saved, err := m.store.record(ctx, rec.ID); err == nil {
+			applied = saved.Version == p.Manifest.Version && saved.UpdateVersion == ""
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"updateAvailable": available, "version": p.Manifest.Version,
+		"updateAvailable": available, "version": p.Manifest.Version, "applied": applied,
 		"addedPermissions":  p.AddedPermissions,
 		"cachedCatalogueAt": cachedCatalogueAt,
 	})
@@ -1186,22 +1246,22 @@ func (m *Manager) handleRemove(w http.ResponseWriter, r *http.Request) {
 // render the {spec,data} the plugin returns.
 func (m *Manager) handleView(w http.ResponseWriter, r *http.Request) {
 	id, page := r.PathValue("id"), r.PathValue("page")
-	rec, err := m.store.record(r.Context(), id)
+	rec, err := m.store.cachedRecord(r.Context(), id)
 	if err != nil {
 		m.fail(w, err)
 		return
 	}
 	route := ""
 	managementPage := false
-	if rec.Manifest.Ether != nil {
-		for _, p := range rec.Manifest.Ether.Contributes.Pages {
+	if e := rec.Manifest.EffectiveEther(); e != nil {
+		for _, p := range e.Contributes.Pages {
 			if p.Key == page {
 				route = p.Route
 				managementPage = true
 			}
 		}
 		if route == "" {
-			for _, slot := range rec.Manifest.Ether.Contributes.Slots {
+			for _, slot := range e.Contributes.Slots {
 				if slot.Slot == "title.detail" {
 					continue
 				}

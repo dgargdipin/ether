@@ -88,7 +88,7 @@ func TestVelaLibrarySortTotalAndCertificateCountry(t *testing.T) {
 		}
 	}
 
-	exp := detailColdService(t, experience.ServiceDeps{
+	exp := detailColdService(t, db, experience.ServiceDeps{
 		Browse:       cat.Browse,
 		CountWatched: cat.CountWatched,
 		Get: func(ctx context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) {
@@ -207,10 +207,14 @@ func TestVelaLibrarySortTotalAndCertificateCountry(t *testing.T) {
 		t.Fatalf("fallback US Cheerleader = rating:%v country:%v, want R / US", got["rating"], got["ratingCountry"])
 	}
 
-	// 3. Un-tallied multi-facet filter (genre + year) must omit total completely (never send estimate).
+	// 3. An un-tallied multi-facet filter (genre + year) never sends an
+	// estimate: a total is present only when the bounded count is exact.
 	_, untallied := getJSON("/vela/v0/libraries/1/items?sort=title&genre=Drama&year=2020", "en-US")
-	if _, hasTotal := untallied["total"]; hasTotal {
-		t.Fatalf("expected un-tallied genre+year query to omit total, got %v", untallied["total"])
+	if total, hasTotal := untallied["total"]; hasTotal {
+		items, _ := untallied["items"].([]any)
+		if total != float64(len(items)) {
+			t.Fatalf("un-tallied genre+year total = %v, want the exact %d matches or no total", total, len(items))
+		}
 	}
 }
 

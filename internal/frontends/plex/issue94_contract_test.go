@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,14 +46,15 @@ func (s *issue94Source) Name() string      { return s.id + ".mkv" }
 func (s *issue94Source) ReleaseID() string { return s.id }
 func (s *issue94Source) Close() error      { return nil }
 
-type issue94Engine struct{}
+type issue94Engine struct {
+	openError func(string) error
+}
 
-func (issue94Engine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
-	if issue94DeadRelease != "" && id == issue94DeadRelease {
-		if issue94DeadErr != nil {
-			return nil, issue94DeadErr
+func (e issue94Engine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+	if e.openError != nil {
+		if err := e.openError(id); err != nil {
+			return nil, err
 		}
-		return nil, core.ErrNotFound
 	}
 	return &issue94Source{bytes.NewReader(bytes.Repeat([]byte("x"), 65536)), id}, nil
 }
@@ -65,6 +67,11 @@ func (tr *issue94Transcoder) Decide(info core.MediaInfo, caps core.ClientCaps, o
 }
 
 func issue94Fixture(t *testing.T, with720 bool, profile string, opts ...func(*testServerDeps)) (*fixture, *playback.Manager) {
+	t.Helper()
+	return issue94FixtureWithEngine(t, with720, profile, issue94Engine{}, opts...)
+}
+
+func issue94FixtureWithEngine(t *testing.T, with720 bool, profile string, engine issue94Engine, opts ...func(*testServerDeps)) (*fixture, *playback.Manager) {
 	t.Helper()
 	cfg := config.Defaults(t.TempDir())
 	if profile != "default" {
@@ -86,7 +93,7 @@ func issue94Fixture(t *testing.T, with720 bool, profile string, opts ...func(*te
 	fixtureOpts := append([]func(*testServerDeps){func(d *testServerDeps) { d.DisableEnrichment = true }}, opts...)
 	f := newFixture(fixtureOpts...)
 	tr := &issue94Transcoder{newFakeTranscoder(core.Decision{})}
-	mgr, err := playback.New(playback.Deps{Catalog: f.catalog, Resolver: rs, Engine: issue94Engine{}, Transcoder: tr, SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return rs.ProfileFor(c, u) }, NativeProbe: func(_ context.Context, s core.MediaSource) (*core.MediaInfo, error) {
+	mgr, err := playback.New(playback.Deps{Catalog: f.catalog, Resolver: rs, Engine: engine, Transcoder: tr, SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return rs.ProfileFor(c, u) }, NativeProbe: func(_ context.Context, s core.MediaSource) (*core.MediaInfo, error) {
 		info := sampleInfo
 		info.Streams = append([]core.StreamInfo(nil), sampleInfo.Streams...)
 		if s.ReleaseID() == "sd" {
@@ -220,12 +227,6 @@ func TestIssue94MobileCappedCopy(t *testing.T) {
 	}
 }
 
-// issue94DeadRelease makes the fixture engine fail to open that release.
-var issue94DeadRelease string
-
-// issue94DeadErr is the error that release's open fails with (default not found).
-var issue94DeadErr error
-
 // issue94MobileHeaders returns Plezy-on-Android request headers for a device.
 func issue94MobileHeaders(client string) []string {
 	return []string{"X-Plex-Client-Identifier", client, "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
@@ -269,9 +270,14 @@ func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
 			var mu sync.Mutex
 			now := time.Now()
 			clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
-			f, m := issue94Fixture(t, true, "min1080fb", func(d *testServerDeps) { setDepsNow(d, clock) })
-			issue94DeadRelease = ""
-			t.Cleanup(func() { issue94DeadRelease, issue94DeadErr = "", nil })
+			var releaseDead atomic.Bool
+			engine := issue94Engine{openError: func(id string) error {
+				if id == "hd" && releaseDead.Load() {
+					return cmp.Or(c.deadErr, core.ErrNotFound)
+				}
+				return nil
+			}}
+			f, m := issue94FixtureWithEngine(t, true, "min1080fb", engine, func(d *testServerDeps) { setDepsNow(d, clock) })
 			hdr := issue94MobileHeaders("phone")
 			v, _ := url.ParseQuery(issue94Query("trans-id", 2000))
 			v.Del("videoResolution")
@@ -290,9 +296,7 @@ func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
 			mu.Lock()
 			now = now.Add(c.wait + 5*time.Second)
 			mu.Unlock()
-			if c.dead {
-				issue94DeadRelease, issue94DeadErr = "hd", c.deadErr
-			}
+			releaseDead.Store(c.dead)
 			client := cmp.Or(c.client, "phone")
 			q := issue94Query("trans-id-2", 2000)
 			if c.offset != "" {

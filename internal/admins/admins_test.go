@@ -44,6 +44,8 @@ func TestRoleAllows(t *testing.T) {
 		{co, "POST", "/api/plugins/{id}/enable", false},
 		{co, "POST", "/api/plugins/{id}/disable", true},
 		{mod, "GET", "/ether/api/viewers", false},
+		{co, "GET", "/api/cache/vault/releases", true},
+		{co, "GET", "/api/cache/vault/fetches", false},
 	}
 	for _, tc := range cases {
 		if got := tc.role.Allows(tc.method, tc.path); got != tc.want {

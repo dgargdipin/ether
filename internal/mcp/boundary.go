@@ -3,7 +3,10 @@ package mcp
 import (
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
 // Request-boundary validation, mirroring appkit-mcp's boundary module:
@@ -19,7 +22,7 @@ type boundaryViolation struct {
 	message string
 }
 
-func checkBoundary(r *http.Request, allowedHosts, allowedOrigins []string) *boundaryViolation {
+func checkBoundary(r *http.Request, base string, allowedHosts, allowedOrigins []string) *boundaryViolation {
 	host := strings.ToLower(strings.TrimSpace(r.Host))
 	if host == "" {
 		return &boundaryViolation{status: http.StatusMisdirectedRequest, code: -32001, message: "Misdirected Request"}
@@ -27,7 +30,7 @@ func checkBoundary(r *http.Request, allowedHosts, allowedOrigins []string) *boun
 	if !hostAllowed(host, allowedHosts) {
 		return &boundaryViolation{status: http.StatusMisdirectedRequest, code: -32001, message: "Misdirected Request"}
 	}
-	if origin := r.Header.Get("Origin"); origin != "" && !originAllowed(r, origin, allowedOrigins) {
+	if origin := r.Header.Get("Origin"); origin != "" && !originAllowed(origin, base, allowedOrigins) {
 		return &boundaryViolation{status: http.StatusForbidden, code: -32001, message: "Origin not allowed"}
 	}
 	return nil
@@ -50,15 +53,39 @@ func hostAllowed(hostport string, allowed []string) bool {
 	return false
 }
 
-func originAllowed(r *http.Request, origin string, allowed []string) bool {
+func originAllowed(origin, base string, allowed []string) bool {
 	for _, a := range allowed {
 		if strings.TrimSpace(a) == origin {
 			return true
+		}
+	}
+	return sameOrigin(origin, base)
+}
+
+func requestOrigin(r *http.Request, external func(*http.Request) string) string {
+	if external != nil {
+		if base := external(r); base != "" {
+			return base
 		}
 	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	return origin == scheme+"://"+r.Host
+	return scheme + "://" + r.Host
+}
+
+func sameOrigin(origin, base string) bool {
+	if origin == base {
+		return true
+	}
+	// Browsers omit default ports, and OAuth clients may send the port
+	// as written in their server address.
+	if !clientnet.ValidOrigin(origin) || !clientnet.ValidOrigin(base) || origin == "" || base == "" {
+		return false
+	}
+	got, _ := url.Parse(origin)
+	want, _ := url.Parse(base)
+	return clientnet.RequestOrigin{Scheme: got.Scheme, Host: got.Host}.CanonicalBase("") ==
+		clientnet.RequestOrigin{Scheme: want.Scheme, Host: want.Host}.CanonicalBase("")
 }

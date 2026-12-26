@@ -601,7 +601,7 @@ func (m *Manager) AISearchGranted(ctx context.Context, pluginID string) bool {
 	if m == nil || m.store == nil || pluginID == "" {
 		return false
 	}
-	r, err := m.store.record(ctx, pluginID)
+	r, err := m.store.cachedRecord(ctx, pluginID)
 	if err != nil || !r.Enabled {
 		return false
 	}
@@ -961,7 +961,7 @@ func (h *host) AIComplete(ctx context.Context, req AICompleteRequest) (AIComplet
 		return AICompleteResponse{}, err
 	}
 	level := normLevel(r.Manifest.Ether.Permissions.AI)
-	if err := h.deny(r, g, "ai", level, AIPermissionAllowsComplete); err != nil {
+	if err := h.deny(ctx, r, g, "ai", level, AIPermissionAllowsComplete); err != nil {
 		return AICompleteResponse{}, err
 	}
 
@@ -971,15 +971,15 @@ func (h *host) AIComplete(ctx context.Context, req AICompleteRequest) (AIComplet
 	if path != "" {
 		if isClientRequestPath(path) {
 			if !isActiveSearchRoute(r.Manifest, path, callQuery) {
-				h.noteDenied("ai_client_path")
+				h.noteDenied(ctx, "ai_client_path")
 				return AICompleteResponse{}, fmt.Errorf("%w: ai.complete cannot run on viewer or client request path %s", ErrPermissionDenied, path)
 			}
-			if err := h.deny(r, g, "ai.search", level, AIPermissionAllowsSearch); err != nil {
+			if err := h.deny(ctx, r, g, "ai.search", level, AIPermissionAllowsSearch); err != nil {
 				return AICompleteResponse{}, err
 			}
 			isSearchPath = true
 		} else if !AICompleteAllowedPath(r.Manifest, path, isBackgroundCall(ctx) || wasm.IsBackgroundCall(ctx)) {
-			h.noteDenied("ai_client_path")
+			h.noteDenied(ctx, "ai_client_path")
 			return AICompleteResponse{}, fmt.Errorf("%w: ai.complete cannot run on viewer or client request path %s", ErrPermissionDenied, path)
 		}
 	}

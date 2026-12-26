@@ -11,6 +11,16 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 });
 
+async function deleteRule(ruleNumber: number) {
+  const row = screen.getByRole("button", { name: `Edit rule ${ruleNumber}` }).closest("li")!;
+  fireEvent.click(within(row).getByRole("button", { name: "More actions" }));
+  const name = `Delete rule ${ruleNumber}`;
+  await settleUi(() => {
+    expect(screen.getByRole("menuitem", { name })).toBeInTheDocument();
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
 describe("Library visibility", () => {
   it.each(["hidden", "shown"])(
     "browses %s rules with the shared catalog search",
@@ -134,7 +144,7 @@ describe("Library visibility", () => {
     expect(fake.state.calls.find((c) => c.path.includes("preview"))?.body).toMatchObject({
       libraryId: 1,
     });
-    fireEvent.click(screen.getByRole("button", { name: "Delete rule 1" }));
+    await deleteRule(1);
     await settleUi(() => {
       expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
     });
@@ -494,7 +504,7 @@ describe("Library visibility", () => {
     });
 
     // Deleting the Hide rule leaves only the Show rule -> fallback defaults to Hide with hint.
-    fireEvent.click(screen.getByRole("button", { name: "Delete rule 2" }));
+    await deleteRule(2);
     await settleUi(() => {
       expect(within(fallbackGroup()).getByRole("radio", { name: "Hide" })).toBeChecked();
       expect(
@@ -560,8 +570,8 @@ describe("Library visibility", () => {
     });
 
     // Clear stored rules and create a new Specific titles rule from the picker.
-    fireEvent.click(screen.getByRole("button", { name: "Delete rule 2" }));
-    fireEvent.click(screen.getByRole("button", { name: "Delete rule 1" }));
+    await deleteRule(2);
+    await deleteRule(1);
     fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
     fireEvent.click(
       within(screen.getByRole("radiogroup", { name: "Rule action" })).getByRole("radio", {

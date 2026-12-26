@@ -53,7 +53,7 @@ func (a *App) prefetchContinuationSearches(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	libraries := serverLibraries(cfg)
+	libraries := serverLibraries(a.spikeLibrary != nil)
 	visibility := experienceVisibility(a.safety, a.catalog.CachedGet, nil, nil, libraries)
 	visibility.SectionFor = brokerSectionFor(visibility.SectionFor)
 	ctx = core.WithLocalResponse(ctx)
@@ -160,6 +160,7 @@ func (a *App) registerWarmingControls(mux interface {
 			return
 		}
 		a.cachefill.Wake()
+		a.invalidateCacheSnapshots()
 		w.WriteHeader(http.StatusNoContent)
 	})
 }

@@ -72,11 +72,14 @@ func memoryCeiling(cgroupLimit, physicalRAM uint64, swap swapAvailability) int64
 
 var optionalMemoryPressure atomic.Bool
 
+// MemoryPressure reports the memory guard's latest pressure assessment.
+func MemoryPressure() bool { return optionalMemoryPressure.Load() }
+
 // OptionalMemoryLimit lowers playback retention before the next heap target
 // runs into the live heap. It never changes the user's GC configuration.
 func OptionalMemoryLimit() int64 {
 	limit := debug.SetMemoryLimit(-1)
-	if optionalMemoryPressure.Load() {
+	if MemoryPressure() {
 		return limit / 2
 	}
 	return limit
@@ -125,6 +128,7 @@ func readGCSample() gcSample {
 // when the limit came from GOMEMLIMIT: the runtime limit is then fixed.
 func watchMemoryLimit(log *slog.Logger, adjustable bool, ceiling int64) {
 	prev := readGCSample()
+	pressureLimit := effectiveEncoderMemory().heapLimit
 	warned := false
 	const sampleInterval = 2 * time.Second
 	nextCheck := time.Now().Add(guardInterval)
@@ -132,28 +136,40 @@ func watchMemoryLimit(log *slog.Logger, adjustable bool, ceiling int64) {
 	defer t.Stop()
 	for now := range t.C {
 		cur := readGCSample()
+		encoderMemory.Lock()
 		limit := debug.SetMemoryLimit(-1)
-		updateOptionalMemoryPressure(cur.live, limit)
+		pressureBound := limit
+		if pressureLimit > 0 {
+			pressureBound = min(limit, pressureLimit)
+		}
+		updateOptionalMemoryPressure(cur.live, pressureBound)
 		if now.Before(nextCheck) {
+			encoderMemory.Unlock()
 			continue
 		}
 		nextCheck = now.Add(guardInterval)
 		bound := ceiling
-		if !adjustable {
+		reserved := len(encoderMemory.running) > 0
+		if !adjustable || reserved {
 			bound = 0
 		}
 		next, thrashing := guardDecision(prev, cur, limit, bound)
 		prev = cur
+		if next > 0 {
+			debug.SetMemoryLimit(next)
+		}
+		encoderMemory.Unlock()
 		switch {
 		case !thrashing:
 		case next > 0:
-			debug.SetMemoryLimit(next)
 			log.Warn("memory limit raised: the garbage collector was using most of the CPU because the live heap is close to the limit",
 				"live_mib", cur.live>>20, "old_limit_mib", limit>>20, "new_limit_mib", next>>20, "ceiling_mib", ceiling>>20)
 		case !warned:
 			warned = true
 			hint := "the limit is already at the container/RAM ceiling"
-			if !adjustable {
+			if reserved {
+				hint = "memory is reserved for software video processing"
+			} else if !adjustable {
 				hint = "GOMEMLIMIT is set in the environment; raise or remove it"
 			}
 			log.Warn("garbage collector is using most of the CPU because the live heap is close to the memory limit",

@@ -4,45 +4,6 @@
 @import "@braedonsaunders/appkit-ui/styles.css";
 @import "@braedonsaunders/appkit-dashboard/primitives.css";
 
-/* Console redesign mockup A "Sharper": same look, readable. Dark theme only.
- * Text levels fg / fg-muted / fg-subtle all reach 4.5:1 on bg, surface and
- * elevated; form-control boundaries and the switch OFF track reach 3:1. */
-.dark {
-  --ch-fg-muted: 170 182 199;
-  --ch-fg-subtle: 130 145 166;
-  /* Teal text on primary-subtle chips was 3.81:1; this step is 5.09:1. */
-  --ch-primary: 45 212 191;
-  --ch-primary-hover: 94 234 212;
-  --ch-primary-active: 153 246 228;
-  /* Boundary for form controls (3.75:1 on surface), switch OFF track. */
-  --ch-control-border: 100 116 139;
-  /* Selected segment fill (3.07:1 on the track). */
-  --ch-segment-selected: 88 102 125;
-}
-.dark
-  :is(input, textarea, select):not([type="checkbox"], [type="radio"], [role="switch"]):not(
-    :focus
-  ):not(:focus-visible),
-.dark button[aria-haspopup="listbox"].border-border:not(:focus-visible),
-.dark button.border-border.bg-surface.text-left:not(:focus-visible) {
-  border-color: rgb(var(--ch-control-border));
-}
-.dark input[role="switch"]:not(:checked) + span {
-  background-color: rgb(var(--ch-control-border));
-}
-/* Segmented control: the selected segment is a visible fill. */
-.dark [role="radiogroup"] > [role="radio"][aria-checked="true"] {
-  background-color: rgb(var(--ch-segment-selected));
-  color: rgb(var(--ch-fg));
-  font-weight: 600;
-}
-.dark aside nav a[aria-current="page"]::before {
-  /* The library's bar class ships without `content`, so no bar was drawn at all. */
-  content: "";
-  width: 3px;
-  background-color: rgb(var(--ch-primary));
-}
-
 @source "./";
 /* AppKit's agent panel (Ask Ether, Studio, Describe a collection) styles with
  * Tailwind classes the console must generate; without them its composer's
@@ -69,6 +30,11 @@
     --on-scrim: rgb(var(--ch-fg));
     --series-up: #6366f1;
   }
+}
+
+/* Match the dimmed backdrop of AppKit's other modal dialogs. */
+[role="dialog"][aria-labelledby="appkit-confirm-title"] > .bg-overlay[aria-hidden="true"] {
+  background-color: rgb(var(--ch-overlay) / 0.5);
 }
 
 /* Styled checkboxes across dark and light surfaces (AppKit Checkbox and
@@ -162,16 +128,236 @@ body {
   position: relative;
 }
 
-/* Short windows need to scroll the band as well so wrapped controls can't
- * leave the content with no usable viewport. */
-@media (max-height: 32rem) {
-  .domain-page {
+/* Workspace and DomainPage outer wrappers only scroll below lg / on short
+ * windows; never reserve a desktop scrollbar gutter around the page header. */
+.domain-page,
+.workspace-scroll-root {
+  scrollbar-gutter: auto;
+}
+
+/* Phones (< 1024px) and short/landscape windows scroll the page band and body
+ * together as one scroll container so headers, status strips, and tabs never
+ * squeeze the content into a tiny inner scroll window. Desktop (>= 1024px and
+ * > 512px tall) is untouched. */
+@media (max-width: 63.99rem), (max-height: 32rem) {
+  .domain-page,
+  .workspace-scroll-root:not([data-fixed-workspace]) {
     overflow-y: auto;
+    overflow-x: clip;
   }
 
-  .domain-page-scroll {
+  .domain-page-scroll,
+  .workspace-scroll-pane,
+  .workspace-scroll-root:not([data-fixed-workspace]) > .app-scroll:not([data-keep-inner-scroll]) {
     flex: 1 0 auto;
     overflow: visible;
+    scrollbar-gutter: auto;
+  }
+
+  .panel-head {
+    position: static;
+  }
+
+  .poster-card-title {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
+}
+
+/* Landscape phones: keep top header and bottom tab bar compact so the page
+ * keeps as much vertical room as possible. */
+@media (max-height: 32rem) {
+  .ether-shell > div > div > header {
+    height: 2.75rem;
+  }
+
+  .ether-shell > div > div > nav[aria-label] > a,
+  .ether-shell > div > div > nav[aria-label] > button {
+    padding-top: 0.25rem;
+    padding-bottom: 0.25rem;
+  }
+}
+
+/* Phones (portrait < 768px and landscape <= 512px tall):
+ * - content drawers go full-screen with reachable wrapped header/footer actions;
+ * - small buttons, icon controls, tabs and menu items reach >= 40px touch targets.
+ * Desktop (>= 768px and > 512px tall) is completely untouched. */
+@media (max-width: 47.99rem), (max-height: 32rem) {
+  .ether-drawer-panel {
+    width: 100% !important;
+    max-width: none !important;
+    border-left-width: 0 !important;
+    border-right-width: 0 !important;
+  }
+
+  .ether-drawer-panel > header {
+    gap: 0.75rem;
+    padding: 0.75rem 1rem;
+  }
+
+  .ether-drawer-panel > header:has(> div:first-child > p) {
+    align-items: flex-start;
+  }
+
+  .ether-drawer-panel > header > div:first-child {
+    flex: 1 1 0%;
+    min-width: 0;
+  }
+
+  .ether-drawer-panel > header h2 {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+
+  [data-drawer-layer] .rounded-2xl:has(> textarea) > textarea {
+    height: auto;
+    min-height: 4rem;
+    line-height: 1.35;
+  }
+
+  .ether-drawer-panel > header button,
+  [data-drawer-layer] aside > header button {
+    min-width: 2.5rem;
+    min-height: 2.5rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ether-drawer-panel > div:has(> nav[role="tablist"]) {
+    padding-inline: 1rem;
+  }
+
+  .ether-drawer-panel > footer {
+    flex-wrap: wrap;
+    padding: 0.625rem 1rem;
+    padding-bottom: max(0.625rem, env(safe-area-inset-bottom));
+  }
+
+  /* Ensure touch targets across shell controls and drawers are >= 40px. */
+  :is(.ether-shell, [data-drawer-layer])
+    :is(button, a):is(.h-7, .h-8, .h-9, .size-7, .size-8, .size-9):not([data-compact-touch]) {
+    min-height: 2.5rem;
+  }
+
+  :is(.ether-shell, [data-drawer-layer])
+    :is(button, a):is(.size-7, .size-8, .size-9):not([data-compact-touch]) {
+    min-width: 2.5rem;
+  }
+
+  :is(.ether-shell, [data-drawer-layer]) nav[role="tablist"] [role="tab"] {
+    min-height: 2.5rem;
+  }
+
+  [role="menu"] :is([role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]) {
+    min-height: 2.5rem;
+  }
+}
+
+@media (max-height: 32rem) {
+  .ether-drawer-panel > header {
+    padding-block: 0.5rem;
+  }
+
+  .ether-drawer-panel > footer {
+    padding-block: 0.5rem;
+  }
+}
+
+/* Tablets and landscape phones (768px–1279px) where data tables render instead
+ * of stacked cards: enforce minimum column widths so text never crushes before
+ * horizontal scrolling engages inside the table's own container, and keep the
+ * first column pinned while scrolling. Desktop (>= 1280px) is untouched. */
+@media (min-width: 48rem) and (max-width: 79.99rem) {
+  :is(.overflow-x-auto, .overflow-auto):has(> table) {
+    overscroll-behavior-x: contain;
+  }
+
+  :is(.overflow-x-auto, .overflow-auto) > table {
+    table-layout: auto;
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+
+  :is(.overflow-x-auto, .overflow-auto) > table thead th {
+    white-space: nowrap;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  :is(.overflow-x-auto, .overflow-auto) > table tbody tr:not(:last-child) > :is(td, th) {
+    border-bottom: 1px solid var(--color-border-subtle);
+  }
+
+  /* Zero-height block struts establish an intrinsic column width floor across
+   * all browsers (including engines that ignore min-width on table-cell). */
+  :is(.overflow-x-auto, .overflow-auto)
+    > table
+    thead
+    th:not(:empty):not([colspan]):not(:has(> input[type="checkbox"]:only-child))::after,
+  :is(.overflow-x-auto, .overflow-auto)
+    > table:not(:has(> thead))
+    tbody
+    tr:first-child
+    > td:not(:empty):not([colspan]):not(:has(> input[type="checkbox"]:only-child))::after {
+    content: "";
+    display: block;
+    width: 6.5rem;
+    height: 0;
+    line-height: 0;
+    font-size: 0;
+    overflow: hidden;
+  }
+
+  :is(.overflow-x-auto, .overflow-auto)
+    > table
+    thead
+    th:first-child:not(:empty):not([colspan]):not(:has(> input[type="checkbox"]:only-child))::after,
+  :is(.overflow-x-auto, .overflow-auto)
+    > table:not(:has(> thead))
+    tbody
+    tr:first-child
+    > td:first-child:not(:empty):not([colspan]):not(
+      :has(> input[type="checkbox"]:only-child)
+    )::after {
+    /* Icon columns can keep their explicit width instead of reserving room for text. */
+    width: var(--table-first-column-floor, 10.5rem);
+  }
+
+  :is(.overflow-x-auto, .overflow-auto) > table :is(th, td):first-child:not([colspan]) {
+    position: sticky;
+    left: 0;
+    box-shadow: inset -1px 0 0 var(--color-border-subtle);
+  }
+
+  :is(.overflow-x-auto, .overflow-auto) > table thead th:first-child:not([colspan]) {
+    z-index: 20;
+    background-color: var(--color-bg-subtle);
+  }
+
+  :is(.overflow-x-auto, .overflow-auto) > table tbody :is(td, th):first-child:not([colspan]) {
+    z-index: 1;
+    background-color: var(--color-surface);
+  }
+
+  :is(.overflow-x-auto, .overflow-auto)
+    > table
+    tbody
+    tr:hover
+    > :is(td, th):first-child:not([colspan]) {
+    background-color: var(--color-surface-hover);
+  }
+
+  :is(.overflow-x-auto, .overflow-auto)
+    > table
+    tbody
+    tr[data-state="selected"]
+    > :is(td, th):first-child:not([colspan]) {
+    background-color: var(--color-bg-subtle);
   }
 }
 
@@ -202,6 +388,18 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
 }
 
 @layer utilities {
+  /* A notice or error box straight inside a settings card (SettingsSection) sits
+     where the card's rows sit, instead of filling the card from edge to edge. */
+  section > .divide-y > :is([role="alert"], [role="status"]).rounded-lg.border {
+    width: auto;
+    margin: 1rem;
+  }
+  @media (width >= 40rem) {
+    section > .divide-y > :is([role="alert"], [role="status"]).rounded-lg.border {
+      margin-inline: 1.25rem;
+    }
+  }
+
   /* Horizontal poster rows: scroll-snap like a TV shelf, no visible scrollbar. */
   .shelf {
     scroll-snap-type: x proximity;
@@ -248,7 +446,7 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   }
 }
 
-/* Continuum identity: static in the shell, drawn once for a document cold start. */
+/* Continuum identity in the shell and loading states. */
 .ether-logo {
   --ether-ink: #1c2927;
   --ether-accent: #087f76;
@@ -267,14 +465,6 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   stroke-dasharray: 1;
   stroke-dashoffset: 0;
 }
-.ether-logo[data-motion="intro"] .ether-trace {
-  animation: ether-draw 0.8s cubic-bezier(0.22, 0.68, 0.16, 1) var(--ether-delay, 0s) backwards;
-}
-.ether-logo[data-motion="intro"] .ether-signal {
-  animation:
-    ether-draw 0.8s cubic-bezier(0.22, 0.68, 0.16, 1) var(--ether-delay, 0s) backwards,
-    ether-breathe 5s ease-in-out 2s infinite;
-}
 .ether-logo[data-motion="loop"] .ether-signal {
   animation: ether-breathe 3s ease-in-out infinite;
 }
@@ -286,47 +476,13 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   place-items: center;
   background: var(--color-bg);
   opacity: 1;
-  transition: opacity 0.4s ease;
+  overflow: hidden;
+  transition-property: opacity;
+  transition-timing-function: ease;
 }
 .ether-splash-fading {
   opacity: 0;
   pointer-events: none;
-}
-.ether-splash-center {
-  width: min(420px, 76vw);
-  text-align: center;
-}
-.ether-splash-center p {
-  margin-top: 28px;
-  color: var(--color-fg-muted);
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.16em;
-  animation: ether-caption 0.6s ease 1.15s backwards;
-}
-.ether-splash-progress {
-  height: 2px;
-  width: 90px;
-  background: var(--color-border);
-  border-radius: 3px;
-  overflow: hidden;
-  margin: 32px auto 0;
-}
-.ether-splash-progress::after {
-  content: "";
-  display: block;
-  height: 100%;
-  background: #087f76;
-  transform-origin: left;
-  animation: ether-progress 2s ease-out both;
-}
-.dark .ether-splash-progress::after {
-  background: #52dfc5;
-}
-@keyframes ether-draw {
-  from {
-    stroke-dashoffset: 1;
-  }
 }
 @keyframes ether-breathe {
   0%,
@@ -337,20 +493,6 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   }
   45% {
     opacity: 0.5;
-  }
-}
-@keyframes ether-caption {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-}
-@keyframes ether-progress {
-  from {
-    transform: scaleX(0);
-  }
-  to {
-    transform: scaleX(1);
   }
 }
 .ether-approve {
@@ -520,8 +662,6 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
 @media (prefers-reduced-motion: reduce) {
   .ether-logo .ether-trace,
   .ether-logo .ether-signal,
-  .ether-splash-center p,
-  .ether-splash-progress::after,
   .ether-approve-pop,
   .ether-approve-check,
   .ether-approve-glow,
@@ -547,9 +687,6 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   .ether-approve-ring,
   .ether-approve-burst {
     display: none;
-  }
-  .ether-splash {
-    transition: none;
   }
 }
 
@@ -666,16 +803,6 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
   content: none;
 }
 
-/* A settings card whose rows are all held back by their tier would show an
- * empty title. Its body (`divide-y`) then holds only `data-setting-hidden`
- * markers, so hide the card. Any other child (a row, a banner, a "More
- * options" disclosure) keeps it. */
-section:has(> .divide-y > [data-setting-hidden]):not(
-    :has(> .divide-y > :not([data-setting-hidden]))
-  ) {
-  display: none;
-}
-
 /* A ⌘K jump points at one setting row for a moment. */
 .setting-focus {
   border-radius: 0.5rem;
@@ -743,4 +870,26 @@ section:has(> .divide-y > [data-setting-hidden]):not(
 
 .page-tabs [role="tab"] > [aria-hidden="true"] {
   display: none;
+}
+
+/* Keep indeterminate progress bars visible across the entire animation cycle
+ * (including 0%/100% and reduced motion) so uncounted phases like database
+ * integrity checks never look stuck at an empty 0% track. */
+@keyframes appkit-indeterminate {
+  0%,
+  100% {
+    transform: translateX(75%);
+  }
+  25% {
+    transform: translateX(150%);
+  }
+  75% {
+    transform: translateX(0%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [role="progressbar"]:not([aria-valuenow]) > div {
+    transform: translateX(75%);
+  }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sourceImportError } from "../pages/livetv/sourceErrors";
+import { keptChannelsNote, sourceImportError } from "../pages/livetv/sourceErrors";
 describe("source import errors", () => {
   it.each([
     [
@@ -40,4 +40,14 @@ describe("source import errors", () => {
     expect(sourceImportError("unknown private error", false)).toContain(
       "No channels were changed.",
     ));
+
+  it("names the channels a refresh couldn't update", () => {
+    expect(keptChannelsNote({})).toBeNull();
+    expect(keptChannelsNote({ keptChannels: ["News"], keptChannelCount: 1 })).toBe(
+      "The last refresh couldn't use the new streams for News. It still plays its earlier streams.",
+    );
+    expect(keptChannelsNote({ keptChannels: ["News", "Sport"], keptChannelCount: 5 })).toBe(
+      "The last refresh couldn't use the new streams for 5 channels: News, Sport and 3 more. They still play their earlier streams.",
+    );
+  });
 });

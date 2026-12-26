@@ -19,6 +19,9 @@ const (
 	MatroskaHeaderName = transcode.MatroskaHeaderName
 )
 
+// EncoderPacedHeader identifies segment responses paced by the encoder.
+const EncoderPacedHeader = core.EncoderPacedHeader
+
 var ErrTooManyTranscodes = transcode.ErrTooManyTranscodes
 
 type TranscodePolicy = transcode.Policy
@@ -83,6 +86,10 @@ func SupportsDVProfile(c ClientCaps, profile int) bool {
 	return transcode.SupportsDVProfile(c, profile)
 }
 
+func CanCopyDV81InFMP4HLS(v *StreamInfo, c ClientCaps) bool {
+	return transcode.CanCopyDV81InFMP4HLS(v, c)
+}
+
 func HasHDR10Base(v *StreamInfo, caps ClientCaps) bool {
 	return transcode.HasHDR10Base(v, caps)
 }
@@ -115,10 +122,6 @@ func HLSContainer(caps ClientCaps, videoCodec, audioCodec string) string {
 
 func HLSVideoCopyOK(caps ClientCaps, codec string) bool {
 	return transcode.HLSVideoCopyOK(caps, codec)
-}
-
-func SegmentedVideoCopyOK(caps ClientCaps, codec string) bool {
-	return transcode.SegmentedVideoCopyOK(caps, codec)
 }
 
 func SegmentedAudioCopyOK(caps ClientCaps, codec string) bool {

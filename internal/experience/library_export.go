@@ -2,9 +2,6 @@ package experience
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strconv"
 
@@ -35,6 +32,9 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 		ctx = core.WithLibraryVisibilityScope(ctx, filter)
 	}
 	limit = min(max(limit, 1), 250)
+	if after.IsLocalFileKey() {
+		return s.exportPersonalVideos(ctx, scope, after, limit)
+	}
 	// An export row shows list facts (genres, directors, three cast) and
 	// carries what this viewer's policy reads; a title availability judges
 	// on its facts comes back in full. Detail stays with one-title reads.
@@ -55,13 +55,49 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 	if len(page.Items) > 0 {
 		result.Next = page.Items[len(page.Items)-1].Key
 	}
+	ctx = s.d.Visibility.PrepareLocalMovies(ctx, v, page.Items)
 	candidates := s.d.Visibility.Available(ctx, v, page.Items)
 	for _, t := range candidates {
 		if s.d.Visibility.Playable(ctx, v, &t) {
 			result.Items = append(result.Items, t)
 		}
 	}
+	if result.Done && scope.stored.HasFolderSources() && len(page.Items) < limit {
+		personal, err := s.exportPersonalVideos(ctx, scope, 0, limit-len(page.Items))
+		if err != nil {
+			return frontend.LibraryExportPage{}, err
+		}
+		if len(personal.Items) > 0 {
+			result.Items = append(result.Items, personal.Items...)
+			result.Next = personal.Next
+			result.Done = personal.Done
+		}
+	}
 	return result, nil
+}
+
+func (s *Service) exportPersonalVideos(ctx context.Context, scope exportScope, after core.RatingKey, limit int) (frontend.LibraryExportPage, error) {
+	page := frontend.LibraryExportPage{Done: true, Next: after, Items: []core.Title{}}
+	exporter, ok := s.d.LocalPersonal.(interface {
+		ExportVideos(context.Context, *core.User, core.Library, core.RatingKey, int) ([]core.Title, error)
+	})
+	if !ok || !scope.stored.HasFolderSources() || s.d.Protocol != "xtream" ||
+		!s.localPersonalLibraryAllowed(ctx, scope.viewer, scope.stored.ID) {
+		return page, nil
+	}
+	items, err := exporter.ExportVideos(ctx, scope.viewer, scope.stored, after, limit)
+	if err != nil {
+		return page, err
+	}
+	page.Done = len(items) < limit
+	if len(items) > 0 {
+		page.Next = items[len(items)-1].Key
+	}
+	for index := range items {
+		items[index].Type = scope.library.Type
+	}
+	page.Items = items
+	return page, nil
 }
 
 // exportScope is what an export of viewID reads besides the library: the
@@ -69,6 +105,7 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 type exportScope struct {
 	viewer  *core.User
 	library Library
+	stored  core.Library
 	ex      LibraryPageExclusions
 	filter  core.Filter
 	none    bool
@@ -99,7 +136,7 @@ func (s *Service) exportScope(ctx context.Context, viewer *core.Viewer, viewID s
 		lib := Library{ID: int(stored.ID), Name: stored.Name, Type: mt, Virtual: !core.IsBuiltinLibrary(stored.ID)}
 		f := s.libraryBrowseFilter(ctx, v, stored, core.Filter{Type: mt, MaxContentRating: v.MaxContentRating})
 		f.Type = mt
-		out = exportScope{viewer: v, library: lib, filter: f}
+		out = exportScope{viewer: v, library: lib, stored: stored, filter: f}
 	} else {
 		if !SectionAllowed(v, id) {
 			return exportScope{}, core.ErrNotFound
@@ -127,71 +164,6 @@ func (s *Service) exportScope(ctx context.Context, viewer *core.Viewer, viewID s
 		}
 	}
 	return out, nil
-}
-
-// ExportPolicy stamps every input of viewer's export of viewID except
-// catalogue content and availability: the active viewer's restrictions,
-// the view's library, hidden titles, blocked facts, the plex.tv share
-// predicate, what the access policy reads and the viewer's catalogue rules.
-// The host adds its policy generations; equal stamps mean the export
-// ExportLibraryPage builds differs only by what the catalogue holds.
-func (s *Service) ExportPolicy(ctx context.Context, viewer *core.Viewer, _ core.Device, viewID string) (frontend.ExportPolicy, error) {
-	ctx = core.WithCatalogViewer(ctx, viewer)
-	scope, err := s.exportScope(ctx, viewer, viewID)
-	if err != nil {
-		return frontend.ExportPolicy{}, err
-	}
-	v, ex := scope.viewer, scope.ex
-	share := ex.Movie
-	if typ := scope.library.Type; typ == core.TypeShow || typ == core.TypeSeason || typ == core.TypeEpisode {
-		share = ex.Television
-	}
-	var rules int64
-	rulesJudged := false
-	if s.d.ViewerRules != nil {
-		rules, rulesJudged = s.d.ViewerRules(v)
-	}
-	facts := s.d.Visibility.TitleFacts(v)
-	sections := append([]core.LibraryID(nil), v.AllowedLibraries...)
-	if v.IsOwner {
-		sections = nil
-	}
-	stamp := struct {
-		Viewer                      int64
-		Owner                       bool
-		MaxRating                   string
-		Sections                    []core.LibraryID
-		Library                     int
-		Type                        core.MediaType
-		None                        bool
-		Hidden                      []core.RatingKey
-		Genres, Keywords            []string
-		Ratings, NotRatings         []string
-		MinRating, ShareMax         string
-		Collections, NotCollections []string
-		Facts                       core.TitleFacts
-		Rules                       int64
-		RulesJudged                 bool
-		ExtraRules                  []core.LibraryExclusion
-		ExtraFallback               string
-		CatalogueSources            []string
-		CollectionMembers           int64
-		RequireTags, NotTags        []string
-	}{v.ID, v.IsOwner, v.MaxContentRating, sections, scope.library.ID, scope.library.Type, scope.none, ex.Keys, ex.ExcludeGenres, ex.ExcludeKeywords,
-		share.ContentRatings, share.ExcludeContentRatings, share.MinContentRating, share.MaxContentRating, share.IncludeCollectionNames, share.ExcludeCollectionNames, facts, rules, rulesJudged,
-		scope.filter.ExtraRules, scope.filter.ExtraFallback, scope.filter.CatalogueSources, scope.filter.CollectionMembers,
-		share.RequireViewerTags, share.ExcludeTags}
-	raw, err := json.Marshal(stamp)
-	if err != nil {
-		return frontend.ExportPolicy{}, err
-	}
-	sum := sha256.Sum256(raw)
-	judged := v.MaxContentRating != "" || len(sections) > 0 || len(ex.ExcludeGenres) > 0 || len(ex.ExcludeKeywords) > 0 || facts != 0 || rulesJudged ||
-		len(scope.filter.ExtraRules) > 0 || scope.filter.ExtraFallback != "" || len(scope.filter.CatalogueSources) > 0 || scope.filter.CollectionMembers > 0 ||
-		len(share.ContentRatings) > 0 || len(share.ExcludeContentRatings) > 0 || share.MinContentRating != "" || share.MaxContentRating != "" ||
-		len(share.IncludeCollectionNames) > 0 || len(share.ExcludeCollectionNames) > 0 ||
-		len(share.RequireViewerTags) > 0 || len(share.ExcludeTags) > 0
-	return frontend.ExportPolicy{Stamp: hex.EncodeToString(sum[:]), TitleJudged: judged}, nil
 }
 
 // PrepareExportVisibility shares one page's child policy decisions across

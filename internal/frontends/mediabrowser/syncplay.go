@@ -17,7 +17,6 @@ func (i *instance) syncPlayRoutes() error {
 		method, path string
 		h            http.HandlerFunc
 	}{
-		{"GET", "/GetUtcTime", i.utcTime},
 		{"POST", "/SyncPlay/New", i.syncNew},
 		{"POST", "/SyncPlay/Join", i.syncJoin},
 		{"POST", "/SyncPlay/Leave", i.syncLeave},

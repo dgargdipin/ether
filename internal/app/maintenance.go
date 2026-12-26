@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/core"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterplayback"
@@ -11,7 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/mcp"
 	"github.com/braedonsaunders/ether/internal/schedule"
-	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -42,7 +42,15 @@ func (a *App) pruners() []pruner {
 	add("collections", a.collections != nil, func(ctx context.Context) (int64, error) { return a.collections.Prune(ctx) })
 	add("plexmeta", a.plexMeta != nil, func(ctx context.Context) (int64, error) { return a.plexMeta.Prune(ctx) })
 	add("extras", a.extras != nil, func(ctx context.Context) (int64, error) { return a.extras.Prune(ctx) })
-	add("livetv", a.livetv != nil, func(ctx context.Context) (int64, error) { return a.livetv.Prune(ctx) })
+	add("livetv", a.livetv != nil, func(ctx context.Context) (int64, error) {
+		if a.liveTVRemote() {
+			return callLiveTVWorker[int64](ctx, a, "prune", liveTVWorkRequest{})
+		}
+		if !a.liveTVWorkAllowed() {
+			return 0, core.ErrNotAvailable
+		}
+		return a.livetv.Prune(ctx)
+	})
 	add("state_sync", a.state != nil, func(ctx context.Context) (int64, error) { return 0, a.state.CompactSync(ctx, time.Now()) })
 	add("identity", a.db != nil, func(ctx context.Context) (int64, error) {
 		grants, err := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil)
@@ -53,23 +61,28 @@ func (a *App) pruners() []pruner {
 	})
 	add("agent", a.agentRT != nil && a.agentRT.svc != nil, func(ctx context.Context) (int64, error) { return a.agentRT.svc.Prune(ctx) })
 	add("plugins", a.pluginsRT != nil && a.pluginsRT.mgr != nil, func(ctx context.Context) (int64, error) { return a.pluginsRT.mgr.Prune(ctx) })
+	add("plugin_shelf_publications", a.pluginsRT != nil && a.pluginsRT.pluginitems != nil, func(ctx context.Context) (int64, error) {
+		return a.pluginsRT.pluginitems.PruneShelfPublications(ctx)
+	})
 	add("migrate", a.migration != nil, func(ctx context.Context) (int64, error) { return a.migration.Prune(ctx) })
 	add("debrid", a.debrid != nil, func(ctx context.Context) (int64, error) { return a.debrid.Prune(ctx) })
 	add("experience", a.db != nil, func(ctx context.Context) (int64, error) { return experience.PruneRowViews(ctx, a.db) })
 	add("mcp", a.db != nil, func(ctx context.Context) (int64, error) { return mcp.PruneOAuth(ctx, a.db) })
 	add("sessions", a.frontends != nil && a.frontends.broker != nil, func(ctx context.Context) (int64, error) { return a.frontends.broker.Prune(ctx) })
-	add("sessions_version_ids", a.db != nil, func(ctx context.Context) (int64, error) { return sessions.PruneVersionIDs(ctx, a.db, time.Now()) })
 	add("segcache", a.cache != nil, func(ctx context.Context) (int64, error) { return a.cache.Prune(ctx) })
 	add("watchlist", a.watchlist != nil, func(ctx context.Context) (int64, error) { return a.watchlist.Prune(ctx) })
 	add("notify", a.notifications != nil, func(ctx context.Context) (int64, error) { return a.notifications.Prune(ctx) })
 	add("artwork_cache", a.cfg != nil && a.opts.DataDir != "", a.pruneArtworkCache)
+	add("client_logs", a.clientLogs != nil, func(context.Context) (int64, error) { return a.clientLogs.Prune() })
+	add("frontend_devices", a.db != nil, func(ctx context.Context) (int64, error) {
+		return store.PruneBatched(ctx, store.BackgroundDB(a.db), `DELETE FROM frontend_clients_seen WHERE (surface,device_hash) IN (SELECT surface,device_hash FROM frontend_clients_seen WHERE last_seen<? ORDER BY last_seen LIMIT ?)`, time.Now().Add(-30*24*time.Hour).Unix())
+	})
 	add("artwork", a.artwork != nil, func(ctx context.Context) (int64, error) { return a.artwork.Prune(ctx) })
-	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
 	add("pre-rolls", a.prerolls != nil, func(ctx context.Context) (int64, error) { return 0, a.prerolls.Prune(ctx) })
 	add("flows", a.flowsRT != nil && a.flowsRT.engine != nil, func(ctx context.Context) (int64, error) { return 0, a.flowsRT.engine.Prune(ctx) })
 	add("recommendations", a.personalize != nil, func(ctx context.Context) (int64, error) { return a.personalize.Prune(ctx) })
-	if p := a.deployment; p != nil {
-		if retained, ok := p.playback.(interface {
+	if pb := a.deployment.getPlayback(); pb != nil {
+		if retained, ok := pb.(interface {
 			PruneRetained(context.Context, clusterplayback.RetentionOptions) (clusterplayback.RetentionReport, error)
 		}); ok {
 			add("cluster_playback_history", true, func(ctx context.Context) (int64, error) {
@@ -78,6 +91,8 @@ func (a *App) pruners() []pruner {
 			})
 		}
 	}
+	// Last, since an update can leave it work for hours: millions of old numbers.
+	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
 	return ps
 }
 
@@ -116,6 +131,7 @@ func (a *App) maintainPollBuckets(ctx context.Context) {
 		return
 	}
 	const batch = 1000
+	ctx = store.BulkMaintenanceWrite(ctx)
 	for schedule.Wait(ctx, time.Now, time.Minute) {
 		for ctx.Err() == nil {
 			n, err := a.frontends.pollLimiter.Cleanup(ctx, batch)

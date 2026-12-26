@@ -61,10 +61,13 @@ func (s *Server) mutationKey(w http.ResponseWriter, r *http.Request, integer boo
 			writeHTTPError(w, 404)
 			return 0, false
 		}
-		title, err := s.catalog().Get(r.Context(), key)
+		title, err := s.catalogueOrLocalTitle(r.Context(), pr, key)
 		if err != nil || title == nil || !s.titleVisible(r.Context(), pr.User, title) {
 			writeHTTPError(w, 404)
 			return 0, false
+		}
+		if key.Allocated() {
+			key = title.Key
 		}
 	}
 	return key, true

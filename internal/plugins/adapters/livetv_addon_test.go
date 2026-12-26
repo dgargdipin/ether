@@ -58,7 +58,7 @@ func newAddonTV(t *testing.T, now time.Time, handler http.HandlerFunc) *addonTV 
 	mgr.RegisterRuntime("remote", factory.RuntimeFactory())
 	adapters.Attach(mgr, nil, nil, tv)
 	link := srv.URL + "/secret/manifest.json"
-	rec, err := mgr.InstallAddon(context.Background(), plugins.AddonInstall{Link: link, Roles: []plugins.Capability{plugins.CapLiveTV}})
+	rec, err := mgr.InstallAddon(context.Background(), plugins.AddonInstall{Link: link, Roles: []plugins.Capability{plugins.CapLiveTV}, LAN: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestEventAddonImportGuideAndTune(t *testing.T) {
 	adapters.Attach(mgr, nil, nil, tv)
 
 	ctx := context.Background()
-	rec, err := mgr.InstallAddon(ctx, plugins.AddonInstall{Link: srv.URL + "/key/manifest.json", Roles: []plugins.Capability{plugins.CapLiveTV}})
+	rec, err := mgr.InstallAddon(ctx, plugins.AddonInstall{Link: srv.URL + "/key/manifest.json", Roles: []plugins.Capability{plugins.CapLiveTV}, LAN: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,6 +31,17 @@ type LiveTVGroups interface {
 	GroupChannels(context.Context, *core.User, string) ([]LiveTVChannel, error)
 }
 
+// LiveGuideTabs lets an app list its guide tabs without reading the TV guide,
+// which on a large one takes a slow disk half a minute.
+type LiveGuideTabs interface {
+	// GuideTabLimits returns a digest of what this viewer may see, and whether
+	// Groups depends on what airs now: an age limit or a blocked genre.
+	GuideTabLimits(context.Context, *core.User) (limits string, guide bool, err error)
+	// GroupsAmong returns those of the groups that still have a channel for
+	// this viewer. The IDs come from Groups, asked earlier under the same limits.
+	GroupsAmong(context.Context, *core.User, []string) ([]LiveGroup, error)
+}
+
 // LiveChannelSelection reads a set of channel cards and the durable revisions
 // that invalidate those cards during a long-lived screen stream.
 type LiveChannelSelection interface {
@@ -71,10 +82,24 @@ type LiveProgramme struct {
 
 const (
 	MaxLiveGuideExportChannels = 32
+	MaxLiveGuideBatchChannels  = 128
 	MaxLiveGuideSpan           = 7 * 24 * time.Hour
 )
 
 var ErrLiveGuideQuery = errors.New("invalid live guide query")
+
+// LiveTVProgrammeMover tells what ID a programme has now that an app knows from an
+// earlier guide.
+type LiveTVProgrammeMover interface {
+	MovedProgrammeID(id string) string
+}
+
+// LiveTVGuideBatchReader combines reads for several channel batches, returning
+// one ordered programme slice per input batch. Channel IDs are distinct across
+// the batches, up to MaxLiveGuideBatchChannels IDs in total.
+type LiveTVGuideBatchReader interface {
+	GuideForChannelBatches(ctx context.Context, u *User, from, until time.Time, batches [][]string) ([][]LiveTVProgramme, error)
+}
 
 type LiveGuideQuery struct {
 	// PerChannelLimit applies Limit separately to each of at most
@@ -93,11 +118,19 @@ type LiveGuidePageQuery struct {
 	LiveGuideQuery
 	Offset   int
 	Snapshot string
+	// Seek permits a revision-bound continuation for provider guide windows.
+	// Other guide sources can still return an offset-based snapshot.
+	Seek         bool
+	AfterStart   time.Time
+	AfterChannel string
 	// CountOnly skips page enrichment while still returning Total and Snapshot.
 	CountOnly bool
 	// StopAtLimit allows a single page to return an observed count without a snapshot.
 	StopAtLimit bool
-	Filter      LiveGuideFilter
+	// CountLimit stops after this many authorized matches for a standalone
+	// page. The caller must leave room for its requested offset and items.
+	CountLimit int
+	Filter     LiveGuideFilter
 }
 
 // LiveGuideFilter uses inclusive date bounds. EndsAfter is exclusive, for
@@ -292,7 +325,10 @@ type LiveTVSessionInfo struct {
 
 // LiveTVTuneDiagnosis is a structured classification of a Live TV tune or playback error.
 type LiveTVTuneDiagnosis struct {
-	BlockedHost    string
+	BlockedHost string
+	// PlaybackCDN marks a block the owner fixes in the source's Playback
+	// CDN domains. Only owner-facing text uses it.
+	PlaybackCDN    bool
 	Code           string
 	Stage          string
 	UpstreamStatus int
@@ -340,6 +376,17 @@ type LiveTV interface {
 	NoteClientActivity()
 	AuthenticateMediaGrant(r *http.Request, active func(context.Context, int64) *User) (*User, bool)
 	LogoKey() []byte
+}
+
+// LiveTVActivity is the owner's view of every Live TV viewer. Viewers come
+// from the shared cluster session list, so a stream on another node, a placed
+// Live TV node included, is listed once. A host without it lists this node's
+// viewers through ViewingSessions.
+type LiveTVActivity interface {
+	LiveViewers(ctx context.Context) []*PlaySession
+	// EndLiveViewer ends a viewer through the owner's stop path, wherever
+	// it plays, with reason shown on the client.
+	EndLiveViewer(ctx context.Context, id, reason string) error
 }
 
 // LiveTVLogoContext optionally binds a channel or guide logo fetch to the
@@ -417,6 +464,12 @@ type LiveSearchResults struct {
 	ProgrammeChannels []LiveTVChannel
 }
 
+// LiveTVOnNowSampler supplies a bounded current-airing shelf while discovery
+// prepares its full category index.
+type LiveTVOnNowSampler interface {
+	SampleOnNow(context.Context, *User, time.Time, int) ([]LiveTVChannel, []LiveTVProgramme, error)
+}
+
 // LiveTVDiscoveryPolicy rechecks a bounded cached shelf against current viewer,
 // channel, group visibility and programme safety policy.
 type LiveTVDiscoveryPolicy interface {
@@ -475,7 +528,19 @@ type LiveRecorder interface {
 	DeleteLiveRecordingRule(ctx context.Context, v *Viewer, id string) error
 }
 
+// LiveRecordingRuleCreator plans the selected airing when creating a rule.
+type LiveRecordingRuleCreator interface {
+	CreateLiveRecordingRule(ctx context.Context, v *Viewer, programmeID string) (LiveRecordingRuleResult, error)
+}
+
+type LiveRecordingRuleResult struct {
+	Rule      LiveRecordingRule
+	Recording *LiveRecording
+	Outcome   string
+}
+
 var (
+	ErrLiveProgrammeEnded      = errors.New("the programme has ended")
 	ErrLiveRecordingOff        = errors.New("live tv recording is not available")
 	ErrLiveRecordingBusy       = errors.New("this recording can no longer be edited")
 	ErrLiveRecordingNotAllowed = errors.New("this viewer may not record live tv")
@@ -509,4 +574,41 @@ type LiveDVR interface {
 	CreateLiveSubscription(context.Context, *Viewer, string, bool, LiveRecordingOptions) (LiveRecording, LiveRecordingRule, bool, error)
 	UpdateLiveSubscription(context.Context, *Viewer, string, bool, LiveRecordingOptions) error
 	ReplanLiveSubscriptions(context.Context, *Viewer) error
+}
+
+// LiveChannelFavorites stores the signed-in viewer's guide stars.
+type LiveChannelFavorites interface {
+	SetChannelFavorite(context.Context, *Viewer, string, bool) error
+}
+
+// ChannelFavorites reads local guide stars and applies a snapshot from the mounted client service.
+type ChannelFavorites interface {
+	SyncChannelFavorites(context.Context, *Viewer, []string) error
+	ChannelFavorites(context.Context, *Viewer) (map[string]bool, error)
+}
+
+const (
+	LiveHomeFavourites = core.LiveHomeFavourites
+	LiveHomeForYou     = core.LiveHomeForYou
+	LiveHomeTrending   = core.LiveHomeTrending
+)
+
+// IsLiveHomeSource reports whether kind identifies a themed Live now row.
+func IsLiveHomeSource(kind string) bool { return core.IsLiveHomeSource(kind) }
+
+// LiveHomeShelves supplies ranked current airings to protocol-specific Home renderers.
+type LiveHomeShelves interface {
+	LiveHomeShelves(context.Context, *Viewer, time.Time, int, ...string) (map[string]LiveHomeShelf, error)
+	LiveHomeRevision(context.Context, *Viewer) string
+}
+
+// LiveOnNow reads what is on now on some channels, as far as the viewer may see it.
+type LiveOnNow interface {
+	LiveOnNow(ctx context.Context, viewer *Viewer, now time.Time, channels []string) ([]LiveTVChannel, []LiveTVProgramme, error)
+}
+
+type LiveHomeShelf struct {
+	Channels         []LiveTVChannel
+	Programmes       []LiveTVProgramme
+	TrendingFallback bool
 }

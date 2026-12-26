@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,9 +12,9 @@ import (
 	"time"
 )
 
-// buildServer compiles cmd/ether from the current tree, CGO-free as shipped.
+// buildServer compiles the measured server with development DB warnings.
 func buildServer(ctx context.Context, out string) error {
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", out, "./cmd/ether")
+	cmd := exec.CommandContext(ctx, "go", "build", "-tags", "dev", "-trimpath", "-o", out, "./cmd/ether")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	return cmd.Run()
@@ -25,6 +24,8 @@ func buildServer(ctx context.Context, out string) error {
 // server under test cannot reach a provider, plex.tv or the owner's network
 // even if a setting was missed by sanitizeConfig.
 const sandboxProfile = `(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))(allow network-outbound (remote unix-socket))`
+
+const defaultReadyTimeout = 5 * time.Minute
 
 type server struct {
 	cmd     *exec.Cmd
@@ -38,7 +39,7 @@ type server struct {
 // startServer runs bin on dataDir with outbound network blocked. On macOS it
 // uses sandbox-exec; elsewhere it uses an unshared network namespace when
 // unshare is available, and otherwise relies on the sanitized settings.
-func startServer(ctx context.Context, bin, dataDir string, port int, trace, logPath string) (*server, error) {
+func startServer(ctx context.Context, bin, dataDir string, port int, trace, logPath string, readyTimeout time.Duration) (*server, error) {
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
@@ -67,7 +68,7 @@ func startServer(ctx context.Context, bin, dataDir string, port int, trace, logP
 		logFile.Close()
 		close(s.exited)
 	}()
-	if err := s.waitReady(ctx); err != nil {
+	if err := s.waitReady(ctx, readyTimeout); err != nil {
 		s.stop()
 		return nil, err
 	}
@@ -76,18 +77,28 @@ func startServer(ctx context.Context, bin, dataDir string, port int, trace, logP
 
 func (s *server) base() string { return "http://127.0.0.1:" + strconv.Itoa(s.port) }
 
-func (s *server) waitReady(ctx context.Context) error {
+func (s *server) waitReady(ctx context.Context, timeout time.Duration) error {
 	client := &http.Client{Timeout: 2 * time.Second}
-	deadline := time.Now().Add(5 * time.Minute)
-	for time.Now().Before(deadline) {
+	readyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, s.base()+"/identity", nil)
+	if err != nil {
+		return err
+	}
+	for {
 		select {
 		case <-s.exited:
 			return fmt.Errorf("server exited during startup: %v", s.err)
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+		case <-readyCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("server did not become ready within %s", timeout)
+		case <-ticker.C:
 		}
-		resp, err := client.Get(s.base() + "/identity")
+		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -96,7 +107,6 @@ func (s *server) waitReady(ctx context.Context) error {
 			}
 		}
 	}
-	return errors.New("server did not become ready within 5 minutes")
 }
 
 // stop interrupts the server's process group and waits for it to exit. It

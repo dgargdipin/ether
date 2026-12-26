@@ -244,7 +244,44 @@ func sourceTrack(track frontend.StreamInfo) object {
 	if track.Type == "audio" {
 		t["channels"] = track.Channels
 	}
+	if track.Type == "subtitle" && track.HearingImpaired != nil {
+		t["hearingImpaired"] = *track.HearingImpaired
+	}
 	return t
+}
+
+// addVersionTracks describes the Auto pick's source tracks without creating
+// a session or issuing subtitle delivery URLs.
+func addVersionTracks(item object, variant frontend.ReleaseVariant) {
+	if variant.Info.Estimated || variant.Info.StreamListIncomplete {
+		return
+	}
+	var audio, subtitles []object
+	for _, stream := range variant.Info.Streams {
+		switch stream.Type {
+		case "audio":
+			track := sourceTrack(stream)
+			audio = append(audio, track)
+			if variant.PreferredAudioStream != nil && stream.Index == *variant.PreferredAudioStream {
+				item["selectedAudioTrackId"] = track["id"]
+			}
+		case "subtitle":
+			if stream.External {
+				continue
+			}
+			track := sourceTrack(stream)
+			subtitles = append(subtitles, track)
+			if variant.PreferredSubtitleStream != nil && stream.Index == *variant.PreferredSubtitleStream {
+				item["selectedSubtitleTrackId"] = track["id"]
+			}
+		}
+	}
+	if len(audio) > 0 {
+		item["audioTracks"] = audio
+	}
+	if len(subtitles) > 0 {
+		item["subtitleTracks"] = subtitles
+	}
 }
 
 // Downloads only offer subtitles the client can read from the original bytes.
@@ -294,6 +331,9 @@ func (i *instance) refreshTrackDelivery(ctx context.Context, access frontend.Ses
 	s.setSubtitleSelection(selected, selectedSub)
 	if selectedAudio != "" {
 		s.plan["selectedAudioTrackId"] = selectedAudio
+	}
+	if s.channelID == "" {
+		i.setVideoLoudness(s.plan, s.item, s.media, d.AudioStream)
 	}
 	if original {
 		return

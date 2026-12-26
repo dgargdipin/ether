@@ -5,14 +5,22 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/fanart"
+	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
+	"golang.org/x/sync/semaphore"
 )
 
 func (a *App) loadLibraryPolicies(ctx context.Context) catalog.LibraryPolicies {
@@ -35,12 +43,19 @@ func (a *App) refreshLibraryPolicies(ctx context.Context) error {
 	if a == nil || a.catalog == nil {
 		return nil
 	}
-	if err := a.catalog.SetLibraryPolicies(a.loadLibraryPolicies(ctx)); err != nil {
+	if err := a.catalog.SetLibraryPolicies(ctx, a.loadLibraryPolicies(ctx)); err != nil {
 		return err
 	}
 	if a.db != nil {
 		if err := a.publishPolicyConfig(); err != nil && a.log != nil {
 			a.log.Error("libraries: publish policy config", "err", err)
+		}
+	}
+	if a.pluginsRT != nil && a.users != nil {
+		if viewers, err := a.users.Users(ctx); err == nil {
+			for _, viewer := range viewers {
+				a.publishViewerPluginShelfAdmission(ctx, viewer.ID)
+			}
 		}
 	}
 	a.publishDashboard()
@@ -73,12 +88,32 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 			return fmt.Errorf("open catalogue readers: %w", err)
 		}
 		a.closers = append(a.closers, func() { _ = reader.Close() })
-		const sqliteBrowseCapacity = 4
+		// WAL allows concurrent readers. Size the interactive pool for
+		// bursts without letting a large host open unbounded connections.
+		sqliteBrowseCapacity := min(16, runtime.GOMAXPROCS(0))
 		browseReader, err := store.OpenSQLiteReader(path, sqliteBrowseCapacity)
 		if err != nil {
 			return fmt.Errorf("open interactive catalogue readers: %w", err)
 		}
 		a.closers = append(a.closers, func() { _ = browseReader.Close() })
+		// Read the schema on a small set of foreground connections before
+		// startup workers start competing for disk I/O.
+		if err := store.PrimeSQLiteReaders(ctx, browseReader, min(4, sqliteBrowseCapacity)); err != nil {
+			log.Warn("catalogue reader initialization", "err", err)
+		}
+		a.keepReaders = func(ctx context.Context) {
+			if hoststat.SmallMemoryHost() {
+				store.KeepSQLiteReaders(ctx, browseReader, 1)
+				return
+			}
+			var both sync.WaitGroup
+			both.Go(func() { store.KeepSQLiteReaders(ctx, browseReader, 2) })
+			both.Go(func() { store.KeepSQLiteReaders(ctx, reader, 1) })
+			both.Wait()
+		}
+		a.sqliteReadGate = store.NewCatalogueReadGate(a.db, browseReader)
+		a.sqliteBulkAdmission = semaphore.NewWeighted(int64(sqliteBrowseCapacity))
+		a.sqliteBulkRender = semaphore.NewWeighted(int64(max(1, sqliteBrowseCapacity/2)))
 		opts = append(opts, catalog.WithMetadataReader(reader), catalog.WithCatalogueReader(browseReader))
 		if a.perf != nil {
 			a.perf.catalogueReadDB = browseReader
@@ -92,24 +127,42 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 			// Built and kept only where RunTail runs (nodes that serve search).
 			catalog.WithTailIndex(dir, admin.DiskFree))
 	}
+	opts = append(opts, catalog.WithContinueTables(state.ContinueTables))
 	if a.catalog, err = catalog.New(a.db, a.tmdb, cfg.Catalog, log.With("component", "catalog"), opts...); err != nil {
 		return fmt.Errorf("catalog: %w", err)
 	}
-
-	if err := a.catalog.RefreshLibraryMembership(ctx, ""); err != nil {
-		return fmt.Errorf("load library membership: %w", err)
+	a.catalog.OnLibraryMembershipRefreshed(a.libraries.ContentsChanged)
+	a.catalog.SetTallyPendingHealth(func(problem string) {
+		if problem == "" {
+			a.observeSystemHealth("library_totals", "ok", "library totals are up to date with releases")
+			return
+		}
+		a.log.Warn("catalog: "+problem, "component", "library_totals")
+		a.observeSystemHealth("library_totals", "degraded", problem)
+	})
+	if a.opts.front != nil {
+		// A server refreshes no metadata before it listens; nowListening
+		// lifts the hold. Reads meanwhile are served from what is stored.
+		a.catalog.HoldHydration()
 	}
 
+	if pg, ok := a.cluster.(*cluster.Postgres); ok {
+		a.closers = append(a.closers, a.catalog.FollowCatalogueChanges(pg, pg.BusConnected))
+	} else if store.DialectOf(a.db) == store.Postgres {
+		a.closers = append(a.closers, a.catalog.FollowCatalogueChanges(nil, nil))
+	}
 	var stopJobs context.CancelFunc
 	a.catalogJobs, stopJobs = context.WithCancel(context.WithoutCancel(ctx))
-	a.closers = append(a.closers, func() {
+	a.closers = append(a.closers, a.shutdownCloser("media catalogue", "catalogue", func() {
 		stopJobs()
 		a.catalog.Close()
-	})
+	}))
 	a.metadataSources = a.catalog.MetadataSources() // Catalog registers the TMDB adapter.
-	a.metadataSources.Register(tvdb.NewSwitchableSource(filepath.Join(a.opts.DataDir, "cache", "tvdb"), func() (string, string, bool) {
-		cfg := a.cfg.Read().Catalog
-		return cfg.TVDBKey, cfg.Language, !cfg.TVDBDisabled
+	a.metadataSources.Register(tvdb.NewCatalogSource(filepath.Join(a.opts.DataDir, "cache", "tvdb"), func() config.Catalog {
+		return a.cfg.Read().Catalog
+	}))
+	a.metadataSources.Register(fanart.NewCatalogSource(func() config.Catalog {
+		return a.cfg.Read().Catalog
 	}))
 	a.catalog.SetEpisodeOrderDefault(a.libraryEpisodeOrder)
 	a.catalog.SetEpisodeOrderBatchDefault(a.libraryEpisodeOrders)
@@ -128,6 +181,6 @@ func (a *App) tmdbLibraryDemand() catalog.TMDBDemand {
 	if a.libraries == nil {
 		return catalog.TMDBDemand{Movies: true, Shows: true}
 	}
-	movies, shows := a.libraries.TMDBDemand(context.Background())
+	movies, shows := a.libraries.TMDBDemand(perftrace.WithOrigin(context.Background(), "tmdb library demand"))
 	return catalog.TMDBDemand{Movies: movies, Shows: shows}
 }

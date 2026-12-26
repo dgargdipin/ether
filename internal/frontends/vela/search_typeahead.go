@@ -17,7 +17,7 @@ import (
 
 const (
 	typeAheadTurnTTL  = time.Minute
-	typeAheadPollWait = 15 * time.Second
+	typeAheadPollWait = 850 * time.Millisecond
 	typeAheadTurnsMax = 128
 	typeAheadWorkMax  = 16
 	typeAheadSources  = 8
@@ -156,12 +156,19 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 	if r.Header.Get("X-Vela-Diagnostics") == "1" {
 		r = r.WithContext(frontend.WithSearchTiming(r.Context()))
 	}
+	readCtx := r.Context()
+	var liveRead <-chan object
+	if offset == 0 && iq.SearchView == "" && b.Kind == "" {
+		liveRead = frontend.StartSearchRead(readCtx, func(ctx context.Context) object {
+			return i.typeAheadLive(r.WithContext(ctx), v, b.Query)
+		})
+	}
 	started := time.Now()
 	var page frontend.TypeAheadPage
 	if turn == nil || iq.SearchSupplements {
 		var err error
 		req := frontend.SearchRequest{Term: b.Query, Options: iq}
-		page, err = req.ReadTypeAhead(r.Context(), source, v, requestDevice(r))
+		page, err = req.ReadTypeAhead(readCtx, source, v, requestDevice(r))
 		if err != nil {
 			failForSearch(w, r, err)
 			return
@@ -241,8 +248,8 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 	out["items"] = cards
 	cardTime := time.Since(cardsAt)
 	liveAt := time.Now()
-	if offset == 0 && iq.SearchView == "" && b.Kind == "" {
-		if live := i.typeAheadLive(r, v, b.Query); live != nil {
+	if liveRead != nil {
+		if live := frontend.ReadSearchResult(readCtx, liveRead); live != nil {
 			out["live"] = live
 		}
 	}

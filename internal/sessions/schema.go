@@ -1,10 +1,33 @@
 // Package sessions owns protocol-independent playback sessions.
 package sessions
 
-import "github.com/braedonsaunders/ether/internal/store"
+import (
+	"github.com/braedonsaunders/ether/internal/frontend/compactids"
+	"github.com/braedonsaunders/ether/internal/store"
+)
 
 func init() {
+	const embyDevices = "emby_session_device_ids"
+	store.RegisterAfter(embyDevices, "sessions", "frontend_compact_ids")
+	// Seeding reads every session and device, so it runs after the server
+	// listens. A device not reached yet reports no InternalDeviceId.
+	store.Register(embyDevices, 1, compactids.SeedPending("emby", "device", embyDevices+"_backfill"))
+	compactids.RegisterSeedBackfill(embyDevices+"_backfill", embyDevices, 1, "emby", "device", []compactids.SeedSource{
+		{Table: "plex_sessions", Order: "id", Ref: "r.device_id", Where: "r.device_id IS NOT NULL"},
+		{Table: "sessions_devices", Order: "viewer_id,protocol,device_id", Ref: "r.device_id", Where: "1=1"},
+	})
+
 	store.RegisterAfter("sessions", "plex") // Historical migration identity.
+	store.RegisterAfter("plex_playqueue_client", "plex")
+	store.Register("plex_playqueue_client", 1, `CREATE INDEX plex_playqueues_client ON plex_playqueues(user_id, (`+sqliteQueueClient+`));`)
+	store.RegisterDialect("plex_playqueue_client", 1, store.Postgres, `CREATE INDEX plex_playqueues_client ON plex_playqueues(user_id, (`+postgresQueueClient+`));`)
+	store.Register("plex_playqueue_client", 2, `
+CREATE TRIGGER plex_playqueue_replace AFTER INSERT ON plex_playqueues
+WHEN CASE WHEN json_valid(NEW.data) THEN json_extract(NEW.data,'$.retirePrevious')=1 ELSE 0 END
+BEGIN
+ DELETE FROM plex_playqueues WHERE user_id=NEW.user_id AND (`+sqliteQueueClient+`)=COALESCE(json_extract(NEW.data,'$.clientID'),'') AND id<>NEW.id;
+END;`)
+	store.RegisterDialect("plex_playqueue_client", 2, store.Postgres, "")
 	// Keep the historical Plex migration unchanged, including play queues.
 
 	store.Register("plex", 2 /* Historical migration identity. */, `
@@ -133,4 +156,10 @@ DROP INDEX IF EXISTS sessions_active_device;
 CREATE UNIQUE INDEX sessions_active_device ON plex_sessions(user_id,surface,device_id,multiview_tile)
  WHERE active=1 AND static_read=0 AND protocol IS NOT NULL AND protocol NOT IN ('plex','webdav') AND surface IS NOT NULL AND device_id IS NOT NULL;
 `)
+
+	// Legacy Plex tracker snapshots have no surface and expire separately.
+	// The index is built after the server listens; the cluster heartbeat
+	// (expireExternal) retires the snapshots that went idle before it.
+	store.Register("sessions", 15, `CREATE INDEX sessions_external_active_updated ON plex_sessions(updated_at)
+ WHERE broker_managed=0 AND surface IS NOT NULL AND active=1;`)
 }

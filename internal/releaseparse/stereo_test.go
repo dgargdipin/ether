@@ -76,3 +76,22 @@ func TestAutoStereoModes(t *testing.T) {
 		})
 	}
 }
+
+func TestKindAutoSourcePreservesAutomaticProfiles(t *testing.T) {
+	quest := core.ClientCaps{Product: "Plex for Meta Quest", Platform: "Android"}
+	for _, allow := range []bool{false, true} {
+		for _, policy := range []core.KindStereoPolicy{
+			{Client: quest}, {Mode: core.ThreeDPrefer}, {Mode: core.ThreeDRequire},
+		} {
+			if !KindAutoSource("HSBS", allow, policy) {
+				t.Fatalf("compatible automatic stereo rejected: allow=%t policy=%+v", allow, policy)
+			}
+		}
+		if KindAutoSource("HSBS", allow, core.KindStereoPolicy{Client: quest, Mode: core.ThreeDOff}) {
+			t.Fatalf("explicit 3D Off ignored: allow=%t", allow)
+		}
+	}
+	if !KindAutoSource("2D", false, core.KindStereoPolicy{Mode: core.ThreeDRequire}) {
+		t.Fatal("existing flat plugin content must keep playing without an opt-in")
+	}
+}

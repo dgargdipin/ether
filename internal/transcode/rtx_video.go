@@ -199,7 +199,8 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 		return reject("fallback", "enhancement concurrency cap reached")
 	}
 	m.mu.Lock()
-	atEncoderCap := cfg.MaxTranscodes > 0 && m.encodingLocked("") >= cfg.MaxTranscodes
+	limit := m.encoderLimitLocked()
+	atEncoderCap := limit > 0 && m.encodingLocked("") >= limit
 	m.mu.Unlock()
 	if atEncoderCap {
 		return reject("fallback", "ordinary encoder concurrency cap reached")
@@ -265,11 +266,16 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 		return reject("ineligible", r)
 	}
 	minVideo := minRTXVideoKbps(height)
-	if cap > 0 && cap-decisionAudioKbps(info, nd) < minVideo {
+	audioKbps := decisionAudioKbps(info, nd)
+	videoCap := caps.VideoMaxBitrates["h264"]
+	if (cap > 0 && cap-audioKbps < minVideo) || (videoCap > 0 && videoCap < minVideo) {
 		return reject("ineligible", "bitrate cap is too low for enhanced resolution")
 	}
 	if cap == 0 {
-		cap = bitrateCeiling(height, "h264") + decisionAudioKbps(info, nd)
+		cap = bitrateCeiling(height, "h264") + audioKbps
+	}
+	if videoCap > 0 && cap > videoCap+audioKbps {
+		cap = videoCap + audioKbps
 	}
 	nd.Kind = core.DecisionTranscode
 	nd.VideoCopy = false

@@ -12,12 +12,12 @@ import (
 // Active implements core.Prerolls: whether any pre-roll is enabled and
 // ready on this node.
 func (s *Service) Active(ctx context.Context) bool {
-	all, err := s.loadAll(ctx)
+	all, err := s.loadReady(ctx)
 	if err != nil {
 		return false
 	}
 	for _, p := range all {
-		if p.Enabled && s.localReady(p) {
+		if s.localReady(p) {
 			return true
 		}
 	}
@@ -30,14 +30,14 @@ func (s *Service) Pick(ctx context.Context, req core.PrerollRequest) (core.Prero
 	if req.Feature == nil || req.Resume {
 		return core.PrerollClip{}, false
 	}
-	all, err := s.loadAll(ctx)
+	all, err := s.loadReady(ctx)
 	if err != nil {
 		s.log.Debug("pre-roll list", "err", err)
 		return core.PrerollClip{}, false
 	}
 	live := all[:0:0]
 	for _, p := range all {
-		if p.Enabled && s.localReady(p) {
+		if s.localReady(p) {
 			live = append(live, p)
 		}
 	}
@@ -73,12 +73,15 @@ func featureTitle(t *core.Title) string {
 	return t.Title
 }
 
+// clipOf describes a ready pre-roll from stored data only: the stream
+// description stored with its converted file, so clients see an analyzed
+// item (#1691). It never probes the file.
 func (s *Service) clipOf(p Preroll) core.PrerollClip {
 	return core.PrerollClip{
 		Key: p.Key(), Name: p.Name, Path: s.artifact(p, ".mp4"),
 		Duration: time.Duration(p.Video.DurationMs) * time.Millisecond,
 		Width:    p.Video.Width, Height: p.Video.Height, BitrateKbps: p.bitrate, Size: p.sizeBytes,
-		Order: p.Order, UpdatedAt: p.UpdatedAt,
+		Order: p.Order, UpdatedAt: p.UpdatedAt, Info: decodeClipMedia(p.media),
 	}
 }
 

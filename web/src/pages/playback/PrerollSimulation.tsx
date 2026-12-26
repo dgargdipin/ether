@@ -185,7 +185,7 @@ function SimulationResult({
       {sim.winner ? (
         <div className="flex items-center gap-4 rounded-xl border border-primary/30 bg-primary-subtle p-4">
           {winner ? (
-            <PrerollThumb preroll={winner} className="w-32" eager />
+            <PrerollThumb preroll={winner} className="w-24 sm:w-32" eager />
           ) : (
             <span className="grid size-12 place-items-center rounded-lg bg-surface text-primary">
               <Clapperboard size={20} aria-hidden />
@@ -264,7 +264,7 @@ function CandidateRow({ candidate: c }: { candidate: Candidate }) {
       {!c.plays && passed.length ? (
         <button
           type="button"
-          className="ml-7 text-xs font-medium text-primary hover:underline"
+          className="ml-7 text-xs font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
           aria-expanded={showPassed}
           onClick={() => setShowPassed((v) => !v)}
         >

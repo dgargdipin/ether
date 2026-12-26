@@ -138,12 +138,14 @@ var displayLanguageAliases = map[string]string{
 	"castilian":               "es-es",
 	"castellano":              "es-es",
 	"canadian french":         "fr-ca",
+	"french-canada":           "fr-ca",
 	"french (canada)":         "fr-ca",
 	"français (canada)":       "fr-ca",
 	"francais (canada)":       "fr-ca",
 	"vfq":                     "fr-ca",
 	"vff":                     "fr-fr",
 	"french (france)":         "fr-fr",
+	"french-france":           "fr-fr",
 	"traditional chinese":     "zh-hant",
 	"chinese (traditional)":   "zh-hant",
 	"simplified chinese":      "zh-hans",
@@ -192,10 +194,12 @@ var titlePhrasePatterns = []struct {
 	{"es-es", "es-ES"},
 	{"canadian french", "fr-CA"},
 	{"french (canada)", "fr-CA"},
+	{"french-canada", "fr-CA"},
 	{"français (canada)", "fr-CA"},
 	{"francais (canada)", "fr-CA"},
 	{"fr-ca", "fr-CA"},
 	{"french (france)", "fr-FR"},
+	{"french-france", "fr-FR"},
 	{"fr-fr", "fr-FR"},
 	{"chinese (traditional)", "zh-Hant"},
 	{"traditional chinese", "zh-Hant"},
@@ -456,76 +460,4 @@ func TrackRole(title string, commentary, visualImpaired *bool) string {
 		return RoleDescription
 	}
 	return RoleMain
-}
-
-// StreamLangInput describes one stream for multi-audio release language inference.
-type StreamLangInput struct {
-	Type           string
-	Language       string
-	Title          string
-	Commentary     *bool
-	VisualImpaired *bool
-}
-
-// InferMultiAudioLanguages infers the missing language of a single untagged
-// main-dialogue audio stream when a multi-language release advertises English
-// plus exactly one non-English language and the other main audio stream(s) are
-// already identified as English. It returns a slice parallel to streams with an
-// inferred BCP-47 code for that stream (and "" for all others).
-func InferMultiAudioLanguages(streams []StreamLangInput, releaseLanguages []string) []string {
-	out := make([]string, len(streams))
-	if len(releaseLanguages) < 2 {
-		return out
-	}
-	var nonEnglishRelease []string
-	seenRel := make(map[string]struct{})
-	hasEnglishRelease := false
-	for _, rl := range releaseLanguages {
-		t, ok := ParseCompatible(rl)
-		if !ok {
-			continue
-		}
-		if t.Primary == "en" {
-			hasEnglishRelease = true
-			continue
-		}
-		canon := CanonicalBCP47(rl)
-		key := strings.ToLower(canon)
-		if _, dup := seenRel[key]; !dup {
-			seenRel[key] = struct{}{}
-			nonEnglishRelease = append(nonEnglishRelease, canon)
-		}
-	}
-	if !hasEnglishRelease || len(nonEnglishRelease) != 1 {
-		return out
-	}
-
-	untaggedIdx := -1
-	hasEnglishTrack := false
-	for i, s := range streams {
-		if s.Type != "audio" || TrackRole(s.Title, s.Commentary, s.VisualImpaired) != RoleMain {
-			continue
-		}
-		eff := EffectiveLanguages(s.Language, s.Title)
-		if len(eff) == 0 {
-			if untaggedIdx != -1 {
-				return out // More than one untagged main audio track: ambiguous.
-			}
-			untaggedIdx = i
-			continue
-		}
-		for _, code := range eff {
-			if t, ok := ParseCompatible(code); ok {
-				if t.Primary == "en" {
-					hasEnglishTrack = true
-				} else if t.Primary == strings.ToLower(strings.Split(nonEnglishRelease[0], "-")[0]) {
-					return out // Non-English release language is already tagged on a stream.
-				}
-			}
-		}
-	}
-	if untaggedIdx >= 0 && hasEnglishTrack {
-		out[untaggedIdx] = nonEnglishRelease[0]
-	}
-	return out
 }

@@ -172,7 +172,7 @@ function EpisodePicker({
               <li key={item.key}>
                 <Button
                   variant="ghost"
-                  className="h-auto w-full justify-between gap-2 text-left whitespace-normal"
+                  className="h-auto w-full justify-between gap-2 py-2 text-left whitespace-normal max-md:min-h-10"
                   disabled={picked.includes(item.key)}
                   onClick={() =>
                     onPick({

@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/experience"
@@ -14,7 +18,84 @@ import (
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestPlexTreeWatchEventsShareEpisodeOrderRead(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	show := core.ShowKey(100)
+	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES (?, ?, ?)`, show, core.MetadataTMDB, core.OrderAired); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	first, second := core.EpisodeKey(100, 1, 1), core.EpisodeKey(100, 1, 2)
+	showIDs := core.IDs{TMDB: 100, TVDB: 200, IMDB: "tt0000200"}
+	released := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := cat.UpsertDetailedTitles(ctx, []core.Title{
+		{Key: show, Type: core.TypeShow, Title: "Series", IDs: showIDs, Released: released},
+		{Key: first, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 1, Title: "First", Released: released},
+		{Key: second, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 2, Title: "Second", Released: released},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	watch := state.New(db, state.Options{})
+	defer watch.Close(ctx)
+	a := &App{catalog: cat, state: watch, eventBus: events.NewBus(events.BusOptions{Registry: events.NewBuiltinRegistry()})}
+	defer a.eventBus.Close()
+	unsub := watch.SubscribeWithReadContext(ctx, a.onStateEvent)
+	defer unsub()
+	sub := a.eventBus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventViewerWatchWatched, events.EventViewerWatchScrobbled}})
+	defer sub.Unsubscribe()
+
+	measured, stats := store.WithQueryStats(ctx)
+	stats.TrackAllStatements()
+	origin := state.Origin{Surface: "plex", SuppressMetadataRefresh: true}
+	const viewer = 7
+	if err := watch.ScrobbleTree(state.WithOrigin(measured, origin), viewer, show, []core.RatingKey{first, second}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := watch.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range []core.RatingKey{first, second} {
+		for _, kind := range []string{events.EventViewerWatchWatched, events.EventViewerWatchScrobbled} {
+			select {
+			case ev := <-sub.C():
+				p := decodePayload[events.ViewerWatchScrobbledPayload](t, ev)
+				if ev.Type != kind || ev.Correlation.ViewerID != viewer || ev.Correlation.TitleID != key.String() ||
+					p.Episode == nil || *p.Episode != i+1 || p.Season == nil || *p.Season != 1 ||
+					p.TVDBID != showIDs.TVDB || p.IMDBID != showIDs.IMDB || p.Surface != "plex" || !p.Watched {
+					t.Fatalf("unexpected %s payload for %s: %+v", ev.Type, key, p)
+				}
+				if store.QueryStatsFrom(ev.CarryQueryStats(ctx)) != stats {
+					t.Fatal("event delivery lost the watch request's SQL accounting")
+				}
+			default:
+				t.Fatalf("missing %s for %s", kind, key)
+			}
+		}
+	}
+	select {
+	case ev := <-sub.C():
+		t.Fatalf("unexpected extra event: %+v", ev)
+	default:
+	}
+	var projections int64
+	for _, stmt := range stats.Statements() {
+		if strings.Contains(stmt.SQL, "LEFT JOIN catalog_episode_order o ON o.show_key=t.key") {
+			projections += stmt.Count
+		}
+	}
+	if projections != 1 {
+		t.Fatalf("request recorded %d show-order reads, want 1", projections)
+	}
+}
 
 func TestPluginWatchStateHostAndEvents(t *testing.T) {
 	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
@@ -91,32 +172,54 @@ func TestPluginWatchStateHostAndEvents(t *testing.T) {
 	before := revision()
 	sub := a.EventBus().Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventViewerWatchScrobbled}})
 	defer sub.Unsubscribe()
-	waitForWatchEvent := func(matches func(events.Envelope) bool) events.Envelope {
+	waitForWatchEvent := func() events.Envelope {
 		t.Helper()
-		for {
-			select {
-			case event, ok := <-sub.C():
-				if !ok {
-					t.Fatal("watch event subscription closed")
-				}
-				if matches(event) {
-					return event
-				}
-			case <-t.Context().Done():
-				t.Fatal(t.Context().Err())
-			}
+		event, ok := <-sub.C()
+		if !ok {
+			t.Fatal("watch event subscription closed")
 		}
+		return event
 	}
-	body, err := json.Marshal(map[string]any{"viewerId": viewer.ID, "titleId": ref, "watched": true})
-	if err != nil {
-		t.Fatal(err)
+	// An event goes out without what could not be looked up within two seconds, which a
+	// slow machine can need. Then the mark is taken back and set again. What is missing
+	// from an event that came sooner is a fault.
+	watchEvent := func(mark func(watched bool) error, watched bool, whole func(events.ViewerWatchScrobbledPayload) bool) (events.Envelope, events.ViewerWatchScrobbledPayload) {
+		t.Helper()
+		set := func(watched bool) (events.Envelope, events.ViewerWatchScrobbledPayload) {
+			t.Helper()
+			if err := mark(watched); err != nil {
+				t.Fatal(err)
+			}
+			ev := waitForWatchEvent()
+			payload := decodePayload[events.ViewerWatchScrobbledPayload](t, ev)
+			if payload.Watched != watched {
+				t.Fatalf("marked watched=%t, event %+v", watched, payload)
+			}
+			return ev, payload
+		}
+		for range 20 {
+			start := time.Now()
+			ev, payload := set(watched)
+			if whole(payload) || time.Since(start) < 2*time.Second {
+				return ev, payload
+			}
+			set(!watched)
+		}
+		t.Fatal("no watch event had its title")
+		return events.Envelope{}, events.ViewerWatchScrobbledPayload{}
 	}
-	resp, err := mgr.Call(ctx, writer, plugins.Request{Method: "POST", Path: "/set", Body: body})
-	if err != nil || resp.Status != 200 {
-		t.Fatalf("setWatchState: status %d, err %v", resp.Status, err)
-	}
-	ev := waitForWatchEvent(func(events.Envelope) bool { return true })
-	payload := decodePayload[events.ViewerWatchScrobbledPayload](t, ev)
+	named := func(p events.ViewerWatchScrobbledPayload) bool { return p.ItemRef != "" }
+	ev, payload := watchEvent(func(watched bool) error {
+		body, err := json.Marshal(map[string]any{"viewerId": viewer.ID, "titleId": ref, "watched": watched})
+		if err != nil {
+			return err
+		}
+		resp, err := mgr.Call(ctx, writer, plugins.Request{Method: "POST", Path: "/set", Body: body})
+		if err == nil && resp.Status != 200 {
+			err = fmt.Errorf("setWatchState: status %d", resp.Status)
+		}
+		return err
+	}, true, named)
 	if ev.Source != "plugin:"+writer || payload.Source != "plugin" || payload.State != "watched" ||
 		!payload.Watched || payload.ViewerID != viewer.ID || payload.TitleKey != item.Key.String() || payload.ItemRef != string(ref) {
 		t.Fatalf("plugin watch event: %+v", payload)
@@ -148,12 +251,16 @@ func TestPluginWatchStateHostAndEvents(t *testing.T) {
 		t.Fatalf("echoes = %d, err %v", echoes, err)
 	}
 
-	if err := a.state.Unscrobble(state.WithOrigin(ctx, state.Origin{Surface: "vela"}), viewer.ID, item.Key); err != nil {
-		t.Fatal(err)
+	manual, _ := watchEvent(func(watched bool) error {
+		ctx := state.WithOrigin(ctx, state.Origin{Surface: "vela"})
+		if watched {
+			return a.state.Scrobble(ctx, viewer.ID, item.Key)
+		}
+		return a.state.Unscrobble(ctx, viewer.ID, item.Key)
+	}, false, named)
+	if manual.Source != "state" {
+		t.Fatalf("manual event came from %q", manual.Source)
 	}
-	manual := waitForWatchEvent(func(ev events.Envelope) bool {
-		return ev.Source == "state"
-	})
 	mgr.HandleBusEvent(ctx, manual)
 	if got := readDelivery(writer, manual.ID); got.ItemRef != string(ref) || got.State != "unwatched" || got.Source != "manual" {
 		t.Fatalf("owner delivery: %+v", got)
@@ -173,14 +280,10 @@ func TestPluginWatchStateHostAndEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := mgr.HostFor(writer).SetWatchState(ctx, viewer.ID, episode.String(), true); err != nil {
-		t.Fatal(err)
-	}
-	catalogue := waitForWatchEvent(func(ev events.Envelope) bool {
-		return ev.Correlation.TitleID == episode.String()
-	})
-	got := decodePayload[events.ViewerWatchScrobbledPayload](t, catalogue)
-	if got.TMDBID != ids.TMDB || got.TVDBID != ids.TVDB || got.IMDBID != ids.IMDB ||
+	catalogue, got := watchEvent(func(watched bool) error {
+		return mgr.HostFor(writer).SetWatchState(ctx, viewer.ID, episode.String(), watched)
+	}, true, func(p events.ViewerWatchScrobbledPayload) bool { return p.TVDBID != 0 && p.IMDBID != "" })
+	if catalogue.Correlation.TitleID != episode.String() || got.TMDBID != ids.TMDB || got.TVDBID != ids.TVDB || got.IMDBID != ids.IMDB ||
 		got.Season == nil || *got.Season != 0 || got.Episode == nil || *got.Episode != 2 || got.ItemRef != "" {
 		t.Fatalf("catalogue delivery: %+v", got)
 	}

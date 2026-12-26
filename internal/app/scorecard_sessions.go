@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -23,8 +25,17 @@ type scorecardSessionWrapper struct {
 	app *App
 }
 
+var _ frontend.SessionRuntime = scorecardSessionWrapper{}
+
 func scorecardSessions(a *App, s frontend.Sessions) frontend.Sessions {
 	return scorecardSessionWrapper{embeddedScorecardSessions: s, app: a}
+}
+
+func (s scorecardSessionWrapper) VelaDirectOpeningFits(ctx context.Context, a frontend.SessionAccess, id string, hint *frontend.VelaABRHint) (bool, frontend.VelaOpeningDecision) {
+	if admission, ok := s.embeddedScorecardSessions.(frontend.VelaDirectOpeningAdmitter); ok {
+		return admission.VelaDirectOpeningFits(ctx, a, id, hint)
+	}
+	return false, frontend.VelaOpeningDecision{}
 }
 func scorecardErrorCategory(err error) string {
 	for _, entry := range []struct {
@@ -130,6 +141,12 @@ func (s scorecardSessionWrapper) StartStream(ctx context.Context, a frontend.Ses
 	v, e := s.embeddedScorecardSessions.StartStream(ctx, a, id, r)
 	s.failure("start_stream", e)
 	return v, e
+}
+func (s scorecardSessionWrapper) PublishedOutput(ctx context.Context, a frontend.SessionAccess, req frontend.PublishedOutputRequest) []frontend.PublishedRange {
+	if port, ok := s.embeddedScorecardSessions.(frontend.VelaPublishedOutput); ok {
+		return port.PublishedOutput(ctx, a, req)
+	}
+	return nil
 }
 func (s scorecardSessionWrapper) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
 	if reader, ok := s.embeddedScorecardSessions.(frontend.StartupSubtitleReader); ok {
@@ -388,6 +405,12 @@ func (s scorecardSessionWrapper) NewDownloadQueuePersistence(queue frontend.Down
 	}
 	return nil
 }
+func (s scorecardSessionWrapper) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
+	if rt := s.runtime(); rt != nil {
+		return rt.AwaitKindSource(ctx, viewer, key)
+	}
+	return ctx, core.ErrNotAvailable
+}
 func (s scorecardSessionWrapper) PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error) {
 	if rt := s.runtime(); rt != nil {
 		return rt.PrepareSource(ctx, viewer, key, caps, release, exact, wait)
@@ -606,6 +629,13 @@ func (s scorecardSessionWrapper) SourceTrickplay(ctx context.Context, ps *core.P
 	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
 }
 
+func (s scorecardSessionWrapper) SourceStoredTrickplay(ps *core.PlaySession) (*os.File, error) {
+	if provider, ok := s.embeddedScorecardSessions.(frontend.SourceStoredTrickplay); ok {
+		return provider.SourceStoredTrickplay(ps)
+	}
+	return nil, nil
+}
+
 func (s scorecardSessionWrapper) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
 	if provider, ok := s.embeddedScorecardSessions.(frontend.ItemTrickplayBIF); ok {
 		return provider.ItemTrickplayBIF(ctx, a, item)
@@ -625,4 +655,22 @@ func (s scorecardSessionWrapper) CheckVersionDelivery(req frontend.PlanRequest, 
 		return checker.CheckVersionDelivery(req, variant)
 	}
 	return false, nil
+}
+
+func (s scorecardSessionWrapper) VelaMasterRungs(id string, hs frontend.HLSSession, query url.Values) []frontend.HLSRung {
+	if ladder, ok := s.embeddedScorecardSessions.(frontend.VelaMasterLadder); ok {
+		return ladder.VelaMasterRungs(id, hs, query)
+	}
+	return nil
+}
+
+func (s scorecardSessionWrapper) KeepPrerollAlive(a frontend.SessionAccess, item frontend.RatingKey, id string, opened bool) {
+	if control, ok := s.embeddedScorecardSessions.(frontend.PrerollSessionControl); ok {
+		control.KeepPrerollAlive(a, item, id, opened)
+	}
+}
+
+func (s scorecardSessionWrapper) PrerollSessionReady(a frontend.SessionAccess, item frontend.RatingKey, id string) bool {
+	control, ok := s.embeddedScorecardSessions.(frontend.PrerollSessionControl)
+	return ok && control.PrerollSessionReady(a, item, id)
 }

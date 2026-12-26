@@ -77,8 +77,27 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 		return err
 	}
 	defer tx.Rollback()
+	if store.DialectOf(c.db) == store.Postgres {
+		shows := make([]int64, 0, len(stored)+len(episodes))
+		for _, episode := range stored {
+			shows = append(shows, int64(episode.ShowKey))
+		}
+		for _, key := range episodes {
+			if !key.Allocated() {
+				shows = append(shows, int64(core.ShowKey(key.TMDB())))
+			}
+		}
+		titleKeys := make([]int64, 0, len(targets))
+		for _, key := range targets {
+			titleKeys = append(titleKeys, int64(key))
+		}
+		if _, err := store.LockCatalogueShows(ctx, tx, shows, titleKeys); err != nil {
+			return err
+		}
+	}
 
 	const batch = 500
+	var changed int64
 	for chunk := range store.Chunks(targets, batch) {
 		var sb strings.Builder
 		sb.Grow(64 + len(chunk)*6)
@@ -98,20 +117,42 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 			return err
 		}
 		// The evidence row supplies a known release date, including Unix zero.
-		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release e WHERE e.key=catalog_titles.key),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key IN (`+placeholders(len(chunk))+`) AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, updateArgs...); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release e WHERE e.key=catalog_titles.key),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key IN (`+placeholders(len(chunk))+`) AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, updateArgs...)
+		if err != nil {
 			return err
 		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		changed += n
 	}
 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	c.writeGen.Add(1)
+	if changed > 0 {
+		c.writeGen.Add(1)
+	}
 	return nil
 }
 
+// episodeReleaseApplies is applyEpisodeRelease's predicate. Most season and
+// episode writes have no verified release; probing first keeps the UPDATE,
+// which carries every catalog_titles trigger on released_ts and browsable,
+// out of each title write's prepared statements.
+const episodeReleaseApplies = `EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`
+
 func applyEpisodeRelease(ctx context.Context, tx *sql.Tx, key core.RatingKey) error {
-	_, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release WHERE key=?),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key=? AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, int64(key), int64(key))
+	var applies int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_titles WHERE key=? AND `+episodeReleaseApplies, int64(key)).Scan(&applies)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release WHERE key=?),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key=? AND `+episodeReleaseApplies, int64(key), int64(key))
 	return err
 }
 

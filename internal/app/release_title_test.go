@@ -20,7 +20,11 @@ func TestReleaseTitleIDs(t *testing.T) {
 		wantErr              bool
 	}{
 		{"TV alias", `{"total_pages":1,"total_results":1,"results":[{"id":456,"name":"Los Simpson"}]}`, `{"id":456,"external_ids":{"imdb_id":"tt0096697","tvdb_id":71663}}`, core.TypeShow, core.IDs{TMDB: 456, IMDB: "tt0096697", TVDB: 71663}, false},
-		{"movie", `{"total_pages":1,"total_results":1,"results":[{"id":348}]}`, `{"id":348,"imdb_id":"tt0078748"}`, core.TypeMovie, core.IDs{TMDB: 348, IMDB: "tt0078748"}, false},
+		{"movie name", `{"total_pages":1,"total_results":1,"results":[{"id":348}]}`, `{"id":348,"title":"Los Simpsons","imdb_id":"tt0078748"}`, core.TypeMovie, core.IDs{TMDB: 348, IMDB: "tt0078748"}, false},
+		{"movie original name", `{"total_pages":1,"total_results":1,"results":[{"id":348}]}`, `{"id":348,"original_title":"Los Simpsons"}`, core.TypeMovie, core.IDs{TMDB: 348}, false},
+		{"movie alias", `{"total_pages":1,"total_results":1,"results":[{"id":348}]}`, `{"id":348,"alternative_titles":{"titles":[{"title":"Los Simpsons"}]}}`, core.TypeMovie, core.IDs{TMDB: 348}, false},
+		{"movie translation", `{"total_pages":1,"total_results":1,"results":[{"id":348}]}`, `{"id":348,"translations":{"translations":[{"data":{"title":"Los Simpsons"}}]}}`, core.TypeMovie, core.IDs{TMDB: 348}, false},
+		{"fuzzy movie result", `{"total_pages":1,"total_results":1,"results":[{"id":348}]}`, `{"id":348,"title":"Los Simpsons: La película"}`, core.TypeMovie, core.IDs{}, false},
 		{"ambiguous", `{"total_pages":1,"total_results":2,"results":[{"id":456},{"id":999}]}`, "", core.TypeShow, core.IDs{}, false},
 		{"more pages", `{"total_pages":2,"total_results":21,"results":[{"id":456}]}`, "", core.TypeShow, core.IDs{}, false},
 		{"missing count", `{"results":[{"id":456}]}`, "", core.TypeShow, core.IDs{}, false},

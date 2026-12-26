@@ -120,15 +120,17 @@ func (s *Service) planDelta(ctx context.Context, kind KindRecord, pages []core.K
 }
 
 func (s *Service) applyChangesWithDeletes(ctx context.Context, kind KindRecord, pages []core.KindChangePage, force bool, res *SyncResult) error {
-	mu := s.kindLock(kind.PluginID, kind.KindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, kind.PluginID, kind.KindKey)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if pending, err := s.pendingKindRebuild(ctx, kind.PluginID, kind.KindKey); err != nil {
 		return err
 	} else if pending != "" {
 		return ErrKindRebuildPending
 	}
-	kind, err := s.GetKind(ctx, kind.PluginID, kind.KindKey)
+	kind, err = s.GetKind(ctx, kind.PluginID, kind.KindKey)
 	if err != nil {
 		return err
 	}
@@ -249,11 +251,13 @@ delta_end=0, delta_cursor='' WHERE plugin_id=? AND kind_key=?`, kind.PluginID, k
 }
 
 func (s *Service) resumeStagedDelta(ctx context.Context, kind KindRecord, res *SyncResult) (bool, error) {
-	mu := s.kindLock(kind.PluginID, kind.KindKey)
-	mu.Lock()
-	defer mu.Unlock()
+	ctx, unlock, err := s.lockKind(ctx, kind.PluginID, kind.KindKey)
+	if err != nil {
+		return true, err
+	}
+	defer unlock()
 	var end int
-	err := s.db.QueryRowContext(ctx, `SELECT delta_end, delta_cursor FROM plugin_sync_state WHERE plugin_id=? AND kind_key=?`, kind.PluginID, kind.KindKey).Scan(&end, &res.NextCursor)
+	err = s.db.QueryRowContext(ctx, `SELECT delta_end, delta_cursor FROM plugin_sync_state WHERE plugin_id=? AND kind_key=?`, kind.PluginID, kind.KindKey).Scan(&end, &res.NextCursor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return true, err
 	}

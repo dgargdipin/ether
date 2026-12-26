@@ -86,7 +86,7 @@ func addMatrixSiloCoverage(c *Client) {
 	}
 	for i := range c.Steps {
 		if c.Steps[i].Name == "watchlist movie" {
-			step := Step{Name: "watchlist item", Class: classDetail, Path: "/api/v2/watchlist/{movieId}"}
+			step := Step{Name: "watchlist item", Class: classDetail, Path: siloWatchlistMovieRoute, ExpectedStatus: http.StatusOK, Accept: acceptSiloWatchlistMembership}
 			c.Steps = slices.Insert(c.Steps, i+1, step)
 			break
 		}

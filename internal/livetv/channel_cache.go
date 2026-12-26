@@ -65,6 +65,9 @@ type channelSnapshot struct {
 // caller's; the channels' nested slices are shared and must not be written
 // in place.
 func (s *Service) allChannels(ctx context.Context) ([]Channel, error) {
+	if batch, _ := ctx.Value(appAvailabilityBatchKey{}).(*appAvailabilityBatch); batch != nil {
+		return slices.Clone(batch.channels), nil
+	}
 	list, _, err := s.channelSnapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -76,14 +79,15 @@ func (s *Service) channelSnapshot(ctx context.Context) ([]Channel, *channelSnaps
 	prevGroupRev, prevGroupIdx := s.getOwnerGroupCacheState()
 	var gen int64
 	var rawGroups string
-	if err := s.o.DB.QueryRowContext(ctx,
+	reader := store.CatalogueReader(ctx, s.o.DB)
+	if err := store.ScanRead(ctx, reader,
 		`SELECT generation, CASE WHEN generation=? THEN '' ELSE COALESCE((SELECT data FROM livetv_owner_groups WHERE id=1),'[]') END FROM livetv_channel_epoch WHERE id=1`,
-		prevGroupRev,
-	).Scan(&gen, &rawGroups); err != nil {
+		[]any{prevGroupRev}, &gen, &rawGroups,
+	); err != nil {
 		return nil, nil, err
 	}
 	c := &s.chanSnap
-	list, err := c.read(ctx, s.o.DB, gen)
+	list, err := c.read(ctx, reader, gen, s.o.DB)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -106,7 +110,9 @@ func (c *channelSnapshot) atGeneration(gen int64) []Channel {
 	return nil
 }
 
-func (c *channelSnapshot) read(ctx context.Context, db queryer, gen int64) ([]Channel, error) {
+// primary answers whether the inputs' archives are stored yet
+// (derivedStreamArchives).
+func (c *channelSnapshot) read(ctx context.Context, db store.Querier, gen int64, primary *sql.DB) ([]Channel, error) {
 	if list := c.atGeneration(gen); list != nil {
 		return list, nil
 	}
@@ -121,6 +127,9 @@ func (c *channelSnapshot) read(ctx context.Context, db queryer, gen int64) ([]Ch
 	// proceed while the database is busy. The epoch precedes the row read.
 	loaded, err := channels(ctx, db)
 	if err != nil {
+		return nil, err
+	}
+	if loaded, err = derivedStreamArchives(ctx, primary, db, loaded); err != nil {
 		return nil, err
 	}
 	byID := make(map[string]int, len(loaded))
@@ -197,18 +206,27 @@ func sortChannels(cs []Channel) {
 	copy(cs, sorted)
 }
 
-func decodeChannelRows(rows *sql.Rows) ([]Channel, error) {
+// decodeChannelRows reads id,data. The table key controls paging, donor
+// lookups and writes even when the JSON has a missing or stale copy of it.
+func decodeChannelRows(rows interface {
+	Close() error
+	Next() bool
+	Scan(...any) error
+	Err() error
+}) ([]Channel, error) {
 	defer rows.Close()
 	out := []Channel{}
 	for rows.Next() {
+		var id string
 		var b []byte
 		var c Channel
-		if err := rows.Scan(&b); err != nil {
+		if err := rows.Scan(&id, &b); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(b, &c); err != nil {
 			return nil, err
 		}
+		c.ID = id
 		out = append(out, c)
 	}
 	return out, rows.Err()

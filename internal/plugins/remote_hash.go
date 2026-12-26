@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -188,7 +189,7 @@ func (h *host) hashPermission(ctx context.Context, req HashRequest) error {
 		}
 		if _, err := validateKeepHeadersOnRedirect(r.Manifest, g, req.KeepHeadersOnRedirect); err != nil {
 			if errors.Is(err, ErrPermissionDenied) {
-				h.noteDenied("network")
+				h.noteDenied(ctx, "network")
 			}
 			return err
 		}
@@ -279,7 +280,7 @@ func (h *host) HTTPHash(ctx context.Context, req HashRequest) (HashResult, error
 		}
 		// Waiting plugins consume a goroutine, never a dedicated OS thread.
 		runtime.LockOSThread()
-		lowerJobPriority()
+		hoststat.LowerWorkerPriority()
 		w.err = h.computeRemoteHash(workCtx, workerReq, key, e)
 		w.ended = m.now()
 		close(w.done)

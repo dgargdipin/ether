@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/faillog"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -64,6 +65,7 @@ CREATE INDEX playback_live_sessions_updated ON playback_live_sessions(updated_at
 // Registry row kinds.
 const (
 	unitSession     = "session"
+	unitVelaPaused  = "vela-paused" // visible on peers, with no stream reservation
 	unitPending     = "pending"
 	unitUsenetClaim = "usenet-claim"
 	unitGroup       = "group"
@@ -93,9 +95,10 @@ type registry struct {
 	self     string
 	log      *slog.Logger
 
-	kick chan struct{}
-	stop chan struct{}
-	done chan struct{}
+	kickMu sync.Mutex
+	kick   chan registryWake
+	stop   chan struct{}
+	done   chan struct{}
 
 	liveMu sync.Mutex
 	liveAt time.Time
@@ -108,6 +111,11 @@ type registry struct {
 	syncFail *faillog.Tracker
 }
 
+type registryWake struct {
+	request context.Context
+	finish  func()
+}
+
 type unitRow struct {
 	id, node, client, grp, kind string
 	user                        int64
@@ -117,7 +125,7 @@ type unitRow struct {
 
 func newRegistry(m *Manager, db *sql.DB, node clusterbus.Node) *registry {
 	return &registry{m: m, db: db, d: store.DialectOf(db), node: node, self: node.NodeID(), log: m.log,
-		kick: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
+		kick: make(chan registryWake, 1), stop: make(chan struct{}), done: make(chan struct{}),
 		syncFail: faillog.New(m.log, "playback: cluster session registry: heartbeat sessions")}
 }
 
@@ -134,7 +142,9 @@ func (r *registry) start() {
 
 // close stops heartbeating and removes this node's rows.
 func (r *registry) close() {
+	r.kickMu.Lock()
 	close(r.stop)
+	r.kickMu.Unlock()
 	<-r.done
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -145,27 +155,57 @@ func (r *registry) close() {
 
 // poke schedules a sync soon (sessions changed).
 func (r *registry) poke() {
+	r.pokeContext(context.Background())
+}
+
+// Keep the first coalesced wake's recorder and let the worker own its deadline.
+func (r *registry) pokeContext(ctx context.Context) {
 	if r == nil {
 		return
 	}
+	r.kickMu.Lock()
+	defer r.kickMu.Unlock()
 	select {
-	case r.kick <- struct{}{}:
+	case <-r.stop:
+		return
 	default:
+	}
+	wake := registryWake{
+		request: store.CarryQueryStats(context.Background(), ctx),
+		finish:  perftrace.BeginBackgroundWork(ctx),
+	}
+	select {
+	case r.kick <- wake:
+	default:
+		wake.finish()
 	}
 }
 
 func (r *registry) loop() {
 	defer close(r.done)
+	defer func() {
+		// A shutdown may leave the accepted wake in the queue.
+		select {
+		case wake := <-r.kick:
+			wake.finish()
+		default:
+		}
+	}()
 	t := time.NewTicker(r.m.opts.SessionHeartbeat)
 	defer t.Stop()
+	maintenance := perftrace.WithOrigin(context.Background(), "playback registry reconciliation")
 	for {
+		base := maintenance
+		var finish func()
 		select {
 		case <-r.stop:
 			return
 		case <-t.C:
-		case <-r.kick:
+		case wake := <-r.kick:
+			base = store.CarryQueryStats(base, wake.request)
+			finish = wake.finish
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(base, 15*time.Second)
 		// Shutdown must not wait out this sync. stop cancels it; the loop
 		// then observes the closed stop channel and exits.
 		go func() {
@@ -177,6 +217,9 @@ func (r *registry) loop() {
 		}()
 		err := r.sync(ctx)
 		cancel()
+		if finish != nil {
+			finish()
+		}
 		if err != nil && !errors.Is(err, context.Canceled) {
 			r.syncFail.Fail(err)
 		} else if err == nil {
@@ -233,6 +276,11 @@ func clusterClientID(id identity) string {
 
 func groupID(group string) string { return "group/" + group }
 
+type sharedPlaybackSnapshot struct {
+	*core.PlaySession
+	VelaLive *core.VelaLivePlayback `json:"velaLive,omitempty"`
+}
+
 // sharedSnapshot is the JSON stored for other nodes' status pages: no open
 // source and no NZB or alternates.
 func sharedSnapshot(ps *core.PlaySession) string {
@@ -246,7 +294,7 @@ func sharedSnapshot(ps *core.PlaySession) string {
 		res := core.Resolution{Title: cp.Resolution.Title, Release: cp.Resolution.Release, ResolvedAt: cp.Resolution.ResolvedAt, AutoSelectionReason: cp.Resolution.AutoSelectionReason}
 		cp.Resolution = &res
 	}
-	b, err := json.Marshal(&cp)
+	b, err := json.Marshal(sharedPlaybackSnapshot{PlaySession: &cp, VelaLive: cp.VelaLive})
 	if err != nil {
 		return ""
 	}
@@ -270,8 +318,11 @@ func (r *registry) desired() []unitRow {
 		rows = append(rows, usenetClaim(s))
 	}
 	for id, pending := range m.reservations {
+		if pending.localOnly {
+			continue
+		}
 		rows = append(rows, unitRow{id: pending.ID, user: id.userID, client: clusterClientID(id),
-			grp: pending.PlaybackGroup, kind: unitPending, data: sharedSnapshot(&pending), started: pending.StartedAt.UnixMilli()})
+			grp: pending.PlaybackGroup, kind: unitPending, data: sharedSnapshot(&pending.PlaySession), started: pending.StartedAt.UnixMilli()})
 	}
 	exts := make([]ext, 0, len(m.externalGroups))
 	for g, slot := range m.externalGroups {
@@ -281,15 +332,22 @@ func (r *registry) desired() []unitRow {
 	now := m.now()
 	for _, s := range sessions {
 		l := m.sessionLiveness(s, now)
-		if !l.CountsForLimit() {
+		if s.rawTicket || s.ident.decisionHead {
 			continue
+		}
+		kind := unitSession
+		if !l.CountsForLimit() {
+			if s.ident.surface != "vela" || l.Expired || l.State != core.SessionLivenessPaused {
+				continue
+			}
+			kind = unitVelaPaused
 		}
 		ps := s.snapshot(now)
 		ps.Liveness = l.State
 		usenet := s.current().usesUsenet()
 		ps.UsenetSlot = &usenet
 		rows = append(rows, unitRow{id: ps.ID, user: ps.UserID, client: clusterClientID(s.ident), grp: ps.PlaybackGroup,
-			kind: unitSession, data: sharedSnapshot(ps), started: ps.StartedAt.UnixMilli()})
+			kind: kind, data: sharedSnapshot(ps), started: ps.StartedAt.UnixMilli()})
 	}
 	for _, e := range exts {
 		var ps *core.PlaySession
@@ -319,31 +377,45 @@ func (r *registry) sync(ctx context.Context) error {
 	defer r.usenetMu.Unlock()
 	rows := r.desired()
 	now := r.m.now().UnixMilli()
+	staleBefore := now - staleRowAge.Milliseconds()
+	if len(rows) == 0 {
+		// Read before write: with no playback here, the sync only deletes,
+		// and an idle cluster has nothing to delete.
+		var stored bool
+		if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM playback_live_sessions WHERE node_id=?)
+			OR EXISTS(SELECT 1 FROM playback_live_sessions WHERE updated_at<?)`, r.self, staleBefore).Scan(&stored); err != nil || !stored {
+			return err
+		}
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if len(rows) == 0 {
+		// There are no desired IDs to protect. Recheck both cleanup
+		// predicates in one statement so a peer's fresh rows survive.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM playback_live_sessions WHERE node_id=? OR updated_at<?`, r.self, staleBefore); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	for _, u := range rows {
 		if err := upsertUnit(ctx, tx, r.self, u, now); err != nil {
 			return err
 		}
 	}
 	args := []any{r.self}
-	q := `DELETE FROM playback_live_sessions WHERE node_id=?`
-	if len(rows) > 0 {
-		q += ` AND id NOT IN (` + store.Placeholders(len(rows)) + `)`
-		for _, u := range rows {
-			args = append(args, u.id)
-		}
+	q := `DELETE FROM playback_live_sessions WHERE node_id=? AND id NOT IN (` + store.Placeholders(len(rows)) + `)`
+	for _, u := range rows {
+		args = append(args, u.id)
 	}
 	if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 		return err
 	}
 	// Any node may sweep rows nobody has refreshed for a long time (a node
 	// that died and never came back).
-	if _, err := tx.ExecContext(ctx, `DELETE FROM playback_live_sessions WHERE updated_at<?`,
-		now-staleRowAge.Milliseconds()); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM playback_live_sessions WHERE updated_at<?`, staleBefore); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -420,7 +492,7 @@ func remoteCounts(rows []unitRow, id identity) (user, total int) {
 	broadcastUnits := map[string]bool{}
 	viewers := map[string]bool{}
 	for _, u := range rows {
-		if u.kind == unitUsenetClaim {
+		if u.kind == unitUsenetClaim || u.kind == unitVelaPaused {
 			continue
 		}
 		// A raw read keeps the other node’s sessions serving.
@@ -487,19 +559,49 @@ func remoteUsenetCount(rows []unitRow, id identity) int {
 func (r *registry) admit(ctx context.Context, user *core.User, id identity, claim unitRow, localUser, localTotal, userLimit, serverLimit int) error {
 	if userLimit <= 0 && serverLimit <= 0 {
 		// Nothing to enforce; still record the claim for status pages.
-		r.poke()
+		if !id.decisionHead {
+			r.pokeContext(ctx)
+		}
 		return nil
 	}
 	if r.m.deps.Availability.Down() {
 		// Known outage: fail open at once rather than wait on the database.
 		r.warn("cluster-wide stream limit check skipped (database unreachable); admitting", errors.New("database unreachable"))
-		r.poke()
+		if !core.PlexDecision(ctx) {
+			r.pokeContext(ctx)
+		}
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, admitTimeout)
 	defer cancel()
 	live := r.liveNodes(ctx)
+	checkLimits := func(rows []unitRow) error {
+		var ru, rt int
+		if claim.kind == unitUsenetClaim {
+			rt = remoteUsenetCount(rows, id)
+		} else {
+			ru, rt = remoteCounts(rows, id)
+		}
+		if userLimit > 0 && localUser+ru >= userLimit {
+			return &core.ViewerStreamLimitError{Viewer: userLabel(user), InUse: localUser + ru, Limit: userLimit, Cluster: true}
+		}
+		if serverLimit > 0 && localTotal+rt >= serverLimit {
+			err := &core.ServerStreamLimitError{Limit: serverLimit}
+			if claim.kind == unitUsenetClaim {
+				err.UsenetConnectionsPerStream = r.m.opts.ConnectionsPerStream
+			}
+			return err
+		}
+		return nil
+	}
 	err := func() error {
+		if id.decisionHead {
+			rows, err := r.remoteRows(ctx, r.db, live, claim.kind == unitUsenetClaim)
+			if err != nil {
+				return err
+			}
+			return checkLimits(rows)
+		}
 		tx, err := r.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -513,20 +615,7 @@ func (r *registry) admit(ctx context.Context, user *core.User, id identity, clai
 		if err != nil {
 			return err
 		}
-		var ru, rt int
-		if usenetOnly {
-			rt = remoteUsenetCount(rows, id)
-		} else {
-			ru, rt = remoteCounts(rows, id)
-		}
-		if userLimit > 0 && localUser+ru >= userLimit {
-			return &core.ViewerStreamLimitError{Viewer: userLabel(user), InUse: localUser + ru, Limit: userLimit, Cluster: true}
-		}
-		if serverLimit > 0 && localTotal+rt >= serverLimit {
-			err := &core.ServerStreamLimitError{Limit: serverLimit}
-			if usenetOnly {
-				err.UsenetConnectionsPerStream = r.m.opts.ConnectionsPerStream
-			}
+		if err := checkLimits(rows); err != nil {
 			return err
 		}
 		if err := upsertUnit(ctx, tx, r.self, claim, r.m.now().UnixMilli()); err != nil {
@@ -562,7 +651,7 @@ func (r *registry) remoteSessions(ctx context.Context) []*core.PlaySession {
 	}
 	registered := make(map[string]bool)
 	for _, u := range rows {
-		if u.kind == unitSession {
+		if u.kind == unitSession || u.kind == unitVelaPaused {
 			registered[u.id] = true
 		}
 	}
@@ -572,9 +661,11 @@ func (r *registry) remoteSessions(ctx context.Context) []*core.PlaySession {
 			continue
 		}
 		var ps core.PlaySession
-		if json.Unmarshal([]byte(u.data), &ps) != nil {
+		snapshot := sharedPlaybackSnapshot{PlaySession: &ps}
+		if json.Unmarshal([]byte(u.data), &snapshot) != nil {
 			continue
 		}
+		ps.VelaLive = snapshot.VelaLive
 		ps.Node = u.node
 		out = append(out, &ps)
 	}
@@ -601,7 +692,12 @@ func (m *Manager) RemoteSessions(ctx context.Context) []*core.PlaySession {
 // of any kind (a session, a Prepare still resolving or a live TV channel).
 func (r *registry) admitted(ctx context.Context) (bool, error) {
 	rows, err := r.remoteRows(ctx, r.db, r.liveNodes(ctx), false)
-	return len(rows) > 0, err
+	for _, u := range rows {
+		if u.kind != unitVelaPaused {
+			return true, err
+		}
+	}
+	return false, err
 }
 
 // Admitted reports whether playback holds an admission on this node or, in

@@ -52,7 +52,7 @@ func (b *sqliteBudgetWrites) addToSnapshot(indexer, day string, snap *budgetSnap
 }
 
 func (b *sqliteBudgetWrites) snapshot(ctx context.Context, db *sql.DB, ep quotaEndpoint, day string, now time.Time) (budgetSnapshot, error) {
-	conn, err := db.Conn(ctx)
+	conn, err := sqliteBudgetReader(ctx, db)
 	if err != nil {
 		return budgetSnapshot{}, err
 	}
@@ -67,7 +67,7 @@ func (b *sqliteBudgetWrites) snapshot(ctx context.Context, db *sql.DB, ep quotaE
 }
 
 func (b *sqliteBudgetWrites) reserve(ctx context.Context, db *sql.DB, ep quotaEndpoint, day, kind string, feed bool, now time.Time, check func(budgetSnapshot) error) (func(bool) (bool, error), error) {
-	conn, err := db.Conn(ctx)
+	conn, err := sqliteBudgetReader(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +113,21 @@ func (b *sqliteBudgetWrites) reserve(ctx context.Context, db *sql.DB, ep quotaEn
 		}
 		return sent, nil
 	}, nil
+}
+
+// A file-backed SQLite checkout takes its physical connection on first use.
+// Attach it before taking the budget lock, in the same order as the writers.
+// The snapshot itself must start under the lock so it agrees with the local counts.
+func sqliteBudgetReader(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.PingContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (b *sqliteBudgetWrites) drain(ctx context.Context, db *sql.DB) {

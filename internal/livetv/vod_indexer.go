@@ -10,7 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-const vodIndexerName = "Xtream"
+const vodIndexerName = core.XtreamVODIndexerID
 
 func includesIndexer(ctx context.Context, opts core.IndexerSearchOptions, id, name string) bool {
 	contains := func(filters []string) bool {
@@ -31,7 +31,7 @@ func includesIndexer(ctx context.Context, opts core.IndexerSearchOptions, id, na
 }
 
 func (v *VODIndexer) vodForSearch(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) *Service {
-	if req.AttachedOnly || (req.IDs.TMDB <= 0 && req.Year <= 0) ||
+	if core.KeepWork(ctx) || req.AttachedOnly || (req.IDs.TMDB <= 0 && req.Year <= 0) ||
 		!includesIndexer(ctx, opts, vodIndexerName, vodIndexerName) {
 		return nil
 	}
@@ -93,6 +93,9 @@ func (v *VODIndexer) SearchWith(ctx context.Context, req core.SearchRequest, arr
 	}
 	s := v.vodForSearch(ctx, req, core.IndexerSearchOptions{})
 	if s == nil {
+		core.ObserveIndexerStatus(ctx, core.IndexerSearchStatus{
+			IndexerID: vodIndexerName, Indexer: vodIndexerName, Status: core.IndexerStatusSkipped,
+		})
 		releases, err := v.searchInner(ctx, req, arrived)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -101,7 +104,10 @@ func (v *VODIndexer) SearchWith(ctx context.Context, req core.SearchRequest, arr
 	}
 	done := make(chan vodSearchAnswer, 1)
 	go func() {
-		releases, err := s.searchVOD(ctx, req, arrived)
+		started := time.Now()
+		vodCtx, coverage := core.WithSearchCoverage(ctx)
+		releases, err := s.searchVOD(vodCtx, req, arrived)
+		core.ObserveIndexerStatus(ctx, vodSearchStatus(releases, err, time.Since(started), coverage.Incomplete()))
 		done <- vodSearchAnswer{core.IndexerSearchResult{Releases: releases}, err}
 	}()
 	releases, err := v.searchInner(ctx, req, arrived)
@@ -113,6 +119,20 @@ func (v *VODIndexer) SearchWith(ctx context.Context, req core.SearchRequest, arr
 	configured := (errors.Is(err, core.ErrNoSources) || errors.Is(err, core.ErrNoTorrentSources)) && v.hasVOD()
 	answer := v.mergeVOD(ctx, inner, vod, configured)
 	return answer.result.Releases, answer.err
+}
+
+func vodSearchStatus(releases []core.Release, err error, duration time.Duration, partial bool) core.IndexerSearchStatus {
+	status := core.IndexerSearchStatus{
+		IndexerID: vodIndexerName, Indexer: vodIndexerName, Status: core.IndexerStatusAnswered,
+		Results: len(releases), MS: duration.Milliseconds(), SourcePartial: partial,
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		status.Status = core.IndexerStatusTimedOut
+	case err != nil:
+		status.Status, status.Error = core.IndexerStatusError, "Provider unavailable. Try again."
+	}
+	return status
 }
 
 func (v *VODIndexer) controlledInner(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
@@ -211,16 +231,7 @@ func (v *VODIndexer) SearchWithOptions(ctx context.Context, req core.SearchReque
 			state.mu.Unlock()
 			signal()
 		})
-		status := core.IndexerSearchStatus{
-			IndexerID: vodIndexerName, Indexer: vodIndexerName, Status: core.IndexerStatusAnswered,
-			Results: len(releases), MS: time.Since(started).Milliseconds(), SourcePartial: coverage.Incomplete(),
-		}
-		switch {
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-			status.Status = core.IndexerStatusTimedOut
-		case err != nil:
-			status.Status, status.Error = core.IndexerStatusError, "Provider unavailable. Try again."
-		}
+		status := vodSearchStatus(releases, err, time.Since(started), coverage.Incomplete())
 		state.mu.Lock()
 		state.vod = vodSearchAnswer{core.IndexerSearchResult{Releases: releases, Indexers: []core.IndexerSearchStatus{status}}, err}
 		state.vodDone = true

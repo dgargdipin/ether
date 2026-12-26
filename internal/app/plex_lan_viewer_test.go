@@ -232,7 +232,7 @@ func TestPlexLANViewerActivityAndOwnerControl(t *testing.T) {
 	if rec := call("GET", items[0].Media[0].Part[0].Key, ""); rec.Code != http.StatusPartialContent {
 		t.Fatalf("LAN playback returned %d: %s", rec.Code, rec.Body)
 	}
-	for _, session := range (ownerPlayback{Playback: a.playback, app: a}).Sessions() {
+	for _, session := range (ownerPlayback{Playback: a.playback, app: a}).Sessions(context.Background()) {
 		if session.ClientID == "lan-tv" && session.UserID == id {
 			return
 		}

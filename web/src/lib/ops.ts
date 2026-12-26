@@ -13,6 +13,7 @@ export type StartupPhase =
   | "backing_up"
   | "migrating"
   | "importing"
+  | "rebuilding"
   | "checking_integrity"
   | "starting_services"
   | "ready"
@@ -26,6 +27,8 @@ export type StartupFailureCode =
   | "migration_failed"
   | "credential_key"
   | "restore_failed"
+  | "restore_unfinished"
+  | "restore_unfinished_updated"
   | "config"
   | "unknown";
 
@@ -43,12 +46,16 @@ export interface StartupStatus {
   started: string;
   since: string;
   elapsedSeconds: number;
+  stoppingStarted?: string;
+  stopWork?: { kind: string };
   attempt?: number;
   retryAt?: string;
-  database?: { kind: "sqlite" | "postgres" };
+  database?: { kind: "sqlite" | "postgres"; host?: string };
   /** The error itself is the owner's: recoveryApi.details after signing in. */
   failure?: { code: StartupFailureCode; recoverable?: boolean };
   restoring?: string;
+  backupCheck?: { completed: number; total: number };
+  restoreFailed?: boolean;
   version?: string;
 }
 
@@ -98,13 +105,153 @@ export const restartApi = {
 
 // ---- Guided restore ----------------------------------------------------------
 
+/** Whether a restore/upload error is specifically about the backup password. */
+export function isPasswordError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.code === "bad_password" ||
+      error.code === "password_required" ||
+      error.code === "weak_password")
+  );
+}
+
+/**
+ * Plain-language message for any restore, upload, or backup export failure.
+ * Never exposes raw server error strings such as "checksum mismatch".
+ */
+export function restoreErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 0 || error.code === "network") {
+      return t("Can't reach Ether. Check that the server is running and try again.");
+    }
+    switch (error.code) {
+      case "bad_password":
+        return t("That password didn't unlock this backup. Check the password and try again.");
+      case "password_required":
+        return t("Enter the password chosen when this backup was downloaded.");
+      case "weak_password":
+        return t("Choose a backup password of at least 12 characters.");
+      case "encrypted_required":
+      case "encrypted_only":
+        return t("Choose a backup downloaded from Ether (an .etherbackup file).");
+      case "corrupt":
+      case "invalid_backup":
+        return t("The backup file is damaged or incomplete.");
+      case "owner_required":
+      case "unauthorized":
+        return t("Sign in as the server owner to restore a backup.");
+      case "busy":
+        return t("Another restore is already in progress. Wait for it to finish and try again.");
+      case "restore_in_progress":
+        return t("A restore is already being applied. Wait for Ether to restart.");
+      case "not_found":
+        return t("That backup is no longer available on this server.");
+      case "on_other_node":
+        return t(
+          "That backup is stored on another node. Download or restore it from that node's admin page.",
+        );
+      case "start_fresh_other_nodes":
+        return t("Remove the other computers from this cluster before starting fresh.");
+      case "start_fresh_pending":
+        return t("Finish or cancel the pending recovery before starting fresh.");
+      case "start_fresh_unavailable":
+        return t("Start fresh is unavailable on this server.");
+      case "start_fresh_failed":
+        return t("Ether couldn't prepare to start fresh. Your server was kept as it was.");
+      case "guided_restore":
+        return t("This server is part of a cluster. Use the guided cluster restore steps instead.");
+      case "staged_expired":
+        return t("This prepared backup is no longer available. Choose the backup again.");
+      case "restart_unavailable":
+        return t(
+          "Ether can't restart itself on this server. Restart Ether manually to apply the backup.",
+        );
+      case "restart_failed":
+        return t(
+          "Ether couldn't restart to apply the backup. Try again or restart Ether manually.",
+        );
+      case "running":
+        return t("Ether is already running. Restore the backup from Maintenance in the console.");
+      case "starting":
+        return t("Ether is already starting again. Wait a moment and try again.");
+      case "csrf":
+      case "bad_json":
+        return t("The restore request wasn't accepted. Refresh the page and try again.");
+      case "report":
+        return t("Ether couldn't read the restore report.");
+      case "backups":
+        return t("Ether couldn't read the backups folder on this server.");
+      default: {
+        const msg = error.message.toLowerCase();
+        if (msg.includes("wrong password")) {
+          return t("That password didn't unlock this backup. Check the password and try again.");
+        }
+        if (
+          msg.includes("unsupported backup encryption") ||
+          msg.includes("unsupported backup manifest")
+        ) {
+          return t("This backup was created with a format this version of Ether doesn't support.");
+        }
+        if (msg.includes("no longer available") || msg.includes("no such prepared backup")) {
+          return t("This prepared backup is no longer available. Choose the backup again.");
+        }
+        if (msg.includes("no restore to undo")) {
+          return t("There is no recent restore to undo.");
+        }
+        if (msg.includes("credential key")) {
+          return t("This backup is missing the key needed to unlock its saved settings.");
+        }
+        if (msg.includes("too large")) {
+          return t("This backup is too large to process.");
+        }
+        if (
+          msg.includes("checksum") ||
+          msg.includes("corrupt") ||
+          msg.includes("damaged") ||
+          msg.includes("incomplete") ||
+          msg.includes("eof") ||
+          msg.includes("gzip") ||
+          msg.includes("tar") ||
+          msg.includes("manifest") ||
+          msg.includes("invalid") ||
+          msg.includes("unexpected") ||
+          msg.includes("truncat") ||
+          msg.includes("not an ether database") ||
+          msg.includes("integrity") ||
+          msg.includes("vault") ||
+          msg.includes("bundle") ||
+          msg.includes("media does not match") ||
+          msg.includes("has no database") ||
+          msg.includes("has no settings")
+        ) {
+          return t("The backup file is damaged or incomplete.");
+        }
+        return t("The backup couldn't be checked. Choose another backup or try again.");
+      }
+    }
+  }
+  if (error instanceof Error && error.message) return error.message;
+  return t("The backup couldn't be checked. Choose another backup or try again.");
+}
+
 /** A validated backup waiting in a staging folder. */
 export interface BackupMediaCoverage {
   onairSkipped?: boolean;
   onairMissing?: number;
 }
 
+export function newerBackupWarning(backup: StagedBackup): string | undefined {
+  if (backup.newerEther || backup.newerSchema) {
+    return t(
+      "This backup needs a newer version of Ether. Update Ether before restoring it. If you continue, Ether may not start.",
+    );
+  }
+}
+
 export interface StagedBackup extends BackupMediaCoverage {
+  etherVersion?: string;
+  newerEther?: boolean;
+  newerSchema?: boolean;
   id: string;
   kind: "snapshot" | "upload" | "undo";
   source: string;
@@ -120,7 +267,7 @@ export interface RestoreReport extends BackupMediaCoverage {
   status: "restored" | "failed";
   /** The backup was in place but couldn't start, so the original data was put back. */
   rolledBack?: boolean;
-  kind?: "snapshot" | "upload" | "undo";
+  kind?: "snapshot" | "upload" | "undo" | "start_fresh";
   source: string;
   backupCreated?: string;
   restoredAt: string;
@@ -131,6 +278,7 @@ export interface RestoreReport extends BackupMediaCoverage {
   imported?: boolean;
   integrity?: { ok: boolean; findings?: string[]; checked: string };
   error?: string;
+  errorCode?: string;
 }
 
 export interface RestoreState {
@@ -138,6 +286,7 @@ export interface RestoreState {
   oneClick: boolean;
   report: RestoreReport | null;
   undoable: boolean;
+  freshUndo?: boolean;
   undoRestoredAt?: string;
   pendingUnreadable?: boolean;
   pending?: { staged: string; kind: string; source: string; requested: string } | null;
@@ -170,13 +319,15 @@ export async function isEncryptedBackup(file: Blob): Promise<boolean> {
 }
 
 async function failure(res: Response): Promise<ApiError> {
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: { code?: string; message?: string };
-  };
+  return requestFailure(res.status, await res.json().catch(() => null));
+}
+
+function requestFailure(status: number, data: unknown): ApiError {
+  const payload = data as { error?: { code?: string; message?: string } } | null;
   return new ApiError(
-    res.status,
-    data.error?.code ?? "http",
-    data.error?.message ?? t("Request failed ({status})", { status: res.status }),
+    status,
+    payload?.error?.code ?? "http",
+    payload?.error?.message ?? t("Request failed ({status})", { status }),
   );
 }
 
@@ -185,30 +336,58 @@ async function uploadBackup<T>(
   url: string,
   file: File,
   headers: Record<string, string>,
-  signal?: AbortSignal,
+  onUpload?: (percent: number | null) => void,
 ): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: "POST",
-      body: file,
-      signal,
-      headers: {
-        ...headers,
-        "X-Ether-Request": "1",
-        "X-Ether-Backup-Name": encodeURIComponent(file.name).slice(0, 200),
-        "Content-Type": "application/octet-stream",
-      },
-    });
-  } catch (e) {
-    if (e instanceof DOMException && e.name === "AbortError") throw e;
-    throw new ApiError(0, "network", t("Can't reach Ether"));
+  const requestHeaders = {
+    ...headers,
+    "X-Ether-Request": "1",
+    "X-Ether-Backup-Name": encodeURIComponent(file.name).slice(0, 200),
+    "Content-Type": "application/octet-stream",
+  };
+  // The mock backend and console test harness intercept fetch.
+  if (import.meta.env.MODE === "mock" || import.meta.env.MODE === "test") {
+    onUpload?.(null);
+    const res = await fetch(url, { method: "POST", body: file, headers: requestHeaders });
+    if (!res.ok) throw await failure(res);
+    return (await res.json()) as T;
   }
-  if (!res.ok) throw await failure(res);
-  return (await res.json()) as T;
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    for (const [name, value] of Object.entries(requestHeaders)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = (event) => {
+      const size = event.lengthComputable ? event.total : file.size;
+      if (size > 0) onUpload?.(Math.min(100, Math.floor((100 * event.loaded) / size)));
+    };
+    xhr.upload.onload = () => onUpload?.(null);
+    xhr.onerror = xhr.onabort = () => reject(new ApiError(0, "network", t("Can't reach Ether")));
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as T);
+        } catch (error) {
+          reject(error);
+        }
+        return;
+      }
+      let payload: unknown = null;
+      try {
+        payload = JSON.parse(xhr.responseText) as unknown;
+      } catch {
+        // Gateways can return a non-JSON error page.
+      }
+      reject(requestFailure(xhr.status, payload));
+    };
+    xhr.send(file);
+  });
 }
 
 export const restoreApi = {
+  startFresh: () =>
+    apiFetch<{ snapshot: string }>(`${BACKUPS}/start-fresh`, {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    }),
   state: () => apiFetch<RestoreState>(`${BACKUPS}/restore`),
   stageSnapshot: (name: string) =>
     apiFetch<StagedBackup>(`${BACKUPS}/restore/snapshot/${encodeURIComponent(name)}`, {
@@ -217,11 +396,16 @@ export const restoreApi = {
   /**
    * Validates an encrypted backup download with its password into a staging folder.
    */
-  stageUpload: (file: File, password: string) =>
-    uploadBackup<StagedBackup>(API_BASE + `${BACKUPS}/restore`, file, {
-      [SESSION_HEADER]: getToken(),
-      "X-Ether-Backup-Password": base64Utf8(password),
-    }),
+  stageUpload: (file: File, password: string, onUpload?: (percent: number | null) => void) =>
+    uploadBackup<StagedBackup>(
+      API_BASE + `${BACKUPS}/restore`,
+      file,
+      {
+        [SESSION_HEADER]: getToken(),
+        "X-Ether-Backup-Password": base64Utf8(password),
+      },
+      onUpload,
+    ),
   apply: (id: string, whenIdle: boolean) =>
     apiFetch<{ ok: boolean }>(`${BACKUPS}/restore/apply/${encodeURIComponent(id)}`, {
       method: "POST",
@@ -259,6 +443,7 @@ async function recoveryFetch<T>(path: string, token: string, init: RequestInit =
 }
 
 export interface LocalBackup {
+  etherVersion?: string;
   name: string;
   size: number;
   created: string;
@@ -308,21 +493,46 @@ export const recoveryApi = {
       method: "POST",
     }),
   /** Why the start failed, for the signed-in owner. */
-  details: (token: string) => recoveryFetch<{ detail: string }>("/details", token),
+  details: (token: string) =>
+    recoveryFetch<{ detail: string; setting?: string }>("/details", token),
+  resetSetting: (setting: string, started: string, token: string) =>
+    recoveryFetch<{ ok: boolean }>("/reset-setting", token, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ setting, started }),
+    }),
   backups: (token: string) =>
     recoveryFetch<RecoveryBackups>("/backups", token).then((r) => ({
       snapshots: r.snapshots ?? [],
       undo: r.undo ?? null,
     })),
-  restoreSnapshot: (name: string, token: string) =>
-    recoveryFetch<StagedBackup>(`/restore/snapshot/${encodeURIComponent(name)}`, token, {
+  stageSnapshot: (name: string, token: string) =>
+    recoveryFetch<StagedBackup>(`/restore/snapshot/${encodeURIComponent(name)}?prepare=1`, token, {
       method: "POST",
     }),
   undo: (token: string) =>
     recoveryFetch<{ ok: boolean }>("/restore/undo", token, { method: "POST" }),
-  restoreUpload: (file: File, password: string, token: string) =>
-    uploadBackup<StagedBackup>(RECOVERY + "/restore", file, {
-      ...(token ? { [RECOVERY_TOKEN]: token } : {}),
-      "X-Ether-Backup-Password": base64Utf8(password),
+  apply: (id: string, token: string) =>
+    recoveryFetch<StagedBackup>(`/restore/staged/${encodeURIComponent(id)}`, token, {
+      method: "POST",
     }),
+  discard: (id: string, token: string) =>
+    recoveryFetch<{ ok: boolean }>(`/restore/staged/${encodeURIComponent(id)}`, token, {
+      method: "DELETE",
+    }),
+  stageUpload: (
+    file: File,
+    password: string,
+    token: string,
+    onUpload?: (percent: number | null) => void,
+  ) =>
+    uploadBackup<StagedBackup>(
+      RECOVERY + "/restore?prepare=1",
+      file,
+      {
+        ...(token ? { [RECOVERY_TOKEN]: token } : {}),
+        "X-Ether-Backup-Password": base64Utf8(password),
+      },
+      onUpload,
+    ),
 };

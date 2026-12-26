@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/reqmemo"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func validateGlobalSearchSetting(man Manifest, schema json.RawMessage) error {
@@ -31,7 +31,6 @@ func validateGlobalSearchSetting(man Manifest, schema json.RawMessage) error {
 }
 
 type globalSearchDecision struct {
-	revision uint64
 	key      string
 	settings string
 	schema   string
@@ -47,6 +46,9 @@ func (m *Manager) PluginInGlobalSearch(ctx context.Context, id string) bool {
 		if err != nil {
 			return false, err
 		}
+		if !rec.Enabled || slices.Contains(rec.RolesOff, roleLibrarySearch) {
+			return false, nil
+		}
 		e := rec.Manifest.Ether
 		if e == nil || e.Search == nil {
 			return true, nil
@@ -54,25 +56,23 @@ func (m *Manager) PluginInGlobalSearch(ctx context.Context, id string) bool {
 		if e.Search.Global != nil {
 			return *e.Search.Global, nil
 		}
-		return m.globalSearchSetting(ctx, rec, e.Search.GlobalSetting, revision)
+		return m.globalSearchSetting(ctx, rec, e.Search.GlobalSetting)
 	})
 	return err == nil && include
 }
 
-func (m *Manager) globalSearchSetting(ctx context.Context, rec Record, key string, revision uint64) (bool, error) {
-	cached, ok := m.globalSearch.Load(rec.ID)
-	previous, _ := cached.(globalSearchDecision)
-	// Local settings writes advance the generation. PostgreSQL may also
-	// receive writes from another node, so check its current document.
-	if ok && previous.key == key && previous.revision == revision && store.DialectOf(m.store.db) != store.Postgres {
-		return previous.include, nil
-	}
-	next := globalSearchDecision{key: key, revision: revision}
-	err := m.store.db.QueryRowContext(ctx, `SELECT settings, schema_doc FROM plugins_settings WHERE plugin=?`, rec.ID).
-		Scan(&next.settings, &next.schema)
+func (m *Manager) globalSearchSetting(ctx context.Context, rec Record, key string) (bool, error) {
+	docs, err := m.store.settingsSnapshot(ctx)
 	if err != nil {
 		return false, err
 	}
+	doc, ok := docs[rec.ID]
+	if !ok {
+		return false, nil
+	}
+	cached, ok := m.globalSearch.Load(rec.ID)
+	previous, _ := cached.(globalSearchDecision)
+	next := globalSearchDecision{key: key, settings: doc.settings, schema: doc.schema}
 	if ok && previous.key == key && previous.settings == next.settings && previous.schema == next.schema {
 		next.include = previous.include
 	} else {

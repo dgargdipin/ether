@@ -21,9 +21,35 @@ func (e *Engine) linkReleaseLocked(rel *release, aliases []string) {
 func (e *Engine) putHot(rel *release, key segKey, seg *segData) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if rel.refs > 0 {
+	if !rel.trimmed && rel.refs > 0 {
 		e.hot.put(key, seg, rel.aliases)
 	}
+}
+
+// beginCacheWrite pins this release instance through a disk write that
+// isn't owned by a segment flight. The trim and admission use the same
+// mutex, so a writer either finishes before trim or is refused after it.
+func (e *Engine) beginCacheWrite(rel *release, id string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || rel.trimmed || e.clearingDisk[id] != nil {
+		return false
+	}
+	rel.refs++
+	e.cacheWriters[id]++
+	e.wg.Add(1)
+	return true
+}
+
+func (e *Engine) endCacheWrite(rel *release, id string) {
+	defer e.wg.Done()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cacheWriters[id]--; e.cacheWriters[id] == 0 {
+		delete(e.cacheWriters, id)
+	}
+	rel.unrefLocked()
+	e.trimReleasesLocked()
 }
 
 // HoldIdleDisk reserves one disk namespace until clear finishes. Existing

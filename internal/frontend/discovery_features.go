@@ -12,7 +12,10 @@ type DiscoveryArtworkSelection struct {
 	Title                                       *core.Title
 	Enabled                                     bool
 	BackdropPath                                string
+	PinnedChildPath                             string
 	BackdropPinned                              bool
+	ReleaseFrame                                bool
+	ReleaseLabel                                string
 	PosterVersion, BackdropVersion, LogoVersion string
 }
 
@@ -51,6 +54,8 @@ type DiscoveryOverlays interface {
 	// Ranked decorates already authorized source bytes with a Top 10 rank.
 	Ranked(ctx context.Context, source []byte, rank int, wide bool, widths ...int) ([]byte, string, error)
 	RankedPoster(ctx context.Context, source []byte, rank, width int) ([]byte, string, error)
+	// WideCard composites a 16:9 backdrop with an optional logo or clean title fallback.
+	WideCard(ctx context.Context, backdrop, logo []byte, title string, widths ...int) ([]byte, string, error)
 	Paths(ctx context.Context, viewer *core.User, t *core.Title, lang string) (string, string)
 	WithSettingsSnapshot(ctx context.Context) context.Context
 	WithArtworkPage(ctx context.Context, keys []core.RatingKey) (context.Context, error)
@@ -83,9 +88,22 @@ type DiscoveryFeatures struct {
 	// the item. A library row passes false and must not call a model.
 	OverviewTranslate func(ctx context.Context, t *core.Title, lang string, detail bool) (summary, tagline string, ok bool)
 	SelectArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, lang string) DiscoveryArtworkSelection
+	RecoverArtworkFn  func(ctx context.Context, t *core.Title, lang string) (context.Context, bool)
 	PrepareArtworkFn  func(ctx context.Context, viewer *core.User, t *core.Title, lang string) (*core.Title, string, error)
 	RenderArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string, width int) ([]byte, string, error)
 	CachedRecapFn     func(viewer *core.User, t *core.Title, state core.State, now time.Time) string
+}
+
+// WithArtworkCredits supplies the same credits evidence to selection and render.
+func (d *DiscoveryFeatures) WithArtworkCredits(ctx context.Context, t *core.Title) context.Context {
+	if d != nil {
+		if provider, ok := d.Overlays.(interface {
+			WithArtworkCredits(context.Context, *core.Title) context.Context
+		}); ok {
+			return provider.WithArtworkCredits(ctx, t)
+		}
+	}
+	return ctx
 }
 
 func (d *DiscoveryFeatures) SelectArtwork(ctx context.Context, viewer *core.User, t *core.Title, lang string) DiscoveryArtworkSelection {

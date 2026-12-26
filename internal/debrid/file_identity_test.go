@@ -82,3 +82,40 @@ func TestChooseFileMultiCourAnimePack(t *testing.T) {
 		t.Fatalf("want p1e1 for S01E01, got %+v err=%v", got1, err)
 	}
 }
+
+// A leading number counts only in a name that gives no episode itself: a list
+// number or a "Part 3" next to S01E02 does not make the file episode 3.
+func TestChooseFileOwnEpisodeBeforeListNumber(t *testing.T) {
+	for _, tc := range []struct {
+		file            string
+		season, episode int
+		want            bool
+	}{
+		{"Pack/03 - Boundary.Bay.S01E02.1080p.mkv", 1, 3, false},
+		{"Pack/03 - Boundary.Bay.S01E02E04.1080p.mkv", 1, 3, false},
+		{"Pack/03 - Boundary.Bay.S02E03.1080p.mkv", 1, 3, false},
+		{"Pack/03 - Boundary.Bay.1x02.mkv", 1, 3, false},
+		{"Pack/Boundary.Bay.S01E08.Homecoming.Part.3.mkv", 1, 3, false},
+		{"Pack/03 - Boundary.Bay.S01E02.1080p.mkv", 1, 2, true},
+		{"Pack/03 - Boundary.Bay.S01E02E04.1080p.mkv", 1, 4, true},
+		{"Pack/03 - Boundary.Bay.S01E03.1080p.mkv", 1, 3, true},
+		{"Pack/Boundary.Bay.S01E02-E04.1080p.mkv", 1, 3, true}, // one file for all three
+		{"Pack/03 - The Third Bell.mkv", 1, 3, true},
+		{"Pack/03. The Third Bell.mkv", 1, 3, true},
+		{"Pack/103 - The Third Bell.avi", 1, 3, true},
+		{"Pack/Part 3 - The Third Bell.mkv", 1, 3, true},
+		{"Boundary Bay/Season 2/03 - The Third Bell.mkv", 2, 3, true},
+		{"Boundary Bay/Season 2/203 - The Third Bell.mkv", 2, 3, true},
+		{"Boundary Bay S01-S03/Season 2/03 - The Third Bell.mkv", 2, 3, true},
+	} {
+		ids := core.IDs{TMDB: 1396}
+		target := &core.ReleaseTarget{Season: tc.season, Episode: tc.episode, ExpectedIDs: ids, ReportedIDs: ids}
+		files := []File{{ID: "other", Path: "Pack/Boundary.Bay.S01E01.1080p.mkv", Size: 1100}, {ID: "file", Path: tc.file, Size: 1000}}
+		if got, err := ChooseFile(files, target); (err == nil && got.ID == "file") != tc.want {
+			t.Errorf("S%02dE%02d in a pack with %q: %q, %v", tc.season, tc.episode, tc.file, got.Path, err)
+		}
+		if got := chosenFileMatchesTarget(tc.file, target); got != tc.want {
+			t.Errorf("S%02dE%02d opens %q: %v", tc.season, tc.episode, tc.file, got)
+		}
+	}
+}

@@ -142,7 +142,8 @@ remote-loss.py --container-id "$CAPTURED_GPU_AGENT_ID" --fault pause -- VERIFIER
 `stop` checks running=false/PID0; `pause` freezes a whole Kubernetes node.
 `partition` changes only INPUT/OUTPUT rules inside that node container's private
 network namespace. It blocks the specified tailnet peer, never host traffic.
-`remote-loss.py` uses an authenticated BB terminal on gpu-workstation, checks
+`remote-loss.py` uses an authenticated BB terminal on the machine
+named by `--machine` or `ETHER_LAB_REMOTE_MACHINE`, checks
 that exact immutable ID's lab label/private namespace/2GiB+1CPU cap, runs the
 local verifier during the remote fault, then captures running/unpaused restore
 evidence. It has a180s fault bound and aborts/stops that node if host PSI full
@@ -250,7 +251,8 @@ service routing after verification. Never edit ownership rows to migrate.
 An interrupted restore retains the backup/PVC; inspect before restoring service.
 
 Run heavy work through `heavy-io.sh COMMAND ARGS...`; it serializes against
-/data/bb/thread-storage/heavy-io.lock, waits for batch-gate.active and reports
+`heavy-io.lock` in `ETHER_HEAVY_IO_DIR`, one folder shared by every heavy job on
+the host, waits for batch-gate.active and reports
 queue/run/total seconds. It exits75 if a gate wins the lock race. These helpers
 do not create or take over another worker's priority marker.
 

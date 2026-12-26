@@ -42,6 +42,8 @@ type FlowsDeps struct {
 	Store flows.Store
 	// Runtime executes manual, webhook and test runs and cancels runs.
 	Runtime flows.Runtime
+	// ExportDir holds the artifacts written by library exports and digests.
+	ExportDir string
 	// Events is the live event schema registry (catalogue + validation).
 	Events *events.Registry
 	// Actions is the live action registry (catalogue + validation).
@@ -254,6 +256,10 @@ func (a *FlowsAPI) Handler() http.Handler {
 	s.HandleFunc(http.MethodPost, "/runs/{runId}/cancel", a.handleCancelRun)
 	s.Handle("*", "/runs/{runId}/cancel", flowsMethodNotAllowed("POST"))
 	s.Handle("*", "/runs/{path...}", notFound)
+	s.HandleFunc(http.MethodGet, "/exports/{filename}", a.handleDownloadExport)
+	s.HandleFunc(http.MethodHead, "/exports/{filename}", a.handleDownloadExport)
+	s.Handle("*", "/exports/{filename}", flowsMethodNotAllowed("GET, HEAD"))
+	s.Handle("*", "/exports/{path...}", notFound)
 	s.Handle("*", "/stream", FlowsStreamHandler(a.deps.StreamHub, "", ""))
 	s.HandleFunc(http.MethodGet, "/{id}", a.handleGetFlow)
 	s.HandleFunc(http.MethodPut, "/{id}", a.handleUpdateFlow)

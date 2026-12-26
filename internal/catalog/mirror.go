@@ -40,7 +40,27 @@ func (m *Mirror) TitleSearchKeys(ctx context.Context, query string) (map[core.Ra
 	d := store.DialectOf(m.db)
 	folded := d == store.Postgres && !store.IsASCII(query) && postgresTitleFoldReady(ctx, m.db)
 	predicate, args := titleMatchForDialect(d, "t.", query, folded)
-	rows, err := m.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+predicate, args...)
+	return m.readTitleSearchKeys(ctx, "SELECT t.key FROM catalog_titles t WHERE "+predicate, args)
+}
+
+// MatchTitleSearchKeys matches title text and alternate titles among the
+// supplied keys without building a catalogue-wide search result.
+func (m *Mirror) MatchTitleSearchKeys(ctx context.Context, query string, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	d := store.DialectOf(m.db)
+	folded := d == store.Postgres && !store.IsASCII(query) && postgresTitleFoldReady(ctx, m.db)
+	predicate, args := titleMatchRow(d, "t.", query, folded)
+	statement := "SELECT t.key FROM json_each(?) keys CROSS JOIN catalog_titles t ON t.key=keys.value WHERE " + predicate
+	if d == store.Postgres {
+		statement = "SELECT hit.key FROM " + pgKeySource + " CROSS JOIN LATERAL (SELECT t.key FROM catalog_titles t WHERE t.key=keys.key AND " + predicate + " OFFSET 0) hit"
+	}
+	return m.readTitleSearchKeys(ctx, statement, append([]any{ratingKeyJSON(keys)}, args...))
+}
+
+func (m *Mirror) readTitleSearchKeys(ctx context.Context, statement string, args []any) (map[core.RatingKey]bool, error) {
+	rows, err := m.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -77,11 +97,12 @@ type MirrorItem struct {
 // titles are never shown, whatever the sync settings.
 const mirrorBrowsableWhere = `t.type IN ('movie','show') AND t.browsable=1 AND t.adult=0`
 
-// mirrorSnapshotChunk bounds the titles one snapshot statement reads. A
-// whole-catalogue statement holds its read snapshot until it finishes, and
-// while it does the WAL can neither be checkpointed past it nor restart, so
-// every concurrent read searches a growing WAL index. Each key range is read
-// in its own short statements instead.
+// mirrorSnapshotChunk bounds the titles one SQLite snapshot statement
+// reads. A whole-catalogue statement holds its read snapshot until it
+// finishes, and while it does the WAL can neither be checkpointed past it nor
+// restart, so every concurrent read searches a growing WAL index. On SQLite
+// each key range is read in its own short statements instead; PostgreSQL has
+// no such limit and reads the snapshot set-based (SnapshotAt).
 const mirrorSnapshotChunk = 4000
 
 // titleChunkEnd is shared by the search and browse indexes. Both read only
@@ -107,18 +128,28 @@ func (m *Mirror) Snapshot(ctx context.Context) ([]MirrorItem, error) {
 func (m *Mirror) SnapshotAt(ctx context.Context, now time.Time) ([]MirrorItem, error) {
 	var items []*MirrorItem
 	byKey := map[core.RatingKey]*MirrorItem{}
-	for lo := int64(core.MovieKey(0)) - 1; ; {
-		hi, done, err := titleChunkEnd(ctx, m.db, lo)
-		if err != nil {
+	first := int64(core.MovieKey(0)) - 1
+	if store.DialectOf(m.db) == store.Postgres {
+		// PostgreSQL reads are MVCC snapshots that hold back neither writers
+		// nor checkpoints, so the whole catalogue is one statement per table:
+		// a fixed number of statements at any library size.
+		if err := m.snapshotRange(ctx, first, seasonKeyStart, &items, byKey); err != nil {
 			return nil, err
 		}
-		if err := m.snapshotRange(ctx, lo, hi, &items, byKey); err != nil {
-			return nil, err
+	} else {
+		for lo := first; ; {
+			hi, done, err := titleChunkEnd(ctx, m.db, lo)
+			if err != nil {
+				return nil, err
+			}
+			if err := m.snapshotRange(ctx, lo, hi, &items, byKey); err != nil {
+				return nil, err
+			}
+			if done {
+				break
+			}
+			lo = hi
 		}
-		if done {
-			break
-		}
-		lo = hi
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Title.Popularity != items[j].Title.Popularity {
@@ -145,8 +176,11 @@ func (m *Mirror) SnapshotAt(ctx context.Context, now time.Time) ([]MirrorItem, e
 
 // snapshotRange reads the titles with lo < key <= hi and their facets.
 func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*MirrorItem, byKey map[core.RatingKey]*MirrorItem) error {
-	const in = ` AND t.key>? AND t.key<=?`
-	rows, err := m.db.QueryContext(ctx, `SELECT t.key,t.type,t.title,t.sort_title,t.year,t.released_ts,t.added_at,t.runtime_sec,t.rating,t.vote_count,t.popularity,t.language,t.content_rating,t.enforcement_rating,t.collection_id,t.poster,t.backdrop,t.detail FROM catalog_titles t WHERE `+mirrorBrowsableWhere+in+` ORDER BY t.key`, lo, hi)
+	return m.snapshotRows(ctx, ` AND t.key>? AND t.key<=?`, []any{lo, hi}, items, byKey, true)
+}
+
+func (m *Mirror) snapshotRows(ctx context.Context, in string, args []any, items *[]*MirrorItem, byKey map[core.RatingKey]*MirrorItem, withCredits bool) error {
+	rows, err := m.db.QueryContext(ctx, `SELECT t.key,t.type,t.title,t.sort_title,t.year,t.released_ts,t.added_at,t.runtime_sec,t.rating,t.vote_count,t.popularity,t.language,t.content_rating,t.enforcement_rating,t.collection_id,t.poster,t.backdrop,t.detail FROM catalog_titles t WHERE `+mirrorBrowsableWhere+in+` ORDER BY t.key`, args...)
 	if err != nil {
 		return err
 	}
@@ -172,7 +206,7 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 		return err
 	}
 	pairs := func(query string, apply func(*core.Title, string)) error {
-		rows, err := m.db.QueryContext(ctx, query, lo, hi)
+		rows, err := m.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -194,15 +228,18 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 		apply func(*core.Title, string)
 	}{
 		{`SELECT g.key,g.genre FROM catalog_genres g JOIN catalog_titles t ON t.key=g.key WHERE ` + mirrorBrowsableWhere + in + ` ORDER BY g.key,g.genre`, func(t *core.Title, v string) { t.Genres = append(t.Genres, v) }},
-		{`SELECT g.key,g.country FROM catalog_countries g JOIN catalog_titles t ON t.key=g.key WHERE ` + mirrorBrowsableWhere + in, func(t *core.Title, v string) { t.Countries = append(t.Countries, v) }},
-		{`SELECT g.key,g.studio FROM catalog_studios g JOIN catalog_titles t ON t.key=g.key WHERE ` + mirrorBrowsableWhere + in, func(t *core.Title, v string) { t.Studios = append(t.Studios, v) }},
-		{`SELECT g.key,g.keyword FROM catalog_keywords g JOIN catalog_titles t ON t.key=g.key WHERE ` + mirrorBrowsableWhere + in, func(t *core.Title, v string) { t.Keywords = append(t.Keywords, v) }},
+		{`SELECT g.key,g.country FROM catalog_countries g JOIN catalog_titles t ON t.key=g.key WHERE ` + mirrorBrowsableWhere + in + ` ORDER BY g.key,g.country`, func(t *core.Title, v string) { t.Countries = append(t.Countries, v) }},
+		{`SELECT g.key,g.studio FROM catalog_studios g JOIN catalog_titles t ON t.key=g.key WHERE ` + mirrorBrowsableWhere + in + ` ORDER BY g.key,g.studio`, func(t *core.Title, v string) { t.Studios = append(t.Studios, v) }},
+		{`SELECT g.key,g.keyword FROM catalog_keywords g JOIN catalog_titles t ON t.key=g.key WHERE ` + mirrorBrowsableWhere + in + ` ORDER BY g.key,g.keyword`, func(t *core.Title, v string) { t.Keywords = append(t.Keywords, v) }},
 	} {
 		if err := pairs(pair.query, pair.apply); err != nil {
 			return err
 		}
 	}
-	rows, err = m.db.QueryContext(ctx, `SELECT c.key,c.person_tmdb,c.kind FROM catalog_credits c JOIN catalog_titles t ON t.key=c.key WHERE `+mirrorBrowsableWhere+in, lo, hi)
+	if !withCredits {
+		return nil
+	}
+	rows, err = m.db.QueryContext(ctx, `SELECT c.key,c.person_tmdb,c.kind,COALESCE(p.imdb,'') FROM catalog_credits c JOIN catalog_titles t ON t.key=c.key LEFT JOIN catalog_people p ON p.person_tmdb=c.person_tmdb WHERE `+mirrorBrowsableWhere+in, args...)
 	if err != nil {
 		return err
 	}
@@ -210,8 +247,8 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 	for rows.Next() {
 		var key core.RatingKey
 		var pid int64
-		var kind string
-		if err := rows.Scan(&key, &pid, &kind); err != nil {
+		var kind, imdb string
+		if err := rows.Scan(&key, &pid, &kind, &imdb); err != nil {
 			return err
 		}
 		e, ok := byKey[key]
@@ -219,7 +256,7 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 			continue
 		}
 		t := &e.Title
-		p := core.Person{TMDB: pid}
+		p := core.Person{TMDB: pid, IMDB: imdb}
 		switch kind {
 		case "director":
 			t.Directors = append(t.Directors, p)

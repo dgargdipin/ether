@@ -83,7 +83,7 @@ export function ViewerCatalogRules({ id, region }: { id: number; region: string 
         title={t("Catalogue rules")}
         size="xl"
         footer={
-          <div className="flex justify-end gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             <Button
               variant="outline"
               disabled={saving}

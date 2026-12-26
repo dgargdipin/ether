@@ -12,17 +12,28 @@ import (
 	"github.com/braedonsaunders/ether/internal/mediaservers"
 	"github.com/braedonsaunders/ether/internal/migrate"
 	"github.com/braedonsaunders/ether/internal/onair"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 func (a *App) buildAdoption() {
 	a.backups = backup.New(a.db, a.cfg.Path(), filepath.Join(a.opts.DataDir, "backups"), 7)
+	a.backups.SetVersion(a.opts.Version)
+	a.backups.TrackRecentDatabaseBackups()
+	a.closers = append(a.closers, a.backups.Close)
+	if err := a.backups.CleanInterruptedSnapshots(); err != nil {
+		a.log.Warn("clean interrupted backups", "error", err)
+	}
 	if a.clustered() {
 		// Record which node holds each bundle (and allow a shared backup
 		// directory): scheduled backups run on whichever node leads.
 		self := a.cluster.Self()
 		a.backups.SetCluster(backup.Node{ID: self.ID, Name: self.Name})
+		if err := a.backups.ReconcileSnapshots(context.Background()); err != nil {
+			a.log.Warn("reconcile backup files", "error", err)
+		}
 	}
 	a.backups.SetRestart(a.scheduleRestart)
+	a.backups.SetStartFresh(a.requestStartFresh)
 	a.backups.SetOnAirMedia(backup.OnAirMedia{List: onair.BackupAssets, Path: func(d string) string {
 		return filepath.Join(a.opts.DataDir, backup.OnAirAssetDir, d[:2], d)
 	}})
@@ -44,9 +55,22 @@ type backgroundGroup struct{ sync.WaitGroup }
 
 func (g *backgroundGroup) start(fn func()) { g.Add(1); go func() { defer g.Done(); fn() }() }
 
+// originated runs fn with its context named origin (perftrace.WithOrigin),
+// for loops started through a lifecycle group.
+func originated(origin string, fn func(context.Context)) func(context.Context) {
+	return func(ctx context.Context) { fn(perftrace.WithOrigin(ctx, origin)) }
+}
+
+// run starts fn with ctx named origin (perftrace.WithOrigin): the database
+// census counts what the loop does to the database under that name.
+func (g *backgroundGroup) run(ctx context.Context, origin string, fn func(context.Context)) {
+	ctx = perftrace.WithOrigin(ctx, origin)
+	g.start(func() { fn(ctx) })
+}
+
 func adoptionHandlers(a *App, m map[string]http.Handler) {
 	m["adoption/migration"] = a.migration.Handler()
-	m["adoption/backups"] = a.backups.Handler()
+	m["adoption/backups"] = a.backups.HandlerWithCheckProgress(a.tracker.CheckBackup, a.tracker.EndBackupCheck)
 }
 
 type mediaServerCatalog struct{ *catalog.Catalog }

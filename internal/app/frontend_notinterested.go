@@ -71,7 +71,7 @@ func (p notInterestedPortal) ListNotInterested(ctx context.Context, u *core.User
 			keys = append(keys, entry.Key)
 		}
 	}
-	titles, err := p.app.catalog.CachedGetMany(ctx, keys)
+	titles, err := p.app.cachedViewerTitles(core.WithCatalogViewer(ctx, u), u, keys)
 	if err != nil {
 		return nil, err
 	}

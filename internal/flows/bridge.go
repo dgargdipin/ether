@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -57,6 +58,14 @@ func NewOutboxStore(db *sql.DB, now func() time.Time) *OutboxStore {
 
 // Enqueue persists ev into events_outbox idempotently (deduplicated by event_id).
 func (o *OutboxStore) Enqueue(ctx context.Context, ev events.Envelope) (bool, error) {
+	return o.enqueue(ctx, o.db, ev)
+}
+
+type outboxExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (o *OutboxStore) enqueue(ctx context.Context, db outboxExecer, ev events.Envelope) (bool, error) {
 	now := o.now().UTC()
 	if ev.ID == "" {
 		ev.ID = events.NewID()
@@ -74,7 +83,7 @@ func (o *OutboxStore) Enqueue(ctx context.Context, ev events.Envelope) (bool, er
 	if err != nil {
 		return false, err
 	}
-	res, err := o.db.ExecContext(ctx,
+	res, err := db.ExecContext(ctx,
 		`INSERT INTO events_outbox(event_id, event_type, version, occurred_at_ms, node_id, correlation_key, envelope_json, created_at_ms, acked_at_ms)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0)
 		 ON CONFLICT(event_id) DO NOTHING`,
@@ -397,14 +406,14 @@ func (b *OutboxBridge) handleEvent(ctx context.Context, ev events.Envelope) {
 	if !ev.Meta.Durable && !b.Matches(ev.Type) {
 		return
 	}
-	inserted, err := b.outbox.Enqueue(ctx, ev)
+	inserted, woken, err := b.enqueue(ctx, ev)
 	if err != nil {
 		if ctx.Err() == nil {
 			b.logger.Warn("flows: bridge enqueue events_outbox failed", "event", ev.Type, "id", ev.ID, "err", err)
 		}
 		return
 	}
-	if b.opts.ClusterBus != nil {
+	if b.opts.ClusterBus != nil && !woken {
 		pctx, cancel := context.WithTimeout(ctx, outboxPublishTimeout)
 		if err := b.opts.ClusterBus.Publish(pctx, TopicOutboxWake, []byte(b.opts.NodeID)); err != nil && ctx.Err() == nil {
 			b.logger.Warn("flows: bridge outbox wake publish failed", "err", err)
@@ -414,4 +423,31 @@ func (b *OutboxBridge) handleEvent(ctx context.Context, ev events.Envelope) {
 	if inserted && b.opts.OnForwarded != nil {
 		b.opts.OnForwarded(ev)
 	}
+}
+
+// enqueue writes ev to the outbox. On a cluster whose bus publishes inside a
+// transaction, the leader's wake commits with the row (woken): the leader
+// sleeps until a wake or its next deadline, so a wake lost after the commit
+// would leave the event undelivered until some other wake.
+func (b *OutboxBridge) enqueue(ctx context.Context, ev events.Envelope) (inserted, woken bool, err error) {
+	tp, ok := b.opts.ClusterBus.(cluster.TxPublisher)
+	if !ok {
+		inserted, err = b.outbox.Enqueue(ctx, ev)
+		return inserted, false, err
+	}
+	tx, err := b.opts.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+	if inserted, err = b.outbox.enqueue(ctx, tx, ev); err != nil {
+		return false, false, err
+	}
+	if err := tp.PublishTx(ctx, tx, TopicOutboxWake, []byte(b.opts.NodeID)); err != nil {
+		return false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return inserted, true, nil
 }

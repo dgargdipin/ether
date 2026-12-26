@@ -116,11 +116,11 @@ func TestCachedPortraitTitlesWorkBound(t *testing.T) {
 		t.Fatalf("stale credit retained: %+v %v", got, err)
 	}
 	blocked := config.Catalog{}
-	if err := c.SetLibraryPolicies(catalog.LibraryPolicies{ShowRules: []core.LibraryExclusion{{Name: "genre", MediaType: "show", Match: "all", Rules: []core.CollectionRule{{Field: "genre", Op: "is", Value: json.RawMessage(`"Drama"`)}}}}}); err != nil {
+	if err := c.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{ShowRules: []core.LibraryExclusion{{Name: "genre", MediaType: "show", Match: "all", Rules: []core.CollectionRule{{Field: "genre", Op: "is", Value: json.RawMessage(`"Drama"`)}}}}}); err != nil {
 		t.Fatal(err)
 	}
 	gBlocked, errBlocked := c.CachedPortraitTitles(ctx, subjects, blocked, now, core.VisibilityFacts, nil)
-	_ = c.SetLibraryPolicies(catalog.LibraryPolicies{})
+	_ = c.SetLibraryPolicies(context.Background(), catalog.LibraryPolicies{})
 	if got, err := gBlocked, errBlocked; err != nil || len(got) != 0 {
 		t.Fatalf("owned policy ignored: %+v %v", got, err)
 	}

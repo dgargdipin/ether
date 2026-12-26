@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,6 +40,35 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/problems/summary":
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, s.Summary(ctx))
+	case "/api/problems/resolve-all":
+		q := r.URL.Query()
+		query := Query{Q: q.Get("q"), Type: q.Get("type"), Severity: q.Get("severity"), Area: q.Get("area")}
+		// A JSON body naming ids resolves the owner's selection. No body
+		// keeps the filter form.
+		var body struct {
+			IDs *[]string `json:"ids"`
+		}
+		if r.Body != nil && r.Body != http.NoBody {
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+			dec.DisallowUnknownFields()
+			var extra json.RawMessage
+			if err := dec.Decode(&body); err != nil || body.IDs == nil || dec.Decode(&extra) != io.EOF || len(*body.IDs) > MaxResolveIDs {
+				writeError(w, http.StatusBadRequest, "Something went wrong. Try again.")
+				return
+			}
+			for _, id := range *body.IDs {
+				if id == "" {
+					writeError(w, http.StatusBadRequest, "Something went wrong. Try again.")
+					return
+				}
+			}
+			query.IDs = append([]string{}, *body.IDs...)
+		}
+		n, err := s.ResolveAll(ctx, query)
+		if s.fail(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"resolved": n})
 	case "/api/problems/{id}":
 		p, err := s.Get(ctx, id)
 		if s.fail(w, err) {

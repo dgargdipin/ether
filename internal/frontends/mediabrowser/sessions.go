@@ -35,11 +35,21 @@ func (i *instance) sessionRows(ctx context.Context, viewer *frontend.Viewer, dev
 	if err != nil {
 		return nil, err
 	}
+	var deviceIDs map[string]int32
+	if i.protocol == "emby" {
+		refs := make([]string, 0, len(sessions))
+		for _, session := range sessions {
+			if session.Device.ID != "" {
+				refs = append(refs, session.Device.ID)
+			}
+		}
+		deviceIDs, _ = i.host.IDs.LookupCompactBatch(ctx, "emby", "device", refs)
+	}
 	items := make([]any, 0, len(sessions))
 	for _, session := range sessions {
 		item := i.brokerSessionDTO(viewer, session, device.ID, remote)
-		if i.protocol == "emby" {
-			i.embySessionDTO(ctx, item, session.Device.ID)
+		if id := deviceIDs[session.Device.ID]; id > 0 {
+			item["InternalDeviceId"] = id
 		}
 		items = append(items, item)
 	}

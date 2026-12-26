@@ -173,7 +173,7 @@ func (s *State) queryHistory(ctx context.Context, q core.HistoryQuery, cursor co
 	read := func(extra string, extraArgs []any, limit, offset int) ([]core.HistoryEntry, error) {
 		params := append(append([]any{}, args...), extraArgs...)
 		params = append(params, limit, offset)
-		rows, err := s.db.QueryContext(ctx, "SELECT "+historyColumns+" FROM state_history WHERE "+strings.Join(where, " AND ")+extra+" ORDER BY viewed_at/1000000000 "+order+", id ASC LIMIT ? OFFSET ?", params...)
+		rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, "SELECT "+historyColumns+" FROM state_history WHERE "+strings.Join(where, " AND ")+extra+" ORDER BY viewed_at/1000000000 "+order+", id ASC LIMIT ? OFFSET ?", params...)
 		if err != nil {
 			return nil, err
 		}

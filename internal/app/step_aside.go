@@ -21,17 +21,31 @@ func (a *App) newStepAsideFor(protocol core.Protocol) *experience.StepAside {
 			}
 			return a.mediaServers.Held(protocol)
 		},
-		State: a.state,
 		Sessions: func() []*core.PlaySession {
 			if a.playback == nil {
 				return nil
 			}
-			return a.playback.Sessions()
+			return a.playback.OpenSessions()
+		},
+		EpisodeParents: func(ctx context.Context, key core.RatingKey) (core.RatingKey, core.RatingKey) {
+			if a.catalog != nil {
+				if episode, err := a.catalog.CachedGet(ctx, key); err == nil && episode != nil {
+					season := episode.ParentKey
+					if season == 0 && episode.ShowKey.TMDB() > 0 {
+						season = core.SeasonKey(episode.ShowKey.TMDB(), episode.Season)
+					}
+					return season, episode.ShowKey
+				}
+			}
+			return 0, 0
 		},
 	})
 }
 
 func (a *App) plexStepAsideHeld() core.StepAsideHeld {
+	if a.plexServers == nil {
+		return core.StepAsideHeld{}
+	}
 	snap := a.plexServers.Held()
 	if snap.Empty() {
 		return core.StepAsideHeld{}
@@ -40,15 +54,12 @@ func (a *App) plexStepAsideHeld() core.StepAsideHeld {
 		ShowCopies: snap.ShowCopies, EpisodeShows: snap.EpisodeShows}
 }
 
-// mediaServerFilter uses indexed membership with only the viewer's in-progress
-// titles as arguments, regardless of the connected servers' library sizes.
+// mediaServerFilter uses indexed membership with only the viewer's active playback
+// keys as arguments, regardless of the connected servers' library sizes.
 func (a *App) mediaServerFilter(ctx context.Context, f core.Filter, stepAside *experience.StepAside, protocol core.Protocol) core.Filter {
-	if core.DiscoveryRulesWaived(ctx) {
-		return f
-	}
 	if rev := a.mediaServers.IndexRevision(); rev != 0 && stepAside.Active() {
 		f.StepAsideProtocol, f.StepAsideRevision = protocol, rev
-		f.StepAsideKeepKeys = stepAside.ProgressKeys(ctx, core.CatalogViewerID(ctx))
+		f.StepAsideSessionKeys = stepAside.ActiveSessionKeys(ctx)
 	}
 	return f
 }

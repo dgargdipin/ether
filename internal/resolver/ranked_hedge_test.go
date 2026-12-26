@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -19,22 +20,24 @@ func TestRankedHedgeReleasesHealthyEquivalentAfterGrace(t *testing.T) {
 }
 
 func TestRankedHedgeKeepsPreferredAndRestoresBackup(t *testing.T) {
-	preferred, backup := make(chan validation, 1), make(chan validation, 1)
-	backup <- validation{index: 1, healthy: true}
-	done := make(chan validation, 1)
-	go func() { done <- waitRankedValidation(preferred, backup, time.Second) }()
-	preferred <- validation{index: 0, healthy: true}
-	select {
-	case v := <-done:
-		if v.index != 0 {
-			t.Fatal("equivalent bypassed a ready preferred source")
+	synctest.Test(t, func(t *testing.T) {
+		preferred, backup := make(chan validation, 1), make(chan validation, 1)
+		backup <- validation{index: 1, healthy: true}
+		done := make(chan validation, 1)
+		go func() { done <- waitRankedValidation(preferred, backup, time.Second) }()
+		preferred <- validation{index: 0, healthy: true}
+		select {
+		case v := <-done:
+			if v.index != 0 {
+				t.Fatal("equivalent bypassed a ready preferred source")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("preferred source was held")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("preferred source was held")
-	}
-	if v := <-backup; v.index != 1 {
-		t.Fatal("backup result was lost")
-	}
+		if v := <-backup; v.index != 1 {
+			t.Fatal("backup result was lost")
+		}
+	})
 }
 
 func TestRankedHedgeFailedBackupCannotCancelPreferred(t *testing.T) {

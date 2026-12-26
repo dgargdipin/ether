@@ -1,7 +1,9 @@
 apiVersion: v2
 name: ether
 description: Ether role pools with persistent node identity and private TLS transport
-version: 0.3.5
-appVersion: "0.3.5"
+# Both follow the newest stable release; the release workflow refuses a stable
+# tag until they match it.
+version: 0.4.1
+appVersion: "0.4.1"
 type: application
 kubeVersion: ">=1.32.0-0"

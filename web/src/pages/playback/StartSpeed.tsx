@@ -77,7 +77,7 @@ export function StartSpeed() {
             />
           }
           control={
-            <div className="w-48">
+            <div className="w-full sm:w-48">
               <SearchSelect
                 {...searchSelectLabels()}
                 value={String(draft.healthRace)}

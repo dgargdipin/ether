@@ -5,6 +5,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 type catalogBrowsability interface {
@@ -68,6 +69,13 @@ func (s *Service) SearchAllTitles(ctx context.Context, q string, t core.MediaTyp
 	if t == core.TypeMovie || t == core.TypeShow {
 		types = []core.MediaType{t}
 	}
+	var plugins <-chan []core.Title
+	if pc := s.pluginCatalog(); t == "" && pc != nil {
+		plugins = frontend.StartSearchRead(ctx, func(ctx context.Context) []core.Title {
+			items, _ := pc.SearchTitles(ctx, q, "", limit)
+			return items
+		})
+	}
 	var catItems []core.Title
 	var err error
 	if all, ok := s.cat.(catalogSearchAll); ok {
@@ -75,14 +83,11 @@ func (s *Service) SearchAllTitles(ctx context.Context, q string, t core.MediaTyp
 	} else {
 		catItems, err = s.cat.Search(ctx, q, types, limit)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if t == "" {
-		if pc := s.pluginCatalog(); pc != nil {
-			plugItems, _ := pc.SearchTitles(ctx, q, "", limit)
+	if plugins != nil {
+		plugItems := frontend.ReadSearchResult(ctx, plugins)
+		if len(plugItems) > 0 {
 			return mergeSearchResults(catItems, plugItems, limit), nil
 		}
 	}
-	return catItems, nil
+	return catItems, err
 }

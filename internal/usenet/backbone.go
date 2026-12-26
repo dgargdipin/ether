@@ -1,6 +1,10 @@
 package usenet
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -17,11 +21,59 @@ func (p *pool) backbone() string {
 
 // setBackbone sets the live backbone name. Safe while the pool serves.
 func (p *pool) setBackbone(name string) {
+	name = normBackbone(name)
+	p.backboneName.Store(&name)
+}
+
+func normBackbone(name string) string {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "unknown" {
-		name = ""
+		return ""
 	}
-	p.backboneName.Store(&name)
+	return name
+}
+
+// ProviderScope names the article stores of the enabled providers, backfill
+// included: each one's backbone, else its host. Ports, names, priorities,
+// connections and credentials do not change which articles exist.
+func ProviderScope(providers []config.UsenetProvider) string {
+	var stores []string
+	for _, p := range providers {
+		if !usable(p) {
+			continue
+		}
+		stores = append(stores, cmp.Or(normBackbone(p.Backbone), strings.ToLower(strings.TrimSpace(p.Host))))
+	}
+	if len(stores) == 0 {
+		return ""
+	}
+	slices.Sort(stores)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(stores), "\n")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// usable reports whether a configured provider is an article store the
+// fetcher opens: enabled, with a host.
+func usable(p config.UsenetProvider) bool {
+	return p.Enabled && strings.TrimSpace(p.Host) != ""
+}
+
+// Scope is ProviderScope of the configured providers; locked reports a
+// provider in a credential lockout, when an article check proves nothing
+// about the whole set.
+func (f *Fetcher) Scope() (scope string, locked bool) {
+	if f == nil {
+		return "", false
+	}
+	f.mu.RLock()
+	pools, scope := f.pools, f.scope
+	f.mu.RUnlock()
+	for _, p := range pools {
+		if p.brk.authDisabled() != nil {
+			return scope, true
+		}
+	}
+	return scope, false
 }
 
 // sameIgnoringBackbone reports whether a and b differ at most in Backbone.

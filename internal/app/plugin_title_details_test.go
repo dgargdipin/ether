@@ -139,10 +139,10 @@ func TestBoundTitleDetailCategoriesAndFields(t *testing.T) {
 
 func TestSurfaceTitleDetailsSkipsWithoutPluginsOrIDs(t *testing.T) {
 	v := &core.Viewer{}
-	if got := (surfaceTitleDetails{}).TitleDetails(context.Background(), v, core.Title{Type: core.TypeMovie, IDs: core.IDs{TMDB: 550}}); got != nil {
+	if got, pending := (surfaceTitleDetails{}).TitleDetails(context.Background(), v, core.Title{Type: core.TypeMovie, IDs: core.IDs{TMDB: 550}}); got != nil || pending {
 		t.Fatalf("nil app returned %v", got)
 	}
-	if got := (surfaceTitleDetails{app: &App{}}).TitleDetails(context.Background(), v, core.Title{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 550}}); got != nil {
+	if got, pending := (surfaceTitleDetails{app: &App{}}).TitleDetails(context.Background(), v, core.Title{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 550}}); got != nil || pending {
 		t.Fatalf("episode returned %v", got)
 	}
 }
@@ -181,7 +181,7 @@ func TestTitleDetailCacheReturnsImmediatelyAndServesNextOpen(t *testing.T) {
 	movie := core.Title{Type: core.TypeMovie, Title: "Example Movie", Year: 2024, IDs: core.IDs{TMDB: 550, IMDB: "tt0137523"}}
 
 	// First open must return immediately with nil even while the plugin call is blocked.
-	if got := c.TitleDetails(viewer, movie); len(got) != 0 {
+	if got, pending := c.TitleDetails(viewer, movie); len(got) != 0 || !pending {
 		t.Fatalf("first open returned %v, want empty", got)
 	}
 	req := <-started
@@ -190,7 +190,7 @@ func TestTitleDetailCacheReturnsImmediatelyAndServesNextOpen(t *testing.T) {
 	}
 
 	// Second open while still in flight deduplicates and still returns immediately.
-	if got := c.TitleDetails(viewer, movie); len(got) != 0 {
+	if got, pending := c.TitleDetails(viewer, movie); len(got) != 0 || !pending {
 		t.Fatalf("second open while in flight returned %v, want empty", got)
 	}
 	close(release)
@@ -200,7 +200,7 @@ func TestTitleDetailCacheReturnsImmediatelyAndServesNextOpen(t *testing.T) {
 	}
 
 	// Third open (fresh cache hit) returns cached detail and starts zero plugin calls.
-	got := c.TitleDetails(viewer, movie)
+	got, _ := c.TitleDetails(viewer, movie)
 	wg.Wait()
 	if len(got) != 1 || got[0].Title != "Title Notes" {
 		t.Fatalf("cached open returned %+v", got)
@@ -211,7 +211,7 @@ func TestTitleDetailCacheReturnsImmediatelyAndServesNextOpen(t *testing.T) {
 
 	// Mutating returned slice must not corrupt cached entry.
 	got[0].Categories[0].Name = "Mutated"
-	again := c.TitleDetails(viewer, movie)
+	again, _ := c.TitleDetails(viewer, movie)
 	if again[0].Categories[0].Name != "Category 1" {
 		t.Fatalf("cache entry mutated through caller slice: %q", again[0].Categories[0].Name)
 	}
@@ -238,7 +238,7 @@ func TestTitleDetailCacheStaleServesCachedAndRefreshesInBackground(t *testing.T)
 	viewer := &core.Viewer{ID: 1}
 	movie := core.Title{Type: core.TypeMovie, Title: "Film", IDs: core.IDs{TMDB: 42}}
 
-	_ = c.TitleDetails(viewer, movie)
+	_, _ = c.TitleDetails(viewer, movie)
 	wg.Wait()
 
 	// Advance past fresh TTL and update plugin output.
@@ -246,14 +246,14 @@ func TestTitleDetailCacheStaleServesCachedAndRefreshesInBackground(t *testing.T)
 	version.Store(2)
 
 	// Stale open returns Rev 1 immediately and schedules background refresh.
-	stale := c.TitleDetails(viewer, movie)
+	stale, _ := c.TitleDetails(viewer, movie)
 	if len(stale) != 1 || stale[0].Title != "Rev 1" {
 		t.Fatalf("stale open = %+v, want Rev 1", stale)
 	}
 	wg.Wait()
 
 	// Next open serves Rev 2.
-	fresh := c.TitleDetails(viewer, movie)
+	fresh, _ := c.TitleDetails(viewer, movie)
 	if len(fresh) != 1 || fresh[0].Title != "Rev 2" {
 		t.Fatalf("refreshed open = %+v, want Rev 2", fresh)
 	}
@@ -298,7 +298,7 @@ func TestTitleDetailCacheBoundsConcurrencyAndPluginCount(t *testing.T) {
 	viewer := &core.Viewer{ID: 1}
 	// Blast 6 different titles while concurrency cap is 2.
 	for id := int64(1); id <= 6; id++ {
-		_ = c.TitleDetails(viewer, core.Title{Type: core.TypeMovie, Title: "Film", IDs: core.IDs{TMDB: id}})
+		_, _ = c.TitleDetails(viewer, core.Title{Type: core.TypeMovie, Title: "Film", IDs: core.IDs{TMDB: id}})
 	}
 	<-entered
 	<-entered
@@ -311,7 +311,7 @@ func TestTitleDetailCacheBoundsConcurrencyAndPluginCount(t *testing.T) {
 
 	// Open one title cleanly with no concurrency contention and verify 3-plugin cap.
 	c.sem = make(chan struct{}, 4)
-	_ = c.TitleDetails(viewer, core.Title{Type: core.TypeMovie, Title: "Check3", IDs: core.IDs{TMDB: 999}})
+	_, _ = c.TitleDetails(viewer, core.Title{Type: core.TypeMovie, Title: "Check3", IDs: core.IDs{TMDB: 999}})
 	wg.Wait()
 	if _, called := seenPlugins.Load("p.4"); called {
 		t.Fatalf("plugin 4 must never be called beyond 3-plugin bound")
@@ -319,7 +319,7 @@ func TestTitleDetailCacheBoundsConcurrencyAndPluginCount(t *testing.T) {
 	if _, called := seenPlugins.Load("p.5"); called {
 		t.Fatalf("plugin 5 must never be called beyond 3-plugin bound")
 	}
-	got := c.TitleDetails(viewer, core.Title{Type: core.TypeMovie, Title: "Check3", IDs: core.IDs{TMDB: 999}})
+	got, _ := c.TitleDetails(viewer, core.Title{Type: core.TypeMovie, Title: "Check3", IDs: core.IDs{TMDB: 999}})
 	if len(got) != 3 {
 		t.Fatalf("got %d plugin details, want 3", len(got))
 	}
@@ -352,7 +352,7 @@ func TestTitleDetailCacheInvalidatesOnVersionDisableRemoveAndInflightRace(t *tes
 
 	// Start lookup, then disable the plugin while it is in flight.
 	c.syncRecord(context.Background(), nil, titleDetailRecord("p.one", "One", "1.0.0", "/detail", true, false))
-	_ = c.TitleDetails(viewer, movie)
+	_, _ = c.TitleDetails(viewer, movie)
 	<-started
 	c.syncRecord(context.Background(), nil, titleDetailRecord("p.one", "One", "1.0.0", "/detail", false, false))
 	close(release)
@@ -361,13 +361,13 @@ func TestTitleDetailCacheInvalidatesOnVersionDisableRemoveAndInflightRace(t *tes
 	// Re-enable and verify the stale in-flight response was NOT stored.
 	release = make(chan struct{})
 	c.syncRecord(context.Background(), nil, titleDetailRecord("p.one", "One", "1.0.0", "/detail", true, false))
-	if got := c.TitleDetails(viewer, movie); len(got) != 0 {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 0 {
 		t.Fatalf("disabled-mid-flight lookup polluted cache: %+v", got)
 	}
 	<-started
 	close(release)
 	wg.Wait()
-	if got := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "v1" {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "v1" {
 		t.Fatalf("expected v1 cached, got %+v", got)
 	}
 
@@ -377,19 +377,19 @@ func TestTitleDetailCacheInvalidatesOnVersionDisableRemoveAndInflightRace(t *tes
 	label = "v2"
 	mu.Unlock()
 	c.syncRecord(context.Background(), nil, titleDetailRecord("p.one", "One", "2.0.0", "/detail", true, false))
-	if got := c.TitleDetails(viewer, movie); len(got) != 0 {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 0 {
 		t.Fatalf("version change should clear previous cached entry, got %+v", got)
 	}
 	<-started
 	close(release)
 	wg.Wait()
-	if got := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "v2" {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "v2" {
 		t.Fatalf("expected v2 cached, got %+v", got)
 	}
 
 	// Uninstalling plugin clears its cached entries immediately.
 	c.removePlugin("p.one")
-	if got := c.TitleDetails(viewer, movie); len(got) != 0 {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 0 {
 		t.Fatalf("removed plugin still returned cached detail: %+v", got)
 	}
 }
@@ -422,9 +422,9 @@ func TestTitleDetailCacheErrorAndBackoffPaths(t *testing.T) {
 	movie := core.Title{Type: core.TypeMovie, Title: "Film", IDs: core.IDs{TMDB: 7}}
 
 	// Initial failure caches backoff so immediate re-open does not hammer the plugin.
-	_ = c.TitleDetails(viewer, movie)
+	_, _ = c.TitleDetails(viewer, movie)
 	wg.Wait()
-	_ = c.TitleDetails(viewer, movie)
+	_, _ = c.TitleDetails(viewer, movie)
 	wg.Wait()
 	if calls.Load() != 1 {
 		t.Fatalf("error backoff did not suppress immediate retry: calls=%d", calls.Load())
@@ -433,21 +433,21 @@ func TestTitleDetailCacheErrorAndBackoffPaths(t *testing.T) {
 	// After backoff expires, plugin recovers and populates cache.
 	now = now.Add(titleDetailErrorRetry + time.Second)
 	mode.Store(1)
-	_ = c.TitleDetails(viewer, movie)
+	_, _ = c.TitleDetails(viewer, movie)
 	wg.Wait()
-	if got := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "Good" {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "Good" {
 		t.Fatalf("expected Good after recovery, got %+v", got)
 	}
 
 	// When stale refresh fails, preserve last-known-good detail and back off retries.
 	now = now.Add(titleDetailFreshTTL + time.Second)
 	mode.Store(0)
-	if got := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "Good" {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "Good" {
 		t.Fatalf("stale open should return Good, got %+v", got)
 	}
 	wg.Wait()
 	callsAfterStaleErr := calls.Load()
-	if got := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "Good" {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 1 || got[0].Title != "Good" {
 		t.Fatalf("failed stale refresh must keep Good cached, got %+v", got)
 	}
 	wg.Wait()
@@ -458,9 +458,40 @@ func TestTitleDetailCacheErrorAndBackoffPaths(t *testing.T) {
 	// Explicit 404 after backoff clears stale detail and backs off.
 	now = now.Add(titleDetailErrorRetry + time.Second)
 	mode.Store(2)
-	_ = c.TitleDetails(viewer, movie)
+	_, _ = c.TitleDetails(viewer, movie)
 	wg.Wait()
-	if got := c.TitleDetails(viewer, movie); len(got) != 0 {
+	if got, _ := c.TitleDetails(viewer, movie); len(got) != 0 {
 		t.Fatalf("404 response should clear stale detail, got %+v", got)
+	}
+}
+
+func TestTitleDetailCachePendingWithPartialAndEmptyResults(t *testing.T) {
+	now := time.Now()
+	c, wg := newTestTitleDetailCache(&now, func(context.Context, string, plugins.Request) (plugins.Response, error) {
+		return plugins.Response{Status: http.StatusNoContent}, nil
+	})
+	ctx := context.Background()
+	viewer := &core.Viewer{ID: 1}
+	movie := core.Title{Type: core.TypeMovie, IDs: core.IDs{TMDB: 550}}
+	if details, pending := c.TitleDetails(viewer, movie); len(details) != 0 || pending {
+		t.Fatalf("no provider returned %v, pending=%v", details, pending)
+	}
+	c.syncRecord(ctx, nil, titleDetailRecord("p.one", "One", "1", "/detail", true, false))
+	c.syncRecord(ctx, nil, titleDetailRecord("p.two", "Two", "1", "/detail", true, false))
+	key := titleDetailCacheKey{pluginID: "p.one", version: "1", route: "/detail", titleKey: titleDetailIdentity(movie)}
+	c.entries[key] = titleDetailEntry{hasValue: true, fetched: now, detail: frontend.TitleDetail{Title: "Cached"}}
+	for len(c.sem) < cap(c.sem) {
+		c.sem <- struct{}{}
+	}
+	if details, pending := c.TitleDetails(viewer, movie); len(details) != 1 || !pending {
+		t.Fatalf("deferred lookup returned %v, pending=%v", details, pending)
+	}
+	<-c.sem
+	if details, pending := c.TitleDetails(viewer, movie); len(details) != 1 || !pending {
+		t.Fatalf("scheduled lookup returned %v, pending=%v", details, pending)
+	}
+	wg.Wait()
+	if details, pending := c.TitleDetails(viewer, movie); len(details) != 1 || pending {
+		t.Fatalf("settled empty lookup returned %v, pending=%v", details, pending)
 	}
 }

@@ -44,7 +44,7 @@ export function ProfileEditor({
       onClose={onClose}
       size="md"
       footer={
-        <div className="flex w-full items-center justify-between gap-2">
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <Button variant="outline" onClick={onClose}>
             {t("Cancel")}
           </Button>

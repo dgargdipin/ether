@@ -17,7 +17,7 @@ import (
 
 func TestPublicRoutes(t *testing.T) {
 	r := &route.Router{}
-	if err := PublicRoutes(r, PublicInfo{ID: "123", ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server"}); err != nil {
+	if err := PublicRoutes(r, PublicInfo{ID: "123", ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server", SetupComplete: true}); err != nil {
 		t.Fatal(err)
 	}
 	h := StripPrefix("/jellyfin", r)
@@ -50,7 +50,7 @@ func TestJellyfinPublicSpec(t *testing.T) {
 		return
 	}
 	r := &route.Router{}
-	if err := PublicRoutes(r, PublicInfo{ID: "00000000000000000000000000000001", ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server"}); err != nil {
+	if err := PublicRoutes(r, PublicInfo{ID: "00000000000000000000000000000001", ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server", SetupComplete: true}); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/System/Info/Public", "/Users/Public", "/System/Ping", "/Branding/Configuration"} {
@@ -65,7 +65,7 @@ func TestJellyfinPublicSpec(t *testing.T) {
 func TestPublicRecordedCorpus(t *testing.T) {
 	fixtures := map[string]string{"/System/Info/Public": "findroid_jsonconnect_system info_GET__System_Info_Public.json", "/Users/Public": "findroid_jsonconnect_public users_GET__Users_Public.json"}
 	r := &route.Router{}
-	if err := PublicRoutes(r, PublicInfo{ID: "123", ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server"}); err != nil {
+	if err := PublicRoutes(r, PublicInfo{ID: "123", ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server", SetupComplete: true}); err != nil {
 		t.Fatal(err)
 	}
 	for path, file := range fixtures {
@@ -157,7 +157,7 @@ func TestSystemEndpointReportsCallerNetwork(t *testing.T) {
 		path, remote string
 		local, lan   bool
 	}{
-		{"/System/Endpoint", "192.168.68.70:51000", false, true},
+		{"/System/Endpoint", "192.168.1.70:51000", false, true},
 		{"/emby/System/Endpoint", "127.0.0.1:51000", true, true},
 		{"/emby/System/Endpoint", "[fe80::1]:51000", false, true},
 		{"/System/Endpoint", "100.64.1.10:51000", false, true},

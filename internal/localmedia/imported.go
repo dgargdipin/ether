@@ -3,6 +3,9 @@ package localmedia
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"time"
+
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 )
 
@@ -86,7 +89,7 @@ func (s *Service) ApplyImportedMatches(ctx context.Context, rootID int64) (int, 
 		// both SQLite and PostgreSQL count Unicode characters in substr()
 		// and length(), so non-ASCII folder names match accurately.
 		rows, err := s.db.QueryContext(ctx, `SELECT id FROM local_files
-			WHERE root_id=? AND manual=0 AND missing_since=0 AND kind IN (?,?,?)
+			WHERE root_id=? AND manual=0 AND match_source NOT IN ('owner','manual') AND missing_since=0 AND kind IN (?,?,?)
 			AND (relpath=? OR substr(relpath,1,length(?))=?) ORDER BY relpath`,
 			rootID, int(KindVideo), int(KindDisc), int(KindStrm), m.Dir, prefix, prefix)
 		if err != nil {
@@ -139,7 +142,7 @@ func (s *Service) applyImportedMatch(ctx context.Context, m ImportedMatch, fileI
 		}
 		manual.Season, manual.Episodes = season, episodes
 	}
-	if err := s.ResolveNeedsLook(ctx, fileID, manual); err != nil {
+	if err := s.resolveNeedsLook(ctx, fileID, manual, true); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -182,6 +185,12 @@ func (s *Service) reviewImportedEpisode(ctx context.Context, f File) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.fenceScan(ctx, tx, f.RootID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE local_files SET updated_at=updated_at WHERE id=?`, f.ID); err != nil {
+		return err
+	}
 	current, found, err := s.getFileByIDTx(ctx, tx, f.ID)
 	if err != nil || !found {
 		return err
@@ -207,4 +216,28 @@ func (s *Service) reviewImportedEpisode(ctx context.Context, f File) error {
 		s.notifyMembershipChanged(root.LibraryID)
 	}
 	return nil
+}
+
+func (s *Service) fullWalkName(rootID int64) string {
+	name := "full-walk:" + strconv.FormatInt(rootID, 10)
+	if s.nodeID != "" {
+		name += ":" + s.nodeID
+	}
+	return name
+}
+
+// lastFullWalk is when this node last read a whole folder, or zero.
+func (s *Service) lastFullWalk(ctx context.Context, rootID int64) (time.Time, error) {
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT done_at FROM local_import_state WHERE name=?`, s.fullWalkName(rootID)).Scan(&at)
+	if err != nil {
+		return time.Time{}, ignoreNoRows(err)
+	}
+	return time.Unix(at, 0), nil
+}
+
+func (s *Service) markFullWalk(ctx context.Context, rootID int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO local_import_state(name, done_at) VALUES(?,?)
+		ON CONFLICT(name) DO UPDATE SET done_at=excluded.done_at`, s.fullWalkName(rootID), s.now().Unix())
+	return err
 }

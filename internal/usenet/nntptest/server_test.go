@@ -10,8 +10,10 @@ import (
 	"math/rand"
 	"net"
 	"net/textproto"
+	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/yenc"
@@ -352,4 +354,68 @@ func (r *articleLines) ReadLine() ([]byte, error) {
 }
 func decodeArticle(body []byte) (*yenc.Part, error) {
 	return yenc.DecodeLines(&articleLines{lines: bytes.Split(body, []byte("\n"))}, nil)
+}
+
+// A pipe server runs on a synctest bubble's fake clock: replies pipeline,
+// a closed connection stays counted for exactly TeardownDelay, and a peer's
+// close reaches the other end.
+func TestPipeServerInFakeTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := Start(t, Options{Pipe: true, MaxConns: 1, Latency: 10 * time.Millisecond, TeardownDelay: 40 * time.Millisecond})
+		s.AddArticle("a@x", []byte("alpha"))
+		greet := func() (net.Conn, *textproto.Reader, string) {
+			nc, err := Dialer(s)(t.Context(), "tcp", s.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := textproto.NewReader(bufio.NewReader(nc))
+			line, err := r.ReadLine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return nc, r, line
+		}
+		nc, r, line := greet()
+		if !strings.HasPrefix(line, "200") {
+			t.Fatalf("greeting %q", line)
+		}
+		// Two commands written before either reply: the writes do not
+		// block on the server, and both replies arrive in order.
+		start := time.Now()
+		if _, err := io.WriteString(nc, "BODY <a@x>\r\nBODY <a@x>\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if line, _ := r.ReadLine(); !strings.HasPrefix(line, "222") {
+				t.Fatalf("pipelined BODY got %q", line)
+			}
+			if _, err := r.ReadDotLines(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if d := time.Since(start); d != 20*time.Millisecond {
+			t.Fatalf("two replies took %v of fake time, want 20ms", d)
+		}
+		// A read deadline expires on the fake clock.
+		_ = nc.SetReadDeadline(time.Now().Add(5 * time.Millisecond))
+		if _, err := r.ReadLine(); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("read past deadline: %v", err)
+		}
+		_ = nc.SetReadDeadline(time.Time{})
+		nc.Close()
+		synctest.Wait() // the server has seen the close
+		if line := func() string { c, _, l := greet(); c.Close(); return l }(); !strings.HasPrefix(line, "502") {
+			t.Fatalf("redial during teardown got %q", line)
+		}
+		time.Sleep(40 * time.Millisecond)
+		synctest.Wait()
+		c, _, line := greet()
+		defer c.Close()
+		if !strings.HasPrefix(line, "200") {
+			t.Fatalf("redial after teardown got %q", line)
+		}
+		if st := s.Stats(); st.Accepted != 3 || st.Rejected != 1 || st.Active != 1 {
+			t.Fatalf("stats %+v", st)
+		}
+	})
 }

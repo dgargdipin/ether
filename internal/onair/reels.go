@@ -644,6 +644,7 @@ func (s *Service) encodeNormalizedClip(ctx context.Context, plan normalizationPl
 	if err = cmd.Start(); err != nil {
 		return 0, err
 	}
+	defer cmd.Abort()
 	scan := bufio.NewScanner(pipe)
 	scan.Buffer(make([]byte, 1024), 4096)
 	last := time.Time{}

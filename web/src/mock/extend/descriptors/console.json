@@ -314,6 +314,62 @@
   },
   {
     "kind": "integration",
+    "id": "napisy24",
+    "owner": "builtin",
+    "label": {
+      "source": "Napisy24"
+    },
+    "hint": {
+      "source": "Find Polish subtitles on Napisy24 by title."
+    },
+    "group": "playback-extras",
+    "order": 13,
+    "meta": {
+      "category": "playback-extras",
+      "logo": "napisy24",
+      "adds": [
+        {
+          "source": "Subtitles"
+        }
+      ],
+      "connect": "fields",
+      "tab": "napisy24",
+      "configKey": "napisy24",
+      "endpoint": "napisy24",
+      "test": "napisy24",
+      "flag": "enabled"
+    }
+  },
+  {
+    "kind": "integration",
+    "id": "napiprojekt",
+    "owner": "builtin",
+    "label": {
+      "source": "NapiProjekt"
+    },
+    "hint": {
+      "source": "Find Polish subtitles on NapiProjekt that match the playing file exactly."
+    },
+    "group": "playback-extras",
+    "order": 14,
+    "meta": {
+      "category": "playback-extras",
+      "logo": "napiprojekt",
+      "adds": [
+        {
+          "source": "Subtitles"
+        }
+      ],
+      "connect": "fields",
+      "tab": "napiprojekt",
+      "configKey": "napiprojekt",
+      "endpoint": "napiprojekt",
+      "test": "napiprojekt",
+      "flag": "enabled"
+    }
+  },
+  {
+    "kind": "integration",
     "id": "introdb",
     "owner": "builtin",
     "label": {
@@ -990,7 +1046,7 @@
     "id": "backups",
     "owner": "builtin",
     "label": {
-      "source": "Backups & import"
+      "source": "Backups"
     },
     "hint": {},
     "order": 71,
@@ -1262,7 +1318,7 @@
             "source": "Subtitle providers"
           },
           "keywords": {
-            "source": "subtitles providers opensubtitles subdl subsource stremio add-on plugin"
+            "source": "subtitles providers opensubtitles subdl subsource napisy24 napiprojekt stremio add-on plugin"
           },
           "href": "/services/overview#setting=s=subtitle-providers"
         },
@@ -1291,6 +1347,24 @@
           },
           "keywords": {
             "source": "subtitles"
+          }
+        },
+        {
+          "key": "napisy24",
+          "label": {
+            "source": "Napisy24"
+          },
+          "keywords": {
+            "source": "subtitles polish napisy"
+          }
+        },
+        {
+          "key": "napiprojekt",
+          "label": {
+            "source": "NapiProjekt"
+          },
+          "keywords": {
+            "source": "subtitles polish napisy"
           }
         },
         {

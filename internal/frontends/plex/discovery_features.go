@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/go-chi/chi/v5"
 )
@@ -98,8 +99,12 @@ func (s *Server) discoveryHubsFor(ctx context.Context, pr *Request, limit int, s
 	add := func(purpose frontend.RowPurpose, load func(context.Context, *frontend.User, int) ([]frontend.Hub, error)) {
 		var hubs []frontend.Hub
 		selector := s.exp().NewDiscoverySelection(frontend.DiscoverySelectionOptions{Visibility: vis, Unrestricted: func(u *frontend.User) bool { return !s.viewerRestricted(u) }})
-		rows := selector.Load(ctx, pr.User, limit, func(ctx context.Context, fetch int) []frontend.DiscoveryCandidate {
-			hubs, _ = load(ctx, pr.User, fetch)
+		rows := selector.Load(ctx, pr.User, max(limit, hubPublishedWindow), func(ctx context.Context, fetch int) []frontend.DiscoveryCandidate {
+			var err error
+			hubs, err = load(ctx, pr.User, fetch)
+			if err != nil {
+				responseexpiry.Note(ctx, s.now())
+			}
 			candidates := make([]frontend.DiscoveryCandidate, len(hubs))
 			for i, hub := range hubs {
 				candidates[i] = frontend.DiscoveryCandidate{Index: i, Purpose: purpose, Items: hub.Items}
@@ -108,7 +113,9 @@ func (s *Server) discoveryHubsFor(ctx context.Context, pr *Request, limit int, s
 		})
 		for _, row := range rows {
 			h := hubs[row.Index]
-			h.Items = row.Items
+			h.Items = row.Items[:min(limit, len(row.Items))]
+			h.PublishedItems = row.Items
+			h.More = len(row.Items) > len(h.Items)
 			out = append(out, hubSpec{Hub: h})
 		}
 	}
@@ -181,8 +188,13 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 			}
 		}
 	}
+	if selected.ReleaseLabel != "" {
+		m.Tagline = selected.ReleaseLabel
+	}
+
 	if selected.PosterVersion != "" {
 		m.Thumb = discoveryArtworkURL(t.Key, "poster", selected.PosterVersion, pr.Language)
+		notePosterRating(ctx, t, m.RatingKey)
 		if t.Type != frontend.TypeEpisode {
 			hasPoster := false
 			for i := range m.Image {
@@ -400,6 +412,24 @@ func (s *Server) watchlistArtworkAllowed(ctx context.Context, pr *Request, t *fr
 	return (s.admittedTitle(t) || s.futurePlaybackTitle(t)) && s.watchlistAllowedTitle(ctx, pr, t)
 }
 
+// The collection handler has already authorized the placeholder.
+func (s *Server) renderPlaceholderStudio(r *http.Request, t *frontend.Title, width int) ([]byte, string, error) {
+	d := s.discovery()
+	pr := FromContext(r.Context())
+	if d == nil || d.Overlays == nil {
+		return nil, "", frontend.ErrNotFound
+	}
+	ctx := d.WithArtworkCredits(r.Context(), t)
+	if !d.SelectArtwork(ctx, pr.User, t, pr.Language).ReleaseFrame {
+		return nil, "", frontend.ErrNotFound
+	}
+	r = r.WithContext(ctx)
+	if width == 0 {
+		width = unsizedImageWidth(r, "poster", 500)
+	}
+	return d.RenderArtworkSized(portraitPhotoCanvas(r), pr.User, t, "poster", pr.Language, kitimages.PosterWidthBucket(width))
+}
+
 // serveDiscoveryPoster also serves Plex's photo transcode wrapper. Keep the
 // authenticated outer request: credentials inside an artwork URL grant nothing.
 func (s *Server) serveDiscoveryPoster(w http.ResponseWriter, r *http.Request, k frontend.RatingKey, kind, lang string) {
@@ -419,6 +449,8 @@ func (s *Server) serveDiscoveryPoster(w http.ResponseWriter, r *http.Request, k 
 	if lang == "" {
 		lang = pr.Language
 	}
+	ctx = d.WithArtworkCredits(ctx, t)
+	r = r.WithContext(ctx)
 	t, _, e = d.PrepareArtwork(ctx, pr.User, t, lang)
 	if e != nil {
 		writeHTTPError(w, 404)
@@ -429,7 +461,7 @@ func (s *Server) serveDiscoveryPoster(w http.ResponseWriter, r *http.Request, k 
 		if width > 0 || height > 0 {
 			// The photo transform owns the final fit. Give it the catalogue
 			// source instead of a JPEG already scaled to the render bucket.
-			ctx = kitimages.WithRasterFit(ctx)
+			ctx = kitimages.WithRasterFit(portraitPhotoCanvas(r))
 		}
 		r = r.WithContext(context.WithValue(ctx, posterPhotoKey{}, discoveryPosterPhoto))
 	}

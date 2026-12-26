@@ -11,6 +11,9 @@ import (
 // Reserve 10% above the file average for variable-rate peaks. Unknown size or
 // duration is not a rejection; the probe and transcode decision still apply.
 func sourceBandwidthFit(r core.Release, caps core.ClientCaps, title *core.Title) int {
+	if caps.PreloadsChannelSource() {
+		caps.MaxBitrateKbps = caps.QualityRuleMaxBitrateKbps
+	}
 	if caps.MaxBitrateKbps <= 0 || r.Size <= 0 || title == nil || title.Runtime <= 0 {
 		return 0
 	}
@@ -26,7 +29,10 @@ func (c candidate) knownVideoCopy() bool {
 }
 
 func favorRequestedSource(cands []candidate, caps core.ClientCaps) {
-	if caps.MaxBitrateKbps > 0 && !caps.DefaultRemoteBitrate {
+	if caps.NoDeviceFit {
+		return
+	}
+	if !caps.PreloadsChannelSource() && caps.MaxBitrateKbps > 0 && !caps.DefaultRemoteBitrate {
 		cleanHD := func(c candidate) bool {
 			return c.rel.Info.Height >= 720 && !c.identityWeak && !c.identityConflict && !c.audioUnverified && !c.starved && !c.belowScore && c.langOK
 		}
@@ -75,5 +81,49 @@ func promoteRequestedSource(cands []candidate, promote, overtake func(candidate)
 		sort.SliceStable(tail, func(i, j int) bool {
 			return promote(tail[i]) && !promote(tail[j])
 		})
+	}
+}
+
+// sourceSizeFit uses probed geometry when available and the release's tagged
+// resolution for ranking otherwise. The playback planner checks actual dimensions.
+func sourceSizeFit(rel core.Release, media core.MediaInfo, maxWidth, maxHeight int) int {
+	if maxWidth <= 0 && maxHeight <= 0 {
+		return 0
+	}
+	height := rel.Info.Height
+	width := variantWidth(height)
+	if video := media.Video(); !media.Estimated && video != nil {
+		displayWidth, _ := core.DisplayVideoSize(video)
+		width, height = max(video.Width, displayWidth), video.Height
+	}
+	switch {
+	case maxWidth > 0 && width > maxWidth, maxHeight > 0 && height > maxHeight:
+		return -1
+	case maxWidth > 0 && width <= 0, maxHeight > 0 && height <= 0:
+		return 0
+	default:
+		return 1
+	}
+}
+
+// Keep owner and audio preferences in their existing slots. Among otherwise
+// eligible releases, a known fitting size takes precedence over bandwidth.
+func favorSourceSize(cands []candidate) {
+	if !slices.ContainsFunc(cands, func(c candidate) bool { return c.sizeFit > 0 }) {
+		return
+	}
+	var slots []int
+	var ranked []candidate
+	for i, c := range cands {
+		if c.sizeFit == 0 || c.localFirst || c.identityWeak || c.identityConflict ||
+			c.audioUnverified || c.audioKnownWrong || c.starved || c.belowScore || !c.langOK {
+			continue
+		}
+		slots = append(slots, i)
+		ranked = append(ranked, c)
+	}
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].sizeFit > ranked[j].sizeFit })
+	for i, slot := range slots {
+		cands[slot] = ranked[i]
 	}
 }

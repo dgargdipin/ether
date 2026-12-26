@@ -10,6 +10,17 @@ export type AddonRole =
   | "metadata"
   | "plugin_directory";
 
+/** Settings can update the link within the origin the owner opened. */
+export function addonLinksShareOrigin(current: string, next: string): boolean {
+  try {
+    const a = new URL(current.trim().replace(/^stremio:\/\//i, "https://"));
+    const b = new URL(next.trim().replace(/^stremio:\/\//i, "https://"));
+    return (a.protocol === "https:" || a.protocol === "http:") && a.origin === b.origin;
+  } catch {
+    return false;
+  }
+}
+
 interface AddonRoleState {
   role: AddonRole | string;
   on: boolean;

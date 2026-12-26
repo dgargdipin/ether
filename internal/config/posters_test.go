@@ -43,7 +43,7 @@ func TestPostersValidationAndSealing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.Get().Posters != cfg {
+	if !PostersEqual(reopened.Get().Posters, cfg) {
 		t.Fatal("poster settings did not roundtrip")
 	}
 }
@@ -72,7 +72,7 @@ func TestXRDBSecretRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.Get().Posters != p {
+	if !PostersEqual(reopened.Get().Posters, p) {
 		t.Fatal("XRDB settings did not roundtrip")
 	}
 }
@@ -129,7 +129,7 @@ func TestPosterAccountsSealedRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.Get().Posters != p {
+	if !PostersEqual(reopened.Get().Posters, p) {
 		t.Fatal("account credentials did not survive restart")
 	}
 }

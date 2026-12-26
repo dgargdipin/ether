@@ -99,12 +99,16 @@ func viewerConsolePath(p string) bool {
 	if p != path.Clean(p) {
 		return false
 	}
-	return p == "/me" || p == "/api/me" || strings.HasPrefix(p, "/api/me/") ||
+	switch p {
+	case "/me", "/me/apps", "/me/account", "/me/help":
+		return true
+	}
+	return p == "/api/me" || strings.HasPrefix(p, "/api/me/") ||
 		p == "/api/bootstrap" || p == "/favicon.svg" || strings.HasPrefix(p, "/assets/")
 }
 
 func (h *Handler) admitProxyConsole(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
-	if r.URL.Path == "/api/health" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+	if (r.URL.Path == "/api/health" || r.URL.Path == "/api/ready") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		return r, true
 	}
 	p := h.deps.ProxyAuth

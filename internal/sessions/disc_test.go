@@ -36,8 +36,8 @@ func TestDiscTimelinePreservesResumeBeforeThreshold(t *testing.T) {
 		{"disc at zero", true, 0, bookmark},
 		{"disc chapter below threshold", true, 153791 * time.Millisecond, bookmark},
 		{"disc chapter above threshold", true, 6 * time.Minute, 6 * time.Minute},
-		{"viewer start from beginning", false, 0, 0},
-		{"ordinary early progress", false, 153791 * time.Millisecond, 0},
+		{"viewer start from beginning", false, 0, bookmark},
+		{"ordinary early progress", false, 153791 * time.Millisecond, bookmark},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()

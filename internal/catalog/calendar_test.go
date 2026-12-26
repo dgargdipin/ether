@@ -140,8 +140,13 @@ func TestRefreshScheduleMirrorsCurrentAndAnnouncedSeasons(t *testing.T) {
 		t.Fatal(err)
 	}
 	show := core.ShowKey(700)
-	if err := c.RefreshSchedule(ctx, show); err != nil {
+	next, err := c.RefreshSchedule(ctx, show)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// A returning series' newest season is due again in an hour.
+	if want := now.Add(time.Hour); !next.Equal(want) {
+		t.Fatalf("next check %v, want %v", next, want)
 	}
 	// Season 3 is announced but has not premiered, so season 2 is the one airing.
 	if fmt.Sprint(f.fetched) != "[3 2]" {
@@ -154,13 +159,13 @@ func TestRefreshScheduleMirrorsCurrentAndAnnouncedSeasons(t *testing.T) {
 	// Within the hour nothing is refetched.
 	shows, seasons := f.shows, len(f.fetched)
 	now = now.Add(30 * time.Minute)
-	if err := c.RefreshSchedule(ctx, show); err != nil {
+	if _, err := c.RefreshSchedule(ctx, show); err != nil {
 		t.Fatal(err)
 	}
 	if f.shows != shows || len(f.fetched) != seasons {
 		t.Fatalf("fresh refresh fetched: shows %d→%d seasons %d→%d", shows, f.shows, seasons, len(f.fetched))
 	}
-	if err := c.RefreshSchedule(ctx, core.MovieKey(1)); err != nil {
+	if _, err := c.RefreshSchedule(ctx, core.MovieKey(1)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -173,7 +178,7 @@ func TestRefreshScheduleLeavesSettledShowsAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RefreshSchedule(ctx, core.ShowKey(701)); err != nil {
+	if _, err := c.RefreshSchedule(ctx, core.ShowKey(701)); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.fetched) != 0 {
@@ -272,32 +277,77 @@ func TestCalendarQueryPlansUseRangeIndexes(t *testing.T) {
 		}
 		return out.String()
 	}
+	// A series' own episodes bound this seek; their dates are in the index.
 	epPlan := check("episodes",
 		`SELECT key FROM catalog_titles WHERE type='episode' AND release_known=1 AND season>0 AND adult=0 AND show_key IN (?) AND released_ts>=? AND released_ts<? ORDER BY released_ts, key LIMIT ?`,
 		int64(core.ShowKey(900)), day(1).Unix(), day(30).Unix(), 500)
-	episodeSeek := strings.Contains(epPlan, "catalog_titles_episode_aired")
+	// Several merged indexes can serve each query. Inspect the actual
+	// seek bounds so a scan or a seek on the show alone still fails.
+	episodeSeek := sqliteCalendarReleaseRange(epPlan, "show_key=? AND season>?")
 	if isPostgres {
-		episodeSeek = (episodeSeek || strings.Contains(epPlan, "catalog_titles_season_episode_aired")) &&
-			strings.Contains(epPlan, "Index Cond: ((show_key =") && strings.Contains(epPlan, "released_ts >=") && strings.Contains(epPlan, "released_ts <")
+		episodeSeek = postgresCalendarReleaseRange(epPlan, "show_key =")
 	}
 	if !episodeSeek {
 		t.Fatalf("ScheduledShows did not seek episodes by show and date: %s", epPlan)
 	}
-	popPlan := check("popular_movies",
-		`SELECT key FROM catalog_titles WHERE type='movie' AND adult=0 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`,
-		day(1).Unix(), day(30).Unix(), 168)
-	movieSeek := strings.Contains(popPlan, "catalog_plex_shelf_order")
+	request, stats := store.WithQueryStats(ctx)
+	func() {
+		store.CaptureStatementArgs(true)
+		defer store.CaptureStatementArgs(false)
+		if movies, err := c.PopularScheduledMovies(request, day(1), day(30), 168); err != nil || len(movies) == 0 {
+			t.Fatalf("PopularScheduledMovies: %d movies, %v", len(movies), err)
+		}
+	}()
+	for _, statement := range stats.Statements() {
+		if strings.HasPrefix(statement.SQL, "WITH page") {
+			if plan := check("popular_movies", statement.SQL, statement.Args[0]...); !sqliteCalendarReleaseRange(plan, "released_ts>? AND released_ts<?") &&
+				!postgresCalendarReleaseRange(plan, "released_ts >=") {
+				t.Fatalf("PopularScheduledMovies did not seek its dates: %s", plan)
+			}
+		}
+	}
+
+	request, stats = store.WithQueryStats(ctx)
+	keys := []core.RatingKey{core.MovieKey(1), core.EpisodeKey(900, 1, 1)}
+	err = func() error {
+		store.CaptureStatementArgs(true)
+		defer store.CaptureStatementArgs(false)
+		_, err := c.ArrLibraryDownloadedMany(request, keys)
+		return err
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := stats.Statements()
+	if len(statements) != 1 {
+		t.Fatalf("visibility used %d statements, want 1", len(statements))
+	}
+	statement := statements[0]
+	if statement.Count != 1 || len(statement.Args) != 1 {
+		t.Fatalf("visibility used %d executions and captured %d argument sets, want one each", statement.Count, len(statement.Args))
+	}
+	visibilityPlan := check("calendar source visibility", statement.SQL, statement.Args[0]...)
 	if isPostgres {
-		movieSeek = postgresCalendarReleaseRange(popPlan)
+		if strings.Contains(visibilityPlan, "Seq Scan on catalog_titles t") || !strings.Contains(visibilityPlan, "Index Cond: (key =") {
+			t.Fatalf("Calendar visibility did not seek title keys:\n%s", visibilityPlan)
+		}
+	} else if !strings.Contains(visibilityPlan, "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)") {
+		t.Fatalf("Calendar visibility did not seek title keys:\n%s", visibilityPlan)
 	}
-	if !movieSeek {
-		t.Fatalf("PopularScheduledMovies did not use released_ts range index: %s", popPlan)
+}
+
+func sqliteCalendarReleaseRange(plan, bounds string) bool {
+	for step := range strings.SplitSeq(plan, "\n") {
+		if strings.HasPrefix(step, "SEARCH catalog_titles USING ") && strings.Contains(step, bounds) {
+			return true
+		}
 	}
+	return false
 }
 
 // PostgreSQL can use any index that applies the release bounds. A bitmap
 // heap scan may recheck them, so inspect the index node's own condition.
-func postgresCalendarReleaseRange(plan string) bool {
+func postgresCalendarReleaseRange(plan, prefixBound string) bool {
 	if strings.Contains(plan, "Seq Scan on catalog_titles") {
 		return false
 	}
@@ -309,7 +359,7 @@ func postgresCalendarReleaseRange(plan string) bool {
 			continue
 		}
 		cond := strings.TrimSpace(lines[i+1])
-		if strings.HasPrefix(cond, "Index Cond: ") && strings.Contains(cond, "released_ts >=") && strings.Contains(cond, "released_ts <") {
+		if strings.HasPrefix(cond, "Index Cond: ") && strings.Contains(cond, prefixBound) && strings.Contains(cond, "released_ts >=") && strings.Contains(cond, "released_ts <") {
 			return true
 		}
 	}

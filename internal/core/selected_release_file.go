@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"path"
 	"strings"
 )
@@ -22,7 +23,7 @@ type SelectedReleaseFile struct {
 func (r Release) ResolveSelectedFile(selectedPath string, size int64) (SelectedReleaseFile, bool) {
 	season, episode, _ := r.EpisodeScope()
 	file := SelectedReleaseFile{
-		InfoHash:  strings.ToLower(strings.TrimSpace(r.InfoHash)),
+		InfoHash:  r.TorrentInfoHash(),
 		FileIndex: r.guidFileIndex(),
 		Path:      NormalizeReleaseFilePath(selectedPath),
 		Season:    season, Episode: episode, Size: size,
@@ -68,4 +69,37 @@ func (f SelectedReleaseFile) MatchesPath(candidate string, independentlyVerified
 // MatchesSize rejects contradictions between known selected-file sizes.
 func (f SelectedReleaseFile) MatchesSize(size int64) bool {
 	return f.Size <= 0 || size <= 0 || f.Size == size
+}
+
+type titleTrackDetailKey struct{}
+type cachedTitleTracksKey struct{}
+
+// WithTitleTrackDetail marks a viewer's open item where external track lookup is allowed.
+func WithTitleTrackDetail(ctx context.Context, key RatingKey) context.Context {
+	return context.WithValue(ctx, titleTrackDetailKey{}, key)
+}
+
+func IsTitleTrackDetail(ctx context.Context, key RatingKey) bool {
+	return key != 0 && ctx.Value(titleTrackDetailKey{}) == key
+}
+
+type versionPickerKey struct{}
+
+// WithVersionPicker marks a viewer's explicit request for the version menu.
+func WithVersionPicker(ctx context.Context, key RatingKey) context.Context {
+	return context.WithValue(ctx, versionPickerKey{}, key)
+}
+
+func IsVersionPicker(ctx context.Context, key RatingKey) bool {
+	v, ok := ctx.Value(versionPickerKey{}).(RatingKey)
+	return ok && v == key
+}
+
+// WithCachedTitleTracks allows cached display facts on a listed source.
+func WithCachedTitleTracks(ctx context.Context, key RatingKey) context.Context {
+	return context.WithValue(ctx, cachedTitleTracksKey{}, key)
+}
+
+func CanReadTitleTrackFacts(ctx context.Context, key RatingKey) bool {
+	return IsTitleTrackDetail(ctx, key) || (key != 0 && ctx.Value(cachedTitleTracksKey{}) == key)
 }

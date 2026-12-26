@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -39,7 +40,7 @@ func (c *Catalog) dateSeasonSummaries(ctx context.Context, show core.Title, deta
 	}
 	now := c.now()
 	stored := map[int]time.Time{}
-	rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT season,MIN(released_ts) FROM catalog_titles`+c.indexedBy("catalog_titles_season_episode_aired")+` WHERE show_key=? AND type='episode' AND release_known=1 AND released_ts<=? AND adult=0 GROUP BY season`, int64(show.Key), now.Unix())
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT season,MIN(released_ts) FROM catalog_titles`+c.indexedBy("catalog_titles_season_episode_aired")+` WHERE show_key=? AND type='episode' AND release_known=1 AND released_ts<=? AND adult=0 GROUP BY season`, int64(show.Key), now.Unix())
 	if err != nil {
 		return err
 	}

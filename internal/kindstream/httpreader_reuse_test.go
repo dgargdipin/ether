@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,32 +41,6 @@ func TestParallelRangeClientUsesOwnHTTP1Pool(t *testing.T) {
 	}
 }
 
-type delayedFirstReadListener struct {
-	net.Listener
-	delay   time.Duration
-	accepts atomic.Int32
-}
-
-func (l *delayedFirstReadListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	l.accepts.Add(1)
-	return &delayedFirstReadConn{Conn: conn, delay: l.delay}, nil
-}
-
-type delayedFirstReadConn struct {
-	net.Conn
-	delay time.Duration
-	once  sync.Once
-}
-
-func (c *delayedFirstReadConn) Read(p []byte) (int, error) {
-	c.once.Do(func() { time.Sleep(c.delay) })
-	return c.Conn.Read(p)
-}
-
 func TestParallelRangeWindowsReuseConnectionsAndFinalURL(t *testing.T) {
 	const (
 		connections = 6
@@ -78,8 +52,11 @@ func TestParallelRangeWindowsReuseConnectionsAndFinalURL(t *testing.T) {
 		payload[i] = byte(i ^ (i >> 11))
 	}
 	var leakedSecret atomic.Bool
+	var mu sync.Mutex
+	firstWindowByConn := make(map[string]int)
+	var reused [windows]bool
 
-	storage := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
 			leakedSecret.Store(true)
 		}
@@ -89,14 +66,22 @@ func TestParallelRangeWindowsReuseConnectionsAndFinalURL(t *testing.T) {
 			http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
+		if end >= probeHeadBytes {
+			windowIndex := start / window
+			mu.Lock()
+			if first, ok := firstWindowByConn[r.RemoteAddr]; !ok {
+				firstWindowByConn[r.RemoteAddr] = windowIndex
+			} else if first < windowIndex {
+				reused[windowIndex] = true
+			}
+			mu.Unlock()
+		}
 		w.Header().Set("ETag", `"stable"`)
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write(payload[start : end+1])
 	}))
-	delayed := &delayedFirstReadListener{Listener: storage.Listener, delay: 300 * time.Millisecond}
-	storage.Listener = delayed
-	storage.Start()
 	defer storage.Close()
 
 	var redirects atomic.Int32
@@ -110,10 +95,13 @@ func TestParallelRangeWindowsReuseConnectionsAndFinalURL(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = connections
-	client := &http.Client{Transport: transport}
-	t.Cleanup(client.CloseIdleConnections)
+	client, closeIdle := safefetch.CloneRangeHTTPClient(&http.Client{Transport: &http.Transport{}}, connections)
+	defer closeIdle()
+	transport := client.Transport.(*http.Transport)
+	if transport.MaxConnsPerHost != connections || transport.MaxIdleConnsPerHost < connections {
+		t.Fatalf("range pool limits: total=%d idle=%d, want total=%d and at least as many idle slots",
+			transport.MaxConnsPerHost, transport.MaxIdleConnsPerHost, connections)
+	}
 	tmpl, err := ParseURLTemplate(origin.URL+"/redirect", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -130,15 +118,12 @@ func TestParallelRangeWindowsReuseConnectionsAndFinalURL(t *testing.T) {
 	}
 	defer reader.Close()
 
-	started := time.Now()
 	got := make([]byte, len(payload))
 	for off := 0; off < len(got); off += window {
 		if _, err := reader.ReadAt(got[off:off+window], int64(off)); err != nil {
 			t.Fatalf("window at %d: %v", off, err)
 		}
 	}
-	elapsed := time.Since(started)
-	t.Logf("12 windows: redirects=%d storage_connections=%d elapsed=%s", redirects.Load(), delayed.accepts.Load(), elapsed)
 	if !bytes.Equal(got, payload) {
 		t.Fatal("relayed bytes differ from origin")
 	}
@@ -148,8 +133,14 @@ func TestParallelRangeWindowsReuseConnectionsAndFinalURL(t *testing.T) {
 	if n := redirects.Load(); n != 1 {
 		t.Errorf("redirect endpoint requests = %d, want only the probe", n)
 	}
-	if n := delayed.accepts.Load(); n > connections {
-		t.Errorf("storage connections = %d, want at most %d reused across windows (elapsed %s)", n, connections, elapsed)
+	mu.Lock()
+	defer mu.Unlock()
+	// The previous ReadAt drained its responses before the next window started.
+	// Each later window gets an idle connection even if its other workers dial.
+	for i := 1; i < windows; i++ {
+		if !reused[i] {
+			t.Errorf("window %d did not reuse a storage connection from an earlier window", i)
+		}
 	}
 }
 

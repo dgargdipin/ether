@@ -356,7 +356,7 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 						if err := partial.Reset(meta); err != nil {
 							t.Fatal(err)
 						}
-						if _, err := partial.WriteRange(0, data[:block]); err != nil {
+						if _, err := partial.WriteRange(ctx, 0, data[:block]); err != nil {
 							t.Fatal(err)
 						}
 						if err := partial.Close(); err != nil {

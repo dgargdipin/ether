@@ -53,32 +53,47 @@ func (m myKidsPortal) SelfContentGuide(ctx context.Context, viewerID int64) (any
 }
 
 func (m myKidsPortal) SaveSelfContentGuide(ctx context.Context, viewerID int64, fields map[string]json.RawMessage) (any, error) {
-	_, p, status, err := m.a.kidsStatusOf(ctx, viewerID)
+	u, err := m.a.users.ActiveUser(ctx, viewerID)
 	if err != nil {
 		return nil, err
 	}
-	if status.State == "kids" {
-		return nil, admin.MyKidsInvalid("A parent manages this account's Parents Guide limits.")
+	if u == nil {
+		return nil, core.ErrNotFound
 	}
+	var guide safety.Policy
 	for key, raw := range fields {
 		switch key {
 		case "contentGuideEnabled":
-			if err := json.Unmarshal(raw, &p.ContentGuideEnabled); err != nil {
+			if err := json.Unmarshal(raw, &guide.ContentGuideEnabled); err != nil {
 				return nil, admin.MyKidsInvalid("Choose whether to use Parents Guide limits.")
 			}
 		case "contentGuideMax":
-			if err := json.Unmarshal(raw, &p.ContentGuideMax); err != nil {
+			if err := json.Unmarshal(raw, &guide.ContentGuideMax); err != nil {
 				return nil, admin.MyKidsInvalid("Choose valid category limits.")
 			}
 		case "contentGuideUnknown":
-			if err := json.Unmarshal(raw, &p.ContentGuideUnknown); err != nil {
+			if err := json.Unmarshal(raw, &guide.ContentGuideUnknown); err != nil {
 				return nil, admin.MyKidsInvalid("Choose what to do when no guide is cached.")
 			}
 		default:
 			return nil, admin.MyKidsInvalid("Only Parents Guide settings can be changed here.")
 		}
 	}
-	if err := m.a.safety.Put(ctx, viewerID, p); err != nil {
+	if err := m.a.safety.Patch(ctx, viewerID, func(p *safety.Policy) error {
+		if p.KidProfile && !u.IsOwner {
+			return errors.New("a parent manages this account's Parents Guide limits")
+		}
+		if _, ok := fields["contentGuideEnabled"]; ok {
+			p.ContentGuideEnabled = guide.ContentGuideEnabled
+		}
+		if _, ok := fields["contentGuideMax"]; ok {
+			p.ContentGuideMax = guide.ContentGuideMax
+		}
+		if _, ok := fields["contentGuideUnknown"]; ok {
+			p.ContentGuideUnknown = guide.ContentGuideUnknown
+		}
+		return nil
+	}); err != nil {
 		return nil, admin.MyKidsInvalid(upperFirstText(err.Error()))
 	}
 	return m.selfGuide(ctx, viewerID)
@@ -200,12 +215,12 @@ func cloneGuideMap(in map[string]string) map[string]string {
 }
 
 // kidStreams lists what kidID is watching now.
-func (a *App) kidStreams(kidID int64) []myKidStream {
+func (a *App) kidStreams(ctx context.Context, kidID int64) []myKidStream {
 	out := []myKidStream{}
 	if a.playback == nil {
 		return out
 	}
-	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).Sessions() {
+	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).Sessions(ctx) {
 		if s == nil || s.UserID != kidID || !core.SessionVisible(s) {
 			continue
 		}
@@ -237,7 +252,7 @@ func (m myKidsPortal) Kids(ctx context.Context, parentID int64) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		row := myKid{ID: id, Name: viewerDisplayName(kid), Age: safety.NormalizeKidsAge(p.KidsAge), Rating: contentrating.LevelOf(kid.MaxContentRating).Key(), Playing: a.kidStreams(id)}
+		row := myKid{ID: id, Name: viewerDisplayName(kid), Age: safety.NormalizeKidsAge(p.KidsAge), Rating: contentrating.LevelOf(kid.MaxContentRating).Key(), Playing: a.kidStreams(ctx, id)}
 		if watch, err := a.safety.WatchStatus(ctx, id, p, time.Now()); err == nil {
 			row.Watch = &watch
 		}
@@ -433,16 +448,19 @@ func (m myKidsPortal) SaveKidPolicy(ctx context.Context, parentID, kidID int64, 
 	// values still at the old group's defaults, then the fields named here
 	// apply on top.
 	if edit.fields["kidsAge"] && edit.body.KidsAge != safety.NormalizeKidsAge(before.KidsAge) {
-		if _, err := a.enableKids(ctx, kidID, edit.body.KidsAge, ""); err != nil {
+		if _, err := a.setKidsAge(ctx, kidID, edit.body.KidsAge, "", true); err != nil {
 			return nil, err
 		}
 	}
 	if edit.policyEdited() {
-		p := a.safety.Get(kidID)
-		if err := edit.apply(&p); err != nil {
+		if err := a.safety.Patch(ctx, kidID, func(p *safety.Policy) error {
+			if !p.KidProfile {
+				return core.ErrNotFound
+			}
+			return edit.apply(p)
+		}); errors.Is(err, core.ErrNotFound) {
 			return nil, err
-		}
-		if err := a.safety.Put(ctx, kidID, p); err != nil {
+		} else if err != nil {
 			return nil, admin.MyKidsInvalid(upperFirstText(err.Error()))
 		}
 	}
@@ -452,9 +470,7 @@ func (m myKidsPortal) SaveKidPolicy(ctx context.Context, parentID, kidID int64, 
 			return nil, core.ErrNotFound
 		}
 		if contentrating.LevelOf(u.MaxContentRating) != contentrating.LevelOf(edit.rating) {
-			next := *u
-			next.MaxContentRating = edit.rating
-			if err := a.users.UpdateUser(ctx, next); err != nil {
+			if err := a.users.SetManagedViewerMaxRating(ctx, kidID, u.MaxContentRating, edit.rating); err != nil {
 				return nil, err
 			}
 		}

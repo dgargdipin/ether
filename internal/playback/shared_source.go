@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/disc"
 	"github.com/braedonsaunders/ether/internal/iso"
 )
@@ -21,6 +23,16 @@ type sharedHold struct {
 	draining bool // last holder has detached; new opens must see the backend again
 	err      error
 	wait     chan struct{}
+	joined   chan struct{} // closed when another holder joins; made by awaitJoin
+}
+
+// join counts another holder. The caller holds Manager.sharedMu.
+func (h *sharedHold) join() {
+	h.refs++
+	if h.joined != nil {
+		close(h.joined)
+		h.joined = nil
+	}
 }
 
 type sharedSource struct {
@@ -30,6 +42,28 @@ type sharedSource struct {
 	key   string
 	once  sync.Once
 	err   error
+}
+
+// awaitJoin returns when another holder has the source too, after limit or when
+// ctx ends.
+func (s *sharedSource) awaitJoin(ctx context.Context, limit time.Duration) {
+	s.m.sharedMu.Lock()
+	if s.hold.refs > 1 {
+		s.m.sharedMu.Unlock()
+		return
+	}
+	if s.hold.joined == nil {
+		s.hold.joined = make(chan struct{})
+	}
+	joined := s.hold.joined
+	s.m.sharedMu.Unlock()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-joined:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 
 func (s *sharedSource) ReadAt(p []byte, off int64) (int, error) { return s.inner.ReadAt(p, off) }
@@ -124,8 +158,13 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 			m.shared = map[string]*sharedHold{}
 		}
 		if winner != nil && winner.key == key && winner.hold.refs > 0 && !winner.hold.draining {
-			winner.hold.refs++
+			if !debrid.ReusePlaySource(ctx, winner.inner) {
+				m.sharedMu.Unlock()
+				return nil, debrid.ErrGone
+			}
+			winner.hold.join()
 			m.sharedMu.Unlock()
+			m.withdrawSharedReadAheadLead(winner.inner) // until a direct-play report republishes it
 			return &sharedSource{inner: winner.inner, hold: winner.hold, m: m, key: key}, nil
 		}
 		h := m.shared[key]
@@ -135,8 +174,13 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 			h = nil
 		}
 		if h != nil && h.ready && h.err == nil && h.src != nil {
-			h.refs++
+			if !debrid.ReusePlaySource(ctx, h.src) {
+				m.sharedMu.Unlock()
+				return nil, debrid.ErrGone
+			}
+			h.join()
 			m.sharedMu.Unlock()
+			m.withdrawSharedReadAheadLead(h.src) // until a direct-play report republishes it
 			return &sharedSource{inner: h.src, hold: h, m: m, key: key}, nil
 		}
 		var competing *sharedHold

@@ -118,12 +118,6 @@ func TestOwnedRelayFirstSegmentMediaStartsAtWindowStart(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "#EXT-X-MAP") {
 		t.Fatalf("playlist status=%d body=%q", rec.Code, rec.Body.String())
 	}
-	logMu.Lock()
-	logs := logBuf.String()
-	logMu.Unlock()
-	if !strings.Contains(logs, "owned relay dropped unaligned opening segment") {
-		t.Fatalf("the fixture did not drop the relay's opening segment; logs:\n%s", logs)
-	}
 
 	window, err := s.LiveWindow(ctx, info.ID)
 	if err != nil {
@@ -137,6 +131,18 @@ func TestOwnedRelayFirstSegmentMediaStartsAtWindowStart(t *testing.T) {
 	tl.mu.Unlock()
 	if len(segs) == 0 || segs[0].seq != window.Anchor.MediaSequence {
 		t.Fatalf("window does not open on the anchor's segment %d", window.Anchor.MediaSequence)
+	}
+	// Whether ffmpeg's first cut is the unaligned one depends on its HLS
+	// demuxer: the pinned 8.1 build cuts 2 s of video with no audio, which the
+	// relay drops; 9.x aligns the renditions itself. Either way the segment the
+	// relay published first must open with both tracks together.
+	if init, ok := tl.resource(segs[0].mapRes); ok {
+		if a := fmp4OpeningAVAlignment(init.data, segs[0].data); !a.known || !a.hasVideo || !a.hasAudio || !a.videoKeyOpen || a.skew > openingAVSkewLimit {
+			logMu.Lock()
+			logs := logBuf.String()
+			logMu.Unlock()
+			t.Fatalf("relay published an unaligned opening segment %+v; logs:\n%s", a, logs)
+		}
 	}
 	for i, seg := range segs {
 		init, ok := tl.resource(seg.mapRes)

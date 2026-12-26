@@ -168,12 +168,27 @@ export async function streamUrl<S = Record<string, unknown>>(
   if (!Number.isFinite(viewerId) || viewerId <= 0) {
     throw new Error("stream url: no authenticated viewer on this request");
   }
-  if (opts.source !== undefined || opts.absolute || opts.wait) {
+  if (opts.source !== undefined || opts.absolute || opts.wait || opts.deviceName !== undefined) {
     return ctx.ether.frontend.streamUrl(viewerId, itemRef, opts);
   }
   return opts.partIndex === undefined
     ? ctx.ether.frontend.streamUrl(viewerId, itemRef)
     : ctx.ether.frontend.streamUrl(viewerId, itemRef, opts.partIndex);
+}
+
+/** Mint a short-lived URL for one stored item image from an authenticated adapter. */
+export async function artUrl<S>(ctx: PluginContext<S>, itemRef: string | import("./types.ts").DirectoryArtUrlOptions, options?: import("./types.ts").ArtUrlOptions): Promise<string> {
+  if (!ctx.ether?.frontend?.artUrl) throw new Error("art URL host service is unavailable");
+  return ctx.ether.frontend.artUrl(itemRef, options);
+}
+
+/** Submit progress from an authenticated frontend adapter request. */
+export async function reportPlayback<S>(
+  ctx: PluginContext<S>,
+  report: import("./types.ts").FrontendPlaybackReport,
+): Promise<void> {
+  if (!ctx.ether?.frontend?.reportPlayback) throw new Error("playback reports are unavailable");
+  await ctx.ether.frontend.reportPlayback(report);
 }
 
 function readViewerToken<S>(ctx: PluginContext<S>): string {

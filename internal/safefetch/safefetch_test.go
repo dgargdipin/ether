@@ -755,3 +755,86 @@ func TestGuardTrustedOriginAllowsOnlyThatOrigin(t *testing.T) {
 		t.Fatalf("hits = %d, want 1 (only the trusted fetch)", got)
 	}
 }
+
+func TestLinkLocalPolicyForTrustedOrigin(t *testing.T) {
+	ctx := WithLinkLocalBlocked(context.Background())
+	for _, raw := range []string{"169.254.10.20", "fe80::1", "::ffff:169.254.10.20"} {
+		// Check only address classification. No network requests.
+		if _, err := (&Guard{}).resolveValidatedIPs(ctx, raw, true, true); !errors.Is(err, ErrBlocked) {
+			t.Errorf("classified %s as an allowed destination: %v", raw, err)
+		}
+	}
+	guard := Guard{LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.168.1.50"), netip.MustParseAddr("fe80::1")}, nil
+	}}
+	if _, err := guard.resolveValidatedIPs(ctx, "fixture.example", true, true); !errors.Is(err, ErrBlocked) {
+		t.Errorf("classified mixed local and link-local answers as allowed: %v", err)
+	}
+	for _, raw := range []string{"192.168.1.50", "fd00::1", "127.0.0.1"} {
+		if _, err := (&Guard{}).resolveValidatedIPs(ctx, raw, true, true); err != nil {
+			t.Errorf("blocked an allowed trusted address %s: %v", raw, err)
+		}
+	}
+}
+
+func TestTrustedHostNamesRejectNonCanonicalNumbers(t *testing.T) {
+	for _, name := range []string{"010", "123456789", "0x1234", "192.0.2.010", "192.0.0x1"} {
+		if _, ok := NormalizeTrustedHost(name + ":636"); ok {
+			t.Errorf("accepted a noncanonical numeric host: %s", name)
+		}
+	}
+	for _, name := range []string{"directory123.example.com", "192.0.2.10", "[2001:db8::10]"} {
+		if _, ok := NormalizeTrustedHost(name + ":636"); !ok {
+			t.Errorf("rejected a canonical host: %s", name)
+		}
+	}
+}
+
+func TestGuardDialContextHonorsExactTrust(t *testing.T) {
+	const addr = "library.example:8080"
+	stopped := errors.New("fixture dial")
+	g := Guard{
+		LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.168.1.50")}, nil
+		},
+		Dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+			if addr != "192.168.1.50:8080" {
+				t.Errorf("unexpected fixture dial address %s", addr)
+			}
+			return nil, stopped
+		},
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{"public default", ctx, ErrBlocked},
+		{"approved origin", WithTrustedOrigin(ctx, "http://"+addr), stopped},
+		{"approved host", WithTrustedHosts(ctx, []string{addr}), stopped},
+		{"different host", WithTrustedOrigin(ctx, "http://other.example:8080"), ErrBlocked},
+		{"different port", WithTrustedHosts(ctx, []string{"library.example:8081"}), ErrBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := g.DialContext(tc.ctx, "tcp", addr); !errors.Is(err, tc.want) {
+				t.Fatalf("DialContext: got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestGuardDialContextValidatesWholeDNSAnswer(t *testing.T) {
+	g := Guard{
+		LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("fd00::1")}, nil
+		},
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			t.Fatal("dial attempted before the full answer was approved")
+			return nil, nil
+		},
+	}
+	if _, err := g.DialContext(context.Background(), "tcp4", "fixture.example:80"); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("DialContext: got %v, want blocked", err)
+	}
+}

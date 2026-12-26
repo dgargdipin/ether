@@ -2,15 +2,11 @@ import { t } from "../../i18n";
 import { Button, Input, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { ArrowDown, ArrowUp, Pencil, Trash2 } from "lucide-react";
 import { useCallback, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
-import { useApp } from "../../app-context";
 import { Drawer } from "../../components/Drawer";
 import { MutationError } from "../../components/feedback";
 import { NumberInput, type TestState } from "../../components/fields";
-import { LevelBadge, StatusDot } from "../../components/status";
 import { SettingsRow } from "../../components/SettingsRow";
 import { ApiError, errorMessage } from "../../lib/api";
-import type { HealthItem } from "../../lib/health";
 
 /** Shared building blocks for the Streaming pages (Sources, Releases, Playback). */
 
@@ -88,7 +84,7 @@ export function TextRow({
           value={value}
           placeholder={placeholder}
           onChange={(e) => onChange(e.currentTarget.value)}
-          className="sm:w-72"
+          className="w-full sm:w-72"
           spellCheck={false}
         />
       }
@@ -226,13 +222,13 @@ export function RecordItem({
   order?: ReactNode;
 }) {
   return (
-    <li className="flex flex-wrap items-center gap-3 px-5 py-3">
-      <div className="min-w-0 flex-1 basis-48">
+    <li className="flex flex-wrap items-center gap-3 px-4 py-3 sm:px-5">
+      <div className="min-w-0 flex-1 basis-40 sm:basis-48">
         <p className="truncate text-sm font-medium text-fg">{title}</p>
         {description ? <p className="text-xs text-fg-muted">{description}</p> : null}
       </div>
       {meta ? <div className="flex flex-wrap items-center gap-2">{meta}</div> : null}
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1 max-sm:ml-auto">
         {order}
         <Button variant="outline" size="sm" onClick={onEdit} aria-label={editLabel}>
           <Pencil size={13} /> {t("Edit")}
@@ -285,49 +281,6 @@ export function useTests() {
   return { tests, runTest, reset };
 }
 
-/** Live health for the parts of the server a page controls, shown above its tabs. */
-export function HealthStrip({
-  ids,
-  extra = [],
-}: {
-  ids: HealthItem["id"][];
-  extra?: HealthItem[];
-}) {
-  const { health, dashboard } = useApp();
-  if (!dashboard) return null;
-  // Only what the owner uses: an unused source ("off") is left out.
-  const items = ids
-    .map((id) => extra.find((h) => h.id === id) ?? health.find((h) => h.id === id))
-    .filter((h): h is HealthItem => !!h && h.level !== "off");
-  if (!items.length) return null;
-  return (
-    <ul
-      aria-label={t("Status")}
-      className={`grid gap-3 sm:grid-cols-2 ${items.length >= 3 ? "xl:grid-cols-4" : ""}`}
-    >
-      {items.map((h) => (
-        <li key={h.id}>
-          <Link
-            to={h.href}
-            className="flex h-full items-start gap-3 rounded-xl border border-border bg-surface px-4 py-3 transition-colors hover:bg-surface-hover"
-          >
-            <StatusDot level={h.level} className="mt-1.5" />
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center justify-between gap-2 text-sm font-medium text-fg">
-                {h.label}
-                <LevelBadge level={h.level} label={h.statusLabel} />
-              </span>
-              <span className="mt-0.5 block text-xs leading-snug text-pretty text-fg-muted">
-                {h.summary}
-              </span>
-            </span>
-          </Link>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
 /**
  * Create/edit one record (provider, indexer, profile, rule) in a drawer. The
  * draft lives in the caller; closing without saving discards it.
@@ -346,6 +299,7 @@ export function RecordDrawer({
   onSave,
   saving = false,
   saveLabel,
+  saveButtonClassName,
   saveDisabled,
   onRemove,
   removeLabel = t("Remove"),
@@ -368,6 +322,7 @@ export function RecordDrawer({
   onSave: () => void;
   saving?: boolean;
   saveLabel: string;
+  saveButtonClassName?: string;
   /** Holds the save back until the record is ready, e.g. a preview has loaded. */
   saveDisabled?: boolean;
   /** Shown for existing records only. */
@@ -402,15 +357,22 @@ export function RecordDrawer({
               <Trash2 size={14} /> {removeLabel}
             </Button>
           ) : null}
-          <span className="flex-1" />
-          <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
-            {fileLocked ? t("Close") : t("Cancel")}
-          </Button>
-          {fileLocked ? null : (
-            <Button size="sm" onClick={onSave} disabled={saving || saveDisabled}>
-              {saving ? t("Saving…") : saveLabel}
+          <span className="hidden sm:block sm:flex-1" />
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 sm:ml-0">
+            <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
+              {fileLocked ? t("Close") : t("Cancel")}
             </Button>
-          )}
+            {fileLocked ? null : (
+              <Button
+                size="sm"
+                className={saveButtonClassName}
+                onClick={onSave}
+                disabled={saving || saveDisabled}
+              >
+                {saving ? t("Saving…") : saveLabel}
+              </Button>
+            )}
+          </div>
         </div>
       }
     >

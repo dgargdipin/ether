@@ -19,10 +19,14 @@ const (
 	GaveUpAfter     = 20 * time.Second
 )
 
-// ObserveStart reports how long a Play took to show its first picture.
-// Starts well over target on one device become a problem.
-func (s *Service) ObserveStart(ctx context.Context, device Ref, viewer *Ref, title *TitleRef, took time.Duration, at time.Time) {
+// ObserveStart reports how long a Play took to show its first picture:
+// took is measured from requested, the viewer's Play, to pictured. Starts
+// well over target on one device become a problem.
+func (s *Service) ObserveStart(ctx context.Context, device Ref, viewer *Ref, title *TitleRef, took time.Duration, requested, pictured, at time.Time) {
 	if s == nil || took < SlowStart || device.ID == "" {
+		return
+	}
+	if !s.newSlowStart(device.ID, title, requested, pictured) {
 		return
 	}
 	if device.Name == "" {
@@ -33,6 +37,50 @@ func (s *Service) ObserveStart(ctx context.Context, device Ref, viewer *Ref, tit
 		Device: &device, Viewer: viewer, Title: title, Play: true, threshold: 2, window: SlowStartWindow,
 		Text:   fmt.Sprintf("%s took %s seconds to start %s", device.Name, secs, titleName(title)),
 		Detail: map[string]string{"startSeconds": secs}, Facts: map[string]string{"seconds": secs}})
+}
+
+// slowStartPlay is the start of one Play already reported as slow.
+type slowStartPlay struct{ requested, pictured time.Time }
+
+// newSlowStart reports whether this start is a Play not yet counted. One
+// Play can end several playback sessions at once (a decision and its
+// stream, or every session a "stopped" report closes), each carrying the
+// same start; one press of Play is one occurrence. Starts on the same device
+// and title whose Play-to-picture spans overlap are the same Play.
+func (s *Service) newSlowStart(device string, title *TitleRef, requested, pictured time.Time) bool {
+	if requested.IsZero() || pictured.IsZero() {
+		return true
+	}
+	k := device + "\x00"
+	if title != nil {
+		k += title.Key
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.slowStarts == nil {
+		s.slowStarts = map[string][]slowStartPlay{}
+	}
+	// Slow starts are rare; forget Plays that can no longer repeat.
+	for key, plays := range s.slowStarts {
+		kept := plays[:0]
+		for _, p := range plays {
+			if pictured.Sub(p.pictured) <= SlowStartWindow {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.slowStarts, key)
+		} else {
+			s.slowStarts[key] = kept
+		}
+	}
+	for _, p := range s.slowStarts[k] {
+		if !requested.After(p.pictured) && !p.requested.After(pictured) {
+			return false
+		}
+	}
+	s.slowStarts[k] = append(s.slowStarts[k], slowStartPlay{requested: requested, pictured: pictured})
+	return true
 }
 
 // ObserveGaveUp reports a Play the viewer left after waiting at least

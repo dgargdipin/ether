@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -67,6 +68,9 @@ func (a *App) compactionStatus(ctx context.Context) (any, error) {
 // startCompaction starts the compaction in the background and answers with
 // its status at once; the console polls GET until it finishes.
 func (a *App) startCompaction(ctx context.Context) (any, error) {
+	if a.databaseIntegrityDeferred(ctx) {
+		return nil, fmt.Errorf("%w while the SQLite upgrade is pending", store.ErrCompactBlocked)
+	}
 	v, err := a.compactionStatus(ctx)
 	if err != nil {
 		return nil, err
@@ -96,6 +100,8 @@ func (a *App) startCompaction(ctx context.Context) (any, error) {
 			res.Error = err.Error()
 			a.log.Warn("database compaction failed", "err", err)
 		} else {
+			a.noteShrinkAttempt(nil, res.Finished)
+			a.finishLegacyUpgradeSpace(ctx)
 			a.log.Info("database compacted", "took", time.Since(c.started).Round(time.Second), "before", st.DatabaseBytes, "after", after.DatabaseBytes)
 		}
 		c.mu.Lock()
@@ -124,12 +130,19 @@ func (a *App) maybeAutoCompact(ctx context.Context) {
 		return
 	}
 	plan, err := store.PlanCompact(ctx, a.db)
-	if err != nil || plan.Incremental || !plan.Ready {
+	if err != nil || plan.Incremental {
 		return
 	}
-	worthIt := plan.ReclaimableBytes >= autoCompactMinBytes ||
-		(plan.ReclaimableBytes >= autoCompactSmallMinBytes && plan.ReclaimableBytes*autoCompactSmallMinDenom >= plan.DatabaseBytes)
-	if !worthIt {
+	if !worthShrinking(plan) {
+		return
+	}
+	if !plan.Ready {
+		if a.log != nil {
+			a.log.Warn("database: not enough free disk space to shrink the file; will check again at the next maintenance",
+				"database_bytes", plan.DatabaseBytes, "used_bytes", plan.DatabaseBytes-plan.ReclaimableBytes,
+				"need_bytes", plan.NeedBytes, "free_bytes", plan.DiskFreeBytes,
+				"temp_need_bytes", plan.TempNeedBytes, "temp_free_bytes", plan.TempFreeBytes)
+		}
 		return
 	}
 	c := &a.compaction
@@ -143,7 +156,14 @@ func (a *App) maybeAutoCompact(ctx context.Context) {
 	c.mu.Unlock()
 
 	res := &compactResult{BeforeBytes: plan.DatabaseBytes}
-	after, err := store.Compact(ctx, a.db)
+	after, err := store.CompactWhenIdle(ctx, a.db)
+	a.noteShrinkAttempt(err, time.Now())
+	if errors.Is(err, store.ErrCompactForeground) || ctx.Err() != nil {
+		c.mu.Lock()
+		c.running = false
+		c.mu.Unlock()
+		return
+	}
 	res.Finished, res.TookSeconds, res.AfterBytes = time.Now(), time.Since(started).Seconds(), after.DatabaseBytes
 	if err != nil {
 		res.Error = err.Error()
@@ -151,6 +171,7 @@ func (a *App) maybeAutoCompact(ctx context.Context) {
 			a.log.Warn("automatic database compaction failed", "err", err)
 		}
 	} else if a.log != nil {
+		a.finishLegacyUpgradeSpace(ctx)
 		a.log.Info("database auto-compacted", "took", time.Since(started).Round(time.Second), "before", plan.DatabaseBytes, "after", after.DatabaseBytes)
 	}
 	c.mu.Lock()

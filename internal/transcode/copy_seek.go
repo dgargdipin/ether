@@ -36,6 +36,17 @@ func isMP4Container(container string) bool {
 	return false
 }
 
+// The scoped source serves the complete file with byte ranges. Declare that
+// explicitly so MOV can jump over mdat to a trailing moov and back to the
+// first sample. Leave seekability detection alone for external HTTP servers.
+func appendMP4SeekArgs(args []string, s runSpec) []string {
+	if !s.LiveInput && !s.RelayCopyStream && isNetworkURL(s.Input) &&
+		len(s.InputScopeHeaders) != 0 && isMP4Container(s.Info.Container) {
+		return append(args, "-seekable", "1")
+	}
+	return args
+}
+
 func isSelfIndexedCopyContainer(container string) bool {
 	switch NormalizeContainer(strings.ToLower(strings.TrimSpace(container))) {
 	case "mp4", "mov", "m4v", "mkv", "matroska":
@@ -145,6 +156,7 @@ func (m *Manager) copyKeyframeBeforeFor(ctx context.Context, ffprobe string, s r
 		args := []string{"-hide_banner", "-v", "error"}
 		args = append(args, inputSafetyArgs(s.Input, false)...)
 		args = append(args, httpInputArgs(s.Input, false)...)
+		args = appendMP4SeekArgs(args, s)
 		args = appendInputHeaders(args, s.commandHeaders())
 		// A leading + is relative to the input's start time: the clock
 		// -start_at_zero gives the run.
@@ -278,7 +290,7 @@ func cancelOnStop(parent context.Context, stop <-chan struct{}) (context.Context
 // requested seek. Bounded packet headers are enough; no frame decoding or
 // whole-title index is needed. A failed proof must not publish a false origin.
 func (m *Manager) continuousCopyOrigin(ctx context.Context, s runSpec, life *encoderLifetime) (copyOpening, error) {
-	return m.continuousCopyOriginFor(ctx, m.hardware().ffprobe, s, life)
+	return m.continuousCopyOriginFor(ctx, m.currentHardware().ffprobe, s, life)
 }
 
 func (m *Manager) continuousCopyOriginFor(ctx context.Context, ffprobe string, s runSpec, life *encoderLifetime) (copyOpening, error) {
@@ -319,6 +331,7 @@ func (m *Manager) continuousCopyOriginFor(ctx context.Context, ffprobe string, s
 		}
 		args = append(args, inputSafetyArgs(s.Input, false)...)
 		args = append(args, httpInputArgs(s.Input, false)...)
+		args = appendMP4SeekArgs(args, s)
 		args = appendInputHeaders(args, s.commandHeaders())
 		// A demuxer may seek earlier than from; allow one extra window so a
 		// later keyframe before the target is not accidentally omitted.

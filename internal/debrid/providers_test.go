@@ -41,6 +41,12 @@ type fakeRD struct {
 	adds     int
 	deleted  []string
 	existing bool // a downloaded torrent with the hash is already on the account
+	// infoHash, when set, is the hash T1's info reports (the id now names
+	// another item); infoStatus, when set, is the info's error status.
+	infoHash   string
+	infoStatus int
+	infoHook   func(id string)   // runs before each info answer, outside the lock
+	infoHashes map[string]string // the hash an id's info reports, for ids other than T1
 }
 
 func (f *fakeRD) handler(t *testing.T) http.Handler {
@@ -87,9 +93,24 @@ func (f *fakeRD) handler(t *testing.T) http.Handler {
 	}))
 	mux.HandleFunc("GET /torrents/info/{id}", auth(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		defer f.mu.Unlock()
+		hook := f.infoHook
+		f.mu.Unlock()
 		id := r.PathValue("id")
+		if hook != nil {
+			hook(id)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		switch {
+		case f.infoHashes[id] != "":
+			fmt.Fprintf(w, `{"id":%q,"hash":"%s","status":"downloading","files":%s,"links":[]}`, id, f.infoHashes[id], files(""))
+			return
+		case f.infoStatus != 0:
+			w.WriteHeader(f.infoStatus)
+			return
+		case f.infoHash != "":
+			fmt.Fprintf(w, `{"id":"T1","hash":"%s","status":"downloaded","files":%s,"links":[]}`, f.infoHash, files(""))
+			return
 		case id == "OLD":
 			fmt.Fprintf(w, `{"id":"OLD","hash":"%s","status":"downloaded","files":%s,"links":["https://rd.example/d/OLD1"]}`, testHash, files("1"))
 		case f.selected == "":
@@ -170,7 +191,9 @@ func TestRealDebridUncachedIsRemoved(t *testing.T) {
 	srv := httptest.NewServer(f.handler(t))
 	defer srv.Close()
 	p := newRealDebrid(testKey, fastOpts(srv.URL))
-	_, err := p.Acquire(context.Background(), acquireReq(true))
+	req, settle := withClaims(t, acquireReq(true), config.DebridRealDebrid)
+	acq, err := p.Acquire(context.Background(), req)
+	settle(acq, err)
 	if !errors.Is(err, core.ErrNotCached) {
 		t.Fatalf("want not cached, got %v", err)
 	}
@@ -543,7 +566,7 @@ func (f *fakeAD) handler(t *testing.T) http.Handler {
 		f.mu.Lock()
 		f.deleted = append(f.deleted, r.PostForm.Get("id"))
 		f.mu.Unlock()
-		ok(w, `{"message":"deleted"}`)
+		ok(w, `{"message":"Magnet was successfully deleted"}`)
 	}))
 	mux.HandleFunc("GET /v4/user", auth(func(w http.ResponseWriter, r *http.Request) {
 		ok(w, `{"user":{"username":"o","isPremium":true,"premiumUntil":1900000000}}`)
@@ -579,16 +602,33 @@ func TestAllDebridFlow(t *testing.T) {
 	}
 }
 
-func TestAllDebridNotReadyIsRemoved(t *testing.T) {
-	f := &fakeAD{ready: false}
-	srv := httptest.NewServer(f.handler(t))
-	defer srv.Close()
-	p := newAllDebrid(testKey, fastOpts(srv.URL))
-	if _, err := p.Acquire(context.Background(), acquireReq(true)); !errors.Is(err, core.ErrNotCached) {
-		t.Fatalf("got %v", err)
-	}
-	if len(f.deleted) != 1 || f.deleted[0] != "555" {
-		t.Fatalf("deleted %v", f.deleted)
+func TestAllDebridPartialBaselineCannotAuthorizeUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name, magnets, pendingID string
+	}{
+		{"missing hash", "[]", ""},
+		{"exact live match", fmt.Sprintf(`[{"id":777,"hash":%q,"statusCode":1}]`, testHash), "777"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v4.1/magnet/status" && r.URL.Query().Get("id") == "":
+					w.WriteHeader(http.StatusPartialContent)
+					fmt.Fprintf(w, `{"status":"success","data":{"magnets":%s}}`, tc.magnets)
+				case r.Method == http.MethodGet && r.URL.Path == "/v4.1/magnet/status" && r.URL.Query().Get("id") == tc.pendingID:
+					fmt.Fprintf(w, `{"status":"success","data":{"magnets":{"id":777,"hash":%q,"statusCode":1}}}`, testHash)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			_, err := newAllDebrid(testKey, fastOpts(srv.URL)).Acquire(t.Context(), acquireReq(true))
+			if tc.pendingID == "" && !errors.Is(err, ErrListIncomplete) ||
+				tc.pendingID != "" && (!errors.Is(err, core.ErrNotCached) || pendingTorrent(err) != tc.pendingID) {
+				t.Fatalf("got %v, want an incomplete read or the exact pending item %q", err, tc.pendingID)
+			}
+		})
 	}
 }
 
@@ -652,8 +692,8 @@ func TestAllDebridHeldLiveMagnetIsPreferred(t *testing.T) {
 	}
 }
 
-// A failed magnet for the hash does not block a new upload. The id the
-// upload answers with is Ether's only when it is not one already held.
+// A failed magnet for the hash does not block a new upload. Even a different
+// ID in the result gives no exclusive creation proof.
 func TestAllDebridFailedHeldMagnetIsUploadedAgain(t *testing.T) {
 	t.Run("same id, still failed", func(t *testing.T) {
 		f := &fakeAD{held: []fakeADMagnet{{777, 7}}}
@@ -673,10 +713,13 @@ func TestAllDebridFailedHeldMagnetIsUploadedAgain(t *testing.T) {
 	})
 	t.Run("new id, uncached", func(t *testing.T) {
 		f := &fakeAD{held: []fakeADMagnet{{777, 7}}, uploadID: 555}
-		if _, err := adServer(t, f).Acquire(context.Background(), acquireReq(true)); !errors.Is(err, core.ErrNotCached) {
+		req, settle := withClaims(t, acquireReq(true), config.DebridAllDebrid)
+		acq, err := adServer(t, f).Acquire(context.Background(), req)
+		settle(acq, err)
+		if !errors.Is(err, core.ErrNotCached) || pendingTorrent(err) != "555" {
 			t.Fatalf("got %v", err)
 		}
-		if f.uploads != 1 || len(f.deleted) != 1 || f.deleted[0] != "555" {
+		if f.uploads != 1 || len(f.deleted) != 0 {
 			t.Fatalf("uploads %d, deleted %v", f.uploads, f.deleted)
 		}
 	})
@@ -920,18 +963,24 @@ func TestNewProviderAndErrorsNeverLeakKeys(t *testing.T) {
 
 }
 
-// One isolated permanent release block must not trip the account-wide add pause.
-func TestRealDebridIsolatedBlockedReleaseDoesNotPauseAdds(t *testing.T) {
+// One refusal briefly holds a console add and reports the retry deadline.
+func TestRealDebridBlockedReleasePausesAddsBriefly(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	h1, h3 := hashN(1), hashN(3)
 	remote, rd := newRefusingRD(t, h1)
 	svc := refusalService(t, rd, nil, true, &now)
 	rd.pace.configureRDAdds(time.Millisecond, nil)
+	clock := newRDTestClock(rd.pace)
 	blocked := core.Release{ID: h1, Name: "Movie.2024.1080p", Protocol: core.ProtocolTorrent, InfoHash: h1}
 	if _, err := svc.Acquire(t.Context(), blocked); !errors.Is(err, core.ErrNotCached) {
 		t.Fatalf("blocked release: %v", err)
 	}
 	good := core.Release{ID: h3, Name: "Movie.2024.1080p", Protocol: core.ProtocolTorrent, InfoHash: h3}
+	waitEnds := clock.now().Add(2 * time.Minute)
+	if _, err := svc.Acquire(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), good); !errors.Is(err, core.ErrDebridThrottled) || errors.Is(err, core.ErrNotCached) || !core.SourceRetryAt(err).Equal(waitEnds) {
+		t.Fatalf("next release during the wait: %v, want the account waiting until %v", err, waitEnds)
+	}
+	// The same release can play without advancing the clock.
 	if _, err := svc.Acquire(t.Context(), good); err != nil {
 		t.Fatalf("next release was prevented from playing: %v", err)
 	}
@@ -1149,17 +1198,26 @@ func TestDebridLinkUncachedIsRemoved(t *testing.T) {
 	if len(f.torrents) != 0 || len(f.deleted) != 0 {
 		t.Fatalf("uncached hash reached the account: %v %v", f.torrents, f.deleted)
 	}
-	// After the cold verdict expires, an accepted but incomplete torrent is removed.
+	// After the cold verdict expires, an accepted but incomplete torrent is
+	// kept: Debrid-Link's answer cannot prove the add made it (removal rule).
 	now = now.Add(answerHoldTTL + time.Second)
 	f.cached, f.stalls = true, true
-	if _, err := p.Acquire(ctx, acquireReq(true)); !errors.Is(err, core.ErrNotCached) {
+	req, settle := withClaims(t, acquireReq(true), config.DebridDebridLink)
+	acq, err := p.Acquire(ctx, req)
+	settle(acq, err)
+	if !errors.Is(err, core.ErrNotCached) {
 		t.Fatalf("stalled torrent: %v", err)
 	}
-	if len(f.deleted) != 1 || f.deleted[0] != "T9" {
-		t.Fatalf("not-ready torrent not removed: %v", f.deleted)
+	if len(f.deleted) != 0 {
+		t.Fatalf("not-ready torrent removed without proof: %v", f.deleted)
 	}
-	// Not cached-only: the magnet is added and left to download.
-	f.cached, f.stalls, f.deleted = false, false, nil
+	// Not cached-only: the magnet is added and left to download (on a
+	// fresh fake, since the kept torrent above is still on that account).
+	f = &fakeDL{}
+	srv2 := httptest.NewServer(f.handler(t))
+	defer srv2.Close()
+	opts.BaseURL = srv2.URL
+	p = newDebridLink(testKey, opts)
 	if _, err := p.Acquire(ctx, acquireReq(false)); !errors.Is(err, core.ErrNotCached) || len(f.deleted) != 0 {
 		t.Fatalf("download mode: %v deleted %v", err, f.deleted)
 	}
@@ -1428,17 +1486,21 @@ func TestOffcloudUncachedIsRemoved(t *testing.T) {
 	if _, err := p.Acquire(ctx, acquireReq(true)); !errors.Is(err, core.ErrNotCached) || f.created != 0 {
 		t.Fatalf("cached-only: %v created %d", err, f.created)
 	}
-	// Reported cached, but the cloud download does not finish in time: removed.
+	// Reported cached, but the cloud download does not finish in time: kept,
+	// since Offcloud's answer cannot prove the add made it (removal rule).
 	f.cached, f.state = true, "downloading"
-	if _, err := p.Acquire(ctx, acquireReq(true)); !errors.Is(err, core.ErrNotCached) {
+	req, settle := withClaims(t, acquireReq(true), config.DebridOffcloud)
+	acq, err := p.Acquire(ctx, req)
+	settle(acq, err)
+	if !errors.Is(err, core.ErrNotCached) {
 		t.Fatalf("stalled download: %v", err)
 	}
-	if f.created != 1 || len(f.removed) != 1 || f.removed[0] != "R1" {
-		t.Fatalf("not-ready download not removed: created %d removed %v", f.created, f.removed)
+	if f.created != 1 || len(f.removed) != 0 {
+		t.Fatalf("not-ready download: created %d removed %v", f.created, f.removed)
 	}
-	// A failed cloud download is removed even when found by the poll.
+	// A failed cloud download is kept too.
 	f.state, f.removed = "error", nil
-	if _, err := p.Acquire(ctx, acquireReq(true)); !errors.Is(err, core.ErrNotCached) || len(f.removed) != 1 {
+	if _, err := p.Acquire(ctx, acquireReq(true)); !errors.Is(err, core.ErrNotCached) || len(f.removed) != 0 {
 		t.Fatalf("failed download: %v removed %v", err, f.removed)
 	}
 	// Not cached-only: added without a cache check and left to download.

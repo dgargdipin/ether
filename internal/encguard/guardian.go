@@ -15,10 +15,12 @@
 package encguard
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -30,16 +32,26 @@ const (
 	// PriorityEnv=background lowers the encoder below live outputs;
 	// PriorityEnv=preview lowers it further.
 	PriorityEnv = "ETHER_INTERNAL_ENCODER_PRIORITY"
+
+	plainArg = "--ether-internal-without-films"
 )
 
 // waitDelay bounds how long encoder output is forwarded after it exits.
 const waitDelay = 4 * time.Second
 
 func init() {
-	if os.Getenv(Env) != "1" || len(os.Args) < 3 || os.Args[1] != Arg {
+	if os.Getenv(Env) != "1" || len(os.Args) < 3 {
+		forgetFilms()
 		return
 	}
-	os.Exit(run(os.Args[2], os.Args[2:]))
+	switch os.Args[1] {
+	case Arg:
+		status := dropInherited()
+		finish(status, run(os.Args[2], os.Args[2:]))
+	case plainArg:
+		status := dropInherited()
+		finish(status, runPlain(os.Args[2], os.Args[2:]))
+	}
 }
 
 // run starts argv (argv[0] == path) and returns the guardian's exit code.
@@ -67,38 +79,48 @@ func run(path string, argv []string) int {
 	if err := cmd.Start(); err != nil {
 		return 127
 	}
+	flushOutput := sync.OnceFunc(func() { close(ready) })
+	wait := sync.OnceValue(cmd.Wait)
+	var cleanup func()
+	stop := sync.OnceFunc(func() {
+		if cleanup == nil {
+			// Job ownership was never established on Windows.
+			_ = cmd.Process.Kill()
+			return
+		}
+		Stop(cmd.Process)
+		cleanup()
+	})
+	defer func() {
+		flushOutput()
+		stop()
+		_ = wait()
+	}()
+
 	cleanup, err := Own(cmd.Process)
 	if err != nil {
-		close(ready)
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		return 127
 	}
 	pid := uint64(cmd.Process.Pid)
 	handshake := [8]byte{byte(pid >> 56), byte(pid >> 48), byte(pid >> 40), byte(pid >> 32), byte(pid >> 24), byte(pid >> 16), byte(pid >> 8), byte(pid)}
 	if _, err := os.Stdout.Write(handshake[:]); err != nil {
-		close(ready)
-		Stop(cmd.Process)
-		cleanup()
-		_ = cmd.Wait()
 		return 127
 	}
-	close(ready)
+	flushOutput()
 	lost := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, os.Stdin); close(lost) }()
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() { done <- wait() }()
 	var exitErr error
 	select {
 	case exitErr = <-done:
 	case <-lost:
-		Stop(cmd.Process)
-		cleanup()
+		stop()
 		exitErr = <-done
 	}
-	// Clean up descendants even when the encoder exited before them.
-	Stop(cmd.Process)
-	cleanup()
+	if exit, ok := errors.AsType[*exec.ExitError](exitErr); ok && !exit.Exited() {
+		return 128 // ended by a signal, as shells report it
+	}
 	if exitErr != nil {
 		return 1
 	}

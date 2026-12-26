@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/releasename"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/stream"
 )
@@ -100,6 +101,9 @@ func (r *KindResolver) PeekUsenetCheck(pluginID string, q core.SourceQuery) (cor
 		return core.SourceCandidate{}, false
 	}
 	cand := r.stripCandidateAuth(usenetCheckCandidate(q))
+	if releasename.IsExecutable(cand.Title) || releasename.IsExecutableFile(cand.File) {
+		return core.SourceCandidate{}, false
+	}
 	releaseKey := candidateNZBKey(cand)
 	if releaseKey == "" || (cand.FileIndex != nil && *cand.FileIndex < 0) {
 		return core.SourceCandidate{}, false
@@ -135,6 +139,9 @@ func (r *KindResolver) completeCachedUsenetCheck(pluginID string, probe bool, ca
 }
 
 func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string, cand core.SourceCandidate, probe bool, timeoutMS int) (core.UsenetCheckResult, error) {
+	if releasename.IsExecutable(cand.Title) || releasename.IsExecutableFile(cand.File) {
+		return core.UsenetCheckResult{Reason: core.ReasonNotMediaFile}, nil
+	}
 	releaseKey := candidateNZBKey(cand)
 	if releaseKey == "" {
 		return core.UsenetCheckResult{}, fmt.Errorf("kindresolver: usenet_check requires an nzbUrl")
@@ -199,6 +206,10 @@ func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string
 		checkCtx, cancel := context.WithTimeout(workCtx, usenetCheckTimeout)
 		defer cancel()
 		data, err := r.fetchPluginNZB(checkCtx, rel)
+		if errors.Is(err, core.ErrNotMediaFile) {
+			res := core.UsenetCheckResult{Reason: core.ReasonNotMediaFile, CheckedAt: r.now().Unix()}
+			return r.storeUsenetCheck(releaseKey, "", "", res), nil
+		}
 		if err != nil {
 			if hit && probe {
 				cached.ProbeError = usenetProbeError(err)
@@ -531,6 +542,16 @@ func (s *usenetObservedSource) SetPlaybackDuration(d time.Duration) {
 	if ps, ok := s.MediaSource.(core.PlaybackDurationSetter); ok {
 		ps.SetPlaybackDuration(d)
 	}
+}
+
+func (s *usenetObservedSource) SetReadAheadLead(position, n int64) bool {
+	ls, ok := s.MediaSource.(core.ReadAheadLeadSetter)
+	return ok && ls.SetReadAheadLead(position, n)
+}
+
+func (s *usenetObservedSource) DrivingReadAhead(playID string, position, n int64) bool {
+	ls, ok := s.MediaSource.(core.ReadAheadLeadSetter)
+	return ok && ls.DrivingReadAhead(playID, position, n)
 }
 
 func (s *usenetObservedSource) SetDamageHandler(handler func(int64, int64) bool) {

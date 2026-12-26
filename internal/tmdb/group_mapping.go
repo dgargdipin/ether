@@ -66,10 +66,6 @@ func (m *GroupMapping) ByAired(number core.EpisodeNumber) (GroupEpisode, bool) {
 	return groupEpisode(m.byAired[number])
 }
 
-func (m *GroupMapping) ByNumber(number core.EpisodeNumber) (GroupEpisode, bool) {
-	return groupEpisode(m.byNumber[number])
-}
-
 func groupEpisode(ep *GroupEpisode) (GroupEpisode, bool) {
 	if ep == nil {
 		return GroupEpisode{}, false

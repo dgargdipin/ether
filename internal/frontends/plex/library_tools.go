@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"context"
 	"slices"
 	"strings"
 )
@@ -17,10 +18,10 @@ func (sec Section) hiddenFrom(pr *Request) bool {
 
 // browsableSections applies the tool policy to library listings. Direct item
 // lookups and playback reporting keep using the canonical section identities.
-func (s *Server) browsableSections(pr *Request) []Section {
-	sections := s.userSections(pr.User)
+func (s *Server) browsableSections(ctx context.Context, pr *Request) []Section {
+	sections := s.userSectionsCtx(ctx, pr.User)
 	if monitoringOnlyClient(pr) {
-		// userSections returns a private slice.
+		// userSectionsCtx returns a private slice.
 		sections = slices.DeleteFunc(sections, func(sec Section) bool { return sec.GeneratedCatalogue })
 	}
 	return sections

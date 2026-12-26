@@ -9,9 +9,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
+const warmingIndexerSkipReason = "Background warming uses saved releases so it leaves indexer requests for Play."
+
 func (m *Manager) logSearchAdmission(ctx context.Context) {
 	if core.CachedIndexerSearch(ctx) && debuggate.Enabled(ctx, m.log) {
-		m.log.DebugContext(ctx, "background search admitted no live indexer requests", "purpose", usagePurpose(ctx), "reason", "cache-only context")
+		reason := core.IndexerSkipReasonCacheOnly
+		if core.WarmingUsesKnownSources(ctx) {
+			reason = warmingIndexerSkipReason
+		}
+		m.log.DebugContext(ctx, "background search admitted no live indexer requests", "purpose", usagePurpose(ctx), "reason", reason)
 	}
 }
 

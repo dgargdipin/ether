@@ -81,6 +81,40 @@ func (c *Catalog) releasePage(ctx context.Context, q core.BrowseQuery, alias, wh
 }
 
 func (c *Catalog) releasePageKeys(ctx context.Context, q core.BrowseQuery, alias, where string, args, after []any, offset, limit int) ([]core.RatingKey, error) {
+	f := q.Filter
+	// A sparse share may never fill a page. Walking the release index to
+	// exhaustion probes the same live policy for every unrelated movie.
+	// Only take the name-index path when unknown dates cannot be admitted.
+	if store.DialectOf(c.db) == store.Postgres && alias == "t" && f.Type == core.TypeMovie &&
+		q.Desc && len(q.SecondarySorts) == 0 && len(after) == 0 && q.AfterKey == 0 &&
+		len(f.IncludeCollectionNames) > 0 && !f.SearchVisibility && !ownedLibrarySource(f) &&
+		len(f.CatalogueSources) == 0 && !f.LocalOnly && !f.LocalFileAdded &&
+		(c.playbackPins.Load() == nil || len(c.pinSnapshot(ctx).keys) == 0) {
+		cte, bind := c.postgresReleasedMovieKeys(f.IncludeCollectionNames)
+		// Keep the original predicate, including the viewer's live restrictions.
+		query := cte + `
+			SELECT hit.key FROM recent_labelled candidate
+			CROSS JOIN LATERAL (
+				SELECT t.key, t.released_ts FROM catalog_titles t
+				WHERE t.key=candidate.key AND ` + where + ` OFFSET 0
+			) hit
+			ORDER BY (hit.released_ts=0), hit.released_ts DESC, hit.key ASC LIMIT ? OFFSET ?`
+		bind = append(bind, args...)
+		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), query, append(bind, limit, offset)...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var keys []core.RatingKey
+		for rows.Next() {
+			var key int64
+			if err := rows.Scan(&key); err != nil {
+				return nil, err
+			}
+			keys = append(keys, core.RatingKey(key))
+		}
+		return keys, rows.Err()
+	}
 	specs := append([]core.SortSpec{{Sort: core.SortReleased, Desc: q.Desc}}, q.SecondarySorts...)
 	types := []core.MediaType{q.Filter.Type}
 	if q.Filter.Type == "" {

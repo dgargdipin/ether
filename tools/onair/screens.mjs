@@ -1,5 +1,4 @@
-// Host playwright-cli capture of the real console. The before images remain in
-// thread-storage/v035/screens/w1-looks and w2-channel, as supplied by the owner.
+// Host playwright-cli capture of the real console.
 import { execFileSync } from 'node:child_process';
 import {mkdirSync,writeFileSync} from 'node:fs';
 const out=process.argv[2];if(!out)throw new Error('Pass screenshot directory');mkdirSync(out,{recursive:true});

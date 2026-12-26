@@ -43,6 +43,13 @@ func neutralBindingName(id string, generation int64) string {
 	return fmt.Sprintf("clusterplayback/neutral/%s/%d", id, generation)
 }
 func (r *Runtime) NeutralSessionCurrent(ctx context.Context, id string) bool {
+	if r.hasActiveLocalFallback(id) {
+		if r.o.DB == nil {
+			return true
+		}
+		var stopped int
+		return r.o.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusterplayback_neutral_stops WHERE session=?`, id).Scan(&stopped) == nil && stopped == 0
+	}
 	if !r.clockReady() || !r.ownsCoordination(ctx, id) {
 		return false
 	}
@@ -50,6 +57,11 @@ func (r *Runtime) NeutralSessionCurrent(ctx context.Context, id string) bool {
 	return r.o.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusterplayback_neutral_stops WHERE session=?`, id).Scan(&stopped) == nil && stopped == 0
 }
 func (r *Runtime) SaveNeutralBinding(ctx context.Context, id, protocol string, viewer int64, device string, raw []byte) error {
+	if r.hasActiveLocalFallback(id) {
+		// Local fallback executions are pinned to this full-server node and cannot
+		// be taken over remotely; skip remote neutral-binding refresh.
+		return nil
+	}
 	if !r.clockReady() || r.o.ProtocolSealer == nil || len(raw) == 0 || len(raw) > maxAdmissionBytes || !r.policy(core.Protocol(protocol)).DistributedBindings || viewer <= 0 || device == "" || len(device) > 256 || !r.ownsCoordination(ctx, id) {
 		return ErrDenied
 	}
@@ -166,6 +178,13 @@ func (r *Runtime) ClaimNeutralBinding(ctx context.Context, id, node string) erro
 }
 
 func (r *Runtime) DeleteNeutralBinding(ctx context.Context, id string) error {
+	if r.isLocalFallbackExecution(id) {
+		if r.o.DB != nil {
+			_, _ = r.o.DB.ExecContext(ctx, `INSERT INTO clusterplayback_neutral_stops(session) VALUES(?) ON CONFLICT(session) DO NOTHING`, id)
+			_, _ = r.o.DB.ExecContext(ctx, `DELETE FROM clusterplayback_neutral_bindings WHERE session=?`, id)
+		}
+		return nil
+	}
 	c, err := r.CurrentCoordinator(ctx, id)
 	if err != nil {
 		return err

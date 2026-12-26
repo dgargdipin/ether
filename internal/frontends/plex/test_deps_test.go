@@ -7,16 +7,20 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/sessions"
 )
 
@@ -39,7 +43,7 @@ type testServerDeps struct {
 	Recommender         frontend.Recommender
 	VibeSearch          frontend.VibeSearcher
 	Search              frontend.SearchSources
-	FavoriteShows       func(context.Context, *frontend.User) (map[frontend.RatingKey]bool, error)
+	FavoriteShowsFor    func(context.Context, *frontend.User, []frontend.RatingKey) (map[frontend.RatingKey]bool, error)
 	FilterAvailable     func(context.Context, []frontend.Title) []frontend.Title
 	JudgedOnFacts       func(context.Context) func(frontend.Title) bool
 	PrioritizeAvailable func(context.Context, []frontend.Title) []frontend.Title
@@ -82,7 +86,7 @@ func (d testServerDeps) experienceService() frontend.Experience {
 		Recommender:         d.Recommender,
 		VibeSearch:          d.VibeSearch,
 		SearchSources:       d.Search,
-		FavoriteShows:       d.FavoriteShows,
+		FavoriteShowsFor:    d.FavoriteShowsFor,
 		FilterAvailable:     d.FilterAvailable,
 		JudgedOnFacts:       d.JudgedOnFacts,
 		PrioritizeAvailable: d.PrioritizeAvailable,
@@ -211,6 +215,13 @@ func testDeps(d Deps) Deps {
 	if d.Host.Experience == nil {
 		d.Host.Experience = experience.NewDirectService(experience.ServiceDeps{Now: d.Host.Now})
 	}
+	if d.Host.TitleNames == nil {
+		d.Host.TitleNames = &frontend.TitleNameSearch{
+			Matcher: catalog.TitleNameMatcher,
+			Ranker:  catalog.RankTitleNames,
+			Leader:  catalog.TitleNameLeads,
+		}
+	}
 	return d
 }
 
@@ -246,6 +257,9 @@ func newTestServer(d testServerDeps) *Server {
 	}
 	d.Deps = testDeps(d.Deps)
 	server := NewServer(d.Deps)
+	if d.HomeCache != nil {
+		testHomeCaches.Store(weak.Make(server), d.HomeCache)
+	}
 	if client := d.Host.MetadataHTTP; client != nil {
 		server.setImages(newFixtureArtworkCache(128<<20, client))
 	}
@@ -334,6 +348,10 @@ func (s *Server) testRuntime() *testRuntime {
 	return rt
 }
 
+// testHomeCaches keeps each fixture's home-cache hooks (revision, counters
+// and NoProviderWait) across setters that rebind the experience service.
+var testHomeCaches sync.Map // weak.Pointer[Server] -> *testHomeCache
+
 func (s *Server) currentTestDeps() testServerDeps {
 	if s == nil {
 		return testServerDeps{}
@@ -345,8 +363,13 @@ func (s *Server) currentTestDeps() testServerDeps {
 	if m, sh := s.exp().LibraryTitles(); m != "" || sh != "" {
 		libTitles = func() (string, string) { return m, sh }
 	}
+	var homeCache *testHomeCache
+	if v, ok := testHomeCaches.Load(weak.Make(s)); ok {
+		homeCache = v.(*testHomeCache)
+	}
 	return testServerDeps{
 		Deps:                deps,
+		HomeCache:           homeCache,
 		Catalog:             s.catalog(),
 		Collections:         s.collections(),
 		State:               s.state(),
@@ -354,7 +377,7 @@ func (s *Server) currentTestDeps() testServerDeps {
 		Recommender:         s.recommender(),
 		VibeSearch:          s.vibeSearch(),
 		Search:              s.searchSources(),
-		FavoriteShows:       s.favoriteShows(),
+		FavoriteShowsFor:    s.favoriteShowsFor(),
 		FilterAvailable:     s.filterAvailable(),
 		JudgedOnFacts:       s.judgedOnFacts(),
 		PrioritizeAvailable: s.prioritizeAvailable(),
@@ -579,12 +602,67 @@ func (s *Server) testAuth() *fakeAuth {
 
 func setDepsPolicy[T any](d *T, p frontend.ViewerPolicy) {
 	if h := hostOf(d); h != nil {
-		h.ViewerPolicy = p
+		h.ViewerPolicy = wrapTestListingPolicy(p)
 	}
 }
 
 func (s *Server) setTestPolicy(p frontend.ViewerPolicy) {
-	s.mutateHost(func(h *frontend.Host) { h.ViewerPolicy = p })
+	s.mutateHost(func(h *frontend.Host) {
+		h.ViewerPolicy = wrapTestListingPolicy(p)
+	})
+}
+
+type testListingDefaults struct{}
+
+func (testListingDefaults) BrowseBlocks(*frontend.User) ([]string, []string) { return nil, nil }
+func (testListingDefaults) BrowseShareFilter(*frontend.User, frontend.MediaType) frontend.Filter {
+	return frontend.Filter{}
+}
+func (testListingDefaults) BrowseExcludedKeys(context.Context, *frontend.User) ([]frontend.RatingKey, error) {
+	return nil, nil
+}
+
+type testSafetyListingPolicy struct{ *safety.Service }
+
+func (testSafetyListingPolicy) BrowseExcludedKeys(context.Context, *frontend.User) ([]frontend.RatingKey, error) {
+	return nil, nil
+}
+
+type testListingPolicy struct {
+	frontend.ViewerPolicy
+	testListingDefaults
+}
+
+var (
+	_ frontend.ListingPolicy = collectionGridPolicy{}
+	_ frontend.ListingPolicy = keywordPolicy{}
+	_ frontend.ListingPolicy = sharePolicy{}
+	_ frontend.ListingPolicy = (*forwardedPolicy)(nil)
+	_ frontend.ListingPolicy = (*attemptTestPolicy)(nil)
+	_ frontend.ListingPolicy = blockAllKeyword("")
+	_ frontend.ListingPolicy = unknownPolicy{}
+	_ frontend.ListingPolicy = testReleaseChoicePolicy{}
+	_ frontend.ListingPolicy = denyTitlePolicy{}
+	_ frontend.ListingPolicy = discoveryHiddenPolicy{}
+	_ frontend.ListingPolicy = viewerVideoOffPolicy{}
+	_ frontend.ListingPolicy = testSafetyListingPolicy{}
+	_ frontend.ListingPolicy = testListingPolicy{}
+)
+
+func wrapTestListingPolicy(p frontend.ViewerPolicy) frontend.ViewerPolicy {
+	if p == nil {
+		return nil
+	}
+	if _, ok := p.(frontend.ListingPolicy); ok {
+		return p
+	}
+	if svc, ok := p.(*safety.Service); ok {
+		if svc == nil {
+			return nil
+		}
+		return testSafetyListingPolicy{Service: svc}
+	}
+	return testListingPolicy{ViewerPolicy: p}
 }
 
 func setDepsHTTPClient[T any](d *T, c *http.Client) {

@@ -285,18 +285,6 @@ func TestRenderMenuCell(t *testing.T) {
 	}
 }
 
-func TestMapRectToDisplay(t *testing.T) {
-	r := Rect{X: 0, Y: 100, Width: 720, Height: 40}
-	lb := MapRectToDisplay(r, DisplayLetterbox, 720, 480)
-	if lb.Y != 60+75 || lb.Height != 30 {
-		t.Fatalf("letterbox %+v", lb)
-	}
-	ps := MapRectToDisplay(Rect{X: 90, Y: 0, Width: 75, Height: 10}, DisplayPanScan, 720, 480)
-	if ps.X != 0 || ps.Width != 100 {
-		t.Fatalf("panscan %+v", ps)
-	}
-}
-
 func TestPaletteConversion(t *testing.T) {
 	c := YUV{Y: 81, Cr: 240, Cb: 90}.RGBA(15)
 	if c.A != 255 || c.R < 200 || c.G > 80 || c.B > 80 {

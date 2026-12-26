@@ -1,5 +1,5 @@
 import { PluginFailureDetails } from "../../components/PluginFailure";
-import { LibrarySourceIcon, sourceLabel } from "./CatalogueSources";
+import { LibrarySourceIcon } from "./CatalogueSources";
 import {
   Badge,
   Button,
@@ -47,8 +47,6 @@ import {
 } from "./api";
 import { LibraryMetadataSource } from "./LibraryMetadataSource";
 import { LibraryCacheCard } from "./LibraryCache";
-import { TitlesComeFrom } from "./TitlesComeFrom";
-import { NarrowingEditor } from "./NarrowingEditor";
 import {
   DeleteGuardChoice,
   formatCatalogueHierarchy,
@@ -146,7 +144,7 @@ function previewPresent(resolved: ResolvedPresentations, switches: AppSwitchPatc
 }
 
 function libraryKindValue(lib: Library): string {
-  if (lib.source === "local-folders") return t("Local folders");
+  if (lib.mediaType === "home-video") return t("Home videos");
   if (lib.pluginId && lib.kindKey) {
     const kind = lib.kind?.label?.trim() || lib.kindKey || lib.name;
     const plugin = lib.pluginName?.trim() || lib.pluginId?.trim() || "";
@@ -154,6 +152,7 @@ function libraryKindValue(lib: Library): string {
       ? t("{kind} from {plugin}", { kind, plugin })
       : kind;
   }
+  if (!lib.mediaType) return t("Movies & TV shows");
   return lib.mediaType === "show" ? t("TV shows") : t("Movies");
 }
 
@@ -205,7 +204,7 @@ function CardShapeRow({
       title={t("Card shape")}
 
       control={
-        <div className="w-56">
+        <div className="w-full sm:w-56">
           <SearchSelect
             value={current}
             onChange={(next) => onChange(next as "" | LibraryCardShape)}
@@ -233,7 +232,7 @@ function PresentationsEditor({
   setupBlocked: boolean;
   onChange: (value: AppSwitchPatch) => void;
 }) {
-  const adapterOnly = Boolean(switches.adapterOnly);
+  const adapterOnly = Boolean(resolved.metadataOnly || switches.adapterOnly);
   const byApp = new Map<PresentationAppKey, ResolvedAppPresentation>(
     resolved.apps.map((a) => [a.app, a]),
   );
@@ -254,9 +253,11 @@ function PresentationsEditor({
       description={
         setupBlocked
           ? t("This library stays hidden in apps until you finish plugin setup.")
-          : adapterOnly
-            ? t("This library is served only through the plugin’s own app.")
-            : undefined
+          : resolved.metadataOnly
+            ? t("This library contains metadata only.")
+            : adapterOnly
+              ? t("This library is served only through the plugin’s own app.")
+              : undefined
       }
     >
       {setupBlocked && library.pluginId ? (
@@ -301,7 +302,7 @@ function PresentationsEditor({
             />
           );
         })}
-      {library.source === "plugin" ? (
+      {library.source === "plugin" && !resolved.metadataOnly ? (
         <SettingsRow
           setting="library-own-app-only"
           title={t("Only in its own app")}
@@ -402,7 +403,10 @@ function LibraryReleasesSection({ library }: { library: Library }) {
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
         <h2 className="text-sm font-semibold text-fg">{t("Releases")}</h2>
         <div className="flex flex-wrap items-center gap-3">
-          <Link to="/releases/rules" className="text-xs font-medium text-primary hover:underline">
+          <Link
+            to="/releases/rules"
+            className="text-xs font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
+          >
             {t("All rules")}
           </Link>
           {!chosenByPlugin ? (
@@ -425,7 +429,7 @@ function LibraryReleasesSection({ library }: { library: Library }) {
           {library.pluginId ? (
             <Link
               to={`/plugins/installed?plugin=${encodeURIComponent(library.pluginId)}`}
-              className="font-medium text-primary hover:underline"
+              className="font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
             >
               {t("Open plugin")}
             </Link>
@@ -584,13 +588,6 @@ export function LibrarySettings({
 }) {
   const navigate = useNavigate();
   const { health } = useApp();
-  const collectionSources = useAsync(
-    (signal) =>
-      library.source === "collection"
-        ? librariesApi.listCollectionSources(signal)
-        : Promise.resolve([]),
-    [library.source],
-  );
   const pluginCatalogue =
     library.source === "plugin" && Boolean(library.kind?.library.catalogueField);
   const registry = useAsync(
@@ -624,8 +621,6 @@ export function LibrarySettings({
       hidden: library.hidden,
       cardShape: storedCardShape,
       presentApps: initialAppSwitches(library),
-      sources: library.sources ?? [],
-      collectionId: library.collectionId,
       metadataSource: library.metadataSource ?? "",
       cacheMaxBytes: cache.data?.maxBytes ?? 0,
       cacheTTL: cache.data?.ttlSeconds ?? 0,
@@ -635,13 +630,17 @@ export function LibrarySettings({
   const { draft, setDraft, dirty, reset } = useDraft(stored);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [editing, setEditing] = useState(false);
   if (library.source === "plugin" && cache.loading && !cache.data) return <LoadingRows />;
   if (!draft) return <LoadingRows />;
   const adapterOnly = Boolean(draft.presentApps.adapterOnly);
   const attachedSources =
-    registry.data?.filter((source) => draft.sources.includes(source.id)) ?? [];
-  const sourceNames = attachedSources.map(sourceLabel);
+    registry.data?.filter((source) => library.sources?.includes(source.id)) ?? [];
+  const hasFolderSources = (library.sources ?? []).some((id) => id.startsWith("folder:"));
+  const folderOnly =
+    (hasFolderSources ||
+      (library.source === "catalogue" &&
+        (!library.mediaType || library.mediaType === "home-video"))) &&
+    !(library.sources ?? []).some((id) => !id.startsWith("folder:") && !id.startsWith("local:"));
   const hierarchy = formatCatalogueHierarchy(library);
   const loadInProgress = attachedSources.some(
     ({ group, health }) => group !== "arr" && health === "loading",
@@ -661,19 +660,23 @@ export function LibrarySettings({
       : library.source === "plugin"
         ? catalogueHealth
         : health.find((item) => item.id === "catalog")?.level;
-  const summaryBadge =
-    library.source === "local-folders"
-      ? localFolderStatus
-      : summaryHealth && summaryHealth !== "unknown"
-        ? { level: summaryHealth, label: guard ? t("Needs review") : undefined }
-        : undefined;
-  const summaryBusy =
-    library.source !== "local-folders" && (library.sync?.running || loadInProgress);
+  const summaryBadge = folderOnly
+    ? localFolderStatus
+    : summaryHealth && summaryHealth !== "unknown"
+      ? { level: summaryHealth, label: guard ? t("Needs review") : undefined }
+      : undefined;
+  const summaryBusy = !folderOnly && (library.sync?.running || loadInProgress);
   const save = async () => {
     setSaving(true);
     setError(null);
     try {
-      const body: Record<string, unknown> = {
+      const body: {
+        name: string;
+        hidden: boolean;
+        cardShape?: string;
+        presentApps?: AppSwitchPatch;
+        metadataSource?: string;
+      } = {
         name: draft.name.trim(),
         hidden: draft.hidden,
       };
@@ -700,9 +703,6 @@ export function LibrarySettings({
         }
         body.presentApps = patch;
       }
-      if (JSON.stringify(draft.sources) !== JSON.stringify(stored.sources))
-        body.sources = draft.sources;
-      if (draft.collectionId !== stored.collectionId) body.collectionId = draft.collectionId;
       if (draft.metadataSource !== stored.metadataSource)
         body.metadataSource = draft.metadataSource;
       await librariesApi.patch(library.id, body);
@@ -733,45 +733,21 @@ export function LibrarySettings({
     <>
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_300px]">
         <div className="min-w-0 space-y-6">
-          {library.source !== "local-folders" ? (
-            <TitlesComeFrom
-              library={library}
-              sources={draft.sources}
-              onChange={(sources) => setDraft({ ...draft, sources })}
-            >
-              {library.source === "collection" ? (
-                <SettingsRow
-                  setting="library-collection-source"
-                  title={t("Collection")}
-                  description={
-                    collectionSources.data?.find((c) => c.id === draft.collectionId)?.name ??
-                    t("Collection")
-                  }
-                  control={
-                    <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
-                      {t("Change")}
-                    </Button>
-                  }
-                />
-              ) : null}
-              {library.source !== "plugin" ? (
-                <SettingsRow
-                  setting="library-details-from"
-                  title={t("Details from")}
-
-                  control={
-                    <LibraryMetadataSource
-                      mediaType={library.mediaType}
-                      value={draft.metadataSource}
-                      onChange={(metadataSource) => setDraft({ ...draft, metadataSource })}
-                      disabled={saving}
-                    />
-                  }
-                />
-              ) : null}
-            </TitlesComeFrom>
-          ) : null}
           <SettingsSection title={t("Basics")}>
+            {library.source !== "plugin" && library.mediaType !== "home-video" ? (
+              <SettingsRow
+                setting="library-details-from"
+                title={t("Details from")}
+                control={
+                  <LibraryMetadataSource
+                    mediaType={library.mediaType}
+                    value={draft.metadataSource}
+                    onChange={(metadataSource) => setDraft({ ...draft, metadataSource })}
+                    disabled={saving}
+                  />
+                }
+              />
+            ) : null}
             <SettingsRow
               setting="library-name"
               title={t("Name")}
@@ -823,7 +799,7 @@ export function LibrarySettings({
           ) : null}
           {!resolvedPresentations.adapterOnly &&
           library.hasVideo &&
-          library.source !== "local-folders" ? (
+          library.mediaType !== "home-video" ? (
             <LibraryReleasesSection library={library} />
           ) : null}
           {library.source === "plugin" && library.kind?.sync?.mode !== "push" ? (
@@ -847,8 +823,7 @@ export function LibrarySettings({
           {library.source === "builtin" ||
           library.source === "catalogue" ||
           library.source === "collection" ||
-          library.source === "plugin" ||
-          library.source === "local-folders" ? (
+          library.source === "plugin" ? (
             <SettingsSection title={t("Remove")}>
               <SettingsRow
                 setting="library-delete"
@@ -890,7 +865,7 @@ export function LibrarySettings({
               {hierarchy ?? tn(library.itemCount, "{count} title", "{count} titles")}
             </p>
           ) : null}
-          {library.source === "local-folders" && library.fileCount !== undefined ? (
+          {(hasFolderSources || folderOnly) && library.fileCount !== undefined ? (
             <p className="mt-1 text-xs text-fg-muted">
               {tn(library.fileCount, "{count} file", "{count} files")}
             </p>
@@ -923,12 +898,6 @@ export function LibrarySettings({
               <LevelBadge {...summaryBadge} />
             </div>
           ) : null}
-          <p className="mt-4 text-sm text-fg-muted">
-            {t("Titles from: {sources}", {
-              sources:
-                library.source === "local-folders" ? t("Local folders") : sourceNames.join(", "),
-            })}
-          </p>
           <p className="mt-3 text-sm text-fg-muted">
             {draft.hidden
               ? t("Hidden from apps")
@@ -951,19 +920,6 @@ export function LibrarySettings({
           setError(null);
         }}
       />
-      {editing ? (
-        <NarrowingEditor
-          library={{ ...library, collectionId: draft.collectionId }}
-          onClose={() => setEditing(false)}
-          onChange={(collectionId) => {
-            setDraft({
-              ...draft,
-              ...(collectionId ? { collectionId } : {}),
-            });
-            setEditing(false);
-          }}
-        />
-      ) : null}
     </>
   );
 }

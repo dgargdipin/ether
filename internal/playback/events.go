@@ -9,15 +9,31 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Event contains a playback snapshot; subscribers must not retain live Sources.
 type Event struct {
-	Kind    string
-	Session *core.PlaySession
-	At      time.Time
-	Error   string
+	Kind          string
+	Session       *core.PlaySession
+	At            time.Time
+	Error         string
+	ConsoleReason string
+	queryStats    context.Context
 }
+
+// WithQueryStats carries the event producer's database accounting and origin into an observer.
+func (ev Event) WithQueryStats(ctx context.Context) context.Context {
+	ctx = store.CarryQueryStats(perftrace.WithOrigin(ctx, perftrace.Origin(ev.queryStats)), ev.queryStats)
+	return perftrace.CarryBackgroundWork(ctx, ev.queryStats)
+}
+
+func playbackEventAttribution(ctx context.Context) context.Context {
+	base := perftrace.WithOrigin(context.Background(), perftrace.Origin(ctx))
+	return perftrace.CarryBackgroundWork(store.CarryQueryStats(base, ctx), ctx)
+}
+
 type eventBus struct {
 	mu   sync.RWMutex
 	next int
@@ -38,20 +54,39 @@ func (m *Manager) Subscribe(fn func(Event)) func() {
 	return func() { m.events.mu.Lock(); delete(m.events.subs, id); m.events.mu.Unlock() }
 }
 func (m *Manager) emitEvent(kind string, s *session, err error) {
-	ev := Event{Kind: kind, At: m.now()}
+	m.emitEventContext(context.Background(), kind, s, err)
+}
+
+func (m *Manager) emitEventContext(ctx context.Context, kind string, s *session, err error) {
+	if s != nil && s.decisionPending.Load() {
+		if kind != "error" || s.ident.decisionHead {
+			return
+		}
+		m.publishDecisionPreparation(ctx, s)
+	}
+	if kind == "error" && s != nil && !s.ident.decisionHead {
+		s.decisionLogs.Publish(ctx, s.id)
+	}
+	ev := Event{Kind: kind, At: m.now(), queryStats: playbackEventAttribution(ctx)}
 	if s != nil {
 		ev.Session = s.snapshot(ev.At)
+		ev.Session.PlaybackSource = frontend.PlayingSourceDisplay(ev.Session)
 		ev.Session.Source = nil
 		ev.Session.Resolution = nil
 	}
 	if err != nil {
 		ev.Error = OwnerError(err)
+		ev.ConsoleReason = events.PlaybackConsoleReason(err)
 		if ev.Session != nil {
 			ev.Session.AttemptOutcome = events.ClassifyAttempt("playback", err, s.title, ev.Error)
+			if events.DetailedPlaybackFailure(err) {
+				ev.Session.AttemptOutcome = events.PlaybackStartOutcome("playback", err, s.title, ev.Error, &s.user)
+				ev.Error = ev.Session.AttemptOutcome.Detail
+			}
 		}
 	}
 	if kind == "error" && s != nil && ev.Error != "" {
-		m.recordTimeline(s, TimelineEvent{
+		m.recordTimelineContext(ctx, s, TimelineEvent{
 			At:      ev.At,
 			Kind:    "error",
 			Level:   "error",
@@ -66,13 +101,13 @@ func (m *Manager) emitEvent(kind string, s *session, err error) {
 	case "stop":
 		m.emitSessionStopped(s, ev.Session)
 	case "error":
-		m.emitSessionFailed(s, ev.Session, "playback", err)
+		m.emitSessionFailedContext(ctx, s, ev.Session, "playback", err)
 	}
 	m.publishEvent(ev)
 }
 
 func (m *Manager) noteStreamRefusal(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, started time.Time, err error) {
-	if started.IsZero() || caps.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) {
+	if started.IsZero() || caps.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) || core.PlexDecisionHEAD(ctx) {
 		return
 	}
 	if title == nil {
@@ -80,24 +115,36 @@ func (m *Manager) noteStreamRefusal(ctx context.Context, user *core.User, key co
 			title, _ = lookup.StoredTitle(ctx, key)
 		}
 	}
-	m.ReportPlaybackFailure(ctx, user, key, title, caps, err)
+	m.reportPlaybackFailure(ctx, user, key, title, caps, err, started)
 	m.publishPlaybackAttempt(ctx, user, key, title, caps, started, m.now(), err, "", "refusal")
 }
 
 // ReportPlaybackFailure publishes a terminal failure that has no source session.
 func (m *Manager) ReportPlaybackFailure(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error) {
-	if m.deps.Events == nil || user == nil || !events.ReportablePlaybackFailure(ctx, caps, err) {
+	if core.PlexDecisionHEAD(ctx) {
+		return
+	}
+	if m.deps.Events == nil && events.DetailedPlaybackFailure(err) && events.ReportablePlaybackFailure(ctx, caps, err) {
+		now := m.now()
+		m.notePlaybackAttempt(ctx, user, key, title, caps, now, now, err)
+		return
+	}
+	m.reportPlaybackFailure(ctx, user, key, title, caps, err, time.Time{})
+}
+
+func (m *Manager) reportPlaybackFailure(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, requested time.Time) {
+	if m.deps.Events == nil || (user == nil && !errors.Is(err, core.ErrPlexSignInRejected)) || !events.ReportablePlaybackFailure(ctx, caps, err) {
 		return
 	}
 	if core.ClientConversionDisabled(ctx) {
 		err = frontend.ReportClientConversionRefusal(err, m.videoTranscodingOff())
 	}
-	if title == nil && key != 0 {
+	if user != nil && title == nil && key != 0 {
 		if lookup, ok := m.deps.Catalog.(core.StoredTitleLookup); ok {
 			title, _ = lookup.StoredTitle(ctx, key)
 		}
 	}
-	m.deps.Events.PublishPlaybackAttemptFailure(ctx, "admission", user, key, title, caps, err, OwnerError(err), time.Time{})
+	m.deps.Events.PublishPlaybackAttemptFailure(ctx, "admission", user, key, title, caps, err, OwnerError(err), requested)
 }
 
 // NotePlaybackAttempt records a frontend refusal before a source session exists.
@@ -130,6 +177,10 @@ func (m *Manager) publishPlaybackAttempt(ctx context.Context, user *core.User, k
 		reason = OwnerError(errors.New(reason))
 	}
 	outcome := events.ClassifyAttempt("open", err, title, reason)
+	if events.DetailedPlaybackFailure(err) {
+		outcome = events.PlaybackStartOutcome("open", err, title, reason, user)
+		reason = outcome.Detail
+	}
 	if kind == "refusal" {
 		outcome.Stage = "admission"
 	}
@@ -143,16 +194,16 @@ func (m *Manager) publishPlaybackAttempt(ctx context.Context, user *core.User, k
 		p.TitleName = displayTitle(title)
 	}
 	if trace := core.PlaybackRequestTrace(ctx); trace != "" {
-		m.recordTimelineByID(p.ID, TimelineEvent{
+		m.recordTimelineByID(ctx, p.ID, TimelineEvent{
 			At: started, Kind: "started", Level: "info", Message: "Playback requested", Detail: trace,
 		})
 	}
-	m.publishEvent(Event{Kind: kind, At: ended, Session: p, Error: reason})
+	m.publishEvent(Event{Kind: kind, At: ended, Session: p, Error: reason, ConsoleReason: events.PlaybackConsoleReason(err), queryStats: playbackEventAttribution(ctx)})
 }
 
 func (f *flight) noteAttempt(ctx context.Context, caps core.ClientCaps, play bool, at time.Time) {
 	f.canceledAt = time.Time{}
-	if play && !caps.NoPlaybackTelemetry && !core.IsBackgroundAnalysis(ctx) && !core.IsPlaybackProbe(ctx) && f.attemptAt.IsZero() {
+	if play && !caps.NoPlaybackTelemetry && !core.IsBackgroundAnalysis(ctx) && !core.IsPlaybackProbe(ctx) && !core.PlexDecisionHEAD(ctx) && f.attemptAt.IsZero() {
 		f.attemptAt = at
 		f.attemptTrace = core.PlaybackRequestTrace(ctx)
 	}

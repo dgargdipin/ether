@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -188,6 +189,64 @@ func TestPerUserSettingsAndCachedValidationsFollowOtherNode(t *testing.T) {
 		}
 		return v.calls.Load() > before
 	})
+}
+
+func TestViewerRestrictionsAdvanceFollowerGeneration(t *testing.T) {
+	a, b, _ := busNodes(t, nil)
+	ctx := t.Context()
+	if err := a.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "server-token"); err != nil {
+		t.Fatal(err)
+	}
+	friend := plextv.Friend{PlexID: 101, Username: "viewer", Token: "viewer-token", AllLibs: true}
+	syncFriend := func() error { return a.SyncFriends(ctx, []plextv.Friend{friend}) }
+	if err := syncFriend(); err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := a.Authenticate(ctx, friend.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "follower has viewer", func() bool {
+		v, _ := b.Authenticate(ctx, friend.Token)
+		return v != nil && v.ID == viewer.ID
+	})
+	check := func(name string, update func() error, matches func(*core.User) bool) {
+		t.Helper()
+		before := b.Generation()
+		if err := update(); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, name, func() bool {
+			v, _ := b.User(ctx, viewer.ID)
+			return v != nil && matches(v)
+		})
+		if b.Generation() == before {
+			t.Fatalf("%s changed without advancing the follower's generation", name)
+		}
+	}
+	check("rating ceiling", func() error {
+		return a.SetManagedViewerMaxRating(ctx, viewer.ID, "", "PG-13")
+	}, func(v *core.User) bool { return v.MaxContentRating == "PG-13" })
+	friend.AllLibs, friend.Sections = false, []string{"2"}
+	check("Plex section share", syncFriend,
+		func(v *core.User) bool { return slices.Equal(v.AllowedLibraries, []core.LibraryID{2}) })
+	friend.Restricted = true
+	check("managed Plex profile", syncFriend, func(v *core.User) bool { return v.PlexRestricted })
+	check("Ether library selection", func() error {
+		v, err := a.User(ctx, viewer.ID)
+		if err != nil {
+			return err
+		}
+		v.AllowedLibraries = []core.LibraryID{1}
+		return a.UpdateUser(ctx, *v)
+	}, func(v *core.User) bool { return slices.Equal(v.AllowedLibraries, []core.LibraryID{1}) })
+	before := b.Generation()
+	if err := b.reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b.Generation() != before {
+		t.Fatal("unchanged viewer policy advanced the follower's generation")
+	}
 }
 
 // last_seen_at only moves forward, whichever node flushes last.

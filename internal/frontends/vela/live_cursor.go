@@ -12,6 +12,9 @@ import (
 type liveCursor struct {
 	Scope, Query, Snapshot string
 	Offset                 int
+	GuideStart             string             `json:",omitempty"`
+	GuideChannel           string             `json:",omitempty"`
+	After                  frontend.RatingKey `json:",omitempty"`
 	PersonalAfter          frontend.RatingKey `json:",omitempty"`
 	CollectionRevision     string             `json:",omitempty"`
 	CollectionAfter        frontend.RatingKey `json:",omitempty"`

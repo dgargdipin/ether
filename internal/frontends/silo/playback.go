@@ -72,9 +72,9 @@ type startRequest struct {
 			AudioPassthrough []string        `json:"audio_passthrough_codecs"`
 			HDRDetails       *siloHDRDetails `json:"hdr_details"`
 			Subtitles        struct {
-				ASSStyling      bool `json:"ass_styling"`
-				FontAttachments bool `json:"font_attachments"`
-				SidecarText     bool `json:"sidecar_text"`
+				ASSStyling      bool  `json:"ass_styling"`
+				FontAttachments bool  `json:"font_attachments"`
+				SidecarText     *bool `json:"sidecar_text"`
 				// NativeEmbedded lists the container/codec pairs the player
 				// demuxes and renders itself from the original file.
 				NativeEmbedded []struct {
@@ -247,7 +247,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err == nil {
-				err = fmt.Errorf("offer %q item %d version %q detail %q", b.FileID, offer.Target.Item, offer.Target.VersionHandle, offer.Target.DetailSource)
+				err = fmt.Errorf("offer for item %d has an invalid selector", offer.Target.Item)
 			}
 			i.versionUnavailable(w, err, "resolve source offer")
 			return
@@ -285,6 +285,13 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request", 400)
 		return
 	}
+	audioOrdinal, audioLanguage := b.Audio, ""
+	if b.Audio != nil && offer.Target.EstimatedAudio != "" {
+		// The client chose from the languages listed before the probe. That
+		// position says nothing about the file's tracks, even if the probe
+		// has finished since.
+		audioOrdinal, audioLanguage = nil, offer.Target.AudioLanguageAt(*b.Audio)
+	}
 	pos := time.Duration(b.Position * float64(time.Second))
 	if liveFile {
 		// The live edge is the only start. A file position would seek a tuner.
@@ -294,7 +301,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		b.Position = float64(pos) / float64(time.Second)
 	}
 	// The playback start is the viewer pressing Play.
-	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Item: key, Channel: channel, Version: versionHandle, ListedRelease: offer.Target.ListedRelease, DetailSource: offer.Target.DetailSource, ExpectedSourceETag: offer.Target.ETag, Caps: cap.Client, Intent: frontend.PlayIntent{ExactVersion: versionHandle != "", AllowVersionFallback: true, KeepVersion: b.AllowAlternates != nil && !*b.AllowAlternates, Options: options, AllowTranscoding: &hls, AudioOrdinal: b.Audio, SubtitleOrdinal: b.Subtitle, Position: pos, PlaybackID: b.Attempt, ClientSessionID: b.InstallationID, DeclaredCaps: channel == "" && len(videoCodecs) > 0, ViewerPlay: true}})
+	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Item: key, Channel: channel, Version: versionHandle, ListedRelease: offer.Target.ListedRelease, DetailSource: offer.Target.DetailSource, ExpectedSourceETag: offer.Target.ETag, Caps: cap.Client, Intent: frontend.PlayIntent{ExactVersion: versionHandle != "", AllowVersionFallback: true, KeepVersion: b.AllowAlternates != nil && !*b.AllowAlternates, Options: options, AllowTranscoding: &hls, AudioOrdinal: audioOrdinal, AudioLanguage: audioLanguage, SubtitleOrdinal: b.Subtitle, Position: pos, PlaybackID: b.Attempt, ClientSessionID: b.InstallationID, DeclaredCaps: channel == "" && len(videoCodecs) > 0, ViewerPlay: true}})
 	if err != nil {
 		i.traceStartFailure("plan", err, "file_id", b.FileID, "version_handle", versionHandle, "direct", direct, "hls", hls)
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
@@ -337,13 +344,18 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 						ID: plan.ReleaseID, Release: frontend.Release{ID: plan.ReleaseID}, Info: plan.Media,
 					})
 				}
-				if issued, ierr := i.host.SourceOffers.Issue(ctx, scope, frontend.SourceOfferTarget{Item: key, VersionHandle: handle}); ierr == nil && issued.ID != "" {
+				offerCtx := ctx
+				if r.Header.Get("X-Silo-Source-Offers") != "token-v1" {
+					offerCtx = frontend.WithLegacySourceOffers(offerCtx)
+				}
+				if issued, ierr := i.host.SourceOffers.Issue(offerCtx, scope, frontend.SourceOfferTarget{Item: key, VersionHandle: handle}); ierr == nil && issued.ID != "" {
 					effectiveFileID = issued.ID
 				}
 			}
 		}
 	}
 	session, err := i.host.Sessions.Open(ctx, frontend.OpenRequest{Protocol: "silo", PlanID: plan.ID, Viewer: v, Device: d})
+	openedAt := time.Now()
 	if err != nil {
 		i.traceStartFailure("open", err, "file_id", b.FileID, "release", plan.ReleaseID, "estimated", plan.Media.Estimated)
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
@@ -395,7 +407,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	if !liveFile {
 		// The preferred subtitle lookup runs beside the stream start;
 		// AddStartupSubtitle below claims it once the stream is up.
-		frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan, requested)
+		frontend.BeginStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan, requested, openedAt)
 	}
 
 	format := frontend.StreamDirect
@@ -423,7 +435,15 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !liveFile {
-		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan)
+		ctx := frontend.WithStartupTrackDeadline(r.Context(), requested, openedAt)
+		delivery := "original_http"
+		if format == frontend.StreamHLS {
+			delivery = "hls"
+		}
+		if sidecarText := b.Context.Deliveries[delivery].Subtitles.SidecarText; sidecarText != nil && !*sidecarText {
+			ctx = frontend.WithStartupSubtitleSelection(ctx, false)
+		}
+		frontend.AddStartupSubtitle(ctx, i.host.Sessions, access, session.ID, &plan)
 		subtitle := plan.SubtitleStream()
 		plan.Decision = i.streamDecision(r, access, session.ID, plan.Decision)
 		plan.SelectedSubtitle = &subtitle
@@ -665,11 +685,8 @@ func (i *instance) resolveLiveFile(r *http.Request, v *frontend.Viewer, fileID s
 	if _, err := ids.ParseGUID(ids.Channel, fileID); err == nil {
 		channelGUID = fileID
 	} else if isLiveChannelFileID(fileID) {
-		if chID, guid := i.resolveLiveChannelFileID(r.Context(), v, fileID); chID != "" {
-			return chID, true, nil
-		} else if guid != "" {
-			channelGUID = guid
-		} else {
+		channelGUID = i.resolveLiveChannelFileID(r.Context(), fileID)
+		if channelGUID == "" {
 			return "", false, frontend.ErrNotFound
 		}
 	} else {
@@ -688,19 +705,28 @@ func (i *instance) resolveLiveFile(r *http.Request, v *frontend.Viewer, fileID s
 	return ch.ID, true, nil
 }
 
-func (i *instance) resolveLiveChannelFileID(ctx context.Context, _ *frontend.Viewer, fileID string) (string, string) {
-	n, err := ids.ParseDecimal(fileID)
-	if err != nil || !isLiveChannelFileID(fileID) {
-		return "", ""
+func (i *instance) resolveLiveChannelFileID(ctx context.Context, fileID string) string {
+	if !isLiveChannelFileID(fileID) {
+		return ""
 	}
-	guid, err := i.host.IDs.Resolve(ctx, "silo", "live-channel", int32(n-liveChannelFileBit))
+	n, _ := ids.ParseDecimal(fileID)
+	guid, err := i.host.IDs.Resolve(ctx, "silo", "live-channel", int32(n-compactSplit))
+	if err == nil {
+		if _, err := ids.ParseGUID(ids.Channel, guid); err == nil {
+			return guid
+		}
+		return ""
+	}
+	if n <= derivedStart || !errors.Is(err, frontend.ErrNotFound) {
+		return ""
+	}
+	channelID, err := i.host.IDs.Resolve(ctx, "xtream", "channel", int32(n-derivedStart))
 	if err != nil {
-		return "", ""
+		return ""
 	}
-	if _, err = ids.ParseGUID(ids.Channel, guid); err != nil {
-		return "", ""
-	}
-	return "", guid
+	guid, _ = ids.StringGUID(ids.Channel, channelID)
+	// The caller still checks the selected channel against this viewer.
+	return guid
 }
 
 func siloMediaURL(sessionID string, format frontend.StreamFormat) string {
@@ -2091,7 +2117,8 @@ func (i *instance) siloTracks(in siloTrackInputs) (selected, subtitle map[string
 			continue
 		}
 		trackID := "file:" + in.start.FileID + ":subtitle:" + strconv.Itoa(ordinal)
-		entry := map[string]any{"track_id": trackID, "combined_index": ordinal, "source": "embedded", "codec": track.Codec, "language": track.Language, "label": track.Title, "forced": track.Forced, "default": track.Default, "hearing_impaired": false, "delivery": "burn_in_only"}
+		hearingImpaired := track.HearingImpaired != nil && *track.HearingImpaired
+		entry := map[string]any{"track_id": trackID, "combined_index": ordinal, "source": "embedded", "codec": track.Codec, "language": track.Language, "label": track.Title, "forced": track.Forced, "default": track.Default, "hearing_impaired": hearingImpaired, "delivery": "burn_in_only"}
 		if track.External {
 			entry["source"] = "external"
 		} else {

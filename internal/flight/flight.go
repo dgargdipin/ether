@@ -7,13 +7,29 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // ErrCapacity means a new key was refused before its function started.
 var ErrCapacity = errors.New("flight: capacity reached")
 
-// Group runs at most one call per key at a time. The zero Group is ready.
+// Group runs at most one call per key per lane. The zero Group is ready.
 type Group[K comparable, V any] struct {
+	laneGroup[K, V]
+	keep laneGroup[K, V]
+}
+
+// Each lane owns its lock and capacity. Has only checks the ordinary
+// lane so Keep cannot suppress a foreground call.
+func (g *Group[K, V]) lane(ctx context.Context) *laneGroup[K, V] {
+	if core.KeepWork(ctx) {
+		return &g.keep
+	}
+	return &g.laneGroup
+}
+
+type laneGroup[K comparable, V any] struct {
 	mu    sync.Mutex
 	calls map[K]*call[V]
 }
@@ -38,7 +54,8 @@ func (g *Group[K, V]) Do(ctx context.Context, key K, fn func(context.Context) (V
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
-		c, leader := g.join(key)
+		lane := g.lane(ctx)
+		c, leader := lane.joinLimit(key, 0)
 		if leader {
 			func() {
 				defer func() {
@@ -46,7 +63,7 @@ func (g *Group[K, V]) Do(ctx context.Context, key K, fn func(context.Context) (V
 						c.err = fmt.Errorf("flight: panic: %v", r)
 						c.abandoned = false
 					}
-					g.finish(key, c)
+					lane.finish(key, c)
 				}()
 				c.val, c.err = fn(ctx)
 				c.abandoned = c.err != nil && ctx.Err() != nil
@@ -75,7 +92,7 @@ func (g *Group[K, V]) DoDetached(ctx context.Context, key K, fn func(context.Con
 }
 
 // DoDetachedLimit is DoDetached with atomic admission of new keys. A positive
-// max bounds the total keys in flight; zero or negative means unlimited.
+// max bounds the keys in flight in the calling lane; zero or negative means unlimited.
 // Existing-key waiters always join, even at capacity. Refused calls return
 // ErrCapacity without running fn. Cancellation of a caller does not release
 // capacity: the detached function owns its slot until it completes.
@@ -85,7 +102,8 @@ func (g *Group[K, V]) DoDetachedLimit(ctx context.Context, key K, max int, fn fu
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	c, leader := g.joinLimit(key, max)
+	lane := g.lane(ctx)
+	c, leader := lane.joinLimit(key, max)
 	if c == nil {
 		return zero, ErrCapacity
 	}
@@ -96,7 +114,7 @@ func (g *Group[K, V]) DoDetachedLimit(ctx context.Context, key K, max int, fn fu
 				if r := recover(); r != nil {
 					c.err = fmt.Errorf("flight: panic: %v", r)
 				}
-				g.finish(key, c)
+				lane.finish(key, c)
 			}()
 			c.val, c.err = fn(fctx)
 		}()
@@ -117,18 +135,18 @@ func (g *Group[K, V]) Has(key K) bool {
 	return ok
 }
 
-// Len reports how many keys have a call in flight.
+// Len reports the total number of in-flight calls across both lanes.
 func (g *Group[K, V]) Len() int {
+	return g.laneGroup.count() + g.keep.count()
+}
+
+func (g *laneGroup[K, V]) count() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return len(g.calls)
 }
 
-func (g *Group[K, V]) join(key K) (*call[V], bool) {
-	return g.joinLimit(key, 0)
-}
-
-func (g *Group[K, V]) joinLimit(key K, max int) (*call[V], bool) {
+func (g *laneGroup[K, V]) joinLimit(key K, max int) (*call[V], bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if c, ok := g.calls[key]; ok {
@@ -147,7 +165,7 @@ func (g *Group[K, V]) joinLimit(key K, max int) (*call[V], bool) {
 
 // finish publishes c. Results are written before done closes, and waiters
 // read them only after, so they need no lock.
-func (g *Group[K, V]) finish(key K, c *call[V]) {
+func (g *laneGroup[K, V]) finish(key K, c *call[V]) {
 	g.mu.Lock()
 	if g.calls[key] == c {
 		delete(g.calls, key)

@@ -90,6 +90,9 @@ func (n *NZB) SubsetMeta(keep func(*File) bool, extra map[string]string) (data [
 	}
 	for i, f := range files {
 		b.WriteString(`<file poster="` + escAttr(f.Poster) + `" subject="` + escAttr(subjects[i]) + `"`)
+		if f.RepairOnly {
+			b.WriteString(` ether-repair-only="1"`)
+		}
 		if !f.Date.IsZero() {
 			b.WriteString(` date="` + strconv.FormatInt(f.Date.Unix(), 10) + `"`)
 		}

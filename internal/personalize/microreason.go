@@ -27,7 +27,7 @@ const matchConfidence = 0.25
 
 // MicroReason implements core.MicroReasoner. It only reads t.
 func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title, now time.Time) core.MicroReason {
-	ctx, cancel := core.WithDetailEnrichment(core.WithCatalogViewer(ctx, user))
+	ctx, cancel := core.WithDetailEnrichment(withTasteDetail(core.WithCatalogViewer(ctx, user)))
 	defer cancel()
 	var mr core.MicroReason
 	if t == nil || user == nil {
@@ -38,8 +38,8 @@ func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title
 	}
 	now = now.In(e.loc)
 	var ts *Taste
-	if m := e.readyViewerModel(user); m != nil {
-		ts = m.taste
+	if m := e.readyViewerModel(ctx, user); m != nil {
+		ts = e.detailedTaste(ctx, m)
 	}
 	if ts != nil && ts.Confidence >= matchConfidence {
 		fit, why := ts.Fit(t)

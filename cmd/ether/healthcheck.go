@@ -31,6 +31,7 @@ func runHealthcheck(args []string, defaultDataDir string, stdout, stderr io.Writ
 	fset := flag.NewFlagSet("ether healthcheck", flag.ContinueOnError)
 	fset.SetOutput(stderr)
 	dataDir := fset.String("data-dir", defaultDataDir, "data directory (config, database, cache)")
+	liveness := fset.Bool("liveness", false, "accept a failed start while recovery is available")
 	timeout := fset.Duration("timeout", defaultHealthcheckTimeout, "probe timeout")
 	if err := fset.Parse(args); err != nil {
 		return 1
@@ -52,7 +53,7 @@ func runHealthcheck(args []string, defaultDataDir string, stdout, stderr io.Writ
 	defer cancel()
 	var lastErr error
 	for _, baseURL := range baseURLs {
-		if err := probeLocalHealth(ctx, baseURL+"/ether/api/health", *timeout); err == nil {
+		if err := probeLocalHealth(ctx, baseURL+"/ether/api/health", *timeout, *liveness); err == nil {
 			return 0
 		} else {
 			lastErr = err
@@ -129,7 +130,7 @@ func healthcheckBaseURLs(dataDir string, getenv func(string) string) ([]string, 
 	return []string{mainURL}, nil
 }
 
-func probeLocalHealth(ctx context.Context, endpoint string, timeout time.Duration) error {
+func probeLocalHealth(ctx context.Context, endpoint string, timeout time.Duration, liveness bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
@@ -144,11 +145,19 @@ func probeLocalHealth(ctx context.Context, endpoint string, timeout time.Duratio
 	}
 	defer resp.Body.Close()
 	var body struct {
+		Status  string          `json:"status"`
+		Phase   string          `json:"phase"`
 		OK      bool            `json:"ok"`
 		Storage json.RawMessage `json:"storage"`
 	}
 	err = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
+	if liveness && err == nil && resp.StatusCode == http.StatusServiceUnavailable && body.Status == "failed" && body.Phase == "failed" {
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
+		if body.Status == "failed" {
+			return errors.New("HTTP 503: Ether could not start; open the console for recovery")
+		}
 		if len(body.Storage) > 0 {
 			return fmt.Errorf("HTTP %d: storage %s", resp.StatusCode, body.Storage)
 		}

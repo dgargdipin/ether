@@ -4,7 +4,10 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/hoststat"
 )
 
 // stallWriter arms a fresh write deadline on the underlying connection
@@ -15,16 +18,17 @@ import (
 // timeout of no progress, while a slow but moving one is never cut off.
 type stallWriter struct {
 	http.ResponseWriter
-	rc      *http.ResponseController
-	timeout time.Duration
-	ctx     context.Context
-	mu      sync.Mutex
-	writing bool
-	status  int
+	rc            *http.ResponseController
+	timeout       time.Duration
+	ctx           context.Context
+	mu            sync.Mutex
+	writing       bool
+	status        int
+	trackProgress bool
 }
 
 func newStallWriter(w http.ResponseWriter, timeout time.Duration) *stallWriter {
-	return &stallWriter{ResponseWriter: w, rc: http.NewResponseController(w), timeout: timeout}
+	return &stallWriter{ResponseWriter: w, rc: http.NewResponseController(w), timeout: timeout, trackProgress: hoststat.SmallMemoryHost()}
 }
 
 // newSessionRangeWriter gives the entire range the lifetime of its session.
@@ -81,23 +85,32 @@ func (w *stallWriter) arm() error {
 	return nil
 }
 
-func (w *stallWriter) finishWrite() {
+var rangeBytesWritten atomic.Uint64
+
+// RangeBytesWritten counts media bytes accepted by response writers on small
+// hosts. The watchdog samples it to distinguish slow probes from stalled work.
+func RangeBytesWritten() uint64 { return rangeBytesWritten.Load() }
+
+func (w *stallWriter) finishWrite(n int) {
 	w.mu.Lock()
+	if w.trackProgress && w.writing && n > 0 {
+		rangeBytesWritten.Add(uint64(n))
+	}
 	w.writing = false
 	w.mu.Unlock()
 }
 
-func (w *stallWriter) Write(p []byte) (int, error) {
+func (w *stallWriter) Write(p []byte) (n int, err error) {
 	if err := w.arm(); err != nil {
 		return 0, err
 	}
-	defer w.finishWrite()
+	defer func() { w.finishWrite(n) }()
 	return w.ResponseWriter.Write(p)
 }
 
 func (w *stallWriter) Flush() {
 	if w.arm() == nil {
-		defer w.finishWrite()
+		defer w.finishWrite(0)
 		_ = w.rc.Flush()
 	}
 }

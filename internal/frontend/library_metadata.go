@@ -54,3 +54,10 @@ type LibraryMetadata interface {
 }
 
 func MetadataImageHost(host string) bool { return plexmeta.ImageHost(host) }
+
+// LibraryTitlePicker exposes the libraries a viewer can pick and lets an
+// authorized viewer add titles to one of those libraries.
+type LibraryTitlePicker interface {
+	PickableLibraries(context.Context, *Viewer) ([]View, error)
+	AddLibraryTitles(context.Context, *Viewer, Device, LibraryID, []RatingKey) error
+}

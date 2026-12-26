@@ -77,9 +77,10 @@ func (p *pgsIndex) readClusterRun(ctx context.Context, src io.ReaderAt, size, st
 	s := nativeSource{ctx: ctx, src: src, size: size, head: p.head, left: nativeReadBudget / 4}
 	reader := blockReader{ctx: ctx, src: src, size: size, head: p.head, track: p.track, frame: p.frame}
 	reader.rawLeft.Store(nativeReadBudget / 4)
+	headers := pgsHeaderReader{source: &s}
 	var sup bytes.Buffer
 	for off := start; off < end; {
-		id, body, length, err := ebmlElement(pgsHeaderReader{source: &s}, off, end)
+		id, body, length, err := ebmlElement(&headers, off, end)
 		if err != nil {
 			return nil, err
 		}
@@ -88,20 +89,23 @@ func (p *pgsIndex) readClusterRun(ctx context.Context, src io.ReaderAt, size, st
 		}
 		stop := body + length
 		if id == mkvCluster {
-			if err := p.readCluster(&s, &reader, body, stop, from, until, origin, &sup); err != nil {
+			if err := p.readCluster(&headers, &reader, body, stop, from, until, origin, &sup); err != nil {
 				return nil, err
 			}
 		}
 		off = stop
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return sup.Bytes(), nil
 }
 
-func (p *pgsIndex) readCluster(s *nativeSource, reader *blockReader, start, end int64, from, until, origin time.Duration, sup *bytes.Buffer) error {
+func (p *pgsIndex) readCluster(headers *pgsHeaderReader, reader *blockReader, start, end int64, from, until, origin time.Duration, sup *bytes.Buffer) error {
 	var hasTimestamp bool
 	var stamp int64
 	for off := start; off < end; {
-		id, body, stop, err := s.header(off, end)
+		id, body, stop, prefix, err := headers.child(off, end)
 		if err != nil {
 			return err
 		}
@@ -110,7 +114,7 @@ func (p *pgsIndex) readCluster(s *nativeSource, reader *blockReader, start, end 
 			if stop-body < 1 || stop-body > 8 || hasTimestamp {
 				return errNoSubtitleIndex
 			}
-			raw, err := s.read(body, int(stop-body))
+			raw, err := headers.source.read(body, int(stop-body))
 			if err != nil {
 				return err
 			}
@@ -127,7 +131,7 @@ func (p *pgsIndex) readCluster(s *nativeSource, reader *blockReader, start, end 
 			if !hasTimestamp {
 				return errNoSubtitleIndex
 			}
-			rel, matches, err := p.clusterBlockTrack(s, id, body, stop)
+			rel, matches, err := p.clusterBlockTrack(headers, id, body, stop, prefix)
 			if err != nil {
 				return err
 			}
@@ -152,16 +156,16 @@ func (p *pgsIndex) readCluster(s *nativeSource, reader *blockReader, start, end 
 	return nil
 }
 
-func (p *pgsIndex) clusterBlockTrack(s *nativeSource, id uint64, body, end int64) (int64, bool, error) {
+func (p *pgsIndex) clusterBlockTrack(headers *pgsHeaderReader, id uint64, body, end int64, prefix []byte) (int64, bool, error) {
 	if id == mkvBlockGroup {
 		found := false
 		for off := body; off < end; {
-			id, start, stop, err := s.header(off, end)
+			id, start, stop, blockPrefix, err := headers.child(off, end)
 			if err != nil {
 				return 0, false, err
 			}
 			if id == mkvBlock {
-				body, end, found = start, stop, true
+				body, end, prefix, found = start, stop, blockPrefix, true
 				break
 			}
 			off = stop
@@ -170,22 +174,47 @@ func (p *pgsIndex) clusterBlockTrack(s *nativeSource, id uint64, body, end int64
 			return 0, false, errNoSubtitleIndex
 		}
 	}
-	raw, err := s.read(body, int(min(end-body, 11)))
-	if err != nil {
-		return 0, false, err
+	// The element header read usually includes the track number and timestamp.
+	// Only issue a second read if a wide header or track number needs more bytes.
+	track, n, ok := mkvVint(prefix, false)
+	if need := int(min(end-body, 11)); (!ok || len(prefix) < n+3) && len(prefix) < need {
+		raw, err := headers.source.read(body, need)
+		if err != nil {
+			return 0, false, err
+		}
+		prefix = raw
+		track, n, ok = mkvVint(prefix, false)
 	}
-	track, n, ok := mkvVint(raw, false)
-	if !ok || len(raw) < n+3 {
+	if !ok || len(prefix) < n+3 {
 		return 0, false, errNoSubtitleIndex
 	}
-	return int64(int16(binary.BigEndian.Uint16(raw[n:]))), track == p.track, nil
+	return int64(int16(binary.BigEndian.Uint16(prefix[n:]))), track == p.track, nil
 }
 
 type pgsHeaderReader struct {
 	source *nativeSource
+	raw    []byte
 }
 
-func (r pgsHeaderReader) ReadAt(dst []byte, off int64) (int, error) {
+func (r *pgsHeaderReader) ReadAt(dst []byte, off int64) (int, error) {
 	raw, err := r.source.read(off, len(dst))
+	r.raw = raw
 	return copy(dst, raw), err
+}
+
+// child bounds the element to its parent and exposes only the body bytes
+// already fetched with the header.
+func (r *pgsHeaderReader) child(off, end int64) (id uint64, body, stop int64, prefix []byte, err error) {
+	id, body, length, err := ebmlElement(r, off, end)
+	if err != nil {
+		return 0, 0, 0, nil, err
+	}
+	if length > end-body {
+		return 0, 0, 0, nil, errNoSubtitleIndex
+	}
+	stop = end
+	if length >= 0 {
+		stop = body + length
+	}
+	return id, body, stop, r.raw[body-off : min(stop-off, int64(len(r.raw)))], nil
 }

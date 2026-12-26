@@ -29,6 +29,7 @@ func collectDatabaseStorage(db *sql.DB, fact *diagnostics.StorageFact) {
 	if store.DialectOf(db) != store.SQLite {
 		return
 	}
+	defer store.BeginLongRead(db, "a support report")()
 	// The transaction lives as long as the table scan below; the page
 	// counts keep their own short bound.
 	txCtx, txCancel := context.WithTimeout(context.Background(), supportStorageBudget+2*time.Second)
@@ -102,6 +103,7 @@ func collectStorageDetail(db *sql.DB, dataDir string, cat config.Catalog, fact *
 	if db == nil {
 		return
 	}
+	defer store.BeginLongRead(db, "a support report")()
 	ctx, cancel := context.WithTimeout(context.Background(), supportDetailBudget)
 	defer cancel()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})

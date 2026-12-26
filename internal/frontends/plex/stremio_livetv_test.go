@@ -60,7 +60,7 @@ func TestStremioAddonGuideOnPlexGrid(t *testing.T) {
 	}
 	mgr.RegisterRuntime("remote", (&remote.Factory{TrustedLAN: remote.GrantsLAN(mgr.GrantsOf), Logger: log}).RuntimeFactory())
 	adapters.Attach(mgr, nil, nil, s)
-	rec, err := mgr.InstallAddon(ctx, plugins.AddonInstall{Link: upstream.URL + "/secret/manifest.json", Roles: []plugins.Capability{plugins.CapLiveTV}})
+	rec, err := mgr.InstallAddon(ctx, plugins.AddonInstall{Link: upstream.URL + "/secret/manifest.json", Roles: []plugins.Capability{plugins.CapLiveTV}, LAN: true})
 	if err != nil {
 		t.Fatal(err)
 	}

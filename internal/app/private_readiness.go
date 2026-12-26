@@ -127,7 +127,7 @@ func privateReadinessRole(roles config.NodeRoles) string {
 	}
 	if len(roles) == 1 {
 		switch roles[0] {
-		case config.RoleServer, config.RoleSource, config.RoleDelivery, config.RoleTranscode, config.RoleBackground:
+		case config.RoleServer, config.RoleSource, config.RoleDelivery, config.RoleTranscode, config.RoleBackground, config.RoleLiveTV:
 			return string(roles[0])
 		}
 	}

@@ -46,6 +46,7 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(items.Close)
 	a := &App{
 		cfg:       cfg,
 		db:        db,

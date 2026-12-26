@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -179,8 +178,28 @@ func TestRedecisionWithBitrateCapSwitchesReleaseAndDirectStreams(t *testing.T) {
 				}
 
 				// Detail fetch populates configured version slots for this client.
-				if r := w.f.get(t, "/library/metadata/"+fightClub.Key.String(), hdr...); r.Code != 200 {
-					t.Fatalf("detail %d", r.Code)
+				// The same-quality alternative has no release that fills it
+				// (00326d40 fails its health check), so Plex apps are shown
+				// Auto only: an empty "Version" row is never listed.
+				detail := w.f.get(t, "/library/metadata/"+fightClub.Key.String(), hdr...)
+				if detail.Code != 200 {
+					t.Fatalf("detail %d", detail.Code)
+				}
+				var listed struct {
+					MediaContainer struct {
+						Metadata []struct {
+							Media []struct {
+								ID int64 `json:"id"`
+							} `json:"Media"`
+						} `json:"Metadata"`
+					} `json:"MediaContainer"`
+				}
+				if err := json.Unmarshal(detail.Body.Bytes(), &listed); err != nil {
+					t.Fatal(err)
+				}
+				if len(listed.MediaContainer.Metadata) != 1 || len(listed.MediaContainer.Metadata[0].Media) != 1 ||
+					listed.MediaContainer.Metadata[0].Media[0].ID != int64(fightClub.Key) {
+					t.Fatalf("detail listed %+v, want the Auto Media only", listed.MediaContainer.Metadata)
 				}
 
 				// Initial remote 4K play opens fc68e004 (~30.6 Mbps 2160p).
@@ -204,6 +223,8 @@ func TestRedecisionWithBitrateCapSwitchesReleaseAndDirectStreams(t *testing.T) {
 				}
 
 				// Viewer lowers quality in the app: directPlay=0&directStream=0&maxVideoBitrate=8000.
+				// mediaIndex=1 is past the one-entry list this client was shown,
+				// so it names no version and plays Auto, like mediaIndex=0.
 				reQ := url.Values{
 					"path":            {"/library/metadata/" + fightClub.Key.String()},
 					"mediaIndex":      {mediaIndex},
@@ -221,16 +242,6 @@ func TestRedecisionWithBitrateCapSwitchesReleaseAndDirectStreams(t *testing.T) {
 					t.Fatalf("re-decision %d: %s", decResp.Code, decResp.Body.String())
 				}
 				startResp := w.f.get(t, "/video/:/transcode/universal/start.m3u8?"+reQ.Encode(), hdr...)
-				if mediaIndex == "1" {
-					if startResp.Code != http.StatusConflict || !strings.Contains(startResp.Body.String(), "Pick another version") {
-						t.Fatalf("unavailable version start = %d: %s", startResp.Code, startResp.Body.String())
-					}
-					playing, ok := w.mgr.SessionFor(ownerUser.ID, "04a814bdf7a4d41c-com-plexapp-android", fightClub.Key)
-					if !ok || playing.Resolution == nil || playing.Resolution.Release.ID != "fc68e004" {
-						t.Fatalf("failed pick changed active playback: %+v", playing)
-					}
-					return
-				}
 				if startResp.Code != http.StatusOK {
 					t.Fatalf("start.m3u8 %d: %s", startResp.Code, startResp.Body.String())
 				}

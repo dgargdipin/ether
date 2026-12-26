@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,10 +42,11 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		}
 	}
 	mode := strings.ToLower(strings.TrimSpace(s.resolverCfg().SourcePreference))
+	boundDebrid := coldPlay(ctx) && s.resolverCfg().HealthRace != 1 && !s.resolverCfg().SourceAlwaysFirst
 	if cands[0].verified && (mode != PreferDebrid || protocolOf(cands[0].rel) == core.ProtocolTorrent) && !(s.usenetBackingOff() && protocolOf(cands[0].rel) == core.ProtocolUsenet) {
 		return cands
 	}
-	if s.knownCached(cands[0].rel) || s.readyPeer(cands) >= 0 {
+	if s.preferredIPTV(cands[0].rel) || s.knownCached(cands[0].rel) || s.readyPeer(cands) >= 0 {
 		// Go straight to validation without waiting for more torrent
 		// descriptors. For UHD, a stale cache answer can otherwise put a
 		// large backup NZB entirely behind provider trials.
@@ -66,6 +68,9 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 	var releases []core.Release
 	var torrents []int // indexes preparation could promote
 	for i, c := range cands {
+		if min(core.AudioUnknown, c.audioEvidence) < min(core.AudioUnknown, lead.audioEvidence) {
+			continue
+		}
 		if c.rel.Protocol == core.ProtocolTorrent && (eligible(c) || (s.usenetBackingOff() && protocolOf(lead.rel) == core.ProtocolUsenet)) {
 			releases = append(releases, c.rel)
 			torrents = append(torrents, i)
@@ -75,6 +80,16 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		}
 	}
 	if len(releases) == 0 {
+		return cands
+	}
+	// Ranked Auto validation can resolve an unknown descriptor alongside
+	// the Usenet lead. A separate hold would spend the lead's startup time
+	// on the same lookup, with no ready torrent to route yet.
+	if coldPlay(ctx) && s.resolverCfg().HealthRace != 1 &&
+		mode != PreferDebrid && protocolOf(lead.rel) == core.ProtocolUsenet &&
+		!s.usenetBackingOff() && !slices.ContainsFunc(releases, func(rel core.Release) bool {
+		return !needsTorrentDescriptor(rel)
+	}) {
 		return cands
 	}
 	scope := &candidateChecks{}
@@ -132,11 +147,18 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		// one, so starting only below maxHealthAttempts-2 keeps every
 		// prep-checked candidate inside the budget after reordering.
 		for i := from; i < len(cands) && i < maxHealthAttempts-2; i++ {
-			if cands[i].rel.Protocol == core.ProtocolUsenet && cands[i].prepared == nil && eligible(cands[i]) {
-				cands[i].prepared = scope.start(ctx, s, cands[i].rel)
-				hedge, hedgeIdx = cands[i].prepared, i
-				return
+			c := &cands[i]
+			canRaceDebrid := boundDebrid && debridHasHealthyUsenetBackup(lead, *c, margin)
+			if protocolOf(c.rel) != core.ProtocolUsenet || !eligible(*c) && !canRaceDebrid {
+				continue
 			}
+			if c.prepared == nil {
+				c.prepared = scope.start(ctx, s, c.rel)
+			} else if !canRaceDebrid {
+				continue
+			}
+			hedge, hedgeIdx = c.prepared, i
+			return
 		}
 	}
 	// An early check from discovery that already passed is a healthy backup
@@ -144,7 +166,7 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 	if shortGrace && core.PlaybackAudioSearch(ctx) == nil && !s.usenetBackingOff() {
 		for i := 1; i < len(cands) && i < maxHealthAttempts-2; i++ {
 			c := cands[i]
-			if c.rel.Protocol != core.ProtocolUsenet || c.prepared == nil || !eligible(c) {
+			if protocolOf(c.rel) != core.ProtocolUsenet || c.prepared == nil || !(eligible(c) || boundDebrid && debridHasHealthyUsenetBackup(lead, c, margin)) {
 				continue
 			}
 			select {
@@ -193,11 +215,11 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		if cands[0].verified {
 			return false
 		}
-		if ready != 0 && !equivalentHedge(cands[0], cands[ready], margin) {
+		if ready != 0 && !graceHedge(ctx, cands[0], cands[ready], margin) {
 			return false
 		}
 		for _, ti := range torrents {
-			if ti != ready && !equivalentHedge(cands[ti], cands[ready], margin) {
+			if ti != ready && !graceHedge(ctx, cands[ti], cands[ready], margin) {
 				return false
 			}
 		}
@@ -267,6 +289,11 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 				// A healthy backup is in hand; spend no more speculative
 				// checks. It may proceed once preparation has had the
 				// same grace ranked validation gives a preferred source.
+				if boundDebrid && (v.healthChecked || v.healthCached) && debridHasHealthyUsenetBackup(lead, cands[ready], margin) {
+					// Give debrid the remaining grace in validation, where it
+					// can prove playback. Descriptor preparation cannot prove it.
+					return abandon()
+				}
 				if canProceed(ready) {
 					wait := time.Until(discoveryStart.Add(rankedSourceGrace))
 					if shortGrace && earlyFor(ready) {

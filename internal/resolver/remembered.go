@@ -21,12 +21,17 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	}
 	pin, pinned := s.PinFor(t.Key)
 	if pinned && !pin.Fallback && pin.Release.ID == rel.ID {
-		return true
+		_, reason := s.BroadcastReleaseMatch(ctx, t, rel)
+		return reason == ""
 	}
 	if s.rejectedFor(t.Key, rel) {
 		return false
 	}
 	req := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
+	req = s.withBroadcastEpisodes(ctx, req, []core.Release{rel})
+	if req.Type == core.TypeMovie {
+		rel = withMovieSourceIdentity(rel)
+	}
 	if rel.Info.Title == "" {
 		rel.Info = releaseparse.Parse(rel.Name)
 	}
@@ -37,8 +42,8 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 		rel.Info = anime.info
 	}
 	if req.Type == core.TypeEpisode {
-		season, episode := releaseNumbers(rel.Info, req)
-		if anime != nil && anime.fileEpisode > 0 {
+		season, episode := releaseNumbers(rel, req)
+		if anime != nil && anime.fileEpisode > 0 && req.EpisodeCrosswalk == nil {
 			season, episode = req.Season, anime.fileEpisode
 		}
 		if rel.Target != nil {
@@ -46,6 +51,8 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 				if !seasonSplitTarget(rel, req) {
 					return false
 				}
+			} else if req.EpisodeCrosswalk != nil && rel.Info.FullSeason && !sameCrosswalkPack(rel, req) {
+				return false
 			} else if rel.Target.Season != season || rel.Target.Episode != episode ||
 				(rel.Target.CanonicalEpisode > 0 && (rel.Target.CanonicalSeason != req.Season || rel.Target.CanonicalEpisode != req.Episode)) {
 				return false
@@ -65,9 +72,11 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 		s.prepareSeriesYears(ctx, t, req, []core.Release{rel})
 		s.prepareTitleIDVerifications(ctx, t, req, s.catalogLanguage(), []core.Release{rel})
 	}
-	rel = s.applyVerifiedTitleIDs(rel, t, req)
+	// Read the verdicts of the lane that just prepared them.
+	keep := core.KeepWork(ctx)
+	rel = s.applyVerifiedTitleIDsFor(keep, rel, t, req)
 	// An ID-only copy must compete with the current pool before it can play.
-	if checkIdentityMetadata(rel, t, candidateReq, s.catalogLanguage(), func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }, s.metadataTitleMatches(rel, req), nil, anime) != "" {
+	if checkIdentityMetadata(rel, t, candidateReq, s.catalogLanguage(), func(y int) bool { return s.seriesYearAcceptedFor(keep, t.ShowKey, y) }, s.metadataTitleMatches(rel, req), nil, anime) != "" {
 		return false
 	}
 	if check := s.movieTitleCheck(ctx, t, candidateReq); check != nil && check(rel) {
@@ -86,5 +95,5 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 }
 
 func episodeNamesakeConflict(rel core.Release, t *core.Title, req core.SearchRequest) bool {
-	return episodeRegionConflict(rel, t) && releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year) == 0 && !releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) && !releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released)
+	return episodeRegionConflict(rel, t) && episodeSeriesYearFor(rel, t, req) == 0 && !releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) && !releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released)
 }

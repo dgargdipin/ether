@@ -164,28 +164,6 @@ type Overlay struct {
 	Luma, Alpha         []byte
 }
 
-func ApplyOverlay(dst []byte, w, h int, o Overlay) {
-	if len(dst) < w*h*3/2 || len(o.Luma) < o.Width*o.Height || len(o.Alpha) < o.Width*o.Height {
-		return
-	}
-	for y := 0; y < o.Height; y++ {
-		yy := o.Y + y
-		if yy < 0 || yy >= h {
-			continue
-		}
-		for x := 0; x < o.Width; x++ {
-			xx := o.X + x
-			if xx < 0 || xx >= w {
-				continue
-			}
-			i := y*o.Width + x
-			a := int(o.Alpha[i])
-			j := yy*w + xx
-			dst[j] = byte((int(dst[j])*(255-a) + int(o.Luma[i])*a + 127) / 255)
-		}
-	}
-}
-
 // A symmetric 11-tap low-pass FIR limits the white noise to about 8 kHz. The
 // absolute sample index supplies its history, so adjacent ticks have no seam.
 func hiss(seed, n int64) float64 {

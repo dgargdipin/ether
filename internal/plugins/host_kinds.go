@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/blobcache"
@@ -102,7 +103,9 @@ type KindBackends struct {
 	// §6.5). The backend re-checks item ownership and library visibility.
 	StreamURL        func(ctx context.Context, pluginID string, viewerID int64, itemRef string) (string, error)
 	StreamPartURL    func(ctx context.Context, pluginID string, viewerID int64, itemRef string, partIndex *int) (string, error)
+	ReportPlayback   func(ctx context.Context, pluginID string, viewerID int64, report FrontendPlaybackReport) error
 	StreamURLOptions func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts StreamURLOptions) (string, error)
+	ArtURL           func(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts ArtURLOptions) (string, error)
 	// MediaProbe reads container metadata for a PlayableSource (#712).
 	MediaProbe func(ctx context.Context, pluginID string, src core.PlayableSource) (core.MediaProbeResult, error)
 }
@@ -136,7 +139,9 @@ func (m *Manager) SetKindBackends(b KindBackends) {
 	m.deps.Backends.CachePartial = b.CachePartial
 	m.deps.Backends.StreamURL = b.StreamURL
 	m.deps.Backends.StreamPartURL = b.StreamPartURL
+	m.deps.Backends.ReportPlayback = b.ReportPlayback
 	m.deps.Backends.StreamURLOptions = b.StreamURLOptions
+	m.deps.Backends.ArtURL = b.ArtURL
 	m.deps.Backends.MediaProbe = b.MediaProbe
 	m.mu.Unlock()
 }
@@ -171,7 +176,9 @@ func (m *Manager) kindBackends() KindBackends {
 		CachePartial:               m.deps.Backends.CachePartial,
 		StreamURL:                  m.deps.Backends.StreamURL,
 		StreamPartURL:              m.deps.Backends.StreamPartURL,
+		ReportPlayback:             m.deps.Backends.ReportPlayback,
 		StreamURLOptions:           m.deps.Backends.StreamURLOptions,
+		ArtURL:                     m.deps.Backends.ArtURL,
 		MediaProbe:                 m.deps.Backends.MediaProbe,
 	}
 }
@@ -292,8 +299,20 @@ func CheckKindItem(decl MediaKindMeta, it core.KindItem) string {
 	}
 	seenArt := map[string]bool{}
 	for _, a := range it.Art {
-		if a.Role == "" || a.URL == "" || seenArt[a.Role] {
-			return "each art entry needs a distinct role and a url"
+		if a.Role == "" || (a.URL == "") == (a.BlobRef == "") || seenArt[a.Role] {
+			return "each art entry needs a distinct role and one of url or blobRef"
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.URL)), core.KindArtworkBlobPrefix) {
+			return "use art.blobRef for Ether artwork blobs"
+		}
+		if a.BlobRef != "" {
+			validate := validateBlobRef
+			if strings.HasPrefix(a.BlobRef, blobcache.DurableRefPrefix) {
+				validate = validateDurableBlobRef
+			}
+			if err := validate(a.BlobRef); err != nil {
+				return "art blobRef must be an Ether cache or durable blob reference"
+			}
 		}
 		seenArt[a.Role] = true
 	}
@@ -322,7 +341,7 @@ func (h *host) kindCheck(ctx context.Context, kindKey string, caps ...Capability
 		}
 	}
 	if !allowed {
-		h.noteDenied(string(caps[0]))
+		h.noteDenied(ctx, string(caps[0]))
 		return Record{}, MediaKindMeta{}, fmt.Errorf("%w: %s", ErrPermissionDenied, caps[0])
 	}
 	decl, ok := man.MediaKindByKey(kindKey)
@@ -861,9 +880,9 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	}
 	man := r.Manifest
 	man.Ether = man.EffectiveEther()
-	if !man.HasCapability(CapKindResolver) {
-		h.noteDenied(string(CapKindResolver))
-		return core.SourceResolveResult{}, fmt.Errorf("%w: %s", ErrPermissionDenied, CapKindResolver)
+	if !man.HasCapability(CapKindResolver) && !man.HasCapability(CapStreamSource) {
+		h.noteDenied(ctx, "sources")
+		return core.SourceResolveResult{}, fmt.Errorf("%w: sources", ErrPermissionDenied)
 	}
 	if q.TimeoutMS < 0 && (q.Kind == "indexer_search" || q.Kind == "release_files" || q.Kind == "usenet_check") {
 		return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
@@ -874,6 +893,15 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	need := "search"
 	switch q.Kind {
 	case "indexer_search":
+		path, _, _ := strings.Cut(callPathFromContext(ctx), "?")
+		if SourceCallbackPath(path) {
+			return core.SourceResolveResult{}, ErrPermissionDenied
+		}
+		// A remote package that provides and consumes sources must attach
+		// its active call token, so its source callback cannot re-enter search.
+		if man.RuntimeKind() == "remote" && man.HasCapability(CapStreamSource) && path == "" {
+			return core.SourceResolveResult{}, ErrPermissionDenied
+		}
 		if q.MediaKind != "" {
 			i := slices.IndexFunc(man.Ether.Contributes.MediaKinds, func(k MediaKindMeta) bool { return k.Key == q.MediaKind })
 			if i < 0 || len(man.Ether.Contributes.MediaKinds[i].SearchCategories) == 0 || q.Category != "" {
@@ -886,6 +914,9 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			}
 			q.Category = strings.Join(categories, ",")
 			q.CategoryKey = r.ID + ":" + q.MediaKind
+			if man.Ether.Contributes.MediaKinds[i].HasLibrary() {
+				q.SourceLibrary = r.ID
+			}
 		}
 		if strings.TrimSpace(q.Query) == "" && strings.TrimSpace(q.Category) == "" {
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
@@ -991,7 +1022,7 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 		}}}
 	}
 	level := normLevel(r.Manifest.Ether.Permissions.Sources)
-	if err := h.deny(r, g, "sources", level, func(l string) bool {
+	if err := h.deny(ctx, r, g, "sources", level, func(l string) bool {
 		return SourcesPermissionAllowsAcquire(l) || (need == "search" && SourcesPermissionAllowsSearch(l))
 	}); err != nil {
 		return core.SourceResolveResult{}, err
@@ -999,7 +1030,7 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	nzbQuery := q.Kind == "usenet_check" || q.Kind == "nzb_request"
 	bgUsenetCheck := nzbQuery && isBackgroundCall(ctx)
 	if bgUsenetCheck {
-		if err := h.deny(r, g, "sources.check", level, SourcesPermissionAllowsBackgroundCheck); err != nil {
+		if err := h.deny(ctx, r, g, "sources.check", level, SourcesPermissionAllowsBackgroundCheck); err != nil {
 			return core.SourceResolveResult{}, err
 		}
 	}
@@ -1431,6 +1462,38 @@ func validateStreamSourceID(source string) error {
 // the proxied request authenticated, carried on the call context as
 // X-Ether-Viewer. The backend re-checks that the item belongs to this plugin
 // and that the viewer may see its library.
+func (h *host) ArtURL(ctx context.Context, itemRef string, opts ArtURLOptions) (string, error) {
+	rec, _, err := h.record(ctx)
+	if err != nil {
+		return "", err
+	}
+	viewer, ok := ViewerFromContext(ctx)
+	if !ok || viewer <= 0 || !rec.Enabled || !rec.Manifest.HasCapability(CapFrontendAdapter) ||
+		!isFrontendAdapterRoute(callPathFromContext(ctx)) || isFrontendPublic(ctx) {
+		return "", ErrPermissionDenied
+	}
+	if opts.BlobRef != "" {
+		if itemRef != "" || opts.Role != "" {
+			return "", &ValidationError{Fields: []FieldError{{Field: "blobRef", Message: "Choose either an item artwork role or a directory blob"}}}
+		}
+		validate := validateBlobRef
+		if strings.HasPrefix(opts.BlobRef, blobcache.DurableRefPrefix) {
+			validate = validateDurableBlobRef
+		}
+		if err := validate(opts.BlobRef); err != nil {
+			return "", err
+		}
+	}
+	if opts.Role != "" && !kindArtRe.MatchString(opts.Role) {
+		return "", &ValidationError{Fields: []FieldError{{Field: "role", Message: "Choose a declared artwork role"}}}
+	}
+	backend := h.m.kindBackends().ArtURL
+	if backend == nil {
+		return "", ErrUnavailable
+	}
+	return backend(ctx, h.plugin, viewer, itemRef, opts)
+}
+
 func (h *host) StreamURL(ctx context.Context, itemRef string) (string, error) {
 	return h.StreamURLWithOptions(ctx, itemRef, StreamURLOptions{})
 }
@@ -1447,7 +1510,7 @@ func (h *host) StreamURLWithOptions(ctx context.Context, itemRef string, opts St
 	man := rec.Manifest
 	man.Ether = man.EffectiveEther()
 	if man.Ether == nil || !man.HasCapability(CapFrontendAdapter) {
-		h.noteDenied(string(CapFrontendAdapter))
+		h.noteDenied(ctx, string(CapFrontendAdapter))
 		return "", fmt.Errorf("%w: %s", ErrPermissionDenied, CapFrontendAdapter)
 	}
 	viewerID, ok := ViewerFromContext(ctx)
@@ -1466,11 +1529,15 @@ func (h *host) StreamURLWithOptions(ctx context.Context, itemRef string, opts St
 	if err := validateStreamSourceID(opts.Source); err != nil {
 		return "", err
 	}
+	if err := validatePlaybackDeviceName(opts.DeviceName); err != nil {
+		return "", err
+	}
+	opts.DeviceName = strings.TrimSpace(opts.DeviceName)
 	backends := h.m.kindBackends()
 	if backends.StreamURLOptions != nil {
 		return backends.StreamURLOptions(ctx, h.plugin, viewerID, itemRef, opts)
 	}
-	if opts.Source != "" || opts.Absolute || opts.Wait != nil {
+	if opts.Source != "" || opts.Absolute || opts.Wait != nil || opts.DeviceName != "" {
 		return "", ErrUnavailable
 	}
 	if backends.StreamPartURL != nil {
@@ -1488,6 +1555,40 @@ func (h *host) StreamURLWithOptions(ctx context.Context, itemRef string, opts St
 		sep = "&"
 	}
 	return u + sep + "part=" + strconv.Itoa(*opts.PartIndex), nil
+}
+
+func validatePlaybackDeviceName(name string) error {
+	if len(name) > 256 || strings.ContainsFunc(name, unicode.IsControl) {
+		return &ValidationError{Fields: []FieldError{{Field: "deviceName", Message: "Use a device name of up to 256 bytes without control characters"}}}
+	}
+	return nil
+}
+
+func (h *host) ReportPlayback(ctx context.Context, report FrontendPlaybackReport) error {
+	rec, _, err := h.record(ctx)
+	if err != nil {
+		return err
+	}
+	viewer, ok := ViewerFromContext(ctx)
+	if !ok || viewer <= 0 || !isFrontendAdapterRoute(callPathFromContext(ctx)) || !rec.Manifest.HasCapability(CapFrontendAdapter) {
+		h.noteDenied(ctx, string(CapFrontendAdapter))
+		return ErrPermissionDenied
+	}
+	const maxMS = (1<<63 - 1) / int64(time.Millisecond)
+	if report.PositionMS == nil || *report.PositionMS < 0 || *report.PositionMS > maxMS ||
+		report.DurationMS < 0 || report.DurationMS > maxMS || report.StreamURL == "" || len(report.StreamURL) > 8192 ||
+		strings.TrimSpace(report.ItemRef) == "" || (report.State != "playing" && report.State != "paused" && report.State != "stopped") {
+		return &ValidationError{Fields: []FieldError{{Field: "report", Message: "Provide a stream URL, item, playback state and position in milliseconds"}}}
+	}
+	if err := validatePlaybackDeviceName(report.DeviceName); err != nil {
+		return err
+	}
+	report.DeviceName = strings.TrimSpace(report.DeviceName)
+	backend := h.m.kindBackends().ReportPlayback
+	if backend == nil {
+		return ErrUnavailable
+	}
+	return backend(ctx, h.plugin, viewer, report)
 }
 
 func validateBlobRef(blobRef string) error {
@@ -1565,7 +1666,7 @@ func (h *host) CacheDelete(ctx context.Context, blobRef string) error {
 	man := rec.Manifest
 	man.Ether = man.EffectiveEther()
 	if man.Ether == nil || len(man.Ether.Contributes.MediaKinds) == 0 || !(man.HasCapability(CapCatalogProvider) || man.HasCapability(CapKindResolver)) {
-		h.noteDenied("cache")
+		h.noteDenied(ctx, "cache")
 		return fmt.Errorf("%w: cache", ErrPermissionDenied)
 	}
 	if err := validateBlobRef(blobRef); err != nil {
@@ -1598,7 +1699,7 @@ func (h *host) cacheWriteCheck(ctx context.Context, libraryKey, name string) (Me
 		}
 	}
 	if !found || !(man.HasCapability(CapCatalogProvider) || man.HasCapability(CapKindResolver)) {
-		h.noteDenied("cache")
+		h.noteDenied(ctx, "cache")
 		return MediaKindMeta{}, fmt.Errorf("%w: cache", ErrPermissionDenied)
 	}
 	if strings.TrimSpace(name) == "" {
@@ -1624,7 +1725,7 @@ func (h *host) archiveExtractCheck(ctx context.Context, explicitLibraryKey strin
 	man := rec.Manifest
 	man.Ether = man.EffectiveEther()
 	if man.Ether == nil || len(man.Ether.Contributes.MediaKinds) == 0 || !(man.HasCapability(CapCatalogProvider) || man.HasCapability(CapKindResolver)) {
-		h.noteDenied("cache")
+		h.noteDenied(ctx, "cache")
 		return "", fmt.Errorf("%w: cache", ErrPermissionDenied)
 	}
 	return core.PluginLibraryKey(h.plugin, man.Ether.Contributes.MediaKinds[0].Key), nil

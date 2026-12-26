@@ -30,7 +30,7 @@ import { Section } from "../../components/layout";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { api, ApiError, newId } from "../../lib/api";
-import { fixed, formatBytes, formatNumber, relativeTime } from "../../lib/format";
+import { fixed, formatBytes, formatDateTime, formatNumber, relativeTime } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import type {
   DebridConfig,
@@ -48,7 +48,14 @@ import {
   type FieldDef,
 } from "../settings/SchemaForm";
 import { PluginSourceCards, SourceCard, debridFix } from "./cards";
-import { addableKinds, debridKindsFrom, kindInfo, kindLabel, kindOptions } from "./debrid-kinds";
+import {
+  addableKinds,
+  debridKindsFrom,
+  debridPlaybackNote,
+  kindInfo,
+  kindLabel,
+  kindOptions,
+} from "./debrid-kinds";
 import { debridMark } from "./marks";
 import {
   OrderButtons,
@@ -427,6 +434,7 @@ export function DebridSources({
     editing && editing.index < providers.length && isDeclaredSource(editing.draft.id),
   );
   const defaultAddress = draft && boot.debridDefaultUrls?.[draft.kind];
+  const playbackNote = draft && debridPlaybackNote(kindInfo(kinds, draft.kind));
   const usesDefaultAddress = defaultAddress && (defaultAddress.locked || !draft?.baseUrl?.trim());
   const blocked = draft && kindInfo(kinds, draft.kind)?.allowed === false;
   const selectedStatus = live.find((p) => p.id === draft?.id);
@@ -496,6 +504,17 @@ export function DebridSources({
                   {[role(i), ...(s ? activity(s) : [])].join(" · ")}
                   {apiActivity(s?.api)}
                   {latency ? <span className="block tabular-nums">{latency}</span> : null}
+                  {s?.mediaRefusedUntil ? (
+                    <span className="block text-danger">
+                      {t(
+                        "{provider} is refusing connections from this server; Ether will retry at {time}",
+                        {
+                          provider: label,
+                          time: formatDateTime(s.mediaRefusedUntil),
+                        },
+                      )}
+                    </span>
+                  ) : null}
                   {retrySeconds > 0 ? (
                     <span className="block text-danger">
                       {t("{provider} asked Ether to slow down; retrying in {seconds}s", {
@@ -504,7 +523,7 @@ export function DebridSources({
                       })}
                     </span>
                   ) : s?.lastError ? (
-                    <span className="block truncate text-danger" title={s.lastError}>
+                    <span className="block break-words text-danger sm:truncate" title={s.lastError}>
                       {s.lastError}
                     </span>
                   ) : null}
@@ -562,7 +581,7 @@ export function DebridSources({
         {engine ? (
           <p
             aria-label={t("Streaming engine")}
-            className="border-t border-border px-5 py-3 text-xs text-fg-muted tabular-nums"
+            className="border-t border-border px-4 py-3 text-xs text-fg-muted tabular-nums sm:px-5"
           >
             <span className="font-medium text-fg">{t("Streaming engine")}</span> · {engine}
           </p>
@@ -728,7 +747,7 @@ export function DebridSources({
                 ) : undefined
               }
               control={
-                <div className="w-48">
+                <div className="w-full sm:w-48">
                   <SearchSelect
                     value={draft.kind}
                     onChange={(v) => set({ kind: v as DebridKind, baseUrl: undefined })}
@@ -788,6 +807,7 @@ export function DebridSources({
                       })}
                     </a>
                   ) : null}
+                  {playbackNote ? <span className="block">{playbackNote}</span> : null}
                   {errors.apiKey ? (
                     <span className="block text-xs text-danger" role="alert">
                       {errors.apiKey}

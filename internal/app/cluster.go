@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -18,16 +20,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/onair"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/updater"
 )
 
 // Cluster membership as seen by the plex.tv publisher.
 const (
 	// memberPoll is how often the leader re-reads membership for the
 	// published connection union (join/leave events also trigger a read).
-	memberPoll = 10 * time.Second
-	// memberGrace keeps a node's addresses published this long after its
-	// last heartbeat, so a brief stall does not churn plex.tv.
-	memberGrace = 60 * time.Second
+	memberPoll = 2 * time.Second
+	// Withdraw addresses on the same heartbeat window used for cluster
+	// routing, including after an abrupt exit without a leave event.
+	memberGrace = clusterLiveAfter
 	// healthSampleInterval matches notify.Service.Run's health sampling.
 	healthSampleInterval = 30 * time.Second
 	// clusterLiveAfter matches cluster.Options.LiveAfter's default.
@@ -43,7 +46,7 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	}
 	server := a.cfg.Get().Server
 	local := cluster.Local{Identity: id, Version: a.opts.Version, Addrs: a.nodeAddrs, Caps: a.nodeCaps, Load: a.nodeLoad,
-		Roles: slices.Clone(server.NodeRoles), InternalAddress: server.InternalAddress,
+		Roles: slices.Clone(server.NodeRoles), InternalAddress: server.InternalAddress, InternalAddressFunc: a.privateInternalAddress,
 		// ProtocolVersion stays zero until a compatible private service is
 		// registered and usable; an address alone is not remote capability.
 		Protocol: a.privateProtocol,
@@ -51,11 +54,8 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	log := a.log.With("component", "cluster")
 	a.peers = &peerSet{}
 	a.egress = &egressIP{}
-	if dialect == store.Postgres {
-		a.dbAvail = store.NewAvailability(nil)
-	}
 	if dialect != store.Postgres || a.dbConfig.Mode == config.DatabaseModeStandalone {
-		a.cluster = cluster.NewSolo(local, log)
+		a.cluster = a.installCluster(cluster.NewSolo(local, log))
 		return nil
 	}
 	a.clusterFatal = make(chan error, 1)
@@ -67,7 +67,7 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	}
 	pg, err := cluster.NewPostgres(cluster.Options{
 		ClockSkew: clockBound, ClockBoundKnown: clockKnown,
-		DB: a.db, Local: local, Logger: log, Availability: a.dbAvail,
+		DB: a.db, Local: local, Logger: log,
 		IdentityPath: filepath.Join(a.opts.DataDir, cluster.NodeFile),
 		// A clone of this node (copied node.json) is running: stop serving.
 		OnFatal: func(err error) {
@@ -80,12 +80,23 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	if err != nil {
 		return err
 	}
-	a.cluster = pg
+	a.cluster = a.installCluster(pg)
 	// Registered after the database closer, so it runs first: leave the
 	// cluster (drop the heartbeat row, release leadership) while the
 	// database is still open.
 	a.closers = append(a.closers, func() { _ = pg.Close() })
 	return nil
+}
+
+// installCluster is the one place a.cluster is chosen. It is set once,
+// before anything that reads it (handlers, problem watchers, leader work)
+// starts, and never replaced afterwards, so readers need no lock. A test
+// fixture may stand in for the runtime here, never later.
+func (a *App) installCluster(c cluster.Cluster) cluster.Cluster {
+	if a.opts.fixtureCluster != nil {
+		return a.opts.fixtureCluster(c)
+	}
+	return c
 }
 
 // clusterStartRetryMin / Max bound the backoff while joining the cluster
@@ -172,7 +183,7 @@ func (a *App) describeLiveGroup(group string) *core.PlaySession {
 
 // nodeAddrs is this node's own publishable connection URIs (heartbeated).
 func (a *App) nodeAddrs(ctx context.Context) []string {
-	if a.registrar == nil {
+	if a.registrar == nil || a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
 		return nil
 	}
 	return a.registrar.NodeURIs(ctx)
@@ -180,19 +191,37 @@ func (a *App) nodeAddrs(ctx context.Context) []string {
 
 func (a *App) nodeCaps() cluster.Caps {
 	cfg := a.cfg.Get()
-	caps := cluster.Caps{Diagnostics: a.nodeDiagnostics(), Weight: cfg.Server.ClusterWeight, EgressIP: a.egress.get()}
+	caps := cluster.Caps{
+		LiveTVPlacement:        true,
+		Weight:                 cfg.Server.ClusterWeight,
+		EgressIP:               a.egress.get(),
+		WebPlayers:             a.nodeWebPlayers(cfg),
+		AcceptRemoteTranscodes: cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg),
+	}
 	if cfg.Transcode.VideoTranscodingOff() {
 		caps.VideoTranscoding = "off"
 	}
 	if a.transcoder != nil {
-		caps.Transcode, caps.HWAccel = true, a.transcoder.HWAccel().Name
+		caps.Transcode, caps.HWAccel = true, a.transcoder.CurrentHWAccel().Name
 		caps.HardwareDevices = a.transcoder.HardwareDevices()
+		caps.HardwareEncoderWorking = a.transcoder.WorkingHardwareEncoder()
 	}
 	if a.deployment != nil && a.deployment.encoder != nil {
 		caps.Transcode = true
 		caps.HWAccel = a.deployment.encoder.HWAccel().Name
 		caps.HardwareDevices = a.deployment.encoder.HardwareDevices()
+		if a.transcoder == nil {
+			caps.HardwareEncoderWorking = a.deployment.encoder.WorkingHardwareEncoder()
+		}
 	}
+	// Every node serving Live TV says so, including full servers standing in
+	// for an unavailable dedicated node. Requests are only ever sent to a
+	// node with the Live TV role (findLiveTVWorker).
+	if a.livetv != nil && a.clustered() && a.liveTVWorkAllowed() {
+		caps.LiveTVWorker = true
+		caps.LiveTVSessions, caps.LiveTVRecordings = a.livetv.ActiveWork()
+	}
+	caps.LiveTVWaiting = a.liveTVLockWait.Load()
 	caps.Diagnostics = a.nodeDiagnostics()
 	if a.onair != nil {
 		caps.OnAirAssets = onair.AssetFilesVersion
@@ -201,10 +230,25 @@ func (a *App) nodeCaps() cluster.Caps {
 }
 
 func (a *App) nodeLoad() int {
+	if a.livetv != nil && a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
+		sessions, _ := a.livetv.ActiveWork()
+		return sessions
+	}
+	if a.brokerPlayback != nil {
+		return len(a.brokerPlayback.Sessions())
+	}
 	if a.playback == nil {
 		return 0
 	}
 	return len(a.playback.Sessions())
+}
+
+// somebodyWatches is the question of background work that makes way for a
+// viewer. A download has a session too and can run for hours, but nobody waits
+// for its next second. Work that reads from the same accounts and drives in
+// bulk, or rewrites the database, asks for every session instead.
+func (a *App) somebodyWatches() bool {
+	return a.playback != nil && slices.ContainsFunc(a.playback.Sessions(), func(p *core.PlaySession) bool { return !p.Client.Download })
 }
 
 // peerSet caches the other live nodes' URIs for the registrar, which reads
@@ -292,12 +336,13 @@ func (a *App) watchMembers(ctx context.Context, epoch int64) {
 	defer t.Stop()
 	statusTick := time.NewTicker(2 * time.Second)
 	defer statusTick.Stop()
+	var snapshot remoteSnapshot
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-statusTick.C:
-			a.writeRemoteSnapshot(ctx, epoch)
+			a.writeRemoteSnapshot(ctx, epoch, &snapshot)
 			continue
 		case <-t.C:
 		case <-poke:
@@ -327,15 +372,19 @@ func (a *App) sampleHealth(ctx context.Context) {
 
 // clusterStatus is GET /ether/api/cluster/.
 type clusterStatus struct {
-	SelfRuntime *selfRuntimeStatus `json:"selfRuntime,omitempty"`
-	Engine      string             `json:"engine,omitempty"`
-	Mode        string             `json:"mode"`
-	Self        cluster.Node       `json:"self"`
-	Leader      string             `json:"leader,omitempty"` // leader node ID, when known
-	Epoch       int64              `json:"epoch"`            // this node's leader epoch (0 unless leading)
-	Nodes       []cluster.Node     `json:"nodes"`            // every recorded node, with liveness
-	Health      *cluster.Health    `json:"health,omitempty"`
-	Error       string             `json:"error,omitempty"`
+	LiveTV              *clusterLiveTVStatus `json:"liveTV,omitempty"`
+	SelfRuntime         *selfRuntimeStatus   `json:"selfRuntime,omitempty"`
+	Engine              string               `json:"engine,omitempty"`
+	Mode                string               `json:"mode"`
+	Self                cluster.Node         `json:"self"`
+	Leader              string               `json:"leader,omitempty"` // leader node ID, when known
+	Epoch               int64                `json:"epoch"`            // this node's leader epoch (0 unless leading)
+	Nodes               []cluster.Node       `json:"nodes"`            // every recorded node, with liveness
+	Health              *cluster.Health      `json:"health,omitempty"`
+	Error               string               `json:"error,omitempty"`
+	DeploymentManaged   bool                 `json:"deploymentManaged,omitempty"`
+	SelfUpdateSupported bool                 `json:"selfUpdateSupported,omitempty"`
+	Upgrade             *UpgradeSummary      `json:"upgrade,omitempty"`
 	// Warnings are cluster conditions the owner should act on.
 	Warnings []string `json:"warnings,omitempty"`
 	// Database is this node's shared-database connectivity (clustered
@@ -349,18 +398,28 @@ func (a *App) clusterHandler() http.Handler {
 		st := clusterStatus{Mode: a.cluster.Mode(), Engine: a.dbConfig.Driver, Self: a.cluster.Self(), Epoch: a.cluster.Epoch()}
 		st.Self.Draining = a.nodeDraining()
 		st.SelfRuntime = a.selfRuntimeSnapshot(st.Self)
+		st.DeploymentManaged = a.deployment != nil && !a.deployment.autoManaged
+		st.SelfUpdateSupported = a.updates != nil && a.updates.mgr != nil && a.updates.mgr.Status().Capability == updater.CapabilitySelfApply
 		if a.cfg != nil {
 			st.Self.Caps.Weight = a.cfg.Get().Server.ClusterWeight
 		}
 		// Bounded so the page still answers (with the database state)
 		// while the database is unreachable.
 		nctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
 		nodes, err := a.cluster.AllNodes(nctx)
-		cancel()
 		if err != nil {
 			st.Error = err.Error()
 		}
 		st.Nodes = nodes
+		if a.clustered() && a.cfg != nil {
+			placement := describeLiveTVPlacement(nodes, a.cfg.Get().LiveTV.NodeID, time.Now())
+			if err != nil {
+				// Without membership nothing is known about placement.
+				placement = clusterLiveTVStatus{NodeID: placement.NodeID, ServedBy: []string{}, State: "unknown"}
+			}
+			st.LiveTV = &placement
+		}
 		if st.Nodes == nil {
 			st.Nodes = []cluster.Node{}
 		}
@@ -368,6 +427,12 @@ func (a *App) clusterHandler() http.Handler {
 			if n.Leader {
 				st.Leader = n.ID
 			}
+		}
+		if a.clustered() && a.db != nil {
+			holder, _ := (&cluster.UpdateLease{DB: a.db, NodeID: st.Self.ID}).Holder(nctx)
+			unknown, _ := store.UnknownApplied(nctx, a.db)
+			summary := ClusterUpgradeSummary(st.Nodes, holder, len(unknown) > 0)
+			st.Upgrade = &summary
 		}
 		if w := egressWarning(st.Nodes); w != "" {
 			st.Warnings = append(st.Warnings, w)
@@ -391,6 +456,8 @@ func (a *App) clusterHandler() http.Handler {
 	})
 	mux.Handle("GET /console", a.clusterConsoleHandler())
 	mux.Handle("/node", a.clusterManageHandler())
+	mux.HandleFunc("PATCH /live-tv", a.setClusterLiveTVPlacement)
+	mux.Handle("DELETE /nodes/{id}", a.removeOfflineNodeHandler())
 	mux.Handle("GET /nodes/{id}/control", a.nodeControlHandler())
 	mux.Handle("GET /nodes/{id}/role-preflight", a.nodeRolePreflightHandler())
 	mux.Handle("POST /nodes/{id}/control", a.nodeControlHandler())
@@ -402,6 +469,56 @@ func (a *App) clusterHandler() http.Handler {
 	mux.Handle("/join-tokens", settings)
 	mux.Handle("/join-tokens/", settings)
 	return mux
+}
+
+func (a *App) removeOfflineNodeHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		fail := func(status int, code string) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code}})
+		}
+		if access, ok := admin.RequestAccess(r.Context()); !ok || !access.Owner {
+			fail(http.StatusUnauthorized, "owner_required")
+			return
+		}
+		if !a.clustered() || a.cfg == nil || !a.cfg.Get().SetupComplete {
+			fail(http.StatusConflict, "not_clustered")
+			return
+		}
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "" || len(id) > 128 {
+			fail(http.StatusBadRequest, "target_required")
+			return
+		}
+		if id == a.cluster.Self().ID {
+			fail(http.StatusConflict, "cannot_remove_self")
+			return
+		}
+		remover, ok := a.cluster.(interface {
+			RemoveOfflineNode(context.Context, string) error
+		})
+		if !ok {
+			fail(http.StatusServiceUnavailable, "membership_unavailable")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		err := remover.RemoveOfflineNode(ctx, id)
+		if err != nil {
+			switch {
+			case errors.Is(err, cluster.ErrNodeStillLive):
+				fail(http.StatusConflict, "node_still_live")
+			case errors.Is(err, cluster.ErrNodeNotFound):
+				fail(http.StatusNotFound, "node_not_found")
+			default:
+				fail(http.StatusServiceUnavailable, "membership_unavailable")
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 }
 
 // clusterLoginLock serialises indexer-site logins across nodes, so one

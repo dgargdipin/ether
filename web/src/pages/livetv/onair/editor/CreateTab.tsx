@@ -1,6 +1,6 @@
+import EtherAgentPanel from "../../../../components/agent/EtherAgentPanel";
 import { ConsoleImage } from "../../../../components/ConsoleImage";
 import "./create-reveal.css";
-import { AgentPanel } from "@braedonsaunders/appkit-ai/react";
 import { Button } from "@braedonsaunders/appkit-ui";
 import { Check, Palette, Pencil, RotateCcw, Undo2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -252,7 +252,7 @@ export function CreateTab({
           </div>
         ) : (
           <div ref={chat} className="studio-create-chat">
-            <AgentPanel
+            <EtherAgentPanel
               enabled={enabled === true}
               labels={{
                 ...agentPanelLabels(),

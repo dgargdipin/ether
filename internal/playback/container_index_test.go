@@ -198,6 +198,41 @@ func TestMatroskaTailCuesWithoutSeekHead(t *testing.T) {
 	}
 }
 
+func TestMatroskaTailIndexBeyondClusterWalk(t *testing.T) {
+	info := elementBytes(0x1549a966, elementBytes(0x2ad7b1, words(1000000)))
+	tracks := elementBytes(0x1654ae6b, elementBytes(0xae, elementBytes(0xd7, []byte{2}), elementBytes(0x83, []byte{1})))
+	cluster := elementBytes(0x1f43b675, make([]byte, 12<<10))
+	clusters := bytes.Repeat(cluster, 200)
+	first := uint32(len(info) + len(tracks))
+	last := first + uint32(len(clusters)-len(cluster))
+	cues := elementBytes(0x1c53bb6b, cue(0, first, 2), cue(597000, last, 2))
+	void := elementBytes(0xec, make([]byte, 128))
+	ebml := elementBytes(0x1a45dfa3)
+	segment := []byte{0x18, 0x53, 0x80, 0x67, 0xff} // unknown size
+	file := bytes.Join([][]byte{ebml, segment, info, tracks, clusters, cues, void}, nil)
+	r := &recordIndexReader{Reader: bytes.NewReader(file)}
+
+	pts, source, err := containerIndexWithSourceErr(t.Context(), r, int64(len(file)))
+	base := int64(len(ebml) + len(segment))
+	if err != nil || source != core.KeyframeIndexMKVCues || len(pts) != 2 ||
+		pts[0].Offset != base+int64(first) || pts[1].Offset != base+int64(last) ||
+		pts[1].Time != 597*time.Second {
+		t.Fatalf("tail index = (%+v, %q, %v)", pts, source, err)
+	}
+	const tailBytes = 2 << 20
+	var tailReads int
+	for _, read := range r.reads {
+		if read == [2]int64{int64(len(file) - tailBytes), tailBytes} {
+			tailReads++
+		} else if read[0] >= base+int64(first) {
+			t.Fatalf("walked remote clusters instead of using the tail: %v", read)
+		}
+	}
+	if tailReads != 1 {
+		t.Fatalf("read the tail %d times", tailReads)
+	}
+}
+
 // Fragmented MP4: empty sample tables in moov, timing in sidx.
 func TestFragmentedMP4SidxIndex(t *testing.T) {
 	ftyp := box("ftyp", []byte("iso60000"))

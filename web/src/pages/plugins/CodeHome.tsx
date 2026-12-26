@@ -12,17 +12,19 @@ import {
   Play,
   type LucideIcon,
 } from "lucide-react";
-import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
+import { ResponsiveActions } from "../../components/ResponsiveActions";
 import { Workspace } from "../../components/workspace";
 import { t } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
+import { lazyComponent } from "../../lib/lazy";
 import { Reference } from "./CodeStudio";
 import { DraftsMenu } from "./DraftsMenu";
 import { StudioClose, StudioNotice } from "./StudioDismiss";
 import { PaneResizer, useStudioPanes } from "./code/panes";
 import type { StudioProject, StudioProjectSummary } from "./studio-types";
 
-const CodeMirrorPane = lazy(() => import("./code/CodeMirrorPane"));
+const CodeMirrorPane = lazyComponent(() => import("./code/CodeMirrorPane"));
 
 interface Template {
   id: string;
@@ -153,28 +155,42 @@ export function CodeHome({
       leading={leading}
       title={t("Studio")}
       actions={
-        <div className="flex items-center gap-2">
-          <DraftsMenu
-            drafts={drafts}
-            disabled={busy}
-            onOpen={(id) => {
-              if (!canLeaveStarter()) return false;
-              onOpenProject(id);
-              return true;
-            }}
-            onDiscarded={(ids) =>
-              setDrafts((list) => list.filter((draft) => !ids.includes(draft.id)))
+        <div className="flex flex-wrap items-center gap-2">
+          <ResponsiveActions
+            breakpoint="md"
+            primary={modeSwitch}
+            secondary={
+              <DraftsMenu
+                drafts={drafts}
+                disabled={busy}
+                onOpen={(id) => {
+                  if (!canLeaveStarter()) return false;
+                  onOpenProject(id);
+                  return true;
+                }}
+                onDiscarded={(ids) =>
+                  setDrafts((list) => list.filter((draft) => !ids.includes(draft.id)))
+                }
+                onDiscarding={setDiscarding}
+              />
             }
-            onDiscarding={setDiscarding}
+            menuItems={drafts.map((draft) => ({
+              key: draft.id,
+              label: draft.name,
+              disabled: busy,
+              onSelect: () => {
+                if (!canLeaveStarter()) return;
+                onOpenProject(draft.id);
+              },
+            }))}
           />
-          {modeSwitch}
         </div>
       }
     >
       <div ref={panes.grid} className={panes.className} style={panes.style}>
         <aside
           aria-label={t("Start from")}
-          className="relative flex min-h-0 flex-col border-r border-border bg-bg-subtle"
+          className="relative flex min-h-0 flex-col border-b border-border bg-bg-subtle lg:border-b-0 lg:border-r"
         >
           {panes.collapsed ? (
             <div className="flex flex-col items-center gap-1 py-2">
@@ -208,7 +224,7 @@ export function CodeHome({
             </div>
           ) : (
             <>
-              <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="min-h-0 flex-1 lg:overflow-y-auto">
                 <div className="flex items-center justify-between px-3 pb-1 pt-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">
                     {t("Start from")}
@@ -293,9 +309,9 @@ export function CodeHome({
           aria-label={t("Code")}
           className="flex min-h-[32rem] flex-col bg-surface lg:min-h-0"
         >
-          <div className="flex shrink-0 items-center gap-2 border-b border-border bg-bg-subtle px-3 py-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-bg-subtle px-3 py-1.5">
             <span className="font-mono text-xs text-fg">{file}</span>
-            <span className="ml-auto text-xs text-fg-muted">
+            <span className="ml-auto hidden text-xs text-fg-muted sm:inline">
               {t("Starter code. Saving makes it your draft.")}
             </span>
             {panes.toolsHidden ? (
@@ -323,7 +339,7 @@ export function CodeHome({
               <p className="p-4 text-xs text-fg-muted">{t("Loading editor…")}</p>
             )}
           </div>
-          <div className="flex shrink-0 items-center gap-3 border-t border-border bg-bg-subtle px-3 py-1 text-[11px] text-fg-muted">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border bg-bg-subtle px-3 py-1 text-[11px] text-fg-muted">
             <span>{file.endsWith(".ts") ? "TypeScript" : "JSON"}</span>
             <span>⌘S {t("saves, compiles and refreshes the preview")}</span>
           </div>
@@ -352,7 +368,7 @@ export function CodeHome({
             onReset={panes.resetRight}
             label={t("Resize tools")}
           />
-          <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <div className="min-h-0 flex-1 p-4 lg:overflow-y-auto">
             <div className="mb-5 flex items-start gap-3">
               <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                 <meta.icon size={18} aria-hidden />

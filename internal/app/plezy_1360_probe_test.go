@@ -78,7 +78,7 @@ func TestPlezyMixedSearch(t *testing.T) {
 				if surface == "jellyfin" || surface == "emby" {
 					mountPrefix = "/" + surface
 				}
-				handler := a.frontends.control.listeners.observe(core.Protocol(surface), mountPrefix, instance.Handler())
+				handler := a.frontends.control.listeners.observe(core.Protocol(surface), mountPrefix, instance.Handler(), nil)
 				device := core.Device{ID: "search-replay"}
 				token, err := grants.Issue(ctx, owner.ID, nil, surface, device)
 				if err != nil {

@@ -62,6 +62,50 @@ func (s *Server) postPlayHub(ctx context.Context, pr *Request, key frontend.Rati
 	return s.renderHub(ctx, pr, hubSpec{Hub: h}, hubCtx{related: key}), true
 }
 
+// renderPostPlayRelated shares metadata and playback facts across the
+// selected shelves, while keeping a version error local to its own shelf.
+func (s *Server) renderPostPlayRelated(ctx context.Context, pr *Request, key frontend.RatingKey, hubs []frontend.Hub) []model.Hub {
+	ctx = s.preloadHubRows(ctx, pr, hubs, true)
+	pages := make([]hubRender, 0, len(hubs))
+	requests := make([]*Request, 0, len(hubs))
+	for _, hub := range hubs {
+		rowCtx, request := withOptionalDetailRequest(ctx, pr)
+		spec := hubSpec{Hub: hub}
+		hc, vis := s.hubVisibility(rowCtx, spec, hubCtx{related: key})
+		pages = append(pages, s.prepareHub(rowCtx, request, spec, hc, vis))
+		requests = append(requests, request)
+	}
+	ctx, batch := s.prepareHubPages(ctx, pr, pages)
+	type projectedRow struct {
+		hub       model.Hub
+		usesSlots bool
+	}
+	projected := make([]projectedRow, 0, len(pages))
+	for i, page := range pages {
+		if ctx.Err() != nil {
+			break
+		}
+		request := requests[i]
+		startRefs, startFinish := len(batch.slots.refs), len(batch.slots.finish)
+		hub := page.paint(withRequest(ctx, request))
+		if ctx.Err() == nil && request.versionErr == nil {
+			projected = append(projected, projectedRow{hub, len(batch.slots.refs) > startRefs})
+		} else {
+			batch.slots.refs = batch.slots.refs[:startRefs]
+			batch.slots.finish = batch.slots.finish[:startFinish]
+		}
+	}
+	ctx, slotRequest := withOptionalDetailRequest(ctx, pr)
+	s.finishSlotPage(ctx, slotRequest, batch.slots)
+	out := make([]model.Hub, 0, len(projected))
+	for _, row := range projected {
+		if !row.usesSlots || slotRequest.versionErr == nil {
+			out = append(out, row.hub)
+		}
+	}
+	return out
+}
+
 // decorateDetail adds the viewer's micro-reason decision header (#31) to
 // a single-item detail response. It only touches the rendered copy: the
 // header prefixes Summary (every app shows it on the detail page), and

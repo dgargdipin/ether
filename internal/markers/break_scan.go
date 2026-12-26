@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 const tinyLuma = "scale=160:90:flags=fast_bilinear:out_range=limited,format=yuv420p,extractplanes=y,format=gray,setparams=range=limited"
@@ -235,9 +236,9 @@ func (a *BreakAnalyzer) runBreakCommand(ctx context.Context, args []string, spar
 	args = append([]string{"-progress", "pipe:2", "-stats_period", "1"}, args...)
 	var cmd *exec.Cmd
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		cmd = exec.CommandContext(ctx, "nice", append([]string{"-n", "10", a.FFmpeg}, args...)...)
+		cmd = encguard.Guard(exec.CommandContext(ctx, "nice", append([]string{"-n", "10", a.FFmpeg}, args...)...))
 	} else {
-		cmd = exec.CommandContext(ctx, a.FFmpeg, args...)
+		cmd = encguard.Guard(exec.CommandContext(ctx, a.FFmpeg, args...))
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -246,6 +247,13 @@ func (a *BreakAnalyzer) runBreakCommand(ctx context.Context, args []string, spar
 	if err = cmd.Start(); err != nil {
 		return breakSignals{}, nil, 0, err
 	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
 	var signals breakSignals
 	silenceStart := -1.0
 	rms := rmsRuns{start: -1}
@@ -280,6 +288,7 @@ func (a *BreakAnalyzer) runBreakCommand(ctx context.Context, args []string, spar
 	if scan.Err() != nil {
 		_ = cmd.Process.Kill()
 	}
+	waited = true
 	waitErr := cmd.Wait()
 	cost := time.Duration(0)
 	if cmd.ProcessState != nil {

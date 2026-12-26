@@ -24,6 +24,8 @@ type imageSubtitleInput interface {
 	ImageSubtitleInput(context.Context, string) (string, func() bool, error)
 }
 
+var errImageSubtitleDeadline = errors.New("subtitle window extraction deadline")
+
 func (b *Broker) offersImageSubtitle(s *brokerSession, track core.StreamInfo, container, format string) bool {
 	_, extractor := b.deps.Transcoder.(imageSubtitleExtractor)
 	_, scopedInput := b.deps.Playback.(imageSubtitleInput)
@@ -97,7 +99,12 @@ func (b *Broker) serveImageSubtitle(w http.ResponseWriter, r *http.Request, s *b
 		return
 	}
 	input := b.deps.Playback.InputURL(s.playID)
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	timeout := 20 * time.Second
+	if format == "pgs" {
+		// A cold PGS scan may walk up to a minute of interleaved packets.
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeoutCause(r.Context(), timeout, errImageSubtitleDeadline)
 	defer cancel()
 	sourceStart := max(0, ps.SourcePosition(start))
 	sourceEnd := ps.SourcePosition(start) + window
@@ -124,6 +131,9 @@ func (b *Broker) serveImageSubtitle(w http.ResponseWriter, r *http.Request, s *b
 	} else {
 		artifact, err = extractor.ImageSubtitleWindow(ctx, revision, track, sourceStart, sourceEnd, ps.Info, open)
 	}
+	if r.Context().Err() != nil {
+		return
+	}
 	latest, ok := b.deps.Playback.Session(s.playID)
 	if !ok || core.SourceRevision(latest) != revision || b.deps.Playback.InputURL(s.playID) != input {
 		http.NotFound(w, r)
@@ -142,7 +152,8 @@ func (b *Broker) serveImageSubtitle(w http.ResponseWriter, r *http.Request, s *b
 		}
 	}
 	switch {
-	case errors.Is(err, transcode.ErrImageSubtitlePending):
+	case errors.Is(err, transcode.ErrImageSubtitlePending),
+		err != nil && format == "pgs" && context.Cause(ctx) == errImageSubtitleDeadline:
 		w.Header().Set("Retry-After", "1")
 		imageSubtitleJSON(w, r, http.StatusAccepted, map[string]any{"status": "pending", "window": index})
 	case err != nil:

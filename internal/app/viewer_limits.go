@@ -46,10 +46,11 @@ func (a *App) runViewerLimits(ctx context.Context) {
 	}
 }
 
-// enforceViewerLimits runs one tick over this node's visible streams.
+// enforceViewerLimits runs one tick over this node's console-visible streams
+// (including away sessions so kid PausedStopMinutes still terminates them).
 func (a *App) enforceViewerLimits(ctx context.Context, from, now time.Time) {
 	byViewer := map[int64][]safety.LimitStream{}
-	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).localSessions() {
+	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).localConsoleSessions() {
 		if s == nil || s.UserID <= 0 || s.PreparedOnly || liveProgrammeSource(s) {
 			continue
 		}

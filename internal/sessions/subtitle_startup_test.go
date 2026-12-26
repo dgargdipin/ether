@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -21,12 +22,15 @@ import (
 // a lookup, then (when it finds a track) the publication the app's Attach
 // performs, after AwaitPublication when the broker set one.
 type startupSubtitleWorker struct {
-	b *Broker
+	searches bool
+	searchAt time.Time
+	b        *Broker
 
 	// skip models a viewer or title that needs no subtitle (Off, or the
 	// preferred language already in the file): the lookup ends with no track.
 	skip       bool
 	lookupHold chan struct{}
+	track      core.StreamInfo // zero publishes startupTrack
 
 	mu                 sync.Mutex
 	lookups, published int
@@ -63,6 +67,10 @@ func (w *startupSubtitleWorker) run(ctx context.Context, _ *Broker, start Playin
 	case w.looked <- struct{}{}:
 	default:
 	}
+	if w.searches {
+		time.Sleep(time.Until(w.searchAt))
+		start.OnStartSearch(time.Now())
+	}
 	if w.lookupHold != nil {
 		select {
 		case <-w.lookupHold:
@@ -89,7 +97,11 @@ func (w *startupSubtitleWorker) run(ctx context.Context, _ *Broker, start Playin
 	w.published++
 	w.publishFormats = append(w.publishFormats, w.format(start.ID))
 	w.mu.Unlock()
-	start.OnStartTrack(startupTrack)
+	track := startupTrack
+	if w.track.Type != "" {
+		track = w.track
+	}
+	start.OnStartTrack(track)
 }
 
 func (w *startupSubtitleWorker) counts() (lookups, published, aborted int) {
@@ -345,29 +357,31 @@ func TestStartupSubtitleWaitPointMatchesLateStart(t *testing.T) {
 }
 
 func TestStartupSubtitleWaitReturnsAtOnceWhenEarlyWorkDone(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	f := newStartupFixture(t, &startupSubtitleWorker{skip: true}, 5*time.Second)
-	revision := f.open(t, "done", nil)
-	if !f.b.StartPreferredSubtitle(ctx, f.access, "done", revision, time.Now()) {
-		t.Fatal("early start refused")
-	}
-	waitSignal(t, f.worker.exited, "early worker did not finish")
-	f.waitIdle(t)
-	f.startStream("done")
-	started := time.Now()
-	if _, ok := f.b.PreferredSubtitleAtStart(ctx, f.access, "done", revision); ok {
-		t.Fatal("track offered for a viewer that needs none")
-	}
-	if waited := time.Since(started); waited > time.Second {
-		t.Fatalf("wait point waited %s after the early work finished", waited)
-	}
-	if lookups, _, _ := f.worker.counts(); lookups != 1 {
-		t.Fatalf("lookups = %d, want 1 (no second worker)", lookups)
-	}
-	if logs := f.logs.String(); !strings.Contains(logs, "outcome=no_track") || !strings.Contains(logs, "early=true outcome=none") {
-		t.Fatalf("logs:\n%s", logs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := newStartupFixture(t, &startupSubtitleWorker{skip: true}, 5*time.Second)
+		revision := f.open(t, "done", nil)
+		if !f.b.StartPreferredSubtitle(ctx, f.access, "done", revision, time.Now()) {
+			t.Fatal("early start refused")
+		}
+		waitSignal(t, f.worker.exited, "early worker did not finish")
+		f.waitIdle(t)
+		f.startStream("done")
+		started := time.Now()
+		if _, ok := f.b.PreferredSubtitleAtStart(ctx, f.access, "done", revision); ok {
+			t.Fatal("track offered for a viewer that needs none")
+		}
+		if waited := time.Since(started); waited > time.Second {
+			t.Fatalf("wait point waited %s after the early work finished", waited)
+		}
+		if lookups, _, _ := f.worker.counts(); lookups != 1 {
+			t.Fatalf("lookups = %d, want 1 (no second worker)", lookups)
+		}
+		if logs := f.logs.String(); !strings.Contains(logs, "outcome=no_track") || !strings.Contains(logs, "early=true outcome=none") {
+			t.Fatalf("logs:\n%s", logs)
+		}
+	})
 }
 
 func TestStartupSubtitleEarlyStartKeepsTheWaitBudget(t *testing.T) {
@@ -391,6 +405,72 @@ func TestStartupSubtitleEarlyStartKeepsTheWaitBudget(t *testing.T) {
 	}
 	if !strings.Contains(f.logs.String(), "outcome=timeout") {
 		t.Fatalf("logs:\n%s", f.logs.String())
+	}
+}
+
+// An offer found after the play answer left is fetched for the next play, but
+// only where the answer would have selected and fetched it.
+func TestStartupSubtitleFoundLateIsFetched(t *testing.T) {
+	offer := startupTrack
+	offer.ExternalURL, offer.Default = core.PreparedSubtitleURLPrefix+"late", true
+	listed := offer
+	listed.Default = false
+	for _, tc := range []struct {
+		name    string
+		track   core.StreamInfo
+		mutate  func(*brokerSession)
+		after   func(*brokerSession)
+		expired bool
+		list    bool
+		want    int
+	}{
+		{name: "after the wait", track: offer, want: 1},
+		{name: "deadline already over", track: offer, expired: true, want: 1},
+		{name: "automatic downloads off", track: listed},
+		{name: "already a file", track: startupTrack},
+		{name: "adapter does not select", track: offer, list: true},
+		{name: "app without external text", track: offer, mutate: func(s *brokerSession) {
+			s.caps.Profiles = &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{{Format: "srt", Method: "Encode"}}}
+		}},
+		{name: "chosen by hand meanwhile", track: offer, after: func(s *brokerSession) { s.manualSubtitle = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hold := make(chan struct{})
+			f := newStartupFixture(t, &startupSubtitleWorker{lookupHold: hold, track: tc.track}, 50*time.Millisecond)
+			var fetched atomic.Int32
+			f.b.deps.StartPreparedSubtitle = func(playID, _, id string) {
+				if playID != "play-late" || id != offer.ExternalURL {
+					t.Errorf("fetched %q for %q", id, playID)
+				}
+				fetched.Add(1)
+			}
+			revision := f.open(t, "late", tc.mutate)
+			if !f.b.StartPreferredSubtitle(t.Context(), f.access, "late", revision, time.Now()) {
+				t.Fatal("early start refused")
+			}
+			f.startStream("late")
+			ctx := t.Context()
+			if tc.expired {
+				past := time.Now().Add(-time.Minute)
+				ctx = frontend.WithStartupTrackDeadline(ctx, past, past)
+			}
+			if tc.list {
+				ctx = frontend.WithStartupSubtitleSelection(ctx, false)
+			}
+			if _, ok := f.b.PreferredSubtitleAtStart(ctx, f.access, "late", revision); ok {
+				t.Fatal("answered before the search")
+			}
+			if tc.after != nil {
+				f.b.mu.Lock()
+				tc.after(f.b.sessions["late"])
+				f.b.mu.Unlock()
+			}
+			close(hold)
+			f.waitIdle(t)
+			if got := int(fetched.Load()); got != tc.want {
+				t.Fatalf("fetched %d times, want %d", got, tc.want)
+			}
+		})
 	}
 }
 

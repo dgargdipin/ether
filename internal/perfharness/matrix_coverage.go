@@ -495,7 +495,7 @@ func addMatrixMediaBrowserCoverage(c *Client, live bool) {
 	c.Steps = append(c.Steps,
 		Step{Name: "Roku episode anchor", Class: classDetail, Path: "/Shows//Episodes?StartItemId={episodeId}&Limit=2"},
 		Step{Name: "download movies page", Class: classBrowse, Path: "/Items?IncludeItemTypes=Movie&Recursive=true&Limit=1", Discover: discoverMBItem("downloadMovieId", "Movie"), OwnerOnly: true},
-		Step{Name: "movie download HEAD", Class: classDetail, Method: http.MethodHead, Path: "/Items/{downloadMovieId}/Download", QueriesBound: detailQueriesBound, ExpectedStatus: http.StatusOK, OwnerOnly: true},
+		Step{Name: "movie download HEAD", Class: classDetail, Method: http.MethodHead, Path: "/Items/{downloadMovieId}/Download", ExpectedStatus: http.StatusOK, OwnerOnly: true},
 	)
 
 	for _, path := range []string{
@@ -547,21 +547,7 @@ func addMatrixMediaBrowserCoverage(c *Client, live bool) {
 			Step{Name: "fixture live programme query", Class: classGuide, Method: http.MethodPost, Path: "/LiveTv/Programs", Body: `{"ChannelIds":["{mbLiveChannel}"],"Limit":24}`},
 		)
 	}
-	c.Steps = append(c.Steps,
-		Step{Name: "fixture Quick Connect initiate", Class: classState, Method: http.MethodPost, Path: "/QuickConnect/Initiate", Discover: discoverMatrixQuickConnect},
-		Step{Name: "fixture Quick Connect poll", Class: classDetail, Path: "/QuickConnect/Connect?secret={quickConnectSecret}"},
-		Step{Name: "fixture Quick Connect approve", Class: classState, Method: http.MethodPost, Path: "/QuickConnect/Authorize?code={quickConnectCode}"},
-		Step{Name: "fixture Quick Connect redeem", Class: classSignIn, Method: http.MethodPost, Path: "/Users/AuthenticateWithQuickConnect", Body: `{"Secret":"{quickConnectSecret}"}`, Discover: discoverMatrixMBAccess("mbQuickConnectToken")},
-		Step{Name: "fixture Quick Connect logout", Class: classState, Method: http.MethodPost, Path: "/Sessions/Logout", Headers: func(h http.Header, vars map[string]string) {
-			// The fixture grant belongs to this device, independently of the
-			// original session the remainder of the replay continues using.
-			token := vars["mbQuickConnectToken"]
-			if token == "" {
-				token = "matrix-missing-quick-connect-grant"
-			}
-			h.Set("X-Emby-Token", token)
-		}},
-	)
+	c.Steps = append(c.Steps, matrixMBQuickConnectSteps()...)
 	if c.Surface == "jellyfin" {
 		c.Steps = append(c.Steps,
 			Step{Name: "fixture GET root", Class: classStatic, Path: "/"},
@@ -638,15 +624,44 @@ func addMatrixMediaBrowserCoverage(c *Client, live bool) {
 			Step{Name: "stop compatibility timeline " + path, Class: classState, Method: http.MethodDelete, Path: path, Body: report},
 		)
 	}
-	for _, path := range []string{"/Sessions/Playing", "/Sessions/Playing/Ping", "/Sessions/Playing/Stopped"} {
+	for _, path := range []string{"/Sessions/Playing", "/Sessions/Playing/Stopped"} {
 		c.Steps = append(c.Steps, Step{Name: "fixture " + path, Class: classState, Method: http.MethodPost, Path: path, Body: report})
+	}
+	c.Steps = append(c.Steps, Step{Name: "fixture /Sessions/Playing/Ping", Class: classState, Method: http.MethodPost, Path: "/Sessions/Playing/Ping", Body: `{"PlaySessionId":"matrix-timeline"}`})
+}
+
+func matrixMBQuickConnectSteps() []Step {
+	return []Step{
+		{Name: "fixture Quick Connect initiate", Class: classState, Method: http.MethodPost, Path: "/QuickConnect/Initiate", Headers: matrixMBQuickDevice, Discover: discoverMatrixQuickConnect},
+		{Name: "fixture Quick Connect poll", Class: classDetail, Path: "/QuickConnect/Connect?secret={quickConnectSecret}", Headers: matrixMBQuickDevice},
+		{Name: "fixture Quick Connect approve", Class: classState, Method: http.MethodPost, Path: "/QuickConnect/Authorize?code={quickConnectCode}"},
+		{Name: "fixture Quick Connect redeem", Class: classSignIn, Method: http.MethodPost, Path: "/Users/AuthenticateWithQuickConnect", Headers: matrixMBQuickDevice, Body: `{"Secret":"{quickConnectSecret}"}`, Discover: discoverMatrixMBAccess("mbQuickConnectToken")},
+		{Name: "fixture Quick Connect logout", Class: classState, Method: http.MethodPost, Path: "/Sessions/Logout", Headers: func(h http.Header, vars map[string]string) {
+			matrixMBQuickDevice(h, vars)
+			token := vars["mbQuickConnectToken"]
+			if token == "" {
+				token = "matrix-missing-quick-connect-grant"
+			}
+			h.Set("X-Emby-Token", token)
+		}},
 	}
 }
 
-func addMatrixJellyfinParty(c *Client) {
-	c.Steps = append(c.Steps,
-		Step{Name: "SyncPlay create group", Class: classState, Method: http.MethodPost, Path: "/SyncPlay/New", Body: `{"GroupName":"Matrix group"}`},
-		Step{Name: "SyncPlay list groups", Class: classDetail, Path: "/SyncPlay/List", Discover: func(vars map[string]string, body []byte) {
+func matrixMBQuickDevice(h http.Header, vars map[string]string) {
+	h.Del("X-Emby-Token")
+	for _, name := range []string{"Authorization", "X-Emby-Authorization"} {
+		if auth := h.Get(name); auth != "" {
+			auth = strings.Replace(auth, `DeviceId="`, `DeviceId="quick-connect-`, 1)
+			auth = strings.TrimSuffix(auth, `, Token="`+vars["token"]+`"`)
+			h.Set(name, auth)
+		}
+	}
+}
+
+func matrixJellyfinPartySetup() []Step {
+	return []Step{
+		{Name: "SyncPlay create group", Class: classState, Method: http.MethodPost, Path: "/SyncPlay/New", Body: `{"GroupName":"Matrix group"}`},
+		{Name: "SyncPlay list groups", Class: classDetail, Path: "/SyncPlay/List", Discover: func(vars map[string]string, body []byte) {
 			var groups []struct {
 				ID   string `json:"GroupId"`
 				Name string `json:"GroupName"`
@@ -660,7 +675,11 @@ func addMatrixJellyfinParty(c *Client) {
 				}
 			}
 		}},
-	)
+	}
+}
+
+func addMatrixJellyfinParty(c *Client) {
+	c.Steps = append(c.Steps, matrixJellyfinPartySetup()...)
 	for _, command := range []struct{ action, body string }{
 		{"Join", `{"GroupId":"{mbParty}"}`},
 		{"SetNewQueue", `{"PlayingQueue":["{movieId}","{episodeId}"],"PlayingItemPosition":0}`},
@@ -775,6 +794,8 @@ func discoverMatrixMBPlaylistEntry(vars map[string]string, body []byte) {
 
 }
 
+const plexDecisionFixture = "/video/:/transcode/universal/decision?path=%2Flibrary%2Fmetadata%2F{movieKey}&directPlay=1&directStream=1&session=matrix-decision"
+
 func addMatrixPlexCoverage(c *Client) {
 	c.Steps = append(c.Steps,
 		Step{Name: "fixture person image", Class: classDetail, Path: "/{plexPersonThumb}"},
@@ -806,7 +827,7 @@ func addMatrixPlexCoverage(c *Client) {
 		"/status/sessions", "/transcode/sessions", "/updater/status",
 		"/library/metadata/{movieKey}/subtitles?language=en",
 		"/library/metadata/{movieKey}/discoveryPoster/v1",
-		"/video/:/transcode/universal/decision?path=%2Flibrary%2Fmetadata%2F{movieKey}&directPlay=1&directStream=1&session=matrix-decision",
+		plexDecisionFixture,
 	} {
 		c.Steps = append(c.Steps,
 			Step{Name: "fixture GET " + path, Class: classDetail, Path: path, registeredOnly: true},

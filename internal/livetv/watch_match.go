@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -38,6 +37,9 @@ const (
 	watchCallsignFetchLimit    = 256
 	watchSearchTotalChannelCap = 512
 	watchMaxPrefChannelIDs     = 64
+
+	// WatchBatchMaxEvents bounds the event windows tracked by the fallback mask.
+	WatchBatchMaxEvents = 32
 
 	// watchConsecutiveOpenFailures is the consecutive failed-open threshold at
 	// which a stream input is treated as failing for Sports watch targets even
@@ -74,6 +76,13 @@ type WatchQuery struct {
 	Callsigns          []string
 	EventQueries       []WatchEventQuery
 	FavoriteChannelIDs []string
+	EventWindows       []WatchWindow // event intervals within [From, Until) for batched fallback
+}
+
+// WatchWindow is one event's half-open guide interval in a batched watch query.
+type WatchWindow struct {
+	From  time.Time
+	Until time.Time
 }
 
 // WatchGuideEntry is one viewer-visible channel + overlapping guide programme
@@ -95,6 +104,10 @@ type WatchGuideEntry struct {
 	Unhealthy     bool
 	Programme     Programme
 	Live          bool
+
+	// FallbackWindows limits a channel-only entry to the indicated EventWindows.
+	// Zero means the entry applies to the entire query.
+	FallbackWindows uint32
 }
 
 func (s *Service) bumpHealthRevision() {
@@ -338,7 +351,7 @@ func (s *Service) channelWatchHealth(ctx context.Context, c Channel, now time.Ti
 	activeCount := 0
 	unpausedCount := 0
 	healthyCount := 0
-	sweptUnavailable := s.sweepState(c) == "unavailable"
+	gone := s.channelHealth(c) == channelUnavailable
 
 	for _, src := range inputs {
 		if !src.Enabled || !s.autoDonorActive(src.AutoFrom) {
@@ -362,7 +375,7 @@ func (s *Service) channelWatchHealth(ctx context.Context, c Channel, now time.Ti
 			}
 		}
 		unpausedCount++
-		if sweptUnavailable {
+		if gone {
 			continue // keep scanning only to see whether all active inputs are paused
 		}
 		if effSourceID != "" && !s.sourceAccountHealthy(effSourceID, entry, now) {
@@ -381,7 +394,7 @@ func (s *Service) channelWatchHealth(ctx context.Context, c Channel, now time.Ti
 	if activeCount > 0 && unpausedCount == 0 {
 		return watchChannelPaused
 	}
-	if sweptUnavailable || activeCount == 0 || healthyCount == 0 {
+	if gone || activeCount == 0 || healthyCount == 0 {
 		return watchChannelUnhealthy
 	}
 	return watchChannelHealthy
@@ -418,8 +431,10 @@ func (s *Service) watchGuideRevision(ctx context.Context, u *core.User) (string,
 	}
 	rw := s.viewerRecentWatchedGen(u)
 	sum := sha256.New()
-	_, _ = fmt.Fprintf(sum, "g=%d|h=%d|u=%d|owner=%t|rat=%s|libs=%v|pol=%s|sr=%d|rw=%d|app=%s",
-		gen, healthRev, u.ID, u.IsOwner, u.MaxContentRating, u.AllowedLibraries, rawPol, sr, rw, core.LiveApp(ctx))
+	var genres Policy
+	s.loadViewerGenres(u, &genres)
+	_, _ = fmt.Fprintf(sum, "g=%d|h=%d|u=%d|owner=%t|rat=%s|genres=%q|libs=%v|pol=%s|sr=%d|rw=%d|app=%s",
+		gen, healthRev, u.ID, u.IsOwner, u.MaxContentRating, genres.blockedGenres, u.AllowedLibraries, rawPol, sr, rw, core.LiveApp(ctx))
 	return fmt.Sprintf("g%d:h%d:%s", gen, healthRev, hex.EncodeToString(sum.Sum(nil)[:8])), gen, nil
 }
 
@@ -448,6 +463,9 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 	if !q.Until.After(q.From) {
 		rev, err := s.GuideRevision(ctx, u)
 		return nil, rev, err
+	}
+	if len(q.EventWindows) > WatchBatchMaxEvents {
+		return nil, "", fmt.Errorf("too many watch event windows: %d", len(q.EventWindows))
 	}
 
 	searchReady, err := s.prepareWatchSearchIndex(ctx)
@@ -689,7 +707,11 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		startMS   int64
 	}
 	seenProg := make(map[chanProgKey]struct{})
-	channelsWithProg := make(map[string]bool)
+	allWindows := (uint32(1) << max(1, len(q.EventWindows))) - 1
+	coveredWindows := make(map[string]uint32, len(targetedAllowed))
+	for _, c := range targetedAllowed {
+		coveredWindows[c.ID] = 0
+	}
 	var out []WatchGuideEntry
 	policyCache := newSearchPolicyCache(s)
 
@@ -699,10 +721,19 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			return
 		}
 		seenProg[dk] = struct{}{}
-		// Record that this channel has real guide data in [from, until) even
-		// if policy hides the programme, so broadcaster-only fallback never
-		// overrides known EPG schedules or policy-blocked programmes.
-		channelsWithProg[c.ID] = true
+		// Record coverage before filtering policy-blocked programmes. Only
+		// targeted channels can produce fallback entries.
+		if covered, targeted := coveredWindows[c.ID]; targeted && covered != allWindows {
+			if len(q.EventWindows) == 0 {
+				covered = allWindows
+			}
+			for i, w := range q.EventWindows {
+				if p.Start.Before(w.Until) && p.End.After(w.From) {
+					covered |= uint32(1) << i
+				}
+			}
+			coveredWindows[c.ID] = covered
+		}
 		cp := p
 		cp.ChannelID = c.ID
 		if cp.ID == "" {
@@ -745,7 +776,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 	var discoveredChanIDs []string
 	collectJoinedProg := func(id string, raw []byte) {
 		var p Programme
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := decodeAiring(raw, &p); err != nil {
 			return
 		}
 		discoveredProgs = append(discoveredProgs, rawChanProg{channelID: id, prog: p})
@@ -824,11 +855,15 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 	}
 
-	// Step 3: Guide-free entries for targeted channels without overlapping EPG
-	// (covers both IPTV event channels and broadcaster-name fallback).
+	// Step 3: Guide-free entries for targeted channels in event windows without
+	// overlapping guide rows (IPTV event channels and broadcaster-name fallback).
 	for _, c := range targetedAllowed {
-		if channelsWithProg[c.ID] {
+		fallbackWindows := allWindows &^ coveredWindows[c.ID]
+		if fallbackWindows == 0 {
 			continue
+		}
+		if fallbackWindows == allWindows {
+			fallbackWindows = 0
 		}
 		out = append(out, WatchGuideEntry{
 			ChannelID:     c.ID,
@@ -843,6 +878,8 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			Favorite:      c.Favorite || favSet[c.ID],
 			WatchedAt:     recentWatched[c.ID],
 			Unhealthy:     unhealthyByID[c.ID],
+
+			FallbackWindows: fallbackWindows,
 		})
 	}
 
@@ -857,6 +894,10 @@ func (s *Service) scanWatchTimeSliceJoined(
 	limit int,
 	emit func(channelID string, raw []byte),
 ) error {
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
 	order := "ASC"
 	if !asc {
 		order = "DESC"
@@ -864,7 +905,7 @@ func (s *Service) scanWatchTimeSliceJoined(
 	query := `SELECT c.id, p.data
 FROM (
 	SELECT source_id, channel_id, data
-	FROM livetv_programmes
+	FROM ` + form.view() + `
 	WHERE start_ms>=? AND start_ms<? AND end_ms>?
 	ORDER BY start_ms ` + order + `
 	LIMIT ?
@@ -876,7 +917,7 @@ JOIN livetv_channels c
 		query = `SELECT c.id, p.data
 FROM (
 	SELECT source_id, channel_id, data
-	FROM livetv_programmes
+	FROM ` + form.view() + `
 	WHERE start_ms>=? AND start_ms<? AND end_ms>?
 	ORDER BY start_ms ` + order + `
 	LIMIT ?
@@ -1098,10 +1139,9 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 	if len(b) > 6 {
 		b = b[:6]
 	}
-	var expr, query string
+	var expr string
 	if pg {
 		expr = "(" + strings.Join(a, " | ") + ") & (" + strings.Join(b, " | ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		qa := make([]string, len(a))
 		for i, w := range a {
@@ -1112,9 +1152,13 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 			qb[i] = `"` + w + `"`
 		}
 		expr = "(" + strings.Join(qa, " OR ") + ") AND (" + strings.Join(qb, " OR ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
-	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
+	from, _ := form.searched(pg)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT c.id, `+form.data()+` FROM `+from+` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`, expr, fromMS, untilMS, limit)
 	if err != nil {
 		return err
 	}
@@ -1135,19 +1179,22 @@ func (s *Service) searchWatchProgrammesByPhrase(ctx context.Context, pg bool, ph
 	if len(words) == 0 {
 		return nil
 	}
-	var expr, query string
+	var expr string
 	if pg {
 		expr = strings.Join(words, " & ")
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		q := make([]string, len(words))
 		for i, w := range words {
 			q[i] = `"` + w + `"`
 		}
 		expr = strings.Join(q, " AND ")
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
-	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
+	from, _ := form.searched(pg)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT c.id, `+form.data()+` FROM `+from+` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`, expr, fromMS, untilMS, limit)
 	if err != nil {
 		return err
 	}

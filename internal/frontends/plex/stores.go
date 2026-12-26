@@ -136,7 +136,13 @@ func (t *transcodeTable) put(e *transcodeEntry) {
 	}
 }
 func (t *transcodeTable) claim(id string, userID int64, clientID string, now time.Time) bool {
-	return t.table.Claim(id, userID, clientID, now)
+	return t.claimPlayback(id, userID, clientID, now) == nil
+}
+func (t *transcodeTable) claimPlayback(id string, userID int64, clientID string, now time.Time) error {
+	return t.table.ClaimPlayback(id, userID, clientID, now)
+}
+func (t *transcodeTable) checkPlaybackOwner(id string, userID int64, clientID string) error {
+	return t.table.CheckPlaybackOwner(id, userID, clientID)
 }
 func (t *transcodeTable) get(id string) (*transcodeEntry, bool) {
 	b, ok := t.table.Get(id)

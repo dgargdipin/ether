@@ -2,9 +2,11 @@ package experience
 
 import (
 	"context"
+	"slices"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // ScheduledVisibility applies the library and maturity policy to dates
@@ -72,15 +74,24 @@ func (s *Service) ScheduledVisibility(ctx context.Context, viewer *core.Viewer, 
 			}
 		}
 	}
+	policyTitles := slices.Clone(titles)
+	for _, parent := range parents {
+		policyTitles = append(policyTitles, parent)
+	}
+	ctx = s.preparePageVisibility(ctx, v, policyTitles)
+	parentAllowed := make(map[core.RatingKey]bool, len(parents))
+	for key, parent := range parents {
+		parentAllowed[key] = frontend.ScheduledTitleAllowed(ctx, s.d.Visibility.Policy, v, &parent)
+	}
+
 	for _, t := range titles {
 		typ := t.Type
-		parentAllowed := true
+		showAllowed := true
 		if t.ShowKey != 0 {
 			typ = core.TypeShow
-			parent, found := parents[t.ShowKey]
-			parentAllowed = found && TitleAllowed(s.d.Visibility.Policy, v, &parent)
+			showAllowed = parentAllowed[t.ShowKey]
 		}
-		allowed[t.Key] = allowed[t.Key] && parentAllowed && TitleAllowed(s.d.Visibility.Policy, v, &t) &&
+		allowed[t.Key] = allowed[t.Key] && showAllowed && frontend.ScheduledTitleAllowed(ctx, s.d.Visibility.Policy, v, &t) &&
 			(viewID == "" || typ == scopedType && (!restricted || scoped[t.Key]))
 	}
 	return allowed, nil

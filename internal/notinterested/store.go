@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -19,7 +20,7 @@ func init() {
 	store.Register("notinterested", 1, `CREATE TABLE notinterested_titles (viewer_id INTEGER NOT NULL, title_key TEXT NOT NULL, added_at INTEGER NOT NULL, handle TEXT NOT NULL UNIQUE, PRIMARY KEY(viewer_id,title_key)); CREATE INDEX notinterested_titles_order ON notinterested_titles(viewer_id,added_at,title_key);`)
 }
 
-var ErrForbidden = errors.New("notinterested: viewer or title unavailable")
+var ErrForbidden = fmt.Errorf("notinterested: viewer or title unavailable: %w", core.ErrForbidden)
 
 // Options supplies the shared database and current authorization checks.
 // Changed is called once after each successful change and never for a no-op.
@@ -127,8 +128,14 @@ func (s *Service) Has(ctx context.Context, v *core.User, key core.RatingKey) (bo
 	if err := s.authorize(ctx, v, key); err != nil {
 		return false, err
 	}
+	return s.HasAdmittedTitle(ctx, v.ID, key)
+}
+
+// HasAdmittedTitle reads membership after the caller has authorized this viewer
+// and title. It is read-only and must not be used for untrusted keys.
+func (s *Service) HasAdmittedTitle(ctx context.Context, viewerID int64, key core.RatingKey) (bool, error) {
 	var n int
-	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, v.ID, key.String()).Scan(&n)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, viewerID, key.String()).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

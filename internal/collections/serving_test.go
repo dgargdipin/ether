@@ -213,7 +213,9 @@ func TestSchedulerRebuildsWhenDue(t *testing.T) {
 	var mu sync.Mutex
 	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
-	e := newEnv(t, withOpts(collections.WithNow(clock)))
+	// Published reads leave live refreshes to the scheduler. Override the
+	// fast fixture's zero cache interval so a saved build can still be fresh.
+	e := newEnv(t, withOpts(collections.WithNow(clock), collections.WithLiveTTL(2*time.Minute)))
 	hourly := spec("Hourly", "movie", catalogSource(), rl("votes", "gte", 1000))
 	hourly.Refresh = "hourly"
 	h, err := e.svc.CreateSpec(e.ctx, hourly)
@@ -227,15 +229,23 @@ func TestSchedulerRebuildsWhenDue(t *testing.T) {
 	}
 	live := spec("Live", "movie", catalogSource())
 	live.Refresh = "live"
-	if _, err := e.svc.CreateSpec(e.ctx, live); err != nil {
+	l, err := e.svc.CreateSpec(e.ctx, live)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !l.LastBuiltAt.Equal(now) {
+		t.Fatalf("live build timestamp after saving = %v, want %v", l.LastBuiltAt, now)
 	}
 	// Everything was built on save.
 	if n := e.svc.RunDue(e.ctx); n != 0 {
 		t.Fatalf("nothing should be due right after saving, built %d", n)
 	}
 	hkey := core.SmartKey(mustInt(t, h.ID))
-	advance(61 * time.Minute)
+	advance(2 * time.Minute)
+	if n := e.svc.RunDue(e.ctx); n != 1 {
+		t.Fatalf("only the live collection should be due after its cache interval, built %d", n)
+	}
+	advance(59 * time.Minute)
 	n := e.svc.RunDue(e.ctx) // hourly owner
 	got, _ := e.svc.GetSpec(e.ctx, h.ID)
 	if n == 0 || !got.LastBuiltAt.Equal(now.Truncate(time.Second)) {

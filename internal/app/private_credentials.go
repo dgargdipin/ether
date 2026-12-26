@@ -44,6 +44,14 @@ func issuePrivateSnapshot(d clusterconfig.Deployment, self nodewire.Identity) (*
 	if !ok {
 		return nil, nodewire.ErrInvalid
 	}
+	origin, err := url.Parse(d.InternalAddress)
+	if err != nil {
+		return nil, nodewire.ErrInvalid
+	}
+	return issueLeafWithCA(cb.Bytes, signer, roots, self, []string{origin.Hostname()}, time.Duration(d.ClockSkewMillis)*time.Millisecond)
+}
+
+func issueLeafWithCA(caDER []byte, caKey ed25519.PrivateKey, rootsPEM []byte, self nodewire.Identity, hosts []string, clockSkew time.Duration) (*nodewire.Snapshot, error) {
 	_, leafKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nodewire.ErrInvalid
@@ -52,12 +60,8 @@ func issuePrivateSnapshot(d clusterconfig.Deployment, self nodewire.Identity) (*
 	if err != nil {
 		return nil, nodewire.ErrInvalid
 	}
-	origin, err := url.Parse(d.InternalAddress)
-	if err != nil {
-		return nil, nodewire.ErrInvalid
-	}
 	now := time.Now()
-	leaf, err := nodewire.Issue(cb.Bytes, signer, csr, self, []string{origin.Hostname()}, now, 12*time.Hour, time.Duration(d.ClockSkewMillis)*time.Millisecond)
+	leaf, err := nodewire.Issue(caDER, caKey, csr, self, hosts, now, 12*time.Hour, clockSkew)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +69,7 @@ func issuePrivateSnapshot(d clusterconfig.Deployment, self nodewire.Identity) (*
 	if err != nil {
 		return nil, nodewire.ErrInvalid
 	}
-	return nodewire.NewSnapshot(self, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: leafDER}), roots, now)
+	return nodewire.NewSnapshot(self, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: leafDER}), rootsPEM, now)
 }
 
 // privateMember always queries current DB authority; no cached success survives

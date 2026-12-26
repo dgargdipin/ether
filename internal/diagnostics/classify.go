@@ -155,6 +155,19 @@ func PlaybackTrafficRoute(protocol, route string) string {
 		if strings.HasPrefix(p, "/api/v2/stream/") {
 			return "/api/v2/stream/*"
 		}
+	case "vela":
+		switch {
+		case strings.HasPrefix(p, "/sessions/media/"):
+			return "/sessions/media/*"
+		case p == "/vela/v0/playback":
+			return "/vela/v0/playback"
+		case strings.HasPrefix(p, "/vela/v0/sessions/"):
+			return "/vela/v0/sessions/*"
+		case p == "/vela/v0/disc-sessions", strings.HasPrefix(p, "/vela/v0/disc-sessions/"):
+			return "/vela/v0/disc-sessions"
+		case strings.HasPrefix(p, "/vela/v0/titles/") && strings.HasSuffix(p, "/trailer-preview"):
+			return "/vela/v0/titles/*/trailer-preview"
+		}
 	case "jellyfin", "emby":
 		if strings.HasPrefix(p, "/items/") && strings.HasSuffix(p, "/playbackinfo") {
 			return "/Items/*/PlaybackInfo"

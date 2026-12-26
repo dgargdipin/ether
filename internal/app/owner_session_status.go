@@ -52,12 +52,12 @@ func (a *App) ownerSessionStatusesWithBudget(sessions []*core.PlaySession) []own
 
 func ownerSessionStatuses(sessions []*core.PlaySession) []ownerSessionStatus {
 	// A frontend may prepare a new source while delivery continues on the
-	// current one. Show the playing or paused session until the handoff.
+	// current one. Show the playing, paused, or away session until the handoff.
 	// Keep standalone starts and independent file, disc and live TV sessions.
 	playing := make(map[ownerPlaybackKey]struct{})
 	for _, s := range sessions {
 		if key, ok := ownerStatusPlaybackKey(s); ok && !s.PreparedOnly &&
-			(core.SessionActiveStream(s) || core.SessionPaused(s)) {
+			(core.SessionActiveStream(s) || core.SessionPaused(s) || core.SessionAway(s)) {
 			playing[key] = struct{}{}
 		}
 	}

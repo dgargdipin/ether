@@ -1,18 +1,16 @@
 import type { ReactNode } from "react";
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-  Button,
-  Checkbox,
-  Input,
-  Select,
-} from "@braedonsaunders/appkit-ui";
+import { Alert, AlertDescription, AlertTitle, Button, Checkbox } from "@braedonsaunders/appkit-ui";
 import { Check, Database, Network, Plus, Server } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
 import { Drawer } from "../../components/Drawer";
+import {
+  blankPostgresConnection,
+  PostgresConnectionForm,
+  postgresConnectionUrl,
+  postgresConnectionValid,
+} from "../../components/PostgresConnectionForm";
 import { Field, SecretInput } from "../../components/fields";
 import { t, t as translateSetupMessage, tx } from "../../i18n";
 import { api, ApiError, errorMessage } from "../../lib/api";
@@ -22,10 +20,12 @@ import type { ClusterSetupRequest } from "../../lib/types";
 
 export function ClusterSetup({
   available,
+  backingUp = false,
   onComplete,
   existingDatabase,
 }: {
   available: boolean;
+  backingUp?: boolean;
   existingDatabase?: { canPromote: boolean; onAdd: () => void };
   onComplete: () => void;
 }) {
@@ -59,11 +59,17 @@ export function ClusterSetup({
           }
         >
           {existingDatabase ? (
-            <Button disabled={!existingDatabase.canPromote} onClick={existingDatabase.onAdd}>
+            <Button
+              disabled={backingUp || !existingDatabase.canPromote}
+              onClick={existingDatabase.onAdd}
+            >
               <Plus size={14} /> {t("Add node")}
             </Button>
           ) : (
-            <Button disabled={!available || !configured} onClick={() => setMode("create")}>
+            <Button
+              disabled={backingUp || !available || !configured}
+              onClick={() => setMode("create")}
+            >
               {t("Create cluster")}
             </Button>
           )}
@@ -73,7 +79,11 @@ export function ClusterSetup({
           title={t("Join an existing cluster")}
           description={t("Use a join token from another machine.")}
         >
-          <Button variant="outline" disabled={!available} onClick={() => setMode("join")}>
+          <Button
+            variant="outline"
+            disabled={backingUp || !available}
+            onClick={() => setMode("join")}
+          >
             {t("Join cluster")}
           </Button>
         </SetupCard>
@@ -132,40 +142,27 @@ function SetupWizard({
   onComplete: () => void;
 }) {
   const [step, setStep] = useState(0);
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState("5432");
-  const [database, setDatabase] = useState("ether");
-  const [user, setUser] = useState("ether");
-  const [password, setPassword] = useState("");
-  const [tls, setTLS] = useState("verify-full");
+  const [connection, setConnection] = useState(blankPostgresConnection);
   const [token, setToken] = useState("");
   const [override, setOverride] = useState("");
   const [replace, setReplace] = useState(false);
   const [busy, setBusy] = useState(false);
   const [waiting, setWaiting] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
+  const applying = busy && step === 1;
   const [error, setError] = useState("");
   const [message, setMessage] = useState(() => t("Waiting for Ether to reconnect…"));
   const create = mode === "create";
-  const databaseURL = `postgresql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}/${encodeURIComponent(database)}?sslmode=${tls}`;
   const request: ClusterSetupRequest = {
     mode,
-    databaseUrl: create ? databaseURL : override.trim(),
+    databaseUrl: create ? postgresConnectionUrl(connection) : override.trim(),
     token: create ? "" : token.trim(),
     replace,
   };
-  const valid = create
-    ? Boolean(
-        host.trim() &&
-        user.trim() &&
-        database.trim() &&
-        Number.isInteger(Number(port)) &&
-        Number(port) >= 1 &&
-        Number(port) <= 65535,
-      )
-    : Boolean(token.trim());
+  const valid = create ? postgresConnectionValid(connection) : Boolean(token.trim());
 
   useEffect(() => {
-    if (!waiting) return;
+    if (!waiting && !applying) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout>;
@@ -173,28 +170,30 @@ function SetupWizard({
       try {
         const state = await api.clusterSetupStatus(signal);
         if (signal.aborted) return;
-        if (state.state === "complete") {
+        setBackingUp(state.state === "backing_up");
+        if (waiting && state.state === "complete") {
           onComplete();
           onClose();
           return;
         }
-        if (state.state === "idle") {
+        if (waiting && state.state === "idle") {
           setWaiting(false);
           setStep(0);
           setError(t("No setup is pending. Check the connection and try again."));
           return;
         }
-        if (state.state === "failed") {
+        if (waiting && state.state === "failed") {
           setWaiting(false);
           setStep(0);
           setError(
             state.message
-              ? translateSetupMessage(state.message)
+              ? translateSetupMessage(state.message, state.params)
               : t("Cluster setup failed. Try again."),
           );
           return;
         }
-        if (state.message) setMessage(translateSetupMessage(state.message));
+        if (state.state !== "backing_up" && state.message)
+          setMessage(translateSetupMessage(state.message));
       } catch (e) {
         // A joined server now requires the cluster owner's credential.
         if (!signal.aborted && e instanceof ApiError && (e.status === 401 || e.status === 403)) {
@@ -217,7 +216,7 @@ function SetupWizard({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [waiting, onClose, onComplete]);
+  }, [applying, waiting, onClose, onComplete]);
 
   const check = async () => {
     setBusy(true);
@@ -236,7 +235,7 @@ function SetupWizard({
     setError("");
     try {
       await api.applyClusterSetup(request);
-      setPassword("");
+      setConnection((current) => ({ ...current, password: "" }));
       setToken("");
       setOverride("");
       setWaiting(true);
@@ -313,6 +312,11 @@ function SetupWizard({
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         ) : null}
+        {applying && backingUp ? (
+          <p className="text-sm text-fg-muted" role="status">
+            {t("Creating a backup of this server…")}
+          </p>
+        ) : null}
         {step === 0 ? (
           create ? (
             <>
@@ -324,66 +328,11 @@ function SetupWizard({
                   )}
                 </p>
               </div>
-              <div className="grid grid-cols-[1fr_6rem] gap-3">
-                <Field label={t("Database host")} htmlFor="cluster-host">
-                  <Input
-                    id="cluster-host"
-                    value={host}
-                    placeholder="db.lan"
-                    onChange={(e) => setHost(e.target.value.trim())}
-                  />
-                </Field>
-                <Field label={t("Port")} htmlFor="cluster-port">
-                  <Input
-                    id="cluster-port"
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={port}
-                    onChange={(e) => setPort(e.target.value)}
-                  />
-                </Field>
-              </div>
-              <Field label={t("Database name")} htmlFor="cluster-db">
-                <Input
-                  id="cluster-db"
-                  value={database}
-                  onChange={(e) => setDatabase(e.target.value)}
-                />
-              </Field>
-              <Field label={t("Database user")} htmlFor="cluster-user">
-                <Input
-                  id="cluster-user"
-                  value={user}
-                  onChange={(e) => setUser(e.target.value)}
-                  autoComplete="off"
-                />
-              </Field>
-              <Field label={t("Database password")} htmlFor="cluster-password">
-                <SecretInput id="cluster-password" value={password} onChange={setPassword} />
-              </Field>
-              <Field label={t("Database encryption")} htmlFor="cluster-tls">
-                <Select
-                  sheetTitle={t("Database encryption")}
-                  aria-label={t("Database encryption")}
-                  id="cluster-tls"
-                  value={tls}
-                  onChange={(e) => setTLS(e.target.value)}
-                >
-                  <option value="verify-full">{t("Verify TLS certificate and hostname")}</option>
-                  <option value="require">{t("TLS without certificate verification")}</option>
-                  <option value="disable">{t("No TLS (credentials are sent unencrypted)")}</option>
-                </Select>
-                {tls !== "verify-full" ? (
-                  <p className="mt-2 text-sm text-warning" role="alert">
-                    {tls === "disable"
-                      ? t("Database traffic and credentials will be sent without encryption.")
-                      : t(
-                          "TLS encrypts traffic, but this mode does not verify the database server’s identity.",
-                        )}
-                  </p>
-                ) : null}
-              </Field>
+              <PostgresConnectionForm
+                idPrefix="cluster"
+                value={connection}
+                onChange={setConnection}
+              />
             </>
           ) : (
             <>
@@ -444,8 +393,8 @@ function SetupWizard({
               <li>
                 {create
                   ? t("Move your data to {database} on {host}. Keep the same server identity.", {
-                      database,
-                      host,
+                      database: connection.name,
+                      host: connection.host,
                     })
                   : t(
                       "Adopt the cluster’s identity, viewers and settings. This server’s existing history is not merged.",
@@ -468,7 +417,9 @@ function SetupWizard({
           <div className="space-y-4 py-8 text-center" role="status">
             <Server size={36} className="mx-auto animate-pulse text-primary" />
             <h3 className="text-base font-semibold text-fg">{t("Starting your cluster node")}</h3>
-            <p className="text-sm text-fg-muted">{message}</p>
+            <p className="text-sm text-fg-muted">
+              {backingUp ? t("Creating a backup of this server…") : message}
+            </p>
             <p className="text-xs text-fg-muted">
               {t(
                 "The connection may be unavailable while data is copied. This page reconnects automatically.",

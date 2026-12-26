@@ -34,21 +34,7 @@ func (i *instance) addQualityPaths(ctx context.Context, a frontend.SessionAccess
 	if !ok {
 		return
 	}
-	if provider, ok := i.host.Sessions.(interface {
-		QualityLimitations(context.Context, frontend.SessionAccess, string) ([]frontend.QualityLimitation, error)
-	}); ok {
-		if limits, err := provider.QualityLimitations(ctx, a, id); err == nil {
-			filtered := make([]frontend.QualityLimitation, 0, len(limits))
-			for _, l := range limits {
-				if l.Height > 0 {
-					filtered = append(filtered, l)
-				}
-			}
-			if len(filtered) > 0 {
-				s.plan["qualityLimitations"] = filtered
-			}
-		}
-	}
+	i.refreshQualityLimitations(ctx, a, id, s)
 	rungs, err := q.QualityRungs(ctx, a, id)
 	if err != nil || len(rungs) == 0 {
 		return
@@ -62,6 +48,35 @@ func (i *instance) addQualityPaths(ctx context.Context, a frontend.SessionAccess
 	}
 	s.plan["paths"] = paths
 	s.plan["fallback"] = object{"state": "idle"}
+}
+
+func (i *instance) refreshQualityLimitations(ctx context.Context, a frontend.SessionAccess, id string, s *playSession) {
+	provider, ok := i.host.Sessions.(interface {
+		QualityLimitations(context.Context, frontend.SessionAccess, string) ([]frontend.QualityLimitation, error)
+	})
+	if !ok {
+		return
+	}
+	limits, err := provider.QualityLimitations(ctx, a, id)
+	if err != nil {
+		return
+	}
+	filtered := make([]frontend.QualityLimitation, 0, len(limits))
+	for _, l := range limits {
+		if l.Height > 0 {
+			filtered = append(filtered, l)
+		}
+	}
+	if len(filtered) == 0 {
+		delete(s.plan, "qualityLimitations")
+	} else {
+		s.plan["qualityLimitations"] = filtered
+	}
+}
+
+func (i *instance) refreshRestartedOutput(ctx context.Context, a frontend.SessionAccess, id string, s *playSession) {
+	i.refreshOutput(ctx, id, s)
+	i.refreshQualityLimitations(ctx, a, id, s)
 }
 
 const adaptivePathID = "adaptive-hls"
@@ -232,7 +247,7 @@ func (i *instance) prepareFallback(w http.ResponseWriter, r *http.Request, v *fr
 	}
 	for _, p := range s.plan["paths"].([]object) {
 		if p["id"] == pathID {
-			p["url"] = fixedQualityURL(url, p, chosen.ID)
+			p["url"] = fixedQualityURL(url, chosen.ID)
 			p["readiness"] = "ready"
 			p["timelineOriginSeconds"] = origin.Seconds()
 		}
@@ -336,17 +351,11 @@ func (s *playSession) rungFor(path object) string {
 	return s.qualityRungs[id]
 }
 
-func fixedQualityURL(url string, path object, rung string) string {
+func fixedQualityURL(url string, rung string) string {
 	master, _, _ := strings.Cut(url, "?")
-	quality, _ := path["quality"].(object)
-	switch quality["dynamicRange"] {
-	case "hdr10", "hlg":
-		// A bare media playlist cannot advertise the rendition's decoder
-		// and video range to AVPlayer before it opens the stream.
-		return master + "?rendition=" + rung
-	default:
-		return strings.TrimSuffix(master, "master.m3u8") + rung + "/index.m3u8"
-	}
+	// Resolve the fixed choice through the current master so the rendition
+	// playlist and its media belong to the same HLS presentation.
+	return master + "?rendition=" + rung
 }
 
 func hlsDirectory(url string) string {

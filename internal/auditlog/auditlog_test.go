@@ -182,6 +182,64 @@ func TestEventEntryRedactsAndSkipsNoise(t *testing.T) {
 	}
 }
 
+func TestCollectionRebuildAuditEntry(t *testing.T) {
+	registry := events.NewBuiltinRegistry()
+	for _, tc := range []struct {
+		name    string
+		payload string
+		label   string
+	}{
+		{"unchanged", `{"unchanged":true,"added":0,"removed":0}`, ""},
+		{"older publisher", `{"added":0,"removed":0}`, ""},
+		{"membership changed", `{"collectionName":"Movies / TV","added":4,"removed":2}`, "Movies / TV rebuilt: 4 added, 2 removed"},
+		{"removals only", `{"collectionName":"Movies / TV","added":0,"removed":2}`, "Movies / TV rebuilt: 0 added, 2 removed"},
+		{"error with no changes", `{"collectionName":"Movies / TV","added":0,"removed":0,"error":"private error"}`, "Movies / TV rebuild failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry, ok := EventEntry(events.Envelope{
+				Type: events.EventLibraryCollectionRebuilt, Payload: json.RawMessage(tc.payload),
+			}, registry)
+			if ok != (tc.label != "") || entry.Label != tc.label {
+				t.Fatalf("entry = %+v, kept = %v, want label %q", entry, ok, tc.label)
+			}
+			if ok && (entry.Target != "Movies / TV" || strings.Contains(string(entry.Details), "private error")) {
+				t.Fatalf("unexpected target or details: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestRoutineLifecycleAndGuideAuditEntries(t *testing.T) {
+	registry := events.NewBuiltinRegistry()
+	for _, tc := range []struct {
+		name, eventType, payload, category string
+	}{
+		{"server started", events.EventSystemServerStarted, `{}`, ""},
+		{"server crashed", events.EventSystemServerCrashed, `{}`, "system"},
+		{"playback started", events.EventPlaybackSessionStarted, `{}`, ""},
+		{"playback completed", events.EventPlaybackSessionCompleted, `{}`, ""},
+		{"playback stopped", events.EventPlaybackSessionStopped, `{"stopReason":"client_stopped"}`, ""},
+		{"failed start stopped", events.EventPlaybackSessionStopped, `{"stopReason":"failed_start"}`, "playback"},
+		{"playback failure", events.EventPlaybackSessionFailed, `{}`, "playback"},
+		{"playback failover", events.EventPlaybackSourceFailover, `{}`, "playback"},
+		{"scheduled guide refreshed", events.EventLiveTVGuideRefreshed, `{"scheduled":true}`, ""},
+		{"manual guide refreshed", events.EventLiveTVGuideRefreshed, `{"scheduled":false}`, "livetv"},
+		{"older guide refresh", events.EventLiveTVGuideRefreshed, `{}`, "livetv"},
+		{"guide failed", events.EventLiveTVGuideFailed, `{}`, "livetv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry, ok := EventEntry(events.Envelope{Type: tc.eventType, Payload: json.RawMessage(tc.payload)}, registry)
+			if ok != (tc.category != "") || entry.Category != tc.category {
+				t.Fatalf("entry = %+v, kept = %v, want category %q", entry, ok, tc.category)
+			}
+			if ok && tc.eventType == events.EventPlaybackSessionStopped &&
+				(entry.Label != "Playback didn't start" || !strings.Contains(string(entry.Details), `"stopReason":"failed_start"`)) {
+				t.Fatalf("failed start label or reason missing: %+v, details %s", entry, entry.Details)
+			}
+		})
+	}
+}
+
 func TestWatchStoresBusEvents(t *testing.T) {
 	ctx := context.Background()
 	s := NewStore(store.OpenTest(t))
@@ -222,5 +280,37 @@ func TestAuditTableOnExistingDatabase(t *testing.T) {
 	defer db.Close()
 	if err := NewStore(db).Add(ctx, Entry{Category: "console", Action: "PUT config", Label: "Config"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFirstCleaningWaitsForTheStartToSettle(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	then := time.Now().Add(-DefaultRetention - time.Hour)
+	before := NewStore(db)
+	before.now = func() time.Time { return then }
+	if err := before.Add(ctx, Entry{At: then, Category: "x", Action: "a", Label: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	entries := func() (n int) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	settled := make(chan struct{})
+	starting := NewStore(db)
+	starting.StartSettling(settled)
+	starting.Close() // returns once the writer has ended
+	if entries() != 1 {
+		t.Fatal("the log was cleaned beside the first pages")
+	}
+	close(settled)
+	later := NewStore(db)
+	t.Cleanup(later.Close)
+	later.StartSettling(settled)
+	for entries() != 0 {
+		time.Sleep(time.Millisecond)
 	}
 }

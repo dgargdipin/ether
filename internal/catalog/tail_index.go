@@ -319,6 +319,7 @@ type tailState struct {
 	dir      string
 	free     func(string) (int64, error)
 	loadOnce sync.Once
+	loaded   chan struct{} // closed after the saved snapshot has been opened
 
 	mu      sync.Mutex
 	builtAt time.Time

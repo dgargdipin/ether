@@ -17,11 +17,14 @@ func (m *Manager) checkVersionSwitchLocked(active string, next identity) error {
 	return nil
 }
 
-func (m *Manager) releaseReservation(id identity) {
+func (m *Manager) releaseReservation(ctx context.Context, id identity) {
 	m.mu.Lock()
+	localOnly := m.reservations[id].localOnly
 	m.unreserveLocked(id)
 	m.mu.Unlock()
-	m.reg.poke()
+	if !localOnly {
+		m.reg.pokeContext(ctx)
+	}
 }
 
 // ReserveVersionSwitch checks viewing capacity when a prepared source is
@@ -53,7 +56,7 @@ func (m *Manager) ReserveVersionSwitch(ctx context.Context, id, active string) (
 	if err := m.reserve(ctx, &s.user, caps, claim); err != nil {
 		return nil, err
 	}
-	release := func() { m.releaseReservation(claim) }
+	release := func() { m.releaseReservation(ctx, claim) }
 	if !s.current().usesUsenet() {
 		return release, nil
 	}

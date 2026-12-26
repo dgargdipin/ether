@@ -13,8 +13,12 @@
     grid-row: 2;
   }
 
-  .paged-table-results > div > input[type="search"] {
+  .paged-table-results > div > input[type="search"],
+  .paged-table-results > div > .paged-table-mobile-controls {
     grid-column: 1 / -1;
+    justify-self: stretch;
+    width: 100%;
+    max-width: none;
   }
 }
 

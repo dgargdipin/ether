@@ -140,7 +140,7 @@ export function IndexerUsageDetails({
         />
         <DailyMeter used={usage.today.grabs} limit={usage.dailyGrabs} kind="grabs" />
       </div>
-      <dl className="grid grid-cols-3 gap-x-6 gap-y-1 text-xs sm:max-w-xl">
+      <dl className="grid grid-cols-3 gap-x-3 gap-y-1 text-xs sm:max-w-xl sm:gap-x-6">
         {USAGE_PERIODS.map((p) => (
           <div key={p.value} className="min-w-0">
             <dt className="text-fg-subtle">{p.label}</dt>

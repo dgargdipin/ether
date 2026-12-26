@@ -28,21 +28,7 @@ func retireTestQueues(t *testing.T) (*PlayQueues, *sql.DB) {
 	return qs, db
 }
 
-func countLockedDecodes(t *testing.T) *int {
-	t.Helper()
-	n := 0
-	orig := lockedQueueClient
-	lockedQueueClient = func(ctx context.Context, tx *sql.Tx, id int64) (string, error) {
-		n++
-		return orig(ctx, tx, id)
-	}
-	t.Cleanup(func() { lockedQueueClient = orig })
-	return &n
-}
-
-// Creating a queue must not decode every other queue blob while it holds the
-// cluster-wide counter lock.
-func TestCreateSharedDecodesNoQueueBlobsUnderCounterLock(t *testing.T) {
+func TestCreateSharedRetiresOnlyPreviousQueueForClient(t *testing.T) {
 	qs, db := retireTestQueues(t)
 	now := time.Now()
 	for i := 0; i < 20; i++ {
@@ -50,12 +36,8 @@ func TestCreateSharedDecodesNoQueueBlobsUnderCounterLock(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	decodes := countLockedDecodes(t)
 	if _, err := qs.CreateWith(1, "client-3", []core.RatingKey{core.MovieKey(2)}, now, nil); err != nil {
 		t.Fatal(err)
-	}
-	if *decodes != 0 {
-		t.Fatalf("%d queue blobs decoded under the counter lock", *decodes)
 	}
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM plex_playqueues WHERE user_id=1`).Scan(&n); err != nil || n != 20 {
@@ -63,9 +45,8 @@ func TestCreateSharedDecodesNoQueueBlobsUnderCounterLock(t *testing.T) {
 	}
 }
 
-// A queue created or taken after the pre-lock read is still judged by its
-// current owner under the lock.
-func TestRetireQueueClientRechecksRowsChangedSincePreRead(t *testing.T) {
+// Retirement uses current persisted ownership, including a reassigned queue.
+func TestRetireQueueClientUsesCurrentOwnership(t *testing.T) {
 	qs, db := retireTestQueues(t)
 	now := time.Now()
 	a, err := qs.CreateWith(1, "other", []core.RatingKey{core.MovieKey(1)}, now, nil)
@@ -76,8 +57,6 @@ func TestRetireQueueClientRechecksRowsChangedSincePreRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale := map[int64]queueClient{a.ID: {rev: a.Rev, client: "other"}} // b is missing
-	// a is taken by "mine" after the read: its rev moves on.
 	if _, ok := qs.Take(a.ID, 1, "mine", now); !ok {
 		t.Fatal("take failed")
 	}
@@ -92,7 +71,7 @@ func TestRetireQueueClientRechecksRowsChangedSincePreRead(t *testing.T) {
 		client string
 		want   int64
 	}{{"mine", a.ID}, {"late", b.ID}} {
-		got, err := retireQueueClient(ctx, tx, 1, c.client, 0, stale)
+		got, err := retireQueueClient(ctx, tx, store.DialectOf(db), 1, c.client, 0)
 		if err != nil || len(got) != 1 || got[0] != c.want {
 			t.Fatalf("client %q: retired %v, %v; want [%d]", c.client, got, err, c.want)
 		}

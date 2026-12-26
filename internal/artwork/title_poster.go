@@ -20,12 +20,15 @@ type TitlePoster struct {
 	Key           string // rating key; picks the accent and keys the cache
 	Title         string
 	OriginalTitle string
-	Year          int
-	Show          bool
+	// Subtitle overrides the media label, for example with the station name.
+	Subtitle string
+	Year     int
+	Show     bool
 	// Kind overrides the FILM/SERIES label for non-video media (BOOK,
 	// AUDIOBOOK, ALBUM, SONG, ARTIST, PODCAST).
-	Kind  string
-	Width int
+	Kind   string
+	Width  int
+	Square bool
 }
 
 // generatedAccents are rich, mid-dark tones white type reads well on.
@@ -48,7 +51,9 @@ func (p TitlePoster) Request() PosterRequest {
 		kind = p.Kind
 	}
 	subtitle := kind
-	if p.Year > 0 {
+	if p.Subtitle != "" {
+		subtitle = p.Subtitle
+	} else if p.Year > 0 {
 		subtitle += " · " + strconv.Itoa(p.Year)
 	}
 	title := drawableTitle(p.Title, p.OriginalTitle)
@@ -67,6 +72,7 @@ func (p TitlePoster) Request() PosterRequest {
 		Mode:     "type",
 		Accent:   generatedAccents[h.Sum32()%uint32(len(generatedAccents))],
 		Width:    p.Width,
+		Square:   p.Square || isSquarePosterKind(kind),
 	}
 }
 
@@ -78,6 +84,9 @@ func (p TitlePoster) Stamp() string {
 	r := p.Request()
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(r.Title + "\x00" + r.Subtitle + "\x00" + r.Accent))
+	if r.Square {
+		_, _ = h.Write([]byte("\x00sq"))
+	}
 	return "g" + strconv.FormatUint(h.Sum64(), 36)
 }
 
@@ -127,7 +136,70 @@ func ForTitle(t *core.Title) (TitlePoster, bool) {
 	if year == 0 && !t.Released.IsZero() {
 		year = t.Released.Year()
 	}
-	return TitlePoster{Key: t.Key.String(), Title: t.Title, OriginalTitle: t.OriginalTitle, Year: year, Show: t.Type == core.TypeShow, Kind: mediaPosterKind(t)}, true
+	kind := mediaPosterKind(t)
+	return TitlePoster{
+		Key:           t.Key.String(),
+		Title:         t.Title,
+		OriginalTitle: t.OriginalTitle,
+		Year:          year,
+		Show:          t.Type == core.TypeShow,
+		Kind:          kind,
+		Square:        isSquarePosterTitle(t, kind),
+	}, true
+}
+
+// ForMusicFallback builds a square generated placeholder for a music artist,
+// album, or track that has no real cover artwork anywhere.
+func ForMusicFallback(t *core.Title, fallbackKind string) TitlePoster {
+	year := t.Year
+	if year == 0 && !t.Released.IsZero() {
+		year = t.Released.Year()
+	}
+	kind := mediaPosterKind(t)
+	if kind == "" {
+		kind = fallbackKind
+	}
+	if kind == "" {
+		kind = "MUSIC"
+	}
+	return TitlePoster{
+		Key:           t.Key.String(),
+		Title:         t.Title,
+		OriginalTitle: t.OriginalTitle,
+		Year:          year,
+		Show:          t.Type == core.TypeShow,
+		Kind:          kind,
+		Square:        true,
+	}
+}
+
+func isSquarePosterKind(kind string) bool {
+	switch kind {
+	case "ARTIST", "ALBUM", "SONG", "MUSIC":
+		return true
+	}
+	return false
+}
+
+func isSquarePosterTitle(t *core.Title, kind string) bool {
+	if isSquarePosterKind(kind) {
+		return true
+	}
+	if t == nil {
+		return false
+	}
+	if t.MediaClass == core.MediaClassMusic {
+		return true
+	}
+	switch t.MediaRole {
+	case core.MediaRoleArtist, core.MediaRoleAlbum, core.MediaRoleTrack:
+		return true
+	}
+	switch t.MBItemType {
+	case "MusicArtist", "MusicAlbum", "Audio":
+		return true
+	}
+	return t.KindPresentation != nil && t.KindPresentation.CardShape == core.CardSquare
 }
 
 // mediaPosterKind labels a generated poster for non-video media by what the

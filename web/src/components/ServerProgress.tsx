@@ -2,6 +2,7 @@ import { Alert, AlertDescription, AlertTitle, Progress, cn } from "@braedonsaund
 import { Check, X } from "lucide-react";
 import { useEffect, useReducer, useState, type ReactNode } from "react";
 import { t } from "../i18n";
+import { formatPercent } from "../lib/format";
 import { startupStatus, type StartupStatus } from "../lib/ops";
 import {
   reconnect,
@@ -11,7 +12,14 @@ import {
   type ReconnectState,
   type ReconnectStep,
 } from "../lib/reconnect";
-import { clock, failureText, phaseText, stepLabel } from "../lib/startup-text";
+import {
+  clock,
+  failureText,
+  phaseText,
+  stepLabel,
+  stopDetail,
+  workTitle,
+} from "../lib/startup-text";
 
 const POLL_MS = 1000;
 
@@ -24,15 +32,17 @@ export function useServerReconnect({
   baseline,
   waitForIdle = false,
   enabled = true,
+  stopWhenReady = true,
 }: {
   baseline: string | null;
   waitForIdle?: boolean;
   enabled?: boolean;
+  stopWhenReady?: boolean;
 }): ReconnectState {
   const [state, dispatch] = useReducer(reconnect, undefined, () =>
     reconnectInit(baseline, waitForIdle, Date.now()),
   );
-  const finished = state.step === "done";
+  const finished = stopWhenReady && state.step === "done";
   // Following starts afresh whenever what it follows changes.
   useEffect(() => {
     if (enabled) dispatch({ type: "reset", baseline, waitForIdle, at: Date.now() });
@@ -46,9 +56,9 @@ export function useServerReconnect({
       const abort = window.setTimeout(() => ctl.abort(), 4000);
       try {
         const status = await startupStatus(ctl.signal);
-        if (live) dispatch({ type: "status", status });
+        if (live) dispatch({ type: "status", status, at: Date.now() });
       } catch {
-        if (live) dispatch({ type: "unreachable" });
+        if (live) dispatch({ type: "unreachable", at: Date.now() });
       } finally {
         window.clearTimeout(abort);
         if (live) {
@@ -66,6 +76,58 @@ export function useServerReconnect({
   return state;
 }
 
+/** A percentage is local to the work named under the bar. */
+export function RestoreProgress({
+  status,
+  upload,
+  starting = false,
+}: {
+  status?: StartupStatus | null;
+  upload?: number | null;
+  starting?: boolean;
+}) {
+  const phase = status?.phase;
+  const label =
+    upload != null
+      ? t("Uploading backup")
+      : !starting
+        ? t("Checking the backup")
+        : phase === "restoring" || phase === "importing"
+          ? t("Restoring the database")
+          : phase === "rebuilding"
+            ? status?.task
+              ? workTitle(status.task)
+              : t("Rebuilding indexes")
+            : status &&
+                (phase === "migrating" ||
+                  phase === "backing_up" ||
+                  phase === "checking_integrity" ||
+                  phase === "waiting_database")
+              ? phaseText(status).title
+              : t("Starting Ether");
+  const work = !starting
+    ? status?.backupCheck
+    : phase === "importing" || phase === "rebuilding" || phase === "migrating"
+      ? status
+      : null;
+  const migrations = starting && phase === "migrating" && !work?.total;
+  const total = migrations ? (status?.steps ?? 0) : (work?.total ?? 0);
+  const completed = migrations ? Math.max(0, (status?.step ?? 1) - 1) : (work?.completed ?? 0);
+  const value =
+    upload ?? (total > 0 ? Math.min(100, Math.floor((100 * completed) / total)) : undefined);
+  return (
+    <div className="min-w-0 space-y-2">
+      <Progress value={value} aria-label={label} />
+      <div className="flex justify-between gap-2 text-sm text-fg-muted">
+        <span role="status">{label}</span>
+        {value !== undefined ? (
+          <span className="tabular-nums">{formatPercent(value / 100)}</span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 /** Re-renders every second, for elapsed clocks and countdowns. */
 function useNow(active = true): number {
   const [now, setNow] = useState(() => Date.now());
@@ -80,7 +142,8 @@ function useNow(active = true): number {
 /** One line under the active step: what the server is doing right now. */
 function liveDetail(step: ReconnectStep, status: StartupStatus | null, now: number): string {
   if (step === "waiting") return t("Ether restarts as soon as nobody is watching.");
-  if (step === "stopping") return t("Finishing requests in progress, then stopping…");
+  if (step === "stopping")
+    return status ? stopDetail(status) : t("Finishing requests in progress, then stopping…");
   if (!status) return t("Waiting for Ether to come back…");
   return phaseText(status, now).detail;
 }
@@ -106,11 +169,15 @@ export function ServerProgress({
   const now = useNow(state.step !== "done");
   const steps = reconnectSteps(kind, state);
   const status = state.status;
-  // A cold start is timed by the server (it began before this page loaded).
+  const stoppingStarted = Date.parse(status?.stoppingStarted ?? "");
   const elapsed =
-    kind === "startup" && status
-      ? Math.max(status.elapsedSeconds, (now - Date.parse(status.started)) / 1000)
-      : (now - state.since) / 1000;
+    state.step === "stopping"
+      ? Number.isFinite(stoppingStarted)
+        ? Math.max(status?.elapsedSeconds ?? 0, (now - stoppingStarted) / 1000)
+        : (now - (state.stopObservedAt ?? state.since)) / 1000
+      : status
+        ? Math.max(status.elapsedSeconds, (now - Date.parse(status.started)) / 1000)
+        : (now - state.since) / 1000;
   const migrating = status?.total ? (status.completed ?? 0) / status.total : null;
   const label =
     kind === "restore"
@@ -133,6 +200,7 @@ export function ServerProgress({
           (step, i, all) => {
             const st = stepState(step, state);
             const last = i === all.length - 1;
+            const restoreBar = step === "restoring" || (kind === "restore" && step === "starting");
             return (
               <li
                 key={step}
@@ -174,14 +242,27 @@ export function ServerProgress({
                             : t("(not started)")}
                     </span>
                   </p>
-                  {st === "current" ? (
+                  {st === "current" &&
+                  !restoreBar &&
+                  !(kind === "startup" && step === "stopping") ? (
                     <p className="mt-0.5 text-sm text-fg-muted" role="status" aria-live="polite">
                       {step === "starting" && status && kind !== "startup"
                         ? phaseText(status, now).title
                         : liveDetail(step, status, now)}
                     </p>
                   ) : null}
-                  {st === "current" && step === "starting" && status?.phase ? (
+                  {st === "current" && restoreBar ? (
+                    <div className="mt-2.5">
+                      <RestoreProgress status={status} starting />
+                      {status?.phase === "waiting_database" ? (
+                        <WaitingForDatabase status={status} />
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {st === "current" &&
+                  kind !== "restore" &&
+                  step === "starting" &&
+                  status?.phase ? (
                     <div className="mt-2.5 space-y-1.5">
                       <Progress
                         value={migrating !== null ? Math.round(migrating * 100) : undefined}
@@ -228,7 +309,10 @@ export function ServerProgress({
           </span>
         </p>
       ) : null}
-      {state.slow && state.step !== "failed" && state.step !== "done" ? (
+      {state.slow &&
+      state.step !== "waiting" &&
+      state.step !== "failed" &&
+      state.step !== "done" ? (
         <Alert variant="info" role="status">
           <AlertTitle>{t("This is taking longer than usual")}</AlertTitle>
           <AlertDescription>
@@ -311,9 +395,23 @@ export function DoneHero({ title, children }: { title: string; children?: ReactN
  * A failed start: what happened and what to do, and the technical detail
  * once the owner has signed in on the startup page.
  */
-export function StartFailure({ status, detail }: { status: StartupStatus; detail?: string }) {
+export function StartFailure({
+  status,
+  detail,
+  title: titleOverride,
+  body: bodyOverride,
+  nextStep,
+}: {
+  status: StartupStatus;
+  detail?: string;
+  title?: string;
+  body?: string;
+  nextStep?: string;
+}) {
   const now = useNow();
-  const { title, body } = failureText(status);
+  const defaults = failureText(status);
+  const title = titleOverride ?? defaults.title;
+  const body = bodyOverride ?? defaults.body;
   const retry = status.retryAt
     ? Math.max(0, Math.ceil((Date.parse(status.retryAt) - now) / 1000))
     : 0;
@@ -322,6 +420,7 @@ export function StartFailure({ status, detail }: { status: StartupStatus; detail
       <AlertTitle>{title}</AlertTitle>
       <AlertDescription>
         <span className="block">{body}</span>
+        {nextStep ? <span className="mt-1.5 block">{nextStep}</span> : null}
         {retry > 0 ? (
           <span className="mt-2 block text-xs opacity-90">
             {t("Ether tries again by itself in {time}.", { time: clock(retry) })}

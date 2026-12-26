@@ -7,6 +7,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
+// TitleWatchLookup returns the fully watched titles in a viewer's candidate set.
+type TitleWatchLookup func(context.Context, *User, []Title) (map[RatingKey]bool, error)
+
 // HomeSituation carries local time for row ranking and client context for impressions.
 type HomeSituation struct {
 	Device        string   // Device class recorded with impressions.
@@ -69,13 +72,17 @@ type NeutralImpression struct {
 	Item               RatingKey // Parent item for detail rows.
 	Placement, ViewID  string
 	Entries            []NeutralEntryRef
+	// EntryOffset is where Entries[0] sits in the delivered row. A card's
+	// receipt carries only its own entry, so it records its offset here.
+	EntryOffset int `json:",omitempty"`
 }
 
 // NeutralEntryRef identifies one delivered entry in a stable namespace.
 type NeutralEntryRef struct {
-	Kind, ID  string
-	Badge     string `json:"badge,omitempty"`
-	Watchlist bool   `json:"watchlist,omitempty"`
+	Kind, ID               string
+	Badge                  string `json:"badge,omitempty"`
+	Watchlist              bool   `json:"watchlist,omitempty"`
+	DetailCollectionMember bool   `json:"detailCollectionMember,omitempty"`
 }
 
 // NeutralImpressionSink records a validated server-issued row snapshot.

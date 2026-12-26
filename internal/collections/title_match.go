@@ -16,14 +16,44 @@ func init() {
 	store.Register("collections_title_match", 1, `
 CREATE INDEX IF NOT EXISTS collections_members_title_match ON collections_members(key);
 `)
+	// PostgreSQL: collections_members_title_match is the same index as collections_members_title; every write
+	// to the table kept both. PostgreSQL takes no index hints, so it goes,
+	// concurrently and after the server listens on a populated database.
+	store.RegisterPostgresIndexDrop("collections_title_match", 2, "collections_members_title_match")
 }
 
 // RekeyTitle moves explicit title sources and materialized members. The returned
 // collection IDs can be invalidated after the caller commits.
-func RekeyTitle(ctx context.Context, tx *sql.Tx, from, to core.RatingKey, ranges []core.TitleKeyRange) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,spec_json FROM collections_specs WHERE id IN
-		(SELECT spec_id FROM collections_members WHERE key=?
-		UNION SELECT spec_id FROM collections_title_refs WHERE title_key=?)`, int64(from), from.String())
+func RekeyTitle(ctx context.Context, tx *sql.Tx, dialect store.Dialect, from, to core.RatingKey, ranges []core.TitleKeyRange) ([]int64, error) {
+	if err := lockCollectionSpecWrites(ctx, tx, dialect); err != nil {
+		return nil, err
+	}
+	const direct = `SELECT spec_id FROM collections_members WHERE key=?
+		UNION SELECT spec_id FROM collections_title_refs WHERE title_key=?`
+	query := `SELECT id,spec_json,TRUE FROM collections_specs WHERE id IN (` + direct + `) ORDER BY id`
+	args := []any{int64(from), from.String()}
+	// Lock the whole set before the first UPDATE takes the release projection
+	// lock, including specs touched only by the member-key range updates.
+	if dialect == store.Postgres {
+		rangeJSON, err := json.Marshal(ranges)
+		if err != nil {
+			return nil, err
+		}
+		if len(ranges) == 0 {
+			rangeJSON = []byte("[]")
+		}
+		query = `WITH direct AS (` + direct + `), affected AS (
+			SELECT spec_id FROM direct
+			UNION SELECT m.spec_id
+			FROM jsonb_to_recordset(CAST(? AS jsonb)) AS r("First" BIGINT,"Last" BIGINT)
+			JOIN collections_members m ON m.key BETWEEN r."First" AND r."Last"
+		)
+		SELECT s.id,s.spec_json,s.id IN (SELECT spec_id FROM direct)
+		FROM collections_specs s WHERE s.id IN (SELECT spec_id FROM affected)
+		ORDER BY s.id FOR UPDATE OF s`
+		args = append(args, string(rangeJSON))
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -35,10 +65,13 @@ func RekeyTitle(ctx context.Context, tx *sql.Tx, from, to core.RatingKey, ranges
 	var affected []specRow
 	for rows.Next() {
 		var row specRow
-		if err := rows.Scan(&row.id, &row.raw); err != nil {
+		var rewriteSpec bool
+		if err := rows.Scan(&row.id, &row.raw, &rewriteSpec); err != nil {
 			return nil, err
 		}
-		affected = append(affected, row)
+		if rewriteSpec {
+			affected = append(affected, row)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

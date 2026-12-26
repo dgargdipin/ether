@@ -29,6 +29,7 @@ type resource struct {
 }
 
 func (i *instance) library(r *http.Request, v *frontend.Viewer, d frontend.Device, typ string) ([]frontend.Title, error) {
+	r = r.WithContext(frontend.WithStoredArtwork(r.Context()))
 	views, err := i.host.Experience.Views(r.Context(), v)
 	if err != nil {
 		return nil, err
@@ -77,6 +78,7 @@ func (i *instance) listChildren(r *http.Request, viewer *frontend.Viewer, device
 	case "movie":
 		return []resource{{name: node.name + ".mkv", key: node.key, kind: "file"}}, nil
 	case "show", "season", "collection":
+		r = r.WithContext(frontend.WithExportTitlesOnly(r.Context()))
 		titles, err := libpath.WalkTitles(r.Context(), 500, func(offset, limit int) (frontend.Page, error) {
 			return i.host.Experience.Children(r.Context(), viewer, device, node.key, frontend.ItemQuery{Offset: offset, Limit: limit})
 		})
@@ -228,7 +230,7 @@ func (i *instance) fileMetadata(r *http.Request, viewer *frontend.Viewer, device
 	if !ok {
 		return nil, ""
 	}
-	ctx := frontend.WithClientIP(r.Context(), ip)
+	ctx := frontend.WithExportTitlesOnly(frontend.WithClientIP(r.Context(), ip))
 	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: "webdav", ClientID: device.ID, Product: device.Product}, UserAgent: r.UserAgent()})
 	if err != nil {
 		return nil, ""

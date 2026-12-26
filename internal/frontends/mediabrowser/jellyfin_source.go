@@ -67,9 +67,6 @@ func (i *instance) applyViewerStreams(source map[string]any, media frontend.Medi
 	if selection.Audio >= 0 && selection.Audio < len(media.Streams) && media.Streams[selection.Audio].Type == "audio" {
 		source["DefaultAudioStreamIndex"] = media.Streams[selection.Audio].Index
 	}
-	if i.protocol != "jellyfin" {
-		return
-	}
 	if selection.Subtitle >= 0 && selection.Subtitle < len(media.Streams) && media.Streams[selection.Subtitle].Type == "subtitle" {
 		source["DefaultSubtitleStreamIndex"] = media.Streams[selection.Subtitle].Index
 		return

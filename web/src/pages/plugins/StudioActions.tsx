@@ -84,7 +84,7 @@ export function StudioActions({
       open={open}
       onOpenChange={setOpen}
       align="end"
-      className="w-64 p-1"
+      className="w-64 max-w-[calc(100vw-2rem)] p-1"
       trigger={
         <Button
           size="sm"

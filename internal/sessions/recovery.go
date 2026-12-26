@@ -24,16 +24,3 @@ func Recover[R any](ctx context.Context, table *BindingTable[R], playback any, i
 	}
 	return p.FailoverInput(ctx, entry.PlayID, inputURL, at)
 }
-
-// TranscodeFor finds the running encoder fed by a playback source.
-func TranscodeFor[R any](table *BindingTable[R], transcoder core.Transcoder, playID string) (core.HLSSession, bool) {
-	if transcoder == nil {
-		return nil, false
-	}
-	for _, id := range table.ByPlayID(playID) {
-		if hs, ok := transcoder.Session(id); ok && hs != nil {
-			return hs, true
-		}
-	}
-	return nil, false
-}

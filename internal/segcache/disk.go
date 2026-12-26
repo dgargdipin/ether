@@ -55,6 +55,18 @@ type pinsFile struct {
 	Pins    map[string][]string `json:"pins"`
 }
 
+// LocalDataEmpty reports whether a cache has no segment directory entries.
+// Treat unreadable data as potentially populated when choosing a startup path.
+func LocalDataEmpty(dir string) bool {
+	f, err := os.Open(filepath.Join(dir, dataDirName))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	defer f.Close()
+	_, err = f.Readdirnames(1)
+	return err == io.EOF
+}
+
 // releaseDirRel returns the release directory relative to the data dir.
 func releaseDirRel(releaseID string) string {
 	sum := sha256.Sum256([]byte(releaseID))
@@ -99,7 +111,7 @@ func writeSegmentTemp(dir string, seg int, head, data []byte) (string, error) {
 // data, then the payload, without joining head and data. The header and head
 // go out in one write; a head of up to segmentHeadInline bytes needs no
 // allocation.
-func writeSegmentParts(f *os.File, head, data []byte) error {
+func writeSegmentParts(f io.Writer, head, data []byte) error {
 	var inline [headerSize + segmentHeadInline]byte
 	b := inline[:0]
 	if len(head) > segmentHeadInline {
@@ -161,7 +173,22 @@ func readSegment(path string, size int64) ([]byte, error) {
 	return payload, nil
 }
 
-func readSegmentBytes(f *os.File, b []byte) error {
+func decodeSegment(b []byte, size int64) ([]byte, error) {
+	if size < 0 || int64(int(size)) != size || len(b) < headerSize || int64(len(b)) != size+headerSize || [4]byte(b[:4]) != headerMagic {
+		return nil, errCorrupt
+	}
+	if binary.LittleEndian.Uint64(b[8:16]) != uint64(size) {
+		return nil, errCorrupt
+	}
+	payload := make([]byte, int(size))
+	copy(payload, b[headerSize:])
+	if binary.LittleEndian.Uint32(b[4:8]) != crc32.Checksum(payload, castagnoli) {
+		return nil, errCorrupt
+	}
+	return payload, nil
+}
+
+func readSegmentBytes(f io.Reader, b []byte) error {
 	_, err := io.ReadFull(f, b)
 	if err == io.EOF || err == io.ErrUnexpectedEOF {
 		return errCorrupt
@@ -178,6 +205,10 @@ func peekSegment(path string, size int64, n int) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return peekOpenSegment(f, size, n)
+}
+
+func peekOpenSegment(f cacheFile, size int64, n int) ([]byte, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -197,17 +228,17 @@ func peekSegment(path string, size int64, n int) ([]byte, error) {
 }
 
 // writeFileAtomic writes data to path via a temp file in the same directory
-// and a rename. With sync the temp file is fsynced before the rename.
-func writeFileAtomic(path string, data []byte, sync bool) error {
+// and a rename. Nothing here is synced: the pieces aren't either, a file torn
+// by a power cut reads as corrupt and its film is fetched again. The first
+// piece of a film, for which somebody waits, comes after its release.json, and
+// a sync takes as long as a busy hard disk likes.
+func writeFileAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*"+tmpExt)
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	_, err = f.Write(data)
-	if err == nil && sync {
-		err = f.Sync()
-	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -229,7 +260,7 @@ func writeReleaseMeta(dir, releaseID string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(dir, metaFileName), b, true)
+	return writeFileAtomic(filepath.Join(dir, metaFileName), b)
 }
 
 func readReleaseMeta(dir string) (string, error) {

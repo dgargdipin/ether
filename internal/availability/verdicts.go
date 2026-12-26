@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -82,15 +83,16 @@ func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, any
 	policy := ev.Key()
 	digests := make([]string, len(pairs))
 	titles := map[core.RatingKey]string{}
+	judgedAt := s.now()
 	for i, p := range pairs {
 		td, seen := titles[p.t.Key]
 		if !seen {
-			td = titleDigest(p.t)
+			td = titleDigest(p.t, judgedAt)
 			titles[p.t.Key] = td
 		}
 		digests[i] = verdictDigest(td, p.r)
 	}
-	stored := s.storedVerdicts(ctx, policy, titles)
+	stored := s.storedVerdicts(ctx, policy, pairs, digests)
 	type group struct {
 		t       *core.Title
 		indexes []int
@@ -341,33 +343,50 @@ func verdictKey(key core.RatingKey, id, digest string) string {
 }
 
 // storedVerdicts maps verdictKey to the stored reason ("" accepts).
-func (s *Service) storedVerdicts(ctx context.Context, policy string, titles map[core.RatingKey]string) map[string]string {
+func (s *Service) storedVerdicts(ctx context.Context, policy string, pairs []feedPair, digests []string) map[string]string {
 	out := map[string]string{}
-	keys := make([]any, 0, len(titles))
-	for k := range titles {
-		keys = append(keys, int64(k))
-	}
-	for start := 0; start < len(keys); start += 500 {
-		batch := keys[start:min(start+500, len(keys))]
-		args := append([]any{policy}, batch...)
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,release_id,digest,reason FROM availability_verdicts WHERE policy=? AND rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
-		if err != nil {
-			return out
+	wanted := make(map[string]bool, len(pairs))
+	args := make([][3]any, 0, len(pairs))
+	for i, pair := range pairs {
+		key := verdictKey(pair.t.Key, pair.r.ID, digests[i])
+		if !wanted[key] {
+			wanted[key] = true
+			args = append(args, [3]any{int64(pair.t.Key), pair.r.ID, digests[i]})
 		}
-		for rows.Next() {
-			var key int64
-			var id, digest, reason string
-			if rows.Scan(&key, &id, &digest, &reason) == nil {
-				out[verdictKey(core.RatingKey(key), id, digest)] = reason
-			}
-		}
-		rows.Close()
 	}
+	if len(args) == 0 {
+		return out
+	}
+	encoded, _ := json.Marshal(args)
+	query := `SELECT v.rating_key,v.release_id,v.digest,v.reason FROM json_each(?) AS k
+		JOIN availability_verdicts v ON v.rating_key=json_extract(k.value,'$[0]')
+		AND v.release_id=json_extract(k.value,'$[1]') AND v.digest=json_extract(k.value,'$[2]')
+		WHERE v.policy=?`
+	if store.DialectOf(s.db) == store.Postgres {
+		query = `SELECT v.rating_key,v.release_id,v.digest,v.reason
+			FROM json_array_elements(CAST(? AS JSON)) AS k(value)
+			CROSS JOIN LATERAL (SELECT rating_key,release_id,digest,reason FROM availability_verdicts
+				WHERE policy=? AND rating_key=CAST(k.value->>0 AS BIGINT)
+				AND release_id=k.value->>1 AND digest=k.value->>2 OFFSET 0) v`
+	}
+	rows, err := s.db.QueryContext(ctx, query, string(encoded), policy)
+	if err != nil {
+		return out
+	}
+	for rows.Next() {
+		var key int64
+		var id, digest, reason string
+		if rows.Scan(&key, &id, &digest, &reason) == nil {
+			out[verdictKey(core.RatingKey(key), id, digest)] = reason
+		}
+	}
+	rows.Close()
 	s.verdictMu.Lock()
 	for _, m := range []map[string]verdictRow{s.verdictQueue.inflight, s.verdictQueue.pending} {
 		for _, r := range m {
-			if _, ok := titles[r.key]; ok && r.policy == policy {
-				out[verdictKey(r.key, r.id, r.digest)] = r.why
+			key := verdictKey(r.key, r.id, r.digest)
+			if r.policy == policy && wanted[key] {
+				out[key] = r.why
 			}
 		}
 	}
@@ -379,14 +398,18 @@ func (s *Service) storedVerdicts(ctx context.Context, policy string, titles map[
 // policy read: identity, names, year and dates, runtime (size sanity),
 // languages, genres and keywords (anime), countries and directors.
 // Popularity and artwork churn do not invalidate a verdict.
-func titleDigest(t *core.Title) string {
+func titleDigest(t *core.Title, now time.Time) string {
 	directors := make([]string, len(t.Directors))
 	for i, d := range t.Directors {
 		directors[i] = d.Name
 	}
-	b, _ := json.Marshal([]any{t.Key, t.Type, t.IDs, t.ShowKey, t.ShowIDs, t.ShowTitle, t.ShowOriginalTitle, t.ShowYear,
-		t.Season, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.Runtime, t.Genres,
-		t.Keywords, t.AlternativeTitles, t.ShowAlternativeTitles, t.Countries, t.Language, directors})
+	facts := []any{t.Key, t.Type, t.IDs, t.ShowKey, t.ShowIDs, t.ShowTitle, t.ShowOriginalTitle, t.ShowYear,
+		t.Season, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.PrimaryReleased, t.FirstPublicScreening, t.Runtime, t.Genres,
+		t.Keywords, t.AlternativeTitles, t.ShowAlternativeTitles, t.Countries, t.Language, directors}
+	if t.Type == core.TypeMovie {
+		facts = append(facts, releasepolicy.MoviePublicationFor(t, now))
+	}
+	b, _ := json.Marshal(facts)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }

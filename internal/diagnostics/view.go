@@ -60,22 +60,23 @@ type Preview struct {
 
 // CaptureView is the owner-console state of one capture.
 type CaptureView struct {
-	ID               string        `json:"id"`
-	State            string        `json:"state"`
-	AutoFinished     bool          `json:"autoFinished,omitempty"`
-	DeviceConfirmed  bool          `json:"deviceConfirmed"`
-	StartedAt        time.Time     `json:"startedAt"`
-	Deadline         time.Time     `json:"deadline"`
-	FinishedAt       *time.Time    `json:"finishedAt,omitempty"`
-	Category         string        `json:"category"`
-	Note             string        `json:"note,omitempty"`
-	IncludeTitles    bool          `json:"includeTitles"`
-	IncludeUsernames bool          `json:"includeUsernames"`
-	IncludeAddresses bool          `json:"includeAddresses"`
-	Device           *DeviceInfo   `json:"device,omitempty"`
-	Discovery        []DeviceInfo  `json:"discovery,omitempty"`
-	Observations     []Observation `json:"observations"`
-	Hypotheses       []Hypothesis  `json:"hypotheses"`
-	Coverage         []Gap         `json:"coverage"`
-	Preview          *Preview      `json:"preview,omitempty"`
+	Client           *ClientCaptureInfo `json:"client,omitempty"`
+	ID               string             `json:"id"`
+	State            string             `json:"state"`
+	AutoFinished     bool               `json:"autoFinished,omitempty"`
+	DeviceConfirmed  bool               `json:"deviceConfirmed"`
+	StartedAt        time.Time          `json:"startedAt"`
+	Deadline         time.Time          `json:"deadline"`
+	FinishedAt       *time.Time         `json:"finishedAt,omitempty"`
+	Category         string             `json:"category"`
+	Note             string             `json:"note,omitempty"`
+	IncludeTitles    bool               `json:"includeTitles"`
+	IncludeUsernames bool               `json:"includeUsernames"`
+	IncludeAddresses bool               `json:"includeAddresses"`
+	Device           *DeviceInfo        `json:"device,omitempty"`
+	Discovery        []DeviceInfo       `json:"discovery,omitempty"`
+	Observations     []Observation      `json:"observations"`
+	Hypotheses       []Hypothesis       `json:"hypotheses"`
+	Coverage         []Gap              `json:"coverage"`
+	Preview          *Preview           `json:"preview,omitempty"`
 }

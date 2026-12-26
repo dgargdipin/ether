@@ -1,11 +1,59 @@
-import type { ScreenSize } from "./screen";
 import { localized, t } from "../i18n";
 import { apiFetch } from "./api";
-import type { QualityProfile, ResolverTrace, ReleasePreferenceResult } from "./types";
+import type {
+  QualityProfile,
+  ResolverTrace,
+  ReleasePreferenceResult,
+  ReleaseOrigin,
+} from "./types";
 
 /** Release console API (/ether/api/releases): search, pins, blocklist, history. */
 
+export function releaseIndexerLabel(indexer: string, origin?: ReleaseOrigin): string {
+  return origin ? t("{origin} via {indexer}", { origin: origin.label, indexer }) : indexer;
+}
+
+export const NOT_MEDIA_FILE_REASON = "Not a media file";
+
 export function releaseReasonLabel(reason: string): string {
+  if (reason === "Posted before the film was shown anywhere") {
+    return t("Posted before the film was shown anywhere");
+  }
+  if (
+    reason === "Posted before the film was released for home viewing. This copy is likely fake."
+  ) {
+    return t("Posted before the film was released for home viewing. This copy is likely fake.");
+  }
+  if (reason === "Could not check which files are in this copy") {
+    return t("Could not check which files are in this copy");
+  }
+  if (reason === "This copy has no matching video file") {
+    return t("This copy has no matching video file");
+  }
+  if (
+    reason ===
+    "A ready copy arrived while the first copy was being checked. Ether switched when the first copy could not be confirmed."
+  ) {
+    return t(
+      "A ready copy arrived while the first copy was being checked. Ether switched when the first copy could not be confirmed.",
+    );
+  }
+  const runtime = /^Runtime (\d+) min doesn’t match the expected (\d+) min$/.exec(reason);
+  if (runtime) {
+    return t("Runtime {actual} min doesn’t match the expected {expected} min", {
+      actual: Number(runtime[1]),
+      expected: Number(runtime[2]),
+    });
+  }
+  if (reason === "Blocked for this title by the owner") {
+    return t("Blocked for this title by the owner");
+  }
+  if (reason === "air date mismatch" || reason === "rejected: air date mismatch") {
+    return t("The air date doesn’t match");
+  }
+  if (reason === NOT_MEDIA_FILE_REASON) {
+    return t("Not a media file");
+  }
   if (reason === "skipped: Always Usenet only uses Usenet") {
     return t("skipped: Always Usenet only uses Usenet");
   }
@@ -78,12 +126,13 @@ export interface HealthResult {
   healthy: boolean;
   reason?: string;
   duration?: number;
-  /** "check" (an owner check), "verified" (passed during playback) or "blocked". */
-  source: "check" | "verified" | "blocked";
+  source: "check" | "verified" | "blocked" | "rejected";
   blocked?: boolean;
 }
 
 export interface ConsoleRelease {
+  origin?: ReleaseOrigin;
+  runtimeRejectionId?: string;
   titleBlocked?: boolean;
   preferences?: ReleasePreferenceResult;
   release: Release;
@@ -110,6 +159,7 @@ type PinStatus = "" | "healthy" | "unhealthy" | "rejected" | "unavailable";
 export type PinUpkeep = "ready" | "missing" | "unknown";
 
 export interface Pin {
+  origin?: ReleaseOrigin;
   titleKey: string;
   titleName: string;
   release: Release;
@@ -132,6 +182,7 @@ export type PinBatchItem =
   { key: string; releaseId: string } | { key: string; infoHash: string; name?: string };
 
 export interface ConsoleSearch {
+  runtimeConsensus?: { releaseMinutes: number; catalogueMinutes: number };
   titleKey: string;
   titleName: string;
   profile: string;
@@ -146,6 +197,7 @@ export interface ConsoleSearch {
 }
 
 export interface ConsoleSeasonPack {
+  origin?: ReleaseOrigin;
   id: string;
   name: string;
   indexer: string;
@@ -168,6 +220,7 @@ export interface ConsoleSeasonEpisode {
 }
 
 export interface ConsoleSeasonSearch {
+  pinSearch?: string;
   seasonKey: string;
   showKey?: string;
   titleName: string;
@@ -195,7 +248,7 @@ export interface BlockEntry {
 }
 
 export interface HistoryRecord {
-  screen?: ScreenSize;
+  origin?: ReleaseOrigin;
   played?: boolean;
   playbackDevice?: string;
   playbackReason?: string;
@@ -260,40 +313,10 @@ export type ProfileMedia = typeof MEDIA_MOVIE | typeof MEDIA_TV;
  */
 export const PROFILE_MEDIA: readonly ProfileMedia[] = [MEDIA_MOVIE, MEDIA_TV];
 
-/** A profile's media. */
-export function profileMediaType(profile: { mediaType?: string }): string {
-  return profile.mediaType ?? MEDIA_ANY;
-}
-
 /** Whether a profile or rule scope applies when choosing for media ("" = unknown). */
 export function mediaApplies(scope: string | undefined, media: string | undefined): boolean {
   if (!media) return true;
   return !scope || scope === media;
-}
-
-/** "Movies", "Shows", or "Movies & shows" (a rule for every media). */
-export function mediaLabel(media: string | undefined): string {
-  if (media === MEDIA_MOVIE) return t("Movies");
-  if (media === MEDIA_TV) return t("Shows");
-  return t("Movies & shows");
-}
-
-/**
- * Profile names a client rule for media can pick. A movie and a TV profile
- * may share a name; a rule for every media names one that each media has,
- * and each media uses its own profile of that name.
- */
-export function ruleProfileNames(
-  profiles: { name: string; mediaType?: string }[] | null | undefined,
-  media: string | undefined,
-): string[] {
-  const list = profiles ?? [];
-  const names = [...new Set(list.map((p) => p.name))];
-  return names.filter((name) =>
-    (media ? [media] : PROFILE_MEDIA).every((m) =>
-      list.some((p) => p.name === name && p.mediaType === m),
-    ),
-  );
 }
 
 /** The media an import app's profiles describe. */
@@ -306,14 +329,6 @@ export function appForMedia(media: string | undefined): StarrApp | null {
   if (media === MEDIA_MOVIE) return "radarr";
   if (media === MEDIA_TV) return "sonarr";
   return null;
-}
-
-/** Profiles that apply to media, in their original order. */
-export function compatibleProfiles<T extends { mediaType?: string }>(
-  profiles: T[] | null | undefined,
-  media: string | undefined,
-): T[] {
-  return (profiles ?? []).filter((p) => mediaApplies(p.mediaType, media));
 }
 
 /** A TRaSH Guides or Profilarr (Dictionarry) quality profile offered for import. */
@@ -514,8 +529,9 @@ export const releaseConsole = {
       note: opts.note ?? "",
       fallback: opts.fallback ?? false,
     }),
-  pinBatch: async (pins: PinBatchItem[], note: string, fallback = false) =>
-    (await post<{ pins: Pin[] | null }>("/pins/batch", { pins, note, fallback })).pins ?? [],
+  pinBatch: async (pins: PinBatchItem[], note: string, fallback = false, pinSearch?: string) =>
+    (await post<{ pins: Pin[] | null }>("/pins/batch", { pins, note, fallback, pinSearch })).pins ??
+    [],
   unpin: (key: string) => del(`/pins/${encodeURIComponent(key)}`),
   blocklist: async (
     params: { key?: string; source?: string; q?: string; limit?: number; offset?: number },
@@ -537,6 +553,8 @@ export const releaseConsole = {
   unblock: (releaseId: string) => del(`/blocklist/${encodeURIComponent(releaseId)}`),
   blockBadRelease: (body: { key: string; releaseId: string; name?: string }) =>
     apiFetch<unknown>(`${base}/bad-release`, { method: "POST", body: JSON.stringify(body) }),
+  allowRuntimeRelease: (key: string, id: string) =>
+    del(`/runtime-rejections/${encodeURIComponent(key)}/${encodeURIComponent(id)}`),
   setTitleBlock: (key: string, body: { releaseId: string; name?: string; blocked: boolean }) =>
     apiFetch<null>(`${base}/title-blocks/${encodeURIComponent(key)}`, {
       method: "PUT",
@@ -640,11 +658,6 @@ export function qualityGateLabel(gate: string): string {
   const [source = "", height = ""] = gate.split("-");
   const name = SOURCES[source] ?? source;
   return source === "dvd" ? name : `${name} ${height === "2160" ? "4K" : `${height}p`}`;
-}
-
-/** "Blu-ray" for a source key. */
-export function sourceLabel(source: string): string {
-  return SOURCES[source] ?? source;
 }
 
 /** "4K", "1080p", or "SD" for unknown heights. */

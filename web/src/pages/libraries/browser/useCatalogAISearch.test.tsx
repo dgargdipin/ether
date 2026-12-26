@@ -11,39 +11,25 @@ const draft = {
   sort: "rating",
   limit: 50,
 };
-const chunks = [
-  { type: "start", messageId: "turn-1" },
-  { type: "text-start" },
-  { type: "text-delta", delta: "Checking cosy, whimsical films." },
-  {
-    type: "tool-input-available",
-    toolCallId: "call-1",
-    toolName: "collection_draft",
-    input: { spec: draft },
-  },
-  { type: "tool-output-available", toolCallId: "call-1", output: { spec: draft, total: 1 } },
-  { type: "finish" },
-];
+const items = [{ key: "1", title: "Amélie", type: "movie" }];
+const path = (query: string) =>
+  `/catalog/browse?describe=1&type=movie&q=${encodeURIComponent(query)}`;
+
 describe("catalogue AI collection flow", () => {
-  it("uses the collection agent and preview, preserving the prompt rather than generating chips", async () => {
+  it("reads the finished description, preserving the prompt rather than generating chips", async () => {
     const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
       if (url.endsWith("/agent/status")) return new Response(JSON.stringify({ enabled: true }));
-      if (url.endsWith("/agent/turn"))
-        return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join(""));
-      if (url.includes("/collections/preview"))
-        return new Response(
-          JSON.stringify({
-            items: [{ key: "1", title: "Amélie", type: "movie" }],
-            total: 1,
-            warnings: [],
-            tookMs: 1,
-          }),
-        );
+      if (url.includes("/catalog/browse?"))
+        return Response.json({ state: "ready", spec: draft, items });
       throw new Error("unexpected route " + url);
     });
     vi.stubGlobal("fetch", fetch);
     const { result } = renderHook(() =>
-      useCatalogAISearch("query-1", "cute whimsical rainy girls night in", "movie"),
+      useCatalogAISearch(
+        "query-1",
+        "cute whimsical rainy girls night in",
+        path("cute whimsical rainy girls night in"),
+      ),
     );
     await waitFor(() => expect(result.current.enabled).toBe(true));
     await act(() => result.current.start());
@@ -52,22 +38,21 @@ describe("catalogue AI collection flow", () => {
       error: false,
       query: "cute whimsical rainy girls night in",
       spec: { name: draft.name },
-      preview: { items: [{ title: "Amélie" }] },
+      items: [{ title: "Amélie" }],
     });
-    const request = fetch.mock.calls.find(([url]) => url.endsWith("/agent/turn"))!;
-    expect(JSON.parse(request[1]!.body as string)).toEqual({
-      prompt: "cute whimsical rainy girls night in",
-      context: { route: "/catalog/search", mediaType: "movie" },
-    });
+    expect(
+      fetch.mock.calls.some(([url]) => url.endsWith(path("cute whimsical rainy girls night in"))),
+    ).toBe(true);
     expect(fetch.mock.calls.some(([url]) => url.includes("/catalog/interpret"))).toBe(false);
+    expect(fetch.mock.calls.some(([url]) => url.includes("/collections/preview"))).toBe(false);
   });
-  it("cancels the previous stream and refuses late drafts after the query changes", async () => {
+  it("cancels the previous request and refuses late drafts after the query changes", async () => {
     let cancelled = false;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith("/agent/status")) return new Response(JSON.stringify({ enabled: true }));
-        if (url.endsWith("/agent/turn"))
+        if (url.includes("/catalog/browse?"))
           return new Promise<Response>((_resolve, reject) =>
             init!.signal!.addEventListener("abort", () => {
               cancelled = true;
@@ -78,7 +63,7 @@ describe("catalogue AI collection flow", () => {
       }),
     );
     const { result, rerender } = renderHook(
-      ({ query }) => useCatalogAISearch(query, query, "movie"),
+      ({ query }) => useCatalogAISearch(query, query, path(query)),
       { initialProps: { query: "old search" } },
     );
     await waitFor(() => expect(result.current.enabled).toBe(true));

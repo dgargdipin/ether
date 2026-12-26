@@ -55,7 +55,7 @@ func TestOwnerReadRoutesAreClassified(t *testing.T) {
 					continue
 				}
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					if entry := ownerReadRegistration(set, fn.Name.Name, n); entry != "" {
+					if entry := ownerReadRegistration(set, path, fn.Name.Name, n); entry != "" {
 						registered[path+" "+fn.Name.Name+" "+entry] = true
 					}
 					return true
@@ -91,7 +91,7 @@ func TestOwnerReadRoutesAreClassified(t *testing.T) {
 	}
 }
 
-func ownerReadRegistration(set *token.FileSet, function string, n ast.Node) string {
+func ownerReadRegistration(set *token.FileSet, file, function string, n ast.Node) string {
 	render := func(expr ast.Expr) string {
 		var b bytes.Buffer
 		// All route expressions are nodes from a successfully parsed file.
@@ -105,6 +105,16 @@ func ownerReadRegistration(set *token.FileSet, function string, n ast.Node) stri
 		}
 		switch fn := n.Fun.(type) {
 		case *ast.Ident:
+			if fn.Name == "get" && function == "Router" && (file == "overlays/http.go" || file == "ratings/http.go") {
+				// These helpers register GET and HEAD together with the same
+				// handler. The GET entry classifies both methods.
+				if lit, ok := n.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if path, err := strconv.Unquote(lit.Value); err == nil {
+						return "GET " + path
+					}
+				}
+				return "GET pattern " + render(n.Args[0])
+			}
 			if fn.Name != "api" && fn.Name != "route" {
 				return ""
 			}
@@ -178,7 +188,7 @@ func ownerReadRegistration(set *token.FileSet, function string, n ast.Node) stri
 }
 
 func trackedOwnerRequest(function, path string) bool {
-	if function == "manualTitleRoutes" {
+	if function == "manualTitleRoutes" || function == "mediuxRoutes" || function == "mediuxLibraryRoutes" {
 		return true
 	}
 	switch path {

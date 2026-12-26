@@ -52,7 +52,7 @@ export const subdl = plugin<{apiKey:string}>({manifest:settingsManifest, routes:
     const response=ctx.ether.http.fetch({url}) as any;
     if (response.status!==200) return fail('Subtitle search failed.');
     const body=JSON.parse(response.body); if (!body.status || !Array.isArray(body.subtitles)) return fail('Subtitle search failed.');
-    return {subtitles:body.subtitles.slice(0,30).filter((s:any)=>/^\/subtitle\/[0-9]+-[0-9]+\.zip$/.test(s.url || '') && /^[a-z]{2,3}$/i.test(s.language || s.lang || '')).map((s:any)=>({id:s.url,lang:(s.language || s.lang).toLowerCase(),format:'srt',name:String(s.release_name || s.name || 'SubDL').slice(0,200)}))};
+    return {subtitles:body.subtitles.slice(0,30).filter((s:any)=>/^\/subtitle\/[0-9]+-[0-9]+\.zip$/.test(s.url || '') && /^[a-z]{2,3}$/i.test(s.language || s.lang || '')).map((s:any)=>({id:s.url,lang:(s.language || s.lang).toLowerCase(),format:'srt',name:String(s.release_name || s.name || 'SubDL').slice(0,200),...(s.ai_translated===true ? {aiTranslated:true} : {})}))};
   },
   subtitlesDownload(req,ctx) {
     if (!/^\/subtitle\/[0-9]+-[0-9]+\.zip$/.test(req.id) || req.format !== 'srt') return fail('Invalid subtitle selection.');

@@ -73,13 +73,16 @@ func (i *instance) serveItemFile(w http.ResponseWriter, r *http.Request, attachm
 		if r.Method == http.MethodHead {
 			if lookup, ok := i.host.VersionHandles.(frontend.StoredVersionLookup); ok {
 				scope := frontend.VersionScope{Viewer: viewer, Device: device(r), Protocol: i.protocol}
-				if target, e := lookup.LookupStoredVersion(ctx, scope, wireID); e == nil && target.Item != 0 {
+				if target, e := lookup.LookupStoredVersion(ctx, scope, wireID); e == nil && target.Item != 0 && target.Release != "" {
 					key, release, err = target.Item, target.Release, nil
 				}
 			}
-		} else if scope, e := i.versionScope(r, viewer); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(ctx, scope, wireID); e == nil && target.Item != 0 {
-				key, release, err = target.Item, target.Release, nil
+		}
+		if err != nil {
+			if scope, ok := i.listScope(r, viewer); ok {
+				if target, ok := i.resolveItemVersion(r, scope, wireID); ok && target.Release != "" {
+					key, release, err = target.Item, target.Release, nil
+				}
 			}
 		}
 	}

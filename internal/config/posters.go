@@ -5,6 +5,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -29,7 +32,10 @@ func (p *PosterAccounts) Entries() map[string]*PosterAccount {
 	return map[string]*PosterAccount{"postersplus": &p.PostersPlus, "xrdb": &p.XRDB, "betterposters": &p.BetterPosters, "rpdb": &p.RPDB, "custom": &p.Custom}
 }
 
+var posterSourceID = regexp.MustCompile(`^[a-z0-9][a-z0-9_.:-]{0,199}$`)
+
 type Posters struct {
+	Order        []string       `json:"order,omitempty"`
 	OwnerEnabled *bool          `json:"ownerEnabled,omitempty"`
 	AssetFolder  string         `json:"assetFolder,omitempty"`
 	Accounts     PosterAccounts `json:"accounts"`
@@ -57,6 +63,19 @@ func (p Posters) Normalize() Posters {
 	}
 	return p
 }
+
+// EffectiveOrder keeps the owner first for legacy and default settings.
+func (p Posters) EffectiveOrder() []string {
+	if len(p.Order) > 0 {
+		return p.Order
+	}
+	p = p.Normalize()
+	if p.Source != "" && p.Source != "owner" && p.Source != "tmdb" {
+		return []string{"owner", p.Source, "tmdb"}
+	}
+	return []string{"owner", "tmdb"}
+}
+
 func (p Posters) Selected() Posters {
 	p = p.Normalize()
 	a := p.Accounts.Entries()[p.Source]
@@ -65,7 +84,23 @@ func (p Posters) Selected() Posters {
 	}
 	return Posters{Generation: p.Generation, Enabled: true, Source: p.Source, BaseURL: a.BaseURL, APIKey: a.APIKey, URLTemplate: a.URLTemplate, Profile: a.Profile}
 }
+func PostersEqual(a, b Posters) bool {
+	if !slices.Equal(a.Order, b.Order) {
+		return false
+	}
+	a.Order, b.Order = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
 func (p Posters) Validate() error {
+	seen := make(map[string]bool, len(p.Order))
+	for _, id := range p.Order {
+		if !posterSourceID.MatchString(id) || seen[id] {
+			return errors.New("choose distinct poster sources")
+		}
+		seen[id] = true
+	}
+
 	if p.AssetFolder != "" {
 		if !filepath.IsAbs(p.AssetFolder) {
 			return errors.New("choose an absolute folder")

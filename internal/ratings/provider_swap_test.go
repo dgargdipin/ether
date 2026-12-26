@@ -88,10 +88,10 @@ func TestSettingsProviderSwapHTTP(t *testing.T) {
 			t.Fatal("provider credentials changed during swap")
 		}
 		title := &core.Title{Type: core.TypeMovie, IDs: core.IDs{TMDB: 1, IMDB: "tt0000001"}}
-		if _, _, err := s.fetchProvider(ctx, title, plain.Provider, plain.APIKey); err != nil {
+		if _, err := s.fetchProvider(ctx, title, plain.Provider, plain.APIKey); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := s.fetchProvider(ctx, title, plain.BackupProvider, plain.BackupAPIKey); err != nil {
+		if _, err := s.fetchProvider(ctx, title, plain.BackupProvider, plain.BackupAPIKey); err != nil {
 			t.Fatal(err)
 		}
 		raw := rawSettings(t, db)

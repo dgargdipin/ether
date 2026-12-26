@@ -1,4 +1,4 @@
-# Run on bb-worker-server. Service ports bind to the LAN for direct client access.
+# Run on the lab host. Service ports bind to the LAN for direct client access.
 # tunnel.sh is a fallback for clients that cannot reach the lab host directly.
 # Never run this stack on a workstation or a production server.
 services:

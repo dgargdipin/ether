@@ -146,6 +146,7 @@ func (s *Service) WriteBundle(ctx context.Context, id string, w io.Writer) error
 	redact := s.redactor()
 	clean := func(v string) string { return Scrub(redact(v)) }
 	exported := *p
+	exported.Client = nil
 	exported.Headline = clean(p.Headline)
 	exported.SummaryText = clean(p.SummaryText)
 	exported.Error = clean(p.Error)

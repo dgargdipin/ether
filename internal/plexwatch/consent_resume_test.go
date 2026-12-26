@@ -94,9 +94,10 @@ func TestResumePositionsSyncBothWays(t *testing.T) {
 	h.guid.add(m, hexA)
 	h.guid.add(e, hexB)
 	dur := 100 * time.Minute
+	live := state.WithOrigin(ctx, state.Origin{Surface: "vela", ClientID: "player"})
 	progress := func(key core.RatingKey, off time.Duration, state string) {
 		t.Helper()
-		if err := h.st.Progress(ctx, 2, key, off, dur, state); err != nil {
+		if err := h.st.Progress(live, 2, key, off, dur, state); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -196,17 +197,17 @@ func TestResumePositionsSyncBothWays(t *testing.T) {
 		t.Fatalf("stale position resurrected the title: %+v hidden %v", ws, hidden(m))
 	}
 
-	// Episodes too; a rewind to the start clears Plex's position only while
-	// Plex has the episode unwatched.
+	// An early report keeps the episode's saved position on both sides.
 	progress(e, 20*time.Minute, "stopped")
 	h.deliverAll(t)
 	wantWrites(t, h, "timeline "+hexB+" 1200000")
 	h.clock.Add(time.Minute)
 	progress(e, 1*time.Minute, "paused")
 	h.deliverAll(t)
-	wantWrites(t, h, "unscrobble "+hexB+" ")
-	h.deliverAll(t)
 	wantWrites(t, h)
+	if ws := h.local(t, 2, e); ws.ViewOffset != 20*time.Minute {
+		t.Fatalf("early playback changed the episode resume point: %+v", ws)
+	}
 
 	// A position a Plex app leaves on another episode does not move the
 	// show's userState; the active-show pass still finds it, because the

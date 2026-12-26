@@ -18,11 +18,57 @@ func TestNativePlexAppleTVUsesCopyOnlyHDR10Base(t *testing.T) {
 				t.Fatalf("base-layer decision: %+v", d)
 			}
 			args := buildArgs(baseSpec(info, d))
-			mustContain(t, args, "-c:v copy -bsf:v dovi_rpu=strip=1", "-c:a copy")
+			want := "-c:v copy -bsf:v filter_units=remove_types=62|63"
+			if container == ContainerMatroska {
+				want = "-c:v copy -bsf:v dovi_rpu=strip=1"
+			}
+			mustContain(t, args, want, "-c:a copy")
 			mustNotContain(t, args, "-strict unofficial", "libx265", "libx264", "-filter_complex", "tonemap")
 			attrs := HLSVariantAttributes(info, d)
 			if strings.Contains(attrs, "dvh1") || strings.Contains(attrs, "SUPPLEMENTAL-CODECS") || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
 				t.Fatalf("incorrect HDR10 signaling: %s", attrs)
+			}
+		})
+	}
+}
+
+func TestPreserveDV81OnCapableFMP4HLSPlayer(t *testing.T) {
+	for _, tc := range []struct {
+		name, container                     string
+		supportsCopy, baseOnly, unsupported bool
+		wantDV                              bool
+	}{
+		{name: "capable fMP4 player", container: ContainerFMP4, supportsCopy: true, wantDV: true},
+		{name: "player without capability", container: ContainerFMP4},
+		{name: "explicit Matroska transport", container: ContainerMatroska, supportsCopy: true},
+		{name: "stall fallback", container: ContainerFMP4, supportsCopy: true, baseOnly: true},
+		{name: "client refused 8.1", container: ContainerFMP4, supportsCopy: true, unsupported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := mustParse(t, "mkv_dv_p8.json")
+			caps := appleTV
+			caps.Protocol = "plex"
+			caps.DV81FMP4HLS = tc.supportsCopy
+			caps.HLSContainers = []string{tc.container}
+			caps.DolbyVisionBaseOnly, caps.DV81Unsupported = tc.baseOnly, tc.unsupported
+			d := Decide(info, caps, allow(), Policy{})
+			if d.Kind != core.DecisionRemux || !d.VideoCopy || d.Container != tc.container || d.StripDolbyVision == tc.wantDV {
+				t.Fatalf("remux decision: %+v", d)
+			}
+			args := buildArgs(baseSpec(info, d))
+			attrs := HLSVariantAttributes(info, d)
+			if tc.wantDV {
+				mustContain(t, args, "-tag:v hvc1", "strict=unofficial")
+				mustNotContain(t, args, "dovi_rpu", "filter_units")
+				if !strings.Contains(attrs, `SUPPLEMENTAL-CODECS="dvh1.08.06/db1p"`) ||
+					!strings.Contains(attrs, `CODECS="hvc1.`) || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
+					t.Fatal(attrs)
+				}
+			} else {
+				mustContain(t, args, "-bsf:v "+stripDolbyVisionFilter(tc.container, info.Video()))
+				if strings.Contains(attrs, "SUPPLEMENTAL-CODECS") {
+					t.Fatal(attrs)
+				}
 			}
 		})
 	}
@@ -41,7 +87,7 @@ func TestNativePlexAppleTVProfile7RemovesEnhancementLayer(t *testing.T) {
 				t.Fatalf("profile 7 must retain the HDR10 base: %+v", d)
 			}
 			args := buildArgs(baseSpec(info, d))
-			mustContain(t, args, "-c:v copy -bsf:v dovi_rpu=strip=1,filter_units=remove_types=62|63")
+			mustContain(t, args, "filter_units=remove_types=62|63")
 			mustNotContain(t, args, "libx265", "libx264", "-filter_complex", "tonemap")
 			attrs := HLSVariantAttributes(info, d)
 			if strings.Contains(attrs, "dvh1") || strings.Contains(attrs, "SUPPLEMENTAL-CODECS") || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
@@ -148,7 +194,7 @@ func TestUnsupportedDVProfileDeliversHDR10Base(t *testing.T) {
 			if d.Kind != core.DecisionRemux || !d.VideoCopy || !d.StripDolbyVision || d.ToneMap {
 				t.Fatalf("profile=%d container=%s: %+v", profile, container, d)
 			}
-			mustContain(t, buildArgs(baseSpec(info, d)), "dovi_rpu=strip=1")
+			mustContain(t, buildArgs(baseSpec(info, d)), stripDolbyVisionFilter(container, info.Video()))
 			attrs := HLSVariantAttributes(info, d)
 			if strings.Contains(attrs, "dvh1") || strings.Contains(attrs, "SUPPLEMENTAL-CODECS") || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
 				t.Fatal(attrs)

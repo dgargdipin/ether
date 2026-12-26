@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,14 +20,32 @@ func TestResumeCommittedWriteSurvivesCleanupFailure(t *testing.T) {
 	for _, mode := range []string{"save", "put", "outbox-direct", "outbox-replay"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
-			db := store.OpenTest(t)
+			db := playbackFixtureDB(t, false)
 			rs, err := newResumeStore(db, t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { rs.close(ctx) })
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if err := rs.close(ctx); err != nil {
+					t.Error(err)
+				}
+			})
 			repair := blockResumeOwnerCleanup(t, db)
-			t.Cleanup(repair)
+			retry, backingOff := make(chan time.Time), make(chan struct{}, 1)
+			releaseRetry := sync.OnceFunc(func() { close(retry) })
+			t.Cleanup(func() {
+				repair()
+				releaseRetry()
+			})
+			rs.payload.releaseRetryTimer = func() (<-chan time.Time, func()) {
+				close(backingOff)
+				// Only the first retry is controlled by the test. A
+				// persistent error should retain the normal retry pace.
+				rs.payload.releaseRetryTimer = nil
+				return retry, func() {}
+			}
 			rec := resumeRecord{userID: 1, key: movieKey, release: core.Release{ID: "A"}, updatedAt: time.Now()}
 			nzb := []byte("committed A")
 			var avail *store.Availability
@@ -79,19 +98,28 @@ func TestResumeCommittedWriteSurvivesCleanupFailure(t *testing.T) {
 			if n := payloadRows(t, rs.payload, "playback_payload_owners", rs.payload.incarnation); n != 1 {
 				t.Fatalf("failed cleanup lost durable owner: %d", n)
 			}
+			ctxRetry, cancelRetry := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelRetry()
+			select {
+			case <-backingOff:
+			case <-ctxRetry.Done():
+				t.Fatal("failed exact cleanup did not enter retry")
+			}
 			repair()
-			deadline := time.Now().Add(5 * time.Second)
-			for {
-				rs.payload.mu.Lock()
-				drained := len(rs.payload.retired) == 0 && rs.payload.active == 0 && !rs.payload.releaseRunning
-				rs.payload.mu.Unlock()
-				if drained {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("exact cleanup did not finish after repair")
-				}
-				time.Sleep(time.Millisecond)
+			rs.payload.mu.Lock()
+			done := rs.payload.releaseDone
+			rs.payload.mu.Unlock()
+			releaseRetry()
+			select {
+			case <-done:
+			case <-ctxRetry.Done():
+				t.Fatal("exact cleanup did not finish after repair")
+			}
+			rs.payload.mu.Lock()
+			drained := len(rs.payload.retired) == 0 && rs.payload.active == 0 && !rs.payload.releaseRunning
+			rs.payload.mu.Unlock()
+			if !drained {
+				t.Fatal("exact cleanup worker exited with pending ownership")
 			}
 			// The old lease is truly retired before the next write. It cannot
 			// be replayed to overwrite B, and duplicate cleanup is harmless.

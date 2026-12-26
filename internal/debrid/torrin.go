@@ -54,6 +54,12 @@ func (p *torrin) do(ctx context.Context, r apiRequest, out any) (_ int, retErr e
 		if status < 200 || status >= 300 {
 			message := torrinErrorMessage(body)
 			logProviderResponse(ctx, p.key, status, "", message)
+			if status == http.StatusConflict && message == "job not complete" && endpointClass(r) == "add" {
+				// Reads as a job for the torrent already existing: for Play
+				// still "not cached", but not proof for Keep that nothing was
+				// added.
+				keepAddMayHoldItem(ctx)
+			}
 			return status, torrinStatusError(status, message)
 		}
 		if out != nil {
@@ -213,16 +219,25 @@ func torrinJobPath(id string) string {
 	return torrinJobsPath + "/" + url.PathEscape(id)
 }
 
+// job is Play's job read: readJob, then the forget of a job reported gone.
 func (p *torrin) job(ctx context.Context, id string) (torrinJob, error) {
+	job, err := p.readJob(ctx, id, nil)
+	if errors.Is(err, ErrGone) && torrinJobPath(id) != "" {
+		p.list.forget(id)
+	}
+	return job, err
+}
+
+// readJob is the job request and decode Play's job and Keep share; it
+// refuses an answer for another id and forgets nothing. reply, when set,
+// receives the answer.
+func (p *torrin) readJob(ctx context.Context, id string, reply *apiReply) (torrinJob, error) {
 	var job torrinJob
 	path := torrinJobPath(id)
 	if path == "" {
 		return job, ErrGone
 	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path}, &job)
-	if errors.Is(err, ErrGone) {
-		p.list.forget(id)
-	}
+	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply}, &job)
 	if err == nil && job.ID != id {
 		return job, ErrTransient
 	}
@@ -258,13 +273,24 @@ func (p *torrin) submit(ctx context.Context, req AcquireRequest) (torrinJob, boo
 	if !req.CachedOnly && len(req.torrentData) > 0 {
 		r = torrentUpload(torrinUploadPath, "torrent", req.torrentData)
 	}
-	status, err := p.do(ctx, r, &job)
+	att := req.claims.beginExtra()
+	status, err := p.do(att.bind(ctx), r, &job)
 	if err == nil && torrinJobPath(job.ID) == "" {
+		att.ack(claimAnswer{}) // names no job: unclear
 		return job, false, ErrTransient
 	}
 	// Magnet submission uses 202 only for a new job. A 200 can reuse an
 	// existing job, as can a 202 from the separate private-seed upload path.
-	return job, r.path == torrinJobsPath && status == http.StatusAccepted, err
+	created := r.path == torrinJobsPath && status == http.StatusAccepted
+	switch {
+	case err != nil:
+		att.fail(err)
+	case created:
+		att.ack(claimAnswer{itemID: job.ID, itemKind: itemTorrent, origin: originCreated, proof: proofStrong})
+	default:
+		att.ack(claimAnswer{itemID: job.ID, itemKind: itemTorrent, origin: originUnknown, proof: proofNone})
+	}
+	return job, created, err
 }
 
 func (p *torrin) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
@@ -281,6 +307,7 @@ func (p *torrin) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 	var err error
 	if req.TorrentID == "" {
 		job, added, err = p.submit(ctx, req)
+		keepAddRejected(ctx, err)
 		if err == nil && job.ready() && len(job.Streams) == 0 {
 			// An upload can return a completed existing job without signing it.
 			job, err = p.job(ctx, job.ID)
@@ -291,11 +318,11 @@ func (p *torrin) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func() bool { return req.cleanupAdded(ctx, added, job.ID, p.Remove) }
+	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, added, job.ID, p.Remove) }
 	if !job.ready() {
 		err := job.stateError()
 		if pendingTorrent(err) != "" {
-			if req.CachedOnly && cleanup() {
+			if req.CachedOnly && cleanup(reasonUncachedTrial) {
 				return nil, core.ErrNotCached
 			}
 			p.list.remember(req.InfoHash, job.ID)
@@ -317,7 +344,7 @@ func (p *torrin) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup()
+		cleanup(reasonFailedTrial)
 		return nil, err
 	}
 	dl, err := p.streamLink(job, chosen.ID, chosen.Size)
@@ -369,7 +396,16 @@ func (p *torrin) Remove(ctx context.Context, id string) error {
 	if path == "" {
 		return ErrGone
 	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodDelete, path: path}, nil)
+	var reply apiReply
+	status, err := p.do(ctx, apiRequest{method: http.MethodDelete, path: path, reply: &reply}, nil)
+	if err == nil && status != http.StatusNoContent {
+		var receipt struct {
+			Status string `json:"status"`
+		}
+		if status != http.StatusOK || json.Unmarshal(reply.body, &receipt) != nil || receipt.Status != "deleted" {
+			return fmt.Errorf("torrin: removal not confirmed (HTTP %d): %w", status, ErrTransport)
+		}
+	}
 	if err == nil || errors.Is(err, ErrGone) {
 		p.list.forget(id)
 	}

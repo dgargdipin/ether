@@ -103,18 +103,15 @@ func buildGateTail(t testing.TB, mp, tp string, names *tailNames) *tailIndex {
 	return ti
 }
 
-// attachGateTail gives the gate's catalogue its long-tail index (the whole
-// export with ETHER_SEARCH_GATE_EXPORT, else the committed sample) and
-// returns the titles indexed. ETHER_SEARCH_GATE_NOTAIL=1 measures without it.
-func attachGateTail(t testing.TB, g *searchGate) int {
+// loadGateTail builds the whole export with ETHER_SEARCH_GATE_EXPORT, else
+// the committed sample. ETHER_SEARCH_GATE_NOTAIL=1 measures without it.
+func loadGateTail(t testing.TB, library map[core.RatingKey]core.Title, fake *gateTMDB) *tailIndex {
 	t.Helper()
 	mp, tp, ok := gateTailFiles(t)
 	if !ok || os.Getenv("ETHER_SEARCH_GATE_NOTAIL") != "" {
-		return 0
+		return nil
 	}
-	ti := buildGateTail(t, mp, tp, gateNames(t, g.library, g.fake))
-	g.c.setTailIndex(ti)
-	return ti.len()
+	return buildGateTail(t, mp, tp, gateNames(t, library, fake))
 }
 
 // TestSearchGateWriteExportSample writes the committed export sample from

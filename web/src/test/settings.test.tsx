@@ -3,7 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeAll, afterEach, describe, expect, it, vi } from "vitest";
 import { loadLocale } from "../i18n";
 import de from "../i18n/locales/de.json";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 import { renderAppWith } from "./routes";
 
 const german = (source: string) => {
@@ -173,13 +173,13 @@ describe("Settings", () => {
             enabled: true,
             status: {
               connectUrls: [
-                "http://192.168.68.65:32550/jellyfin",
-                "http://192.168.68.65:8096",
+                "http://192.168.1.65:32550/jellyfin",
+                "http://192.168.1.65:8096",
                 "http://100.65.221.123:8096",
                 "http://[fd79:f184::1]:8096",
                 "http://10.255.0.2:8096",
               ],
-              addresses: ["http://192.168.68.65:8096"],
+              addresses: ["http://192.168.1.65:8096"],
             },
           },
         ];
@@ -191,7 +191,7 @@ describe("Settings", () => {
     });
 
     expect(
-      await screen.findByRole("link", { name: "http://192.168.68.65:8096" }, WAIT),
+      await screen.findByRole("link", { name: "http://192.168.1.65:8096" }, WAIT),
     ).toBeVisible();
     expect(screen.getByText("Also reachable at")).toBeVisible();
     expect(screen.getByText("Tailscale")).toBeVisible();
@@ -265,6 +265,26 @@ describe("Settings", () => {
     await waitFor(() =>
       expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull(),
     );
+  });
+
+  it("offers the automatic download where SubDL is set up, as the same setting", async () => {
+    const { fake } = renderApp("/services/subdl", {}, (f) => {
+      f.state.config.subdl = { enabled: true, apiKey: "••••" };
+    });
+    fireEvent.click(
+      await screen.findByRole(
+        "switch",
+        { name: "Download a subtitle automatically when playback starts" },
+        WAIT,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/opensubtitles")).toHaveLength(1), WAIT);
+    expect(calls(fake, "PUT", "/config/opensubtitles")[0]!.body).toMatchObject({
+      enabled: false,
+      automaticPreferred: true,
+    });
+    expect(calls(fake, "PUT", "/config/subdl")).toHaveLength(0);
   });
 
   it("lists catalogue sources with TMDB first alongside other integrations", async () => {
@@ -667,7 +687,7 @@ describe("Settings", () => {
     const remote = await screen.findByLabelText("Allow remote access", {}, WAIT);
     const before = (remote as HTMLInputElement).checked;
     fireEvent.click(remote);
-    fireEvent.click(screen.getByRole("tab", { name: "Downloads" }));
+    await openSection("Downloads", "Plex settings");
     fireEvent.click(await screen.findByLabelText("Friends can download", {}, WAIT));
     expect(screen.queryByLabelText("Allow remote access")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
@@ -708,11 +728,11 @@ describe("Settings", () => {
   it("keeps Plex account and connection settings inside its enabled app tab", async () => {
     renderApp("/apps/plex");
     expect(await screen.findByRole("button", { name: "Sign out of Plex" }, WAIT)).toBeVisible();
-    expect(screen.getAllByText("Claimed by Plex account Braedon").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Claimed by Plex account Morgan").length).toBeGreaterThan(0);
     expect(screen.queryByRole("switch", { name: "Claimed" })).toBeNull();
     expect(screen.queryByLabelText("Owner token")).toBeNull();
     expect(screen.queryByLabelText("Allow remote access")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Remote access" }));
+    await openSection("Remote access", "Plex settings");
     expect(await screen.findByRole("heading", { name: "Connection checks" }, WAIT)).toBeVisible();
     expect(screen.getByLabelText("Allow remote access")).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Secure connections" })).toBeNull();
@@ -793,7 +813,7 @@ describe("Settings", () => {
     );
     const input = await screen.findByLabelText("Custom server URLs", {}, WAIT);
     fireEvent.change(input, {
-      target: { value: "[http://10.0.0.43:32450](http://10.0.0.43:32450/)" },
+      target: { value: "[http://10.20.30.40:32450](http://10.20.30.40:32450/)" },
     });
     expect(
       (
@@ -1041,7 +1061,9 @@ describe("Settings", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Display language" })[0]!);
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /Deutsch/ }));
     expect(await screen.findByLabelText(german("Client ID"), {}, WAIT)).toHaveValue("keep-me");
-    expect(screen.getByRole("tab", { name: german("Language model") })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("tab", { name: german("Language model") }, WAIT),
+    ).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: german("Overview") })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Language model" })).toBeNull();
   });
@@ -1101,7 +1123,9 @@ describe("Settings", () => {
     });
     expect(calls(fake, "PUT", "/config/trakt")).toHaveLength(0);
     fireEvent.click(screen.getByRole("tab", { name: "OpenSubtitles" }));
-    expect(await screen.findByLabelText("Password", {}, WAIT)).toHaveValue("••••");
+    const password = await screen.findByLabelText("Password", {}, WAIT);
+    expect(password).toHaveValue("");
+    expect(password).toHaveAttribute("placeholder", "••••••••");
     fireEvent.click(screen.getByRole("tab", { name: "Trakt" }));
     expect(await screen.findByLabelText("Client ID", {}, WAIT)).toHaveValue("dirty-trakt");
     expect(screen.getByRole("region", { name: "Unsaved changes" })).toBeInTheDocument();
@@ -1195,7 +1219,7 @@ describe("Settings", () => {
     expect(
       await screen.findByRole("heading", { name: "Test playback with a local file" }, WAIT),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Serve test files")).toBeInTheDocument();
+    expect(screen.getByLabelText("Test files")).toBeInTheDocument();
   });
 
   it("configures the dedicated owner console port via the drawer on Server › General", async () => {

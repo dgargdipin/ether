@@ -102,9 +102,13 @@ export function ScreenPreview({ projectId, epoch }: { projectId: string; epoch?:
   useEffect(() => {
     if (!info || !target) return;
     let live = true;
-    apiFetch<{ url: string }>("/web-player?app=vela", { method: "POST", body: "{}" })
+    apiFetch<{ url?: string }>("/web-player?app=vela&local=1", { method: "POST", body: "{}" })
       .then(({ url }) => {
         if (!live) return;
+        if (!url) {
+          setSrc("");
+          return;
+        }
         const [base, code] = url.split("#code=");
         const root = (base ?? "").replace(/\/+$/, "");
         const [kind, id] = target.split(":");

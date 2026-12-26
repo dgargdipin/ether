@@ -59,6 +59,8 @@ type mediaServer struct {
 	stallEvery atomic.Int64
 	// inflight counts handlers currently running, for leak assertions.
 	inflight atomic.Int32
+	// conns counts TCP connections the server accepted.
+	conns atomic.Int64
 }
 
 // mediaDrip shapes one paced 206 body for a drip key: chunk bytes out,
@@ -95,7 +97,13 @@ func newMediaServer(t testing.TB, size int) *mediaServer {
 	data := make([]byte, size)
 	rand.New(rand.NewSource(1)).Read(data)
 	m := &mediaServer{data: data, valid: map[string]bool{}, status: map[string]int{}, stall: map[string]time.Duration{}, stallAfter: map[string]int64{}, redirect: map[string]string{}, gate: map[string]chan struct{}{}, drip: map[string]mediaDrip{}}
-	m.Server = httptest.NewServer(http.HandlerFunc(m.serve))
+	m.Server = httptest.NewUnstartedServer(http.HandlerFunc(m.serve))
+	m.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			m.conns.Add(1)
+		}
+	}
+	m.Start()
 	t.Cleanup(m.Close)
 	return m
 }
@@ -457,6 +465,7 @@ type memCache struct {
 	mu   sync.Mutex
 	segs map[string][]byte
 	puts atomic.Int64
+	asks atomic.Int64 // for single blocks
 }
 
 func newMemCache() *memCache { return &memCache{segs: map[string][]byte{}} }
@@ -471,10 +480,22 @@ func (c *memCache) Get(id string, seg int) ([]byte, bool) {
 }
 
 func (c *memCache) Has(id string, seg int) bool {
+	c.asks.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, ok := c.segs[c.key(id, seg)]
 	return ok
+}
+
+func (c *memCache) ReleaseBytes(id string) (n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, data := range c.segs {
+		if strings.HasPrefix(key, id+"/") {
+			n += int64(len(data))
+		}
+	}
+	return n
 }
 
 func (c *memCache) Put(id string, seg int, data []byte) error {
@@ -528,6 +549,11 @@ func movieFiles(size int64) []File {
 
 func newHarness(t testing.TB, size int, kinds ...string) *harness {
 	t.Helper()
+	return newHarnessWithClock(t, size, nil, kinds...)
+}
+
+func newHarnessWithClock(t testing.TB, size int, now func() time.Time, kinds ...string) *harness {
+	t.Helper()
 	core.ForgetPrivateHashes() // a fresh process has seen no private copy
 	t.Cleanup(core.ForgetPrivateHashes)
 	db, err := store.OpenMemory(context.Background())
@@ -543,7 +569,7 @@ func newHarness(t testing.TB, size int, kinds ...string) *harness {
 		h.provs[id] = newFakeProvider(k, h.media, movieFiles(int64(size)))
 		cfg.Providers = append(cfg.Providers, config.DebridProvider{ID: id, Name: id, Kind: k, APIKey: "k", Priority: i, Enabled: true})
 	}
-	h.svc = NewService(cfg, Options{DB: db, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), NewProvider: func(c config.DebridProvider, _ ProviderOptions) (Provider, error) {
+	h.svc = NewService(cfg, Options{DB: db, Now: now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), NewProvider: func(c config.DebridProvider, _ ProviderOptions) (Provider, error) {
 		if p := h.provs[c.ID]; p != nil {
 			return p, nil
 		}

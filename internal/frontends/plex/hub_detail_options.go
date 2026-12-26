@@ -91,7 +91,10 @@ func (s *Server) applyHubDetailOptions(ctx context.Context, mc *model.MediaConta
 		title := &slots[i].title
 		row := slots[i].row
 		var proj model.Metadata
-		s.projectDetailBlocks(ctx, optionalCtx, pr, title, &proj, memo, children, onDeck, related, extras, extraTypes)
+		s.projectDetailBlocks(ctx, optionalCtx, pr, title, &proj, memo, children, onDeck, false, extras, extraTypes)
+		if related {
+			proj.Related = s.detailRelatedBlock(optionalCtx, optionalCtx, pr, title)
+		}
 		row.Children, row.OnDeck, row.Related, row.Extras = proj.Children, proj.OnDeck, proj.Related, proj.Extras
 		if preferences {
 			row.Preferences = s.itemTrackPreferences(ctx, pr, title)

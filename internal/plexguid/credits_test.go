@@ -160,8 +160,6 @@ func TestExistingIdentityRecheckedUnderCreditRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(db, Options{})
-	// Inspect the queue and run repair manually without background consumers.
-	s.priority = make(chan core.RatingKey, priorityQueueSize)
 	defer s.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -180,13 +178,10 @@ func TestExistingIdentityRecheckedUnderCreditRule(t *testing.T) {
 	s.o.BaseURL = srv.URL
 	s.o.Token = func() string { return "fixture" }
 
-	// Rows verified under the old rule are enqueued for priority re-check when
-	// read; they are withheld until the current identity rule is proven.
+	// Rows verified under the old rule are withheld until a use of the title
+	// re-verifies them under the current identity rule.
 	if got := s.Cached(ctx, core.MovieKey(770)); got != "" {
 		t.Fatalf("stale-rule record served before re-check: %q", got)
-	}
-	if !s.prioQueued[core.MovieKey(770)] && len(s.priority) == 0 {
-		t.Fatal("stale-rule record not enqueued for priority re-check")
 	}
 
 	if _, err = s.reverify(ctx, core.MovieKey(770)); err != nil {

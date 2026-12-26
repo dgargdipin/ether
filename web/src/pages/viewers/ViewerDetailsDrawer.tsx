@@ -1,10 +1,13 @@
-import { Button, Spinner, toast } from "@braedonsaunders/appkit-ui";
+import { Button, SearchSelect, Spinner, toast } from "@braedonsaunders/appkit-ui";
 import { useId, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { ActionMenu } from "../../components/ActionMenu";
 import { Drawer } from "../../components/Drawer";
+import { Field } from "../../components/fields";
 import { ErrorPanel } from "../../components/feedback";
 import { t } from "../../i18n";
+import { searchSelectLabels } from "../../i18n/appkit-labels";
+import { builtinSkinLabel, type VelaSkin } from "../apps/VelaSkins";
 import { canonicalRating } from "../../lib/contentRatings";
 import { apiFetch } from "../../lib/api";
 import { ProfileEditor } from "./ProfileEditor";
@@ -23,6 +26,7 @@ type ViewerDraft = {
   policy?: Partial<SafetyPolicy>;
   rating?: string;
   pin?: string | null;
+  defaultVelaSkinId?: string;
 };
 
 export function ViewerDetailsDrawer({
@@ -32,16 +36,18 @@ export function ViewerDetailsDrawer({
   isOwner,
   photo,
   rating,
+  defaultVelaSkinId,
   onChanged,
   onPINChange,
   onClose,
 }: {
   id: number;
   name: string;
-  pinRequired: boolean;
+  pinRequired?: boolean;
   isOwner: boolean;
   photo?: string;
   rating: string;
+  defaultVelaSkinId?: string;
   onChanged: () => void | Promise<void>;
   onPINChange: (required: boolean) => void;
   onClose: () => void;
@@ -55,6 +61,24 @@ export function ViewerDetailsDrawer({
   const [saving, setSaving] = useState(false);
   const [draft, setDraft] = useState<ViewerDraft>({});
   const formId = useId();
+  const skinFieldId = useId();
+  const hasSkinSetting = defaultVelaSkinId !== undefined;
+  const skins = useAsync(
+    (signal) =>
+      hasSkinSetting
+        ? apiFetch<{ skins: VelaSkin[] }>("/vela/skins", { signal })
+        : Promise.resolve(null),
+    [hasSkinSetting],
+  );
+  const skinDraft = draft.defaultVelaSkinId ?? defaultVelaSkinId ?? "";
+  const skinOptions = (skins.data?.skins ?? []).map((skin) => ({
+    value: skin.id === "cinematic-doc" && skinDraft === "cinematic" ? "cinematic" : skin.id,
+    label: builtinSkinLabel(skin),
+    disabled: false,
+  }));
+  if (skinDraft && !skinOptions.some((option) => option.value === skinDraft)) {
+    skinOptions.push({ value: skinDraft, label: t("Unavailable"), disabled: true });
+  }
   const isKid = kid.data?.kids.state === "kids";
   const policy = useAsync(
     (signal) =>
@@ -67,9 +91,11 @@ export function ViewerDetailsDrawer({
   const savedRating = canonicalRating(rating);
   const ratingDraft = draft.rating ?? savedRating;
   const validPIN = !draft.pin || validProfilePIN(draft.pin);
-  const pinChanged = draft.pin === null ? pinRequired : Boolean(draft.pin);
+  const pinChanged =
+    pinRequired !== undefined && (draft.pin === null ? pinRequired : Boolean(draft.pin));
   const limitsChanged = isKid && Boolean(draft.policy || ratingDraft !== savedRating);
-  const canSave = validPIN && (pinChanged || limitsChanged) && !saving;
+  const skinChanged = hasSkinSetting && skinDraft !== defaultVelaSkinId;
+  const canSave = validPIN && (pinChanged || limitsChanged || skinChanged) && !saving;
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -99,6 +125,14 @@ export function ViewerDetailsDrawer({
         const result = await saveProfilePIN(id, draft.pin);
         onPINChange(result.pinRequired);
         saved.pin = undefined;
+        changed = true;
+      }
+      if (skinChanged) {
+        await apiFetch(`/viewers/${id}/default-vela-skin`, {
+          method: "PUT",
+          body: JSON.stringify({ defaultVelaSkinId: skinDraft }),
+        });
+        saved.defaultVelaSkinId = undefined;
         changed = true;
       }
       toast.success(t("Saved"));
@@ -170,7 +204,10 @@ export function ViewerDetailsDrawer({
         onChanged={(next) => {
           kid.setData(next);
           if (next.kids.state === "kids") void policy.reload();
-          setDraft((current) => ({ pin: current.pin }));
+          setDraft((current) => ({
+            pin: current.pin,
+            defaultVelaSkinId: current.defaultVelaSkinId,
+          }));
           void onChanged();
           setAction(undefined);
         }}
@@ -240,16 +277,42 @@ export function ViewerDetailsDrawer({
           ) : (
             <Spinner label={t("Loading")} />
           ))}
-        <form id={formId} onSubmit={(event) => void save(event)}>
-          <ProfilePINFields
-            pin={draft.pin === undefined ? "" : draft.pin}
-            pinRequired={pinRequired}
-            disabled={saving}
-            onChange={(pin) => setDraft((d) => ({ ...d, pin }))}
-            onRemove={async () => {
-              if (await confirmPINRemoval()) setDraft((d) => ({ ...d, pin: null }));
-            }}
-          />
+        <form id={formId} className="space-y-5" onSubmit={(event) => void save(event)}>
+          {hasSkinSetting && (
+            <Field
+              htmlFor={skinFieldId}
+              label={t("Default Vela skin")}
+              hint={t(
+                "The look this viewer starts with in Vela. They can choose a different skin on each device.",
+              )}
+            >
+              <SearchSelect
+                id={skinFieldId}
+                ariaLabel={t("Default Vela skin")}
+                value={skinDraft}
+                clearable
+                emptyLabel={t("Server default")}
+                options={skinOptions}
+                disabled={saving || skins.loading}
+                onChange={(defaultVelaSkinId) => setDraft((d) => ({ ...d, defaultVelaSkinId }))}
+                {...searchSelectLabels()}
+              />
+              {skins.error ? (
+                <ErrorPanel error={skins.error} onRetry={() => void skins.reload()} />
+              ) : null}
+            </Field>
+          )}
+          {pinRequired !== undefined && (
+            <ProfilePINFields
+              pin={draft.pin === undefined ? "" : draft.pin}
+              pinRequired={pinRequired}
+              disabled={saving}
+              onChange={(pin) => setDraft((d) => ({ ...d, pin }))}
+              onRemove={async () => {
+                if (await confirmPINRemoval()) setDraft((d) => ({ ...d, pin: null }));
+              }}
+            />
+          )}
         </form>
         <section className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">

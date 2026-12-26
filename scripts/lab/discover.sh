@@ -5,7 +5,8 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$here/.conform"
 chmod 700 "$here/.conform"
-LAB_HOST="${LAB_HOST:-192.168.68.66}"
+source "$here/setting.sh"
+LAB_HOST="$(lab_setting LAB_HOST)"
 LAB_PORT_BASE="${LAB_PORT_BASE:-8096}"
 python3 - "$here/lab.env" "$here/.conform" "$LAB_HOST" "$LAB_PORT_BASE" <<'PY'
 import json, os, pathlib, sys, urllib.error, urllib.parse, urllib.request, uuid

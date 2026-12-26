@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,7 @@ type query struct {
 	wanted          []int // Newznab categories wanted
 	exactCategories bool  // explicit plugin categories keep subcategory boundaries
 	idSearch        bool
+	broadcast       bool
 	test            bool
 }
 
@@ -107,6 +109,16 @@ func (r *Runner) attempts(req core.SearchRequest, movieCats, tvCats []int) []que
 		base.mode = "search"
 		params, _ = r.modeParams("search")
 	}
+	var broadcast []query
+	if req.Daily && req.CanSearchByAirDate() {
+		if title := sanitizeTitle(req.Title); title != "" {
+			dated := base
+			dated.q = title + " " + req.Released.UTC().Format("2006.01.02")
+			dated.keywords = dated.q
+			dated.season, dated.ep, dated.broadcast = 0, 0, true
+			broadcast = append(broadcast, dated)
+		}
+	}
 	epString := ""
 	if isTV && (req.Season > 0 || (req.Season == 0 && req.Episode > 0)) {
 		epString = fmt.Sprintf("S%02d", req.Season)
@@ -144,11 +156,12 @@ func (r *Runner) attempts(req core.SearchRequest, movieCats, tvCats []int) []que
 	}
 	if req.Category == "" && req.Type == core.TypeEpisode {
 		var lists [][]query
-		if !req.ReleaseAliasesOnly {
-			lists = append(lists, out)
-		}
-		for _, n := range core.EpisodeAliases(req) {
-			lists = append(lists, r.attempts(core.AliasSearchRequest(req, n), movieCats, tvCats))
+		for _, n := range core.EpisodeSearchNumbers(req) {
+			if n.Season == req.Season && n.Episode == req.Episode {
+				lists = append(lists, out)
+			} else {
+				lists = append(lists, r.attempts(core.AliasSearchRequest(req, n), movieCats, tvCats))
+			}
 		}
 		var combined []query
 		for i := 0; ; i++ {
@@ -163,9 +176,13 @@ func (r *Runner) attempts(req core.SearchRequest, movieCats, tvCats []int) []que
 				break
 			}
 		}
+		if req.EpisodeCrosswalk != nil && len(broadcast) > 0 {
+			first := min(len(lists), len(combined))
+			return slices.Concat(combined[:first], broadcast, combined[first:])
+		}
 		out = combined
 	}
-	return out
+	return append(broadcast, out...)
 }
 
 // searchVars builds the variables for one query.
@@ -382,6 +399,16 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 // Search runs a request's attempts in order and returns the first
 // non-empty result set.
 func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, tvCats []int, reserve Reserver) ([]core.Release, error) {
+	if s := r.http; s != nil && lane.Of(ctx).Lane == lane.Play {
+		s.mu.Lock()
+		s.playing++
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.playing--
+			s.mu.Unlock()
+		}()
+	}
 	if _, err := core.SearchCategories(req.Category); err != nil {
 		return nil, err
 	}
@@ -405,7 +432,8 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 		return res
 	}
 	out := newznab.AttemptResult{}
-	run := func(queries []query, width int) {
+	seen := map[string]bool{}
+	run := func(queries []query, width, required int) {
 		for base := 0; base < len(queries) && ctx.Err() == nil; base += width {
 			batch := queries[base:min(base+width, len(queries))]
 			results := make([]newznab.AttemptResult, len(batch))
@@ -420,14 +448,13 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 				}
 				wg.Wait()
 			}
-			seen := map[string]bool{}
 			stop := false
 			for i, result := range results {
 				if result.Err != nil {
 					if out.Err == nil {
 						out.Err = result.Err
 					}
-					stop = stop || stopsAttempts(result.Err)
+					stop = stop || stopsAttempts(result.Err) || core.KeepWork(ctx) && errors.Is(result.Err, ErrLogin)
 					r.log.Debug("cardigann search attempt failed", "indexer", r.id, "mode", batch[i].mode, "err", result.Err)
 				}
 				for _, rel := range result.Releases {
@@ -441,12 +468,22 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 					}
 				}
 			}
-			if stop || len(out.Releases) > 0 {
+			if stop || (base+len(batch) >= required && len(out.Releases) > 0) {
 				return
 			}
 		}
 	}
-	run(attempts, 1)
+	required := 1
+	if attempts[0].broadcast {
+		required = 2 // date and numbered searches both contribute candidates
+	}
+	if req.EpisodeCrosswalk != nil && req.Category == "" && req.ManualQuery == "" {
+		required = len(core.EpisodeSearchNumbers(req))
+		if slices.ContainsFunc(attempts, func(q query) bool { return q.broadcast }) {
+			required++
+		}
+	}
+	run(attempts, 1, required)
 	if out.Err == nil && len(out.Releases) == 0 && ctx.Err() == nil {
 		fallbacks := r.fallbackAttempts(req, movieCats, tvCats)
 		width := 1
@@ -454,7 +491,12 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 		if len(fallbacks) > 0 && r.def.RequestDelay <= 0 && burstAllowed(ctx) {
 			width = 4
 		}
-		run(fallbacks, width)
+		run(fallbacks, width, 1)
+	}
+	// Missing or rejected sessions exclude the site for this pass.
+	if core.KeepWork(ctx) && ctx.Err() == nil && errors.Is(out.Err, ErrLogin) {
+		core.NoteKeepPolicy(ctx, core.KeepCoverageSignedOut)
+		return nil, nil
 	}
 	out.Releases = stampMissing(out.Releases)
 	return out.Finish(ctx)
@@ -478,7 +520,11 @@ func (r *Runner) Recent(ctx context.Context, movieCats, tvCats []int, reserve Re
 		tvCats = []int{5000}
 	}
 	wanted := append(append([]int{}, movieCats...), tvCats...)
-	return r.search(ctx, query{mode: "search", wanted: wanted}, reserve).Finish(ctx)
+	out := r.search(ctx, query{mode: "search", wanted: wanted}, reserve)
+	if core.KeepWork(ctx) && ctx.Err() == nil && errors.Is(out.Err, ErrLogin) {
+		return nil, nil
+	}
+	return out.Finish(ctx)
 }
 
 // found is one parsed row before conversion.
@@ -505,7 +551,8 @@ func (r *Runner) search(ctx context.Context, q query, reserve Reserver) newznab.
 			return newznab.AttemptResult{}
 		}
 	}
-	if err := r.ensureLogin(ctx); err != nil {
+	ctx, err := r.searchSession(ctx)
+	if err != nil {
 		return newznab.AttemptResult{Err: err}
 	}
 	v, err := r.searchVars(q, cats)
@@ -531,7 +578,7 @@ func (r *Runner) search(ctx context.Context, q query, reserve Reserver) newznab.
 				newznab.NoteBackendRateLimit(ctx, rateLimit)
 				break
 			}
-			if stopsAttempts(err) {
+			if stopsAttempts(err) || core.KeepWork(ctx) && errors.Is(err, ErrLogin) {
 				break
 			}
 		}
@@ -636,11 +683,20 @@ func (r *Runner) searchPath(ctx context.Context, p SearchPath, v vars, reserve R
 		return nil, fmt.Errorf("%s: search method %q is not supported", r.def.Name, m)
 	}
 	req := request{method: method, url: target.String(), form: form, raw: raw, headers: r.headers(r.def.Search.Headers, v), follow: r.def.FollowRedirect || p.FollowRedirect}
-	if err := reserve(ctx, "hit"); err != nil {
+	if core.KeepWork(ctx) {
+		// Charge only at departure, once across redirects and challenge retries.
+		req.hit = &newznab.PendingHit{}
+		req.chargeHit = sync.OnceValue(func() error { return reserve(req.hit.Context(ctx), "hit") })
+	} else if err := reserve(ctx, "hit"); err != nil {
 		return nil, err
 	}
 	_, version := r.session()
 	resp, err := r.http.do(ctx, req)
+	if req.hit != nil {
+		if settleErr := req.hit.Settle(); err == nil {
+			err = settleErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

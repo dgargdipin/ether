@@ -11,7 +11,7 @@ import (
 // match. A read-through summary or a season missing its episodes does not
 // satisfy this scan work.
 func (c *Catalog) EnsureLocalMatchStored(ctx context.Context, key core.RatingKey) error {
-	key, err := c.canonicalSourceKey(ctx, key)
+	key, err := c.ResolveTitleAlias(ctx, key)
 	if err != nil {
 		return err
 	}

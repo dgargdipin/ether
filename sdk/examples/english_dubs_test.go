@@ -446,7 +446,7 @@ func TestEnglishDubsManagerAndCollectionsEndToEnd(t *testing.T) {
 		}
 	}
 
-	cols, err := collections.New(db, cat, log, collections.WithIndexTTL(time.Hour), collections.WithLiveTTL(time.Hour))
+	cols, err := collections.New(db, cat, log, collections.WithLiveTTL(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

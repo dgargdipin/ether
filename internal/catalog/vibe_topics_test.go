@@ -63,7 +63,7 @@ func TestVibeTopicBoundedCandidates(t *testing.T) {
 		}
 		// Assert the outer title lookup and overview lookup stay on primary keys;
 		// keyword range/equality probes and popularity prefixes use existing indexes.
-		match, args, err := c.browseWhere(core.Filter{Type: core.TypeMovie, Topic: "space exploration", LocalOnly: true})
+		match, args, err := c.browseWhere(ctx, core.Filter{Type: core.TypeMovie, Topic: "space exploration", LocalOnly: true})
 		if err != nil {
 			t.Fatal(err)
 		}

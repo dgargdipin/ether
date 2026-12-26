@@ -1,11 +1,36 @@
 package backup
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"syscall"
 
 	"github.com/braedonsaunders/ether/internal/datafs"
+	"modernc.org/sqlite/lib"
 )
+
+type insufficientSpaceError struct {
+	operation string
+	mib       float64
+}
+
+func (e *insufficientSpaceError) Error() string {
+	return fmt.Sprintf("not enough free disk space to %s: it needs about %.0f MiB more. Free up space and try again", e.operation, e.mib)
+}
+
+// IsInsufficientSpace covers the preflight and writes that fill the disk
+// after the preflight, including SQLite's own copy.
+func IsInsufficientSpace(err error) bool {
+	var space *insufficientSpaceError
+	var sqliteErr interface{ Code() int }
+	const windowsDiskFull, windowsHandleDiskFull = syscall.Errno(112), syscall.Errno(39)
+	return errors.As(err, &space) || errors.Is(err, syscall.ENOSPC) ||
+		(runtime.GOOS == "windows" && (errors.Is(err, windowsDiskFull) || errors.Is(err, windowsHandleDiskFull))) ||
+		(errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_FULL)
+}
 
 const stageSpaceInterval = 4 << 20
 
@@ -21,11 +46,15 @@ func DisableStageFloorForTests() { stageFloor = func(int64) int64 { return 0 } }
 
 // stageSpace shares one disk budget across all files in a staging operation.
 type stageSpace struct {
+	ctx             context.Context
 	path, operation string
 	allowance       int64
 }
 
 func (s *stageSpace) check(need int64) error {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
 	total, free, err := datafs.Usage(s.path)
 	if err != nil {
 		return fmt.Errorf("could not check free disk space to %s: %w", s.operation, err)
@@ -33,7 +62,7 @@ func (s *stageSpace) check(need int64) error {
 	available := max(0, free) - stageFloor(total)
 	if available < need {
 		mib := float64(need-available) / (1 << 20)
-		return fmt.Errorf("not enough free disk space to %s: it needs about %.0f MiB more. Free up space and try again", s.operation, max(1, mib))
+		return &insufficientSpaceError{operation: s.operation, mib: max(1, mib)}
 	}
 	s.allowance = min(available, stageSpaceInterval)
 	return nil
@@ -51,6 +80,9 @@ type stageWriter struct {
 func (w stageWriter) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
+		if w.space.ctx != nil && w.space.ctx.Err() != nil {
+			return written, w.space.ctx.Err()
+		}
 		if w.space.allowance == 0 {
 			if err := w.space.check(min(int64(len(p)), stageSpaceInterval)); err != nil {
 				return written, err

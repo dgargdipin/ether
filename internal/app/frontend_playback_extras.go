@@ -80,6 +80,10 @@ func toExtraClip(e extras.Extra) frontend.ExtraClip {
 		Size:        e.Size,
 		Duration:    e.Duration,
 		Source:      e.Source,
+		Container:   e.Container,
+		VideoCodec:  e.VideoCodec,
+		AudioCodec:  e.AudioCodec,
+		BitrateKbps: e.BitrateKbps,
 	}
 }
 
@@ -139,6 +143,10 @@ func (s extraSurface) Resolve(ctx context.Context, e frontend.ExtraClip) (fronte
 			Size:        e.Size,
 			Duration:    e.Duration,
 			Source:      e.Source,
+			Container:   e.Container,
+			VideoCodec:  e.VideoCodec,
+			AudioCodec:  e.AudioCodec,
+			BitrateKbps: e.BitrateKbps,
 		}
 	}
 	cached, err := s.extras.CacheExtra(ctx, clip)
@@ -214,79 +222,99 @@ func (s extraSurface) PrewarmBytes() int64 {
 	return s.extras.PrewarmBytes()
 }
 
-// cinemaSurface serves the same preroll selection Plex prepends to a movie,
-// using viewer-authorized similar and library rows. A title the viewer cannot
-// open is omitted, so a restricted viewer never receives its trailer.
-type cinemaSurface struct {
-	exp    frontend.Experience
-	extras *extras.Service
+type cinemaExperience interface {
+	Similar(context.Context, *core.Viewer, core.Device, core.RatingKey, frontend.ItemQuery) (frontend.SearchPage, error)
+	LibraryItems(context.Context, *core.Viewer, core.Device, string, frontend.ItemQuery) (core.Page, error)
+	UserData(context.Context, *core.Viewer, []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error)
 }
 
-func (s cinemaSurface) Trailers(ctx context.Context, viewer *core.Viewer, device core.Device, feature core.RatingKey, limit int) ([]frontend.Extra, error) {
-	if s.exp == nil || s.extras == nil || !s.extras.Enabled() || limit <= 0 {
+// cinemaSurface selects trailers from viewer-authorized similar and library
+// rows without opening a detail page for each candidate.
+type cinemaSurface struct {
+	exp    cinemaExperience
+	extras *extras.Service
+	titles func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+}
+
+const cinemaCandidateLimit = 24
+
+func (s cinemaSurface) Trailers(ctx context.Context, viewer *core.Viewer, device core.Device, feature core.Title, limit int) ([]frontend.Extra, error) {
+	if !s.extras.Enabled() || limit <= 0 || feature.Type != core.TypeMovie || feature.Key.IsPluginKey() {
 		return nil, nil
 	}
-	// A plugin library item (an adult scene, a sports event, an audiobook) has
-	// no related catalogue films; the fallback picked popular movie trailers to
-	// play before it.
-	if feature.IsPluginKey() {
-		return nil, nil
-	}
-	detail, err := s.exp.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: feature})
-	if err != nil {
-		return nil, err
-	}
-	if detail.Title.Type != core.TypeMovie {
-		return nil, nil
-	}
-	titles, err := s.candidates(ctx, viewer, device, feature)
-	if err != nil {
+	titles, err := s.candidates(ctx, viewer, device, feature.Key)
+	if err != nil || len(titles) == 0 {
 		return nil, err
 	}
 	keys := make([]core.RatingKey, 0, len(titles))
 	for _, title := range titles {
-		keys = append(keys, title.Key)
+		if title.Type == core.TypeMovie && !frontend.SameTrailerTitle(feature, title) {
+			keys = append(keys, title.Key)
+		}
 	}
-	watched := map[core.RatingKey]bool{}
-	if len(keys) > 0 {
-		status, err := s.exp.UserData(ctx, viewer, keys)
-		if err != nil {
-			return nil, err
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	status, err := s.exp.UserData(ctx, viewer, keys)
+	if err != nil {
+		return nil, err
+	}
+	eligible := keys[:0]
+	for _, key := range keys {
+		if row, ok := status[key]; ok && row.ViewCount == 0 {
+			eligible = append(eligible, key)
 		}
-		for key, row := range status {
-			watched[key] = row.ViewCount > 0
-		}
+	}
+	if len(eligible) == 0 {
+		return nil, nil
+	}
+	parents, err := s.titles(ctx, eligible)
+	if err != nil {
+		return nil, err
+	}
+	if len(parents) == 0 {
+		return nil, nil
+	}
+	parentTitles := make([]core.Title, 0, len(parents))
+	for _, parent := range parents {
+		parentTitles = append(parentTitles, parent)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	streams := extraSurface{extras: s.extras}
-	return frontend.SelectCinemaTrailers(ctx, detail.Title, titles, limit,
-		func(_ int, title core.Title) bool { return watched[title.Key] },
+	load := s.extras.PrepareCinemaLists(ctx, parentTitles, device.Language)
+	loaded := make(map[core.RatingKey]extras.Extra)
+	return frontend.SelectCinemaTrailers(ctx, feature, titles, limit,
+		func(_ int, title core.Title) bool { return status[title.Key].ViewCount > 0 },
 		func(_ int, title core.Title) []frontend.Extra {
-			item, err := s.exp.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: title.Key})
-			if err != nil {
+			parent, ok := parents[title.Key]
+			if !ok {
 				return nil
 			}
-			return item.Extras
+			clips, _ := load(parent)
+			out := make([]frontend.Extra, 0, len(clips))
+			for _, clip := range clips {
+				if clip.ParentKey == parent.Key && clip.IsTrailer() {
+					loaded[clip.Key] = clip
+					out = append(out, frontendExtra(clip))
+				}
+			}
+			return out
 		},
-		func(key core.RatingKey) bool { return streams.CinemaReady(ctx, key) },
+		func(key core.RatingKey) bool { return s.extras.CinemaReady(ctx, loaded[key]) },
 	), nil
 }
 
 func (s cinemaSurface) candidates(ctx context.Context, viewer *core.Viewer, device core.Device, feature core.RatingKey) ([]core.Title, error) {
-	page, err := s.exp.Similar(ctx, viewer, device, feature, frontend.ItemQuery{Limit: 24, Types: []core.MediaType{core.TypeMovie}})
-	if err != nil {
-		return nil, err
+	types := []core.MediaType{core.TypeMovie}
+	page, err := s.exp.Similar(ctx, viewer, device, feature, frontend.ItemQuery{Limit: cinemaCandidateLimit, Types: types})
+	if err != nil || len(page.Page.Items) > 0 {
+		return page.Page.Items, err
 	}
-	titles := append([]core.Title(nil), page.Page.Items...)
-	if len(titles) > 0 {
-		return titles, nil
-	}
-	library, err := s.exp.LibraryItems(ctx, viewer, device, "1", frontend.ItemQuery{Limit: 24, Types: []core.MediaType{core.TypeMovie}, Sort: core.SortPopularity, Desc: true})
-	if err != nil {
-		return nil, err
-	}
-	return library.Items, nil
+	library, err := s.exp.LibraryItems(ctx, viewer, device, "1", frontend.ItemQuery{
+		Limit: cinemaCandidateLimit, Types: types, Sort: core.SortPopularity, Desc: true,
+		NoTotal: true, CatalogueOnly: true, CandidateScanLimit: 500,
+	})
+	return library.Items, err
 }
 
 type subtitleSurface struct {
@@ -344,7 +372,7 @@ func (s subtitleSurface) Search(ctx context.Context, viewer *core.Viewer, device
 			ID: strconv.FormatInt(candidate.FileID, 10), Language: lang, Name: name,
 			Provider: provider, Format: "srt", Author: candidate.Uploader, Downloads: candidate.DownloadCount,
 			Rating: candidate.Ratings, HearingImpaired: candidate.HearingImp, Forced: candidate.Forced,
-			HashMatch: candidate.HashMatch, AITranslated: candidate.AITranslated,
+			HashMatch: candidate.HashMatch, AITranslated: candidate.AITranslated, MachineTranslated: candidate.MachineTranslated,
 		})
 	}
 	return out, nil

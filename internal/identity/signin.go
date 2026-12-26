@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -230,8 +231,7 @@ func (p *SignInProviders) apply(ctx context.Context, provider config.SignInProvi
 		if !provider.Create || rule.ViewerID == 0 || username == "" {
 			return 0, 0, core.ErrUnauthorized
 		}
-		err = tx.QueryRowContext(ctx, `INSERT INTO auth_users(username,title,email,is_owner,active,origin,created_at,updated_at)
-			VALUES(?,?,?,0,1,'sign_in',?,?) RETURNING id`, username, account.DisplayName, account.Email, now, now).Scan(&viewer)
+		err = tx.QueryRowContext(ctx, auth.InsertAccountSQL(`username,title,email,is_owner,active,origin,created_at,updated_at`, `?,?,?,0,1,'sign_in',?,?`, `RETURNING id`), username, account.DisplayName, account.Email, now, now).Scan(&viewer)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -277,14 +277,14 @@ func (p *SignInProviders) apply(ctx context.Context, provider config.SignInProvi
 		return 0, 0, err
 	}
 	if revoked > 0 {
-		p.grants.gen.Add(1)
+		p.grants.noteRevocation()
 		p.grants.emitRevoked(viewer, "viewer", "sign_in_access_changed")
 	}
 	if err = p.reload(ctx); err != nil {
 		return 0, 0, err
 	}
 	if created {
-		p.local.emitViewerCreated(viewer, username, "viewer", "sign_in")
+		p.local.emitViewerCreated(viewer, username, "viewer", "sign_in", ViewerSettings{})
 	}
 	if !enabled {
 		return 0, 0, core.ErrUnauthorized

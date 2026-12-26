@@ -53,15 +53,15 @@ func TestRefreshRotationAndReuse(t *testing.T) {
 	if _, _, err = g.Refresh(ctx, "silo", refresh, core.Device{ID: "other"}); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatalf("cross device: %v", err)
 	}
-	next, nextRefresh, err := g.Refresh(ctx, "silo", refresh, d)
+	next, nextRefresh, expiry, err := g.RefreshWithExpiry(ctx, "silo", refresh, d)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = g.Resolve(ctx, "silo", access); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatalf("old access valid: %v", err)
 	}
-	if _, err = g.Resolve(ctx, "silo", next); err != nil {
-		t.Fatal(err)
+	if _, storedExpiry, err := g.ResolveDevice(ctx, "silo", next, d); err != nil || !storedExpiry.Equal(expiry) || !expiry.Equal(now.Add(time.Hour)) {
+		t.Fatalf("refresh expiry = %s, stored = %s, err = %v", expiry, storedExpiry, err)
 	}
 	rotatedScope, err := g.GrantScope(ctx, "silo", next, d)
 	if err != nil || rotatedScope != scope {

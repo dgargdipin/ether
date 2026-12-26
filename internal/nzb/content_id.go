@@ -114,13 +114,23 @@ func ContentID(data []byte) string {
 // timestamp, and total listed segment bytes. Non-NZB payloads (such as empty
 // slices or JSON descriptors) return zero values.
 func InspectContent(data []byte) (contentID, poster string, uploadDate time.Time, totalBytes int64) {
+	contentID, poster, uploadDate, totalBytes, _ = inspectContent(data, false)
+	return
+}
+
+// InspectMediaContent also reports whether the NZB's main payload is executable.
+func InspectMediaContent(data []byte) (contentID, poster string, uploadDate time.Time, totalBytes int64, executable bool) {
+	return inspectContent(data, true)
+}
+
+func inspectContent(data []byte, media bool) (contentID, poster string, uploadDate time.Time, totalBytes int64, executable bool) {
 	doc, ok := parseForContent(data)
 	if !ok {
-		return "", "", time.Time{}, 0
+		return "", "", time.Time{}, 0, false
 	}
 	sum, ok := doc.ContentSum()
 	if !ok {
-		return "", "", time.Time{}, 0
+		return "", "", time.Time{}, 0, false
 	}
 	for _, f := range doc.Files {
 		if f == nil {
@@ -138,7 +148,7 @@ func InspectContent(data []byte) (contentID, poster string, uploadDate time.Time
 			}
 		}
 	}
-	return FormatContentID(sum), poster, uploadDate, totalBytes
+	return FormatContentID(sum), poster, uploadDate, totalBytes, media && doc.HasExecutablePayload()
 }
 
 func parseForContent(data []byte) (*NZB, bool) {

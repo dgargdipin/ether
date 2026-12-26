@@ -251,40 +251,80 @@ func TestLoopMultiToolWithApproval(t *testing.T) {
 }
 
 func TestLoopStepCapAndBudget(t *testing.T) {
-	script := callEv("c1", "server_status", `{}`)
-	model := &fakeModel{scripts: [][]llm.Event{script}}
-	fx := newFixture(t, model, Options{MaxSteps: 2, TokenBudget: 20})
-	emit, chunks := fx.emitCollect()
-	_, _, err := fx.svc.RunTurn(context.Background(), fx.p, "", "loop forever", TurnContext{}, emit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if model.calls > 2 {
-		t.Errorf("model calls = %d, want <= 2", model.calls)
-	}
-	hasFinish := false
-	for _, c := range *chunks {
-		if c["type"] == "finish" {
-			hasFinish = true
-		}
-	}
-	if !hasFinish {
-		t.Error("no finish chunk")
-	}
-	// The stored transcript explains the stop instead of ending silently.
-	thread, _ := fx.svc.store.ListThreads(context.Background(), 1)
-	msgs, _ := fx.svc.store.AllMessages(context.Background(), thread[0].ID)
-	if last := string(msgs[len(msgs)-1].Parts); !strings.Contains(last, "Ask me to continue") {
-		t.Errorf("no stored stop note: %s", last)
-	}
-	if got := fx.svc.maxSteps; got != 2 {
-		t.Errorf("maxSteps clamp = %d", got)
-	}
-	if clamp := New(Options{MaxSteps: 999}); clamp.maxSteps != 32 {
-		t.Errorf("clamp high = %d", clamp.maxSteps)
-	}
-	if clamp := New(Options{MaxSteps: 1}); clamp.maxSteps != 2 {
-		t.Errorf("clamp low = %d", clamp.maxSteps)
+	for _, tc := range []struct {
+		name         string
+		options      Options
+		finishReason string
+	}{
+		{name: "step cap", options: Options{MaxSteps: 2}, finishReason: "tool-calls"},
+		{name: "token budget", options: Options{MaxSteps: 3, TokenBudget: 20}, finishReason: "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := &fakeModel{scripts: [][]llm.Event{
+				callEv("c1", "server_status", `{}`),
+				callEv("c2", "server_status", `{}`),
+				{{Kind: llm.EventTextDelta, Text: "Done."}},
+			}}
+			fx := newFixture(t, model, tc.options)
+			emit, chunks := fx.emitCollect()
+			threadID, turnID, err := fx.svc.RunTurn(ctx, fx.p, "", "loop forever", TurnContext{}, emit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if model.calls != 2 {
+				t.Fatalf("model calls = %d, want 2", model.calls)
+			}
+			if len(*chunks) < 2 {
+				t.Fatalf("missing work-limit notice and finish: %v", *chunks)
+			}
+			finish := (*chunks)[len(*chunks)-1]
+			if finish["type"] != "finish" || finish["finishReason"] != tc.finishReason {
+				t.Errorf("finish = %v, want reason %q", finish, tc.finishReason)
+			}
+
+			stored, err := fx.store.messageParts(ctx, threadID, turnID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var parts []json.RawMessage
+			if err := json.Unmarshal(stored, &parts); err != nil || len(parts) == 0 {
+				t.Fatalf("invalid stored parts %s: %v", stored, err)
+			}
+			var notice struct {
+				Type string `json:"type"`
+				Data struct {
+					Kind  string `json:"kind"`
+					Steps int    `json:"steps"`
+					Text  string `json:"text"`
+				} `json:"data"`
+			}
+			last := parts[len(parts)-1]
+			if err := json.Unmarshal(last, &notice); err != nil {
+				t.Fatal(err)
+			}
+			if notice.Type != "data-system-notice" || notice.Data.Kind != "work-limit" ||
+				notice.Data.Steps != 2 || strings.TrimSpace(notice.Data.Text) == "" {
+				t.Fatalf("invalid stored work-limit notice: %s", last)
+			}
+			streamed, err := json.Marshal((*chunks)[len(*chunks)-2])
+			if err != nil || string(streamed) != string(last) {
+				t.Errorf("streamed notice = %s, want stored notice %s (marshal error: %v)", streamed, last, err)
+			}
+
+			if _, _, err := fx.svc.RunTurn(ctx, fx.p, threadID, "continue", TurnContext{}, emit); err != nil {
+				t.Fatal(err)
+			}
+			if len(model.requests) != 3 {
+				t.Fatalf("model requests after continuing = %d, want 3", len(model.requests))
+			}
+			for _, message := range model.requests[2].Messages {
+				if message.Role == "system" && strings.Contains(message.Content, "work limit after 2 steps") {
+					return
+				}
+			}
+			t.Error("follow-up model request is missing the work-limit context")
+		})
 	}
 }
 
@@ -729,7 +769,7 @@ func TestStudioRouteNarrowsTools(t *testing.T) {
 	model.mu.Lock()
 	defer model.mu.Unlock()
 	for _, d := range model.requests[0].Tools {
-		if !routeTools["/plugins/studio"][d.Name] {
+		if !routeTools["/plugins/studio"][d.Name] && d.Name != readResultTool {
 			t.Errorf("tool %s offered in Studio", d.Name)
 		}
 	}

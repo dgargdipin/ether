@@ -1,13 +1,14 @@
-import { readScreen, type ScreenSize } from "./screen";
 import { configFieldMessage, configFieldTarget } from "./config-fields";
 import { settingsIndex } from "./settings-index";
 import type { FieldError } from "./types";
-import { t, tn } from "../i18n";
+import { getLocale, t, tn } from "../i18n";
 import {
   formatBytes,
+  formatClockTime,
   formatDate,
   formatDateTime,
   formatNumber,
+  formatPercent,
   isPlainObject,
   parseTime,
   relativeTime,
@@ -36,6 +37,8 @@ export interface HealthItem {
   level: HealthLevel;
   summary: string;
   details: string[];
+  /** What an update finishing in the background is doing now. */
+  step?: HealthStep;
   /** Explain a known limitation without presenting it as a running check. */
   statusLabel?: string;
   /** Distinguishes rows that share an id, such as one row per cluster node. */
@@ -53,6 +56,15 @@ export interface HealthItem {
   countsOverall?: boolean;
   /** Expected on a new server: something to set up, not a failure. */
   setupGap?: boolean;
+}
+
+/** One step of work: plain words, and the technical name it has, if any. */
+export interface HealthStep {
+  label: string;
+  name?: string;
+  percent?: string;
+  progress?: string;
+  timing?: string;
 }
 
 const RANK: Record<HealthLevel, number> = { error: 4, warn: 3, unknown: 2, ok: 1, off: 0 };
@@ -174,7 +186,21 @@ export function usenetProblem(state: unknown, lastError?: unknown): string | nul
   return t("Could not connect to this provider. Check the host and port.");
 }
 
-export function usenetHealth(v: unknown, debrid?: unknown, indexers?: unknown): HealthItem {
+/** The server plays folders of the owner's or Live TV and needs no account. */
+export function hasOwnMedia(v: unknown): boolean {
+  return isPlainObject(v) && (v.folders === true || v.liveTV === true);
+}
+
+function noneEnabled(rows: unknown): boolean {
+  return !Array.isArray(rows) || !rows.some((row) => isPlainObject(row) && row.enabled !== false);
+}
+
+export function usenetHealth(
+  v: unknown,
+  debrid?: unknown,
+  indexers?: unknown,
+  own?: unknown,
+): HealthItem {
   const base = {
     id: "usenet" as const,
     label: "Usenet",
@@ -185,6 +211,15 @@ export function usenetHealth(v: unknown, debrid?: unknown, indexers?: unknown): 
   if (!Array.isArray(v))
     return { ...base, level: "unknown", summary: t("Not reported"), details: [] };
   const providers = v.filter(isPlainObject);
+  if (providers.length === 0 && !debridOn(debrid) && hasOwnMedia(own) && noneEnabled(indexers))
+    return {
+      ...base,
+      label: t("Sources"),
+      href: "/sources",
+      level: "off",
+      summary: t("No debrid account or Usenet provider yet"),
+      details: [],
+    };
   if (providers.length === 0)
     return debridOn(debrid)
       ? { ...base, level: "off", summary: t("Not used · streaming through debrid"), details: [] }
@@ -340,7 +375,12 @@ function debridOn(v: unknown): boolean {
  * section it also warns when debrid is on but no enabled indexer returns
  * torrents: every play would then fail with nothing to stream.
  */
-export function indexersHealth(v: unknown, debrid?: unknown, now = new Date()): HealthItem {
+export function indexersHealth(
+  v: unknown,
+  debrid?: unknown,
+  now = new Date(),
+  unneeded = false,
+): HealthItem {
   const base = {
     id: "indexers" as const,
     label: t("Indexers"),
@@ -351,6 +391,8 @@ export function indexersHealth(v: unknown, debrid?: unknown, now = new Date()): 
   if (!Array.isArray(v))
     return { ...base, level: "unknown", summary: t("Not reported"), details: [] };
   const rows = v.filter(isPlainObject);
+  if (rows.length === 0 && unneeded)
+    return { ...base, level: "off", summary: t("No indexers configured"), details: [] };
   if (rows.length === 0)
     return toSetUp({ ...base, level: "error", summary: t("No indexers configured"), details: [] });
   const enabled = rows.filter((r) => r.enabled !== false);
@@ -590,7 +632,12 @@ export function catalogHealth(v: unknown, now = new Date()): HealthItem {
       details,
     };
   }
-  if (!last) return toSetUp({ ...base, level: "warn", summary: t("Not synced yet"), details });
+  if (!last) {
+    // Titles arrive while the first sync still runs. A catalogue that has
+    // some is in use, and nothing is left for the owner to set up.
+    if (movies + shows > 0) return { ...base, level: "ok", summary: details[0]!, details };
+    return toSetUp({ ...base, level: "warn", summary: t("Not synced yet"), details });
+  }
   const ageDays = (now.getTime() - last.getTime()) / 86400000;
   const level: HealthLevel = ageDays > 3 ? "warn" : "ok";
   return {
@@ -602,6 +649,26 @@ export function catalogHealth(v: unknown, now = new Date()): HealthItem {
     }),
     details,
   };
+}
+
+function describeRemoteCheck(
+  check: Record<string, unknown> | undefined,
+): Pick<HealthItem, "level" | "summary" | "statusLabel"> | undefined {
+  if (check?.state === "reachable") {
+    if (check.reason === "self_check") {
+      const label = t("Responding");
+      return { level: "ok", summary: label, statusLabel: label };
+    }
+    return { level: "ok", summary: t("Reachable away from home."), statusLabel: t("Reachable") };
+  }
+  if (check?.state === "unreachable") {
+    const label = t("Not reachable away from home.");
+    return { level: "warn", summary: label, statusLabel: label };
+  }
+  if (str(check?.address)) {
+    const label = t("Not confirmed");
+    return { level: "off", summary: label, statusLabel: label };
+  }
 }
 
 export function remoteHealth(v: unknown): HealthItem {
@@ -671,6 +738,13 @@ export function remoteHealth(v: unknown): HealthItem {
         ),
       ],
     };
+  if (v.containerOnly === true)
+    return {
+      ...base,
+      level: "warn",
+      summary: t("Plex apps can't reach this server"),
+      details: [...details, containerAddressNote(v)],
+    };
   if (str(v.lastPublishError))
     return {
       ...base,
@@ -687,10 +761,13 @@ export function remoteHealth(v: unknown): HealthItem {
     };
   if (presenceKnown && presence.connected === false)
     return { ...base, level: "warn", summary: t("plex.tv connection lost"), details };
+  const healthCheck = isPlainObject(v.healthWan) ? v.healthWan : undefined;
+  const health = describeRemoteCheck(healthCheck);
   if (clustered) {
-    const node = isPlainObject(v.nodeWan) ? v.nodeWan : {};
+    const node = healthCheck ?? (isPlainObject(v.nodeWan) ? v.nodeWan : {});
     const checked = parseTime(node.checkedAt);
     if (checked) details.push(t("Last checked {when}", { when: formatDateTime(checked) }));
+    if (health) return { ...base, ...health, details };
     if (node.state === "unreachable")
       return { ...base, level: "warn", summary: t("Not reachable away from home."), details };
     if (!presenceKnown) return { ...base, level: "unknown", summary: t("Not reported"), details };
@@ -728,7 +805,16 @@ export function remoteHealth(v: unknown): HealthItem {
       : v.plexReachable === false
         ? t("plex.tv's last connectivity check reported the server unreachable.")
         : "";
-  if (v.remoteClientReachable === true) {
+  if (health) {
+    if (lastCheck) details.push(lastCheck);
+    return {
+      ...base,
+      ...health,
+      details,
+      note: health.level === "off" && customPublished.length > 0 ? publicationNote : undefined,
+    };
+  }
+  if (!healthCheck && v.remoteClientReachable === true) {
     if (lastCheck) details.push(lastCheck);
     return {
       ...base,
@@ -747,7 +833,7 @@ export function remoteHealth(v: unknown): HealthItem {
       level: "off",
       summary: t("Custom connection published"),
       details,
-      statusLabel: t("Published"),
+      statusLabel: healthCheck ? t("Not confirmed") : t("Published"),
       note: publicationNote,
     };
   }
@@ -757,7 +843,7 @@ export function remoteHealth(v: unknown): HealthItem {
     const clientSeen = parseTime(v.remoteClientLastSeen);
     const plexChecked = parseTime(v.plexReachableCheckedAt);
     const superseded = clientSeen && (!plexChecked || clientSeen > plexChecked);
-    if (v.plexReachable === false && !superseded) {
+    if (!healthCheck && v.plexReachable === false && !superseded) {
       return {
         ...base,
         level: "warn",
@@ -776,6 +862,17 @@ export function remoteHealth(v: unknown): HealthItem {
   }
   if (lastCheck) details.push(lastCheck);
   return { ...base, level: "off", summary: t("Local network only"), details };
+}
+
+/** Why nothing on the home network finds a server that knows only its container's address. */
+export function containerAddressNote(v: Record<string, unknown>): string {
+  const lan = Array.isArray(v.lanAddresses)
+    ? v.lanAddresses.filter((a) => typeof a === "string")
+    : [];
+  return t(
+    "Ether runs in a container and only knows its address there, {address}. Add the address of the computer it runs on under Custom server URLs, for example {example}.",
+    { address: lan.join(", "), example: "http://192.168.1.10:32400" },
+  );
 }
 
 /** Custom routes plex.tv was actually given: Connection.Custom whose URI was published. */
@@ -929,10 +1026,256 @@ export function transcodeHealth(v: unknown): HealthItem | null {
  * integrity (checked during maintenance, on demand, or after a restore) or, on a cluster, the shared
  * database's reachability. Damage links to Backups to restore. Null until
  * there is something to report.
+ *
+ * While an update finishes in the background the line says how far it is.
+ * It never replaces a line that reports a problem.
+ *
+ * A step of the update that did not work is a warning. The server keeps
+ * trying it, and "failed" lists what it reported at the last attempt. Only a
+ * line that reports a problem of its own is shown instead.
  */
 export function databaseHealth(v: unknown, now = new Date()): HealthItem | null {
-  const base = { id: "database" as const, label: t("Database"), href: "/maintenance/database" };
   if (!isPlainObject(v)) return null;
+  const lastCheck = databaseState(v, now);
+  const item = withIndexRepair(lastCheck, v);
+  const upgrade = isPlainObject(v.upgrade) ? v.upgrade : null;
+  if (!upgrade) return item;
+  const steps = num(upgrade.steps);
+  const done = Math.min(num(upgrade.done), steps);
+  const counts = { done: formatNumber(done, 0), steps: formatNumber(steps, 0) };
+  // An index that waits until nobody is watching is what the update is about now.
+  const waits = isPlainObject(upgrade.step) && str(upgrade.step.waitingViewersUntil) !== "";
+  const longest = waits ? null : upgradeStep(upgrade.longestEstimate);
+  const step = longest
+    ? { ...longest, label: t("Longest estimated step") }
+    : upgradeStep(upgrade.step);
+  const base = {
+    id: "database" as const,
+    label: t("Database"),
+    href: item?.href ?? "/maintenance/database",
+    ...(step ? { step } : {}),
+  };
+  const state = item ? [item.summary, ...item.details].filter(Boolean) : [];
+  const failed = Array.isArray(upgrade.failed)
+    ? upgrade.failed.filter((line): line is string => typeof line === "string" && line !== "")
+    : [];
+  const indexMismatch = str(upgrade.indexMismatch);
+  if (failed.length > 0 && (indexMismatch || !item || RANK[item.level] < RANK.warn)) {
+    const failures = indexMismatch
+      ? [indexMismatch, ...failed.filter((line) => line !== indexMismatch).slice(0, 2)]
+      : failed.slice(0, 3);
+    const details = indexMismatch
+      ? lastCheck?.level === "error"
+        ? [lastCheck.summary, ...lastCheck.details].filter(Boolean)
+        : []
+      : state;
+    return {
+      ...base,
+      level: indexMismatch && lastCheck?.level === "error" ? "error" : "warn",
+      statusLabel:
+        steps > 0 ? t("Update not finished · {done} of {steps}", counts) : t("Update not finished"),
+      summary: t(
+        "A step of the update did not work. Ether keeps trying it, and everything keeps working meanwhile.",
+      ),
+      details: [...failures, ...details],
+      note: t("If this does not clear up, report it with the details shown here."),
+    };
+  }
+  if (item && item.level !== "ok") return item;
+  return {
+    ...base,
+    level: "ok",
+    statusLabel:
+      steps > 0 ? t("Finishing update · {done} of {steps}", counts) : t("Finishing update"),
+    summary:
+      steps > 0
+        ? t(
+            "Finishing the update in the background: {done} of {steps} steps done. Everything keeps working.",
+            counts,
+          )
+        : t("Finishing the update in the background. Everything keeps working."),
+    details: state,
+  };
+}
+
+/**
+ * What the update finishing in the background is doing now, from the
+ * "step" of the database status: plain words, with the index or table (or,
+ * without one, the step) it works on as the technical name.
+ */
+export function upgradeStep(v: unknown): HealthStep | null {
+  if (!isPlainObject(v)) return null;
+  const viewersUntil = parseTime(v.waitingViewersUntil);
+  if (viewersUntil) {
+    const time = formatClockTime(viewersUntil);
+    return { label: t("Waits until nobody is watching, {time} at the latest", { time }) };
+  }
+  const label = upgradeActivityLabel(str(v.activity));
+  if (!label) return null;
+  const name = str(v.index) || str(v.table) || str(v.migration);
+  const step: HealthStep = name ? { label, name } : { label };
+  const progress = isPlainObject(v.progress) ? v.progress : {};
+  const rows = num(progress.rowsDone);
+  const total = num(progress.estimatedRows);
+  const chunks = num(progress.chunks);
+  if (rows > 0) {
+    const done = formatNumber(rows, 0);
+    if (progress.sinceOpen === true)
+      step.progress = t("{done} rows processed since startup", { done });
+    else if (total > rows) {
+      const fraction = Math.floor((rows / total) * 100) / 100;
+      step.percent = t("About {percent} complete", { percent: formatPercent(fraction) });
+      step.progress = t("{done} of about {total} rows processed", {
+        done,
+        total: formatNumber(total, 0),
+      });
+    } else step.progress = t("{done} rows processed", { done });
+  } else if (chunks > 0) {
+    step.progress = tn(chunks, "{count} batch committed", "{count} batches committed");
+  }
+  const eta = num(progress.etaSeconds);
+  const last = parseTime(progress.lastCommit);
+  const elapsed = num(v.elapsedSeconds);
+  if (v.waitingWAL === true) step.timing = t("Waiting for database writes to settle");
+  else if (eta > 0)
+    step.timing = t("About {time} left for this step", { time: upgradeDuration(eta) });
+  else if (last) step.timing = t("Last advanced {time}", { time: relativeTime(last) });
+  else if (elapsed >= 60)
+    step.timing = t("Current work started {time} ago", { time: upgradeDuration(elapsed) });
+  return step;
+}
+
+/** Why an old SQLite file is larger than what is in it, from "shrink" of the database status. */
+export function databaseShrink(v: unknown): string {
+  const shrink = isPlainObject(v) && isPlainObject(v.shrink) ? v.shrink : {};
+  const size = formatBytes(shrink.reclaimableBytes);
+  const need = formatBytes(shrink.needBytes);
+  switch (shrink.state) {
+    case "waiting":
+      return t(
+        "This file could be {size} smaller. Ether shrinks it by itself at night when nobody uses the server.",
+        { size },
+      );
+    case "disk":
+      return t(
+        "This file could be {size} smaller. Ether needs {need} free on this drive for that, and then does it by itself.",
+        { size, need },
+      );
+    case "temp":
+      return t(
+        "This file could be {size} smaller. Ether needs {need} free in the temporary folder for that, and then does it by itself.",
+        { size, need },
+      );
+    case "busy":
+      return t(
+        "This file could be {size} smaller. Ether has tried on {days} nights, but the server was in use each time. It keeps trying.",
+        { size, days: formatNumber(num(shrink.days), 0) },
+      );
+  }
+  return "";
+}
+
+function upgradeDuration(seconds: number): string {
+  const value = (unit: Intl.NumberFormatOptions["unit"], count: number) =>
+    new Intl.NumberFormat(getLocale(), { style: "unit", unit, unitDisplay: "short" }).format(count);
+  if (seconds >= 86400) return value("day", Math.round(seconds / 86400));
+  if (seconds >= 3600) return value("hour", Math.round(seconds / 3600));
+  if (seconds >= 60) return value("minute", Math.round(seconds / 60));
+  return value("second", Math.round(seconds));
+}
+
+function upgradeActivityLabel(activity: string): string {
+  switch (activity) {
+    case "snapshot":
+      return t("Saving a copy of the database from before the update");
+    case "waiting_backup":
+      return t("Waiting for the backup to finish");
+    case "waiting_read":
+      return t("Waiting for the database");
+    case "index":
+      return t("Building a lookup index");
+    case "index_drop":
+      return t("Removing a lookup index that is no longer used");
+    case "table_rebuild":
+      return t("Rebuilding a large table");
+    case "backfill":
+      return t("Updating stored data");
+    case "migration":
+      return t("Changing how data is stored");
+    case "repair":
+      return t("Tidying up after the update");
+    default:
+      return "";
+  }
+}
+
+/**
+ * While Ether rebuilds database indexes of its own that went missing (an
+ * owner may have dropped them as unused), the line says which one, or that
+ * the rebuild waits for other index or schema work on the database. A build
+ * that failed is a warning: Ether tries it again at the next database check
+ * (the scheduled one, or Check again on the Database page), on either
+ * engine. A clustered server shows no Check again and only the leader runs
+ * the scheduled check, so its line says that instead. Neither replaces a
+ * line that reports a problem of its own.
+ */
+function withIndexRepair(item: HealthItem | null, v: Record<string, unknown>): HealthItem | null {
+  const repair = isPlainObject(v.indexRepair) ? v.indexRepair : null;
+  if (!repair || (item && RANK[item.level] >= RANK.warn)) return item;
+  const missing = num(repair.missing);
+  const name = str(repair.rebuilding);
+  const failed = str(repair.failed);
+  const base = {
+    id: "database" as const,
+    label: t("Database"),
+    href: item?.href ?? "/maintenance/database",
+  };
+  const state = item ? [item.summary, ...item.details].filter(Boolean) : [];
+  if (failed)
+    return {
+      ...base,
+      level: "warn",
+      statusLabel: t("Could not rebuild a missing index"),
+      summary:
+        v.clustered === true
+          ? t(
+              "Ether could not rebuild a missing database index. The cluster leader tries again at its next scheduled database check. Everything keeps working meanwhile.",
+            )
+          : t(
+              "Ether could not rebuild a missing database index. It tries again at the next database check, or when you choose Check again on the Database page. Everything keeps working meanwhile.",
+            ),
+      details: [failed, ...state],
+      note: t("If this does not clear up, report it with the details shown here."),
+    };
+  if (!name && repair.queued === true)
+    return {
+      ...base,
+      level: "ok",
+      statusLabel: t("Waiting to rebuild missing indexes"),
+      summary: tn(
+        missing,
+        "{count} database index is missing. Ether waits for other index or schema work on the database to finish before rebuilding it, and the next database check tries again too. Some things may be slower until then.",
+        "{count} database indexes are missing. Ether waits for other index or schema work on the database to finish before rebuilding them, and the next database check tries again too. Some things may be slower until then.",
+      ),
+      details: state,
+    };
+  return {
+    ...base,
+    level: "ok",
+    statusLabel: name
+      ? t("Rebuilding a missing index ({name})", { name })
+      : t("Rebuilding missing indexes"),
+    summary: tn(
+      missing,
+      "{count} database index was missing. Ether is rebuilding it in the background, and some things may be slower until it finishes.",
+      "{count} database indexes were missing. Ether is rebuilding them in the background, and some things may be slower until it finishes.",
+    ),
+    details: state,
+  };
+}
+
+function databaseState(v: Record<string, unknown>, now: Date): HealthItem | null {
+  const base = { id: "database" as const, label: t("Database"), href: "/maintenance/database" };
   if (v.clustered === true) {
     const held = num(v.held);
     if (v.state === "degraded")
@@ -1063,8 +1406,12 @@ export function artworkHealth(v: unknown): HealthItem | null {
   if (!isPlainObject(v) || !Array.isArray(v.failing)) return null;
   const hosts = v.failing.filter(isPlainObject).filter((h) => str(h.host));
   if (hosts.length === 0) return null;
+  const hostLabel = (h: Record<string, unknown>) =>
+    str(h.plugin)
+      ? t("{name}: {reason}", { name: str(h.plugin), reason: str(h.host) })
+      : str(h.host);
   const reason = t("Images can't be fetched from {hosts}", {
-    hosts: hosts.map((h) => str(h.host)).join(", "),
+    hosts: hosts.map(hostLabel).join(", "),
   });
   const name = str(v.node);
   return {
@@ -1075,12 +1422,12 @@ export function artworkHealth(v: unknown): HealthItem | null {
     summary: name ? t("{name}: {reason}", { name, reason }) : reason,
     note: t("New posters stay blank until Ether can reach the host. Cached images still show."),
     details: hosts.map((h) =>
-      str(h.loopback)
+      str(h.loopback) && !str(h.plugin)
         ? t(
             "{host} resolves to {address}, this server itself. Check the DNS this server uses (a VPN, an ad blocker or a DNS filter).",
             { host: str(h.host), address: str(h.loopback) },
           )
-        : t("{host}: {error}", { host: str(h.host), error: str(h.lastError) }),
+        : t("{host}: {error}", { host: hostLabel(h), error: str(h.lastError) }),
     ),
   };
 }
@@ -1141,8 +1488,13 @@ export function computeHealth(
   const s = sections ?? {};
   const plexOn = opts?.plexEnabled !== false;
   const items: HealthItem[] = [
-    usenetHealth(s.providers, s.debrid, s.indexers),
-    indexersHealth(s.indexers, s.debrid, now),
+    usenetHealth(s.providers, s.debrid, s.indexers, s["own-media"]),
+    indexersHealth(
+      s.indexers,
+      s.debrid,
+      now,
+      hasOwnMedia(s["own-media"]) && noneEnabled(s.providers) && !debridOn(s.debrid),
+    ),
     cacheHealth(s.cache),
     catalogHealth(s.catalog, now),
     databaseHealth(s.database, now),
@@ -1201,10 +1553,10 @@ export interface NowPlaying {
   decision: string;
   decisionReason: string;
   qualityFallback?: string;
-  screen?: ScreenSize;
   /** Whether the current decision copies each stream; a remux with audioCopy false is transcoding only the audio. */
   videoCopy: boolean;
   audioCopy: boolean;
+  audioEffects?: number;
   remote: boolean;
   bytesServed: number;
   size: number;
@@ -1212,6 +1564,7 @@ export interface NowPlaying {
   buffered: number;
   speedBps: number;
   startedAt: Date | null;
+  pausedAt?: Date | null;
   durationMs: number;
   /** 0..1 when the server reports a playback position, else null. */
   progress: number | null;
@@ -1219,6 +1572,10 @@ export interface NowPlaying {
   releaseId?: string;
   /** Where the release streams from: "Usenet" or a debrid service such as "Real-Debrid". */
   origin: string;
+  /** Media bytes the source has served this session. */
+  sourceServedBytes?: number;
+  /** Of sourceServedBytes, the bytes that came from the cache instead of the origin. */
+  sourceCachedBytes?: number;
   failovers: number;
   /** The client's address, when the server reports it. */
   ip: string;
@@ -1242,7 +1599,7 @@ export interface NowPlaying {
   ratingKey: number;
   /** Selected subtitle, e.g. "English SRT" or "English PGS (burned)". */
   subtitle: string;
-  /** Shared server liveness classification: "playing" or "paused". */
+  /** Shared server liveness classification: "playing", "paused", or "away". */
   liveness?: string;
   /** Last client-reported timeline state: "playing", "paused", or "stopped". */
   viewerState?: string;
@@ -1276,6 +1633,17 @@ export function playbackOriginLabel(origin: string): string {
     default:
       return origin;
   }
+}
+
+/** The session's source, with the share of what it has read so far that came
+ * from the cache (stored earlier, or downloaded for another viewer of the same
+ * file) instead of from the source itself. */
+export function playbackSourceLabel(origin: string, servedBytes = 0, cachedBytes = 0): string {
+  const name = playbackOriginLabel(origin);
+  if (!name || servedBytes <= 0 || cachedBytes <= 0) return name;
+  const percent = Math.min(100, Math.round((cachedBytes / servedBytes) * 100));
+  if (percent < 1) return name;
+  return t("{source} · {percent}% from cache", { source: name, percent });
 }
 
 /** Sessions come from playback.Sessions() (Go field names, no JSON tags); accept camelCase too. */
@@ -1373,16 +1741,17 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(platform ? { platform } : {}),
       decision: str(pick(s, "Decision", "decision")),
       decisionReason: str(pick(s, "decisionReason", "DecisionReason")),
-      screen: readScreen(s.screen),
       qualityFallback: str(pick(s, "qualityFallback", "QualityFallback")),
       videoCopy: pick(s, "decisionVideoCopy", "DecisionVideoCopy") === true,
       audioCopy: pick(s, "decisionAudioCopy", "DecisionAudioCopy") === true,
+      audioEffects: num(s.audioEffects),
       remote: pick(client, "remote", "Remote") === true,
       bytesServed: num(pick(s, "BytesServed", "bytesServed")),
       size,
       buffered,
       speedBps: num(pick(s, "SpeedBps", "speedBps")),
       startedAt: parseTime(pick(s, "StartedAt", "startedAt")),
+      pausedAt: parseTime(pick(s, "pausedAt", "PausedAt", "lastActionAt", "LastActionAt")),
       durationMs,
       progress,
       releaseId: str(source?.releaseId) || str(pick(release, "id", "ID")) || undefined,
@@ -1390,6 +1759,8 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
         ? str(source.releaseName)
         : str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
       origin: source ? str(source.sourceOrigin) : str(pick(s, "origin", "Origin")),
+      sourceServedBytes: num(pick(s, "sourceServedBytes", "SourceServedBytes")),
+      sourceCachedBytes: num(pick(s, "sourceCachedBytes", "SourceCachedBytes")),
       failovers: num(pick(s, "Failovers", "failovers")),
       ip:
         str(pick(s, "ip", "IP", "Ip")) ||
@@ -1421,6 +1792,11 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(exp ? { startMs, bufferEvents, bufferMs } : {}),
     };
   });
+}
+
+/** True when a paused session has had no viewer action for 10 minutes ("away"). */
+export function isAwaySession(s: Pick<NowPlaying, "liveness">): boolean {
+  return s.liveness === "away";
 }
 
 /** True only when the session is explicitly paused under the shared server liveness rule. */

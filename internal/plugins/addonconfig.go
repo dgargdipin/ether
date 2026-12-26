@@ -15,6 +15,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/stremio"
 )
 
@@ -627,6 +628,7 @@ type addonState struct {
 	fields []AddonConfigField
 	layer  string
 	hints  stremio.BehaviorHints
+	lan    bool
 }
 
 func (m *Manager) addonState(ctx context.Context, id string) (addonState, error) {
@@ -641,7 +643,11 @@ func (m *Manager) addonState(ctx context.Context, id string) (addonState, error)
 	if err != nil {
 		return addonState{}, err
 	}
-	st := addonState{rec: rec, link: link, hints: rec.Manifest.BehaviorHints, layer: "none"}
+	grants, err := m.store.grants(ctx, id)
+	if err != nil {
+		return addonState{}, err
+	}
+	st := addonState{rec: rec, link: link, hints: rec.Manifest.BehaviorHints, layer: "none", lan: grants.LAN}
 	raw := rec.ManifestRaw
 	if fields, doc, ok := declaredSchema(raw); ok {
 		st.layer, st.fields, st.doc = "declared", fields, doc
@@ -655,7 +661,7 @@ func (m *Manager) addonState(ctx context.Context, id string) (addonState, error)
 		st.layer, st.doc, st.fields = "decoded", d, fieldsOf(d)
 		return st, nil
 	}
-	if link.segment != "" && !m.segmentIsPrefix(ctx, link, rec) {
+	if link.segment != "" && !m.segmentIsPrefix(ctx, st) {
 		st.layer = "page"
 		return st, nil
 	}
@@ -670,12 +676,13 @@ func (m *Manager) addonState(ctx context.Context, id string) (addonState, error)
 
 // segmentIsPrefix says whether the link's last segment is part of where the
 // add-on lives (it answers without it differently) rather than settings.
-func (m *Manager) segmentIsPrefix(ctx context.Context, l addonLink, rec Record) bool {
+func (m *Manager) segmentIsPrefix(ctx context.Context, st addonState) bool {
+	l := st.link
 	if strings.Contains(l.segment, ".") && !strings.ContainsAny(l.segment, "=%{") {
 		// Host-like segments ("publicdomainmovies.now.sh") are paths.
 		return true
 	}
-	body, err := m.fetch(ctx, l.withSegment(""), false, 1<<20)
+	body, err := m.fetchAddon(ctx, l.withSegment(""), st.lan, 1<<20)
 	if err != nil {
 		return true
 	}
@@ -688,7 +695,7 @@ func (m *Manager) segmentIsPrefix(ctx context.Context, l addonLink, rec Record) 
 	var mine struct {
 		ID string `json:"id"`
 	}
-	_ = json.Unmarshal(rec.ManifestRaw, &mine)
+	_ = json.Unmarshal(st.rec.ManifestRaw, &mine)
 	return man.ID != mine.ID
 }
 
@@ -772,8 +779,8 @@ func (m *Manager) configuredLink(ctx context.Context, id string, ch AddonConfigC
 			return st, "", &ValidationError{[]FieldError{{"link", "That is not a plugin install link."}}}
 		}
 		out := next.withSegment(next.segment)
-		if !strings.EqualFold(next.root.Host, st.link.root.Host) && !m.sameAddon(ctx, st.link.withSegment(st.link.segment), out) {
-			return st, "", &ValidationError{[]FieldError{{"link", "That link is for a different plugin."}}}
+		if !safefetch.SameOrigin(st.rec.SourceURL, out) {
+			return st, "", &ValidationError{[]FieldError{{"link", "Use a settings link from the plugin's current address."}}}
 		}
 		return st, out, nil
 	}
@@ -810,45 +817,22 @@ func (m *Manager) TestAddonConfig(ctx context.Context, id string, ch AddonConfig
 	if err != nil {
 		return AddonConfigResult{}, err
 	}
-	return m.tryAddonLink(ctx, st.rec.Manifest, link)
+	return m.tryAddonLink(ctx, st, link)
 }
 
 // tryAddonLink fetches an add-on's manifest at link and one live result.
-// sameAddon reports whether a link on another host of the same site (an
-// add-on that moved from peerflix.mov to addon.peerflix.mov) serves the
-// same add-on. Shared hosting (many add-ons under one site) is told apart
-// by the manifest id.
-func (m *Manager) sameAddon(ctx context.Context, current, next string) bool {
-	a, errA := url.Parse(current)
-	b, errB := url.Parse(next)
-	if errA != nil || errB != nil || siteOf(a.Hostname()) != siteOf(b.Hostname()) {
-		return false
-	}
-	id := func(link string) string {
-		body, err := m.fetch(ctx, link, false, 4<<20)
-		if err != nil {
-			return ""
-		}
-		var man struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(body, &man) != nil {
-			return ""
-		}
-		return man.ID
-	}
-	was := id(current)
-	return was != "" && was == id(next)
-}
-
-func (m *Manager) tryAddonLink(ctx context.Context, before Manifest, link string) (AddonConfigResult, error) {
-	body, err := m.fetch(ctx, link, false, 4<<20)
+func (m *Manager) tryAddonLink(ctx context.Context, st addonState, link string) (AddonConfigResult, error) {
+	before := st.rec.Manifest
+	body, err := m.fetchAddon(ctx, link, st.lan, 4<<20)
 	if err != nil {
 		return AddonConfigResult{}, &ValidationError{[]FieldError{{"link", "The plugin didn't answer with these settings."}}}
 	}
 	man, err := ParseManifest(body)
 	if err != nil {
 		return AddonConfigResult{}, &ValidationError{[]FieldError{{"link", "The plugin answered with something Ether can't read."}}}
+	}
+	if before.IsStremioOnly() && !man.IsStremioOnly() {
+		return AddonConfigResult{}, stremioOnlyError("link")
 	}
 	res := AddonConfigResult{Name: man.Name}
 	was := map[string]bool{}
@@ -873,7 +857,7 @@ func (m *Manager) tryAddonLink(ctx context.Context, before Manifest, link string
 	if man.ConfigurationRequired() {
 		res.Problems = append(res.Problems, "The plugin still asks to be set up.")
 	}
-	res.Sample = m.sampleAddon(ctx, man, link)
+	res.Sample = m.sampleAddon(ctx, man, link, st.lan)
 	return res, nil
 }
 
@@ -886,17 +870,15 @@ func catalogLabel(c StremioCat) string {
 }
 
 // sampleAddon asks the add-on for one real thing and says what came back.
-func (m *Manager) sampleAddon(ctx context.Context, man Manifest, link string) string {
-	l, err := parseAddonLink(link)
+func (m *Manager) sampleAddon(ctx context.Context, man Manifest, link string, lan bool) string {
+	base, err := stremio.NormalizeURL(link)
 	if err != nil {
 		return ""
 	}
-	base := strings.TrimSuffix(l.withSegment(l.segment), "/manifest.json")
-	if i := strings.Index(base, "?"); i >= 0 {
-		base = base[:i]
-	}
 	get := func(route string) (map[string]json.RawMessage, bool) {
-		body, err := m.fetch(ctx, base+route, false, 4<<20)
+		target := *base
+		setPath(&target, base.EscapedPath()+route)
+		body, err := m.fetchAddon(ctx, target.String(), lan, 4<<20)
 		if err != nil {
 			return nil, false
 		}
@@ -946,7 +928,7 @@ func (m *Manager) SaveAddonConfig(ctx context.Context, id string, ch AddonConfig
 	if !rec.Manifest.IsStremioOnly() {
 		// A Studio-edited add-on runs its own code; only the link it asks
 		// changes.
-		if _, err := m.tryAddonLink(ctx, rec.Manifest, link); err != nil {
+		if _, err := m.tryAddonLink(ctx, st, link); err != nil {
 			return Record{}, err
 		}
 		rec.SourceURL = link
@@ -957,7 +939,7 @@ func (m *Manager) SaveAddonConfig(ctx context.Context, id string, ch AddonConfig
 		m.broadcast(ctx)
 		return m.store.record(ctx, id)
 	}
-	p, err := m.PreviewInstall(ctx, Source{Kind: "url", URL: link})
+	p, err := m.PreviewInstall(ctx, Source{Kind: "url", URL: link, LAN: st.lan, stremioOnly: true})
 	if err != nil {
 		return Record{}, err
 	}

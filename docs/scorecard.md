@@ -12,7 +12,7 @@ Exact aggregates are in [scorecard.json](scorecard.json).
 
 ## Matched run
 
-The timed Ether process served the lab media on bb-worker-server with the
+The timed Ether process served the lab media on the lab server with the
 same 2 CPU and 6GB cap as the Jellyfin and Emby lab containers. It listened on
 loopback `18296` (Jellyfin) and `18297` (Emby). The extra Jellyfin lab container was not
 restarted. Samples were 21 at concurrency 1, with 3 playback repeats.

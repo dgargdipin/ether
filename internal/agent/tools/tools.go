@@ -71,16 +71,28 @@ type Proposal struct {
 	Apply func(ctx context.Context) (Result, error) `json:"-"`
 	// Input is the validated input, stored with the approval for audit.
 	Input map[string]any `json:"input,omitempty"`
+	// TranscriptInput overrides the copy displayed in an MCP conversation.
+	TranscriptInput map[string]any `json:"-"`
 }
 
 // ProposalDetail is one labelled value shown on an approval card.
 type ProposalDetail struct {
-	Label string `json:"label"`
-	Value string `json:"value"`
+	Label      string                    `json:"label"`
+	Value      string                    `json:"value"`
+	ValueParts []ProposalDetailValuePart `json:"valueParts,omitempty"`
+}
+
+// ProposalDetailValuePart distinguishes translatable copy from literal names.
+// The console joins the parts with commas and older clients can use Value.
+type ProposalDetailValuePart struct {
+	Text      string `json:"text"`
+	Translate bool   `json:"translate,omitempty"`
 }
 
 // Result is what a tool returns.
 type Result struct {
+	// ConsoleInviteURL is shown once in the console approval response.
+	ConsoleInviteURL string `json:"-"`
 	// Undo holds the private snapshot of an approved, reversible change.
 	Undo json.RawMessage `json:"-"`
 	// Data is sent to the model. Keep it compact and bounded.

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FakeServer } from "../mock/server";
+import { MemoryRouter } from "react-router-dom";
 import Me from "../pages/me/Me";
 import { calls, renderApp } from "./harness";
 
@@ -274,8 +275,13 @@ describe("Viewer Trakt linking", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<Me />);
+    render(
+      <MemoryRouter initialEntries={["/me/account"]}>
+        <Me />
+      </MemoryRouter>,
+    );
     const section = await traktSection();
+    expect(within(section).getAllByText("Trakt")).toHaveLength(1);
     expect(within(section).getByText("Not connected")).toBeInTheDocument();
     fireEvent.click(within(section).getByRole("button", { name: "Connect" }));
 

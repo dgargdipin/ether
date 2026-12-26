@@ -103,7 +103,7 @@ func indexerBool(pred func(context.Context) bool) func(context.Context) (lane.Ce
 func indexerChecks() []indexerCheck {
 	share := func(kind string) func(context.Context) (lane.Cell, lane.Read) {
 		return func(ctx context.Context) (lane.Cell, lane.Read) {
-			return shareCell(usagePurpose(ctx), kind), indexerLane(ctx)
+			return shareCell(ctx, kind), indexerLane(ctx)
 		}
 	}
 	return []indexerCheck{

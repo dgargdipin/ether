@@ -53,6 +53,10 @@ func (m *Manager) effectiveRecord(r Record) Record {
 // can use them. Applications that wire adapters before Start call it first.
 func (m *Manager) PrepareSettings(ctx context.Context) error {
 	m.settingsPrepareOnce.Do(func() {
+		if err := m.store.migrateSourceURLs(ctx); err != nil {
+			m.settingsPrepareErr = err
+			return
+		}
 		recs, err := m.store.list(ctx)
 		if err != nil {
 			m.settingsPrepareErr = err
@@ -68,7 +72,7 @@ func (m *Manager) PrepareSettings(ctx context.Context) error {
 				m.log.Error("plugins: saved settings could not be prepared", "plugin", r.ID, "err", err)
 			}
 		}
-		m.settingsPrepareErr = ctx.Err()
+		_, m.settingsPrepareErr = m.store.settingsSnapshot(ctx)
 	})
 	return m.settingsPrepareErr
 }
@@ -136,15 +140,32 @@ func (m *Manager) retryPluginSettingsWithLock(ctx context.Context, id string, au
 	return Record{}, false
 }
 
-// ownerSettings preserves the readable portions of a quarantined row so the
-// normal settings form can replace damaged data without displaying raw values.
+// ownerSettings reads the committed document for an edit.
 func (m *Manager) ownerSettings(ctx context.Context, rec Record) (settingsRow, error) {
-	if !m.settingsQuarantined(rec.ID) {
-		return m.store.settings(ctx, rec.ID)
-	}
 	doc, err := m.store.readSettings(ctx, rec.ID)
 	if err != nil {
 		return settingsRow{}, err
+	}
+	return m.decodeOwnerSettings(ctx, rec, doc)
+}
+
+func (m *Manager) requestOwnerSettings(ctx context.Context, rec Record) (settingsRow, error) {
+	docs, err := m.store.settingsSnapshot(ctx)
+	if err != nil {
+		return settingsRow{}, err
+	}
+	doc, ok := docs[rec.ID]
+	if !ok {
+		doc = emptySettingsDocument()
+	}
+	return m.decodeOwnerSettings(ctx, rec, doc)
+}
+
+// A quarantined row still provides its readable portions to the settings form
+// so the owner can repair damaged data without seeing raw values.
+func (m *Manager) decodeOwnerSettings(ctx context.Context, rec Record, doc settingsDocument) (settingsRow, error) {
+	if !m.settingsQuarantined(rec.ID) {
+		return doc.decode()
 	}
 	var row settingsRow
 	if json.Unmarshal([]byte(doc.settings), &row.Settings) != nil {

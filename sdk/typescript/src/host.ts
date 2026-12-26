@@ -13,6 +13,7 @@ import type { ArchiveMember } from "./kit.ts";
 export type { BadgeEntry, BadgeTitleRef, BadgeUsage };
 
 export interface HostFetchRequest {
+  httpBasicAuth?: import("./types.ts").HTTPBasicAuth;
   /** Bounded by the call deadline. Timeout throws an error with code "timeout". */
   timeoutMs?: number;
   method?: string;
@@ -152,9 +153,11 @@ export interface FetchCacheRequest {
   keepHeadersOnRedirect?: string[];
   libraryKey: string;
   name: string;
+  /** Exact path of one stored or deflated file in a remote ZIP, including ZIP64. For jobs, schedules, and background calls. Requires byte ranges and a strong ETag or Last-Modified date. Omit Range and If-Range when using member. */
+  member?: string;
   /** Continue an incomplete download, including per-range progress, when the server supports ranges and validators still match. */
   resume?: boolean;
-  /** Defaults to 1. Jobs, schedules, and background calls can request 1–6 concurrent byte ranges, sharing the host's limit of 6 per origin. */
+  /** Defaults to 1. Jobs, schedules, and background calls can request 1–6 concurrent byte ranges, sharing the host's limit of 6 per origin. Supports one explicit HTTP byte range. */
   connections?: number;
 }
 export interface FetchCacheResult { blob: string; size: number; crc32: string; md5: string; sha1: string; status: number }
@@ -248,6 +251,12 @@ export function normalizeStreamUrlOptions(
     throw new Error("stream url: absolute must be a boolean");
   }
   const out: import("./types.ts").StreamUrlOptions = {};
+  if (partIndexOrOpts.deviceName !== undefined) {
+    if (typeof partIndexOrOpts.deviceName !== "string") {
+      throw new Error("stream url: deviceName must be a string");
+    }
+    out.deviceName = partIndexOrOpts.deviceName;
+  }
   if (partIndexOrOpts.partIndex !== undefined) out.partIndex = partIndexOrOpts.partIndex;
   if (partIndexOrOpts.source) out.source = partIndexOrOpts.source;
   if (partIndexOrOpts.fallback) out.fallback = true;
@@ -526,7 +535,31 @@ export interface CalendarWhen {
   holidays?: string[];
 }
 
+export interface ListedMediaFile {
+  path: string;
+  size: number;
+  modified?: number;
+}
+
+/** Result from the local folder identifier, based on listing metadata only. */
+export interface ListedMediaMatch {
+  RelPath: string;
+  Kind: string;
+  Title: string;
+  Year: number;
+  Season: number;
+  Episodes: number[] | null;
+  Parts: string[] | null;
+  NeedsLook: boolean;
+  Candidates: { IDs: { TMDB: number; IMDB: string; TVDB: number; AniDB: number }; Title: string }[] | null;
+  Coordinates: { Season: number; Episode: number; Absolute: number }[] | null;
+}
+
 export interface EtherHost {
+  /** Host-owned volatile state for the current byte source read. Hosted only. */
+  byteSource?: { state<T = unknown>(value?: T): T | null };
+  /** Bounded, base64-encoded cryptographic operations. Hosted only. */
+  crypto?: { run<T = string>(operation: string, ...args: Array<string | number>): T };
   runtime?: { limits(): MaybePromise<RuntimeLimits> };
   settings?: { get(): MaybePromise<Record<string, unknown>> };
   kv: {
@@ -632,6 +665,8 @@ export interface EtherHost {
    * on viewer/client request paths).
    */
   media?: {
+    /** Hosted jobs only. Requires catalog read and an optional existing Arr folder mapping. */
+    identifyListing?(arrFolder: string, files: ListedMediaFile[], selected: string[]): MaybePromise<ListedMediaMatch[]>;
     probe(source: import("./types.ts").PlayableSource): MaybePromise<MediaProbeResult>;
   };
   notify: {
@@ -691,6 +726,8 @@ export interface EtherHost {
       poll(secret: string): MaybePromise<import("./types.ts").FrontendPairingPoll>;
     };
     exchangeCode?(code: string): MaybePromise<import("./types.ts").FrontendPairingGrant>;
+    reportPlayback?(report: import("./types.ts").FrontendPlaybackReport): MaybePromise<void>;
+    artUrl?(itemRef: string | import("./types.ts").DirectoryArtUrlOptions, options?: import("./types.ts").ArtUrlOptions): MaybePromise<string>;
     streamUrl(viewerId: number, itemRef: string, partIndexOrOpts?: number | import("./types.ts").StreamUrlOptions): MaybePromise<string>;
   };
   log(level: string, message: string, attrs?: Record<string, unknown>): MaybePromise<void>;
@@ -774,6 +811,7 @@ interface GlobalEtherBindings {
       complete: <T = unknown>(req: AICompleteRequest) => AICompleteResponse<T>;
     };
     media?: {
+      identifyListing?: (arrFolder: string, files: ListedMediaFile[], selected: string[]) => ListedMediaMatch[];
       probe: (source: import("./types.ts").PlayableSource) => MediaProbeResult;
     };
     kinds?: {
@@ -784,6 +822,7 @@ interface GlobalEtherBindings {
       browse: (kind: string, query?: import("./types.ts").KindBrowseQuery) => import("./types.ts").KindPage;
     };
     frontend: {
+      reportPlayback: (report: import("./types.ts").FrontendPlaybackReport) => void;
       streamURL: (itemRef: string, partIndexOrOpts?: number | import("./types.ts").StreamUrlOptions) => { url: string };
     };
   };
@@ -834,6 +873,12 @@ export function createHostedClient(): EtherHost {
   };
 
   return {
+    byteSource: {
+      state: <T>(value?: T) => callHost<T | null>("byteSource.state", value === undefined ? [] : [value]),
+    },
+    crypto: {
+      run: <T>(operation: string, ...args: Array<string | number>) => callHost<T>("crypto." + operation, args),
+    },
     runtime: {
       limits: () => callHost<RuntimeLimits>("runtime.limits", []),
     },
@@ -1090,6 +1135,12 @@ export function createHostedClient(): EtherHost {
       },
     },
     media: {
+      identifyListing(arrFolder: string, files: ListedMediaFile[], selected: string[]): ListedMediaMatch[] {
+        if (g.ether?.media?.identifyListing) {
+          return g.ether.media.identifyListing(arrFolder, files, selected);
+        }
+        return callHost<ListedMediaMatch[]>("media.identifyListing", [arrFolder, files, selected]);
+      },
       probe(source: import("./types.ts").PlayableSource): MediaProbeResult {
         if (g.ether?.media?.probe) {
           return g.ether.media.probe(source);
@@ -1173,13 +1224,16 @@ export function createHostedClient(): EtherHost {
         poll: (secret) => callHost("frontend.quickConnect.poll", [secret]),
       },
       exchangeCode: (code) => callHost("frontend.exchangeCode", [code]),
+      reportPlayback(report) {
+        callHost("frontend.reportPlayback", [report]);
+      },
       streamUrl(viewerId: number, itemRef: string, partIndexOrOpts?: number | import("./types.ts").StreamUrlOptions): string {
         // The hosted binding is viewer-scoped by Ether already; the viewerId
         // argument is accepted for parity with the remote client.
         void viewerId;
         const opts = normalizeStreamUrlOptions(partIndexOrOpts);
         let args: unknown[];
-        if (opts.source !== undefined || opts.absolute || opts.wait) {
+        if (opts.source !== undefined || opts.absolute || opts.wait || opts.deviceName !== undefined) {
           args = [itemRef, opts];
         } else if (opts.partIndex !== undefined) {
           args = [itemRef, opts.partIndex];
@@ -1188,6 +1242,9 @@ export function createHostedClient(): EtherHost {
         }
         const r = callHost<{ url: string }>("frontend.streamURL", args);
         return r?.url ?? "";
+      },
+      artUrl(itemRef: string | import("./types.ts").DirectoryArtUrlOptions, options: import("./types.ts").ArtUrlOptions = {}): string {
+        return callHost<{ url: string }>("frontend.artURL", typeof itemRef === "string" ? [itemRef, options] : [itemRef])?.url ?? "";
       },
     },
     log(level: string, message: string, attrs?: Record<string, unknown>): void {
@@ -1594,6 +1651,13 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         poll: async (secret) => (await callJson<import("./types.ts").FrontendPairingPoll>("POST", "/ether/plugin-host/frontend/pairing/frontend.quickConnect.poll", secret))!,
       },
       exchangeCode: async (code) => (await callJson<import("./types.ts").FrontendPairingGrant>("POST", "/ether/plugin-host/frontend/pairing/frontend.exchangeCode", code))!,
+      async reportPlayback(report) {
+        const token = (opts.viewerToken ?? "").trim();
+        if (!token) throw new Error("playback report needs an authenticated adapter request");
+        await callJson("POST", "/ether/plugin-host/frontend/report-playback", report, false, {
+          [HEADER_VIEWER_TOKEN]: token,
+        });
+      },
       async streamUrl(viewerId: number, itemRef: string, partIndexOrOpts?: number | import("./types.ts").StreamUrlOptions): Promise<string> {
         const streamOpts = normalizeStreamUrlOptions(partIndexOrOpts);
         const tok = (opts.viewerToken ?? "").trim();
@@ -1608,9 +1672,20 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
             ...(streamOpts.fallback ? { fallback: true } : {}),
             ...(streamOpts.absolute ? { absolute: true } : {}),
             ...(streamOpts.wait ? { wait: streamOpts.wait } : {}),
+            ...(streamOpts.deviceName === undefined ? {} : { deviceName: streamOpts.deviceName }),
           },
           false,
           tok ? { [HEADER_VIEWER_TOKEN]: tok } : undefined,
+        );
+        return r?.url ?? "";
+      },
+      async artUrl(itemRef: string | import("./types.ts").DirectoryArtUrlOptions, options: import("./types.ts").ArtUrlOptions = {}): Promise<string> {
+        const token = (opts.viewerToken ?? "").trim();
+        if (!token) throw new Error("art URL needs an authenticated adapter request");
+        const r = await callJson<{ url: string }>(
+          "POST", "/ether/plugin-host/frontend/art-url",
+          typeof itemRef === "string" ? { itemRef, role: options.role, absolute: options.absolute } : itemRef, false,
+          { [HEADER_VIEWER_TOKEN]: token },
         );
         return r?.url ?? "";
       },
@@ -1657,6 +1732,7 @@ function normalizeFetchRequest(req: HostFetchRequest): HostFetchRequest {
     timeoutMs: req.timeoutMs,
     method: req.method ?? "GET",
     url: req.url,
+    ...(req.httpBasicAuth !== undefined ? { httpBasicAuth: req.httpBasicAuth } : {}),
     headers: req.headers ?? {},
     ...(req.keepHeadersOnRedirect !== undefined ? { keepHeadersOnRedirect: req.keepHeadersOnRedirect } : {}),
     ...(req.bodyBase64 !== undefined ? { bodyBase64: req.bodyBase64 } : { body: req.body ?? "" }),

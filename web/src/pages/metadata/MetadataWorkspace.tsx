@@ -1,83 +1,85 @@
-import { Button } from "@braedonsaunders/appkit-ui";
-import type { ComponentProps, ReactNode } from "react";
-import { useNavigate } from "react-router-dom";
-import {
-  PageTabBar,
-  useRouteTab,
-  SettingsViewBar,
-  SettingsViewProvider,
-} from "../../components/layout";
+import type { ReactNode } from "react";
+import { useNavigate, useParams } from "react-router-dom";
 import { Workspace } from "../../components/workspace";
 import { localized, t } from "../../i18n";
 import "./metadata.css";
 
+export type MetadataTabKey = "posters" | "ratings" | "episodes" | "titles";
+
 const sections = localized(() => [
-  { key: "artwork" as const, label: t("Artwork") },
+  { key: "posters" as const, label: t("Posters") },
   { key: "ratings" as const, label: t("Ratings") },
   { key: "episodes" as const, label: t("Episode order") },
-  { key: "manual-titles" as const, label: t("Manual titles") },
+  { key: "titles" as const, label: t("Titles") },
 ]);
 
-export function MetadataWorkspace(props: ComponentProps<typeof MetadataWorkspaceBody>) {
-  return (
-    <SettingsViewProvider>
-      <MetadataWorkspaceBody {...props} />
-    </SettingsViewProvider>
-  );
+export function resolveMetadataTab(raw: string | undefined): MetadataTabKey {
+  if (raw === "ratings") return "ratings";
+  if (raw === "episodes") return "episodes";
+  if (raw === "titles" || raw === "manual-titles") return "titles";
+  return "posters";
 }
 
-function MetadataWorkspaceBody({
+export function MetadataWorkspace({
   aside,
   main,
   actions,
+  toolbar,
+  bottom,
   fitPreview = false,
   fullWidth = false,
+  fullBleed = false,
+  list = false,
+  onBeforeNavigate,
 }: {
-  aside: ReactNode;
+  aside?: ReactNode;
   main: ReactNode;
   actions?: ReactNode;
+  /** Studio controls in the page header. */
+  toolbar?: ReactNode;
+  bottom?: ReactNode;
   fitPreview?: boolean;
   fullWidth?: boolean;
+  fullBleed?: boolean;
+  list?: boolean;
+  onBeforeNavigate?: () => boolean;
 }) {
-  const active = useRouteTab(sections);
+  const { tab } = useParams();
+  const active = resolveMetadataTab(tab);
   const navigate = useNavigate();
+
+  const selectTab = (next: string) => {
+    if (next === active) return;
+    if (onBeforeNavigate && !onBeforeNavigate()) return;
+    navigate(`/metadata/${next}`);
+  };
+
   return (
     <Workspace
       title={t("Metadata")}
-      actions={actions}
-      tabs={
-        <>
-          <PageTabBar
-            ariaLabel={t("Metadata sections")}
-            active={active}
-            onSelect={(next) => navigate(`/metadata/${next}`)}
-            tabs={sections}
-            actions={
-              !fullWidth ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="lg:hidden"
-                  onClick={() =>
-                    document.querySelector(".metadata-canvas")?.scrollIntoView({ block: "start" })
-                  }
-                >
-                  {t("Preview ↓")}
-                </Button>
-              ) : null
-            }
-          />
-          <SettingsViewBar inline />
-        </>
-      }
+      actions={toolbar ?? actions}
+      toolbar={!!toolbar}
+      bottom={bottom}
+      fixed={fullBleed}
+      tabs={{ ariaLabel: t("Metadata sections"), active, onSelect: selectTab, tabs: sections }}
       asideLabel={t("Metadata controls")}
+      asideClassName={fitPreview ? "metadata-studio-aside" : undefined}
       mainLabel={t("Metadata preview")}
       mainClassName={`metadata-canvas ${fitPreview ? "metadata-canvas-fit" : ""}`}
       aside={<div className="metadata-controls">{aside}</div>}
       main={main}
+      contentClassName={list ? "space-y-4" : undefined}
       children={
-        fullWidth ? (
-          <div className="app-scroll min-h-0 flex-1 overflow-y-auto">{main}</div>
+        fullBleed ? (
+          <div className="metadata-studio-shell flex min-h-0 flex-1 flex-col overflow-hidden">
+            {main}
+          </div>
+        ) : list ? (
+          main
+        ) : fullWidth ? (
+          <div className="workspace-scroll-pane app-scroll flex-1 lg:min-h-0 lg:overflow-y-auto">
+            {main}
+          </div>
         ) : undefined
       }
     />

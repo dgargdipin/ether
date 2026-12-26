@@ -207,7 +207,7 @@ func (b *Broker) extractSubtitleText(ctx context.Context, s *brokerSession, stre
 		if b.deps.OpenSubtitle == nil || !strings.HasPrefix(stream.ExternalURL, "ether-subtitle:") {
 			return nil, core.ErrNotFound
 		}
-		reader, actual, err := b.openSubtitle(s, stream.ExternalURL, "vtt")
+		reader, actual, err := b.openSubtitle(ctx, s, stream.ExternalURL, "vtt")
 		if err != nil {
 			return nil, core.ErrNotFound
 		}

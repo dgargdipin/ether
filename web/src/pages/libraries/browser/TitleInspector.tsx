@@ -1,31 +1,52 @@
 import { WarmingControls } from "../../cache/WarmingControls";
 import { PanelSlots, PluginActionMenu } from "../../../viewspec/slots/Slots";
-import { Badge, Button, Popover, Spinner, SubtabNav } from "@braedonsaunders/appkit-ui";
-import { useState, type ReactNode } from "react";
+import { Badge, Button, Spinner, SubtabNav, toast } from "@braedonsaunders/appkit-ui";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Ellipsis, Film, Pencil, Star, Upload } from "lucide-react";
+import {
+  ArrowUpRight,
+  Bookmark,
+  Film,
+  ImageIcon,
+  Pencil,
+  Puzzle,
+  Star,
+  Tags,
+  Upload,
+  Users,
+} from "lucide-react";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
 import { ErrorPanel } from "../../../components/feedback";
 import { getLocale, t, tn } from "../../../i18n";
-import { api, apiFetch } from "../../../lib/api";
+import { api, apiFetch, errorMessage } from "../../../lib/api";
 import type { TitleDetail, TitleLibraryReason, TitleLibraryStatus } from "../../../lib/contract";
 import { formatRating, ratingSource } from "../../../lib/contentRatings";
 import { fixed } from "../../../lib/format";
 import { useAsync } from "../../../lib/hooks";
+import { releaseConsole } from "../../../lib/releases";
 import { localToday } from "../../calendar/model";
+import {
+  appendArtworkRevision,
+  TitleArtworkDrawer,
+  titleArtworkTarget,
+  useCanChangeArtwork,
+} from "../../metadata/studio/TitleArtworkDrawer";
 import { AddNzbDrawer, type AddNzbTarget } from "./AddNzbDrawer";
-import { CatalogTags } from "./CatalogTags";
+import { CatalogTags, EditCatalogTags, useCatalogTags } from "./CatalogTags";
 import { loadTitleSpending, TitleSpending } from "./TitleSpending";
 import { TitleAvailability } from "./TitleAvailability";
 import { TitleEpisodeOrder } from "./TitleEpisodeOrder";
 import { EditTitleDetails } from "./EditTitleDetails";
 import type { ManualTitleSeed } from "./CreateTitleDrawer";
 import { ArrTitleFacts, useArrTitle, type ArrTitle } from "./arrTitle";
+import { LibraryPicks, pickableLibraries } from "./LibraryPicks";
+import { TitleActionsPopover } from "./TitleActionsPopover";
 import { TitleMetadataActions } from "./TitleMetadataActions";
 import { TitleCalendar } from "./TitleCalendar";
 import { NextEpisodeCard, TitleEpisodes } from "./TitleEpisodes";
 import { TitleReleases, milestone } from "./TitleReleases";
+import { TitleSiteLinks } from "./titleSites";
 import {
   countryName,
   longDate,
@@ -52,30 +73,53 @@ export function TitleInspector({
   onClose,
   watchlistAction,
   watchlistViewers,
+  memberAction,
   onLibraryChange,
   onMatch,
   manualSeed,
+  initialEditTitle,
   openEpisodeOrder = false,
   openAvailability = false,
-  initialEpisodeKey = null,
+  initialEpisode,
+  initialEpisodeKey = initialEpisode?.key ?? null,
   onEpisodeOrderSaved,
 }: {
   titleKey: string;
   arrSource?: string;
   manualSeed?: ManualTitleSeed;
   onClose: () => void;
-  watchlistAction?: ReactNode;
+  watchlistAction?: {
+    saved: boolean;
+    label: string;
+    disabled: boolean;
+    toggle: () => void;
+  };
   watchlistViewers?: ReactNode;
+  memberAction?: ReactNode;
   onLibraryChange?: () => void;
   onMatch?: (key: string) => void;
+  initialEditTitle?: string;
   openEpisodeOrder?: boolean;
   openAvailability?: boolean;
+  /** Open a show at this episode. */
+  initialEpisode?: Pick<ScheduleEpisode, "season" | "key">;
   initialEpisodeKey?: string | null;
   onEpisodeOrderSaved?: () => void;
 }) {
   const state = useAsync(() => api.title(titleKey), [titleKey]);
   const title = state.data;
   const isShow = title?.type === "show";
+  const tags = useCatalogTags(title?.key);
+  const [editingTags, setEditingTags] = useState(false);
+  const [choosingViewers, setChoosingViewers] = useState(false);
+  const canPick = !!title?.tmdbId && (isShow || title.type === "movie");
+  const choices = useAsync(
+    (signal) => (canPick && title ? pickableLibraries(signal, title.key) : Promise.resolve([])),
+    [canPick, title?.key],
+  );
+  const matchingLibraries = choices.data?.filter((library) => library.mediaType === title?.type);
+  const [picking, setPicking] = useState(false);
+  const [including, setIncluding] = useState(false);
   const arr = useArrTitle(isShow || title?.type === "movie" ? title?.key : undefined);
   // Loaded after title details settle so the server reads the cached row and
   // performs one primary-key lookup against catalog_owner_includes.
@@ -102,16 +146,23 @@ export function TitleInspector({
   );
   const spendingPage = spending.data?.entries?.length ? spending.data : undefined;
   const [editFooter, setEditFooter] = useState<HTMLDivElement | null>(null);
-  const [editing, setEditing] = useState<{ key: string; title: string }>();
+  const [editing, setEditing] = useState<{ key: string; title: string } | undefined>(() =>
+    initialEditTitle === undefined ? undefined : { key: titleKey, title: initialEditTitle },
+  );
   const [addingNzb, setAddingNzb] = useState<{ target?: AddNzbTarget } | null>(null);
   const [episodeMenuOpen, setEpisodeMenuOpen] = useState(false);
   const [episodeRevision, setEpisodeRevision] = useState(0);
   const [artworkRevision, setArtworkRevision] = useState(0);
+  const canChangeArtwork = useCanChangeArtwork() && title?.key === titleKey && !title.itemRef;
+  const [artworkOpen, setArtworkOpen] = useState(false);
+  const metadataTrigger = useRef<HTMLButtonElement>(null);
   const [availabilityRevision, setAvailabilityRevision] = useState(0);
   const [orderOpen, setOrderOpen] = useState(openEpisodeOrder);
   const [spendingFooter, setSpendingFooter] = useState<HTMLDivElement | null>(null);
-  const [tab, setTab] = useState<InspectorTab>(openAvailability ? "availability" : "overview");
-  const [focus, setFocus] = useState<EpisodeFocus | null>(null);
+  const [tab, setTab] = useState<InspectorTab>(
+    openAvailability ? "availability" : initialEpisode ? "episodes" : "overview",
+  );
+  const [focus, setFocus] = useState<EpisodeFocus | null>(initialEpisode ?? null);
   const [availabilityKey, setAvailabilityKey] = useState(initialEpisodeKey);
 
   const tabs: { key: InspectorTab; label: string }[] = !title
@@ -128,7 +179,7 @@ export function TitleInspector({
           { key: "releases", label: t("Releases") },
           { key: "availability", label: t("Availability") },
         ];
-  if (spendingPage) tabs.push({ key: "spending", label: t("Spending history") });
+  if (spendingPage) tabs.push({ key: "spending", label: t("Release searches") });
   const active = tabs.some((x) => x.key === tab) ? tab : "overview";
 
   const openEpisode = (e: Pick<ScheduleEpisode, "season" | "key">) => {
@@ -140,6 +191,84 @@ export function TitleInspector({
     setTab("availability");
   };
 
+  const extraActions = (close: () => void) => (
+    <>
+      {canChangeArtwork ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="justify-start"
+          aria-haspopup="dialog"
+          onClick={() => {
+            close();
+            metadataTrigger.current?.focus({ preventScroll: true });
+            setArtworkOpen(true);
+          }}
+        >
+          <ImageIcon size={15} aria-hidden />
+          {t("Change artwork…")}
+        </Button>
+      ) : null}
+      <Button
+        variant="ghost"
+        size="sm"
+        className="justify-start"
+        disabled={tags.loading || !tags.data || !!tags.error}
+        onClick={() => {
+          close();
+          setEditingTags(true);
+        }}
+      >
+        <Tags size={15} />
+        {t("Edit tags")}
+      </Button>
+      {watchlistAction ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="justify-start"
+          disabled={watchlistAction.disabled}
+          onClick={() => {
+            close();
+            watchlistAction.toggle();
+          }}
+        >
+          <Bookmark size={15} fill={watchlistAction.saved ? "currentColor" : "none"} />
+          {watchlistAction.label}
+        </Button>
+      ) : null}
+      {watchlistViewers ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="justify-start"
+          onClick={() => {
+            close();
+            setChoosingViewers(true);
+          }}
+        >
+          <Users size={15} />
+          {t("Watchlist viewers")}
+        </Button>
+      ) : null}
+      {title && (isShow || isMovie) ? <WarmingControls titleKey={title.key} /> : null}
+      {title ? <TitleSiteLinks title={title} onOpen={close} /> : null}
+    </>
+  );
+
+  const pluginActions =
+    title && !editing ? (
+      <PluginActionMenu
+        key={`plugin-actions/${title.key}`}
+        slot="actionMenu.title"
+        recordId={title.key}
+        onRefresh={() => void state.reload()}
+      >
+        <Puzzle size={16} aria-hidden />
+        <span className="sr-only">{t("Plugin actions")}</span>
+      </PluginActionMenu>
+    ) : null;
+
   return (
     <Drawer
       open
@@ -147,101 +276,129 @@ export function TitleInspector({
       title={editing?.title ?? title?.title ?? t("Title details")}
       documentTitle={(title?.key === titleKey ? title.title : null) ?? t("Title details")}
       size="lg"
+      panelClassName="catalog-title-inspector"
       bodyClassName="overflow-y-auto p-0"
       footer={
         editing ? (
           <div ref={setEditFooter} className="w-full" />
         ) : active === "spending" ? (
           <div ref={setSpendingFooter} />
+        ) : title ? (
+          memberAction
         ) : undefined
       }
       headerActions={
         title && !editing && (isShow || isMovie) ? (
-          <TitleMetadataActions
-            key={title.key}
-            title={title}
-            arr={arr}
-            manualSeed={manualSeed}
-            onEdit={() => setEditing({ key: title.key, title: title.title })}
-            onAddNzb={() =>
-              setAddingNzb(
-                isMovie
-                  ? {
-                      target: {
-                        key: title.key,
-                        label: title.year ? `${title.title} (${title.year})` : title.title,
-                      },
-                    }
-                  : {},
-              )
-            }
-            onEpisodeOrder={
-              title.episodeOrder && !title.manualType ? () => setOrderOpen(true) : undefined
-            }
-            onRefresh={async () => {
-              await Promise.all([
-                state.reload(),
-                schedule.reload(),
-                releases.reload(),
-                library.reload(),
-                spending.reload(),
-              ]);
-              setArtworkRevision((revision) => revision + 1);
-              onLibraryChange?.();
-            }}
-            onMatch={(key) => {
-              if (key === titleKey) {
-                void state.reload();
-              } else {
-                onMatch?.(key);
+          <>
+            {matchingLibraries?.length || library.data?.canInclude ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={including}
+                onClick={() => {
+                  if (matchingLibraries?.length) {
+                    setPicking(true);
+                    return;
+                  }
+                  if (!library.data?.canInclude) return;
+                  setIncluding(true);
+                  void api
+                    .includeTitle(title.key)
+                    .then(async () => {
+                      await library.reload();
+                      onLibraryChange?.();
+                    })
+                    .catch((e) => toast.error(errorMessage(e)))
+                    .finally(() => setIncluding(false));
+                }}
+              >
+                {t("Add to library")}
+              </Button>
+            ) : null}
+            {pluginActions}
+            <TitleMetadataActions
+              key={title.key}
+              title={title}
+              extraActions={extraActions}
+              triggerRef={metadataTrigger}
+              arr={arr}
+              manualSeed={manualSeed}
+              onEdit={() => setEditing({ key: title.key, title: title.title })}
+              onAddNzb={() =>
+                setAddingNzb(
+                  isMovie
+                    ? {
+                        target: {
+                          key: title.key,
+                          label: title.year ? `${title.title} (${title.year})` : title.title,
+                        },
+                      }
+                    : {},
+                )
               }
-              onLibraryChange?.();
-            }}
-          />
-        ) : title?.type === "episode" && !editing ? (
-          <Popover
-            open={episodeMenuOpen}
-            onOpenChange={setEpisodeMenuOpen}
-            align="end"
-            trigger={
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-expanded={episodeMenuOpen}
-                aria-label={t("Metadata")}
-                onClick={() => setEpisodeMenuOpen(!episodeMenuOpen)}
-              >
-                <Ellipsis size={16} />
-              </Button>
-            }
-          >
-            <div className="grid min-w-44 gap-0.5 p-1">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="justify-start"
-                onClick={() => {
-                  setEpisodeMenuOpen(false);
-                  setEditing({ key: title.key, title: title.title });
-                }}
-              >
-                <Pencil size={15} />
-                {t("Edit details")}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="justify-start"
-                onClick={() => {
-                  setEpisodeMenuOpen(false);
-                  setAddingNzb({ target: { key: title.key, label: title.title } });
-                }}
-              >
-                <Upload size={15} />
-                {t("Add NZB")}
-              </Button>
-            </div>
-          </Popover>
+              onEpisodeOrder={
+                title.episodeOrder && !title.manualType ? () => setOrderOpen(true) : undefined
+              }
+              onRefresh={async () => {
+                await Promise.all([
+                  state.reload(),
+                  schedule.reload(),
+                  releases.reload(),
+                  library.reload(),
+                  spending.reload(),
+                ]);
+                setArtworkRevision((revision) => revision + 1);
+                onLibraryChange?.();
+              }}
+              onMatch={(key) => {
+                if (key === titleKey) {
+                  void state.reload();
+                } else {
+                  onMatch?.(key);
+                }
+                onLibraryChange?.();
+              }}
+            />
+          </>
+        ) : title && !editing ? (
+          <>
+            {pluginActions}
+            <TitleActionsPopover
+              open={episodeMenuOpen}
+              onOpenChange={setEpisodeMenuOpen}
+              triggerRef={metadataTrigger}
+            >
+              {title.type === "episode" ? (
+                <>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="justify-start"
+                    onClick={() => {
+                      setEpisodeMenuOpen(false);
+                      setEditing({ key: title.key, title: title.title });
+                    }}
+                  >
+                    <Pencil size={15} />
+                    {t("Edit details")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="justify-start"
+                    onClick={() => {
+                      setEpisodeMenuOpen(false);
+                      setAddingNzb({ target: { key: title.key, label: title.title } });
+                    }}
+                  >
+                    <Upload size={15} />
+                    {t("Add NZB")}
+                  </Button>
+                </>
+              ) : null}
+              {extraActions(() => setEpisodeMenuOpen(false))}
+            </TitleActionsPopover>
+          </>
         ) : null
       }
       subtabs={
@@ -255,6 +412,25 @@ export function TitleInspector({
         ) : undefined
       }
     >
+      {title && tags.data && editingTags ? (
+        <EditCatalogTags
+          titleKey={title.key}
+          tags={tags.data.tags ?? []}
+          onSaved={tags.reload}
+          onClose={() => setEditingTags(false)}
+        />
+      ) : null}
+      {choosingViewers && watchlistViewers ? (
+        <Drawer
+          open
+          size="sm"
+          title={t("Watchlist viewers")}
+          onClose={() => setChoosingViewers(false)}
+          footer={<Button onClick={() => setChoosingViewers(false)}>{t("Done")}</Button>}
+        >
+          {watchlistViewers}
+        </Drawer>
+      ) : null}
       {title && addingNzb ? (
         <AddNzbDrawer
           title={title}
@@ -267,6 +443,34 @@ export function TitleInspector({
             if (isShow) setAvailabilityKey(addedKey);
             void state.reload();
             void library.reload();
+            onLibraryChange?.();
+          }}
+        />
+      ) : null}
+      {picking && title ? (
+        <LibraryPicks
+          titleKey={title.key}
+          choices={matchingLibraries}
+          mainLibrary={
+            library.data?.canInclude || library.data?.included
+              ? {
+                  label: isShow ? t("TV shows") : t("Movies"),
+                  description: t("Main browsable catalogue"),
+                  included: Boolean(library.data.included),
+                  onAdd: async () => {
+                    await api.includeTitle(title.key);
+                    await library.reload();
+                  },
+                  onRemove: async () => {
+                    await api.removeIncludedTitle(title.key);
+                    await library.reload();
+                  },
+                }
+              : undefined
+          }
+          onClose={() => setPicking(false)}
+          onAdded={() => {
+            void choices.reload();
             onLibraryChange?.();
           }}
         />
@@ -316,6 +520,12 @@ export function TitleInspector({
           focus={focus}
           onFocusChange={setFocus}
           onCheck={checkEpisode}
+          canChangeArtwork={canChangeArtwork}
+          artworkRevision={artworkRevision}
+          onArtworkSaved={() => {
+            setArtworkRevision((revision) => revision + 1);
+            onLibraryChange?.();
+          }}
           onAddNzb={(e) =>
             setAddingNzb({
               target: { key: e.key, label: `${title.title} ${shortCode(e)} · ${e.title}` },
@@ -348,6 +558,7 @@ export function TitleInspector({
             schedule={schedule.data ?? null}
             episodeKey={availabilityKey}
             onEpisodeKey={setAvailabilityKey}
+            onLibraryReload={library.reload}
             arrDownloaded={arr.facts.some(
               (fact) => fact.downloaded && fact.connection === arrSource,
             )}
@@ -357,15 +568,13 @@ export function TitleInspector({
       ) : (
         <Overview
           arr={arr}
-          watchlistAction={watchlistAction}
-          watchlistViewers={watchlistViewers}
+          tags={tags}
           title={
             artworkRevision
               ? {
                   ...title,
-                  poster: title.poster && appendArtworkRevision(title.poster, artworkRevision),
-                  backdrop:
-                    title.backdrop && appendArtworkRevision(title.backdrop, artworkRevision),
+                  poster: appendArtworkRevision(title.poster, artworkRevision),
+                  backdrop: appendArtworkRevision(title.backdrop, artworkRevision),
                 }
               : title
           }
@@ -380,16 +589,24 @@ export function TitleInspector({
           onOpenEpisode={openEpisode}
           releases={releases.data ?? null}
           onShowReleases={() => setTab("releases")}
-          onReload={() => void state.reload()}
           onClose={onClose}
         />
       )}
+      {canChangeArtwork && title ? (
+        <TitleArtworkDrawer
+          open={artworkOpen}
+          fixedTarget={titleArtworkTarget(title)}
+          restoreFocusTo={() => metadataTrigger.current}
+          onClose={() => setArtworkOpen(false)}
+          onSaved={() => {
+            setArtworkRevision((revision) => revision + 1);
+            void state.reload();
+            onLibraryChange?.();
+          }}
+        />
+      ) : null}
     </Drawer>
   );
-}
-
-function appendArtworkRevision(url: string, revision: number) {
-  return url + (url.includes("?") ? "&" : "?") + "refresh=" + revision;
 }
 
 export function libraryReasonLine(item: TitleLibraryReason): string {
@@ -414,6 +631,8 @@ export function libraryReasonLine(item: TitleLibraryReason): string {
       return t("Excluded by your catalogue rules");
     case "catalog_default_hide":
       return t("Hidden by your default catalogue visibility");
+    case "release_gate_home":
+      return t("Waiting for a home release");
     case "release_gate_movie":
       return t("Waiting for a playable release (new movie)");
     case "release_gate_show":
@@ -470,15 +689,7 @@ function LibraryStatusSection({
           <h3 className="m-0">{status.browsable ? t("Library") : t("Not in your library")}</h3>
           {status.included ? <Badge variant="secondary">{t("Added to library")}</Badge> : null}
         </div>
-        {status.canInclude ? (
-          <Button
-            size="sm"
-            disabled={saving}
-            onClick={() => void act(() => api.includeTitle(titleKey))}
-          >
-            {t("Add to library")}
-          </Button>
-        ) : status.included ? (
+        {status.included ? (
           <Button
             size="sm"
             variant="ghost"
@@ -511,8 +722,7 @@ function LibraryStatusSection({
 
 function Overview({
   arr,
-  watchlistAction,
-  watchlistViewers,
+  tags,
   title,
   library,
   onLibraryReload,
@@ -522,12 +732,10 @@ function Overview({
   onOpenEpisode,
   releases,
   onShowReleases,
-  onReload,
   onClose,
 }: {
   arr: ArrTitle;
-  watchlistAction?: ReactNode;
-  watchlistViewers?: ReactNode;
+  tags: ReturnType<typeof useCatalogTags>;
   title: TitleDetail;
   library: TitleLibraryStatus | null;
   onLibraryReload: () => Promise<void>;
@@ -537,21 +745,28 @@ function Overview({
   scheduleLoading: boolean;
   onOpenEpisode: (e: ScheduleEpisode) => void;
   onShowReleases: () => void;
-  onReload: () => void;
   onClose: () => void;
 }) {
   const isShow = title.type === "show";
+  const [posterCredit, setPosterCredit] = useState<string>();
   return (
     <>
       <div className="catalog-detail-hero">
-        <Artwork src={title.backdrop} alt="" icon={<span />} className="absolute inset-0" eager />
+        <Artwork
+          src={title.backdrop}
+          alt=""
+          icon={<span />}
+          className="absolute inset-0 max-md:hidden"
+          eager
+        />
         <div className="catalog-detail-scrim" />
         <div className="catalog-detail-heading">
           <Artwork
             src={title.poster}
             alt={t("{title} poster", { title: title.title })}
-            className="aspect-[2/3] w-28 shrink-0 rounded-lg shadow-xl"
+            className="aspect-[2/3] w-20 shrink-0 rounded-lg shadow-xl sm:w-28"
             eager
+            onCreatorCredit={setPosterCredit}
           />
           <div>
             <p className="catalog-eyebrow">{isShow ? t("TELEVISION") : t("MOVIE")}</p>
@@ -559,6 +774,7 @@ function Overview({
             <p>
               {[
                 title.year,
+                posterCredit,
                 title.contentRating ? formatRating(title.contentRating) : null,
                 title.runtimeMinutes ? t("{minutes} min", { minutes: title.runtimeMinutes }) : null,
               ]
@@ -582,13 +798,6 @@ function Overview({
         </div>
       </div>
       <div className="catalog-detail-body">
-        {watchlistAction || isShow || title.type === "movie" ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {watchlistAction}
-            {isShow || title.type === "movie" ? <WarmingControls titleKey={title.key} /> : null}
-            {watchlistViewers}
-          </div>
-        ) : null}
         <LibraryStatusSection titleKey={title.key} status={library} onChanged={onLibraryReload} />
         <ArrTitleFacts arr={arr} />
         {isShow ? (
@@ -614,8 +823,13 @@ function Overview({
           <h3>{t("Overview")}</h3>
           <p>{title.summary || t("No overview is available for this title yet.")}</p>
         </section>
-        <CatalogTags titleKey={title.key} />
-        <ReleaseEvidence titleKey={title.key} type={title.type} />
+        <CatalogTags state={tags} />
+        <ReleaseEvidence
+          key={title.key}
+          titleKey={title.key}
+          type={title.type}
+          onLibraryReload={onLibraryReload}
+        />
         <PanelSlots
           slot="title.panel"
           recordType="title"
@@ -627,7 +841,6 @@ function Overview({
           year={title.year}
           type={title.type}
         />
-        <PluginActionMenu slot="actionMenu.title" recordId={title.key} onRefresh={onReload} />
         <Facts title={title} />
         {title.cast?.length ? (
           <section>
@@ -805,6 +1018,7 @@ function evidenceLine(code: string, date?: string) {
   if (code === "playable" || code === "digital") return t("Ready to play");
   if (code === "search")
     return t("Viewers can see this title because Ether found a matching release.");
+  if (code === "home_release_wait") return t("Waiting for a home release");
   if (code === "theatrical") return t("In theatres only");
   if (code === "quality") return t("Hidden by your quality profile");
   if (code === "release_date")
@@ -820,19 +1034,25 @@ function evidenceLine(code: string, date?: string) {
   return "";
 }
 
-export function useReleaseEvidence(titleKey: string | null, type?: string) {
+export function useReleaseEvidence(
+  titleKey: string | null,
+  type?: string,
+  includeRejections = false,
+) {
   return useAsync(
     async () => {
       if (!titleKey || (type && !["movie", "show", "episode"].includes(type))) return null;
       try {
-        return await apiFetch<{ code: string; checkedAt?: number; nextCheck?: number }>(
-          `/availability/title/${encodeURIComponent(titleKey)}`,
-        );
+        const query = includeRejections ? "?includeRejections=1" : "";
+        return await apiFetch<{
+          code: string;
+          rejections?: { release: string; reason: string }[];
+        }>(`/availability/title/${encodeURIComponent(titleKey)}${query}`);
       } catch {
         return null;
       }
     },
-    [titleKey, type],
+    [titleKey, type, includeRejections],
     titleKey ?? undefined,
   );
 }
@@ -840,15 +1060,72 @@ export function useReleaseEvidence(titleKey: string | null, type?: string) {
 export { evidenceLine };
 
 /** Why a new title is shown or still hidden. */
-function ReleaseEvidence({ titleKey, type }: { titleKey: string; type?: string }) {
+function ReleaseEvidence({
+  titleKey,
+  type,
+  onLibraryReload,
+}: {
+  titleKey: string;
+  type?: string;
+  onLibraryReload: () => Promise<void>;
+}) {
   const state = useReleaseEvidence(titleKey, type);
+  const [checking, setChecking] = useState(false);
+  const pendingCheck = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pendingCheck.current?.abort(), []);
   const code = state.data?.code ?? "";
   const line = type === "show" && code !== "release_date" ? "" : evidenceLine(code);
   if (!line) return null;
+  // A search the owner starts counts as interactive evidence, so a matching
+  // release opens the title right away instead of waiting for the
+  // background check queue.
+  const checkNow = async () => {
+    if (pendingCheck.current) return;
+    const controller = new AbortController();
+    pendingCheck.current = controller;
+    const { signal } = controller;
+    setChecking(true);
+    try {
+      const search = await releaseConsole.search(titleKey, { fresh: true }, signal);
+      if (signal.aborted) return;
+      const next = await apiFetch<{ code: string }>(
+        `/availability/title/${encodeURIComponent(titleKey)}`,
+        { signal },
+      );
+      if (signal.aborted) return;
+      state.setData((prev) => ({ ...prev, code: next.code }));
+      const available =
+        next.code === "search" || next.code === "playable" || next.code === "digital";
+      if (search.indexerStatus === "failed") {
+        toast.error(t("Search failed"));
+      } else if (available) {
+        toast.success(t("Ether found a matching release"));
+      } else {
+        toast.info(t("No playable release found yet"));
+      }
+      if (available) await onLibraryReload();
+    } catch (e) {
+      if (!signal.aborted) toast.error(errorMessage(e));
+    } finally {
+      pendingCheck.current = null;
+      if (!signal.aborted) setChecking(false);
+    }
+  };
   return (
     <section>
       <h3>{t("New release")}</h3>
       <p>{line}</p>
+      {code === "waiting" ? (
+        <Button
+          className="mt-2"
+          size="sm"
+          variant="outline"
+          disabled={checking}
+          onClick={() => void checkNow()}
+        >
+          {checking ? <Spinner size={13} label={t("Checking…")} /> : t("Check now")}
+        </Button>
+      ) : null}
     </section>
   );
 }

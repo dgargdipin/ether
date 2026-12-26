@@ -75,14 +75,13 @@ func (a *App) verifySourceOwner(ctx context.Context, credential string) error {
 	return nil
 }
 
-func (a *App) buildSourceAdmin() error {
-	p := a.deployment
-	if p == nil || !p.settings.Roles.Has(config.RoleSource) {
-		return nil
+func (a *App) newSourceAdminHandler(p *deploymentRuntime, guard *nodewire.Guard) (http.Handler, error) {
+	if p == nil || !p.settings.Roles.Has(config.RoleSource) || guard == nil {
+		return nil, nil
 	}
 	self := a.cluster.Self()
 	local := nodewire.Identity{Cluster: a.cfg.Get().Server.MachineIdentifier, NodeID: self.ID, Boot: self.Incarnation}
-	handler, err := sourceadmin.NewHandler(sourceadmin.Options{Guard: p.guard, Local: local, Timeout: 20 * time.Second, VerifyOwner: a.verifySourceOwner, Authorize: func(ctx context.Context, caller, owner nodewire.Identity, q sourceadmin.Request) error {
+	return sourceadmin.NewHandler(sourceadmin.Options{Guard: guard, Local: local, Timeout: 20 * time.Second, VerifyOwner: a.verifySourceOwner, Authorize: func(ctx context.Context, caller, owner nodewire.Identity, q sourceadmin.Request) error {
 		if owner != local || a.privateMemberRole(ctx, caller, config.RoleServer) != nil || a.privateMemberRole(ctx, owner, config.RoleSource) != nil {
 			return sourceadmin.ErrDenied
 		}
@@ -93,10 +92,20 @@ func (a *App) buildSourceAdmin() error {
 		}
 		return a.authorizeSourceResource(q)
 	}, Services: a.sourceAdminServices()})
+}
+
+func (a *App) buildSourceAdmin() error {
+	p := a.deployment
+	if p == nil || !p.settings.Roles.Has(config.RoleSource) {
+		return nil
+	}
+	handler, err := a.newSourceAdminHandler(p, p.getGuard())
 	if err != nil {
 		return err
 	}
+	p.mu.Lock()
 	p.sourceAdmin = handler
+	p.mu.Unlock()
 	return nil
 }
 func (a *App) authorizeSourceResource(q sourceadmin.Request) error {
@@ -325,14 +334,14 @@ func (a *App) sourceAdminServices() sourceadmin.Services {
 			if err != nil {
 				return nil, err
 			}
-			rows, err := a.resolver.Variants(ctx, core.ResolveRequest{Title: title, User: owner}, q.Limit)
+			rows, err := (surfaceEditions{app: a}).Variants(ctx, core.ResolveRequest{Title: title, User: owner}, q.Limit)
 			out := []sourceadmin.Release{}
 			for _, v := range rows {
 				height := 0
 				if video := v.Info.Video(); video != nil {
 					height = video.Height
 				}
-				out = append(out, sourceadmin.Release{TitleID: q.TitleID, Size: v.Release.Size, Height: height, State: sourceadmin.Unknown, Automatic: v.Auto})
+				out = append(out, sourceadmin.Release{TitleID: q.TitleID, Size: core.VersionPayloadSize(v.Release.Size, v.Info), Height: height, State: sourceadmin.Unknown, Automatic: v.Auto})
 			}
 			return out, err
 		}
@@ -344,6 +353,10 @@ func (a *App) callSourceAdmin(ctx context.Context, q sourceadmin.Request) (sourc
 	p := a.deployment
 	if p == nil {
 		return sourceadmin.Response{}, sourceadmin.ErrUnsupported
+	}
+	guard := p.getGuard()
+	if guard == nil {
+		return sourceadmin.Response{}, sourceadmin.ErrUnavailable
 	}
 	credential, _ := ctx.Value(sourceOwnerKey{}).(sourceOwnerCredential)
 	if credential.value == "" {
@@ -373,7 +386,7 @@ func (a *App) callSourceAdmin(ctx context.Context, q sourceadmin.Request) (sourc
 	if err != nil {
 		return sourceadmin.Response{}, err
 	}
-	client, err := sourceadmin.NewClient(sourceadmin.ClientOptions{Guard: p.guard, Peer: peer, Endpoint: endpoint, Timeout: 20 * time.Second, Authorize: func(ctx context.Context, id nodewire.Identity, _ sourceadmin.Request) error {
+	client, err := sourceadmin.NewClient(sourceadmin.ClientOptions{Guard: guard, Peer: peer, Endpoint: endpoint, Timeout: 20 * time.Second, Authorize: func(ctx context.Context, id nodewire.Identity, _ sourceadmin.Request) error {
 		self := a.cluster.Self()
 		if a.privateMemberRole(ctx, nodewire.Identity{Cluster: peer.Cluster, NodeID: self.ID, Boot: self.Incarnation}, config.RoleServer) != nil {
 			return sourceadmin.ErrDenied

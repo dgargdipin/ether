@@ -285,8 +285,9 @@ func TestReceiptRelayLegacyAuthorityGate(t *testing.T) {
 }
 
 func TestReceiptRelayConcurrency(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	// No deadline of its own: go test -timeout catches a real hang, and a
+	// wall clock here also counted the database setup.
+	ctx := t.Context()
 	db := store.OpenTest(t)
 	now := time.Unix(1_700_000_000, 0)
 	var calls int

@@ -21,6 +21,10 @@ CREATE INDEX IF NOT EXISTS watchlist_warm_intents_title_match ON watchlist_warm_
 CREATE INDEX IF NOT EXISTS watchlist_rss_authors_title_match ON watchlist_rss_authors(item_key);
 CREATE INDEX IF NOT EXISTS watchlist_title_alerts_title_match ON watchlist_title_alerts(item_key);
 `)
+	// PostgreSQL: watchlist_items_title_match is the same index as watchlist_items_item_key; every write
+	// to the table kept both. PostgreSQL takes no index hints, so it goes,
+	// concurrently and after the server listens on a populated database.
+	store.RegisterPostgresIndexDrop("watchlist_title_match", 3, "watchlist_items_title_match")
 }
 
 // Preserve the first addition and the strongest lifecycle history on collision.

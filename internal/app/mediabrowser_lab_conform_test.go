@@ -45,6 +45,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
+	"github.com/braedonsaunders/ether/internal/partids"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	tmdbpkg "github.com/braedonsaunders/ether/internal/tmdb"
@@ -990,6 +991,16 @@ func newAlignedLabFixture(t *testing.T, jellyfinRef labReferenceData, options ..
 	if len(labFiles) > 0 {
 		if e = writeLabMedia(dir, labFiles); e != nil {
 			t.Fatal(e)
+		}
+		for i := range primed {
+			variants, _ := labMediaVariants(dir, &primed[i])
+			releases := make([]string, 0, len(variants))
+			for _, variant := range variants {
+				releases = append(releases, variant.Release.ID)
+			}
+			if e = partids.Publish(ctx, a.db, primed[i].Key, releases); e != nil {
+				t.Fatal(e)
+			}
 		}
 		t.Logf("lab_media files=%d", len(labFiles))
 	}
@@ -2123,7 +2134,13 @@ func newLabProfileTarget(t *testing.T, listing labReferenceData, dialect, profil
 				t.Fatal("grid invalid")
 			}
 			found := false
-			seeded := int64(core.MovieKey(10378))
+			seeded := core.MovieKey(10378)
+			protocol := core.Protocol(dialect)
+			handles, err := sessions.NewVersionHandles(a.db, a.frontends.broker, protocol, a.cfg.DerivedKey("ether-version-id-v1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope := frontend.VersionScope{Viewer: viewer, Device: core.Device{ID: target.values["device_id"]}, Protocol: protocol}
 			for _, entry := range grid.Items {
 				if entry.ImageTags["Primary"] == "" {
 					continue
@@ -2134,8 +2151,7 @@ func newLabProfileTarget(t *testing.T, listing labReferenceData, dialect, profil
 				}
 				// Several probed copies are separate items. The rating-key id
 				// stays on the detail route; the grid lists each copy by handle.
-				var parent int64
-				if err := a.db.QueryRow(`SELECT item_id FROM sessions_version_ids WHERE handle=?`, entry.Id).Scan(&parent); err == nil && parent == seeded {
+				if version, err := handles.(frontend.StoredVersionLookup).LookupStoredVersion(context.Background(), scope, entry.Id); err == nil && version.Item == seeded {
 					found = true
 					break
 				}
@@ -2163,7 +2179,7 @@ func labTargetLifecycle(t *testing.T, a *App, viewerID int64, stage string) {
 			open++
 		}
 	}
-	t.Logf("lab_target_lifecycle stage=%s playback_total=%d prepared=%d active=%d sources_open=%d owner_visible=%d broker=%v non_atomic=true", stage, total, prepared, total-prepared, open, len((ownerPlayback{Playback: a.playback, app: a}).Sessions()), a.frontends.broker.ConformLabLifecycleCounters(viewerID))
+	t.Logf("lab_target_lifecycle stage=%s playback_total=%d prepared=%d active=%d sources_open=%d owner_visible=%d broker=%v non_atomic=true", stage, total, prepared, total-prepared, open, len((ownerPlayback{Playback: a.playback, app: a}).Sessions(context.Background())), a.frontends.broker.ConformLabLifecycleCounters(viewerID))
 }
 
 // Anonymous inherited pipes avoid persisting token-bearing variable JSON. Pipe

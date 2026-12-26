@@ -61,7 +61,7 @@ func (i *instance) commandLive(w http.ResponseWriter, r *http.Request, v *fronte
 				err = i.playbackKeepAlive(r.Context(), access, id, s)
 				return
 			}
-			err = i.host.Sessions.Report(r.Context(), access, id, frontend.Timeline{Position: position, State: state})
+			err = i.host.Sessions.Report(r.Context(), access, id, frontend.Timeline{Position: position, State: state, UserAction: true})
 		}) {
 			return
 		}

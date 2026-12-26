@@ -107,8 +107,8 @@ export function TemplateField({
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-start gap-1.5">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start">
+        <div className="w-full min-w-0 sm:flex-1">
           {multiline ? (
             <Textarea
               ref={(el) => {
@@ -176,7 +176,7 @@ export function TemplateField({
                       key={f.path}
                       type="button"
                       onClick={() => insert(f.path)}
-                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-surface-hover"
+                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-surface-hover max-md:min-h-10"
                     >
                       <span className="min-w-0 truncate text-fg">{f.label}</span>
                       <span className="shrink-0 font-mono text-[11px] text-fg-subtle">

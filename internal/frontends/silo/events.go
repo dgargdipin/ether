@@ -372,7 +372,7 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 			if catalog && event.Type == "LibraryChanged" && event.Item != 0 {
 				payload := map[string]any{"profile_id": profileID, "content_id": ids.RatingKeyGUID(event.Item)}
 				name := "catalog.changed"
-				if event.Cause == frontend.EventCauseUnavailable {
+				if event.Cause == frontend.EventCauseUnavailable || event.Cause == frontend.EventCauseItemUpdated {
 					name = "catalog.item.changed"
 				} else {
 					payload["change"] = "available"

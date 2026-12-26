@@ -24,7 +24,7 @@ type DailyDelivery struct {
 func (s *Service) activitySummary(ctx context.Context, out *Summary, where string, args []any, shift int) error {
 	day := fmt.Sprintf("((started+%d)/86400)", shift)
 	hour := fmt.Sprintf("((started+%d)/3600)%%24", shift)
-	rows, err := s.db.QueryContext(ctx, `SELECT (`+day+`+4)%7,`+hour+`,COUNT(*),CAST(SUM(watched_ms) AS BIGINT)`+where+` GROUP BY 1,2 ORDER BY 1,2`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT (`+day+`+4)%7,`+hour+`,CAST(SUM(plays) AS BIGINT),CAST(SUM(watched_ms) AS BIGINT)`+where+` GROUP BY 1,2 ORDER BY 1,2`, args...)
 	if err != nil {
 		return err
 	}
@@ -43,8 +43,8 @@ func (s *Service) activitySummary(ctx context.Context, out *Summary, where strin
 	}
 
 	rows, err = s.db.QueryContext(ctx, `SELECT `+day+`,
- CAST(SUM(CASE WHEN `+deliveryKind+` IN ('direct-play','direct-stream') THEN 1 ELSE 0 END) AS BIGINT),
- CAST(SUM(CASE WHEN `+deliveryKind+` IN ('transcode','audio-transcode') THEN 1 ELSE 0 END) AS BIGINT),
+ CAST(SUM(CASE WHEN delivery IN ('direct-play','direct-stream') THEN plays ELSE 0 END) AS BIGINT),
+ CAST(SUM(CASE WHEN delivery IN ('transcode','audio-transcode') THEN plays ELSE 0 END) AS BIGINT),
  CAST(SUM(bytes) AS BIGINT)`+where+` GROUP BY 1 ORDER BY 1`, args...)
 	if err != nil {
 		return err
@@ -68,27 +68,26 @@ func (s *Service) activitySummary(ctx context.Context, out *Summary, where strin
 	return nil
 }
 
-// catalogSummary starts with the indexed period of plays and joins catalogue
-// primary keys; old copy rows have no audio flag and count as direct stream.
+// catalogSummary joins the requested title buckets to current catalogue metadata.
 func (s *Service) catalogSummary(ctx context.Context, out *Summary, user int64) error {
 	// CROSS JOIN keeps SQLite's loop order anchored to the selected plays.
 	// Otherwise its episode-type index can lead it to scan the entire episode
 	// catalogue and then rescan plays for every episode, even for an empty day.
 	// The equality in WHERE also keeps this valid SQL on PostgreSQL.
-	period := ` FROM stats_plays p CROSS JOIN catalog_titles t `
+	titles, args := reportTitles.period(out.Since, out.Until, user, 3600)
+	period := ` FROM ` + titles + ` CROSS JOIN catalog_titles t `
 	if store.DialectOf(s.db) == store.SQLite {
 		// Keep the integer primary-key lookup; a selective-looking type
 		// index is still an episode scan for every selected play.
 		period += `NOT INDEXED `
 	}
-	window, args := reportPredicate(out.Since, out.Until, user, "p.")
-	filter := ` WHERE t.key=p.rating_key AND p.channel_id='' AND ` + window
+	filter := ` WHERE t.key=period.rating_key AND period.channel_id=''`
 	queries := []struct {
 		query string
 		dst   *[]Bucket
 	}{
-		{`SELECT COALESCE(NULLIF(MAX(show.title),''),MAX(t.show_title)),CAST(t.show_key AS TEXT),COUNT(*),CAST(COALESCE(SUM(p.watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(p.bytes),0) AS BIGINT)` + period + ` LEFT JOIN catalog_titles show ON show.key=t.show_key ` + filter + ` AND t.type='episode' AND t.show_key<>0 GROUP BY t.show_key HAVING COALESCE(NULLIF(MAX(show.title),''),MAX(t.show_title))<>'' ORDER BY 3 DESC,1 LIMIT 10`, &out.Shows},
-		{`SELECT g.genre,'',COUNT(*),CAST(COALESCE(SUM(p.watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(p.bytes),0) AS BIGINT)` + period + ` JOIN catalog_genres g ON g.key=CASE WHEN t.type='episode' THEN t.show_key ELSE t.key END ` + filter + ` GROUP BY g.genre ORDER BY 3 DESC,1 LIMIT 10`, &out.Genres},
+		{`SELECT COALESCE(NULLIF(MAX(show.title),''),MAX(t.show_title)),CAST(t.show_key AS TEXT),CAST(SUM(period.plays) AS BIGINT),CAST(COALESCE(SUM(period.watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(period.bytes),0) AS BIGINT)` + period + ` LEFT JOIN catalog_titles show ON show.key=t.show_key ` + filter + ` AND t.type='episode' AND t.show_key<>0 GROUP BY t.show_key HAVING COALESCE(NULLIF(MAX(show.title),''),MAX(t.show_title))<>'' ORDER BY 3 DESC,1 LIMIT 10`, &out.Shows},
+		{`SELECT g.genre,'',CAST(SUM(period.plays) AS BIGINT),CAST(COALESCE(SUM(period.watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(period.bytes),0) AS BIGINT)` + period + ` JOIN catalog_genres g ON g.key=CASE WHEN t.type='episode' THEN t.show_key ELSE t.key END ` + filter + ` GROUP BY g.genre ORDER BY 3 DESC,1 LIMIT 10`, &out.Genres},
 	}
 	for _, q := range queries {
 		*q.dst = []Bucket{}

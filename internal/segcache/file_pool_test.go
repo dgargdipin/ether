@@ -39,7 +39,7 @@ func startTimedNode(t *testing.T, dir string, db *sql.DB, id string, fileClock f
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { seg.Close() })
-	files, err := blobcache.Open(filepath.Join(dir, "plugin-files"), blobcache.Options{Now: fileClock, Unified: true, Shared: db != nil, SweepPeriod: -1, PoolCapacity: seg.MediaFileCapacity, MakeFileRoom: seg.MakeFileRoom, CheckVolume: seg.CheckVolume})
+	files, err := blobcache.Open(filepath.Join(dir, "plugin-files"), blobcache.Options{Now: fileClock, Unified: true, Shared: db != nil, SweepPeriod: -1, PoolCapacity: seg.MediaFileCapacity, PrepareFileRoom: seg.PrepareFileRoom, MakeFileRoom: seg.MakeFileRoom, CheckVolume: seg.CheckVolume})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,10 +111,10 @@ func TestMediaPoolMixedAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer p.Close()
-			if err := p.Reserve(600); err == nil {
+			if err := p.Reserve(context.Background(), 600); err == nil {
 				t.Fatal("pinned segments lost budget protection")
 			}
-			if err := p.Reserve(400); err != nil {
+			if err := p.Reserve(context.Background(), 400); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.seg.Put("late", 0, make([]byte, 200)); err == nil {
@@ -132,7 +132,7 @@ func TestMediaPoolMixedAdmission(t *testing.T) {
 func TestMediaPoolVolumeFloor(t *testing.T) {
 	node := startMediaNode(t, t.TempDir(), nil, "a")
 	var free atomic.Int64
-	free.Store(1500)
+	free.Store(1250)
 	node.seg.SetDiskUsage(func() (int64, int64, error) { return 10000, free.Load(), nil })
 	if err := node.seg.Pin("playing", "session"); err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestMediaPoolConcurrentStoreAdmissions(t *testing.T) {
 	start := make(chan struct{})
 	segment, file := make(chan error, 1), make(chan error, 1)
 	go func() { <-start; segment <- a.seg.Put("playing", 0, make([]byte, 600)) }()
-	go func() { <-start; file <- partial.Reserve(600) }()
+	go func() { <-start; file <- partial.Reserve(ctx, 600) }()
 	close(start)
 	segmentErr, fileErr := <-segment, <-file
 	if (segmentErr == nil) == (fileErr == nil) {

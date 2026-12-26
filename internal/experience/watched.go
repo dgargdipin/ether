@@ -8,6 +8,18 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+// NewTitleWatchLookup shares Home's watch semantics with sources that need to
+// select an unwatched window before sending titles to a frontend.
+func NewTitleWatchLookup(
+	state core.State,
+	cached func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error),
+	watched func(context.Context, int64, []core.RatingKey) (map[core.RatingKey]bool, error),
+	tallies func(context.Context, int64, []core.RatingKey, time.Time, []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error),
+) core.TitleWatchLookup {
+	service := &Service{d: ServiceDeps{State: state, CachedGetMany: cached, WatchedTitles: watched, AiredEpisodeTallies: tallies}}
+	return service.TitlesWatched
+}
+
 // titlesWatched reports which titles v has fully watched. Movies, episodes,
 // and plugin items check their own watch row; shows and seasons follow the
 // same aired-episode rule as catalog's SQL watched predicate, overlaying any
@@ -44,35 +56,12 @@ func (s *Service) titlesWatched(ctx context.Context, v *core.User, titles []core
 		return out, nil
 	}
 	var pendingKeys []core.RatingKey
-	dirtyShows := map[core.RatingKey]bool{}
 	if pending, ok := s.d.State.(pendingWatchKeys); ok {
 		pendingKeys = pending.PendingKeys(v.ID)
-		var allocated []core.RatingKey
-		for _, pk := range pendingKeys {
-			switch pk.Kind() {
-			case core.KindShow:
-				dirtyShows[pk] = true
-			case core.KindSeason, core.KindEpisode:
-				if pk.Allocated() {
-					allocated = append(allocated, pk)
-					continue
-				}
-				show := pk.Parent()
-				if pk.Kind() == core.KindEpisode {
-					show = show.Parent()
-				}
-				dirtyShows[show] = true
-			}
-		}
-		if len(allocated) > 0 && s.d.CachedGetMany != nil {
-			parents, err := s.d.CachedGetMany(ctx, allocated)
-			if err != nil {
-				return nil, err
-			}
-			for _, title := range parents {
-				dirtyShows[seriesOfTitle(title)] = true
-			}
-		}
+	}
+	dirtyShows, err := s.pendingWatchShows(ctx, pendingKeys)
+	if err != nil {
+		return nil, err
 	}
 	var cleanKeys []core.RatingKey
 	var dirty []core.Title
@@ -104,6 +93,37 @@ func (s *Service) titlesWatched(ctx context.Context, v *core.User, titles []core
 		return nil, err
 	}
 	return out, nil
+}
+
+func (s *Service) pendingWatchShows(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	shows := map[core.RatingKey]bool{}
+	var allocated []core.RatingKey
+	for _, key := range keys {
+		switch key.Kind() {
+		case core.KindShow:
+			shows[key] = true
+		case core.KindSeason, core.KindEpisode:
+			if key.Allocated() {
+				allocated = append(allocated, key)
+				continue
+			}
+			show := key.Parent()
+			if key.Kind() == core.KindEpisode {
+				show = show.Parent()
+			}
+			shows[show] = true
+		}
+	}
+	if len(allocated) > 0 && s.d.CachedGetMany != nil {
+		titles, err := s.d.CachedGetMany(ctx, allocated)
+		if err != nil {
+			return nil, err
+		}
+		for _, title := range titles {
+			shows[seriesOfTitle(title)] = true
+		}
+	}
+	return shows, nil
 }
 
 // containersWatchedWithPending evaluates show and season watched state when a

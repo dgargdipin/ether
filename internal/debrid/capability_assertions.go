@@ -18,5 +18,5 @@ var (
 	_ pacedProvider                  = (*torrin)(nil)
 	_ knownTorrentFinder             = (*torrin)(nil)
 	_ backgroundTorrentFinder        = (*torrin)(nil)
-	_ core.CompressedZipMemberSource = (*zipDeflateSource)(nil)
+	_ core.CompressedZipMemberSource = (*zipCompressedSource)(nil)
 )

@@ -1,5 +1,5 @@
 import { useAppOptional } from "../../app-context";
-import { SubtabNav } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import {
   Button,
   SettingsSection,
@@ -585,7 +585,7 @@ export function PlexApp({
           }}
         />
       </SettingsSection>
-      <SubtabNav
+      <PageSections
         ariaLabel={t("Plex settings")}
         active={active}
         onSelect={(key) => navigate(`/apps/plex/${key}`)}

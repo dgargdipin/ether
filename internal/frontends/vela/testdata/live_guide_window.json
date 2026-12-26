@@ -18,6 +18,7 @@
           "episodeTitle": "",
           "seasonNumber": 0,
           "episodeNumber": 0,
+          "seriesEligible": true,
           "artwork": [
             {
               "id": "b11f35105f1b41bad099f13e6877ee6ec617f6506ae5bd28867dac6dd2e29bb6",
@@ -47,6 +48,7 @@
           "episodeTitle": "Wednesday",
           "seasonNumber": 12,
           "episodeNumber": 4,
+          "seriesEligible": true,
           "artwork": [
             {
               "id": "b11f35105f1b41bad099f13e6877ee6ec617f6506ae5bd28867dac6dd2e29bb6",
@@ -77,6 +79,7 @@
           "episodeTitle": "",
           "seasonNumber": 0,
           "episodeNumber": 0,
+          "seriesEligible": false,
           "artwork": [],
           "rating": "TV-14"
         }

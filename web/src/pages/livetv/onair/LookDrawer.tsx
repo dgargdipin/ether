@@ -12,8 +12,10 @@ import {
 import { Drawer, resetShellHorizontalScroll } from "../../../components/Drawer";
 import { SubtabNav } from "../../../components/layout";
 import { useUnsavedGuard } from "../../../components/SaveBar";
+import { ZoomControls } from "../../../components/studio";
 import { t } from "../../../i18n";
 import { api, apiBlob } from "../../../lib/api";
+import { useMediaQuery } from "../../../lib/hooks";
 import type { EtherUser } from "../../../lib/types";
 import { tv, type ChannelSummary } from "../model";
 import { onair } from "./model";
@@ -29,9 +31,6 @@ import {
   Redo2,
   MoreHorizontal,
   ChevronDown,
-  ZoomIn,
-  ZoomOut,
-  Scan,
   Shield,
   Volume2,
   VolumeX,
@@ -117,6 +116,7 @@ export function LookDrawer({
   initialTab?: string;
   stacked?: boolean;
 }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [state, dispatch] = useReducer(lookReducer, undefined, (): LookState => ({
     draft: look,
     saved: look,
@@ -400,7 +400,7 @@ export function LookDrawer({
             <Popover
               open={scenePicker}
               onOpenChange={setScenePicker}
-              className="max-h-96 w-72 overflow-y-auto p-1"
+              className="max-h-96 w-72 max-w-[calc(100vw-2rem)] overflow-y-auto p-1"
               trigger={
                 <Button
                   size="sm"
@@ -466,22 +466,26 @@ export function LookDrawer({
               />
             </Tooltip>
           )}
-          <ToolButton
-            label={t("Undo")}
-            shortcut="⌘Z"
-            disabled={!history.current.length}
-            onClick={undo}
-          >
-            <Undo2 size={16} />
-          </ToolButton>
-          <ToolButton
-            label={t("Redo")}
-            shortcut="⇧⌘Z"
-            disabled={!future.current.length}
-            onClick={redo}
-          >
-            <Redo2 size={16} />
-          </ToolButton>
+          {!isPhone ? (
+            <>
+              <ToolButton
+                label={t("Undo")}
+                shortcut="⌘Z"
+                disabled={!history.current.length}
+                onClick={undo}
+              >
+                <Undo2 size={16} />
+              </ToolButton>
+              <ToolButton
+                label={t("Redo")}
+                shortcut="⇧⌘Z"
+                disabled={!future.current.length}
+                onClick={redo}
+              >
+                <Redo2 size={16} />
+              </ToolButton>
+            </>
+          ) : null}
           <Button size="sm" disabled={saving} onClick={() => void save()}>
             {t("Save")}
           </Button>
@@ -500,6 +504,32 @@ export function LookDrawer({
             }
           >
             <div className="flex flex-col gap-2 p-2">
+              {isPhone ? (
+                <>
+                  <Button
+                    variant="ghost"
+                    className="justify-start"
+                    disabled={!history.current.length}
+                    onClick={() => {
+                      undo();
+                      setMenu(false);
+                    }}
+                  >
+                    <Undo2 size={15} /> {t("Undo")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    className="justify-start"
+                    disabled={!future.current.length}
+                    onClick={() => {
+                      redo();
+                      setMenu(false);
+                    }}
+                  >
+                    <Redo2 size={15} /> {t("Redo")}
+                  </Button>
+                </>
+              ) : null}
               <Button variant="ghost" onClick={() => setUseOpen(true)}>
                 {t("Use on channels…")}
               </Button>
@@ -578,9 +608,7 @@ export function LookDrawer({
       )}
       <div
         hidden={tab !== "create"}
-        className={
-          tab === "create" ? "min-h-0 flex-1 overflow-y-auto lg:overflow-hidden" : "hidden"
-        }
+        className={tab === "create" ? "min-h-0 flex-1 lg:overflow-hidden" : "hidden"}
       >
         <CreateTab
           style={draft}
@@ -592,7 +620,7 @@ export function LookDrawer({
       </div>
       <ErrorPanel error={preview.error} onRetry={() => void preview.reload()} />
       {tab === "screens" ? (
-        <div className="min-h-0 flex-1 overflow-y-auto bg-surface p-4 sm:p-8">
+        <div className="min-h-0 flex-1 bg-surface p-4 sm:p-8 lg:overflow-y-auto">
           <div className="mx-auto max-w-4xl space-y-8">
             <section className="space-y-4 rounded-xl border border-border p-4 sm:p-6">
               <h2 className="font-semibold">{t("Corner logo")}</h2>
@@ -609,14 +637,14 @@ export function LookDrawer({
         </div>
       ) : tab !== "create" ? (
         <div
-          className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:grid lg:overflow-hidden"
+          className="flex min-h-0 flex-1 flex-col lg:grid lg:overflow-hidden"
           style={{
             gridTemplateColumns:
               tab === "design" ? `${rail}px minmax(0,1fr) 296px` : `${rail}px minmax(0,1fr)`,
           }}
         >
           <aside
-            className={`${mobilePanel === "layers" ? "block" : "hidden"} relative min-h-0 overflow-y-auto border-r border-border bg-surface lg:block`}
+            className={`${mobilePanel === "layers" ? "block" : "hidden"} relative min-h-0 bg-surface lg:block lg:overflow-y-auto lg:border-r lg:border-border`}
           >
             <div className="p-4">
               {tab === "design" && scene ? (
@@ -688,30 +716,7 @@ export function LookDrawer({
                   bindings={bindings.slots}
                 >
                   <span className="mx-1 h-5 border-l border-border" />
-                  <ToolButton
-                    label={t("Zoom out")}
-                    shortcut="−"
-                    onClick={() => setZoom((z) => Math.max(0.25, z - 0.1))}
-                  >
-                    <ZoomOut size={15} />
-                  </ToolButton>
-                  <button
-                    className="w-10 shrink-0 text-center text-[11px] tabular-nums text-fg-muted"
-                    aria-label={t("Reset zoom")}
-                    onClick={() => setZoom(1)}
-                  >
-                    {Math.round(zoom * 100)}%
-                  </button>
-                  <ToolButton
-                    label={t("Zoom in")}
-                    shortcut="+"
-                    onClick={() => setZoom((z) => Math.min(3, z + 0.1))}
-                  >
-                    <ZoomIn size={15} />
-                  </ToolButton>
-                  <ToolButton label={t("Fit to viewport")} onClick={() => setZoom(1)}>
-                    <Scan size={15} />
-                  </ToolButton>
+                  <ZoomControls zoom={zoom} onZoom={setZoom} onFit={() => setZoom(1)} />
                   <ToolButton label={t("Safe areas")} active={safe} onClick={() => setSafe(!safe)}>
                     <Shield size={15} />
                   </ToolButton>
@@ -952,7 +957,7 @@ export function LookDrawer({
           </main>
           {tab === "design" && scene && (
             <aside
-              className={`${mobilePanel === "inspector" ? "block" : "hidden"} min-h-0 overflow-y-auto border-l border-border bg-surface p-4 lg:block`}
+              className={`${mobilePanel === "inspector" ? "block" : "hidden"} min-h-0 bg-surface p-4 lg:block lg:overflow-y-auto lg:border-l lg:border-border`}
             >
               <Inspector
                 bindings={bindings}

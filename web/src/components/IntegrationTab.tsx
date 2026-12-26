@@ -8,6 +8,7 @@ import { t } from "../i18n";
 export function IntegrationTab({
   id,
   name,
+  description,
   logo,
   enabled,
   ready = true,
@@ -15,6 +16,7 @@ export function IntegrationTab({
   statusVariant,
   onToggle,
   toggleHelp,
+  attribution,
   disabled,
   test,
   href,
@@ -24,6 +26,7 @@ export function IntegrationTab({
 }: {
   id: string;
   name: string;
+  description?: string;
   logo?: ReactNode;
   enabled: boolean;
   ready?: boolean;
@@ -32,6 +35,8 @@ export function IntegrationTab({
   onToggle?: (on: boolean) => void;
   disabled?: boolean;
   toggleHelp?: string;
+  /** The credit the provider's terms require. */
+  attribution?: ReactNode;
   test?: ReactNode;
   href?: string;
   usage?: string;
@@ -40,23 +45,28 @@ export function IntegrationTab({
 }) {
   return (
     <div className="space-y-5">
-      <header className="flex flex-wrap items-center gap-4 rounded-xl border border-border bg-surface p-5">
+      <header className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 rounded-xl border border-border bg-surface p-5 sm:gap-4">
         <div className="flex size-14 shrink-0 items-center justify-center rounded-xl bg-bg-subtle">
           {logo ?? <IntegrationMark id={id} />}
         </div>
         <div className="min-w-0 flex-1 space-y-1.5">
           <h2 className="text-lg font-semibold text-fg">{name}</h2>
+          {description?.trim() ? (
+            <p className="text-sm wrap-anywhere text-fg-muted">{description}</p>
+          ) : null}
           <Badge
             variant={statusVariant ?? (!enabled ? "secondary" : ready ? "success" : "warning")}
           >
             {!enabled ? t("Off") : (statusLabel ?? (ready ? t("Connected") : t("Needs a key")))}
           </Badge>
           {toggleHelp ? <p className="text-xs text-fg-muted">{toggleHelp}</p> : null}
+          {attribution}
         </div>
-        <div className="flex w-full items-center justify-end gap-3 sm:w-auto">
-          {test}
+        <div className="contents sm:flex sm:items-center sm:gap-3">
+          {test ? <div className="col-span-full row-start-2 justify-self-end">{test}</div> : null}
           {onToggle && (
             <Switch
+              className="col-start-3 row-start-1"
               aria-label={t("{app} account enabled", { app: name })}
               checked={enabled}
               disabled={disabled}

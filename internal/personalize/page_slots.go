@@ -147,13 +147,16 @@ func normalizeViewerListPlacement(place *core.RowPlacement) {
 }
 
 func isUneditedSuggestion(key core.PageKey, row core.Row) bool {
+	if core.IsLiveHomeSource(row.Source.Kind) {
+		return false
+	}
 	if row.ID != starterRowID(key, row.Source.Kind) || row.Look != (core.RowLook{}) ||
 		len(row.Scope.Libraries) > 0 || row.Scope.PerLibrary ||
 		row.Source.CollectionID != "" {
 		return false
 	}
 	switch row.Source.Kind {
-	case KindContinue, KindUpNext, KindWatchlist, KindLive:
+	case KindContinue, KindUpNext, KindWatchlist, KindLive, SourceNetworks:
 		return false
 	}
 	for _, template := range [][]templateRow{homeTemplate, moviesTemplate, showsTemplate} {

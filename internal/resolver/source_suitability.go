@@ -12,11 +12,11 @@ import (
 
 // DiscoveryCandidate is local, name-based negative evidence only. It does not
 // certify quality or fetch a provider. Feed and playback share this policy.
-func (s *Service) DiscoveryCandidate(t *core.Title, r core.Release) string {
-	if s.stereoRelease(r) {
+func (s *Service) DiscoveryCandidate(ctx context.Context, t *core.Title, r core.Release) string {
+	if s.stereoRelease(ctx, r) {
 		return "3D copies require Play Version"
 	}
-	return sourceSuitability(r, t, s.ProfileForTitle(context.Background(), feedClient, nil, t), false)
+	return sourceSuitability(r, t, s.ProfileForTitle(ctx, feedClient, nil, t), false)
 }
 
 func sourceSuitability(r core.Release, t *core.Title, p core.QualityProfile, explicit bool) string {

@@ -2,8 +2,10 @@ package livetv
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -37,20 +39,32 @@ func (s *Service) LiveWindow(ctx context.Context, id string) (frontend.LiveWindo
 	if err != nil {
 		return frontend.LiveWindow{}, err
 	}
-	latest, ok := index.Latest()
+	s.followOutput(ss, index)
+	end, _, ok := ss.delivery.end()
 	if !ok {
 		return frontend.LiveWindow{}, core.ErrNotAvailable
 	}
-	end := latest.Start.Add(latest.Duration)
-	if s.broadcastTimeshift(lease) > 0 {
-		first := index.Since(-1, 1)
-		if len(first) == 0 || first[0].Seq > latest.Seq {
-			return frontend.LiveWindow{}, core.ErrNotAvailable
-		}
-		return broadcastLiveWindow(ctx, lease, index, []transcode.Segment{first[0], latest})
+	return ss.deliveryLiveWindow(ctx, lease, ss.delivery.window(s.deliveryStart(lease, end), end))
+}
+
+// deliveryLiveWindow measures the viewer's own window. Its seconds count from
+// the session's first encoder run and keep rising when another takes over.
+func (ss *session) deliveryLiveWindow(ctx context.Context, lease *broadcastLease, segments []deliverySegment) (frontend.LiveWindow, error) {
+	if len(segments) == 0 {
+		return frontend.LiveWindow{}, core.ErrNotAvailable
 	}
-	segments := index.Window(s.broadcastWindowStart(lease, end), end)
-	return broadcastLiveWindow(ctx, lease, index, segments)
+	first, last := segments[0], segments[len(segments)-1]
+	origin, err := ss.delivery.origin(func() (time.Time, error) {
+		window, err := broadcastLiveWindow(ctx, lease, first.span.index, []transcode.Segment{first.Segment})
+		if err != nil {
+			return time.Time{}, err
+		}
+		return first.Start.Add(-time.Duration(math.Round(window.Anchor.WindowStartSeconds * float64(time.Second)))), nil
+	})
+	if err != nil {
+		return frontend.LiveWindow{}, err
+	}
+	return frontend.LiveWindow{Anchor: frontend.LiveAnchor{MediaSequence: first.Seq, WindowStartSeconds: first.Start.Sub(origin).Seconds()}, LiveEdgeSeconds: last.Start.Add(last.Duration).Sub(origin).Seconds()}, nil
 }
 
 func broadcastLiveWindow(ctx context.Context, lease *broadcastLease, index transcode.SegmentIndex, segments []transcode.Segment) (frontend.LiveWindow, error) {

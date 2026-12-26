@@ -29,6 +29,40 @@ type playlistTestIdentity struct {
 	viewers map[string]*frontend.Viewer
 }
 
+type playlistImportSizeSource struct {
+	*experience.Service
+	started int
+}
+
+func (s *playlistImportSizeSource) StartPlaylistImport(_ context.Context, _ *frontend.Viewer, req frontend.PlaylistImportRequest) (string, error) {
+	s.started = len(req.FileText)
+	return "fixture-import", nil
+}
+
+func TestVelaPlaylistImportAcceptsFileLimitAfterJSONEscaping(t *testing.T) {
+	h := newPlaylistHarness(t, true)
+	source := &playlistImportSizeSource{Service: h.exp}
+	h.inst.host.Experience = source
+	post := func(key string, length int) *httptest.ResponseRecorder {
+		t.Helper()
+		encoded, err := json.Marshal(map[string]any{
+			"library": "2", "idempotencyKey": key,
+			"file": map[string]any{"name": "tracks.csv", "format": "csv", "text": strings.Repeat("&", length)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := h.do("tok-1", http.MethodPost, "/vela/v0/playlists/import", string(encoded))
+		return resp
+	}
+	if resp := post("import-at-limit", maxPlaylistImportText); resp.Code != http.StatusAccepted || source.started != maxPlaylistImportText {
+		t.Fatalf("import at limit: status %d, decoded bytes %d, response %s", resp.Code, source.started, resp.Body)
+	}
+	if resp := post("import-too-large", maxPlaylistImportText+1); resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "file_too_large") || source.started != maxPlaylistImportText {
+		t.Fatalf("oversize import: status %d, decoded bytes %d, response %s", resp.Code, source.started, resp.Body)
+	}
+}
+
 func (id playlistTestIdentity) ResolveDevice(_ context.Context, token string, d frontend.Device) (*frontend.Viewer, time.Time, error) {
 	if d.ID == "" {
 		return nil, time.Time{}, frontend.ErrUnauthorized

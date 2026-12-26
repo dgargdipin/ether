@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -81,8 +82,12 @@ func (m *Manager) Close() {
 	usage.Wait()
 	m.retiringUsage.Wait()
 	cancel()
+	// The cache writer closes the rejected keepers of every client of this
+	// manager, removed ones included, after draining what feeds them.
 	if m.opts.cacheWriter != nil {
 		m.opts.cacheWriter.close()
+	} else {
+		m.opts.keepers.closeWithin(5 * time.Second)
 	}
 }
 
@@ -131,8 +136,9 @@ func NewManager(db *sql.DB, cfgs []config.Indexer, opts Options) *Manager {
 	if opts.HostLimiter == nil {
 		opts.HostLimiter = NewHostLimiter(opts.MaxPerHost)
 	}
+	opts.keepers = &rejectedKeepers{}
 	if db != nil {
-		opts.cacheWriter = &searchCacheWriter{db: db}
+		opts.cacheWriter = &searchCacheWriter{db: db, keepers: opts.keepers}
 	}
 	m := &Manager{db: db, opts: opts, par: opts.MaxParallel, hosts: opts.HostLimiter}
 	m.log = opts.Logger
@@ -267,7 +273,7 @@ func (m *Manager) Name() string { return "indexers" }
 // a search would return nothing whatever the title.
 func (m *Manager) MissingSources() error {
 	for _, cl := range m.Clients() {
-		if cl.Config().Enabled {
+		if cfg := cl.Config(); cfg.Enabled && !cfg.OwnLibrary {
 			return nil
 		}
 	}
@@ -278,7 +284,7 @@ func (m *Manager) MissingSources() error {
 // (Torznab, a Stremio addon or a torrent built-in site).
 func (m *Manager) HasTorrentIndexer() bool {
 	for _, cl := range m.Clients() {
-		if cfg := cl.Config(); cfg.Enabled && cfg.IsTorrent() {
+		if cfg := cl.Config(); cfg.Enabled && cfg.IsTorrent() && !cfg.OwnLibrary {
 			return true
 		}
 	}
@@ -293,6 +299,11 @@ func (m *Manager) Remaining(ctx context.Context) ([]Remaining, error) {
 		if err != nil {
 			return out, err
 		}
+		m.searchTimingMu.RLock()
+		if health := m.timingHistory[cl.indexerID()]; health != nil {
+			r.LastError = health.lastError
+		}
+		m.searchTimingMu.RUnlock()
 		out = append(out, r)
 	}
 	return out, nil
@@ -347,9 +358,13 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 				slots[i].err = ctx.Err()
 				return
 			}
+			started := time.Now()
 			res, err := cl.SearchRescue(ctx, req)
 			if !cl.Config().Enabled {
 				return
+			}
+			if errors.Is(err, core.ErrSourceAuth) {
+				m.recordIndexerTiming(cl.indexerID(), time.Since(started), err)
 			}
 			slots[i].results, slots[i].err = res, err
 			if arrived != nil && err == nil && len(res) > 0 {
@@ -360,12 +375,16 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 	wg.Wait()
 	seen := map[string]int{}
 	var merged []core.Release
+	var failures fleetSearchFailures
 	for i, s := range slots {
 		if !clients[i].Config().Enabled {
 			continue
 		}
 		if s.err != nil {
 			noteSearchMiss(ctx, s.err)
+			if errors.Is(s.err, core.ErrSourceAuth) {
+				failures.add(s.err, clients[i].Name())
+			}
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -376,6 +395,9 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 			seen[key] = len(merged)
 			merged = append(merged, r)
 		}
+	}
+	if len(merged) == 0 {
+		return nil, failures.err()
 	}
 	return merged, nil
 }
@@ -391,6 +413,7 @@ type searchOutcome struct {
 type fleetSearchFailures struct {
 	eligible, budgetErrors int
 	firstNonBudgetErr      error
+	sourceAuth             *core.SourceAuthError
 	budgetCauses           []error
 }
 
@@ -404,6 +427,10 @@ func (f *fleetSearchFailures) add(err error, name string) {
 	if errors.Is(err, core.ErrBudgetExhausted) {
 		f.budgetErrors++
 		f.budgetCauses = append(f.budgetCauses, namedBudgetError(err, name))
+	} else if errors.Is(err, core.ErrSourceAuth) {
+		if f.sourceAuth == nil {
+			f.sourceAuth = &core.SourceAuthError{Indexer: name}
+		}
 	} else if err != nil && f.firstNonBudgetErr == nil {
 		f.firstNonBudgetErr = err
 	}
@@ -428,6 +455,8 @@ func (f fleetSearchFailures) err() error {
 			return &core.PlaybackCooldownError{SourceCooldownError: &core.SourceCooldownError{Account: earliest.Account, Until: earliest.Until, Cause: budget}}
 		}
 		return budget
+	case f.sourceAuth != nil:
+		return f.sourceAuth
 	case f.firstNonBudgetErr != nil:
 		return f.firstNonBudgetErr
 	case f.budgetErrors > 0:
@@ -466,8 +495,22 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 }
 
 func skipIndexerForRequest(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) bool {
-	return core.IndexerSkipped(ctx, id) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) ||
-		(req.UsenetOnly && cfg.IsTorrent() && !cfg.IsAddon() && !cfg.IsStremio())
+	return indexerRequestSkipReason(ctx, req, cfg, id) != ""
+}
+
+func indexerRequestSkipReason(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) string {
+	switch {
+	case cfg.OwnLibrary && (req.Category == "" || req.SourceLibrary != cfg.Plugin):
+		return core.IndexerSkipReasonFiltered
+	case core.IndexerSkipped(ctx, id):
+		return core.IndexerSkipReasonFiltered
+	case core.TorrentOnlySearch(ctx) && !cfg.IsTorrent():
+		return core.IndexerSkipReasonTorrentOnly
+	case req.UsenetOnly && cfg.IsTorrent() && !cfg.IsAddon() && !cfg.IsStremio():
+		return core.IndexerSkipReasonUsenetOnly
+	default:
+		return ""
+	}
 }
 
 // SearchWith is Search, also handing each indexer's results to arrived as
@@ -499,12 +542,13 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		}
 		id := cl.indexerID()
 		name := cl.Name()
-		if skipIndexerForRequest(ctx, req, cfg, id) {
+		if reason := indexerRequestSkipReason(ctx, req, cfg, id); reason != "" {
 			slots[i].skipped = true
 			core.ObserveIndexerStatus(ctx, core.IndexerSearchStatus{
 				IndexerID: id,
 				Indexer:   name,
 				Status:    core.IndexerStatusSkipped,
+				Reason:    reason,
 				MS:        0,
 			})
 			continue
@@ -569,6 +613,12 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			}
 			if !cl.Config().Enabled {
 				slots[i].skipped = true
+				core.ObserveIndexerStatus(ctx, core.IndexerSearchStatus{
+					IndexerID: id,
+					Indexer:   name,
+					Status:    core.IndexerStatusSkipped,
+					Reason:    core.IndexerSkipReasonDisabled,
+				})
 				return
 			}
 			if fallbacks.stop != nil && err == nil {
@@ -604,7 +654,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	day := time.Now().UTC().Format("2006-01-02")
 	for i, s := range slots {
 		shareKey := clients[i].Name() + "|" + purpose
-		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped || !clients[i].Config().Enabled, name: clients[i].Config().Name}
+		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped || !clients[i].Config().Enabled, name: clients[i].Name()}
 		if s.err != nil {
 			if !errors.Is(s.err, errSpeculativeShare) || m.shouldLogSpeculativeShare(shareKey, day) {
 				m.logSearchFailure(ctx, clients[i], req, s.err)
@@ -640,6 +690,9 @@ func foldDuplicate(winner *core.Release, r core.Release) {
 }
 
 func mergeDedupeKey(r core.Release) string {
+	if r.Origin != nil {
+		return "\x00origin:" + r.ID
+	}
 	key := strings.ToLower(strings.TrimSpace(r.Name)) + "|" + fmt.Sprint(r.Size)
 	if r.Size == 0 {
 		key = strings.ToLower(strings.TrimSpace(r.Name))
@@ -694,7 +747,59 @@ func (m *Manager) RefreshAddonStream(ctx context.Context, ref core.AddonStreamRe
 // FetchNZB implements core.Indexer by routing to the originating client.
 // Events are emitted by the client at the point of cache hit, budget refusal
 // or HTTP download.
+// DeadHereKey is Client.DeadHereKey for the release's indexer, with the
+// release named as Play's fetch names it; "" for a library release, which
+// names its record itself.
+func (m *Manager) DeadHereKey(ctx context.Context, r core.Release) (vault.Key, error) {
+	cl, r, ok := m.indexerUsenetRelease(r)
+	if !ok {
+		return "", nil
+	}
+	return cl.DeadHereKey(ctx, r)
+}
+
+// indexerUsenetRelease reports whether Play fetches r from one of the
+// configured Newznab indexers, and returns that indexer and r as it names
+// its own results. Only such a release can name a stored copy through an
+// indexer's identities. Play's own classification decides the rest: a
+// library record, a plugin's lazy or file stream, a reserved local or
+// imported file and a plugin's NZB are not fetched from an indexer, nor is
+// anything that is not Usenet. The GUID is otherwise the indexer's own, so
+// one such as "plugin:123" is admitted. A release without an indexer id is
+// bound by its indexer's name, as Play binds it.
+func (m *Manager) indexerUsenetRelease(r core.Release) (*Client, core.Release, bool) {
+	if r.Protocol != core.ProtocolUsenet || vault.KeyOf(r) != "" ||
+		core.IsPluginStreamGUID(r.GUID) || core.IsReservedLocalGUID(r.GUID) || isPluginSearchNZB(r) {
+		return nil, r, false
+	}
+	cl, bound, err := m.boundClient(r)
+	if err != nil || cl.Config().IsAddon() {
+		return nil, r, false
+	}
+	return cl, bound, true
+}
+
+// boundClient is the client a release came from, and the release as that
+// client names its own results: one without an IndexerID is bound again.
+func (m *Manager) boundClient(r core.Release) (*Client, core.Release, error) {
+	cl, err := m.releaseClient(r)
+	if err != nil {
+		return nil, r, err
+	}
+	if r.IndexerID == "" {
+		if cl.Config().UsesBackend() {
+			r = cl.bindReleases([]core.Release{r})[0]
+		} else {
+			r = cl.feedReleases([]core.Release{r})[0]
+		}
+	}
+	return cl, r, nil
+}
+
 func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
+	if r.ExecutablePayload || releaseparse.HasExecutableName(r) {
+		return nil, core.ErrNotMediaFile
+	}
 	// A library release is answered from the vault, never an indexer.
 	if key := vault.KeyOf(r); key != "" {
 		if m.opts.Vault == nil {
@@ -707,21 +812,23 @@ func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		if rec.Kind != vault.KindUsenet || len(rec.XML) == 0 {
 			return nil, vault.ErrPayloadMissing
 		}
+		if rec.NZB.HasExecutablePayload() {
+			return nil, core.ErrNotMediaFile
+		}
 		touchVaultForRead(ctx, m.opts.Vault, key)
 		return rec.XML, nil
 	}
-	cl, err := m.releaseClient(r)
+	cl, r, err := m.boundClient(r)
 	if err != nil {
 		return nil, err
 	}
-	if r.IndexerID == "" {
-		if cl.Config().UsesBackend() {
-			r = cl.bindReleases([]core.Release{r})[0]
-		} else {
-			r = cl.feedReleases([]core.Release{r})[0]
-		}
-	}
 	b, _, err := cl.fetchNZBReporting(ctx, r)
+	if errors.Is(err, core.ErrSourceAuth) {
+		m.searchTimingMu.Lock()
+		m.indexerHealthLocked(cl.indexerID()).lastError = "auth_failed"
+		m.searchTimingMu.Unlock()
+		return nil, &core.SourceAuthError{Indexer: cl.Name()}
+	}
 	return b, namedBudgetError(err, cl.Config().Name)
 }
 
@@ -734,7 +841,9 @@ func (m *Manager) SourceCooldown(ctx context.Context, r core.Release) error {
 	if err != nil {
 		return nil
 	}
-	return c.activeCooldown()
+	err = c.activeCooldown()
+	c.reportThrottleImpact(ctx, core.SourceRetryAt(err))
+	return err
 }
 
 func namedBudgetError(err error, name string) error {

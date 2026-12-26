@@ -23,10 +23,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
@@ -78,12 +80,15 @@ type Options struct {
 type Service struct {
 	opts Options
 
-	mu          sync.Mutex
-	idx         *index
-	feeds       [feedCount]feedState
-	legacy      bool
-	diskChecked bool
-	loading     chan struct{}
+	mu              sync.Mutex
+	idx             atomic.Pointer[index]
+	feeds           [feedCount]feedState
+	legacy          bool
+	diskChecked     bool
+	loading         chan struct{}
+	keepLoad        flight.Group[struct{}, *index]
+	keepDiskChecked bool      // owned by the sole Keep loader
+	keepRetry       time.Time // owned by the sole Keep loader
 }
 
 // New returns a Service; nothing is fetched until the first lookup.
@@ -98,7 +103,7 @@ func New(opts Options) *Service {
 		}
 	}
 	if opts.Client == nil {
-		opts.Client = (&safefetch.Guard{}).Client(&http.Client{Transport: egress.Transport(egress.CapMetadata)})
+		opts.Client = (&safefetch.Guard{}).Client(egress.Client(egress.CapMetadata, 0))
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -123,6 +128,7 @@ type entry = Entry
 
 // Entry describes one anime mapping in the selected provider order. Cached entries are read-only.
 type Entry struct {
+	recordID     int              // links the TMDB and TVDB copies within one merged index
 	Names        []string         `json:"names,omitempty"`
 	EpisodeCount int              `json:"episodeCount,omitempty"`
 	IDs          map[string]int64 `json:"ids"`
@@ -135,11 +141,15 @@ type Entry struct {
 }
 
 type index struct {
-	generation uint64
-	shows      map[int64][]entry  // TMDB tv id
-	movies     map[int64][]entry  // TMDB movie id
-	tvdbShows  map[int64][]entry  // TVDB show id (Season/Offset hold TVDB numbering)
-	imdbMovies map[string][]entry // lower-case tt... IMDb id for films
+	keepChecked atomic.Bool  // This complete generation was checked by a Keep lookup.
+	usableState atomic.Int32 // keepUsable: 0 unknown, 1 dated with primary mappings, 2 not
+	asOf        time.Time    // oldest successful contribution, independent of retry backoff
+	generation  uint64
+	titles      map[animeTitleKey]animeTitle
+	shows       map[int64][]entry  // TMDB tv id
+	movies      map[int64][]entry  // TMDB movie id
+	tvdbShows   map[int64][]entry  // TVDB show id (Season/Offset hold TVDB numbering)
+	imdbMovies  map[string][]entry // lower-case tt... IMDb id for films
 }
 
 // providerCoordinates keeps optional coordinates attached to their series IDs.
@@ -699,11 +709,14 @@ func buildIndex(fribb, xmlList, aodb []*rawRecord) *index {
 		imdbMovies: map[string][]entry{},
 	}
 
+	var recordID int
 	addRecord := func(rec *rawRecord, allowTMDB, allowTVDB, allowIMDB bool) {
 		if len(rec.ids) == 0 {
 			return
 		}
+		recordID++
 		e := entry{
+			recordID:   recordID,
 			IDs:        rec.ids,
 			Kind:       rec.kind,
 			Season:     rec.tmdb.indexedSeason(),
@@ -847,15 +860,37 @@ func normIMDB(s string) string {
 // episode's number inside that entry. ok is false when the request has no
 // unambiguous mapping. err is non-nil only when the dataset is unavailable.
 func (s *Service) Lookup(ctx context.Context, req core.SearchRequest, db string) (id int64, episode int, ok bool, err error) {
+	id, episode, _, ok, err = s.LookupWithGeneration(ctx, req, db)
+	return id, episode, ok, err
+}
+
+// LookupWithGeneration is Lookup plus the generation of the snapshot that
+// answered, hit or miss. The generation is zero unless that snapshot is
+// current and was checked by Keep, so it can be compared with KeepGeneration.
+func (s *Service) LookupWithGeneration(ctx context.Context, req core.SearchRequest, db string) (id int64, episode int, generation uint64, ok bool, err error) {
 	if req.Type == core.TypeEpisode && req.EffectiveEpisodeOrder().Kind != core.OrderAired {
-		return 0, 0, false, nil
+		return 0, 0, 0, false, nil
 	}
 	idx, err := s.load(ctx)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, false, err
 	}
 	id, episode, ok = idx.lookup(req, db)
-	return id, episode, ok, nil
+	if !ok && core.KeepWork(ctx) && s.expired(idx) {
+		idx, err = s.refreshKeep(ctx, false)
+		if err == nil {
+			// The map expired after load: check the new one the same way.
+			idx, err = s.checkForKeep(ctx, idx)
+		}
+		if err != nil {
+			return 0, 0, 0, false, err
+		}
+		id, episode, ok = idx.lookup(req, db)
+	}
+	if idx.keepChecked.Load() && !s.expired(idx) {
+		generation = idx.generation
+	}
+	return id, episode, generation, ok, nil
 }
 
 // LookupCached answers from the in-memory index or the durable local disk
@@ -866,6 +901,34 @@ func (s *Service) LookupCached(req core.SearchRequest, db string) (id int64, epi
 		return 0, 0, false
 	}
 	return idx.lookup(req, db)
+}
+
+// KeepGeneration identifies a current snapshot already checked by Keep.
+// A restored or newly published index starts without this mark.
+func (s *Service) KeepGeneration() uint64 {
+	if idx := s.idx.Load(); idx != nil && idx.keepChecked.Load() && !s.expired(idx) {
+		return idx.generation
+	}
+	return 0
+}
+
+// LookupMemory never starts a disk load or waits for one.
+func (s *Service) LookupMemory(req core.SearchRequest, db string) (int64, int, bool) {
+	if idx := s.idx.Load(); idx != nil && idx.keepChecked.Load() && !s.expired(idx) {
+		return idx.lookup(req, db)
+	}
+	return 0, 0, false
+}
+
+// EntriesMemory returns only the published show bucket.
+func (s *Service) EntriesMemory(req core.SearchRequest) ([]Entry, uint64) {
+	if !req.AnimeEpisode() || req.EffectiveEpisodeOrder().Kind != core.OrderAired {
+		return nil, 0
+	}
+	if idx := s.idx.Load(); idx != nil && idx.keepChecked.Load() && !s.expired(idx) {
+		return idx.episodeEntries(req), idx.generation
+	}
+	return nil, 0
 }
 
 // EntriesCached reads an immutable show bucket without initiating a refresh.
@@ -883,7 +946,7 @@ func (s *Service) EntriesCached(req core.SearchRequest) ([]Entry, uint64) {
 func (s *Service) cachedIndex() *index {
 	s.mu.Lock()
 	s.loadDiskLocked()
-	idx := s.idx
+	idx := s.idx.Load()
 	s.mu.Unlock()
 	return idx
 }
@@ -897,6 +960,13 @@ func (s *Service) LookupCour(ctx context.Context, req core.SearchRequest) (core.
 		return core.CourMapping{}, false, err
 	}
 	m, ok := idx.lookupCour(req)
+	if !ok && core.KeepWork(ctx) && s.expired(idx) {
+		idx, err = s.refreshKeep(ctx, false)
+		if err != nil {
+			return core.CourMapping{}, false, err
+		}
+		m, ok = idx.lookupCour(req)
+	}
 	return m, ok, nil
 }
 

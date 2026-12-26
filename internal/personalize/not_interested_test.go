@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/notinterested"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -40,13 +41,16 @@ func TestNotInterestedHomeAndPostPlayInvalidateWithoutChangingContinue(t *testin
 	if err != nil || !reflect.DeepEqual(original, empty) {
 		t.Fatalf("empty exclusions changed Home: %v", err)
 	}
-	picks, err := h.e.PostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
+	// BuildPostPlay is the ranking and cache that PostPlay reads under its
+	// client budget. A cold rank can outlast that budget on a loaded runner,
+	// so the assertions use the builder, as playback prefetch does.
+	picks, err := h.e.BuildPostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
 	if err != nil || len(picks) == 0 {
 		t.Fatalf("missing postplay: %v", err)
 	}
 	target := picks[0].Title.Key
 	rejected = []NotInterestedSignal{{Key: target, AddedAt: testNow}}
-	filtered, err := h.e.PostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
+	filtered, err := h.e.BuildPostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +74,7 @@ func TestNotInterestedHomeAndPostPlayInvalidateWithoutChangingContinue(t *testin
 		}
 	}
 	rejected = nil
-	restored, err := h.e.PostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
+	restored, err := h.e.BuildPostPlay(ctx, &viewer, movieKey(0, 4), hc, 12)
 	if err != nil || !reflect.DeepEqual(restored, picks) {
 		t.Fatalf("undo did not restore postplay: %v", err)
 	}
@@ -329,7 +333,7 @@ func TestFallbackHubFiltersExcludedAndHiddenTitles(t *testing.T) {
 		o.NotInterested = func(context.Context, *core.User) ([]NotInterestedSignal, error) {
 			return []NotInterestedSignal{{Key: keys[0]}}, nil
 		}
-		o.Allowed = func(_ *core.User, title *core.Title) bool { return title.Key != keys[1] }
+		o.Allowed = func(_ context.Context, _ *core.User, title *core.Title) bool { return title.Key != keys[1] }
 	})
 	row := testRow(KindTop10, "fallback", items(h.cat, keys...))
 	row.keepOrder = true
@@ -339,5 +343,18 @@ func TestFallbackHubFiltersExcludedAndHiddenTitles(t *testing.T) {
 	hub, ok := h.e.HubItemsFor(context.Background(), &core.User{ID: 92}, hubContext(testNow, core.DeviceTV), "home.fallback", 1)
 	if !ok || len(hub.Items) != 1 || hub.Items[0].Key != keys[2] {
 		t.Fatalf("fallback: %+v, found %t", hub, ok)
+	}
+}
+
+// Without the titles a viewer doesn't want to see there is no page. Nobody may
+// keep the empty one.
+func TestPageWithoutKnownExclusionsIsNotKept(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.NotInterested = func(context.Context, *core.User) ([]NotInterestedSignal, error) { return nil, errors.New("busy") }
+	})
+	ctx, expiry := responseexpiry.Track(t.Context(), nil)
+	hubs, _ := h.e.HomeCandidatesFor(ctx, &core.User{ID: 7}, hubContext(testNow, core.DeviceTV), 12)
+	if len(hubs) != 0 || responseexpiry.Valid(expiry.Until(), h.e.now()) {
+		t.Errorf("%d rows, kept until %s", len(hubs), expiry.Until())
 	}
 }

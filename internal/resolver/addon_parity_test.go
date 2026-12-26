@@ -180,10 +180,17 @@ func resumeSourceAllowedFor(pref, protocol string) bool {
 
 func TestBrowserReleaseDropsStreamCredentials(t *testing.T) {
 	r := core.Release{ID: "x", Name: "n", Protocol: core.ProtocolHTTP, StreamURL: "https://addon.example/KEY/play",
-		StreamHeaders: map[string]string{"Authorization": "Bearer KEY"}, StreamOrigin: "https://addon.example", NZBURL: "https://ix/api?apikey=K"}
+		StreamHeaders: map[string]string{"Authorization": "Bearer KEY"}, StreamOrigin: "https://addon.example", NZBURL: "https://ix/api?apikey=K",
+		GUID: "https://ix/details/x?apikey=K", GUIDAttr: "https://ix/details/x?apikey=K"}
 	got := browserRelease(r)
-	if got.StreamURL != "" || got.StreamHeaders != nil || got.NZBURL != "" {
+	if got.StreamURL != "" || got.StreamHeaders != nil || got.NZBURL != "" || got.GUID != "" || got.GUIDAttr != "" {
 		t.Fatalf("credentials kept: %+v", got)
+	}
+	// Search, season and pin responses go through the same sanitizer.
+	rows, pin := []ConsoleRelease{{Release: r}}, &Pin{Release: r}
+	redactSearchResults(rows, pin)
+	if rows[0].Release.GUIDAttr != "" || pin.Release.GUIDAttr != "" {
+		t.Fatalf("guid attribute kept: %+v %+v", rows[0].Release, pin.Release)
 	}
 	if got.StreamOrigin != r.StreamOrigin || got.Protocol != core.ProtocolHTTP {
 		t.Fatalf("non-secret fields lost: %+v", got)

@@ -8,6 +8,11 @@ import (
 // ClearWatchHistory removes viewing events and progress in one transaction.
 // The callback clears other watch data in the same database.
 func (s *State) ClearWatchHistory(ctx context.Context, id int64, clearRelated func(*sql.Tx) error) error {
+	reopen, err := s.FenceViewerWrites(ctx, id, 0)
+	if err != nil {
+		return err
+	}
+	defer reopen(false)
 	if err := s.lockWrites(ctx); err != nil {
 		return err
 	}

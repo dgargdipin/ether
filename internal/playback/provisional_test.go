@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/articleprefix"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -165,7 +166,7 @@ func TestCopyFromAbortsWhenProvisionalConfirmFails(t *testing.T) {
 	if !errors.Is(r.rerr, core.ErrArticleCorrupt) || r.n != 100 || len(w.bytes()) != 100 {
 		t.Fatalf("%+v, %d bytes written", r, len(w.bytes()))
 	}
-	if !errors.Is(r.rerr, errUnconfirmed) {
+	if !errors.Is(r.rerr, articleprefix.ErrUnconfirmed) {
 		t.Fatalf("failed confirmation not marked as such: %v", r.rerr)
 	}
 }
@@ -182,7 +183,7 @@ func TestDirectRangeEndsOnFailedConfirmation(t *testing.T) {
 	g := s.current()
 	w := &recordWriter{}
 	err := h.m.streamClientRange(context.Background(), w, s, g, 1000, 64<<10, false, true, newProvisionalGrant(g))
-	if !errors.Is(err, errUnconfirmed) || len(w.bytes()) != 100 || s.current() != g || src.calls.Load() != 1 {
+	if !errors.Is(err, articleprefix.ErrUnconfirmed) || len(w.bytes()) != 100 || s.current() != g || src.calls.Load() != 1 {
 		t.Fatalf("err %v, %d bytes written, switched %v, %d early reads", err, len(w.bytes()), s.current() != g, src.calls.Load())
 	}
 }

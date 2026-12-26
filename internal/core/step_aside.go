@@ -3,7 +3,13 @@ package core
 import (
 	"context"
 	"maps"
+	"time"
 )
+
+// StepAsideOfflineCutoff is the latest outage start that suspends hiding.
+func StepAsideOfflineCutoff(now time.Time) int64 {
+	return now.Add(-24 * time.Hour).Unix()
+}
 
 // StepAsideHeld is the immutable inventory published by external-server sync.
 type StepAsideHeld struct {
@@ -42,15 +48,18 @@ type EpisodeCoordinate struct {
 }
 
 type StepAsideCounts struct {
-	Aired int
-	Held  int
+	Aired       int
+	Held        int
+	provisional bool
 }
 
-func (c StepAsideCounts) Complete() bool { return c.Aired > 0 && c.Aired == c.Held }
+func (c StepAsideCounts) Complete() bool { return !c.provisional && c.Aired > 0 && c.Aired == c.Held }
 
 type StepAsideSchedule struct {
 	Aired StepAsideAired
 	Next  int64
+	// Provisional means an aired season's full episode list is still missing.
+	Provisional bool
 	// Specials holds selected season-zero keys, including episodes without an air date.
 	Specials map[RatingKey]struct{}
 }
@@ -68,7 +77,7 @@ func (s StepAsideSchedule) UsesSpecials(copy StepAsideShowCopy) bool {
 }
 
 func (s StepAsideSchedule) Counts(copy StepAsideShowCopy) StepAsideCounts {
-	var counts StepAsideCounts
+	counts := StepAsideCounts{provisional: s.Provisional}
 	specials := s.UsesSpecials(copy)
 	for key, coord := range s.Aired {
 		if coord.Season == 0 && !specials {

@@ -12,6 +12,7 @@ import (
 type relayOutputKey struct {
 	channel, decision string
 	video, audio      string
+	audioShaping      string
 	height, bitrate   int
 	copyOnly, hdr, dv bool
 	copyFirst         bool
@@ -38,7 +39,8 @@ func (s *Service) acquireOwnedRelay(ctx context.Context, ss *session, info core.
 	ss.mu.Lock()
 	key := relayOutputKey{
 		channel: ss.info.Channel.ID, decision: string(encoded), cut: cut, copyFirst: ss.copyFirst,
-		video: strings.Join(caps.VideoCodecs, ","), audio: strings.Join(caps.AudioCodecs, ","),
+		audioShaping: strings.Join(liveAudioFilters(caps, 2), ","),
+		video:        strings.Join(caps.VideoCodecs, ","), audio: strings.Join(caps.AudioCodecs, ","),
 		height: caps.MaxHeight, bitrate: caps.MaxBitrateKbps,
 		copyOnly: caps.NoVideoTranscode, hdr: caps.HDR10, dv: caps.DolbyVision,
 	}

@@ -21,6 +21,30 @@ func ReadRowSnapshot(ctx context.Context, experience Experience, req RowRequest)
 	return experience.Rows(ctx, req)
 }
 
+type rowSnapshotProjectionKey struct{}
+
+type rowSnapshotProjection struct {
+	key     string
+	project func([]Row) []Row
+}
+
+// WithRowSnapshotProjection describes which entries a snapshot consumer will
+// deliver. The cache key identifies that projection within the same surface.
+func WithRowSnapshotProjection(ctx context.Context, key string, project func([]Row) []Row) context.Context {
+	return context.WithValue(ctx, rowSnapshotProjectionKey{}, rowSnapshotProjection{key, project})
+}
+
+// RowSnapshotProjection returns the delivery projection, if one was requested.
+func RowSnapshotProjection(ctx context.Context) (string, func([]Row) []Row) {
+	projection, _ := ctx.Value(rowSnapshotProjectionKey{}).(rowSnapshotProjection)
+	return projection.key, projection.project
+}
+
+// WithoutRowSnapshotProjection keeps a delivery window out of nested reads.
+func WithoutRowSnapshotProjection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rowSnapshotProjectionKey{}, rowSnapshotProjection{})
+}
+
 // ReadDistinctItemPage reads bounded windows and deduplicates projected items
 // before applying the offset. A nil compare visits sources in order.
 // Set firstDistinct only when the first source projects one unique item per title.

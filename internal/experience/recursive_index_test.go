@@ -271,9 +271,9 @@ func TestRecursiveCustomLibraryCarriesScopeAndVirtualSectionAccess(t *testing.T)
 }
 
 func TestCustomEpisodeListingReadsOnlyAPage(t *testing.T) {
-	v := &core.User{ID: 1, IsOwner: true}
-	show := core.Title{Key: core.ShowKey(9), Type: core.TypeShow, Title: "Series"}
-	episode := core.Title{Key: core.EpisodeKey(9, 1, 1), Type: core.TypeEpisode, ShowKey: show.Key, Title: "Episode"}
+	v := &core.User{ID: 1, MaxContentRating: "TV-PG"}
+	show := core.Title{Key: core.ShowKey(9), Type: core.TypeShow, Title: "Series", ContentRating: "TV-PG"}
+	episode := core.Title{Key: core.EpisodeKey(9, 1, 1), Type: core.TypeEpisode, ShowKey: show.Key, Title: "Episode", ContentRating: "TV-PG"}
 	hidden := core.EpisodeKey(9, 0, 1)
 	const total = 120000
 	candidateBudget := 32
@@ -295,6 +295,10 @@ func TestCustomEpisodeListingReadsOnlyAPage(t *testing.T) {
 			return LibraryPageExclusions{AvailabilityInSQL: true}
 		},
 		ParentTitles: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			t.Fatal("indexed listing tried to resolve parents through the refreshing reader")
+			return nil, nil
+		},
+		VisibilityRows: func(context.Context, []core.RatingKey, core.TitleFacts) (map[core.RatingKey]core.Title, error) {
 			return map[core.RatingKey]core.Title{show.Key: show}, nil
 		},
 		Grandchildren: func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) {

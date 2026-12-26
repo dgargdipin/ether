@@ -5,7 +5,7 @@ import { loadLocale } from "../i18n";
 import de from "../i18n/locales/de.json";
 import { ApiError } from "../lib/api";
 import { fetchUpload, setUploadTransport } from "../pages/playback/prerolls-api";
-import { calls, renderApp } from "./harness";
+import { calls, renderApp, openSection } from "./harness";
 
 const WAIT = { timeout: 4000 };
 const german = (source: string) => {
@@ -93,7 +93,7 @@ describe("pre-rolls console", () => {
   it("explains which pre-roll would play and why the others don't", async () => {
     const { fake } = await openPrerolls();
     const horror = fake.catalog.find((t) => t.type === "movie" && t.genres?.includes("Horror"))!;
-    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await openSection("Settings", "Pre-rolls");
     const card = screen.getByRole("region", { name: "What would play?" });
     fireEvent.click(within(card).getByRole("button", { name: "Viewer" }));
     fireEvent.click(await screen.findByRole("option", { name: "Sam Rivera" }));

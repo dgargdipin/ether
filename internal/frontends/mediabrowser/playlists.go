@@ -61,6 +61,9 @@ func (i *instance) writePlaylists(w http.ResponseWriter, r *http.Request, viewer
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !beginItemPage(w, r) {
+		return
+	}
 	items := make([]any, 0, len(page.Items))
 	for _, playlist := range page.Items {
 		items = append(items, i.playlistDTO(playlist))
@@ -164,7 +167,8 @@ func (i *instance) playlistItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	items := make([]any, 0, len(page.Items))
-	i.primeTitleLibraries(r, viewer, page.Items)
+	r = i.primeTitleLibraries(r, viewer, page.Items)
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), page.Items, i.host.BrowseClock()))
 	for idx, title := range page.Items {
 		item := i.itemDTO(r, title, states[title.Key])
 		i.setVideoCanDownload(viewer, item, title)
@@ -363,6 +367,10 @@ func writePlaylistError(w http.ResponseWriter, err error) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 	case errors.Is(err, frontend.ErrBadPlaylist), errors.Is(err, frontend.ErrPlaylistTooLarge):
 		http.Error(w, "Bad Request", http.StatusBadRequest)
+	case errors.Is(err, frontend.ErrDetailPending):
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 	default:
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 	}

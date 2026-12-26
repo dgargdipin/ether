@@ -18,3 +18,7 @@ func tryFileLock(f *os.File, exclusive bool) (bool, error) {
 	}
 	return err == nil, err
 }
+
+func unlockFile(f *os.File) error {
+	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &windows.Overlapped{})
+}

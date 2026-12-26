@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -216,15 +218,18 @@ func TestCrossSourceGuideMappingSurvivesReimportAndSave(t *testing.T) {
 		t.Fatalf("re-import lost owner mapping: %+v", after)
 	}
 	var cov []GuideCoverage
+	if _, err := s.readGuideEnds(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 	ownerJSON(t, s, "GET", "/guide/coverage", "", &cov)
 	byID := map[string]GuideCoverage{}
 	for _, v := range cov {
 		byID[v.ChannelID] = v
 	}
-	if got := byID[c.ID]; got.Programmes != 9 || got.Until == nil || !got.Until.Equal(guideTestNow.Add(9*time.Hour)) {
+	if got := byID[c.ID]; got.Programmes != nil || got.Until == nil || !got.Until.Equal(guideTestNow.Add(9*time.Hour)) {
 		t.Fatalf("coverage mapped: %+v", got)
 	}
-	if got := byID[cs[1].ID]; got.Programmes != 0 || got.Until != nil {
+	if got := byID[cs[1].ID]; got.Programmes == nil || *got.Programmes != 0 || got.Until != nil {
 		t.Fatalf("coverage unmapped: %+v", got)
 	}
 	// Deleting the guide source drops dangling references.
@@ -249,7 +254,7 @@ func TestGuideCoverageIncludesVirtualAndDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	cov, err := s.Coverage(ctx)
-	if err != nil || len(cov) != 1 || cov[0].ChannelID != v.ID || cov[0].Programmes == 0 || cov[0].Until == nil || cov[0].Until.Before(guideTestNow.Add(24*time.Hour)) {
+	if err != nil || len(cov) != 1 || cov[0].ChannelID != v.ID || cov[0].Programmes == nil || *cov[0].Programmes == 0 || cov[0].Until == nil || cov[0].Until.Before(guideTestNow.Add(24*time.Hour)) {
 		t.Fatalf("virtual coverage: %v %+v", err, cov)
 	}
 }
@@ -569,6 +574,7 @@ func TestGzipGuideURLAndDecompressedCap(t *testing.T) {
 // Data imported before guide channels were persisted keeps working: the guide
 // channel list falls back to programme channel ids until the next refresh.
 func TestLegacyGuideDataWithoutGuideChannels(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", "file::memory:")
 	if err != nil {
@@ -618,6 +624,8 @@ func TestLegacyGuideDataWithoutGuideChannels(t *testing.T) {
 	if len(found) != 2 || found[0].GuideID != "legacy.one" || found[0].Name != "legacy.one" || found[0].Programmes != 3 || found[0].SourceName != "Legacy" {
 		t.Fatalf("fallback guide channels: %+v", found)
 	}
+	sourceByID(t, s, "legacy") // has it counted
+	waitFigures(t, s, "legacy")
 	if src := sourceByID(t, s, "legacy"); src.GuideChannelCount != 2 || src.ChannelCount != 2 || src.ProgrammeCount != 6 {
 		t.Fatalf("fallback stats: %+v", src)
 	}
@@ -634,9 +642,12 @@ func TestLegacyGuideDataWithoutGuideChannels(t *testing.T) {
 	if res.Matched != 1 || res.Skipped != 1 || len(res.Changes) != 1 || res.Changes[0].GuideID != "legacy.two" || res.Changes[0].GuideSourceID != "legacy" {
 		t.Fatalf("fallback match: %+v", res)
 	}
+	if _, err := s.readGuideEnds(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 	cov, _ := s.Coverage(ctx)
 	for _, v := range cov {
-		if v.Programmes != 3 {
+		if v.Programmes != nil {
 			t.Fatalf("legacy coverage: %+v", cov)
 		}
 	}
@@ -668,6 +679,9 @@ func TestAdaptiveRefreshFollowsGuideHorizon(t *testing.T) {
 		t.Fatalf("match: %+v", res)
 	}
 	// The mapped channel's listings end at +3h: refresh an hour before.
+	if _, err := s.readGuideEnds(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 	if src := sourceByID(t, s, "epg"); !src.NextRefresh.Equal(guideTestNow.Add(2 * time.Hour)) {
 		t.Fatalf("horizon schedule: %v", src.NextRefresh)
 	}
@@ -991,12 +1005,44 @@ func TestGuideChannelsMatchesUnicodeCaseInsensitively(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].GuideID != "КАНАЛ.fr" {
 		t.Fatalf("GuideChannels(ελλαδα) = %+v, %v, want the updated alias on КАНАЛ.fr", got, err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data)
-		VALUES ('legacy', 'ÉTÉ.legacy', 0, 1, '{}'), ('legacy', 'ÉTÉ.legacy', 1, 2, '{}')`); err != nil {
-		t.Fatal(err)
+	for at := range int64(2) {
+		if _, err := livetvtest.InsertAiring(ctx, db, "legacy", "ÉTÉ.legacy", at, at+1, "{}"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	got, err = svc.GuideChannels(ctx, "été.legacy", "legacy", 10)
 	if err != nil || len(got) != 1 || got[0].GuideID != "ÉTÉ.legacy" {
 		t.Fatalf("GuideChannels(été.legacy) = %+v, %v, want one programme-derived channel", got, err)
+	}
+}
+
+// The refresh planner's guide channels match what the decoded lineup says:
+// enabled IPTV channels with a guide id, under their guide source override.
+func TestRefreshGuideKeysMatchLineup(t *testing.T) {
+	ctx := t.Context()
+	s := testService(t, Options{DB: store.OpenTest(t)})
+	for _, c := range []Channel{
+		{ID: "a", Number: "1", Kind: "iptv", Enabled: true, SourceID: "src", GuideID: "g1"},
+		{ID: "b", Number: "2", Kind: "iptv", Enabled: true, SourceID: "src", GuideSourceID: "other", GuideID: "g2"},
+		{ID: "c", Number: "3", Kind: "iptv", Enabled: false, SourceID: "src", GuideID: "g3"},
+		{ID: "d", Number: "4", Kind: "iptv", Enabled: true, SourceID: "src"},
+		{ID: "e", Number: "5", Kind: "virtual", Enabled: true, GuideID: "g5"},
+		{ID: "f", Number: "6", Kind: "iptv", Enabled: true, GuideID: "g6"},
+	} {
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?)`, c.ID, string(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.refreshGuideKeys(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[guideKey]bool{{"src", "g1"}: true, {"other", "g2"}: true, {"", "g6"}: true}
+	if !maps.Equal(got, want) {
+		t.Fatalf("guide keys = %v, want %v", got, want)
 	}
 }

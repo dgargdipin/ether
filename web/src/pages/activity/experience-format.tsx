@@ -1,10 +1,16 @@
+import type { TitleDetail } from "../../lib/contract";
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { getLocale, t, tn, tx } from "../../i18n";
 import type { AttemptOutcome } from "./types";
 import { formatBitrate, fixed, formatPercent } from "../../lib/format";
-import { decisionErrorSummary } from "../../lib/quality-fallback";
-import type { ExperienceCause, ExperienceMetrics, ReasonKind } from "./types";
+import { decisionErrorSummary, differentTitleReason } from "../../lib/quality-fallback";
+import {
+  mp4InterleaveRemuxLabel,
+  type ExperienceCause,
+  type ExperienceMetrics,
+  type ReasonKind,
+} from "./types";
 
 /** Targets the owner approved: start ≤5 s good, ≤10 s fair; buffering <1/h good. */
 export const START_GOOD_MS = 5_000;
@@ -114,6 +120,8 @@ export function badness(m: ExperienceMetrics): number {
 export function reasonPhrase(kind: ReasonKind | "", detail: string): string {
   const d = detail.trim().toUpperCase();
   switch (kind) {
+    case "mp4_interleave":
+      return mp4InterleaveRemuxLabel();
     case "audio_codec":
       return d ? t("the audio format ({format})", { format: d }) : t("the audio format");
     case "audio_limit":
@@ -136,8 +144,12 @@ export function reasonPhrase(kind: ReasonKind | "", detail: string): string {
       return d ? t("the file type ({format})", { format: d }) : t("the file type");
     case "hdr":
       return t("missing HDR or Dolby Vision support");
+    case "startup_recovery":
+      return t("a change to help playback start");
     case "client_setting":
       return t("the app's own quality settings");
+    case "server_delivery":
+      return t("the way Ether streams this video");
     case "other":
       return t("other reasons");
     default:
@@ -159,29 +171,111 @@ export function decisionLabel(decision: string): string {
   }
 }
 
+export function activityMediaSubtitle(media: TitleDetail | null): string {
+  if (!media) return "";
+  if (media.audiobookPart) {
+    const { author, book, number } = media.audiobookPart;
+    return [author, book, number && number > 0 ? t("Part {number}", { number }) : ""]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (media.musicTrack) {
+    const { artist, album, number } = media.musicTrack;
+    return [artist, album, number && number > 0 ? t("Track {number}", { number }) : ""]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (media.type === "episode" && media.showTitle && (media.episodeNumbering ?? !media.itemRef)) {
+    return `${media.showTitle} · ${t("S{season} E{episode}", {
+      season: media.season ?? 0,
+      episode: media.episode ?? 0,
+    })}`;
+  }
+  return media.year ? String(media.year) : "";
+}
+
 /**
  * The failed-start reason in plain words (raw Go error chains are summarised),
  * or "left before the picture appeared" when nothing was recorded.
  */
 export function failedReason(reason: string, outcome?: AttemptOutcome): string {
+  if (reason.startsWith("Ether could not prepare the video for copying")) {
+    return t("Ether could not prepare the video for copying");
+  }
+  if (reason === "Ether could not read the video file") {
+    return t("Ether could not read the video file");
+  }
   if (
     outcome?.code === "client_conversion_refused" ||
     reason === "The app asked to play without converting, and no version can play that way."
   ) {
     return t("The app asked to play without converting, and no version can play that way.");
   }
+  if (
+    outcome?.code === "local_root_offline" ||
+    reason === "The folder or drive holding this file is offline"
+  ) {
+    return t("The folder or drive holding this file is offline");
+  }
   switch (outcome?.code) {
+    case "plex_sign_in_rejected":
+      return t("This device's Plex sign-in wasn't accepted");
+    case "indexer_login_rejected":
+      return t("{indexer} rejected Ether's login — check its API key in Sources > Indexers", {
+        indexer: outcome.subject || t("An indexer"),
+      });
+    case "viewer_missing":
+      return t("Ether could not find the viewer for this request");
+    case "viewer_inactive":
+      return t("{viewer} is inactive", { viewer: outcome.subject || t("This viewer") });
+    case "remote_streaming_off":
+      return t("Remote streaming is off for {viewer}", {
+        viewer: outcome.subject || t("This viewer"),
+      });
+    case "playback_policy_unavailable":
+      return t("Ether could not read the playback rules for {viewer}", {
+        viewer: outcome.subject || t("This viewer"),
+      });
+    case "playback_policy_denied":
+      return t("The playback rules for {viewer} refused this request", {
+        viewer: outcome.subject || t("This viewer"),
+      });
+    case "client_id_missing":
+      return t("The device sent no client ID");
+    case "session_viewer_mismatch":
+      return t("Another viewer's session is using this ID");
+    case "session_client_mismatch":
+      return t("Another device's session is using this ID");
+    case "session_protocol_mismatch":
+      return t("Another app's session is using this ID");
+    case "session_id_invalid":
+      return t("The app sent an invalid session ID");
+    case "playback_request_invalid":
+      return t("The app sent an invalid playback request");
+    case "playback_plan_expired":
+      return t("The app waited too long to start playback");
+    case "playback_bitrate_changed":
+      return t("The stream would exceed the current quality limit");
+    case "plugin_source_open_failed":
+      return outcome.detail || reason;
+    case "playback_already_stopped":
+      return t("Playback had already stopped when the app asked for the stream");
     case "canceled":
       return t("The app stopped waiting");
+    case "picture_stalled_at_start":
+      return t("The picture never moved past the start");
     case "left_before_picture":
       return t("Left before the picture appeared");
     case "no_release":
-    case "no_matching_version":
+    case "no_matching_version": {
+      const differentTitle = differentTitleReason(outcome.detail || reason);
+      if (differentTitle) return differentTitle;
       if (outcome.candidates != null) {
         return `${t("No playable version found")}. ${t("Search results ({count})", { count: outcome.candidates })}`;
       }
       reason ||= outcome.detail || t("No playable version found");
       break;
+    }
     case "source_missing":
       return t("Part of the release is missing");
     case "timeout":

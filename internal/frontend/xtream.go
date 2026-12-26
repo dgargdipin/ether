@@ -117,23 +117,6 @@ func ExportTitlesOnly(ctx context.Context) bool {
 	return only
 }
 
-// ExportPolicy is what one viewer's export of one view depends on besides
-// catalogue content. Two exports with the same Stamp are built under the
-// same policy; any change to the viewer's restrictions, hidden titles,
-// catalogue rules or library changes it. TitleJudged reports a policy that
-// narrows the export by title facts (a rating cap, share filter, blocked
-// genres or keywords, section limits or the viewer's own catalogue rules):
-// a catalogue write can then change what the viewer may see.
-type ExportPolicy struct {
-	Stamp       string
-	TitleJudged bool
-}
-
-// LibraryExportPolicy reports ExportPolicy without reading the library.
-type LibraryExportPolicy interface {
-	ExportPolicy(context.Context, *Viewer, Device, string) (ExportPolicy, error)
-}
-
 // AppConnectionStatus reports durable login leases, including other nodes.
 type AppConnectionStatus interface {
 	AppConnections(context.Context, string) (int, error)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -70,7 +71,12 @@ func (s *Service) saveCompleted(ctx context.Context, conn, protocol, root string
 			return err
 		}
 	}
+	keys := make([]vault.Key, 0, len(vaultRefs))
 	for key := range vaultRefs {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
 		if err := vault.RetainArrStream(ctx, tx, key); err != nil {
 			return err
 		}

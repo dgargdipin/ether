@@ -107,7 +107,7 @@ export function AddonCatalogDrawer({
           </p>
           {choices.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-0 flex-1">
+              <div className="relative min-w-0 basis-full flex-1 sm:basis-0">
                 <Search
                   size={13}
                   aria-hidden
@@ -159,7 +159,7 @@ export function AddonCatalogDrawer({
                       <button
                         type="button"
                         onClick={() => pick(c)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-left text-sm hover:bg-surface-hover"
+                        className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-left text-sm hover:bg-surface-hover sm:flex-nowrap max-md:min-h-10"
                       >
                         <span className="truncate">{c.label}</span>
                         {c.requiredParams?.length ? (

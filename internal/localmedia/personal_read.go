@@ -26,6 +26,9 @@ type PersonalBrowse struct {
 	Pending                    map[core.RatingKey]bool
 	Query                      string
 	TitleFilters               []core.StringFilter
+	Visibility                 [2]string
+	VisibilityArgs             [2][]any
+	Resumable                  bool
 }
 
 func (s *Service) BrowsePersonal(ctx context.Context, libraryID core.LibraryID, q PersonalBrowse) (PersonalDirectoryPage, error) {
@@ -34,6 +37,10 @@ func (s *Service) BrowsePersonal(ctx context.Context, libraryID core.LibraryID, 
 		return page, nil
 	}
 	limit, offset := normalizePersonalPageBounds(q.Limit, q.Offset)
+	if q.Visibility[0] != "" && (q.Folders && q.Visibility[0] != "1=1" || q.Videos && q.Visibility[1] != "1=1" ||
+		q.Query != "" || len(q.TitleFilters) > 0 || q.Resumable || q.Watched != nil && q.Favorite != nil) {
+		return s.browseFilteredPersonal(ctx, libraryID, q, limit, offset)
+	}
 	if q.Secondary > 0 {
 		return s.browseSecondary(ctx, libraryID, q, limit, offset)
 	}
@@ -203,7 +210,8 @@ func appendPersonalRows(ctx context.Context, read store.Querier, libraryID core.
 		return len(folders), err
 	}
 	items, err := queryPersonalItems(ctx, read, `
-		SELECT p.file_id,f.root_id,p.library_id,p.parent_path,f.relpath,p.folder_chain,p.title,f.size,p.mtime,f.probe,COALESCE(pf.id,0),f.mtime,f.key_volume,f.key_index
+		SELECT p.file_id,f.root_id,p.library_id,p.parent_path,f.relpath,p.folder_chain,p.title,f.size,p.mtime,f.probe,COALESCE(pf.id,0),f.mtime,f.key_volume,f.key_index,
+		COALESCE(f.identity_mtime,f.mtime), COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
 		FROM (`+pick+`) page JOIN local_personal p ON p.file_id=page.entry_id
 		JOIN local_files f ON f.id=p.file_id
 		LEFT JOIN local_personal_folders pf ON pf.library_id=p.library_id AND pf.path=p.parent_path`+order, args...)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -30,7 +31,7 @@ func (a *App) attachCluster(ctx context.Context, databaseURL string) error {
 	}); err != nil {
 		return fmt.Errorf("cluster settings: %w", err)
 	}
-	if a.restoreApplied() {
+	if a.restoreApplied() && a.restored.Kind != "start_fresh" {
 		if cur := a.cfg.Get().LLM; !cur.OwnerConfigured && !cur.DefaultApplied && !cur.HasOwnerChatSettings() {
 			if err := a.cfg.Update(func(c *config.Config) error {
 				if !c.LLM.OwnerConfigured && !c.LLM.DefaultApplied && !c.LLM.HasOwnerChatSettings() {
@@ -58,7 +59,7 @@ func (a *App) sharedCerts() plextv.SharedCertStore {
 
 // runClusterSync follows certificate renewals made by other nodes.
 func (a *App) runClusterSync(ctx context.Context) {
-	if a.clustered() {
+	if a.clustered() && a.certs != nil {
 		a.certs.RunSharedSync(ctx, plextv.DefaultCertSyncInterval)
 	}
 }
@@ -68,8 +69,23 @@ func (a *App) connectClusterHooks() {
 		return
 	}
 	a.cfg.SetNotifier(a.cluster)
-	a.certs.SetEventBus(a.cluster)
-	a.certs.SetRenewalAllowed(a.cluster.IsLeader)
+	if a.certs != nil {
+		a.certs.SetEventBus(a.cluster)
+		a.certs.SetRenewalAllowed(a.cluster.IsLeader)
+	}
+	if pg, ok := a.cluster.(*cluster.Postgres); ok {
+		notify := func() {
+			pg.Beat()
+			a.wakePrivateReconcile()
+		}
+		if a.transcoder != nil {
+			a.transcoder.OnChange(notify)
+			a.transcoder.OnSlotChange(notify)
+		}
+		if a.deployment != nil && a.deployment.encoder != nil {
+			a.deployment.encoder.OnChange(notify)
+		}
+	}
 	// In-memory caches follow writes made by other nodes.
 	bus := a.clusterNode()
 	a.users.SetBus(bus)
@@ -82,6 +98,7 @@ func (a *App) connectClusterHooks() {
 	a.personalize.SetBus(bus)
 	a.collections.SetBus(bus)
 	a.episodeorder.SetBus(bus)
+	a.calendar.SetBus(bus)
 	// Debrid accounts: back-off, add claims, streaming leases and
 	// known-cached answers are shared (internal/debrid/cluster.go).
 	a.debrid.SetCluster(bus)
@@ -105,6 +122,7 @@ func (a *App) connectClusterHooks() {
 		a.personalize.SetBus(nil)
 		a.collections.SetBus(nil)
 		a.episodeorder.SetBus(nil)
+		a.calendar.SetBus(nil)
 	})
 }
 

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,7 @@ import (
 //	ETHER_SEARCH_GATE_REPORT=<file>  write the per-query report (JSON)
 //	ETHER_SEARCH_GATE_ONLY=<substr>  run only queries containing substr (debugging)
 //	ETHER_SEARCH_GATE_LATENCY=1      also time warm searches (p50/p95) and count rows read
+//	ETHER_SEARCH_GATE_SNAPSHOT=<file> use a prepared SQLite library for -race
 //	ETHER_SEARCH_GATE_BAR=15,500     library = pop >= 15 or votes >= 500 (the Most preset), rest in the tail; report only
 
 const searchGateDir = "testdata/searchgate"
@@ -202,10 +204,7 @@ func loadGateLibrary(t testing.TB) []core.Title {
 // gateTMDB answers searches from recordings and fails everything else, as
 // an unreachable provider would.
 type gateTMDB struct {
-	mu     sync.Mutex
-	pages  map[string]gateRecorded // path|query|page
-	served map[core.RatingKey]bool // keys returned since the last reset
-	calls  int
+	pages map[string]gateRecorded // path|query|page, immutable after loading
 }
 
 type gateRecorded struct {
@@ -216,7 +215,7 @@ type gateRecorded struct {
 var errGateOffline = errors.New("search gate: offline")
 
 func loadGateTMDB(t testing.TB) *gateTMDB {
-	g := &gateTMDB{pages: map[string]gateRecorded{}, served: map[core.RatingKey]bool{}}
+	g := &gateTMDB{pages: map[string]gateRecorded{}}
 	gateLines(t, "tmdb_search.jsonl.gz", func(b []byte) error {
 		var r struct {
 			Path  string `json:"path"`
@@ -233,10 +232,7 @@ func loadGateTMDB(t testing.TB) *gateTMDB {
 	return g
 }
 
-func gateSearch[T any](g *gateTMDB, path, q string, page int, key func(*T) core.RatingKey) (*tmdb.Paged[T], error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.calls++
+func gateSearch[T any](g *gateTMDB, path, q string, page int) (*tmdb.Paged[T], error) {
 	rec, ok := g.pages[path+"|"+q+"|"+strconv.Itoa(page)]
 	out := &tmdb.Paged[T]{Page: page, TotalPages: rec.TotalPages}
 	if !ok {
@@ -247,9 +243,6 @@ func gateSearch[T any](g *gateTMDB, path, q string, page int, key func(*T) core.
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, err
 		}
-		if k := key(&v); k != 0 {
-			g.served[k] = true
-		}
 		out.Results = append(out.Results, v)
 	}
 	out.TotalResults = len(out.Results)
@@ -257,34 +250,15 @@ func gateSearch[T any](g *gateTMDB, path, q string, page int, key func(*T) core.
 }
 
 func (g *gateTMDB) SearchMulti(_ context.Context, q string, page int) (*tmdb.Paged[tmdb.MultiResult], error) {
-	return gateSearch(g, "/search/multi", q, page, func(r *tmdb.MultiResult) core.RatingKey {
-		switch r.MediaType {
-		case "movie":
-			return core.MovieKey(r.ID)
-		case "tv":
-			return core.ShowKey(r.ID)
-		}
-		return 0
-	})
+	return gateSearch[tmdb.MultiResult](g, "/search/multi", q, page)
 }
 
 func (g *gateTMDB) SearchMovies(_ context.Context, q string, page int) (*tmdb.Paged[tmdb.Movie], error) {
-	return gateSearch(g, "/search/movie", q, page, func(r *tmdb.Movie) core.RatingKey { return core.MovieKey(r.ID) })
+	return gateSearch[tmdb.Movie](g, "/search/movie", q, page)
 }
 
 func (g *gateTMDB) SearchTV(_ context.Context, q string, page int) (*tmdb.Paged[tmdb.TVShow], error) {
-	return gateSearch(g, "/search/tv", q, page, func(r *tmdb.TVShow) core.RatingKey { return core.ShowKey(r.ID) })
-}
-
-func (g *gateTMDB) takeServed() []core.RatingKey {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	out := make([]core.RatingKey, 0, len(g.served))
-	for k := range g.served {
-		out = append(out, k)
-	}
-	clear(g.served)
-	return out
+	return gateSearch[tmdb.TVShow](g, "/search/tv", q, page)
 }
 
 func (*gateTMDB) MovieDetails(context.Context, int64) (*tmdb.MovieDetails, error) {
@@ -340,25 +314,84 @@ func (*gateTMDB) FindByExternalID(context.Context, string, string) (*tmdb.FindRe
 }
 func (*gateTMDB) Genres(context.Context, string) ([]tmdb.Genre, error) { return nil, errGateOffline }
 
-// searchGate is a catalogue holding the gate's library.
-type searchGate struct {
-	c       *Catalog
+// The gate builds its database and immutable search indexes lazily. The
+// package owns them so even repeated runs (-count) only build them once.
+var gateFixture struct {
+	once    sync.Once
+	db      *sql.DB
 	fake    *gateTMDB
 	library map[core.RatingKey]core.Title
-	tail    int // tail titles indexed (0 before the tail exists)
+	index   *titleIndex
+	tail    *tailIndex
+	tempDir string
+}
+
+func TestMain(m *testing.M) {
+	m.Run()
+	if gateFixture.db != nil {
+		_ = gateFixture.db.Close()
+	}
+	if gateFixture.tempDir != "" {
+		_ = os.RemoveAll(gateFixture.tempDir)
+	}
+}
+
+type searchGate struct {
+	c       *Catalog
+	library map[core.RatingKey]core.Title
+	tail    int // tail titles indexed (0 when disabled or unavailable)
+
+	idleTime, resetTime time.Duration
 }
 
 func newSearchGate(t testing.TB) *searchGate {
 	t.Helper()
-	ctx := context.Background()
-	fake := loadGateTMDB(t)
-	c, err := New(store.OpenTest(t), fake, config.Catalog{}, nil)
+	gateFixture.once.Do(func() { buildSearchGateFixture(t) })
+	if gateFixture.index == nil {
+		t.Fatal("search gate: fixture setup failed")
+	}
+	c, err := New(gateFixture.db, gateFixture.fake, config.Catalog{}, nil, WithNow(func() time.Time { return searchGateNow }))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.setNow(func() time.Time { return searchGateNow })
+	t.Cleanup(c.Close)
+	c.searchIx.ix.Store(gateFixture.index)
+	c.searchIx.gen, c.searchIx.at = c.writeGen.Load(), searchGateNow
+	g := &searchGate{c: c, library: gateFixture.library}
+	if tail := gateFixture.tail; tail != nil {
+		// The package fixture already built the short heads. Each catalogue
+		// takes its own handle to the shared, immutable in-memory index.
+		c.setTailIndex(tail)
+		g.tail = tail.len()
+	}
+	return g
+}
+
+func buildSearchGateFixture(t testing.TB) {
+	t.Helper()
+	ctx := context.Background()
+	start := time.Now()
+	bar := os.Getenv("ETHER_SEARCH_GATE_BAR")
+	snapshot := os.Getenv("ETHER_SEARCH_GATE_SNAPSHOT")
+	useSnapshot := raceEnabled && snapshot != "" && bar == "" && os.Getenv(store.TestPostgresEnv) == ""
+	var db *sql.DB
+	if useSnapshot {
+		db = openGateSnapshot(t, snapshot)
+		t.Logf("search gate: copied and opened prepared library database in %s", time.Since(start))
+	} else {
+		var err error
+		db, err = store.OpenMemory(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("search gate: opened empty fixture database in %s", time.Since(start))
+	}
+	gateFixture.db = db
+
+	start = time.Now()
+	fake := loadGateTMDB(t)
 	lib := loadGateLibrary(t)
-	if bar := os.Getenv("ETHER_SEARCH_GATE_BAR"); bar != "" {
+	if bar != "" {
 		// A smaller library (for example "15,500", the Most preset): the
 		// rest of the Some library moves to the tail. Not baseline-checked.
 		pop, votes, _ := strings.Cut(bar, ",")
@@ -366,77 +399,106 @@ func newSearchGate(t testing.TB) *searchGate {
 		v, _ := strconv.Atoi(votes)
 		lib = slices.DeleteFunc(lib, func(ti core.Title) bool { return ti.Popularity < p && ti.VoteCount < v })
 	}
-	g := &searchGate{c: c, fake: fake, library: make(map[core.RatingKey]core.Title, len(lib))}
+	library := make(map[core.RatingKey]core.Title, len(lib))
 	for _, ti := range lib {
-		g.library[ti.Key] = ti
+		library[ti.Key] = ti
 	}
-	for chunk := range store.Chunks(lib, 1000) {
-		if err := c.upsertMany(ctx, chunk, upsertOpts{browsable: true}); err != nil {
-			t.Fatal(err)
-		}
+	t.Logf("search gate: loaded recordings and library rows in %s", time.Since(start))
+
+	c, err := New(db, nil, config.Catalog{}, nil, WithNow(func() time.Time { return searchGateNow }))
+	if err != nil {
+		t.Fatal(err)
 	}
-	c.searchIx.fresh = nil
-	c.searchIx.latest = nil
+	defer c.Close()
+	if !useSnapshot {
+		start = time.Now()
+		seedGateLibrary(t, c, lib)
+		t.Logf("search gate: seeded %d library rows in %s", len(lib), time.Since(start))
+	}
+
+	start = time.Now()
 	ix, err := c.loadTitleIndex(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.searchIx.ix.Store(ix)
-	c.searchIx.gen, c.searchIx.at = c.writeGen.Load(), searchGateNow
-	g.tail = attachGateTail(t, g)
-	return g
+	t.Logf("search gate: built library index in %s", time.Since(start))
+
+	start = time.Now()
+	tail := loadGateTail(t, library, fake)
+	if tail != nil {
+		tail.ix.buildShortHeads()
+		t.Logf("search gate: built %d-title tail index in %s", tail.len(), time.Since(start))
+	}
+	gateFixture.fake = fake
+	gateFixture.library = library
+	gateFixture.tail = tail
+	gateFixture.index = ix
 }
 
-// reset returns the catalogue to the library alone, so every query is
-// answered as a first search: today's search stores TMDB's hits (and they
-// would answer the next query); the gate measures each query on its own.
+func seedGateLibrary(t testing.TB, c *Catalog, lib []core.Title) {
+	t.Helper()
+	for chunk := range store.Chunks(lib, 1000) {
+		if err := c.upsertMany(context.Background(), chunk, upsertOpts{browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Reset only the transient summaries and title writes from this query. The
+// immutable library and tail indexes and the per-query remote result cache
+// are reused. Drain detached work before inspecting what the query changed.
 func (g *searchGate) reset(t testing.TB) {
 	t.Helper()
 	c := g.c
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		c.hydrateMu.Lock()
-		n := len(c.hydrating)
-		c.hydrateMu.Unlock()
-		if n == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("search gate: refreshes still running after 30s")
-		}
-		time.Sleep(time.Millisecond)
+	start := time.Now()
+	if idle := c.BackgroundIdle(); idle != nil {
+		<-idle
 	}
+	g.idleTime += time.Since(start)
+	start = time.Now()
+	c.listSummaryMu.Lock()
+	if len(c.listSummaries) > 0 {
+		c.listSummaries = nil
+	}
+	c.listSummaryMu.Unlock()
+
+	c.searchIx.freshMu.Lock()
+	changed := c.searchIx.latest
+	if len(changed) == 0 {
+		c.searchIx.freshMu.Unlock()
+		g.resetTime += time.Since(start)
+		return
+	}
+	c.searchIx.fresh = nil
+	c.searchIx.latest = nil
+	c.searchIx.freshMu.Unlock()
+
+	// Recent-write keys come from publication after a commit. Reads and the
+	// recorded search responses do not add keys to this overlay.
 	ctx := context.Background()
 	var extra []any
-	for _, k := range g.fake.takeServed() {
-		if lt, ok := g.library[k]; ok {
-			if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET popularity=?, vote_count=?, rating=? WHERE key=?`, lt.Popularity, lt.VoteCount, lt.Rating, int64(k)); err != nil {
+	for rawKey := range changed {
+		if lt, ok := g.library[core.RatingKey(rawKey)]; ok {
+			if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET popularity=?, vote_count=?, rating=?
+				WHERE key=? AND (popularity<>? OR vote_count<>? OR rating<>?)`,
+				lt.Popularity, lt.VoteCount, lt.Rating, rawKey, lt.Popularity, lt.VoteCount, lt.Rating); err != nil {
 				t.Fatal(err)
 			}
 			continue
 		}
-		extra = append(extra, int64(k))
+		extra = append(extra, rawKey)
 	}
 	for chunk := range store.Chunks(extra, 200) {
 		if _, err := c.db.ExecContext(ctx, `DELETE FROM catalog_titles WHERE key IN (`+placeholders(len(chunk))+`)`, chunk...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	c.listSummaryMu.Lock()
-	c.listSummaries = nil
-	c.listSummaryMu.Unlock()
 	c.cacheMu.Lock()
-	c.titleCache = map[core.RatingKey]cachedStoredTitle{}
+	for key := range changed {
+		delete(c.titleCache, core.RatingKey(key))
+	}
 	c.cacheMu.Unlock()
-	c.personMu.Lock()
-	c.listMirrored = map[string]time.Time{}
-	c.personMu.Unlock()
-	c.listMu.Lock()
-	c.listCache = map[string]listEntry{}
-	c.listMu.Unlock()
-	c.searchIx.freshMu.Lock()
-	c.searchIx.fresh = nil
-	c.searchIx.latest = nil
-	c.searchIx.freshMu.Unlock()
+	g.resetTime += time.Since(start)
 }
 
 func (q gateQuery) types() []core.MediaType {
@@ -574,13 +636,72 @@ func loadGateRegressions(t testing.TB) map[string]string {
 	return out
 }
 
+// The race shard uses the same library, tail and TMDB recordings as the full
+// gate. Keep cases for each query class and media filter, including cases
+// that drive different paths within a class (such as a year fallback versus
+// a literal title ending in a year).
+func searchGateRaceCorpus(t *testing.T, corpus []gateQuery) []gateQuery {
+	t.Helper()
+	groups := []struct {
+		class string
+		ids   []string
+	}{
+		// Short literals, standalone numbers and crowded keyword results.
+		{"common", []string{"it", "x", "9", "1917", "home", "office", "money heist"}},
+		// Exact titles, article stripping, punctuation and release filtering.
+		{"famous", []string{"the godfather", "godfather", "breaking bad", "spider-man", "spiderman", "project hail mary"}},
+		// Accent folding, alternate names, unspaced scripts and a repeated
+		// query ("money heist") that can use the remote result cache.
+		{"foreign", []string{"amelie", "amélie", "le fabuleux destin d'amélie poulain", "千と千尋の神隠し", "霸王别姬", "기생충", "москва слезам не верит", "money heist"}},
+		{"kids", []string{"bluey", "finding nemo", "nemo"}},
+		// Token prefixes and non-leading matches.
+		{"partial", []string{"blade run", "the shawsh", "game of", "return of the king", "endgame", "no way home"}},
+		{"people", []string{"elvis", "napoleon", "ray"}},
+		// Same-name remakes and alternate acceptable winners.
+		{"remake", []string{"the lion king [m]", "suspiria"}},
+		{"sequel", []string{"alien 1979", "dune 1984", "blade runner 2049", "toy story 3", "frozen 2", "frozen ii"}},
+		// Mixed media, movie-only and show-only searches.
+		{"showmovie", []string{"fargo", "fargo [m]", "fargo [tv]", "hannibal [m]", "hannibal [tv]"}},
+		// Tail-only titles and tail results with competing TMDB summaries.
+		{"tail", []string{"...and then it happened", "beat mx", "chom và sa", "gangster project", "lady dynamite"}},
+		// Transpositions, deletions and substitutions, with both empty and
+		// populated TMDB responses.
+		{"typo", []string{"godfahter", "interstellr", "forrest gum", "the dark night", "the guilded age"}},
+	}
+	var sample []gateQuery
+	for _, group := range groups {
+		for _, id := range group.ids {
+			i := slices.IndexFunc(corpus, func(q gateQuery) bool {
+				return q.Class == group.class && q.id() == id
+			})
+			if i == -1 {
+				t.Fatalf("search gate: race query %q missing from class %q", id, group.class)
+			}
+			sample = append(sample, corpus[i])
+		}
+	}
+	return sample
+}
+
 func TestSearchQualityGate(t *testing.T) {
 	if testing.Short() {
 		t.Skip("search quality gate builds a 38k-title library")
 	}
 	corpus := loadGateCorpus(t)
+	// Windows and macOS CI run the full quality gate without -race. Keep
+	// explicit gate modes on the full selection path so reports and baseline
+	// writes use the same input whether or not the detector is enabled.
+	raceSample := raceEnabled && os.Getenv("ETHER_SEARCH_GATE_ONLY") == "" &&
+		os.Getenv("ETHER_SEARCH_GATE_EXPORT") == "" && os.Getenv("ETHER_SEARCH_GATE_NOTAIL") == "" &&
+		os.Getenv("ETHER_SEARCH_GATE_REPORT") == "" && os.Getenv("ETHER_SEARCH_GATE_WRITE") == "" &&
+		os.Getenv("ETHER_SEARCH_GATE_LATENCY") == "" && os.Getenv("ETHER_SEARCH_GATE_BAR") == ""
+	if raceSample {
+		corpus = searchGateRaceCorpus(t, corpus)
+		t.Logf("search gate: running %d representative queries under the race detector", len(corpus))
+	}
 	g := newSearchGate(t)
 	only := os.Getenv("ETHER_SEARCH_GATE_ONLY")
+	started := time.Now()
 	var results []gateResult
 	for _, q := range corpus {
 		if only != "" && !strings.Contains(q.id(), only) {
@@ -588,6 +709,7 @@ func TestSearchQualityGate(t *testing.T) {
 		}
 		results = append(results, g.run(t, q))
 	}
+	t.Logf("search gate: queries took %s including %s waiting for background work and %s resetting", time.Since(started), g.idleTime, g.resetTime)
 	classes := summarize(results)
 	names := make([]string, 0, len(classes))
 	for cl := range classes {
@@ -615,7 +737,7 @@ func TestSearchQualityGate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if only != "" || os.Getenv("ETHER_SEARCH_GATE_BAR") != "" {
+	if raceSample || only != "" || os.Getenv("ETHER_SEARCH_GATE_BAR") != "" {
 		return
 	}
 	ranks := map[string]int{}

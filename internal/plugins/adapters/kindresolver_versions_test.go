@@ -23,6 +23,23 @@ import (
 	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
+type kindVideoFixtureDebrid struct {
+	*kindFailoverDebrid
+	higher      string
+	higherFails atomic.Bool
+	higherOpens atomic.Int32
+}
+
+func (d *kindVideoFixtureDebrid) Acquire(ctx context.Context, rel core.Release) ([]byte, error) {
+	if rel.InfoHash == d.higher {
+		d.higherOpens.Add(1)
+		if d.higherFails.Load() {
+			return nil, context.DeadlineExceeded
+		}
+	}
+	return d.kindFailoverDebrid.Acquire(ctx, rel)
+}
+
 func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 	h := newKindTestHarness(t, 0, nil)
 	ctx := context.Background()
@@ -38,6 +55,7 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 	const (
 		hash4K    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		hash1080p = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		hashAlt   = "cccccccccccccccccccccccccccccccccccccccc"
 		nzb720p   = "https://media.example/releases/concert-720p.nzb"
 	)
 	bytes4K := []byte("4K-REMUX-PAYLOAD")
@@ -47,12 +65,13 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 	idx := &kindFailoverIndexer{
 		nzbPayloads: map[string][]byte{nzb720p: bytes720p},
 	}
-	deb := &kindFailoverDebrid{
+	deb := &kindVideoFixtureDebrid{higher: hash4K, kindFailoverDebrid: &kindFailoverDebrid{
 		payloads: map[string][]byte{
 			hash4K:    bytes4K,
 			hash1080p: bytes1080p,
+			hashAlt:   []byte("REPLACEMENT-PAYLOAD"),
 		},
-	}
+	}}
 	resSvc := resolver.New(idx, nil, nil, config.Defaults(""), resolver.Options{})
 
 	newResolver := func() *adapters.KindResolver {
@@ -79,6 +98,18 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 			return plugins.Response{Status: http.StatusOK, Body: json.RawMessage(`{"status":"ok"}`)}, nil
 		case "/ether/v1/kinds/recordings/resolve":
 			resolveCalls.Add(1)
+			var request core.KindResolveRequest
+			if err := json.Unmarshal(req.Body, &request); err != nil {
+				return plugins.Response{}, err
+			}
+			if request.Client["exclude"] != nil {
+				resp := core.KindResolveResponse{Sources: []core.PlayableSource{{
+					ID: "replacement", Pattern: "release", MIME: "video/x-matroska",
+					Release: &core.ReleaseHint{InfoHash: hashAlt},
+				}}}
+				raw, _ := json.Marshal(resp)
+				return plugins.Response{Status: http.StatusOK, Body: raw}, nil
+			}
 			resp := core.KindResolveResponse{
 				TTLSec: 600,
 				Sources: []core.PlayableSource{
@@ -226,7 +257,21 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 	if err != nil || len(versions2) != 4 {
 		t.Fatalf("persisted KindVersions = (%d, %v), want 4", len(versions2), err)
 	}
-	kmAuto, err := krFresh.OpenKindExcluding(ctx, viewer1, key, nil, nil)
+	saveLowerWinner := func() {
+		t.Helper()
+		if err := h.items.SavePartResolution(ctx, recItem.Ref, nil, core.PlayableSource{
+			ID: "src-1080p", Label: "1080p WEB-DL", Pattern: "release", MIME: "video/x-matroska",
+			Release: &core.ReleaseHint{InfoHash: hash1080p},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveLowerWinner()
+	prepared, err := krFresh.AwaitKindSource(ctx, viewer1, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kmAuto, err := krFresh.OpenKindExcluding(prepared, viewer1, key, nil, nil)
 	if err != nil {
 		t.Fatalf("OpenKindExcluding(Auto): %v", err)
 	}
@@ -237,8 +282,46 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 		t.Fatalf("Auto opened %q (%s), want 4K", string(autoBuf), kmAuto.Release.ID)
 	}
 
+	// A lead that times out yields to the lower copy. The next press reuses
+	// that fallback without trying the timed-out release again.
+	saveLowerWinner()
+	deb.higherFails.Store(true)
+	fallback, err := krFresh.OpenKind(ctx, viewer1, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fallback.Close()
+	if fallback.Release.ID != "kind:"+hash1080p {
+		t.Fatalf("timed-out lead fallback = %q", fallback.Release.ID)
+	}
+	attempts := deb.higherOpens.Load()
+	deb.higherFails.Store(false)
+	repeated, err := krFresh.OpenKind(ctx, viewer1, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = repeated.Close()
+	if repeated.Release.ID != fallback.Release.ID || deb.higherOpens.Load() != attempts {
+		t.Fatalf("repeat used %q and tried the stalled lead again", repeated.Release.ID)
+	}
+	stalledMenu, err := krFresh.KindVersions(ctx, viewer1, key, nil, false)
+	if err != nil || len(stalledMenu) != 4 || stalledMenu[1].ID != "kind:"+hash4K {
+		t.Fatalf("version menu while higher copy pauses Auto retries = %+v, err=%v", stalledMenu, err)
+	}
+	nowMu.Lock()
+	curNow = curNow.Add(time.Minute)
+	nowMu.Unlock()
+	recovered, err := krFresh.OpenKind(ctx, viewer1, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = recovered.Close()
+	if recovered.Release.ID != "kind:"+hash4K || deb.higherOpens.Load() != attempts+1 {
+		t.Fatalf("retry after the pause opened %q; lead opens = %d", recovered.Release.ID, deb.higherOpens.Load())
+	}
+
 	// OpenKindSource opens ONLY the picked 720p release and does NOT clobber Auto winner.
-	prepared, err := krFresh.AwaitKindSource(ctx, viewer1, key, nil)
+	prepared, err = krFresh.AwaitKindSource(ctx, viewer1, key, nil)
 	if err != nil {
 		t.Fatalf("await explicit source: %v", err)
 	}
@@ -308,6 +391,68 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 	v1Cleared, err := krFresh.KindVersions(ctx, viewer1, key, nil, true)
 	if err != nil || len(v1Cleared) != 4 || v1Cleared[0].Remembered || v1Cleared[0].Release.ID != "kind:"+hash4K {
 		t.Fatalf("viewer1 KindVersions after clear = %+v, err=%v", v1Cleared, err)
+	}
+
+	// A scoped re-resolve can return only a replacement. It must leave the
+	// original 4K and other known offers visible to the next viewer.
+	replacement, err := krFresh.OpenKindExcluding(ctx, viewer1, key, nil, []string{
+		"kind:" + hash4K, "kind:" + hash1080p, "kind:" + nzb720p,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = replacement.Close()
+	if replacement.Release.ID != "kind:"+hashAlt || resolveCalls.Load() != 2 {
+		t.Fatalf("replacement = %q, resolve calls = %d", replacement.Release.ID, resolveCalls.Load())
+	}
+	for _, reader := range []*adapters.KindResolver{krFresh, newResolver()} {
+		menu, err := reader.KindVersions(core.WithLocalResponse(ctx), viewer2, key, nil, false)
+		if err != nil || len(menu) != 5 || menu[1].ID != "kind:"+hash4K ||
+			menu[2].ID != "kind:"+hash1080p || menu[4].ID != "kind:"+hashAlt {
+			t.Fatalf("versions after replacement = %+v, err=%v", menu, err)
+		}
+		picked, err := reader.OpenKindSource(ctx, viewer2, key, menu[1].ID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = picked.Close()
+		if picked.Release.ID != "kind:"+hash4K {
+			t.Fatalf("explicit source = %q, want 4K", picked.Release.ID)
+		}
+		alt, err := reader.OpenKindSource(ctx, viewer2, key, menu[4].ID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = alt.Close()
+		if alt.Release.ID != "kind:"+hashAlt || resolveCalls.Load() != 2 {
+			t.Fatalf("replacement pick = %q, resolve calls = %d", alt.Release.ID, resolveCalls.Load())
+		}
+	}
+
+	// The playback verdict expires before the candidate list. Reading the
+	// list with that verdict active must not remove its row from memory.
+	picked := versions[3]
+	if err := resSvc.RecordViewerChoice(ctx, viewer1.ID, title, picked.ID, picked.Release, nil); err != nil {
+		t.Fatal(err)
+	}
+	failureAt := nowFn().Add(-resolver.UsenetVerdictNegativeTTL + time.Minute)
+	resSvc.UsenetVerdicts().RecordPlaybackFailure(failureAt, nzb720p, "", "", "playback_article_missing", true)
+	afterRestart := newResolver()
+	for _, reader := range []*adapters.KindResolver{krFresh, afterRestart} {
+		menu, err := reader.KindVersions(ctx, viewer1, key, nil, false)
+		if err != nil || len(menu) != 5 || menu[0].Remembered ||
+			menu[0].Release.ID != "kind:"+hash4K || menu[3].ID != picked.ID ||
+			menu[3].Availability != core.VersionUnavailable || menu[3].AvailabilityNote != "Not available right now" {
+			t.Fatalf("menu during playback verdict = %+v, err=%v", menu, err)
+		}
+	}
+	nowMu.Lock()
+	curNow = curNow.Add(2 * time.Minute)
+	nowMu.Unlock()
+	menu, err := afterRestart.KindVersions(ctx, viewer1, key, nil, false)
+	if err != nil || len(menu) != 5 || !menu[0].Remembered || menu[0].Release.ID != picked.ID ||
+		menu[3].Availability == core.VersionUnavailable || resolveCalls.Load() != 2 {
+		t.Fatalf("menu after verdict expired = %+v, resolve calls=%d, err=%v", menu, resolveCalls.Load(), err)
 	}
 }
 

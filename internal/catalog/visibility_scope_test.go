@@ -72,7 +72,7 @@ func TestVisibilityScopeDiscoveryOnlyKeepsSearchAndLookup(t *testing.T) {
 		if got := c.FilterVisibility(ctx, []core.Title{foreign, local}); has(got, foreign.Key) || !has(got, local.Key) {
 			t.Fatalf("scope %q: recommendations kept %+v", tc.scope, got)
 		}
-		if c.Visible(&foreign) {
+		if c.Visible(context.Background(), &foreign) {
 			t.Fatalf("scope %q: discovery Visible shows the foreign title", tc.scope)
 		}
 		// Even a search context cannot widen library browsing.
@@ -92,7 +92,7 @@ func TestVisibilityScopeDiscoveryOnlyKeepsSearchAndLookup(t *testing.T) {
 		if f := c.FilterVisibility(search, []core.Title{foreign}); has(f, foreign.Key) != tc.searchable {
 			t.Fatalf("scope %q: search filter kept %+v", tc.scope, f)
 		}
-		if c.SearchVisible(&foreign) != tc.searchable {
+		if c.SearchVisibleInScope(context.Background(), &foreign) != tc.searchable {
 			t.Fatalf("scope %q: SearchVisible = %v", tc.scope, !tc.searchable)
 		}
 		// Without the search mark, a search is discovery and hides it.

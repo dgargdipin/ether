@@ -27,6 +27,17 @@ func VersionAudioLabel(info ReleaseInfo) string {
 	return strings.Join(parts, " ")
 }
 
+// VersionPayloadSize returns the measured payload size when probe facts exist.
+func VersionPayloadSize(releaseSize int64, media MediaInfo) int64 {
+	if media.FileSize > 0 {
+		return media.FileSize
+	}
+	if !media.Estimated && media.Size > 0 {
+		return media.Size
+	}
+	return releaseSize
+}
+
 func VersionSizeLabel(size int64) string {
 	if size <= 0 {
 		return ""

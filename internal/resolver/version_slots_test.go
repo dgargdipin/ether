@@ -12,8 +12,72 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestPickedOpenAlternativeUsesAnotherCopyAtAutoResolution(t *testing.T) {
+	releases := []core.Release{
+		rel("extended-remux", "The.Signal.1999.Extended.BluRay.2160p.Remux.DV.HDR10+.HEVC.DTS-HD.MA.7.1-ALPHA", 49900),
+		rel("extended-web", "The.Signal.1999.Extended.Cut.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-BETA", 28700),
+		rel("extended-hdr", "The.Signal.1999.Extended.2160p.UHD.BluRay.DTS-HD.HR.7.1.HDR.x265-GAMMA", 27400),
+		rel("theatrical-dv", "The.Signal.1999.2160p.WEB-DL.DDP5.1.DV.HDR.H.265-DELTA", 16200),
+		rel("theatrical-sdr", "The.Signal.1999.2160p.WEB-DL.DDP.5.1.H.265-EPSILON", 15900),
+		rel("extended-encode", "The.Signal.1999.Extended.2160p.UHD.BDRip.HEVC.10bit.HDR.DTS-HR.7.1-ZETA", 28900),
+		rel("extended-hd", "The.Signal.1999.Extended.1080p.BluRay.x265-ETA", 7500),
+	}
+	for _, unhealthy := range []string{"", "extended-web", "theatrical-sdr", "extended-hdr"} {
+		t.Run("unhealthy="+unhealthy, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.Resolver.SameQualityAlternatives = 1
+			health := fakeHealth{}
+			if unhealthy != "" {
+				health.unhealthy = map[string]bool{unhealthy: true}
+			}
+			svc := New(&fakeIndexer{releases: releases}, health, nil, cfg, Options{})
+			defer svc.Close()
+			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+			auto, err := svc.Resolve(t.Context(), req)
+			if err != nil || auto == nil || auto.Release.Info.ResolutionTier() != 2160 {
+				t.Fatalf("Auto = %+v, %v; want a playable 2160p copy", auto, err)
+			}
+			req.Prefer, req.PreferredOnly = (versionSlot{Kind: "alternative"}).id(), true
+			for attempt := 1; attempt <= 2; attempt++ {
+				picked, err := svc.Resolve(t.Context(), req)
+				if err != nil || picked == nil || !picked.MatchesVersion(req.Prefer) || picked.Release.Info.ResolutionTier() != 2160 ||
+					sameReleaseFile(picked.Release, auto.Release) || picked.Release.ID == unhealthy {
+					t.Fatalf("attempt %d: picked %+v, %v; want a different healthy 2160p copy than Auto (%s)", attempt, picked, err, auto.Release.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestPickedOpenAlternativeDoesNotStepDownAndRecordsUnavailableReason(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.SameQualityAlternatives = 1
+	releases := []core.Release{
+		rel("uhd", "The.Signal.1999.2160p.BluRay.Remux.DV.HEVC-ALPHA", 42000),
+		rel("hd", "The.Signal.1999.1080p.BluRay.x264-BETA", 8500),
+	}
+	svc := New(&fakeIndexer{releases: releases}, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+	auto, err := svc.Resolve(t.Context(), req)
+	if err != nil || auto == nil || auto.Release.ID != "uhd" {
+		t.Fatalf("Auto = %+v, %v; want uhd", auto, err)
+	}
+	req.Prefer, req.PreferredOnly = (versionSlot{Kind: "alternative"}).id(), true
+	picked, err := svc.Resolve(t.Context(), req)
+	if picked != nil || !errors.Is(err, core.ErrNotAvailable) || !strings.Contains(err.Error(), "picked version unavailable") {
+		t.Fatalf("picked = %+v, %v; want a picked-version availability error", picked, err)
+	}
+	rows, _, historyErr := svc.History(t.Context(), HistoryFilter{Limit: 10})
+	if historyErr != nil || !slices.ContainsFunc(rows, func(row HistoryRecord) bool { return row.Error == err.Error() }) {
+		t.Fatalf("History = %+v, %v; want the picked-version reason", rows, historyErr)
+	}
+}
 
 // Verify configured slots before discovery, the filled menu after discovery,
 // and admission of an explicit choice including its unavailable-source fallback.
@@ -209,6 +273,36 @@ func TestVersionSlotSourceAgreement(t *testing.T) {
 	}
 }
 
+func TestRecentAutoPreviewDoesNotReplacePlayedRelease(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	ctx := context.Background()
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+	dec := decideProfile(svc.qualityCfg(), req.Client, nil, titleTarget(req.Title, svc.membershipFor(ctx, req.Title)))
+	older := withParsed(rel("older", "The.Signal.1999.1080p.WEB-DL.H.264.DDP5.1-GRP", 8000))
+	playing := withParsed(rel("playing", "The.Signal.1999.2160p.WEB-DL.HEVC.DDP5.1-GRP", 20000))
+	svc.RecordDeliveredAuto(ctx, req, &core.Resolution{Release: older})
+	versions := []core.ReleaseVariant{{Auto: true, ID: core.KindAutoVersionID, Label: autoLabel(playing), Release: playing}}
+	ranked := []candidate{{rel: playing}, {rel: older}}
+	rankedReq := req
+	rankedReq.Client = dec.caps
+
+	if got := svc.presentResolvedAuto(ctx, req, versions); got[0].Release.ID != older.ID {
+		t.Fatalf("detail Auto = %s, want recent pick %s", got[0].Release.ID, older.ID)
+	}
+	if got := svc.selectedSlotAuto(t.Context(), rankedReq, dec.profile, ranked); got.ID != older.ID {
+		t.Fatalf("detail Auto candidate = %s, want recent pick %s", got.ID, older.ID)
+	}
+
+	req.PlayedRelease, rankedReq.PlayedRelease = playing.ID, playing.ID
+	if got := svc.presentResolvedAuto(ctx, req, versions); got[0].Release.ID != playing.ID || got[0].Label != autoLabel(playing) {
+		t.Fatalf("played Auto = %s (%q), want %s (%q)", got[0].Release.ID, got[0].Label, playing.ID, autoLabel(playing))
+	}
+	if got := svc.selectedSlotAuto(t.Context(), rankedReq, dec.profile, ranked); got.ID != "" {
+		t.Fatalf("recent Auto candidate %s overrides the played-source slot rules", got.ID)
+	}
+}
+
 func TestColdVersionSlotsPlaceholderHasNoPresumedAudioLanguage(t *testing.T) {
 	cfg := testCfg()
 	svc := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
@@ -336,6 +430,79 @@ func TestVersionSlotsExplicitNonAutoPlayStaysInOwnSlot(t *testing.T) {
 	}
 }
 
+type detailReadIndexer struct {
+	*fakeIndexer
+	block func(context.Context)
+}
+
+func (i *detailReadIndexer) NativeLocalFileReleases(ctx context.Context, _ core.SearchRequest) []core.Release {
+	i.block(ctx)
+	return nil
+}
+
+func TestDetailVariantRefreshSignalsCompletion(t *testing.T) {
+	for _, protocol := range []core.Protocol{"vela", "plex"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			block := func(ctx context.Context) {
+				if core.LocalResponse(ctx) {
+					return
+				}
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			indexer := &detailReadIndexer{fakeIndexer: &fakeIndexer{}, block: block}
+			opts := Options{}
+			if protocol == "plex" {
+				indexer.block = func(context.Context) {}
+				opts.SavedVersionCandidates = func(ctx context.Context, _ *core.Title) []core.Release {
+					block(ctx)
+					return nil
+				}
+			}
+			svc := New(indexer, fakeHealth{}, nil, testCfg(), opts)
+			defer svc.Close()
+			var work lifecycle.Activity
+			ctx, cancel := context.WithTimeout(perftrace.WithBackgroundWork(core.WithLocalResponse(t.Context()), &work), 5*time.Second)
+			defer cancel()
+			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+			req.Client.Protocol = protocol
+			if _, err := svc.VersionSlots(ctx, req, core.MaxVariants, true); err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("version refresh did not reach the background read")
+			}
+			idle := work.Idle()
+			if idle == nil {
+				t.Fatal("blocked version refresh reported idle")
+			}
+			close(release)
+			select {
+			case <-idle:
+			case <-time.After(6 * time.Second):
+				t.Fatal("version refresh did not drain")
+			}
+			svc.bgMu.Lock()
+			active := svc.detailVariantWorkers
+			svc.bgMu.Unlock()
+			if active != 0 {
+				t.Fatalf("completion signaled with %d active workers", active)
+			}
+		})
+	}
+}
+
 func TestColdDetailSlotsReadProbeFromCachedSearch(t *testing.T) {
 	ctx := context.Background()
 	svc := New(&fakeIndexer{releases: variantReleases()}, fakeHealth{}, nil, testCfg(), Options{})
@@ -434,7 +601,7 @@ func TestSearchRefreshInvalidatesOnlyMatchingDetailSlots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := svc.detailVariantRead(otherReq, core.MaxVariants, otherKey, svc.detailSearchExpiry(otherReq))
+	got, _, err := svc.detailVariantRead(context.Background(), otherReq, core.MaxVariants, otherKey, svc.detailSearchExpiry(context.Background(), otherReq))
 	if err != nil || len(got) != 1 || got[0].Release.ID != versions[0].Release.ID {
 		t.Fatalf("refresh evicted an unrelated detail snapshot: %+v, %v", got, err)
 	}
@@ -526,8 +693,16 @@ func TestPickedTierSlotFailsOverWithinTierAndStepsDownNeverUp(t *testing.T) {
 					t.Fatalf("explicit 4K = %+v, %v; want uhd1", higher, err)
 				}
 				req.Prefer = versionSlot{Kind: "tier", Height: 1080, Source: "remux"}.id()
-				if wrong, err := svc.Resolve(ctx, req); wrong != nil || !errors.Is(err, core.ErrNotAvailable) {
-					t.Fatalf("unavailable Remux = %+v, %v; want ErrNotAvailable", wrong, err)
+				// A Plex row names its file (the menu's Remux, bound from the
+				// cached search as an issued list binds it), so a failed pick
+				// reports that version as unavailable; elsewhere the slot
+				// finds no copy.
+				want := core.ErrNotAvailable
+				if protocol == "plex" {
+					want = core.ErrVersionUnavailable
+				}
+				if wrong, err := svc.Resolve(ctx, req); wrong != nil || !errors.Is(err, want) {
+					t.Fatalf("unavailable Remux = %+v, %v; want %v", wrong, err, want)
 				}
 			})
 		}
@@ -594,7 +769,8 @@ func TestPickedTierSlotFailsOverWithinTierAndStepsDownNeverUp(t *testing.T) {
 		caps.Protocol = "vela"
 		slot4K := versionSlot{Kind: "tier", Height: 2160}.id()
 		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: caps, Prefer: slot4K})
-		if err != nil || res == nil || res.Release.Info.Height != 1080 || res.AutoSelectionReason != core.AutoSourceBelow4K {
+		if err != nil || res == nil || res.Release.Info.Height != 1080 || res.AutoSelectionReason != core.AutoSourceBelow4K ||
+			res.QualityFallback == "" || res.MatchesVersion(slot4K) {
 			t.Fatalf("Resolve(Vela 4K step-down) = %+v, %v", res, err)
 		}
 	})
@@ -658,12 +834,15 @@ func TestVersionSlotHonorsIssuedReleaseAfterRerank(t *testing.T) {
 	shown := rel("issued", "The.Signal.1999.1080p.BDRemux.DV.HEVC.Eng.Jpn.DDP-GRP", 17000)
 	equivalent := rel("equivalent", "The.Signal.1999.1080p.WEB-DL.DV.HEVC.Jpn.DDP-PEER", 5000)
 	for _, tc := range []struct {
-		name string
-		want string
+		name     string
+		want     string
+		protocol core.Protocol
 	}{
-		{"issued release opens first", shown.ID},
-		{"equivalent release preserves selected audio", equivalent.ID},
-		{"no equivalent release", ""},
+		{"issued release opens first", shown.ID, ""},
+		{"equivalent release preserves selected audio", equivalent.ID, ""},
+		{"no equivalent release", "", ""},
+		{"Vela retries an equivalent release from its issued handle", equivalent.ID, "vela"},
+		{"Vela keeps the issued label when no equivalent release is available", "", "vela"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testCfg()
@@ -687,7 +866,9 @@ func TestVersionSlotHonorsIssuedReleaseAfterRerank(t *testing.T) {
 			}
 			svc := New(&fakeIndexer{releases: releases}, health, nil, cfg, Options{})
 			defer svc.Close()
-			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), Prefer: versionSlot{Kind: "tier", Height: 1080}.id()}
+			caps := appleTVCaps()
+			caps.Protocol = tc.protocol
+			req := core.ResolveRequest{Title: matrixTitle(), Client: caps, Prefer: versionSlot{Kind: "tier", Height: 1080}.id()}
 			offer := core.ReleaseVariant{Release: shown, Label: "1080p Dolby Vision Remux"}
 			ctx := core.WithVersionVariantOffer(t.Context(), req.Prefer, offer, "ja")
 			if tc.want != shown.ID {
@@ -900,7 +1081,7 @@ func TestDetailAutoKeepsAnOfferedCopyUntilReplacementIsPlayable(t *testing.T) {
 	req.PlayedRelease, req.PlayedReleaseRecord = played.ID, &played
 	req.ResumePlayback = true
 	resumeMenu := []core.ReleaseVariant{candidate}
-	svc.presentResumeAuto(req, resumeMenu)
+	svc.presentResumeAuto(t.Context(), req, resumeMenu)
 	if resumeMenu[0].Release.ID != played.ID || resumeMenu[0].AutoSelectionReason != core.AutoResumeSource {
 		t.Fatalf("an in-progress viewer was shown a different release: %+v", resumeMenu[0])
 

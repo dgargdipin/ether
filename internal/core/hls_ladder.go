@@ -15,7 +15,9 @@ type HLSRung struct {
 	// AverageBandwidth is the average bitrate in bits per second.
 	AverageBandwidth int
 	// Explicit quality metadata uses bits/second and describes intended output.
-	VideoCopy        bool
+	VideoCopy bool
+	// EncodeSpeed is the known encode speed multiple; zero means unavailable.
+	EncodeSpeed      float64
 	VideoBitrate     int
 	PeakVideoBitrate int
 	Codec            string

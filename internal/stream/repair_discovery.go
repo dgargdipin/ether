@@ -25,7 +25,7 @@ func (r *release) repairMetadataCandidates() []*postedFile {
 		if pf.file.Info.Kind != nzb.KindPar2 || !par2Readable(pf) || len(pf.file.Segments) == 0 {
 			continue
 		}
-		if nzb.IsPar2Volume(pf.file.Name) {
+		if pf.file.RepairOnly || nzb.IsPar2Volume(pf.file.Name) {
 			volumes = append(volumes, pf)
 		} else {
 			indexes = append(indexes, pf)

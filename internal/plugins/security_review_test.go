@@ -437,7 +437,7 @@ func TestLiveStreamAuthorizationUsesInstalledPluginKind(t *testing.T) {
 	}
 	man := baseManifest()
 	man.Ether.Stremio = true
-	man.Ether.Permissions.Network = []string{"allowed.example.net"}
+	man.Ether.Permissions.Network = []string{"allowed.example.net", "*.cdn.example.net", "port.example.net:8443"}
 	raw, err := json.Marshal(man)
 	if err != nil {
 		t.Fatal(err)
@@ -476,10 +476,28 @@ func TestLiveStreamAuthorizationUsesInstalledPluginKind(t *testing.T) {
 	if _, err := guard.Client(nil).Do(req); !errors.Is(err, safefetch.ErrBlocked) {
 		t.Fatalf("private DNS answer should still be blocked: %v", err)
 	}
-	downgrade := *target
-	downgrade.Scheme = "http"
-	if _, guarded, err := env.m.AuthorizeLivePlaybackURL(ctx, native.ID, &downgrade, grant); guarded || !errors.Is(err, ErrPermissionDenied) {
-		t.Fatal("source grant authorized an HTTP playback URL")
+	// The source grant covers http:// redirects too, still on public-only
+	// guarded egress, but never a LAN or loopback host.
+	plain := *target
+	plain.Scheme = "http"
+	if _, guarded, err := env.m.AuthorizeLivePlaybackURL(ctx, native.ID, &plain, grant); !guarded || err != nil {
+		t.Fatalf("source grant refused an HTTP playback URL: %v", err)
+	}
+	for _, raw := range []string{"http://192.168.1.20/live.m3u8", "http://localhost:8080/live.m3u8"} {
+		local, _ := url.Parse(raw)
+		if _, guarded, err := env.m.AuthorizeLivePlaybackURL(ctx, native.ID, local, grant); guarded || !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("source grant admitted local host %s", raw)
+		}
+	}
+	// An ungranted public host points the owner at the source's Playback
+	// CDN domains, not the plugin's approved addresses.
+	var grantable interface{ PlaybackCDNGrantable() bool }
+	if _, guarded, err := env.m.AuthorizeLivePlaybackURL(ctx, native.ID, &plain, func() bool { return false }); guarded ||
+		!errors.Is(err, ErrPermissionDenied) || !errors.As(err, &grantable) || !grantable.PlaybackCDNGrantable() {
+		t.Fatalf("ungranted public playback host: guarded=%v err=%v", guarded, err)
+	}
+	if len(env.m.BlockedOperatorHosts(native.ID)) != 0 {
+		t.Fatal("a playback CDN host was offered as an approved address")
 	}
 	if env.m.AllowNetworkHost(ctx, native.ID, target.Hostname()) {
 		t.Fatal("source playback grant widened the plugin's general networking")
@@ -488,6 +506,29 @@ func TestLiveStreamAuthorizationUsesInstalledPluginKind(t *testing.T) {
 	allowed.Host = "allowed.example.net"
 	if _, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, native.ID, &allowed); !guarded || err != nil {
 		t.Fatal("a native playback grant must still use guarded egress")
+	}
+	for _, tc := range []struct {
+		host    string
+		allowed bool
+	}{
+		{"allowed.example.net.", true},
+		{"edge.CDN.example.net.", true},
+		{"port.example.net.:8443", true},
+		{"port.example.net.:443", false},
+		{"cdn.example.net.", false},
+		{"edge.cdn.example.net.other.example.", false},
+		{"unlisted.example.net.", false},
+	} {
+		hop := *target
+		hop.Host = tc.host
+		_, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, native.ID, &hop)
+		if tc.allowed {
+			if err != nil || !guarded {
+				t.Errorf("declared host %s denied: %v", tc.host, err)
+			}
+		} else if !errors.Is(err, ErrPermissionDenied) || guarded {
+			t.Errorf("ungranted host %s admitted: %v", tc.host, err)
+		}
 	}
 	p, err = env.m.PreviewInstall(ctx, Source{Kind: "url", URL: "https://addon.example.net/manifest.json",
 		Manifest: []byte(`{"id":"test.addon","version":"1.0.0","name":"Test add-on","resources":["stream"],"types":["tv"]}`)})

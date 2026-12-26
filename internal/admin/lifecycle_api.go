@@ -80,6 +80,18 @@ func toUserWithLifecycle(u ViewerRecord) userWithLifecycle {
 
 // recordByID finds one stored viewer, answering 400/404/502 itself.
 func (h *Handler) recordByID(w http.ResponseWriter, r *http.Request, id int64) (*ViewerRecord, bool) {
+	if read := h.deps.ViewerRecordByID; read != nil {
+		user, err := read(id)
+		switch {
+		case err == nil:
+			return &user, true
+		case errors.Is(err, core.ErrNotFound):
+			writeError(w, http.StatusNotFound, "not_found", "no such viewer")
+		default:
+			writeError(w, http.StatusBadGateway, "users_failed", err.Error())
+		}
+		return nil, false
+	}
 	users, err := h.storedViewers(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "users_failed", err.Error())

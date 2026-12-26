@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fireEvent, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
@@ -14,10 +14,11 @@ describe("explanations", () => {
     for (const h of index) if (h.scope) known.add(`${h.scope}/${h.key}`);
     // Rows keyed only with setting="..." in a page are valid too.
     const src = path.resolve(__dirname, "..");
-    const found = execFileSync("grep", ["-rhoE", "--include=*.tsx", 'setting="[^"]+"', src], {
-      encoding: "utf8",
-    });
-    for (const m of found.matchAll(/setting="([^"]+)"/g)) known.add(m[1]!);
+    for (const file of readdirSync(src, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile() || !file.name.endsWith(".tsx")) continue;
+      const text = readFileSync(path.join(file.parentPath, file.name), "utf8");
+      for (const match of text.matchAll(/setting="([^"]+)"/g)) known.add(match[1]!);
+    }
     expect(explainIds().filter((id) => !known.has(id))).toEqual([]);
   });
 

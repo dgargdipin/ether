@@ -44,6 +44,10 @@ func TorrentNeedsFileCacheConfirmation(rel core.Release) bool {
 func DiscBackupFormat(name string) string {
 	name = strings.ToLower(name)
 	tokens := Tokens(name)
+	if slices.Contains(tokens, "remux") || slices.Contains(tokens, "dvdrip") ||
+		slices.Contains(tokens, "bdrip") || slices.Contains(tokens, "brrip") {
+		return ""
+	}
 	if slices.Contains(tokens, "dvd5") || slices.Contains(tokens, "dvd9") || strings.Contains(name, "video_ts") ||
 		(slices.Contains(tokens, "dvd") && (slices.Contains(tokens, "complete") || slices.Contains(tokens, "iso"))) {
 		return "dvd"

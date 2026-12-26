@@ -1,10 +1,11 @@
 package store
 
 import (
-	"os"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/livestat"
 )
 
 // SQLite page-cache sizing (#643). cache_size is per connection, so a fixed
@@ -19,9 +20,12 @@ import (
 // database file and let a large library's indexes be read through the map
 // instead of copying cold pages through the page cache.
 const (
-	// sqliteIdleConns is the warm pool the per-connection cache budget is
-	// divided across (openSQLite's SetMaxIdleConns).
-	sqliteIdleConns = 8
+	// The read/write pool keeps as many connections idle as it can open.
+	// database/sql retires quiet connections in its idle cleaner.
+	sqliteIdleConns    = 16
+	sqliteConnIdleTime = 5 * time.Minute
+	// sqliteKeptConns of the read/write pool stay open while nobody asks.
+	sqliteKeptConns = 3
 	// sqliteCacheBudgetFloor and Cap bound the server-wide page-cache
 	// budget. The floor keeps a tiny or unsized host usable; the cap
 	// leaves the rest of RAM to the heap and the OS page cache behind
@@ -85,7 +89,7 @@ func sqliteMmapBytesFor(dbBytes int64, effective uint64) int64 {
 // (absent or empty file: the floors).
 func sqliteCachePragmas(path string) (cacheKiB, mmapBytes int64) {
 	var dbBytes int64
-	if st, err := os.Stat(path); err == nil {
+	if st, err := livestat.Stat(path); err == nil {
 		dbBytes = st.Size()
 	}
 	capacity := hoststat.ResolveMemoryCapacity("", hoststat.PhysicalMemory())

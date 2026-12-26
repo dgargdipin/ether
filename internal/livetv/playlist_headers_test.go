@@ -129,7 +129,7 @@ func TestPlaylistHeaderAttributesRefresh(t *testing.T) {
 	}
 	old, next := parse("First/1"), parse("Second/1")
 	old.StreamSources = append(old.StreamSources, StreamSource{ID: "backup", URL: "http://backup.invalid", Headers: map[string]string{"User-Agent": "Backup/1"}})
-	got := mergeImportedStreams(next, old)
+	got := mergeImportedInputs(next, old, importedPlaylist)
 	if got[0].Headers["User-Agent"] != "Second/1" || got[0].Headers["Referer"] != "https://example.invalid/ref" || got[1].Headers["User-Agent"] != "Backup/1" {
 		t.Fatalf("refresh headers=%+v", got)
 	}

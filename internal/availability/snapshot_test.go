@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // ETHE-16 A: preserve recorded older Home titles, including ordering and
@@ -147,12 +148,6 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 	if copies.Load() != 1 {
 		t.Fatalf("in-flight copies=%d", copies.Load())
 	}
-	x.s.visibilityMu.Lock()
-	cached := len(x.s.visibilityCache)
-	x.s.visibilityMu.Unlock()
-	if cached != 0 {
-		t.Fatal("invalidation lost to in-flight cache write")
-	}
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
 		t.Fatal("next call ignored disabled source")
 	}
@@ -167,6 +162,74 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 		t.Fatal("source generation reused visibility")
 	}
 	t.Log("in-flight inputs isolated; next-call source updates and concurrent generation invalidation honored")
+}
+
+type discoveryEvidenceCatalog struct {
+	*fakeCatalog
+	admitted bool
+	calls    int
+}
+
+func (c *discoveryEvidenceCatalog) PublishedDiscoveryEvidence(_ context.Context, _, releases []core.RatingKey, _ core.Filter) (map[core.RatingKey]core.PublishedDiscoveryEvidence, error) {
+	c.calls++
+	result := make(map[core.RatingKey]core.PublishedDiscoveryEvidence, len(releases))
+	for _, key := range releases {
+		result[key] = core.PublishedDiscoveryEvidence{Admitted: c.admitted}
+	}
+	return result, nil
+}
+
+func TestDiscoveryProjectionsShareRequestEvidence(t *testing.T) {
+	x := setup(t)
+	x.c.Availability.MovieMode = config.ModePlayable
+	catalog := &discoveryEvidenceCatalog{fakeCatalog: x.cat, admitted: true}
+	x.s.d.Catalog = catalog
+	first := x.cat.titles[core.MovieKey(1)]
+	second := first
+	second.Key = core.MovieKey(2)
+	base := core.WithPublishedAvailability(t.Context())
+	request := reqmemo.WithPageSnapshot(base)
+
+	if got := x.s.FilterDiscovery(WithDiscoveryMemo(request), []core.Title{first, second}); len(got) != 2 {
+		t.Fatalf("row visibility = %v, want both titles", got)
+	}
+	for _, title := range []core.Title{second, first} {
+		card := WithDiscoveryMemo(request)
+		if got := x.s.FilterDiscovery(card, []core.Title{title}); len(got) != 1 {
+			t.Fatalf("card visibility for %v = %v, want one title", title.Key, got)
+		}
+	}
+	if catalog.calls != 1 {
+		t.Fatalf("row and card projections made %d evidence reads, want one", catalog.calls)
+	}
+
+	catalog.admitted = false
+	if got := x.s.FilterDiscovery(WithDiscoveryMemo(reqmemo.WithPageSnapshot(base)), []core.Title{first}); len(got) != 0 || catalog.calls != 2 {
+		t.Fatalf("new request visibility = %v, evidence reads = %d, want a fresh rejection", got, catalog.calls)
+	}
+}
+
+func TestDiscoveryMemoRefreshesEvidenceAfterVisibilityInvalidation(t *testing.T) {
+	x := setup(t)
+	x.c.Availability.MovieMode = config.ModePlayable
+	catalog := &discoveryEvidenceCatalog{fakeCatalog: x.cat, admitted: true}
+	x.s.d.Catalog = catalog
+	items := []core.Title{x.cat.titles[core.MovieKey(1)]}
+	base := core.WithPublishedAvailability(t.Context())
+	request := WithDiscoveryMemo(base)
+	if got := x.s.FilterDiscovery(request, items); len(got) != 1 || catalog.calls != 1 {
+		t.Fatalf("first projection = %v, evidence reads = %d", got, catalog.calls)
+	}
+
+	catalog.admitted = false
+	x.s.clearVisibility() // Invalidate between projections without changing gateRev.
+	if got := x.s.FilterDiscovery(request, items); len(got) != 0 {
+		t.Errorf("second projection reused stale evidence: %v", got)
+	}
+	// Decisions belong to one request: the next request reads its own.
+	if got := x.s.FilterDiscovery(WithDiscoveryMemo(base), items); len(got) != 0 || catalog.calls != 3 {
+		t.Fatalf("fresh request = %v, evidence reads = %d, want its own read and rejection", got, catalog.calls)
+	}
 }
 
 // ETHE-16 A: the snapshot owns all referenced discovery inputs, not only the

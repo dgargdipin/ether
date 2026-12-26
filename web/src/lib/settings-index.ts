@@ -170,7 +170,7 @@ function builtInIndex(): SettingHit[] {
       ["warm-up-new-arrivals", t("Warm up new arrivals")],
       ["read-ahead-while-playing", t("Read ahead while playing")],
       ["preload-movies-and-tv", t("Preload movies & TV")],
-      ["keep-warm", t("Keep warm")],
+      ["keep-warm", t("Pinned titles")],
       ["speculative-warming", t("Speculative warming")],
       ["preload-allocation", t("Preload allocation")],
       ["include-in-your-shelf", t("Include in your shelf")],
@@ -368,6 +368,7 @@ function builtInIndex(): SettingHit[] {
         ["normalize-loudness", t("Normalize loudness")],
         ["night-mode-compression", t("Night mode compression")],
         ["boost-centre-channel-dialogue", t("Boost centre-channel dialogue")],
+        ["plex-boost-dialog", t('Plex "Boost Dialog" switch turns on')],
       ],
       "audio-processing",
     ),
@@ -404,7 +405,14 @@ function builtInIndex(): SettingHit[] {
       "updates",
     ),
     ...groupHits(S.UPDATES, "/maintenance/updates", t("Updates"), undefined, "updates"),
-    ...groupHits(S.CLUSTER_UPDATES, "/cluster?tab=nodes", t("Cluster"), undefined, "updates"),
+    ...groupHits(S.CLUSTER_UPDATES, "/maintenance/updates", t("Updates"), undefined, "updates"),
+    ...groupHits(
+      S.CLUSTER_DATABASE_UPDATES,
+      "/maintenance/updates",
+      t("Updates"),
+      undefined,
+      "database",
+    ),
     // Problems
     ...rows("/problems?checks=1", `${t("Problems")} › ${t("Server checks")}`, [
       ["send-uptime-heartbeat", t("Send uptime heartbeat")],

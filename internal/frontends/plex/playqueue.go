@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -43,6 +44,7 @@ type playlistQueueShuffleReader interface {
 }
 
 func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	// URI expansion and visibility reads also repeat viewer and show facts.
 	r = r.WithContext(reqmemo.With(r.Context()))
 	ctx := r.Context()
@@ -51,6 +53,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusUnauthorized)
 		return
 	}
+	pr.sourceTrackRequestAt = started
 	q := r.URL.Query()
 	shuffle, valid := queueFlag(q, "shuffle")
 	_, repeatValid := queueFlag(q, "repeat")
@@ -142,7 +145,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
-			s.log.Debug("play queue uri", "uri", uri, "err", err)
+			s.log.Debug("play queue source could not be read", "notFound", errors.Is(err, frontend.ErrNotFound))
 			if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrUnreleased) {
 				s.writeErr(w, r, err)
 			} else if errors.Is(err, frontend.ErrNotFound) {
@@ -215,12 +218,8 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		if cinema && feature.Kind() == frontend.KindMovie {
 			prefix = s.cinemaTrailerKeys(ctx, pr, feature, n)
 		}
+		stageSource := len(prefix) > 0
 		var allowPreroll func() bool
-		_, stagesSource := s.playback().(frontend.PlaybackPrepareWithin)
-		if len(prefix) > 0 && stagesSource && !s.isExpKindKey(feature) && (feature.Kind() == frontend.KindMovie || feature.Kind() == frontend.KindEpisode) &&
-			(cinema && s.extrasEnabled() || s.prerollsActive(ctx)) && !libraryToolClient(pr) {
-			allowPreroll = s.prepareQueueFeature(r, pr, feature, uri)
-		}
 		if preroll, order := s.prerollKey(ctx, pr, feature, cinema); preroll != 0 {
 			if order == frontend.PrerollAfterTrailers {
 				prefix = append(prefix, preroll)
@@ -228,7 +227,18 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 				prefix = append([]frontend.RatingKey{preroll}, prefix...)
 			}
 		}
+		if len(prefix) > 0 {
+			s.introSequences.Remember(pr.User.ID, pr.ClientID, feature, prefix, s.now())
+			_, stagesSource := s.playback().(frontend.PlaybackPrepareWithin)
+			if stageSource && stagesSource && !s.isExpKindKey(feature) && (feature.Kind() == frontend.KindMovie || feature.Kind() == frontend.KindEpisode) &&
+				(cinema && s.extrasEnabled() || s.prerollsActive(ctx)) && !libraryToolClient(pr) {
+				allowPreroll = s.prepareQueueFeature(r, pr, feature, uri)
+			}
+		}
 		pr.queueSourceFailed = len(prefix) > 0 && allowPreroll != nil && !allowPreroll()
+		if pr.queueSourceFailed {
+			s.introSequences.Forget(pr.User.ID, pr.ClientID, feature)
+		}
 		if len(prefix) > 0 && !pr.queueSourceFailed {
 			merged := append([]frontend.RatingKey(nil), keys[:featureIdx]...)
 			merged = append(append(merged, prefix...), keys[featureIdx:]...)
@@ -239,6 +249,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var finishCreation func()
 	snap, err := s.queues.CreateWith(pr.User.ID, pr.ClientID, keys, s.now(), func(p *playQueue) {
 		p.SourceURI = uri
 		if len(keys) > 0 && !strings.HasPrefix(uri, "library://") {
@@ -276,17 +287,32 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			p.Selected = rand.IntN(len(p.Items))
 			frontend.ShuffleQueue(p)
 		}
+		if s.usesSharedSubtitleProbe(pr) && p.Selected >= 0 && p.Selected < len(p.Items) {
+			finishCreation = s.queueProbeWaits.beginCreation(queueProbeKey{pr.User.ID, pr.ClientID, p.Items[p.Selected].ID})
+		}
 	})
+	if finishCreation != nil {
+		defer finishCreation()
+	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
+	if len(snap.Items) == 0 {
+		s.reportEarlyPlayFailure(r, frontend.ErrNotFound)
+	}
+	renderStarted := time.Now()
 	s.writePlayQueue(w, r, snap, true)
+	if queueType := q.Get("type"); queueType == "audio" || queueType == "music" {
+		s.log.Info("Plex music queue timing", "items", len(snap.Items),
+			"build_ms", renderStarted.Sub(started).Milliseconds(),
+			"render_ms", time.Since(renderStarted).Milliseconds())
+	}
 }
 
 // The queue can carry a stable Part/Media ID or the position from the
 // viewer's issued version list. With no selection the feature prepares as Auto.
-func (s *Server) prepareQueueFeature(r *http.Request, pr *Request, feature frontend.RatingKey, uri string) func() bool {
+func queueFeatureQuery(r *http.Request, feature frontend.RatingKey, uri string) url.Values {
 	q := r.URL.Query()
 	path, _ := uriPath(uri)
 	if target, err := url.Parse(path); err == nil && (keyFromPath(target.Path) == feature || strings.HasPrefix(target.Path, "/library/parts/")) {
@@ -306,8 +332,13 @@ func (s *Server) prepareQueueFeature(r *http.Request, pr *Request, feature front
 	if !q.Has("directPlay") {
 		q.Set("directPlay", "1")
 	}
+	return q
+}
+
+func (s *Server) prepareQueueFeature(r *http.Request, pr *Request, feature frontend.RatingKey, uri string) func() bool {
+	q := queueFeatureQuery(r, feature, uri)
 	request := *pr
-	return frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
+	return frontend.PreparePrerollAsync(s.ctx, func(ctx context.Context) error {
 		play := r.Clone(withRequest(ctx, &request))
 		play.URL.RawQuery = q.Encode()
 		p, err := s.parsePlayRequest(play)
@@ -327,7 +358,10 @@ func (s *Server) prepareQueueFeature(r *http.Request, pr *Request, feature front
 			caps = s.releaseChoiceCaps(&request, feature)
 		}
 		ctx = frontend.WithExplicitPlay(p.sourceDecisionContext(withRequest(ctx, &request)))
-		_, err = s.prepareIssuedVersion(ctx, &request, feature, caps, selector, true, false)
+		prepared, err := s.prepareIssuedVersion(ctx, &request, feature, caps, selector, true, false)
+		if err == nil && prepared != nil {
+			s.introSequences.BindSource(request.User.ID, request.ClientID, feature, prepared.ID, s.now())
+		}
 		return err
 	})
 }
@@ -436,7 +470,7 @@ func (s *Server) expandQueueURIAt(ctx context.Context, pr *Request, uri string, 
 			return nil, nil
 		}
 	}
-	keys, err := s.expandURIWith(ctx, pr, uri, func(ctx context.Context, k frontend.RatingKey) ([]frontend.RatingKey, error) {
+	keys, err := s.expandURIWith(ctx, pr, uri, true, func(ctx context.Context, k frontend.RatingKey) ([]frontend.RatingKey, error) {
 		return s.expandKeyForQueue(ctx, pr, k, &start)
 	})
 	if err == nil || errors.Is(err, frontend.ErrNotFound) {
@@ -600,7 +634,7 @@ func (s *Server) handlePlayQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var snap playQueue
-	if r.URL.Query().Get("own") == "1" {
+	if r.Method != http.MethodHead && r.URL.Query().Get("own") == "1" {
 		snap, ok = s.queues.Take(id, u.ID, FromContext(r.Context()).ClientID, s.now())
 	} else {
 		snap, ok = s.queues.Get(id, u.ID)
@@ -841,7 +875,6 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 		}
 		byKey[t.Key] = t
 	}
-	state := s.stateFor(ctx, pr, titles)
 
 	var selItem pqItem
 	if pq.Selected >= 0 && pq.Selected < len(pq.Items) {
@@ -858,22 +891,48 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			}
 		}
 	}
+	// Use stored artwork for this response. A missing backdrop can refresh
+	// the selected album in the background.
+	if selected := byKey[selItem.Key]; selected != nil && selected.ItemRef.Plugin() == "ether.music" && selected.BackdropPath == "" {
+		if track, ok := selected.MusicTrack(); ok && track.Album.Key != 0 && track.Album.BackdropPath == "" && track.Artist.BackdropPath == "" {
+			albumCtx := frontend.WithColdDetail(frontend.WithLocalResponse(ctx), track.Album.Key)
+			if album, err := s.kindItem(albumCtx, pr, track.Album.Key); err == nil && album.BackdropPath != "" {
+				updated := *selected
+				updated.MediaParents = append([]frontend.TitleParent(nil), selected.MediaParents...)
+				for i := range updated.MediaParents {
+					if updated.MediaParents[i].Key == album.Key {
+						updated.MediaParents[i].BackdropPath = album.BackdropPath
+						updated.MediaParents[i].UpdatedAt = album.UpdatedAt
+					}
+				}
+				byKey[selItem.Key] = &updated
+			}
+		}
+	}
 	targetItem := selItem
 	if center >= 0 && center < len(pq.Items) {
 		targetItem = pq.Items[center]
 	}
 	// A plugin item is prepared by its own resolver when the client asks for
 	// the playback decision; the catalogue warm-up below does not apply to it.
+	var probeTitle *frontend.Title
 	if targetTitle, ok := byKey[targetItem.Key]; ok && !s.isExpKindKey(targetItem.Key) && !pr.queueSourceFailed {
+		probeTitle = targetTitle
 		probeCtx := ctx
 		if r.Method == http.MethodPost || q.Get("own") == "1" {
 			probeCtx = frontend.WithExplicitPlay(ctx)
 		}
-		if !(playIntent && s.probePlayIntent(probeCtx, pr, targetTitle, targetItem.ID)) {
-			if pr != nil && pr.detailWaitUntil.IsZero() {
-				startDetailPageWait(pr)
+		var play *playRequest
+		if playIntent {
+			queuePlay := r.Clone(probeCtx)
+			queuePlay.URL.RawQuery = queueFeatureQuery(r, targetItem.Key, pq.SourceURI).Encode()
+			if p, err := s.parsePlayRequest(queuePlay); err == nil && p.key == targetItem.Key {
+				play = &p
+				pr.sourceTrackSubtitles = p.subtitles
 			}
-			s.warmDetail(ctx, pr, targetTitle)
+		}
+		if !(playIntent && s.probePlayIntent(probeCtx, pr, targetTitle, targetItem.ID, play)) {
+			s.scheduleSingleDetailWarm(ctx, pr, targetTitle)
 		}
 		if ctx.Err() != nil {
 			return
@@ -946,13 +1005,17 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			page = append(page, *row.t)
 		}
 	}
+	// Keep the resume and scoped track reads pinned through slot rendering.
+	ctx = reqmemo.WithPageSnapshot(ctx)
+	state := s.stateFor(ctx, pr, page)
 	ctx = s.withCachedPlexMeta(ctx, page)
-	if len(rows) > 1 {
-		o := renderOpts{detail: true, media: true}
-		s.preloadUltraBlur(ctx, page)
-		s.preloadShowLanguages(ctx, pr, page, o)
-		s.preloadTrackChoices(ctx, pr, page, o)
-	}
+	ctx = s.host.WithReleaseSummaryPage(ctx, page, now)
+	ctx = s.withDetailedReleasePage(ctx, pr, page)
+	ctx = s.withHubVersionPage(ctx, pr, page)
+	ctx = s.withOwnerArtworkPage(ctx, page)
+	s.sectionsForTitles(ctx, page)
+	s.preloadUltraBlur(ctx, page)
+	ctx = s.preloadPageStreams(ctx, pr, page, renderOpts{detail: true, media: true})
 	// PlayQueue rows are playback lists, not detail opens: attach an empty
 	// credits snapshot so per-row metadata() calls never hit plexguid_mappings
 	// or plexguid_title_credits one row at a time.
@@ -964,14 +1027,14 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 	if len(rows) > 0 {
 		mc.Metadata = make([]model.Metadata, len(rows))
 	}
-	catalogCtx := s.exp().NoProviderWait(ctx)
+	catalogCtx := frontend.WithLocalResponse(s.exp().NoProviderWait(ctx))
 	for i, row := range rows {
 		md := &mc.Metadata[i]
 		if row.extra != nil {
 			*md = *row.extra
 		} else {
 			rowCtx := catalogCtx
-			if s.isExpKindKey(row.t.Key) {
+			if s.isExpKindKey(row.t.Key) && !etherMusicTrack(row.t) {
 				rowCtx = ctx
 			}
 			s.metadataInto(rowCtx, pr, row.t, renderOpts{detail: true, media: true, playbackResponse: true, listRender: len(rows) > 1 && row.it.ID != selItem.ID, state: state, slotPage: slotPage}, md)
@@ -982,6 +1045,9 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 	applyExcludedElements(mc.Metadata, excludedElements(q))
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
+	if probeTitle != nil && ctx.Err() == nil {
+		s.watchDetailProbe(pr, probeTitle)
+	}
 }
 
 func dedupeKeys(ks []frontend.RatingKey) []frontend.RatingKey {

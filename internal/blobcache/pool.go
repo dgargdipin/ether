@@ -34,7 +34,36 @@ type FileInfo struct {
 	Retained   bool
 }
 
+func (c *Cache) isClosed() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	return closed
+}
+
+func (c *Cache) openAllocationFileLocked() (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(c.dir, ".allocation.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	c.allocationFile = f
+	return f, nil
+}
+
+func (c *Cache) dropAllocationFileLocked(f *os.File) {
+	_ = f.Close()
+	if c.allocationFile == f {
+		c.allocationFile = nil
+	}
+}
+
 func (c *Cache) lockPool(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !c.options.Unified && !c.options.Shared {
 		return func() {}, nil
 	}
@@ -47,17 +76,41 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 	if !c.options.Shared {
 		return c.poolMu.Unlock, nil
 	}
-	f, err := os.OpenFile(filepath.Join(c.dir, ".allocation.lock"), os.O_RDWR, 0)
-	if err != nil {
+	if c.isClosed() {
 		c.poolMu.Unlock()
-		return nil, err
+		return nil, ErrClosed
 	}
+	f := c.allocationFile
+	fresh := false
+	if f == nil {
+		var err error
+		f, err = c.openAllocationFileLocked()
+		if err != nil {
+			c.poolMu.Unlock()
+			return nil, err
+		}
+		fresh = true
+	}
+	var err error
 	for {
 		ok, e := tryFileLock(f, true)
 		if ok {
 			break
 		}
 		if e != nil {
+			if !errors.Is(e, context.Canceled) && !errors.Is(e, context.DeadlineExceeded) {
+				c.dropAllocationFileLocked(f)
+				if !fresh && !c.isClosed() {
+					var openErr error
+					f, openErr = c.openAllocationFileLocked()
+					if openErr != nil {
+						err = openErr
+						break
+					}
+					fresh = true
+					continue
+				}
+			}
 			err = e
 			break
 		}
@@ -71,13 +124,23 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 		}
 	}
 
-	if err == nil && c.options.CheckVolume != nil {
-		err = c.options.CheckVolume()
-	}
-	unlock := func() { f.Close(); c.poolMu.Unlock() }
 	if err != nil {
-		unlock()
+		c.poolMu.Unlock()
 		return nil, err
+	}
+	unlock := func() {
+		if err := unlockFile(f); err != nil {
+			// Close releases the kernel lock even when explicit unlock fails.
+			c.dropAllocationFileLocked(f)
+			c.logger.Error("unlock media allocation", "err", err)
+		}
+		c.poolMu.Unlock()
+	}
+	if c.options.CheckVolume != nil {
+		if err := c.options.CheckVolume(); err != nil {
+			unlock()
+			return nil, err
+		}
 	}
 	return unlock, nil
 }
@@ -282,6 +345,16 @@ func (n *Namespace) lease(kind, id string, exclusive bool) (*os.File, error) {
 	return nil, err
 }
 
+func (n *Namespace) releaseLeaseLocked(kind, id string, lease *os.File) {
+	if lease == nil {
+		return
+	}
+	_ = lease.Close()
+	if !n.remoteBusy(kind, id) {
+		_ = os.Remove(n.leasePath(kind, id))
+	}
+}
+
 // ErrFileInUse indicates an active reader or writer protects the requested entry.
 var ErrFileInUse = errors.New("cache file in use")
 
@@ -450,28 +523,51 @@ func (n *Namespace) partialDispositionLocked(id string) disposition {
 
 // ProtectedBytes counts retained files and resident bytes protected by active readers or writers.
 func (c *Cache) ProtectedBytes() int64 {
+	_, protected, _ := c.DiskSpace()
+	return protected
+}
+
+// DiskSpace counts resident bytes and the subset that eviction must preserve.
+func (c *Cache) DiskSpace() (retained, protected int64, err error) {
+	inventory, err := c.Inventory(false)
+	return inventory.Retained, inventory.Protected, err
+}
+
+type FileInventory struct {
+	Retained, Protected int64
+	Files               []FileInfo
+}
+
+// Inventory reads byte counts and, on request, file rows under one volume guard.
+func (c *Cache) Inventory(includeFiles bool) (FileInventory, error) {
 	unlock, err := c.readGuard()
 	if err != nil {
-		return 0
+		return FileInventory{}, err
 	}
 	defer unlock()
-	var bytes int64
+	var out FileInventory
 	for _, n := range c.listNamespaces() {
 		n.mu.Lock()
-		bytes += n.retainedBytes
+		out.Retained += n.used
+		out.Protected += n.retainedBytes
 		for h := range n.busyReadersLocked() {
 			if e := n.blobs[h]; e != nil && fileDisposition(e, true) == fileReading {
-				bytes += e.Size
+				out.Protected += e.Size
 			}
 		}
 		for id, pe := range n.partials {
+			size := pe.Size - pe.Holes
+			out.Retained += size
 			if n.partialDispositionLocked(id) != fileIdle {
-				bytes += pe.Size - pe.Holes
+				out.Protected += size
 			}
 		}
 		n.mu.Unlock()
 	}
-	return bytes
+	if includeFiles {
+		out.Files = c.filesLocked()
+	}
+	return out, nil
 }
 
 func (c *Cache) filesLocked() []FileInfo {
@@ -589,7 +685,7 @@ func (c *Cache) AccountedBytes() int64 {
 
 func (c *Cache) FileUsage() (int64, int64, error) {
 	var retained, reserved int64
-	err := c.WithAllocation(func(accounted, unwritten int64, _ segcache.FileCandidates) error {
+	err := c.WithAllocation(context.Background(), func(accounted, unwritten int64, _ segcache.FileCandidates) error {
 		retained, reserved = accounted-unwritten, unwritten
 		return nil
 	})
@@ -609,15 +705,21 @@ func (c *Cache) usage() (accounted, reserved int64) {
 	return
 }
 
-func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) error) error {
-	unlock, err := c.lockPool(context.Background())
+func (c *Cache) WithAllocation(ctx context.Context, fn func(int64, int64, segcache.FileCandidates) error) error {
+	return c.runEvictionPasses(ctx, segcache.ErrPoolFull, func(pass *evictionPass) error {
+		return c.withAllocation(ctx, fn, pass)
+	})
+}
+
+func (c *Cache) withAllocation(ctx context.Context, fn func(int64, int64, segcache.FileCandidates) error, pass *evictionPass) error {
+	unlock, err := c.lockPool(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	if !c.options.Shared {
 		a, r := c.usage()
-		return fn(a, r, c.fileCandidates)
+		return fn(a, r, pass.fileCandidates)
 	}
 	// In steady-state, segment fills require one small counter read regardless
 	// of the number of indexed items or libraries on the volume.
@@ -628,7 +730,7 @@ func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) er
 				if err := c.refreshForMutation(); err != nil {
 					return nil, err
 				}
-				return c.fileCandidates()
+				return pass.fileCandidates()
 			})
 		}
 	} else if !os.IsNotExist(err) {
@@ -658,51 +760,8 @@ func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) er
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		return c.fileCandidates()
+		return pass.fileCandidates()
 	})
-}
-
-// fileCandidates snapshots only when an admission needs eviction. Callers
-// retain the allocation lock while merging these entries with segment ages.
-func (c *Cache) fileCandidates() ([]segcache.FileCandidate, error) {
-	return c.fileCandidatesExcept(nil, "")
-}
-
-// An unknown digest may match any completed blob in its namespace.
-func (c *Cache) fileCandidatesExcept(protect *Namespace, digest string) ([]segcache.FileCandidate, error) {
-	var candidates []segcache.FileCandidate
-	for _, n := range c.listNamespaces() {
-		n.mu.Lock()
-		busy := n.busyReadersLocked()
-		for h, e := range n.blobs {
-			if (n == protect && (digest == "" || h == digest)) || fileDisposition(e, busy[h]) != fileIdle || e.Size == 0 {
-				continue
-			}
-			candidates = append(candidates, segcache.FileCandidate{LastUsed: time.Unix(0, e.LastOpen), Evict: func() (int64, error) {
-				n.mu.Lock()
-				size, err := n.removeFileLocked(h)
-				n.mu.Unlock()
-				if errors.Is(err, ErrFileInUse) || errors.Is(err, ErrNotFound) {
-					return 0, nil
-				}
-				if err != nil {
-					return 0, err
-				}
-				return size, n.saveIndex()
-			}})
-		}
-		for id, pe := range n.partials {
-			if n.partialDispositionLocked(id) != fileIdle {
-				continue
-			}
-			candidates = append(candidates, segcache.FileCandidate{LastUsed: time.Unix(0, pe.UpdatedAt), Evict: func() (int64, error) {
-				return n.evictPartial(id), nil
-			}})
-		}
-		n.mu.Unlock()
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].LastUsed.Before(candidates[j].LastUsed) })
-	return candidates, nil
 }
 
 func (n *Namespace) applyQuotaLocked() {
@@ -789,7 +848,7 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 			_ = p.Discard()
 		}
 	}()
-	if err = p.Reserve(size); err != nil {
+	if err = p.Reserve(ctx, size); err != nil {
 		return "", err
 	}
 	var src io.Reader = &ctxReader{ctx, r}
@@ -798,7 +857,7 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 		// is noticed. Reserve rejected impossible sizes before they reach here.
 		src = &boundedUploadReader{ctx: ctx, r: r, left: size}
 	}
-	stat, err := copyWithDigests(p, src)
+	stat, err := copyWithDigests(p.Writer(ctx), src)
 	if err != nil {
 		return "", err
 	}

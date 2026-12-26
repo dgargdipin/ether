@@ -32,12 +32,13 @@ type relatedMemo struct {
 	done  chan struct{} // closed when the call finishes
 }
 
+// relatedMemos is a bounded memo and in-flight table of plugin related-item
+// calls, owned by a single KindCatalog so rating keys from separate stores
+// never collide.
 type relatedMemos struct {
 	mu sync.Mutex
 	m  map[relatedKey]*relatedMemo
 }
-
-var kindRelated relatedMemos
 
 // RelatedAvailable reports whether the item's kind answers purpose.
 func (c *KindCatalog) RelatedAvailable(ctx context.Context, key core.RatingKey, purpose string) bool {
@@ -81,11 +82,11 @@ func (c *KindCatalog) Related(ctx context.Context, key core.RatingKey, purpose s
 		limit = 25
 	}
 	mk := relatedKey{key, purpose}
-	kindRelated.mu.Lock()
-	if kindRelated.m == nil {
-		kindRelated.m = map[relatedKey]*relatedMemo{}
+	c.relatedMemos.mu.Lock()
+	if c.relatedMemos.m == nil {
+		c.relatedMemos.m = map[relatedKey]*relatedMemo{}
 	}
-	memo := kindRelated.m[mk]
+	memo := c.relatedMemos.m[mk]
 	if memo != nil {
 		select {
 		case <-memo.done:
@@ -100,29 +101,29 @@ func (c *KindCatalog) Related(ctx context.Context, key core.RatingKey, purpose s
 		}
 	}
 	if memo == nil {
-		if len(kindRelated.m) >= relatedMemoMax {
-			for k, m := range kindRelated.m {
+		if len(c.relatedMemos.m) >= relatedMemoMax {
+			for k, m := range c.relatedMemos.m {
 				select {
 				case <-m.done:
-					delete(kindRelated.m, k)
+					delete(c.relatedMemos.m, k)
 				default:
 				}
-				if len(kindRelated.m) < relatedMemoMax {
+				if len(c.relatedMemos.m) < relatedMemoMax {
 					break
 				}
 			}
 		}
 		memo = &relatedMemo{done: make(chan struct{})}
-		kindRelated.m[mk] = memo
+		c.relatedMemos.m[mk] = memo
 		if !c.background.Start(func(ctx context.Context) {
 			c.fetchRelated(ctx, rec.PluginID, rec.KindKey, item, purpose, limit, memo)
 		}) {
-			delete(kindRelated.m, mk)
-			kindRelated.mu.Unlock()
+			delete(c.relatedMemos.m, mk)
+			c.relatedMemos.mu.Unlock()
 			return "", nil, context.Canceled
 		}
 	}
-	kindRelated.mu.Unlock()
+	c.relatedMemos.mu.Unlock()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {

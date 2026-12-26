@@ -95,9 +95,6 @@ func TestLastChanceUsesPresentMembersWithinReleaseWindow(t *testing.T) {
 	if err != nil || header.ChildCount != 1 {
 		t.Fatalf("served: %+v, %v", header, err)
 	}
-	if _, err := s.idx.get(ctx); err != nil {
-		t.Fatal(err)
-	}
 	expiries, err := s.computeLastChanceMap(ctx, viewer, core.KindMovie, 0, now)
 	if err != nil || len(expiries) != 0 {
 		t.Fatalf("single visible rotation member cannot leave: %v, %v", expiries, err)

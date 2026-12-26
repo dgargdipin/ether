@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -14,7 +15,15 @@ const maxImageBatchInput = 256
 // IssueBatch returns at most one primary descriptor of each requested kind per
 // visible item using the unified stateless HMAC scheme, writing zero rows.
 func (s *ImageGrantService) IssueBatch(ctx context.Context, req frontend.ImageBatchRequest) ([]frontend.ImageBatchItem, error) {
-	if len(req.Items) > maxImageBatchInput || len(req.Kinds) > 6 {
+	return s.issuePrimaryImages(ctx, req, false)
+}
+
+func (s *ImageGrantService) IssueCatalogPage(ctx context.Context, req frontend.ImageBatchRequest) ([]frontend.ImageBatchItem, error) {
+	return s.issuePrimaryImages(ctx, req, true)
+}
+
+func (s *ImageGrantService) issuePrimaryImages(ctx context.Context, req frontend.ImageBatchRequest, catalogPage bool) ([]frontend.ImageBatchItem, error) {
+	if len(req.Kinds) > 6 || (!catalogPage && len(req.Items) > maxImageBatchInput) {
 		return nil, frontend.ErrImageBatchLimit
 	}
 	keys := make([]core.RatingKey, 0, len(req.Items))
@@ -28,7 +37,7 @@ func (s *ImageGrantService) IssueBatch(ctx context.Context, req frontend.ImageBa
 			keys = append(keys, key)
 		}
 	}
-	if len(keys) > maxImageBatchItems {
+	if !catalogPage && len(keys) > maxImageBatchItems {
 		return nil, frontend.ErrImageBatchLimit
 	}
 	kinds := req.Kinds
@@ -96,7 +105,12 @@ func (s *ImageGrantService) IssueBatch(ctx context.Context, req frontend.ImageBa
 		if err != nil {
 			return nil, err
 		}
-		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, images, complete, wanted, false)
+		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, images, complete, wanted, false, false)
+		if errors.Is(err, frontend.ErrImageGrantSigning) {
+			// Batch issuance closes as unavailable, exactly like a missing
+			// signing key above; only Vela's artwork set reports it as a fault.
+			return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -114,3 +128,4 @@ func (s *ImageGrantService) IssueBatch(ctx context.Context, req frontend.ImageBa
 }
 
 var _ frontend.ImageGrantBatch = (*ImageGrantService)(nil)
+var _ frontend.ImageGrantCatalogPage = (*ImageGrantService)(nil)

@@ -75,7 +75,7 @@ func TestConsolePreviewBroadcast(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ".ts") {
 			w.Header().Set("Content-Type", "video/mp2t")
-			http.ServeFile(w, r, segment)
+			serveFixtureFile(w, r, segment)
 			return
 		}
 		if r.URL.Path == "/outage" {

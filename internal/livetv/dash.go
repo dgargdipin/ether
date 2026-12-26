@@ -22,11 +22,12 @@ import (
 var dashURL = regexp.MustCompile(`(initialization|media)="([^"]+)"`)
 
 func (s *Service) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u *core.User) error {
-	ss, err := s.getSession(r.Context(), id, u)
+	ss, done, err := s.beginDelivery(r, id, u)
 	if err != nil {
 		writeStreamError(w, err)
 		return nil
 	}
+	defer done()
 	ss.mu.Lock()
 	ss.consumed = true
 	shared := ss.broadcast != nil
@@ -68,9 +69,7 @@ func (s *Service) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u
 	})
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != "HEAD" {
-		fmt.Fprint(w, body)
-	}
+	s.writeManifest(w, r, ss, body)
 	return nil
 }
 
@@ -165,9 +164,7 @@ func (s *Service) serveOwnedDASH(w http.ResponseWriter, r *http.Request, ss *ses
 	b.WriteString(`</MPD>`)
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
+	s.writeManifest(w, r, ss, b.String())
 	return true
 }
 
@@ -210,6 +207,7 @@ func (s *Service) serveOwnedDASHPart(w http.ResponseWriter, r *http.Request, ss 
 		}
 		w.Header().Set("Content-Type", tracks[rep].Kind+"/mp4")
 		w.Header().Set("Cache-Control", "no-store")
+		armWriteDeadline(w)
 		http.ServeContent(w, r, "init.mp4", time.Time{}, bytes.NewReader(isolated))
 		return
 	}
@@ -226,10 +224,11 @@ func (s *Service) serveOwnedDASHPart(w http.ResponseWriter, r *http.Request, ss 
 	if r.Method != http.MethodHead {
 		s.touchMedia(ss)
 	}
-	observed := s.observeMedia(w, ss)
+	observed := s.observeRequestedMedia(w, r, ss)
 	defer observed.done()
 	observed.Header().Set("Content-Type", tracks[rep].Kind+"/mp4")
 	observed.Header().Set("Cache-Control", "no-store")
+	armWriteDeadline(w)
 	http.ServeContent(observed, r, fmt.Sprintf("%d.m4s", seq), time.Time{}, bytes.NewReader(isolated))
 }
 
@@ -335,11 +334,12 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 }
 
 func (s *Service) ServeDASHPart(w http.ResponseWriter, r *http.Request, id string, u *core.User, rep, n int, init bool) {
-	ss, err := s.getSession(r.Context(), id, u)
+	ss, done, err := s.beginDelivery(r, id, u)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
+	defer done()
 	ss.mu.Lock()
 	shared := ss.broadcast != nil
 	ds := ss.dash
@@ -359,7 +359,7 @@ func (s *Service) ServeDASHPart(w http.ResponseWriter, r *http.Request, id strin
 			if r.Method != http.MethodHead {
 				s.touchMedia(ss)
 			}
-			observed := s.observeMedia(w, ss)
+			observed := s.observeRequestedMedia(w, r, ss)
 			defer observed.done()
 			dash.ServeMedia(observed, r, rep, n)
 		}
@@ -383,7 +383,7 @@ func (s *Service) ServeDASHPart(w http.ResponseWriter, r *http.Request, id strin
 	if init {
 		ds.ServeInit(w, r, rep)
 	} else {
-		observed := s.observeMedia(w, ss)
+		observed := s.observeRequestedMedia(w, r, ss)
 		defer observed.done()
 		ds.ServeMedia(observed, r, rep, n)
 	}
@@ -413,8 +413,6 @@ func (s *Service) serveCatchUpDASH(w http.ResponseWriter, r *http.Request, ss *s
 	})
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		_, _ = w.Write([]byte(body))
-	}
+	s.writeManifest(w, r, ss, body)
 	return nil
 }

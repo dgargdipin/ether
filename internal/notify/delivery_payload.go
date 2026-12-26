@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // deliveryPayload pairs one outbound message with the queue rows it represents.
@@ -25,7 +27,7 @@ func (s *Service) sendDelivery(ctx context.Context, c Channel, payload deliveryP
 		args = append(args, id)
 	}
 	ids := strings.Repeat("?,", len(payload.ids)-1) + "?"
-	_, err := s.db.ExecContext(ctx, `UPDATE notify_queue SET status=?,error=? WHERE status='sending' AND claimed_by=? AND id IN (`+ids+`)`, args...)
+	_, err := store.WorkDB(ctx, s.db).ExecContext(ctx, `UPDATE notify_queue SET status=?,error=? WHERE status='sending' AND claimed_by=? AND id IN (`+ids+`)`, args...)
 	return result, sendErr, err
 }
 

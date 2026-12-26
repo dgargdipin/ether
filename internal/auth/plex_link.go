@@ -38,6 +38,20 @@ func upsertPlexLink(ctx context.Context, tx *sql.Tx, plexID int64, display strin
 // backfillPlexLinks runs after all registered migrations, when auth_users is
 // guaranteed to exist. It is idempotent and refuses conflicting ownership.
 func backfillPlexLinks(ctx context.Context, db *sql.DB) error {
+	// Every start runs this; once each Plex viewer has its link there is
+	// nothing to write, so check that first without a write transaction.
+	// The links themselves record completion, including for viewers added
+	// later by an older node that does not yet maintain identity_links.
+	var missing bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM auth_users u WHERE u.plex_id IS NOT NULL AND u.origin<>'dlna_guest'
+ AND NOT EXISTS (SELECT 1 FROM identity_links l WHERE l.provider='plex' AND l.subject=CAST(u.plex_id AS TEXT)))`).Scan(&missing)
+	if err != nil {
+		return fmt.Errorf("auth: backfill Plex identities: %w", err)
+	}
+	if !missing {
+		return checkPlexLinkOwners(ctx, db)
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -49,15 +63,26 @@ func backfillPlexLinks(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("auth: backfill Plex identities: %w", err)
 	}
+	if err := checkPlexLinkOwners(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// checkPlexLinkOwners fails when a Plex identity is linked to a viewer
+// other than the one holding that Plex account.
+func checkPlexLinkOwners(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
 	var conflicts int
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM auth_users u JOIN identity_links l ON l.provider='plex' AND l.subject=CAST(u.plex_id AS TEXT) WHERE u.plex_id IS NOT NULL AND l.viewer_id<>u.id`).Scan(&conflicts)
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM auth_users u JOIN identity_links l ON l.provider='plex' AND l.subject=CAST(u.plex_id AS TEXT) WHERE u.plex_id IS NOT NULL AND l.viewer_id<>u.id`).Scan(&conflicts)
 	if err != nil {
 		return err
 	}
 	if conflicts != 0 {
 		return fmt.Errorf("auth: conflicting Plex identity ownership")
 	}
-	return tx.Commit()
+	return nil
 }
 
 // LinkPlex verifies a Plex account and its access to this server before

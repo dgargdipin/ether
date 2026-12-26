@@ -10,8 +10,10 @@ import (
 )
 
 func TestLiveSearchMigratesFromBothVersion34Schemas(t *testing.T) {
+	t.Parallel()
 	for _, parent := range []string{"staging", "beta"} {
 		t.Run(parent, func(t *testing.T) {
+			t.Parallel()
 			version := 34
 			if parent == "beta" {
 				version = 33
@@ -29,7 +31,7 @@ func TestLiveSearchMigratesFromBothVersion34Schemas(t *testing.T) {
 				normalized = `SELECT to_regprocedure('livetv_programme_search_text(text)') IS NOT NULL`
 				archiveIndexed = `SELECT to_regclass('livetv_archive_channels') IS NOT NULL`
 			} else {
-				db, err = store.Open(capped, t.TempDir())
+				db, err = store.OpenPath(capped, liveTVMigrationFixture(t))
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -61,7 +63,8 @@ func TestLiveSearchMigratesFromBothVersion34Schemas(t *testing.T) {
 				VALUES ('src', 'ÉTÉ', 'ÉTÉ TV', '["НОВОСТИ"]')`); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.Migrate(ctx, db); err != nil {
+			// The guide's next form drops the triggers this looks at.
+			if err := store.Migrate(store.WithMigrationCeiling(ctx, map[string]int{programmesRetired: 0}), db); err != nil {
 				t.Fatal(err)
 			}
 			check(normalized, true)

@@ -177,9 +177,6 @@ func perfMatrixFixture(t *testing.T, ctx context.Context, cache string) string {
 	if err == nil {
 		_, err = cat.RebuildRank(ctx)
 	}
-	if err == nil {
-		err = cat.ReplacePopularityIndexes(ctx)
-	}
 	if err != nil {
 		db.Close()
 		t.Fatal(err)

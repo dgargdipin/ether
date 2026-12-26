@@ -205,7 +205,7 @@ function SyncSection({ quality, onSaved }: { quality: Quality; onSaved: () => Pr
       {draft.enabled ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-sm font-medium text-fg">{t("Check for changes")}</span>
-          <div className="w-52">
+          <div className="w-full sm:w-52">
             <SearchSelect
               {...searchSelectLabels()}
               ariaLabel={t("Check for changes")}
@@ -488,7 +488,6 @@ function ProfileList({
     <>
       <Section
         title={t("Profiles")}
-
         actions={
           <Button size="sm" onClick={() => setImporting(true)}>
             <Plus size={14} /> {t("Add profile")}
@@ -518,7 +517,7 @@ function ProfileList({
                             <button
                               key={u.key}
                               type="button"
-                              className="rounded-full"
+                              className="inline-flex items-center rounded-full max-md:min-h-10"
                               aria-label={t("Open {name}", { name: u.label })}
                               onClick={() => openRule(u.open)}
                             >
@@ -549,7 +548,6 @@ function ProfileList({
         open={editing !== null}
         onClose={() => !saving && setEditing(null)}
         title={isNew ? t("New profile") : draft?.name || t("Profile")}
-
         subtabs={
           draft ? (
             <div className="[&>div]:mb-0">
@@ -584,7 +582,7 @@ function ProfileList({
                   })}
                 </p>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <div className="w-64 max-w-full">
+                  <div className="w-full max-w-full sm:w-64">
                     <SearchSelect
                       {...searchSelectLabels()}
                       value={replacement}
@@ -647,7 +645,7 @@ function ProfileList({
                         <li key={u.key}>
                           <button
                             type="button"
-                            className="flex w-full items-center justify-between gap-3 px-5 py-3 text-left text-sm font-medium text-fg hover:bg-bg-subtle/60"
+                            className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left text-sm font-medium text-fg hover:bg-bg-subtle/60 sm:px-5"
                             onClick={() => openRule(u.open)}
                           >
                             <span className="min-w-0">{u.label}</span>
@@ -661,7 +659,7 @@ function ProfileList({
                       ))}
                     </ul>
                   ) : null}
-                  <div className="px-5 py-3">
+                  <div className="px-4 py-3 sm:px-5">
                     <Button
                       variant="outline"
                       size="sm"
@@ -685,7 +683,7 @@ function ProfileList({
                     "Meta Quest headsets prefer 3D automatically unless turned off here.",
                   )}
                 >
-                  <div className="w-64 max-w-full">
+                  <div className="w-full max-w-full sm:w-64">
                     <SearchSelect
                       {...searchSelectLabels()}
                       ariaLabel={t("3D video")}
@@ -727,8 +725,8 @@ function ProfileList({
                   )
                 }
                 control={
-                  <span className="flex items-center gap-2">
-                    <span className="w-32">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="min-w-0 flex-1 sm:w-32 sm:flex-none">
                       <SearchSelect
                         {...searchSelectLabels()}
                         value={String(draft.minHeight)}
@@ -739,7 +737,7 @@ function ProfileList({
                       />
                     </span>
                     <span className="text-sm text-fg-muted">{t("to")}</span>
-                    <span className="w-32">
+                    <span className="min-w-0 flex-1 sm:w-32 sm:flex-none">
                       <SearchSelect
                         {...searchSelectLabels()}
                         value={String(draft.maxHeight)}
@@ -752,7 +750,7 @@ function ProfileList({
                   </span>
                 }
               />
-              <div className="grid gap-6 px-5 py-4 sm:grid-cols-2">
+              <div className="grid gap-6 px-4 py-4 sm:grid-cols-2 sm:px-5">
                 <fieldset className="min-w-0 space-y-2">
                   <legend className="text-sm font-medium text-fg">{t("Movies")}</legend>
                   {errors.minSizeMbPerMin || errors.maxSizeMbPerMin ? (

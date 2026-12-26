@@ -77,6 +77,121 @@ func TestHLSCopyReservesProviderCadenceBeforeFirstPlaylist(t *testing.T) {
 	}
 }
 
+type hangingRelay struct {
+	startingLiveRelay
+	closing, letGo, closed chan struct{}
+}
+
+func (h *hangingRelay) Close() error {
+	close(h.closing)
+	<-h.letGo
+	close(h.closed)
+	return nil
+}
+
+// An ffmpeg that hangs in a write to a slow disk can't be ended before that is through.
+// The producer that takes its place starts all the same, and the old one is ended.
+func TestRelayReplacementDoesNotWaitForAHangingProducer(t *testing.T) {
+	s := &Service{ctx: t.Context(), o: Options{Logger: slog.New(slog.DiscardHandler)}}
+	ss := &session{ctx: t.Context(), info: SessionInfo{ID: "slow-disk"}}
+	dec := core.Decision{Container: "mpegts", VideoCopy: true}
+	p := s.newRelayProducer(ss, core.MediaInfo{}, ss.caps, dec, relaySegment)
+	defer p.close()
+	old := &hangingRelay{closing: make(chan struct{}), letGo: make(chan struct{}), closed: make(chan struct{})}
+	canceled := false
+	if err := p.adopt("copy", old, func() { canceled = true }, core.MediaInfo{}, dec, relaySegment, true); err != nil {
+		t.Fatal(err)
+	}
+	next := &startingLiveRelay{}
+	if err := p.adopt("encode", next, func() {}, core.MediaInfo{}, core.Decision{Container: "mpegts", VideoCodec: "h264"}, relaySegment, true); err != nil {
+		t.Fatal(err)
+	}
+	// Here the old one still hangs.
+	if p.hls != core.HLSSession(next) || !canceled {
+		t.Fatalf("the new producer took over: %t, the old one was stopped: %t", p.hls == core.HLSSession(next), canceled)
+	}
+	<-old.closing
+	close(old.letGo)
+	<-old.closed
+}
+
+func TestVelaRelayCopyFallbackKeepsPlaylistMovingAfterFirstCut(t *testing.T) {
+	ctx := t.Context()
+	s := &Service{ctx: ctx, o: Options{Logger: slog.New(slog.DiscardHandler)}}
+	ss := &session{ctx: ctx, info: SessionInfo{ID: "vela-copy-fallback"}, caps: core.ClientCaps{Protocol: "vela"}}
+	info := core.MediaInfo{Container: "hls", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}
+	copyDecision := core.Decision{Container: transcode.ContainerFMP4, VideoCopy: true}
+	const cut = 2 * time.Second
+	p := s.newRelayProducer(ss, info, ss.caps, copyDecision, cut)
+	defer p.close()
+	tl := p.tl
+	clock := time.Now()
+	tl.now = func() time.Time { return clock }
+	tl.reserve, tl.startAheadSegs = 0, 0
+	tl.inputHealth = func() (UpstreamHealth, bool) { return UpstreamHealth{Connected: true, Kind: "hls"}, true }
+	tl.slates = func(slateProfile) *slateClip {
+		return &slateClip{ext: "m4s", dur: cut, initRes: "slate-init.mp4", init: []byte("slate-init"), data: []byte("slate")}
+	}
+	ingest := func() {
+		t.Helper()
+		if progress, err := p.ingest.step(ctx); err != nil || !progress {
+			t.Fatalf("relay ingest progress=%t, err=%v", progress, err)
+		}
+	}
+
+	copyHLS := &timedRelayHLS{seg2At: clock.Add(-time.Second)}
+	if err := p.adopt("copy", copyHLS, func() {}, info, copyDecision, cut, false); err != nil {
+		t.Fatal(err)
+	}
+	ingest()
+	initial := renderOwnedPlaylist(tl)
+	target, listed := parseOwned(t, []byte(initial))
+	if len(listed) != 2 || target != 2 {
+		t.Fatalf("unexpected opening playlist:\n%s", initial)
+	}
+
+	p.tl.producerChanging()
+	encodeDecision := core.Decision{Container: transcode.ContainerFMP4, VideoCodec: "h264"}
+	encodeHLS := &timedRelayHLS{initBox: []byte("encoded-init")}
+	if err := p.adopt("encode", encodeHLS, func() {}, info, encodeDecision, cut, false); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(cut)
+	ingest()
+	if len(tl.window) != 3 || tl.window[2].mapRes == tl.window[1].mapRes {
+		t.Fatal("the replacement's first cut did not publish with its own init section")
+	}
+
+	deadline := 5 * cut / 4
+	clock = clock.Add(deadline - time.Millisecond)
+	tl.tickLocked(clock)
+	if tl.nextSeq != 3 {
+		t.Fatal("published a hold before the encoded relay deadline")
+	}
+	clock = clock.Add(time.Millisecond)
+	tl.tickLocked(clock)
+	if tl.nextSeq != 4 || tl.slateSegments != 1 {
+		t.Fatalf("playlist stopped after the first encoded cut despite a healthy input; next=%d, holds=%d", tl.nextSeq, tl.slateSegments)
+	}
+
+	encodeHLS.seg2At = time.Now().Add(-time.Second)
+	clock = clock.Add(cut)
+	ingest()
+	body := renderOwnedPlaylist(tl)
+	recoveredTarget, segments := parseOwned(t, []byte(body))
+	if recoveredTarget != target || len(segments) != 5 || strings.Contains(body, "#EXT-X-ENDLIST") {
+		t.Fatalf("unexpected recovered playlist:\n%s", body)
+	}
+	for i, disc := range []int64{0, 0, 1, 2, 3} {
+		if segments[i].seq != int64(i) || segments[i].discSeq != disc {
+			t.Fatalf("segment %d lost continuity across the handoff:\n%s", i, body)
+		}
+	}
+	if resumed := tl.window[4]; resumed.origin != "encode" || resumed.mapRes != tl.window[2].mapRes {
+		t.Fatal("resumed media did not return to the replacement's init section")
+	}
+}
+
 func TestVelaRelayWaitsForOpeningMedia(t *testing.T) {
 	for _, videoCopy := range []bool{true, false} {
 		t.Run(fmt.Sprintf("copy=%t", videoCopy), func(t *testing.T) {
@@ -468,6 +583,10 @@ func (f *timedRelayHLS) ServePlaylist(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, b.String())
 }
 func (f *timedRelayHLS) ServeSegment(w http.ResponseWriter, r *http.Request, n int) {
+	if n == transcode.InitSegment {
+		f.ServeHTTP(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "video/mp4")
 	fmt.Fprintf(w, "seg-%d", n)
 }

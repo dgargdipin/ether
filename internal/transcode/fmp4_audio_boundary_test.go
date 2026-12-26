@@ -107,22 +107,42 @@ func TestIntegrationFMP4CopiedDolbyRestart(t *testing.T) {
 	}
 }
 
+// Exercise the encoder and platform reported in #1485. An encoder fallback
+// during the restart must fail the test even if its audio stays continuous.
+func TestIntegrationQSVHEVCFMP4RestartKeepsAudioContinuous(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows Quick Sync")
+	}
+	for _, fast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fast-start-%t", fast), func(t *testing.T) {
+			for _, codec := range []string{"ac3", "eac3"} {
+				t.Run(codec, func(t *testing.T) {
+					testFMP4CopiedDolbyRestart(t, AccelQSV, codec, fast)
+				})
+			}
+		})
+	}
+}
+
 func testFMP4CopiedDolbyRestart(t *testing.T, mode, codec string, fast bool) {
 	t.Helper()
 	opts := []Option{WithBuffering(4*time.Second, 0, 0)}
 	wantEncoder := "libx265"
-	if mode == AccelVideoToolbox {
+	switch mode {
+	case AccelVideoToolbox:
 		if runtime.GOOS != "darwin" {
 			t.Skip("requires VideoToolbox")
 		}
 		wantEncoder = "hevc_videotoolbox"
-	} else {
+	case AccelQSV:
+		wantEncoder = "hevc_qsv"
+	default:
 		opts = append(opts, WithoutHWDetection())
 	}
 	e := newRealEnv(t, opts...)
-	if mode == AccelVideoToolbox {
+	if mode != "software" {
 		if hw := e.m.HWAccel(); hw.Name != mode || !contains(hw.Encoders, wantEncoder) {
-			t.Skip("requires hardware HEVC encoding with VideoToolbox")
+			t.Skipf("requires %s as the selected hardware HEVC encoder", wantEncoder)
 		}
 	}
 	e.m.mu.Lock()

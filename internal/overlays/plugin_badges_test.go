@@ -3,6 +3,7 @@ package overlays
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -18,6 +19,55 @@ import (
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func explainBadgePlan(t *testing.T, ctx context.Context, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	if store.DialectOf(db) == store.Postgres {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := tx.QueryContext(ctx, "EXPLAIN "+query, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN failed: %v\nSQL: %s", err, query)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, line)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(lines, "\n")
+	}
+	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN failed: %v\nSQL: %s", err, query)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(details, " ")
+}
 
 func testPosterBytes(t *testing.T) []byte {
 	t.Helper()
@@ -76,24 +126,25 @@ func TestPluginBadgesFiftyTitlePageUsesSingleExtraQuery(t *testing.T) {
 	insertBadge("plug.fest", "awards", fmt.Sprintf("imdb:movie:%s", titles[49].IDs.IMDB), `["PALME D'OR"]`)
 	insertBadge("plug.disabled", "secret", titles[0].Key.String(), `["HIDDEN"]`)
 
-	// Verify SQLite uses plugin_poster_badges_title_key index for IN (...) lookups.
-	planRows, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT plugin_id, set_key, title_key, labels_json FROM plugin_poster_badges WHERE title_key IN (?,?,?)`,
-		titles[0].Key.String(), "tmdb:movie:1017", "imdb:movie:tt0001049")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var planDetails []string
-	for planRows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
+	// Verify both SQLite and PostgreSQL use plugin_poster_badges_title_key
+	// (and never a sequential scan) for IN (...) lookups.
+	plan := explainBadgePlan(t, ctx, db,
+		`SELECT plugin_id, set_key, title_key, labels_json FROM plugin_poster_badges WHERE title_key IN (?,?,?)`,
+		titles[0].Key.String(), "tmdb:movie:1017", "imdb:movie:tt0001049",
+	)
+	if store.DialectOf(db) == store.Postgres {
+		if strings.Contains(plan, "Seq Scan") {
+			t.Fatalf("postgres query plan used sequential scan:\n%s", plan)
 		}
-		planDetails = append(planDetails, detail)
-	}
-	_ = planRows.Close()
-	if !strings.Contains(strings.Join(planDetails, " "), "plugin_poster_badges_title_key") {
-		t.Fatalf("query plan did not use plugin_poster_badges_title_key: %v", planDetails)
+		if !strings.Contains(plan, "plugin_poster_badges_title_key") ||
+			!(strings.Contains(plan, "Index Scan") || strings.Contains(plan, "Index Only Scan") || strings.Contains(plan, "Bitmap Index Scan")) ||
+			!strings.Contains(plan, "Index Cond:") {
+			t.Fatalf("postgres query plan did not use plugin_poster_badges_title_key:\n%s", plan)
+		}
+	} else {
+		if !strings.Contains(plan, "plugin_poster_badges_title_key") || strings.Contains(plan, "SCAN plugin_poster_badges") {
+			t.Fatalf("query plan did not use plugin_poster_badges_title_key: %s", plan)
+		}
 	}
 
 	// 1) Baseline 50-title page when NO plugin badge sets are active.

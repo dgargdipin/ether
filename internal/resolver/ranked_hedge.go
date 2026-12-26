@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -17,6 +16,10 @@ const rankedSourceGrace = 2 * time.Second
 // RankedSourceGrace is how long a lead source may stay in flight before an
 // equivalent ready backup overtakes it or a stalled lead yields an extra slot.
 const RankedSourceGrace = rankedSourceGrace
+
+// RankedVideoLeadGrace gives a preferred picture the movie validation
+// budget before a ready lower-quality backup can take over.
+const RankedVideoLeadGrace = candidateBudget
 
 // A health check that downloads an NZB (or a torrent file) spends one of the
 // indexer's daily grabs. A second such check starts only as a hedge: when
@@ -30,6 +33,18 @@ const (
 	DefaultHealthHedgeDelay = defaultHealthHedgeDelay
 	MinHealthHedgeDelay     = minHealthHedgeDelay
 )
+
+const (
+	coldPlayCheckLimit = 3
+	coldPlayGrabDelay  = 600 * time.Millisecond
+)
+
+func coldPlayCheckWidth(race int) int {
+	if race > 0 {
+		return min(race, coldPlayCheckLimit)
+	}
+	return coldPlayCheckLimit
+}
 
 // SpendsGrab reports whether opening rel downloads from its indexer (a Usenet
 // NZB, or a torrent known only by its download link). Torrents with an info
@@ -67,19 +82,103 @@ func (s *Service) healthHedgeDelay(rel core.Release) time.Duration {
 	return defaultHealthHedgeDelay
 }
 
+// sameIPTVQuality keeps IPTV routing within the leading quality and playback band.
+func sameIPTVQuality(a, b candidate) bool {
+	return sameQuality(a, b) && sameStartupRankBand(a, b)
+}
+
+func (s *Service) preferredIPTV(rel core.Release) bool {
+	return rel.IsIPTVVOD() && preferredSource(s.resolverCfg().SourcePreference) == PreferIPTV
+}
+
 func (s *Service) immediateCachedHedge(lead, backup candidate, margin float64) bool {
-	return equivalentHedge(lead, backup, margin) && lead.keys.addonOrder == 0 &&
+	return !s.preferredIPTV(lead.rel) && equivalentHedge(lead, backup, margin) && lead.keys.addonOrder == 0 &&
 		protocolOf(lead.rel) == core.ProtocolTorrent && !s.knownCached(lead.rel) && s.knownCached(backup.rel)
 }
 
+const debridHealthyGrace = time.Second
+
+// A source preference gets a short wait once a usable copy has passed
+// health. Preserve explicit tiers, local priority and add-on ordering.
+func debridHasHealthyUsenetBackup(lead, backup candidate, margin float64) bool {
+	return protocolOf(lead.rel) == core.ProtocolTorrent && protocolOf(backup.rel) == core.ProtocolUsenet &&
+		!lead.rel.OpensOnDemand() && !backup.rel.OpensOnDemand() &&
+		lead.keys.addonOrder == 0 && backup.keys.addonOrder == 0 &&
+		!lead.localFirst && !backup.localFirst &&
+		!backup.fallback && !backup.belowScore && !backup.identityWeak && !backup.identityConflict &&
+		!backup.audioUnverified && backup.langOK && !backup.starved && backup.bandwidth >= 0 &&
+		sameTier(lead, backup) && backup.autoVideo <= lead.autoVideo && backup.rel.Score >= lead.rel.Score-margin &&
+		(!lead.preferredStereo || backup.preferredStereo) &&
+		core.SameReleaseCut(lead.rel.Info, backup.rel.Info) &&
+		releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup)
+}
+
+// sameStartupRankBand covers the quality and policy keys that a faster
+// health check cannot bypass. Provider speed and source protocol still break ties.
+func sameStartupRankBand(a, b candidate) bool {
+	return sameTier(a, b) && samePreferenceTier(a, b) &&
+		releasepolicy.Equivalent(a.policy, b.policy) && pluginKeysEqual(a, b) &&
+		a.bandwidth == b.bandwidth && a.identityWeak == b.identityWeak && a.identityConflict == b.identityConflict &&
+		a.rel.Info.Edition == b.rel.Info.Edition && compareQualityRanks(a, b) == 0
+}
+
 func equivalentHedge(lead, backup candidate, margin float64) bool {
-	return releaseparse.IsStereo(lead.rel.Info.Stereo3D) == releaseparse.IsStereo(backup.rel.Info.Stereo3D) &&
-		samePreferenceTier(lead, backup) && releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup) &&
-		!lead.verified && !cachedUsenetPrecedes(lead, backup) && backup.bandwidth >= lead.bandwidth &&
-		lead.identityWeak == backup.identityWeak && lead.identityConflict == backup.identityConflict &&
-		sameTier(backup, lead) &&
-		backup.rel.Info.Edition == lead.rel.Info.Edition &&
-		backup.rel.Score >= lead.rel.Score-margin
+	return sameStartupRankBand(lead, backup) &&
+		!lead.verified && !cachedUsenetPrecedes(lead, backup) && backup.rel.Score >= lead.rel.Score-margin
+}
+
+// graceHedge reports whether a ready backup may start once the lead has had
+// rankedSourceGrace. On a viewer's Auto Play a few format points, a repack or
+// a hybrid Dolby Vision copy are worth no longer wait than that.
+func graceHedge(ctx context.Context, lead, backup candidate, margin float64) bool {
+	if equivalentHedge(lead, backup, margin) {
+		return true
+	}
+	if !coldPlay(ctx) || backup.bandwidth < lead.bandwidth || backup.playbackSlowness > lead.playbackSlowness {
+		return false
+	}
+	backup.bandwidth, backup.playbackSlowness = lead.bandwidth, lead.playbackSlowness
+	backup.cf, backup.keys.revision, backup.hybridDV = lead.cf, lead.keys.revision, lead.hybridDV
+	return equivalentHedge(lead, backup, margin)
+}
+
+// playStartHedge returns when a ready backup may start although the lead is
+// better in more than graceHedge allows, or zero while it has to wait for the
+// lead. leadStarted is when the lead's check began.
+func playStartHedge(ctx context.Context, lead, backup candidate, leadStarted time.Time) time.Time {
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if p == nil || p.playDeadline.IsZero() || !coldPlay(ctx) || lead.verified ||
+		worseLanguageOrIdentity(lead, backup) || !p.identifying(lead.rel.ID) && !onlyWorsePicture(lead, backup) {
+		return time.Time{}
+	}
+	end := p.playDeadline
+	if fair := leadStarted.Add(minForegroundHealthCheck); fair.After(end) {
+		end = fair
+	}
+	return end
+}
+
+// worseLanguageOrIdentity reports whether backup lacks the audio or the
+// certainty of the right title that lead has. No start time makes up for it.
+func worseLanguageOrIdentity(lead, backup candidate) bool {
+	return lead.langOK != backup.langOK || lead.langRank != backup.langRank ||
+		lead.trackPreference != backup.trackPreference || lead.audioPenalty != backup.audioPenalty ||
+		backup.audioEvidence < lead.audioEvidence || backup.audioUnverified && !lead.audioUnverified ||
+		backup.audioKnownWrong && !lead.audioKnownWrong ||
+		backup.identityWeak && !lead.identityWeak || backup.identityConflict && !lead.identityConflict ||
+		lead.seasonEvidence && !backup.seasonEvidence || !core.SameReleaseCut(lead.rel.Info, backup.rel.Info)
+}
+
+// onlyWorsePicture reports whether the owner's order of sources, tiers and
+// rules treats both alike, so that picture quality alone puts lead first.
+func onlyWorsePicture(lead, backup candidate) bool {
+	return !lead.rel.OpensOnDemand() && lead.keys.addonOrder == 0 && backup.keys.addonOrder == 0 &&
+		lead.keys.sourceBand == backup.keys.sourceBand && lead.localFirst == backup.localFirst &&
+		lead.fallback == backup.fallback && lead.belowScore == backup.belowScore &&
+		lead.preferredStereo == backup.preferredStereo && backup.autoVideo <= lead.autoVideo &&
+		backup.playbackSlowness <= lead.playbackSlowness && backup.bandwidth >= lead.bandwidth &&
+		(lead.starved || !backup.starved) &&
+		releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup)
 }
 
 // equivalentGraceKey marks a viewer's Auto Play (set by Resolve). On it an

@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -25,7 +24,7 @@ import (
 // so they cannot hash: a new vocabulary row, written by this binary or an
 // older one, is appended to catalog_facet_id_queue, and the catalogue's fold
 // loop gives it its identifier (nameQueuedFacets). A lookup that misses also
-// hashes the queue, the last few seconds' new values, so it is exact
+// hashes the queue, the values written since the last fold, so it is exact
 // straight after an ingest. A whole vocabulary (the migration, a restore, a
 // bulk fixture) is named in identifier order, so the index is appended to
 // rather than written at random.
@@ -161,7 +160,7 @@ func rebuildFacetIDs(ctx context.Context, db queryExecer) error {
 func (c *Catalog) nameQueuedFacets(ctx context.Context) (int, error) {
 	named := 0
 	for ctx.Err() == nil {
-		limit := c.holds.facetNames.size(facetNameHold)
+		limit := facetWriteRows
 		n, err := c.nameQueueBatch(ctx, limit)
 		named += n
 		if err != nil || n < limit {
@@ -176,17 +175,17 @@ func (c *Catalog) nameQueuedFacets(ctx context.Context) (int, error) {
 // index pages, and a fixed 500 held the writer for seconds on a small host
 // (#804).
 func (c *Catalog) nameQueueBatch(ctx context.Context, limit int) (named int, err error) {
+	// Read before write: a write that queued nothing here still wakes
+	// the loop, and an empty queue must not take the writer.
+	var queued bool
+	if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_facet_id_queue)`).Scan(&queued); err != nil || !queued {
+		return 0, err
+	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	admitted := time.Now()
-	defer func() {
-		_ = tx.Rollback()
-		if err == nil && named > 0 {
-			c.holds.facetNames.observe(facetNameHold, named, time.Since(admitted))
-		}
-	}()
+	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `SELECT seq, kind, value FROM catalog_facet_id_queue ORDER BY seq LIMIT ?`, limit)
 	if err != nil {
 		return 0, err
@@ -289,7 +288,9 @@ func (c *Catalog) HasNamedFacet(ctx context.Context, kind, name string) (bool, e
 	var query string
 	switch kind {
 	case "genre":
-		query = `SELECT EXISTS(SELECT 1 FROM catalog_genres WHERE genre=?)`
+		// Ordering the first match by key lets the (genre, key) index
+		// supply it directly, even for a common genre in a generic plan.
+		query = `SELECT COALESCE((SELECT TRUE FROM catalog_genres WHERE genre=? ORDER BY key LIMIT 1), FALSE)`
 	case "studio":
 		query = `SELECT EXISTS(SELECT 1 FROM catalog_studio_names WHERE studio=? AND titles>0)`
 	default:

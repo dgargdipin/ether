@@ -23,6 +23,7 @@ type DiscMenuSessions interface {
 	Input(context.Context, DiscOwner, string, DiscInput) (DiscSession, error)
 	Delete(context.Context, DiscOwner, string)
 	Asset(context.Context, string, string, string) (DiscAsset, error)
+	HasSession(id string) bool
 	Stream(context.Context, string, string) (http.Handler, string, error)
 	Close()
 }

@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -57,6 +59,9 @@ func TestPendingHashContracts(t *testing.T) {
 		}
 	})
 	t.Run("total viewer budget", func(t *testing.T) {
+		if os.Getenv("ETHER_TEST_POSTGRES") != "" {
+			t.Skip("synctest bubbles cannot own PostgreSQL connections; the budget is store-independent")
+		}
 		env := newTestEnv(t)
 		rec := env.installHello(t, "1.0.0")
 		path := "/ether/v1/kinds/recording/match"
@@ -69,10 +74,18 @@ func TestPendingHashContracts(t *testing.T) {
 			}
 			return Response{Status: 200, Body: json.RawMessage(`{"pending":true,"retryInMs":999999}`)}, nil
 		}
-		resp, err := env.m.Call(context.Background(), rec.ID, Request{Path: path, Method: "POST", Body: json.RawMessage(`{"item":{"id":"one"}}`)})
-		if err != nil || resp.Status != 202 || calls.Load() > 6 {
-			t.Fatalf("budget: status=%d err=%v calls=%d", resp.Status, err, calls.Load())
-		}
+		// The 25 s budget runs on the bubble's clock: same retries and
+		// deadlines, no real wait.
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			resp, err := env.m.Call(context.Background(), rec.ID, Request{Path: path, Method: "POST", Body: json.RawMessage(`{"item":{"id":"one"}}`)})
+			if err != nil || resp.Status != 202 || calls.Load() > 6 {
+				t.Fatalf("budget: status=%d err=%v calls=%d", resp.Status, err, calls.Load())
+			}
+			if took := time.Since(start); took != ResolverTotal {
+				t.Fatalf("budget ended after %v, want %v", took, ResolverTotal)
+			}
+		})
 		health, err := env.m.store.health(context.Background(), rec.ID)
 		if err != nil || health.Status == "error" {
 			t.Fatalf("pending health: %+v %v", health, err)

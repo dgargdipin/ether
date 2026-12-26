@@ -101,6 +101,7 @@ type LibraryCollectionRebuiltPayload struct {
 	Added          int    `json:"added" event:"label=Added;desc=Number of titles newly added to the collection;example=5"`
 	Removed        int    `json:"removed" event:"label=Removed;desc=Number of titles removed from the collection;example=3"`
 	DurationMS     int64  `json:"durationMs" event:"label=Duration;desc=Time spent rebuilding the collection in milliseconds;duration_ms;unit=ms;example=820"`
+	Unchanged      bool   `json:"unchanged,omitempty" event:"label=Unchanged;desc=The rebuild added or removed no titles"`
 }
 
 type LibraryWatchlistSyncedPayload struct {

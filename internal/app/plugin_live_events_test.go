@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/screens"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -26,13 +28,15 @@ type fakeLiveEventsRuntime struct {
 	failing atomic.Bool
 }
 
+const unmatchedLiveGames = 52
+
 func (f *fakeLiveEventsRuntime) Call(_ context.Context, req plugins.Request) (plugins.Response, error) {
 	f.calls.Add(1)
 	if req.Path == "/ether/v1/live/main/events" {
 		if f.failing.Load() {
 			return plugins.Response{Status: http.StatusServiceUnavailable, Body: json.RawMessage(`{"error":"upstream timeout"}`)}, nil
 		}
-		body, _ := json.Marshal(core.LiveEventsResponse{
+		response := core.LiveEventsResponse{
 			NextPollSec: 30,
 			Events: []core.LiveEvent{
 				{
@@ -70,7 +74,18 @@ func (f *fakeLiveEventsRuntime) Call(_ context.Context, req plugins.Request) (pl
 					Status: core.LiveEventStatus{State: core.LiveEventStatePost, Detail: "Final"},
 				},
 			},
-		})
+		}
+		for i := range unmatchedLiveGames {
+			response.Events = append(response.Events, core.LiveEvent{
+				ID:     fmt.Sprintf("ev-filler-%02d", i),
+				Feed:   "main",
+				League: response.Events[0].League,
+				Title:  fmt.Sprintf("Unmatched game %02d", i),
+				Start:  response.Events[0].Start,
+				Status: core.LiveEventStatus{State: core.LiveEventStateIn, Close: true},
+			})
+		}
+		body, _ := json.Marshal(response)
 		return plugins.Response{Status: http.StatusOK, Body: body}, nil
 	}
 	if req.Path == "/ether/health" {
@@ -183,8 +198,7 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 		Item:      livetv.Item{Title: "North vs South"},
 	}
 	progBytes, _ := json.Marshal(prog)
-	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?, ?, ?, ?, ?)`,
-		"src-1", prog.ChannelID, prog.Start.UnixMilli(), prog.End.UnixMilli(), string(progBytes)); err != nil {
+	if _, err := livetvtest.InsertAiring(ctx, db, "src-1", prog.ChannelID, prog.Start.UnixMilli(), prog.End.UnixMilli(), string(progBytes)); err != nil {
 		t.Fatalf("insert programme: %v", err)
 	}
 
@@ -236,13 +250,14 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	req, _ := http.NewRequestWithContext(sseCtx, http.MethodPost, srv.URL+"/community.example.live/live-events?limit=5", nil)
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodPost, srv.URL+"/community.example.live/live-events?allLive=1", nil)
 	resp, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatalf("SSE connect: %v", err)
 	}
 	reader := bufio.NewReader(resp.Body)
 	var populated pluginLiveEventsOverview
+	const liveCount = unmatchedLiveGames + 1
 	for i := 0; i < 10; i++ {
 		line, rerr := reader.ReadString('\n')
 		if rerr != nil {
@@ -252,7 +267,7 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 			if err := json.Unmarshal([]byte(strings.TrimSpace(payload)), &populated); err != nil {
 				t.Fatalf("decode SSE overview: %v", err)
 			}
-			if len(populated.Events) == 2 {
+			if populated.LiveCount == liveCount {
 				break
 			}
 		}
@@ -260,12 +275,25 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 	sseCancel()
 	_ = resp.Body.Close()
 
-	if len(populated.Events) != 2 || populated.LiveCount != 1 || populated.UpcomingCount != 1 || populated.TotalEvents != 3 {
-		t.Fatalf("populated overview = events:%d live:%d upcoming:%d total:%d, want 2/1/1/3",
-			len(populated.Events), populated.LiveCount, populated.UpcomingCount, populated.TotalEvents)
+	if len(populated.Events) != liveCount || populated.LiveCount != liveCount || populated.UpcomingCount != 1 || populated.TotalEvents != liveCount+2 {
+		t.Fatalf("populated overview = events:%d live:%d upcoming:%d total:%d, want %d/%d/1/%d",
+			len(populated.Events), populated.LiveCount, populated.UpcomingCount, populated.TotalEvents, liveCount, liveCount, liveCount+2)
 	}
-	if populated.Events[0].ID != "community.example.live:main:ev-live" || populated.Events[0].WatchCount != 1 {
-		t.Fatalf("first event = %+v, want ev-live with watchCount=1", populated.Events[0])
+	for _, ev := range populated.Events[:unmatchedLiveGames] {
+		if ev.WatchCount != 0 {
+			t.Fatalf("unmatched event %s has %d watch targets", ev.ID, ev.WatchCount)
+		}
+	}
+	playable := populated.Events[unmatchedLiveGames]
+	if playable.ID != "community.example.live:main:ev-live" || playable.WatchCount != 1 {
+		t.Fatalf("last event = %+v, want ev-live with watchCount=1", playable)
+	}
+	if w := playable.Watch; len(w) != 1 || w[0].Kind != "channel" || w[0].ChannelID != "ch-net1" ||
+		w[0].Name != "NET1 HD" || w[0].Number != "10" || !w[0].Available {
+		t.Fatalf("watch targets = %+v, want NET1 HD (10)", w)
+	}
+	if raw, _ := json.Marshal(playable); strings.Contains(string(raw), "example.invalid") {
+		t.Fatalf("watch targets leaked a stream URL: %s", raw)
 	}
 	if len(populated.Feeds) != 1 || len(populated.Feeds[0].Leagues) != 2 || populated.Feeds[0].EntityTotal != 4 {
 		t.Fatalf("feed summary = %+v, want 2 leagues and 4 entities", populated.Feeds)
@@ -274,8 +302,21 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 		t.Fatalf("screens = %+v, want published Events Hub on Vela", populated.Screens)
 	}
 
-	// 4. Subsequent JSON GET with limit=1 returns cached live event without extra plugin calls.
+	// 4. JSON GET can return all live events or respect an explicit limit without polling the plugin.
 	callsBefore := rt.calls.Load()
+	allRec := httptest.NewRecorder()
+	h.ServeHTTP(allRec, httptest.NewRequest(http.MethodGet, "/community.example.live/live-events?allLive=1", nil))
+	if allRec.Code != http.StatusOK {
+		t.Fatalf("GET all live events = %d: %s", allRec.Code, allRec.Body.String())
+	}
+	var all pluginLiveEventsOverview
+	if err := json.Unmarshal(allRec.Body.Bytes(), &all); err != nil {
+		t.Fatalf("decode all live events: %v", err)
+	}
+	if len(all.Events) != liveCount || all.Events[unmatchedLiveGames].ID != playable.ID ||
+		all.Events[unmatchedLiveGames].WatchCount != 1 {
+		t.Fatalf("GET all live events = %d events, want %d with the last event playable", len(all.Events), liveCount)
+	}
 	warmRec := httptest.NewRecorder()
 	h.ServeHTTP(warmRec, httptest.NewRequest(http.MethodGet, "/community.example.live/live-events?limit=1", nil))
 	if warmRec.Code != http.StatusOK {

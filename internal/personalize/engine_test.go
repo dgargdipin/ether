@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/plextimeline"
+	"github.com/braedonsaunders/ether/internal/homepublish"
 	"github.com/braedonsaunders/ether/internal/state"
 )
 
@@ -25,19 +26,10 @@ func hubIDsOf(hubs []core.Hub) []string {
 func TestEngineServesGenericUntilBuilt(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.Workers = 1 })
 	ctx := context.Background()
-	// New queues the generic model at startup; wait for it.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		h.e.mu.Lock()
-		g := h.e.models[genericID]
-		h.e.mu.Unlock()
-		if g != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("generic model never built")
-		}
-		time.Sleep(5 * time.Millisecond)
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := waitGenericReady(h.e, wait); err != nil {
+		t.Fatal(err)
 	}
 	sciFiFan(h, 1)
 
@@ -73,9 +65,7 @@ func TestEngineServesGenericUntilBuilt(t *testing.T) {
 func TestEngineHubsServedFromCache(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := context.Background()
-	// New queues the generic model independently of the viewer's synchronous
-	// rebuild. Finish that startup work before measuring catalogue calls, or
-	// its background reads are incorrectly attributed to cached Home requests.
+	// Publish the shared fallback before measuring cache-only Home reads.
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := waitGenericReady(h.e, waitCtx); err != nil {
@@ -117,10 +107,40 @@ func TestEngineHubsServedFromCache(t *testing.T) {
 	}
 }
 
+func TestPageRefreshesSharedModelOnlyWhenNeeded(t *testing.T) {
+	ready := make(chan struct{})
+	h := newHarness(t, func(o *Options) { o.Ready = ready })
+	ctx := t.Context()
+	if err := homepublish.LibraryChanged(ctx, h.db); err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 1}
+	personal := &userModel{user: *viewer, builtAt: testNow, libraryRevision: 1}
+	shared := &userModel{generic: true, builtAt: testNow}
+	h.e.mu.Lock()
+	h.e.models[viewer.ID], h.e.models[genericID] = personal, shared
+	h.e.mu.Unlock()
+
+	hc := hubContext(testNow, core.DeviceTV)
+	hc.SectionID = 1
+	got, _ := h.e.modelForPage(ctx, viewer, hc, "", false)
+	if got != personal || h.e.BackgroundBusy() != 0 {
+		t.Fatalf("page using the personal model queued work: selected personal = %t, busy = %d", got == personal, h.e.BackgroundBusy())
+	}
+
+	h.e.modelForPage(ctx, viewer, hc, "", true)
+	h.e.mu.Lock()
+	queued := h.e.flights[genericID] != nil
+	h.e.mu.Unlock()
+	if !queued {
+		t.Fatal("page using the shared chart did not queue a refresh for its old library revision")
+	}
+}
+
 // TestUnguardedHomeSampleCountsStartupBuild shows the cache measurement
 // counting catalogue work that was only paused, then shows the same Home
 // calls stay at zero once that startup build has been waited out.
-func TestUnguardedHomeSampleCountsStartupBuild(t *testing.T) {
+func TestHomeBuildStartsOnUse(t *testing.T) {
 	hold := make(chan struct{})
 	reached := make(chan struct{})
 	var once sync.Once
@@ -131,14 +151,23 @@ func TestUnguardedHomeSampleCountsStartupBuild(t *testing.T) {
 		cat.holdSources = hold
 		cat.sourcesHeld = reached
 	})
+	h.e.mu.Lock()
+	startupFlight := h.e.flights[genericID]
+	h.e.mu.Unlock()
+	if startupFlight != nil {
+		t.Fatal("startup queued a generic model")
+	}
+	if _, err := h.e.HomeHubsFor(t.Context(), nil, hubContext(testNow, core.DeviceTV), 12); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-reached:
 	case <-time.After(10 * time.Second):
-		t.Fatal("startup generic build did not reach a catalogue source")
+		t.Fatal("first-use generic build did not reach a catalogue source")
 	}
 	paused := catalogueSources(h.cat)
 	if paused != 0 {
-		t.Fatalf("startup source calls were counted while held: %d", paused)
+		t.Fatalf("first-use source calls were counted while held: %d", paused)
 	}
 	release()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -147,7 +176,7 @@ func TestUnguardedHomeSampleCountsStartupBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := catalogueSources(h.cat); got <= paused {
-		t.Fatalf("paused startup build added no catalogue calls (%d -> %d); an unguarded sample would not have been contaminated", paused, got)
+		t.Fatalf("paused first-use build added no catalogue calls (%d -> %d); an unguarded sample would not have been contaminated", paused, got)
 	}
 	sciFiFan(h, 1)
 	u := core.User{ID: 1}
@@ -159,7 +188,7 @@ func TestUnguardedHomeSampleCountsStartupBuild(t *testing.T) {
 		}
 	}
 	if after := catalogueSources(h.cat); after != before {
-		t.Fatalf("Home after waiting for startup hit the catalogue sources %d times", after-before)
+		t.Fatalf("Home after publication hit the catalogue sources %d times", after-before)
 	}
 }
 
@@ -167,28 +196,25 @@ func catalogueSources(c *fakeCatalog) int {
 	return c.callCount("similar") + c.callCount("list") + c.callCount("browse")
 }
 
-// waitGenericReady blocks until the startup generic model is installed and
-// its build flight is gone. The bound is ctx; it does not poll.
+// waitGenericReady explicitly requests the shared artifact for this fixture.
 func waitGenericReady(e *Engine, ctx context.Context) error {
+	e.readPublishedModel(ctx, genericID)
 	e.mu.Lock()
-	f := e.flights[genericID]
-	ready := e.models[genericID] != nil && f == nil
+	ready := e.models[genericID] != nil
 	e.mu.Unlock()
 	if ready {
 		return nil
 	}
-	if f == nil {
-		return errors.New("generic startup build is not running and no model is installed")
-	}
+	f := e.ensureModel(genericID)
 	select {
 	case <-f.done:
 	case <-ctx.Done():
-		return fmt.Errorf("generic startup build did not finish: %w", ctx.Err())
+		return fmt.Errorf("generic model build did not finish: %w", ctx.Err())
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.models[genericID] == nil {
-		return errors.New("generic startup build finished without a model")
+		return errors.New("generic model build finished without a model")
 	}
 	return nil
 }
@@ -422,6 +448,9 @@ func TestInsightsAndActivity(t *testing.T) {
 		t.Fatalf("three days ago = %+v", days[26])
 	}
 
+	if err := h.e.refreshViewerStats(ctx, true); err != nil {
+		t.Fatal(err)
+	}
 	stats, err := h.e.ViewerStats(ctx, []int64{1, 2, 3})
 	if err != nil {
 		t.Fatal(err)

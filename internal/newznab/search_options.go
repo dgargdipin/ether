@@ -84,12 +84,17 @@ type searchFlight struct {
 	incomplete bool
 	gapUntil   time.Time
 	private    []string
+	// keep is the leader's coverage when Keep's own refusals were all it
+	// missed (core.SearchCoverage.KeepRefusalsOnly); set before done closes.
+	keep *core.SearchCoverage
 	// partial records that the leader's source reported its answer partial
 	// (core.NoteSourcePartial); set before done closes.
 	partial bool
 	// admitted records that the leader's request was admitted by the
 	// indexer (noteSearchAdmitted).
 	admitted atomic.Bool
+	// Totals across the HTTP attempts made by this flight, including retries.
+	budgetTime, headerTime, settlementTime atomic.Int64
 }
 
 type searchSlot struct {
@@ -97,6 +102,7 @@ type searchSlot struct {
 	id             string
 	name           string
 	configuredName string
+	skipReason     string
 	skipped        bool
 	started        time.Time
 	finished       bool
@@ -167,6 +173,7 @@ func (m *Manager) EnabledIndexers() []core.IndexerSearchStatus {
 			Indexer:        cl.Name(),
 			ConfiguredName: cfg.Name,
 			Kind:           indexerKind(cfg),
+			TorrentSource:  cfg.IsTorrent(),
 		}
 		if h := m.timingHistory[id]; h != nil && h.hasSample {
 			med := medianInt64(h.samples)
@@ -217,7 +224,8 @@ func omitIndexerTiming(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, core.ErrForegroundOnly) || errors.Is(err, ErrIndexerPaused) || errors.Is(err, ErrCategoryUnsupported)
 }
 
-func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string) {
+// indexerHealthLocked returns or creates the health entry while searchTimingMu is held.
+func (m *Manager) indexerHealthLocked(id string) *indexerTimingHistory {
 	if m.timingHistory == nil {
 		m.timingHistory = map[string]*indexerTimingHistory{}
 	}
@@ -226,6 +234,11 @@ func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string)
 		h = &indexerTimingHistory{}
 		m.timingHistory[id] = h
 	}
+	return h
+}
+
+func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string) {
+	h := m.indexerHealthLocked(id)
 	h.samples = append(h.samples, ms)
 	if len(h.samples) > maxIndexerTimingSamples {
 		h.samples = append(h.samples[:0], h.samples[len(h.samples)-maxIndexerTimingSamples:]...)
@@ -234,6 +247,9 @@ func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string)
 	h.hasSample = true
 	h.lastError = errCode
 }
+
+// ErrBackgroundSourcePluginSearch reports a source plugin skipped by the background search policy.
+var ErrBackgroundSourcePluginSearch = fmt.Errorf("%s: %w", core.IndexerSkipReasonBackgroundPlugin, core.ErrForegroundOnly)
 
 func buildIndexerStatus(ctx context.Context, id, name, configuredName string, res []core.Release, err error, dur time.Duration) core.IndexerSearchStatus {
 	st := core.IndexerSearchStatus{
@@ -246,6 +262,10 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 		switch {
 		case errors.Is(err, core.ErrForegroundOnly):
 			st.Status = core.IndexerStatusSkipped
+			st.Reason = core.IndexerSkipReasonCacheOnly
+			if errors.Is(err, ErrBackgroundSourcePluginSearch) {
+				st.Reason = core.IndexerSkipReasonBackgroundPlugin
+			}
 			st.MS = 0
 		case errors.Is(err, ErrIndexerPaused):
 			st.Status = core.IndexerStatusSkipped
@@ -255,6 +275,7 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 			// A backend that does not answer the category was never asked.
 			st.Status = core.IndexerStatusSkipped
 			st.Error = classifyIndexerError(err)
+			st.Reason = core.IndexerSkipReasonCategory
 			st.MS = 0
 		case errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)):
 			st.Status = core.IndexerStatusTimedOut
@@ -266,6 +287,9 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 	}
 	st.Status = core.IndexerStatusAnswered
 	st.Results = len(res)
+	st.NonTorrentOnly = len(res) > 0 && !slices.ContainsFunc(res, func(rel core.Release) bool {
+		return rel.Protocol != core.ProtocolHTTP && rel.Protocol != core.ProtocolUsenet
+	})
 	return st
 }
 
@@ -315,9 +339,12 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 		}
 		id := cl.indexerID()
 		name := cl.Name()
-		skipped := skipIndexerForRequest(ctx, req, cfg, id) ||
-			matchesIndexerFilter(skipSet, id, name) ||
-			(len(onlySet) > 0 && !matchesIndexerFilter(onlySet, id, name))
+		reason := indexerRequestSkipReason(ctx, req, cfg, id)
+		if reason == "" && (matchesIndexerFilter(skipSet, id, name) ||
+			(len(onlySet) > 0 && !matchesIndexerFilter(onlySet, id, name))) {
+			reason = core.IndexerSkipReasonFiltered
+		}
+		skipped := reason != ""
 		if skipped {
 			skipIDs[id] = true
 		} else {
@@ -328,6 +355,7 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 			id:             id,
 			name:           name,
 			configuredName: cfg.Name,
+			skipReason:     reason,
 			skipped:        skipped,
 		})
 	}
@@ -338,15 +366,7 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 	m.logSearchAdmission(ctx)
 
 	if active == 0 {
-		statuses := make([]core.IndexerSearchStatus, len(slots))
-		for i, s := range slots {
-			statuses[i] = core.IndexerSearchStatus{
-				IndexerID: s.id,
-				Indexer:   s.name,
-				Status:    core.IndexerStatusSkipped,
-				MS:        0,
-			}
-		}
+		_, statuses, _, _ := snapshotSearchSlots(slots, time.Time{}, core.IndexerStatusTimedOut)
 		return SearchResult{Indexers: statuses}, nil
 	}
 
@@ -723,8 +743,11 @@ func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req
 // than it would alone. OwnSourceRequests turns both off.
 func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core.Release), run func(context.Context) ([]core.Release, error)) ([]core.Release, error) {
 	fg := key + "|fg"
+	if keepFlight(ctx) {
+		fg += "|keep"
+	}
 	key = fg
-	background := backgroundSearch(ctx)
+	background := backgroundFlight(ctx)
 	if background {
 		key += "|bg"
 	}
@@ -804,7 +827,9 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 			rctx, partial := core.WithSourcePartial(rctx)
 			defer func() {
 				f.results, f.err, f.private = slices.Clone(res), err, private.Hashes()
-				if until, gapOnly := coverage.GapOnly(); gapOnly {
+				if coverage.KeepRefusalsOnly() {
+					f.keep = coverage
+				} else if until, gapOnly := coverage.GapOnly(); gapOnly {
 					f.gapUntil = until
 				} else {
 					f.incomplete = coverage.Incomplete()
@@ -815,7 +840,14 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 				}
 				if play && f.admitted.Load() {
 					core.NoteSourceOwn(ctx)
-					g.note("own request", "duration_ms", time.Since(started).Milliseconds(), "success", err == nil)
+					elapsed := time.Since(started)
+					attrs := []any{"duration_ms", elapsed.Milliseconds(), "success", err == nil}
+					if budget := time.Duration(f.budgetTime.Load()); elapsed >= time.Second && budget > 0 {
+						attrs = append(attrs, "budget_ms", budget.Milliseconds(),
+							"http_headers_ms", time.Duration(f.headerTime.Load()).Milliseconds(),
+							"settlement_ms", time.Duration(f.settlementTime.Load()).Milliseconds())
+					}
+					g.note("own request", attrs...)
 				}
 				g.mu.Lock()
 				delete(g.active, key)
@@ -849,7 +881,7 @@ type recentAnswer struct {
 // answer: no error, nothing missing or partial. Set fields are read after
 // done closes, or by the flight itself before it does.
 func (f *searchFlight) whole() bool {
-	return f.admitted.Load() && f.err == nil && !f.incomplete && f.gapUntil.IsZero() && !f.partial
+	return f.admitted.Load() && f.err == nil && !f.incomplete && f.gapUntil.IsZero() && f.keep == nil && !f.partial
 }
 
 func (g *searchFlights) rememberLocked(key string, f *searchFlight) {
@@ -909,7 +941,9 @@ func (f *searchFlight) follow(ctx context.Context, arrived func([]core.Release))
 
 // noteCoverage notes on ctx what the flight's request missed.
 func (f *searchFlight) noteCoverage(ctx context.Context) {
-	if f.incomplete {
+	if f.keep != nil {
+		core.NoteKeepRefusals(ctx, f.keep)
+	} else if f.incomplete {
 		core.NoteSearchIncomplete(ctx)
 	} else if !f.gapUntil.IsZero() {
 		core.NoteSearchGap(ctx, f.gapUntil)
@@ -928,6 +962,7 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 	for i, s := range slots {
 		if s.client != nil && !s.client.Config().Enabled {
 			s.skipped = true
+			s.skipReason = core.IndexerSkipReasonDisabled
 		}
 		st := core.IndexerSearchStatus{
 			IndexerID:      s.id,
@@ -935,11 +970,12 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 			ConfiguredName: s.configuredName,
 		}
 		if !s.skipped && s.finished {
-			failures.add(s.err, s.configuredName)
+			failures.add(s.err, s.name)
 		}
 		switch {
 		case s.skipped:
 			st.Status = core.IndexerStatusSkipped
+			st.Reason = s.skipReason
 			st.MS = 0
 		case !s.finished:
 			st.Status = unfinishedStatus
@@ -954,17 +990,8 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 					Indexer:   s.name,
 				})
 			}
-		case errors.Is(s.err, core.ErrForegroundOnly):
-			st.Status = core.IndexerStatusSkipped
-			st.MS = 0
-		case s.err != nil && errors.Is(s.err, ErrIndexerPaused):
-			st.Status = core.IndexerStatusSkipped
-			st.Reason = core.IndexerSkipReasonPaused
-			st.MS = 0
-		case errors.Is(s.err, ErrCategoryUnsupported):
-			st.Status = core.IndexerStatusSkipped
-			st.Error = classifyIndexerError(s.err)
-			st.MS = 0
+		case errors.Is(s.err, core.ErrForegroundOnly), errors.Is(s.err, ErrIndexerPaused), errors.Is(s.err, ErrCategoryUnsupported):
+			st = buildIndexerStatus(context.Background(), s.id, s.name, s.configuredName, s.results, s.err, s.duration)
 		case s.err != nil:
 			hasError = true
 			st.MS = max(int64(0), s.duration.Milliseconds())
@@ -1064,13 +1091,14 @@ func classifyIndexerError(err error) string {
 	case errors.Is(err, ErrCategoryUnsupported):
 		return "category_unsupported"
 	}
+	if errors.Is(err, core.ErrSourceAuth) {
+		return "auth_failed"
+	}
 	var ae *APIError
 	if errors.As(err, &ae) {
 		switch {
 		case ae.Budget:
 			return "budget_exhausted"
-		case ae.Code == http.StatusUnauthorized || ae.Code == http.StatusForbidden || ae.Code == 100 || ae.Code == 101 || ae.Code == 102:
-			return "auth_failed"
 		case ae.Code == http.StatusTooManyRequests:
 			return "rate_limited"
 		case ae.Code >= 500 && ae.Code < 600:

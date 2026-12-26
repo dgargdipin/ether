@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"slices"
 	"strings"
@@ -99,6 +101,13 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 		fullInfo.Seasons = folderSeasons
 	}
 	matchesEpisode := func(info core.ReleaseInfo) bool {
+		req := broadcastSearchRequest(title)
+		if match, targeted := releaseparse.BroadcastFileMatch(info, p.Target); targeted {
+			return match && p.Target.AirDate == req.Released.UTC().Format(time.DateOnly)
+		}
+		if date, reason := releaseparse.BroadcastMatch(core.Release{Info: info}, req); !date.IsZero() {
+			return reason == ""
+		}
 		if releaseparse.AbsoluteConflict(info, absolute) {
 			return false
 		}
@@ -141,20 +150,109 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 	return true
 }
 
+const playbackIdentityFailureTTL = 5 * time.Minute
+
+type playbackIdentityKey struct {
+	title   core.RatingKey
+	order   core.EpisodeOrder
+	release string
+	name    string
+	target  [sha256.Size]byte
+}
+
+type playbackIdentityFailure struct {
+	until time.Time
+	err   error
+}
+
+type playbackIdentityFailures struct {
+	mu    sync.Mutex
+	cache *lru.Cache[playbackIdentityKey, playbackIdentityFailure]
+}
+
+func identityFailureKey(title *core.Title, rel core.Release) playbackIdentityKey {
+	// The same pack or release ID can be resolved to a different file target.
+	target, _ := json.Marshal(rel.Target)
+	return playbackIdentityKey{title.Key, title.EpisodeOrder.Normalized(), rel.ID, rel.Name, sha256.Sum256(target)}
+}
+
+func (m *Manager) rememberPlaybackIdentityFailure(key playbackIdentityKey, err error) {
+	if !key.title.Valid() || key.release == "" {
+		return
+	}
+	failures := &m.identityFailures
+	failures.mu.Lock()
+	defer failures.mu.Unlock()
+	if failures.cache == nil {
+		failures.cache = lru.New(lru.Options[playbackIdentityKey, playbackIdentityFailure]{MaxEntries: 4096})
+	}
+	failures.cache.Add(key, playbackIdentityFailure{m.now().Add(playbackIdentityFailureTTL), err})
+}
+
+func (m *Manager) checkCandidateIdentity(ctx context.Context, title *core.Title, rel core.Release, payload []byte) error {
+	key := identityFailureKey(title, rel)
+	failures := &m.identityFailures
+	failures.mu.Lock()
+	var previous playbackIdentityFailure
+	if failures.cache != nil {
+		previous, _ = failures.cache.Get(key)
+	}
+	failures.mu.Unlock()
+	if m.now().Before(previous.until) {
+		return previous.err
+	}
+
+	var reason string
+	if len(payload) == 0 {
+		// The shared open boundary still runs the catalogue-backed subtitle
+		// and movie checks. Fresh descriptors may also supply a missing target.
+		if title.Type == core.TypeEpisode {
+			if _, dated := releaseparse.ReleaseBroadcastDate(rel, broadcastSearchRequest(title)); dated {
+				return nil // open has the catalogue numbering and schedule check
+			}
+			reason = m.releaseMatchRejection(withSkipSubtitleTitleScan(ctx), rel, title)
+			if reason == "torrent_target_identity" {
+				return nil
+			}
+		}
+	} else if !payloadMatchesTitle(payload, title) {
+		reason = "episode_file"
+	}
+	err := playbackIdentityError(title, reason)
+	if err != nil && ctx.Err() == nil {
+		m.rememberPlaybackIdentityFailure(key, err)
+	}
+	return err
+}
+
+func playbackIdentityError(title *core.Title, reason string) error {
+	switch {
+	case reason == "":
+		return nil
+	case reason == releaseparse.ReasonAirDateMismatch:
+		return fmt.Errorf("%w: %s", core.ErrReleaseIdentity, reason)
+	case title != nil && title.Type == core.TypeMovie:
+		return core.ErrReleaseIdentity
+	default:
+		return fmt.Errorf("%w: release does not match requested episode", core.ErrReleaseIdentity)
+	}
+}
+
 type identityRejectionLogs struct {
 	mu   sync.Mutex
 	last *lru.Cache[string, time.Time]
 }
 
 func (m *Manager) releaseMatchesTitle(ctx context.Context, rel core.Release, title *core.Title) bool {
+	return m.releaseMatchRejection(ctx, rel, title) == ""
+}
+
+func (m *Manager) releaseMatchRejection(ctx context.Context, rel core.Release, title *core.Title) string {
 	reason := m.releaseIdentityRejection(ctx, rel, title)
-	if reason == "" {
-		return true
-	}
-	if m.log != nil && m.identityLogs.allow(rel.Name, time.Now()) {
+	if reason != "" && m.log != nil && m.identityLogs.allow(rel.Name, time.Now()) {
 		m.log.Info("playback: release identity rejected", "reason", reason, "release", rel.Name, "season", title.Season, "episode", title.Episode)
 	}
-	return false
+	return reason
 }
 
 func (l *identityRejectionLogs) allow(release string, now time.Time) bool {
@@ -168,6 +266,23 @@ func (l *identityRejectionLogs) allow(release string, now time.Time) bool {
 	}
 	l.last.Add(release, now)
 	return true
+}
+
+func broadcastSearchRequest(title *core.Title) core.SearchRequest {
+	return core.SearchRequest{
+		Type: title.Type, Season: title.Season, Episode: title.Episode,
+		Released: cmp.Or(title.EpisodeAirDate, title.Released), Anime: title.IsAnime(),
+		Daily: releaseparse.HasBroadcastMetadata(title),
+	}
+}
+
+func (m *Manager) broadcastReleaseMatch(ctx context.Context, title *core.Title, rel core.Release) (time.Time, string) {
+	if validator, ok := m.deps.Resolver.(interface {
+		BroadcastReleaseMatch(context.Context, *core.Title, core.Release) (time.Time, string)
+	}); ok {
+		return validator.BroadcastReleaseMatch(ctx, title, rel)
+	}
+	return releaseparse.BroadcastMatch(rel, broadcastSearchRequest(title))
 }
 
 // releaseIdentityRejection applies the same identity constraints to fresh,
@@ -195,11 +310,15 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 		if checker, ok := m.deps.Resolver.(interface {
 			MovieReleaseTitleConflicts(context.Context, *core.Title, core.Release) bool
 		}); ok && checker.MovieReleaseTitleConflicts(ctx, title, rel) {
-			return "name_matches_another_movie"
+			return "movie_title_mismatch"
 		}
 	}
 	if title.Type != core.TypeEpisode {
 		return ""
+	}
+	if rel.Target != nil && rel.Target.CrosswalkPack != nil &&
+		rel.Target.EpisodeOrder.Normalized() != title.EpisodeOrder.Normalized() {
+		return "episode_order"
 	}
 	if !seasonSplitOrderMatches(rel.Target, title.EpisodeOrder) {
 		if title.EpisodeOrder.Source == core.MetadataTVDB {
@@ -231,7 +350,12 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 	if len(info.Episodes) == 0 && !info.FullSeason && info.AirDate == "" {
 		info = releaseparse.Parse(rel.Name)
 	}
-	if rel.Target != nil && rel.Target.SeasonSplit {
+	date, reason := m.broadcastReleaseMatch(ctx, title, rel)
+	if reason != "" {
+		return reason
+	}
+	daily := !date.IsZero()
+	if !daily && rel.Target != nil && rel.Target.SeasonSplit {
 		if info.FullSeason {
 			return "season_pack_number"
 		}
@@ -241,7 +365,7 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 			return "episode_number"
 		}
 	}
-	if episode > 0 && (len(info.Episodes) > 0 || len(info.AbsoluteEpisodes) > 0 || info.FullSeason || info.AirDate != "") {
+	if !daily && episode > 0 && (len(info.Episodes) > 0 || len(info.AbsoluteEpisodes) > 0 || info.FullSeason || info.AirDate != "") {
 		if info.FullSeason {
 			if rel.Target != nil && rel.Target.SeasonSplit {
 				return "season_pack_number"
@@ -264,7 +388,7 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 			}
 		} else {
 			matched := releaseparse.EpisodeMatchesReleaseNumbering(info, season, episode, absolute, rel.Target != nil && rel.Target.Anime)
-			if !matched && !releaseparse.AbsoluteConflict(info, absolute) && rel.Target != nil && rel.Target.CanonicalSeason == origSeason && rel.Target.CanonicalEpisode == origEpisode {
+			if !matched && !releaseparse.AbsoluteConflict(info, absolute) && rel.Target != nil && rel.Target.BroadcastDate == "" && rel.Target.CanonicalSeason == origSeason && rel.Target.CanonicalEpisode == origEpisode {
 				for _, alias := range rel.Target.Aliases {
 					if releaseparse.EpisodeMatches(info, alias.Season, alias.Episode) {
 						matched = true
@@ -297,20 +421,16 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 		return "addon_series_title"
 	}
 	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
-	// A dated TVDB release can identify itself with a series name and
-	// broadcast date even when its filename omits an episode title.
-	daily := title.EpisodeOrder.Source == core.MetadataTVDB && info.AirDate != "" &&
-		len(info.Episodes) == 0 && len(info.AbsoluteEpisodes) == 0 && !info.FullSeason
-	dailyMatch := daily && releaseparse.EpisodeMatchesAirDate(info, cmp.Or(title.EpisodeAirDate, title.Released)) &&
-		(releaseparse.TitleMatchesAny(info, title.ShowTitle, title.ShowAlternativeTitles) ||
-			releaseparse.TitleMatchesAny(info, title.ShowOriginalTitle, []string{title.ShowEnglishTitle}))
+	dailyMatch := daily && (releaseparse.TitleMatchesAny(info, title.ShowTitle, title.ShowAlternativeTitles) ||
+		releaseparse.TitleMatchesAny(info, title.ShowOriginalTitle, []string{title.ShowEnglishTitle}) ||
+		(rel.Target != nil && releaseparse.TitleMatchesAny(info, title.ShowTitle, rel.Target.ShowTitles)))
 	if daily && !idMatch && !dailyMatch {
 		return "daily_episode_identity"
 	}
 	if !releaseparse.SeriesYearMatches(year, title.ShowYear) {
 		return "series_year"
 	}
-	if releaseparse.ExactNumberedEpisode(rel.Name, info, season, episode) {
+	if !daily && releaseparse.ExactNumberedEpisode(rel.Name, info, season, episode) {
 		if !skipSubtitleTitleScan(ctx) && releaseparse.EpisodeSubtitleConflict(rel.Name, title, func() map[core.RatingKey][]string {
 			show := title.EpisodeShowKey()
 			catalog, ok := m.deps.Catalog.(interface {
@@ -454,8 +574,8 @@ func (m *Manager) notePreferredOpenFailure(ctx context.Context, s *session, pref
 	s.mu.Unlock()
 	if id, _ := m.preferredRelease(s); !closed && id == releaseID {
 		reason := OwnerError(err)
-		m.log.Info("preferred pin failed to open", "session", s.id, "release", releaseID, "reason", reason)
-		m.recordTimeline(s, TimelineEvent{Kind: "source_selection", Level: "warn", Message: "Preferred pin could not open", Detail: reason})
+		m.log.InfoContext(ctx, "preferred pin failed to open", "session", s.id, "release", releaseID, "reason", reason)
+		m.recordTimelineContext(ctx, s, TimelineEvent{Kind: "source_selection", Level: "warn", Message: "Preferred pin could not open", Detail: reason})
 	}
 	if pins, ok := m.deps.Resolver.(interface {
 		NotePreferredOpenFailure(context.Context, core.ResolveRequest, string, string, bool)

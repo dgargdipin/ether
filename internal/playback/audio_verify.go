@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -23,6 +24,7 @@ func normalizedProfileLanguage(profile core.QualityProfile) string {
 func candidateNeedsAudioVerification(profile core.QualityProfile, title *core.Title, rel core.Release) (required []string, unverified bool) {
 	if rel.Info.Title == "" && len(rel.Info.Languages) == 0 && rel.Name != "" {
 		rel.Info = releaseparse.Parse(rel.Name)
+		rel.Info.Languages = releaseparse.MergeStatedAudio(rel.Info, rel.IndexerAudioLanguages)
 	}
 	orig := ""
 	if title != nil {
@@ -38,20 +40,7 @@ func candidateNeedsAudioVerification(profile core.QualityProfile, title *core.Ti
 			}
 		}
 	}
-	if specific := normalizedProfileLanguage(profile); specific != "" {
-		if !releasepolicy.DeclaresConcreteLanguage(rel.Info, specific, title) {
-			found := false
-			for _, existing := range required {
-				if existing == specific {
-					found = true
-					break
-				}
-			}
-			if !found {
-				required = append(required, specific)
-			}
-		}
-	}
+	required = releasepolicy.AppendUnverifiedProfileLanguage(required, profile, rel.Info, title)
 	return required, len(required) > 0
 }
 
@@ -113,19 +102,80 @@ func audioLanguageEvidenceFor(rel core.Release, info core.MediaInfo, wanted []st
 		}
 		return core.AudioUnknown
 	}
-	langs := append(slices.Clone(rel.Info.Languages), releaseparse.Parse(rel.Name).Languages...)
+	parsed := releaseparse.Parse(rel.Name)
+	langs := append(releaseparse.MergeStatedAudio(rel.Info, rel.IndexerAudioLanguages), parsed.Languages...)
 	if slices.ContainsFunc(langs, matches) {
 		return core.AudioNamed
 	}
 	if slices.Contains(langs, releaseparse.LanguageDual) || slices.Contains(langs, releaseparse.LanguageMulti) {
 		return core.AudioMultilingual
 	}
-	if len(langs) == 0 && original != "" && matches(original) {
+	if len(langs) == 0 && !rel.Info.Dubbed && !parsed.Dubbed && original != "" && matches(original) {
 		src := releaseparse.LanguageName(rel.SourceLanguage)
 		if src == "" || src == releaseparse.LanguageMulti || src == releaseparse.LanguageDual ||
 			releaseparse.LanguageMatch(src, original) != releaseparse.LanguageNoMatch {
 			return core.AudioNamed
 		}
+	}
+	return core.AudioUnknown
+}
+
+func setPlexAudioEvidence(search *core.AudioSearch, wanted []string, original string, preferOriginal, catalogDefault bool) {
+	search.SetEvidence(func(rel core.Release, info core.MediaInfo) core.AudioEvidence {
+		evidence := plexAudioEvidence(rel, info, wanted, original, preferOriginal)
+		if catalogDefault {
+			return max(core.AudioUnknown, evidence)
+		}
+		return evidence
+	})
+}
+
+func plexAudioEvidence(rel core.Release, info core.MediaInfo, wanted []string, original string, preferOriginal bool) core.AudioEvidence {
+	matches := func(tag string) bool {
+		return slices.ContainsFunc(wanted, func(want string) bool {
+			return releaseparse.LanguageMatch(tag, want) != releaseparse.LanguageNoMatch
+		})
+	}
+	if !info.Estimated && !info.StreamListIncomplete && slices.ContainsFunc(info.Streams, func(s core.StreamInfo) bool { return s.Type == "audio" }) {
+		if !probedAudioAcceptableFor(info, wanted, preferOriginal) {
+			return core.AudioProbeMismatch
+		}
+		// A known track match wins even when the release name says otherwise.
+		if slices.ContainsFunc(releasepolicy.ProbedAudioLanguages(info.Streams), matches) {
+			return core.AudioConfirmed
+		}
+		if !preferOriginal && slices.ContainsFunc(info.Streams, func(s core.StreamInfo) bool {
+			return s.Type == "audio" && slices.ContainsFunc(wanted, func(want string) bool {
+				return langtag.BestStreamMatchRank(want, s.Language, s.Title) > 0
+			})
+		}) {
+			return core.AudioConfirmed
+		}
+		return core.AudioUnknown
+	}
+	parsed := releaseparse.Parse(rel.Name)
+	// Audio the indexer states counts as named, like the name's own tags.
+	langs := releaseparse.MergeStatedAudio(parsed, rel.IndexerAudioLanguages)
+	if slices.ContainsFunc(langs, matches) {
+		return core.AudioNamed
+	}
+	if slices.Contains(langs, releaseparse.LanguageMulti) {
+		return core.AudioUnknown
+	}
+	if slices.Contains(langs, releaseparse.LanguageDual) {
+		if releaseparse.KnownLanguage(original) && !matches(original) {
+			return core.AudioDualOther
+		}
+		return core.AudioUnknown
+	}
+	if parsed.OriginalAudioTagged && releaseparse.KnownLanguage(original) {
+		if matches(original) {
+			return core.AudioNamed
+		}
+		return core.AudioNameMismatch
+	}
+	if slices.ContainsFunc(langs, releaseparse.KnownLanguage) {
+		return core.AudioNameMismatch
 	}
 	return core.AudioUnknown
 }
@@ -143,6 +193,25 @@ func (m *Manager) audioSearchAlternates(search *core.AudioSearch, wanted []strin
 		tiers[tier] = append(tiers[tier], rel)
 	}
 	return slices.Concat(tiers[core.AudioConfirmed], tiers[core.AudioNamed], tiers[core.AudioMultilingual], tiers[core.AudioUnknown])
+}
+
+func (m *Manager) plexAudioAlternates(ctx context.Context, search *core.AudioSearch, alternates []core.Release) []core.Release {
+	if len(alternates) < 2 || !search.HasEvidence() {
+		return alternates
+	}
+	ctx = m.withPreloadedReleaseProbes(ctx, alternates)
+	evidence := make(map[string]core.AudioEvidence, len(alternates))
+	for _, rel := range alternates {
+		info, _ := m.cachedReleaseProbe(ctx, rel)
+		// The resolver has already ranked these sources using the profile.
+		// Newly available probes can move language mismatches into fallback.
+		evidence[rel.ID] = min(core.AudioUnknown, search.Evidence(rel, info))
+	}
+	ordered := slices.Clone(alternates)
+	slices.SortStableFunc(ordered, func(a, b core.Release) int {
+		return cmp.Compare(evidence[b.ID], evidence[a.ID])
+	})
+	return ordered
 }
 
 func (m *Manager) selectAudioFallback(ctx context.Context, s *session, g *generation, wanted string) {
@@ -169,7 +238,7 @@ func (m *Manager) selectAudioFallback(ctx context.Context, s *session, g *genera
 			break
 		}
 	}
-	m.recordTimeline(s, TimelineEvent{Kind: "audio_language_fallback", Level: "info", Message: "Original audio fallback", Detail: detail})
+	m.recordTimelineContext(ctx, s, TimelineEvent{Kind: "audio_language_fallback", Level: "info", Message: "Original audio fallback", Detail: detail})
 }
 
 func matchingFallbackTrack(info core.MediaInfo, kind string, wanted []string) int {

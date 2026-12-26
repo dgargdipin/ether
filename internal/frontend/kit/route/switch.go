@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -159,6 +160,7 @@ func (s *Switch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.chiRouter != nil {
 			serveGatedChi(s.chiRouter, b.handler, w, selected)
 		} else {
+			perftrace.Route(selected, rt.Method, rt.Pattern)
 			gated(b.handler).ServeHTTP(w, selected)
 		}
 		return

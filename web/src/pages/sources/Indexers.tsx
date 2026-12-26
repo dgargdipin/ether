@@ -28,7 +28,9 @@ import {
   TestButton,
   type TestState,
 } from "../../components/fields";
-import { Section, SubtabNav } from "../../components/layout";
+import { Section } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
+import { metadataSourcesOverview } from "../../lib/metadataSources";
 import { SortableList } from "../../components/Sortable";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -166,6 +168,7 @@ type LiveIndexerStatus = Partial<
     | "hitsRemaining"
     | "grabsRemaining"
     | "missingDefinition"
+    | "lastError"
   >
 >;
 
@@ -183,19 +186,25 @@ function LiveStatusBadge({
 }) {
   if (!s) return null;
   const now = Date.now() / 1000;
+  let status;
   if (Number(s.pausedUntil ?? 0) > now) {
-    return <Badge variant="warning">{t("Paused · retries automatically")}</Badge>;
-  }
-  if (Number(s.retryAt ?? 0) > now) {
-    return <Badge variant="warning">{t("Waiting for service · retries automatically")}</Badge>;
-  }
-  if (
+    status = <Badge variant="warning">{t("Paused · retries automatically")}</Badge>;
+  } else if (Number(s.retryAt ?? 0) > now) {
+    status = <Badge variant="warning">{t("Waiting for service · retries automatically")}</Badge>;
+  } else if (
     (!unlimitedDailyLimit && dailyLimit > 0 && Number(s.hitsRemaining) === 0) ||
     (dailyGrabs > 0 && Number(s.grabsRemaining) === 0)
   ) {
-    return <Badge variant="warning">{t("Personal cap reached")}</Badge>;
+    status = <Badge variant="warning">{t("Personal cap reached")}</Badge>;
   }
-  return null;
+  const loginRejected = s.lastError === "auth_failed";
+  if (!loginRejected) return status ?? null;
+  return (
+    <>
+      <Badge variant="destructive">{t("Login rejected")}</Badge>
+      {status}
+    </>
+  );
 }
 
 function blankIndexer(priority: number): Indexer {
@@ -279,7 +288,7 @@ function ReleaseLanguageSelect({
     });
   }, [locale, value]);
   return (
-    <div className="w-56">
+    <div className="w-full sm:w-56">
       <SearchSelect
         {...searchSelectLabels()}
         value={value}
@@ -685,7 +694,7 @@ export function IndexerList({
 
   return (
     <>
-      <SubtabNav
+      <PageSections
         ariaLabel={t("Indexers")}
         active={definitionsTab ? "definitions" : "indexers"}
         onSelect={(key) => setParams(key === "definitions" ? { section: key } : {})}
@@ -951,6 +960,10 @@ export function IndexerList({
             onUpload={() => {
               setPicking(false);
               setUploading("add");
+            }}
+            onOpenDefinitions={() => {
+              setPicking(false);
+              setParams({ section: "definitions" });
             }}
           />
         )}
@@ -1450,6 +1463,8 @@ export function AddonStreamsSection() {
     [resolver],
   );
   const { draft, setDraft, dirty, reset } = useDraft<boolean>(saved);
+  // Cinemeta numbers specials for add-on streams.
+  const cinemeta = useAsync(metadataSourcesOverview, []).data?.endpoints?.cinemeta;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
   if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
@@ -1479,6 +1494,11 @@ export function AddonStreamsSection() {
         )}
         onChange={setDraft}
       />
+      {cinemeta ? (
+        <p className="px-4 py-3 [overflow-wrap:anywhere] text-xs text-fg-muted sm:px-5">
+          {t("Cinemeta uses a custom endpoint ({variable}): {url}", { ...cinemeta })}
+        </p>
+      ) : null}
       <SaveBar
         dirty={dirty}
         saving={saving}

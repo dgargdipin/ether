@@ -69,15 +69,7 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 			profile.SubtitleProfiles = append(profile.SubtitleProfiles, caps.SubtitleProfile{Format: format, Method: "External"})
 		}
 	}
-	hdr, dv := false, false
-	for _, format := range c.HDR {
-		switch format {
-		case "hdr10", "hlg":
-			hdr = true
-		case "dv":
-			dv = true
-		}
-	}
+	hdr, dv := c.declaredHDR()
 	result, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "vela", Product: "Vela", Platform: c.Device.Platform, Version: c.Device.AppVersion, ClientID: c.Device.ID, DeviceName: c.Device.Name, HDR10: hdr, DolbyVision: dv, VideoCodecs: c.VideoCodecs, AudioCodecs: c.AudioCodecs, Containers: c.Containers, SubtitleCodecs: c.SubtitleFormats, MaxHeight: maxHeight, MaxBitrateKbps: clientBitrateKbps(c.MaxBitrate)}, Profile: profile, UserAgent: r.UserAgent()})
 	if c.OriginalPlayback.Valid() {
 		result.Client.OriginalPlayback = c.OriginalPlayback
@@ -88,6 +80,16 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 	// need a playable response within a fraction of the target duration.
 	result.Client.DeferLivePlaylist = (c.HLS || c.MSE) && strings.EqualFold(c.Device.Platform, "web") &&
 		strings.Contains(r.UserAgent(), "Chrome/")
+	if strings.EqualFold(c.Device.Platform, "web") {
+		// A browser that says it plays AAC has not said how many speakers it
+		// has. Surround sent to a stereo one can lose the center, the voices.
+		// Vela on LG TVs is a web app too, and plays surround.
+		if c.AudioOutput != nil && c.AudioOutput.MaxChannels > 0 {
+			result.Client.TranscodeAACMaxChannels = c.AudioOutput.MaxChannels
+		} else if !strings.Contains(r.UserAgent(), "Web0S") {
+			result.Client.TranscodeAACMaxChannels = 2
+		}
+	}
 	result.Client.AwaitAdmissionIndex = result.Client.AwaitAdmissionIndex || (c.Features.AdaptiveHLS && (c.HLS || c.MSE))
 	// The synthetic profile lists codecs without VideoRangeType, which the
 	// builder reads as "every range" and so turns HDR10 on for any HEVC client.
@@ -125,6 +127,19 @@ func alignDeclaredContainers(cc *frontend.ClientCaps) {
 	}
 }
 
+// declaredHDR reports the display ranges in the client's hdr list.
+func (c client) declaredHDR() (hdr, dv bool) {
+	for _, format := range c.HDR {
+		switch format {
+		case "hdr10", "hlg":
+			hdr = true
+		case "dv":
+			dv = true
+		}
+	}
+	return hdr, dv
+}
+
 // velaDolbyVisionProfiles fills a missing profile policy with the client's
 // declared variants. An empty declaration disables DV even on a known device.
 func velaDolbyVisionProfiles(cc *frontend.ClientCaps, c client) {
@@ -150,6 +165,7 @@ func velaDolbyVisionProfiles(cc *frontend.ClientCaps, c client) {
 		cc.DolbyVision = false
 		return
 	}
+	cc.DV7Declared = slices.Contains(*c.DolbyVisionProfiles, "7")
 	cc.DV81Declared = slices.Contains(*c.DolbyVisionProfiles, "8.1")
 	if cc.DVProfilesForced || len(cc.DVProfiles) > 0 {
 		return

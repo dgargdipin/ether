@@ -13,7 +13,8 @@ import (
 //
 // A nil *Availability is always available and ignores reports.
 type Availability struct {
-	now func() time.Time
+	now       func() time.Time
+	probeOnly bool
 
 	mu      sync.Mutex
 	down    bool
@@ -41,6 +42,13 @@ func NewAvailability(now func() time.Time) *Availability {
 	up := make(chan struct{})
 	close(up)
 	return &Availability{now: now, up: up, subs: map[int]func(bool){}}
+}
+
+// NewProbedAvailability leaves state transitions to the dedicated probe.
+func NewProbedAvailability() *Availability {
+	a := NewAvailability(nil)
+	a.probeOnly = true
+	return a
 }
 
 // AvailabilityState is a snapshot for health reports.

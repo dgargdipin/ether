@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -91,16 +92,14 @@ func appendUniqueKey(dst []string, k string) []string {
 }
 
 // releaseContentKeys returns all known cross-indexer content keys for rel
-// ("nzb:<sha256>" and/or "pre:<sizeBucket>|<poster>|<uploadDay>"), scoped to
+// (the "nzb:<sha256>" and/or core.Release.UploadContentID), scoped to
 // the targeted episode when rel is a season pack.
 func (s *Service) releaseContentKeys(rel core.Release, extra ...string) []string {
 	var keys []string
 	if rel.ContentID != "" {
 		keys = appendUniqueKey(keys, rel.ScopedContentID(rel.ContentID))
 	}
-	if pre := rel.PreFetchContentID(); pre != "" {
-		keys = appendUniqueKey(keys, pre)
-	}
+	keys = appendUniqueKey(keys, rel.UploadContentID())
 	if s != nil && rel.ID != "" {
 		s.mu.RLock()
 		link, ok := s.contentByRelease[rel.ID]
@@ -123,7 +122,7 @@ func (s *Service) idContentKeys(releaseID string) []string {
 		return nil
 	}
 	var keys []string
-	if strings.HasPrefix(releaseID, nzb.ContentIDPrefix) || strings.HasPrefix(releaseID, core.PreFetchContentIDPrefix) {
+	if strings.HasPrefix(releaseID, nzb.ContentIDPrefix) || strings.HasPrefix(releaseID, core.UploadContentIDPrefix) {
 		keys = appendUniqueKey(keys, releaseID)
 	}
 	s.mu.RLock()
@@ -160,15 +159,24 @@ func (s *Service) idContentKeysDBErr(ctx context.Context, releaseID string) ([]s
 		releaseID).Scan(&cid, &pre)
 	if err == nil {
 		keys = appendUniqueKey(keys, cid)
-		keys = appendUniqueKey(keys, pre)
+		keys = appendUniqueKey(keys, storedUploadID(pre))
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return keys, err
 	}
 	return keys, nil
 }
 
+// storedUploadID is a stored prefetch_id, or "" for one an older version wrote. That
+// one also fits other films and episodes.
+func storedUploadID(id string) string {
+	if strings.HasPrefix(id, core.UploadContentIDPrefix) {
+		return id
+	}
+	return ""
+}
+
 // preferredContentKey chooses the strongest content key (preferring "nzb:..."
-// over "pre:...") to store on resolver_bad.content_id.
+// over "upload:...") to store on resolver_bad.content_id.
 func preferredContentKey(keys []string) string {
 	for _, k := range keys {
 		if strings.HasPrefix(k, nzb.ContentIDPrefix) {
@@ -186,8 +194,9 @@ func preferredContentKey(keys []string) string {
 // linking rel.ID to those cross-indexer keys in memory and storage.
 func (s *Service) learnReleaseContent(ctx context.Context, key core.RatingKey, rel core.Release, payload []byte) (core.Release, []string) {
 	rel = s.learnPinnedReleaseFile(ctx, key, rel, payload)
-	origPre := rel.PreFetchContentID()
-	cid, poster, uploadDate, totalBytes := nzb.InspectContent(payload)
+	origPre := rel.UploadContentID()
+	cid, poster, uploadDate, totalBytes, executable := nzb.InspectMediaContent(payload)
+	rel.ExecutablePayload = rel.ExecutablePayload || executable
 	if cid != "" {
 		rel.ContentID = cid
 	}
@@ -199,22 +208,11 @@ func (s *Service) learnReleaseContent(ctx context.Context, key core.RatingKey, r
 	}
 	var extra []string
 	extra = appendUniqueKey(extra, origPre)
-	size := rel.Size
-	if size <= 0 && totalBytes > 0 {
-		size = totalBytes
+	learned := rel
+	if learned.Size <= 0 && totalBytes > 0 {
+		learned.Size = totalBytes
 	}
-	p := rel.Poster
-	if p == "" {
-		p = poster
-	}
-	dt := rel.UsenetDate
-	if dt.IsZero() {
-		dt = uploadDate
-	}
-	if dt.IsZero() {
-		dt = rel.PubDate
-	}
-	nzbPre := rel.ScopedContentID(core.PreFetchContentIDFor(size, p, dt))
+	nzbPre := learned.UploadContentID()
 	extra = appendUniqueKey(extra, nzbPre)
 
 	scopedCID := rel.ScopedContentID(rel.ContentID)
@@ -296,7 +294,7 @@ func (s *Service) loadContentIdentityState(ctx context.Context) {
 			var rid, cid, pre string
 			var at int64
 			if lrows.Scan(&rid, &cid, &pre, &at) == nil && rid != "" {
-				s.contentByRelease[rid] = contentLink{contentID: cid, preFetchID: pre, at: time.Unix(at, 0)}
+				s.contentByRelease[rid] = contentLink{contentID: cid, preFetchID: storedUploadID(pre), at: time.Unix(at, 0)}
 			}
 		}
 		s.mu.Unlock()
@@ -319,7 +317,7 @@ func (s *Service) loadContentIdentityState(ctx context.Context) {
 			var manual int
 			if brows.Scan(&rid, &bcid, &lcid, &lpre, &reason, &at, &manual) == nil {
 				mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1}
-				for _, k := range []string{bcid, lcid, lpre} {
+				for _, k := range []string{bcid, lcid, storedUploadID(lpre)} {
 					if k == "" {
 						continue
 					}
@@ -373,8 +371,32 @@ func (s *Service) markBadContentLocked(keys []string, mark badMark) {
 }
 
 func (s *Service) isBadRelease(rel core.Release, extraKeys ...string) bool {
+	if s.ExecutableRelease(rel) {
+		return true
+	}
 	_, ok := s.badReasonRelease(rel, extraKeys...)
 	return ok
+}
+
+// ExecutableRelease is shared by ranking and plugin search. The name rule also
+// applies when the plugin host is running without a resolver service.
+func (s *Service) ExecutableRelease(rel core.Release) bool {
+	if rel.ExecutablePayload || releaseparse.HasExecutableName(rel) {
+		return true
+	}
+	if s == nil || protocolOf(rel) != core.ProtocolUsenet {
+		return false
+	}
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	link := s.contentByRelease[rel.ID]
+	for _, key := range [...]string{rel.ID, rel.ScopedContentID(rel.ContentID), link.contentID} {
+		if m, ok := s.failedGrabs[key]; ok && m.reason == core.ReasonNotMediaFile && m.live(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) badReasonRelease(rel core.Release, extraKeys ...string) (string, bool) {
@@ -577,6 +599,13 @@ func (s *Service) recentlyFailedRelease(rel core.Release, extraKeys ...string) b
 // the short in-memory health skip map and durable cross-indexer failed-grab
 // memory. Callers pass a non-speculative Resolve context.
 func (s *Service) recordFailedValidation(ctx context.Context, rel core.Release, v validation) {
+	if errors.Is(v.err, core.ErrNotMediaFile) {
+		if v.rel.ID != "" {
+			rel = v.rel
+		}
+		s.rememberExecutableRelease(ctx, rel)
+		return
+	}
 	if s == nil || ctx.Value(speculativeHealthKey{}) != nil || backgroundNextEpisode(ctx) || core.IsOwnerPinnedRelease(ctx, rel.ID) {
 		return
 	}
@@ -603,11 +632,28 @@ func (s *Service) recordFailedValidation(ctx context.Context, rel core.Release, 
 	}
 	if (!v.healthy && v.err == nil) || permanentFailure(v.err) {
 		// Post-fetch health failure: persist cross-indexer content identities
-		// ("nzb:<sha256>" and "pre:<bucket>|<poster>|<day>").
+		// ("nzb:<sha256>" and "upload:...").
 		if len(contentKeys) > 0 {
 			s.noteFailedGrab(ctx, contentKeys, reason)
 		}
 	}
+}
+
+func (s *Service) rememberExecutableRelease(ctx context.Context, rel core.Release) {
+	if s == nil || protocolOf(rel) != core.ProtocolUsenet || releaseparse.HasExecutableName(rel) {
+		return
+	}
+	// A poster, size, and upload day can match unrelated media. Use the release
+	// ID and actual message-ID content identity for this verdict.
+	keys := appendUniqueKey(nil, rel.ID)
+	if rel.Target == nil || (rel.Target.FileIndex == nil && rel.Target.ExactFile == "" && rel.Target.MemberIndex == nil && rel.Target.Member == "") {
+		for _, key := range s.releaseContentKeys(rel) {
+			if strings.HasPrefix(key, nzb.ContentIDPrefix) {
+				keys = appendUniqueKey(keys, key)
+			}
+		}
+	}
+	s.noteFailedGrab(ctx, keys, core.ReasonNotMediaFile)
 }
 
 func (s *Service) reloadFailedGrab(ctx context.Context, id string) {
@@ -668,4 +714,17 @@ func expandReleaseFallbacks(in []core.Release) []core.Release {
 		visit(r)
 	}
 	return out
+}
+
+// manualBadRelease reports a release the owner marked bad by hand.
+func (s *Service) manualBadRelease(rel core.Release) (string, bool) {
+	if s == nil || rel.ID == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if m, ok := s.bad[rel.ID]; ok && m.manual {
+		return m.reason, true
+	}
+	return "", false
 }

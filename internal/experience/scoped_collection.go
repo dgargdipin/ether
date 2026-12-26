@@ -55,6 +55,9 @@ func (s ScopedCollection) Items(ctx context.Context, viewer *core.User, key core
 	if s.PreloadRatings != nil {
 		ctx = s.PreloadRatings(ctx, viewer, page.Items)
 	}
+	if !unrestricted {
+		ctx = s.Visibility.PrepareLocalMovies(ctx, viewer, page.Items)
+	}
 	nowVal := s.now()
 	allowed := make([]bool, len(page.Items))
 	future := make([]bool, len(page.Items))

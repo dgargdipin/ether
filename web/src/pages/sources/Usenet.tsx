@@ -14,6 +14,7 @@ import {
   Popover,
   Select,
   SettingsSection,
+  Checkbox,
   Switch,
   confirmDialog,
   toast,
@@ -104,6 +105,7 @@ function blankProvider(priority: number): UsenetProvider {
     connections: 20,
     priority,
     backfill: false,
+    metered: false,
     enabled: true,
   };
 }
@@ -637,7 +639,10 @@ export function UsenetProviders({
                       ) : null}
                       {!p.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
                       {stat ? (
-                        <Badge variant={stat.state === "ok" ? "success" : "warning"}>
+                        <Badge
+                          variant={stat.state === "ok" ? "success" : "warning"}
+                          className="shrink-0 whitespace-nowrap"
+                        >
                           {stat.state === "ok"
                             ? t("Connected")
                             : stat.state != null
@@ -1079,9 +1084,22 @@ export function UsenetProviders({
               label={t("Backfill only")}
               value={draft.backfill}
               help={t(
-                "Use for block accounts: only consulted when an article is missing elsewhere.",
+                "Keeps this account in reserve for missing articles or when the other accounts are too slow.",
               )}
               onChange={(v) => set({ backfill: v })}
+            />
+            <SettingsRow
+              title={t("Metered (block) account")}
+              description={t(
+                "Ether only uses this account for throughput help when playback is about to stop.",
+              )}
+              control={
+                <Checkbox
+                  aria-label={t("Metered (block) account")}
+                  checked={draft.metered ?? false}
+                  onChange={(e) => set({ metered: e.currentTarget.checked })}
+                />
+              }
             />
             <MoreOptions label={t("More options")} reveal={fileLocked || Boolean(errors.id)}>
               <TextRow

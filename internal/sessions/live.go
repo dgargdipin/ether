@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -96,6 +97,38 @@ type DirectLiveBackend interface {
 	LiveBackend
 	DirectAllowed(context.Context, *core.Viewer, *frontend.DirectLiveTarget) error
 	TuneDirect(context.Context, *core.Viewer, *frontend.DirectLiveTarget, core.ClientCaps, string) (string, *core.MediaInfo, error)
+}
+
+type openingGuidePreview struct {
+	cancel context.CancelFunc
+}
+
+// Cancel an obsolete preview before waiting for the current one to release
+// the owner gate. Other playback keeps the usual serialized handover.
+func (b *Broker) beginGuidePreview(ctx context.Context, key string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	preview := &openingGuidePreview{cancel: cancel}
+	b.mu.Lock()
+	if ctx.Err() != nil {
+		b.mu.Unlock()
+		return ctx, cancel
+	}
+	if b.openingGuidePreviews == nil {
+		b.openingGuidePreviews = make(map[string]*openingGuidePreview)
+	}
+	if old := b.openingGuidePreviews[key]; old != nil {
+		old.cancel()
+	}
+	b.openingGuidePreviews[key] = preview
+	b.mu.Unlock()
+	return ctx, func() {
+		b.mu.Lock()
+		if b.openingGuidePreviews[key] == preview {
+			delete(b.openingGuidePreviews, key)
+		}
+		b.mu.Unlock()
+		cancel()
+	}
 }
 
 func liveAttemptTitle(req frontend.PlanRequest) *core.Title {
@@ -224,7 +257,14 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 			Title:     p.request.DirectLive.Title,
 		}
 	} else {
-		if err = b.deps.Live.Allowed(ctx, viewer, p.request.Channel); err != nil {
+		if live, ok := b.deps.Live.(interface {
+			AllowedForOpen(context.Context, *core.Viewer, string, core.ClientCaps) error
+		}); ok {
+			err = live.AllowedForOpen(ctx, viewer, p.request.Channel, p.request.Caps)
+		} else {
+			err = b.deps.Live.Allowed(ctx, viewer, p.request.Channel)
+		}
+		if err != nil {
 			return frontend.Session{}, err
 		}
 		if mb, ok := b.deps.Live.(LiveMediaBackend); ok {
@@ -236,6 +276,12 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 			b.recordAdmissionAttempt(ctx, viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
 			return frontend.Session{}, capacityError(err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = b.deps.Live.Stop(cleanupCtx, viewer, liveID)
+		return frontend.Session{}, err
 	}
 	id, err := sessionID(req.Protocol)
 	if err != nil {
@@ -255,6 +301,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		_ = b.deps.Live.Stop(ctx, viewer, liveID)
 		return frontend.Session{}, err
 	}
+	b.publishSessionDeviceID(ctx, session.Device.ID)
 	mvGroup := ""
 	mvTile := 0
 	if mvSession != nil {
@@ -269,7 +316,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		}
 		defer ownerUnlock()
 	}
-	s := &brokerSession{public: copySession(session), grant: grant, playID: liveID, clientID: p.request.Caps.ClientID, caps: p.request.Caps, opts: p.request.Intent.Options, decision: p.decision, live: true, directLive: directRef, multiviewGroup: mvGroup, multiviewTile: mvTile, baseMaxHeight: p.baseMaxHeight, knownVideoHeight: liveVideoHeight(tunedMedia)}
+	s := &brokerSession{public: copySession(session), grant: grant, playID: liveID, clientID: p.request.Caps.ClientID, caps: p.request.Caps, opts: p.request.Intent.Options, decision: p.decision, allowTranscoding: p.request.Intent.AllowTranscoding, live: true, directLive: directRef, multiviewGroup: mvGroup, multiviewTile: mvTile, baseMaxHeight: p.baseMaxHeight, knownVideoHeight: liveVideoHeight(tunedMedia)}
 	if b.cluster != nil && !b.policy(session.Protocol).ExternalAdmission {
 		if err := b.cluster.store.put(ctx, session, liveID, *viewer, b.deps.Now()); err != nil {
 			_ = b.deps.Live.Stop(ctx, viewer, liveID)
@@ -301,13 +348,14 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 	superseded := b.collectSupersededLocked(s)
 	s.uploadReservation = p.uploadReservation
 	s.uploadReservation.Update(liveMedia.BitrateKbps, liveID, planLifetime)
+	startedEvent := activePlaybackEvent("SessionStarted", s, nil)
 	b.sessions[id] = s
 	b.mu.Unlock()
 	b.finishSuperseded(ctx, superseded, liveID)
 	if b.cluster != nil {
 		b.cluster.ownershipChanged(ctx)
 	}
-	b.publish(ctx, sessionEvent("SessionStarted", session, nil))
+	b.publish(ctx, startedEvent)
 	return copySession(session), nil
 }
 

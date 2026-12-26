@@ -189,7 +189,7 @@ func (d *DownloadRemuxer) ExplicitDownload(ctx context.Context, req core.Downloa
 			break
 		}
 	}
-	if jobCtx.Err() != nil && ctx.Err() == nil || errors.Is(err, errHardwareCapacity) {
+	if jobCtx.Err() != nil && ctx.Err() == nil || errors.Is(err, errHardwareCapacity) || errors.Is(err, errSoftwareEncoderBusy) {
 		return nil, ErrDownloadPreempted
 	}
 	if err != nil {

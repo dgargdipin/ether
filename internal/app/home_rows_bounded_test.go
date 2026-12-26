@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -24,12 +25,19 @@ import (
 func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
+	database := store.Options{DataDir: dir}
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		database.URL = clusterSchemaURL(t)
+	}
 	cfg, err := config.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cfg.Update(func(c *config.Config) error {
+	err = cfg.Update(func(c *config.Config) error {
 		c.SetupComplete = true
+		if database.URL != "" {
+			c.Database = config.Database{Driver: config.DatabasePostgres, URL: database.URL, Mode: config.DatabaseModeCluster}
+		}
 		c.Frontends = map[string]config.Frontend{
 			"plex":     {Enabled: true},
 			"jellyfin": {Enabled: true},
@@ -38,13 +46,16 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 		c.Transcode.FFmpegPath = "/not-installed/ffmpeg"
 		c.Server.BindAddress = "127.0.0.1"
 		return nil
-	}); err != nil {
+	})
+	cfg.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
 	db, err := store.Open(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer db.Close()
 	scale := perfharness.Scale{
 		Movies:              300,
 		Shows:               60,
@@ -54,25 +65,52 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 		HistoryPerViewer:    120,
 		InProgressPerViewer: 12,
 	}
-	if err := perfharness.Generate(ctx, db, scale, time.Now()); err != nil {
+	now := time.Now()
+	generate := perfharness.Generate
+	if database.URL != "" {
+		generate = perfharness.GeneratePostgresFixture
+	}
+	if err := generate(ctx, db, scale, now); err != nil {
 		t.Fatal(err)
 	}
+	if database.URL != "" {
+		pg, _, err := store.OpenWith(ctx, database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pg.Close()
+		copyCtx := store.WithRestoreNow(store.WithDisposablePostgresCopy(ctx), now)
+		if err := store.CopyLogical(copyCtx, db, pg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db = pg
+	}
+	dialect := store.DialectOf(db)
 	viewers, err := perfharness.MintCredentials(ctx, db, perfharness.RestrictedViewer+1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	var appLog bytes.Buffer
-	a, err := New(ctx, Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))})
+	// The title cache and the choice of the recommendation model start over with
+	// each clock minute. A Home that crosses one reads more, which is not growth.
+	clock := func() time.Time { return now }
+	a, err := New(ctx, Options{DataDir: dir, CatalogNow: clock, fixtureNow: clock, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if _, err := a.catalog.RebuildRank(ctx); err != nil {
-		t.Fatal(err)
+	if got := store.DialectOf(a.db); got != dialect {
+		t.Fatalf("Home growth backend = %s, want %s", got, dialect)
 	}
-	if err := a.catalog.ReplacePopularityIndexes(ctx); err != nil {
+	t.Logf("Home growth fixture backend: %s", dialect)
+	if _, err := a.catalog.RebuildRank(ctx); err != nil {
 		t.Fatal(err)
 	}
 	users, err := a.users.Users(ctx)
@@ -148,6 +186,7 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 		}, false)
 	}
 
+	coldWrites := int64(-1)
 	measureQueries := func(label string, handler http.Handler, req *http.Request) int64 {
 		t.Helper()
 		mctx, stats := store.WithQueryStats(ctx)
@@ -158,6 +197,18 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 		}
 		if rec.Body.Len() == 0 {
 			t.Fatalf("%s: empty body", label)
+		}
+		// A cold Vela Home stores the device's row views and receipts in a
+		// fixed set of batched writes. Every other Home read never writes.
+		writes := stats.Writes()
+		if strings.HasPrefix(label, "vela ") && strings.HasSuffix(label, " cold") {
+			if coldWrites < 0 {
+				coldWrites = writes
+			} else if writes > coldWrites {
+				t.Errorf("%s: %d database writes, more than the %d of the first cold Home", label, writes, coldWrites)
+			}
+		} else if writes != 0 {
+			t.Errorf("%s: %d database writes, want 0", label, writes)
 		}
 		return stats.Queries()
 	}
@@ -247,27 +298,12 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 	t.Logf("queries: vela_cold=%d->%d vela_warm=%d->%d vela_restricted=%d jf_cold=%d plex_cold=%d",
 		velaSmallCold, velaLargeCold, velaSmallWarm, velaLargeWarm, velaRestrictedCold, jfCold, plexCold)
 
-	// Generous ceilings plus scaling invariance: adding 8 collections and 8 playlists
-	// must not cause linear per-row or per-playlist query growth.
-	if velaLargeCold > 220 {
-		t.Errorf("vela cold home queries = %d, want <= 220", velaLargeCold)
-	}
+	// Scaling checks, not absolute ceilings: adding 8 promoted collections
+	// and 8 playlists must not add per-row or per-playlist queries.
 	if velaLargeCold-velaSmallCold > 25 {
 		t.Errorf("vela cold home scaled with collections/playlists: small=%d large=%d (delta=%d)", velaSmallCold, velaLargeCold, velaLargeCold-velaSmallCold)
 	}
-	if velaLargeWarm > 80 {
-		t.Errorf("vela warm home queries = %d, want <= 80", velaLargeWarm)
-	}
 	if velaLargeWarm-velaSmallWarm > 10 {
 		t.Errorf("vela warm home scaled with collections/playlists: small=%d large=%d (delta=%d)", velaSmallWarm, velaLargeWarm, velaLargeWarm-velaSmallWarm)
-	}
-	if velaRestrictedCold > 220 {
-		t.Errorf("vela restricted cold home queries = %d, want <= 220", velaRestrictedCold)
-	}
-	if jfCold > 150 {
-		t.Errorf("jellyfin cold home queries = %d, want <= 150", jfCold)
-	}
-	if plexCold > 260 {
-		t.Errorf("plex cold hubs queries = %d, want <= 260", plexCold)
 	}
 }

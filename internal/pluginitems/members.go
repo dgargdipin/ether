@@ -114,6 +114,7 @@ type DisplayMemberQuery struct {
 	Levels  []string
 	Cursor  string
 	Limit   int
+	Filter  *BrowseQuery
 }
 
 func displayMemberPosition(cursor string) (after, offset int) {
@@ -129,13 +130,28 @@ func displayMemberPosition(cursor string) (after, offset int) {
 
 func (s *Service) ReadDisplayMembers(ctx context.Context, q DisplayMemberQuery) (BrowsePage, int, error) {
 	after, offset := displayMemberPosition(q.Cursor)
+	ctx, done, err := s.beginCatalogueRead(ctx)
+	if err != nil {
+		return BrowsePage{}, offset, err
+	}
+	defer done()
 	limit := q.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
 	where, args := displayMemberPredicate(q.ListRef, q.Levels)
+	if q.Filter != nil {
+		filter := *q.Filter
+		extra, bind, _, empty, err := s.buildBrowsePredicates(ctx, filter, "", "", "idx", "int", false, false, limit, browseTallyInfo{})
+		if err != nil || empty {
+			return BrowsePage{TotalExact: empty}, offset, err
+		}
+		where += " AND (" + extra + ")"
+		args = append(args, bind...)
+		offset += max(filter.Offset, 0)
+	}
 	var page BrowsePage
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+displayMembers+" WHERE "+where, args...).Scan(&page.Total); err != nil {
+	if err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM "+displayMembers+" WHERE "+where, args...).Scan(&page.Total); err != nil {
 		return BrowsePage{}, offset, err
 	}
 	page.TotalExact = true
@@ -143,7 +159,7 @@ func (s *Service) ReadDisplayMembers(ctx context.Context, q DisplayMemberQuery) 
 	if after >= 0 {
 		sqlOffset = 0
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT "+prefixedItemCols("i.")+", m.position"+displayMemberWindow(where),
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, "SELECT "+prefixedItemCols("i.")+", m.position"+displayMemberWindow(where),
 		append(args, after, limit+1, sqlOffset)...)
 	if err != nil {
 		return BrowsePage{}, offset, err
@@ -223,37 +239,25 @@ func (s *Service) displayMemberBoundary(ctx context.Context, where string, args 
 // CountMembersMany counts the stored members of explicit lists in batches.
 func (s *Service) CountMembersMany(ctx context.Context, refs []core.ItemRef) (map[core.ItemRef]int, error) {
 	counts := make(map[core.ItemRef]int, len(refs))
-	const chunkSize = 250
-	for start := 0; start < len(refs); start += chunkSize {
-		chunk := refs[start:min(start+chunkSize, len(refs))]
-		args := make([]any, len(chunk))
-		for i, ref := range chunk {
-			args[i] = string(ref)
-		}
-		params := strings.Repeat("?,", len(args)-1) + "?"
-		rows, err := s.db.QueryContext(ctx, `
-			SELECT m.item_ref, COUNT(*) FROM `+displayMembers+`
-			WHERE m.item_ref IN (`+params+`)
-			GROUP BY m.item_ref`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var ref core.ItemRef
-			var n int
-			if err := rows.Scan(&ref, &n); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			counts[ref] = n
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	if len(refs) == 0 {
+		return counts, nil
 	}
-	return counts, nil
+	set, arg := memberRefSource(store.DialectOf(s.db) == store.Postgres, refs)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, `SELECT m.item_ref, COUNT(*) FROM `+displayMembers+
+		` WHERE m.item_ref IN (`+set+`) GROUP BY m.item_ref`, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ref core.ItemRef
+		var n int
+		if err := rows.Scan(&ref, &n); err != nil {
+			return nil, err
+		}
+		counts[ref] = n
+	}
+	return counts, rows.Err()
 }
 
 // MembersPage lists a list item's stored members in order from offset, at

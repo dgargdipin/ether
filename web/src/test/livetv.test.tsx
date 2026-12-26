@@ -16,7 +16,7 @@ import {
   type OwnerGroupRule,
 } from "../pages/livetv/model";
 import { ScheduleTimeline } from "../pages/livetv/ScheduleTimeline";
-import { calls as fakeCalls } from "./harness";
+import { calls as fakeCalls, openSection } from "./harness";
 import { renderAppWith } from "./routes";
 
 const hlsLoads = vi.hoisted(() => [] as string[]);
@@ -209,12 +209,17 @@ describe("Live TV studio", () => {
     fireEvent.change(slider, { target: { value: "0" } });
     expect(slider).toHaveAccessibleName("Rewind live TV up to 0 minutes");
     await userEvent.click(within(drawer).getByRole("radio", { name: /Rock solid/ }));
+    await userEvent.type(
+      within(drawer).getByRole("textbox", { name: "Local addresses for channel logos" }),
+      "192.168.1.70:3000, http://nas.lan/logos/",
+    );
     await userEvent.click(within(drawer).getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(fakeCalls(fake, "PUT", "/config/livetv").at(-1)?.body).toEqual({
         timeshiftMinutes: 0,
         stability: "rocksolid",
+        logoHosts: ["192.168.1.70:3000", "nas.lan"],
       });
       expect(fake.state.config.liveTV).toMatchObject({
         timeshiftMinutes: 0,
@@ -1099,9 +1104,16 @@ describe("Live TV Stremio plugins", () => {
       kind,
       playlistUrl: kind,
     });
+    const previews = sent(calls, "POST", /\/plugins\/addons\/preview$/);
+    expect(previews).toHaveLength(1);
+    expect(body(previews[0])).toEqual({
+      url: "https://tv.example/cfg/manifest.json",
+      lan: false,
+    });
     expect(body(sent(calls, "POST", /\/plugins\/addons$/)[0])).toEqual({
       url: "https://tv.example/cfg/manifest.json",
       roles: ["livetv_channels"],
+      lan: false,
     });
     expect(await screen.findByText("Channels come from Sports TV.", {}, WAIT)).toBeInTheDocument();
   });
@@ -1228,11 +1240,13 @@ it("organises per-app visibility, status filters and header guide-mapping link w
   const topTabs = screen.getByRole("tablist", { name: "Live TV" });
   expect(within(topTabs).queryByRole("tab", { name: "Guides" })).toBeNull();
   expect(screen.queryByRole("region", { name: "On now" })).toBeNull();
-  expect(within(topTabs).getByRole("tab", { name: "Channels" })).toHaveAttribute(
+  expect(within(topTabs).getByRole("tab", { name: /^Channels \d+$/ })).toHaveAttribute(
     "aria-selected",
     "true",
   );
-  expect(within(topTabs).getByRole("tab", { name: "Guide" })).toBeInTheDocument();
+  // A channel without a guide marks the Guide tab; the first line there opens its mapping.
+  const guideTab = within(topTabs).getByRole("tab", { name: "Guide Needs attention" });
+  expect(guideTab).toHaveAttribute("title", "1 channel needs a guide");
 
   const filter = screen.getByRole("button", { name: "Filter" });
   fireEvent.click(filter);
@@ -1257,11 +1271,11 @@ it("organises per-app visibility, status filters and header guide-mapping link w
     group: "UK",
   });
 
-  fireEvent.click(within(topTabs).getByRole("tab", { name: "Guide" }));
+  fireEvent.click(guideTab);
   const onNow = await screen.findByRole("region", { name: "On now" }, WAIT);
   expect(within(onNow).getByRole("button", { name: /BBC One on now:/ })).toBeInTheDocument();
 
-  fireEvent.click(screen.getByRole("link", { name: "1 needs a guide" }));
+  fireEvent.click(screen.getByRole("button", { name: "1 channel needs a guide" }));
   expect(
     await screen.findByRole("button", { name: /Map guide for ITV1/ }, WAIT),
   ).toBeInTheDocument();
@@ -2006,14 +2020,13 @@ it("opens a new recording rule from the recordings toolbar on every DVR subtab",
   renderAppWith("/livetv/recordings", () => undefined);
   const user = userEvent.setup();
   const toolbar = within(await screen.findByRole("group", { name: "Recordings" }));
-  const tabs = within(toolbar.getByRole("tablist", { name: "Recordings" }));
   const add = toolbar.getByRole("button", { name: "Add rule" });
   expect(toolbar.getByRole("searchbox", { name: "Search recordings" })).toHaveAttribute(
     "placeholder",
     "Search",
   );
   for (const name of ["Upcoming", "Recording rules", "Recorded"]) {
-    await user.click(tabs.getByRole("tab", { name }));
+    await openSection(name, "Recordings");
     expect(toolbar.getByRole("button", { name: "Add rule" })).toBe(add);
     await user.click(add);
     expect(await screen.findByRole("dialog", { name: "New recording rule" })).toBeVisible();
@@ -2028,15 +2041,14 @@ it("searches DVR tabs, edits a retention rule and protects a recording on the ne
   const { fake } = renderAppWith("/livetv/recordings", () => undefined);
   const user = userEvent.setup();
   const toolbar = within(await screen.findByRole("group", { name: "Recordings" }));
-  const tabs = within(toolbar.getByRole("tablist", { name: "Recordings" }));
-  expect(tabs.getByRole("tab", { name: "Upcoming", selected: true })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Recordings · Upcoming", selected: true })).toBeVisible();
   const search = toolbar.getByRole("searchbox", { name: "Search recordings" });
   await user.type(search, "TCM");
   const upcoming = within(screen.getByRole("region", { name: "Upcoming" }));
   expect(await upcoming.findByText("The Third Man")).toBeVisible();
   expect(upcoming.getAllByRole("listitem")).toHaveLength(1);
   await user.clear(search);
-  await user.click(tabs.getByRole("tab", { name: "Recording rules" }));
+  await openSection("Recording rules", "Recordings");
   await user.type(search, "classic thriller");
   const rules = within(screen.getByRole("region", { name: "Recording rules" }));
   const rule = await rules.findByText("Classic cinema");
@@ -2065,7 +2077,7 @@ it("searches DVR tabs, edits a retention rule and protects a recording on the ne
       postPad: 120_000_000_000,
     }),
   );
-  await user.click(tabs.getByRole("tab", { name: "Recorded" }));
+  await openSection("Recorded", "Recordings");
   const recorded = within(screen.getByRole("region", { name: "Recorded" }));
   await user.type(search, "first snow");
   expect(await recorded.findByText("First Snow")).toBeVisible();
@@ -2102,7 +2114,7 @@ it("searches DVR tabs, edits a retention rule and protects a recording on the ne
 
   await waitFor(() => expect(recorded.getAllByRole("listitem")).toHaveLength(3));
 
-  await user.click(tabs.getByRole("tab", { name: "Recording rules" }));
+  await openSection("Recording rules", "Recordings");
   await user.click(screen.getByText("Classic cinema"));
   const ruleEditor = within(await screen.findByRole("dialog", { name: "Edit recording rule" }));
   await user.click(ruleEditor.getByRole("button", { name: "Delete" }));

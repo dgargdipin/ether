@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -61,6 +62,47 @@ func TestEvaluateSoakShakedownPass(t *testing.T) {
 		if gate.Status == "fail" || gate.Status == "inconclusive" {
 			t.Fatalf("gate: %+v", gate)
 		}
+	}
+}
+
+func TestSoakReportsMemoryAtObservedIdleCheckpoints(t *testing.T) {
+	m := passManifest(t)
+	empty := resourceSample{Time: m.Started.Add(-time.Minute), ProcessCount: 1, RSSSum: 42 << 20, MemoryCurrent: 57 << 20}
+	raw, err := json.Marshal(resourceReport{CgroupVersion: 2, Complete: true, RequestedSamples: 1, Samples: []resourceSample{empty}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.EmptyIdle, err = parseEmptyIdleResources(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lastIdle := m.Samples[len(m.Samples)-1]
+	stillPlaying := lastIdle
+	stillPlaying.At = stillPlaying.At.Add(time.Second)
+	stillPlaying.Sessions = 1
+	m.Samples = append(m.Samples, stillPlaying)
+	readings := EvaluateSoak(m).Memory
+	if readings.EmptyIdle == nil || readings.EmptyIdle.RSSSum != empty.RSSSum ||
+		readings.CatalogueIdle == nil || readings.CatalogueIdle.At != m.Baseline.At ||
+		readings.AfterStreams == nil || readings.AfterStreams.At != lastIdle.At {
+		t.Fatalf("memory readings %+v", readings)
+	}
+	if memory := soakMemoryReadings(SoakManifest{}); memory != (soakMemory{}) {
+		t.Fatalf("missing measurements were reported: %+v", memory)
+	}
+}
+
+func TestEmptyIdleMemoryRequiresCompletedResourceCapture(t *testing.T) {
+	raw, err := json.Marshal(resourceReport{
+		CgroupVersion: 2, Complete: true, RequestedSamples: 1,
+		Samples: []resourceSample{{Time: time.Now(), ProcessCount: 1, ProcessReadErrors: 1, RSSSum: 42 << 20, MemoryCurrent: 57 << 20}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseEmptyIdleResources(raw); err == nil {
+		t.Fatal("a sample with a process read error was accepted")
 	}
 }
 

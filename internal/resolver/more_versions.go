@@ -42,6 +42,10 @@ func (s *Service) withMoreVersions(ctx context.Context, req core.ResolveRequest,
 		// A pin or in-progress source can intentionally lead Auto. Keep its
 		// existing playback and menu behavior.
 		if auto.Pinned || auto.Remembered || req.ResumePlayback {
+			if positionalMenu(req) && len(s.nativeLocalFilesFor(ctx, req)) > 0 {
+				// The streaming row is listed whoever leads Auto.
+				return s.appendPositionalStreamingVersion(ctx, req, versions)
+			}
 			return versions
 		}
 		files := s.nativeLocalFilesFor(ctx, req)
@@ -64,7 +68,10 @@ func (s *Service) withMoreVersions(ctx context.Context, req core.ResolveRequest,
 		local.ID, local.Auto = core.KindAutoVersionID, true
 		versions = slices.Clone(versions)
 		versions[0] = local
-		if concreteStreamingVariant(auto) {
+		// A positional (Plex) menu's rows are a function of the title's
+		// release set (positional_menu.go); Auto's streaming copy follows
+		// plays and readiness, so it does not become a row there.
+		if concreteStreamingVariant(auto) && !positionalMenu(req) {
 			auto.ID, auto.Auto = auto.Release.ID, false
 			auto.Label = releaseparse.VersionLabelFromMedia(auto.Release, auto.Info)
 			if !slices.ContainsFunc(versions[1:], func(v core.ReleaseVariant) bool { return v.Release.ID == auto.Release.ID }) {
@@ -76,6 +83,9 @@ func (s *Service) withMoreVersions(ctx context.Context, req core.ResolveRequest,
 }
 
 func (s *Service) appendStreamingVersion(ctx context.Context, req core.ResolveRequest, versions []core.ReleaseVariant) []core.ReleaseVariant {
+	if positionalMenu(req) {
+		return s.appendPositionalStreamingVersion(ctx, req, versions)
+	}
 	if slices.ContainsFunc(versions[1:], concreteStreamingVariant) {
 		return versions
 	}
@@ -107,7 +117,7 @@ func concreteStreamingVariant(v core.ReleaseVariant) bool {
 }
 
 func (s *Service) moreVersionVariant(ctx context.Context, req core.ResolveRequest, rel core.Release) core.ReleaseVariant {
-	info, ok := s.probedMediaFor(rel)
+	info, ok := s.probedMediaIn(ctx, rel)
 	if !ok {
 		info = estimateVariantInfo(req.Title, rel, nil)
 	}
@@ -117,4 +127,34 @@ func (s *Service) moreVersionVariant(ctx context.Context, req core.ResolveReques
 		Label:        releaseparse.VersionLabelFromMedia(rel, info),
 		Availability: availability, AvailabilityNote: note,
 	}
+}
+
+// appendPositionalStreamingVersion is appendStreamingVersion for a
+// positional (Plex) menu. Its streaming row is the first streaming copy of
+// the title's release set in the menu's stable order, whatever the search
+// cache holds, a copy's readiness, the other rows or who leads Auto, and it
+// takes its place in the list by that order (positionalLayout): the row
+// names the same file cold and warm, before and after a restart, and only a
+// copy that joins the set ahead of it can replace it. Without a streaming
+// copy in the set the on-demand entry is listed last.
+func (s *Service) appendPositionalStreamingVersion(ctx context.Context, req core.ResolveRequest, versions []core.ReleaseVariant) []core.ReleaseVariant {
+	pool, _, _, _ := s.positionalRows(ctx, req)
+	for _, c := range pool.ordered() {
+		if localVersionRelease(c.rel) {
+			continue
+		}
+		if slices.ContainsFunc(versions[1:], func(v core.ReleaseVariant) bool { return sameReleaseFile(v.Release, c.rel) }) {
+			return versions
+		}
+		versions = append(slices.Clone(versions), s.moreVersionVariant(ctx, req, pool.offered(c.rel)))
+		return positionalLayout(versions, pool.ranks, pool.leadingRow)
+	}
+	if slices.ContainsFunc(versions[1:], func(v core.ReleaseVariant) bool { return v.ID == core.MoreVersionsSelector }) {
+		return versions
+	}
+	placeholder := core.Release{ID: core.MoreVersionsSelector}
+	return append(versions, core.ReleaseVariant{
+		ID: placeholder.ID, Release: placeholder, Availability: core.VersionFetch,
+		Info: core.MediaInfo{Estimated: true},
+	})
 }

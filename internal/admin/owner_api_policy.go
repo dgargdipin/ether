@@ -3,11 +3,14 @@ package admin
 import (
 	_ "embed"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
 )
+
+const ownerAPISpecPath = "/api/openapi.json"
 
 var ownerAPIReadRoutes = map[route.Route]bool{
 	{Method: "GET", Pattern: "/api/status"}:               true,
@@ -35,40 +38,46 @@ var ownerAPIFullRoutes = func() map[route.Route]bool {
 	return routes
 }()
 
-func ownerAPIRouteAllowed(r *http.Request, rt route.Route, scope string) bool {
-	if rt.Pattern == "/api/status/{name}" {
-		switch r.PathValue("name") {
-		case "artwork", "cache", "catalog", "catalog-jobs", "clients", "database", "prefetch", "providers", "storage", "stream", "updates", "upload-budget", "widget":
-			return rt.Method == http.MethodGet
-		case "hwaccel", "indexers", "remote", "sessions":
-			return rt.Method == http.MethodGet && scope == identity.ScopeFull
-		default:
-			return false
+// ownerAPIParameterValues describes the path parameters that narrow token
+// access. Both dispatch and the scoped OpenAPI documents use these values.
+func ownerAPIParameterValues(rt route.Route, scope string) (string, []string) {
+	switch rt.Pattern {
+	case "/api/status/{name}":
+		names := []string{"artwork", "cache", "catalog", "catalog-jobs", "clients", "database", "prefetch", "providers", "storage", "stream", "updates", "upload-budget", "widget"}
+		if scope == identity.ScopeFull {
+			names = append(names, "hwaccel", "indexers", "remote", "sessions")
 		}
+		return "name", names
+	case "/api/config/{section}":
+		// Transcode writes can change the executable path.
+		sections := []string{"availability", "downloads", "extras", "personalize", "quality"}
+		if rt.Method == http.MethodGet {
+			sections = append(sections, "transcode")
+		}
+		return "section", sections
+	default:
+		return "", nil
 	}
-	if ownerAPIReadRoutes[rt] {
-		return true
-	}
-	if scope != identity.ScopeFull || !ownerAPIFullRoutes[rt] {
+}
+
+func ownerAPIOperationAllowed(rt route.Route, scope string) bool {
+	if scope != identity.ScopeRead && scope != identity.ScopeFull {
 		return false
 	}
-	switch rt.Pattern {
-	case "/api/config/{section}":
-		// The full configuration and credential-bearing sections stay in
-		// the console. Transcode settings include an executable path.
-		switch r.PathValue("section") {
-		case "availability", "downloads", "extras", "personalize", "quality":
-			return true
-		case "transcode":
-			return rt.Method == http.MethodGet
-		default:
-			return false
-		}
-	case "/api/plugins/":
-		// Its ServeMux GET / is also the fallback for unmatched paths.
-		return r.URL.Path == "/"
+	// The reference is available to both scopes and shows only their operations.
+	return rt == (route.Route{Method: http.MethodGet, Pattern: ownerAPISpecPath}) ||
+		ownerAPIReadRoutes[rt] || (scope == identity.ScopeFull && ownerAPIFullRoutes[rt])
+}
+
+func ownerAPIRouteAllowed(r *http.Request, rt route.Route, scope string) bool {
+	if !ownerAPIOperationAllowed(rt, scope) {
+		return false
 	}
-	return true
+	if name, values := ownerAPIParameterValues(rt, scope); name != "" {
+		return slices.Contains(values, r.PathValue(name))
+	}
+	// The plugins mux also uses GET / as its unmatched-path fallback.
+	return rt.Pattern != "/api/plugins/" || r.URL.Path == "/"
 }
 
 func allowOwnerAPIRoute(w http.ResponseWriter, r *http.Request, rt route.Route) bool {

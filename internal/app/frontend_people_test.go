@@ -319,7 +319,7 @@ func TestPersonArtworkRechecksCreditAfterDescriptorRead(t *testing.T) {
 }
 
 func TestProductionPeopleIgnoresStaleMovieCreditCache(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true})
 	ctx := context.Background()
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
 		t.Fatal(err)
@@ -333,9 +333,7 @@ func TestProductionPeopleIgnoresStaleMovieCreditCache(t *testing.T) {
 	if err = a.catalog.UpsertTitle(ctx, title, false); err != nil {
 		t.Fatal(err)
 	}
-	availability := a.availability
-	a.availability = nil
-	t.Cleanup(func() { a.availability = availability })
+
 	artwork := &peopleHTTPArtwork{state: &peopleHTTPState{titles: map[core.RatingKey]core.Title{key: title}}}
 	exp, err := a.newSurfaceExperience("silo", artwork)
 	if err != nil {
@@ -398,7 +396,7 @@ func TestProductionPeopleIgnoresStaleMovieCreditCache(t *testing.T) {
 func TestProductionPeopleUsesFreshSafetyAndRejectsPortraitReplay(t *testing.T) {
 	for _, duringRead := range []bool{false, true} {
 		t.Run(strconv.FormatBool(duringRead), func(t *testing.T) {
-			a := setupTestApp(t, true)
+			a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true})
 			ctx := context.Background()
 			if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
 				t.Fatal(err)
@@ -412,9 +410,7 @@ func TestProductionPeopleUsesFreshSafetyAndRejectsPortraitReplay(t *testing.T) {
 			if err := a.catalog.UpsertTitle(ctx, title, false); err != nil {
 				t.Fatal(err)
 			}
-			availability := a.availability
-			a.availability = nil
-			t.Cleanup(func() { a.availability = availability })
+
 			artwork := &peopleHTTPArtwork{state: &peopleHTTPState{titles: map[core.RatingKey]core.Title{key: title}}}
 			exp, err := a.newSurfaceExperience("silo", artwork)
 			if err != nil {
@@ -574,7 +570,7 @@ func TestSiloPortraitRejectsStaleMovieThumbBeforeEpochCapture(t *testing.T) {
 	// background browse starts, so a slow run cannot cross a minute
 	// between the warm read and the stale check.
 	frozen := time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC)
-	a := setupTestAppWith(t, true, Options{CatalogNow: func() time.Time { return frozen }})
+	a := setupTestAppWith(t, true, Options{fixtureDisableAvailability: true, CatalogNow: func() time.Time { return frozen }})
 	if a.prewarmDone != nil {
 		<-a.prewarmDone
 	}
@@ -594,9 +590,7 @@ func TestSiloPortraitRejectsStaleMovieThumbBeforeEpochCapture(t *testing.T) {
 	if cached, err := a.catalog.CachedGet(ctx, key); err != nil || len(cached.Cast) != 1 {
 		t.Fatalf("warm movie cache %+v %v", cached, err)
 	}
-	availability := a.availability
-	a.availability = nil
-	t.Cleanup(func() { a.availability = availability })
+
 	source := artworkservice.Source{}
 	exp, err := a.newSurfaceExperience("silo", source)
 	if err != nil {

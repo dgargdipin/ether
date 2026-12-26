@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 type spokenTrackSpan struct {
@@ -57,6 +58,12 @@ func (s *Server) spokenBookTrackSpans(ctx context.Context, pr *Request, key fron
 }
 
 func (s *Server) spokenBookTracks(ctx context.Context, pr *Request, key frontend.RatingKey, book *frontend.Title) (spokenBookTracks, error) {
+	if page, ok := ctx.Value(spokenBookPageKey{}).(map[frontend.RatingKey]spokenBookTracks); ok {
+		if book, found := page[key]; found {
+			return book, nil
+		}
+		return spokenBookTracks{}, frontend.ErrNotFound
+	}
 	return reqmemo.Do(ctx, fmt.Sprintf("plex:spoken-book:%d:%d", pr.User.ID, key), func() (spokenBookTracks, error) {
 		ctx := frontend.WithNoContainerExpand(ctx)
 		if book == nil {
@@ -70,28 +77,77 @@ func (s *Server) spokenBookTracks(ctx context.Context, pr *Request, key frontend
 		if err != nil {
 			return spokenBookTracks{}, err
 		}
-		result := spokenBookTracks{book: book, tracks: tracks, spans: make(map[frontend.RatingKey]spokenTrackSpan, len(tracks))}
-		var cursor time.Duration
-		for i, track := range tracks {
-			if track.Runtime <= 0 || cursor > time.Duration(1<<63-1)-track.Runtime {
-				// With a missing duration there is no reliable offset for the
-				// following files. Their own state remains available.
-				result.spans = nil
-				return result, nil
-			}
-			start, end := cursor, cursor+track.Runtime
-			if audio := track.Audio; audio != nil && audio.Chapter != nil {
-				start, end = audio.Chapter.Start, audio.Chapter.End
-			}
-			result.spans[track.Key] = spokenTrackSpan{start: start, end: end, last: i == len(tracks)-1}
-			cursor = end
-		}
-		for k, span := range result.spans {
-			span.total = cursor
-			result.spans[k] = span
-		}
-		return result, nil
+		return buildSpokenBookTracks(book, tracks), nil
 	})
+}
+
+func buildSpokenBookTracks(book *frontend.Title, tracks []frontend.Title) spokenBookTracks {
+	result := spokenBookTracks{book: book, tracks: tracks, spans: make(map[frontend.RatingKey]spokenTrackSpan, len(tracks))}
+	var cursor time.Duration
+	for i, track := range tracks {
+		if track.Runtime <= 0 || cursor > time.Duration(1<<63-1)-track.Runtime {
+			// With a missing duration there is no reliable offset for the
+			// following files. Their own state remains available.
+			result.spans = nil
+			return result
+		}
+		start, end := cursor, cursor+track.Runtime
+		if audio := track.Audio; audio != nil && audio.Chapter != nil {
+			start, end = audio.Chapter.Start, audio.Chapter.End
+		}
+		result.spans[track.Key] = spokenTrackSpan{start: start, end: end, last: i == len(tracks)-1}
+		cursor = end
+	}
+	for k, span := range result.spans {
+		span.total = cursor
+		result.spans[k] = span
+	}
+	return result
+}
+
+type spokenBookPageKey struct{}
+
+// homeSpokenFacts loads a summary per visible book and offsets for visible tracks.
+func (s *Server) homeSpokenFacts(ctx context.Context, pr *Request, titles []frontend.Title) (context.Context, map[frontend.RatingKey]spokenLeafCounts) {
+	reader, ok := s.exp().(frontend.SpokenHomeFactsReader)
+	if !ok || pr.User == nil {
+		return ctx, nil
+	}
+	var books, tracks []frontend.RatingKey
+	seen := map[frontend.RatingKey]bool{}
+	for _, t := range titles {
+		book := t.Key
+		if spokenPart(&t) {
+			book = t.ParentKey
+			tracks = append(tracks, t.Key)
+		} else if !s.isSpokenAlbum(ctx, &t) {
+			continue
+		}
+		if !seen[book] {
+			seen[book] = true
+			books = append(books, book)
+		}
+	}
+	if len(books) == 0 {
+		return ctx, nil
+	}
+	markHomePluginRead(ctx)
+	facts, err := reader.SpokenHomeFacts(ctx, pr.User, books, tracks)
+	page := make(map[frontend.RatingKey]spokenBookTracks, len(facts))
+	counts := make(map[frontend.RatingKey]spokenLeafCounts, len(facts))
+	if err != nil {
+		responseexpiry.Note(ctx, s.now())
+		s.log.WarnContext(ctx, "read Home spoken audio progress", "err", err)
+	}
+	for key, fact := range facts {
+		counts[key] = spokenLeafCounts{total: fact.Count, viewed: fact.Viewed}
+		book := spokenBookTracks{book: &frontend.Title{Key: key}, spans: make(map[frontend.RatingKey]spokenTrackSpan, len(fact.Tracks))}
+		for track, span := range fact.Tracks {
+			book.spans[track] = spokenTrackSpan{start: time.Duration(span.Start), end: time.Duration(span.End), total: time.Duration(span.Total), last: span.End == span.Total}
+		}
+		page[key] = book
+	}
+	return context.WithValue(ctx, spokenBookPageKey{}, page), counts
 }
 
 func spokenPart(t *frontend.Title) bool {

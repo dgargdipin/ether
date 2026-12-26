@@ -222,6 +222,11 @@ func newVelaMultiviewHarness(t *testing.T, live *mvBrokerLiveFake) (http.Handler
 
 func newVelaLiveHarness(t *testing.T, live *mvBrokerLiveFake, liveTV frontend.LiveTV) (http.Handler, *sessions.Broker) {
 	t.Helper()
+	return newVelaLiveHarnessWithCapabilities(t, live, liveTV, frontendtest.Capabilities{})
+}
+
+func newVelaLiveHarnessWithCapabilities(t *testing.T, live *mvBrokerLiveFake, liveTV frontend.LiveTV, capabilities frontend.Capabilities) (http.Handler, *sessions.Broker) {
+	t.Helper()
 	ctx := context.Background()
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
 	events := sessions.NewEventBus(nil, active)
@@ -259,7 +264,7 @@ func newVelaLiveHarness(t *testing.T, live *mvBrokerLiveFake, liveTV frontend.Li
 		Experience:   frontendtest.Experience{},
 		Sessions:     sessions.BindSurface(broker, "vela"),
 		LiveTV:       liveTV,
-		Capabilities: frontendtest.Capabilities{},
+		Capabilities: capabilities,
 		Now:          func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) },
 	}
 	inst, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(ctx, host)
@@ -932,6 +937,86 @@ func TestVelaMultiviewDeadIPTVChannelMatchesSingleChannelErrorAndOmitsFocused(t 
 	})
 	if wMissing.Code != http.StatusNotFound || missingDoc["error"].(map[string]any)["code"] != "not_found" {
 		t.Fatalf("missing multiview group = %d %#v, want 404 not_found", wMissing.Code, missingDoc)
+	}
+}
+
+func TestVelaLiveDecoderObservationRecoversInPlace(t *testing.T) {
+	for _, atCapacity := range []bool{false, true} {
+		t.Run(fmt.Sprintf("atCapacity=%t", atCapacity), func(t *testing.T) {
+			live := newMVBrokerLiveFake()
+			live.capErr = func(_ string, caps core.ClientCaps) error {
+				if atCapacity && caps.LiveRecoveryEncode {
+					return frontend.ErrTooManyTranscodes
+				}
+				return nil
+			}
+			h, _ := newVelaMultiviewHarness(t, live)
+			do := func(method, path string, data map[string]any, want int) map[string]any {
+				t.Helper()
+				body, _ := json.Marshal(data)
+				r := httptest.NewRequest(method, path, bytes.NewReader(body))
+				r.Header.Set("Authorization", "Bearer tok-1")
+				r.Header.Set("X-Vela-Device-Id", "web-1")
+				r.Header.Set("X-Vela-Version", "0.3.19")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				if w.Code != want {
+					t.Fatalf("%s %s = %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+				}
+				var out map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			original := do(http.MethodPost, "/vela/v0/playback", map[string]any{
+				"channelId": "showcase-chroma-80", "idempotencyKey": "decoder-recovery",
+				"client": map[string]any{
+					"device":      map[string]any{"id": "web-1", "name": "Chrome", "platform": "web", "appVersion": "0.3.19"},
+					"containers":  []string{"mp4"},
+					"videoCodecs": []string{"h264"}, "audioCodecs": []string{"aac"},
+					"mse": true, "maxHeight": 720,
+				},
+			}, http.StatusOK)
+			sessionPath := "/vela/v0/sessions/" + original["sessionId"].(string)
+			decoder := map[string]any{
+				"sourceGeneration": 1, "seekGeneration": 1, "sequence": 1, "state": "buffering",
+				"selectedPathId": "primary", "positionSeconds": 10,
+				"error": map[string]any{"class": "decoder", "message": "Audio decoder failed"},
+			}
+			want := http.StatusOK
+			if atCapacity {
+				want = http.StatusServiceUnavailable
+			}
+			do(http.MethodPost, sessionPath+"/observations", decoder, want)
+			plan := do(http.MethodGet, sessionPath, nil, http.StatusOK)["plan"].(map[string]any)
+			oldPath := original["paths"].([]any)[0].(map[string]any)
+			newPath := plan["paths"].([]any)[0].(map[string]any)
+			if live.touched != "live-1" {
+				t.Fatalf("decoder observation touched %q, want the outgoing tune", live.touched)
+			}
+			if atCapacity {
+				if live.seq != 1 || newPath["url"] != oldPath["url"] || plan["sourceGeneration"] != float64(1) {
+					t.Fatalf("failed decoder recovery replaced the active tune: %+v", plan)
+				}
+				return
+			}
+			if plan["sessionId"] != original["sessionId"] || plan["sourceGeneration"] != float64(2) ||
+				plan["seekGeneration"] != float64(2) || newPath["url"] == oldPath["url"] || newPath["kind"] != "transcode" {
+				t.Fatalf("no encoded replacement plan was published: %+v", plan)
+			}
+			replacement := live.active["live-2"]
+			if live.count() != 1 || !replacement.LiveRecoveryEncode || replacement.MaxHeight != 720 ||
+				len(replacement.TranscodeAudioCodecs) != 1 || replacement.TranscodeAudioCodecs[0] != "aac" {
+				t.Fatalf("unexpected replacement tune: %+v", replacement)
+			}
+			do(http.MethodPost, sessionPath+"/observations", decoder, http.StatusConflict)
+			decoder["sourceGeneration"], decoder["seekGeneration"], decoder["sequence"] = 2, 2, 2
+			do(http.MethodPost, sessionPath+"/observations", decoder, http.StatusOK)
+			if live.seq != 2 || live.touched != "live-2" {
+				t.Fatalf("repeated decoder report tuned again or dropped liveness: tunes=%d touch=%q", live.seq, live.touched)
+			}
+		})
 	}
 }
 

@@ -111,7 +111,39 @@ func (s *Service) SearchPeople(ctx context.Context, libraryID core.LibraryID, po
 		personLimit = 100
 	}
 
+	cands, err := s.searchPeopleCandidates(ctx, libraryID, policy, query, tokens, pFields, personLimit)
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+
+	loadItems := itemLimit
+	if loadItems <= 0 {
+		loadItems = 5
+	}
+	out := make([]PersonMatch, 0, len(cands))
+	for _, c := range cands {
+		pm, ok, err := s.loadPersonMatch(ctx, rec, policy, pFields, c.id, c.name, c.count, loadItems, itemLimit > 0, nil)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, pm)
+		}
+	}
+	return out, nil
+}
+
+type pluginPersonSearchCandidate struct {
+	id    int64
+	name  string
+	count int
+}
+
+func (s *Service) searchPeopleCandidates(ctx context.Context, libraryID core.LibraryID, policy *libraryfilter.Filter,
+	query string, tokens, pFields []string, personLimit int,
+) ([]pluginPersonSearchCandidate, error) {
 	var libTally libraryTallyState
+	var err error
 	if policy.Passive() {
 		libTally, err = s.libraryTally(ctx, libraryID)
 		if err != nil {
@@ -122,12 +154,7 @@ func (s *Service) SearchPeople(ctx context.Context, libraryID core.LibraryID, po
 	exactNorm := strings.Join(tokens, " ")
 	fetchCap := max(personLimit*4, 100)
 	usedPersonTally := policy.Passive() && libTally.active
-	type cand struct {
-		id    int64
-		name  string
-		count int
-	}
-	var cands []cand
+	var cands []pluginPersonSearchCandidate
 	readCandidates := func(query string, args ...any) error {
 		var reader store.Querier = s.db
 		if !usedPersonTally && len(tokens) > 0 {
@@ -144,7 +171,7 @@ func (s *Service) SearchPeople(ctx context.Context, libraryID core.LibraryID, po
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var c cand
+			var c pluginPersonSearchCandidate
 			if err := rows.Scan(&c.id, &c.name, &c.count); err != nil {
 				return err
 			}
@@ -308,21 +335,7 @@ GROUP BY f.v_int`, cArgs...); cErr == nil {
 		}
 	}
 
-	loadItems := itemLimit
-	if loadItems <= 0 {
-		loadItems = 5
-	}
-	out := make([]PersonMatch, 0, len(cands))
-	for _, c := range cands {
-		pm, ok, err := s.loadPersonMatch(ctx, rec, policy, pFields, c.id, c.name, c.count, loadItems, itemLimit > 0, nil)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			out = append(out, pm)
-		}
-	}
-	return out, nil
+	return cands, nil
 }
 
 // PersonByID resolves a single plugin person by synthetic personID within libraryID.

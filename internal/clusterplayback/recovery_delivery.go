@@ -3,6 +3,7 @@ package clusterplayback
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -20,7 +21,7 @@ type recoverySession struct{ *bufferedSession }
 func (r *Runtime) recoveryDelivery(s *bufferedSession) core.HLSSession {
 	r.mu.Lock()
 	x := r.executions[s.route.Fence.Session]
-	enabled := x != nil && x.initial != nil && encoderRecoverySupported(x.initial.request, x.route.Encoder)
+	enabled := x != nil && (r.o.LocalRecovery != nil || x.localFallback != nil || x.initial != nil && encoderRecoverySupported(x.initial.request, x.route.Encoder))
 	r.mu.Unlock()
 	if enabled {
 		return &recoverySession{s}
@@ -38,6 +39,10 @@ func (s *recoverySession) resolve(ctx context.Context, n int) (*bufferedSession,
 		if x == nil || x.stopping || x.retired || s.r.closed {
 			s.r.mu.Unlock()
 			return nil, ErrDenied
+		}
+		if x.localFallback != nil {
+			s.r.mu.Unlock()
+			return nil, errLocalFallbackActive
 		}
 		for _, old := range x.previous {
 			if n >= 0 && int64(n) < old.supersededAt {
@@ -71,6 +76,9 @@ func (s *recoverySession) ServeRungSegment(w http.ResponseWriter, q *http.Reques
 	s.fetch(w, q, rung, n)
 }
 func (s *recoverySession) fetch(w http.ResponseWriter, q *http.Request, rung string, n int) {
+	if s.serveLocalFallbackSegment(w, q, rung, n) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(q.Context(), s.r.o.EncoderSegmentWait)
 	defer cancel()
 	select {
@@ -82,7 +90,16 @@ func (s *recoverySession) fetch(w http.ResponseWriter, q *http.Request, rung str
 		return
 	}
 	for ctx.Err() == nil {
+		if s.serveLocalFallbackSegment(w, q, rung, n) {
+			return
+		}
 		out, err := s.resolve(ctx, n)
+		if errors.Is(err, errLocalFallbackActive) {
+			if s.serveLocalFallbackSegment(w, q, rung, n) {
+				return
+			}
+			break
+		}
 		if err != nil {
 			break
 		}
@@ -98,11 +115,17 @@ func (s *recoverySession) fetch(w http.ResponseWriter, q *http.Request, rung str
 		// Validate AFTER receiving the complete representation, before any client
 		// bytes. A partitioned former encoder cannot win a late response race.
 		// 502 is the adapter's own answer when no worker response arrived (dial,
-		// TLS or transport failure). Like 503 and 404 it is retried until the
-		// wait expires: the worker may be the encoder being replaced, and a dial
-		// cut off by the attempt deadline can fail before attempt.Err() reports
-		// it, so finished alone cannot tell it apart from a real response.
-		retry := response.status == 0 || response.status == http.StatusServiceUnavailable || response.status == http.StatusNotFound || response.status == http.StatusBadGateway
+		// TLS or transport failure). 410 (session closed on a preempted worker),
+		// 409, 504, 503 and 404 are retried until recovery completes or the wait
+		// expires: 410 is terminal for HLS players and must never leak during
+		// the gap before recovery finishes.
+		retry := response.status == 0 ||
+			response.status == http.StatusServiceUnavailable ||
+			response.status == http.StatusNotFound ||
+			response.status == http.StatusBadGateway ||
+			response.status == http.StatusConflict ||
+			response.status == http.StatusGatewayTimeout ||
+			response.status == http.StatusGone
 		rec, lookupErr := s.r.o.Placement.Lookup(ctx, s.route.Fence.Session)
 		if lookupErr == nil && rec.Authority && !rec.Retired && out.allowedFence(rec.Fence, n) && finished && !response.overflow && !retry {
 			guarded := s.r.fencedDeliveryResolved(w, q, out.route, func() (Route, error) { return out.retainedDeliveryRoute(ctx, n) })
@@ -113,6 +136,12 @@ func (s *recoverySession) fetch(w http.ResponseWriter, q *http.Request, rung str
 			}
 			w.WriteHeader(response.status)
 			_, _ = io.Copy(w, bytes.NewReader(response.body.Bytes()))
+			return
+		}
+		if retry && s.r.o.LocalRecovery != nil && ctx.Err() == nil {
+			_ = s.r.recoverSessionNow(ctx, s.route.Fence.Session, response.status == http.StatusGone)
+		}
+		if s.serveLocalFallbackSegment(w, q, rung, n) {
 			return
 		}
 		select {
@@ -150,14 +179,50 @@ func (w *pendingSegment) Write(p []byte) (int, error) {
 }
 
 func (s *recoverySession) ServePlaylist(w http.ResponseWriter, q *http.Request) {
-	out, err := s.resolve(q.Context(), -1)
-	if err != nil {
-		http.Error(w, "encoder recovery pending", 503)
+	if local := s.localFallbackSession(); local != nil {
+		local.ServePlaylist(w, q)
 		return
 	}
-	guarded := s.r.fencedDelivery(w, q, out.route)
-	defer guarded.Close()
+	out, err := s.resolve(q.Context(), -1)
+	if errors.Is(err, errLocalFallbackActive) {
+		if local := s.localFallbackSession(); local != nil {
+			local.ServePlaylist(w, q)
+			return
+		}
+	}
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "encoder recovery pending", http.StatusServiceUnavailable)
+		return
+	}
+	if s.r.o.LocalRecovery == nil {
+		guarded := s.r.fencedDelivery(w, q, out.route)
+		defer guarded.Close()
+		out.ServePlaylist(guarded, q)
+		return
+	}
+	fw := &fallbackResponseWriter{dst: w, headers: make(http.Header)}
+	guarded := s.r.fencedDelivery(fw, q, out.route)
 	out.ServePlaylist(guarded, q)
+	guarded.Close()
+	if !fw.intercepted && fw.status != 0 {
+		return
+	}
+	if q.Context().Err() == nil {
+		_ = s.r.recoverSessionNow(q.Context(), s.route.Fence.Session, fw.status == http.StatusGone)
+		if local := s.localFallbackSession(); local != nil {
+			local.ServePlaylist(w, q)
+			return
+		}
+	}
+	status := fw.status
+	if status == 0 || (status == http.StatusGone && s.r.isExecutionActive(s.route.Fence.Session)) {
+		status = http.StatusServiceUnavailable
+	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "1")
+	}
+	http.Error(w, "encoder recovery pending", status)
 }
 
 func (w *pendingSegment) complete(method string) bool {
@@ -177,45 +242,120 @@ func (s *recoverySession) current() *bufferedSession {
 	return nil
 }
 func (s *recoverySession) LastAccess() time.Time {
+	if local := s.localFallbackSession(); local != nil {
+		return local.LastAccess()
+	}
 	if out := s.current(); out != nil {
 		return out.LastAccess()
 	}
 	return s.bufferedSession.LastAccess()
 }
 func (s *recoverySession) ServeRungPlaylist(w http.ResponseWriter, q *http.Request, rung string) {
-	out, err := s.resolve(q.Context(), -1)
-	if err != nil {
-		http.Error(w, "encoder recovery pending", 503)
+	serveLocal := func(local core.HLSSession) {
+		if ladder, ok := local.(core.HLSLadderSession); ok {
+			ladder.ServeRungPlaylist(w, q, rung)
+			return
+		}
+		local.ServePlaylist(w, q)
+	}
+	if local := s.localFallbackSession(); local != nil {
+		serveLocal(local)
 		return
 	}
-	guarded := s.r.fencedDelivery(w, q, out.route)
-	defer guarded.Close()
+	out, err := s.resolve(q.Context(), -1)
+	if errors.Is(err, errLocalFallbackActive) {
+		if local := s.localFallbackSession(); local != nil {
+			serveLocal(local)
+			return
+		}
+	}
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "encoder recovery pending", http.StatusServiceUnavailable)
+		return
+	}
+	if s.r.o.LocalRecovery == nil {
+		guarded := s.r.fencedDelivery(w, q, out.route)
+		defer guarded.Close()
+		out.Session.ServeRungPlaylist(guarded, q, rung)
+		return
+	}
+	fw := &fallbackResponseWriter{dst: w, headers: make(http.Header)}
+	guarded := s.r.fencedDelivery(fw, q, out.route)
 	out.Session.ServeRungPlaylist(guarded, q, rung)
+	guarded.Close()
+	if !fw.intercepted && fw.status != 0 {
+		return
+	}
+	if q.Context().Err() == nil {
+		_ = s.r.recoverSessionNow(q.Context(), s.route.Fence.Session, fw.status == http.StatusGone)
+		if local := s.localFallbackSession(); local != nil {
+			serveLocal(local)
+			return
+		}
+	}
+	status := fw.status
+	if status == 0 || (status == http.StatusGone && s.r.isExecutionActive(s.route.Fence.Session)) {
+		status = http.StatusServiceUnavailable
+	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "1")
+	}
+	http.Error(w, "encoder recovery pending", status)
 }
 func (s *recoverySession) Rungs() []core.HLSRung {
+	if local := s.localFallbackSession(); local != nil {
+		if ladder, ok := local.(core.HLSLadderSession); ok {
+			return ladder.Rungs()
+		}
+		return nil
+	}
 	if out := s.current(); out != nil {
 		return out.Rungs()
 	}
 	return nil
 }
 func (s *recoverySession) IndependentSegments() bool {
+	if local := s.localFallbackSession(); local != nil {
+		if ind, ok := local.(core.HLSIndependentSegments); ok {
+			return ind.IndependentSegments()
+		}
+		return false
+	}
 	if out := s.current(); out != nil {
 		return out.IndependentSegments()
 	}
 	return false
 }
 func (s *recoverySession) Touch() {
+	if local := s.localFallbackSession(); local != nil {
+		if t, ok := local.(interface{ Touch() }); ok {
+			t.Touch()
+		}
+		return
+	}
 	if out := s.current(); out != nil {
 		out.Touch()
 	}
 }
 func (s *recoverySession) PlaybackState(state string) {
+	if local := s.localFallbackSession(); local != nil {
+		if p, ok := local.(interface{ PlaybackState(string) }); ok {
+			p.PlaybackState(state)
+		}
+		return
+	}
 	if out := s.current(); out != nil {
 		out.PlaybackState(state)
 	}
 }
 func (s *recoverySession) PlaybackDelivered() bool {
-	if s.Session.PlaybackDelivered() {
+	if local := s.localFallbackSession(); local != nil {
+		if d, ok := local.(interface{ PlaybackDelivered() bool }); ok && d.PlaybackDelivered() {
+			return true
+		}
+	}
+	if s.Session != nil && s.Session.PlaybackDelivered() {
 		return true
 	}
 	if out := s.current(); out != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -35,10 +36,14 @@ type playEntry struct {
 	transcodeID     string
 	startedAt       time.Time
 	updatedAt       time.Time
+	lastActionAt    time.Time
 
 	// Set on entries another cluster node serves (read from plex_sessions).
 	node     string
 	remoteTS *model.TranscodeSess
+
+	// Set only on read-only Vela projections, never on Plex tracker rows.
+	vela *frontend.PlaySession
 }
 
 // sessionActivities reads and writes the mounted broker. A server that is
@@ -147,6 +152,21 @@ func (t *sessionActivities) remove(id string) (playEntry, bool) {
 	delete(t.local, id)
 	return e, true
 }
+
+// removeItem is called with the playback owner gate held. A stopped
+// timeline can reuse the tracker ID of a different, still-playing episode.
+func (t *sessionActivities) removeItem(id string, item frontend.RatingKey) (playEntry, bool) {
+	if item == 0 {
+		return t.remove(id)
+	}
+	for _, e := range t.list() {
+		if e.id == id && e.key == item {
+			return t.remove(id)
+		}
+	}
+	return playEntry{}, false
+}
+
 func (t *sessionActivities) list() []playEntry {
 	if t == nil {
 		return nil
@@ -192,7 +212,7 @@ func (t *sessionActivities) expire(now time.Time, ttl time.Duration) []playEntry
 }
 
 func activityEntry(a frontend.PlaybackActivity) playEntry {
-	e := playEntry{id: a.ID, sessionKey: a.SessionKey, decisionSeen: a.DecisionSeen, playingSeen: a.PlayingSeen, user: a.User, key: a.Key, state: a.State, offset: a.Offset, duration: a.Duration, playQueueItemID: a.PlayQueueItemID, transcodeID: a.TranscodeID, startedAt: a.StartedAt, updatedAt: a.UpdatedAt}
+	e := playEntry{id: a.ID, sessionKey: a.SessionKey, decisionSeen: a.DecisionSeen, playingSeen: a.PlayingSeen, user: a.User, key: a.Key, state: a.State, offset: a.Offset, duration: a.Duration, playQueueItemID: a.PlayQueueItemID, transcodeID: a.TranscodeID, startedAt: a.StartedAt, updatedAt: a.UpdatedAt, lastActionAt: a.LastActionAt}
 	e.client = Request{ClientID: a.ClientID, Product: a.Product, Version: a.Version, Platform: a.Platform, PlatformVersion: a.PlatformVersion, Device: a.Device, DeviceName: a.DeviceName, Model: a.Model, Vendor: a.Vendor, ProfileName: a.ProfileName, SessionID: a.SessionID, Remote: a.Remote, Secure: a.Secure}
 	if a.RemoteIP != "" {
 		e.client.RemoteIP = parseAddr(a.RemoteIP)
@@ -201,7 +221,7 @@ func activityEntry(a frontend.PlaybackActivity) playEntry {
 }
 
 func entryActivity(e playEntry) frontend.PlaybackActivity {
-	a := frontend.PlaybackActivity{ID: e.id, SessionKey: e.sessionKey, DecisionSeen: e.decisionSeen, PlayingSeen: e.playingSeen, User: e.user, ClientID: e.client.ClientID, Product: e.client.Product, Version: e.client.Version, Platform: e.client.Platform, PlatformVersion: e.client.PlatformVersion, Device: e.client.Device, DeviceName: e.client.DeviceName, Model: e.client.Model, Vendor: e.client.Vendor, ProfileName: e.client.ProfileName, SessionID: e.client.SessionID, Remote: e.client.Remote, Secure: e.client.Secure, Key: e.key, State: e.state, Offset: e.offset, Duration: e.duration, PlayQueueItemID: e.playQueueItemID, TranscodeID: e.transcodeID, StartedAt: e.startedAt, UpdatedAt: e.updatedAt}
+	a := frontend.PlaybackActivity{ID: e.id, SessionKey: e.sessionKey, DecisionSeen: e.decisionSeen, PlayingSeen: e.playingSeen, User: e.user, ClientID: e.client.ClientID, Product: e.client.Product, Version: e.client.Version, Platform: e.client.Platform, PlatformVersion: e.client.PlatformVersion, Device: e.client.Device, DeviceName: e.client.DeviceName, Model: e.client.Model, Vendor: e.client.Vendor, ProfileName: e.client.ProfileName, SessionID: e.client.SessionID, Remote: e.client.Remote, Secure: e.client.Secure, Key: e.key, State: e.state, Offset: e.offset, Duration: e.duration, PlayQueueItemID: e.playQueueItemID, TranscodeID: e.transcodeID, StartedAt: e.startedAt, UpdatedAt: e.updatedAt, LastActionAt: e.lastActionAt}
 	if e.client.RemoteIP.IsValid() {
 		a.RemoteIP = e.client.RemoteIP.String()
 	}
@@ -312,6 +332,10 @@ func encodeNotification(nc model.NotificationContainer) (notification, bool) {
 
 // deliver hands an encoded notification to every interested subscriber.
 func (n *notifier) deliver(msg notification, userID int64) int {
+	return n.deliverScoped(msg, userID, false)
+}
+
+func (n *notifier) deliverScoped(msg notification, userID int64, viewerOnly bool) int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	queued := 0
@@ -319,7 +343,10 @@ func (n *notifier) deliver(msg notification, userID int64) int {
 		if msg.typ == "log" && !sub.owner {
 			continue
 		}
-		if userID != 0 && sub.userID != userID && !sub.owner {
+		if viewerOnly && sub.userID != userID {
+			continue
+		}
+		if !viewerOnly && userID != 0 && sub.userID != userID && !sub.owner {
 			continue
 		}
 		if (len(sub.filters) == 0 && !sub.includeLogs && msg.typ == "log") || (len(sub.filters) > 0 && !sub.filters[msg.typ]) {
@@ -370,12 +397,18 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
-	sub, ok := s.notifier.subscribe(notificationFilters(r), FromContext(r.Context()).User, notificationLanguage(r))
+	viewer := FromContext(r.Context()).User
+	sub, ok := s.notifier.subscribe(notificationFilters(r), viewer, notificationLanguage(r))
 	if !ok {
 		_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"), time.Now().Add(time.Second))
 		return
 	}
 	defer s.notifier.unsubscribe(sub)
+	vela := s.velaPlayingEvents(r.Context(), viewer, sub)
+	write := func(msg notification) error {
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return c.WriteMessage(websocket.TextMessage, msg.data)
+	}
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -413,8 +446,15 @@ func (s *Server) handleWebsocket(w http.ResponseWriter, r *http.Request) {
 			if s.activeViewer(r.Context(), sub.userID) == nil {
 				return
 			}
-			_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.WriteMessage(websocket.TextMessage, msg.data); err != nil {
+			if err := write(msg); err != nil {
+				return
+			}
+		case event, ok := <-vela:
+			if !ok {
+				vela = nil
+				continue
+			}
+			if msg, ok := velaPlayingNotification(event); ok && write(msg) != nil {
 				return
 			}
 		}
@@ -522,6 +562,10 @@ func (s *Server) notifyPlaying(e playEntry, state string) {
 // update. A playing notification only updates session status; clients can keep
 // their cached Continue Watching shelf until a library timeline event arrives.
 func (s *Server) WatchStateChanged(userID int64, key frontend.RatingKey) {
+	s.watchStateChanged(reqmemo.With(s.ctx), userID, key)
+}
+
+func (s *Server) watchStateChanged(ctx context.Context, userID int64, key frontend.RatingKey) {
 	var kind frontend.MediaType
 	switch key.Kind() {
 	case frontend.KindMovie:
@@ -531,19 +575,59 @@ func (s *Server) WatchStateChanged(userID int64, key frontend.RatingKey) {
 	default:
 		return
 	}
-	s.notifyTimeline(key, kind, "", userID)
+	s.publishNotification(s.timelineNotification(ctx, key, kind, ""), userID)
+}
+
+// watchDetailProbe runs after the detail response has been written. Playback
+// grants one observer per preparation, including when the probe just finished.
+func (s *Server) watchDetailProbe(pr *Request, t *frontend.Title) {
+	if pr.User == nil {
+		return
+	}
+	source, ok := s.playback().(frontend.DetailProbeObserver)
+	if !ok {
+		return
+	}
+	wait := source.ObserveDetailProbe(pr.User, s.clientCapsForKey(pr, t.Key), t.Key)
+	if wait == nil {
+		return
+	}
+	userID, key, kind, title := pr.User.ID, t.Key, t.Type, t.Title
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if !wait(s.ctx) {
+			return
+		}
+		s.notifyDetailMedia(key, kind, title, userID)
+	}()
+}
+
+func (s *Server) notifyDetailMedia(key frontend.RatingKey, kind frontend.MediaType, title string, userID int64) {
+	msg, ok := encodeNotification(s.timelineNotification(context.Background(), key, kind, title))
+	if !ok {
+		return
+	}
+	s.notifier.deliverScoped(msg, userID, true)
+	if s.cl != nil {
+		s.cl.publish(topicViewerNotify, notifyEvent{UserID: userID, Type: msg.typ, Data: json.RawMessage(msg.data)})
+	}
 }
 
 // notifyTimeline publishes a completed metadata change (watch state or versions).
+func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, title string, userID int64) int {
+	return s.publishNotification(s.timelineNotification(context.Background(), key, t, title), userID)
+}
+
 // PMS terminal state 5 must omit metadataState/mediaState: carrying "created"
 // is a processing hint, not the completed invalidation native detail pages need.
-func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, title string, userID int64) int {
-	sec, _ := s.sectionFor(t)
+func (s *Server) timelineNotification(ctx context.Context, key frontend.RatingKey, t frontend.MediaType, title string) model.NotificationContainer {
+	sec, _ := s.sectionForCtx(ctx, t)
 	switch key.Kind() {
 	case frontend.KindMovie, frontend.KindShow, frontend.KindSeason, frontend.KindEpisode:
 		// The section that lists the title, so a client refreshes the
 		// library it shows the title in (#788).
-		if listed, ok := s.sectionForKey(context.Background(), key); ok && !key.IsPluginKey() {
+		if listed, ok := s.sectionForKey(ctx, key); ok && !key.IsPluginKey() {
 			sec = listed
 		}
 	}
@@ -553,7 +637,6 @@ func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, ti
 	var parent, root string
 	switch key.Kind() {
 	case frontend.KindEpisode, frontend.KindSeason:
-		ctx := context.Background()
 		var row *frontend.Title
 		if cached, ok := s.catalog().(frontend.CachedTitleReader); ok {
 			row, _ = cached.CachedGet(ctx, key)
@@ -575,7 +658,7 @@ func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, ti
 		// leaves the toolbar on "Mark as Watched" until the page is reopened.
 		root = key.String()
 	}
-	return s.publishNotification(model.NotificationContainer{
+	return model.NotificationContainer{
 		Type: "timeline",
 		Size: 1,
 		TimelineEntry: []model.TimelineEntry{{
@@ -589,7 +672,7 @@ func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, ti
 			State:        5,
 			UpdatedAt:    s.now().Unix(),
 		}},
-	}, userID)
+	}
 }
 
 // publishNotification delivers a notification to this node's subscribers

@@ -318,6 +318,7 @@ func (s *Server) downloadCaps(r *http.Request, pr *Request) frontend.ClientCaps 
 // expandDownloadKey turns a show/season key into its episodes; playable
 // keys pass through. Returns titles the user may see.
 func (s *Server) expandDownloadKey(ctx context.Context, u *frontend.User, k frontend.RatingKey) ([]frontend.Title, error) {
+	ctx = frontend.WithCatalogViewer(ctx, u)
 	t, err := s.catalog().Get(ctx, k)
 	if err != nil {
 		return nil, err
@@ -591,7 +592,7 @@ func (s *Server) handleDownloadQueueItemRestart(w http.ResponseWriter, r *http.R
 			continue
 		}
 		var est int64
-		if t, err := s.catalog().Get(ctx, it.Key); err == nil && t != nil {
+		if t, err := s.catalog().Get(frontend.WithCatalogViewer(ctx, it.User), it.Key); err == nil && t != nil {
 			est = s.estimateDownloadBytes(ctx, t, it.Caps, frontend.DownloadOutputSize)
 		}
 		booking, msg := s.admitDownload(ctx, it.User, it.Key, est)
@@ -909,7 +910,7 @@ func (s *Server) processDownloadItem(ctx context.Context, it *downloadItem, run 
 			}
 			prefCtx := withRequest(ctx, &Request{User: it.User, ClientID: it.Caps.ClientID})
 			original := ""
-			if title, err := s.catalog().Get(ctx, it.Key); err == nil && title != nil {
+			if title, err := s.catalog().Get(prefCtx, it.Key); err == nil && title != nil {
 				original = title.Language
 			}
 			sel := resolveSelection(s.selections.get(viewerID, int64(it.Key)), ps.Info)

@@ -2,10 +2,12 @@ package livetv
 
 import (
 	"context"
-	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/store"
+	"database/sql"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type virtualSearchIndexedSnapshot struct {
@@ -52,25 +54,39 @@ func (s *Service) indexVirtualSearchSnapshot(ctx context.Context, id string, ent
 		return nil
 	}
 	ps := entry.guide.slice(id, now, now.Add(48*time.Hour))
-	tx, err := s.o.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	type insertBatch struct {
+		query string
+		args  []any
 	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM livetv_search_virtual WHERE channel_id=? AND viewer_id=0`, id); err != nil {
-		return err
-	}
-	for _, p := range ps {
-		raw, e := json.Marshal(p)
-		if e != nil {
-			return e
+	var batches []insertBatch
+	for batch := range slices.Chunk(ps, searchRowsPerTurn) {
+		args := make([]any, 0, len(batch)*6)
+		for _, p := range batch {
+			r, err := prepareSearchProgramme(p)
+			if err != nil {
+				return err
+			}
+			args = append(args, r.id, id, r.start, r.end, r.raw, r.body)
 		}
-		body := strings.Join([]string{p.Item.Title, p.Item.EpisodeTitle, p.Item.Summary}, " ")
-		if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_search_virtual(id,viewer_id,channel_id,start_ms,end_ms,data,body) VALUES(?,0,?,?,?,?,?)`, p.ID, id, p.Start.UnixMilli(), p.End.UnixMilli(), raw, body); err != nil {
+		batches = append(batches, insertBatch{
+			`INSERT INTO livetv_search_virtual(id,viewer_id,channel_id,start_ms,end_ms,data,body) VALUES ` +
+				batchValues("(?,0,?,?,?,?,?)", len(batch)), args,
+		})
+	}
+	// Readers must see the old or the complete new snapshot, never the gap
+	// between removing the old schedule and writing the replacement.
+	err := store.RunBackgroundTx(ctx, s.o.DB, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_search_virtual WHERE channel_id=? AND viewer_id=0`, id); err != nil {
 			return err
 		}
-	}
-	if err = tx.Commit(); err == nil {
+		for _, batch := range batches {
+			if _, err := tx.ExecContext(ctx, batch.query, batch.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
 		s.searchVirtualSnapshots[id] = virtualSearchIndexedSnapshot{entry.guide, now.Add(48 * time.Hour)}
 	}
 	return err

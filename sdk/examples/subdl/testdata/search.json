@@ -1,1 +1,1 @@
-{"status": true, "subtitles": [{"url": "/subtitle/123-456.zip", "lang": "english", "language": "EN", "release_name": "Example release"}]}
+{"status": true, "subtitles": [{"url": "/subtitle/123-456.zip", "lang": "english", "language": "EN", "release_name": "Example release"}, {"url": "/subtitle/123-457.zip", "lang": "english", "language": "EN", "release_name": "Example release", "ai_translated": true}]}

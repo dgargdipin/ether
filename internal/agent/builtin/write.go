@@ -46,6 +46,23 @@ func plexRemoteCheckTool(d Deps) tools.Tool {
 	})
 }
 
+func resumeAutomaticUpdatesTool(d Deps) tools.Tool {
+	const title = "Resume automatic updates"
+	return tool(tools.Tool{
+		Name: "updates_resume_automatic", Title: title,
+		Description: "Ask the owner to approve lifting this server's automatic update pause. The saved update settings still apply.",
+		InputSchema: schema(map[string]any{}),
+		Execute: func(_ context.Context, _ tools.Principal, _ map[string]any) (tools.Result, error) {
+			return propose(title, title, nil, map[string]any{}, func(context.Context) (tools.Result, error) {
+				if err := d.ResumeAutomaticUpdates(); err != nil {
+					return tools.Result{}, tools.Userf("Could not resume automatic updates.")
+				}
+				return tools.Result{Data: map[string]any{"paused": false}}, nil
+			}), nil
+		},
+	})
+}
+
 func writeTools(d Deps) []tools.Tool {
 	return []tools.Tool{
 		tool(tools.Tool{
@@ -341,7 +358,7 @@ func writeTools(d Deps) []tools.Tool {
 				if err != nil {
 					return tools.Result{}, err
 				}
-				rel, ok := d.Resolver.LookupRelease(id)
+				rel, ok := d.Resolver.PinnableRelease(id)
 				if !ok {
 					return tools.Result{}, tools.Userf("that release is not among recent search results; find it again with resolve_trace")
 				}
@@ -354,6 +371,9 @@ func writeTools(d Deps) []tools.Tool {
 					map[string]any{"titleKey": fmt.Sprint(int64(key)), "releaseId": id, "note": note},
 					func(ctx context.Context) (tools.Result, error) {
 						if err := d.Resolver.PinRelease(ctx, key, id, note); err != nil {
+							if errors.Is(err, resolver.ErrUnknownRelease) {
+								return tools.Result{}, tools.Userf("that release is no longer among recent search results; search again with resolve_trace")
+							}
 							return tools.Result{}, err
 						}
 						return tools.Result{Data: map[string]any{"pinned": true, "releaseId": id}}, nil
@@ -665,6 +685,8 @@ func writeTools(d Deps) []tools.Tool {
 					}), nil
 			},
 		}),
+		pluginRolesTool(d),
+		pluginSourceScopeTool(d),
 		tool(tools.Tool{
 			Name: "server_restart", Title: "Restart the server", Destructive: true,
 			Description: "Propose restarting Ether. Prefer whenIdle so nobody's playback is interrupted. The server comes back on its own; this tool's approval happens first.",

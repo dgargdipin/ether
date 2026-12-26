@@ -1,49 +1,44 @@
-# Upgrading to Ether 0.3.4
+# Upgrading Ether
 
-Upgrade an existing 0.3.x or 0.2.x installation in place using the same installation method and data directory. Keep a backup of your database, configuration and credential key before upgrading. Plex identity, viewers, watch history, collections, profiles and source settings are stored in that directory.
+Install the new version over the old one, the same way you installed Ether, and keep the same data folder. Your Plex identity, viewers, watch history, collections, profiles and source settings are stored there and carry over from any 0.2, 0.3 or 0.4 version.
 
-## Install 0.3.4
+What changed in each version is in the [release notes](https://github.com/braedonsaunders/ether/releases). Read the "Upgrading" part of the version you are installing.
 
-- **In-app updater:** Open **Maintenance › Updates**, select your release channel and install 0.3.4 when offered.
-- **macOS:** Quit Ether, replace the app in `Applications` using the new DMG and launch it.
-- **Windows:** Run `EtherSetup-0.3.4.exe`; it updates the service while preserving `%ProgramData%\Ether`.
-- **Linux:** Install the 0.3.4 `.deb` or `.rpm` with your package manager; keep `/var/lib/ether`.
-- **Docker:** Pull `ghcr.io/braedonsaunders/ether:0.3.4` and recreate the container with the same config and cache volumes.
+## Before you start
 
-On first start, Ether applies pending database migrations. SQLite upgrades take a pre-migration snapshot; keep an independent backup too. PostgreSQL requires your own database backup. Allow startup to finish before restarting again. The `/ether/` startup status and recovery pages show migration progress or failures.
+- **Back up first.** You need the database, the configuration and the credential key from the same moment. For SQLite, download a snapshot under **Maintenance › Backups**. For PostgreSQL, make your own database dump as well.
+- **Check your free space.** For a SQLite database, keep about twice its size free, or about three and a half times when you come from 0.4.1 or older. If there isn't enough room, Ether updates without making its own safety copy.
+- **You can't go back without that backup.** Never run an older Ether on a database that a newer version has already opened. See [Going back](#going-back-to-an-older-version).
 
-For a PostgreSQL cluster, back up the shared database and every node's configuration and credential key, stop all nodes, upgrade them together, let the writer migrate, and check that every serving node is on 0.3.4 before restoring traffic. In particular, a 0.2.x to 0.3.x upgrade changes identity and session tables and must not run with old writers connected.
+## Install the new version
 
-## Find settings in the current console
+- **In the app:** open **Maintenance › Updates** and install the version it offers. The **Channel** setting there chooses between stable releases and betas. Docker, Linux packages and the Mac app can't replace themselves, so use the steps below for those.
+- **Windows:** run the new `EtherSetup` installer. Don't uninstall the old version first. The installer stops Ether, updates it and starts it again, and `%ProgramData%\Ether` stays as it is.
+- **macOS:** quit Ether, replace it in **Applications** with the copy from the new DMG, and open it.
+- **Debian, Ubuntu, Fedora, RHEL:** install the new `.deb` or `.rpm` with your package manager. Data stays in `/var/lib/ether`.
+- **Docker:** pull the new image and recreate the container with the same volumes.
+- **Kubernetes:** see [Ether on Kubernetes](docs/kubernetes.md).
 
-Sidebar group headings such as **Content**, **Streaming** and **System** organize pages; they are not extra tabs.
+## What happens on the first start
 
-| Task | Console destination |
-| --- | --- |
-| Quality profiles and ranking | **Releases › Profiles** |
-| Viewer and device profile rules | **Releases › Rules** |
-| Search timing and health samples | **Releases › Searching** |
-| Blocked releases | **Releases › Blocklist** |
-| Source accounts and indexers | **Sources › Debrid**, **Usenet**, **Indexers** |
-| Source request and provider usage | **Sources › Stats** |
-| Movie release visibility and monitoring (formerly Sources › Availability) | **Catalog › Settings › General › New releases** |
-| Library visibility rules | **Catalog › Settings › Rules** |
-| Per-viewer preferences | **Viewers › viewer › Audio & subtitles** or **Limits** |
-| Household track preferences | **Playback › Audio** and **Playback › Subtitles** |
-| Protocols and connection addresses | **Apps**; listener ports under **General › How apps connect** |
-| Updates | **Maintenance › Updates** |
-| Snapshots and restore | **Maintenance › Backups & import › Backups** |
+Ether makes the quick database changes, starts serving, and finishes the rest in the background. In our tests that took 9 to 30 minutes for databases of 2 to 12 GB. Very large libraries and slow drives take longer. You can keep watching while it runs, and **Overview** shows how far it is.
 
-Existing profiles keep their ranking order. Review **Releases › Profiles** only if you want to change it. New-release visibility offers **When they can play**, **On digital release** and **Right away**. See the [user guide](docs/user-guide.md) for configuration details.
+If the data folder is a folder of your computer shared with Docker Desktop, the whole update runs before Ether answers. Leave the container running until it does.
 
-## Additional apps and watch sync
+Please let it finish. If you do have to stop Ether, stop it normally and give it time to close; it carries on where it was at the next start.
 
-Existing Plex installations retain their Plex configuration. Enable additional protocols under **Apps**. Jellyfin, Emby and Silo use local Ether credentials or supported device pairing, rather than a Plex password typed into those apps. Viewers manage sign-in methods and app credentials at `/ether/me`.
+If Ether can't start, open `/ether/` in a browser. The recovery page shows what went wrong and can restore a SQLite snapshot.
 
-The default dedicated TCP ports are 8096 (Jellyfin), 8097 (Emby) and 8090 (Silo). Shared-port paths `/jellyfin`, `/emby` and `/silo` also work on the main listener. Check **General › How apps connect** for the actual addresses. Remote access for these apps needs a VPN or HTTPS reverse proxy; it does not use plex.tv routing. See [supported apps](docs/apps.md) and [installation](docs/install.md).
+## Clusters
 
-0.3.4 adds optional sync with an owner-run Plex Media Server under **Integrations › Plex Media Servers**. Add a server and explicitly map its accounts to Ether viewers before enabling a direction. This is separate from Plex account watch sync. See [watch sync](docs/user-guide.md#sync-watched-state-with-your-plex-media-server).
+Back up the shared database and every node's configuration and credential key. **Maintenance › Updates** handles updates between recent versions.
 
-## Rollback
+From 0.2, stop all nodes first and make sure no old node can write to the database, upgrade them together, and check that every node runs the new version before you let viewers back in. Follow the [cluster upgrade runbook](docs/acceptance/upgrade.md).
 
-Do not run an older binary against a database migrated by 0.3.4. Stop all Ether processes, restore the database, configuration and credential key from the same pre-upgrade backup, install the matching older release, then restart. For SQLite, **Maintenance › Backups & import** or startup recovery can restore a snapshot; stop the newer binary before it migrates the restored database again. For PostgreSQL, restore your database dump with all nodes stopped and restore each node's matching configuration before restarting the older release.
+## Going back to an older version
+
+1. Stop every Ether process that uses the database.
+2. Restore the database, the configuration and the credential key from the backup you made before the upgrade.
+3. Install the older version and start it.
+
+For SQLite, you can restore a snapshot under **Maintenance › Backups**, but install the older version before the newer one opens the restored database again. For PostgreSQL, restore your dump while all nodes are stopped.

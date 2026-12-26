@@ -2,8 +2,10 @@ package releaseparse
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 )
 
@@ -14,6 +16,8 @@ import (
 const (
 	LanguageMulti              = "multi"
 	LanguageDual               = "dual"
+	LanguageFrenchFrance       = "french-france"
+	LanguageFrenchCanada       = "french-canada"
 	LanguageSpanishLatino      = "spanish-latino"
 	LanguageSpanishSpain       = "spanish-spain"
 	LanguagePortugueseBrazil   = "portuguese-brazil"
@@ -46,7 +50,49 @@ var isoLanguages = map[string]string{"en": "english", "fr": "french", "es": "spa
 var (
 	reShortLanguageCode  = regexp.MustCompile(`(?i)\b[a-z]{2}(?:-(?:[a-z]{2}|\d{3}))?\b`)
 	reAudioAfterLanguage = regexp.MustCompile(`(?i)^\s+(?:DDP?|AC3|EAC3|AAC|DTS(?:-HD)?|FLAC|TRUEHD|OPUS)(?:\+)?(?:[257] [01])?\b`)
+	reJoinedLanguageTags = regexp.MustCompile(`(?i)\b[a-z]{3}(?:-[a-z]{3})+\b`)
 )
+
+// Scene names join explicit three-letter audio codes, as in ITA-SWE.
+// Keep regional and subtitle syntax intact and preserve all byte offsets.
+func splitJoinedLanguageTags(spaced string, floor int) string {
+	if !strings.Contains(spaced, "-") {
+		return spaced
+	}
+	var out []byte
+	for _, loc := range reJoinedLanguageTags.FindAllStringIndex(spaced, -1) {
+		start, end := loc[0], loc[1]
+		if start <= floor || start > 0 && !isLangSep(spaced[start-1]) {
+			continue
+		}
+		known := true
+		for i := start; i < end; i += 4 {
+			found := false
+			for _, tag := range languages {
+				if strings.EqualFold(tag.token, spaced[i:i+3]) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				known = false
+				break
+			}
+		}
+		if known {
+			if out == nil {
+				out = []byte(spaced)
+			}
+			for i := start + 3; i < end; i += 4 {
+				out[i] = ' '
+			}
+		}
+	}
+	if out != nil {
+		return string(out)
+	}
+	return spaced
+}
 
 func shortLanguageName(code string) string {
 	if reShortLanguageCode.FindString(code) != code {
@@ -115,6 +161,10 @@ func LanguageName(v string) string {
 	switch s {
 	case "":
 		return ""
+	case "french (france)":
+		return LanguageFrenchFrance
+	case "french (canada)", "canadian french":
+		return LanguageFrenchCanada
 	case "latino", "latam", "spanish (latino)", "spanish latino", "spanish (latin america)":
 		return LanguageSpanishLatino
 	case "castellano", "castilian", "spanish (spain)":
@@ -146,6 +196,10 @@ func LanguageName(v string) string {
 		return tag.Primary
 	}
 	switch {
+	case name == "french" && tag.Region == "fr":
+		return LanguageFrenchFrance
+	case name == "french" && tag.Region == "ca":
+		return LanguageFrenchCanada
 	case name == "spanish" && latinAmerica[tag.Region]:
 		return LanguageSpanishLatino
 	case name == "spanish" && tag.Region == "es":
@@ -165,6 +219,10 @@ func LanguageDisplayName(v string) string {
 	switch name {
 	case "":
 		return ""
+	case LanguageFrenchFrance:
+		return "French (France)"
+	case LanguageFrenchCanada:
+		return "French (Canada)"
 	case LanguageSpanishLatino:
 		return "Spanish (Latino)"
 	case LanguageSpanishSpain:
@@ -181,6 +239,31 @@ func LanguageDisplayName(v string) string {
 		}
 	}
 	return strings.Join(parts, "-")
+}
+
+// MergeStatedAudio returns info's audio languages with the audio languages
+// a source states outside the release name (an indexer's language
+// attributes) added as canonical names. A stated language the name already
+// carries, in any regional variant, is not added again; MULTI and DUAL are
+// never stated this way. A language the name declares only for subtitles
+// (VOSTFR, SUBFRENCH) is not audio, so the name's declaration wins. The
+// name's languages keep their order first.
+func MergeStatedAudio(info core.ReleaseInfo, stated []string) []string {
+	if len(stated) == 0 {
+		return info.Languages
+	}
+	out := slices.Clone(info.Languages)
+	for _, l := range stated {
+		if !KnownLanguage(l) {
+			continue
+		}
+		name := LanguageName(l)
+		same := func(have string) bool { return LanguageMatch(have, name) != LanguageNoMatch }
+		if !slices.ContainsFunc(out, same) && !slices.ContainsFunc(info.SubtitleLanguages, same) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // KnownLanguage reports whether v names a language the parser knows, in

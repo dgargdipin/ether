@@ -354,6 +354,16 @@ func TestNameFromSubjectRealWorldUnquoted(t *testing.T) {
 			subject: `Concert Recording 2019.mkv - Visit Site.com yEnc (1/50)`,
 			want:    "Concert Recording 2019.mkv",
 		},
+		{
+			name:    "trailing executable token does not override audio extension",
+			subject: `Artist - Track Name.flac - See Sample.js yEnc (1/50)`,
+			want:    "Artist - Track Name.flac",
+		},
+		{
+			name:    "unquoted executable retains its double extension",
+			subject: `Concert Recording 2019.mkv.exe yEnc (1/50)`,
+			want:    "Concert Recording 2019.mkv.exe",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -431,7 +441,7 @@ func TestClassify(t *testing.T) {
 		"Samplers.Unite.2024.mkv":  false,
 		"Movie.2024.1080p.mkv":     false,
 		"movie.2024.SAMPLE.mkv":    true,
-		"The.Sample.Size.2024.mkv": true, // an accepted false positive; size filters disambiguate
+		"The.Sample.Size.2024.mkv": false,
 	} {
 		if got := Classify(name).Sample; got != sample {
 			t.Errorf("Classify(%q).Sample = %v, want %v", name, got, sample)
@@ -683,8 +693,8 @@ func TestRejectsHostilePartCounts(t *testing.T) {
 		`<nzb><file subject='"x.mkv" yEnc (1/999999)'><segments><segment bytes="100" number="1">a</segment></segments></file></nzb>`,
 		`<nzb><file subject='"x.mkv"'><segments><segment bytes="100" number="999999">a</segment></segments></file></nzb>`,
 	} {
-		if _, err := Parse([]byte(doc)); err == nil {
-			t.Fatal("accepted hostile sparse file")
+		if _, err := Parse([]byte(doc)); !errors.Is(err, ErrTooManyMissingPieces) || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected sparse part-count rejection, got %v", err)
 		}
 	}
 }

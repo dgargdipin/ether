@@ -36,18 +36,18 @@ func TestPortalAddresses(t *testing.T) {
 func TestPortalAndSurfaceBridgeModeUsesRequestHostAndAppPort(t *testing.T) {
 	_, bridgeNet, _ := net.ParseCIDR("172.20.0.0/16")
 	containerInterfaces := []remote.InterfaceAddr{{IP: net.ParseIP("172.20.0.2"), Net: bridgeNet}}
-	peer := netip.MustParseAddr("192.168.68.10")
+	peer := netip.MustParseAddr("192.168.1.10")
 
-	req := httptest.NewRequest(http.MethodPost, "http://192.168.68.66:33200/ether/api/me/apps/jellyfin", nil)
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.1.66:33200/ether/api/me/apps/jellyfin", nil)
 	req.RemoteAddr = "172.20.0.1:54321"
 	got, err := portalAddress(context.Background(), req, peer, "0.0.0.0", "33200", config.Config{}, nil, containerInterfaces, nil)
-	if err != nil || got != "http://192.168.68.66:33200/ether/me" {
+	if err != nil || got != "http://192.168.1.66:33200/ether/me" {
 		t.Fatalf("bridge portal: got %q err %v", got, err)
 	}
 
 	local := &net.TCPAddr{IP: net.ParseIP("172.20.0.2"), Port: 8096}
 	gotSurface, ok := surfaceAddress(req, peer, local, []string{"0.0.0.0:8096"}, []string{""}, nil, containerInterfaces)
-	if !ok || gotSurface != "http://192.168.68.66:8096" {
+	if !ok || gotSurface != "http://192.168.1.66:8096" {
 		t.Fatalf("bridge jellyfin listener: got %q ok %v", gotSurface, ok)
 	}
 }
@@ -90,14 +90,14 @@ func TestPortalAndSurfaceReverseProxyHonoursTrustedHeaders(t *testing.T) {
 	}
 
 	// Untrusted proxy headers must be ignored.
-	untrustedReq := httptest.NewRequest(http.MethodPost, "http://192.168.68.66:32400/ether/api/me/apps/jellyfin", nil)
-	untrustedReq.RemoteAddr = "192.168.68.10:41000"
+	untrustedReq := httptest.NewRequest(http.MethodPost, "http://192.168.1.66:32400/ether/api/me/apps/jellyfin", nil)
+	untrustedReq.RemoteAddr = "192.168.1.10:41000"
 	untrustedReq.Header.Set("X-Forwarded-Host", "evil.example.com")
 	untrustedReq.Header.Set("X-Forwarded-Proto", "https")
 	untrustedReq.Header.Set("X-Forwarded-Prefix", "/spoof")
 
-	got, err = portalAddress(context.Background(), untrustedReq, netip.MustParseAddr("192.168.68.10"), "0.0.0.0", "32400", config.Config{}, trusted, containerInterfaces, nil)
-	if err != nil || got != "http://192.168.68.66:32400/ether/me" {
+	got, err = portalAddress(context.Background(), untrustedReq, netip.MustParseAddr("192.168.1.10"), "0.0.0.0", "32400", config.Config{}, trusted, containerInterfaces, nil)
+	if err != nil || got != "http://192.168.1.66:32400/ether/me" {
 		t.Fatalf("untrusted proxy portal: got %q err %v", got, err)
 	}
 }
@@ -105,14 +105,14 @@ func TestPortalAndSurfaceReverseProxyHonoursTrustedHeaders(t *testing.T) {
 func TestPortalPrefersRequestAndFallsBackToConfiguredURL(t *testing.T) {
 	_, bridgeNet, _ := net.ParseCIDR("172.20.0.0/16")
 	containerInterfaces := []remote.InterfaceAddr{{IP: net.ParseIP("172.20.0.2"), Net: bridgeNet}}
-	peer := netip.MustParseAddr("192.168.68.10")
+	peer := netip.MustParseAddr("192.168.1.10")
 
 	// Request-derived wins when the request carries a usable host.
-	req := httptest.NewRequest(http.MethodPost, "http://192.168.68.66:32400/ether/api/me/apps/jellyfin", nil)
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.1.66:32400/ether/api/me/apps/jellyfin", nil)
 	req.RemoteAddr = "172.20.0.1:54321"
 	cfg := config.Config{Plex: config.Plex{CustomURLs: []string{"https://watch.example.com:8443"}}}
 	got, err := portalAddress(context.Background(), req, peer, "0.0.0.0", "32400", cfg, nil, containerInterfaces, nil)
-	if err != nil || got != "http://192.168.68.66:32400/ether/me" {
+	if err != nil || got != "http://192.168.1.66:32400/ether/me" {
 		t.Fatalf("request-derived portal: got %q err %v", got, err)
 	}
 
@@ -157,19 +157,19 @@ func TestSecurePortalPrefersReachableLocalPlexDirect(t *testing.T) {
 }
 
 func TestSecurePortalLoopbackUsesServerLANPlexDirect(t *testing.T) {
-	_, network, _ := net.ParseCIDR("192.168.68.0/24")
+	_, network, _ := net.ParseCIDR("192.168.1.0/24")
 	_, other, _ := net.ParseCIDR("10.0.0.0/24")
 	interfaces := []remote.InterfaceAddr{
-		{IP: net.ParseIP("192.168.68.65"), Net: network},
+		{IP: net.ParseIP("192.168.1.65"), Net: network},
 		{IP: net.ParseIP("10.0.0.4"), Net: other},
 	}
 	connections := []remote.Connection{
 		{URI: "https://8.8.8.8:443"},
-		{URI: "http://192.168.68.65:32400", Local: true},
+		{URI: "http://192.168.1.65:32400", Local: true},
 		{URI: "https://10-0-0-4.hash.plex.direct:32400", Local: true},
-		{URI: "https://192-168-68-65.hash.plex.direct:32400", Local: true},
+		{URI: "https://192-168-1-65.hash.plex.direct:32400", Local: true},
 	}
-	want := "https://192-168-68-65.hash.plex.direct:32400/ether/me"
+	want := "https://192-168-1-65.hash.plex.direct:32400/ether/me"
 	for _, peer := range []string{"127.0.0.1", "::1"} {
 		got, err := portalSecureAddress(context.Background(), netip.MustParseAddr(peer), "0.0.0.0", "32400", interfaces, connections)
 		if err != nil || got != want {
@@ -180,11 +180,11 @@ func TestSecurePortalLoopbackUsesServerLANPlexDirect(t *testing.T) {
 	if err != nil || got != "https://10-0-0-4.hash.plex.direct:32400/ether/me" {
 		t.Fatalf("bound interface: %q %v", got, err)
 	}
-	localOnly := []remote.Connection{{URI: "https://192-168-68-65.hash.plex.direct:32400", Local: true}}
+	localOnly := []remote.Connection{{URI: "https://192-168-1-65.hash.plex.direct:32400", Local: true}}
 	if _, err = portalSecureAddress(context.Background(), netip.MustParseAddr("127.0.0.1"), "127.0.0.1", "32400", interfaces, localOnly); err == nil {
 		t.Fatal("loopback-only listener advertised a LAN certificate")
 	}
-	if _, err = portalSecureAddress(context.Background(), netip.MustParseAddr("127.0.0.1"), "0.0.0.0", "32400", interfaces, []remote.Connection{{URI: "http://192.168.68.65:32400", Local: true}}); err == nil {
+	if _, err = portalSecureAddress(context.Background(), netip.MustParseAddr("127.0.0.1"), "0.0.0.0", "32400", interfaces, []remote.Connection{{URI: "http://192.168.1.65:32400", Local: true}}); err == nil {
 		t.Fatal("accepted insecure address for loopback")
 	}
 }

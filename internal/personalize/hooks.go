@@ -26,6 +26,7 @@ type postplayKey struct {
 
 type postplayEntry struct {
 	picks []core.PostPlayPick
+	limit int // picks requested; a complete ranking can hold fewer
 	at    time.Time
 	hour  int // local hour the ranking was computed for
 }

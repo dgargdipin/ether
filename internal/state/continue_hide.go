@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -44,6 +43,11 @@ func (s *State) HideContinueAccount(ctx context.Context, uid int64, key core.Rat
 }
 
 func (s *State) hideContinue(ctx context.Context, uid int64, key core.RatingKey, account bool) error {
+	reopen, err := s.FenceViewerWrites(ctx, uid, 0)
+	if err != nil {
+		return err
+	}
+	defer reopen(false)
 	if err := s.lockWrites(ctx); err != nil {
 		return err
 	}
@@ -160,12 +164,22 @@ func (s *State) ContinueHidden(ctx context.Context, uid int64, keys []core.Ratin
 	if len(keys) == 0 {
 		return out, nil
 	}
-	ancestry, err := s.allocatedAncestry(ctx, keys)
+	// Only allocated children need stored ancestry. Callers can already have
+	// reduced episodes to their allocated show keys.
+	var children []core.RatingKey
+	seen := make(map[core.RatingKey]bool, len(keys))
+	for _, key := range keys {
+		if (key.Kind() == core.KindEpisode || key.Kind() == core.KindSeason) && key.Allocated() && !seen[key] {
+			children = append(children, key)
+			seen[key] = true
+		}
+	}
+	ancestry, err := s.allocatedAncestry(ctx, children)
 	if err != nil {
 		return nil, err
 	}
-	args := []any{uid}
-	marks := []string{}
+	ids := make([]core.RatingKey, 0, len(keys))
+	clear(seen)
 	for _, key := range keys {
 		if key.Kind() == core.KindEpisode || key.Kind() == core.KindSeason {
 			if show := ancestry[key]; show != 0 {
@@ -174,10 +188,24 @@ func (s *State) ContinueHidden(ctx context.Context, uid int64, keys []core.Ratin
 				key = core.ShowKey(key.TMDB())
 			}
 		}
-		args = append(args, key)
-		marks = append(marks, "?")
+		if !seen[key] {
+			ids = append(ids, key)
+			seen[key] = true
+		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT item_key FROM state_continue_hidden WHERE user_id=? AND item_key IN (`+strings.Join(marks, ",")+`)`, args...)
+	dialect := store.DialectOf(s.db)
+	source, arg := store.IntegerKeyRows(dialect, ids)
+	query := `SELECT item_key FROM state_continue_hidden WHERE user_id=? AND item_key IN (` + source + `)`
+	if dialect == store.SQLite {
+		// The indexed viewer row gates expansion of the keys in the same read,
+		// so a hide or restore is visible the next time this batch is read.
+		query = store.SQLiteOnly + `SELECT hidden.item_key
+			FROM (SELECT user_id FROM state_continue_hidden WHERE user_id=? LIMIT 1) AS viewer
+			CROSS JOIN json_each(?) AS wanted
+			CROSS JOIN state_continue_hidden AS hidden
+			WHERE hidden.user_id=viewer.user_id AND hidden.item_key=wanted.value`
+	}
+	rows, err := s.db.QueryContext(ctx, query, uid, arg)
 	if err != nil {
 		return nil, err
 	}

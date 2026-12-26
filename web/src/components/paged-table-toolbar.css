@@ -1,9 +1,11 @@
 .paged-table-results,
-.paged-table-results > div:has(> input[type="search"]) {
+.paged-table-results > div:has(> input[type="search"]),
+.paged-table-results > div:has(> .paged-table-mobile-controls) {
   display: contents;
 }
 
-.paged-table-results > div > input[type="search"] {
+.paged-table-results > div > input[type="search"],
+.paged-table-results > div > .paged-table-mobile-controls {
   grid-column: 1;
   grid-row: 1;
   justify-self: start;
@@ -11,7 +13,8 @@
 }
 
 .paged-table-results > div > input[type="search"] ~ *,
-.paged-table-results > div:not(:has(> input[type="search"])) {
+.paged-table-results > div > .paged-table-mobile-controls ~ *,
+.paged-table-results > div:not(:has(> input[type="search"], > .paged-table-mobile-controls)) {
   grid-column: 1 / -1;
   margin-block: 0;
 }
@@ -31,7 +34,11 @@
     grid-row: 2;
   }
 
-  .paged-table-toolbar .paged-table-results > div > input[type="search"] {
+  .paged-table-toolbar .paged-table-results > div > input[type="search"],
+  .paged-table-toolbar .paged-table-results > div > .paged-table-mobile-controls {
     grid-column: 1 / -1;
+    justify-self: stretch;
+    width: 100%;
+    max-width: none;
   }
 }

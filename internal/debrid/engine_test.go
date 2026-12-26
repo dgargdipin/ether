@@ -66,6 +66,38 @@ func readAll(t testing.TB, src core.MediaSource) []byte {
 	return out
 }
 
+func TestBackgroundRelinkRefusalLeavesPlayRetryAvailable(t *testing.T) {
+	r := newEngineRig(t, 256<<10, -1)
+	p, err := DecodePayload(r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := r.eng.newFile(r.rel.ID, p)
+	defer f.cancel()
+	f.markLinkExpired(0)
+
+	provider := r.provs[p.Provider]
+	if err := provider.Remove(t.Context(), p.TorrentID); err != nil {
+		t.Fatal(err)
+	}
+	before := provider.callCount("acquire")
+	bg := core.WithUnattendedSearch(t.Context())
+	for range 2 {
+		if _, _, err := f.link(bg, false); !errors.Is(err, core.ErrForegroundOnly) {
+			t.Fatalf("background renewal error = %v, want foreground-only", err)
+		}
+	}
+	if got := provider.callCount("acquire"); got != before {
+		t.Fatalf("background renewal called Acquire %d times", got-before)
+	}
+	if _, _, err := f.link(t.Context(), false); err != nil {
+		t.Fatalf("Play could not renew the link after background refusals: %v", err)
+	}
+	if got := provider.callCount("acquire"); got != before+1 {
+		t.Fatalf("Play called Acquire %d times, want 1", got-before)
+	}
+}
+
 func TestEngineDelegatesNonDebridPayloads(t *testing.T) {
 	r := newEngineRig(t, 256<<10, -1)
 	nzb := []byte("<?xml version=\"1.0\"?><nzb/>")

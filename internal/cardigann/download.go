@@ -209,7 +209,7 @@ func (r *Runner) getPayload(ctx context.Context, u *url.URL, method string, hdr 
 			}
 		}
 	}
-	req := request{method: method, url: target.String(), headers: headers, follow: true}
+	req := request{method: method, url: target.String(), headers: headers, follow: true, nzbDownload: kind == config.RequestNZBDownload}
 	if method == http.MethodPost && target.RawQuery != "" {
 		// Post the link's query as the form body.
 		vals, _ := url.ParseQuery(target.RawQuery)

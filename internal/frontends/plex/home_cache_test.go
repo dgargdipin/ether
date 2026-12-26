@@ -7,9 +7,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // buildCountingRecommender titles its first row with the build number, so a
@@ -17,6 +19,44 @@ import (
 type buildCountingRecommender struct {
 	*fakeRecommender
 	n atomic.Int64
+}
+
+func TestHomeCacheRebuildsAtReleaseBoundary(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Date(2026, 12, 14, 12, 0, 1, 0, time.UTC).Unix())
+	release := time.Unix(clock.Load()+5, 0)
+	var rec *buildCountingRecommender
+	f := newFixture(func(d *testServerDeps) {
+		rec = &buildCountingRecommender{fakeRecommender: d.Recommender.(*fakeRecommender)}
+		d.Recommender = rec
+		d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
+			return experience.HomeRevision{Viewer: "same"}, nil
+		}}
+		d.Deps.Host.Now = func() time.Time { return time.Unix(clock.Load(), 0) }
+		d.Deps.Host.BrowseBoundary = func(_ context.Context, now time.Time) (time.Time, error) {
+			if now.Before(release) {
+				return release, nil
+			}
+			return time.Time{}, nil
+		}
+	})
+	defer f.srv.Close()
+	check := func(want, builds int64) {
+		t.Helper()
+		defer homeQuiet(f.srv)
+		w := f.get(t, "/hubs/promoted?count=12", "Accept", "application/json", "X-Plex-Token", ownerToken,
+			"X-Plex-Client-Identifier", "release-tv", "X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS")
+		if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, fmt.Sprintf("Trending build %d", want)) || builds != 0 && rec.n.Load() != builds {
+			t.Fatalf("status %d, builds %d, want build %d of %d, body %s", w.Code, rec.n.Load(), want, builds, body)
+		}
+	}
+	check(1, 1)
+	clock.Store(release.Unix() - 1)
+	check(1, 1)
+	clock.Store(release.Unix())
+	check(1, 0) // the new one is built behind it
+	check(2, 2)
+	check(2, 2)
 }
 
 func (c *buildCountingRecommender) HomeHubs(ctx context.Context, u *core.User, n int) ([]core.Hub, error) {
@@ -87,4 +127,82 @@ func TestHomeCacheRevisionContract(t *testing.T) {
 	if home("kid-token", "kid-tv") == kid {
 		t.Fatal("a restricted viewer was served a screen from before a policy change")
 	}
+}
+
+func TestHomeStampsDistinguishCatalogueChangesAndPublishedInputs(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	fresh := frontend.PageFreshness{Config: 1, Layout: 1, KindSync: 1}
+	f.srv.mutateHost(func(host *frontend.Host) {
+		host.PageFreshness = func() frontend.PageFreshness { return fresh }
+	})
+	ctx := context.Background()
+	pr := &Request{User: &ownerUser}
+	rev := frontend.HomeRevision{Viewer: "first"}
+	before, beforeSoft := f.srv.homeStamps(ctx, pr, rev, "hubs/promoted")
+	beforeSection, _ := f.srv.homeStamps(ctx, pr, rev, "hubs/sections/1")
+
+	fresh.Catalog++
+	after, afterSoft := f.srv.homeStamps(ctx, pr, rev, "hubs/promoted")
+	if !before.matches(after, true) || beforeSoft == afterSoft {
+		t.Fatal("catalogue changes must refresh the stored Home behind the response")
+	}
+	afterSection, _ := f.srv.homeStamps(ctx, pr, rev, "hubs/sections/1")
+	if beforeSection.matches(afterSection, true) {
+		t.Fatal("library Recommended must keep its strict stamp")
+	}
+
+	rev.AvailabilityRows = "newly verified title"
+	admitted, _ := f.srv.homeStamps(ctx, pr, rev, "hubs/promoted")
+	if after.matches(admitted, true) {
+		t.Fatal("newly available titles must invalidate the stored Home")
+	}
+	fresh.EpisodeOrder++
+	ordered, _ := f.srv.homeStamps(ctx, pr, rev, "hubs/promoted")
+	if admitted.matches(ordered, true) {
+		t.Fatal("episode order must invalidate the stored Home")
+	}
+	rev.Recommendations++
+	published, _ := f.srv.homeStamps(ctx, pr, rev, "hubs/promoted")
+	if ordered.matches(published, true) {
+		t.Fatal("shared recommendation publication must invalidate the stored Home")
+	}
+}
+
+func TestSharedHomeCandidatesKeepPendingUntilSettledAndFollowPublication(t *testing.T) {
+	revision := uint64(1)
+	f := newFixture(func(d *testServerDeps) {
+		d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
+			return experience.HomeRevision{Recommendations: revision}, nil
+		}}
+	})
+	defer f.srv.Close()
+
+	pr := &Request{User: &ownerUser, ClientID: "apple-tv"}
+	var reads int
+	load := func(ctx context.Context) ([]hubSpec, error) {
+		reads++
+		if reads == 1 {
+			frontend.ReportHomeWorkPending(ctx)
+		}
+		return []hubSpec{{Hub: frontend.Hub{ID: fmt.Sprint(reads)}}}, nil
+	}
+	read := func(want string, wantPending bool) {
+		t.Helper()
+		var pending bool
+		ctx := frontend.WithFullHomeWorkPending(t.Context(), func() { pending = true })
+		rows, err := f.srv.sharedHubCandidates(ctx, pr, 0, 12, "recommendations", load)
+		if err != nil || len(rows) != 1 || rows[0].ID != want || pending != wantPending {
+			t.Fatalf("rows=%v pending=%t err=%v, want %s pending=%t", rows, pending, err, want, wantPending)
+		}
+	}
+	// A pending set is kept, and still reported as pending, until the
+	// deferred work it lacks settles.
+	read("1", true)
+	read("1", true)
+	frontend.HomeWorkSettled()
+	read("2", false)
+	read("2", false)
+	revision++
+	read("3", false)
 }

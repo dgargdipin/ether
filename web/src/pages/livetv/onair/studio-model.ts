@@ -1,5 +1,4 @@
-// Style Studio contract (docs/style-studio.md). Every worker builds against
-// these shapes. Edits must stay additive unless the orchestrator agrees.
+// Shapes shared by the Style Studio screens and the server's studio endpoints.
 import { apiFetch } from "../../../lib/api";
 import type { Scene } from "./scene-renderer";
 import type { BugSettings, StyleScreens } from "./model";

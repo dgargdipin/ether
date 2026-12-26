@@ -1,9 +1,11 @@
 package route
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -30,7 +32,13 @@ func (m *Mux) Handle(pattern string, handler http.Handler) {
 	_, mount := handler.(mounted)
 	handler = decorate(rt, handler)
 	if !mount {
-		handler = gated(handler)
+		leaf := handler
+		handler = gated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if selected, ok := Selected(r); ok {
+				perftrace.Route(r, selected.Method, selected.Pattern)
+			}
+			leaf.ServeHTTP(w, r)
+		}))
 	}
 	m.mux.Handle(pattern, handler)
 	m.routes = append(m.routes, rt)
@@ -48,14 +56,27 @@ func (m *Mux) Routes() []Route { return append([]Route(nil), m.routes...) }
 // The mux is immutable once mounted. It still sets its normal path values
 // when serving the request and handles redirects and method mismatches.
 func GuardMux(m *http.ServeMux) http.Handler {
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		details := perftrace.FromContext(r.Context())
+		var before string
+		if details != nil {
+			before = details.Registration
+		}
+		m.ServeHTTP(w, r)
+		if details != nil && details.Registration == before && r.Pattern != "" {
+			if selected, ok := Selected(r); ok {
+				perftrace.Route(r, selected.Method, selected.Pattern)
+			}
+		}
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, gatedRequest := r.Context().Value(gateKey{}).(routeGate); gatedRequest {
 			_, pattern := m.Handler(r)
 			r.Pattern = pattern
-			gated(m).ServeHTTP(w, r)
+			gated(serve).ServeHTTP(w, r)
 			return
 		}
-		m.ServeHTTP(w, r)
+		serve.ServeHTTP(w, r)
 	})
 }
 
@@ -94,7 +115,18 @@ func serveGatedChi(router chi.Routes, h http.Handler, w http.ResponseWriter, r *
 			return
 		}
 	}
-	h.ServeHTTP(w, r)
+	if perftrace.FromContext(r.Context()) == nil {
+		h.ServeHTTP(w, r)
+		return
+	}
+	// Keep chi's context alive long enough to read the pattern selected by
+	// ServeHTTP. The authorization matcher above is independent of this.
+	actual := chi.NewRouteContext()
+	h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, actual)))
+	if pattern := actual.RoutePattern(); pattern != "" {
+		cur, _ := currentSelection(r)
+		perftrace.Route(r, r.Method, joinPattern(cur.prefix, pattern))
+	}
 }
 
 // Registered returns the inventory of a handler that exposes its registrations.
@@ -114,6 +146,31 @@ func Registered(h http.Handler) ([]Route, bool) {
 		return routes, err == nil
 	}
 	return nil, false
+}
+
+// RegisteredWithImplicitHEAD includes HEAD only when the serving router
+// provides it for a GET registration.
+func RegisteredWithImplicitHEAD(h http.Handler) ([]Route, bool) {
+	if h, ok := h.(wrapped); ok {
+		return RegisteredWithImplicitHEAD(h.inner)
+	}
+	mux, ok := h.(*Mux)
+	if !ok {
+		return Registered(h)
+	}
+	routes := mux.Routes()
+	explicit := make(map[string]bool)
+	for _, rt := range routes {
+		if rt.Method == http.MethodHead {
+			explicit[rt.Pattern] = true
+		}
+	}
+	for _, rt := range routes {
+		if rt.Method == http.MethodGet && !explicit[rt.Pattern] {
+			routes = append(routes, Route{Method: http.MethodHead, Pattern: rt.Pattern})
+		}
+	}
+	return routes, true
 }
 
 // Operations enumerates HTTP registrations for documentation. Unlike

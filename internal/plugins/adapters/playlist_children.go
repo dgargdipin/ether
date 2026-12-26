@@ -30,7 +30,7 @@ func (c *KindCatalog) VisitPlaylistChildren(ctx context.Context, parent core.Rat
 	if level.Members {
 		return c.visitPlaylistMembers(ctx, root.Ref, scanLimit, remaining, visit)
 	}
-	policy, err := c.items.LibraryPolicy(ctx, lib)
+	policy, err := c.items.DiscoveryPolicy(ctx, lib)
 	if err != nil {
 		return 0, err
 	}
@@ -64,7 +64,7 @@ func (c *KindCatalog) VisitPlaylistChildren(ctx context.Context, parent core.Rat
 				for i, item := range items {
 					refs[i] = item.Ref
 				}
-				visible, err = c.items.FilterVisibleRefs(ctx, lib, refs)
+				visible, err = c.items.FilterDiscoveredRefs(ctx, lib, refs)
 				if err != nil {
 					return scanned, err
 				}
@@ -115,7 +115,7 @@ func (c *KindCatalog) visitPlaylistMembers(ctx context.Context, ref core.ItemRef
 			return scanned, err
 		}
 		scanned += len(keys)
-		views, err := c.ItemsMany(ctx, keys)
+		views, err := c.ItemsMany(core.WithPluginDiscovery(ctx), keys)
 		if err != nil {
 			return scanned, err
 		}

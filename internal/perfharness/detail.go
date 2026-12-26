@@ -110,13 +110,17 @@ func (g *generator) details(key core.RatingKey, s Shape, title string) error {
 	if s.Type == core.TypeShow {
 		writers, crew = []string{"Writer", "Teleplay", "Story"}, []string{"Creator", "Original Music Composer", "Director of Photography"}
 	}
+	creditRNG := g.creditRNG
+	if creditRNG == nil {
+		creditRNG = g.rng
+	}
 	for _, group := range []struct {
 		kind  string
 		n     int
 		roles []string
 	}{{"cast", min(s.Cast, 30), nil}, {"director", s.Directors, []string{"Director"}}, {"writer", s.Writers, writers}, {"crew", s.Crew, crew}} {
 		for ord := range group.n {
-			p := g.people.next(g.rng, g.used)
+			p := g.people.next(creditRNG, g.used)
 			g.used[p] = true
 			var role string
 			if group.roles == nil {
@@ -189,8 +193,16 @@ func (g *generator) crowd(key core.RatingKey, s Shape) error {
 		return nil
 	}
 	var recs []string
-	for range min(s.CrowdRecs, len(pool)) {
-		recs = append(recs, strconv.FormatInt(int64(pool[g.rng.IntN(len(pool))]), 10))
+	if g.sweep && key == core.MovieKey(SweepAnchorMovie) {
+		// Use distinct, released neighbours instead of the upcoming
+		// titles preceding the anchor in insertion order.
+		for n := 1; n <= s.CrowdRecs; n++ {
+			recs = append(recs, core.MovieKey(int64(SweepAnchorMovie+n)).String())
+		}
+	} else {
+		for range min(s.CrowdRecs, len(pool)) {
+			recs = append(recs, strconv.FormatInt(int64(pool[g.rng.IntN(len(pool))]), 10))
+		}
 	}
 	return g.insert("catalog_crowd", "key,fetched_at,pages,recs", int64(key), g.now.Unix(), 1, strings.Join(recs, ","))
 }

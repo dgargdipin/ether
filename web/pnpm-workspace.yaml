@@ -1,2 +1,4 @@
 overrides:
   dompurify: ">=3.4.17"
+patchedDependencies:
+  "@braedonsaunders/appkit-ai@3.0.1": patches/@braedonsaunders__appkit-ai@3.0.1.patch

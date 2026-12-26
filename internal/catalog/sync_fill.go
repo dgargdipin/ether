@@ -146,6 +146,7 @@ func (c *Catalog) FillPending() int { return c.fill.pending() }
 
 // fillLoop fetches the backlog while no sync runs.
 func (c *Catalog) fillLoop(ctx context.Context) {
+	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	c.fill.mu.Lock()
 	if c.fill.wake == nil {
 		c.fill.wake = make(chan struct{}, 1)
@@ -267,6 +268,7 @@ func (c *Catalog) fillByID(ctx context.Context, tv bool, ids []uint64, changed, 
 	result := make(refreshResult, len(ids))
 	w := newSyncWriter(c)
 	w.report = report
+	w.exportFill = !changed && !report
 	w.onCommitted = func(t core.Title, outcome refreshOutcome) { result[t.IDs.TMDB] = outcome }
 	var failures refreshFailures
 	var stopErr error
@@ -344,6 +346,11 @@ func (c *Catalog) movieSummaryToTitle(ctx context.Context, d *tmdb.MovieDetails)
 	t.SummaryLanguage, _ = d.Translations.DescriptionLanguages(t.Summary, "")
 	t.IDs.IMDB = d.IMDBID
 	t.Status = d.Status
+	t.PosterBrand = &core.PosterBrand{}
+	if len(d.ProductionCompany) > 0 {
+		brand := d.ProductionCompany[0]
+		t.PosterBrand = posterBrand(brand.ID, brand.Name, brand.LogoPath)
+	}
 	if d.Runtime > 0 {
 		t.Runtime = time.Duration(d.Runtime) * time.Minute
 	}
@@ -356,6 +363,11 @@ func (c *Catalog) tvSummaryToTitle(ctx context.Context, d *tmdb.TVDetails) core.
 	c.applyTranslatedNames(&t, d.Translations, d.AlternativeTitles)
 	t.SummaryLanguage, _ = d.Translations.DescriptionLanguages(t.Summary, "")
 	t.Status = d.Status
+	t.PosterBrand = &core.PosterBrand{}
+	if len(d.Networks) > 0 {
+		brand := d.Networks[0]
+		t.PosterBrand = posterBrand(brand.ID, brand.Name, brand.LogoPath)
+	}
 	t.LastAirDate = tmdb.ParseDate(d.LastAirDate)
 	if len(d.EpisodeRunTime) > 0 && d.EpisodeRunTime[0] > 0 {
 		t.Runtime = time.Duration(d.EpisodeRunTime[0]) * time.Minute
@@ -375,16 +387,10 @@ type syncWriter struct {
 	onStored    func(core.Title)
 	onCommitted func(core.Title, refreshOutcome)
 	report      bool
+	exportFill  bool
 }
 
 func newSyncWriter(c *Catalog) *syncWriter { return &syncWriter{c: c, report: true} }
-
-func (w *syncWriter) limit() int {
-	if n := int(w.c.syncBatch.Load()); n > 0 {
-		return n
-	}
-	return syncWriteBatch
-}
 
 func (w *syncWriter) add(ctx context.Context, t core.Title, browsable bool) error {
 	if browsable {
@@ -392,7 +398,7 @@ func (w *syncWriter) add(ctx context.Context, t core.Title, browsable bool) erro
 	} else {
 		w.hide = append(w.hide, t)
 	}
-	if len(w.show)+len(w.hide) >= w.limit() {
+	if len(w.show)+len(w.hide) >= syncWriteBatch {
 		return w.flush(ctx)
 	}
 	return nil
@@ -402,16 +408,23 @@ func (w *syncWriter) pending() int { return len(w.show) + len(w.hide) }
 
 func (w *syncWriter) setFlushHook(fn func(context.Context) error) { w.onFlush = fn }
 
+type exportFillWriteKey struct{}
+
 func (w *syncWriter) flush(ctx context.Context) error {
+	sqliteFill := w.exportFill && store.DialectOf(w.c.db) == store.SQLite
+	if sqliteFill {
+		ctx = context.WithValue(ctx, exportFillWriteKey{}, true)
+	}
 	n := len(w.show) + len(w.hide)
 	if n > 0 {
 		// Back-pressure, not failure: wait for a long read to finish and
 		// the checkpoint to drain.
-		if err := store.WaitWALBudget(ctx, w.c.db); err != nil {
-			w.show, w.hide = w.show[:0], w.hide[:0] // the retry fetches them again
-			return err
+		if n == 1 {
+			if err := store.WaitWALBudget(ctx, w.c.db); err != nil {
+				w.show, w.hide = w.show[:0], w.hide[:0] // the retry fetches them again
+				return err
+			}
 		}
-		started := time.Now()
 		var counts [refreshUnchanged + 1]int
 		var addedTitles []core.Title
 		added := 0
@@ -437,9 +450,8 @@ func (w *syncWriter) flush(ctx context.Context) error {
 		for _, t := range w.hide {
 			items = append(items, upsertItem{t: t, committed: committed})
 		}
-		err := w.c.upsertSummaryChunks(ctx, items, 0)
+		err := w.c.upsertSummaryChunks(ctx, items)
 		w.show, w.hide = w.show[:0], w.hide[:0]
-		w.c.syncBatch.Store(int64(nextSyncBatch(w.limit(), n, time.Since(started))))
 		if w.report {
 			w.c.setProgress(func(p *SyncProgress) {
 				p.TitlesAdded += added

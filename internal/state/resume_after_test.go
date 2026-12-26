@@ -95,6 +95,49 @@ func TestStateResumeAfterOptionIsolationAndReload(t *testing.T) {
 	}
 }
 
+func TestShortRestartPreservesSavedResume(t *testing.T) {
+	s, now := newTestState(t)
+	s.SetResumeAfter(10 * 60)
+	key := core.MovieKey(78)
+	duration := 100 * time.Minute
+	original := WithOrigin(ctx, Origin{Surface: "vela", SessionID: "original"})
+	restart := WithOrigin(ctx, Origin{Surface: "vela", SessionID: "restart"})
+	var originalViewedAt time.Time
+	for i, step := range []struct {
+		state          string
+		position, want time.Duration
+		count          int
+	}{
+		{"stopped", 12 * time.Minute, 12 * time.Minute, 0},
+		{"playing", 0, 12 * time.Minute, 0},
+		{"stopped", 105 * time.Second, 12 * time.Minute, 0},
+		{"playing", 0, 12 * time.Minute, 0},
+		{"paused", 416 * time.Second, 12 * time.Minute, 0},
+		{"stopped", 416 * time.Second, 12 * time.Minute, 0},
+		{"stopped", 836 * time.Second, 836 * time.Second, 0},
+		{"stopped", 90 * time.Minute, 0, 1},
+	} {
+		*now = now.Add(time.Minute)
+		viewing := restart
+		if i == 0 {
+			viewing = original
+			originalViewedAt = *now
+		}
+		if err := s.Progress(viewing, 1, key, step.position, duration, step.state); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Get(ctx, 1, key)
+		if err != nil || got.ViewOffset != step.want || got.ViewCount != step.count {
+			t.Fatalf("%s at %s: got offset %s, count %d, err %v; want offset %s, count %d",
+				step.state, step.position, got.ViewOffset, got.ViewCount, err, step.want, step.count)
+		}
+		if i > 0 && step.want == 12*time.Minute &&
+			(!got.LastViewedAt.Equal(originalViewedAt) || !got.UpdatedAt.Equal(originalViewedAt)) {
+			t.Fatalf("early %s at %s changed the saved resume recency: %+v", step.state, step.position, got)
+		}
+	}
+}
+
 func TestApplyRemoteResumeJournalFloor(t *testing.T) {
 	s, now := newTestState(t)
 	k1 := core.MovieKey(81)

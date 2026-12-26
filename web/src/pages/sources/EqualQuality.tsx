@@ -1,5 +1,6 @@
 import { SearchSelect, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { useMemo, useState } from "react";
+import { useApp } from "../../app-context";
 import { ErrorPanel } from "../../components/feedback";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -9,11 +10,13 @@ import { api } from "../../lib/api";
 import { formatNanos } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { useResolver } from "../releases/resolverDraft";
+import { environmentLockNote } from "../settings/SchemaForm";
 
 const SOURCE_PREFERENCE = localized(() => [
   { value: "auto", label: t("Start fastest") },
   { value: "usenet", label: t("Usenet first") },
   { value: "debrid", label: t("Debrid first") },
+  { value: "iptv", label: t("IPTV first") },
   { value: "usenet-always", label: t("Always Usenet") },
   { value: "debrid-always", label: t("Always cached debrid") },
 ]);
@@ -64,6 +67,10 @@ function SourceStartupNote() {
 
 export function SourceOrderSection() {
   const { config, resolver } = useResolver();
+  const { boot } = useApp();
+  const lock =
+    boot.environmentLocks?.["resolver.sourcePreference"] ??
+    boot.environmentLocks?.["resolver.sourceAlwaysFirst"];
   const saved = useMemo(() => (resolver ? sourceOrderValue(resolver) : null), [resolver]);
   const { draft, setDraft, reset } = useDraft(saved);
   const dirty = draft !== null && draft !== saved;
@@ -72,7 +79,7 @@ export function SourceOrderSection() {
   if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
   if (draft === null) return null;
   async function submit() {
-    if (draft === null || !dirty || saving) return;
+    if (draft === null || !dirty || saving || lock) return;
     setSaving(true);
     setError(null);
     try {
@@ -97,13 +104,17 @@ export function SourceOrderSection() {
                 "Always Usenet only uses Usenet. Usenet first tries Usenet before other sources. For equally ranked releases, Start fastest favors the source that has started faster, and Debrid first favors debrid. Always cached debrid tries cached debrid across all quality levels, then falls back to other sources.",
               )}
             </p>
+            <p>
+              {t("IPTV first tries IPTV movies and episodes first when the quality is the same.")}
+            </p>
+            {lock && <p>{environmentLockNote(lock)}</p>}
             <span className="block text-xs text-fg-muted">
               <SourceStartupNote />
             </span>
           </div>
         }
         control={
-          <div className="w-52">
+          <div className="w-full sm:w-52">
             <SearchSelect
               {...searchSelectLabels()}
               value={draft || "auto"}
@@ -111,7 +122,7 @@ export function SourceOrderSection() {
               options={SOURCE_PREFERENCE}
               ariaLabel={t("Which source goes first")}
               searchable={false}
-              disabled={saving}
+              disabled={saving || !!lock}
             />
           </div>
         }

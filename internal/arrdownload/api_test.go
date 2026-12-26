@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -271,5 +272,49 @@ func TestTruncateAndSafeNameBounds(t *testing.T) {
 	// All dots before truncation cut falls back cleanly.
 	if got := safeName("a" + strings.Repeat(".", 250) + "b"); got != "a" {
 		t.Fatalf("safeName with dot run = %q, want a", got)
+	}
+}
+
+type timedOutSources struct{ fakeSources }
+
+func (timedOutSources) Resolve(context.Context, string, Prepared) ([]File, error) {
+	return nil, fmt.Errorf("checking the file: %w", context.DeadlineExceeded)
+}
+
+func TestSABImportTimeoutCanBeRetried(t *testing.T) {
+	ctx := context.Background()
+	row := config.ArrIntegration{ID: "home", Kind: "sonarr", Mode: "full",
+		DownloadClient: config.ArrDownloadClient{CompletedPath: t.TempDir(), RemotePath: "/downloads", EtherURL: "http://ether.test"}}
+	svc := &Service{DB: store.OpenTest(t), Source: timedOutSources{},
+		Lookup: func(id string) (config.ArrIntegration, bool) { return row, id == row.ID }}
+	secret, err := svc.Secret(ctx, row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ok := svc.Connection(ctx, row.ID)
+	if !ok {
+		t.Fatal("no download connection")
+	}
+	request := func() map[string]any {
+		t.Helper()
+		target := Prefix + row.ID + "/sab/api?mode=addurl&name=fixture&apikey=" + url.QueryEscape(secret)
+		w := httptest.NewRecorder()
+		Handler{Backend: svc}.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		var result map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if got := request(); got["status"] != false || got["error"] != errUsenetImportTimeout.Error() {
+		t.Fatalf("timeout response = %v", got)
+	}
+	jobs, err := svc.History(ctx, c, core.ProtocolUsenet, HistoryFilter{})
+	if err != nil || len(jobs) != 0 {
+		t.Fatalf("timeout recorded as a completed or failed job: %+v, %v", jobs, err)
+	}
+	svc.Source = fakeSources{}
+	if got := request(); got["status"] != true {
+		t.Fatalf("retry response = %v", got)
 	}
 }

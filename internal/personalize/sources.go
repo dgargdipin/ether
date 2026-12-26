@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // Row sources that are not engine generators: rows the front ends build
@@ -14,6 +15,7 @@ import (
 // collections, plugin shelves, and chart rows built only for a page.
 const (
 	SourceCollectionCards = "collection-cards"
+	SourceNetworks        = "networks"
 	SourceCollection      = core.RowSourceCollection // params: collection (public id)
 	SourceShelf           = "shelf"                  // params: shelf (a plugin library's declared shelf key)
 	SourceSurface         = "surface"                // params: surface ("<pluginID>:<surfaceID>"); a stub Vela draws
@@ -28,7 +30,7 @@ const (
 	KindNewlyAvailMovies   = "newly-available-movies"
 	KindNewlyAvailEpisodes = "newly-available-episodes"
 	KindYearReview         = "year-in-review"
-	kindPluginFacet        = "plugin-facet" // a plugin library's automatic facet candidates
+	KindPluginFacet        = "plugin-facet" // a plugin library's automatic facet candidates
 )
 
 // Source picker groups (core.RowSourceInfo.Group).
@@ -110,6 +112,11 @@ func builtinSources() []core.RowSourceInfo {
 	for _, k := range kinds {
 		out = append(out, sourceForKind(kindByName[k.kind]))
 	}
+	for _, source := range rowtext.LiveHomeSources {
+		out = append(out, core.RowSourceInfo{Kind: source.Kind, Title: source.Text.Source, Group: groupLive,
+			HomeOnly: true, Needs: []string{core.CapLive}, Purpose: core.PurposeLive,
+			Personal: source.Kind == core.LiveHomeFavourites || source.Kind == core.LiveHomeForYou})
+	}
 	extra := []core.RowSourceInfo{
 		{Kind: KindPickedByEther, Title: extend.T("Picked by Ether").Source,
 			Description: extend.T("Ether chooses a row here for each viewer").Source, Keywords: []string{"automatic", "recommendations", "personalized"}, Group: KindPickedByEther, Personal: true},
@@ -135,6 +142,8 @@ func builtinSources() []core.RowSourceInfo {
 		{Kind: SourceCollection, Title: "Collection", Description: extend.T("A collection on this server.").Source, Keywords: []string{"curated list", "custom collection"},
 			Group: groupYourCollections, Needs: []string{core.CapCatalogue}, Split: true,
 			Params: []core.RowParam{{Key: "collection", Label: "Collection", Type: core.ParamRef, Required: true}}},
+		{Kind: SourceNetworks, Title: extend.T("Networks").Source, Group: groupYourCollections,
+			HomeOnly: true, Purpose: core.RowPurpose("collection"), Look: core.RowLook{Card: "square"}},
 		{Kind: SourceCollectionCards, Title: "Collections", Description: "Show collections as clickable cards.", Keywords: []string{"collection posters", "collection grid"},
 			Group: groupYourCollections, HomeOnly: true, Purpose: core.RowPurpose("collection"),
 			Look: core.RowLook{Card: "poster"},
@@ -278,6 +287,22 @@ func plainDescription(s string) string {
 	return s
 }
 
+func pluginFacetHub(id string) bool {
+	rest, ok := strings.CutPrefix(id, "plugin:")
+	if !ok {
+		return false
+	}
+	view, rest, ok := strings.Cut(rest, ":")
+	if _, err := strconv.ParseUint(view, 10, 63); err != nil || view == "0" || !ok {
+		return false
+	}
+	if tab, ok := strings.CutPrefix(rest, "tab:"); ok {
+		_, rest, _ = strings.Cut(tab, ":")
+	}
+	field, value, ok := strings.Cut(strings.TrimPrefix(rest, "facet:"), ":")
+	return strings.HasPrefix(rest, "facet:") && ok && field != "" && value != ""
+}
+
 // sourceOf names the page source a served row comes from: its source
 // kind and the parameter that tells rows of that kind apart, when any
 // (a collection's id, a shelf's key). Rows built for a page carry their
@@ -309,8 +334,10 @@ func sourceOf(hubID, kind string) (source, param string) {
 		case rest == "rating":
 			return KindTopRated, ""
 		default:
-			return kindPluginFacet, ""
+			return KindPluginFacet, ""
 		}
+	case core.IsLiveHomeSource(hubID):
+		return hubID, ""
 	case strings.HasPrefix(hubID, "livetv.") || hubID == "live":
 		return KindLive, ""
 	case strings.HasPrefix(hubID, "watchlist."):

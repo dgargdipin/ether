@@ -116,7 +116,7 @@ func (g *Grants) ResolveScoped(ctx context.Context, surface, credential string) 
 		}
 		return viewer, []string{scope}, nil
 	}
-	viewer, err := g.Resolve(ctx, surface, credential)
+	viewer, err := g.resolve(ctx, surface, credential, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -213,7 +213,7 @@ func (g *Grants) RevokeSurface(ctx context.Context, viewerID int64, surface, has
 		return false, err
 	}
 	if n == 1 {
-		g.gen.Add(1)
+		g.noteRevocation()
 		return true, nil
 	}
 	return false, nil

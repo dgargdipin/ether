@@ -152,7 +152,7 @@ func TestHedgeDoesNotDialPastClosingLimit(t *testing.T) {
 	p.live = 1
 	p.noteCloseLocked(1) // 1 live + 1 closing == 2 effective limit, 0 idle
 	p.mu.Unlock()
-	if p.reserveHedge(defaultHedgePolicy.minSamples) {
+	if p.reserveHedge(defaultHedgePolicy.minSamples, false) {
 		p.mu.Lock()
 		p.limit.hedgeReserved--
 		p.limit.activeHedges--
@@ -190,7 +190,7 @@ func TestEstablishedDialsRaisePrematureUnknownCap(t *testing.T) {
 	p.mu.Lock()
 	p.limit.dialing = 1
 	p.mu.Unlock()
-	p.dialSucceeded()
+	p.dialSucceeded(ticketNow(p))
 	if got := statsFor(f, "p").MaxConnections; got != 5 {
 		t.Fatalf("after 5 established connections, MaxConnections = %d, want 5", got)
 	}
@@ -439,7 +439,7 @@ func TestHedgeDialOutageDoesNotLearnConnectionLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer p.put(held, core.PriorityLive)
-			if !p.reserveHedge(defaultHedgePolicy.minSamples) {
+			if !p.reserveHedge(defaultHedgePolicy.minSamples, false) {
 				t.Fatal("hedge was not admitted")
 			}
 			defer p.bodyWG.Done()

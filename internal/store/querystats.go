@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // QueryStats accumulates the database work done on behalf of one unit of
@@ -30,6 +32,7 @@ import (
 // whose statement or row count grows with the library is O(library).
 type QueryStats struct {
 	transactions atomic.Int64
+	reads        atomic.Int64
 	queries      atomic.Int64
 	writes       atomic.Int64
 	rows         atomic.Int64
@@ -39,7 +42,10 @@ type QueryStats struct {
 
 	mu             sync.Mutex
 	stmts          map[string]*StatementStat
+	trackAll       atomic.Bool
 	trackOpen      atomic.Bool
+	trackLongest   atomic.Bool
+	longest        StatementStat
 	openStatements map[*openStatement]struct{}
 	activeWaits    map[*queryWait]struct{}
 	waitTotals     [queryWaitKinds]time.Duration
@@ -55,6 +61,10 @@ type StatementStat struct {
 	Rows  int64         `json:"rows"`
 	Time  time.Duration `json:"time"`
 	Open  int64         `json:"open,omitempty"`
+	// Args holds the arguments of the statement's first executions, in
+	// order, set only while CaptureStatementArgs is on (the performance
+	// harness re-runs them to measure the rows they read).
+	Args [][]any `json:"-"`
 }
 
 type queryStatsKey struct{}
@@ -133,6 +143,33 @@ func logSlowTxBegin(ctx context.Context, d time.Duration) {
 	storeLog().DebugContext(ctx, "store: slow tx begin", "duration", d)
 }
 
+// CarryQueryStats attributes detached work to the initiating request without
+// inheriting the request's deadline or other request-local values.
+func CarryQueryStats(ctx, request context.Context) context.Context {
+	if rec := recorderFrom(request); rec != nil {
+		return context.WithValue(ctx, queryStatsKey{}, rec)
+	}
+	return ctx
+}
+
+// QueryAttribution holds the recorder and SQL origin of a queued action.
+type QueryAttribution struct {
+	rec    recorder
+	origin string
+}
+
+// CaptureQueryAttribution captures SQL accounting without retaining ctx.
+func CaptureQueryAttribution(ctx context.Context) QueryAttribution {
+	return QueryAttribution{rec: recorderFrom(ctx), origin: perftrace.Origin(ctx)}
+}
+
+// WithContext restores the action's attribution on the context doing the work.
+// An action queued without a recorder remains background work even when
+// another request replays it inline.
+func (a QueryAttribution) WithContext(ctx context.Context) context.Context {
+	return context.WithValue(perftrace.RestoreOrigin(ctx, a.origin), queryStatsKey{}, a)
+}
+
 // DetachQueryStats returns ctx without its QueryStats: work a request starts
 // but does not wait for (a refresh behind the read) is not the request's
 // work, and must not show as its statements, writes or lock waits.
@@ -145,7 +182,11 @@ func DetachQueryStats(ctx context.Context) context.Context {
 
 // QueryStatsFrom returns the QueryStats ctx carries, or nil.
 func QueryStatsFrom(ctx context.Context) *QueryStats {
-	switch v := ctx.Value(queryStatsKey{}).(type) {
+	value := ctx.Value(queryStatsKey{})
+	if attribution, ok := value.(QueryAttribution); ok {
+		value = attribution.rec
+	}
+	switch v := value.(type) {
 	case *QueryStats:
 		return v
 	case *chainedStats:
@@ -156,8 +197,10 @@ func QueryStatsFrom(ctx context.Context) *QueryStats {
 
 // recorder is what a driver records into: a QueryStats, or a chain of nested measurements.
 type recorder interface {
-	record(query string, rows int64, d time.Duration)
-	wrote()
+	// record counts one finished statement. site is where it was issued,
+	// set only while call sites are captured.
+	record(query, site string, rows int64, d time.Duration)
+	addSQLCounts(reads, writes, transactions int64)
 	waited(d time.Duration)
 	beganWrite()
 }
@@ -167,16 +210,16 @@ type chainedStats struct {
 	outer recorder
 }
 
-func (c *chainedStats) record(q string, rows int64, d time.Duration) {
-	c.inner.record(q, rows, d)
-	c.outer.record(q, rows, d)
+func (c *chainedStats) record(q, site string, rows int64, d time.Duration) {
+	c.inner.record(q, site, rows, d)
+	c.outer.record(q, site, rows, d)
 }
 
 func (c *chainedStats) beganWrite() { c.inner.beganWrite(); c.outer.beganWrite() }
 
-func (c *chainedStats) wrote() {
-	c.inner.wrote()
-	c.outer.wrote()
+func (c *chainedStats) addSQLCounts(reads, writes, transactions int64) {
+	c.inner.addSQLCounts(reads, writes, transactions)
+	c.outer.addSQLCounts(reads, writes, transactions)
 }
 
 func (c *chainedStats) waited(d time.Duration) {
@@ -186,15 +229,19 @@ func (c *chainedStats) waited(d time.Duration) {
 
 func recorderFrom(ctx context.Context) recorder {
 	if ctx == nil {
-		return nil
+		return lineageRecorder()
 	}
 	switch v := ctx.Value(queryStatsKey{}).(type) {
 	case *QueryStats:
 		return v
 	case *chainedStats:
 		return v
+	case QueryAttribution:
+		return v.rec
 	}
-	return nil
+	// Work a request started on a context without its QueryStats is still
+	// its work while the harness tracks lineage.
+	return lineageRecorder()
 }
 
 var captureSites atomic.Bool
@@ -248,11 +295,11 @@ const storePackage = "github.com/braedonsaunders/ether/internal/store."
 // counted in the totals; only the breakdown stops growing.
 const maxTrackedStatements = 256
 
-func (s *QueryStats) record(query string, rows int64, d time.Duration) {
-	s.recordStatement(query, rows, d, nil)
+func (s *QueryStats) record(query, site string, rows int64, d time.Duration) {
+	s.recordStatement(query, site, rows, d, nil)
 }
 
-func (s *QueryStats) recordStatement(query string, rows int64, d time.Duration, open *openStatement) {
+func (s *QueryStats) recordStatement(query, site string, rows int64, d time.Duration, open *openStatement) {
 	s.queries.Add(1)
 	s.rows.Add(rows)
 	for max := s.maxRows.Load(); rows > max && !s.maxRows.CompareAndSwap(max, rows); max = s.maxRows.Load() {
@@ -260,23 +307,93 @@ func (s *QueryStats) recordStatement(query string, rows int64, d time.Duration, 
 	s.mu.Lock()
 	delete(s.openStatements, open)
 	s.dbNanos.Add(int64(d))
-	st := s.stmts[query]
-	if st == nil && len(s.stmts) < maxTrackedStatements {
-		if s.stmts == nil {
-			s.stmts = make(map[string]*StatementStat)
-		}
-		st = &StatementStat{SQL: query}
-		if captureSites.Load() {
-			st.Site = callSite()
-		}
-		s.stmts[query] = st
+	if s.trackLongest.Load() && d > s.longest.Time {
+		s.longest = StatementStat{SQL: query, Time: d}
 	}
-	if st != nil {
+	if st := s.statementLocked(query, site); st != nil {
 		st.Count++
 		st.Rows += rows
 		st.Time += d
 	}
 	s.mu.Unlock()
+}
+
+// statementLocked returns the entry for query issued at site, adding it
+// while the breakdown has room. Each call site has its own entry, so a
+// statement two code paths share is counted where each ran it. s.mu must
+// be held.
+func (s *QueryStats) statementLocked(query, site string) *StatementStat {
+	key := query
+	if site != "" {
+		key += "\x00" + site
+	}
+	st := s.stmts[key]
+	if st == nil && (len(s.stmts) < maxTrackedStatements || s.trackAll.Load()) {
+		if s.stmts == nil {
+			s.stmts = make(map[string]*StatementStat)
+		}
+		st = &StatementStat{SQL: query, Site: site}
+		s.stmts[key] = st
+	}
+	return st
+}
+
+// statementSite names where a statement is being issued, while call sites
+// are captured for rec. Callers take it when the statement starts: rows are
+// often closed in a deferred call or by another function, whose stack would
+// name the wrong site.
+func statementSite(rec recorder) string {
+	if rec == nil || !captureSites.Load() {
+		return ""
+	}
+	return callSite()
+}
+
+var captureArgs atomic.Bool
+
+// CaptureStatementArgs makes every statement recorded into a QueryStats keep
+// the arguments of its first executions, so the performance harness can run
+// it again with them. Only the harness turns it on.
+func CaptureStatementArgs(on bool) { captureArgs.Store(on) }
+
+// maxCapturedArgs bounds the argument sets kept per statement. The harness
+// scales what the kept executions read to the statement's count.
+const maxCapturedArgs = 64
+
+// noteStatementArgs records the arguments a statement is about to run with
+// into every QueryStats rec reaches.
+func noteStatementArgs(rec recorder, query, site string, args []driver.NamedValue) {
+	if rec == nil || !captureArgs.Load() {
+		return
+	}
+	values := make([]any, len(args))
+	for i, arg := range args {
+		if b, ok := arg.Value.([]byte); ok {
+			arg.Value = slices.Clone(b)
+		}
+		values[i] = arg.Value
+	}
+	noteArgs(rec, query, site, values)
+}
+
+func noteArgs(rec recorder, query, site string, values []any) {
+	switch r := rec.(type) {
+	case *censusRecorder:
+		if r.inner != nil {
+			noteArgs(r.inner, query, site, values)
+		}
+	case *QueryStats:
+		r.mu.Lock()
+		if st := r.statementLocked(query, site); st != nil && len(st.Args) < maxCapturedArgs {
+			st.Args = append(st.Args, values)
+		}
+		r.mu.Unlock()
+	case *chainedStats:
+		noteArgs(r.inner, query, site, values)
+		noteArgs(r.outer, query, site, values)
+	case *detachedRecorder:
+		noteArgs(r.binding.rec, query, site, values)
+	}
 }
 
 func (s *QueryStats) waited(d time.Duration) { s.lockWait.Add(int64(d)) }
@@ -286,7 +403,14 @@ func (s *QueryStats) beganWrite() { s.transactions.Add(1) }
 // WriteTransactions counts admitted write transactions, independently of rows.
 func (s *QueryStats) WriteTransactions() int64 { return s.transactions.Load() }
 
-func (s *QueryStats) wrote() { s.writes.Add(1) }
+func (s *QueryStats) addSQLCounts(reads, writes, transactions int64) {
+	s.reads.Add(reads)
+	s.writes.Add(writes)
+	s.transactions.Add(transactions)
+}
+
+// Reads counts non-mutating SQL statements and SELECTs with modifying CTEs.
+func (s *QueryStats) Reads() int64 { return s.reads.Load() }
 
 // Writes counts executed statements classified as mutations, including
 // statements that return rows.
@@ -326,7 +450,9 @@ func (s *QueryStats) Statements() []StatementStat {
 	s.mu.Lock()
 	out := make([]StatementStat, 0, len(s.stmts)+len(s.openStatements))
 	for _, st := range s.stmts {
-		out = append(out, *st)
+		c := *st
+		c.Args = slices.Clone(st.Args)
+		out = append(out, c)
 	}
 	now := time.Now()
 	for st := range s.openStatements {
@@ -347,15 +473,46 @@ func (s *QueryStats) Statements() []StatementStat {
 // each statement once, on completion.
 func (s *QueryStats) TrackOpenStatements() { s.trackOpen.Store(true) }
 
+// TrackLongestStatement records the slowest individual execution, including
+// statements still running when the request returns.
+func (s *QueryStats) TrackLongestStatement() {
+	s.trackLongest.Store(true)
+	s.TrackOpenStatements()
+}
+
+// LongestStatement returns a log-safe fingerprint and the driver duration.
+func (s *QueryStats) LongestStatement() (fingerprint string, duration time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	longest := s.longest
+	now := time.Now()
+	for st := range s.openStatements {
+		if current := st.snapshot(now); current.Time > longest.Time {
+			longest = current
+		}
+	}
+	if longest.SQL != "" {
+		_, fingerprint = sqlFingerprint(longest.SQL)
+	}
+	return fingerprint, longest.Time
+}
+
+// TrackAllStatements keeps the full SQL breakdown for a controlled replay.
+func (s *QueryStats) TrackAllStatements() { s.trackAll.Store(true) }
+
 type openStatement struct {
 	query   string
+	site    string // where it was issued, while call sites are captured
 	mu      sync.Mutex
 	started time.Time // nonzero while inside a driver call
 	spent   time.Duration
 	rows    int64
 }
 
-func trackStatement(rec recorder, query string, start time.Time) *openStatement {
+func trackStatement(rec recorder, query, site string, start time.Time) *openStatement {
+	if census, ok := rec.(*censusRecorder); ok {
+		rec = census.inner
+	}
 	var open *openStatement
 	for rec != nil {
 		var s *QueryStats
@@ -364,12 +521,18 @@ func trackStatement(rec recorder, query string, start time.Time) *openStatement 
 			s, rec = r.inner, r.outer
 		case *QueryStats:
 			s, rec = r, nil
+		case *detachedRecorder:
+			rec = r.binding.rec
+			continue
+		default:
+			rec = nil
+			continue
 		}
 		if !s.trackOpen.Load() {
 			continue
 		}
 		if open == nil {
-			open = &openStatement{query: query, started: start}
+			open = &openStatement{query: query, site: site, started: start}
 		}
 		s.mu.Lock()
 		if s.openStatements == nil {
@@ -388,7 +551,7 @@ func (s *openStatement) snapshot(now time.Time) StatementStat {
 	if !s.started.IsZero() {
 		d += max(0, now.Sub(s.started))
 	}
-	return StatementStat{SQL: s.query, Count: 1, Rows: s.rows, Time: d, Open: 1}
+	return StatementStat{SQL: s.query, Site: s.site, Count: 1, Rows: s.rows, Time: d, Open: 1}
 }
 
 func (s *openStatement) resume(start time.Time) {
@@ -407,17 +570,25 @@ func (s *openStatement) pause(spent time.Duration, rows int64) {
 	}
 }
 
-func finishStatement(rec recorder, open *openStatement, query string, rows int64, d time.Duration) {
+func finishStatement(rec recorder, open *openStatement, query, site string, rows int64, d time.Duration) {
+	if rec = unwrapCensus(rec, query, rows, d, true); rec == nil {
+		return
+	}
 	if open == nil {
-		rec.record(query, rows, d)
+		rec.record(query, site, rows, d)
 		return
 	}
 	switch r := rec.(type) {
 	case *QueryStats:
-		r.recordStatement(query, rows, d, open)
+		r.recordStatement(query, site, rows, d, open)
 	case *chainedStats:
-		r.inner.recordStatement(query, rows, d, open)
-		finishStatement(r.outer, open, query, rows, d)
+		r.inner.recordStatement(query, site, rows, d, open)
+		finishStatement(r.outer, open, query, site, rows, d)
+	case *detachedRecorder:
+		finishStatement(r.binding.rec, open, query, site, rows, d)
+		r.binding.note(r.binding.detached, query, rows, d)
+	default:
+		rec.record(query, site, rows, d)
 	}
 }
 
@@ -427,6 +598,7 @@ type countedRows struct {
 	rowsExtras
 	rec   recorder
 	query string
+	site  string
 	n     int64
 	spent time.Duration
 	done  bool
@@ -475,7 +647,7 @@ func (r *countedRows) finish() {
 		return
 	}
 	r.done = true
-	finishStatement(r.rec, r.open, r.query, r.n, r.spent)
+	finishStatement(r.rec, r.open, r.query, r.site, r.n, r.spent)
 }
 
 // rowsExtras wraps driver rows keeping every optional column and result-set
@@ -537,7 +709,7 @@ func (r rowsExtras) ColumnTypePrecisionScale(i int) (precision, scale int64, ok 
 
 // countRows wraps rows for rec, starting from the time already spent
 // executing the query.
-func countRows(rows driver.Rows, rec recorder, query string, spent time.Duration, open *openStatement) driver.Rows {
+func countRows(rows driver.Rows, rec recorder, query, site string, spent time.Duration, open *openStatement) driver.Rows {
 	open.pause(spent, 0)
-	return &countedRows{rowsExtras: rowsExtras{rows}, rec: rec, query: query, spent: spent, open: open}
+	return &countedRows{rowsExtras: rowsExtras{rows}, rec: rec, query: query, site: site, spent: spent, open: open}
 }

@@ -272,17 +272,6 @@ func All(deps Deps) []flows.ActionHandler {
 	}
 }
 
-// Specs returns the ActionSpec metadata for all 13 built-in actions without
-// requiring live subsystem dependencies.
-func Specs() []flows.ActionSpec {
-	handlers := All(Deps{})
-	out := make([]flows.ActionSpec, 0, len(handlers))
-	for _, h := range handlers {
-		out = append(out, h.Spec())
-	}
-	return out
-}
-
 // RegisterAll registers every built-in Flow action into reg.
 func RegisterAll(reg flows.ActionRegistry, deps Deps) error {
 	for _, h := range All(deps) {

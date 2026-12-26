@@ -3,6 +3,7 @@ import { Input, confirmDialog } from "@braedonsaunders/appkit-ui";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { formatBytes, formatNumber } from "../../lib/format";
 import { ApiError, apiFetch } from "../../lib/api";
+import { useMediaQuery } from "../../lib/hooks";
 import { t } from "../../i18n";
 import type { DurableQuota, ListItemsGrant, RuntimeLimits } from "./types";
 import { formatLimit, limitNumber, runtimeLimitFields } from "./runtime-limit-fields";
@@ -57,6 +58,7 @@ export function RuntimeLimitsEditor({
   flush?: boolean;
   onSaved?: () => void;
 }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [saved, setSaved] = useState<Draft | null>(null);
   const { draft, setDraft, dirty, reset } = useDraft(saved);
@@ -301,76 +303,135 @@ export function RuntimeLimitsEditor({
                 ) : null}
               </section>
             ) : null}
-            <div className="overflow-x-auto" hidden={rows.length === 0}>
-              <table className="w-full min-w-[600px] text-xs">
-                <thead>
-                  <tr className="text-left text-fg-muted">
-                    <th className="pb-2" scope="col">
-                      {t("Limit")}
-                    </th>
-                    <th className="pb-2 pr-3" scope="col">
-                      {t("Asked for")}
-                    </th>
-                    <th className="pb-2 pr-3" scope="col">
-                      {t("Allowed")}
-                    </th>
-                    <th className="w-44 pb-2" scope="col">
-                      {t("Override")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((f) => {
-                    const list = f.key === "listItems" ? listItems : undefined;
-                    const asked = list ? list.requested : limitNumber(f.key, requested) / f.scale;
-                    const allowed = list
-                      ? list.granted
-                      : f.key === "maxItems" && !limits && maxItems
-                        ? maxItems / f.scale
-                        : limitNumber(f.key, limits) / f.scale;
-                    const hasAllowed = Boolean(
-                      list || limits || (f.key === "maxItems" && maxItems),
-                    );
-                    const global =
-                      limitNumber(f.key, policy?.runtimeLimits) / f.scale || f.fallback;
-                    return (
-                      <tr key={f.key} className="border-t border-border">
-                        <th scope="row" className="py-3 pr-3 text-left font-medium">
-                          {f.label}
-                        </th>
-                        <td className="py-3 pr-3">
-                          {asked > 0 ? formatLimit(f.key, asked) : t("Default")}
-                        </td>
-                        <td className="py-3 pr-3">
-                          {hasAllowed ? formatLimit(f.key, allowed) : t("Not available")}
-                          {f.key === "maxItems" &&
-                          allowed > 0 &&
-                          (hasMediaKinds || (storedItems ?? 0) > 0) ? (
-                            <p className="mt-1 max-w-44 text-fg-muted">
-                              {t("{used} stored (limit {limit})", {
-                                used: formatLimit("maxItems", storedItems ?? 0),
-                                limit: formatLimit("maxItems", allowed),
-                              })}
-                            </p>
-                          ) : null}
-                          {list ? (
-                            <p className="mt-1 max-w-44 text-fg-muted">
-                              {t("Each list syncs up to this many titles.")}
-                            </p>
-                          ) : null}
-                          {limits && !list && !asked && allowed > 0 && allowed < global ? (
-                            <p className="mt-1 max-w-44 text-fg-muted">
-                              {t("The plugin didn't ask for more.")}
-                            </p>
-                          ) : null}
-                        </td>
-                        <td className="py-2">{input(f)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            {isPhone ? (
+              <div className="divide-y divide-border" hidden={rows.length === 0}>
+                {rows.map((f) => {
+                  const list = f.key === "listItems" ? listItems : undefined;
+                  const asked = list ? list.requested : limitNumber(f.key, requested) / f.scale;
+                  const allowed = list
+                    ? list.granted
+                    : f.key === "maxItems" && !limits && maxItems
+                      ? maxItems / f.scale
+                      : limitNumber(f.key, limits) / f.scale;
+                  const hasAllowed = Boolean(list || limits || (f.key === "maxItems" && maxItems));
+                  const global = limitNumber(f.key, policy?.runtimeLimits) / f.scale || f.fallback;
+                  return (
+                    <div key={f.key} className="space-y-2 py-3 first:pt-0 last:pb-0">
+                      <p className="text-sm font-medium text-fg">{f.label}</p>
+                      <dl className="grid grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <dt className="text-fg-muted">{t("Asked for")}</dt>
+                          <dd className="mt-0.5 tabular-nums text-fg">
+                            {asked > 0 ? formatLimit(f.key, asked) : t("Default")}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-fg-muted">{t("Allowed")}</dt>
+                          <dd className="mt-0.5 tabular-nums text-fg">
+                            {hasAllowed ? formatLimit(f.key, allowed) : t("Not available")}
+                          </dd>
+                        </div>
+                      </dl>
+                      {f.key === "maxItems" &&
+                      allowed > 0 &&
+                      (hasMediaKinds || (storedItems ?? 0) > 0) ? (
+                        <p className="text-xs text-fg-muted">
+                          {t("{used} stored (limit {limit})", {
+                            used: formatLimit("maxItems", storedItems ?? 0),
+                            limit: formatLimit("maxItems", allowed),
+                          })}
+                        </p>
+                      ) : null}
+                      {list ? (
+                        <p className="text-xs text-fg-muted">
+                          {t("Each list syncs up to this many titles.")}
+                        </p>
+                      ) : null}
+                      {limits && !list && !asked && allowed > 0 && allowed < global ? (
+                        <p className="text-xs text-fg-muted">
+                          {t("The plugin didn't ask for more.")}
+                        </p>
+                      ) : null}
+                      <div className="space-y-1">
+                        <span className="block text-xs text-fg-muted">{t("Override")}</span>
+                        {input(f)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="overflow-x-auto" hidden={rows.length === 0}>
+                <table className="w-full min-w-[600px] text-xs">
+                  <thead>
+                    <tr className="text-left text-fg-muted">
+                      <th className="pb-2" scope="col">
+                        {t("Limit")}
+                      </th>
+                      <th className="pb-2 pr-3" scope="col">
+                        {t("Asked for")}
+                      </th>
+                      <th className="pb-2 pr-3" scope="col">
+                        {t("Allowed")}
+                      </th>
+                      <th className="w-44 pb-2" scope="col">
+                        {t("Override")}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((f) => {
+                      const list = f.key === "listItems" ? listItems : undefined;
+                      const asked = list ? list.requested : limitNumber(f.key, requested) / f.scale;
+                      const allowed = list
+                        ? list.granted
+                        : f.key === "maxItems" && !limits && maxItems
+                          ? maxItems / f.scale
+                          : limitNumber(f.key, limits) / f.scale;
+                      const hasAllowed = Boolean(
+                        list || limits || (f.key === "maxItems" && maxItems),
+                      );
+                      const global =
+                        limitNumber(f.key, policy?.runtimeLimits) / f.scale || f.fallback;
+                      return (
+                        <tr key={f.key} className="border-t border-border">
+                          <th scope="row" className="py-3 pr-3 text-left font-medium">
+                            {f.label}
+                          </th>
+                          <td className="py-3 pr-3">
+                            {asked > 0 ? formatLimit(f.key, asked) : t("Default")}
+                          </td>
+                          <td className="py-3 pr-3">
+                            {hasAllowed ? formatLimit(f.key, allowed) : t("Not available")}
+                            {f.key === "maxItems" &&
+                            allowed > 0 &&
+                            (hasMediaKinds || (storedItems ?? 0) > 0) ? (
+                              <p className="mt-1 max-w-44 text-fg-muted">
+                                {t("{used} stored (limit {limit})", {
+                                  used: formatLimit("maxItems", storedItems ?? 0),
+                                  limit: formatLimit("maxItems", allowed),
+                                })}
+                              </p>
+                            ) : null}
+                            {list ? (
+                              <p className="mt-1 max-w-44 text-fg-muted">
+                                {t("Each list syncs up to this many titles.")}
+                              </p>
+                            ) : null}
+                            {limits && !list && !asked && allowed > 0 && allowed < global ? (
+                              <p className="mt-1 max-w-44 text-fg-muted">
+                                {t("The plugin didn't ask for more.")}
+                              </p>
+                            ) : null}
+                          </td>
+                          <td className="py-2">{input(f)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </>
         ) : (
           <>

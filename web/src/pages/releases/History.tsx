@@ -1,9 +1,7 @@
-import { readScreen, screenLabel } from "../../lib/screen";
 import {
   Badge,
   Button,
   EmptyState,
-  PagedTable,
   Table,
   TableBody,
   TableCell,
@@ -15,6 +13,7 @@ import { CheckCircle2, Pin as PinIcon, RefreshCw, Repeat, Route, XCircle } from 
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
+import { PagedTable } from "../../components/PagedTable";
 import { t, tn, tx } from "../../i18n";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import {
@@ -25,8 +24,14 @@ import {
   relativeTime,
 } from "../../lib/format";
 import { decisionErrorSummary, qualityFallback } from "../../lib/quality-fallback";
-import { useAsync } from "../../lib/hooks";
-import { releaseConsole, releaseReasonLabel, type HistoryRecord } from "../../lib/releases";
+import { useAsync, useMediaQuery } from "../../lib/hooks";
+import {
+  releaseConsole,
+  releaseIndexerLabel,
+  releaseReasonLabel,
+  type HistoryRecord,
+} from "../../lib/releases";
+import { OriginFilter } from "./OriginFilter";
 import type { CandidateTrace, ResolverTrace } from "../../lib/types";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { useLocale } from "../../i18n/react";
@@ -75,13 +80,17 @@ function normalizeTrace(raw: Record<string, unknown>, i: number): ResolverTrace 
   const nested = isPlainObject(raw.trace) ? raw.trace : {};
   const limits = isPlainObject(raw.limits) ? raw.limits : {};
   const nestedLimits = isPlainObject(nested.limits) ? nested.limits : {};
+  const details = isPlainObject(raw.limits) ? limits : nestedLimits;
+  const clientId = raw.clientId ?? nested.clientId;
   return {
+    scheduledChannel:
+      ceiling(details.broadcastSourceMaxHeight) > 0 ||
+      (typeof clientId === "string" && clientId.startsWith("channel-input/")),
     pluginKind: raw.pluginKind === true,
     playbackReason: typeof raw.playbackReason === "string" ? raw.playbackReason : undefined,
     titleKey: String(raw.titleKey ?? i),
     titleName: String(raw.titleName ?? t("Trace {n}", { n: i + 1 })),
     profile: String(raw.profile ?? ""),
-    screen: readScreen(raw.screen ?? nested.screen ?? limits.screen ?? nestedLimits.screen),
     profileMaxHeight: configuredCeiling(
       raw.profileMaxHeight ??
         nested.profileMaxHeight ??
@@ -107,9 +116,17 @@ function normalizeTrace(raw: Record<string, unknown>, i: number): ResolverTrace 
         releaseId: String(c.releaseId ?? ""),
         name: String(c.name ?? ""),
         indexer: String(c.indexer ?? ""),
+        origin:
+          isPlainObject(c.origin) &&
+          typeof c.origin.id === "string" &&
+          typeof c.origin.label === "string"
+            ? { id: c.origin.id, label: c.origin.label }
+            : undefined,
         score: Number(c.score ?? 0),
         rejected: Boolean(c.rejected),
         reason: typeof c.reason === "string" ? c.reason : undefined,
+        cacheBlock: typeof c.cacheBlock === "string" ? c.cacheBlock : undefined,
+        cachePromoted: c.cachePromoted === true,
         healthChecked: Boolean(c.healthChecked),
         healthy: Boolean(c.healthy),
         fetchDuration: Number(c.fetchDuration ?? 0),
@@ -150,15 +167,21 @@ function normalizeTrace(raw: Record<string, unknown>, i: number): ResolverTrace 
           rescue: Boolean(d.rescue),
         }))
       : undefined,
-    limits: isPlainObject(raw.limits)
-      ? {
-          profileMinHeight: Number(raw.limits.profileMinHeight ?? 0),
-          profileMaxHeight: Number(raw.limits.profileMaxHeight ?? 0),
-          profileConfiguredMaxHeight: configuredCeiling(raw.limits.profileConfiguredMaxHeight),
-          clientMaxHeight: Number(raw.limits.clientMaxHeight ?? 0),
-          clientMaxBitrateKbps: Number(raw.limits.clientMaxBitrateKbps ?? 0),
-        }
-      : undefined,
+    limits:
+      isPlainObject(raw.limits) || isPlainObject(nested.limits)
+        ? {
+            profileMinHeight: ceiling(details.profileMinHeight),
+            profileMaxHeight: ceiling(details.profileMaxHeight),
+            profileConfiguredMaxHeight: configuredCeiling(details.profileConfiguredMaxHeight),
+            profileConfiguredMinHeight: configuredCeiling(details.profileConfiguredMinHeight),
+            sourceLimitReason:
+              typeof details.sourceLimitReason === "string" ? details.sourceLimitReason : undefined,
+            broadcastBitrateKbps: ceiling(details.broadcastBitrateKbps),
+            broadcastSourceMaxHeight: ceiling(details.broadcastSourceMaxHeight),
+            clientMaxHeight: ceiling(details.clientMaxHeight),
+            clientMaxBitrateKbps: ceiling(details.clientMaxBitrateKbps),
+          }
+        : undefined,
   };
 }
 
@@ -249,7 +272,6 @@ export function HistoryTab() {
         ...raw,
         chooser: raw.chooser ?? open.chooser,
         chosenVersion: raw.chosenVersion ?? open.chosenVersion,
-        screen: raw.screen ?? detail.data.screen,
         profileMaxHeight: raw.profileMaxHeight ?? detail.data.profileMaxHeight,
         clientMaxHeight: raw.clientMaxHeight ?? detail.data.clientMaxHeight,
         effectiveMaxHeight: raw.effectiveMaxHeight ?? detail.data.effectiveMaxHeight,
@@ -261,17 +283,14 @@ export function HistoryTab() {
 
   return (
     <>
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-3">
-        <Button
-          className="col-start-2 row-start-1"
-          variant="outline"
-          size="sm"
-          onClick={() => void state.reload()}
-        >
-          <RefreshCw size={14} /> {t("Refresh")}
-        </Button>
+      <div className="paged-table-toolbar grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-3">
+        <div className="paged-table-actions flex justify-end">
+          <Button variant="outline" size="sm" onClick={() => void state.reload()}>
+            <RefreshCw size={14} /> {t("Refresh")}
+          </Button>
+        </div>
         {state.error || !state.data ? (
-          <div className="col-span-2">
+          <div className="col-span-full">
             {state.error ? (
               <ErrorPanel error={state.error} onRetry={() => void state.reload()} />
             ) : (
@@ -293,10 +312,76 @@ export function HistoryTab() {
                   searchPlaceholder: t("Filter by title, profile or release…"),
                 })}
                 empty={<EmptyState icon={<Route />} title={t("No decisions yet")} />}
+                renderMobileRow={(h) => {
+                  const summary = decisionErrorSummary(h.error);
+                  const viewerChoice =
+                    h.chooser === "viewer" ? choiceLabel(h.chooser, h.chosenVersion) : null;
+                  const autoChoice = h.chooser === "auto" ? choiceLabel(h.chooser) : null;
+                  const secondary = [viewerChoice, summary || h.releaseName]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const capped = deviceCappedHeight(h);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setOpen(h)}
+                      className="block w-full min-w-0 space-y-2 px-3.5 py-3 text-left text-sm transition-colors hover:bg-surface-hover active:bg-bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+                    >
+                      <div className="flex min-w-0 items-start justify-between gap-2.5">
+                        <span className="min-w-0 flex-1 break-words font-medium text-fg">
+                          {h.titleName}
+                        </span>
+                        <span className="shrink-0">{outcome(h)}</span>
+                      </div>
+                      {secondary ? (
+                        <p
+                          className={`break-words text-xs ${summary ? "text-danger" : "text-fg-muted"}${!viewerChoice && !summary ? " break-all font-mono" : ""}`}
+                        >
+                          {secondary}
+                        </p>
+                      ) : null}
+                      {h.origin ? (
+                        <p className="break-words text-xs text-fg-muted">
+                          {releaseIndexerLabel(h.indexer ?? "", h.origin)}
+                        </p>
+                      ) : null}
+                      {h.playbackDevice ||
+                      (h.played && h.kept) ||
+                      autoChoice ||
+                      h.failover ||
+                      h.pinned ||
+                      h.profile ? (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          {h.profile ? <Badge variant="secondary">{h.profile}</Badge> : null}
+                          {capped ? (
+                            <Badge variant="outline">
+                              {t("→ {resolution}", { resolution: heightLabel(capped) })}
+                            </Badge>
+                          ) : null}
+                          {h.played && h.kept ? (
+                            <Badge variant="secondary">{t("Kept")}</Badge>
+                          ) : null}
+                          {flags(h)}
+                          {h.playbackDevice ? (
+                            <span className="text-fg-muted">{h.playbackDevice}</span>
+                          ) : null}
+                          {autoChoice ? <span className="text-fg-muted">{autoChoice}</span> : null}
+                        </div>
+                      ) : null}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
+                        <span className="tabular-nums">
+                          {tn(h.candidates, "{count} release", "{count} releases")}
+                        </span>
+                        <span title={formatDateTime(h.at)}>{relativeTime(h.at)}</span>
+                      </div>
+                    </button>
+                  );
+                }}
                 columns={[
                   {
                     key: "title",
                     header: t("Title"),
+                    mobileRole: "primary",
                     search: (h) =>
                       `${h.titleName} ${h.profile ?? ""} ${h.playbackDevice ?? ""} ${h.releaseName ?? ""} ${decisionErrorSummary(h.error)} ${h.error ?? ""}`,
                     sortValue: (h) => h.titleName,
@@ -318,6 +403,11 @@ export function HistoryTab() {
                               {secondary}
                             </span>
                           ) : null}
+                          {h.origin ? (
+                            <span className="block truncate text-xs text-fg-muted">
+                              {releaseIndexerLabel(h.indexer ?? "", h.origin)}
+                            </span>
+                          ) : null}
                         </span>
                       );
                     },
@@ -325,6 +415,7 @@ export function HistoryTab() {
                   {
                     key: "outcome",
                     header: t("Outcome"),
+                    mobileRole: "badge",
                     cell: (h) => {
                       const choice = h.chooser === "auto" ? choiceLabel(h.chooser) : null;
                       return (
@@ -355,6 +446,7 @@ export function HistoryTab() {
                   {
                     key: "profile",
                     header: t("Profile"),
+                    mobileRole: "meta",
                     sortValue: (h) => h.profile ?? "",
                     cell: (h) => {
                       if (!h.profile) return "—";
@@ -362,15 +454,10 @@ export function HistoryTab() {
                       return (
                         <span className="flex flex-wrap items-center gap-1">
                           <Badge variant="secondary">{h.profile}</Badge>
-                          {h.screen ? (
-                            <Badge variant="outline">{screenLabel(h.screen)}</Badge>
-                          ) : null}
                           {capped ? (
                             <Badge
                               variant="outline"
-                              title={t("The device's limit capped this profile at {resolution}.", {
-                                resolution: heightLabel(capped),
-                              })}
+                              title={`${t("Source limit")} · ${heightLabel(capped)}`}
                             >
                               {t("→ {resolution}", { resolution: heightLabel(capped) })}
                             </Badge>
@@ -382,6 +469,7 @@ export function HistoryTab() {
                   {
                     key: "candidates",
                     header: t("Releases"),
+                    mobileRole: "meta",
                     align: "right",
                     sortValue: (h) => h.candidates,
                     cell: (h) => <span className="tabular-nums">{h.candidates}</span>,
@@ -389,6 +477,7 @@ export function HistoryTab() {
                   {
                     key: "at",
                     header: t("When"),
+                    mobileRole: "meta",
                     sortValue: (h) => h.at,
                     cell: (h) => (
                       <span className="text-fg-muted" title={formatDateTime(h.at)}>
@@ -401,7 +490,7 @@ export function HistoryTab() {
               />
             </div>
             {key || state.data.total > rows.length ? (
-              <div className="col-span-2 space-y-2">
+              <div className="col-span-full space-y-2">
                 {key ? (
                   <p className="mr-auto max-w-2xl text-sm text-fg-muted">
                     {tx("Decisions for {title}.", {
@@ -409,7 +498,7 @@ export function HistoryTab() {
                     })}{" "}
                     <button
                       type="button"
-                      className="text-primary underline"
+                      className="text-primary underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
                       onClick={() => setParams({})}
                     >
                       {t("Show every title")}
@@ -510,20 +599,112 @@ function discoveryLabel(path: string) {
   }
 }
 
-/**
- * "Profile ≤2160 · Client ≤1080 · Effective ≤1080" for a decision, or
- * null when the configured ceiling was never recorded (legacy traces:
- * unknown is not "Any"). A recorded 0 is explicitly unlimited:
- * "Profile Any", the Releases page's word for no ceiling.
- */
+function sourceLimitLabel(reason?: string) {
+  switch (reason) {
+    case "quality rule":
+      return t("Quality rule");
+    case "mobile device ceiling":
+      return t("Device limit");
+    case "offline download profile":
+      return t("Download limit");
+    case "playback stall recovery":
+      return t("Playback recovery limit");
+    default:
+      return t("Source limit");
+  }
+}
+
+/** Keep playback limits separate when they do not also limit source selection. */
 export function resolutionCeilings(trace: ResolverTrace): string | null {
   if (trace.profileMaxHeight === undefined) return null;
-  const parts: Array<[string, number | undefined]> = [
+  const playback = trace.clientMaxHeight ?? 0;
+  const effective = trace.effectiveMaxHeight ?? 0;
+  const adjustedProfile = trace.limits?.profileMaxHeight ?? effective;
+  const channel = trace.limits?.broadcastSourceMaxHeight ?? 0;
+  const source = channel ? Math.min(effective || channel, channel) : effective;
+  const profileWasLimited =
+    adjustedProfile > 0 &&
+    (trace.profileMaxHeight === 0 || adjustedProfile < trace.profileMaxHeight);
+  const playbackOnly = playback > 0 && (source === 0 || playback < source);
+  const parts: Array<[string, number]> = [
     [t("Profile"), trace.profileMaxHeight],
-    [t("Client"), trace.clientMaxHeight],
-    [t("Effective"), trace.effectiveMaxHeight],
+    [
+      trace.scheduledChannel
+        ? t("Live TV playback limit")
+        : playbackOnly
+          ? t("Playback limit")
+          : t("Client"),
+      playback,
+    ],
   ];
+  if (channel) parts.push([t("Live TV source limit"), channel]);
+  if (profileWasLimited && trace.limits?.sourceLimitReason && adjustedProfile === source) {
+    parts.push([sourceLimitLabel(trace.limits.sourceLimitReason), source]);
+  } else if (
+    (!trace.scheduledChannel || channel || profileWasLimited) &&
+    (!channel || source < channel)
+  ) {
+    parts.push([
+      trace.scheduledChannel || playbackOnly ? t("Source limit") : t("Effective"),
+      source,
+    ]);
+  }
   return parts.map(([label, h]) => (h ? `${label} ≤${h}` : `${label} ${t("Any")}`)).join(" · ");
+}
+
+function configuredProfileResolution(trace: ResolverTrace) {
+  const limits = trace.limits;
+  if (!limits) return t("unknown");
+  const max = trace.profileMaxHeight ?? limits.profileMaxHeight;
+  // Older records only saved the result of lowering the floor to the cap.
+  const floorWasClamped =
+    trace.profileMaxHeight !== undefined &&
+    max !== limits.profileMaxHeight &&
+    limits.profileMinHeight === limits.profileMaxHeight;
+  return profileResolution(
+    limits.profileConfiguredMinHeight ?? (floorWasClamped ? 0 : limits.profileMinHeight),
+    max,
+  );
+}
+
+function cacheBlockLabel(block?: string): string | undefined {
+  switch (block) {
+    case "title":
+      return t("Title");
+    case "audioLanguage":
+      return t("Audio language");
+    case "score":
+      return t("Minimum score");
+    case "quality":
+      return t("Quality");
+    case "profile":
+      return t("Quality profile");
+    case "height":
+      return t("Resolution");
+    case "edition":
+      return t("Version");
+    case "device":
+      return t("Device");
+    case "source":
+      return t("Source");
+    case "bitrate":
+      return t("Bitrate");
+    case "tracks":
+      return t("Audio and subtitles");
+    case "access":
+      return t("Access");
+    case "subtitles":
+      return t("Subtitles");
+  }
+}
+
+function CacheBlock({ code }: { code?: string }) {
+  const reason = cacheBlockLabel(code);
+  return reason ? (
+    <span className="block text-xs text-fg-muted">
+      {t("Skipped the cached copy because of {reason}.", { reason })}
+    </span>
+  ) : null;
 }
 
 /** Every candidate of one decision and why it won or lost. */
@@ -540,7 +721,12 @@ export function TraceDetail({
   played?: boolean;
   playbackReason?: string;
 }) {
-  const reason = playbackReason || trace.playbackReason;
+  const isPhone = useMediaQuery("(max-width: 767px)");
+  const cacheFitReason = "Reused the copy already playing/cached — fits your profile";
+  const reason =
+    trace.playbackReason === cacheFitReason
+      ? cacheFitReason
+      : playbackReason || trace.playbackReason;
   const reasonText =
     reason === "Higher-ranked releases did not pass their playback checks."
       ? t("Higher-ranked releases did not pass their playback checks.")
@@ -548,16 +734,21 @@ export function TraceDetail({
         ? t("Higher-ranked releases did not become ready in time.")
         : reason === "Ether reused this release because it passed an earlier playback check."
           ? t("Ether reused this release because it passed an earlier playback check.")
-          : reason;
+          : reason === cacheFitReason
+            ? t("Reused a saved or already playing copy that fits your profile.")
+            : reason && releaseReasonLabel(reason);
   const ceilings = resolutionCeilings(trace);
   const rawError = trace.err || error;
   const summaryError = decisionErrorSummary(rawError);
-  const cands = [...(trace.candidates ?? [])].sort(
-    (a, b) =>
-      Number(b.releaseId === trace.winner) - Number(a.releaseId === trace.winner) ||
-      Number(a.rejected) - Number(b.rejected) ||
-      b.score - a.score,
-  );
+  const [origin, setOrigin] = useState("");
+  const cands = (trace.candidates ?? [])
+    .filter((c) => !origin || c.origin?.id === origin)
+    .sort(
+      (a, b) =>
+        Number(b.releaseId === trace.winner) - Number(a.releaseId === trace.winner) ||
+        Number(a.rejected) - Number(b.rejected) ||
+        b.score - a.score,
+    );
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -579,6 +770,10 @@ export function TraceDetail({
         </details>
       ) : null}
       {reasonText ? <p className="text-sm text-fg-muted">{reasonText}</p> : null}
+      {trace.winner &&
+      trace.candidates?.some((c) => c.releaseId === trace.winner && c.cachePromoted) ? (
+        <p className="text-sm text-fg-muted">{t("Reused the copy already cached.")}</p>
+      ) : null}
       {ceilings ? <p className="text-sm text-fg-muted">{ceilings}</p> : null}
       {trace.downgrade ? (
         <p className="text-sm text-fg-muted">{qualityFallback(trace.downgrade)}</p>
@@ -595,30 +790,39 @@ export function TraceDetail({
           })}
         </p>
       ) : null}
+      {played && trace.discovery?.some((d) => d.path === "rescue-skipped") ? (
+        <p className="text-sm text-fg-muted">
+          {t("Skipped extra search because a copy was ready")}
+        </p>
+      ) : null}
       {!played && !trace.pluginKind ? (
         <div className="text-sm text-fg-muted">
+          {!trace.scheduledChannel ? (
+            <p>
+              {t("Discovery:")}{" "}
+              {trace.discovery?.length
+                ? trace.discovery
+                    .map((d) => {
+                      if (d.path === "rescue-skipped") {
+                        return t("Skipped extra search because a copy was ready");
+                      }
+                      const releases = tn(d.count, "{count} release", "{count} releases");
+                      const label = discoveryLabel(d.path);
+                      return d.rescue
+                        ? t("Rescue: {source} ({releases})", { source: label, releases })
+                        : t("{source} ({releases})", { source: label, releases });
+                    })
+                    .join(" · ")
+                : t("unknown")}
+            </p>
+          ) : null}
           <p>
-            {t("Discovery:")}{" "}
-            {trace.discovery?.length
-              ? trace.discovery
-                  .map((d) => {
-                    const releases = tn(d.count, "{count} release", "{count} releases");
-                    const label = discoveryLabel(d.path);
-                    return d.rescue
-                      ? t("Rescue: {source} ({releases})", { source: label, releases })
-                      : t("{source} ({releases})", { source: label, releases });
-                  })
-                  .join(" · ")
-              : t("unknown")}
-          </p>
-          <p>
-            {t("Effective playback limits:")}{" "}
+            {trace.scheduledChannel
+              ? t("Live TV playback limits:")
+              : t("Effective playback limits:")}{" "}
             {trace.limits
               ? t("Profile: {profile} · Resolution: {resolution} · Bitrate: {bitrate}", {
-                  profile: profileResolution(
-                    trace.limits.profileMinHeight,
-                    trace.limits.profileMaxHeight,
-                  ),
+                  profile: configuredProfileResolution(trace),
                   resolution: trace.limits.clientMaxHeight
                     ? `${trace.limits.clientMaxHeight}p`
                     : t("unlimited"),
@@ -627,8 +831,11 @@ export function TraceDetail({
                     : t("unlimited"),
                 })
               : t("unknown")}
-            {trace.screen ? ` · ${screenLabel(trace.screen)}` : ""}
           </p>
+          {trace.limits?.broadcastBitrateKbps &&
+          trace.limits.broadcastBitrateKbps !== trace.limits.clientMaxBitrateKbps ? (
+            <p>{t("Channel bitrate: {rate} kbps", { rate: trace.limits.broadcastBitrateKbps })}</p>
+          ) : null}
         </div>
       ) : null}
       {trace.pinStatus && trace.pinStatus !== "used" ? (
@@ -637,13 +844,14 @@ export function TraceDetail({
           {t("Owner pin: {status}", { status: releaseReasonLabel(trace.pinStatus) })}
         </p>
       ) : null}
-      {titleKey && !trace.pluginKind ? (
+      {titleKey && !trace.pluginKind && !trace.scheduledChannel ? (
         <p className="text-sm">
           <Link className="text-primary underline" to={releaseTitleHref(titleKey)}>
             {t("Search releases for this title")}
           </Link>
         </p>
       ) : null}
+      <OriginFilter sources={trace.candidates ?? []} value={origin} onChange={setOrigin} />
       {cands.length === 0 ? (
         trace.pluginKind && rawError ? null : (
           <EmptyState
@@ -651,6 +859,74 @@ export function TraceDetail({
             description={t("The indexers returned nothing usable for this title.")}
           />
         )
+      ) : isPhone ? (
+        <ul
+          aria-label={t("Releases")}
+          className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface"
+        >
+          {cands.map((c: CandidateTrace, i) => (
+            <li key={`${c.releaseId || c.name}-${i}`} className="min-w-0 space-y-2 px-3.5 py-3">
+              <div className="flex min-w-0 items-start justify-between gap-2">
+                <span className="min-w-0 flex-1 break-all font-mono text-xs text-fg">{c.name}</span>
+                <span className="shrink-0">{verdict(c, trace, played)}</span>
+              </div>
+              <p className="text-xs text-fg-muted">
+                {releaseIndexerLabel(c.indexer, c.origin)}
+                {c.size ? ` · ${formatBytes(c.size)}` : ""}
+                {c.fetchDuration
+                  ? ` · ${t("fetched in {duration}", { duration: formatNanos(c.fetchDuration) })}`
+                  : ""}
+              </p>
+              {c.pinned || c.customFormats?.length ? (
+                <div className="flex flex-wrap gap-1">
+                  {c.pinned ? <Badge variant="info">{t("Pinned")}</Badge> : null}
+                  {(c.customFormats ?? []).map((f) => (
+                    <Badge key={f.id} variant="outline">
+                      {f.name} {f.score > 0 ? `+${f.score}` : f.score}
+                    </Badge>
+                  ))}
+                </div>
+              ) : null}
+              {!played && !trace.pluginKind ? (
+                <dl className="space-y-1 text-xs">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <dt className="shrink-0 text-fg-muted">{t("Score")}</dt>
+                    <dd className="tabular-nums text-fg">
+                      {c.rejected && !c.score ? "—" : c.score.toFixed(0)}
+                    </dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-3">
+                    <dt className="shrink-0 text-fg-muted">{t("Health")}</dt>
+                    <dd className="flex flex-wrap items-center justify-end gap-1.5">
+                      {c.healthChecked ? (
+                        c.healthy ? (
+                          <Badge variant="success">{t("Healthy")}</Badge>
+                        ) : (
+                          <Badge variant="destructive">{t("Failed")}</Badge>
+                        )
+                      ) : (
+                        <span className="text-fg-subtle">{t("Not checked")}</span>
+                      )}
+                      {c.healthDuration ? (
+                        <span className="text-[11px] text-fg-subtle">
+                          {formatNanos(c.healthDuration)}
+                        </span>
+                      ) : null}
+                    </dd>
+                  </div>
+                </dl>
+              ) : null}
+              {c.reason ? (
+                <p className="text-xs text-fg-muted">{releaseReasonLabel(c.reason)}</p>
+              ) : null}
+              {c.releaseId !== trace.winner ? <CacheBlock code={c.cacheBlock} /> : null}
+              {c.compatibilityReason ? (
+                <p className="text-[11px] text-fg-subtle">{c.compatibilityReason}</p>
+              ) : null}
+              {c.route ? <p className="text-[11px] text-fg-subtle">{c.route}</p> : null}
+            </li>
+          ))}
+        </ul>
       ) : (
         <Table>
           <TableHeader>
@@ -671,7 +947,7 @@ export function TraceDetail({
                 <TableCell>
                   <span className="block break-all font-mono text-xs text-fg">{c.name}</span>
                   <span className="text-xs text-fg-muted">
-                    {c.indexer}
+                    {releaseIndexerLabel(c.indexer, c.origin)}
                     {c.size ? ` · ${formatBytes(c.size)}` : ""}
                     {c.fetchDuration
                       ? ` · ${t("fetched in {duration}", { duration: formatNanos(c.fetchDuration) })}`
@@ -718,6 +994,7 @@ export function TraceDetail({
                       {releaseReasonLabel(c.reason)}
                     </span>
                   ) : null}
+                  {c.releaseId !== trace.winner ? <CacheBlock code={c.cacheBlock} /> : null}
                   {c.compatibilityReason ? (
                     <span className="mt-1 block text-[11px] text-fg-subtle">
                       {c.compatibilityReason}

@@ -50,6 +50,49 @@ func TestJournalRollbackDropsWatchAndIntent(t *testing.T) {
 	}
 }
 
+func TestRetryDeadSyncDoesNotResendSupersededWatch(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	s := New(db, Options{})
+	key := core.MovieKey(550)
+	const user, worker = 7, "node-a"
+	const reason = "failed temporarily"
+	if err := s.Scrobble(ctx, user, key); err != nil {
+		t.Fatal(err)
+	}
+	old, ok, err := s.ClaimSync(ctx, worker, time.Now(), time.Minute)
+	if err != nil || !ok || old.Kind != SyncComplete {
+		t.Fatalf("claim watched intent: %+v, found=%v, err=%v", old, ok, err)
+	}
+	if err := s.DeadSync(ctx, old.Seq, worker, reason); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unscrobble(ctx, user, key); err != nil {
+		t.Fatal(err)
+	}
+	newer, ok, err := s.ClaimSync(ctx, worker, time.Now(), time.Minute)
+	if err != nil || !ok || newer.Kind != SyncUnplayed {
+		t.Fatalf("claim unwatched intent: %+v, found=%v, err=%v", newer, ok, err)
+	}
+	if ack, err := s.AckSync(ctx, newer.Seq, worker, time.Now()); err != nil || !ack {
+		t.Fatalf("ack unwatched intent: %v, %v", ack, err)
+	}
+	var superseded int
+	if err := db.QueryRowContext(ctx, `SELECT superseded FROM state_sync_journal WHERE seq=?`, old.Seq).Scan(&superseded); err != nil || superseded != 1 {
+		t.Fatalf("newer unwatch did not supersede the dead intent: %d, %v", superseded, err)
+	}
+	// Emulate a dead row already left behind by an older version.
+	if _, err := db.ExecContext(ctx, `UPDATE state_sync_journal SET superseded=0 WHERE seq=?`, old.Seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetryDeadSync(ctx, user, []string{reason}); err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := s.ClaimSync(ctx, worker, time.Now(), time.Minute); err != nil || ok {
+		t.Fatalf("retry revived an older watched intent: %+v, found=%v, err=%v", row, ok, err)
+	}
+}
+
 func TestRepeatedProgressJournalsOneCompletion(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)

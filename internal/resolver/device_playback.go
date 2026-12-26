@@ -3,6 +3,7 @@ package resolver
 import (
 	"cmp"
 	"context"
+	"regexp"
 	"slices"
 	"sort"
 
@@ -36,21 +37,41 @@ func releaseVideoPenalty(rel core.Release, title *core.Title, caps core.ClientCa
 	return video
 }
 
-// velaHDRSourcePreference applies to Auto within the owner's quality and
+// deviceHDRSourcePreference applies to Auto within the owner's quality and
 // custom-format order. Prefer ranges that can survive playback on this device.
-func velaHDRSourcePreference(caps core.ClientCaps, p core.QualityProfile) bool {
-	return caps.Protocol == "vela" && !caps.Download && caps.BroadcastBitrateKbps == 0 &&
+func deviceHDRSourcePreference(caps core.ClientCaps, p core.QualityProfile) bool {
+	return !caps.NoDeviceFit && !caps.Download && caps.BroadcastBitrateKbps == 0 &&
 		(caps.DolbyVision && p.AllowDolbyVision || caps.HDR10 && p.AllowHDR)
 }
 
-func velaRangeFit(rel core.Release, title *core.Title, caps core.ClientCaps, probe core.MediaInfo, probed bool, profile core.QualityProfile) int {
+var (
+	dolbyVisionTag            = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:dv|dovi|dolby[ ._-]*vision)(?:$|[^a-z0-9])`)
+	hdrFallbackTag            = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:hdr10plus|hdr10|hdr|hybrid)(?:$|[^a-z0-9])`)
+	dolbyVisionProfileFiveTag = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:dv|dovi|dolby[ ._-]*vision)[ ._-]*(?:profile[ ._-]*|p[ ._-]*)?5(?:$|[^a-z0-9])`)
+)
+
+func hasHybridDolbyVision(name string, probe core.MediaInfo, probed bool) bool {
+	if probed {
+		return transcode.HasHDR10Base(probe.Video(), core.ClientCaps{HDR10: true})
+	}
+	return dolbyVisionTag.MatchString(name) && hdrFallbackTag.MatchString(name) &&
+		!dolbyVisionProfileFiveTag.MatchString(name)
+}
+
+func deviceRangeFit(rel core.Release, title *core.Title, caps core.ClientCaps, probe core.MediaInfo, probed bool, profile core.QualityProfile, hybrid bool) int {
 	caps.DolbyVision = caps.DolbyVision && profile.AllowDolbyVision
 	caps.HDR10 = caps.HDR10 && profile.AllowHDR
+	if !probed && hybrid {
+		rel.Info.DolbyVision, rel.Info.HDR10 = true, true
+	}
 	if !probed && !rel.Info.DolbyVision && !rel.Info.HDR10 {
 		return 0
 	}
 	if !probed {
 		probe = estimateVariantInfo(title, sizedForEpisode(rel), nil)
+		if v := probe.Video(); v != nil && v.DolbyVision && dolbyVisionProfileFiveTag.MatchString(rel.Name) {
+			v.DolbyVisionProfile, v.DolbyVisionCompatibilityID = 5, 0
+		}
 	}
 	v := probe.Video()
 	if v == nil {
@@ -86,12 +107,12 @@ const (
 )
 
 func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.ClientCaps, remoteCap int, probe core.MediaInfo, probed, weighAudio bool, wanted []string, playback *core.DecideOptions) (videoPenalty int, audio audioFit, native bool) {
-	if caps.Download || caps.BroadcastBitrateKbps > 0 {
+	if caps.NoDeviceFit || caps.Download || caps.BroadcastBitrateKbps > 0 {
 		return 0, audioUnknown, false
 	}
 	weighAudio = weighAudio && (len(caps.AudioCodecs) > 0 || len(caps.TranscodeAudioCodecs) > 0 || len(caps.AudioLimits) > 0 || caps.ConvertSurroundAudio)
 	checkVideo := len(caps.VideoCodecs) > 0 || caps.MaxHeight > 0 || caps.MaxBitrateKbps > 0 ||
-		len(caps.VideoMaxHeights) > 0 || len(caps.VideoLevels) > 0 ||
+		len(caps.VideoMaxHeights) > 0 || len(caps.VideoMaxBitrates) > 0 || len(caps.VideoLevels) > 0 ||
 		caps.Product != "" || caps.Platform != "" || caps.Protocol != "" || playback != nil
 	if !checkVideo && !weighAudio {
 		return 0, audioUnknown, false
@@ -216,7 +237,7 @@ const (
 )
 
 func foregroundVideoCopy(ctx context.Context, req core.ResolveRequest, mode string) bool {
-	if mode != "only" || !playbackSearch(ctx) || !core.IsAutoVersionSelector(req.Prefer) ||
+	if req.Client.NoDeviceFit || mode != "only" || !playbackSearch(ctx) || !core.IsAutoVersionSelector(req.Prefer) ||
 		req.PreferredOnly || req.Client.Download || req.Client.BroadcastBitrateKbps > 0 ||
 		core.DiscNavigation(ctx) || channelAvailabilityCheck(ctx) {
 		return false
@@ -379,8 +400,12 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 	isConcrete := func(v core.ReleaseVariant) bool {
 		return v.Release.ID != "" && !core.IsAutoVersionSelector(v.Release.ID) && !core.IsExplicitVersionSlotSelector(v.Release.ID)
 	}
+	positional := positionalMenu(req)
 	playable := func(v core.ReleaseVariant) bool {
-		return isConcrete(v) && releaseVideoPenalty(v.Release, req.Title, caps, remoteCap, v.Info, !v.Info.Estimated) == 0
+		// A positional (Plex) menu decides from the release's descriptor:
+		// a probe finishing must not add or remove a row.
+		probed := !v.Info.Estimated && !positional
+		return isConcrete(v) && releaseVideoPenalty(v.Release, req.Title, caps, remoteCap, v.Info, probed) == 0
 	}
 	hasCopy, hasEncode := false, false
 	plays := make(map[string]bool, len(versions))
@@ -412,14 +437,15 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 				continue
 			}
 			r := c.rel
-			info, ok := s.probedMediaFor(r)
+			info, ok := s.probedMediaIn(ctx, r)
 			if !ok {
 				info = estimateVariantInfo(req.Title, sizedForEpisode(r), wanted)
 			}
 			availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, r, false, true)
 			v := core.ReleaseVariant{ID: r.ID, Release: r, Info: info, Edition: r.Info.Edition, Label: variantLabel(r, "alt"), Availability: availability, AvailabilityNote: note}
 			plays[v.ID] = true
-			if len(versions) < limit || len(versions) == 1 {
+			if len(versions) < limit || len(versions) == 1 || positionalMenu(req) {
+				// A positional (Plex) menu never trades a listed row away.
 				versions = append(versions, v)
 			} else {
 				versions[len(versions)-1] = v

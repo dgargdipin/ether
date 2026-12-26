@@ -1,0 +1,33 @@
+{
+  "id": "ether.ldap",
+  "name": "LDAP and Active Directory",
+  "version": "1.1.0",
+  "description": "Let viewers sign in with their directory accounts.",
+  "types": [],
+  "resources": [],
+  "catalogs": [],
+  "idPrefixes": [],
+  "ether": {
+    "protocol": 1,
+    "kind": "integration",
+    "capabilities": ["sign_in"],
+    "summary": "$t:summary",
+    "author": { "name": "Ether", "url": "https://github.com/braedonsaunders/ether" },
+    "runtime": { "kind": "hosted", "entry": "src/index.ts" },
+    "permissions": { "tcp": {
+        "destinations": ["operator"],
+        "caSetting": "certificateAuthority",
+        "insecureSetting": "skipVerify"
+      },
+      "secrets": ["bindPassword"] },
+    "settings": { "$ref": "settings.schema.json" },
+    "strings": { "en": "i18n/en.json", "fr": "i18n/fr.json" },
+    "contributes": {
+      "integration": {
+        "category": "sign-in",
+        "adds": ["$t:adds"],
+        "connect": "fields"
+      }
+    }
+  }
+}

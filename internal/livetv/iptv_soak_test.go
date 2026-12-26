@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -400,27 +401,49 @@ func openInMemoryRelay(ctx context.Context, s *Service, rawURL string) (io.ReadC
 	if err != nil {
 		return nil, 0, err
 	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	req = req.WithContext(requestCtx)
 	req.RemoteAddr = "127.0.0.1:12345"
 	pr, pw := io.Pipe()
 	rw := &soakRelayWriter{hdr: make(http.Header), pw: pw, ready: make(chan struct{})}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer pw.Close()
 		s.serveInputRelay(rw, req)
 	}()
-	stop := context.AfterFunc(ctx, func() { _ = pr.Close(); _ = pw.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = pr.CloseWithError(ctx.Err()) })
+	body := &soakRelayBody{PipeReader: pr, stop: stop, cancel: cancel}
 	select {
 	case <-rw.ready:
-		stop()
-		if rw.status != http.StatusOK {
-			_ = pr.Close()
-			return nil, rw.status, fmt.Errorf("relay HTTP %d", rw.status)
-		}
-		return pr, rw.status, nil
+	case <-done:
+		// A cancelled relay can return without writing any headers.
 	case <-ctx.Done():
-		stop()
-		_ = pr.Close()
+	}
+	if ctx.Err() != nil {
+		_ = body.Close()
 		return nil, 0, ctx.Err()
 	}
+	if rw.status != http.StatusOK {
+		_ = body.Close()
+		if rw.status == 0 {
+			return nil, 0, io.ErrUnexpectedEOF
+		}
+		return nil, rw.status, fmt.Errorf("relay HTTP %d", rw.status)
+	}
+	return body, rw.status, nil
+}
+
+type soakRelayBody struct {
+	*io.PipeReader
+	stop   func() bool
+	cancel context.CancelFunc
+}
+
+func (b *soakRelayBody) Close() error {
+	b.stop()
+	b.cancel()
+	return b.PipeReader.Close()
 }
 
 type soakSegmentIndex struct {
@@ -549,10 +572,15 @@ func (s *soakSegmentIndex) Window(from, until time.Time) []transcode.Segment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []transcode.Segment
-	for _, seg := range s.segments {
-		if seg.Start.Before(until) && seg.Start.Add(seg.Duration).After(from) {
-			out = append(out, seg)
+	first := sort.Search(len(s.segments), func(i int) bool {
+		seg := s.segments[i]
+		return seg.Start.Add(seg.Duration).After(from)
+	})
+	for _, seg := range s.segments[first:] {
+		if !seg.Start.Before(until) {
+			break
 		}
+		out = append(out, seg)
 	}
 	return out
 }
@@ -561,12 +589,13 @@ func (s *soakSegmentIndex) Since(seq int64, limit int) []transcode.Segment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []transcode.Segment
-	for _, seg := range s.segments {
-		if seg.Seq > seq {
-			out = append(out, seg)
-			if len(out) >= limit {
-				break
-			}
+	first := sort.Search(len(s.segments), func(i int) bool {
+		return s.segments[i].Seq > seq
+	})
+	for _, seg := range s.segments[first:] {
+		out = append(out, seg)
+		if len(out) >= limit {
+			break
 		}
 	}
 	return out
@@ -575,11 +604,10 @@ func (s *soakSegmentIndex) Since(seq int64, limit int) []transcode.Segment {
 func (s *soakSegmentIndex) Wait(ctx context.Context, after int64) (transcode.Segment, error) {
 	for {
 		s.mu.Lock()
-		for _, seg := range s.segments {
-			if seg.Seq == after+1 {
-				s.mu.Unlock()
-				return seg, nil
-			}
+		if next := after + 1; next >= 0 && next < int64(len(s.segments)) {
+			seg := s.segments[next]
+			s.mu.Unlock()
+			return seg, nil
 		}
 		ch := s.changed
 		s.mu.Unlock()
@@ -615,11 +643,9 @@ const (
 )
 
 type soakFrameSample struct {
-	kind      soakFrameKind
-	seq       uint64
-	sourcePTS time.Duration
-	at        time.Time
-	pcmSilent bool
+	kind soakFrameKind
+	seq  uint64
+	at   time.Time
 }
 
 type soakEncoder struct {
@@ -629,6 +655,7 @@ type soakEncoder struct {
 	tick       int64
 	samples    []soakFrameSample
 	pcmSamples int64
+	wrote      chan struct{} // closed and cleared on the next write
 }
 
 func (e *soakEncoder) Write(ctx context.Context, f transcode.RawFrame) error {
@@ -656,24 +683,19 @@ func (e *soakEncoder) WriteShared(ctx context.Context, f transcode.RawFrame) err
 	default:
 		kind = soakKindScreen
 	}
-	silent := true
-	for _, b := range f.PCM {
-		if b != 0 {
-			silent = false
-			break
-		}
-	}
 	e.mu.Lock()
 	tick := e.tick
 	e.tick++
 	e.pcmSamples += int64(len(f.PCM) / (e.req.Source.Channels * 2))
 	e.samples = append(e.samples, soakFrameSample{
-		kind:      kind,
-		seq:       seq,
-		sourcePTS: f.SourcePTS,
-		at:        time.Now(),
-		pcmSilent: silent,
+		kind: kind,
+		seq:  seq,
+		at:   time.Now(),
 	})
+	if e.wrote != nil {
+		close(e.wrote)
+		e.wrote = nil
+	}
 	e.mu.Unlock()
 	e.index.recordTick(tick, f.OutputTime, f.PolicyTags)
 	return nil
@@ -700,6 +722,38 @@ type soakTranscoder struct {
 }
 
 func (t *soakTranscoder) ContinuousBudget() (float64, bool) { return 100, false }
+
+// awaitHold returns once the broadcast airs a held picture: its decoded input
+// has run dry. It waits for the first encoder's writes, never on a clock.
+func (t *soakTranscoder) awaitHold(ctx context.Context) error {
+	t.mu.Lock()
+	var enc *soakEncoder
+	if len(t.encoders) > 0 {
+		enc = t.encoders[0]
+	}
+	t.mu.Unlock()
+	if enc == nil {
+		return nil // nothing airs before an encoder exists
+	}
+	for {
+		enc.mu.Lock()
+		holding := len(enc.samples) > 0 && enc.samples[len(enc.samples)-1].kind == soakKindHold
+		wrote := enc.wrote
+		if wrote == nil {
+			wrote = make(chan struct{})
+			enc.wrote = wrote
+		}
+		enc.mu.Unlock()
+		if holding {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wrote:
+		}
+	}
+}
 
 func (t *soakTranscoder) ProbeLive(ctx context.Context, input string) (*core.MediaInfo, error) {
 	return t.Probe(ctx, input)
@@ -807,7 +861,8 @@ type soakTSDecoder struct {
 	frameBytes int
 	videoArena []byte
 	tick       int64
-	phase      float64
+	pcmPeriod  []byte
+	pcmOffset  int
 	once       sync.Once
 }
 
@@ -820,6 +875,18 @@ func newSoakTSDecoder(ctx context.Context, rc io.ReadCloser, format transcode.Ra
 	for i := range arena {
 		arena[i] = soakVideoBlack
 	}
+	// The 440 Hz tone repeats after 11 cycles (25 ms) at the soak sample
+	// rates. Generate it once and keep the sample phase across frames.
+	periodSamples := format.SampleRate / 40
+	pcmPeriod := make([]byte, periodSamples*format.Channels*2)
+	step := 2 * math.Pi * 440.0 / float64(format.SampleRate)
+	for i := range periodSamples {
+		value := int16(math.Round(12000 * math.Sin(float64(i)*step)))
+		for ch := range format.Channels {
+			offset := (i*format.Channels + ch) * 2
+			binary.LittleEndian.PutUint16(pcmPeriod[offset:], uint16(value))
+		}
+	}
 	d := &soakTSDecoder{
 		rc:         rc,
 		br:         bufio.NewReaderSize(rc, 32<<10),
@@ -827,6 +894,7 @@ func newSoakTSDecoder(ctx context.Context, rc io.ReadCloser, format transcode.Ra
 		tc:         tc,
 		frameBytes: frameBytes,
 		videoArena: arena,
+		pcmPeriod:  pcmPeriod,
 	}
 	context.AfterFunc(ctx, func() { _ = d.Close() })
 	return d
@@ -842,22 +910,13 @@ func (d *soakTSDecoder) maybeInjectDecoderGap(ctx context.Context) error {
 	if !d.tc.gapTriggered.CompareAndSwap(false, true) {
 		return nil
 	}
-	// Let already-queued frames in broadcastInput.frames drain first so the
-	// broadcast clock experiences the full scripted decoder gap without any
-	// upstream transport fault.
-	if s := d.tc.svc.Load(); s != nil {
-		if chID := d.tc.channelID.Load(); chID != nil {
-			if b := s.broadcasts.running(broadcastKey{channelID: *chID}); b != nil && b.current != nil {
-				ch := b.current.frames
-				for len(ch) > 0 {
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(10 * time.Millisecond):
-					}
-				}
-			}
-		}
+	// Start the gap once the broadcast has aired everything it can and
+	// holds its picture, so its clock experiences the full scripted decoder
+	// gap without any upstream transport fault. Waiting for this decoder's
+	// last picture to air instead would never end: while the reserve pacer
+	// stretches it keeps that picture until the next one's audio arrives.
+	if err := d.tc.awaitHold(ctx); err != nil {
+		return err
 	}
 	select {
 	case <-ctx.Done():
@@ -910,14 +969,10 @@ func (d *soakTSDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
 				binary.BigEndian.PutUint64(vid[9:17], seq)
 			}
 			pcm := make([]byte, samples*d.format.Channels*2)
-			step := 2 * math.Pi * 440.0 / float64(d.format.SampleRate)
-			for i := range samples {
-				v := int16(math.Round(12000 * math.Sin(d.phase)))
-				d.phase += step
-				for ch := range d.format.Channels {
-					off := (i*d.format.Channels + ch) * 2
-					binary.LittleEndian.PutUint16(pcm[off:], uint16(v))
-				}
+			for remaining := pcm; len(remaining) > 0; {
+				n := copy(remaining, d.pcmPeriod[d.pcmOffset:])
+				remaining = remaining[n:]
+				d.pcmOffset = (d.pcmOffset + n) % len(d.pcmPeriod)
 			}
 			d.tick++
 			return transcode.RawFrame{
@@ -1212,6 +1267,8 @@ func runSoakScenario(t *testing.T, sc soakScript) soakMetrics {
 	return m
 }
 
+// Keep the IPTV soak tests serial. Each has a virtual clock, but the reserve
+// samples still depend on when the relay and broadcast goroutines run.
 func TestIPTVSoakSuite(t *testing.T) {
 	cases := []struct {
 		sc    soakScript

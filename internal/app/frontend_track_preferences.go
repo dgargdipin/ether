@@ -120,6 +120,12 @@ func (s surfaceTrackPreferences) GetRules(ctx context.Context, user int64) (fron
 	}
 	return s.app.trackprefs.GetRules(ctx, user)
 }
+func (s surfaceTrackPreferences) GetRulesMany(ctx context.Context, users []int64) (map[int64]frontend.PlaybackPreferenceRules, error) {
+	if s.app == nil || s.app.trackprefs == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return s.app.trackprefs.GetRulesMany(ctx, users)
+}
 func (s surfaceTrackPreferences) HasViewerRules(ctx context.Context, user int64) (bool, error) {
 	if s.app == nil || s.app.trackprefs == nil {
 		return false, core.ErrNotAvailable
@@ -149,6 +155,13 @@ func (s surfaceTrackPreferences) PreloadChoices(ctx context.Context, user int64,
 		return nil
 	}
 	return s.app.trackprefs.PreloadChoices(ctx, user, keys)
+}
+
+func (s surfaceTrackPreferences) PreloadScopes(ctx context.Context, user int64, scopes []frontend.PlaybackPreferenceScope) error {
+	if s.app == nil || s.app.trackprefs == nil {
+		return nil
+	}
+	return s.app.trackprefs.PreloadScopes(ctx, user, scopes)
 }
 
 func (s surfaceTrackPreferences) PrepareTrackEdit(ctx context.Context, v *frontend.Viewer, scope, id string, edit frontend.TrackPreferenceEdit) (func(*sql.Tx) (func(), error), error) {
@@ -181,7 +194,7 @@ func (s surfaceTrackPreferences) PrepareTrackEdit(ctx context.Context, v *fronte
 			return nil, err
 		}
 		var changed bool
-		if scope == "profile" && (edit.Patch.AudioLanguages != nil || edit.Patch.SubtitleLanguages != nil) {
+		if scope == "profile" {
 			changed, err = s.app.users.WriteTrackLanguages(ctx, tx, v.ID, rules.AudioLanguages, rules.SubtitleLanguages)
 			if err != nil {
 				return nil, err

@@ -34,6 +34,20 @@ func (s *Service) indexedFacets(ctx context.Context, viewer *core.Viewer, viewID
 	}
 	counts := map[string]int{}
 	for _, lib := range libs {
+		if lib.Type != core.TypeMovie && lib.Type != core.TypeShow {
+			// The catalogue counts movies and shows; a plugin kind's
+			// library lists its own values. Others offer none.
+			vals, err := s.kindLibraryFacets(ctx, viewer, lib.ID, name)
+			if err != nil {
+				return nil, false, err
+			}
+			for _, val := range vals {
+				if val.Key != "" {
+					counts[val.Key] += val.Count
+				}
+			}
+			continue
+		}
 		ex := s.d.PageExclusions(ctx, v, lib.Type)
 		if ex.Err != nil {
 			return nil, false, ex.Err
@@ -94,7 +108,13 @@ func (s *Service) resolveGlobalFacet(ctx context.Context, viewer *core.Viewer, v
 		if (viewID != "" && strconv.Itoa(lib.ID) != viewID) || !SectionAllowed(v, lib.ID) {
 			continue
 		}
-		vals, err := s.d.FacetFilter(global, core.Filter{Type: lib.Type}, name)
+		var vals []core.FacetValue
+		if lib.Type == core.TypeMovie || lib.Type == core.TypeShow {
+			vals, err = s.d.FacetFilter(global, core.Filter{Type: lib.Type}, name)
+		} else {
+			// A plugin kind's library resolves its own values.
+			vals, err = s.kindLibraryFacets(ctx, viewer, lib.ID, kind)
+		}
 		if err != nil {
 			return core.FacetValue{}, false, err
 		}
@@ -109,6 +129,33 @@ func (s *Service) resolveGlobalFacet(ctx context.Context, viewer *core.Viewer, v
 
 // facetLibraries are the libraries a facet list of viewID counts: that one,
 // or every library the viewer may open for "".
+// kindLibraryFacets lists a plugin library's values of one facet for an
+// all-library facet read. A library that is not a plugin library, or
+// offers no such facet, adds none.
+func (s *Service) kindLibraryFacets(ctx context.Context, viewer *core.Viewer, id int, name string) ([]core.FacetValue, error) {
+	if s.d.PluginLibraries == nil {
+		return nil, nil
+	}
+	lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id))
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if lib.Source != core.LibraryPlugin {
+		return nil, nil
+	}
+	if name == "filterStudio" {
+		name = "studio"
+	}
+	vals, err := s.pluginLibraryFacets(ctx, viewer, lib, name)
+	if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrNotAvailable) {
+		return nil, nil
+	}
+	return vals, err
+}
+
 func (s *Service) facetLibraries(v *core.User, viewID string) ([]Library, error) {
 	var libs []Library
 	for _, lib := range s.libraries() {
@@ -132,7 +179,7 @@ func (s *Service) FacetPage(ctx context.Context, viewer *core.Viewer, device cor
 		if id, err := strconv.Atoi(viewID); err == nil {
 			// Catalogue libraries, including the migrated defaults, retain
 			// indexed paging; other sources use their own facet providers.
-			if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id)); err == nil && lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryLocalFolders {
+			if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id)); err == nil && lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog {
 				facets, err := s.Facets(ctx, viewer, device, viewID, name)
 				if err != nil {
 					return nil, 0, err
@@ -274,7 +321,7 @@ func (s *Service) FilterFacets(ctx context.Context, viewer *core.Viewer, device 
 					}
 					return values, err
 				}
-				if lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection || lib.Source == core.LibraryLocalFolders {
+				if lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection {
 					values, _, err := s.filterLibraryFacets(ctx, viewer, lib, queryName)
 					if len(values) > 256 {
 						values = values[:256]

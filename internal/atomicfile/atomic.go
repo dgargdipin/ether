@@ -1,6 +1,7 @@
 package atomicfile
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"os"
@@ -9,6 +10,31 @@ import (
 	"syscall"
 	"time"
 )
+
+const maxWindowsRetryDelay = 256 * time.Millisecond
+
+// readFile is os.ReadFile; tests replace it to simulate sharing errors.
+var readFile = os.ReadFile
+
+// Read retries transient Windows sharing errors while a file is being published.
+// Each attempt closes the file before returning or trying again.
+func Read(ctx context.Context, path string) ([]byte, error) {
+	data, err := readFile(path)
+	if runtime.GOOS != "windows" {
+		return data, err
+	}
+	for wait := time.Millisecond; windowsBusy(err) && wait <= maxWindowsRetryDelay; wait *= 2 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		data, err = readFile(path)
+	}
+	return data, err
+}
 
 // syncDirAfterRename is the production post-rename step: fsync dir so the
 // rename itself is durable. It is a no-op on Windows, where directory fsync
@@ -84,14 +110,14 @@ func WriteWithDirSync(path string, data []byte, perm os.FileMode, syncDir func(s
 
 // replace renames tmp over path. On Windows a replacement can briefly fail
 // with access denied or a sharing violation while another writer's rename
-// or a reader still holds the target; it is retried for up to about a
-// second. Other platforms rename atomically over an open file.
+// or a reader still holds the target; it is retried with bounded backoff.
+// Other platforms rename atomically over an open file.
 func replace(tmp, path string) error {
 	err := os.Rename(tmp, path)
 	if runtime.GOOS != "windows" {
 		return err
 	}
-	for wait := time.Millisecond; err != nil && windowsBusy(err) && wait <= 256*time.Millisecond; wait *= 2 {
+	for wait := time.Millisecond; windowsBusy(err) && wait <= maxWindowsRetryDelay; wait *= 2 {
 		time.Sleep(wait)
 		err = os.Rename(tmp, path)
 	}

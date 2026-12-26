@@ -1,8 +1,10 @@
-/** True while a save bar has unsaved edits. SaveBarHost is the only writer. */
-let saveBarDirty = false;
+const dirtySaveBars = new Set<string>();
 
-export function setSaveBarDirty(dirty: boolean): void {
-  saveBarDirty = dirty;
+export function setSaveBarDirty(id: string): () => void {
+  dirtySaveBars.add(id);
+  return () => {
+    dirtySaveBars.delete(id);
+  };
 }
 
 /**
@@ -10,7 +12,7 @@ export function setSaveBarDirty(dirty: boolean): void {
  * differs from what was rendered, or a save bar is waiting.
  */
 export function consoleEditing(): boolean {
-  if (saveBarDirty) return true;
+  if (dirtySaveBars.size > 0) return true;
   const active = document.activeElement;
   if (isTextEntry(active)) return true;
   for (const el of document.querySelectorAll("input, textarea")) {

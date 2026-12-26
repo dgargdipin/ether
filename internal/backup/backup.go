@@ -30,9 +30,11 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/updater"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -55,9 +57,11 @@ CREATE TABLE backup_files(
 CREATE INDEX backup_files_created ON backup_files(created);`)
 	store.Register("backup", 3, `ALTER TABLE backup_settings ADD COLUMN skip_onair_media INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("backup", 4, `ALTER TABLE backup_settings ADD COLUMN skip_vault INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("backup", 5, `ALTER TABLE backup_files ADD COLUMN ether_version TEXT NOT NULL DEFAULT '';`)
 }
 
-const maxBundleFile int64 = 8 << 30
+var ErrInProgress = errors.New("another backup is running")
+
 const maxBundleMetadata int64 = 16 << 20
 
 // LogicalDumpFile is the PostgreSQL bundle's database entry. Left in a data
@@ -67,15 +71,25 @@ const LogicalDumpFile = "database.jsonl"
 type Service struct {
 	db              *sql.DB
 	configPath, dir string
+	version         string
 	retain          int
 	mu              sync.Mutex
+	trackRecent     bool
+	recent          *recentDatabaseBackup
+	requestMu       sync.Mutex
+	requests        int
+	requestsDone    chan struct{}
+	stopping        bool
+	shutdownChanges context.Context
+	stopChanges     context.CancelFunc
 	// node is set on a clustered server (SetCluster).
 	node atomic.Pointer[Node]
 	// restoring serialises uploaded restores (Handler).
 	restoring sync.Mutex
 	// restart restarts the server to apply a requested restore, at once or
 	// once nobody is watching (SetRestart).
-	restart func(reason string, whenIdle bool) error
+	restart    func(reason string, whenIdle bool) error
+	startFresh func(context.Context) (StartFreshResult, error)
 	// media lists and locates On Air asset files (SetOnAirMedia).
 	media atomic.Pointer[OnAirMedia]
 	// onEvent is an optional non-blocking observer for backup completions and failures.
@@ -161,11 +175,19 @@ func New(db *sql.DB, configPath, dir string, retain int) *Service {
 	if retain < 1 {
 		retain = 7
 	}
-	return &Service{db: db, configPath: configPath, dir: dir, retain: retain}
+	shutdown, stop := context.WithCancel(context.Background())
+	return &Service{
+		db: db, configPath: configPath, dir: dir, retain: retain, version: updater.Version,
+		shutdownChanges: shutdown, stopChanges: stop,
+	}
 }
 
+// SetVersion sets the running Ether build version before the service is used.
+func (s *Service) SetVersion(version string) { s.version = version }
+
 type Snapshot struct {
-	Name string `json:"name"`
+	EtherVersion string `json:"etherVersion,omitempty"`
+	Name         string `json:"name"`
 	// Size is the archive plus the companions referenced by this backup.
 	Size    int64     `json:"size"`
 	Created time.Time `json:"created"`
@@ -192,12 +214,15 @@ type Settings struct {
 	SkipOnAirMedia bool `json:"skipOnAirMedia"`
 }
 type Manifest struct {
+	EtherVersion   string            `json:"etherVersion,omitempty"`
 	VaultPackCount int               `json:"vaultPackCount,omitempty"`
 	Version        int               `json:"version"`
 	Created        time.Time         `json:"created"`
 	SHA256         map[string]string `json:"sha256"`
 	// Dialect is "postgres" for a logical dump; empty means SQLite.
 	Dialect string `json:"dialect,omitempty"`
+	// LogicalParts means the database size and checksum follow its tar parts.
+	LogicalParts bool `json:"logicalParts,omitempty"`
 	// OnAirAssets are the On Air asset files in the bundle, each an
 	// onair-assets/<digest> entry whose name is its sha256.
 	OnAirAssets []string `json:"onairAssets,omitempty"`
@@ -223,24 +248,6 @@ func validateLogical(path string) error {
 	defer f.Close()
 	_, e = store.ValidateLogical(f)
 	return e
-}
-
-func exportLogical(ctx context.Context, db *sql.DB, path string, space *stageSpace) error {
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
-	}
-	e = store.ExportLogical(ctx, db, space.writer(f))
-	if se := f.Sync(); e == nil {
-		e = se
-	}
-	if ce := f.Close(); e == nil {
-		e = ce
-	}
-	if e != nil {
-		return e
-	}
-	return validateLogical(path)
 }
 
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
@@ -295,7 +302,10 @@ func (s *Service) configure(ctx context.Context, v Settings, sharedDir *string, 
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE backup_settings SET interval_hours=?,retain=?,shared_dir=COALESCE(?,shared_dir),skip_onair_media=?,skip_vault=COALESCE(?,skip_vault) WHERE id=1`,
 		v.IntervalHours, v.Retain, sharedDir, boolInt(v.SkipOnAirMedia), vaultSetting)
-	return checkSettingsUpdate(res, err)
+	if err := checkSettingsUpdate(res, err); err != nil {
+		return err
+	}
+	return s.ReconcileSnapshots(ctx)
 }
 
 var errMissingSettings = errors.New("backup settings are missing")
@@ -320,6 +330,10 @@ func listDir(dir string) ([]Snapshot, error) {
 		return nil, err
 	}
 	for i := range snaps {
+		// Leave unreadable and older bundles visible without a version label.
+		if m, err := archiveManifest(filepath.Join(dir, snaps[i].Name)); err == nil {
+			snaps[i].EtherVersion = m.EtherVersion
+		}
 		if err := snaps[i].includeCompanionSize(dir); err != nil {
 			return nil, err
 		}
@@ -414,13 +428,13 @@ func validateDebridPolicy(raw []byte) error {
 	return nil
 }
 
-func hashFile(path string) (string, error) {
+func hashFileContext(ctx context.Context, path string) (string, error) {
 	f, e := os.Open(path)
 	if e != nil {
 		return "", e
 	}
 	defer f.Close()
-	return hashReader(f)
+	return hashReader(snapshotReader{ctx: ctx, reader: f})
 }
 
 func hashReader(r io.Reader) (string, error) {
@@ -431,10 +445,106 @@ func hashReader(r io.Reader) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// snapshotReader checks for shutdown between bounded reads. A system call
+// already in progress must return before the backup can release the file.
+type snapshotReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r snapshotReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+// BeginShutdown stops admission, cancels database-change snapshots and
+// returns a signal for all admitted requests to finish cleaning up.
+func (s *Service) BeginShutdown() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	s.stopping = true
+	s.stopChanges()
+	return s.requestsDone
+}
+
 // Create takes a snapshot with everything, On Air media included.
 func (s *Service) Create(ctx context.Context) (Snapshot, error) {
+	return s.create(ctx, false, nil)
+}
+
+// CreateForDatabaseChange takes a complete backup or reports that another
+// backup already owns the writer instead of waiting while playback is drained.
+// accept records the database change before a reused backup releases its
+// SQLite writer fence. It must do no work on the database or HTTP response.
+func (s *Service) CreateForDatabaseChange(ctx context.Context, accept func()) (Snapshot, error) {
+	return s.create(ctx, true, accept)
+}
+
+func (s *Service) beginRequestedBackup(ctx context.Context, forChange bool) (context.Context, func(), error) {
+	s.requestMu.Lock()
+	if s.stopping {
+		s.requestMu.Unlock()
+		return nil, nil, errBackupStopping
+	}
+	if s.requests == 0 {
+		s.requestsDone = make(chan struct{})
+	}
+	s.requests++
+	s.requestMu.Unlock()
+	var finishChange func()
+	if forChange {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		stop := context.AfterFunc(s.shutdownChanges, cancel)
+		finishChange = func() {
+			stop()
+			cancel()
+		}
+	}
+	return ctx, func() {
+		if finishChange != nil {
+			finishChange()
+		}
+		s.requestMu.Lock()
+		defer s.requestMu.Unlock()
+		s.requests--
+		if s.requests == 0 {
+			close(s.requestsDone)
+			s.requestsDone = nil
+		}
+	}, nil
+}
+
+// Serialise the short acceptance step with shutdown. Once acceptance
+// starts, shutdown must not cancel its SQLite fence before it finishes.
+func (s *Service) acceptDatabaseChange(accept func()) bool {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	if s.stopping {
+		return false
+	}
+	if accept != nil {
+		accept()
+	}
+	return true
+}
+
+func (s *Service) create(ctx context.Context, forChange bool, accept func()) (Snapshot, error) {
+	ctx, done, err := s.beginRequestedBackup(ctx, forChange)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer done()
 	started := time.Now()
-	snap, dest, encrypted, err := s.createDetailed(ctx, true)
+	snap, dest, encrypted, reused, err := s.createDetailed(ctx, forChange, accept)
+	if reused || errors.Is(err, ErrInProgress) {
+		return snap, err
+	}
 	durMS := max(time.Since(started).Milliseconds(), int64(0))
 	if err != nil {
 		s.emitEvent(BackupEvent{
@@ -457,14 +567,32 @@ func (s *Service) Create(ctx context.Context) (Snapshot, error) {
 	return snap, nil
 }
 
-func (s *Service) createDetailed(ctx context.Context, withMedia bool) (Snapshot, string, bool, error) {
-	s.mu.Lock()
+func (s *Service) createDetailed(ctx context.Context, forChange bool, accept func()) (Snapshot, string, bool, bool, error) {
+	if forChange {
+		if !s.mu.TryLock() {
+			return Snapshot{}, "", false, false, ErrInProgress
+		}
+	} else {
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
+	if forChange {
+		if snap, ok := s.reusableDatabaseBackup(ctx, accept); ok {
+			return snap, "", false, true, nil
+		}
+	}
 	settings, err := s.Settings(ctx)
 	if err != nil {
-		return Snapshot{}, "", false, err
+		return Snapshot{}, "", false, false, err
 	}
-	return s.createDetailedLocked(ctx, withMedia, settings)
+	if forChange {
+		settings.SkipVault = false
+	}
+	snap, dir, encrypted, err := s.createDetailedLocked(ctx, true, settings)
+	if err == nil && forChange && !s.acceptDatabaseChange(accept) {
+		err = context.Canceled
+	}
+	return snap, dir, encrypted, false, err
 }
 
 func (s *Service) createDetailedLocked(ctx context.Context, withMedia bool, settings Settings) (Snapshot, string, bool, error) {
@@ -487,18 +615,26 @@ func (s *Service) createDetailedLocked(ctx context.Context, withMedia bool, sett
 
 func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Settings, dir string, shared bool, node *Node) (Snapshot, error) {
 	var out Snapshot
+	observation := s.observeDatabaseBackup(ctx, withMedia && !settings.SkipVault, node == nil)
+	if observation != nil {
+		defer func() {
+			if observation != nil {
+				_ = observation.conn.Close()
+			}
+		}()
+	}
 	if e := os.MkdirAll(dir, 0700); e != nil {
 		return out, e
 	}
-	space := stageSpace{path: dir, operation: "create this backup"}
+	space := stageSpace{ctx: ctx, path: dir, operation: "create this backup"}
 	if e := space.check(0); e != nil {
 		return out, e
 	}
-	stage, e := os.MkdirTemp(dir, ".snapshot-")
+	stage, cleanup, e := s.makeSnapshotStage(dir, shared)
 	if e != nil {
 		return out, e
 	}
-	defer os.RemoveAll(stage)
+	defer cleanup()
 	conf, e := os.ReadFile(s.configPath)
 	if e != nil {
 		return out, e
@@ -529,11 +665,20 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		defer unpin()
 	}
 	dbPath := filepath.Join(stage, dbEntry(dialect))
+	names := []string{"config.json"}
+	var writeLogical func(context.Context, io.Writer) error
+	var closeLogical func()
 	if dialect != "" {
-		if e = exportLogical(ctx, s.db, dbPath, &space); e != nil {
-			return out, e
+		// Pin the database view before copying the vault packs it references.
+		// A pack append can land while the files are being copied.
+		writeLogical, closeLogical, e = store.PrepareLogicalExport(ctx, s.db)
+		if e != nil {
+			return out, fmt.Errorf("could not read the database for backup: %w", e)
 		}
+		closeLogical = sync.OnceFunc(closeLogical)
+		defer closeLogical()
 	} else {
+		names = append(names, "ether.db")
 		// SQLite writes the VACUUM output itself, so reserve space for the
 		// current database before starting the copy.
 		var dbBytes int64
@@ -542,13 +687,13 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 			return out, e
 		}
 		if e = space.check(dbBytes); e != nil {
-			return out, e
+			return out, fmt.Errorf("could not make a copy of the database (%d bytes): %w", dbBytes, e)
 		}
-		endRead := store.BeginLongRead(s.db, "a backup")
+		endRead := store.BeginLongRead(s.db, store.BackupRead)
 		_, e = s.db.ExecContext(ctx, `VACUUM INTO '`+strings.ReplaceAll(dbPath, "'", "''")+`'`)
 		endRead()
 		if e != nil {
-			return out, e
+			return out, fmt.Errorf("could not make a copy of the database (%d bytes): %w", dbBytes, e)
 		}
 		if e = space.check(0); e != nil {
 			return out, e
@@ -557,7 +702,7 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 			return out, e
 		}
 	}
-	names := []string{"config.json", dbEntry(dialect)}
+	hasKey := false
 	if key, keyErr := os.ReadFile(filepath.Join(filepath.Dir(s.configPath), config.CredentialKeyFile)); keyErr == nil {
 		if len(key) != 32 {
 			return out, errors.New("invalid credential key")
@@ -566,13 +711,14 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 			return out, e
 		}
 		names = append(names, config.CredentialKeyFile)
+		hasKey = true
 	} else if !os.IsNotExist(keyErr) {
 		return out, keyErr
 	} else if strings.Contains(string(conf), sealedPrefix) {
 		return out, errors.New("encrypted config has no credential key")
 	}
-	manifest := Manifest{Version: 1, Created: time.Now().UTC(), SHA256: map[string]string{}, Dialect: dialect}
-	if len(names) == 3 {
+	manifest := Manifest{Version: 1, EtherVersion: s.version, Created: time.Now().UTC(), SHA256: map[string]string{}, Dialect: dialect, LogicalParts: dialect != ""}
+	if hasKey {
 		manifest.Version = 2
 	}
 	media, e := s.onairMedia(ctx, dbPath, dialect, withMedia, &manifest)
@@ -582,16 +728,7 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	defer closeMedia(media)
 	for _, name := range names {
 		path := filepath.Join(stage, name)
-		if name == dbEntry(dialect) {
-			st, e := os.Stat(path)
-			if e != nil {
-				return out, e
-			}
-			if st.Size() > maxBundleFile {
-				return out, errors.New("backup database is too large")
-			}
-		}
-		h, e := hashFile(path)
+		h, e := hashFileContext(ctx, path)
 		if e != nil {
 			return out, e
 		}
@@ -634,7 +771,19 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	if e = os.WriteFile(filepath.Join(stage, "manifest.json"), b, 0600); e != nil {
 		return out, e
 	}
-	name := "ether-" + manifest.Created.Format("20060102T150405.000000000Z") + ".tar.gz"
+	name := "ether-" + manifest.Created.Format("20060102T150405.000000000Z")
+	version := strings.Map(func(r rune) rune {
+		switch {
+		case r >= '0' && r <= '9', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r == '.', r == '-':
+			return r
+		default:
+			return -1
+		}
+	}, manifest.EtherVersion)
+	if version != "" {
+		name += "-v" + version
+	}
+	name += ".tar.gz"
 	temp := filepath.Join(stage, "bundle")
 	f, e := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if e != nil {
@@ -657,28 +806,62 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 			e = se
 			break
 		}
-		_, e = io.Copy(tw, src)
+		_, e = io.CopyN(tw, snapshotReader{ctx: ctx, reader: src}, st.Size())
 		src.Close()
 		if e != nil {
+			e = fmt.Errorf("could not add %s to the backup (%d bytes): %w", name, st.Size(), e)
 			break
 		}
 	}
-	if e == nil {
-		e = writeMedia(tw, media, manifest.Created)
+	if e == nil && manifest.LogicalParts {
+		e = writeLogicalBundle(ctx, writeLogical, tw, manifest.Created)
+		closeLogical()
 	}
-	for _, ce := range []error{tw.Close(), gz.Close(), f.Sync(), f.Close()} {
+	if e == nil {
+		e = writeMedia(ctx, tw, media, manifest.Created)
+	}
+	for _, ce := range []error{tw.Close(), gz.Close()} {
 		if e == nil {
 			e = ce
 		}
 	}
+	if e == nil {
+		e = ctx.Err()
+	}
+	if e == nil {
+		e = f.Sync()
+	}
+	closeErr := f.Close()
+	if e == nil {
+		e = closeErr
+	}
 	if e != nil {
+		if info, statErr := os.Stat(temp); statErr == nil {
+			e = fmt.Errorf("could not finish the backup file (%d bytes written): %w", info.Size(), e)
+		}
 		return out, e
 	}
 	if e = space.check(0); e != nil {
 		return out, e
 	}
+	// Keep the shared directory stable from the first rename through
+	// retention and record reconciliation. Staging and archive creation
+	// above can run on different nodes without owning this lock.
+	var unlockPublication func()
+	if shared && store.DialectOf(s.db) == store.Postgres {
+		// A canceled transaction could release its lock while a filesystem
+		// operation is still returning. Hold the session through cleanup.
+		unlockPublication, e = store.SessionLock(ctx, s.db, backupLocationLock(*node, dir, shared))
+		if e != nil {
+			return out, e
+		}
+		defer unlockPublication()
+	}
 	target := filepath.Join(dir, name)
 	if manifest.VaultPackCount > 0 {
+		if e = os.WriteFile(filepath.Join(stage, snapshotCompanion), []byte(name), 0600); e != nil {
+			return out, e
+		}
 		if e = os.Rename(filepath.Join(stage, "packs"), target+".packs"); e != nil {
 			return out, e
 		}
@@ -687,6 +870,11 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		if manifest.VaultPackCount > 0 {
 			_ = os.RemoveAll(target + ".packs")
 		}
+		return out, e
+	}
+	// From this point the complete archive and companions are published.
+	// A shutdown during housekeeping leaves the archive available.
+	if e = ctx.Err(); e != nil {
 		return out, e
 	}
 	retain := settings.Retain
@@ -702,8 +890,12 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	}
 	remaining := max(retain-1, 0)
 	for _, snap := range snaps {
+		if e = ctx.Err(); e != nil {
+			return out, e
+		}
 		if snap.Name == name {
 			out = snap
+			out.EtherVersion = manifest.EtherVersion
 			if e := out.includeCompanionSize(dir); e != nil {
 				return out, e
 			}
@@ -713,22 +905,49 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 			remaining--
 			continue
 		}
-		if e = os.Remove(filepath.Join(dir, snap.Name)); e != nil {
+		if e = os.Remove(filepath.Join(dir, snap.Name)); e != nil && (!shared || !errors.Is(e, os.ErrNotExist)) {
 			return out, e
 		}
 		if e = os.RemoveAll(filepath.Join(dir, snap.Name+".packs")); e != nil {
 			return out, e
 		}
 	}
-	res, e := s.db.ExecContext(ctx, `UPDATE backup_settings SET last_run=? WHERE id=1`, manifest.Created.Unix())
+	var publication *sql.Tx
+	noteTime := s.db.ExecContext
+	if unlockPublication != nil {
+		publication, e = s.db.BeginTx(ctx, nil)
+		if e != nil {
+			return out, e
+		}
+		defer publication.Rollback()
+		noteTime = publication.ExecContext
+	} else if observation != nil {
+		// Updating this bookkeeping field on the observer connection
+		// avoids invalidating the snapshot for its own last-run update.
+		noteTime = observation.conn.ExecContext
+	}
+	res, e := noteTime(ctx, `UPDATE backup_settings SET last_run=? WHERE id=1`, manifest.Created.Unix())
 	if e = checkSettingsUpdate(res, e); e != nil {
 		return out, e
 	}
 	if node != nil {
-		if e = s.record(ctx, *node, dir, shared); e != nil {
+		// Record the exact destination used for this job, even if a
+		// different cluster node changed the shared-directory setting.
+		if publication != nil {
+			if e = recordBackupFiles(ctx, publication, *node, dir, shared); e == nil {
+				e = publication.Commit()
+			}
+		} else {
+			e = s.record(ctx, *node, dir, shared)
+		}
+		if e != nil {
 			return out, e
 		}
 		out.Node, out.NodeID, out.Shared = node.Name, node.ID, shared
+	}
+	if observation != nil {
+		s.rememberDatabaseBackup(observation, out, target, manifest)
+		observation = nil
 	}
 	return out, nil
 }
@@ -769,6 +988,10 @@ func (s *Service) onairMedia(ctx context.Context, dbPath, dialect string, withMe
 	var out []mediaFile
 	seen := make(map[string]bool, len(digests))
 	for _, d := range digests {
+		if err := ctx.Err(); err != nil {
+			closeMedia(out)
+			return nil, err
+		}
 		if !validDigest(d) || seen[d] {
 			closeMedia(out)
 			return nil, errors.New("invalid On Air media list")
@@ -807,21 +1030,17 @@ func closeMedia(media []mediaFile) {
 	}
 }
 
-func writeMedia(tw *tar.Writer, media []mediaFile, created time.Time) error {
+func writeMedia(ctx context.Context, tw *tar.Writer, media []mediaFile, created time.Time) error {
 	for _, m := range media {
-		if m.size > maxBundleFile {
-			return errors.New("an On Air media file is too large to back up")
-		}
 		if e := tw.WriteHeader(&tar.Header{Name: onairEntryPrefix + m.digest, Mode: 0600, Size: m.size, ModTime: created}); e != nil {
 			return e
 		}
 		h := sha256.New()
-		if _, e := io.CopyN(io.MultiWriter(tw, h), m.f, m.size); e != nil {
-			slog.Warn("backup: could not copy On Air media", "error", e)
-			return errors.New("could not copy an On Air media file")
+		if _, e := io.CopyN(io.MultiWriter(tw, h), snapshotReader{ctx: ctx, reader: m.f}, m.size); e != nil {
+			return fmt.Errorf("could not copy an On Air media file (%d bytes): %w", m.size, e)
 		}
 		if hex.EncodeToString(h.Sum(nil)) != m.digest {
-			return errors.New("an On Air media file is damaged")
+			return fmt.Errorf("an On Air media file (%d bytes) is damaged", m.size)
 		}
 	}
 	return nil
@@ -918,7 +1137,15 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 		return e
 	}
 	defer os.RemoveAll(stage)
-	gz, e := gzip.NewReader(r)
+	input := r
+	report, _ := ctx.Value(checkProgressKey{}).(func(int64, int64))
+	if f, ok := r.(*os.File); ok && report != nil {
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			report(0, info.Size())
+			input = &progressReader{Reader: r, total: info.Size(), report: report}
+		}
+	}
+	gz, e := gzip.NewReader(input)
 	if e != nil {
 		return e
 	}
@@ -926,6 +1153,7 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 	tr := tar.NewReader(gz)
 	seen := map[string]bool{}
 	var m Manifest
+	digests := map[string]string{}
 	packCount := 0
 	media := map[string]bool{}
 	for {
@@ -961,7 +1189,7 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 			continue
 		}
 		if d, ok := strings.CutPrefix(h.Name, onairEntryPrefix); ok {
-			if h.Typeflag != tar.TypeReg || !validDigest(d) || media[d] || h.Size < 0 || h.Size > maxBundleFile {
+			if h.Typeflag != tar.TypeReg || !validDigest(d) || media[d] || h.Size < 0 {
 				return errors.New("invalid or unsafe bundle entry")
 			}
 			media[d] = true
@@ -970,9 +1198,22 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 			}
 			continue
 		}
+		if h.Name == logicalPart {
+			if !m.LogicalParts || m.Dialect != string(store.Postgres) || seen[LogicalDumpFile] {
+				return errors.New("unexpected database part in backup")
+			}
+			if e := extractLogicalBundle(ctx, tr, h, filepath.Join(stage, LogicalDumpFile), &space); e != nil {
+				return e
+			}
+			seen[LogicalDumpFile] = true
+			continue
+		}
 		isDB := h.Name == "ether.db" || h.Name == LogicalDumpFile
-		if h.Typeflag != tar.TypeReg || (h.Name != "manifest.json" && h.Name != "config.json" && !isDB && h.Name != config.CredentialKeyFile) || seen[h.Name] || h.Size < 0 || h.Size > maxBundleFile {
+		if h.Typeflag != tar.TypeReg || (h.Name != "manifest.json" && h.Name != "config.json" && !isDB && h.Name != config.CredentialKeyFile) || seen[h.Name] || h.Size < 0 {
 			return errors.New("invalid or unsafe bundle entry")
+		}
+		if m.LogicalParts && isDB {
+			return errors.New("unexpected database file in backup")
 		}
 		if !isDB && h.Size > maxBundleMetadata {
 			return errors.New("bundle metadata too large")
@@ -989,7 +1230,9 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 		if h.Name == "manifest.json" {
 			e = decodeManifest(h, io.TeeReader(tr, dst), &m)
 		} else {
-			_, e = io.CopyN(dst, tr, h.Size)
+			hash := sha256.New()
+			_, e = io.CopyN(io.MultiWriter(dst, hash), tr, h.Size)
+			digests[h.Name] = hex.EncodeToString(hash.Sum(nil))
 		}
 		ce := f.Close()
 		if e != nil {
@@ -1006,6 +1249,9 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 	if len(tail) > 1<<20 || strings.Trim(string(tail), "\x00") != "" {
 		return errors.New("unexpected trailing bundle content")
 	}
+	if report != nil {
+		report(0, 0)
+	}
 	if len(seen) != 3 && len(seen) != 4 {
 		return errors.New("incomplete backup bundle")
 	}
@@ -1016,7 +1262,14 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 	if m.Version == 2 {
 		names = append(names, config.CredentialKeyFile)
 	}
-	if (m.Version != 1 && m.Version != 2) || len(m.SHA256) != len(names) || len(seen) != len(names)+1 {
+	hashCount := len(names)
+	if m.LogicalParts {
+		if m.Dialect != string(store.Postgres) || !seen[LogicalDumpFile] {
+			return errors.New("incomplete database backup")
+		}
+		hashCount--
+	}
+	if (m.Version != 1 && m.Version != 2) || len(m.SHA256) != hashCount || len(seen) != len(names)+1 {
 		return errors.New("unsupported backup manifest")
 	}
 	if packCount != m.VaultPackCount {
@@ -1031,11 +1284,10 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 		}
 	}
 	for _, name := range names {
-		sum, e := hashFile(filepath.Join(stage, name))
-		if e != nil {
-			return e
+		if m.LogicalParts && name == LogicalDumpFile {
+			continue // checked against the trailer during extraction
 		}
-		if sum != m.SHA256[name] {
+		if sum, ok := digests[name]; !ok || sum != m.SHA256[name] {
 			return fmt.Errorf("checksum mismatch for %s", name)
 		}
 	}
@@ -1160,6 +1412,24 @@ func (s *Service) RunScheduled(ctx context.Context, now time.Time, attempts *Sch
 	return attempts.retry.next, err
 }
 
+var ErrScheduledDeferred = errors.New("scheduled backup deferred until the SQLite upgrade finishes")
+
+// ScheduledDeferred keeps a routine copy behind a progressing upgrade. A
+// stalled upgrade can take a due backup in its normal window. An upgrade
+// turn that retries then waits for the backup's read to end.
+func (s *Service) ScheduledDeferred(ctx context.Context) bool {
+	return scheduledUpgradeDeferred(store.OnlineUpgrade(ctx, s.db))
+}
+
+func scheduledUpgradeDeferred(u store.OnlineUpgradeStatus) bool {
+	if u.Snapshot || u.WaitingRead != "" {
+		return true
+	}
+	blocked := len(u.Failed) > 0 || u.QueueIdle || u.WALHeld
+	allowStalled := u.Stalled >= 24*time.Hour || (u.Stalled > 0 && blocked)
+	return u.Pending() && !allowStalled
+}
+
 // retryState spaces out attempts after scheduled backups fail.
 type retryState struct {
 	failures int
@@ -1181,6 +1451,9 @@ func (s *Service) tryScheduled(ctx context.Context, now time.Time) (Snapshot, st
 	if v.IntervalHours <= 0 || !schedule.Due(now, time.Unix(v.LastRun, 0), interval) {
 		return Snapshot{}, "", false, 0, nil
 	}
+	if s.ScheduledDeferred(ctx) {
+		return Snapshot{}, "", false, 0, ErrScheduledDeferred
+	}
 	snap, dest, encrypted, err := s.createDetailedLocked(ctx, !v.SkipOnAirMedia, v)
 	return snap, dest, encrypted, interval, err
 }
@@ -1193,7 +1466,7 @@ func (s *Service) runScheduled(ctx context.Context, now time.Time, r *retryState
 	started := time.Now()
 	snap, dest, encrypted, limit, e := s.tryScheduled(ctx, now)
 	if limit == 0 {
-		return false, nil
+		return false, e
 	}
 	if ctx.Err() != nil {
 		return true, ctx.Err()
@@ -1229,7 +1502,7 @@ func (s *Service) runScheduled(ctx context.Context, now time.Time, r *retryState
 
 // FilesystemWarning detects the mount containing dataDir on Linux and macOS.
 func FilesystemWarning(ctx context.Context, dataDir string) string {
-	out, e := exec.CommandContext(ctx, "mount").Output()
+	out, e := encguard.Guard(exec.CommandContext(ctx, "mount")).Output()
 	if e != nil {
 		return ""
 	}
@@ -1285,7 +1558,14 @@ func ImportPending(ctx context.Context, db *sql.DB, dataDir string) (bool, error
 		_, e = f.Seek(0, io.SeekStart)
 	}
 	if e == nil {
-		e = store.ImportLogicalOnce(store.WithBackupRestore(ctx), db, f, digest)
+		var input io.Reader = f
+		if info, err := f.Stat(); err == nil && info.Size() > 0 && int64(int(info.Size())) == info.Size() {
+			store.WorkProgress(ctx, "restore_read", 0, int(info.Size()))
+			input = &progressReader{Reader: f, total: info.Size(), report: func(done, total int64) {
+				store.WorkProgress(ctx, "restore_read", int(done), int(total))
+			}}
+		}
+		e = store.ImportLogicalOnce(store.WithBackupRestore(ctx), db, input, digest)
 	}
 	f.Close()
 	if e != nil {

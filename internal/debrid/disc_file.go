@@ -10,8 +10,48 @@ import (
 )
 
 func chooseReleaseFile(files []File, rel core.Release) (File, error) {
+	return chooseReleaseFileWith(files, rel, ChooseFile)
+}
+
+// CachedReleaseFile applies the playback selector to a known torrent inventory.
+// A pack's episode must be identified without the single unnumbered video fallback.
+func CachedReleaseFile(rel core.Release) (File, bool) {
+	files := make([]File, len(rel.TorrentFiles))
+	for i, file := range rel.TorrentFiles {
+		if file.Index != i {
+			return File{}, false
+		}
+		files[i] = File{Path: file.Path, Size: file.Size}
+	}
+	chosen, err := chooseReleaseFile(files, rel)
+	if err != nil {
+		return File{}, false
+	}
+	if rel.Target != nil && rel.Target.Episode > 0 && (rel.Info.FullSeason || len(files) > 1) {
+		strict, err := chooseKeepReleaseFile(files, rel)
+		if err != nil || strict.Path != chosen.Path || strict.Size != chosen.Size {
+			return File{}, false
+		}
+	}
+	for _, file := range rel.TorrentFiles {
+		if file.Path == chosen.Path {
+			return chosen, !file.SizeApproximate && chosen.Size > 0
+		}
+	}
+	return File{}, false
+}
+
+// chooseKeepReleaseFile is chooseReleaseFile for a Keep add: the same
+// rules, with Keep's file chooser, which never takes the unnumbered
+// single-video fallback for an episode (Keep's matching refuses that file
+// later, so adding and selecting it would be wasted).
+func chooseKeepReleaseFile(files []File, rel core.Release) (File, error) {
+	return chooseReleaseFileWith(files, rel, ChooseKeepFile)
+}
+
+func chooseReleaseFileWith(files []File, rel core.Release, choose func([]File, *core.ReleaseTarget) (File, error)) (File, error) {
 	if rel.HasFileOrEpisodeScope() || releaseparse.DiscBackupFormat(rel.Name) == "" {
-		return ChooseFile(files, rel.Target)
+		return choose(files, rel.Target)
 	}
 
 	var images []File
@@ -39,5 +79,5 @@ func chooseReleaseFile(files []File, rel core.Release) (File, error) {
 		// A numbered clip cannot stand in for the disc's authored playlist.
 		return File{}, fmt.Errorf("debrid: disc folder needs its authored playlist; this provider path opens one file: %w", core.ErrWrongContent)
 	}
-	return ChooseFile(files, rel.Target)
+	return choose(files, rel.Target)
 }

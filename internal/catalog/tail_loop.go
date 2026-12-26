@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -20,15 +20,13 @@ import (
 // same public export, in its own data directory, so no node depends on
 // another's cache.
 //
-//   - Start: remove temporary files, map the newest file that verifies
-//     (deleting any that do not), delete older versions. Search works
-//     before this finishes: the library index and TMDB's live search answer.
+//   - After ready: remove temporary files, open the newest valid index,
+//     and retire older versions.
 //   - Every hour: when the export has a newer day than the index, build a
 //     new version from it, write it under a new name, map it and make it
 //     current. The previous version is unmapped and deleted when its last
 //     reader is done; a deletion that fails (a virus scanner holding the
 //     file on Windows) is retried later and never fails the swap.
-//   - Monthly: the names walk, then a rebuild.
 //
 // A failed build (no export, disk full, mapping refused) keeps the current
 // version, records LastError and retries next hour.
@@ -40,47 +38,77 @@ func WithTailIndex(dir string, free func(string) (int64, error)) Option {
 	return func(c *Catalog) {
 		c.tail.dir = dir
 		c.tail.free = free
+		if dir != "" {
+			c.tail.loaded = make(chan struct{})
+		}
 	}
+}
+
+// startTailLoad admits a single background load for all search callers.
+func (c *Catalog) startTailLoad() <-chan struct{} {
+	if c.tail.loaded == nil {
+		return nil
+	}
+	c.tail.loadOnce.Do(func() {
+		if !c.beginBackground() {
+			close(c.tail.loaded)
+			return
+		}
+		go func() {
+			defer c.background.Done()
+			defer close(c.tail.loaded)
+			start := time.Now()
+			c.log.Info("loading saved long-tail search index")
+			c.loadNewestTail()
+			c.log.Info("loaded saved long-tail search index", "duration", time.Since(start))
+		}()
+	})
+	return c.tail.loaded
 }
 
 // RunTail keeps this node's tail index current until ctx ends. Run it on
 // every node that serves search; nodes that never search (source roles)
 // do not, and report the index as disabled.
 func (c *Catalog) RunTail(ctx context.Context) {
-	ctx = tmdb.Background(ctx) // the names walk and lean fetches yield to viewers
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx)) // the export job yields to viewers
 	if c.tail.dir == "" || c.exports == nil {
 		return
 	}
 	c.tail.enabled.Store(true)
+	if loaded := c.startTailLoad(); loaded != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-loaded:
+		}
+	}
 	if err := os.MkdirAll(c.tail.dir, 0o755); err != nil {
 		c.setTailError(err)
 		return
 	}
-	c.tail.loadOnce.Do(c.loadNewestTail)
+	select {
+	case <-store.UpgradeSnapshotGone(ctx, c.db):
+	case <-ctx.Done():
+	}
 	for ctx.Err() == nil {
 		built := c.tmdbDemand()
+		configured := c.TMDBConfigured()
 		if err := c.refreshTail(ctx); err != nil && ctx.Err() == nil {
 			c.log.Warn("catalog: long-tail index", "err", err)
 		}
 		c.reapTailFiles()
 		interval := time.Hour
-		if !c.TMDBConfigured() {
+		if !configured {
 			interval = time.Minute
 		}
-		// A library added for a type that had none ends the wait: the
-		// index catches up now, not at the next hour.
+		// Recheck within a minute when the key or library demand changes.
 		due := schedule.New(c.now(), interval)
-		for due.Remaining(c.now()) > 0 && c.tmdbDemand() == built {
+		for due.Remaining(c.now()) > 0 && c.tmdbDemand() == built && c.TMDBConfigured() == configured {
 			if !schedule.Wait(ctx, c.now, min(due.Remaining(c.now()), time.Minute)) {
 				return
 			}
 		}
 	}
-}
-
-// Name, date and poster enrichment uses authenticated TMDB requests.
-func (c *Catalog) canEnrichTail() bool {
-	return c.TMDBConfigured()
 }
 
 func (c *Catalog) setTailError(err error) {
@@ -104,7 +132,7 @@ func (c *Catalog) loadNewestTail() {
 	}
 	files := tailFiles(dir)
 	for i, path := range files {
-		t, unmap, err := openTailFile(path)
+		t, unmap, err := openTailFileWithChecksum(path, pacedTailChecksum)
 		if err != nil {
 			c.log.Warn("catalog: long-tail index file rejected", "file", filepath.Base(path), "err", err)
 			// A transient mapping/access failure does not make a valid index
@@ -158,8 +186,7 @@ func (c *Catalog) reapTailFiles() {
 	}
 }
 
-// refreshTail builds a new version when the export (or the names file)
-// is newer than the current index, and runs the monthly names walk.
+// refreshTail builds a new version when the export or library types change.
 func (c *Catalog) refreshTail(ctx context.Context) error {
 	demand := c.tmdbDemand()
 	if !c.TMDBConfigured() || !demand.any() {
@@ -182,29 +209,7 @@ func (c *Catalog) refreshTail(ctx context.Context) error {
 			return err
 		}
 	}
-	if !c.canEnrichTail() {
-		return nil
-	}
-	var due TMDBDemand
-	for _, tv := range []bool{false, true} {
-		if !demand.of(tv) {
-			continue
-		}
-		walked, _ := time.Parse(time.RFC3339, c.namesWalkedMeta(ctx, tv))
-		if c.now().Sub(walked) >= tailNamesEvery {
-			if tv {
-				due.Shows = true
-			} else {
-				due.Movies = true
-			}
-		}
-	}
-	if due.any() {
-		if err := c.namesWalk(ctx, c.tail.dir, due); err != nil {
-			return fmt.Errorf("names walk: %w", err)
-		}
-		return c.buildTail(ctx)
-	}
+
 	return nil
 }
 
@@ -237,17 +242,9 @@ func (c *Catalog) tailTypes(ctx context.Context) string {
 	return "movie,show"
 }
 
-// namesWalkedKey is the meta key of one type's last names walk.
-func namesWalkedKey(tv bool) string { return "tail_names_walked_" + demandKey(tv) }
-
-// namesWalkedMeta is when one type's names were last walked. A type with
-// no walk of its own inherits the single shared stamp older versions kept.
-func (c *Catalog) namesWalkedMeta(ctx context.Context, tv bool) string {
-	if v := c.getMeta(ctx, namesWalkedKey(tv)); v != "" {
-		return v
-	}
-	return c.getMeta(ctx, "tail_names_walked")
-}
+// tailNamesBuiltKey keeps the existing per-type completion stamp, now
+// advanced when the export names and stored metadata are installed.
+func tailNamesBuiltKey(tv bool) string { return "tail_names_walked_" + demandKey(tv) }
 
 // tailExportDay is the day of the newest export available for a type with
 // a library.
@@ -293,7 +290,6 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 	}
 	cfg := c.config()
 	b := &tailBuilder{}
-	var missing []core.RatingKey
 	demand := c.tmdbDemand()
 	for _, tv := range []bool{false, true} {
 		if !demand.of(tv) {
@@ -315,15 +311,9 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 			}
 		}
 	}
-	if names.len() > 0 {
-		for _, r := range b.rows {
-			if _, ok := names.lookup(core.RatingKey(r.key)); !ok {
-				missing = append(missing, core.RatingKey(r.key))
-			}
-		}
-		if names, err = c.fillNewNames(ctx, dir, names, missing); err != nil {
-			c.log.Warn("catalog: tail names", "err", err)
-		}
+	names, err = c.overlayStoredTailNames(ctx, names, demand)
+	if err != nil {
+		return err
 	}
 	day := b.day
 	seq := 1
@@ -355,11 +345,18 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 		return fmt.Errorf("map long-tail index: %w", err)
 	}
 	c.installTail(c.tailHandle(mapped, unmap, path))
+	builtAt := c.now()
 	c.tail.mu.Lock()
-	c.tail.builtAt, c.tail.lastErr, c.tail.path = c.now(), "", path
+	c.tail.builtAt, c.tail.lastErr, c.tail.path = builtAt, "", path
 	c.tail.mu.Unlock()
-	if err := c.setMeta(ctx, tailTypesKey, demandTypes(demand)+"@"+filepath.Base(path)); err != nil {
-		c.log.Warn("catalog: record long-tail index types", "err", err)
+	meta := []any{tailTypesKey, demandTypes(demand) + "@" + filepath.Base(path)}
+	for _, tv := range []bool{false, true} {
+		if demand.of(tv) {
+			meta = append(meta, tailNamesBuiltKey(tv), builtAt.UTC().Format(time.RFC3339))
+		}
+	}
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES `+valueRows(len(meta)/2, 2)+` ON CONFLICT(k) DO UPDATE SET v=excluded.v`, meta...); err != nil {
+		c.log.Warn("catalog: record long-tail index build", "err", err)
 	}
 	c.log.Info("catalog: long-tail index built", "day", mapped.day.Format("2006-01-02"), "titles", mapped.len(),
 		"bytes", mapped.bytes(), "names", names.len(), "took", time.Since(started).Round(time.Millisecond))

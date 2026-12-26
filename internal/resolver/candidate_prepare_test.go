@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -75,78 +76,82 @@ func TestBackgroundNextEpisodeLeavesForegroundSourcesAndAvailabilityAlone(t *tes
 }
 
 func TestUsenetHedgeOverlapsDiscoveryAndIsNotFetchedTwice(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	idx := &overlappingIndexer{fakeIndexer: fakeIndexer{releases: overlapReleases()}, fetches: map[string]int{}, torrentMissing: true}
-	idx.prepare = func(ctx context.Context) {
-		select {
-		case <-started:
-			close(release)
-		case <-ctx.Done():
-		}
-	}
-	health := overlapHealth{func(ctx context.Context, nzb []byte) (bool, error) {
-		if strings.Contains(string(nzb), "usenet") {
-			close(started)
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		idx := &overlappingIndexer{fakeIndexer: fakeIndexer{releases: overlapReleases()}, fetches: map[string]int{}, torrentMissing: true}
+		idx.prepare = func(ctx context.Context) {
 			select {
-			case <-release:
-				return true, nil
+			case <-started:
+				close(release)
 			case <-ctx.Done():
-				return false, ctx.Err()
 			}
 		}
-		return true, nil
-	}}
-	cfg := testCfg()
-	cfg.Resolver.SourcePreference = PreferDebrid
-	s := New(idx, health, nil, cfg, Options{})
-	defer s.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	got, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
-	if err != nil || got.Release.ID != "usenet" {
-		t.Fatalf("discovery and health serialized: %+v %v", got, err)
-	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	if idx.fetches["usenet"] != 1 || idx.fetches["torrent"] != 1 {
-		t.Fatalf("prepared validation was repeated: %v", idx.fetches)
-	}
+		health := overlapHealth{func(ctx context.Context, nzb []byte) (bool, error) {
+			if strings.Contains(string(nzb), "usenet") {
+				close(started)
+				select {
+				case <-release:
+					return true, nil
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			}
+			return true, nil
+		}}
+		cfg := testCfg()
+		cfg.Resolver.SourcePreference = PreferDebrid
+		s := New(idx, health, nil, cfg, Options{})
+		defer s.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		got, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+		if err != nil || got.Release.ID != "usenet" {
+			t.Fatalf("discovery and health serialized: %+v %v", got, err)
+		}
+		idx.mu.Lock()
+		defer idx.mu.Unlock()
+		if idx.fetches["usenet"] != 1 || idx.fetches["torrent"] != 1 {
+			t.Fatalf("prepared validation was repeated: %v", idx.fetches)
+		}
+	})
 }
 
 func TestUnusedDiscoveryHedgeIsCancelledAndJoinedBeforeResolveReturns(t *testing.T) {
-	started, cancelled := make(chan struct{}), make(chan struct{})
-	idx := &overlappingIndexer{fakeIndexer: fakeIndexer{releases: overlapReleases()}, fetches: map[string]int{}}
-	idx.prepare = func(ctx context.Context) {
+	synctest.Test(t, func(t *testing.T) {
+		started, cancelled := make(chan struct{}), make(chan struct{})
+		idx := &overlappingIndexer{fakeIndexer: fakeIndexer{releases: overlapReleases()}, fetches: map[string]int{}}
+		idx.prepare = func(ctx context.Context) {
+			select {
+			case <-started:
+			case <-ctx.Done():
+			}
+		}
+		health := overlapHealth{func(ctx context.Context, nzb []byte) (bool, error) {
+			if strings.Contains(string(nzb), "usenet") {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				return false, ctx.Err()
+			}
+			return true, nil
+		}}
+		cfg := testCfg()
+		cfg.Resolver.SourcePreference = PreferDebrid
+		s := New(idx, health, nil, cfg, Options{})
+		defer s.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		got, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+		if err != nil || got.Release.ID != "torrent" {
+			t.Fatalf("preferred source changed: %+v %v", got, err)
+		}
 		select {
-		case <-started:
-		case <-ctx.Done():
+		case <-cancelled:
+		default:
+			t.Fatal("unused source check leaked beyond Resolve")
 		}
-	}
-	health := overlapHealth{func(ctx context.Context, nzb []byte) (bool, error) {
-		if strings.Contains(string(nzb), "usenet") {
-			close(started)
-			<-ctx.Done()
-			close(cancelled)
-			return false, ctx.Err()
-		}
-		return true, nil
-	}}
-	cfg := testCfg()
-	cfg.Resolver.SourcePreference = PreferDebrid
-	s := New(idx, health, nil, cfg, Options{})
-	defer s.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	got, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
-	if err != nil || got.Release.ID != "torrent" {
-		t.Fatalf("preferred source changed: %+v %v", got, err)
-	}
-	select {
-	case <-cancelled:
-	default:
-		t.Fatal("unused source check leaked beyond Resolve")
-	}
+	})
 }
 
 func TestDiscoveryDoesNotDelayLeaderForIneligibleTorrentTiers(t *testing.T) {

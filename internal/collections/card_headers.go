@@ -3,12 +3,14 @@ package collections
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -61,7 +63,50 @@ func (s *Service) CollectionReadHeaders(ctx context.Context, user *core.User, ke
 	return s.collectionCardHeaders(ctx, user, keys, true, count)
 }
 
+// collectionCardHeaders proves each card once per read request. A Home
+// authorizes its rows before the layout, after it and again for artwork, and
+// every proof reads the catalogue, so a page of collections asked for the same
+// cards several times over.
 func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, keys []core.RatingKey, extended, exactCount bool) (map[core.RatingKey]*core.Collection, error) {
+	if user == nil || !reqmemo.Active(ctx) {
+		return s.readCollectionCardHeaders(ctx, user, keys, extended, exactCount)
+	}
+	prefix := fmt.Sprintf("collections:card:%p:%d:%t:%t:%t:", s, user.ID, user.IsOwner, extended, exactCount)
+	out := make(map[core.RatingKey]*core.Collection, len(keys))
+	// Callers may adjust a card they were given, so each gets its own copy.
+	add := func(key core.RatingKey, card *core.Collection) {
+		if card != nil {
+			own := *card
+			out[key] = &own
+		}
+	}
+	missing := make([]core.RatingKey, 0, len(keys))
+	for _, key := range keys {
+		if card, ok := reqmemo.Lookup[*core.Collection](ctx, prefix+key.String()); ok {
+			add(key, card)
+		} else {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	read, err := s.readCollectionCardHeaders(ctx, user, missing, extended, exactCount)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range missing {
+		// A hidden or empty card is remembered as nil.
+		card, err := reqmemo.Do(ctx, prefix+key.String(), func() (*core.Collection, error) { return read[key], nil })
+		if err != nil {
+			return nil, err
+		}
+		add(key, card)
+	}
+	return out, nil
+}
+
+func (s *Service) readCollectionCardHeaders(ctx context.Context, user *core.User, keys []core.RatingKey, extended, exactCount bool) (map[core.RatingKey]*core.Collection, error) {
 	out := make(map[core.RatingKey]*core.Collection, len(keys))
 	byBase := make(map[core.RatingKey][]core.RatingKey, len(keys))
 	probe, ok := s.cat.(cardSampleSource)
@@ -69,6 +114,19 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 		return out, nil
 	}
 	ctx = core.WithCatalogViewer(ctx, user)
+	if slices.ContainsFunc(keys, core.RatingKey.IsHomeNetwork) {
+		networks := s.homeNetworks()
+		proofs, err := s.networkPresence(ctx, user, networks)
+		if err != nil {
+			return nil, err
+		}
+		for _, network := range networks {
+			if slices.Contains(keys, network.card.Key) && network.visibleKey(proofs) != 0 {
+				applyNetworkArtwork(&network.card, s.NetworkCardArtwork(ctx, network.card.Title, false))
+				out[network.card.Key] = &network.card
+			}
+		}
+	}
 	ids := make([]int64, 0, len(keys))
 	for _, key := range keys {
 		base, section := s.collectionSection(ctx, key)
@@ -76,6 +134,9 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 			ids = append(ids, base.TMDB())
 			byBase[base] = append(byBase[base], key)
 		}
+	}
+	if len(ids) == 0 {
+		return out, nil
 	}
 	rows, err := s.rowsByIDs(ctx, ids)
 	if err != nil {
@@ -108,7 +169,7 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 			}
 			served, ms, err := s.serveWithMembers(ctx, row, user, false)
 			if err != nil {
-				continue
+				return nil, err
 			}
 			served = served[:min(len(served), collectionReadLimit(row.spec))]
 			for _, key := range byBase[row.key()] {
@@ -242,6 +303,9 @@ func (s *Service) CollectionReadPage(ctx context.Context, user *core.User, key c
 }
 
 func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key core.RatingKey, after int64, offset, limit int, extended bool, layout *core.Collection) ([]core.CollectionCardMember, string, error) {
+	if key.IsHomeNetwork() {
+		return s.networkCardPage(ctx, user, key, after, offset, limit, layout)
+	}
 	source, ok := s.cat.(cardMemberSource)
 	base, section := s.collectionSection(ctx, key)
 	if !ok || s.cardFilter == nil || user == nil || base.Kind() != core.KindSmart || (!extended && section != "") || key.IsEphemeral() {

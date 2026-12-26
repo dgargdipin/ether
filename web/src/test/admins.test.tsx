@@ -1,4 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { openSection } from "./harness";
+import { DomainPage } from "../components/layout";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "../lib/api";
@@ -64,7 +66,22 @@ describe("Admins page", () => {
     render(
       <MemoryRouter initialEntries={["/viewers/admins"]}>
         <Routes>
-          <Route path="/viewers/admins/:tab?" element={<Admins />} />
+          <Route
+            path="/viewers/admins/:tab?"
+            element={
+              <DomainPage
+                title="Viewers"
+                base="/viewers"
+                active="admins"
+                tabs={[
+                  { key: "people", label: "People" },
+                  { key: "admins", label: "Administrators" },
+                ]}
+              >
+                <Admins />
+              </DomainPage>
+            }
+          />
         </Routes>
       </MemoryRouter>,
     );
@@ -81,11 +98,7 @@ describe("Admins page", () => {
     fireEvent.click(memberDrawer.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    fireEvent.click(
-      within(screen.getByRole("tablist", { name: "Administrators sections" })).getByRole("tab", {
-        name: "Roles",
-      }),
-    );
+    await openSection("Roles", "Administrators sections");
     expect(await screen.findByRole("region", { name: "Roles" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Members" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Add administrator" })).toBeNull();

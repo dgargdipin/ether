@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livestat"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -175,7 +176,7 @@ func RunTailBench(ctx context.Context, rows []TailRow, dir, pgURL string) ([]Tai
 			return out, fmt.Errorf("%s: %w", v.name, err)
 		}
 		tv.Load = time.Since(start)
-		if st, err := os.Stat(path + "-wal"); err == nil {
+		if st, err := livestat.Stat(path + "-wal"); err == nil {
 			tv.LoadWAL = st.Size()
 		}
 		if _, err := db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {

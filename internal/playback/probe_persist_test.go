@@ -18,12 +18,7 @@ import (
 // warm state but the first manager's persisted resume records.
 func restartHarnesses(t *testing.T, rels func() []*fakeRelease, augment func(*atomic.Int64) func(context.Context, *core.Title, *core.User, *core.Resolution, core.MediaSource, *core.MediaInfo)) (h1, h2 *harness, db *sql.DB, augments *atomic.Int64) {
 	t.Helper()
-	ctx := context.Background()
-	db, err := store.OpenMemory(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db = playbackFixtureDB(t, false)
 	dir := t.TempDir()
 	augments = &atomic.Int64{}
 	shared := func(h *harness, o *Options) {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -111,7 +112,8 @@ func newStatsRefresher(ctx context.Context, db *sql.DB, log *slog.Logger, now fu
 	if leader == nil {
 		leader = func() bool { return true }
 	}
-	baseCtx, cancel := context.WithCancel(context.Background())
+	// Library writes schedule the refresh; it runs on its own timer.
+	baseCtx, cancel := context.WithCancel(perftrace.WithOrigin(context.Background(), "plugin planner statistics"))
 	r := &statsRefresher{
 		db:           db,
 		log:          log,

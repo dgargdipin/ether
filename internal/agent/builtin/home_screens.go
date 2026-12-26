@@ -40,6 +40,7 @@ type ViewerSummary struct {
 // behind a narrow interface for Ask Ether.
 type ViewerService interface {
 	ListViewers(ctx context.Context) ([]ViewerSummary, error)
+	ViewerIdentities(ctx context.Context) ([]core.User, error)
 	GetViewer(ctx context.Context, id int64) (*core.User, *ViewerSummary, error)
 	Taste(ctx context.Context, user *core.User) (*core.TasteProfile, error)
 	SetTasteOverrides(ctx context.Context, user *core.User, overrides []core.TasteOverride) (*core.TasteProfile, error)
@@ -87,6 +88,7 @@ func homeScreenTools(d Deps) []tools.Tool {
 		viewerCatalogRulesSetTool(d),
 		viewerTasteSetTool(d),
 		viewerLanguagesSetTool(d),
+		viewerDefaultVelaSkinSetTool(d),
 		curationUndoTool(d),
 	}
 }
@@ -137,7 +139,7 @@ func viewersListTool(d Deps) tools.Tool {
 func viewerProfileTool(d Deps) tools.Tool {
 	return tool(tools.Tool{
 		Name: "viewer_profile", Title: "Viewer profile", ReadOnly: true,
-		Description: "Inspect one viewer's profile, content-rating ceiling, allowed libraries, learned taste profile (top genres, keywords, people, decades, languages, overrides), and per-viewer catalog visibility rules.",
+		Description: "Inspect one viewer's profile, default Vela skin, content-rating ceiling, allowed libraries, learned taste profile (top genres, keywords, people, decades, languages, overrides), and per-viewer catalog visibility rules.",
 		InputSchema: schema(map[string]any{
 			"viewerId": pInt("Viewer ID from viewers_list", 1, 1<<50),
 			"offset":   pInt("Start after this number of global catalogue rules", 0, 1<<30),
@@ -160,9 +162,10 @@ func viewerProfileTool(d Deps) tools.Tool {
 				return tools.Result{}, err
 			}
 			data := map[string]any{
-				"viewer":           viewerSummaryMap(*sum),
-				"maxContentRating": user.MaxContentRating,
-				"allowedLibraries": user.AllowedLibraries,
+				"viewer":            viewerSummaryMap(*sum),
+				"maxContentRating":  user.MaxContentRating,
+				"defaultVelaSkinId": user.DefaultVelaSkinID,
+				"allowedLibraries":  user.AllowedLibraries,
 			}
 			if taste, err := d.Viewers.Taste(ctx, user); err == nil && taste != nil {
 				data["taste"] = compactTaste(taste)
@@ -250,7 +253,10 @@ func pageGetTool(d Deps) tools.Tool {
 			if err != nil {
 				return tools.Result{}, err
 			}
-			viewerNames := viewerNameMap(ctx, d.Viewers)
+			var viewerNames map[int64]string
+			if len(doc.Page.Variants) > 0 {
+				viewerNames = viewerNameMap(ctx, d.Viewers)
+			}
 			variants := make([]map[string]any, 0, len(doc.Page.Variants))
 			for _, v := range doc.Page.Variants {
 				if viewerID > 0 && v.Viewer != viewerID {
@@ -466,8 +472,9 @@ func pagePreviewTool(d Deps) tools.Tool {
 			if err != nil {
 				return tools.Result{}, mapPageErr(err)
 			}
-			rowsOut := make([]map[string]any, 0, len(preview.Rows))
-			for _, r := range curationSlice(preview.Rows, offset, limit) {
+			previewRows := curationSlice(preview.Rows, offset, limit)
+			rowsOut := make([]map[string]any, 0, len(previewRows))
+			for _, r := range previewRows {
 				titles := make([]any, 0, min(itemLimit, len(r.Items)))
 				for _, t := range r.Items[:min(itemLimit, len(r.Items))] {
 					titles = append(titles, titleSummary(t))
@@ -859,9 +866,9 @@ func viewerCatalogRulesSetTool(d Deps) tools.Tool {
 				return tools.Result{}, err
 			}
 			if validator, ok := d.Viewers.(interface {
-				ValidateViewerRules(catalog.ViewerRules) error
+				ValidateViewerRules(context.Context, catalog.ViewerRules) error
 			}); ok {
-				err = validator.ValidateViewerRules(rules)
+				err = validator.ValidateViewerRules(ctx, rules)
 			} else if rules.Mode == "custom" {
 				_, err = libraryfilter.CompilePolicy(rules.Exclusions, rules.VisibilityDefault)
 			}
@@ -1500,6 +1507,9 @@ func prepareNewCollections(ctx context.Context, d Deps, raw any) ([]preparedColl
 	if len(arr) > 10 {
 		return nil, nil, tools.Userf("at most 10 newCollections per request")
 	}
+	if len(arr) != 0 && d.Collections == nil {
+		return nil, nil, core.ErrNotAvailable
+	}
 	out := make([]preparedCollection, 0, len(arr))
 	replay := make([]map[string]any, 0, len(arr))
 	seen := map[string]bool{}
@@ -1523,7 +1533,11 @@ func prepareNewCollections(ctx context.Context, d Deps, raw any) ([]preparedColl
 
 		var spec *core.CollectionSpec
 		var notes []string
-		if storedSpec, has := m["spec"]; has && storedSpec != nil {
+		if tools.IsApprovalReplay(ctx) {
+			storedSpec := m["spec"]
+			if storedSpec == nil {
+				return nil, nil, tools.Userf("The change could not be rebuilt. Ask again to create a fresh proposal.")
+			}
 			b, err := json.Marshal(storedSpec)
 			if err != nil {
 				return nil, nil, err
@@ -1543,13 +1557,12 @@ func prepareNewCollections(ctx context.Context, d Deps, raw any) ([]preparedColl
 					return nil, nil, tools.Userf("newCollections[%d]: %v", i, err)
 				}
 			} else {
-				var note string
-				spec, note, err = d.Collections.Generate(ctx, draftText, mediaType)
+				if d.DescribePageCollection == nil {
+					return nil, nil, core.ErrNotAvailable
+				}
+				spec, err = d.DescribePageCollection(ctx, draftText, mediaType)
 				if err != nil {
 					return nil, nil, err
-				}
-				if note != "" {
-					notes = append(notes, note)
 				}
 			}
 			if spec == nil {
@@ -1991,7 +2004,7 @@ func viewerNameMap(ctx context.Context, svc ViewerService) map[int64]string {
 	if svc == nil {
 		return out
 	}
-	list, err := svc.ListViewers(ctx)
+	list, err := svc.ViewerIdentities(ctx)
 	if err != nil {
 		return out
 	}

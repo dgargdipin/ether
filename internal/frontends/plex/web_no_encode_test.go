@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -12,6 +13,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 )
+
+var webUHDCandidateTitle = regexp.MustCompile(`<Media(?: [^>]*)? title="(2160p(?: · [^"]*)?)"`)
 
 func TestPlexWebAutoWithVideoEncodeDisabled(t *testing.T) {
 	for _, playable := range []bool{true, false} {
@@ -97,12 +100,23 @@ func TestPlexWebAutoWithVideoEncodeDisabled(t *testing.T) {
 			}
 			versions := f.get(t, path+"?includeMarkers=1&includeChapters=1&includeStreams=1", headers...)
 			body := versions.Body.String()
-			uhd := mediaBlock(body, "4K")
+			var uhd string
+			if title := webUHDCandidateTitle.FindStringSubmatch(body); title != nil {
+				uhd = mediaBlock(body, title[1])
+			}
 			if versions.Code != http.StatusOK || !strings.Contains(body, `videoResolution="1080"`) || uhd == "" {
 				t.Fatalf("Play Version should show both 1080p and 4K: %d %s", versions.Code, versions.Body.String())
 			}
-			if !strings.Contains(uhd, "<Part ") || strings.Contains(uhd, "videoResolution=") || strings.Contains(uhd, "bitrate=") {
-				t.Fatalf("empty 4K slot should keep its Part without claiming file facts: %s", uhd)
+			if strings.Contains(body, " · 0.0 GB · ") {
+				t.Fatalf("Play Version showed a rounded zero size: %s", body)
+			}
+			// The 4K row names the 4K file the title's release set holds
+			// (its rows come from release descriptors, not from what this
+			// browser can play). Web cannot play it without video encode,
+			// so it is a picker-only offer: its Part and source rate, no
+			// resolution, codec or container for Web's own choice to use.
+			if !strings.Contains(uhd, "<Part ") || strings.Contains(uhd, "videoResolution=") || strings.Contains(uhd, "videoCodec=") || strings.Contains(uhd, "container=") {
+				t.Fatalf("the 4K row should keep its Part without claiming file facts: %s", uhd)
 			}
 		})
 	}

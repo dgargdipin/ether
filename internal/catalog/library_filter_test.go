@@ -63,7 +63,7 @@ func TestLibraryFilterPreviewBrowseAndPolicyAgree(t *testing.T) {
 		}
 		hidden := 0
 		for i := range titles {
-			if f.Hidden(&titles[i]) {
+			if f.Hidden(context.Background(), &titles[i]) {
 				hidden++
 			}
 		}
@@ -98,7 +98,7 @@ func TestLibraryFilterPreviewBrowseAndPolicyAgree(t *testing.T) {
 			t.Fatalf("preview=%+v", preview)
 		}
 		for _, tt := range p.Items {
-			if !c.Visible(&tt) {
+			if !c.Visible(context.Background(), &tt) {
 				t.Fatal("hidden title served")
 			}
 		}
@@ -242,7 +242,7 @@ func TestContentRatingNotInAgreesAndExcludesMissing(t *testing.T) {
 		}
 		hidden := 0
 		for i := range titles {
-			got := f.Hidden(&titles[i])
+			got := f.Hidden(context.Background(), &titles[i])
 			if got {
 				hidden++
 			}
@@ -437,7 +437,7 @@ func TestExclusionSQLMatchesFilter(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.Hidden(title) {
+			if f.Hidden(context.Background(), title) {
 				goHidden = append(goHidden, strconv.FormatInt(int64(key), 10))
 			}
 		}
@@ -517,7 +517,7 @@ func TestSpecificTitlesRulePolicyAndSQLAgree(t *testing.T) {
 		core.ShowKey(202):  false,
 	}
 	for i := range titles {
-		got := f.Hidden(&titles[i])
+		got := f.Hidden(context.Background(), &titles[i])
 		if got != wantHidden[titles[i].Key] {
 			t.Fatalf("%s: f.Hidden=%v, want %v", titles[i].Title, got, wantHidden[titles[i].Key])
 		}

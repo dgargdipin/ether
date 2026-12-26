@@ -3,16 +3,17 @@
 // Payload: zstd-compressed binary records in append-only pack files under
 // <cacheDir>/vault (on the NAS when the cache is shared). Index: small rows
 // in the server database (store.Register("vault", n, ...)); no NZB XML or
-// segment lists in the database. Design:
-// thread-storage/thr_mja5k9vcku/nzb-vault-design.md (sections 1-10).
+// segment lists in the database.
 //
-// This file is the contract every 0.3.16 vault worker builds against.
-// Change it only additively and tell the coordinator thread (thr_mja5k9vcku).
+// This file is the contract the rest of the package builds against. Change it
+// only additively.
 package vault
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"strings"
@@ -26,13 +27,39 @@ import (
 // IndexerID marks releases served from the vault (core.Release.IndexerID).
 const IndexerID = "vault"
 
-// Key is a release's cross-indexer content identity: W116's
-// nzb.ContentID ("nzb:" + hex sha256 over the NZB's sorted, de-duplicated
-// segment message-ids), or TorrentKey for torrent records.
+// Key identifies a vault record. Indexer NZBs and torrents use content
+// identities, while plugin documents also include their source and release.
 type Key string
 
 // ContentKey is the release's content identity (nzb.ContentID).
 func ContentKey(doc *nzb.NZB) Key { return Key(doc.ContentID()) }
+
+const pluginNZBKeyPrefix = "plugin:"
+
+// PluginNZBKey scopes an NZB to its originating plugin and document identity.
+func PluginNZBKey(indexerID, documentID string, content Key) Key {
+	digest := sha256.Sum256([]byte(indexerID + "\x00" + documentID))
+	return Key(pluginNZBKeyPrefix + hex.EncodeToString(digest[:]) + ":" + string(content))
+}
+
+// nzbContentKey extracts the article identity from an indexer or plugin key.
+func nzbContentKey(key Key) Key {
+	content := string(key)
+	if scoped, ok := strings.CutPrefix(content, pluginNZBKeyPrefix); ok {
+		digest, tail, found := strings.Cut(scoped, ":")
+		if !found || len(digest) != sha256.Size*2 {
+			return ""
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			return ""
+		}
+		content = tail
+	}
+	if !strings.HasPrefix(content, nzb.ContentIDPrefix) {
+		return ""
+	}
+	return Key(content)
+}
 
 // TorrentKey is the key of a torrent record.
 func TorrentKey(infoHash string) Key { return Key("bt:" + infoHash) }
@@ -53,6 +80,9 @@ var (
 	// payload (pack lost, restored without packs, or held only by an
 	// unreachable peer). Callers re-grab as if the vault had nothing.
 	ErrPayloadMissing = errors.New("vault: payload missing")
+	// ErrDead: a kept background write found the release marked dead. Only
+	// an explicit playback write may restore a dead release.
+	ErrDead = errors.New("vault: release is dead")
 )
 
 // Health of a stored release's articles.
@@ -62,6 +92,8 @@ const (
 	HealthUnknown Health = iota
 	HealthOK
 	HealthDead
+	HealthIncomplete
+	HealthFailed
 )
 
 // Extent is a contiguous byte range of one posted file (index into
@@ -138,37 +170,46 @@ type Record struct {
 
 // Entry is one index row (no payload).
 type Entry struct {
-	CacheID    string // original playable release ID (the parent release ID for a pack)
-	Key        Key
-	Kind       Kind
-	Name       string
-	TitleKey   string // normalized title tokens
-	OwnerMatch bool   // title binding explicitly corrected by the owner
-	Binding    TitleBinding
-	Year       int
-	Season     int
-	Episode    int
-	Size       int64
-	Segments   int
-	Source     string // indexer id, "import:sabnzbd", "rosetta", ...
-	Private    bool   // from a private indexer: DB-equivalent handling
-	Added      time.Time
-	LastUsed   time.Time
-	Uses       int
-	Health     Health
-	HealthAt   time.Time
-	ProfileFP  string // profile fingerprint when it was chosen
-	Info       core.ReleaseInfo
+	CacheID      string // original playable release ID (the parent release ID for a pack)
+	Key          Key
+	Kind         Kind
+	Name         string
+	TitleKey     string // normalized title tokens
+	LibraryTitle string
+	LibraryName  string
+	OwnerMatch   bool // title binding explicitly corrected by the owner
+	Binding      TitleBinding
+	Year         int
+	Season       int
+	Episode      int
+	Size         int64
+	Segments     int
+	Source       string // indexer id, "import:sabnzbd", "rosetta", ...
+	Private      bool   // from a private indexer: DB-equivalent handling
+	Added        time.Time
+	LastUsed     time.Time
+	Uses         int
+	Health       Health
+	HealthAt     time.Time
+	ProfileFP    string // profile fingerprint when it was chosen
+	Info         core.ReleaseInfo
+
+	// Scope is the provider scope a Dead health was seen on, read by Entry
+	// and the stale listing (not by list pages); a conditional health write
+	// compares it. It is never shown.
+	Scope string
 }
 
 // PutRequest stores a release.
 type PutRequest struct {
 	Release core.Release // the resolved release (indexer id, guid, name, title ids)
 	NZB     []byte       // Usenet
-	Aliases []string     // additional identities scoped to Release.IndexerID
-	Torrent *Torrent     // torrent (debrid)
-	Source  string
-	Private bool
+	// PluginNZBID identifies a plugin document in its source’s vault namespace.
+	PluginNZBID string
+	Aliases     []string // additional identities scoped to Release.IndexerID
+	Torrent     *Torrent // torrent (debrid)
+	Source      string
+	Private     bool
 	// ProfileFP fingerprints the quality profile plus the viewer's audio
 	// and language rules at choice time (library-first rule).
 	ProfileFP string
@@ -180,6 +221,89 @@ type PutRequest struct {
 	Year       int
 	Season     int
 	Episode    int
+	// KeepRejected retains an NZB that cannot be played because it lists
+	// an executable payload or only too-sparse files, as a rejected record
+	// no reader serves. Put still returns the parse error, as a
+	// *RejectedError when the record was kept.
+	KeepRejected bool
+}
+
+// Reasons a release was rejected (Outcome.Reason).
+const (
+	RejectExecutable = "executable"
+	RejectSparse     = "sparse"
+)
+
+// RejectedKeyPrefix namespaces rejected records, so they never share a row or
+// an alias with a playable record of the same articles.
+const RejectedKeyPrefix = "rejected:"
+
+// RejectedError is a Put error whose NZB was kept as rejected record Key.
+// It reads and matches exactly like the parse error it wraps.
+type RejectedError struct {
+	Key    Key
+	Reason string
+	Err    error
+}
+
+func (e *RejectedError) Error() string { return e.Err.Error() }
+func (e *RejectedError) Unwrap() error { return e.Err }
+
+// OutcomeState says whether a record's payload is kept.
+type OutcomeState int
+
+const (
+	OutcomeLive            OutcomeState = iota // playable payload kept
+	OutcomeRemoved                             // purged, or an older NZB tombstone
+	OutcomeEvicted                             // payload dropped by the size cap
+	OutcomeRejected                            // payload kept, never served
+	OutcomeRejectedEvicted                     // rejected; payload dropped by the rejected cap
+)
+
+// Outcome is what the vault knows about a record in any state. Rows and
+// aliases outlive eviction, so the outcome of an evicted record remains.
+type Outcome struct {
+	Key    Key
+	State  OutcomeState
+	Health Health
+	Reason string // why it was rejected; "" otherwise
+	Scope  string // the providers a failure was observed on; "" when intrinsic
+	Added  time.Time
+}
+
+// OutcomeReader reads outcomes and rejected payloads. Nothing on the
+// playback path uses it.
+type OutcomeReader interface {
+	Outcome(ctx context.Context, key Key) (Outcome, error)
+	OutcomeByAlias(ctx context.Context, indexerID, releaseID string) (Outcome, bool, error)
+	RejectedRecord(ctx context.Context, key Key) (*Record, error)
+}
+
+// Alias is one identity a release is stored under.
+type Alias struct{ Indexer, ID string }
+
+// Known is what the vault holds under any of a release's identities.
+type Known struct {
+	Key     Key
+	State   OutcomeState
+	Reason  string  // why it was rejected
+	Matched []Alias // the asked aliases that name Key
+	// DeadHere: an article check proved Key dead on the current Usenet
+	// providers (not a missing article seen mid-play).
+	DeadHere bool
+}
+
+// AliasOutcomes finds, in one statement, the record any of a release's
+// identities names, in any state: a playable record first, then one the
+// size cap evicted (a good record outranks a rejection), then a rejected
+// one, and last a removed one.
+type AliasOutcomes interface {
+	ByAliases(ctx context.Context, aliases []Alias) (Known, bool, error)
+	RejectedRecord(ctx context.Context, key Key) (*Record, error)
+	// AddAliases names key under aliases that are still free; an alias
+	// that already names a record is never moved. The key keeps the newest
+	// 64 aliases added this way.
+	AddAliases(ctx context.Context, key Key, aliases []Alias) error
 }
 
 // NZBIdentityLookup finds an unambiguous exact release name and size.
@@ -189,6 +313,7 @@ type NZBIdentityLookup interface {
 
 // Stats for the console.
 type Stats struct {
+	Titles          int
 	Releases        int
 	Bytes           int64
 	CapBytes        int64
@@ -210,6 +335,21 @@ type Store interface {
 	Stats(ctx context.Context) (Stats, error)
 }
 
+// VersionSourcePage is a request's stored, healthy Usenet descriptors.
+// The boolean distinguishes a known empty result from an uncovered lookup.
+type VersionSourcePage func(core.SearchRequest) ([]Entry, bool)
+
+// VersionSourcePageReader batches descriptor lookups for display menus.
+type VersionSourcePageReader interface {
+	ReadVersionSourcePage(context.Context, []core.SearchRequest) (VersionSourcePage, error)
+}
+
+// ObservedHealthWriter updates health only if it still matches the entry
+// read before verification. A superseded observation is a successful no-op.
+type ObservedHealthWriter interface {
+	MarkHealthIfUnchanged(ctx context.Context, observed Entry, health Health) (bool, error)
+}
+
 // ReleaseFor turns an index row into a resolver candidate.
 func ReleaseFor(e Entry) core.Release {
 	r := core.Release{
@@ -220,8 +360,8 @@ func ReleaseFor(e Entry) core.Release {
 		r.ID = e.CacheID
 	}
 	r.Protocol = core.ProtocolUsenet
-	if e.Kind == KindUsenet && strings.HasPrefix(string(e.Key), nzb.ContentIDPrefix) {
-		r.ContentID = string(e.Key)
+	if e.Kind == KindUsenet {
+		r.ContentID = string(nzbContentKey(e.Key))
 	}
 	if e.Kind == KindTorrent {
 		r.Protocol = core.ProtocolTorrent
@@ -300,6 +440,9 @@ type Migrator interface {
 // LegacyAliasIndexer is the alias namespace of migrated pre-vault NZBs.
 const LegacyAliasIndexer = "legacy:nzb"
 
+// PluginNZBAliasIndexer is the legacy lookup namespace for plugin documents.
+const PluginNZBAliasIndexer = "plugin:nzb"
+
 // ReplicaStore is what the cluster layer needs from a node-local vault.
 type ReplicaStore interface {
 	Store
@@ -339,6 +482,16 @@ type SearchCounter interface {
 type TrackStore interface {
 	Tracks(ctx context.Context, key Key, season, episode int) (core.MediaInfo, bool, error)
 	SetTracks(ctx context.Context, key Key, season, episode int, info core.MediaInfo) error
+}
+
+// TrackTarget identifies the same file or episode record as TrackStore.Tracks.
+type TrackTarget struct {
+	Key             Key
+	Season, Episode int
+}
+
+type BatchTrackStore interface {
+	TracksMany(context.Context, []TrackTarget) (map[TrackTarget]core.MediaInfo, error)
 }
 
 // AliasResolver maps candidate releases to their vault keys in one batched

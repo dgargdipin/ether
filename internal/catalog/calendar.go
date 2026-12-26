@@ -1,7 +1,9 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -28,9 +30,6 @@ type ScheduleEntry struct {
 	ReleaseKind string
 }
 
-// scheduleBatch bounds SQLite parameters per statement.
-const scheduleBatch = 300
-
 // ScheduledShows returns the dated episodes of shows released in
 // [from, until), including future ones, and each episode's season size.
 // Episodes inherit their show's content rating so callers can apply viewer
@@ -43,24 +42,15 @@ func (c *Catalog) ScheduledShows(ctx context.Context, shows []core.RatingKey, fr
 	if limit <= 0 {
 		limit = 5000
 	}
-	shows = uniqueRatingKeys(shows)
-	var items []scheduledTitle
-	for batch := range store.Chunks(shows, scheduleBatch) {
-		scope, args, err := c.calendarEpisodeScope(ctx, batch)
-		if err != nil {
-			return nil, err
-		}
-		got, err := c.effectiveScheduleRows(ctx, scope+scheduledEpisodesSQL+
-			` AND e.air_ts>=? AND e.air_ts<? ORDER BY e.air_ts,e.key LIMIT ?`,
-			append(args, from.Unix(), until.Unix(), limit)...)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, got...)
-		// Every batch is sorted by the same effective date and key. Keep
-		// only the leading rows so memory is bounded by the global limit.
-		slices.SortFunc(items, compareScheduledTitles)
-		items = items[:min(len(items), limit)]
+	scope, args, err := c.calendarEpisodeScope(ctx, uniqueRatingKeys(shows))
+	if err != nil {
+		return nil, err
+	}
+	items, err := c.effectiveScheduleRows(ctx, scope+scheduledEpisodesSQL+
+		` AND e.air_ts>=? AND e.air_ts<? ORDER BY e.air_ts,e.key LIMIT ?`,
+		append(args, from.Unix(), until.Unix(), limit)...)
+	if err != nil {
+		return nil, err
 	}
 	entries, err := c.scheduleEffectiveEntries(ctx, items)
 	if err != nil {
@@ -96,40 +86,42 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 		return nil, err
 	}
 	out := make(map[core.RatingKey]int, len(episodes))
-	// Six parameters per season, under SQLite's parameter limit.
-	for batch := range store.Chunks(episodes, 100) {
-		values := make([]string, len(batch))
-		args := make([]any, 0, 6*len(batch))
-		for i, t := range batch {
-			choice := chosen[t.ShowKey]
-			layout := flagInt(choice.order.Source != "" && providerLayout(&choice.title, choice.order))
-			values[i] = "(CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS BIGINT))"
-			args = append(args, t.ShowKey, t.ParentKey, t.ParentKey.Season(), choice.order.Source, choice.order.Kind, layout)
-		}
-		rows, err := c.db.QueryContext(ctx, c.seasonSizesQuery(strings.Join(values, ",")), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var key core.RatingKey
-			var size int
-			if err := rows.Scan(&key, &size); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[key] = size
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	if len(episodes) == 0 {
+		return out, nil
 	}
-	return out, nil
+	seasons := make([][6]any, 0, len(episodes))
+	for _, t := range episodes {
+		choice := chosen[t.ShowKey]
+		seasons = append(seasons, [6]any{t.ShowKey, t.ParentKey, t.ParentKey.Season(), choice.order.Source, choice.order.Kind, usesEpisodeLayout(choice)})
+	}
+	raw, err := json.Marshal(seasons)
+	if err != nil {
+		return nil, err
+	}
+	source := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),
+		json_extract(value,'$[3]'),json_extract(value,'$[4]'),json_extract(value,'$[5]') FROM json_each(?)`
+	if store.DialectOf(c.db) == store.Postgres {
+		source = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT),
+			value->>3,value->>4,CAST(value->>5 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
+	}
+	rows, err := c.db.QueryContext(ctx, c.seasonSizesQuery(source), string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var size int
+		if err := rows.Scan(&key, &size); err != nil {
+			return nil, err
+		}
+		out[key] = size
+	}
+	return out, rows.Err()
 }
 
-func (c *Catalog) seasonSizesQuery(values string) string {
-	return `WITH target_seasons(show_key,season_key,season,provider,order_kind,uses_layout) AS (VALUES ` + values + `)
+func (c *Catalog) seasonSizesQuery(source string) string {
+	return `WITH target_seasons(show_key,season_key,season,provider,order_kind,uses_layout) AS (` + source + `)
 	SELECT x.season_key, COALESCE(CASE WHEN x.uses_layout=0 THEN (
 		SELECT e.episode FROM catalog_titles e` + c.indexedBy("catalog_titles_show") + `
 		WHERE e.show_key=x.show_key AND e.season=x.season AND e.season>0
@@ -155,18 +147,14 @@ func (c *Catalog) ScheduledPremieres(ctx context.Context, shows []core.RatingKey
 	if len(shows) == 0 || !until.After(from) {
 		return nil, nil
 	}
-	var items []scheduledTitle
-	for batch := range store.Chunks(uniqueRatingKeys(shows), scheduleBatch) {
-		scope, args, err := c.calendarEpisodeScope(ctx, batch)
-		if err != nil {
-			return nil, err
-		}
-		got, err := c.effectiveScheduleRows(ctx, scope+c.scheduledPremieresSQL("")+
-			` AND air.air_ts>=? AND air.air_ts<?`, append(args, from.Unix(), until.Unix())...)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, got...)
+	scope, args, err := c.calendarEpisodeScope(ctx, uniqueRatingKeys(shows))
+	if err != nil {
+		return nil, err
+	}
+	items, err := c.effectiveScheduleRows(ctx, scope+c.scheduledPremieresSQL("")+
+		` AND air.air_ts>=? AND air.air_ts<?`, append(args, from.Unix(), until.Unix())...)
+	if err != nil {
+		return nil, err
 	}
 	return c.scheduleEffectiveEntries(ctx, items)
 }
@@ -176,19 +164,12 @@ func (c *Catalog) ScheduledMovies(ctx context.Context, keys []core.RatingKey, fr
 	if len(keys) == 0 || !until.After(from) {
 		return nil, nil
 	}
-	var items []core.Title
-	for start := 0; start < len(keys); start += scheduleBatch {
-		batch := keys[start:min(start+scheduleBatch, len(keys))]
-		args := make([]any, 0, len(batch)+2)
-		for _, k := range batch {
-			args = append(args, int64(k))
-		}
-		args = append(args, from.Unix(), until.Unix())
-		got, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND adult=0 AND key IN (`+placeholders(len(batch))+`) AND released_ts>=? AND released_ts<?`, args...)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, got...)
+	member, args := c.keyMembership("key", false, keys)
+	items, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles
+		WHERE type='movie' AND adult=0 AND `+member+` AND released_ts>=? AND released_ts<?`,
+		append(args, from.Unix(), until.Unix())...)
+	if err != nil {
+		return nil, err
 	}
 	return c.scheduleEntries(ctx, items)
 }
@@ -196,13 +177,21 @@ func (c *Catalog) ScheduledMovies(ctx context.Context, keys []core.RatingKey, fr
 // PopularScheduledMovies returns the most popular mirrored movies released
 // in [from, until), most popular first.
 func (c *Catalog) PopularScheduledMovies(ctx context.Context, from, until time.Time, limit int) ([]ScheduleEntry, error) {
-	if !until.After(from) || limit <= 0 {
+	if until.Unix() <= from.Unix() || limit <= 0 {
 		return nil, nil
 	}
-	items, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND adult=0 AND release_known=1 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`, from.Unix(), until.Unix(), limit)
+	// The dates bound the seek. popularity is not one for the planner.
+	items, err := c.scheduleRows(ctx, `WITH page AS MATERIALIZED (SELECT key FROM catalog_titles`+c.indexedBy(titleReleasedIndex)+`
+			WHERE type='movie' AND adult=0 AND release_known=1 AND released_ts>=? AND released_ts<? AND +popularity>0
+			ORDER BY popularity DESC,key LIMIT ?)
+		SELECT `+prefixedCols("t")+` FROM page`+c.calendarTitleJoin("page.key"),
+		from.Unix(), until.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}
+	slices.SortFunc(items, func(a, b core.Title) int {
+		return cmp.Or(cmp.Compare(b.Popularity, a.Popularity), cmp.Compare(a.Key, b.Key))
+	})
 	return c.scheduleEntries(ctx, items)
 }
 
@@ -232,43 +221,37 @@ type scheduleShowMeta struct {
 
 func (c *Catalog) scheduleShowParents(ctx context.Context, items []core.Title) (map[core.RatingKey]*scheduleShowMeta, error) {
 	seen := map[core.RatingKey]bool{}
-	var keys []any
+	var keys []core.RatingKey
 	for i := range items {
 		if k := items[i].ShowKey; k != 0 && !seen[k] {
 			seen[k] = true
-			keys = append(keys, int64(k))
+			keys = append(keys, k)
 		}
 	}
 	if len(keys) == 0 {
 		return nil, nil
 	}
 	shows := make(map[core.RatingKey]*scheduleShowMeta, len(keys))
-	for start := 0; start < len(keys); start += scheduleBatch {
-		batch := keys[start:min(start+scheduleBatch, len(keys))]
-		rows, err := c.db.QueryContext(ctx, `SELECT key, title, content_rating, enforcement_rating, certifications, adult, poster, backdrop FROM catalog_titles WHERE key IN (`+placeholders(len(batch))+`)`, batch...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var key int64
-			var adult int
-			var certsRaw string
-			var meta scheduleShowMeta
-			if err := rows.Scan(&key, &meta.title, &meta.contentRating, &meta.enforcementRating, &certsRaw, &adult, &meta.poster, &meta.backdrop); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			meta.adult = adult != 0
-			meta.certifications = decodeCertifications(certsRaw)
-			shows[core.RatingKey(key)] = &meta
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	member, args := c.keyMembership("key", false, keys)
+	rows, err := c.db.QueryContext(ctx, `SELECT key,title,content_rating,enforcement_rating,certifications,adult,poster,backdrop
+		FROM catalog_titles WHERE `+member, args...)
+	if err != nil {
+		return nil, err
 	}
-	return shows, nil
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var adult int
+		var certsRaw string
+		var meta scheduleShowMeta
+		if err := rows.Scan(&key, &meta.title, &meta.contentRating, &meta.enforcementRating, &certsRaw, &adult, &meta.poster, &meta.backdrop); err != nil {
+			return nil, err
+		}
+		meta.adult = adult != 0
+		meta.certifications = decodeCertifications(certsRaw)
+		shows[key] = &meta
+	}
+	return shows, rows.Err()
 }
 
 // GenresOf reads only the stored genre tags of non-adult mirrored titles.
@@ -279,33 +262,22 @@ func (c *Catalog) GenresOf(ctx context.Context, keys []core.RatingKey) (map[core
 		return nil, nil
 	}
 	out := make(map[core.RatingKey][]string, len(keys))
-	for start := 0; start < len(keys); start += scheduleBatch {
-		batch := keys[start:min(start+scheduleBatch, len(keys))]
-		args := make([]any, len(batch))
-		for i, k := range batch {
-			args[i] = int64(k)
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT g.key, g.genre FROM catalog_genres g JOIN catalog_titles t ON t.key = g.key WHERE t.adult=0 AND g.key IN (`+placeholders(len(batch))+`)`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var key int64
-			var genre string
-			if err := rows.Scan(&key, &genre); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rk := core.RatingKey(key)
-			out[rk] = append(out[rk], genre)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	member, args := c.keyMembership("g.key", false, keys)
+	rows, err := c.db.QueryContext(ctx, `SELECT g.key,g.genre FROM catalog_genres g
+		JOIN catalog_titles t ON t.key=g.key WHERE t.adult=0 AND `+member, args...)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var genre string
+		if err := rows.Scan(&key, &genre); err != nil {
+			return nil, err
+		}
+		out[key] = append(out[key], genre)
+	}
+	return out, rows.Err()
 }
 
 func (c *Catalog) scheduleEntries(ctx context.Context, items []core.Title) ([]ScheduleEntry, error) {
@@ -323,6 +295,10 @@ func (c *Catalog) hydrateScheduleEntries(ctx context.Context, items []core.Title
 		return nil, err
 	}
 
+	visibility, err := c.unscopedListReleaseFacts(ctx, items)
+	if err != nil {
+		return nil, err
+	}
 	shows, err := c.scheduleShowParents(ctx, items)
 	if err != nil {
 		return nil, err
@@ -356,7 +332,7 @@ func (c *Catalog) hydrateScheduleEntries(ctx context.Context, items []core.Title
 		if t.Adult {
 			continue
 		}
-		e := ScheduleEntry{Title: t, Playable: c.visibleTitle(&t)}
+		e := ScheduleEntry{Title: t, Playable: c.visibleTitleAt(visibility, &t)}
 		if schedule != nil {
 			e.PreciseAirTime = schedule[i].precise != 0
 		}
@@ -388,39 +364,49 @@ func scheduleRefresh(ctx context.Context) bool {
 // request path. Fresh shows and seasons cost no request (Get's TTLs apply:
 // an hour for a returning series' newest season); a settled show is left
 // alone.
-func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) error {
+//
+// next is when the mirror it keeps goes stale, so a caller can come back
+// then and not before. A zero next means no clock makes it due: a
+// metadata-source change (see TMDBConfigured) or a new follow is what can.
+func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) (next time.Time, err error) {
 	if show.Kind() != core.KindShow {
-		return nil
+		return time.Time{}, nil
 	}
 	ctx = context.WithValue(ctx, scheduleRefreshKey{}, true)
-	parent, err := c.storedTitle(ctx, show)
+	// The episode order needs only the show's own row.
+	parent, err := c.bareStoredTitle(ctx, show)
 	if err == nil {
 		effective, err := c.effectiveEpisodeOrder(ctx, parent)
 		if err != nil {
-			return err
+			return time.Time{}, err
 		}
 		if !parent.Adult && providerLayout(parent, effective.Order) {
-			return c.refreshProviderSchedule(ctx, parent, effective.Order)
+			if err := c.refreshProviderSchedule(ctx, parent, effective.Order); err != nil {
+				return time.Time{}, err
+			}
+			return c.providerScheduleNext(ctx, parent, effective.Order), nil
 		}
 	}
 	if !c.MetadataSources().Get(core.MetadataTMDB).Configured() {
-		return nil
+		return time.Time{}, nil
 	}
 
 	t, err := c.getShow(ctx, show.TMDB())
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if t.Adult {
-		return nil
+		return time.Time{}, nil
 	}
 	ended := strings.EqualFold(t.Status, "Ended") || strings.EqualFold(t.Status, "Canceled")
 	if ended && !t.LastAirDate.IsZero() && c.now().Sub(t.LastAirDate) > scheduleQuietAfter {
-		return nil
+		// Settled: only a change to the show's own details (a revival)
+		// can make it due again.
+		return c.scheduleNext(ctx, show, nil), nil
 	}
 	rows, err := c.db.QueryContext(ctx, `SELECT season, released_ts FROM catalog_titles WHERE type='season' AND show_key=? AND season>0 ORDER BY season DESC LIMIT 2`, int64(show))
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	type season struct {
 		n        int
@@ -431,16 +417,16 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) erro
 		var s season
 		if err := rows.Scan(&s.n, &s.released); err != nil {
 			rows.Close()
-			return err
+			return time.Time{}, err
 		}
 		seasons = append(seasons, s)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if len(seasons) == 0 {
-		return nil
+		return c.scheduleNext(ctx, show, nil), nil
 	}
 	// The newest season always; the one before it too while the newest has
 	// not premiered, because that is the season still airing.
@@ -449,16 +435,70 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) erro
 		want = append(want, seasons[1].n)
 	}
 	var refreshErr error
+	var mirrored []int
 	for _, n := range want {
 		if !episodeKeyFits(n, 0) {
 			continue
 		}
 		if _, err := c.fetchSeason(ctx, show.TMDB(), n); err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return time.Time{}, ctx.Err()
 			}
 			refreshErr = errors.Join(refreshErr, err)
+			continue
 		}
+		mirrored = append(mirrored, n)
 	}
-	return refreshErr
+	if refreshErr != nil {
+		return time.Time{}, refreshErr
+	}
+	return c.scheduleNext(ctx, show, mirrored), nil
+}
+
+// scheduleMinimum is the soonest RefreshSchedule asks to be called again,
+// so a title whose freshness cannot be read is not checked in a loop.
+const scheduleMinimum = caughtUpRefreshTTL
+
+// scheduleNext is when the show's details or one of the given seasons goes
+// stale for RefreshSchedule.
+func (c *Catalog) scheduleNext(ctx context.Context, show core.RatingKey, seasons []int) time.Time {
+	now := c.now()
+	floor := now.Add(scheduleMinimum)
+	st, err := c.loadStoredTitle(ctx, show, true)
+	if err != nil {
+		return floor
+	}
+	next := c.showFreshUntil(st)
+	for _, n := range seasons {
+		sst, err := c.loadStoredTitle(ctx, core.SeasonKey(show.TMDB(), n), true)
+		if err != nil {
+			return floor
+		}
+		next = minTime(next, c.seasonFreshUntil(sst, &st.t))
+	}
+	if next.Before(floor) {
+		return floor
+	}
+	return next
+}
+
+// providerScheduleNext is when a provider-ordered show's season manifest
+// goes stale; a returning series is checked hourly, as its TMDB seasons are.
+func (c *Catalog) providerScheduleNext(ctx context.Context, show *core.Title, order core.EpisodeOrder) time.Time {
+	now := c.now()
+	next := now.Add(c.staleAfter)
+	if _, stamp, err := c.orderManifest(ctx, show.Key, order); err == nil && stamp > 0 {
+		next = time.Unix(stamp, 0).Add(c.staleAfter)
+	}
+	if strings.EqualFold(show.Status, "Returning Series") {
+		next = minTime(next, now.Add(min(c.staleAfter, activeSeasonTTL)))
+	}
+	return maxTime(next, now.Add(scheduleMinimum))
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }

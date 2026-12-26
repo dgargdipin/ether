@@ -31,13 +31,17 @@ func (s *Server) libraryCredits() frontend.LibraryCredits {
 // an empty snapshot without touching the database so metadata() never falls
 // back to per-item GUID or credit lookups on list paths.
 func (s *Server) withPlexCredits(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, detail bool) context.Context {
+	return context.WithValue(ctx, plexCreditsCtxKey{}, s.readPlexCredits(ctx, keys, guids, detail))
+}
+
+func (s *Server) readPlexCredits(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, detail bool) plexCreditsBatch {
 	batch := plexCreditsBatch{guids: guids}
 	if detail && len(keys) > 0 && len(guids) > 0 {
 		if credSrc := s.libraryCredits(); credSrc != nil {
 			batch.rows = credSrc.CachedCreditsMany(ctx, keys, guids)
 		}
 	}
-	return context.WithValue(ctx, plexCreditsCtxKey{}, batch)
+	return batch
 }
 
 func (s *Server) plexCreditsCached(ctx context.Context, k frontend.RatingKey) (frontend.LibraryTitleCredits, bool) {

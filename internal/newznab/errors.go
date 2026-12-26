@@ -31,8 +31,8 @@ func (e *APIError) Unwrap() error {
 	if e.Budget {
 		return core.ErrBudgetExhausted
 	}
-	if e.Code == 100 || e.Code == 401 || e.Code == 403 {
-		return core.ErrUnauthorized
+	if e.Code == 100 || e.Code == 101 || e.Code == 102 || e.Code == 401 || e.Code == 403 {
+		return core.ErrSourceAuth
 	}
 	return nil
 }

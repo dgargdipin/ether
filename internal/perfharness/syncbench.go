@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livestat"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -47,6 +47,9 @@ type SyncBenchConfig struct {
 	Log  *slog.Logger
 	// Progress, if set, gets a line per phase as it starts.
 	Progress func(string)
+	// ListOnly runs the list phases only: a catalogue sync beside a
+	// server's requests (etherperf real -background-sync).
+	ListOnly bool
 }
 
 // SyncBenchPhase is one phase's measurement.
@@ -70,6 +73,14 @@ type SyncBenchPhase struct {
 	WALPerTitle     float64              `json:"walPerTitle,omitempty"`
 	PeakWAL         int64                `json:"peakWal,omitempty"`
 	Gate            store.WriteGateHolds `json:"gate"`
+	// Holds is each writer's holds of the write gate; Foreground is the
+	// foreground write probe that ran alongside the phase.
+	Holds      []HoldPercentiles `json:"holds,omitempty"`
+	Foreground *ForegroundProbe  `json:"foreground,omitempty"`
+	// Prepare is time spent preparing statements (statement cache misses).
+	Prepare time.Duration `json:"prepare"`
+	// Top is the phase's most expensive statements.
+	Top []store.StatementStat `json:"top,omitempty"`
 	// Detail operations are counted individually. List sync is one bulk call
 	// and does not expose per-title outcomes, so its Operations is absent.
 	Operations *SyncBenchOperations `json:"operations,omitempty"`
@@ -124,7 +135,7 @@ func RunSyncBench(ctx context.Context, db *sql.DB, cfg SyncBenchConfig) ([]SyncB
 				t := time.NewTicker(200 * time.Millisecond)
 				defer t.Stop()
 				for {
-					if st, err := os.Stat(cfg.Path + "-wal"); err == nil && st.Size() > peak.Load() {
+					if st, err := livestat.Stat(cfg.Path + "-wal"); err == nil && st.Size() > peak.Load() {
 						peak.Store(st.Size())
 					}
 					select {
@@ -141,13 +152,20 @@ func RunSyncBench(ctx context.Context, db *sql.DB, cfg SyncBenchConfig) ([]SyncB
 		}
 		written0 := processBytesWritten()
 		store.ResetWriteGateHolds()
+		store.RecordWriteGateHoldSamples(true)
+		stopProbe := probeForeground(ctx, db, name)
 		tmdb0 := tmdb.fetchNanos.Load()
 		qctx, stats := store.WithQueryStats(ctx)
+		stats.TrackAllStatements()
 		start := time.Now()
 		operations, err := run(qctx)
 		p.Operations = operations
 		c.WaitRefreshes()
 		p.Wall = time.Since(start)
+		probe := stopProbe()
+		p.Foreground = &probe
+		p.Holds = holdPercentiles(store.WriteGateHoldSamples())
+		store.RecordWriteGateHoldSamples(false)
 		stopSample()
 		sampled.Wait()
 		p.TMDB = time.Duration(tmdb.fetchNanos.Load() - tmdb0)
@@ -162,6 +180,10 @@ func RunSyncBench(ctx context.Context, db *sql.DB, cfg SyncBenchConfig) ([]SyncB
 			p.DBBound = float64(completed) / bound.Seconds()
 		}
 		p.DBTime, p.Statements, p.LockWait = stats.DBTime(), stats.Queries(), stats.LockWait()
+		p.Prepare = stats.WaitTimes().StatementPrepare
+		if top := stats.Statements(); len(top) > 0 {
+			p.Top = top[:min(len(top), 15)]
+		}
 		p.DBPerTitle = p.DBTime / time.Duration(max(titles, 1))
 		p.StmtsTitle = float64(p.Statements) / float64(max(titles, 1))
 		if w := processBytesWritten(); w > 0 && written0 >= 0 {
@@ -197,6 +219,9 @@ func RunSyncBench(ctx context.Context, db *sql.DB, cfg SyncBenchConfig) ([]SyncB
 	c.SetTMDB(moved)
 	if err := add(measure("list refresh", universe, moved, syncList)); err != nil {
 		return phases, err
+	}
+	if cfg.ListOnly {
+		return phases, nil
 	}
 	c.SetTMDB(u)
 	keys := make([]core.RatingKey, 0, cfg.Details)
@@ -244,4 +269,5 @@ func WriteSyncBench(w io.Writer, phases []SyncBenchPhase) {
 			fmt.Fprintf(w, "%s error: %s\n", p.Name, p.Error)
 		}
 	}
+	writeSyncBenchHolds(w, phases)
 }

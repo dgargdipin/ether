@@ -60,6 +60,12 @@ func mergeArtwork(ctx context.Context, tx *sql.Tx, key int64, previous string) e
 	if err := json.Unmarshal([]byte(current), &to); err != nil {
 		return err
 	}
+	if len(to.Stills) == 0 {
+		to.Stills = from.Stills
+	}
+	if to.PinnedStill == "" {
+		to.PinnedStill = from.PinnedStill
+	}
 	if to.PinnedPoster == "" {
 		to.PinnedPoster = from.PinnedPoster
 	}

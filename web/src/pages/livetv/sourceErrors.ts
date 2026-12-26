@@ -1,4 +1,4 @@
-import { t } from "../../i18n";
+import { t, tn } from "../../i18n";
 import { errorMessage } from "../../lib/api";
 
 /** Provider transport details remain in server logs; the console explains the remedy. */
@@ -57,4 +57,24 @@ export function sourceImportError(error: unknown, previous = true): string {
           ? t("Couldn't download the channel list. {cause}", { cause })
           : t("Couldn't import this source. {cause}", { cause });
   return `${message} ${previous ? t("Your previous import is still in use.") : t("No channels were changed.")}`;
+}
+
+/** Channels the last refresh couldn't update; they still play their earlier streams. */
+export function keptChannelsNote(source: {
+  keptChannels?: string[];
+  keptChannelCount?: number;
+}): string | null {
+  const names = source.keptChannels ?? [];
+  const total = Math.max(source.keptChannelCount ?? 0, names.length);
+  if (!total) return null;
+  const listed =
+    total > names.length
+      ? t("{names} and {count} more", { names: names.join(", "), count: total - names.length })
+      : names.join(", ");
+  return tn(
+    total,
+    "The last refresh couldn't use the new streams for {names}. It still plays its earlier streams.",
+    "The last refresh couldn't use the new streams for {count} channels: {names}. They still play their earlier streams.",
+    { names: listed },
+  );
 }

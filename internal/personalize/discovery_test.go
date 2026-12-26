@@ -3,12 +3,15 @@ package personalize
 import (
 	"context"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/state"
-	"github.com/braedonsaunders/ether/internal/store"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestDiscoveryStickyShowDismissalAndViewerIsolation(t *testing.T) {
@@ -43,6 +46,60 @@ func TestDiscoveryStickyShowDismissalAndViewerIsolation(t *testing.T) {
 		t.Fatalf("show duplicated %v", filtered)
 	}
 }
+
+func TestDiscoveryContinueBatchesUniqueShowsAndReadsLiveDismissals(t *testing.T) {
+	ctx := reqmemo.With(t.Context())
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cat := newFakeCatalog(testNow)
+	show, _ := core.AllocatedKey(core.KindShow, 1)
+	firstKey, _ := core.AllocatedKey(core.KindEpisode, 1)
+	secondKey, _ := core.AllocatedKey(core.KindEpisode, 2)
+	first := core.Title{Key: firstKey, ShowKey: show, Type: core.TypeEpisode, ContentRating: "PG"}
+	second := core.Title{Key: secondKey, ShowKey: show, Type: core.TypeEpisode, ContentRating: "PG"}
+	movie := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, ContentRating: "PG"}
+	cat.set(first)
+	titles := append([]core.Title{first, second, movie}, slices.Repeat([]core.Title{second}, 400)...)
+	titles = append(titles,
+		core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Adult: true},
+		core.Title{Key: core.MovieKey(3), Type: core.TypeMovie, ContentRating: "R"},
+	)
+	d := NewDiscovery(db, cat, nil, func(_ context.Context, _ *core.User, title *core.Title) bool {
+		return title.Key != firstKey
+	})
+	check := func(uid int64, scoped bool, want ...core.RatingKey) {
+		t.Helper()
+		readCtx, stats := store.WithQueryStats(ctx)
+		viewer := &core.User{ID: uid, MaxContentRating: "PG"}
+		var rows []core.Title
+		if scoped {
+			rows = d.FilterContinueScoped(readCtx, viewer, titles)
+		} else {
+			rows = d.FilterContinue(readCtx, viewer, titles)
+		}
+		var keys []core.RatingKey
+		for _, row := range rows {
+			keys = append(keys, row.Key)
+		}
+		if !slices.Equal(keys, want) || stats.Queries() != 1 || stats.Writes() != 0 {
+			t.Fatalf("viewer %d scoped=%v: keys=%v want=%v statements=%v", uid, scoped, keys, want, stats.Statements())
+		}
+	}
+	check(1, false, secondKey, movie.Key)
+	if err := d.RemoveContinue(ctx, 1, firstKey); err != nil {
+		t.Fatal(err)
+	}
+	check(1, false, movie.Key)
+	check(2, true, firstKey, movie.Key)
+	if err := d.RestoreContinue(ctx, 1, firstKey); err != nil {
+		t.Fatal(err)
+	}
+	check(1, false, secondKey, movie.Key)
+}
+
 func TestDiscoveryReviewRespectsYearCompletionAndSafety(t *testing.T) {
 	ctx := context.Background()
 	db, e := store.OpenMemory(ctx)

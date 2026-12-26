@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"golang.org/x/net/html"
@@ -103,7 +104,7 @@ func NewTrashGuides(o TrashOptions) *TrashGuides {
 	o.APIBase = strings.TrimRight(cmpOr(o.APIBase, "https://api.github.com"), "/")
 	o.RawBase = strings.TrimRight(cmpOr(o.RawBase, "https://raw.githubusercontent.com"), "/")
 	if o.Client == nil {
-		o.Client = &http.Client{Timeout: 20 * time.Second}
+		o.Client = egress.Client(egress.CapMetadata, 20*time.Second)
 	}
 	o.UserAgent = cmpOr(o.UserAgent, httpclient.UserAgent())
 	if o.TTL <= 0 {

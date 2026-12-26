@@ -22,8 +22,13 @@ import (
 	"golang.org/x/text/language"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/activity"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/flight"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/plextimeline"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // DefaultPMSVersion is reported when Identity.Version is empty. Clients gate
@@ -124,52 +129,67 @@ type hostServices struct {
 // Server is the PMS API handler. It is an http.Handler; call Close on
 // shutdown to stop background work and notification streams.
 type Server struct {
-	timelineStore timeline.Store
-	bindMu        sync.Mutex
-	rtState       atomic.Pointer[runtimeState]
-	hostPtr       atomic.Pointer[frontend.Host]
-	svcPtr        atomic.Pointer[hostServices]
-	expState      atomic.Pointer[expHolder]
-	sectionsPtr   atomic.Pointer[[]Section]
-	titlesPtr     atomic.Pointer[titleCache]
-	homePtr       atomic.Pointer[homeCache]
+	titlePages          titlePageLookups
+	detailBursts        frontend.DetailBurstTracker
+	liveFavoriteJobs    *bgQueue
+	liveFavoriteRefresh sync.Map
+	watchFallbackMu     sync.Mutex
+	watchFallback       *lru.Cache[watchFallbackKey, frontend.WatchStatus]
+	searchTurns         frontend.SearchTurnTable
+	unauthorized        atomic.Pointer[requestlog.UnauthorizedSummary]
+	timelineStore       timeline.Store
+	introSequences      frontend.PrerollSequences
+	bindMu              sync.Mutex
+	rtState             atomic.Pointer[runtimeState]
+	hostPtr             atomic.Pointer[frontend.Host]
+	svcPtr              atomic.Pointer[hostServices]
+	expState            atomic.Pointer[expHolder]
+	sectionsPtr         atomic.Pointer[[]Section]
+	titlesPtr           atomic.Pointer[titleCache]
+	homePtr             atomic.Pointer[homeCache]
 
+	pluginShelfWork     activity.Tracker
 	pluginShelfReadsMu  sync.Mutex
 	pluginShelfReads    map[string]*pluginShelfRead
+	pluginShelfLanded   map[string]pluginShelfLanding
 	pluginShelvesClosed bool
 	pluginShelfLastGood pluginShelfSnapshots
 
-	activityMu      sync.Mutex
-	activities      map[string]recordedActivity
-	emittedHubMu    sync.Mutex
-	emittedHubs     map[string]emittedHub
-	emittedHubBytes int
-	hubPresentation map[string]presentedHub
+	activityMu            sync.Mutex
+	activities            map[string]recordedActivity
+	hubCandidates         flight.Group[hubCandidateKey, hubCandidateResult]
+	emittedHubMu          sync.Mutex
+	emittedHubs           map[string]emittedHub
+	emittedHubBytes       int
+	emittedHubSerial      uint64
+	hubPresentation       map[string]presentedHub
+	relatedRenderWarnings sync.Map
 
 	historyMu         sync.Mutex
 	historyBoundaries map[historyBoundaryKey]historyBoundary
 
-	shelfMu          sync.Mutex
-	shelfCuts        map[string]shelfCut
-	shelfGenerations map[string]shelfGeneration
-	shelfBytes       int
-	shelfSerial      uint64
-	shelfWriter      *shelfPersistence
-	plexEncoderMu    sync.RWMutex
-	plexEncoder      SegmentedEncoder
-	homeSharedMu     sync.Mutex
-	homeShared       map[string]*homeSharedEntry
-	shelfRefMu       sync.Mutex
-	shelfRefs        map[string]shelfRef
-	shelfRefRebuilt  time.Time
-	shelfRebuild     chan struct{}
-	guidResolveMu    sync.Mutex
-	liveLogoKeyOnce  sync.Once
-	liveLogoKey      []byte
-	publishedLogos   publishedLiveLogoIndex
-	liveGUIDHints    liveGUIDHintCache
-	guidResolving    map[string]*guidResolution
-	home             *homeCache
+	shelfMu           sync.Mutex
+	shelfCuts         map[string]shelfCut
+	shelfGenerations  map[string]shelfGeneration
+	shelfBytes        int
+	shelfSerial       uint64
+	shelfWriter       *shelfPersistence
+	plexEncoderMu     sync.RWMutex
+	plexEncoder       SegmentedEncoder
+	homeSharedMu      sync.Mutex
+	hubCandidateCache *lru.Cache[hubCandidateKey, hubCandidateSnapshot]
+	shelfRefMu        sync.Mutex
+	shelfRefs         map[string]shelfRef
+	shelfRefRebuilt   time.Time
+	shelfRebuild      chan struct{}
+	guidResolveMu     sync.Mutex
+	guidResolveClosed bool
+	liveLogoKeyOnce   sync.Once
+	liveLogoKey       []byte
+	publishedLogos    publishedLiveLogoIndex
+	liveGUIDHints     liveGUIDHintCache
+	guidResolving     map[string]*guidResolution
+	home              *homeCache
 
 	d              Deps
 	host           frontend.Host
@@ -225,6 +245,7 @@ type Server struct {
 	sourceEnded       sourceEnded
 	companion         *companionRelay
 	liveManifests     liveManifestRefetches
+	liveReports       liveReports
 	extraPlay         *extraPlayStore
 	subtitleOffers    subtitleOffers
 	subtitlePicks     subtitlePicks
@@ -247,6 +268,7 @@ type Server struct {
 	// janitor drops those whose client never reports again.
 	termMu       sync.Mutex
 	terms        map[string]termination
+	pauses       map[string]pauseMark
 	decisionArms frontend.DecisionArms
 
 	// Stalled-start watches and Dolby Vision base-layer fallbacks.
@@ -255,6 +277,7 @@ type Server struct {
 	liveDiscovery liveDiscoveryCache
 	liveGuideDay  liveGuideDayCache
 
+	restartHLS              restartHLSWork
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	wg                      sync.WaitGroup
@@ -277,7 +300,9 @@ func NewServer(d Deps) *Server {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 20 * time.Second}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	// The server's own work (the janitor, its queues) is named for the
+	// database census; a request's work carries the request's name.
+	ctx, cancel := context.WithCancel(perftrace.WithOrigin(context.Background(), "plex server"))
 	rt, ok := host.Sessions.(frontend.SessionRuntime)
 	if !ok || rt == nil {
 		panic("plex: Host.Sessions (implementing frontend.SessionRuntime) is required")
@@ -288,6 +313,7 @@ func NewServer(d Deps) *Server {
 		db = rt.DB()
 	}
 	s := &Server{
+		watchFallback:     lru.New(lru.Options[watchFallbackKey, frontend.WatchStatus]{MaxEntries: 8192}),
 		activities:        map[string]recordedActivity{},
 		d:                 d,
 		host:              host,
@@ -322,6 +348,7 @@ func NewServer(d Deps) *Server {
 	s.usePlaybackBroker(host.Sessions)
 	initHost := host
 	s.hostPtr.Store(&initHost)
+	s.restartHLS.started = s.now()
 	initSvc := s.svc()
 	s.svcPtr.Store(&initSvc)
 	s.shelfWriter = &shelfPersistence{pending: map[string]shelfWrite{}, active: map[string]bool{}, wake: make(chan struct{}, 1)}
@@ -344,18 +371,30 @@ func NewServer(d Deps) *Server {
 		node = s.cl.self
 	}
 	s.starts = rt.NewStartGuard()
+	s.startUnauthorizedSummary()
 	s.router = s.routes()
 	s.metadataReads = boundedMetadataReads(s.router)
 	s.bindHost(host)
 	s.wg.Add(1)
 	go s.writeShelves()
+	s.liveFavoriteJobs = newBGQueue(ctx, &s.wg, 2, 32)
 	s.variantIDs.start(ctx, &s.wg)
-	s.decisionArms = rt.NewDecisionArms(s.ctx, db, s.now, node, s.log, &s.wg)
+	// Only cluster peers read a published arm; a standalone server keeps
+	// its arms in memory, so a decision writes nothing.
+	var armsDB *sql.DB
+	if cluster != nil {
+		armsDB = db
+	}
+	s.decisionArms = rt.NewDecisionArms(s.ctx, armsDB, s.now, node, s.log, &s.wg)
 	s.clearOwnDecisionArms()
 	s.loadDownloads()
 	s.wg.Add(1)
 	go s.writeDownloads(s.downloadPersistence())
-	s.scheduleDownloads()
+	// Only restored downloads need scheduling; an empty queue starts
+	// nothing and wakes no writer.
+	if len(s.downloads.AllItems()) > 0 {
+		s.scheduleDownloads()
+	}
 	s.wg.Add(1)
 	go s.janitor()
 	if s.cl != nil {
@@ -462,6 +501,9 @@ func (s *Server) getSectionsCtx(ctx context.Context) []Section {
 func (s *Server) loadSections(ctx context.Context) []Section {
 	if ctx == nil {
 		ctx = s.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
 	}
 	// Stored publication is authoritative even when the last library was deleted.
 	if secs := s.publishedKindSections(ctx); secs != nil {
@@ -528,6 +570,12 @@ func (s *Server) bindHost(h frontend.Host) {
 	if h.LiveTV != nil {
 		curHost.LiveTV = h.LiveTV
 		curSvc.liveTV = h.LiveTV
+	}
+	if h.VelaPlayback != nil {
+		curHost.VelaPlayback = h.VelaPlayback
+	}
+	if h.Events != nil {
+		curHost.Events = h.Events
 	}
 	if h.ClientSeen != nil {
 		curHost.ClientSeen = h.ClientSeen
@@ -618,6 +666,15 @@ func (s *Server) bindHost(h frontend.Host) {
 	if h.PageFreshness != nil {
 		curHost.PageFreshness = h.PageFreshness
 	}
+	if h.StrictViewer != nil {
+		curHost.StrictViewer = h.StrictViewer
+	}
+	if h.BeginPageBuild != nil {
+		curHost.BeginPageBuild = h.BeginPageBuild
+	}
+	if h.BrowseBoundary != nil {
+		curHost.BrowseBoundary = h.BrowseBoundary
+	}
 	if h.TrackPreferences != nil {
 		curHost.TrackPreferences = h.TrackPreferences
 		curSvc.trackPrefs = h.TrackPreferences
@@ -640,6 +697,9 @@ func (s *Server) bindHost(h frontend.Host) {
 	}
 	if h.Experience != nil {
 		curHost.Experience = h.Experience
+	}
+	if h.TitleNames != nil {
+		curHost.TitleNames = h.TitleNames
 	}
 	if h.LazyStreams != nil {
 		curHost.LazyStreams = h.LazyStreams
@@ -703,8 +763,6 @@ func (s *Server) attachExperienceLocked(exp frontend.Experience, curSvc *hostSer
 		if _, hasRev, _ := exp.HomeRevision(s.ctx, nil); hasRev {
 			hc := newHomeCache()
 			s.homePtr.Store(hc)
-			s.wg.Add(1)
-			go s.homeRefresher()
 		}
 	}
 	secs := s.buildSections()
@@ -716,6 +774,14 @@ func (s *Server) policy() frontend.AccessPolicy {
 		return nil
 	}
 	return s.getHost().ViewerPolicy
+}
+
+func (s *Server) listingPolicy() frontend.ListingPolicy {
+	if s == nil {
+		return nil
+	}
+	policy, _ := s.getHost().ViewerPolicy.(frontend.ListingPolicy)
+	return policy
 }
 
 func (s *Server) listUsers(ctx context.Context) ([]frontend.User, error) {
@@ -767,8 +833,8 @@ func (s *Server) vibeSearch() frontend.VibeSearcher { return s.exp().VibeSearchS
 func (s *Server) searchSources() frontend.SearchSources {
 	return s.exp().SearchSources()
 }
-func (s *Server) favoriteShows() func(context.Context, *frontend.User) (map[frontend.RatingKey]bool, error) {
-	return s.exp().FavoriteShowsFunc()
+func (s *Server) favoriteShowsFor() func(context.Context, *frontend.User, []frontend.RatingKey) (map[frontend.RatingKey]bool, error) {
+	return s.exp().FavoriteShowsForFunc()
 }
 func (s *Server) filterAvailable() func(context.Context, []frontend.Title) []frontend.Title {
 	return s.exp().FilterAvailableFunc()
@@ -888,6 +954,10 @@ func (s *Server) Done() <-chan struct{} { return s.ctx.Done() }
 // Close stops background goroutines and disconnects notification clients.
 func (s *Server) Close() error {
 	s.once.Do(func() {
+		s.titlePages.mu.Lock()
+		s.titlePages.closed = true
+		s.titlePages.mu.Unlock()
+		s.unauthorized.Swap(nil).Close()
 		s.subtitleAdmissionMu.Lock()
 		s.subtitleAdmissionClosed = true
 		s.subtitleAdmissionMu.Unlock()
@@ -895,6 +965,15 @@ func (s *Server) Close() error {
 		s.pluginShelvesClosed = true
 		s.pluginShelfReadsMu.Unlock()
 		s.companion.stop()
+		home := s.homeCache()
+		if home != nil {
+			home.mu.Lock()
+			home.closing = true
+			home.mu.Unlock()
+		}
+		s.guidResolveMu.Lock()
+		s.guidResolveClosed = true
+		s.guidResolveMu.Unlock()
 		s.pauseDownloads(true)
 		s.liveDiscovery.mu.Lock()
 		s.liveDiscovery.closed = true
@@ -906,6 +985,7 @@ func (s *Server) Close() error {
 		s.liveGuideDay.close()
 
 		s.notifier.close()
+		s.restartHLS.close()
 		s.wg.Wait()
 		s.drainShelves()
 		s.clearOwnDecisionArms()
@@ -1130,13 +1210,42 @@ func (s *Server) sectionByID(id int) (Section, bool) {
 	return s.sectionByIDCtx(s.ctx, id)
 }
 
-func (s *Server) sectionByIDCtx(ctx context.Context, id int) (Section, bool) {
-	for _, sec := range s.withLibraryTitles(s.getSectionsCtx(ctx)) {
-		if sec.ID == id {
-			return sec, true
+type sectionIndex struct {
+	ordered   []Section
+	byID      map[int]Section
+	byLibrary map[frontend.LibraryID]Section
+}
+
+func (s *Server) sectionsByID(ctx context.Context) sectionIndex {
+	index, _ := reqmemo.Do(ctx, "plex:section-index", func() (sectionIndex, error) {
+		ordered := s.withLibraryTitles(s.getSectionsCtx(ctx))
+		index := sectionIndex{ordered: ordered, byID: make(map[int]Section, len(ordered)), byLibrary: make(map[frontend.LibraryID]Section, len(ordered))}
+		for _, sec := range ordered {
+			if _, ok := index.byID[sec.ID]; !ok {
+				index.byID[sec.ID] = sec
+			}
+			for _, id := range []frontend.LibraryID{sec.LibraryID, frontend.LibraryID(sec.ID)} {
+				if _, ok := index.byLibrary[id]; !ok {
+					index.byLibrary[id] = sec
+				}
+			}
 		}
+		return index, nil
+	})
+	return index
+}
+
+func (s *Server) sectionByIDCtx(ctx context.Context, id int) (Section, bool) {
+	if !reqmemo.Active(ctx) {
+		for _, sec := range s.withLibraryTitles(s.getSectionsCtx(ctx)) {
+			if sec.ID == id {
+				return sec, true
+			}
+		}
+		return Section{}, false
 	}
-	return Section{}, false
+	sec, ok := s.sectionsByID(ctx).byID[id]
+	return sec, ok
 }
 
 // sectionFor returns the section an item of type t lives in.
@@ -1185,24 +1294,45 @@ func (s *Server) userSections(u *frontend.User) []Section {
 }
 
 func (s *Server) userSectionsCtx(ctx context.Context, u *frontend.User) []Section {
-	secs := s.withLibraryTitles(s.getSectionsCtx(ctx))
-	if u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner {
-		return secs
-	}
-	var out []Section
-	for _, sec := range secs {
-		if frontend.SectionAllowed(u, sec.ID) {
-			out = append(out, sec)
+	return s.viewerSectionAccess(ctx, u).ordered
+}
+
+type sectionAccess struct {
+	ordered []Section
+	byID    map[int]Section
+}
+
+func (s *Server) viewerSectionAccess(ctx context.Context, u *frontend.User) sectionAccess {
+	access, _ := reqmemo.Do(ctx, fmt.Sprintf("plex:section-access:%p", u), func() (sectionAccess, error) {
+		index := s.sectionsByID(ctx)
+		if u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner {
+			return sectionAccess{ordered: index.ordered, byID: index.byID}, nil
 		}
-	}
-	return out
+		access := sectionAccess{byID: make(map[int]Section, len(u.AllowedLibraries))}
+		for _, sec := range index.ordered {
+			if frontend.SectionAllowed(u, sec.ID) {
+				access.ordered = append(access.ordered, sec)
+				access.byID[sec.ID] = sec
+			}
+		}
+		return access, nil
+	})
+	return access
 }
 
 func (s *Server) canSeeSection(u *frontend.User, id int) bool {
-	return s.canSeeSectionCtx(s.ctx, u, id)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.canSeeSectionCtx(ctx, u, id)
 }
 
 func (s *Server) canSeeSectionCtx(ctx context.Context, u *frontend.User, id int) bool {
+	if reqmemo.Active(ctx) {
+		_, ok := s.viewerSectionAccess(ctx, u).byID[id]
+		return ok
+	}
 	for _, sec := range s.getSectionsCtx(ctx) {
 		if sec.ID == id {
 			return u == nil || len(u.AllowedLibraries) == 0 || u.IsOwner || frontend.SectionAllowed(u, sec.ID)
@@ -1213,6 +1343,7 @@ func (s *Server) canSeeSectionCtx(ctx context.Context, u *frontend.User, id int)
 
 func (s *Server) expireTranscodes(now time.Time, ttl time.Duration) {
 	for _, id := range s.transcodes.expire(now, ttl) {
+		s.deleteRestartHLS(id)
 		s.revokeReadCapability(id)
 	}
 }
@@ -1238,6 +1369,7 @@ func (s *Server) janitor() {
 			s.playbackOwners.Expire(now, 2*time.Hour)
 			s.extraPlay.expire(now, 2*time.Hour)
 			s.expireTerminations(now, terminationTTL)
+			s.expireLiveReports(now)
 			s.refreshDecisionArms(now)
 			s.starts.Expire(now)
 			expired := s.expirePlaybackActivities(now, 3*time.Minute)

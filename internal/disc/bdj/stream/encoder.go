@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
 )
 
@@ -314,7 +315,7 @@ func (e *encoderPipeline) runOnce(ctx context.Context, ffmpegBin, accel string, 
 	e.metrics.ResetEncoderRun()
 
 	args := buildFFmpegArgs(e.cfg, accel, canvasW, canvasH, v)
-	cmd := exec.Command(ffmpegBin, args...)
+	cmd := encguard.Guard(exec.Command(ffmpegBin, args...))
 	mediaproc.Prepare(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -340,10 +341,16 @@ func (e *encoderPipeline) runOnce(ctx context.Context, ffmpegBin, accel string, 
 		_ = cmd.Wait()
 		return false, fmt.Errorf("bdj/stream: own ffmpeg process: %w", ownErr)
 	}
+	waited := false
 	defer func() {
 		mediaproc.Stop(cmd)
 		if cleanup != nil {
 			cleanup()
+		}
+		if !waited {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = cmd.Wait()
 		}
 	}()
 
@@ -386,6 +393,7 @@ func (e *encoderPipeline) runOnce(ctx context.Context, ffmpegBin, accel string, 
 	}()
 
 	wg.Wait()
+	waited = true
 	waitErr := cmd.Wait()
 
 	if resizedFlag {

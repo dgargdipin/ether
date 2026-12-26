@@ -44,6 +44,7 @@ func addMatrixPlexLiveCoverage(c *Client) {
 		provider + "/library/search?query=Fixture&limit=24",
 		provider + "/watchnow", provider + "/watchnow/all?limit=24",
 		provider + "/watchnow/tonight?limit=24", provider + "/watchnow/categories/sports?limit=24",
+		provider + "/watchnow/categories/sports/channels?limit=24",
 	} {
 		if path != "/livetv/epg/channels" && path != provider+"/hubs?count=12" && !strings.HasPrefix(path, provider+"/grid?") {
 			c.Steps = append(c.Steps, Step{Name: "live GET " + path, Class: classGuide, Path: path})

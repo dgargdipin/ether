@@ -262,16 +262,13 @@ func (s *Tickets) Consume(ctx context.Context, surface, purpose, digest string) 
 
 // PruneExpired performs bounded maintenance independently of issuance. Only
 // expired rows are deleted; the outer predicate protects concurrent renewal.
-// Failure leaves the remaining work for the next pass.
+// Failure leaves the remaining work for the next pass. An idle pass, with
+// nothing expired, takes no writer turn.
 func PruneExpired(ctx context.Context, db *sql.DB, now time.Time) (int64, error) {
 	if db == nil {
 		return 0, errors.New("capability: database required")
 	}
 	ms := now.UnixMilli()
-	res, err := db.ExecContext(ctx, `DELETE FROM capability_headers WHERE namespace=? AND expires<=? AND digest IN (SELECT digest FROM capability_headers WHERE namespace=? AND expires<=? ORDER BY expires,digest LIMIT ?)`, ticketNamespace, ms, ticketNamespace, ms, ticketMaintenanceMax)
-	if err != nil {
-		return 0, err
-	}
-	m, err := res.RowsAffected()
-	return m, err
+	return store.ExecIfAny(ctx, db, `SELECT 1 FROM capability_headers WHERE namespace=? AND expires<=?`, []any{ticketNamespace, ms},
+		`DELETE FROM capability_headers WHERE namespace=? AND expires<=? AND digest IN (SELECT digest FROM capability_headers WHERE namespace=? AND expires<=? ORDER BY expires,digest LIMIT ?)`, ticketNamespace, ms, ticketNamespace, ms, ticketMaintenanceMax)
 }

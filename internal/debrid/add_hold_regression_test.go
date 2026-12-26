@@ -21,61 +21,88 @@ func acquireHoldRelease(t *testing.T, ctx context.Context, rd *realDebrid, n int
 	}
 }
 
+// The try after a wait is accepted: the ladder resets, so the next refusal
+// marks its release again and starts the first, short wait.
 func TestRDHoldRegressionSuccessfulAddResetsDeclines(t *testing.T) {
 	_, rd := newRefusingRD(t, hashN(1), hashN(3))
+	clock := newRDTestClock(rd.pace)
+	start := clock.now()
 	acquireHoldRelease(t, t.Context(), rd, 1, ErrBlockedHash)
+	clock.set(start.Add(2 * time.Minute))
 	acquireHoldRelease(t, t.Context(), rd, 2, nil)
 	acquireHoldRelease(t, t.Context(), rd, 3, ErrBlockedHash)
+	clock.set(start.Add(4 * time.Minute))
 	acquireHoldRelease(t, t.Context(), rd, 4, nil)
 }
 
-func TestRDHoldRegressionFirstVerdictExpiresWithHold(t *testing.T) {
+// The release whose refusal started the wait is marked for a few hours,
+// and a refusal during the wait no longer shortens that mark.
+func TestRDHoldRegressionFirstVerdictIsShort(t *testing.T) {
 	for _, durable := range []bool{false, true} {
 		t.Run(map[bool]string{false: "memory", true: "database"}[durable], func(t *testing.T) {
-			_, rd := newRefusingRD(t, hashN(1), hashN(2))
+			f, rd := newRefusingRD(t, hashN(1), hashN(2))
 			if durable {
 				rd = holdTestProvider(rd, store.OpenTest(t))
 			}
 			rd.pace.configureRDAdds(0, []time.Duration{time.Minute})
+			clock := newRDTestClock(rd.pace)
+			start := clock.now()
 			acquireHoldRelease(t, t.Context(), rd, 1, ErrBlockedHash)
 			key := answerKey{hash: hashN(1)}
-			if got := rd.pace.answer(t.Context(), key, time.Now()); got.expires.Before(time.Now().Add(6 * 24 * time.Hour)) {
-				t.Fatalf("isolated block expiry = %v, want seven days", got.expires)
+			if got := rd.pace.answer(t.Context(), key, start); got.verdict != answerBlockedHash || !got.expires.Equal(start.Add(6*time.Hour)) {
+				t.Fatalf("first mark = %q until +%v, want %v", got.verdict, got.expires.Sub(start), 6*time.Hour)
 			}
-			acquireHoldRelease(t, t.Context(), rd, 2, errRDAddPaused)
-			if got := rd.pace.answer(t.Context(), key, time.Now()); got.verdict != answerBlockedHash {
-				t.Fatalf("during hold: verdict = %q", got.verdict)
+			acquireHoldRelease(t, core.WithExplicitPlay(t.Context()), rd, 2, errRDAddPaused)
+			if f.addCount(hashN(2)) != 1 {
+				t.Fatal("second refusal never sent")
 			}
-			if got := rd.pace.answer(t.Context(), key, time.Now().Add(time.Minute+time.Second)); got.verdict != "" {
-				t.Fatalf("after hold: verdict = %q", got.verdict)
+			if got := rd.pace.answer(t.Context(), key, start.Add(time.Minute+time.Second)); got.verdict != answerBlockedHash {
+				t.Fatalf("after the wait: verdict = %q", got.verdict)
+			}
+			if got := rd.pace.answer(t.Context(), answerKey{hash: hashN(2)}, start); got.verdict != "" {
+				t.Fatalf("release asked during the wait: verdict = %q", got.verdict)
 			}
 		})
 	}
 }
 
+// A background refusal can start a short wait but cannot escalate it.
 func TestRDHoldRegressionBackgroundDeclines(t *testing.T) {
-	t.Run("starts streak", func(t *testing.T) {
-		_, rd := newRefusingRD(t, hashN(1), hashN(2))
-		bg := core.WithNextEpisodePreparation(t.Context(), core.EpisodeKey(1, 1, 1), func() bool { return true })
+	bg := core.WithNextEpisodePreparation(t.Context(), core.EpisodeKey(1, 1, 1), func() bool { return true })
+	t.Run("starts a wait", func(t *testing.T) {
+		f, rd := newRefusingRD(t, hashN(1), hashN(2))
+		clock := newRDTestClock(rd.pace)
 		acquireHoldRelease(t, bg, rd, 1, ErrBlockedHash)
-		acquireHoldRelease(t, t.Context(), rd, 2, ErrBlockedHash)
-	})
-	t.Run("triggers hold", func(t *testing.T) {
-		_, rd := newRefusingRD(t, hashN(1), hashN(2))
-		bg := core.WithNextEpisodePreparation(t.Context(), core.EpisodeKey(1, 1, 1), func() bool { return true })
-		acquireHoldRelease(t, t.Context(), rd, 1, ErrBlockedHash)
-		acquireHoldRelease(t, bg, rd, 2, ErrBlockedHash)
+		acquireHoldRelease(t, core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), rd, 2, errRDAddPaused)
+		if f.addCount(hashN(2)) != 0 {
+			t.Fatal("an add was sent during the wait")
+		}
+		clock.set(clock.now().Add(2 * time.Minute))
 		acquireHoldRelease(t, t.Context(), rd, 3, nil)
 	})
-	t.Run("steps up expired hold", func(t *testing.T) {
-		_, rd := newRefusingRD(t, hashN(1), hashN(2), hashN(3))
-		rd.pace.configureRDAdds(0, []time.Duration{time.Millisecond, time.Hour})
-		bg := core.WithNextEpisodePreparation(t.Context(), core.EpisodeKey(1, 1, 1), func() bool { return true })
+	t.Run("waits like the rest", func(t *testing.T) {
+		f, rd := newRefusingRD(t, hashN(1), hashN(2))
+		clock := newRDTestClock(rd.pace)
 		acquireHoldRelease(t, t.Context(), rd, 1, ErrBlockedHash)
-		acquireHoldRelease(t, t.Context(), rd, 2, errRDAddPaused)
-		time.Sleep(time.Millisecond)
-		acquireHoldRelease(t, bg, rd, 3, ErrBlockedHash)
-		acquireHoldRelease(t, t.Context(), rd, 4, nil)
+		acquireHoldRelease(t, bg, rd, 2, errRDAddPaused)
+		if f.addCount(hashN(2)) != 0 {
+			t.Fatal("a background add was sent during the wait")
+		}
+		clock.set(clock.now().Add(2 * time.Minute))
+		acquireHoldRelease(t, t.Context(), rd, 3, nil)
+	})
+	t.Run("background after a foreground refusal", func(t *testing.T) {
+		_, rd := newRefusingRD(t, hashN(1), hashN(3))
+		clock := newRDTestClock(rd.pace)
+		start := clock.now()
+		acquireHoldRelease(t, t.Context(), rd, 1, ErrBlockedHash)
+		clock.set(start.Add(2 * time.Minute))
+		acquireHoldRelease(t, bg, rd, 3, errRDAddPaused)
+		if got := rd.pace.answer(t.Context(), answerKey{hash: hashN(3)}, clock.now()); got.verdict != "" {
+			t.Fatalf("background refusal on active ladder marked release: %q", got.verdict)
+		}
+		clock.set(start.Add(3 * time.Minute))
+		acquireHoldRelease(t, core.WithExplicitPlay(t.Context()), rd, 4, nil)
 	})
 }
 
@@ -119,20 +146,41 @@ func TestRDHoldRegressionPersistsAcrossRestart(t *testing.T) {
 	_, rd := newRefusingRD(t, hashN(1), hashN(2))
 	db := store.OpenTest(t)
 	before := holdTestProvider(rd, db)
+	clock := newRDTestClock(before.pace)
 	acquireHoldRelease(t, t.Context(), before, 1, ErrBlockedHash)
-	acquireHoldRelease(t, t.Context(), before, 2, errRDAddPaused)
+	acquireHoldRelease(t, core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), before, 2, errRDAddPaused)
 	after := holdTestProvider(rd, db)
-	acquireHoldRelease(t, t.Context(), after, 3, errRDAddPaused)
+	after.pace.rdNow = clock.now
+	acquireHoldRelease(t, core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), after, 3, errRDAddPaused)
+	play := core.WithExplicitPlay(t.Context())
+	clock.set(clock.now().Add(2 * time.Minute))
+	acquireHoldRelease(t, play, after, 2, errRDAddPaused)
+	restarted := holdTestProvider(rd, db)
+	restarted.pace.rdNow = clock.now
+	acquireHoldRelease(t, play, restarted, 3, errRDAddPaused)
+	clock.set(clock.now().Add(5 * time.Minute))
+	acquireHoldRelease(t, play, restarted, 3, nil)
 }
 
 func TestRDHoldRegressionSharedAcrossNodes(t *testing.T) {
 	t.Run("declines and hold", func(t *testing.T) {
-		_, rd := newRefusingRD(t, hashN(1), hashN(2))
+		_, rd := newRefusingRD(t, hashN(1), hashN(2), hashN(3))
 		db := sharedDB(t)
 		a, b := holdTestProvider(rd, db), holdTestProvider(rd, db)
+		clock := newRDTestClock(a.pace)
+		b.pace.rdNow = clock.now
 		acquireHoldRelease(t, t.Context(), a, 1, ErrBlockedHash)
-		acquireHoldRelease(t, t.Context(), b, 2, errRDAddPaused)
-		acquireHoldRelease(t, t.Context(), a, 3, errRDAddPaused)
+		acquireHoldRelease(t, core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), b, 2, errRDAddPaused)
+		acquireHoldRelease(t, core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), a, 3, errRDAddPaused)
+		play := core.WithExplicitPlay(t.Context())
+		clock.set(clock.now().Add(2 * time.Minute))
+		acquireHoldRelease(t, play, a, 2, errRDAddPaused)
+		acquireHoldRelease(t, play, b, 4, errRDAddPaused)
+		clock.set(clock.now().Add(5 * time.Minute))
+		acquireHoldRelease(t, play, b, 3, errRDAddPaused)
+		acquireHoldRelease(t, play, a, 4, errRDAddPaused)
+		clock.set(clock.now().Add(15 * time.Minute))
+		acquireHoldRelease(t, play, a, 4, nil)
 	})
 	t.Run("spacing", func(t *testing.T) {
 		_, rd := newRefusingRD(t)

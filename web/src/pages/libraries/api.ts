@@ -55,6 +55,7 @@ export interface ResolvedAppPresentation {
 
 export interface ResolvedPresentations {
   mediaClass: MediaClass;
+  metadataOnly?: boolean;
   adapterOnly?: boolean;
   effective: Presentations;
   available: Presentations;
@@ -128,7 +129,14 @@ export interface LibraryTabPreviewItem {
   year?: number;
   poster?: string;
   posterPath?: string;
-  art?: { role: string; url: string; width?: number; height?: number }[];
+  art?: {
+    role: string;
+    url?: string;
+    blobRef?: string;
+    proxyUrl?: string;
+    width?: number;
+    height?: number;
+  }[];
 }
 
 export interface LibraryTabPreviewCollection {
@@ -221,6 +229,8 @@ export interface KindField {
   label: string;
   indexed?: boolean;
   enum?: string[];
+  presence?: boolean;
+  facetValues?: string[];
   values?: string[];
   rules?: boolean;
 }
@@ -228,6 +238,7 @@ export interface MediaKind {
   key: string;
   label: string;
   media?: MediaClass;
+  metadataOnly?: boolean;
   library: {
     catalogueField?: string;
     name: string;
@@ -313,13 +324,20 @@ export interface ContentIntegration {
   locks?: Record<string, string>;
 }
 
+export interface CatalogueKindCounts {
+  titles?: number;
+  matched: number;
+  unmatched: number;
+  listed: number;
+}
+
 export interface CatalogueSource {
   logo?: string;
   lastError?: string;
   id: string;
   name: string;
   owner: string;
-  group: "builtin" | "plugin" | "stremio" | "arr" | "list" | "collection";
+  group: "builtin" | "plugin" | "stremio" | "arr" | "iptv" | "list" | "collection" | "folder";
   descriptor?: SourceDescriptor;
   parameters?: Source;
   integrationId?: string;
@@ -331,6 +349,10 @@ export interface CatalogueSource {
   listed?: number;
   /** Most items one sync reads (the plugin's "Titles per list"). */
   limit?: number;
+  /** Entries from this source that could not be matched to a TMDB title. */
+  unmatched?: number;
+  /** Per-media-type matched, unmatched, and total entry counts (e.g. IPTV VOD). */
+  kindCounts?: Record<string, CatalogueKindCounts>;
   pluginId?: string;
   kindKey?: string;
   kindLabel?: string;
@@ -365,6 +387,7 @@ export interface Library {
   collectionId?: number;
   rules?: VisibilityRule[];
   visibilityDefault?: string;
+  showSpecials?: boolean;
   /** Owner card-shape choice ("poster" | "landscape" | "square"); omitted/"" = default. */
   cardShape?: "" | LibraryCardShape;
   present?: Presentations;
@@ -419,7 +442,14 @@ export interface KindItem {
   playable?: boolean;
   childCount?: number;
   leafCount?: number;
-  art?: { role: string; url: string; width?: number; height?: number }[];
+  art?: {
+    role: string;
+    url?: string;
+    blobRef?: string;
+    proxyUrl?: string;
+    width?: number;
+    height?: number;
+  }[];
   fields?: Record<string, unknown>;
   etag?: string;
 }
@@ -464,7 +494,7 @@ export interface SetupStepSpec {
   optional?: boolean;
   grant?: "folders";
   appToken?: string;
-  pairing?: { start: string; poll: string };
+  pairing?: { adapter: string } | { start: string; poll: string };
   link?: string;
   linkLabel?: string;
 }
@@ -502,6 +532,7 @@ export interface PluginSetup extends SetupCopy {
   settings: Record<string, unknown>;
   schema: Record<string, unknown> | null;
   settingLocks?: Record<string, string>;
+  integrationSettingPresence?: Record<string, boolean>;
   kinds: MediaKind[];
   libraries: Library[];
 }
@@ -514,10 +545,14 @@ export interface LibraryKind {
 
 export function libraryKindLabel(kind: LibraryKind): string {
   switch (kind.label) {
+    case "Movies & TV shows":
+      return t("Movies & TV shows");
     case "Movies":
       return t("Movies");
     case "TV shows":
       return t("TV shows");
+    case "Home videos":
+      return t("Home videos");
     default:
       return kind.label;
   }
@@ -608,6 +643,7 @@ export const librariesApi = {
     present?: Presentations,
     sources?: string[],
     metadataSource?: string,
+    folderPaths?: string[],
   ) =>
     apiFetch<Library>("/libraries", {
       method: "POST",
@@ -618,6 +654,7 @@ export const librariesApi = {
         visibilityDefault,
         sources,
         metadataSource,
+        folderPaths,
         ...(present ? { present } : {}),
       }),
     }),
@@ -784,6 +821,16 @@ export const librariesApi = {
       `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/action?locale=${encodeURIComponent(locale)}`,
       { method: "POST" },
     ),
+  completeAdapterSetupPairing: (
+    plugin: string,
+    step: string,
+    viewerId: number,
+    signal: AbortSignal,
+  ) =>
+    apiFetch<{ paired: boolean }>(
+      `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/pairing/complete`,
+      { method: "POST", body: JSON.stringify({ viewerId }), signal },
+    ),
   startSetupPairing: (plugin: string, step: string, locale: string, signal: AbortSignal) =>
     apiFetch<SetupPairingSession>(
       `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/pairing/start?locale=${encodeURIComponent(locale)}`,
@@ -836,7 +883,7 @@ export function publishedTo(lib: Library): string[] {
 
 export function artUrl(item: KindItem, role = "poster"): string {
   const hit = item.art?.find((a) => a.role === role) ?? item.art?.[0];
-  return hit && /^https?:\/\//.test(hit.url) ? hit.url : "";
+  return hit?.proxyUrl ?? (hit?.url && /^https?:\/\//.test(hit.url) ? hit.url : "");
 }
 
 /**

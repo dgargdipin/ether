@@ -77,7 +77,11 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
   const originPage = origin.get("page") ?? start?.page ?? null;
   const viewer = origin.get("editing") ?? start?.editing ?? null;
   const viewerContext = Boolean(viewer && viewer !== "everyone");
-  const placement = viewer ? { viewer } : undefined;
+  const position = origin.get("position") ?? undefined;
+  const placement =
+    viewer || originPage
+      ? { viewer: viewer ?? "", page: originPage ?? undefined, position }
+      : undefined;
   const pages = useAsync(
     () => (originPage || start?.fromLibrary ? api.pages() : Promise.resolve([])),
     [originPage, start?.fromLibrary],
@@ -225,7 +229,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
       <div className="space-y-1 text-xs text-fg-muted">
         <p>{t("Similar to the built-in row {name}", { name: t(builtIn.name) })}</p>
         <Link
-          className="inline-flex min-h-6 items-center font-medium text-primary underline"
+          className="inline-flex min-h-6 items-center font-medium text-primary underline max-md:min-h-10"
           to={addToPageHref(builtIn.id, placement)}
         >
           {t("Use built-in row")}
@@ -377,16 +381,16 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
       leading={
         <Link
           to={galleryParams.size ? `/collections?${galleryParams}` : "/collections"}
-          className="inline-flex items-center gap-1 rounded text-sm font-medium text-fg-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-ring"
+          className="inline-flex items-center gap-1 rounded text-sm font-medium text-fg-muted hover:text-fg focus-visible:outline-2 focus-visible:outline-ring max-md:min-h-10"
         >
           <ChevronLeft className="size-4 rtl:rotate-180" aria-hidden /> {t("Collections")}
         </Link>
       }
     >
-      <div ref={scroller} className="app-scroll min-h-0 flex-1 overflow-y-auto">
-        <div className="sticky top-0 z-20 border-b border-border bg-surface px-4 py-3 sm:px-6">
+      <div ref={scroller} className="app-scroll min-h-0 flex-1 lg:overflow-y-auto">
+        <div className="z-20 border-b border-border bg-surface px-4 py-3 sm:px-6 lg:sticky lg:top-0">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-2">
-            <div className="relative min-w-0 flex-1 basis-40 sm:max-w-sm">
+            <div className="relative min-w-0 flex-1 basis-full sm:basis-40 sm:max-w-sm">
               <Search
                 className="pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-fg-subtle"
                 aria-hidden
@@ -432,6 +436,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
             )}
             <ToolbarPicker
               ariaLabel={t("Template category")}
+              className="max-w-full"
               value={activeCategory}
               onChange={setCategory}
               maxHeight={680}
@@ -467,7 +472,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                 {tn(successIds.length, "{count} collection added", "{count} collections added")}
               </span>
               <Link
-                className="font-medium text-primary underline"
+                className="font-medium text-primary underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
                 to={
                   successIds.length === 1
                     ? addToPageHref(successIds[0]!, placement)
@@ -648,7 +653,7 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
                       key={item.templateId}
                       className="rounded-lg border border-border px-3 py-2 text-sm"
                     >
-                      <label className="flex items-center gap-2">
+                      <label className="flex items-center gap-2 max-md:min-h-10">
                         <input
                           type="checkbox"
                           className="accent-primary"

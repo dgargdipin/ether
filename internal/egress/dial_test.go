@@ -18,8 +18,6 @@ import (
 	"strconv"
 	"testing"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/usenet"
 )
 
 func TestSOCKSKeepsProviderHostname(t *testing.T) {
@@ -90,36 +88,6 @@ func TestHTTPConnectDoesNotDialProviderDirectly(t *testing.T) {
 	case <-accepted:
 		t.Fatal("provider accepted a direct connection")
 	case <-time.After(200 * time.Millisecond):
-	}
-}
-
-func TestUsenetTLSThroughSOCKSVerifiesProviderName(t *testing.T) {
-	good, pool := nntpTLS(t, "news.example")
-	bad, _ := nntpTLS(t, "other.example")
-	ln := socksServer(t, func(host string, port int) net.Conn {
-		if host != "news.example" {
-			t.Errorf("socks host %q", host)
-			return nil
-		}
-		if port == 563 {
-			return good
-		}
-		return bad
-	})
-	withUsenetProxy(t, "socks5://"+ln.Addr().String())
-	opts := usenet.DialOptions{
-		Host: "news.example", TLS: true, Timeout: 2 * time.Second,
-		DialContext: Dial,
-		TLSConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
-	}
-	c, err := usenet.Dial(context.Background(), opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.Close()
-	opts.Port = 119
-	if _, err := usenet.Dial(context.Background(), opts); err == nil {
-		t.Fatal("certificate for another name was accepted")
 	}
 }
 

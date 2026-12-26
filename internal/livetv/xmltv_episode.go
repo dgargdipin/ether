@@ -46,6 +46,7 @@ func applyXMLTVEpisode(item *Item, p xmlProgramme) {
 			}
 		}
 	}
+	item.Live = item.Live || p.Live != nil
 	if p.New != nil || p.Premiere != nil {
 		item.Premiere = true
 	}

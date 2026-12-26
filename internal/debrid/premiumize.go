@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -161,19 +162,37 @@ func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 		return nil, err
 	}
 	hit, known := cached[strings.ToLower(req.InfoHash)]
+	if req.reconcileTransfer && !hit {
+		// A send withdrawn during the cache check hands the claim back: the
+		// request goes on under its own cached-only setting.
+		o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner)
+		if o == nil || !o.handedBack(ctx) {
+			return nil, errKeepUnconfirmed
+		}
+		req.reconcileTransfer, req.CachedOnly = false, req.cachedOnlyBefore
+	}
 	if !known && req.CachedOnly {
 		return nil, ErrTransient
 	}
 	if !hit {
 		if !req.CachedOnly {
 			// Queue a cloud download for later; playback never waits for it.
+			// The transfer id is kept only on the claim: Acquire works from
+			// the cache check and directdl, never from a transfer.
+			var out struct {
+				ID json.RawMessage `json:"id"` // any JSON value: never fails the decode
+			}
 			add := apiRequest{method: http.MethodPost, path: "/transfer/create", form: url.Values{"src": {req.Magnet}}}
 			if len(req.torrentData) > 0 {
 				add = torrentUpload("/transfer/create", "src", req.torrentData)
 			}
-			if err := p.do(ctx, add, nil); err != nil {
+			att := req.claims.begin()
+			if err := p.do(att.bind(ctx), add, &out); err != nil {
+				keepAddRejected(ctx, err)
+				att.fail(err)
 				return nil, fmt.Errorf("premiumize: create transfer: %w", err)
 			}
+			att.ack(claimAnswer{itemKind: itemTransfer, altID: rawID(out.ID)})
 			return nil, &untrackedPending{err: fmt.Errorf("premiumize: %w", core.ErrNotCached)}
 		}
 		return nil, fmt.Errorf("premiumize: %w", core.ErrNotCached)
@@ -206,7 +225,9 @@ func (p *premiumize) Link(ctx context.Context, h Handle) (DirectLink, error) {
 		}
 		return DirectLink{}, err
 	}
-	f, err := sameFile(Payload{Path: h.Path, Size: h.Size})(files)
+	// The chosen path came from this endpoint. Its next answer must still
+	// contain that file, even if a sibling has the same name and size.
+	f, err := exactFile(files, h.Path, h.Size)
 	if err != nil {
 		return DirectLink{}, err
 	}
@@ -228,4 +249,17 @@ func (p *premiumize) Account(ctx context.Context) (Account, error) {
 		a.Expires = time.Unix(out.PremiumUntil, 0)
 	}
 	return a, nil
+}
+
+// rawID is a JSON string or number as text; "" for null or anything else.
+func rawID(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var n json.Number
+	if json.Unmarshal(raw, &n) == nil {
+		return n.String()
+	}
+	return ""
 }

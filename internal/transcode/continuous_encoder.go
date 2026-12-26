@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,13 +16,16 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 var _ ContinuousRunner = (*Manager)(nil)
 
 type continuousEncoder struct {
-	speed atomic.Uint64
+	speed   atomic.Uint64
+	retunes continuousRetunes
+	skipped int64 // input ticks lost to restarts; scheduler only
 	*continuousProcess
 	closeOnce     sync.Once
 	mu            sync.Mutex
@@ -32,7 +36,7 @@ type continuousEncoder struct {
 	hasRTXFailure bool
 	rtxFailed     continuousRTXAttemptKey
 	req           EncoderRequest
-	dir           string
+	dir           string // its own folder, or empty while it needs none (makeDir)
 	frames        chan RawFrame
 	writeMu       chan struct{}
 	tick          int64
@@ -60,6 +64,9 @@ func (e *continuousEncoder) SetSlotGroup(multiviewGroup string) {
 }
 
 func (e *continuousEncoder) setChild(c *continuousChild) {
+	if c != nil && e.index != nil {
+		e.index.beginGeneration(c.startSeq)
+	}
 	e.mu.Lock()
 	e.child = c
 	if c != nil && c.proc != nil && e.continuousProcess != nil {
@@ -103,17 +110,19 @@ func (e *continuousEncoder) writeError() error {
 func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, tick int64) error {
 	old := *child
 	err := old.failure()
-	if !old.rtx && (!old.hardware || e.forceCPU) {
+	if !old.rtx && (!old.hardware || e.forceCPU) || e.req.Route != "" {
 		return err
 	}
 	if old.rtx {
 		e.recordRTXFailure(old.attemptKey)
 	} else {
-		e.gpuFailover.reject(old.accel, "live hardware encoder failed")
+		e.gpuFailover.rejectEncoderFailure(e.m, runSpec{Accel: old.accel}, nil, err.Error(), "live hardware encoder failed")
 	}
 	e.m.log.Warn("continuous encoder exited; retrying", "session", e.req.SessionID, "tick", tick, "err", err)
 	old.retire()
-	// Include every fully published pair before choosing the replacement sequence.
+	// Nothing the old run still has in flight may arrive after this. Include
+	// every fully published pair before choosing the replacement sequence.
+	e.store.fence()
 	e.index.refresh()
 
 	resumeSeq := e.index.nextSeq()
@@ -127,6 +136,9 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	e.setChild(replacement)
 	e.index.setBandwidth(e.ordinaryBandwidthBps())
 	*child = replacement
+	// The pictures the old run held are lost, so the segments resume that much
+	// later on the input's clock. Cuts and policy follow the media.
+	e.skipped = tick - tsOffsetTick
 	return nil
 }
 
@@ -152,24 +164,20 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 		return nil, errors.New("transcode: continuous output requires AAC")
 	}
 	startSchedulerWatch(m.log)
-	ctx, slot, release, e := m.acquirePrioritySlotForGroup(ctx, SlotViewer, false, r.ClientCaps.MultiviewGroup)
+	ctx, slot, release, e := m.acquireChannelSlot(ctx, r)
 	if e != nil {
 		return nil, e
+	}
+	if r.Grant == nil && m.channels != nil {
+		// Ordinary renditions hold no reservation of their own; count them.
+		r.Grant = m.chargeChannelEncoder(r)
+		releaseSlot := release
+		release = func() { releaseSlot(); r.Grant.Release() }
 	}
 	ok := false
 	defer func() {
 		if !ok {
 			release()
-		}
-	}()
-	dir, e := os.MkdirTemp(m.tempDir, "continuous-")
-	if e != nil {
-		return nil, e
-	}
-	clean := true
-	defer func() {
-		if clean {
-			os.RemoveAll(dir)
 		}
 	}()
 	if r.StartSeq < 0 {
@@ -179,7 +187,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 		r.SessionID = randomHex(12)
 	}
 	encCtx, encCancel := context.WithCancel(ctx)
-	depth, releaseLookahead := ReserveRawLookahead(r.Source, 1, 8)
+	depth, releaseLookahead := ReserveRawLookahead(r.Source, 1, encoderLookahead(r.Source))
 	defer func() {
 		if !ok {
 			releaseLookahead()
@@ -188,7 +196,6 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 	enc := &continuousEncoder{
 		continuousProcess: &continuousProcess{ctx: encCtx, cancel: encCancel, done: make(chan struct{}), stderr: newTailBuffer(24)},
 		req:               r,
-		dir:               dir,
 		frames:            make(chan RawFrame, depth),
 		writeMu:           make(chan struct{}, 1),
 		stream:            newContinuousFanout(),
@@ -197,13 +204,23 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 		slot:              slot,
 	}
 	enc.index = newContinuousSegmentIndex(enc)
-	// Keep about 30 s of each container in memory: the live window clients
-	// read, served without touching the disk.
-	keep := int((30*time.Second + r.SegmentDuration - 1) / r.SegmentDuration)
-	enc.store, e = newBudgetedContinuousStore(dir, max(keep, enc.index.liveCount()), enc.index.kick, r.DVRCache, r.DVRWindow > 0)
+	if r.DVRCache == nil {
+		if e := enc.makeDir(); e != nil { // the store writes its files there
+			encCancel()
+			return nil, e
+		}
+	}
+	// Clients read the live window from memory, never from the disk.
+	enc.store, e = newBudgetedContinuousStore(enc.dir, enc.index.memoryCount(), enc.index.kick, r.DVRCache, r.DVRWindow > 0)
 	if e != nil {
 		encCancel()
+		_ = os.RemoveAll(enc.dir)
 		return nil, e
+	}
+	enc.store.onDestroy = func() {
+		if enc.dir != "" {
+			_ = removeAllRetry(enc.dir)
+		}
 	}
 	defer func() {
 		if !ok {
@@ -220,8 +237,8 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 	cleanup := sync.OnceFunc(func() {
 		release()
 		enc.stream.close()
+		enc.index.refresh()
 		enc.store.close()
-		_ = removeAllRetry(dir)
 	})
 
 	go enc.index.watch()
@@ -231,6 +248,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 	enc.workers.Add(1)
 	go func() {
 		defer enc.workers.Done()
+		defer enc.retunes.end()
 		defer releaseLookahead()
 		defer cleanup()
 		defer func() {
@@ -307,11 +325,34 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 				}
 			}
 
-			absTick := baseStart + tick
-			if tick > 0 && absTick >= steady && (absTick-steady)%g == 0 && enc.wantBoundarySwap(child) {
+			mediaTick := tick - enc.skipped
+			absTick := baseStart + mediaTick
+			if mediaTick > 0 && absTick >= steady && (absTick-steady)%g == 0 {
 				seq := int64(len(startup)) + (absTick-steady)/g
-				child.drainInputsAndWait(enc, seq)
-				next, swapErr := enc.startGeneration(seq, tick, tick)
+				var next *continuousChild
+				var swapErr error
+				finish := func() {
+					child.drainInputsAndWait(enc, seq)
+					if next := enc.index.nextSeq(); next < seq {
+						// A busy machine did not finish in time. Go on from the first
+						// segment that is missing, so none ever is.
+						enc.store.fence()
+						enc.index.refresh()
+						seq = enc.index.nextSeq()
+						start, _ := continuousSegmentFrames(r.Source, r.SegmentDuration, r.LiveSource, seq)
+						mediaTick = start - baseStart
+						enc.skipped = tick - mediaTick
+					}
+				}
+				if change := enc.retunes.take(); change != nil {
+					finish()
+					next, swapErr = enc.exchange(change, seq, tick, mediaTick)
+				} else if enc.wantBoundarySwap(child) {
+					finish()
+					next, swapErr = enc.startGeneration(seq, tick, mediaTick)
+				} else {
+					next = child
+				}
 				if swapErr != nil {
 					child = nil
 					enc.fail(swapErr)
@@ -321,6 +362,8 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 			}
 
 			for {
+				// Again after a restart: the replacement takes this picture.
+				enc.index.recordPolicy(tick-enc.skipped, f.PolicyTags)
 				localTick := tick - child.startTick
 				vch, ach := child.video, child.audio
 				// Ten input pictures/s under pressure; fps repeats after scale/format.
@@ -389,12 +432,36 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 		}
 	}()
 	ok = true
-	clean = false
 	return enc, nil
 }
 
 func (m *Manager) appendContinuousInputQueue(args []string, size string) []string {
 	return appendContinuousInputQueueFor(m.hardware(), args, size)
+}
+
+// channelEncodeThreads lets a software picture above 720p use idle cores, so a
+// channel fills its opening buffer about as fast as a smaller one.
+func channelEncodeThreads(args []string, enc string, height int) []string {
+	if enc != "libx264" || height <= 720 {
+		return args
+	}
+	threads := min(8, int(hoststat.CPUAllowance().Cores)/2)
+	if i := slices.Index(args, "-threads"); i >= 0 && i+1 < len(args) && threads > 4 {
+		args[i+1] = strconv.Itoa(threads)
+	}
+	return args
+}
+
+// pinnedEncoder reports whether enc is the backend and codec a measurement
+// asked for, and not a substitute.
+func pinnedEncoder(route, enc string, hardware bool, codec string) bool {
+	if codec == "" {
+		codec = "h264"
+	}
+	if route == "cpu" {
+		return !hardware && enc == map[string]string{"h264": "libx264", "hevc": "libx265"}[codec]
+	}
+	return hardware && enc == codec+"_"+route
 }
 
 func appendContinuousInputQueueFor(st *hardwareState, args []string, size string) []string {
@@ -449,6 +516,10 @@ func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest,
 		vfParts = append(vfParts, fmt.Sprintf("scale=%d:%d", w, h))
 	}
 	vfParts = append(vfParts, "setsar=1")
+	if h > 1080 && !isVAAPI {
+		// Players assume BT.2020 for untagged 4K.
+		vfParts = append(vfParts, "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+	}
 	nv12Encoder := strings.HasSuffix(enc, "_videotoolbox") || strings.HasSuffix(enc, "_qsv") || strings.HasSuffix(enc, "_nvenc")
 	switch {
 	case isVAAPI:
@@ -474,9 +545,11 @@ func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest,
 		ceiling = bitrateCeiling(r.Decision.MaxHeight, codec)
 	}
 	// Reserve AAC and container overhead, and bound a one-second VBV burst:
-	// maxrate + buffer <= remaining budget. Keep CRF/mbtree/lookahead intact.
+	// maxrate + buffer <= remaining budget, with the buffer no smaller than
+	// the minimum VBV window. Keep CRF/mbtree/lookahead intact.
 	budget := max(200, ceiling-max(r.Decision.AudioBitrateKbps, 128)-64)
-	spec.Rate = rateControl{TargetKbps: budget * 9 / 10, MaxrateKbps: budget * 9 / 10, BufsizeKbps: budget / 10}
+	maxrate := vbvRateLimit(float64(budget), 1, float64(f.FPSNum)/float64(max(1, f.FPSDen)))
+	spec.Rate = rateControl{TargetKbps: maxrate, MaxrateKbps: maxrate, BufsizeKbps: budget - maxrate}
 	if r.LiveSource {
 		// A segment's average stays under the ceiling; within it, an I-frame
 		// may borrow from the pictures after it.
@@ -484,19 +557,18 @@ func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest,
 		spec.Rate = rateControl{TargetKbps: budget, MaxrateKbps: budget, BufsizeKbps: budget * max(1, segment)}
 	}
 
-	args = append(args, planEncodeArgs(spec, picturePlan{w: w, h: h, outRange: rangeSDR}, enc, codec, isVAAPI)...)
+	args = append(args, channelEncodeThreads(planEncodeArgs(spec, picturePlan{w: w, h: h, outRange: rangeSDR}, enc, codec, isVAAPI), enc, h)...)
 	if strings.HasSuffix(enc, "_videotoolbox") {
 		args = append(args, "-realtime", "1")
 	}
 	if enc == "libx264" {
-		// A live provider output starts its client one short cushion behind
-		// the first picture; ten frames of lookahead keep mbtree while taking
-		// a third of a second off every segment's publish lag.
-		lookahead := 20
-		if r.LiveSource {
-			lookahead = 10
+		if r.faster {
+			args = append(args, "-preset", "superfast") // the last one counts
 		}
-		args = append(args, "-x264-params", fmt.Sprintf("vbv-init=0.1:rc-lookahead=%d:sync-lookahead=0:aq-mode=2:aq-strength=0.8:psy-rd=1.0,0.15", lookahead))
+		// A viewer waits for the first piece, and every piece is published this
+		// many pictures late. Ten keep mbtree: at these ceilings the picture
+		// measures the same as with twenty, for a few percent more bitrate.
+		args = append(args, "-x264-params", "vbv-init=0.1:rc-lookahead=10:sync-lookahead=0:aq-mode=2:aq-strength=0.8:psy-rd=1.0,0.15")
 	}
 	g := int((int64(r.SegmentDuration)*int64(f.FPSNum) + int64(time.Second*time.Duration(f.FPSDen))/2) / int64(time.Second*time.Duration(f.FPSDen)))
 	keyExpr := continuousKeyframeExpr(f, r.SegmentDuration, r.LiveSource)
@@ -511,6 +583,12 @@ func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest,
 		args = append(args, "-pix_fmt", pix)
 	}
 	args = append(args, "-bf", "0", "-g", strconv.Itoa(g), "-keyint_min", strconv.Itoa(g/4), "-sc_threshold", "0", "-force_key_frames", keyExpr, "-flags", "+global_header+cgop", "-c:a", "aac", "-b:a", fmt.Sprintf("%dk", max(r.Decision.AudioBitrateKbps, 128)), "-ar", "48000", "-ac", "2")
+	if len(r.Decision.AudioFilters) != 0 {
+		args = append(args, "-af", strings.Join(r.Decision.AudioFilters, ","))
+	}
+	if codec == "hevc" {
+		args = append(args, "-tag:v", "hvc1") // Apple players need it in fMP4
+	}
 	return append(args, continuousTeeArgs(r, base, startSeq, tsOffsetTick)...)
 }
 
@@ -547,7 +625,6 @@ func (e *continuousEncoder) write(ctx context.Context, f RawFrame, copyFrame boo
 	} else {
 		f = f.RetainVideo()
 	}
-	e.index.recordPolicy(e.tick, f.PolicyTags)
 	select {
 	case <-ctx.Done():
 		f.ReleaseVideo()
@@ -615,6 +692,23 @@ func (e *continuousEncoder) OpeningDiagnostic() string {
 		}
 	}
 	return tail(logredact.String(diagnostic), 1500)
+}
+
+// makeDir makes the encoder's own folder if it has none. Most need none: a disk that
+// is busy with a database can take half a minute for one, and a viewer waits meanwhile.
+func (e *continuousEncoder) makeDir() (err error) {
+	if e.dir == "" {
+		e.dir, err = os.MkdirTemp(e.m.tempDir, "continuous-")
+	}
+	return err
+}
+
+// workDir is the folder its programs run in.
+func (e *continuousEncoder) workDir() string {
+	if e.dir == "" {
+		return e.m.tempDir
+	}
+	return e.dir
 }
 
 func (e *continuousEncoder) Close() error {

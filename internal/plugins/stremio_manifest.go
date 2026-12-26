@@ -2,8 +2,10 @@ package plugins
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/stremio"
 )
 
@@ -111,7 +113,7 @@ func withoutRoles(e *EtherBlock, off []Capability) *EtherBlock {
 	if isOff[CapLiveTV] {
 		c.Channels = nil
 	}
-	if isOff[CapStreamSource] {
+	if (isOff[CapStreamSource] || isOff[CapDebridProvider]) && !slices.Contains(cp.Capabilities, CapStreamSource) && !slices.Contains(cp.Capabilities, CapDebridProvider) {
 		c.Source = nil
 	}
 	if isOff[CapSubtitles] {
@@ -129,6 +131,36 @@ func withoutRoles(e *EtherBlock, off []Capability) *EtherBlock {
 	if isOff[CapLiveEvents] {
 		c.LiveFeeds = nil
 	}
+	if isOff[CapMarkers] {
+		c.Markers = nil
+	}
+	if isOff[CapNotify] {
+		c.Notification = nil
+	}
+	if isOff[CapRankingStep] {
+		c.RankingSteps = nil
+	}
+	if isOff[CapRuleCondition] {
+		c.RuleConditions = nil
+	}
+	if isOff[CapTools] {
+		c.Tools = nil
+	}
+	if isOff[CapUI] {
+		c.Pages, c.Slots, c.Commands, c.Seasons = nil, nil, nil, nil
+	}
+	if isOff[CapOnAirContent] {
+		c.OnAirFeeds, c.OnAirSegments = nil, nil
+	}
+	if isOff[CapLiveTVPack] {
+		c.Looks = nil
+	}
+	if isOff[CapFrontendAdapter] {
+		c.FrontendAdapters = nil
+	}
+	if isOff[CapScreens] {
+		c.Screens, c.Surfaces = nil, nil
+	}
 	cp.Contributes = c
 	return &cp
 }
@@ -136,13 +168,45 @@ func withoutRoles(e *EtherBlock, off []Capability) *EtherBlock {
 // AddonRoles are the roles a plain Stremio add-on can play, derived from
 // its manifest, whether or not the owner switched them off.
 func (m Manifest) AddonRoles() []Capability {
-	return m.derivedEther().Capabilities
+	e := m.derivedEther()
+	roles := e.Capabilities
+	for _, kind := range e.Contributes.MediaKinds {
+		if kind.HasLibrary() {
+			return append(slices.Clone(roles), roleLibrarySearch)
+		}
+	}
+	return roles
 }
 
 // AddonSource is the source declaration of the plugin's streams role,
 // whether or not the owner switched the role off. Nil when it declares none.
 func (m Manifest) AddonSource() *SourceMeta {
 	return m.derivedEther().Contributes.Source
+}
+
+// AllowsOwnSource reports whether the package can serve a source to its own library.
+func (m Manifest) AllowsOwnSource() bool {
+	e := m.derivedEther()
+	if e.Kind != KindContent || e.Contributes.Source == nil || e.Contributes.Source.Search == nil {
+		return false
+	}
+	for _, kind := range e.Contributes.MediaKinds {
+		if kind.HasLibrary() && len(kind.SearchCategories) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// SourceScope returns the effective scope, preserving shared search for older manifests.
+func (m Manifest) SourceScope() string {
+	if m.sourceScope == "shared" {
+		return "shared"
+	}
+	if src := m.AddonSource(); src != nil && (m.sourceScope == "own" || src.Scope == "own") && m.AllowsOwnSource() {
+		return "own"
+	}
+	return "shared"
 }
 
 func (m Manifest) derivedEther() *EtherBlock {
@@ -176,10 +240,9 @@ func (m Manifest) derivedEther() *EtherBlock {
 				fields = append(fields, field)
 			}
 			params, _ := json.Marshal(fields)
-			label := c.Name
-			if label == "" {
-				label = c.ID
-			}
+			// Use the add-on's catalogue ID for the fallback because the
+			// registered source key is a hash.
+			label := extend.ResolvePluginRowTitle(c.ID, c.Name, nil)
 			e.Contributes.ListSources = append(e.Contributes.ListSources, ListSourceMeta{Key: StremioCatalogKey(c), Label: label + " · " + c.Type, Catalog: c.Type + "/" + c.ID, Params: params, Refresh: "1h"})
 		}
 	}

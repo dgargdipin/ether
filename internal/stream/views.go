@@ -25,10 +25,9 @@ func lendableSegment(seg *segData) bool {
 // A view stays valid and unchanged for as long as the caller holds it:
 // segment bytes are allocated per segment (the decoded article, the disk
 // cache's file read, a repair's output), never written once the segment is
-// published, and never reused; eviction from the hot buffer or the RAM cache
-// only drops their reference, so the garbage collector keeps viewed bytes
-// alive while a view holds them. Pooling segment buffers would break this:
-// views would first need reference counts.
+// published, and never reused. Each view itself keeps the backing allocation
+// alive, including when a cache rejects the segment, replaces it, or drops it
+// during a trim. Cache membership does not govern the lifetime of these bytes.
 func (s *source) ReadViewsAtContext(ctx context.Context, p []byte, off int64) (int, [][]byte, error) {
 	if !s.lendsViews() {
 		n, err := s.readAt(ctx, p, off, true)

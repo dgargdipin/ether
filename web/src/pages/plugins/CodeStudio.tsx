@@ -13,15 +13,16 @@ import {
   Play,
   TerminalSquare,
 } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 
 import { apiFetch, errorMessage } from "../../lib/api";
+import { lazyComponent } from "../../lib/lazy";
 import type { StudioProject } from "./studio-types";
 import { StudioClose, StudioNotice } from "./StudioDismiss";
 import { PaneResizer, useStudioPanes } from "./code/panes";
 
-const CodeMirrorPane = lazy(() => import("./code/CodeMirrorPane"));
+const CodeMirrorPane = lazyComponent(() => import("./code/CodeMirrorPane"));
 
 type Panel = "preview" | "try" | "problems" | "activity";
 
@@ -132,7 +133,6 @@ export function CodeStudio({
   preview,
   onFile,
   onChange,
-  onSave,
 }: {
   project: StudioProject | null;
   file: string;
@@ -145,23 +145,11 @@ export function CodeStudio({
   preview: ReactNode;
   onFile: (f: string) => void;
   onChange: (v: string) => void;
-  onSave: () => void;
 }) {
   const [panel, setPanel] = useState<Panel>("preview");
   const panes = useStudioPanes();
   const unsaved = dirty || Object.keys(edits).length > 0;
   const [install, setInstall] = useState<{ ok: boolean; message: string } | null>(null);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "s") {
-        e.preventDefault();
-        if (unsaved && !saving) onSave();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [unsaved, saving, onSave]);
 
   // The real install check, re-run on every save.
   useEffect(() => {
@@ -297,7 +285,7 @@ export function CodeStudio({
       </aside>
 
       <section aria-label={t("Code")} className="flex min-h-[32rem] flex-col bg-surface lg:min-h-0">
-        <div className="flex shrink-0 items-center gap-2 border-b border-border bg-bg-subtle px-3 py-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-bg-subtle px-3 py-1.5">
           <span className="font-mono text-xs text-fg">{file}</span>
           <span className={cn("ml-auto text-xs", status.tone)}>{status.text}</span>
           {panes.toolsHidden ? (
@@ -305,9 +293,6 @@ export function CodeStudio({
               {t("Tools")}
             </Button>
           ) : null}
-          <Button size="sm" disabled={saving || !unsaved} onClick={onSave}>
-            <Play size={13} /> {saving ? t("Saving…") : t("Save and run")}
-          </Button>
         </div>
         <div className="min-h-0 flex-1">
           <Suspense fallback={<p className="p-4 text-xs text-fg-muted">{t("Loading editor…")}</p>}>
@@ -320,7 +305,7 @@ export function CodeStudio({
             />
           </Suspense>
         </div>
-        <div className="flex shrink-0 items-center gap-3 border-t border-border bg-bg-subtle px-3 py-1 text-[11px] text-fg-muted">
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border bg-bg-subtle px-3 py-1 text-[11px] text-fg-muted">
           <span>{file.endsWith(".ts") ? "TypeScript" : "JSON"}</span>
           <span>⌘S {t("saves, compiles and refreshes the preview")}</span>
         </div>
@@ -376,7 +361,7 @@ export function CodeStudio({
           </div>
           <StudioClose onClick={() => panes.setToolsHidden(true)} />
         </div>
-        <div className="app-scroll min-h-0 flex-1 overflow-y-auto p-4">
+        <div className="app-scroll min-h-0 flex-1 p-4 lg:overflow-y-auto">
           {panel === "preview" ? preview : null}
           {panel === "try" ? <TryIt project={project} epoch={epoch} /> : null}
           {panel === "problems" ? (

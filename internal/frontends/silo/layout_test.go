@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strconv"
 	"testing"
@@ -109,6 +110,15 @@ func TestSectionLayoutBundleAndRowReads(t *testing.T) {
 	get("/api/v2/library/"+catchUpLibraryWireID+"/layout", 200, &layout)
 	get("/api/v2/library/"+catchUpLibraryWireID+"/sections/catchup/items", 200, &row)
 	get("/api/v2/catalog?library_id="+catchUpLibraryWireID, 200, nil)
+	// Catch-up supports text search and rejects unsupported filters.
+	get("/api/v2/catalog?library_id="+catchUpLibraryWireID+"&q=news", 200, nil)
+	rules := `[{"match":"all","rules":[{"field":"genre","op":"is","value":["Drama"]}]}]`
+	for _, filter := range []string{
+		"genre=drama", "content_rating=PG", "year_min=2020", "year_max=2020",
+		"name_prefix=b", "group=work", "groups=" + url.QueryEscape(rules),
+	} {
+		get("/api/v2/catalog?library_id="+catchUpLibraryWireID+"&"+filter, 501, nil)
+	}
 }
 
 func TestProfileSectionPositionUsesSharedPin(t *testing.T) {
@@ -121,5 +131,46 @@ func TestProfileSectionPositionUsesSharedPin(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Hub != "library.recent.1" ||
 		rows[0].Placement.Mode != frontend.RowPlacementPinned || rows[0].Placement.Position != 3 {
 		t.Fatalf("Silo position did not become a Recommendations pin: %+v, %v", rows, err)
+	}
+}
+
+func TestLiveRowOpensWithoutBuildingHome(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 7}
+	var asked []frontend.RowPurpose
+	exp := frontendtest.Experience{
+		RowsFunc: func(_ context.Context, q frontend.RowRequest) ([]frontend.Row, error) {
+			asked = append(asked, q.Purpose)
+			live := frontend.Row{ID: "live", Title: "On Now", Purpose: frontend.RowLive, Entries: []frontend.RowEntry{
+				{Kind: frontend.RowEntryLiveChannel, LiveChannel: &frontend.RowLiveChannel{ID: "one", Name: "One"}},
+			}}
+			if q.Purpose == frontend.RowLive {
+				return []frontend.Row{live}, nil
+			}
+			// Only the whole page knows this one.
+			trending := live
+			trending.ID = "live-trending"
+			return []frontend.Row{live, trending}, nil
+		},
+	}
+	inst, err := (Frontend{MachineID: "test"}).Mount(t.Context(), frontend.Host{
+		Identity:   frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }},
+		Experience: exp, LiveTV: frontendtest.NewCatchUpLive(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(id string) int {
+		asked = nil
+		r := httptest.NewRequest("GET", "/api/v2/catalog?source=section&scope=home&section_id="+id, nil)
+		r.Header.Set("Authorization", "Bearer viewer")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := open("live"); code != 200 || !reflect.DeepEqual(asked, []frontend.RowPurpose{frontend.RowLive}) {
+		t.Fatalf("live row: status %d, reads %q", code, asked)
+	}
+	if code := open("live-trending"); code != 200 || !reflect.DeepEqual(asked, []frontend.RowPurpose{frontend.RowLive, ""}) {
+		t.Fatalf("live row found on the whole page: status %d, reads %q", code, asked)
 	}
 }

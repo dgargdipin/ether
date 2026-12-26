@@ -1,6 +1,7 @@
 package vela
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
@@ -337,6 +339,31 @@ func offeredFacet(filters object, field string) bool {
 	return false
 }
 
+// Use the same sort IDs and directions as the library grid, with the
+// authored collection order as the default.
+func collectionBrowseOptions(library object) object {
+	sorts := append([]object(nil), library["sorts"].([]object)...)
+	sorts[0] = object{"id": "server", "directions": []string{"asc", "desc"}}
+	return object{"sorts": sorts, "defaultSort": "server", "defaultDirection": "asc"}
+}
+
+func requestedBrowseSort(values url.Values, sorts []object, defaultSort, defaultDirection string) (string, string, bool) {
+	sort, direction := values.Get("sort"), values.Get("direction")
+	if sort == "" {
+		sort = defaultSort
+	} else if frontend.IsLastViewedSort(sort) {
+		sort = string(frontend.SortLastViewed)
+	}
+	if direction == "" {
+		if sort == defaultSort {
+			direction = defaultDirection
+		} else {
+			direction = defaultDirectionForSort(sorts, sort, "")
+		}
+	}
+	return sort, direction, allowedSortDirection(sorts, sort, direction)
+}
+
 func libraryQuery(r *http.Request, view frontend.View, library object) (frontend.ItemQuery, string, string, int) {
 	q := frontend.ItemQuery{Limit: limit(r), NoTotal: true, CheapTotal: true}
 	options := library["browse"].(object)
@@ -410,30 +437,13 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 		defDir = activeTab.Direction
 	}
 
-	if !isPlugin && values.Get("collectionId") != "" && values.Get("direction") != "desc" {
+	if !isPlugin && values.Get("collectionId") != "" {
+		options = collectionBrowseOptions(options)
+		sorts = options["sorts"].([]object)
 		defSort, defDir = "server", "asc"
 	}
-	sort, direction := values.Get("sort"), values.Get("direction")
-	if sort == "" {
-		sort = defSort
-	} else if frontend.IsLastViewedSort(sort) {
-		sort = string(frontend.SortLastViewed)
-	}
-	if direction == "" {
-		if values.Get("sort") != "" {
-			if sort == string(frontend.SortLastViewed) {
-				direction = defaultDirectionForSort(sorts, sort, "")
-			} else {
-				direction = options["defaultDirection"].(string)
-				if !allowedSortDirection(sorts, sort, direction) {
-					direction = defaultDirectionForSort(sorts, sort, "")
-				}
-			}
-		} else {
-			direction = defDir
-		}
-	}
-	if !allowedSortDirection(sorts, sort, direction) {
+	sort, direction, ok := requestedBrowseSort(values, sorts, defSort, defDir)
+	if !ok {
 		return q, sort, direction, 400
 	}
 	if sort != "server" {
@@ -647,6 +657,9 @@ func markLandscapeRows(rows []frontend.Row, view frontend.View) {
 }
 
 func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
+	// Keep the grant record shared by the cursor and artwork checks for the
+	// duration of this page. Each check still validates its own scope.
+	r = r.WithContext(reqmemo.WithPageSnapshot(r.Context()))
 	v, token, err := i.viewer(r)
 	if err != nil {
 		fail(w, err, r)
@@ -720,20 +733,42 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
+	const offsetLimit = 10_000
+	const seekLimit = 10_000_000
+	seekable := view.PluginID == "" && view.KindKey == "" && q.Level == "" &&
+		!startsAtBucket && r.URL.Query().Get("collectionId") == "" &&
+		(view.Type == frontend.TypeMovie || view.Type == frontend.TypeShow || len(q.Types) == 1) &&
+		frontend.IndexedSortSeekable(q.Sort)
 	snapshot := hashJSON(views)
-	if (c.PersonalAfter == 0 && c.Offset > 10000) || (c.Snapshot != "" && c.Snapshot != snapshot) {
+	if (c.After != 0 && !seekable) ||
+		(c.PersonalAfter == 0 && c.Offset > offsetLimit && (c.After == 0 || c.Offset > seekLimit)) || (c.Snapshot != "" && c.Snapshot != snapshot) {
 		fail(w, frontend.ErrLiveGuideStale)
 		return
 	}
 	q.Offset = c.Offset
 	if c.PersonalAfter != 0 {
 		q.After, q.Offset = c.PersonalAfter, 0
+	} else if c.After != 0 {
+		q.After = c.After
+		q.IndexedOnly = c.Offset > offsetLimit
 	}
 	if startsAtBucket {
 		r = r.WithContext(frontend.WithLibraryJumpRead(r.Context()))
 	}
-	r = r.WithContext(frontend.WithLibraryCardPage(r.Context()))
-	page, err := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, q)
+	r = r.WithContext(frontend.WithLibraryCardPage(frontend.WithClientCatalogueCount(r.Context())))
+	// Read the continuation alongside ordinary catalogue pages. A small
+	// library can have an exact cheap total while a large one does not.
+	// Both should use the same indexed read for the page boundary.
+	readQuery := q
+	inPageLookahead := seekable && c.Offset+q.Limit <= offsetLimit
+	if inPageLookahead {
+		readQuery.Limit++
+	}
+	page, err := i.host.Experience.LibraryItems(frontend.WithPluginLibraryOpen(r.Context()), v, requestDevice(r), id, readQuery)
+	if c.After != 0 && errors.Is(err, frontend.ErrSeekUnavailable) {
+		fail(w, frontend.ErrLiveGuideStale, r)
+		return
+	}
 	if startsAtBucket && errors.Is(err, frontend.ErrNotAvailable) {
 		// A bucket start is read from indexes or not at all.
 		problem(w, 400, "request", "unsupported_library_query")
@@ -743,7 +778,8 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	if len(page.Items) > q.Limit {
+	hasExtra := len(page.Items) > q.Limit
+	if hasExtra {
 		page.Items = page.Items[:q.Limit]
 	}
 	markLandscapeTitles(page.Items, view)
@@ -761,25 +797,45 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		out["total"] = page.Total
 	}
 	expanding := page.Expanding
-	if len(page.Items) == q.Limit && (!startsAtBucket || c.Offset+len(page.Items) <= 10000) {
-		lastKey := page.Items[len(page.Items)-1].Key
+	more := len(page.Items) == q.Limit
+	var lastKey frontend.RatingKey
+	personal := false
+	if more {
+		lastKey = page.Items[len(page.Items)-1].Key
 		indexedSort := q.Sort == "" || (q.Sort == frontend.SortTitle && !q.Desc) || (q.Sort == frontend.SortAdded && q.Desc)
-		personal := lastKey.IsLocalPersonalKey() && (q.Level == "video" || q.Level == "folder") &&
+		personal = lastKey.IsLocalPersonalKey() && (q.Level == "video" || q.Level == "folder") &&
 			indexedSort && q.Favorite == nil && q.Watched == nil && q.Filter.Query == "" && len(q.Filter.TitleFilters) == 0
-		hasMore := false
-		if page.TotalExact && page.Total >= 0 {
-			hasMore = c.Offset+len(page.Items) < page.Total
-		} else {
-			// Ask for one next item only after the page establishes its keyset end.
-			// This preserves neutral paging caches and avoids counts or hydration walks.
+	}
+	// Only indexed catalogue and local personal cursors can continue by key.
+	nextOffset := c.Offset + len(page.Items)
+	if more && !personal && (((!seekable || lastKey == 0) && nextOffset > offsetLimit) || nextOffset > seekLimit) {
+		more = false
+	}
+	if more {
+		exact := page.TotalExact && page.Total >= 0
+		hasMore := hasExtra || (exact && nextOffset < page.Total)
+		deepSeek := !personal && nextOffset > offsetLimit
+		if (!exact && !inPageLookahead) || (hasMore && deepSeek) {
+			// A total can prove there are more items without proving that
+			// the indexed reader can continue from this boundary.
 			nextQuery := q
-			nextQuery.Offset += len(page.Items)
+			nextQuery.Offset = nextOffset
 			if personal {
 				nextQuery.After, nextQuery.Offset = lastKey, 0
+			} else if seekable {
+				nextQuery.After = lastKey
+				nextQuery.IndexedOnly = nextOffset > offsetLimit
 			}
 			nextQuery.Limit = 1
 			nextQuery.CheapTotal = false
 			more, e := i.host.Experience.LibraryItems(r.Context(), v, requestDevice(r), id, nextQuery)
+			if deepSeek && (errors.Is(e, frontend.ErrSeekUnavailable) || errors.Is(e, frontend.ErrNotAvailable)) {
+				more, e = frontend.Page{}, nil
+			}
+			if seekable && errors.Is(e, frontend.ErrSeekUnavailable) {
+				fail(w, frontend.ErrLiveGuideStale, r)
+				return
+			}
 			if startsAtBucket && errors.Is(e, frontend.ErrNotAvailable) {
 				problem(w, 400, "request", "unsupported_library_query")
 				return
@@ -793,10 +849,13 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 			hasMore = len(more.Items) > 0
 		}
 		if hasMore {
+			c.After, c.PersonalAfter = 0, 0
 			if personal {
 				c.PersonalAfter = lastKey
+			} else if seekable {
+				c.After = lastKey
 			}
-			next, e := i.nextLiveCursor(c, c.Offset+len(page.Items), snapshot)
+			next, e := i.nextLiveCursor(c, nextOffset, snapshot)
 			if e != nil {
 				fail(w, e, r)
 				return
@@ -848,18 +907,16 @@ func (i *instance) libraryJump(w http.ResponseWriter, r *http.Request) {
 		cache(w, r, empty)
 		return
 	}
-	views, err := i.host.Experience.Views(r.Context(), v)
+	id := r.PathValue("id")
+	view, err := i.loadRowLibrary(r, v, id)
+	if errors.Is(err, frontend.ErrNotFound) {
+		problem(w, 404, "not-found", "not_found")
+		return
+	}
 	if err != nil {
 		fail(w, err, r)
 		return
 	}
-	id := r.PathValue("id")
-	idx := slices.IndexFunc(views, func(view frontend.View) bool { return view.ID == id })
-	if idx < 0 {
-		problem(w, 404, "not-found", "not_found")
-		return
-	}
-	view := views[idx]
 	q, _, _, errCode := libraryQuery(r, view, i.offeredLibraryWire(view))
 	if errCode == 404 {
 		problem(w, 404, "not-found", "not_found")
@@ -1076,23 +1133,14 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	views, err := i.host.Experience.Views(r.Context(), v)
-	if err != nil {
-		fail(w, err, r)
+	id := r.PathValue("id")
+	view, err := i.loadRowLibrary(r, v, id)
+	if errors.Is(err, frontend.ErrNotFound) {
+		problem(w, 404, "not-found", "not_found")
 		return
 	}
-	id := r.PathValue("id")
-	var view frontend.View
-	found := false
-	for _, candidate := range views {
-		if candidate.ID == id {
-			view = candidate
-			found = true
-			break
-		}
-	}
-	if !found {
-		problem(w, 404, "not-found", "not_found")
+	if err != nil {
+		fail(w, err, r)
 		return
 	}
 	tabID := strings.TrimSpace(r.URL.Query().Get("tab"))
@@ -1125,12 +1173,22 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 			fail(w, err, r)
 			return
 		}
+		// Plugin cursors use the complete library publication revision.
+		views, err := i.host.Experience.Views(r.Context(), v)
+		if err != nil {
+			fail(w, err, r)
+			return
+		}
 		snapshot := hashJSON(views)
 		if c.Offset > 10000 || (c.Snapshot != "" && c.Snapshot != snapshot) {
 			fail(w, frontend.ErrLiveGuideStale)
 			return
 		}
-		result, err := reader.PluginLibraryRows(r.Context(), v, requestDevice(r), id, tabID)
+		ctx := r.Context()
+		if c.Offset == 0 {
+			ctx = frontend.WithPluginLibraryOpen(ctx)
+		}
+		result, err := reader.PluginLibraryRows(ctx, v, requestDevice(r), id, tabID)
 		if err != nil {
 			fail(w, err, r)
 			return
@@ -1163,7 +1221,7 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 			out["continuation"] = "unknown"
 		}
 		varyLanguage(w)
-		if result.ScanTruncated {
+		if result.ScanTruncated || result.Pending {
 			send(w, http.StatusOK, out)
 			return
 		}
@@ -1173,7 +1231,7 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 	if !noCursor(w, r) {
 		return
 	}
-	sub := r.Clone(r.Context())
+	sub := r.Clone(context.WithValue(r.Context(), rowLibraryViewKey{}, view))
 	sub.SetPathValue("id", "")
 	q := url.Values{}
 	q.Set("placement", string(frontend.PlacementLibrary))
@@ -1203,10 +1261,17 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 	cache(w, r, object{"items": rows, "continuation": continuation})
 }
 
+func collectionNeedsLogo(c frontend.Collection) bool {
+	return c.Key.IsHomeNetwork() || c.BrandColor != "" || c.LogoIsWordmark
+}
+
 func (i *instance) collectionsWire(r *http.Request, v *frontend.Viewer, token string, cols []frontend.Collection) ([]object, error) {
 	art := map[frontend.RatingKey][]object{}
 	if len(cols) > 0 && i.host.ImageGrants != nil {
 		kinds := []string{frontend.ImagePoster, frontend.ImageBackdrop}
+		if slices.ContainsFunc(cols, collectionNeedsLogo) {
+			kinds = append(kinds, frontend.ImageLogo)
+		}
 		if signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner); ok {
 			titles := make([]frontend.Title, 0, len(cols))
 			seen := make(map[frontend.RatingKey]bool, len(cols))
@@ -1253,7 +1318,7 @@ func (i *instance) collectionsWire(r *http.Request, v *frontend.Viewer, token st
 					continue
 				}
 				for _, im := range imgs {
-					if (im.Kind != frontend.ImagePoster && im.Kind != frontend.ImageBackdrop) || im.Path == "" {
+					if !slices.Contains(kinds, im.Kind) || im.Path == "" {
 						continue
 					}
 					secret, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{
@@ -1288,16 +1353,28 @@ func (i *instance) collectionsWire(r *http.Request, v *frontend.Viewer, token st
 			"id":          colID,
 			"name":        col.Title,
 			"summary":     col.Summary,
-			"itemCount":   col.ChildCount,
 			"defaultSort": "server",
 			"artwork":     images,
 		}
+		if !col.Key.IsHomeNetwork() {
+			entry["itemCount"] = col.ChildCount
+		}
+		setNetworkCardBrand(entry, col.BrandColor, col.LogoIsWordmark)
 		if col.SortTitle != "" {
 			entry["sortTitle"] = col.SortTitle
 		}
 		out = append(out, entry)
 	}
 	return out, nil
+}
+
+func setNetworkCardBrand(card object, color string, wordmark bool) {
+	if color != "" {
+		card["brandColor"] = color
+	}
+	if color != "" || wordmark {
+		card["logoIsWordmark"] = wordmark
+	}
 }
 
 func (i *instance) facetCollectionsWire(r *http.Request, v *frontend.Viewer, token, facetField string, view frontend.View, items []frontend.FacetCollection) ([]object, error) {
@@ -1335,15 +1412,28 @@ func (i *instance) facetCollectionsWire(r *http.Request, v *frontend.Viewer, tok
 			"itemCount": fc.ItemCount,
 			"artwork":   images,
 		}
+		if network := fc.NetworkArtwork; network.BrandColor != "" {
+			setNetworkCardBrand(col, network.BrandColor, network.LogoIsWordmark)
+			if network.LogoURL != "" {
+				col["artwork"] = append([]object{{
+					"id":    hash(network.LogoURL),
+					"kind":  frontend.ImageLogo,
+					"tag":   hash(network.LogoURL),
+					"sizes": []object{{"url": network.LogoURL, "width": 0, "height": 0}},
+				}}, images...)
+			}
+		}
 		if fc.CountLowerBound {
 			col["countLowerBound"] = true
 		}
-		entries = append(entries, object{
+		entry := object{
 			"id":           colID,
 			"kind":         "collection",
 			"collection":   col,
 			"receiptToken": "",
-		})
+		}
+		setNetworkCardBrand(entry, fc.NetworkArtwork.BrandColor, fc.NetworkArtwork.LogoIsWordmark)
+		entries = append(entries, entry)
 	}
 	return entries, nil
 }

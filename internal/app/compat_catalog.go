@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/stats"
 )
 
@@ -192,21 +193,53 @@ func (a *App) compatibilityCatalog(ctx context.Context) (compatCatalog, error) {
 }
 
 func (a *App) observedClients(ctx context.Context) ([]observedClient, error) {
-	result, err := a.db.QueryContext(ctx, `SELECT surface, family, last_seen FROM frontend_client_families ORDER BY surface, family`)
+	// Snapshot pending observations first. A concurrent commit may then
+	// appear in both sources, so merge them by family and keep the newer time.
+	pending := a.pendingFrontendFamilies()
+	result, err := a.db.QueryContext(ctx, `SELECT surface, family, last_seen FROM frontend_client_families`)
 	if err != nil {
 		return nil, err
 	}
 	defer result.Close()
 	var rows []observedClient
+	indices := make(map[frontendFamilyKey]int)
+	counts := make(map[frontend.Protocol]int)
 	for result.Next() {
 		var surface, family string
 		var seen int64
 		if err := result.Scan(&surface, &family, &seen); err != nil {
 			return nil, err
 		}
+		key := frontendFamilyKey{surface: frontend.Protocol(surface), family: family}
+		indices[key] = len(rows)
+		counts[key.surface]++
 		rows = append(rows, observedClient{Protocol: surface, Name: family, LastSeen: time.Unix(seen, 0).UTC()})
 	}
-	return rows, result.Err()
+	if err := result.Err(); err != nil {
+		return nil, err
+	}
+	for _, observation := range pending {
+		key := observation.key
+		if i, ok := indices[key]; ok {
+			if observation.seen.After(rows[i].LastSeen) {
+				rows[i].LastSeen = observation.seen
+			}
+			continue
+		}
+		if counts[key.surface] >= maxFrontendFamiliesPerSurface {
+			continue
+		}
+		indices[key] = len(rows)
+		counts[key.surface]++
+		rows = append(rows, observedClient{Protocol: string(key.surface), Name: key.family, LastSeen: observation.seen})
+	}
+	slices.SortFunc(rows, func(a, b observedClient) int {
+		if n := cmp.Compare(a.Protocol, b.Protocol); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return rows, nil
 }
 
 // The registry's last-seen index supplies at most 100 rows. Each latest play

@@ -150,7 +150,7 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, i.queryResult([]any{}, 0, 0))
 		return
 	}
-	detail, ok := i.authorizedItem(w, r)
+	detail, ok := i.authorizedItemRequest(w, r, true)
 	if !ok {
 		return
 	}
@@ -166,23 +166,13 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 	if i.protocol == "jellyfin" && isJellyfinRoku(device(r)) && limit > 0 {
 		i.noteRokuPreroll(r, detail)
 	}
-	// Android TV asks for its intros at the start of a Play and may close
-	// the player before requesting the feature's PlaybackInfo.
-	viewerPlay := i.protocol == "jellyfin" && strings.EqualFold(device(r).Client, "Jellyfin for Android TV")
-	var featureReady func() bool
-	if !viewerPlay && limit > 0 && i.host.Sessions != nil && i.host.Capabilities != nil && !detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() &&
-		(detail.Title.Type == frontend.TypeMovie && i.host.Cinema != nil ||
-			i.host.Prerolls != nil && (detail.Title.Type == frontend.TypeMovie || detail.Title.Type == frontend.TypeEpisode)) {
-		viewer := detailViewer(r, i)
-		featureReady = frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
-			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key, false)
-		})
-	}
+	viewer := detailViewer(r, i)
+	dev := device(r)
 	var clips []frontend.Extra
 	var preroll frontend.Extra
 	prerollOrder := ""
 	if i.host.Prerolls != nil && limit > 0 && (detail.Title.Type == "movie" || detail.Title.Type == "episode") {
-		clip, order, ok, err := i.host.Prerolls.Intro(i.identityContext(r), detailViewer(r, i), device(r), detail, i.away(r))
+		clip, order, ok, err := i.host.Prerolls.Intro(i.identityContext(r), viewer, dev, detail, i.away(r))
 		if err != nil {
 			if errors.Is(err, frontend.ErrNotFound) {
 				http.NotFound(w, r)
@@ -198,7 +188,7 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 	}
 	if i.host.Cinema != nil && limit > 0 && detail.Title.Type == "movie" {
 		// Cinema trailers are optional once the feature itself is authorized.
-		clips, _ = i.host.Cinema.Trailers(r.Context(), detailViewer(r, i), device(r), detail.Title.Key, limit)
+		clips, _ = i.host.Cinema.Trailers(r.Context(), viewer, dev, detail.Title, limit)
 	}
 	if preroll.Key != 0 {
 		if prerollOrder == frontend.PrerollAfterTrailers {
@@ -208,33 +198,38 @@ func (i *instance) intros(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	items := make([]any, 0, len(clips))
+	introKeys := make([]frontend.RatingKey, 0, len(clips))
 	for _, clip := range clips {
 		if clip.Key == 0 || (isTrailerExtra(clip) && clip.ParentKey == detail.Title.Key) {
 			continue
 		}
 		items = append(items, i.extraItem(r, detail, clip))
+		introKeys = append(introKeys, clip.Key)
 	}
-	if viewerPlay && len(items) > 0 && i.host.Sessions != nil && i.host.Capabilities != nil &&
-		!detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() {
-		viewer := detailViewer(r, i)
-		featureReady = frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
-			return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key, viewerPlay)
-		})
-	}
-	if len(items) > 0 && featureReady != nil && !featureReady() {
-		items = []any{}
+	if len(items) > 0 && viewer != nil {
+		i.introsPlaying.Remember(viewer.ID, dev.ID, detail.Title.Key, introKeys, time.Now())
+		if i.host.Sessions != nil && i.host.Capabilities != nil &&
+			!detail.Title.Key.IsPluginKey() && !detail.Title.Key.IsLocalPersonalKey() {
+			featureReady := frontend.PreparePreroll(r.Context(), func(ctx context.Context) error {
+				return i.prepareIntroFeature(r.WithContext(ctx), viewer, detail.Title.Key)
+			})
+			if !featureReady() {
+				i.introsPlaying.Forget(viewer.ID, dev.ID, detail.Title.Key)
+				items = []any{}
+			}
+		}
 	}
 	jsonReply(w, i.queryResult(items, len(items), 0))
 }
 
-func (i *instance) prepareIntroFeature(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, viewerPlay bool) error {
+func (i *instance) prepareIntroFeature(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey) error {
 	scope, err := i.versionScope(r, viewer)
 	if err != nil {
 		return err
 	}
 	req := frontend.PlanRequest{
 		Viewer: viewer, Device: scope.Device, Protocol: i.protocol, Item: key, Caps: scope.Caps,
-		Intent: frontend.PlayIntent{ViewerPlay: viewerPlay, Options: frontend.DecideOptions{
+		Intent: frontend.PlayIntent{Options: frontend.DecideOptions{
 			DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1,
 		}},
 	}
@@ -267,7 +262,10 @@ func (i *instance) prepareIntroFeature(r *http.Request, viewer *frontend.Viewer,
 			req.Intent.ExactVersion, req.Intent.AllowVersionFallback = true, true
 		}
 	}
-	_, err = i.host.Sessions.Plan(i.identityContext(r), req)
+	plan, err := i.host.Sessions.Plan(i.identityContext(r), req)
+	if err == nil && plan.PrerollSource != "" {
+		i.introsPlaying.BindSource(viewer.ID, req.Device.ID, key, plan.PrerollSource, time.Now())
+	}
 	return err
 }
 
@@ -277,6 +275,10 @@ func detailViewer(r *http.Request, i *instance) *frontend.Viewer {
 }
 
 func (i *instance) authorizedItem(w http.ResponseWriter, r *http.Request) (frontend.ItemDetail, bool) {
+	return i.authorizedItemRequest(w, r, false)
+}
+
+func (i *instance) authorizedItemRequest(w http.ResponseWriter, r *http.Request, introOnly bool) (frontend.ItemDetail, bool) {
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -286,21 +288,12 @@ func (i *instance) authorizedItem(w http.ResponseWriter, r *http.Request) (front
 		http.NotFound(w, r)
 		return frontend.ItemDetail{}, false
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.resolveItemKey(r, viewer, r.PathValue("id"))
 	if err != nil {
-		scope, scopeErr := i.versionScope(r, viewer)
-		if scopeErr != nil || i.host.VersionHandles == nil {
-			http.NotFound(w, r)
-			return frontend.ItemDetail{}, false
-		}
-		target, resolveErr := i.host.VersionHandles.Resolve(i.identityContext(r), scope, r.PathValue("id"))
-		if resolveErr != nil || target.Item == 0 {
-			http.NotFound(w, r)
-			return frontend.ItemDetail{}, false
-		}
-		key = target.Item
+		http.NotFound(w, r)
+		return frontend.ItemDetail{}, false
 	}
-	detail, err := i.host.Experience.Item(frontend.WithColdDetail(i.identityContext(r), key), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key})
+	detail, err := i.host.Experience.Item(frontend.WithColdDetail(i.identityContext(r), key), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key, IntroOnly: introOnly})
 	if err != nil {
 		http.NotFound(w, r)
 		return frontend.ItemDetail{}, false

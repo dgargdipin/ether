@@ -27,7 +27,7 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		n, _ := res.RowsAffected()
 		total += n
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM stats_plays WHERE attempt_ms IS NOT NULL AND started<?`, now.Add(-attemptRetention).Unix())
+	res, err := s.db.ExecContext(ctx, `DELETE FROM stats_plays WHERE (attempt_ms IS NOT NULL OR recovered_cancel=1) AND started<?`, now.Add(-attemptRetention).Unix())
 	if err != nil {
 		return total, err
 	}

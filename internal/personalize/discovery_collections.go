@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
@@ -100,6 +101,10 @@ const reviewCardKeys = 16
 func (c *reviewCollections) reviewCard(ctx context.Context, u *core.User, year int, typ core.MediaType) (*core.Collection, bool) {
 	if u == nil {
 		return nil, false
+	}
+	if c.d.LibraryAllowed != nil && c.d.libraryRestricted(u) {
+		card, ok, err := c.buildReviewCard(ctx, u, year, typ)
+		return card, ok && err == nil
 	}
 	key := fmt.Sprintf("%d:%s:%#v", year, typ, u)
 	c.mu.Lock()
@@ -216,8 +221,8 @@ func (c *reviewCollections) ListOwnedMatching(ctx context.Context, u *core.User,
 	return out, nil
 }
 
-// ListComplete forwards the engine's complete listing (errors included, never
-// a partial result) and adds the viewer's Year in Review collections, so
+// ListComplete forwards the engine's complete listing and adds the viewer's
+// Year in Review collections, so
 // consumers that advertise exact totals (Jellyfin BoxSets) see every
 // collection. Without it the wrapper hid ListComplete and those consumers
 // answered with an empty list (#454).
@@ -334,6 +339,10 @@ func (c *reviewCollections) VisitOwned(ctx context.Context, u *core.User, typ co
 	if err != nil || stopped {
 		return false, err
 	}
+	if core.RequestedCollectionListOptions(ctx).ServerOnly {
+		// Year in Review belongs to the viewer's profile.
+		return franchises, nil
+	}
 	_, err = visit(c.withReviews(ctx, u, typ, nil))
 	return franchises, err
 }
@@ -342,6 +351,10 @@ func (c *reviewCollections) VisitOwned(ctx context.Context, u *core.User, typ co
 // /collection, /all?type=18) and appends the viewer's Year in Review
 // collections after the base listing without materializing every franchise.
 func (c *reviewCollections) ListPage(ctx context.Context, u *core.User, typ core.MediaType, offset, limit int) ([]core.Collection, int, error) {
+	return c.ListPageAdjusted(ctx, u, typ, offset, limit, nil)
+}
+
+func (c *reviewCollections) ListPageAdjusted(ctx context.Context, u *core.User, typ core.MediaType, offset, limit int, adjust func([]core.Collection) []core.Collection) ([]core.Collection, int, error) {
 	if offset < 0 {
 		offset = 0
 	}
@@ -356,10 +369,20 @@ func (c *reviewCollections) ListPage(ctx context.Context, u *core.User, typ core
 		end := min(offset+limit, len(reviews))
 		return reviews[offset:end], len(reviews), nil
 	}
+	var basePage func(context.Context, *core.User, core.MediaType, int, int) ([]core.Collection, int, error)
 	if pager, ok := c.base.(interface {
-		ListPage(context.Context, *core.User, core.MediaType, int, int) ([]core.Collection, int, error)
+		ListPageAdjusted(context.Context, *core.User, core.MediaType, int, int, func([]core.Collection) []core.Collection) ([]core.Collection, int, error)
 	}); ok {
-		page, baseTotal, err := pager.ListPage(ctx, u, typ, offset, limit)
+		basePage = func(ctx context.Context, u *core.User, typ core.MediaType, offset, limit int) ([]core.Collection, int, error) {
+			return pager.ListPageAdjusted(ctx, u, typ, offset, limit, adjust)
+		}
+	} else if pager, ok := c.base.(interface {
+		ListPage(context.Context, *core.User, core.MediaType, int, int) ([]core.Collection, int, error)
+	}); ok && adjust == nil {
+		basePage = pager.ListPage
+	}
+	if basePage != nil {
+		page, baseTotal, err := basePage(ctx, u, typ, offset, limit)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -377,6 +400,9 @@ func (c *reviewCollections) ListPage(ctx context.Context, u *core.User, typ core
 	out, err := c.base.List(ctx, u, typ)
 	if err != nil {
 		return nil, 0, err
+	}
+	if adjust != nil {
+		out = adjust(out)
 	}
 	out = append(out, reviews...)
 	total := len(out)
@@ -479,6 +505,28 @@ func (c *reviewCollections) AnswersVisible(key core.RatingKey) bool {
 	_, _, ok := reviewCollectionParts(key)
 	return ok
 }
+
+// Keep the stored membership pagers available through the review wrapper.
+func (c *reviewCollections) AuthoredCollectionPage(ctx context.Context, u *core.User, key core.RatingKey, offset, limit int) (core.Collection, core.Page, bool, error) {
+	if _, _, review := reviewCollectionParts(key); !review {
+		if source, ok := c.base.(frontend.AuthoredCollectionPager); ok {
+			return source.AuthoredCollectionPage(ctx, u, key, offset, limit)
+		}
+	}
+	return core.Collection{}, core.Page{}, false, nil
+}
+
+func (c *reviewCollections) SortedCollectionPage(ctx context.Context, u *core.User, key core.RatingKey, query core.BrowseQuery) (core.Collection, core.Page, bool, error) {
+	if _, _, review := reviewCollectionParts(key); !review {
+		if source, ok := c.base.(interface {
+			SortedCollectionPage(context.Context, *core.User, core.RatingKey, core.BrowseQuery) (core.Collection, core.Page, bool, error)
+		}); ok {
+			return source.SortedCollectionPage(ctx, u, key, query)
+		}
+	}
+	return core.Collection{}, core.Page{}, false, nil
+}
+
 func (c *reviewCollections) CollectionSelectionRows(ctx context.Context, u *core.User, key core.RatingKey) ([]core.Title, bool, error) {
 	if _, _, review := reviewCollectionParts(key); review {
 		return nil, false, nil
@@ -732,4 +780,38 @@ func (c *reviewCollections) VisitCollectionMemberPages(ctx context.Context, u *c
 		}
 	}
 	return batch.VisitCollectionMemberPages(ctx, u, baseKeys, size, visit)
+}
+
+// Bounded collection reads (Silo /api/v2/collections and collection pages)
+// go to the base service: a Year in Review card is not a personal smart
+// collection, so the wrapper adds nothing here. Without these the experience
+// cannot see the base's read source and every read answers "not available".
+type collectionReadBase interface {
+	PersonalCollectionKeysAfter(context.Context, *core.User, int64, int) ([]core.RatingKey, error)
+	CollectionReadHeaders(context.Context, *core.User, []core.RatingKey, bool) (map[core.RatingKey]*core.Collection, error)
+	CollectionReadPage(context.Context, *core.User, core.RatingKey, int64, int, int) ([]core.CollectionCardMember, string, error)
+}
+
+func (c *reviewCollections) PersonalCollectionKeysAfter(ctx context.Context, u *core.User, after int64, limit int) ([]core.RatingKey, error) {
+	source, ok := c.base.(collectionReadBase)
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	return source.PersonalCollectionKeysAfter(ctx, u, after, limit)
+}
+
+func (c *reviewCollections) CollectionReadHeaders(ctx context.Context, u *core.User, keys []core.RatingKey, count bool) (map[core.RatingKey]*core.Collection, error) {
+	source, ok := c.base.(collectionReadBase)
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	return source.CollectionReadHeaders(ctx, u, keys, count)
+}
+
+func (c *reviewCollections) CollectionReadPage(ctx context.Context, u *core.User, key core.RatingKey, after int64, offset, limit int) ([]core.CollectionCardMember, string, error) {
+	source, ok := c.base.(collectionReadBase)
+	if !ok {
+		return nil, "", core.ErrNotAvailable
+	}
+	return source.CollectionReadPage(ctx, u, key, after, offset, limit)
 }

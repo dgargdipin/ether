@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/startup"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/go-chi/chi/v5/middleware"
 	"golang.org/x/sync/semaphore"
@@ -22,39 +24,54 @@ import (
 	"github.com/braedonsaunders/ether/internal/builtinfrontends"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/debrid"
-	"github.com/braedonsaunders/ether/internal/faillog"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/sockerr"
 )
 
 // frontendListeners owns listeners and announcers for independently mounted
 // protocol instances. A failed bind is retained as status, not a process error.
 type frontendListeners struct {
-	log                *slog.Logger
-	perf               *perfObserver
-	catalogueAdmission *semaphore.Weighted
-	failures401        map[frontend.Protocol]*faillog.Tracker
-	observed           *observedAddresses
-	trustedProxies     func() []netip.Prefix
-	mu                 sync.Mutex
-	opMu               sync.Mutex
-	registry           *frontend.Registry
-	running            map[frontend.Protocol]*runningFrontend
-	failures           map[frontend.Protocol]string
-	discovery          *sharedDiscovery
-	discoveryEndpoint  func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
+	log                  *slog.Logger
+	perf                 *perfObserver
+	databaseOutage       *startup.DatabaseOutage
+	catalogueAdmission   *semaphore.Weighted
+	prepareCatalogue     func(context.Context) (context.Context, error)
+	catalogueBulkReserve *semaphore.Weighted
+	sqliteReadGate       *store.CatalogueReadGate
+	sqliteBulkAdmission  *semaphore.Weighted
+	sqliteBulkRender     *semaphore.Weighted
+	observed             *observedAddresses
+	trustedProxies       func() []netip.Prefix
+	mu                   sync.Mutex
+	opMu                 sync.Mutex
+	registry             *frontend.Registry
+	running              map[frontend.Protocol]*runningFrontend
+	failures             map[frontend.Protocol]string
+	discovery            *sharedDiscovery
+	discoveryEndpoint    func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
+	ephemeralPorts       bool
+	// listen, when set, opens dedicated listeners in place of net.Listen
+	// (Options.fixtureListen).
+	listen func(network, address string) (net.Listener, error)
+	// keep, when set, keeps the ports bound across an in-place App swap.
+	keep *listenerKeeper
 }
 type runningFrontend struct {
-	servers         []*http.Server
-	listeners       []net.Listener
-	announcers      []frontend.Announcer
-	warnings        []string
-	busyPort        int
-	actualPort      int
-	busyPortHolder  string
-	prefixes        []string
-	sharedPrefixes  []string
-	sharedDiscovery bool
+	unauthorized            *requestlog.UnauthorizedSummary
+	servers                 []*http.Server
+	listeners               []net.Listener
+	announcers              []frontend.Announcer
+	warnings                []string
+	busyPort                int
+	actualPort              int
+	busyPortHolder          string
+	prefixes                []string
+	sharedPrefixes          []string
+	dedicatedSharedPrefixes []string
+	sharedDiscovery         bool
 }
 
 func newFrontendListeners(r *frontend.Registry) *frontendListeners {
@@ -77,7 +94,11 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		return err
 	}
 	run := &runningFrontend{}
+	if m.log != nil && id != "plex" {
+		run.unauthorized = requestlog.NewUnauthorizedSummary(m.log.With("frontend", id))
+	}
 	rollback := func() {
+		run.unauthorized.Close()
 		for _, ln := range run.listeners {
 			_ = ln.Close()
 		}
@@ -92,7 +113,7 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 				break
 			}
 		}
-		if spec.Shared {
+		if spec.Shared || spec.SharedOnDedicated {
 			if inst.Handler() == nil {
 				err = errors.New("frontend returned nil handler")
 				break
@@ -106,7 +127,12 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 				m.mu.Lock()
 				for _, running := range m.running {
 					for _, existing := range running.sharedPrefixes {
-						if existing == prefix {
+						if spec.Shared && existing == prefix {
+							err = errors.New("shared listener path already in use")
+						}
+					}
+					for _, existing := range running.dedicatedSharedPrefixes {
+						if spec.SharedOnDedicated && existing == prefix {
 							err = errors.New("shared listener path already in use")
 						}
 					}
@@ -115,7 +141,12 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 				if err != nil {
 					break
 				}
-				run.sharedPrefixes = append(run.sharedPrefixes, prefix)
+				if spec.Shared {
+					run.sharedPrefixes = append(run.sharedPrefixes, prefix)
+				}
+				if spec.SharedOnDedicated {
+					run.dedicatedSharedPrefixes = append(run.dedicatedSharedPrefixes, prefix)
+				}
 			}
 			continue
 		}
@@ -123,8 +154,20 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 			err = errors.New("frontend TLS listener requires a certificate provider")
 			break
 		}
+		if m.ephemeralPorts {
+			spec.Address = "127.0.0.1:0"
+		}
 		var ln net.Listener
-		ln, err = listenFrontend(id, spec.Address)
+		bind := net.Listen
+		if m.listen != nil {
+			bind = m.listen
+		}
+		if m.keep != nil {
+			address := spec.Address
+			ln, err = m.keep.listen(id, address, func() (net.Listener, error) { return listenFrontendWith(id, address, bind) })
+		} else {
+			ln, err = listenFrontendWith(id, spec.Address, bind)
+		}
 		if err != nil {
 			break
 		}
@@ -145,7 +188,7 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		if mountPrefix == "/" {
 			mountPrefix = ""
 		}
-		handler := m.observe(id, mountPrefix, inst.Handler())
+		handler := m.observe(id, mountPrefix, inst.Handler(), run.unauthorized)
 		if handler == nil {
 			err = errors.New("frontend returned nil handler")
 			break
@@ -174,6 +217,20 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 					return
 				}
 				next.ServeHTTP(w, r)
+			})
+		}
+		next := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if shared := m.sharedHandlerOn(r.URL.Path, id); shared != nil {
+				shared.ServeHTTP(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+		if m.databaseOutage != nil {
+			next := handler
+			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				m.databaseOutage.Serve(next, w, r)
 			})
 		}
 		run.servers = append(run.servers, &http.Server{Handler: readClosingPOSTBody(handler), ConnContext: sockerr.WithConn, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second})
@@ -207,9 +264,6 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 	if run.sharedDiscovery {
 		_ = m.discovery.add(id, discoveryEntry{responder: responder, endpoint: m.discoveryEndpoint})
 	}
-	if warm, ok := inst.(interface{ PreparePersonalHomes(context.Context) }); ok {
-		warm.PreparePersonalHomes(ctx)
-	}
 	for i, srv := range run.servers {
 		ln := run.listeners[i]
 		go func() {
@@ -227,16 +281,30 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 // sharedHandler chooses the longest mounted path, leaving the owner console
 // and Plex's root handler to the app's main mux.
 func (m *frontendListeners) sharedHandler(path string) http.Handler {
+	return m.sharedHandlerOn(path, "")
+}
+
+// A nonempty listener identifies the protocol that owns a dedicated port.
+func (m *frontendListeners) sharedHandlerOn(path string, listener frontend.Protocol) http.Handler {
 	mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
 	m.mu.Lock()
 	var chosen frontend.Protocol
+	var tracker *requestlog.UnauthorizedSummary
 	var matchedPrefix string
 	for id, running := range m.running {
-		for _, prefix := range running.sharedPrefixes {
+		prefixes := running.sharedPrefixes
+		if listener != "" {
+			if id == listener {
+				continue
+			}
+			prefixes = running.dedicatedSharedPrefixes
+		}
+		for _, prefix := range prefixes {
 			// Match Emby's mount with the same case handling as its protocol router.
 			if (path == prefix || strings.HasPrefix(path, prefix+"/") ||
 				prefix == "/emby" && strings.EqualFold(mount, "emby")) && len(prefix) > len(matchedPrefix) {
 				chosen, matchedPrefix = id, prefix
+				tracker = running.unauthorized
 			}
 		}
 	}
@@ -245,7 +313,14 @@ func (m *frontendListeners) sharedHandler(path string) http.Handler {
 		return nil
 	}
 	if instance, ok := m.registry.Instance(chosen); ok {
-		return m.observe(chosen, matchedPrefix, instance.Handler())
+		if listener != "" {
+			if matcher, ok := instance.(frontend.DedicatedSharedRouteMatcher); ok && !matcher.MatchesDedicatedSharedRoute(path) {
+				return nil
+			}
+			// Dedicated client URLs are rooted at this origin.
+			matchedPrefix = ""
+		}
+		return m.observe(chosen, matchedPrefix, instance.Handler(), tracker)
 	}
 	return nil
 }
@@ -253,11 +328,13 @@ func (m *frontendListeners) sharedHandler(path string) http.Handler {
 func (m *frontendListeners) sharedHandlerWithPrefix(path, mountPrefix string) http.Handler {
 	m.mu.Lock()
 	var chosen frontend.Protocol
+	var tracker *requestlog.UnauthorizedSummary
 	longest := 0
 	for id, running := range m.running {
 		for _, prefix := range running.sharedPrefixes {
 			if (path == prefix || strings.HasPrefix(path, prefix+"/")) && len(prefix) > longest {
 				chosen, longest = id, len(prefix)
+				tracker = running.unauthorized
 			}
 		}
 	}
@@ -266,7 +343,7 @@ func (m *frontendListeners) sharedHandlerWithPrefix(path, mountPrefix string) ht
 		return nil
 	}
 	if instance, ok := m.registry.Instance(chosen); ok {
-		return m.observe(chosen, mountPrefix, instance.Handler())
+		return m.observe(chosen, mountPrefix, instance.Handler(), tracker)
 	}
 	return nil
 }
@@ -282,6 +359,7 @@ func (m *frontendListeners) stop(ctx context.Context, id frontend.Protocol) erro
 	if !ok {
 		return nil
 	}
+	run.unauthorized.Close()
 	if run.sharedDiscovery && m.discovery != nil {
 		m.discovery.remove(id)
 	}
@@ -379,12 +457,9 @@ func (m *frontendListeners) close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// listenFrontend falls back only when a protocol's default port is busy; a
+// listenFrontendWith binds address with listen (net.Listen, or a test
+// fixture's). It falls back only when a protocol's default port is busy; a
 // custom port remains explicit. Plex retains its historical 32450-32459 range.
-func listenFrontend(id frontend.Protocol, address string) (net.Listener, error) {
-	return listenFrontendWith(id, address, net.Listen)
-}
-
 func listenFrontendWith(id frontend.Protocol, address string, listen func(string, string) (net.Listener, error)) (net.Listener, error) {
 	ln, err := listen("tcp", address)
 	if err == nil || !sockerr.IsAddrInUse(err) {
@@ -515,22 +590,52 @@ func connectionURLs(address, prefix string, interfaces []net.Addr) []string {
 	return out
 }
 
+func withCatalogueRevision(next http.Handler, prepare func(context.Context) (context.Context, error)) http.Handler {
+	if prepare == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, err := prepare(r.Context())
+		if err != nil {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 type frontendQueryContextKey struct{}
 
 // observe aggregates authentication failures per protocol and records recent
 // client-visible base addresses in memory on successful responses. Request
 // paths, credentials and client identifiers never enter failure summaries.
-func (m *frontendListeners) observe(id frontend.Protocol, mountPrefix string, next http.Handler) http.Handler {
+func (m *frontendListeners) observe(id frontend.Protocol, mountPrefix string, next http.Handler, tracker *requestlog.UnauthorizedSummary) http.Handler {
 	if next == nil {
 		return nil
 	}
-	next = m.observeTraffic(id, mountPrefix, next)
-	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission))
+	next = m.observeTraffic(id, mountPrefix, withCatalogueRevision(next, m.prepareCatalogue), tracker)
+	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission, m.sqliteBulkAdmission, m.sqliteBulkRender, m.sqliteReadGate, m.catalogueBulkReserve))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			r = r.WithContext(context.WithValue(r.Context(), frontendQueryContextKey{}, true))
+			ctx := context.WithValue(r.Context(), frontendQueryContextKey{}, true)
+			r = r.WithContext(catalog.WithDetachedOrderPublication(ctx))
 		}
-		if scoped, progressive := playbackDiscoveryRoute(id, r); scoped {
+		scoped, progressive := playbackDiscoveryRoute(id, r)
+		if id == "plex" && (scoped || strings.HasPrefix(r.URL.Path, "/library/metadata/") ||
+			r.URL.Path == "/playQueues" || strings.HasPrefix(r.URL.Path, "/playQueues/")) {
+			// Use the interactive reader for independent playback and
+			// metadata queries, including requests outside catalogue admission.
+			ctx := store.WithCatalogueReaderPool(r.Context())
+			if m.sqliteReadGate != nil {
+				ctx = m.sqliteReadGate.ReaderContext(m.sqliteReadGate.Context(ctx))
+			}
+			r = r.WithContext(ctx)
+		}
+		if scoped {
 			ctx, finish := debrid.DeferVerdictWrites(catalog.WithEpisodeTitleReads(r.Context()))
 			defer finish()
 			r = r.WithContext(ctx)
@@ -626,35 +731,30 @@ func (w *playbackDiscoveryWriter) FlushError() error {
 
 func (w *playbackDiscoveryWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (m *frontendListeners) observeTraffic(id frontend.Protocol, mountPrefix string, next http.Handler) http.Handler {
-	var tracker *faillog.Tracker
-	if m.log != nil && id != "plex" {
-		m.mu.Lock()
-		if m.failures401 == nil {
-			m.failures401 = make(map[frontend.Protocol]*faillog.Tracker)
-		}
-		tracker = m.failures401[id]
-		if tracker == nil {
-			tracker = faillog.New(m.log.With("frontend", id), "authentication")
-			m.failures401[id] = tracker
-		}
-		m.mu.Unlock()
-	}
+func (m *frontendListeners) observeTraffic(id frontend.Protocol, mountPrefix string, next http.Handler, tracker *requestlog.UnauthorizedSummary) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(frontend.WithMountPrefix(r.Context(), id, mountPrefix))
 		var status int
-		if tracker != nil {
+		if m.log != nil && id != "plex" {
 			recorder := &statusReasonWriter{ResponseWriter: middleware.NewWrapResponseWriter(w, r.ProtoMajor)}
 			next.ServeHTTP(recorder, r)
 			status = recorder.Status()
-			if status == http.StatusUnauthorized {
-				tracker.Fail(errors.New("unauthorized"))
+			if status == http.StatusUnauthorized && tracker != nil {
+				var trusted []netip.Prefix
+				if m.trustedProxies != nil {
+					trusted = m.trustedProxies()
+				}
+				peer, _ := clientnet.ClientNet(r, trusted...)
+				if !peer.IsValid() {
+					peer, _ = clientnet.PeerAddr(r)
+				}
+				tracker.Record(peer)
 			}
 			if (id == "jellyfin" || id == "emby") && status >= http.StatusBadRequest && status != http.StatusUnauthorized {
 				// Errors only: 304 revalidations and redirects are normal. Path only:
 				// query strings carry tokens. Infuse 503s were silent
 				// because this wrapper used to count 401s and ignore the rest.
-				m.log.Warn("frontend response", "frontend", id, "method", r.Method, "route", r.URL.Path, "status", status, "reason", recorder.reason())
+				m.log.Warn("frontend response", "frontend", id, "method", r.Method, "route", logredact.String(r.URL.Path), "status", status, "reason", recorder.reason())
 			}
 		} else {
 			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)

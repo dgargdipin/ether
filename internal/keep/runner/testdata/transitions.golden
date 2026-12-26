@@ -1,0 +1,27 @@
+# Rows are status / lease / revisions / due. Columns are the events below.
+# . ignored, L lease, X cancel, Q requeue, D done, U unreleased, W retry,
+# A awaiting-add, P pick, I unreadable inventory, S local slot, B downloading.
+# A trailing - clears the previous automatic candidate.
+#                             claim renew cancel tick restart hit retry pending unreleased unmatched unreadable picked slot no-candidate unverified
+queued/-/ok/due               L . X . . . . . . . . . . . .
+queued/-/ok/later             . . X . . . . . . . . . . . .
+queued/-/stale/due            X . X . . . . . . . . . . . .
+queued/-/stale/later          X . X . . . . . . . . . . . .
+waiting/-/ok/due              L . X . . . . . . . . . . . .
+waiting/-/ok/later            . . X . . . . . . . . . . . .
+waiting/-/stale/due           X . X . . . . . . . . . . . .
+waiting/-/stale/later         X . X . . . . . . . . . . . .
+running/ours/ok/-             . L X . Q D W B U- A I P S A- V
+running/ours/stale/-          X X X . Q X X X X X X X X X X
+running/other/ok/-            . . . . . . . . . . . . . . .
+running/other/stale/-         . . . . . . . . . . . . . . .
+running/expired/ok/-          . . . Q Q . . . . . . . . . .
+running/expired/stale/-       . . . Q Q . . . . . . . . . .
+running/boundary/ok/-         . . . Q Q . . . . . . . . . .
+running/boundary/stale/-      . . . Q Q . . . . . . . . . .
+done/-/ok/-                   . . . . . . . . . . . . . . .
+done/-/stale/-                . . . . . . . . . . . . . . .
+failed/-/ok/-                 . . . . . . . . . . . . . . .
+failed/-/stale/-              . . . . . . . . . . . . . . .
+cancelled/-/ok/-              . . . . . . . . . . . . . . .
+cancelled/-/stale/-           . . . . . . . . . . . . . . .

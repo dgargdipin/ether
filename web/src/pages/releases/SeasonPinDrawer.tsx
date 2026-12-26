@@ -4,6 +4,7 @@ import { useEffect, useId, useState } from "react";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Field } from "../../components/fields";
 import { t, tn } from "../../i18n";
+import { ApiError } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import {
@@ -12,13 +13,44 @@ import {
   PROFILE_NONE,
   normalizeInfoHash,
   qualityLabel,
+  releaseIndexerLabel,
   releaseConsole,
   type ConsoleSeasonEpisode,
   type ConsoleSeasonSearch,
+  type Pin,
   type PinBatchItem,
 } from "../../lib/releases";
 import { RecordDrawer } from "../sources/form";
+import { OriginFilter } from "./OriginFilter";
 import { PinModeField } from "./pinMode";
+
+interface PinBatchError {
+  pins?: Pin[];
+  failures?: { key: string; reason: string }[];
+}
+
+function pinFailureMessage(reason: string): string {
+  switch (reason) {
+    case "unknown_release":
+      return t("This release is no longer available in these results. Search again.");
+    case "invalid_hash":
+      return t("Enter a 40-character hex or 32-character base32 info hash.");
+    case "invalid_episode":
+    case "invalid_choice":
+      return t("No matching release");
+    case "name_too_long":
+    case "note_too_long":
+      return t("Use 500 characters or fewer.");
+    case "not_media":
+      return t("This release is not a video file.");
+    case "too_many_pins":
+      return t("Choose up to 500 episodes at a time.");
+    case "save_failed":
+      return t("Couldn't save");
+    default:
+      return t("Try again");
+  }
+}
 
 export interface SeasonPinTarget {
   key?: string;
@@ -52,19 +84,21 @@ export function SeasonPinDrawer({
   target: SeasonPinTarget | null;
   label?: string;
   onClose: () => void;
-  onPinned?: () => void;
+  onPinned?: (pins: Pin[]) => void;
 }) {
   const id = useId();
   const [profile, setProfile] = useState("");
   const [freshTick, setFreshTick] = useState(0);
   const [sourceMode, setSourceMode] = useState("best");
+  const [origin, setOrigin] = useState("");
   const [choices, setChoices] = useState<Record<string, string>>({});
   const [hashValue, setHashValue] = useState("");
   const [hashName, setHashName] = useState("");
   const [note, setNote] = useState("");
   const [fallback, setFallback] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<unknown>(null);
+  const [savedPins, setSavedPins] = useState<Set<string>>(() => new Set());
+  const [saveError, setSaveError] = useState<{ episodes: string; details: string[] } | null>(null);
 
   const targetKey = target ? `${target.key ?? ""}|${target.show ?? ""}|${target.season ?? ""}` : "";
 
@@ -78,18 +112,21 @@ export function SeasonPinDrawer({
       open && target
         ? releaseConsole.season(target, { profile, fresh: freshTick > 0 }, signal)
         : Promise.resolve(null),
-    [open, targetKey, profile, freshTick],
+    [open],
+    JSON.stringify([targetKey, profile, freshTick]),
   );
 
   useEffect(() => {
     if (!open) {
       setFreshTick(0);
       setSourceMode("best");
+      setOrigin("");
       setChoices({});
       setHashValue("");
       setHashName("");
       setNote("");
       setFallback(false);
+      setSavedPins(new Set());
       setSaveError(null);
     }
   }, [open, targetKey]);
@@ -141,21 +178,62 @@ export function SeasonPinDrawer({
           .map((ep) => ({ key: ep.key, releaseId: choices[ep.key] ?? "" }))
           .filter((item) => item.releaseId !== "");
 
+  const reportSaveFailure = (response: PinBatchError | null, error?: unknown) => {
+    const saved = response?.pins ?? [];
+    if (saved.length > 0) {
+      onPinned?.(saved);
+      setSavedPins((previous) => new Set([...previous, ...saved.map((pin) => pin.titleKey)]));
+    }
+    const savedKeys = new Set(saved.map((pin) => pin.titleKey));
+    const labels = new Map(episodes.map((ep) => [ep.key, `E${pad(ep.episode)}`]));
+    const failures = new Map<string, string[]>();
+    for (const { key, reason } of response?.failures ?? []) {
+      const label = labels.get(key);
+      if (label) failures.set(reason, [...(failures.get(reason) ?? []), label]);
+    }
+    const details = Array.from(failures, ([reason, labels]) => {
+      const message = pinFailureMessage(reason);
+      return `${labels.join(", ")} — ${message}`;
+    });
+    if (details.length === 0) {
+      const code = error instanceof ApiError ? error.code : "";
+      details.push(
+        error instanceof ApiError && error.status === 401
+          ? t("Your session has expired. Sign in again.")
+          : code === "network"
+            ? t("Check your connection and try again.")
+            : pinFailureMessage(code),
+      );
+    }
+    setSaveError({
+      episodes: selectedPins
+        .filter((pin) => !savedKeys.has(pin.key))
+        .map((pin) => labels.get(pin.key))
+        .join(", "),
+      details,
+    });
+  };
+
   const save = async () => {
-    if (selectedPins.length === 0) return;
+    if (saving || selectedPins.length === 0) return;
     setSaving(true);
     setSaveError(null);
     try {
-      const saved = await releaseConsole.pinBatch(selectedPins, note, fallback);
+      const saved = await releaseConsole.pinBatch(selectedPins, note, fallback, data?.pinSearch);
+      const savedKeys = new Set(saved.map((pin) => pin.titleKey));
+      if (selectedPins.some((pin) => !savedKeys.has(pin.key))) {
+        reportSaveFailure({ pins: saved });
+        return;
+      }
+      onPinned?.(saved);
+      onClose();
       toast.success(tn(saved.length, "Pinned {count} episode", "Pinned {count} episodes"), {
         description: saved.some((pin) => pin.blocklistRemoved)
           ? t("Removed from the blocklist")
           : undefined,
       });
-      onPinned?.();
-      onClose();
     } catch (e) {
-      setSaveError(e);
+      reportSaveFailure(e instanceof ApiError ? (e.body as PinBatchError | null) : null, e);
     } finally {
       setSaving(false);
     }
@@ -166,20 +244,42 @@ export function SeasonPinDrawer({
       open={open}
       title={t("Pin a release for every episode")}
       description={data?.titleName || label}
-      onClose={onClose}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
       onSave={() => void save()}
       saving={saving}
-      saveDisabled={result.loading || selectedPins.length === 0}
+      saveDisabled={result.loading || Boolean(result.error) || selectedPins.length === 0}
+      saveButtonClassName="h-auto max-w-full py-1.5 whitespace-normal"
       saveLabel={
         selectedPins.length > 0
           ? tn(selectedPins.length, "Pin {count} episode", "Pin {count} episodes")
           : t("Pin releases")
       }
-      error={saveError}
+      tools={
+        saveError ? (
+          <div
+            role="alert"
+            className="max-h-[25dvh] w-full min-w-0 overflow-y-auto rounded-md border border-danger p-2 text-sm break-words"
+          >
+            <p className="font-medium">{t("Could not confirm pins for these episodes")}</p>
+            <p>{saveError.episodes}</p>
+            <ul>
+              {saveError.details.map((detail) => (
+                <li key={detail}>{detail}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null
+      }
     >
-      <div className="space-y-4">
+      <fieldset disabled={saving} className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-end gap-3">
-          <Field label={t("Quality profile")} htmlFor={`${id}-profile`} className="min-w-48 flex-1">
+          <Field
+            label={t("Quality profile")}
+            htmlFor={`${id}-profile`}
+            className="min-w-0 flex-1 basis-48"
+          >
             <Select
               id={`${id}-profile`}
               aria-label={t("Quality profile")}
@@ -212,22 +312,39 @@ export function SeasonPinDrawer({
 
         {episodes.length > 0 ? (
           <div className="space-y-2">
+            <OriginFilter
+              sources={[
+                ...packs,
+                ...episodes.flatMap((ep) =>
+                  (ep.releases ?? []).map((row) => ({
+                    indexer: row.release.indexer,
+                    origin: row.origin,
+                  })),
+                ),
+              ]}
+              value={origin}
+              onChange={setOrigin}
+            />
             <Field label={t("Release source")} htmlFor={`${id}-source`}>
               <Select
                 id={`${id}-source`}
                 aria-label={t("Release source")}
+                triggerClassName="min-w-0 max-w-full"
                 value={sourceMode}
                 onChange={(e) => applySourceMode(e.target.value)}
               >
                 <option value="best">{t("Best release per episode")}</option>
-                {packs.map((pack) => (
-                  <option key={pack.id} value={`pack:${pack.id}`}>
-                    {t("Season pack · {name} ({quality})", {
-                      name: pack.name,
-                      quality: qualityLabel(pack.info),
-                    })}
-                  </option>
-                ))}
+                {packs
+                  .filter((pack) => !origin || pack.origin?.id === origin || pack === activePack)
+                  .map((pack) => (
+                    <option key={pack.id} value={`pack:${pack.id}`}>
+                      {t("Season pack · {name} ({quality})", {
+                        name: pack.name,
+                        quality: qualityLabel(pack.info),
+                      })}
+                      {pack.origin ? ` · ${releaseIndexerLabel(pack.indexer, pack.origin)}` : ""}
+                    </option>
+                  ))}
                 <option value="hash">{t("Pin by info hash")}</option>
               </Select>
             </Field>
@@ -236,7 +353,7 @@ export function SeasonPinDrawer({
                 <p className="break-all font-mono text-fg">{activePack.name}</p>
                 <p className="mt-0.5">
                   {qualityLabel(activePack.info)} · {formatBytes(activePack.size)} ·{" "}
-                  {activePack.indexer} ·{" "}
+                  {releaseIndexerLabel(activePack.indexer, activePack.origin)} ·{" "}
                   {tn(
                     Object.keys(activePack.episodeReleases).length,
                     "Covers {count} episode",
@@ -311,16 +428,23 @@ export function SeasonPinDrawer({
             {episodes.map((ep: ConsoleSeasonEpisode) => {
               const epReleases = ep.releases ?? [];
               const chosenId = choices[ep.key] ?? "";
-              const chosen = epReleases.find((r) => r.release.id === chosenId)?.release;
+              const chosenRow = epReleases.find((r) => r.release.id === chosenId);
+              const chosen = chosenRow?.release;
+              const visibleReleases = epReleases.filter(
+                (r) => !origin || r.origin?.id === origin || r === chosenRow,
+              );
               const code = `E${pad(ep.episode)}${ep.title ? ` · ${ep.title}` : ""}`;
               return (
                 <li key={ep.key} className="space-y-2 px-3 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-sm font-medium text-fg">{code}</span>
-                    {ep.pin ? <Badge variant="secondary">{t("Pinned")}</Badge> : null}
+                    {ep.pin || savedPins.has(ep.key) ? (
+                      <Badge variant="secondary">{t("Pinned")}</Badge>
+                    ) : null}
                   </div>
                   <Select
                     aria-label={t("Release for {episode}", { episode: code })}
+                    triggerClassName="min-w-0 max-w-full"
                     value={chosenId}
                     disabled={epReleases.length === 0}
                     onChange={(e) => setChoices((prev) => ({ ...prev, [ep.key]: e.target.value }))}
@@ -328,9 +452,9 @@ export function SeasonPinDrawer({
                     <option value="">
                       {epReleases.length ? t("Skip this episode") : t("No matching release")}
                     </option>
-                    {epReleases.map((cr) => (
+                    {visibleReleases.map((cr) => (
                       <option key={cr.release.id} value={cr.release.id}>
-                        {`${cr.release.name} (${qualityLabel(cr.release.info)} · ${formatBytes(cr.release.size)} · ${cr.release.indexer})`}
+                        {`${cr.release.name} (${qualityLabel(cr.release.info)} · ${formatBytes(cr.release.size)} · ${releaseIndexerLabel(cr.release.indexer, cr.origin)})`}
                       </option>
                     ))}
                   </Select>
@@ -338,7 +462,12 @@ export function SeasonPinDrawer({
                     <p className="text-xs text-fg-muted">
                       <span className="break-all font-mono text-fg">{chosen.name}</span>
                       {" · "}
-                      {qualityLabel(chosen.info)} · {formatBytes(chosen.size)} · {chosen.indexer}
+                      {qualityLabel(chosen.info)} · {formatBytes(chosen.size)} ·{" "}
+                      {releaseIndexerLabel(chosen.indexer, chosenRow?.origin)}
+                    </p>
+                  ) : activePack && !activePack.episodeReleases[ep.key] ? (
+                    <p className="text-xs text-fg-subtle">
+                      {t("This pack does not cover this episode.")}
                     </p>
                   ) : epReleases.length === 0 ? (
                     <p className="text-xs text-fg-subtle">
@@ -362,7 +491,7 @@ export function SeasonPinDrawer({
             placeholder={t("e.g. Blu-ray remux pack with original audio")}
           />
         </Field>
-      </div>
+      </fieldset>
     </RecordDrawer>
   );
 }

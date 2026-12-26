@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setMockAgentEnabled } from "../mock/extend/agent";
@@ -89,9 +89,19 @@ describe("Ask Ether", () => {
 
     expect(await within(dialog).findByText("Approval needed")).toBeInTheDocument();
     expect(within(dialog).getByText("Blocklist a release")).toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Approve" }));
-
-    expect(await within(dialog).findByText(/That release is blocklisted/)).toBeInTheDocument();
+    // The follow-up reply arrives on timers (the mock's reply delay, then the
+    // panel's poll of a running turn), so run them on a fake clock. The row is
+    // remounted when the durable transcript is adopted: re-query each step.
+    // Only timeouts are faked; a faked animation frame would be dropped when
+    // real timers return and strand the next test's drawer animations.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
+    await settleUi(
+      () => {
+        expect(within(dialog).getByText(/That release is blocklisted/)).toBeInTheDocument();
+      },
+      { fakeMs: 10_000 },
+    );
     const decisions = calls(fake, "POST", "/agent/approvals/");
     expect(decisions).toHaveLength(1);
     expect(decisions[0]!.body).toMatchObject({ decision: "approved" });
@@ -145,7 +155,7 @@ describe("Ask Ether", () => {
     expect(transcript).toContain('"status":"stored"');
   });
 
-  it("shows one connect card and nothing else when no model is configured", async () => {
+  it("shows the model setup card without a composer when no model is configured", async () => {
     setMockAgentEnabled(false);
     renderApp("/");
     const dialog = await openAskEther();
@@ -157,6 +167,75 @@ describe("Ask Ether", () => {
     expect(within(dialog).queryByPlaceholderText("Ask Ether…")).toBeNull();
     expect(within(dialog).queryByRole("button", { name: "Send" })).toBeNull();
   });
+
+  it.each([
+    ["Approve", "approved", "Applied"],
+    ["Decline", "rejected", "Declined. Nothing changed."],
+  ] as const)(
+    "can %s an MCP approval from history without a model",
+    async (label, decision, result) => {
+      setMockAgentEnabled(false);
+      const user = userEvent.setup();
+      const approval = {
+        type: "approval-request",
+        approvalId: "mcp-approval",
+        categoryLabel: "Blocklist a release",
+        description: "Blocklist Example.Movie.2024.",
+        status: "pending",
+      };
+      let historyStatus = approval.status;
+      const decide = vi.fn((body: { decision: string }) => {
+        approval.status = body.decision;
+        return Response.json({ status: approval.status, approvalId: approval.approvalId });
+      });
+      const { fake } = renderApp("/", {}, (fake) => {
+        const fetch = fake.fetch;
+        fake.fetch = async (input, init) => {
+          switch (String(input)) {
+            case "/ether/api/agent/threads":
+              return Response.json({
+                threads: [{ id: "mcp-thread", title: approval.categoryLabel }],
+              });
+            case "/ether/api/agent/threads/mcp-thread/messages":
+              historyStatus = approval.status;
+              return Response.json({
+                messages: [
+                  {
+                    id: "mcp-message",
+                    role: "assistant",
+                    parts: [{ ...approval, status: historyStatus }],
+                  },
+                ],
+              });
+            case "/ether/api/agent/approvals/mcp-approval":
+              expect(init?.method).toBe("POST");
+              return decide(JSON.parse(String(init?.body)));
+            default:
+              return fetch(input, init);
+          }
+        };
+      });
+
+      const dialog = await openAskEther();
+      await within(dialog).findByText("Connect a model");
+      await user.click(within(dialog).getByRole("button", { name: "Conversation options" }));
+      await user.click(await screen.findByText("Earlier conversations"));
+      const history = await screen.findByRole("dialog", { name: "Earlier conversations" });
+      await user.click(
+        await within(history).findByRole("button", { name: approval.categoryLabel }),
+      );
+
+      expect(await within(dialog).findByText(approval.description)).toBeInTheDocument();
+      expect(within(dialog).queryByPlaceholderText("Ask Ether…")).toBeNull();
+      await user.click(within(dialog).getByRole("button", { name: label }));
+      await waitFor(() => {
+        expect(historyStatus).toBe(decision);
+        expect(within(dialog).getByText(result)).toBeInTheDocument();
+      });
+      expect(decide).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ decision }));
+      expect(calls(fake, "POST", "/agent/turn")).toHaveLength(0);
+    },
+  );
 
   it.each([
     ["/", "What needs my attention?"],

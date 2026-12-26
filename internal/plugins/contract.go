@@ -33,8 +33,9 @@ import (
 const Protocol = 1
 
 // HostedAPIVersion tracks additive hosted APIs within EPP/1. An absent value
-// indicates the original API. Revision 2 adds Usenet wait controls and search purpose.
-const HostedAPIVersion = 2
+// indicates the original API. Revision 3 adds the catalogue item extensions
+// and scoped adapter artwork URLs.
+const HostedAPIVersion = 3
 
 // Kind decides where the owner meets a plugin (SPEC §5.1.1).
 type Kind string
@@ -106,6 +107,7 @@ var ReservedCapabilities = map[Capability]bool{
 // add-on. Every Stremio rule (resources, ids, catalogs, extras) is the
 // library's, reached through Stremio().
 type Manifest struct {
+	Adult         bool                  `json:"adult,omitempty"`
 	ID            string                `json:"id"`
 	Version       string                `json:"version"`
 	MinEther      string                `json:"minEther,omitempty"`
@@ -122,7 +124,13 @@ type Manifest struct {
 	Ether         *EtherBlock           `json:"ether,omitempty"`
 	// rolesOff are capabilities the owner switched off on the installed
 	// record (Record.RolesOff); EffectiveEther leaves them out.
-	rolesOff []Capability
+	rolesOff    []Capability
+	sourceScope string
+}
+
+// MarketplaceAdult also recognizes the existing Stremio manifest flag.
+func (m Manifest) MarketplaceAdult() bool {
+	return m.Adult || m.BehaviorHints.Adult
 }
 
 // Stremio is the manifest's Stremio part.
@@ -207,9 +215,10 @@ func (m Manifest) RuntimeKind() string {
 // RuntimeDecl declares how a plugin runs: hosted (Entry JS or Module WASM)
 // or remote (the manifest URL or a tunnel is the endpoint).
 type RuntimeDecl struct {
-	Kind   string         `json:"kind"` // "hosted" or "remote"
-	Entry  string         `json:"entry,omitempty"`
-	Module string         `json:"module,omitempty"`
+	Kind   string `json:"kind"` // "hosted" or "remote"
+	Entry  string `json:"entry,omitempty"`
+	Module string `json:"module,omitempty"`
+
 	Limits *RuntimeLimits `json:"limits,omitempty"`
 }
 
@@ -268,16 +277,26 @@ type HealthDecl struct {
 type ScheduleEntry struct {
 	Every string `json:"every"`
 	Call  string `json:"call"`
+	Name  string `json:"name,omitempty"` // optional display name or $t: key
 }
 
 // Permissions is what a plugin asks for; anything not declared is denied
 // (SPEC §5.4). Empty means none.
+// TCPPermission lists exact addresses (or "operator" for owner-entered addresses).
+type TCPPermission struct {
+	Playback        bool     `json:"playback,omitempty" yaml:"playback,omitempty"`
+	Destinations    []string `json:"destinations" yaml:"destinations"`
+	CASetting       string   `json:"caSetting,omitempty" yaml:"caSetting,omitempty"`
+	InsecureSetting string   `json:"insecureSetting,omitempty" yaml:"insecureSetting,omitempty"`
+}
+
 type Permissions struct {
-	Network     []string    `json:"network,omitempty" yaml:"network,omitempty"`
-	Catalog     string      `json:"catalog,omitempty" yaml:"catalog,omitempty"` // ""|none|read
-	Viewers     ViewerPerms `json:"viewers,omitempty" yaml:"viewers,omitempty"`
-	Collections string      `json:"collections,omitempty" yaml:"collections,omitempty"` // ""|none|write
-	Folders     string      `json:"folders,omitempty" yaml:"folders,omitempty"`         // ""|none|read
+	TCP         *TCPPermission `json:"tcp,omitempty" yaml:"tcp,omitempty"`
+	Network     []string       `json:"network,omitempty" yaml:"network,omitempty"`
+	Catalog     string         `json:"catalog,omitempty" yaml:"catalog,omitempty"` // ""|none|read
+	Viewers     ViewerPerms    `json:"viewers,omitempty" yaml:"viewers,omitempty"`
+	Collections string         `json:"collections,omitempty" yaml:"collections,omitempty"` // ""|none|write
+	Folders     string         `json:"folders,omitempty" yaml:"folders,omitempty"`         // ""|none|read
 	// Sources lets a kind resolver ask Ether to find bytes through the
 	// owner's indexers and debrid accounts (spec §4.5).
 	Sources string `json:"sources,omitempty" yaml:"sources,omitempty"` // ""|none|search|acquire
@@ -376,13 +395,19 @@ func (m Manifest) LiveFeedByID(id string) (LiveFeedMeta, bool) {
 
 // PosterBadgeSetMeta declares one poster overlay badge set contributed by a plugin (#594).
 type PosterBadgeSetMeta struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Description string `json:"description,omitempty"`
+	// RatingMark opts into poster ratings. Push a single value/scale label per title.
+	RatingMark string `json:"ratingMark,omitempty"`
+	// RatingIconSVG is an optional static SVG (up to 8192 bytes). RatingMark remains the text fallback.
+	RatingIconSVG string `json:"ratingIconSvg,omitempty"`
+	Key           string `json:"key"`
+	Label         string `json:"label"`
+	Description   string `json:"description,omitempty"`
 }
 
 // SourceMeta is mandatory for stream_source.
 type SourceMeta struct {
+	// Scope controls where Ether offers this source. Empty means shared.
+	Scope     string          `json:"scope,omitempty"`
 	Class     string          `json:"class"` // debrid|usenet|indexer|direct
 	Abilities []string        `json:"abilities,omitempty"`
 	Limits    json.RawMessage `json:"limits,omitempty"`
@@ -420,6 +445,8 @@ type FileCoverageResponse struct {
 type SourceSearchMeta struct {
 	Categories []int    `json:"categories"`
 	Lookups    []string `json:"lookups,omitempty"`
+	// Background allows live category searches during unattended work.
+	Background bool `json:"background,omitempty"`
 }
 
 // MaxSourceSearchCategories and MaxSourceSearchLookups bound a declaration.
@@ -470,6 +497,11 @@ func (m Manifest) SourceSearch() *SourceSearchMeta {
 		return nil
 	}
 	return m.Ether.Contributes.Source.Search
+}
+
+// SearchOnlySource reports a category source that declares no stream route.
+func (m Manifest) SearchOnlySource() bool {
+	return m.SourceSearch() != nil && !m.HasResource(stremio.ResourceStream)
 }
 
 // AnswersSeason reports a source plugin that answers a whole season in one
@@ -657,7 +689,8 @@ type MediaKindMeta struct {
 	Key              string             `json:"key"` // ^[a-z][a-z0-9-]{0,31}$, unique in the plugin
 	SearchCategories []int              `json:"searchCategories,omitempty"`
 	Label            string             `json:"label"`
-	Media            string             `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
+	Media            string             `json:"media,omitempty"`        // video|music|audiobook|book|podcast|photo
+	MetadataOnly     bool               `json:"metadataOnly,omitempty"` // catalogue and adapters only; all levels lack playback and launch
 	Library          KindLibraryDecl    `json:"library,omitzero"`
 	Levels           []KindLevel        `json:"levels"`           // 1..5, first is the root
 	Fields           []KindField        `json:"fields,omitempty"` //
@@ -1145,6 +1178,9 @@ type KindLevel struct {
 	Members bool `json:"members,omitempty"`
 }
 
+// MaxKindFacetValues bounds the selectable values of an enum facet.
+const MaxKindFacetValues = 64
+
 // KindField is one declared item field.
 type KindField struct {
 	Key     string   `json:"key"`  // ^[a-z][a-zA-Z0-9_]{0,39}$
@@ -1152,6 +1188,10 @@ type KindField struct {
 	Label   string   `json:"label"`
 	Indexed bool     `json:"indexed,omitempty"` // gets a typed column in the item store
 	Enum    []string `json:"enum,omitempty"`
+	// Presence stores only true for an indexed bool. An absent value is false.
+	Presence bool `json:"presence,omitempty"`
+	// FacetValues restricts enum picker buckets to this subset of Enum.
+	FacetValues []string `json:"facetValues,omitempty"`
 	// Values optionally declares a known vocabulary for a "strings" field so
 	// the rules editor can offer those values before any item uses them.
 	Values []string `json:"values,omitempty"`
@@ -1275,9 +1315,15 @@ const (
 // only for a resolver-only kind, which owns no item sync; a catalog
 // provider must pick pull or push.
 type KindSyncDecl struct {
-	Mode    string `json:"mode"`              // pull|push
-	Refresh string `json:"refresh,omitempty"` // at least 15m, pull only
-	Undo    string `json:"undo,omitempty"`    // snapshots|ids, push only
+	Mode    string            `json:"mode"`              // pull|push
+	Refresh string            `json:"refresh,omitempty"` // at least 15m, pull only
+	OnOpen  *KindOpenSyncDecl `json:"onOpen,omitempty"`
+	Undo    string            `json:"undo,omitempty"` // snapshots|ids, push only
+}
+
+// KindOpenSyncDecl opts a pull library into refresh on an owner visit.
+type KindOpenSyncDecl struct {
+	Job string `json:"job,omitempty"` // optional /ether/job/ name to prepare the catalogue
 }
 
 // KindCacheDecl is the per-library blob cache budget (§5.4).
@@ -1380,10 +1426,11 @@ type SetupStep struct {
 	LinkLabel     string            `json:"linkLabel,omitempty"`
 }
 
-// SetupPairing declares the two plugin routes for a device pairing step.
+// SetupPairing selects an Ether adapter or two distinct plugin-issued routes.
 type SetupPairing struct {
-	Start string `json:"start"` // POST returns a SetupPairingChallenge.
-	Poll  string `json:"poll"`  // POST returns a SetupPairingResult.
+	Adapter string `json:"adapter,omitempty"` // Key of this plugin's frontend adapter with pairingPaths.
+	Start   string `json:"start,omitempty"`   // POST returns a SetupPairingChallenge.
+	Poll    string `json:"poll,omitempty"`    // POST returns a SetupPairingResult.
 }
 
 // Request is one HTTP-shaped call from Ether to a plugin (SPEC §5.1.2).
@@ -1397,6 +1444,8 @@ type Request struct {
 	Query    map[string]string `json:"query,omitempty"`
 	// SearchPurpose is Ether-owned metadata for hosted source searches.
 	SearchPurpose string `json:"-"`
+	// SourceConsumer marks a remote call that needs an authenticated source callback.
+	SourceConsumer bool `json:"-"`
 	// RepeatedQuery holds every value of query keys that appeared more than
 	// once on a frontend adapter request (Subsonic sends id=1&id=2). Hosted
 	// runtimes deliver those keys as arrays; the remote wire keeps Query's
@@ -1642,6 +1691,8 @@ type Host interface {
 	StreamURL(ctx context.Context, itemRef string) (string, error)
 	StreamPartURL(ctx context.Context, itemRef string, partIndex *int) (string, error)
 	StreamURLWithOptions(ctx context.Context, itemRef string, opts StreamURLOptions) (string, error)
+	// ReportPlayback records the authenticated frontend adapter client's progress.
+	ReportPlayback(ctx context.Context, report FrontendPlaybackReport) error
 
 	// FoldersRoots lists the live owner-picked absolute paths on non-client routes.
 	FoldersRoots(ctx context.Context) ([]string, error)
@@ -1755,11 +1806,37 @@ type AICompleteBackendRequest struct {
 // optionally asks Ether to return an absolute URL using the client-visible
 // request origin or the adapter's first published address (#772).
 type StreamURLOptions struct {
-	Fallback  bool              `json:"fallback,omitempty"` // Try remaining sources when the named source cannot open.
-	PartIndex *int              `json:"partIndex,omitempty"`
-	Source    string            `json:"source,omitempty"`
-	Absolute  bool              `json:"absolute,omitempty"`
-	Wait      *StreamWaitPolicy `json:"wait,omitempty"`
+	DeviceName string            `json:"deviceName,omitempty"`
+	Fallback   bool              `json:"fallback,omitempty"` // Try remaining sources when the named source cannot open.
+	PartIndex  *int              `json:"partIndex,omitempty"`
+	Source     string            `json:"source,omitempty"`
+	Absolute   bool              `json:"absolute,omitempty"`
+	Wait       *StreamWaitPolicy `json:"wait,omitempty"`
+}
+
+// ArtURLOptions selects one stored kind artwork role. An empty role selects
+// the first artwork entry. Absolute preserves the active adapter origin.
+type ArtURLOptions struct {
+	// BlobRef selects a directory image from owned storage in place of an item.
+	BlobRef  string `json:"blobRef,omitempty"`
+	Role     string `json:"role,omitempty"`
+	Absolute bool   `json:"absolute,omitempty"`
+}
+
+// ArtURLHost is the optional artwork URL service for EPP/1 revision 3.
+type ArtURLHost interface {
+	ArtURL(context.Context, string, ArtURLOptions) (string, error)
+}
+
+// FrontendPlaybackReport describes a client's latest position on a stream URL
+// issued to the same adapter, viewer and item. Times are in milliseconds.
+type FrontendPlaybackReport struct {
+	StreamURL  string `json:"streamUrl"`
+	ItemRef    string `json:"itemRef"`
+	State      string `json:"state"`
+	PositionMS *int64 `json:"positionMs"`
+	DurationMS int64  `json:"durationMs,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
 }
 
 // StreamWaitPolicy opts a download ticket into holding the media response
@@ -1770,11 +1847,12 @@ type StreamWaitPolicy struct {
 
 // FetchRequest is one plugin outbound HTTP call.
 type FetchRequest struct {
-	TimeoutMS int64             `json:"timeoutMs,omitempty"`
-	Method    string            `json:"method"`
-	URL       string            `json:"url"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Body      []byte            `json:"body,omitempty"`
+	HTTPBasicAuth *core.HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	TimeoutMS     int64               `json:"timeoutMs,omitempty"`
+	Method        string              `json:"method"`
+	URL           string              `json:"url"`
+	Headers       map[string]string   `json:"headers,omitempty"`
+	Body          []byte              `json:"body,omitempty"`
 	// KeepHeadersOnRedirect lists optional host or wildcard (*.example.org)
 	// patterns (within permissions.network / granted hosts) that may keep
 	// credentials and caller headers across redirects when the target is not
@@ -1948,15 +2026,16 @@ type ClientCaps struct {
 
 // CatalogueArtifact is a resolved version from the signed plugin catalogue (WS12).
 type CatalogueArtifact struct {
-	MinEther     string
-	ID           string
-	Version      string
-	URL          string
-	SHA256       string
-	Icon         string
-	Kind         Kind
-	Permissions  Permissions
-	Capabilities []Capability
+	MarketplaceID string
+	MinEther      string
+	ID            string
+	Version       string
+	URL           string
+	SHA256        string
+	Icon          string
+	Kind          Kind
+	Permissions   Permissions
+	Capabilities  []Capability
 }
 
 // Catalogue is the signed catalogue hook used by the owner API, install
@@ -1987,8 +2066,9 @@ var (
 	ErrUnsupportedBody = errors.New("plugins: request body cannot be delivered to the plugin")
 	ErrJobsBusy        = core.ErrJobsBusy
 
-	ErrDigestMismatch = errors.New("plugins: artifact digest does not match")
-	ErrRevoked        = errors.New("plugins: plugin was revoked")
+	ErrDigestMismatch           = errors.New("plugins: artifact digest does not match")
+	ErrCatalogueVersionNotFound = errors.New("catalogue: version not found")
+	ErrRevoked                  = errors.New("plugins: plugin was revoked")
 )
 
 // RateLimitError reports a rate-limited host call together with when the

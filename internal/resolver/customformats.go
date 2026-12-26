@@ -265,13 +265,14 @@ func specMatch(s compiledSpec, r core.Release, original string) (bool, error) {
 	return false, nil
 }
 
-// Starr uses Spanish/Portuguese for both an unspecified region and the
-// European variant, with separate enums for Latino/Brazilian. Keep those
-// imported rules compatible while quality-profile preferences distinguish
-// explicit es-ES and pt-PT from their region-neutral es and pt counterparts.
+// Starr uses a single French enum, and groups European Spanish and Portuguese
+// with their unspecified forms. Map these regions to the imported format's
+// vocabulary while retaining regional audio preferences in resolver profiles.
 func formatLanguageName(name string) string {
 	name = releaseparse.LanguageName(name)
 	switch name {
+	case releaseparse.LanguageFrenchFrance, releaseparse.LanguageFrenchCanada:
+		return "french"
 	case releaseparse.LanguageSpanishSpain:
 		return "spanish"
 	case releaseparse.LanguagePortuguesePortugal:
@@ -382,6 +383,7 @@ func (s *FormatScorer) matchFormats(r core.Release, original string) ([]formatMe
 			anyOK      bool
 		}
 		groups := map[string]*group{}
+		m := formatMemoMatch{index: fi}
 		for _, spec := range f.specs {
 			g := groups[spec.implementation]
 			if g == nil {
@@ -409,7 +411,6 @@ func (s *FormatScorer) matchFormats(r core.Release, original string) ([]formatMe
 		if !ok {
 			continue
 		}
-		m := formatMemoMatch{index: fi}
 		if (in.Info.Proper || in.Info.Repack) && groups["ReleaseTitleSpecification"] != nil {
 			plain, cached := withoutRevision[f.def.App]
 			if !cached {

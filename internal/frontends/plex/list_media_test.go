@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,12 +12,22 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+// listProbePlayback is shared by concurrent renders: a detail page and its
+// related hubs both preload resumes, as the real Manager allows.
 type listProbePlayback struct {
 	core.Playback
-	resumed      map[core.RatingKey]listResumedEntry
-	warm         map[core.RatingKey]core.MediaInfo
+	resumed map[core.RatingKey]listResumedEntry
+	warm    map[core.RatingKey]core.MediaInfo
+
+	mu           sync.Mutex
 	preloadCalls int
 	preloadedLen int
+}
+
+func (p *listProbePlayback) preloadStats() (calls, keys int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.preloadCalls, p.preloadedLen
 }
 
 type listResumedEntry struct {
@@ -26,8 +37,10 @@ type listResumedEntry struct {
 }
 
 func (p *listProbePlayback) PreloadResumes(ctx context.Context, _ *core.User, keys []core.RatingKey) (context.Context, []core.RatingKey) {
+	p.mu.Lock()
 	p.preloadCalls++
 	p.preloadedLen += len(keys)
+	p.mu.Unlock()
 	var hits []core.RatingKey
 	for _, k := range keys {
 		if _, ok := p.resumed[k]; ok {
@@ -71,15 +84,24 @@ func decodeSectionItemsRaw(t *testing.T, body []byte) map[string]map[string]any 
 	var root struct {
 		MediaContainer struct {
 			Metadata []map[string]any `json:"Metadata"`
+			Hub      []struct {
+				Metadata []map[string]any `json:"Metadata"`
+			} `json:"Hub"`
 		} `json:"MediaContainer"`
 	}
 	if err := json.Unmarshal(body, &root); err != nil {
 		t.Fatalf("decode JSON: %v\n%s", err, body)
 	}
 	byKey := make(map[string]map[string]any, len(root.MediaContainer.Metadata))
-	for _, item := range root.MediaContainer.Metadata {
-		rk, _ := item["ratingKey"].(string)
-		byKey[rk] = item
+	add := func(items []map[string]any) {
+		for _, item := range items {
+			rk, _ := item["ratingKey"].(string)
+			byKey[rk] = item
+		}
+	}
+	add(root.MediaContainer.Metadata)
+	for _, hub := range root.MediaContainer.Hub {
+		add(hub.Metadata)
 	}
 	return byKey
 }
@@ -103,6 +125,96 @@ func firstRawMediaAndPart(t *testing.T, item map[string]any) (map[string]any, ma
 		t.Fatalf("Part[0] is %T, want object", partList[0])
 	}
 	return media, part
+}
+
+func TestCatalogueDetailPlaceholderAndSavedProbe(t *testing.T) {
+	for _, client := range []struct{ product, platform string }{
+		{"Plex for iOS", "iOS"},
+		{"Plex for Android (Mobile)", "Android"},
+	} {
+		t.Run(client.platform, func(t *testing.T) {
+			for _, state := range []string{"unplayed", "saved probe", "saved probe with estimated session"} {
+				t.Run(state, func(t *testing.T) {
+					f := newFixture()
+					defer f.srv.Close()
+					key := fightClub.Key
+					release := core.Release{
+						ID: "release-4k", Name: "Fjord.Harbor.2160p.HEVC",
+						Info: core.ReleaseInfo{Height: 2160, VideoCodec: "hevc"},
+					}
+					// This older or partial version snapshot has a ranked release
+					// but no stream rows. Its release still has picture evidence.
+					estimate := core.MediaInfo{Estimated: true, Duration: fightClub.Runtime, Container: "mkv"}
+					f.srv.setVariants(&listSlotVariants{byKey: map[core.RatingKey][]core.ReleaseVariant{
+						key: {{ID: core.KindAutoVersionID, Auto: true, Release: release, Info: estimate}},
+					}})
+					probe := core.MediaInfo{Container: "mkv", Duration: fightClub.Runtime, Streams: []core.StreamInfo{
+						{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+						{Index: 1, Type: "audio", Codec: "aac", Language: "en", Channels: 2, Default: true},
+						{Index: 2, Type: "subtitle", Codec: "subrip", Language: "es"},
+					}}
+					playback := &listProbePlayback{Playback: f.playback}
+					if state != "unplayed" {
+						playback.resumed = map[core.RatingKey]listResumedEntry{key: {info: probe, rel: release}}
+					}
+					if state == "saved probe with estimated session" {
+						f.playback.info = estimate
+						f.playback.resolution = &core.Resolution{Release: release}
+						if _, err := f.playback.Prepare(context.Background(), &ownerUser, key, core.ClientCaps{ClientID: "mobile-detail"}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					f.srv.setPlayback(playback)
+					headers := append([]string{
+						"X-Plex-Product", client.product, "X-Plex-Platform", client.platform,
+						"X-Plex-Client-Identifier", "mobile-detail",
+					}, jsonAccept...)
+					detailPath := "/library/metadata/" + key.String() + "?includeMarkers=1&includeChapters=1&includeStreams=1&checkFiles=1"
+					for _, path := range []string{
+						detailPath,
+						"/library/sections/1/all",
+						"/hubs/sections/1",
+					} {
+						rec := f.get(t, path, headers...)
+						if rec.Code != http.StatusOK {
+							t.Fatalf("%s returned %d: %s", path, rec.Code, rec.Body.String())
+						}
+						media, part := firstRawMediaAndPart(t, decodeSectionItemsRaw(t, rec.Body.Bytes())[key.String()])
+						tracks, _ := part["Stream"].([]any)
+						if state == "unplayed" {
+							if media["videoResolution"] != "4k" || media["videoCodec"] != "hevc" {
+								t.Fatalf("%s lost the ranked release's picture: %+v", path, media)
+							}
+							if path != detailPath {
+								if len(tracks) != 0 {
+									t.Fatalf("browse exposed placeholder tracks: %+v", tracks)
+								}
+								continue
+							}
+							if len(tracks) != 2 || tracks[0].(map[string]any)["streamType"] != float64(1) {
+								t.Fatalf("detail missing placeholder video and audio: %+v", tracks)
+							}
+							audio := tracks[1].(map[string]any)
+							want := "Unknown"
+							if client.platform == "Android" {
+								want = "Auto"
+							}
+							if audio["streamType"] != float64(2) || audio["languageCode"] != nil || audio["displayTitle"] != want {
+								t.Fatalf("detail audio placeholder: %+v", audio)
+							}
+							continue
+						}
+						if media["videoResolution"] != "1080" || media["videoCodec"] != "h264" || len(tracks) != 3 {
+							t.Fatalf("%s did not project the saved probe: media=%+v tracks=%+v", path, media, tracks)
+						}
+						if audio, subtitle := tracks[1].(map[string]any), tracks[2].(map[string]any); audio["codec"] != "aac" || audio["languageCode"] != "eng" || subtitle["languageCode"] != "spa" {
+							t.Fatalf("%s lost probed audio or subtitle facts: %+v", path, tracks)
+						}
+					}
+				})
+			}
+		})
+	}
 }
 
 var unprobedForbiddenMediaKeys = []string{
@@ -347,8 +459,8 @@ func TestSectionListingReportsProbedAndClaimedMediaBatched(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
-	if pb.preloadCalls != 1 || pb.preloadedLen != 4 {
-		t.Fatalf("PreloadResumes calls=%d keys=%d, want 1 batch call for 4 movies", pb.preloadCalls, pb.preloadedLen)
+	if calls, keys := pb.preloadStats(); calls != 1 || keys != 4 {
+		t.Fatalf("PreloadResumes calls=%d keys=%d, want 1 batch call for 4 movies", calls, keys)
 	}
 
 	items := decodeSectionItemsRaw(t, rec.Body.Bytes())

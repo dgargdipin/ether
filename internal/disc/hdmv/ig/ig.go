@@ -167,9 +167,6 @@ type ButtonOverlapGroup struct {
 	Buttons                 []*Button
 }
 
-// DefaultButtonIDRef is an alias accessor for DefaultValidButtonIDRef.
-func (g *ButtonOverlapGroup) DefaultButtonIDRef() uint16 { return g.DefaultValidButtonIDRef }
-
 func (g *ButtonOverlapGroup) Button(id uint16) *Button {
 	for _, b := range g.Buttons {
 		if b.ID == id {
@@ -198,14 +195,6 @@ func (p *Page) Button(id uint16) *Button {
 		}
 	}
 	return nil
-}
-
-func (p *Page) AllButtons() []*Button {
-	var out []*Button
-	for _, g := range p.BOGs {
-		out = append(out, g.Buttons...)
-	}
-	return out
 }
 
 // UI models from interactive_composition.

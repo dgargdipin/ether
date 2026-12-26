@@ -42,13 +42,19 @@ export function PosterCard({
   const interactive = Boolean(onClick);
   const body = (
     <>
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md shadow-sm ring-1 ring-border-subtle transition duration-200 group-hover:shadow-md group-hover:ring-border-strong motion-safe:group-hover:-translate-y-0.5">
+      <div
+        className={cn(
+          "relative w-full overflow-hidden rounded-md shadow-sm ring-1 ring-border-subtle transition duration-200 group-hover:shadow-md group-hover:ring-border-strong motion-safe:group-hover:-translate-y-0.5",
+          item.networkTile ? "aspect-video" : "aspect-[2/3]",
+        )}
+      >
         <Artwork
           src={item.poster}
           mediaClass={item.mediaClass}
           alt={item.title}
           title={item.title}
           className="size-full"
+          imgClassName={item.networkTile ? "object-contain p-[12%]" : undefined}
           eager={eager}
         />
         {badge ? <div className="absolute left-1.5 top-1.5">{badge}</div> : null}
@@ -70,7 +76,7 @@ export function PosterCard({
       </div>
       {showMeta ? (
         <div className="mt-1.5 min-w-0 px-0.5">
-          <p className="truncate text-xs font-medium text-fg" title={item.title}>
+          <p className="poster-card-title truncate text-xs font-medium text-fg" title={item.title}>
             {item.title}
           </p>
           <p className="truncate text-[11px] text-fg-muted">{subtitle}</p>

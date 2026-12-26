@@ -18,9 +18,7 @@ import (
 // Every surface requires its own explicit viewer selection; there is no owner fallback.
 func (a *App) lanViewer(ctx context.Context, req *http.Request, settings frontend.Settings) (*core.Viewer, error) {
 	trusted := a.trustedProxyPrefixes()
-	_, lan := identity.ClientNet(req, trusted...)
-	forwarded := len(req.Header.Values("X-Forwarded-For")) > 0 || len(req.Header.Values("Forwarded")) > 0 || len(req.Header.Values("X-Real-IP")) > 0
-	if !lan || (forwarded && !identity.TrustedPeer(req, trusted...)) || forwardedFromOutside(req) {
+	if _, lan := clientnet.LocalClientNet(req, trusted...); !lan {
 		return nil, core.ErrUnauthorized
 	}
 	value, ok := settings["viewerId"].(float64)

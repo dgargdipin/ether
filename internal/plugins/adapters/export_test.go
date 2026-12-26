@@ -7,6 +7,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// ContainerExpandDedupKey returns the manager key for a container fill.
+func ContainerExpandDedupKey(pluginID, kindKey string, itemRef core.ItemRef) string {
+	return containerExpandDedupKey(pluginID, kindKey, itemRef)
+}
+
 // FirstOpenWait returns the current first-open facet/person expansion wait.
 func FirstOpenWait() time.Duration {
 	return firstOpenWait

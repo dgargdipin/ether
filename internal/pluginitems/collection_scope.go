@@ -148,6 +148,23 @@ func (s *Service) ReplaceCollectionItemsTx(ctx context.Context, tx *sql.Tx, id i
 // ReplaceCollectionPicksTx publishes one ordered scope for items and parts,
 // in the transaction that stores the collection's shared membership.
 func (s *Service) ReplaceCollectionPicksTx(ctx context.Context, tx *sql.Tx, id int64, picks []core.CollectionItemPick) error {
+	if err := s.StageCollectionPicksTx(ctx, tx, id, picks); err != nil {
+		return err
+	}
+	return maintainShelfAdmissions(ctx, tx, store.DialectOf(s.db))
+}
+
+// StageCollectionPicksTx is used by the collection writer, which calls the
+// shelf maintenance hook once after all membership and label changes.
+func (s *Service) StageCollectionPicksTx(ctx context.Context, tx *sql.Tx, id int64, picks []core.CollectionItemPick) error {
+	return stageCollectionPicksTx(ctx, tx, store.DialectOf(s.db), id, picks)
+}
+
+func stageCollectionPicksTx(ctx context.Context, tx *sql.Tx, dialect store.Dialect, id int64, picks []core.CollectionItemPick) error {
+	prior, err := collectionShelfMembers(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_collection_rank_builds VALUES(?) ON CONFLICT DO NOTHING`, id); err != nil {
 		return err
 	}
@@ -176,7 +193,7 @@ func (s *Service) ReplaceCollectionPicksTx(ctx context.Context, tx *sql.Tx, id i
 		if err != nil {
 			return err
 		}
-		isPG := store.DialectOf(s.db) == store.Postgres
+		isPG := dialect == store.Postgres
 		refs := `SELECT json_extract(value,'$.ref') AS item_ref,json_extract(value,'$.key') AS part_key,
 			json_extract(value,'$.title') AS part_title,json_extract(value,'$.sort') AS part_sort,json_extract(value,'$.idx') AS part_index FROM json_each(?)`
 		if isPG {
@@ -200,17 +217,46 @@ func (s *Service) ReplaceCollectionPicksTx(ctx context.Context, tx *sql.Tx, id i
 		if _, err := tx.ExecContext(ctx, collectionTallyRebuildSQL+` WHERE collection_id=? AND live=1`+collectionTallyGroupSQL, id); err != nil {
 			return err
 		}
-		if err := s.rebuildCollectionTerms(ctx, tx, id); err != nil {
+		if err := rebuildCollectionTerms(ctx, tx, dialect, id); err != nil {
 			return err
 		}
 	}
-	if err := rebuildCollectionFacets(ctx, tx, store.DialectOf(s.db), true); err != nil {
+	if err := rebuildCollectionFacets(ctx, tx, dialect, true); err != nil {
 		return err
 	}
-	if err := rebuildCollectionRankBuckets(ctx, tx, store.DialectOf(s.db), id, true); err != nil {
+	if err := rebuildCollectionRankBuckets(ctx, tx, dialect, id, true); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO plugin_collection_revisions(collection_id,revision) VALUES(?,1)
+	current, err := collectionShelfMembers(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	changed := make(map[string]struct{})
+	for ref, member := range current {
+		if old, ok := prior[ref]; !ok || old != member {
+			changed[member.source] = struct{}{}
+			if ok {
+				changed[old.source] = struct{}{}
+			}
+		}
+		delete(prior, ref)
+	}
+	for _, old := range prior {
+		changed[old.source] = struct{}{}
+	}
+	if len(changed) != 0 {
+		keys := make([]core.ItemRef, 0, len(changed))
+		for ref := range changed {
+			keys = append(keys, core.ItemRef(ref))
+		}
+		values, bind := memberRefSource(dialect == store.Postgres, keys)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_shelf_admission_dirty(library_id,item_ref)
+			SELECT library_id,item_ref FROM plugin_items WHERE item_ref IN (`+values+`)
+			ORDER BY library_id,item_ref ON CONFLICT DO NOTHING`, bind); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO plugin_collection_revisions(collection_id,revision) VALUES(?,1)
 		ON CONFLICT(collection_id) DO UPDATE SET revision=plugin_collection_revisions.revision+1`, id)
 	return err
 }
@@ -319,7 +365,8 @@ func collectionPredicate(collectionID int64, libraryID core.LibraryID) (string, 
 }
 
 func (s *Service) collectionBrowseTally(ctx context.Context, q BrowseQuery, parentRef, level string) (browseTallyInfo, error) {
-	if parentRef != "" || !q.Policy.Passive() || !q.ScopePolicy.Passive() || !q.TabPolicy.Passive() || q.Hidden ||
+	if parentRef != "" || q.ProjectedVisibility != "" || !q.ProjectedReleaseOldest.IsZero() ||
+		!q.Policy.Passive() || !q.ScopePolicy.Passive() || !q.TabPolicy.Passive() || q.Hidden ||
 		q.PersonID > 0 || q.Watched != nil || q.MaxContentRating != "" || len(q.ExcludeKeys) > 0 || q.ReleaseFrom != nil ||
 		hasActiveFacets(q.Facets) || hasActiveFacets(q.AllFacets) || hasActiveFacets(q.ExcludeFacets) ||
 		hasActiveAnyGroups(q.AnyGroups) || len(q.Empty) > 0 || hasActiveExcludeQuery(q.ExcludeQuery) {

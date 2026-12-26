@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/dburl"
@@ -40,6 +41,8 @@ type Database struct {
 	// migrations are additive, so older nodes keep working on a newer
 	// schema and a rolling update never stalls on it.
 	DeferMigrations bool `json:"deferMigrations,omitempty"`
+	// ResetSchema selects the replacement database namespace created by Start fresh.
+	ResetSchema string `json:"resetSchema,omitempty"`
 }
 
 // Effective applies the ETHER_DATABASE_URL override (read through getenv)
@@ -65,6 +68,14 @@ func (d Database) Effective(getenv func(string) string) Database {
 		}
 	default:
 		d.Driver = DatabaseSQLite
+	}
+	if d.Driver == DatabasePostgres && d.ResetSchema != "" {
+		if u, err := url.Parse(d.URL); err == nil {
+			q := u.Query()
+			q.Set("search_path", d.ResetSchema)
+			u.RawQuery = q.Encode()
+			d.URL = u.String()
+		}
 	}
 	return d
 }

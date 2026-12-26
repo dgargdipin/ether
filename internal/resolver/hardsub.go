@@ -80,6 +80,10 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 	slices.Sort(missing)
 	missing = slices.Compact(missing)
 	sqlite := store.DialectOf(s.db) != store.Postgres
+	// A page of cards reads its verdicts once; later ranking passes in the
+	// request take them from the page.
+	page := requestReleaseFactsPage(ctx)
+	missing = page.subtitlesRead(missing, out)
 	for batch := range store.Chunks(missing, 500) {
 		var rows interface {
 			Next() bool
@@ -102,6 +106,7 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 			rows, err = s.db.QueryContext(ctx, `SELECT release_id,burned FROM resolver_hardsub WHERE release_id IN (`+store.Placeholders(len(batch))+`)`, args...)
 		}
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			continue
 		}
 		found := map[string]bool{}
@@ -118,8 +123,10 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 		}
 		rows.Close()
 		if err != nil {
+			core.NoteKeepEvidenceGap(ctx)
 			continue
 		}
+		page.recordSubtitles(batch, found)
 		s.mu.Lock()
 		if s.subVerdicts == nil {
 			s.subVerdicts = map[string]bool{}
@@ -182,6 +189,11 @@ func (s *Service) RejectRelease(ctx context.Context, key core.RatingKey, r core.
 	if key == 0 || r.ID == "" {
 		return core.ErrNotFound
 	}
+	s.rejectionWriteMu.Lock()
+	defer s.rejectionWriteMu.Unlock()
+	if r.RuntimeRejection != "" && s.RuntimeReleaseAllowed(ctx, key, r.ID) {
+		return nil
+	}
 	if pin, ok := s.PinFor(key); ok && nearRelease(pin.Release, r) {
 		return nil
 	}
@@ -190,8 +202,16 @@ func (s *Service) RejectRelease(ctx context.Context, key core.RatingKey, r core.
 		if err != nil {
 			return err
 		}
-		if _, err = s.db.ExecContext(ctx, `INSERT INTO resolver_rejected VALUES (?,?,?) ON CONFLICT(rating_key,release_id) DO UPDATE SET release_json=excluded.release_json`, int64(key), r.ID, string(raw)); err != nil {
+		query := `INSERT INTO resolver_rejected VALUES (?,?,?) ON CONFLICT(rating_key,release_id) DO UPDATE SET release_json=excluded.release_json`
+		if r.RuntimeRejection != "" {
+			query += ` WHERE resolver_rejected.release_json LIKE '%"runtimeRejection":"%'`
+		}
+		res, err := s.db.ExecContext(ctx, query, int64(key), r.ID, string(raw))
+		if err != nil {
 			return err
+		}
+		if n, err := res.RowsAffected(); err == nil && n == 0 {
+			return nil
 		}
 	}
 	s.mu.Lock()
@@ -201,6 +221,10 @@ func (s *Service) RejectRelease(ctx context.Context, key core.RatingKey, r core.
 	found := false
 	for i, old := range s.rejections[key] {
 		if old.ID == r.ID {
+			if r.RuntimeRejection != "" && old.RuntimeRejection == "" {
+				s.mu.Unlock()
+				return nil
+			}
 			s.rejections[key][i] = r
 			found = true
 			break
@@ -280,18 +304,24 @@ func nearRelease(a, b core.Release) bool {
 	return ag != "" && strings.EqualFold(ag, bg) && a.Size > 0 && b.Size > 0 && a.Size/(64<<20) == b.Size/(64<<20)
 }
 func (s *Service) rejectedFor(key core.RatingKey, r core.Release) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if _, ok := s.titleBlocks[key][r.ID]; ok {
-		return true
-	}
-	for _, old := range s.rejections[key] {
-		if nearRelease(old, r) {
-			return true
+	return s.rankRejection(context.Background(), rankEnv{}, key, r) != ""
+}
+
+// releaseRejection returns the stored record, preferring explicit rejections
+// if both an owner action and a runtime verdict match an alias.
+func releaseRejection(rejections []core.Release, rel core.Release) core.Release {
+	var match core.Release
+	for _, old := range rejections {
+		if nearRelease(old, rel) {
+			if old.RuntimeRejection == "" {
+				return old
+			}
+			match = old
 		}
 	}
-	return false
+	return match
 }
+
 func (s *Service) loadRejections(ctx context.Context) {
 	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,release_json FROM resolver_rejected`)
 	if err != nil {
@@ -315,10 +345,10 @@ func (s *Service) loadRejections(ctx context.Context) {
 }
 
 // TitleReleaseRejected also protects warmed, resumed and alternate sources.
-func (s *Service) TitleReleaseRejected(_ context.Context, key core.RatingKey, r core.Release) bool {
+func (s *Service) TitleReleaseRejected(ctx context.Context, key core.RatingKey, r core.Release) bool {
 	// Rejections are loaded on startup and refreshed by cluster invalidation.
 	// Every candidate for this title consults the same in-memory records.
-	return s.rejectedFor(key, r)
+	return s.rankRejection(ctx, rankEnv{}, key, r) != ""
 }
 func (s *Service) forgetRejection(ctx context.Context, id string) error {
 	if s.db != nil {

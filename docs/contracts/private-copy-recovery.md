@@ -1,7 +1,6 @@
 # Bounded private H264/AAC copy recovery
 
 This adds real remux recovery; it never substitutes video or audio encoding.
-Root alone integrates/releases. Existing 8cf runtime and evidence remain unchanged.
 
 ## Admission and source facts
 
@@ -93,14 +92,3 @@ exit/partition/replaced-boot (2.85 s). PostgreSQL used a disposable tmpfs databa
 with fsync/synchronous_commit/full_page_writes disabled; these checks establish
 SQL fencing semantics, not crash-durable storage behavior. All owned processes
 joined, the exact test container was removed, and the shared marker was released.
-
-Evidence retained under `/data/bb/thread-storage/thr_673tcgut2h/copy-proof/`:
-
-- `final-media.log` SHA256 `83341b61dc16779a15f4ef96b15eb59c2194530602b326d56973fa72f7b6f3ec`
-- `pg.log` SHA256 `80dba9f880b2bed2f99a5ab45163590b9b0b8c7bea14852929d53f94790d5c08`
-
-Use the published FastStart and AAC prerequisites, integrated by root as
-`ce10857a984916e4537961dfe79d4d7d75470d6f`. This branch contains equivalent
-prerequisite cherry-picks; integrate only its final copy-recovery commit.
-Root's later `6084c9266` displaced-cleanup/automatic-AAC-steady changes are
-independent prerequisites for the release, not duplicated in this slice.

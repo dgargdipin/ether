@@ -189,7 +189,7 @@ func (ix *index) collectItems() []item {
 		case KindDisc:
 			add("disc\x00"+e.RelPath, e, 0, true, false)
 		case KindVideo, KindStrm:
-			if key, num, ok := StackPart(e.RelPath); ok {
+			if key, num, ok := StackPart(e.RelPath); ok && !ix.opts.PersonalOnly {
 				add("part\x00"+key, e, num, false, true)
 			} else {
 				add("one\x00"+e.RelPath, e, 0, false, false)
@@ -396,7 +396,13 @@ func folderEpisodeCoordinates(fc folderContext) (int, []int) {
 // identifyItem produces the Proposal for one item.
 func (ix *index) identifyItem(ctx context.Context, it item) (Proposal, error) {
 	rel := it.rel
-	p := Proposal{RelPath: rel, Season: -1, Source: "none", Parts: it.parts}
+	p := Proposal{RelPath: rel, Season: -1, Source: "none", Parts: it.parts, Sidecars: ix.sidecarsFor(rel)}
+	if ix.opts.PersonalOnly {
+		p.Kind = KindPersonal
+		p.Title = stemOf(baseOf(rel))
+		p.PersonalPath = splitPath(dirOf(rel))
+		return p, nil
+	}
 	parsed, fc, nameForParse := parseItemName(rel, it.disc, len(it.parts) > 0, ix.hasTVShowNFO)
 	if !it.modTime.IsZero() {
 		parsed.FileYear = it.modTime.Year()
@@ -404,7 +410,6 @@ func (ix *index) identifyItem(ctx context.Context, it item) (Proposal, error) {
 	p.Title, p.Year = parsed.Title, parsed.Year
 	p.Season, p.Episodes, p.Absolute, p.AirDate = parsed.Season, parsed.Episodes, parsed.Absolute, parsed.AirDate
 	p.Edition = parsed.Edition
-	p.Sidecars = ix.sidecarsFor(rel)
 
 	refresh := func(ids IDs, nfo nfoData, role string) bool {
 		if ix.opts.RefreshMatch == nil {
@@ -483,7 +488,12 @@ func (ix *index) identifyItem(ctx context.Context, it item) (Proposal, error) {
 	}
 
 	// 3. NFO.
-	nd, foundNFO := ix.nfoFor(it, fc, parsed)
+	nd, foundNFO, nfoErr := ix.nfoFor(it, fc, parsed)
+	if nfoErr != nil && ix.opts.OnMatchError != nil {
+		ix.opts.OnMatchError(rel, nfoErr)
+		p.CompanionsOnly, p.RetryMatch = true, true
+		return p, nil
+	}
 	if !refresh(IDs{}, nd, "") {
 		return p, nil
 	}
@@ -668,16 +678,18 @@ func (ix *index) setVersionGroup(p *Proposal, parsed parsedName, fc folderContex
 // or <stem>.nfo beside a movie, tvshow.nfo in the show folder for an
 // episode (plus the episode's own nfo for numbers). IDs from an
 // episodedetails file are episode-level and are not used as show IDs.
-func (ix *index) nfoFor(it item, fc folderContext, parsed parsedName) (nfoData, bool) {
+func (ix *index) nfoFor(it item, fc folderContext, parsed parsedName) (nfoData, bool, error) {
 	if ix.opts.ReadNFO == nil {
-		return nfoData{}, false
+		return nfoData{}, false, nil
 	}
+	var readErr error
 	read := func(rel string) (nfoData, bool) {
 		if d, ok := ix.nfoCache[rel]; ok {
 			return d, true
 		}
 		data, err := ix.opts.ReadNFO(rel)
 		if err != nil {
+			readErr = err
 			return nfoData{}, false
 		}
 		d := parseNFO(data)
@@ -719,7 +731,7 @@ func (ix *index) nfoFor(it item, fc folderContext, parsed parsedName) (nfoData, 
 				}
 			}
 		}
-		return out, found
+		return out, found, readErr
 	}
 	// Movies and discs: <stem>.nfo, then movie.nfo, in the item's
 	// folder (for a disc folder, inside it and beside it).
@@ -732,10 +744,16 @@ func (ix *index) nfoFor(it item, fc folderContext, parsed parsedName) (nfoData, 
 		for _, n := range names {
 			if rel, ok := find(d, n); ok {
 				if nd, ok := read(rel); ok && nd.HasIDs {
-					return nd, true
+					return nd, true, nil
 				}
 			}
 		}
 	}
-	return nfoData{}, false
+	return nfoData{}, false, readErr
+}
+
+// TitleFolder returns the relative title folder according to the scanner's
+// season and extras directory conventions. A flat file returns an empty path.
+func TitleFolder(rel string) string {
+	return contextFor(rel, false).titleFolder
 }

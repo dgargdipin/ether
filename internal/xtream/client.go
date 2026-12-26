@@ -41,6 +41,17 @@ func (v *Value) UnmarshalJSON(b []byte) error {
 	return nil
 }
 func (v Value) Int() int64 { n, _ := strconv.ParseFloat(string(v), 64); return int64(n) }
+func (v Value) Bool() bool {
+	s := strings.ToLower(strings.TrimSpace(string(v)))
+	switch s {
+	case "", "0", "false", "no", "off":
+		return false
+	case "true", "yes", "on":
+		return true
+	default:
+		return v.Int() != 0
+	}
+}
 
 // ServerInfo is the upstream panel's server_info object.
 type ServerInfo struct {
@@ -61,6 +72,7 @@ type Item struct {
 	Extension string `json:"container_extension"`
 	Modified  Value  `json:"last_modified"`
 	Added     Value  `json:"added"`
+	Adult     Value  `json:"is_adult,omitempty"`
 }
 type MediaInfo struct {
 	TMDB        Value  `json:"tmdb_id"`

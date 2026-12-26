@@ -1,12 +1,14 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -128,6 +130,56 @@ func (f *fakeDB) got() []string {
 }
 
 func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+var heldWritesLogged = regexp.MustCompile(`msg="store: database reachable; held writes written"[^\n]* writes=1 `)
+
+func TestOutboxLogsOnlyHeldWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		down     bool
+		firstErr error
+		wantLogs int
+	}{
+		{name: "healthy enqueue"},
+		{name: "known outage", down: true, wantLogs: 1},
+		{name: "writer blocked", firstErr: ErrWriteGateBusy, wantLogs: 1},
+		{name: "connection lost", firstErr: syscall.ECONNREFUSED, wantLogs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			avail := NewAvailability(nil)
+			if tc.down {
+				avail.Fail(syscall.ECONNREFUSED)
+			}
+			firstErr := tc.firstErr
+			ob := NewOutbox(OutboxOptions[string, int]{
+				Logger:       slog.New(slog.NewTextHandler(&logs, nil)),
+				Availability: avail,
+				MinBackoff:   time.Millisecond,
+				Apply: func(context.Context, string, int) error {
+					err := firstErr
+					firstErr = nil
+					return err
+				},
+			})
+			ob.Enqueue("queue", 1)
+			if tc.down {
+				avail.OK()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := ob.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(heldWritesLogged.FindAll(logs.Bytes(), -1)); got != tc.wantLogs {
+				t.Fatalf("got %d recovery logs, want %d. Logs: %s", got, tc.wantLogs, &logs)
+			}
+			if tc.wantLogs == 0 && logs.Len() > 0 {
+				t.Fatalf("healthy enqueue produced logs: %s", &logs)
+			}
+		})
+	}
+}
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -257,19 +309,37 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 	db := map[string]int{}
 	inFlight := make(chan struct{})
 	release := make(chan struct{})
-	blocked := false // Apply runs one call at a time here
+	replayInFlight := make(chan struct{})
+	releaseReplay := make(chan struct{})
+	stopDirect := sync.OnceFunc(func() { close(release) })
+	stopReplay := sync.OnceFunc(func() { close(releaseReplay) })
+	var firstDirect, firstReplay, reachable atomic.Bool
+	done := make(chan struct{})
 	ob := NewOutbox(OutboxOptions[string, int]{
 		Name: "t", Availability: avail, Timeout: time.Minute,
-		MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond, // replays fail until avail.OK below
+		MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Apply: func(ctx context.Context, k string, v int) error {
-			if v == 1 && !blocked {
-				blocked = true
+			if v == 1 && firstDirect.CompareAndSwap(false, true) {
 				close(inFlight)
-				<-release
-				return syscall.ECONNREFUSED
+				select {
+				case <-release:
+					return syscall.ECONNREFUSED
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
-			if avail.Down() {
+			// Connection attempts use the transport's state. The outbox's
+			// availability observation may lag behind an actual recovery.
+			if !reachable.Load() {
+				if firstReplay.CompareAndSwap(false, true) {
+					close(replayInFlight)
+					select {
+					case <-releaseReplay:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
 				return syscall.ECONNREFUSED
 			}
 			mu.Lock()
@@ -278,30 +348,51 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 			return nil
 		},
 	})
-	defer ob.Close(context.Background())
+	t.Cleanup(func() {
+		stopDirect()
+		stopReplay()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Error("direct write did not finish during cleanup")
+		}
+		if err := ob.Close(ctx); err != nil {
+			t.Errorf("close outbox: %v", err)
+		}
+	})
+	await := func(done <-chan struct{}, failure string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal(failure)
+		}
+	}
 
-	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		if queued, err := ob.Write(context.Background(), "k", 1); !queued || err != nil {
 			t.Errorf("first write: queued=%v err=%v", queued, err)
 		}
 	}()
-	<-inFlight
+	await(inFlight, "first write did not start directly")
 	avail.Fail(syscall.ECONNREFUSED) // another writer saw the outage
 	if queued, err := ob.Write(context.Background(), "k", 2); !queued || err != nil {
 		t.Fatalf("second write: queued=%v err=%v", queued, err)
 	}
-	close(release)
-	<-done
+	await(replayInFlight, "queued write did not start a replay during the outage")
+	stopDirect()
+	await(done, "first write did not return after the outage")
 
-	avail.OK() // replay
-	deadline := time.Now().Add(5 * time.Second)
-	for ob.Depth() > 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("held write not replayed")
-		}
-		time.Sleep(5 * time.Millisecond)
+	// Deliver the first replay failure after the recovery notification. A
+	// retry still has to reach the recovered transport and write value 2.
+	reachable.Store(true)
+	avail.OK()
+	stopReplay()
+	if idle := ob.Idle(); idle != nil {
+		await(idle, "held write not replayed")
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -453,5 +544,101 @@ func TestOutboxWriteFailingAfterCloseIsNotQueued(t *testing.T) {
 	r := <-res
 	if r.queued || r.err == nil || ob.Depth() != 0 {
 		t.Fatalf("after Close: queued=%v err=%v depth=%d; want the write reported failed", r.queued, r.err, ob.Depth())
+	}
+}
+
+// An outbox write that finds every database slot taken waits without a pool
+// connection and, past its timeout, is held as contention (not an outage)
+// and written once a slot frees.
+func TestOutboxWriteWaitsForASlotWithoutTheDatabase(t *testing.T) {
+	db := &fakeDB{}
+	slots := make(chan struct{}, 1)
+	avail := NewAvailability(nil)
+	ob := NewOutbox(OutboxOptions[string, int]{
+		Name: "test", writeSlots: slots, Apply: db.apply, Availability: avail, Logger: quietLog(),
+		Timeout: 50 * time.Millisecond, MinBackoff: 20 * time.Millisecond, MaxBackoff: 50 * time.Millisecond,
+	})
+	defer ob.Close(context.Background())
+	for range cap(slots) {
+		slots <- struct{}{}
+	}
+	held := true
+	release := func() {
+		if held {
+			held = false
+			for range cap(slots) {
+				<-slots
+			}
+		}
+	}
+	defer release()
+
+	if q, err := ob.Write(context.Background(), "a", 1); !q || err != nil {
+		t.Fatalf("write with no free slot: queued=%v err=%v", q, err)
+	}
+	if got := db.got(); len(got) != 0 {
+		t.Fatalf("wrote without a slot: %v", got)
+	}
+	if avail.Down() {
+		t.Fatal("waiting for a slot marked the database down")
+	}
+	release()
+	waitFor(t, "replay", func() bool { return ob.Depth() == 0 })
+	if got := db.got(); len(got) != 1 || got[0] != "a=1" {
+		t.Fatalf("writes %v, want [a=1]", got)
+	}
+}
+
+func TestNestedOutboxApplySharesWriteSlot(t *testing.T) {
+	slots := make(chan struct{}, 1)
+	inner := NewOutbox(OutboxOptions[string, int]{
+		Name: "inner", writeSlots: slots, Apply: (&fakeDB{}).apply, Logger: quietLog(),
+	})
+	outer := NewOutbox(OutboxOptions[string, int]{
+		Name: "outer", writeSlots: slots, Apply: inner.apply, Logger: quietLog(),
+	})
+	defer inner.Close(t.Context())
+	defer outer.Close(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := outer.apply(ctx, "a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(slots) != 0 {
+		t.Fatal("nested Apply leaked its write slot")
+	}
+	cancel()
+	if err := outer.apply(ctx, "a", 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Apply: %v", err)
+	}
+}
+
+func TestOutboxCloseWhileReplayWaitsForSlot(t *testing.T) {
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{}
+	db := &fakeDB{}
+	avail := NewAvailability(nil)
+	ob := NewOutbox(OutboxOptions[string, int]{
+		Name: "blocked replay", writeSlots: slots, Apply: db.apply, Availability: avail,
+		Logger: quietLog(), Timeout: 25 * time.Millisecond, MinBackoff: time.Millisecond,
+	})
+	if !ob.Enqueue("a", 1) {
+		t.Fatal("could not enqueue")
+	}
+	waitFor(t, "replay slot contention", func() bool {
+		ob.mu.Lock()
+		defer ob.mu.Unlock()
+		return ob.lastErr != ""
+	})
+	if avail.Down() || ob.Depth() != 1 || len(db.got()) != 0 {
+		t.Fatal("replay slot contention lost the write or marked the database down")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+	defer cancel()
+	if err := ob.Close(ctx); !errors.Is(err, errOutboxLost) {
+		t.Fatalf("close should report its unsaved write: %v", err)
+	}
+	if ob.Depth() != 1 || len(db.got()) != 0 || len(slots) != 1 {
+		t.Fatal("close changed the queued write or the held slot")
 	}
 }

@@ -13,6 +13,7 @@ func init() {
 	store.Register("vela_profiles", 1, profileTables+profileSQLiteTriggers)
 	store.RegisterDialect("vela_profiles", 1, store.Postgres, store.TranslateDDL(profileTables)+profilePostgresTriggers)
 	store.Register("vela_profiles", 2, `ALTER TABLE vela_profile_groups ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("vela_profiles", 3, `CREATE INDEX vela_profile_groups_name ON vela_profile_groups(LOWER(name),id);`)
 	store.RegisterViewerPurge("auth_profiles", []string{"vela_profile_sessions", "vela_profile_group_members", "vela_profile_pins"}, purgeViewerProfiles)
 	store.RegisterViewerMerge("auth_profiles", []string{"vela_profile_sessions", "vela_profile_group_members", "vela_profile_pins"}, func(ctx context.Context, tx *sql.Tx, from, _ int64) error {
 		return purgeViewerProfiles(ctx, tx, from)

@@ -1042,16 +1042,24 @@ func TestHomeStampsInvalidateOnLibrariesAndKindSync(t *testing.T) {
 	pr := &Request{User: &ownerUser}
 	rev := frontend.HomeRevision{Viewer: "v1"}
 
-	h0, _ := srv.homeStamps(pr, rev)
+	h0, _ := srv.homeStamps(t.Context(), pr, rev, "")
 	fresh.Libraries = 2
-	hLib, _ := srv.homeStamps(pr, rev)
+	hLib, _ := srv.homeStamps(t.Context(), pr, rev, "")
 	if hLib == h0 {
 		t.Fatalf("homeStamps hard stamp did not change when Libraries bumped: %+v", h0)
 	}
 	fresh.KindSync = 2
-	hSync, _ := srv.homeStamps(pr, rev)
+	hSync, _ := srv.homeStamps(t.Context(), pr, rev, "")
 	if hSync.matches(hLib, true) || !hSync.matches(hLib, false) {
 		t.Fatalf("kind sync changed the wrong screen dependencies: %+v versus %+v", hLib, hSync)
+	}
+	const section = "hubs/sections/1"
+	sectionBefore, _ := srv.homeStamps(t.Context(), pr, rev, section)
+	fresh.Catalog++
+	sectionAfter, _ := srv.homeStamps(t.Context(), pr, rev, section)
+	homeAfter, _ := srv.homeStamps(t.Context(), pr, rev, "")
+	if sectionAfter.matches(sectionBefore, false) || !homeAfter.matches(hSync, false) {
+		t.Fatal("catalogue write must rebuild the section on the request and refresh Home in the background")
 	}
 }
 

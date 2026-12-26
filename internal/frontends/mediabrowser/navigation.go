@@ -34,25 +34,31 @@ func navigationQuery(r *http.Request, q *frontend.ItemQuery, allowStart bool) er
 	return nil
 }
 
-// navigationWithVersion resolves a version anchor through the broker. The
-// returned handle is preserved on the matching episode in the response.
+// navigationWithVersion resolves version anchors through the broker. Only
+// a current start version is preserved on the matching episode.
 func (i *instance) navigationWithVersion(r *http.Request, viewer *frontend.Viewer, q *frontend.ItemQuery, allowStart bool) (string, error) {
 	err := navigationQuery(r, q, allowStart)
-	if err == nil || !allowStart {
+	if err == nil {
 		return "", err
 	}
 	start := route.Query(r.URL.Query(), "StartItemId")
-	if len(start) != 1 || len(route.Query(r.URL.Query(), "AdjacentTo")) != 0 {
-		return "", err
+	adjacent := route.Query(r.URL.Query(), "AdjacentTo")
+	if len(adjacent) == 1 && len(start) == 0 {
+		if key, e := i.resolveItemKey(r, viewer, adjacent[0]); e == nil {
+			q.AdjacentTo = key
+			return "", nil
+		}
 	}
-	scope, scopeErr := i.versionScope(r, viewer)
-	if scopeErr != nil {
-		return "", err
+	if allowStart && len(start) == 1 && len(adjacent) == 0 {
+		target, current, e := i.resolveItem(r, viewer, start[0])
+		if e != nil {
+			return "", frontend.ErrNotFound
+		}
+		q.StartAt = target.Item
+		if current {
+			return start[0], nil
+		}
+		return "", nil
 	}
-	target, scopeErr := i.host.VersionHandles.Resolve(i.identityContext(r), scope, start[0])
-	if scopeErr != nil || target.Item == 0 {
-		return "", frontend.ErrNotFound
-	}
-	q.StartAt = target.Item
-	return start[0], nil
+	return "", err
 }

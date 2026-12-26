@@ -276,7 +276,7 @@ func TestPublishAndResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := c.RegisterServer(ctx, "server-token-42", ServerRegistration{Name: "Ether", Address: "203.0.113.7", Port: 32401,
-		PrivateAddress: "192.168.1.5", PrivatePort: 32400, Version: "1.42", LocalAddresses: []string{"192.168.1.5", "fd00::5"}, MappingState: "mapped"}); err != nil {
+		Version: "1.42", LocalAddresses: []string{"192.168.1.5", "fd00::5"}, MappingState: "mapped"}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(f.registered[0], `<?xml version="1.0" encoding="UTF-8"?>`) {
@@ -305,12 +305,11 @@ func TestPublishAndResources(t *testing.T) {
 	if h := f.header("/servers.xml"); h.Get("X-Plex-Token") != "" || h.Get("X-Plex-Client-Identifier") != testMachineID {
 		t.Fatalf("servers.xml headers: %v", h)
 	}
-	// Without a public port the listener port is registered: plex.tv rejects
-	// a body with no port at all (422).
-	if err := c.RegisterServer(ctx, "server-token-42", ServerRegistration{Name: "Ether", PrivatePort: 32400, Version: "1.42"}); err != nil {
+	// The fake Plex service returns 422 when the port is omitted.
+	if err := c.RegisterServer(ctx, "server-token-42", ServerRegistration{Name: "Ether", Version: "1.42"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.registered[1], `port="32400"`) || strings.Contains(f.registered[1], "address=") {
+	if strings.Contains(f.registered[1], " port=") || strings.Contains(f.registered[1], " address=") {
 		t.Fatalf("registration without remote access: %s", f.registered[1])
 	}
 	asyncID, err := c.ReportConnectivity(ctx, "server-token-42")

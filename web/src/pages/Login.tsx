@@ -119,11 +119,11 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
   };
 
   return (
-    <main className="relative grid min-h-screen place-items-center bg-bg-subtle p-4">
+    <main className="relative grid min-h-screen place-items-center bg-bg-subtle p-4 max-md:pt-16">
       <div className="absolute right-4 top-4">
-        <LanguagePicker side="bottom" className="h-8 px-2 text-xs" />
+        <LanguagePicker side="bottom" className="h-8 px-2 text-xs max-md:min-h-10" />
       </div>
-      <Card className="reveal w-full max-w-sm p-7 shadow-lg">
+      <Card className="reveal w-full max-w-sm p-5 shadow-lg sm:p-7">
         <div className="mb-6 flex flex-col items-center text-center">
           <EtherLogo className="w-48" />
           <h1 className="sr-only">{boot.serverName || "Ether"}</h1>
@@ -169,7 +169,7 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
             {localEnabled && boot.ownerResetAvailable ? (
               <a
                 href="#owner-reset"
-                className="mt-3 inline-block text-sm text-primary underline underline-offset-4 aria-disabled:opacity-50"
+                className="mt-3 inline-block text-sm text-primary underline underline-offset-4 aria-disabled:opacity-50 max-md:inline-flex max-md:min-h-10 max-md:items-center"
                 aria-disabled={busy}
                 onClick={(event) => {
                   event.preventDefault();
@@ -268,7 +268,7 @@ function TokenFallback({ onReady }: { onReady: () => void }) {
   };
   return (
     <details className="group mt-5 rounded-lg border border-border-subtle px-3 py-2">
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-fg-muted hover:text-fg">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-fg-muted hover:text-fg max-md:min-h-10">
         <ChevronRight size={14} className="transition-transform group-open:rotate-90" aria-hidden />
         {t("Use a Plex token instead")}
       </summary>

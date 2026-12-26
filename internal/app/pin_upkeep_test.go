@@ -58,7 +58,7 @@ func (f *upkeepRD) start() string {
 		w.Header().Set("X-Total-Count", strconv.Itoa(n))
 		var rows []map[string]string
 		for i := offset; i < min(n, offset+limit); i++ {
-			rows = append(rows, map[string]string{"id": fmt.Sprintf("%s-%d", key, i), "hash": upkeepHash(i), "status": "downloaded"})
+			rows = append(rows, map[string]string{"id": strconv.Itoa(i + 1), "hash": upkeepHash(i), "status": "downloaded"})
 		}
 		_ = json.NewEncoder(w).Encode(rows)
 	}))
@@ -92,7 +92,10 @@ type upkeepFixture struct {
 	saved     []map[string]resolver.PinUpkeep
 	savedAt   time.Time
 	saveErr   error
+	claimErr  error
 	beforeVal func() // runs inside save, before the validity check
+	// beforeClaim runs inside claim, before it compares
+	beforeClaim func()
 }
 
 func newUpkeepFixture(t *testing.T, sizes map[string]int) *upkeepFixture {
@@ -125,7 +128,7 @@ func (f *upkeepFixture) pass() pinUpkeep {
 	return pinUpkeep{
 		now:      func() time.Time { return f.now },
 		enabled:  f.enabled.Load,
-		busy:     func(context.Context) bool { return f.busy.Load() },
+		busy:     func(context.Context) (bool, error) { return f.busy.Load(), nil },
 		revision: f.revision.Load,
 		epoch:    f.epoch.Load,
 		pins:     func() []resolver.Pin { return f.pinList },
@@ -134,9 +137,20 @@ func (f *upkeepFixture) pass() pinUpkeep {
 			defer f.mu.Unlock()
 			return f.savedAt, nil
 		},
+		attempted: func(context.Context) (time.Time, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.attempted, nil
+		},
 		claim: func(_ context.Context, at time.Time) (bool, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+			if f.beforeClaim != nil {
+				f.beforeClaim()
+			}
+			if f.claimErr != nil {
+				return false, f.claimErr
+			}
 			if !f.attempted.IsZero() && at.Sub(f.attempted) < pinUpkeepEvery {
 				return false, nil
 			}
@@ -310,17 +324,31 @@ func TestPinUpkeepCancelsTheReadWhenPlaybackStarts(t *testing.T) {
 		select {
 		case <-r.Context().Done():
 			cancelled <- true
-		case <-time.After(3 * time.Second):
+		case <-time.After(time.Minute): // a hang guard
 			cancelled <- false
 		}
 	}
 	f.rd.mu.Unlock()
-	err := f.pass().pass(context.Background())
+	u := f.pass()
+	// The cause the read's context ended with, taken as the read returns:
+	// only the pass's watcher sets one. The provider's own request timeout
+	// ends the request without cancelling this context.
+	var cause error
+	read := u.held
+	u.held = func(ctx context.Context, hashes []string) (map[string]string, error) {
+		held, err := read(ctx, hashes)
+		cause = context.Cause(ctx)
+		return held, err
+	}
+	err := u.pass(context.Background())
 	if !<-cancelled {
 		t.Fatal("the page request ran on after playback started")
 	}
-	if err == nil || len(f.saves()) != 0 {
-		t.Fatalf("err=%v saves=%v, want a stopped pass that saves nothing", err, f.saves())
+	if !errors.Is(cause, errPinUpkeepStopped) {
+		t.Fatalf("the read ended with cause %v, want the watcher's stop for playback", cause)
+	}
+	if !errors.Is(err, errPinUpkeepStopped) || len(f.saves()) != 0 {
+		t.Fatalf("err=%v saves=%v, want a pass stopped for playback that saves nothing", err, f.saves())
 	}
 }
 
@@ -333,7 +361,8 @@ func TestPinUpkeepDiscardsAPassThatSawPlayback(t *testing.T) {
 		f.busy.Store(true)
 		select {
 		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
+		case <-time.After(time.Minute): // a hang guard
+			t.Error("the read ran on after playback started")
 		}
 		f.busy.Store(false)
 		return map[string]string{upkeepHash(1): debrid.HeldMissing}, nil
@@ -348,13 +377,13 @@ func TestPinUpkeepStoppingTheWatcherDoesNotDiscardAPass(t *testing.T) {
 	u := f.pass()
 	polling := make(chan struct{})
 	var calls atomic.Int32
-	u.busy = func(ctx context.Context) bool {
+	u.busy = func(ctx context.Context) (bool, error) {
 		if calls.Add(1) == 2 {
 			close(polling)
 			<-ctx.Done()
 			return playbackBusy(ctx, fakeAdmission{err: ctx.Err()})
 		}
-		return false
+		return false, nil
 	}
 	u.held = func(ctx context.Context, _ []string) (map[string]string, error) {
 		select {
@@ -400,7 +429,7 @@ func TestPinUpkeepCountsAttemptsNotSaves(t *testing.T) {
 			tc.after(f)
 			read := len(f.rd.seen())
 			start := f.now
-			for _, later := range []time.Duration{pinUpkeepTick, 2 * time.Hour, pinUpkeepEvery - time.Minute} {
+			for _, later := range []time.Duration{pinUpkeepRetry, 2 * time.Hour, pinUpkeepEvery - time.Minute} {
 				f.now = start.Add(later)
 				if err := f.pass().pass(context.Background()); err != nil || len(f.rd.seen()) != read || len(f.saves()) != 0 {
 					t.Fatalf("pass %v later: err=%v requests=%v saves=%v", later, err, f.rd.seen(), f.saves())
@@ -421,18 +450,53 @@ type fakeAdmission struct {
 
 func (f fakeAdmission) Admitted(context.Context) (bool, error) { return f.on, f.err }
 
-func TestPinUpkeepBusyWhenAdmissionsCannotBeRead(t *testing.T) {
+// Admissions that cannot be read are an error, not playback; once the
+// lookup is no longer needed they are neither.
+func TestPinUpkeepAdmissionsThatCannotBeRead(t *testing.T) {
 	ctx := context.Background()
+	done, cancel := context.WithCancel(ctx)
+	cancel()
 	for _, tc := range []struct {
+		ctx  context.Context
 		m    fakeAdmission
 		busy bool
+		err  bool
 	}{
-		{fakeAdmission{}, false},
-		{fakeAdmission{on: true}, true},
-		{fakeAdmission{err: errors.New("database unavailable")}, true},
+		{ctx, fakeAdmission{}, false, false},
+		{ctx, fakeAdmission{on: true}, true, false},
+		{ctx, fakeAdmission{on: true, err: errors.New("remote sessions unavailable")}, true, false},
+		{ctx, fakeAdmission{err: errors.New("database unavailable")}, false, true},
+		{done, fakeAdmission{err: context.Canceled}, false, false},
 	} {
-		if got := playbackBusy(ctx, tc.m); got != tc.busy {
-			t.Errorf("%+v: busy = %v, want %v", tc.m, got, tc.busy)
+		if got, err := playbackBusy(tc.ctx, tc.m); got != tc.busy || (err != nil) != tc.err {
+			t.Errorf("%+v: busy = %v, %v; want %v, error %v", tc.m, got, err, tc.busy, tc.err)
 		}
+	}
+}
+
+// Admissions that cannot be read during a read stop it as a failure, never
+// as playback.
+func TestPinUpkeepAdmissionFailureDuringARead(t *testing.T) {
+	f := newUpkeepFixture(t, map[string]int{"key-a": 3})
+	u := f.pass()
+	unreachable := errors.New("remote sessions unavailable")
+	var calls atomic.Int32
+	u.busy = func(ctx context.Context) (bool, error) {
+		if calls.Add(1) == 1 {
+			return false, nil
+		}
+		return playbackBusy(ctx, fakeAdmission{err: unreachable})
+	}
+	u.held = func(ctx context.Context, _ []string) (map[string]string, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Minute): // a hang guard
+			return nil, errors.New("the read ran on")
+		}
+	}
+	err := u.pass(context.Background())
+	if !errors.Is(err, unreachable) || errors.Is(err, errPinUpkeepStopped) || len(f.saves()) != 0 {
+		t.Fatalf("err=%v saves=%v, want the admissions failure, not playback", err, f.saves())
 	}
 }

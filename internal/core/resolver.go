@@ -39,5 +39,5 @@ type ReleaseBatchBlockChecker interface {
 // Recovery permits a new admission attempt; normal policy and health gates still apply.
 type PreferenceFallbackObserver interface {
 	RecordPreferenceFallback(context.Context, ResolveRequest, string, string, time.Duration)
-	PreferredVersionRecovered(*Title, string, string, time.Time) bool
+	PreferredVersionRecovered(context.Context, *Title, string, string, time.Time) bool
 }

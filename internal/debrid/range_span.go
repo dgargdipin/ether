@@ -39,12 +39,13 @@ func (s *hostSpans) record(host string, now time.Time, startup, transfer time.Du
 	}
 	host = strings.ToLower(host)
 	prev, ok := s.hosts.Get(host)
-	first := !ok || now.Sub(prev.at) >= spanSampleTTL
+	fresh := ok && now.Sub(prev.at) < spanSampleTTL
+	first := !fresh || prev.bodyRate == 0
 	next := hostSpanSample{
 		at: now, startup: ewma(prev.startup, startup.Seconds(), first),
 		bodyRate: ewma(prev.bodyRate, float64(bytes)/transfer.Seconds(), first),
 	}
-	if !first {
+	if fresh {
 		next.clip = prev.clip
 	}
 	s.hosts.Add(host, next)
@@ -55,13 +56,16 @@ func (s *hostSpans) record(host string, now time.Time, startup, transfer time.Du
 func (s *hostSpans) clip(host string, now time.Time, bytes int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hosts == nil || bytes <= 0 {
+	if bytes <= 0 || host == "" {
 		return
+	}
+	if s.hosts == nil {
+		s.hosts = lru.New(lru.Options[string, hostSpanSample]{MaxEntries: 256})
 	}
 	host = strings.ToLower(host)
 	sample, ok := s.hosts.Get(host)
 	if !ok || now.Sub(sample.at) >= spanSampleTTL {
-		return
+		sample = hostSpanSample{at: now}
 	}
 	if sample.clip == 0 || bytes < sample.clip {
 		sample.clip = bytes
@@ -103,4 +107,23 @@ func (f *remoteFile) readAheadSpan(maxRun int64) int64 {
 	}
 	f.mu.Unlock()
 	return min(f.e.spanLimit(maxRun), f.e.spans.span(host, f.e.now(), base*f.e.block)/f.e.block)
+}
+
+// limitLargeRun applies a learned short-range limit even on a fast host.
+func (f *remoteFile) limitLargeRun(blocks int64) int64 {
+	f.mu.Lock()
+	host := urlHost(f.pl.URL)
+	if f.spanHost != "" && f.spanGen == f.gen {
+		host = f.spanHost
+	}
+	f.mu.Unlock()
+	spans := &f.e.spans
+	spans.mu.Lock()
+	defer spans.mu.Unlock()
+	if spans.hosts != nil {
+		if sample, ok := spans.hosts.Get(strings.ToLower(host)); ok && sample.clip > 0 && f.e.now().Sub(sample.at) < spanSampleTTL {
+			blocks = min(blocks, max(1, sample.clip/f.e.block))
+		}
+	}
+	return blocks
 }

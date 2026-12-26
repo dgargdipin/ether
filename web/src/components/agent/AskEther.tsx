@@ -15,14 +15,16 @@
 import type { AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Spinner, buttonVariants, toast } from "@braedonsaunders/appkit-ui";
 import { History, Plug, Plus, Sparkles, Trash2 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { getLocale, t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { formatDate } from "../../lib/format";
+import { lazyComponent } from "../../lib/lazy";
 import { apiStream, errorMessage } from "../../lib/api";
 import { ActionMenu } from "../ActionMenu";
 import { Drawer } from "../Drawer";
+import { copyText } from "../CopyButton";
 import { ErrorPanel } from "../feedback";
 import { approvalRequestLabels as approvalLabels } from "./approvalLabels";
 import {
@@ -44,7 +46,7 @@ import { McpPairingDrawer } from "./McpPairing";
 
 // The panel pulls in the AI SDK stream parser and the markdown renderer, so
 // it loads only when the owner opens the drawer.
-const AskEtherPanel = lazy(() => import("./AskEtherPanel"));
+const AskEtherPanel = lazyComponent(() => import("./AskEtherPanel"));
 
 export function AskEther() {
   const location = useLocation();
@@ -97,7 +99,8 @@ export function AskEther() {
 
   const labels = useMemo(() => agentPanelLabels(), [locale]);
 
-  const approvalRequestLabels = useMemo(() => approvalLabels(), [locale]);
+  const canChat = status?.enabled === true;
+  const approvalRequestLabels = useMemo(() => approvalLabels(canChat), [canChat, locale]);
 
   const secretRequestLabels = useMemo(
     () => ({
@@ -270,10 +273,21 @@ export function AskEther() {
     async (approvalId: string, decision: "approved" | "rejected", note?: string) => {
       const generation = current.current.generation;
       const id = threadIdRef.current;
-      await decideAgentApproval(approvalId, decision, note, {
+      const approved = await decideAgentApproval(approvalId, decision, note, {
         route,
         record: inferRecord(route),
       });
+      if (approved?.inviteUrl) {
+        const link = new URL(approved.inviteUrl, window.location.origin).href;
+        toast.success(t("Invite link"), {
+          duration: Infinity,
+          description: <span className="break-all">{link}</span>,
+          action: {
+            label: t("Copy link"),
+            onClick: () => void copyText(link),
+          },
+        });
+      }
       if (id) await refetchMessages(id, generation);
     },
     [current, refetchMessages, route],
@@ -399,7 +413,7 @@ export function AskEther() {
         aria-keyshortcuts="Meta+J"
         aria-expanded={open}
         title={title}
-        className="inline-flex h-9 shrink-0 px-2 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        className="inline-flex h-9 min-w-10 shrink-0 px-2 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:min-w-0"
       >
         <Sparkles size={16} aria-hidden />
       </button>
@@ -415,9 +429,7 @@ export function AskEther() {
           </span>
         }
         headerActions={
-          status?.enabled ? (
-            <ActionMenu items={menuItems} label={t("Conversation options")} />
-          ) : undefined
+          status ? <ActionMenu items={menuItems} label={t("Conversation options")} /> : undefined
         }
         bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden p-0"
       >
@@ -429,7 +441,7 @@ export function AskEther() {
           <div className="grid flex-1 place-items-center p-10">
             <Spinner size={22} label={t("Loading Ask Ether")} />
           </div>
-        ) : !status.enabled ? (
+        ) : !canChat && !threadId ? (
           <div className="flex flex-1 items-start p-4 sm:p-6">
             <section
               aria-label={t("Connect a model")}
@@ -469,6 +481,7 @@ export function AskEther() {
                 labels={labels}
                 approvalRequestLabels={approvalRequestLabels}
                 secretRequestLabels={secretRequestLabels}
+                canChat={canChat}
                 send={send}
                 onDecideApprovalRequest={decideApproval}
                 onSubmitSecretRequest={submitSecret}

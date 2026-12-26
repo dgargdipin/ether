@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/service"
 	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -41,6 +42,7 @@ type clusterSetup struct {
 	request  *clusterconfig.SetupRequest
 	state    string
 	message  string
+	params   map[string]string // fills message's {placeholders}
 	checking bool
 	log      *slog.Logger
 	stop     chan struct{}
@@ -64,6 +66,7 @@ func Serve(ctx context.Context, opts Options) error {
 func serveWithConstructor(ctx context.Context, opts Options, construct func(context.Context, Options) (*App, error)) error {
 	setup := &clusterSetup{state: "idle", stop: make(chan struct{}, 1)}
 	opts.clusterSetup = setup
+	opts.setupCode = &setupCodeCarry{}
 	if opts.Version == "" {
 		opts.Version = updater.Version
 	}
@@ -90,7 +93,7 @@ func serveWithConstructor(ctx context.Context, opts Options, construct func(cont
 	front := newFrontDoor(startup.NewTracker(opts.Version, time.Now), log)
 	defer func() { front.close() }()
 	opts.front = front
-	setup.move = &databaseMove{dir: opts.DataDir, status: databaseMoveStatus{State: "idle"}, tracker: front.tracker, log: log}
+	setup.move = &databaseMove{dir: opts.DataDir, status: databaseMoveStatus{State: "idle"}, tracker: front.tracker, log: log, front: front}
 	if err := setup.move.recoverInterrupted(); err != nil {
 		return err
 	}
@@ -104,6 +107,9 @@ func serveWithConstructor(ctx context.Context, opts Options, construct func(cont
 		a, err := construct(ctx, opts)
 		rc.endAttempt(err == nil)
 		if err != nil {
+			// Clients a database move's switch held get the starting
+			// answer rather than wait for a start that failed.
+			front.release()
 			if setup.move.opening() && ctx.Err() == nil {
 				if err := setup.moveStartupFailed(ctx, front, err); err != nil {
 					return err
@@ -143,13 +149,31 @@ func serveWithConstructor(ctx context.Context, opts Options, construct func(cont
 				finish = watch
 			}
 		}
+		cleanServiceStop := service.UseShutdownWatchdog(ctx)
+		a.shutdown = &shutdownProgress{
+			tracker:          front.tracker,
+			log:              a.log,
+			startBackupDrain: a.backups.BeginShutdown,
+			reportProgress:   func() { service.ReportShutdownProgress(ctx) },
+			restarting:       a.restartRequested,
+			terminate: func(restart bool) {
+				terminateShutdown(restart, service.WindowsService(), service.RestartProcess, cleanServiceStop, func(code int) { logfile.Flush(); os.Exit(code) })
+			},
+		}
+		stopSignal := context.AfterFunc(ctx, func() { a.startWatchShutdown(true) })
 		err = a.Run(ctx)
 		// A cluster transition deliberately replaces this App within the same
 		// process. Close its watcher cleanly before starting the replacement.
-		_ = finish(err == nil || errors.Is(err, errClusterSetup) || errors.Is(err, service.ErrRestartRequested))
+		a.stopStep("notification watcher", startup.StopWork{Kind: "services"}, func() {
+			_ = finish(err == nil || errors.Is(err, errClusterSetup) || errors.Is(err, service.ErrRestartRequested))
+		})
 		portChanged := errors.Is(err, service.ErrRestartRequested) && a.cfg.Get().Server.Port != front.port
 		a.Close()
-		if setup.move.opening() && ctx.Err() == nil {
+		stopSignal()
+		a.shutdown.finish()
+		// An App that stopped for an online move's switch (switchPending)
+		// is not a start that failed: apply cuts over below.
+		if setup.move.opening() && !setup.move.switchPending() && ctx.Err() == nil {
 			if err := setup.moveStartupFailed(ctx, front, err); err != nil {
 				return err
 			}
@@ -159,7 +183,9 @@ func serveWithConstructor(ctx context.Context, opts Options, construct func(cont
 			front.close()
 			front = newFrontDoor(startup.NewTracker(opts.Version, time.Now), log)
 			opts.front = front
-			setup.move.tracker = front.tracker
+			setup.move.mu.Lock()
+			setup.move.tracker, setup.move.front = front.tracker, front
+			setup.move.mu.Unlock()
 			rc = newRecovery(opts.DataDir, front, log)
 			front.recovery.Store(ptr(rc.handler()))
 			continue
@@ -233,7 +259,11 @@ func (s *clusterSetup) loadStatus(dir string) {
 		s.log.Warn("could not read cluster setup status", "err", err)
 		return
 	}
-	s.state, s.message = "failed", string(raw)
+	s.state, s.message, s.params = "failed", string(raw), nil
+	var saved clusterSetupFailure
+	if len(raw) > 0 && raw[0] == '{' && json.Unmarshal(raw, &saved) == nil {
+		s.message, s.params = saved.Message, saved.Params
+	}
 	if s.message == clusterSetupPending {
 		s.message = clusterSetupInterrupted
 	}
@@ -243,25 +273,35 @@ func (s *clusterSetup) started(dir string, clustered bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if clustered && (s.state == "starting" || s.state == "failed") {
-		s.state, s.message = "complete", ""
+		s.state, s.message, s.params = "complete", "", nil
 		if err := os.Remove(filepath.Join(dir, clusterSetupFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.log.Warn("could not clear cluster setup status", "err", err)
 		}
 	} else if s.state == "starting" {
-		s.state, s.message = "failed", clusterSetupInterrupted
+		s.state, s.message, s.params = "failed", clusterSetupInterrupted, nil
 	}
 }
 
+// clusterSetupFailure is the saved failure when its message has
+// placeholders; a plain message is saved as text.
+type clusterSetupFailure struct {
+	Message string            `json:"message"`
+	Params  map[string]string `json:"params"`
+}
+
 func (s *clusterSetup) apply(ctx context.Context, dir string) error {
+	if sw := s.move.takeSwitch(); sw != nil {
+		return s.move.switchOnline(ctx, sw)
+	}
 	s.mu.Lock()
 	req := s.request
 	s.request = nil
-	if req != nil && (req.Mode == "move" || req.Mode == "promote") {
+	if req != nil && req.Mode == "promote" {
 		s.mu.Unlock()
 		if err := s.move.stage("prepare"); err != nil {
 			return s.move.fail(clusterconfig.SetupError(err))
 		}
-		return s.move.apply(ctx, *req, s.progress)
+		return s.move.apply(ctx, *req)
 	}
 	s.state = "applying"
 	s.mu.Unlock()
@@ -315,15 +355,19 @@ func (s *clusterSetup) apply(ctx context.Context, dir string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		s.state, s.message = "failed", clusterconfig.SetupError(err)
+		s.state, s.message, s.params = "failed", clusterconfig.SetupError(err), clusterconfig.SetupErrorParams(err)
 		if s.log != nil {
 			s.log.Error("cluster setup failed; starting with the previous local settings", "err", err)
-			if writeErr := atomicfile.Write(filepath.Join(dir, clusterSetupFile), []byte(s.message), 0600); writeErr != nil {
+			saved := []byte(s.message)
+			if s.params != nil {
+				saved, _ = json.Marshal(clusterSetupFailure{Message: s.message, Params: s.params})
+			}
+			if writeErr := atomicfile.Write(filepath.Join(dir, clusterSetupFile), saved, 0600); writeErr != nil {
 				s.log.Warn("could not save cluster setup failure", "err", writeErr)
 			}
 		}
 	} else {
-		s.state, s.message = "starting", ""
+		s.state, s.message, s.params = "starting", "", nil
 	}
 	return nil
 }
@@ -349,14 +393,14 @@ func (a *App) clusterSetupHandler() http.Handler {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		state, message := s.state, s.message
-		if s.move != nil {
+		state, message, params := s.state, s.message, s.params
+		if s.move != nil && state != "backing_up" {
 			move := s.move.snapshot()
 			if move.Kind == "promote" && move.State == "failed" {
-				state, message = move.State, move.Message
+				state, message, params = move.State, move.Message, move.Params
 			}
 		}
-		reply(w, 200, map[string]any{"available": available, "state": state, "message": message, "canPromote": a.promoteAvailable()})
+		reply(w, 200, map[string]any{"available": available, "state": state, "message": message, "params": params, "canPromote": a.promoteAvailable()})
 	})
 	for _, path := range []string{"/setup/check", "/setup/apply"} {
 		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
@@ -413,11 +457,15 @@ func (a *App) clusterSetupHandler() http.Handler {
 			err := check(cctx, req)
 			cancel()
 			if err != nil {
-				fail(w, 400, err.Error())
+				databaseErrorReply(w, 400, "cluster_setup", clusterconfig.SetupError(err), clusterconfig.SetupErrorParams(err))
 				return
 			}
 			if r.URL.Path == "/setup/check" {
 				reply(w, 200, map[string]any{"ok": true})
+				return
+			}
+			if a.nodeDraining() {
+				fail(w, 409, extend.T("Resume playback on this server before changing databases.").Source)
 				return
 			}
 			// Block admissions before checking active sessions or taking the snapshot.
@@ -431,24 +479,38 @@ func (a *App) clusterSetupHandler() http.Handler {
 				fail(w, 409, "Stop active streams on this server before changing its cluster membership.")
 				return
 			}
-			// The supported snapshot includes settings, the credential key and local data.
-			bctx, bcancel := context.WithTimeout(r.Context(), 5*time.Minute)
-			defer bcancel()
-			if _, err := a.backups.Create(bctx); err != nil {
-				fail(w, 500, "Could not create the automatic backup. Check the backup directory and try again.")
-				return
-			}
-			// Keep a secret-free record of acceptance before acknowledging the
-			// request, so a process restart cannot silently lose the attempt.
-			if err := atomicfile.Write(filepath.Join(a.opts.DataDir, clusterSetupFile), []byte(clusterSetupPending), 0600); err != nil {
-				fail(w, 500, extend.T("Ether could not save the setup request. Check that its data folder is writable and has free space.").Source)
-				return
-			}
 			s.mu.Lock()
-			s.checking = false
-			s.request, s.state, s.message = &req, "restarting", ""
+			s.state, s.message, s.params = "backing_up", extend.T("Creating a backup of this server…").Source, nil
 			s.mu.Unlock()
-			queued = true
+			failSetup := func(message string) {
+				s.mu.Lock()
+				s.state, s.message, s.params = "failed", message, nil
+				s.mu.Unlock()
+				fail(w, 500, message)
+			}
+			var markerErr error
+			accept := func() {
+				// Record acceptance before acknowledging or restarting.
+				markerErr = atomicfile.Write(filepath.Join(a.opts.DataDir, clusterSetupFile), []byte(clusterSetupPending), 0600)
+				if markerErr != nil {
+					return
+				}
+				s.mu.Lock()
+				s.checking = false
+				s.request, s.state, s.message, s.params = &req, "restarting", "", nil
+				s.mu.Unlock()
+				queued = true
+			}
+			if err := a.createDatabaseChangeBackup(r.Context(), accept); err != nil {
+				a.log.Warn("cluster setup: automatic backup failed", "err", err)
+				failSetup(databaseChangeBackupMessage(err))
+				return
+			}
+			if markerErr != nil {
+				a.log.Warn("cluster setup: could not save the setup request", "err", markerErr)
+				failSetup(extend.T("Ether could not save the setup request. Check that its data folder is writable and has free space.").Source)
+				return
+			}
 			reply(w, http.StatusAccepted, map[string]any{"state": "restarting"})
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()

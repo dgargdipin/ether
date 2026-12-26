@@ -23,6 +23,8 @@ const (
 	AppSonarr = "sonarr"
 )
 
+var errUnsupportedProfileQualities = errors.New("quality profile: none of its enabled qualities can be streamed")
+
 // QualityImport is a TRaSH quality profile translated into Ether's terms. It
 // keeps the profile's format references (formatItems) so the referenced
 // custom formats can be resolved before the profile is saved.
@@ -197,7 +199,7 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	if len(p.AllowedQualities) == 0 {
 		if len(imp.Skipped) > 0 {
-			return QualityImport{}, fmt.Errorf("quality profile: none of its enabled qualities can be streamed (%s)", strings.Join(imp.Skipped, ", "))
+			return QualityImport{}, fmt.Errorf("%w (%s)", errUnsupportedProfileQualities, strings.Join(imp.Skipped, ", "))
 		}
 		return QualityImport{}, fmt.Errorf("quality profile: no playable qualities enabled")
 	}
@@ -214,7 +216,7 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	var language string
 	if json.Unmarshal(native.Language, &language) == nil {
-		switch name := strings.ToLower(strings.TrimSpace(language)); name {
+		switch name := importedProfileLanguageName(language); name {
 		case "", "unknown":
 		case core.ProfileLanguageAny:
 			p.Language = core.ProfileLanguageAny
@@ -318,6 +320,15 @@ func qualityGateMatch(gate string, info core.ReleaseInfo) bool {
 		return false
 	}
 	return info.Height == 0 || info.MatchesResolution(height)
+}
+
+// Imported profiles use the French enum for either of its regional aliases.
+func importedProfileLanguageName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if formatLanguageName(name) == "french" {
+		return "french"
+	}
+	return name
 }
 
 func knownLanguageName(name string) bool {

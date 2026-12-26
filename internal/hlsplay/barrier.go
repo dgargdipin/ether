@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/atomicfile"
 )
 
 type SegmentBarrier struct {
@@ -50,11 +52,7 @@ func (p *player) waitForSegment(ctx context.Context, b *Buffer, r *Report, index
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(p.c.SegmentBarrierDir, "ready.tmp")
-	if err = os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp, filepath.Join(p.c.SegmentBarrierDir, "ready.json")); err != nil {
+	if err := atomicfile.Write(filepath.Join(p.c.SegmentBarrierDir, "ready.json"), data, 0600); err != nil {
 		return err
 	}
 	for {
@@ -63,7 +61,7 @@ func (p *player) waitForSegment(ctx context.Context, b *Buffer, r *Report, index
 		sample := Sample{now, b.Level, b.Played}
 		r.Buffer = append(r.Buffer, sample)
 		p.event(sample)
-		data, err := os.ReadFile(filepath.Join(p.c.SegmentBarrierDir, "release.json"))
+		data, err := atomicfile.Read(ctx, filepath.Join(p.c.SegmentBarrierDir, "release.json"))
 		if err == nil {
 			var release struct {
 				Session        string `json:"session"`
@@ -75,7 +73,7 @@ func (p *player) waitForSegment(ctx context.Context, b *Buffer, r *Report, index
 			if json.Unmarshal(data, &release) != nil || release.Session != session || release.Index != index || !release.FaultVerified || release.PlaylistSHA256 != r.InitialPlaylistSHA256 || len(release.ProofSHA256) != 64 {
 				return fmt.Errorf("barrier release binding or fault proof differs")
 			}
-			proof, err := os.ReadFile(filepath.Join(p.c.SegmentBarrierDir, "fault-proof.json"))
+			proof, err := atomicfile.Read(ctx, filepath.Join(p.c.SegmentBarrierDir, "fault-proof.json"))
 			if err != nil {
 				return fmt.Errorf("barrier task-absence evidence unavailable: %w", err)
 			}

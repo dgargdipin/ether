@@ -12,7 +12,7 @@ import (
 // saved limit applies before parent deduplication and request filters; no
 // source title is hydrated until its final page has been selected.
 func (c *Catalog) playlistSelectionSQL(ctx context.Context, source core.BrowseQuery, cap int, rank bool) (string, []any, error) {
-	alias, from, where, args, err := c.playlistPredicate(source.Filter)
+	alias, from, where, args, err := c.playlistPredicate(ctx, source.Filter)
 	if err != nil {
 		return "", nil, err
 	}
@@ -29,19 +29,19 @@ func (c *Catalog) playlistSelectionSQL(ctx context.Context, source core.BrowseQu
 	return selectSQL, args, nil
 }
 
-func (c *Catalog) playlistPredicate(filter core.Filter) (alias, from, where string, args []any, err error) {
+func (c *Catalog) playlistPredicate(ctx context.Context, filter core.Filter) (alias, from, where string, args []any, err error) {
 	alias, from = "t", "catalog_titles t"
 	switch filter.Type {
 	case core.TypeEpisode:
 		alias = "e"
 		from = "catalog_titles e JOIN catalog_titles t ON t.key=e.show_key"
-		where, args, err = c.storedEpisodesWhere(filter)
+		where, args, err = c.storedEpisodesWhere(ctx, filter)
 	case core.TypeSeason:
 		alias = "s"
 		from = "catalog_titles s JOIN catalog_titles t ON t.key=s.show_key"
-		where, args, err = c.storedSeasonsWhere(filter, false)
+		where, args, err = c.storedSeasonsWhere(ctx, filter, false)
 	default:
-		where, args, err = c.browseWhere(filter)
+		where, args, err = c.browseWhere(ctx, filter)
 	}
 	return
 }
@@ -88,7 +88,7 @@ func (c *Catalog) browsePlaylist(ctx context.Context, q core.BrowseQuery) (core.
 		}
 	}
 	q.Filter = c.viewerPaging(ctx, q.Filter)
-	alias, from, where, vals, err := c.playlistPredicate(q.Filter)
+	alias, from, where, vals, err := c.playlistPredicate(ctx, q.Filter)
 	if err != nil {
 		return core.Page{}, err
 	}
@@ -111,7 +111,7 @@ func (c *Catalog) browsePlaylist(ctx context.Context, q core.BrowseQuery) (core.
 	if source.Filter.Type == q.Filter.Type && q.PlaylistSourceLimit <= 0 {
 		// Without a saved limit or parent projection the two predicates
 		// share a row. Let the planner use the catalogue's existing indexes.
-		_, _, sourceWhere, sourceArgs, err := c.playlistPredicate(source.Filter)
+		_, _, sourceWhere, sourceArgs, err := c.playlistPredicate(ctx, source.Filter)
 		if err != nil {
 			return core.Page{}, err
 		}

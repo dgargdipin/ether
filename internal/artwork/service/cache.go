@@ -53,8 +53,8 @@ func (q *VariantsQueue) Get(title *core.Title, language string) (*frontend.Artwo
 	if q.pending[key] || time.Now().Before(q.retry[key]) || len(q.pending) >= cap(q.jobs) {
 		return nil, false
 	}
-	// discoveryPath needs only these fields. Do not retain caller-owned slices.
-	copy := core.Title{Key: title.Key, Type: title.Type, IDs: title.IDs, ShowKey: title.ShowKey, ShowIDs: title.ShowIDs, Season: title.Season, Episode: title.Episode}
+	// discoveryPath and imageLanguages need only these fields. Do not retain caller-owned slices.
+	copy := core.Title{Key: title.Key, Type: title.Type, IDs: title.IDs, ShowKey: title.ShowKey, ShowIDs: title.ShowIDs, Season: title.Season, Episode: title.Episode, Language: title.Language}
 	select {
 	case q.jobs <- artworkVariantJob{key: key, title: copy}:
 		q.pending[key] = true

@@ -60,6 +60,12 @@ type Extra struct {
 	Size        int // vertical resolution when known
 	Duration    time.Duration
 	Source      string // SourcePlexDiscover, SourceCommand or SourceClientYouTube
+	// What the source reports about the listed media, "" or 0 when it does
+	// not (Plex Discover reports them; TMDB videos do not).
+	Container   string // mp4
+	VideoCodec  string // h264
+	AudioCodec  string // aac
+	BitrateKbps int
 
 	identity      string // registry identity (collision detection)
 	lookupExpires time.Time
@@ -351,21 +357,23 @@ var ErrListBusy = errors.New("trailers are busy")
 // ErrListUnavailable reports a source failure with no usable list.
 var ErrListUnavailable = errors.New("trailers are unavailable")
 
-// List returns a title's extras, best first. By default it lists server-playable
-// sources. Extras must be enabled even for callers that opt into client playback.
-func (s *Service) List(ctx context.Context, parent *core.Title, lang string, opts ...ListOption) ([]Extra, error) {
+type listRequest struct {
+	cacheKey, discoverHex, iso    string
+	discoverOn, cmdOn, clientOnly bool
+}
+
+func (s *Service) listRequest(ctx context.Context, parent *core.Title, lang string, includeClientYouTube bool, guids map[core.RatingKey]string) listRequest {
 	if parent == nil || !s.cfg().Enabled {
-		return nil, nil
+		return listRequest{}
 	}
 	iso := ISO639(lang)
 	discoverOn := s.DiscoverAvailable()
 	tmdbID := trailerTMDBID(parent)
 	videosOn := tmdbID > 0 && s.videoSourceAvailable()
 	cmdOn := videosOn && s.CommandAvailable()
-	includeClientYouTube := slices.Contains(opts, IncludeClientYouTube)
 	clientOnly := videosOn && !cmdOn && includeClientYouTube
 	if !discoverOn && !cmdOn && !clientOnly {
-		return nil, nil
+		return listRequest{}
 	}
 	cacheKey := fmt.Sprintf("v2|%s|%s|%t|%t|%s|%d|%d|%d",
 		parent.Key.String(), iso, discoverOn, cmdOn, parent.Type, tmdbID, parent.Season, parent.Episode)
@@ -375,12 +383,44 @@ func (s *Service) List(ctx context.Context, parent *core.Title, lang string, opt
 		ids, _ := json.Marshal([]core.IDs{parent.IDs, parent.ShowIDs})
 		cacheKey += "|" + string(ids)
 		if discover, ok := s.discover.(*PlexDiscover); ok && discover.cachedGUID != nil {
-			discoverHex = extractDiscoverHex(discover.cachedGUID(ctx, parent.Key))
+			if guids != nil {
+				discoverHex = extractDiscoverHex(guids[parent.Key])
+			} else {
+				discoverHex = extractDiscoverHex(discover.cachedGUID(ctx, parent.Key))
+			}
 			cacheKey += "|plex=" + discoverHex
 		}
 	}
 	if includeClientYouTube {
 		cacheKey += fmt.Sprintf("|client-youtube=%t", clientOnly)
+	}
+
+	return listRequest{cacheKey: cacheKey, discoverHex: discoverHex, iso: iso, discoverOn: discoverOn, cmdOn: cmdOn, clientOnly: clientOnly}
+}
+
+// PendingList returns a completion signal for one active list fetch, or
+// nil if none is active. Recheck after each completion for concurrent fills.
+// A list can be visible in memory before its database write finishes.
+func (s *Service) PendingList() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, flight := range s.listFlights {
+		return flight.done
+	}
+	return nil
+}
+
+// List returns the extras for a title in client preference order.
+func (s *Service) List(ctx context.Context, parent *core.Title, lang string, opts ...ListOption) ([]Extra, error) {
+	req := s.listRequest(ctx, parent, lang, slices.Contains(opts, IncludeClientYouTube), nil)
+	return s.list(ctx, parent, lang, req, nil)
+}
+
+func (s *Service) list(ctx context.Context, parent *core.Title, lang string, req listRequest, storedLists map[string]listEntry) ([]Extra, error) {
+	cacheKey, discoverHex, iso := req.cacheKey, req.discoverHex, req.iso
+	discoverOn, cmdOn, clientOnly := req.discoverOn, req.cmdOn, req.clientOnly
+	if cacheKey == "" {
+		return nil, nil
 	}
 
 	s.mu.Lock()
@@ -391,7 +431,11 @@ func (s *Service) List(ctx context.Context, parent *core.Title, lang string, opt
 	}
 	s.mu.Unlock()
 
-	items, expires, stored := s.loadListDB(ctx, cacheKey)
+	entry, stored := storedLists[cacheKey]
+	if storedLists == nil {
+		entry.extras, entry.expires, stored = s.loadListDB(ctx, cacheKey)
+	}
+	items, expires := entry.extras, entry.expires
 	s.mu.Lock()
 	if e, ok := s.lists[cacheKey]; ok && s.now().Before(e.expires) {
 		out := s.cloneAndRegisterLocked(e.extras, parent.Title, e.expires)

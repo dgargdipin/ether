@@ -79,7 +79,7 @@ a passing uniform-grid check cannot certify them.
 
 H264 NVENC uses `nvencFramePlan` to select the preset, explicit B-frame count
 and timestamp reorder depth together. The default plan pins `-bf 3`; negotiated
-H264 levels retain `-bf 0` and `-refs 1`. FFmpeg's `nvenc_set_timestamp` uses
+H264 levels retain `-bf 0` and `-dpb_size 1`. FFmpeg's `nvenc_set_timestamp` uses
 `frameIntervalP-1` timestamp slots, equal to the configured B-frame count, even
 though `has_b_frames` reports 2 for any nonzero count. At 30 fps the default
 plan therefore requires a 100 ms TS restart lead; the level plan requires zero.

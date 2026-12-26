@@ -3,7 +3,6 @@ package adapters
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -41,7 +40,9 @@ type MarkerBridge struct {
 	skipdb   func() (enabled bool, apiKey, baseURL string)
 	mu       sync.Mutex
 	active   map[string]bool
-	recent   map[markerJob]time.Time
+	// inactive holds the marker sources of synced plugins that do not
+	// provide markers now; their cached results are not served.
+	inactive map[string]bool
 	logged   map[markerLogKey]struct{}
 	jobs     chan markerWork
 	done     chan struct{}
@@ -71,11 +72,12 @@ func AttachMarkers(ctx context.Context, mgr *plugins.Manager, svc *markers.Servi
 		selected: opts.Selected,
 		skipdb:   opts.SkipDB,
 		active:   map[string]bool{},
-		recent:   map[markerJob]time.Time{},
+		inactive: map[string]bool{},
 		logged:   map[markerLogKey]struct{}{},
 		jobs:     make(chan markerWork, 128),
 		done:     make(chan struct{}),
 	}
+	svc.SetSourceGate(b.sourceAllowed)
 	mgr.OnSync(b.sync)
 	mgr.OnUninstall(func(ctx context.Context, id string) {
 		_ = b.svc.DeletePlugin(ctx, extend.PluginID(id, "markers"))
@@ -101,18 +103,33 @@ func (b *MarkerBridge) logOnce(level slog.Level, key core.RatingKey, reason, msg
 	b.mu.Unlock()
 	b.log.Log(context.Background(), level, msg, args...)
 }
+
+// sync follows a plugin's markers capability. Every start syncs every
+// plugin; only a source this process saw stop providing markers has its
+// cached results deleted. Rows a source left behind across a restart are
+// never served (sourceAllowed) and expire with the cache.
 func (b *MarkerBridge) sync(ctx context.Context, r plugins.Record) {
+	source := extend.PluginID(r.ID, "markers")
 	b.mu.Lock()
+	was := b.active[r.ID]
 	if r.Enabled && r.Manifest.Ether != nil && r.Manifest.HasCapability(plugins.CapMarkers) {
 		b.active[r.ID] = true
+		delete(b.inactive, source)
 	} else {
 		delete(b.active, r.ID)
+		b.inactive[source] = true
 	}
-	enabled := b.active[r.ID]
-	if !enabled && !r.Removed {
-		_ = b.svc.DeletePlugin(ctx, extend.PluginID(r.ID, "markers"))
+	stopped := was && !b.active[r.ID]
+	if stopped && !r.Removed {
+		_ = b.svc.DeletePlugin(ctx, source)
 	}
 	b.mu.Unlock()
+}
+
+func (b *MarkerBridge) sourceAllowed(source string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.inactive[source]
 }
 
 // Schedule queues work without contacting a plugin on the caller's path.
@@ -129,25 +146,17 @@ func (b *MarkerBridge) Schedule(key core.RatingKey, d time.Duration) <-chan stru
 	}
 	return done
 }
+
+// run fetches markers for titles being played, and for the episode after
+// one. Nothing is fetched in the background for titles nobody is playing.
 func (b *MarkerBridge) run(ctx context.Context) {
 	defer close(b.done)
-	if targets, err := b.svc.RefreshTargets(ctx); err == nil {
-		for _, target := range targets {
-			b.recent[markerJob{target.Key, target.Duration}] = target.LastPlayed
-		}
-	}
-	ticker := time.NewTicker(6 * time.Hour)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case work := <-b.jobs:
 			j := work.job
-			b.mu.Lock()
-			b.recent[j] = time.Now()
-			_ = b.svc.RememberRefreshTarget(ctx, j.key, j.duration)
-			b.mu.Unlock()
 			b.refresh(ctx, j)
 			if j.key.Kind() == core.KindEpisode {
 				if next, err := b.catalog.NextEpisode(ctx, j.key); err == nil && next != nil {
@@ -155,55 +164,15 @@ func (b *MarkerBridge) run(ctx context.Context) {
 					if duration <= 0 {
 						duration = j.duration
 					}
-					nextJob := markerJob{next.Key, duration}
-					b.mu.Lock()
-					b.recent[nextJob] = time.Now()
-					b.mu.Unlock()
-					_ = b.svc.RememberRefreshTarget(ctx, next.Key, duration)
-					b.refresh(ctx, nextJob)
+					b.refresh(ctx, markerJob{next.Key, duration})
 				}
 			}
 			close(work.done)
-		case <-ticker.C:
-			b.mu.Lock()
-			var jobs []markerJob
-			for j, at := range b.recent {
-				if time.Since(at) > 30*24*time.Hour {
-					delete(b.recent, j)
-				} else {
-					jobs = append(jobs, j)
-				}
-			}
-			b.mu.Unlock()
-			for _, j := range jobs {
-				b.refresh(ctx, j)
-			}
 		}
 	}
 }
 func (b *MarkerBridge) refresh(ctx context.Context, j markerJob) {
 	title, err := b.catalog.Get(ctx, j.key)
-	if errors.Is(err, core.ErrNotFound) {
-		// Catalog.Get also reports hidden titles as not found. Confirm
-		// absence from stored metadata before deleting refresh targets.
-		if stored, ok := b.catalog.(core.StoredTitleLookup); ok {
-			_, storedErr := stored.StoredTitle(ctx, j.key)
-			if errors.Is(storedErr, core.ErrNotFound) {
-				if err := b.svc.ForgetRefreshTarget(ctx, j.key); err != nil {
-					b.logOnce(slog.LevelDebug, j.key, "forget-refresh-target", "could not drop missing marker refresh target", "key", j.key, "err", err)
-					return
-				}
-				b.mu.Lock()
-				for r := range b.recent {
-					if r.key == j.key {
-						delete(b.recent, r)
-					}
-				}
-				b.mu.Unlock()
-				return
-			}
-		}
-	}
 	if err != nil || title == nil {
 		b.logOnce(slog.LevelDebug, j.key, "catalog-get", "marker refresh skipped: title unavailable", "key", j.key, "err", err)
 		return

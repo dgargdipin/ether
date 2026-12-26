@@ -111,8 +111,7 @@ describe("StremioImportDrawer", () => {
 
   it("previews a manifest URL, selects standalone catalogues by default, allows pinning required extras, and imports into a folder", async () => {
     vi.spyOn(api, "addonCatalogImports").mockResolvedValue(LIST_DATA);
-    const previewSpy = vi.spyOn(api, "previewAddonCatalogImport").mockResolvedValue(PREVIEW_DATA);
-    const applySpy = vi.spyOn(api, "applyAddonCatalogImport").mockResolvedValue({
+    const imported = {
       addonId: "addon.aiometadata",
       addonName: "AIOMetadata",
       created: 3,
@@ -134,7 +133,14 @@ describe("StremioImportDrawer", () => {
         managedCount: 3,
         removedCount: 0,
       },
-    } satisfies AddonCatalogImportResult);
+    } satisfies AddonCatalogImportResult;
+    const previewPath = "/ether/api/collections/addon-imports/preview";
+    const applyPath = "/ether/api/collections/addon-imports";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "POST" && url === previewPath) return Response.json(PREVIEW_DATA);
+      if (init?.method === "POST" && url === applyPath) return Response.json(imported);
+      throw new Error(`Unexpected request: ${init?.method} ${url}`);
+    });
 
     const onImported = vi.fn();
     const onClose = vi.fn();
@@ -149,11 +155,14 @@ describe("StremioImportDrawer", () => {
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Inspect manifest" }));
 
-    await waitFor(() =>
-      expect(previewSpy).toHaveBeenCalledWith({
-        url: "https://aiometadata.example/secret-cfg/manifest.json",
-      }),
-    );
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+    const [previewURL, previewRequest] = fetchSpy.mock.calls[0]!;
+    expect(previewURL).toBe(previewPath);
+    expect(previewRequest?.method).toBe("POST");
+    expect(JSON.parse(String(previewRequest?.body))).toEqual({
+      url: "https://aiometadata.example/secret-cfg/manifest.json",
+      lan: false,
+    });
 
     // Step 2 shows standalone catalogues pre-checked and duplicate names disambiguated.
     const popularMoviesCheckbox = (await within(dialog).findByRole("checkbox", {
@@ -184,21 +193,25 @@ describe("StremioImportDrawer", () => {
     fireEvent.change(folderInput, { target: { value: "Adults" } });
     fireEvent.click(submitBtn);
 
-    await waitFor(() => expect(applySpy).toHaveBeenCalledTimes(1));
-    expect(applySpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: "https://aiometadata.example/secret-cfg/manifest.json",
-        folder: "Adults",
-        nameMode: "autoType",
-        followManifest: true,
-        items: [
-          { key: "movie/popular" },
-          { key: "series/popular" },
-          { key: "movie/by-genre", params: { genre: "Sci-Fi" } },
-        ],
-      }),
-    );
-    expect(onImported).toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
+    await waitFor(() => {
+      expect(onImported).toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalled();
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const [applyURL, applyRequest] = fetchSpy.mock.calls[1]!;
+    expect(applyURL).toBe(applyPath);
+    expect(applyRequest?.method).toBe("POST");
+    expect(JSON.parse(String(applyRequest?.body))).toMatchObject({
+      url: "https://aiometadata.example/secret-cfg/manifest.json",
+      lan: false,
+      folder: "Adults",
+      nameMode: "autoType",
+      followManifest: true,
+      items: [
+        { key: "movie/popular" },
+        { key: "series/popular" },
+        { key: "movie/by-genre", params: { genre: "Sci-Fi" } },
+      ],
+    });
   });
 });

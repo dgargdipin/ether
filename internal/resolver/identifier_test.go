@@ -30,7 +30,7 @@ func TestReportedIDsDisambiguateWithoutBypassingEpisodeOrYear(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := rel("r", tt.release, 1500)
 			r.Info, r.TitleIDs = releaseparse.Parse(r.Name), tt.ids
-			if got := svc.rejectReason(r, title, searchRequestFor(title), profile, cfg.Resolver, webCaps(), nil, false); got != tt.want {
+			if got := svc.rejectReason(t.Context(), r, title, searchRequestFor(title), profile, cfg.Resolver, webCaps(), nil, false); got != tt.want {
 				t.Fatalf("rejection = %q, want %q", got, tt.want)
 			}
 		})
@@ -102,7 +102,7 @@ func TestSeriesYearDisambiguatesInsteadOfFiltering(t *testing.T) {
 		want string
 	}{{wrong, ""}, {reboot, "series year mismatch"}, {unknown, "series year mismatch"}, {right, ""}} {
 		r, want := tc.r, tc.want
-		if got := svc.rejectReason(r, title, sreq, profile, cfg.Resolver, webCaps(), nil, false); got != want {
+		if got := svc.rejectReason(t.Context(), r, title, sreq, profile, cfg.Resolver, webCaps(), nil, false); got != want {
 			t.Fatalf("%s: rejection = %q, want %q", r.Name, got, want)
 		}
 	}

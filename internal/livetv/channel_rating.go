@@ -91,6 +91,9 @@ func resolveChannelRating(c Channel, p *Programme, group, source string, adult b
 }
 
 func (s *Service) channelContentRating(ctx context.Context, c Channel, p *Programme) string {
+	if p == nil && c.scheduleBound != nil {
+		return *c.scheduleBound
+	}
 	if c.Kind != "iptv" || c.Rating != "" || (p != nil && (p.Item.Rating != "" || p.Item.EnforcementRating != "")) {
 		return resolveChannelRating(c, p, "", "", false)
 	}

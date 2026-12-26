@@ -304,6 +304,7 @@ type xmlProgrammeFacts struct {
 	Date            string              `xml:"date,omitempty"`
 	EpisodeNum      []xmlEpisodeNum     `xml:"episode-num,omitempty"`
 	New             *struct{}           `xml:"new,omitempty"`
+	Live            *struct{}           `xml:"live,omitempty"`
 	Premiere        *xmlText            `xml:"premiere,omitempty"`
 	PreviouslyShown *xmlPreviouslyShown `xml:"previously-shown,omitempty"`
 }

@@ -29,7 +29,12 @@ func (i *instance) detailTheme(r *http.Request, token string, t frontend.Title) 
 	if !i.themeAvailable() {
 		return nil
 	}
-	container := i.host.Themes.Theme(t, true)
+	var container string
+	if t.Type == frontend.TypeShow {
+		container = frontend.ThemeForDetail(i.host.Themes, t)
+	} else {
+		container = i.host.Themes.Theme(t, true)
+	}
 	if container == "" {
 		return nil
 	}

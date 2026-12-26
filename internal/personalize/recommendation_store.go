@@ -387,9 +387,13 @@ func (s *sqlStore) matchRecommendation(ctx context.Context, tx *sql.Tx, p playRe
 		query += ` UNION ALL ` + fmt.Sprintf(legacyRecommendationEvidence, in)
 		args = append(args, keyArgs...)
 		args = append(args, ms(since), ms(p.started))
+		query += ` UNION ALL SELECT day,hub_id,app,item_key,kind,observed_at,rank,session_id
+		  FROM personalize_home_items WHERE user_id=? AND item_key IN (` + in + `) AND observed_at BETWEEN ? AND ?`
+		args = append(args, keyArgs...)
+		args = append(args, ms(since), ms(p.started))
 	}
 	query = `SELECT m.day,m.hub_id,m.app,m.item_key,m.kind,m.observed_at,m.rank,m.session_id,COALESCE(d.kind,'')
-  FROM (` + query + `) m LEFT JOIN personalize_recommendation_days d
+  FROM (` + query + `) m LEFT JOIN personalize_report_cohorts d
   ON d.day=m.day AND d.user_id=? AND d.hub_id=m.hub_id AND d.app=m.app`
 	args = append(args, p.userID)
 	// An unspecified playback app can match live evidence from any app.
@@ -409,6 +413,13 @@ func (s *sqlStore) matchRecommendation(ctx context.Context, tx *sql.Tx, p playRe
 
 func (s *sqlStore) recordRecommendationStart(ctx context.Context, tx *sql.Tx, p *playRecord, match recommendationMatch) error {
 	if match.cohortKind != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_days
+		  (day,user_id,hub_id,app,kind,title,position,first_at)
+		  SELECT day,user_id,hub_id,app,kind,title,position,observed_at FROM personalize_home_cohorts
+		  WHERE day=? AND user_id=? AND hub_id=? AND app=?
+		  ON CONFLICT(day,user_id,hub_id,app) DO NOTHING`, match.day, match.user, match.hub, match.app); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE personalize_recommendation_days SET play_id = ?
 			WHERE day = ? AND user_id = ? AND hub_id = ? AND app = ? AND play_id = 0`,
 			p.id, match.day, match.user, match.hub, match.app)
@@ -422,8 +433,8 @@ func (s *sqlStore) recordRecommendationStart(ctx context.Context, tx *sql.Tx, p 
 		if n > 0 {
 			p.recommendation = match
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE personalize_recommendation_titles
-			SET plays = plays + 1 WHERE kind = ? AND day = ? AND user_id = ? AND item_key = ?`,
+		_, err = tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_titles(kind,day,user_id,item_key,plays)
+			VALUES (?,?,?,?,1) ON CONFLICT(kind,day,user_id,item_key) DO UPDATE SET plays=personalize_recommendation_titles.plays+1`,
 			match.cohortKind, match.day, match.user, match.item)
 		if err != nil {
 			return err
@@ -442,7 +453,7 @@ func (s *sqlStore) countRecommendationStart(ctx context.Context, tx *sql.Tx, at 
 }
 
 func (s *sqlStore) insertDeliveredPlay(ctx context.Context, play deliveredPlay) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

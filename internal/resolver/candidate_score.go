@@ -125,6 +125,10 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 
 	for i, rel := range rels {
 		rel = normalizeSourceRelease(rel)
+		if s.ExecutableRelease(rel) {
+			out[i] = core.SourceCandidate{Title: rel.Name, Score: new(-1)}
+			continue
+		}
 		cand := core.SourceCandidate{
 			InfoHash:  rel.InfoHash,
 			Magnet:    rel.MagnetURL,

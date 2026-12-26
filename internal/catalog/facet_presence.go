@@ -211,7 +211,7 @@ func (c *Catalog) FacetPage(ctx context.Context, f core.Filter, facet string, of
 	if empty {
 		return []core.FacetValue{}, 0, true, nil
 	}
-	where, args, err := c.browseWhere(f)
+	where, args, err := c.browseWhere(ctx, f)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -296,11 +296,23 @@ func (c *Catalog) presenceAdjustments(s tallyShape, f core.Filter, tfacet, where
 	tf := tallyFacets[tfacet]
 	dims, dimArgs, member, memberArgs := s.facetDims(tfacet, "")
 	unsettled, unsettledArgs := c.tallyUnsettled(s, f)
+	// The unaired series' rows (tally_unaired.go) are a correction here:
+	// the folded counts, the presence and the value counts keep the
+	// series rows alone.
+	unaired, unairedArgs := "", []any(nil)
+	if s.unaired {
+		udims, uargs := s.unairedDims(dims, dimArgs)
+		unaired = `
+ UNION ALL SELECT value, -n FROM catalog_facet_tally WHERE ` + udims + `
+ UNION ALL SELECT value, -d FROM catalog_facet_tally_delta WHERE ` + udims
+		unairedArgs = append(append(unairedArgs, uargs...), uargs...)
+	}
 	cte = `adj AS (SELECT value, SUM(d) AS d FROM (
- SELECT value, d FROM catalog_facet_tally_delta WHERE ` + dims + `
- UNION ALL SELECT ` + tf.titleValue + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END) FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + unsettled + `)
+ SELECT value, d FROM catalog_facet_tally_delta WHERE ` + dims + unaired + `
+ UNION ALL SELECT ` + tf.titleValue + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END)` + s.unairedTerm(member) + ` FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + unsettled + `)
 ) a GROUP BY value HAVING SUM(d)<>0)`
-	cteArgs = append(append(append(append(cteArgs, dimArgs...), args...), memberArgs...), unsettledArgs...)
+	cteArgs = append(append(append(append(append(cteArgs, dimArgs...), unairedArgs...), args...), memberArgs...), s.unairedArgs(memberArgs)...)
+	cteArgs = append(cteArgs, unsettledArgs...)
 	return cte, cteArgs, dims, dimArgs
 }
 

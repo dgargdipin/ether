@@ -26,6 +26,8 @@ type ArtworkRequest struct {
 	// Programme selects one airing on Channel. Its ID is carried by Image.Subject
 	// in a channel-bound programme image capability; it never grants a title.
 	Programme string
+	// CatchUp scopes a portrait to an airing still playable in the archive.
+	CatchUp bool
 	// PluginNetwork applies the plugin's network permissions to remote artwork
 	// redirects that leave the published URL's origin.
 	PluginNetwork bool
@@ -49,6 +51,13 @@ type Artwork interface {
 	ImageURLFunc() ImageURLFunc
 }
 
+// ArtworkServed is told that a client was served an image's bytes. Work
+// derived from an image (its BlurHash, ThumbHash and size) starts there,
+// never from a listing that only describes it.
+type ArtworkServed interface {
+	ObserveArtwork(context.Context, ArtworkRequest, Image)
+}
+
 // ValidArtworkPath exposes the shared, pure artwork filename contract.
 func ValidArtworkPath(path string) bool { return core.ValidArtworkPath(path) }
 
@@ -68,9 +77,20 @@ type OwnerArtworkReader interface {
 	OwnerArtwork(context.Context, ArtworkRequest, string) ([]byte, string, error)
 }
 
+// ArtworkPosterOrdering reports whether poster selection follows the configured source order.
+type ArtworkPosterOrdering interface {
+	UsesOrderedPosters() bool
+}
+
 // OwnerArtworkVersioner exposes a cheap cache identity for metadata image URLs.
 type OwnerArtworkVersioner interface {
 	OwnerArtworkVersion(*Title, string) string
+}
+
+// OwnerArtworkPageVersioner lets metadata renderers share stamp lookups.
+type OwnerArtworkPageVersioner interface {
+	WithOwnerArtworkPage(context.Context, []Title) context.Context
+	OwnerArtworkVersionContext(context.Context, *Title, string) string
 }
 
 // PlaylistPosterArtwork lists and selects durable poster candidates scoped

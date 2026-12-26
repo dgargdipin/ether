@@ -3,6 +3,7 @@ import {
   SettingsRow as CompactRow,
   SettingsSection,
   Spinner,
+  toast,
 } from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -10,9 +11,10 @@ import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { ErrorPanel } from "../../components/feedback";
 import { NumberInput } from "../../components/fields";
 import { t } from "../../i18n";
-import { apiFetch } from "../../lib/api";
+import { apiFetch, errorMessage } from "../../lib/api";
 import { formatBytes, formatNumber } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
+import type { OverlayCacheStats } from "../metadata/model";
 import { environmentLockNote } from "../settings/SchemaForm";
 
 const GiB = 1024 ** 3;
@@ -57,6 +59,27 @@ export function useArtworkStorage(active: boolean) {
 export function CacheArtwork({ artwork }: { artwork: ReturnType<typeof useArtworkStorage> }) {
   const { storage, change, busy, error } = artwork;
   const [draft, setDraft] = useState<number | null>(null);
+  const [clearing, setClearing] = useState(false);
+  const rendered = useAsync(
+    (signal) => apiFetch<OverlayCacheStats>("/discovery/overlays/cache", { signal }),
+    [],
+  );
+
+  async function clearRenderedPosters() {
+    setClearing(true);
+    try {
+      const stats = await apiFetch<OverlayCacheStats>("/discovery/overlays/cache", {
+        method: "DELETE",
+      });
+      rendered.setData(stats);
+      toast.success(t("Rendered poster cache cleared"));
+    } catch (err) {
+      toast.error(t("Couldn't clear cache"), { description: errorMessage(err) });
+    } finally {
+      setClearing(false);
+    }
+  }
+
   const data = storage.data;
   if (!data) {
     return storage.error ? (
@@ -82,6 +105,27 @@ export function CacheArtwork({ artwork }: { artwork: ReturnType<typeof useArtwor
         {counts.map(([label, value]) => (
           <CompactRow key={label} title={label} control={<span>{value}</span>} />
         ))}
+        <CompactRow
+          title={t("Rendered posters")}
+          control={
+            <div className="flex items-center gap-2">
+              <span aria-live="polite" className="tabular-nums">
+                {rendered.data
+                  ? formatBytes(rendered.data.diskBytes + rendered.data.memoryBytes)
+                  : "—"}
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={clearing ? t("Clearing cache…") : t("Clear rendered posters")}
+                disabled={clearing || rendered.loading}
+                onClick={() => void clearRenderedPosters()}
+              >
+                {clearing ? t("Clearing cache…") : t("Clear")}
+              </Button>
+            </div>
+          }
+        />
       </SettingsSection>
       <SettingsSection
         title={t("Budget")}

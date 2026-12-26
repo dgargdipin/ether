@@ -156,7 +156,7 @@ func TestStalePortraitCacheFetchesTheCurrentThumb(t *testing.T) {
 	}
 }
 
-func TestCrewPortraitHashIsReadyOnList(t *testing.T) {
+func TestCrewPortraitHashIsReadyOnListOnceServed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	db := store.OpenTest(t)
@@ -193,6 +193,19 @@ func TestCrewPortraitHashIsReadyOnList(t *testing.T) {
 	}
 	if !saw {
 		t.Fatal("crew portrait missing")
+	}
+	// Listing hashes nothing: the hash follows the client loading the
+	// portrait.
+	if len(fetched) != 0 {
+		t.Fatalf("a listing fetched artwork: %v", fetched)
+	}
+	for _, item := range listed {
+		if item.Kind == frontend.ImagePerson {
+			if _, _, err := source.Read(ctx, req, item, frontend.ArtworkTransform{}); err != nil {
+				t.Fatal(err)
+			}
+			queue.Observe(ctx, req, item)
+		}
 	}
 	deadline := time.After(2 * time.Second)
 	for {

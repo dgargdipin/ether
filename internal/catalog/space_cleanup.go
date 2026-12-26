@@ -13,6 +13,8 @@ func init() {
 	store.Register("catalog_space", 1, "SELECT 1;")
 	store.RegisterDialect("catalog_space", 1, store.Postgres, "SELECT 1;")
 	store.RegisterSQLiteApply("catalog_space", 1, applyCatalogSpaceSQLite)
+	// It replaces whichever rank copy is idle, without its indexes.
+	store.RegisterSQLiteSchemaChanges("catalog_space", 1, `DROP TABLE IF EXISTS catalog_rank_a; DROP TABLE IF EXISTS catalog_rank_b;`)
 	store.RegisterPostgresApply("catalog_space", 1, applyCatalogSpacePostgres)
 }
 
@@ -47,7 +49,7 @@ END`,
 	}
 	idle := map[string]string{"a": "b", "b": "a"}[live]
 	idleTable := "catalog_rank_" + idle
-	for _, q := range []string{`DROP TABLE IF EXISTS ` + idleTable, strings.TrimSuffix(rankTableSQL(idle, "INTEGER"), ";")} {
+	for _, q := range []string{`DROP TABLE IF EXISTS ` + idleTable, strings.TrimSuffix(rankTableSQL(idle, "INTEGER", "REAL"), ";")} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
 			return err
 		}

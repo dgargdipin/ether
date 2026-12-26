@@ -11,7 +11,7 @@ import (
 // the database locale cannot change which terms match.
 func PostgresIndexFunction() string {
 	fold := postgresFoldExpression()
-	boundary := "[^" + runeClass(func(r rune) bool { return !isBoundary(r) })[1:] + "+"
+	boundary := postgresPersonBoundary()
 	return `CREATE FUNCTION catalog_person_index_text(text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
  WITH folded AS (SELECT ` + fold + ` AS name), terms AS (
@@ -21,6 +21,43 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
  )
  SELECT replace(split, ' ', '') || ' ' || split || ' ' || compact FROM terms
 $$;`
+}
+
+// PostgresFastIndexFunction replaces the generated-column function in place.
+// Printable ASCII needs only the ASCII case map and boundary pattern.
+// For other text, run the original Unicode fold once. The original output
+// includes the compact tokens even when they are identical to the split ones.
+func PostgresFastIndexFunction() string {
+	return `CREATE OR REPLACE FUNCTION catalog_person_index_text(text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+DECLARE
+ folded text;
+ boundary text;
+ split_name text;
+ without_joiners text;
+ compact_name text;
+BEGIN
+ IF $1 COLLATE "C" !~ '[^ -~]' THEN
+  folded := translate($1, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz');
+  boundary := '[^a-z0-9]+';
+ ELSE
+  folded := ` + postgresFoldExpression() + `;
+  boundary := '` + postgresPersonBoundary() + `';
+ END IF;
+ split_name := trim(regexp_replace(folded COLLATE "C", boundary, ' ', 'g'));
+ without_joiners := translate(folded, '` + strings.ReplaceAll(joiners, "'", "''") + `', '');
+ IF without_joiners COLLATE "C" = folded COLLATE "C" THEN
+  compact_name := split_name;
+ ELSE
+  compact_name := trim(regexp_replace(without_joiners COLLATE "C", boundary, ' ', 'g'));
+ END IF;
+ RETURN replace(split_name, ' ', '') || ' ' || split_name || ' ' || compact_name;
+END
+$$;`
+}
+
+func postgresPersonBoundary() string {
+	return "[^" + runeClass(func(r rune) bool { return !isBoundary(r) })[1:] + "+"
 }
 
 // PostgresFoldFunction exposes Fold as SQL for substring filters over labels.

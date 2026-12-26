@@ -119,7 +119,7 @@ function ReleaseHealthSettings({
                   control={
                     <Textarea
                       aria-label={t("Operator blocklist URLs")}
-                      className="sm:w-72"
+                      className="w-full sm:w-72"
                       rows={2}
                       readOnly
                       value={operatorLists.join("\n")}
@@ -137,7 +137,7 @@ function ReleaseHealthSettings({
                 control={
                   <Textarea
                     aria-label={t("Release blocklist URLs")}
-                    className="sm:w-72"
+                    className="w-full sm:w-72"
                     rows={2}
                     spellCheck={false}
                     readOnly={listsLocked}
@@ -164,7 +164,7 @@ function ReleaseHealthSettings({
                 control={
                   <Input
                     aria-label={t("Release health hub URL")}
-                    className="sm:w-72"
+                    className="w-full sm:w-72"
                     type="url"
                     spellCheck={false}
                     readOnly={hubLocked}

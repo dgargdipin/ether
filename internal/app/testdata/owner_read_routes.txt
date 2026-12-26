@@ -15,7 +15,7 @@ admin/admin.go routes GET /api/bootstrap | read
 admin/admin.go routes GET /api/config | read
 admin/admin.go routes GET /api/config/{section} | read
 admin/admin.go routes GET /api/config/defaults | read
-admin/admin.go routes GET /api/openapi.json | read
+admin/admin.go routes pattern "GET " + ownerAPISpecPath | read
 admin/admin.go routes GET /api/dashboard | read
 admin/admin.go routes GET /api/disk | read
 admin/admin.go routes GET /api/frontends | read
@@ -58,6 +58,7 @@ admin/admin.go routes GET /api/problems/summary | read
 admin/admin.go routes GET /api/problems/{id} | read
 admin/admin.go routes GET /api/problems/{id}/bundle | read
 admin/admin.go routes GET /api/profile-photo/{id}/{tag} | read
+admin/admin.go routes GET /api/ready | read
 admin/admin.go routes GET /api/season | derived
 admin/admin.go routes GET /api/server/console-listener | read
 admin/admin.go routes GET /api/server/proxy-hint | read
@@ -77,6 +78,7 @@ admin/admin.go routes GET /api/users/{id}/devices | read
 admin/admin.go routes GET /api/users/{id}/identities | read
 admin/admin.go routes GET /api/viewers/{id}/apps | read
 admin/admin.go routes GET /api/viewers/{id}/contact-info | read
+admin/admin.go routes GET /api/viewers/{id}/default-vela-skin | read
 admin/admin.go routes GET /api/viewers/{id}/favorite-episode-alert | read
 admin/admin.go routes GET /api/viewers/{id}/favorites-mirror | read
 admin/admin.go routes GET /api/viewers/{id}/not-interested | read
@@ -95,6 +97,7 @@ admin/collections_api.go collectionRoutes GET /api/catalog/lookup | read
 admin/collections_api.go collectionRoutes GET /api/catalog/poster/{key} | derived
 admin/collections_api.go collectionRoutes GET /api/catalog/tags | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/library | read
+admin/collections_api.go collectionRoutes HEAD /api/catalog/title/{key}/library | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/matches | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/releases | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/tags | read
@@ -115,6 +118,7 @@ admin/collections_api.go collectionRoutes PUT /api/collections/{id}/favorite | a
 admin/flows.go flowsRoutes * /api/flows | mount
 admin/flows.go flowsRoutes * /api/flows/ | mount
 admin/flows.go flowsRoutes * /api/flows/hooks/ | protocol
+admin/manual_titles.go manualTitleRoutes DELETE /api/catalog/title/{key}/manual-artwork/{kind} | action
 admin/manual_titles.go manualTitleRoutes GET /api/catalog/title/{key}/edits | read
 admin/manual_titles.go manualTitleRoutes GET /api/catalog/title/{key}/manual-artwork/{kind} | read
 admin/manual_titles.go manualTitleRoutes GET /api/catalog/title/{key}/manual-hierarchy | read
@@ -128,6 +132,21 @@ admin/manual_titles.go manualTitleRoutes POST /api/metadata/manual-files | actio
 admin/manual_titles.go manualTitleRoutes POST /api/metadata/manual-titles | action
 admin/manual_titles.go manualTitleRoutes POST /api/metadata/manual-titles/link-preview | action
 admin/manual_titles.go manualTitleRoutes PUT /api/metadata/manual-files/match | action
+admin/mediux.go mediuxRoutes DELETE /api/artwork/mediux/applications/{id} | action
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/applications | read
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/previews/{preview}/images/{asset} | read
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/sets | read
+admin/mediux.go mediuxRoutes GET /api/artwork/mediux/thumbnails/{kind}/{id} | read
+admin/mediux.go mediuxRoutes PATCH /api/artwork/mediux/applications/{id} | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/applications/{id}/revert | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/applications/{id}/sync | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/apply | action
+admin/mediux.go mediuxRoutes POST /api/artwork/mediux/preview | action
+admin/mediux_library.go mediuxLibraryRoutes GET /api/artwork/mediux/libraries | read
+admin/mediux_library.go mediuxLibraryRoutes GET /api/artwork/mediux/libraries/languages | read
+admin/mediux_library.go mediuxLibraryRoutes GET /api/artwork/mediux/libraries/{job}/images/{key} | read
+admin/mediux_library.go mediuxLibraryRoutes POST /api/artwork/mediux/libraries | action
+admin/mediux_library.go mediuxLibraryRoutes POST /api/artwork/mediux/libraries/{job} | action
 admin/pages_api.go pageRoutes GET /api/collections/{id}/usage | read
 admin/pages_api.go pageRoutes GET /api/pages | read
 admin/pages_api.go pageRoutes GET /api/pages/{key} | read
@@ -241,10 +260,12 @@ app/extensions.go extensionHandlers mount "viewer-plex-defaults" | mount
 app/frontend_adapter.go mountAdapterMedia pattern frontendadapter.KindMediaPath | protocol
 app/libraries_console.go handler GET /catalogue-sources | derived
 app/libraries_console.go handler GET /child-setup | read
+app/libraries_console.go handler GET /pickable | read
 app/libraries_console.go handler GET /{id}/cache | read
 app/libraries_console.go handler GET /{id}/chapter/{key} | read
 app/libraries_console.go handler GET /{id}/facets/{field...} | derived
 app/libraries_console.go handler GET /{id}/item/{ref} | read
+app/libraries_console.go handler GET /{id}/item/{ref}/art/{role} | read
 app/libraries_console.go handler GET /{id}/item/{ref}/match | read
 app/libraries_console.go handler GET /{id}/live/sessions/{session}/index.m3u8 | media
 app/libraries_console.go handler GET /{id}/live/sessions/{session}/relay/{segment} | media
@@ -298,6 +319,7 @@ app/specialist_server.go buildServerRole * /ether/ | mount
 app/updates.go updatesHandler GET /notes | read
 app/updates.go updatesHandler GET /{$} | read
 app/vault_admin.go registerVaultAdmin GET /vault | read
+app/vault_admin.go registerVaultAdmin GET /vault/fetches | read
 app/vault_admin.go registerVaultAdmin GET /vault/import/{id} | read
 app/vault_admin.go registerVaultAdmin GET /vault/releases | read
 app/vault_admin.go registerVaultAdmin pattern pattern | mount
@@ -307,8 +329,8 @@ availability/presentation.go Handler GET / | read
 availability/presentation.go Handler GET /summary | read
 availability/presentation.go Handler GET /title/{key} | read
 availability/presentation.go Handler GET /titles | read
-backup/handler.go Handler GET /restore | read
-backup/handler.go Handler GET /{$} | read
+backup/handler.go HandlerWithCheckProgress GET /restore | read
+backup/handler.go HandlerWithCheckProgress GET /{$} | read
 calendar/http.go Handler GET /{$} | read
 cardigann/handler.go Handler GET /catalog | derived
 cardigann/handler.go Handler GET /definitions | read
@@ -379,13 +401,20 @@ onair/pack.go StudioRoutes GET /looks/{id}/pack | read
 overlays/http.go Router GET /artwork/{key} | derived
 overlays/http.go Router GET /badge-sets | read
 overlays/http.go Router GET /cache | read
+overlays/http.go Router GET /canvas/{key} | read
 overlays/http.go Router GET /explain/{key} | read
+overlays/http.go Router GET /fonts | read
+overlays/http.go Router GET /poster-sources | read
+overlays/http.go Router GET /presets | read
 overlays/http.go Router GET /preview/{key} | read
+overlays/http.go Router GET /rating-sources | read
 overlays/http.go Router GET /sample | read
 overlays/http.go Router GET /settings | read
 overlays/http.go Router GET /variants/{key} | read
 plugins/http.go Handler GET / | read
 plugins/http.go Handler GET /catalogue | derived
+plugins/http.go Handler GET /catalogue/entries/{entry} | derived
+plugins/http.go Handler GET /marketplaces | derived
 plugins/http.go Handler GET /runtime-limits | read
 plugins/http.go Handler GET /{id} | read
 plugins/http.go Handler GET /{id}/addon-config | read

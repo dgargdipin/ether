@@ -21,7 +21,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ActionMenu } from "../../components/ActionMenu";
 import { Drawer } from "../../components/Drawer";
-import { SubtabNav } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import { ErrorPanel } from "../../components/feedback";
 import { t, tn } from "../../i18n";
 import { errorMessage } from "../../lib/api";
@@ -539,9 +539,9 @@ function RecordingLists({
       <div
         role="group"
         aria-label={t("Recordings")}
-        className="flex min-w-0 flex-wrap items-center gap-2 [&>div]:mb-0"
+        className="flex min-w-0 flex-wrap items-center gap-2"
       >
-        <SubtabNav
+        <PageSections
           ariaLabel={t("Recordings")}
           tabs={tabs}
           active={tab}
@@ -555,7 +555,6 @@ function RecordingLists({
               return next;
             });
           }}
-          className="flex-wrap"
         />
         {toolbarActions}
         {(visibleIds.length > 0 || selection) &&

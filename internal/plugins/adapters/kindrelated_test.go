@@ -10,7 +10,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
-func TestKindRelatedStoresItemsAndAsksOnce(t *testing.T) {
+func seedRelatedMusicHarness(t *testing.T) (*kindTestHarness, string) {
+	t.Helper()
 	ctx := context.Background()
 	h := newKindTestHarness(t, 250*time.Millisecond, nil)
 	const pluginID = "community.example.related-music"
@@ -41,6 +42,12 @@ func TestKindRelatedStoresItemsAndAsksOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return h, pluginID
+}
+
+func TestKindRelatedStoresItemsAndAsksOnce(t *testing.T) {
+	ctx := context.Background()
+	h, pluginID := seedRelatedMusicHarness(t)
 	calls := 0
 	h.rt.routes["/ether/v1/kinds/music/related"] = func(req plugins.Request) (plugins.Response, error) {
 		calls++
@@ -75,10 +82,34 @@ func TestKindRelatedStoresItemsAndAsksOnce(t *testing.T) {
 	if err != nil || len(next) != 2 || next[0].Title != "First" || next[1].Title != "Second" {
 		t.Fatalf("continuation (seed track excluded, order kept): %+v %v", next, err)
 	}
-	if _, _, err := h.catalog.Related(ctx, artist.Key, "similar", 10, 5*time.Second); err != nil || calls != 2 {
-		t.Fatalf("a remembered answer asks the plugin again: calls=%d err=%v", calls, err)
+	if label, similar, err = h.catalog.Related(ctx, artist.Key, "similar", 10, 5*time.Second); err != nil || calls != 2 || label != "Fans also like" || len(similar) != 2 {
+		t.Fatalf("a remembered answer asks the plugin again: calls=%d label=%q similar=%+v err=%v", calls, label, similar, err)
 	}
 	if _, _, err := h.catalog.Related(ctx, artist.Key, "radio", 10, time.Second); err == nil {
 		t.Fatal("undeclared purpose answered")
+	}
+
+	// A second KindCatalog instance allocates the same initial plugin rating keys
+	// in its own store and must not read or overwrite the first instance's memo.
+	other, _ := seedRelatedMusicHarness(t)
+	otherCalls := 0
+	other.rt.routes["/ether/v1/kinds/music/related"] = func(plugins.Request) (plugins.Response, error) {
+		otherCalls++
+		raw, _ := json.Marshal(map[string]any{
+			"label": "Similar artists",
+			"items": []any{map[string]any{"id": "ar-9", "level": "artist", "title": "Stranger"}},
+		})
+		return plugins.Response{Status: 200, Body: raw}, nil
+	}
+	otherArtist, _, _ := other.items.GetByRef(ctx, core.NewItemRef(pluginID, "music", "ar-1"))
+	if otherArtist.Key != artist.Key {
+		t.Fatalf("expected matching initial rating keys across instances: %v vs %v", otherArtist.Key, artist.Key)
+	}
+	otherLabel, otherSimilar, err := other.catalog.Related(ctx, otherArtist.Key, "similar", 10, 5*time.Second)
+	if err != nil || otherCalls != 1 || otherLabel != "Similar artists" || len(otherSimilar) != 1 || otherSimilar[0].Title != "Stranger" {
+		t.Fatalf("other instance similar: calls=%d label=%q items=%+v err=%v", otherCalls, otherLabel, otherSimilar, err)
+	}
+	if label, similar, err = h.catalog.Related(ctx, artist.Key, "similar", 10, 5*time.Second); err != nil || calls != 2 || label != "Fans also like" || len(similar) != 2 || similar[0].Title != "Neighbour" {
+		t.Fatalf("first instance memo disturbed: calls=%d label=%q items=%+v err=%v", calls, label, similar, err)
 	}
 }

@@ -12,17 +12,19 @@ import (
 
 // A staged health check (core.StagedHealth) splits the usual sample in two.
 // The first stage holds what Play cannot start without and what catches a
-// takedown: the opening articles, every BODY probe, the last article and a
-// stratified share of the spread (every stagedSpreadStride-th sample). The
-// background stage checks the rest of the very same sample, so a release
-// verifies exactly the articles an unstaged check would.
+// takedown: the baseline opening articles (healthHeadMinSlots), every BODY
+// probe, the last article and a stratified share of the spread (every
+// stagedSpreadStride-th sample). The background stage checks the rest of the
+// very same sample (including the remaining scaled head window, spread
+// samples, and multi-volume endpoints), so a release verifies exactly the
+// articles an unstaged check would.
 const (
-	stagedSpreadStride = 3
+	stagedSpreadStride = 6
 	// A quick re-check (trust expired after a full pass) checks every
 	// quickSpreadStride-th spread sample and one BODY probe before Play.
-	quickSpreadStride = 8
+	quickSpreadStride = 12
 	// stagedHealthTimeout bounds the background stage. It is longer than
-	// any pre-play bound: the background stage runs at prefetch priority.
+	// any pre-play bound: a stage nobody waits for runs at prefetch priority.
 	stagedHealthTimeout = 2 * time.Minute
 )
 
@@ -30,12 +32,8 @@ const (
 // Play and the stage checked in the background. Every probe lands in
 // exactly one of them, in its original order.
 func splitHealthProbes(plan []healthProbe, files []*postedFile, spreadLen int, quick bool) (first, rest []healthProbe) {
-	var total int
-	for _, pf := range files {
-		total += pf.numSlots()
-	}
 	head := map[slotRef]bool{}
-	for _, ref := range withHead(nil, files, scaledHeadSlots(total)) {
+	for _, ref := range withHead(nil, files, healthHeadMinSlots) {
 		head[ref] = true
 	}
 	var last slotRef
@@ -95,11 +93,18 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 	st.rel.refs++ // held until the background stage ends
 	e.wg.Add(1)
 	e.mu.Unlock()
-	st.staged.MarkStarted()
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), stagedHealthTimeout)
+	deadline := time.Now().Add(stagedHealthTimeout)
+	if st.staged.RequireBeforePlayback {
+		// Preserve the foreground health budget when opening and the rest of the
+		// sample run concurrently.
+		if foreground, ok := parent.Deadline(); ok && foreground.Before(deadline) {
+			deadline = foreground
+		}
+	}
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(parent), deadline)
+	st.staged.MarkStartedWithCancel(cancel)
 	stop := context.AfterFunc(e.ctx, cancel)
-	ctx = core.WithBackgroundBudget(ctx, nil)
 	ctx, evidence := core.WithReleaseEvidence(ctx)
 	go func() {
 		defer e.wg.Done()
@@ -107,7 +112,7 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 		defer stop()
 		defer cancel()
 		started := time.Now()
-		out := e.checkProbes(ctx, st.postedAt, st.rest, func(ref slotRef) bool { return e.repairHealthSample(ctx, st.rel, ref, st.fo) })
+		out := e.checkRest(ctx, st)
 		elapsed := time.Since(started)
 		var err error
 		switch {
@@ -124,7 +129,7 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 		trace.Stage2Samples = out.total
 		if debuggate.Enabled(ctx, e.log) {
 			e.log.Debug("release health completed", "release_ref", logredact.Fingerprint(st.releaseID), "healthy", err == nil, "outcome", logredact.ErrorKind(err),
-				"total", st.verdict, "parse", trace.Parse, "plan", trace.Plan,
+				"total", st.verdict, "parse", trace.Parse, "plan", trace.Plan, "par2", trace.Par2,
 				"sample", trace.STAT, "body", trace.Body, "samples", trace.Samples+out.total,
 				"bodyProbes", trace.BodyProbes+out.bodyProbes, "bodyOK", trace.BodyOK+out.bodyOK,
 				"stage1_ms", trace.Stage1.Milliseconds(), "stage1_samples", trace.Stage1Samples,
@@ -141,4 +146,46 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 		st.staged.Finish(core.StagedHealthResult{Err: err, Evidence: evidence})
 	}()
 	return true
+}
+
+// checkRest checks the rest of the sample. Work a viewer waits for never
+// queues behind background work: when playback needs the verdict it runs at
+// the viewer's priority from the start, and when a playback begins to wait
+// later, a second run at that priority joins the background one. The first
+// conclusive answer counts.
+func (e *Engine) checkRest(ctx context.Context, st stagedStart) sampleOutcome {
+	run := func(ctx context.Context) sampleOutcome {
+		return e.checkProbes(ctx, st.postedAt, st.rest, func(ref slotRef) bool { return e.repairHealthSample(ctx, st.rel, ref, st.fo) })
+	}
+	if st.staged.RequireBeforePlayback {
+		return run(ctx)
+	}
+	start := func(ctx context.Context) (<-chan sampleOutcome, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(ctx)
+		done := make(chan sampleOutcome, 1)
+		go func() { done <- run(ctx) }()
+		return done, cancel
+	}
+	background, stopBackground := start(core.WithBackgroundBudget(ctx, nil))
+	defer stopBackground()
+	select {
+	case out := <-background:
+		return out
+	case <-st.staged.Wanted():
+	}
+	viewer, stopViewer := start(ctx)
+	defer stopViewer()
+	select {
+	case out := <-viewer:
+		stopBackground()
+		<-background
+		return out
+	case out := <-background:
+		if out.err != nil {
+			return <-viewer
+		}
+		stopViewer()
+		<-viewer
+		return out
+	}
 }

@@ -30,18 +30,24 @@ type capabilityRetry struct {
 // Build bytes distinguish differently patched FFmpeg
 // binaries with the same version.
 func (c *decodeProbeCache) identifyBuild() {
+	c.identifyBuildFor(c.ctx)
+}
+
+func (c *decodeProbeCache) identifyBuildFor(ctx context.Context) {
 	if c.db == nil {
 		return
 	}
+	var identity string
 	if c.identity != nil {
-		c.deviceIdentity = c.identity(c.ctx)
-		if c.deviceIdentity == "" {
+		identity = c.identity(ctx)
+		if identity == "" {
 			return // Never persist against an unverified device identity.
 		}
 	}
 	if build := capabilityBinaryHash(c.ffmpeg); build != "" {
 		c.mu.Lock()
 		c.build = build
+		c.deviceIdentity = identity
 		c.mu.Unlock()
 	}
 }
@@ -60,15 +66,21 @@ func capabilityBinaryHash(path string) string {
 }
 
 // Version 4 retires all results written by the runtime-rejection logic.
+// Keep the measurement version independent of Ether releases and key formats.
 const decodeProbeVersion = 4
+const capabilityKeyFormat = "hardware"
 
 func (c *decodeProbeCache) storeKey(k decodeKey) string {
-	host, _ := os.Hostname()
-	key := []any{decodeProbeVersion, c.node, host, c.etherVersion, c.deviceIdentity,
-		k.operation, k.variant, k.accel, k.device, k.codec, k.profile, k.pixel, k.depth}
-	if k.accel == AccelVAAPI && k.codec == "av1" && !c.encoders["libaom-av1"] && c.encoders["libsvtav1"] {
-		key = append(key, "libsvtav1")
+	if k.codec == "av1" && !c.encoders["libaom-av1"] && c.encoders["libsvtav1"] {
+		return capabilityStoreKey(c.node, c.deviceIdentity, k, "libsvtav1")
 	}
+	return capabilityStoreKey(c.node, c.deviceIdentity, k)
+}
+
+func capabilityStoreKey(node, deviceIdentity string, k decodeKey, extra ...any) string {
+	key := []any{capabilityKeyFormat, decodeProbeVersion, node, deviceIdentity,
+		k.operation, k.variant, k.accel, k.device, k.codec, k.profile, k.pixel, k.depth}
+	key = append(key, extra...)
 	b, _ := json.Marshal(key)
 	return string(b)
 }

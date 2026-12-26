@@ -1,8 +1,11 @@
 package remotetranscode
 
 import (
+	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // RepresentationCompletion records one synchronous response read and body close.
@@ -19,6 +22,23 @@ type RepresentationCompletion struct {
 
 func (c RepresentationCompletion) Complete() bool {
 	return c.StatusCode == http.StatusOK && c.ContentLength > 0 && c.BodyPresent && c.EOF && c.Closed && !c.ReadError && !c.WriteError && !c.CloseError && !c.EncodedOrChunked && !c.Trailers && c.ReadBytes == c.ContentLength && c.WrittenBytes == c.ContentLength
+}
+
+func (c RepresentationCompletion) completeStartupSegment(h http.Header) bool {
+	if c.Complete() {
+		return true
+	}
+	if !c.BodyPresent || !c.EOF || !c.Closed || c.ReadError || c.WriteError || c.CloseError ||
+		c.ReadBytes <= 0 || c.ReadBytes != c.WrittenBytes {
+		return false
+	}
+	if c.StatusCode == http.StatusPartialContent && c.ContentLength == c.ReadBytes {
+		return h.Get("Content-Range") == fmt.Sprintf("bytes 0-%d/%d", c.ReadBytes-1, c.ReadBytes)
+	}
+	// The worker aborts a padded response if its complete segment was not
+	// written. The relay must receive clean EOF and write the same body.
+	return c.StatusCode == http.StatusOK && c.ContentLength == -1 &&
+		h.Get(core.EncoderPacedHeader) == "1" && h.Get("Accept-Ranges") == "none"
 }
 
 // ServeSegmentObserved has exactly the ordinary segment path and returns only

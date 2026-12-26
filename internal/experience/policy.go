@@ -16,10 +16,10 @@ type AccessPolicy = frontend.AccessPolicy
 type Visibility = frontend.Visibility
 
 var (
-	TitleAllowed       = frontend.TitleAllowed
-	SectionAllowed     = frontend.SectionAllowed
-	ViewerRestricted   = frontend.ViewerRestricted
-	MaySetViewerRating = frontend.MaySetViewerRating
+	TitleAllowedContext = frontend.TitleAllowedContext
+	SectionAllowed      = frontend.SectionAllowed
+	ViewerRestricted    = frontend.ViewerRestricted
+	MaySetViewerRating  = frontend.MaySetViewerRating
 )
 
 // LibrarySection maps a title or episode to the configured library of that kind.

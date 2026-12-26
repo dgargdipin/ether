@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const detailSourceTokenPrefix = "sd1_"
 
 const detailSourceTTL = time.Hour
 const detailSourceRetain = 7 * 24 * time.Hour
@@ -21,15 +24,49 @@ type detailSourceRecord struct {
 	release, revision string
 }
 
-// issueDetailSource stores only an authenticated scope and the source facts
-// needed to re-open the exact release on another node. Handles are not grants.
+type detailSourceClaims struct {
+	Item     core.RatingKey
+	Release  string
+	Revision string
+	Expires  int64
+}
+
+func (b *Broker) openDetailSourceToken(scope frontend.VersionScope, handle string) (detailSourceClaims, error) {
+	var claims detailSourceClaims
+	if scope.Protocol != "silo" ||
+		!openSourceToken(b.versionHandles(scope.Protocol).key, detailSourceTokenPrefix, scope, handle, &claims) ||
+		!claims.Item.Valid() || claims.Release == "" || claims.Revision == "" ||
+		claims.Expires <= b.deps.Now().UnixMilli() {
+		return detailSourceClaims{}, frontend.ErrSourceGone
+	}
+	return claims, nil
+}
+
+func normalizeDetailSource(handle string) string {
+	if strings.HasPrefix(handle, detailSourceTokenPrefix) {
+		return handle
+	}
+	return normalizeVersionUUID(handle)
+}
+
+// issueDetailSource binds the exact release and revision to the authenticated
+// scope. Silo carries those facts in the token. Other surfaces use legacy IDs.
 func (b *Broker) issueDetailSource(ctx context.Context, req frontend.PlanRequest, ps *core.PlaySession, etag string) (string, error) {
 	if b.deps.DB == nil || req.Viewer == nil || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" || len(ps.Resolution.Release.ID) > 512 || etag == "" {
 		return "", nil
 	}
+	if req.Protocol == "silo" && !frontend.LegacySourceOffers(ctx) {
+		scope := frontend.VersionScope{Viewer: req.Viewer, Device: req.Device, Protocol: req.Protocol}
+		return sealSourceToken(b.versionHandles(req.Protocol).key, detailSourceTokenPrefix, scope, detailSourceClaims{
+			Item: req.Item, Release: ps.Resolution.Release.ID, Revision: etag,
+			Expires: b.deps.Now().Add(detailSourceTTL).UnixMilli(),
+		})
+	}
 	if b.detailSourceWrites != nil {
 		return b.issueLocalDetailSource(ctx, req, ps.Resolution.Release.ID, etag)
 	}
+	// TODO(v0.4.2): Route clustered read-side source admissions through the
+	// shared writer while preserving the global lock and immediate lookup.
 	handle, err := randomUUID()
 	if err != nil {
 		return "", err
@@ -83,7 +120,7 @@ func (b *Broker) issueDetailSource(ctx context.Context, req frontend.PlanRequest
 
 func (b *Broker) resolveDetailSource(ctx context.Context, scope frontend.VersionScope, handle string) (detailSourceRecord, error) {
 	var out detailSourceRecord
-	if b.deps.DB == nil || scope.Viewer == nil || scope.Device.ID == "" || len(scope.Device.ID) > 512 || scope.Protocol == "" || normalizeVersionHandle(handle) == "" {
+	if b.deps.DB == nil || scope.Viewer == nil || scope.Device.ID == "" || len(scope.Device.ID) > 512 || scope.Protocol == "" || normalizeDetailSource(handle) == "" {
 		return out, core.ErrNotFound
 	}
 	viewer, err := b.viewer(ctx, scope.Viewer)
@@ -94,20 +131,29 @@ func (b *Broker) resolveDetailSource(ctx context.Context, scope frontend.Version
 	if err != nil {
 		return out, err
 	}
-	handle = normalizeVersionHandle(handle)
-	selector, ok := b.pendingDetailSource(handle, viewer.ID, scope.Protocol, scope.Device.ID)
-	if ok && selector.expires > b.deps.Now().UnixMilli() {
-		out = selector.detailSourceRecord
-	} else {
-		var item int64
-		err = b.deps.DB.QueryRowContext(ctx, `SELECT item_id,release_id,revision FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=? AND expires>?`, handle, viewer.ID, string(scope.Protocol), scope.Device.ID, b.deps.Now().UnixMilli()).Scan(&item, &out.release, &out.revision)
-		if errors.Is(err, sql.ErrNoRows) {
-			return detailSourceRecord{}, frontend.ErrSourceGone
-		}
+	if strings.HasPrefix(handle, detailSourceTokenPrefix) {
+		scope.Viewer = viewer
+		claims, err := b.openDetailSourceToken(scope, handle)
 		if err != nil {
-			return detailSourceRecord{}, err
+			return out, err
 		}
-		out.item = core.RatingKey(item)
+		out = detailSourceRecord{item: claims.Item, release: claims.Release, revision: claims.Revision}
+	} else {
+		handle = normalizeVersionUUID(handle)
+		selector, ok := b.pendingDetailSource(handle, viewer.ID, scope.Protocol, scope.Device.ID)
+		if ok && selector.expires > b.deps.Now().UnixMilli() {
+			out = selector.detailSourceRecord
+		} else {
+			var item int64
+			err = b.deps.DB.QueryRowContext(ctx, `SELECT item_id,release_id,revision FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=? AND expires>?`, handle, viewer.ID, string(scope.Protocol), scope.Device.ID, b.deps.Now().UnixMilli()).Scan(&item, &out.release, &out.revision)
+			if errors.Is(err, sql.ErrNoRows) {
+				return detailSourceRecord{}, frontend.ErrSourceGone
+			}
+			if err != nil {
+				return detailSourceRecord{}, err
+			}
+			out.item = core.RatingKey(item)
+		}
 	}
 	lookup := b.deps.MediaLookup
 	if lookup == nil {
@@ -132,7 +178,7 @@ func (b *Broker) ResolveDetailSource(ctx context.Context, scope frontend.Version
 // issued for the same authenticated viewer, device, and surface, returning its
 // item only when that viewer can still access it.
 func (b *Broker) ResolveStaleDetailParent(ctx context.Context, scope frontend.VersionScope, handle string) (core.RatingKey, error) {
-	if b.deps.DB == nil || scope.Viewer == nil || scope.Device.ID == "" || len(scope.Device.ID) > 512 || scope.Protocol == "" || normalizeVersionHandle(handle) == "" {
+	if b.deps.DB == nil || scope.Viewer == nil || scope.Device.ID == "" || len(scope.Device.ID) > 512 || scope.Protocol == "" || normalizeVersionUUID(handle) == "" {
 		return 0, core.ErrNotFound
 	}
 	viewer, err := b.viewer(ctx, scope.Viewer)
@@ -144,7 +190,7 @@ func (b *Broker) ResolveStaleDetailParent(ctx context.Context, scope frontend.Ve
 		return 0, err
 	}
 	var item int64
-	err = b.deps.DB.QueryRowContext(ctx, `SELECT item_id FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=?`, normalizeVersionHandle(handle), viewer.ID, string(scope.Protocol), scope.Device.ID).Scan(&item)
+	err = b.deps.DB.QueryRowContext(ctx, `SELECT item_id FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=?`, normalizeVersionUUID(handle), viewer.ID, string(scope.Protocol), scope.Device.ID).Scan(&item)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, core.ErrNotFound
 	}

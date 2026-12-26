@@ -86,3 +86,24 @@ func TestH264FastStart4KOutputProfile(t *testing.T) {
 		}
 	}
 }
+
+// FFmpeg rejects every -refs value, including 1, when an NVENC device lacks
+// multiple reference frame support. A Quadro P2000 passes
+// the startup probe and then fails each level-limited encode.
+func TestNVENCLevelLimitsReferencesWithoutRefsOption(t *testing.T) {
+	for _, fast := range []bool{false, true} {
+		for _, level := range []int{41, 51} {
+			s := runSpec{FastStart: fast, Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", BitrateKbps: 8000, H264Level: level, H264FrameRate: 24}}
+			args := planEncodeArgs(s, picturePlan{w: 1920, h: 1080}, "h264_nvenc", "h264", false)
+			mustContain(t, args, "-bf 0", "-dpb_size 1")
+			mustNotContain(t, args, "-refs", "-b_ref_mode")
+		}
+	}
+	// A B-frame plan with the one-picture buffer must not reference B-frames.
+	if n := nvencBFrames([]string{"-bf", "3", "-dpb_size", "1"}); n != 3 {
+		t.Fatalf("planned B-frames = %d", n)
+	}
+	// Plans without a negotiated level keep the encoder's own buffer size.
+	s := runSpec{Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", BitrateKbps: 8000}}
+	mustNotContain(t, planEncodeArgs(s, picturePlan{w: 1920, h: 1080}, "h264_nvenc", "h264", false), "-dpb_size", "-refs")
+}

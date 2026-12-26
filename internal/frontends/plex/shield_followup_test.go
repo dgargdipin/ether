@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,11 +212,21 @@ type shieldLocalIndexer struct {
 	release  core.Release
 	searches atomic.Int32
 	fetches  atomic.Int32
+	// gate, when set, parks every Search until it is closed; entered is
+	// closed by the first Search that reaches it. The test owns both, so it
+	// can tell a background search from one the request is waiting on.
+	gate      chan struct{}
+	entered   chan struct{}
+	enterOnce sync.Once
 }
 
 func (*shieldLocalIndexer) Name() string { return "offline-shield-local" }
 func (i *shieldLocalIndexer) Search(context.Context, core.SearchRequest) ([]core.Release, error) {
 	i.searches.Add(1)
+	if i.gate != nil {
+		i.enterOnce.Do(func() { close(i.entered) })
+		<-i.gate
+	}
 	return []core.Release{i.release}, nil
 }
 func (i *shieldLocalIndexer) FetchNZB(_ context.Context, r core.Release) ([]byte, error) {
@@ -233,6 +244,10 @@ func (e *shieldLocalEngine) Open(_ context.Context, id string, _ []byte) (core.M
 	return &playedSource{id: id, size: e.size}, nil
 }
 func (*shieldLocalEngine) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
+
+// warmUpUntilDone is a WaitWarmProbe budget that never decides a test: the
+// wait ends when the warm-up finishes (or the test's own timeout fires).
+const warmUpUntilDone = 24 * time.Hour
 
 func TestAndroidColdLocalDetailSchedulesBackgroundPrewarm(t *testing.T) {
 	run := func(t *testing.T, disableSpeculation bool) {
@@ -253,7 +268,11 @@ func TestAndroidColdLocalDetailSchedulesBackgroundPrewarm(t *testing.T) {
 				Name: relName, Size: relSize, PubDate: fixedNow.Add(-24 * time.Hour),
 				NZBURL: "offline", Info: releaseparse.Parse(relName),
 			},
+			gate:    make(chan struct{}),
+			entered: make(chan struct{}),
 		}
+		var releaseOnce sync.Once
+		releaseSearch := func() { releaseOnce.Do(func() { close(idx.gate) }) }
 		engine := &shieldLocalEngine{size: relSize}
 
 		f := newFixture(func(d *testServerDeps) {
@@ -302,6 +321,9 @@ func TestAndroidColdLocalDetailSchedulesBackgroundPrewarm(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer mgr.Close()
+		// Deferred after the closers so it runs first: a search still parked
+		// on the gate (after a failed assertion) can finish before shutdown.
+		defer releaseSearch()
 
 		f.srv.setPlayback(mgr)
 		f.srv.setVariants(rs)
@@ -314,14 +336,17 @@ func TestAndroidColdLocalDetailSchedulesBackgroundPrewarm(t *testing.T) {
 		}
 		path := "/library/metadata/" + fightClub.Key.String()
 
-		start := time.Now()
+		// Every source search is parked on idx.gate. A detail request that
+		// searched, fetched, opened or probed inline, or waited for the warm-up
+		// to finish, could not return here; it can only complete because the
+		// warm-up runs in the background.
 		first := f.request(t, "GET", path, headers)
-		elapsed := time.Since(start)
 		if first.Code != 200 {
 			t.Fatalf("cold detail: %d %s", first.Code, first.Body.String())
 		}
-		if elapsed >= time.Second {
-			t.Fatalf("cold local detail blocked for %s", elapsed)
+		if idx.fetches.Load() != 0 || engine.opens.Load() != 0 {
+			t.Fatalf("cold local detail did source work before its warm-up was released: fetches=%d opens=%d",
+				idx.fetches.Load(), engine.opens.Load())
 		}
 
 		if disableSpeculation {
@@ -332,6 +357,10 @@ func TestAndroidColdLocalDetailSchedulesBackgroundPrewarm(t *testing.T) {
 			return
 		}
 
+		// The scheduled warm-up reaches the source search, then is released.
+		<-idx.entered
+		releaseSearch()
+
 		caps := (&Request{
 			User:     &ownerUser,
 			ClientID: headers["X-Plex-Client-Identifier"],
@@ -339,7 +368,10 @@ func TestAndroidColdLocalDetailSchedulesBackgroundPrewarm(t *testing.T) {
 			Platform: headers["X-Plex-Platform"],
 			Device:   headers["X-Plex-Device"],
 		}).ClientCaps(cfg.Transcode.RemoteMaxBitrateKbps)
-		info, ok := mgr.WaitWarmProbe(t.Context(), &ownerUser, caps, fightClub.Key, 2*time.Second)
+		// Wait for the warm-up itself, not for a wall-clock budget: the
+		// budget only has to outlast the test, so a slow -race run cannot
+		// turn into a failure here.
+		info, ok := mgr.WaitWarmProbe(t.Context(), &ownerUser, caps, fightClub.Key, warmUpUntilDone)
 		if !ok || info.Estimated || len(info.Streams) < 4 {
 			t.Fatalf("background Prewarm did not publish real tracks: ok=%v info=%+v", ok, info)
 		}

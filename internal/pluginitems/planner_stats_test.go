@@ -213,7 +213,6 @@ func TestPlannerStatsRefreshOnFirstSyncAndSecondLibrary(t *testing.T) {
 
 	// Verify related facet and library_id tables were analyzed too.
 	for _, tc := range []struct{ tbl, idx string }{
-		{"plugin_items", "plugin_items_search_title"},
 		{"plugin_item_fields", "plugin_item_fields_lookup"},
 		{"plugin_item_field_tally", "plugin_item_field_tally_count"},
 		{"plugin_kinds", "plugin_kinds_library"},

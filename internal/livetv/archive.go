@@ -22,9 +22,6 @@ func (a ChannelArchive) URL(ch Channel, start time.Time, dur time.Duration) (str
 }
 
 func (a ChannelArchive) urlAt(ch Channel, start time.Time, dur time.Duration, now time.Time) (string, error) {
-	if a.Days < 1 || a.Days > 30 || dur <= 0 || config.IsSealed(a.Source) {
-		return "", errArchiveURL
-	}
 	live := ch.StreamURL
 	playlist := stableID(ch.ID, "playlist")
 	for _, input := range ch.StreamSources {
@@ -34,6 +31,13 @@ func (a ChannelArchive) urlAt(ch Channel, start time.Time, dur time.Duration, no
 		}
 	}
 
+	return a.urlForStream(live, ch.archiveTimezone, start, dur, now)
+}
+
+func (a ChannelArchive) urlForStream(live, timezone string, start time.Time, dur time.Duration, now time.Time) (string, error) {
+	if a.Days < 1 || a.Days > 30 || dur <= 0 || config.IsSealed(a.Source) {
+		return "", errArchiveURL
+	}
 	var raw string
 	switch a.Mode {
 	case "xtream", "xc":
@@ -46,7 +50,7 @@ func (a ChannelArchive) urlAt(ch Channel, start time.Time, dur time.Duration, no
 			return "", errArchiveURL
 		}
 		minutes := 1 + (dur-1)/time.Minute
-		stamp := start.In(zoneOf(ch.archiveTimezone)).Format("2006-01-02:15-04")
+		stamp := start.In(zoneOf(timezone)).Format("2006-01-02:15-04")
 		raw = base + "/timeshift/" + user + "/" + pass + "/" + strconv.FormatInt(int64(minutes), 10) + "/" + stamp + "/" + id + ".ts"
 	case "default":
 		raw = archiveTemplate(a.Source, start, dur, now)
@@ -199,18 +203,34 @@ func (s *Service) ArchiveURL(ctx context.Context, ch Channel, start time.Time, d
 	return a.urlAt(ch, start, dur, s.o.Now())
 }
 
-// ArchiveDays returns the public archive window in days.
+// ArchiveDays returns the longest enabled input's archive window.
 func (ch Channel) ArchiveDays() int {
-	if ch.Archive == nil {
+	if ch.publicArchiveWindow || len(ch.StreamSources) == 0 {
+		if ch.Archive != nil {
+			return ch.Archive.Days
+		}
 		return 0
 	}
-	return ch.Archive.Days
+	days := 0
+	for _, input := range ch.StreamSources {
+		if input.Enabled {
+			if archive := ch.archiveForInput(input); archive != nil {
+				days = max(days, archive.Days)
+			}
+		}
+	}
+	return days
 }
 
 func (ch *Channel) redactArchiveSource() {
-	if ch.Archive != nil && ch.Archive.Source != "" {
-		a := *ch.Archive
-		a.Source = ""
-		ch.Archive = &a
+	days := ch.ArchiveDays()
+	mode := ""
+	if ch.Archive != nil {
+		mode = ch.Archive.Mode
 	}
+	ch.Archive = nil
+	if days > 0 {
+		ch.Archive = &ChannelArchive{Days: days, Mode: mode}
+	}
+	ch.publicArchiveWindow = true
 }

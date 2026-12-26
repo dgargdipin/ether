@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -11,6 +12,87 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+func TestOpenPreparedPlexSidecarWithTokenOnly(t *testing.T) {
+	ctx := t.Context()
+	item := core.MovieKey(77)
+	viewer := &core.Viewer{ID: 5}
+	const wire = core.PreparedSubtitleURLPrefix + "dutch"
+	play := &core.PlaySession{ID: "current", UserID: viewer.ID, ClientID: "fire-tv", Key: item, ViewerState: "buffering"}
+	pb := &fakePlayback{sessions: map[string]*core.PlaySession{
+		play.ID:      play,
+		"other-copy": {ID: "other-copy", UserID: viewer.ID, ClientID: "another-tv", Key: item},
+		"prepared":   {ID: "prepared", UserID: viewer.ID, ClientID: "prepared-tv", Key: item, PreparedOnly: true},
+	}}
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := NewEventBus(nil, active)
+	defer events.Close()
+	matches := func(ps *core.PlaySession, id string) bool {
+		return id == wire && ps.ID != "other-copy"
+	}
+	b, err := NewBroker(BrokerDeps{
+		SurfacePolicy: testSessionPolicy, Playback: pb, Transcoder: fakeBrokerTranscoder{},
+		Progress: &fakeProgress{}, ActiveViewer: active, Events: events,
+		Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key}, nil
+		},
+		CanPlay:                 func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit:            func(*core.Viewer) int { return 0 },
+		OnTimeline:              func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		MatchesPreparedSubtitle: matches,
+		OpenPreparedSubtitle: func(_ context.Context, ps *core.PlaySession, id, format string) (io.ReadCloser, string, error) {
+			if !matches(ps, id) {
+				return nil, "", core.ErrNotFound
+			}
+			return io.NopCloser(strings.NewReader("Nederlandse tekst")), format, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Protocol: "plex"}
+	first, err := b.BindStream(ctx, access, StreamBinding{Key: item, PartID: 8, Info: core.StreamInfo{
+		Type: "subtitle", Codec: "srt", Language: "nl", External: true, ExternalURL: wire + ".queue",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := b.BindStream(ctx, access, StreamBinding{Key: item, PartID: 9, Info: core.StreamInfo{
+		Type: "subtitle", Codec: "srt", Language: "nl", External: true, ExternalURL: wire + ".decision",
+	}})
+	if err != nil || first != decision {
+		t.Fatalf("stream ID changed from %d to %d: %v", first, decision, err)
+	}
+	reader, _, err := b.OpenSidecar(ctx, access, auth.Acceptance{}, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(reader)
+	reader.Close()
+	if err != nil || string(body) != "Nederlandse tekst" {
+		t.Fatalf("token-only sidecar = %q, %v", body, err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		access frontend.SessionAccess
+	}{
+		{"wrong device", frontend.SessionAccess{Viewer: viewer, Protocol: "plex", Device: core.Device{ID: "another-tv"}}},
+		{"wrong viewer", frontend.SessionAccess{Viewer: &core.Viewer{ID: viewer.ID + 1}, Protocol: "plex"}},
+		{"ambiguous source", access},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "ambiguous source" {
+				pb.mu.Lock()
+				pb.sessions["second-match"] = &core.PlaySession{ID: "second-match", UserID: viewer.ID, ClientID: "other", Key: item}
+				pb.mu.Unlock()
+			}
+			if _, _, err := b.OpenSidecar(ctx, tc.access, auth.Acceptance{}, first); !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("sidecar read returned %v, want not found", err)
+			}
+		})
+	}
+}
 
 func TestOpenSidecarResolvesActivePlaybackSourceForSharedWireID(t *testing.T) {
 	ctx := context.Background()

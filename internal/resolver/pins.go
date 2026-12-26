@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -42,14 +44,15 @@ const (
 
 // Pin is an owner's release pin for a title.
 type Pin struct {
-	TitleKey      core.RatingKey `json:"titleKey,string"`
-	TitleName     string         `json:"titleName"`
-	Release       core.Release   `json:"release"`
-	Note          string         `json:"note,omitempty"`
-	PinnedAt      time.Time      `json:"pinnedAt"`
-	LastStatus    PinStatus      `json:"lastStatus,omitempty"`
-	LastReason    string         `json:"lastReason,omitempty"`
-	LastCheckedAt time.Time      `json:"lastCheckedAt"`
+	Origin        *core.ReleaseOrigin `json:"origin,omitempty"`
+	TitleKey      core.RatingKey      `json:"titleKey,string"`
+	TitleName     string              `json:"titleName"`
+	Release       core.Release        `json:"release"`
+	Note          string              `json:"note,omitempty"`
+	PinnedAt      time.Time           `json:"pinnedAt"`
+	LastStatus    PinStatus           `json:"lastStatus,omitempty"`
+	LastReason    string              `json:"lastReason,omitempty"`
+	LastCheckedAt time.Time           `json:"lastCheckedAt"`
 	// Fallback makes the pin a preference: normal ranking takes over when the
 	// release cannot be used. False (strict) for every older pin.
 	Fallback         bool `json:"fallback"`
@@ -174,11 +177,12 @@ func (s *Service) learnPinnedReleaseFile(ctx context.Context, key core.RatingKey
 	}
 	if changed {
 		s.con.pins[key] = pin
+		s.con.pinWrites++
 	}
 	s.con.mu.Unlock()
 	if changed && s.db != nil && ctx.Value(speculativeHealthKey{}) == nil {
 		s.persistWrite(ctx, func(ctx context.Context) error {
-			raw, err := json.Marshal(pin.Release)
+			raw, err := marshalPinRelease(pin.Release)
 			if err != nil {
 				return err
 			}
@@ -210,6 +214,9 @@ func (s *Service) PinWithFallback(ctx context.Context, key core.RatingKey, title
 	if rel.ID == "" {
 		return Pin{}, fmt.Errorf("resolver: empty release id")
 	}
+	if s.ExecutableRelease(rel) {
+		return Pin{}, core.ErrNotMediaFile
+	}
 	s.con.pinActions.Lock()
 	defer s.con.pinActions.Unlock()
 	block, err := s.unblock(ctx, rel.ID, s.releaseContentKeys(rel), key)
@@ -228,7 +235,7 @@ func (s *Service) PinWithFallback(ctx context.Context, key core.RatingKey, title
 	note = strings.TrimSpace(note)
 	p := Pin{TitleKey: key, TitleName: titleName, Release: rel, Note: note, PinnedAt: s.now(), Fallback: fallback, BlocklistRemoved: block.Source == BlockOwner}
 	if s.db != nil {
-		raw, err := json.Marshal(rel)
+		raw, err := marshalPinRelease(rel)
 		if err != nil {
 			return Pin{}, err
 		}
@@ -244,45 +251,65 @@ func (s *Service) PinWithFallback(ctx context.Context, key core.RatingKey, title
 		}
 	}
 	s.con.mu.Lock()
-	_, had := s.con.pins[key]
+	prev, had := s.con.pins[key]
 	stored := p
 	stored.BlocklistRemoved = false
 	s.con.setPinLocked(stored)
+	s.con.pinWrites++
+	upkeep := s.con.upkeepChangedLocked(UpkeepHash(prev), UpkeepHash(stored))
 	s.con.mu.Unlock()
 	if !had {
 		s.invalidatePinVisibility()
 	}
 	s.InvalidateDetailVariants()
 	s.notifyPin(key)
+	if upkeep {
+		s.notePinsChanged()
+	}
 	s.emitPinCreated(p, "owner")
 	return p, nil
 }
 
-// Unpin removes a title's pin; it reports whether there was one.
+// Unpin removes a title's pin; it reports whether there was one. The
+// cached pin goes only once the stored one is deleted, as PinWithFallback
+// changes it only once the new one is stored: a failed delete keeps it, and
+// a retry still sees what it removes.
 func (s *Service) Unpin(ctx context.Context, key core.RatingKey) (bool, error) {
+	var n int64
+	if s.db != nil {
+		res, err := s.db.ExecContext(ctx, `DELETE FROM resolver_pins WHERE rating_key=?`, int64(key))
+		if err != nil {
+			s.con.mu.Lock()
+			_, had := s.con.pins[key]
+			s.con.mu.Unlock()
+			return had, err
+		}
+		n, _ = res.RowsAffected()
+	}
 	s.con.mu.Lock()
 	prev, had := s.con.pins[key]
 	s.con.deletePinLocked(key)
+	s.con.pinWrites++
+	upkeep := s.con.upkeepChangedLocked(UpkeepHash(prev), "")
 	s.con.mu.Unlock()
-	if had {
-		s.InvalidateDetailVariants()
-	}
 	if s.db == nil {
 		if had {
+			s.InvalidateDetailVariants()
+			if upkeep {
+				s.notePinsChanged()
+			}
 			s.invalidatePinVisibility()
 			s.emitPinRemoved(key, prev, true, "owner")
 		}
 		return had, nil
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM resolver_pins WHERE rating_key=?`, int64(key))
-	if err != nil {
-		return had, err
-	}
 	s.InvalidateDetailVariants()
 	s.notifyPin(key)
-	n, _ := res.RowsAffected()
 	removed := had || n > 0
 	if removed {
+		if upkeep {
+			s.notePinsChanged()
+		}
 		s.invalidatePinVisibility()
 		s.emitPinRemoved(key, prev, had, "owner")
 	}
@@ -315,6 +342,15 @@ func (s *Service) PinFor(key core.RatingKey) (Pin, bool) {
 }
 
 // pinColumns are the resolver_pins columns scanPin reads.
+type storedPinRelease struct {
+	*core.Release
+	Origin *core.ReleaseOrigin `json:"origin,omitempty"`
+}
+
+func marshalPinRelease(rel core.Release) ([]byte, error) {
+	return json.Marshal(storedPinRelease{Release: &rel, Origin: rel.Origin})
+}
+
 const pinColumns = `rating_key, release_json, title_name, note, pinned_at, last_status, last_reason, last_checked_at, fallback`
 
 // scanPin reads one resolver_pins row (pinColumns).
@@ -327,9 +363,11 @@ func scanPin(row interface{ Scan(...any) error }) (Pin, error) {
 	}
 	p.TitleKey = core.RatingKey(key)
 	p.Fallback = fallback != 0
-	if err := json.Unmarshal([]byte(raw), &p.Release); err != nil || p.Release.ID == "" {
+	stored := storedPinRelease{Release: &p.Release}
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil || p.Release.ID == "" {
 		return p, fmt.Errorf("resolver pin %d unreadable: %v", key, err)
 	}
+	p.Release.Origin = stored.Origin
 	p.PinnedAt = time.Unix(pinnedAt, 0)
 	p.LastStatus = PinStatus(status)
 	if checkedAt > 0 {
@@ -346,12 +384,34 @@ func (s *Service) ReloadStoredChoices(ctx context.Context) {
 	s.loadViewerChoices(ctx)
 }
 
-// loadPins replaces the in-memory pins with the stored ones.
+// loadPins replaces the in-memory pins with the stored ones. A read that
+// fails, or that began before a pin write on this node, keeps the cached
+// pins and joins the pin recovery.
 func (s *Service) loadPins(ctx context.Context) {
+	if err := s.loadPinsOnce(ctx); err != nil {
+		if !errors.Is(err, errPinReadStale) {
+			s.log.Warn("resolver pins unavailable", "err", err)
+		}
+		s.recoverPins(0, true)
+	}
+}
+
+// errPinReadStale is a pin read that began before a write on this node: it
+// may predate that write, so it is discarded and read again.
+var errPinReadStale = errors.New("resolver: pins changed during the read")
+
+// pinWritesNow returns the count of this node's pin writes so far.
+func (s *Service) pinWritesNow() uint64 {
+	s.con.mu.Lock()
+	defer s.con.mu.Unlock()
+	return s.con.pinWrites
+}
+
+func (s *Service) loadPinsOnce(ctx context.Context) error {
+	writes := s.pinWritesNow()
 	rows, err := s.db.QueryContext(ctx, `SELECT `+pinColumns+` FROM resolver_pins`)
 	if err != nil {
-		s.log.Warn("resolver pins unavailable", "err", err)
-		return
+		return err
 	}
 	defer rows.Close()
 	pins := map[core.RatingKey]Pin{}
@@ -365,13 +425,66 @@ func (s *Service) loadPins(ctx context.Context) {
 		pins[p.TitleKey] = p
 		byRelease[p.Release.ID] = append(byRelease[p.Release.ID], p.TitleKey)
 	}
-	if rows.Err() != nil {
-		return
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if s.afterPinRead != nil {
+		s.afterPinRead()
 	}
 	s.con.mu.Lock()
+	if s.con.pinWrites != writes {
+		s.con.mu.Unlock()
+		return errPinReadStale
+	}
+	// Browse visibility depends on which titles have pins, not the pin's
+	// release or last check result. A full cluster reload can follow a burst
+	// of verification hints even when no pin was added or removed.
+	changed := !maps.EqualFunc(s.con.pins, pins, func(Pin, Pin) bool { return true })
+	upkeep := !maps.Equal(upkeepHashes(s.con.pins), upkeepHashes(pins))
 	s.con.pins, s.con.pinsByRelease = pins, byRelease
 	s.con.mu.Unlock()
-	s.invalidatePinVisibility()
+	if changed {
+		s.invalidatePinVisibility()
+	}
+	if upkeep {
+		s.notePinsChanged()
+	}
+	return nil
+}
+
+// upkeepHashes is the set of torrents pin upkeep checks for pins.
+func upkeepHashes(pins map[core.RatingKey]Pin) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range pins {
+		if h := UpkeepHash(p); h != "" {
+			out[h] = true
+		}
+	}
+	return out
+}
+
+// upkeepChangedLocked reports whether replacing one pin, whose upkeep hash
+// was before and is now after, changed the set of torrents upkeep checks.
+// c.mu must be held, after the change.
+func (c *consoleState) upkeepChangedLocked(before, after string) bool {
+	if before == after {
+		return false
+	}
+	n := map[string]int{}
+	for _, p := range c.pins {
+		if h := UpkeepHash(p); h != "" && (h == before || h == after) {
+			n[h]++
+		}
+	}
+	return before != "" && n[before] == 0 || after != "" && n[after] == 1
+}
+
+// notePinsChanged tells the preferred pin upkeep that the torrents it
+// checks have changed. A pin's status note does not call it.
+func (s *Service) notePinsChanged() {
+	if s.pinsChanged != nil {
+		s.pinsChanged()
+	}
 }
 
 func (s *Service) invalidatePinVisibility() {
@@ -380,26 +493,162 @@ func (s *Service) invalidatePinVisibility() {
 	}
 }
 
-// reloadPin re-reads one title's pin after another node changed it.
+// reloadPin re-reads one title's pin after another node changed it. A read
+// that fails, or that began before a pin write on this node, keeps the
+// cached pin and joins the pin recovery.
 func (s *Service) reloadPin(ctx context.Context, key core.RatingKey) {
 	if s.db == nil || key == 0 {
 		return
 	}
+	if err := s.reloadPinOnce(ctx, key); err != nil {
+		if !errors.Is(err, errPinReadStale) {
+			s.log.Warn("resolver pin unavailable", "err", err)
+		}
+		s.recoverPins(key, false)
+	}
+}
+
+func (s *Service) reloadPinOnce(ctx context.Context, key core.RatingKey) error {
+	writes := s.pinWritesNow()
 	p, err := scanPin(s.db.QueryRowContext(ctx, `SELECT `+pinColumns+` FROM resolver_pins WHERE rating_key=?`, int64(key)))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if s.afterPinRead != nil {
+		s.afterPinRead()
+	}
 	s.con.mu.Lock()
-	_, had := s.con.pins[key]
-	switch {
-	case err == nil:
+	if s.con.pinWrites != writes {
+		s.con.mu.Unlock()
+		return errPinReadStale
+	}
+	before, had := s.con.pins[key]
+	if err == nil {
 		s.con.setPinLocked(p)
-	case errors.Is(err, sql.ErrNoRows):
+	} else {
 		s.con.deletePinLocked(key) // unpinned on another node
 	}
-	_, has := s.con.pins[key]
+	after, has := s.con.pins[key]
+	upkeep := s.con.upkeepChangedLocked(UpkeepHash(before), UpkeepHash(after))
 	s.con.mu.Unlock()
 	if had != has {
 		s.invalidatePinVisibility()
 	}
 	s.InvalidateDetailVariants()
+	if upkeep {
+		s.notePinsChanged()
+	}
+	return nil
+}
+
+// pinReloadRetries bounds the reads of one pin recovery.
+const pinReloadRetries = 5
+
+// pinRecovery is the set of pin reads that failed and wait for a retry:
+// some titles, or all pins. One recovery at a time serves them all.
+type pinRecovery struct {
+	mu      sync.Mutex
+	keys    map[core.RatingKey]bool
+	all     bool
+	running bool
+}
+
+// recoverPins adds a failed read, of one title or of all pins (all), to
+// the pin recovery and starts it unless it is already running: a failed
+// read joins the one in flight instead of starting another. The recovery
+// reads again after 1, 2, 4, 8 and 16 seconds, each time what is still
+// waiting, on the service's own context; then it gives up and logs, and the
+// next change to a pin or the next full reload reads it again. Close stops
+// it.
+func (s *Service) recoverPins(key core.RatingKey, all bool) {
+	r := &s.pinRecovery
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if all {
+		r.all = true
+	} else {
+		if r.keys == nil {
+			r.keys = map[core.RatingKey]bool{}
+		}
+		r.keys[key] = true
+	}
+	if r.running {
+		return
+	}
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgClosed {
+		r.keys, r.all = nil, false
+		return
+	}
+	r.running = true
+	s.bgWG.Add(1)
+	go s.runPinRecovery()
+}
+
+func (s *Service) runPinRecovery() {
+	defer s.bgWG.Done()
+	r := &s.pinRecovery
+	for try := 0; ; try++ {
+		t := time.NewTimer(time.Second << try)
+		select {
+		case <-s.bgCtx.Done():
+			t.Stop()
+			r.mu.Lock()
+			r.keys, r.all, r.running = nil, false, false
+			r.mu.Unlock()
+			return
+		case <-t.C:
+		}
+		r.mu.Lock()
+		keys, all := r.keys, r.all
+		r.keys, r.all = nil, false
+		r.mu.Unlock()
+		if s.onPinRecovery != nil {
+			s.onPinRecovery(slices.Sorted(maps.Keys(keys)), all)
+		}
+		var failed []core.RatingKey
+		failedAll := false
+		var err error
+		if all {
+			// A full read also covers every single title.
+			if err = s.loadPinsOnce(s.bgCtx); err != nil {
+				failedAll = true
+			}
+		} else {
+			for key := range keys {
+				if e := s.reloadPinOnce(s.bgCtx, key); e != nil {
+					err = e
+					failed = append(failed, key)
+				}
+			}
+		}
+		r.mu.Lock()
+		if failedAll {
+			r.all = true
+		}
+		for _, key := range failed {
+			if r.keys == nil {
+				r.keys = map[core.RatingKey]bool{}
+			}
+			r.keys[key] = true
+		}
+		if len(r.keys) == 0 && !r.all {
+			r.running = false
+			r.mu.Unlock()
+			return
+		}
+		if try+1 >= pinReloadRetries {
+			titles, all := len(r.keys), r.all
+			r.keys, r.all, r.running = nil, false, false
+			r.mu.Unlock()
+			// The last error, or none when only reads asked for during the
+			// last round are dropped.
+			s.log.Warn("resolver pin reload given up", "titles", titles, "all", all, "err", err)
+			return
+		}
+		r.mu.Unlock()
+	}
 }
 
 // setPinLocked makes p its title's pin, replacing any earlier one in both
@@ -479,6 +728,7 @@ func (s *Service) notePinStatus(ctx context.Context, key core.RatingKey, release
 	if matched {
 		p.LastStatus, p.LastReason, p.LastCheckedAt = status, reason, now
 		s.con.pins[key] = p
+		s.con.pinWrites++
 	}
 	s.con.mu.Unlock()
 	if matched {
@@ -594,14 +844,15 @@ func (s *Service) localFilesFor(ctx context.Context, req core.SearchRequest) []c
 }
 
 func pinCandidateTrace(rel core.Release) CandidateTrace {
-	return CandidateTrace{IndexerID: rel.IndexerID, ReleaseID: rel.ID, Name: rel.Name,
-		Indexer: rel.Indexer, Size: rel.Size, Height: rel.Info.Height, Pinned: true}
+	return CandidateTrace{origin: rel.Origin, IndexerID: rel.IndexerID, ReleaseID: rel.ID, Name: rel.Name,
+		Indexer: rel.Indexer, Size: rel.Size, Height: rel.Info.Height, Pinned: true, src: sourceOf(rel)}
 }
 
 func pinPlaybackTarget(rel core.Release, req core.SearchRequest) core.Release {
 	// Use episode numbers to select a file in a pack. An explicit file
 	// keeps its original selection. Single releases need no title match.
-	if (rel.Info.FullSeason || rel.UsenetEpisodePack()) && rel.Target == nil {
+	_, dated := releaseparse.ReleaseBroadcastDate(rel, req)
+	if dated || ((rel.Info.FullSeason || rel.UsenetEpisodePack()) && rel.Target == nil) {
 		id := rel.ID
 		rel = withTarget(rel, req)
 		rel.ID = id
@@ -639,7 +890,12 @@ func autoVersion(prefer string) bool {
 
 // rememberedChoiceRejectReason checks a viewer's saved version before ranking.
 func (s *Service) rememberedChoiceRejectReason(rel core.Release, sreq core.SearchRequest, exclude map[string]bool) string {
+	if _, reason := releaseparse.BroadcastMatch(rel, sreq); reason != "" {
+		return reason
+	}
 	switch {
+	case s.ExecutableRelease(rel):
+		return core.ReasonNotMediaFile
 	case rel.Password && rel.Protocol == core.ProtocolTorrent:
 		return "passworded"
 	case exclude[rel.ID]:
@@ -740,7 +996,7 @@ func rekeyPins(ctx context.Context, tx *sql.Tx, r core.TitleKeyRange, name strin
 	keys := make([]core.RatingKey, 0, len(pins)*2)
 	for _, p := range pins {
 		dest := p.TitleKey + core.RatingKey(r.Delta)
-		data, err := json.Marshal(p.Release)
+		data, err := marshalPinRelease(p.Release)
 		if err != nil {
 			return nil, err
 		}

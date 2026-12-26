@@ -49,10 +49,9 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 			rec.RecordProvenance(core.CacheProvenance{ReleaseID: releaseID, File: healthFile, Size: healthSize, Origin: "Usenet", Cause: core.CacheCauseQualityCheck})
 		}()
 	}
+	var repairDeadline time.Time
 	if e.repairOptions().Enabled {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
+		repairDeadline = time.Now().Add(15 * time.Second)
 	}
 	ctx = context.WithValue(ctx, healthWorkKey{}, true)
 	fo := fetchOpts{cacheID: releaseID}
@@ -61,8 +60,18 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 	checkStarted := time.Now()
 	var planVerdict func(bool, time.Duration)
 	defer func() {
-		if planVerdict != nil {
-			planVerdict(healthy && err == nil, time.Since(checkStarted))
+		if planVerdict == nil {
+			return
+		}
+		if healthy && err == nil {
+			planVerdict(true, time.Since(checkStarted))
+			return
+		}
+		// Preserve early-warmed open/probe across a health-check timeout so a
+		// lastResort promotion can reuse it instead of re-opening from scratch;
+		// selectInitialSource's defer closes any unused warm handle on return.
+		if !errors.Is(err, context.DeadlineExceeded) {
+			planVerdict(false, time.Since(checkStarted))
 		}
 	}()
 	defer func() {
@@ -82,9 +91,10 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		e.healthMu.Lock()
 		e.healthTrace = trace
 		e.healthMu.Unlock()
+		total := time.Since(started)
 		if !backgroundLog && debuggate.Enabled(ctx, e.log) {
 			e.log.Debug("release health completed", "release_ref", logredact.Fingerprint(releaseID), "healthy", healthy, "outcome", logredact.ErrorKind(err),
-				"total", time.Since(started), "parse", trace.Parse, "plan", trace.Plan,
+				"total", total, "parse", trace.Parse, "plan", trace.Plan, "par2", trace.Par2,
 				"sample", trace.STAT, "body", trace.Body, "samples", trace.Samples,
 				"bodyProbes", trace.BodyProbes, "bodyOK", trace.BodyOK,
 				"statWall", trace.StatWall, "statConns", trace.StatConns, "statDepth", trace.StatDepth,
@@ -93,6 +103,23 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 				"stage1_ms", trace.Stage1.Milliseconds(), "stage1_samples", trace.Stage1Samples,
 				"stage2_samples", trace.Stage2Samples,
 				"background", trace.Background, "quick_recheck", trace.Quick)
+		}
+		if !backgroundLog && (total >= time.Second || errors.Is(err, context.DeadlineExceeded)) {
+			e.log.Info("release health slow",
+				"release_ref", logredact.Fingerprint(releaseID),
+				"healthy", healthy,
+				"outcome", logredact.ErrorKind(err),
+				"total_ms", total.Milliseconds(),
+				"parse_ms", trace.Parse.Milliseconds(),
+				"plan_ms", trace.Plan.Milliseconds(),
+				"par2_ms", trace.Par2.Milliseconds(),
+				"stat_ms", trace.STAT.Milliseconds(),
+				"body_ms", trace.Body.Milliseconds(),
+				"samples", trace.Samples,
+				"body_probes", trace.BodyProbes,
+				"stat_conns", trace.StatConns,
+				"stage1_ms", trace.Stage1.Milliseconds(),
+				"stage2_samples", trace.Stage2Samples)
 		}
 	}()
 	if err := e.ctx.Err(); err != nil {
@@ -113,6 +140,20 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 	}
 
 	needsIdentification := b.shouldProbe(cands)
+	extendedPlan := false
+	if needsIdentification && len(b.unknownFilesExcept(nil, 2)) == 2 && !rel.hasReusablePlan() {
+		var cancel context.CancelFunc
+		ctx, cancel = core.ObfuscatedHealthContext(ctx)
+		if cancel != nil {
+			extendedPlan = true
+			defer cancel()
+		}
+	}
+	if !repairDeadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, repairDeadline)
+		defer cancel()
+	}
 	if !needsIdentification && len(cands) > 0 {
 		// All possible layouts already have gaps in their listed volumes.
 		// No header, PAR2 or article download can replace a missing NZB file.
@@ -161,13 +202,18 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		res.duration = time.Since(started)
 		return res
 	}
-	statCh := make(chan statResult, 1)
+	tentativeCh := make(chan statResult, 1)
+	var statCh <-chan statResult = tentativeCh
 	sctx, cancelStats := context.WithCancel(ctx)
 	defer cancelStats()
+	tentativeCtx, cancelTentative := context.WithCancel(sctx)
+	defer cancelTentative()
 	var sampleOnce sync.Once
+	var tentativeFiles []*postedFile
 	startSample := func(files []*postedFile) {
 		sampleOnce.Do(func() {
-			go func() { statCh <- sample(sctx, files) }()
+			tentativeFiles = files
+			go func() { tentativeCh <- sample(tentativeCtx, files) }()
 		})
 	}
 	earlySample := len(cands) > 0 && !needsIdentification && b.archiveGap(cands[0]) == nil
@@ -190,13 +236,21 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		}
 	}
 
+	// Tag planning and PAR2 fetches with the release's stream key so parallel
+	// articles (e.g. archive heads or multi-article PAR2 indexes) benefit from
+	// overtaken straggler hedging, matching Engine.openRelease.
+	planCtx := core.WithStreamKey(sctx, rel)
+	if !core.IsBackgroundCheck(ctx) {
+		planCtx = core.WithStartupArticle(planCtx)
+	}
+
 	// Read the PAR2 index (if small) alongside, so the first volume can be
 	// checked against it as soon as the plan is ready.
 	par2Done := make(chan struct{})
 	if idx := rel.par2IndexFile(); idx != nil {
 		go func() {
 			defer close(par2Done)
-			rel.loadPar2(sctx, healthPriority(sctx), fo, idx)
+			rel.loadPar2(planCtx, healthPriority(planCtx), fo, idx)
 		}()
 	} else {
 		close(par2Done)
@@ -210,35 +264,58 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 	planCh := make(chan planned, 1)
 	go func() {
 		started := time.Now()
-		p, err := rel.ensurePlanWithCandidate(sctx, healthPriority(sctx), releaseID, startSample)
+		p, err := rel.ensurePlanWithCandidate(planCtx, healthPriority(planCtx), releaseID, startSample)
 		// Identification can reject before announcing any candidate. Always
 		// settle the sample channel so cancellation cleanup can join it.
 		startSample(nil)
 		planCh <- planned{p, err, time.Since(started)}
 	}()
+	type par2Result struct {
+		err     error
+		elapsed time.Duration
+	}
+	par2VerifyCh := make(chan par2Result, 1)
+	var openingDone <-chan struct{}
 	var ready planned
 	var res statResult
-	gotStats, gotPlan := false, false
+	gotStats, gotPlan, gotPar2 := false, false, false
+	par2VerifyStarted := false
 	defer func() {
 		cancelStats()
+		if openingDone != nil {
+			<-openingDone
+		}
 		if !gotStats {
 			reason := trace.FailReason
-			record(<-statCh)
+			res = <-statCh
+			record(res)
 			if reason != "" {
 				trace.FailReason = reason
 			}
 		}
 		if !gotPlan {
-			trace.Plan = (<-planCh).elapsed
+			ready = <-planCh
+			trace.Plan = ready.elapsed
+		}
+		if par2VerifyStarted && !gotPar2 {
+			trace.Par2 = (<-par2VerifyCh).elapsed
 		}
 		<-par2Done
+		sampledSelectedFiles := ready.p != nil && sameFiles(res.files, ready.p.vols)
+		sampledEarlyFiles := ready.p == nil && earlySample && sameFiles(res.files, tentativeFiles)
+		if staged == nil && res.out.allObservedAbsent &&
+			(sampledSelectedFiles || sampledEarlyFiles) &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrArticleMissing)) {
+			core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.confirmedAbsentID)
+			err = core.ErrSampledArticlesAbsent
+		}
 	}()
 	par2Fail := func(err error) {
 		if errors.Is(err, ErrPar2Mismatch) {
 			trace.FailReason = par2Reason(err)
 		}
 	}
-	for !gotStats || !gotPlan {
+	for !gotStats || !gotPlan || !gotPar2 {
 		select {
 		case <-ctx.Done():
 			cancelStats()
@@ -246,12 +323,48 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 				ready = <-planCh
 				gotPlan = true
 				trace.Plan = ready.elapsed
-				if IsRejection(ready.err) || errors.Is(ready.err, core.ErrSourceLayoutUnknown) {
+				if IsRejection(ready.err) {
 					return false, ready.err
+				}
+				if errors.Is(ready.err, core.ErrSourceLayoutUnknown) {
+					// The plan may have seen cancelStats before the reason.
+					return false, fmt.Errorf("%w: %w", core.ErrSourceLayoutUnknown, ctx.Err())
 				}
 			}
 			if needsIdentification && ready.p == nil {
 				return false, fmt.Errorf("%w: %w", core.ErrSourceLayoutUnknown, ctx.Err())
+			}
+			if extendedPlan && ready.p != nil {
+				// Preserve a conclusive negative if it arrived alongside the
+				// deadline. Only evidence for the selected layout applies.
+				if !gotStats {
+					res = <-statCh
+					gotStats = true
+					record(res)
+				}
+				if sameFiles(res.files, ready.p.vols) {
+					if res.out.missing > 0 {
+						core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
+						return false, fmt.Errorf("stream: sampled BODY or STAT unavailable: %w", core.ErrArticleMissing)
+					}
+					if errors.Is(res.out.err, core.ErrSourceUnavailable) ||
+						(res.out.err != nil && !errors.Is(res.out.err, context.Canceled) && !errors.Is(res.out.err, context.DeadlineExceeded)) {
+						return false, res.out.err
+					}
+				}
+				_, par2Err := ready.p.par2Verdict()
+				if par2VerifyStarted && !gotPar2 {
+					pr := <-par2VerifyCh
+					gotPar2 = true
+					trace.Par2 = pr.elapsed
+					if pr.err != nil {
+						par2Err = pr.err
+					}
+				}
+				if IsRejection(par2Err) {
+					par2Fail(par2Err)
+					return false, par2Err
+				}
 			}
 			return false, ctx.Err()
 		case res = <-statCh:
@@ -277,23 +390,87 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 				par2Fail(ready.err)
 				return false, ready.err
 			}
-			// Beside the STAT/BODY probes still running: the first
-			// volume's head (fetched by the plan) against PAR2.
-			if err := rel.verifyPar2(ctx, ready.p, healthPriority(ctx), fo, true); err != nil {
-				par2Fail(err)
-				return false, err
+			if gotStats && sameFiles(res.files, ready.p.vols) && (res.out.err != nil || res.out.missing > 0) {
+				cancelStats()
+				if res.out.err != nil {
+					return false, res.out.err
+				}
+				core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
+				return false, fmt.Errorf("stream: sampled BODY or STAT unavailable: %w", core.ErrArticleMissing)
 			}
+			// Fire PlanReady immediately so early_warm (OpenForProbe + NativeProbe
+			// + MKV Cues + opening prefetch) overlaps with PAR2 download/verify
+			// as well as STAT/BODY sampling. If verifyPar2 later rejects the
+			// release, the deferred planVerdict cancels early_warm immediately.
 			if hook := core.PlanReady(ctx); hook != nil && planVerdict == nil && releaseID != "" &&
 				!core.IsBackgroundCheck(ctx) && ready.p.kind != kindArchiveRaw && ctx.Err() == nil {
 				planVerdict = hook(releaseID, nzbData, time.Since(checkStarted))
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if !sameFiles(tentativeFiles, ready.p.vols) {
+				// The final plan chose a different file. Retire the tentative
+				// sample and start the real one alongside PAR2 and opening reads.
+				cancelTentative()
+				finalCh := make(chan statResult, 1)
+				drainTentative := !gotStats
+				statCh, gotStats = finalCh, false
+				go func(files []*postedFile) {
+					if drainTentative {
+						<-tentativeCh
+					}
+					finalCh <- sample(sctx, files)
+				}(ready.p.vols)
+			}
+			// Warm the actual media offset, which can differ from the
+			// first NZB article for archived and multipart releases. Store
+			// decoded segments through the same cache the playback open reads.
+			if staged != nil && ready.p.size > 0 && ready.p.kind != kindArchiveRaw {
+				done := make(chan struct{})
+				openingDone = done
+				go func(p *plan) {
+					defer close(done)
+					started := time.Now()
+					var first [1]byte
+					openingFetch := fo
+					// A vault-backed open can use a different in-memory
+					// release key, but shares this release's disk slots.
+					openingFetch.drain = true
+					n, err := readPlan(planCtx, e, rel, p, first[:], 0, healthPriority(planCtx), openingFetch)
+					e.log.DebugContext(planCtx, "Usenet health opening read", "release_ref", logredact.Fingerprint(releaseID),
+						"bytes", n, "elapsed_ms", time.Since(started).Milliseconds(), "outcome", logredact.ErrorKind(err))
+				}(ready.p)
+			}
+			// Beside the STAT/BODY probes and early warm-up still running:
+			// verify the first volume's head (fetched by the plan) against PAR2.
+			if done, perr := ready.p.par2Verdict(); done {
+				gotPar2 = true
+				if perr != nil {
+					par2Fail(perr)
+					return false, perr
+				}
+			} else if rel.par2IndexFile() == nil && rel.par2Ready() == nil {
+				gotPar2 = true
+			} else {
+				par2VerifyStarted = true
+				go func(p *plan) {
+					started := time.Now()
+					perr := rel.verifyPar2(planCtx, p, healthPriority(planCtx), fo, true)
+					par2VerifyCh <- par2Result{err: perr, elapsed: time.Since(started)}
+				}(ready.p)
+			}
+		case pr := <-par2VerifyCh:
+			gotPar2 = true
+			trace.Par2 = pr.elapsed
+			if pr.err != nil {
+				par2Fail(pr.err)
+				return false, pr.err
 			}
 		}
 	}
 	p := ready.p
 	healthFile, healthSize = p.name, p.size
-	if !sameFiles(res.files, p.vols) {
-		res = sample(ctx, p.vols)
-	}
 	record(res)
 	if res.out.err != nil {
 		return false, res.out.err
@@ -302,7 +479,14 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
 		return false, fmt.Errorf("stream: %d of %d sampled articles of %s missing: %w", res.out.missing, res.out.total, p.name, core.ErrArticleMissing)
 	}
+	awaitOpening := func() {
+		if openingDone != nil {
+			<-openingDone
+			openingDone = nil
+		}
+	}
 	if !res.staged {
+		awaitOpening()
 		return true, nil
 	}
 	// The first stage passed: Play may start while the rest of the same
@@ -319,6 +503,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		return false, ErrClosed
 	}
 	backgroundLog = true
+	awaitOpening()
 	return true, nil
 }
 
@@ -387,6 +572,12 @@ const (
 	healthHeadScaleStart   = 3072
 	healthSpreadStep       = 256
 	healthMaxSpreadSamples = 256
+	// healthMaxVolumeFiles caps per-volume endpoint STATs (2 per volume, at
+	// most 128 STATs) so 500-volume RAR releases cannot add unbounded STAT
+	// traffic on top of the spread and head samples. Archives up to this size
+	// sample every volume's first and last article; larger archives stratify
+	// evenly across volumes while always covering the first and last volume.
+	healthMaxVolumeFiles = 64
 )
 
 // scaledHeadSlots scales the leading head window with total article count so
@@ -458,15 +649,34 @@ func withVolumeSamplesBounded(refs []slotRef, files []*postedFile, maxSamples in
 	if maxSamples > 0 && len(refs) >= maxSamples {
 		return refs
 	}
+	nonEmpty := make([]*postedFile, 0, len(files))
+	for _, pf := range files {
+		if pf.numSlots() > 0 {
+			nonEmpty = append(nonEmpty, pf)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return refs
+	}
+	picked := nonEmpty
+	if len(nonEmpty) > healthMaxVolumeFiles {
+		picked = make([]*postedFile, 0, healthMaxVolumeFiles)
+		prev := -1
+		for j := 0; j < healthMaxVolumeFiles; j++ {
+			idx := int((int64(j)*int64(len(nonEmpty)-1) + int64(healthMaxVolumeFiles-1)/2) / int64(healthMaxVolumeFiles-1))
+			if idx == prev {
+				continue
+			}
+			prev = idx
+			picked = append(picked, nonEmpty[idx])
+		}
+	}
 	seen := make(map[slotRef]bool, len(refs))
 	for _, ref := range refs {
 		seen[ref] = true
 	}
-	for _, pf := range files {
+	for _, pf := range picked {
 		n := pf.numSlots()
-		if n == 0 {
-			continue
-		}
 		for _, slot := range []int{0, n - 1} {
 			ref := slotRef{pf, slot}
 			if !seen[ref] {
@@ -502,19 +712,21 @@ type statStreamer interface {
 
 // sampleOutcome is the verdict of sampling one candidate's articles.
 type sampleOutcome struct {
-	absentID       string
-	missingFile    *postedFile
-	missing        int
-	checked        int
-	total          int
-	bodyProbes     int
-	bodyOK         int
-	bodyDuration   time.Duration // slowest BODY probe
-	failFast       bool          // bailed on the first confirmed miss
-	missingFromNZB bool          // confirmed miss was an empty slot in the NZB XML
-	reason         string        // which probe confirmed the miss
-	err            error
-	stat           core.StatTraceStats
+	allObservedAbsent bool
+	confirmedAbsentID string
+	absentID          string
+	missingFile       *postedFile
+	missing           int
+	checked           int
+	total             int
+	bodyProbes        int
+	bodyOK            int
+	bodyDuration      time.Duration // slowest BODY probe
+	failFast          bool          // bailed on the first confirmed miss
+	missingFromNZB    bool          // confirmed miss was an empty slot in the NZB XML
+	reason            string        // which probe confirmed the miss
+	err               error
+	stat              core.StatTraceStats
 }
 
 // newestPost is the latest NZB post date of files (zero when none is
@@ -663,24 +875,66 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 	statTrace := new(core.StatTrace)
 	defer func() { out.stat = statTrace.Stats() }()
 	ctx, cancel := context.WithCancel(core.WithPostedAt(core.WithStatTrace(parent, statTrace), postedAt))
+	var openingHits int
+	defer func() {
+		if openingHits > 0 {
+			e.log.DebugContext(parent, "Usenet health reused opening STAT", "opening_stat_hits", openingHits,
+				"sample_count", out.total)
+		}
+	}()
 	var wg sync.WaitGroup
-	defer wg.Wait()
-	defer cancel()
 
 	type event struct {
-		ref      slotRef
-		body     bool
-		statDone bool // the STAT stream ended; err explains undecided ids
-		missing  bool
-		id       string
-		err      error
-		dur      time.Duration
+		ref         slotRef
+		body        bool
+		statDone    bool // the STAT stream ended; err explains undecided ids
+		missing     bool
+		id          string
+		err         error
+		dur         time.Duration
+		interrupted bool
 	}
 	events := make(chan event, len(plan)+1)
 	bodySlots := make(chan struct{}, e.opts.HealthParallel)
 
 	var statIDs []string
 	statRefs := make(map[string]slotRef, len(plan))
+	evidence := core.ReleaseEvidenceFrom(ctx)
+	repairEnabled := len(repairs) > 0 && e.repairOptions().Enabled
+	observed, absent := 0, 0
+	observe := func(ev event, settled bool) {
+		// An interrupted request contributes no answer. Provider failures
+		// reported while the probe was live still make the sample mixed.
+		if evidence == nil || ev.interrupted || ev.statDone && ev.err == nil {
+			return
+		}
+		observed++
+		ref := ev.ref
+		if ref.pf == nil {
+			ref = statRefs[ev.id]
+		}
+		if ev.missing && evidence.HasConfirmedAbsence(ev.id) && ref.pf != nil &&
+			len(ref.pf.alternates(ref.slot)) == 0 && (settled || !repairEnabled) {
+			absent++
+			out.confirmedAbsentID = ev.id
+		}
+	}
+	defer func() {
+		cancel()
+		wg.Wait()
+		if evidence == nil {
+			return
+		}
+		close(events)
+		for ev := range events {
+			// One unrepaired hole already meets the damage threshold.
+			observe(ev, out.missing > 0 && !out.missingFromNZB)
+		}
+		// Use the completed check's damage threshold on the observations
+		// actually made. Unanswered probes never count toward it.
+		out.allObservedAbsent = observed == absent && !statTrace.Stats().Undecided &&
+			core.ArticleSampleVerdict(parent, observed, observed, absent) == "sampled-damaged"
+	}()
 	for _, probe := range plan {
 		ref := probe.ref
 		id := ref.pf.msgID(ref.slot)
@@ -710,15 +964,21 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 				} else {
 					err = e.probeSampleBody(ctx, ref, id)
 				}
-				events <- event{body: true, ref: ref, missing: isMissing(err), id: id, err: err, dur: time.Since(started)}
+				events <- event{body: true, ref: ref, missing: isMissing(err), id: id, err: err, dur: time.Since(started), interrupted: err != nil && err == ctx.Err()}
 			}(ref, id, full)
 		default:
 			if _, exists := statRefs[id]; exists {
 				out.total-- // STAT observes each message ID once.
 				continue
 			}
-			statIDs = append(statIDs, id)
 			statRefs[id] = ref
+			if openingSTATPresent(ctx, id) {
+				openingHits++
+				e.noteStatPresent(id)
+				events <- event{ref: ref}
+				continue
+			}
+			statIDs = append(statIDs, id)
 		}
 	}
 	if streamer, ok := e.fetcher.(statStreamer); ok && len(statIDs) > 0 {
@@ -732,7 +992,7 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 				events <- event{missing: !present, id: id}
 				return ctx.Err() == nil
 			})
-			events <- event{statDone: true, err: err}
+			events <- event{statDone: true, err: err, interrupted: err != nil && err == ctx.Err()}
 		}()
 	} else {
 		jobs := make(chan string, len(statIDs))
@@ -756,7 +1016,7 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 						if err == nil && present {
 							e.noteStatPresent(id)
 						}
-						events <- event{missing: (!present && err == nil) || isMissing(err), id: id, err: err}
+						events <- event{missing: (!present && err == nil) || isMissing(err), id: id, err: err, interrupted: err != nil && err == ctx.Err()}
 					}
 				}
 			}()
@@ -772,10 +1032,15 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 			out.err = parent.Err()
 			return out
 		case ev := <-events:
+			if errors.Is(ev.err, core.ErrBudgetExhausted) {
+				out.err = ev.err
+				return out
+			}
 			if ev.statDone {
 				// Ids never reported are undecided (a provider errored);
 				// they count as decided-with-error, never as missing.
 				statErr = ev.err
+				observe(ev, true)
 				decided += needStat - statReceived
 				continue
 			}
@@ -798,10 +1063,12 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 			if missingPrimary && ref.pf != nil && len(ref.pf.alternates(ref.slot)) > 0 {
 				present, err := e.alternatePresent(ctx, ref, ev.body)
 				if present {
+					observed++
 					out.checked++
 					continue
 				}
 				if parent.Err() != nil {
+					observe(ev, false)
 					out.err = parent.Err()
 					return out
 				}
@@ -809,16 +1076,19 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 					ev.missing, ev.err = false, err
 				}
 			}
-			if (missingPrimary || repairErasure(ev.err)) && len(repairs) > 0 && e.repairOptions().Enabled {
+			if (missingPrimary || repairErasure(ev.err)) && repairEnabled {
 				if ref.pf != nil && repairs[0](ref) {
+					observed++
 					out.checked++
 					continue
 				}
 				if parent.Err() != nil {
+					observe(ev, false)
 					out.err = parent.Err()
 					return out
 				}
 			}
+			observe(ev, true)
 			if ev.missing || ev.err == nil {
 				out.checked++
 			}

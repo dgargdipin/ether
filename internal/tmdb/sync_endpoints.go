@@ -46,6 +46,15 @@ func (c *Client) Changes(ctx context.Context, tv bool, start, end time.Time, pag
 	if tv {
 		path = "/tv/changes"
 	}
+	return c.changes(ctx, path, start, end, page)
+}
+
+// PersonChanges pages the changed person IDs in an inclusive UTC window.
+func (c *Client) PersonChanges(ctx context.Context, start, end time.Time, page int) (*Paged[ChangedID], error) {
+	return c.changes(ctx, "/person/changes", start, end, page)
+}
+
+func (c *Client) changes(ctx context.Context, path string, start, end time.Time, page int) (*Paged[ChangedID], error) {
 	q := url.Values{"start_date": {start.UTC().Format("2006-01-02")}, "end_date": {end.UTC().Format("2006-01-02")}}
 	if page > 1 {
 		q.Set("page", strconv.Itoa(page))

@@ -200,6 +200,7 @@ type Fetcher struct {
 
 	mu      sync.RWMutex
 	pools   []*pool // every enabled provider, in config order
+	scope   string  // ProviderScope of pools
 	sockets socketBudget
 	retired []*pool   // removed pools with article windows still finishing
 	tiers   [][]*pool // try order
@@ -332,7 +333,7 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 	var next, created []*pool
 	reused := make(map[*pool]bool)
 	for _, cfg := range providers {
-		if !cfg.Enabled || cfg.Host == "" {
+		if !usable(cfg) {
 			continue
 		}
 		var p *pool
@@ -372,9 +373,18 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 	}
 	f.retired = append(f.retired, retired...)
 	for _, p := range created {
+		// A replacement starts with the ghosts of the pools on its account
+		// that came before it: the server may still count their closed
+		// sockets.
+		p.inheritGhosts(old, f.retired)
 		p.startJanitor()
 	}
 	f.pools = next
+	stores := make([]config.UsenetProvider, len(next))
+	for i, p := range next { // the live backbone: a reused pool keeps its old cfg
+		stores[i] = config.UsenetProvider{Enabled: true, Host: p.cfg.Host, Backbone: p.backbone()}
+	}
+	f.scope = ProviderScope(stores)
 	f.tiers = buildTiers(next, f.balanced)
 	if f.changed != nil {
 		close(f.changed)
@@ -515,7 +525,7 @@ func (f *Fetcher) fetchPart(ctx context.Context, messageID string, groups []stri
 	if clampPriority(prio) == core.PriorityLive && !core.IsBackgroundCheck(ctx) {
 		return f.bodyLive(ctx, id, groups, progress)
 	}
-	return f.bodyChain(ctx, id, groups, prio, nil, nil)
+	return f.bodyChain(ctx, id, groups, prio, nil, nil, nil)
 }
 
 func articlePart(part *yenc.Part) core.ArticlePart {
@@ -594,7 +604,7 @@ func (f *Fetcher) logBodyFetch(p *pool, prio core.Priority, part *yenc.Part, byt
 
 // bodyChain fetches one article through the ordinary coalesced provider
 // chain. serving, when set, tracks the provider currently being asked.
-func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[pool], progress *core.ArticleProgress) (*yenc.Part, error) {
+func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[bodyServing], progress *core.ArticleProgress, startup *hedgeRace) (*yenc.Part, error) {
 	var part *yenc.Part
 	rprio := routePriority(ctx, prio)
 	req := routeReq{prio: rprio}
@@ -602,13 +612,25 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 	if !metered {
 		req.joinable = func(p *pool) bool { return p.joinableLimited(id, groups, rprio, articleDecodeLimit(ctx)) }
 	}
+	req.race = func(ctx context.Context, rest []*pool, known []string) raceOutcome {
+		out := f.startupBodyRace(ctx, id, groups, prio, rest, known, startup)
+		if out.winner != nil {
+			part = out.part
+		}
+		return out
+	}
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
+		if startup != nil && (p.cfg.Backfill || p.cfg.Metered) {
+			if err := startup.beforePaid(ctx); err != nil {
+				return err
+			}
+		}
 		if core.IsBackgroundCheck(ctx) {
 			prio = core.PriorityPrefetch
 		}
 		if metered {
 			if serving != nil {
-				serving.Store(p)
+				serving.Store(&bodyServing{pool: p, promoted: ctx.Value(throughputPromotionKey{}) == true})
 			}
 			var err error
 			part, err = p.meteredBody(ctx, id, groups, prio)
@@ -621,8 +643,10 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		if e != nil {
 			return e
 		}
+		var wire int64
+		defer func() { settle(wire) }()
 		if serving != nil {
-			serving.Store(p)
+			serving.Store(&bodyServing{pool: p, promoted: ctx.Value(throughputPromotionKey{}) == true})
 		}
 		debug := debuggate.Enabled(ctx, f.log)
 		var start time.Time
@@ -639,10 +663,8 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		if prio == core.PriorityLive || debug {
 			start = time.Now()
 		}
-		var wire int64
 		part, wire, e = p.body(bctx, id, groups, prio, progress)
 		p.reportPlaybackTimeout(ctx, e)
-		settle(wire)
 		if e == nil {
 			e = validateArticleSlot(ctx, part)
 		}
@@ -674,63 +696,98 @@ func (p *pool) meteredBody(ctx context.Context, id string, groups []string, prio
 	if telemetry.Enabled() {
 		waitStart = time.Now()
 	}
-	err := p.withConn(ctx, prio, func(c *Conn) (err error) {
+	err := p.withConn(ctx, prio, false, 2, func(ctx context.Context, c *Conn) (err error) {
 		var poolWait time.Duration
 		if !waitStart.IsZero() {
 			poolWait = time.Since(waitStart)
 			defer func() { waitStart = time.Now() }()
 		}
-		const chunk = 256 << 10
-		settle, err := core.ReserveBackground(ctx, "bytes", "usenet", chunk)
-		if err != nil {
-			return err
-		}
-		// A chunk is reserved only once the previous one is used up, so
-		// only the latest charge can have bytes to return: keep its
-		// settlement and the wire position it started at.
-		before := c.wireBytes()
-		var spendErr error
-		c.wireConn.readLimit = func(want int) (int, error) {
-			left := chunk - (c.wireBytes() - before)
-			if left == 0 {
-				var next func(int64)
-				next, spendErr = core.ReserveBackground(ctx, "bytes", "usenet", chunk)
-				if spendErr != nil {
-					return 0, spendErr
-				}
-				settle, before, left = next, c.wireBytes(), chunk
-			}
-			return min(want, int(left)), nil
-		}
-		defer func() {
-			c.wireConn.readLimit = nil
-			settle(c.wireBytes() - before)
-		}()
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
 			if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
-				if spendErr != nil {
-					_ = c.Close()
-					return spendErr
-				}
 				return err
 			}
 		}
-		wire := newBodyWire(c)
-		span := beginBodySpan(ctx, p, prio, false)
-		defer func() { span.end(ctx, &wire, part, poolWait, err) }()
-		limit := articleDecodeLimit(ctx)
-		part, err = c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)})
-		err = articleDecodeError(err, p.o.MaxArticleSize, limit)
-		if spendErr != nil {
-			_ = c.Close()
-			return spendErr
-		}
-		return err
+		return p.readMeteredBody(ctx, c, func() (err error) {
+			wire := newBodyWire(c)
+			span := beginBodySpan(ctx, p, prio, false)
+			defer func() { span.end(ctx, &wire, part, poolWait, err) }()
+			limit := articleDecodeLimit(ctx)
+			part, err = c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)})
+			return articleDecodeError(err, p.o.MaxArticleSize, limit)
+		})
 	})
 	if err == nil {
 		p.brk.success()
 	}
 	return part, err
+}
+
+// readMeteredBody meters a single BODY command on an exclusively held
+// connection. Only the last chunk can have unused capacity to return.
+func (p *pool) readMeteredBody(ctx context.Context, c *Conn, read func() error) error {
+	const chunk = 256 << 10
+	settle, err := core.ReserveBackground(ctx, "bytes", "usenet", chunk)
+	if err != nil {
+		return err
+	}
+	before := c.wireBytes()
+	c.bodyStarted = false
+	var spendErr error
+	defer func() {
+		c.wireConn.readLimit = nil
+		if c.bodyStarted {
+			settle(c.wireBytes() - before)
+		} else {
+			settle(0)
+		}
+	}()
+	c.wireConn.readLimit = func(want int) (int, error) {
+		left := chunk - (c.wireBytes() - before)
+		if left == 0 {
+			settle(chunk)
+			var next func(int64)
+			next, spendErr = core.ReserveBackground(ctx, "bytes", "usenet", chunk)
+			if spendErr != nil {
+				return 0, spendErr
+			}
+			settle, before, left = next, c.wireBytes(), chunk
+		}
+		return min(want, int(left)), nil
+	}
+	if !p.sem.startBackgroundCommand(c.prefetchYield, false) {
+		return errPlaybackCheckDeferred
+	}
+	err = read()
+	if spendErr != nil {
+		_ = c.Close()
+		return spendErr
+	}
+	return err
+}
+
+// readCheckBody keeps the legacy reservation for callers that don't request
+// incremental accounting. Connection acquisition and GROUP precede the charge.
+func (p *pool) readCheckBody(ctx context.Context, c *Conn, read func() error) error {
+	if core.MeteredUsenetBody(ctx) {
+		return p.readMeteredBody(ctx, c, read)
+	}
+	settle, err := p.reserveBackgroundBody(ctx)
+	if err != nil {
+		return err
+	}
+	before := c.wireBytes()
+	c.bodyStarted = false
+	defer func() {
+		if c.bodyStarted {
+			settle(c.wireBytes() - before)
+		} else {
+			settle(0)
+		}
+	}()
+	if !p.sem.startBackgroundCommand(c.prefetchYield, false) {
+		return errPlaybackCheckDeferred
+	}
+	return read()
 }
 
 // Stat reports whether any provider has the article. A foreground health
@@ -810,6 +867,25 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 			order = append(order, normalized)
 		}
 	}
+	if core.PlaybackUsenetCheckSlot(ctx) != nil {
+		var firstErr error
+		for _, id := range order {
+			present, err := f.Stat(ctx, id)
+			if err != nil {
+				if errors.Is(err, core.ErrBudgetExhausted) || ctx.Err() != nil {
+					return err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if !fn(pend[id].caller, present) {
+				return nil
+			}
+		}
+		return firstErr
+	}
 	prio := commandPriority(ctx)
 	slotPrio := statSlotPriority(prio)
 	ordered, balanced := f.orderSnapshot()
@@ -852,6 +928,12 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 	if paused != nil && firstErr == nil {
 		firstErr = paused
 	}
+	sampleTrace := core.StatTraceFrom(ctx)
+	defer func() {
+		if len(pend) > 0 && firstErr != nil && !errors.Is(firstErr, ctxErr(ctx)) {
+			sampleTrace.Update(func(s *core.StatTraceStats) { s.Undecided = true })
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Equal-priority providers (one tier) pool their connections: a tier's
@@ -1166,11 +1248,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 				}
 				select {
 				case <-ctx.Done():
-					if timer != nil {
-						timer.Stop()
-					}
-					close(done)
-					return ctx.Err()
+					stopped = true
 				case req := <-requests:
 					r := req.run
 					switch w := r.next(time.Now()); {
@@ -1211,6 +1289,11 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					s.ResentWon += passWon
 					s.ResentWait = max(s.ResentWait, passWait)
 				})
+			}
+			// Keep observations from completed batches even when the pass
+			// was interrupted before the remaining workers could reply.
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			if stopped {
 				cancel()
@@ -1291,6 +1374,24 @@ func (f *Fetcher) StatMany(ctx context.Context, messageIDs []string) (map[string
 	return result, err
 }
 
+// WarmPlayConnection uses one available slot on the first serving tier.
+func (f *Fetcher) WarmPlayConnection(ctx context.Context) error {
+	f.mu.RLock()
+	var primary []*pool
+	if len(f.tiers) > 0 {
+		primary = f.tiers[0]
+	}
+	f.mu.RUnlock()
+	for _, p := range primary {
+		if p.brk.idleAllowed() != nil || !p.warmMu.TryLock() {
+			continue
+		}
+		defer p.warmMu.Unlock()
+		return p.warmLocked(ctx, 1, true)
+	}
+	return nil
+}
+
 // Warm dials, negotiates TLS, and authenticates idle connections before a
 // playback request needs them. perProvider is clamped to each provider pool.
 func (f *Fetcher) Warm(ctx context.Context, perProvider int) error {
@@ -1344,7 +1445,7 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 			var candidate *pool
 			var soonest time.Duration
 			for _, p := range f.order() {
-				if slices.Contains(knownMissing, p.key) {
+				if (p.cfg.Backfill && unmeteredPrefetch(ctx, kind)) || slices.Contains(knownMissing, p.key) {
 					continue
 				}
 				if delay, ok := p.brk.recoveryDelay(); ok && (candidate == nil || delay < soonest) {
@@ -1378,6 +1479,13 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 	return err
 }
 
+// Only cache-fill BODY requests exclude block accounts entirely. A
+// viewer's missing-article fallback and standalone health checks keep their
+// existing provider chain.
+func unmeteredPrefetch(ctx context.Context, kind string) bool {
+	return (kind == "body" || kind == "fetch-body") && core.IsUsenetCacheFill(ctx)
+}
+
 // eachOnce is one pass over the providers, in route order for req. It sets
 // *swapped when a pool turned out to be closed by a concurrent Update.
 func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, op func(context.Context, *pool) error, swapped *bool) error {
@@ -1387,7 +1495,32 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		hint = core.ProviderMissHintFrom(ctx)
 	}
 	ordered, balanced := f.orderSnapshot()
-	pools, spill := routePools(ctx, req, known, ordered, balanced)
+	routeOrder := ordered
+	var paid []*pool
+	if kind == "fetch-body" && core.IsStartupArticle(ctx) {
+		unmetered := make([]*pool, 0, len(ordered))
+		for _, p := range ordered {
+			if p.cfg.Backfill || p.cfg.Metered {
+				paid = append(paid, p)
+			} else {
+				unmetered = append(unmetered, p)
+			}
+		}
+		routeOrder = unmetered
+		paid, _ = demoteBeyondRetention(postAge(core.PostedAtFrom(ctx)), paid)
+		paid = demoteMissed(hint, paid, balanced)
+	}
+	pools, spill := routePools(ctx, req, known, routeOrder, balanced)
+	pools = append(pools, paid...)
+	blockExcluded := false
+	if unmeteredPrefetch(ctx, kind) {
+		pools = slices.DeleteFunc(slices.Clone(pools), func(p *pool) bool {
+			if p.cfg.Backfill && !slices.Contains(known, p.key) {
+				blockExcluded = true
+			}
+			return p.cfg.Backfill
+		})
+	}
 	if len(pools) == 0 {
 		return ErrNoProviders
 	}
@@ -1418,17 +1551,81 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		prevReason  string
 	)
 	debug := debuggate.Enabled(ctx, f.log)
-	for _, p := range pools {
+	// After a refusal, opening articles can race spare unmetered connections.
+	raceable := req.race != nil && startupRaceWanted(ctx, kind)
+	refusals := 0
+	race := func(from int) (served bool, err error) {
+		raceable = false
+		out := req.race(ctx, pools[from:], known)
+		for _, m := range out.missing {
+			// The same bookkeeping as a "no" in the loop below. The loop
+			// counts these providers when it skips them as known.
+			q := m.p
+			directMisses++
+			lastMissing = m.err
+			// A provider skipped for capacity or policy did not answer
+			// this race. Leave it eligible for the ordinary loop.
+			f.misses.add(id, q.key)
+			known = append(known, q.key)
+			if hint != nil {
+				hint.Miss(q.key)
+				if age > 0 && hint.WholeFileMiss(q.key) {
+					q.retention.noteWholeMiss(age)
+				}
+			}
+		}
+		w := out.winner
+		if w == nil {
+			if cerr := ctxErr(ctx); cerr != nil {
+				core.StatTraceFrom(ctx).Update(func(s *core.StatTraceStats) { s.Undecided = true })
+				return false, cerr
+			}
+			return false, nil
+		}
+		evidence.NoteHost(w.cfg.Host)
+		if hint != nil {
+			hint.Hit(w.key)
+			w.retention.noteHit(age)
+		}
+		return true, nil
+	}
+	if raceable {
+		for _, p := range pools {
+			if slices.Contains(known, p.key) {
+				refusals++
+			}
+		}
+		if refusals >= startupRaceAfter {
+			if served, err := race(0); served || err != nil {
+				return err
+			}
+		}
+	}
+	var claim func()
+providers:
+	for i := 0; i < len(pools); i++ {
+		p := pools[i]
+		releaseClaim := claim
+		claim = nil
 		if slices.Contains(known, p.key) {
+			if releaseClaim != nil {
+				releaseClaim()
+			}
 			answered++
 			missing++
 			continue
 		}
 		if err := p.brk.accountCooldown(); err != nil {
+			if releaseClaim != nil {
+				releaseClaim()
+			}
 			cooldown.Add(err)
 			continue
 		}
 		if err := p.brk.allow(); errors.Is(err, ErrProviderDisabled) {
+			if releaseClaim != nil {
+				releaseClaim()
+			}
 			lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
 			if debug {
 				prevReason = "disabled"
@@ -1443,9 +1640,44 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		if lacking != nil {
 			asked = append(asked, p)
 		}
+		attemptCtx := ctx
+		if p == spill && (p.cfg.Backfill || p.cfg.Metered) {
+			attemptCtx = context.WithValue(ctx, throughputPromotionKey{}, true)
+		}
+		if releaseClaim != nil {
+			attemptCtx = context.WithValue(attemptCtx, bodySpillClaimKey{}, releaseClaim)
+		}
+		backup := -1
+		var releaseBackup func()
+		if kind == "fetch-body" && req.joinable != nil && !p.cfg.Backfill &&
+			slices.ContainsFunc(pools[i+1:], func(q *pool) bool {
+				return !q.cfg.Backfill && q.cfg.Priority > p.cfg.Priority
+			}) {
+			attemptCtx = context.WithValue(attemptCtx, bodyCapacitySpillKey{}, func(undo bool) bool {
+				if undo {
+					if releaseBackup != nil {
+						releaseBackup()
+						backup, releaseBackup = -1, nil
+					}
+					return false
+				}
+				if releaseBackup == nil {
+					backup, releaseBackup = claimBodySpill(ctx, p, req.prio, pools[i+1:], known)
+				}
+				return backup >= 0
+			})
+		}
 	attempts:
 		for attempt := 0; attempt <= f.o.Retries; attempt++ {
-			err := op(ctx, p)
+			err := op(attemptCtx, p)
+			if releaseClaim != nil {
+				releaseClaim()
+			}
+			cerr := ctxErr(ctx)
+			if releaseBackup != nil && (err != errBodyCapacitySpill || cerr != nil) {
+				releaseBackup()
+				releaseBackup = nil
+			}
 			if err == nil {
 				if kind == "body" || kind == "fetch-body" {
 					evidence.NoteHost(p.cfg.Host)
@@ -1465,10 +1697,28 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				}
 				return nil
 			}
-			if cerr := ctxErr(ctx); cerr != nil {
+			if cerr != nil {
+				if lastErr != nil || corrupt != nil || cooldown.Failure() != nil ||
+					lastMissing != nil && !errors.Is(lastMissing, ErrNoSuchArticle) {
+					core.StatTraceFrom(ctx).Update(func(s *core.StatTraceStats) { s.Undecided = true })
+				}
 				return cerr
 			}
 			switch {
+			case err == errBodyCapacitySpill:
+				// Keep the primary in the fallback chain if the backup fails.
+				answered--
+				if lacking != nil {
+					asked = asked[:len(asked)-1]
+				}
+				spill = pools[i+1+backup]
+				claim = releaseBackup
+				pools = slices.Concat(pools[:i], promotePool(pools[i:], backup+1))
+				if debug {
+					prevReason = "connection_limit"
+				}
+				i--
+				continue providers
 			case errors.Is(err, errSpeculativePause):
 				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
 				break attempts
@@ -1501,6 +1751,11 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				}
 				if debug {
 					prevReason = "missing"
+				}
+				if refusals++; raceable && refusals >= startupRaceAfter {
+					if served, err := race(i + 1); served || err != nil {
+						return err
+					}
 				}
 				break attempts
 			case errors.Is(err, ErrInvalidMessageID):
@@ -1569,6 +1824,9 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 	switch {
 
 	case answered > 0 && missing == answered:
+		if blockExcluded {
+			return fmt.Errorf("%s: %w", id, core.ErrUnmeteredArticleUnavailable)
+		}
 		miss := fmt.Errorf("%s: %w", id, core.ErrArticleMissing)
 		if lastMissing != nil {
 			// Keep the original NNTP reply available through errors.As.
@@ -1642,7 +1900,7 @@ func (f *Fetcher) MaxConnections() int {
 // slots while no live viewer uses them, matching spill.go's quiet spillover
 // rule. Backfill (block) accounts and unreachable/disabled pools contribute 0.
 func (f *Fetcher) ReadAheadConnections() int {
-	conns, _ := f.readAheadCapacity(false)
+	conns, _ := f.readAheadCapacity(false, false)
 	return conns
 }
 
@@ -1650,11 +1908,18 @@ func (f *Fetcher) ReadAheadConnections() int {
 // read-ahead connections twice when a second pipelined BODY pays there (see
 // pool.pipelinePays): a single active reader may then queue that many fetches.
 func (f *Fetcher) ReadAheadSlots() int {
-	_, slots := f.readAheadCapacity(true)
+	_, slots := f.readAheadCapacity(true, false)
 	return slots
 }
 
-func (f *Fetcher) readAheadCapacity(includePipeline bool) (conns, slots int) {
+// PlaybackAssistConnections includes spare-capable regular backup pools in
+// the active reader's existing concurrency budget. Admission is still per pool.
+func (f *Fetcher) PlaybackAssistConnections() int {
+	conns, _ := f.readAheadCapacity(false, true)
+	return conns
+}
+
+func (f *Fetcher) readAheadCapacity(includePipeline, assisted bool) (conns, slots int) {
 	if f == nil {
 		return 0, 0
 	}
@@ -1674,7 +1939,7 @@ func (f *Fetcher) readAheadCapacity(includePipeline bool) (conns, slots int) {
 			if headTier < 0 {
 				headTier = rank
 			}
-			if rank == headTier {
+			if rank == headTier || assisted {
 				if ss.Size >= 2 {
 					n := ss.Size - 1
 					conns += n
@@ -1871,8 +2136,9 @@ func (f *Fetcher) CheckBody(ctx context.Context, messageID string, groups []stri
 // takedown. It reads only the =ybegin/=ypart header lines (bounded, so a
 // malicious unterminated line cannot consume memory), checks them against
 // want where want is known (zero fields are unchecked), and then either
-// drains a small remainder so the connection stays reusable or closes the
-// connection so unread bytes cannot poison reuse. It returns an error
+// drains the remainder to keep the connection reusable during playback.
+// Other header checks drain small remainders and close connections with
+// larger unread articles. It returns an error
 // wrapping core.ErrArticleMissing when every provider answered 430/451,
 // and ErrCorrupt when a provider served something that is not the
 // expected yEnc part.
@@ -1882,79 +2148,23 @@ func (f *Fetcher) CheckBodyPart(ctx context.Context, messageID string, groups []
 		return err
 	}
 	return f.each(ctx, id, "body", routeReq{prio: routePriority(ctx, prio)}, func(ctx context.Context, p *pool) error {
-		if core.IsBackgroundCheck(ctx) {
-			prio = core.PriorityPrefetch
-		}
-		settle, err := p.reserveBackgroundBody(ctx)
-		if err != nil {
-			return err
-		}
-		var bodyStarted bool
-		var used int64
-		defer func() { settle(used) }()
-		err = p.withConn(ctx, prio, func(c *Conn) (err error) {
-			before := c.wireBytes()
-			defer func() { used += c.wireBytes() - before }()
-			if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
-				if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
-					return err
-				}
-			}
-			wire := newBodyWire(c)
-			span := beginBodySpan(ctx, p, prio, false)
-			defer func() { span.end(ctx, &wire, nil, 0, err) }()
-			reader, err := c.Body(ctx, id)
-			bodyStarted = c.bodyStarted
-			if err == nil {
-				var unread int64
-				unread, err = probeBodyHeader(c, reader, p.o.MaxArticleSize, want)
-				used += unread
-			}
-			if errors.Is(err, ErrNoSuchArticle) {
-				p.bodyMisses.Add(1)
-				var pe *ProtocolError
-				if errors.As(err, &pe) && pe.Code == 451 {
-					p.bodyTakedowns.Add(1)
-				}
-			}
-			return err
-		})
-		p.statTrust.noteBodyResult(id, err, bodyStarted, ctx)
-		if err != nil {
-			return err
-		}
-		p.brk.success()
-		return nil
+		return p.checkBodyHeader(ctx, id, groups, prio, want)
 	})
 }
 
 // probeBodyHeader validates the yEnc header at the start of an open BODY
 // response and leaves the connection either drained (reusable) or closed.
-// unread bounds what the provider may still have sent for a body abandoned
-// by closing the connection: the worst-case encoding of the announced part,
-// or of the largest article when the header was never validated.
-func probeBodyHeader(c *Conn, reader *BodyReader, maxPart int64, want core.ArticlePart) (unread int64, err error) {
+func probeBodyHeader(c *Conn, reader *BodyReader, maxPart int64, want core.ArticlePart, keepWarm bool) error {
 	hdr, err := readYencHeader(c)
-	if err != nil {
-		// Not the expected article (or the wire failed): never reuse a
-		// connection whose body position is unknown.
-		_ = c.Close()
-		reader.finish(nil)
-		return maxEncodedBody(maxPart), err
+	if err == nil {
+		err = validateYencHeader(hdr, maxPart, want)
 	}
-	if err := validateYencHeader(hdr, maxPart, want); err != nil {
-		_ = c.Close()
-		reader.finish(nil)
-		return maxEncodedBody(maxPart), err
-	}
-	if hdr.PartSize() <= checkBodyDrainMax {
-		// Small remainder: drain it (bounded by a generous estimate of
-		// the encoded size) so this connection serves the next request.
-		return 0, drainBodyBounded(c, reader, maxEncodedBody(hdr.PartSize()))
+	if err == nil && (keepWarm || hdr.PartSize() <= checkBodyDrainMax) {
+		return drainBodyBounded(c, reader, maxEncodedBody(hdr.PartSize()))
 	}
 	_ = c.Close()
 	reader.finish(nil)
-	return maxEncodedBody(hdr.PartSize()), nil
+	return err
 }
 
 // maxEncodedBody bounds the wire size of a BODY reply carrying a decoded

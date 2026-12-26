@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -28,7 +29,7 @@ func (l *Local) CreateOwner(ctx context.Context, username, password string) (int
 	defer tx.Rollback()
 	now := time.Now().Unix()
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO auth_users(plex_id,username,title,is_owner,active,origin,created_at,updated_at) VALUES(NULL,?,?,1,1,'local',?,?) RETURNING id`, username, username, now, now).Scan(&id)
+	err = tx.QueryRowContext(ctx, auth.InsertAccountSQL(`plex_id,username,title,is_owner,active,origin,created_at,updated_at`, `NULL,?,?,1,1,'local',?,?`, `RETURNING id`), username, username, now, now).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -39,7 +40,7 @@ func (l *Local) CreateOwner(ctx context.Context, username, password string) (int
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
-	l.emitViewerCreated(id, username, "owner", "local")
+	l.emitViewerCreated(id, username, "owner", "local", ViewerSettings{})
 	return id, nil
 }
 
@@ -207,7 +208,7 @@ func (g *Grants) ChangeOwnerPassword(ctx context.Context, viewerID int64, curren
 		return err
 	}
 	if revoked > 0 {
-		g.gen.Add(1)
+		g.noteRevocation()
 		g.emitRevoked(viewerID, "viewer", "sign_out")
 	}
 	return nil

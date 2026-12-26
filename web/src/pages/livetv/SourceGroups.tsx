@@ -258,7 +258,7 @@ export function ChannelGroups({
 
         <ul
           aria-label={t("Channel groups")}
-          className="app-scroll max-h-[22rem] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border bg-surface"
+          className="app-scroll divide-y divide-border/60 rounded-xl border border-border bg-surface md:max-h-[22rem] md:overflow-y-auto"
         >
           {shown.map((g) => (
             <GroupRow
@@ -327,7 +327,7 @@ export function ChannelGroups({
             items={ordered}
             getId={(g) => g.name}
             onReorder={reorder}
-            className="app-scroll max-h-[22rem] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border bg-surface"
+            className="app-scroll divide-y divide-border/60 rounded-xl border border-border bg-surface md:max-h-[22rem] md:overflow-y-auto"
             renderItem={(g, handle, i) => (
               <div className="flex items-center gap-2 bg-surface px-2 py-1">
                 <DragHandle handle={handle} label={t("Move {group}", { group: groupName(g) })} />
@@ -615,7 +615,7 @@ export function GuideTabsDrawer({
         ) : null}
         <ul
           aria-label={t("Provider groups")}
-          className="app-scroll max-h-[48vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-surface"
+          className="app-scroll divide-y divide-border rounded-xl border border-border bg-surface md:max-h-[48vh] md:overflow-y-auto"
         >
           {shown.map((g) => (
             <li key={g.name}>

@@ -336,12 +336,15 @@ func (d *discImage) Select(ctx context.Context, target discapi.PlaybackTarget) (
 	}
 	p.authoredDuration = iso.BluRayDuration(ticks)
 	d.e.mu.Lock()
-	defer d.e.mu.Unlock()
 	if d.e.closed || d.ctx.Err() != nil || ctx.Err() != nil {
+		d.e.mu.Unlock()
 		return nil, core.ErrNotAvailable
 	}
 	d.rel.refs++
-	return newSource(d.e, d.rel, p, d.releaseID+"#"+name), nil
+	src := newSource(d.e, d.rel, p, d.releaseID+"#"+name)
+	d.e.mu.Unlock()
+	d.e.registerHomes(ctx, d.rel, src.releaseID)
+	return src, nil
 }
 
 // mapDiscSelection is shared by authored menu handoff and ordinary main-

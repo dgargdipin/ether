@@ -2,11 +2,11 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"log/slog"
-	"os"
-	"strings"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,6 +14,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
+	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -29,6 +33,116 @@ func (f premiereNoNetwork) FeedSources() []core.ReleaseFeed {
 func (f premiereNoNetwork) Recent(context.Context, string, int, int) ([]core.Release, error) {
 	f.t.Fatal("unexpected feed request")
 	return nil, nil
+}
+
+func TestDigitalListLibraryPagesMatchViewerDiscovery(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	cfg := config.Defaults(t.TempDir())
+	cfg.Availability.MovieMode = config.ModeDigital
+	cfg.Availability.HomeReleaseOffsetDays = 7
+	cfg.Availability.ApplyMode()
+	c, err := catalog.New(db, nil, cfg.Catalog, nil, catalog.WithNow(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	validator := resolver.New(nil, nil, db, cfg, resolver.Options{})
+	t.Cleanup(func() { _ = validator.Close() })
+	service, err := availability.New(availability.Deps{
+		DB: db, Config: func() config.Config { return cfg }, Now: clock, Catalog: c, Validator: validator,
+		Feeds: premiereNoNetwork{t: t, noFeed: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(service.Close)
+
+	const collectionID = 71
+	if _, err := db.ExecContext(ctx, `INSERT INTO collections_specs(id,spec_json) VALUES(?,'{}')`, collectionID); err != nil {
+		t.Fatal(err)
+	}
+	var members []core.Title
+	for i, movie := range []struct {
+		name       string
+		cinemaDays int
+		checked    bool
+		homeDays   int
+		shared     bool
+	}{
+		{"Alpha older with no date", -121, false, 0, true},
+		{"Bravo older with a scheduled date", -200, true, 30, true},
+		{"Charlie digital offset reached", -12, true, -7, true},
+		{"Delta exactly 120 days old", -120, true, 0, true},
+		{"Echo older with a checked missing date", -125, true, 0, true},
+		{"Foxtrot digital offset still pending", -14, true, -6, true},
+		{"Golf outside the shared list", -200, false, 0, false},
+	} {
+		title := core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: movie.name,
+			Released: now.AddDate(0, 0, movie.cinemaDays), Popularity: 100, VoteCount: 500}
+		if err := c.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+		if movie.checked {
+			var date int64
+			if movie.homeDays != 0 {
+				date = now.AddDate(0, 0, movie.homeDays).Unix()
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,checked,earliest_ts) VALUES(?,1,?)`, title.Key, date); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if movie.shared {
+			if _, err := db.ExecContext(ctx, `INSERT INTO collections_members(spec_id,pos,key,shared) VALUES(?,?,?,1)`, collectionID, i, title.Key); err != nil {
+				t.Fatal(err)
+			}
+			members = append(members, title)
+		}
+	}
+
+	wrapped := &availabilityCatalog{Catalog: c, availability: service}
+	filter := core.Filter{Type: core.TypeMovie, CollectionMembers: collectionID}
+	keys := func(items []core.Title) []core.RatingKey {
+		out := make([]core.RatingKey, 0, len(items))
+		for _, item := range items {
+			out = append(out, item.Key)
+		}
+		return out
+	}
+	assertPages := func(want []core.RatingKey) {
+		t.Helper()
+		const limit = 2
+		var got []core.RatingKey
+		for offset := 0; offset <= len(want); offset += limit {
+			page, err := wrapped.Browse(ctx, core.BrowseQuery{Filter: filter, Sort: core.SortTitle, Offset: offset, Limit: limit})
+			if err != nil || !page.TotalExact || page.Total != len(want) || len(page.Items) != min(limit, len(want)-offset) {
+				t.Fatalf("offset %d: got %d items, total %d (exact=%v), err=%v", offset, len(page.Items), page.Total, page.TotalExact, err)
+			}
+			got = append(got, keys(page.Items)...)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("paged keys = %v, want %v", got, want)
+		}
+	}
+	wantDigital := []core.RatingKey{core.MovieKey(1), core.MovieKey(3), core.MovieKey(5)}
+	assertPages(wantDigital)
+	for _, mode := range []context.Context{ctx, core.WithPublishedAvailability(ctx)} {
+		if got := keys(service.FilterDiscovery(mode, members)); !slices.Equal(got, wantDigital) {
+			t.Fatalf("viewer discovery keys = %v, want %v", got, wantDigital)
+		}
+	}
+	cfg.Catalog.ReleaseMode = config.ModeDigital
+	cfg.Catalog.HomeReleaseOffsetDays = cfg.Availability.HomeReleaseOffsetDays
+	c.UpdateConfig(cfg.Catalog)
+	assertPages(wantDigital)
+
+	cfg.Availability.MovieMode = config.ModeImmediate
+	cfg.Availability.ApplyMode()
+	cfg.Catalog.ReleaseMode = config.ModeImmediate
+	c.UpdateConfig(cfg.Catalog)
+	assertPages(keys(members))
 }
 
 func TestPremiereVisibilityBeforePaginationAndSearch(t *testing.T) {
@@ -343,72 +457,129 @@ func TestAvailabilityCatalogFirstCharacterMatchesBrowse(t *testing.T) {
 			t.Fatalf("waiting page included visible %q", item.Title)
 		}
 	}
+}
 
-	t.Run("LabCatalogReadOnly", func(t *testing.T) {
-		const labPath = "/Users/braedonsaunders/.bb/thread-storage/thr_sm7nri5zya/local-prism/data/ether.db"
-		if _, err := os.Stat(labPath); err != nil {
-			t.Skipf("lab db not present: %v", err)
-		}
-		roDB, err := sql.Open("sqlite", "file:"+labPath+"?mode=ro&_query_only=1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer roDB.Close()
-
-		labCfg := config.Defaults(t.TempDir())
-		labCfg.Catalog = config.Catalog{
-			Exclusions: []core.LibraryExclusion{{
-				Name:      "Foreign",
-				MediaType: "movie",
-				Match:     "all",
-				Rules: []core.CollectionRule{
-					{Field: "country", Op: "in", Value: json.RawMessage(`["IN","JP","CN"]`)},
-				},
-			}},
-		}
-		labCfg.Usenet.Providers = []config.UsenetProvider{{Host: "fake", Enabled: true}}
-		labCat, err := catalog.New(roDB, nil, labCfg.Catalog, slog.New(slog.DiscardHandler), catalog.WithLibraryPolicies(catalog.LibraryPolicies{MovieRules: labCfg.Catalog.Exclusions}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		labAvail, err := availability.New(availability.Deps{
-			DB:        roDB,
-			Config:    func() config.Config { return labCfg },
-			Feeds:     premiereNoNetwork{t: t},
-			Catalog:   labCat,
-			Validator: r,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		labWrapped := &availabilityCatalog{Catalog: labCat, availability: labAvail}
-
-		fc, err := labWrapped.FacetFilter(ctx, core.Filter{Type: core.TypeMovie}, "firstCharacter")
-		if err != nil {
-			t.Fatal(err)
-		}
-		cum := 0
-		for _, b := range fc {
-			if b.Key == "~" {
-				continue
+func TestMovieFeedGateRefreshesMediaBrowserRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		adapter frontend.Frontend
+	}{
+		{"Jellyfin", mediabrowser.Jellyfin{MachineID: "feed-gate-test"}},
+		{"Emby", mediabrowser.Emby{MachineID: "feed-gate-test"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := store.OpenTest(t)
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return now }
+			cfg := config.Defaults(t.TempDir())
+			cfg.Usenet.Providers = []config.UsenetProvider{{Host: "fixture", Enabled: true}}
+			c, err := catalog.New(db, nil, cfg.Catalog, nil, catalog.WithNow(clock))
+			if err != nil {
+				t.Fatal(err)
 			}
-			p, err := labWrapped.Browse(ctx, core.BrowseQuery{
-				Filter: core.Filter{Type: core.TypeMovie},
-				Sort:   core.SortTitle,
-				Offset: cum,
-				Limit:  1,
+			t.Cleanup(c.Close)
+			r := resolver.New(nil, nil, db, cfg, resolver.Options{})
+			t.Cleanup(func() { _ = r.Close() })
+			service, err := availability.New(availability.Deps{
+				DB: db, Config: func() config.Config { return cfg }, Now: clock,
+				Feeds: premiereNoNetwork{t: t}, Catalog: c, Validator: r,
 			})
-			if err != nil || len(p.Items) != 1 {
-				t.Fatalf("bucket %s offset %d: %v (items=%d)", b.Title, cum, err, len(p.Items))
+			if err != nil {
+				t.Fatal(err)
 			}
-			got := p.Items[0]
-			if b.Title == "A" && got.Title != "A" {
-				t.Fatalf("bucket A at offset %d landed on %q (want \"A\")", cum, got.Title)
+			t.Cleanup(service.Close)
+			const evidencePolicy = "fixture-evidence"
+			c.SetConsoleAvailabilityPolicy(func() string { return evidencePolicy })
+			filter, err := service.PagingFilter(ctx, core.Filter{Type: core.TypeMovie})
+			if err != nil || filter.MovieGateCutoff == 0 || filter.GatePolicy == "" {
+				t.Fatalf("fixture movie feed did not enable the gate: %+v, %v", filter, err)
 			}
-			if b.Title != "#" && !strings.HasPrefix(strings.ToLower(got.SortTitle), strings.ToLower(b.Title)) {
-				t.Fatalf("bucket %s at offset %d landed on %q (sort %q)", b.Title, cum, got.Title, got.SortTitle)
+			movies := []core.Title{
+				{Key: core.MovieKey(1001), Type: core.TypeMovie, Title: "Known Film", Released: now.Add(-time.Hour)},
+				{Key: core.MovieKey(1002), Type: core.TypeMovie, Title: "New Film", Released: now.Add(-time.Hour)},
 			}
-			cum += b.Count
-		}
-	})
+			for _, title := range movies {
+				if err := c.UpsertTitle(ctx, title, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var published uint64
+			publish := func(key core.RatingKey, closed int) {
+				t.Helper()
+				if _, err := db.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,updated_at,closed)
+					VALUES(?,?,?,?,?) ON CONFLICT(policy,rating_key) DO UPDATE SET closed=excluded.closed`,
+					filter.GatePolicy, key, now.Unix(), now.Unix(), closed); err != nil {
+					t.Fatal(err)
+				}
+				c.ConsoleGateChanged()
+				published++
+			}
+			publish(movies[0].Key, 0)
+			reads := 0
+			host := frontend.Host{
+				Now: clock,
+				PageFreshness: func() frontend.PageFreshness {
+					return frontend.PageFreshness{Catalog: c.ContentGeneration(), Availability: published}
+				},
+				Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+					return &frontend.Viewer{ID: 1, IsOwner: true}, nil
+				}},
+				Experience: frontendtest.Experience{
+					LibraryItemsFunc: func(ctx context.Context, viewer *frontend.Viewer, _ frontend.Device, view string, q frontend.ItemQuery) (core.Page, error) {
+						reads++
+						if view != "" {
+							t.Fatalf("root request used scoped view %q", view)
+						}
+						f, err := service.PagingFilter(ctx, core.Filter{Type: core.TypeMovie})
+						if err != nil {
+							return core.Page{}, err
+						}
+						responseexpiry.ReportAvailabilityScope(ctx)
+						ctx = core.WithCatalogViewer(ctx, viewer)
+						return c.BrowseCachedTitleUnion(ctx, core.BrowseQuery{Sort: core.SortTitle, Limit: q.Limit}, []core.Filter{f})
+					},
+				},
+			}
+			inst, err := tc.adapter.Mount(ctx, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = inst.Close(context.Background()) })
+			check := func(wantReads int, want ...string) {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodGet, "/Items?Recursive=true&IncludeItemTypes=Movie&Limit=10", nil).WithContext(ctx)
+				req.Header.Set("X-Emby-Token", "fixture")
+				w := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(w, req)
+				var body struct {
+					Items            []struct{ Name string }
+					TotalRecordCount int
+				}
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+					t.Fatalf("root response: %d %s", w.Code, w.Body.String())
+				}
+				var names []string
+				for _, item := range body.Items {
+					names = append(names, item.Name)
+				}
+				if reads != wantReads || body.TotalRecordCount != len(want) || !slices.Equal(names, want) {
+					t.Fatalf("root reads=%d titles=%v total=%d, want reads=%d titles=%v", reads, names, body.TotalRecordCount, wantReads, want)
+				}
+			}
+			check(1, "Known Film")
+			for range 4 {
+				now = now.Add(time.Minute)
+				if err := c.RecordConsoleReleaseEvidence(ctx, movies[0].Key, core.Release{ID: "known"}, "f", evidencePolicy, now.Add(time.Hour).Unix(), 0, -1); err != nil {
+					t.Fatal(err)
+				}
+				check(1, "Known Film")
+			}
+			publish(movies[1].Key, 0)
+			check(2, "Known Film", "New Film")
+			publish(movies[1].Key, 1)
+			check(3, "Known Film")
+		})
+	}
 }

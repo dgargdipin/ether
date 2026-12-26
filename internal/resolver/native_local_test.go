@@ -435,3 +435,47 @@ func TestNativeLocalColdDetailSlotsAndChoices(t *testing.T) {
 		t.Fatalf("owner Variants = %+v, err=%v", vars, err)
 	}
 }
+
+type reconnectingLocalIndexer struct {
+	nativeLocalTestIndexer
+	reconnected bool
+}
+
+func (*reconnectingLocalIndexer) MissingSources() error { return core.ErrNoSources }
+
+func (i *reconnectingLocalIndexer) MayHaveLocalFile(ctx context.Context, search core.SearchRequest) bool {
+	return i.reconnected && i.nativeLocalTestIndexer.MayHaveLocalFile(ctx, search)
+}
+
+func (i *reconnectingLocalIndexer) NativeLocalFileReleases(ctx context.Context, search core.SearchRequest) []core.Release {
+	if !i.reconnected {
+		return nil
+	}
+	return i.nativeLocalTestIndexer.NativeLocalFileReleases(ctx, search)
+}
+
+func TestResolveRetriesAfterPlaybackReconnectsLocalRoot(t *testing.T) {
+	local := withParsed(rel("local:reconnected", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H264-GRP.mkv", 4000))
+	local.Protocol, local.GUID, local.Indexer = "direct", "local-file:42", "Local files"
+	local.TitleIDs, local.TitleIDsEchoed = matrixTitle().IDs, true
+	idx := &reconnectingLocalIndexer{nativeLocalTestIndexer: nativeLocalTestIndexer{localLib: 7, localRel: local}}
+	s := New(idx, fakeHealth{}, nil, testCfg(), Options{
+		OfflineLocalFile: func(_ context.Context, _ core.SearchRequest, reprobe bool) (bool, bool) {
+			if !reprobe {
+				return true, false
+			}
+			idx.reconnected = true
+			return false, true
+		},
+	})
+	t.Cleanup(func() { _ = s.Close() })
+
+	req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), User: &core.User{ID: 1, IsOwner: true}}
+	if _, err := s.Resolve(t.Context(), req); err != core.ErrLocalRootOffline || idx.reconnected {
+		t.Fatalf("passive lookup = %v, reconnected = %t", err, idx.reconnected)
+	}
+	got, err := s.Resolve(core.WithExplicitPlay(t.Context()), req)
+	if err != nil || got == nil || got.Release.ID != local.ID {
+		t.Fatalf("Play after root recovery = %+v, %v, want local release %q", got, err, local.ID)
+	}
+}

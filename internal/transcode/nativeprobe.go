@@ -58,6 +58,7 @@ const (
 	mkvTrackType      = 0x83
 	mkvFlagDefault    = 0x88
 	mkvFlagForced     = 0x55aa
+	mkvFlagSDH        = 0x55ab
 	mkvDefaultDur     = 0x23e383
 	mkvName           = 0x536e
 	mkvLanguage       = 0x22b59c
@@ -108,6 +109,7 @@ const (
 	mkvTagName        = 0x45a3
 	mkvTagString      = 0x4487
 	mkvTrackUID       = 0x73c5
+	mkvCues           = 0x1c53bb6b
 	mkvCluster        = 0x1f43b675
 )
 
@@ -148,6 +150,7 @@ func (s *nativeSource) read(off int64, n int) ([]byte, error) {
 	} else {
 		got, err = s.src.ReadAt(b, off)
 	}
+	core.NoteSourceBytesRead(s.ctx, got)
 	if got != n {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
@@ -301,7 +304,7 @@ const mkvFactsReadLimit = 30 * time.Second
 // without changing a decision already made. A probe abandoned before the
 // wait ends abandons the reads too.
 func applyMKVStreamFactsWithin(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo, wait time.Duration) {
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mkvFactsReadLimit)
+	readCtx, cancel := context.WithTimeout(core.WithSourceProgress(context.WithoutCancel(ctx), nil), mkvFactsReadLimit)
 	stop := context.AfterFunc(ctx, cancel)
 	work := *m
 	work.Streams = slices.Clone(m.Streams)
@@ -377,6 +380,7 @@ type mkvTrack struct {
 	hasLanguage bool
 	flagDefault bool
 	forced      bool
+	flagSDH     *bool
 	defaultDur  uint64
 	width       uint64
 	height      uint64
@@ -433,7 +437,7 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 	}
 
 	var info, tracks, chapters []byte
-	var clusterStart, clusterEnd int64
+	var clusterOffset, clusterStart, clusterEnd int64
 	targets := map[uint64]int64{}
 	load := func(start, stop int64) ([]byte, error) {
 		if stop-start > nativeElementLimit {
@@ -450,7 +454,7 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 			return nil, err
 		}
 		if id == mkvCluster {
-			clusterStart, clusterEnd = start, stop
+			clusterOffset, clusterStart, clusterEnd = off, start, stop
 			break
 		}
 		switch id {
@@ -562,7 +566,7 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 							break
 						}
 						if id == mkvCluster {
-							clusterStart, clusterEnd = start, stop
+							clusterOffset, clusterStart, clusterEnd = off, start, stop
 							break
 						}
 						off = stop
@@ -606,6 +610,33 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 				chapters, _ = load(start, stop)
 			}
 		}
+	}
+	// If the header walk stopped early, use the first Cluster's SeekHead
+	// entry when present. Bound media by the first indexed trailing element.
+	if clusterOffset == 0 {
+		clusterOffset = targets[mkvCluster]
+	}
+	if clusterOffset > 0 {
+		var mediaEnd int64
+		for _, id := range []uint64{mkvCues, mkvSeekHead, mkvChapters, mkvTags, mkvTracks, mkvInfo} {
+			if off := targets[id]; off > clusterOffset && (mediaEnd == 0 || off < mediaEnd) {
+				mediaEnd = off
+			}
+		}
+		// With no known tail boundary, use just the observed first Cluster.
+		if mediaEnd == 0 {
+			if clusterEnd < segEnd {
+				mediaEnd = clusterEnd
+			} else if clusterStart > clusterOffset && clusterStart <= int64(len(s.head)) {
+				// A Cluster can end exactly at EOF. Use its cached header to
+				// distinguish a known size from an unknown-size Cluster.
+				size, width, ok := mkvVint(s.head[clusterOffset+4:clusterStart], false)
+				if ok && size != uint64(1)<<uint(7*width)-1 {
+					mediaEnd = clusterEnd
+				}
+			}
+		}
+		m.StartupMedia = core.MediaByteSpan{Start: clusterOffset, End: mediaEnd}
 	}
 	m.Chapters = mkvChaptersOf(chapters, m.Duration)
 	_, indexedChapters := targets[mkvChapters]
@@ -1077,6 +1108,8 @@ func mkvTracksOf(b []byte) ([]mkvTrack, error) {
 				t.flagDefault = mkvUint(f.body) != 0
 			case mkvFlagForced:
 				t.forced = mkvUint(f.body) != 0
+			case mkvFlagSDH:
+				t.flagSDH = new(mkvUint(f.body) != 0)
 			case mkvDefaultDur:
 				t.defaultDur = mkvUint(f.body)
 			case mkvName:
@@ -1232,6 +1265,23 @@ func (t mkvTrack) demuxed() bool {
 	return false
 }
 
+func (t mkvTrack) setTrackLanguage(si *core.StreamInfo) {
+	// libavformat reports the legacy ISO 639-2 Language element, which
+	// mkvmerge writes next to LanguageBCP47. Keep a regional BCP 47 tag
+	// (pt-br, pt-pt, zh-tw, zh-cn) when it refines the legacy language so
+	// regional audio/subtitle preferences match; non-regional tags still
+	// follow legacy Language to match libavformat.
+	si.Language = normalizeLanguage(t.language)
+	bcpLanguage := normalizeBCP47Language(t.bcp47)
+	if bcpLanguage != "" && (!t.hasLanguage || (strings.Contains(bcpLanguage, "-") &&
+		(si.Language == "" || sameLanguagePrimary(si.Language, bcpLanguage)))) {
+		si.Language = bcpLanguage
+	}
+	if t.kind == mkvTrackKindAudio && !t.hasLanguage && bcpLanguage == "" {
+		si.ImplicitLanguage, si.Language = si.Language, ""
+	}
+}
+
 // stream maps a track to the StreamInfo ffprobe would report. A zero Type
 // with accepted true is a data stream that keeps its index.
 func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
@@ -1244,21 +1294,11 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	if t.kind == mkvTrackKindMetadata {
 		return core.StreamInfo{}, true, nil
 	}
-	si := core.StreamInfo{Index: index, Title: t.name, Default: t.flagDefault, Forced: t.forced}
+	si := core.StreamInfo{Index: index, Title: t.name, Default: t.flagDefault, Forced: t.forced, HearingImpaired: t.flagSDH}
 	if t.number > 0 && t.number <= math.MaxInt32 {
 		si.ContainerTrackID = int(t.number)
 	}
-	// libavformat reports the legacy ISO 639-2 Language element, which
-	// mkvmerge writes next to LanguageBCP47. Keep a regional BCP 47 tag
-	// (pt-br, pt-pt, zh-tw, zh-cn) when it refines the legacy language so
-	// regional audio/subtitle preferences match; non-regional tags still
-	// follow legacy Language to match libavformat.
-	si.Language = normalizeLanguage(t.language)
-	bcpLanguage := normalizeBCP47Language(t.bcp47)
-	if bcpLanguage != "" && (!t.hasLanguage || (strings.Contains(bcpLanguage, "-") &&
-		(si.Language == "" || sameLanguagePrimary(si.Language, bcpLanguage)))) {
-		si.Language = bcpLanguage
-	}
+	t.setTrackLanguage(&si)
 	var err error
 	switch t.kind {
 	case mkvTrackKindVideo:
@@ -1266,9 +1306,6 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 		err = t.video(&si)
 	case mkvTrackKindAudio:
 		si.Type = "audio"
-		if !t.hasLanguage && bcpLanguage == "" {
-			si.ImplicitLanguage, si.Language = si.Language, ""
-		}
 		err = t.audio(&si)
 	default:
 		si.Type = "subtitle"
@@ -1280,6 +1317,7 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	if err != nil {
 		return core.StreamInfo{}, false, err
 	}
+	si.InferSubtitleHearingImpaired()
 	return si, true, nil
 }
 
@@ -1509,6 +1547,7 @@ func videoConfig(si *core.StreamInfo, codec string, p []byte, transfer int, dovi
 		if si.Profile == "" {
 			return incomplete("av1 profile")
 		}
+		si.CodecString = codecsString("av01", func(string) []byte { return p })
 		si.Level = int(p[1] & 0x1f)
 		si.BitDepth = 8
 		if p[2]&0x40 != 0 {

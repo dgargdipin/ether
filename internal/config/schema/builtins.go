@@ -21,7 +21,8 @@ func Builtins() []Builtin {
 			{ID: "connect", Title: extend.T("How apps connect"), Description: extend.T("The address apps use to reach this computer."), Fields: []Field{
 				{Key: "port", Label: extend.T("Port"), Kind: KindNumber, Help: extend.T("Plex apps expect 32400. A restart is needed after changing it."), Min: F(1), Max: F(65535), Step: F(1)},
 			}, More: []Field{
-				{Key: "bindAddress", Label: extend.T("Listen address"), Kind: KindText, Help: extend.T("0.0.0.0 listens on every network interface.")},
+				{Key: "bindAddress", Label: extend.T("Listen address"), Kind: KindText, Help: extend.T("0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.")},
+				{Key: "privatePort", Label: extend.T("Cluster transcode port"), Kind: KindNumber, Help: extend.T("Fixed port for cluster transcode offload. 0 picks a port automatically."), Min: F(0), Max: F(65535), Step: F(1)},
 				{Key: "machineIdentifier", Label: extend.T("Machine identifier"), Kind: KindReadonly, Help: extend.T("Generated on first run; never changes.")},
 				{Key: "webFrameOrigins", Label: extend.T("Sites that may embed this page"), Kind: KindList, Help: extend.T("Exact addresses allowed to frame the owner page. Empty means nowhere."), Placeholder: "https://home.example.com"},
 				{Key: "homeNetworks", Label: extend.T("Home networks"), Kind: KindList, Help: extend.T("Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates."), Placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com"},
@@ -58,7 +59,7 @@ func Builtins() []Builtin {
 		}}},
 		{ID: "mediaDelivery", ConfigKey: "server", Label: extend.T("Media delivery"), Schema: Schema{Groups: []Group{
 			{ID: "delivery", Title: extend.T("Media delivery"), Fields: []Field{
-				{Key: "mediaDelivery", Label: extend.T("Delivery"), Kind: KindSelect, Help: extend.T("This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats."), Options: []Option{{Value: "relay", Label: extend.T("Relay through Ether")}, {Value: "auto", Label: extend.T("Auto")}, {Value: "redirect", Label: extend.T("Redirect to the source")}}},
+				{Key: "mediaDelivery", Label: extend.T("Delivery"), Kind: KindSelect, Help: extend.T("This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. TorBox files always play through Ether."), Options: []Option{{Value: "relay", Label: extend.T("Relay through Ether")}, {Value: "auto", Label: extend.T("Auto")}, {Value: "redirect", Label: extend.T("Redirect to the source")}}},
 			}},
 		}}},
 		// CACHE
@@ -125,7 +126,7 @@ func Builtins() []Builtin {
 				{Key: "hwAccel", Label: extend.T("Hardware acceleration"), Kind: KindSelect, Help: extend.T("Automatic picks a graphics chip for video conversion. Choose a chip to try it first. If it is busy or stops working, Ether tries another chip before using software."), Options: []Option{{Value: "auto", Label: extend.T("Automatic")}, {Value: "none", Label: extend.T("Off (software)")}, {Value: "videotoolbox", Label: extend.Text{Source: "VideoToolbox (Apple)"}}, {Value: "nvenc", Label: extend.Text{Source: "NVENC (NVIDIA)"}}, {Value: "qsv", Label: extend.Text{Source: "Quick Sync (Intel)"}}, {Value: "vaapi", Label: extend.Text{Source: "VA-API (Linux)"}}, {Value: "amf", Label: extend.Text{Source: "AMF (AMD Windows)"}}}},
 			}, More: []Field{
 				{Key: "vaapiDevice", Label: extend.T("VA-API device"), Kind: KindText, Help: extend.T("Linux graphics device, for example /dev/dri/renderD128. Leave empty unless converted video fails to start.")},
-				{Key: "maxTranscodes", Label: extend.T("Simultaneous transcodes"), Kind: KindNumber, Help: extend.T("How many videos can be converted at once. Leave the default unless several people watch together and the computer struggles."), Min: F(0), Step: F(1)},
+				{Key: "maxTranscodes", Label: extend.T("Simultaneous transcodes"), Kind: KindNumber, Help: extend.T("Choose how many videos Ether can convert at once. Automatic uses the hardware test."), Min: F(0), Step: F(1), AutomaticValue: F(-1)},
 				{Key: "pauseReleaseMinutes", Label: extend.T("Release paused transcodes after"), Kind: KindNumber, Help: extend.T("Minutes before a paused video stream frees its encoder. The player can resume from the same place when an encoder is available. 0 uses 15 minutes."), Min: F(0), Max: F(1440), Step: F(1), Unit: extend.Text{Source: "min"}},
 				{Key: "throttleSeconds", Label: extend.T("Throttle buffer (seconds)"), Kind: KindNumber, Help: extend.T("How far ahead of the viewer Ether prepares video before it pauses the work, in every app (16–600 seconds; Live TV is unaffected). 0 uses the built-in distance: 16 seconds when converting, two minutes otherwise. A larger number survives short network drops but uses more processor, disk and download quota for video that may never be watched."), Min: F(0), Max: F(600), Step: F(1)},
 				{Key: "remoteMaxBitrateKbps", Label: extend.T("Remote bitrate cap"), Kind: KindNumber, Help: extend.T("Limits picture quality for people watching away from home, so the stream fits their connection. 0 means no limit."), Min: F(0), Step: F(500), Unit: extend.Text{Source: "kbps"}},
@@ -165,7 +166,7 @@ func Builtins() []Builtin {
 				{Key: "apiKey", Label: extend.T("API key"), Kind: KindSecret},
 				{Key: "username", Label: extend.T("Username"), Kind: KindText},
 				{Key: "password", Label: extend.T("Password"), Kind: KindSecret},
-				{Key: "automaticPreferred", Label: extend.T("Download a subtitle automatically when playback starts"), Kind: KindBool, Help: extend.T("When the viewer's settings call for subtitles, Ether looks for each missing preferred language after playback starts. OpenSubtitles downloads count toward the daily quota.")},
+				{Key: "automaticPreferred", Label: extend.T("Download a subtitle automatically when playback starts"), Kind: KindBool, Help: extend.T("When the viewer's settings call for subtitles, Ether looks for each missing preferred language when playback starts. OpenSubtitles downloads count toward the daily quota.")},
 			}},
 		}}},
 		// UPDATES
@@ -183,8 +184,7 @@ func Builtins() []Builtin {
 		// SPIKE
 		{ID: "spike", ConfigKey: "spike", Label: extend.T("Test playback with a local file"), Schema: Schema{Groups: []Group{
 			{Title: extend.T("Test playback with a local file"), Description: extend.T("Play a local file in Plex to see if the problem is the app or the stream."), Fields: []Field{
-				{Key: "enabled", Label: extend.T("Serve test files"), Kind: KindBool},
-				{Key: "localFiles", Label: extend.T("Test files"), Kind: KindList, Help: extend.T("Full paths to video files on this computer."), Placeholder: "/path/to/movie.mkv"},
+				{Key: "localFiles", Label: extend.T("Test files"), Kind: KindList, Help: extend.T("Add full paths to video files on this computer. Restart Ether after changing the list."), Placeholder: "/path/to/movie.mkv"},
 			}},
 		}}},
 		// MARKERS
@@ -203,7 +203,7 @@ func Builtins() []Builtin {
 				{Key: "removeUncached", Label: extend.T("Remove uncached torrents"), Kind: KindBool, Help: extend.T("Remove torrents Ether added that turned out not to be cached. Cached torrents stay on your account so the next play starts instantly and they are reused instead of re-added.")},
 			}},
 			{Title: extend.T("Advanced"), Description: extend.T("Leave at 0 for the built-in behaviour."), Fields: []Field{
-				{Key: "chunkBytes", Label: extend.T("Largest range request"), Kind: KindBytes, Help: extend.T("Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request."), Unit: extend.Text{Source: "MiB"}},
+				{Key: "chunkBytes", Label: extend.T("Largest range request"), Kind: KindBytes, Help: extend.T("Leave at 0 to let Ether choose. When playback is smooth, Ether can ask for 8, 16, 32, then 64 MiB at a time. Downloads and background work can use up to 128 MiB at a time. Ether spaces out TorBox requests to the same server. Set a value above 0, up to 64 MiB, to limit how much Ether asks for in each request."), Unit: extend.Text{Source: "MiB"}},
 				{Key: "readAheadChunks", Label: extend.T("Fixed read-ahead"), Kind: KindNumber, Help: extend.T("0 adapts read-ahead to the measured download speed. Set up to 32 chunks to fix the window; -1 turns read-ahead off."), Min: F(-1), Max: F(32), Step: F(1), Unit: extend.T("chunks")},
 				{Key: "maxConnections", Label: extend.T("Connections per file"), Kind: KindNumber, Help: extend.T("Concurrent range requests per open file. 0 = 4; at most 16."), Min: F(0), Max: F(16), Step: F(1)},
 				{Key: "realDebridAddSpacingSeconds", Label: extend.T("Real-Debrid add spacing"), Kind: KindNumber, Help: extend.T("Minimum time between adds on each Real-Debrid account. Reads are unaffected. 0 = 20 seconds; at most 300 seconds."), Min: F(0), Max: F(300), Step: F(1), Unit: extend.T("seconds")},
@@ -260,7 +260,8 @@ func Builtins() []Builtin {
 			{ID: "node", Title: extend.T("This computer"), Description: extend.T("These apply only to this computer. Every other setting is shared by the cluster."), Fields: []Field{
 				{Key: "port", Label: extend.T("Port"), Kind: KindNumber, Help: extend.T("Plex apps expect 32400. A restart is needed after changing it."), Min: F(1), Max: F(65535), Step: F(1)},
 			}, More: []Field{
-				{Key: "bindAddress", Label: extend.T("Listen address"), Kind: KindText, Help: extend.T("0.0.0.0 listens on every network interface.")},
+				{Key: "bindAddress", Label: extend.T("Listen address"), Kind: KindText, Help: extend.T("0.0.0.0 means every network. This covers Ether’s main port and the Console port if you set one. Apps such as Jellyfin and Emby use their own ports.")},
+				{Key: "privatePort", Label: extend.T("Cluster transcode port"), Kind: KindNumber, Help: extend.T("Fixed port for cluster transcode offload. 0 picks a port automatically."), Min: F(0), Max: F(65535), Step: F(1)},
 				{Key: "machineIdentifier", Label: extend.T("Machine identifier"), Kind: KindReadonly, Help: extend.T("Generated on first run; never changes.")},
 				{Key: "homeNetworks", Label: extend.T("Home networks"), Kind: KindList, Help: extend.T("Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates."), Placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com"},
 				{Key: "trustedProxyCIDRs", Label: extend.T("Trusted reverse proxies"), Kind: KindList, Help: extend.T("IP addresses, CIDR ranges or host names of reverse proxies on other machines (such as Caddy or Nginx) whose forwarded client IP headers Ether should trust. A Docker container name such as nginx-proxy-manager also works and keeps working when the container gets a new address. Proxies on this computer are already trusted."), Placeholder: "192.168.1.5, 10.0.0.0/8"},

@@ -185,8 +185,7 @@ func (c *librariesConsole) handleLivePlay(w http.ResponseWriter, r *http.Request
 		libError(w, http.StatusNotFound, "Live playback is only available for plugin libraries")
 		return
 	}
-	svc := c.app.pluginLiveService()
-	if svc == nil || c.app.livetv == nil {
+	if c.app.livetv == nil {
 		libError(w, http.StatusServiceUnavailable, "Live playback is unavailable")
 		return
 	}
@@ -202,56 +201,36 @@ func (c *librariesConsole) handleLivePlay(w http.ResponseWriter, r *http.Request
 		libError(w, http.StatusBadRequest, "itemId is required")
 		return
 	}
-	if _, hasTab := svc.HasVisibleLiveTab(r.Context(), lib, body.Tab); !hasTab {
-		libError(w, http.StatusNotFound, "Library has no live tab")
-		return
-	}
-	stream, err := svc.Resolve(r.Context(), lib, body.ItemID)
-	if err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			libError(w, http.StatusNotFound, "Stream is offline or unavailable")
-			return
-		}
-		libError(w, http.StatusBadGateway, "Could not resolve live stream")
-		return
-	}
 	owner := c.consoleOwner(r)
 	caps := livetv.PreviewClientCaps(r)
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
 	caps.ClientID = "ether-preview-lib-" + hex.EncodeToString(rnd[:])
 
-	libID := lib.ID
-	tab := body.Tab
-	itemID := body.ItemID
-	resolve := func(resolveCtx context.Context) (livetv.DirectStreamResult, error) {
-		svc := c.app.pluginLiveService()
-		if svc == nil {
-			return livetv.DirectStreamResult{}, core.ErrNotAvailable
-		}
-		freshLib, err := c.app.libraries.Get(resolveCtx, libID)
-		if err != nil {
-			return livetv.DirectStreamResult{}, err
-		}
-		if _, hasTab := svc.HasVisibleLiveTab(resolveCtx, freshLib, tab); !hasTab {
-			return livetv.DirectStreamResult{}, core.ErrNotFound
-		}
-		freshStream, err := svc.Resolve(resolveCtx, freshLib, itemID)
-		if err != nil {
-			return livetv.DirectStreamResult{}, err
-		}
-		return livetv.DirectStreamResult{URL: freshStream.URL, Headers: freshStream.Headers}, nil
+	target := &frontend.DirectLiveTarget{LibraryID: lib.ID, Tab: body.Tab, ItemID: body.ItemID}
+	var info frontend.LiveTVSessionInfo
+	var err error
+	if c.app.liveTVRemote() {
+		in := liveTVWorkFor(r.Context(), owner)
+		in.Direct, in.Caps, in.Session = target, caps, caps.ClientID
+		info, err = callLiveTVWorker[frontend.LiveTVSessionInfo](r.Context(), c.app, "tune-preview", in)
+	} else {
+		info, err = c.app.tuneLibraryLivePreview(r.Context(), owner, target, caps, caps.ClientID)
 	}
-
-	info, err := c.app.livetv.TuneDirectStream(r.Context(), owner, livetv.DirectStream{
-		ID:      "lib-" + strconv.FormatInt(int64(lib.ID), 10) + "-" + body.ItemID,
-		Title:   stream.Title,
-		URL:     stream.URL,
-		Headers: stream.Headers,
-		Resolve: resolve,
-	}, caps, caps.ClientID)
 	if err != nil {
-		libError(w, http.StatusBadGateway, err.Error())
+		langs := r.Header.Get("Accept-Language")
+		detail := frontend.DiagnoseLiveTV("tune", err, langs)
+		status := http.StatusBadGateway
+		if detail.Code == "live_tv_worker_unavailable" {
+			status = http.StatusServiceUnavailable
+		} else if errors.Is(err, core.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		msg := frontend.LiveTVPlaybackMessage(detail.Code, detail.Stage, langs)
+		if msg == "" {
+			msg = frontend.LiveTVChannelUnavailableMessage(langs)
+		}
+		libError(w, status, msg)
 		return
 	}
 	c.liveMu.Lock()
@@ -263,9 +242,58 @@ func (c *librariesConsole) handleLivePlay(w http.ResponseWriter, r *http.Request
 
 	libJSON(w, http.StatusOK, map[string]any{
 		"id":       info.ID,
-		"title":    stream.Title,
+		"title":    info.Channel.Name,
 		"playlist": "/ether/api/libraries/" + strconv.FormatInt(int64(lib.ID), 10) + "/live/sessions/" + info.ID + "/index.m3u8",
 	})
+}
+
+// tuneLibraryLivePreview preserves owner preview access when a library tab
+// is hidden from apps. Both the first tune and any later provider reconnect
+// use the worker's Live TV session.
+func (a *App) tuneLibraryLivePreview(ctx context.Context, owner *core.User, target *frontend.DirectLiveTarget, caps core.ClientCaps, session string) (frontend.LiveTVSessionInfo, error) {
+	if target == nil || owner == nil || !owner.IsOwner {
+		return frontend.LiveTVSessionInfo{}, core.ErrUnauthorized
+	}
+	resolve := func(ctx context.Context) (frontend.LibraryLiveStream, error) {
+		svc := a.pluginLiveService()
+		if svc == nil {
+			return frontend.LibraryLiveStream{}, core.ErrNotAvailable
+		}
+		lib, err := a.libraries.Get(ctx, target.LibraryID)
+		if err != nil {
+			return frontend.LibraryLiveStream{}, err
+		}
+		if lib.Source != core.LibraryPlugin {
+			return frontend.LibraryLiveStream{}, core.ErrNotFound
+		}
+		if _, ok := svc.HasVisibleLiveTab(ctx, lib, target.Tab); !ok {
+			return frontend.LibraryLiveStream{}, core.ErrNotFound
+		}
+		return svc.Resolve(ctx, lib, target.ItemID)
+	}
+	stream, err := resolve(ctx)
+	if err != nil {
+		return frontend.LiveTVSessionInfo{}, err
+	}
+	info, err := a.livetv.TuneDirectStream(ctx, owner, livetv.DirectStream{
+		ID:    "lib-" + strconv.FormatInt(int64(target.LibraryID), 10) + "-" + target.ItemID,
+		Title: stream.Title, URL: stream.URL, Headers: stream.Headers,
+		Resolve: func(ctx context.Context) (livetv.DirectStreamResult, error) {
+			fresh, err := resolve(ctx)
+			return livetv.DirectStreamResult{URL: fresh.URL, Headers: fresh.Headers}, err
+		},
+	}, caps, session)
+	return frontend.LiveTVSessionInfo{ID: info.ID, Channel: frontend.LiveTVChannel{Name: stream.Title}}, err
+}
+
+func (c *librariesConsole) relayLivePreview(w http.ResponseWriter, r *http.Request, action string, viewer *core.User, input liveTVMediaRequest) bool {
+	if !c.app.liveTVRemote() {
+		return false
+	}
+	if err := c.app.relayLiveTVMedia(w, r, action, viewer, input); err != nil {
+		libError(w, http.StatusServiceUnavailable, "Live TV is unavailable")
+	}
+	return true
 }
 
 func (c *librariesConsole) handleLiveSessionPlaylist(w http.ResponseWriter, r *http.Request) {
@@ -279,7 +307,9 @@ func (c *librariesConsole) handleLiveSessionPlaylist(w http.ResponseWriter, r *h
 		http.NotFound(w, r)
 		return
 	}
-	c.app.livetv.ServePreviewPlaylist(w, r, id, user)
+	if !c.relayLivePreview(w, r, "preview-playlist", user, liveTVMediaRequest{ID: id}) {
+		c.app.livetv.ServePreviewPlaylist(w, r, id, user)
+	}
 }
 
 func (c *librariesConsole) handleLiveSessionRelay(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +329,9 @@ func (c *librariesConsole) handleLiveSessionRelay(w http.ResponseWriter, r *http
 		http.NotFound(w, r)
 		return
 	}
-	c.app.livetv.ServeRelaySegment(w, r, id, n, user)
+	if !c.relayLivePreview(w, r, "segment", user, liveTVMediaRequest{ID: id, Number: n}) {
+		c.app.livetv.ServeRelaySegment(w, r, id, n, user)
+	}
 }
 
 func (c *librariesConsole) handleLiveSessionResource(w http.ResponseWriter, r *http.Request) {
@@ -313,7 +345,9 @@ func (c *librariesConsole) handleLiveSessionResource(w http.ResponseWriter, r *h
 		http.NotFound(w, r)
 		return
 	}
-	c.app.livetv.ServePreviewResource(w, r, id, r.PathValue("resource"), user)
+	if !c.relayLivePreview(w, r, "preview-resource", user, liveTVMediaRequest{ID: id, Tail: r.PathValue("resource")}) {
+		c.app.livetv.ServePreviewResource(w, r, id, r.PathValue("resource"), user)
+	}
 }
 
 func (c *librariesConsole) handleLiveSessionStop(w http.ResponseWriter, r *http.Request) {
@@ -328,6 +362,6 @@ func (c *librariesConsole) handleLiveSessionStop(w http.ResponseWriter, r *http.
 		return
 	}
 	c.forgetLiveSession(id)
-	_ = c.app.livetv.Stop(r.Context(), id, user)
+	_ = (sessionLive{app: c.app, service: c.app.livetv}).Stop(r.Context(), user, id)
 	libJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

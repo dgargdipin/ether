@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -11,6 +12,97 @@ import (
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+func TestFireTV4KPlusMatroskaHLSAudioDecision(t *testing.T) {
+	const videoTarget = "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mkv&videoCodec=h264,hevc&audioCodec=aac,ac3,eac3,flac)"
+	const videoLimits = "+add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=2160)" +
+		"+add-limitation(scope=videoCodec&scopeName=hevc&type=match&name=video.colorTrc&list=bt709|smpte2084)"
+	const jocTarget = "+append-transcode-target-audio-codec(type=videoProfile&context=streaming&protocol=hls&container=mkv&audioCodec=eac3-joc)"
+	const fileJOC = "+add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=hevc&audioCodec=eac3-joc)"
+	for _, tc := range []struct {
+		name, device, model, product, extra, protocol, audio string
+		channels, wantChannels                               int
+		direct, ownerCopy, stereo, download                  bool
+		wantCodec                                            string
+	}{
+		{name: "Verity HDR10 remux", wantCodec: "eac3", wantChannels: 6},
+		{name: "Karat model only", device: "Fire TV", wantCodec: "eac3", wantChannels: 6},
+		{name: "AFTMA08C15 device only", model: "unknown", wantCodec: "eac3", wantChannels: 6},
+		{name: "AC-3 can carry 5.1", extra: strings.Replace(videoTarget, "aac,ac3,eac3,flac", "aac,ac3,flac", 1), wantCodec: "ac3", wantChannels: 6},
+		{name: "native file", direct: true},
+		{name: "Dolby Digital Plus 5.1", channels: 6},
+		{name: "Dolby Digital Plus stereo", channels: 2},
+		{name: "other Fire TV model", device: "AFTKRT", model: "other"},
+		{name: "same hardware in another player", product: "Plezy"},
+		{name: "different codec", audio: "flac"},
+		{name: "progressive Matroska", protocol: core.ProtocolHTTP},
+		{name: "DASH", protocol: core.ProtocolDASH},
+		{name: "fMP4 HLS", extra: strings.Replace(videoTarget, "container=mkv", "container=mp4", 1)},
+		{name: "download", download: true},
+		{name: "owner codec override", ownerCopy: true},
+		{name: "explicit AAC stereo", stereo: true, wantCodec: "aac", wantChannels: 2},
+		{name: "explicit Matroska HLS JOC", extra: videoTarget + jocTarget},
+		{name: "file JOC does not establish HLS support", extra: videoTarget + fileJOC, wantCodec: "eac3", wantChannels: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := Request{Product: "Plex for Amazon FireTV", Platform: "Android", Device: "AFTMA08C15",
+				Model: "karat", Version: "2026.24.1", ProfileExtra: videoTarget}
+			if tc.device != "" {
+				pr.Device = tc.device
+			}
+			if tc.model != "" {
+				pr.Model = tc.model
+			}
+			if tc.product != "" {
+				pr.Product = tc.product
+			}
+			if tc.extra != "" {
+				pr.ProfileExtra = tc.extra
+			}
+			pr.ProfileExtra += videoLimits
+			var overrides []core.ClientCapabilityOverride
+			if tc.ownerCopy {
+				overrides = []core.ClientCapabilityOverride{{Device: "AFTMA08C15", AudioCodecs: []string{"eac3"}}}
+			}
+			caps := pr.ClientCapsWith(0, overrides)
+			caps.Download = tc.download
+			opts := core.DecideOptions{Protocol: tc.protocol, DirectPlay: tc.direct, DirectStream: true, AudioStream: 1, SubtitleStream: -1}
+			if opts.Protocol == "" {
+				opts.Protocol = core.ProtocolHLS
+			}
+			caps.TranscodeAudioCodecs = streamingAudioTarget(pr.ProfileExtra, opts.Protocol)
+			if tc.stereo {
+				applyDecisionQuery(&caps, url.Values{"audioCodec": {"aac"}, "maxAudioChannels": {"2"}})
+			}
+			audio := core.StreamInfo{Index: 1, Type: "audio", Codec: "eac3", Profile: "E-AC-3+Atmos", Channels: 8, BitrateKbps: 768}
+			if tc.audio != "" {
+				audio.Codec, audio.Profile = tc.audio, ""
+			}
+			if tc.channels != 0 {
+				audio.Channels = tc.channels
+			}
+			info := core.MediaInfo{Container: "mkv", BitrateKbps: 24000, Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, ColorTransfer: "smpte2084"},
+				audio,
+			}}
+			d := transcode.Decide(info, caps, opts, transcode.Policy{})
+			wantKind := core.DecisionRemux
+			if tc.direct {
+				wantKind = core.DecisionDirectPlay
+			}
+			if d.Kind != wantKind || !d.VideoCopy || d.VideoCodec != "hevc" || d.MaxHeight != 2160 || d.ToneMap || d.AudioStream != audio.Index {
+				t.Fatalf("decision = %+v, want %s with original 2160p HDR10 HEVC and selected audio", d, wantKind)
+			}
+			if tc.wantCodec == "" {
+				if !d.AudioCopy || d.AudioCodec != audio.Codec {
+					t.Fatalf("decision = %+v, want copied %s", d, audio.Codec)
+				}
+			} else if d.Container != transcode.ContainerMatroska || d.AudioCopy || d.AudioCodec != tc.wantCodec || d.AudioChannels != tc.wantChannels {
+				t.Fatalf("decision = %+v, want Matroska with encoded %s %dch", d, tc.wantCodec, tc.wantChannels)
+			}
+		})
+	}
+}
 
 func TestFireTVAutoSourceBudgetDoesNotCapDelivery(t *testing.T) {
 	caps := core.ClientCaps{Product: "Plex for Amazon FireTV", MaxHeight: 2160}
@@ -26,6 +118,42 @@ func TestFireTVAutoSourceBudgetDoesNotCapDelivery(t *testing.T) {
 	p.caps.NoVideoTranscode = true
 	if source := p.sourceSelectionCaps(); source.MaxBitrateKbps != 0 {
 		t.Fatalf("copy-only Auto inherited the bandwidth preference as a hard limit: %+v", source)
+	}
+}
+
+func TestFireTVCubeOriginalQualityAddsNoDeliveryCap(t *testing.T) {
+	cfg := config.Defaults(t.TempDir())
+	f := newFixture(func(d *testServerDeps) {
+		setDepsConfig(d, func() config.Config { return cfg })
+	})
+	defer f.srv.Close()
+	for _, tc := range []struct {
+		endpoint   string
+		directPlay string
+	}{
+		{"decision", "1"},
+		{"start.m3u8", "0"},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			pr := &Request{User: &ownerUser, ClientID: "fire-cube", Product: "Plex for Amazon FireTV", Platform: "Android", Model: "AFTR", Remote: true,
+				ProfileExtra: "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mp4&videoCodec=h264,hevc&audioCodec=eac3)" +
+					"+add-limitation(scope=videoTranscodeTarget&scopeName=h264,hevc&type=upperBound&name=video.width&value=3840)" +
+					"+add-limitation(scope=videoTranscodeTarget&scopeName=h264,hevc&type=upperBound&name=video.height&value=2160)",
+			}
+			path := "/video/:/transcode/universal/" + tc.endpoint + "?path=/library/metadata/" + fightClub.Key.String() +
+				"&protocol=hls&videoQuality=100&videoResolution=&directStream=1&directStreamAudio=1&directPlay=" + tc.directPlay
+			r := httptest.NewRequest("GET", path, nil)
+			p, err := f.srv.parsePlayRequest(r.WithContext(withRequest(r.Context(), pr)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.caps.MaxHeight != 2160 || p.caps.MaxBitrateKbps != 0 || p.opts.MaxHeight != 0 || p.opts.MaxBitrateKbps != 0 {
+				t.Fatalf("Original quality set a delivery limit: caps=%+v options=%+v", p.caps, p.opts)
+			}
+			if p.opts.DirectPlay != (tc.directPlay == "1") || !p.opts.DirectStream {
+				t.Fatalf("loader flags changed during parsing: %+v", p.opts)
+			}
+		})
 	}
 }
 
@@ -48,8 +176,13 @@ func TestFireTV4KMaxModelDoesNotUsePhoneHeight(t *testing.T) {
 				}
 				r.Header.Set("X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=1080)+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)")
 				limited := ParseRequest(r).ClientCaps(0)
-				if limited.MaxHeight != 1080 || limited.HDR10 {
-					t.Fatalf("explicit constraints lost: %+v", limited)
+				if limited.MaxHeight != 2160 || limited.VideoMaxHeights["hevc"] != 1080 || limited.HDR10 {
+					t.Fatalf("explicit codec constraints lost: %+v", limited)
+				}
+				r.Header.Set("X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=1080)+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)")
+				limitedAll := ParseRequest(r).ClientCaps(0)
+				if limitedAll.MaxHeight != 1080 || limitedAll.HDR10 {
+					t.Fatalf("explicit wildcard constraints lost: %+v", limitedAll)
 				}
 				r.Header.Del("X-Plex-Client-Profile-Extra")
 				r.Header.Set("X-Plex-Client-Capabilities", "videoDecoders=h264{resolution:720}")

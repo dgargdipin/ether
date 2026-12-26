@@ -7,12 +7,16 @@
 # walked on every start), adds the groups owning any /dev/dri nodes so
 # VAAPI/QuickSync work without group_add, applies UMASK, then drops root for
 # good. Started with --user / user:, it runs Ether as that user unchanged.
+#
+# Every path ends by exec'ing Tini as the final user, so PID 1 never stays
+# root: Tini reaps orphaned children and forwards signals to Ether.
 set -eu
 
 ETHER=/usr/lib/ether/ether
+TINI=/usr/bin/tini
 
 if [ "$(id -u)" != 0 ]; then
-	exec "$ETHER" "$@"
+	exec "$TINI" -s -- "$ETHER" "$@"
 fi
 
 PUID=${PUID:-999}
@@ -53,6 +57,6 @@ done
 
 export HOME="${ETHER_DATA_DIR:-/config}"
 if [ -n "$groups" ]; then
-	exec setpriv --reuid="$PUID" --regid="$PGID" --groups="$groups" "$ETHER" "$@"
+	exec setpriv --reuid="$PUID" --regid="$PGID" --groups="$groups" "$TINI" -s -- "$ETHER" "$@"
 fi
-exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups "$ETHER" "$@"
+exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups "$TINI" -s -- "$ETHER" "$@"

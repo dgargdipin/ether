@@ -71,6 +71,13 @@ func (t *StreamTable) Bind(binding StreamBinding) (int64, error) {
 	if len(t.byID) >= maxPlexStreamRefs {
 		t.byID = map[int64]adapterStreamRef{}
 	}
+	if wire := core.PreparedSubtitleWireKey(binding.Info.ExternalURL); binding.Info.External && wire != "" {
+		// Only store the public match key. OpenPreparedSubtitle resolves it
+		// within the authorized viewer and current source for each read.
+		binding.Info.ExternalURL = wire
+		binding.PartID = 0
+		binding.DistinguishSubtitleIndex = false
+	}
 	slot := adapterStreamSlot(binding.Index, binding.Info)
 	if binding.Estimated && binding.Info.Type == "audio" {
 		// An estimate can have the same descriptor as a real track that
@@ -182,6 +189,25 @@ func (b *Broker) OpenSidecar(ctx context.Context, access frontend.SessionAccess,
 	if !binding.Info.External || binding.Info.ExternalURL == "" || binding.Info.Type != "subtitle" {
 		return nil, core.StreamInfo{}, core.ErrNotFound
 	}
+	if core.IsPreparedSourceTrack(binding.Info.ExternalURL) {
+		if b.deps.Playback == nil || b.deps.OpenPreparedSubtitle == nil {
+			return nil, core.StreamInfo{}, core.ErrNotFound
+		}
+		ps := b.preparedPlexSubtitleSession(viewer.ID, access.Device.ID, binding)
+		if ps == nil {
+			return nil, core.StreamInfo{}, core.ErrNotFound
+		}
+		_, format := frontend.StreamServeFrom(ctx)
+		if format == "" {
+			format = "srt"
+		}
+		reader, actual, err := b.deps.OpenPreparedSubtitle(ctx, ps, binding.Info.ExternalURL, format)
+		info := binding.Info
+		if actual != "" {
+			info.Codec = actual
+		}
+		return reader, info, err
+	}
 	var sess *brokerSession
 	if binding.SessionID != "" {
 		b.mu.Lock()
@@ -206,6 +232,34 @@ func (b *Broker) OpenSidecar(ctx context.Context, access frontend.SessionAccess,
 		return nil, core.StreamInfo{}, err
 	}
 	return reader, info, nil
+}
+
+func (b *Broker) preparedPlexSubtitleSession(viewer int64, deviceID string, binding StreamBinding) *core.PlaySession {
+	if deviceID != "" {
+		ps, ok := b.deps.Playback.SessionFor(viewer, deviceID, binding.Key)
+		if !ok || ps == nil || ps.PreparedOnly || ps.UserID != viewer || ps.ClientID != deviceID || ps.Key != binding.Key {
+			return nil
+		}
+		return ps
+	}
+	// Native Plex subtitle loaders can send only the account token. Use
+	// the uniquely matching source already opened by that viewer. A
+	// supplied device identifier is never allowed to take this path.
+	if b.deps.MatchesPreparedSubtitle == nil {
+		return nil
+	}
+	var match *core.PlaySession
+	for _, ps := range b.deps.Playback.Sessions() {
+		if ps == nil || ps.PreparedOnly || ps.UserID != viewer || ps.Key != binding.Key ||
+			!b.deps.MatchesPreparedSubtitle(ps, binding.Info.ExternalURL) {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = ps
+	}
+	return match
 }
 
 func (b *Broker) activeSidecarSession(viewer int64, deviceID string, key core.RatingKey) *brokerSession {

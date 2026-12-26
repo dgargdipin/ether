@@ -15,6 +15,9 @@ func (s *Server) timelineWatch(ctx context.Context, pr *Request, key frontend.Ra
 	if suppressTimelineWatch(ctx) {
 		return frontend.WithTimelineStored(ctx), nil, nil
 	}
+	if key.Allocated() && title != nil {
+		key = title.Key
+	}
 	state := s.state()
 	if _, supported := state.(frontend.WatchMutationWriter); !supported {
 		return ctx, nil, nil

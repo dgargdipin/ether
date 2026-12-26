@@ -59,19 +59,10 @@ func WithHWAccel(accel string) Option         { return func(c *Config) { c.HWAcc
 func WithFPS(fps int) Option                  { return func(c *Config) { c.FPS = fps } }
 func WithPartDuration(d time.Duration) Option { return func(c *Config) { c.PartDuration = d } }
 func WithPartsPerSegment(n int) Option        { return func(c *Config) { c.PartsPerSegment = n } }
-func WithBitrateKbps(kbps int) Option         { return func(c *Config) { c.BitrateKbps = kbps } }
-func WithCompositeMode(m CompositeMode) Option {
-	return func(c *Config) { c.CompositeMode = m }
-}
 func WithPlaySwitchDebounce(d time.Duration) Option {
 	return func(c *Config) { c.PlaySwitchDebounce = d }
 }
-func WithMinPlayHandoffDuration(d time.Duration) Option {
-	return func(c *Config) { c.MinPlayHandoffDuration = d }
-}
-func WithStreamMounter(m StreamMounter) Option { return func(c *Config) { c.Mount = m } }
-func WithBaseURL(u string) Option              { return func(c *Config) { c.BaseURL = u } }
-func WithEncoderDisabled(off bool) Option      { return func(c *Config) { c.DisableEncoder = off } }
+func WithEncoderDisabled(off bool) Option { return func(c *Config) { c.DisableEncoder = off } }
 
 func defaultConfig(opts ...Option) Config {
 	cfg := Config{

@@ -1,13 +1,5 @@
 import { copyText } from "../../components/CopyButton";
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-  Badge,
-  Button,
-  Spinner,
-  cn,
-} from "@braedonsaunders/appkit-ui";
+import { Alert, AlertDescription, AlertTitle, Badge, Button, cn } from "@braedonsaunders/appkit-ui";
 import {
   Archive,
   Boxes,
@@ -30,14 +22,22 @@ import {
   restartHow,
   useRestartPlan,
 } from "../../components/RestartDrawer";
-import { DoneHero, ServerProgress, useServerReconnect } from "../../components/ServerProgress";
+import {
+  DoneHero,
+  RestoreProgress,
+  ServerProgress,
+  useServerReconnect,
+} from "../../components/ServerProgress";
 import { ViewerImpact } from "../../components/ViewerImpact";
 import { t, tx } from "../../i18n";
-import { ApiError, errorMessage } from "../../lib/api";
+import { ApiError } from "../../lib/api";
 import { formatBytes, formatDateTime, relativeTime } from "../../lib/format";
 import {
   isEncryptedBackup,
+  isPasswordError,
+  newerBackupWarning,
   restoreApi,
+  restoreErrorMessage,
   type RestoreReport,
   type StagedBackup,
 } from "../../lib/ops";
@@ -46,7 +46,7 @@ import { BackupMediaWarning } from "./RestoreReport";
 
 /** What the owner chose to restore. */
 export type RestoreSource =
-  | { kind: "snapshot"; name: string }
+  | { kind: "snapshot"; name: string; created?: string; size?: number }
   | { kind: "upload"; file: File; password?: string }
   | { kind: "undo"; restoredAt: string };
 
@@ -58,18 +58,22 @@ type Stage =
   | { name: "failed"; error: unknown }
   | { name: "restoring"; waitForIdle: boolean };
 
-/** The backup about to be restored, as a card. */
-function BackupCard({
+/** The backup about to be restored or inspected, as a card. */
+export function BackupCard({
   title,
   created,
+  etherVersion,
   size,
   logical,
+  location,
   icon = <Archive size={18} />,
 }: {
   title: string;
   created?: string;
+  etherVersion?: string;
   size?: number;
   logical?: boolean;
+  location?: string;
   icon?: ReactNode;
 }) {
   return (
@@ -90,12 +94,16 @@ function BackupCard({
               date: formatDateTime(created),
               ago: relativeTime(new Date(created)),
             })}
+            {etherVersion ? ` · ${t("Ether {version}", { version: etherVersion })}` : null}
           </p>
         ) : null}
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {size ? <Badge variant="secondary">{formatBytes(size)}</Badge> : null}
-          {logical ? <Badge variant="info">{t("From a cluster")}</Badge> : null}
-        </div>
+        {size || logical || location ? (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {size ? <Badge variant="secondary">{formatBytes(size)}</Badge> : null}
+            {location ? <Badge variant="secondary">{location}</Badge> : null}
+            {logical ? <Badge variant="info">{t("From a cluster")}</Badge> : null}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -126,6 +134,12 @@ export function RestoreDrawer({
   const plan = useRestartPlan(open);
   const [stage, setStage] = useState<Stage>({ name: "checking" });
   const [password, setPassword] = useState("");
+  const [upload, setUpload] = useState<number | null>(null);
+  const checking = useServerReconnect({
+    baseline: null,
+    enabled: open && stage.name === "checking",
+    stopWhenReady: false,
+  });
   const [waitForIdle, setWaitForIdle] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -139,23 +153,26 @@ export function RestoreDrawer({
   const check = async (src: RestoreSource, pw: string) => {
     setStage({ name: "checking" });
     setError(null);
+    setUpload(src.kind === "upload" ? 0 : null);
     try {
       const st =
         src.kind === "snapshot"
           ? await restoreApi.stageSnapshot(src.name)
           : src.kind === "upload"
-            ? await restoreApi.stageUpload(src.file, pw)
+            ? await restoreApi.stageUpload(src.file, pw, setUpload)
             : null;
       staged.current = st;
       setPassword("");
       setStage(st && !oneClick ? { name: "guided", staged: st } : { name: "confirm", staged: st });
     } catch (e) {
-      if (src.kind === "upload" && e instanceof ApiError && e.code === "bad_password") {
+      if (src.kind === "upload") {
         setStage({ name: "password" });
         setError(e);
         return;
       }
       setStage({ name: "failed", error: e });
+    } finally {
+      setUpload(null);
     }
   };
 
@@ -235,6 +252,7 @@ export function RestoreDrawer({
     stage.name === "confirm" || stage.name === "guided"
       ? (stage.staged?.created ?? (undo ? source.restoredAt : undefined))
       : undefined;
+  const displayError = error ? new Error(restoreErrorMessage(error)) : null;
 
   let body: ReactNode;
   let footer: ReactNode = null;
@@ -264,7 +282,7 @@ export function RestoreDrawer({
               autoFocus
               spellCheck={false}
               value={password}
-              aria-invalid={error ? true : undefined}
+              aria-invalid={isPasswordError(error) ? true : undefined}
               aria-describedby="restore-password-help"
               onChange={(e) => setPassword(e.currentTarget.value)}
             />
@@ -272,7 +290,7 @@ export function RestoreDrawer({
               {t("The password chosen when this backup was downloaded. Ether doesn't keep it.")}
             </p>
           </div>
-          <MutationError error={error} />
+          <MutationError error={displayError} title={t("This backup can't be restored")} />
         </form>
       );
       footer = (
@@ -288,16 +306,13 @@ export function RestoreDrawer({
       break;
     case "checking":
       body = (
-        <div className="grid min-h-64 place-items-center text-center" role="status">
-          <div className="space-y-3">
-            <Spinner size={24} label={t("Checking the backup")} />
-            <p className="text-sm font-medium text-fg">{t("Checking the backup…")}</p>
-            <p className="mx-auto max-w-xs text-sm text-fg-muted">
-              {t(
-                "Ether unlocks it, verifies every file's checksum and checks the database before anything changes.",
-              )}
-            </p>
-          </div>
+        <div className="space-y-4">
+          {source.kind === "upload" ? (
+            <BackupCard title={source.file.name} size={source.file.size} />
+          ) : source.kind === "snapshot" ? (
+            <BackupCard title={source.name} created={source.created} size={source.size} />
+          ) : null}
+          <RestoreProgress status={checking.status} upload={upload} />
         </div>
       );
       footer = (
@@ -313,14 +328,19 @@ export function RestoreDrawer({
         <Alert variant="destructive" role="alert">
           <AlertTitle>{t("This backup can't be restored")}</AlertTitle>
           <AlertDescription>
-            <span className="block">{errorMessage(stage.error)}</span>
+            <span className="block">{restoreErrorMessage(stage.error)}</span>
             <span className="mt-2 block">{t("Nothing on your server was changed.")}</span>
           </AlertDescription>
         </Alert>
       );
       footer = (
-        <div className="flex w-full justify-end">
-          <Button onClick={close}>{t("Close")}</Button>
+        <div className="flex w-full justify-end gap-2">
+          <Button variant={source.kind === "snapshot" ? "outline" : "default"} onClick={close}>
+            {t("Close")}
+          </Button>
+          {source.kind === "snapshot" ? (
+            <Button onClick={() => void check(source, "")}>{t("Try again")}</Button>
+          ) : null}
         </div>
       );
       break;
@@ -350,10 +370,12 @@ export function RestoreDrawer({
               title={stage.staged?.source || t("Uploaded backup")}
               created={stage.staged?.created}
               size={stage.staged?.size}
+              etherVersion={stage.staged?.etherVersion}
               logical={stage.staged?.logical}
             />
           )}
           {stage.staged ? <BackupMediaWarning {...stage.staged} /> : null}
+          {stage.staged ? <BackupCompatibilityText backup={stage.staged} /> : null}
           <section aria-labelledby="restore-what" className="space-y-3">
             <h3 id="restore-what" className="text-sm font-medium text-fg">
               {t("What happens")}
@@ -401,7 +423,7 @@ export function RestoreDrawer({
             waitForIdle={waitForIdle}
             onWaitForIdle={setWaitForIdle}
           />
-          <MutationError error={error} />
+          <MutationError error={displayError} title={t("This backup can't be restored")} />
         </div>
       );
       footer = (
@@ -533,6 +555,11 @@ function ReportSummary({ report }: { report: RestoreReport }) {
   );
 }
 
+function BackupCompatibilityText({ backup }: { backup: StagedBackup }) {
+  const warning = newerBackupWarning(backup);
+  return warning ? <p className="text-sm font-medium text-warning">{warning}</p> : null;
+}
+
 function GuidedRestore({
   staged,
   standalonePostgres,
@@ -547,9 +574,11 @@ function GuidedRestore({
         title={staged.source || t("Uploaded backup")}
         created={staged.created}
         size={staged.size}
+        etherVersion={staged.etherVersion}
         logical={staged.logical}
       />
       <BackupMediaWarning {...staged} />
+      <BackupCompatibilityText backup={staged} />
       {standalonePostgres ? (
         <div className="space-y-4 text-sm text-fg-muted">
           <Alert variant="info">

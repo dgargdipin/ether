@@ -9,6 +9,7 @@ import { createFakeServer } from "./server";
 export function installMockBackend(): void {
   // `?cluster` previews the owner UI as a node of a cluster.
   const params = new URLSearchParams(window.location.search);
+  const viewerPortal = params.has("viewerPortal");
   const clusterFollower = params.has("clusterFollower");
   const cluster = params.has("cluster") || clusterFollower;
   // `?startup=migrating` (or `failed:database_corrupt`, …) previews the
@@ -23,7 +24,11 @@ export function installMockBackend(): void {
   const recording = params.get("recording");
   const rooms = params.get("watchTogether");
   const watchTogether =
-    rooms === "open" || rooms === "empty" || rooms === "off" ? rooms : undefined;
+    rooms === "open" || rooms === "empty" || rooms === "off"
+      ? rooms
+      : viewerPortal
+        ? "open"
+        : undefined;
   const fake = createFakeServer({
     watchTogether,
     recording: recording === "finished" || recording === "expired" ? recording : undefined,
@@ -31,9 +36,10 @@ export function installMockBackend(): void {
     latencyMs: 120,
     household: params.get("household") ?? undefined,
     arrDemo: params.has("arrDemo"),
-    ownerContact: params.has("ownerContact"),
+    viewerPortal,
+    ownerContact: viewerPortal || params.has("ownerContact"),
     sharedDatabaseFolder: params.has("sharedDatabaseFolder"),
-    viewerReports: params.has("viewerReports"),
+    viewerReports: viewerPortal || params.has("viewerReports"),
     bootstrap: params.has("ownerSignIn")
       ? {
           authenticated: false,
@@ -70,19 +76,31 @@ export function installMockBackend(): void {
     onAirLayout: params.get("onair") ?? undefined,
     householdAudio: true,
     liveProviderDemo: params.get("sessions") === "live",
-    screenFitDemo: params.get("mock") === "screen-fit",
     remoteBudgetDemo: !["single", "encode-speed"].includes(params.get("sessions") ?? ""),
     encodeSpeedDemo: params.get("sessions") === "encode-speed",
     viewerConnectionDemo: params.getAll("sessions").includes("viewer-connection"),
     pausedSessionDemo: params.getAll("sessions").includes("paused"),
     cluster,
     clusterFollower,
+    liveTVWorker: params.get("liveTVWorker"),
     databaseMove: params.get("databaseMove") ?? undefined,
     clusterSetupFailed: params.get("clusterSetup") === "failed",
     startup: params.get("startup") ?? undefined,
     viewers: Number(params.get("viewers") ?? 0),
     opsPace: params.has("opsPace") ? Number(params.get("opsPace")) : undefined,
     damagedDatabase: params.has("damaged"),
+    upgradingDatabase: params.has("upgrading"),
+    // `?upgrading=failed` previews an update with a step that did not work.
+    upgradeStepFailed: params.get("upgrading") === "failed",
+    upgradeProgress: params.get("upgrading") === "progress",
+    upgradeWaits: params.get("upgrading") === "waits",
+    databaseShrink: params.get("shrink") ?? undefined,
+    // `?dbcheck=running` previews a database check that is still running,
+    // `?dbcheck=failed` one that could not run.
+    databaseCheck: params.get("dbcheck") ?? undefined,
+    cacheFolderFallback: params.has("cacheFolderFallback"),
+    windowsCache: params.has("windowsCache"),
+    nasError: params.get("nasError") ?? undefined,
     cacheRestart: params.has("cacheRestart"),
     restore: params.get("restore") ?? undefined,
     prerolls: params.has("prerolls"),
@@ -303,6 +321,8 @@ export function installMockBackend(): void {
     };
     c.subdl = { enabled: true, apiKey: "[configured]" };
     c.subsource = { enabled: true, apiKey: "[configured]" };
+    c.napisy24 = { enabled: true };
+    c.napiprojekt = { enabled: true };
     c.markers = { ...c.markers, theIntroDb: true, apiKey: "[configured]" };
     c.remuxdb = { enabled: true, baseUrl: "" };
     c.posters = {

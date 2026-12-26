@@ -19,6 +19,7 @@ import (
 // honor parent-show rating inheritance when filtering episodes, stop once limit
 // allowed programmes are found, and abort cleanly when ctx is cancelled.
 func TestSearchLiveTVBatchesPolicyAndStopsAtLimit(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	db := store.OpenTest(t)
@@ -106,18 +107,24 @@ func TestSearchLiveTVBatchesPolicyAndStopsAtLimit(t *testing.T) {
 	// followed by 120 distinct PG movies.
 	host := liveTVHost{s: s}
 	owner := &core.User{ID: 1, IsOwner: true}
-	for deadline := time.Now().Add(3 * time.Second); ; {
-		hits, e := host.SearchLiveTV(ctx, owner, "zzzz", 5)
-		if e != nil {
-			t.Fatal(e)
+	first, err := host.SearchLiveTV(ctx, owner, "zzzz", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Partial {
+		s.searchMu.Lock()
+		done := s.searchDone
+		s.searchMu.Unlock()
+		if done != nil {
+			<-done
 		}
-		if !hits.Partial {
-			break
+		hits, err := host.SearchLiveTV(ctx, owner, "zzzz", 5)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
+		if hits.Partial {
 			t.Fatal("search index did not become ready")
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/articleprefix"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/stream"
 )
@@ -295,7 +296,7 @@ func shortRangeFailsOver(t *testing.T, fail error) {
 	err := h.m.streamClientRange(context.Background(), w, s, g, 1000, 50, false, true, newProvisionalGrant(g))
 	// The failover is the ordinary one: this harness's other release
 	// needs a new playback decision, so the range then ends for it.
-	if errors.Is(err, errUnconfirmed) || len(w.bytes()) != 0 || s.current() == g || src.calls.Load() != 1 {
+	if errors.Is(err, articleprefix.ErrUnconfirmed) || len(w.bytes()) != 0 || s.current() == g || src.calls.Load() != 1 {
 		t.Fatalf("err %v, %d bytes written, switched %v, %d early reads", err, len(w.bytes()), s.current() != g, src.calls.Load())
 	}
 }

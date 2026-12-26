@@ -4,6 +4,7 @@ package caps
 import (
 	"context"
 	"mime"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/clientreg"
@@ -70,6 +71,8 @@ type DeviceProfile struct {
 	SubtitleProfiles                          []SubtitleProfile    `json:"SubtitleProfiles"`
 	ContainerProfiles                         []ContainerProfile   `json:"ContainerProfiles"`
 	CodecProfiles                             []CodecProfile       `json:"CodecProfiles"`
+	MaxWidth                                  int                  `json:"MaxWidth,omitempty"`
+	MaxHeight                                 int                  `json:"MaxHeight,omitempty"`
 	MaxStreamingBitrate                       int                  `json:"MaxStreamingBitrate"`
 	AlwaysUseMostCompatibleTranscodingProfile bool                 `json:"AlwaysUseMostCompatibleTranscodingProfile"`
 	MaxStaticBitrate                          int                  `json:"MaxStaticBitrate"`
@@ -203,6 +206,7 @@ func preserveProfiles(p DeviceProfile) *core.ClientCapabilityProfiles {
 func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DeviceProfile, protocolInfo []string, userAgent string) (core.ClientCaps, error) {
 	c := core.ClientCaps{Protocol: device.Protocol, Product: device.Product, Platform: device.Platform, Version: device.Version, Device: device.Device, DeviceName: device.DeviceName, ClientID: device.ClientID, MaxHeight: device.MaxHeight, MaxBitrateKbps: device.MaxBitrateKbps, HDR10: device.HDR10, DolbyVision: device.DolbyVision}
 	c.Profiles = preserveProfiles(profile)
+	addVelaEmbeddedSubtitles(device, profile, c.Profiles)
 	c.HLSSelectTextAsEmbedded = jellyfinAndroidEmbeddedHLSText(device, profile)
 	normalizeRokuStereoHLS(c.Protocol, c.Product, c.Profiles)
 	c.Remote, c.Download = device.Remote, device.Download
@@ -284,6 +288,28 @@ func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DevicePro
 		}
 	}
 	return c, nil
+}
+
+// Vela 0.3.8 sends only its external subtitle format over Jellyfin, even when
+// its original-file profile comes from the Apple AetherEngine. Its native
+// client sends no Platform header. Match that decoder declaration as well as
+// the client identity, leaving explicit subtitle choices in newer profiles.
+func addVelaEmbeddedSubtitles(device DeviceInfo, profile DeviceProfile, out *core.ClientCapabilityProfiles) {
+	if device.Protocol != "jellyfin" || !strings.EqualFold(device.Product, "Vela") ||
+		!strings.EqualFold(profile.Name, "Vela") || out == nil || len(out.Subtitles) != 1 ||
+		out.Subtitles[0].Format != "vtt" || out.Subtitles[0].Method != "external" {
+		return
+	}
+	for _, direct := range out.DirectPlay {
+		if direct.MediaType != "video" || !slices.Contains(direct.Containers, "mkv") ||
+			!slices.Contains(direct.AudioCodecs, "pcm_bluray") || !slices.Contains(direct.AudioCodecs, "wmalossless") {
+			continue
+		}
+		for _, codec := range []string{"pgs", "vobsub", "dvbsub"} {
+			out.Subtitles = append(out.Subtitles, core.ClientSubtitleProfile{Format: codec, Method: "embed", Container: "mkv"})
+		}
+		return
+	}
 }
 
 // Jellyfin for Android's native track selector uses player group positions

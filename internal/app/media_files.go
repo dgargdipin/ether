@@ -7,16 +7,16 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/blobcache"
-	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
 func (a *App) openMediaFiles(disk segcache.DiskUsageFunc) error {
 	dir := filepath.Join(a.cache.Directory(), "plugin-media")
 	legacy := filepath.Join(a.opts.DataDir, "blobcache")
-	persistent := a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache)
-	if persistent && !a.cache.Shared() {
+	persistent := a.cache.HasDiskBackend()
+	if persistent && !a.cache.Shared() && a.cacheStartupIssue == nil {
 		// A same-volume rename adopts the complete store, including open-ended
 		// resumable downloads and index metadata, without copying media.
 		if src, err := os.Lstat(legacy); err == nil && src.IsDir() {
@@ -25,19 +25,26 @@ func (a *App) openMediaFiles(disk segcache.DiskUsageFunc) error {
 			}
 		}
 	}
+	shared, checkVolume := a.cache.Shared(), a.cache.CheckVolume
+	if a.cache.NASDiskUsage() != nil {
+		shared, checkVolume = false, nil
+		disk = func() (int64, int64, error) { return admin.DiskUsage(dir) }
+	}
 	files, err := blobcache.Open(dir, blobcache.Options{
 		Disabled:        !persistent,
 		SweepPeriod:     -1,
 		DiskUsage:       disk,
 		Unified:         true,
-		Shared:          a.cache.Shared(),
-		CheckVolume:     a.cache.CheckVolume,
+		Shared:          shared,
+		CheckVolume:     checkVolume,
 		PoolCapacity:    a.cache.MediaFileCapacity,
-		MakeFileRoom:    a.cache.MakeFileRoom,
-		MakeStagingRoom: a.cache.MakeStagingRoom,
+		PrepareFileRoom: a.cache.PrepareFileRoom,
 	})
 	if err != nil {
 		return err
+	}
+	if a.cache.NASDiskUsage() != nil {
+		a.cache.SetFileDiskUsage(disk)
 	}
 	a.mediaFiles = files
 	a.cache.SetFilePool(files)
@@ -51,7 +58,7 @@ func (a *App) openMediaFiles(disk segcache.DiskUsageFunc) error {
 // Cross-volume import reads, copies and verifies cached media. Even one
 // file can be large, so only do this after the listener is ready.
 func (a *App) importLegacyMediaFiles(ctx context.Context) {
-	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
+	if !a.cache.HasDiskBackend() || a.cacheStartupIssue != nil {
 		return
 	}
 	legacy := filepath.Join(a.opts.DataDir, "blobcache")

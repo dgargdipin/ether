@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 )
 
@@ -18,7 +19,7 @@ import (
 // (Trakt no longer issues one to new apps) and is only exercised when a
 // viewer connects their account.
 func Test(ctx context.Context, cfg config.Trakt) error {
-	return test(ctx, &http.Client{Timeout: 10 * time.Second}, defaultBaseURL, cfg)
+	return test(ctx, egress.Client(egress.CapMetadata, 10*time.Second), defaultBaseURL, cfg)
 }
 
 func test(ctx context.Context, hc *http.Client, base string, cfg config.Trakt) error {

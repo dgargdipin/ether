@@ -30,3 +30,22 @@ type AiredEpisodeTally = core.AiredEpisodeTally
 type AiredEpisodeTallyReader interface {
 	AiredEpisodeTallies(context.Context, int64, []RatingKey, time.Time, []RatingKey) (map[RatingKey]AiredEpisodeTally, error)
 }
+
+// HomeEpisodeGroup is a viewer's stored episode presentation for a Home card.
+type HomeEpisodeGroup struct {
+	Counts    map[int]core.EpisodeTally
+	Seasons   []Title
+	Episodes  []Title
+	Positions map[RatingKey]HomeEpisodePosition
+}
+
+type HomeEpisodePosition struct {
+	Season, Episode int
+	Name            string
+}
+
+// HomeEpisodeOrder supplies committed groups to Home candidate and render passes.
+type HomeEpisodeOrder interface {
+	HomeGrouped(context.Context, *Viewer, []RatingKey) (map[RatingKey]bool, error)
+	HomeGroups(context.Context, *Viewer, []RatingKey) (map[RatingKey]HomeEpisodeGroup, error)
+}

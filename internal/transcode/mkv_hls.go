@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -34,10 +35,13 @@ func HLSContainer(caps core.ClientCaps, videoCodec, audioCodec string) string {
 	// Jellyfin and Emby carry HEVC in MPEG-TS for a client whose transcoding
 	// profile offers only TS (Jellyfin for Android and Android TV, Wholphin,
 	// Streamyfin). Forcing fMP4 there broke the declared profile and turned a
-	// cheap HEVC remux into a 4K H.264 encode. Apple players cannot decode
-	// HEVC in TS and keep fMP4.
-	if ts && videoCodec == "hevc" && (caps.Protocol == "jellyfin" || caps.Protocol == "emby") && !appleClient(caps) && segmentContainer("", audioCodec) == ContainerMPEGTS {
-		return ContainerMPEGTS
+	// cheap HEVC remux into a 4K H.264 encode.
+	if ts && videoCodec == "hevc" && (caps.Protocol == "jellyfin" || caps.Protocol == "emby") && segmentContainer("", audioCodec) == ContainerMPEGTS {
+		// Infuse uses its own player and explicitly lists HEVC in its TS
+		// target. Other Apple players still require fMP4 for HEVC.
+		if !appleClient(caps) || (clientreg.InfuseJellyfin(caps.Product) && caps.SupportsVideo("hevc")) {
+			return ContainerMPEGTS
+		}
 	}
 	return segmentContainer(videoCodec, audioCodec)
 }

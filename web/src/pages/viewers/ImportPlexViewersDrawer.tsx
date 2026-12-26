@@ -371,6 +371,7 @@ export function ImportPlexViewersDrawer({
   const effectiveFilter: CandidateFilter = filterChips.some((c) => c.value === activeFilter)
     ? activeFilter
     : "all";
+  const matchAccountLabel = t("Match account to existing viewer");
 
   const renderAccountRow = (srv: PlexCandidateServer, acct: PlexCandidateAccount) => {
     const key = `${acct.serverId}:${acct.accountId}`;
@@ -398,7 +399,9 @@ export function ImportPlexViewersDrawer({
               ) : null}
               {acct.isOwner ? <Badge variant="secondary">{t("Server owner")}</Badge> : null}
               {!acct.isOwner && isHomeUser(acct) ? (
-                <Badge variant="info">{managedHome ? t("Managed Home user") : t("Home")}</Badge>
+                <Badge variant="info">
+                  {managedHome ? t("Managed Home user") : t("Plex Home")}
+                </Badge>
               ) : null}
               {!acct.isOwner && hasSource(acct, "ether_share") ? (
                 <Badge variant="success">{t("Shared on Ether")}</Badge>
@@ -462,11 +465,12 @@ export function ImportPlexViewersDrawer({
                   <Plus size={12} /> {t("Add as viewer")}
                 </Button>
 
-                <div className="w-48">
+                <div className="w-48 max-w-full" title={matchAccountLabel}>
                   <Select
                     value={0}
                     disabled={isBusy}
-                    aria-label={t("Match account to existing viewer")}
+                    aria-label={matchAccountLabel}
+                    sheetTitle={matchAccountLabel}
                     onChange={(e) => void matchExisting(acct, Number(e.currentTarget.value))}
                   >
                     <option value={0}>{t("Match existing…")}</option>
@@ -495,7 +499,8 @@ export function ImportPlexViewersDrawer({
         {needsHomeShare ? (
           <p className="text-xs text-fg-muted">
             {t(
-              "Share the Ether server with this profile on plex.tv › Manage Library Access, then Sync shared users.",
+              "On plex.tv, share the Ether server with this profile under {access}. Then choose {sync}.",
+              { access: t("Manage Library Access"), sync: t("Sync shared users") },
             )}
           </p>
         ) : null}
@@ -520,12 +525,7 @@ export function ImportPlexViewersDrawer({
   };
 
   return (
-    <Drawer
-      open={open}
-      onClose={onClose}
-      title={t("Import users from connected Plex servers")}
-      size="lg"
-    >
+    <Drawer open={open} onClose={onClose} title={t("Import from Plex")} size="lg">
       <div className="space-y-5">
         <p className="text-sm text-fg-muted">
           {t(
@@ -533,7 +533,7 @@ export function ImportPlexViewersDrawer({
           )}
         </p>
 
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-bg-subtle p-3 text-xs text-fg-muted">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-bg-subtle p-3 text-xs text-fg-muted">
           <span>
             {t(
               "Libraries are automatically shared when imported. You can also view or manage access directly on Plex.tv.",
@@ -589,7 +589,7 @@ export function ImportPlexViewersDrawer({
               />
               <Input
                 className="pl-9"
-                placeholder={t("Search by account name or Plex username…")}
+                placeholder={t("Search…")}
                 aria-label={t("Search by account name or Plex username")}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -603,7 +603,11 @@ export function ImportPlexViewersDrawer({
                     {t("{count} unmapped accounts available", { count: bulkImportCount })}
                   </p>
                   <p className="text-xs text-fg-muted">
-                    {t("Found across {count} connected servers", { count: servers.length })}
+                    {tn(
+                      servers.length,
+                      "Found on {count} connected server",
+                      "Found across {count} connected servers",
+                    )}
                   </p>
                 </div>
                 <Button

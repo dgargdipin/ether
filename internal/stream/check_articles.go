@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releasename"
 )
 
 // MaxArticleCheckSamples is the hard ceiling on articles sampled by one
@@ -58,6 +59,9 @@ func (e *Engine) CheckFileArticles(ctx context.Context, releaseID string, nzbDat
 	ctx = context.WithValue(ctx, healthWorkKey{}, true)
 
 	rel, err := e.acquire(nzbData, releaseID)
+	if errors.Is(err, core.ErrNotMediaFile) {
+		return core.UsenetCheckResult{Reason: core.ReasonNotMediaFile}, nil
+	}
 	if err != nil {
 		return core.UsenetCheckResult{}, err
 	}
@@ -72,6 +76,9 @@ func (e *Engine) CheckFileArticles(ctx context.Context, releaseID string, nzbDat
 		pf := rel.articleCheckFile(target)
 		if pf == nil {
 			return core.UsenetCheckResult{}, core.ErrWrongContent
+		}
+		if releasename.IsExecutableFile(pf.Name()) {
+			return core.UsenetCheckResult{Reason: core.ReasonNotMediaFile}, nil
 		}
 		files = []*postedFile{pf}
 		rel.infoMu.RLock()

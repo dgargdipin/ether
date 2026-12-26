@@ -110,20 +110,6 @@ func generatedStream(id, lang, label string) core.StreamInfo {
 	return core.StreamInfo{Type: "subtitle", Codec: "srt", Language: lang, Title: label, External: true, ExternalURL: URLPrefix + id}
 }
 
-// StreamByFileID returns a generated or picked sidecar already on disk.
-// It does not download anything.
-func (s *Service) StreamByFileID(title *core.Title, fileID int64) (core.StreamInfo, bool) {
-	if s == nil || title == nil || s.dir == "" || fileID == 0 {
-		return core.StreamInfo{}, false
-	}
-	for _, e := range s.titleSelections(title.Key) {
-		if e.sel.FileID == fileID {
-			return sidecarStream(0, e.sel.languageOr(e.lang), e.sel), true
-		}
-	}
-	return core.StreamInfo{}, false
-}
-
 // SourceText selects a full cached subtitle and reads its effective cues.
 func (s *Service) SourceText(key core.RatingKey, except string) (lang, text string, ok bool) {
 	lang, text, input := s.TranslationSource(context.Background(), key, except, "")

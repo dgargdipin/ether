@@ -3,10 +3,14 @@ package admin
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
@@ -58,7 +63,7 @@ func (h *Handler) handleCatalogExternal(w http.ResponseWriter, r *http.Request) 
 	}
 	items := []card{}
 	for _, t := range ext.TitlesByIMDB(r.Context(), ids) {
-		items = append(items, card{CardFor(t), t.IDs.IMDB})
+		items = append(items, card{h.cardFor(r, t), t.IDs.IMDB})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -177,6 +182,10 @@ func (h *Handler) handleCatalogBrowse(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if p.Get("describe") == "1" {
+		h.writeCatalogDescription(w, r, q.Filter, browser)
+		return
+	}
 	if p.Get("countOnly") == "1" {
 		if c, ok := h.deps.CatalogHelper.(interface {
 			ConsoleCount(context.Context, core.Filter) (int, bool, error)
@@ -229,7 +238,38 @@ func (h *Handler) handleCatalogBrowse(w http.ResponseWriter, r *http.Request) {
 	if q.CursorPage && hasMore && len(page.Items) > 0 {
 		nextCursor = encodeCatalogCursor(q, page.Items[len(page.Items)-1].Key)
 	}
-	cards := cardsFor(page.Items)
+	titleQuery := false
+	if q.Filter.Query != "" {
+		// Keep the cursor in the original browse order. The response can
+		// promote whole-title matches within the fetched page.
+		titleQuery = catalog.RankTitleNames(q.Filter.Query, page.Items) != catalog.UnmatchedTitleName
+		if p.Get("lexical") == "1" && !titleQuery && q.AfterKey == 0 && !core.IsShortSearch(q.Filter.Query) {
+			// Preserve the browse cursor and supplement the first page with
+			// local fuzzy results, projected through the same filters.
+			searchCtx, stop := context.WithTimeout(core.WithSearchLocalOnly(core.WithLocalResponse(ctx)), 220*time.Millisecond)
+			defer stop()
+			matches, searchErr := h.deps.CatalogHelper.SearchTitles(searchCtx, q.Filter.Query, q.Filter.Type, requestedLimit)
+			if searchErr == nil {
+				rank := catalog.TitleNameMatcher(q.Filter.Query)
+				visible, filterErr := projectCatalogCandidates(searchCtx, browser, q.Filter, matches)
+				if filterErr == nil {
+					seen := make(map[core.RatingKey]bool, len(visible))
+					for _, title := range visible {
+						titleQuery = titleQuery || rank(title) != catalog.UnmatchedTitleName
+						seen[title.Key] = true
+					}
+					for _, title := range page.Items {
+						if !seen[title.Key] {
+							visible = append(visible, title)
+						}
+					}
+					page.Items = visible[:min(requestedLimit, len(visible))]
+					page.Total = max(page.Total, len(page.Items))
+				}
+			}
+		}
+	}
+	cards := h.cardsFor(r, page.Items)
 	if h.deps.CatalogPoster != nil {
 		for i, title := range page.Items {
 			if !title.Key.IsPluginKey() && (title.Type == core.TypeMovie || title.Type == core.TypeShow) &&
@@ -238,7 +278,7 @@ func (h *Handler) handleCatalogBrowse(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": cards, "total": page.Total, "totalExact": !q.NoTotal, "hasMore": hasMore, "nextCursor": nextCursor})
+	writeJSON(w, http.StatusOK, map[string]any{"items": cards, "total": page.Total, "totalExact": !q.NoTotal, "hasMore": hasMore, "nextCursor": nextCursor, "titleQuery": titleQuery})
 }
 
 // ImageProxy serves TMDB artwork by path at the TMDB size covering w.
@@ -378,10 +418,21 @@ func (h *Handler) handleGeneratedImage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func cardsFor(ts []core.Title) []TitleCard {
+func (h *Handler) cardFor(r *http.Request, t core.Title) TitleCard {
+	card := CardFor(t)
+	if pluginID := t.ItemRef.Plugin(); t.Key.IsPluginKey() && pluginID != "" &&
+		h.deps.PluginArtwork != nil && r.Header.Get("X-Ether-Scoped-Artwork") == "1" {
+		key := h.deps.Config.DerivedKey(PluginArtworkProxyKey)
+		card.Poster = PluginArtworkProxyURL(key, pluginID, card.Poster)
+		card.Backdrop = PluginArtworkProxyURL(key, pluginID, card.Backdrop)
+	}
+	return card
+}
+
+func (h *Handler) cardsFor(r *http.Request, ts []core.Title) []TitleCard {
 	out := make([]TitleCard, 0, len(ts))
 	for _, t := range ts {
-		out = append(out, CardFor(t))
+		out = append(out, h.cardFor(r, t))
 	}
 	return out
 }
@@ -409,31 +460,71 @@ func (h *Handler) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 		limit = 20
 	}
 	typ := mediaTypeParam(q.Get("type"))
+	if q.Get("describe") == "1" {
+		h.writeCatalogDescription(w, r, core.Filter{Type: typ, Query: q.Get("q")}, nil)
+		return
+	}
 	withOrder := typ == core.TypeShow && q.Get("episodeOrder") == "1" && h.deps.TitleManagement != nil
 	if withOrder {
 		limit = min(limit, 15)
+	}
+	commandSearch := typ == "" && q.Get("includeEpisodes") == "1"
+	window := limit
+	if commandSearch {
+		window = min(100, max(24, 4*limit))
 	}
 	ctx := core.WithLocalResponse(core.WithExplicitSearch(r.Context()))
 	var (
 		items []core.Title
 		err   error
 	)
-	if (q.Get("all") == "1" || q.Get("all") == "true") && h.deps.CatalogHelper != nil {
+	readCtx := ctx
+	var episodeRead <-chan []core.Title
+	if commandSearch {
+		if search, ok := h.deps.CatalogHelper.(interface {
+			SearchEpisodeTitles(context.Context, string, int) ([]core.Title, error)
+		}); ok {
+			episodeRead = frontend.StartSearchRead(readCtx, func(ctx context.Context) []core.Title {
+				episodes, _ := search.SearchEpisodeTitles(ctx, q.Get("q"), window)
+				return episodes
+			})
+		}
+	}
+	if browser, ok := h.deps.CatalogHelper.(CatalogBrowser); ok && withOrder && strings.TrimSpace(q.Get("q")) == "" {
+		page, browseErr := browser.BrowseTitles(readCtx, core.BrowseQuery{
+			Filter: core.Filter{Type: core.TypeShow, LocalOnly: true},
+			Limit:  limit, Sort: core.SortPopularity, Desc: true, NoTotal: true,
+		})
+		items, err = page.Items, browseErr
+	} else if (q.Get("all") == "1" || q.Get("all") == "true") && h.deps.CatalogHelper != nil {
 		if all, ok := h.deps.CatalogHelper.(CatalogUnfilteredSearch); ok {
-			items, err = all.SearchAllTitles(ctx, q.Get("q"), typ, limit)
+			items, err = all.SearchAllTitles(readCtx, q.Get("q"), typ, window)
 		} else {
-			items, err = h.deps.CatalogHelper.SearchTitles(ctx, q.Get("q"), typ, limit)
+			items, err = h.deps.CatalogHelper.SearchTitles(readCtx, q.Get("q"), typ, window)
 		}
 	} else {
 		// The console search finds titles hidden from browsing only.
-		items, err = h.deps.CatalogHelper.SearchTitles(ctx, q.Get("q"), typ, limit)
+		items, err = h.deps.CatalogHelper.SearchTitles(readCtx, q.Get("q"), typ, window)
 	}
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
+	if episodeRead != nil {
+		items = append(items, frontend.ReadSearchResult(readCtx, episodeRead)...)
+	}
+	titleQuery := catalog.IsExternalTitleSearch(q.Get("q"))
+	if !titleQuery {
+		titleQuery = catalog.RankTitleNames(q.Get("q"), items) != catalog.UnmatchedTitleName
+	}
+	if commandSearch {
+		items = distinctCommandTitles(items)
+		items = diversifyCommandTitles(q.Get("q"), items, limit)
+	} else {
+		items = items[:min(limit, len(items))]
+	}
 	if !withOrder {
-		writeJSON(w, http.StatusOK, map[string]any{"items": cardsFor(items)})
+		writeJSON(w, http.StatusOK, map[string]any{"items": h.cardsFor(r, items), "titleQuery": titleQuery})
 		return
 	}
 	type card struct {
@@ -442,13 +533,61 @@ func (h *Handler) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]card, 0, min(len(items), limit))
 	for _, title := range items[:min(len(items), limit)] {
-		item := card{TitleCard: CardFor(title)}
+		item := card{TitleCard: h.cardFor(r, title)}
 		if order, err := h.deps.TitleManagement.StoredTitleEpisodeOrder(ctx, title.Key); err == nil {
 			item.EpisodeOrder = &order
 		}
 		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+// Take one card per represented kind within each name rank before giving
+// another slot to the same kind. Keep the source order within a kind.
+func diversifyCommandTitles(query string, items []core.Title, limit int) []core.Title {
+	if len(items) <= 1 || limit < 2 {
+		return items[:min(limit, len(items))]
+	}
+	if !catalog.IsExternalTitleSearch(query) {
+		match := catalog.TitleNameMatcher(query)
+		for start := 0; start < min(limit, len(items)); {
+			rank := match(items[start])
+			end := start + 1
+			for end < len(items) && match(items[end]) == rank {
+				end++
+			}
+			byKind := make(map[core.MediaType][]core.Title)
+			var kinds []core.MediaType
+			for _, title := range items[start:end] {
+				if len(byKind[title.Type]) == 0 {
+					kinds = append(kinds, title.Type)
+				}
+				byKind[title.Type] = append(byKind[title.Type], title)
+			}
+			at := start
+			for at < end {
+				for _, kind := range kinds {
+					if queue := byKind[kind]; len(queue) > 0 {
+						items[at] = queue[0]
+						byKind[kind] = queue[1:]
+						at++
+					}
+				}
+			}
+			start = end
+		}
+	}
+	if len(items) <= limit {
+		return items
+	}
+	leading := items[0].Type
+	otherKind := func(t core.Title) bool { return t.Type != leading }
+	if !slices.ContainsFunc(items[:limit], otherKind) {
+		if other := slices.IndexFunc(items[limit:], otherKind); other >= 0 {
+			items[limit-1] = items[limit+other]
+		}
+	}
+	return items[:limit]
 }
 
 func (h *Handler) handleCatalogFacets(w http.ResponseWriter, r *http.Request) {
@@ -522,8 +661,16 @@ type personCard struct {
 	Image string `json:"image,omitempty"`
 }
 
+type musicTrackDetail struct {
+	Artist string `json:"artist,omitempty"`
+	Album  string `json:"album,omitempty"`
+	Number int    `json:"number,omitempty"`
+}
+
 type titleDetail struct {
-	IMDBID string `json:"imdbId,omitempty"`
+	IMDBID  string `json:"imdbId,omitempty"`
+	TVDBID  int64  `json:"tvdbId,omitempty"`
+	ShowKey string `json:"showKey,omitempty"` // an episode's show
 	TitleCard
 	Cast       []personCard `json:"cast"`
 	Directors  []personCard `json:"directors"`
@@ -532,7 +679,10 @@ type titleDetail struct {
 		ID   int64  `json:"id"`
 		Name string `json:"name"`
 	} `json:"collection"`
-	EpisodeOrder *TitleEpisodeOrder `json:"episodeOrder,omitempty"`
+	EpisodeOrder     *TitleEpisodeOrder  `json:"episodeOrder,omitempty"`
+	EpisodeNumbering *bool               `json:"episodeNumbering,omitempty"`
+	MusicTrack       *musicTrackDetail   `json:"musicTrack,omitempty"`
+	AudiobookPart    *core.AudiobookPart `json:"audiobookPart,omitempty"`
 
 	// Facts for the drawer's overview; dates are YYYY-MM-DD.
 	Tagline                string   `json:"tagline,omitempty"`
@@ -596,11 +746,29 @@ func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	d := titleDetail{IMDBID: t.IDs.IMDB, TitleCard: CardFor(*t), Cast: people(t.Cast, 20), Directors: people(t.Directors, 5), Keywords: t.Keywords,
+	d := titleDetail{IMDBID: t.IDs.IMDB, TVDBID: t.IDs.TVDB, TitleCard: h.cardFor(r, *t), Cast: people(t.Cast, 20), Directors: people(t.Directors, 5), Keywords: t.Keywords,
 		Tagline: t.Tagline, Language: t.Language, Status: t.Status, Studios: t.Studios, Countries: t.Countries,
 		IsReleased: t.IsReleased(now), ReleaseDate: airDate(t.Released), HomeRelease: airDate(t.HomeReleased), LastAirDate: airDate(t.LastAirDate),
 		Seasons: t.ChildCount, Episodes: t.LeafCount}
-	if !key.IsPluginKey() {
+	if t.Type == core.TypeEpisode && !key.IsPluginKey() && t.ShowKey.Valid() {
+		d.ShowKey = t.ShowKey.String()
+	}
+	if key.IsPluginKey() {
+		episodeNumbering := t.HasEpisodeNumbering()
+		d.EpisodeNumbering = &episodeNumbering
+		if part, ok := t.AudiobookPart(); ok {
+			d.AudiobookPart = &part
+		}
+		if track, ok := t.MusicTrack(); ok && (t.MediaClass == core.MediaClassMusic || t.MediaClass == "") {
+			artist := track.Artist.Title
+			if artist == "" {
+				if performers, _ := t.MusicArtists(); len(performers) > 0 {
+					artist = performers[0].Name
+				}
+			}
+			d.MusicTrack = &musicTrackDetail{Artist: artist, Album: track.Album.Title, Number: track.Position}
+		}
+	} else {
 		av := h.deps.Config.Get().Availability
 		d.HomeReleaseAgeAdmitted = av.ModeFor(string(t.Type)) == config.ModeDigital && catalog.HomeReleaseAgeAdmitted(t, now) && (!t.HomeReleaseChecked || t.HomeReleased.IsZero() || catalog.HomeReleaseAdmission(t.HomeReleased, av.HomeReleaseOffsetDays).After(now))
 	}
@@ -695,6 +863,29 @@ func (h *Handler) handleImage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const PluginArtworkProxyKey = "console-plugin-artwork/v1"
+
+func pluginArtworkProof(key []byte, pluginID, rawURL string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(pluginID))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(rawURL))
+	return mac.Sum(nil)
+}
+
+// PluginArtworkProxyURL binds the owning plugin and the exact URL already
+// selected by the server. The console posts the proof to the image proxy.
+func PluginArtworkProxyURL(key []byte, pluginID, rawURL string) string {
+	if pluginID == "" || rawURL == "" {
+		return rawURL
+	}
+	q := url.Values{
+		"url": {rawURL}, "plugin": {pluginID},
+		"proof": {hex.EncodeToString(pluginArtworkProof(key, pluginID, rawURL))},
+	}
+	return "/ether/api/image/remote?" + q.Encode()
+}
+
 // handleRemoteImage reuses the guarded artwork cache for console images from
 // services and feeds. The JSON request goes through the console auth and CSRF checks.
 func (h *Handler) handleRemoteImage(w http.ResponseWriter, r *http.Request) {
@@ -704,31 +895,54 @@ func (h *Handler) handleRemoteImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		Plugin string `json:"plugin,omitempty"`
+		Proof  string `json:"proof,omitempty"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if err := decodeJSON(r, &request); err != nil || len(request.URL) > 8192 {
 		writeError(w, http.StatusBadRequest, "bad_image", errBadImagePath.Error())
 		return
 	}
-	h.serveRemoteImage(w, r, request.URL)
+	if request.Plugin == "" && request.Proof == "" {
+		h.serveRemoteImage(w, r, request.URL)
+		return
+	}
+	signature, err := hex.DecodeString(request.Proof)
+	key := h.deps.Config.DerivedKey(PluginArtworkProxyKey)
+	if err != nil || request.Plugin == "" || h.deps.PluginArtwork == nil ||
+		!hmac.Equal(signature, pluginArtworkProof(key, request.Plugin, request.URL)) {
+		writeError(w, http.StatusForbidden, "forbidden", "could not fetch the image")
+		return
+	}
+	h.serveRemoteImageForPlugin(w, r, request.URL, request.Plugin)
 }
 
 func (h *Handler) serveRemoteImage(w http.ResponseWriter, r *http.Request, rawURL string) {
+	h.serveRemoteImageForPlugin(w, r, rawURL, "")
+}
+
+func (h *Handler) serveRemoteImageForPlugin(w http.ResponseWriter, r *http.Request, rawURL, pluginID string) {
 	u, err := url.Parse(rawURL)
 	if err != nil || len(rawURL) > 8192 || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		writeError(w, http.StatusBadRequest, "bad_image", errBadImagePath.Error())
 		return
 	}
-	images, ok := h.deps.Images.(interface {
-		GetUntrustedURL(context.Context, string) ([]byte, string, error)
-	})
-	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "could not fetch the image")
-		return
+	var data []byte
+	var contentType string
+	if pluginID != "" {
+		data, contentType, err = h.deps.PluginArtwork(r.Context(), pluginID, rawURL)
+	} else {
+		images, ok := h.deps.Images.(interface {
+			GetUntrustedURL(context.Context, string) ([]byte, string, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "could not fetch the image")
+			return
+		}
+		u.Fragment = ""
+		data, contentType, err = images.GetUntrustedURL(r.Context(), u.String())
 	}
-	u.Fragment = ""
-	data, contentType, err := images.GetUntrustedURL(r.Context(), u.String())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "upstream", "could not fetch the image")
 		return

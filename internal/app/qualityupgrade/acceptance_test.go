@@ -1082,7 +1082,7 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 			"positionSeconds": 0.0,
 			"client":          clientObj,
 		})
-		req := httptest.NewRequest(http.MethodPost, "http://localhost/vela/v0/playback", strings.NewReader(string(reqPayload)))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost/vela/v0/playback", strings.NewReader(string(reqPayload)))
 		req.RemoteAddr = remoteAddr
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+idsOut.velaTokens[uid])
@@ -1090,7 +1090,7 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		if w.Code != http.StatusOK && w.Code != http.StatusCreated {
-			t.Fatalf("POST /vela/v0/playback HTTP %d: %s", w.Code, w.Body.String())
+			t.Fatalf("first POST /vela/v0/playback HTTP %d: %s", w.Code, w.Body.String())
 		}
 		var out velaPlayWire
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {

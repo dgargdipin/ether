@@ -56,6 +56,8 @@ type GuideCandidate struct {
 	Start         time.Time
 	End           time.Time
 	Live          bool
+
+	fallbackWindows uint32
 }
 
 type watchMatchTier int
@@ -1244,6 +1246,11 @@ func channelNamesOtherSpecificEvent(rawName string, rawToks, normToks []string) 
 // scoreGuideCandidate evaluates a single Live TV or Stremio event channel
 // candidate against an event profile. Returns (confidence in [0, 1], tier, ok).
 func scoreGuideCandidate(prof eventMatchProfile, cand GuideCandidate) (float64, watchMatchTier, bool) {
+	// A per-game channel can carry generic guide data or match its network's
+	// callsign. Its explicit matchup still has to agree with both teams.
+	if namesDifferentMatchup(prof, cand.ChannelName) || namesDifferentMatchup(prof, cand.TvgName) {
+		return 0, 0, false
+	}
 	// Guide-free IPTV channel (no overlapping EPG programme): check dynamic
 	// event channel first (higher confidence & tier), then broadcaster callsign.
 	if cand.ChannelOnly {
@@ -1261,12 +1268,19 @@ func scoreGuideCandidate(prof eventMatchProfile, cand GuideCandidate) (float64, 
 		case core.LiveEventStatePost, core.LiveEventStateCanceled, core.LiveEventStatePostponed:
 			return 0, 0, false
 		}
+		if hasMatchupSeparator(cand.ChannelName, normalizeTokensRaw(cand.ChannelName)) ||
+			hasMatchupSeparator(cand.TvgName, normalizeTokensRaw(cand.TvgName)) {
+			return 0, 0, false
+		}
 		if linearExact {
 			return 0.60, watchTierBroadcaster, true
 		}
 		return 0.52, watchTierBroadcaster, true
 	}
 
+	if namesDifferentMatchup(prof, cand.Title) || namesDifferentMatchup(prof, cand.EpisodeTitle) {
+		return 0, 0, false
+	}
 	if conf, ok := scoreGuideProgramme(prof, cand); ok {
 		return conf, watchTierGuide, true
 	}
@@ -1278,6 +1292,17 @@ func scoreGuideCandidate(prof eventMatchProfile, cand GuideCandidate) (float64, 
 		return conf, watchTierEventChan, true
 	}
 	return 0, 0, false
+}
+
+// An explicit matchup must name both competitors before broader evidence can count.
+func namesDifferentMatchup(prof eventMatchProfile, name string) bool {
+	if len(prof.competitors) != 2 || prof.hasCardTitle || !hasMatchupSeparator(name, normalizeTokensRaw(name)) {
+		return false
+	}
+	tokens := normalizeTokens(name)
+	a, _ := phraseMatched(tokens, prof.competitors[0].phrases)
+	b, _ := phraseMatched(tokens, prof.competitors[1].phrases)
+	return !a || !b
 }
 
 func scoreGuideProgramme(prof eventMatchProfile, cand GuideCandidate) (float64, bool) {
@@ -1652,6 +1677,15 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 	// Deduplicate by channelId, retaining the highest-ranked match per channel
 	// (preferring healthy over unhealthy if both appear for the same channel).
 	bestByChannel := make(map[string]scoredWatchTarget)
+	blockedLiveChannels := make(map[string]bool)
+	if eventLive {
+		for _, cand := range candidates {
+			if !cand.ChannelOnly && !cand.Start.IsZero() && !cand.Start.After(now) && cand.End.After(now) &&
+				(namesDifferentMatchup(prof, cand.Title) || namesDifferentMatchup(prof, cand.EpisodeTitle)) {
+				blockedLiveChannels[cand.ChannelID] = true
+			}
+		}
+	}
 	for _, cand := range candidates {
 		conf, tier, ok := scoreGuideCandidate(prof, cand)
 		if !ok {
@@ -1686,6 +1720,11 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 			if catchUp || !cand.Start.After(now) && cand.End.After(now) {
 				st.target.Programme = &core.LiveEventWatchProgramme{ID: cand.ProgrammeID, Start: cand.Start.UTC(), End: cand.End.UTC(), CatchUp: catchUp, StartOver: startOver, ArchiveDays: cand.ArchiveDays}
 			}
+		}
+		outsideLiveSlot := eventLive && !cand.ChannelOnly && !cand.Start.IsZero() && !cand.End.IsZero() &&
+			(cand.Start.After(now) || !cand.End.After(now))
+		if (outsideLiveSlot || blockedLiveChannels[cand.ChannelID]) && (st.target.Programme == nil || !st.target.Programme.CatchUp) {
+			continue
 		}
 		if cand.Unhealthy && (st.target.Programme == nil || !st.target.Programme.CatchUp) {
 			st.target.Available = boolPtr(false)

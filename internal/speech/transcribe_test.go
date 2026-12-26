@@ -15,7 +15,7 @@ import (
 )
 
 func TestEndpointJoinsV1(t *testing.T) {
-	if got := Endpoint("http://192.168.68.85:1234"); got != "http://192.168.68.85:1234/v1/audio/transcriptions" {
+	if got := Endpoint("http://192.168.1.85:1234"); got != "http://192.168.1.85:1234/v1/audio/transcriptions" {
 		t.Fatal(got)
 	}
 	if got := Endpoint("http://host:1234/v1/"); got != "http://host:1234/v1/audio/transcriptions" {

@@ -67,3 +67,33 @@ func TestLoadReservesBeforeReading(t *testing.T) {
 		return nil
 	})
 }
+
+func TestPutUsenetPreservesResidentEntries(t *testing.T) {
+	c := New()
+	t.Cleanup(c.Close)
+	c.budget = func() (int64, int64) { return 4096, 4096 }
+	c.SetBudget(4096)
+	first := Key{Kind: Usenet, ID: "digest", Index: 1}
+	second := Key{Kind: Usenet, ID: "digest", Index: 2}
+	rejected := Key{Kind: Usenet, ID: "digest", Index: 3}
+	c.PutUsenet(first, "first", 512, map[string]struct{}{"release": {}})
+	c.PutUsenet(second, "second", 512, nil)
+	if !c.PutUsenet(first, "duplicate", 512, nil) || !c.PutUsenet(first, "oversized duplicate", 4096, nil) {
+		t.Fatal("duplicate did not find the resident entry")
+	}
+	c.PutUsenet(rejected, "oversized new segment", 4096, nil)
+
+	c.mu.Lock()
+	oldest, entry, ok := c.items.Oldest()
+	hasSecond := c.items.Contains(second)
+	hasRejected := c.items.Contains(rejected)
+	c.mu.Unlock()
+	if !ok || oldest != first || entry.value != "first" || !hasSecond || hasRejected {
+		t.Fatal("duplicate or rejected put changed shared cache residency or order")
+	}
+	digests := make(map[string]bool)
+	c.UsenetDigests("release", digests)
+	if !digests[first.ID] {
+		t.Fatal("release alias was lost")
+	}
+}

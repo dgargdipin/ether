@@ -59,7 +59,7 @@ type Options struct {
 	LinkCacheBytes int64
 	WorkingSize    func() (int, int)
 	EncoderOptions func(int, int) ([]string, []string)
-	ReserveEncoder func(context.Context, int, int, []string, []string) (func(error), error)
+	ReserveEncoder func(ctx context.Context, w, h int, input, video []string, brief bool) (func(error), error)
 	Artwork        func(context.Context, string) (image.Image, error)
 	ArtworkBytes   func(context.Context, string) ([]byte, string, error)
 	// Render is a seam for verifying that Ensure never executes work inline.
@@ -1422,7 +1422,7 @@ func (s *Service) execute(parent context.Context, j renderJob) (err error) {
 		}
 		var release func(error)
 		if len(opts.VideoArgs) > 0 && s.o.ReserveEncoder != nil {
-			release, e = s.o.ReserveEncoder(ctx, opts.Width, opts.Height, opts.InputArgs, opts.VideoArgs)
+			release, e = s.o.ReserveEncoder(ctx, opts.Width, opts.Height, opts.InputArgs, opts.VideoArgs, !strings.HasPrefix(j.Doc.Moment, "plugin:"))
 			if e != nil {
 				return e
 			}

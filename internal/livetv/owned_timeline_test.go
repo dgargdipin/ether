@@ -274,7 +274,7 @@ func TestOwnedCopyOutputDeadlineWithHealthyInput(t *testing.T) {
 	tl := newOwnedTimeline("copy-deadline", slog.New(slog.DiscardHandler), func() time.Time { return clock }, 0,
 		func(slateProfile) *slateClip { return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)} })
 	tl.inputHealth = func() (UpstreamHealth, bool) { return UpstreamHealth{Connected: true, Kind: "hls"}, true }
-	tl.setCopyOutputDeadline(true, false)
+	tl.setRelayOutputDeadline(false, true, false)
 	tl.expectStart(1, 6*time.Second)
 	tl.ingest(&ownedSegment{ext: "ts", dur: 5 * time.Second})
 	clock = clock.Add(6 * time.Second)
@@ -294,7 +294,7 @@ func TestOwnedCopyHandoffPacesHolds(t *testing.T) {
 	tl := newOwnedTimeline("copy-handoff", slog.New(slog.DiscardHandler), func() time.Time { return clock }, 0,
 		func(slateProfile) *slateClip { return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)} })
 	tl.inputHealth = func() (UpstreamHealth, bool) { return UpstreamHealth{Connected: true, Kind: "hls"}, true }
-	tl.setCopyOutputDeadline(true, true)
+	tl.setRelayOutputDeadline(false, true, true)
 	tl.expectStart(1, 6*time.Second)
 	tl.ingest(&ownedSegment{ext: "ts", dur: 5 * time.Second})
 
@@ -303,7 +303,7 @@ func TestOwnedCopyHandoffPacesHolds(t *testing.T) {
 	if len(tl.window) != 2 || !tl.window[1].slate {
 		t.Fatal("copy did not publish a hold at the deadline")
 	}
-	tl.setCopyOutputDeadline(false, true)
+	tl.setRelayOutputDeadline(false, false, true)
 	tl.producerChanging()
 	clock = clock.Add(4 * time.Second)
 	tl.tickLocked(clock)

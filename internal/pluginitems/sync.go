@@ -2,6 +2,7 @@ package pluginitems
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -31,7 +32,9 @@ type SyncOptions struct {
 	FullWalk    bool   // force a full browse walk even if a change cursor exists
 	Concurrency int    // max concurrent child browse requests (default MaxSyncConcurrency = 4)
 	Caller      Caller // optional override for Service's configured Caller
-	rebuildOnly bool   // A pushed batch arrived while the kind has a pending rebuild.
+	openLibrary core.LibraryID
+	prepareOpen func(context.Context, string, string) bool
+	rebuildOnly bool // A pushed batch arrived while the kind has a pending rebuild.
 }
 
 // SyncResult reports the outcome of a SyncKind run.
@@ -134,13 +137,35 @@ func (s *Service) IsSyncRunning(pluginID, kindKey string) bool {
 	return false
 }
 
+const (
+	openSyncCooldown = time.Minute
+	openSyncTimeout  = 12 * time.Hour
+)
+
+// QueueLibraryOpen queues a pull sync for an already authorized owner visit.
+func (s *Service) QueueLibraryOpen(ctx context.Context, libraryID core.LibraryID, prepare func(context.Context, string, string) bool) {
+	if s == nil || !s.leader() {
+		return
+	}
+	rec, err := s.GetKindByLibrary(ctx, libraryID)
+	if err != nil || rec.Decl.Sync.Mode != plugins.KindSyncPull || rec.Decl.Sync.OnOpen == nil {
+		return
+	}
+	s.startSync(rec.PluginID, rec.KindKey, SyncOptions{openLibrary: libraryID, prepareOpen: prepare})
+}
+
 // StartManualSync launches an owner-started SyncKind on the service's
 // long-lived background context (never tied to an HTTP request) so switching
 // console tabs or proxies timing out never cancel the walk. If a sync is
 // already running for (pluginID, kindKey), alreadyRunning is true.
 func (s *Service) StartManualSync(pluginID, kindKey string, opts SyncOptions) (<-chan SyncRunResult, bool) {
 	opts.Manual = true
+	return s.startSync(pluginID, kindKey, opts)
+}
+
+func (s *Service) startSync(pluginID, kindKey string, opts SyncOptions) (<-chan SyncRunResult, bool) {
 	key := workerKey(pluginID, kindKey)
+	opened := opts.openLibrary != 0
 
 	s.workersMu.Lock()
 	if cur, ok := s.syncProgress[key]; ok && cur.running {
@@ -157,12 +182,30 @@ func (s *Service) StartManualSync(pluginID, kindKey string, opts SyncOptions) (<
 	if s.manualSyncs == nil {
 		s.manualSyncs = map[string]*syncWorker{}
 	}
+	if opened {
+		now := s.now()
+		if now.Before(s.openSyncNext[key]) {
+			s.workersMu.Unlock()
+			return nil, false
+		}
+		for entry, next := range s.openSyncNext {
+			if !now.Before(next) {
+				delete(s.openSyncNext, entry)
+			}
+		}
+	}
 	s.syncProgress[key] = syncProgress{running: true, phase: "syncing"}
 	baseCtx := s.bgCtx
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	ctx, cancel := context.WithCancel(baseCtx)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if opened {
+		ctx, cancel = context.WithTimeout(baseCtx, openSyncTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(baseCtx)
+	}
 	workerDone := make(chan struct{})
 	s.manualSyncs[key] = &syncWorker{cancel: cancel, done: workerDone}
 	s.workersMu.Unlock()
@@ -170,16 +213,24 @@ func (s *Service) StartManualSync(pluginID, kindKey string, opts SyncOptions) (<
 	resCh := make(chan SyncRunResult, 1)
 	go func() {
 		defer close(workerDone)
+		var res SyncResult
 		defer s.clearSyncProgressIfPhase(pluginID, kindKey, "syncing")
 		defer func() {
 			s.workersMu.Lock()
 			if cur, ok := s.manualSyncs[key]; ok && cur.done == workerDone {
+				if opened {
+					if s.openSyncNext == nil {
+						s.openSyncNext = make(map[string]time.Time)
+					}
+					s.openSyncNext[key] = s.now().Add(max(openSyncCooldown, res.RetryAfter))
+				}
 				delete(s.manualSyncs, key)
 			}
 			s.workersMu.Unlock()
 			cancel()
 		}()
-		res, err := s.SyncKind(ctx, pluginID, kindKey, opts)
+		var err error
+		res, err = s.SyncKind(ctx, pluginID, kindKey, opts)
 		resCh <- SyncRunResult{Result: res, Err: err}
 		close(resCh)
 	}()
@@ -300,6 +351,7 @@ func syncJobLabel(libName string, opts SyncOptions) string {
 //     aborted, plugin_sync_state records the error, OnAttention/Health is notified,
 //     and ErrDeleteGuard is returned.
 func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts SyncOptions) (SyncResult, error) {
+	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	if s == nil || s.db == nil {
 		return SyncResult{}, fmt.Errorf("pluginitems: nil service")
 	}
@@ -317,6 +369,15 @@ func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts S
 	rec, err := s.GetKind(ctx, pluginID, kindKey)
 	if err != nil {
 		return SyncResult{}, err
+	}
+	if opts.openLibrary != 0 {
+		open := rec.Decl.Sync.OnOpen
+		if rec.LibraryID != opts.openLibrary || rec.Decl.Sync.Mode != plugins.KindSyncPull || open == nil {
+			return SyncResult{}, nil
+		}
+		if opts.prepareOpen == nil || !opts.prepareOpen(ctx, pluginID, open.Job) {
+			return SyncResult{}, ctx.Err()
+		}
 	}
 	rec, err = s.rebuildKind(ctx, rec)
 	if err != nil {
@@ -367,7 +428,7 @@ func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts S
 		libName = kindKey
 	}
 	trigger := "scheduled"
-	if opts.Manual || opts.FullWalk || opts.Force {
+	if opts.Manual || opts.FullWalk || opts.Force || opts.openLibrary != 0 {
 		trigger = "manual"
 	}
 	var job SyncJobHandle
@@ -462,7 +523,7 @@ func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts S
 			PluginID:    pluginID,
 			KindKey:     kindKey,
 			LibraryID:   int64(rec.LibraryID),
-			LibraryName: libName,
+			LibraryName: cmp.Or(rec.Decl.Label, rec.Decl.Library.Name),
 			Trigger:     trigger,
 			DurationMS:  durMS,
 			Error:       syncErr.Error(),
@@ -587,7 +648,7 @@ func (s *Service) syncInitialWalk(ctx context.Context, caller Caller, rec KindRe
 		return res, err
 	}
 	// Probe /changes with empty cursor to capture baseline NextCursor if supported.
-	page, notSupp, _, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, "", 1)
+	page, notSupp, _, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, "", 1, false)
 	if err == nil && !notSupp && page.NextCursor != "" {
 		res.NextCursor = page.NextCursor
 	}
@@ -631,11 +692,12 @@ func (s *Service) syncViaChanges(ctx context.Context, caller Caller, rec KindRec
 	seenChanges := 0
 	checkpointable := true
 	const pageLimit = 1000
+	onDemand := opts.Manual || opts.openLibrary != 0
 	seenCursors := map[string]bool{sinceCursor: true}
 	for pageNum := 1; ; pageNum++ {
-		page, notSupp, retryAfter, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit)
+		page, notSupp, retryAfter, err := s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit, onDemand)
 		for attempt := 0; err != nil && waitRetryAfter(ctx, retryAfter, attempt); attempt++ {
-			page, notSupp, retryAfter, err = s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit)
+			page, notSupp, retryAfter, err = s.callKindChanges(ctx, caller, rec.PluginID, rec.KindKey, cursor, DefaultChangesLimit, onDemand)
 		}
 		if retryAfter > res.RetryAfter {
 			res.RetryAfter = retryAfter
@@ -1371,12 +1433,13 @@ func (s *Service) callKindBrowse(ctx context.Context, caller Caller, pluginID, k
 	return page, retryAfter, err
 }
 
-func (s *Service) callKindChanges(ctx context.Context, caller Caller, pluginID, kindKey, cursor string, limit int) (core.KindChangePage, bool, time.Duration, error) {
+func (s *Service) callKindChanges(ctx context.Context, caller Caller, pluginID, kindKey, cursor string, limit int, onDemand bool) (core.KindChangePage, bool, time.Duration, error) {
 	req := struct {
 		Cursor     string `json:"cursor,omitempty"`
 		SinceToken string `json:"since_token,omitempty"`
 		Limit      int    `json:"limit"`
-	}{Cursor: cursor, SinceToken: cursor, Limit: limit}
+		OnDemand   bool   `json:"onDemand,omitempty"`
+	}{Cursor: cursor, SinceToken: cursor, Limit: limit, OnDemand: onDemand}
 	var page core.KindChangePage
 	unsupported, retryAfter, err := s.callSyncRoute(ctx, caller, pluginID, kindKey, "changes", req, &page)
 	return page, unsupported, retryAfter, err
@@ -1566,6 +1629,7 @@ func (s *Service) StopKindSync(pluginID, kindKey string) {
 	delete(s.draining, key)
 	rw := s.reindexers[key]
 	delete(s.reindexers, key)
+	delete(s.openSyncNext, key)
 	s.workersMu.Unlock()
 	if ok && w != nil {
 		w.cancel()
@@ -1611,6 +1675,11 @@ func (s *Service) StopPluginSync(pluginID string) {
 			drains = append(drains, d)
 		}
 	}
+	for k := range s.openSyncNext {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.openSyncNext, k)
+		}
+	}
 	for k, rw := range s.reindexers {
 		if strings.HasPrefix(k, prefix) {
 			delete(s.reindexers, k)
@@ -1631,6 +1700,23 @@ func (s *Service) StopPluginSync(pluginID string) {
 	}
 }
 
+// ReindexIdle returns a channel that closes when a running background kind
+// reindex finishes, or nil when none is running. A caller that needs every
+// reindex finished waits on it and asks again.
+func (s *Service) ReindexIdle() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+	for _, rw := range s.reindexers {
+		if rw != nil {
+			return rw.done
+		}
+	}
+	return nil
+}
+
 // Close stops all background sync workers, reindexers, and planner statistics refreshes.
 func (s *Service) Close() {
 	if s == nil {
@@ -1644,9 +1730,6 @@ func (s *Service) Close() {
 	}
 	if s.playlistIndexDone != nil {
 		<-s.playlistIndexDone
-	}
-	if s.searchUpgradeDone != nil {
-		<-s.searchUpgradeDone
 	}
 	s.workersMu.Lock()
 	var toWait []*syncWorker

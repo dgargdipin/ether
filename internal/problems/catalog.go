@@ -34,20 +34,27 @@ const (
 	TypeLiveProviderAuth     = "livetv.provider_auth"
 	TypeLiveProviderLimit    = "livetv.provider_limit"
 	TypeLiveGuide            = "livetv.guide"
+	TypeLiveUHDPaused        = "livetv.uhd_paused"
+	TypeLibrarySourceMissing = "library.source_missing"
 	TypeLibrarySync          = "library.sync"
 	TypeMetadata             = "library.metadata"
 	TypePluginHealth         = "plugin.health"
 	TypePluginJob            = "plugin.job"
 	TypeBackupFailed         = "backup.failed"
+	TypeOptionalStartup      = "system.optional_startup"
+	TypeCacheFolder          = "cache.folder_unavailable"
 	TypeCacheFull            = "cache.full"
 	TypeDBSharedFolder       = "system.database_shared_folder"
+	TypeDatabaseMoveWaiting  = "system.database_move_waiting"
 	TypeDiskLow              = "system.disk_low"
+	TypeDatabaseReaderHeld   = "system.database_reader_held"
 	TypeNodeLost             = "cluster.node_lost"
 	TypeDatabase             = "cluster.database"
 	TypeFlowFailed           = "flows.failed"
 	TypeSignInFailures       = "auth.sign_in_failures"
 	TypeServerCrashed        = "server.crashed"
 	TypeHostRestarted        = "server.host_restarted"
+	TypeForcedStop           = "server.forced_stop"
 	TypeHeartbeat            = "server.heartbeat"
 	TypeHealth               = "system.health"
 	TypeServerError          = "server.error"
@@ -90,23 +97,25 @@ func link(label template, href string) fixSpec { return fixSpec{label: label, hr
 
 // Lines shared by several problem types.
 var (
-	doneOtherIndexers   = def("done.other_indexers", "Kept searching your other indexers")
-	doneOtherProviders  = def("done.other_providers", "Used your other providers where possible")
-	doneTryAgain        = def("done.try_again", "Will try again by itself")
-	doneExtraLogging    = def("done.extra_logging", "Turned on extra logging so the next time is easier to diagnose")
-	fixCheckSources     = def("fix.check_sources", "Check your sources")
-	fixPlaybackSettings = def("fix.playback_settings", "Review playback settings")
-	fixIndexerSettings  = def("fix.indexer_settings", "Open indexer settings")
-	fixIndexerUsage     = def("fix.indexer_usage", "See indexer usage")
-	fixProviderSettings = def("fix.provider_settings", "Open provider settings")
-	fixAccountDetails   = def("fix.account_details", "Update the account details")
-	fixChannels         = def("fix.channels", "Open channels")
-	fixPlugins          = def("fix.plugins", "Open plugins")
-	fixBackups          = def("fix.backups", "Open backups")
-	fixCacheSize        = def("fix.cache_size", "Change the cache size")
-	fixServers          = def("fix.servers", "Open servers")
-	fixStartTimes       = def("fix.start_times", "See start times")
-	fixDebridSettings   = def("provider.debrid_failed.fix.settings", "Open debrid settings")
+	optionalStartupSummary = def("system.optional_startup.summary", "Ether started without {name}. Reason: {reason}.")
+	doneOtherIndexers      = def("done.other_indexers", "Kept searching your other indexers")
+	doneOtherProviders     = def("done.other_providers", "Used your other providers where possible")
+	doneTryAgain           = def("done.try_again", "Will try again by itself")
+	doneKeptRunning        = def("system.disk_low.done.running", "Kept running normally for now")
+	doneExtraLogging       = def("done.extra_logging", "Turned on extra logging so the next time is easier to diagnose")
+	fixCheckSources        = def("fix.check_sources", "Check your sources")
+	fixPlaybackSettings    = def("fix.playback_settings", "Review playback settings")
+	fixIndexerSettings     = def("fix.indexer_settings", "Open indexer settings")
+	fixIndexerUsage        = def("fix.indexer_usage", "See indexer usage")
+	fixProviderSettings    = def("fix.provider_settings", "Open provider settings")
+	fixAccountDetails      = def("fix.account_details", "Update the account details")
+	fixChannels            = def("fix.channels", "Open channels")
+	fixPlugins             = def("fix.plugins", "Open plugins")
+	fixBackups             = def("fix.backups", "Open backups")
+	fixCacheSize           = def("fix.cache_size", "Change the cache size")
+	fixServers             = def("fix.servers", "Open servers")
+	fixStartTimes          = def("fix.start_times", "See start times")
+	fixDebridSettings      = def("provider.debrid_failed.fix.settings", "Open debrid settings")
 )
 
 // actionLabels name the fixes Ether can run itself.
@@ -128,6 +137,8 @@ var (
 	failedSummary           = def("playback.failed.summary", "Playback on {name} stopped partway through. The last reason was: {reason}.")
 	failedSummaryBare       = def("playback.failed.summary_no_reason", "Playback on {name} stopped partway through.")
 	stallsSummary           = defN("playback.stalls.summary", "Playback on {name} stopped to load more video {count} time. This usually means the connection to that device is too slow for the picture quality.", "Playback on {name} stopped to load more video {count} times. This usually means the connection to that device is too slow for the picture quality.")
+	stallsLocalSummary      = defN("playback.stalls.summary_local", "Playback on {name} stopped to load more video {count} time. The device is on your home network, so the source Ether plays from may be too slow. A weak Wi-Fi signal can also cause this.", "Playback on {name} stopped to load more video {count} times. The device is on your home network, so the source Ether plays from may be too slow. A weak Wi-Fi signal can also cause this.")
+	stallsPlaysFix          = link(def("playback.stalls.fix.plays", "Look at this device's Plays"), "/activity/experience")
 	slowStartSummary        = def("playback.slow_start.summary", "Titles on {name} took about {seconds} seconds to show a picture, much longer than usual.")
 	slowStartSummaryBare    = def("playback.slow_start.summary_no_seconds", "Titles on {name} took much longer than usual to show a picture.")
 	slowStartGaveUp         = defN("playback.slow_start.summary_gave_up", "Titles on {name} were slow to show a picture. Once, the viewer gave up before it appeared.", "Titles on {name} were slow to show a picture. Viewers gave up before it appeared {count} times.")
@@ -151,19 +162,38 @@ var (
 	liveLimitSummaryBare    = def("livetv.provider_limit.summary_no_max", "Every channel {name} lets you watch at once was in use, so another channel couldn't start.")
 	guideSummary            = def("livetv.guide.summary", "Ether couldn't download new guide data from {name}. Viewers may see old or missing programmes.")
 	guideSummaryStale       = defN("livetv.guide.summary_stale", "Ether couldn't download new guide data from {name}. It is {count} hour old. Viewers may see old or missing programmes.", "Ether couldn't download new guide data from {name}. It is {count} hours old. Viewers may see old or missing programmes.")
+	fixOpenLibraries        = def("library.sync.fix.libraries", "Open libraries")
 	metadataHeadline        = defN("library.metadata.headline", "{name} couldn't fill in details for {count} title", "{name} couldn't fill in details for {count} titles")
 	pluginJobSummary        = def("plugin.job.summary", "The {name} plugin's task “{job}” failed more than once.")
 	pluginJobSummaryBare    = def("plugin.job.summary_no_job", "A background task of the {name} plugin failed more than once.")
+	cacheFolderSummary      = def("cache.folder_unavailable.summary", "Ether is using its default cache folder because it couldn't open {name}. {reason}")
+	cacheFolderSummaryOff   = def("cache.folder_unavailable.summary_off", "Ether is running without a disk cache because it couldn't open {name}. {reason}")
 	dbFolderSummary         = def("system.database_shared_folder.summary", "The shared folder ({name}) can interrupt library updates. Move Ether's data folder to a local disk for reliable storage.")
 	dockerDBFolderSummary   = def("system.database_shared_folder.summary_docker", "The shared folder ({name}) can interrupt library updates. Move /config to a named Docker volume for reliable storage.")
-	diskSummary             = def("system.disk_low.summary", "{name} is {percent}% full. When it fills up, Ether can't save settings, backups or video.")
-	diskSummaryBare         = def("system.disk_low.summary_no_percent", "{name} is almost full. When it fills up, Ether can't save settings, backups or video.")
+	diskLowHeadline         = def("system.disk_low.headline", "The cache drive is low on space")
+	diskDataHeadline        = def("system.disk_low.data.headline", "The data drive is low on space")
+	diskSummary             = def("system.disk_low.summary", "This drive is {percent}% full after allowing for files Ether can clear. Move old backups or recordings to make room for the database and logs.")
+	diskSummaryBare         = def("system.disk_low.summary_no_percent", "Move old backups or recordings to make room for the database and logs.")
+	diskCacheOtherSummary   = def("system.disk_low.cache.other_files", "Other files on this drive are leaving too little room for the cache. Move or remove files to free up space.")
+	diskCacheHeadline       = def("system.disk_low.cache.headline", "Protected files are using the cache space Ether needs")
+	diskCacheSummary        = def("system.disk_low.cache.summary", "Ether is keeping files for plays or downloads that are still in progress, or for later use. Let them finish or open Cache to see what you can clear.")
+	diskCacheFix            = def("system.disk_low.cache.fix", "Open cache settings")
+	diskRecordingsFix       = def("system.disk_low.fix.recordings", "Open recordings")
 	flowHeadline            = def("flows.failed.headline", "{name} keeps failing")
 	flowHeadlineOff         = def("flows.failed.headline_disabled", "{name} was turned off after failing")
 	flowSummary             = defN("flows.failed.summary", "The flow {name} didn't finish {count} time.", "The flow {name} didn't finish {count} times.")
 	signInSummary           = defN("auth.sign_in_failures.summary", "Someone tried to sign in as {name} and failed {count} time in a short time. It may be a forgotten password, or someone guessing.", "Someone tried to sign in as {name} and failed {count} times in a short time. It may be a forgotten password, or someone guessing.")
 	crashedHeadline         = def("server.crashed.headline", "Ether stopped unexpectedly")
 	hostRestartedHeadline   = def("server.host_restarted.headline", "The computer Ether runs on restarted unexpectedly")
+	forcedStopHeadline      = def("server.forced_stop.headline", "Ether was stopped before it finished closing")
+	forcedStopHeadlineUp    = def("server.forced_stop.headline_update", "Ether was stopped before it finished closing for an update")
+	forcedStopHeadlineHost  = def("server.forced_stop.headline_host", "The computer restarted before Ether finished closing")
+	forcedStopSummary       = def("server.forced_stop.summary", "Ether was asked to stop, then ended before it finished closing.")
+	forcedStopSummaryUp     = def("server.forced_stop.summary_update", "Ether was asked to stop and started again on a new version ({from} to {to}), but was ended before it finished closing.")
+	forcedStopAdviceDocker  = def("server.forced_stop.advice_docker", "Give Ether more time to close in Docker by increasing stop_grace_period.")
+	forcedStopAdviceWindows = def("server.forced_stop.advice_windows", "Before restarting Windows, stop Ether from the tray and wait for it to close.")
+	forcedStopAdviceSystemd = def("server.forced_stop.advice_systemd", "Give the Ether service more time to close by increasing TimeoutStopSec.")
+	forcedStopAdviceMac     = def("server.forced_stop.advice_macos", "Quit Ether and wait for it to finish closing before restarting your Mac.")
 	serverStartedAgain      = def("server.crashed.done.restarted", "Started again")
 	serverCheckUpdates      = def("server.crashed.fix.updates", "Check for updates")
 	crashedHeadlineMany     = defN("server.crashed.headline_repeated", "Ether stopped unexpectedly {count} time", "Ether stopped unexpectedly {count} times")
@@ -172,6 +202,7 @@ var (
 	recordedHeadline        = def("recorded.headline", "You recorded a problem")
 	recordedOn              = def("recorded.headline_device", "You recorded a problem on {name}")
 	serverErrorSummary      = defN("server.error.summary", "Ether logged this error {count} time: {message}", "Ether logged this error {count} times: {message}")
+	rateLimitExplanation    = def("indexer.rate_limited.summary", "{name} refused requests because too many arrived too quickly.")
 	rateLimitSummary        = def("source.rate_limit.summary", "{name} asked Ether to slow down. Ether will try this account again at {time}.")
 	throttledSummary        = defN("provider.throttled.summary", "{name} refused requests because too many arrived too quickly, so {count} Play couldn't start.", "{name} refused requests because too many arrived too quickly, so {count} Plays couldn't start.")
 	rejectedSummary         = defN("playback.releases_rejected.summary", "Ether found versions of {name}, but none of them matched, so {count} Play couldn't start.", "Ether found versions of {name}, but none of them matched, so {count} Plays couldn't start.")
@@ -186,6 +217,16 @@ var recordedSummaries = map[string]template{
 	"subtitles": def("recorded.summary.subtitles", "You recorded a problem with subtitles. The timeline shows what the device and Ether did while you recorded."),
 	"library":   def("recorded.summary.library", "You recorded a problem with the library. The timeline shows what the device and Ether did while you recorded."),
 	"other":     def("recorded.summary.other", "You recorded a problem. The timeline shows what the device and Ether did while you recorded."),
+}
+
+func diskHeadline(r *record) text {
+	if r.Facts["cacheBlocked"] == "true" {
+		return diskCacheHeadline.with()
+	}
+	if r.Subject.ID == "data" {
+		return diskDataHeadline.with()
+	}
+	return diskLowHeadline.with()
 }
 
 // fixed is a headline or summary that only uses the subject's name.
@@ -209,6 +250,17 @@ func counted(tp template, n func(*record) int) func(*record) text {
 
 func occurrences(r *record) int { return r.Occurrences }
 
+// stalledLocally reports whether the device that paused last was on the
+// owner's own network, where the connection to it is rarely the slow part.
+func stalledLocally(r *record) bool { return r.Facts["network"] == "lan" }
+
+func stallsSummaryFor(r *record) text {
+	if stalledLocally(r) {
+		return counted(stallsLocalSummary, occurrences)(r)
+	}
+	return counted(stallsSummary, occurrences)(r)
+}
+
 var (
 	groupedStartHeadline = def("playback.never_started.grouped_headline", "Couldn't start playing ({count} attempts): {reason}")
 	groupedStopHeadline  = def("playback.failed.grouped_headline", "Stopped playing ({count} attempts): {reason}")
@@ -216,6 +268,9 @@ var (
 )
 
 func problemHeadline(r *record) text {
+	if r.Type == TypeRecorded && r.Facts["clientReport"] != "" {
+		return text{english: clientDiagnosticsLabel + " " + r.Facts["clientReport"]}
+	}
 	if r.Subject.Kind == "cause" {
 		tp := groupedStartHeadline
 		if r.Type == TypePlaybackFailed {
@@ -243,7 +298,36 @@ func displayedSpec(r *record) spec {
 	return specFor(r.Type)
 }
 
+func (s *Service) problemSummary(r *record) text {
+	summary := problemSummary(r)
+	if r.Type != TypeForcedStop {
+		return summary
+	}
+	installation := r.Facts["installation"]
+	if installation == "" {
+		installation = s.opts.Installation
+	}
+	advice, ok := map[string]template{
+		"container":       forcedStopAdviceDocker,
+		"windows-service": forcedStopAdviceWindows,
+		"systemd":         forcedStopAdviceSystemd,
+		"launchd":         forcedStopAdviceMac,
+	}[installation]
+	if !ok {
+		return summary
+	}
+	if summary.params == nil {
+		summary.params = make(map[string]any)
+	}
+	summary.params["adviceKey"] = advice.key
+	summary.english += " " + advice.other
+	return summary
+}
+
 func problemSummary(r *record) text {
+	if r.Type == TypeRecorded && r.Facts["clientReport"] != "" {
+		return text{english: clientDiagnosticsLabel}
+	}
 	if r.Subject.Kind == "cause" {
 		return text{english: r.Facts["reason"]}
 	}
@@ -252,6 +336,8 @@ func problemSummary(r *record) text {
 
 func quietFor(typ string) time.Duration {
 	switch typ {
+	case TypeDiskLow, TypeDatabaseReaderHeld:
+		return 0 // The detector resolves the row once the condition clears.
 	case TypePlaybackNeverStarted, TypePlaybackFailed, TypePlaybackSlowStart, TypeProviderSaturated:
 		return 3 * time.Hour
 	case TypeBackupFailed, TypeRecorded:
@@ -294,10 +380,10 @@ var catalog = map[string]spec{
 	},
 	TypePlaybackStalls: {severity: Warning, quiet: 6 * time.Hour,
 		headline:    fixed(def("playback.stalls.headline", "{name} keeps pausing to buffer")),
-		summary:     counted(stallsSummary, occurrences),
+		summary:     stallsSummaryFor,
 		alreadyDone: []template{def("playback.stalls.done.measured", "Kept the stream going and measured each pause")},
 		fixes: []fixSpec{
-			link(def("playback.stalls.fix.plays", "Look at this device's Plays"), "/activity/experience"),
+			stallsPlaysFix,
 			link(def("playback.stalls.fix.remote_quality", "Lower quality for remote viewers"), "/playback"),
 		},
 	},
@@ -366,9 +452,9 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("indexer.budget.done.stopped", "Stopped using this indexer until its limit resets"), doneOtherIndexers},
 		fixes:       []fixSpec{link(fixIndexerUsage, "/sources/usage"), link(fixIndexerSettings, "/sources/indexers")},
 	},
-	TypeIndexerRateLimited: {severity: Info, quiet: 6 * time.Hour,
-		headline:    fixed(def("indexer.rate_limited.headline", "{name} keeps asking Ether to slow down")),
-		summary:     withFact(rateLimitSummary, def("indexer.rate_limited.summary", "{name} refused requests because too many arrived too quickly."), "time", "retryTime"),
+	TypeIndexerRateLimited: {severity: Info,
+		headline:    indexerThrottleHeadline,
+		summary:     throttleSummary,
 		alreadyDone: []template{def("indexer.rate_limited.done.waited", "Waited before asking again")},
 		fixes:       []fixSpec{link(fixIndexerUsage, "/sources/usage")},
 	},
@@ -446,6 +532,12 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("livetv.provider_limit.done.kept", "Kept the channels already playing")},
 		fixes:       []fixSpec{link(def("livetv.provider_limit.fix.limit", "Change the connection limit"), "/sources/iptv")},
 	},
+	TypeLiveUHDPaused: {severity: Warning, // resolved when a 4K channel plays again
+		headline:    fixed(def("livetv.uhd_paused.headline", "4K channels are paused for an hour")),
+		summary:     fixed(def("livetv.uhd_paused.summary", "The graphics hardware stopped making 4K video twice in a short time, so new channels start at 1080p. Ether tries 4K again in an hour. If this keeps happening, update the graphics driver.")),
+		alreadyDone: []template{def("livetv.uhd_paused.done.kept", "Kept channels playing at 1080p")},
+		fixes:       []fixSpec{link(fixChannels, "/livetv/channels")},
+	},
 	TypeLiveGuide: {severity: Warning, action: ActionRefreshGuide,
 		headline: fixed(def("livetv.guide.headline", "The guide from {name} isn't updating")),
 		summary: func(r *record) text {
@@ -457,6 +549,12 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("livetv.guide.done.kept", "Kept showing the last guide it had"), doneTryAgain},
 		fixes:       []fixSpec{link(def("livetv.guide.fix.guide_data", "Open guide data"), "/livetv/guide-data")},
 	},
+	TypeLibrarySourceMissing: {severity: Warning,
+		headline:    fixed(def("library.source_missing.headline", "{name} is missing a Radarr or Sonarr connection")),
+		summary:     fixed(def("library.source_missing.summary", "Ether can't get titles from that connection for this library.")),
+		alreadyDone: []template{def("library.source_missing.done.kept", "Kept showing the titles this library already has")},
+		fixes:       []fixSpec{link(fixOpenLibraries, "/libraries")},
+	},
 	TypeLibrarySync: {severity: Warning,
 		headline: fixed(def("library.sync.headline", "{name} couldn't be updated")),
 		summary:  fixed(def("library.sync.summary", "Ether tried to update {name} and it failed. New titles won't appear until an update works.")),
@@ -464,7 +562,7 @@ var catalog = map[string]spec{
 			def("library.sync.done.kept", "Kept everything already in the library"),
 			def("library.sync.done.next_update", "Will try again on the next update"),
 		},
-		fixes: []fixSpec{link(def("library.sync.fix.libraries", "Open libraries"), "/libraries")},
+		fixes: []fixSpec{link(fixOpenLibraries, "/libraries")},
 	},
 	TypeMetadata: {severity: Info, quiet: 24 * time.Hour,
 		headline: counted(metadataHeadline, titleCount),
@@ -488,8 +586,12 @@ var catalog = map[string]spec{
 		fixes:       []fixSpec{link(fixPlugins, "/plugins")},
 	},
 	TypeBackupFailed: {severity: Critical, action: ActionBackupNow,
-		headline:    fixed(def("backup.failed.headline", "Backups are failing")),
-		summary:     fixed(def("backup.failed.summary", "Ether couldn't save a backup. If something goes wrong with the server, recent changes could be lost.")),
+		headline: fixed(def("backup.failed.headline", "Backups are failing")),
+		summary: withFact(
+			def("backup.failed.summary_error", "Ether couldn't save the backup. {error}"),
+			def("backup.failed.summary", "Ether couldn't save a backup. If something goes wrong with the server, recent changes could be lost."),
+			"error", factRawError,
+		),
 		alreadyDone: []template{def("backup.failed.done.kept", "Kept your older backups"), doneTryAgain},
 		fixes:       []fixSpec{link(fixBackups, "/maintenance/backups")},
 	},
@@ -498,6 +600,25 @@ var catalog = map[string]spec{
 		summary:     fixed(def("cache.full.summary", "The space set aside for the cache is used up, so Ether has to throw away older video to make room. Starting titles may be slower.")),
 		alreadyDone: []template{def("cache.full.done.oldest", "Removed the oldest cached video first")},
 		fixes:       []fixSpec{link(fixCacheSize, "/cache")},
+	},
+	TypeOptionalStartup: {severity: Warning,
+		headline: fixed(def("system.optional_startup.headline", "An optional feature couldn't start")),
+		summary: func(r *record) text {
+			return optionalStartupSummary.with("name", r.Subject.Name, "reason", r.Facts["reason"])
+		},
+		alreadyDone: []template{doneKeptRunning},
+		fixes:       []fixSpec{link(serverCheckUpdates, "/maintenance/updates")},
+	},
+	TypeCacheFolder: {severity: Warning,
+		headline: fixed(def("cache.folder_unavailable.headline", "Ether couldn't open the cache folder")),
+		summary: func(r *record) text {
+			if r.Facts["passThrough"] == "true" {
+				return cacheFolderSummaryOff.with("name", r.Subject.Name, "reason", r.Facts["reason"])
+			}
+			return cacheFolderSummary.with("name", r.Subject.Name, "reason", r.Facts["reason"])
+		},
+		alreadyDone: []template{def("cache.folder_unavailable.done.fallback", "Kept Ether running with a local fallback.")},
+		fixes:       []fixSpec{link(def("cache.folder_unavailable.fix.settings", "Open Cache settings"), "/cache")},
 	},
 	TypeDBSharedFolder: {severity: Warning,
 		headline: fixed(def("system.database_shared_folder.headline", "Ether's database is on a shared folder")),
@@ -510,16 +631,34 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("system.database_shared_folder.done.safer_settings", "Switched to safer database settings for this folder")},
 		fixes:       []fixSpec{link(def("system.database_shared_folder.fix.guide", "Open the storage setup guide"), "https://github.com/braedonsaunders/ether/blob/main/docs/install.md#docker")},
 	},
-	TypeDiskLow: {severity: Critical, quiet: 6 * time.Hour,
-		headline: fixed(def("system.disk_low.headline", "{name} is almost full")),
+	TypeDatabaseMoveWaiting: {severity: Warning,
+		headline:    fixed(def("system.database_move_waiting.headline", "Database move is waiting for heavy background work")),
+		summary:     fixed(def("system.database_move_waiting.summary", "Ether is copying your data to PostgreSQL and keeps working on SQLite meanwhile. The database is changing faster than the copy can catch up, so the switch waits until that slows down.")),
+		alreadyDone: []template{def("system.database_move_waiting.done.held", "Paused background work until the switch")},
+		fixes:       []fixSpec{link(def("system.database_move_waiting.fix.progress", "See the move's progress"), "/maintenance/database")},
+	},
+	TypeDatabaseReaderHeld: {severity: Warning,
+		headline:    fixed(def("system.database_reader_held.headline", "Something is keeping Ether's database busy")),
+		summary:     fixed(def("system.database_reader_held.summary", "A program is taking a long time to finish reading the database. If you have the database open in another app, close it there. Library updates will resume when the database is ready.")),
+		alreadyDone: []template{def("system.database_reader_held.done.paused", "Paused background updates while the database is busy")},
+		fixes:       []fixSpec{link(def("system.database_reader_held.fix.settings", "Open database settings"), "/maintenance/database")},
+	},
+	TypeDiskLow: {severity: Critical,
+		headline: diskHeadline,
 		summary: func(r *record) text {
-			if p := trimFloat(r.Facts["percent"]); p != "" {
-				return diskSummary.with("name", r.Subject.Name, "percent", p)
+			if r.Facts["cacheBlocked"] == "true" {
+				return diskCacheSummary.with()
 			}
-			return diskSummaryBare.with("name", r.Subject.Name)
+			if r.Subject.ID != "data" {
+				return diskCacheOtherSummary.with()
+			}
+			if p := trimFloat(r.Facts["percent"]); p != "" {
+				return diskSummary.with("percent", p)
+			}
+			return diskSummaryBare.with()
 		},
-		alreadyDone: []template{def("system.disk_low.done.running", "Kept running normally for now")},
-		fixes:       []fixSpec{link(fixCacheSize, "/cache"), link(fixBackups, "/maintenance/backups")},
+		alreadyDone: []template{doneKeptRunning},
+		fixes:       []fixSpec{link(fixBackups, "/maintenance/backups"), link(diskRecordingsFix, "/livetv/recordings")},
 	},
 	TypeNodeLost: {severity: Critical,
 		headline:    fixed(def("cluster.node_lost.headline", "{name} went offline")),
@@ -575,6 +714,25 @@ var catalog = map[string]spec{
 		summary:     fixed(hostRestartedHeadline),
 		alreadyDone: []template{serverStartedAgain},
 		fixes:       []fixSpec{link(serverCheckUpdates, "/maintenance/updates")},
+	},
+	TypeForcedStop: {severity: Info, quiet: 24 * time.Hour,
+		headline: func(r *record) text {
+			switch r.Facts["cause"] {
+			case forcedStopUpdate:
+				return forcedStopHeadlineUp.with()
+			case forcedStopHost:
+				return forcedStopHeadlineHost.with()
+			}
+			return forcedStopHeadline.with()
+		},
+		summary: func(r *record) text {
+			if r.Facts["cause"] == forcedStopUpdate {
+				return forcedStopSummaryUp.with("from", r.Facts["from"], "to", r.Facts["to"])
+			}
+			return forcedStopSummary.with()
+		},
+		alreadyDone: []template{serverStartedAgain},
+		fixes:       []fixSpec{link(def("server.forced_stop.fix.logs", "Open the server logs"), "/problems/logs")},
 	},
 	TypeHeartbeat: {severity: Warning,
 		headline:    fixed(def("server.heartbeat.headline", "The uptime heartbeat isn't getting through")),
@@ -635,14 +793,9 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("server.error.done.saved", "Saved the log lines from around each time it happened")},
 		fixes:       []fixSpec{link(def("server.error.fix.logs", "Open the logs"), "/problems/logs")},
 	},
-	TypeProviderThrottled: {severity: Warning, quiet: 6 * time.Hour,
-		headline: fixed(def("provider.throttled.headline", "{name} asked Ether to slow down")),
-		summary: func(r *record) text {
-			if at := r.Facts["retryTime"]; at != "" {
-				return rateLimitSummary.with("name", r.Subject.Name, "time", at)
-			}
-			return counted(throttledSummary, plays)(r)
-		},
+	TypeProviderThrottled: {severity: Warning,
+		headline:    fixed(throttleHeadline),
+		summary:     throttleSummary,
 		alreadyDone: []template{def("provider.throttled.done.waited", "Waited before asking again"), doneOtherProviders},
 		fixes:       []fixSpec{link(fixDebridSettings, "/sources/debrid")},
 	},
@@ -692,6 +845,12 @@ func alreadyDoneFor(sp spec) []Line {
 // fixesFor resolves hrefs and adds the action fix when it can run.
 func (s *Service) fixesFor(r *record) []Fix {
 	sp := displayedSpec(r)
+	if r.Type == TypeDiskLow && (r.Subject.ID != "data" || r.Facts["cacheBlocked"] == "true") {
+		sp.fixes = []fixSpec{link(diskCacheFix, "/cache")}
+	}
+	if r.Type == TypePlaybackStalls && stalledLocally(r) {
+		sp.fixes = []fixSpec{stallsPlaysFix, link(fixCheckSources, "/sources")}
+	}
 	if r.Subject.Kind == "cause" {
 		switch r.Facts["cause"] {
 		case "quality_profile", "required_audio_missing":
@@ -754,4 +913,32 @@ func plural(n int, one, many string) string {
 		return "twice"
 	}
 	return strconv.Itoa(n) + " " + many
+}
+
+func throttleSummary(r *record) text {
+	if r.Status == StatusOpen {
+		if until, err := time.Parse(time.RFC3339Nano, r.Facts[throttleRetryAt]); err == nil {
+			return rateLimitSummary.with("name", r.Subject.Name, "time", throttleRetryTime(until))
+		}
+		if at := r.Facts["retryTime"]; at != "" {
+			return rateLimitSummary.with("name", r.Subject.Name, "time", at)
+		}
+		if r.Type == TypeProviderThrottled && r.Affected.Plays > 0 {
+			return counted(throttledSummary, plays)(r)
+		}
+	}
+	return rateLimitExplanation.with("name", r.Subject.Name)
+}
+
+var (
+	throttleHeadline                = def("provider.throttled.headline", "{name} asked Ether to slow down")
+	repeatedIndexerThrottleHeadline = def("indexer.rate_limited.headline", "{name} keeps asking Ether to slow down")
+)
+
+func indexerThrottleHeadline(r *record) text {
+	headline := throttleHeadline
+	if r.Status == StatusOpen && r.Affected.Plays == 0 {
+		headline = repeatedIndexerThrottleHeadline
+	}
+	return headline.with("name", r.Subject.Name)
 }

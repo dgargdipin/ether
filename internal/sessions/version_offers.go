@@ -29,7 +29,12 @@ func (v *versionHandles) RememberVersionOffer(scope frontend.VersionScope, handl
 	key := versionOfferScope{scope.Protocol, scope.Viewer.ID, scope.Device.ID, normalizeVersionHandle(handle)}
 	// Only stream facts participate in track selection. Do not retain heavy
 	// probe data such as keyframe tables for every rendered menu.
-	variant.Info = core.MediaInfo{Streams: slices.Clone(variant.Info.Streams), Estimated: variant.Info.Estimated}
+	info := variant.Info
+	variant.Info = core.MediaInfo{Streams: slices.Clone(info.Streams), Estimated: info.Estimated, ExternalProbe: info.ExternalProbe}
+	if variant.SourceEstimate != nil {
+		estimate := variant.PlaybackFacts()
+		variant.SourceEstimate = &core.MediaInfo{Streams: slices.Clone(estimate.Streams), Estimated: estimate.Estimated}
+	}
 	b := v.broker
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -49,7 +54,7 @@ func (b *Broker) shownVersionOffer(protocol frontend.Protocol, viewer int64, dev
 	if handle == "" || b.versionOffersShown == nil {
 		return core.ReleaseVariant{}
 	}
-	offer, _ := b.versionOffersShown.Get(versionOfferScope{protocol, viewer, device, handle})
+	offer, _ := b.versionOffersShown.Get(versionOfferScope{protocol, viewer, device, normalizeVersionHandle(handle)})
 	return offer
 }
 

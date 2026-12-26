@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 func latestPlayedQuery(r *http.Request) (bool, bool, error) {
@@ -75,6 +75,9 @@ func activityParentKey(r *http.Request) frontend.RatingKey {
 }
 
 func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, latest bool) {
+	if latest {
+		frontend.SetHomeBuildStage(r.Context(), "Latest added")
+	}
 	r = withJellyfinListFiles(withBrowseMemo(withListMediaEstimate(withSeriesStudioCache(r))))
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
@@ -157,8 +160,8 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			i.writePersonalActivity(w, r, viewer, n, latest, offset, limit)
 			return
 		}
-		if n, e := strconv.ParseInt(view, 10, 64); e == nil && (n == collectionsViewNumber || n == liveTVViewNumber) {
-			// The Collections and Live TV folders are this frontend's own
+		if n, e := strconv.ParseInt(view, 10, 64); e == nil && (n == collectionsViewNumber || n == liveTVViewNumber || n == catchUpViewNumber) {
+			// The Collections, Live TV and Catch-up folders are this frontend's own
 			// views, not libraries: nothing in them is recently added or
 			// resumable (Jellyfin answers an empty list). Findroid asks
 			// Latest for every movies/tvshows/boxsets view on Home and shows
@@ -184,6 +187,9 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if jellyfinLatest {
+		r = r.WithContext(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
+	}
 	count := offset + limit
 	var titles []frontend.Title
 	total := 0
@@ -203,11 +209,16 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 				return
 			}
 		}
+		perftrace.CataloguePhase(r.Context(), "latest_candidates")
+		ctx := r.Context()
+		if i.protocol == "emby" && r.PathValue("userId") != "" {
+			ctx = frontend.WithEmbyUserLatest(ctx)
+		}
 		var rows []frontend.LatestItem
 		if grouped, ok := i.host.Experience.(frontend.LibraryActivityGrouping); ok {
-			rows, err = grouped.LatestAddedGrouped(r.Context(), viewer, device(r), view, count, group)
+			rows, err = grouped.LatestAddedGrouped(ctx, viewer, device(r), view, count, group)
 		} else if group {
-			rows, err = service.LatestAdded(r.Context(), viewer, device(r), view, count)
+			rows, err = service.LatestAdded(ctx, viewer, device(r), view, count)
 		} else {
 			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 			return
@@ -337,6 +348,7 @@ func (i *instance) resumeUnderParent(w http.ResponseWriter, r *http.Request, vie
 	for _, title := range page.Items {
 		keys = append(keys, title.Key)
 	}
+	perftrace.CataloguePhase(r.Context(), "activity_user_data")
 	states, err := i.host.Experience.UserData(r.Context(), viewer, keys)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -369,8 +381,8 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		if i.protocol == "jellyfin" {
 			r = i.noteUnplayedCounts(r, viewer, titles)
 		}
-		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, time.Now()))
 	}
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, i.host.BrowseClock()))
 	keys := make([]frontend.RatingKey, 0, len(titles))
 	for _, title := range titles {
 		keys = append(keys, title.Key)
@@ -380,11 +392,9 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	perftrace.CataloguePhase(r.Context(), "activity_page_facts")
 	r = i.withLibraryCardArtwork(r, viewer, "")
-	images, paths := i.gridListImages(r, titles), i.virtualPaths(r, viewer, keys)
-	if !latest {
-		i.prefetchParentArtwork(r, titles)
-	}
+	paths := i.virtualPaths(r, viewer, keys)
 	ratingFacts := i.pageRatingFacts(r, viewer, titles)
 	i.fillSeriesTitles(r, viewer, titles)
 	if latest && i.protocol == "jellyfin" {
@@ -392,44 +402,56 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		i.prefetchGenreItems(r, viewer, titles)
 	}
 	r = i.pageEditions(r, viewer, keys)
-	if latest && i.protocol == "jellyfin" && fieldSet(r)["mediasources"] {
-		if batch, ok := i.host.Editions.(interface {
-			WithListedVersionPage(context.Context, []frontend.Title) context.Context
-		}); ok {
-			r = r.WithContext(batch.WithListedVersionPage(r.Context(), titles))
-		}
+	r = i.withListedVersionPage(r, viewer, titles)
+	r = i.primeTitleLibraries(r, viewer, titles)
+	frontend.FinishCatalogueReads(r.Context())
+	perftrace.CataloguePhase(r.Context(), "activity_artwork")
+	images := i.gridListImages(r, titles)
+	if listImageKinds(r) != nil {
+		// Restricted image kinds skip gridImagesWithParents. Batch the
+		// separate series tags before shaping episodes and seasons.
+		i.prefetchParentArtwork(r, titles)
 	}
-	i.primeTitleLibraries(r, viewer, titles)
+	perftrace.CataloguePhase(r.Context(), "activity_render_items")
 	items := make([]any, 0, len(titles))
 	for _, title := range titles {
-		item := i.itemDTO(r, title, states[title.Key])
-		if at, ok := added[title.Key]; ok {
-			item["DateCreated"] = at
-		}
-		path := paths[title.Key]
-		if path != "" {
-			item["Path"] = path
-		}
-		if fieldSet(r)["mediasources"] {
-			editions := i.jellyfinEditions(r, viewer, title, path)
-			if len(editions) == 1 {
-				item["MediaSources"] = []any{editions[0].source}
-				applyJellyfinEditionFacts(item, editions[0].media)
+		item, completed := readMediaHomeRow(r, title.Title, func(r *http.Request) map[string]any {
+			item := i.itemDTO(r, title, states[title.Key])
+			if at, ok := added[title.Key]; ok {
+				item["DateCreated"] = at
 			}
+			path := paths[title.Key]
+			if path != "" {
+				item["Path"] = path
+			}
+			if fieldSet(r)["mediasources"] {
+				editions := i.jellyfinEditions(r, viewer, title, path)
+				if len(editions) == 1 {
+					item["MediaSources"] = []any{editions[0].source}
+					applyJellyfinEditionFacts(item, editions[0].media)
+				}
+			}
+			for key, value := range images[title.Key] {
+				item[key] = value
+			}
+			applyCardArtwork(r, item)
+			i.shapeJellyfinItem(r, viewer, item, title)
+			i.jellyfinListFacts(r, item, title)
+			i.jellyfinSeasonListFields(r, item, title)
+			if !latest {
+				i.jellyfinResumeFields(r, item, title)
+			}
+			i.applyListedRatings(item, ratingFacts, title.Key)
+			applyRowCounts(r, item, title)
+			return item
+		})
+		if !completed {
+			continue
 		}
-		for key, value := range images[title.Key] {
-			item[key] = value
-		}
-		applyCardArtwork(r, item)
-		i.shapeJellyfinItem(r, viewer, item, title)
-		i.jellyfinListFacts(r, item, title)
-		i.jellyfinSeasonListFields(r, item, title)
-		if !latest {
-			i.jellyfinResumeFields(r, item, title)
-		}
-		i.applyListedRatings(item, ratingFacts, title.Key)
-		applyRowCounts(r, item, title)
 		items = append(items, item)
+		if latest {
+			publishMediaHomeRow(r, items)
+		}
 	}
 	if latest {
 		i.replyItems(w, r, items)

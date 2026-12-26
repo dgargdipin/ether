@@ -83,8 +83,8 @@ func TestRoadmapOwnerAPIsAreWiredAndPrivate(t *testing.T) {
 			t.Fatal(err)
 		}
 		activity := ownerPlayback{Playback: a.playback, app: a}
-		reservation, ok := activity.Session(info.ID)
-		if !ok || !core.SessionCountsForLimit(reservation) || reservation.BytesServed != 0 || len(activity.activeSessions()) != 0 {
+		reservation, ok := activity.Session(context.Background(), info.ID)
+		if !ok || !core.SessionCountsForLimit(reservation) || reservation.BytesServed != 0 || len(activity.activeSessions(context.Background())) != 0 {
 			t.Fatalf("unplayed live tune should hold a slot without showing as playing: %+v", reservation)
 		}
 		segRec := httptest.NewRecorder()
@@ -92,7 +92,7 @@ func TestRoadmapOwnerAPIsAreWiredAndPrivate(t *testing.T) {
 		if segRec.Code != http.StatusOK {
 			t.Fatalf("segment status=%d body=%q", segRec.Code, segRec.Body.String())
 		}
-		sessions := activity.activeSessions()
+		sessions := activity.activeSessions(context.Background())
 		if len(sessions) != 1 || sessions[0].ID != info.ID || sessions[0].Username != "fixture-viewer" {
 			t.Fatalf("viewing status=%+v", sessions)
 		}

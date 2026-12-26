@@ -23,6 +23,10 @@ CREATE INDEX IF NOT EXISTS state_playlist_items_title_match ON state_playlist_it
 
 // RekeyTitle moves title-bound state in the caller's transaction.
 func RekeyTitle(ctx context.Context, tx *sql.Tx, ranges []core.TitleKeyRange) error {
+	return rekeyTitle(ctx, tx, ranges, 0)
+}
+
+func rekeyTitle(ctx context.Context, tx *sql.Tx, ranges []core.TitleKeyRange, sourceKind core.KeyKind) error {
 	if err := advanceRekeyedPlaylistRevisions(ctx, tx, ranges); err != nil {
 		return fmt.Errorf("title match: playlist revisions: %w", err)
 	}
@@ -34,7 +38,7 @@ func RekeyTitle(ctx context.Context, tx *sql.Tx, ranges []core.TitleKeyRange) er
 		if err := rekeyWatch(ctx, tx, r); err != nil {
 			return err
 		}
-		if err := rekeyHistory(ctx, tx, r, historyKeys); err != nil {
+		if err := rekeyHistory(ctx, tx, r, historyKeys, sourceKind); err != nil {
 			return fmt.Errorf("title match: history: %w", err)
 		}
 		if err := rekeyPlaybackDetails(ctx, tx, r); err != nil {
@@ -102,8 +106,10 @@ func advanceRekeyedPlaylistRevisions(ctx context.Context, tx *sql.Tx, ranges []c
 	return nil
 }
 
-func rekeyHistory(ctx context.Context, tx *sql.Tx, r core.TitleKeyRange, affected map[[2]int64]bool) error {
-	sourceKind := core.RatingKey(r.First).Kind()
+func rekeyHistory(ctx context.Context, tx *sql.Tx, r core.TitleKeyRange, affected map[[2]int64]bool, sourceKind core.KeyKind) error {
+	if sourceKind == 0 {
+		sourceKind = core.RatingKey(r.First).Kind()
+	}
 	destinationKind := core.RatingKey(r.First + r.Delta).Kind()
 	isEpisode := sourceKind == core.KindEpisode
 	for _, table := range []string{"state_history_events", "state_lifetime_events"} {

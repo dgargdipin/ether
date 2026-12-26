@@ -612,7 +612,8 @@ func TestUnavailableRecheckFreshRankedAwayWhenCachedOnlyOff(t *testing.T) {
 		Key: core.MovieKey(999), Type: core.TypeMovie,
 		IDs:   core.IDs{TMDB: 999},
 		Title: "The Signal", Year: 2026, Runtime: 136 * time.Minute,
-		Released: clock.now().Add(-time.Hour),
+		Released:          clock.now().Add(-time.Hour),
+		HomeVideoReleased: clock.now().Add(-time.Hour),
 	}
 	if _, err := svc.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps()}); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("first resolve err=%v want ErrNotAvailable", err)

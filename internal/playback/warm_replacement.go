@@ -22,8 +22,11 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 	ctx = core.WithUnattendedSearch(ctx)
 	id := identity{userID: user.ID, key: key, clientID: caps.ClientID}
 	m.rememberOpenFailure(&session{ident: id}, old, failure)
-	if err := m.deps.Resolver.MarkBad(ctx, old.ID, failure.Error()); err != nil {
-		return err
+	var mismatch *runtimeMismatchError
+	if !errors.As(failure, &mismatch) {
+		if err := m.deps.Resolver.MarkBad(ctx, old.ID, failure.Error()); err != nil {
+			return err
+		}
 	}
 	title, err := m.deps.Catalog.Get(ctx, key)
 	if err != nil {

@@ -138,6 +138,18 @@ func TestHistoryStartsDamagedSourceReencoded(t *testing.T) {
 	if l := s.learnedHealth("c", src); l == nil || !l.Damage || !l.StartsConverted {
 		t.Fatalf("owner status lacks the learned damage: %+v", l)
 	}
+	if !s.steadyAllowed(ss) {
+		t.Fatal("Automatic relay cannot hand off to Steady")
+	}
+	ss.copyFirst = true
+	if dec, evidence := s.historyDecision(ss, info, copyDec, relaySegment); evidence != "" || !dec.VideoCopy {
+		t.Fatalf("learned damage overrode Copy-first: %q %+v", evidence, dec)
+	}
+	if s.steadyAllowed(ss) {
+		t.Fatal("Copy-first relay can hand off to Steady")
+	}
+	ss.copyFirst = false
+
 	gop := StreamSource{ID: "gop", URL: "http://127.0.0.1:1/gop.ts", Enabled: true}
 	ss.inputSource = gop
 	s.noteSourceEvidence("c", gop, SourceEvidence{Media: time.Minute, KeyframeGap: 10 * time.Second})
@@ -203,7 +215,7 @@ func TestPassthroughHandOffToSteadyMovesTheChannel(t *testing.T) {
 	src := StreamSource{ID: "p", URL: up.URL + "/live.m3u8", Enabled: true}
 	viewer := func(id string) *session {
 		ss := &session{info: SessionInfo{ID: id, Channel: c}, inputSource: src, inputURL: src.URL, ctx: t.Context()}
-		ss.owned = s.acquirePassthrough(ss)
+		ss.owned = s.acquirePassthrough(t.Context(), ss)
 		t.Cleanup(ss.owned.close)
 		return ss
 	}

@@ -64,5 +64,10 @@ func (m *Manager) Prune(ctx context.Context) (int64, error) {
 	}
 	n, err = store.PruneBatched(ctx, m.db, `DELETE FROM newznab_nzb_refusals WHERE (indexer_id,release_id) IN
 		(SELECT indexer_id,release_id FROM newznab_nzb_refusals WHERE retry_at<=? ORDER BY retry_at LIMIT ?)`, t.Unix())
+	total += n
+	if err != nil {
+		return total, err
+	}
+	n, err = pruneFetches(ctx, m.db, t)
 	return total + n, err
 }

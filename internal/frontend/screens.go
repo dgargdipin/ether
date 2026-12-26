@@ -1,10 +1,10 @@
 package frontend
 
-import "errors"
+import "github.com/braedonsaunders/ether/internal/core"
 
 // ErrForbidden reports an authenticated viewer who may not access or mutate
 // the requested resource.
-var ErrForbidden = errors.New("frontend: forbidden")
+var ErrForbidden = core.ErrForbidden
 
 // Screens serves plugin screens and surfaces drawn from documents
 // (docs/plugin-screens.md); see PluginScreens.

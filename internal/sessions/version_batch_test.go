@@ -61,8 +61,8 @@ func TestVersionHandleBatchValidatesOnceAndIsAtomic(t *testing.T) {
 	if _, err = batch.IssueBatch(ctx, scope, item, make([]string, 129)); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("unbounded batch: %v", err)
 	}
-	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_version_ids`).Scan(&count); err != nil || count != 2 {
-		t.Fatalf("rows %d %v", count, err)
+	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_version_ids`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stateless issuance created %d legacy rows: %v", count, err)
 	}
 
 	available := service.(frontend.AvailableVersionHandleBatch)
@@ -75,7 +75,7 @@ func TestVersionHandleBatchValidatesOnceAndIsAtomic(t *testing.T) {
 	if err != nil || len(got) != 0 {
 		t.Fatalf("unavailable=%v err=%v", got, err)
 	}
-	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_version_ids`).Scan(&count); err != nil || count != 3 {
-		t.Fatalf("rows %d %v", count, err)
+	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_version_ids`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stateless IssueAvailable created %d legacy rows: %v", count, err)
 	}
 }

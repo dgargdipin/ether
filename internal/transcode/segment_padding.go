@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // AVPlayer, playing a multivariant playlist, cancels a media segment
@@ -121,6 +123,7 @@ func (p *paddedSegmentWriter) pad(s *Session) {
 		h := p.ResponseWriter.Header()
 		h.Del("Content-Length")
 		h.Set("Accept-Ranges", "none")
+		core.SetMediaPaced(p.ResponseWriter, true)
 		p.ResponseWriter.WriteHeader(http.StatusOK)
 		p.committed = true
 	}

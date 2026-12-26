@@ -22,7 +22,9 @@ cd "$ROOT/web"
 pnpm install --frozen-lockfile
 pnpm build
 
-if [ ! -f "$ROOT/internal/admin/dist/index.html" ]; then
-  echo "build-web.sh: expected $ROOT/internal/admin/dist/index.html after pnpm build" >&2
-  exit 1
-fi
+for file in index.html plugins/reference/llms-full.txt; do
+  if [ ! -s "$ROOT/internal/admin/dist/$file" ]; then
+    echo "build-web.sh: expected $ROOT/internal/admin/dist/$file after pnpm build" >&2
+    exit 1
+  fi
+done

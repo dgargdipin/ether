@@ -146,7 +146,8 @@ func (s *Service) ParentGroupsOf(ctx context.Context, kidID int64) ([]string, er
 // as active parent access.
 func (s *Service) ParentGroupKids(ctx context.Context) (map[string][]int64, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT g.group_id,g.user_id FROM safety_parent_groups g
-		JOIN auth_users u ON u.id=g.user_id WHERE u.active=1 AND u.is_owner=0 ORDER BY g.user_id`)
+		CROSS JOIN auth_users u WHERE u.id=g.user_id AND u.active=1 AND u.is_owner=0
+		ORDER BY g.group_id,g.user_id`)
 	if err != nil {
 		return nil, err
 	}

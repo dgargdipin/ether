@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 const negotiatedClientTTL = 24 * time.Hour
@@ -91,7 +92,9 @@ func (i *instance) warmDetail(r *http.Request, v *frontend.Viewer, d frontend.It
 	stop := context.AfterFunc(i.ctx, cancel)
 	r = r.Clone(ctx)
 	viewer := *v
+	finish := perftrace.BeginBackgroundWork(ctx)
 	go func() {
+		defer finish()
 		defer func() {
 			stop()
 			cancel()

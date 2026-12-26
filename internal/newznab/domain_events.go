@@ -28,7 +28,7 @@ func (c *Client) publishDomainEvent(eventType string, payload any) {
 	}
 	_ = c.events.PublishTyped(eventType, payload, events.WithCorrelation(events.Correlation{
 		SourceID: c.indexerID(),
-	}))
+	}), events.WithOccurredAt(c.now()))
 }
 
 func (c *Client) emitRequestFailed(kind string, err error, latency time.Duration) {

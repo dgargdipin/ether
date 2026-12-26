@@ -73,6 +73,14 @@ func pageCurationPath(key core.PageKey) string {
 	return "/api/pages/" + url.PathEscape(admin.PageKeyPath(key))
 }
 
+// Only owner curation tools call the model for a Home screen draft.
+func (a *App) describePageCollection(ctx context.Context, query, mediaType string) (*core.CollectionSpec, error) {
+	if a.agentRT == nil || a.agentRT.svc == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return a.agentRT.svc.DescribeCollectionForMedia(ctx, query, mediaType)
+}
+
 func (ps *appPageService) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, error) {
 	return ps.save(ctx, pageCurationPath(p.Key), p)
 }
@@ -126,11 +134,11 @@ func (ps *appPageService) PreparePageDraft(ctx context.Context, p core.RowPage, 
 	return ps.a.personalize.PreparePageDraft(ctx, p, viewer)
 }
 
-func (vs *appViewerService) ValidateViewerRules(rules catalog.ViewerRules) error {
+func (vs *appViewerService) ValidateViewerRules(ctx context.Context, rules catalog.ViewerRules) error {
 	if vs.a.catalog == nil {
 		return core.ErrNotAvailable
 	}
-	return vs.a.catalog.ValidateViewerRules(rules)
+	return vs.a.catalog.ValidateViewerRules(ctx, rules)
 }
 
 func (vs *appViewerService) GlobalViewerCatalogRules() ([]core.LibraryExclusion, []string, string) {
@@ -138,4 +146,13 @@ func (vs *appViewerService) GlobalViewerCatalogRules() ([]core.LibraryExclusion,
 		return nil, nil, ""
 	}
 	return admin.GlobalViewerCatalogRules(vs.a.catalog)
+}
+
+func (vs *appViewerService) SetDefaultVelaSkin(ctx context.Context, id int64, skin string) (string, error) {
+	var current struct {
+		DefaultVelaSkinID string `json:"defaultVelaSkinId"`
+	}
+	err := vs.a.curationRequest(ctx, http.MethodPut, viewerCurationPath(id, "default-vela-skin"),
+		tools.SettingMatch(ctx), map[string]string{"defaultVelaSkinId": skin}, &current)
+	return current.DefaultVelaSkinID, err
 }

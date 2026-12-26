@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -34,6 +35,34 @@ func fakeFilterMatch(t core.Title, f core.Filter) bool {
 		return false
 	}
 	if t.Adult {
+		return false
+	}
+	if slices.Contains(f.ExcludeKeys, t.Key) || (f.IncludeKeys != nil && !slices.Contains(f.IncludeKeys, t.Key)) {
+		return false
+	}
+	for _, blocked := range f.ExcludeKeywords {
+		for _, keyword := range t.Keywords {
+			if strings.EqualFold(strings.TrimSpace(blocked), strings.TrimSpace(keyword)) {
+				return false
+			}
+		}
+	}
+	enforcement := contentrating.EffectiveEnforcement(t.EnforcementRating, t.ContentRating, t.Adult, t.Keywords)
+	if contentrating.EnforceExceeds(enforcement, f.MaxContentRating) {
+		return false
+	}
+	if f.MinContentRating != "" {
+		minimum, actual := contentrating.EnforceLevelOf(f.MinContentRating), contentrating.EnforceLevelOf(enforcement)
+		if minimum == contentrating.Unrated || actual < minimum {
+			return false
+		}
+	}
+	matchesLabel := func(label string) bool {
+		return strings.EqualFold(strings.TrimSpace(label), strings.TrimSpace(t.CollectionName))
+	}
+	if (len(f.IncludeCollectionNames) > 0 && !slices.ContainsFunc(f.IncludeCollectionNames, matchesLabel)) ||
+		slices.ContainsFunc(f.ExcludeCollectionNames, matchesLabel) ||
+		len(f.RequireViewerTags) > 0 || len(f.RequireAnyTags) > 0 {
 		return false
 	}
 	if t.Type == core.TypeEpisode && (t.Released.IsZero() || t.Released.After(fixedNow)) {

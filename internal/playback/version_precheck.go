@@ -54,7 +54,7 @@ func (m *Manager) PrecheckVersion(ctx context.Context, user *core.User, key core
 	}
 	// A client reading items like a library sync gets no speculative work.
 	// The detail page already counted this title; a repeat does not count.
-	if core.DetailBurst(user.ID, caps.ClientID, key) {
+	if m.DetailBurst(user.ID, caps.ClientID, key) {
 		return false
 	}
 	return m.scheduleVersionPrechecks(user, key, caps, selector, offer, 1)
@@ -81,6 +81,7 @@ func (m *Manager) scheduleVersionPrechecks(user *core.User, key core.RatingKey, 
 		return false
 	}
 	run := versionPrecheckRun{userID: user.ID, key: key, selector: selector}
+	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}
 	now := m.now()
 	r := &m.versionPrechecks
 	r.mu.Lock()
@@ -101,6 +102,10 @@ func (m *Manager) scheduleVersionPrechecks(user *core.User, key core.RatingKey, 
 	// Play already starting checks for itself.
 	m.mu.Lock()
 	stopped := m.closed || m.draining || m.userPlaybackActiveLocked(user.ID)
+	var warm *warmEntry
+	if selector == "" {
+		warm = m.warm[id]
+	}
 	if !stopped {
 		m.wg.Add(1)
 	}
@@ -121,7 +126,35 @@ func (m *Manager) scheduleVersionPrechecks(user *core.User, key core.RatingKey, 
 			delete(r.running, run)
 			r.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(m.ctx, core.IndexerPurposeWarmup), versionPrecheckTimeout)
+		parent, cancelParent := context.WithCancel(core.WithIndexerPurpose(m.ctx, core.IndexerPurposeWarmup))
+		defer cancelParent()
+		if warm != nil && warm.detailPreparation && warm.extrasOwner != nil {
+			// The warm's cache-only search is invisible to the resolver's
+			// live-search watcher. Let it finish before a speculative slot
+			// check can request a refill, and yield to foreground Play.
+			select {
+			case <-warm.done:
+			case <-m.ctx.Done():
+				return
+			}
+			m.mu.Lock()
+			foreground := m.hasFlightLocked(id) || m.userPlaybackActiveLocked(user.ID)
+			failed := warm.res == nil
+			m.mu.Unlock()
+			if foreground {
+				return
+			}
+			// A miss can still leave the picker eligible for a cache refill.
+			// A successful warm's optional work remains revocable by Play.
+			if !failed {
+				if warm.extrasOwner.Err() != nil {
+					return
+				}
+				stop := context.AfterFunc(warm.extrasOwner, cancelParent)
+				defer stop()
+			}
+		}
+		ctx, cancel := context.WithTimeout(parent, versionPrecheckTimeout)
 		defer cancel()
 		title, err := m.deps.Catalog.Get(ctx, key)
 		if err != nil || title == nil || title.Key != key || (title.Type != core.TypeMovie && title.Type != core.TypeEpisode) || title.IsFutureRelease(m.now()) {

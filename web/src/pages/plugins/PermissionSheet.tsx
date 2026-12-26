@@ -25,10 +25,12 @@ import {
   listItemsLine,
   type DurableQuota,
   translatePermissionLine,
+  TCP_OWNER_PERMISSION,
   type ListItemsGrant,
   type RuntimeLimits,
 } from "./types";
 import { getLocale, t } from "../../i18n";
+import { useMediaQuery } from "../../lib/hooks";
 
 export function ViewerGrantsPicker({
   value,
@@ -173,18 +175,20 @@ export function OperatorHostGrantsPicker({
   value,
   pending = [],
   revokeOnly = false,
+  exact = false,
   onChange,
 }: {
   value: string[];
   pending?: string[];
   revokeOnly?: boolean;
+  exact?: boolean;
   onChange: (next: string[]) => void;
 }) {
   const [draft, setDraft] = useState("");
 
   const addHost = () => {
     const clean = cleanOperatorHostInput(draft);
-    if (!clean) return;
+    if (!clean || (exact && !/^(?:\[[0-9a-f:.]+\]|[a-z0-9._-]+):[0-9]+$/.test(clean))) return;
     if (!value.some((h) => h.toLowerCase() === clean)) {
       onChange([...value, clean]);
     }
@@ -199,7 +203,9 @@ export function OperatorHostGrantsPicker({
     }
   };
 
-  const waiting = revokeOnly ? [] : pending.filter((host) => !operatorGrantCovers(value, host));
+  const waiting = revokeOnly
+    ? []
+    : pending.filter((host) => (exact ? !value.includes(host) : !operatorGrantCovers(value, host)));
   const title = revokeOnly ? t("Unused address approvals") : t("Approved addresses");
 
   return (
@@ -210,7 +216,11 @@ export function OperatorHostGrantsPicker({
       </div>
       {!revokeOnly && (
         <p className="text-xs text-fg-muted">
-          {t("Lets this plugin connect to the server addresses you set and approve.")}
+          {exact
+            ? t(
+                "Enter the server name or IP address and port, for example directory.example.com:636.",
+              )
+            : t("Lets this plugin connect to the server addresses you set and approve.")}
         </p>
       )}
       {waiting.length > 0 ? (
@@ -486,6 +496,10 @@ export function PermissionSheet({
 
       {needsOperatorHosts && onChangeOperatorHosts ? (
         <OperatorHostGrantsPicker
+          exact={
+            permissions.includes(TCP_OWNER_PERMISSION) &&
+            !permissions.includes("Connects to addresses you approve")
+          }
           value={operatorHosts ?? []}
           pending={pendingOperatorHosts}
           onChange={onChangeOperatorHosts}
@@ -504,6 +518,7 @@ export function RuntimeLimitsCard({
   requested?: Partial<RuntimeLimits>;
   listItems?: ListItemsGrant;
 }) {
+  const isPhone = useMediaQuery("(max-width: 767px)");
   if (!limits) return null;
   const resources: { label: string; value: (l?: Partial<RuntimeLimits>) => React.ReactNode }[] = [
     {
@@ -535,35 +550,76 @@ export function RuntimeLimitsCard({
   return (
     <div className="rounded-xl border border-border bg-surface p-4">
       <h3 className="mb-2 text-sm font-medium">{t("Limits")}</h3>
-      <table className="w-full text-xs">
-        <thead>
-          <tr>
-            <th />
-            <th>{t("Requested")}</th>
-            <th>{t("Granted")}</th>
-          </tr>
-        </thead>
-        <tbody>
+      {isPhone ? (
+        <div className="divide-y divide-border text-xs">
           {resources.map((resource) => (
-            <tr key={resource.label}>
-              <th className="py-1 text-left">{resource.label}</th>
-              <td className="text-center">{resource.value(requested)}</td>
-              <td className="text-center">{resource.value(limits)}</td>
-            </tr>
+            <div key={resource.label} className="space-y-1 py-2 first:pt-0 last:pb-0">
+              <p className="font-medium text-fg">{resource.label}</p>
+              <dl className="grid grid-cols-2 gap-3">
+                <div>
+                  <dt className="text-fg-muted">{t("Requested")}</dt>
+                  <dd className="tabular-nums text-fg">{resource.value(requested)}</dd>
+                </div>
+                <div>
+                  <dt className="text-fg-muted">{t("Granted")}</dt>
+                  <dd className="tabular-nums text-fg">{resource.value(limits)}</dd>
+                </div>
+              </dl>
+            </div>
           ))}
           {listItems ? (
-            <tr>
-              <th className="py-1 text-left">{t("Titles per list")}</th>
-              <td className="text-center">
-                {new Intl.NumberFormat(getLocale()).format(listItems.requested)}
-              </td>
-              <td className="text-center">
-                {new Intl.NumberFormat(getLocale()).format(listItems.granted)}
-              </td>
-            </tr>
+            <div className="space-y-1 py-2 first:pt-0 last:pb-0">
+              <p className="font-medium text-fg">{t("Titles per list")}</p>
+              <dl className="grid grid-cols-2 gap-3">
+                <div>
+                  <dt className="text-fg-muted">{t("Requested")}</dt>
+                  <dd className="tabular-nums text-fg">
+                    {new Intl.NumberFormat(getLocale()).format(listItems.requested)}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-fg-muted">{t("Granted")}</dt>
+                  <dd className="tabular-nums text-fg">
+                    {new Intl.NumberFormat(getLocale()).format(listItems.granted)}
+                  </dd>
+                </div>
+              </dl>
+            </div>
           ) : null}
-        </tbody>
-      </table>
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr>
+                <th />
+                <th>{t("Requested")}</th>
+                <th>{t("Granted")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {resources.map((resource) => (
+                <tr key={resource.label}>
+                  <th className="py-1 text-left">{resource.label}</th>
+                  <td className="text-center">{resource.value(requested)}</td>
+                  <td className="text-center">{resource.value(limits)}</td>
+                </tr>
+              ))}
+              {listItems ? (
+                <tr>
+                  <th className="py-1 text-left">{t("Titles per list")}</th>
+                  <td className="text-center">
+                    {new Intl.NumberFormat(getLocale()).format(listItems.requested)}
+                  </td>
+                  <td className="text-center">
+                    {new Intl.NumberFormat(getLocale()).format(listItems.granted)}
+                  </td>
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

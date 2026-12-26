@@ -19,16 +19,12 @@ type scriptedCollections struct {
 	gate chan struct{}
 }
 
-func (s *scriptedCollections) LayoutRow(ctx context.Context, _ *core.User, _ core.HubContext, id string) (*core.CollectionRow, error) {
+func (s *scriptedCollections) LayoutRow(_ context.Context, _ *core.User, _ core.HubContext, id string) (*core.CollectionRow, error) {
 	s.mu.Lock()
 	gate := s.gate
 	s.mu.Unlock()
 	if gate != nil {
-		select {
-		case <-gate:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		<-gate
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -74,8 +70,6 @@ func TestOwnerRowsKeepLastGoodAcrossInvalidationAndPartialFailure(t *testing.T) 
 			Hub:          core.Hub{ID: "plugin:streaming/netflix", Title: "Latest Netflix Shows", Type: core.TypeShow, Items: initialNetflix},
 		}
 		o.Collections = cols
-		o.OwnerRowsWait = 40 * time.Millisecond
-		o.SourceTimeout = 200 * time.Millisecond
 	})
 	ctx := t.Context()
 	u := core.User{ID: 1, IsOwner: true}
@@ -131,8 +125,19 @@ func TestOwnerRowsKeepLastGoodAcrossInvalidationAndPartialFailure(t *testing.T) 
 		}
 		return out
 	}
+	awaitPublication := func() {
+		if idle := h.e.BackgroundIdle(); idle != nil {
+			<-idle
+		}
+	}
+	publishOwnerRows := func(at time.Time) {
+		t.Helper()
+		_ = previewRowKeys(at, newRow.ID)
+		awaitPublication()
+	}
 
 	// 1. Initial warm load populates both PreviewPage and SectionHubsFor.
+	publishOwnerRows(testNow)
 	if got := previewRowKeys(testNow, newRow.ID); !slices.Equal(got, titleKeys(initialNew)) {
 		t.Fatalf("initial preview new-series = %v, want %v", got, titleKeys(initialNew))
 	}
@@ -149,10 +154,24 @@ func TestOwnerRowsKeepLastGoodAcrossInvalidationAndPartialFailure(t *testing.T) 
 	// 2. Hourly collection rebuild calls InvalidateOwnerRows() while a slow
 	// fetch is blocked. Neither PreviewPage nor SectionHubsFor may go empty.
 	blocked := make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	defer release()
 	cols.mu.Lock()
 	cols.gate = blocked
 	cols.mu.Unlock()
+	refreshAt := testNow.Add(ownerRowsTTL + time.Minute)
+	h.clock.Set(refreshAt)
 	h.e.InvalidateOwnerRows()
+	_ = previewRowKeys(testNow, newRow.ID)
+	h.e.mu.Lock()
+	refreshing := false
+	for _, entry := range h.e.owner {
+		refreshing = refreshing || entry.loading
+	}
+	h.e.mu.Unlock()
+	if !refreshing {
+		t.Fatal("fixture did not start a blocked owner-row refresh")
+	}
 
 	if got := previewRowKeys(testNow, newRow.ID); !slices.Equal(got, titleKeys(initialNew)) {
 		t.Fatalf("preview new-series blanked during in-flight rebuild: %v", got)
@@ -166,14 +185,11 @@ func TestOwnerRowsKeepLastGoodAcrossInvalidationAndPartialFailure(t *testing.T) 
 	if got := sectionRowKeys(testNow, "Latest Netflix Shows"); !slices.Equal(got, titleKeys(initialNetflix)) {
 		t.Fatalf("section netflix blanked during in-flight rebuild: %v", got)
 	}
-	close(blocked)
-
-	// Wait for the unblocked fetch to settle.
+	release()
+	awaitPublication()
 	cols.mu.Lock()
 	cols.gate = nil
 	cols.mu.Unlock()
-	h.e.InvalidateOwnerRows()
-	_ = sectionRowKeys(testNow, "New Series")
 
 	// 3. Advance past ownerRowsTTL: new-series updates to fresh titles while
 	// plugin:streaming/netflix fails transiently. new-series must update and
@@ -186,9 +202,10 @@ func TestOwnerRowsKeepLastGoodAcrossInvalidationAndPartialFailure(t *testing.T) 
 	cols.errs["plugin:streaming/netflix"] = errors.New("upstream timeout")
 	cols.mu.Unlock()
 
-	later := testNow.Add(ownerRowsTTL + time.Minute)
+	later := refreshAt.Add(ownerRowsTTL + time.Minute)
 	h.clock.Set(later)
 	h.e.InvalidateOwnerRows()
+	publishOwnerRows(later)
 
 	if got := previewRowKeys(later, newRow.ID); !slices.Equal(got, titleKeys(updatedNew)) {
 		t.Fatalf("updated new-series not applied: got %v, want %v", got, titleKeys(updatedNew))
@@ -208,6 +225,7 @@ func TestOwnerRowsKeepLastGoodAcrossInvalidationAndPartialFailure(t *testing.T) 
 	later2 := later.Add(ownerRowsTTL + time.Minute)
 	h.clock.Set(later2)
 	h.e.InvalidateOwnerRows()
+	publishOwnerRows(later2)
 
 	if got := previewRowKeys(later2, netflixRow.ID); !slices.Equal(got, titleKeys(initialNetflix)) {
 		t.Fatalf("empty plugin list read wiped netflix row: got %v, want %v", got, titleKeys(initialNetflix))
@@ -218,7 +236,9 @@ func TestOwnerRowsKeepLastGoodAcrossInvalidationAndPartialFailure(t *testing.T) 
 	delete(cols.rows, "new-series")
 	delete(cols.nils, "plugin:streaming/netflix")
 	cols.mu.Unlock()
+	h.clock.Set(later2.Add(ownerRowsTTL + time.Minute))
 	h.e.InvalidateOwnerRows()
+	publishOwnerRows(later2)
 
 	if got := sectionRowKeys(later2, "New Series"); len(got) != 0 {
 		t.Fatalf("deleted collection persisted after ErrNotFound: %v", got)
@@ -320,4 +340,52 @@ func TestDegradedModelRebuildKeepsLastGoodDiscoveryRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRows(later2, showKey(4, 0))
+}
+
+// Rows of collections are read again every few minutes behind a page that shows them.
+// That moves the version of all screens only when a row has changed.
+func TestOwnerRowsReadAgainMoveTheVersionOnlyWhenTheyDiffer(t *testing.T) {
+	cols := &scriptedCollections{rows: map[string]core.CollectionRow{}}
+	var first, second []core.Title
+	h := newHarness(t, func(o *Options) {
+		cat := o.Catalog.(*fakeCatalog)
+		for j := range 5 {
+			first, second = append(first, cat.titles[showKey(1, j)]), append(second, cat.titles[showKey(2, j)])
+		}
+		cols.rows["mine"] = core.CollectionRow{CollectionID: "mine", Hub: core.Hub{ID: "collection.mine", Title: "Mine", Type: core.TypeShow, Items: first}}
+		o.Collections = cols
+	})
+	u := core.User{ID: 1, IsOwner: true}
+	h.rebuild(u)
+	mustSavePage(t, h.e, rpage(libPage(2), prow(KindCollectionPrefix+"mine", core.PlacementPinned, 1)))
+	at := testNow
+	open := func() uint64 {
+		t.Helper()
+		for range 2 { // the first reads the rows behind it, the second shows them
+			at = at.Add(ownerRowsTTL + time.Minute)
+			h.clock.Set(at)
+			hc := hubContext(at, core.DeviceDesktop)
+			hc.SectionID = 2
+			if _, err := h.e.SectionHubsFor(t.Context(), &u, core.TypeShow, hc, 12); err != nil {
+				t.Fatal(err)
+			}
+			if idle := h.e.BackgroundIdle(); idle != nil {
+				<-idle
+			}
+		}
+		return h.e.LayoutVersion()
+	}
+	open()
+	version := open()
+	if got := open(); got != version {
+		t.Errorf("version %d after the same rows, want %d", got, version)
+	}
+	cols.mu.Lock()
+	row := cols.rows["mine"]
+	row.Hub.Items = second
+	cols.rows["mine"] = row
+	cols.mu.Unlock()
+	if got := open(); got == version {
+		t.Error("the version stands although the row has other titles")
+	}
 }

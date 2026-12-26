@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -90,6 +91,8 @@ type BridgeOptions struct {
 	SkipLegacyKinds map[string]bool
 	// Logger logs bridge errors; defaults to service logger or slog.Default.
 	Logger *slog.Logger
+	// TrackEnqueues lets a fixture join the bridge's accepted events.
+	TrackEnqueues bool
 }
 
 // BusBridge subscribes asynchronously to an events.Bus and forwards canonical
@@ -99,6 +102,51 @@ type BusBridge struct {
 	bridged  atomic.Int64
 	skipped  atomic.Int64
 	errCount atomic.Int64
+	enqueues *bridgeEnqueues
+}
+
+type bridgeEnqueues struct {
+	mu        sync.Mutex
+	completed uint64
+	changed   chan struct{}
+}
+
+func (e *bridgeEnqueues) complete() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.completed++
+	if e.changed != nil {
+		close(e.changed)
+		e.changed = nil
+	}
+}
+
+// WaitForEnqueues joins the callbacks accepted at the checkpoint. Actual
+// notification transport runs in the service's separate delivery worker.
+func (b *BusBridge) WaitForEnqueues(ctx context.Context) error {
+	e := b.enqueues
+	if e == nil {
+		return errors.New("notify: bridge enqueue tracking is disabled")
+	}
+	target := b.sub.Accepted()
+	for ctx.Err() == nil {
+		e.mu.Lock()
+		if e.completed >= target {
+			e.mu.Unlock()
+			return nil
+		}
+		if e.changed == nil {
+			e.changed = make(chan struct{})
+		}
+		changed := e.changed
+		e.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
 }
 
 // BridgeStats summarizes bridge activity for tests and observability.
@@ -166,18 +214,24 @@ func StartBusBridge(ctx context.Context, svc *Service, bus *events.Bus, opts Bri
 		patterns = BridgeEventTypes()
 	}
 	b := &BusBridge{}
+	if opts.TrackEnqueues {
+		b.enqueues = &bridgeEnqueues{}
+	}
 	b.sub = bus.SubscribeFunc(ctx, events.SubscriptionOptions{
 		Name:          name,
 		Patterns:      patterns,
 		Buffer:        opts.BufferSize,
 		IncludeDryRun: false,
 	}, func(hctx context.Context, env events.Envelope) {
+		if b.enqueues != nil {
+			defer b.enqueues.complete()
+		}
 		ev, ok := MapEnvelopeToLegacyEvent(env)
 		if !ok || skip[ev.Kind] {
 			b.skipped.Add(1)
 			return
 		}
-		emitCtx, cancel := context.WithTimeout(hctx, timeout)
+		emitCtx, cancel := context.WithTimeout(env.CarryPlaybackQueryStats(hctx), timeout)
 		defer cancel()
 		if err := svc.Emit(emitCtx, ev); err != nil {
 			b.errCount.Add(1)

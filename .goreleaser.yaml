@@ -9,6 +9,12 @@ version: 2
 
 project_name: ether
 
+# Reproducible: the same commit gives the same bytes on every run. Builds
+# use -trimpath and an empty -buildid, every file time inside binaries,
+# archives and packages is the commit time, and the only date baked into
+# the binary is the commit date. release.yml also exports SOURCE_DATE_EPOCH
+# (the commit time) for anything that reads it.
+
 # Keep the output directory separate from dist/ffmpeg staged by hooks.
 # GoReleaser requires its own dist to remain empty until hooks finish.
 dist: dist/release
@@ -34,16 +40,21 @@ builds:
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
     flags: [-trimpath]
+    mod_timestamp: "{{ .CommitTimestamp }}"
     ldflags:
-      - -s -w
+      - -s -w -buildid=
       - -X github.com/braedonsaunders/ether/internal/updater.Version={{ .Version }}
       - -X github.com/braedonsaunders/ether/internal/updater.Commit={{ .Commit }}
-      - -X github.com/braedonsaunders/ether/internal/updater.Date={{ .Date }}
+      # The commit date, not the build time: a rebuild must not change bytes.
+      - -X github.com/braedonsaunders/ether/internal/updater.Date={{ .CommitDate }}
       # Injected from CI secrets (see release.yml). Empty in dev/snapshot
       # builds, which then refuse to self-update — by design.
       - -X github.com/braedonsaunders/ether/internal/updater.PublicKeyB64={{ envOrDefault "ETHER_UPDATE_PUBLIC_KEY" "" }}
       # TMDB key for the catalogue, so a fresh install works without one.
       - -X github.com/braedonsaunders/ether/internal/tmdb.BundledKey={{ envOrDefault "ETHER_TMDB_BUNDLED_KEY" "" }}
+      # TheTVDB key, so the owner can turn TheTVDB on without one. It never
+      # turns TheTVDB on by itself.
+      - -X github.com/braedonsaunders/ether/internal/tvdb.BundledKey={{ envOrDefault "ETHER_TVDB_BUNDLED_KEY" "" }}
 
   # Tray for the platforms where fyne.io/systray is pure Go. The macOS
   # tray needs CGO and is built natively by packaging/macos/build-app.sh.
@@ -56,9 +67,10 @@ builds:
     goos: [linux, windows]
     goarch: [amd64, arm64]
     flags: [-trimpath]
+    mod_timestamp: "{{ .CommitTimestamp }}"
     ldflags:
       - '{{ if eq .Os "windows" }}-H=windowsgui{{ end }}'
-      - -s -w
+      - -s -w -buildid=
       - -X github.com/braedonsaunders/ether/internal/updater.Version={{ .Version }}
       - -X github.com/braedonsaunders/ether/internal/updater.Commit={{ .Commit }}
       - -X github.com/braedonsaunders/ether/internal/updater.PublicKeyB64={{ envOrDefault "ETHER_UPDATE_PUBLIC_KEY" "" }}
@@ -67,6 +79,7 @@ universal_binaries:
   - ids: [ether]
     replace: true
     name_template: ether
+    mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
   - id: ether
@@ -79,18 +92,31 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
+    # Every file carries the commit time, not the checkout or download time.
     files:
-      - LICENSE
-      - README.md
-      - THIRD_PARTY_NOTICES.md
+      - src: LICENSE
+        info:
+          mtime: "{{ .CommitDate }}"
+      - src: README.md
+        info:
+          mtime: "{{ .CommitDate }}"
+      - src: THIRD_PARTY_NOTICES.md
+        info:
+          mtime: "{{ .CommitDate }}"
       # Bundled ffmpeg, staged by scripts/fetch-ffmpeg.sh. tarballs ship it
       # next to the binary, where internal/transcode looks first.
       - src: dist/ffmpeg/{{ .Os }}-{{ .Arch }}/ffmpeg*
         dst: .
+        info:
+          mtime: "{{ .CommitDate }}"
       - src: dist/ffmpeg/{{ .Os }}-{{ .Arch }}/ffprobe*
         dst: .
+        info:
+          mtime: "{{ .CommitDate }}"
       - src: dist/ffmpeg/{{ .Os }}-{{ .Arch }}/dovi_tool*
         dst: .
+        info:
+          mtime: "{{ .CommitDate }}"
 
 checksum:
   name_template: checksums.txt
@@ -109,6 +135,12 @@ nfpms:
     license: GPL-3.0
     formats: [deb, rpm]
     bindir: /usr/lib/ether
+    # Package build time and every file time: the commit time.
+    mtime: "{{ .CommitDate }}"
+    rpm:
+      # rpm records the build host; the runner's random name would differ
+      # on every run.
+      buildhost: ether-release
     # libass (burned text subtitles) needs fontconfig and a font: a
     # headless host without them burns nothing.
     overrides:
@@ -119,24 +151,38 @@ nfpms:
     contents:
       - src: packaging/linux/ether.service
         dst: /lib/systemd/system/ether.service
+        file_info:
+          mtime: "{{ .CommitDate }}"
       - src: dist/ffmpeg/linux-{{ .Arch }}/ffmpeg
         dst: /usr/lib/ether/ffmpeg
+        file_info:
+          mtime: "{{ .CommitDate }}"
       - src: dist/ffmpeg/linux-{{ .Arch }}/ffprobe
         dst: /usr/lib/ether/ffprobe
+        file_info:
+          mtime: "{{ .CommitDate }}"
       - src: dist/ffmpeg/linux-{{ .Arch }}/dovi_tool
         dst: /usr/lib/ether/dovi_tool
+        file_info:
+          mtime: "{{ .CommitDate }}"
       - src: LICENSE
         dst: /usr/share/doc/ether/LICENSE
+        file_info:
+          mtime: "{{ .CommitDate }}"
       - src: THIRD_PARTY_NOTICES.md
         dst: /usr/share/doc/ether/THIRD_PARTY_NOTICES.md
+        file_info:
+          mtime: "{{ .CommitDate }}"
       - dst: /var/lib/ether
         type: dir
         file_info:
           mode: 0750
+          mtime: "{{ .CommitDate }}"
       - dst: /var/cache/ether
         type: dir
         file_info:
           mode: 0750
+          mtime: "{{ .CommitDate }}"
     scripts:
       postinstall: packaging/linux/postinstall.sh
       preremove: packaging/linux/preremove.sh
@@ -197,6 +243,12 @@ release:
     owner: braedonsaunders
     name: ether
   draft: true # the workflow attaches the DMG/installer/signed manifests, then publishes
+  # A rerun must never mix two builds (#1718). release.yml deletes this
+  # tag's earlier draft before goreleaser runs; these two are the backstop:
+  # drop a same-named draft, and replace (never keep) an asset that is
+  # already there.
+  replace_existing_draft: true
+  replace_existing_artifacts: true
   name_template: "Ether {{ .Version }}"
   header: |
     Ether {{ .Version }} — see docs/install.md for per-platform install notes.

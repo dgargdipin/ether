@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -120,6 +121,17 @@ func TestSurfaceCapabilitiesApplyQuirksAndOwnerRules(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the observations pending, even if the shared writer ticks before
+	// the policy request. The owner must still see them without a GET write.
+	if _, err := a.db.ExecContext(t.Context(), `CREATE TRIGGER hold_frontend_families
+		BEFORE INSERT ON frontend_client_families BEGIN SELECT RAISE(ABORT, 'hold family observation'); END`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := a.db.ExecContext(context.Background(), `DROP TRIGGER hold_frontend_families`); err != nil {
+			t.Error(err)
+		}
+	})
 	provider := surfaceCapabilities{app: a, surface: "jellyfin"}
 	request := frontend.CapabilityRequest{Viewer: &core.Viewer{ID: 1}, Device: caps.DeviceInfo{Protocol: "plex", Product: "Swiftfin", Platform: "tvOS", VideoCodecs: []string{"h264"}, DolbyVision: true}, Profile: caps.DeviceProfile{DirectPlayProfiles: []caps.DirectPlayProfile{{Container: "mp4", VideoCodec: "hevc", AudioCodec: "aac"}}}}
 	if _, err := provider.Build(context.Background(), request); err == nil {
@@ -157,11 +169,12 @@ func TestSurfaceCapabilitiesApplyQuirksAndOwnerRules(t *testing.T) {
 	if _, err := provider.Build(lan, request); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.closeFrontendFamilies(t.Context()); err != nil {
-		t.Fatal(err)
-	}
 	w := httptest.NewRecorder()
-	a.playbackPolicyHandler().ServeHTTP(w, httptest.NewRequest("GET", "/policy", nil))
+	ctx, stats := store.WithQueryStats(t.Context())
+	a.playbackPolicyHandler().ServeHTTP(w, httptest.NewRequest("GET", "/policy", nil).WithContext(ctx))
+	if stats.Writes() != 0 || stats.WriteTransactions() != 0 {
+		t.Fatalf("policy GET wrote: %d statements, %d transactions", stats.Writes(), stats.WriteTransactions())
+	}
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}

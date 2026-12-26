@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"context"
 	"encoding/base32"
 	"encoding/hex"
 	"errors"
@@ -143,22 +144,24 @@ func TestRealDebridRefusalFailsOverToNextAccount(t *testing.T) {
 	}
 }
 
-// The first isolated 451/code 35 remains a per-hash verdict. A second recent
-// decline is treated as a possible account hold: it pauses only adds, records
-// no verdict for that hash, and later releases fail over without waiting.
-func TestRealDebridRecentAddDeclinesPauseWithoutVerdict(t *testing.T) {
+// A refusal while the account waits records no verdict for that release:
+// a locked account refuses every add. The release that started the wait is
+// marked; a Play sent during the first wait and refused is not; another
+// add during the wait is not sent and fails over at once.
+func TestRealDebridRefusalDuringWaitRecordsNoVerdict(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	h1, h2, h3 := hashN(11), hashN(12), hashN(13)
 	f, rd := newRefusingRD(t, h1, h2)
 	tb := newFakeProvider("torbox", newMediaServer(t, 1<<10), movieFiles(1<<30))
 	tb.cached[h1], tb.cached[h2], tb.cached[h3] = true, true, true
 	svc := refusalService(t, rd, tb, true, &now)
-	rd.pace.configureRDAdds(time.Millisecond, []time.Duration{time.Minute, time.Minute, time.Minute})
+	rd.pace.configureRDAdds(time.Millisecond, nil)
+	newRDTestClock(rd.pace)
 
-	play := func(id, hash string) {
+	play := func(ctx context.Context, id, hash string) {
 		t.Helper()
 		rel := core.Release{ID: id, Name: "Movie.2024.1080p.WEB-DL-GRP", Protocol: core.ProtocolTorrent, InfoHash: hash}
-		b, err := svc.Acquire(t.Context(), rel)
+		b, err := svc.Acquire(ctx, rel)
 		if err != nil {
 			t.Fatalf("%s: %v", id, err)
 		}
@@ -167,26 +170,26 @@ func TestRealDebridRecentAddDeclinesPauseWithoutVerdict(t *testing.T) {
 		}
 	}
 
-	play("first", h1)
-	play("second", h2)
-	play("held", h3)
+	play(t.Context(), "first", h1)
+	play(core.WithExplicitPlay(t.Context()), "second", h2)
+	play(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole), "held", h3)
 	if f.addCount(h1) != 1 || f.addCount(h2) != 1 || f.addCount(h3) != 0 {
 		t.Fatalf("Real-Debrid adds h1=%d h2=%d h3=%d", f.addCount(h1), f.addCount(h2), f.addCount(h3))
 	}
 	if got := rd.pace.answer(t.Context(), answerKey{hash: h1}, time.Now()); got.verdict != answerBlockedHash {
-		t.Fatalf("isolated decline verdict = %q", got.verdict)
+		t.Fatalf("first refusal verdict = %q", got.verdict)
 	}
 	if got := rd.pace.answer(t.Context(), answerKey{hash: h2}, time.Now()); got.verdict != "" {
-		t.Fatalf("possible hold recorded verdict %q", got.verdict)
+		t.Fatalf("refusal during the wait recorded verdict %q", got.verdict)
 	}
 	if st := svc.Stats()[0]; st.Blocked != 1 || st.Failures != 0 {
 		t.Fatalf("Real-Debrid stats %+v", st)
 	}
 }
 
-// A release that keeps being declined while the account is held is asked
-// again after each pause, but that repeat says nothing new about the
-// account: it fails over as before without starting a longer pause.
+// A release refused again and again while the account waits (a Play during
+// the first wait) is asked each time, but that says nothing new about the
+// account: the wait is not extended and other releases add once it ends.
 func TestRealDebridRepeatedAddDeclineDoesNotExtendHold(t *testing.T) {
 	for _, base32Magnet := range []bool{false, true} {
 		t.Run(fmt.Sprint("base32=", base32Magnet), func(t *testing.T) {
@@ -204,12 +207,15 @@ func TestRealDebridRepeatedAddDeclineDoesNotExtendHold(t *testing.T) {
 			tb := newFakeProvider("torbox", newMediaServer(t, 1<<10), movieFiles(1<<30))
 			tb.cached[h1], tb.cached[h2], tb.cached[h3] = true, true, true
 			svc := refusalService(t, rd, tb, true, &now)
-			rd.pace.configureRDAdds(time.Millisecond, []time.Duration{50 * time.Millisecond, time.Minute, time.Minute})
+			rd.pace.configureRDAdds(time.Millisecond, nil)
+			clock := newRDTestClock(rd.pace)
+			start := clock.now()
+			viewer := core.WithExplicitPlay(t.Context())
 
-			play := func(id, hash, magnet, want string) {
+			play := func(ctx context.Context, id, hash, magnet, want string) {
 				t.Helper()
 				rel := core.Release{ID: id, Name: "Movie.2024.1080p.WEB-DL-GRP", Protocol: core.ProtocolTorrent, InfoHash: hash, MagnetURL: magnet}
-				b, err := svc.Acquire(t.Context(), rel)
+				b, err := svc.Acquire(ctx, rel)
 				if err != nil {
 					t.Fatalf("%s: %v", id, err)
 				}
@@ -218,15 +224,15 @@ func TestRealDebridRepeatedAddDeclineDoesNotExtendHold(t *testing.T) {
 				}
 			}
 
-			play("first", h1, "", "tb")
-			play("second", h2, magnet, "tb")
-			// Clear the fallback account's copy so the next play tests Real-Debrid add pacing.
+			play(t.Context(), "first", h1, "", "tb")
+			play(viewer, "second", h2, magnet, "tb")
+			// Clear the fallback account's copy so the next play asks Real-Debrid again.
 			if err := tb.Remove(t.Context(), tb.torrents[h2]); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(60 * time.Millisecond)
-			play("second-again", h2, magnet, "tb")
-			play("other", h3, "", "rd")
+			play(viewer, "second-again", h2, magnet, "tb")
+			clock.set(start.Add(2 * time.Minute))
+			play(t.Context(), "other", h3, "", "rd")
 			if f.addCount(asked) != 2 || f.addCount(h3) != 1 {
 				t.Fatalf("Real-Debrid adds h2=%d h3=%d", f.addCount(asked), f.addCount(h3))
 			}

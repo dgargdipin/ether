@@ -48,6 +48,14 @@ type DecoderRequest struct {
 	InputHeaders http.Header
 	Format       RawFormat // decoder scales, frame-rate converts and resamples to this
 	Offset       time.Duration
+	// Convert selects the library path for sources beyond the ordinary channel
+	// limit: hardware decoding, HDR to SDR and an undistorted picture. It needs
+	// InputVideo. SoftwareDecode keeps such a source off the GPU.
+	Convert, SoftwareDecode bool
+	// DecodeOwner names the channel that decodes. Only one viewer or channel at
+	// a time may decode 4K on some graphics cards; a channel's programmes
+	// overlap and count as one. Empty for a check of the hardware.
+	DecodeOwner string
 	// Seeked marks a trusted indexed projection already starting at a keyframe.
 	// Offset is then a small forward trim, without another demuxer seek.
 	Seeked bool
@@ -68,7 +76,10 @@ type DecoderRequest struct {
 	// hardware fallback with later opens of that same granted source.
 	InputVideo *core.StreamInfo
 	LiveDecode *LiveDecodeState
-	Loop       bool // repeat a local cached master seamlessly; incompatible with Live and URLs
+	// LiveInputKey identifies the same channel input across grants and URL
+	// renewals. It scopes speed decisions when the probe lacks scan type.
+	LiveInputKey string
+	Loop         bool // repeat a local cached master seamlessly; incompatible with Live and URLs
 	// AudioIndex is the input's audio track to decode, counted among its
 	// audio streams (0 = first). Callers pick it by language.
 	AudioIndex int
@@ -99,9 +110,20 @@ type EncoderRequest struct {
 	Decision        core.Decision   // output codec, size, bitrate, audio; fixed for life; HW from HWAccel
 	ClientCaps      core.ClientCaps // viewer limits used for optional RTX VSR upscale headroom
 	SegmentDuration time.Duration   // 4 s; keyframe exactly at every segment start
-	DVRCache        *LiveDVRCache   // node-local budget shared by Live TV outputs
-	DVRLiveWindow   time.Duration   // minimum live suffix for a budgeted output
-	DVRWindow       time.Duration   // segments kept on node-local disk for timeshift (30 min default; 0 = live window only)
+	// Route pins the encoder to one backend ("cpu", "nvenc", ...) with no
+	// fallback, for measurements. Empty chooses as usual.
+	Route string
+	// HardwareOnly fails instead of moving to the processor, for a picture no
+	// processor makes in real time.
+	HardwareOnly bool
+	// KeepOneFree refuses to start unless another encoder stays available.
+	KeepOneFree bool
+	// Grant is the reservation this encoder runs under, or nil to take an
+	// ordinary viewer slot. The caller releases it after Close.
+	Grant         *ChannelGrant
+	DVRCache      *LiveDVRCache // node-local budget shared by Live TV outputs
+	DVRLiveWindow time.Duration // minimum live suffix for a budgeted output
+	DVRWindow     time.Duration // segments kept on node-local disk for timeshift (30 min default; 0 = live window only)
 	// LiveSource marks a provider (IPTV) channel: rate control may use one
 	// segment of VBV buffer under the ceiling, so keyframes of moving
 	// pictures are not starved. Scheduled channels keep a one-second bound.
@@ -109,6 +131,7 @@ type EncoderRequest struct {
 	// StartSeq is the initial media sequence number for a rendition joining
 	// an already-running broadcast. Zero starts at segment 0.
 	StartSeq int64
+	faster   bool // see RetuneStep
 }
 
 // ContinuousEncoder never restarts and never changes output parameters.
@@ -128,9 +151,16 @@ type ContinuousEncoder interface {
 // (PROGRAM-DATE-TIME); Duration is exact (120 frames at 30000/1001 = 4.004 s).
 type Segment struct {
 	PolicyTags []any
-	Seq        int64
-	Start      time.Time
-	Duration   time.Duration
+	// Generation identifies the encoder run that made the segment, and with it
+	// the segment's init section, picture format and media clock. It is unique
+	// in this process, so a restarted rendition never repeats one. Zero means
+	// the index does not distinguish runs.
+	Generation uint64
+	// Bytes is the MPEG-TS size, or 0 when unknown.
+	Bytes    int
+	Seq      int64
+	Start    time.Time
+	Duration time.Duration
 }
 
 // SegmentIndex is safe for concurrent use. Only finished segments are listed.

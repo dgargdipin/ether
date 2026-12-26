@@ -320,7 +320,8 @@ func (i *instance) embyInfuseListFile(r *http.Request, item map[string]any, titl
 				setMissing(item, "Path", source["Path"])
 			}
 		} else {
-			setMissing(item, "Path", staticSourcePath(r, title.Key, "", false))
+			container, _ := item["Container"].(string)
+			setMissing(item, "Path", defaultDisplayFile(title, container))
 		}
 	}
 }

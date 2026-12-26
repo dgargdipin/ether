@@ -351,7 +351,17 @@ func TestOwnerBlockUnblockPersisted(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)
 	idx := &fakeIndexer{releases: movieReleases()}
-	svc := New(idx, fakeHealth{}, db, testCfg(), Options{})
+	newResolver := func() *Service {
+		svc := New(idx, fakeHealth{}, db, testCfg(), Options{})
+		// Drain and join each resolver's bookkeeping before openTestDB closes the DB.
+		t.Cleanup(func() {
+			if err := svc.Close(); err != nil {
+				t.Errorf("close resolver: %v", err)
+			}
+		})
+		return svc
+	}
+	svc := newResolver()
 	if _, err := svc.SearchReleases(ctx, matrixTitle(), SearchOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +384,7 @@ func TestOwnerBlockUnblockPersisted(t *testing.T) {
 		t.Fatalf("blocked releases still resolved: %+v", res)
 	}
 
-	svc2 := New(idx, fakeHealth{}, db, testCfg(), Options{})
+	svc2 := newResolver()
 	all, total, err := svc2.Blocklist(ctx, BlockFilter{})
 	if err != nil || total != 2 || len(all) != 2 {
 		t.Fatalf("blocklist %+v total=%d err=%v", all, total, err)
@@ -414,7 +424,7 @@ func TestOwnerBlockUnblockPersisted(t *testing.T) {
 	if known, _ := svc2.Available(ctx, matrixTitle().Key); known {
 		t.Fatal("unblock kept the title's cool-off")
 	}
-	svc3 := New(idx, fakeHealth{}, db, testCfg(), Options{})
+	svc3 := newResolver()
 	if svc3.isBad("hd") || !svc3.isBad("sd720") {
 		t.Fatal("unblock not persisted")
 	}
@@ -607,6 +617,29 @@ func TestCheckReleaseOnDemand(t *testing.T) {
 	}
 	if search.Pin == nil || search.Pin.Release.ID != "sd720" {
 		t.Fatalf("pin note %q", search.PinNote)
+	}
+}
+
+func TestExecutableReleaseReportsRejectionWithoutCheckingArticles(t *testing.T) {
+	ctx := context.Background()
+	title := matrixTitle()
+	rel := core.Release{ID: "exe", Name: "Film.mkv.exe", Protocol: core.ProtocolUsenet}
+	idx := &countingFetchIndexer{fakeIndexer: &fakeIndexer{}}
+	var checks atomic.Int64
+	svc := New(idx, fakeHealth{checks: &checks}, nil, testCfg(), Options{})
+	defer svc.Close()
+	svc.rememberReleases(title, []core.Release{rel})
+	res, err := svc.CheckRelease(ctx, rel.ID, title.Key)
+	if err != nil || res.Healthy || res.Blocked || res.Source != "rejected" || res.Reason != core.ReasonNotMediaFile {
+		t.Fatalf("check result %+v, err=%v", res, err)
+	}
+	if idx.fetches.Load() != 0 || checks.Load() != 0 {
+		t.Fatalf("executable was fetched or checked: fetches=%d checks=%d", idx.fetches.Load(), checks.Load())
+	}
+	row := ConsoleRelease{Release: rel, Rejected: true, Reason: core.ReasonNotMediaFile}
+	svc.annotateReleaseHealth(ctx, &row)
+	if row.Health == nil || row.Health.Source != "rejected" || row.Health.Reason != core.ReasonNotMediaFile {
+		t.Fatalf("listed health %+v", row.Health)
 	}
 }
 

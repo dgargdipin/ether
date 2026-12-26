@@ -33,6 +33,9 @@ func TestEndedStremioPlayAppearsInViewerActivity(t *testing.T) {
 	if err != nil || len(recent) != 1 || recent[0].Title.Key != key || recent[0].Completed || recent[0].Progress != 0 {
 		t.Fatalf("recent activity = %+v, %v", recent, err)
 	}
+	if err := h.e.refreshViewerStats(ctx, true); err != nil {
+		t.Fatal(err)
+	}
 	totals, err := h.e.ViewerStats(ctx, []int64{1, viewerID})
 	if err != nil || totals[viewerID].Plays30d != 1 || totals[viewerID].HoursWatched30d != 0 || totals[1].Plays30d != 0 {
 		t.Fatalf("30-day totals = %+v, %v", totals, err)

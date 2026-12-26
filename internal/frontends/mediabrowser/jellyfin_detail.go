@@ -208,7 +208,7 @@ func (i *instance) planRokuSource(r *http.Request, viewer *frontend.Viewer, key 
 	if err != nil {
 		return frontend.PlayPlan{}, false
 	}
-	ctx := frontend.WithIndexerPurpose(i.identityContext(r), frontend.IndexerPurposeDetail)
+	ctx := frontend.WithQuietIdentity(frontend.WithIndexerPurpose(i.identityContext(r), frontend.IndexerPurposeDetail))
 	plan, err := planner.DetailPlan(ctx, frontend.PlanRequest{
 		Viewer: viewer, Device: scope.Device, Protocol: scope.Protocol, Item: key, Caps: scope.Caps, Version: version,
 		Intent: frontend.PlayIntent{ExactVersion: version != "", ReadChapters: true, Options: frontend.DecideOptions{

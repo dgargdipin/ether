@@ -88,7 +88,7 @@ func (s *surfaceExperience) AuthorizePersonImage(ctx context.Context, viewer *fr
 }
 
 func (s *surfaceExperience) People(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, q frontend.PeopleQuery) ([]frontend.PersonDetail, error) {
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	ctx, cancel := context.WithTimeout(frontend.WithPublishedAvailability(ctx), 4*time.Second)
 	defer cancel()
 	people, err := s.Service.People(ctx, viewer, device, q)
 	if err != nil || len(people) == 0 {

@@ -89,9 +89,8 @@ FunctionEnd
 
 ; Upgrade path: stop a running install before its files are overwritten.
 ; Sets $ServiceExists to 1 when the Ether service is already registered.
-; A graceful stop can take up to the server's 30s stop timeout, and File
-; fails on a still-locked ether.exe, so wait for the SCM to report STOPPED
-; (up to 60s) and only then fall back to killing the process.
+; Wait for the SCM to report STOPPED before replacing the executable.
+; If Ether is still closing, leave the installed version in place.
 Function StopEther
   StrCpy $ServiceExists 0
   ; sc query exits 1060 (ERROR_SERVICE_DOES_NOT_EXIST) when there is no
@@ -115,13 +114,15 @@ Function StopEther
       ${If} $0 == 0
         ${Break}
       ${EndIf}
-      ${If} $2 >= 60
-        ; Still not stopped: last resort, so the binary can be replaced.
-        DetailPrint "Ether did not stop within 60 seconds; ending ether.exe"
-        nsExec::ExecToLog 'taskkill /IM ether.exe /F'
-        Pop $0
-        Sleep 2000
-        ${Break}
+      ; A large database can take minutes to close during an upgrade.
+      ${If} $2 == 30
+        DetailPrint "Ether is finishing its work. This can take several minutes; please leave this window open."
+      ${EndIf}
+      ${If} $2 >= 900
+        DetailPrint "Ether is still closing. Run this installer again after it stops."
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Ether is still closing. Run this installer again after it stops." /SD IDOK
+        SetErrorLevel 1
+        Quit
       ${EndIf}
       Sleep 1000
       IntOp $2 $2 + 1

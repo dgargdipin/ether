@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -65,6 +66,21 @@ func (s *Service) LastPinUpkeep(ctx context.Context) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return time.Unix(at.Int64, 0), nil
+}
+
+// PinUpkeepAttempted is when the last upkeep pass started on any node, the
+// shared record ClaimPinUpkeep keeps; zero when none has. The next pass is
+// due a day later.
+func (s *Service) PinUpkeepAttempted(ctx context.Context) (time.Time, error) {
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT attempted_at FROM resolver_pin_upkeep_attempt WHERE id=1`).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(0, at), nil
 }
 
 // ClaimPinUpkeep records an upkeep pass started at at, unless one started

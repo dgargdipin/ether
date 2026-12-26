@@ -61,12 +61,6 @@ func Parse(format, text string) (string, []core.ImportTrack, error) {
 	return s.Name, s.Tracks, err
 }
 
-// ParseWithTruncation reports whether the file contains more tracks than the import limit.
-func ParseWithTruncation(format, text string) (string, []core.ImportTrack, bool, error) {
-	s, err := ParseSource(format, text)
-	return s.Name, s.Tracks, s.Truncated, err
-}
-
 // ParseSource reads a playlist file and records how many valid tracks it contains.
 func ParseSource(format, text string) (Source, error) {
 	text = strings.TrimPrefix(text, "\uFEFF")

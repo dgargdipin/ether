@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // ImportTitlesTx is the collections-owned writer for a reviewed import. It
@@ -66,8 +67,12 @@ func ImportTitlesTx(ctx context.Context, tx *sql.Tx, id, userID int64, name stri
 		return 0, err
 	}
 	hash := buildHash(sp, memberKeys, nil)
-	args := append([]any{id, userID, now, now, now, len(memberKeys), hash, now}, specDocumentArgs(string(raw))...)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,owner_user_id,created_at,updated_at,last_built_at,item_count,build_hash,changed_at,spec_json,browse_group,browse_rank,browse_type,browse_mode,card_name_folded) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET spec_json=excluded.spec_json,browse_group=excluded.browse_group,browse_rank=excluded.browse_rank,browse_type=excluded.browse_type,browse_mode=excluded.browse_mode,card_name_folded=excluded.card_name_folded,updated_at=excluded.updated_at,last_built_at=excluded.last_built_at,item_count=excluded.item_count,build_hash=excluded.build_hash,changed_at=excluded.changed_at`, args...); err != nil {
+	args := append([]any{id, userID, now, now, now, len(memberKeys), hash, now, store.BoolInt(plainMembers(memberKeys, nil))}, specDocumentArgs(string(raw))...)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,owner_user_id,created_at,updated_at,last_built_at,item_count,build_hash,changed_at,members_plain,spec_json,browse_group,browse_rank,browse_type,browse_mode,card_name_folded) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET spec_json=excluded.spec_json,browse_group=excluded.browse_group,browse_rank=excluded.browse_rank,browse_type=excluded.browse_type,browse_mode=excluded.browse_mode,card_name_folded=excluded.card_name_folded,updated_at=excluded.updated_at,last_built_at=excluded.last_built_at,item_count=excluded.item_count,build_hash=excluded.build_hash,changed_at=excluded.changed_at,members_plain=excluded.members_plain`, args...); err != nil {
+		return 0, err
+	}
+	prior, err := readPluginShelfMembers(ctx, tx, id)
+	if err != nil {
 		return 0, err
 	}
 	if err := clearMembersTx(ctx, tx, id); err != nil {
@@ -84,6 +89,17 @@ func ImportTitlesTx(ctx context.Context, tx *sql.Tx, id, userID int64, name stri
 				return 0, err
 			}
 		}
+	}
+	d, err := store.ViewerTransactionDialect(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if err := store.StageImportedPluginCollection(ctx, tx, d, id, memberKeys); err != nil {
+		return 0, err
+	}
+	changed := changedPluginShelfMembers(prior, memberKeys, nil)
+	if err := store.MaintainPluginShelves(ctx, tx, d, changed...); err != nil {
+		return 0, err
 	}
 	return id, nil
 }

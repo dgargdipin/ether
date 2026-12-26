@@ -546,7 +546,7 @@ globalThis.handle = function(req) {
 	}{
 		{"channels", "2h0m0s", 5000000, now.Add(2 * time.Hour)},
 		{"guide", "2h0m0s", 5000000, now.Add(2 * time.Hour)},
-		{"stream", "3s", 30000, now.Add(3 * time.Second)},
+		{"stream", "10s", 100000, now.Add(10 * time.Second)},
 		{"open", "3s", 30000, now.Add(3 * time.Second)},
 		{"health", "5s", 5000000, now.Add(5 * time.Second)},
 	} {

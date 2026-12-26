@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
@@ -19,6 +20,33 @@ const (
 	MaxAdapterCodeLength     = 10
 	DefaultAdapterCodeLength = 10
 )
+
+func init() {
+	store.Register("identity_grants", 8, `ALTER TABLE identity_grants ADD COLUMN adapter_paired INTEGER NOT NULL DEFAULT 0;`)
+}
+
+// HasAdapterPairing checks for an active grant issued by redeeming a pairing
+// code. The consumed request also covers grants issued before the marker.
+func HasAdapterPairing(ctx context.Context, db *sql.DB, surface string, viewerID int64, now time.Time) (bool, error) {
+	if !strings.HasPrefix(surface, "plugin:") || viewerID <= 0 {
+		return false, core.ErrUnauthorized
+	}
+	var paired bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id
+		WHERE g.viewer_id=? AND g.surface=? AND g.revoked=0 AND g.expires>? AND u.active=1 AND u.origin<>'dlna_guest'
+		AND (g.adapter_paired=1 OR EXISTS (
+			SELECT 1 FROM identity_quickconnect q
+			WHERE q.viewer_id=g.viewer_id AND q.surface=g.surface AND q.device_id=g.device_id
+			AND q.consumed=1 AND q.created_at<=g.created
+		))
+	)`, viewerID, surface, now.UnixMilli()).Scan(&paired)
+	return paired, err
+}
+
+func (q *QuickConnect) HasAdapterPairing(ctx context.Context, surface string, viewerID int64) (bool, error) {
+	return HasAdapterPairing(ctx, q.db, surface, viewerID, q.now())
+}
 
 type AdapterPairingCode struct {
 	Code      string    `json:"code"`

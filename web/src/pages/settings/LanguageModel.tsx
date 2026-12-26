@@ -163,6 +163,25 @@ export function LanguageModelSettings({
               </SettingsRow>
             </>
           ) : null}
+          {provider || usingBuiltIn ? (
+            <MoreOptions
+              label={t("More options: {title}", { title: t("Language model") })}
+              hasError={Boolean(errors["llm.answerTokens"])}
+            >
+              <SchemaField
+                def={{
+                  key: "answerTokens",
+                  label: t("Token limit per answer"),
+                  kind: "number",
+                  emptyLabel: t("No limit"),
+                }}
+                value={value.answerTokens}
+                path="llm.answerTokens"
+                error={errors["llm.answerTokens"]}
+                onChange={(n) => set({ answerTokens: Number(n) })}
+              />
+            </MoreOptions>
+          ) : null}
         </SettingsSection>
       </div>
       <div id="speech-to-text">
@@ -185,7 +204,7 @@ export function LanguageModelSettings({
                 id="speech-base-url"
                 aria-label={t("Speech-to-text endpoint")}
                 value={value.speechBaseUrl ?? ""}
-                placeholder="http://192.168.68.85:1234/v1"
+                placeholder="http://192.168.1.50:1234/v1"
                 onChange={(e) => set({ speechBaseUrl: e.currentTarget.value })}
                 spellCheck={false}
               />

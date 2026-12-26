@@ -2,8 +2,8 @@ package mediabrowser
 
 import (
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"net/http"
 	"strconv"
@@ -21,7 +21,7 @@ func (i *instance) subtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.resolveItemKey(r, viewer, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -42,28 +42,46 @@ func (i *instance) subtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vals := route.Query(r.URL.Query(), "PlaySessionId")
-	if len(vals) != 1 || vals[0] == "" {
+	explicit := len(vals) == 1 && vals[0] != ""
+	access := frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: i.protocol}
+	// Infuse ignores DeliveryUrl and reads the stock Jellyfin path without a
+	// PlaySessionId. As for /Videos/{id}/stream, take this device's one
+	// player session of the item then.
+	if !explicit && (len(vals) > 1 || access.Device.ID == "") {
 		http.Error(w, "Missing session", 400)
 		return
 	}
-	access := frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: i.protocol}
 	sessions, err := i.host.Sessions.Sessions(r.Context(), access)
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	found := false
+	sessionID := ""
 	for _, s := range sessions {
-		if s.ID == vals[0] && s.Item == key && s.Protocol == i.protocol {
-			found = true
-			break
+		if s.Item != key || s.Protocol != i.protocol {
+			continue
 		}
+		if explicit {
+			if s.ID == vals[0] {
+				sessionID = s.ID
+				break
+			}
+			continue
+		}
+		if s.StaticRead || s.Channel != "" || s.Device.ID != access.Device.ID {
+			continue
+		}
+		if sessionID != "" {
+			http.Error(w, "Ambiguous session", 409)
+			return
+		}
+		sessionID = s.ID
 	}
-	if !found {
+	if sessionID == "" {
 		http.NotFound(w, r)
 		return
 	}
-	url, err := service.SubtitleURL(r.Context(), access, vals[0], index, format)
+	url, err := service.SubtitleURL(r.Context(), access, sessionID, index, format)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -74,4 +92,17 @@ func (i *instance) subtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	url = clientnet.RedirectPath(requestRedirectPrefix(r, i.host.Origin), "", url)
 	http.Redirect(w, r, url, http.StatusTemporaryRedirect)
+}
+
+// jellyfinTextFormat picks the format of a text track's delivery URL. Jellyfin
+// for Android's native player parses the file as the track's codec, so an
+// external SubRip file has to arrive as SubRip. The web player in the same app names no profile and
+// reads WebVTT like every other client.
+func jellyfinTextFormat(dev frontend.Device, profile caps.DeviceProfile, stream frontend.StreamInfo) string {
+	const native = "Jellyfin for Android"
+	if strings.EqualFold(dev.Client, native) && strings.EqualFold(profile.Name, native) && stream.External &&
+		(strings.EqualFold(stream.Codec, "subrip") || strings.EqualFold(stream.Codec, "srt")) {
+		return "srt"
+	}
+	return "vtt"
 }

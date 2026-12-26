@@ -52,8 +52,3 @@ export function renderAppWith(path: string, extra: ExtraRoute, opts: FakeOptions
   );
   return { ...utils, fake };
 }
-
-/** Render one component inside a router, against plain stubbed fetch handlers. */
-export function renderRouted(ui: React.ReactNode, path = "/") {
-  return render(<MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>);
-}

@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/agent"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/mcp"
 )
@@ -67,6 +68,35 @@ func mcpAllowedHosts(cfg config.Config) []string {
 	return hosts
 }
 
+// mcpPublicOrigin uses the configured HTTPS origin only when the proxy
+// preserves its authority and confirms HTTPS on the public side.
+func (a *App) mcpPublicOrigin(r *http.Request) string {
+	if r.TLS != nil || clientnet.ForwardedProto(r) != "https" {
+		return ""
+	}
+	public, err := url.Parse(config.EnvPublicURL())
+	if err != nil || public.Scheme != "https" {
+		return ""
+	}
+	host := clientnet.SanitizeHost(r.Host)
+	requestOrigin := clientnet.RequestOrigin{Scheme: "https", Host: host}.CanonicalBase("")
+	publicOrigin := clientnet.RequestOrigin{Scheme: public.Scheme, Host: public.Host}.CanonicalBase("")
+	if requestOrigin != publicOrigin {
+		return ""
+	}
+	// Require a configured proxy even on loopback. Forwarded client and
+	// authority headers are irrelevant to this decision.
+	peer, ok := clientnet.PeerAddr(r)
+	if ok {
+		for _, prefix := range a.trustedProxyPrefixes() {
+			if prefix.Contains(peer) {
+				return publicOrigin
+			}
+		}
+	}
+	return ""
+}
+
 func (a *App) buildMCPPairing() (*mcp.Pairing, error) {
 	if a.db == nil || a.users == nil || a.cfg == nil {
 		return nil, fmt.Errorf("mcp: database, users and config required")
@@ -76,11 +106,12 @@ func (a *App) buildMCPPairing() (*mcp.Pairing, error) {
 		return nil, err
 	}
 	return mcp.NewPairing(mcp.PairingOptions{
-		DB:           a.db,
-		AllowedHosts: mcpAllowedHosts(a.cfg.Read()),
-		Grants:       grants,
-		ClientIP:     a.frontendClientIP,
-		Logger:       a.log.With("component", "mcp-pairing"),
+		DB:             a.db,
+		AllowedHosts:   mcpAllowedHosts(a.cfg.Read()),
+		ExternalOrigin: a.mcpPublicOrigin,
+		Grants:         grants,
+		ClientIP:       a.frontendClientIP,
+		Logger:         a.log.With("component", "mcp-pairing"),
 		Authorize: func(ctx context.Context) (int64, error) {
 			if acc, ok := admin.RequestAccess(ctx); !ok || !acc.Owner {
 				return 0, fmt.Errorf("owner required")
@@ -116,13 +147,14 @@ func (a *App) mountMCP(mux *http.ServeMux) {
 	}
 	store := agent.NewStore(a.db)
 	srv, err := mcp.New(mcp.Options{
-		Catalogue:    a.extendRT.tools,
-		AllowedHosts: mcpAllowedHosts(a.cfg.Read()),
-		Approvals:    store,
-		Authenticate: pairing.Authenticate,
-		Resources:    mcp.DefaultResources(""),
-		Version:      a.opts.Version,
-		Logger:       a.log.With("component", "mcp"),
+		Catalogue:      a.extendRT.tools,
+		AllowedHosts:   mcpAllowedHosts(a.cfg.Read()),
+		ExternalOrigin: a.mcpPublicOrigin,
+		Approvals:      store,
+		Authenticate:   pairing.Authenticate,
+		Resources:      mcp.DefaultResources(""),
+		Version:        a.opts.Version,
+		Logger:         a.log.With("component", "mcp"),
 		OnApproval: func(ctx context.Context, appr agent.Approval) {
 			if a.streamRT != nil {
 				_ = a.streamRT.Publish(ctx, admin.StreamAgentApproval, map[string]any{
@@ -150,7 +182,7 @@ func (a *App) mountMCP(mux *http.ServeMux) {
 		if a.proxyAuth != nil {
 			return h
 		}
-		return lanOnly(h, a.cfg.TrustedProxyCIDRs, nil)
+		return lanOnly(a.log, a.lanRefusalLimiter(), h, a.cfg.TrustedProxyCIDRs, nil)
 	}
 	mux.Handle("/ether/mcp", a.perf.wrap("mcp", direct(srv.Handler())))
 	oauth := pairing.OAuthHandler()

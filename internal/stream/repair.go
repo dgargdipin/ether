@@ -66,11 +66,22 @@ func (e *Engine) segment(ctx context.Context, r *release, pf *postedFile, i int,
 }
 
 func (e *Engine) repairFailedSegment(ctx context.Context, r *release, pf *postedFile, i int, prio core.Priority, fo fetchOpts, err error) (*segData, error) {
-	if !repairErasure(err) || ctx.Err() != nil || r.repairParity(pf) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !repairErasure(err) || r.repairParity(pf) {
 		return nil, err
 	}
+	if i == 0 && isMissing(err) && len(r.repairMetadataCandidates()) == 0 {
+		return nil, err
+	}
+	// Dependency fetches are not the article the foreground reader awaits.
+	fo.windowRead = windowRead{}
 	if fixed, ok := e.repairArticle(ctx, r, pf, i, prio, fo); ok {
 		return fixed, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return nil, err
 }
@@ -355,7 +366,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 	}
 	success := false
 	defer func() {
-		if !success {
+		if !success && parent.Err() == nil {
 			e.repairFailures.Add(1)
 			if len(s.retryAfter) >= 64 {
 				clear(s.retryAfter)
@@ -566,14 +577,19 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		return nil, false
 	}
 	seg := &segData{data: data, begin: begin, fileSize: file.Length, total: pf.numSlots(), name: pf.Name(), rangeExact: first == last, repairedSpan: first != last}
+	for j := first; j <= last; j++ { // rebuilt from recovery data fetched for this read
+		fo.tally.fetchedSlot(pf, j, seg)
+	}
 	if first == last {
+		// PAR2 verified these as the listed article's bytes.
+		seg.tag(pf.msgID(first))
 		pf.learn(slot, begin, end, file.Length, pf.numSlots())
 	}
 	for j := first; j <= last; j++ {
 		e.putHot(r, segKey{r.digest, pf.cacheSlot(j)}, seg)
 	}
 
-	e.persistRepair(fo.cacheID, pf, first, last, seg)
+	e.persistRepair(r, fo.cacheID, pf, first, last, seg)
 	if s.summaries != nil {
 		for b, d := range fixed {
 			s.summaries.Observe(b, d)
@@ -598,38 +614,25 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 // Cache writes must not extend a live repair deadline. At most one repair
 // persistence worker holds additional bytes; engine Close joins it, just like
 // ordinary article persistence. Busy/failed persistence leaves valid hot data.
-func (e *Engine) persistRepair(cacheID string, pf *postedFile, first, last int, seg *segData) {
+func (e *Engine) persistRepair(rel *release, cacheID string, pf *postedFile, first, last int, seg *segData) {
 	if e.cache == nil || cacheID == "" {
 		return
-	}
-	if rec, ok := e.cache.(core.CacheProvenanceRecorder); ok {
-		rec.RecordProvenance(core.CacheProvenance{ReleaseID: cacheID, Cause: core.CacheCauseRepair})
 	}
 	select {
 	case e.repairPersist <- struct{}{}:
 	default:
 		return
 	}
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
+	if !e.beginCacheWrite(rel, cacheID) {
 		<-e.repairPersist
 		return
 	}
-	e.wg.Add(1)
-	e.cacheWriters[cacheID]++
-	e.mu.Unlock()
 	go func() {
-		defer e.wg.Done()
-		defer func() {
-			<-e.repairPersist
-			e.mu.Lock()
-			e.cacheWriters[cacheID]--
-			if e.cacheWriters[cacheID] == 0 {
-				delete(e.cacheWriters, cacheID)
-			}
-			e.mu.Unlock()
-		}()
+		defer e.endCacheWrite(rel, cacheID)
+		defer func() { <-e.repairPersist }()
+		if rec, ok := e.cache.(core.CacheProvenanceRecorder); ok {
+			rec.RecordProvenance(core.CacheProvenance{ReleaseID: cacheID, Cause: core.CacheCauseRepair})
+		}
 		// Store the span once; the other slots it covers reference it.
 		target := pf.cacheSlot(first)
 		if err := e.putSegment(cacheID, target, seg); err != nil {

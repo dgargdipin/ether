@@ -765,6 +765,40 @@ func TestVanishedAndCorruptFiles(t *testing.T) {
 	checkInvariants(t, c)
 }
 
+// A power cut can leave release.json empty or cut off. The film's pieces are
+// then fetched and stored again, never served as another film's.
+func TestTornReleaseFileStartsTheFilmAgain(t *testing.T) {
+	for name, torn := range map[string][]byte{"empty": nil, "cut off": []byte(`{"version":1,"rel`)} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := openT(t, dir, 0)
+			mustPut(t, c, "r", 0, payload("r", 0, 0, 100))
+			meta := filepath.Join(filepath.Dir(segPath(c, "r", 0)), metaFileName)
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(meta, torn, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			c = openT(t, dir, 0)
+			if _, ok := c.Get("r", 0); ok {
+				t.Fatal("served a piece of a folder that names no film")
+			}
+			want := payload("r", 0, 1, 100)
+			mustPut(t, c, "r", 0, want)
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c = openT(t, dir, 0)
+			if got, ok := c.Get("r", 0); !ok || !bytes.Equal(got, want) {
+				t.Fatal("the film's new piece is not kept")
+			}
+			checkInvariants(t, c)
+		})
+	}
+}
+
 func TestSetBudgetShrinkEvicts(t *testing.T) {
 	c := openT(t, t.TempDir(), 0)
 	for seg := range 10 {
@@ -1129,4 +1163,50 @@ func TestOpenLargeCacheLazyValidation(t *testing.T) {
 		t.Fatal("existing valid entry missed")
 	}
 	t.Logf("Open over 10,000 entries: %v", elapsed)
+}
+
+func TestIndexDiskIgnoresFilesOutsideSegmentDirectory(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("release", 0, []byte("cached")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	unrelated := []string{
+		filepath.Join(dir, "unrelated"+tmpExt),
+		filepath.Join(dir, dataDirName, "documents", "unrelated"+tmpExt),
+	}
+	for _, path := range unrelated {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened, err := Open(dir, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := reopened.indexDisk(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := reopened.Usage(); used != int64(len("cached")) {
+		t.Fatalf("usage = %d", used)
+	}
+	for _, path := range unrelated {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+			t.Fatalf("unrelated file %q: %q %v", path, data, err)
+		}
+	}
 }

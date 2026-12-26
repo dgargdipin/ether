@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // consoleStreamTopic carries console events between nodes. Every node runs
@@ -67,7 +68,7 @@ func (a *App) publishDashboard() {
 	if a == nil || a.streamRT == nil {
 		return
 	}
-	a.streamRT.PublishDashboard(context.Background())
+	a.streamRT.PublishDashboard(perftrace.WithOrigin(context.Background(), "console dashboard"))
 }
 
 func (a *App) notifySessionsChanged() {
@@ -81,8 +82,8 @@ func (a *App) notifySessionsChanged() {
 		return
 	}
 	owner := ownerPlayback{Playback: a.playback, app: a}
-	if a.streamRT.PublishSessions(context.Background(), owner.localSessions()) {
-		a.streamRT.PublishDashboard(context.Background())
+	if a.streamRT.PublishSessions(context.Background(), owner.localConsoleSessions()) {
+		a.streamRT.PublishDashboard(perftrace.WithOrigin(context.Background(), "console dashboard"))
 	}
 }
 
@@ -165,7 +166,7 @@ func (r *consoleStreamRuntime) runDashboardLocked(ctx context.Context) {
 			r.dashTimer = time.AfterFunc(wait, func() {
 				r.mu.Lock()
 				r.dashTimer = nil
-				r.runDashboardLocked(context.Background())
+				r.runDashboardLocked(perftrace.WithOrigin(context.Background(), "console dashboard"))
 			})
 			r.mu.Unlock()
 			return
@@ -187,7 +188,7 @@ func (r *consoleStreamRuntime) runDashboardLocked(ctx context.Context) {
 		r.mu.Lock()
 		r.dashRunning = false
 		r.dashWork.Done()
-		ctx = context.Background()
+		ctx = perftrace.WithOrigin(context.Background(), "console dashboard")
 	}
 }
 
@@ -278,7 +279,7 @@ func (a *App) watchConsoleSessions(ctx context.Context) {
 		return
 	}
 	owner := ownerPlayback{Playback: a.playback, app: a}
-	a.streamRT.watchSessions(ctx, consoleSessionsEvery, owner.localSessions)
+	a.streamRT.watchSessions(ctx, consoleSessionsEvery, owner.localConsoleSessions)
 }
 
 func (r *consoleStreamRuntime) watchSessions(ctx context.Context, every time.Duration, list func() []*core.PlaySession) {
@@ -335,9 +336,9 @@ func consoleSessionsSignature(sessions []*core.PlaySession) string {
 		if display := frontend.PlayingSourceDisplay(s); display != nil {
 			rel, origin = display.ReleaseName, display.SourceOrigin
 		}
-		rows = append(rows, fmt.Sprintf("%s\t%d\t%s\t%s\t%s\t%t\t%t\t%s\t%t\t%d\t%s\t%s\t%s\t%s",
+		rows = append(rows, fmt.Sprintf("%s\t%d\t%s\t%s\t%s\t%t\t%t\t%s\t%s\t%t\t%d\t%s\t%s\t%s\t%s",
 			s.ID, s.Key, s.TitleName, s.Decision, s.DecisionReason,
-			s.DecisionVideoCopy, s.DecisionAudioCopy, s.ViewerState,
+			s.DecisionVideoCopy, s.DecisionAudioCopy, s.Liveness, s.ViewerState,
 			s.ViewOffset != nil, s.Failovers, origin, s.QualityFallback,
 			rel, liveChannel))
 	}

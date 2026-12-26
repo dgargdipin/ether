@@ -17,20 +17,35 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/sync/singleflight"
 )
 
 func init() {
 	store.Register("state_watch_completed_key", 1, `CREATE INDEX state_watch_completed_key ON state_watch(user_id, rating_key) WHERE view_count>0;`)
 	store.RegisterAfter("state_watch_completed_key", "state")
+	store.RegisterAfter("state_watch_completed_date", "state")
+	store.Register("state_watch_completed_date", 1, `
+CREATE INDEX IF NOT EXISTS state_watch_completed_date_asc ON state_watch(user_id, (CASE WHEN last_viewed_at>0 THEN 0 ELSE 1 END), last_viewed_at, rating_key) WHERE view_count>0;
+CREATE INDEX IF NOT EXISTS state_watch_completed_date_desc ON state_watch(user_id, last_viewed_at DESC, rating_key) WHERE view_count>0;
+`)
+	store.RegisterAfter("state_playlist_items_occurrence", "state")
+	store.Register("state_playlist_items_occurrence", 1, `
+CREATE INDEX IF NOT EXISTS state_playlist_items_occurrence ON state_playlist_items(playlist_id,rating_key,position);
+`)
 	store.Register("state", 1, `
 CREATE TABLE state_watch (
   user_id INTEGER NOT NULL,
@@ -79,12 +94,18 @@ CREATE UNIQUE INDEX state_history_imported ON state_history(user_id, rating_key,
 	// Its own component: state/5 must stay unused (prerelease builds recorded
 	// it), as state_search/1 does for the search index.
 	store.Register("state_lastviewed", 1, `CREATE INDEX state_watch_last_viewed ON state_watch(user_id, last_viewed_at DESC, rating_key) WHERE last_viewed_at>0;`)
+	store.Register("state_lastviewed", 2, `CREATE INDEX state_watch_last_viewed_asc ON state_watch(user_id, last_viewed_at ASC, rating_key) WHERE last_viewed_at>0;`)
 	// A viewer's latest watch-state write is one index probe: Plex Home's
 	// cached rows are stamped with it (experience.HomeRevision).
 	store.Register("state_updated", 1, `CREATE INDEX state_watch_updated ON state_watch(user_id, updated_at);`)
 	// Views without a date (imports) for the On Deck window, which keeps
 	// them; state_watch_last_viewed serves the dated ones.
 	store.Register("state_watch_undated", 1, `CREATE INDEX state_watch_undated ON state_watch(user_id, rating_key) WHERE last_viewed_at<=0;`)
+	store.RegisterAfter("state_plex_deck", "state")
+	store.Register("state_plex_deck", 1, `CREATE INDEX plex_deck_watch_entity ON state_watch(user_id,(`+store.LegacyWatchEntitySQL("rating_key")+`));`)
+	store.Register("state_plex_deck", 2, `CREATE INDEX plex_deck_watch_entity_time
+		ON state_watch(user_id,(`+store.LegacyWatchEntitySQL("rating_key")+`),last_viewed_at)
+		WHERE view_offset_ns>0 OR view_count>0;`)
 	store.Register("state", 6, `ALTER TABLE state_playlists ADD COLUMN smart_uri TEXT NOT NULL DEFAULT '';`)
 
 }
@@ -163,6 +184,14 @@ type Event struct {
 	// completion is reported by its own event, not as a cleared resume.
 	ResumeSet bool
 	Resume    time.Duration
+
+	queryStats context.Context
+}
+
+// WithQueryStats carries a watch mark's SQL accounting into an asynchronous
+// observer without inheriting its request deadline, viewer or read snapshot.
+func (ev Event) WithQueryStats(ctx context.Context) context.Context {
+	return store.CarryQueryStats(ctx, ev.queryStats)
 }
 
 // Origin identifies the surface and client that made a watch-state change.
@@ -180,6 +209,7 @@ type Ancestry struct {
 
 // Options tune a State. Now is injectable for tests.
 type Options struct {
+	Bus    clusterbus.Bus
 	Logger *slog.Logger
 	Now    func() time.Time
 	// Availability, when set (a clustered node on a shared PostgreSQL
@@ -193,6 +223,9 @@ type Options struct {
 	PendingSQLite bool
 	// RequireViewer guards writes against a viewer retired on another node.
 	RequireViewer bool
+	// ResolveTitleAlias routes queued writes that outlive a catalog alias link.
+	ResolveTitleAlias   func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
+	ResolveTitleAliases func(context.Context, *sql.Tx, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
 	// SkipResume, when set, reports whether timeline progress for key must not
 	// persist a resume offset (for example music tracks). LastViewedAt and
 	// completion are still recorded.
@@ -205,13 +238,22 @@ type Options struct {
 }
 
 // InvalidateViewerState invalidates cached watch projections after a viewer change.
-func (s *State) InvalidateViewerState() { s.gen.Add(1) }
+func (s *State) InvalidateViewerState() {
+	s.gen.Add(1)
+	s.hiddenGeneration.Add(1)
+}
 
 // State implements core.State and core.Playlists.
 type State struct {
-	db  *sql.DB
-	log *slog.Logger
-	now func() time.Time
+	hiddenMu          sync.Mutex
+	hiddenGeneration  atomic.Uint64
+	hiddenCache       *lru.Cache[int64, hiddenRecordings]
+	hiddenLoads       singleflight.Group
+	hiddenInvalidator *clusterbus.Invalidator
+	hiddenTTL         time.Duration
+	db                *sql.DB
+	log               *slog.Logger
+	now               func() time.Time
 
 	// wmu serialises this process's read-modify-write updates of watch rows
 	// so they do not retry against each other. Correctness across processes
@@ -232,10 +274,12 @@ type State struct {
 
 	// progress holds timeline writes through a database outage (nil when
 	// Options.Availability is nil).
-	progress      *store.Outbox[progressKey, progressWrite]
-	pending       *pendingWrites
-	requireViewer bool
-	gen           atomic.Uint64
+	progress            *store.Outbox[progressKey, progressWrite]
+	pending             *pendingWrites
+	requireViewer       bool
+	resolveTitleAlias   func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
+	resolveTitleAliases func(context.Context, *sql.Tx, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
+	gen                 atomic.Uint64
 
 	// journalGate, when set, decides whether a watch commit also records an
 	// account-sync intent. Nil records every viewer. journalFault, when set,
@@ -294,14 +338,27 @@ func New(db *sql.DB, opts Options) *State {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer}
+	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer, resolveTitleAlias: opts.ResolveTitleAlias, resolveTitleAliases: opts.ResolveTitleAliases}
+	s.hiddenCache = lru.New(lru.Options[int64, hiddenRecordings]{
+		MaxEntries: 256,
+		MaxCost:    262144,
+		Cost:       func(_ int64, row hiddenRecordings) int64 { return int64(len(row.keys)) },
+	})
+	if store.DialectOf(db) == store.Postgres {
+		s.hiddenTTL = 5 * time.Second
+	}
+	s.hiddenInvalidator = clusterbus.NewInvalidator(opts.Bus, hiddenRecordingInvalidation, opts.Logger, func(context.Context, []string, bool) {
+		s.hiddenGeneration.Add(1)
+		s.gen.Add(1)
+	})
 	s.SetResumeAfter(opts.ResumeAfterSeconds)
 	if opts.PendingSQLite {
 		s.pending = newPendingWrites(s)
 	}
 	if opts.Availability != nil {
 		s.progress = store.NewOutbox(store.OutboxOptions[progressKey, progressWrite]{
-			Name: "watch progress", Availability: opts.Availability, Logger: opts.Logger,
+			SQLiteDB: db,
+			Name:     "watch progress", Availability: opts.Availability, Logger: opts.Logger,
 			Merge: func(old, next progressWrite) progressWrite {
 				return mergeProgress(old, next, s.ResumeAfter())
 			},
@@ -313,15 +370,20 @@ func New(db *sql.DB, opts Options) *State {
 	return s
 }
 
+// ClosePendingWatchWrites seals the SQLite queue and flushes accepted writes
+// while subscribers and the database are still available.
+func (s *State) ClosePendingWatchWrites(ctx context.Context) error {
+	if s.pending == nil {
+		return nil
+	}
+	return s.pending.close(ctx)
+}
+
 // Close writes progress still held from a database outage (bounded by
 // ctx) and drains queued subscriber notifications.
 func (s *State) Close(ctx context.Context) error {
-	var closeErr error
-	if s.pending != nil {
-		if err := s.pending.close(ctx); err != nil {
-			closeErr = err
-		}
-	}
+	s.hiddenInvalidator.Close()
+	closeErr := s.ClosePendingWatchWrites(ctx)
 	if s.progress != nil {
 		if err := s.progress.Close(ctx); err != nil && closeErr == nil {
 			closeErr = err
@@ -437,10 +499,13 @@ const (
 type subItem struct {
 	ev      Event
 	barrier chan struct{}
+	readCtx context.Context
+	done    func()
 }
 
 type subscription struct {
 	watchInvalidations bool
+	readContext        context.Context
 	mu                 sync.Mutex
 	cond               *sync.Cond
 	queue              []subItem
@@ -494,31 +559,32 @@ func (sub *subscription) evictOldestDisposableLocked(onlyNoisy bool) bool {
 	return true
 }
 
-func (sub *subscription) enqueue(ev Event) (dropped uint64, evictedOrRejected bool) {
+func (sub *subscription) enqueue(item subItem) (dropped uint64, evictedOrRejected, queued bool) {
+	ev := item.ev
 	sub.mu.Lock()
 	defer sub.mu.Unlock()
 	if sub.closed || sub.aborted {
-		return 0, false
+		return 0, false, false
 	}
 	qlen := len(sub.queue) - sub.head
 	if isDisposableProgress(ev) {
 		if ev.State != "paused" {
 			if qlen >= subscriberProgressLimit {
 				sub.dropped++
-				return sub.dropped, true
+				return sub.dropped, true, false
 			}
 		} else if qlen >= subscriberQueueSoftLimit {
 			if !sub.evictOldestDisposableLocked(true) {
 				sub.dropped++
-				return sub.dropped, true
+				return sub.dropped, true, false
 			}
 			evictedOrRejected = true
 			dropped = sub.dropped
 		}
-		sub.queue = append(sub.queue, subItem{ev: ev})
+		sub.queue = append(sub.queue, item)
 		sub.disposable++
 		sub.cond.Signal()
-		return dropped, evictedOrRejected
+		return dropped, evictedOrRejected, true
 	}
 	// Durable and lifecycle-critical events (completions, stops, scrobbles,
 	// ratings, account/imported events) evict disposable progress first and
@@ -532,11 +598,11 @@ func (sub *subscription) enqueue(ev Event) (dropped uint64, evictedOrRejected bo
 	}
 	if qlen >= subscriberDurableLimit {
 		sub.dropped++
-		return sub.dropped, true
+		return sub.dropped, true, false
 	}
-	sub.queue = append(sub.queue, subItem{ev: ev})
+	sub.queue = append(sub.queue, item)
 	sub.cond.Signal()
-	return dropped, evictedOrRejected
+	return dropped, evictedOrRejected, true
 }
 
 func (sub *subscription) enqueueBarrier() chan struct{} {
@@ -576,6 +642,9 @@ func (sub *subscription) next() (subItem, bool) {
 			if sub.queue[i].barrier != nil {
 				close(sub.queue[i].barrier)
 			}
+			if done := sub.queue[i].done; done != nil {
+				done()
+			}
 		}
 		sub.queue = nil
 		sub.head = 0
@@ -610,17 +679,27 @@ func (sub *subscription) next() (subItem, bool) {
 // for each subscriber. Under backpressure, disposable mid-playback progress
 // updates are shed before durable and lifecycle events.
 func (s *State) Subscribe(fn func(Event)) func() {
-	return s.subscribe(fn, false)
+	return s.subscribe(newSubscription(), func(_ context.Context, ev Event) { fn(ev) })
+}
+
+// SubscribeWithReadContext gives a committed event consumer a fresh read memo
+// per write batch, based on the consumer's own lifetime.
+func (s *State) SubscribeWithReadContext(ctx context.Context, fn func(context.Context, Event)) func() {
+	sub := newSubscription()
+	sub.readContext = ctx
+	return s.subscribe(sub, fn)
 }
 
 // SubscribeWatchInvalidations delivers accepted local watch marks immediately
 // and committed events for other updates. The other subscribers retain their
 // commit-only contract for journaling, webhooks and integrations.
 func (s *State) SubscribeWatchInvalidations(fn func(Event)) func() {
-	return s.subscribe(fn, true)
+	sub := newSubscription()
+	sub.watchInvalidations = true
+	return s.subscribe(sub, func(_ context.Context, ev Event) { fn(ev) })
 }
 
-func (s *State) subscribe(fn func(Event), watchInvalidations bool) func() {
+func (s *State) subscribe(sub *subscription, fn func(context.Context, Event)) func() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -628,8 +707,6 @@ func (s *State) subscribe(fn func(Event), watchInvalidations bool) func() {
 	}
 	id := s.next
 	s.next++
-	sub := newSubscription()
-	sub.watchInvalidations = watchInvalidations
 	s.subs[id] = sub
 	go func() {
 		defer func() {
@@ -648,12 +725,15 @@ func (s *State) subscribe(fn func(Event), watchInvalidations bool) func() {
 				continue
 			}
 			func() {
+				if item.done != nil {
+					defer item.done()
+				}
 				defer func() {
 					if r := recover(); r != nil {
 						s.log.Warn("state subscriber panicked", "recover", r, "kind", item.ev.Kind)
 					}
 				}()
-				fn(item.ev)
+				fn(item.readCtx, item.ev)
 			}()
 		}
 	}()
@@ -669,18 +749,42 @@ func (s *State) subscribe(fn func(Event), watchInvalidations bool) func() {
 }
 
 func (s *State) emit(ev Event) {
-	s.dispatchWatchEvent(ev, false)
+	s.dispatchWatchEvents(context.Background(), []Event{ev}, false)
 }
 
-func (s *State) dispatchWatchEvent(ev Event, accepted bool) {
+func (s *State) dispatchWatchEvents(request context.Context, events []Event, accepted bool) {
+	if len(events) == 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, sub := range s.subs {
-		if (accepted && !sub.watchInvalidations) || (!accepted && sub.watchInvalidations && ev.localMarkPublished) {
+		if accepted && !sub.watchInvalidations {
 			continue
 		}
-		if dropped, pressured := sub.enqueue(ev); pressured && (dropped == 1 || dropped%1024 == 0) {
-			s.log.Warn("state subscriber queue under pressure", "subscriber", id, "dropped", dropped, "kind", ev.Kind)
+		var readCtx, previousStats context.Context
+		for _, ev := range events {
+			if !accepted && sub.watchInvalidations && ev.localMarkPublished {
+				continue
+			}
+			item := subItem{ev: ev, readCtx: sub.readContext}
+			if sub.readContext != nil && (ev.Kind == EventScrobble || ev.Kind == EventUnscrobble) {
+				if readCtx == nil || previousStats != ev.queryStats {
+					readCtx = ev.WithQueryStats(reqmemo.With(sub.readContext))
+					previousStats = ev.queryStats
+				}
+				item.readCtx = readCtx
+				// Manual marks are durable queue entries, so they can only
+				// be rejected at admission or released by subscriber abort.
+				item.done = perftrace.BeginBackgroundWork(request)
+			}
+			dropped, pressured, queued := sub.enqueue(item)
+			if !queued && item.done != nil {
+				item.done()
+			}
+			if pressured && (dropped == 1 || dropped%1024 == 0) {
+				s.log.Warn("state subscriber queue under pressure", "subscriber", id, "dropped", dropped, "kind", ev.Kind)
+			}
 		}
 	}
 }
@@ -785,11 +889,22 @@ func addHistoryTx(ctx context.Context, tx *sql.Tx, userID int64, key core.Rating
 // Get returns the status for one key. A never-touched key returns a zero
 // status (with Key set) and no error.
 func (s *State) Get(ctx context.Context, userID int64, key core.RatingKey) (core.WatchStatus, error) {
-	m, err := s.GetMany(ctx, userID, []core.RatingKey{key})
-	if err != nil {
-		return core.WatchStatus{Key: key}, err
+	load := func() (core.WatchStatus, error) {
+		m, err := s.GetMany(ctx, userID, []core.RatingKey{key})
+		if err != nil {
+			return core.WatchStatus{Key: key}, err
+		}
+		return m[key], nil
 	}
-	return m[key], nil
+	if !reqmemo.PageSnapshot(ctx) {
+		return load()
+	}
+	status, err := reqmemo.Snapshot(ctx, fmt.Sprintf("state:get:%p:%d:%d", s, userID, key), load)
+	if status.Reading != nil {
+		reading := *status.Reading
+		status.Reading = &reading
+	}
+	return status, err
 }
 
 // GetMany returns a status for every requested key (zero when untouched).
@@ -810,52 +925,59 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 	if len(keys) == 0 {
 		return out, nil
 	}
-	// A single array bind keeps watch reads constant for large episode lists
-	// without exceeding either driver's parameter limit.
-	{
-		q := `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at, counted, watch_at, rating_at,
-			reading_locator, reading_fraction, reading_label, reading_observed_at, reading_updated_at, listening_completions
-			FROM state_watch WHERE user_id=? AND rating_key IN (`
-		args := []any{userID}
-		if len(keys) > 256 {
-			ints := make([]int64, len(keys))
-			for i, k := range keys {
-				ints[i] = int64(k)
-			}
-			encoded, _ := json.Marshal(ints)
-			if store.DialectOf(s.db) == store.Postgres {
-				q += `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
-			} else {
-				q += `SELECT value FROM json_each(?)`
-			}
-			args = append(args, string(encoded))
-		} else {
-			for i, k := range keys {
-				if i > 0 {
-					q += ","
-				}
-				q += "?"
-				args = append(args, int64(k))
-			}
+	// Resolve direct watch rows and the inherited timestamp in one page
+	// read. An unplayed parent can inherit a stamp even without a watch row.
+	type watchKey [5]int64 // key, parent range, parent flag, pending flag
+	wanted := make([]watchKey, 0, len(out))
+	for key := range out {
+		entry := watchKey{int64(key)}
+		if key.Kind() == core.KindShow || key.Kind() == core.KindSeason {
+			lo, hi := viewingParentRange(key)
+			entry[1], entry[2], entry[3] = int64(lo), int64(hi), 1
 		}
-		q += ")"
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		if _, ok := pending[key]; ok {
+			entry[4] = 1
+		}
+		wanted = append(wanted, entry)
+	}
+	encoded, _ := json.Marshal(wanted)
+	parents := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),
+		json_extract(value,'$[3]'),json_extract(value,'$[4]') FROM json_each(?)`
+	watchRows := "LEFT JOIN state_watch ON user_id=viewer.id AND rating_key=parents.key"
+	if store.DialectOf(s.db) == store.Postgres {
+		parents = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT),
+			CAST(value->>3 AS BIGINT),CAST(value->>4 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
+		watchRows = "LEFT JOIN LATERAL (SELECT * FROM state_watch WHERE user_id=viewer.id AND rating_key=parents.key LIMIT 1) direct_watch ON true"
+	}
+	parentStamps := make(map[core.RatingKey]int64)
+	{
+		q := `WITH parents(key,lo,hi,is_parent,is_pending) AS (` + parents + `),viewer(id) AS (SELECT CAST(? AS BIGINT))
+			SELECT parents.key,COALESCE(view_offset_ns,0),COALESCE(duration_ns,0),COALESCE(view_count,0),COALESCE(last_viewed_at,0),
+			COALESCE(user_rating,0),COALESCE(updated_at,0),COALESCE(counted,0),COALESCE(watch_at,0),COALESCE(rating_at,0),
+			COALESCE(reading_locator,''),COALESCE(reading_fraction,0),COALESCE(reading_label,''),COALESCE(reading_observed_at,0),
+			COALESCE(reading_updated_at,0),COALESCE(listening_completions,''),
+			CASE WHEN is_parent=1 AND (COALESCE(last_viewed_at,0)=0 OR is_pending=1) THEN ` + parentViewedStampSQL + ` ELSE 0 END
+			FROM parents CROSS JOIN viewer ` + watchRows
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), q, string(encoded), userID)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var ws core.WatchStatus
-			var key, off, dur, last, upd, watch, rated int64
+			var key, off, dur, last, upd, watch, rated, inherited int64
 			var wasCounted int
 			var readLoc, readLabel, listeningCompletions string
 			var readFrac float64
 			var readObs, readUpd int64
 			if err := rows.Scan(&key, &off, &dur, &ws.ViewCount, &last, &ws.UserRating, &upd, &wasCounted, &watch, &rated,
-				&readLoc, &readFrac, &readLabel, &readObs, &readUpd, &listeningCompletions); err != nil {
+				&readLoc, &readFrac, &readLabel, &readObs, &readUpd, &listeningCompletions, &inherited); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			ws.Key = core.RatingKey(key)
+			if inherited != 0 {
+				parentStamps[ws.Key] = inherited
+			}
 			if _, ok := pending[ws.Key]; ok {
 				saved[ws.Key] = row{counted: wasCounted != 0, watchAt: unixTime(watch), listeningCompletions: listeningCompletions}
 			}
@@ -880,8 +1002,11 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 		cur.ws = out[k]
 		out[k] = overlayWatchActions(cur, w, s.ResumeAfter())
 	}
-	if err := s.fillParentViewed(ctx, userID, out); err != nil {
-		return nil, err
+	for key, stamp := range parentStamps {
+		if status := out[key]; status.LastViewedAt.IsZero() {
+			status.LastViewedAt = unixTime(stamp)
+			out[key] = status
+		}
 	}
 	return out, nil
 }
@@ -939,7 +1064,7 @@ func (s *State) PageUserData(ctx context.Context, userID int64, keys []core.Rati
 		writeIn(` UNION ALL SELECT 'f', CAST(subject_id AS BIGINT), 0, 0, 0, 0, 0, 0, 0, 0, 0, '', 0.0, '', 0, 0, '' FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id IN (`, true, userID, "title")
 		writeIn(` UNION ALL SELECT 'n', CAST(title_key AS BIGINT), 0, 0, 0, 0, 0, 0, 0, 0, 0, '', 0.0, '', 0, 0, '' FROM notinterested_titles WHERE viewer_id=? AND title_key IN (`, true, userID)
 		writeIn(` UNION ALL SELECT 'l', item_key, 0, 0, 0, 0, 0, 0, 0, 0, 0, '', 0.0, '', 0, 0, '' FROM watchlist_items WHERE user_id=? AND item_key IN (`, false, userID)
-		rows, err := s.db.QueryContext(ctx, b.String(), args...)
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), b.String(), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1064,8 +1189,12 @@ func (s *State) writeRowsLocked(ctx context.Context, userID int64, keys []core.R
 	if events != nil {
 		s.gen.Add(1)
 	}
+	queryStats := store.CarryQueryStats(context.Background(), ctx)
 	for i := range events {
 		events[i].Origin = originFrom(ctx)
+		if events[i].Kind == EventScrobble || events[i].Kind == EventUnscrobble {
+			events[i].queryStats = queryStats
+		}
 	}
 	return events, nil
 }
@@ -1075,9 +1204,7 @@ func (s *State) publishWatchEvents(ctx context.Context, events []Event, deferAcc
 		*deferred = append(*deferred, events...)
 		return
 	}
-	for _, ev := range events {
-		s.emit(ev)
-	}
+	s.dispatchWatchEvents(ctx, events, false)
 }
 
 func retryWatchUpdate(err error) bool {
@@ -1105,6 +1232,7 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 		return nil, err
 	}
 	defer tx.Rollback()
+	watchWriteBegan(ctx)
 	if s.requireViewer {
 		query := `SELECT id FROM auth_users WHERE id=?`
 		if store.DialectOf(s.db) == store.Postgres {
@@ -1127,6 +1255,13 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 	}
 	var events []Event
 	for _, key := range keys {
+		requested := key
+		if s.resolveTitleAlias != nil && key.Allocated() {
+			key, err = s.resolveTitleAlias(ctx, tx, key)
+			if err != nil {
+				return nil, err
+			}
+		}
 		cur, err := loadTx(ctx, tx, userID, key)
 		if err != nil {
 			return nil, err
@@ -1153,6 +1288,13 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 		if logHistory {
 			if err := addHistoryTx(ctx, tx, userID, key, now, completed); err != nil {
 				return nil, err
+			}
+		}
+		if key != requested {
+			for i := range evs {
+				if evs[i].Key == requested {
+					evs[i].Key = key
+				}
 			}
 		}
 		events = append(events, evs...)
@@ -1217,7 +1359,7 @@ func unixTime(ns int64) time.Time {
 // Progress records a timeline update. state is Plex's timeline state
 // ("playing", "paused", "stopped", "buffering"). See the package doc for the
 // 5% start and 90% completion rules. A duration of 0 keeps the previously known duration; with no
-// known duration the offset is kept as a resume point and nothing is ever
+// known duration a positive offset can be kept as a resume point and nothing is
 // marked watched by progress alone.
 //
 // On a clustered node a Progress the database cannot take within a short
@@ -1235,6 +1377,7 @@ func (s *State) submitProgress(ctx context.Context, userID int64, key core.Ratin
 	w := progressWrite{offset: max(0, offset), duration: duration, state: state, origin: originFrom(ctx), skipResume: s.shouldSkipResume(ctx, key), discAuthored: core.DiscNavigation(ctx)}
 	w.timelineState = frontend.TimelineStatus(ctx)
 	if s.pending != nil {
+		w.attribution = store.CaptureQueryAttribution(ctx)
 		return s.pending.put(progressKey{userID, key}, pendingWrite{kind: watchProgress, progress: w})
 	}
 	if s.progress == nil {
@@ -1328,7 +1471,7 @@ func (s *State) progressChange(ctx context.Context, userID int64, key core.Ratin
 // Scrobble marks an item watched: view count increments, offset clears.
 func (s *State) Scrobble(ctx context.Context, userID int64, key core.RatingKey) error {
 	if s.pending != nil {
-		return s.queueWatchMark(ctx, userID, key, true)
+		return s.queueWatchMark(ctx, userID, key, true, false)
 	}
 	return s.ScrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1348,7 +1491,7 @@ func (s *State) scrobbleManyAt(ctx context.Context, userID int64, keys []core.Ra
 // user's rating and history log are kept (history is a log, not status).
 func (s *State) Unscrobble(ctx context.Context, userID int64, key core.RatingKey) error {
 	if s.pending != nil {
-		return s.queueWatchMark(ctx, userID, key, false)
+		return s.queueWatchMark(ctx, userID, key, false, false)
 	}
 	return s.UnscrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1370,17 +1513,19 @@ func watchMarkEvent(userID int64, key core.RatingKey, now time.Time, played bool
 	return ev
 }
 
-func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played bool) error {
+func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played, plexTree bool) error {
 	kind := watchUnscrobble
 	if played {
 		kind = watchScrobble
 	}
-	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true}
+	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true, plexTree: plexTree,
+		attribution: store.CaptureQueryAttribution(ctx)}
 	accepted, err := s.pending.put(progressKey{userID, key}, pendingWrite{kind: kind, progress: write})
 	if err == nil && accepted {
 		ev := watchMarkEvent(userID, key, write.at, played)
 		ev.Origin = write.origin
-		s.dispatchWatchEvent(ev, true)
+		ev.queryStats = write.attribution.WithContext(context.Background())
+		s.dispatchWatchEvents(ctx, []Event{ev}, true)
 	}
 	return err
 }
@@ -1398,7 +1543,7 @@ func (s *State) markChange(ctx context.Context, userID int64, w progressWrite) r
 		if played {
 			ev.Duration = cur.ws.Duration
 		}
-		return played, played, []Event{ev}
+		return played && (!w.plexTree || cur.ws.Key.Kind() == core.KindMovie), played, []Event{ev}
 	}
 }
 
@@ -1479,9 +1624,59 @@ func resumableStatus(ws core.WatchStatus, resumeAfter time.Duration) bool {
 	return core.ResumeEligible(ws.ViewOffset, ws.Duration, 0, true) || (ws.Duration > 0 && core.ResumeEligible(ws.ViewOffset, ws.Duration, 0, false))
 }
 
+const nonMovieResumeKey = "(rating_key<1000000000000000 OR rating_key>=2000000000000000)"
+
+func init() {
+	store.RegisterAfter("state_resume_series_window", "state")
+	store.Register("state_resume_series_window", 1, `CREATE INDEX state_resume_series_recency ON state_watch(user_id,last_viewed_at DESC,updated_at DESC,rating_key)
+		WHERE last_viewed_at>0 AND `+nonMovieResumeKey+`;`)
+}
+
+// inProgressPageWindow is the resume window a page render reads once. It
+// matches the largest window a page shelf asks for (TV Continue Watching).
+const inProgressPageWindow = 1000
+
 // InProgress returns items with a resume point, most recently viewed first.
+// A bounded page render reads the viewer's window once and every shelf
+// takes its prefix of that read.
 func (s *State) InProgress(ctx context.Context, userID int64, limit int) ([]core.WatchStatus, error) {
-	return s.inProgress(ctx, userID, limit, time.Time{}, time.Time{})
+	if limit <= 0 {
+		limit = 50
+	}
+	if !reqmemo.PageSnapshot(ctx) {
+		return s.inProgress(ctx, userID, limit, time.Time{}, time.Time{})
+	}
+	key := fmt.Sprintf("state:in-progress:%p:%d:%d:%d", s, userID, s.ResumeAfter(), core.MovieResumeCutoff(ctx).UnixNano())
+	window, _ := reqmemo.Do(ctx, key, func() (*inProgressWindow, error) { return &inProgressWindow{}, nil })
+	if window == nil {
+		return s.inProgress(ctx, userID, limit, time.Time{}, time.Time{})
+	}
+	window.mu.Lock()
+	defer window.mu.Unlock()
+	if !window.read || (window.limit < limit && len(window.statuses) >= window.limit) {
+		read := max(limit, inProgressPageWindow)
+		statuses, err := s.inProgress(ctx, userID, read, time.Time{}, time.Time{})
+		if err != nil {
+			return nil, err
+		}
+		window.read, window.limit, window.statuses = true, read, statuses
+	}
+	out := slices.Clone(window.statuses[:min(limit, len(window.statuses))])
+	for i := range out {
+		if out[i].Reading != nil {
+			reading := *out[i].Reading
+			out[i].Reading = &reading
+		}
+	}
+	return out, nil
+}
+
+// inProgressWindow is one page render's read of a viewer's resume points.
+type inProgressWindow struct {
+	mu       sync.Mutex
+	read     bool
+	limit    int
+	statuses []core.WatchStatus
 }
 
 func (s *State) inProgress(ctx context.Context, userID int64, limit int, since, at time.Time) ([]core.WatchStatus, error) {
@@ -1518,13 +1713,29 @@ func (s *State) inProgress(ctx context.Context, userID int64, limit int, since, 
 		bounds = " AND last_viewed_at>0 AND last_viewed_at>=? AND last_viewed_at<=?"
 		args = append(args, since.UnixNano(), at.UnixNano())
 	}
-	args = append(args, limit+len(pending))
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at,
+	window := limit + len(pending)
+	const ordering = " ORDER BY last_viewed_at DESC, updated_at DESC, rating_key ASC LIMIT ?"
+	base := `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at,
 		reading_locator, reading_fraction, reading_label, reading_observed_at, reading_updated_at
 		FROM state_watch
-		WHERE user_id=? AND ((view_offset_ns>0 AND (`+resumable+` OR (reading_locator<>'' AND reading_fraction>0)))
-			OR (reading_locator<>'' AND reading_fraction>0 AND reading_fraction<0.98))`+bounds+`
-		ORDER BY last_viewed_at DESC, updated_at DESC, rating_key ASC LIMIT ?`, args...)
+		WHERE user_id=? AND ` + resumeIndexPredicate + ` AND ((view_offset_ns>0 AND (` + resumable + ` OR (reading_locator<>'' AND reading_fraction>0)))
+			OR (reading_locator<>'' AND reading_fraction>0 AND reading_fraction<0.98))`
+	movieSince := core.MovieResumeCutoff(ctx)
+	query, bind := base+bounds+ordering, append(slices.Clone(args), window)
+	if at.IsZero() && !movieSince.IsZero() {
+		// Each disjoint run can stop after the requested prefix. Older
+		// series use their own partial index and do not walk old movies.
+		query = "SELECT * FROM (" +
+			"SELECT * FROM (" + base + " AND last_viewed_at>0 AND last_viewed_at>=?" + ordering + ") recent UNION ALL " +
+			"SELECT * FROM (" + base + " AND last_viewed_at<1000000000" + ordering + ") undated UNION ALL " +
+			"SELECT * FROM (" + base + " AND last_viewed_at>0 AND last_viewed_at>=1000000000 AND last_viewed_at<? AND " + nonMovieResumeKey + ordering + ") series" +
+			") candidates" + ordering
+		stamp := max(movieSince.UnixNano(), int64(time.Second))
+		bind = append(slices.Clone(args), stamp, window)
+		bind = append(append(bind, args...), window)
+		bind = append(append(bind, args...), stamp, window, window)
+	}
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, query, bind...)
 	if err != nil {
 		return nil, err
 	}
@@ -1568,6 +1779,9 @@ func (s *State) inProgress(ctx context.Context, userID int64, limit int, since, 
 	for k := range pending {
 		ws := current[k]
 		inWindow := at.IsZero() || (!ws.LastViewedAt.Before(since) && !ws.LastViewedAt.After(at))
+		if at.IsZero() && !movieSince.IsZero() && k.Kind() == core.KindMovie && ws.LastViewedAt.Unix() > 0 && ws.LastViewedAt.Before(movieSince) {
+			inWindow = false
+		}
 		if inWindow && resumableStatus(ws, s.ResumeAfter()) {
 			byKey[k] = ws
 		} else {
@@ -1642,40 +1856,44 @@ func (s *State) WatchedEpisodes(ctx context.Context, userID int64) ([]core.Ratin
 // the (user_id, rating_key) primary key, so a list page reads only its own
 // shows' history, however long the viewer's history is.
 func (s *State) WatchedEpisodesOf(ctx context.Context, userID int64, shows []int64) ([]core.RatingKey, error) {
-	var out []core.RatingKey
-	const chunk = 200
-	for start := 0; start < len(shows); start += chunk {
-		part := shows[start:min(start+chunk, len(shows))]
-		ranges := make([]string, 0, len(part))
-		args := make([]any, 0, 1+2*len(part))
-		args = append(args, userID)
-		for _, show := range part {
-			if show <= 0 {
-				continue
-			}
-			ranges = append(ranges, "rating_key BETWEEN ? AND ?")
-			args = append(args, int64(core.EpisodeKey(show, 0, 0)), int64(core.EpisodeKey(show, 999, 9999)))
-		}
-		if len(ranges) == 0 {
-			continue
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM state_watch WHERE user_id=? AND view_count>0 AND (`+strings.Join(ranges, " OR ")+`) ORDER BY rating_key`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var k int64
-			if err := rows.Scan(&k); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, core.RatingKey(k))
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
+	var ranges [][2]int64
+	seen := make(map[int64]bool, len(shows))
+	for _, show := range shows {
+		if show > 0 && !seen[show] {
+			seen[show] = true
+			ranges = append(ranges, [2]int64{int64(core.EpisodeKey(show, 0, 0)), int64(core.EpisodeKey(show, 999, 9999))})
 		}
 	}
+	if len(ranges) == 0 {
+		return nil, nil
+	}
+	encoded, _ := json.Marshal(ranges)
+	query := `SELECT w.rating_key FROM json_each(?) r CROSS JOIN state_watch w
+		WHERE w.user_id=? AND w.view_count>0
+		AND w.rating_key BETWEEN json_extract(r.value,'$[0]') AND json_extract(r.value,'$[1]')`
+	if store.DialectOf(s.db) == store.Postgres {
+		query = `SELECT w.rating_key FROM json_array_elements(CAST(? AS JSON)) r(value)
+			CROSS JOIN LATERAL (SELECT rating_key FROM state_watch
+			WHERE user_id=? AND view_count>0
+			AND rating_key BETWEEN CAST(r.value->>0 AS BIGINT) AND CAST(r.value->>1 AS BIGINT)
+			OFFSET 0) w`
+	}
+	rows, err := s.db.QueryContext(ctx, query, string(encoded), userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Sort(out)
 	return out, nil
 }

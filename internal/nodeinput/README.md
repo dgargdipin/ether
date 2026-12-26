@@ -79,9 +79,8 @@ cancellation. Reads run synchronously and Reconcile joins their registered work
 before InputDone. Errors return zero bytes with ErrDenied or standard context
 cancellation/deadline errors; callers must discard the buffer on error.
 
-This capability supplies only same-source bytes for the separately bounded,
-strict nonfragmented AAC-LC MP4 index. It does not attest previously retained
-access units/output, authorize a second encoder, prove source-host equivalence,
+This capability supplies only same-source bytes. It does not attest previously
+retained access units/output, authorize a second encoder, prove source-host equivalence,
 or enable application/transport recovery. Ordinary inputs remain unchanged.
 
 Limitations: host still supplies authority, stable-handle lookup, placement and

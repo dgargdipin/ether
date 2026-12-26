@@ -83,8 +83,10 @@ func (s *Server) plexPlanRequest(pr *Request, p *playRequest) frontend.PlanReque
 		Intent: frontend.PlayIntent{
 			Options: p.opts, PlaybackID: pr.SessionID, ClientSessionID: p.sessionID, AllowTranscoding: allowTranscoding,
 			Hints: &frontend.PlayHints{
+				// Plex resolves positional Media indexes against the issued list
+				// inside admission. The broker receives the resolved source.
 				ManualSubtitle: p.manualSubtitle,
-				Collection:     p.collection, MediaIndex: p.mediaIndex, PartReleaseID: p.partReleaseID,
+				Collection:     p.collection, PartReleaseID: p.partReleaseID,
 				AudioSelection: p.audioSel, SubtitleSelection: p.subSel, SubtitleSet: p.subSet, SubtitleStream: p.subStream,
 			},
 		},
@@ -168,13 +170,20 @@ func (s *Server) notePlexEncoder(id string, format frontend.StreamFormat, dec fr
 	}
 }
 
+func (s *Server) notePlexStartOffset(playID string, offset time.Duration) {
+	if recorder, ok := s.playback().(frontend.PlaybackStartOffsetRecorder); ok {
+		recorder.NotePlaybackStartOffset(playID, offset)
+	}
+}
+
 func (s *Server) reportBrokerTimeline(ctx context.Context, pr *Request, key frontend.RatingKey, offset, duration time.Duration, state, transcodeID string, startupStall ...bool) bool {
 	rt := s.brokerRuntime()
 	if rt == nil || pr == nil || pr.User == nil || key == 0 {
 		return false
 	}
 	access := s.plexAccess(pr)
-	timeline := frontend.Timeline{PlaybackID: pr.SessionID, Position: offset, Duration: duration, State: state, StartupStalled: len(startupStall) > 0 && startupStall[0]}
+	access.Item = key
+	timeline := frontend.Timeline{PlaybackID: pr.SessionID, Position: offset, Duration: duration, State: state, StartupStalled: len(startupStall) > 0 && startupStall[0], SuppressWatch: suppressTimelineWatch(ctx)}
 	id, err := rt.PlexSessionForPlayback(ctx, access, key, pr.SessionID, transcodeID)
 	if (err != nil || id == "") && s.playback() != nil {
 		if ps, ok := s.playback().SessionFor(pr.User.ID, pr.ClientID, key); ok && ps != nil {
@@ -183,7 +192,7 @@ func (s *Server) reportBrokerTimeline(ctx context.Context, pr *Request, key fron
 			}
 		}
 	}
-	if id == "" && state != "buffering" {
+	if id == "" && state != "buffering" && state != "stopped" {
 		id = s.adoptBrokerTimeline(ctx, pr, key)
 	}
 	if id != "" {

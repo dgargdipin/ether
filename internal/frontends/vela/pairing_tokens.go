@@ -49,7 +49,14 @@ func (i *instance) tokenResult(w http.ResponseWriter, r *http.Request, access, r
 	retainUntil := expires.Add(24 * time.Hour)
 	saved, conflict, err := i.claim(pctx, key, digest)
 	if err == nil && saved != nil {
-		_, err = i.db.ExecContext(pctx, `UPDATE vela_replays SET expires=CASE WHEN expires<? THEN ? ELSE expires END WHERE key=? AND response IS NOT NULL`, retainUntil.UnixMilli(), retainUntil.UnixMilli(), key)
+		query := `UPDATE vela_replays SET expires=? WHERE key=? AND expires<? AND response IS NOT NULL`
+		if frontend.PostgresDatabase(i.db) {
+			query = `UPDATE vela_replays SET expires=? WHERE key=(
+  SELECT key FROM vela_replays WHERE key=? AND expires<? AND response IS NOT NULL FOR UPDATE NOWAIT
+)`
+		}
+		_, err = i.db.ExecContext(pctx, query, retainUntil.UnixMilli(), key, retainUntil.UnixMilli())
+		err = replayWriteError(err)
 	}
 	switch {
 	case errors.Is(err, errPending):
@@ -70,7 +77,11 @@ func (i *instance) tokenResult(w http.ResponseWriter, r *http.Request, access, r
 		}
 		if err != nil {
 			_ = i.host.Identity.Revoke(pctx, access)
-			fail(out, err, r)
+			if errors.Is(err, frontend.ErrIdentityUnavailable) {
+				problem(out, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			} else {
+				fail(out, err, r)
+			}
 		} else {
 			send(out, 200, object{"accessToken": access, "refreshToken": refresh, "expiresAt": expires.UTC().Format(time.RFC3339), "viewer": viewerWire(v)})
 		}
@@ -112,6 +123,10 @@ func (i *instance) writeTokenResult(w http.ResponseWriter, r *http.Request, acce
 			return
 		}
 		v, _, err := resolver.ResolveDevice(r.Context(), access, d)
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if err != nil || v == nil {
 			fail(w, frontend.ErrUnauthorized)
 			return

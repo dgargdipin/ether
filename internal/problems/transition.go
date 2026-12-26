@@ -1,6 +1,9 @@
 package problems
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // pendingSignals holds uncredited failures and the latest recovery for a
 // subject. The recorder owns this state under recordMu.
@@ -10,10 +13,14 @@ type pendingSignals struct {
 }
 
 type signalTransition struct {
-	pending                 pendingSignals
-	newest                  Occurrence
-	credit                  int
+	pending pendingSignals
+	newest  Occurrence
+	credit  int
+	// credited are the samples a crossed threshold credits at once, in the
+	// order they arrived; each adds its own Play, device and title.
+	credited                []Occurrence
 	create, reopen, resolve bool
+	history                 bool
 }
 
 // transition decides which samples qualify and how many have yet to be
@@ -63,6 +70,7 @@ func transition(state pendingSignals, r *record, failure Occurrence, recovery ti
 			return d
 		}
 		d.newest.Count = d.credit
+		d.credited = slices.Clone(d.pending.samples)
 	} else if r == nil {
 		d.credit = max(1, failure.Count)
 	}

@@ -156,8 +156,19 @@ func TestPlexWebSharedViewerSavedRecommendations(t *testing.T) {
 		{"Kodi", []string{"X-Plex-Product", "PM4K", "X-Plex-Device", "Kodi"}},
 	} {
 		t.Run(client.name, func(t *testing.T) {
-			if got := readWith(home, client.headers...); !slices.Equal(got, want) {
-				t.Fatalf("rows %q, want console preview order %q", got, want)
+			// Android TV and Fire TV assemble Home from the native Continue
+			// Watching deck plus the promoted rows, so the deck carries the
+			// row and promoted does not repeat it.
+			nativeDeck := slices.Contains([]string{"Android TV", "Google TV", "Fire TV app", "Amazon Fire TV"}, client.name)
+			wantHome := want
+			if nativeDeck {
+				wantHome = want[1:]
+				if got := readWith("/hubs/continueWatching?contentDirectoryID=1,2&pinnedContentDirectoryID=1,2&includeMeta=1&count=12", client.headers...); !slices.Equal(got, want[:1]) {
+					t.Fatalf("native Continue Watching deck rows %q, want %q", got, want[:1])
+				}
+			}
+			if got := readWith(home, client.headers...); !slices.Equal(got, wantHome) {
+				t.Fatalf("rows %q, want console preview order %q", got, wantHome)
 			}
 			checkStyles := func(hubs []model.Hub) {
 				t.Helper()
@@ -165,25 +176,35 @@ func TestPlexWebSharedViewerSavedRecommendations(t *testing.T) {
 				if hero.Style != "hero" || len(hero.Metadata) == 0 || hero.Metadata[0].Art == "" || hero.Metadata[0].Thumb == "" {
 					t.Errorf("hero row lost its style or artwork: %+v", hero)
 				}
-				if wide.Style != "shelf" || len(wide.Metadata) == 0 || wide.Metadata[0].Art == "" ||
-					wide.Metadata[0].Thumb != wide.Metadata[0].Art || imageURL(wide.Metadata[0], "coverArt") == "" {
+				if wide.Style != "shelf" || len(wide.Metadata) == 0 || wide.Metadata[0].Art == "" || wide.Metadata[0].Thumb == "" {
 					t.Errorf("landscape row lost its style or artwork: %+v", wide)
 				}
 				hasCoverArtHint := wide.Meta != nil && slices.ContainsFunc(wide.Meta.DisplayImage, func(img model.DisplayImage) bool {
 					return img.Type == "show" && img.ImageType == "coverArt"
 				})
 				switch client.name {
-				case "Plex Web", "desktop", "Windows", "Mac":
-					if hasCoverArtHint {
-						t.Errorf("HTML client received a coverArt hint it cannot render")
+				case "Apple TV":
+					if wide.Metadata[0].Thumb != wide.Metadata[0].Art || imageURL(wide.Metadata[0], "coverArt") == "" {
+						t.Errorf("Apple TV landscape row lost its wide artwork: %+v", wide)
 					}
-				case "iOS", "Apple TV", "Android", "Android TV", "Google TV", "Roku":
 					if !hasCoverArtHint {
-						t.Errorf("native client did not receive the landscape display hint")
+						t.Errorf("Apple TV did not receive the landscape display hint")
+					}
+				default:
+					if hasCoverArtHint {
+						t.Errorf("%s received a coverArt hint it cannot render", client.name)
+					}
+					if wide.Metadata[0].Thumb == wide.Metadata[0].Art || imageURL(wide.Metadata[0], "coverArt") != "" {
+						t.Errorf("%s should keep portrait poster on Wide row, got thumb=%q art=%q coverArt=%q",
+							client.name, wide.Metadata[0].Thumb, wide.Metadata[0].Art, imageURL(wide.Metadata[0], "coverArt"))
 					}
 				}
 			}
-			checkStyles(readHubs(home, client.headers...)[1:])
+			promoted := readHubs(home, client.headers...)
+			if !nativeDeck {
+				promoted = promoted[1:]
+			}
+			checkStyles(promoted)
 			switch client.name {
 			case "Plex Web", "Android TV", "Google TV", "Amazon Fire TV", "iOS", "Apple TV":
 				for _, query := range []string{
@@ -191,8 +212,8 @@ func TestPlexWebSharedViewerSavedRecommendations(t *testing.T) {
 					"?pinnedContentDirectoryID=&includeMeta=1&count=12",
 					"?contentDirectoryID=&pinnedContentDirectoryID=&includeMeta=1&count=12",
 				} {
-					if got := readWith("/hubs/promoted"+query, client.headers...); !slices.Equal(got, want) {
-						t.Fatalf("Home without pins (%s): rows %q, want %q", query, got, want)
+					if got := readWith("/hubs/promoted"+query, client.headers...); !slices.Equal(got, wantHome) {
+						t.Fatalf("Home without pins (%s): rows %q, want %q", query, got, wantHome)
 					}
 					if got := readWith("/hubs/continueWatching"+query, client.headers...); !slices.Equal(got, want[:1]) {
 						t.Fatalf("Continue Watching without pins (%s): rows %q, want %q", query, got, want[:1])

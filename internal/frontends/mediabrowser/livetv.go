@@ -28,8 +28,18 @@ const liveTVViewNumber int64 = 1 << 61
 
 const androidFirstGuidePageSize = 50
 
+type managedLiveTVPageKey struct{}
+
 func (i *instance) liveTVEnabled(ctx context.Context, viewer *frontend.Viewer) bool {
-	return i.host.LiveTV != nil && viewer != nil && i.host.LiveTV.VisibleTo(ctx, viewer)
+	if i.host.LiveTV == nil || viewer == nil {
+		return false
+	}
+	if page, ok := ctx.Value(managedLiveTVPageKey{}).(map[int64]bool); ok {
+		if visible, found := page[viewer.ID]; found {
+			return visible
+		}
+	}
+	return i.host.LiveTV.VisibleTo(ctx, viewer)
 }
 
 func (i *instance) liveTVInfo(w http.ResponseWriter, r *http.Request) {
@@ -453,6 +463,9 @@ func (i *instance) writeLiveChannelItems(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "Unavailable", 503)
+		return
+	}
+	if !beginItemPage(w, r) {
 		return
 	}
 	q := itemQuery(r)

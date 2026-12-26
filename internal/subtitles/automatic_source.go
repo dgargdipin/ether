@@ -1,0 +1,124 @@
+package subtitles
+
+import (
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// AutomaticSource is the playing file as the automatic worker may read it:
+// only the ranges a hash needs, at background priority, through the same
+// reader (and block cache) playback uses. NapiProjekt needs it on
+// streams, where Ether has no hash until a viewer opens Search.
+type AutomaticSource struct {
+	// Revision is the playing source revision, the key Search caches under.
+	Revision string
+	Size     int64
+	// FPS is the probed frame rate of the playing file (0 when unknown).
+	// A hash match is a subtitle for this very file, so its frame rate
+	// times an untimed MicroDVD answer.
+	FPS    float64
+	ReadAt func(context.Context, []byte, int64) (int, error)
+}
+
+// One 10 MiB range from the start, which playback reads first.
+var automaticNapiHashTimeout = 20 * time.Second
+
+type automaticSourceKey struct{}
+
+func withAutomaticSource(ctx context.Context, src *AutomaticSource) context.Context {
+	if src == nil || src.ReadAt == nil || src.Size <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, automaticSourceKey{}, src)
+}
+
+func automaticSourceFrom(ctx context.Context) *AutomaticSource {
+	src, _ := ctx.Value(automaticSourceKey{}).(*AutomaticSource)
+	return src
+}
+
+func automaticFPS(ctx context.Context) float64 {
+	if src := automaticSourceFrom(ctx); src != nil && src.FPS >= 10 && src.FPS <= 120 {
+		return src.FPS
+	}
+	return 0
+}
+
+type sourceReader struct {
+	ctx  context.Context
+	read func(context.Context, []byte, int64) (int, error)
+}
+
+func (r sourceReader) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	for n < len(p) {
+		m, err := r.read(r.ctx, p[n:], off+int64(n))
+		n += m
+		if err != nil {
+			if errors.Is(err, io.EOF) && n == len(p) {
+				return n, nil
+			}
+			return n, err
+		}
+		if m == 0 {
+			return n, io.ErrUnexpectedEOF
+		}
+	}
+	return n, nil
+}
+
+// automaticNapiHash returns the cached NapiProjekt hash of the playing file,
+// computing it with one read of the first 10 MiB. Playback reads the start
+// first, so those blocks are usually already in the source's cache.
+func (s *Service) automaticNapiHash(ctx context.Context, title *core.Title, release string) string {
+	src := automaticSourceFrom(ctx)
+	if title == nil || src == nil {
+		return ""
+	}
+	if src.Revision != "" {
+		if hash := s.lookupNapiHash(title, src.Revision); hash != "" {
+			s.RememberNapiHash(title.Key, release, hash)
+			return hash
+		}
+	}
+	key := "autohash:napi:" + strconv.FormatInt(int64(title.Key), 10) + ":" + strings.ToLower(release) + ":" + strconv.FormatInt(src.Size, 10)
+	hash, err := s.flights.Do(ctx, key, func(ctx context.Context) (string, error) {
+		if hash := s.lookupNapiHash(title, release); hash != "" {
+			return hash, nil
+		}
+		ctx, cancel := context.WithTimeout(core.WithSubtitleRead(ctx), automaticNapiHashTimeout)
+		defer cancel()
+		hash, err := NapiHash(sourceReader{ctx: ctx, read: src.ReadAt}, src.Size)
+		if err != nil {
+			return "", err
+		}
+		s.RememberNapiHash(title.Key, release, hash)
+		if src.Revision != "" {
+			s.RememberNapiHash(title.Key, src.Revision, hash)
+		}
+		return hash, nil
+	})
+	if err != nil {
+		s.log.Debug("automatic napiprojekt hash unavailable", "key", title.Key, "error", err)
+		return ""
+	}
+	return hash
+}
+
+// napiHashOf hashes the first n bytes with a single ranged read.
+func napiHashOf(r io.ReaderAt, n int64) (string, error) {
+	buf := make([]byte, n)
+	if _, err := r.ReadAt(buf, 0); err != nil {
+		return "", err
+	}
+	sum := md5.Sum(buf)
+	return hex.EncodeToString(sum[:]), nil
+}

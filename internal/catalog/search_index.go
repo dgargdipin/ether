@@ -122,6 +122,11 @@ func init() {
 CREATE INDEX catalog_titles_type_browse_count ON catalog_titles(type, browsable, adult, release_known, released_ts, sort_title);`)
 }
 
+// Keep stale index entries and SQL fallback results from returning a redirect.
+func searchWithoutAlias(keyColumn string) string {
+	return "NOT EXISTS (SELECT 1 FROM catalog_identity_alias a WHERE a.old_key=" + keyColumn + " LIMIT 1 OFFSET 0)"
+}
+
 // titleMatch is the substring match of query against a title's name,
 // original name or one of its alternative titles (romanized and regional
 // names, so "Sousou no Frieren" finds Frieren). alias qualifies the
@@ -150,10 +155,15 @@ func titleMatchForDialect(d store.Dialect, alias, query string, postgresFold boo
 			return alias + `key IN (SELECT key FROM catalog_titles WHERE ` + primary + `
 				UNION SELECT a.key FROM catalog_alt_titles a WHERE ` + alternate + `)`, append(primaryArgs, alternateArgs...)
 		}
-		if postgresFold && !store.IsASCII(query) {
-			return postgresTitleMatchRow(alias, query, true)
-		}
 	}
+	return titleMatchRow(d, alias, query, postgresFold)
+}
+
+func titleMatchRow(d store.Dialect, alias, query string, postgresFold bool) (string, []any) {
+	if d == store.Postgres {
+		return postgresTitleMatchRow(alias, query, postgresFold)
+	}
+	like := "%" + escapeLike(query) + "%"
 	op := store.Like(d)
 	return "(" + alias + "title " + op + ` ? ESCAPE '\' OR ` + alias + "original_title " + op + ` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + "key AND a.title " + op + ` ? ESCAPE '\'))`, []any{like, like, like}
 }
@@ -249,7 +259,7 @@ func (c *Catalog) personPrefixSQL(terms namematch.Terms, limit int) (string, []a
 	if store.DialectOf(c.db) == store.Postgres {
 		expr := personPrefixExpression(terms, "'", ":*", " & ", " | ")
 		predicate := ` WHERE p.credits>0 AND ` + postgresPersonLexemes + ` @@ CAST(? AS tsquery)`
-		if c.pgSearchReady.Load() {
+		if len(terms.Split) > 1 && c.pgSearchReady.Load() {
 			// The longest split token is also present in the compact and joined
 			// forms, so the trigram can narrow the probe without filtering out
 			// valid prefix matches. The tsquery still decides which names match.
@@ -264,12 +274,15 @@ func (c *Catalog) personPrefixSQL(terms namematch.Terms, limit int) (string, []a
 					[]any{expr, store.PostgresSearchPattern(longest), limit}
 			}
 		}
+		// A single token already gives the lexeme GIN index the exact prefix.
+		// A hex substring can collect many unrelated postings before the
+		// lexeme recheck, even when the caller only needs one candidate page.
 		return people + predicate + ` LIMIT ?`, []any{expr, limit}
 	}
 	expr := personPrefixExpression(terms, `"`, "*", " ", " OR ")
 	return `SELECT p.person_tmdb,p.name,p.credits FROM catalog_person_names_fts f
 		CROSS JOIN catalog_person_names p NOT INDEXED
-		WHERE p.person_tmdb=f.rowid AND catalog_person_names_fts MATCH ? AND p.credits>0 LIMIT ?`, []any{expr, limit}
+		WHERE p.person_tmdb=f.rowid AND catalog_person_names_fts MATCH ? AND p.credits>0 ORDER BY f.rank LIMIT ?`, []any{expr, limit}
 }
 
 func postgresShortPersonToken(token string) bool {
@@ -301,7 +314,7 @@ func (c *Catalog) MatchLibraryPeople(ctx context.Context, f core.Filter, terms [
 	if err := c.ensureCatalogueSources(ctx, f); err != nil {
 		return nil, err
 	}
-	where, args, err := c.browseWhere(c.viewerPaging(ctx, f))
+	where, args, err := c.browseWhere(ctx, c.viewerPaging(ctx, f))
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +401,7 @@ func (c *Catalog) PersonCreditKeys(ctx context.Context, person int64, types []co
 	if person <= 0 || limit <= 0 || len(types) == 0 {
 		return nil, nil
 	}
-	q, args := personCreditKeysSQL(person, types, limit)
+	q, args := c.personCreditKeysQuery(ctx, person, types, limit)
 	rows, err := c.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -417,7 +430,7 @@ func (c *Catalog) PersonCreditForms(ctx context.Context, person int64, types []c
 	}
 	in, args := personTypeArgs(person, types)
 	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT cr.name, CASE WHEN cr.thumb<>'' THEN 1 ELSE 0 END FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
-		WHERE cr.person_tmdb=? AND t.adult=0 AND t.type IN (`+in+`)`, args...)
+		WHERE cr.person_tmdb=? AND t.adult=0 AND `+searchWithoutAlias("t.key")+` AND t.type IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -463,7 +476,7 @@ func (c *Catalog) PersonFormKeys(ctx context.Context, person int64, types []core
 	}
 	args = append(args, int64(after), limit)
 	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT cr.key FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
-		WHERE cr.person_tmdb=? AND t.adult=0 AND t.type IN (`+in+`) AND (`+strings.Join(match, " OR ")+`) AND cr.key>?
+		WHERE cr.person_tmdb=? AND t.adult=0 AND `+searchWithoutAlias("t.key")+` AND t.type IN (`+in+`) AND (`+strings.Join(match, " OR ")+`) AND cr.key>?
 		ORDER BY cr.key LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
@@ -478,6 +491,54 @@ func (c *Catalog) PersonFormKeys(ctx context.Context, person int64, types []core
 		out = append(out, core.RatingKey(key))
 	}
 	return out, rows.Err()
+}
+
+// personCreditKeysQuery is personCreditKeysSQL, or until the rank table is
+// complete after an upgrade (RunPostgresPersonTitleRank on PostgreSQL,
+// catalog_person_title_rank_backfill on SQLite), the credit walk it replaced.
+func (c *Catalog) personCreditKeysQuery(ctx context.Context, person int64, types []core.MediaType, limit int) (string, []any) {
+	if c.personRankComplete(ctx) {
+		return personCreditKeysSQL(person, types, limit)
+	}
+	return personCreditWalkSQL("?", []any{person}, types, limit, store.DialectOf(c.db) == store.Postgres)
+}
+
+// personCreditWalkSQL is personTopCreditsSQL read from the credits and the
+// titles, for while the rank table is not complete.
+func personCreditWalkSQL(person string, personArgs []any, types []core.MediaType, limit int, postgres bool) (string, []any) {
+	in := strings.TrimSuffix(strings.Repeat("?,", len(types)), ",")
+	args := append([]any{}, personArgs...)
+	for _, t := range types {
+		args = append(args, string(t))
+	}
+	admission := `t.adult=0 AND ` + searchWithoutAlias("t.key") + ` AND t.type IN (` + in + `)`
+	order := ` ORDER BY t.popularity DESC,t.key LIMIT ?`
+	args = append(args, limit)
+	if postgres {
+		// The fallback still ranks all eligible credits for this person.
+		// Deduplicate roles before probing each title by its key.
+		return `SELECT t.key,t.popularity FROM (
+			SELECT DISTINCT cr.key FROM catalog_credits cr WHERE cr.person_tmdb=` + person + `
+		) AS credited CROSS JOIN LATERAL (
+			SELECT t.key,t.popularity FROM catalog_titles t WHERE t.key=credited.key AND ` + admission + ` OFFSET 0
+		) AS t` + order, args
+	}
+	return `SELECT DISTINCT t.key,t.popularity FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
+		WHERE cr.person_tmdb=` + person + ` AND ` + admission + order, args
+}
+
+func (c *Catalog) personRankComplete(ctx context.Context) bool {
+	if store.DialectOf(c.db) == store.Postgres {
+		return c.personRankReady.Load()
+	}
+	if c.personRankReady.Load() {
+		return true
+	}
+	applied, err := store.Applied(ctx, c.db, personTitleRankComponent, 1)
+	if err == nil && applied {
+		c.personRankReady.Store(true)
+	}
+	return err == nil && applied
 }
 
 func personTypeArgs(person int64, types []core.MediaType) (string, []any) {
@@ -536,29 +597,18 @@ func (c *Catalog) PersonByTMDB(ctx context.Context, person int64) (core.Person, 
 	// that title credits. Crew portraits have no such route.
 	var name, thumb string
 	var key int64
-	if kinds[0] != "crew" {
-		_ = c.db.QueryRowContext(ctx, `SELECT thumb, key FROM catalog_credits WHERE person_tmdb=? AND kind=? AND thumb<>'' LIMIT 1`, person, kinds[0]).Scan(&thumb, &key)
-	}
-	err = c.db.QueryRowContext(ctx, `SELECT name FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1`, person).Scan(&name)
-	if err != nil {
-		err = c.db.QueryRowContext(ctx, `SELECT name FROM catalog_credits WHERE person_tmdb=? LIMIT 1`, person).Scan(&name)
-	}
+	// Keep the fallback inside the same read even when a fixture or an
+	// imported credit has a blank name or no portrait for the primary role.
+	err = c.db.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT name FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1),
+			(SELECT name FROM catalog_credits WHERE person_tmdb=? LIMIT 1), ''),
+		COALESCE(portrait.thumb,''), COALESCE(portrait.key,0)
+		FROM (SELECT 1 AS anchor) name_lookup LEFT JOIN (
+			SELECT thumb,key FROM catalog_credits
+			WHERE person_tmdb=? AND kind=? AND kind<>'crew' AND thumb<>'' LIMIT 1
+		) portrait ON 1=1`, person, person, person, kinds[0]).Scan(&name, &thumb, &key)
 	if err != nil {
 		return core.Person{}, nil, 0, err
 	}
 	return core.Person{TMDB: person, Name: name, ThumbPath: thumb}, kinds, core.RatingKey(key), nil
-}
-
-func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (string, []any) {
-	in := make([]string, 0, len(types))
-	args := []any{person}
-	for _, t := range types {
-		in = append(in, "?")
-		args = append(args, string(t))
-	}
-	args = append(args, limit)
-	q := `SELECT DISTINCT t.key, t.popularity FROM catalog_credits cr CROSS JOIN catalog_titles t
-		WHERE t.key=cr.key AND cr.person_tmdb=? AND t.adult=0 AND t.type IN (` + strings.Join(in, ",") + `)
-		ORDER BY t.popularity DESC, t.key LIMIT ?`
-	return q, args
 }

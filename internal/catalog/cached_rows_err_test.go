@@ -46,10 +46,10 @@ type trajStubTx struct{}
 func (trajStubTx) Commit() error   { return nil }
 func (trajStubTx) Rollback() error { return nil }
 
-// trajStubConn serves the three ShowTrajectories queries from canned
-// rows. showFail / seasonFail make that cursor deliver one valid row and
-// then errIter from Next; episodeFail delivers three valid rows, then
-// errIter. epQueryFail makes the episode QueryContext itself fail;
+// trajStubConn serves catalog.New's open-time reads and the three
+// ShowTrajectories queries from canned rows. showFail / seasonFail make
+// that cursor deliver one valid row and then errIter from Next;
+// episodeFail delivers three valid rows, then errIter. epQueryFail makes the episode QueryContext itself fail;
 // epScanBad makes one episode row fail Scan.
 type trajStubConn struct {
 	showKey     int64
@@ -81,8 +81,19 @@ func (c *trajStubConn) QueryContext(_ context.Context, query string, _ []driver.
 	switch {
 	case strings.Contains(query, "FROM catalog_episode_order"):
 		return &trajStubRows{cols: []string{"has_layouts"}, data: [][]driver.Value{{false}}}, nil
+	case strings.Contains(query, "FROM catalog_meta WHERE k=?") && strings.Contains(query, "FROM schema_migrations"):
+		// catalog.New's rating-scale check: a migrated store has the scale
+		// receipt and no legacy marker.
+		return &trajStubRows{cols: []string{"marker", "applied"}, data: [][]driver.Value{{"", true}}}, nil
+	case strings.Contains(query, "content_rating_rank < 0"):
+		// ...and no rank outside the current scale.
+		return &trajStubRows{cols: []string{"drift"}, data: [][]driver.Value{{false}}}, nil
 	case strings.Contains(query, "FROM schema_migrations"):
 		return &trajStubRows{cols: []string{"has_collections"}, data: [][]driver.Value{{false}}}, nil
+	case strings.Contains(query, "FROM main.sqlite_schema WHERE type='index'"):
+		// catalog.New's client-sort check: with no legacy migration row it
+		// counts the online sort indexes. A fresh stub database has none.
+		return &trajStubRows{cols: []string{"count"}, data: [][]driver.Value{{int64(0)}}}, nil
 	case strings.Contains(query, "FROM catalog_viewer_rules"):
 		return &trajStubRows{cols: []string{"viewer_id", "document", "revision"}}, nil
 	case strings.Contains(query, "FROM catalog_owner_includes"):

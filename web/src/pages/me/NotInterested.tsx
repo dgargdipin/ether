@@ -73,7 +73,7 @@ export function NotInterested({ load, restore }: Props) {
           </div>
         )}
         {entries && entries.length > 0 && (
-          <ul className="max-h-[60dvh] overflow-y-auto divide-y divide-border">
+          <ul className="divide-y divide-border md:max-h-[60dvh] md:overflow-y-auto">
             {entries.map((entry) => {
               const label =
                 entry.unavailable || !entry.title ? t("Unavailable title") : entry.title;

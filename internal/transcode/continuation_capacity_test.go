@@ -97,3 +97,30 @@ func TestUHDOpeningRefusesWithoutViableContinuation(t *testing.T) {
 		t.Fatalf("started %d encoders without capacity", got)
 	}
 }
+
+func TestSoftwareEncodeCapacityUsesOutputSizeAndMeasuredSpeed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		height int
+		speed  float64
+		fits   bool
+	}{
+		{"unmeasured UHD", 2160, 0, false},
+		{"realtime UHD", 2160, 1.2, true},
+		{"unmeasured 1440p", 1440, 0, false},
+		{"unmeasured HD", 1080, 0, true},
+		{"slow HD", 1080, 0.8, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := runSpec{
+				Info: core.MediaInfo{Streams: []core.StreamInfo{
+					{Type: "video", Codec: "hevc", Width: 3840, Height: 2160},
+				}},
+				Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", MaxHeight: tc.height},
+			}
+			if got := softwareEncodeFits(spec, tc.speed); got != tc.fits {
+				t.Fatalf("software encode fit = %v, want %v", got, tc.fits)
+			}
+		})
+	}
+}

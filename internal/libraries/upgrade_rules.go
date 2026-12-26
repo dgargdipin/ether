@@ -13,6 +13,13 @@ import (
 // convertPredicates upgrades each old predicate exactly once, atomically. The
 // old column is cleared and never consulted by any serving path.
 func (s *Service) convertPredicates(ctx context.Context) error {
+	// The upgrade is recorded once; a finished one opens no transaction.
+	var finished string
+	if err := s.db.QueryRowContext(ctx, `SELECT v FROM libraries_state WHERE k='visible-rules-upgrade'`).Scan(&finished); err == nil && finished == "1" {
+		return nil
+	} else if err != nil && err != sql.ErrNoRows {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -56,6 +56,7 @@ import type {
   FileCoverageResponse,
   SearchPurpose,
   SourceNZBRequest,
+  SourceNZBResponse,
   SourceSearchRequest,
   SourceSearchResponse,
   RankKeyFn,
@@ -156,7 +157,7 @@ export interface PluginRoutes<S = Record<string, unknown>> {
   openStream?: (req: OpenStreamRequest, ctx: PluginContext<S>) => MaybePromise<OpenStreamResponse>;
   fileCoverage?: (req: FileCoverageRequest, ctx: PluginContext<S>) => MaybePromise<FileCoverageResponse>;
   sourceSearch?: (req: SourceSearchRequest, ctx: PluginContext<S>) => MaybePromise<SourceSearchResponse>;
-  sourceNZB?: (req: SourceNZBRequest, ctx: PluginContext<S>) => MaybePromise<string>;
+  sourceNZB?: (req: SourceNZBRequest, ctx: PluginContext<S>) => MaybePromise<SourceNZBResponse>;
   releaseFiles?: (req: ReleaseFilesRequest, ctx: PluginContext<S>) => MaybePromise<ReleaseFilesResponse>;
   subtitles?: (req: SubtitlesRequest, ctx: PluginContext<S>) => MaybePromise<SubtitlesResponse>;
   subtitlesDownload?: (req: { id: string; lang: string; format: string }, ctx: PluginContext<S>) => MaybePromise<{ format: string; encoding: "utf8" | "base64"; data: string }>;
@@ -636,8 +637,10 @@ export function plugin<S = Record<string, unknown>>(
         );
       }
       const id = decodeURIComponent(path.slice("/ether/nzb/".length));
-      return mapResult(routes.sourceNZB({ id }, ctx), (xml) =>
-        okResponse(xml, { "Content-Type": "application/x-nzb" }),
+      return mapResult(routes.sourceNZB({ id }, ctx), (response) =>
+        typeof response === "string"
+          ? okResponse(response, { "Content-Type": "application/x-nzb" })
+          : okResponse(response, { "Content-Type": "application/json" }),
       );
     }
 

@@ -1,23 +1,8 @@
 package signal
 
 import (
-	"image"
 	"image/color"
 )
-
-// ImageAt samples the same random-access crisp generator used by live playout.
-func ImageAt(w, h int, seed, tick int64) *image.RGBA {
-	ew, eh := (w+1)&^1, (h+1)&^1
-	video := make([]byte, ew*eh*3/2)
-	StaticVideo(video, ew, eh, seed, tick)
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.SetRGBA(x, y, StaticPixel(video, ew, eh, x, y))
-		}
-	}
-	return dst
-}
 
 // StaticPixel converts one pixel of the planar YUV420 output of StaticVideo.
 func StaticPixel(video []byte, w, h, x, y int) color.RGBA {

@@ -18,18 +18,15 @@ func TestReferenceMatchesContract(t *testing.T) {
 	if !bytes.Equal(bytes.TrimSpace(got), b) {
 		t.Fatal("Plugin API reference is stale: run go generate ./internal/plugins/devreference (covers every capability, host service, event, manifest rule, descriptor and SDK type)")
 	}
-	short, full, err := MachineReference("../../..", b)
+	want, err := MachineIndex("../../..", b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string][]byte{"llms.txt": short, "llms-full.txt": full} {
-		got, err := os.ReadFile("../../../web/public/plugins/reference/" + name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("%s is stale: run go generate ./internal/plugins/devreference", name)
-		}
+	got, err = os.ReadFile("../../../web/public/plugins/reference/llms.txt")
+	if err != nil {
+		t.Fatal(err)
 	}
-
+	if !bytes.Equal(got, want) {
+		t.Fatal("llms.txt is stale: run go generate ./internal/plugins/devreference")
+	}
 }

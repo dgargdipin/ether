@@ -184,8 +184,9 @@ func (i *instance) backfillShelves(r *http.Request, v *frontend.Viewer, token st
 				pages = append(pages, resolved...)
 			}
 		}
+		round := make([]frontend.Row, len(indexes))
 		for k, n := range indexes {
-			q, cursor, shelf := reqs[k], cursors[k], shelves[n]
+			q, cursor := reqs[k], cursors[k]
 			var row frontend.Row
 			if pages != nil {
 				noteBootstrapDeadline(r, pages[k].ExpiresAt)
@@ -202,12 +203,27 @@ func (i *instance) backfillShelves(r *http.Request, v *frontend.Viewer, token st
 			if view != nil {
 				markLandscapeRows([]frontend.Row{row}, *view)
 			}
-			page, err := i.rowWire(r, v, token, row, cursor.Offset, cursor.Exclude, true)
+			round[k] = row
+		}
+		render, err := i.prepareRowCards(r, v, token, round)
+		if retryBootstrap(err) || r.Context().Err() != nil {
+			errs[indexes[0]] = errors.Join(err, r.Context().Err())
+			return errs
+		}
+		for k, n := range indexes {
+			if errs[n] != nil {
+				continue
+			}
+			row, cursor, shelf := round[k], cursors[k], shelves[n]
+			page, err := i.rowWire(render, v, token, row, cursor.Offset, cursor.Exclude, true)
 			if err != nil {
 				errs[n] = err
 				continue
 			}
 			appendRowPage(shelf, page)
+			if len(row.Entries) > 0 {
+				noteBootstrapRow(r, reqs[k])
+			}
 			done[n] = len(row.Entries) == 0
 		}
 	}

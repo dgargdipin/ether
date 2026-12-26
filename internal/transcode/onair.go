@@ -32,13 +32,14 @@ func (m *Manager) onAirOptionsFor(st *hardwareState, enc string, w, h int) ([]st
 }
 
 // ReserveOnAirEncoder holds the same device budget as playback while a
-// background master render owns FFmpeg. A nil release requests software.
-func (m *Manager) ReserveOnAirEncoder(ctx context.Context, w, h int, input, video []string) (func(error), error) {
+// background master render owns FFmpeg. A nil release requests software. brief
+// says that the render is over in a moment, so that a 4K channel waits for it.
+func (m *Manager) ReserveOnAirEncoder(ctx context.Context, w, h int, input, video []string, brief bool) (func(error), error) {
 	r, ok := m.runner.(hardwareRunner)
 	if !ok {
 		return nil, nil
 	}
-	cmd := Command{Args: append(append([]string(nil), input...), video...), hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: m.hardware().hw.Device}
+	cmd := Command{Args: append(append([]string(nil), input...), video...), hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: m.hardware().hw.Device, hardwareBrief: brief}
 	res, err := r.gate.acquire(ctx, cmd, m.log)
 	if errors.Is(err, errHardwareCapacity) && m.hasHardwareFallbackCPU() {
 		m.log.Info("Rendering the channel clip on the CPU while the graphics processor is busy")

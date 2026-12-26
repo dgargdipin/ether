@@ -7,18 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The Collection Studio API, used by internal/admin.
-
-// listIndexWait bounds how long a collection listing waits for the
-// catalogue index's first build.
-const listIndexWait = 2 * time.Second
 
 // ListSpecs returns every collection, owner-made first, then built-ins.
 func (s *Service) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) {
@@ -31,25 +29,19 @@ func (s *Service) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) 
 	if err != nil {
 		return nil, err
 	}
-	var snap *snapshot
-	for _, r := range rows {
-		if _, ok := localFacetSpec(r.spec); ok {
-			// A listing waits briefly for the catalogue index's first
-			// build, which reads the whole catalogue; past that the stored
-			// counts stand.
-			snap = s.idx.readyWithin(ctx, listIndexWait)
-			break
-		}
-	}
 	for _, r := range rows {
 		v, visible := s.etherStudioView(r, plugins)
 		if !visible {
 			continue
 		}
-		if key, ok := localFacetSpec(r.spec); ok && snap != nil {
-			v.ItemCount = len(snap.facetKeys(key))
-			if v.Limit > 0 {
-				v.ItemCount = min(v.ItemCount, v.Limit)
+		if key, ok := localFacetSpec(r.spec); ok {
+			// One count over the facet's titles; on an error the stored
+			// count stands.
+			if n, err := s.facetCount(ctx, key); err == nil {
+				v.ItemCount = n
+				if v.Limit > 0 {
+					v.ItemCount = min(v.ItemCount, v.Limit)
+				}
 			}
 		}
 		out = append(out, v)
@@ -57,8 +49,8 @@ func (s *Service) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) 
 	return out, nil
 }
 
-// ListSpecsLight returns every collection's stored descriptor without waiting
-// on the catalogue index or recomputing facet item counts (used by Home
+// ListSpecsLight returns every collection's stored descriptor without
+// counting facet items (used by Home
 // Designer's AvailableRows, which only reads id, name, mediaType).
 func (s *Service) ListSpecsLight(ctx context.Context) ([]core.CollectionSpec, error) {
 	rows, err := s.loadRows(ctx)
@@ -76,6 +68,49 @@ func (s *Service) ListSpecsLight(ctx context.Context) ([]core.CollectionSpec, er
 		}
 	}
 	return out, nil
+}
+
+// AddonImportCounts counts only collections managed by the requested imports.
+// The browse group is written with the spec and has a matching storage index.
+func (s *Service) AddonImportCounts(ctx context.Context, addonIDs []string) (managed, removed map[string]int, err error) {
+	managed, removed = map[string]int{}, map[string]int{}
+	if len(addonIDs) == 0 {
+		return managed, removed, nil
+	}
+	groups := make([]string, len(addonIDs))
+	for i, id := range addonIDs {
+		groups[i] = "addon:" + id
+	}
+	raw, err := json.Marshal(groups)
+	if err != nil {
+		return nil, nil, err
+	}
+	wanted := `SELECT value FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		wanted = `SELECT value FROM json_array_elements_text(CAST(? AS JSON))`
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT spec_json FROM collections_specs
+		WHERE browse_group<>'' AND browse_group IN (`+wanted+`)`, string(raw))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, nil, err
+		}
+		var spec core.CollectionSpec
+		if err := json.Unmarshal(raw, &spec); err != nil || spec.AddonSync == nil {
+			continue
+		}
+		id := spec.AddonSync.AddonID
+		managed[id]++
+		if spec.AddonSync.Removed {
+			removed[id]++
+		}
+	}
+	return managed, removed, rows.Err()
 }
 
 // GetSpec returns one collection by id (number or built-in slug).
@@ -392,7 +427,7 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 	if _, dynamic := etherSource(row.spec); dynamic {
 		sp := row.view()
 		if s.resolveEtherRowRuleNames(ctx, &sp) {
-			if err := s.writeSpecUpdateOn(ctx, s.db, row.id, sp, true, nil, false, row); err != nil {
+			if err := s.writeSpecUpdate(ctx, row.id, sp, true, nil, false, row); err != nil {
 				return nil, err
 			}
 			s.forgetRowMemo(ctx)
@@ -401,7 +436,6 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 		return s.GetSpec(ctx, row.publicID())
 	}
 	s.invalidate(row.id)
-	s.invalidateBuildIndex()
 	ctx = context.WithValue(ctx, freshListContextKey{}, true)
 	if _, err := s.build(ctx, row); err != nil {
 		return nil, err
@@ -458,9 +492,8 @@ func (s *Service) SavedBuild(ctx context.Context, id string) ([]core.Title, time
 	return items, unixStamp(builtAt), err
 }
 
-// Preview evaluates an unsaved spec and returns the first n titles. Titles
-// come from the in-memory catalogue index, so a preview over the whole
-// catalogue never waits on the database.
+// Preview evaluates an unsaved spec and returns the first n titles. It
+// reads only the catalogue titles the spec's rules could match.
 func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*core.CollectionPreview, error) {
 	return s.preview(ctx, sp, n, false)
 }
@@ -485,6 +518,9 @@ func (s *Service) preview(ctx context.Context, sp core.CollectionSpec, n int, co
 	}
 	if err := s.validate(&named); err != nil {
 		return nil, err
+	}
+	if IsSearchPreview(ctx) && describesNothing(named) {
+		return &core.CollectionPreview{Items: []core.Title{}, Warnings: []string{}}, nil
 	}
 	if _, dynamic := etherSource(named); dynamic {
 		var viewer *core.User
@@ -575,14 +611,30 @@ func (s *Service) preview(ctx context.Context, sp core.CollectionSpec, n int, co
 	for _, rules := range [][]core.CollectionRule{sp.Rules, sp.Exclude} {
 		for _, rule := range rules {
 			if rule.Field == "popularity" {
-				if snap := s.idx.current(); snap != nil {
-					preview.PopularityRange = snap.popularityRange
-				}
+				preview.PopularityRange = s.popularityRange(ctx)
 				return preview, nil
 			}
 		}
 	}
 	return preview, nil
+}
+
+// popularitySample is how many scores the catalogue's popularity range is
+// read from.
+const popularitySample = 256
+
+// popularityRange is the middle 80% of the catalogue's positive popularity
+// scores, a hint for writing popularity rules. It is estimated from a fixed
+// sample spread across the catalogue (catalog.Mirror.PopularitySample), so
+// it reads the same number of rows whatever the catalogue's size.
+func (s *Service) popularityRange(ctx context.Context) *core.CollectionPopularityRange {
+	sample, err := s.mirror.PopularitySample(ctx, popularitySample)
+	if err != nil || len(sample) == 0 {
+		return nil
+	}
+	slices.Sort(sample)
+	n := len(sample)
+	return &core.CollectionPopularityRange{Low: sample[(n-1)/10], High: sample[(n-1)*9/10]}
 }
 
 // Templates returns the curated starting points.
@@ -592,7 +644,7 @@ func (s *Service) Templates() []core.CollectionTemplate { return Templates() }
 // Artwork
 
 // ErrNoArtwork means no poster could be produced (no renderer, no members).
-var ErrNoArtwork = errors.New("no artwork for this collection")
+var ErrNoArtwork = fmt.Errorf("no artwork for this collection: %w", core.ErrNotFound)
 
 // Artwork renders (or fetches, for tmdb/custom modes) a collection's
 // poster at width w. It returns the image, its content type and when it
@@ -601,6 +653,9 @@ func (s *Service) Artwork(ctx context.Context, id string, w int) ([]byte, string
 	row, err := s.rowByID(ctx, id)
 	if err != nil {
 		return nil, "", time.Time{}, err
+	}
+	if autoNetworkPoster(row.spec) {
+		return s.artworkFor(ctx, row, nil, w)
 	}
 	if src, dynamic := etherSource(row.spec); dynamic && row.spec.Artwork.Mode != "custom" {
 		return s.etherRowArtwork(ctx, row, src, w)
@@ -616,7 +671,36 @@ func (s *Service) Artwork(ctx context.Context, id string, w int) ([]byte, string
 // (the thumb/poster elements). ok is false for anything else, so the
 // caller falls back to TMDB artwork.
 func (s *Service) CollectionArtwork(ctx context.Context, user *core.User, key core.RatingKey, element string, w int) ([]byte, string, bool, error) {
-	if key.Kind() != core.KindSmart || s.art == nil {
+	if key.Kind() != core.KindSmart {
+		return nil, "", false, nil
+	}
+	if key.IsHomeNetwork() {
+		switch element {
+		case "thumb", "poster", "composite", "network-fallback-poster":
+		default:
+			return nil, "", false, nil
+		}
+		card, err := s.Get(ctx, user, key)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if card.LogoIsWordmark && element != "network-fallback-poster" && s.images != nil {
+			data, ct, err := s.images.GetRaster(ctx, card.LogoPath, w)
+			if err == nil {
+				return data, ct, true, nil
+			}
+		}
+		fallback := card.PosterPath
+		if card.LogoIsWordmark {
+			fallback = card.NetworkFallbackLogo
+		}
+		if s.art == nil {
+			return nil, "", false, nil
+		}
+		data, ct, err := s.networkPoster(ctx, card.Title, fallback, "", w)
+		return data, ct, err == nil, err
+	}
+	if s.art == nil {
 		return nil, "", false, nil
 	}
 	base, section := s.collectionSection(ctx, key)
@@ -632,6 +716,19 @@ func (s *Service) CollectionArtwork(ctx context.Context, user *core.User, key co
 		}
 	default:
 		return nil, "", false, nil
+	}
+	if (element == "thumb" || element == "poster" || element == "composite") && s.images != nil &&
+		(row.spec.Artwork.Mode == "" || row.spec.Artwork.Mode == "auto") {
+		art := s.networkCollectionArtwork(ctx, row.spec)
+		if art.LogoIsWordmark {
+			if data, ct, err := s.images.GetRaster(ctx, art.LogoPath, w); err == nil {
+				return data, ct, true, nil
+			}
+		}
+	}
+	if autoNetworkPoster(row.spec) {
+		data, ct, _, err := s.artworkFor(ctx, row, nil, w)
+		return data, ct, err == nil, err
 	}
 	keys, err := s.serve(ctx, row, user, true)
 	if err != nil {
@@ -667,6 +764,10 @@ func (s *Service) artworkFor(ctx context.Context, row *specRow, keys []core.Rati
 	w = posterWidth(w)
 	stamp := row.stamp()
 	art := row.spec.Artwork
+	if autoNetworkPoster(row.spec) {
+		data, ct, err := s.networkPoster(ctx, row.spec.Name, networkLogos[strings.ToLower(row.spec.Name)], art.Accent, w)
+		return data, ct, stamp, err
+	}
 	if s.images != nil {
 		switch art.Mode {
 		case "custom":
@@ -691,13 +792,11 @@ func (s *Service) artworkFor(ctx context.Context, row *specRow, keys []core.Rati
 		}
 	}
 	if (art.Mode == "" || art.Mode == "auto") && len(keys) == 1 {
-		if s.images != nil {
-			if snap := s.idx.current(); snap != nil {
-				if entry := snap.entries[keys[0]]; entry != nil {
-					title := entry.card()
-					if data, ct, err := s.images.GetPoster(ctx, &title, entry.poster, w); err == nil {
-						return data, ct, stamp, nil
-					}
+		if s.images != nil && !keys[0].IsPluginKey() {
+			if titles, err := s.mirror.ArtSummary(ctx, keys[:1]); err == nil && len(titles) == 1 && titles[0].PosterPath != "" {
+				title := titles[0]
+				if data, ct, err := s.images.GetPoster(ctx, &title, title.PosterPath, w); err == nil {
+					return data, ct, stamp, nil
 				}
 			}
 		}
@@ -715,14 +814,26 @@ func (s *Service) artworkFor(ctx context.Context, row *specRow, keys []core.Rati
 	if req.Mode == "tmdb" || req.Mode == "custom" {
 		req.Mode = "auto"
 	}
-	snap := s.idx.current()
-	for _, k := range keys {
-		var poster, backdrop string
-		if snap != nil {
-			if e := snap.entries[k]; e != nil {
-				poster = e.poster
-				backdrop = e.backdrop
+	// Members are read a chunk at a time until the poster has its six
+	// posters and three backdrops, and no further than artworkMemberReads.
+	var memberArt map[core.RatingKey]core.Title
+	for i, k := range keys {
+		if i == artworkMemberReads {
+			break
+		}
+		if i%artworkMemberChunk == 0 {
+			chunk := keys[i:min(i+artworkMemberChunk, len(keys))]
+			catKeys, _ := splitPluginKeys(chunk)
+			memberArt = map[core.RatingKey]core.Title{}
+			if titles, err := s.mirror.ArtSummary(ctx, catKeys); err == nil {
+				for _, t := range titles {
+					memberArt[t.Key] = t
+				}
 			}
+		}
+		var poster, backdrop string
+		if t, ok := memberArt[k]; ok {
+			poster, backdrop = t.PosterPath, t.BackdropPath
 		}
 		if k.IsPluginKey() && !artwork.ValidPath(poster) && s.pluginMemberPoster != nil {
 			poster = s.pluginMemberPoster(ctx, k)
@@ -744,6 +855,13 @@ func (s *Service) artworkFor(ctx context.Context, row *specRow, keys []core.Rati
 	}
 	return data, ct, stamp, nil
 }
+
+// artworkMemberChunk is how many members one artwork read looks up, and
+// artworkMemberReads how many a generated poster looks through at most.
+const (
+	artworkMemberChunk = 24
+	artworkMemberReads = 10 * artworkMemberChunk
+)
 
 // subtitleFor is the small caps line on a generated collection poster.
 // It names the kind, never a count: the poster is shared by every viewer,
@@ -774,4 +892,19 @@ func (s *Service) tmdbCollectionPoster(ctx context.Context, sp core.CollectionSp
 		}
 	}
 	return ""
+}
+
+func autoNetworkPoster(spec core.CollectionSpec) bool {
+	return strings.HasPrefix(spec.TemplateID, "network-") && (spec.Artwork.Mode == "" || spec.Artwork.Mode == "auto")
+}
+
+func (s *Service) networkPoster(ctx context.Context, name, logo, accent string, width int) ([]byte, string, error) {
+	if s.art == nil {
+		return nil, "", ErrNoArtwork
+	}
+	req := artwork.PosterRequest{Title: name, Mode: "auto", Accent: accent, Width: posterWidth(width)}
+	if logo != "" {
+		req.Posters = []string{logo}
+	}
+	return s.art.Poster(ctx, req)
 }

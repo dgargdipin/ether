@@ -2,6 +2,9 @@ package tmdb
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -53,8 +56,8 @@ func TestRespCacheEnforcesByteBudget(t *testing.T) {
 func TestRespCacheSweepsLongExpiredEntries(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	c := newRespCache(100, 1<<20)
-	c.put("ancient", cacheEntry{expires: now.Add(-staleRetention - time.Hour)}, now)
-	c.put("stale", cacheEntry{etag: `"x"`, expires: now.Add(-time.Hour)}, now)
+	c.put("ancient", cacheEntry{expires: now.Add(-memoryStale - time.Minute)}, now)
+	c.put("stale", cacheEntry{etag: `"x"`, expires: now.Add(-memoryStale / 2)}, now)
 	// Within the sweep interval nothing is swept.
 	c.put("fresh", cacheEntry{expires: now.Add(time.Hour)}, now.Add(time.Minute))
 	if c.len() != 3 {
@@ -62,9 +65,57 @@ func TestRespCacheSweepsLongExpiredEntries(t *testing.T) {
 	}
 	c.put("fresh2", cacheEntry{expires: now.Add(time.Hour)}, now.Add(sweepInterval+time.Minute))
 	if _, ok := c.get("ancient"); ok {
-		t.Fatal("entry expired beyond stale retention survived the sweep")
+		t.Fatal("entry expired beyond memoryStale survived the sweep")
 	}
 	if _, ok := c.get("stale"); !ok {
 		t.Fatal("recently expired entry must be kept for ETag revalidation")
+	}
+}
+
+// A response nothing asked for in over an hour leaves memory. The copy on
+// disk still answers for it: the next request is a revalidation, as before.
+func TestOldResponsesLeaveMemoryNotDisk(t *testing.T) {
+	var full, revalidated atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			revalidated.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		full.Add(1)
+		w.Header().Set("ETag", `"v1"`)
+		fmt.Fprint(w, `{"genres":[{"id":28,"name":"Action"}]}`)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	read := func(c *Client) {
+		t.Helper()
+		var out struct{ Genres []struct{ Name string } }
+		if err := c.getJSON(t.Context(), "/genre/movie/list", nil, &out); err != nil || len(out.Genres) != 1 {
+			t.Fatalf("%+v, %v", out, err)
+		}
+	}
+	recent := testClient(t, srv, "k", WithCacheDir(t.TempDir()), WithCacheTTL(-memoryStale/2))
+	read(recent)
+	recent.DropStale()
+	if recent.cache.len() != 1 {
+		t.Fatal("a response went before its hour was over")
+	}
+	c := testClient(t, srv, "k", WithCacheDir(dir), WithCacheTTL(-memoryStale-time.Minute))
+	read(c)
+	c.disk.queueMu.Lock()
+	written := c.disk.idle
+	c.disk.queueMu.Unlock()
+	if written != nil {
+		<-written
+	}
+	c.DropStale()
+	if n := c.cache.len(); n != 0 {
+		t.Fatalf("%d responses older than an hour are still in memory", n)
+	}
+	full.Store(0)
+	read(c)
+	if full.Load() != 0 || revalidated.Load() != 1 {
+		t.Fatalf("the next request fetched the body %d times and revalidated %d times, want the copy on disk", full.Load(), revalidated.Load())
 	}
 }

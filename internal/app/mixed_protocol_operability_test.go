@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/coder/websocket"
 )
@@ -449,7 +451,10 @@ func TestMixedProtocolOperability(t *testing.T) {
 		if strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), embySecret) {
 			t.Fatal("failure log kept a client credential")
 		}
-		if strings.Count(logs.String(), `frontend=jellyfin`) != 1 || strings.Count(logs.String(), `frontend=emby`) != 1 {
+		// Refusals are summarised once per window per front end, so 40
+		// requests each never become 40 lines. The summary itself lands when
+		// the window closes; this test does not wait for it.
+		if strings.Count(logs.String(), `frontend=jellyfin`) > 1 || strings.Count(logs.String(), `frontend=emby`) > 1 {
 			t.Fatal(logs.String())
 		}
 	})
@@ -556,10 +561,65 @@ func TestMixedProtocolOperability(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("plex decision %d %s\n%s", code, body, logs.String())
 		}
+		const encoderID = "plex-direct"
+		playID, ok := a.frontends.broker.PlexSessionSource(encoderID)
+		if !ok {
+			t.Fatal("Plex decision did not bind a playback source")
+		}
+		checkDecisionTimeline := func(want int, beforeStart bool) {
+			t.Helper()
+			if err := a.stats.FlushTimeline(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var total, timings, orphaned int
+			err := a.db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN play_id = ? AND message = 'plex decision timing' THEN 1 END),
+				COUNT(CASE WHEN play_id = ? AND message = 'plex decision timing' THEN 1 END)
+				FROM stats_play_timeline WHERE play_id IN (?, ?)`, playID, encoderID, playID, encoderID).Scan(&total, &timings, &orphaned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if timings != want || orphaned != 0 {
+				t.Fatalf("Plex decision timings = %d for the source and %d for the encoder, want %d and 0", timings, orphaned, want)
+			}
+			if beforeStart && total != 0 {
+				rows, err := a.db.QueryContext(ctx, `SELECT entry_type, kind, message, COUNT(*)
+					FROM stats_play_timeline WHERE play_id IN (?, ?)
+					GROUP BY entry_type, kind, message ORDER BY entry_type, kind, message`, playID, encoderID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				var entries []string
+				for rows.Next() {
+					var entryType, kind, message string
+					var count int
+					if err := rows.Scan(&entryType, &kind, &message, &count); err != nil {
+						t.Fatal(err)
+					}
+					entries = append(entries, fmt.Sprintf("%s/%s %s ×%d", entryType, kind, message, count))
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+				t.Fatalf("Plex decision created %d timeline rows before start: %v", total, entries)
+			}
+		}
+		checkDecisionTimeline(0, true)
+		code, body = call(http.MethodGet, "/video/:/transcode/universal/decision"+plexQuery, "", plexHeader)
+		if code != http.StatusOK {
+			t.Fatalf("repeat Plex decision %d %s", code, body)
+		}
+		checkDecisionTimeline(0, true)
 		code, body = call(http.MethodGet, "/video/:/transcode/universal/start.m3u8"+plexQuery, "", plexHeader)
 		if code != http.StatusOK {
 			t.Fatalf("plex play %d %s\n%s", code, body, logs.String())
 		}
+		checkDecisionTimeline(0, false)
+		code, body = call(http.MethodGet, "/video/:/transcode/universal/session/"+encoderID+"/base/00000.ts", "", plexHeader)
+		if code != http.StatusOK || string(body) != "segment" {
+			t.Fatalf("Plex segment %d %s", code, body)
+		}
+		checkDecisionTimeline(2, false)
 		code, body = call(http.MethodPost, "/jellyfin/Items/"+guid+"/PlaybackInfo", `{"IsPlayback":true,"EnableDirectPlay":false,"EnableDirectStream":false,"EnableTranscoding":true}`, jf)
 		if code != 200 {
 			t.Fatalf("jellyfin transcode %d %s\n%s\ntraces %d search %d opens %v", code, body, logs.String(), len(a.resolver.Traces()), media.search, media.opens)
@@ -793,12 +853,15 @@ func TestMixedProtocolOperability(t *testing.T) {
 	})
 
 	t.Run("vela-restart-activity", func(t *testing.T) {
+		// Restart activity is inspected after delivery. Join the source
+		// preparation flight before opening the Vela session.
+		planCtx := sessions.WithPreparationCompletion(core.WithPlaybackDelivery(ctx))
 		for _, format := range []frontend.StreamFormat{frontend.StreamDirect, frontend.StreamHLS} {
 			device := core.Device{ID: "vela-" + string(format), Product: "Vela"}
 			access := frontend.SessionAccess{Viewer: owner, Device: device, Protocol: "vela"}
 			broker := a.frontends.broker
 			opts := core.DecideOptions{DirectPlay: format == frontend.StreamDirect}
-			plan, err := broker.Plan(core.WithPlaybackDelivery(ctx), frontend.PlanRequest{
+			plan, err := broker.Plan(planCtx, frontend.PlanRequest{
 				Viewer: owner, Device: device, Protocol: "vela", Item: title.Key,
 				Caps: core.ClientCaps{Product: device.Product}, Intent: frontend.PlayIntent{Options: opts},
 			})
@@ -831,7 +894,7 @@ func TestMixedProtocolOperability(t *testing.T) {
 				t.Fatalf("%s missing from restart activity (count %d): %+v", format, status.Active, rows)
 			}
 			activity := ownerPlayback{Playback: a.playback, app: a}
-			if row, ok := activity.Session(id); !ok || !core.SessionActiveStream(row) {
+			if row, ok := activity.Session(context.Background(), id); !ok || !core.SessionActiveStream(row) {
 				t.Fatalf("%s missing from owner Activity: %+v", format, row)
 			}
 		}
@@ -877,14 +940,14 @@ func TestMixedProtocolOperability(t *testing.T) {
 					t.Fatalf("invalid range returned %d", w.Code)
 				}
 				view := ownerPlayback{Playback: a.playback, app: a}
-				reservation, ok := view.Session(playID)
+				reservation, ok := view.Session(context.Background(), playID)
 				if !ok || core.SessionActiveStream(reservation) || reservation.BytesServed != 0 {
 					t.Fatalf("probe should leave an inactive reservation: %+v", reservation)
 				}
 				if w := serve(http.MethodGet, ""); w.Code != http.StatusOK || w.Body.Len() != operabilityOutputBytes {
 					t.Fatalf("media returned %d with %d bytes", w.Code, w.Body.Len())
 				}
-				play, ok := view.Session(playID)
+				play, ok := view.Session(context.Background(), playID)
 				if !ok || !core.SessionActiveStream(play) || play.Username != owner.Username || play.TitleName == "" || play.Client.Product != device.Product ||
 					play.Client.Protocol != protocol || play.BytesServed != operabilityOutputBytes || play.ViewOffset != nil {
 					t.Fatalf("Activity session = %+v", play)

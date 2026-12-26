@@ -138,6 +138,7 @@ func BaseSessionContext(ps *core.PlaySession, title *core.Title, user *core.User
 		ctx.Client.Product = ps.Client.Product
 		ctx.Client.Version = ps.Client.Version
 		ctx.Client.Protocol = string(ps.Client.Protocol)
+		ctx.Client.AttemptID = ps.Client.ClientAttemptID
 
 		ctx.Network.RemoteIP = ps.Client.ClientIP
 		if ps.Client.Remote {
@@ -353,6 +354,10 @@ func (m *Manager) emitSessionStopped(s *session, snap *core.PlaySession) {
 }
 
 func (m *Manager) emitSessionFailed(s *session, snap *core.PlaySession, stage string, err error) {
+	m.emitSessionFailedContext(context.Background(), s, snap, stage, err)
+}
+
+func (m *Manager) emitSessionFailedContext(request context.Context, s *session, snap *core.PlaySession, stage string, err error) {
 	if m == nil || m.deps.Events == nil || s == nil || !events.ReportablePlaybackFailure(context.Background(), s.caps, err) {
 		return
 	}
@@ -376,7 +381,7 @@ func (m *Manager) emitSessionFailed(s *session, snap *core.PlaySession, stage st
 		PlaybackSessionContext: ctx,
 	}
 	failure.SetPlaybackFailureReason(err, s.title)
-	m.publishDomainEvent(events.EventPlaybackSessionFailed, failure, playbackCorrelation(s, snap))
+	m.publishDomainEvent(events.EventPlaybackSessionFailed, failure, playbackCorrelation(s, snap), events.WithPlaybackQueryStats(request))
 }
 
 func (m *Manager) emitSourceFailover(s *session, from, to *generation, down bool, reason string) {
@@ -674,7 +679,7 @@ func (s *session) isBackgroundOnly() bool {
 		return false
 	}
 	s.mu.Lock()
-	bg := s.analysisSource || s.backgroundHold != nil
+	bg := s.analysisSource || s.backgroundHold != nil || core.IsChannelInput(s.caps.ClientID)
 	s.mu.Unlock()
 	return bg
 }

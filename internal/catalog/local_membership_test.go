@@ -94,6 +94,42 @@ func TestLocalLibraryBrowseIgnoresStreamedAdmission(t *testing.T) {
 			t.Fatalf("local browse (%s): page=%+v err=%v", sort, page, err)
 		}
 	}
+	t.Run("bounded union", func(t *testing.T) {
+		request := core.WithBoundedItemTotals(ctx)
+		filters := []core.Filter{{Type: core.TypeMovie}, f}
+		q := core.BrowseQuery{Sort: core.SortKey, Limit: 2}
+		page, err := c.BrowseTitleUnion(request, q, filters)
+		if err != nil || !page.TotalExact || page.Total != 3 || len(page.Items) != 2 ||
+			page.Items[0].Key != unknown || page.Items[1].Key != future {
+			t.Fatalf("first union page: page=%+v err=%v", page, err)
+		}
+		q.Offset = 2
+		page, err = c.BrowseTitleUnion(request, q, filters)
+		if err != nil || !page.TotalExact || page.Total != 3 || len(page.Items) != 1 || page.Items[0].Key != cinema {
+			t.Fatalf("second union page: page=%+v err=%v", page, err)
+		}
+	})
+	t.Run("membership SQL", func(t *testing.T) {
+		const members = " FROM libraries_catalogue_members lcm WHERE lcm.source_id IN (?)"
+		listing := "t.key IN (SELECT lcm.key" + members + ")"
+		filmography := listing
+		if store.DialectOf(db) == store.Postgres {
+			listing = "t.key = ANY(ARRAY(SELECT lcm.key" + members + " ORDER BY lcm.key))"
+			filmography = "EXISTS (SELECT 1" + members + " AND lcm.key=t.key LIMIT 1 OFFSET 0)"
+		}
+		for _, tc := range []struct {
+			filter core.Filter
+			want   string
+		}{
+			{f, listing},
+			{core.Filter{Type: f.Type, CatalogueSources: f.CatalogueSources, Person: 1}, filmography},
+		} {
+			where, _, err := c.browseWhere(ctx, tc.filter)
+			if err != nil || !strings.Contains(where, tc.want) {
+				t.Fatalf("person=%d: membership SQL missing %q in %q, err=%v", tc.filter.Person, tc.want, where, err)
+			}
+		}
+	})
 	year := f
 	year.YearFrom, year.YearTo, year.LocalOnly = 1913, 1913, true
 	page, err := c.Browse(ctx, core.BrowseQuery{Filter: year, Sort: core.SortTitle, Limit: 10, NoTotal: true})
@@ -278,7 +314,7 @@ func TestLocalFoldersCatalogueMembership(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, matchFn := c.bindLibraryMembership(libID, "is")
-	if !matchFn(movieTitle) {
+	if !matchFn(ctx, movieTitle) {
 		t.Fatalf("expected bindLibraryMembership matchFn true for matched local movie")
 	}
 

@@ -59,6 +59,8 @@ func webSigninPage(w http.ResponseWriter, r *http.Request) {
 (async()=>{
  const args=new URLSearchParams(location.hash.slice(1));
  const code=args.get('code');
+ // A console title link names the item to open: only a 32-hex item id is accepted.
+ const item=/^[0-9a-f]{32}$/i.test(args.get('item')||'')?args.get('item'):'';
  history.replaceState(null,'',location.pathname);
  try { const back=new URL(args.get('console')); if(['http:','https:'].includes(back.protocol)&&!back.username&&!back.password) document.getElementById('back').href=back.href; }catch{}
  try{
@@ -80,7 +82,7 @@ func webSigninPage(w http.ResponseWriter, r *http.Request) {
  if(replaceBrowser)localStorage.setItem('_deviceId2',browser);
  localStorage.setItem('jellyfin_credentials',JSON.stringify(credentials));
  localStorage.setItem('enableAutoLogin','true');
- location.replace(base+'/web/#/home.html');
+ location.replace(base+(item?'/web/#/details?id='+item+'&serverId='+encodeURIComponent(entry.Id||''):'/web/#/home.html'));
  }catch{document.getElementById('status').textContent='This sign-in expired or could not finish. Go back to Ether and choose Watch again.';}
 })();</script>`, nonce)
 }

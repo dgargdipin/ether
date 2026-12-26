@@ -2,7 +2,8 @@ import { useSearchParams } from "react-router-dom";
 import { WhoGetsWhat } from "./WhoGetsWhat";
 import { localized, t } from "../../i18n";
 import { ConfigSection } from "../../components/ConfigSection";
-import { DomainPage, SubtabNav, useRouteTab } from "../../components/layout";
+import { DomainPage, useRouteTab } from "../../components/layout";
+import { PageSections } from "../../components/PageHeader";
 import { RELEASE_SEARCH } from "../settings/schema";
 import { StartSpeed } from "../playback/StartSpeed";
 import { BlocklistSettings, BlocklistTab } from "./Blocklist";
@@ -48,7 +49,7 @@ export default function Releases() {
         </>
       ) : null}
       {tab === "blocklist" || tab === "pinned" ? (
-        <SubtabNav
+        <PageSections
           ariaLabel={tab === "blocklist" ? t("Blocklist") : t("Pinned")}
           active={settings ? "settings" : "list"}
           onSelect={(key) => {

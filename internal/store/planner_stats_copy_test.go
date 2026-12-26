@@ -3,10 +3,37 @@ package store
 import (
 	"context"
 	"database/sql"
-
+	"errors"
 	"reflect"
 	"testing"
 )
+
+func TestPlannerStatisticsRejectsStaleSchema(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE planner_schema_probe(id INTEGER PRIMARY KEY, value TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	var version int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA schema_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX planner_schema_probe_value ON planner_schema_probe(value)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installStats(ctx, conn, "planner_schema_probe", statRows{}, version); !errors.Is(err, ErrPlannerStatisticsSchemaChanged) {
+		t.Fatalf("installing statistics after a schema change returned %v", err)
+	}
+}
 
 const copyStatsFixture = `
 CREATE TABLE st_wr(k INTEGER NOT NULL, p INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'cast', role TEXT NOT NULL DEFAULT '', PRIMARY KEY(k, p, kind, role)) WITHOUT ROWID;

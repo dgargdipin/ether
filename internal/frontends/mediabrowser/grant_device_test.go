@@ -211,10 +211,18 @@ func TestGrantDeviceEnablesTokenOnlyAndRejectsMismatch(t *testing.T) {
 			inst.Handler().ServeHTTP(w, r)
 			return w
 		}
+		_, emby := dialect.(Emby)
 		for _, claim := range []string{"", "stored-device"} {
 			w := call("valid", claim)
-			if w.Code != 200 || planned.Device.ID != "stored-device" || lazy.seen.Device.ID != "stored-device" || !strings.Contains(w.Body.String(), "https://ether.example/sessions/lazy/scoped/file") || strings.Contains(w.Body.String(), "valid") {
+			body := w.Body.String()
+			if w.Code != 200 || planned.Device.ID != "stored-device" || lazy.seen.Device.ID != "stored-device" || strings.Contains(body, "valid") {
 				t.Fatal(claim, w.Code, planned.Device, lazy.seen.Device)
+			}
+			if emby && !strings.Contains(body, `"DirectStreamUrl":"/sessions/lazy/scoped/file"`) {
+				t.Fatal("Emby detail is missing the relative direct stream URL", body)
+			}
+			if !emby && strings.Contains(body, `"DirectStreamUrl":`) {
+				t.Fatal("Jellyfin detail includes DirectStreamUrl", body)
 			}
 		}
 		if w := call("valid", "other-device"); w.Code != 401 {

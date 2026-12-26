@@ -184,7 +184,7 @@ function AgendaItem({
 }) {
   return (
     <button type="button" className="catalog-agenda-item" onClick={() => onOpen(e)}>
-      <Artwork src={e.still} alt="" className="aspect-video w-24 shrink-0 rounded" />
+      <Artwork src={e.still} alt="" className="aspect-video w-20 shrink-0 rounded sm:w-24" />
       <span className="min-w-0 flex-1">
         <span className="catalog-agenda-code">{shortCode(e)}</span>
         <span className="catalog-agenda-title">{e.title}</span>

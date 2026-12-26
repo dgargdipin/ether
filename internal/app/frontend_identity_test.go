@@ -479,8 +479,17 @@ func TestXtreamAppPasswordRateLimitAndRevocation(t *testing.T) {
 	}
 	grants, _ := identity.NewGrants(a.db, a.users, time.Hour, nil, sealer)
 	resolver, _ := identity.NewResolver(map[string]identity.Authenticator{"plex": a.users}, grants)
-	limiter, _ := identity.NewLoginLimiter(a.db, time.Minute, 3, 3, nil)
-	surface := surfaceIdentity{surface: "xtream", resolver: resolver, grants: grants, login: limiter}
+	now := time.Now()
+	clock := func() time.Time { return now }
+	limiter, err := identity.NewAppLoginLimiter(a.db, time.Minute, 3, 3, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interactive, err := identity.NewLoginLimiter(a.db, time.Minute, 3, 3, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	surface := surfaceIdentity{surface: "xtream", resolver: resolver, grants: grants, login: interactive, appLogin: limiter}
 	password, err := grants.Issue(ctx, owner.ID, nil, "xtream", core.Device{ID: "xtream-test"})
 	if err != nil {
 		t.Fatal(err)
@@ -547,12 +556,23 @@ func TestXtreamAppPasswordRateLimitAndRevocation(t *testing.T) {
 	if _, err := surface.AuthenticateAppPassword(ctx, shortUser, "zzzz-zzzz-zz"); !errors.Is(err, frontend.ErrRateLimited) {
 		t.Fatal("brute force not limited", err)
 	}
-	// Failed attempts cannot interrupt valid API/Range requests for either form.
-	if _, err := surface.AuthenticateAppPassword(ctx, username, password); err != nil {
-		t.Fatal("old login stopped working", err)
+	// Once locked, both credential entry points use the same app budget.
+	if _, err := surface.AuthenticateAppPassword(ctx, username, password); !errors.Is(err, frontend.ErrRateLimited) {
+		t.Fatal("legacy credentials did not honor the app limit", err)
 	}
+	if _, err := surface.AuthenticateAppPassword(ctx, shortUser, shortPass); !errors.Is(err, frontend.ErrRateLimited) {
+		t.Fatal("short credentials did not honor the app limit", err)
+	}
+	if _, err := surface.AuthenticateAppToken(ctx, shortUser, "", ""); !errors.Is(err, frontend.ErrRateLimited) {
+		t.Fatal("token sign-in did not honor the app limit", err)
+	}
+	ip, _ := frontend.ClientIP(ctx)
+	if exceeded, err := interactive.IPExceeded(ctx, ip); err != nil || exceeded {
+		t.Fatalf("interactive sign-in budget changed: exceeded=%v err=%v", exceeded, err)
+	}
+	now = now.Add(time.Minute)
 	if _, err := surface.AuthenticateAppPassword(ctx, shortUser, shortPass); err != nil {
-		t.Fatal("valid short login locked out", err)
+		t.Fatal("short credentials stayed locked after expiry", err)
 	}
 	if err := surface.Revoke(ctx, credential); err != nil {
 		t.Fatal(err)

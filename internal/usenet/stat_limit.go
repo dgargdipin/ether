@@ -6,11 +6,11 @@ import (
 )
 
 const (
-	statStallWindow        = 5 * time.Minute
-	statStallsToFirstStep  = 2
-	statStallsToSequential = 3
-	statRecoveryCooldown   = 10 * time.Minute
-	prefetchStatFanout     = 4
+	statStallWindow         = 5 * time.Minute
+	statStallsToFirstStep   = 2
+	statStallsToSequential  = 3
+	statCleanBatchesToProbe = 4
+	prefetchStatFanout      = 4
 )
 
 // statLimiter owns the learned limit and allows one recovery probe at a time.
@@ -21,7 +21,7 @@ type statLimiter struct {
 	learned    int
 	generation uint64
 	stalls     []time.Time
-	changedAt  time.Time
+	clean      int
 	probing    bool
 }
 
@@ -57,7 +57,7 @@ func (l *statLimiter) begin(ids int) statBatch {
 	current := l.limitLocked()
 	batch := statBatch{limit: current, generation: l.generation}
 	if ids < 2 || current == defaultStatPipelineLimit || l.probing ||
-		l.changedAt.IsZero() || l.clock().Sub(l.changedAt) < statRecoveryCooldown {
+		l.clean < statCleanBatchesToProbe {
 		return batch
 	}
 	l.probing = true
@@ -80,7 +80,13 @@ func (l *statLimiter) finish(batch statBatch, clean, stalled bool) (before, afte
 	if batch.probe {
 		l.probing = false
 	}
-	if batch.generation != l.generation || (!batch.probe && !stalled) {
+	if batch.generation != l.generation {
+		return current, current
+	}
+	if !batch.probe && !stalled {
+		if clean && current < defaultStatPipelineLimit {
+			l.clean = min(l.clean+1, statCleanBatchesToProbe)
+		}
 		return current, current
 	}
 
@@ -91,9 +97,10 @@ func (l *statLimiter) finish(batch statBatch, clean, stalled bool) (before, afte
 			next = batch.limit
 		} else if stalled {
 			// The old limit remains in force, including throughout the probe.
-			l.changedAt = now
+			l.clean = 0
 		}
 	} else {
+		l.clean = 0
 		recent := l.stalls[:0]
 		for _, at := range l.stalls {
 			if now.Sub(at) < statStallWindow {
@@ -111,7 +118,7 @@ func (l *statLimiter) finish(batch statBatch, clean, stalled bool) (before, afte
 	if next != current {
 		l.learned = next
 		l.generation++
-		l.changedAt = now
+		l.clean = 0
 		l.stalls = l.stalls[:0]
 	}
 	return current, next

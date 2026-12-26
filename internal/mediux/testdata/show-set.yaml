@@ -1,0 +1,14 @@
+# One Piece (1999) Full Set w/ Title Cards (TMDb Season Order & Naming) [Wiki Arc Ordering] Set
+metadata:
+  show-37854-set-31718:
+    run_definition: "show"
+    match:
+      mapping_id: 81797
+    url_poster: "https://img.mediux.io/assets/jpg/b1fbe7b1-e8b5-4bc9-878a-499eee845a3e.jpg"
+    url_background: "https://img.mediux.io/assets/jpg/799e49a1-d717-48e5-9db5-ec6b608a7cf5.jpg"
+    seasons:
+      0:
+        url_poster: "https://img.mediux.io/assets/jpg/7e4b7e60-25a7-4953-a5fc-6dcd12137fdc.jpg"
+        episodes:
+          1:
+            url_poster: "https://img.mediux.io/assets/jpg/0b397cb8-8b89-4892-a8d8-13faf4d18957.jpg"

@@ -42,6 +42,11 @@ ON CONFLICT(episode_key) WHERE sealed=0 DO UPDATE SET followers=favorite_episode
 
 func (d *FavoriteEpisodeDetector) drainEpisodeEvents(ctx context.Context) error {
 	db := d.Preferences.DB
+	// An empty outbox, the idle case, takes no writer turn.
+	if found, err := store.HasWork(ctx, db, `SELECT 1 FROM favorite_episode_outbox`); err != nil || !found {
+		return err
+	}
+	ctx = store.MaintenanceWrite(ctx)
 	// Freeze the published payload under its stable ID. Contributions from
 	// a later scan can only be added to a new, open row.
 	tx, err := db.BeginTx(ctx, nil)

@@ -8,8 +8,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
-func (s *Service) stereoRelease(r core.Release) bool {
-	info, _ := s.probedMediaFor(r)
+func (s *Service) stereoRelease(ctx context.Context, r core.Release) bool {
+	info, _ := s.probedMediaIn(ctx, r)
 	return releaseparse.IsStereo(releaseparse.StereoLayout(r, "", info))
 }
 
@@ -34,7 +34,7 @@ func (s *Service) appendStereoVersions(ctx context.Context, req core.ResolveRequ
 		if slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return v.Release.ID == r.ID && !v.Auto }) {
 			continue
 		}
-		info, ok := s.probedMediaFor(r)
+		info, ok := s.probedMediaIn(ctx, r)
 		if !ok {
 			info = estimateVariantInfo(req.Title, r, wanted)
 		}

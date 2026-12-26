@@ -33,14 +33,21 @@ const (
 
 func init() {
 	store.Register("livetv", 30, catchUpTitleKeyDDL)
-	store.RegisterApply("livetv", 30, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, catchUpTitleKeyDDL); err != nil {
-			return err
+	apply := func(d store.Dialect) func(context.Context, *sql.Tx) error {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, store.WithoutRetired(d, catchUpTitleKeyDDL)); err != nil {
+				return err
+			}
+			return backfillCatchUpTitleKeys(ctx, tx)
 		}
-		return backfillCatchUpTitleKeys(ctx, tx)
-	})
+	}
+	store.RegisterSQLiteApply("livetv", 30, apply(store.SQLite))
+	store.RegisterPostgresApply("livetv", 30, apply(store.Postgres))
 	// A dump from before livetv 30 restores its guide rows without keys.
-	store.RegisterRestore("livetv_title_keys", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	store.RegisterRestore("livetv_title_keys", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		if store.RestoreSourceVersion(ctx, "livetv") >= 30 {
+			return nil, nil
+		}
 		return backfillCatchUpTitleKeys, nil
 	})
 }
@@ -163,8 +170,8 @@ const (
 
 // catchUpGroupAiringsSQL is the airing lookup for one title filter (with its
 // start bounds) and the optional guide channel filter.
-func catchUpGroupAiringsSQL(filter, guideFilter string) string {
-	return `SELECT source_id, channel_id, data FROM livetv_programmes
+func catchUpGroupAiringsSQL(form guideForm, filter, guideFilter string) string {
+	return `SELECT source_id, channel_id, data FROM ` + form.view() + `
 			WHERE ` + filter + guideFilter + ` AND end_ms<=? AND end_ms>start_ms`
 }
 
@@ -174,6 +181,38 @@ func catchUpGroupAiringsSQL(filter, guideFilter string) string {
 // the whole window, so its cost follows the groups asked for. view is the
 // viewer's catch-up view when the caller already read it, or nil.
 func (h liveTVHost) catchUpGroupAirings(ctx context.Context, u *core.User, view *catchUpView, groups []string) (map[string][]Programme, error) {
+	now := h.s.clockNow()
+	return h.catchUpGroupAiringsIn(ctx, u, view, groups, time.Time{}, now.Add(time.Millisecond), now)
+}
+
+// newestCatchUpAiring finds the newest airing of one show or season the viewer
+// may play. It looks back in growing windows: a show that is always on is in
+// the first, and one that is not has few rows in any.
+func (h liveTVHost) newestCatchUpAiring(ctx context.Context, u *core.User, id string) (Programme, bool, error) {
+	ctx, view, err := h.catchUpViewOf(ctx, u)
+	if err != nil || view == nil {
+		return Programme{}, false, err
+	}
+	now := h.s.clockNow()
+	earliest := now.Add(-time.Duration(view.maxDays) * 24 * time.Hour)
+	until := now.Add(time.Millisecond)
+	for back := 6 * time.Hour; until.After(earliest); back *= 4 {
+		from := until.Add(-back)
+		airings, err := h.catchUpGroupAiringsIn(ctx, u, view, []string{id}, from, until, now)
+		if err != nil {
+			return Programme{}, false, err
+		}
+		if found := airings[id]; len(found) > 0 {
+			return found[0], true, nil
+		}
+		until = from
+	}
+	return Programme{}, false, nil
+}
+
+// catchUpGroupAiringsIn is catchUpGroupAirings for the airings that start in
+// a part of the archive window, from inclusive.
+func (h liveTVHost) catchUpGroupAiringsIn(ctx context.Context, u *core.User, view *catchUpView, groups []string, from, until, now time.Time) (map[string][]Programme, error) {
 	whole := make(map[string][]string)  // title key -> group ids
 	prefix := make(map[string][]string) // GUID key prefix -> group ids
 	seen := make(map[string]bool, len(groups))
@@ -210,8 +249,10 @@ func (h liveTVHost) catchUpGroupAirings(ctx context.Context, u *core.User, view 
 			byID[ch.ID] = ch
 		}
 	}
-	now := h.s.clockNow()
 	earliest := now.Add(-time.Duration(maxDays) * 24 * time.Hour).UnixMilli()
+	if !from.IsZero() {
+		earliest = max(earliest, from.UnixMilli())
+	}
 	// Only archive channels' rows are wanted. Filtered in SQL, other
 	// channels' airings of a common title are not read out; the expressions
 	// keep both engines on the title index rather than a per-channel window
@@ -228,26 +269,30 @@ func (h liveTVHost) catchUpGroupAirings(ctx context.Context, u *core.User, view 
 	// Each filter carries its own start bound. A GUID names only a key
 	// prefix, a range SQLite would otherwise serve from the start-time index
 	// (the whole window); start_ms+0 keeps it on the title index.
+	form, err := h.s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var filters []string
 	var filterArgs [][]any
 	keys := slices.Sorted(maps.Keys(whole))
 	for batch := range slices.Chunk(keys, catchUpKeyBatch) {
 		args := make([]any, 0, len(batch))
 		for _, k := range batch {
-			args = append(args, k)
+			args = append(args, form.titleKey(k))
 		}
 		filters = append(filters, `title_key IN (`+strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")+`) AND start_ms>=? AND start_ms<?`)
 		filterArgs = append(filterArgs, args)
 	}
 	for _, p := range slices.Sorted(maps.Keys(prefix)) {
 		filters = append(filters, `title_key>=? AND title_key<=? AND start_ms+0>=? AND start_ms+0<?`)
-		filterArgs = append(filterArgs, []any{p + "0000", p + "ffff"})
+		filterArgs = append(filterArgs, []any{form.titleKey(p + "0000"), form.titleKey(p + "ffff")})
 	}
 	var found []Programme
 	for i, filter := range filters {
-		args := append(filterArgs[i], earliest, now.Add(time.Millisecond).UnixMilli())
+		args := append(filterArgs[i], earliest, until.UnixMilli())
 		args = append(append(args, guideArgs...), now.UnixMilli())
-		rows, err := h.s.o.DB.QueryContext(ctx, catchUpGroupAiringsSQL(filter, guideFilter), args...)
+		rows, err := h.s.o.DB.QueryContext(ctx, catchUpGroupAiringsSQL(form, filter, guideFilter), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -279,7 +324,7 @@ func (h liveTVHost) catchUpGroupAirings(ctx context.Context, u *core.User, view 
 			return nil, err
 		}
 	}
-	found, err := h.s.catchUpAllowed(ctx, u, policy, ratings, byID, found)
+	found, err = h.s.catchUpAllowed(ctx, u, policy, ratings, byID, found)
 	if err != nil {
 		return nil, err
 	}

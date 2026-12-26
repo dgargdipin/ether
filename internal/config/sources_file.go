@@ -32,6 +32,7 @@ type arrSourceEntry struct {
 type usenetSourceEntry struct {
 	sourceFileUsenetProvider
 	Enabled      *bool   `json:"enabled"`
+	Metered      *bool   `json:"metered"`
 	PasswordFile *string `json:"passwordFile"`
 }
 
@@ -257,6 +258,12 @@ func readUsenetSourceEntries(entries []usenetSourceEntry, dir string) ([]UsenetP
 	for i, entry := range entries {
 		row := UsenetProvider(entry.sourceFileUsenetProvider)
 		row.Enabled = sourceEnabled(entry.Enabled)
+		// External declarations cannot be rewritten. Preserve the policy
+		// of legacy backfill entries until they explicitly set metered.
+		row.Metered = row.Backfill
+		if entry.Metered != nil {
+			row.Metered = *entry.Metered
+		}
 		password, err := sourceSecret(row.Password, entry.PasswordFile, dir)
 		if err != nil {
 			return nil, fmt.Errorf("usenet.providers[%d].password: %w", i, err)
@@ -335,8 +342,6 @@ func SourceIDProblem(id string, indexer bool) string {
 	}
 	return ""
 }
-
-func (s *Store) DeclaredSources() Config { return clone(s.sources) }
 
 func (c Config) SourceFileLocks() SourceFileLocks {
 	if c.sourceFileLocks == nil {

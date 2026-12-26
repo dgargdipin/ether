@@ -81,7 +81,6 @@ type cachedManifest struct {
 }
 
 type inputGrant struct {
-	sweepEvidence       *sweepProbeEvidence
 	policy              streamURLPolicy
 	finite              bool
 	copyInput           *sharedCopyInput
@@ -310,11 +309,6 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if err != nil {
 		return err
 	}
-	// Health sweeps retain the plugin's normal permissions. Only a tune
-	// can use the owner's source-specific CDN grant.
-	if ss.sweepEvidence != nil {
-		policy.allowCDN = nil
-	}
 	if _, _, err := policy.authorizeURL(ctx, u); err != nil {
 		return err
 	}
@@ -334,7 +328,7 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if ss.inputSource.ID != "" {
 		histSrc = ss.inputSource
 	}
-	g := &inputGrant{sweepEvidence: ss.sweepEvidence, policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
+	g := &inputGrant{policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
 		log:   s.sessionLog(ss).With("input", src.ID),
 		token: base64.RawURLEncoding.EncodeToString(b[:]), origin: relayOrigin(u), headers: headers.Clone(), mediaHeaders: redirectMediaHeaders(src.Headers),
 		ctx: grantCtx, cancel: cancel, releaseSlot: release, inputRef: providerInputRef{source, inputKey}, slots: make(chan struct{}, relayConcurrency), source: source,
@@ -464,7 +458,7 @@ func (s *Service) paceNewSessionInput(ctx context.Context, g *inputGrant) (time.
 	headers := g.headers.Clone()
 	mediaHeaders := g.mediaHeaders.Clone()
 	g.mu.Unlock()
-	source, limit := s.tapSource(g)
+	source, limit := s.tapSource(ctx, g)
 	tapLimit := limit
 	if g.releaseSlot != nil {
 		tapLimit = 0
@@ -881,13 +875,6 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if root && g.sweepEvidence != nil {
-		if err != nil {
-			g.sweepEvidence.noteRootStatus(0)
-		} else {
-			g.sweepEvidence.noteRootStatus(res.StatusCode)
-		}
-	}
 	if err == nil && res.StatusCode >= 400 || err != nil && r.Context().Err() == nil {
 		if err == nil && ((!segment && isExpiredStatus(res.StatusCode)) || (segment && res.StatusCode == http.StatusForbidden)) {
 			g.noteExpiredManifest(res.StatusCode)
@@ -1236,7 +1223,7 @@ func (s *Service) serveAlignedDemuxedPlaylist(w http.ResponseWriter, r *http.Req
 	defer cancel()
 	defer context.AfterFunc(g.ctx, cancel)()
 
-	sequential := g.source != "" && s.sourceConnectionLimit(g.source) == 1
+	sequential := g.source != "" && s.sourceConnectionLimit(ctx, g.source) == 1
 	var vRes, aRes relayPlaylistFetch
 	if sequential {
 		vRes = s.fetchRelayPlaylist(ctx, g, pairVideo)
@@ -1592,7 +1579,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 	var account string
 	var limit int
 	if !segment && !g.finite {
-		account, limit = s.tapSource(g)
+		account, limit = s.tapSource(ctx, g)
 	}
 	cached, _ := ctx.Value(tapRedirectAttemptKey{}).(bool)
 	// A provider that sells connections counts every attempt; it gets one,
@@ -1602,7 +1589,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 		attempts = 1
 	} else if segment {
 		attempts = 2
-	} else if g.source != "" && s.sourceConnectionLimit(g.source) > 0 {
+	} else if g.source != "" && s.sourceConnectionLimit(ctx, g.source) > 0 {
 		attempts = 1
 	}
 	// Headers wait at most relayIOTimeout, and never past the opener's

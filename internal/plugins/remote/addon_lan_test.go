@@ -41,7 +41,7 @@ func TestLANAddonInstalledByLinkIsReachable(t *testing.T) {
 	if err := mgr.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := mgr.InstallAddon(ctx, plugins.AddonInstall{Link: srv.URL + "/cfg/manifest.json?k=v"})
+	rec, err := mgr.InstallAddon(ctx, plugins.AddonInstall{Link: srv.URL + "/cfg/manifest.json?k=v", LAN: true})
 	if err != nil {
 		t.Fatal(err)
 	}

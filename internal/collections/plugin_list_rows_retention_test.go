@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ type scriptedPluginListKind struct {
 	label      string
 	titles     []core.Title
 	incomplete bool
+	partial    bool
 	err        error
 }
 
@@ -39,12 +41,15 @@ func (k *scriptedPluginListKind) Validate(_ *ValidationError, _ string, _ core.C
 func (k *scriptedPluginListKind) Gather(g *Gather) {
 	k.mu.Lock()
 	titles := slices.Clone(k.titles)
-	inc := k.incomplete
+	inc, partial := k.incomplete, k.partial
 	err := k.err
 	k.mu.Unlock()
 	if err != nil {
 		g.Fail(err)
 		return
+	}
+	if partial {
+		g.PartialList("partial fixture", len(titles), "failed", nil)
 	}
 	if inc {
 		g.Incomplete()
@@ -269,5 +274,97 @@ func TestCollectionBackgroundRefreshKeepsPreviousMembersOnIncompleteEmpty(t *tes
 	}
 	if lr == nil || len(lr.Hub.Items) != 2 {
 		t.Fatalf("LayoutRow after failed hourly refresh = %+v, want 2 preserved titles", lr)
+	}
+}
+
+// #1566: Ether 0.4.0 read res.keys before checking evaluate's error, so a
+// plugin list row whose read failed (an add-on error, or the read's deadline)
+// dereferenced a nil result on a background goroutine and restarted the
+// server. A failed read must keep the row's titles and only schedule a retry.
+func TestPluginListRowFailedReadKeepsTitles(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil, catalog.WithNow(nowFn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	show := seedTestShow(t, cat, 301, "Kept Show", now.AddDate(0, 0, -4))
+	svc, err := New(db, cat, nil, WithNow(nowFn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := &scriptedPluginListKind{id: "plugin:test/failing", label: "Failing list", titles: []core.Title{show}}
+	if err := svc.RegisterSourceKind(kind); err != nil {
+		t.Fatal(err)
+	}
+	rowID := core.PluginListRowID(kind.ID(), nil)
+	sp := svc.pluginListSpec(kind, kind.ID(), nil)
+	c := svc.listRowCache()
+	c.mu.Lock()
+	c.entries[rowID] = &listRowEntry{usedAt: now}
+	c.mu.Unlock()
+	svc.readPluginList(ctx, rowID, sp)
+
+	kind.mu.Lock()
+	kind.err = errors.New("add-on rate-limited")
+	kind.mu.Unlock()
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, parent := range []context.Context{ctx, expired} {
+		c.mu.Lock()
+		c.entries[rowID].building = true
+		c.mu.Unlock()
+		svc.readPluginList(parent, rowID, sp)
+		c.mu.Lock()
+		e := *c.entries[rowID]
+		c.mu.Unlock()
+		if e.building || e.failedAt.IsZero() || !slices.Equal(e.keys, []core.RatingKey{show.Key}) {
+			t.Fatalf("after a failed read: building=%v failedAt=%v keys=%v, want a scheduled retry keeping %v", e.building, e.failedAt, e.keys, show.Key)
+		}
+	}
+}
+
+type deadlinePluginListKind struct {
+	scriptedPluginListKind
+	deadline time.Time
+}
+
+func (k *deadlinePluginListKind) Gather(g *Gather) {
+	k.deadline, _ = g.Ctx.Deadline()
+	k.scriptedPluginListKind.Gather(g)
+}
+
+// An add-on read stops at AddonListReadTimeout and keeps what it read. The row
+// refresh around it must outlast that limit, or it ends first and the partial
+// read is lost as "context deadline exceeded" (#1566).
+func TestPluginListRowOutlastsAddonRead(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	svc, err := New(db, cat, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := &deadlinePluginListKind{scriptedPluginListKind: scriptedPluginListKind{id: "plugin:addon.test/catalog-slow", label: "Slow list"}}
+	if err := svc.RegisterSourceKind(kind); err != nil {
+		t.Fatal(err)
+	}
+	rowID := core.PluginListRowID(kind.ID(), nil)
+	c := svc.listRowCache()
+	c.mu.Lock()
+	c.entries[rowID] = &listRowEntry{building: true}
+	c.mu.Unlock()
+	before := time.Now()
+	svc.readPluginList(ctx, rowID, svc.pluginListSpec(kind, kind.ID(), nil))
+	// The deadline is set after before, so this holds however slow the machine is.
+	if kind.deadline.IsZero() || kind.deadline.Sub(before) < AddonListReadTimeout+30*time.Second {
+		t.Fatalf("row refresh deadline %s after start, want at least the add-on read limit plus time to keep it", kind.deadline.Sub(before))
 	}
 }

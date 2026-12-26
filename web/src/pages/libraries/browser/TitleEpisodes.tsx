@@ -1,18 +1,12 @@
 import { Drawer } from "../../../components/Drawer";
 import { ArrMonitorButtons, type ArrTitle } from "./arrTitle";
-import { Badge, Button, Popover, Spinner, cn } from "@braedonsaunders/appkit-ui";
-import {
-  CalendarClock,
-  ChevronRight,
-  Clock,
-  Ellipsis,
-  Pin,
-  Search,
-  Star,
-  Tv,
-  Upload,
-} from "lucide-react";
+import { Badge, Button, Spinner, cn } from "@braedonsaunders/appkit-ui";
+import { CalendarClock, ChevronRight, Clock, Pin, Search, Star, Tv, Upload } from "lucide-react";
 import { SeasonPinDrawer } from "../../releases/SeasonPinDrawer";
+import {
+  appendArtworkRevision,
+  ArtworkActionsMenu,
+} from "../../metadata/studio/TitleArtworkDrawer";
 import { useEffect, useRef, useState } from "react";
 import { Artwork } from "../../../components/Artwork";
 import { ErrorPanel } from "../../../components/feedback";
@@ -108,7 +102,11 @@ export function NextEpisodeCard({
               : t("No new episodes announced")}
           </p>
           {last ? (
-            <button type="button" className="catalog-next-title" onClick={() => onOpen(last)}>
+            <button
+              type="button"
+              className="catalog-next-title max-md:inline-flex max-md:min-h-10 max-md:items-center max-md:text-left"
+              onClick={() => onOpen(last)}
+            >
               {t("Last aired {code} · {title}, {date}", {
                 code: shortCode(last),
                 title: last.title,
@@ -128,7 +126,7 @@ export function NextEpisodeCard({
         src={next.still}
         alt=""
         icon={<CalendarClock size={18} />}
-        className="aspect-video w-32 shrink-0 rounded-md"
+        className="aspect-video w-24 shrink-0 rounded-md sm:w-32"
       />
       <div className="min-w-0 flex-1 text-left">
         <p className="catalog-next-eyebrow">
@@ -170,6 +168,9 @@ export function TitleEpisodes({
   onCheck,
   onEdit,
   onAddNzb,
+  canChangeArtwork,
+  artworkRevision,
+  onArtworkSaved,
 }: {
   arr?: ArrTitle;
   title: TitleDetail;
@@ -179,6 +180,9 @@ export function TitleEpisodes({
   onCheck: (e: ScheduleEpisode) => void;
   onEdit: (e: ScheduleEpisode) => void;
   onAddNzb?: (e: ScheduleEpisode) => void;
+  canChangeArtwork: boolean;
+  artworkRevision: number;
+  onArtworkSaved: () => void;
 }) {
   const season = focus?.season ?? defaultSeason(schedule.data);
   // Newest first, the way people browse a long-running show; specials last.
@@ -198,8 +202,8 @@ export function TitleEpisodes({
         : titleScheduleApi.season(title.key, season, signal),
     [title.key, season],
   );
-  const [menuEpisode, setMenuEpisode] = useState<string | null>(null);
   const [pinningSeason, setPinningSeason] = useState(false);
+  const [savedEpisodePins, setSavedEpisodePins] = useState<Set<string>>(() => new Set());
   const focused = useRef<HTMLLIElement>(null);
   useEffect(() => {
     if (focus?.key && episodes.data?.length)
@@ -260,7 +264,7 @@ export function TitleEpisodes({
       {current ? (
         <div className="catalog-season-head flex-wrap">
           <Artwork
-            src={current.poster}
+            src={appendArtworkRevision(current.poster, artworkRevision)}
             alt=""
             className="aspect-[2/3] w-14 shrink-0 rounded-md"
             icon={<Tv size={16} />}
@@ -278,6 +282,20 @@ export function TitleEpisodes({
                 .join(" · ")}
             </p>
           </div>
+          {canChangeArtwork && current.key ? (
+            <ArtworkActionsMenu
+              key={current.key}
+              target={{
+                key: current.key,
+                type: "season",
+                label: `${title.title} · ${current.title}`,
+              }}
+              onSaved={() => {
+                void schedule.reload();
+                onArtworkSaved();
+              }}
+            />
+          ) : null}
           {season != null ? <ArrMonitorButtons arr={arr} season={season} /> : null}
           {season != null &&
           (current.aired > 0 ||
@@ -285,7 +303,12 @@ export function TitleEpisodes({
               const st = episodeState(e, today);
               return st === "aired" || st === "today";
             })) ? (
-            <Button size="sm" variant="outline" onClick={() => setPinningSeason(true)}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-auto max-w-full py-1.5 whitespace-normal"
+              onClick={() => setPinningSeason(true)}
+            >
               <Pin size={14} aria-hidden />
               {t("Pin a release for every episode")}
             </Button>
@@ -312,11 +335,11 @@ export function TitleEpisodes({
                 ? "aired"
                 : episodeState(e, today);
             const selected = focus?.showDetails && focus.key === e.key;
-            const closeDetails = () => {
-              setMenuEpisode(null);
-              onFocusChange({ season: e.season, key: e.key });
-            };
-            const epMenuOpen = menuEpisode === e.key;
+            const closeDetails = () => onFocusChange({ season: e.season, key: e.key });
+            const episodeArtwork =
+              canChangeArtwork && e.key
+                ? { key: e.key, type: "episode" as const, label: `${shortCode(e)} · ${e.title}` }
+                : undefined;
             return (
               <li
                 key={e.key}
@@ -327,6 +350,7 @@ export function TitleEpisodes({
                   type="button"
                   className="catalog-episode-row"
                   aria-haspopup="dialog"
+                  aria-current={focus?.key === e.key ? "true" : undefined}
                   onClick={() => onFocusChange({ season: e.season, key: e.key, showDetails: true })}
                 >
                   <span className="catalog-episode-num">{e.episode}</span>
@@ -338,6 +362,9 @@ export function TitleEpisodes({
                         ? ` · ${t("{minutes} min", { minutes: e.runtimeMinutes })}`
                         : ""}
                       <EpisodeBadges e={e} />
+                      {savedEpisodePins.has(e.key) ? (
+                        <Badge variant="secondary">{t("Pinned")}</Badge>
+                      ) : null}
                     </span>
                   </span>
                   <StateBadge state={state} />
@@ -354,7 +381,7 @@ export function TitleEpisodes({
                     <div className="catalog-episode-detail">
                       {e.still ? (
                         <Artwork
-                          src={e.still}
+                          src={appendArtworkRevision(e.still, artworkRevision)}
                           alt=""
                           className="catalog-episode-still aspect-video w-full rounded-md"
                         />
@@ -418,38 +445,29 @@ export function TitleEpisodes({
                             {t("Ether can play this episode once it airs.")}
                           </p>
                         )}
-                        {onAddNzb ? (
-                          <Popover
-                            open={epMenuOpen}
-                            onOpenChange={(next) => setMenuEpisode(next ? e.key : null)}
-                            align="end"
-                            trigger={
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                aria-expanded={epMenuOpen}
-                                aria-label={t("More actions")}
-                                onClick={() => setMenuEpisode(epMenuOpen ? null : e.key)}
-                              >
-                                <Ellipsis size={15} />
-                              </Button>
+                        {episodeArtwork || onAddNzb ? (
+                          <ArtworkActionsMenu
+                            target={episodeArtwork}
+                            items={
+                              onAddNzb
+                                ? [
+                                    {
+                                      key: "add-nzb",
+                                      label: t("Add NZB"),
+                                      icon: Upload,
+                                      onSelect: () => {
+                                        closeDetails();
+                                        onAddNzb(e);
+                                      },
+                                    },
+                                  ]
+                                : []
                             }
-                          >
-                            <div className="grid min-w-36 gap-0.5 p-1">
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="justify-start"
-                                onClick={() => {
-                                  closeDetails();
-                                  onAddNzb(e);
-                                }}
-                              >
-                                <Upload size={15} />
-                                {t("Add NZB")}
-                              </Button>
-                            </div>
-                          </Popover>
+                            onSaved={() => {
+                              void episodes.reload();
+                              onArtworkSaved();
+                            }}
+                          />
                         ) : null}
                       </div>
                     </div>
@@ -465,6 +483,11 @@ export function TitleEpisodes({
         target={season != null ? { show: title.key, season } : null}
         label={current ? `${title.title} · ${current.title}` : title.title}
         onClose={() => setPinningSeason(false)}
+        onPinned={(pins) =>
+          setSavedEpisodePins(
+            (previous) => new Set([...previous, ...pins.map((pin) => pin.titleKey)]),
+          )
+        }
       />
     </div>
   );

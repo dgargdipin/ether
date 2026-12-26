@@ -8,6 +8,7 @@ import {
   Input,
   Switch,
   buttonVariants,
+  toast,
 } from "@braedonsaunders/appkit-ui";
 import {
   ArrowUpCircle,
@@ -20,7 +21,7 @@ import {
   ShieldCheck,
   Store,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Drawer } from "../../components/Drawer";
 import { ToolbarMultiPicker } from "../../components/ToolbarPicker";
@@ -28,9 +29,11 @@ import { Section } from "../../components/layout";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { apiFetch, errorMessage } from "../../lib/api";
+import { applyPluginUpdate } from "./applyPluginUpdate";
 import { confirmLibraryRebuild } from "./rebuildLibrary";
 import { invalidateRegistry } from "../../lib/extend";
 import { useStreamEvent } from "../../lib/stream";
+import { MarketplaceControls } from "./MarketplaceControls";
 import { PermissionSheet, RuntimeLimitsCard } from "./PermissionSheet";
 import { safeHref } from "../../viewspec/cells";
 import {
@@ -41,6 +44,8 @@ import {
   type InstallPreview,
   type PluginSummary,
 } from "./types";
+
+const INDEX_MAX_AGE_SECONDS = 5 * 60;
 
 const SUBMIT_PLUGIN_URL = "https://github.com/braedonsaunders/ether-plugins#submit-a-plugin";
 
@@ -62,16 +67,19 @@ interface CatalogueResponse {
 
 export function CatalogueTab({
   onInstalled,
+  onUpdated,
   onSelectInstalled,
   onOpenInstall,
   onBrowseDirectories,
 }: {
   onInstalled: (pluginId: string) => void;
+  onUpdated: () => void;
   onSelectInstalled: (pluginId: string) => void;
   onOpenInstall: () => void;
   onBrowseDirectories?: () => void;
 }) {
   const { locale } = useLocale();
+  const loadSequence = useRef(0);
   const [entries, setEntries] = useState<CatalogueEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [configured, setConfigured] = useState(true);
@@ -90,12 +98,16 @@ export function CatalogueTab({
   const [operatorHosts, setOperatorHosts] = useState<string[]>([]);
   const [shadow, setShadow] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<{ id: string; updated: boolean } | null>(null);
   const [installErr, setInstallErr] = useState<string | null>(null);
 
-  const loadCatalogue = useCallback(async (quiet = false) => {
+  const loadCatalogue = useCallback(async (quiet = false, signal?: AbortSignal) => {
     if (!quiet) setLoading(true);
+    const sequence = ++loadSequence.current;
     try {
-      const res = await apiFetch<CatalogueResponse>("/plugins/catalogue");
+      const res = await apiFetch<CatalogueResponse>("/plugins/catalogue", { signal });
+      if (signal?.aborted || sequence !== loadSequence.current) return;
       const list = Array.isArray(res?.entries) ? res.entries : [];
       const isConfigured = res?.configured !== false;
       const failedInitialFetch =
@@ -103,18 +115,43 @@ export function CatalogueTab({
       setEntries(list);
       setConfigured(isConfigured);
       setFetchFailed(failedInitialFetch);
-      setSelected((prev) => (prev ? (list.find((e) => e.id === prev.id) ?? prev) : null));
+      setSelected((prev) =>
+        prev
+          ? (list.find((e) => e.id === prev.id && e.marketplaceId === prev.marketplaceId) ?? null)
+          : null,
+      );
+      return res;
     } catch {
+      if (signal?.aborted || sequence !== loadSequence.current || quiet) return;
       setEntries([]);
       setConfigured(true);
       setFetchFailed(true);
     } finally {
-      if (!quiet) setLoading(false);
+      if (!signal?.aborted && sequence === loadSequence.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadCatalogue();
+    const controller = new AbortController();
+    const { signal } = controller;
+    void (async () => {
+      const res = await loadCatalogue(false, signal);
+      if (
+        signal.aborted ||
+        !res ||
+        res.configured === false ||
+        Date.now() / 1000 - (res.fetchedAt ?? 0) < INDEX_MAX_AGE_SECONDS
+      )
+        return;
+      try {
+        await apiFetch("/plugins/catalogue/refresh?ifStale=1", { method: "POST", signal });
+      } catch {
+        // Other marketplaces may still have refreshed successfully.
+      } finally {
+        if (!signal.aborted) await loadCatalogue(true, signal);
+      }
+    })();
+    return () => controller.abort();
   }, [loadCatalogue]);
 
   useStreamEvent("plugins.changed", () => {
@@ -132,6 +169,7 @@ export function CatalogueTab({
       await loadCatalogue(true);
     } catch (e) {
       setRefreshErr(errorMessage(e));
+      await loadCatalogue(true);
     } finally {
       setRefreshing(false);
     }
@@ -168,7 +206,11 @@ export function CatalogueTab({
     if (selected && !selected.installed) {
       apiFetch<InstallPreview>("/plugins/install/preview", {
         method: "POST",
-        body: JSON.stringify({ kind: "catalogue", id: selected.id }),
+        body: JSON.stringify({
+          kind: "catalogue",
+          id: selected.id,
+          marketplaceId: selected.marketplaceId,
+        }),
       })
         .then((result) => {
           if (active) setPreview(result);
@@ -182,7 +224,14 @@ export function CatalogueTab({
     };
   }, [selected]);
 
+  useEffect(() => {
+    if (!updateStatus) return;
+    const timeout = window.setTimeout(() => setUpdateStatus(null), 5000);
+    return () => window.clearTimeout(timeout);
+  }, [updateStatus]);
+
   const openEntry = (entry: CatalogueEntry) => {
+    setUpdateStatus(null);
     setSelected(entry);
     setViewers([]);
     setFolders([]);
@@ -201,6 +250,7 @@ export function CatalogueTab({
         body: JSON.stringify({
           kind: "catalogue",
           id: selected.id,
+          marketplaceId: selected.marketplaceId,
           reviewFingerprint: preview.reviewFingerprint,
           replaceLibraries: rebuildConfirmation ? true : undefined,
           rebuildConfirmation,
@@ -229,8 +279,54 @@ export function CatalogueTab({
     }
   };
 
+  const handleUpdate = async () => {
+    if (!selected?.updateAvailable || updating) return;
+    const { id, name } = selected;
+    setUpdateStatus(null);
+    setUpdating(true);
+    try {
+      const check = await apiFetch<{
+        updateAvailable: boolean;
+        applied?: boolean;
+        version: string;
+        addedPermissions?: string[];
+      }>(`/plugins/${encodeURIComponent(id)}/update/check`, { method: "POST" });
+      if (!check.updateAvailable) {
+        await loadCatalogue(true);
+        setUpdateStatus({ id, updated: false });
+        return;
+      }
+      if (
+        !check.applied &&
+        !(await applyPluginUpdate(
+          { id, name, version: check.version },
+          check.addedPermissions ?? [],
+        ))
+      ) {
+        return;
+      }
+      invalidateRegistry();
+      onUpdated();
+      await loadCatalogue(true);
+      setUpdateStatus({ id, updated: true });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setUpdating(false);
+    }
+  };
+
   const headerActions = (
     <>
+      <MarketplaceControls
+        onChanged={(showAdultContent) => {
+          if (!showAdultContent) {
+            setEntries((current) => current.filter((entry) => !entry.adult));
+            setSelected((current) => (current?.adult ? null : current));
+          }
+          void loadCatalogue(true);
+        }}
+      />
       <a
         href={SUBMIT_PLUGIN_URL}
         target="_blank"
@@ -334,6 +430,15 @@ export function CatalogueTab({
     );
   }
 
+  const selectedVersion =
+    selected?.installed &&
+    selected.updateAvailable &&
+    selected.installedVersion &&
+    selected.latestVersion
+      ? `${selected.installedVersion} → ${selected.latestVersion}`
+      : selected?.latestVersion
+        ? `v${selected.latestVersion}`
+        : undefined;
   const isSelectedInstalled = Boolean(selected?.installed);
   const selectedIcon = selected?.icon || preview?.icon;
   const homepage = selected?.homepage?.startsWith("https://") ? safeHref(selected.homepage) : null;
@@ -351,7 +456,7 @@ export function CatalogueTab({
 
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative min-w-[240px] flex-1">
+            <div className="relative w-full min-w-0 flex-1 sm:w-auto sm:min-w-[240px]">
               <Search
                 size={15}
                 className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
@@ -365,7 +470,7 @@ export function CatalogueTab({
                 className="pl-9"
               />
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
               <ToolbarMultiPicker
                 label={t("Kind")}
                 value={kindFilter}
@@ -455,6 +560,7 @@ export function CatalogueTab({
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-[11px] text-fg-subtle">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge>{kindLabel(entry.kind)}</Badge>
+                    {entry.marketplaceName ? <Badge>{entry.marketplaceName}</Badge> : null}
                     {entry.category && categoryLabel(entry.category) !== kindLabel(entry.kind) ? (
                       <Badge>{categoryLabel(entry.category)}</Badge>
                     ) : null}
@@ -474,11 +580,7 @@ export function CatalogueTab({
         onClose={() => setSelected(null)}
         title={selected?.name ?? t("Plugin")}
         description={
-          selected
-            ? selected.latestVersion
-              ? `${selected.id} (v${selected.latestVersion})`
-              : selected.id
-            : undefined
+          selectedVersion && selected ? `${selected.id} (${selectedVersion})` : selected?.id
         }
         size="lg"
         footer={
@@ -488,15 +590,24 @@ export function CatalogueTab({
                 {t("Close")}
               </Button>
               {isSelectedInstalled ? (
-                <Button
-                  onClick={() => {
-                    const id = selected.id;
-                    setSelected(null);
-                    onSelectInstalled(id);
-                  }}
-                >
-                  {t("Open installed plugin")}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant={selected.updateAvailable ? "outline" : "default"}
+                    onClick={() => {
+                      const id = selected.id;
+                      setSelected(null);
+                      onSelectInstalled(id);
+                    }}
+                  >
+                    {t("Open installed plugin")}
+                  </Button>
+                  {selected.updateAvailable ? (
+                    <Button onClick={() => void handleUpdate()} disabled={updating}>
+                      <ArrowUpCircle size={14} aria-hidden />
+                      {updating ? t("Updating…") : t("Update")}
+                    </Button>
+                  ) : null}
+                </div>
               ) : (
                 <Button onClick={handleInstall} disabled={installing || !preview}>
                   <Download size={14} /> {t("Install")}
@@ -536,6 +647,7 @@ export function CatalogueTab({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-base font-semibold text-fg">{selected.name}</h3>
+                  {selected.marketplaceName ? <Badge>{selected.marketplaceName}</Badge> : null}
                   <Badge variant="success">
                     <ShieldCheck size={11} aria-hidden /> {t("Reviewed")}
                   </Badge>
@@ -559,6 +671,13 @@ export function CatalogueTab({
                       v{selected.latestVersion}
                     </span>
                   ) : null}
+                  <span role="status" className="text-xs text-fg-muted empty:sr-only">
+                    {updateStatus?.id === selected.id
+                      ? updateStatus.updated
+                        ? t("Updated")
+                        : t("{name} is up to date", { name: selected.name })
+                      : null}
+                  </span>
                 </div>
                 <p className="mt-1 text-xs text-fg-muted">{selected.summary}</p>
                 {selected.description ? (

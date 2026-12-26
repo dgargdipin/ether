@@ -2,6 +2,8 @@ package plextv
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/remote"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -50,10 +53,12 @@ type Status struct {
 	OwnerUsername     string `json:"ownerUsername,omitempty"`
 	MachineIdentifier string `json:"machineIdentifier"`
 
-	LANAddresses []string            `json:"lanAddresses"`
-	PublicIP     string              `json:"publicIp,omitempty"`
-	PublicIPErr  string              `json:"publicIpError,omitempty"`
-	Connections  []remote.Connection `json:"connections"`
+	LANAddresses []string `json:"lanAddresses"`
+	// ContainerOnly is true while Ether knows no address but its container's.
+	ContainerOnly bool                `json:"containerOnly,omitempty"`
+	PublicIP      string              `json:"publicIp,omitempty"`
+	PublicIPErr   string              `json:"publicIpError,omitempty"`
+	Connections   []remote.Connection `json:"connections"`
 
 	PublishedURIs    []string  `json:"publishedUris"`
 	LastPublish      time.Time `json:"lastPublish,omitempty"`
@@ -70,6 +75,7 @@ type Status struct {
 
 	ClusterStatus string               `json:"clusterStatus,omitempty"`
 	NodeWAN       *WANCheck            `json:"nodeWan,omitempty"`
+	HealthWAN     *WANCheck            `json:"healthWan,omitempty"`
 	RemoteAccess  bool                 `json:"remoteAccess"`
 	Reachability  *remote.Reachability `json:"reachability,omitempty"`
 	UPnP          remote.MappingStatus `json:"upnp"`
@@ -103,6 +109,10 @@ type Status struct {
 // collaborators get production defaults or are disabled.
 type RegistrarOptions struct {
 	Config ConfigStore
+	// OwnerCache keeps the owner's last verified Plex Pass state and
+	// features across restarts, so a server answers with them before its
+	// first plex.tv refresh after listening. Nil keeps nothing.
+	OwnerCache OwnerCache
 	// Client carries the server identity; built from Config when nil.
 	Client  *Client
 	BaseURL string // for the default client (tests)
@@ -216,6 +226,10 @@ type Registrar struct {
 
 	// reachTargets is the URI set the last self-check probed.
 	reachTargets []string
+	// Health keeps the last decisive result per route when a probe times out.
+	healthChecks      map[string]WANCheck
+	healthIdentity    string
+	healthRoutesSince time.Time
 }
 
 // rejectedRetry spaces out friend syncs while plex.tv rejects the token.
@@ -315,7 +329,54 @@ func NewRegistrar(o RegistrarOptions) (*Registrar, error) {
 		OnChange:  r.notifyChange,
 	})
 	r.refreshConfigStatus(o.Config.Read())
+	r.restoreOwner()
 	return r, nil
+}
+
+// OwnerSnapshot is the owner's Plex Pass state and features as plex.tv last
+// confirmed them, for the account the token names.
+type OwnerSnapshot struct {
+	Account       string   `json:"account"`
+	PlexPass      bool     `json:"plexPass"`
+	OwnerFeatures []string `json:"ownerFeatures"`
+}
+
+// OwnerCache stores the last OwnerSnapshot.
+type OwnerCache interface {
+	Load() (OwnerSnapshot, bool)
+	Save(OwnerSnapshot) error
+}
+
+// ownerAccount identifies a sign-in in an OwnerSnapshot without keeping
+// its token.
+func ownerAccount(token string) string {
+	sum := sha256.Sum256([]byte("plextv-owner\x00" + token))
+	return hex.EncodeToString(sum[:16])
+}
+
+// restoreOwner serves the last verified owner state until RefreshOwner
+// replaces it. A snapshot of another sign-in is ignored.
+func (r *Registrar) restoreOwner() {
+	if r.o.OwnerCache == nil || r.claimedToken == "" {
+		return
+	}
+	snap, ok := r.o.OwnerCache.Load()
+	if !ok || snap.Account != ownerAccount(r.claimedToken) {
+		return
+	}
+	r.mu.Lock()
+	r.st.PlexPass = snap.PlexPass
+	r.st.OwnerFeatures = slices.Clone(snap.OwnerFeatures)
+	r.mu.Unlock()
+}
+
+func (r *Registrar) saveOwner(token string, pass bool, features []string) {
+	if r.o.OwnerCache == nil {
+		return
+	}
+	if err := r.o.OwnerCache.Save(OwnerSnapshot{Account: ownerAccount(token), PlexPass: pass, OwnerFeatures: slices.Clone(features)}); err != nil {
+		r.log.Warn("Could not keep the Plex Pass state for the next start", "err", err)
+	}
 }
 
 // Client returns the server-identity plex.tv client.
@@ -340,9 +401,9 @@ func (r *Registrar) Start(ctx context.Context) error {
 	done := make(chan struct{})
 	r.done = done
 	loopDone := make(chan struct{})
-	go r.loop(ctx, loopDone)
+	go r.loop(perftrace.WithOrigin(ctx, "plex.tv registrar"), loopDone)
 	presenceDone := make(chan struct{})
-	go func() { defer close(presenceDone); r.runPresence(ctx) }()
+	go func() { defer close(presenceDone); r.runPresence(perftrace.WithOrigin(ctx, "plex.tv presence")) }()
 	go func() { <-loopDone; <-presenceDone; close(done) }()
 	return nil
 }
@@ -1360,8 +1421,9 @@ func (r *Registrar) publishNow(ctx context.Context, waitConnectivity bool) error
 	r.mu.Unlock()
 	r.log.Info("published connections", "count", len(uris))
 
+	remoteAccess := cfg.Plex.EffectiveRemoteAccess()
 	mapping := "unknown"
-	if cfg.Plex.EffectiveRemoteAccess() {
+	if remoteAccess {
 		if m := r.o.Mapper.Status(); m.Active || cfg.Plex.PublicPort > 0 {
 			mapping = "mapped"
 		}
@@ -1380,27 +1442,35 @@ func (r *Registrar) publishNow(ctx context.Context, waitConnectivity bool) error
 	}
 	reg := ServerRegistration{
 		Name: cfg.Server.FriendlyName, Version: r.o.Version, LocalAddresses: mergeURIs(localAddrs, peerLAN), MappingState: mapping,
-		PrivatePort: serverPort(cfg),
-		Libraries:   libraries,
+		Libraries: libraries,
 	}
-	if len(localAddrs) > 0 {
-		reg.PrivateAddress = localAddrs[0]
+	hasPublicRoute := remoteAccess || cfg.Plex.PublicPort > 0 || envPublic || len(cfg.Plex.CustomURLs) > 0
+	if hasPublicRoute {
+		reg.Port = r.wanPort(cfg)
+		if reg.Port == 0 {
+			reg.Port = serverPort(cfg)
+		}
 	}
-	// servers.xml always carries a port, and with no address plex.tv pairs
-	// it with the request's source IP. Falling back to the listener port
-	// while remote access is off registered 32400 whatever plex.publicPort
-	// said, so an Ether sharing its public IP with a real PMS on the same
-	// account claimed that server's public address and port. wanPort is
-	// plex.publicPort (else the listener port) when remote access is off.
-	reg.Port = r.wanPort(cfg)
-	if cfg.Plex.EffectiveRemoteAccess() {
+	if remoteAccess {
 		if ip := net.ParseIP(wan); ip != nil && !remote.IsCGNAT(ip) {
 			reg.Address = wan
+		}
+	} else if !hasPublicRoute {
+		// A portless registration can get 422, losing the library list and
+		// peer LAN metadata. Give plex.tv an explicit private endpoint
+		// that matches localAddresses. Without a private address, omit
+		// the port so plex.tv cannot pair it with the request's source IP.
+		for _, addr := range localAddrs {
+			if net.ParseIP(addr).IsPrivate() {
+				reg.Address = addr
+				reg.Port = serverPort(cfg)
+				break
+			}
 		}
 	}
 	regErr := r.client.RegisterServer(ctx, cfg.Plex.Token, reg)
 	var connectivity chan struct{}
-	if regErr == nil && cfg.Plex.EffectiveRemoteAccess() {
+	if regErr == nil && remoteAccess {
 		connectivity = make(chan struct{})
 		_, regErr = r.client.reportConnectivity(ctx, cfg.Plex.Token, func(id string) {
 			r.mu.Lock()
@@ -1613,9 +1683,11 @@ func (r *Registrar) CheckReachability(ctx context.Context) remote.Reachability {
 	defer r.reachMu.Unlock()
 	cfg := r.o.Config.Read()
 	uris := r.reachURIs(cfg)
+	started := r.o.Now()
 	res := r.o.Reach.Check(ctx, uris, cfg.Server.MachineIdentifier)
 	r.mu.Lock()
 	if ctx.Err() == nil {
+		r.recordHealthChecks(cfg.Server.MachineIdentifier, uris, started, res.Results)
 		r.st.Reachability = &res
 		r.reachTargets = uris
 	}
@@ -2184,7 +2256,9 @@ func (r *Registrar) RefreshOwner(ctx context.Context) error {
 	r.st.PlexPass = pass
 	r.st.OwnerFeatures = ownerFeatures(features, acct.Subscription.Features)
 	r.next[taskOwner] = r.o.Now().Add(r.o.OwnerInterval)
+	saved := slices.Clone(r.st.OwnerFeatures)
 	r.mu.Unlock()
+	r.saveOwner(cfg.Plex.Token, pass, saved)
 	r.notifyChange()
 	return nil
 }

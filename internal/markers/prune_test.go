@@ -20,7 +20,7 @@ func TestPruneDeletesOnlyExpiredRows(t *testing.T) {
 	past, future := now.Add(-time.Hour).Unix(), now.Add(time.Hour).Unix()
 	// Key 1 is expired, key 2 still valid.
 	for key, exp := range map[int64]int64{1: past, 2: future} {
-		if _, err := db.ExecContext(ctx, `INSERT INTO markers_cache VALUES(?,1000,'[]',?)`, key, exp); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO markers_cache(rating_key,runtime_ms,ranges,expires_at) VALUES(?,1000,'[]',?)`, key, exp); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -20,6 +20,7 @@ const maxHealthHosts = 32
 
 // HostHealth describes a failing image host for the console's Health card.
 type HostHealth struct {
+	Plugin      string    `json:"plugin,omitempty"`
 	Host        string    `json:"host"`
 	Failures    int       `json:"failures"`
 	LastError   string    `json:"lastError"`
@@ -30,7 +31,7 @@ type HostHealth struct {
 type originHealth struct {
 	// Healthy fetches only check membership. Updates and snapshots take
 	// this separate lock, which never protects image caches or network I/O.
-	failing sync.Map // host -> *HostHealth, fields guarded by mu
+	failing sync.Map // hostHealthKey -> *HostHealth, fields guarded by mu
 	mu      sync.Mutex
 	count   int
 }
@@ -50,23 +51,33 @@ func remoteSource(ctx context.Context) string {
 	return source
 }
 
+type hostHealthKey struct {
+	host, plugin string
+}
+
 func (im *Images) noteHost(ctx context.Context, host string, res fetchResult) {
-	if host == "" || len(host) > 261 || res.hostPaused || ctx.Err() != nil {
+	im.noteScopedHost(ctx, host, "", res)
+}
+
+func (im *Images) noteScopedHost(ctx context.Context, host, plugin string, res fetchResult) {
+	if host == "" || len(host) > 261 || res.hostPaused || ctx.Err() != nil ||
+		errors.Is(res.err, errPluginArtworkDenied) || (plugin != "" && errors.Is(res.err, safefetch.ErrBlocked)) {
 		return
 	}
 	state := &im.hostHealth
+	key := hostHealthKey{host, plugin}
 	if res.status != 0 {
-		if _, tracked := state.failing.Load(host); !tracked {
+		if _, tracked := state.failing.Load(key); !tracked {
 			return
 		}
 		state.mu.Lock()
-		_, recovered := state.failing.LoadAndDelete(host)
+		_, recovered := state.failing.LoadAndDelete(key)
 		if recovered {
 			state.count--
 		}
 		state.mu.Unlock()
 		if recovered {
-			im.log.Info("artwork: image host reachable again", "host", host)
+			im.log.Info("artwork: image host reachable again", "host", host, "plugin", plugin)
 		}
 		return
 	}
@@ -81,14 +92,14 @@ func (im *Images) noteHost(ctx context.Context, host string, res fetchResult) {
 	loop := loopbackDial(res.err)
 	state.mu.Lock()
 	now := im.now()
-	entry, tracked := state.failing.Load(host)
+	entry, tracked := state.failing.Load(key)
 	if !tracked {
 		if state.count == maxHealthHosts {
 			state.evictOldestLocked()
 		}
-		host = strings.Clone(host)
-		entry = &HostHealth{Host: host}
-		state.failing.Store(host, entry)
+		key.host = strings.Clone(host)
+		entry = &HostHealth{Host: key.host, Plugin: plugin}
+		state.failing.Store(key, entry)
 		state.count++
 	}
 	h := entry.(*HostHealth)
@@ -108,7 +119,7 @@ func (im *Images) noteHost(ctx context.Context, host string, res fetchResult) {
 				return
 			}
 		}
-		im.log.Warn(message, "host", host, "err", errText, "loopback", loop)
+		im.log.Warn(message, "host", host, "err", errText, "loopback", loop, "plugin", plugin)
 	}
 }
 
@@ -121,7 +132,7 @@ func (s *originHealth) evictOldestLocked() {
 		}
 		return true
 	})
-	s.failing.Delete(oldest.Host)
+	s.failing.Delete(hostHealthKey{oldest.Host, oldest.Plugin})
 	s.count--
 }
 

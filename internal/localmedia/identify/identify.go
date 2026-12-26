@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -104,6 +105,16 @@ type ArrInfo struct {
 	Episodes    []int // for callers supplying a single season
 	Absolute    []int
 	AirDate     string // YYYY-MM-DD
+	File        *ArrFile
+}
+
+// ArrFile holds the facts supplied by a mapped Arr snapshot.
+type ArrFile struct {
+	Key          string
+	Size         int64
+	Info         core.MediaInfo
+	PreviousPath string
+	DiskRelPath  string
 }
 
 type arrAssignment struct {
@@ -186,6 +197,8 @@ func (f SearcherFunc) Search(ctx context.Context, query string, year int, kind s
 
 // Options carries the callbacks and per-file facts Identify needs.
 type Options struct {
+	// PersonalOnly collects companions without rematching or grouping home videos.
+	PersonalOnly bool
 	// RefreshMatch decides whether to resolve title evidence after collecting
 	// companions. Nil resolves every item, as in a folder preview.
 	RefreshMatch func(rel, evidence, arrEvidence string) bool

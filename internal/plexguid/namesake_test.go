@@ -18,8 +18,8 @@ import (
 
 // A legacy mapping (stored before identity records existed) on a title the
 // catalogue says has a namesake must not be served: the guid may name the
-// other work. The read path withholds it and enqueues it for priority repair,
-// which drops it when its canonical record turns out to be the namesake. A
+// other work. Every read path withholds it; only a use of the title (a client
+// sending its guid) asks for its repair, which drops it when its canonical record turns out to be the namesake. A
 // legacy mapping on a namesake-free title is also withheld. This is the v0.3.9
 // fix for #430 on upgraded servers: the 1962 "Runner" identity is no longer
 // handed to Runner (2026) whose catalogue has a "The Runner" (2026) namesake.
@@ -57,17 +57,15 @@ func TestLegacyNamesakeRowWithheldAndRepaired(t *testing.T) {
 	})
 	defer s.Close()
 	// Inspect the queue and run repair manually without background consumers.
-	s.priority = make(chan core.RatingKey, priorityQueueSize)
+	s.jobs = make(chan core.RatingKey, 8)
 
-	// The namesake legacy row is withheld on every read path.
+	// The namesake legacy row is withheld on every read path, and reads that
+	// list titles queue nothing.
 	if got := s.Cached(ctx, core.MovieKey(770)); got != "" {
 		t.Fatalf("namesake legacy row served by Cached: %q", got)
 	}
 	if got := s.CachedMany(ctx, []core.RatingKey{core.MovieKey(770)})[core.MovieKey(770)]; got != "" {
 		t.Fatalf("namesake legacy row served by CachedMany: %q", got)
-	}
-	if _, err := s.ExactKey(ctx, runnerBad); err == nil {
-		t.Fatal("namesake legacy row served by ExactKey")
 	}
 	// VerifiedRange (the plexwatch import path) must not hand the wrong guid
 	// to the wrong title either.
@@ -84,11 +82,19 @@ func TestLegacyNamesakeRowWithheldAndRepaired(t *testing.T) {
 	if got := s.Cached(ctx, core.MovieKey(550)); got != "" {
 		t.Fatalf("unverified legacy row served: %q", got)
 	}
-
-	// The withheld key is enqueued for priority repair.
-	if !s.prioQueued[core.MovieKey(770)] && len(s.priority) == 0 {
-		t.Fatal("withheld namesake key not enqueued for priority repair")
+	if n := len(s.jobs); n != 0 {
+		t.Fatalf("reads queued %d repairs", n)
 	}
+
+	// A client sending the guid is a use of that title: it is withheld and
+	// queued for repair.
+	if _, err := s.ExactKey(ctx, runnerBad); err == nil {
+		t.Fatal("namesake legacy row served by ExactKey")
+	}
+	if k := <-s.jobs; k != core.MovieKey(770) || !s.force[k] {
+		t.Fatalf("ExactKey queued %v (forced %v), want a forced repair of 770", k, s.force[k])
+	}
+	s.done(core.MovieKey(770))
 
 	// The canonical record for the bad guid is the 1962 namesake, so repair
 	// drops the mapping rather than granting it an identity record.

@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/perfharness"
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
@@ -87,7 +88,7 @@ func seedPerfMatrixPlaylistCoverage(ctx context.Context, db *sql.DB) error {
 
 const matrixAvatarURL = "https://plex.tv/matrix/fixture-avatar.jpg"
 
-func seedPerfMatrixCatalogue(ctx context.Context, db *sql.DB, live, exercisePluginHost bool) error {
+func seedPerfMatrixCatalogue(ctx context.Context, db *sql.DB, live, exercisePluginHost bool, sweep ...perfharness.Scale) error {
 	now := time.Now().UTC()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -107,9 +108,18 @@ func seedPerfMatrixCatalogue(ctx context.Context, db *sql.DB, live, exercisePlug
 		if strings.Contains(q, "?") {
 			at := now
 			if strings.HasPrefix(q, "UPDATE catalog_titles") {
+				if len(sweep) != 0 {
+					at = perfGateNow()
+				}
 				at = at.AddDate(0, 0, 7)
 			}
 			args = []any{at.Unix(), at.Unix()}
+		}
+		if len(sweep) != 0 && strings.HasPrefix(q, "INSERT INTO auth_users") {
+			// Reuse a fixture viewer for the Plex Home role so the sweep's
+			// user count includes every record in the household.
+			q = "UPDATE auth_users SET plex_id=9100,is_home=1 WHERE username='viewer02'"
+			args = nil
 		}
 		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 			return err
@@ -118,7 +128,7 @@ func seedPerfMatrixCatalogue(ctx context.Context, db *sql.DB, live, exercisePlug
 	if err := seedPerfRemotePlugin(ctx, tx, now.Unix(), exercisePluginHost); err != nil {
 		return err
 	}
-	if err := seedPerfMatrixCollections(ctx, tx, now); err != nil {
+	if err := seedPerfMatrixCollections(ctx, tx, now, sweep...); err != nil {
 		return err
 	}
 	if live {
@@ -129,8 +139,16 @@ func seedPerfMatrixCatalogue(ctx context.Context, db *sql.DB, live, exercisePlug
 	return tx.Commit()
 }
 
-func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	for i := range 240 {
+const routeSweepAnchorCollectionMembers = 100
+
+func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time, sweep ...perfharness.Scale) error {
+	count, movies, shows, first := 240, 5000, 5000, 101
+	if len(sweep) != 0 {
+		scale := sweep[0]
+		count *= scale.SweepFactor
+		movies, shows, first = scale.Movies, scale.Shows, 1
+	}
+	for i := range count {
 		kind, media := "movie", core.TypeMovie
 		if i%4 == 0 {
 			kind, media = "show", core.TypeShow
@@ -139,6 +157,9 @@ func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time) e
 			Name: fmt.Sprintf("Fixture collection %03d", i), MediaType: kind,
 			Sort: "source", Refresh: "weekly", BrowseInApps: true,
 			Sources: []core.CollectionSource{{Kind: "titles"}},
+		}
+		if len(sweep) != 0 && i == 1 {
+			spec.Artwork = core.CollectionArtwork{Mode: "custom", URL: "/p.jpg"}
 		}
 		if i%3 != 0 {
 			spec.Folder = fmt.Sprintf("Fixture folder %02d", i/12)
@@ -150,12 +171,19 @@ func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time) e
 				CatalogType: kind, CatalogKey: fmt.Sprintf("fixture-%d", i), CatalogID: fmt.Sprintf("fixture-%d", i),
 			}
 		}
-		keys := make([]core.RatingKey, 48)
+		members := 48
+		if len(sweep) != 0 && i == 1 {
+			// The named collection is used for both pages in the sweep.
+			members = routeSweepAnchorCollectionMembers
+		}
+		keys := make([]core.RatingKey, members)
 		for j := range keys {
-			id := int64(101 + (i*19+j)%5_000)
+			// Sweep reserved the first 100 movie IDs for upcoming titles.
+			movieStart := max(first, 101)
+			id := int64(movieStart + (i*19+j)%max(1, movies-(movieStart-first)))
 			key := core.MovieKey(id)
 			if media == core.TypeShow {
-				key = core.ShowKey(id)
+				key = core.ShowKey(int64(first + (i*19+j)%shows))
 			}
 			keys[j] = key
 			spec.Sources[0].Keys = append(spec.Sources[0].Keys, fmt.Sprint(key))
@@ -179,9 +207,10 @@ func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time) e
 		if i%7 == 0 {
 			mode = 2
 		}
+		// Every member is a shared catalogue title, as a build records.
 		var id int64
-		err = tx.QueryRowContext(ctx, `INSERT INTO collections_specs(spec_json, created_at, updated_at, last_built_at, changed_at, item_count, browse_group, browse_rank, browse_type, browse_mode, build_hash)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, string(doc), now.Unix(), now.Unix(), now.Unix(), now.Unix(), len(keys), group, rank, kind, mode, fmt.Sprintf("matrix-build-%d", i)).Scan(&id)
+		err = tx.QueryRowContext(ctx, `INSERT INTO collections_specs(spec_json, created_at, updated_at, last_built_at, changed_at, item_count, browse_group, browse_rank, browse_type, browse_mode, build_hash, members_plain)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING id`, string(doc), now.Unix(), now.Unix(), now.Unix(), now.Unix(), len(keys), group, rank, kind, mode, fmt.Sprintf("matrix-build-%d", i)).Scan(&id)
 		if err != nil {
 			return err
 		}
@@ -235,8 +264,7 @@ func seedPerfMatrixLive(ctx context.Context, tx *sql.Tx, now time.Time) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES (?,?,?,?,?)",
-				sourceID, id, p.Start.UnixMilli(), p.End.UnixMilli(), string(doc)); err != nil {
+			if _, err := livetvtest.InsertAiring(ctx, tx, sourceID, id, p.Start.UnixMilli(), p.End.UnixMilli(), string(doc)); err != nil {
 				return err
 			}
 		}
@@ -291,9 +319,13 @@ func seedPerfMatrixRows(ctx context.Context, a *App) error {
 func seedPerfMatrixCollectionRow(ctx context.Context, a *App) error {
 	page, _ := a.personalize.Page(ctx, core.PageHome)
 	row := core.Row{
+		ID:        perfharness.VelaCollectionPageRow,
 		Name:      "Matrix collection cards",
 		Source:    core.RowSource{Kind: personalize.SourceCollectionCards, Params: map[string]string{"match": "Fixture collection 001"}},
 		Placement: core.RowPlacement{Mode: core.PlacementAuto},
+		CollectionPage: &core.CollectionPageLayout{Rows: []core.CollectionPageRow{
+			{Source: core.RowSource{Kind: "collection-popular"}},
+		}},
 	}
 	page.Rows = append([]core.Row{row}, page.Rows...)
 	_, err := a.personalize.SavePage(ctx, page)

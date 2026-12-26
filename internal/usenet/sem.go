@@ -40,6 +40,7 @@ type prioSem struct {
 	prefetchBodies map[*context.CancelCauseFunc]struct{}
 	onSaturated    func(active, maxConns, waiting int)
 	onPlaybackWait func(core.PlaybackRead, time.Duration, int, int, int)
+	onRelease      func()
 }
 
 type semWaiter struct {
@@ -186,14 +187,15 @@ func (s *prioSem) TryAcquire(prio core.Priority) bool {
 // tryAcquireSpare takes a live slot for opportunistic work only when nobody
 // waits and another slot stays free for the next viewer (a one-connection
 // pool qualifies only when entirely idle), so that work never makes a
-// viewer queue.
-func (s *prioSem) tryAcquireSpare() bool {
+// viewer queue. A reader already blocked at the head of a full window may
+// use the last free slot, but still yields to queued live work.
+func (s *prioSem) tryAcquireSpare(blocksWindow bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.mustQueueLocked(core.PriorityLive) || !s.grantableLocked(core.PriorityLive) {
 		return false
 	}
-	if s.size > 1 && s.size-s.inUse < 2 {
+	if !blocksWindow && s.size > 1 && s.size-s.inUse < 2 {
 		return false
 	}
 	s.takeLocked(core.PriorityLive)
@@ -239,6 +241,23 @@ func (s *prioSem) donePrefetchBody(cancel *context.CancelCauseFunc) {
 	s.mu.Lock()
 	delete(s.prefetchBodies, cancel)
 	s.mu.Unlock()
+}
+
+// startBackgroundCommand orders the start against live waiters. An admitted
+// STAT batch keeps its slot until the whole batch has finished.
+func (s *prioSem) startBackgroundCommand(cancel *context.CancelCauseFunc, statBatch bool) bool {
+	if cancel == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waiters[core.PriorityLive].Len() != 0 {
+		return false
+	}
+	if statBatch {
+		delete(s.prefetchBodies, cancel)
+	}
+	return true
 }
 
 // Acquire waits for a slot. It returns ctx.Err() if ctx ends first (no slot
@@ -335,6 +354,9 @@ func (s *prioSem) Release(prio core.Priority) {
 	}
 	s.dispatchLocked()
 	s.mu.Unlock()
+	if s.onRelease != nil {
+		s.onRelease()
+	}
 }
 
 // dispatchLocked hands free slots to waiters, most urgent class first.

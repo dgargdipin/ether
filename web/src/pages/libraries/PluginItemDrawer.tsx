@@ -185,7 +185,7 @@ export function PluginItemDrawer({
             </section>
           ) : null}
 
-          {itemRef ? (
+          {itemRef && !kind?.metadataOnly && !library.presentations.metadataOnly ? (
             <section aria-label={t("Matching")}>
               <h3>{t("Matching")}</h3>
               <p className="text-sm text-fg-muted">

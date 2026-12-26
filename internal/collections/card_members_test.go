@@ -37,16 +37,17 @@ func TestCollectionCardSeeksVisibleMixedMembers(t *testing.T) {
 	if _, err = db.ExecContext(e.ctx, "UPDATE collections_specs SET item_count=2,build_hash='test' WHERE id=?", k.TMDB()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.ExecContext(e.ctx, "INSERT INTO collections_members (spec_id,pos,key,shared) VALUES (?,0,?,1),(?,1,?,1)", k.TMDB(), show, k.TMDB(), movie); err != nil {
+	const firstPos, secondPos = int64(1) << 40, int64(1)<<40 + 1<<20
+	if _, err = db.ExecContext(e.ctx, "INSERT INTO collections_members (spec_id,pos,key,shared) VALUES (?,?,?,1),(?,?,?,1)", k.TMDB(), firstPos, show, k.TMDB(), secondPos, movie); err != nil {
 		t.Fatal(err)
 	}
 	owner := &core.User{ID: 1, IsOwner: true}
 	first, rev, err := e.svc.CollectionCardPage(e.ctx, owner, k, -1, 0, 1)
-	if err != nil || len(first) != 1 || first[0].Key != show || rev == "" {
+	if err != nil || len(first) != 1 || first[0].Key != show || first[0].Position != firstPos || rev == "" {
 		t.Fatalf("first page = %v, revision %q, err %v", first, rev, err)
 	}
 	second, _, err := e.svc.CollectionCardPage(e.ctx, owner, k, first[0].Position, 1, 2)
-	if err != nil || len(second) != 1 || second[0].Key != movie {
+	if err != nil || len(second) != 1 || second[0].Key != movie || second[0].Position != secondPos {
 		t.Fatalf("second page = %v, err %v", second, err)
 	}
 	restricted, _, err := e.svc.CollectionCardPage(e.ctx, &core.User{ID: 2}, k, -1, 0, 2)

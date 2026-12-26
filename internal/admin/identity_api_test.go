@@ -230,6 +230,14 @@ func TestPortalPlexLinkCannotAttachAnotherViewer(t *testing.T) {
 	cfg := newStore(t, func(c *config.Config) { c.SetupComplete = true })
 	pollLimiter, _ := identity.NewPollLimiter(db, time.Minute, 120, 60, nil)
 	h := admin.NewHandler(admin.Deps{Config: cfg, LocalIdentity: local, IdentityGrants: grants, IdentityLimiter: limiter, PollLimiter: pollLimiter, SignIn: si, LinkPlex: func(context.Context, int64, string) error { return core.ErrUnauthorized }})
+	for _, path := range []string{"/ether/api/me/pin", "/ether/api/me/link/plex"} {
+		r := req("POST", path, `{}`)
+		r.Host = "invalid host"
+		r.Header.Set("Authorization", "Bearer "+portal)
+		if res := serve(h, r); res.Code != 400 || !strings.Contains(res.Body.String(), "invalid_origin") {
+			t.Fatalf("%s: expected invalid sign-in address, got %d %s", path, res.Code, res.Body)
+		}
+	}
 	r := req("POST", "/ether/api/me/link/plex", `{}`)
 	r.Header.Set("Authorization", "Bearer "+portal)
 	res := serve(h, r)

@@ -748,6 +748,7 @@ func (demuxFixtureTranscoder) ProbeLive(context.Context, string) (*core.MediaInf
 }
 
 func TestDemuxedCMAFOwnedRelayAlignedFirstSegment(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("the relay writes its init segment after the playlist on Windows runners")
 	}
@@ -830,6 +831,7 @@ func TestDemuxedCMAFOwnedRelayAlignedFirstSegment(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var masterHits atomic.Int32
 			master := strings.Join([]string{
 				"#EXTM3U",

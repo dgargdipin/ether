@@ -44,6 +44,78 @@ A listed release with a recorded source failure has
 or session snapshot reflects the recorded health, including for an
 already-open version menu. A subsequent plan event can update that menu.
 
+## SDR display viewport
+
+Check `features.sdrViewport.available` in `GET /vela/v0/capabilities` or
+`capabilities.features.sdrViewport.available` in the `POST /vela/v0/negotiate`
+response. Ether advertises the feature as `{"available": true}` and advances
+the capabilities revision. When the value is `true`, clients can include this
+optional top-level field in the initial `POST /vela/v0/playback` request.
+
+```json
+{"sdrViewport":{"maxWidth":1920,"maxHeight":1080}}
+```
+
+Supply both dimensions as integers of at least 2 pixels. Ether uses the box
+when the selected source is HDR10, HLG or Dolby Vision and `client.hdr`
+declares none of `hdr10`, `hlg` or `dv`. Output fits the box while keeping the
+source aspect ratio and avoiding upscaling. The box also limits the highest
+quality in the playback ladder. SDR sources and clients declaring HDR output
+ignore the box. The existing client size and bitrate limits still apply.
+Ether ignores sdrViewport when the version comes from an explicit or remembered choice.
+
+## Audio shaping
+
+Discover per-play override support from `GET /vela/v0/capabilities`. Ether
+advertises `features.audioShaping: {"available": true}` and advances the
+capabilities revision.
+
+In `POST /vela/v0/playback`, declare which effects the client can apply in
+`client.features.audioShaping`. Each field is optional and defaults to
+`false`. A `true` field delegates that effect to the client for the entire
+play, including when the client switches the effect off locally. Ether skips
+its corresponding filter when choosing the playback path.
+
+```json
+{"client":{"features":{"audioShaping":{"nightMode":true,"dialogueBoost":false,"loudness":true}}},"audioShaping":{"dialogueBoost":"high"}}
+```
+
+The top-level `audioShaping` object is optional. Its fields are
+`nightMode?: boolean`, `dialogueBoost?: "off" | "low" | "high"`, and
+`loudness?: boolean`. Ether uses an override only for an effect the client
+has not declared. Explicit `false` and `"off"` turn the corresponding
+effect off. Omitted fields keep the existing server behavior. Ether has one
+server-side dialogue boost, so `"low"` and `"high"` both enable it. Direct
+trailer and teaser file delivery has no server audio filter path.
+
+The playback plan includes the stored viewer defaults, inherited from the
+owner and then overridden by the viewer. Ether maps enabled dialogue boost
+to `"low"`. These values stay independent of per-play overrides and retain
+the same meaning on direct, remuxed and transcoded delivery.
+
+```json
+{"audioDefaults":{"nightMode":false,"dialogueBoost":"low","loudness":true}}
+```
+
+For video titles, plan `loudness` describes Ether's measurement for the
+selected audio track of the opened source. If that track has no measurement,
+Ether uses the source's default audio track (the first embedded audio track
+when the container has no default flag). Ether omits the field when neither
+track has been measured. Track and version changes refresh this metadata.
+
+Catalogue cards can include `media.loudness` for a measured video title.
+A card has no selected track or version, so it prefers a measured default
+track when known and otherwise uses a measured track for the title. Use the
+plan value for playback. Video measurements use the same shape as measured
+audio titles, including integrated `lufs`, `trackGainDb`, linear `trackPeak`,
+`reference: -18`, and `source: "measured"`.
+
+For an effect delegated to the client, update it locally during playback.
+To change a server-side override during title playback, restart with a new
+`POST /vela/v0/playback` request, a fresh idempotency key, and
+`positionSeconds` set to the current position. Send the desired overrides
+along with the current version and track selections.
+
 ## Observations and events
 
 Send an increasing `sequence`, the current `sourceGeneration` and
@@ -51,6 +123,17 @@ Send an increasing `sequence`, the current `sourceGeneration` and
 `POST /vela/v0/sessions/{id}/observations`. Duplicate or older sequences
 are acknowledged without applying them again. A stale generation returns
 `409 stale_generation`.
+
+Observations can include this optional `audioShaping` object with all four
+fields. Use `appliedBy: "client"` for effects active on the device and
+`appliedBy: "server"` when reporting server effects. Send explicit off
+values to clear the displayed state. The latest accepted report appears in
+the session snapshot. This report feeds Activity and never changes
+conversion or negotiation.
+
+```json
+{"audioShaping":{"nightMode":true,"dialogueBoost":"off","loudness":false,"appliedBy":"client"}}
+```
 
 An accepted observation advances the plan revision and updates the snapshot's
 position, state, and `lastObservationSequence` even when the server suppresses
@@ -185,6 +268,80 @@ stream is opened. Variant playlists can be read without starting an encoder. The
 first initialization or media GET selects a rung. An idle encoder releases
 its slot and already published segments remain available.
 
+For the selected adaptive path, the playback plan carries a `ladder` array
+in the order of the master's `EXT-X-STREAM-INF` entries. It reflects that
+URL's bitrate limit and opening order, including the SDR fallback when
+the master lists one.
+
+```json
+{
+  "ladder": [
+    {"height": 720, "bandwidth": 4000000, "copy": false, "speed": 3.1},
+    {"height": 1080, "bandwidth": 8000000, "copy": false, "speed": 2.4}
+  ]
+}
+```
+
+`height` is in pixels and `bandwidth` is the peak bitrate in bits per second.
+`speed` is the estimated encode speed for this source and rendition. At
+`1.0`, encoding produces one second of video per second. Ether uses the
+same speed evidence when deciding whether a rendition can join the ladder.
+An unknown estimate omits `speed`. A rendition that copies or remuxes the
+video carries `copy: true` and omits `speed`. Vela masters also carry the
+estimate as a numeric `X-ETHER-SPEED` attribute on the matching
+`EXT-X-STREAM-INF` line when speed is known.
+
+After measuring startup, a client can send
+`POST /vela/v0/sessions/{session}/warm` with `{"height": 1080}` or
+`{"variant": 1}`. Use the same authentication and device identity as the
+other session endpoints. The variant index is zero-based in the latest plan's
+`ladder`. A height selects the first matching entry in that order. Send
+exactly one selector. An idempotency key is optional.
+
+A `202` with `{"warming": true}` means Ether accepted the hint and queued
+the warm. Use the rendition's regular media requests to switch. An explicit
+hint can skip the automatic cooldown and replace an automatic warm for a
+different rendition. Ether first checks that the requested warm is needed and
+allowed, then waits for the old warm to release its encoder slot and checks
+again before starting the replacement. Foreground media requests still control
+which rendition plays.
+
+A `202` with `{"warming": false, "reason": "..."}` means Ether skipped the hint.
+The reason can be `adaptive_unavailable`, `variant_unavailable`,
+`warm_not_needed` (for a copy, the active rendition, or a range that needs no
+warm), or `warm_unavailable`. With `warm_unavailable`, Ether also returns a
+`detail` token identifying the guard that refused the warm.
+
+| Detail | What blocked the warm |
+| --- | --- |
+| `command_busy` | Another session command is running. |
+| `adaptive_inactive` | Adaptive warming is unavailable in the transcode session. |
+| `live_input`, `archive_input`, `speculative` | This input or session type cannot warm another rendition. |
+| `quality_pinned` | Playback quality is fixed. |
+| `short_media` | The media is too short for adjacent warming. |
+| `source_limited` | Playback is constrained by a source bitrate limit. |
+| `plan_not_ready` | The transcode plan or segment count is unavailable. |
+| `unsupported_container` | The output format does not support adjacent warming. |
+| `paused`, `stopped` | The session is paused or the session or encoder has stopped. |
+| `input_failed`, `recovering` | The input failed or playback is recovering. |
+| `skip_probing` | Ether is looking for a playable segment past a gap. |
+| `rung_switch_pending` | A foreground rendition change or pending start owns the encoder. |
+| `starting` | An encoder launch is in progress. |
+| `no_current_run` | There is no active encoder run to warm alongside. |
+| `rtx_active` | RTX processing is active. |
+| `drain_not_ready` | Encoder cleanup is still pending, or the wait for a replaced warm ended before cleanup completed. |
+| `handoff` | A playback handoff is in progress. |
+| `warm_in_flight` | Another warm is in progress and this request cannot replace it. |
+| `cpu_high` | CPU usage exceeds the limit for warming. |
+| `transcoding_off` | Video transcoding is disabled. |
+| `no_slot` | Ether could not acquire a spare transcode slot. |
+| `encoder_busy` | The session encoder could not reserve work. |
+
+The automatic warm guard also uses `cooldown` when a warm was queued too
+recently. Explicit hints bypass that guard. Ether logs each refused hint
+at DEBUG and logs a WARN when a session reaches five consecutive refusals.
+An accepted hint resets the session's count.
+
 Jellyfin and Emby clients can request this master with
 `EnableAdaptiveBitrateStreaming=true` on PlaybackInfo or their session's
 `master.m3u8` request.
@@ -296,8 +453,9 @@ extracts only requested windows.
 
 The first request may wait for extraction. Concurrent requests for the same
 window and requests made while extraction capacity is occupied get the retry
-hint. The window error applies to that request. Invalid indices return 400 and
-old or unauthorized grants return 404.
+hint. A PGS request that reaches its extraction deadline also gets the retry
+hint and can request the same window again. Invalid indices return 400 and old
+or unauthorized grants return 404.
 
 When `canBurnIn` is present and true, the client can explicitly request the
 existing fallback:

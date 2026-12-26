@@ -114,6 +114,9 @@ func (i *instance) mutationRoutes() error {
 	if err := i.router.Handle("PUT", "/api/v2/progress/{id}", http.HandlerFunc(i.progressUpdate)); err != nil {
 		return err
 	}
+	if err := i.router.Handle("PUT", "/api/v2/home/dismissals/{surface}/{id}", http.HandlerFunc(i.homeDismissal)); err != nil {
+		return err
+	}
 	for _, e := range []struct{ method, path, kind string }{{"PUT", "/api/v2/not-interested/{id}", "not_interested"}, {"DELETE", "/api/v2/not-interested/{id}", "not_interested"}, {"PUT", "/api/v2/watchlist/{id}", "watchlist"}, {"DELETE", "/api/v2/watchlist/{id}", "watchlist"}, {"PUT", "/api/v2/favorites/{id}", "favorite"}, {"DELETE", "/api/v2/favorites/{id}", "favorite"}, {"POST", "/api/v2/watched/{id}", "watched"}, {"DELETE", "/api/v2/watched/{id}", "watched"}} {
 		kind := e.kind
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.SetPathValue("kind", kind); i.mutation(w, r) })

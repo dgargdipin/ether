@@ -3,12 +3,16 @@ package localmedia_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	_ "github.com/braedonsaunders/ether/internal/libraries" // registers libraries_catalogue_members
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -86,11 +90,21 @@ func TestTwoStrikeMissingAndOffline(t *testing.T) {
 	}
 
 	// A later online scan that completes without the file reappearing
-	// confirms the removal (the scanner emits Missing only once).
+	// keeps the row during the grace period and only then confirms removal.
 	if err := svc.ApplyRootStatus(ctx, localmedia.RootStatus{RootID: "1", Online: true}); err != nil {
 		t.Fatal(err)
 	}
 	testNow = testNow.Add(time.Hour)
+	if err := svc.MarkScanStarted(ctx, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.MarkScanFinished(ctx, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := onlyFile(t, svc, root.ID, "Movie (2020)"); got.ID != f.ID {
+		t.Fatalf("grace period changed file identity: got %d, want %d", got.ID, f.ID)
+	}
+	testNow = testNow.Add(24 * time.Hour)
 	if err := svc.MarkScanStarted(ctx, root.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -193,6 +207,9 @@ func TestLocalReleasesAndOfflineFallback(t *testing.T) {
 	}
 	// The SearchRequest adapter agrees.
 	sr := svc.ReleasesForSearch(ctx, core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{TMDB: 603}, Title: "The Matrix", Year: 1999})
+	if err := svc.CheckPlaybackRelease(ctx, r); err != nil {
+		t.Fatalf("online release eligibility = %v", err)
+	}
 	if len(sr) != 1 || sr[0].Info.Title != "The Matrix" {
 		t.Fatalf("search releases = %v", sr)
 	}
@@ -204,6 +221,17 @@ func TestLocalReleasesAndOfflineFallback(t *testing.T) {
 	rels, _ = svc.LocalReleases(ctx, id, -1, 0)
 	if len(rels) != 0 || svc.HasLocalFile(ctx, id, -1, 0) {
 		t.Fatalf("offline root still offers files: %v", rels)
+	}
+	if err := svc.CheckPlaybackRelease(ctx, r); !errors.Is(err, core.ErrLocalRootOffline) {
+		t.Fatalf("cached release eligibility after root went offline = %v", err)
+	}
+	search := core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{TMDB: 603}}
+	if !svc.HasOfflineFileForSearch(ctx, search) {
+		t.Fatal("matched offline file unavailable as a failure reason")
+	}
+	restricted := core.WithCatalogViewer(ctx, &core.User{ID: 2, AllowedLibraries: []core.LibraryID{1}})
+	if svc.HasOfflineFileForSearch(restricted, search) {
+		t.Fatal("offline reason exposed a file outside the viewer's libraries")
 	}
 }
 
@@ -285,5 +313,120 @@ func TestReappearClearsStrike(t *testing.T) {
 	f := onlyFile(t, svc, root.ID, "d")
 	if f.RelPath != "d/g.mkv" || f.Strikes != 0 || !f.MissingSince.IsZero() {
 		t.Fatalf("reappeared file: %+v", f)
+	}
+}
+
+func TestPlaybackRechecksReconnectedRoot(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		name := "cold"
+		if cached {
+			name = "cached"
+		}
+		t.Run(name, func(t *testing.T) {
+			now := testNow
+			_, svc := openSvcDB(t, localmedia.Options{Now: func() time.Time { return now }})
+			ctx := core.WithExplicitPlay(reqmemo.With(t.Context()))
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "library")
+			const film = "movie.mkv"
+			writeRel(t, dir, film, "film")
+			root, err := svc.CreateRoot(ctx, 7, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addFile(t, svc, root.ID, film, 4, localmedia.KindVideo)
+			matchMovie(t, svc, root.ID, film, localmedia.Proposal{Confidence: 1})
+			search := core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{TMDB: 603}}
+			releases := svc.ReleasesForSearch(ctx, search)
+			if len(releases) != 1 {
+				t.Fatalf("initial releases = %v", releases)
+			}
+			pressPlay := func(ctx context.Context) bool {
+				if cached {
+					return svc.CheckPlaybackRelease(ctx, releases[0]) == nil
+				}
+				return svc.RecheckOfflineFileForSearch(ctx, search)
+			}
+
+			detached := filepath.Join(parent, "detached")
+			if err := os.Rename(dir, detached); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ApplyRootStatus(ctx, localmedia.RootStatus{
+				RootID: strconv.FormatInt(root.ID, 10), Reason: "drive offline",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Seed the negative request memo in the cold path.
+			ctx = core.WithExplicitPlay(reqmemo.With(t.Context()))
+			if len(svc.ReleasesForSearch(ctx, search)) != 0 || pressPlay(ctx) {
+				t.Fatal("disconnected root allowed playback")
+			}
+			if err := os.Rename(detached, dir); err != nil {
+				t.Fatal(err)
+			}
+			if pressPlay(ctx) {
+				t.Fatal("second press bypassed the root's probe rate limit")
+			}
+
+			now = now.Add(4 * time.Second)
+			if !pressPlay(ctx) {
+				t.Fatal("Play did not rediscover the root after reconnection")
+			}
+			if online := svc.ReleasesForSearch(ctx, search); len(online) != 1 || online[0].ID != releases[0].ID {
+				t.Fatalf("recovered root did not yield the same release: %v", online)
+			}
+		})
+	}
+}
+
+// One fixed statement serves any number of episodes in a page.
+func TestEpisodeSidecarPage(t *testing.T) {
+	ctx := context.Background()
+	svc, root := newSvc(t)
+	add(t, svc, root.ID, "show/s01e01.mkv", 1)
+	add(t, svc, root.ID, "show/s01e02.mkv", 2)
+	if err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{
+		{RelPath: "show/s01e01.mkv", Kind: "episode", Confidence: 0.95, Source: "nfo", Season: 1, Episodes: []int{1},
+			Candidates: []localmedia.Candidate{{TMDB: 1396, Kind: "episode"}},
+			Sidecars:   []localmedia.Sidecar{{RelPath: "show/s01e01.en.srt", Language: "en"}}},
+		{RelPath: "show/s01e02.mkv", Kind: "episode", Confidence: 0.95, Source: "nfo", Season: 1, Episodes: []int{2},
+			Candidates: []localmedia.Candidate{{TMDB: 1396, Kind: "episode"}},
+			Sidecars:   []localmedia.Sidecar{{RelPath: "show/s01e02.fr.srt", Language: "fr"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	show := localmedia.IdentityFromIDs(core.IDs{TMDB: 1396}, "episode")
+	targets := []localmedia.EpisodeSidecarTarget{
+		{Identity: show, Season: 1, Episode: 2},
+		{Identity: show, Season: 1, Episode: 3},
+		{Identity: show, Season: 1, Episode: 1},
+		{Identity: localmedia.IdentityFromIDs(core.IDs{TMDB: 7}, "episode"), Season: 1, Episode: 1},
+	}
+	page, err := svc.EpisodeSidecarPage(ctx, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != len(targets) {
+		t.Fatalf("page has %d targets, want %d", len(page), len(targets))
+	}
+	languages := func(target localmedia.EpisodeSidecarTarget) []string {
+		var out []string
+		for _, stream := range page[target] {
+			out = append(out, stream.Language)
+		}
+		return out
+	}
+	if got := languages(targets[0]); len(got) != 1 || got[0] != "fr" {
+		t.Fatalf("S01E02 sidecars = %v, want [fr]", got)
+	}
+	if got := languages(targets[2]); len(got) != 1 || got[0] != "en" {
+		t.Fatalf("S01E01 sidecars = %v, want [en]", got)
+	}
+	if got := languages(targets[1]); len(got) != 0 {
+		t.Fatalf("S01E03 sidecars = %v, want none", got)
+	}
+	if got := languages(targets[3]); len(got) != 0 {
+		t.Fatalf("other show sidecars = %v, want none", got)
 	}
 }

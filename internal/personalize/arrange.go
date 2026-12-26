@@ -603,6 +603,7 @@ func resetPlacement(row core.HomeRow) core.HomeRow {
 		row.Hidden, row.HiddenCode, row.HiddenReason = false, "", ""
 	}
 	row.Slot, row.Pinned = 0, false
+	row.ExplicitLibrary = false
 	row.Layer, row.Mode, row.RowID, row.Why = core.RowLayerEther, "", "", "Fits what this viewer plays"
 	return row
 }
@@ -617,6 +618,7 @@ func applyRule(row *core.HomeRow, p *rule) {
 		return
 	}
 	row.RowID, row.Library, row.Mode, row.Layer = p.RowID, p.Library, p.Mode, p.Layer
+	row.ExplicitLibrary = p.row != nil && len(p.row.Scope.Libraries) > 0
 	row.Look = p.Look
 	row.Why = p.why(p.Slot)
 	if p.Slot > 0 && p.Status == "always" {
@@ -630,8 +632,8 @@ func applyRule(row *core.HomeRow, p *rule) {
 	}
 	if p.Name != "" && !(p.Source == KindWatchlist && row.Hub.TitleMessage != nil &&
 		(core.WatchlistHubAvailable(row.HubID) || core.WatchlistHubComing(row.HubID))) {
-		// A fan-out rule carries the name's template on each derived row;
-		// ordinary rows use the same owner-supplied name without expansion.
+		// Fill "{library}" when the rule belongs to a single library (a fan-out
+		// row, a library page, or a Home row scoped to one library); strip it otherwise.
 		if name := core.FillRowLibraryName(p.Name, p.libraryName); name != "" {
 			row.Title = name
 			row.Hub.Title = name
@@ -639,7 +641,7 @@ func applyRule(row *core.HomeRow, p *rule) {
 			return
 		}
 	}
-	if p.libraryName != "" && isPreparedHomeTitleSource(p.Source) {
+	if p.Library != 0 && p.libraryName != "" && isPreparedHomeTitleSource(p.Source) {
 		row.Title += " " + p.libraryName
 		row.Hub.Title = row.Title
 		row.Hub.TitleMessage = rowtext.Template("{row} {library}", "row", strings.TrimSuffix(row.Title, " "+p.libraryName), "library", p.libraryName)
@@ -654,6 +656,8 @@ func (e *Engine) SetExtraHomeRows(fn func(context.Context, *core.User, core.HubC
 
 func hubKind(id string) string {
 	switch {
+	case pluginFacetHub(id):
+		return KindPluginFacet
 	case strings.Contains(id, "continue"), strings.Contains(id, "inprogress"):
 		return KindContinue
 	case strings.Contains(id, "recentlyadded"):
@@ -758,9 +762,10 @@ func (e *Engine) finalizeHomeRowsForSituation(ctx context.Context, user *core.Us
 	// only titles this viewer could plausibly want (toppicks.go), unless the
 	// page pins it and so wants any available additions.
 	var taste *Taste
-	model, _ := e.pageTasteModel(ctx, user, hc)
-	if model != nil {
-		taste = model.taste
+	if slices.ContainsFunc(rows, func(r core.HomeRow) bool { return r.Kind == KindRecentlyAdded }) {
+		if model, _ := e.pageTasteModel(ctx, user, hc); model != nil {
+			taste = model.taste
+		}
 	}
 	kept := rows[:0]
 	for _, r := range rows {
@@ -855,7 +860,7 @@ func unwatchedRowCounts(ctx context.Context, user *core.User, hc core.HubContext
 }
 
 // pluginDefaultPlan is a plugin library page the owner never saved: its
-// declared shelves (and Continue) in declared order.
+// downloaded shelves in the order their library produced them.
 func (e *Engine) pluginDefaultPlan(pl *pagePlan, rows []core.HomeRow) *pagePlan {
 	if pl == nil || pl.saved {
 		return pl
@@ -866,20 +871,38 @@ func (e *Engine) pluginDefaultPlan(pl *pagePlan, rows []core.HomeRow) *pagePlan 
 	}
 	page := core.RowPage{Key: pl.key, ListOrder: true, Rows: []core.Row{}}
 	for _, r := range rows {
-		src, param := sourceOf(r.HubID, r.Kind)
-		switch src {
-		case SourceShelf:
-			page.Rows = append(page.Rows, core.Row{ID: stableRowID(pl.key, src+param), Source: core.RowSource{Kind: SourceShelf, Params: map[string]string{"shelf": param}},
-				Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: len(page.Rows) + 1, Audience: core.Audience{Mode: core.AudienceEveryone}}})
-		case KindContinue:
-			page.Rows = append(page.Rows, core.Row{ID: stableRowID(pl.key, src), Source: core.RowSource{Kind: KindContinue},
-				Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: len(page.Rows) + 1, Audience: core.Audience{Mode: core.AudienceEveryone}}})
+		if !strings.HasPrefix(r.HubID, "plugin:") {
+			continue
 		}
+		source, param := sourceOf(r.HubID, r.Kind)
+		row := core.Row{
+			ID:     stableRowID(pl.key, r.HubID),
+			Source: core.RowSource{Kind: source},
+			Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: len(page.Rows) + 1,
+				Audience: core.Audience{Mode: core.AudienceEveryone}},
+		}
+		if source == SourceShelf {
+			row.ID = stableRowID(pl.key, source+param)
+			row.Source.Params = map[string]string{"shelf": param}
+		} else if source == KindContinue {
+			row.ID = stableRowID(pl.key, source)
+		} else {
+			// Automatic facet buckets each have their own producer ID.
+			// Bind those IDs directly so the fallback catalogue template
+			// cannot discard them as unknown row sources.
+			row.Source.Kind, row.PickedHub = r.Kind, r.HubID
+			if pluginFacetHub(r.HubID) {
+				row.Source.Kind = KindPluginFacet
+			}
+		}
+		page.Rows = append(page.Rows, row)
 	}
 	if len(page.Rows) == 0 {
 		return pl
 	}
-	return compilePage(page, false, pl.viewer, pl.libraries)
+	compiled := compilePage(page, false, pl.viewer, pl.libraries)
+	compiled.byHub = pl.byHub
+	return compiled
 }
 
 // stableRowID derives a row id for a default page's row, so previews and
@@ -902,8 +925,45 @@ func stableRowID(key core.PageKey, s string) string {
 // HomeRowEnabled checks whether Home shows an app-built row (Continue
 // Watching) for the viewer now.
 func (e *Engine) HomeRowEnabled(ctx context.Context, user *core.User, hc core.HubContext, id string) bool {
+	return e.homeRowEnabled(ctx, user, hc, id, true)
+}
+
+// LegacyLiveHomeEnabled gates the original On Now shelf independently of the default Live now rows.
+func (e *Engine) LegacyLiveHomeEnabled(ctx context.Context, user *core.User, hc core.HubContext) bool {
+	return e.homeRowEnabled(ctx, user, hc, KindLive, false)
+}
+
+func (e *Engine) homeRowEnabled(ctx context.Context, user *core.User, hc core.HubContext, id string, defaultLive bool) bool {
+	ctx = core.WithCatalogViewer(ctx, user)
 	hc.SectionID = 0
-	return e.PageRowEnabled(ctx, user, hc, id)
+	if hc.Now.IsZero() {
+		hc.Now = e.now()
+	}
+	hc.Now = hc.Now.In(e.loc)
+	viewer := userID(user)
+	row := core.HomeRow{HubID: id, Kind: hubKind(id)}
+	pl := e.homeGatePlan(ctx, viewer, row)
+	p := pl.match(row)
+	if p == nil {
+		// The default layout serves Live now through its themed rows.
+		return defaultLive && id == KindLive && !pl.saved
+	}
+	return p.active(viewer, hc)
+}
+
+// LiveDiscoveryEnabled retains the provider's On Now shelf when the legacy
+// Home source is absent. An explicit rule for the legacy source still applies.
+func (e *Engine) LiveDiscoveryEnabled(ctx context.Context, user *core.User, hc core.HubContext) bool {
+	ctx = core.WithCatalogViewer(ctx, user)
+	hc.SectionID = 0
+	if hc.Now.IsZero() {
+		hc.Now = e.now()
+	}
+	hc.Now = hc.Now.In(e.loc)
+	viewer := userID(user)
+	row := core.HomeRow{HubID: KindLive, Kind: KindLive}
+	rule := e.homeGatePlan(ctx, viewer, row).match(row)
+	return rule == nil || rule.active(viewer, hc)
 }
 
 // HomeRowPinnedPosition returns a saved, active slot for the requesting viewer.
@@ -914,25 +974,31 @@ func (e *Engine) HomeRowPinnedPosition(ctx context.Context, user *core.User, hc 
 	}
 	hc.Now = hc.Now.In(e.loc)
 	viewer := userID(user)
-	plan := e.planFor(ctx, viewer, surfHome)
-	if !plan.saved {
+	p, saved := e.homePageCached(ctx)
+	if !saved {
 		return 0
 	}
-	row := plan.match(core.HomeRow{HubID: id, Kind: hubKind(id)})
-	if row == nil || row.Status != "always" || !row.active(viewer, hc) {
+	row := core.HomeRow{HubID: id, Kind: hubKind(id)}
+	_, _, isRowID := pageRowID(row.HubID)
+	if !isRowID && e.rowNeedsEtherOptions(row) {
+		p = e.resolveEtherOptions(ctx, p)
+	}
+	plan := compilePage(p, true, viewer, nil)
+	matched := plan.match(row)
+	if matched == nil || matched.Status != "always" || !matched.active(viewer, hc) {
 		return 0
 	}
-	return row.Slot
+	return matched.Slot
 }
 
 // PageRowEnabled checks the configured visibility of a native activity row
 // without building the page or applying its row count.
 func (e *Engine) PageRowEnabled(ctx context.Context, user *core.User, hc core.HubContext, id string) bool {
-	ctx = core.WithCatalogViewer(ctx, user)
-	section := surfHome
-	if hc.SectionID > 0 {
-		section = librarySectionName(hc.SectionID)
+	if hc.SectionID <= 0 {
+		return e.HomeRowEnabled(ctx, user, hc, id)
 	}
+	ctx = core.WithCatalogViewer(ctx, user)
+	section := librarySectionName(hc.SectionID)
 	if hc.Now.IsZero() {
 		hc.Now = e.now()
 	}
@@ -1083,7 +1149,7 @@ func (e *Engine) withSurfaceRows(ctx context.Context, rows []core.HomeRow, pl *p
 		if _, dup := existing[id]; dup {
 			continue
 		}
-		title := r.Name
+		title := core.FillRowLibraryName(r.Name, r.libraryName)
 		if title == "" {
 			title = info.Title
 		}
@@ -1131,8 +1197,8 @@ func presentationFor(row core.HomeRow, libs map[core.LibraryID]core.PageLibrary,
 		return row.Present
 	}
 	p := core.RowPresentation{RowID: row.RowID, Layout: row.Look.Style, Card: row.Look.Card, Personal: row.Personal,
-		Library: row.Library, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched,
-		HideEpisodeCount: row.Look.EpisodeCount != nil && !*row.Look.EpisodeCount}
+		Library: row.Library, ExplicitLibrary: row.ExplicitLibrary, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched,
+		HideEpisodeCount: row.Look.EpisodeCount != nil && !*row.Look.EpisodeCount, CleanBackdrop: row.Look.CleanBackdrop}
 	if p.Card == "" && (row.Kind == KindContinue || row.Kind == KindUpNext) &&
 		slices.ContainsFunc(row.Items, func(item core.Title) bool { return item.Type == core.TypeEpisode }) {
 		p.Card = "landscape"
@@ -1287,8 +1353,16 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 		hc.SectionID = e.firstSectionID(ctx, section)
 	}
 	pl := e.planFor(ctx, user.ID, e.sectionFor(section, hc))
-	selected, shared := e.modelForPage(ctx, &user, hc, exclusionSig)
+	var selected, shared *userModel
+	needsModel := pl.needsRecommendationModel(user.ID, hc, e.canReadLibraryTopRated(section, hc))
+	if needsModel {
+		selected, shared = e.modelForPage(ctx, &user, hc, exclusionSig, pl.usesSharedChart(user.ID, hc, section))
+	}
 	owner, _ := e.ownerRows(ctx, &user, hc, section, pl, false, selected)
+	e.refillHomeCollections(ctx, &user, hc, section, pl, selected, owner, false)
+	if selected == nil {
+		selected = &userModel{user: user, generic: true, taste: &Taste{}}
+	}
 	models := []*userModel{selected}
 	if shared != nil && shared != selected {
 		models = append(models, shared)
@@ -1301,14 +1375,23 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 	if hc.HomeScoped {
 		scopedLibrary = core.LibraryID(hc.SectionID)
 	}
+	var rated *candRow
+	if rule := pl.match(core.HomeRow{HubID: id, Kind: hubKind(id)}); hubStem(id) == "toprated" || rule != nil && rule.Source == KindTopRated {
+		rated, _ = e.readLibraryTopRated(ctx, &user, section, hc, pl)
+	}
 	for _, mod := range models {
 		if mod == nil {
 			continue
 		}
 		mod, _ = withSharedChart(mod, shared)
-		mod, _, _ = e.libraryCandidates(ctx, &user, section, hc, mod)
+		if needsModel {
+			mod, _, _ = e.libraryCandidates(ctx, &user, section, hc, mod)
+		}
+		mod = withLibraryTopRated(mod, rated, section)
+		placed := append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)...)
+		useUnwatchedHomeCollections(pl, placed)
 		a := &assembly{visit: int64(day), plan: pl, model: mod, user: user, hc: hc, section: section, limit: limit,
-			owner:   append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)...),
+			owner:   placed,
 			allowed: allowed, excluded: excluded, day: day, intent: intent, tune: &tune,
 			metadataRows: func(kind string) bool { return e.metadataRowAvailable(kind, section) }}
 		cands := append(append([]*candRow{}, mod.rows...), a.owner...)
@@ -1429,10 +1512,11 @@ func (e *Engine) hubHiddenTitles(ctx context.Context, viewer *core.User, row *ca
 			return nil, err
 		}
 	}
+	allowed := e.policyFor(ctx, viewer, pool)
 	hidden := make(map[core.RatingKey]bool)
 	for i := range pool {
 		t := &pool[i]
-		if scoped && !members[t.Key] || (e.opts.FilterAvailable != nil && !available[t.Key]) || (e.opts.Allowed != nil && !e.opts.Allowed(viewer, t)) {
+		if scoped && !members[t.Key] || (e.opts.FilterAvailable != nil && !available[t.Key]) || (allowed != nil && !allowed(t)) {
 			hidden[t.Key] = true
 		}
 	}

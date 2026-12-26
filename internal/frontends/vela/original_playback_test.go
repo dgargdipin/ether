@@ -108,7 +108,7 @@ func TestOriginalSecureOriginAssets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	origin := "https://192-168-68-65.server.plex.direct:32550"
+	origin := "https://192-168-1-65.server.plex.direct:32550"
 	i := &instance{ctx: context.Background(), assets: dir, host: frontend.Host{SecureOrigins: func(context.Context, *http.Request) []string { return []string{origin} }}}
 	for _, path := range []string{"/vela", "/vela/watch/movie", "/vela/sw.js"} {
 		r := httptest.NewRequest("GET", origin+path, nil)

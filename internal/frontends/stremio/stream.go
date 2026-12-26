@@ -1,11 +1,9 @@
 package stremio
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
@@ -29,7 +27,7 @@ func (i *instance) resolveCatalogID(r *http.Request, viewer *frontend.Viewer, de
 	}
 	if value, ok := strings.CutPrefix(raw, catalogKeyPrefix); ok {
 		key, err := frontend.ParseRatingKey(value)
-		if err != nil || key.Kind() != kind {
+		if err != nil || (key.Kind() != kind && !key.IsLocalFileKey()) {
 			return 0, ids.ErrInvalid
 		}
 		return key, nil
@@ -147,34 +145,29 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !strings.HasPrefix(lazy, "/sessions/lazy/") {
+	streamURL, ok := frontend.LazyStreamURL(*base, strings.TrimSuffix(base.Path, "/image/"), lazy)
+	if !ok {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	// Stremio-style clients ask for streams when the viewer opens the
 	// stream list, before a pick: resolve and probe now, with the caps the
 	// lazy URL will play with, so the pick does not wait for them.
-	if warm, ok := i.host.LazyStreams.(frontend.LazyStreamWarmer); ok {
-		warm.Warm(ctx, credential, plan)
-	}
-	base.Path = strings.TrimSuffix(base.Path, "/image/") + lazy
-	stream := map[string]any{"name": "Ether", "url": base.String()}
+	frontend.WarmLazyStream(ctx, i.host.LazyStreams, credential, plan)
+	stream := map[string]any{"name": "Ether", "url": streamURL}
 	if label := i.autoVersionName(r, viewer, device, key); label != "" {
 		stream["description"] = label
 	}
 	writeJSON(w, map[string]any{"streams": []any{stream}})
 }
 
-// autoVersionLabelBudget bounds the version lookup for a stream answer; a
-// slow lookup drops the label, never the stream.
-const autoVersionLabelBudget = 1500 * time.Millisecond
-
 // autoVersionName is the name of the version Ether plays (the same label
 // Plex, Jellyfin and Emby show, "Auto · 1080p WEB-DL · DD+ 5.1"), or "" when no version is known yet.
+// It reads the stored versions on the request's own context: no provider
+// wait and no search, so no timer is needed to keep the answer prompt.
 func (i *instance) autoVersionName(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) string {
 	defer frontend.MeasureWait(r.Context(), "stremio.auto_label")()
-	ctx, cancel := context.WithTimeout(r.Context(), autoVersionLabelBudget)
-	defer cancel()
+	ctx := frontend.WithLocalResponse(i.host.Experience.NoProviderWait(r.Context()))
 	detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: key, OmitArtwork: true})
 	if err != nil || len(detail.Versions) == 0 {
 		return ""

@@ -15,6 +15,7 @@ import (
 )
 
 type viewerVideoOffPolicy struct {
+	testListingDefaults
 	disabled map[int64]bool
 }
 

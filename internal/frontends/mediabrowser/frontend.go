@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/activity"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/conformance"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/webclient"
@@ -87,6 +89,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 	}()
 	if err := publicRoutes(r, func() PublicInfo {
 		current := info
+		current.SetupComplete = host.Identity.SetupComplete()
 		if host.Config != nil {
 			current.ServerName = frontend.AdvertisedName(host.Config())
 		}
@@ -203,6 +206,9 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 	if err := inst.playbackRoutes(); err != nil {
 		return nil, err
 	}
+	if err := r.Handle(http.MethodGet, "/GetUtcTime", http.HandlerFunc(inst.utcTime)); err != nil {
+		return nil, err
+	}
 	if err := inst.syncPlayRoutes(); err != nil {
 		return nil, err
 	}
@@ -229,23 +235,27 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 }
 
 type instance struct {
-	protocol    frontend.Protocol
-	life        context.Context
-	cancel      context.CancelFunc
-	workMu      sync.Mutex
-	work        sync.WaitGroup
-	host        frontend.Host
-	info        PublicInfo
-	router      *route.Router
-	pages       *browseCache
-	itemJSON    itemJSONCache
-	bookFiles   bookFileCache
-	listed      listedParents
-	credits     playCredits
-	personal    personalIdentityCache
-	views       viewFactCache
-	extraClient *http.Client
-	extraGrants extraStreamGrants
+	detailBursts  frontend.DetailBurstTracker
+	protocol      frontend.Protocol
+	life          context.Context
+	cancel        context.CancelFunc
+	workMu        sync.Mutex
+	work          activity.Tracker
+	host          frontend.Host
+	info          PublicInfo
+	router        *route.Router
+	pages         *browseCache
+	homeBuilds    mediaHomeCache
+	itemJSON      itemJSONCache
+	bookFiles     bookFileCache
+	listed        listedParents
+	credits       playCredits
+	personal      personalIdentityCache
+	views         viewFactCache
+	extraClient   *http.Client
+	extraGrants   extraStreamGrants
+	introsPlaying frontend.PrerollSequences
+	introStarts   introStarts
 	// webClient installs and serves the official Jellyfin Web build. Nil on
 	// Emby and when the host supplies no clients directory.
 	webClient               *webclient.Installer
@@ -256,8 +266,10 @@ type instance struct {
 	// listed subtitle tracks (see subtitle_lists.go).
 	subtitleLists  subtitleListShown
 	timelineMisses timelineMissLog
-	findroidOffers findroidOffers
-	rokuSegments   rokuSegmentSources
+	// clientLogUploads counts client log uploads being read or stored.
+	clientLogUploads atomic.Int32
+	findroidOffers   findroidOffers
+	rokuSegments     rokuSegmentSources
 	// plays counts foreground play preparations; background saves wait for
 	// them (see play_preparation.go). Nil never waits.
 	plays *playPreparations
@@ -290,6 +302,7 @@ func (i *instance) Handler() http.Handler {
 		}
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Expose-Headers", frontend.EncoderPacedHeader)
 		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
 		h.Set("Access-Control-Allow-Headers", "Accept, Accept-Language, Authorization, Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Content-Length, Content-MD5, Content-Range, Content-Type, Date, Host, If-Match, If-Modified-Since, If-None-Match, If-Unmodified-Since, Origin, OriginToken, Pragma, Range, Slug, Transfer-Encoding, Want-Digest, X-MediaBrowser-Token, X-Emby-Token, X-Emby-Client, X-Emby-Client-Version, X-Emby-Device-Id, X-Emby-Device-Name, X-Emby-Authorization, X-MediaBrowser-Client, X-MediaBrowser-Device-Id, X-Emby-Device-Screen-Resolution, X-Emby-Device-Pixel-Ratio, X-MediaBrowser-Device-Screen-Resolution, X-MediaBrowser-Device-Pixel-Ratio")
 		h.Set("Access-Control-Allow-Private-Network", "true")
@@ -338,8 +351,23 @@ func (i *instance) startBackground(run func(context.Context)) bool {
 	if i.life.Err() != nil {
 		return false
 	}
-	i.work.Go(func() { run(i.life) })
+	i.work.Add()
+	go func() {
+		defer i.work.Done()
+		run(i.life)
+	}()
 	return true
+}
+
+// BackgroundBusy includes delayed row credits before their worker starts.
+func (i *instance) BackgroundBusy() int {
+	i.personal.mu.Lock()
+	pending := len(i.personal.pending)
+	i.personal.mu.Unlock()
+	if i.work.Idle() != nil {
+		pending++
+	}
+	return pending
 }
 
 func (i *instance) Close(context.Context) error {
@@ -350,7 +378,26 @@ func (i *instance) Close(context.Context) error {
 	if i.personal.issueTimer != nil {
 		i.personal.issueTimer.Stop()
 	}
+	pending := i.takePersonalCreditsLocked()
 	i.personal.mu.Unlock()
-	i.work.Wait()
+	for _, credit := range pending {
+		credit.done()
+	}
+	i.flushBackground()
 	return nil
+}
+
+// flushBackground waits for the current batch of admitted workers without
+// canceling it. Delayed credits enter the tracker when their timer fires.
+func (i *instance) flushBackground() {
+	if idle := i.work.Idle(); idle != nil {
+		<-idle
+	}
+}
+
+func (i *instance) BackgroundSignals() []<-chan struct{} {
+	i.personal.mu.Lock()
+	pending := i.personal.creditsReady
+	i.personal.mu.Unlock()
+	return []<-chan struct{}{pending, i.work.Idle()}
 }

@@ -42,7 +42,7 @@ func TestPartialStaysUnreadableUntilCommitAndResumesAcrossReopen(t *testing.T) {
 	if err := p1.Reset(PartialMeta{ETag: `"v1"`, ContentLength: int64(len(payload))}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p1.Write(payload[:split]); err != nil {
+	if _, err := p1.Writer(ctx).Write(payload[:split]); err != nil {
 		t.Fatal(err)
 	}
 	if err := p1.Close(); err != nil {
@@ -83,7 +83,7 @@ func TestPartialStaysUnreadableUntilCommitAndResumesAcrossReopen(t *testing.T) {
 	if p2.Size() != int64(split) || p2.Meta().ETag != `"v1"` || p2.Meta().ContentLength != int64(len(payload)) {
 		t.Fatalf("reopened partial = size:%d meta:%+v, want size:%d etag:\"v1\" cl:%d", p2.Size(), p2.Meta(), split, len(payload))
 	}
-	if _, err := p2.Write(payload[split:]); err != nil {
+	if _, err := p2.Writer(ctx).Write(payload[split:]); err != nil {
 		t.Fatal(err)
 	}
 	res, err := p2.Commit(ctx, "archive.zip")
@@ -147,7 +147,7 @@ func TestPartialQuotaDiskFloorEvictionAndLocking(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exceeding the disk free-space floor (4 KiB headroom) must fail with ErrTooLarge.
-	if _, err := p.Write(bytes.Repeat([]byte("a"), 5000)); !errors.Is(err, ErrTooLarge) {
+	if _, err := p.Writer(ctx).Write(bytes.Repeat([]byte("a"), 5000)); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("write past disk floor err = %v, want ErrTooLarge", err)
 	}
 	_ = p.Discard()
@@ -162,10 +162,10 @@ func TestPartialQuotaDiskFloorEvictionAndLocking(t *testing.T) {
 	if err := p2.Reset(PartialMeta{ETag: `"e2"`, ContentLength: 9000}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p2.Write(bytes.Repeat([]byte("b"), 4096)); err != nil {
+	if _, err := p2.Writer(ctx).Write(bytes.Repeat([]byte("b"), 4096)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p2.Write(bytes.Repeat([]byte("c"), 5000)); !errors.Is(err, ErrTooLarge) {
+	if _, err := p2.Writer(ctx).Write(bytes.Repeat([]byte("c"), 5000)); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("write past namespace quota err = %v, want ErrTooLarge", err)
 	}
 	_ = p2.Discard()
@@ -183,7 +183,7 @@ func TestPartialQuotaDiskFloorEvictionAndLocking(t *testing.T) {
 	if err := idle.Reset(PartialMeta{ETag: `"idle"`, ContentLength: 6000}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := idle.Write(bytes.Repeat([]byte("i"), 3000)); err != nil {
+	if _, err := idle.Writer(ctx).Write(bytes.Repeat([]byte("i"), 3000)); err != nil {
 		t.Fatal(err)
 	}
 	_ = idle.Close() // now idle (unlocked)
@@ -209,7 +209,7 @@ func TestPartialQuotaDiskFloorEvictionAndLocking(t *testing.T) {
 	if err := first.Reset(PartialMeta{ETag: `"lock"`, ContentLength: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.Write([]byte("hello-")); err != nil {
+	if _, err := first.Writer(ctx).Write([]byte("hello-")); err != nil {
 		t.Fatal(err)
 	}
 	secondAcquired := make(chan int64, 1)

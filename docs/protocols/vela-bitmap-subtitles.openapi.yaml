@@ -44,7 +44,7 @@ paths:
             video/x-matroska:
               schema: { type: string, format: binary }
         "202":
-          description: Extraction is pending or busy.
+          description: Extraction is pending, busy, or reached the PGS request deadline. Retry the same window.
           headers:
             Retry-After:
               schema: { type: integer, const: 1 }

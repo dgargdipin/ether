@@ -171,7 +171,7 @@ export function APIKeysSection({ id }: { id: "jellyfin" | "emby" }) {
               </Button>
             </div>
           ) : (
-            <div className="flex w-full justify-end gap-2">
+            <div className="flex w-full flex-wrap justify-end gap-2">
               <Button type="button" variant="outline" disabled={creating} onClick={closeCreate}>
                 {t("Cancel")}
               </Button>

@@ -18,6 +18,7 @@ import (
 // role from one index range: Liked Songs never reads a movie, and nothing
 // reads the library.
 func init() {
+	store.Register("favorites", 5, `CREATE INDEX favorites_untyped_title ON favorites_items(subject_id) WHERE kind='title' AND role='';`)
 	store.Register("favorites", 2, `
 ALTER TABLE favorites_items ADD COLUMN role TEXT NOT NULL DEFAULT '';
 CREATE INDEX favorites_role ON favorites_items(viewer_id,kind,role,sort_order,added_at DESC,subject_id);
@@ -117,8 +118,7 @@ func (s *Service) repairRoles(ctx context.Context, ids []string) error {
 	return nil
 }
 
-// BackfillRoles assigns roles to title favorites written before roles were
-// recorded. It runs during startup, after stored media kinds are available.
+// BackfillRoles assigns roles to title favorites written before roles were recorded.
 func (s *Service) BackfillRoles(ctx context.Context) error {
 	if s.o.TitleRole == nil {
 		return nil
@@ -126,8 +126,9 @@ func (s *Service) BackfillRoles(ctx context.Context) error {
 	const batch = 200
 	after := ""
 	for {
-		rows, err := s.o.DB.QueryContext(ctx, `SELECT DISTINCT subject_id FROM favorites_items
-			WHERE kind='title' AND role='' AND subject_id>? ORDER BY subject_id LIMIT ?`, after, batch)
+		query := `SELECT DISTINCT subject_id FROM favorites_items
+			WHERE kind='title' AND role='' AND subject_id>?`
+		rows, err := s.o.DB.QueryContext(ctx, query+" ORDER BY subject_id LIMIT ?", after, batch)
 		if err != nil {
 			return err
 		}

@@ -8,8 +8,20 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+// liveAudioFilters keeps explicit Vela overrides with the rendition through retunes.
+func liveAudioFilters(caps core.ClientCaps, channels int) []string {
+	return (trackprefs.Rules{}).AudioFiltersForPlayback(channels, caps.LiveAudioProcessing)
+}
+
+func liveAudioOptions(info core.MediaInfo, caps core.ClientCaps) core.DecideOptions {
+	return core.DecideOptions{AudioStream: -1, SubtitleStream: -1,
+		AudioFilters: liveAudioFilters(caps, transcode.SelectedAudioChannels(info, -1)),
+	}
+}
 
 // relayPlan decides a relay's output for the viewer: standard TS or
 // fragmented MP4 HLS, keeping the viewer's codec, HDR and quality ceilings
@@ -19,7 +31,9 @@ func (s *Service) relayPlan(ss *session, info core.MediaInfo) (dec core.Decision
 	caps := relayCaps(ss.caps)
 	videoEncode := s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode)
 	tc := s.transcoder()
-	opts := core.DecideOptions{DirectStream: !ss.info.Channel.Transcode || !videoEncode, AudioStream: -1, SubtitleStream: -1, ForceAudioEncode: ss.caps.LiveRecoveryEncode}
+	opts := liveAudioOptions(info, caps)
+	opts.DirectStream = !ss.info.Channel.Transcode || !videoEncode
+	opts.ForceAudioEncode = ss.caps.LiveRecoveryEncode
 	dec = tc.Decide(info, caps, opts)
 	if videoEncode && !dec.VideoCopy && dec.VideoCodec == "hevc" && ss.caps.SupportsVideo("h264") &&
 		(len(caps.TranscodeVideoCodecs) == 0 || slices.Contains(caps.TranscodeVideoCodecs, "h264")) {

@@ -4,14 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// trackOrderKey packs parent, normalized disc and track position into one
+// TrackOrderKey packs parent, normalized disc and track position into one
 // index key. References cannot contain '!', which sorts before ID characters.
-func trackOrderKey(item core.KindItem, parent string) string {
+func TrackOrderKey(item core.KindItem, parent string) string {
 	position, _ := extractIndexAndDisplay(item)
 	return fmt.Sprintf("%s!%019d%019d", parent, max(1, extractDiscNumber(item)), max(0, position))
 }
@@ -42,7 +43,13 @@ DROP TRIGGER IF EXISTS plugin_collection_track_order_sync ON plugin_items;
 CREATE TRIGGER plugin_collection_track_order_sync AFTER INSERT OR UPDATE OF track_order ON plugin_items
 FOR EACH ROW EXECUTE FUNCTION plugin_sync_collection_track_order();
 `))
-	store.RegisterRestore("pluginitems_track_order", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	store.RegisterRestore("pluginitems_track_order", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		// A dump from version 58 on carries every item's track order, kept
+		// by the writers and the collection triggers. Only an older dump
+		// needs it computed.
+		if store.RestoreSourceVersion(ctx, "pluginitems") >= version {
+			return nil, nil
+		}
 		return backfillTrackOrder, nil
 	})
 }
@@ -70,8 +77,9 @@ func installTrackOrder(dialect store.Dialect, collation, triggers string) func(c
 				{"plugin_items_level", "library_id,level"},
 				{"plugin_items_children", "library_id,parent_ref"},
 			} {
-				if _, err := tx.ExecContext(ctx, fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s_track_order_%s ON plugin_items(%s,track_order %s,item_ref %s)",
-					scope.name, dir, scope.columns, dir, dir)); err != nil {
+				ddl := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s_track_order_%s ON plugin_items(%s,track_order %s,item_ref %s)",
+					scope.name, dir, scope.columns, dir, dir)
+				if _, err := tx.ExecContext(ctx, store.WithoutRetired(dialect, ddl)); err != nil {
 					return err
 				}
 			}
@@ -97,7 +105,7 @@ func backfillTrackOrder(ctx context.Context, tx *sql.Tx) error {
 	const batchSize = 500
 	cursor := ""
 	for {
-		rows, err := tx.QueryContext(ctx, "SELECT "+itemCols+" FROM plugin_items WHERE item_ref > ? AND track_order='' ORDER BY item_ref LIMIT ?", cursor, batchSize)
+		rows, err := tx.QueryContext(ctx, "SELECT "+itemColsBeforeFlags+", 0 FROM plugin_items WHERE item_ref > ? AND track_order='' ORDER BY item_ref LIMIT ?", cursor, batchSize)
 		if err != nil {
 			return err
 		}
@@ -115,11 +123,18 @@ func backfillTrackOrder(ctx context.Context, tx *sql.Tx) error {
 		if err != nil {
 			return err
 		}
-		for _, item := range items {
-			if _, err := tx.ExecContext(ctx, "UPDATE plugin_items SET track_order=? WHERE item_ref=?", storedTrackOrder(item), string(item.Ref)); err != nil {
+		if len(items) > 0 {
+			args := make([]any, 0, 2*len(items))
+			for _, item := range items {
+				args = append(args, string(item.Ref), storedTrackOrder(item))
+			}
+			values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS TEXT)),", len(items)), ",")
+			if _, err := tx.ExecContext(ctx, `WITH orders(ref, sort_key) AS (VALUES `+values+`)
+				UPDATE plugin_items AS i SET track_order=orders.sort_key
+				FROM orders WHERE i.item_ref=orders.ref`, args...); err != nil {
 				return err
 			}
-			cursor = string(item.Ref)
+			cursor = string(items[len(items)-1].Ref)
 		}
 		if len(items) < batchSize {
 			break
@@ -139,5 +154,5 @@ func storedTrackOrder(item core.KindItem) string {
 		pluginID, kind, _, _ := item.Ref.Parse()
 		parent = string(core.NewItemRef(pluginID, kind, item.ParentID))
 	}
-	return trackOrderKey(item, parent)
+	return TrackOrderKey(item, parent)
 }

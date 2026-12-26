@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/libpath"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 type directoryKey struct {
@@ -22,6 +23,7 @@ type directoryKey struct {
 type directoryIndex struct {
 	entries []resource
 	byName  map[string]resource
+	until   time.Time
 }
 
 type directoryBuild struct {
@@ -96,8 +98,11 @@ func (i *instance) directory(r *http.Request, viewer *frontend.Viewer, device fr
 			c.building = make(map[directoryKey]*directoryBuild)
 		}
 		if index, ok := c.ready.Get(key); ok {
-			c.mu.Unlock()
-			return index, nil
+			if responseexpiry.Valid(index.until, i.host.BrowseClock()) {
+				c.mu.Unlock()
+				return index, nil
+			}
+			c.ready.Remove(key)
 		}
 		build := c.building[key]
 		if build == nil {
@@ -112,13 +117,17 @@ func (i *instance) directory(r *http.Request, viewer *frontend.Viewer, device fr
 				defer c.work.Done()
 				ctx, cancel := context.WithTimeout(c.ctx, 2*time.Minute)
 				defer cancel()
+				ctx, expiry, cacheable := i.host.TrackBrowseExpiry(ctx)
 				build.index, build.err = i.buildDirectory(r.WithContext(ctx), viewer, device, node)
+				if cacheable && build.index != nil {
+					build.index.until = expiry.Until()
+				}
 				current, err := i.directoryKey(ctx, viewer, device, node)
 				if build.err == nil {
 					build.err = err
 				}
 				c.mu.Lock()
-				if build.err == nil && current == key {
+				if build.err == nil && current == key && cacheable && responseexpiry.Valid(build.index.until, i.host.BrowseClock()) {
 					c.ready.Add(key, build.index)
 				}
 				delete(c.building, key)
@@ -135,7 +144,7 @@ func (i *instance) directory(r *http.Request, viewer *frontend.Viewer, device fr
 			if err != nil {
 				return nil, err
 			}
-			if key == current {
+			if key == current && (build.err != nil || responseexpiry.Valid(build.index.until, i.host.BrowseClock())) {
 				return build.index, build.err
 			}
 		}

@@ -3,150 +3,114 @@ package store
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"sync"
 	"time"
 )
+
+const BackupRead = "a backup"
 
 // A long read (the integrity check, a backup's VACUUM INTO) holds one SQLite
 // read snapshot for its whole run. While it does, the checkpointer cannot
 // copy frames past it and the WAL cannot restart, so a bulk writer running
 // beside it grows the WAL without bound and every read searches a larger
-// WAL index. Long reads therefore announce themselves, and bulk writers
-// (WaitWALBudget) hold off until they finish and the checkpoint has drained.
+// WAL index. Long reads therefore announce themselves: the end of one is an
+// event for the WAL's reclaimer (wal_hold.go), so bulk writers held for the
+// WAL (WaitWALBudget) start again as soon as it has been truncated.
 // Interactive writes never wait here.
-type longReads struct {
-	mu      sync.Mutex
-	active  map[*longRead]struct{}
-	changed chan struct{} // closed and replaced whenever a long read ends
-}
-
-type longRead struct {
-	label   string
-	started time.Time
-}
-
-var (
-	longReadsMu sync.Mutex
-	longReadsBy = map[*sql.DB]*longReads{}
-)
-
-func longReadsFor(db *sql.DB) *longReads {
-	longReadsMu.Lock()
-	defer longReadsMu.Unlock()
-	lr := longReadsBy[db]
-	if lr == nil {
-		lr = &longReads{active: map[*longRead]struct{}{}, changed: make(chan struct{})}
-		longReadsBy[db] = lr
-	}
-	return lr
-}
-
 // BeginLongRead marks a read that holds one snapshot of the whole database,
-// named by label in a bulk writer's wait error. The returned func ends it.
-func BeginLongRead(db *sql.DB, label string) func() {
-	if db == nil || DialectOf(db) == Postgres {
+// so upgrades and the WAL reclaimer can report what they are waiting for.
+// The returned func ends it and wakes the reclaimer.
+func BeginLongRead(db *sql.DB, reason string) func() {
+	pool := sqlitePoolOf(db)
+	if pool == nil || pool.gate == nil {
 		return func() {}
 	}
-	lr := longReadsFor(db)
-	r := &longRead{label: label, started: time.Now()}
-	lr.mu.Lock()
-	lr.active[r] = struct{}{}
-	lr.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			lr.mu.Lock()
-			delete(lr.active, r)
-			close(lr.changed)
-			lr.changed = make(chan struct{})
-			lr.mu.Unlock()
-		})
+	gate := pool.gate
+	done := make(chan struct{})
+	gate.mu.Lock()
+	if gate.walLongReads == nil {
+		gate.walLongReads = make(map[chan struct{}]string)
 	}
+	gate.walLongReads[done] = reason
+	gate.mu.Unlock()
+	return sync.OnceFunc(func() {
+		gate.mu.Lock()
+		delete(gate.walLongReads, done)
+		if len(gate.walLongReads) == 0 {
+			gate.walReadEnded = time.Now()
+		}
+		close(done)
+		gate.mu.Unlock()
+		gate.kickReclaim()
+	})
 }
 
-// oldest is the longest-running long read, if any, and a channel closed when
-// any long read ends.
-func (lr *longReads) oldest() (*longRead, <-chan struct{}) {
-	lr.mu.Lock()
-	defer lr.mu.Unlock()
-	var first *longRead
-	for r := range lr.active {
-		if first == nil || r.started.Before(first.started) {
-			first = r
+// LongReadHoldsWAL reports an announced read of the whole database (BeginLongRead), a
+// backup's for example, which keeps the write-ahead log for as long as it takes.
+func LongReadHoldsWAL(ctx context.Context, db *sql.DB) bool {
+	gate := gateOfDB(ctx, db)
+	if gate == nil {
+		return false
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	return len(gate.walLongReads) > 0
+}
+
+// longReadLocked returns one of the known readers, preferring a backup.
+// The caller holds g.mu.
+func (g *writeGate) longReadLocked() (wait chan struct{}, reason string) {
+	for done, name := range g.walLongReads {
+		wait, reason = done, name
+		if reason == BackupRead {
+			break
 		}
 	}
-	return first, lr.changed
+	return wait, reason
 }
 
-// WALBlockedError is a bulk write that waited walWaitMax for the WAL to
-// drain. Reader names the long read in the way when this process knows it.
-type WALBlockedError struct {
-	Pending int
-	Waited  time.Duration
-	Reader  string
-}
-
-func (e *WALBlockedError) Error() string {
-	by := "a long-running reader"
-	if e.Reader != "" {
-		by = e.Reader
+func (g *writeGate) awaitLongReads(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		wait, _ := g.longReadLocked()
+		g.mu.Unlock()
+		if wait == nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait:
+		}
 	}
-	return fmt.Sprintf("sqlite: bulk writes paused for %s: the WAL cannot be recycled while held by %s (%d frames)", e.Waited.Round(time.Second), by, e.Pending)
 }
 
-// walWaitMax bounds how long a bulk writer waits for the checkpoint; past
-// it the writer reports WALBlockedError so a stuck reader is visible.
-var walWaitMax = 15 * time.Minute
-
-// walWaitPoll spaces the WAL re-checks while a reader we do not know of
-// (another process, a long request) holds the checkpoint back.
-const walWaitPoll = time.Second
-
-// WaitWALBudget is the bulk writers' back-pressure: it returns once no long
-// read is running and both the uncheckpointed and active frames are within
-// budget, waiting and checkpointing as needed. A long read this
-// process announced is waited out however long it runs: it ends on its own,
-// and an integrity check of a large database on a slow disk can take more
-// than walWaitMax. Only time held back by a reader we do not know of
-// counts toward walWaitMax, past which it returns WALBlockedError (naming
-// the reader when it is ours, which a long read just ended can still be).
-// Cancelling ctx returns its error. PostgreSQL returns at once.
+// WaitWALBudget is the bulk writers' back-pressure between batches. It
+// returns at once within budget or in maintenance. Under the pre-migrate
+// snapshot fence only background bulk writers wait for the copy to end.
+// Once checkpoints are allowed again the WAL holds
+// chunk turns, as the end of a chunk's turn over the budget does
+// (wal_hold.go), and the writer waits for that hold to end. The gate's
+// reclaimer copies and truncates the WAL after each event that could let it
+// (a writer's turn ending, a connection coming back, an announced long read
+// ending, the runtime checkpointer's pass), so nothing here polls, and
+// nothing gives up after a fixed time: a reader that keeps the WAL for long
+// is reported as what it is (SetWALHoldReporter) while the writer keeps
+// waiting. Cancelling ctx returns its error. PostgreSQL returns at once.
 func WaitWALBudget(ctx context.Context, db *sql.DB) error {
 	if db == nil || DialectOf(db) == Postgres {
 		return nil
 	}
-	lr := longReadsFor(db)
-	var blocked time.Duration
-	last := ""
-	for {
-		reader, ended := lr.oldest()
-		if reader != nil {
-			last = reader.label
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ended:
-			}
-			continue
-		}
-		over, pending, err := walOverBudget(ctx, db, journalSizeLimit)
-		if err != nil || !over {
+	gate := gateOfDB(ctx, db)
+	if SQLiteBackgroundWriter(ctx) && QueryStatsFrom(ctx) == nil {
+		if err := gate.waitSnapshotWAL(ctx); err != nil {
 			return err
 		}
-		if blocked >= walWaitMax {
-			return &WALBlockedError{Pending: pending, Waited: blocked, Reader: last}
-		}
-		step := min(walWaitPoll, walWaitMax-blocked)
-		t := time.NewTimer(step)
-		select {
-		case <-ctx.Done():
-			t.Stop()
+	}
+	if gate.holdForBulkWrite() {
+		if err := gate.awaitWAL(ctx); err != nil {
 			return ctx.Err()
-		case <-ended:
-			t.Stop()
-		case <-t.C:
-			blocked += step
 		}
 	}
+	return nil
 }

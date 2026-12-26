@@ -208,6 +208,7 @@ export interface PMSStepAsideExplanation {
   missing: string[];
   missingMore: number;
   scanState: string;
+  unreachableSince?: number;
 }
 
 /** Explain why one movie or show is hidden or still showing. */

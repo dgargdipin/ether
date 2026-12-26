@@ -81,6 +81,14 @@ func LookupStreamList(ctx context.Context, m Manifest, req core.SearchRequest, a
 		add(absolute)
 		aliasSlots--
 	}
+	if req.Type == core.TypeEpisode && req.EpisodeCrosswalk != nil {
+		for _, n := range core.EpisodeAliases(req) {
+			if look, ok := LookupStreams(ctx, m, core.AliasSearchRequest(req, n), anime, specials); ok && !seen[key(look)] {
+				add(look)
+				aliasSlots--
+			}
+		}
+	}
 	if req.Type != core.TypeEpisode || !req.ReleaseAliasesOnly {
 		if look, ok := LookupStreams(ctx, m, req, anime, specials); ok && !seen[key(look)] {
 			add(look)
@@ -92,7 +100,7 @@ func LookupStreamList(ctx context.Context, m Manifest, req core.SearchRequest, a
 	}
 	if req.Type == core.TypeEpisode {
 		for _, n := range core.EpisodeAliases(req) {
-			if aliasSlots == 0 {
+			if aliasSlots <= 0 {
 				break
 			}
 			if hasAbs && n == absAlias {

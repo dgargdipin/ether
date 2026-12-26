@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 const channelReadyTTL = 5 * time.Minute
@@ -32,8 +34,16 @@ func (s *Service) ReadyChannelRelease(ctx context.Context, req core.ResolveReque
 		if pin, _ := s.pinForResolve(req); pin != nil {
 			results = withRelease(results, pin.Release)
 		}
-		if vc := s.viewerTitleChoiceForResolve(req, channelExcludeSet(req.Exclude)); vc != nil {
+		if vc := s.viewerTitleChoiceForResolve(ctx, req, channelExcludeSet(req.Exclude, req.SetAsideSlow)); vc != nil {
 			results = withRelease(results, vc.Release)
+		}
+	}
+	if req.Client.ChannelPreloadMaxHeight() == 2160 {
+		// The shared discovery cache does not contain viewer-scoped file
+		// inventory. Re-read that inventory also when opening an exact ID.
+		results = s.stripNativeLocalFiles(results)
+		for _, r := range s.nativeLocalFilesFor(ctx, req) {
+			results = withRelease(results, r)
 		}
 	}
 	return s.readyChannelFrom(ctx, req, results)
@@ -49,13 +59,19 @@ func (s *Service) ReadyRememberedChannelRelease(ctx context.Context, req core.Re
 	return got, ok
 }
 
-func channelExcludeSet(ids []string) map[string]bool {
-	if len(ids) == 0 {
+func channelExcludeSet(lists ...[]string) map[string]bool {
+	total := 0
+	for _, ids := range lists {
+		total += len(ids)
+	}
+	if total == 0 {
 		return nil
 	}
-	out := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		out[id] = true
+	out := make(map[string]bool, total)
+	for _, ids := range lists {
+		for _, id := range ids {
+			out[id] = true
+		}
 	}
 	return out
 }
@@ -75,15 +91,26 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 		route = &usenetRouting{only: cfg.SourceAlwaysFirst, preferLocal: core.IsAutoVersionSelector(req.Prefer)}
 		results = expandReleaseFallbacks(results)
 	}
-	exclude := channelExcludeSet(req.Exclude)
+	exclude := channelExcludeSet(req.Exclude, req.SetAsideSlow)
 	explicitPrefer := req.Prefer != "" && !core.IsAutoVersionSelector(req.Prefer)
 	profile := SelectProfileForTitle(s.qualityCfg(), req.Client, req.User, req.Title, s.membershipFor(ctx, req.Title))
+	uhdOpening := req.Client.ChannelPreloadMaxHeight() == 2160
 
+	publication := releasepolicy.MoviePublicationFor(req.Title, s.now())
 	eligible := func(r core.Release, requireVerified bool) bool {
 		if explicitPrefer && r.ID != req.Prefer || exclude[r.ID] || excludedByRelease(req.ExcludeReleases, r) ||
 			r.Size <= 0 || r.Info.FullSeason || s.isBadRelease(r) || s.recentlyFailedRelease(r) ||
-			!s.ChannelSourceAllowed(r, req.Client, req.Title) {
+			!s.ChannelSourceAllowed(ctx, r, req.Client, req.Title) || publication.Reject(r) != "" {
 			return false
+		}
+		if uhdOpening && (max(r.Info.Height, releaseparse.Parse(r.Name).Height) < 2160 ||
+			(usenetOnlyConfigured(cfg) && r.Protocol != core.ProtocolUsenet)) {
+			return false
+		}
+		if uhdOpening && (r.GrantedLocalFile() || s.knownCached(r)) {
+			// Opening still applies the normal provider health check and
+			// validates the actual streams before handing them to playout.
+			return true
 		}
 		if requireVerified {
 			at, ok := s.verifiedAtRelease(ctx, r)
@@ -126,9 +153,9 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	}
 
 	// Saved viewer version choices lead ordinary ranking when ready.
-	if vc := s.viewerTitleChoiceForResolve(req, exclude); vc != nil && route.allowsExplicit(vc.Release) {
+	if vc := s.viewerTitleChoiceForResolve(ctx, req, exclude); vc != nil && route.allowsExplicit(vc.Release) {
 		if idx := slices.IndexFunc(results, func(r core.Release) bool { return r.ID == vc.Release.ID }); idx >= 0 && eligible(results[idx], true) &&
-			s.rememberedChoiceRejectReason(results[idx], sreq, exclude) == "" {
+			s.rememberedChoiceRejectReason(results[idx], s.withBroadcastEpisodes(ctx, sreq, results[idx:idx+1]), exclude) == "" {
 			vReq := req
 			vReq.Prefer, vReq.PreferredOnly = results[idx].ID, true
 			rankProfile := profile
@@ -179,27 +206,32 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	return pick(fallback, true)
 }
 
-// ResolveReadyChannel opens exactly the locally verified candidate selected by
-// the channel race, after checking for a preferred local file on Auto.
+// ResolveReadyChannel opens a ready candidate selected by the channel race.
+// An ordinary Auto tune first checks for a preferred local file.
 func (s *Service) ResolveReadyChannel(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
-	pin, pinNote := s.pinForResolve(req)
-	if pinNote == pinSkippedByRoutingNote {
-		s.notePinSkippedByRouting(context.WithValue(ctx, requestBookkeepingKey{}, true), req, pinNote)
-	}
-	if req.Title != nil && core.IsAutoVersionSelector(req.Prefer) && pin == nil {
-		search := s.searchRequest(ctx, req.Title)
-		if s.mayHaveLocalFileFor(ctx, search) {
-			profile := SelectProfileForTitle(s.qualityCfg(), req.Client, req.User, req.Title, s.membershipFor(ctx, req.Title))
-			ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
-			trace := Trace{}
-			if res, _, _ := s.resolveLocalFileFirst(ctx, req, search, profile, s.localFilesFor(ctx, search), &trace); res != nil {
-				return res, nil
-			}
-		}
+	exactUHD := req.Client.OpensReadyUHDChannelSource()
+	if exactUHD {
 		req.Prefer = req.Client.BroadcastReadyRelease
+	} else {
+		pin, pinNote := s.pinForResolve(req)
+		if pinNote == pinSkippedByRoutingNote {
+			s.notePinSkippedByRouting(context.WithValue(ctx, requestBookkeepingKey{}, true), req, pinNote)
+		}
+		if req.Title != nil && core.IsAutoVersionSelector(req.Prefer) && pin == nil {
+			search := s.searchRequest(ctx, req.Title)
+			if s.mayHaveLocalFileFor(ctx, search) {
+				profile := SelectProfileForTitle(s.qualityCfg(), req.Client, req.User, req.Title, s.membershipFor(ctx, req.Title))
+				ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+				trace := Trace{}
+				if res, _, _ := s.resolveLocalFileFirst(ctx, req, search, profile, s.localFilesFor(ctx, search), &trace); res != nil {
+					return res, nil
+				}
+			}
+			req.Prefer = req.Client.BroadcastReadyRelease
+		}
 	}
 	r, ok := s.ReadyChannelRelease(ctx, req)
-	if !ok {
+	if !ok || (exactUHD && r.ID != req.Prefer) {
 		return nil, core.ErrNotAvailable
 	}
 	payload, err := s.fetchPlaybackCandidate(core.WithoutOnDemandStreams(ctx), r)

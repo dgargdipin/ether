@@ -44,6 +44,30 @@ func HLSCopyPeakKbps(info core.MediaInfo, segDur time.Duration) int {
 	return max(peak, avg)*11/10 + 16
 }
 
+// VerifiedCopyPeakKbps requires measured GOP evidence covering the source.
+func VerifiedCopyPeakKbps(info core.MediaInfo, segDur time.Duration) int {
+	if segDur <= 0 {
+		segDur = defaultHLSSegment
+	}
+	peak, ok := indexedPeakKbps(info, max(copyPeakWindowMin, segDur/2))
+	if !ok {
+		return 0
+	}
+	return max(peak, SourceBitrateKbps(info))*11/10 + 16
+}
+
+// HLSVideoSize returns the output display dimensions of a video decision.
+func HLSVideoSize(info core.MediaInfo, d core.Decision) (int, int) {
+	v := info.Video()
+	if v == nil {
+		return 0, 0
+	}
+	if d.VideoCopy {
+		return displaySize(v)
+	}
+	return decisionOutputSize(v, d)
+}
+
 // indexedPeakKbps is the highest bit rate over runs of consecutive GOPs
 // spanning at least window, from a keyframe index that covers the title.
 func indexedPeakKbps(info core.MediaInfo, window time.Duration) (int, bool) {
@@ -101,6 +125,22 @@ func encodedHLSPeakKbps(info core.MediaInfo, d core.Decision, rate rateControl, 
 	if rate.BufsizeKbps > 0 {
 		buffer = rate.BufsizeKbps
 	}
-	bits := float64(maxrate+decisionAudioKbps(info, d)) + float64(buffer)/duration.Seconds()
-	return int(math.Ceil(bits*11/10)) + 16
+	bits := float64(maxrate+hlsAudioPeakKbps(info, d)) + float64(buffer)/duration.Seconds()
+	return hlsMuxKbps(bits)
+}
+
+// hlsMuxKbps adds proportional framing/packetisation and fixed per-second
+// mux overhead. Keep the same allowance in the encoder's inverse calculation.
+func hlsMuxKbps(payload float64) int {
+	return int(math.Ceil(payload*11/10)) + 16
+}
+
+// AAC's encoder bitrate is a long-term target. Allow short AAC bursts
+// independently of the video's VBV and container bytes.
+func hlsAudioPeakKbps(info core.MediaInfo, d core.Decision) int {
+	audio := decisionAudioKbps(info, d)
+	if !d.AudioCopy && (d.AudioCodec == "aac" || d.AudioCodec == "") {
+		return audio + (audio+9)/10
+	}
+	return audio
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/stremio"
 )
@@ -106,11 +107,13 @@ type SourceStats struct {
 }
 
 type pluginUsage struct {
-	searchTimes []time.Time
-	grabTimes   []time.Time
-	searches    int64
-	grabs       int64
-	failures    int64
+	pendingSearches, pendingKeep int
+	searchTimes                  []time.Time
+	keepSearchTimes              []time.Time
+	grabTimes                    []time.Time
+	searches                     int64
+	grabs                        int64
+	failures                     int64
 }
 
 // StreamSources adapts enabled `stream_source` plugins into a core.Indexer
@@ -221,9 +224,11 @@ func (s *StreamSources) Stats(ctx context.Context) []SourceStats {
 	return out
 }
 
-// HasEnabledPlugins reports whether at least one stream_source plugin is enabled.
+// HasEnabledPlugins reports whether an enabled plugin can serve shared searches.
 func (s *StreamSources) HasEnabledPlugins(ctx context.Context) bool {
-	return len(s.enabledPlugins(ctx)) > 0
+	return slices.ContainsFunc(s.enabledPlugins(ctx), func(r plugins.Record) bool {
+		return r.Manifest.SourceScope() == "shared"
+	})
 }
 
 // MissingSources implements the debrid/resolver sourceInventory contract.
@@ -296,7 +301,7 @@ func (s *StreamSources) folderPluginIDs(ctx context.Context) ([]string, bool) {
 	complete := true
 	var ids []string
 	for _, rec := range records {
-		if !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapStreamSource) ||
+		if !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapStreamSource) || rec.Manifest.SourceScope() == "own" ||
 			rec.Manifest.Ether == nil || !strings.EqualFold(rec.Manifest.Ether.Permissions.Folders, "read") {
 			continue
 		}
@@ -335,7 +340,7 @@ func (s *StreamSources) MayHaveLocalFile(ctx context.Context, req core.SearchReq
 func isReservedLocalGUID(guid string) bool {
 	// "arr-file:" is retired (0.4): no code mints it, and an
 	// untrusted source must never smuggle one in.
-	return strings.HasPrefix(guid, "local-file:") || strings.HasPrefix(guid, "arr-file:")
+	return core.IsReservedLocalGUID(guid)
 }
 
 func dropReservedLocalGUIDs(rels []core.Release) []core.Release {
@@ -614,7 +619,7 @@ func (s *StreamSources) prepareDirectURL(ctx context.Context, r core.Release, ra
 		return nil, fmt.Errorf("plugin stream %q invalid url: %w", r.Name, core.ErrSourceUnavailable)
 	}
 	if mgr := s.manager(); mgr != nil {
-		if err := mgr.CheckIndexerNetwork(u.Hostname()); err != nil {
+		if err := mgr.CheckIndexerURL(u); err != nil {
 			return nil, err
 		}
 	}
@@ -798,12 +803,46 @@ func (s *StreamSources) remoteFileSize(ctx context.Context, id, file string) (in
 // filepath.EvalSymlinks on both root and target) to a regular file inside one
 // of the owner-granted folder roots.
 func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath string) (string, os.FileInfo, error) {
+	folders, err := s.localFileFolders(ctx, pluginID)
+	if err != nil {
+		return "", nil, err
+	}
+	return validateGrantedFile(ctx, pluginID, rawPath, folders)
+}
+
+func (s *StreamSources) localFileFolders(ctx context.Context, pluginID string) ([]string, error) {
 	s.mu.RLock()
 	mgr := s.mgr
 	s.mu.RUnlock()
 	if mgr == nil {
-		return "", nil, plugins.ErrUnavailable
+		return nil, plugins.ErrUnavailable
 	}
+	rec, err := mgr.Get(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	if !rec.Enabled {
+		return nil, plugins.ErrDisabled
+	}
+	if rec.Manifest.Ether == nil || rec.Manifest.RuntimeKind() != "hosted" || rec.Manifest.Ether.Permissions.Folders != "read" {
+		return nil, fmt.Errorf("%w: plugin does not declare folders: read permission", plugins.ErrPermissionDenied)
+	}
+	grants, err := mgr.GrantsOf(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	for _, rev := range grants.Revoked {
+		if rev == "folders" {
+			return nil, fmt.Errorf("%w: folders permission is revoked", plugins.ErrPermissionDenied)
+		}
+	}
+	if len(grants.Folders) == 0 {
+		return nil, fmt.Errorf("%w: no folders granted to plugin", plugins.ErrPermissionDenied)
+	}
+	return grants.Folders, nil
+}
+
+func validateGrantedFile(ctx context.Context, pluginID, rawPath string, folders []string) (string, os.FileInfo, error) {
 	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" {
 		return "", nil, fmt.Errorf("%w: empty file path", plugins.ErrPermissionDenied)
@@ -814,35 +853,12 @@ func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath
 		}
 	}
 
-	rec, err := mgr.Get(ctx, pluginID)
-	if err != nil {
-		return "", nil, err
-	}
-	if !rec.Enabled {
-		return "", nil, plugins.ErrDisabled
-	}
-	if rec.Manifest.Ether == nil || rec.Manifest.RuntimeKind() != "hosted" || rec.Manifest.Ether.Permissions.Folders != "read" {
-		return "", nil, fmt.Errorf("%w: plugin does not declare folders: read permission", plugins.ErrPermissionDenied)
-	}
-	grants, err := mgr.GrantsOf(ctx, pluginID)
-	if err != nil {
-		return "", nil, err
-	}
-	for _, rev := range grants.Revoked {
-		if rev == "folders" {
-			return "", nil, fmt.Errorf("%w: folders permission is revoked", plugins.ErrPermissionDenied)
-		}
-	}
-	if len(grants.Folders) == 0 {
-		return "", nil, fmt.Errorf("%w: no folders granted to plugin", plugins.ErrPermissionDenied)
-	}
-
 	type validated struct {
 		path string
 		info os.FileInfo
 	}
-	res, err := runFSWithContext(ctx, nil, func() (validated, error) {
-		for _, root := range grants.Folders {
+	res, err := runGrantedFileIO(ctx, nil, func() (validated, error) {
+		for _, root := range folders {
 			root = strings.TrimSpace(root)
 			if root == "" {
 				continue
@@ -881,7 +897,7 @@ func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath
 				_ = rootFS.Close()
 				continue
 			}
-			f, err := rootFS.Open(rel)
+			f, err := encguard.KeepOpen(rootFS.Open(rel))
 			_ = rootFS.Close()
 			if err != nil {
 				continue
@@ -899,6 +915,13 @@ func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath
 		return "", nil, err
 	}
 	return res.path, res.info, nil
+}
+
+func runGrantedFileIO[T any](ctx context.Context, cleanup func(T), fn func() (T, error)) (T, error) {
+	if ctx != nil && core.LocalStartupIOAllowed(ctx) {
+		return core.RunLocalStartupIO(ctx, nil, cleanup, fn)
+	}
+	return runFSWithContext(ctx, cleanup, fn)
 }
 
 func runFSWithContext[T any](ctx context.Context, cleanup func(T), fn func() (T, error)) (T, error) {
@@ -958,7 +981,7 @@ func (s *StreamSources) openGrantedLocalFile(ctx context.Context, pluginID, reso
 			return nil, plugins.ErrPermissionDenied
 		}
 	}
-	return runFSWithContext(ctx, func(f *os.File) {
+	return runGrantedFileIO(ctx, func(f *os.File) {
 		if f != nil {
 			_ = f.Close()
 		}
@@ -976,7 +999,7 @@ func (s *StreamSources) openGrantedLocalFile(ctx context.Context, pluginID, reso
 			if err != nil {
 				continue
 			}
-			f, err := fs.Open(rel)
+			f, err := encguard.KeepOpen(fs.Open(rel))
 			_ = fs.Close()
 			if err == nil {
 				return f, nil
@@ -1003,7 +1026,7 @@ func (s *StreamSources) enabledPlugins(ctx context.Context) []plugins.Record {
 		if !r.Enabled {
 			continue
 		}
-		if r.Manifest.EffectiveEther().Kind != plugins.KindSource || !r.Manifest.HasCapability(plugins.CapStreamSource) {
+		if !r.Manifest.HasCapability(plugins.CapStreamSource) {
 			continue
 		}
 		out = append(out, r)
@@ -1031,25 +1054,60 @@ func (s *StreamSources) enabledPlugins(ctx context.Context) []plugins.Record {
 	return out
 }
 
-func (s *StreamSources) spendSearch(ctx context.Context, rec plugins.Record) error {
-	if err := core.SpendBackground(ctx, "search", rec.ID, 1); err != nil {
+// Hold allowance while reserving the indexer hit. No mutex is held
+// across budget I/O and neither refusal consumes the other budget.
+func (s *StreamSources) spendSearch(ctx context.Context, rec plugins.Record, reserve func(context.Context, string) error) error {
+	settle, err := core.ReserveBackground(ctx, "search", rec.ID, 1)
+	if err != nil {
 		return err
 	}
+	var sent int64
+	defer func() { settle(sent) }()
 	lim := parseLimits(rec.Manifest)
+	keep := core.KeepWork(ctx)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now()
 	u := s.usageForLocked(rec.ID)
+	full := func(times []time.Time, pending, share int) bool {
+		hourly := countSince(times, now.Add(-time.Hour)) + pending
+		return lim.SearchPerHour > 0 && hourly >= lim.SearchPerHour/share ||
+			lim.Searches > 0 && hourly >= lim.Searches/share ||
+			lim.DailySearches > 0 && len(times)+pending >= lim.DailySearches/share
+	}
 	u.searchTimes = pruneTimes(u.searchTimes, now.Add(-24*time.Hour))
-	hourly := countSince(u.searchTimes, now.Add(-time.Hour))
-	daily := len(u.searchTimes)
-	if (lim.SearchPerHour > 0 && hourly >= lim.SearchPerHour) ||
-		(lim.Searches > 0 && hourly >= lim.Searches) ||
-		(lim.DailySearches > 0 && daily >= lim.DailySearches) {
+	u.keepSearchTimes = pruneTimes(u.keepSearchTimes, now.Add(-24*time.Hour))
+	if full(u.searchTimes, u.pendingSearches, 1) {
+		s.mu.Unlock()
 		return core.ErrBudgetExhausted
+	}
+	if keep && full(u.keepSearchTimes, u.pendingKeep, 2) {
+		// Only Keep's half is spent; playback is still answered.
+		until := keepHalfFreeAt(u.keepSearchTimes, lim, now)
+		s.mu.Unlock()
+		return &core.KeepShareError{Kind: core.KeepCoverageSourceShare, Until: until, Err: core.ErrBudgetExhausted}
+	}
+	u.pendingSearches++
+	if keep {
+		u.pendingKeep++
+	}
+	s.mu.Unlock()
+	err = reserve(ctx, "hit")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u.pendingSearches--
+	if keep {
+		u.pendingKeep--
+	}
+	if err != nil {
+		return err
+	}
+	now = s.now()
+	if keep {
+		u.keepSearchTimes = append(u.keepSearchTimes, now)
 	}
 	u.searchTimes = append(u.searchTimes, now)
 	u.searches++
+	sent = 1
 	return nil
 }
 
@@ -1115,6 +1173,37 @@ func parseLimits(man plugins.Manifest) sourceLimits {
 	var lim sourceLimits
 	_ = json.Unmarshal(man.Ether.Contributes.Source.Limits, &lim)
 	return lim
+}
+
+// keepHalfFreeAt is when enough of Keep's searches leave their windows for
+// Keep's half of every declared limit to have room again; zero when that
+// cannot be told (searches still pending).
+func keepHalfFreeAt(times []time.Time, lim sourceLimits, now time.Time) time.Time {
+	var at time.Time
+	room := func(window time.Duration, limit int) {
+		half := limit / 2
+		if half <= 0 {
+			return
+		}
+		var in []time.Time
+		for _, t := range times {
+			if !t.Before(now.Add(-window)) {
+				in = append(in, t)
+			}
+		}
+		if len(in) < half {
+			return
+		}
+		slices.SortFunc(in, func(a, b time.Time) int { return a.Compare(b) })
+		// The window counts a search until strictly after it has aged out.
+		if free := in[len(in)-half].Add(window + time.Second); free.After(at) {
+			at = free
+		}
+	}
+	room(time.Hour, lim.SearchPerHour)
+	room(time.Hour, lim.Searches)
+	room(24*time.Hour, lim.DailySearches)
+	return at
 }
 
 func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
@@ -1279,6 +1368,7 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 		}
 		return &localFileSource{
 			file:      f,
+			path:      resolved,
 			size:      fi.Size(),
 			name:      name,
 			releaseID: relID,
@@ -1389,6 +1479,7 @@ func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte
 
 type localFileSource struct {
 	file      *os.File
+	path      string
 	size      int64
 	name      string
 	releaseID string
@@ -1397,6 +1488,7 @@ type localFileSource struct {
 
 var (
 	_ core.MediaSource     = (*localFileSource)(nil)
+	_ core.ContextReaderAt = (*localFileSource)(nil)
 	_ core.LocalFileSource = (*localFileSource)(nil)
 	_ core.OriginSource    = (*localFileSource)(nil)
 )
@@ -1405,12 +1497,29 @@ func (l *localFileSource) ReadAt(p []byte, off int64) (int, error) {
 	return l.file.ReadAt(p, off)
 }
 
-func (l *localFileSource) Size() int64         { return l.size }
-func (l *localFileSource) Name() string        { return l.name }
-func (l *localFileSource) ReleaseID() string   { return l.releaseID }
-func (l *localFileSource) Close() error        { return l.file.Close() }
-func (l *localFileSource) LocalFile() *os.File { return l.file }
-func (l *localFileSource) Origin() string      { return l.origin }
+func (l *localFileSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return l.file.ReadAt(p, off)
+}
+
+func (l *localFileSource) ReadLocalStartup(ctx context.Context) error {
+	_, err := core.RunLocalStartupIO(ctx, nil, nil, func() (struct{}, error) {
+		return struct{}{}, core.ReadLocalStartupByte(l)
+	})
+	return err
+}
+
+func (l *localFileSource) Size() int64           { return l.size }
+func (l *localFileSource) Name() string          { return l.name }
+func (l *localFileSource) ReleaseID() string     { return l.releaseID }
+func (l *localFileSource) Close() error          { return l.file.Close() }
+func (l *localFileSource) LocalFile() *os.File   { return l.file }
+func (l *localFileSource) LocalFilePath() string { return l.path }
+func (l *localFileSource) Origin() string        { return l.origin }
 
 // remoteFileSource rechecks grants and requests only the requested byte window
 // for every ReadAt. It cannot expose a local file handle on this host.
@@ -1421,7 +1530,23 @@ type remoteFileSource struct {
 	closed                                atomic.Bool
 }
 
+var (
+	_ core.MediaSource     = (*remoteFileSource)(nil)
+	_ core.ContextReaderAt = (*remoteFileSource)(nil)
+	_ core.OriginSource    = (*remoteFileSource)(nil)
+)
+
 func (s *remoteFileSource) ReadAt(p []byte, off int64) (int, error) {
+	return s.ReadAtContext(context.Background(), p, off)
+}
+
+func (s *remoteFileSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if s.closed.Load() {
 		return 0, os.ErrClosed
 	}
@@ -1438,9 +1563,9 @@ func (s *remoteFileSource) ReadAt(p []byte, off int64) (int, error) {
 	if want > s.size-off {
 		want = s.size - off
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	resp, body, err := s.sources.remoteRange(ctx, s.plugin, s.file, off, off+want-1)
+	resp, body, err := s.sources.remoteRange(rctx, s.plugin, s.file, off, off+want-1)
 	if err != nil {
 		return 0, err
 	}

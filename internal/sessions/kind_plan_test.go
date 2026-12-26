@@ -17,9 +17,13 @@ type kindPlayback struct {
 	fakePlayback
 	info     core.MediaInfo
 	prepared int
+	inspect  func(context.Context)
 }
 
-func (k *kindPlayback) PrepareKind(_ context.Context, u *core.User, in core.KindInput, c core.ClientCaps) (*core.PlaySession, error) {
+func (k *kindPlayback) PrepareKind(ctx context.Context, u *core.User, in core.KindInput, c core.ClientCaps) (*core.PlaySession, error) {
+	if k.inspect != nil {
+		k.inspect(ctx)
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for _, p := range k.sessions {
@@ -204,5 +208,64 @@ func TestPlanKindResolveDoesNotBlockTimelineOrStop(t *testing.T) {
 	close(release)
 	if err := <-coldDone; !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("cold plan after releasing resolve: %v", err)
+	}
+}
+
+func TestVelaKindPlanPassesAudioDeliveryDecisionToSourceOpen(t *testing.T) {
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := NewEventBus(nil, active)
+	t.Cleanup(events.Close)
+	info := core.MediaInfo{
+		Container: "flac", Duration: time.Minute, Size: 10 << 20,
+		Streams: []core.StreamInfo{{Type: "audio", Codec: "flac", Channels: 2, SampleRate: 96000, BitDepth: 24}},
+	}
+	pb := &kindPlayback{
+		fakePlayback: fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4},
+		info:         info,
+	}
+	var openedWithDecision core.DecisionKind
+	pb.inspect = func(ctx context.Context) {
+		decision, ok := core.PlaybackSourceDecision(ctx)
+		if ok && decision.Decide != nil {
+			openedWithDecision = decision.Decide(info, &core.Resolution{
+				Release: core.Release{Protocol: core.ProtocolHTTP},
+			}).Kind
+		}
+	}
+	b, err := NewBroker(BrokerDeps{
+		SurfacePolicy: testSessionPolicy, Events: events, Playback: pb, Transcoder: profileTranscoder{},
+		Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 },
+		OnTimeline:   func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		KindSource: func(_ context.Context, _ *core.Viewer, key core.RatingKey) (*core.KindInput, error) {
+			return &core.KindInput{
+				Title: &core.Title{Key: key, Type: core.TypeMovie, MediaClass: core.MediaClassMusic, Title: "Plugin audio"},
+				Open:  func(context.Context) (core.MediaSource, error) { return nil, core.ErrNotAvailable },
+			}, nil
+		},
+		Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+			return nil, core.ErrNotFound
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close(context.Background()) })
+
+	plan, err := b.Plan(t.Context(), frontend.PlanRequest{
+		Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "vela"}, Protocol: "vela", Item: core.PluginKey(7),
+		Caps: core.ClientCaps{
+			ClientID: "vela", Product: "Vela Web", Containers: []string{"flac"}, AudioCodecs: []string{"flac"},
+			Profiles: &core.ClientCapabilityProfiles{
+				DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "audio", Containers: []string{"flac"}, AudioCodecs: []string{"flac"}}},
+			},
+		},
+		Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, AudioStream: -1, SubtitleStream: -1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if openedWithDecision != core.DecisionDirectPlay || plan.Decision.Kind != openedWithDecision {
+		t.Fatalf("source-open decision = %q, plan decision = %q, want direct play", openedWithDecision, plan.Decision.Kind)
 	}
 }

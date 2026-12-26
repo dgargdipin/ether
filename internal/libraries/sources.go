@@ -2,7 +2,9 @@ package libraries
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"slices"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -27,19 +29,72 @@ CREATE TABLE libraries_catalogue_state (source_id TEXT PRIMARY KEY, refreshed BI
 	store.RegisterDialect("libraries", 5, store.Postgres, migration)
 	store.Register("libraries", 6, `ALTER TABLE libraries_catalogue_state ADD COLUMN item_count BIGINT NOT NULL DEFAULT 0;`)
 	store.RegisterDialect("libraries", 6, store.Postgres, `ALTER TABLE libraries_catalogue_state ADD COLUMN item_count BIGINT NOT NULL DEFAULT 0;`)
+	const mig18 = `ALTER TABLE libraries_catalogue_state ADD COLUMN kind_counts TEXT NOT NULL DEFAULT '';`
+	store.Register("libraries", 18, mig18)
+	store.RegisterDialect("libraries", 18, store.Postgres, mig18)
+	// Local catalogue membership stores the matched title key when the file
+	// is matched. Unmatched personal entries have their own published keys.
+	const component = "libraries_search_source_keys"
+	store.RegisterAfter(component, "libraries")
+	store.Register(component, 1, `CREATE VIEW libraries_search_local_titles AS
+		SELECT source_id,key AS canonical_key FROM libraries_catalogue_members
+		WHERE source_id LIKE 'local:%';`)
 }
+
+// SourcesChanged publishes changes committed by a coordinated settings update.
+func (s *Service) SourcesChanged() { s.changed() }
 
 // SetSources records validated registry references. Validation against enabled
 // declarations belongs to the application registry, outside the library store.
 func (s *Service) SetSources(ctx context.Context, id core.LibraryID, sources []string) error {
-	if len(sources) == 0 {
-		return ErrInvalid
-	}
-	data, err := json.Marshal(sources)
+	return s.EditSources(ctx, id, sources, nil)
+}
+
+// EditSources optionally writes newly declared roots in the same transaction.
+func (s *Service) EditSources(ctx context.Context, id core.LibraryID, sources []string, attach func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE libraries SET sources=?, updated_at=? WHERE id=?`, string(data), s.now().Unix(), int64(id))
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "UPDATE libraries SET sources=sources WHERE id=?", id); err != nil {
+		return err
+	}
+	var raw string
+	if err := tx.QueryRowContext(ctx, "SELECT sources FROM libraries WHERE id=? AND deleted=0", id).Scan(&raw); err != nil {
+		return err
+	}
+	var current []string
+	if err := json.Unmarshal([]byte(raw), &current); err != nil {
+		return err
+	}
+	// Root mutations own folder declarations. Keep the committed roots even
+	// when a source edit was opened before a folder was added or removed.
+	next := slices.DeleteFunc(slices.Clone(sources), core.IsFolderSource)
+	for _, source := range current {
+		if core.IsFolderSource(source) {
+			next = append(next, source)
+		}
+	}
+	if len(next) > 32 {
+		return ErrInvalid
+	}
+	if next == nil {
+		next = []string{}
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE libraries SET sources=?, updated_at=? WHERE id=?`, string(data), s.now().Unix(), int64(id)); err != nil {
+		return err
+	}
+	if attach != nil {
+		if err := attach(tx); err != nil {
+			return err
+		}
+	}
+	err = tx.Commit()
 	if err == nil {
 		s.changed()
 		if debuggate.Enabled(ctx, s.log) {
@@ -53,16 +108,16 @@ func defaultSources(lib core.Library) []string {
 	if lib.Source == core.LibraryCollection {
 		return []string{"collection:" + strconv.FormatInt(lib.CollectionID, 10)}
 	}
-	if lib.Source == core.LibraryLocalFolders {
-		return []string{core.LocalCatalogueSource(lib.ID)}
-	}
-	if len(lib.Sources) > 0 {
+	if len(lib.Sources) > 0 || lib.Source == core.LibraryCatalog && lib.Sources != nil {
 		return lib.Sources
 	}
 	if lib.Source == core.LibraryPlugin {
 		return []string{"plugin:" + lib.PluginID + ":" + lib.KindKey}
 	}
 	typ := lib.MediaType
+	if typ == "" {
+		return []string{"tmdb-movies", "tmdb-tv"}
+	}
 	if typ == core.TypeShow {
 		return []string{"tmdb-tv"}
 	}
@@ -79,7 +134,10 @@ func (s *Service) SourceMember(ctx context.Context, lib core.Library, key core.R
 			return true, nil
 		}
 	}
-	for _, id := range lib.Sources {
+	for _, id := range lib.BrowseSources() {
+		if id == string(core.MetadataManual) {
+			id = core.ManualMembershipSource(lib.ID)
+		}
 		var n int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM libraries_catalogue_members WHERE source_id=? AND key=?`, core.CatalogueSourceStorageKey(id), int64(key)).Scan(&n); err != nil {
 			return false, err
@@ -88,7 +146,7 @@ func (s *Service) SourceMember(ctx context.Context, lib core.Library, key core.R
 			return true, nil
 		}
 	}
-	return len(lib.Sources) == 0, nil
+	return len(lib.Sources) == 0 && lib.Source != core.LibraryCatalog, nil
 }
 
 func (s *Service) SetCollection(ctx context.Context, id core.LibraryID, collectionID int64) error {

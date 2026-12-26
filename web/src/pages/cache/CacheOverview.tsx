@@ -13,6 +13,7 @@ import { MemoryCacheSettings } from "./MemoryCacheSettings";
 
 export function CacheOverview({
   snapshot: s,
+  readingDrive,
   policy: p,
   name,
   freeBytes,
@@ -26,6 +27,7 @@ export function CacheOverview({
   onWarm,
 }: {
   snapshot?: CacheSnapshot;
+  readingDrive: boolean;
   policy: EtherConfig["cache"];
   name: string;
   freeBytes?: number;
@@ -40,15 +42,24 @@ export function CacheOverview({
 }) {
   const vault = useAsync(
     (signal) =>
-      apiFetch<{ releases: number; bytes: number; capBytes: number; grabsAvoided: number }>(
-        "/cache/vault",
-        { signal },
-      ),
+      apiFetch<{
+        releases: number;
+        titles?: number;
+        bytes: number;
+        capBytes: number;
+        grabsAvoided: number;
+      }>("/cache/vault", { signal }),
     [],
   ).data;
   const used = s?.used ?? 0,
     budget = s?.budget ?? p.budgetBytes;
-  const protectedBytes = Math.min(used, s?.protectedBytes ?? 0);
+  const usedKnown = Boolean(s && (!readingDrive || used > 0));
+  const protectedBytes = usedKnown
+    ? Math.min(used, s?.protectedBytes ?? 0)
+    : (s?.protectedBytes ?? 0);
+  const protectedKnown = Boolean(s && (!readingDrive || protectedBytes > 0));
+  const releaseCountKnown = Boolean(s && (!readingDrive || s.releases.length > 0));
+  const formattedUsed = usedKnown ? formatBytes(used) : "—";
   const reads = (s?.metrics.hits ?? 0) + (s?.metrics.misses ?? 0);
   const percent = budget > 0 ? Math.min(100, (used / budget) * 100) : 0;
   const warming = p.mode !== "off" && !p.disableSpeculation;
@@ -59,7 +70,6 @@ export function CacheOverview({
     let cause = "";
     if (codes.has("playing")) cause = "playing";
     else if (codes.has("paused")) cause = "paused";
-    else if (pins.includes("playback:live")) cause = "playing";
     else if (pins.includes("playback:inprogress")) cause = "playback:inprogress";
     else if (pins.includes("owner")) cause = "owner";
     else if (pins.includes("preloaded")) cause = "preloaded";
@@ -76,20 +86,26 @@ export function CacheOverview({
         {[
           [
             t("On disk"),
-            s ? formatBytes(used) : "—",
-            s?.shared
-              ? s.clustered
-                ? tn(
+            formattedUsed,
+            !s || !releaseCountKnown
+              ? "—"
+              : s.shared
+                ? s.clustered
+                  ? tn(
+                      s.releases.length,
+                      "{count} release in the shared pool",
+                      "{count} releases in the shared pool",
+                    )
+                  : tn(
+                      s.releases.length,
+                      "{count} release on the NAS",
+                      "{count} releases on the NAS",
+                    )
+                : tn(
                     s.releases.length,
-                    "{count} release in the shared pool",
-                    "{count} releases in the shared pool",
-                  )
-                : tn(s.releases.length, "{count} release on the NAS", "{count} releases on the NAS")
-              : tn(
-                  s?.releases.length ?? 0,
-                  "{count} release on this node",
-                  "{count} releases on this node",
-                ),
+                    "{count} release on this node",
+                    "{count} releases on this node",
+                  ),
           ],
           [
             t("Disk hit rate"),
@@ -110,7 +126,7 @@ export function CacheOverview({
           ],
           [
             t("Release library"),
-            vault ? tn(vault.releases, "{count} release", "{count} releases") : "—",
+            vault ? tn(vault.titles ?? vault.releases, "{count} title", "{count} titles") : "—",
             !vault
               ? "—"
               : vault.capBytes > 0
@@ -139,23 +155,28 @@ export function CacheOverview({
               <button
                 type="button"
                 onClick={onExplore}
-                className="text-xs font-medium text-primary hover:underline"
+                className="text-xs font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-10 max-md:items-center"
               >
                 {t("Open explorer")}
               </button>
             )
           }
         >
+          {readingDrive ? (
+            <p role="status" className="rounded-md bg-bg-subtle px-3 py-2 text-sm text-fg-muted">
+              {t("Still reading this drive")}
+            </p>
+          ) : null}
           <div className="flex flex-wrap items-center justify-center gap-6 py-2">
             <div
               role="img"
               aria-label={
                 budget
                   ? t("{used} retained of {budget}", {
-                      used: formatBytes(used),
+                      used: formattedUsed,
                       budget: formatBytes(budget),
                     })
-                  : t("{used} retained", { used: formatBytes(used) })
+                  : t("{used} retained", { used: formattedUsed })
               }
               className="relative grid h-36 w-36 shrink-0 place-items-center"
             >
@@ -187,7 +208,7 @@ export function CacheOverview({
               </svg>
               <div className="text-center">
                 <p className="text-2xl font-semibold tabular-nums">
-                  {budget > 0 ? formatPercent(percent / 100) : "—"}
+                  {budget > 0 && usedKnown ? formatPercent(percent / 100) : "—"}
                 </p>
                 <p className="text-[11px] text-fg-muted">
                   {p.mode === "off" ? t("writes off") : t("of budget")}
@@ -213,6 +234,16 @@ export function CacheOverview({
               </div>
             </div>
           </div>
+          {s?.posters && (!readingDrive || s.posters.count > 0 || s.posters.bytes > 0) && (
+            <p className="text-sm text-fg-muted">
+              {tn(
+                s.posters.count,
+                "Posters: {size} · {count} poster",
+                "Posters: {size} · {count} posters",
+                { size: formatBytes(s.posters.bytes) },
+              )}
+            </p>
+          )}
           <MemoryCacheSettings
             memory={s?.memory}
             savedBytes={memoryBytes}
@@ -246,17 +277,23 @@ export function CacheOverview({
               {(!groups.size || otherProtectedBytes > 0) && (
                 <span>
                   <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />
-                  {t("{size} protected", { size: formatBytes(otherProtectedBytes) })}
+                  {t("{size} protected", {
+                    size: protectedKnown ? formatBytes(otherProtectedBytes) : "—",
+                  })}
                 </span>
               )}
-              <span>{t("{size} reclaimable", { size: formatBytes(used - protectedBytes) })}</span>
+              <span>
+                {t("{size} reclaimable", {
+                  size: usedKnown && protectedKnown ? formatBytes(used - protectedBytes) : "—",
+                })}
+              </span>
             </div>
           </div>
           <p
             className="mt-auto truncate rounded-md bg-bg-subtle px-2.5 py-2 text-[10px] text-fg-subtle"
-            title={s?.directory ?? p.dir}
+            title={s?.policy?.nasShare || (s?.directory ?? p.dir)}
           >
-            {s?.directory ?? p.dir}
+            {s?.policy?.nasShare || (s?.directory ?? p.dir)}
           </p>
         </DashboardPanel>
         <DashboardPanel
@@ -363,7 +400,7 @@ export function CacheOverview({
             <button
               type="button"
               onClick={onPreloading}
-              className="flex items-center gap-1.5 text-left text-xs text-primary hover:underline"
+              className="flex items-center gap-1.5 text-left text-xs text-primary hover:underline max-md:min-h-10"
             >
               <Sparkles size={13} /> {t("View preloading")} <ArrowUpRight size={12} />
             </button>

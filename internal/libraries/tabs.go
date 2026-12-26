@@ -96,7 +96,7 @@ func (s *Service) ValidateTabs(ctx context.Context, lib core.Library, tabs []cor
 
 	compileFilter := s.compileCatalogueRules
 	if lib.Source == core.LibraryPlugin {
-		compileFilter = func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+		compileFilter = func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 			if s.compilePluginPolicy != nil {
 				return s.compilePluginPolicy(ctx, lib.ID, specs, fallback)
 			}
@@ -219,8 +219,8 @@ func (s *Service) ValidateTabs(ctx context.Context, lib core.Library, tabs []cor
 		// Level validation (plugin library, local folders library, view, collections, and people tabs).
 		t.Level = strings.TrimSpace(t.Level)
 		if t.Level != "" {
-			switch lib.Source {
-			case core.LibraryPlugin:
+			switch {
+			case lib.Source == core.LibraryPlugin:
 				switch t.Kind {
 				case core.TabLibrary, core.TabView, core.TabCollections, core.TabPeople:
 					if !validIdent(t.Level) {
@@ -232,7 +232,7 @@ func (s *Service) ValidateTabs(ctx context.Context, lib core.Library, tabs []cor
 				default:
 					return nil, fmt.Errorf("%w: tab %q of kind %s cannot set level", ErrInvalid, t.Key, t.Kind)
 				}
-			case core.LibraryLocalFolders:
+			case lib.FolderOnly() || lib.HasFolderSources():
 				if (t.Level != "folder" && t.Level != "video") || (t.Kind != core.TabView && t.Kind != core.TabLibrary) {
 					return nil, fmt.Errorf("%w: tab %q on a local folders library may only set level folder or video", ErrInvalid, t.Key)
 				}
@@ -304,7 +304,7 @@ func (s *Service) ValidateTabs(ctx context.Context, lib core.Library, tabs []cor
 				return nil, fmt.Errorf("%w: tab %q of kind %s cannot set filters", ErrInvalid, t.Key, t.Kind)
 			}
 			specs, fallback := t.Filters.ToPolicy(pinnedMedia)
-			if _, err := compileFilter(specs, fallback); err != nil {
+			if _, err := compileFilter(ctx, specs, fallback); err != nil {
 				return nil, fmt.Errorf("%w: tab %q filters: %v", ErrInvalid, t.Key, err)
 			}
 		}

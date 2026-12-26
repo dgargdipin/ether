@@ -249,8 +249,8 @@ func parseDataArchive(ctx context.Context, rc io.ReadSeeker, ra *archiveIOBudget
 			files[i] = dataZIPMember{offset: offset, packed: int64(f.CompressedSize64), size: f.UncompressedSize64, crc: f.CRC32, method: f.Method, dir: f.FileInfo().IsDir(), verifyCRC: f.Flags&8 != 0 || f.CRC32 != 0}
 			a.members = append(a.members, ArchiveMember{Index: i, Name: f.Name, Size: f.UncompressedSize64})
 		}
-		a.bind = func(_ context.Context, ra *archiveIOBudget, _ RuntimeLimits) func(int) (io.ReadCloser, error) {
-			return func(i int) (io.ReadCloser, error) { return files[i].open(ra) }
+		a.bind = func(_ context.Context, ra *archiveIOBudget, limits RuntimeLimits) func(int) (io.ReadCloser, error) {
+			return func(i int) (io.ReadCloser, error) { return files[i].open(ra, limits) }
 		}
 	}
 	var total uint64
@@ -327,18 +327,27 @@ type dataZIPMember struct {
 	verifyCRC      bool
 }
 
-func (f dataZIPMember) open(ra io.ReaderAt) (io.ReadCloser, error) {
+func (f dataZIPMember) open(ra io.ReaderAt, limits RuntimeLimits) (io.ReadCloser, error) {
 	if f.dir {
 		return nil, fmt.Errorf("plugins: cannot open an archive directory")
 	}
 	section := io.NewSectionReader(ra, f.offset, f.packed)
 	var r io.ReadCloser
-	if f.method == zip.Deflate {
+	switch f.method {
+	case zip.Deflate:
 		r = newPooledFlateReader(section)
-	} else {
+	case container.ZIPMethodZstd:
+		var err error
+		r, err = container.NewZIPZstdReader(section, uint64(archiveMemory(limits)/4))
+		if err != nil {
+			return nil, err
+		}
+	case zip.Store:
 		r = io.NopCloser(section)
+	default:
+		return nil, zip.ErrAlgorithm
 	}
-	return &dataZIPChecksum{ReadCloser: r, hash: crc32.NewIEEE(), size: f.size, crc: f.crc, verifyCRC: f.verifyCRC}, nil
+	return &dataZIPChecksum{ReadCloser: r, hash: crc32.NewIEEE(), size: f.size, crc: f.crc, verifyCRC: f.verifyCRC || f.method == container.ZIPMethodZstd}, nil
 }
 
 type dataZIPChecksum struct {

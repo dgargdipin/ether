@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"context"
-	"strconv"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -10,12 +9,11 @@ import (
 )
 
 // Seasons and episodes stored without a rating take their series' rating
-// and rank in key-ordered batches that resume after a restart, so a rating
-// cap admits a series' seasons as it admits the series.
-func TestBackfillChildRatingsGivesSeasonsTheirSeriesRating(t *testing.T) {
+// rank when written and when the series rating changes.
+func TestChildRatingRankTracksSeriesWrites(t *testing.T) {
 	ctx := context.Background()
 	c := newChunkTestCatalog(t)
-	for id := int64(1); id <= childRatingsBatch+3; id++ {
+	for id := int64(1); id <= 2; id++ {
 		rating := "TV-14"
 		if id%2 == 0 {
 			rating = "TV-MA"
@@ -33,35 +31,18 @@ func TestBackfillChildRatingsGivesSeasonsTheirSeriesRating(t *testing.T) {
 			}
 		}
 	}
-	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET content_rating='',content_rating_rank=0 WHERE type IN ('season','episode')`); err != nil {
-		t.Fatal(err)
-	}
-	// One batch, then a "restart" that resumes from the stored cursor.
-	n, last, err := c.childRatingsBatch(ctx, 0)
-	if err != nil || n != childRatingsBatch {
-		t.Fatalf("first batch = %d, %v", n, err)
-	}
-	if err := c.setMeta(ctx, childRatingsKey, strconv.FormatInt(last, 10)); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.backfillChildRatings(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.getMeta(ctx, childRatingsKey); got != "done" {
-		t.Fatalf("cursor = %q", got)
-	}
-	var unrated int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles WHERE type IN ('season','episode') AND (content_rating='' OR content_rating_rank=0)`).Scan(&unrated); err != nil || unrated != 0 {
-		t.Fatalf("unrated children = %d, %v", unrated, err)
-	}
-	var rating string
 	var rank int
-	if err := c.db.QueryRowContext(ctx, `SELECT content_rating,content_rating_rank FROM catalog_titles WHERE key=?`, int64(core.SeasonKey(2, 1))).Scan(&rating, &rank); err != nil ||
-		rating != "TV-MA" || rank != int(contentrating.LevelOf("TV-MA")) {
-		t.Fatalf("season 2/1 = %q rank %d, %v", rating, rank, err)
+	key := int64(core.SeasonKey(2, 1))
+	if err := c.db.QueryRowContext(ctx, `SELECT content_rating_rank FROM catalog_titles WHERE key=?`, key).Scan(&rank); err != nil ||
+		rank != int(contentrating.LevelOf("TV-MA")) {
+		t.Fatalf("season rank = %d, %v", rank, err)
 	}
-	// Done is done: a later start reads nothing.
-	if err := c.backfillChildRatings(ctx); err != nil {
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET content_rating='TV-Y',content_rating_rank=? WHERE key=?`,
+		int(contentrating.LevelOf("TV-Y")), int64(core.ShowKey(2))); err != nil {
 		t.Fatal(err)
+	}
+	if err := c.db.QueryRowContext(ctx, `SELECT content_rating_rank FROM catalog_titles WHERE key=?`, key).Scan(&rank); err != nil ||
+		rank != int(contentrating.LevelOf("TV-Y")) {
+		t.Fatalf("season rank after show update = %d, %v", rank, err)
 	}
 }

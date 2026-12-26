@@ -1,43 +1,22 @@
 import { Film, Folder, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
 import { textOf } from "../../lib/extend";
 import type { CatalogueSource, Library } from "./api";
-import { AddAddonDrawer } from "../../components/addons/AddAddonDrawer";
 import { PluginIcon } from "../../components/PluginIcon";
 import { getLocale, t, tn } from "../../i18n";
 
-export function AddStremioCatalogue({
-  onClose,
-  onAdded,
-}: {
-  onClose: () => void;
-  onAdded: () => void;
-}) {
-  return (
-    <AddAddonDrawer
-      open
-      role="list_source"
-      title={t("Add a Stremio add-on")}
-      submitLabel={t("Add add-on")}
-      onClose={onClose}
-      onAdded={() => {
-        onAdded();
-        onClose();
-      }}
-    />
-  );
-}
-
 export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; size?: number }) {
   const Icon =
-    source.group === "collection"
-      ? Layers
-      : source.group === "list"
-        ? ListVideo
-        : source.group === "plugin"
-          ? Plug
-          : source.mediaTypes[0] === "show"
-            ? Tv
-            : Film;
+    source.group === "folder"
+      ? Folder
+      : source.group === "collection"
+        ? Layers
+        : source.group === "list"
+          ? ListVideo
+          : source.group === "plugin"
+            ? Plug
+            : source.group === "iptv" || source.mediaTypes[0] === "show"
+              ? Tv
+              : Film;
   return (
     <PluginIcon
       src={source.logo}
@@ -50,7 +29,7 @@ export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; siz
 
 export function LibrarySourceIcon({ library, size = 18 }: { library: Library; size?: number }) {
   const Icon =
-    library.source === "local-folders"
+    library.mediaType === "home-video" || library.sources?.some((id) => id.startsWith("folder:"))
       ? Folder
       : library.source === "plugin"
         ? Plug
@@ -86,7 +65,12 @@ export function sourceName(source: CatalogueSource) {
 }
 export function sourceLabel(source: CatalogueSource) {
   const name = sourceName(source);
-  return source.group === "builtin" || source.group === "arr" || source.selectable
+  return source.group === "builtin" ||
+    source.group === "folder" ||
+    source.group === "arr" ||
+    source.group === "iptv" ||
+    source.selectable ||
+    !source.owner
     ? name
     : source.group === "plugin" && source.owner.toLowerCase().includes(name.toLowerCase())
       ? source.owner
@@ -179,4 +163,71 @@ export function tvdbSourceError(message?: string) {
   if (message === "Enter a TheTVDB API key.") return t("Enter a TheTVDB API key.");
   if (message === "TheTVDB rejected the API key.") return t("TheTVDB rejected the API key.");
   return t("Could not load TheTVDB.");
+}
+
+export function iptvSourceCounts(
+  source: Pick<CatalogueSource, "itemCount" | "listed" | "unmatched" | "kindCounts">,
+  mediaType?: string,
+): { titles: number; matched: number; unmatched: number; listed: number } | null {
+  if (source.kindCounts) {
+    if (mediaType && source.kindCounts[mediaType]) {
+      const entry = source.kindCounts[mediaType];
+      return {
+        titles: entry.titles ?? entry.matched,
+        matched: entry.matched,
+        unmatched: entry.unmatched,
+        listed: entry.listed,
+      };
+    }
+    const entries = Object.values(source.kindCounts);
+    if (entries.length > 0) {
+      return entries.reduce<{ titles: number; matched: number; unmatched: number; listed: number }>(
+        (acc, entry) => ({
+          titles: acc.titles + (entry.titles ?? entry.matched),
+          matched: acc.matched + entry.matched,
+          unmatched: acc.unmatched + entry.unmatched,
+          listed: acc.listed + entry.listed,
+        }),
+        { titles: 0, matched: 0, unmatched: 0, listed: 0 },
+      );
+    }
+  }
+  if (source.itemCount !== undefined || source.listed || source.unmatched) {
+    return {
+      titles: source.itemCount ?? 0,
+      matched: source.itemCount ?? 0,
+      unmatched: source.unmatched ?? 0,
+      listed: source.listed ?? 0,
+    };
+  }
+  return null;
+}
+
+export function iptvStatusLabel(
+  source: Pick<CatalogueSource, "itemCount" | "listed" | "unmatched" | "kindCounts">,
+  mediaType?: string,
+): string {
+  const counts = iptvSourceCounts(source, mediaType);
+  if (!counts) return t("Waiting to index");
+  const titles = tn(counts.titles, "{count} title", "{count} titles");
+  if (counts.unmatched > 0) {
+    const unmatched = tn(counts.unmatched, "{count} unmatched entry", "{count} unmatched entries");
+    return `${titles} · ${unmatched}`;
+  }
+  return titles;
+}
+
+export function iptvSourceError(message?: string): string {
+  switch (message) {
+    case "This IPTV provider no longer exists":
+      return t("This IPTV provider no longer exists");
+    case "This IPTV provider is turned off":
+      return t("This IPTV provider is turned off");
+    case "Turn on Use for movies & shows for this IPTV provider":
+      return t("Turn on Use for movies & shows for this IPTV provider");
+    case "Provider unavailable; retry scheduled":
+      return t("Provider unavailable; retry scheduled");
+    default:
+      return message ?? "";
+  }
 }

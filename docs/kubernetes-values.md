@@ -5,7 +5,7 @@ Every supported global value is listed below. Kubernetes-native objects accept t
 | Value | Default | Purpose |
 | --- | --- | --- |
 | `image.repository` | `"ghcr.io/braedonsaunders/ether"` | Container registry/repository. |
-| `image.tag` | `"0.3.5"` | Explicit runtime version, ignored when digest is set. |
+| `image.tag` | `""` | Runtime version, ignored when digest is set. Empty uses the version in `Chart.yaml`. |
 | `image.digest` | `""` | Optional immutable sha256 digest. |
 | `image.pullPolicy` | `"IfNotPresent"` | Always, IfNotPresent or Never. |
 | `imagePullSecrets` | `[]` | Existing registry Secret references. |
@@ -71,7 +71,7 @@ Each `pools.full`, `pools.server`, `pools.source`, and `pools.transcode` / `pool
 | `bootstrap` | full true; others false | Seed-or-verify database; true permitted only for full/server. |
 | `capacity` | runtime.capacity | Runtime capacity, 1–4096. |
 | `resourceScope` | runtime node ID | Optional physical resource capacity scope. Use consistently for workers sharing a device. |
-| `resources` | global, except full and server have 250m/512Mi requests and a 2Gi memory limit (both build the catalogue long-tail index daily) | Complete requests/limits override. The pod exports `GOMEMLIMIT` at 90% of the memory limit unless you set it. |
+| `resources` | global, except full and server have 250m/512Mi requests and a 2Gi memory limit (both build the catalogue long-tail index daily) | Complete requests/limits override. Ether reads the container memory limit and reserves space for video processing, the system, and file cache. An explicit `GOMEMLIMIT` overrides the automatic Go soft limit. |
 | `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints` | global | Nonempty pool setting overrides the corresponding global object/list. |
 | `runtimeClassName` | global | Nonempty pool class overrides global class. |
 | `podAnnotations` | global | Merges keys over global annotations. |

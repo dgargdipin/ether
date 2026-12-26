@@ -4,12 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // airAddedSQL is the owner date-added timestamp. Movies and episodes use
@@ -42,7 +46,7 @@ func airAddedArgs(now time.Time) []any {
 // Missing, unknown and future dates are omitted. A later aired episode
 // replaces a series or season premiere; an unaired episode does not.
 func (c *Catalog) CachedAddedTimes(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]time.Time, error) {
-	return readAirAddedTimes(ctx, c.metadataReader(ctx), c.airAddedProjection(), keys, c.now(), c.WriteGeneration())
+	return c.airAddedTimes(ctx, keys, c.now(), c.WriteGeneration())
 }
 
 type airAddedMemo struct {
@@ -52,7 +56,43 @@ type airAddedMemo struct {
 }
 
 func cachedAirAddedTimes(ctx context.Context, db *sql.DB, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {
-	return readAirAddedTimes(ctx, db, airAddedSQL, keys, now, generation...)
+	if len(keys) == 0 {
+		return map[core.RatingKey]time.Time{}, nil
+	}
+	return readAirAddedTimesBy(ctx, db, airAddedProjectionOf(ctx, db), keys, now, generation...)
+}
+
+// readAirAddedTimesBy asks once more without a hint when the index cannot be
+// used: a table swap or a repair can take it from the table after the look.
+func readAirAddedTimesBy(ctx context.Context, db *sql.DB, projection string, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {
+	times, err := readAirAddedTimes(ctx, db, projection, keys, now, generation...)
+	if projection != airAddedSQL && hintUnusable(err) {
+		return readAirAddedTimes(ctx, db, airAddedSQL, keys, now, generation...)
+	}
+	return times, err
+}
+
+// hintUnusable reports whether SQLite refused a query for the index it names.
+func hintUnusable(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "no such index") || strings.Contains(err.Error(), "no query solution"))
+}
+
+// airAddedProjectionOf is airAddedProjection for a reader that has no Catalog.
+// It names the index too: in a new database, before its first statistics,
+// SQLite takes the one on type and date and walks every episode for each show.
+// Without that index an upgrade is still to build it, and the previous
+// release's serve the query. One of that name can be on the copy that a table
+// swap fills (sqlite_table_swap.go); it is not the table's yet.
+func airAddedProjectionOf(ctx context.Context, db *sql.DB) string {
+	if store.DialectOf(db) != store.SQLite {
+		return airAddedSQL
+	}
+	var there bool
+	if err := db.QueryRowContext(ctx, store.SQLiteOnly+`SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=? AND tbl_name='catalog_titles')`, titleChildrenIndex).Scan(&there); err != nil || !there {
+		return airAddedSQL
+	}
+	hint := " INDEXED BY " + titleChildrenIndex + " "
+	return airAddedProjection(hint, hint)
 }
 
 func readAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {
@@ -115,8 +155,8 @@ func readAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys 
 
 func queryAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys []core.RatingKey, now time.Time) (map[core.RatingKey]time.Time, error) {
 	result := make(map[core.RatingKey]time.Time)
-	filter, args := ratingKeyMembership(db, "t.key", false, keys)
-	rows, err := db.QueryContext(ctx, `SELECT t.key,`+projection+` FROM catalog_titles t WHERE `+filter, append(airAddedArgs(now), args...)...)
+	filter := "t.key IN (" + jsonIntegerRows(db) + ")"
+	rows, err := store.QueryRead(ctx, db, `SELECT t.key,`+projection+` FROM catalog_titles t WHERE `+filter, append(airAddedArgs(now), ratingKeyJSON(keys))...)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +185,7 @@ func applyAirAddedTimes(ctx context.Context, db *sql.DB, items []core.Title, now
 
 func (c *Catalog) applyAirAddedTimes(ctx context.Context, items []core.Title, now time.Time, generation ...uint64) error {
 	return projectAirAddedTimes(items, now, func(keys []core.RatingKey) (map[core.RatingKey]time.Time, error) {
-		return readAirAddedTimes(ctx, c.metadataReader(ctx), c.airAddedProjection(), keys, now, generation...)
+		return c.airAddedTimes(ctx, keys, now, generation...)
 	})
 }
 
@@ -173,4 +213,41 @@ func projectAirAddedTimes(items []core.Title, now time.Time, read func([]core.Ra
 		}
 	}
 	return nil
+}
+
+// airAddedTimes reads the dates of keys. That of a show with an aired episode is
+// known from what pages share about its episodes.
+func (c *Catalog) airAddedTimes(ctx context.Context, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {
+	aired, rest, err := c.showAddedTimes(ctx, keys, now)
+	if err != nil {
+		return nil, err
+	}
+	times, err := readAirAddedTimes(ctx, c.metadataReader(ctx), c.airAddedProjection(), rest, now, generation...)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(aired, times)
+	return aired, nil
+}
+
+// showAddedTimes is the part of airAddedTimes that reads no dates, and the keys
+// it does not know.
+func (c *Catalog) showAddedTimes(ctx context.Context, keys []core.RatingKey, now time.Time) (aired map[core.RatingKey]time.Time, rest []core.RatingKey, err error) {
+	var shows []core.RatingKey
+	for _, key := range keys {
+		if key.Kind() == core.KindShow {
+			shows = append(shows, key)
+		}
+	}
+	facts, err := c.showEpisodeFacts(ctx, now, shows)
+	if err != nil {
+		return nil, nil, err
+	}
+	aired = make(map[core.RatingKey]time.Time, len(shows))
+	for show, e := range facts {
+		if e.latest != 0 {
+			aired[show] = time.Unix(e.latest, 0).UTC()
+		}
+	}
+	return aired, slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool { _, ok := aired[key]; return ok }), nil
 }

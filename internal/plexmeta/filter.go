@@ -12,5 +12,5 @@ type RatingSQL struct{}
 // cannot hide it.
 func (RatingSQL) HideExceeding(keyColumn string, maxRank int) (string, []any) {
 	verified, cutoff := plexguid.VerifiedMappingSQL("p.rating_key", "p.guid")
-	return `NOT EXISTS (SELECT 1 FROM plexmeta_titles p WHERE p.rating_key=` + keyColumn + ` AND p.rating_level>? AND ` + verified + `)`, []any{maxRank, cutoff}
+	return `NOT EXISTS (SELECT 1 FROM plexmeta_titles p WHERE p.rating_key=` + keyColumn + ` AND p.rating_level>? AND ` + verified + ` LIMIT 1 OFFSET 0)`, []any{maxRank, cutoff}
 }

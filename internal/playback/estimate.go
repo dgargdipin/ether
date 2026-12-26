@@ -152,12 +152,14 @@ func EstimateInfo(t *core.Title, caps core.ClientCaps, p core.QualityProfile) co
 	size := int64(float64(total) * 1000 / 8 * dur.Seconds())
 
 	return core.MediaInfo{
-		Container:   "mkv",
-		Duration:    dur,
-		Size:        size,
-		BitrateKbps: total,
-		Streams:     []core.StreamInfo{video, audio},
-		Estimated:   true,
+		Container:           "mkv",
+		Duration:            dur,
+		Size:                size,
+		BitrateKbps:         total,
+		SyntheticBitrate:    true,
+		SyntheticVideoCodec: true,
+		Streams:             []core.StreamInfo{video, audio},
+		Estimated:           true,
 	}
 }
 

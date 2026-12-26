@@ -3,6 +3,7 @@ package clusterplayback
 import (
 	"context"
 	"encoding/json"
+
 	"github.com/braedonsaunders/ether/internal/placement"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 )
@@ -96,10 +97,4 @@ func (r *Runtime) retainedReceipt(ctx context.Context, route Route) (bool, error
 		return false, ErrDenied
 	}
 	return true, nil
-}
-
-// LookupRetirementReceipt returns immutable exact historical proof in this
-// configured cluster. It never grants execution or infers proof from a floor.
-func (r *Runtime) LookupRetirementReceipt(ctx context.Context, f placement.Fence) (placement.RetirementReceipt, error) {
-	return r.history.Lookup(ctx, placement.HistoryKey{Cluster: r.o.Self.Cluster, Fence: f})
 }

@@ -28,6 +28,7 @@ func soak(args []string) error {
 	data := fs.String("data", "", "fresh data directory")
 	manifestPath := fs.String("manifest", "", "verified scorecard-files.json")
 	out := fs.String("out", "", "report JSON path")
+	emptyIdlePath := fs.String("empty-idle-resources", "", "scorecard resources JSON from the ready empty server")
 	buildID := fs.String("build", "", "source revision")
 	user := fs.String("user", "soak-viewer", "disposable viewer")
 	password := fs.String("password", "soak-viewer", "disposable viewer password")
@@ -38,6 +39,17 @@ func soak(args []string) error {
 	}
 	if *data == "" || *manifestPath == "" || *out == "" {
 		return fmt.Errorf("data, manifest and out are required")
+	}
+	var emptyIdle *resourceSample
+	if *emptyIdlePath != "" {
+		raw, err := os.ReadFile(*emptyIdlePath)
+		if err != nil {
+			return err
+		}
+		emptyIdle, err = parseEmptyIdleResources(raw)
+		if err != nil {
+			return err
+		}
 	}
 	timing, err := profileTiming(*profile)
 	if err != nil && !*diagnose {
@@ -111,6 +123,7 @@ func soak(args []string) error {
 	if *diagnose {
 		return runErr
 	}
+	manifest.EmptyIdle = emptyIdle
 	report := EvaluateSoak(manifest)
 	if err := writeSoak(*out, manifest, report); err != nil {
 		return err
